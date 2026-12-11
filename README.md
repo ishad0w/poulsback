@@ -94,6 +94,7 @@ describes references, distribution builds and independent forks.
 | Machine | Platform | Role and availability |
 | --- | --- | --- |
 | **Sony VAIO P Series VPCP11AKJ** | Intel Atom Z560 · GMA 500 | The machine that started poulsback. RIP. |
+| **Sony VAIO P Series VPCP118KX** | Intel Atom Z550 · GMA 500 · 1600×768 LVDS | Community test machine. |
 | **Dell Inspiron 1210** | Intel Atom Z520 · GMA 500 | Current reference machine. |
 | **Fujitsu STYLISTIC Q550/C** | Intel Atom Z670 · GMA 600 | Current reference machine. |
 
