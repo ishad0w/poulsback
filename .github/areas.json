@@ -1,0 +1,87 @@
+{
+ "areas": {
+  "kernel": {
+   "description": "Kernel module: engine, memory, GEM, microkernel, UAPI",
+   "color": "b60205",
+   "paths": ["kernel/", "kernel/linux/6.1.193/gma500.patch", "include/uapi/"]
+  },
+  "display": {
+   "description": "DRM/KMS: modes, planes, overlay, HDMI, VGA",
+   "color": "d93f0b",
+   "paths": ["kernel/display/", "kernel/linux/6.1.193/gma500.patch"]
+  },
+  "mesa": {
+   "description": "Gallium driver and its Mesa patches",
+   "color": "5319e7",
+   "paths": ["src/gallium/"]
+  },
+  "compiler": {
+   "description": "Shader compiler",
+   "color": "8a63d2",
+   "paths": ["src/compiler/"]
+  },
+  "raster": {
+   "description": "2D and 3D command streams, scenes and frames",
+   "color": "c5a3ff",
+   "paths": ["src/raster/"]
+  },
+  "xorg": {
+   "description": "Xorg and XLibre DDX",
+   "color": "1d76db",
+   "paths": ["src/xorg/", "include/poulsback/poulsback_pbs1.h"]
+  },
+  "video": {
+   "description": "Video decode: MSVDX, its firmware and VA-API",
+   "color": "006b75",
+   "paths": ["src/video/", "src/va/", "kernel/video/", "include/poulsback/poulsback_pbs1.h"]
+  },
+  "packaging": {
+   "description": "Distribution packages, boot and session integration",
+   "color": "fbca04",
+   "paths": ["packaging/"]
+  },
+  "benchmark": {
+   "description": "Benchmark programs and their build",
+   "color": "fef2c0",
+   "paths": ["benchmark/"]
+  },
+  "tests": {
+   "description": "Host tests, fixtures and acceptance cases",
+   "color": "0e8a16",
+   "paths": ["tests/", "quality-debts.txt"]
+  },
+  "docs": {
+   "description": "Documentation, notices and artwork",
+   "color": "0075ca",
+   "paths": [
+    "docs/", "assets/", "LICENSES/", "LICENSE", "AGENTS.md", "AUTHORS.md", "CODE_OF_CONDUCT.md",
+    "CONTRIBUTING.md", "MAP.md", "MEMORY.md", "NOTICES.md", "PROVENANCE.md", "README.md",
+    "SECURITY.md", "SUPPORT.md", "TRADEMARK.md", "mkdocs.yml", "requirements-docs.txt"
+   ]
+  },
+  "devices": {
+   "description": "Per-device documentation, quirks and measured baselines",
+   "color": "1f883d",
+   "paths": ["docs/devices/"]
+  },
+  "tools": {
+   "description": "Build, checks, CI and repository configuration",
+   "color": "bfd4f2",
+   "paths": [
+    "tools/", "include/poulsback_release.h", ".github/", "Makefile", "ruff.toml", ".clang-format",
+    ".editorconfig", ".gitattributes", ".gitignore", ".markdownlint.json",
+    ".markdownlint-cli2.jsonc"
+   ]
+  }
+ },
+ "types": {
+  "feat": {"description": "New behaviour or support", "color": "a2eeef"},
+  "fix": {"description": "Corrects wrong behaviour", "color": "d73a4a"},
+  "perf": {"description": "Same result, less time, memory or power", "color": "f9a03f"},
+  "refactor": {"description": "Same behaviour, different code", "color": "d4c5f9"},
+  "test": {"description": "Tests only", "color": "c2e0c6"},
+  "docs": {"description": "Documentation only", "color": "c5def5"},
+  "build": {"description": "Build system, dependencies and packages", "color": "e99695"},
+  "chore": {"description": "Upkeep that fits no other type", "color": "ededed"}
+ }
+}

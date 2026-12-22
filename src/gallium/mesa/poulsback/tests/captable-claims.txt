@@ -1,0 +1,1981 @@
+ledger rows cap 316 shader-cap 32 formats 479
+ledger cap graphics true
+ledger cap npot_textures true
+ledger cap anisotropic_filter false
+ledger cap occlusion_query true
+ledger cap query_time_elapsed false
+ledger cap texture_shadow_map true
+ledger cap texture_swizzle true
+ledger cap texture_mirror_clamp false
+ledger cap blend_equation_separate true
+ledger cap primitive_restart false
+ledger cap primitive_restart_fixed_index false
+ledger cap indep_blend_enable false
+ledger cap indep_blend_func false
+ledger cap fs_coord_origin_upper_left false
+ledger cap fs_coord_origin_lower_left true
+ledger cap fs_coord_pixel_center_half_integer true
+ledger cap fs_coord_pixel_center_integer false
+ledger cap depth_clip_disable false
+ledger cap depth_clip_disable_separate false
+ledger cap depth_clamp_enable false
+ledger cap shader_stencil_export false
+ledger cap vs_instanceid false
+ledger cap vertex_element_instance_divisor false
+ledger cap fragment_color_clamped false
+ledger cap mixed_colorbuffer_formats true
+ledger cap seamless_cube_map false
+ledger cap seamless_cube_map_per_texture false
+ledger cap conditional_render false
+ledger cap texture_barrier false
+ledger cap stream_output_pause_resume false
+ledger cap tgsi_can_compact_constants false
+ledger cap vertex_color_unclamped false
+ledger cap vertex_color_clamped false
+ledger cap quads_follow_provoking_vertex_convention false
+ledger cap user_vertex_buffers true
+ledger cap compute false
+ledger cap start_instance false
+ledger cap query_timestamp false
+ledger cap texture_multisample false
+ledger cap cube_map_array false
+ledger cap texture_buffer_objects false
+ledger cap buffer_sampler_view_rgba_only false
+ledger cap tgsi_texcoord true
+ledger cap query_pipeline_statistics false
+ledger cap mixed_framebuffer_sizes true
+ledger cap vs_layer_viewport false
+ledger cap texture_gather_sm5 false
+ledger cap buffer_map_persistent_coherent false
+ledger cap fake_sw_msaa false
+ledger cap texture_query_lod false
+ledger cap sample_shading false
+ledger cap texture_gather_offsets false
+ledger cap vs_window_space_position false
+ledger cap draw_indirect false
+ledger cap fs_fine_derivative false
+ledger cap uma true
+ledger cap conditional_render_inverted false
+ledger cap sampler_view_target false
+ledger cap clip_halfz false
+ledger cap polygon_offset_clamp false
+ledger cap multisample_z_resolve false
+ledger cap resource_from_user_memory false
+ledger cap resource_from_user_memory_compute_only false
+ledger cap device_reset_status_query true
+ledger cap texture_float_linear false
+ledger cap texture_half_float_linear true
+ledger cap depth_bounds_test false
+ledger cap native_fp32_depth true
+ledger cap texture_query_samples false
+ledger cap force_persample_interp false
+ledger cap shareable_shaders false
+ledger cap copy_between_compressed_and_plain_formats false
+ledger cap clear_scissored true
+ledger cap clear_masked false
+ledger cap draw_parameters false
+ledger cap shader_pack_half_float false
+ledger cap multi_draw_indirect false
+ledger cap multi_draw_indirect_params false
+ledger cap multi_draw_indirect_partial_stride true
+ledger cap fs_position_is_sysval false
+ledger cap fs_point_is_sysval false
+ledger cap fs_face_is_integer_sysval false
+ledger cap invalidate_buffer false
+ledger cap generate_mipmap true
+ledger cap string_marker false
+ledger cap surface_no_compress false
+ledger cap surface_reinterpret_blocks false
+ledger cap compressed_surface_reinterpret_blocks_layered false
+ledger cap query_buffer_object false
+ledger cap query_memory_info false
+ledger cap framebuffer_no_attachment false
+ledger cap robust_buffer_access_behavior true
+ledger cap cull_distance false
+ledger cap shader_group_vote false
+ledger cap shader_array_components false
+ledger cap stream_output_interleave_buffers false
+ledger cap native_fence_fd true
+ledger cap glsl_tess_levels_as_inputs false
+ledger cap legacy_math_rules false
+ledger cap fp16 false
+ledger cap doubles false
+ledger cap int64 false
+ledger cap shader_clock false
+ledger cap shader_realtime_clock false
+ledger cap polygon_mode_fill_rectangle false
+ledger cap shader_ballot false
+ledger cap tes_layer_viewport false
+ledger cap can_bind_const_buffer_as_vertex false
+ledger cap allow_mapped_buffers_during_execution false
+ledger cap post_depth_coverage false
+ledger cap bindless_texture false
+ledger cap nir_samplers_as_deref false
+ledger cap query_so_overflow false
+ledger cap memobj false
+ledger cap load_constbuf false
+ledger cap tile_raster_order false
+ledger cap signed_vertex_buffer_offset false
+ledger cap fence_signal false
+ledger cap packed_uniforms true
+ledger cap conservative_raster_post_snap_triangles false
+ledger cap conservative_raster_post_snap_points_lines false
+ledger cap conservative_raster_pre_snap_triangles false
+ledger cap conservative_raster_pre_snap_points_lines false
+ledger cap conservative_raster_post_depth_coverage false
+ledger cap conservative_raster_inner_coverage false
+ledger cap programmable_sample_locations false
+ledger cap texture_mirror_clamp_to_edge false
+ledger cap surface_sample_count false
+ledger cap image_atomic_float_add false
+ledger cap query_pipeline_statistics_single false
+ledger cap dest_surface_srgb_control true
+ledger cap compute_grid_info_last_block false
+ledger cap compute_shader_derivatives false
+ledger cap image_load_formatted false
+ledger cap image_store_formatted false
+ledger cap throttle true
+ledger cap cl_gl_sharing false
+ledger cap prefer_compute_for_multimedia false
+ledger cap fragment_shader_interlock false
+ledger cap fbfetch_coherent false
+ledger cap atomic_float_minmax false
+ledger cap fragment_shader_texture_lod false
+ledger cap fragment_shader_derivatives true
+ledger cap fragment_shader_depth true
+ledger cap texture_shadow_lod false
+ledger cap shader_samples_identical false
+ledger cap image_atomic_inc_wrap false
+ledger cap prefer_imm_arrays_as_constbuf false
+ledger cap gl_spirv false
+ledger cap gl_spirv_variable_pointers false
+ledger cap demote_to_helper_invocation false
+ledger cap tgsi_tg4_component_in_swizzle false
+ledger cap flatshade true
+ledger cap alpha_test true
+ledger cap two_sided_color false
+ledger cap opencl_integer_functions false
+ledger cap integer_multiply_32x16 false
+ledger cap frontend_noop false
+ledger cap nir_images_as_deref true
+ledger cap packed_stream_output true
+ledger cap viewport_transform_lowered false
+ledger cap psiz_clamped false
+ledger cap viewport_swizzle false
+ledger cap system_svm false
+ledger cap viewport_mask false
+ledger cap alpha_to_coverage_dither_control false
+ledger cap map_unsynchronized_thread_safe false
+ledger cap nir_atomics_as_deref false
+ledger cap no_clip_on_copy_tex false
+ledger cap shader_atomic_int64 false
+ledger cap device_protected_surface false
+ledger cap prefer_real_buffer_in_constbuf0 false
+ledger cap gl_clamp true
+ledger cap texrect false
+ledger cap sampler_reduction_minmax false
+ledger cap sampler_reduction_minmax_arb false
+ledger cap allow_dynamic_vao_fastpath true
+ledger cap emulate_nonfixed_primitive_restart false
+ledger cap prefer_back_buffer_reuse true
+ledger cap draw_vertex_state false
+ledger cap prefer_pot_aligned_varyings false
+ledger cap sparse_texture_full_array_cube_mipmaps false
+ledger cap query_sparse_texture_residency false
+ledger cap clamp_sparse_texture_lod false
+ledger cap allow_draw_out_of_order false
+ledger cap hardware_gl_select false
+ledger cap dithering true
+ledger cap fbfetch_zs false
+ledger cap timeline_semaphore_import false
+ledger cap device_protected_context false
+ledger cap allow_glthread_buffer_subdata_opt false
+ledger cap null_textures false
+ledger cap astc_void_extents_need_denorm_flush false
+ledger cap validate_all_dirty_states false
+ledger cap has_const_bw false
+ledger cap performance_monitor false
+ledger cap texture_sampler_independent true
+ledger cap astc_decode_mode false
+ledger cap shader_subgroup_quad_all_stages false
+ledger cap call_finalize_nir_in_linker false
+ledger cap mesh_shader false
+ledger cap representative_fragment_test false
+ledger cap prefer_persp false
+ledger cap blit_3d false
+ledger cap glsl_bindless_handles_are_32bit false
+ledger cap polygon_stipple true
+ledger cap disable_custom_border_color_caching false
+ledger cap needs_split_planar_samplers false
+ledger cap accelerated 1
+ledger cap min_texel_offset -8
+ledger cap max_texel_offset 7
+ledger cap min_texture_gather_offset -8
+ledger cap max_texture_gather_offset 7
+ledger cap max_dual_source_render_targets 0
+ledger cap max_render_targets 1
+ledger cap max_texture_2d_size 2048
+ledger cap max_texture_3d_levels 8
+ledger cap max_texture_cube_levels 10
+ledger cap max_stream_output_buffers 0
+ledger cap max_texture_array_layers 0
+ledger cap max_stream_output_separate_components 4
+ledger cap max_stream_output_interleaved_components 64
+ledger cap glsl_feature_level 120
+ledger cap glsl_feature_level_compatibility 120
+ledger cap essl_feature_level 0
+ledger cap constant_buffer_offset_alignment 1
+ledger cap timer_resolution 0
+ledger cap min_map_buffer_alignment 64
+ledger cap texture_buffer_offset_alignment 256
+ledger cap linear_image_pitch_alignment 0
+ledger cap linear_image_base_address_alignment 0
+ledger cap texture_transfer_modes 1
+ledger cap texture_border_color_quirk 0
+ledger cap max_texel_buffer_elements 65536
+ledger cap max_viewports 1
+ledger cap max_geometry_output_vertices 0
+ledger cap max_geometry_total_output_components 0
+ledger cap max_texture_gather_components 0
+ledger cap max_vertex_streams 0
+ledger cap video_memory 0
+ledger cap max_vertex_attrib_stride 2048
+ledger cap max_shader_patch_varyings 0
+ledger cap shader_buffer_offset_alignment 0
+ledger cap max_window_rectangles 0
+ledger cap viewport_subpixel_bits 0
+ledger cap rasterizer_subpixel_bits 4
+ledger cap mixed_color_depth_bits 1
+ledger cap fbfetch 0
+ledger cap blend_equation_advanced 0
+ledger cap sparse_buffer_page_size 0
+ledger cap max_combined_shader_output_resources 0
+ledger cap framebuffer_msaa_constraints 0
+ledger cap context_priority_mask 0
+ledger cap constbuf0_flags 0
+ledger cap max_conservative_raster_subpixel_precision_bias 0
+ledger cap max_gs_invocations 32
+ledger cap max_shader_buffer_size 134217728
+ledger cap max_combined_shader_buffers 0
+ledger cap max_combined_image_uniforms 0
+ledger cap max_combined_hw_atomic_counters 0
+ledger cap max_combined_hw_atomic_counter_buffers 0
+ledger cap max_texture_upload_memory_budget 0
+ledger cap max_vertex_element_src_offset 2047
+ledger cap max_varyings 8
+ledger cap ignored_output_varyings 0x0110df88000000000000003c000000000110df88000000000110df88000000000000000000000000000000000000000000000000000000000110df8800000000
+ledger cap dmabuf 3
+ledger cap clip_planes 0
+ledger cap max_vertex_buffers 32
+ledger cap gl_begin_end_buffer_size 524288
+ledger cap glsl_zero_init 0
+ledger cap max_texture_mb 1024
+ledger cap supported_prim_modes 1023
+ledger cap supported_prim_modes_with_restart 0
+ledger cap max_sparse_texture_size 0
+ledger cap max_sparse_3d_texture_size 0
+ledger cap max_sparse_array_texture_layers 0
+ledger cap max_constant_buffer_size 0
+ledger cap query_timestamp_bits 64
+ledger cap shader_subgroup_size 0
+ledger cap shader_subgroup_supported_stages 0
+ledger cap shader_subgroup_supported_features 0
+ledger cap shader_pixel_local_storage_size 0
+ledger cap shader_pixel_local_storage_fast_size 0
+ledger cap multiview 0
+ledger cap max_label_length 256
+ledger cap max_timeline_semaphore_difference 0
+ledger cap map_client_pointer 0
+ledger cap min_vma 0
+ledger cap max_vma 0
+ledger cap hw_clear_buffer_sizes 0
+ledger cap device_type 1
+ledger cap vertex_input_alignment 0
+ledger cap endianness 0
+ledger cap point_size_fixed 2
+ledger cap min_line_width 1.0f
+ledger cap min_line_width_aa 1.0f
+ledger cap max_line_width 16.0f
+ledger cap max_line_width_aa 1.0f
+ledger cap line_width_granularity 0.1f
+ledger cap min_point_size 1.0f
+ledger cap min_point_size_aa 1.0f
+ledger cap max_point_size 16.0f
+ledger cap max_point_size_aa 1.0f
+ledger cap point_size_granularity 0.1f
+ledger cap max_texture_anisotropy 0.0f
+ledger cap max_texture_lod_bias 3.875f
+ledger cap min_conservative_raster_dilate 0.0f
+ledger cap max_conservative_raster_dilate 0.0f
+ledger cap conservative_raster_dilate_granularity 0.0f
+ledger cap mesh 0
+ledger shader-cap vertex max_instructions 192
+ledger shader-cap vertex max_alu_instructions 192
+ledger shader-cap vertex max_tex_instructions 2147483647
+ledger shader-cap vertex max_tex_indirections 2147483647
+ledger shader-cap vertex max_control_flow_depth 32
+ledger shader-cap vertex max_inputs 32
+ledger shader-cap vertex max_outputs 32
+ledger shader-cap vertex max_const_buffer0_size 65536
+ledger shader-cap vertex max_const_buffers 1
+ledger shader-cap vertex max_temps 48
+ledger shader-cap vertex max_texture_samplers 8
+ledger shader-cap vertex max_sampler_views 8
+ledger shader-cap vertex max_shader_buffers 0
+ledger shader-cap vertex max_shader_images 0
+ledger shader-cap vertex max_hw_atomic_counters 0
+ledger shader-cap vertex max_hw_atomic_counter_buffers 0
+ledger shader-cap vertex supported_irs 2
+ledger shader-cap vertex cont_supported true
+ledger shader-cap vertex indirect_temp_addr true
+ledger shader-cap vertex indirect_const_addr true
+ledger shader-cap vertex subroutines true
+ledger shader-cap vertex integers true
+ledger shader-cap vertex int64_atomics false
+ledger shader-cap vertex fp16 false
+ledger shader-cap vertex fp16_derivatives false
+ledger shader-cap vertex fp16_const_buffers false
+ledger shader-cap vertex fp16_no_denorms false
+ledger shader-cap vertex int16 false
+ledger shader-cap vertex glsl_16bit_consts false
+ledger shader-cap vertex glsl_16bit_load_dst false
+ledger shader-cap vertex tgsi_sqrt_supported true
+ledger shader-cap vertex tgsi_any_inout_decl_range true
+ledger shader-cap fragment max_instructions 384
+ledger shader-cap fragment max_alu_instructions 384
+ledger shader-cap fragment max_tex_instructions 384
+ledger shader-cap fragment max_tex_indirections 8
+ledger shader-cap fragment max_control_flow_depth 0
+ledger shader-cap fragment max_inputs 10
+ledger shader-cap fragment max_outputs 1
+ledger shader-cap fragment max_const_buffer0_size 16384
+ledger shader-cap fragment max_const_buffers 1
+ledger shader-cap fragment max_temps 64
+ledger shader-cap fragment max_texture_samplers 8
+ledger shader-cap fragment max_sampler_views 8
+ledger shader-cap fragment max_shader_buffers 0
+ledger shader-cap fragment max_shader_images 0
+ledger shader-cap fragment max_hw_atomic_counters 0
+ledger shader-cap fragment max_hw_atomic_counter_buffers 0
+ledger shader-cap fragment supported_irs 2
+ledger shader-cap fragment cont_supported false
+ledger shader-cap fragment indirect_temp_addr true
+ledger shader-cap fragment indirect_const_addr true
+ledger shader-cap fragment subroutines false
+ledger shader-cap fragment integers true
+ledger shader-cap fragment int64_atomics false
+ledger shader-cap fragment fp16 false
+ledger shader-cap fragment fp16_derivatives false
+ledger shader-cap fragment fp16_const_buffers false
+ledger shader-cap fragment fp16_no_denorms false
+ledger shader-cap fragment int16 false
+ledger shader-cap fragment glsl_16bit_consts false
+ledger shader-cap fragment glsl_16bit_load_dst false
+ledger shader-cap fragment tgsi_sqrt_supported false
+ledger shader-cap fragment tgsi_any_inout_decl_range false
+ledger format buffer PIPE_FORMAT_R64_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64G64_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64G64B64_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64G64B64A64_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64A64_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64A64_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64G64_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64G64B64_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64G64B64A64_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64A64_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64A64_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64G64_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64G64B64_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R64G64B64A64_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64A64_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R64G64B64A64_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32_FLOAT vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32_FLOAT vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32_FLOAT vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_FLOAT vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R32_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R32_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R32_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R32_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32_FIXED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32_FIXED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32_FIXED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32_FIXED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32_FIXED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_FIXED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_FIXED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32_FIXED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32_FIXED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_FIXED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_FIXED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32_FIXED vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_FIXED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_FIXED index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_FIXED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32A32_FIXED vertex-state 0
+ledger format buffer PIPE_FORMAT_R16_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R16_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R16_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R16_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16A16_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_USCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SSCALED vertex-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_UNORM vertex-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10A2_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_SSCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_SSCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10A2_SSCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R11G11B10_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R11G11B10_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R11G11B10_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_U8Y8V8Y8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_U8Y8V8Y8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_U8Y8V8Y8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_V8Y8U8Y8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_V8Y8U8Y8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_V8Y8U8Y8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8U8Y8V8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8U8Y8V8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8U8Y8V8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8V8Y8U8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8V8Y8U8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8V8Y8U8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A8Y8U8V8_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A8Y8U8V8_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8Y8U8V8_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X8Y8U8V8_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X8Y8U8V8_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X8Y8U8V8_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_V8_U8_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_V8_U8_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_V8_U8_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_V8_U8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_V8_U8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_V8_U8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_U8V8_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8V8_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8V8_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_V8U8_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_V8U8_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_V8U8_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_400_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_400_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_400_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y10_U10V10_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y10_U10V10_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y10_U10V10_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y10_U10V10_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y10_U10V10_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y10_U10V10_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y16_U16V16_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16V16_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16V16_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_U8V8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8V8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8V8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_V8U8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_V8U8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_V8U8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_U8V8_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8V8_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8V8_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_V8U8_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_V8U8_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_V8U8_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_440_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_440_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8_U8_V8_440_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y10X6_U10X6_V10X6_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y10X6_U10X6_V10X6_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y10X6_U10X6_V10X6_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y12X4_U12X4_V12X4_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y12X4_U12X4_V12X4_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y12X4_U12X4_V12X4_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y16_U16_V16_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16_V16_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16_V16_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y10X6_U10X6_V10X6_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y10X6_U10X6_V10X6_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y10X6_U10X6_V10X6_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y12X4_U12X4_V12X4_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y12X4_U12X4_V12X4_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y12X4_U12X4_V12X4_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y16_U16_V16_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16_V16_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16_V16_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y10X6_U10X6_V10X6_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y10X6_U10X6_V10X6_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y10X6_U10X6_V10X6_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y12X4_U12X4_V12X4_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y12X4_U12X4_V12X4_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y12X4_U12X4_V12X4_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y16_U16_V16_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16_V16_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16_V16_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y16_U16V16_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16V16_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16V16_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X6Y10_X6U10X6V10_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X6Y10_X6U10X6V10_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X6Y10_X6U10X6V10_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X4Y12_X4U12X4V12_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X4Y12_X4U12X4V12_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X4Y12_X4U12X4V12_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y16_U16V16_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16V16_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y16_U16V16_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X6Y10_X6U10X6V10_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X6Y10_X6U10X6V10_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X6Y10_X6U10X6V10_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y10Y10Y10X2_U10V10U10X2V10U10V10X2_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y10Y10Y10X2_U10V10U10X2V10U10V10X2_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y10Y10Y10X2_U10V10U10X2V10U10V10X2_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X6Y10X6U10X6Y10X6V10_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X6Y10X6U10X6Y10X6V10_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X6Y10X6U10X6Y10X6V10_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X4Y12X4U12X4Y12X4V12_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X4Y12X4U12X4Y12X4V12_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X4Y12X4U12X4Y12X4V12_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y16U16Y16V16_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Y16U16Y16V16_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y16U16Y16V16_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_U10Y10V10A2_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_U10Y10V10A2_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_U10Y10V10A2_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X4U12X4Y12X4V12X4A12_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X4U12X4Y12X4V12X4A12_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X4U12X4Y12X4V12X4A12_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_U16Y16V16A16_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_U16Y16V16A16_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_U16Y16V16A16_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Y8U8V8_420_UNORM_PACKED index-buffer 0
+ledger format buffer PIPE_FORMAT_Y8U8V8_420_UNORM_PACKED constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y8U8V8_420_UNORM_PACKED vertex-state 0
+ledger format buffer PIPE_FORMAT_Y10U10V10_420_UNORM_PACKED index-buffer 0
+ledger format buffer PIPE_FORMAT_Y10U10V10_420_UNORM_PACKED constant-buffer 0
+ledger format buffer PIPE_FORMAT_Y10U10V10_420_UNORM_PACKED vertex-state 0
+ledger format buffer PIPE_FORMAT_DXT1_RGB index-buffer 0
+ledger format buffer PIPE_FORMAT_DXT1_RGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_DXT1_RGB vertex-state 0
+ledger format buffer PIPE_FORMAT_DXT1_RGBA index-buffer 0
+ledger format buffer PIPE_FORMAT_DXT1_RGBA constant-buffer 0
+ledger format buffer PIPE_FORMAT_DXT1_RGBA vertex-state 0
+ledger format buffer PIPE_FORMAT_DXT3_RGBA index-buffer 0
+ledger format buffer PIPE_FORMAT_DXT3_RGBA constant-buffer 0
+ledger format buffer PIPE_FORMAT_DXT3_RGBA vertex-state 0
+ledger format buffer PIPE_FORMAT_DXT5_RGBA index-buffer 0
+ledger format buffer PIPE_FORMAT_DXT5_RGBA constant-buffer 0
+ledger format buffer PIPE_FORMAT_DXT5_RGBA vertex-state 0
+ledger format buffer PIPE_FORMAT_DXT1_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_DXT1_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_DXT1_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_DXT1_SRGBA index-buffer 0
+ledger format buffer PIPE_FORMAT_DXT1_SRGBA constant-buffer 0
+ledger format buffer PIPE_FORMAT_DXT1_SRGBA vertex-state 0
+ledger format buffer PIPE_FORMAT_DXT3_SRGBA index-buffer 0
+ledger format buffer PIPE_FORMAT_DXT3_SRGBA constant-buffer 0
+ledger format buffer PIPE_FORMAT_DXT3_SRGBA vertex-state 0
+ledger format buffer PIPE_FORMAT_DXT5_SRGBA index-buffer 0
+ledger format buffer PIPE_FORMAT_DXT5_SRGBA constant-buffer 0
+ledger format buffer PIPE_FORMAT_DXT5_SRGBA vertex-state 0
+ledger format buffer PIPE_FORMAT_RGTC1_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_RGTC1_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_RGTC1_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_RGTC1_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_RGTC1_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_RGTC1_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_RGTC2_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_RGTC2_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_RGTC2_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_RGTC2_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_RGTC2_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_RGTC2_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_LATC1_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_LATC1_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_LATC1_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_LATC1_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_LATC1_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_LATC1_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_LATC2_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_LATC2_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_LATC2_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_LATC2_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_LATC2_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_LATC2_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC1_RGB8 index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC1_RGB8 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC1_RGB8 vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC2_RGB8 index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_RGB8 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_RGB8 vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC2_RGB8A1 index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_RGB8A1 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_RGB8A1 vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC2_RGBA8 index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_RGBA8 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_RGBA8 vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC2_R11_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_R11_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_R11_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC2_R11_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_R11_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_R11_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC2_RG11_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_RG11_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_RG11_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC2_RG11_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_RG11_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_RG11_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC2_SRGB8 index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_SRGB8 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_SRGB8 vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC2_SRGB8A1 index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_SRGB8A1 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_SRGB8A1 vertex-state 0
+ledger format buffer PIPE_FORMAT_ETC2_SRGBA8 index-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_SRGBA8 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ETC2_SRGBA8 vertex-state 0
+ledger format buffer PIPE_FORMAT_BPTC_RGBA_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_BPTC_RGBA_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_BPTC_RGBA_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_BPTC_RGB_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_BPTC_RGB_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_BPTC_RGB_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_BPTC_RGB_UFLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_BPTC_RGB_UFLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_BPTC_RGB_UFLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_BPTC_SRGBA index-buffer 0
+ledger format buffer PIPE_FORMAT_BPTC_SRGBA constant-buffer 0
+ledger format buffer PIPE_FORMAT_BPTC_SRGBA vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_8x5 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x5 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x5 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_8x6 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x6 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x6 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_8x8 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x8 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x8 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x5 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x5 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x5 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x6 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x6 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x6 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x8 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x8 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x8 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x10 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x10 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x10 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_12x10 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x10 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x10 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_12x12 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x12 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x12 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_3x3x3 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_3x3x3 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_3x3x3 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_4x3x3 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x3x3 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x3x3 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x3 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x3 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x3 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x4 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x4 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x4 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4x4 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4x4 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4x4 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x4 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x4 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x4 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x5 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x5 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x5 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5x5 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5x5 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5x5 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x5 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x5 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x5 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x6 index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x6 constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x6 vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_8x5_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x5_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x5_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_8x6_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x6_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x6_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_8x8_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x8_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x8_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x5_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x5_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x5_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x6_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x6_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x6_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x8_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x8_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x8_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x10_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x10_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x10_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_12x10_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x10_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x10_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_12x12_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x12_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x12_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_8x5_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x5_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x5_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_8x6_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x6_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x6_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_8x8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_8x8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x5_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x5_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x5_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x6_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x6_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x6_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_10x10_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x10_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_10x10_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_12x10_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x10_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x10_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_12x12_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x12_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_12x12_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_3x3x3_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_3x3x3_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_3x3x3_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_4x3x3_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x3x3_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x3x3_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x3_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x3_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x3_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x4_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x4_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_4x4x4_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4x4_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4x4_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x4x4_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x4_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x4_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x4_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x5_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x5_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_5x5x5_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5x5_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5x5_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x5x5_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x5_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x5_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x5_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x6_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x6_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ASTC_6x6x6_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ATC_RGB index-buffer 0
+ledger format buffer PIPE_FORMAT_ATC_RGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_ATC_RGB vertex-state 0
+ledger format buffer PIPE_FORMAT_ATC_RGBA_EXPLICIT index-buffer 0
+ledger format buffer PIPE_FORMAT_ATC_RGBA_EXPLICIT constant-buffer 0
+ledger format buffer PIPE_FORMAT_ATC_RGBA_EXPLICIT vertex-state 0
+ledger format buffer PIPE_FORMAT_ATC_RGBA_INTERPOLATED index-buffer 0
+ledger format buffer PIPE_FORMAT_ATC_RGBA_INTERPOLATED constant-buffer 0
+ledger format buffer PIPE_FORMAT_ATC_RGBA_INTERPOLATED vertex-state 0
+ledger format buffer PIPE_FORMAT_FXT1_RGB index-buffer 0
+ledger format buffer PIPE_FORMAT_FXT1_RGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_FXT1_RGB vertex-state 0
+ledger format buffer PIPE_FORMAT_FXT1_RGBA index-buffer 0
+ledger format buffer PIPE_FORMAT_FXT1_RGBA constant-buffer 0
+ledger format buffer PIPE_FORMAT_FXT1_RGBA vertex-state 0
+ledger format buffer PIPE_FORMAT_S8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_S8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_S8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_Z16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Z16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Z16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Z16_UNORM_S8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_Z16_UNORM_S8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_Z16_UNORM_S8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_Z32_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Z32_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Z32_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Z32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_Z32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_Z32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_Z24_UNORM_S8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_Z24_UNORM_S8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_Z24_UNORM_S8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_S8_UINT_Z24_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_S8_UINT_Z24_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_S8_UINT_Z24_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X24S8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_X24S8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_X24S8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_S8X24_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_S8X24_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_S8X24_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_Z24X8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_Z24X8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_Z24X8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X8Z24_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X8Z24_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X8Z24_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Z24_UNORM_PACKED index-buffer 0
+ledger format buffer PIPE_FORMAT_Z24_UNORM_PACKED constant-buffer 0
+ledger format buffer PIPE_FORMAT_Z24_UNORM_PACKED vertex-state 0
+ledger format buffer PIPE_FORMAT_Z32_FLOAT_S8X24_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_Z32_FLOAT_S8X24_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_Z32_FLOAT_S8X24_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_X32_S8X24_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_X32_S8X24_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_X32_S8X24_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R5G5B5A1_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R5G5B5A1_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R5G5B5A1_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R5G5B5X1_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R5G5B5X1_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R5G5B5X1_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B5G5R5X1_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B5G5R5X1_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B5G5R5X1_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B5G5R5A1_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B5G5R5A1_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B5G5R5A1_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X1B5G5R5_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X1B5G5R5_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X1B5G5R5_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A1R5G5B5_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A1R5G5B5_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A1R5G5B5_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X1R5G5B5_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X1R5G5B5_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X1R5G5B5_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A1B5G5R5_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A1B5G5R5_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A1B5G5R5_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R4G4B4A4_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R4G4B4A4_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R4G4B4A4_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R4G4B4X4_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R4G4B4X4_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R4G4B4X4_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B4G4R4A4_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B4G4R4A4_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B4G4R4A4_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B4G4R4X4_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B4G4R4X4_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B4G4R4X4_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A4R4G4B4_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A4R4G4B4_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A4R4G4B4_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A4B4G4R4_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A4B4G4R4_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A4B4G4R4_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R5G6B5_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R5G6B5_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R5G6B5_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B5G6R5_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B5G6R5_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B5G6R5_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A2R10G10B10_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A2R10G10B10_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A2R10G10B10_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A2B10G10R10_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A2B10G10R10_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A2B10G10R10_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R3G3B2_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R3G3B2_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R3G3B2_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B2G3R3_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B2G3R3_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B2G3R3_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_L8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_L8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_L8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_I8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_I8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_I8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_L4A4_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_L4A4_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_L4A4_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_L8A8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_L8A8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_L8A8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_L16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_L16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_L16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_I16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_I16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_I16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_L16A16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_L16A16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_L16A16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_L8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_L8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_L8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_L8A8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_L8A8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_L8A8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_I8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_I8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_I8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_L16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_L16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_L16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_L16A16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_L16A16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_L16A16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_I16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_I16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_I16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A16_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_A16_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A16_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_L16_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_L16_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L16_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_L16A16_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_L16A16_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L16A16_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_I16_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_I16_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_I16_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_A32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_A32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_L32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_L32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_L32A32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_L32A32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L32A32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_I32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_I32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_I32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_L8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_L8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_L8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_L8A8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_L8A8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_L8A8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8A8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8A8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8R8X8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_X8R8G8B8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_R8SG8SB8UX8U_NORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8SG8SB8UX8U_NORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8SG8SB8UX8U_NORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R10SG10SB10SA2U_NORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R10SG10SB10SA2U_NORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10SG10SB10SA2U_NORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R5SG5SB6U_NORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R5SG5SB6U_NORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R5SG5SB6U_NORM vertex-state 0
+ledger format buffer PIPE_FORMAT_Z24_UNORM_S8_UINT_AS_R8G8B8A8 index-buffer 0
+ledger format buffer PIPE_FORMAT_Z24_UNORM_S8_UINT_AS_R8G8B8A8 constant-buffer 0
+ledger format buffer PIPE_FORMAT_Z24_UNORM_S8_UINT_AS_R8G8B8A8 vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8_B8G8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_B8G8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_B8G8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G8R8_G8B8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G8R8_G8B8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G8R8_G8B8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G8R8_B8R8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G8R8_B8R8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G8R8_B8R8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8_R8B8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_R8B8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8_R8B8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B8R8_G8R8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B8R8_G8R8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8R8_G8R8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8B8_R8G8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8B8_R8G8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8B8_R8G8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G8B8_G8R8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G8B8_G8R8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G8B8_G8R8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B8G8_R8G8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8_R8G8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B8G8_R8G8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16_R16B16_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_R16B16_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16_R16B16_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X6R10X6G10_X6R10X6B10_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X6R10X6G10_X6R10X6B10_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X6R10X6G10_X6R10X6B10_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R9G9B9E5_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R9G9B9E5_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R9G9B9E5_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R1_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R1_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R1_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8Bx_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8Bx_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8Bx_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_USCALED index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_USCALED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_USCALED vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10X2_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_G8B8_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_G8B8_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_G8B8_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_B8G8_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_B8G8_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_B8G8_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G8_B8R8_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G8_B8R8_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G8_B8R8_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_G8B8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_G8B8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_G8B8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_B8G8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_B8G8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_B8G8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G8_B8R8_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G8_B8R8_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G8_B8R8_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R10_G10B10_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R10_G10B10_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10_G10B10_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R10_G10B10_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R10_G10B10_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10_G10B10_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_G8_B8_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_G8_B8_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_G8_B8_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_B8_G8_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_B8_G8_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_B8_G8_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G8_B8_R8_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G8_B8_R8_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G8_B8_R8_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8_G8_B8_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8_G8_B8_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8_G8_B8_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X4G12_X4B12X4R12_420_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X4G12_X4B12X4R12_420_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X4G12_X4B12X4R12_420_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X6G10_X6B10X6R10_422_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X6G10_X6B10X6R10_422_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X6G10_X6B10X6R10_422_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G8_B8R8_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G8_B8R8_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G8_B8R8_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X6G10_X6B10X6R10_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X6G10_X6B10X6R10_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X6G10_X6B10X6R10_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X4G12_X4B12X4R12_444_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X4G12_X4B12X4R12_444_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X4G12_X4B12X4R12_444_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8_420_UNORM_PACKED index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_420_UNORM_PACKED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8_420_UNORM_PACKED vertex-state 0
+ledger format buffer PIPE_FORMAT_R10G10B10_420_UNORM_PACKED index-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10_420_UNORM_PACKED constant-buffer 0
+ledger format buffer PIPE_FORMAT_R10G10B10_420_UNORM_PACKED vertex-state 0
+ledger format buffer PIPE_FORMAT_X6R10X6G10X6B10X6A10_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X6R10X6G10X6B10X6A10_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X6R10X6G10X6B10X6A10_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X6R10_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X6R10_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X6R10_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X6R10X6G10_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X6R10X6G10_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X6R10X6G10_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X4R12_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X4R12_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X4R12_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X4R12X4G12_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X4R12X4G12_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X4R12X4G12_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A4R4_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A4R4_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A4R4_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R4A4_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R4A4_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R4A4_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8A8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8A8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8A8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A8R8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_I8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_I8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_I8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L8A8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L8A8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L8A8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_I8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_I8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_I8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L8A8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L8A8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L8A8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A16_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A16_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A16_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_I16_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_I16_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_I16_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L16_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L16_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L16_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L16A16_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L16A16_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L16A16_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_I16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_I16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_I16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L16A16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L16A16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L16A16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A32_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A32_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A32_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_I32_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_I32_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_I32_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L32_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L32_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L32_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L32A32_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L32A32_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L32A32_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A32_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A32_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A32_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_I32_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_I32_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_I32_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L32_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L32_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L32_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_L32A32_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_L32A32_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_L32A32_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8R8G8B8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A2R10G10B10_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A2R10G10B10_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A2R10G10B10_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A2B10G10R10_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A2B10G10R10_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A2B10G10R10_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R5G6B5_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R5G6B5_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R5G6B5_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B5G6R5_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B5G6R5_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B5G6R5_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R3G3B2_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R3G3B2_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R3G3B2_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B2G3R3_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B2G3R3_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B2G3R3_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R4G4B4A4_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R4G4B4A4_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R4G4B4A4_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B4G4R4A4_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B4G4R4A4_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B4G4R4A4_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A4R4G4B4_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A4R4G4B4_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A4R4G4B4_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A4B4G4R4_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A4B4G4R4_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A4B4G4R4_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A1R5G5B5_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A1R5G5B5_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A1R5G5B5_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A1B5G5R5_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A1B5G5R5_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A1B5G5R5_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R5G5B5A1_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R5G5B5A1_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R5G5B5A1_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B5G5R5A1_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B5G5R5A1_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B5G5R5A1_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8G8B8X8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B10G10R10X2_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10X2_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10X2_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B10G10R10X2_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10X2_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10X2_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_B10G10R10X2_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10X2_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_B10G10R10X2_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16G16B16X16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32X32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32X32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32X32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32X32_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32X32_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32X32_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32G32B32X32_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32X32_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32G32B32X32_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8A8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R8A8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8A8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16A16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16A16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16A16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16A16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_R16A16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16A16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_R16A16_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16A16_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16A16_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32A32_FLOAT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32A32_FLOAT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32A32_FLOAT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8A8_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8A8_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8A8_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R8A8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R8A8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R8A8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16A16_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16A16_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16A16_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R16A16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R16A16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R16A16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32A32_UINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32A32_UINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32A32_UINT vertex-state 0
+ledger format buffer PIPE_FORMAT_R32A32_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_R32A32_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_R32A32_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_B5G6R5_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_B5G6R5_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_B5G6R5_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_R5G6B5_SRGB index-buffer 0
+ledger format buffer PIPE_FORMAT_R5G6B5_SRGB constant-buffer 0
+ledger format buffer PIPE_FORMAT_R5G6B5_SRGB vertex-state 0
+ledger format buffer PIPE_FORMAT_G8R8_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G8R8_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G8R8_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G8R8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G8R8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G8R8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G8R8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_G8R8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_G8R8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_G16R16_UNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G16R16_UNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G16R16_UNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G16R16_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_G16R16_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_G16R16_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_G16R16_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_G16R16_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_G16R16_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_A8B8G8R8_SINT vertex-state 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_SNORM index-buffer 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_SNORM constant-buffer 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_SNORM vertex-state 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_SINT index-buffer 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_SINT constant-buffer 0
+ledger format buffer PIPE_FORMAT_X8B8G8R8_SINT vertex-state 0
+ledger format texture-1d PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
+ledger format texture-1d PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
+ledger format texture-1d PIPE_FORMAT_B8G8R8A8_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B8G8R8A8_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_Z24_UNORM_S8_UINT depth-stencil 0
+ledger format texture-1d PIPE_FORMAT_Z24_UNORM_S8_UINT sampler-view 0
+ledger format texture-1d PIPE_FORMAT_Z24X8_UNORM depth-stencil 0
+ledger format texture-1d PIPE_FORMAT_Z24X8_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_B5G5R5X1_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B5G5R5X1_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_B5G5R5A1_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B5G5R5A1_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_B4G4R4A4_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B4G4R4A4_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_B5G6R5_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B5G6R5_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_L8_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_A8_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_I8_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_L8A8_UNORM sampler-view 0
+ledger format texture-1d PIPE_FORMAT_B8G8R8A8_SRGB sampler-view 0
+ledger format texture-1d PIPE_FORMAT_B8G8R8X8_SRGB sampler-view 0
+ledger format texture-2d PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
+ledger format texture-2d PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
+ledger format texture-2d PIPE_FORMAT_R8_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_R8_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_R8G8_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_R8G8_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM display-target 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM scanout 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM shared 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM linear 0
+ledger format texture-2d PIPE_FORMAT_DXT1_RGB sampler-view 0
+ledger format texture-2d PIPE_FORMAT_DXT1_RGBA sampler-view 0
+ledger format texture-2d PIPE_FORMAT_DXT3_RGBA sampler-view 0
+ledger format texture-2d PIPE_FORMAT_DXT5_RGBA sampler-view 0
+ledger format texture-2d PIPE_FORMAT_Z16_UNORM depth-stencil 0
+ledger format texture-2d PIPE_FORMAT_Z16_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_Z24_UNORM_S8_UINT depth-stencil 0
+ledger format texture-2d PIPE_FORMAT_Z24_UNORM_S8_UINT sampler-view 0
+ledger format texture-2d PIPE_FORMAT_Z24X8_UNORM depth-stencil 0
+ledger format texture-2d PIPE_FORMAT_Z24X8_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM display-target 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM scanout 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM shared 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM linear 0
+ledger format texture-2d PIPE_FORMAT_B5G5R5X1_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B5G5R5X1_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_B5G5R5A1_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B5G5R5A1_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_B4G4R4A4_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B4G4R4A4_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_B5G6R5_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B5G6R5_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_L8_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_A8_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_A8_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_I8_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_L8A8_UNORM sampler-view 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8A8_SRGB sampler-view 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8X8_SRGB sampler-view 0
+ledger format texture-rect PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
+ledger format texture-rect PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
+ledger format texture-rect PIPE_FORMAT_B8G8R8A8_UNORM render-target 0
+ledger format texture-rect PIPE_FORMAT_B8G8R8A8_UNORM sampler-view 0
+ledger format texture-rect PIPE_FORMAT_Z24_UNORM_S8_UINT depth-stencil 0
+ledger format texture-rect PIPE_FORMAT_Z24_UNORM_S8_UINT sampler-view 0
+ledger format texture-rect PIPE_FORMAT_Z24X8_UNORM depth-stencil 0
+ledger format texture-rect PIPE_FORMAT_Z24X8_UNORM sampler-view 0
+ledger format texture-rect PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
+ledger format texture-rect PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
+ledger format texture-cube PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
+ledger format texture-cube PIPE_FORMAT_B8G8R8A8_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B8G8R8A8_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_DXT1_RGB sampler-view 0
+ledger format texture-cube PIPE_FORMAT_DXT1_RGBA sampler-view 0
+ledger format texture-cube PIPE_FORMAT_DXT3_RGBA sampler-view 0
+ledger format texture-cube PIPE_FORMAT_DXT5_RGBA sampler-view 0
+ledger format texture-cube PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_B5G5R5X1_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B5G5R5X1_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_B5G5R5A1_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B5G5R5A1_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_B4G4R4A4_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B4G4R4A4_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_B5G6R5_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B5G6R5_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_L8_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_A8_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_I8_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_L8A8_UNORM sampler-view 0
+ledger format texture-cube PIPE_FORMAT_B8G8R8A8_SRGB sampler-view 0
+ledger format texture-cube PIPE_FORMAT_B8G8R8X8_SRGB sampler-view 0
+ledger format texture-3d PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
+ledger format texture-3d PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
+ledger format texture-3d PIPE_FORMAT_B8G8R8A8_UNORM render-target 0
+ledger format texture-3d PIPE_FORMAT_B8G8R8A8_UNORM sampler-view 0
+ledger format texture-3d PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
+ledger format texture-3d PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
+ledger format texture-3d PIPE_FORMAT_L8_UNORM sampler-view 0
+ledger format texture-3d PIPE_FORMAT_I8_UNORM sampler-view 0
+ledger format texture-3d PIPE_FORMAT_L8A8_UNORM sampler-view 0
+ledger format texture-3d PIPE_FORMAT_B8G8R8A8_SRGB sampler-view 0
+ledger format texture-3d PIPE_FORMAT_B8G8R8X8_SRGB sampler-view 0

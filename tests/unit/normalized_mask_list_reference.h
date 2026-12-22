@@ -140,31 +140,6 @@ static inline int mask_reference_equal(const uint8_t *actual, const uint8_t *exp
         bound ? 0x200002a0u : 0, bound ? 0x00010a04u : 0, bound ? 0x00210b04u : 0x00200000u);
 }
 
-static void mask_binding(const struct sgx535_normalized_color0_background_image *p,
-                         struct sgx535_task_launch_binding *b, struct sgx535_background_binding *bb)
-{
-    const uint32_t va[8] = {0x20000000, 0x40000000, 0x40001000, 0x40002000,
-                            0x40003000, 0x42005000, 0x40005000, 0x30000000};
-    memset(b, 0, sizeof(*b));
-    memset(bb, 0, sizeof(*bb));
-    b->epoch = 37;
-    b->bank_index[0] = 3;
-    b->bank_index[1] = 4;
-    for (unsigned i = 0; i < 8; i++)
-        b->roles[i] = (struct sgx535_task_launch_role){
-            101 + i, va[i], p->foreground.packet.requirements[i].minimum_bytes,
-            p->foreground.packet.requirements[i].access, 0};
-    bb->epoch = 37;
-    bb->fragment_bank_index = 4;
-    bb->pds_exec_base = 0x20000000;
-    bb->bif_3d_req_base = 0x30000000;
-    bb->parameter_storage_id = 108;
-    bb->parameter_va = 0x30000000;
-    bb->parameter_bytes = 0x2000000;
-    bb->resources[0] = (struct sgx535_background_resource){103, 0x40001000, 4096, 1, 1, {0, 0}};
-    bb->resources[1] = (struct sgx535_background_resource){101, 0x20000000, 4096, 2, 1, {0, 0}};
-    bb->resources[2] = (struct sgx535_background_resource){109, 0x32000000, 4096, 3, 1, {0, 0}};
-}
 static void mask_background_literal(uint8_t bytes[192], uint32_t color, int bound)
 {
     uint32_t w[48] = {0};

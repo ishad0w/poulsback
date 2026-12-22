@@ -1,0 +1,36 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: xfwm4
+Source: https://gitlab.xfce.org/xfce/xfwm4
+Comment: Built from the upstream release archive with the patch in the Poulsback
+ repository (packaging/patches/xfwm4). The patches are copyright 2026 ishad0w and
+ the poulsback contributors and are distributed under the same licence as xfwm4.
+ .
+ Written offer (GNU GPL version 2, section 3(b)): for at least three years from
+ the date this package version was published, the Poulsback project will give any
+ third party, for a charge no more than the cost of physically performing source
+ distribution, a complete machine-readable copy of the corresponding source code
+ of this package (the upstream release archive, the Poulsback patches, and the
+ build scripts and configuration it was built with), to be distributed under the
+ terms of sections 1 and 2 of that licence, on a medium customarily used for
+ software interchange. Write to Alex <alex@kmn.io> and name the package and its
+ version.
+ .
+ The same source is attached to the release of this version at
+ https://github.com/ishad0w/poulsback/releases
+
+Files: *
+Copyright: 2002-2026 Olivier Fourdan and the Xfce development team
+License: GPL-2+
+
+License: GPL-2+
+ This program is free software; you can redistribute it and/or modify it under the terms of the GNU
+ General Public License as published by the Free Software Foundation; either version 2 of the License,
+ or (at your option) any later version.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+ the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public
+ License for more details.
+ .
+ On Debian systems, the complete text of the GNU General Public License version 2 can be found in
+ "/usr/share/common-licenses/GPL-2".
+ On other systems, it is in the file GPL-2 beside this copyright file.

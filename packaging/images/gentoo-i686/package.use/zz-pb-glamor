@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+# Glamor: Mesa without LLVM, xorg-server with udev (image and apps).
+dev-util/spirv-tools -test
+media-libs/libepoxy X -test
+media-libs/mesa X proprietary-codecs wayland zstd -debug -llvm -lm-sensors -sysprof -test -unwind -vaapi -valgrind -vulkan
+x11-base/xorg-server udev xorg -debug -elogind -minimal -suid -systemd -test -unwind -xcsecurity -xephyr -xnest -xvfb

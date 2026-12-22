@@ -1,0 +1,109 @@
+Description: Mark the window images a Wayland compositor shows (Wayland EGL windows, Xwayland DRI3 back buffers) with a vendor use that reaches creation as PIPE_BIND_CUSTOM.
+Forwarded: not-needed
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -1329,7 +1329,8 @@
+    if (dri2_surf->back == NULL)
+       return -1;
+ 
+-   use_flags = __DRI_IMAGE_USE_SHARE | __DRI_IMAGE_USE_BACKBUFFER;
++   use_flags = __DRI_IMAGE_USE_SHARE | __DRI_IMAGE_USE_BACKBUFFER |
++               __DRI_IMAGE_USE_POULSBACK_WL_WINDOW;
+ 
+    if (dri2_surf->base.ProtectedContent) {
+       /* Protected buffers can't be read from another GPU */
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -884,6 +884,9 @@
+       tex_usage |= PIPE_BIND_SCANOUT;
+    if (use & __DRI_IMAGE_USE_SHARE)
+       tex_usage |= PIPE_BIND_SHARED;
++   /* poulsback: a window image a Wayland compositor shows reaches creation, where the driver picks the pages */
++   if (use & __DRI_IMAGE_USE_POULSBACK_WL_WINDOW)
++      tex_usage |= PIPE_BIND_CUSTOM;
+    if (use & __DRI_IMAGE_USE_LINEAR)
+       tex_usage |= PIPE_BIND_LINEAR;
+    if (use & __DRI_IMAGE_USE_CURSOR) {
+--- a/src/gallium/frontends/dri/loader_dri3_helper.c
++++ b/src/gallium/frontends/dri/loader_dri3_helper.c
+@@ -28,6 +28,7 @@
+ 
+ #include <X11/xshmfence.h>
+ #include <xcb/xcb.h>
++#include <xcb/xcbext.h>
+ #include <xcb/dri3.h>
+ #include <xcb/present.h>
+ #include <xcb/xfixes.h>
+@@ -406,6 +407,12 @@
+    draw->dri_screen_display_gpu = dri_screen_display_gpu;
+    draw->multiplanes_available = multiplanes_available;
+    draw->prefer_back_buffer_reuse = prefer_back_buffer_reuse;
++   /* poulsback: Xwayland (23.1 and later) has the XWAYLAND extension; libxcb
++    * caches the answer per connection */
++   static xcb_extension_t poulsback_xwayland = {"XWAYLAND", 0};
++   const xcb_query_extension_reply_t *xwayland =
++      type == LOADER_DRI3_DRAWABLE_WINDOW ? xcb_get_extension_data(conn, &poulsback_xwayland) : NULL;
++   draw->poulsback_wl_shown = xwayland && xwayland->present;
+    draw->queries_buffer_age = false;
+ 
+    draw->have_back = 0;
+@@ -1417,7 +1424,7 @@
+  */
+ static struct loader_dri3_buffer *
+ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
+-                         int width, int height, int depth)
++                         int width, int height, int depth, bool back)
+ {
+    struct loader_dri3_buffer *buffer;
+    struct dri_image *pixmap_buffer = NULL, *linear_buffer_display_gpu = NULL;
+@@ -1509,6 +1516,8 @@
+                                        __DRI_IMAGE_USE_SHARE |
+                                        __DRI_IMAGE_USE_SCANOUT |
+                                        __DRI_IMAGE_USE_BACKBUFFER |
++                                       (back && draw->poulsback_wl_shown ?
++                                        __DRI_IMAGE_USE_POULSBACK_WL_WINDOW : 0) |
+                                        (draw->is_protected_content ?
+                                         __DRI_IMAGE_USE_PROTECTED : 0),
+                                        buffer);
+@@ -2064,7 +2073,8 @@
+                                             fourcc,
+                                             draw->width,
+                                             draw->height,
+-                                            draw->depth);
++                                            draw->depth,
++                                            buffer_type == loader_dri3_buffer_back);
+       if (!new_buffer)
+          return NULL;
+ 
+@@ -2376,7 +2386,7 @@
+    if (!back && draw->back_format != DRM_FORMAT_INVALID &&
+        dri3_update_drawable(draw))
+       back = dri3_alloc_render_buffer(draw, draw->back_format,
+-                                      draw->width, draw->height, draw->depth);
++                                      draw->width, draw->height, draw->depth, true);
+ 
+    if (!back)
+       return NULL;
+--- a/src/gallium/frontends/dri/loader_dri3_helper.h
++++ b/src/gallium/frontends/dri/loader_dri3_helper.h
+@@ -130,6 +130,8 @@
+    /* Information about the GPU owning the buffer */
+    bool multiplanes_available;
+    bool prefer_back_buffer_reuse;
++   /* poulsback: a window under Xwayland, whose back buffers a Wayland compositor shows */
++   bool poulsback_wl_shown;
+    struct dri_screen *dri_screen_render_gpu;
+    /* dri_screen_display_gpu holds display GPU in case of prime gpu offloading else
+     * dri_screen_render_gpu and dri_screen_display_gpu is same.
+--- a/src/gallium/include/mesa_interface.h
++++ b/src/gallium/include/mesa_interface.h
+@@ -434,6 +434,9 @@
+ #define __DRI_IMAGE_USE_PROTECTED       0x0020
+ #define __DRI_IMAGE_USE_PRIME_BUFFER    0x0040
+ #define __DRI_IMAGE_USE_FRONT_RENDERING 0x0080
++/* poulsback: a window image a Wayland compositor shows (platform_wayland.c, an Xwayland
++ * window's DRI3 back buffer, loader_dri3_helper.c), the driver's mark for its pages; never a capability */
++#define __DRI_IMAGE_USE_POULSBACK_WL_WINDOW 0x8000
+ 
+ 
+ #define __DRI_IMAGE_TRANSFER_READ            0x1

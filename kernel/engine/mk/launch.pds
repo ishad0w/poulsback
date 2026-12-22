@@ -1,0 +1,11 @@
+; SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+; SPDX-License-Identifier: MIT
+;
+; Primary PDS: start one USE task (24 temporaries) at {target}, the DOUTU word
+; tools/check-mk.py fills in; used for init steps 1 and 2.
+.datawords 12
+.data ds0[0] = {target}
+.data ds0[1] = 0xc4000000
+.data ds1[0] = 0
+movs doutu, ds0[0], ds0[1], ds1[0], ds1[1]
+halt

@@ -3,39 +3,55 @@
 
 #include "poulsback_public.h"
 #include "poulsback_context.h"
+#include "poulsback_extensions.h"
+#include "poulsback_metrics.h"
 #include "poulsback_resource.h"
+#include "poulsback_texture.h"
 #include "poulsback_fence.h"
+#include "poulsback_frame.h"
 #include "poulsback_nir.h"
+#include "poulsback_vertex.h"
 #include "pipe/p_screen.h"
-#include "draw/draw_context.h"
+#include "tgsi/tgsi_exec.h"
 #include "util/u_screen.h"
 #include "util/format/u_format.h"
+#include "sgx535_fs.h"
 #include "sgx535_linear.h"
-#include "poulsback_render_ir.h"
+#include "sgx535_vertex.h"
 #include "poulsback_refuse.h"
 #include <stdio.h>
 #include <xf86drm.h>
+/* What glGetProgramivARB reports and Mesa's parser enforces (arb-instruction-limit.patch), in vec4
+ * instructions, which both backends scalarize into about four of their own each: a quarter of a
+ * backend's entries, less a sixteenth of them for the program's fixed code and for the instructions
+ * that take more. The extensions' minimums are 128 vertex and 72 fragment instructions. */
+#define ARB_VERTEX_INSTRUCTIONS ((SGX535_VERTEX_MAX_INSTRUCTIONS + 1u) / 4u - 64u)
+#define ARB_FRAGMENT_INSTRUCTIONS (SGX535_FS_MAX_INSTRUCTIONS / 4u - 128u)
+_Static_assert(ARB_VERTEX_INSTRUCTIONS >= 128u && ARB_FRAGMENT_INSTRUCTIONS >= 72u &&
+                   ARB_FRAGMENT_INSTRUCTIONS <= SGX535_NIR_MAX_INSTRUCTIONS,
+               "the ARB limits keep their minimums");
 #include <stdlib.h>
 #include <string.h>
 
 struct poulsback_screen {
     struct pipe_screen base;
     struct poulsback_resource_domain *resources;
-    struct pipe_resource *(*resource_create)(struct pipe_screen *, const struct pipe_resource *);
-    struct pipe_resource *(*resource_create_with_modifiers)(struct pipe_screen *,
-                                                            const struct pipe_resource *,
-                                                            const uint64_t *, int);
     int fd;
 };
 static const char *name(struct pipe_screen *s)
 {
-    (void)s;
+    if (s->caps.vendor_id == 0x8086) {
+        if (s->caps.device_id == 0x8108 || s->caps.device_id == 0x8109)
+            return "Intel(R) GMA 500 (PowerVR SGX535) Poulsback";
+        if (s->caps.device_id >= 0x4100 && s->caps.device_id <= 0x4107)
+            return "Intel(R) GMA 600 (PowerVR SGX535) Poulsback";
+    }
     return "poulsback";
 }
 static const char *vendor(struct pipe_screen *s)
 {
     (void)s;
-    return "poulsback contributors";
+    return "poulsback";
 }
 static int screen_fd(struct pipe_screen *base)
 {
@@ -44,40 +60,98 @@ static int screen_fd(struct pipe_screen *base)
 static void destroy(struct pipe_screen *base)
 {
     struct poulsback_screen *s = (struct poulsback_screen *)base;
-    /* Domain refuses live resources/contexts/HOLD. Keep the entire owner. */
+    /* a domain with live resources or contexts, or in HOLD, keeps its screen */
+    poulsback_metrics_bind(base, false);
     if (poulsback_resource_domain_destroy(s->resources))
         return;
     free(s);
 }
-/* What the frame writer renders: BGRA8/BGRX8 colour targets (also sampled by
- * textured draws), Z24X8 and Z24S8 depth (the hardware's D24S8 either way) and CPU buffers; no
- * multisampling. */
+/* The formats, their storage and how they are read and rendered:
+ * docs/internals/mesa/resources.md#surface-and-sampler-ownership. */
 static bool is_format_supported(struct pipe_screen *s, enum pipe_format format,
                                 enum pipe_texture_target target, unsigned samples,
                                 unsigned storage_samples, unsigned bind)
 {
-    const unsigned color = PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET |
-                           PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_LINEAR |
-                           PIPE_BIND_SAMPLER_VIEW;
+    const unsigned color = PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT |
+                           PIPE_BIND_SHARED | PIPE_BIND_LINEAR | PIPE_BIND_SAMPLER_VIEW;
     const unsigned buffer = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER |
                             PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_VERTEX_STATE;
     (void)s;
     if (samples > 1 || storage_samples > 1)
         return false;
-    if (target == PIPE_BUFFER)
-        return !(bind & ~buffer);
-    /* rectangle textures have no resource or coordinate form yet */
-    if (target != PIPE_TEXTURE_2D)
+    /* Reads of sRGB S3TC filtered across levels or cube faces have no form
+     * (docs/internals/mesa/resources.md#gamma-and-dxt-decoding). st decodes such uploads into
+     * B8G8R8A8_SRGB instead (patches/s3tc-srgb-fallback.patch). */
+    if (target != PIPE_BUFFER && util_format_is_s3tc(format) && util_format_is_srgb(format))
         return false;
+    /* Vertex buffers: st's u_vbuf converts half floats and doubles to F32. The packed 10-bit and
+     * 10F/11F/11F vertex formats have no path, so their extensions stay hidden. */
+    if (target == PIPE_BUFFER)
+        return !(bind & ~buffer) &&
+               (!(bind & PIPE_BIND_VERTEX_BUFFER) || poulsback_vertex_element(format));
+    /* 2D only: they render as the PBE's MONO8 and MONO16 (poulsback_frame.h) */
+    if (format == PIPE_FORMAT_R8_UNORM || format == PIPE_FORMAT_R8G8_UNORM)
+        return target == PIPE_TEXTURE_2D &&
+               !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET));
+    /* EMGD's 16-bit forms, rendered in 2D and cube faces too (the PBE packs them), its 8-bit forms,
+     * DXT and float planes, sampled only (poulsback_texture.h). A8 renders too, in 2D (MONO8). */
+    if (format != PIPE_FORMAT_B8G8R8A8_UNORM && format != PIPE_FORMAT_B8G8R8X8_UNORM &&
+        poulsback_texture_texel(format)) {
+        const bool packed =
+            format == PIPE_FORMAT_B5G6R5_UNORM || format == PIPE_FORMAT_B5G5R5A1_UNORM ||
+            format == PIPE_FORMAT_B5G5R5X1_UNORM || format == PIPE_FORMAT_B4G4R4A4_UNORM;
+        /* Mesa asserts a cube format for S3TC, though the creation of a mipmapped NPOT DXT cube is
+         * refused (poulsback_texture.c). A rectangle takes the float forms only, sampled (the frame
+         * renders no rectangle in EMGD's layouts): st has no fallback format for them, and the
+         * others pick BGRA8 or BGRX8, which a frame can render. */
+        const bool rect_float =
+            target == PIPE_TEXTURE_RECT &&
+            (format == PIPE_FORMAT_R16G16B16A16_FLOAT || format == PIPE_FORMAT_R32G32B32A32_FLOAT);
+        /* No 3D claim for the formats that a 2D framebuffer renders: st's framebuffer check asks
+         * for a 2D render target whatever the attachment's target, so a volume of theirs would make
+         * complete framebuffers on slices without a target. st stores those volumes as BGRA8 or
+         * BGRX8, whose slices render. */
+        return (target == PIPE_TEXTURE_2D ||
+                (target == PIPE_TEXTURE_1D && !util_format_is_compressed(format)) ||
+                target == PIPE_TEXTURE_CUBE || rect_float ||
+                (target == PIPE_TEXTURE_3D && !util_format_is_compressed(format) && !packed &&
+                 format != PIPE_FORMAT_A8_UNORM)) &&
+               !(bind & ~(PIPE_BIND_SAMPLER_VIEW |
+                          (packed && target != PIPE_TEXTURE_3D ? PIPE_BIND_RENDER_TARGET : 0u) |
+                          (format == PIPE_FORMAT_A8_UNORM && target == PIPE_TEXTURE_2D
+                               ? PIPE_BIND_RENDER_TARGET
+                               : 0u)));
+    }
+    if (target == PIPE_TEXTURE_CUBE || target == PIPE_TEXTURE_3D)
+        return (format == PIPE_FORMAT_B8G8R8A8_UNORM || format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
+               !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET));
+    if (!poulsback_texture_flat(target))
+        return false;
+    /* DRI, GBM, EGL and st ask for the window-system binds with a 2D target only */
     if (format == PIPE_FORMAT_B8G8R8A8_UNORM || format == PIPE_FORMAT_B8G8R8X8_UNORM)
-        return !(bind & ~color);
-    if (format == PIPE_FORMAT_Z24X8_UNORM || format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
-        return !(bind & ~PIPE_BIND_DEPTH_STENCIL);
+        return !(bind &
+                 ~(target == PIPE_TEXTURE_2D ? color
+                                             : PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW));
+    /* Sampled as their stored D24S8 planes, which have no cube form. Z16 is a view of the planes,
+     * 2D only. */
+    if (format == PIPE_FORMAT_Z24X8_UNORM || format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
+        (format == PIPE_FORMAT_Z16_UNORM && target == PIPE_TEXTURE_2D))
+        return !(bind & ~(0u | PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW));
     return false;
 }
-/* Gallium caps of the published screen. Accepted vertex shaders run on the
- * USSE, with Mesa's draw module handling refused shaders and draws. Fragment
- * shader and uniform limits are described in docs/compiler.md. */
+/* NULL when FD names no PCI device; the caller frees it with drmFreeDevice. */
+static drmDevicePtr pci_device(int fd)
+{
+    drmDevicePtr device;
+    if (drmGetDevice2(fd, 0, &device))
+        return NULL;
+    if (device->bustype != DRM_BUS_PCI) {
+        drmFreeDevice(&device);
+        return NULL;
+    }
+    return device;
+}
+/* Shader and uniform limits: docs/internals/compiler/index.md. */
 static void init_caps(struct pipe_screen *screen)
 {
     struct pipe_caps *c = (struct pipe_caps *)&screen->caps;
@@ -85,95 +159,158 @@ static void init_caps(struct pipe_screen *screen)
         (struct pipe_shader_caps *)&screen->shader_caps[MESA_SHADER_FRAGMENT];
     struct pipe_shader_caps *vs =
         (struct pipe_shader_caps *)&screen->shader_caps[MESA_SHADER_VERTEX];
+    drmDevicePtr pci;
     u_init_pipe_screen_caps(screen, 1);
+    /* An fd that names no PCI device keeps Mesa's 0xffffffff, unknown. The memory size stays 0,
+     * unknown: the kernel ABI has no query for the GTT. */
+    pci = pci_device(screen_fd(screen));
+    if (pci) {
+        c->vendor_id = pci->deviceinfo.pci->vendor_id;
+        c->device_id = pci->deviceinfo.pci->device_id;
+        drmFreeDevice(&pci);
+    }
+    c->uma = true;
+    c->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
+    /* every job fence is a kernel sync-file, which EGL_ANDROID_native_fence_sync exports as it
+     * is */
+    c->native_fence_fd = true;
+    c->max_vertex_buffers = SGX535_VERTEX_INPUTS;
+    /* copied into the draw stream before the draw returns */
+    c->user_vertex_buffers = true;
     c->packed_uniforms = true;
-    /* GL 2.0 / ES 2.0 need these; draws with state the frame domain does not
-     * render (blending, for one) are refused by the context, not faked. */
+    /* ES2 gets them as OES_standard_derivatives (docs/internals/compiler/fragment.md) */
+    c->fragment_shader_derivatives = true;
+    /* Read-only arrays stay in the shader: the fragment backend reads them from memory, not from
+     * the bounded uniform space (docs/internals/compiler/index.md). */
+    c->prefer_imm_arrays_as_constbuf = false;
     c->npot_textures = true;
-    /* Images are dma-bufs (kernel image_dmabuf_ops, userspace import_resource):
-     * GBM and the DRI image loader allocate window buffers through them. */
+    /* the ISP's visibility counters (poulsback_context_query.c) */
+    c->occlusion_query = true;
+    /* the texture unit filters RGBA16F, and USE filters RGBA32F, on one level */
+    c->texture_half_float_linear = true;
+    /* st then enables ARB_framebuffer_object
+     * (docs/internals/mesa/resources.md#mixed-framebuffers) */
+    c->mixed_framebuffer_sizes = true;
+    /* st then enables EXT/ARB_texture_swizzle. glamor sets GL_TEXTURE_SWIZZLE_A on its GL_R8
+     * pixmaps whenever ARB_texture_rg is present, and aborts on the GL error without it. */
+    c->texture_swizzle = true;
+    /* Mesa exposes rectangle textures to every driver; without the cap st normalizes their
+     * coordinates */
+    c->texrect = false;
+    /* GBM and the DRI image loader allocate window buffers through dma-bufs */
     c->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
-    /* CPU buffers map per transfer; persistent mapping is not implemented. */
+    /* buffers map per transfer */
     c->buffer_map_persistent_coherent = false;
-    /* The GPU's loss reaches robust contexts as an unknown reset
-     * (poulsback_lost.h); robust buffer access stays refused. */
+    /* A mapped buffer refuses a vertex fetch unless its transfers spare the fetched bytes
+     * (buffer_cpu_locked in poulsback_resource.c). Without the cap vbo unmaps a display list's
+     * internal map after its CPU loopback, so the next replay can fetch it. */
+    c->allow_mapped_buffers_during_execution = false;
+    c->supported_prim_modes = BITFIELD_MASK(MESA_PRIM_POLYGON + 1);
+    c->supported_prim_modes_with_restart = 0;
+    /* No upload throttle, unlike Mesa's 64 MiB default: st would flush and wait inside a run of
+     * texture uploads, cutting frames that the context splits only at its own capacity limits. Not
+     * measured with such a run. */
+    c->max_texture_upload_memory_budget = 0;
+    /* The loss reaches robust contexts as an unknown reset (poulsback_lost.h). The second cap
+     * promises that a robust context's draws read inside their buffers or are skipped, and that
+     * indexed reads are masked to their copies
+     * (docs/internals/mesa/index.md#robustness-and-device-loss). EGL creates robust contexts only
+     * with it. */
     c->device_reset_status_query = true;
+    c->robust_buffer_access_behavior = true;
+    /* a context finds a CSO only in its own list, so st makes one per context of a share group */
+    c->shareable_shaders = false;
     c->blend_equation_separate = true;
-    /* gl_FragCoord as the fragment backend delivers it: GL's lower-left origin
-     * (y = height - window y) at pixel centres; without a convention st/mesa
-     * stops on any shader that reads it. */
+    /* Without the cap st lets the fragment program pick the back colour by gl_FrontFacing, and
+     * never sets the rasterizer's light_twoside. */
+    c->two_sided_color = false;
+    /* the context's own fragment variant (docs/internals/mesa/draw-state.md#polygon-stipple);
+     * without the cap st would make variants too */
+    c->polygon_stipple = true;
+    /* st lowers each enabled plane into the vertex program as CLIP_DIST outputs, which the MTE
+     * clips (docs/internals/mesa/draw-state.md#user-clip-planes); set_clip_state is never called */
+    c->clip_planes = 0;
+    /* Without a convention st stops on any shader that reads gl_FragCoord. The backend delivers
+     * GL's lower-left origin at pixel centres. */
     c->fs_coord_origin_lower_left = true;
     c->fs_coord_pixel_center_half_integer = true;
-    /* A scissored clear is a quad of the context's own, not
-     * st/mesa's draw with its clear shaders. */
+    /* the context's own quad, not st's draw with its clear shaders */
     c->clear_scissored = true;
+    /* Z16 is a view of the D24S8 planes, so a 16-bit depth config needs no 16-bit colour */
+    c->mixed_color_depth_bits = true;
     c->max_texture_2d_size = 2048;
-    c->max_texture_3d_levels = 1;
-    c->max_texture_cube_levels = 1;
+    /* cube faces of 512 and 128 slices */
+    c->max_texture_3d_levels = 8;
+    c->max_texture_cube_levels = 10;
+    c->generate_mipmap = true;
     c->max_texture_array_layers = 0;
+    /* DOUTT0 carries the LOD bias as 31 + eighths of a level in six bits (sgx535_texture_words.c):
+     * -3.875 to +4. GL has one magnitude for both signs, so the smaller; GL 2.1 needs 2.0. */
+    c->max_texture_lod_bias = 31.0f / 8.0f;
     c->rasterizer_subpixel_bits = 4;
-    c->min_line_width = c->min_line_width_aa = c->max_line_width = c->max_line_width_aa = 1.0f;
-    c->min_point_size = c->min_point_size_aa = c->max_point_size = c->max_point_size_aa = 1.0f;
+    /* Aliased lines from 1 to 16 pixels as EMGD advertises (ISPA 31:28 holds the width - 1); smooth
+     * lines are drawn aliased, so their range stays one pixel. */
+    c->min_line_width = c->min_line_width_aa = c->max_line_width_aa = 1.0f;
+    c->max_line_width = (float)POULSBACK_LINE_WIDTH_MAX;
+    /* Aliased points from 1 to 16 as EMGD advertises; the hardware draws any size, so create_vs
+     * clamps every gl_PointSize to the range. Smooth points are drawn aliased, one pixel. */
+    c->min_point_size = c->min_point_size_aa = POULSBACK_POINT_SIZE_MIN;
+    c->max_point_size = POULSBACK_POINT_SIZE_MAX;
+    c->max_point_size_aa = 1.0f;
+    /* st lowers glPointSize into a clamped uniform store in a user program */
+    c->point_size_fixed = PIPE_POINT_SIZE_LOWER_USER_ONLY;
     c->point_size_granularity = c->line_width_granularity = 0.1f;
-    draw_init_shader_caps(vs);
-    /* The context binds no shader buffers, images, atomics or vertex-stage
-     * samplers; st/mesa calls the matching setters for every advertised slot. */
+    /* Keeps the TEX slots in st's own shaders: glDrawTex's vertex program then writes TEX0, which
+     * the fixed-function fragment program reads, where it would write VAR0, which no program reads.
+     * sprite_coord_enable then holds the GL_COORD_REPLACE units alone, without gl_PointCoord's bit
+     * 8. */
+    c->tgsi_texcoord = true;
+    tgsi_exec_init_shader_caps(vs);
+    /* Mesa's ARB program parser refuses a program with more declared temporaries, though the
+     * backend allocates its registers by liveness. The constant buffer is the whole one a context
+     * binds. */
+    vs->max_instructions = vs->max_alu_instructions = ARB_VERTEX_INSTRUCTIONS;
+    vs->max_temps = SGX535_VERTEX_TEMPS;
+    vs->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+    vs->max_const_buffer0_size = POULSBACK_VERTEX_UNIFORM_BYTES;
+    /* temporaries: memory words or if-else trees; uniforms: the draw's copy of the buffer */
+    vs->indirect_temp_addr = true;
+    vs->indirect_const_addr = true;
+    /* st calls the setter for every advertised slot, and the context binds no shader buffers,
+     * images or atomics. The number of samplers is the units that still link when each is read in
+     * USE (poulsback_vertex.h). */
     vs->max_shader_buffers = vs->max_shader_images = 0;
     vs->max_hw_atomic_counters = vs->max_hw_atomic_counter_buffers = 0;
-    vs->max_texture_samplers = vs->max_sampler_views = 0;
+    vs->max_texture_samplers = vs->max_sampler_views = POULSBACK_VERTEX_TEXTURE_UNITS;
     vs->max_const_buffers = 1;
-    *fs = (struct pipe_shader_caps){.max_instructions = SGX535_NIR_MAX_INSTRUCTIONS,
-                                    .max_alu_instructions = SGX535_NIR_MAX_INSTRUCTIONS,
+    _Static_assert(POULSBACK_FRAGMENT_UNIFORM_BYTES == 4u * SGX535_FS_UNIFORM_DWORDS,
+                   "the screen reports the dwords the fragment adapter reads");
+    /* ARB_fragment_program needs at least 24 texture instructions, 4 indirections and 10
+     * attributes. A texture read costs only instructions and constants, so the program's size
+     * bounds it. The indirections stay at 8, since more would turn on the GLSL linker's varying
+     * packing (st_extensions.c). Not measured: its layouts through the backend. */
+    *fs = (struct pipe_shader_caps){.max_instructions = ARB_FRAGMENT_INSTRUCTIONS,
+                                    .max_alu_instructions = ARB_FRAGMENT_INSTRUCTIONS,
+                                    .max_tex_instructions = ARB_FRAGMENT_INSTRUCTIONS,
+                                    .max_tex_indirections = 8,
                                     .max_control_flow_depth = 0,
-                                    .max_inputs = 8,
+                                    .max_inputs = SGX535_FS_MAX_VARYINGS,
                                     .max_outputs = 1,
-                                    .max_const_buffer0_size = POULSBACK_RENDER_UNIFORM_WORDS * 4,
+                                    .max_const_buffer0_size = POULSBACK_FRAGMENT_UNIFORM_BYTES,
                                     .max_const_buffers = 1,
                                     .max_temps = 64,
-                                    /* A draw samples at most one texture. */
-                                    .max_texture_samplers = 1,
-                                    .max_sampler_views = 1,
-                                    /* Mesa pairs packed (dword) uniforms with native
-                                     * integers; the compiler has bool32/bitwise ops
-                                     * and refuses the rest at compile time. */
+                                    .indirect_temp_addr = true,
+                                    /* an indexed load from the draw's copy of the buffer, or
+                                     * selects */
+                                    .indirect_const_addr = true,
+                                    .max_texture_samplers = POULSBACK_FRAME_FRAGMENT_TEXTURES,
+                                    .max_sampler_views = POULSBACK_FRAME_FRAGMENT_TEXTURES,
+                                    /* Mesa pairs packed uniforms with native integers; the compiler
+                                     * refuses the integer operations it lacks */
                                     .integers = true,
                                     .supported_irs = 1 << PIPE_SHADER_IR_NIR};
 }
-/* The domain's resource_create; a refusal names the template on stderr. */
-static struct pipe_resource *published_resource_create(struct pipe_screen *base,
-                                                       const struct pipe_resource *t)
-{
-    struct poulsback_screen *s = (struct poulsback_screen *)base;
-    struct pipe_resource *r = s->resource_create(base, t);
-    if (r && t->target != PIPE_BUFFER)
-        POULSBACK_TRACE("resource %s %ux%u bind 0x%x\n", util_format_name(t->format), t->width0,
-                        t->height0, t->bind);
-    if (!r)
-        fprintf(stderr,
-                "poulsback: resource: create target %u %s %ux%u bind 0x%x usage %u flags 0x%x "
-                "failed; domain error %d\n",
-                t->target, util_format_name(t->format), t->width0, t->height0, t->bind, t->usage,
-                t->flags, poulsback_resource_domain_error(s->resources));
-    return r;
-}
-static struct pipe_resource *published_resource_create_with_modifiers(
-    struct pipe_screen *base, const struct pipe_resource *t, const uint64_t *modifiers, int count)
-{
-    struct poulsback_screen *s = (struct poulsback_screen *)base;
-    struct pipe_resource *r = s->resource_create_with_modifiers(base, t, modifiers, count);
-    if (r)
-        POULSBACK_TRACE("resource %s %ux%u bind 0x%x (%d modifiers)\n", util_format_name(t->format),
-                        t->width0, t->height0, t->bind, count);
-    if (!r)
-        fprintf(stderr,
-                "poulsback: resource: create %s %ux%u bind 0x%x with %d modifiers (first 0x%llx) "
-                "failed; domain error %d\n",
-                util_format_name(t->format), t->width0, t->height0, t->bind, count,
-                count > 0 ? (unsigned long long)modifiers[0] : 0ull,
-                poulsback_resource_domain_error(s->resources));
-    return r;
-}
-/* Mesa's context hints change nothing here; requirements are still refused. */
+/* The hints change nothing here; other flags are refused. */
 static struct pipe_context *published_context_create(struct pipe_screen *base, void *priv,
                                                      unsigned flags)
 {
@@ -182,9 +319,65 @@ static struct pipe_context *published_context_create(struct pipe_screen *base, v
                            PIPE_CONTEXT_NO_LOD_BIAS;
     struct pipe_context *c = poulsback_context_create(base, priv, flags & ~hints);
     if (!c)
-        fprintf(stderr, "poulsback: context: create with flags 0x%x failed; domain error %d\n", flags,
+        fprintf(stderr, "poulsback: context: create with flags 0x%x failed; domain error %d\n",
+                flags,
                 poulsback_resource_domain_error(((struct poulsback_screen *)base)->resources));
     return c;
+}
+/* st calls these for GL_DRIVER_UUID_EXT, GL_DEVICE_UUID_EXT and GL_DEVICE_NODE_MASK_EXT without an
+ * extension check. No memory object shares anything by them. */
+static void driver_uuid(struct pipe_screen *base, char *uuid)
+{
+    static const char id[PIPE_UUID_SIZE] = "poulsback";
+    (void)base;
+    memcpy(uuid, id, sizeof(id));
+}
+/* the PCI address, or the caller's zeroes */
+static void device_uuid(struct pipe_screen *base, char *uuid)
+{
+    drmDevicePtr device = pci_device(screen_fd(base));
+    if (!device)
+        return;
+    const drmPciBusInfo *pci = device->businfo.pci;
+    const uint32_t id[PIPE_UUID_SIZE / 4] = {pci->domain, pci->bus, pci->dev, pci->func};
+    memcpy(uuid, id, sizeof(id));
+    drmFreeDevice(&device);
+}
+static uint32_t device_node_mask(struct pipe_screen *base)
+{
+    (void)base;
+    return 1;
+}
+/* AMD_performance_monitor's entry points call these without an extension check. No counters and no
+ * groups keep the performance_monitor cap off. */
+static int no_driver_query(struct pipe_screen *base, unsigned index,
+                           struct pipe_driver_query_info *info)
+{
+    (void)base, (void)index, (void)info;
+    return 0;
+}
+static int no_driver_query_group(struct pipe_screen *base, unsigned index,
+                                 struct pipe_driver_query_group_info *info)
+{
+    (void)base, (void)index, (void)info;
+    return 0;
+}
+/* glReleaseClientPointerRangeMESA calls this without an extension check; there is no heap
+ * (map_client_pointer is off). */
+static bool no_clientptr_range(struct pipe_screen *base, struct pipe_clientptr_heap *heap,
+                               bool reclaim_all, struct pipe_clientptr_range *range)
+{
+    (void)base, (void)heap, (void)reclaim_all, (void)range;
+    return false;
+}
+static void identity_init(struct pipe_screen *screen)
+{
+    screen->get_driver_uuid = driver_uuid;
+    screen->get_device_uuid = device_uuid;
+    screen->get_device_node_mask = device_node_mask;
+    screen->get_driver_query_info = no_driver_query;
+    screen->get_driver_query_group_info = no_driver_query_group;
+    screen->clientptr_range_reclaim = no_clientptr_range;
 }
 static struct pipe_screen *screen_create(int fd)
 {
@@ -212,25 +405,23 @@ static struct pipe_screen *screen_create(int fd)
     s->base.get_name = name;
     s->base.get_vendor = vendor;
     s->base.get_device_vendor = vendor;
+    identity_init(&s->base);
     s->base.context_create = published_context_create;
-    s->resource_create = s->base.resource_create;
-    s->base.resource_create = published_resource_create;
-    s->resource_create_with_modifiers = s->base.resource_create_with_modifiers;
-    s->base.resource_create_with_modifiers = published_resource_create_with_modifiers;
     s->base.get_screen_fd = screen_fd;
     s->base.is_format_supported = is_format_supported;
     return &s->base;
 }
 
-/* The published screen: frames the frame writer builds (poulsback_frame.h) run
- * on the kernel's engine (poulsback_engine.c). */
 struct pipe_screen *poulsback_drm_screen_create(int fd, const struct pipe_screen_config *config)
 {
     enum poulsback_drm_identity identity = poulsback_drm_identify(fd);
-    (void)config;
     if (identity != POULSBACK_DRM_NATIVE_UNQUALIFIED) {
         fprintf(stderr, "poulsback: screen: fd %d is not a poulsback device (identity %d)\n", fd,
                 identity);
+        return NULL;
+    }
+    if (poulsback_extensions_configure(config)) {
+        fprintf(stderr, "poulsback: screen: extension override: out of memory\n");
         return NULL;
     }
     return screen_create(fd);

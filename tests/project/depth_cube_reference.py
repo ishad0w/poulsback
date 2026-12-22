@@ -161,7 +161,7 @@ def main():
     mutations = 0
     for width, height in [(16, 16), (64, 64)]:
         canonical = None
-        for fmt in [1, 2]:
+        for fmt in [2]:
             for order in range(3):
                 prefix = (
                     f'cube-f{fmt}-o{order}'
@@ -223,7 +223,7 @@ def main():
                         'strict_drawn': drawn,
                         'clear': width * height - drawn,
                         'sample_edges': 0,
-                        'cases_checked': 6,
+                        'cases_checked': 3,
                     }
                 )
                 data = {
@@ -252,7 +252,7 @@ def main():
                     target.write_bytes(struct.pack(f'<{width * height}I', *codes))
                     outputs.append(target)
     wide = []
-    for fmt in [1, 2]:
+    for fmt in [2]:
         prefix = f'cube-w1280-h800-f{fmt}-o0'
         paths = [
             a.corpus / f'{prefix}.{suffix}.original.bin'
@@ -291,7 +291,7 @@ def main():
         json.dumps(manifest, sort_keys=True, indent=2) + '\n'
     )
     print(
-        'cube oracle: all256 and all4096 positions; 48/768 drawn,208/3328 clear; twelve order/format cases; CPU models only'
+        'cube oracle: all256 and all4096 positions; 48/768 drawn,208/3328 clear; six order/format cases; CPU models only'
     )
 
 

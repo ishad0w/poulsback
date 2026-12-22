@@ -8,33 +8,20 @@
 #include "sgx535_engine121.h"
 #include "sgx535_use_code_bank.h"
 
-/* Additive internal component. Existing packet/image role counts and bytes
- * stay unchanged. This is not UAPI, an owner certificate or device admission. */
 #define SGX535_BACKGROUND_VERSION 1u
 #define SGX535_BACKGROUND_BYTES 192u
 #define SGX535_BACKGROUND_SECTIONS 4u
 #define SGX535_BACKGROUND_RELOCS 5u
+#define SGX535_BACKGROUND_MAX_RELOCS 6u
 #define SGX535_BACKGROUND_ROLES 3u
-#define SGX535_BACKGROUND_MISSING_OWNER_GRAPH 1u
-#define SGX535_BACKGROUND_MISSING_POPULATION 2u
-#define SGX535_BACKGROUND_UNQUALIFIED_DEVICE_EFFECTS 4u
-#define SGX535_BACKGROUND_UNQUALIFIED_RETIREMENT 8u
-#define SGX535_BACKGROUND_MISSING_ALL 15u
 
-/* Internal construction choice, fixed before owner preparation. The selected
- * diagnostic changes the BG task's entry inside the existing fragment owner;
- * it neither copies a shader nor accepts a caller address or permission. */
-enum sgx535_background_task_policy {
-    SGX535_BACKGROUND_TASK_OWN_CONSTANT,
-    SGX535_BACKGROUND_TASK_CANONICAL_FOREGROUND
-};
-#define SGX535_BACKGROUND_SELECTED_TASK_POLICY SGX535_BACKGROUND_TASK_OWN_CONSTANT
-
+enum sgx535_background_task_policy { SGX535_BACKGROUND_TASK_OWN_CONSTANT };
 
 enum sgx535_background_role {
     SGX535_BACKGROUND_USE = 1,
     SGX535_BACKGROUND_PDS,
-    SGX535_BACKGROUND_RASTGEOM
+    SGX535_BACKGROUND_RASTGEOM,
+    SGX535_BACKGROUND_TARGET
 };
 enum sgx535_background_section_kind {
     SGX535_BACKGROUND_USE_SECTION = 1,
@@ -60,15 +47,14 @@ struct sgx535_background_reloc {
 };
 struct sgx535_background_image {
     uint32_t version, core_id, revision, width, height, packed_argb;
-    uint32_t missing_contracts, byte_count, section_count, relocation_count;
+    uint32_t byte_count, section_count, relocation_count;
     struct sgx535_background_section sections[SGX535_BACKGROUND_SECTIONS];
-    struct sgx535_background_reloc relocations[SGX535_BACKGROUND_RELOCS];
+    struct sgx535_background_reloc relocations[SGX535_BACKGROUND_MAX_RELOCS];
     uint8_t bytes[SGX535_BACKGROUND_BYTES];
 };
-/* Coordinator supplies these from an actual canonical private job. Storage
- * IDs distinguish owned backing; this CPU codec cannot authenticate that
- * assertion or discover physical aliases. All three whole owners are 4KiB.
- * RASTGEOM is a distinct READ owner, not a DPM-table/parameter suballocation. */
+/* Storage IDs tell owned backings apart; this CPU codec cannot check that, nor find physical
+ * aliases. Every owner is whole 4 KiB pages at a page-aligned address. RASTGEOM is a READ owner of
+ * its own, not part of the DPM tables or the parameter buffer. */
 struct sgx535_background_resource {
     uint64_t storage_id, gpu_va_bytes, allocation_bytes;
     uint32_t role, access, reserved[2];
@@ -86,52 +72,43 @@ struct sgx535_background_bound {
     uint32_t bgobjtag_word, bgobj_word, bgdepth_word, resolved_relocations;
 };
 
-/* Square16 and64 construction only; arbitrary packed color, no CPU float,
- * texture, uniform, interpolation or fragment input. Depth is literal+1.
- * The fixed placements leave constant packet8 code/data prefixes intact:
- * USE+64, PDS+768/+832, new RASTGEOM+0. The compositor must also check against
- * its actual complete base scene. A valid result always returns BLOCKED and
- * preserves every qualification bit. Errors preserve output; scratch may
- * change. All request/image/binding/output/workspace ranges must be disjoint.
- */
-enum sgx535_task_status sgx535_background_build(const struct sgx535_background_request *,
-                                                struct sgx535_background_image *,
-                                                struct sgx535_background_image *workspace);
-enum sgx535_task_status sgx535_background_validate(const struct sgx535_background_request *,
-                                                   const struct sgx535_background_image *,
-                                                   struct sgx535_background_image *workspace);
-enum sgx535_task_status sgx535_background_bind(const struct sgx535_background_request *,
-                                               const struct sgx535_background_image *,
-                                               const struct sgx535_background_binding *,
-                                               struct sgx535_background_bound *,
-                                               struct sgx535_background_bound *workspace);
-enum sgx535_task_status sgx535_background_bound_validate(const struct sgx535_background_request *,
-                                                         const struct sgx535_background_image *,
-                                                         const struct sgx535_background_binding *,
-                                                         const struct sgx535_background_bound *,
-                                                         struct sgx535_background_bound *workspace);
+#define SGX535_BACKGROUND_STRIDE_LOAD_VERSION 4u
+/* WIDTH x HEIGHT: the render. TEXTURE_WIDTH (at least WIDTH): the sampled texture's width, from
+ * which the row pitch is derived; the render samples its left WIDTH texels, the right-hand vertex's
+ * U being WIDTH / TEXTURE_WIDTH (docs/internals/mesa/frames.md#region-frames). */
+struct sgx535_background_stride_load_request {
+    struct sgx535_background_resource target;
+    uint32_t width, height, pitch_bytes, target_offset;
+    uint32_t use_offset, pds_offset, object_offset;
+    uint32_t texture_width;
+};
 
-/* One scene package: unchanged complete six-vertex packet8 plus its complete
- * constant background. No extra triangle job is created. Explicit heap
- * workspace is required; neither large packet is allocated on a kernel stack.
- * Base packet qualification and BG qualification remain separate and set.
- */
-struct sgx535_background_pair_image {
-    struct sgx535_task_packet triangles;
-    struct sgx535_background_image background;
+/* The pitch in bytes of a BGRA8 stride target, its rows padded to 32 texels; 0 outside 1 to 2048
+ * pixels an axis. */
+uint32_t sgx535_background_stride_load_pitch(uint32_t width, uint32_t height);
+
+/* Single-sample stride BGRA8. The caller owns the placements and keeps the target listed READ/WRITE
+ * through the render. Errors leave the output unchanged. Inputs, output and scratch are
+ * disjoint. */
+enum sgx535_task_status sgx535_background_stride_load_bind(
+    const struct sgx535_background_stride_load_request *, const struct sgx535_background_binding *,
+    struct sgx535_background_bound *, struct sgx535_background_bound *workspace);
+
+#define SGX535_BACKGROUND_SAMPLE_VERSION 5u
+/* The sampled object over a WIDTH x HEIGHT render for a texture the caller describes: WORDS its
+ * DOUTT0-2 (sgx535_texture_words; DOUTT2 its GPU address, which nothing relocates), UV the texture
+ * coordinates at the render's edges: U left, U right, V top, V bottom (a flip is a V top above V
+ * bottom). The caller lists the texture's BO for the render. The render's own BGOBJ word governs
+ * (MASK and ENABLEBGTAG). Errors leave the output unchanged. Inputs, output and scratch are
+ * disjoint. */
+struct sgx535_background_sample_request {
+    uint32_t width, height;
+    uint32_t words[3];
+    float uv[4];
+    uint32_t use_offset, pds_offset, object_offset;
 };
-struct sgx535_background_pair_workspace {
-    struct sgx535_background_pair_image result;
-    struct sgx535_task_packet packet_scratch;
-    struct sgx535_background_image background_scratch;
-};
-enum sgx535_task_status sgx535_background_pair_build(const struct sgx535_task_pair_request *,
-                                                     const struct sgx535_background_request *,
-                                                     struct sgx535_background_pair_image *,
-                                                     struct sgx535_background_pair_workspace *);
-enum sgx535_task_status sgx535_background_pair_validate(const struct sgx535_task_pair_request *,
-                                                        const struct sgx535_background_request *,
-                                                        const struct sgx535_background_pair_image *,
-                                                        struct sgx535_background_pair_workspace *);
+enum sgx535_task_status sgx535_background_sample_bind(
+    const struct sgx535_background_sample_request *, const struct sgx535_background_binding *,
+    struct sgx535_background_bound *, struct sgx535_background_bound *workspace);
 
 #endif

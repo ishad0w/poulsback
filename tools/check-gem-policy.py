@@ -11,36 +11,18 @@ from pathlib import Path
 import platform
 import re
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def identity(path):
-    raw = path.read_bytes()
-    return {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+sys.path.insert(0, str(ROOT / "tools"))
+from build_targets import I686_CPU_FLAGS  # noqa: E402
+from kernel_fixture import item, pin  # noqa: E402
 
 
 def extract(raw, name):
-    # Mask C comments/strings, preserving offsets and newlines for braces.
-    text = raw.decode("utf-8")
-    masked = re.sub(
-        r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
-        lambda m: ''.join('\n' if x == '\n' else ' ' for x in m[0]),
-        text,
-        flags=re.S,
-    )
-    pattern = r'^(?:static\s+)?(?:int|void)\s+' + re.escape(name) + r'\s*\([^;{}]*\)\s*\{'
-    matches = list(re.finditer(pattern, masked, re.M))
-    if len(matches) != 1:
-        raise ValueError("exact production function not unique: " + name)
-    begin = matches[0].start()
-    index = matches[0].end() - 1
-    depth = 0
-    for end in range(index, len(masked)):
-        depth += (masked[end] == '{') - (masked[end] == '}')
-        if depth == 0:
-            return text[begin : end + 1].encode() + b'\n'
-    raise ValueError("unclosed production function: " + name)
+    """The one int or void function NAME of the compiled stage's RAW source."""
+    pattern = r'(?:static\s+)?(?:int|void)\s+' + re.escape(name) + r'\s*\([^;{}]*\)\s*\{'
+    return item(raw.decode('utf-8'), pattern, name).encode()
 
 
 def main():
@@ -66,34 +48,45 @@ def main():
     ):
         raise ValueError("fresh successful physical compilation required; never load module")
     stage = build / 'physical'
-    for name in ('gem.c', 'gem.h', 'poulsback_gem_hold.inc'):
-        if identity(stage / name) != report['staged_sources'][name]:
+    for name in ('gem.c', 'gem.h', 'power.c', 'poulsback_gem_hold.inc'):
+        if pin(stage / name) != report['staged_sources'][name]:
             raise ValueError("compiled stage differs: " + name)
-    if identity(ROOT / 'kernel/integration/poulsback_gem_hold.inc') != identity(
+    if pin(ROOT / 'kernel/integration/poulsback_gem_hold.inc') != pin(
         stage / 'poulsback_gem_hold.inc'
     ):
         raise ValueError("current HOLD policy differs from compiled stage")
-    if identity(ROOT / 'kernel/integration/linux.patch') != report['integration_patch']:
+    if pin(ROOT / 'kernel/linux/6.1.193/gma500.patch') != report['integration_patch']:
         raise ValueError("current integration patch differs from compiled stage")
     output.mkdir()
     raw = (stage / 'gem.c').read_bytes()
     extracted = b'/* Exact compiled-stage production bodies; CPU mocks only. */\n'
-    for name in ('psb_gem_pin', 'psb_gem_unpin', 'psb_gem_free_object'):
+    power = (stage / 'power.c').read_bytes()
+    for name in ('gma_display_get', 'gma_display_put', 'gma_display_bind', 'gma_display_unbind'):
+        extracted += extract(power, name)
+    for name in (
+        'psb_gem_pin_for',
+        'psb_gem_pin',
+        'psb_gem_unpin_for',
+        'psb_gem_unpin',
+        'psb_gem_free_object',
+    ):
         extracted += extract(raw, name)
     (output / 'gem-entrypoints.inc').write_bytes(extracted)
     (output / 'poulsback_gem_hold.inc').write_bytes((stage / 'poulsback_gem_hold.inc').read_bytes())
     (output / 'drm').mkdir()
     (output / 'drm/drm_drv.h').write_text('/* Explicit CPU policy mocks supply the types. */\n')
     inputs = {
-        str(path): identity(path)
+        str(path): pin(path)
         for path in (
             Path(__file__),
+            ROOT / 'tools/kernel_fixture.py',
             ROOT / 'tests/kernel/test_legacy_gem.c',
-            ROOT / 'kernel/integration/linux.patch',
+            ROOT / 'kernel/linux/6.1.193/gma500.patch',
             ROOT / 'kernel/integration/poulsback_gem_hold.inc',
             build / 'report.json',
             stage / 'gem.c',
             stage / 'gem.h',
+            stage / 'power.c',
             stage / 'poulsback_gem_hold.inc',
         )
     }
@@ -120,8 +113,7 @@ def main():
                         'gcc',
                         '-std=gnu11',
                         '-O2',
-                        '-march=i686',
-                        '-mtune=generic',
+                        *I686_CPU_FLAGS,
                         '-Wall',
                         '-Wextra',
                         '-Werror',
@@ -145,7 +137,7 @@ def main():
                 if done.returncode:
                     raise RuntimeError(label + ': ' + done.stderr.decode(errors='replace'))
         for name, expected in inputs.items():
-            if identity(Path(name)) != expected:
+            if pin(Path(name)) != expected:
                 raise ValueError('source/stage changed during policy checks: ' + name)
         result['state'] = 'PASS_COMPILED_GEM_POLICY_CPU_ONLY'
     except Exception as error:

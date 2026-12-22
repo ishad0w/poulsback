@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+EAPI=8
+# The release string carries the Poulsback build identity after the upstream version.
+KV_FULL="@RELEASE@"
+inherit kernel-install
+
+DESCRIPTION="Poulsback Linux kernel for GMA500 netbooks (prebuilt)"
+HOMEPAGE="https://poulsback.in/"
+# Prebuilt binaries; the GPL source offer is in
+# /usr/share/licenses/poulsback-kernel-bin-<version>/copyright.
+SRC_URI="https://repo.poulsback.in/gentoo/distfiles/@RELEASE_ID@/${P}.tar.xz"
+S="${WORKDIR}"
+LICENSE="GPL-2 MIT"
+SLOT="${PV}"
+KEYWORDS="~x86"
+RESTRICT="test"
+QA_PREBUILT="*"
+
+src_install() {
+	cp -a -- lib usr "${ED}/" || die
+}
+
+pkg_pretend() {
+	# The shared minimum CPU check (packaging/files/cpu-preinst.sh), on the system it installs to.
+	[[ ${MERGE_TYPE} != buildonly && -z ${ROOT} ]] || return 0
+	(
+	set -- install
+@CPU_CHECK@
+	) || die "this CPU cannot run the Poulsback kernel"
+}
+
+pkg_preinst() {
+	# kernel-install checks that the release starts with the upstream version
+	# derived from PV; PV also carries the build date, so check against the base.
+	local PV="@KERNEL_BASE@"
+	kernel-install_pkg_preinst
+}

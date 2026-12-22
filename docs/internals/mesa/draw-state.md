@@ -1,0 +1,1023 @@
+# Draw state
+
+This page describes how the Gallium driver's context turns GL draw state into
+GPU work. It sits between Mesa's state tracker (st/mesa) above and the
+[compiler](../compiler/index.md) and frame writer below: the context binds the
+compiled vertex and fragment programs, converts primitives and indices, merges
+draws, and sets the rasterizer, depth, stencil and query state the hardware
+reads.
+
+The sections cover, in order: GPU vertex shading and draw merging, user clip
+planes, polygon mode, fragment state and blits, polygon stipple, uniform-value
+variants and occlusion queries. Hardware terms such as PDS, USE, TA and ISP are
+in the [glossary](../../reference/glossary.md#other-terms).
+
+## GPU vertex shading
+
+This section covers GPU vertex shading: vertex shader creation, points and sprite coordinates,
+accepted primitives and vertex
+formats, index handling, the merging of sub-draws and calls, and how constants
+and flat shading reach the hardware.
+
+### Shader creation
+
+`create_vs` reads NIR for the USSE program, and keeps up to four encoded variants
+per CSO for element layout and colour output. A refused shader names its
+construct under `POULSBACK_TRACE`; its draws are skipped, named and counted.
+
+### Point size
+
+A point draw links `gl_PointSize` (one dword after the texture coordinates; a
+program that writes none gives 1.0) as the point's diameter in pixels
+([HW-RASTER-004](../../re/register.md#hw-raster-004--point-size)).
+
+The hardware does not clamp it. So `create_vs` clamps every `gl_PointSize` store
+to the aliased range the screen advertises, 1 to 16 (`POULSBACK_POINT_SIZE_MIN`
+and `_MAX`), once, before the program is read.
+
+The screen reports `point_size_fixed` `USER_ONLY`. When `glPointSize` is not 1
+and the program does not set the size (no ES 2 context, no
+`GL_VERTEX_PROGRAM_POINT_SIZE`), st/mesa adds a store of the state size (clamped
+to the same range) to the vertex program, which `create_vs` clamps like any
+other.
+
+Which size a draw uses:
+
+- The program's store is the draw's size only when the rasterizer takes the size
+  per vertex (`point_size_per_vertex`: an ES 2 context,
+  `GL_VERTEX_PROGRAM_POINT_SIZE`, a generated program).
+- Otherwise the state size is. Where that is 1, st adds no store, so a draw links
+  the default 1.0 and not the size the program stores, which GL does not draw.
+
+Smooth points have the range 1 to 1 and are drawn aliased.
+
+### Point sprite coordinates
+
+`gl_PointCoord` is the sprite coordinate
+([HW-PNT-001](../../re/register.md#hw-pnt-001--point-sprite-coordinates)). The
+fragment backend gives it the first texture coordinate slot (two components, the
+hardware's UV) before the colour and the generic varyings. So a program that
+reads it has one slot fewer for the others (ten other varyings beside it are
+refused by name), and the vertex stage writes that slot as zeros.
+
+A point draw of such a program under `GL_POINT_SPRITE` (always on in ES 2) takes
+the ISPA sprite object of its coordinate origin, one table in
+`poulsback_context.c`. The other point draws, lines and triangles keep theirs.
+The derivatives of `gl_PointCoord` are refused by name.
+
+The screen keeps texture coordinates at their TEX slots (`tgsi_texcoord`), so
+st's own programs write them where the fixed-function fragment program reads
+them. For example, `glDrawTex*OES`'s pass-through program writes unit 0's
+coordinate at TEX0.
+
+`GL_COORD_REPLACE` (st's `sprite_coord_enable`, bit k for texture unit k) of the
+fixed-function or ARB units a program reads is the same coordinate. A point draw
+under `GL_POINT_SPRITE` whose program reads a replaced unit's coordinate runs a
+variant of it:
+
+- The variant is made at its first such draw from its NIR
+  (`poulsback_nir_sprite_fragment`, Mesa's `nir_lower_texcoord_replace_late` with
+  the loads narrowed to the two components the hardware fills). There, those
+  reads are `gl_PointCoord` as (s, t, 0, 1).
+- The variant is the program for that set of units, made again when the set
+  changes (`sprite_mask`, `sprite_prepare`).
+- Other primitives and other units run the program unchanged (st sets no
+  `gl_PointCoord` bit under `tgsi_texcoord`; the context reads that from the
+  program).
+- The replaced unit takes no slot of its own and the sprite coordinate is the
+  first (TC0); the vertex program is linked for the variant's slots
+  ([HW-PNT-001](../../re/register.md#hw-pnt-001--point-sprite-coordinates)).
+
+A variant the fragment backend refuses, for example a program that reads
+`gl_PointCoord` smooth and the replaced unit flat, skips the draw as "point
+sprite coordinates: " and the backend's reason.
+
+### Task mode
+
+The linked vertex program carries its final per-instance control-flow mode, which
+the primary PDS copies into its USE task.
+
+### Primitives and rasterizer state
+
+Points are drawn as they are. Lines, line strips and loops become line lists;
+triangles, strips, fans, quads, quad strips and polygons become triangle lists.
+The last vertex of each converted primitive is the provoking one:
+
+- GL's first-vertex convention (`flatshade_first`) rotates the indices of each
+  line and triangle.
+- Quads and quad strips keep their last vertex and polygons their first as the
+  provoking one, whatever that convention is.
+
+The four vertex colours (primary and secondary, front and back) are clamped to
+[0, 1] unless the rasterizer's `clamp_vertex_color` is off.
+
+Rasterizer flags:
+
+| State | Behaviour |
+| --- | --- |
+| Primitive restart | Not advertised by the screen (`primitive_restart` 0), so no draw carries it. |
+| Line stipple | A line draw with line stipple on has no path: it is skipped as "line stipple", never drawn plain; triangle, quad and polygon draws ignore the flag. |
+| Smooth lines, points, polygons | Drawn aliased. Their smooth flags do not change the emitted state. |
+| Line width | An aliased line is 1 to 16 pixels wide (the screen advertises that range): `gpu_fragment_bind` rounds the rasterizer's `line_width` to the nearest pixel, clamps it, and ISPA 31:28 holds the width minus one; points and triangles keep the field clear. |
+| `GL_POLYGON_STIPPLE` | The opposite of line stipple: polygons only, served by a [program variant](#polygon-stipple), with the depth test on or off. |
+
+### Vertex formats
+
+The program reads F32 and unpacks 8-, 16- and 32-bit UNORM, SNORM, SSCALED and
+USCALED elements, along with signed 16.16 FIXED elements. UNORM8 also supports
+BGRA.
+
+Vertex buffers advertise only these formats. So st's u_vbuf converts half-float
+and double arrays to F32 (a [CPU route](index.md#cpu-routes)), and the packed
+10-bit and 10F/11F/11F vertex extensions are not exposed.
+
+Element limits:
+
+- A draw takes up to 32 logical elements and buffer bindings.
+- The generic GL attribute limit stays 16; conventional shader inputs occupy
+  their own state-tracker slots.
+
+Strides and spans:
+
+- The PDS multiplies the low 16 index bits by its 16-bit stride field.
+- Source offsets and complete read spans are checked before any append.
+- Source strides beyond that field and unaligned elements use bounded raw-byte
+  staging; unreadable source padding is supplied as zero bytes.
+
+### Direct and staged inputs
+
+Compatible adjacent PA slots read directly from the same source BO through
+1–16-word PRIMARY spans, with at most eight descriptors and four moving strides.
+Other wide layouts use 16-byte raw slots in the existing uploader.
+
+The driver converts no input values on the CPU. Its canonical PIPE_BUFFER owns up
+to 32MiB for a complete 16-bit input window and is unmapped before GPU use. Every
+input-instance/ATTRIBSIZE calculation uses the actual PA word extent, including
+merged spans, rather than only the descriptor count.
+
+A vertex shader that reads no input is bound with an empty element list. The
+vertex PDS takes at least one element, so each of its draws fetches one dummy
+element, a zero vec4 at stride 0 from a user buffer that the program never reads.
+The bound elements and vertex buffers are not changed.
+
+Client-side arrays may be bound directly as user buffers; the draw copies their
+referenced ranges into owned stream storage before returning.
+
+### Indices and slicing
+
+Primitive conversion preserves the original order and provoking convention.
+
+Index intervals:
+
+- An index interval that fits the PDS domain may subtract a common origin; the
+  source address retains that origin and the signed base-vertex bias.
+- Other intervals normalize once into owned canonical indices, then split at
+  complete primitive boundaries into at most 65,536 rows (65,535 for triangles).
+- A slice whose rows span more than 16 bits, or whose span copy would pass a
+  frame's vertex bytes, gathers only its referenced raw input rows and uses
+  sequential indices. An edge list has no gather.
+
+Slice lifetime:
+
+- Slices borrow the canonical allocation across a frame flush; the public
+  subdraw releases it exactly once after the final slice or failure.
+- After any slice has been accepted, later failure stops instead of replaying CPU
+  shading.
+
+Index storage:
+
+- Ordinary U16/U32 index BOs remain direct when no normalization is required.
+- U8/client indices and converted lists use the frame stream.
+
+The index range a draw is checked by is read when the draw is made. A direct
+index BO is read by the GPU when the frame renders. The draw marks the bytes it
+reads as written, so a later write of them takes other storage or waits. Only a
+write through an unsynchronised map, the application's own promise, reaches the
+queued draw, which GL leaves undefined.
+
+A context made with robust buffer access reads no index BO directly: it copies
+the indices first, reads their range from the copy and gives the GPU that copy,
+in the frame stream.
+
+### Runs of sub-draws
+
+The sub-draws of one `draw_vbo` call share its state, so `gpu_draw` draws a run
+of them as one hardware draw. A run shares the same STATE, SECONDARY STATE,
+programs and constants, and one index list holding each sub-draw's converted
+list in call order, in the frame stream. Each sub-draw is prepared once and joins
+the open run or ends it.
+
+A run takes at most 32 sub-draws and 65,536 indices. Each of its sub-draws:
+
+- needs no origin subtraction and no canonical indices;
+- has the same index size as the others and, when indexed, the same bias;
+- and the run's vertex rows are no more than its sub-draws' own spans.
+
+These calls are not merged and go alone:
+
+- a call drawn per face (a polygon-offset pair);
+- a call drawn as an edge list (polygon mode LINE or POINT);
+- a call whose fragment program loops or was unrolled (each GPU draw charges its
+  job a whole target's fragment code);
+- a sub-draw that breaks a run.
+
+A run is one operation: a refusal refuses all of it. So a vertex fetch past its
+buffer skips the sub-draws of the run before the bad one too, which drawn alone
+would have been drawn. A run with no room after one reclaim, or refused with
+`E2BIG` (no reclaim cures that), goes as its sub-draws, each with its own split.
+
+A run charges the TA window one GPU draw and the stream its indices. A frame
+holding runs takes at most 1,086 sub-draws (`POULSBACK_FRAME_WINDOW_DRAWS`, what
+the window bounds a frame without runs to), and the operation that would pass
+that ends the batch first.
+
+### Open calls
+
+Calls of one state are drawn as one call too. The calls between two pipe hooks
+share their state, so the context keeps a call it can merge open instead of
+drawing it. Each following call of the same primitive class (points, lines or
+triangles) joins it.
+
+Every hook draws the open calls first, as one call whose sub-draws keep their
+own primitive types, through the runs above. The exceptions are `draw_vbo` and
+the hooks that change neither state nor what a pending command reads:
+
+- an unsynchronized map that keeps the storage and writes no byte the open calls
+  fetch (below);
+- an unmap;
+- a transfer's flush.
+
+A call opens or joins only when all of these hold:
+
+- it draws arrays (no indices) from buffers, or arrays or user-pointer indices
+  from user-pointer vertices (below);
+- its state would merge (not per face, no edge list, no fragment program that
+  loops or was unrolled) and its vertex program does not loop;
+- it needs no per-mode program variant (polygon stipple, point sprite
+  coordinates);
+- it is not a blit, depth copy or mipmap pass.
+
+At most 128 sub-draws wait, and a call that does not fit or join draws the open
+calls first.
+
+In the open calls, a sub-draw that the shared index sequence takes when drawn
+alone is drawn alone, so no sub-draw's index list grows beyond its own. A refused
+sub-draw of the open calls is skipped and counted by its own name; the others are
+drawn. An error that stops the context ends them.
+
+With `POULSBACK_SELFCHECK`, a call that joins and the drawing of the open calls
+compare a digest of the bound state with the one taken when they opened and abort
+on a difference.
+
+### Repeated state
+
+Mesa sends some state again between calls that changes nothing: the same sampler
+views and states, the same user constants, the same stencil reference or sample
+mask, and its immediate-mode vertices at the next offset of the same buffer. A
+call that leaves the bound state exactly as it is returns before it ends the open
+calls.
+
+A vertex-buffer call is taken into the open calls when:
+
+- it binds the same count of the same buffers, none a user pointer; and
+- it moves every buffer some element reads per vertex by the same whole number
+  k >= 0 of its stride (a buffer no element reads per vertex does not move, and
+  every element of a buffer has one stride, none 0 beside another).
+
+The open calls keep the binding they opened with, so a call that joins after such
+moves starts k vertices later, which fetches the same bytes. The latest offsets
+are bound when the open calls are drawn or dropped. Any other call, or a join the
+summed shift would take past 32 bits, draws the open calls first.
+
+The `open_*` counters of POULSBACK_METRICS count the joins, the kept and taken
+calls and why a vertex-buffer call ended the open calls.
+
+### User-pointer vertices
+
+User-pointer vertices (GL client arrays) are the application's again when the
+call returns. So a call whose every vertex buffer is a user pointer is copied
+when it opens or joins: per buffer the rows from its lowest to its highest vertex
+(the bytes its elements read, each buffer read with one nonzero stride), and its
+indices, or a count for arrays, as u16 indices into the copied rows.
+
+Such open calls take every vertex-buffer call of the same count of user pointers
+(a game draws each object from its own arrays with the same state). They are
+drawn at the hook as one indexed call from the copies, with bias 0, in the runs
+above. The opening binding stays bound while they are open and the latest after.
+
+Limits:
+
+- At most 65,536 rows (the u16 indices' reach) and 196,608 indices wait; a call
+  past them draws the open calls first.
+- Drawn at once, not copied: a call alone past them, a buffer binding, primitive restart,
+  an index buffer and a robust context's calls (whose indexed sub-draws go
+  alone).
+- A call is copied only when that is cheap: at most 4 rows per index plus 32 (a
+  sparse call is drawn from the user's own rows) and 64 KiB of copied bytes.
+- Elements whose bytes span more than their stride (overlapping rows) and missing
+  user indices are drawn at once too.
+
+Backing off. After 8 such open draws in a row that each took one call (a client
+drawing one call a frame), the next 63 user calls are drawn at once without the
+copy, then merging is tried again. Two events clear the count:
+
+- a draw that took more than one call;
+- a second skipped call on the same state within one frame (it would have joined
+  the first), which opens again so the rest of such a burst merges.
+
+The copies are the context's, kept for the next open calls.
+
+### Maps beside open calls
+
+Between two such calls Mesa's vbo maps the tail of the vertex buffer it has just
+drawn from, unsynchronized and write-only, starting at the first byte past the
+vertices it drew, and writes the next vertices there.
+
+The open calls record, per vertex buffer, the hull of the bytes their elements
+fetch (the DMA's padding of a row included; the bindings of one buffer share one
+hull).
+
+A map keeps them open when it keeps the storage (unsynchronized, no whole
+discard) and either:
+
+- they read nothing of the buffer; or
+- it is write-only, the buffer is no constant buffer of theirs and its box is
+  disjoint from every hull on it.
+
+Any other map draws them first. A call joins only if the bytes it adds meet no
+open transfer of the buffer; the opening call is checked at its fetch alone.
+
+When they are drawn, the vertex fetch (elements preparation and emission, the box scan) reads a
+buffer beside open transfers only if every transfer on its storage, of any context (the resource
+layer lists them per screen), is such a write-only unsynchronized map whose box is disjoint from
+the bytes that draw fetches.
+
+Any other transfer or an overlap refuses the fetch with `EBUSY`, and every other reader of a mapped
+buffer (indices, constants, copies, snapshots) is refused the same way. A buffer copy refused so is
+dropped and the context goes on.
+
+A draw or a constant binding refused so stops its context
+([client errors and context stops](frames.md#client-errors-and-context-stops)).
+
+So no byte an open or queued draw reads lies in an open transfer's box: checked
+at the map, at each join and at the fetch. An unmap ends a transfer's claim on its
+box and a later map is checked again; a flush keeps the claim.
+
+The `open_map_*`, `open_join_closed_transfer` and `fetch_*` counters count the
+kept maps, each refusal by its reason, and the fetches served or refused beside a
+map.
+
+### Constants, flat shading and ownership
+
+The draw marks each borrowed slab buffer with the frame's reserved job sequence.
+The submission lists the BOs the PDS can read. Constants from CB0/literals occupy
+SECONDARY words from sa1, reserving sa0.
+
+Flat colour uses vertex 2 consistently in INDEXLIST, MTE and DOUTI. The shade
+model reaches the primary, secondary and back colours alike. A flat colour
+iterates as a colour, because FLATSHADE leaves a plain coordinate iteration
+Gouraud (measured: [Dell](../../devices/netbooks/dell-inspiron-1210.md#graphics) flat with the class,
+[LOOX](../../devices/umpc/fujitsu-loox-u-c50n.md#graphics) vertex 0 without it).
+
+A vertex a clip generates takes colours the MTE interpolates from the corners'
+outputs, and SGX535 has no per-varying flat mode for it. GL 2.1 §2.14.8 flattens
+the colours before clipping, so a flat draw whose fragment program reads a
+colour gives every corner the provoking vertex's colour inputs instead:
+
+- When the vertex program is created, a dataflow scan of its NIR records the
+  inputs the four colour outputs are computed from and those of every other
+  output (position, coordinates, fog, point size, clip distances); a branch
+  condition counts for both.
+- If the two sets are disjoint, each sub-draw whose colour inputs can differ
+  within a primitive is made canonical and drawn in gathered slices: every
+  corner fetches its own row for the other inputs and the provoking vertex's row
+  (the last of each converted primitive, so GL 2.1 Table 2.12 under both
+  conventions) for the colour inputs.
+
+    The unchanged program then computes the provoking colours at every corner,
+    back colours included, through the existing coalesced upload; no hardware
+    word changes.
+
+- A colour input with stride 0 or a divisor, or bytes equal at every corner of
+  every primitive (a CPU scan of the canonical list), keeps the draw as it was
+  prepared, merged runs included.
+- Points, polygon mode LINE or POINT, and programs whose colours share an input
+  with another output (a positional light, a local viewer, a branch on the
+  position) keep their own corners: their clipped primitives' colours are
+  interpolated (a known failure).
+- The scan, the canonical list and the gathered rows depend only on the draw's
+  shape and the bytes of its buffers, so the context keeps them per shape (the
+  flat cache): a display list or a static buffer object is scanned once, and
+  from the shape's second draw on its canonical list and gathered rows are kept
+  (at most 4 MiB of lists and 8 MiB of rows per context, the rows in a buffer of
+  their own).
+
+    An entry stays valid while every buffer it reads keeps its CPU write count
+    (the GPU only reads buffers); a buffer that is mapped, user memory and a
+    robust context's copied indices are never kept.
+
+    Entries name buffers by their resource serials and hold no reference, so a
+    deleted buffer's storage goes at once; a write makes the buffer's entries
+    stale and the next miss gives them up.
+
+    Past 64 shapes the least recently drawn goes first, so a frame that cycles
+    through more flat shapes than that gets no hits.
+
+[test_flat_inputs.c](../../../src/gallium/mesa/poulsback/tests/test_flat_inputs.c)
+checks the scan,
+[test_vertex_primitives.c](../../../src/gallium/mesa/poulsback/tests/test_vertex_primitives.c)
+the corner rows and
+[test_flat_cache.c](../../../src/gallium/mesa/poulsback/tests/test_flat_cache.c)
+the cache against the same draws without it.
+
+Every other four-dword varying a fragment program iterates at vertex 2
+takes the class too, in a draw of filled triangles on both faces (a line's last
+vertex is 1 and a sprite has one, so lines, points, polygon-mode outlines and a
+pair's outlined face keep their words). That is a flat one, and, in a program
+without derivatives, a smooth texture coordinate (TEX0-7), fog coordinate or
+generic varying when:
+
+- every component its vertex-program output writes is the same on every vertex
+  (`poulsback_vertex_shader_invariant`: NIR's divergence analysis finds no
+  input, vertex id or per-vertex memory in it, and the last store of each
+  component decides).
+
+    The loop rule is program-wide: in a program with a loop whose break or
+    continue differs by vertex, no value carried in a register counts as
+    invariant, related to that loop or not; a value made inside such a loop and
+    stored past it counts as varying;
+
+- no texture read takes it as a source;
+- its slot holds no guest (a one-component fog or generic varying the adapter
+  iterates in a dword the slot's own varying does not read, for a program that
+  needs more than ten slots: the guest's own output fills that dword and can
+  differ by vertex).
+
+Such a value is GL's on every vertex the vertex program shades, so the provoking
+vertex and the shade model do not matter; it iterates flat so the interpolator's
+rounding does not reach it.
+
+A vertex the clipper generates holds it only to the clipper's rounding (1 ULP is
+accepted there).
+
+That a flat colour-class iteration (FLATSHADE vertex 2 with USECOLFLOAT) is
+exact in a draw whose MTE shade is Gouraud is the hypothesis
+[HW-RASTER-H003](../../re/register.md#hw-raster-h003).
+
+An invariance probe (values below 0 and above 1, full mantissas, w other than 1,
+a clipped triangle) passed on the
+[Dell](../../devices/netbooks/dell-inspiron-1210.md#graphics) and the
+[Q550](../../devices/tablets/fujitsu-stylistic-q550.md#graphics) with a different form
+of the routing. Not measured: this form on any device, and any form on the LOOX
+(which shows vertex 0 for a plain coordinate above) and the VAIO P.
+
+A varying of one or two components keeps its form.
+
+The class follows the word, not the routing: every four-dword input iterated at
+vertex 2 takes it, so a flat input the program already has (a varying Mesa made
+flat because it is convergent, a flat secondary or back colour in a smooth draw)
+takes it too, in programs with derivatives as well.
+
+That holds while every flat input is convergent or a colour: GLSL 1.20 and
+OpenGL ES 2.0 have no `flat` qualifier and no integer varyings.
+
+Exposing GLSL 1.30 or OpenGL ES 3.0 first needs the provoking vertex of a user
+`flat` varying under the INDEXLIST's smooth flat field and its integer bit
+patterns proven on this word.
+
+Owners:
+
+- [Vertex programs](../compiler/vertex.md#vertex-programs) owns ALU and lowering
+  limits.
+- [Hardware](../../re/register.md#varyings-fragment-programs-and-depth) owns
+  vertex, requester and clipping contracts.
+- [Tests](../../development/tests.md#graphics-apis) owns fixture selection and
+  its scope.
+
+## User clip planes
+
+User clip planes are lowered into the vertex program and emitted as extra vertex
+output dwords that set the MTE's plane flags.
+
+The screen reports `clip_planes` 0, so st lowers each enabled plane into the
+vertex program (`nir_lower_clip_vs`): one `CLIP_DIST` component per plane in GL's
+order, at most six.
+
+- Fixed-function and ARB programs test their clip-space planes against the
+  position.
+- A GLSL vertex shader tests its eye planes against `gl_ClipVertex`.
+- The driver sees only the distances, and `set_clip_state` is never called.
+
+Vertex link. The vertex link (`sgx535_vertex_nir_link_clip`'s `clip_planes` mask, the
+rasterizer's `clip_plane_enable`) adds one dword per enabled plane after the texture coordinates
+and the point size, in plane order.
+
+Each is an `fdpc.rpt2`: the dot product that also sets the MTE's flag of that plane (FDP word 0
+bit 14 and the plane in bits 17:15).
+
+The repeat is at least two and its sum lands one dword after the destination named, so the
+instruction names the dword before the plane's.
+
+Output selects. The draw's output selects
+(`poulsback_frame_gpu_draw.clip_planes`) set PLANE0 to PLANEK-1 (word 0 bits
+7:0), count the dwords in VTXSIZE (bits 30:24) and are sent even without texture
+coordinates or points.
+
+Refusals:
+
+- A shader that does not write an enabled plane's distance has no program for the
+  draw.
+- One of more than 44 vertex dwords has none either (skipped as "program for the
+  elements").
+
+A draw without planes has none of these words.
+
+Not measured: whether the MTE keeps the side of a plane where the distance is not
+negative, and how it cuts points and lines.
+
+## Polygon mode
+
+This section covers `glPolygonMode` LINE and POINT faces: when the filled path is
+kept, how edge lists are built, which face-mode pairs are supported, polygon offset, and the refusals.
+
+### Culled non-fill faces
+
+If single-face culling removes a non-fill face and the surviving face is FILL,
+the draw uses the ordinary filled-triangle path with the original cull mode. The
+culled face has no fragments, so its polygon mode has no effect; no outline
+object or edge-index list is sent.
+
+### Edge lists
+
+A remaining triangle, strip or fan draw with LINE or POINT on either face keeps
+the vertices and vertex program.
+
+- Each edge-list triangle carries three indices and a fourth short selecting its
+  visible edges.
+- A quad split into triangles keeps its outside edges and hides the diagonal.
+  Both triangles use vertex 3 as the provoking vertex.
+- For a LINE/LINE polygon the boundary flags also hide diagonals across slices.
+
+[Polygon outlines](../../re/register.md#hw-raster-005--polygon-mode-outlines).
+
+Under a bottom-up viewport (Sy > 0, an FBO's) the hardware reads each flag bit
+one edge back, so every flag moves up one bit (bit 10 to 8; `0x0700` unchanged).
+
+ISPA's object is LINETRI with the line width or POINTTRI with the point size
+(rounded, 1 to 16 pixels, ISPA 31:28).
+
+The index plan writes the flags after its conversion and rebase, in cached memory
+before the list goes into the stream (never the shared sequence or the
+application's buffer). It counts, bounds and
+slices only vertex indices (a slice keeps a quad's pair whole).
+
+Edge flags. For LINE/LINE triangles, quads and polygons a direct per-vertex edge
+input is read from its validated CPU buffer while the index list is formed; its
+original index and draw bias survive conversion, rebasing and slicing. Other
+shader-produced flags are refused.
+
+### Face-mode pairs
+
+| Pair | Route and conditions |
+| --- | --- |
+| LINE/FILL, either face order | Separate front- and back-face object state. |
+| POINT/FILL, FILL/POINT, POINT/LINE, LINE/POINT | The same two-sided object route for triangles and quads, with point size and line width both exactly one, with no culling, stencil, bottom-up FBO or CW front face. |
+| Equal LINE/LINE or POINT/POINT on triangles, strips, fans and quads (and LINE/LINE polygons) | Support single-face culling with either front face, with stencil and in a bottom-up FBO. |
+
+LINE faces with smooth-line state draw aliased, as do ordinary smooth lines.
+
+For equal modes, the same outline object and indices carry the filled draw's cull
+word, which st's `front_ccw` alone selects. So a CW front face or a bottom-up FBO
+sends the CCW window front's other-face word, and stencil adds the unculled
+draw's ISPC words.
+
+The cull applies per fan triangle, while GL culls a polygon by its whole area.
+Hypothesis: a culled LINE polygon with collinear vertices (a zero-area fan
+triangle) keeps the same boundary edges as without culling.
+
+### Polygon offset in polygon mode
+
+- Equal LINE/LINE and POINT/POINT modes take their matching line or point polygon
+  offset.
+- Independent points and lines do not take polygon offset.
+- Mixed LINE/FILL with different offset enables emits an ordered pair per
+  original primitive: each face uses its own object, offset and opposite-face
+  cull.
+
+For such a pair, both faces are reserved together, including preservation and
+helper work, before either is appended; a failed pair restores the frame writer.
+A polygon's entire fan and a quad's two triangles stay together.
+
+Not measured: the combined EDGETRIS and uniform FILL route. The single-face cull,
+mixed-object and equal-outline-offset cases cover its components only.
+
+### Culling with unequal faces
+
+Single-face culling of unequal faces with a surviving LINE/POINT face is refused
+(st gives a culled face the surviving face's mode, so GL never sends it). When
+both faces are culled, the triangle draw is a no-op, including Mesa's
+constant-false edge flag lowering.
+
+Not measured: frustum-clipped outlines, in particular whether the clip boundary
+is drawn.
+
+### Refusals
+
+Refused by name (the draw is skipped):
+
+- face pairs outside LINE/LINE, POINT/POINT, mixed LINE/FILL and the width-one
+  POINT pairs described above;
+- quad strips and POINT or mixed-mode polygons other than different-offset
+  LINE/FILL;
+- per-vertex edge flags outside LINE/LINE triangles, quads or polygons with a
+  direct scalar vertex input in R8_UNORM, R8_USCALED or R32_FLOAT;
+- a POINT face with the program's point size or a sprite coordinate;
+- a LINE face with stippled lines;
+- user clip planes;
+- polygon stipple with LINE/POINT;
+- fill offset or matching line/point offset with mixed modes other than
+  different-offset LINE/FILL;
+- mixed modes with stencil, a bottom-up FBO or CW front faces;
+- a slice whose vertices lie more than 16 bits apart.
+
+## Fragment state and blits
+
+This section covers the per-draw fragment state the structured backend connects,
+three alpha-test and stencil special cases, viewport and scissor handling, and
+the `pipe->blit` paths.
+
+### Connected state
+
+For GPU-shaded draws accepted by `poulsback_fragment.c`, the structured backend
+connects:
+
+- per-draw depth functions/write masks;
+- Z24S8 stencil and two-sided stencil;
+- culling;
+- polygon offset: GL's factor and units, any finite values, each truncated toward
+  zero and clamped to −16…15 (a factor below 1 in size is 0); no offset clamp.
+
+Linked output variants supply blending, colour masks, logic operations, alpha
+tests, discard and depth feedback within the
+[compiler's limits](../compiler/fragment.md#fragment-backend).
+
+Dual-source and advanced blending and multisampling refuse.
+
+Each pass binds one colour target. GL_FRONT_AND_BACK replays the draw once per
+target and uses blend state slot zero for each pass:
+
+- A read-only stencil test applies to both passes.
+- Depth or stencil writes refuse the replay.
+- Only the first pass contributes to an occlusion query.
+
+A two-phase visibility test requires equal front/back stencil references, value
+masks and write masks, except the stencil variant below that tests the face.
+
+Programs with derivatives draw on the targets and states that
+[native derivatives](../compiler/fragment.md#native-derivatives) lists; any other draw of
+one is refused as "derivatives require a supported target" or by its sampling form.
+
+### Alpha tests that always pass
+
+An alpha test that passes for every pixel is no test. That is the case:
+
+- when the function is ALWAYS, whatever the alpha; or
+- when the program's alpha is 1.0 and the function passes 255 against the 8-bit
+  reference.
+
+The program's alpha is 1.0 per `sgx535_fs_alpha_one`: one alpha output outside
+flow, from the constant 1.0, texel channels its view reads as 1, an RGB texture's
+alpha outside a border read, and float uniforms whose dword is 1.0 in the draw's
+constant buffer, Mesa's current colour under GL_REPLACE of an RGB texture,
+through a [0, 1] clamp, moves, products and selects.
+
+Such a draw takes the words of the same draw with the test off: an opaque or
+blended single-phase object (pass type 0 or 1) instead of the punch-through one
+(pass type 4 or 2) with its ZABS issue, `pcoeff`, `atst8` and second phase.
+
+Under any other function, any other alpha source keeps the test. Under every
+function, a program the alpha test's link refuses (per-pixel flow) stays refused.
+
+### Translucent alpha tests
+
+An alpha test of filled triangles that stays and changes colour only
+(`poulsback_fragment_alpha_translucent`) sets the epilogue key's
+`alpha_translucent`. "Changes colour only" means: no depth test or ALWAYS without
+a depth write, no stencil test, no occlusion query counter.
+
+An unblended draw without a logic op, discard or `gl_FragDepth` is then a
+single-phase translucent object (pass type 1) whose `atst8` feeds nothing back
+and whose failing pixels store the target unchanged
+([epilogues](../compiler/fragment.md#fragment-backend)).
+
+A 2D overlay of alpha-tested quads (a game HUD) saves the ISP feedback round trip,
+`pcoeff` and the ZABS issue per pixel. Any other state keeps the punch-through
+object.
+
+### Stencil writes under a cut draw mask
+
+A draw that writes the stencil (a test on, a write mask and an operation other
+than KEEP) under a viewport or an enabled scissor smaller than the target takes
+the stencil punch-through variant of the ISP's stencil-update erratum
+([epilogues](../compiler/fragment.md#fragment-backend),
+[HW-SHADER-015](../../re/register.md#hw-shader-015--stencil-updates-under-a-cut-draw-mask)).
+Its key's `stencil_pt` selects an opaque, blended or no-colour pixel program with
+a visibility phase and ISPA (and BF-ISPA) pass type 4 or 2.
+
+Faces:
+
+- A visibility test feeds back one stencil reference, value mask and write mask.
+- Faces that differ in any of them also set the key's `two_face`, and the program
+  tests the face and feeds back each face's own set.
+
+Other draws under this rule:
+
+- A draw under an occlusion query that writes no colour is the same translucent
+  object (its tag is written, and the key's `keep_tag` changes nothing).
+- A point or line draw takes the variant by the same rule. Not measured: such a
+  draw with faces that differ, whose face test has no defined register.
+
+The plain program is kept by a draw that:
+
+- reads the stencil only, writes none of it, has no test or covers the target;
+- has a body that already discards, tests alpha or writes depth, or runs per
+  pixel instance;
+- has no room for the variant (its iteration in the frame's twelve, its words,
+  constants or temporaries).
+
+The variant is never a reason to refuse a draw for its size, and
+`POULSBACK_TRACE` names a variant that was not used; a link refused for another
+reason stands. A body that discards or tests alpha with faces that differ keeps
+the refusal of a visibility test with two stencil references or masks.
+
+### Varyings, viewport and scissor
+
+Varyings may be smooth or flat. Flat ones take the triangle's last vertex, the
+first one under `flatshade_first` (its indices rotated).
+
+Draw masks:
+
+- Scissor changes emit draw-mask objects before the affected draw.
+- Normal draws use the viewport intersected with the framebuffer and optional
+  scissor, including scissor-disabled subviewports.
+- Bounds use the pipe target orientation; odd integer GL viewport dimensions
+  retain their pixel edges.
+- Stencil initialization restores the whole-target mask.
+- An explicit clear rectangle retains the current mask when entirely contained in
+  it; otherwise it restores the whole-target mask.
+- A following draw restores its own viewport/scissor rectangle as needed.
+
+The cache describes successfully appended mask objects, including an accepted
+old-mask clear before a failed new set.
+
+Backend draws also accept a positive-Y FBO viewport and nondefault depth range,
+and a viewport extending past the target: the MTE keeps the whole rectangle and
+the mask cuts it, while one missing the target refuses.
+
+### Blits
+
+`pipe->blit` has three paths:
+
+| Blit | Path |
+| --- | --- |
+| Mesa DRI3 buffer preservation: an unscaled whole-pixel copy between matching colour formats (or within one image), inside both images, with no scissor, swizzle, window rectangles or blending | Submits the open frame first when it writes or samples either image (else the frame stays open behind the copy), then issues `SUBMIT_2D`, ordered by the context and `dma_resv`, without a CPU copy. |
+| A copy that involves a texture in EMGD's layouts | Goes through the CPU. |
+| Any other blit (scaled, flipped, converting, of a level) | Mesa's `util_blitter` on the context's own state objects, with every state it binds saved and restored. Where its draw has no form for the source or the destination, the CPU copies ([CPU routes](index.md#cpu-routes)) or the blit is skipped. |
+
+A copy whose draw writes every texel of its destination level opaquely begins its frame cleared,
+as a mipmap level's does, instead of with the load draw. That requires one single-sampled colour
+layer, the whole level, every stored channel in the mask, no scissor, blend, swizzle, window
+rectangle or render condition, and a source of its own; the source box may run the other way up.
+
+A cleared frame its draw does not join is dropped, so the level keeps what it held.
+
+The blitter's TGSI shaders become NIR (`poulsback_nir_from_tgsi`: `tgsi_to_nir`,
+then fragment IO as intrinsics, noperspective as smooth for its w = 1
+rectangles).
+
+A blit no path takes is skipped with one line, and the context goes on. A 2D copy
+refused before submission (its form, capacity or an open map) goes to
+`util_blitter`; any other error of that copy stops the context.
+
+## Polygon stipple
+
+`poly_stipple_enable` is served for triangle, quad and polygon draws, with the
+depth test on or off; lines and points ignore it, as GL does. The screen sets
+`caps.polygon_stipple`, so st/mesa passes the state on and makes no stipple
+variant of its own.
+
+### The stipple variant
+
+Mesa's `nir_lower_pstipple_fs` (the same lowering its draw module's stipple stage
+uses) makes the draw's fragment program a variant. The variant reads a 32×32 A8
+pattern texture at `gl_FragCoord.xy / 32` and discards where the texel is 255.
+
+- The variant is made at the first stippled draw of a program, from its NIR
+  (`poulsback_nir_stipple_fragment`).
+- It uses the lowest sampler unit below `POULSBACK_FRAME_FRAGMENT_TEXTURES` that
+  the program does not read (`poulsback_nir_stipple_unit`); the pass's own unit
+  is moved to it.
+- The unit has no binding of st's, so the draw captures the pattern texture
+  directly (`poulsback_context_stipple_capture`: nearest, repeating, one level,
+  the twiddled form the backend already reads).
+- It counts the pattern with the program's own textures against the same limits.
+
+Skip names:
+
+| Case | Skipped as |
+| --- | --- |
+| A program that reads every unit | "polygon stipple sampler" |
+| One the backend refuses with the extra read, for example a derivative program | "polygon stipple: " and its reason |
+| A texture that cannot be made or written | "polygon stipple texture" |
+
+### Depth
+
+A stippled polygon draw with the depth test on is drawn through the variant like
+any other discard program, depth test and write mask included, whatever the depth
+function and stencil state; the depth state refuses nothing.
+
+The variant's survivors store their own depth; fragments the pattern kills store
+nothing.
+
+A polygon is skipped under one of the names above or under the backend's link
+reason (for example a derivative program), or drawn through the variant, never
+drawn unstippled. A draw without the flag, or of lines and points, runs the
+unchanged program.
+
+### Cost
+
+Cost per stippled fragment, from the backend's words on small programs:
+
+- 13 USE instructions (the window position, the pattern read and the discard);
+- for a program with no texture read of its own, five more temporaries;
+- with a texture read of its own the temporaries are unchanged.
+
+The discard is the backend's ordinary one (`SGX535_FS_KILL`,
+[compiler](../compiler/fragment.md#fragment-backend)).
+
+### Pattern upload and orientation
+
+`set_polygon_stipple` keeps the 32 rows st sends (Gallium's window rows, row 0 at
+the top, bit 31 the leftmost column).
+
+The texture is written at a stippled draw, before the frame opens (a write
+flushes a frame that samples the old pattern), and again only when the pattern
+or the framebuffer height modulo 32 changed.
+
+The backend delivers `gl_FragCoord` with y up (height − row − ½) and x at pixel
+centres, which the variant reads at texel (x, y) mod 32. So texel row T holds the
+pattern's row (height − 1 − T) mod 32.
+
+st sends the pattern only when GL's pattern changes, not when the window is
+resized or another framebuffer is bound (`st_update_polygon_stipple`). As in
+every Gallium driver, a resize that changes the height modulo 32 without a new
+pattern keeps the old rotation.
+
+## Uniform-value variants
+
+Some fragment programs test uniforms in their discard, selects, branches or fog.
+The context compiles variants of such programs with those uniform values folded
+in, and caches them per program.
+
+### When a program folds
+
+A fragment program whose discard, selects, branches or fog test uniforms is drawn
+through a variant compiled for the values the draw's constant buffer holds
+([compiler](../compiler/fragment.md#library-contracts)). QuakeSpasm's world and
+alias programs are examples: `UseAlphaTest`, `UseOverbright`,
+`UseFullbrightTex`, `gl_Fog.density`.
+
+At creation the program's IR names up to eight such dwords
+(`poulsback_fragment_folds`, `SGX535_FS_FOLDS`). A program without them, as every internal
+program and the fixed-function ones without exponential fog, costs one compare per draw.
+
+### The key
+
+Right after the draw refreshes its constants, `fold_prepare` reads the key from
+that snapshot, the one the upload reads:
+
+- a bool's truth, as the upload's "nonzero is true", so ~0 and 1 share a variant;
+- an int's bits;
+- a float's bits being +0.0, so −0.0 and other values keep that dword read.
+
+The draw's every reader of its program (binding, texture capture, box and bias
+units, the vertex link's texture coordinates) sees the variant until `draw_end`.
+
+Exceptions:
+
+- Only a draw that would run the program itself folds: stippled, sprite and
+  unprojected variants run unfolded.
+- A dword past the constant buffer, or a key that folds nothing, runs the
+  program.
+- The open draw's merge decision sees the program, before the constants: a
+  variant only removes work, so that choice stays conservative.
+
+### Cache and compile budget
+
+Each program keeps four variants (`POULSBACK_FOLD_SLOTS`), the last hit looked up
+first and the least recently used replaced.
+
+A miss compiles (a NIR clone, the fold, the adapter, the backend; off the per-draw path) only
+when the program's budget admits it: one compile per frame (the open frame's number), from a
+bucket of 16 tokens that regains one every 64 frames (`FOLD_TOKENS`, `FOLD_REFILL`).
+
+Otherwise, and for a variant the backend refuses (a subset of a program it took; traced, never
+skipped), the draw runs the program, counted as `fs_fold_generic`.
+
+Consequences:
+
+- A key that changes on every draw costs at most one compile a frame and
+  16 + W/64 over W frames.
+- A client whose keys settle, as a map's do, is back on variants within 16 × 64
+  frames.
+- QuakeSpasm's world keys six dwords, and a frame's mix (alpha test and
+  fullbright on and off, the lightmap, overbright and fog fixed) is four keys:
+  they compile over four frames and then fit the slots with no replacement.
+
+### What a variant owns
+
+A variant is its own program, with its own:
+
+- body and epilogue caches;
+- draw cache;
+- byte forms of a uniform colour or fog;
+- SECONDARY block (the folded dwords are not uploaded: its constant table no
+  longer names them);
+- texture-coordinate slots, so a variant that no longer reads a varying (the fog
+  coordinate) is a vertex link key of its own.
+
+Each variant costs about 160–180 KB; `fs_fold_compiles` and `cpu_ns_fs_fold`
+count the compiles ([diagnostics](../../development/diagnostics.md)).
+
+## Occlusion queries
+
+Occlusion counters and predicates use the ISP's eight visibility counters. This
+section covers how a query takes counters per frame, which draws count, how the
+query slot is published, and how a failed frame resolves pending results.
+
+### Counters and frames
+
+One query is active at a time. In each frame it spans, it takes a counter that
+its backend draws count into (ISPB VISTEST and VISREG). util_blitter's pause
+leaves it counted for nothing meanwhile.
+
+SUBMIT names the frame's counters and a 32-byte slot of the engine's query BO
+([execution](../kernel/execution.md)), and the kernel writes the counts there
+after the render. A query's result is the sum of its frames' counts, each read
+once after validated successful completion.
+
+A ninth query begun in one frame submits the frame first:
+
+- A capacity refusal of that submit does not fail the query (a kept slice frame's
+  job is submitted once more, and the frame gives its counters back submitted or
+  dropped).
+- A slice frame refused before its submit for the first time keeps its draws and
+  counters, and that begin fails.
+
+### Which draws count
+
+An object counts only if it keeps its ISP tag; ISPA NO_TAG_WRITE objects are not
+counted.
+
+A draw that writes no colour and has no discard, alpha test or depth output (a
+zero colour mask, logic NOOP, blend ZERO and ONE) omits its pixel task with
+NO_TAG_WRITE and a PDS that runs `nop.end`.
+
+While a counter is active, `gpu_fragment_bind` sets the epilogue key's `keep_tag`
+for such a draw:
+
+- the fragment links the masked write of mask 0
+  ([epilogues](../compiler/fragment.md#fragment-backend); not captured: EMGD's own
+  mask-none draw is untagged);
+- the object is an opaque pass type 0 with its tag kept and ISPB UPASSCTL 0;
+- the PDS runs that program.
+
+Why the object is opaque, and what the LOOX showed for a translucent one, is in
+[epilogues](../compiler/fragment.md#fragment-backend). A colour-on blended
+(translucent, pass type 1) query draw showed the same transfer on the Fujitsu
+LOOX. A pass type 1 keep_tag object showed it on both devices with UPASSSTART 15
+as well.
+
+With no active counter (no query, or util_blitter's pause) the key, the program
+and the ISP words are those of a draw without a query. The depth-only sink
+keeps its own tagged colour write, and discard and alpha-test draws keep their
+visibility program.
+
+### Publication of the query slot
+
+The query slot is prepared before publication.
+
+- Confirmed publication adopts the matching completion owner.
+- Unknown publication retains pending units with the context's failure token, so
+  ring reuse cannot succeed.
+- Only a definitely unsubmitted attempt cancels its new pending units, after the
+  writer is discarded.
+
+Earlier submitted query frames remain owned.
+
+### Failed frames
+
+A result never stays pending for good. A query frame whose fence failed stops the
+context (its error, and `-EIO` marks the loss for the reset status). A stopped
+context's queries are available at once: a counter reads 0 and a predicate true.
+The failed frame keeps its slot, which is never reused.

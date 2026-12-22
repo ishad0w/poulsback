@@ -1,0 +1,634 @@
+Description: Claim an EGL display, GBM device or GLX screen only on a Poulsback device, with no software, zink or indirect fallback, in the libglvnd vendor build only (USE_LIBGLVND).
+Forwarded: not-needed
+--- a/src/egl/drivers/dri2/platform_drm.c
++++ b/src/egl/drivers/dri2/platform_drm.c
+@@ -683,7 +683,11 @@
+       }
+    }
+ 
++#if USE_LIBGLVND /* poulsback: the glvnd vendor's GBM backend; the system Mesa keeps "drm" */
++   if (strcmp(gbm_device_get_backend_name(gbm), "poulsback") != 0) {
++#else
+    if (strcmp(gbm_device_get_backend_name(gbm), "drm") != 0) {
++#endif
+       err = "DRI2: gbm device using incorrect/incompatible backend";
+       goto cleanup;
+    }
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -2353,6 +2353,129 @@
+    .global_remove = registry_handle_global_remove,
+ };
+ 
++/* The display claim's probe (egldisplay.c), before eglInitialize: the
++ * compositor's main device from its default dma-buf feedback, which Mesa's
++ * Wayland init takes first (it falls back to wl_drm only without one). It
++ * runs on a private queue and destroys what it made. */
++struct dri2_wl_claim {
++   uint32_t dmabuf_name;
++   bool known, ours;
++};
++
++static void
++claim_global(void *data, struct wl_registry *registry, uint32_t name,
++             const char *interface, uint32_t version)
++{
++   struct dri2_wl_claim *claim = data;
++
++   if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 &&
++       version >= ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION)
++      claim->dmabuf_name = name;
++}
++
++static void
++claim_global_remove(void *data, struct wl_registry *registry, uint32_t name)
++{
++}
++
++static const struct wl_registry_listener claim_registry_listener = {
++   .global = claim_global,
++   .global_remove = claim_global_remove,
++};
++
++static void
++claim_feedback_main_device(void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback,
++                           struct wl_array *device)
++{
++   struct dri2_wl_claim *claim = data;
++   dev_t dev;
++
++   if (device->size == sizeof(dev)) {
++      memcpy(&dev, device->data, sizeof(dev));
++      claim->known = true;
++      claim->ours = _eglDevIsPoulsback(dev);
++   }
++}
++
++static void
++claim_feedback_format_table(void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback,
++                            int32_t fd, uint32_t size)
++{
++   close(fd);
++}
++
++static void
++claim_feedback_event(void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback)
++{
++}
++
++static void
++claim_feedback_array(void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback,
++                     struct wl_array *array)
++{
++}
++
++static void
++claim_feedback_flags(void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback,
++                     uint32_t flags)
++{
++}
++
++static const struct zwp_linux_dmabuf_feedback_v1_listener claim_feedback_listener = {
++   .done = claim_feedback_event,
++   .format_table = claim_feedback_format_table,
++   .main_device = claim_feedback_main_device,
++   .tranche_done = claim_feedback_event,
++   .tranche_target_device = claim_feedback_array,
++   .tranche_formats = claim_feedback_array,
++   .tranche_flags = claim_feedback_flags,
++};
++
++bool
++dri2_wl_display_is_poulsback(void *native_display)
++{
++   struct wl_display *dpy = native_display ? native_display : wl_display_connect(NULL);
++   struct wl_event_queue *queue = dpy ? wl_display_create_queue(dpy) : NULL;
++   struct wl_display *wrapper = queue ? wl_proxy_create_wrapper(dpy) : NULL;
++   struct wl_registry *registry = NULL;
++   struct dri2_wl_claim claim = {0};
++   bool answered = false;
++
++   if (wrapper) {
++      wl_proxy_set_queue((struct wl_proxy *)wrapper, queue);
++      registry = wl_display_get_registry(wrapper);
++      wl_registry_add_listener(registry, &claim_registry_listener, &claim);
++      answered = wl_display_roundtrip_queue(dpy, queue) >= 0;
++   }
++   if (answered && claim.dmabuf_name) {
++      struct zwp_linux_dmabuf_v1 *dmabuf =
++         wl_registry_bind(registry, claim.dmabuf_name, &zwp_linux_dmabuf_v1_interface,
++                          ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION);
++      struct zwp_linux_dmabuf_feedback_v1 *feedback =
++         zwp_linux_dmabuf_v1_get_default_feedback(dmabuf);
++
++      /* The feedback (main_device ... done) answers within one roundtrip. */
++      zwp_linux_dmabuf_feedback_v1_add_listener(feedback, &claim_feedback_listener, &claim);
++      answered = wl_display_roundtrip_queue(dpy, queue) >= 0;
++      zwp_linux_dmabuf_feedback_v1_destroy(feedback);
++      zwp_linux_dmabuf_v1_destroy(dmabuf);
++   }
++   if (registry)
++      wl_registry_destroy(registry);
++   if (wrapper)
++      wl_proxy_wrapper_destroy(wrapper);
++   if (queue)
++      wl_event_queue_destroy(queue);
++   if (dpy && !native_display)
++      wl_display_disconnect(dpy);
++
++   /* A compositor that names no device: claim only where nothing else could
++    * render (all DRM devices are Poulsback devices). */
++   if (!answered)
++      return false;
++   return claim.known ? claim.ours : _eglOnlyPoulsbackDevices();
++}
++
+ static void
+ dri2_wl_setup_swap_interval(_EGLDisplay *disp)
+ {
+--- a/src/egl/drivers/dri2/platform_x11.c
++++ b/src/egl/drivers/dri2/platform_x11.c
+@@ -1002,14 +1002,14 @@
+ };
+ 
+ static int
+-dri2_find_screen_for_display(const _EGLDisplay *disp, int fallback_screen)
++dri2_find_screen_for_display(const EGLAttrib *attribs, int fallback_screen)
+ {
+    const EGLAttrib *attr;
+ 
+-   if (!disp->Options.Attribs)
++   if (!attribs)
+       return fallback_screen;
+ 
+-   for (attr = disp->Options.Attribs; attr[0] != EGL_NONE; attr += 2) {
++   for (attr = attribs; attr[0] != EGL_NONE; attr += 2) {
+       if (attr[0] == EGL_PLATFORM_X11_SCREEN_EXT ||
+           attr[0] == EGL_PLATFORM_XCB_SCREEN_EXT)
+          return attr[1];
+@@ -1018,6 +1018,39 @@
+    return fallback_screen;
+ }
+ 
++/* The screen is chosen exactly as dri2_get_xcb_connection does. */
++bool
++dri2_x11_screen_is_poulsback(_EGLPlatformType plat, void *native_display,
++                             const EGLAttrib *attrib_list)
++{
++   xcb_connection_t *conn;
++   int screen;
++   bool ours = false;
++
++   if (!native_display) {
++      conn = xcb_connect(NULL, &screen);
++      screen = dri2_find_screen_for_display(attrib_list, screen);
++   } else if (plat == _EGL_PLATFORM_X11) {
++      conn = XGetXCBConnection(native_display);
++      screen = DefaultScreen((Display *)native_display);
++   } else {
++      conn = native_display;
++      screen = dri2_find_screen_for_display(attrib_list, 0);
++   }
++   if (conn && !xcb_connection_has_error(conn)) {
++      xcb_screen_t *s = get_xcb_screen(xcb_setup_roots_iterator(xcb_get_setup(conn)), screen);
++      int fd = s ? x11_dri3_open(conn, s->root, 0) : -1;
++      struct stat st;
++
++      ours = fd >= 0 && fstat(fd, &st) == 0 && _eglDevIsPoulsback(st.st_rdev);
++      if (fd >= 0)
++         close(fd);
++   }
++   if (!native_display)
++      xcb_disconnect(conn);
++   return ours;
++}
++
+ static EGLBoolean
+ dri2_get_xcb_connection(_EGLDisplay *disp, struct dri2_egl_display *dri2_dpy)
+ {
+@@ -1028,7 +1061,7 @@
+    if (disp->PlatformDisplay == NULL) {
+       dri2_dpy->conn = xcb_connect(NULL, &screen);
+       dri2_dpy->own_device = true;
+-      screen = dri2_find_screen_for_display(disp, screen);
++      screen = dri2_find_screen_for_display(disp->Options.Attribs, screen);
+    } else if (disp->Platform == _EGL_PLATFORM_X11) {
+       Display *dpy = disp->PlatformDisplay;
+       dri2_dpy->conn = XGetXCBConnection(dpy);
+@@ -1036,7 +1069,7 @@
+    } else {
+       /*   _EGL_PLATFORM_XCB   */
+       dri2_dpy->conn = disp->PlatformDisplay;
+-      screen = dri2_find_screen_for_display(disp, 0);
++      screen = dri2_find_screen_for_display(disp->Options.Attribs, 0);
+    }
+ 
+    if (!dri2_dpy->conn || xcb_connection_has_error(dri2_dpy->conn)) {
+--- a/src/egl/main/eglapi.c
++++ b/src/egl/main/eglapi.c
+@@ -676,6 +676,7 @@
+       RETURN_EGL_ERROR(NULL, EGL_BAD_DISPLAY, EGL_FALSE);
+ 
+    if (!disp->Initialized) {
++#if !USE_LIBGLVND /* poulsback: the system Mesa (no glvnd) keeps Mesa's software options */
+       /* set options */
+       disp->Options.ForceSoftware =
+          debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false);
+@@ -686,10 +687,19 @@
+       const char *env = os_get_option("MESA_LOADER_DRIVER_OVERRIDE");
+       disp->Options.Zink = env && !strcmp(env, "zink");
+ 
++#endif
+       const char *gallium_hud_env = os_get_option("GALLIUM_HUD");
+       disp->Options.GalliumHudWarn =
+          gallium_hud_env && gallium_hud_env[0] != '\0';
+ 
++#if USE_LIBGLVND
++      /* The GPU driver or nothing: no software or zink retry. */
++      if (!_eglDriver.Initialize(disp)) {
++         _eglLog(_EGL_WARNING,
++                 "poulsback: the GPU driver did not initialize this display; no software fallback");
++         RETURN_EGL_ERROR(disp, EGL_NOT_INITIALIZED, EGL_FALSE);
++      }
++#else
+       /**
+        * Initialize the display using the driver's function.
+        * If the initialisation fails, try again using only software rendering.
+@@ -711,6 +721,7 @@
+             }
+          }
+       }
++#endif
+ 
+       disp->Initialized = EGL_TRUE;
+       disp->Driver = &_eglDriver;
+--- a/src/egl/main/egldevice.c
++++ b/src/egl/main/egldevice.c
+@@ -25,6 +25,12 @@
+  *
+  **************************************************************************/
+ 
++#include <limits.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
+ #ifdef HAVE_LIBDRM
+ #include <xf86drm.h>
+ #endif
+@@ -437,6 +443,55 @@
+    return NULL;
+ }
+ 
++/* The poulsback kernel driver owns the DRM node with this device number. The
++ * driver is read from sysfs, so no node is opened (which would wake a
++ * runtime-suspended GPU); every claim and the device list decide here. */
++bool
++_eglDevIsPoulsback(dev_t dev)
++{
++   static const char suffix[] = "/poulsback";
++   char path[64], driver[PATH_MAX];
++   ssize_t len;
++
++   snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device/driver",
++            major(dev), minor(dev));
++   len = readlink(path, driver, sizeof(driver) - 1);
++   if (len < (ssize_t)sizeof(suffix) - 1)
++      return false;
++   driver[len] = '\0';
++   return strcmp(driver + len - (sizeof(suffix) - 1), suffix) == 0;
++}
++
++#ifdef HAVE_LIBDRM
++static bool
++_eglNodeIsPoulsback(const char *node)
++{
++   struct stat st;
++
++   return stat(node, &st) == 0 && S_ISCHR(st.st_mode) && _eglDevIsPoulsback(st.st_rdev);
++}
++
++bool
++_eglOnlyPoulsbackDevices(void)
++{
++   drmDevicePtr devices[64];
++   int num_devs = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
++   int ours = 0;
++
++   for (int i = 0; i < num_devs; i++) {
++      int type = devices[i]->available_nodes & (1 << DRM_NODE_RENDER) ? DRM_NODE_RENDER
++                                                                       : DRM_NODE_PRIMARY;
++
++      if (devices[i]->available_nodes & (1 << type) &&
++          _eglNodeIsPoulsback(devices[i]->nodes[type]))
++         ours++;
++   }
++   if (num_devs > 0)
++      drmFreeDevices(devices, num_devs);
++   return num_devs > 0 && ours == num_devs;
++}
++#endif
++
+ /* Do a fresh lookup for devices.
+  *
+  * Walks through the DeviceList, discarding no longer available ones
+@@ -463,7 +518,12 @@
+ 
+    num_devs = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
+    for (int i = 0; i < num_devs; i++) {
++#if USE_LIBGLVND /* poulsback: the glvnd vendor lists only Poulsback devices */
++      if (!(devices[i]->available_nodes & (1 << DRM_NODE_RENDER)) ||
++          !_eglNodeIsPoulsback(devices[i]->nodes[DRM_NODE_RENDER])) {
++#else
+       if (!(devices[i]->available_nodes & (1 << DRM_NODE_RENDER))) {
++#endif
+          drmFreeDevice(&devices[i]);
+          continue;
+       }
+--- a/src/egl/main/egldevice.h
++++ b/src/egl/main/egldevice.h
+@@ -30,6 +30,7 @@
+ 
+ #include <stdbool.h>
+ #include <stddef.h>
++#include <sys/types.h>
+ #ifdef HAVE_LIBDRM
+ #include <xf86drm.h>
+ #endif
+@@ -87,6 +88,13 @@
+ int
+ _eglDeviceRefreshList(void);
+ 
++bool
++_eglDevIsPoulsback(dev_t dev);
++
++/* Every DRM device belongs to the poulsback kernel driver (and one exists). */
++bool
++_eglOnlyPoulsbackDevices(void);
++
+ EGLBoolean
+ _eglQueryDeviceAttribEXT(_EGLDevice *dev, EGLint attribute, EGLAttrib *value);
+ 
+--- a/src/egl/main/egldisplay.c
++++ b/src/egl/main/egldisplay.c
+@@ -45,6 +45,7 @@
+ #include "util/os_file.h"
+ #include "util/os_misc.h"
+ #include "util/u_atomic.h"
++#include "util/u_debug.h"
+ 
+ #include "eglcontext.h"
+ #include "eglcurrent.h"
+@@ -236,6 +237,48 @@
+    return memcmp(a, b, na * sizeof(a[0])) == 0 ? EGL_TRUE : EGL_FALSE;
+ }
+ 
++#if USE_LIBGLVND /* poulsback: the glvnd vendor claims only its own displays */
++/* Called without the global lock: the X11 and Wayland claims ask the server. */
++static bool
++_eglPoulsbackClaims(_EGLPlatformType plat, void *plat_dpy,
++                    const EGLAttrib *attrib_list)
++{
++   bool ours;
++
++   if (debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false)) {
++      _eglLog(_EGL_WARNING, "poulsback: LIBGL_ALWAYS_SOFTWARE is set; "
++              "this GPU-only vendor declines the display");
++      return false;
++   }
++   switch (plat) {
++   case _EGL_PLATFORM_DEVICE:
++      return true; /* the device list holds only Poulsback devices */
++#ifdef HAVE_DRM_PLATFORM
++   case _EGL_PLATFORM_DRM:
++      if (plat_dpy)
++         return strcmp(gbm_device_get_backend_name(plat_dpy), "poulsback") == 0;
++      break;
++#endif
++#ifdef HAVE_X11_PLATFORM
++   case _EGL_PLATFORM_X11:
++   case _EGL_PLATFORM_XCB:
++      return dri2_x11_screen_is_poulsback(plat, plat_dpy, attrib_list);
++#endif
++#ifdef HAVE_WAYLAND_PLATFORM
++   case _EGL_PLATFORM_WAYLAND:
++      return dri2_wl_display_is_poulsback(plat_dpy);
++#endif
++   default:
++      break;
++   }
++   /* Surfaceless and an implicit GBM device: any Poulsback device. */
++   simple_mtx_lock(_eglGlobal.Mutex);
++   ours = _eglDeviceRefreshList() > 1;
++   simple_mtx_unlock(_eglGlobal.Mutex);
++   return ours;
++}
++#endif
++
+ /**
+  * Find the display corresponding to the specified native display, or create a
+  * new one. EGL 1.5 says:
+@@ -255,18 +298,40 @@
+ {
+    _EGLDisplay *disp;
+    size_t num_attribs;
++#if USE_LIBGLVND
++   bool claimed = false;
++#endif
+ 
+    if (plat == _EGL_INVALID_PLATFORM)
+       return NULL;
+ 
+    simple_mtx_lock(_eglGlobal.Mutex);
+ 
++#if USE_LIBGLVND
++   /* search the display list first; again after the claim, which runs
++    * unlocked */
++   for (;;) {
++      for (disp = _eglGlobal.DisplayList; disp; disp = disp->Next) {
++         if (disp->Platform == plat && disp->PlatformDisplay == plat_dpy &&
++             _eglSameAttribs(disp->Options.Attribs, attrib_list))
++            goto out;
++      }
++      if (claimed)
++         break;
++      simple_mtx_unlock(_eglGlobal.Mutex);
++      claimed = _eglPoulsbackClaims(plat, plat_dpy, attrib_list);
++      simple_mtx_lock(_eglGlobal.Mutex);
++      if (!claimed)
++         goto out;
++   }
++#else /* poulsback: the system Mesa claims every display, as Mesa does */
+    /* search the display list first */
+    for (disp = _eglGlobal.DisplayList; disp; disp = disp->Next) {
+       if (disp->Platform == plat && disp->PlatformDisplay == plat_dpy &&
+           _eglSameAttribs(disp->Options.Attribs, attrib_list))
+          goto out;
+    }
++#endif
+ 
+    /* create a new display */
+    assert(!disp);
+--- a/src/egl/main/egldisplay.h
++++ b/src/egl/main/egldisplay.h
+@@ -240,6 +240,17 @@
+ extern void
+ _eglFiniDisplay(void);
+ 
++/* True when the DRI3 device of the X screen chosen by the display and its
++ * attributes is a Poulsback device. */
++bool
++dri2_x11_screen_is_poulsback(_EGLPlatformType plat, void *native_display,
++                             const EGLAttrib *attrib_list);
++
++/* True when the compositor's main device is a Poulsback device, or, when it
++ * names none, when every DRM device is one. */
++bool
++dri2_wl_display_is_poulsback(void *native_display);
++
+ extern _EGLDisplay *
+ _eglFindDisplay(_EGLPlatformType plat, void *plat_dpy, const EGLAttrib *attr);
+ 
+--- a/src/gbm/backends/dri/gbm_dri.c
++++ b/src/gbm/backends/dri/gbm_dri.c
+@@ -281,11 +281,13 @@
+       return -1;
+ 
+    ret = dri_screen_create_for_driver(dri, driver_name, /*driver_name_is_inferred=*/false);
++#if !USE_LIBGLVND /* poulsback: the system Mesa keeps Mesa's zink retry */
+    if (ret) {
+       /* Note: driver_name freed by called function */
+       driver_name = strdup("zink");
+       ret = dri_screen_create_for_driver(dri, driver_name, /*driver_name_is_inferred=*/true);
+    }
++#endif
+ 
+    return ret;
+ }
+@@ -1196,7 +1198,9 @@
+ {
+    struct gbm_dri_device *dri;
+    int ret;
++#if !USE_LIBGLVND
+    bool force_sw;
++#endif
+ 
+    dri = calloc(1, sizeof *dri);
+    if (!dri)
+@@ -1224,13 +1228,29 @@
+    dri->base.v0.surface_create = gbm_dri_surface_create;
+    dri->base.v0.surface_destroy = gbm_dri_surface_destroy;
+ 
++#if USE_LIBGLVND /* poulsback: the glvnd vendor's backend; the system Mesa keeps "drm" */
++   dri->base.v0.name = "poulsback";
++#else
+    dri->base.v0.name = "drm";
++#endif
+ 
+    dri->visual_table = gbm_dri_visuals_table;
+    dri->num_visuals = ARRAY_SIZE(gbm_dri_visuals_table);
+ 
+    mtx_init(&dri->mutex, mtx_plain);
+ 
++#if USE_LIBGLVND
++   /* GPU only: GBM_ALWAYS_SOFTWARE and a failed GPU screen decline the device. */
++   if (debug_get_bool_option("GBM_ALWAYS_SOFTWARE", false)) {
++      fprintf(stderr, "poulsback: GBM_ALWAYS_SOFTWARE is set; this backend renders only on the GPU\n");
++      goto err_dri;
++   }
++   ret = dri_screen_create(dri);
++   if (ret) {
++      fprintf(stderr, "poulsback: no GPU screen on this device; no software fallback\n");
++      goto err_dri;
++   }
++#else /* poulsback: the system Mesa keeps Mesa's software fallback */
+    force_sw = debug_get_bool_option("GBM_ALWAYS_SOFTWARE", false);
+    if (!force_sw) {
+       ret = dri_screen_create(dri);
+@@ -1242,6 +1262,7 @@
+ 
+    if (ret)
+       goto err_dri;
++#endif
+ 
+    struct dri_screen *screen = dri->screen;
+    struct pipe_screen *pscreen = screen->base.screen;
+--- a/src/glx/glxext.c
++++ b/src/glx/glxext.c
+@@ -894,12 +894,27 @@
+       }
+ #endif
+ 
++#if !USE_LIBGLVND /* poulsback: the system Mesa keeps Mesa's software and indirect GLX */
+       if (psc == NULL &&
+           (glx_driver & GLX_DRIVER_SW || zink)) {
+ 	      psc = driswCreateScreen(i, priv, glx_driver, driver_name_is_inferred);
+       }
++#endif
+ #endif /* GLX_DIRECT_RENDERING */
+ 
++#if USE_LIBGLVND
++      priv->screens[i] = psc;
++      if (psc) {
++         screen_count++;
++         bind_extensions(psc, psc->driverName);
++      }
++   }
++   if (!screen_count) {
++      CriticalErrorMessageF("poulsback: no DRI3 screen on this display; "
++                            "no software or indirect GLX\n");
++      return GL_FALSE;
++   }
++#else
+       bool indirect = false;
+ 
+       if (psc == NULL && !zink)
+@@ -920,6 +935,7 @@
+    }
+    if (zink && !screen_count)
+       return GL_FALSE;
++#endif
+    SyncHandle();
+    return GL_TRUE;
+ }
+@@ -986,12 +1002,14 @@
+ #if !defined(GLX_USE_APPLEGL)
+    Bool glx_accel = !debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false);
+ #endif
++#if !USE_LIBGLVND /* poulsback: the system Mesa keeps Mesa's driver choice */
+ #if defined(GLX_USE_DRM)
+    Bool kopper = !debug_get_bool_option("LIBGL_KOPPER_DISABLE", false);
+ #endif
+ 
+    if (env && !strcmp(env, "zink"))
+       glx_driver |= GLX_DRIVER_ZINK_YES;
++#endif
+ 
+    dpyPriv->drawHash = __glxHashCreate();
+ 
+@@ -1005,6 +1023,16 @@
+     ** Note: This _must_ be done before calling any other DRI routines
+     ** (e.g., those called in AllocAndFetchScreenConfigs).
+     */
++#if USE_LIBGLVND
++   if (!glx_direct || !glx_accel) {
++      CriticalErrorMessageF("poulsback: LIBGL_ALWAYS_INDIRECT or LIBGL_ALWAYS_SOFTWARE is set; "
++                            "this vendor renders only on the GPU (Mesa's software renderer: "
++                            "__GLX_VENDOR_LIBRARY_NAME=mesa)\n");
++      goto init_fail;
++   }
++   dpyPriv->has_multibuffer = x11_dri3_has_multibuffer(XGetXCBConnection(dpy));
++   glx_driver = GLX_DRIVER_DRI3;
++#else
+ #if defined(GLX_USE_DRM)
+    if (glx_direct && glx_accel)
+       dpyPriv->has_multibuffer = x11_dri3_has_multibuffer(XGetXCBConnection(dpy));
+@@ -1036,6 +1064,7 @@
+       glx_driver &= ~GLX_DRIVER_ZINK_INFER;
+    }
+ #endif
++#endif /* USE_LIBGLVND */
+ 
+ #ifdef GLX_USE_WINDOWSGL
+    if (glx_direct && glx_accel)

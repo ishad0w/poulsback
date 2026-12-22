@@ -171,13 +171,14 @@ static void seq_printf(struct seq_file *seq, const char *format, ...)
     assert(count >= 0 && (size_t)count < sizeof(mock_text) - mock_text_used);
     mock_text_used += (size_t)count;
 }
-static bool try_module_get(void *module)
+/* Unused since the procfs file takes no pin; kept so a pin taken again shows in mock_refs. */
+__attribute__((unused)) static bool try_module_get(void *module)
 {
     assert(module);
     mock_refs++;
     return true;
 }
-static void module_put(void *module)
+__attribute__((unused)) static void module_put(void *module)
 {
     assert(module && mock_refs);
     mock_refs--;

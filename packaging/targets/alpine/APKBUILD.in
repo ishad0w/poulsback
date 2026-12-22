@@ -1,0 +1,130 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+maintainer="Poulsback <repo@poulsback.in>"
+pkgname=poulsback
+pkgver=@VERSION@
+pkgrel=0
+pkgdesc="Poulsback kernel and common graphics stack"
+url="https://poulsback.in/"
+arch="x86"
+license="MIT AND SGI-B-2.0 AND BSD-3-Clause AND BSD-2-Clause AND HPND-sell-variant AND ICU AND GPL-2.0-only"
+release=@RELEASE@
+kernel="linux-poulsback-$release"
+headers="linux-poulsback-headers-$release"
+depends="@COMMON_DEPENDS@"
+subpackages="$kernel:_kernel $headers:_headers poulsback-boot:_boot poulsback-mesa:_mesa poulsback-ddx:_ddx poulsback-vaapi:_va poulsback-xorg:_xorg poulsback-wayland:_wayland poulsback-ddx-xlibre:_ddx_xlibre poulsback-xlibre:_xlibre"
+install="$kernel.pre-install $kernel.pre-upgrade $kernel.post-install $kernel.post-upgrade"
+options="!check !tracedeps !strip"
+
+build() { :; }
+package() { _licence "$pkgdir" "$pkgname" copyright-poulsback; }
+
+# _licence DIR NAME COPYRIGHT [GPL]: every package's notices in /usr/share/licenses/NAME, and
+# beside the GPL ones the full GPL text that their copyright file names (payload/GPL-2).
+_licence() {
+    install -Dm644 "$startdir/payload/$3" "$1/usr/share/licenses/$2/copyright"
+    if [ -n "${4:-}" ]; then install -Dm644 "$startdir/payload/GPL-2" "$1/usr/share/licenses/$2/GPL-2"; fi
+}
+
+_kernel() {
+    pkgdesc="Poulsback Linux kernel and modules"
+    # Unversioned, so that a kernel the world keeps by name never holds poulsback-boot back.
+    # The triggers of kmod and mkinitfs index the modules and build the initramfs.
+    depends="poulsback-boot mkinitfs kmod"
+    # Alpine's names for a kernel and its initramfs, which update-extlinux and GRUB's 10_linux list.
+    install -Dm644 "$startdir/payload/boot/vmlinuz" "$subpkgdir/boot/vmlinuz-$release"
+    mkdir -p "$subpkgdir/lib/modules"
+    cp -a "$startdir/payload/modules/$release" "$subpkgdir/lib/modules/"
+    printf '%s\n' "-$release" > "$subpkgdir/lib/modules/$release/kernel-suffix"
+    _licence "$subpkgdir" "$subpkgname" copyright-kernel GPL-2
+}
+
+_headers() {
+    pkgdesc="Native i686 kernel development headers"
+    depends=""
+    mkdir -p "$subpkgdir/usr/src" "$subpkgdir/lib/modules/$release"
+    cp -a "$startdir/payload/headers" "$subpkgdir/usr/src/linux-headers-$release"
+    ln -s "/usr/src/linux-headers-$release" "$subpkgdir/lib/modules/$release/build"
+    _licence "$subpkgdir" "$subpkgname" copyright-kernel GPL-2
+}
+
+_boot() {
+    pkgdesc="Poulsback boot menu names, early driver load and notices"
+    depends=""
+    # update-extlinux labels the kernel that this file names "poulsback".
+    mkdir -p "$subpkgdir/usr/share/kernel/poulsback"
+    printf '%s\n' "$release" > "$subpkgdir/usr/share/kernel/poulsback/kernel.release"
+    # mkinitfs reads features only from /etc/mkinitfs/mkinitfs.conf, which stays the user's.
+    install -Dm644 "$startdir/payload/modules-load.conf" "$subpkgdir/usr/lib/modules-load.d/poulsback.conf"
+    # The stock-kernel and sleep notices and the CPU power settings' boot script
+    # (packaging/files/notice, packaging/files/cpu-power-control).
+    cp -a "$startdir/payload/notice/." "$subpkgdir/"
+    _licence "$subpkgdir" "$subpkgname" copyright-poulsback
+}
+
+_mesa() {
+    pkgdesc="@MESA_DESCRIPTION@"
+    depends="@MESA_DEPENDS@"
+    _mesaver=$(cd "$startdir/payload/graphics/mesa/lib" && ls libgallium-poulsback-*.so)
+    _mesaver=${_mesaver#libgallium-poulsback-}
+    _mesaver=${_mesaver%.so}
+    provides="@MESA_PROVIDES@"
+    replaces="@MESA_REPLACES@"
+    mkdir -p "$subpkgdir/usr"
+    cp -a "$startdir/payload/graphics/mesa/lib" "$startdir/payload/graphics/mesa/share" "$subpkgdir/usr/"
+    _licence "$subpkgdir" "$subpkgname" copyright-poulsback
+}
+
+_ddx() {
+    pkgdesc="Poulsback Xorg video driver"
+    depends="@DDX_XORG_DEPENDS@"
+    replaces="@DDX_XORG_REPLACES@"
+    install -Dm755 "$startdir/payload/graphics/ddx/poulsback_drv.so" "$subpkgdir/@DDX_XORG_PATH@"
+    cp -a "$startdir/payload/files/poulsback-ddx-xorg/." "$subpkgdir/"
+    _licence "$subpkgdir" "$subpkgname" copyright-poulsback
+}
+
+_ddx_xlibre() {
+    pkgdesc="Poulsback XLibre video driver"
+    depends="@DDX_XLIBRE_DEPENDS@"
+    replaces="@DDX_XLIBRE_REPLACES@"
+    provides="@DDX_XLIBRE_PROVIDES@"
+    install -Dm755 "$startdir/payload/graphics/ddx-xlibre/poulsback_drv.so" "$subpkgdir/@DDX_XLIBRE_PATH@"
+    cp -a "$startdir/payload/files/poulsback-ddx-xlibre/." "$subpkgdir/"
+    _licence "$subpkgdir" "$subpkgname" copyright-poulsback
+}
+
+_va() {
+    pkgdesc="Poulsback VA-API video driver and session environment"
+    depends="@VAAPI_DEPENDS@"
+    install -Dm755 "$startdir/payload/graphics/va/poulsback_drv_video.so" "$subpkgdir/usr/lib/dri/poulsback_drv_video.so"
+    # poulsback-env and its session hooks (packaging/files/env).
+    cp -a "$startdir/payload/env/." "$subpkgdir/"
+    _licence "$subpkgdir" "$subpkgname" copyright-poulsback
+}
+
+_xorg() {
+    pkgdesc="Poulsback stack for Xorg"
+    depends="@META_XORG_DEPENDS@"
+    replaces="poulsback-xlibre"
+    provides="@META_XORG_PROVIDES@"
+    provider_priority=@META_XORG_PRIO@
+    _licence "$subpkgdir" "$subpkgname" copyright-poulsback
+}
+
+_xlibre() {
+    pkgdesc="Poulsback stack for XLibre"
+    depends="@META_XLIBRE_DEPENDS@"
+    replaces="poulsback-xorg"
+    provides="@META_XLIBRE_PROVIDES@"
+    provider_priority=@META_XLIBRE_PRIO@
+    _licence "$subpkgdir" "$subpkgname" copyright-poulsback
+}
+
+_wayland() {
+    pkgdesc="Poulsback stack for Wayland (no X server or DDX)"
+    depends="@META_WAYLAND_DEPENDS@"
+    provides="@META_WAYLAND_PROVIDES@"
+    provider_priority=@META_WAYLAND_PRIO@
+    _licence "$subpkgdir" "$subpkgname" copyright-poulsback
+}

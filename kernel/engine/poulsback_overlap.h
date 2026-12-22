@@ -1,32 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 
-/* When the engine's 3D and 2D jobs may run at once, and how BANK0 routes the
- * requesters meanwhile (docs/kernel/execution.md). Pure functions, no
- * device access or locking: the engine calls them under its IRQ lock.
+/* When the engine's 3D and 2D jobs may run at once, and how BANK0 routes the requesters meanwhile
+ * (docs/internals/kernel/engine.md#overlapping-passes). Pure functions: the engine calls them under
+ * its IRQ lock.
  *
- * - A 3D job is a TA pass, then a raster pass. Its TA allocates the scene in
- *   one of the DPM's two contexts and its raster frees it (HW-DPM-002): a TA may run while another job's raster runs, in
- *   the other context. A job whose TA finished while a raster runs is ready
- *   and holds its context until its own raster ends; so at most one TA, one
- *   ready job and one raster, and at most two of them.
- * - A TA joins jobs that hold contexts only when the caller says it may
- *   (JOINS: the same directory and another region-header array);
- *   otherwise it waits until no job holds a context.
- * - A 2D job owns the TA requester's directory index (the 2D core writes
- *   through BANK0.TA, HW-ADDR-004), so it never runs during a TA pass; it may
- *   run during a raster pass, which uses the TA requester for nothing
- *   (HW-ADDR-006). When both could start, the TA goes first (it is short and
- *   keeps the raster fed).
- * - BANK0 (EDM 3:0, TA 7:4, HOST 11:8, 3D 15:12, 2D 19:16): slot 0 holds the 3D
- *   jobs' directory (BASE0), slot 1 the 2D job's (DIR_LIST_BASE1), slot 15 the
- *   kernel's. The 3D and TA requesters are at slot 0 while any 3D job holds a
- *   context: the TA's writes can still arrive after its pass ends
- *   (HW-ADDR-007). A 2D job takes TA and 2D at slot 1; anything unused stays
- *   at 15.
- * - The 3D scheduler has three credits: a raster, a TA or ready job, and the
- *   next job waiting in the engine, so that each start happens in the event
- *   that allows it. The 2D scheduler has one. */
+ * BANK0: EDM 3:0, TA 7:4, HOST 11:8, 3D 15:12, 2D 19:16. Slot 0 is the 3D jobs' directory, slot 1
+ * the 2D job's, slot 15 the kernel's. TA and 3D stay at slot 0 while any job is in its TA, in the
+ * raster queue or in its raster: the TA's writes can still arrive after its pass ends
+ * (HW-ADDR-007). A running 2D job takes the TA's route.
+ *
+ * When a 2D job and a TA could both start, the 2D job goes first: back-to-back TA passes would
+ * otherwise keep it waiting, and its size is limited to about a quarter of the job timeout. */
 #ifndef POULSBACK_OVERLAP_H
 #define POULSBACK_OVERLAP_H
 
@@ -36,38 +21,47 @@
 #endif
 
 #define POULSBACK_OVERLAP_CREDITS_3D 3
+#define POULSBACK_OVERLAP_RO_QUEUE 24
+#define POULSBACK_OVERLAP_JOBS_3D (POULSBACK_OVERLAP_CREDITS_3D + POULSBACK_OVERLAP_RO_QUEUE)
+/* ready_ctx and the caller's RO are u32 bit sets over these jobs */
+_Static_assert(POULSBACK_OVERLAP_JOBS_3D <= 32, "the overlap's job masks are 32 bits");
 
 struct poulsback_overlap {
-	bool ta;	  /* a 3D job's TA pass runs */
-	bool ready;	  /* a 3D job's TA finished; its raster waits */
-	bool raster;	  /* a 3D job's raster pass runs */
-	bool run2d;	  /* a 2D job runs */
-	bool wait2d;	  /* a 2D job waits to start */
-	sgx535_u8 wait3d; /* 3D jobs waiting to start their TA, in order */
+	bool ta;
+	bool raster;
+	bool raster_ctx; /* the running raster's job holds a DPM context (not raster-only) */
+	bool run2d;
+	bool wait2d;
+	sgx535_u8 wait3d;
+	sgx535_u8 ready;      /* the raster queue */
+	sgx535_u32 ready_ctx; /* bit i: its i-th job holds a DPM context */
 };
 
-/* What a caller does after an event: start the ready job's raster, then the
- * first waiting 3D job's TA or the waiting 2D job (never both), then write
- * BANK0. */
+/* What the caller does after an event, in this order: move READY_RO raster-only jobs from the head
+ * of the wait to the end of the raster queue; start the queue's head (RASTER); start the waiting 2D
+ * job or the first waiting 3D job's TA (never both, and no TA when READY_RO). */
 struct poulsback_overlap_start {
 	bool raster, ta, twod;
-	sgx535_u32 bank0;
+	sgx535_u8 ready_ro;
 };
 
 #define POULSBACK_OVERLAP_BANK0_IDLE 0x000fffffU
 
 enum poulsback_overlap_event {
-	POULSBACK_OVERLAP_ARRIVE3D,    /* a 3D job joins the engine */
-	POULSBACK_OVERLAP_ARRIVE2D,    /* a 2D job joins the engine */
-	POULSBACK_OVERLAP_TA_FINISHED, /* the running TA pass ended */
-	POULSBACK_OVERLAP_DONE3D,      /* the running raster pass ended */
-	POULSBACK_OVERLAP_DONE2D       /* the running 2D job ended */
+	POULSBACK_OVERLAP_ARRIVE3D,
+	POULSBACK_OVERLAP_ARRIVE2D,
+	POULSBACK_OVERLAP_TA_FINISHED,
+	POULSBACK_OVERLAP_DONE3D,
+	POULSBACK_OVERLAP_DONE2D,
+	/* the started TA did not start after all (its 3D's USSE did not drain): its job is the first
+	 * waiting 3D job again */
+	POULSBACK_OVERLAP_TA_DEFERRED
 };
 
 sgx535_u32 poulsback_overlap_bank0(const struct poulsback_overlap *);
-/* EVENT happened. JOINS: the first waiting 3D job may start its TA beside the
- * jobs that hold DPM contexts after the event. False, changing nothing, when
+/* JOINS: the first waiting 3D job may start its TA beside the 3D jobs queued for or in their raster
+ * after the event. RO: bit i, the i-th waiting 3D job is raster-only. False, changing nothing, when
  * the event does not fit the state (an engine bug: the caller wedges). */
 bool poulsback_overlap_event(struct poulsback_overlap *, enum poulsback_overlap_event event,
-			     bool joins, struct poulsback_overlap_start *);
+			     bool joins, sgx535_u32 ro, struct poulsback_overlap_start *);
 #endif

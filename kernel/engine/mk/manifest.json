@@ -1,0 +1,29 @@
+{
+  "artifacts": {
+    "event.pds": {
+      "bytes": 64,
+      "sha256": "e2c948491e1120189a463ca63ed98504cefc271c081a2bfb92d8b1fc757ef53f"
+    },
+    "launch.pds": {
+      "bytes": 56,
+      "sha256": "237d42e691c00783956ea314c0058eb1d208c0b0c726e6d6e1d57ca47da2a4b6"
+    },
+    "resident-init2.use": {
+      "bytes": 112,
+      "sha256": "357f45647ce0570901bbe2dce915b43e42ad3c61b21fc166ef8031be090578d9"
+    },
+    "resident-main.use": {
+      "bytes": 5336,
+      "sha256": "04a194dcd33779977b0934289d3a419e41b13b698f0950bd7ef8f6188e59e86e"
+    },
+    "resident.pds": {
+      "bytes": 440,
+      "sha256": "4d6dce3d90dea439fd9f839d4f30319c8545c7edd98ab9b42c9d3f7e9c927f42"
+    },
+    "resident.use": {
+      "bytes": 5592,
+      "sha256": "550d5ab560e4dd0ef64a2c36b6daa6fe0becd020de6a50ed723326f48584b0db"
+    }
+  },
+  "schema": "poulsback-mk-manifest-v1"
+}

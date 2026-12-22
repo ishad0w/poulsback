@@ -1,0 +1,199 @@
+From: Alex <alex@kmn.io>
+Subject: xwayland-unmanaged: hide the top layer under fullscreen unmanaged surfaces
+Forwarded: no
+
+Old X11 games, SDL 1.2 among them, put their fullscreen window up as an
+override-redirect window instead of asking the window manager for
+fullscreen. labwc keeps such a surface in server.unmanaged_tree, above all
+views but below each output's top layer, and
+desktop_update_top_layer_visibility() hides the top layer only for
+fullscreen views. A panel therefore stays drawn over the game, and the
+compositor can never scan the game's buffer out directly, because the
+panel is a second visible node on the output.
+
+An unmanaged surface that covers an output's whole layout box now counts
+as fullscreen for that output's top layer. The size comes from the
+wl_surface, not from the X geometry: with Xwayland's emulated modes a
+640x480 window is scaled to the output by a viewport. The decision is
+taken again on map, unmap, configure, set_geometry and each commit that
+changes the surface size. Smaller unmanaged surfaces (menus, tooltips)
+leave the top layer as it is.
+
+diff --git a/include/xwayland.h b/include/xwayland.h
+index 379a2e8..c216e98 100644
+--- a/include/xwayland.h
++++ b/include/xwayland.h
+@@ -6,6 +6,7 @@
+ #if HAVE_XWAYLAND
+ #include "view.h"
+ 
++struct output;
+ struct wlr_compositor;
+ struct wlr_output;
+ struct wlr_output_layout;
+@@ -26,6 +27,10 @@ struct xwayland_unmanaged {
+ 	struct wl_listener set_geometry;
+ 	struct wl_listener destroy;
+ 	struct wl_listener set_override_redirect;
++	struct wl_listener commit;
++
++	/* Surface size at the last commit, to spot fullscreen changes */
++	int width, height;
+ 
+ 	/*
+ 	 * True if the surface has performed a keyboard grab. labwc
+@@ -68,6 +73,8 @@ struct xwayland_view {
+ };
+ 
+ void xwayland_unmanaged_create(struct wlr_xwayland_surface *xsurface, bool mapped);
++bool xwayland_unmanaged_covers_output(struct xwayland_unmanaged *unmanaged,
++	struct output *output);
+ 
+ void xwayland_view_create(struct wlr_xwayland_surface *xsurface, bool mapped);
+ 
+diff --git a/src/desktop.c b/src/desktop.c
+index 57ef9e3..2407385 100644
+--- a/src/desktop.c
++++ b/src/desktop.c
+@@ -22,6 +22,7 @@
+ 
+ #if HAVE_XWAYLAND
+ #include <wlr/xwayland.h>
++#include "xwayland.h"
+ #endif
+ 
+ void
+@@ -285,6 +286,24 @@ desktop_update_top_layer_visibility(void)
+ 		}
+ 		outputs_covered |= view->outputs;
+ 	}
++
++#if HAVE_XWAYLAND
++	/*
++	 * Unmanaged X11 surfaces stack above all views but below the top
++	 * layer, so one that covers an output is fullscreen there too.
++	 */
++	struct xwayland_unmanaged *unmanaged;
++	wl_list_for_each(unmanaged, &server.unmanaged_surfaces, link) {
++		wl_list_for_each(output, &server.outputs, link) {
++			if (output_is_usable(output)
++					&& xwayland_unmanaged_covers_output(
++						unmanaged, output)) {
++				wlr_scene_node_set_enabled(
++					&output->layer_tree[top]->node, false);
++			}
++		}
++	}
++#endif
+ }
+ 
+ /*
+diff --git a/src/xwayland-unmanaged.c b/src/xwayland-unmanaged.c
+index 89d40e8..99d30b4 100644
+--- a/src/xwayland-unmanaged.c
++++ b/src/xwayland-unmanaged.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <assert.h>
+ #include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_output_layout.h>
+ #include <wlr/types/wlr_scene.h>
+ #include <wlr/types/wlr_seat.h>
+ #include <wlr/xwayland.h>
+@@ -8,8 +9,52 @@
+ #include "common/macros.h"
+ #include "common/mem.h"
+ #include "labwc.h"
++#include "output.h"
+ #include "xwayland.h"
+ 
++/*
++ * Old X11 games (SDL 1.2 and others) put their fullscreen window up as
++ * an override-redirect (unmanaged) window rather than asking the window
++ * manager for fullscreen. Such a surface counts as fullscreen for the
++ * top layer when it covers the whole output: with Xwayland's emulated
++ * modes it is a smaller X window scaled by a viewport, so the size is
++ * taken from the wl_surface, not from the X geometry.
++ */
++bool
++xwayland_unmanaged_covers_output(struct xwayland_unmanaged *unmanaged,
++		struct output *output)
++{
++	struct wlr_surface *surface = unmanaged->xwayland_surface->surface;
++	if (!unmanaged->node || !surface) {
++		return false;
++	}
++	struct wlr_box box;
++	wlr_output_layout_get_box(server.output_layout, output->wlr_output, &box);
++	if (wlr_box_empty(&box)) {
++		return false;
++	}
++	int x = unmanaged->node->x;
++	int y = unmanaged->node->y;
++	return x <= box.x && y <= box.y
++		&& x + surface->current.width >= box.x + box.width
++		&& y + surface->current.height >= box.y + box.height;
++}
++
++static void
++handle_commit(struct wl_listener *listener, void *data)
++{
++	struct xwayland_unmanaged *unmanaged =
++		wl_container_of(listener, unmanaged, commit);
++	struct wlr_surface *surface = unmanaged->xwayland_surface->surface;
++	if (surface->current.width == unmanaged->width
++			&& surface->current.height == unmanaged->height) {
++		return;
++	}
++	unmanaged->width = surface->current.width;
++	unmanaged->height = surface->current.height;
++	desktop_update_top_layer_visibility();
++}
++
+ static void
+ handle_grab_focus(struct wl_listener *listener, void *data)
+ {
+@@ -35,6 +80,7 @@ handle_request_configure(struct wl_listener *listener, void *data)
+ 	if (unmanaged->node) {
+ 		wlr_scene_node_set_position(unmanaged->node, ev->x, ev->y);
+ 		cursor_update_focus();
++		desktop_update_top_layer_visibility();
+ 	}
+ }
+ 
+@@ -47,6 +93,7 @@ handle_set_geometry(struct wl_listener *listener, void *data)
+ 	if (unmanaged->node) {
+ 		wlr_scene_node_set_position(unmanaged->node, xsurface->x, xsurface->y);
+ 		cursor_update_focus();
++		desktop_update_top_layer_visibility();
+ 	}
+ }
+ 
+@@ -75,6 +122,11 @@ handle_map(struct wl_listener *listener, void *data)
+ 
+ 	wlr_scene_node_set_position(unmanaged->node, xsurface->x, xsurface->y);
+ 	cursor_update_focus();
++
++	unmanaged->width = xsurface->surface->current.width;
++	unmanaged->height = xsurface->surface->current.height;
++	CONNECT_SIGNAL(xsurface->surface, unmanaged, commit);
++	desktop_update_top_layer_visibility();
+ }
+ 
+ static void
+@@ -129,6 +181,7 @@ handle_unmap(struct wl_listener *listener, void *data)
+ 
+ 	wl_list_remove(&unmanaged->link);
+ 	wl_list_remove(&unmanaged->set_geometry.link);
++	wl_list_remove(&unmanaged->commit.link);
+ 
+ 	/*
+ 	 * Destroy the scene node. It would get destroyed later when
+@@ -139,6 +192,7 @@ handle_unmap(struct wl_listener *listener, void *data)
+ 	unmanaged->node = NULL;
+ 
+ 	cursor_update_focus();
++	desktop_update_top_layer_visibility();
+ 
+ 	if (seat->wlr_seat->keyboard_state.focused_surface == xsurface->surface) {
+ 		focus_next_surface(xsurface);

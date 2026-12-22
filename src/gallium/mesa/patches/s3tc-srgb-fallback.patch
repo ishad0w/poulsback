@@ -1,0 +1,89 @@
+Description: Upstream candidate (driver-agnostic): a driver with S3TC but without its sRGB formats decodes sRGB S3TC on upload. EXT_texture_sRGB accepts GL_COMPRESSED_SRGB*_S3TC_DXT* wherever S3TC is exposed (glformats.c), and st found no format for them (an assert, or MESA_FORMAT_NONE in release builds). The fallback stores R8G8B8A8_SRGB, or B8G8R8A8_SRGB when the driver samples only that one.
+Forwarded: no
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -516,7 +516,11 @@
+    case MESA_FORMAT_LAYOUT_ETC2:
+       return !st->has_etc2;
+    case MESA_FORMAT_LAYOUT_S3TC:
+-      return !st->has_s3tc;
++      /* EXT_texture_sRGB takes the sRGB S3TC formats wherever S3TC is
++       * exposed, so a driver without them decodes those on upload.
++       */
++      return !st->has_s3tc ||
++             (_mesa_is_format_srgb(format) && !st->has_s3tc_srgb);
+    case MESA_FORMAT_LAYOUT_RGTC:
+       return !st->has_rgtc;
+    case MESA_FORMAT_LAYOUT_LATC:
+@@ -840,6 +844,17 @@
+                                  itransfer->temp_stride,
+                                  transfer->box.width, transfer->box.height,
+                                  texImage->TexFormat);
++               /* the decode writes RGBA8; swap to a BGRA8 sRGB fallback */
++               if (texImage->pt->format == PIPE_FORMAT_B8G8R8A8_SRGB) {
++                  for (unsigned y = 0; y < transfer->box.height; y++) {
++                     uint8_t *p = map + y * transfer->stride;
++                     for (unsigned x = 0; x < transfer->box.width; x++, p += 4) {
++                        const uint8_t r = p[0];
++                        p[0] = p[2];
++                        p[2] = r;
++                     }
++                  }
++               }
+             } else if (_mesa_is_format_rgtc(texImage->TexFormat) ||
+                        _mesa_is_format_latc(texImage->TexFormat)) {
+                _mesa_unpack_rgtc(map, transfer->stride,
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -585,6 +585,10 @@
+    st->has_s3tc = screen->is_format_supported(screen, PIPE_FORMAT_DXT5_RGBA,
+                                               PIPE_TEXTURE_2D, 0, 0,
+                                               PIPE_BIND_SAMPLER_VIEW);
++   st->has_s3tc_srgb =
++      screen->is_format_supported(screen, PIPE_FORMAT_DXT5_SRGBA,
++                                  PIPE_TEXTURE_2D, 0, 0,
++                                  PIPE_BIND_SAMPLER_VIEW);
+    st->has_rgtc = screen->is_format_supported(screen, PIPE_FORMAT_RGTC2_UNORM,
+                                               PIPE_TEXTURE_2D, 0, 0,
+                                               PIPE_BIND_SAMPLER_VIEW);
+--- a/src/mesa/state_tracker/st_context.h
++++ b/src/mesa/state_tracker/st_context.h
+@@ -151,6 +151,7 @@
+    bool has_astc_2d_ldr;
+    bool has_astc_5x5_ldr;
+    bool has_s3tc;
++   bool has_s3tc_srgb;
+    bool has_rgtc;
+    bool has_latc;
+    bool has_bptc;
+--- a/src/mesa/state_tracker/st_format.c
++++ b/src/mesa/state_tracker/st_format.c
+@@ -128,9 +128,15 @@
+       }
+    }
+ 
+-   if (_mesa_is_format_s3tc(mesaFormat) && !st->has_s3tc) {
+-      return _mesa_is_format_srgb(mesaFormat) ? PIPE_FORMAT_R8G8B8A8_SRGB :
+-                                                PIPE_FORMAT_R8G8B8A8_UNORM;
++   if (_mesa_is_format_s3tc(mesaFormat) &&
++       (!st->has_s3tc ||
++        (_mesa_is_format_srgb(mesaFormat) && !st->has_s3tc_srgb))) {
++      if (!_mesa_is_format_srgb(mesaFormat))
++         return PIPE_FORMAT_R8G8B8A8_UNORM;
++      return screen->is_format_supported(screen, PIPE_FORMAT_R8G8B8A8_SRGB,
++                                         PIPE_TEXTURE_2D, 0, 0,
++                                         PIPE_BIND_SAMPLER_VIEW) ?
++             PIPE_FORMAT_R8G8B8A8_SRGB : PIPE_FORMAT_B8G8R8A8_SRGB;
+    }
+ 
+    if ((_mesa_is_format_rgtc(mesaFormat) && !st->has_rgtc) ||
+--- a/src/mesa/state_tracker/tests/st_format.c
++++ b/src/mesa/state_tracker/tests/st_format.c
+@@ -62,6 +62,7 @@
+       .has_astc_2d_ldr = true,
+       .has_astc_5x5_ldr = true,
+       .has_s3tc = true,
++      .has_s3tc_srgb = true,
+       .has_rgtc = true,
+       .has_latc = true,
+       .has_bptc = true,

@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+EAPI=8
+DESCRIPTION="Poulsback graphics stack for GMA500 netbooks (prebuilt)"
+HOMEPAGE="https://poulsback.in/"
+# Prebuilt binaries only; their source is the driver repository and the upstream archives its
+# lock files pin. Their notices are in /usr/share/licenses/poulsback-bin-<version>/copyright.
+SRC_URI="https://repo.poulsback.in/gentoo/distfiles/@RELEASE_ID@/${P}.tar.xz"
+S="${WORKDIR}"
+LICENSE="MIT SGI-B-2.0 BSD BSD-2 HPND icu"
+SLOT="0"
+KEYWORDS="~x86"
+IUSE="@IUSE@"
+REQUIRED_USE="@REQUIRED_USE@"
+RESTRICT="strip test"
+QA_PREBUILT="*"
+# x11-drivers/poulsback of the November 2026 release holds the kernel, the graphics stack and a
+# library override in one package: the two cannot be installed together.
+RDEPEND="@RDEPEND@ !x11-drivers/poulsback"
+
+src_install() {
+	cp -a -- rootfs/. "${ED}/" || die
+	if use xorg; then
+		cp -a -- ddx-xorg/usr "${ED}/" || die
+		insinto "/$(dirname @XORG_MODULE_PATH@)"
+		doins ddx-xorg/poulsback_drv.so
+	elif use xlibre; then
+		cp -a -- ddx-xlibre/usr "${ED}/" || die
+		insinto "/$(dirname @XLIBRE_MODULE_PATH@)"
+		doins ddx-xlibre/poulsback_drv.so
+	fi
+}
+
+pkg_postinst() {
+	# The images of kernels installed before the dracut module (Portage may merge the kernel
+	# first); only on the running system.
+	[[ -z ${ROOT} ]] || return 0
+	local modules release image
+@INITRAMFS_REFRESH@
+}
+
+pkg_postrm() {
+	# Those images again once the dracut module is gone (an unmerge; an upgrade keeps it).
+	[[ -z ${ROOT} ]] || return 0
+	local modules release image
+@INITRAMFS_DROP@
+}

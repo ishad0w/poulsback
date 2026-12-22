@@ -1,0 +1,17 @@
+Description: Upstream candidate (driver-agnostic): glCopyTexImage refuses an internal format its target cannot hold (GL_INVALID_OPERATION) before allocating, as glTexImage does.
+Forwarded: no
+--- a/src/mesa/main/teximage.c
++++ b/src/mesa/main/teximage.c
+@@ -2504,6 +2504,12 @@
+       _mesa_error(ctx, GL_INVALID_ENUM,
+                   "glCopyTexImage%dD(internalFormat=%s)", dimensions,
+                   _mesa_enum_to_string(internalFormat));
++      return GL_TRUE;
++   }
++
++   if (!_mesa_legal_texture_base_format_for_target(ctx, target, internalFormat)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION,
++                  "glCopyTexImage%dD(bad target for texture)", dimensions);
+       return GL_TRUE;
+    }
+ 

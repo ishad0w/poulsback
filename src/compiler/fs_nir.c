@@ -1,55 +1,520 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* Fragment NIR -> backend IR (sgx535_fs_nir.h). */
 #include "sgx535_fs_nir.h"
 #include "nir.h"
 #include "nir_builder.h"
+#include "nir_arrays.h"
+#include "nir_lowering.h"
+#include "nir_sign_bits.h"
+#include "nir_loop_trips.h"
+#include "nir_taint.h"
+#include "sgx535_spill.h"
+#include "nir_uniform_selects.h"
+#include "nir_constant_expressions.h"
+#include "nir_deref.h"
+#include "nir_loop_analyze.h"
+#include "util/u_math.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+/* Arrays with a varying index in fewer temporaries than if-else trees need. */
+
+/* The vectors or scalars in TYPE, 0 when it is not made of arrays and matrices of 32-bit ones. */
+static unsigned array_leaves(const struct glsl_type *type)
+{
+    if (glsl_type_is_vector_or_scalar(type))
+        return glsl_get_bit_size(type) == 32 ? 1u : 0u;
+    if (glsl_type_is_array(type))
+        return glsl_get_length(type) * array_leaves(glsl_get_array_element(type));
+    return glsl_type_is_matrix(type) && glsl_get_bit_size(type) == 32
+               ? glsl_get_matrix_columns(type)
+               : 0u;
+}
+
+static bool leaf_access(const nir_intrinsic_instr *in)
+{
+    const struct glsl_type *type = nir_src_as_deref(in->src[0])->type;
+    return glsl_type_is_vector_or_scalar(type) &&
+           (in->intrinsic == nir_intrinsic_load_deref ||
+            nir_intrinsic_write_mask(in) == nir_component_mask(glsl_get_vector_elements(type)));
+}
+
+/* The number of DEREF's leaf as a value, and in *CONSTANT when no index varies (*DIRECT). */
+static nir_def *leaf_index(nir_builder *b, nir_deref_instr *deref, bool *direct, unsigned *constant)
+{
+    nir_def *index = nir_imm_int(b, 0);
+    *direct = true, *constant = 0;
+    for (; deref->deref_type == nir_deref_type_array; deref = nir_deref_instr_parent(deref)) {
+        const unsigned stride = array_leaves(deref->type);
+        if (nir_src_is_const(deref->arr.index))
+            *constant += (unsigned)(stride * nir_src_as_uint(deref->arr.index));
+        else
+            *direct = false;
+        index = nir_iadd(b, index, nir_imul_imm(b, deref->arr.index.ssa, stride));
+    }
+    return index;
+}
+
+/* Whether VAR is an array with a varying index whose every access is a load or full store of a
+ * leaf. *BLOCK is the one block that holds them all, if it runs once, else NULL. */
+static bool select_array(nir_function_impl *impl, const nir_variable *var, nir_block **block)
+{
+    bool indirect = false, one_block = true;
+    nir_block *only = NULL;
+    if (!glsl_type_is_array(var->type) || !array_leaves(var->type))
+        return false;
+    nir_foreach_block(b, impl) nir_foreach_instr(instr, b)
+    {
+        nir_intrinsic_instr *in = array_access(instr, var);
+        if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (nir_deref_instr_get_variable(deref) != var)
+                continue;
+            if ((deref->deref_type != nir_deref_type_var &&
+                 deref->deref_type != nir_deref_type_array) ||
+                nir_deref_instr_has_complex_use(deref, 0))
+                return false;
+        }
+        if (!in)
+            continue;
+        if (!leaf_access(in))
+            return false;
+        indirect |= nir_deref_instr_has_indirect(nir_src_as_deref(in->src[0]));
+        one_block &= !only || only == b;
+        only = b;
+    }
+    for (nir_cf_node *n = only ? &only->cf_node : NULL; n && one_block; n = n->parent)
+        one_block = n->type != nir_cf_node_loop;
+    *block = one_block ? only : NULL;
+    return indirect;
+}
+
+/* In a block that runs once a load is selects over the stores before it, the oldest the default, so
+ * the array holds no temporaries. What no store wrote is undefined in GLSL. */
+static bool array_to_forwards(nir_function_impl *impl, const nir_variable *var, nir_block *block)
+{
+    nir_builder b = nir_builder_create(impl);
+    unsigned stores = 0, count = 0;
+    nir_foreach_instr(instr, block)
+    {
+        nir_intrinsic_instr *in = array_access(instr, var);
+        stores += in && in->intrinsic == nir_intrinsic_store_deref;
+    }
+    struct {
+        nir_def *index, *value;
+    } *store = calloc(stores + 1u, sizeof(*store));
+    if (!store)
+        return false; /* nothing changed */
+    nir_foreach_instr_safe(instr, block)
+    {
+        nir_intrinsic_instr *in = array_access(instr, var);
+        bool direct;
+        unsigned constant;
+        nir_def *index, *r;
+        if (!in)
+            continue;
+        b.cursor = nir_before_instr(instr);
+        index = leaf_index(&b, nir_src_as_deref(in->src[0]), &direct, &constant);
+        if (in->intrinsic == nir_intrinsic_store_deref) {
+            store[count].index = index, store[count++].value = in->src[1].ssa;
+            nir_instr_remove(instr);
+            continue;
+        }
+        r = count ? store[0].value : nir_undef(&b, in->def.num_components, 32);
+        for (unsigned k = 1; k < count; k++)
+            r = nir_bcsel(&b, nir_ieq(&b, index, store[k].index), store[k].value, r);
+        nir_def_replace(&in->def, r);
+    }
+    free(store);
+    return true;
+}
+
+/* Each component of a leaf becomes a register, which the adapter maps to a VAR: the array needs no
+ * phis, and a varying access is selects without a branch. */
+static bool array_to_registers(nir_function_impl *impl, const nir_variable *var)
+{
+    nir_builder b = nir_builder_at(nir_before_impl(impl));
+    const unsigned leaves = array_leaves(var->type);
+    const unsigned size = glsl_get_vector_elements(glsl_without_array(var->type));
+    nir_def **reg = calloc(leaves * size, sizeof(*reg));
+    if (!reg)
+        return false; /* nothing changed */
+    for (unsigned k = 0; k < leaves * size; k++)
+        reg[k] = nir_decl_reg(&b, 1, 32, 0);
+    nir_foreach_block_safe(block, impl) nir_foreach_instr_safe(instr, block)
+    {
+        nir_intrinsic_instr *in = array_access(instr, var);
+        nir_def *result[NIR_MAX_VEC_COMPONENTS] = {NULL};
+        bool direct;
+        unsigned constant, low, high;
+        nir_def *index;
+        if (!in)
+            continue;
+        b.cursor = nir_before_instr(instr);
+        index = leaf_index(&b, nir_src_as_deref(in->src[0]), &direct, &constant);
+        direct &= constant < leaves;
+        low = direct ? constant : 0u, high = direct ? constant + 1u : leaves;
+        if (in->intrinsic == nir_intrinsic_store_deref) {
+            for (unsigned k = low; k < high; k++)
+                for (unsigned c = 0; c < size; c++) {
+                    nir_def *v = nir_channel(&b, in->src[1].ssa, c);
+                    if (!direct)
+                        v = nir_bcsel(&b, nir_ieq_imm(&b, index, k), v,
+                                      nir_load_reg(&b, reg[k * size + c]));
+                    nir_store_reg(&b, v, reg[k * size + c]);
+                }
+            nir_instr_remove(instr);
+            continue;
+        }
+        for (unsigned c = 0; c < size; c++)
+            for (unsigned k = high; k-- > low;) {
+                nir_def *now = nir_load_reg(&b, reg[k * size + c]);
+                result[c] =
+                    !result[c] ? now : nir_bcsel(&b, nir_ieq_imm(&b, index, k), now, result[c]);
+            }
+        nir_def_replace(&in->def, nir_vec(&b, result, size));
+    }
+    free(reg);
+    return true;
+}
+
+/* Tried only after the if-else trees ran out of phis or temporaries. An array left alone for lack
+ * of memory sets *NO_MEMORY. */
+static bool arrays_to_selects(nir_shader *s, bool *no_memory)
+{
+    nir_function_impl *impl = nir_shader_get_entrypoint(s);
+    bool progress = false;
+    nir_foreach_function_temp_variable(var, impl)
+    {
+        nir_block *block = NULL;
+        if (!select_array(impl, var, &block))
+            continue;
+        bool changed;
+        if (block)
+            changed = array_to_forwards(impl, var, block);
+        else if (only_f32(var->type) &&
+                 array_leaves(var->type) *
+                         glsl_get_vector_elements(glsl_without_array(var->type)) <=
+                     SGX535_FS_MAX_VARS)
+            changed = array_to_registers(impl, var);
+        else
+            continue;
+        *no_memory |= !changed;
+        progress |= changed;
+    }
+    return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/* A compare beside each select that reads it, since a shared one stays live across an array's reads
+ * and writes. No CSE may run after this. */
+static bool compare_per_select(nir_shader *s)
+{
+    nir_function_impl *impl = nir_shader_get_entrypoint(s);
+    bool progress = false;
+    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+    {
+        nir_alu_instr *alu = instr->type == nir_instr_type_alu ? nir_instr_as_alu(instr) : NULL;
+        bool selects_only = alu && alu->def.bit_size == 1 && alu->def.num_components == 1 &&
+                            nir_op_infos[alu->op].num_inputs == 2 &&
+                            !list_is_singular(&alu->def.uses) && !nir_def_used_by_if(&alu->def);
+        if (!selects_only)
+            continue;
+        nir_foreach_use(use, &alu->def)
+        {
+            nir_instr *user = nir_src_use_instr(use);
+            selects_only &= user->type == nir_instr_type_alu && user->block == block &&
+                            nir_instr_as_alu(user)->op == nir_op_bcsel &&
+                            nir_instr_as_alu(user)->src[0].src.ssa == &alu->def;
+        }
+        if (!selects_only)
+            continue;
+        nir_foreach_use_safe(use, &alu->def)
+        {
+            nir_alu_instr *clone = nir_alu_instr_clone(s, alu);
+            nir_instr_insert_before(nir_src_use_instr(use), &clone->instr);
+            nir_src_rewrite(use, &clone->def);
+            progress = true;
+        }
+    }
+    return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 #define NO_VALUE 0xffffu
 
-/* NIR's options for the private clone (docs/compiler.md#fragment-backend): everything SGX535 has no
- * instruction for is lowered by NIR, except sin and cos (lower_sincos misses
- * the 2^-10 accuracy target) which lower_sincos() below lowers. */
+/* The FMAD is NIR's fmad, the product rounded before the add, but it is declared as ffma so that
+ * only an add that may contract fuses into it. NIR's folding of an ffma rounds once, up to one ulp
+ * from the hardware. */
+#define LOWERED(field) .field = true,
 static const nir_shader_compiler_options options = {
-    .lower_fdiv = true,
-    .lower_flrp32 = true,
-    .lower_fpow = true,
-    .lower_fsat = true,
-    .lower_fsqrt = true,
-    .lower_fmod = true,
-    .lower_fsign = true,
-    .lower_ffloor = true,
-    .lower_fceil = true,
-    .lower_ftrunc = true,
-    .lower_fround_even = true,
-    .lower_fdph = true,
-    .lower_bitops = true,
-    .float_mul_add32 = (nir_float_muladd_support)(nir_float_muladd_support_has_ffma |
-                                                  nir_float_muladd_support_fuse),
+    SGX535_NIR_FRAGMENT_LOWERING(LOWERED).float_mul_add32 =
+        (nir_float_muladd_support)(nir_float_muladd_support_has_ffma |
+                                   nir_float_muladd_support_fuse),
     .max_unroll_iterations = 16,
+    .max_unroll_iterations_aggressive = 128,
     .io_options = nir_io_has_intrinsics,
 };
 
-/* An IR value with a modifier: what a NIR def's component stands for. */
+static bool inside_loop(nir_def *value, nir_loop *loop)
+{
+    for (nir_cf_node *node = &nir_def_instr(value)->block->cf_node; node; node = node->parent)
+        if (node == &loop->cf_node)
+            return true;
+    return false;
+}
+
+static bool pure_loop_block(nir_block *block)
+{
+    nir_foreach_instr(in, block) if (in->type != nir_instr_type_phi &&
+                                     in->type != nir_instr_type_alu &&
+                                     in->type != nir_instr_type_load_const) return false;
+    return true;
+}
+
+static bool scalar_constant(nir_def *value, nir_const_value *out)
+{
+    if (value->bit_size != 32 || value->num_components != 1 ||
+        nir_def_instr(value)->type != nir_instr_type_load_const)
+        return false;
+    *out = nir_instr_as_load_const(nir_def_instr(value))->value[0];
+    return true;
+}
+
+static bool normal_or_zero(nir_const_value value)
+{
+    uint32_t magnitude = value.u32 & 0x7fffffffu;
+    return !magnitude || (magnitude >= 0x00800000u && magnitude < 0x7f800000u);
+}
+
+static bool induction_changes(nir_def *induction, nir_loop *loop, nir_block *tail)
+{
+    nir_def *initial = NULL, *update = NULL, *step;
+    unsigned sources = 0;
+    nir_const_value a, b, next, *inputs[] = {&a, &b};
+    if (induction->bit_size != 32 || induction->num_components != 1 ||
+        nir_def_instr(induction)->type != nir_instr_type_phi ||
+        nir_def_instr(induction)->block != nir_loop_first_block(loop))
+        return false;
+    nir_foreach_phi_src(src, nir_instr_as_phi(nir_def_instr(induction)))
+    {
+        ++sources;
+        if (src->pred == tail)
+            update = src->src.ssa;
+        else if (!inside_loop(src->src.ssa, loop))
+            initial = src->src.ssa;
+    }
+    if (sources != 2 || !initial || !update || nir_def_instr(update)->block != tail ||
+        nir_def_instr(update)->type != nir_instr_type_alu)
+        return false;
+    nir_alu_instr *add = nir_instr_as_alu(nir_def_instr(update));
+    if (add->op != nir_op_fadd || add->def.bit_size != 32 || add->def.num_components != 1 ||
+        add->src[0].swizzle[0] || add->src[1].swizzle[0])
+        return false;
+    step = add->src[0].src.ssa == induction   ? add->src[1].src.ssa
+           : add->src[1].src.ssa == induction ? add->src[0].src.ssa
+                                              : NULL;
+    if (!step || !scalar_constant(initial, &a) || !scalar_constant(step, &b) ||
+        !normal_or_zero(a) || !normal_or_zero(b))
+        return false;
+    nir_eval_const_opcode(nir_op_fadd, &next, NULL, 1, 32, inputs,
+                          nir_cf_node_get_function(&loop->cf_node)
+                              ->function->shader->info.float_controls_execution_mode);
+    /* A change of a zero's sign is not progress. Denormals and overflow may behave otherwise on the
+     * USE. */
+    return normal_or_zero(next) && a.f32 != next.f32;
+}
+
+static bool requires_invariant_equality(nir_def *condition, nir_loop *loop, nir_block *tail,
+                                        unsigned depth)
+{
+    if (depth > 8 || condition->num_components != 1 ||
+        nir_def_instr(condition)->type != nir_instr_type_alu)
+        return false;
+    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(condition));
+    if (alu->op == nir_op_ior)
+        return requires_invariant_equality(alu->src[0].src.ssa, loop, tail, depth + 1) ||
+               requires_invariant_equality(alu->src[1].src.ssa, loop, tail, depth + 1);
+    if (alu->op != nir_op_fneu || alu->src[0].swizzle[0] || alu->src[1].swizzle[0])
+        return false;
+    for (unsigned side = 0; side < 2; ++side) {
+        nir_def *induction = alu->src[side].src.ssa, *invariant = alu->src[1 - side].src.ssa;
+        if (invariant->bit_size == 32 && invariant->num_components == 1 &&
+            !inside_loop(invariant, loop) && induction_changes(induction, loop, tail))
+            return true;
+    }
+    return false;
+}
+
+static bool bound_one_body(nir_loop *loop)
+{
+    nir_loop_info *info = loop->info;
+    if (!info || info->complex_loop || nir_loop_has_continue_construct(loop) ||
+        loop->control == nir_loop_control_dont_unroll ||
+        !list_is_singular(&info->loop_terminator_list))
+        return false;
+    nir_loop_terminator *term =
+        list_first_entry(&info->loop_terminator_list, nir_loop_terminator, loop_terminator_link);
+    nir_block *header = nir_loop_first_block(loop), *tail = nir_loop_last_block(loop);
+    if (term->continue_from_then || nir_cf_node_next(&header->cf_node) != &term->nif->cf_node ||
+        nir_cf_node_next(&term->nif->cf_node) != &tail->cf_node ||
+        nir_cf_node_next(&tail->cf_node) || !nir_is_trivial_loop_if(term->nif, term->break_block) ||
+        !pure_loop_block(header) || !pure_loop_block(tail))
+        return false;
+    nir_block *yes = nir_if_first_then_block(term->nif), *no = nir_if_first_else_block(term->nif);
+    if (yes != nir_if_last_then_block(term->nif) || no != nir_if_last_else_block(term->nif) ||
+        exec_list_length(&yes->instr_list) != 1 || !exec_list_is_empty(&no->instr_list) ||
+        nir_block_last_instr(yes)->type != nir_instr_type_jump ||
+        nir_instr_as_jump(nir_block_last_instr(yes))->type != nir_jump_break ||
+        !requires_invariant_equality(term->nif->condition.ssa, loop, tail, 0))
+        return false;
+    /* The body needs equality with a loop-invariant value, and the induction value changes in every
+     * round, so the next round breaks. Mesa's unroller for unknown exact counts keeps zero and one
+     * body and the exit phis. */
+    info->max_trip_count = 1;
+    info->exact_trip_count_known = false;
+    info->limiting_terminator = term;
+    info->force_unroll = true;
+    term->exact_trip_count_unknown = true;
+    return true;
+}
+
+static bool bound_one_body_list(struct exec_list *list)
+{
+    bool progress = false;
+    foreach_list_typed(nir_cf_node, node, node, list)
+    {
+        if (node->type == nir_cf_node_if) {
+            nir_if *branch = nir_cf_node_as_if(node);
+            progress |= bound_one_body_list(&branch->then_list);
+            progress |= bound_one_body_list(&branch->else_list);
+        } else if (node->type == nir_cf_node_loop) {
+            nir_loop *loop = nir_cf_node_as_loop(node);
+            progress |= bound_one_body_list(&loop->body);
+            progress |= bound_one_body(loop);
+        }
+    }
+    return progress;
+}
+
+static void unroll_one_body_loops(nir_shader *s)
+{
+    bool progress = false;
+    nir_foreach_function_impl(impl, s)
+    {
+        nir_metadata_require(impl, nir_metadata_loop_analysis, s->options->force_indirect_unrolling,
+                             (int)s->options->force_indirect_unrolling_sampler);
+        progress |= bound_one_body_list(&impl->body);
+    }
+    if (progress)
+        nir_opt_loop_unroll(s);
+}
+
+/* Marks an innermost per-pixel loop to unroll when its static trip bound times its NIR cost stays
+ * within SGX535_FS_MAX_INSTRUCTIONS; its per-pixel exits stay ifs, which optimize() flattens. A
+ * loop around another is never marked. Returns whether LIST holds a loop. */
+static bool mark_bounded_list(struct exec_list *list)
+{
+    bool loops = false;
+    foreach_list_typed(nir_cf_node, node, node, list)
+    {
+        if (node->type == nir_cf_node_if) {
+            loops |= mark_bounded_list(&nir_cf_node_as_if(node)->then_list);
+            loops |= mark_bounded_list(&nir_cf_node_as_if(node)->else_list);
+        } else if (node->type == nir_cf_node_loop) {
+            nir_loop *loop = nir_cf_node_as_loop(node);
+            const nir_loop_info *info = loop->info;
+            loops = true;
+            if (!mark_bounded_list(&loop->body) && nir_loop_is_divergent(loop) && info &&
+                info->limiting_terminator && info->max_trip_count &&
+                (uint64_t)info->max_trip_count * info->instr_cost <= SGX535_FS_MAX_INSTRUCTIONS)
+                loop->control = nir_loop_control_unroll;
+        }
+    }
+    return loops;
+}
+
+static void mark_bounded_loops(nir_shader *s)
+{
+    /* the induction analysis needs the counter's update to read its phi, not a copy */
+    NIR_PASS(_, s, nir_opt_copy_prop);
+    nir_divergence_analysis(s);
+    nir_foreach_function_impl(impl, s)
+    {
+        nir_metadata_require(impl, nir_metadata_loop_analysis, s->options->force_indirect_unrolling,
+                             (int)s->options->force_indirect_unrolling_sampler);
+        mark_bounded_list(&impl->body);
+    }
+}
+
+/* What a NIR def's component stands for: an IR value with a modifier. */
 struct ref {
     uint16_t v;
     uint8_t mod, set;
 };
 
+/* The retries of sgx535_fs_from_nir. */
+enum {
+    ARRAY_SELECTS = 1,
+    UNIFORM_SELECTS = 2,
+    ARRAY_LOCAL = 4,
+    OUTER_GUARD = 8,
+    BOUNDED_LOOPS = 16,
+    /* Fetches where the quad's invalid pixels run. The backend then runs the whole program there,
+     * without .skipinv, so only a program the other forms refuse takes it
+     * (docs/internals/compiler/fragment.md#invalid-instances). */
+    FETCH_INVALID = 32
+};
+
 struct adapter {
+    bool array_selects; /* arrays with a varying index as selects, not if-else trees */
+    bool uniform_selects;
+    bool array_local; /* indexed F32 arrays in scratch (arrays_to_local), not trees */
+    uint32_t local_stride, local_mask; /* the scratch bytes an instance, the index mask */
+    /* The block's last LOCAL_INDEX and its address (NULL: dword 0, for constant addresses), reused
+     * by the accesses after it. */
+    struct {
+        const nir_def *address;
+        uint16_t index;
+        bool set;
+    } local_memo;
+    bool quad_reads; /* a quad's invalid pixels run: no fetch without fetch_invalid */
+    bool fetch_invalid;
     struct sgx535_fs_nir *out;
     enum sgx535_fs_uniforms uniforms;
     struct ref *def; /* [index * 4 + component] */
     unsigned defs;
-    uint16_t phi_var[1024]; /* (phi def index, component) -> VAR, by search */
-    unsigned phi_def[1024], phis;
+    uint16_t phi_var[SGX535_FS_MAX_VARS]; /* the VAR of each phi_def, a def index * 4 + component */
+    unsigned phi_def[SGX535_FS_MAX_VARS], phis;
     uint16_t location_slot[VARYING_SLOT_MAX];
-    bool failed;
+    uint8_t location_component[VARYING_SLOT_MAX]; /* a guest's dword in its host slot, else 0 */
+    bool centroid[VARYING_SLOT_MAX];              /* read at the centroid */
+    bool failed, fetches;
+    bool varying_flow;
+    bool outer_retry;    /* look for an outer guard (find_outer_guard) */
+    bool bounded_loops;  /* unroll per-pixel loops with a static bound (mark_bounded_loops) */
+    nir_if *outer_guard; /* a per-pixel guard around uniform loops, or NULL */
+    /* With uniform dwords past SA: how many float dwords stay SA registers (UINT32_MAX: all), and
+     * those read from the draw's copy instead (spill). quad is the FETCH of vec4 quad_group, shared
+     * by the block's reads of that vec4 that follow one another. */
+    uint32_t budget, quad_group;
+    BITSET_DECLARE(spill, SGX535_FS_UNIFORM_DWORDS);
+    uint16_t quad;
 };
+
+static bool varying_loop(const struct adapter *a, nir_loop *loop)
+{
+    return a->varying_flow && loop && (a->outer_guard || nir_loop_is_divergent(loop));
+}
+
+/* The innermost loop around NODE, or NULL. */
+static nir_loop *enclosing_loop(nir_cf_node *node)
+{
+    for (nir_cf_node *p = node->parent; p; p = p->parent)
+        if (p->type == nir_cf_node_loop)
+            return nir_cf_node_as_loop(p);
+    return NULL;
+}
 
 static bool refuse(struct adapter *a, const char *what)
 {
@@ -77,7 +542,6 @@ static void set(struct adapter *a, const nir_def *d, unsigned c, uint16_t v, uin
 {
     *slot(a, d, c) = (struct ref){v, mod, 1};
 }
-/* Emit IN and let component C of D stand for it. */
 static bool bind(struct adapter *a, const nir_def *d, unsigned c, struct sgx535_fs_instruction in)
 {
     set(a, d, c, emit(a, in), 0);
@@ -98,66 +562,129 @@ static uint16_t constant(struct adapter *a, float f)
     return emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_CONST, .imm = bits});
 }
 
-/* ---- sin and cos: half-angle polynomials ------------------------------------------- */
-
-/* x -> half angle h in [-pi/2, pi/2): turns t = x / 2pi + 1/2, h = pi frac(t) - pi/2.
- * sin x = 2 sin h cos h, cos x = cos^2 h - sin^2 h, with sin h and cos h by
- * their Taylor terms to h^9 and h^8 (docs/compiler.md#fragment-backend). */
-/* sum of k[i] x^i, by Horner's rule. */
-static nir_def *poly(nir_builder *b, nir_def *x, const float *k, unsigned n)
+/* Marks per-pixel ifs to flatten whatever their size; the others take the pass's limit. PER_PIXEL
+ * false clears the marks. */
+static void mark_ifs(nir_shader *s, bool per_pixel)
 {
-    nir_def *r = nir_imm_float(b, k[n - 1]);
-    while (n-- > 1)
-        r = nir_ffma(b, x, r, nir_imm_float(b, k[n - 1]));
-    return r;
+    if (per_pixel)
+        nir_divergence_analysis(s);
+    nir_foreach_function_impl(impl, s) nir_foreach_block(block, impl)
+    {
+        nir_if *nif = nir_block_get_following_if(block);
+        if (nif)
+            nif->control = per_pixel && nir_src_is_divergent(&nif->condition)
+                               ? nir_selection_control_flatten
+                               : nir_selection_control_none;
+    }
 }
 
-static bool lower_sincos(nir_builder *b, nir_alu_instr *alu, void *data)
-{
-    /* sin h = h (1 - h²/3! + h⁴/5! - h⁶/7! + h⁸/9!), cos h = 1 - h²/2! + ... + h⁸/8! */
-    static const float sin_k[] = {1.0f, -1.0f / 6.0f, 1.0f / 120.0f, -1.0f / 5040.0f,
-                                  1.0f / 362880.0f};
-    static const float cos_k[] = {1.0f, -0.5f, 1.0f / 24.0f, -1.0f / 720.0f, 1.0f / 40320.0f};
-    nir_def *x, *t, *h, *h2, *s, *c;
-    (void)data;
-    if (alu->op != nir_op_fsin && alu->op != nir_op_fcos)
-        return false;
-    b->cursor = nir_before_instr(&alu->instr);
-    x = nir_ssa_for_alu_src(b, alu, 0);
-    t = nir_ffract(b, nir_ffma(b, x, nir_imm_float(b, 0.15915494f), nir_imm_float(b, 0.5f)));
-    h = nir_ffma(b, t, nir_imm_float(b, 3.14159265f), nir_imm_float(b, -1.57079633f));
-    h2 = nir_fmul(b, h, h);
-    s = nir_fmul(b, h, poly(b, h2, sin_k, 5));
-    c = poly(b, h2, cos_k, 5);
-    nir_def_replace(&alu->def, alu->op == nir_op_fsin
-                                   ? nir_fmul(b, nir_fmul_imm(b, s, 2.0), c)
-                                   : nir_ffma(b, c, c, nir_fneg(b, nir_fmul(b, s, s))));
-    return true;
-}
-
-static void optimize(nir_shader *s)
+static void optimize(nir_shader *s, bool preserve_loops)
 {
     static bool (*const passes[])(nir_shader *) = {
         nir_lower_vars_to_ssa,    nir_opt_copy_prop,  nir_opt_dce,
         nir_opt_dead_cf,          nir_opt_cse,        nir_opt_algebraic,
         nir_opt_constant_folding, nir_opt_loop_unroll};
+    /* A task-uniform if keeps its branch above 16 instructions a side: a taken branch costs about
+     * one issue slot (measured on GMA 500), a flattened if both sides and a select per merged
+     * value. */
     const nir_opt_peephole_select_options flatten = {
-        .limit = 1000, .indirect_load_ok = true, .expensive_alu_ok = true, .discard_ok = true};
+        .limit = 16, .indirect_load_ok = true, .expensive_alu_ok = true, .discard_ok = true};
     bool progress;
     unsigned rounds = 0;
     do {
         progress = false;
-        for (unsigned k = 0; k < sizeof(passes) / sizeof(passes[0]); k++)
+        for (unsigned k = 0; k < sizeof(passes) / sizeof(passes[0]); k++) {
+            if (preserve_loops && passes[k] == nir_opt_loop_unroll)
+                continue;
             NIR_PASS(progress, s, passes[k]);
+        }
         NIR_PASS(progress, s, nir_opt_if, 0);
+        mark_ifs(s, true);
         NIR_PASS(progress, s, nir_opt_peephole_select, &flatten);
         NIR_PASS(progress, s, nir_lower_alu_to_scalar, NULL, NULL);
         NIR_PASS(progress, s, nir_lower_phis_to_scalar, NULL, NULL);
     } while (progress && ++rounds < 64);
 }
 
-/* Constant uniform offsets into the base, before nir_lower_int_to_float turns
- * the offsets' integer constants into floats. */
+/* A per-pixel if that optimize() leaves holds a read or a jump. Its reads then run in every pixel,
+ * which also gives an implicit LOD every lane's coordinate. */
+static void flatten_per_pixel_reads(nir_shader *s, bool preserve_loops)
+{
+    const nir_opt_peephole_select_options all = {.limit = ~0u};
+    bool progress;
+    nir_divergence_analysis(s);
+    bool per_pixel = false;
+    nir_foreach_function_impl(impl, s) nir_foreach_block(block, impl)
+    {
+        nir_if *nif = nir_block_get_following_if(block);
+        per_pixel |= nif && nir_src_is_divergent(&nif->condition);
+    }
+    if (!per_pixel)
+        return;
+    do {
+        progress = false;
+        mark_ifs(s, false); /* a flatten control would bound the pass, which then moves no reads */
+        NIR_PASS(progress, s, nir_opt_peephole_select, &all);
+        if (progress)
+            optimize(s, preserve_loops);
+    } while (progress);
+}
+
+/* ---- read-only arrays ------------------------------------------------------ */
+
+/* Whether a quad's invalid pixels must run: an implicit-LOD or biased read, or a derivative. */
+static bool quad_program(nir_function_impl *impl)
+{
+    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+    {
+        if (instr->type == nir_instr_type_tex && (nir_instr_as_tex(instr)->op == nir_texop_tex ||
+                                                  nir_instr_as_tex(instr)->op == nir_texop_txb))
+            return true;
+        if (instr->type != nir_instr_type_intrinsic)
+            continue;
+        switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+        case nir_intrinsic_ddx:
+        case nir_intrinsic_ddx_fine:
+        case nir_intrinsic_ddx_coarse:
+        case nir_intrinsic_ddy:
+        case nir_intrinsic_ddy_fine:
+        case nir_intrinsic_ddy_coarse:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+/* Fetches skip a quad's invalid pixels and stay out of loops. */
+static bool memory_program(nir_function_impl *impl)
+{
+    nir_foreach_block(block, impl)
+    {
+        if (block->cf_node.parent->type == nir_cf_node_loop)
+            return false;
+    }
+    return !quad_program(impl);
+}
+
+/* A load of the uniform space, not of the array words above it, at an offset that is no
+ * constant. */
+static bool indexed_uniform(const nir_intrinsic_instr *in)
+{
+    return in->intrinsic == nir_intrinsic_load_uniform &&
+           nir_intrinsic_base(in) < (int)MEMORY_BASE && !nir_src_is_const(in->src[0]);
+}
+
+static bool has_indexed_uniform(const nir_shader *s)
+{
+    nir_foreach_function_impl(impl, s) nir_foreach_block(block, impl) nir_foreach_instr(
+        instr, block) if (instr->type == nir_instr_type_intrinsic &&
+                          indexed_uniform(nir_instr_as_intrinsic(instr))) return true;
+    return false;
+}
+
+/* Before nir_lower_int_to_float turns the offsets' integer constants into floats. */
 static bool fold_uniform_offsets(nir_shader *s)
 {
     bool progress = false;
@@ -183,59 +710,53 @@ static bool fold_uniform_offsets(nir_shader *s)
     return progress;
 }
 
-/* Sign-bit idioms of NIR's own lowerings (asin, atan: copysign) as float ops:
- * ior(iand(x, 0x80000000), iand(y, 0x7fffffff)) is y's magnitude with x's
- * sign, iand(x, 0x7fffffff) is |x|. */
-/* An iand with a constant mask: the mask, and the other source. */
-static uint32_t mask_of(nir_alu_instr *m, unsigned *other)
+/* isign from the integer ops nir_lower_int_to_float takes. */
+static bool lower_integer_sign(nir_builder *b, nir_alu_instr *alu, void *data)
 {
-    if (!m || m->op != nir_op_iand || m->def.bit_size != 32)
-        return 0;
-    for (unsigned j = 0; j < 2; j++)
-        if (nir_src_is_const(m->src[j].src)) {
-            *other = 1u - j;
-            return (uint32_t)nir_src_comp_as_uint(m->src[j].src, m->src[j].swizzle[0]);
-        }
-    return 0;
-}
-static bool lower_sign_bits(nir_builder *b, nir_alu_instr *alu, void *data)
-{
-    nir_def *r;
-    unsigned o0 = 0, o1 = 0;
+    nir_def *x;
     (void)data;
-    if (alu->def.bit_size != 32 || alu->def.num_components != 1)
+    if (alu->def.bit_size != 32 || alu->def.num_components != 1 || alu->op != nir_op_isign)
         return false;
     b->cursor = nir_before_instr(&alu->instr);
-    if (alu->op == nir_op_ior) {
-        nir_alu_instr *a0 = nir_src_as_alu(alu->src[0].src), *a1 = nir_src_as_alu(alu->src[1].src);
-        uint32_t m0 = mask_of(a0, &o0), m1 = mask_of(a1, &o1);
-        nir_alu_instr *sign, *magnitude;
-        unsigned os, om;
-        nir_def *x, *y;
-        if (m0 == 0x80000000u)
-            sign = a0, os = o0, magnitude = a1, om = o1;
-        else if (m1 == 0x80000000u)
-            sign = a1, os = o1, magnitude = a0, om = o0;
-        else
-            return false;
-        /* The magnitude: iand(y, 0x7fffffff), or fabs(y) as opt_algebraic left it. */
-        if (magnitude && magnitude->op == nir_op_fabs)
-            om = 0;
-        else if (mask_of(magnitude, &om) != 0x7fffffffu)
-            return false;
-        x = nir_mov_alu(b, sign->src[os], 1), y = nir_mov_alu(b, magnitude->src[om], 1);
-        r = nir_bcsel(b, nir_flt(b, x, nir_imm_float(b, 0.0f)), nir_fneg(b, nir_fabs(b, y)),
-                      nir_fabs(b, y));
-    } else if (mask_of(alu, &o0) == 0x7fffffffu) {
-        r = nir_fabs(b, nir_mov_alu(b, alu->src[o0], 1));
-    } else
-        return false;
-    nir_def_replace(&alu->def, r);
+    x = nir_mov_alu(b, alu->src[0], 1);
+    nir_def_replace(&alu->def, nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_imm_int(b, -1),
+                                         nir_bcsel(b, nir_igt_imm(b, x, 0), nir_imm_int(b, 1),
+                                                   nir_imm_int(b, 0))));
     return true;
 }
 
-/* nir_lower_int_to_float handles these integer-valued ops; any other one
- * (shifts, bit operations, remainders) is refused by name before it runs. */
+/* Marks a compare that never sees two infinities (of integers or Booleans, or of a float with a
+ * converted one) for SEQ's and SNE's imm 1. The mark is no_signed_wrap, which means nothing on a
+ * compare and which CSE respects; a compare a later pass builds is unmarked, which only costs the
+ * emitter's infinity handling. */
+static bool mark_finite_compares(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+    bool finite = false;
+    (void)b, (void)data;
+    switch (alu->op) {
+    case nir_op_ieq:
+    case nir_op_ine:
+        finite = true;
+        break;
+    case nir_op_ixor:
+        finite = alu->def.bit_size == 1;
+        break;
+    case nir_op_feq:
+    case nir_op_fneu:
+        for (unsigned s = 0; s < 2; s++) {
+            const nir_alu_instr *x = nir_def_as_alu_or_null(alu->src[s].src.ssa);
+            finite |=
+                x && (x->op == nir_op_i2f32 || x->op == nir_op_u2f32 || x->op == nir_op_b2f32);
+        }
+        break;
+    default:
+        return false;
+    }
+    alu->no_signed_wrap = finite;
+    return finite;
+}
+
+/* The integer ops nir_lower_int_to_float handles; any other is refused by name before it runs. */
 static bool integer_ops_supported(nir_shader *s, char *name, size_t size)
 {
     static const nir_op handled[] = {
@@ -265,31 +786,98 @@ static bool integer_ops_supported(nir_shader *s, char *name, size_t size)
     return true;
 }
 
+static nir_if *find_outer_guard(struct exec_list *list);
+
 static nir_shader *lowered(const nir_shader *source, struct adapter *a)
 {
     nir_shader *s = nir_shader_clone(NULL, source);
-    nir_lower_tex_options tex = {.lower_txp = ~0u, .lower_rect = true};
+    nir_lower_tex_options tex = {.lower_txp = ~0u, .lower_rect = true, .lower_1d = true};
     if (!s)
         return NULL;
     s->options = &options;
     NIR_PASS(_, s, nir_lower_vars_to_ssa);
+    nir_divergence_analysis(s);
+    bool preserve_loops =
+        a->outer_retry && find_outer_guard(&nir_shader_get_entrypoint(s)->body) != NULL;
+    /* Unrolling goes first: constant memory needs a program without loops, and an unrolled loop's
+     * accesses need no trees. */
     NIR_PASS(_, s, nir_lower_continue_constructs);
+    if (a->bounded_loops)
+        mark_bounded_loops(s);
+    if (!preserve_loops)
+        NIR_PASS(_, s, nir_opt_loop_unroll);
+    if (memory_program(nir_shader_get_entrypoint(s)))
+        NIR_PASS(_, s, arrays_to_memory, a->out->memory, &a->out->memory_words,
+                 SGX535_FS_MAX_MEMORY_WORDS);
+    /* Only a program the trees do not hold comes here, so no array to move is a refusal. */
+    if (a->array_local) {
+        unsigned words = 0;
+        NIR_PASS(_, s, arrays_to_local, &words);
+        if (!words || !sgx535_use_local_stride_in_range(4u * words)) {
+            refuse(a, words ? "scratch stride" : "no array for scratch");
+            return s;
+        }
+        a->local_stride = 4u * words;
+        a->local_mask = util_next_power_of_two(words) - 1u;
+    }
+    if (a->array_selects) {
+        bool no_memory = false;
+        NIR_PASS(_, s, arrays_to_selects, &no_memory);
+        if (no_memory) {
+            refuse(a, "memory");
+            return s;
+        }
+    }
+    NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
+    NIR_PASS(_, s, nir_opt_dce);
+    NIR_PASS(_, s, nir_lower_vars_to_ssa);
     NIR_PASS(_, s, nir_lower_tex, &tex);
-    NIR_PASS(_, s, nir_shader_alu_pass, lower_sincos, nir_metadata_control_flow, NULL);
+    NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_sincos, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
     NIR_PASS(_, s, nir_lower_load_const_to_scalar);
-    optimize(s);
+    unroll_one_body_loops(s);
+    optimize(s, preserve_loops);
+    /* Integer reads always become selects, as the copy holds raw bits. After optimize(), once the
+     * constants of the unrolled loops have folded. The offsets must be dwords: the vec4 layout,
+     * which the driver does not use, is not served. */
+    if (has_indexed_uniform(s)) {
+        bool selects = false;
+        NIR_PASS(selects, s, uniform_selects, a->uniform_selects);
+        if (selects)
+            optimize(s, preserve_loops);
+    }
     NIR_PASS(_, s, fold_uniform_offsets);
-    NIR_PASS(_, s, nir_shader_alu_pass, lower_sign_bits, nir_metadata_control_flow, NULL);
+    NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_sign_bits, nir_metadata_control_flow,
+             NULL);
+    NIR_PASS(_, s, nir_shader_alu_pass, lower_integer_sign, nir_metadata_control_flow, NULL);
+    NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_idiv, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_opt_dce);
     NIR_PASS(_, s, nir_lower_flrp, 32, false);
     if (!integer_ops_supported(s, a->out->reason, sizeof(a->out->reason))) {
         a->failed = true;
         return s;
     }
+    NIR_PASS(_, s, nir_shader_alu_pass, mark_finite_compares, nir_metadata_all, NULL);
     NIR_PASS(_, s, nir_lower_int_to_float);
+    optimize(s, preserve_loops);
+    flatten_per_pixel_reads(s, preserve_loops);
+    /* Fuses a product that is only added into an FMAD, precise adds excepted. The USSE's FMAD
+     * rounds the product before the add, so only the sign of a zero sum can change
+     * (docs/internals/compiler/fragment.md#fmad-fusion-and-reads). */
+    bool fused;
+    do {
+        fused = false;
+        NIR_PASS(fused, s, nir_opt_algebraic_late);
+        NIR_PASS(_, s, nir_opt_constant_folding);
+        NIR_PASS(_, s, nir_opt_copy_prop);
+        NIR_PASS(_, s, nir_opt_dce);
+    } while (fused);
+    if (a->array_selects)
+        NIR_PASS(_, s, compare_per_select);
+    /* Booleans become floats once, after the control-flow and algebraic passes, which add 1-bit
+     * conditions. */
     NIR_PASS(_, s, nir_lower_bool_to_float, true);
-    optimize(s);
+    NIR_PASS(_, s, nir_opt_copy_prop);
     NIR_PASS(_, s, nir_lower_load_const_to_scalar);
     NIR_PASS(_, s, nir_opt_dce);
     nir_divergence_analysis(s);
@@ -305,12 +893,24 @@ static bool is_input(const nir_intrinsic_instr *in)
            in->intrinsic == nir_intrinsic_load_input;
 }
 
-/* TC slots in location order; components and interpolation per slot. */
+/* Whether location L may host a guest. The colours take the draw's shade model and may iterate as
+ * bytes, and gl_PointCoord is the sprite's. */
+static bool host_location(unsigned l)
+{
+    return (l >= VARYING_SLOT_TEX0 && l <= VARYING_SLOT_TEX7) || l >= VARYING_SLOT_VAR0;
+}
+
+/* Assigns TC slots in location order after gl_PointCoord, since the ISP fills a sprite's TC0 and
+ * nothing else (HW-PNT-001). A program that needs more than ten slots moves one-component fog or
+ * generic varyings into dwords other coordinates do not read
+ * (docs/internals/compiler/vertex.md#more-than-ten-varyings). */
 static bool varyings(struct adapter *a, nir_function_impl *impl)
 {
     uint8_t used[VARYING_SLOT_MAX] = {0}, flat[VARYING_SLOT_MAX] = {0},
-            smooth[VARYING_SLOT_MAX] = {0};
-    unsigned slots = 0;
+            smooth[VARYING_SLOT_MAX] = {0}, read[VARYING_SLOT_MAX] = {0};
+    uint16_t host[VARYING_SLOT_MAX];
+    bool hosts[VARYING_SLOT_MAX] = {false};
+    unsigned slots = 0, needed = 0;
     nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
     {
         nir_intrinsic_instr *in;
@@ -328,11 +928,11 @@ static bool varyings(struct adapter *a, nir_function_impl *impl)
             return refuse(a, "input form");
         if (location == VARYING_SLOT_POS || location == VARYING_SLOT_FACE)
             continue;
-        if (location == VARYING_SLOT_PNTC)
-            return refuse(a, "gl_PointCoord");
         end = nir_intrinsic_component(in) + in->def.num_components;
         if (end > used[location])
             used[location] = (uint8_t)end;
+        read[location] |=
+            (uint8_t)(nir_def_components_read(&in->def) << nir_intrinsic_component(in));
         if (in->intrinsic == nir_intrinsic_load_input)
             flat[location] = 1;
         else {
@@ -346,21 +946,57 @@ static bool varyings(struct adapter *a, nir_function_impl *impl)
                 flat[location] = 1;
             else
                 smooth[location] = 1;
+            if (bary->intrinsic == nir_intrinsic_load_barycentric_centroid)
+                a->centroid[location] = true;
         }
     }
     for (unsigned l = 0; l < VARYING_SLOT_MAX; l++) {
-        a->location_slot[l] = NO_VALUE;
+        host[l] = NO_VALUE;
+        a->location_component[l] = 0;
         if (!used[l])
             continue;
         if (flat[l] && smooth[l])
             return refuse(a, "flat and smooth reads of one varying");
+        needed++;
+    }
+    /* guests, last location first, each in the first host with r or q free */
+    for (unsigned g = VARYING_SLOT_MAX; needed > SGX535_FS_MAX_VARYINGS && g-- > 0;) {
+        if (used[g] != 1 || (g != VARYING_SLOT_FOGC && g < VARYING_SLOT_VAR0))
+            continue;
+        for (unsigned h = 0; h < VARYING_SLOT_MAX && host[g] == NO_VALUE; h++) {
+            if (used[h] < 3 || !host_location(h) || hosts[h] || flat[h] != flat[g])
+                continue;
+            for (unsigned c = 2; c < 4 && host[g] == NO_VALUE; c++)
+                if (!(read[h] >> c & 1u)) {
+                    host[g] = (uint16_t)h;
+                    a->location_component[g] = (uint8_t)c;
+                    hosts[h] = true;
+                    needed--;
+                }
+        }
+    }
+    for (unsigned i = 0; i < VARYING_SLOT_MAX; i++) {
+        const unsigned l = i == 0 ? VARYING_SLOT_PNTC : i <= VARYING_SLOT_PNTC ? i - 1 : i;
+        a->location_slot[l] = NO_VALUE;
+        if (!used[l] || host[l] != NO_VALUE)
+            continue;
         if (slots == SGX535_FS_MAX_VARYINGS)
             return refuse(a, "more than 10 varyings");
         a->location_slot[l] = (uint16_t)slots;
         a->out->varying_location[slots] = (uint16_t)l;
-        a->out->key.varying[slots] =
-            (struct sgx535_fs_varying){flat[l] ? SGX535_FS_FLAT : SGX535_FS_SMOOTH, used[l], 0};
+        /* a coordinate of three components takes four dwords (UVST) and one of one component two
+         * (UV), so those after it keep their place (HW-TEX-003) */
+        const unsigned size = used[l] == 3 ? 4 : used[l] == 1 ? 2 : used[l];
+        a->out->key.varying[slots] = (struct sgx535_fs_varying){
+            flat[l] ? SGX535_FS_FLAT : SGX535_FS_SMOOTH, (uint8_t)size, 0};
         slots++;
+    }
+    for (unsigned l = 0; l < VARYING_SLOT_MAX; l++) {
+        if (host[l] == NO_VALUE)
+            continue;
+        a->location_slot[l] = a->location_slot[host[l]];
+        a->out->guest[a->location_slot[l]] =
+            (struct sgx535_fs_guest){(uint16_t)l, a->location_component[l]};
     }
     return true;
 }
@@ -374,7 +1010,6 @@ static struct ref alu_src(struct adapter *a, nir_alu_instr *alu, unsigned i)
 
 static bool alu(struct adapter *a, nir_alu_instr *alu)
 {
-    /* The NIR op of each scalar IR op the adapter emits for an ALU. */
     static const nir_op from[] = {
         [SGX535_FS_ADD] = nir_op_fadd,   [SGX535_FS_MUL] = nir_op_fmul,
         [SGX535_FS_MAD] = nir_op_ffma,   [SGX535_FS_MIN] = nir_op_fmin,
@@ -420,29 +1055,46 @@ static bool alu(struct adapter *a, nir_alu_instr *alu)
             r = alu_src(a, alu, s);
             in.src[s] = r.v, in.mod[s] = r.mod;
         }
+        in.imm = (op == SGX535_FS_SEQ || op == SGX535_FS_SNE) && alu->no_signed_wrap;
         return !a->failed && bind(a, d, 0, in);
     }
     return refuse(a, nir_op_infos[alu->op].name);
 }
 
-static bool tex(struct adapter *a, nir_tex_instr *t)
+static bool lanes(struct adapter *a, const nir_def *d, uint8_t op, uint16_t v)
+{
+    for (unsigned c = 0; c < d->num_components && c < 4; c++)
+        bind(a, d, c, (struct sgx535_fs_instruction){.op = op, .comp = (uint8_t)c, .src = {v}});
+    return !a->failed;
+}
+
+/* The TEX of T in *READ, whose lanes the caller binds; NO_VALUE for a size query, which binds its
+ * own. */
+static bool tex(struct adapter *a, nir_tex_instr *t, uint16_t *read)
 {
     struct sgx535_fs_instruction in = {.op = SGX535_FS_TEX};
     int coord = nir_tex_instr_src_index(t, nir_tex_src_coord);
     int lod =
         nir_tex_instr_src_index(t, t->op == nir_texop_txb ? nir_tex_src_bias : nir_tex_src_lod);
-    uint16_t v;
+    *read = NO_VALUE;
     if (t->op == nir_texop_txs) {
-        /* The size of level 0, as nir_lower_tex's rectangle scaling asks. */
+        /* The size of level 0 of unit texture_index, which the draw then captures like a sampled
+         * one. A texture chosen at run time is refused. */
         int l = nir_tex_instr_src_index(t, nir_tex_src_lod);
+        for (unsigned s = 0; s < t->num_srcs; s++)
+            if (t->src[s].src_type != nir_tex_src_lod &&
+                t->src[s].src_type != nir_tex_src_texture_deref &&
+                t->src[s].src_type != nir_tex_src_sampler_deref)
+                return refuse(a, "dynamic texture size query");
         if (l < 0 || !nir_src_is_const(t->src[l].src) || nir_src_as_uint(t->src[l].src) ||
-            t->is_array || t->def.num_components > 3 || t->sampler_index >= SGX535_FS_MAX_SAMPLERS)
+            t->is_array || t->def.num_components > 3 || t->texture_index >= SGX535_FS_MAX_SAMPLERS)
             return refuse(a, "texture size query");
         for (unsigned c = 0; c < t->def.num_components; c++)
             bind(a, &t->def, c,
                  (struct sgx535_fs_instruction){.op = SGX535_FS_TEXSIZE,
                                                 .index = (uint16_t)t->texture_index,
                                                 .comp = (uint8_t)c});
+        a->out->sampler_mask |= 1u << t->texture_index;
         return !a->failed;
     }
     if (t->op != nir_texop_tex && t->op != nir_texop_txb && t->op != nir_texop_txl)
@@ -458,10 +1110,8 @@ static bool tex(struct adapter *a, nir_tex_instr *t)
             return refuse(a, "texture source");
     }
     switch (t->sampler_dim) {
-    case GLSL_SAMPLER_DIM_1D:
-        in.dim = 1;
-        break;
-    case GLSL_SAMPLER_DIM_2D:
+    case GLSL_SAMPLER_DIM_2D:       /* 1D too, by nir_lower_tex */
+    case GLSL_SAMPLER_DIM_EXTERNAL: /* an RGB EGLImage: st/mesa binds a PIPE_TEXTURE_2D view */
         in.dim = 2;
         break;
     case GLSL_SAMPLER_DIM_3D:
@@ -484,8 +1134,7 @@ static bool tex(struct adapter *a, nir_tex_instr *t)
         in.comp = t->op == nir_texop_txb ? SGX535_FS_TEX_BIAS : SGX535_FS_TEX_LOD;
     }
     if (t->is_shadow) {
-        /* the reference after the coordinates and LOD; the variant's key
-         * holds the function (sgx535_fs_sampler.compare) */
+        /* the reference follows the coordinates and LOD; the function is in the variant's key */
         int ref = nir_tex_instr_src_index(t, nir_tex_src_comparator);
         unsigned k = in.dim + (in.comp != SGX535_FS_TEX_IMPLICIT ? 1u : 0u);
         struct ref r;
@@ -498,10 +1147,323 @@ static bool tex(struct adapter *a, nir_tex_instr *t)
     a->out->sampler_mask |= 1u << t->sampler_index;
     if (a->failed)
         return false;
-    v = emit(a, in);
-    for (unsigned c = 0; c < t->def.num_components && c < 4; c++)
-        bind(a, &t->def, c,
-             (struct sgx535_fs_instruction){.op = SGX535_FS_TEXC, .comp = (uint8_t)c, .src = {v}});
+    *read = emit(a, in);
+    return !a->failed;
+}
+
+/* D from a FETCH of the draw's copy at FIRST plus the F32 index R clamped to [0, TOP]: an index out
+ * of range reads the variable's first or last dwords. The MAX is never left out, as a negative F32
+ * must not reach the index conversion. */
+static bool indexed_fetch(struct adapter *a, const nir_def *d, struct ref r, unsigned first,
+                          unsigned top)
+{
+    uint16_t index =
+        emit(a, (struct sgx535_fs_instruction){
+                    .op = SGX535_FS_MIN, .src = {r.v, constant(a, (float)top)}, .mod = {r.mod}});
+    index = emit(
+        a, (struct sgx535_fs_instruction){.op = SGX535_FS_MAX, .src = {index, constant(a, 0.0f)}});
+    if (first)
+        index = emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_ADD,
+                                                       .src = {index, constant(a, (float)first)}});
+    index = emit(a, (struct sgx535_fs_instruction){
+                        .op = SGX535_FS_FETCH, .src = {index}, .imm = a->fetch_invalid});
+    a->fetches = true;
+    return lanes(a, d, SGX535_FS_FETCHC, index);
+}
+
+/* A load of the program's own array words. */
+static bool memory_load(struct adapter *a, nir_intrinsic_instr *in)
+{
+    const unsigned first = (unsigned)nir_intrinsic_base(in) - MEMORY_BASE;
+    nir_def *d = &in->def;
+    if (nir_src_is_const(in->src[0])) {
+        /* Clamped as the fetch below: a flattened dead branch can leave a constant out of range. */
+        const float f = (float)nir_src_as_float(in->src[0]);
+        const unsigned top =
+            nir_intrinsic_range(in) - MIN2(nir_intrinsic_range(in), d->num_components);
+        const unsigned at = first + (f > 0.0f ? (f < (float)top ? (unsigned)f : top) : 0u);
+        for (unsigned c = 0; c < d->num_components; c++)
+            bind(a, d, c,
+                 (struct sgx535_fs_instruction){
+                     .op = SGX535_FS_CONST,
+                     .imm = at + c < a->out->memory_words ? a->out->memory[at + c] : 0});
+        return !a->failed;
+    }
+    return indexed_fetch(a, d, get(a, in->src[0].ssa, 0), first,
+                         nir_intrinsic_range(in) -
+                             MIN2(nir_intrinsic_range(in), d->num_components));
+}
+
+/* The first dword a load_uniform at a constant offset reads. */
+static bool uniform_first(enum sgx535_fs_uniforms uniforms, const nir_intrinsic_instr *in,
+                          unsigned *first)
+{
+    if (!nir_src_is_const(in->src[0]) || in->def.bit_size != 32)
+        return false;
+    *first = (unsigned)((uint64_t)nir_intrinsic_base(in) + nir_src_as_uint(in->src[0]));
+    if (uniforms == SGX535_FS_UNIFORMS_VEC4)
+        *first *= 4u;
+    return true;
+}
+
+/* 0 a float, 1 an integer, 2 a Boolean: the last two are converted at the upload. */
+static uint8_t uniform_kind(const nir_intrinsic_instr *in)
+{
+    const nir_alu_type type = nir_alu_type_get_base_type(nir_intrinsic_dest_type(in));
+    return type == nir_type_bool ? 2 : type == nir_type_int || type == nir_type_uint ? 1 : 0;
+}
+
+/* sgx535_nir_uniform_dword for the loop bounds. */
+static bool limit_dword(const void *data, const nir_intrinsic_instr *in, uint32_t *dword,
+                        bool *integer)
+{
+    const struct adapter *a = data;
+    unsigned first;
+    if (in->intrinsic != nir_intrinsic_load_uniform || nir_intrinsic_base(in) >= (int)MEMORY_BASE ||
+        !uniform_first(a->uniforms, in, &first) || uniform_kind(in) == 2)
+        return false;
+    *dword = first;
+    *integer = uniform_kind(in) == 1;
+    return true;
+}
+
+void sgx535_fs_nir_fold(nir_shader *s, enum sgx535_fs_uniforms uniforms,
+                        const struct sgx535_fs_fold *fold, const uint32_t *value, uint32_t count)
+{
+    NIR_PASS(_, s, nir_opt_constant_folding);
+    nir_foreach_function_impl(impl, s)
+    {
+        nir_builder b = nir_builder_create(impl);
+        bool progress = false;
+        nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+        {
+            nir_intrinsic_instr *in;
+            nir_def *lane[NIR_MAX_VEC_COMPONENTS] = {NULL};
+            unsigned first;
+            bool any = false;
+            if (instr->type != nir_instr_type_intrinsic)
+                continue;
+            in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_uniform || !uniform_first(uniforms, in, &first))
+                continue;
+            b.cursor = nir_after_instr(instr);
+            for (unsigned c = 0; c < in->def.num_components; c++)
+                for (uint32_t k = 0; k < count && !lane[c]; k++) {
+                    if (fold[k].dword != first + c)
+                        continue;
+                    /* a bool's key is its truth alone, so only its bool reads take it */
+                    if (fold[k].kind == 2 && uniform_kind(in) == 2)
+                        lane[c] = nir_imm_int(&b, value[k] ? -1 : 0);
+                    else if (fold[k].kind == 1)
+                        lane[c] = nir_imm_int(&b, (int32_t)value[k]);
+                    else if (fold[k].kind == 0 && value[k])
+                        lane[c] = nir_imm_int(&b, 0);
+                    any |= lane[c] != NULL;
+                }
+            if (!any)
+                continue;
+            for (unsigned c = 0; c < in->def.num_components; c++)
+                if (!lane[c])
+                    lane[c] = nir_channel(&b, &in->def, c);
+            nir_def_rewrite_uses_after(&in->def, nir_vec(&b, lane, in->def.num_components));
+            progress = true;
+        }
+        nir_progress(progress, impl, nir_metadata_control_flow);
+    }
+}
+
+/* An indexed read of the constant buffer as a FETCH of the draw's copy, behind the program's array
+ * words. sgx535_fs_from_nir retries the "indexed uniform" refusals by that name. */
+static bool uniform_fetch(struct adapter *a, nir_intrinsic_instr *in)
+{
+    const unsigned scale = a->uniforms == SGX535_FS_UNIFORMS_VEC4 ? 4u : 1u;
+    const uint64_t base = (uint64_t)nir_intrinsic_base(in) * scale,
+                   range = (uint64_t)nir_intrinsic_range(in) * scale;
+    struct ref r;
+    if (in->def.bit_size != 32)
+        return refuse(a, "not 32-bit");
+    if (uniform_kind(in))
+        return refuse(a, "indexed uniform: integer");
+    if (a->quad_reads && !a->fetch_invalid)
+        return refuse(a, "indexed uniform in a quad program");
+    if (a->varying_flow)
+        return refuse(a, "indexed uniform in a per-pixel loop");
+    if (range < in->def.num_components)
+        return refuse(a, "indexed uniform range");
+    if (base + range > SGX535_FS_UNIFORM_DWORDS)
+        return refuse(a, "uniform dword beyond 4095");
+    r = get(a, in->src[0].ssa, 0);
+    if (scale > 1u)
+        r = (struct ref){
+            emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_MUL,
+                                                   .src = {r.v, constant(a, (float)scale)},
+                                                   .mod = {r.mod}}),
+            0, 1};
+    a->out->cb_words = MAX2(a->out->cb_words, (uint32_t)(base + range));
+    return indexed_fetch(a, &in->def, r, a->out->memory_words + (unsigned)base,
+                         (unsigned)range - MIN2((unsigned)range, in->def.num_components));
+}
+
+/* Whether IN loads the constant buffer at a constant offset; its first dword and components
+ * read. */
+static bool buffer_load(const struct adapter *a, const nir_intrinsic_instr *in, unsigned *first,
+                        nir_component_mask_t *used)
+{
+    if (in->intrinsic != nir_intrinsic_load_uniform || nir_intrinsic_base(in) >= (int)MEMORY_BASE ||
+        !uniform_first(a->uniforms, in, first))
+        return false;
+    *used = nir_def_components_read(&in->def);
+    return true;
+}
+
+/* The dwords branch conditions are computed from. */
+struct condition_words {
+    const struct adapter *a;
+    BITSET_DECLARE(word, SGX535_FS_UNIFORM_DWORDS);
+};
+static void condition_word(void *data, const nir_intrinsic_instr *in)
+{
+    struct condition_words *w = data;
+    nir_component_mask_t used;
+    unsigned first;
+    if (buffer_load(w->a, in, &first, &used))
+        for (unsigned c = 0; c < in->def.num_components && first + c < SGX535_FS_UNIFORM_DWORDS;
+             c++)
+            if (used >> c & 1u)
+                BITSET_SET(w->word, first + c);
+}
+
+/* A budget that only counts the other SA words: every float uniform dword is read from the copy. */
+#define COUNTING (UINT32_MAX - 1u)
+
+/* Marks in SPILL the float uniform dwords that do not stay SA registers (sgx535_spill_plan). */
+static bool plan_spill(struct adapter *a, nir_function_impl *impl)
+{
+    uint32_t *reads = calloc(SGX535_FS_UNIFORM_DWORDS, sizeof(*reads));
+    BITSET_DECLARE(integer, SGX535_FS_UNIFORM_DWORDS) = {0};
+    struct condition_words condition = {.a = a};
+    bool ok;
+    if (!reads)
+        return false;
+    sgx535_nir_condition_sources(impl, condition_word, &condition);
+    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+    {
+        const nir_intrinsic_instr *in;
+        nir_component_mask_t used;
+        unsigned first;
+        if (instr->type != nir_instr_type_intrinsic)
+            continue;
+        in = nir_instr_as_intrinsic(instr);
+        if (!buffer_load(a, in, &first, &used))
+            continue;
+        for (unsigned c = 0; c < in->def.num_components && first + c < SGX535_FS_UNIFORM_DWORDS;
+             c++) {
+            if (!(used >> c & 1u))
+                continue;
+            reads[first + c]++;
+            if (uniform_kind(in))
+                BITSET_SET(integer, first + c);
+        }
+    }
+    for (unsigned w = 0; w < SGX535_FS_UNIFORM_DWORDS; w++)
+        if (BITSET_TEST(integer, w))
+            reads[w] = 0;
+    ok = sgx535_spill_plan(reads, condition.word, SGX535_FS_UNIFORM_DWORDS,
+                           a->budget == COUNTING ? 0 : a->budget, a->spill);
+    free(reads);
+    return ok;
+}
+
+static bool spill_seed(const void *data, const nir_intrinsic_instr *in)
+{
+    const struct adapter *a = data;
+    nir_component_mask_t used;
+    unsigned first;
+    if (!buffer_load(a, in, &first, &used))
+        return false;
+    for (unsigned c = 0; c < in->def.num_components && first + c < SGX535_FS_UNIFORM_DWORDS; c++)
+        if (used >> c & 1u && BITSET_TEST(a->spill, first + c))
+            return true;
+    return false;
+}
+static bool indexed_seed(const void *data, const nir_intrinsic_instr *in)
+{
+    (void)data;
+    return indexed_uniform(in);
+}
+static bool spill_in_condition(const struct adapter *a, nir_function_impl *impl)
+{
+    return sgx535_nir_condition_reads(impl, spill_seed, a);
+}
+
+/* Dword WORD of the draw's copy, behind the memory words, as component C of D. */
+static bool fetch_word(struct adapter *a, const nir_def *d, unsigned c, unsigned word)
+{
+    if (a->quad_group != word / 4u) {
+        a->quad = emit(a, (struct sgx535_fs_instruction){
+                              .op = SGX535_FS_FETCH,
+                              .comp = 1,
+                              .imm = a->fetch_invalid,
+                              .index = (uint16_t)(a->out->memory_words + (word & ~3u))});
+        a->quad_group = word / 4u;
+    }
+    a->fetches = true;
+    a->out->cb_words = MAX2(a->out->cb_words, word + 1u);
+    return bind(a, d, c,
+                (struct sgx535_fs_instruction){
+                    .op = SGX535_FS_FETCHC, .comp = (uint8_t)(word & 3u), .src = {a->quad}});
+}
+
+static uint16_t phi_var(struct adapter *a, const nir_def *d, unsigned c)
+{
+    unsigned key = d->index * 4u + c;
+    for (unsigned k = 0; k < a->phis; k++)
+        if (a->phi_def[k] == key)
+            return a->phi_var[k];
+    if (a->phis == SGX535_FS_MAX_VARS) {
+        refuse(a, "phis");
+        return 0;
+    }
+    a->phi_def[a->phis] = key;
+    a->phi_var[a->phis] = (uint16_t)a->phis;
+    return a->phi_var[a->phis++];
+}
+
+/* A scratch access (arrays_to_local), whose address is clamped already: one dword a component at
+ * the byte offset stride << 16 | 4 c; the hardware adds the instance's multiple of the stride. */
+static bool local_access(struct adapter *a, const nir_intrinsic_instr *x)
+{
+    const struct scratch_access s = scratch_access_of(x);
+    if (!a->local_stride || s.value->bit_size != 32 || s.address->ssa->bit_size != 32 ||
+        s.address->ssa->num_components != 1 ||
+        (s.direct && (s.at == UINT32_MAX || s.at + s.components > a->local_stride / 4u)))
+        return refuse(a, "scratch access");
+    if (!a->local_memo.set || a->local_memo.address != (s.direct ? NULL : s.address->ssa)) {
+        const struct ref r =
+            s.direct ? (struct ref){constant(a, 0.0f), 0, 1} : get(a, s.address->ssa, 0);
+        a->local_memo.index = emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_LOCAL_INDEX,
+                                                                     .src = {r.v},
+                                                                     .mod = {r.mod},
+                                                                     .imm = a->local_mask});
+        a->local_memo.address = s.direct ? NULL : s.address->ssa;
+        a->local_memo.set = true;
+    }
+    for (unsigned c = 0; c < s.components && !a->failed; c++) {
+        const uint32_t offset = a->local_stride << 16 | 4u * (s.at + c);
+        if (!(s.wanted >> c & 1u))
+            continue;
+        if (!s.store) {
+            bind(a, &x->def, c,
+                 (struct sgx535_fs_instruction){
+                     .op = SGX535_FS_LOCAL_LOAD, .src = {a->local_memo.index}, .imm = offset});
+        } else {
+            const struct ref r = get(a, s.value, c);
+            emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_LOCAL_STORE,
+                                                   .src = {a->local_memo.index, r.v},
+                                                   .mod = {0, r.mod},
+                                                   .imm = offset});
+        }
+    }
     return !a->failed;
 }
 
@@ -527,7 +1489,7 @@ static bool intrinsic(struct adapter *a, nir_intrinsic_instr *in)
                 v = emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_SYSTEM,
                                                            .index = SGX535_FS_FRONT_FACING});
             else if (location == VARYING_SLOT_FACE) {
-                /* A float FACE input: 1.0 front, -1.0 back. */
+                /* a float FACE input: 1.0 front, -1.0 back */
                 uint16_t f = emit(a, (struct sgx535_fs_instruction){
                                          .op = SGX535_FS_SYSTEM, .index = SGX535_FS_FRONT_FACING});
                 uint16_t two = constant(a, 2.0f), one = constant(a, 1.0f);
@@ -535,9 +1497,10 @@ static bool intrinsic(struct adapter *a, nir_intrinsic_instr *in)
                                                            .src = {f, two, one},
                                                            .mod = {0, 0, SGX535_USE_NEG}});
             } else
-                v = emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_INPUT,
-                                                           .index = a->location_slot[location],
-                                                           .comp = (uint8_t)(first + c)});
+                v = emit(a, (struct sgx535_fs_instruction){
+                                .op = SGX535_FS_INPUT,
+                                .index = a->location_slot[location],
+                                .comp = (uint8_t)(a->location_component[location] + first + c)});
             set(a, d, c, v, 0);
         }
         return !a->failed;
@@ -555,24 +1518,27 @@ static bool intrinsic(struct adapter *a, nir_intrinsic_instr *in)
         return !a->failed;
     case nir_intrinsic_load_uniform: {
         unsigned first;
-        if (!nir_src_is_const(in->src[0]) || d->bit_size != 32)
-            return refuse(a, "indexed uniform (ldad, later)");
-        first = nir_intrinsic_base(in) + nir_src_as_uint(in->src[0]);
-        if (a->uniforms == SGX535_FS_UNIFORMS_VEC4)
-            first *= 4u;
-        /* Integer and boolean uniforms hold int bits; the upload converts them
-         * to F32, as nir_lower_int_to_float made every use a float, and a bool
-         * to 1.0 or 0.0, as nir_lower_bool_to_float (Mesa's true is ~0). */
-        nir_alu_type type = nir_alu_type_get_base_type(nir_intrinsic_dest_type(in));
-        uint8_t is_int = type == nir_type_bool                           ? 2
-                         : type == nir_type_int || type == nir_type_uint ? 1
-                                                                         : 0;
+        if (nir_intrinsic_base(in) >= (int)MEMORY_BASE)
+            return memory_load(a, in);
+        if (!uniform_first(a->uniforms, in, &first))
+            return uniform_fetch(a, in);
+        /* The upload converts integers and Booleans to F32, as nir_lower_int_to_float and
+         * nir_lower_bool_to_float made their uses. */
+        const uint8_t is_int = uniform_kind(in);
+        /* with a budget, a component nothing reads is neither fetched nor kept */
+        const nir_component_mask_t used =
+            a->budget == UINT32_MAX ? UINT16_MAX : nir_def_components_read(d);
         for (unsigned c = 0; c < d->num_components; c++) {
-            if (first + c > 255)
-                return refuse(a, "uniform dword beyond 255");
-            bind(a, d, c,
-                 (struct sgx535_fs_instruction){
-                     .op = SGX535_FS_UNIFORM, .comp = is_int, .index = (uint16_t)(first + c)});
+            if (first + c >= SGX535_FS_UNIFORM_DWORDS)
+                return refuse(a, "uniform dword beyond 4095");
+            if (!(used >> c & 1u))
+                continue;
+            if (BITSET_TEST(a->spill, first + c))
+                fetch_word(a, d, c, first + c);
+            else
+                bind(a, d, c,
+                     (struct sgx535_fs_instruction){
+                         .op = SGX535_FS_UNIFORM, .comp = is_int, .index = (uint16_t)(first + c)});
         }
         return !a->failed;
     }
@@ -618,6 +1584,26 @@ static bool intrinsic(struct adapter *a, nir_intrinsic_instr *in)
         }
         return !a->failed;
     }
+    case nir_intrinsic_load_scratch:
+    case nir_intrinsic_store_scratch:
+        return local_access(a, in);
+    case nir_intrinsic_decl_reg:
+        return true;
+    case nir_intrinsic_load_reg:
+        for (unsigned c = 0; c < d->num_components; c++)
+            bind(a, d, c,
+                 (struct sgx535_fs_instruction){.op = SGX535_FS_LOAD,
+                                                .index = phi_var(a, in->src[0].ssa, c)});
+        return !a->failed;
+    case nir_intrinsic_store_reg:
+        for (unsigned c = 0; c < in->src[0].ssa->num_components; c++) {
+            struct ref r = get(a, in->src[0].ssa, c);
+            emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_STORE,
+                                                   .index = phi_var(a, in->src[1].ssa, c),
+                                                   .src = {r.v},
+                                                   .mod = {r.mod}});
+        }
+        return !a->failed;
     case nir_intrinsic_terminate:
     case nir_intrinsic_demote:
         emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_KILL, .src = {constant(a, 1.0f)}});
@@ -633,22 +1619,6 @@ static bool intrinsic(struct adapter *a, nir_intrinsic_instr *in)
     }
 }
 
-static uint16_t phi_var(struct adapter *a, const nir_def *d, unsigned c)
-{
-    unsigned key = d->index * 4u + c;
-    for (unsigned k = 0; k < a->phis; k++)
-        if (a->phi_def[k] == key)
-            return a->phi_var[k];
-    if (a->phis == SGX535_FS_MAX_VARS) {
-        refuse(a, "phis");
-        return 0;
-    }
-    a->phi_def[a->phis] = key;
-    a->phi_var[a->phis] = (uint16_t)a->phis;
-    return a->phi_var[a->phis++];
-}
-
-/* STOREs for the phis of the block's successors, from this block. */
 static void phi_stores(struct adapter *a, nir_block *block)
 {
     for (unsigned s = 0; s < 2; s++) {
@@ -673,9 +1643,33 @@ static void phi_stores(struct adapter *a, nir_block *block)
     }
 }
 
+/* Reads whose lanes wait for the first instruction that uses one of them, so that the backend
+ * issues several reads before it waits for any. */
+struct held_reads {
+    nir_tex_instr *tex[7]; /* the most reads one DRC holds */
+    uint16_t read[7];
+    unsigned count;
+    bool used;
+};
+static bool uses_held(nir_src *src, void *data)
+{
+    struct held_reads *h = data;
+    for (unsigned k = 0; k < h->count; k++)
+        h->used |= src->ssa == &h->tex[k]->def;
+    return true;
+}
+static void lanes_of_held(struct adapter *a, struct held_reads *h)
+{
+    for (unsigned k = 0; k < h->count; k++)
+        lanes(a, &h->tex[k]->def, SGX535_FS_TEXC, h->read[k]);
+    h->count = 0;
+}
+
 static bool block(struct adapter *a, nir_block *b)
 {
     nir_jump_instr *jump = NULL;
+    a->quad_group = UINT32_MAX;
+    a->local_memo.set = false;
     nir_foreach_phi(phi, b)
     {
         for (unsigned c = 0; c < phi->def.num_components; c++)
@@ -683,8 +1677,13 @@ static bool block(struct adapter *a, nir_block *b)
                  (struct sgx535_fs_instruction){.op = SGX535_FS_LOAD,
                                                 .index = phi_var(a, &phi->def, c)});
     }
+    struct held_reads held = {.count = 0};
     nir_foreach_instr(instr, b)
     {
+        held.used = held.count == ARRAY_SIZE(held.tex) && instr->type == nir_instr_type_tex;
+        nir_foreach_src(instr, uses_held, &held);
+        if (held.used)
+            lanes_of_held(a, &held);
         switch (instr->type) {
         case nir_instr_type_phi:
             break;
@@ -693,7 +1692,6 @@ static bool block(struct adapter *a, nir_block *b)
             break;
         case nir_instr_type_load_const: {
             nir_load_const_instr *k = nir_instr_as_load_const(instr);
-            /* Scalar after nir_lower_load_const_to_scalar. */
             if (k->def.bit_size != 32 || k->def.num_components != 1)
                 return refuse(a, "constant size");
             bind(a, &k->def, 0,
@@ -709,9 +1707,12 @@ static bool block(struct adapter *a, nir_block *b)
         case nir_instr_type_intrinsic:
             intrinsic(a, nir_instr_as_intrinsic(instr));
             break;
-        case nir_instr_type_tex:
-            tex(a, nir_instr_as_tex(instr));
+        case nir_instr_type_tex: {
+            nir_tex_instr *t = nir_instr_as_tex(instr);
+            if (tex(a, t, &held.read[held.count]) && held.read[held.count] != NO_VALUE)
+                held.tex[held.count++] = t;
             break;
+        }
         case nir_instr_type_jump:
             jump = nir_instr_as_jump(instr);
             break;
@@ -721,10 +1722,14 @@ static bool block(struct adapter *a, nir_block *b)
         if (a->failed)
             return false;
     }
+    lanes_of_held(a, &held);
     phi_stores(a, b);
     if (jump) {
         if (jump->type == nir_jump_break)
             emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_BREAK});
+        else if (jump->type == nir_jump_continue && varying_loop(a, enclosing_loop(&b->cf_node)) &&
+                 b == nir_loop_last_block(enclosing_loop(&b->cf_node)))
+            return !a->failed; /* the terminal back edge is ENDLOOP */
         else if (jump->type == nir_jump_continue)
             emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_CONTINUE});
         else
@@ -746,11 +1751,14 @@ static bool cf_list(struct adapter *a, struct exec_list *list)
             nir_if *nif = nir_cf_node_as_if(node);
             struct ref cond;
             uint32_t mark;
-            if (nir_src_is_divergent(&nif->condition))
+            if (nir_src_is_divergent(&nif->condition) &&
+                !(a->varying_flow && (enclosing_loop(node) || nif == a->outer_guard)))
                 return refuse(a, "per-pixel branch (not yet qualified on the device)");
             cond = get(a, nif->condition.ssa, 0);
-            emit(a, (struct sgx535_fs_instruction){
-                        .op = SGX535_FS_IF, .src = {cond.v}, .mod = {cond.mod}});
+            emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_IF,
+                                                   .src = {cond.v},
+                                                   .mod = {cond.mod},
+                                                   .imm = nif == a->outer_guard});
             if (!cf_list(a, &nif->then_list))
                 return false;
             mark = a->out->count;
@@ -764,11 +1772,12 @@ static bool cf_list(struct adapter *a, struct exec_list *list)
         }
         case nir_cf_node_loop: {
             nir_loop *loop = nir_cf_node_as_loop(node);
-            if (nir_loop_is_divergent(loop))
+            if (nir_loop_is_divergent(loop) && !varying_loop(a, loop))
                 return refuse(a, "loop with a per-pixel exit (not yet qualified on the device)");
             if (nir_loop_has_continue_construct(loop))
                 return refuse(a, "continue construct");
-            emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_LOOP});
+            emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_LOOP,
+                                                   .imm = varying_loop(a, loop)});
             if (!cf_list(a, &loop->body))
                 return false;
             emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_ENDLOOP});
@@ -783,15 +1792,123 @@ static bool cf_list(struct adapter *a, struct exec_list *list)
     return true;
 }
 
-enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, enum sgx535_fs_uniforms uniforms,
-                                         struct sgx535_fs_nir *out)
+/* False when a per-pixel if is outside every loop. fs_flow.c checks the rest of per-pixel flow's
+ * contract on the IR. */
+static bool scan_flow(struct exec_list *list, bool in_loop, bool *divergent_loop, bool *any_loop)
 {
-    struct adapter a = {.out = out, .uniforms = uniforms};
+    foreach_list_typed(nir_cf_node, node, node, list)
+    {
+        if (node->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(node);
+            if (nir_src_is_divergent(&nif->condition) && !in_loop)
+                return false;
+            if (!scan_flow(&nif->then_list, in_loop, divergent_loop, any_loop) ||
+                !scan_flow(&nif->else_list, in_loop, divergent_loop, any_loop))
+                return false;
+        } else if (node->type == nir_cf_node_loop) {
+            nir_loop *loop = nir_cf_node_as_loop(node);
+            *divergent_loop |= nir_loop_is_divergent(loop);
+            *any_loop = true;
+            if (!scan_flow(&loop->body, true, divergent_loop, any_loop))
+                return false;
+        }
+    }
+    return true;
+}
+
+/* A lone per-pixel if around uniform loops, which then run with per-pixel flow. */
+static nir_if *find_outer_guard(struct exec_list *list)
+{
+    nir_if *guard = NULL;
+    bool loops = false, divergent = false, else_loops = false;
+    foreach_list_typed(nir_cf_node, node, node, list)
+    {
+        if (node->type == nir_cf_node_loop)
+            return NULL;
+        if (node->type != nir_cf_node_if)
+            continue;
+        nir_if *nif = nir_cf_node_as_if(node);
+        if (guard || !nir_src_is_divergent(&nif->condition))
+            return NULL;
+        guard = nif;
+        if (!scan_flow(&nif->then_list, true, &divergent, &loops) || divergent ||
+            !scan_flow(&nif->else_list, false, &divergent, &else_loops) || else_loops)
+            return NULL;
+    }
+    return loops ? guard : NULL;
+}
+
+/* Splits a smooth coordinate whose x, y and z, w are each read only as 2D coordinates into two
+ * slots, so that both reads can be the pixel PDS's own
+ * (docs/internals/compiler/vertex.md#split-coordinate-pairs). Needs a free slot and iterations for
+ * every slot, the position and every texture read. */
+static void split_pairs(struct sgx535_fs_nir *out, const bool *centroid)
+{
+    uint32_t slots = 0, reads = 0;
+    while (slots < SGX535_FS_MAX_VARYINGS && out->key.varying[slots].components)
+        slots++;
+    for (uint32_t i = 0; i < out->count; i++)
+        reads += out->ir[i].op == SGX535_FS_TEX;
+    for (uint32_t v = 0; v < slots && slots < SGX535_FS_MAX_VARYINGS &&
+                         slots + 2u + reads <= SGX535_FS_MAX_ITERATIONS;
+         v++) {
+        const unsigned location = out->varying_location[v];
+        unsigned halves = 0, pair;
+        uint32_t read;
+        bool only = true;
+        if (out->key.varying[v].interp != SGX535_FS_SMOOTH ||
+            out->key.varying[v].components != 4u || out->guest[v].component ||
+            !host_location(location) || centroid[location])
+            continue;
+        for (uint32_t i = 0; only && i < out->count; i++)
+            for (unsigned k = 0; only && k < sgx535_fs_sources(&out->ir[i]); k++) {
+                const struct sgx535_fs_instruction *x = &out->ir[out->ir[i].src[k]];
+                if (x->op != SGX535_FS_INPUT || x->index != v)
+                    continue;
+                only = k < 2u && sgx535_fs_pair_read(out->ir, &out->ir[i], &read, &pair);
+                halves |= only ? 1u << pair : 0u;
+            }
+        if (!only || halves != 3u)
+            continue;
+        for (uint32_t u = slots; u > v + 1u; u--) {
+            out->key.varying[u] = out->key.varying[u - 1u];
+            out->varying_location[u] = out->varying_location[u - 1u];
+            out->varying_component[u] = out->varying_component[u - 1u];
+            out->guest[u] = out->guest[u - 1u];
+        }
+        for (uint32_t i = 0; i < out->count; i++) {
+            struct sgx535_fs_instruction *x = &out->ir[i];
+            if (x->op != SGX535_FS_INPUT || x->index < v || (x->index == v && x->comp < 2u))
+                continue;
+            if (x->index == v)
+                x->comp = (uint8_t)(x->comp - 2u);
+            x->index++;
+        }
+        out->key.varying[v].components = 2;
+        out->key.varying[v + 1u] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
+        out->varying_location[v + 1u] = (uint16_t)location;
+        out->varying_component[v + 1u] = 2;
+        out->guest[v + 1u] = (struct sgx535_fs_guest){0, 0};
+        slots++, v++;
+    }
+}
+
+static enum sgx535_fs_status adapt(const nir_shader *source, enum sgx535_fs_uniforms uniforms,
+                                   struct sgx535_fs_nir *out, unsigned selects, uint32_t budget)
+{
+    struct adapter a = {.out = out,
+                        .uniforms = uniforms,
+                        .array_selects = selects & ARRAY_SELECTS,
+                        .uniform_selects = selects & UNIFORM_SELECTS,
+                        .array_local = selects & ARRAY_LOCAL,
+                        .outer_retry = selects & OUTER_GUARD,
+                        .bounded_loops = selects & BOUNDED_LOOPS,
+                        .fetch_invalid = selects & FETCH_INVALID,
+                        .budget = budget};
     nir_shader *s;
     nir_function_impl *impl;
-    if (!source || !out || source->info.stage != MESA_SHADER_FRAGMENT)
-        return SGX535_FS_ERR_ARGUMENT;
     memset(out, 0, sizeof(*out));
+    out->unrolled = a.bounded_loops;
     s = lowered(source, &a);
     if (!s)
         return SGX535_FS_ERR_LIMIT;
@@ -800,18 +1917,342 @@ enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, enum sgx535_f
         return SGX535_FS_ERR_UNSUPPORTED;
     }
     impl = nir_shader_get_entrypoint(s);
+    {
+        bool divergent_loop = false, any_loop = false;
+        a.varying_flow =
+            scan_flow(&impl->body, false, &divergent_loop, &any_loop) && divergent_loop;
+        if (a.outer_retry && !a.varying_flow && (a.outer_guard = find_outer_guard(&impl->body))) {
+            /* Coalesces the phi webs, so that they fit the VARs. */
+            NIR_PASS(_, s, nir_convert_from_ssa, true, true);
+            nir_foreach_function_impl(f, s) nir_index_ssa_defs(f);
+            nir_divergence_analysis(s);
+            a.varying_flow = true;
+        }
+    }
+    a.quad_reads = quad_program(impl);
+    if (budget != UINT32_MAX) {
+        if (!plan_spill(&a, impl)) {
+            refuse(&a, "memory");
+            ralloc_free(s);
+            return SGX535_FS_ERR_LIMIT;
+        }
+        /* a count is never the program, so it may fetch a condition's dwords */
+        if (budget != COUNTING && !a.fetch_invalid && spill_in_condition(&a, impl))
+            refuse(&a, "constant buffer word in a branch condition");
+    }
+    if (!a.failed && !a.fetch_invalid && has_indexed_uniform(s) &&
+        sgx535_nir_condition_reads(impl, indexed_seed, &a))
+        refuse(&a, "indexed uniform in a branch condition");
     a.defs = impl->ssa_alloc;
     a.def = calloc((size_t)a.defs * 4u + 4u, sizeof(*a.def));
     if (!a.def) {
         ralloc_free(s);
         return SGX535_FS_ERR_LIMIT;
     }
-    if (varyings(&a, impl))
-        cf_list(&a, &impl->body);
+    if (!a.failed && varyings(&a, impl) && cf_list(&a, &impl->body) && !a.failed) {
+        split_pairs(out, a.centroid);
+        sgx535_nir_loop_trips(impl, limit_dword, &a, &out->trips);
+        out->key.witness = !out->trips.known;
+    }
     free(a.def);
     ralloc_free(s);
+    if (!a.fetches)
+        out->memory_words = 0;
     if (a.failed)
         return !strcmp(out->reason, "instructions") ? SGX535_FS_ERR_LIMIT
                                                     : SGX535_FS_ERR_UNSUPPORTED;
     return SGX535_FS_OK;
+}
+
+/* Compiles IR with the program's own key: the status, a refusal's reason, and the SA words the body
+ * took. */
+static enum sgx535_fs_status trial(const struct sgx535_fs_nir *ir, const char **reason,
+                                   uint32_t *constants)
+{
+    struct sgx535_fs_program *program = malloc(sizeof(*program));
+    enum sgx535_fs_status status;
+    if (!program) {
+        *reason = "memory";
+        return SGX535_FS_ERR_LIMIT;
+    }
+    status = sgx535_fs_compile(ir->ir, ir->count, &ir->key, program);
+    *reason = program->reason;
+    *constants = program->constant_count;
+    free(program);
+    return status;
+}
+
+static bool per_pixel_flow(const struct sgx535_fs_nir *ir)
+{
+    for (uint32_t i = 0; i < ir->count; i++)
+        if ((ir->ir[i].op == SGX535_FS_LOOP || ir->ir[i].op == SGX535_FS_IF) && ir->ir[i].imm)
+            return true;
+    return false;
+}
+
+static bool compiles(const struct sgx535_fs_nir *ir)
+{
+    const char *reason;
+    uint32_t constants;
+    return trial(ir, &reason, &constants) == SGX535_FS_OK;
+}
+
+/* Whether sgx535_fs_varying_flow refuses IR; false without memory. */
+static bool flow_refused(const struct sgx535_fs_nir *ir)
+{
+    struct sgx535_fs_program *program = malloc(sizeof(*program));
+    bool refused;
+    if (!program)
+        return false;
+    refused = sgx535_fs_varying_flow(ir->ir, ir->count, program) != SGX535_FS_OK;
+    free(program);
+    return refused;
+}
+
+/* The program with its per-pixel loops unrolled to their static bound, taken only when no per-pixel
+ * flow is left and it compiles. No loop cap stops it, so its draws charge the whole program per
+ * pixel (docs/internals/compiler/fragment.md#unrolling-a-refused-per-pixel-loop). */
+static enum sgx535_fs_status bounded_choice(const nir_shader *source,
+                                            enum sgx535_fs_uniforms uniforms, unsigned *selects,
+                                            struct sgx535_fs_nir *out, enum sgx535_fs_status status)
+{
+    struct sgx535_fs_nir *flat = malloc(sizeof(*flat));
+    const unsigned bounded = (*selects & ~(unsigned)OUTER_GUARD) | BOUNDED_LOOPS;
+    if (!flat)
+        return status;
+    if (adapt(source, uniforms, flat, bounded, UINT32_MAX) == SGX535_FS_OK &&
+        !per_pixel_flow(flat) && compiles(flat)) {
+        *out = *flat;
+        *selects = bounded;
+        status = SGX535_FS_OK;
+    }
+    free(flat);
+    return status;
+}
+
+/* Whether the if-else trees ran out of phis, instructions or temporaries. A body that compiles only
+ * by spilling to the local area (a LOCAL word without a local access in the IR) counts too: a
+ * draw's key that makes it a quad program would refuse it. */
+static bool arrays_exhausted(struct sgx535_fs_nir *out, enum sgx535_fs_status status)
+{
+    struct sgx535_fs_program *program;
+    bool exhausted = false, local = false;
+    if (status != SGX535_FS_OK)
+        return !strcmp(out->reason, "phis") || !strcmp(out->reason, "instructions");
+    program = malloc(sizeof(*program));
+    if (!program)
+        return false;
+    status = sgx535_fs_compile(out->ir, out->count, &out->key, program);
+    if (status == SGX535_FS_ERR_LIMIT)
+        exhausted = program->reason && !strcmp(program->reason, "temporaries");
+    for (uint32_t i = 0; status == SGX535_FS_OK && i < out->count; i++)
+        local |= out->ir[i].op == SGX535_FS_LOCAL_LOAD || out->ir[i].op == SGX535_FS_LOCAL_STORE;
+    for (uint32_t k = 0; status == SGX535_FS_OK && !local && k < program->constant_count; k++)
+        exhausted |= program->constant[k].kind == SGX535_FS_CONSTANT_LOCAL;
+    free(program);
+    return exhausted;
+}
+
+/* Whether the uniform dwords alone take half of SA. With fewer, the literals and texture words are
+ * what overflows, and reading uniforms from the draw's copy would not help. */
+static bool uniforms_fill(const struct sgx535_fs_nir *ir)
+{
+    BITSET_DECLARE(seen, SGX535_FS_UNIFORM_DWORDS) = {0};
+    unsigned n = 0;
+    for (uint32_t i = 0; i < ir->count; i++)
+        if (ir->ir[i].op == SGX535_FS_UNIFORM && !BITSET_TEST(seen, ir->ir[i].index)) {
+            BITSET_SET(seen, ir->ir[i].index);
+            n++;
+        }
+    return n >= SGX535_FS_MAX_CONSTANTS / 2u;
+}
+
+/* A program whose constants do not fit SA, adapted again with float uniform dwords read from the
+ * draw's copy: first all of them, to count the other SA words, then all but those that fit beside
+ * these and the epilogue's (docs/internals/compiler/fragment.md#bodies-with-too-many-uniforms).
+ * When the backend refuses the count itself, no dword is kept, since a draw's own key may still
+ * compile that. */
+static enum sgx535_fs_status spill(const nir_shader *source, enum sgx535_fs_uniforms uniforms,
+                                   unsigned selects, struct sgx535_fs_nir *out)
+{
+    enum { EPILOGUE_WORDS = SGX535_FS_FEEDBACK1 + 1 };
+    const char *reason;
+    uint32_t others;
+    enum sgx535_fs_status status = trial(out, &reason, &others);
+    if (status != SGX535_FS_ERR_LIMIT || !reason || strcmp(reason, "constants"))
+        return SGX535_FS_OK;
+    status = adapt(source, uniforms, out, selects, COUNTING);
+    if (status != SGX535_FS_OK)
+        return status;
+    if (trial(out, &reason, &others) != SGX535_FS_OK)
+        return adapt(source, uniforms, out, selects, 0);
+    return adapt(source, uniforms, out, selects,
+                 others + EPILOGUE_WORDS < SGX535_FS_MAX_CONSTANTS
+                     ? SGX535_FS_MAX_CONSTANTS - EPILOGUE_WORDS - others
+                     : 0);
+}
+
+/* The refusals FETCH_INVALID answers. */
+static bool fetch_invalid_reason(const char *reason)
+{
+    return reason && (!strcmp(reason, "indexed uniform in a quad program") ||
+                      !strcmp(reason, "indexed uniform in a branch condition") ||
+                      !strcmp(reason, "constant buffer word in a branch condition"));
+}
+
+static bool has_indirect_array(const nir_shader *source)
+{
+    nir_foreach_function_impl(impl, source) nir_foreach_block(block, impl)
+        nir_foreach_instr(instr, block)
+    {
+        if (instr->type == nir_instr_type_deref &&
+            nir_deref_mode_is(nir_instr_as_deref(instr), nir_var_function_temp) &&
+            nir_instr_as_deref(instr)->deref_type == nir_deref_type_array &&
+            !nir_src_is_const(nir_instr_as_deref(instr)->arr.index))
+            return true;
+    }
+    return false;
+}
+
+/* Only then can the scratch form's cost in the loop cap beat the trees'. */
+static bool array_written_in_loop(const nir_shader *source)
+{
+    nir_foreach_function_impl(impl, source) nir_foreach_block(block, impl)
+    {
+        if (!enclosing_loop(&block->cf_node))
+            continue;
+        nir_foreach_instr(instr, block)
+        {
+            const nir_variable *var;
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_store_deref)
+                continue;
+            var = nir_deref_instr_get_variable(
+                nir_src_as_deref(nir_instr_as_intrinsic(instr)->src[0]));
+            if (var && var->data.mode == nir_var_function_temp && glsl_type_is_array(var->type))
+                return true;
+        }
+    }
+    return false;
+}
+
+/* Whether IR compiles with the program's own key; *LOOP is the loop cap's instruction count. */
+static bool compiled_cost(const struct sgx535_fs_nir *ir, uint32_t *loop)
+{
+    struct sgx535_fs_program *program = malloc(sizeof(*program));
+    bool ok;
+    if (!program)
+        return false;
+    ok = sgx535_fs_compile(ir->ir, ir->count, &ir->key, program) == SGX535_FS_OK;
+    *loop = 0;
+    for (uint32_t k = 1; ok && k < program->constant_count; k++)
+        if (program->constant[k].kind == SGX535_FS_CONSTANT_LOOP_CAP)
+            *loop = program->constant[k].value;
+    free(program);
+    return ok;
+}
+
+/* Whether some draw may run IR as a quad program. An implicit-LOD or biased read keeps .skipinv
+ * only where the sampler's form leaves it direct, which the adapter does not know. A quad program
+ * takes no local access (docs/internals/compiler/fragment.md#local-memory). */
+static bool quad_texture(const struct sgx535_fs_nir *ir)
+{
+    for (const struct sgx535_fs_instruction *in = ir->ir; in < ir->ir + ir->count; in++)
+        if (in->op == SGX535_FS_DDX || in->op == SGX535_FS_DDY ||
+            (in->op == SGX535_FS_TEX && in->comp != SGX535_FS_TEX_LOD))
+            return true;
+    return false;
+}
+
+/* The same source with its F32 arrays in scratch replaces the trees' form when only it compiles or
+ * its loops hold fewer instructions, which the loop cap divides the budget by
+ * (docs/internals/compiler/fragment.md#arrays-in-scratch-memory). */
+static enum sgx535_fs_status scratch_choice(const nir_shader *source,
+                                            enum sgx535_fs_uniforms uniforms, unsigned selects,
+                                            struct sgx535_fs_nir *out, enum sgx535_fs_status status)
+{
+    struct sgx535_fs_nir *scratch = malloc(sizeof(*scratch));
+    uint32_t trees_loop = 0, scratch_loop = 0;
+    enum sgx535_fs_status other;
+    if (!scratch)
+        return status;
+    selects = (selects & ~(unsigned)ARRAY_SELECTS) | ARRAY_LOCAL;
+    other = adapt(source, uniforms, scratch, selects, UINT32_MAX);
+    if (other == SGX535_FS_OK && uniforms_fill(scratch))
+        other = spill(source, uniforms, selects, scratch);
+    if (other == SGX535_FS_OK && !quad_texture(scratch) && compiled_cost(scratch, &scratch_loop) &&
+        (status != SGX535_FS_OK || !compiled_cost(out, &trees_loop) || scratch_loop < trees_loop)) {
+        *out = *scratch;
+        status = SGX535_FS_OK;
+    }
+    free(scratch);
+    return status;
+}
+
+enum retry_accept { RETRY_COMPILES, RETRY_ARRAYS_FIT, RETRY_GUARD_TRIES };
+/* Adapts again under SELECTS; OUT and STATUS change only when ACCEPT holds: it adapts, its arrays
+ * also fit, or the backend also compiles the guard. */
+static bool retry(const nir_shader *source, enum sgx535_fs_uniforms uniforms, unsigned selects,
+                  enum retry_accept accept, struct sgx535_fs_nir *out,
+                  enum sgx535_fs_status *status)
+{
+    struct sgx535_fs_nir *again = malloc(sizeof(*again));
+    const char *reason;
+    uint32_t constants;
+    if (!again)
+        return false;
+    const enum sgx535_fs_status got = adapt(source, uniforms, again, selects, UINT32_MAX);
+    const bool take =
+        got == SGX535_FS_OK &&
+        (accept == RETRY_COMPILES ||
+         (accept == RETRY_ARRAYS_FIT ? !arrays_exhausted(again, got)
+                                     : trial(again, &reason, &constants) == SGX535_FS_OK));
+    if (take) {
+        *out = *again;
+        *status = got;
+    }
+    free(again);
+    return take;
+}
+
+enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, enum sgx535_fs_uniforms uniforms,
+                                         struct sgx535_fs_nir *out)
+{
+    enum sgx535_fs_status status;
+    unsigned selects = 0;
+    if (!source || !out || source->info.stage != MESA_SHADER_FRAGMENT)
+        return SGX535_FS_ERR_ARGUMENT;
+    status = adapt(source, uniforms, out, selects, UINT32_MAX);
+    /* An indexed uniform the fetch cannot serve becomes selects over its array. */
+    if (status == SGX535_FS_ERR_UNSUPPORTED && !strncmp(out->reason, "indexed uniform", 15) &&
+        retry(source, uniforms, UNIFORM_SELECTS, RETRY_COMPILES, out, &status))
+        selects = UNIFORM_SELECTS;
+    /* Selects that do not fit either: the fetch runs in the invalid pixels too. */
+    if (status == SGX535_FS_ERR_UNSUPPORTED && fetch_invalid_reason(out->reason) &&
+        retry(source, uniforms, FETCH_INVALID, RETRY_COMPILES, out, &status))
+        selects = FETCH_INVALID;
+    if (has_indirect_array(source) && arrays_exhausted(out, status) &&
+        retry(source, uniforms, selects | ARRAY_SELECTS, RETRY_ARRAYS_FIT, out, &status))
+        selects |= ARRAY_SELECTS;
+    /* A program the ordinary lowering takes, with flattened reads, keeps that form. */
+    if (status == SGX535_FS_ERR_UNSUPPORTED &&
+        !strcmp(out->reason, "per-pixel branch (not yet qualified on the device)") &&
+        retry(source, uniforms, selects | OUTER_GUARD, RETRY_GUARD_TRIES, out, &status))
+        selects |= OUTER_GUARD;
+    if (status == SGX535_FS_OK ? per_pixel_flow(out) && flow_refused(out)
+                               : strstr(out->reason, "per-pixel") != NULL)
+        status = bounded_choice(source, uniforms, &selects, out, status);
+    if (status == SGX535_FS_OK && uniforms_fill(out)) {
+        status = spill(source, uniforms, selects, out);
+        /* a branch condition's dwords past the registers: fetched in the invalid pixels too */
+        if (status == SGX535_FS_ERR_UNSUPPORTED && fetch_invalid_reason(out->reason)) {
+            selects |= FETCH_INVALID;
+            status = adapt(source, uniforms, out, selects, UINT32_MAX);
+            if (status == SGX535_FS_OK)
+                status = spill(source, uniforms, selects, out);
+        }
+    }
+    if (has_indirect_array(source) && array_written_in_loop(source))
+        status = scratch_choice(source, uniforms, selects, out, status);
+    return status;
 }

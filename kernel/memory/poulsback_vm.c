@@ -4,6 +4,7 @@
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
 #include "poulsback_errsite.h"
+#include "sgx535_debug.h"
 
 #include <asm/cacheflush.h>
 #include <linux/atomic.h>
@@ -12,16 +13,19 @@
 #include <linux/kref.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 
 #define VM_TABLES 1024U
 
-/* Directory and page tables are lowmem pages written through their linear
- * mapping and flushed with clflush. The engine installs a job's directory and
- * invalidates the BIF cache (INVALDC) before every job, and a running job holds
- * its BOs, so changes here need no invalidation of their own. */
+/* The directory and page tables are lowmem pages written through their linear mapping and flushed
+ * with clflush, since the BIF reads them without snooping. */
 struct poulsback_vm {
 	struct kref ref;
 	struct mutex lock;
+	/* Inner to lock and the engine IRQ lock; no allocation, flush or free under it.
+	 * poulsback_vm_peek reads a table's PTE under it, so a table is unlinked under it before it
+	 * is freed. */
+	raw_spinlock_t table_lock;
 	struct page *directory, *scratch;
 	struct drm_mm_node scratch_node;
 	struct page *tables[VM_TABLES];
@@ -29,22 +33,30 @@ struct poulsback_vm {
 	struct drm_mm mm;
 	/* Created before the freeze: a BIF slot may still name its directory. */
 	bool reachable;
+	/* Held alone (poulsback_vm_hold). */
+	bool held_alone;
+	/* Unique per boot, never reused (a freed space's address may be). */
+	u64 serial;
 };
 
-/* Set once, when the engine stops on an unknown outcome (HOLD), before any of
- * its lost fences signal. From then on an address space created before keeps
- * every PTE, table and page it maps, and its directory: the GPU may still walk
- * it. One SGX per system. */
+/* The loss (poulsback_vm_freeze): set once, never cleared. One SGX per system. */
 static bool vm_frozen;
-/* What the freeze kept: mappings and their pages, and whole address spaces. */
+/* Orders the HOLD decision against every PDE and PTE store of a space it may hold: no store follows
+ * it. Innermost: under table_lock, the engine IRQ lock and the video IRQ lock. */
+static DEFINE_RAW_SPINLOCK(vm_hold_lock);
+/* What a HOLD kept: mappings and their pages, and whole address spaces. */
 static atomic_t vm_kept_maps, vm_kept_pages, vm_kept_spaces;
+static atomic64_t vm_serials = ATOMIC64_INIT(0);
 
 void poulsback_vm_freeze(void)
 {
+	unsigned long flags;
+	raw_spin_lock_irqsave(&vm_hold_lock, flags);
 	smp_store_release(&vm_frozen, true);
+	raw_spin_unlock_irqrestore(&vm_hold_lock, flags);
 }
 
-static bool vm_is_frozen(void)
+bool poulsback_vm_frozen(void)
 {
 	return smp_load_acquire(&vm_frozen);
 }
@@ -56,9 +68,17 @@ void poulsback_vm_kept(u32 *maps, u64 *bytes, u32 *spaces)
 	*spaces = (u32)atomic_read(&vm_kept_spaces);
 }
 
+void poulsback_vm_hold(struct poulsback_vm *vm)
+{
+	unsigned long flags;
+	raw_spin_lock_irqsave(&vm_hold_lock, flags);
+	smp_store_release(&vm->held_alone, true);
+	raw_spin_unlock_irqrestore(&vm_hold_lock, flags);
+}
+
 bool poulsback_vm_held(const struct poulsback_vm *vm)
 {
-	return vm->reachable && vm_is_frozen();
+	return (vm->reachable && poulsback_vm_frozen()) || smp_load_acquire(&vm->held_alone);
 }
 
 static u32 *table_words(struct page *page)
@@ -66,12 +86,42 @@ static u32 *table_words(struct page *page)
 	return page_address(page);
 }
 
+/* Under table_lock. Takes vm_hold_lock in either case; the caller stores only on false, and then
+ * calls vm_hold_unlock. */
+static bool vm_hold_lock_held(struct poulsback_vm *vm, unsigned long *flags)
+{
+	raw_spin_lock_irqsave(&vm_hold_lock, *flags);
+	return poulsback_vm_held(vm);
+}
+
+static void vm_hold_unlock(unsigned long flags)
+{
+	raw_spin_unlock_irqrestore(&vm_hold_lock, flags);
+}
+
+/* Stores WORDS (NULL: zeros) in one lock section, so that poulsback_vm_peek sees them together, and
+ * flushes their lines. False when the space is held: nothing stored. */
+static bool vm_store_run(struct poulsback_vm *vm, u32 *first, u32 count, const u32 *words)
+{
+	unsigned long flags, hold;
+	bool held;
+	u32 i;
+	raw_spin_lock_irqsave(&vm->table_lock, flags);
+	held = vm_hold_lock_held(vm, &hold);
+	for (i = 0; !held && i < count; i++)
+		first[i] = words ? words[i] : 0;
+	vm_hold_unlock(hold);
+	raw_spin_unlock_irqrestore(&vm->table_lock, flags);
+	if (!held)
+		clflush_cache_range(first, count * sizeof(*first));
+	return !held;
+}
+
 static int vm_fill(struct poulsback_vm *vm, struct page **pages, u32 count, bool snooped,
 		   struct drm_mm_node *node);
-static void vm_clear(struct poulsback_vm *vm, u64 va, u32 count);
+static int vm_clear(struct poulsback_vm *vm, u64 va, u32 count);
 
-/* The file's 2D scratch page at POULSBACK_VM_2D_SCRATCH_VA: only the 2D core
- * writes it, and nothing reads it. */
+/* The file's 2D scratch page: only the 2D core writes it, and nothing reads it. */
 static int vm_scratch(struct poulsback_vm *vm)
 {
 	int ret;
@@ -94,16 +144,19 @@ struct poulsback_vm *poulsback_vm_create(void)
 	struct poulsback_vm *vm = kzalloc(sizeof(*vm), GFP_KERNEL);
 	if (!vm)
 		return NULL;
-	vm->directory = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	/* below 4 GiB: the BIF directory base registers take 32 bits */
+	vm->directory = alloc_page(GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO);
 	if (!vm->directory) {
 		kfree(vm);
 		return NULL;
 	}
 	clflush_cache_range(table_words(vm->directory), PAGE_SIZE);
 	/* After the freeze no job runs, so no BIF slot will ever name it. */
-	vm->reachable = !vm_is_frozen();
+	vm->reachable = !poulsback_vm_frozen();
+	vm->serial = (u64)atomic64_inc_return(&vm_serials);
 	kref_init(&vm->ref);
 	mutex_init(&vm->lock);
+	raw_spin_lock_init(&vm->table_lock);
 	drm_mm_init(&vm->mm, POULSBACK_VM_START, POULSBACK_VM_END - POULSBACK_VM_START);
 	if (vm_scratch(vm)) {
 		poulsback_vm_put(vm);
@@ -112,9 +165,8 @@ struct poulsback_vm *poulsback_vm_create(void)
 	return vm;
 }
 
-/* A held address space keeps everything: directory, tables, scratch page and
- * every mapping left in it. So does one that still maps a BO whose close found
- * it busy (bo_close): its tables stay under that mapping (HOLD). */
+/* A held space keeps its directory, tables, scratch page and mappings. A space that still has a
+ * mapping keeps its directory and tables under it. */
 static void vm_release(struct kref *ref)
 {
 	struct poulsback_vm *vm = container_of(ref, struct poulsback_vm, ref);
@@ -124,7 +176,7 @@ static void vm_release(struct kref *ref)
 		return;
 	}
 	if (drm_mm_node_allocated(&vm->scratch_node)) {
-		vm_clear(vm, vm->scratch_node.start, 1);
+		(void)vm_clear(vm, vm->scratch_node.start, 1); /* no job holds it */
 		drm_mm_remove_node(&vm->scratch_node);
 	}
 	if (vm->scratch)
@@ -139,6 +191,8 @@ static void vm_release(struct kref *ref)
 	drm_mm_takedown(&vm->mm);
 	__free_page(vm->directory);
 	mutex_destroy(&vm->lock);
+	if (sgx535_debug_on(SGX535_DEBUG_MMU))
+		pr_debug("poulsback: %s vm=%px\n", __func__, vm);
 	kfree(vm);
 }
 
@@ -154,21 +208,22 @@ void poulsback_vm_put(struct poulsback_vm *vm)
 		kref_put(&vm->ref, vm_release);
 }
 
-void poulsback_vm_destroy(struct poulsback_vm *vm)
-{
-	poulsback_vm_put(vm);
-}
-
+/* A held space gets no link: a later 3D job fails when its scene is mapped. */
 void poulsback_vm_link(struct poulsback_vm *vm, const u32 *index, const u32 *pde, u32 count)
 {
 	u32 *dir = table_words(vm->directory), i;
 	mutex_lock(&vm->lock);
 	for (i = 0; i < count; i++) {
 		WARN_ON(vm->tables[index[i]]);
-		dir[index[i]] = pde[i];
-		clflush_cache_range(&dir[index[i]], sizeof(*dir));
+		if (!vm_store_run(vm, &dir[index[i]], 1, &pde[i]))
+			break;
 	}
 	mutex_unlock(&vm->lock);
+}
+
+u64 poulsback_vm_serial(const struct poulsback_vm *vm)
+{
+	return vm->serial;
 }
 
 u32 poulsback_vm_directory(const struct poulsback_vm *vm)
@@ -176,98 +231,212 @@ u32 poulsback_vm_directory(const struct poulsback_vm *vm)
 	return (u32)page_to_phys(vm->directory);
 }
 
-void poulsback_vm_peek(const struct poulsback_vm *vm, u64 va, u32 *pde, u32 *pte)
+void poulsback_vm_peek(struct poulsback_vm *vm, u64 va, u32 *pde, u32 *pte)
 {
 	u32 index = poulsback_vm_pde_index(va);
-	struct page *table = READ_ONCE(vm->tables[index]);
-	*pde = READ_ONCE(table_words(vm->directory)[index]);
-	*pte = table ? READ_ONCE(table_words(table)[poulsback_vm_pte_index(va)]) : 0;
+	struct page *table;
+	unsigned long flags;
+	raw_spin_lock_irqsave(&vm->table_lock, flags);
+	table = vm->tables[index];
+	*pde = table_words(vm->directory)[index];
+	*pte = table ? table_words(table)[poulsback_vm_pte_index(va)] : 0;
+	raw_spin_unlock_irqrestore(&vm->table_lock, flags);
 }
 
-/* The page table for va's 4 MiB, allocated and linked on first use. */
-static u32 *vm_table(struct poulsback_vm *vm, u64 va)
+/* The page table for va's 4 MiB, made on first use; NULL with *ERROR set (-EIO: the space is
+ * held). */
+static u32 *vm_table(struct poulsback_vm *vm, u64 va, int *error)
 {
 	u32 index = poulsback_vm_pde_index(va), *dir = table_words(vm->directory), pde;
 	struct page *table = vm->tables[index];
+	unsigned long flags, hold;
+	bool held;
 	if (table)
 		return table_words(table);
 	/* A linked device PDE is never replaced. */
 	if (WARN_ON_ONCE(dir[index]))
-		return NULL;
-	table = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		goto nomem;
+	table = alloc_page(GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO); /* a PDE holds 32 bits */
 	if (!table)
-		return NULL;
+		goto nomem;
 	if (poulsback_vm_pde(page_to_phys(table), &pde)) {
 		__free_page(table);
-		return NULL;
+		goto nomem;
 	}
 	clflush_cache_range(table_words(table), PAGE_SIZE);
-	vm->tables[index] = table;
-	dir[index] = pde;
+	raw_spin_lock_irqsave(&vm->table_lock, flags);
+	held = vm_hold_lock_held(vm, &hold);
+	if (!held) {
+		vm->tables[index] = table;
+		dir[index] = pde;
+	}
+	vm_hold_unlock(hold);
+	raw_spin_unlock_irqrestore(&vm->table_lock, flags);
+	if (held) {
+		__free_page(table); /* never published */
+		*error = POULSBACK_ERRSITE(-EIO);
+		return NULL;
+	}
 	clflush_cache_range(&dir[index], sizeof(dir[index]));
 	return table_words(table);
+nomem:
+	*error = POULSBACK_ERRSITE(-ENOMEM);
+	return NULL;
 }
 
-/* Frees the table at a directory index once it maps nothing, unless the
- * address space is held: the GPU may still walk a table it was linked to. */
-static void vm_drop_table(struct poulsback_vm *vm, u32 index)
+/* The invalidation after PTEs were cleared or a table unlinked, before what they named may be
+ * freed. Non-zero: keep what the change covered. A loss during the clear skips the pulse, but its
+ * freeze precedes the engine's IRQ lock release, so the check after the pulse sees it. */
+static int vm_invalidate(struct poulsback_vm *vm)
+{
+	int ret = poulsback_engine_vm_unmapped(vm);
+	if (!ret)
+		ret = poulsback_video_vm_unmapped(vm);
+	if (!ret && poulsback_vm_held(vm))
+		ret = POULSBACK_ERRSITE(-EIO);
+	return ret;
+}
+
+/* Unlinks a table that maps nothing; its page may be freed only after an invalidation. NULL in a
+ * held space, where the GPU may still walk the table. */
+static struct page *vm_unlink_table(struct poulsback_vm *vm, u32 index)
 {
 	u32 *dir = table_words(vm->directory);
-	if (!vm->tables[index] || vm->used[index] || poulsback_vm_held(vm))
-		return;
-	dir[index] = 0;
-	clflush_cache_range(&dir[index], sizeof(dir[index]));
-	__free_page(vm->tables[index]);
-	vm->tables[index] = NULL;
+	struct page *table = NULL;
+	unsigned long flags, hold;
+	if (!vm->tables[index] || vm->used[index])
+		return NULL;
+	raw_spin_lock_irqsave(&vm->table_lock, flags);
+	if (!vm_hold_lock_held(vm, &hold)) {
+		table = vm->tables[index];
+		vm->tables[index] = NULL;
+		dir[index] = 0;
+	}
+	vm_hold_unlock(hold);
+	raw_spin_unlock_irqrestore(&vm->table_lock, flags);
+	if (table)
+		clflush_cache_range(&dir[index], sizeof(dir[index]));
+	return table;
 }
 
-/* Clears `count` PTEs from va and drops tables left empty. */
-static void vm_clear(struct poulsback_vm *vm, u64 va, u32 count)
+/* A failed invalidation (HOLD) keeps the unlinked tables allocated. */
+static int vm_free_tables(struct poulsback_vm *vm, struct page **tables, u32 count)
 {
-	for (; count; count--, va += PAGE_SIZE) {
-		u32 index = poulsback_vm_pde_index(va), *table;
+	int ret = vm_invalidate(vm);
+	while (!ret && count)
+		__free_page(tables[--count]);
+	return ret;
+}
+
+static int vm_drop_table(struct poulsback_vm *vm, u32 index, bool *dropped)
+{
+	struct page *table = vm_unlink_table(vm, index);
+	if (!table)
+		return 0;
+	*dropped = true;
+	return vm_free_tables(vm, &table, 1);
+}
+
+/* A run is at most a cache line of PTEs; one invalidation covers at most VM_GONE_BATCH tables. */
+#define VM_RUN_WORDS 16U
+#define VM_GONE_BATCH 16U
+
+/* Clears `count` PTEs from va and frees the tables left empty. Non-zero when the space is held or
+ * an invalidation failed (HOLD): the caller keeps the node and its pages. */
+static int vm_clear(struct poulsback_vm *vm, u64 va, u32 count)
+{
+	u32 first = poulsback_vm_pde_index(va), last, index, run, dropped = 0;
+	struct page *gone[VM_GONE_BATCH];
+	bool batched = false;
+	int ret;
+	if (!count)
+		return 0;
+	last = poulsback_vm_pde_index(va + ((u64)(count - 1) << PAGE_SHIFT));
+	for (; count; count -= run, va += (u64)run << PAGE_SHIFT) {
+		index = poulsback_vm_pde_index(va);
+		run = 1024U - poulsback_vm_pte_index(va);
+		run = run < count ? run : count;
 		if (WARN_ON(!vm->tables[index]))
 			continue;
-		table = table_words(vm->tables[index]);
-		table[poulsback_vm_pte_index(va)] = 0;
-		clflush_cache_range(&table[poulsback_vm_pte_index(va)], sizeof(*table));
-		vm->used[index]--;
-		vm_drop_table(vm, index);
+		/* Held: what it maps stays (HOLD). */
+		if (!vm_store_run(vm, &table_words(vm->tables[index])[poulsback_vm_pte_index(va)],
+				  run, NULL))
+			return POULSBACK_ERRSITE(-EIO);
+		vm->used[index] = (u16)(vm->used[index] - run);
 	}
+	for (index = first; index <= last; index++) {
+		gone[dropped] = vm_unlink_table(vm, index);
+		if (!gone[dropped] || ++dropped < VM_GONE_BATCH)
+			continue;
+		ret = vm_free_tables(vm, gone, dropped);
+		if (ret)
+			return ret;
+		dropped = 0;
+		batched = true;
+	}
+	return dropped || !batched ? vm_free_tables(vm, gone, dropped) : 0;
 }
 
-/* Writes the PTEs of a node just allocated; on failure clears what it wrote
- * and removes the node. Called with the VM lock held. */
+/* Writes the PTEs of a node just allocated, with the VM lock held. On failure the node is removed,
+ * unless its clear failed: then it stays allocated (HOLD). */
 static int vm_fill(struct poulsback_vm *vm, struct page **pages, u32 count, bool snooped,
 		   struct drm_mm_node *node)
 {
+	bool dropped = false;
 	u64 va;
 	u32 i;
 	int ret = 0;
+	u32 words[VM_RUN_WORDS], run = 0, *at = NULL;
 	for (i = 0, va = node->start; i < count; i++, va += PAGE_SIZE) {
-		u32 *table = vm_table(vm, va), word;
-		if (!table) {
-			ret = POULSBACK_ERRSITE(-ENOMEM);
-			break;
+		u32 *table, *pte;
+		if (run && (!poulsback_vm_pte_index(va) || run == VM_RUN_WORDS)) {
+			if (!vm_store_run(vm, at, run, words)) {
+				ret = POULSBACK_ERRSITE(-EIO);
+				break;
+			}
+			run = 0;
 		}
-		if (table[poulsback_vm_pte_index(va)]) {
+		table = vm_table(vm, va, &ret);
+		if (!table)
+			break;
+		pte = &table[poulsback_vm_pte_index(va)];
+		/* A fresh node covers clear PTEs: a held one keeps its node. */
+		if (POULSBACK_SELFCHECK && WARN_ON_ONCE(*pte)) {
 			ret = POULSBACK_ERRSITE(-EBUSY);
 			break;
 		}
-		if (poulsback_vm_pte(page_to_phys(pages[i]), snooped, &word)) {
+		if (poulsback_vm_pte(page_to_phys(pages[i]), snooped, &words[run])) {
 			ret = POULSBACK_ERRSITE(-EFAULT);
 			break;
 		}
-		table[poulsback_vm_pte_index(va)] = word;
-		clflush_cache_range(&table[poulsback_vm_pte_index(va)], sizeof(*table));
+		if (!run)
+			at = pte;
+		run++;
 		vm->used[poulsback_vm_pde_index(va)]++;
 	}
+	if (!ret && run && !vm_store_run(vm, at, run, words))
+		ret = POULSBACK_ERRSITE(-EIO);
 	if (!ret)
 		return 0;
-	vm_clear(vm, node->start, i);
-	/* A table allocated for the failed page holds no entry. */
-	vm_drop_table(vm, poulsback_vm_pde_index(va));
+	/* The map's own error is the one returned. The failed page's table may be new and empty. */
+	if (vm_clear(vm, node->start, i))
+		return ret;
+	(void)vm_drop_table(vm, poulsback_vm_pde_index(va), &dropped);
 	drm_mm_remove_node(node);
+	return ret;
+}
+
+static int vm_map_range(struct poulsback_vm *vm, u64 alignment, u64 start, u64 end,
+			enum drm_mm_insert_mode mode, struct page **pages, u32 count, bool snooped,
+			struct drm_mm_node *node)
+{
+	int ret;
+	mutex_lock(&vm->lock);
+	ret = drm_mm_insert_node_in_range(&vm->mm, node, (u64)count << PAGE_SHIFT, alignment, 0,
+					  start, end, mode);
+	if (!ret)
+		ret = vm_fill(vm, pages, count, snooped, node);
+	mutex_unlock(&vm->lock);
 	return ret;
 }
 
@@ -275,40 +444,20 @@ int poulsback_vm_map(struct poulsback_vm *vm, u32 vm_class, u64 alignment, struc
 		     u32 count, bool snooped, struct drm_mm_node *node)
 {
 	u64 start, end;
-	int ret;
 	if (poulsback_vm_class_range(vm_class, &start, &end) || !count)
 		return POULSBACK_ERRSITE(-EINVAL);
-	mutex_lock(&vm->lock);
-	ret = drm_mm_insert_node_in_range(&vm->mm, node, (u64)count << PAGE_SHIFT, alignment, 0,
-					  start, end, DRM_MM_INSERT_BEST);
-	if (!ret && !poulsback_vm_span_ok(vm_class, node->start, node->size)) {
-		drm_mm_remove_node(node);
-		ret = POULSBACK_ERRSITE(-EFAULT);
-	}
-	if (!ret)
-		ret = vm_fill(vm, pages, count, snooped, node);
-	mutex_unlock(&vm->lock);
-	return ret;
+	return vm_map_range(vm, alignment, start, end, DRM_MM_INSERT_BEST, pages, count, snooped,
+			    node);
 }
 
-int poulsback_vm_map_fixed(struct poulsback_vm *vm, u64 va, struct page **pages, u32 count,
-			   bool snooped, struct drm_mm_node *node)
+int poulsback_vm_map_scene(struct poulsback_vm *vm, struct page **pages, u32 count,
+			   struct drm_mm_node *node)
 {
-	u64 end = va + ((u64)count << PAGE_SHIFT);
-	int ret;
-	/* Only the scene slots: never a class, never a device PDE. */
-	if (!count || (va & ~PAGE_MASK) || va < POULSBACK_VM_SCENE_VA ||
-	    end > POULSBACK_VM_SCENE_END)
+	/* the slot's last page stays unmapped, as each class's (vm_layout.c GUARD) */
+	if ((u64)count * PAGE_SIZE > POULSBACK_VM_SCENE_SLOT - PAGE_SIZE)
 		return POULSBACK_ERRSITE(-EINVAL);
-	memset(node, 0, sizeof(*node));
-	node->start = va;
-	node->size = (u64)count << PAGE_SHIFT;
-	mutex_lock(&vm->lock);
-	ret = drm_mm_reserve_node(&vm->mm, node);
-	if (!ret)
-		ret = vm_fill(vm, pages, count, snooped, node);
-	mutex_unlock(&vm->lock);
-	return ret;
+	return vm_map_range(vm, POULSBACK_VM_SCENE_SLOT, POULSBACK_VM_SCENE_VA,
+			    POULSBACK_VM_SCENE_END, DRM_MM_INSERT_LOW, pages, count, false, node);
 }
 
 bool poulsback_vm_unmap(struct poulsback_vm *vm, struct drm_mm_node *node)
@@ -316,12 +465,11 @@ bool poulsback_vm_unmap(struct poulsback_vm *vm, struct drm_mm_node *node)
 	u32 count = (u32)(node->size >> PAGE_SHIFT);
 	bool held;
 	mutex_lock(&vm->lock);
-	held = poulsback_vm_held(vm);
+	held = poulsback_vm_held(vm) || vm_clear(vm, node->start, count);
 	if (held) {
 		atomic_inc(&vm_kept_maps);
 		atomic_add(count, &vm_kept_pages);
 	} else {
-		vm_clear(vm, node->start, count);
 		drm_mm_remove_node(node);
 	}
 	mutex_unlock(&vm->lock);

@@ -1,0 +1,13 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: XLibre X server and xf86-input-libinput
+Source: https://github.com/X11Libre/xserver
+ https://github.com/X11Libre/xf86-input-libinput
+
+Files: *
+Copyright: 1984-2026 The X.Org and XLibre authors
+           2008-2011 Kristian Høgsberg
+           2011 Intel Corporation
+           2013-2017 Red Hat, Inc.
+License: MIT-X11-various
+ The X server and its drivers are distributed under several MIT/X11 style
+ licenses. The complete upstream COPYING text follows.

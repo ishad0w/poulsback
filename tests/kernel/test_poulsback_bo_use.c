@@ -3,7 +3,7 @@
 
 /* Who holds a BO's mapping in one address space (kernel/gem/poulsback_bo_use.c):
  * handles and jobs as sequences, against when the mapping may go. The
- * contract is in docs/kernel/memory.md. */
+ * contract is in docs/internals/kernel/memory.md. */
 #include "../../kernel/gem/poulsback_bo_use.h"
 
 #include <stdio.h>

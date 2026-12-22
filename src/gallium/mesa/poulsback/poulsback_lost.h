@@ -1,33 +1,34 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* The GPU's loss as Mesa sees it (docs/kernel/execution.md "The loss"): the
- * kernel publishes it as -EIO from CONTEXT_CREATE, SUBMIT,
- * SUBMIT_2D and BO_CREATE and as a job fence's status. One SGX per system,
- * so the loss is one flag per process; each context reports it once, as an
- * unknown-context reset (the kernel names no guilty context). */
+/* The GPU's loss as Mesa sees it (docs/internals/mesa/index.md#robustness-and-device-loss). The
+ * system has one SGX, so the losses are one count per process. A loss that an older context reads
+ * late also counts for a context created meanwhile. */
 #ifndef POULSBACK_LOST_H
 #define POULSBACK_LOST_H
 #include "pipe/p_defines.h"
 #include "pipe/p_state.h"
 #include <stdbool.h>
 
-/* An engine ioctl's negative errno: -EIO marks the loss for good. Returns
- * error unchanged. */
+/* Counts a loss when an engine ioctl returned -EIO, and returns error. For a job's failure:
+ * poulsback_fence_lost. */
 int poulsback_lost_note(int error);
 
-/* A context's view of the loss: reported once, through whichever comes first
- * of its reset status and its reset callback. */
+/* A context's view of the loss, reported once, by its reset status or its callback, whichever comes
+ * first. */
 struct poulsback_lost_view {
     bool reported;
+    unsigned seen; /* the loss count at the context's creation */
     struct pipe_device_reset_callback callback;
 };
-/* PIPE_UNKNOWN_CONTEXT_RESET once after the loss, else PIPE_NO_RESET. */
+/* Losses so far do not count for the view. */
+void poulsback_lost_view_init(struct poulsback_lost_view *);
+/* PIPE_UNKNOWN_CONTEXT_RESET once after a loss: the kernel names no guilty context. */
 enum pipe_reset_status poulsback_lost_status(struct poulsback_lost_view *);
-/* Keeps a copy of cb (NULL clears it). */
+/* Copies cb; NULL clears it. */
 void poulsback_lost_set_callback(struct poulsback_lost_view *,
                                  const struct pipe_device_reset_callback *cb);
-/* After the context's own operation failed: the callback, once, if the GPU
- * is lost and the view has not reported it. */
+/* Calls the callback if the GPU is lost and the view has not reported it. For a context whose own
+ * operation has failed. */
 void poulsback_lost_fire(struct poulsback_lost_view *);
 #endif

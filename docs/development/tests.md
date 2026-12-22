@@ -1,0 +1,1380 @@
+# Tests
+
+Use this guide for test commands, fixtures and capture procedures. Every check this
+repository ships runs on a host without the target hardware; device procedures say what board
+they need.
+
+## What you can run
+
+Every check below runs from a checkout on a Linux host; none needs a board unless it says so.
+
+| What | Needs | Command |
+| --- | --- | --- |
+| [Documentation checks](#documentation-checks) | Python 3 | `python3 -I -B tools/check-project.py check` |
+| Host suites, display fixtures, [Gallium fixtures](#gallium-fixtures) and [quality gates](#quality-gates) | the [build dependencies](building.md#cpu-libraries), `make fetch-check-inputs` and a native i386 build environment (the Gallium fixtures and the gates refuse a 64-bit compiler) | `make test`, `make check` |
+| Function coverage | the same, with gcov | `make coverage`, optionally `LINUX_SOURCE=DIR` |
+| The Mesa package fixtures (`poulsback-glvnd-patch`, `poulsback-loader-refusal`) | the package build ([Building](building.md#mesa)) | run by every Mesa package build (on Alpine, which has no libglvnd, only the second) |
+| [Kernel runtime](#kernel-runtime), [native 2D](#native-2d), [graphics APIs](#graphics-apis) and [video](#video) on hardware | a supported board with the built packages | the procedures below |
+
+For individual command names and inputs, use the [tool index](tools.md).
+The [standalone checks](#run-checks) use the files in this repository and the
+declared build dependencies.
+
+Names such as `2d-native.*`, `2d-x11.*`, `gles2`, `gl21` and `mpeg2.*` on this page label
+requirements for hardware runs. The repository holds no case files or runner for them.
+
+## Fixture locations
+
+| Directory | Contents |
+| --- | --- |
+| `tests/unit/` | C and C++ component fixtures, independent references and Mesa bridges |
+| `tests/project/` | Python regressions and the depth-cube reference oracle |
+| `tests/kernel/` | [Kernel-contract fixtures, OS models and snapshot validators](../../tests/kernel/README.md) |
+| `tests/compiler/` | GLSL input programs for compiler and frontend checks |
+| `tests/vectors/` | [2D command](../../tests/vectors/2d-encoder/README.md) and [MSVDX](../../tests/vectors/msvdx-video/README.md) vectors |
+
+Mesa-internal fixtures are in the Gallium overlay's [tests/](../../src/gallium/mesa/poulsback/tests)
+([Gallium fixtures](#gallium-fixtures)).
+
+With the [CPU build dependencies](building.md#cpu-libraries) installed, run the project, tool and
+userspace checks from the checkout root:
+
+```sh
+make check-project check-project-tests check-tool-tests check-userspace
+```
+
+For device execution, use the [kernel runtime](#kernel-runtime) procedure and
+record the matching device and build. A host result supports the CPU scope.
+
+## Selecting checks
+
+Select tests from the changed contract and its callers, not from patch size.
+A one-line address or lifetime change can affect every submission; a prose edit
+does not require a new device run.
+
+| Changed boundary | Minimum relevant checks |
+| --- | --- |
+| Documentation or navigation | [Documentation checks](#documentation-checks) preserve site navigation, source links and scopes. |
+| An isolated codec or packet builder | Its strict/UBSAN suite, independent word/extent oracle and affected caller tests; include refused inputs and unchanged outputs on failure. |
+| Mesa shader, draw or context behavior | Affected real Mesa/NIR fixtures and the downstream packet/transport tests, using the locked source/build pair. |
+| UAPI, ownership, mappings, cache or completion | Affected kernel host suites, the module build, the image/PRIME/display callers that share the contract and a device run for the frame path. |
+| Builders, input locks or test orchestration | Relevant Python regressions plus a representative actual build/run; compare input selection and collected test IDs, not just exit status. |
+
+Before qualifying an integrated kernel/Mesa candidate, run the full CPU check and the applicable
+i386 kernel, runtime and actual Mesa integration checks on that same candidate.
+
+This checkpoint supplements focused checks; it does not replace the separate hardware cases or make
+unrelated video/2D regressions optional when shared code changed.
+
+Reuse a cached CPU result only when the complete relevant source/dependency closure, compiler,
+options, fixture and oracle match. Record it as cached, with the original result identity; a
+matching commit alone is insufficient.
+
+A selected input list is not a complete compiler dependency manifest: a report of a checker's
+selected inputs alone does not establish the complete Mesa/generated/system-header and toolchain
+closure needed for cached evidence.
+
+Parallel checks need separate output directories and a shared memory/job budget.
+Serialize device experiments and retain a defined recovery procedure for the
+selected machine.
+
+### Documentation checks
+
+Run these checks from the repository root.
+
+The project checker validates source-tree links and anchors, README reachability, MAP and tool
+coverage, device pages, stale names and the `GPL-2.0-only` list of `NOTICES.md` against the SPDX
+lines. It also refuses commit hashes under `docs/`, a developer's home path, private keys and
+credentials in any text file, and symlinks other than `CLAUDE.md`:
+
+```sh
+python3 -I -B tools/check-project.py check
+```
+
+`test_project.py` exercises the checker's rules:
+
+```sh
+python3 -I -B -m unittest discover -s tests/project -p 'test_project.py'
+```
+
+This finds whitespace errors and conflict markers:
+
+```sh
+git diff --check
+```
+
+Markdown lint covers source style:
+
+```sh
+npx --yes markdownlint-cli2@0.23.3 '**/*.md'
+```
+
+Hardware claims and external links require separate review.
+
+The site builds in a local virtual environment. Create it:
+
+```sh
+python3 -m venv build/docs-venv
+```
+
+Install the [pinned site dependencies](../../requirements-docs.txt):
+
+```sh
+build/docs-venv/bin/python -m pip install -r requirements-docs.txt
+```
+
+The strict MkDocs build checks site configuration, navigation and page references:
+
+```sh
+build/docs-venv/bin/mkdocs build --strict
+```
+
+To preview changed diagrams and follow their links, run:
+
+```sh
+build/docs-venv/bin/mkdocs serve
+```
+
+Installing the pinned dependencies requires the packages to be available to pip. The first site
+build also downloads the fonts and Mermaid, keeps them in `build/docs-privacy` and serves them from
+the site itself, so a reader's browser asks no other host. Their licence texts are in
+`assets/licences/`, which the site serves under `licences/`: when a dependency changes, check them
+and the [notices](../../NOTICES.md#documentation-site).
+
+The site and source-tree checks are both useful because they follow different references.
+
+## Run checks
+
+On Linux, install the [build dependencies](building.md#cpu-libraries) and prepare the locked Linux
+archive and check-tool wheels. The Make targets restore the fixture sources and install the pinned
+tools in a local virtual environment.
+
+Run the checks from a standalone driver checkout:
+
+```sh
+make fetch-check-inputs
+```
+
+```sh
+make test
+```
+
+```sh
+make check
+```
+
+Optional: run only the C suites' UBSAN flavor:
+
+```sh
+make check-ubsan
+```
+
+The Makefile passes no `GIT_*` variable to its commands, and the
+[pre-commit hook](#pre-commit-hook) unsets them before `make check`: git exports its repository
+to the commands it runs (a hook, `rebase --exec`, `bisect run`), and a test's own temporary
+repository or a gate's `git -C` would otherwise act on that one.
+
+The CPU suite has a
+600-second wall timeout with a 10-second kill grace; `make CPU_TIME_SCALE=N` multiplies it and the
+per-command caps on a slow host. These are host safety
+checks; they provide no GPU qualification.
+
+- `make test` runs the Python regressions, locked Linux display fixtures, strict and UBSAN C suites,
+  the [Gallium fixtures](#gallium-fixtures), and the microkernel and MSVDX firmware image checks.
+- `make check` runs the same tests and adds documentation, formatting and
+  [quality gates](#quality-gates).
+
+The gates compile and inspect the Mesa archive and Xorg
+DDX, and include the kernel module when the [module gate](#module-gate) selects it.
+
+This runs the C suites alone:
+
+```sh
+python3 -I -B tools/build-userspace.py --build-target host
+```
+
+No vendor driver or firmware is executed. Explicit build targets and their
+scopes are described in [Building](building.md#build-targets-and-compatibility).
+Select target flags rather than `-march=native`.
+
+This builds the [Gallium fixtures](#gallium-fixtures) in the locked Mesa tree and runs them; like
+`make test` and `make check`, it needs a native i386 compiler:
+
+```sh
+make check-gallium
+```
+
+The [kernel host tests](../../tests/kernel/README.md) list the kernel suites in `make check` and the
+separate checks on the patched Linux bodies. `make check` runs the display GTT and display modeset
+checks through the project tests; the GEM policy check needs a staged kernel build and runs only by
+its own command.
+
+Two targets run unittest discovery. Both are included in `make check`, together with the C suites:
+
+- `make check-project-tests` over `tests/project/`;
+- `make check-tool-tests` over the CPU-builder and compiler-input regressions under `tests/unit/`.
+
+The CPU builder shares matching object configurations, but relinks and executes tests on every call;
+see [object reuse](building.md#cpu-libraries). Its reports separate dependency preparation,
+compilation, linking, tests and oracle time. This is build reuse, not reuse of a test verdict.
+
+Use independent expected values, boundary inputs, failure injection and resource accounting. Retain
+command, actual exit status, source/build identities and raw outputs with an explicit
+[result scope](../architecture/index.md#result-scopes).
+
+Device runs additionally retain [diagnostics](diagnostics.md), publication/completion/retirement
+records and full output comparisons; screenshots supplement those records.
+
+Expand normative API cases before execution. Report unsupported mandatory cases,
+primary failures and cleanup failures separately. The procedures below define
+each fixture's specific inputs and observations.
+
+A fixture is a controlled test setup. An oracle supplies independently derived
+expected results. A case adapter connects a frozen case family to an executable
+test and checks its outputs and evidence.
+
+### Locate a failure
+
+Keep a separate outcome for each boundary. A later successful step does not
+erase an earlier failure, and a step that never ran is not a GPU failure.
+
+| Boundary | Check first |
+| --- | --- |
+| Input selection | Original producer report, every selected span and dependency identity. Refusal here precedes compilation or submission. |
+| Build or CPU execution | Actual child return status and its complete stdout/stderr, with the selected target and options. A wrapper exit alone is insufficient. |
+| Device admission | Actual boot, loaded module/build identity, source snapshot and command outcome. A staged upload is not an executed test. |
+| Publication and execution | Last attempted and completed action, frozen resource bindings, raw IRQ/fault observations and matching issued/seen/ACK/clear history. Preserve partial effects. |
+| Visibility and image | Complete cached-read transcript, layouts, guards and the fixed full-image oracle. Report exact differing samples; do not fit a new oracle to the capture. |
+| Release and presentation | Independent GPU retirement and display-last-use records. Correct pixels or a completion event alone do not authorize reuse. |
+| Recovery | Last captured action, actual child outcome and the next boot identity. A partial stream stays partial; restored SSH alone does not explain the restart. |
+
+The [diagnostics guide](diagnostics.md) owns capture fields and streams. On
+UNKNOWN/HOLD, stop submissions and retain owners according to the selected
+procedure. Keep image correctness, cleanup and recovery results separate.
+
+### Display fixtures
+
+The display GTT fixture applies the current integration patch to the exact
+locked Linux source, then compiles its complete GTT functions and actual
+stolen-prefix and system-sleep callers against bounded RAM, PCI and I/O models:
+
+```sh
+python3 -I -B tools/check-display-gtt.py --i386 \
+  --linux-source /path/to/locked/linux --output /path/to/new/display-gtt-check
+```
+
+Run this in an i386 build environment. Strict and UBSAN cases check:
+
+- every active PTE for 128/256/512 MiB apertures;
+- unchanged unused capacity;
+- scratch/stolen separation;
+- overflow and undersized mappings;
+- PCI/map failures.
+
+The system-sleep cases cover:
+
+- SCH, including MSI and legacy INTx isolation;
+- the refusal of an Oak Trail board without checked power ports before any hardware access;
+- the [Q550](../devices/tablets/fujitsu-stylistic-q550.md#sleep-and-power) cycle with its port
+  refusal and HOLD cases.
+
+They also pair vblank off/on for either active CRTC despite stale legacy flags.
+
+Its IRQ model checks restoration of owned ASLE enables without clearing pending status, leaves
+absent owners and failed resume untouched, and keeps an MSVDX event raised while the handler
+services the previous one latched for a second interrupt.
+
+The SGX and MSVDX route changes write the interrupt registers only under the island lock, taken
+before the mask lock, and the SGX power-off waits out a handler with neither held.
+
+Source-bound display-access cases exercise awake and closed connector, gamma, ACPI and registered
+I²C entry points, PM-owned transfer access, failure unwinding and live inaccessible-state HOLD,
+including live BAR faults, cached IRQ sealing and the cursor fast path.
+
+The source-bound vblank fixture covers:
+
+- a timer disable during the IRQ seal;
+- a nonzero cached counter;
+- replay only after live mapping validation;
+- retained IRQ ownership on inaccessible HOLD.
+
+The Oak Trail fixture runs the installed `oaktrail_device.c` sleep bodies against PCI, PUnit port,
+MMIO and panel models:
+
+- admission by the ports read at load (the Q550/C must report its own);
+- the port and island checks before and after S3;
+- read-only capture;
+- the bounded island and panel waits;
+- all-ones status as unknown and no second graphics cut.
+
+The same fixture extracts the production typed geometry check and exercises 1024×600, 1360×768,
+1366×768 and 1600×768 modes, including different valid padded pitches and the 128-byte-aligned row
+in place of the console's pitch. It rejects changed visible dimensions, other or invalid strides
+and mode bounds.
+
+It compiles the pitch statements of gma500's console buffer, the DDX front and Mesa's linear stride
+and joins them on those panels:
+
+- a console that stolen memory forces down to 16 bpp stays a clean geometry refusal;
+- at a width whose row is 64- but not 128-byte aligned (848, 1360, 1680) the DDX front and Mesa
+  share the 128-byte row, which the geometry accepts in place of the console's pitch.
+
+The console's stolen backing goes through the real resource call after both CRTCs' cursor pages, as
+at load:
+
+- 32 bpp needs the console beside them;
+- one that fits stolen memory but not beside them gets no buffer (gma500 does not retry at 16 bpp);
+- 16 bpp fails the same way below its own size beside them.
+
+The display window goes through the real resource call at aperture bases `0xC0000000`,
+`0xD0000000` and `0xF0000000` with 128 and 256 MiB apertures and five stolen prefixes, including
+the refusal of a window that no longer fits.
+
+The real LVDS power, prepare and commit bodies run on a register model for both PWM polarities:
+DPMS and modesets bring back the duty in force.
+
+The same command also runs:
+
+- hibernation's transitions over the same sleep bodies, and the kernel that loads the image;
+- driver unload and PCI shutdown: what stays while an engine, a decoder, a GEM object or an overlay
+  holds the device;
+- ASLE publication, teardown and backlight requests;
+- the stop of pipes that a power cut left lit;
+- Poulsbo's LVDS init with and without a panel mode, and Oak Trail's over its DDC buses;
+- the takeover of the firmware framebuffer, only after the SGX identity gate.
+
+All of these display cases are CPU contract checks, not qualification of those physical panels.
+
+The fixture uses the patched production bodies; it does not load a module. Its report retains source
+hashes, actual child results and input stability. These checks establish CPU bounds and ordering,
+not hardware quiescence or retirement.
+
+These checks do not establish PTE/cache effects, last display fetch or GPU
+retirement; the component registers no physical provider.
+
+The display modeset fixture records the display path's register sequence, the gate
+that the display's atomic internals keep:
+
+```sh
+python3 -I -B tools/check-display-modeset.py \
+  --linux-source /path/to/locked/linux --output /path/to/new/display-modeset-check
+```
+
+It compiles the patched atomic check, commit and tail, CRTC `mode_set`, DPMS, `mode_set_base`,
+cursor and LVDS encoder bodies against a display MMIO model. It drives them through 6.1's legacy
+entries as atomic states and the atomic core's checks (restated in the fixture with their source
+lines) and prints every register read and write, delay, vblank switch and pin, in order.
+
+The golden is the legacy helpers'
+sequence without the writes to objects no atomic state holds: per panel, three lines
+in each of the eight mode sets (the two unused SDVO encoders' DPMS off and pipe A's
+`DSPARB`) and two in the disable; the refused pipe A request writes nothing.
+
+The scenarios run on both panels' recorded modes:
+
+- a cold and warm native modeset;
+- 1024×600, 800×600 and 640×480 through the panel fitter (plus scaled DPMS off/on keeping
+  `PFIT_CONTROL` and `PIPEBSRC`);
+- a base change and a format change;
+- DPMS under the console and under a typed front;
+- cursor save/restore and unchanged-position show on both pipes;
+- a disable;
+- the refused panel on pipe A;
+- an oversized mode refusal (`> panel_fixed_mode`);
+- a dithered panel.
+
+Then, on the same modes, the typed path's real bodies run over a GTT and register model:
+
+- a typed show (the owner, its window, page | 9 GTT words);
+- a flip;
+- a typed scaled show/flip/return;
+- the console back with its original `DSPBASE`;
+- both retirements (scratch words);
+- the finish;
+- a wider legacy framebuffer for `DSPSTRIDE`.
+
+These also run in the fixture:
+
+- legacy connector `get_modes`/`mode_valid`/`mode_fixup`/`atomic_check` checks;
+- Oak Trail Pipe A `oaktrail_crtc_mode_set`/`oaktrail_lvds_mode_set` (`PFIT_CONTROL` LVDS
+  preservation and non-LVDS clearing);
+- Oak Trail's own CRTC table and register map from the Q550's cold-boot words (efifb 1024×768 stride
+  4096, panel fitter on) through a native and an 800×600 commit: `DSPASTRIDE` follows the new
+  framebuffer;
+- Oak Trail's LVDS PLL clock per core clock with the panel mode it lists (HW-GMA600-010).
+
+The panel connector's check (`lvds_connector_checks`) makes a mode set only for a changed scaling
+value on an enabled CRTC in a scaled mode.
+
+`scaling_property_checks` holds Poulsbo's `scaling mode` enum to exactly `Full` and `Full aspect`
+(Center and None fail it) and Oak Trail's to the core's list.
+
+Full aspect runs on both panels (`aspect_checks`):
+
+- 640×480 and 800×600 get centred horizontal timings (on the Dell `HTOTAL 0x058a0429`,
+  `HBLANK 0x05200495`, `HSYNC 0x04eb04cb`), the `LVDS` border bit (`0xc0008300`) and Full's
+  `PFIT_CONTROL 0x80000660`;
+- 1024×600 and 1280×720 (wider than the panel's aspect) get centred vertical timings (for 1280×720
+  on the Dell `VTOTAL 0x033602cf`, `VBLANK 0x030e02f7`, `VSYNC 0x03060300`), with the same border
+  bit and `PFIT_CONTROL` word;
+- the native mode keeps Full's words, and Full again clears the border.
+
+A picture one pixel narrower or one line shorter than the panel keeps Full; two pixels narrower or
+two lines shorter centres within the total.
+
+Strict and UBSAN logs must be byte-identical to
+[`display-modeset.golden`](../../tests/kernel/display-modeset.golden); `--update-golden` rewrites
+it, and a changed golden is a reviewed hardware change with its prediction.
+
+The golden's `#` headings name every recorded scenario; the
+[kernel fixture page](../../tests/kernel/README.md#separate-checks-on-the-patched-linux-bodies)
+describes the rest, among them the SDVO encoder, GEM export, mmap and fault, and the FIFO underrun
+bit.
+
+In the commit scenarios pipe A's SDVO encoder is a stand-in that records its DPMS calls. The
+encoder's own mode set, restore and connector check run separately, over a model that records the
+SDVO device's commands.
+
+## Quality gates
+
+The gates keep dead code, duplication and stale text from coming back. Their hits must match
+[`quality-debts.txt`](../../quality-debts.txt) exactly:
+
+- a hit missing there fails;
+- a count above the list fails;
+- an entry that no longer hits fails until it is deleted.
+
+A count may only fall; lower it in the commit that lowers it.
+
+The one waiver is a `clones` entry labelled `SAME-TEXT`, for the same text with a different meaning,
+with a one-line reason saying why. It may be added or raised, an existing entry is never relabelled
+to it, and `SAME-TEXT` stays on `open:` (it never closes).
+
+`size` only reports: `check`
+prints its hits, never fails on them, and
+the list holds no `size` entry.
+
+Every entry names the closure label that ends it, a kebab-case name of the work that removes it.
+`open:` lists the labels an entry may name, and the list's header gives each a one-line meaning. A
+label not on `open:` is refused.
+
+The grammar also accepts a `closed:` line of finished labels, on which an entry fails; the list
+keeps none, since git keeps that history.
+
+A label is an identifier, not a reference to an external plan: the entry's reason must describe the
+required change, and its component guide defines the applicable interface or integration boundary.
+
+`--hits` prints the current hits in the list's format.
+
+| Where | Command | Gates |
+| --- | --- | --- |
+| `make check` (every commit) | `tools/quality.py check`; QC-stale in `tools/check-project.py` | `sources`, `test-only`, `tools`, `static`, `warning`, `clones`, `size`, `size-literals`, `vendor-strings`, `fs-pins`, `stale` |
+| `make check-reach` (integration checkpoints) | `tools/quality.py reach` | `dead`, `test-reach`, `never-runs` |
+| `make coverage` (coverage checkpoints) | `tools/coverage.py check` | the reach gates and `coverage` |
+
+| Gate | Fails on |
+| --- | --- |
+| `sources` | a file under `kernel/` or `src/` that no build list names and no built or tested file includes |
+| `test-only` | a product file only test builds compile or include |
+| `tools` | a file under `tools/` or `tests/` nothing uses ([details](#tools-gate)) |
+| `static` | a global no other translation unit of any build references |
+| `warning` | `-Wmissing-prototypes`, `-Wmissing-declarations`, `-Wunused*` or `-Wshadow` in product files, in the module, the Mesa archive, the DDX and the strict host TUs (counted per file and flag) |
+| `clones` | windows of 50 tokens equal after identifiers and literals are normalized, counted per file as maximal regions; constant tables are skipped ([details](#clones-gate)) |
+| `size` | never fails: `check` reports a product file over 1,500 lines or a function over 200 |
+| `size-literals` | any unqualified hardware constant ([details](#size-literals-gate)) |
+| `vendor-strings` | a C string literal in `kernel/`, `src/`, `include/` or the added lines of `gma500.patch` that names the vendor driver, one hit per literal; comments, tests and docs are outside it, and the list holds no `vendor-strings` entry |
+| `fs-pins` | a fragment shader in `tests/compiler/` that states a count (`instructions-at-most N`, `instructions-at-least N`, `waits-at-most N`, `alpha-dead-saves-at-least N` or `compare-marks MARKED PLAIN`, [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp)) whose run of that fixture does not exit 0 ([details](#fs-pins-gate)) |
+| `stale` | a `poulsback_`/`sgx535_`/`POULSBACK_`/`SGX535_` name in a comment, document or JSON file, or a `name()` in a C comment, that no code, string or file defines; a backticked driver path that does not exist (the RE book `docs/re/` is exempt from the path rule) |
+| `dead` | a product function the real link drops: libgallium (the SDK's link line with this archive: members it never extracts count) and the DDX with `--gc-sections`, or a module function unreachable through relocations from the loader's sections (`.gnu.linkonce.this_module`, `__param`, tracepoints; metadata such as `__mcount_loc` lists code without calling it) |
+| `test-reach` | such a function a test names, or one a test-named such function reaches through the relocation graph (its hit names that caller, whose ENDS it takes) |
+| `never-runs` | a function those links keep but an LTO link of the component from its roots drops: the product's constant arguments make it unreachable (functions are told apart by name and file, so statics of one name in two files are two) |
+| `coverage` | a live product function (kept, and not `never-runs`) that no host suite executes (gcov; with `LINUX_SOURCE`, the display modeset fixture counts too) |
+
+### Tools gate
+
+`tools` fails on a file under `tools/` or `tests/` nothing uses:
+
+- a tool that no make recipe, `AGENTS.md` command or configured runner executes and no used tool
+  loads;
+- a test whose runner (a build list, unittest discovery, a configured runner) is there but whose
+  only subject (with what it includes) is unused tools or dead code;
+- data that no used code names.
+
+A named directory that runs nothing (data, or headers an `-I` names) names its files; meson
+`foreach` names count.
+
+### Clones gate
+
+A const data initialiser is skipped (hardware word and register tables): a file-scope or `static`
+declaration with `const` before its `=` whose braces hold only:
+
+- numeric, character and string literals;
+- named constants and enumerators (identifiers not followed by `(`);
+- designators (`.field =`, `[index] =`);
+- commas, nested braces and grouping parentheses;
+- the operators `|`, `&`, `<<`, `>>`, `+`, `-`, `~`, `*`.
+
+An enum body that lists only enumerators is skipped the same way: it is a table of named constants.
+It may hold names, `= value`, commas, the same operators and grouping parentheses, and no call,
+macro invocation, `sizeof`, `?:`, comparison, `/`, `%`, `^`, `!` or pointer cast.
+
+A window that overlaps one is not counted and the tokens either side are never joined.
+
+Any of these makes the whole initialiser code:
+
+- a call or macro invocation, `sizeof`, `?:`, comparison, `/`, `%`, `^`, `!`, a pointer cast, a
+  compound literal, a statement keyword or a statement expression;
+- a non-`const` table, a non-`static` block-scope array and statements that fill a table.
+
+`const` counts when it stands outside every parenthesis of the declaration (a parameter or `sizeof`
+operand of an earlier declarator does not make a later table const).
+
+Known limit: the gate does not run the preprocessor, so a non-`static` block-scope const array after
+an `#if`/`#else` whose arms both close a brace reads as file scope and is skipped like a table.
+Likewise a `const` that qualifies only an earlier declarator of the same declaration
+(`static int *const p = 0, t[] = {...};`) counts for the later table.
+
+### Size-literals gate
+
+Production `src/` width/height literal equalities retain their original rule.
+
+In `kernel/` (including owned added Linux-patch lines), `src/xorg/` and `src/gallium/`,
+panel/display dimensions, pitch/stride and named physical aperture/GTT/stolen fields also cover
+`!=`, direct assignments and constant macros; fixed literal mapping arguments are checked too.
+Members, indices, casts and either comparison order count. The checked panel mode width and pitch
+(1280, 5120) are refused in any expression of those files, not only next to a dimension name.
+
+The operator line must cite a real fact ID defined in [Hardware](../re/register.md); code review
+confirms that the fact actually justifies the value.
+
+Device-derived values, calculated pitch, hardware register masks/offsets and private SGX VA
+constants are distinct from fixed device physical addresses. Zero unset/invalid values are not
+device assumptions, nor in `src/gallium/` are values below 64, the smallest scanout pitch alignment
+(a buffer's one row, a vertex stride).
+
+The gate uses the existing production file scope: explicit `test_*` fixtures are excluded, and
+meaningful constant assertions in them remain outside product scope. Assertions or
+demonstration-shaped functions in product files remain subject to it. Comments, strings, arithmetic
+expressions and dynamic dimension comparisons are not literal equality hits.
+
+A fact citation identifies the hardware contract; review must still establish that it supports the
+comparison.
+
+The debt list holds no `size-literals` entry and `tools/quality.py` refuses one: no size-literal
+debt is permitted, whatever a commit changes in the gate tools.
+
+### Fs-pins gate
+
+`fs-pins` fails when a shader's run of the fixture does not exit 0: a count outside its bound, a
+difference from NIR or a refusal.
+
+The gate builds the fixture (`poulsback-fs-nir`, declared in
+`src/gallium/mesa/poulsback/tests/meson.build`) in its Mesa tree and
+[fs_pins.py](../../tools/fs_pins.py) runs each such shader with a generated vertex shader. The list
+holds no `fs-pins` entry.
+
+### Gate builds
+
+The builds run in the i386 build environment (on GitHub, the [check image](#checks-on-github)): the
+module with Kbuild ([module gate](#module-gate)), the Mesa archive with Mesa's flags and the DDX,
+all with `-ffunction-sections -fdata-sections -fno-inline` (without inlining, the section graph is
+the source call graph) and the gate's warnings.
+
+`reach` adds `-O2 -flto -fno-inline -fno-ipa-icf` links of the archive (exporting only what
+libgallium's other inputs reference) and of the DDX.
+
+LTO folds constants it can see through calls, not arbitrary runtime state in structures. A function
+can therefore survive LTO yet remain unexecuted; `coverage` detects that gap.
+
+Product functions are the driver's own files and the functions `gma500.patch` adds to gma500;
+unreached upstream gma500 code is not a hit.
+
+The DDX build also fails (`ddx: unloadable`) when the X server could not load the DDX linked once
+more without `--gc-sections` (every archive member it pulls keeps all its references, as in a
+runtime build). The causes are:
+
+- a needed library other than libc, libm and libdrm;
+- a strong undefined symbol that none of them exports and no Xorg SDK header names (weak references
+  cannot fail a load and are not judged).
+
+Two limits:
+
+- The gate reads no Xorg server binary, so the server's side is every identifier in the SDK headers
+  and a strong undefined symbol that shares a name with any of them passes.
+- The check judges the gate's own archive and link. The runtime DDX has a separate build.
+
+A tool of the check that fails (the second link, `nm`, `readelf`) is
+reported as `ddx: load check: ... failed` with its stderr.
+
+### Coverage
+
+`make coverage` builds every host suite with gcov at `-O0`; only host execution counts.
+Line coverage is printed (the [coverage reader](../../tools/coverage.py)'s `--report` writes
+it per file), never ratcheted, so deleting tested dead code never fails.
+
+`LINUX_SOURCE` (the locked Linux source) also runs the display modeset fixture
+(`tools/check-display-modeset.py`) under gcov, its log equal to the golden file. The bodies it
+extracts count by name for their project file, the patched gma500 ones for
+`kernel/linux/6.1.193/gma500.patch`; its lines are not reported. The list's coverage entries assume
+a checkpoint that passes both.
+
+The Xorg PreInit fixture links under coverage through stand-ins for the VT entry
+and exit callbacks, which fail the fixture if PreInit ever calls them.
+
+`make coverage` currently maps kernel functions only. Xorg driver (`src/xorg`) functions are not
+judged, because their objects' source paths are not mapped.
+
+DDX functions that host suites do not execute (among them the VT switch, DRI3 buffer sharing, EXA
+core drawing and Present vblank abort paths) are therefore tracked neither as debts nor as gaps.
+
+A live function that no host suite can reach may instead be a named exclusion,
+`COVERAGE_EXCLUSIONS` in `tools/coverage.py`, keyed `path:function` with its reason (the
+two tracepoint glue functions, which the host coverage fixtures do not reach).
+The gate counts an exclusion that is no longer live, or that a suite
+executes, as a hit, and refuses a coverage debt that names one, so the table cannot rot.
+
+`tests/project/test_quality.py` plants these, and each must fail its gate:
+
+- a dead function;
+- an unused global;
+- a function only an LTO link proves dead;
+- a clone;
+- a stale comment;
+- unbuilt files;
+- an unused tool;
+- an unexecuted function.
+
+Oversized code is reported without failing, and only a `SAME-TEXT` clones entry may rise.
+
+### Merging the list
+
+`.gitattributes` merges `quality-debts.txt` line by line (`merge=union`), so two branches that edit
+it never conflict there; a line one side deleted can come back. Then reconcile the list
+(`tools/quality.py reconcile`):
+
+```sh
+make reconcile
+```
+
+This deletes the entries that no longer hit, lowers counts that fell and merges duplicates (coverage
+entries only the last, as `make coverage` judges them). It never adds an entry or raises a count, so
+the gates still judge the result, and a second run changes nothing.
+
+Review the resulting list changes with the source changes that remove those hits.
+
+### Module gate
+
+`make check` with a kernel path changed, the hook in that case, `make check-reach` and
+`make coverage` build the module, not the kernel.
+
+The locked Linux archive, verified as for the kernel build, is configured from the locked base and
+fragment with the project release name ([kernel configuration](building.md#kernel-configuration),
+with its fragment checks) and prepared once with `make modules_prepare`.
+
+That tree depends only on:
+
+- the archive;
+- the config inputs and their resolver;
+- the release name;
+- the toolchain (`gcc`, `make`, `cc1`, `as` and `ld` bytes).
+
+The patches apply to staged copies. The tree therefore lacks the integration patch's Kconfig change
+(gma500 selects `DRM_SCHED`), so the comparison with the resolved configuration belongs to the
+kernel build.
+
+The tree is kept in the build directory (`linux-prepared-<digest>`) under the digest of those
+inputs, the newest only.
+
+Each run:
+
+1. stages the patched gma500 directory and the module sources as an external-module build does
+   (gma500 with `gma500.patch`, then `stage_module` of
+   [build-kernel.py](../../tools/build-kernel.py));
+2. adds the gate's flags;
+3. builds them with `make M=`;
+4. checks the stack bound.
+
+Without a vmlinux link, modpost warns that `Module.symvers` is missing; the gates judge the compiled
+objects and the build log's diagnostics, which the full build produces the same way.
+
+This builds the full kernel (bzImage and every module) through `tools/build-kernel.py` with the same
+flags:
+
+```sh
+make check-kernel
+```
+
+### Pre-commit hook
+
+[`tools/pre-commit`](../../tools/pre-commit) runs `make check` on the staged tree, never the working
+tree, which may contain unstaged edits: it exports the index to `build/precommit/tree` under a lock,
+runs there and removes it.
+
+Under the lock it first prunes the host suites' cache in that directory
+([`tools/prune-check-cache.py`](../../tools/prune-check-cache.py)): build runs older than an hour,
+except the newest, and objects older than an hour that no kept run's report names.
+
+The hook also refuses a debt count that rises against `HEAD` or a new entry for an existing or new
+label (`quality.py ratchet`). The exceptions:
+
+- a `SAME-TEXT` clones entry may rise;
+- a commit that changes the gates themselves may add the hits they newly find in files it leaves
+  unchanged;
+- an entry may move with its function: it must continue exactly one entry the commit removes, of the
+  same gate and ENDS, whose name it equals or contains;
+- a `clones` entry may move only with its file, unchanged byte for byte, or one new file may replace
+  the entries of two or more removed files if its count does not pass their sum.
+
+The hook refuses every commit on `main`; use a topic branch.
+
+The quality gates' kernel step depends on the change. When it touches a kernel path, or the paths
+cannot be determined, the gates run with the module gate (`quality.py check --kernel yes`,
+[below](#module-gate)); otherwise they build no module and do not judge the files it compiles
+(`--kernel no`). The hook decides from the staged paths.
+
+The kernel paths are `KERNEL_PATHS` in [`tools/kernel_paths.py`](../../tools/kernel_paths.py):
+
+- `kernel/`, which holds `kernel/linux/6.1.193/gma500.patch`;
+- the UAPI headers;
+- the `src/` files the module compiles;
+- `tools/build-kernel.py` with its module stager, `tools/kernel_source.py`, `tools/build_targets.py`
+  and `tools/kernel_config.py`.
+
+Plain `make check` (`KERNEL=auto`) decides from the changes against the merge base with `main` (or
+`origin/main`), staged, unstaged and untracked files included; `KERNEL=yes` and `KERNEL=no`
+override.
+
+Only `make check-kernel` (`--kernel full`) and the kernel packaging build build the full kernel.
+
+The hook uses the same declared dependencies as `make check`. Its staged-line check also uses
+`git-clang-format` from Debian's `clang-format` package.
+
+Install the hook once per checkout:
+
+```sh
+ln -sf ../../tools/pre-commit .git/hooks/pre-commit
+```
+
+### Checks on GitHub
+
+The [check workflow](../../.github/workflows/check.yml) runs `make check KERNEL=yes` on a pull
+request, in the i386 image that [`tools/ci/check-image.sh`](../../tools/ci/check-image.sh) builds:
+Debian 12 with the packages `make check` needs, pinned to one day of the Debian archive. The module
+gate always runs.
+
+The image is cached under the hash of `tools/ci/check-image.sh` and the inputs of
+`make fetch-check-inputs` under that of the lock files, so a run spends its time on the checks. The
+full kernel is not built there.
+
+The workflow runs the pull request's own code with a read-only token and without secrets, so a
+fork's pull request runs it too, once a maintainer approves a first-time contributor's run. It
+checks every push to a pull request.
+
+A repository with few Actions minutes sets the variable `CHECK_ON_DEMAND` to `true`: a pull request
+is then checked when it becomes ready for review, and on each push while it has the `check` label.
+
+Every workflow runs on GitHub's runners unless the repository sets the variable `RUNS_ON` to a JSON
+list of runner labels, such as `["self-hosted", "Linux", "X64"]`: its jobs then run on the
+repository's own runners.
+
+Only a private repository should set it, since a pull request's code runs there.
+
+## Kernel runtime
+
+The [kernel build](building.md#kernel-dependencies) builds the i686 module and checks its stack
+bound. Host suites and the separate checks on patched Linux bodies are listed in the
+[kernel host tests](../../tests/kernel/README.md). Those checks execute selected C bodies against
+CPU models.
+
+There is no detached CPU fixture module: kernel behavior on the device requires separate hardware
+runs; this repository does not include a device-dispatch command.
+
+## Native 2D
+
+The [native raster contract](../hardware/2d.md) owns packet and geometry behavior;
+expand the `2d-native` and `2d-x11` cases for acceptance.
+
+### CPU checks
+
+The CPU runner's `native-2d-encoder`, `native-raster` and `native-raster-layouts` components run
+strict and UBSAN variants. Their tests are
+[general raster](../../tests/unit/test_sgx535_2d_raster.c) and
+[distinct layouts](../../tests/unit/test_sgx535_2d_raster_layouts.c).
+
+Independent pixel expectations, packet decoding, guard bytes and transactional rejection check the
+encoder without accessing a device. See [building](building.md) for the runner and output
+conventions.
+
+The distinct-layout corpus has 15,360 CPU cases covering all GX operations, formats, clipping,
+overlap directions, pitches/offsets, no-ops, guards and source preservation.
+
+```sh
+python3 -I -B tools/build-userspace.py --build-target host \
+  --component native-2d-encoder --component native-raster --component native-raster-layouts
+```
+
+### Hardware qualification
+
+For each owned-buffer operation, retain the submitted packet, inputs, destination and guards;
+compare the complete output and establish completion and safe release.
+
+A fixed-operation result qualifies only its recorded build and profile, not the complete native
+blitter or a general queue.
+
+Expand each family into concrete inputs before dispatch:
+
+| Purpose | Contract requirements or cases |
+| --- | --- |
+| Declared operation and format coverage | `2d-native.contract`, `2d-native.fill-rop`, `2d-native.copy-rop` |
+| Geometry, clipping, storage and overlap | `2d-native.geometry`, `2d-native.dimension-eight`, `2d-native.clipping`, `2d-native.layout`, `2d-native.overlap` |
+| Upload, GPU chaining and readback | `2d-native.upload-download`, `2d-native.gpu-chain` |
+| Queue, clients, teardown and rejected input | `2d-native.queue-fences`, `2d-native.clients`, `2d-native.lifetime`, `2d-native.rejects` |
+| Visible movement and sustained operation | `2d-native.numbered-motion`, `2d-native.long-stress` |
+| Hardware path identification | `2d-native.path-attribution` |
+
+The source contract owns the format, ROP, size, pitch and offset cells. A refusal or split path for
+width/height 8 fails `2d-native.dimension-eight`.
+
+Malformed requests and other pre-publication rejections must publish no device work and preserve
+output. Faults injected after publication use the case's failure oracle; uncertain completion keeps
+resources in HOLD.
+
+Retain primary and cleanup errors separately. HOLD does not authorize retry, unload or release.
+
+For correctness motion, save every frame's GPU bytes and frame-specific oracle comparison, then the
+framebuffer bytes and PNG with ordered visible frame IDs. Compare presentation separately and record
+restoration of the previous display.
+
+Stress retains the complete result index and resource accounting, with the contract's sampling rule
+for images.
+
+A screenshot can reveal an artifact, but cannot identify the producer or replace raw pixel and
+retirement checks.
+
+### Accelerated desktop
+
+The `2d-x11` contract covers the DDX's EXA fills and copies, DRI3 and Present. Admitted EXA
+Composite operations use the 3D core. Other operations can use a CPU route.
+[EXA Render](../internals/mesa/x-rendering.md#exa-render) and [the DDX guide](../internals/xorg.md)
+explain the supported routes.
+
+Attribute each case to its observed path. `2d-x11.backend-identity` establishes attribution,
+followed by the composition, glyph, transform, desktop-damage, presentation and desktop-stress
+families in the contract.
+
+Exercise scrolling, resize and overlapping windows while saving damage inputs, reference images,
+ordered frames and actual backend identities.
+
+Report CPU routes explicitly; each has a row in [CPU routes](../internals/mesa/index.md#cpu-routes).
+They may preserve useful desktop behavior, but do not close hardware cells.
+
+Record kernel faults, temperatures, memory and power-source events alongside timings; correctness
+and performance remain separate results under [diagnostic rules](diagnostics.md).
+
+For the release window-move measurement, use the shipping XFCE session with
+compositing enabled and the stock `vblank_mode`
+([performance measurement](performance.md#a-desktop-window-move)), on each board and in each
+login. Report the actual move rate and whole-system CPU time per move. These measurements
+need a supported board.
+
+## Graphics APIs
+
+The [compiler](../internals/compiler/index.md) owns instruction/NIR semantics;
+[graphics](../internals/mesa/index.md) owns Mesa interfaces. Current API cases cover `gles2` and
+`gl21`; [Wayland verification](#wayland-verification) covers session integration separately.
+
+OpenGL ES 1.1 can use Mesa's fixed-function tracker and has no dedicated case set. See
+[API admission](../internals/mesa/index.md#screen-admission) for the exposed context scope.
+
+- [API test selection](#external-api-test-selection) and [hardware stages](#hardware-and-api-stages)
+
+### Gallium fixtures
+
+The Gallium driver's host fixtures live in the overlay's
+[tests/](../../src/gallium/mesa/poulsback/tests), declared by its
+[meson.build](../../src/gallium/mesa/poulsback/tests/meson.build).
+
+`make check-gallium` (part of `make test`, `tools/quality.py gallium`) does the following:
+
+1. stages the locked Mesa with this checkout's overlay;
+2. configures it with the product's options and Mesa's `build-tests` option;
+3. builds every fixture;
+4. runs the meson test suites `poulsback` and `captable` (the
+   [capability table](#capability-table)).
+
+The configured tree is kept in `BUILD_DIR/gallium/`, keyed by the locked inputs and the Mesa patch
+series, so a later run rebuilds only what changed; `make check`'s quality gates link from the same
+tree.
+
+Each source's header comment and the comments of its cases own the list of what it checks:
+
+| Fixture source | Checks |
+| --- | --- |
+| [test_loader.c](../../src/gallium/mesa/poulsback/tests/test_loader.c) | The loader's refusals and the published screen: its caps (the robust pair EGL reads), the flags its context hook passes on, cap-gated hooks, shader limits and format claims; it prints the [ledger dump](../../src/gallium/mesa/poulsback/tests/test_ledger_dump.c) |
+| [test_ledger_dump.c](../../src/gallium/mesa/poulsback/tests/test_ledger_dump.c) | The ledger dump of a published screen (every `pipe_caps` and vertex/fragment `pipe_shader_caps` field, every format claim, one `ledger` line each in a fixed format), linked by `test_loader.c` and `test_caps_dump.c`; a field a Mesa update adds between two listed ones fails it |
+| [test_caps_dump.c](../../src/gallium/mesa/poulsback/tests/test_caps_dump.c) | `poulsback-caps-dump`, a device client: the same dump for the screen on the device's own DRM node; built with the set, run only on the device |
+| [test_private_mip.c](../../src/gallium/mesa/poulsback/tests/test_private_mip.c) | Resources, views and target words on fake GEM namespaces (and the stride image a level without them is drawn through) ([cases](#larger-fixtures)) |
+| [test_shader_indices.c](../../src/gallium/mesa/poulsback/tests/test_shader_indices.c) | Indexed uniform reads lowered to selects (affine indices that wrap at 32 bits, tables in the uniform space or UBO 0) against Mesa's NIR evaluator, and texture size queries; CPU only |
+| [test_mipmap_tail.c](../../src/gallium/mesa/poulsback/tests/test_mipmap_tail.c) | The 32×32 twiddled mipmap-tail coalescing ([GPU mipmap generation](../internals/mesa/resources.md#gpu-mipmap-generation)): utility-job count, every square power-of-two size from 32 to 512, exact tail texel placement on a USSE simulation and the edge and refusal cases; no GPU |
+| [test_glvnd_patch.c](../../src/gallium/mesa/poulsback/tests/test_glvnd_patch.c) | libglvnd entrypoint patching on a modelled lookup: a patched stub reaches the calling thread's dispatch entry, also through an alias; names Mesa does not export stay untouched; built only with GLVND on i386 and run by the Mesa package build |
+| [test_texture.c](../../src/gallium/mesa/poulsback/tests/test_texture.c) | Textures in EMGD's layouts: templates, byte images, level boxes, staging copies and CPU-generated levels against a box filter and the texel-by-texel reference; `bench` prints host ns per texel and is no test |
+| [test_depth16.c](../../src/gallium/mesa/poulsback/tests/test_depth16.c) | A Z16 resource's CPU map over the D24S8 planes: both conversions over every value, clears, box writes and reads |
+| [test_extensions.c](../../src/gallium/mesa/poulsback/tests/test_extensions.c) | The screen's driconf overrides: hidden GL names ahead of `mesa_extension_override`, `+GLX_ARB_create_context_robustness` and the hidden GLX names ahead of `glx_extension_override`, a user's value after each (a user's GL name wins; GLX applies every disable last, so the hidden GLX names stay hidden) |
+| [test_fence.c](../../src/gallium/mesa/poulsback/tests/test_fence.c) | Mesa's fence callbacks over a deterministic sync-file syscall boundary |
+| [test_lost.c](../../src/gallium/mesa/poulsback/tests/test_lost.c) | Device loss as Mesa sees it: only `EIO` marks it, and each context reports an unknown reset exactly once |
+| [test_query.c](../../src/gallium/mesa/poulsback/tests/test_query.c) | Occlusion query results after a failure, the empty answers of the off-spec context hooks, and every cap-gated context hook against the published caps |
+| [test_engine_wait.c](../../src/gallium/mesa/poulsback/tests/test_engine_wait.c) | The engine on modelled syncobjs and sync-files: slot and copy waits, a job lost with `EIO`, scratch areas and BO sizes, the two rings, Z-free and region choices, and the order jobs go out in |
+| [test_code_ledger.c](../../src/gallium/mesa/poulsback/tests/test_code_ledger.c) | The CODE reclaim between the engines of one file, on a model of its 3 MiB CODE range: sixteen engines with utility rings take turns at heavy frames and each finds room from the others between frames; an engine its owner holds keeps its caches; with all held, a new context fails at creation; a destroyed engine leaves the registry |
+| [test_image_buffers.c](../../src/gallium/mesa/poulsback/tests/test_image_buffers.c) | The winsys buffer callbacks and their separate cleanup errors on modelled BO ioctls |
+| [test_threads.c](../../src/gallium/mesa/poulsback/tests/test_threads.c) | The process-wide vertex compiler options under racing threads and forked processes: every read is one full set |
+| [test_metrics.c](../../src/gallium/mesa/poulsback/tests/test_metrics.c) | Run metrics over a fake buffer domain: swap timing without a clock, errno and refusal counts, the route, compile and format counters, and the emitted line |
+| [test_frame.c](../../src/gallium/mesa/poulsback/tests/test_frame.c) | Frame writer words against the ordered constructor's on six synthetic frames (flat and uniform colour draws; legacy and F32, window and clip space, with and without depth), and flipped vertex, pixel event and code words of the first frame each found |
+| [test_frame_fakes.h](../../src/gallium/mesa/poulsback/tests/test_frame_fakes.h) | The frame writer fixtures' shared model: fake BOs placed as the kernel places them (a VA range per class, the CODE bank window), the idle wait and a draw's shape and vertex program; included by `test_frame.c`, `test_frame_gpu.c` and `test_vertex_upload.c` |
+| [test_captable.c](../../src/gallium/mesa/poulsback/tests/test_captable.c) | The [capability table](#capability-table): every advertised claim's legal uses, generated from the published screen; with [test_captable_kernel.c](../../src/gallium/mesa/poulsback/tests/test_captable_kernel.c), the UAPI it grants |
+| [test_slab.c](../../src/gallium/mesa/poulsback/tests/test_slab.c) | Fake-BO placement, zeroing, reuse, retention, busy storage, renames, failure handling and a seeded byte model ending with every BO freed |
+| [test_surface_sampler.c](../../src/gallium/mesa/poulsback/tests/test_surface_sampler.c) | Surface and sampler-view descriptors and references through Mesa's own structures; no pixels or GPU operations |
+| [test_vertex_elements.c](../../src/gallium/mesa/poulsback/tests/test_vertex_elements.c) | The raw-input planner with fake buffer and uploader ownership: the storage it marks busy, unmap before acquire, byte extents and rollback |
+| [test_vertex_upload.c](../../src/gallium/mesa/poulsback/tests/test_vertex_upload.c) | The uploader joined with the canonical resource, the slab, reservation accounting and frame discard on fake BOs, and a direct index list's bytes, whose later write takes other storage; five cases by argument |
+| [test_viewport_mask.c](../../src/gallium/mesa/poulsback/tests/test_viewport_mask.c) | The context's mask, clear and stencil orchestration on a raster model of the emitted mask rectangles, whole operations against the writer's TA window, the region a frame asks, and the wide window stage's origins, loads, stores and clear fills |
+| [test_vertex_primitives.c](../../src/gallium/mesa/poulsback/tests/test_vertex_primitives.c) | The primitives `poulsback_vertex.c` emits, read back as the GPU fetches them and compared with the GL reference for every primitive type, count and index form ([cases](#larger-fixtures)) |
+| [test_raster_state.c](../../src/gallium/mesa/poulsback/tests/test_raster_state.c) | The rasterizer states a draw may have: one without a path is refused under its own name; polygon mode LINE and POINT per triangle draw; points and lines, one pixel or wide, into a depth-only framebuffer as triangles go, an adjacency primitive refused as on a colour target |
+| [test_draw_runs.c](../../src/gallium/mesa/poulsback/tests/test_draw_runs.c) | Sub-draws and open calls through the context's real `gpu_draw` and `gpu_operation` ([cases](#larger-fixtures)) |
+| [test_depth_copy.c](../../src/gallium/mesa/poulsback/tests/test_depth_copy.c) | Which depth blits take the packed copy, and the vertex-elements state's admission |
+| [test_polygon_stipple.c](../../src/gallium/mesa/poulsback/tests/test_polygon_stipple.c) | `GL_POLYGON_STIPPLE`: the pattern's sampler unit, program variant and texture, and when the texture is written |
+| [test_query_mask.c](../../src/gallium/mesa/poulsback/tests/test_query_mask.c) | A colour-masked draw under an occlusion query keeps its tag and is counted |
+| [test_fanout.c](../../src/gallium/mesa/poulsback/tests/test_fanout.c) | Framebuffer admission and context destruction |
+| [test_point_sprite.c](../../src/gallium/mesa/poulsback/tests/test_point_sprite.c) | A point sprite's coordinate by `sprite_coord_mode`, a line's width word, and `GL_COORD_REPLACE`'s program variant and the units a draw replaces |
+| [test_two_sided_flat.c](../../src/gallium/mesa/poulsback/tests/test_two_sided_flat.c) | Flat shading of every colour a fragment program reads: primary, secondary and back |
+| [test_flat_inputs.c](../../src/gallium/mesa/poulsback/tests/test_flat_inputs.c) | The inputs a flat draw takes from each primitive's provoking vertex, over programs with the dataflow of Mesa's fixed-function ones (unlit, directional and positional lights, a local viewer) and GLSL shapes that share a colour input with another output |
+| [test_flat_cache.c](../../src/gallium/mesa/poulsback/tests/test_flat_cache.c) | A flat draw's verdict, canonical list and gathered rows kept over buffers that keep their write counts ([cases](#larger-fixtures)) |
+| [test_stencil_scissor.c](../../src/gallium/mesa/poulsback/tests/test_stencil_scissor.c) | A stencil update under a draw mask smaller than the target takes the stencil punch-through variant |
+| [test_frame_textures.c](../../src/gallium/mesa/poulsback/tests/test_frame_textures.c) | The open frame's room for a new texture: its 96 holds and the deleted textures it still samples, each miss counted by its cause, and an operation of every advertised unit fitting its capture |
+| [test_frame_gpu.c](../../src/gallium/mesa/poulsback/tests/test_frame_gpu.c) | GPU-shaded and CPU draws through the frame writer on fake BOs: TA entries, state records, PDS, programs, indices, BO lists, mip passes and their raster-only jobs, split chains, region frames, the unchanged-planes, discarded and depthless store skips (ISP depth and stencil writes, loads, chains) with the kernel's `NOSTORE_SPLIT`, and without it every store bit kept, and transactional refusals |
+| [test_blitter_fs.c](../../src/gallium/mesa/poulsback/tests/test_blitter_fs.c) | Mesa-built shaders (util_blitter's, fixed-function and application shapes) through `poulsback_nir_from_tgsi` and both backends, and the fragment program cache's keys |
+| [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp) | Backend word evaluation against Mesa's NIR evaluation for a supplied shader corpus; built with the set, run on a corpus; `make check` runs it on the shaders that state a count ([`fs-pins`](#quality-gates)) |
+
+A NIR/model comparison has host scope, separate from device execution or API conformance.
+
+#### Larger fixtures
+
+`test_private_mip.c` checks:
+
+- private mip storage, renames under an open frame, the texture binding cache, shadows and aprons,
+  and slices;
+- capacity refusals kept or dropped by name;
+- the depth entry's validity across a window frame's parts and after a split chain given up;
+- the [discarded window depth](../internals/mesa/frames.md#discarded-window-depth) at EGL's swap
+  (Z-free and chain parts store; on a kernel without `NOSTORE_SPLIT` the swap's ZLSCTL is GLX's);
+- the fence system calls a job costs.
+
+`test_vertex_primitives.c` also checks:
+
+- client arrays whose span no frame copies drawn whole by gathered slices;
+- flat draws whose colour element each corner fetches from its primitive's provoking vertex, both
+  conventions, and those that keep their plan (one colour per primitive, a current or instanced
+  colour, points, polygon mode LINE);
+- direct index lists, the bytes they mark as read, their range checks and a robust context's index
+  copies, made before the range is read;
+- a robust context's draws past its vertex or index buffer refused before any list, every fetched
+  row inside the buffer.
+
+`test_draw_runs.c` checks:
+
+- runs, their capacity fallbacks and bounds;
+- a split slice gathered when its span copy fits no frame;
+- a refused sub-draw skipped under its own name;
+- what ends open calls, and open calls of user pointers drawn from their copies;
+- `draw`'s answers to a call's arguments, and the context flags;
+- the NPOT box route;
+- the linear coordinate bias route (its vertex words, and the NPOT units whose reads drop the USE
+  map and stay the PDS's).
+
+`test_flat_cache.c` checks that what a flat draw keeps is:
+
+- equal to the same draws without the cache, scanned and uploaded once;
+- computed again after a write of the vertex or index buffer (stale entries given up) and after each
+  key field changed alone (start, bias, convention, buffer offset, element layout, restart, colour
+  inputs);
+- never kept for a mapped vertex or index buffer or user memory.
+
+It also checks that a split plan's partial slices stream their rows, that the oldest of 64 shapes is
+given up, and that no reference is held on the app's buffers.
+
+#### Fixture rules
+
+The Gallium fixture set is every `test()` of tests/meson.build, each with its `args`
+(`poulsback-vertex-upload` has five: no argument, `destroy`, `stream`, `failed-fence` and
+`contexts`), `poulsback-frame-gpu`
+([test_frame_gpu.c](../../src/gallium/mesa/poulsback/tests/test_frame_gpu.c)) and
+`poulsback-blitter-shaders`
+([test_blitter_fs.c](../../src/gallium/mesa/poulsback/tests/test_blitter_fs.c)) among them.
+
+Two rules hold for it:
+
+- **One selfcheck mode on both sides.** The fixture objects compile with the `-DPOULSBACK_SELFCHECK`
+  value of the driver archive they link: the overlay's
+  [meson.build](../../src/gallium/mesa/poulsback/meson.build) sets it once (`poulsback_selfcheck`, 0
+  for the product archive) for the library and every fixture.
+
+    A checked archive (1) runs the fixtures' selfcheck cases; with the product archive they compile
+    out as the archive does.
+
+    A source alone defaults to 1 ([poulsback_selfcheck.h](../../src/raster/poulsback_selfcheck.h));
+    a fixture compiled so and linked with the product archive would run its selfcheck cases against
+    code without them.
+
+- **No known failure.** A Mesa, raster or compiler change runs the whole set, and every
+  fixture passes at every commit. A failure has a cause and is fixed with the change; it is
+  never carried as stale or as unchanged from the base.
+
+The [Mesa package build](building.md#mesa) runs two of them with `build-tests` off
+(`poulsback-glvnd-patch` and `poulsback-loader-refusal`, declared outside its `with_tests` block);
+Alpine's, without libglvnd, runs only the second.
+
+### Capability table
+
+`poulsback-captable` ([test_captable.c](../../src/gallium/mesa/poulsback/tests/test_captable.c))
+checks that every capability the published screen advertises is accepted: each legal GL use of each
+claim reaches the frame the kernel is given.
+
+The screen is the product's, made on the table's kernel
+([test_captable_kernel.c](../../src/gallium/mesa/poulsback/tests/test_captable_kernel.c)), which
+models the UAPI the userspace calls and grants every legal request, so a refusal the table sees is
+userspace's.
+
+The cases are generated from the screen itself (`is_format_supported`, its caps and shader caps): a
+claim added or dropped changes them on the next run. Each case builds the state of one use, draws
+one primitive (or clears, exports, imports or maps) and flushes.
+
+One meson test per section, in the suite `captable` (all of them take under a second):
+
+| Section | Cases |
+| --- | --- |
+| `F1-<target>`, `F2` | Every sampler-view claim (1D, 2D, cube, 3D; rect) at a power-of-two and an NPOT size, one level and a chain, every min and mag filter and wrap, read by an implicit-LOD fragment read |
+| `F3-<target>` | The same claims with LOD bias at the published limit, a shader bias, LOD clamps, base and max level, swizzles, a border colour, a projected read and mixed wraps |
+| `F4-<target>` | Depth sampler views: every compare function, filters and sizes, and the depth modes |
+| `V1-<target>` | F1's claims read by the vertex stage at an explicit LOD |
+| `R1-<target>`, `R2-<target>` | Every render-target claim at each size, level and face or slice: clears, a draw, and (R2) blend equations and factors, constant colour, colour masks, dither, alpha test and depth attachments |
+| `Z1-<target>` | Depth-stencil claims: depth functions and writes, stencil functions and operations, two-sided stencil, polygon offset and clears |
+| `D1-<target>` | Display-target, scanout, shared and linear claims: created, exported as a dma-buf, imported and mapped |
+| `B1`, `B2`, `B3` | Every vertex-buffer format at each stride, offset and source and indexed; every primitive mode, indexed and not, and 100000-vertex fans and loops; index spans and constant buffers at the published size |
+| `L1`, `L2` | Caps at their published limits (texture sizes and levels, line widths, point sizes and sprites, polygon stipple, fragment coordinates, every vertex buffer, occlusion queries, a robust context); depth-stencil targets past the draw-mask scratch and several contexts each drawing a long program |
+| `R3` | Rasterizer state: line stipple, polygon modes with culling, smooth points and lines, edge flags, clip planes as Mesa lowers them, polygon stipple and offset under LINE and POINT, flat shading |
+| `captable-claims` | The published screen's ledger dump against [captable-claims.txt](../../src/gallium/mesa/poulsback/tests/captable-claims.txt), the PCI ids aside |
+
+A case id is `SECTION/TARGET/FORMAT/key=value,...`.
+
+A case is accepted when:
+
+- no creation returned NULL;
+- no refusal site fired;
+- the context skipped nothing;
+- the frame was submitted.
+
+A case that is not accepted fails unless a row names it:
+
+- `tests/known-failing/<ID>`: a refusal or skip of a recorded defect;
+- `tests/limits/<ID>`: a legal creation refusal (GL_OUT_OF_MEMORY to the application), never a
+  skipped draw.
+
+Each file's name, its ID, is a short kebab-case description of the defect (such as `line-stipple`);
+the file starts with `# <ID>: <the defect>` lines and lists `case <glob>` lines.
+
+A row is added only with its defect written down, never to quiet a new failure; the fix of a row
+deletes its globs or its file.
+
+Two row errors fail the section:
+
+- XPASS: a case named by either kind of row is accepted;
+- STALE: a row names no case of the section.
+
+A run of cases a GLOB selects judges no row.
+
+Run one case alone, traced, with its id as a glob, from the Mesa build in `BUILD_DIR/gallium/<key>/mesa-build`:
+
+```sh
+POULSBACK_TRACE=1 src/gallium/drivers/poulsback/tests/poulsback-captable F1-2d \
+  ../mesa-source/src/gallium/drivers/poulsback/tests \
+  'F1-2d/2d/b8g8r8a8_unorm/size=64x64,levels=1,min=N,mag=L,wrap=REPEAT'
+```
+
+`--list SECTION` prints a section's case ids.
+
+A change to a claim changes `captable-claims`' result: write the new list with
+`poulsback-captable --dump`, less the `vendor_id`, `device_id` and `pci_*` lines, into
+captable-claims.txt in the same change.
+
+The strict/UBSAN `vertex`, `fs-backend`, `use-encode`, `isp-words`,
+`texture-layout`, `texture-words`, `pixel-pds` and `mte-state` C suites are
+runnable here through `tools/build-userspace.py`. For example:
+
+```sh
+python3 -I -B tools/build-userspace.py --build-target host \
+  --component vertex --component fs-backend --component use-encode
+```
+
+Their host results do not establish that an operation is connected to Mesa or
+has passed on the GPU. Use the [compiler](../internals/compiler/index.md) and
+[3D status](../hardware/3d.md#verification) boundaries when selecting device cases.
+
+The USE simulator (`tests/unit/sgx535_use_sim.c`) leaves a sample result pending until its wait
+instruction. An eighth outstanding read, a branch or the program's end with a read in flight stop
+the program ([FMAD fusion and reads](../internals/compiler/index.md)).
+
+The `fs-backend` suite runs a padded cube's read (`padded_cube_in_use`) on the simulator, whose
+texture unit is the stored cube, against a double-precision cube of the logical size: every face,
+tie, logical edge, gradient rate and chain level, with the words of the 2D and power-of-two cube
+reads held to their earlier hashes.
+
+It also runs the coordinate chain of a read the texture unit filters after a wrap in USE
+(`unit_filter_chain`): REPEAT into an apron copy and the MIRRORED_REPEAT fold, sizes 1 to 2046,
+exact centres, both seams and a float step past them, negative and large coordinates.
+
+The unit's linear weights at the sampled coordinate, less the map's 1/128-texel bias, equal GL's at
+the original one within 2^-11 per texel.
+
+`unit_clamp_bias` checks the clamped form: every read of such a unit (an unchanged smooth varying,
+a computed coordinate, a packed p and q, a flat varying) is a USE sample without `.skipinv` that
+reaches the unit `sgx535_fs_npot_bias_steps(n)` / 1024 texel higher on an NPOT axis of n texels
+(14 to 16, pinned at 37, 832, 900, 1000, 1280 and 2047) and unchanged on a POT one.
+
+### External API test selection
+
+`gles2.spec-to-case-map` and `gl21.spec-to-case-map` require a versioned specification-to-case
+mapping before claiming coverage. Retain:
+
+- specification revision and hashes;
+- suite commits, dependencies and build flags;
+- platform and context configuration;
+- advertised limits/extensions;
+- full enumerated case names, selection hashes and a reason for each exclusion.
+
+Include required behavior absent from a suite as explicit project tests. A family name or a passing
+sample cannot substitute for that enumeration.
+
+The [Khronos GLES registry](https://registry.khronos.org/OpenGL/index_es.php) provides GLES 2.0 and
+GLSL ES 1.00 specifications. The
+[desktop GL registry](https://registry.khronos.org/OpenGL/index_gl.php) supplies the OpenGL and
+shading-language specifications.
+
+Use the exact revisions selected by the contract, rather than silently moving to a newer API.
+
+[VK-GL-CTS](https://github.com/KhronosGroup/VK-GL-CTS) contains Khronos graphics API tests and
+documents its result logs, including embedded comparison images. Select an applicable GLES package.
+
+For OpenGL 2.1, establish which GL CTS cases actually apply and supplement them with pinned Piglit
+and explicit legacy requirements; the current CTS package must not be assumed to certify that older
+target.
+
+Mesa recommends applicable Piglit/dEQP regression checks in its
+[submission guide](https://docs.mesa3d.org/submittingpatches.html), and lists testing utilities in
+its [utilities guide](https://docs.mesa3d.org/utilities.html).
+
+These references identify specifications and test tools. Acceptance also requires a pinned, complete
+runtime case enumeration.
+
+External suite binaries and complete external test-name files are not bundled with this repository.
+Smoke and regression selections do not substitute for the complete lists.
+
+A result binds one exact commit and the board that produced it; host results keep their own scope.
+
+### Hardware and API stages
+
+The hardware stages build on each other: bootstrap, offscreen rasterization, repeated depth-tested
+frames, EGL, Xorg and gears. Each stage requires its own inputs, complete output, completion and
+retirement evidence.
+
+Full API qualification covers the areas below and is separate from those stage results.
+
+- Launch and numerical/control-flow semantics
+- Geometry, rasterization and sampling
+- Render targets and fragment state
+- API errors, objects, contexts and synchronization
+- Complete selection and repeated frames
+- Desktop GL legacy behavior and additional features
+
+Mesa may lower API behavior to programmable hardware; qualification checks the required observable
+semantics and the actual hardware path.
+
+Retain renderer, loaded library/module and shader/resource identities, raw framebuffer readback,
+comparison criteria and suite logs.
+
+Test rejected input and allocation failures, context isolation, sharing, ordered fences and
+destruction under load.
+
+No software renderer or hidden CPU raster fallback closes a hardware case.
+
+Use deterministic scenes with numbered moving frames, texture/depth/blend changes and sampled or
+failed framebuffer PNGs.
+
+Fullscreen glxgears is useful for visible presentation and application regression, but does not
+verify all shader or API behavior.
+
+Mandatory skips, crashes, known driver failures and XFAIL results stay open; changing their label
+does not satisfy required behavior. A bounded scene result must not advertise the complete target
+API; formal Khronos certification is also a separate process.
+
+<a id="wayland-research"></a>
+
+### Wayland verification
+
+In an Xwayland session record the X client renderer separately from the compositor's
+backend, renderer and enabled outputs. For a video surface, verify decode output, plane
+assignment or composition, and release as separate outcomes. The
+[desktop guide](../using/desktops.md) and [playback guide](../using/playback.md) describe those paths.
+
+Record the compositor and client versions, the [desktop configuration](../using/desktops.md),
+protocols, negotiated formats and modifiers, synchronization model, loaded libraries and renderer
+identities.
+
+Test the client and compositor independently: a GPU client with a software compositor, or the
+reverse, does not qualify the complete accelerated path. A nested compositor does not qualify direct
+KMS presentation.
+
+Exercise dma-buf import, acquire/release ordering, buffer reuse, damage, opaque and alpha
+composition, scrolling, resize, occlusion and client disconnect.
+
+Include invalid layouts and allocation/import failures. Check VT/session changes and compositor
+teardown for scanout lifetime and resource leaks. Retain reference images, raw captures, protocol
+traces, kernel events and resource accounting.
+
+Use the [Wayland protocol](https://wayland.freedesktop.org/docs/html/apa.html) to distinguish frame
+pacing from buffer release. A frame callback is a drawing hint, not proof of presentation or
+retirement; also honor negotiated release fences when explicit synchronization is used.
+
+CPU rendering to `wl_shm` may test protocol behavior within its CPU scope. Keep the test selection
+and its output oracle with each result.
+
+## Offscreen rasterization
+
+Frames reach the GPU through the
+[GPU engine](../internals/kernel/engine.md#p3-engine) and are checked on the device.
+
+## Video
+
+The [video component](../internals/video/va-driver.md) owns firmware, descriptor and transport interfaces.
+This procedure covers MPEG-2, the other decoded profiles and video processing.
+
+### CPU checks
+
+These components of the CPU runner run strict and UBSAN tests. Their suites check layouts,
+boundaries, transactional rejection and ring expectations.
+
+| Component | Suite |
+| --- | --- |
+| `msvdx-proto` | [message, stream and ring](../../tests/unit/test_msvdx_proto.c) (every vector of `tests/vectors/msvdx-video`) |
+| `msvdx-firmware` | [firmware parser](../../tests/unit/test_msvdx_firmware.c) |
+| `msvdx-s3` | [S3 state check](../../tests/unit/test_msvdx_s3.c) (the RENDEC re-read sequences of the recorded runs, every HOLD case and the recovery cap) |
+| `msvdx-hw` | [firmware loader, rings and reset](../../tests/kernel/test_msvdx_hw.c) |
+
+```sh
+python3 -I -B tools/build-userspace.py --build-target host \
+  --component msvdx-proto --component msvdx-firmware --component msvdx-s3 \
+  --component msvdx-hw
+```
+
+Tests check:
+
+- exact layouts/lengths and noncanonical packets;
+- descriptor bounds;
+- transactional stream failure;
+- ownership/epoch/access/range/alias errors;
+- 10,000 independently checked ring-index states.
+
+Firmware plans have per-word bank/coverage oracles.
+
+The loader suite runs the module's own loader and built-in image on a register model: every word at
+its place and read back, and an error for:
+
+- a word that reads back wrong;
+- a busy RAM window or core register port;
+- a missing or wrong signature;
+- a bad ring size.
+
+See [building](building.md) for execution and retained result reports.
+
+The register model runs no firmware. Device consumption,
+completion and decoded planes are checked by the hardware stages below.
+
+### MPEG-2 checks
+
+Freeze `mpeg2.profile-matrix` first: advertised codec/profile/level, dimensions, chroma, interlace,
+surface layout and performance configurations must have identified input streams and predetermined
+reference criteria.
+
+Retain each stream's original bytes, provenance, hash and reference-decoder identity.
+
+Resolution/frame-rate probes in the contract are experiments, not support promises. A filename,
+container label or a player choosing a codec is inadequate stream identification.
+
+Record expected coded pictures, pictures submitted by the frontend, completed decoded pictures and
+presented frames separately.
+
+Check the final picture at end-of-stream and after decoder drain against the selected stream's
+reference. A picture never submitted by the player is not evidence of a GPU decode drop.
+
+| Purpose | Contract case |
+| --- | --- |
+| Firmware/KMD pairing, MTX transport and completion | `mpeg2.firmware-pair` |
+| One independently known intra frame | `mpeg2.first-intra` |
+| Prediction and reference ordering | `mpeg2.prediction-sequences` |
+| Fields, crop, chroma and surface strides | `mpeg2.surface-layouts` |
+| Malformed input, resources and concurrent contexts | `mpeg2.decode-error-matrix` |
+| Truthful VA-API queries and configuration | `mpeg2.vaapi-configurations` |
+| Decode correctness followed by visible playback | `mpeg2.headless-then-visible` |
+| Declared realtime configurations and sustained playback | `mpeg2.playback-long` |
+
+Decoded-frame correctness requires authenticated firmware/host compatibility, owned command and
+frame resources, ring publication, actual device completion and certified release. Retain
+transport/events and resource accounting alongside every decoded plane.
+
+Compare coded and visible dimensions, crop, stride and plane offsets. Freeze defined samples,
+permitted device padding writes and forbidden guards; check every applicable Y/U/V sample and
+forbidden byte.
+
+Fix normative tolerance before hardware execution; disagreement between software IDCT
+implementations does not authorize an arbitrary blanket tolerance.
+
+Exercise malformed streams and failed allocation/publication as well as valid pictures. Keep primary
+decode and cleanup errors distinct; uncertain completion retains resources in HOLD.
+
+Check reference surfaces, context isolation and reuse only after their ownership and retirement
+conditions have been established.
+
+VA-API capabilities must describe actual supported configurations. Opening a VA driver, obtaining a
+capability string or software-decoding through a fallback cannot close hardware decode cells.
+
+### Visible playback and performance
+
+Prove headless output planes first, then present those same decoded surfaces. Retain PTS and frame
+IDs with submitted/completed/presented, duplicate and drop counters and an explicit presentation
+timebase.
+
+Save every correctness surface and its comparison; retain framebuffer PNGs and frame indexes
+according to the selected case's capture rule.
+
+Color conversion and presentation need their own comparison, so a visually plausible RGB screenshot
+cannot replace Y/U/V checks.
+
+The playback acceptance run plays each clip of its declared set on the hardware
+decode path and judges it by three limits:
+
+- no dropped or delayed frame after the first second;
+- at most 5 dropped frames in the first second, which are reported;
+- a wall-clock frame rate of at least 0.97 times the stream's media frame rate.
+
+A clip that leaves hardware decode, returns an error or stalls fails. MPEG-4 Part 2 under
+mpv is reported, not judged, because mpv decodes it in software ([MPEG-4 Part 2 under mpv](../using/playback.md#mpeg-4-part-2-under-mpv)).
+
+Decode corruption, late presentation and insufficient sustained throughput are different findings.
+Realtime claims require the specific advertised configuration to meet the contract under recorded
+CPU, memory and power-source conditions.
+
+AC transitions and thermal/kernel observations accompany latency and drop measurements under
+[diagnostic rules](diagnostics.md).
+
+Do not invent GPU utilization or watt readings when the device exposes no qualified counter.
+
+H.264 and VC-1 repeat the relevant profile, transport, plane, lifecycle and
+presentation gates in their own contract domains. Video processing is separate
+from decode.

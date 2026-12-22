@@ -31,11 +31,35 @@ Please report findings in older public snapshots too, naming the exact revision.
 You do not need to reproduce a suspected vulnerability on newer code or physical
 hardware before reporting a source finding.
 
-The [status pages](docs/status/README.md) describe implementation and
+The [supported configurations](docs/using/limits.md) describe implementation and
 qualification limits.
+
+Two known limits need no report ([isolation between clients](docs/using/limits.md#isolation-between-clients)):
+
+- Any local user who can open the render node can make the driver reset the GPU core, for
+  example with a job that runs past the job timeout or a stray GPU access in its own address
+  space. Every client with a job on the GPU at that moment, a display server's 2D blit
+  included, then loses its GPU access until it opens the device again; a client with a job
+  waiting in the engine loses its GL context (an X server's 2D turns off until X restarts, a
+  GL compositor's session has to restart);
+  and the memory the jobs on the GPU could reach stays held until reboot. Doing that more than
+  five times within 60 s, or past 16 held address spaces in a boot, stops 3D and 2D
+  acceleration for every client until reboot
+  ([recovery](docs/architecture/lifetime.md#sgx-recovery)); the display goes on without
+  acceleration.
+- A crafted 3D job can read pages of the shared parameter buffer that another client's scene
+  wrote, that client's transformed geometry.
+
+An effect beyond these, such as writing another client's memory, reading other data or crashing
+the kernel, is in scope.
 
 Findings in external Linux, Mesa or vendor components may need coordination with
 their maintainers; include the dependency identity so we can determine scope.
+
+**Kernel.** The kernel packages are Poulsback's own Linux 6.1.y build, with
+`poulsback.ko` in place of `gma500_gfx`. Fixes for upstream Linux vulnerabilities reach
+users only through new Poulsback kernel packages; a report that one is missing from the
+current packages is welcome. Upstream maintains Linux 6.1 until December 2027.
 
 ## What to include
 

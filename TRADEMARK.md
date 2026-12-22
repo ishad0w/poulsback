@@ -67,6 +67,16 @@ relationship in its packaging.
 These are integration recommendations; this policy does not require renaming
 kernel interfaces, UAPI identifiers or every compatibility path.
 
+## Third-party trademarks
+
+Intel and Atom are trademarks of Intel Corporation or its subsidiaries.
+PowerVR is a trademark of Imagination Technologies. OpenGL, OpenGL ES, EGL,
+Linux, Debian, Void, Alpine, Gentoo, Windows, Android, VAIO, Dell, Fujitsu,
+Cisco and other product, company and project names in the code and the
+documentation belong to their owners. They are used only to identify the
+hardware, software and systems concerned. Poulsback is an independent project.
+It is not affiliated with, endorsed by or sponsored by any of them.
+
 ## Official channels and questions
 
 [Support](SUPPORT.md) identifies the upstream website, public repository and

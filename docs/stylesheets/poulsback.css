@@ -1,0 +1,205 @@
+/* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
+/* SPDX-License-Identifier: MIT */
+/* The documentation site in the colours of the project's package repository page, softened for
+ * long reading: the same black page, light grey text, white headings, and the pink lighter in links. */
+
+[data-md-color-scheme="poulsback"] {
+  color-scheme: dark;
+  --pb-bg: #080809;
+  --pb-surface: #121216;
+  --pb-heading: #f2f1ed;
+  --pb-text: #d3d2cd;
+  --pb-muted: #a09fa9;
+  --pb-line: #2a2a31;
+  --pb-chip: #1f1f26;
+  --pb-pink: #f326df;
+  --pb-link: #ee7fe2;
+  --pb-yellow: #f5f444;
+
+  --md-hue: 240;
+  --md-default-bg-color: var(--pb-bg);
+  --md-default-fg-color: var(--pb-text);
+  --md-default-fg-color--light: var(--pb-muted);
+  --md-default-fg-color--lighter: #6f6e77;
+  --md-default-fg-color--lightest: #2a2a2f;
+  --md-primary-fg-color: var(--pb-bg);
+  --md-primary-fg-color--light: var(--pb-surface);
+  --md-primary-fg-color--dark: var(--pb-bg);
+  --md-primary-bg-color: var(--pb-heading);
+  --md-primary-bg-color--light: var(--pb-muted);
+  --md-accent-fg-color: var(--pb-yellow);
+  --md-accent-fg-color--transparent: rgba(245, 244, 68, 0.1);
+  --md-typeset-color: var(--pb-text);
+  --md-typeset-a-color: var(--pb-link);
+  --md-code-bg-color: var(--pb-surface);
+  --md-code-bg-color--light: var(--pb-surface);
+  --md-code-bg-color--lighter: var(--pb-surface);
+  --md-code-fg-color: var(--pb-text);
+  --md-footer-bg-color: var(--pb-bg);
+  --md-footer-bg-color--dark: var(--pb-bg);
+  --md-typeset-table-color: var(--pb-line);
+  --md-admonition-fg-color: var(--pb-text);
+  --md-admonition-bg-color: var(--pb-surface);
+
+  /* Syntax colours for the dark code background (Material's defaults are for light pages). */
+  --md-code-hl-color: rgba(243, 38, 223, 0.25);
+  --md-code-hl-color--light: rgba(243, 38, 223, 0.12);
+  --md-code-hl-number-color: var(--pb-yellow);
+  --md-code-hl-special-color: #ff6f9c;
+  --md-code-hl-function-color: var(--pb-pink);
+  --md-code-hl-constant-color: #b9a6ff;
+  --md-code-hl-keyword-color: #7aa7ff;
+  --md-code-hl-string-color: #7ee0a1;
+  --md-code-hl-name-color: var(--pb-text);
+  --md-code-hl-operator-color: var(--pb-muted);
+  --md-code-hl-punctuation-color: var(--pb-muted);
+  --md-code-hl-comment-color: #8d8c96;
+  --md-code-hl-generic-color: var(--pb-muted);
+  --md-code-hl-variable-color: #7fd4ff;
+}
+
+[data-md-color-scheme="poulsback"] .md-header,
+[data-md-color-scheme="poulsback"] .md-tabs {
+  border-bottom: 1px solid var(--pb-pink);
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset h1,
+[data-md-color-scheme="poulsback"] .md-typeset h2,
+[data-md-color-scheme="poulsback"] .md-header__title {
+  font-family: var(--md-code-font-family);
+  color: var(--pb-heading);
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset strong,
+[data-md-color-scheme="poulsback"] .md-typeset th {
+  color: var(--pb-heading);
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset a:hover,
+[data-md-color-scheme="poulsback"] .md-nav__link--active {
+  color: var(--pb-yellow);
+}
+
+/* Wide screens: the theme stops at 61rem, which cuts wide tables on a 16:9 display. */
+@media screen and (min-width: 76.25em) {
+  .md-grid {
+    max-width: min(94vw, 88rem);
+  }
+}
+
+/* The copy button of a code block, readable on the dark background before the pointer is on it. */
+[data-md-color-scheme="poulsback"] .md-code__button {
+  color: var(--pb-muted);
+}
+
+[data-md-color-scheme="poulsback"] .md-code__button:hover {
+  color: var(--pb-yellow);
+}
+
+/* Sections stand apart on the dark page: bolder subheadings and a tinted table header. */
+[data-md-color-scheme="poulsback"] .md-typeset h3 {
+  color: var(--pb-heading);
+  font-weight: 700;
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset table:not([class]) th {
+  background-color: var(--pb-surface);
+}
+
+/* The menus step back behind the text; the current page stays yellow. */
+[data-md-color-scheme="poulsback"] .md-nav__link:not(.md-nav__link--active, :hover) {
+  color: var(--pb-muted);
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset h2 {
+  font-weight: 600;
+}
+
+/* Code inside a sentence sits on a rounded chip. */
+[data-md-color-scheme="poulsback"] .md-typeset :not(pre) > code {
+  padding: 0.15em 0.4em;
+  background-color: var(--pb-chip);
+  border-radius: 0.3rem;
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset pre > code {
+  border-radius: 0.3rem;
+}
+
+/* No ligatures: `->`, `!=` and `--` show the characters to type. */
+[data-md-color-scheme="poulsback"] code {
+  font-variant-ligatures: none;
+}
+
+/* Callouts in pastel: the colour marks the kind, the text stays the easiest thing to read. */
+[data-md-color-scheme="poulsback"] {
+  --pb-note: #8fb4f5;
+  --pb-tip: #86d3a8;
+  --pb-info: #c3a6f2;
+  --pb-warning: #ecc27a;
+  --pb-danger: #f0919b;
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset .admonition.note {
+  --pb-callout: var(--pb-note);
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset .admonition.tip {
+  --pb-callout: var(--pb-tip);
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset .admonition.info {
+  --pb-callout: var(--pb-info);
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset .admonition.warning {
+  --pb-callout: var(--pb-warning);
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset .admonition.danger {
+  --pb-callout: var(--pb-danger);
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset .admonition {
+  border-width: 0 0 0 0.2rem;
+  border-color: var(--pb-callout);
+  border-radius: 0.3rem;
+  font-size: 0.75rem;
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset .admonition > .admonition-title {
+  background-color: transparent;
+  color: var(--pb-callout);
+  margin-bottom: -0.4rem;
+}
+
+[data-md-color-scheme="poulsback"] .md-typeset .admonition > .admonition-title::before {
+  background-color: var(--pb-callout);
+}
+
+/* The logo: the cube beside the site's name, the wordmark over the home page's title. */
+.md-header__button.md-logo {
+  margin: 0;
+  padding: 0;
+}
+
+.md-header__button.md-logo img {
+  width: auto;
+  height: 1.65rem;
+}
+
+.md-typeset .pb-wordmark {
+  display: block;
+  width: min(100%, 656px);
+  margin: 0 auto 1.5rem;
+}
+
+/* The wordmark says the title: the heading stays for search and screen readers. */
+.md-typeset p:has(> .pb-wordmark) + h1 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}

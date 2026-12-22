@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 /* A CPU model of USSE words for host tests: its own decoder follows
- * docs/re/sgx535/usse-instruction-contracts.md independently of src/compiler's
- * encoder, prints each instruction in rev121's syntax and runs programs on one 2×2
+ * docs/re/findings/usse-instruction-contracts.md independently of src/compiler's
+ * encoder, prints each instruction as text and runs programs on one 2×2
  * quad. A model, not the hardware: transcendentals are the host's, F32 as C
  * float, no pipeline timing. */
 #ifndef POULSBACK_SGX535_USE_SIM_H
@@ -27,18 +27,69 @@ struct sgx535_sim_pixel {
 struct sgx535_sim {
     struct sgx535_sim_pixel pixel[4]; /* (0,0) (1,0) (0,1) (1,1), y down */
     uint32_t sa[128];
+    /* What ldad reads: dwords from GPU address memory_base. */
+    const uint32_t *memory;
+    uint32_t memory_base, memory_words;
+    /* What ldld and stld address: LOCAL_WORDS dwords from GPU address local_base. A pixel's
+     * address is its base register + the offset register's high half x its INSTANCE + the
+     * low half; PIPE is the quad's USE pipe, g17's value. */
+    uint32_t *local;
+    uint32_t local_base, local_words;
+    /* What stad (ST, AMODE absolute, one dword) writes: STORE_WORDS dwords from GPU address
+     * store_base, one address for every pixel (the loop programs' truncation witness). */
+    uint32_t *store;
+    uint32_t store_base, store_words;
+    uint32_t instance[4], pipe;
+    /* The quad's invalid (helper) instances: an instruction with .skipinv (w1 bit 23, every
+     * family but the flow controls) does not run there; one without it does. Zero: all valid. */
+    bool invalid[4];
+    bool skip; /* the running instruction carries .skipinv (internal) */
     sgx535_sim_sample sample;
     void *sample_data;
+    /* The smp being sampled, for the callback: its pixel (0-3), mode (0 none, 1 bias, 2
+     * replace, 3 gradients) and, for a mode other than 0, the LOD register as F32. */
+    unsigned smp_pixel, smp_lodm;
+    float smp_lod;
+    float
+        smp_grad[4]; /* mode 3: the four registers from the LOD one (dU/dx, dU/dy, dV/dx, dV/dy) */
     /* atst8's alpha compare reads STATE1 31:24 and 15:13 from its src2. */
     unsigned steps, max_steps;
+    unsigned store_state; /* local stores: 0 none pending, 1 pending, 2 idf issued */
+    /* Local loads in flight: their registers hold a NaN marker until the wdf that waits. */
+    unsigned loads;
+    struct {
+        uint8_t reg;
+        bool active[4];
+        uint32_t value[4];
+    } load[4];
+    /* Samples in flight (smp): READS of them, their result words in LANDING (a gamma read
+     * has two), each holding SAMPLE_MARKER until the wdf. */
+    unsigned reads, samples;
+    struct {
+        uint8_t reg;
+        bool pa;
+        bool active[4];
+        uint32_t value[4];
+    } landing[14];
     char error[96];
 };
 
-/* rev121's text for one instruction; false for words the model does not know. */
+/* The text of one instruction; false for words the model does not know. */
 bool sgx535_sim_text(uint32_t w0, uint32_t w1, char *text, size_t size);
 /* Runs to the instruction with END; false and sim->error on a word the model
  * does not know, a branch whose predicate differs between pixels, or
- * max_steps. Registers are 32-bit; F32 values are bit patterns in floats. */
+ * max_steps. Registers are 32-bit; F32 values are bit patterns in floats.
+ * Also an error, each a contract of the local accesses: a load without bpcache or
+ * predicated, an offset that is not a register, an address outside the local area, a
+ * load while a store is not fenced (idf, then wdf), a fifth load in flight (unverified: the
+ * compiler's group) and a program ending with a store not fenced or a load not waited
+ * for. A load's register holds LOCAL_LOAD_MARKER until the wdf. Of the samples: an eighth
+ * read in flight on the DRC, and a branch or the program's end with a read in flight; a
+ * sample's result words hold SAMPLE_MARKER until the wdf. DRC numbers are not modelled: every
+ * read counts toward the eight whatever its DRC, local loads are counted apart, and a wdf of
+ * any DRC lands all reads (the emitters use DRC 0 only). */
+#define SGX535_SIM_LOCAL_LOAD_MARKER UINT32_C(0x7fc0dead)
+#define SGX535_SIM_SAMPLE_MARKER UINT32_C(0x7fc0beef)
 bool sgx535_sim_run(struct sgx535_sim *, const uint32_t *words, uint32_t instruction_count);
 /* An SA word as F32. */
 float sgx535_sim_f32(uint32_t bits);

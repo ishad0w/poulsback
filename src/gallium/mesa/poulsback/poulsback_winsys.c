@@ -17,8 +17,7 @@ enum poulsback_drm_identity poulsback_drm_identify(int fd)
     if (!version)
         return POULSBACK_DRM_QUERY_FAILED;
 
-    /* The kernel string carries an explicit length. A prefix, embedded NUL,
-     * another DRM driver, or a missing name must never select this backend. */
+    /* the name has an explicit length, so a prefix or an embedded NUL must not match */
     if (version->name && version->name_len == (int)(sizeof(name) - 1) &&
         memcmp(version->name, name, sizeof(name) - 1) == 0)
         result = POULSBACK_DRM_NATIVE_UNQUALIFIED;

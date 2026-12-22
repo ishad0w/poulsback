@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+FROM docker.io/library/debian@sha256:139eacf457e4a322903c5ac9d5ac33da2b12bd1340e830124694a467a415a0d9 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bc binutils bison build-essential ca-certificates cpio flex gpg gpgv kmod \
+    libelf-dev libssl-dev openssl patch python3 xz-utils zstd \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /source
+COPY tools/fetch-kernel.py tools/kernel_source.py /source/tools/
+COPY kernel/linux/6.1.193/sources.lock.json kernel/linux/6.1.193/kernel.org-release.asc /source/kernel/linux/6.1.193/
+RUN python3 -I -B tools/fetch-kernel.py --output /kernel-inputs
+COPY kernel /source/kernel/
+COPY src /source/src/
+COPY include /source/include/
+COPY tools/build-kernel.py tools/build_targets.py tools/kernel_config.py /source/tools/
+COPY packaging/tools/build-kernel.sh /source/packaging/tools/
+COPY LICENSE NOTICES.md /source/
+COPY LICENSES /source/LICENSES/
+ARG JOBS=16
+RUN --network=none python3 -I -B tools/build-kernel.py \
+    --inputs /kernel-inputs --output /kernel-build --jobs "$JOBS"
+ARG SOURCE_REVISION
+RUN test -n "$SOURCE_REVISION" && mkdir /artifacts \
+    && cp /kernel-build/payload/boot/vmlinuz /artifacts/ \
+    && cp /kernel-build/payload/modules/*/kernel/drivers/gpu/drm/gma500/poulsback.ko /artifacts/ \
+    && cp /kernel-build/report.json /artifacts/build-report.json \
+    && dpkg-query -W > /artifacts/packages.tsv \
+    && printf '%s\n' "$SOURCE_REVISION" > /artifacts/source-revision.txt \
+    && tar -czf /artifacts/build-evidence.tar.gz -C /kernel-build \
+       kernel-build.log kernel-stack.json patch-1.log signature.log \
+    && cd /artifacts && sha256sum vmlinuz poulsback.ko build-report.json packages.tsv \
+       source-revision.txt build-evidence.tar.gz > SHA256SUMS
+
+FROM scratch AS artifacts
+ARG SOURCE_REVISION
+LABEL org.opencontainers.image.revision=$SOURCE_REVISION
+COPY --from=build /artifacts/ /

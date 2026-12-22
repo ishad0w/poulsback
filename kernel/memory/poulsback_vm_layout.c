@@ -3,22 +3,28 @@
 
 #include "poulsback_vm_layout.h"
 
-/* Device ranges (parameter buffer and kernel objects 0x30000000-0x33FFFFFF,
- * DPM tables 0x48000000-0x49FFFFFF, scene buffers 0x4C000000-0x4FFFFFFF, the
- * 2D scratch page 0xD0000000) lie outside every class and are never handed to
- * a BO. */
+/* An unmapped page follows every class, as every EMGD heap is its span less 0x1000, so a read or
+ * write past a class's last BO faults in the BIF instead of reaching the next range: GENERAL, PDS,
+ * DEPTH, PARAMETER and 2D give up their last page (GUARD). 2D ends the directory, but its addresses
+ * are 28-bit offsets from TWOD_REQ_BASE, so an overrun could wrap onto the scratch page. CODE is
+ * followed by unmapped space, and a guard there would keep a full-window code BO out of the last
+ * window. */
+#define GUARD POULSBACK_VM_PAGE
 static const struct {
 	sgx535_u64 start, end, max_bytes;
 } classes[POULSBACK_VM_CLASSES] = {
-	[POULSBACK_VM_GENERAL] = {0x60000000ULL, 0xD0000000ULL, 64ULL << 20},
-	[POULSBACK_VM_PDS] = {POULSBACK_VM_PDS_EXEC_BASE, POULSBACK_VM_3D_REQ_BASE, 1ULL << 20},
+	[POULSBACK_VM_GENERAL] = {0x60000000ULL, 0xD0000000ULL - GUARD, 64ULL << 20},
+	[POULSBACK_VM_PDS] = {POULSBACK_VM_PDS_EXEC_BASE, POULSBACK_VM_3D_REQ_BASE - GUARD,
+			      1ULL << 20},
 	[POULSBACK_VM_CODE] = {POULSBACK_VM_CODE_VA,
 			       POULSBACK_VM_CODE_VA +
 				       POULSBACK_VM_CODE_WINDOWS * POULSBACK_VM_CODE_BANK,
 			       POULSBACK_VM_CODE_BANK},
-	[POULSBACK_VM_DEPTH] = {0x50000000ULL, 0x60000000ULL, 16ULL << 20},
-	[POULSBACK_VM_2D] = {0xD0001000ULL, 0xE0000000ULL, 64ULL << 20},
-	[POULSBACK_VM_PARAMETER] = {0x34000000ULL, 0x40000000ULL, 1ULL << 20},
+	/* 20 MiB is our own limit (the ZLS constraint is the 256 MiB window) and holds the largest
+	 * draw-mask scratch: 2048 x 2048 pixels at 5 bytes (F32Z, then stencil). */
+	[POULSBACK_VM_DEPTH] = {0x50000000ULL, 0x60000000ULL - GUARD, 20ULL << 20},
+	[POULSBACK_VM_2D] = {0xD0001000ULL, 0xE0000000ULL - GUARD, 64ULL << 20},
+	[POULSBACK_VM_PARAMETER] = {0x34000000ULL, 0x40000000ULL - GUARD, 1ULL << 20},
 };
 
 enum poulsback_vm_status poulsback_vm_class_range(sgx535_u32 vm_class, sgx535_u64 *start,

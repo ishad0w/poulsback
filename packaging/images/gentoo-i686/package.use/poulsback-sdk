@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+# SDK USE (graphics_image and every later stage).
+x11-base/xorg-server minimal -elogind -udev
+media-libs/libva -X -vdpau wayland
+media-libs/libglvnd X
+sys-kernel/installkernel grub dracut

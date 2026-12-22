@@ -1,0 +1,839 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+
+/* tools/check-display-gtt.py compiles the installed oaktrail_device.c PM
+ * bodies with PCI, port, MMIO and panel models. */
+#include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "psb_intel_reg.h"
+#include "psb_reg.h"
+#include "oaktrail-bases.current.inc"
+#include "poulsback_teardown.h"
+
+typedef uint32_t u32;
+typedef uint16_t u16;
+typedef uint8_t u8;
+
+#include "oaktrail-state.current.inc"
+
+#define U32_MAX UINT32_MAX
+#define U16_MAX UINT16_MAX
+#define PCI_VENDOR_ID_INTEL 0x8086
+#define PCI_DEVFN(slot, function) (((slot) << 3) | (function))
+#define POULSBACK_ERRSITE(error) (error)
+#define FIELD(reg) mmio[(reg) / sizeof(u32)]
+#define BACKLIGHT_ON_EVENT 0xffff0000U
+#define BACKLIGHT_OFF_EVENT 0xffff0004U
+#define IS_MRST(dev) ((void)(dev), true)
+#define VIDEO (PSB_PWRGT_VID_DEC_MASK | PSB_PWRGT_VID_ENC_MASK)
+#define APM_ISLANDS (PSB_PWRGT_GFX_MASK | VIDEO)
+
+struct pci_dev;
+struct device {
+    struct pci_dev *pci;
+};
+struct pci_bus {
+    int domain;
+};
+struct pci_dev {
+    u16 vendor, device, subsystem_vendor, subsystem_device;
+    u8 revision;
+    struct pci_bus *bus;
+    struct device dev;
+};
+struct drm_device {
+    struct device *dev;
+};
+/* The islands' lock (poulsback_island_lock): never taken twice, counted. */
+struct mutex {
+    bool held;
+    unsigned int taken;
+};
+struct drm_psb_private {
+    struct drm_device dev;
+    struct psb_save_area regs;
+    u32 apm_reg, ospm_base;
+    u16 apm_base;
+    bool iLVDS_enable, is_lvds_on;
+    struct mutex poulsback_island_lock;
+    const struct psb_ops *ops;
+};
+
+static struct drm_psb_private owner;
+static unsigned int checks;
+static void mutex_lock(struct mutex *m)
+{
+    assert(!m->held);
+    m->held = true;
+    m->taken++;
+    checks++;
+}
+static void mutex_unlock(struct mutex *m)
+{
+    assert(m->held);
+    m->held = false;
+    checks++;
+}
+static struct pci_bus bus;
+static struct pci_dev gfx, host_bridge;
+static u32 mmio[0x80000 / sizeof(u32)], order[512];
+static unsigned int steps;
+static bool model_unknown;
+static struct {
+    u32 apm_base, ospm_base, selector;
+    u32 apm_cmd, apm_status, ospm_cmd, ospm_status;
+    unsigned int config_ops, port_reads, port_writes, clock_writes, panel_steps, infos, warns;
+    /* the SGX registers the island power-up writes and its posted read */
+    u32 clock_offset, clock_value, clock_read;
+    unsigned int pipe_b_stops;
+    bool backlight_lit, config_error, cfg_locked, stall_port, stall_panel, dsm_fail;
+    bool pipe_b_stuck;
+    /* The ports the PUnit decodes (the bases it reports unless a test moves them). */
+    u16 apm_port, ospm_port;
+    char line[256];
+} model;
+
+#define CHECK(expr)                                                                                \
+    do {                                                                                           \
+        assert(expr);                                                                              \
+        checks++;                                                                                  \
+    } while (0)
+
+/* Advance the exact production polling predicates against a finite clock. */
+#define read_poll_timeout(op, value, stop, delay, budget, before, addr)                            \
+    ({                                                                                             \
+        CHECK((delay) > 0 && (budget) > 0 && !(before));                                           \
+        int poll_result = -ETIMEDOUT;                                                              \
+        for (unsigned int tick = 0; tick <= (budget) / (delay); tick++) {                          \
+            (value) = op(addr);                                                                    \
+            if (stop) {                                                                            \
+                poll_result = 0;                                                                   \
+                break;                                                                             \
+            }                                                                                      \
+        }                                                                                          \
+        poll_result;                                                                               \
+    })
+
+static struct pci_dev *to_pci_dev(struct device *dev)
+{
+    return dev->pci;
+}
+
+static struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
+{
+    CHECK(dev == &owner.dev);
+    return &owner;
+}
+
+static int pci_domain_nr(const struct pci_bus *pci_bus)
+{
+    return pci_bus->domain;
+}
+
+static struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned int number,
+                                                   unsigned int slot)
+{
+    CHECK(domain == bus.domain && !number && !slot);
+    return &host_bridge;
+}
+
+static void pci_cfg_access_lock(struct pci_dev *pci)
+{
+    CHECK(pci == &host_bridge && !model.cfg_locked);
+    model.cfg_locked = true;
+}
+
+static void pci_cfg_access_unlock(struct pci_dev *pci)
+{
+    CHECK(pci == &host_bridge && model.cfg_locked);
+    model.cfg_locked = false;
+}
+
+static void pci_dev_put(struct pci_dev *pci)
+{
+    CHECK(pci == &host_bridge && !model.cfg_locked);
+}
+
+static int pci_write_config_dword(struct pci_dev *pci, unsigned int offset, u32 value)
+{
+    CHECK(pci == &host_bridge && model.cfg_locked && offset == 0xd0);
+    model.config_ops++;
+    model.selector = value;
+    return model.config_error ? 1 : 0;
+}
+
+static int pci_read_config_dword(struct pci_dev *pci, unsigned int offset, u32 *value)
+{
+    CHECK(pci == &host_bridge && model.cfg_locked && offset == 0xd4);
+    model.config_ops++;
+    switch (model.selector) {
+    case 0xd0047a00U:
+        *value = model.apm_base;
+        break;
+    case 0xd0047800U:
+        *value = model.ospm_base;
+        break;
+    default:
+        CHECK(false);
+    }
+    return 0;
+}
+
+static int pcibios_err_to_errno(int value)
+{
+    return value ? -EIO : 0;
+}
+
+static u32 inl(u16 port)
+{
+    model.port_reads++;
+    if (port == model.ospm_port + PSB_PM_SSC)
+        return model.ospm_cmd;
+    if (port == model.ospm_port + PSB_PM_SSS)
+        return model.ospm_status;
+    if (port == model.apm_port + PSB_APM_CMD)
+        return model.apm_cmd;
+    if (port == model.apm_port + PSB_APM_STS)
+        return model.apm_status;
+    CHECK(false);
+    return U32_MAX;
+}
+
+static void outl(u32 value, u16 port)
+{
+    model.port_writes++;
+    if (port == model.ospm_port + PSB_PM_SSC) {
+        if (value & PSB_PWRGT_DISPLAY_MASK)
+            CHECK((!model.backlight_lit || model.dsm_fail) && !(FIELD(PP_STATUS) & PP_ON) &&
+                  !(FIELD(PIPEACONF) & PIPEACONF_ENABLE) &&
+                  !(FIELD(MRST_DPLL_A) & DPLL_VCO_ENABLE) &&
+                  !(FIELD(DSPACNTR) & DISPLAY_PLANE_ENABLE));
+        model.ospm_cmd = value;
+        if (!model.stall_port)
+            model.ospm_status = value & PSB_PWRGT_DISPLAY_MASK;
+    } else {
+        CHECK(port == model.apm_port + PSB_APM_CMD);
+        model.apm_cmd = value;
+        if (!model.stall_port)
+            model.apm_status = value & APM_ISLANDS;
+    }
+}
+
+static u32 vdc_read(struct drm_psb_private *p, u32 reg)
+{
+    CHECK(p == &owner && reg < sizeof(mmio) && !(model.ospm_status & PSB_PWRGT_DISPLAY_MASK));
+    if (reg == PP_STATUS && model.panel_steps && !model.stall_panel && !--model.panel_steps)
+        FIELD(PP_STATUS) = PP_READY | ((FIELD(PP_CONTROL) & POWER_TARGET_ON) ? PP_ON : 0);
+    return FIELD(reg);
+}
+
+static void vdc_write(struct drm_psb_private *p, u32 value, u32 reg)
+{
+    CHECK(p == &owner && reg < sizeof(mmio) && !(model.ospm_status & PSB_PWRGT_DISPLAY_MASK));
+    CHECK(steps < sizeof(order) / sizeof(order[0]));
+    order[steps++] = reg;
+    FIELD(reg) = value;
+    if (reg == PP_CONTROL)
+        model.panel_steps = 3;
+}
+
+static void backlight(struct drm_device *dev, bool on)
+{
+    CHECK(dev == &owner.dev);
+    CHECK(steps < sizeof(order) / sizeof(order[0]));
+    if (on)
+        CHECK((FIELD(PP_STATUS) & PP_ON) && !model.panel_steps &&
+              !(FIELD(PP_STATUS) & PP_SEQUENCE_MASK));
+    model.backlight_lit = on;
+    order[steps++] = on ? BACKLIGHT_ON_EVENT : BACKLIGHT_OFF_EVENT;
+}
+
+/* Without the Q550 method the backlight stays as it is. */
+static bool gma_acpi_backlight_power(struct drm_device *dev, bool on)
+{
+    if (model.dsm_fail)
+        return false;
+    backlight(dev, on);
+    return true;
+}
+
+/* The SGX register file, reached only with the graphics island on. */
+static void sgx_write(struct drm_psb_private *dev_priv, u32 value, u32 offset)
+{
+    CHECK(dev_priv == &owner && !(model.apm_status & PSB_PWRGT_GFX_MASK));
+    model.clock_writes++;
+    model.clock_offset = offset;
+    model.clock_value = value;
+}
+
+static u32 sgx_read(struct drm_psb_private *dev_priv, u32 offset)
+{
+    CHECK(dev_priv == &owner && !(model.apm_status & PSB_PWRGT_GFX_MASK));
+    CHECK(model.clock_writes && offset == PSB_CR_CLKGATECTL);
+    model.clock_read++;
+    return model.clock_value;
+}
+
+static void drm_err(struct drm_device *dev, const char *format, ...)
+{
+    CHECK(dev == &owner.dev && format);
+}
+
+/* The last log line, formatted, for the reasons and the tester's lines. */
+static void log_line(struct drm_device *dev, const char *format, va_list args)
+{
+    CHECK(dev == &owner.dev && format);
+    vsnprintf(model.line, sizeof(model.line), format, args);
+}
+
+static void drm_info(struct drm_device *dev, const char *format, ...)
+{
+    va_list args;
+
+    va_start(args, format);
+    log_line(dev, format, args);
+    va_end(args);
+    model.infos++;
+}
+
+static void drm_warn(struct drm_device *dev, const char *format, ...)
+{
+    va_list args;
+
+    va_start(args, format);
+    log_line(dev, format, args);
+    va_end(args);
+    model.warns++;
+}
+
+static void msleep(unsigned int ms)
+{
+    CHECK(ms == 4 || ms == 8);
+}
+
+static void udelay(unsigned int us)
+{
+    CHECK(us == 150);
+}
+
+/* poulsback_hdmi.c's stop of pipe B (test_hdmi.c runs its body). */
+static void poulsback_hdmi_pipe_stop(struct drm_device *dev)
+{
+    CHECK(dev == &owner.dev && (FIELD(PIPEBCONF) & PIPEBCONF_ENABLE));
+    /* Pipe A is down before pipe B. */
+    CHECK(!(FIELD(PIPEACONF) & PIPEACONF_ENABLE));
+    model.pipe_b_stops++;
+    if (!model.pipe_b_stuck)
+        FIELD(PIPEBCONF) &= ~PIPEBCONF_ENABLE;
+}
+
+#define PSB_RVDC32(reg) vdc_read(dev_priv, (reg))
+#define PSB_WVDC32(value, reg) vdc_write(dev_priv, (value), (reg))
+#define PSB_RSGX32(reg) sgx_read(dev_priv, (reg))
+#define PSB_WSGX32(value, reg) sgx_write(dev_priv, (value), (reg))
+#include "oaktrail-pm.current.inc"
+
+/* oaktrail_lvds.c's DPMS power step over the same panel model. */
+struct gma_encoder;
+struct psb_ops {
+    void (*lvds_bl_power)(struct drm_device *dev, bool on);
+};
+static const struct psb_ops lvds_ops = {.lvds_bl_power = backlight};
+static bool gma_power_begin(struct drm_device *dev, bool force)
+{
+    CHECK(dev == &owner.dev && force);
+    return true;
+}
+static void gma_power_end(struct drm_device *dev)
+{
+    CHECK(dev == &owner.dev);
+}
+#define REG_READ(reg) PSB_RVDC32(reg)
+#define REG_WRITE(reg, value) PSB_WVDC32((value), (reg))
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter" /* the encoder, as in Linux */
+#include "oaktrail-lvds-power.current.inc"
+#pragma GCC diagnostic pop
+
+static void reset(bool panel)
+{
+    bus.domain = 1;
+    gfx = (struct pci_dev){
+        .vendor = 0x8086,
+        .device = 0x4102,
+        .subsystem_vendor = 0x10cf,
+        .subsystem_device = 0x16b5,
+        .revision = 4,
+        .bus = &bus,
+        .dev = {.pci = &gfx},
+    };
+    host_bridge = (struct pci_dev){.vendor = 0x8086, .device = 0x4110, .revision = 4};
+    owner = (struct drm_psb_private){
+        .dev = {.dev = &gfx.dev},
+        .iLVDS_enable = true,
+        .is_lvds_on = panel,
+    };
+    memset(mmio, 0, sizeof(mmio));
+    model.apm_base = model.apm_port = 0x1180;
+    model.ospm_base = model.ospm_port = 0x1100;
+    model.apm_cmd = 0x70;
+    model.ospm_cmd = 0x40;
+    model.selector = model.apm_status = model.ospm_status = 0;
+    model.config_ops = model.port_reads = model.port_writes = model.clock_writes =
+        model.clock_read = 0;
+    model.panel_steps = model.infos = model.warns = 0;
+    model.line[0] = 0;
+    model.pipe_b_stops = 0;
+    model.pipe_b_stuck = false;
+    model.dsm_fail = false;
+    model_unknown = false;
+    model.backlight_lit = true;
+    model.config_error = model.cfg_locked = model.stall_port = model.stall_panel = false;
+    FIELD(PP_CONTROL) = panel ? POWER_TARGET_ON : 0;
+    FIELD(PP_STATUS) = PP_READY | (panel ? PP_ON : 0);
+    FIELD(DSPACNTR) = 0xd8000000U;
+    FIELD(PIPEACONF) = (u32)PIPEACONF_ENABLE;
+    FIELD(MRST_DPLL_A) = (u32)DPLL_VCO_ENABLE;
+    FIELD(DSPASURF) = 0x10000;
+    FIELD(DSPALINOFF) = 0x200;
+    steps = 0;
+}
+
+/* Another Oak Trail board: its own identity and PUnit ports, with or without an
+ * LVDS panel (without one, pipe A is the firmware's, lit or not). */
+static void other_board(bool lvds, bool pipe_a_lit)
+{
+    gfx.device = 0x4100;
+    gfx.subsystem_vendor = 0x1234;
+    gfx.subsystem_device = 0x5678;
+    gfx.revision = 2;
+    host_bridge.revision = 2;
+    model.apm_base = model.apm_port = 0x1080;
+    model.ospm_base = model.ospm_port = 0x1000;
+    owner.iLVDS_enable = lvds;
+    if (lvds)
+        return;
+    owner.is_lvds_on = false;
+    model.backlight_lit = false;
+    FIELD(PP_CONTROL) = 0;
+    FIELD(PP_STATUS) = 0;
+    FIELD(DSPACNTR) = pipe_a_lit ? 0xd8000000U : 0;
+    FIELD(PIPEACONF) = pipe_a_lit ? (u32)PIPEACONF_ENABLE : 0;
+    FIELD(MRST_DPLL_A) = pipe_a_lit ? (u32)DPLL_VCO_ENABLE : 0;
+}
+
+/* The load's ports, then counters from zero. */
+static void load(void)
+{
+    oaktrail_power_bases(&owner.dev);
+    CHECK(owner.apm_base == model.apm_base && owner.ospm_base == model.ospm_base);
+    CHECK(!model.warns && model.infos == 2);
+    model.port_reads = model.infos = 0;
+}
+
+/* A load that finds no usable ports: the reason in one warning, nothing set. */
+static void refused(const char *reason)
+{
+    oaktrail_power_bases(&owner.dev);
+    CHECK(!owner.apm_base && !owner.ospm_base && !owner.apm_reg);
+    CHECK(model.warns == 1 && strstr(model.line, reason) && strstr(model.line, "sleep off"));
+    CHECK(!oaktrail_sleep_supported(&owner.dev) && !model.port_writes && !steps);
+    model.warns = 0;
+}
+
+/* Admission: any Oak Trail board whose ports were read through the Lincroft
+ * host bridge and checked at load; the Q550/C must report its own ports. */
+static void admission(void)
+{
+    reset(true);
+    CHECK(!oaktrail_sleep_supported(&owner.dev));
+    oaktrail_power_bases(&owner.dev);
+    CHECK(owner.apm_base == Q550_APM_BASE && owner.ospm_base == Q550_OSPM_BASE);
+    CHECK(model.config_ops == 4 && model.port_reads == 2 && !model.port_writes && !model.warns);
+    CHECK(model.infos == 2 && strstr(model.line, "qualified (Q550/C)"));
+    CHECK(oaktrail_sleep_supported(&owner.dev));
+    /* The gate is the ports, not the identity or the panel. */
+    gfx.subsystem_device++;
+    owner.iLVDS_enable = false;
+    CHECK(oaktrail_sleep_supported(&owner.dev));
+
+    for (int lvds = 0; lvds < 2; lvds++) {
+        reset(true);
+        other_board(lvds, false);
+        oaktrail_power_bases(&owner.dev);
+        CHECK(owner.apm_base == 0x1080 && owner.ospm_base == 0x1000 && !model.warns);
+        CHECK(strstr(model.line, "APM 0x1080 OSPM 0x1000; system sleep enabled, unqualified"));
+        CHECK(oaktrail_sleep_supported(&owner.dev));
+    }
+    /* The Lincroft host bridge at any revision, logged. */
+    reset(true);
+    host_bridge.revision = 9;
+    oaktrail_power_bases(&owner.dev);
+    CHECK(oaktrail_sleep_supported(&owner.dev));
+
+    /* Another host bridge: nothing written to it. */
+    reset(true);
+    host_bridge.device = 0x4115;
+    refused("no Oak Trail message port");
+    CHECK(!model.config_ops);
+    reset(true);
+    host_bridge.vendor = 0x1022;
+    refused("no Oak Trail message port");
+    CHECK(!model.config_ops);
+    reset(true);
+    model.config_error = true;
+    refused("no Oak Trail message port");
+    CHECK(model.config_ops == 1);
+    /* Ports out of range, or one port for both. */
+    const u32 bad[][2] = {
+        {0, 0x1000}, {0x1080, 0}, {0xfffe, 0x1000}, {0x1080, 0xfffe}, {0x1080, 0x1080}};
+    for (unsigned int i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        reset(true);
+        other_board(true, false);
+        model.apm_base = bad[i][0];
+        model.ospm_base = bad[i][1];
+        refused("ports out of range");
+        CHECK(!model.port_reads);
+    }
+    /* The Q550/C with other ports is not the Q550/C. */
+    reset(true);
+    model.ospm_base = model.ospm_port = 0x1000;
+    refused("not the Q550/C's ports");
+    /* Status ports that read all ones are not the PUnit's. */
+    reset(true);
+    other_board(true, false);
+    model.apm_status = U32_MAX;
+    refused("island status unreadable");
+    reset(true);
+    other_board(false, false);
+    model.ospm_status = U32_MAX;
+    refused("island status unreadable");
+    bool unknown = false;
+    CHECK(oaktrail_sleep_ports(&owner.dev, false, &unknown) == -ENODEV && !unknown);
+    CHECK(oaktrail_power_down(&owner.dev) == -ENODEV && oaktrail_power_up(&owner.dev) == -ENODEV);
+    CHECK(oaktrail_display_island(&owner.dev, false) == -ENODEV);
+    CHECK(!model.port_writes && !steps);
+}
+
+/* Before S3: bases re-read, display on, video off; a video island on refuses
+ * with no write; an unreadable or moved port is unknown. */
+static void ports_before_sleep(void)
+{
+    bool unknown = false;
+    reset(true);
+    load();
+    model.apm_status = VIDEO;
+    CHECK(!oaktrail_sleep_ports(&owner.dev, false, &unknown) && !unknown);
+    CHECK(model.port_reads == 2 && !model.port_writes && !model.infos);
+    model.apm_status = PSB_PWRGT_VID_ENC_MASK;
+    CHECK(oaktrail_sleep_ports(&owner.dev, false, &unknown) == -EBUSY && !unknown);
+    CHECK(!model.port_writes);
+    model.apm_status = VIDEO;
+    model.ospm_status = PSB_PWRGT_DISPLAY_MASK;
+    CHECK(oaktrail_sleep_ports(&owner.dev, false, &unknown) == -EIO && unknown);
+    unknown = false;
+    model.ospm_status = 0;
+    model.apm_status = U32_MAX;
+    CHECK(oaktrail_sleep_ports(&owner.dev, false, &unknown) == -EIO && unknown);
+    unknown = false;
+    model.apm_status = VIDEO;
+    model.apm_base = 0x1200;
+    const unsigned int reads = model.port_reads;
+    CHECK(oaktrail_sleep_ports(&owner.dev, false, &unknown) == -ENODEV && unknown);
+    unknown = false;
+    model.apm_base = Q550_APM_BASE;
+    model.config_error = true;
+    CHECK(oaktrail_sleep_ports(&owner.dev, true, &unknown) == -EIO && unknown);
+    CHECK(model.port_reads == reads && !model.port_writes && !steps);
+}
+
+/* After S3: video islands the PUnit returned on go off again (bounded); off
+ * ones are not written; a stalled or unreadable status is unknown. */
+static void ports_after_resume(void)
+{
+    bool unknown = false;
+    reset(true);
+    load();
+    model.apm_status = VIDEO;
+    CHECK(!oaktrail_sleep_ports(&owner.dev, true, &unknown) && !unknown);
+    CHECK(!model.port_writes && model.infos == 1);
+    model.apm_status = 0;
+    model.apm_cmd = 0x40;
+    CHECK(!oaktrail_sleep_ports(&owner.dev, true, &unknown) && !unknown);
+    CHECK(model.port_writes == 1 && model.apm_cmd == (0x40 | VIDEO) && model.infos == 3);
+    CHECK((model.apm_status & VIDEO) == VIDEO);
+    model.apm_status = 0;
+    model.stall_port = true;
+    CHECK(oaktrail_sleep_ports(&owner.dev, true, &unknown) == -ETIMEDOUT && unknown);
+    unknown = false;
+    model.ospm_status = U32_MAX;
+    const unsigned int writes = model.port_writes;
+    CHECK(oaktrail_sleep_ports(&owner.dev, true, &unknown) == -EIO && unknown);
+    CHECK(model.port_writes == writes && !steps && !model.clock_writes);
+    oaktrail_sleep_islands_note(&owner.dev);
+    CHECK(model.port_reads && model.infos == 5 && model.port_writes == writes);
+}
+
+static void panel_cycle(bool on)
+{
+    bool unknown = false;
+    reset(on);
+    oaktrail_power_bases(&owner.dev);
+    model.apm_status = VIDEO;
+    CHECK(!oaktrail_sleep_ports(&owner.dev, false, &unknown));
+    CHECK(!oaktrail_save_display_registers(&owner.dev) && !steps && !model.port_writes);
+    /* The display island's off request is written whole, as the vendor's. */
+    CHECK(!oaktrail_power_down(&owner.dev) && model.ospm_cmd == PSB_PWRGT_DISPLAY_MASK);
+    CHECK(order[0] == BACKLIGHT_OFF_EVENT && !model.backlight_lit);
+    if (on)
+        CHECK(order[1] == PP_CONTROL);
+    const unsigned int plane = on ? 2 : 1;
+    CHECK(steps == plane + 4);
+    CHECK(order[plane] == DSPACNTR && order[plane + 1] == DSPASURF &&
+          order[plane + 2] == PIPEACONF && order[plane + 3] == MRST_DPLL_A);
+    CHECK(!oaktrail_power_up(&owner.dev) && !model.ospm_cmd);
+    /* The island alone (the overlay's cycle): no panel or pipe step, the off
+     * request still whole. */
+    const unsigned int blanked = steps;
+    model.ospm_cmd = 0x30;
+    CHECK(!oaktrail_display_island(&owner.dev, false) && model.ospm_cmd == PSB_PWRGT_DISPLAY_MASK);
+    model.ospm_cmd = 0x30;
+    CHECK(!oaktrail_display_island(&owner.dev, true) && model.ospm_cmd == 0x30);
+    model.ospm_cmd = 0;
+    CHECK(steps == blanked);
+    model.backlight_lit = true;
+    CHECK(!oaktrail_sleep_blank(&owner.dev) && steps == plane + 5);
+    CHECK(order[steps - 1] == BACKLIGHT_OFF_EVENT && !model.backlight_lit);
+    if (on) {
+        const unsigned int firmware = steps;
+        FIELD(PP_CONTROL) = POWER_TARGET_ON;
+        FIELD(PP_STATUS) = PP_ON | PP_READY;
+        FIELD(PIPEACONF) = PIPEACONF_ENABLE;
+        FIELD(DSPACNTR) = DISPLAY_PLANE_ENABLE;
+        FIELD(DSPASURF) = 0x30000;
+        CHECK(!oaktrail_sleep_blank(&owner.dev) && steps == firmware + 6);
+        CHECK(order[firmware] == BACKLIGHT_OFF_EVENT && !FIELD(DSPASURF));
+    }
+    CHECK(!oaktrail_restore_display_registers(&owner.dev));
+    CHECK(owner.is_lvds_on == on && FIELD(DSPASURF) == 0x10000 && FIELD(DSPALINOFF) == 0x200);
+    CHECK(model.backlight_lit == on);
+    CHECK(order[steps - 1] == (on ? BACKLIGHT_ON_EVENT : PP_CONTROL));
+    /* Off and on for sleep, off and on alone. */
+    CHECK(!model.clock_writes && model.port_writes == 4);
+}
+
+/* Pipe B lit by a kernel booted before this one's image came back: stopped and
+ * verified, with pipe A lit or off; one that stays on fails the resume. */
+static void pipe_b_left_lit(bool pipe_a_lit)
+{
+    reset(true);
+    if (!pipe_a_lit) {
+        FIELD(PP_STATUS) = PP_READY;
+        FIELD(DSPACNTR) = FIELD(PIPEACONF) = FIELD(MRST_DPLL_A) = 0;
+    }
+    CHECK(!oaktrail_sleep_blank(&owner.dev) && !model.pipe_b_stops && !model.infos);
+    reset(true);
+    if (!pipe_a_lit) {
+        FIELD(PP_STATUS) = PP_READY;
+        FIELD(DSPACNTR) = FIELD(PIPEACONF) = FIELD(MRST_DPLL_A) = 0;
+    }
+    FIELD(PIPEBCONF) = PIPEBCONF_ENABLE;
+    CHECK(!oaktrail_sleep_blank(&owner.dev) && model.pipe_b_stops == 1 && model.infos == 1);
+    CHECK(!strcmp(model.line, "Pipe B left lit (PIPEBCONF 0x80000000): stopped\n"));
+    FIELD(PIPEBCONF) = PIPEBCONF_ENABLE;
+    model.pipe_b_stuck = true;
+    CHECK(oaktrail_sleep_blank(&owner.dev) == -EIO && model.pipe_b_stops == 2);
+    const unsigned int before = steps;
+    FIELD(PIPEBCONF) = U32_MAX;
+    CHECK(oaktrail_sleep_blank(&owner.dev) == -EIO && model.pipe_b_stops == 2 && steps == before);
+}
+
+/* Another board without an LVDS panel: no panel sequence and no backlight; a
+ * pipe A the firmware lit is stopped with the Q550's writes and stays off at
+ * resume, where only the arbitration, the VGA plane and the performance mode are
+ * restored. With a panel, the Q550's cycle at its own ports. */
+static void other_board_cycle(bool lvds, bool pipe_a_lit)
+{
+    bool unknown = false;
+    reset(true);
+    other_board(lvds, pipe_a_lit);
+    load();
+    model.apm_status = VIDEO;
+    CHECK(!oaktrail_sleep_ports(&owner.dev, false, &unknown) && !unknown);
+    CHECK(model.port_reads == 2 && !model.port_writes);
+    CHECK(!oaktrail_save_display_registers(&owner.dev) && !steps);
+    CHECK(!oaktrail_power_down(&owner.dev) && model.ospm_cmd == PSB_PWRGT_DISPLAY_MASK);
+    oaktrail_sleep_islands_note(&owner.dev);
+    CHECK(!oaktrail_power_up(&owner.dev) && !model.ospm_cmd);
+    CHECK(!oaktrail_sleep_ports(&owner.dev, true, &unknown) && !unknown);
+    if (lvds) {
+        CHECK(order[0] == BACKLIGHT_OFF_EVENT && order[1] == PP_CONTROL && steps == 6);
+    } else {
+        CHECK(steps == (pipe_a_lit ? 4u : 0u));
+        if (pipe_a_lit)
+            CHECK(order[0] == DSPACNTR && order[1] == DSPASURF && order[2] == PIPEACONF &&
+                  order[3] == MRST_DPLL_A);
+    }
+    const unsigned int restore = steps;
+    CHECK(!oaktrail_restore_display_registers(&owner.dev));
+    if (lvds) {
+        CHECK(owner.is_lvds_on && model.backlight_lit && order[steps - 1] == BACKLIGHT_ON_EVENT);
+        CHECK(FIELD(DSPASURF) == 0x10000);
+    } else {
+        const u32 written[] = {DSPARB, DSPFW1, DSPFW2,        DSPFW3,   DSPFW4,
+                               DSPFW5, DSPFW6, DSPCHICKENBIT, VGACNTRL, MRST_PERF_MODE};
+        CHECK(steps - restore == sizeof(written) / sizeof(written[0]));
+        for (unsigned int i = 0; i < sizeof(written) / sizeof(written[0]); i++)
+            CHECK(order[restore + i] == written[i]);
+        CHECK(!owner.is_lvds_on && !model.backlight_lit);
+        CHECK(!(FIELD(PIPEACONF) & PIPEACONF_ENABLE) && !(FIELD(DSPACNTR) & DISPLAY_PLANE_ENABLE));
+        CHECK(!(FIELD(PP_CONTROL) & POWER_TARGET_ON));
+    }
+    CHECK(model.port_writes == 2 && !model.clock_writes);
+}
+
+static void save_unreadable(void)
+{
+    const u32 registers[] = {PIPEBCONF, PIPEACONF, DSPACNTR, MRST_DPLL_A, DSPASURF, PP_CONTROL};
+    for (unsigned int i = 0; i < sizeof(registers) / sizeof(registers[0]); i++) {
+        reset(true);
+        FIELD(registers[i]) = U32_MAX;
+        CHECK(oaktrail_save_display_registers(&owner.dev) == -EIO);
+        CHECK(!steps && !model.port_writes);
+    }
+    reset(true);
+    FIELD(PIPEBCONF) = (u32)PIPEBCONF_ENABLE;
+    CHECK(oaktrail_save_display_registers(&owner.dev) == -EOPNOTSUPP && !steps);
+}
+
+/* Every wait is bounded and an all-ones status is unknown, not a state. The
+ * graphics island the idle power-down already cut is not written again. */
+static void power_failures(void)
+{
+    reset(true);
+    oaktrail_power_bases(&owner.dev);
+    FIELD(PP_STATUS) = U32_MAX;
+    CHECK(oaktrail_power_down(&owner.dev) == -EIO && !model.port_writes && !steps);
+    FIELD(PP_STATUS) = PP_ON;
+    model.stall_panel = true;
+    CHECK(oaktrail_power_down(&owner.dev) == -ETIMEDOUT && !model.port_writes && steps == 2);
+    CHECK(FIELD(DSPASURF) == 0x10000 && FIELD(PIPEACONF));
+    model.stall_panel = false;
+    model.stall_port = true;
+    CHECK(oaktrail_power_down(&owner.dev) == -ETIMEDOUT && model.port_writes == 1);
+    CHECK(oaktrail_sgx_power(&owner.dev, false) == -ETIMEDOUT && model.port_writes == 2);
+    model.apm_status = PSB_PWRGT_GFX_MASK | VIDEO;
+    CHECK(!oaktrail_sgx_power(&owner.dev, false) && model.port_writes == 2);
+    model.apm_status = U32_MAX;
+    CHECK(oaktrail_sgx_power(&owner.dev, false) == -EIO && model.port_writes == 2);
+    CHECK(oaktrail_sgx_power(&owner.dev, true) == -EIO && !model.clock_writes);
+    model.stall_port = false;
+    /* Every graphics island change under the islands' lock (the overlay's
+     * display island cycle holds it). */
+    unsigned int taken = owner.poulsback_island_lock.taken;
+    CHECK(!oaktrail_sgx_power(&owner.dev, true) && model.clock_writes == 1);
+    /* Poulsbo's power-on CLKGATECTL, every unit's clock on, then its posted read;
+     * CLKGATECTLOVR keeps what the firmware left. */
+    CHECK(model.clock_offset == PSB_CR_CLKGATECTL && model.clock_value == 0x00111111U &&
+          model.clock_read == 1);
+    CHECK(owner.poulsback_island_lock.taken == taken + 1 && !owner.poulsback_island_lock.held);
+    CHECK(!(model.apm_status & PSB_PWRGT_GFX_MASK));
+    model.ospm_status = U32_MAX;
+    model.stall_port = true;
+    CHECK(oaktrail_power_up(&owner.dev) == -EIO);
+    model.ospm_cmd = U32_MAX;
+    const unsigned int writes = model.port_writes;
+    CHECK(oaktrail_power_up(&owner.dev) == -EIO && model.port_writes == writes);
+    owner.ospm_base = 0;
+    const unsigned int reads = model.port_reads;
+    CHECK(oaktrail_power_up(&owner.dev) == -ENODEV && model.port_reads == reads);
+    CHECK(oaktrail_power_down(&owner.dev) == -ENODEV && model.port_reads == reads);
+}
+
+/* Without the backlight method the panel sequence still runs. */
+static void backlight_dsm_missing(void)
+{
+    reset(true);
+    oaktrail_power_bases(&owner.dev);
+    CHECK(!oaktrail_save_display_registers(&owner.dev));
+    model.dsm_fail = true;
+    CHECK(!oaktrail_power_down(&owner.dev) && model.backlight_lit);
+    CHECK(!oaktrail_power_up(&owner.dev));
+    CHECK(!oaktrail_restore_display_registers(&owner.dev) && owner.is_lvds_on);
+}
+
+static void panel_restore_failure(bool unreadable)
+{
+    reset(true);
+    oaktrail_power_bases(&owner.dev);
+    CHECK(!oaktrail_save_display_registers(&owner.dev));
+    CHECK(!oaktrail_power_down(&owner.dev));
+    CHECK(!oaktrail_power_up(&owner.dev));
+    model.stall_panel = true;
+    if (unreadable)
+        FIELD(PP_STATUS) = U32_MAX;
+    CHECK(oaktrail_restore_display_registers(&owner.dev) == (unreadable ? -EIO : -ETIMEDOUT));
+    CHECK(order[steps - 1] == PP_CONTROL);
+    CHECK(!model.clock_writes);
+}
+
+/* The LVDS DPMS power step: the panel recorded on and its backlight lit only
+ * once the sequencer reached on; a stalled or all-ones status leaves both as
+ * they were. */
+static void lvds_set_power(void)
+{
+    reset(false);
+    owner.ops = &lvds_ops;
+    model.backlight_lit = false;
+    oaktrail_lvds_set_power(&owner.dev, NULL, true);
+    CHECK(owner.is_lvds_on && model.backlight_lit);
+    oaktrail_lvds_set_power(&owner.dev, NULL, false);
+    CHECK(!owner.is_lvds_on && !model.backlight_lit);
+    model.stall_panel = true;
+    oaktrail_lvds_set_power(&owner.dev, NULL, true);
+    CHECK(!owner.is_lvds_on && !model.backlight_lit);
+    model.stall_panel = false;
+    model.panel_steps = 0;
+    FIELD(PP_STATUS) = U32_MAX;
+    oaktrail_lvds_set_power(&owner.dev, NULL, true);
+    CHECK(!owner.is_lvds_on && !model.backlight_lit);
+    /* An off whose sequencer stalls: the backlight is already off, so the
+     * panel is recorded off (a brightness write must not relight it). */
+    FIELD(PP_STATUS) = 0;
+    model.panel_steps = 0;
+    oaktrail_lvds_set_power(&owner.dev, NULL, true);
+    CHECK(owner.is_lvds_on && model.backlight_lit);
+    model.stall_panel = true;
+    oaktrail_lvds_set_power(&owner.dev, NULL, false);
+    CHECK(!owner.is_lvds_on && !model.backlight_lit);
+    model.stall_panel = false;
+    owner.ops = NULL;
+}
+
+int main(void)
+{
+    admission();
+    ports_before_sleep();
+    ports_after_resume();
+    pipe_b_left_lit(true);
+    pipe_b_left_lit(false);
+    panel_cycle(false);
+    panel_cycle(true);
+    other_board_cycle(true, false);
+    other_board_cycle(false, false);
+    other_board_cycle(false, true);
+    save_unreadable();
+    power_failures();
+    backlight_dsm_missing();
+    panel_restore_failure(false);
+    panel_restore_failure(true);
+    lvds_set_power();
+    printf("oaktrail-pm: %u checks\n", checks);
+    return 0;
+}

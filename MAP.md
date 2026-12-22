@@ -1,98 +1,91 @@
-# Agent map
+# Documentation owners
 
-Read [AGENTS.md](AGENTS.md) for rules and commands; [MEMORY.md](MEMORY.md) holds
-working context and cross-component decisions. This map owns navigation, not
-capability status. Each row identifies the document to update when its subject
-changes.
+The [agent guide](AGENTS.md) defines the working rules. [Memory](MEMORY.md)
+records durable decisions. Find the row for the source or subject you are changing: the page it names
+owns that contract, and you update it in the same commit.
 
-For a new task, start at the boundary involved:
-
-- Hardware meaning or units: [checked contracts](docs/hardware.md), then the component owner below.
-- A legacy field or source chain: [RE question index](docs/re/README.md),
-  [source identity](docs/re/sources.md) and [address domain](docs/re/address-domains.md).
-- A frame or shader: [frame path](docs/graphics.md#frame-path) and [compiler operations](docs/compiler.md#operations-and-numerical-scope).
-- Memory, completion or release: [lifetime invariant](docs/kernel/memory.md#memory-locking-and-lifetime).
-- A test result: [scope](docs/architecture.md#result-scopes), [test
-  selection](docs/tests.md#selecting-checks), then the case in [acceptance](docs/checklist.md).
-- A build failure: [recipes and dependencies](docs/building.md); use the exact locked inputs.
-- Current capability and next implementation boundary: [status pages](docs/status/README.md)
-  linked from the [README status overview](README.md#status).
+## Using the driver
 
 | Source or subject | Owner |
 | --- | --- |
-| `kernel/`, `include/uapi/`, kernel clients | [Kernel](docs/kernel.md) |
-| Kernel execution (the GPU engine) and UAPI | [Kernel execution](docs/kernel/execution.md) |
-| Kernel backing, withdrawal/release, PRIME and source/MMU transactions | [Kernel memory](docs/kernel/memory.md) |
-| `kernel/gem/`, `kernel/memory/poulsback_vm*`: buffer objects and per-file address spaces | [Buffer objects](docs/kernel/memory.md#buffer-objects-and-per-file-address-spaces) |
-| `kernel/engine/`: GPU execution engine, contexts, bring-up and scheduler | [GPU engine](docs/kernel/execution.md#p3-engine) |
-| Typed framebuffer, display GTT and firmware handoff | [Kernel display](docs/kernel/display.md) |
-| Engine debugfs, integration/source-epoch diagnostics and check/build routes | [Kernel diagnostics](docs/kernel/diagnostics.md) |
-| `src/compiler/` | [Compiler](docs/compiler.md) |
-| `src/gallium/mesa/poulsback/`, graphics source lock and API research profiles | [Graphics](docs/graphics.md) |
-| `src/xorg/`: the Xorg DDX (KMS, EXA on the 2D core, DRI3, Present) | [Graphics](docs/graphics.md) |
-| `src/raster/` 2D | [Native 2D](docs/native-2d.md) |
-| `src/raster/` 3D plans, packets and depth | [Native 3D](docs/native-3d.md) |
-| `src/video/` | [Video](docs/video.md); [message, ring and MPEG-2 descriptor protocol](docs/video-protocol.md) |
-| Kernel/userspace observations | [Diagnostics](docs/diagnostics.md) |
-| Component responsibilities and actual compilation boundaries | [Architecture](docs/architecture.md#component-boundaries) |
-| Current subsystem progress and research coverage | [Status pages](docs/status/README.md); compact [README overview](README.md#status) |
-| Shared GPU hardware facts, units and qualification limits | [Hardware reference](docs/hardware.md) |
-| EMGD and PSB reference measurements on the Dell | [EMGD 1.8](docs/bench/emgd-reference.md), [PSB 4.42](docs/bench/psb-reference.md) |
-| Reference machine models, roles and availability | [Hardware behind the project](README.md#hardware-behind-the-project) |
-| Legacy producer/consumer mechanisms and source locators | [Legacy implementation reference](docs/re/README.md) |
-| `tools/` entry points and helper modules | [Tools](docs/tools.md) |
-| Make, `support/` build targets, development VM, dependencies and source formatting | [Building](docs/building.md) |
-| Logo assets and their generator | [Logo rendering](assets/logo/README.md) |
-| `tests/`, CPU fixtures and raster oracle | [Tests](docs/tests.md); detailed [kernel](tests/kernel/README.md) recipes |
-| `benchmark/` standalone graphics tools and case catalog | [Benchmarks](benchmark/README.md) |
-| Acceptance criteria and `spec/dod.json` | [Checklist maintenance](docs/checklist.md#maintaining-this-checklist); [case guides](tests/acceptance/README.md) |
-| Licence scope and attribution | [Licence](LICENSE), [notices](NOTICES.md) |
-| Public reports, questions and maintainer contact | [Support](SUPPORT.md) |
-| Contribution workflow, source provenance and sign-offs | [Contributing](CONTRIBUTING.md); [Developer Certificate of Origin](DCO) |
-| Project author and contributor credit | [Authors](AUTHORS.md) |
-| Vulnerability reporting and maintenance scope | [Security](SECURITY.md) |
-| Project name, logo and independent distribution identity | [Name and logo policy](TRADEMARK.md) |
-| Community behavior and moderation | [Code of conduct](CODE_OF_CONDUCT.md) |
+| Installation and packages | [Installation](docs/using/install.md), [desktop sessions](docs/using/desktops.md) |
+| Video playback and user-facing limits | [Playback](docs/using/playback.md), [support limits](docs/using/limits.md) |
+| Session environment variables (`poulsback-env`, packaging/files/env) | [Session environment](docs/using/environment.md) |
+| Symptom-led troubleshooting and trace capture | [Troubleshooting](docs/using/troubleshooting.md), [diagnostics](docs/development/diagnostics.md) |
+| Per-device profiles, quirks, metrics and contributor template | [Devices](docs/devices/index.md), [device metrics](docs/development/device-metrics.md), [adding a device](docs/development/adding-a-device.md) |
 
-Subsystem status: [2D](docs/status/2d.md), [3D](docs/status/3d.md),
-[Mesa / Gallium](docs/status/mesa.md), [X11](docs/status/x11.md),
-[OpenGL 2.1](docs/status/opengl-21.md), [OpenGL ES 2.0](docs/status/opengl-es-20.md),
-[Wayland](docs/status/wayland.md), [OpenGL 3.0](docs/status/opengl-3.md),
-[video](docs/status/video.md), [Vulkan](docs/status/vulkan.md) and
-[legacy-driver knowledge](docs/status/legacy-drivers.md).
-The [combined Mesa/API entry](docs/status/mesa-api.md) keeps earlier links usable.
+## Architecture
 
-Legacy reference chapters:
+| Source or subject | Owner |
+| --- | --- |
+| Stack and component paths | [Documentation home](docs/index.md), [architecture](docs/architecture/index.md) |
+| Ownership across admission, completion and release | [Resource lifetime](docs/architecture/lifetime.md) |
 
-- [Source profiles](docs/re/sources.md), [public evidence](docs/re/evidence.md)
-  and [address domains](docs/re/address-domains.md).
-- Linux EMGD: [bootstrap](docs/re/emgd-linux/bootstrap-and-memory.md),
-  [captured vertex path](docs/re/emgd-linux/vertex-path.md),
-  [captured fragment path](docs/re/emgd-linux/fragment-path.md),
-  [TA submission](docs/re/emgd-linux/ta-submission.md),
-  [sync/release](docs/re/emgd-linux/sync-cleanup-and-release.md),
-  [submission packet](docs/re/emgd-linux/submission-packet.md),
-  [geometry/sampling](docs/re/emgd-linux/geometry-and-sampling.md),
-  [viewport flow](docs/re/emgd-linux/viewport-coordinate-flow.md),
-  [interpolation/packing](docs/re/emgd-linux/interpolation-and-packing.md).
-- SGX535: [raster conventions](docs/re/sgx535/raster-conventions.md),
-  [edge/W](docs/re/sgx535/edge-w-contract.md),
-  [PARAM/PACK](docs/re/sgx535/interpolation-pack-contract.md),
-  [depth/ZLS](docs/re/sgx535/depth-contract.md),
-  [USSE fields/entry state](docs/re/sgx535/usse-instruction-contracts.md),
-  [firmware](docs/re/firmware/sgx.md),
-  [partial-render program](docs/re/firmware/partial-render.md).
-- PSB: [PDS/USE/depth](docs/re/psb/pds-use-and-depth.md) and
-  [normal-success lifetime](docs/re/psb/normal-success-lifetime.md).
-- Windows: [raster/depth](docs/re/windows/raster-and-depth.md),
-  [depth state/storage](docs/re/windows/depth-state-and-storage.md),
-  [retail bootstrap/retirement](docs/re/windows/retail-bootstrap-and-retirement.md).
-- [Native 2D](docs/re/native-2d.md); video [decode pipeline](docs/re/video/decode-pipeline.md),
-  [firmware](docs/re/video/msvdx-firmware.md) and [surface layout](docs/re/video/surface-layout.md).
-- Platform: [BIOS/display/power](docs/re/platform/bios-display-power.md) and
-  [configuration controls](docs/re/platform/configuration-controls.md), with
-  [captured clocks and render state](docs/re/platform/runtime-render-state.md).
+## Kernel module
 
-Keep build commands in Building and test procedures in Tests. Component guides
-describe interfaces; Hardware owns shared device facts. Link across these
-boundaries instead of repeating the same contract in several guides.
+| Source or subject | Owner |
+| --- | --- |
+| Engine scheduling, jobs and `kernel/engine/` | [GPU engine](docs/internals/kernel/engine.md), [execution, sleep, loss and UAPI](docs/internals/kernel/execution.md) |
+| `kernel/gem/`, `kernel/memory/` and `kernel/source/` | [Buffer ownership, translation and source epochs](docs/internals/kernel/memory.md) |
+| `kernel/display/`, integration and scanout lifetime | [Kernel display](docs/internals/kernel/display.md), [overlay plane](docs/internals/kernel/overlay.md) |
+| `kernel/debug/`, engine debugfs and error sites | [Kernel diagnostics](docs/internals/kernel/diagnostics.md) |
+| `kernel/engine/mk/` and `poulsback_mk*` | [SGX microkernel](docs/hardware/microkernel.md), [its assembly](docs/hardware/microkernel-isa.md) |
+| `kernel/video/fw/` and `poulsback_msvdx_fw_image.h` | [MSVDX firmware](docs/hardware/video-firmware.md), [its assembly](docs/hardware/video-firmware-isa.md) |
+
+## User space
+
+| Source or subject | Owner |
+| --- | --- |
+| `src/gallium/mesa/poulsback/` and related Mesa frontend integration | [Mesa and Gallium](docs/internals/mesa/index.md), [resources](docs/internals/mesa/resources.md), [engine frames](docs/internals/mesa/frames.md), [draw state](docs/internals/mesa/draw-state.md), [Wayland](docs/internals/mesa/wayland.md) |
+| X rendering and textured Xv on the raster backend | [X rendering and video](docs/internals/mesa/x-rendering.md) |
+| `src/compiler/` | [Shader compiler](docs/internals/compiler/index.md), [vertex programs](docs/internals/compiler/vertex.md), [fragment backend](docs/internals/compiler/fragment.md) |
+| `src/xorg/` and its DDX admission and rendering routes | [Xorg and XLibre](docs/internals/xorg.md) |
+| `src/raster/` 2D | [Native 2D and its command grammar](docs/hardware/2d.md) |
+| `src/raster/` 3D | [Native 3D and scene construction](docs/hardware/3d.md) |
+| `src/video/`, `kernel/video/` and `src/va/` | [Decode and presentation](docs/internals/video/va-driver.md), [MSVDX protocol](docs/internals/video/protocol.md) |
+
+## Hardware
+
+| Source or subject | Owner |
+| --- | --- |
+| Shader address units, stage linkage and sample delivery | [Shader hardware](docs/hardware/shaders.md) |
+| GPU and display address spaces | [Memory hardware](docs/hardware/memory.md) |
+| Memory bandwidth sharing, video decode under load (MSVDX bit 26) | [Shared memory bus](docs/hardware/memory-bus.md) |
+| Scanout, planes, timing and power | [Display hardware](docs/hardware/display.md) |
+| CPU power controls: external PROCHOT# and P-state voltages, `kernel/cpu/`, `packaging/files/cpu-power-control/` | [CPU power controls](docs/hardware/cpu-power.md) |
+| Platform scope and chipset profiles | [Poulsbo and Oak Trail](docs/hardware/platforms.md), [devices](docs/devices/index.md) |
+
+## Hardware evidence
+
+| Source or subject | Owner |
+| --- | --- |
+| Hardware claim IDs, scope and evidence classes | [Hardware claim register](docs/re/register.md) |
+| Study, review and publication of evidence | [Methods](docs/re/methods.md), [independent implementation and publication](docs/re/publication.md), [source profiles](docs/re/sources.md) |
+| SGX535 fragment and vertex evidence | [Fragment state and textures](docs/re/findings/fragment-state-and-textures.md), [vertex fetch and output](docs/re/findings/vertex-fetch-and-output.md) |
+| Depth, interpolation and instruction evidence | [Depth and storage](docs/re/findings/depth-contract.md), [interpolation and packing](docs/re/findings/interpolation-pack-contract.md), [USSE contracts](docs/re/findings/usse-instruction-contracts.md) |
+| Partial render, clocks and state evidence | [Pool pressure and partial rendering](docs/re/findings/partial-render.md), [clocks and render state](docs/re/findings/runtime-render-state.md) |
+| MSVDX register evidence | [Command registers](docs/re/findings/msvdx-command-registers.md), [validator register table](docs/re/findings/msvdx-validator-registers.md) |
+
+## Reference
+
+| Source or subject | Owner |
+| --- | --- |
+| UAPI, configuration and terms | [UAPI](docs/reference/uapi.md), [configuration](docs/reference/configuration.md), [glossary](docs/reference/glossary.md), [public documents](docs/reference/public-documents.md) |
+
+## Development
+
+| Source or subject | Owner |
+| --- | --- |
+| Make, build targets, development VM and dependencies; `packaging/` and the packages workflow | [Building](docs/development/building.md) |
+| `tools/` entry points and helpers | [Tools](docs/development/tools.md) |
+| `tests/`, fixtures, limits and procedures; the check workflow in `.github/` | [Tests](docs/development/tests.md), [kernel fixture procedures](tests/kernel/README.md) |
+| `benchmark/` and measurement scope | [Benchmark tools](benchmark/README.md), [performance measurement](docs/development/performance.md) |
+
+## Project
+
+| Source or subject | Owner |
+| --- | --- |
+| Logo assets and their renderer | [Logo rendering](assets/logo/README.md) |
+| Origin of code, firmware and hardware knowledge | [Provenance](PROVENANCE.md) |
+| Licence and credit | [Licence](LICENSE), [notices](NOTICES.md), [authors](AUTHORS.md) |
+| Report, contribute and use the project identity | [Support](SUPPORT.md), [security](SECURITY.md), [contributing](CONTRIBUTING.md), [name and logo policy](TRADEMARK.md), [code of conduct](CODE_OF_CONDUCT.md) |

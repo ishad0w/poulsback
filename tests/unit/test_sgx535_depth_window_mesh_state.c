@@ -1,16 +1,14 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-#include "sgx535_depth_window_mesh_state.h"
-#include "sgx535_depth_window_mesh_single_sample.h"
-#include "sgx535_background_internal.h"
+#include "sgx535_mesh.h"
 #include "sgx535_pds_use_link.h"
-#include "sgx535_usse.h"
+#include "sgx535_use_encode.h"
 #include <errno.h>
 #include <stdbool.h>
-int legacy_window_mesh_main(int, char **);
-int unused_fixed_depth_main(int, char **);
-#define POULSBACK_DEPTH_WINDOW_MESH_MAIN unused_fixed_depth_main
+int window_mesh_main(void);
+int unused_depth_main(void);
+#define POULSBACK_DEPTH_WINDOW_MESH_MAIN unused_depth_main
 #include "test_sgx535_depth_window_mesh.c"
 #undef POULSBACK_DEPTH_WINDOW_MESH_MAIN
 
@@ -41,21 +39,13 @@ void *memcpy(void *destination, const void *source, size_t bytes)
         if (!ordered_header_control)
             r[0].mesh.scene.foreground.vertex_count = 6;
         else
-            r[1].mesh.scene.foreground.fragment = ordered_header_scratch;
+            r[1].mesh.scene.foreground.indices = ordered_header_scratch;
     }
     for (size_t i = 0; i < bytes; i++)
         dst[i] = src[i];
     return destination;
 }
 
-static void state_image(struct sgx535_depth_window_mesh_task *p, uint32_t compare, uint32_t write)
-{
-    static const uint32_t compare_bits[8] = {0,         0x400000,  0x800000,  0xc00000,
-                                             0x1000000, 0x1400000, 0x1800000, 0x1c00000};
-    p->version = 2;
-    p->depth.isp_set_bits = compare_bits[compare] | (write ? 0u : 0x100000u);
-    put(p->pds + 580, p->depth.isp_set_bits);
-}
 static const uint8_t *ordered_reference_source(const struct sgx535_depth_window_mesh_task *p,
                                                const struct sgx535_window_mesh_section *s,
                                                const uint8_t *geometry)
@@ -82,9 +72,9 @@ static void ordered_reference(const struct sgx535_depth_window_mesh_single_sampl
     CHECK(section == v->ta_stream_section);
     for (unsigned group = 0; group < 2; group++) {
         struct sgx535_single_sample_lowering lowering;
-        CHECK(sgx535_depth_window_mesh_single_sample_build(&r[group], p, &lowering, geometry,
-                                                           sizeof(geometry), w, scratch,
-                                                           sizeof(scratch)) == SGX535_TASK_BLOCKED);
+        CHECK(sgx535_depth_window_mesh_single_sample_build(
+                  &r[group], SGX535_WINDOW_PRIMARY_COLOR, p, &lowering, geometry, sizeof(geometry),
+                  w, scratch, sizeof(scratch)) == SGX535_TASK_OK);
         for (unsigned j = 0; j < 20; j++) {
             if (j == 15)
                 continue;
@@ -144,17 +134,17 @@ static void ordered_reference(const struct sgx535_depth_window_mesh_single_sampl
 #ifdef SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE
 #ifdef SGX535_DEPTH_WINDOW_MESH_F32_BIND_CPU_V1
 static void f32_bound_controls(struct sgx535_depth_window_mesh_single_sample_request r[2],
-                               struct sgx535_depth_window_mesh_f32_ordered *source,
+                               struct sgx535_depth_window_mesh_ordered *source,
                                const struct sgx535_depth_window_mesh_ordered *legacy)
 {
     const struct sgx535_depth_window_mesh_ordered_view *v =
-        sgx535_depth_window_mesh_f32_ordered_view(source);
+        sgx535_depth_window_mesh_ordered_view(source);
     struct sgx535_depth_window_mesh_task *first = calloc(1, sizeof(*first));
     struct sgx535_depth_window_mesh_workspace *work = calloc(1, sizeof(*work));
     struct sgx535_single_sample_lowering lowering;
     struct sgx535_depth_window_mesh_binding b;
     struct sgx535_depth_window_mesh_ordered_bind_sizes sizes;
-    struct sgx535_depth_window_mesh_f32_ordered_bound *bound = NULL, *failed;
+    struct sgx535_depth_window_mesh_ordered_bound *bound = NULL, *failed;
     struct sgx535_depth_window_mesh_ordered_bound *old = NULL;
     uint8_t geometry[256], temporary[512];
     {
@@ -164,19 +154,19 @@ static void f32_bound_controls(struct sgx535_depth_window_mesh_single_sample_req
         none.mesh.no_depth = 1;
         CHECK(v && first && work &&
               sgx535_depth_window_mesh_single_sample_build(
-                  &none, first, &lowering, geometry, sizeof(geometry), work, temporary,
-                  sizeof(temporary)) == SGX535_TASK_BLOCKED);
+                  &none, SGX535_WINDOW_PRIMARY_COLOR, first, &lowering, geometry, sizeof(geometry),
+                  work, temporary, sizeof(temporary)) == SGX535_TASK_OK);
         CHECK(first->pds[580] == 0x00 && first->pds[581] == 0x00 && first->pds[582] == 0xd0 &&
               first->pds[583] == 0x01);
         none.mesh.no_depth = 2;
         CHECK(sgx535_depth_window_mesh_single_sample_build(
-                  &none, first, &lowering, geometry, sizeof(geometry), work, temporary,
-                  sizeof(temporary)) != SGX535_TASK_BLOCKED);
+                  &none, SGX535_WINDOW_PRIMARY_COLOR, first, &lowering, geometry, sizeof(geometry),
+                  work, temporary, sizeof(temporary)) != SGX535_TASK_OK);
     }
     CHECK(v && first && work &&
-          sgx535_depth_window_mesh_single_sample_build(&r[0], first, &lowering, geometry,
-                                                       sizeof(geometry), work, temporary,
-                                                       sizeof(temporary)) == SGX535_TASK_BLOCKED);
+          sgx535_depth_window_mesh_single_sample_build(
+              &r[0], SGX535_WINDOW_PRIMARY_COLOR, first, &lowering, geometry, sizeof(geometry),
+              work, temporary, sizeof(temporary)) == SGX535_TASK_OK);
     /* LESS with writes: compare 1 at bit 22, write-disable bit 20 clear. */
     CHECK(first->pds[580] == 0x00 && first->pds[581] == 0x00 && first->pds[582] == 0x40 &&
           first->pds[583] == 0x00);
@@ -190,55 +180,37 @@ static void f32_bound_controls(struct sgx535_depth_window_mesh_single_sample_req
     void *scratch = calloc(1, (size_t)sizes.workspace_bytes + 32u);
     CHECK(scratch);
     memset((uint8_t *)scratch + sizes.workspace_bytes, 0xa5, 32);
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_bind(r, 2, source, &b, &bound, scratch,
-                                                     sizes.workspace_bytes));
+    CHECK(!sgx535_depth_window_mesh_ordered_bind(r, 2, source, &b, &bound, scratch,
+                                                 sizes.workspace_bytes));
     const struct sgx535_depth_window_mesh_ordered_bound_view *bv =
-        sgx535_depth_window_mesh_f32_ordered_bound_view(bound);
+        sgx535_depth_window_mesh_ordered_bound_view(bound);
     CHECK(bv && bv->source != v && bv->source->group_count == 2 &&
           bv->resolved_relocations == v->relocation_count &&
-          bv->metadata_bytes == sizes.bound_metadata_bytes && !bv->hardware_qualified &&
-          !bv->layout_qualified && !bv->visibility_qualified && !bv->retirement_qualified &&
+          bv->metadata_bytes == sizes.bound_metadata_bytes &&
           (bv->source->missing_mesh_contracts & SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE));
-    CHECK(!sgx535_depth_window_mesh_ordered_bound_view((const void *)bound));
-    CHECK(sgx535_depth_window_mesh_ordered_bound_validate(
-              r, 2, legacy, &b, (const void *)bound, scratch, sizes.workspace_bytes) == -ESTALE);
-    sgx535_depth_window_mesh_ordered_bound_destroy((void *)bound);
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_bound_validate(r, 2, source, &b, bound, scratch,
-                                                               sizes.workspace_bytes));
     CHECK(!sgx535_depth_window_mesh_ordered_bind(r, 2, legacy, &b, &old, scratch,
                                                  sizes.workspace_bytes));
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_bound_view((const void *)old));
-    sgx535_depth_window_mesh_f32_ordered_bound_destroy((void *)old);
-    CHECK(!sgx535_depth_window_mesh_ordered_bound_validate(r, 2, legacy, &b, old, scratch,
-                                                           sizes.workspace_bytes));
     sgx535_depth_window_mesh_ordered_bound_destroy(old);
-    failed = (void *)(uintptr_t)0x1234;
-    CHECK(sgx535_depth_window_mesh_f32_ordered_bind(r, 2, (const void *)legacy, &b, &failed,
-                                                    scratch, sizes.workspace_bytes) == -EINVAL &&
-          failed == (void *)(uintptr_t)0x1234);
-    old = (void *)(uintptr_t)0x1234;
-    CHECK(sgx535_depth_window_mesh_ordered_bind(r, 2, (const void *)source, &b, &old, scratch,
-                                                sizes.workspace_bytes) == -EINVAL &&
-          old == (void *)(uintptr_t)0x1234);
     uint8_t *source_byte = (void *)(uintptr_t)(v->bytes + v->sections[0].byte_offset);
     *source_byte ^= 1;
-    /* Binding trusts the source's bytes (it copies them); validation rebuilds
-     * the source from the requests and refuses both bounds. */
+    /* Binding trusts the source's bytes: it copies them, the changed one included. */
     failed = NULL;
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_bind(r, 2, source, &b, &failed, scratch,
-                                                     sizes.workspace_bytes) &&
+    CHECK(!sgx535_depth_window_mesh_ordered_bind(r, 2, source, &b, &failed, scratch,
+                                                 sizes.workspace_bytes) &&
           failed);
-    CHECK(sgx535_depth_window_mesh_f32_ordered_bound_validate(r, 2, source, &b, failed, scratch,
-                                                              sizes.workspace_bytes) == -ESTALE);
-    sgx535_depth_window_mesh_f32_ordered_bound_destroy(failed);
-    CHECK(sgx535_depth_window_mesh_f32_ordered_bound_validate(r, 2, source, &b, bound, scratch,
-                                                              sizes.workspace_bytes) == -ESTALE);
+    {
+        const struct sgx535_depth_window_mesh_ordered_bound_view *fv =
+            sgx535_depth_window_mesh_ordered_bound_view(failed);
+        CHECK(fv && fv->byte_count == bv->byte_count &&
+              fv->bytes[v->sections[0].byte_offset] != bv->bytes[v->sections[0].byte_offset]);
+    }
+    sgx535_depth_window_mesh_ordered_bound_destroy(failed);
     *source_byte ^= 1;
     uint32_t *source_marker = (void *)(uintptr_t)&v->missing_mesh_contracts;
     *source_marker ^= SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE;
     failed = (void *)(uintptr_t)0x1234;
-    CHECK(sgx535_depth_window_mesh_f32_ordered_bind(r, 2, source, &b, &failed, scratch,
-                                                    sizes.workspace_bytes) == -ESTALE &&
+    CHECK(sgx535_depth_window_mesh_ordered_bind(r, 2, source, &b, &failed, scratch,
+                                                sizes.workspace_bytes) == -ESTALE &&
           failed == (void *)(uintptr_t)0x1234);
     *source_marker ^= SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE;
     for (unsigned i = 0; i < v->relocation_count; i++) {
@@ -256,18 +228,10 @@ static void f32_bound_controls(struct sgx535_depth_window_mesh_single_sample_req
         }
         uint32_t offset = s->byte_offset + a->section_byte_offset;
         CHECK((get(bv->bytes + offset) & a->mask) == (value & a->mask));
-        uint8_t *byte = (void *)(uintptr_t)(bv->bytes + offset);
-        *byte ^= 1;
-        CHECK(sgx535_depth_window_mesh_f32_ordered_bound_validate(
-                  r, 2, source, &b, bound, scratch, sizes.workspace_bytes) == -ESTALE);
-        *byte ^= 1;
     }
     uint32_t *marker = (void *)(uintptr_t)&bv->source->missing_mesh_contracts;
     *marker ^= SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE;
-    CHECK(!sgx535_depth_window_mesh_ordered_bound_view((const void *)bound) &&
-          !sgx535_depth_window_mesh_f32_ordered_bound_view(bound));
-    CHECK(sgx535_depth_window_mesh_f32_ordered_bound_validate(r, 2, source, &b, bound, scratch,
-                                                              sizes.workspace_bytes) == -ESTALE);
+    CHECK(!sgx535_depth_window_mesh_ordered_bound_view(bound));
     *marker ^= SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE;
     for (unsigned kind = 0; kind < 6; kind++) {
         struct sgx535_depth_window_mesh_binding changed = b;
@@ -286,54 +250,58 @@ static void f32_bound_controls(struct sgx535_depth_window_mesh_single_sample_req
             changed.depth.allocation_bytes += 4096;
         }
         failed = (void *)(uintptr_t)0x1234;
-        CHECK(sgx535_depth_window_mesh_f32_ordered_bind(r, 2, source, &changed, &failed, scratch,
-                                                        sizes.workspace_bytes) &&
+        CHECK(sgx535_depth_window_mesh_ordered_bind(r, 2, source, &changed, &failed, scratch,
+                                                    sizes.workspace_bytes) &&
               failed == (void *)(uintptr_t)0x1234);
     }
     {
         /* Any depth placement inside one window, with room to spare; vertex
          * data and target anywhere above the PDS and parameter windows. */
         struct sgx535_depth_window_mesh_binding moved = b;
-        struct sgx535_depth_window_mesh_f32_ordered_bound *placed = NULL;
+        struct sgx535_depth_window_mesh_ordered_bound *placed = NULL;
         const struct sgx535_depth_window_mesh_ordered_bound_view *pv;
         moved.depth.gpu_va_bytes = 0x50400000u;
         moved.depth.allocation_bytes += 4096;
         moved.scene.roles[SGX535_TASK_VERTEX_DATA].gpu_va_bytes = 0x60000000u;
         moved.scene.roles[SGX535_TASK_TARGET].gpu_va_bytes = 0xc0000000u;
-        CHECK(!sgx535_depth_window_mesh_f32_ordered_bind(r, 2, source, &moved, &placed, scratch,
-                                                         sizes.workspace_bytes));
-        pv = sgx535_depth_window_mesh_f32_ordered_bound_view(placed);
+        CHECK(!sgx535_depth_window_mesh_ordered_bind(r, 2, source, &moved, &placed, scratch,
+                                                     sizes.workspace_bytes));
+        pv = sgx535_depth_window_mesh_ordered_bound_view(placed);
         CHECK(pv && pv->depth_base_words[0] == 0x50000000u &&
               pv->depth_base_words[1] == 0x00400000u);
-        sgx535_depth_window_mesh_f32_ordered_bound_destroy(placed);
+        sgx535_depth_window_mesh_ordered_bound_destroy(placed);
     }
     for (unsigned serial = 1; serial <= 2; serial++) {
         unsigned saved = b.scene.bank_index[1];
         late_word = &b.scene.bank_index[1];
         late_alloc_serial = alloc_calls + serial;
         failed = (void *)(uintptr_t)0x1234;
-        CHECK(sgx535_depth_window_mesh_f32_ordered_bind(r, 2, source, &b, &failed, scratch,
-                                                        sizes.workspace_bytes) == -ESTALE &&
+        CHECK(sgx535_depth_window_mesh_ordered_bind(r, 2, source, &b, &failed, scratch,
+                                                    sizes.workspace_bytes) == -ESTALE &&
               !late_word && failed == (void *)(uintptr_t)0x1234);
         b.scene.bank_index[1] = saved;
     }
+    /* Each allocation of a bind may fail: -ENOMEM, *out kept. */
     unsigned before = alloc_calls;
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_bound_validate(r, 2, source, &b, bound, scratch,
-                                                               sizes.workspace_bytes));
+    failed = NULL;
+    CHECK(!sgx535_depth_window_mesh_ordered_bind(r, 2, source, &b, &failed, scratch,
+                                                 sizes.workspace_bytes) &&
+          failed);
     unsigned allocations = alloc_calls - before;
+    sgx535_depth_window_mesh_ordered_bound_destroy(failed);
+    CHECK(allocations);
     for (unsigned serial = 1; serial <= allocations; serial++) {
         late_word = (uint32_t *)&fail_alloc;
         late_alloc_serial = alloc_calls + serial;
-        CHECK(sgx535_depth_window_mesh_f32_ordered_bound_validate(
-                  r, 2, source, &b, bound, scratch, sizes.workspace_bytes) == -ENOMEM &&
-              !late_word);
+        failed = (void *)(uintptr_t)0x1234;
+        CHECK(sgx535_depth_window_mesh_ordered_bind(r, 2, source, &b, &failed, scratch,
+                                                    sizes.workspace_bytes) == -ENOMEM &&
+              !late_word && failed == (void *)(uintptr_t)0x1234);
         fail_alloc = 0;
     }
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_bound_validate(r, 2, source, &b, bound, scratch,
-                                                               sizes.workspace_bytes));
     for (unsigned i = 0; i < 32; i++)
         CHECK(((uint8_t *)scratch)[sizes.workspace_bytes + i] == 0xa5);
-    sgx535_depth_window_mesh_f32_ordered_bound_destroy(bound);
+    sgx535_depth_window_mesh_ordered_bound_destroy(bound);
     free(scratch);
     free(work);
     free(first);
@@ -343,35 +311,23 @@ static void f32_ordered_controls(struct sgx535_depth_window_mesh_single_sample_r
                                  void *scratch, uint32_t bytes,
                                  const struct sgx535_depth_window_mesh_ordered *legacy)
 {
-    struct sgx535_depth_window_mesh_f32_ordered *o = NULL, *refused = NULL;
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_view((const void *)legacy));
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_create(r, 2, &o, scratch, bytes));
+    struct sgx535_depth_window_mesh_ordered *o = NULL, *refused = NULL;
+    CHECK(!sgx535_depth_window_mesh_ordered_create(r, 2, true, &o, scratch, bytes));
     const struct sgx535_depth_window_mesh_ordered_view *v =
-        sgx535_depth_window_mesh_f32_ordered_view(o);
+        sgx535_depth_window_mesh_ordered_view(o);
     CHECK(v && v->group_count == 2 && v->vertex_count == 6 &&
           v->missing_mesh_contracts ==
               (SGX535_WINDOW_MESH_MISSING_ALL | SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE));
-    CHECK(!sgx535_depth_window_mesh_ordered_view((const void *)o));
-    CHECK(sgx535_depth_window_mesh_ordered_validate(r, 2, (const void *)o, scratch, bytes) ==
-          -ESTALE);
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_validate(r, 2, o, scratch, bytes));
     uint32_t *marker = (void *)(uintptr_t)&v->missing_mesh_contracts;
     *marker ^= SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE;
-    CHECK(!sgx535_depth_window_mesh_ordered_view((const void *)o) &&
-          !sgx535_depth_window_mesh_f32_ordered_view(o) &&
-          sgx535_depth_window_mesh_f32_ordered_validate(r, 2, o, scratch, bytes) == -ESTALE &&
-          sgx535_depth_window_mesh_ordered_validate(r, 2, (const void *)o, scratch, bytes) ==
-              -ESTALE);
+    CHECK(!sgx535_depth_window_mesh_ordered_view(o));
     *marker ^= SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE;
     const struct sgx535_depth_window_mesh_ordered_view *old =
         sgx535_depth_window_mesh_ordered_view(legacy);
     CHECK(old);
     marker = (void *)(uintptr_t)&old->missing_mesh_contracts;
     *marker |= SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE;
-    CHECK(!sgx535_depth_window_mesh_ordered_view(legacy) &&
-          !sgx535_depth_window_mesh_f32_ordered_view((const void *)legacy) &&
-          sgx535_depth_window_mesh_f32_ordered_validate(r, 2, (const void *)legacy, scratch,
-                                                        bytes) == -ESTALE);
+    CHECK(!sgx535_depth_window_mesh_ordered_view(legacy));
     *marker &= ~SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE;
     for (unsigned i = 0; i < 2; i++) {
         const struct sgx535_depth_window_mesh_ordered_group *g = &v->groups[i];
@@ -396,15 +352,14 @@ static void f32_ordered_controls(struct sgx535_depth_window_mesh_single_sample_r
         CHECK(use_entry);
         uint32_t pair[2] = {get(v->bytes + code->byte_offset),
                             get(v->bytes + code->byte_offset + 4)};
-        struct sgx535_mov mov;
-        CHECK(sgx535_mov_decode(pair, &mov) == SGX535_MOV_OK &&
-              mov.source.bank == SGX535_MOV_PRIMARY && mov.source.number == (i ? 1u : 0u));
-        uint8_t *changed = (void *)(uintptr_t)(data + 40);
-        *changed ^= 1;
-        CHECK(sgx535_depth_window_mesh_f32_ordered_validate(r, 2, o, scratch, bytes) == -ESTALE);
-        *changed ^= 1;
+        /* The first instruction is "mov r0, pa0", the F32 family's red, not ending. */
+        const struct sgx535_use_instruction mov = {.opcode = SGX535_USE_MOV,
+                                                   .skipinv = 1,
+                                                   .dst = {SGX535_USE_R, 0u},
+                                                   .src = {[1] = {SGX535_USE_PA, 0u}}};
+        uint32_t move[2];
+        CHECK(sgx535_use_encode(&mov, move) == SGX535_USE_OK && !memcmp(pair, move, sizeof(move)));
     }
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_validate(r, 2, o, scratch, bytes));
     unsigned iterators = 0, state_programs = 0;
     for (unsigned k = 0; k < v->section_count; k++) {
         const struct sgx535_window_mesh_section *s = &v->sections[k];
@@ -427,46 +382,57 @@ static void f32_ordered_controls(struct sgx535_depth_window_mesh_single_sample_r
 #ifdef SGX535_DEPTH_WINDOW_MESH_F32_BIND_CPU_V1
     f32_bound_controls(r, o, legacy);
 #endif
-    /* The source is copied, not kept alive through borrowed caller arrays. */
+    /* The source is copied, not kept alive through borrowed caller arrays: the
+     * object keeps its bytes when a caller vertex changes, and a new one differs. */
     struct sgx535_window_mesh_vertex *vertices =
         (void *)(uintptr_t)r[0].mesh.scene.foreground.vertices;
+    uint8_t *kept = malloc(v->byte_count);
+    CHECK(kept);
+    memcpy(kept, v->bytes, v->byte_count);
     vertices[0].window_xyz_reciprocal_w[3] = 0x3f000000u;
-    CHECK(sgx535_depth_window_mesh_f32_ordered_validate(r, 2, o, scratch, bytes) == -ESTALE);
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_create(r, 2, &refused, scratch, bytes));
-    sgx535_depth_window_mesh_f32_ordered_destroy(refused);
+    CHECK(!memcmp(kept, v->bytes, v->byte_count));
+    CHECK(!sgx535_depth_window_mesh_ordered_create(r, 2, true, &refused, scratch, bytes));
+    {
+        const struct sgx535_depth_window_mesh_ordered_view *nv =
+            sgx535_depth_window_mesh_ordered_view(refused);
+        CHECK(nv && nv->byte_count == v->byte_count && memcmp(kept, nv->bytes, v->byte_count));
+    }
+    free(kept);
+    sgx535_depth_window_mesh_ordered_destroy(refused);
     refused = NULL;
     vertices[0].window_xyz_reciprocal_w[3] = 0;
-    CHECK(sgx535_depth_window_mesh_f32_ordered_create(r, 2, &refused, scratch, bytes) && !refused);
-    vertices[0].window_xyz_reciprocal_w[3] = 0x3f800000u;
-    CHECK(sgx535_depth_window_mesh_f32_ordered_create(r, 2, &refused, scratch, bytes - 1u) &&
+    CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, true, &refused, scratch, bytes) &&
           !refused);
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_validate(r, 2, o, scratch, bytes));
-    for (unsigned serial = 1; serial <= 2; serial++) {
+    vertices[0].window_xyz_reciprocal_w[3] = 0x3f800000u;
+    CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, true, &refused, scratch, bytes - 1u) &&
+          !refused);
+    for (unsigned serial = 1; serial <= 1; serial++) {
         late_alloc_serial = alloc_calls + serial;
         late_word = &r[1].mesh.scene.foreground.height;
         uint32_t height = *late_word;
         refused = (void *)(uintptr_t)0x1234;
-        CHECK(sgx535_depth_window_mesh_f32_ordered_create(r, 2, &refused, scratch, bytes) ==
+        CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, true, &refused, scratch, bytes) ==
                   -ESTALE &&
               !late_word && refused == (void *)(uintptr_t)0x1234);
         r[1].mesh.scene.foreground.height = height;
     }
     fail_alloc = 1;
     refused = (void *)(uintptr_t)0x1234;
-    CHECK(sgx535_depth_window_mesh_f32_ordered_create(r, 2, &refused, scratch, bytes) == -ENOMEM &&
+    CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, true, &refused, scratch, bytes) ==
+              -ENOMEM &&
           refused == (void *)(uintptr_t)0x1234);
     fail_alloc = 0;
     /* One frame has a depth attachment or none: its groups agree. */
     r[1].mesh.no_depth = 1;
     refused = (void *)(uintptr_t)0x1234;
-    CHECK(sgx535_depth_window_mesh_f32_ordered_create(r, 2, &refused, scratch, bytes) &&
+    CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, true, &refused, scratch, bytes) &&
           refused == (void *)(uintptr_t)0x1234);
     r[0].mesh.no_depth = 1;
-    CHECK(!sgx535_depth_window_mesh_f32_ordered_create(r, 2, &refused, scratch, bytes) &&
+    CHECK(!sgx535_depth_window_mesh_ordered_create(r, 2, true, &refused, scratch, bytes) &&
           refused != (void *)(uintptr_t)0x1234);
-    sgx535_depth_window_mesh_f32_ordered_destroy(refused);
+    sgx535_depth_window_mesh_ordered_destroy(refused);
     r[0].mesh.no_depth = r[1].mesh.no_depth = 0;
-    sgx535_depth_window_mesh_f32_ordered_destroy(o);
+    sgx535_depth_window_mesh_ordered_destroy(o);
 }
 #endif
 static void ordered_window_extents(void)
@@ -484,12 +450,11 @@ static void ordered_window_extents(void)
     for (unsigned at = 0; at < sizeof(cases) / sizeof(cases[0]); at++) {
         struct sgx535_depth_window_mesh_single_sample_request r[2] = {0};
         struct sgx535_window_mesh_vertex vertices[2][3] = {0};
-        struct sgx535_fragment_instruction ir[2][SGX535_NIR_MAX_INSTRUCTIONS];
         uint32_t indices[2][3], bytes;
         struct sgx535_depth_window_mesh_ordered *o = NULL, *refused = NULL;
         for (unsigned i = 0; i < 2; i++) {
             struct sgx535_window_mesh_request *m = &r[i].mesh.scene.foreground;
-            *m = request(vertices[i], indices[i], ir[i], 3, 3, cases[at].width, cases[at].height);
+            *m = request(vertices[i], indices[i], 3, 3, cases[at].width, cases[at].height);
             r[i].mesh.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
             r[i].mesh.format = SGX535_DEPTH_D24S8;
             r[i].mesh.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
@@ -502,15 +467,14 @@ static void ordered_window_extents(void)
             m->window.viewport_scale_f32[1] = cases[at].half_y | 0x80000000u;
             for (unsigned j = 0; j < 3; j++)
                 vertices[i][j].window_xyz_reciprocal_w[3] = 0x3f800000u;
-            r[i].samples = (struct sgx535_single_sample_source){
-                .version = 1, .effective_framebuffer_samples = 1, .fragment_instructions = 8};
+            r[i].samples = (struct sgx535_single_sample_source){.version = 1,
+                                                                .effective_framebuffer_samples = 1};
         }
-        ir[1][0].component = 1;
         CHECK(!sgx535_depth_window_mesh_ordered_workspace(r, 2, &bytes));
         uint8_t *scratch = calloc(1, (size_t)bytes + 32u);
         CHECK(scratch);
         memset(scratch + bytes, 0x5a, 32);
-        CHECK(!sgx535_depth_window_mesh_ordered_create(r, 2, &o, scratch, bytes));
+        CHECK(!sgx535_depth_window_mesh_ordered_create(r, 2, false, &o, scratch, bytes));
         const struct sgx535_depth_window_mesh_ordered_view *v =
             sgx535_depth_window_mesh_ordered_view(o);
         CHECK(v && v->group_count == 2 && v->vertex_count == 6 &&
@@ -521,16 +485,15 @@ static void ordered_window_extents(void)
                   (uint64_t)cases[at].depth_pitch * cases[at].depth_rows * 4u &&
               v->requirements[SGX535_TASK_TARGET].minimum_bytes ==
                   ((cases[at].color_stride * cases[at].height + 4095u) & ~4095u));
-        CHECK(!sgx535_depth_window_mesh_ordered_validate(r, 2, o, scratch, bytes));
         ordered_reference(r, v);
 #ifdef SGX535_DEPTH_WINDOW_MESH_F32_MISSING_LINKAGE
         f32_ordered_controls(r, scratch, bytes, o);
 #endif
         /* A rounded or stale viewport must not become a resized packet. */
         r[1].mesh.scene.foreground.window.viewport_scale_f32[0] ^= 1u;
-        CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, &refused, scratch, bytes) && !refused);
+        CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, false, &refused, scratch, bytes) &&
+              !refused);
         r[1].mesh.scene.foreground.window.viewport_scale_f32[0] ^= 1u;
-        CHECK(!sgx535_depth_window_mesh_ordered_validate(r, 2, o, scratch, bytes));
         for (unsigned i = 0; i < 32; i++)
             CHECK(scratch[bytes + i] == 0x5a);
         sgx535_depth_window_mesh_ordered_destroy(o);
@@ -569,12 +532,9 @@ static void ordered_mixed_inputs(void)
         for (unsigned uniform_first = 0; uniform_first < 2; uniform_first++) {
             struct sgx535_depth_window_mesh_single_sample_request r[2] = {0};
             struct sgx535_window_mesh_vertex vertices[2][3] = {0};
-            struct sgx535_fragment_instruction ir[2][SGX535_NIR_MAX_INSTRUCTIONS];
             uint32_t indices[2][3], uniforms[4], bytes;
-            struct sgx535_depth_window_mesh_ordered *legacy = NULL;
-            struct sgx535_depth_window_mesh_f32_ordered *source = NULL;
-            struct sgx535_depth_window_mesh_ordered_bound *legacy_bound = NULL;
-            struct sgx535_depth_window_mesh_f32_ordered_bound *bound = NULL;
+            struct sgx535_depth_window_mesh_ordered *source = NULL;
+            struct sgx535_depth_window_mesh_ordered_bound *bound = NULL;
             struct sgx535_depth_window_mesh_ordered_bind_sizes sizes;
             struct sgx535_depth_window_mesh_binding b;
             struct sgx535_window_mesh_task *owners = calloc(1, sizeof(*owners));
@@ -585,7 +545,7 @@ static void ordered_mixed_inputs(void)
             memcpy(uniforms, colour, sizeof(uniforms));
             for (unsigned i = 0; i < 2; i++) {
                 struct sgx535_window_mesh_request *m = &r[i].mesh.scene.foreground;
-                *m = request(vertices[i], indices[i], ir[i], 3, 3, 64, 64);
+                *m = request(vertices[i], indices[i], 3, 3, 64, 64);
                 r[i].mesh.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
                 r[i].mesh.format = SGX535_DEPTH_D24S8;
                 r[i].mesh.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
@@ -601,16 +561,13 @@ static void ordered_mixed_inputs(void)
                     if (!f32 || i == uniform)
                         vertices[i][j].window_xyz_reciprocal_w[3] = 0x3f800000u;
                 r[i].samples = (struct sgx535_single_sample_source){
-                    .version = 1, .effective_framebuffer_samples = 1, .fragment_instructions = 8};
+                    .version = 1, .effective_framebuffer_samples = 1};
             }
             {
                 struct sgx535_window_mesh_request *m = &r[uniform].mesh.scene.foreground;
                 m->interpolation = SGX535_WINDOW_MESH_NO_INPUT;
                 m->uniforms = uniforms;
                 m->uniform_word_count = 4;
-                for (unsigned c = 0; c < 4; c++)
-                    ir[uniform][c] = (struct sgx535_fragment_instruction){
-                        .opcode = SGX535_FRAGMENT_UNIFORM, .index = c};
                 for (unsigned j = 0; j < 3; j++)
                     memset(vertices[uniform][j].rgba, 0, sizeof(vertices[uniform][j].rgba));
             }
@@ -619,17 +576,9 @@ static void ordered_mixed_inputs(void)
             CHECK(sizes.workspace_bytes >= bytes);
             void *scratch = calloc(1, sizes.workspace_bytes);
             CHECK(scratch);
-            if (f32) {
-                CHECK(!sgx535_depth_window_mesh_f32_ordered_create(r, 2, &source, scratch, bytes));
-                v = sgx535_depth_window_mesh_f32_ordered_view(source);
-                CHECK(v &&
-                      !sgx535_depth_window_mesh_f32_ordered_validate(r, 2, source, scratch, bytes));
-            } else {
-                CHECK(!sgx535_depth_window_mesh_ordered_create(r, 2, &legacy, scratch, bytes));
-                v = sgx535_depth_window_mesh_ordered_view(legacy);
-                CHECK(v &&
-                      !sgx535_depth_window_mesh_ordered_validate(r, 2, legacy, scratch, bytes));
-            }
+            CHECK(!sgx535_depth_window_mesh_ordered_create(r, 2, f32, &source, scratch, bytes));
+            v = sgx535_depth_window_mesh_ordered_view(source);
+            CHECK(v);
             /* The later group adds seven sections and its own vertex USE; the
              * uniform group also its secondary PDS and event USE. */
             CHECK(v->group_count == 2 && v->section_count == (uniform_first ? 29u : 30u) &&
@@ -659,191 +608,31 @@ static void ordered_mixed_inputs(void)
                 b.scene.roles[SGX535_TASK_PDS].allocation_bytes;
             b.depth = (struct sgx535_depth_window_mesh_owner){
                 110, 0x50000000, (v->depth.allocation_bytes + 4095u) & ~UINT64_C(4095), 3, 0};
-            if (f32) {
-                CHECK(!sgx535_depth_window_mesh_f32_ordered_bind(r, 2, source, &b, &bound, scratch,
-                                                                 sizes.workspace_bytes));
-                bv = sgx535_depth_window_mesh_f32_ordered_bound_view(bound);
-                CHECK(bv && !sgx535_depth_window_mesh_f32_ordered_bound_validate(
-                                r, 2, source, &b, bound, scratch, sizes.workspace_bytes));
-            } else {
-                CHECK(!sgx535_depth_window_mesh_ordered_bind(r, 2, legacy, &b, &legacy_bound,
-                                                             scratch, sizes.workspace_bytes));
-                bv = sgx535_depth_window_mesh_ordered_bound_view(legacy_bound);
-                CHECK(bv && !sgx535_depth_window_mesh_ordered_bound_validate(
-                                r, 2, legacy, &b, legacy_bound, scratch, sizes.workspace_bytes));
-            }
+            CHECK(!sgx535_depth_window_mesh_ordered_bind(r, 2, source, &b, &bound, scratch,
+                                                         sizes.workspace_bytes));
+            bv = sgx535_depth_window_mesh_ordered_bound_view(bound);
+            CHECK(bv);
             CHECK(bv->resolved_relocations == v->relocation_count);
             printf("ORDERED_MIXED_INPUTS f32=%u uniform_first=%u sections=%u relocations=%u "
                    "vertex_use=%u,%u\n",
                    f32, uniform_first, v->section_count, v->relocation_count,
                    v->sections[first_use].resource_byte_offset,
                    v->sections[later_use].resource_byte_offset);
-            sgx535_depth_window_mesh_f32_ordered_bound_destroy(bound);
-            sgx535_depth_window_mesh_ordered_bound_destroy(legacy_bound);
-            sgx535_depth_window_mesh_f32_ordered_destroy(source);
-            sgx535_depth_window_mesh_ordered_destroy(legacy);
+            sgx535_depth_window_mesh_ordered_bound_destroy(bound);
+            sgx535_depth_window_mesh_ordered_destroy(source);
             free(scratch);
             free(owners);
         }
-}
-static void ordered_fragment_storage(void)
-{
-    struct sgx535_depth_window_mesh_single_sample_request r = {0};
-    struct sgx535_window_mesh_vertex vertices[3];
-    struct sgx535_fragment_instruction ir[SGX535_NIR_MAX_INSTRUCTIONS];
-    uint32_t indices[3];
-    struct sgx535_depth_window_mesh_task *first = calloc(1, sizeof(*first));
-    struct sgx535_depth_window_mesh_workspace *packet = calloc(1, sizeof(*packet));
-    CHECK(first && packet);
-    for (unsigned components = 1; components <= 2; components++) {
-        struct sgx535_window_mesh_request *m = &r.mesh.scene.foreground;
-        struct sgx535_depth_window_mesh_ordered *source = NULL;
-        struct sgx535_depth_window_mesh_ordered_bound *bound = NULL;
-        struct sgx535_depth_window_mesh_ordered_bind_sizes sizes;
-        struct sgx535_depth_window_mesh_binding binding;
-        struct sgx535_single_sample_lowering lowering;
-        uint8_t geometry[256], temporary[512];
-        *m = request(vertices, indices, ir, 3, 3, 64, 64);
-        r.mesh.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
-        r.mesh.format = SGX535_DEPTH_D24S8;
-        r.mesh.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
-        r.mesh.scene.packed_background_argb = 0xff000000u;
-        m->order = SGX535_WINDOW_MESH_DEINDEXED;
-        m->interpolation = SGX535_VARYING_FLAT_REPLICATED;
-        m->window.half_pixel_center = m->window.bottom_edge_rule = 1;
-        m->window.viewport_scale_f32[0] = m->window.viewport_translate_f32[0] = 0x42000000u;
-        m->window.viewport_scale_f32[1] = 0xc2000000u;
-        m->window.viewport_translate_f32[1] = 0x42000000u;
-        for (unsigned i = 0; i < 3; i++)
-            vertices[i].window_xyz_reciprocal_w[3] = 0x3f800000u;
-        m->fragment_count = large_fragment(ir, components, components == 1 ? 240u : 244u);
-        r.samples =
-            (struct sgx535_single_sample_source){.version = 1,
-                                                 .effective_framebuffer_samples = 1,
-                                                 .fragment_instructions = m->fragment_count};
-        CHECK(sgx535_depth_window_mesh_single_sample_build(
-                  &r, first, &lowering, geometry, sizeof(geometry), packet, temporary,
-                  sizeof(temporary)) == SGX535_TASK_BLOCKED);
-        CHECK(!sgx535_depth_window_mesh_ordered_bind_sizes(&r, 1, &sizes));
-        void *scratch = calloc(1, (size_t)sizes.workspace_bytes + 32u);
-        CHECK(scratch);
-        memset((uint8_t *)scratch + sizes.workspace_bytes, 0xa5, 32);
-        CHECK(!sgx535_depth_window_mesh_ordered_create(&r, 1, &source, scratch,
-                                                       sizes.workspace_bytes));
-        const struct sgx535_depth_window_mesh_ordered_view *v =
-            sgx535_depth_window_mesh_ordered_view(source);
-        CHECK(v && v->group_count == 1 && v->section_count == 20);
-        const struct sgx535_window_mesh_section *fragment_section =
-            &v->sections[v->groups[0].fragment_section];
-        const struct sgx535_window_mesh_section *event = NULL, *clear = NULL;
-        for (unsigned i = 0; i < v->section_count; i++) {
-            if (v->sections[i].kind == SGX535_PACKET_EVENT_USE)
-                event = &v->sections[i];
-            if (v->sections[i].kind == SGX535_PACKET_FRAGMENT_USE && v->sections[i].byte_count == 8)
-                clear = &v->sections[i];
-        }
-        uint32_t event_offset = ((fragment_section->byte_count + 31u) / 32u) * 32u;
-        uint32_t background = event_offset + 32u;
-        uint32_t required = ((background + 32u + 8u + 4095u) / 4096u) * 4096u;
-        CHECK(fragment_section->byte_count > 1536 && event && clear &&
-              fragment_section->resource_byte_offset == 0 &&
-              event->resource_byte_offset == event_offset && event->byte_count == 32 &&
-              clear->resource_byte_offset == background + 32u &&
-              v->background.sections[0].resource_offset == background &&
-              v->requirements[SGX535_TASK_USE_FRAGMENT].minimum_bytes == required);
-        for (unsigned i = 0; i < first->seed.foreground.fragment.encoding.word_count; i++)
-            CHECK(get(v->bytes + fragment_section->byte_offset + i * 4u) ==
-                  first->seed.foreground.fragment.encoding.words[i]);
-        CHECK(!memcmp(v->bytes + clear->byte_offset, first->clear_use, 8));
-        for (unsigned i = 0; i < 3; i++)
-            CHECK(v->background.relocations[i].resource_offset == background);
-        CHECK(!sgx535_depth_window_mesh_ordered_validate(&r, 1, source, scratch,
-                                                         sizes.workspace_bytes));
-        depth_binding(first, &binding);
-        for (unsigned i = 0; i < 8; i++)
-            binding.scene.roles[i].allocation_bytes = v->requirements[i].minimum_bytes;
-        binding.background.resources[0].allocation_bytes = required;
-        binding.background.resources[1].allocation_bytes =
-            binding.scene.roles[SGX535_TASK_PDS].allocation_bytes;
-        CHECK(!sgx535_depth_window_mesh_ordered_bind(&r, 1, source, &binding, &bound, scratch,
-                                                     sizes.workspace_bytes));
-        const struct sgx535_depth_window_mesh_ordered_bound_view *bv =
-            sgx535_depth_window_mesh_ordered_bound_view(bound);
-        CHECK(bv && bv->resolved_relocations == v->relocation_count && !bv->hardware_qualified &&
-              !bv->layout_qualified && !bv->visibility_qualified && !bv->retirement_qualified);
-        const uint8_t *event_pds = bv->bytes + v->sections[v->event_pds_section].byte_offset;
-        CHECK(sgx535_pixel_event_reference_check(event_pds, 148, bv->bytes + event->byte_offset, 32,
-                                                 1, get(event_pds + 8), get(event_pds),
-                                                 get(event_pds + 16) | 0x00200000u));
-        for (unsigned i = 0; i < v->relocation_count; i++) {
-            const struct sgx535_task_packet_reloc *rel = &v->relocations[i];
-            const struct sgx535_window_mesh_section *section = &v->sections[rel->section];
-            uint64_t address =
-                binding.scene.roles[rel->role].gpu_va_bytes + rel->resource_byte_offset;
-            uint32_t value;
-            if (rel->kind == SGX535_PACKET_DRI_OFFSET)
-                value = (uint32_t)((address >> rel->right_shift) << rel->left_shift);
-            else {
-                unsigned dm = rel->role - SGX535_TASK_USE_VERTEX;
-                uint32_t units = (uint32_t)(address & 0x7ffffu) / 16u;
-                CHECK(dm < 2);
-                value =
-                    binding.scene.bank_index[dm] | (units / 2048u) * 16u | (units % 2048u) * 256u;
-            }
-            CHECK((get(bv->bytes + section->byte_offset + rel->section_byte_offset) & rel->mask) ==
-                  (value & rel->mask));
-        }
-        CHECK(!sgx535_depth_window_mesh_ordered_bound_validate(&r, 1, source, &binding, bound,
-                                                               scratch, sizes.workspace_bytes));
-        if (components == 2) {
-            CHECK(required == 8192);
-            for (unsigned control = 0; control < 3; control++) {
-                struct sgx535_depth_window_mesh_binding bad = binding;
-                struct sgx535_depth_window_mesh_ordered_bound *failed = (void *)(uintptr_t)0x1234;
-                /* Complete owner fits the512KiB bank but BG/clear cross the
-                 * existing32KiB entry block; then past the bank end, and extent. */
-                if (!control)
-                    bad.scene.roles[SGX535_TASK_USE_FRAGMENT].gpu_va_bytes = 0x40007000u;
-                if (control == 1)
-                    bad.scene.roles[SGX535_TASK_USE_FRAGMENT].gpu_va_bytes = 0x4007f000u;
-                if (control == 2)
-                    bad.scene.roles[SGX535_TASK_USE_FRAGMENT].allocation_bytes = 4096;
-                bad.background.resources[0].gpu_va_bytes =
-                    bad.scene.roles[SGX535_TASK_USE_FRAGMENT].gpu_va_bytes;
-                bad.background.resources[0].allocation_bytes =
-                    bad.scene.roles[SGX535_TASK_USE_FRAGMENT].allocation_bytes;
-                CHECK(sgx535_depth_window_mesh_ordered_bind(&r, 1, source, &bad, &failed, scratch,
-                                                            sizes.workspace_bytes) < 0 &&
-                      failed == (void *)(uintptr_t)0x1234);
-                printf(
-                    "FRAGMENT_STORAGE_REFUSAL control=%u owner_va=%llx owner_bytes=%llu\n", control,
-                    (unsigned long long)bad.scene.roles[SGX535_TASK_USE_FRAGMENT].gpu_va_bytes,
-                    (unsigned long long)bad.scene.roles[SGX535_TASK_USE_FRAGMENT].allocation_bytes);
-            }
-        }
-        printf(
-            "ORDERED_FRAGMENT_STORAGE components=%u code=%u event=%u background=%u clear=%u owner=%u payload=%u\n",
-            components, fragment_section->byte_count, event_offset, background, background + 32u,
-            required, v->byte_count);
-        for (unsigned i = 0; i < 32; i++)
-            CHECK(((uint8_t *)scratch)[sizes.workspace_bytes + i] == 0xa5);
-        sgx535_depth_window_mesh_ordered_bound_destroy(bound);
-        sgx535_depth_window_mesh_ordered_destroy(source);
-        free(scratch);
-    }
-    free(packet);
-    free(first);
 }
 static void ordered_image(void)
 {
     struct sgx535_depth_window_mesh_single_sample_request r[2] = {0}, bad[2];
     struct sgx535_window_mesh_vertex vertices[2][6] = {0};
-    struct sgx535_fragment_instruction ir[2][SGX535_NIR_MAX_INSTRUCTIONS];
     uint32_t indices[2][3], bytes;
     struct sgx535_depth_window_mesh_ordered *o = NULL, *failed;
     for (unsigned i = 0; i < 2; i++) {
         struct sgx535_window_mesh_request *m = &r[i].mesh.scene.foreground;
-        *m = request(vertices[i], indices[i], ir[i], 3, 3, 64, 64);
+        *m = request(vertices[i], indices[i], 3, 3, 64, 64);
         r[i].mesh.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
         r[i].mesh.format = SGX535_DEPTH_D24S8;
         r[i].mesh.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
@@ -856,22 +645,20 @@ static void ordered_image(void)
         m->window.viewport_translate_f32[1] = 0x42000000u;
         for (unsigned j = 0; j < 3; j++)
             vertices[i][j].window_xyz_reciprocal_w[3] = 0x3f800000u;
-        r[i].samples = (struct sgx535_single_sample_source){
-            .version = 1, .effective_framebuffer_samples = 1, .fragment_instructions = 8};
+        r[i].samples =
+            (struct sgx535_single_sample_source){.version = 1, .effective_framebuffer_samples = 1};
     }
-    ir[1][0].component = 1;
     CHECK(!sgx535_depth_window_mesh_ordered_workspace(r, 2, &bytes));
     void *scratch = calloc(1, (size_t)bytes + 32u);
     CHECK(scratch);
     memset((uint8_t *)scratch + bytes, 0x5a, 32);
     unsigned start = alloc_calls;
-    CHECK(!sgx535_depth_window_mesh_ordered_create(r, 2, &o, scratch, bytes));
+    CHECK(!sgx535_depth_window_mesh_ordered_create(r, 2, false, &o, scratch, bytes));
     unsigned allocations = alloc_calls - start;
-    CHECK(allocations >= 2);
+    CHECK(allocations == 1);
     const struct sgx535_depth_window_mesh_ordered_view *v =
         sgx535_depth_window_mesh_ordered_view(o);
-    CHECK(v && v->group_count == 2 && v->vertex_count == 6 && v->section_count == 27 &&
-          v->missing_depth_contracts == SGX535_DEPTH_MISSING_ALL);
+    CHECK(v && v->group_count == 2 && v->vertex_count == 6 && v->section_count == 27);
     const struct sgx535_window_mesh_section *ta = &v->sections[v->ta_stream_section];
     const uint8_t *stream = v->bytes + ta->byte_offset;
     CHECK(ta->byte_count == 124 && get(stream + 8) == 0x81400006u &&
@@ -883,12 +670,11 @@ static void ordered_image(void)
         clears +=
             v->sections[i].kind == SGX535_PACKET_FRAGMENT_USE && v->sections[i].byte_count == 8;
     }
-    CHECK(events == 1 && clears == 1 &&
-          !sgx535_depth_window_mesh_ordered_validate(r, 2, o, scratch, bytes));
+    CHECK(events == 1 && clears == 1);
     ordered_reference(r, v);
     {
         /* Complete first-frame/shared-background extents, independently fixed
-         * before compaction. The old TA envelope remains conservatively kept. */
+         * before compaction. The TA envelope is kept. */
         static const uint32_t offsets[7] = {192, 352, 1600, 1184, 1312, 1376, 1504};
         static const uint32_t roles[7] = {3, 3, 2, 0, 0, 0, 0};
         static const uint32_t counts[7] = {160, 20, 144, 128, 60, 124, 92};
@@ -912,8 +698,8 @@ static void ordered_image(void)
             uint32_t capacity;
             CHECK(!sgx535_depth_window_mesh_ordered_workspace(repeated, groups, &capacity));
             void *work = calloc(1, capacity);
-            CHECK(work && !sgx535_depth_window_mesh_ordered_create(repeated, groups, &control, work,
-                                                                   capacity));
+            CHECK(work && !sgx535_depth_window_mesh_ordered_create(repeated, groups, false,
+                                                                   &control, work, capacity));
             const struct sgx535_depth_window_mesh_ordered_view *view =
                 sgx535_depth_window_mesh_ordered_view(control);
             CHECK(view && view->requirements[SGX535_TASK_SCENE].minimum_bytes == 8192 &&
@@ -925,11 +711,51 @@ static void ordered_image(void)
                 uint32_t bytes_needed = view->requirements[packed_roles[i]].minimum_bytes;
                 CHECK(groups == 1 ? bytes_needed == 4096 : bytes_needed > 4096);
             }
-            CHECK(!sgx535_depth_window_mesh_ordered_validate(repeated, groups, control, work,
-                                                             capacity));
             sgx535_depth_window_mesh_ordered_destroy(control);
             free(work);
         }
+    }
+    {
+        /* The TA stream ends the PDS role and the vertex data master reads 64 bytes ahead
+         * of it: the role reaches that far past the stream, in whole pages, so a stream
+         * ending in the last 64 bytes of a page, or exactly at its end, takes one more page.
+         * Each group adds 444 bytes to the stream's end (836 + 444 * groups): 35 groups end
+         * at 16376, 321 at 143360. */
+        static const unsigned counts[] = {1, 34, 35, 36, 321};
+        static const uint32_t pages[] = {4096, 16384, 20480, 20480, 147456};
+        struct sgx535_depth_window_mesh_single_sample_request *repeated =
+            calloc(321, sizeof(*repeated));
+        CHECK(repeated);
+        for (unsigned i = 0; repeated && i < 321; i++)
+            repeated[i] = r[0];
+        for (unsigned c = 0; repeated && c < sizeof(counts) / sizeof(counts[0]); c++) {
+            const unsigned groups = counts[c];
+            struct sgx535_depth_window_mesh_ordered *control = NULL;
+            uint32_t capacity;
+            CHECK(!sgx535_depth_window_mesh_ordered_workspace(repeated, groups, &capacity));
+            void *work = calloc(1, capacity);
+            CHECK(work && !sgx535_depth_window_mesh_ordered_create(repeated, groups, false,
+                                                                   &control, work, capacity));
+            const struct sgx535_depth_window_mesh_ordered_view *view =
+                sgx535_depth_window_mesh_ordered_view(control);
+            CHECK(view);
+            const struct sgx535_window_mesh_section *last =
+                &view->sections[view->ta_stream_section];
+            const uint32_t end = last->resource_byte_offset + last->byte_count;
+            const uint32_t pds = view->requirements[SGX535_TASK_PDS].minimum_bytes;
+            CHECK(last->role == SGX535_TASK_PDS && end == 836u + 444u * groups);
+            /* Whole pages, at least 64 bytes past the stream; one page more than the
+             * stream alone needs exactly when those bytes would cross the last page. */
+            CHECK(pds == pages[c] && !(pds & 4095u) && pds >= end + 64u);
+            CHECK((pds > ((end + 4095u) & ~4095u)) == (groups == 35 || groups == 321));
+            /* The 32 KiB code page is a program's limit: 321 groups' fragment image is over
+             * it (52 KiB) and the view is still created. */
+            CHECK((view->requirements[SGX535_TASK_USE_FRAGMENT].minimum_bytes > 0x8000u) ==
+                  (groups == 321));
+            sgx535_depth_window_mesh_ordered_destroy(control);
+            free(work);
+        }
+        free(repeated);
     }
     {
         struct sgx535_depth_window_mesh_ordered_bind_sizes sizes;
@@ -941,52 +767,9 @@ static void ordered_image(void)
         uint8_t geometry[512], temporary[1024];
         CHECK(first_task && first_work);
         CHECK(sgx535_depth_window_mesh_single_sample_build(
-                  &r[0], first_task, &lowering, geometry, sizeof(geometry), first_work, temporary,
-                  sizeof(temporary)) == SGX535_TASK_BLOCKED);
+                  &r[0], SGX535_WINDOW_PRIMARY_COLOR, first_task, &lowering, geometry,
+                  sizeof(geometry), first_work, temporary, sizeof(temporary)) == SGX535_TASK_OK);
         depth_binding(first_task, &bindings);
-        {
-            struct sgx535_background_request bg = {.version = SGX535_BACKGROUND_WINDOW_MESH_VERSION,
-                                                   .core_id = r[0].mesh.scene.foreground.core_id,
-                                                   .revision = r[0].mesh.scene.foreground.revision,
-                                                   .width = 64,
-                                                   .height = 64,
-                                                   .packed_argb =
-                                                       r[0].mesh.scene.packed_background_argb};
-            struct sgx535_background_bound old, full, reference;
-            CHECK(sgx535_background_window_mesh_bind_seed(&bg, &first_task->seed.background,
-                                                          &bindings.background,
-                                                          &old) == SGX535_TASK_BLOCKED);
-            CHECK(sgx535_background_window_mesh_bind_full_owner_seed(
-                      &bg, &first_task->seed.background, &bindings.background, &full) ==
-                      SGX535_TASK_BLOCKED &&
-                  !memcmp(&old, &full, sizeof(old)));
-            reference = full;
-            bindings.background.resources[0].allocation_bytes = 8192;
-            bindings.background.resources[1].allocation_bytes = 8192;
-            CHECK(sgx535_background_window_mesh_bind_seed(&bg, &first_task->seed.background,
-                                                          &bindings.background,
-                                                          &old) == SGX535_TASK_INVALID);
-            CHECK(sgx535_background_window_mesh_bind_full_owner_seed(
-                      &bg, &first_task->seed.background, &bindings.background, &full) ==
-                      SGX535_TASK_BLOCKED &&
-                  !memcmp(reference.image.bytes, full.image.bytes, sizeof(reference.image.bytes)));
-            for (unsigned kind = 0; kind < 5; kind++) {
-                struct sgx535_background_binding bad_binding = bindings.background;
-                if (kind == 0)
-                    bad_binding.resources[0].allocation_bytes = UINT64_MAX;
-                if (kind == 1)
-                    bad_binding.resources[1].allocation_bytes = 8193;
-                if (kind == 2)
-                    bad_binding.resources[0].gpu_va_bytes = 0x4ffff000u;
-                if (kind == 3)
-                    bad_binding.fragment_bank_index = 16;
-                if (kind == 4)
-                    bad_binding.resources[2].storage_id = bad_binding.resources[0].storage_id;
-                CHECK(sgx535_background_window_mesh_bind_full_owner_seed(
-                          &bg, &first_task->seed.background, &bad_binding, &full) !=
-                      SGX535_TASK_BLOCKED);
-            }
-        }
         for (unsigned i = 0; i < 8; i++)
             bindings.scene.roles[i].allocation_bytes = v->requirements[i].minimum_bytes;
         bindings.background.resources[0].allocation_bytes =
@@ -1034,44 +817,60 @@ static void ordered_image(void)
         }
         const struct sgx535_depth_window_mesh_ordered_bound_view *bv =
             sgx535_depth_window_mesh_ordered_bound_view(bound);
-        CHECK(
-            bv && bv->source != v && bv->source->group_count == 2 &&
-            bv->resolved_relocations == v->relocation_count &&
-            bv->metadata_bytes == sizes.bound_metadata_bytes && !bv->hardware_qualified &&
-            !bv->layout_qualified && !bv->visibility_qualified && !bv->retirement_qualified &&
-            bv->ta_stream_va_bytes == bindings.scene.roles[SGX535_TASK_PDS].gpu_va_bytes +
-                                          v->sections[v->ta_stream_section].resource_byte_offset &&
-            bv->event_pds_va_bytes == bindings.scene.roles[SGX535_TASK_PDS].gpu_va_bytes +
-                                          v->sections[v->event_pds_section].resource_byte_offset &&
-            !sgx535_depth_window_mesh_ordered_bound_validate(r, 2, o, &bindings, bound,
-                                                             bind_scratch, sizes.workspace_bytes));
-        /* Repeated validation must rebuild packet state after comparison uses
-         * its workspace. Poisoning also rejects reliance on a previous call. */
+        CHECK(bv && bv->source != v && bv->source->group_count == 2 &&
+              bv->resolved_relocations == v->relocation_count &&
+              bv->metadata_bytes == sizes.bound_metadata_bytes &&
+              bv->ta_stream_va_bytes ==
+                  bindings.scene.roles[SGX535_TASK_PDS].gpu_va_bytes +
+                      v->sections[v->ta_stream_section].resource_byte_offset &&
+              bv->event_pds_va_bytes == bindings.scene.roles[SGX535_TASK_PDS].gpu_va_bytes +
+                                            v->sections[v->event_pds_section].resource_byte_offset);
+        /* Create and bind take nothing from their workspace's previous contents:
+         * poisoned workspaces give the same object and the same bound bytes. */
         for (unsigned pass = 0; pass < 3; pass++) {
+            struct sgx535_depth_window_mesh_ordered *again = NULL;
+            struct sgx535_depth_window_mesh_ordered_bound *again_bound = NULL;
             memset(scratch, (int)(0x31u + pass), bytes);
             memset(bind_scratch, (int)(0x61u + pass), sizes.workspace_bytes);
-            CHECK(!sgx535_depth_window_mesh_ordered_validate(r, 2, o, scratch, bytes));
-            CHECK(!sgx535_depth_window_mesh_ordered_bound_validate(
-                r, 2, o, &bindings, bound, bind_scratch, sizes.workspace_bytes));
+            CHECK(!sgx535_depth_window_mesh_ordered_create(r, 2, false, &again, scratch, bytes));
+            const struct sgx535_depth_window_mesh_ordered_view *av =
+                sgx535_depth_window_mesh_ordered_view(again);
+            CHECK(av && av->byte_count == v->byte_count && av->section_count == v->section_count &&
+                  av->relocation_count == v->relocation_count &&
+                  !memcmp(av->bytes, v->bytes, v->byte_count) &&
+                  !memcmp(av->sections, v->sections, v->section_count * sizeof(*v->sections)) &&
+                  !memcmp(av->relocations, v->relocations,
+                          v->relocation_count * sizeof(*v->relocations)));
+            CHECK(!sgx535_depth_window_mesh_ordered_bind(r, 2, o, &bindings, &again_bound,
+                                                         bind_scratch, sizes.workspace_bytes));
+            const struct sgx535_depth_window_mesh_ordered_bound_view *abv =
+                sgx535_depth_window_mesh_ordered_bound_view(again_bound);
+            CHECK(abv && abv->byte_count == bv->byte_count &&
+                  !memcmp(abv->bytes, bv->bytes, bv->byte_count));
+            sgx535_depth_window_mesh_ordered_bound_destroy(again_bound);
+            sgx535_depth_window_mesh_ordered_destroy(again);
         }
         {
+            /* Every allocation of a bind may fail: -ENOMEM and *out kept. */
             unsigned before = alloc_calls;
-            CHECK(!sgx535_depth_window_mesh_ordered_bound_validate(
-                r, 2, o, &bindings, bound, bind_scratch, sizes.workspace_bytes));
-            unsigned validation_allocations = alloc_calls - before;
-            CHECK(validation_allocations);
-            printf("ORDERED_STORAGE bound_validation_allocations=%u\n", validation_allocations);
-            for (unsigned i = 1; i <= validation_allocations; i++) {
+            refused = NULL;
+            CHECK(!sgx535_depth_window_mesh_ordered_bind(r, 2, o, &bindings, &refused, bind_scratch,
+                                                         sizes.workspace_bytes) &&
+                  refused);
+            unsigned bind_allocations = alloc_calls - before;
+            sgx535_depth_window_mesh_ordered_bound_destroy(refused);
+            CHECK(bind_allocations);
+            printf("ORDERED_STORAGE bind_allocations=%u\n", bind_allocations);
+            for (unsigned i = 1; i <= bind_allocations; i++) {
                 late_word = (uint32_t *)&fail_alloc;
                 late_alloc_serial = alloc_calls + i;
-                CHECK(sgx535_depth_window_mesh_ordered_bound_validate(
-                          r, 2, o, &bindings, bound, bind_scratch, sizes.workspace_bytes) ==
-                          -ENOMEM &&
-                      !late_word);
+                refused = (void *)(uintptr_t)0x1234;
+                CHECK(sgx535_depth_window_mesh_ordered_bind(r, 2, o, &bindings, &refused,
+                                                            bind_scratch,
+                                                            sizes.workspace_bytes) == -ENOMEM &&
+                      !late_word && refused == (void *)(uintptr_t)0x1234);
                 fail_alloc = 0;
             }
-            CHECK(!sgx535_depth_window_mesh_ordered_bound_validate(
-                r, 2, o, &bindings, bound, bind_scratch, sizes.workspace_bytes));
         }
         for (unsigned i = 0; i < 32; i++) {
             CHECK(((uint8_t *)scratch)[bytes + i] == 0x5a);
@@ -1106,7 +905,7 @@ static void ordered_image(void)
                 many[i] = r[0];
             CHECK(!sgx535_depth_window_mesh_ordered_bind_sizes(many, 32, &large_sizes));
             void *work = calloc(1, large_sizes.workspace_bytes);
-            CHECK(work && !sgx535_depth_window_mesh_ordered_create(many, 32, &large, work,
+            CHECK(work && !sgx535_depth_window_mesh_ordered_create(many, 32, false, &large, work,
                                                                    large_sizes.workspace_bytes));
             refused = (void *)(uintptr_t)0x1234;
             CHECK(sgx535_depth_window_mesh_ordered_bind(many, 32, large, &bindings, &refused, work,
@@ -1115,11 +914,6 @@ static void ordered_image(void)
             sgx535_depth_window_mesh_ordered_destroy(large);
             free(work);
         }
-        uint8_t *bound_bytes = (void *)(uintptr_t)bv->bytes;
-        bound_bytes[v->sections[v->groups[1].fragment_section].byte_offset] ^= 1;
-        CHECK(sgx535_depth_window_mesh_ordered_bound_validate(
-                  r, 2, o, &bindings, bound, bind_scratch, sizes.workspace_bytes) == -ESTALE);
-        bound_bytes[v->sections[v->groups[1].fragment_section].byte_offset] ^= 1;
         refused = (void *)(uintptr_t)0x1234;
         bindings.scene.roles[SGX535_TASK_PDS].allocation_bytes = 0;
         CHECK(sgx535_depth_window_mesh_ordered_bind(r, 2, o, &bindings, &refused, bind_scratch,
@@ -1149,59 +943,57 @@ static void ordered_image(void)
         if (kind == 1)
             bad[1].samples.depth_storage_samples = 1;
         if (kind == 2)
-            bad[1].samples.fragment_instructions--;
+            bad[1].samples.reserved[3] = 1;
         if (kind == 3)
             bad[1].mesh.scene.foreground.window.half_pixel_center = 0;
         if (kind == 4)
-            bad[1].mesh.format = SGX535_DEPTH_D16;
+            bad[1].mesh.format = 1; /* no D24S8 */
         if (kind == 5)
             bad[1].mesh.scene.foreground.order = SGX535_WINDOW_MESH_INDEXED;
         if (kind == 6)
             bad[1].mesh.scene.foreground.reserved[0] = 1;
         if (kind == 7)
-            bad[1].mesh.scene.foreground.fragment_count = 0;
+            bad[1].mesh.scene.foreground.uniform_word_count = 1;
         if (kind == 8)
             bad[1].samples.reserved[2] = 1;
         failed = (void *)(uintptr_t)0x1234;
-        CHECK(sgx535_depth_window_mesh_ordered_create(bad, 2, &failed, scratch, bytes) < 0 &&
+        CHECK(sgx535_depth_window_mesh_ordered_create(bad, 2, false, &failed, scratch, bytes) < 0 &&
               failed == (void *)(uintptr_t)0x1234);
     }
     vertices[1][2].window_xyz_reciprocal_w[3] = 0x3f000000u;
     failed = (void *)(uintptr_t)0x1234;
-    CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, &failed, scratch, bytes) == -EOPNOTSUPP &&
+    CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, false, &failed, scratch, bytes) ==
+              -EOPNOTSUPP &&
           failed == (void *)(uintptr_t)0x1234);
     vertices[1][2].window_xyz_reciprocal_w[3] = 0x3f800000u;
     for (unsigned i = 1; i <= allocations; i++) {
         late_word = (uint32_t *)&fail_alloc;
         late_alloc_serial = alloc_calls + i;
         failed = (void *)(uintptr_t)0x1234;
-        CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, &failed, scratch, bytes) == -ENOMEM &&
+        CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, false, &failed, scratch, bytes) ==
+                  -ENOMEM &&
               failed == (void *)(uintptr_t)0x1234 && !late_word);
         fail_alloc = 0;
     }
-    uint32_t *mutations[] = {&r[1].samples.fragment_instructions, &ir[1][0].component,
-                             &vertices[1][2].rgba[3], &indices[1][2]};
+    uint32_t *mutations[] = {&r[1].samples.min_samples, &vertices[1][2].rgba[3], &indices[1][2]};
     for (unsigned i = 0; i < sizeof(mutations) / sizeof(mutations[0]); i++) {
-        for (unsigned serial = 1; serial <= allocations; serial += allocations - 1u) {
+        for (unsigned serial = 1; serial <= allocations; serial++) {
             uint32_t saved = *mutations[i];
             late_word = mutations[i];
             late_alloc_serial = alloc_calls + serial;
             failed = (void *)(uintptr_t)0x1234;
-            CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, &failed, scratch, bytes) ==
+            CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, false, &failed, scratch, bytes) ==
                       -ESTALE &&
                   failed == (void *)(uintptr_t)0x1234 && !late_word);
             *mutations[i] = saved;
         }
     }
-    uint8_t *payload_bytes = (void *)(uintptr_t)v->bytes;
-    payload_bytes[v->sections[v->groups[1].fragment_section].byte_offset] ^= 1;
-    CHECK(sgx535_depth_window_mesh_ordered_validate(r, 2, o, scratch, bytes) == -ESTALE);
-    payload_bytes[v->sections[v->groups[1].fragment_section].byte_offset] ^= 1;
-    CHECK(!sgx535_depth_window_mesh_ordered_validate(r, 2, o, scratch, bytes));
     failed = (void *)(uintptr_t)0x1234;
-    CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, &failed, scratch, bytes - 1u) == -EINVAL &&
+    CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, false, &failed, scratch, bytes - 1u) ==
+              -EINVAL &&
           failed == (void *)(uintptr_t)0x1234);
-    CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, (void *)&r, scratch, bytes) == -EINVAL);
+    CHECK(sgx535_depth_window_mesh_ordered_create(r, 2, false, (void *)&r, scratch, bytes) ==
+          -EINVAL);
     for (unsigned control = 0; control < 2; control++) {
         memcpy(bad, r, sizeof(bad));
         ordered_header_source = bad;
@@ -1211,7 +1003,8 @@ static void ordered_image(void)
         ordered_payload_probe = bad[0].mesh.scene.foreground.vertices;
         ordered_payload_follows = 0;
         failed = (void *)(uintptr_t)0x1234;
-        int status = sgx535_depth_window_mesh_ordered_create(bad, 2, &failed, scratch, bytes);
+        int status =
+            sgx535_depth_window_mesh_ordered_create(bad, 2, false, &failed, scratch, bytes);
         ordered_payload_probe = NULL;
         printf(
             "ORDERED_EARLY_HEADER control=%u result=%d payload_follows=%u fired=%u out_unchanged=%u\n",
@@ -1223,12 +1016,9 @@ static void ordered_image(void)
     }
     memcpy(bad, r, sizeof(bad));
     bad[1].mesh.scene.foreground.vertex_count = bad[1].mesh.scene.foreground.index_count = 4095;
-    CHECK(sgx535_depth_window_mesh_ordered_create(bad, 2, &failed, scratch, bytes) == -E2BIG &&
+    CHECK(sgx535_depth_window_mesh_ordered_create(bad, 2, false, &failed, scratch, bytes) ==
+              -E2BIG &&
           failed == (void *)(uintptr_t)0x1234);
-    struct sgx535_task_packet_reloc *changed = (void *)(uintptr_t)v->relocations;
-    changed[0].resource_byte_offset ^= 4;
-    CHECK(sgx535_depth_window_mesh_ordered_validate(r, 2, o, scratch, bytes) == -ESTALE);
-    changed[0].resource_byte_offset ^= 4;
     sgx535_depth_window_mesh_ordered_destroy(o);
     for (unsigned i = 0; i < 32; i++)
         CHECK(((uint8_t *)scratch)[bytes + i] == 0x5a);
@@ -1239,8 +1029,7 @@ static void ordered_image(void)
  * inputs the colour is the uniform COLOUR. */
 static void clip_group(struct sgx535_depth_window_mesh_single_sample_request *r,
                        struct sgx535_window_mesh_vertex v[3], uint32_t ix[3],
-                       struct sgx535_fragment_instruction *ir, const uint32_t colour[4], bool clip,
-                       uint32_t interpolation, uint32_t cull)
+                       const uint32_t colour[4], bool clip, uint32_t interpolation, uint32_t cull)
 {
     /* Any finite clip position, W zero and negative included: the MTE clips. */
     static const uint32_t positions[3][4] = {{0xbf000000u, 0xbf000000u, 0x3e800000u, 0x3f800000u},
@@ -1248,7 +1037,7 @@ static void clip_group(struct sgx535_depth_window_mesh_single_sample_request *r,
                                              {0x3e800000u, 0x3f400000u, 0xc0400000u, 0}};
     struct sgx535_window_mesh_request *m = &r->mesh.scene.foreground;
     memset(r, 0, sizeof(*r));
-    *m = request(v, ix, ir, 3, 3, 64, 64);
+    *m = request(v, ix, 3, 3, 64, 64);
     r->mesh.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
     r->mesh.format = SGX535_DEPTH_D24S8;
     r->mesh.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
@@ -1259,14 +1048,11 @@ static void clip_group(struct sgx535_depth_window_mesh_single_sample_request *r,
     m->window.viewport_scale_f32[0] = m->window.viewport_translate_f32[0] = 0x42000000u;
     m->window.viewport_scale_f32[1] = 0xc2000000u;
     m->window.viewport_translate_f32[1] = 0x42000000u;
-    r->samples = (struct sgx535_single_sample_source){
-        .version = 1, .effective_framebuffer_samples = 1, .fragment_instructions = 8};
+    r->samples =
+        (struct sgx535_single_sample_source){.version = 1, .effective_framebuffer_samples = 1};
     if (interpolation == SGX535_WINDOW_MESH_NO_INPUT) {
         m->uniforms = colour;
         m->uniform_word_count = 4;
-        for (unsigned c = 0; c < 4; c++)
-            ir[c] =
-                (struct sgx535_fragment_instruction){.opcode = SGX535_FRAGMENT_UNIFORM, .index = c};
         for (unsigned j = 0; j < 3; j++)
             memset(v[j].rgba, 0, sizeof(v[j].rgba));
     }
@@ -1283,28 +1069,18 @@ static int clip_create(const struct sgx535_depth_window_mesh_single_sample_reque
                        bool f32, void **o, const struct sgx535_depth_window_mesh_ordered_view **v,
                        void *scratch, uint32_t bytes)
 {
-    int ret = f32 ? sgx535_depth_window_mesh_f32_ordered_create(r, n, (void *)o, scratch, bytes)
-                  : sgx535_depth_window_mesh_ordered_create(r, n, (void *)o, scratch, bytes);
+    int ret = sgx535_depth_window_mesh_ordered_create(r, n, f32, (void *)o, scratch, bytes);
     if (ret)
         return ret;
-    *v = f32 ? sgx535_depth_window_mesh_f32_ordered_view(*o)
-             : sgx535_depth_window_mesh_ordered_view(*o);
+    *v = sgx535_depth_window_mesh_ordered_view(*o);
     CHECK(*v);
-    return f32 ? sgx535_depth_window_mesh_f32_ordered_validate(r, n, *o, scratch, bytes)
-               : sgx535_depth_window_mesh_ordered_validate(r, n, *o, scratch, bytes);
-}
-static void clip_destroy(void *o, bool f32)
-{
-    if (f32)
-        sgx535_depth_window_mesh_f32_ordered_destroy(o);
-    else
-        sgx535_depth_window_mesh_ordered_destroy(o);
+    return 0;
 }
 /* The ordered frame's bound view, its relocated words checked independently. */
 static const struct sgx535_depth_window_mesh_ordered_bound_view *
-clip_bind(const struct sgx535_depth_window_mesh_single_sample_request *r, uint32_t n, bool f32,
-          void *o, const struct sgx535_depth_window_mesh_ordered_view *v, void **bound,
-          void *scratch, uint32_t bytes)
+clip_bind(const struct sgx535_depth_window_mesh_single_sample_request *r, uint32_t n, void *o,
+          const struct sgx535_depth_window_mesh_ordered_view *v, void **bound, void *scratch,
+          uint32_t bytes)
 {
     struct sgx535_window_mesh_task *owners = calloc(1, sizeof(*owners));
     struct sgx535_depth_window_mesh_binding b;
@@ -1320,18 +1096,9 @@ clip_bind(const struct sgx535_depth_window_mesh_single_sample_request *r, uint32
     b.background.resources[1].allocation_bytes = b.scene.roles[SGX535_TASK_PDS].allocation_bytes;
     b.depth = (struct sgx535_depth_window_mesh_owner){
         110, 0x50000000, (v->depth.allocation_bytes + 4095u) & ~UINT64_C(4095), 3, 0};
-    if (f32) {
-        CHECK(
-            !sgx535_depth_window_mesh_f32_ordered_bind(r, n, o, &b, (void *)bound, scratch, bytes));
-        bv = sgx535_depth_window_mesh_f32_ordered_bound_view(*bound);
-        CHECK(bv && !sgx535_depth_window_mesh_f32_ordered_bound_validate(r, n, o, &b, *bound,
-                                                                         scratch, bytes));
-    } else {
-        CHECK(!sgx535_depth_window_mesh_ordered_bind(r, n, o, &b, (void *)bound, scratch, bytes));
-        bv = sgx535_depth_window_mesh_ordered_bound_view(*bound);
-        CHECK(bv && !sgx535_depth_window_mesh_ordered_bound_validate(r, n, o, &b, *bound, scratch,
-                                                                     bytes));
-    }
+    CHECK(!sgx535_depth_window_mesh_ordered_bind(r, n, o, &b, (void *)bound, scratch, bytes));
+    bv = sgx535_depth_window_mesh_ordered_bound_view(*bound);
+    CHECK(bv);
     CHECK(bv->resolved_relocations == v->relocation_count);
     for (uint32_t i = 0; i < v->relocation_count; i++) {
         const struct sgx535_task_packet_reloc *rel = &v->relocations[i];
@@ -1350,13 +1117,6 @@ clip_bind(const struct sgx535_depth_window_mesh_single_sample_request *r, uint32
     }
     free(owners);
     return bv;
-}
-static void clip_bound_destroy(void *bound, bool f32)
-{
-    if (f32)
-        sgx535_depth_window_mesh_f32_ordered_bound_destroy(bound);
-    else
-        sgx535_depth_window_mesh_ordered_bound_destroy(bound);
 }
 static uint32_t clip_register(const struct sgx535_depth_window_mesh_ordered_bound_view *bv,
                               unsigned stage, uint32_t offset)
@@ -1398,8 +1158,6 @@ static void ordered_clip_space(void)
             for (uint32_t n = 1; n <= 2; n++) {
                 struct sgx535_depth_window_mesh_single_sample_request c[2], w[2];
                 struct sgx535_window_mesh_vertex cv[2][3], wv[2][3];
-                struct sgx535_fragment_instruction cir[2][SGX535_NIR_MAX_INSTRUCTIONS],
-                    wir[2][SGX535_NIR_MAX_INSTRUCTIONS];
                 uint32_t cix[2][3], wix[2][3];
                 struct sgx535_depth_window_mesh_ordered_bind_sizes sizes;
                 const struct sgx535_depth_window_mesh_ordered_view *v, *t;
@@ -1411,8 +1169,8 @@ static void ordered_clip_space(void)
                                              : g                    ? SGX535_VARYING_FLAT_REPLICATED
                                                                     : SGX535_VARYING_SMOOTH;
                     uint32_t cull = g ? SGX535_WINDOW_MESH_CULL_CCW : SGX535_WINDOW_MESH_CULL_CW;
-                    clip_group(&c[g], cv[g], cix[g], cir[g], colour, true, interpolation, cull);
-                    clip_group(&w[g], wv[g], wix[g], wir[g], colour, false, interpolation, 0);
+                    clip_group(&c[g], cv[g], cix[g], colour, true, interpolation, cull);
+                    clip_group(&w[g], wv[g], wix[g], colour, false, interpolation, 0);
                 }
                 CHECK(!sgx535_depth_window_mesh_ordered_bind_sizes(c, n, &sizes));
                 void *scratch = calloc(1, sizes.workspace_bytes);
@@ -1518,8 +1276,8 @@ static void ordered_clip_space(void)
                     if (d->kind == SGX535_PACKET_PBE_STATE)
                         CHECK(s->kind == SGX535_PACKET_EVENT_PDS && !at);
                 }
-                tv = clip_bind(w, n, f32, to, t, &tbound, scratch, sizes.workspace_bytes);
-                bv = clip_bind(c, n, f32, o, v, &bound, scratch, sizes.workspace_bytes);
+                tv = clip_bind(w, n, to, t, &tbound, scratch, sizes.workspace_bytes);
+                bv = clip_bind(c, n, o, v, &bound, scratch, sizes.workspace_bytes);
                 /* MTE_CTRL enables the W clamp for clip-space frames only. */
                 CHECK(clip_register(bv, SGX535_TASK_LAUNCH_TA, 0x23c) == 0xa2u &&
                       clip_register(tv, SGX535_TASK_LAUNCH_TA, 0x23c) == 0x82u &&
@@ -1537,10 +1295,10 @@ static void ordered_clip_space(void)
                 printf("ORDERED_CLIP_SPACE f32=%u uniform=%u groups=%u sections=%u "
                        "relocations=%u\n",
                        f32, uniform, n, v->section_count, v->relocation_count);
-                clip_bound_destroy(bound, f32);
-                clip_bound_destroy(tbound, f32);
-                clip_destroy(o, f32);
-                clip_destroy(to, f32);
+                sgx535_depth_window_mesh_ordered_bound_destroy(bound);
+                sgx535_depth_window_mesh_ordered_bound_destroy(tbound);
+                sgx535_depth_window_mesh_ordered_destroy(o);
+                sgx535_depth_window_mesh_ordered_destroy(to);
                 free(scratch);
             }
 }
@@ -1551,34 +1309,32 @@ static void ordered_clip_controls(void)
     static const uint32_t colour[4] = {0x3f800000u, 0x3f000000u, 0, 0x3f800000u};
     struct sgx535_depth_window_mesh_single_sample_request r[2];
     struct sgx535_window_mesh_vertex vertices[2][3];
-    struct sgx535_fragment_instruction ir[2][SGX535_NIR_MAX_INSTRUCTIONS];
     uint32_t indices[2][3], bytes;
     const struct sgx535_depth_window_mesh_ordered_view *v;
     void *o = NULL, *refused;
-    clip_group(&r[0], vertices[0], indices[0], ir[0], colour, true, SGX535_VARYING_SMOOTH, 0);
+    clip_group(&r[0], vertices[0], indices[0], colour, true, SGX535_VARYING_SMOOTH, 0);
     CHECK(!sgx535_depth_window_mesh_ordered_workspace(r, 1, &bytes));
     void *scratch = calloc(1, bytes);
     CHECK(scratch);
     for (unsigned f32 = 0; f32 < 2; f32++)
         for (uint32_t cull = 0; cull < 3; cull++)
             for (unsigned flat = 0; flat < 2; flat++) {
-                clip_group(&r[0], vertices[0], indices[0], ir[0], colour, true,
+                clip_group(&r[0], vertices[0], indices[0], colour, true,
                            flat ? SGX535_VARYING_FLAT_REPLICATED : SGX535_VARYING_SMOOTH, cull);
                 CHECK(!clip_create(r, 1, f32, &o, &v, scratch, bytes));
                 const uint8_t *x = v->bytes + v->sections[v->groups[0].mte_section].byte_offset;
                 CHECK(get(x) == (f32 ? 0xdd41u : 0x5d41u) &&
                       get(x + 52) == (0x00088000u | (flat ? 0x60000u : 0u) | cull));
-                clip_destroy(o, f32);
+                sgx535_depth_window_mesh_ordered_destroy(o);
             }
     for (unsigned kind = 0; kind < 7; kind++) {
         uint32_t n = 1;
-        clip_group(&r[0], vertices[0], indices[0], ir[0], colour, true, SGX535_VARYING_SMOOTH,
+        clip_group(&r[0], vertices[0], indices[0], colour, true, SGX535_VARYING_SMOOTH,
                    SGX535_WINDOW_MESH_CULL_CW);
         if (kind == 0)
             r[0].mesh.scene.foreground.cull = 3;
         if (kind == 1) { /* Window-space requests do not cull. */
-            clip_group(&r[0], vertices[0], indices[0], ir[0], colour, false, SGX535_VARYING_SMOOTH,
-                       0);
+            clip_group(&r[0], vertices[0], indices[0], colour, false, SGX535_VARYING_SMOOTH, 0);
             r[0].mesh.scene.foreground.cull = SGX535_WINDOW_MESH_CULL_CW;
         }
         if (kind == 2)
@@ -1588,8 +1344,7 @@ static void ordered_clip_controls(void)
         if (kind == 4)
             r[0].mesh.scene.foreground.version = SGX535_WINDOW_MESH_CLIP_VERSION + 1u;
         if (kind >= 5) { /* A frame does not mix clip- and window-space draws. */
-            clip_group(&r[1], vertices[1], indices[1], ir[1], colour, false, SGX535_VARYING_SMOOTH,
-                       0);
+            clip_group(&r[1], vertices[1], indices[1], colour, false, SGX535_VARYING_SMOOTH, 0);
             if (kind == 6) {
                 struct sgx535_depth_window_mesh_single_sample_request swap = r[0];
                 r[0] = r[1];
@@ -1608,213 +1363,15 @@ static void ordered_clip_controls(void)
         }
         free(work);
     }
-    /* Only the single-sample GL window constructors take clip-space input:
-     * the legacy and the fixed GL window ones build the window-space request
-     * and refuse it as clip-space (its window positions are finite clip ones). */
-    {
-        struct sgx535_window_mesh_workspace *mesh = calloc(1, sizeof(*mesh));
-        struct sgx535_window_mesh_task *task = calloc(1, sizeof(*task));
-        struct sgx535_window_mesh_request *m = &r[0].mesh.scene.foreground;
-        uint8_t geometry[512], temporary[512];
-        CHECK(mesh && task);
-        for (unsigned gl = 0; gl < 2; gl++) {
-            clip_group(&r[0], vertices[0], indices[0], ir[0], colour, false, SGX535_VARYING_SMOOTH,
-                       0);
-            if (gl)
-                m->window.min_samples = 1;
-            else
-                m->window.half_pixel_center = m->window.bottom_edge_rule = 0;
-            for (unsigned clip = 0; clip < 2; clip++) {
-                m->version = clip ? SGX535_WINDOW_MESH_CLIP_VERSION : SGX535_WINDOW_MESH_VERSION;
-                CHECK((gl ? sgx535_window_mesh_gl_window_build(m, task, geometry, sizeof(geometry),
-                                                               mesh, temporary, sizeof(temporary))
-                          : sgx535_window_mesh_build(m, task, geometry, sizeof(geometry), mesh,
-                                                     temporary, sizeof(temporary))) ==
-                      (clip ? SGX535_TASK_UNSUPPORTED : SGX535_TASK_BLOCKED));
-            }
-        }
-        free(task);
-        free(mesh);
-    }
     free(scratch);
 }
-int main(int argc, char **argv)
+int main(void)
 {
-    const unsigned capacity = 4096, cap = 8192;
-    struct sgx535_window_mesh_vertex v[6];
-    uint32_t ix[6];
-    struct sgx535_fragment_instruction ir[SGX535_NIR_MAX_INSTRUCTIONS];
-    struct sgx535_depth_window_mesh_state_request r, bad;
-    struct sgx535_depth_window_mesh_binding bind;
-    struct sgx535_depth_window_mesh_workspace *w = calloc(1, sizeof(*w));
-    struct sgx535_depth_window_mesh_task *out = malloc(sizeof(*out)),
-                                         *saved = malloc(sizeof(*saved));
-    struct sgx535_depth_window_mesh_task *fixed = malloc(sizeof(*fixed)),
-                                         *expected = malloc(sizeof(*expected));
-    struct sgx535_depth_window_mesh_bound *bound = malloc(sizeof(*bound)),
-                                          *old_bound = malloc(sizeof(*old_bound));
-    struct sgx535_depth_window_mesh_bound *fixed_bound = malloc(sizeof(*fixed_bound)),
-                                          *expected_bound = malloc(sizeof(*expected_bound));
-    uint8_t geometry[4096], before_geometry[4096], fixed_geometry[4096], scratch[8192];
-    CHECK(argc == 1 || argc == 2 || argc == 3);
-    CHECK(w && out && saved && fixed && expected && bound && old_bound && fixed_bound &&
-          expected_bound);
-    for (unsigned format = 1; format <= 2; format++)
-        for (unsigned compare = 0; compare < 8; compare++)
-            for (unsigned write = 0; write < 2; write++) {
-                memset(&r, 0, sizeof(r));
-                r.version = 2;
-                r.compare = compare;
-                r.write_enable = write;
-                r.mesh = depth_request(v, ix, ir, 6, 6, 64, 64, format);
-                CHECK(sgx535_depth_window_mesh_build(&r.mesh, fixed, fixed_geometry, capacity, w,
-                                                     scratch, cap) == SGX535_TASK_BLOCKED);
-                memset(geometry, 0xa5, sizeof(geometry));
-                CHECK(sgx535_depth_window_mesh_state_build(&r, out, geometry, capacity, w, scratch,
-                                                           cap) == SGX535_TASK_BLOCKED);
-                uint32_t bytes = out->seed.foreground.geometry.bytes;
-                *expected = *fixed;
-                state_image(expected, compare, write);
-                CHECK(!memcmp(out, expected, sizeof(*out)) &&
-                      !memcmp(geometry, fixed_geometry, bytes));
-                for (unsigned i = bytes; i < capacity; i++)
-                    CHECK(geometry[i] == 0xa5);
-                CHECK(sgx535_depth_window_mesh_state_validate(&r, out, geometry, bytes, w, scratch,
-                                                              cap) == SGX535_TASK_BLOCKED);
-                CHECK(sgx535_depth_window_mesh_validate(&r.mesh, out, geometry, bytes, w, scratch,
-                                                        cap) == SGX535_TASK_INVALID);
-                depth_binding(fixed, &bind);
-                CHECK(sgx535_depth_window_mesh_bind(&r.mesh, fixed, fixed_geometry, bytes, &bind,
-                                                    fixed_bound, w, scratch,
-                                                    cap) == SGX535_TASK_BLOCKED);
-                CHECK(sgx535_depth_window_mesh_state_bind(&r, out, geometry, bytes, &bind, bound, w,
-                                                          scratch, cap) == SGX535_TASK_BLOCKED);
-                *expected_bound = *fixed_bound;
-                expected_bound->version = 2;
-                state_image(&expected_bound->image, compare, write);
-                CHECK(!memcmp(bound, expected_bound, sizeof(*bound)));
-                CHECK(sgx535_depth_window_mesh_state_bound_validate(&r, out, geometry, bytes, &bind,
-                                                                    bound, w, scratch,
-                                                                    cap) == SGX535_TASK_BLOCKED);
-                CHECK(bound->missing_launch_contracts == 0x75 &&
-                      bound->missing_depth_contracts == 0x7f && !bound->hardware_qualified &&
-                      !bound->layout_qualified && !bound->visibility_qualified &&
-                      !bound->retirement_qualified);
-                CHECK(sgx535_depth_window_mesh_native_admission(bound) == SGX535_TASK_UNSUPPORTED);
-                if (argc >= 2) {
-                    char name[80];
-                    int n = snprintf(name, sizeof(name), "state-f%u-c%u-w%u.pds", format, compare,
-                                     write);
-                    CHECK(n > 0 && (size_t)n < sizeof(name));
-                    save(argv[1], name, bound->image.pds, sizeof(bound->image.pds));
-                    if (argc == 3) {
-                        n = snprintf(name, sizeof(name), "state-f%u-c%u-w%u.object", format,
-                                     compare, write);
-                        CHECK(n > 0 && (size_t)n < sizeof(name));
-                        save(argv[2], name, &bound->image, sizeof(bound->image));
-                        n = snprintf(name, sizeof(name), "state-f%u-c%u-w%u.binding", format,
-                                     compare, write);
-                        CHECK(n > 0 && (size_t)n < sizeof(name));
-                        save(argv[2], name, bound, sizeof(*bound));
-                    }
-                }
-            }
-    uint32_t bytes = out->seed.foreground.geometry.bytes;
-    *saved = *out;
-    *old_bound = *bound;
-    memcpy(before_geometry, geometry, sizeof(geometry));
-    for (unsigned kind = 0; kind < 5; kind++) {
-        bad = r;
-        if (kind == 0)
-            bad.version = 1;
-        if (kind == 1)
-            bad.compare = 8;
-        if (kind == 2)
-            bad.write_enable = 2;
-        if (kind == 3)
-            bad.reserved = 1;
-        if (kind == 4)
-            bad.mesh.version = 2;
-        CHECK(sgx535_depth_window_mesh_state_build(&bad, out, geometry, capacity, w, scratch,
-                                                   cap) == SGX535_TASK_UNSUPPORTED);
-        CHECK(!memcmp(out, saved, sizeof(*out)) &&
-              !memcmp(geometry, before_geometry, sizeof(geometry)));
-    }
-    CHECK(sgx535_depth_window_mesh_state_build(NULL, out, geometry, capacity, w, scratch, cap) ==
-          SGX535_TASK_INVALID);
-    CHECK(sgx535_depth_window_mesh_state_build(&r, out, geometry, bytes - 1u, w, scratch, cap) ==
-          SGX535_TASK_INVALID);
-    CHECK(sgx535_depth_window_mesh_state_build(&r, out, geometry, capacity, w, scratch,
-                                               bytes * 2u - 1u) == SGX535_TASK_INVALID);
-    CHECK(sgx535_depth_window_mesh_state_build(&r, (void *)&r, geometry, capacity, w, scratch,
-                                               cap) == SGX535_TASK_INVALID);
-    CHECK(!memcmp(out, saved, sizeof(*out)) &&
-          !memcmp(geometry, before_geometry, sizeof(geometry)));
-    fail_alloc = 1;
-    CHECK(sgx535_depth_window_mesh_state_build(&r, out, geometry, capacity, w, scratch, cap) ==
-          SGX535_TASK_NOMEM);
-    CHECK(sgx535_depth_window_mesh_state_bind(&r, out, geometry, bytes, &bind, bound, w, scratch,
-                                              cap) == SGX535_TASK_NOMEM);
-    fail_alloc = 0;
-    CHECK(!memcmp(out, saved, sizeof(*out)) && !memcmp(bound, old_bound, sizeof(*bound)) &&
-          !memcmp(geometry, before_geometry, sizeof(geometry)));
-    uint32_t *mutations[] = {&r.compare,    &r.write_enable, &r.mesh.format,
-                             &v[5].rgba[3], &ix[5],          &ir[0].component};
-    for (unsigned i = 0; i < sizeof(mutations) / sizeof(mutations[0]); i++) {
-        uint32_t original = *mutations[i];
-        drift_at = mutations[i];
-        CHECK(sgx535_depth_window_mesh_state_build(&r, out, geometry, capacity, w, scratch, cap) ==
-              SGX535_TASK_UNSUPPORTED);
-        CHECK(!drift_at && !memcmp(out, saved, sizeof(*out)) &&
-              !memcmp(geometry, before_geometry, sizeof(geometry)));
-        *mutations[i] = original;
-    }
-    unsigned start = alloc_calls;
-    CHECK(sgx535_depth_window_mesh_state_bind(&r, out, geometry, bytes, &bind, bound, w, scratch,
-                                              cap) == SGX535_TASK_BLOCKED);
-    unsigned count = alloc_calls - start;
-    CHECK(count >= 2);
-    uint32_t *late[] = {&r.compare, &out->depth.isp_set_bits, &bind.depth.access};
-    for (unsigned i = 0; i < 3; i++) {
-        uint32_t original = *late[i];
-        late_word = late[i];
-        late_alloc_serial = alloc_calls + count;
-        CHECK(sgx535_depth_window_mesh_state_bind(&r, out, geometry, bytes, &bind, bound, w,
-                                                  scratch, cap) == SGX535_TASK_UNSUPPORTED);
-        CHECK(!late_word && !memcmp(bound, old_bound, sizeof(*bound)));
-        *late[i] = original;
-    }
-    /* The new prefix is a real source span, including compare/write words
-     * preceding the old request. Rejection does not inspect the false image. */
-    size_t n = sizeof(*out) + sizeof(bind) + sizeof(r) + 64u;
-    uint8_t *arena = malloc(n);
-    CHECK(arena);
-    struct sgx535_depth_window_mesh_state_request *ar =
-        (void *)(arena + sizeof(*out) + sizeof(bind));
-    *ar = r;
-    const struct sgx535_depth_window_mesh_task *aliased =
-        (void *)((uint8_t *)ar - sizeof(*out) + 8u);
-    CHECK(sgx535_depth_window_mesh_state_bind(ar, aliased, geometry, bytes, &bind, bound, w,
-                                              scratch, cap) == SGX535_TASK_INVALID);
-    CHECK(!memcmp(bound, old_bound, sizeof(*bound)));
-    free(arena);
-    free(expected_bound);
-    free(fixed_bound);
-    free(old_bound);
-    free(bound);
-    free(expected);
-    free(fixed);
-    free(saved);
-    free(out);
-    free(w);
     ordered_image();
     ordered_window_extents();
-    ordered_fragment_storage();
     ordered_mixed_inputs();
     ordered_clip_space();
     ordered_clip_controls();
-    printf(
-        "depth state packet: %u checks;32 complete D16/D24 compare/write packets; all native gates closed\n",
-        checks);
+    printf("depth ordered objects: %u checks\n", checks);
     return 0;
 }

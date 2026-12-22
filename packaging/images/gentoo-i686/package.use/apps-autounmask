@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+# required by x11-libs/pango-1.58.2::gentoo
+# required by gnome-base/librsvg-2.62.3::gentoo
+# required by x11-themes/adwaita-icon-theme-50.0-r1::gentoo
+# required by x11-libs/gtk+-3.24.52::gentoo
+# required by x11-libs/libwnck-43.3::gentoo
+# required by xfce-base/xfwm4-4.20.0::gentoo
+# required by =xfce-base/xfwm4-4.20.0 (argument)
+>=media-libs/freetype-2.15.0 harfbuzz
+# required by media-sound/pulseaudio-daemon-17.0-r2::gentoo[alsa-plugin,alsa]
+# required by media-libs/libpulse-17.0::gentoo
+# required by media-video/mpv-0.41.0-r2::gentoo[pulseaudio]
+# required by =media-video/mpv-0.41.0-r2 (argument)
+>=media-plugins/alsa-plugins-1.2.12 pulseaudio

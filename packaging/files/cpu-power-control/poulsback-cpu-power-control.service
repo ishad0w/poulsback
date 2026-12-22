@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+# Opt-in: `systemctl enable poulsback-cpu-power-control` after writing /etc/poulsback/cpu-power-control.conf,
+# with the module parameter poulsback.cpu_power_control=1 set (off by default; without it the
+# service applies nothing) (docs/hardware/cpu-power.md#settings-at-boot).
+[Unit]
+Description=Poulsback CPU power settings
+Documentation=https://poulsback.in/
+ConditionPathExists=/etc/poulsback/cpu-power-control.conf
+After=local-fs.target systemd-modules-load.service
+
+[Service]
+# exec, not oneshot: the boot waits up to 60 s for the module's directory, and
+# multi-user.target must not wait with it when the module is absent.
+Type=exec
+RemainAfterExit=yes
+ExecStart=/usr/libexec/poulsback/cpu-power-control boot
+ExecStop=/usr/libexec/poulsback/cpu-power-control shutdown
+
+[Install]
+WantedBy=multi-user.target

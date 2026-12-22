@@ -1,6 +1,3 @@
-# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
-# SPDX-License-Identifier: MIT
-
 name: Bug report
 description: Report a build failure, crash, rendering or performance problem, or documentation issue.
 body:

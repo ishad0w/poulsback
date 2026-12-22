@@ -4,6 +4,7 @@
 #include <linux/errno.h>
 #include "poulsback_errsite.h"
 #include <linux/module.h>
+#include <linux/pci.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/sched.h>
@@ -16,7 +17,7 @@ static void diag_after(u32 kind, int error, u32 reason)
 	sgx535_epoch_snapshot(&s);
 	sgx535_diag_record(kind, 0, s.epoch, 0, s.claimed, error, reason, 0);
 }
-/* One physical SGX engine. */
+/* One SGX per system. */
 static DEFINE_MUTEX(admission);
 static DEFINE_SPINLOCK(source_lock);
 static struct drm_device *bound;
@@ -32,8 +33,7 @@ int sgx535_epoch_external_begin(struct drm_device *dev)
 	int ret = 0;
 	if (!dev)
 		return POULSBACK_ERRSITE(-EINVAL);
-	/* Diagnose same-task recursion before taking the nonrecursive mutex.
-	 * Other tasks wait for the whole owned operation before deciding. */
+	/* Same-task recursion is reported before the nonrecursive mutex would deadlock. */
 	spin_lock_irqsave(&source_lock, flags);
 	if (external_task == current)
 		ret = -EDEADLK;
@@ -78,25 +78,6 @@ int sgx535_epoch_external_end(struct drm_device *dev)
 		mutex_unlock(&admission);
 	return ret;
 }
-int sgx535_epoch_external_finalize(struct drm_device *dev, u64 expected_epoch, int (*check)(void *),
-				   void (*commit)(void *), void *context)
-{
-	unsigned long flags;
-	int ret = 0;
-	if (!dev || !expected_epoch || !check || !commit || !context)
-		return POULSBACK_ERRSITE(-EINVAL);
-	spin_lock_irqsave(&source_lock, flags);
-	if (external_device != dev || external_task != current)
-		ret = POULSBACK_ERRSITE(-EPERM);
-	else if (bound != dev || epoch != expected_epoch || lost)
-		ret = POULSBACK_ERRSITE(-ESTALE);
-	else
-		ret = check(context);
-	if (!ret)
-		commit(context);
-	spin_unlock_irqrestore(&source_lock, flags);
-	return ret;
-}
 int sgx535_epoch_bind(struct drm_device *dev)
 {
 	unsigned long flags;
@@ -117,6 +98,24 @@ int sgx535_epoch_bind(struct drm_device *dev)
 	mutex_unlock(&admission);
 	diag_after(SGX535_DIAG_EPOCH, ret, 0);
 	return ret;
+}
+bool sgx535_epoch_pci_bound(struct pci_dev *pci)
+{
+	struct pci_dev *owner;
+	unsigned long flags;
+	bool match = false;
+
+	if (!pci)
+		return false;
+	spin_lock_irqsave(&source_lock, flags);
+	if (bound) {
+		/* The bound DRM reference keeps its PCI parent until unbind. */
+		owner = to_pci_dev(bound->dev);
+		match = pci_domain_nr(owner->bus) == pci_domain_nr(pci->bus) &&
+			owner->bus->number == pci->bus->number && owner->devfn == pci->devfn;
+	}
+	spin_unlock_irqrestore(&source_lock, flags);
+	return match;
 }
 static int epoch_unbind(struct drm_device *dev)
 {
@@ -146,8 +145,25 @@ static int epoch_unbind(struct drm_device *dev)
 	diag_after(SGX535_DIAG_EPOCH, ret, SGX535_EPOCH_REMOVE);
 	return ret;
 }
+static bool sgx535_epoch_busy(struct drm_device *dev)
+{
+	unsigned long flags;
+	bool busy;
+	spin_lock_irqsave(&source_lock, flags);
+	busy = bound == dev && claimed;
+	spin_unlock_irqrestore(&source_lock, flags);
+	return busy;
+}
 int sgx535_epoch_close(struct drm_device *dev)
 {
+	unsigned long flags;
+	bool was_bound;
+	/* A probe that failed before the bind published nothing to close. */
+	spin_lock_irqsave(&source_lock, flags);
+	was_bound = dev && bound == dev;
+	spin_unlock_irqrestore(&source_lock, flags);
+	if (!was_bound)
+		return 0;
 	sgx535_epoch_lost(dev, SGX535_EPOCH_REMOVE);
 	if (sgx535_epoch_busy(dev))
 		return -EBUSY;
@@ -167,7 +183,7 @@ int sgx535_epoch_executor_claim(struct drm_device *dev)
 	else if (claimed || closed)
 		ret = POULSBACK_ERRSITE(-EBUSY);
 	else
-		claimed = true; /* The executor owns the SGX for the rest of the boot. */
+		claimed = true;
 	spin_unlock_irqrestore(&source_lock, flags);
 	mutex_unlock(&admission);
 	diag_after(SGX535_DIAG_LEASE, ret, 0);
@@ -175,8 +191,7 @@ int sgx535_epoch_executor_claim(struct drm_device *dev)
 }
 static void lost_locked(struct drm_device *dev, u32 reason)
 {
-	/* Before the epoch is bound nothing is published, so the driver's
-	 * start-up reset (psb_spank) loses nothing and must not close admission. */
+	/* Before the epoch is bound nothing is published: a loss then must not close admission. */
 	if (bound != dev)
 		return;
 	lost |= reason;
@@ -195,7 +210,6 @@ void sgx535_epoch_lost(struct drm_device *dev, u32 reason)
 	spin_unlock_irqrestore(&source_lock, flags);
 	diag_after(SGX535_DIAG_EPOCH, -ESTALE, reason);
 }
-/* Close admission atomically with idle PM decision; no common mutex in IRQ. */
 void sgx535_epoch_executor_release(struct drm_device *dev)
 {
 	unsigned long flags;
@@ -223,31 +237,6 @@ int sgx535_epoch_quiesce(struct drm_device *dev, u32 reason)
 	diag_after(SGX535_DIAG_EPOCH, ret, reason);
 	return ret;
 }
-int sgx535_epoch_pm_begin(struct drm_device *dev)
-{
-	unsigned long flags;
-	int ret = 0;
-	/* A claimed SGX refuses PM without changing source; idle closes it first. */
-	mutex_lock(&admission);
-	spin_lock_irqsave(&source_lock, flags);
-	if (bound == dev && claimed)
-		ret = -EBUSY;
-	else
-		lost_locked(dev, SGX535_EPOCH_PM);
-	spin_unlock_irqrestore(&source_lock, flags);
-	mutex_unlock(&admission);
-	diag_after(SGX535_DIAG_EPOCH, ret, ret ? 0 : SGX535_EPOCH_PM);
-	return ret;
-}
-bool sgx535_epoch_busy(struct drm_device *dev)
-{
-	unsigned long flags;
-	bool busy;
-	spin_lock_irqsave(&source_lock, flags);
-	busy = bound == dev && claimed;
-	spin_unlock_irqrestore(&source_lock, flags);
-	return busy;
-}
 void sgx535_epoch_snapshot(struct sgx535_epoch_snapshot *s)
 {
 	unsigned long flags;
@@ -258,5 +247,19 @@ void sgx535_epoch_snapshot(struct sgx535_epoch_snapshot *s)
 	s->loss = lost;
 	s->bound = !!bound;
 	s->claimed = claimed;
+	spin_unlock_irqrestore(&source_lock, flags);
+}
+bool sgx535_epoch_store_begin(struct drm_device *dev, u64 want, u32 tolerated, unsigned long *flags)
+{
+	bool live;
+	spin_lock_irqsave(&source_lock, *flags);
+	live = dev && !(lost & ~tolerated) &&
+	       (want ? bound == dev && epoch == want : !bound || bound == dev);
+	if (!live)
+		spin_unlock_irqrestore(&source_lock, *flags);
+	return live;
+}
+void sgx535_epoch_store_end(unsigned long flags)
+{
 	spin_unlock_irqrestore(&source_lock, flags);
 }

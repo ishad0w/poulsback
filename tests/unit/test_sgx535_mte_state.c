@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /* The TA state record (src/raster/sgx535_mte_state.c) against EMGD's
- * state records (docs/native-3d.md#ta-state-records): each parses
+ * state records (docs/hardware/3d.md#ta-state-records): each parses
  * into groups and rebuilds word for word; the state the draws leave in force
  * gives the per-draw record EMGD sent (the pds group alone) as its change.
  * CPU only. */
@@ -40,7 +40,7 @@ static const struct {
 
 int main(void)
 {
-    struct sgx535_mte_state s, before;
+    struct sgx535_mte_state s;
     uint32_t out[SGX535_MTE_STATE_WORDS], total = 0;
     for (unsigned g = 0; g < SGX535_MTE_GROUPS; g++)
         total += sgx535_mte_group_size((enum sgx535_mte_group)g);
@@ -59,14 +59,10 @@ int main(void)
             fprintf(stderr, "%s: not rebuilt\n", records[r].name);
             return 1;
         }
-        before = s;
         CHECK(sgx535_mte_parse(records[r].words, records[r].count, &s));
-        /* what changed is what EMGD sent, or less where it sent a group again */
-        CHECK((sgx535_mte_changed(&before, &s) & ~records[r].words[0]) == 0);
     }
     /* the last draw changed its uniforms only: its record is EMGD's */
-    CHECK(sgx535_mte_changed(&before, &s) == 1u << SGX535_MTE_PDS);
-    CHECK(sgx535_mte_record(&s, sgx535_mte_changed(&before, &s), out) == 4 &&
+    CHECK(sgx535_mte_record(&s, 1u << SGX535_MTE_PDS, out) == 4 &&
           !memcmp(out, records[3].words, 16));
     /* a state built group by group gives EMGD's constant-colour record */
     {
@@ -82,10 +78,8 @@ int main(void)
         sgx535_mte_set(&b, SGX535_MTE_TEXSIZE, w + 14);
         CHECK(sgx535_mte_record(&b, ~0u, out) == 16 && !memcmp(out, w, 64));
     }
-    /* nothing changed: no record */
-    CHECK(sgx535_mte_changed(&s, &s) == 0 && sgx535_mte_record(&s, 0, out) == 0);
-    /* no state before: everything present */
-    CHECK(sgx535_mte_changed(NULL, &s) == s.present);
+    /* no group selected: no record */
+    CHECK(sgx535_mte_record(&s, 0, out) == 0);
     /* EMGD's state task for its 4-word record at f8480100 (entry 0x11a) */
     {
         uint32_t t[SGX535_MTE_TASK_WORDS], emit[4];
@@ -97,8 +91,14 @@ int main(void)
             CHECK((i >= 4u && i < 12u) || t[i] == emgd[i]); /* EMGD's filler differs */
         /* EMGD's STATE word 1 but for its 96-byte attributes (it emits 24) */
         CHECK(SGX535_MTE_STATE_W1 == (0x0c02a206u & ~0xffu) + SGX535_MTE_EMIT_COUNT / 4u);
-        CHECK(sgx535_mte_emit_program(emit) && emit[2] == (0xa0200000u | 16u << 7) &&
-              emit[3] == 0xfb274000u);
+        /* mov.repeatCOUNT o0, pa0; emitst.end.freep COUNT: the state task's, the TA packet's
+         * and the clip mesh's program for every count one move holds */
+        for (uint32_t c = 1; c <= SGX535_MTE_EMIT_COUNT; c++)
+            CHECK(sgx535_mte_emit_program(c, emit) && emit[0] == 0xa0000000u &&
+                  emit[1] == (0x28a10001u | (c - 1u) << 12) && emit[2] == (0xa0200000u | c << 7) &&
+                  emit[3] == 0xfb274000u);
+        CHECK(!sgx535_mte_emit_program(0, emit) &&
+              !sgx535_mte_emit_program(SGX535_MTE_EMIT_COUNT + 1u, emit));
         CHECK(!sgx535_mte_task(0, 0, 0x11a, t) && !sgx535_mte_task(0, 17, 0x11a, t));
     }
     CHECK(!sgx535_mte_parse(records[2].words, 15, &s));

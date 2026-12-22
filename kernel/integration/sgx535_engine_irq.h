@@ -1,30 +1,27 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 
-/* SGX interrupt routing between the engine and the stock gma500 handler. */
+/* SGX interrupt routing between the engine and the stock gma500 handler. The engine sets the host's
+ * event enables and changes them as events move between the host and the microkernel; its handler
+ * acknowledges only the events the host owns. */
 #ifndef POULSBACK_ENGINE_IRQ_H
 #define POULSBACK_ENGINE_IRQ_H
 
-/* The engine sets its event enables once at bring-up (TA, raster, OOM and
- * fault events and the 2D core's completion, bit 27); its handler
- * acknowledges each event it is given. */
 #include <linux/types.h>
 struct drm_device;
-enum sgx535_engine_irq_route {
-	SGX535_ENGINE_IRQ_LEGACY = 0,
-	SGX535_ENGINE_IRQ_POLL_OWNER
-};
+/* The one engine IRQ lock, for the router and the engine. */
 unsigned long sgx535_engine_irq_lock(void);
 void sgx535_engine_irq_unlock(unsigned long flags);
-/* The engine's route: every SGX interrupt of the device goes to handler,
- * in hard IRQ context under the engine IRQ lock, until the engine's teardown
- * unbinds it (its host enables already 0). */
+/* Every SGX interrupt of the device goes to the handler, under the engine IRQ lock, until the
+ * engine stops and unbinds it. After an unload that was refused the host enables may still be
+ * set. */
 int sgx535_engine_irq_bind_executor_locked(struct drm_device *,
 					   void (*handler)(struct drm_device *, u32, u32));
 void sgx535_engine_irq_unbind_executor_locked(struct drm_device *);
-/* Caller holds the lock around the stock read/ack interval. */
+/* For an event no engine takes: a loss of the source. The caller holds the lock around the stock
+ * read and acknowledge. */
 void sgx535_engine_irq_capture_locked(struct drm_device *dev, u32 status1, u32 status2);
-/* POLL_OWNER: the engine took the event and owns its ACK; LEGACY: the stock
- * handler captures and acknowledges it. */
-enum sgx535_engine_irq_route sgx535_engine_irq_route_locked(struct drm_device *, u32, u32);
+/* True: the engine took the event and owns its acknowledge. False: the stock handler captures and
+ * acknowledges it. */
+bool sgx535_engine_irq_route_locked(struct drm_device *, u32, u32);
 #endif

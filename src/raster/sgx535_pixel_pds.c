@@ -23,14 +23,12 @@
 #define USELASTISSUE (UINT32_C(1) << 25)
 #define DOUTU2 UINT32_C(0x20)
 
-/* The data word of DS<BANK> dword I. */
 static uint32_t at(uint32_t bank, uint32_t i)
 {
     return (2u * (i / ROW) + bank) * ROW + i % ROW;
 }
 
-/* Output K: DATA in DS0 dwords 2K, 2K + 1 and DS1 dwords 2K, 2K + 1, and its
- * MOVS to OUT. */
+/* Output K in DS0 dwords 2K, 2K + 1 and DS1 dwords 2K, 2K + 1, and its MOVS to OUT. */
 static void output(struct sgx535_pixel_pds *p, uint32_t k, uint32_t out, const uint32_t data[4])
 {
     p->words[at(0, 2u * k)] = data[0];
@@ -43,7 +41,8 @@ bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
 {
     uint32_t outputs, last, entry, k = 0, waits = 0, last_use = UINT32_MAX,
                                    last_texture = UINT32_MAX;
-    if (!r || !p || r->temps > 127u || (r->phase2 & 1u) ||
+    if (!r || !p || r->temps > SGX535_PIXEL_PDS_MAX_TEMPS || (r->phase2 & 1u) ||
+        r->per_instance > 1u || (r->per_instance && r->phase2) ||
         r->iteration_count > SGX535_PIXEL_PDS_MAX_ITERATIONS ||
         r->texture_mask >> r->iteration_count)
         return false;
@@ -61,6 +60,8 @@ bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
         }
     }
     outputs = 1u + r->iteration_count + (uint32_t)__builtin_popcount(r->texture_mask);
+    if (outputs > SGX535_PIXEL_PDS_MAX_OUTPUTS)
+        return false;
     last = at(1, 2u * outputs - 1u);
     memset(p, 0, sizeof(*p));
     p->data_words = (last + 4u) & ~3u;
@@ -69,11 +70,10 @@ bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
     output(p, k++, OUT_DOUTU,
            (const uint32_t[4]){
                r->link | waits,
-               (r->temps & 31u) << 27 |
+               (r->temps & 31u) << 27 | r->per_instance << 26 |
                    (r->phase2 ? DOUTU1_PHASE1 | (entry + r->phase2 / 2u) << 1 | 1u : 0u),
                DOUTU2 | r->temps >> 5, 0});
     for (uint32_t i = 0; i < r->iteration_count; i++) {
-        p->iteration_at[i] = (uint8_t)at(0, 2u * k);
         output(p, k++, OUT_DOUTI,
                (const uint32_t[4]){r->iteration[i] | (i == last_use ? USELASTISSUE : 0) |
                                        (i == last_texture ? TEXLASTISSUE : 0),
@@ -90,18 +90,21 @@ bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
 bool sgx535_pixel_pds_dms(uint32_t primary, uint32_t temps, uint32_t secondary, uint32_t *word)
 {
     struct sgx535_ordinary_secondary_dms dms;
-    uint32_t instances, pixels;
-    if (!word || primary > 128u || temps > 128u || secondary > 128u)
+    /* PIXELSIZE is bits 6:0 of the DMS info word: 128 would read as 0 and lose the GPU (measured
+     * on the GMA 500) */
+    if (!word || primary > SGX535_PIXEL_PDS_MAX_PRIMARY || temps > SGX535_PIXEL_PDS_MAX_TEMPS ||
+        secondary > 128u)
         return false;
-    if (secondary) {
-        if (!sgx535_ordinary_secondary_dms(primary, temps ? temps : 1u, secondary, &dms))
-            return false;
-        *word = dms.word;
-        return true;
-    }
-    instances = 192u / ((temps * 4u + 15u) & ~15u ? (temps * 4u + 15u) & ~15u : 16u);
-    instances = instances > 4u ? 4u : instances ? instances : 1u;
-    pixels = 24u + 3u > instances * 8u ? instances * 8u - 3u : 24u;
-    *word = (primary > 4u ? primary : 4u) | (instances - 1u) << 16 | (pixels & 31u) << 25;
+    /* Without SAs too, the instances and the PDS task size follow EMGD 1.8's pixel
+     * DMS formula (the ordinary secondary path's): both are bounded by the primary
+     * attributes, 384 / (4 x the rounded PIXELSIZE) with no SA, so a task's 2x2 blocks
+     * never ask more attribute space than the budget (1, not 5 to 24, at 64 primary).
+     * The PIXELSIZE field stays at least 4: the iterated X', Y' land in pa0-3. */
+    if (!sgx535_ordinary_secondary_dms(secondary      ? primary
+                                       : primary > 4u ? primary
+                                                      : 4u,
+                                       temps ? temps : 1u, secondary, &dms))
+        return false;
+    *word = dms.word;
     return true;
 }

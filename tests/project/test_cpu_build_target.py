@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
+# ruff: noqa: E402
 
 """CPU target selection refuses unqualified ABI/search paths before compiling."""
 
@@ -39,7 +40,7 @@ class CompilerSelectionTests(unittest.TestCase):
     def test_direct_builder_has_no_implicit_host_fallback(self):
         with tempfile.TemporaryDirectory(prefix="poulsback-direct-cpu-target-") as directory:
             output = Path(directory)
-            args = SimpleNamespace(component=["pack"], flavor=["strict"], skip_tool_tests=True)
+            args = SimpleNamespace(component=["draw-mask"], flavor=["strict"], skip_tool_tests=True)
             self.assertEqual(BUILDER.build(args, output, ["gcc"]), 1)
             report = json.loads((output / "report.json").read_bytes())
             self.assertEqual(report["status"], "FAIL")
@@ -102,11 +103,11 @@ class CompilerSelectionTests(unittest.TestCase):
                     "-B",
                     str(SCRIPT),
                     "--build-target",
-                    "debian-12-i686",
+                    "i686",
                     "--cc",
                     compiler,
                     "--component",
-                    "pack",
+                    "draw-mask",
                     "--output",
                     directory,
                 ],
@@ -125,7 +126,7 @@ class CompilerSelectionTests(unittest.TestCase):
     def test_failure_is_recorded_before_compilation(self):
         report = self.refused_build("gcc -m64")
         self.assertIn("optional -m32", report["error"])
-        self.assertEqual(report["build_target"]["id"], "debian-12-i686")
+        self.assertEqual(report["build_target"]["id"], "i686")
 
     def test_header_leakage_is_recorded_before_compilation(self):
         report = self.refused_build("gcc -m32", overrides={"CPATH": "/host/include"})
@@ -141,9 +142,7 @@ class CompilerSelectionTests(unittest.TestCase):
         targets = BUILDER.build_target_module()
         with tempfile.TemporaryDirectory(prefix="poulsback-cpu-probe-") as directory:
             with self.assertRaisesRegex(ValueError, "sysroot"):
-                BUILDER.target_compiler_probe(
-                    targets, targets.load("debian-12-i686"), ["gcc", "-m32"], Path(directory), run
-                )
+                BUILDER.target_compiler_probe(targets, ["gcc", "-m32"], Path(directory), run)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1], "target-compiler-sysroot")
 

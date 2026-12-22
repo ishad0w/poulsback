@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+# systemd user environment generator: Poulsback's environment sets for every user
+# service and every session systemd --user starts (Wayland compositors included).
+# It runs before 30-systemd-environment-d-generator, so a user's
+# ~/.config/environment.d still overrides a value.
+exec /usr/bin/poulsback-env environment

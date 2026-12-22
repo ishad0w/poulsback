@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+#
+# initramfs-tools hook of poulsback-initramfs: a kernel that carries poulsback.ko gets it in its
+# initramfs, so the initramfs udev binds the GPU from its modalias before the root file system
+# mounts, and /dev/dri/card0 exists before any display manager starts. Any other kernel gets
+# nothing and no message. The module is copied, never force-loaded, so modprobe.blacklist= and
+# module_blacklist= still keep it out.
+case "$1" in
+prereqs) exit 0 ;;
+esac
+# mkinitramfs exports $version.
+# shellcheck disable=SC2154
+modinfo -k "$version" poulsback >/dev/null 2>&1 || exit 0
+# shellcheck source=/dev/null
+. /usr/share/initramfs-tools/hook-functions
+manual_add_modules poulsback

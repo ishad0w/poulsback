@@ -1,0 +1,20 @@
+Description: Upstream candidate (driver-agnostic): force destination alpha to one for RED and RG colour buffers, and for one colour buffer without independent blend.
+Forwarded: no
+--- a/src/mesa/main/fbobject.c
++++ b/src/mesa/main/fbobject.c
+@@ -1524,8 +1524,14 @@
+          if (baseFormat == GL_RGB)
+             fb->_IsRGB |= (1 << i);
+ 
+-         if (ctx->st->screen->caps.indep_blend_func &&
++         /* poulsback: one colour buffer needs no independent blend for the
++          * override, and red and red-green colour has no alpha either
++          */
++         if ((ctx->st->screen->caps.indep_blend_func ||
++              ctx->Const.MaxDrawBuffers == 1) &&
+              ((baseFormat == GL_RGB) ||
++              (baseFormat == GL_RG) ||
++              (baseFormat == GL_RED) ||
+               (baseFormat == GL_LUMINANCE && !util_format_is_luminance(attFormat)) ||
+               (baseFormat == GL_INTENSITY && !util_format_is_intensity(attFormat))))
+             fb->_BlendForceAlphaToOne |= (1 << i);

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 
-/* Internal fixed-width SGX535 model types. No wire structures or device access. */
+/* Fixed-width types for the code shared with host builds; not for wire structures. */
 #ifndef POULSBACK_SGX535_TYPES_H
 #define POULSBACK_SGX535_TYPES_H
 #ifdef __KERNEL__

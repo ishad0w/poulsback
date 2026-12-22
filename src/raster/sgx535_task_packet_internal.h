@@ -10,15 +10,14 @@
 #include "sgx535_pixel_event.h"
 #include "sgx535_engine121.h"
 
-/* Private construction storage, disjoint from requests and both packet spans.
- * Native regeneration retains this in its existing per-owner heap workspace.
- * It is never packet payload, a new admission class or device-visible state. */
+/* Construction storage, disjoint from the requests and both packets; it belongs off the stack of a
+ * deep caller and never reaches the device. */
 struct sgx535_task_packet_word_workspace {
     struct sgx535_task_request request;
     struct sgx535_vertex_use_projection vertex;
     struct sgx535_vertex_pds_program vpds;
     struct sgx535_pbe_state pbe;
-    struct sgx535_pixel_event_program event;
+    const struct sgx535_pixel_event_program *event;
     struct sgx535_engine121_scene scene;
     struct sgx535_pbe_surface surface;
     uint32_t fs[2], suse[12], spds[31], fpds[14], mte[23], ta[17], indices[6];

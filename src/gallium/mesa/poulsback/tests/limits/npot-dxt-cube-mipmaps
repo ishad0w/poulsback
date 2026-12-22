@@ -1,0 +1,43 @@
+# npot-dxt-cube-mipmaps: is_format_supported admits DXT1/3/5 cubes (sRGB S3TC is decoded on upload) and the screen advertises NPOT
+# textures, but a mipmapped NPOT DXT cube is refused at creation (docs/internals/mesa/resources.md
+# "NPOT DXT").
+case F1-cube/cube/dxt1_rgb/size=63,levels=chain,min=*,mag=*,wrap=*
+case F1-cube/cube/dxt1_rgba/size=63,levels=chain,min=*,mag=*,wrap=*
+case F1-cube/cube/dxt3_rgba/size=63,levels=chain,min=*,mag=*,wrap=*
+case F1-cube/cube/dxt5_rgba/size=63,levels=chain,min=*,mag=*,wrap=*
+case F3-cube/cube/dxt1_rgb/size=63,levels=chain,min=LML,mag=L,wrap=CLAMP_TO_BORDER,border=nonzero
+case F3-cube/cube/dxt1_rgb/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/dxt1_rgb/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,lod-bias=*
+case F3-cube/cube/dxt1_rgb/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,min-lod=0.5,max-lod=2.5
+case F3-cube/cube/dxt1_rgb/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,proj
+case F3-cube/cube/dxt1_rgb/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,shader-bias=1.5
+case F3-cube/cube/dxt1_rgb/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,swizzle=*
+case F3-cube/cube/dxt1_rgb/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT/CLAMP_TO_EDGE/MIRRORED_REPEAT,mixed-wraps
+case F3-cube/cube/dxt1_rgba/size=63,levels=chain,min=LML,mag=L,wrap=CLAMP_TO_BORDER,border=nonzero
+case F3-cube/cube/dxt1_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/dxt1_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,lod-bias=*
+case F3-cube/cube/dxt1_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,min-lod=0.5,max-lod=2.5
+case F3-cube/cube/dxt1_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,proj
+case F3-cube/cube/dxt1_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,shader-bias=1.5
+case F3-cube/cube/dxt1_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,swizzle=*
+case F3-cube/cube/dxt1_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT/CLAMP_TO_EDGE/MIRRORED_REPEAT,mixed-wraps
+case F3-cube/cube/dxt3_rgba/size=63,levels=chain,min=LML,mag=L,wrap=CLAMP_TO_BORDER,border=nonzero
+case F3-cube/cube/dxt3_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/dxt3_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,lod-bias=*
+case F3-cube/cube/dxt3_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,min-lod=0.5,max-lod=2.5
+case F3-cube/cube/dxt3_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,proj
+case F3-cube/cube/dxt3_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,shader-bias=1.5
+case F3-cube/cube/dxt3_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,swizzle=*
+case F3-cube/cube/dxt3_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT/CLAMP_TO_EDGE/MIRRORED_REPEAT,mixed-wraps
+case F3-cube/cube/dxt5_rgba/size=63,levels=chain,min=LML,mag=L,wrap=CLAMP_TO_BORDER,border=nonzero
+case F3-cube/cube/dxt5_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/dxt5_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,lod-bias=*
+case F3-cube/cube/dxt5_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,min-lod=0.5,max-lod=2.5
+case F3-cube/cube/dxt5_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,proj
+case F3-cube/cube/dxt5_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,shader-bias=1.5
+case F3-cube/cube/dxt5_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,swizzle=*
+case F3-cube/cube/dxt5_rgba/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT/CLAMP_TO_EDGE/MIRRORED_REPEAT,mixed-wraps
+case V1-cube/cube/dxt1_rgb/size=63,levels=chain,min=*,mag=*,wrap=*,lod=*
+case V1-cube/cube/dxt1_rgba/size=63,levels=chain,min=*,mag=*,wrap=*,lod=*
+case V1-cube/cube/dxt3_rgba/size=63,levels=chain,min=*,mag=*,wrap=*,lod=*
+case V1-cube/cube/dxt5_rgba/size=63,levels=chain,min=*,mag=*,wrap=*,lod=*

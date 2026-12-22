@@ -7,20 +7,17 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* SGX535 texture memory as EMGD stores it (docs/native-3d.md#texture-memory): where each level,
- * face and plane lives, and the
- * conversion of linear texel rows into it and back. CPU only: no BO, Gallium
- * or kernel state; little-endian (x86) memory.
+/* SGX535 texture memory as EMGD stores it (docs/hardware/3d.md#texture-memory): where each level,
+ * face and plane lives, and the conversion of linear texel rows into it and back. Little-endian
+ * (x86) memory.
  *
- * Twiddled (POT 2D, cube, 3D): element bits interleave y, x, z from the lowest
- * bit, an axis dropping out when its bits run out, so a non-square level is
- * min(w, h) squares along the long axis. An element is a texel, or a 4x4 block
- * for DXT. Stride (NPOT 2D, depth formats, or on request): rows padded to 32
- * texels. Levels follow each other with no padding; a mipmapped texture
- * stores the whole chain down to 1x1 (EMGD allocates it whatever the uploaded
- * levels). Cube faces follow in GL order (+X, -X, +Y, -Y, +Z, -Z), each with
- * all its levels. RGBA16F and RGBA32F are split into 2 or 4 planes, each a
- * complete texture of one F1616 or F32 element, 64-byte aligned. */
+ * Twiddled (POT 2D, cube, 3D): element bits interleave y, x, z from the lowest bit, an axis
+ * dropping out when its bits run out, so a non-square level is min(w, h) squares along the long
+ * axis. An element is a texel, or a 4x4 block for DXT. Stride (NPOT 2D, or on request): rows padded
+ * to 32 texels. Levels follow each other with no padding; a mipmapped texture stores the whole
+ * chain down to 1x1 (EMGD allocates it whatever the uploaded levels). Cube faces follow in GL order
+ * (+X, -X, +Y, -Y, +Z, -Z), each with all its levels. RGBA16F and RGBA32F are split into 2 or 4
+ * planes, each a complete texture of one F1616 or F32 element, 64-byte aligned. */
 
 #define SGX535_TEXTURE_MAX_LEVELS 12u /* 2048 down to 1 */
 #define SGX535_TEXTURE_MAX_SIZE 2048u /* 2D and cube */
@@ -38,18 +35,12 @@ enum sgx535_texel_format {
     SGX535_TEXEL_NONE = 0,
     SGX535_TEXEL_R8G8B8A8_UNORM,
     SGX535_TEXEL_B8G8R8A8_UNORM,
-    SGX535_TEXEL_R8G8B8X8_UNORM,
     SGX535_TEXEL_B8G8R8X8_UNORM,
     SGX535_TEXEL_B5G6R5_UNORM,
     SGX535_TEXEL_B4G4R4A4_UNORM,
-    SGX535_TEXEL_A4B4G4R4_UNORM,
     SGX535_TEXEL_B5G5R5A1_UNORM,
-    SGX535_TEXEL_A1B5G5R5_UNORM,
     SGX535_TEXEL_U8,
     SGX535_TEXEL_U8U8,
-    SGX535_TEXEL_Z16_UNORM,
-    SGX535_TEXEL_Z24X8_UNORM,
-    SGX535_TEXEL_Z32_FLOAT,
     SGX535_TEXEL_R16G16B16A16_FLOAT,
     SGX535_TEXEL_R32G32B32A32_FLOAT,
     SGX535_TEXEL_DXT1,
@@ -87,9 +78,17 @@ struct sgx535_texture_layout {
     enum sgx535_texture_type type;
     enum sgx535_texture_hw_format hw_format;
     bool chan_replicate; /* DOUTT0 CHANREPLICATE: U8 and U88 */
-    uint32_t width;      /* level 0, texels */
+    /* A stride surface whose row pitch (level_pitch[0]) is not the implicit one: its words carry
+     * the pitch (DOUTT0 STRIDE). */
+    bool explicit_pitch;
+    uint32_t width; /* level 0, texels, as stored: a power of two for a cube or volume */
     uint32_t height;
-    uint32_t depth;         /* 3D slices, else 1 */
+    /* The size the texture is addressed by: below width and height only for a padded cube or
+     * volume. */
+    uint32_t logical_width;
+    uint32_t logical_height;
+    uint32_t depth;         /* stored 3D slices, else 1 */
+    uint32_t logical_depth; /* addressed 3D slices, else 1 */
     uint32_t levels;        /* 1, or the whole chain */
     uint32_t faces;         /* 6 for a cube, else 1 */
     uint32_t planes;        /* 1, 2 (RGBA16F) or 4 (RGBA32F) */
@@ -98,48 +97,77 @@ struct sgx535_texture_layout {
     uint32_t level_offset[SGX535_TEXTURE_MAX_LEVELS]; /* within a face */
     uint32_t level_bytes[SGX535_TEXTURE_MAX_LEVELS];
     uint32_t level_pitch[SGX535_TEXTURE_MAX_LEVELS]; /* stride row bytes, 0 when twiddled */
-    uint32_t face_bytes;   /* all levels of one face: the cube face step */
+    uint32_t face_bytes;   /* the cube face step: a face's levels (2048-byte aligned
+                            * for a mipmapped cube above 8x8, above 16x16 at 1 byte) */
     uint32_t plane_bytes;  /* the plane step */
     uint32_t border_bytes; /* the border area in front of the map, 0 without one */
     uint32_t size;         /* bytes of storage */
+    /* An encoded texture: FORMAT's levels hold these DXT blocks decoded, the blocks kept after them
+     * for CPU reads and partial writes. */
+    enum sgx535_texel_format encoded; /* SGX535_TEXEL_NONE otherwise */
+    uint32_t encoded_block_bytes;
+    uint32_t encoded_offset[SGX535_TEXTURE_MAX_LEVELS]; /* face 0's */
+    uint32_t encoded_face_bytes;                        /* the blocks' face step */
 };
 
 /* A region of one level: x, y in texels; z and depth in slices (3D) or faces
- * (cube, GL order), as Gallium's pipe_box. DXT regions start on a block and
- * end on a block or the level's edge. */
+ * (cube, GL order), as Gallium's pipe_box. It lies inside the level's logical
+ * size. DXT regions start on a block and end on a block or the level's edge. */
 struct sgx535_texture_box {
     uint32_t x, y, z;
     uint32_t width, height, depth;
 };
 
-/* The layout of a texture: last_level 0 stores one level, any other the
- * whole chain. A 2D texture is stride when stride is set, when a side is not
- * a power of two, or for depth formats (as EMGD); cube and 3D need power-of-
- * two sides. Refused: sizes above the limits, NPOT cube or 3D, stride DXT,
- * depth formats outside 2D. */
+/* The layout of a texture: last_level 0 stores one level, any other the whole chain. A 2D texture
+ * is stride when stride is set or when a side is not a power of two.
+ *
+ * A cube of one plane and no compression whose side N is not a power of two is a padded cube: the
+ * stored cube of the next power of two P (width and height P; the texture unit's size field holds
+ * log2 only), its logical level l (N >> l, at least 1) in the top-left corner of stored level l (P
+ * >> l). A single-plane uncompressed NPOT volume pads each dimension independently. Transfers
+ * address the logical level, twiddle against the stored one and never write the texels around it.
+ *
+ * Refused: sizes above the limits, a compressed or multi-plane NPOT cube or volume
+ * (sgx535_texture_layout_encoded takes a DXT cube of one level), stride DXT. */
 enum sgx535_texture_status
 sgx535_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_texture_target target,
                            enum sgx535_texel_format format, uint32_t width, uint32_t height,
                            uint32_t depth, uint32_t last_level, bool stride);
 
-/* A border area in front of the map (docs/native-3d.md#texture-memory):
- * 48 + 8N texels for a square N x N texture of one level and plane, twiddled
- * (304 texels before a 32 x 32 map). The map and the size move
- * by it; DOUTT2 of a CLAMP_TO_BORDER sampler names the area's start. Refused:
- * other textures (mipmapped and non-square border maps have no capture). */
-enum sgx535_texture_status sgx535_texture_layout_border(struct sgx535_texture_layout *layout);
+/* An encoded layout: a DXT FORMAT texture with a side not a power of two, 2D or a cube of one
+ * level. No witnessed form samples its blocks (EMGD's DXT is twiddled by block on power-of-two
+ * sides), so its levels are RGBA8 ones, stride levels for 2D and a padded cube's face for a cube,
+ * which the CPU fills from the blocks (logical size, kept after them face by face). Refused: other
+ * formats and targets, power-of-two sizes, a mipmapped cube. */
+enum sgx535_texture_status sgx535_texture_layout_encoded(struct sgx535_texture_layout *layout,
+                                                         enum sgx535_texture_target target,
+                                                         enum sgx535_texel_format format,
+                                                         uint32_t width, uint32_t height,
+                                                         uint32_t last_level);
 
-/* The border colour (one element in the stored format, element_bytes) into
- * the area's slots for the map's size: the four corners at 4 log2(N) and the
- * 4N edge texels at 52 + 4(N - 1). Other texels are untouched (EMGD leaves
- * the other sizes' slots zero). */
-enum sgx535_texture_status sgx535_texture_border_fill(const struct sgx535_texture_layout *layout,
-                                                      void *storage, const void *element);
+/* A one-level 2D stride layout of one plane at a given row PITCH in bytes, as a foreign buffer (a
+ * decoded video plane) stores it: level_pitch[0] = PITCH and size = PITCH x height, unrounded. A
+ * pitch equal to the implicit one (width padded to 32 texels) gives the implicit form's words. Any
+ * other is an explicit pitch (the texture stride extension of SGX535 rev 121: DOUTT0 STRIDE): a
+ * multiple of 4 bytes, at least a row of texels, at most 16 KiB and at most 8192 texels (the TAG's
+ * pixel limit). Refused: formats of several planes or blocks, and sizes above the limits. */
+enum sgx535_texture_status sgx535_texture_layout_pitched(struct sgx535_texture_layout *layout,
+                                                         enum sgx535_texel_format format,
+                                                         uint32_t width, uint32_t height,
+                                                         uint32_t pitch);
 
 /* Byte offset of a surface (DOUTT2 = storage address + offset): plane, cube
  * face (0 otherwise) and level. */
 uint32_t sgx535_texture_offset(const struct sgx535_texture_layout *layout, uint32_t plane,
                                uint32_t face, uint32_t level);
+
+/* The byte offsets of a whole level's elements from its first one
+ * (sgx535_texture_offset), per axis: tx[x] below its logical width, ty[y]
+ * below its logical height, tz[z] below its logical depth (3D) or its faces;
+ * element (x, y, z) is at their sum. False for a level the layout lacks or a
+ * DXT layout. */
+bool sgx535_texture_axes(const struct sgx535_texture_layout *layout, uint32_t level, uint32_t *tx,
+                         uint32_t *ty, uint32_t *tz);
 
 /* Writes box of level from linear src rows (src_stride bytes apart; slices or
  * faces src_layer_stride apart; DXT rows are block rows) into storage
@@ -150,10 +178,8 @@ sgx535_texture_upload(const struct sgx535_texture_layout *layout, void *storage,
                       const struct sgx535_texture_box *box, enum sgx535_texel_format src_format,
                       const void *src, uint32_t src_stride, uint32_t src_layer_stride);
 
-/* Reads box of level into linear dst rows: in any format with the layout's
- * stored format (the exact inverse of an upload), or, for 16-bit colour,
- * R8G8B8A8_UNORM or B8G8R8A8_UNORM with each channel expanded by bit
- * replication. */
+/* Reads box of level into linear dst rows, in any format with the layout's
+ * stored format (the exact inverse of an upload); other formats refuse. */
 enum sgx535_texture_status sgx535_texture_readback(const struct sgx535_texture_layout *layout,
                                                    const void *storage, uint32_t level,
                                                    const struct sgx535_texture_box *box,

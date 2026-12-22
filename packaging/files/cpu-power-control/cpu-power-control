@@ -1,0 +1,115 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+# Poulsback CPU power settings at boot (docs/hardware/cpu-power.md#settings-at-boot), opt-in:
+#   cpu-power-control boot      poulsback-cpu-power-control.service at boot: writes /etc/poulsback/cpu-power-control.conf to
+#                    /sys/devices/system/cpu/poulsback_cpu_power_control, unless the previous shutdown was
+#                    not clean, and marks this boot as running.
+#   cpu-power-control shutdown  the service at a clean shutdown or reboot (or any stop of it): puts back
+#                    the BIOS values, then clears the mark, so the next boot applies the settings again.
+#   cpu-power-control apply     the settings now, mark or not.
+# A boot after a hang, a power loss or a kernel panic finds the mark and keeps the BIOS values.
+# The controls exist only with the module parameter poulsback.cpu_power_control=1 (off by
+# default); with it off, the script says so at once and applies nothing.
+# The configuration is the user's own file; nothing here writes it.
+set -u
+conf=/etc/poulsback/cpu-power-control.conf
+controls=/sys/devices/system/cpu/poulsback_cpu_power_control
+mark=/var/lib/poulsback/cpu-power-control-running
+param=/sys/module/poulsback/parameters/cpu_power_control
+
+say() {
+    logger -t poulsback -p user.notice "cpu_power_control: $1" 2>/dev/null
+    printf 'poulsback cpu_power_control: %s\n' "$1" >&2
+}
+
+# Each "NAME VALUE" line of the configuration into the control of that name.
+apply() {
+    waited=0
+    while [ ! -d "$controls" ]; do
+        # The module is loaded with the controls switched off: they never appear.
+        case "$(cat "$param" 2>/dev/null)" in
+            N | 0)
+                say "off (the default): set poulsback.cpu_power_control=1 (docs/hardware/cpu-power.md#switching-the-controls-on); nothing applied"
+                return 1
+                ;;
+        esac
+        if [ "$waited" -ge 60 ]; then
+            say "no $controls after 60 s (driver not loaded, or not a supported CPU): nothing applied"
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    status=0
+    # The last line counts without a final newline too.
+    while read -r name value || [ -n "$name" ]; do
+        # At boot, a stop of the service during the wait or the writes has
+        # put back the BIOS values and removed the mark: write nothing more.
+        if [ -n "${guarded:-}" ] && [ ! -e "$mark" ]; then
+            say "the service stopped during boot: nothing more applied"
+            return 1
+        fi
+        case "$name" in
+            '' | '#'*) continue ;;
+            external_prochot | voltage_max_mV | pstate_mV) ;;
+            *)
+                say "unknown setting '$name' in $conf"
+                status=1
+                continue
+                ;;
+        esac
+        if ! printf '%s\n' "$value" 2>/dev/null > "$controls/$name"; then
+            say "$name $value refused"
+            status=1
+        fi
+    done < "$conf"
+    test "$status" = 0 && say "settings from $conf applied"
+    return "$status"
+}
+
+case "${1:-}" in
+    boot)
+        test -r "$conf" || exit 0
+        if test -e "$mark"; then
+            say "the previous shutdown was not clean: the CPU keeps the BIOS settings this boot; a clean reboot or 'cpu-power-control apply' applies $conf again"
+            exit 0
+        fi
+        # On disk before any write: a hang the settings cause leaves the mark behind.
+        if ! mkdir -p "${mark%/*}" || ! : > "$mark" || ! sync; then
+            say "cannot write $mark: nothing applied"
+            exit 0
+        fi
+        guarded=1
+        apply
+        # The service stays active whatever the settings did, so its stop clears the mark.
+        exit 0
+        ;;
+    shutdown)
+        # The BIOS values before the mark goes: a hang later in the shutdown,
+        # or after a stop of the service alone, then runs without the settings.
+        # No voltage controls on this board (pstates empty): no reset to write.
+        if [ -n "$(cat "$controls/pstates" 2>/dev/null)" ]; then
+            { printf 'reset\n' > "$controls/pstate_mV"; } 2>/dev/null || say "pstate_mV reset refused"
+        fi
+        if [ -d "$controls" ]; then
+            if [ -e "$controls/external_prochot" ]; then
+                { printf '1\n' > "$controls/external_prochot"; } 2>/dev/null || say "external_prochot 1 refused"
+            fi
+        fi
+        rm -f "$mark"
+        sync
+        ;;
+    apply)
+        test -r "$conf" || {
+            say "no $conf"
+            exit 1
+        }
+        apply
+        ;;
+    *)
+        echo "usage: cpu-power-control boot | shutdown | apply" >&2
+        exit 2
+        ;;
+esac

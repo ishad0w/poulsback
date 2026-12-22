@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-// Interface contract: docs/native-2d.md
+// Interface contract: docs/hardware/2d.md
 
 /* Replays every black-box vector of tests/vectors/2d-encoder against the 2D
  * encoder and its compatibility interface: status, count and words, with
@@ -8,7 +8,6 @@
  * contract), then the RGB565 colour word of all 65,536 pixels. The optional
  * argument is the vector directory; the default is relative to the checkout. */
 #include "sgx535_2d_encoder.h"
-#include "sgx535_2d_encoder_v1.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -200,32 +199,6 @@ static int raster_rect(const char *v, struct sgx535_2d_raster_rect *r, int *bad)
     return 1;
 }
 
-static int v1_surface(const char *v, struct sgx535_2d_surface *s, int *bad)
-{
-    if (null(v))
-        return 0;
-    memset(s, 0, sizeof(*s));
-    s->offset_bytes = hex(member(v, "offset"), bad);
-    s->allocation_bytes = hex(member(v, "allocation"), bad);
-    s->width = u32(number(member(v, "width"), bad), bad);
-    s->height = u32(number(member(v, "height"), bad), bad);
-    s->stride_bytes = u32(number(member(v, "stride"), bad), bad);
-    s->format = (enum sgx535_2d_format)(uint32_t)s32(number(member(v, "format"), bad), bad);
-    return 1;
-}
-
-static int v1_rect(const char *v, struct sgx535_2d_rect *r, int *bad)
-{
-    if (null(v))
-        return 0;
-    memset(r, 0, sizeof(*r));
-    r->x = u32(number(member(v, "x"), bad), bad);
-    r->y = u32(number(member(v, "y"), bad), bad);
-    r->width = u32(number(member(v, "width"), bad), bad);
-    r->height = u32(number(member(v, "height"), bad), bad);
-    return 1;
-}
-
 /* The call's common arguments, and its canary-filled outputs. */
 struct call {
     char id[128];
@@ -305,9 +278,6 @@ static int compare(const char *line, const struct call *c, const char *const nam
 static const char *const raster_names[7] = {"OK",           "INVALID_ARGUMENT", "UNSUPPORTED",
                                             "OUT_OF_RANGE", "BAD_ALIGNMENT",    "UNPROVEN_ALIAS",
                                             "NO_SPACE"};
-static const char *const v1_names[7] = {"OK",           "INVALID_ARGUMENT", "UNSUPPORTED",
-                                        "OUT_OF_RANGE", "BAD_ALIGNMENT",    "OVERLAP",
-                                        "NO_SPACE"};
 
 static int raster_fill(const char *line)
 {
@@ -372,59 +342,6 @@ static int raster_copy(const char *line)
     return compare(line, &c, raster_names, (unsigned)status);
 }
 
-static int v1_fill(const char *line)
-{
-    struct sgx535_2d_surface dst, dst_copy;
-    struct sgx535_2d_rect rect, rect_copy;
-    struct call c;
-    enum sgx535_2d_status status;
-    uint32_t pixel;
-    int has_dst, has_rect;
-
-    prepare(line, &c);
-    has_dst = v1_surface(member(line, "dst"), &dst, &c.bad);
-    has_rect = v1_rect(member(line, "rect"), &rect, &c.bad);
-    pixel = (uint32_t)hex(member(line, "pixel"), &c.bad);
-    memcpy(&dst_copy, &dst, sizeof(dst));
-    memcpy(&rect_copy, &rect, sizeof(rect));
-    status = sgx535_2d_build_fill(has_dst ? &dst : NULL, has_rect ? &rect : NULL, pixel,
-                                  c.out_null ? NULL : c.out, c.capacity,
-                                  c.written_null ? NULL : &c.written);
-    if ((has_dst && memcmp(&dst, &dst_copy, sizeof(dst))) ||
-        (has_rect && memcmp(&rect, &rect_copy, sizeof(rect))))
-        return fail(c.id, "an input changed");
-    return compare(line, &c, v1_names, (unsigned)status);
-}
-
-static int v1_copy(const char *line)
-{
-    struct sgx535_2d_surface src, src_copy, dst, dst_copy;
-    struct sgx535_2d_rect src_rect, src_rect_copy, dst_rect, dst_rect_copy;
-    struct call c;
-    enum sgx535_2d_status status;
-    int has_src, has_dst, has_src_rect, has_dst_rect;
-
-    prepare(line, &c);
-    has_src = v1_surface(member(line, "src"), &src, &c.bad);
-    has_dst = v1_surface(member(line, "dst"), &dst, &c.bad);
-    has_src_rect = v1_rect(member(line, "src_rect"), &src_rect, &c.bad);
-    has_dst_rect = v1_rect(member(line, "dst_rect"), &dst_rect, &c.bad);
-    memcpy(&src_copy, &src, sizeof(src));
-    memcpy(&dst_copy, &dst, sizeof(dst));
-    memcpy(&src_rect_copy, &src_rect, sizeof(src_rect));
-    memcpy(&dst_rect_copy, &dst_rect, sizeof(dst_rect));
-    status = sgx535_2d_build_copy(has_src ? &src : NULL, has_src_rect ? &src_rect : NULL,
-                                  has_dst ? &dst : NULL, has_dst_rect ? &dst_rect : NULL,
-                                  c.out_null ? NULL : c.out, c.capacity,
-                                  c.written_null ? NULL : &c.written);
-    if ((has_src && memcmp(&src, &src_copy, sizeof(src))) ||
-        (has_dst && memcmp(&dst, &dst_copy, sizeof(dst))) ||
-        (has_src_rect && memcmp(&src_rect, &src_rect_copy, sizeof(src_rect))) ||
-        (has_dst_rect && memcmp(&dst_rect, &dst_rect_copy, sizeof(dst_rect))))
-        return fail(c.id, "an input changed");
-    return compare(line, &c, v1_names, (unsigned)status);
-}
-
 static int replay(const char *line)
 {
     char api[16];
@@ -435,10 +352,6 @@ static int replay(const char *line)
         return raster_fill(line);
     if (!strcmp(api, "copy"))
         return raster_copy(line);
-    if (!strcmp(api, "v1_fill"))
-        return v1_fill(line);
-    if (!strcmp(api, "v1_copy"))
-        return v1_copy(line);
     return fail(line, "unknown api");
 }
 
@@ -530,7 +443,6 @@ int main(int argc, char **argv)
         {"raster-copy.jsonl", 1013},
         {"raster-precedence.jsonl", 569},
         {"raster-random.jsonl", 2000},
-        {"v1.jsonl", 173},
     };
     const char *directory = argc > 1 ? argv[1] : "tests/vectors/2d-encoder";
     unsigned long colours;
@@ -542,5 +454,5 @@ int main(int argc, char **argv)
     colours = rgb565_colours(directory);
     printf("2d encoder vectors: %lu/%lu passed; rgb565 colours: %lu/65536\n",
            vectors - failed_vectors, vectors, colours);
-    return complete && vectors == 4215 && !failed_vectors && colours == 65536 ? 0 : 1;
+    return complete && vectors == 4042 && !failed_vectors && colours == 65536 ? 0 : 1;
 }

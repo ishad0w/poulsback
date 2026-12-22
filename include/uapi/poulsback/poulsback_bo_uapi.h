@@ -4,7 +4,11 @@
 #define POULSBACK_BO_UAPI_H
 #include <linux/types.h>
 
-/* Buffer objects in a per-file SGX address space (docs/kernel/memory.md). */
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+/* Buffer objects in a per-file SGX address space (docs/internals/kernel/memory.md). */
 #define POULSBACK_BO_ABI 1U
 
 /* CPU placement: write-back pages with snooped GPU access (default), or
@@ -13,6 +17,18 @@
 /* Scanout: a KMS framebuffer may be made of it (ADDFB2). Only with CPU_WC, in
  * the GENERAL or 2D class, at most 16 MiB. */
 #define POULSBACK_BO_SCANOUT 2U
+/* No wait: a creation over the budget fails with -ENOSPC at once instead of
+ * waiting for storage that only unreleased jobs hold. Not kept in the BO. */
+#define POULSBACK_BO_NO_WAIT 4U
+/* A 2D view (BO_INFO's POULSBACK_BO_FEATURE_2D_VIEW): a new object of the 2D
+ * class over the pages of `parent`, a CPU_WC GENERAL BO of the same file that
+ * has no live view, so the 2D core, which addresses only the 2D class, can
+ * read and write those pages. bo_class is POULSBACK_BO_CLASS_2D, size the
+ * parent's size, no other flag but NO_WAIT; the view is CPU_WC like its
+ * parent, keeps the parent alive and shares its reservation (fences), takes
+ * no budget, and has no CPU map, export, display use or decoder use
+ * (docs/internals/kernel/memory.md, 2D views). */
+#define POULSBACK_BO_VIEW_2D 8U
 
 /* VA class: which fixed range of the file's address space the BO lives in. */
 #define POULSBACK_BO_CLASS_GENERAL 0U
@@ -26,16 +42,56 @@
 struct poulsback_bo_create {
     __u32 abi, flags, bo_class, handle;
     __u64 size, gpu_va, mmap_offset;
-    __u32 reserved[4];
+    /* parent: with POULSBACK_BO_VIEW_2D, the parent's handle (reserved[0]);
+     * the other words stay zero. A view's create fails with -ENOENT (no such
+     * parent), -EBUSY (the parent has a view), -EINVAL (any other parent,
+     * size or flag) or any BO_CREATE error. */
+    union {
+        __u32 reserved[4];
+        __u32 parent;
+    };
 };
+/* BO_INFO's features: what this kernel offers beyond ABI 1. The field is reserved[0] under another
+ * name, so like every output field it is zero on input (EINVAL otherwise); a kernel without a
+ * feature leaves its bit clear. */
+#define POULSBACK_BO_FEATURE_DISPLAY_WAIT 1U
+/* SUBMIT splits a job whose raster ZLSCTL has no store bit through the planes its store
+ * format holds (docs/internals/kernel/engine.md, split scenes); a kernel without it splits only a
+ * job with ZSTOREEN, so a client keeps the store bits there. */
+#define POULSBACK_BO_FEATURE_NOSTORE_SPLIT 2U
+/* BO_CREATE takes POULSBACK_BO_VIEW_2D. */
+#define POULSBACK_BO_FEATURE_2D_VIEW 4U
 struct poulsback_bo_info {
     __u32 abi, handle, flags, bo_class;
     __u64 size, gpu_va, mmap_offset;
-    __u32 reserved[4];
+    union {
+        __u32 reserved[4];
+        __u32 features;
+    };
 };
-/* The geometry a SCANOUT buffer needs to be page-flipped onto the display: the
- * first enabled CRTC's mode, its 64-byte-aligned XRGB8888 pitch and format
- * (a DRM fourcc). All zero when no CRTC shows anything. Read-only. */
+/* Waits until no display plane reads the BO: until it has no display pin, the
+ * mapping a primary plane's typed image (until that image retires) or an
+ * overlay image (until the load that replaced it is done) holds. A BO that
+ * was never shown, or that nothing shows any more, returns 0 at once. Render
+ * nodes too; no modeset lock is taken.
+ * timeout_ns: in, the relative limit (0: only check; negative: none); out,
+ * what is left of it (0 after a timeout). Returns 0 or -ETIMEDOUT; -ENOENT
+ * for a handle that names no BO of this driver (BO_INFO's answer), -EINVAL
+ * for a bad abi or a nonzero reserved word. A signal ends the wait with
+ * -ERESTARTSYS after the time left is written back: the call restarts
+ * itself under SA_RESTART, otherwise it fails with EINTR and a retry with
+ * the same struct keeps the limit.
+ * A held overlay or HDMI unit keeps every image it shows (its engine's state
+ * is unknown, so their pages stay mapped), so on such a BO a negative limit
+ * waits until a signal: callers pass a finite one. */
+struct poulsback_bo_display_wait {
+    __u32 abi, handle;
+    __s64 timeout_ns;
+    __u32 reserved[2];
+};
+/* The mode of a lit CRTC and the pitch of the primary framebuffer that covers it, a typed
+ * framebuffer preferred, else the first. The primary may be XRGB8888 or ARGB8888; format reports
+ * XRGB8888. Every field but abi is zero on input, and all are zero when no CRTC qualifies. */
 struct poulsback_display_info {
     __u32 abi, width, height, stride, format;
     __u32 reserved[3];
@@ -49,4 +105,9 @@ struct poulsback_display_info {
 #define DRM_IOCTL_PB_BO_CREATE DRM_IOWR(DRM_COMMAND_BASE + 46, struct poulsback_bo_create)
 #define DRM_IOCTL_PB_BO_INFO DRM_IOWR(DRM_COMMAND_BASE + 47, struct poulsback_bo_info)
 #define DRM_IOCTL_PB_DISPLAY_INFO DRM_IOWR(DRM_COMMAND_BASE + 51, struct poulsback_display_info)
+#define DRM_IOCTL_PB_BO_DISPLAY_WAIT                                                               \
+    DRM_IOWR(DRM_COMMAND_BASE + 56, struct poulsback_bo_display_wait)
+#if defined(__cplusplus)
+}
+#endif
 #endif

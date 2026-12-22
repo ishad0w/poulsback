@@ -149,8 +149,21 @@ int main(void)
      * refcounts; categories other than core deliver no records. */
     reset();
     set_debug(SGX535_DEBUG_SUBMIT | SGX535_DEBUG_DISPLAY);
-    CHECK(sgx535_debug_on(SGX535_DEBUG_DISPLAY) && sgx535_debug_on(SGX535_DEBUG_CORE | SGX535_DEBUG_SUBMIT));
+    CHECK(sgx535_debug_on(SGX535_DEBUG_DISPLAY) &&
+          sgx535_debug_on(SGX535_DEBUG_CORE | SGX535_DEBUG_SUBMIT));
     CHECK(!sgx535_debug_on(SGX535_DEBUG_CORE) && !sgx535_debug_on(SGX535_DEBUG_DMESG));
+    /* Run metrics follow their category, for the hot paths' branch. */
+    CHECK(!sgx535_metrics_on());
+    set_debug(SGX535_DEBUG_METRICS);
+    CHECK(sgx535_metrics_on() && sgx535_debug_on(SGX535_DEBUG_METRICS));
+    set_debug(SGX535_DEBUG_SUBMIT | SGX535_DEBUG_DISPLAY);
+    CHECK(!sgx535_metrics_on());
+    /* So do the engine transition records. */
+    CHECK(!sgx535_engine_on());
+    set_debug(SGX535_DEBUG_ENGINE | SGX535_DEBUG_DISPLAY);
+    CHECK(sgx535_engine_on() && !sgx535_metrics_on());
+    set_debug(SGX535_DEBUG_SUBMIT | SGX535_DEBUG_DISPLAY);
+    CHECK(!sgx535_engine_on());
     record(SGX535_DIAG_EPOCH, 1, 0, 0);
     CHECK(cache.seen == 1 && !cache.head);
     struct file file = {0};
@@ -160,13 +173,21 @@ int main(void)
     mock_open_fail = true;
     CHECK(open_cache(NULL, &file) == -ENOMEM && mock_refs == 0);
     mock_open_fail = false;
-    CHECK(!open_cache(NULL, &file) && mock_refs == 1);
+    CHECK(!open_cache(NULL, &file) && mock_refs == 0); /* no module pin: procfs rundown */
     struct seq_file *seq = file.private_data;
     struct snapshot *snap = seq->private;
     CHECK(snap->debug == (SGX535_DEBUG_SUBMIT | SGX535_DEBUG_DISPLAY));
     CHECK(!show(seq, snap));
     CHECK(strstr(mock_text, "schema=sgx535-cached-lifecycle-v3") != NULL);
     CHECK(strstr(mock_text, "debug=0x18 online=") != NULL);
+    {
+        /* The file is one record: the snapshot at position 0, nothing after it. */
+        loff_t pos = 0;
+        CHECK(seq_ops.start(seq, &pos) == snap);
+        CHECK(seq_ops.next(seq, snap, &pos) == NULL && pos == 1);
+        CHECK(seq_ops.start(seq, &pos) == NULL);
+        seq_ops.stop(seq, NULL);
+    }
     CHECK(!close_cache(NULL, &file) && mock_refs == 0);
     /* Failed starts own nothing; a later isolated retry creates exactly one
      * owner. First release of nested owners cannot stop the shared worker. */

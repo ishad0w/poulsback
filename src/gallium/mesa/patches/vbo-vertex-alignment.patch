@@ -1,0 +1,15 @@
+Description: Upstream candidate (driver-agnostic): align the immediate-mode current vertex to 16 bytes so attribute stores do not split a cache line.
+Forwarded: no
+--- a/src/mesa/vbo/vbo.h
++++ b/src/mesa/vbo/vbo.h
+@@ -118,7 +118,9 @@
+       fi_type *buffer_ptr;              /* cursor, points into buffer */
+       GLuint   buffer_used;             /* in bytes */
+       unsigned buffer_offset;           /* only for persistent mappings */
+-      fi_type vertex[VBO_ATTRIB_MAX*4]; /* current vertex */
++      /* 16-byte attribute stores must not split a cache line; the 26.3
++       * gl_context layout put vtx.vertex at 52 mod 64. */
++      alignas(16) fi_type vertex[VBO_ATTRIB_MAX*4]; /* current vertex */
+ 
+       GLuint vert_count;   /**< Number of vertices currently in buffer */
+       GLuint max_vert;     /**< Max number of vertices allowed in buffer */

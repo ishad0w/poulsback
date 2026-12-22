@@ -3,6 +3,7 @@
 
 #include "poulsback_engine.h"
 #include "poulsback_errsite.h"
+#include "sgx535_debug.h"
 #include "poulsback_exec_uapi.h"
 #include "poulsback_job.h"
 #include "poulsback_file.h"
@@ -11,62 +12,84 @@
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
+#include <drm/drm_syncobj.h>
 #include <drm/gpu_scheduler.h>
+#include <linux/dma-fence-array.h>
+#include <linux/err.h>
 #include <linux/idr.h>
 #include <linux/kref.h>
+#include <linux/limits.h>
+#include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/slab.h>
 
 #define FILE_CONTEXTS 64U
 
-/* A file's execution contexts; each is two scheduler entities, for 3D and 2D
- * jobs on separate schedulers (docs/kernel/execution.md). Jobs
- * of one context are ordered by their buffers' reservations, not by the
- * context. */
+/* A file's execution contexts, each with a 3D and a 2D entity on separate schedulers. Only the
+ * buffers' reservations order a context's 3D jobs against its 2D jobs. */
 struct poulsback_exec_file {
 	struct mutex lock;
 	struct idr contexts;
 	u32 count;
 };
 
-/* Held by the file's table and by each submission from lookup to push, so
- * a destroy during a submission frees it only after the push. `push` is held
- * from arming a job to pushing it: the entities get their jobs in the order
- * of the jobs' fences (drm_sched_entity_push_job). */
+/* `ref`: the file's table and each submission from lookup to push; the last user lets the scene go.
+ * `entities`: one count for all users and one for each pushed job until its release, so both
+ * entities outlive every job pushed to them: drm_sched_main still uses an entity after it pops the
+ * entity's last job, until that job's run_job returns, and drm_sched_entity_fini waits for that
+ * only while the queue is not empty. `push` is held from arming a job to pushing it: the entities
+ * get their jobs in the order of the jobs' fences (drm_sched_entity_push_job). */
 struct poulsback_exec_ctx {
-	struct kref ref;
+	struct kref ref, entities;
 	struct mutex push;
+	spinlock_t snapshot_lock;
+	struct list_head snapshot_jobs;
+	struct dma_fence *snapshot_error;
+	size_t snapshot_count;
 	struct drm_sched_entity entity, entity2d;
 	struct poulsback_scene *scene;
+	struct rcu_head rcu;
 };
 
+/* The scene is built on the first 3D submit outside exec->lock (the budget may wait for released
+ * jobs) and published under it; of two racing builds the first published is the context's. */
 int poulsback_exec_context(struct drm_file *file, u32 handle, struct poulsback_exec_ctx **held,
 			   struct drm_sched_entity **entity, struct poulsback_scene **scene)
 {
 	struct poulsback_exec_file *exec = poulsback_file_exec(file);
+	struct poulsback_scene *built = NULL;
 	struct poulsback_exec_ctx *ctx;
-	int ret = 0;
 	if (!exec)
 		return POULSBACK_ERRSITE(-ENODEV);
 	mutex_lock(&exec->lock);
 	ctx = idr_find(&exec->contexts, handle);
-	if (!ctx)
-		ret = POULSBACK_REFUSE(-ENOENT);
-	else if (scene && !ctx->scene)
-		ctx->scene = poulsback_scene_create(poulsback_file_vm(file), handle);
-	if (ctx && scene && !ctx->scene)
-		ret = -ENOMEM;
-	if (!ret) {
-		if (scene) {
-			kref_get(&ctx->scene->ref);
-			*scene = ctx->scene;
-		}
+	if (ctx)
 		kref_get(&ctx->ref);
-		*held = ctx;
-		*entity = scene ? &ctx->entity : &ctx->entity2d;
+	if (ctx && scene && !ctx->scene) {
+		mutex_unlock(&exec->lock);
+		built = poulsback_scene_create(poulsback_file_vm(file));
+		if (IS_ERR(built)) {
+			poulsback_exec_ctx_put(ctx);
+			return PTR_ERR(built);
+		}
+		mutex_lock(&exec->lock);
+		if (!ctx->scene) {
+			ctx->scene = built;
+			built = NULL;
+		}
+	}
+	if (ctx && scene) {
+		kref_get(&ctx->scene->ref);
+		*scene = ctx->scene;
 	}
 	mutex_unlock(&exec->lock);
-	return ret;
+	poulsback_scene_put(built);
+	if (!ctx)
+		return POULSBACK_REFUSE(-ENOENT);
+	*held = ctx;
+	*entity = scene ? &ctx->entity : &ctx->entity2d;
+	return 0;
 }
 
 void poulsback_exec_ctx_lock(struct poulsback_exec_ctx *ctx)
@@ -89,20 +112,196 @@ struct poulsback_exec_file *poulsback_exec_file_create(void)
 	return exec;
 }
 
+/* RCU, not kfree: a dependency fence's callback (drm_sched_entity_wakeup) may still read an entity
+ * under the fence lock. The module reference goes last, in a callback psb_exit's rcu_barrier()
+ * waits for, never in a function that returns into module text after it. */
+static void context_free_rcu(struct rcu_head *rcu)
+{
+	kfree(container_of(rcu, struct poulsback_exec_ctx, rcu));
+	module_put(THIS_MODULE);
+}
+
+/* At the last user's put or the last job's release. A job's release runs in free_job: in a later
+ * pass of drm_sched_main than its run_job, or in the engine's drain with both threads parked. So no
+ * scheduler uses either entity any more; both queues are empty (each queued job holds a count), so
+ * neither destroy waits. */
+static void context_free(struct kref *ref)
+{
+	struct poulsback_exec_ctx *ctx = container_of(ref, struct poulsback_exec_ctx, entities);
+	drm_sched_entity_destroy(&ctx->entity);
+	drm_sched_entity_destroy(&ctx->entity2d);
+	dma_fence_put(ctx->snapshot_error);
+	mutex_destroy(&ctx->push);
+	if (sgx535_debug_on(SGX535_DEBUG_MMU))
+		pr_debug("poulsback: %s ctx=%px\n", __func__, ctx);
+	call_rcu(&ctx->rcu, context_free_rcu);
+}
+
 static void context_release(struct kref *ref)
 {
 	struct poulsback_exec_ctx *ctx = container_of(ref, struct poulsback_exec_ctx, ref);
-	drm_sched_entity_destroy(&ctx->entity);
-	drm_sched_entity_destroy(&ctx->entity2d);
-	poulsback_scene_put(ctx->scene);
-	mutex_destroy(&ctx->push);
-	kfree(ctx);
+	poulsback_scene_put_context(ctx->scene);
+	kref_put(&ctx->entities, context_free);
 }
 
 void poulsback_exec_ctx_put(struct poulsback_exec_ctx *ctx)
 {
 	if (ctx)
 		kref_put(&ctx->ref, context_release);
+}
+
+void poulsback_exec_ctx_job_get(struct poulsback_job *job, struct poulsback_exec_ctx *ctx)
+{
+	kref_get(&ctx->entities);
+	job->ctx = ctx;
+}
+
+/* May run on either scheduler; keeps the first error. poulsback_exec_ctx_job_put synchronizes with
+ * it before freeing the list entry. */
+static void snapshot_done(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	struct poulsback_job *job = container_of(cb, struct poulsback_job, snapshot_cb);
+	struct poulsback_exec_ctx *ctx = job->ctx;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->snapshot_lock, flags);
+	if (fence->error && !ctx->snapshot_error)
+		ctx->snapshot_error = dma_fence_get(fence);
+	list_del_init(&job->snapshot_link);
+	ctx->snapshot_count--;
+	spin_unlock_irqrestore(&ctx->snapshot_lock, flags);
+}
+
+/* Called with ctx->push held before the scheduler can signal the job. */
+void poulsback_exec_ctx_track(struct poulsback_job *job, struct dma_fence *fence)
+{
+	struct poulsback_exec_ctx *ctx = job->ctx;
+	unsigned long flags;
+
+	job->snapshot_fence = dma_fence_get(fence);
+	spin_lock_irqsave(&ctx->snapshot_lock, flags);
+	list_add_tail(&job->snapshot_link, &ctx->snapshot_jobs);
+	ctx->snapshot_count++;
+	spin_unlock_irqrestore(&ctx->snapshot_lock, flags);
+	if (dma_fence_add_callback(fence, &job->snapshot_cb, snapshot_done))
+		snapshot_done(fence, &job->snapshot_cb);
+}
+
+void poulsback_exec_ctx_job_put(struct poulsback_job *job)
+{
+	if (job->ctx) {
+		unsigned long flags;
+
+		/* free_job can see the signal bit while the callback still runs; the fence lock serializes its
+		 * release with that callback. */
+		if (job->snapshot_fence) {
+			spin_lock_irqsave(job->snapshot_fence->lock, flags);
+			spin_unlock_irqrestore(job->snapshot_fence->lock, flags);
+		}
+		dma_fence_put(job->snapshot_fence);
+		kref_put(&job->ctx->entities, context_free);
+	}
+}
+
+/* ctx->push excludes new publications. Completions may remove entries while the allocation sleeps:
+ * the second lock captures the remaining fences and any error latched meanwhile. */
+static struct dma_fence *context_snapshot(struct poulsback_exec_ctx *ctx)
+{
+	struct dma_fence_array *array;
+	struct dma_fence **fences, *result;
+	struct poulsback_job *job;
+	unsigned long flags;
+	size_t count;
+	int n = 0;
+
+	mutex_lock(&ctx->push);
+	spin_lock_irqsave(&ctx->snapshot_lock, flags);
+	count = ctx->snapshot_count;
+	spin_unlock_irqrestore(&ctx->snapshot_lock, flags);
+	if (count >= INT_MAX) {
+		result = ERR_PTR(-ENOMEM);
+		goto unlock;
+	}
+	fences = kcalloc(count + 1, sizeof(*fences), GFP_KERNEL);
+	if (!fences) {
+		result = ERR_PTR(-ENOMEM);
+		goto unlock;
+	}
+	spin_lock_irqsave(&ctx->snapshot_lock, flags);
+	if (ctx->snapshot_error)
+		fences[n++] = dma_fence_get(ctx->snapshot_error);
+	list_for_each_entry(job, &ctx->snapshot_jobs, snapshot_link) fences[n++] =
+		dma_fence_get(job->snapshot_fence);
+	spin_unlock_irqrestore(&ctx->snapshot_lock, flags);
+	if (!n) {
+		kfree(fences);
+		result = dma_fence_get_stub();
+	} else if (n == 1) {
+		result = fences[0];
+		kfree(fences);
+	} else {
+		array = dma_fence_array_create(n, fences, dma_fence_context_alloc(1), 1, false);
+		if (!array) {
+			while (n)
+				dma_fence_put(fences[--n]);
+			kfree(fences);
+			result = ERR_PTR(-ENOMEM);
+			goto unlock;
+		}
+		result = &array->base;
+		/* 6.1's array fast path for signalled fences does not collect child errors: enable the callbacks
+		 * before exposing the array. */
+		dma_fence_enable_sw_signaling(result);
+	}
+unlock:
+	mutex_unlock(&ctx->push);
+	return result;
+}
+
+int poulsback_context_fence_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct poulsback_context_fence *args = data;
+	struct poulsback_exec_ctx *ctx;
+	struct drm_sched_entity *entity;
+	struct drm_syncobj *out;
+	struct dma_fence *fence;
+	int ret;
+
+	if (args->abi != POULSBACK_EXEC_ABI || args->flags ||
+	    !poulsback_reserved_clear(args->reserved, ARRAY_SIZE(args->reserved)))
+		return POULSBACK_REFUSE(-EINVAL);
+	out = drm_syncobj_find(file, args->out_syncobj);
+	if (!out)
+		return POULSBACK_REFUSE(-ENOENT);
+	ret = poulsback_exec_context(file, args->context, &ctx, &entity, NULL);
+	if (ret)
+		goto out;
+	fence = context_snapshot(ctx);
+	if (IS_ERR(fence))
+		ret = PTR_ERR(fence);
+	else {
+		drm_syncobj_replace_fence(out, fence);
+		dma_fence_put(fence);
+	}
+	poulsback_exec_ctx_put(ctx);
+out:
+	drm_syncobj_put(out);
+	return ret;
+}
+
+void poulsback_exec_file_queued(struct poulsback_exec_file *exec, u32 *queued3d, u32 *queued2d)
+{
+	struct poulsback_exec_ctx *ctx;
+	int id;
+	*queued3d = 0;
+	*queued2d = 0;
+	mutex_lock(&exec->lock);
+	idr_for_each_entry(&exec->contexts, ctx, id)
+	{
+		*queued3d += spsc_queue_count(&ctx->entity.job_queue);
+		*queued2d += spsc_queue_count(&ctx->entity2d.job_queue);
+	}
+	mutex_unlock(&exec->lock);
 }
 
 void poulsback_exec_file_destroy(struct poulsback_exec_file *exec)
@@ -124,13 +323,11 @@ int poulsback_context_create_ioctl(struct drm_device *dev, void *data, struct dr
 	struct drm_gpu_scheduler *sched;
 	struct poulsback_engine *engine;
 	struct poulsback_exec_ctx *ctx;
-	u32 i;
 	int ret, idx;
 	if (args->abi != POULSBACK_EXEC_ABI || args->flags || args->handle)
 		return POULSBACK_REFUSE(-EINVAL);
-	for (i = 0; i < ARRAY_SIZE(args->reserved); i++)
-		if (args->reserved[i])
-			return POULSBACK_REFUSE(-EINVAL);
+	if (!poulsback_reserved_clear(args->reserved, ARRAY_SIZE(args->reserved)))
+		return POULSBACK_REFUSE(-EINVAL);
 	if (!exec || !poulsback_file_vm(file))
 		return POULSBACK_ERRSITE(-ENODEV);
 	if (!drm_dev_enter(dev, &idx))
@@ -141,13 +338,17 @@ int poulsback_context_create_ioctl(struct drm_device *dev, void *data, struct dr
 		goto exit;
 	}
 	poulsback_engine_link_vm(engine, poulsback_file_vm(file));
+	poulsback_file_note_client(file);
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx) {
 		ret = -ENOMEM;
 		goto exit;
 	}
 	kref_init(&ctx->ref);
+	kref_init(&ctx->entities);
 	mutex_init(&ctx->push);
+	spin_lock_init(&ctx->snapshot_lock);
+	INIT_LIST_HEAD(&ctx->snapshot_jobs);
 	sched = poulsback_engine_scheduler(engine, false);
 	ret = drm_sched_entity_init(&ctx->entity, DRM_SCHED_PRIORITY_NORMAL, &sched, 1, NULL);
 	if (ret) {
@@ -163,12 +364,17 @@ int poulsback_context_create_ioctl(struct drm_device *dev, void *data, struct dr
 		kfree(ctx);
 		goto exit;
 	}
+	/* Until context_free_rcu; the open file pins the module meanwhile. */
+	__module_get(THIS_MODULE);
 	mutex_lock(&exec->lock);
 	ret = exec->count < FILE_CONTEXTS ? idr_alloc(&exec->contexts, ctx, 1, 0, GFP_KERNEL)
-					  : POULSBACK_ERRSITE(-ENOSPC);
+					  : POULSBACK_REFUSE(-ENOSPC);
 	if (ret > 0) {
 		exec->count++;
 		args->handle = ret;
+		if (sgx535_debug_on(SGX535_DEBUG_MMU))
+			pr_debug("poulsback: %s ctx=%px file=%px handle=%u\n", __func__, ctx, file,
+				 args->handle);
 		ret = 0;
 	}
 	mutex_unlock(&exec->lock);

@@ -56,39 +56,26 @@ int main(void)
     struct sgx535_depth_clear_packet *p = malloc(sizeof(*p)), *saved = malloc(sizeof(*saved));
     struct sgx535_depth_clear_workspace *w = malloc(sizeof(*w));
     struct sgx535_task_packet *ordinary = malloc(sizeof(*ordinary)), *pw = malloc(sizeof(*pw));
-    struct sgx535_task_request draw = {3,
-                                       1,
-                                       SGX535_ENGINE121_CORE_ID,
-                                       SGX535_ENGINE121_REVISION,
-                                       {{0xbf000000, 0xbf000000, 0, 0x3f800000},
-                                        {0x3f000000, 0xbf000000, 0, 0x3f800000},
-                                        {0, 0x3f000000, 0, 0x3f800000}},
-                                       0xff123456,
-                                       {0}};
+    struct sgx535_task_request draw = {
+        3, 1, SGX535_ENGINE121_CORE_ID, SGX535_ENGINE121_REVISION, 0xff123456, {0}};
     const uint32_t mte[11] = {0x54c5, 0x01e00100, 0x0e000000, 0,       0x30000, 0x0c000000,
                               0,      0,          0x04001000, 0x10000, 0};
     const uint32_t ta[7] = {0x40000000, 0x0c02a203, 0x81400006, 0, 0, 0, 0x02000103};
     const uint32_t indices[6] = {0, 1, 2, 3, 2, 1};
     uint32_t i, j, dim;
-    size_t b;
     CHECK(p && saved && w && ordinary && pw);
-    CHECK(sgx535_depth_clear_build(&r, p, w) == SGX535_DEPTH_BLOCKED);
-    CHECK(sgx535_depth_clear_validate(&r, p, w) == SGX535_DEPTH_BLOCKED);
+    CHECK(sgx535_depth_clear_build(&r, p, w) == SGX535_DEPTH_OK);
     CHECK(p->version == 1);
-    CHECK(p->section_count == 11);
-    CHECK(p->relocation_count == 16);
-    /*64+12+16+8+16+64+56+4+60+44+28 bytes, excluding owner-placement gaps. */
-    CHECK(p->byte_count == 372);
-    CHECK(p->missing_packet_contracts == SGX535_PACKET_MISSING_ALL);
-    CHECK(p->depth.missing_contracts == SGX535_DEPTH_MISSING_ALL &&
-          p->depth.allocation_bytes == 16384);
+    CHECK(p->section_count == 10);
+    CHECK(p->relocation_count == 13);
+    /*64+12+16+8+64+56+4+60+44+28 bytes, excluding owner-placement gaps. */
+    CHECK(p->byte_count == 356);
+    CHECK(p->depth.allocation_bytes == 16384);
     CHECK(p->depth.zls_control == 0x004503d0 && p->depth.isp_set_bits == 0x00400000);
     for (i = 0; i < 11; i++)
         CHECK(sw(p, SGX535_PACKET_MTE_STATE, i) == mte[i]);
     for (i = 0; i < 7; i++)
         CHECK(sw(p, SGX535_PACKET_TA_STREAM, i) == ta[i]);
-    CHECK(sw(p, SGX535_PACKET_STATE_USE, 1) == 0x28a1a001 &&
-          sw(p, SGX535_PACKET_STATE_USE, 2) == 0xa0200580);
     CHECK(sw(p, SGX535_PACKET_STATE_PDS, 1) == 0x8140000au);
     for (i = 0; i < 6; i++) {
         const struct sgx535_task_packet_section *s = section(p, SGX535_PACKET_INDICES);
@@ -98,7 +85,7 @@ int main(void)
     for (dim = 1; dim <= 2048; dim += 17) {
         r.width = dim;
         r.height = 2049u - dim;
-        CHECK(sgx535_depth_clear_build(&r, p, w) == SGX535_DEPTH_BLOCKED);
+        CHECK(sgx535_depth_clear_build(&r, p, w) == SGX535_DEPTH_OK);
         for (i = 0; i < 4; i++) {
             CHECK(sw(p, SGX535_PACKET_VERTICES, i * 4u) == (i & 1u ? f32(r.width) : 0u));
             CHECK(sw(p, SGX535_PACKET_VERTICES, i * 4u + 1u) == (i & 2u ? f32(r.height) : 0u));
@@ -107,8 +94,8 @@ int main(void)
         }
     }
     r.width = r.height = 64;
-    CHECK(sgx535_depth_clear_build(&r, p, w) == SGX535_DEPTH_BLOCKED);
-    CHECK(sgx535_task_packet_build(&draw, ordinary, pw) == SGX535_TASK_BLOCKED);
+    CHECK(sgx535_depth_clear_build(&r, p, w) == SGX535_DEPTH_OK);
+    CHECK(sgx535_task_packet_build(&draw, ordinary, pw) == SGX535_TASK_OK);
     for (i = 0; i < p->section_count; i++) {
         const struct sgx535_task_packet_section *s = p->sections + i;
         CHECK(s->byte_offset + s->byte_count <= p->byte_count);
@@ -137,16 +124,6 @@ int main(void)
               p->requirements[l->role].minimum_bytes);
     }
     *saved = *p;
-    for (b = 0; b < sizeof(*p); b++) {
-        ((uint8_t *)p)[b] ^= 1;
-        CHECK(sgx535_depth_clear_validate(&r, p, w) == SGX535_DEPTH_INVALID);
-        ((uint8_t *)p)[b] ^= 1;
-    }
-    CHECK(memcmp(p, saved, sizeof(*p)) == 0);
-    r.width = 128;
-    CHECK(memcmp(p, saved, sizeof(*p)) == 0);
-    CHECK(sgx535_depth_clear_validate(&r, p, w) == SGX535_DEPTH_INVALID);
-    r.width = 64;
     r.preserve_after = 0;
     refuse(&r, p, w);
     r.preserve_after = 1;
@@ -177,7 +154,7 @@ int main(void)
           SGX535_DEPTH_INVALID);
     CHECK(memcmp(p, saved, sizeof(*p)) == 0);
     printf(
-        "PASS depth clear prefix: %lu checks; geometry/11-word MTE/programs/16relocs, no GPU admission\n",
+        "PASS depth clear prefix: %lu checks; geometry/11-word MTE/programs/13relocs, no GPU admission\n",
         checks);
     free(pw);
     free(ordinary);

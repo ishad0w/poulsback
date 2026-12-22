@@ -1,0 +1,119 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+"""What the host fixtures of patched Linux bodies share (check-display-gtt.py,
+check-display-modeset.py, check-gem-policy.py): file pins, their JSON records, a bounded
+child command, the locked and patched gma500 stage and one C item extractor."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCK = ROOT / "kernel/linux/6.1.193/sources.lock.json"
+PATCH = ROOT / "kernel/linux/6.1.193/gma500.patch"
+GMA500 = "drivers/gpu/drm/gma500"
+# Comments, string and character literals: their braces are not the code's.
+UNCODE = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
+
+
+def pin(path):
+    raw = path.read_bytes()
+    return {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def identity(path):
+    return {"path": str(path), **pin(path)}
+
+
+def write_json(path, value):
+    with path.open("x") as stream:
+        json.dump(value, stream, indent=2)
+        stream.write("\n")
+
+
+def command(argv, directory, name, stdout_path=None):
+    """Run ARGV in DIRECTORY within 120 s, its output in NAME.stdout (or STDOUT_PATH) and
+    NAME.stderr and its record in NAME.json; any failure or timeout raises."""
+    start = time.monotonic_ns()
+    timeout = False
+    with (
+        (stdout_path or directory / (name + ".stdout")).open("xb") as stdout,
+        (directory / (name + ".stderr")).open("xb") as stderr,
+    ):
+        child = subprocess.Popen(
+            argv, cwd=directory, stdout=stdout, stderr=stderr, start_new_session=True
+        )
+        try:
+            code = child.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            timeout = True
+            os.killpg(child.pid, signal.SIGTERM)
+            try:
+                code = child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                code = child.wait(timeout=5)
+    row = {
+        "argv": argv,
+        "pid": child.pid,
+        "returncode": code,
+        "timeout": timeout,
+        "begin_ns": start,
+        "end_ns": time.monotonic_ns(),
+    }
+    write_json(directory / (name + ".json"), row)
+    if code or timeout:
+        raise RuntimeError("Failed source check: " + name)
+    return row
+
+
+def stage_sources(source, output):
+    """The locked Linux files of SOURCE ({relative: identity}), each checked against the lock,
+    the gma500 ones copied to OUTPUT/linux and the integration patch applied there."""
+    selected = {}
+    for relative, expected in json.loads(LOCK.read_bytes())["linux_source_files"].items():
+        path = source / relative
+        if path.resolve(strict=True) != path:
+            raise ValueError("Symlinked Linux input: " + relative)
+        actual = identity(path)
+        if {key: actual[key] for key in ("bytes", "sha256")} != expected:
+            raise ValueError("Linux input differs from lock: " + relative)
+        selected[relative] = actual
+    stage = output / "linux"
+    stage.mkdir()
+    for relative in selected:
+        path = Path(relative)
+        if str(path.parent) == GMA500:
+            shutil.copyfile(source / relative, stage / path.name)
+    patch = ["/usr/bin/patch", "--batch", "--fuzz=0", "--no-backup-if-mismatch", "-p1"]
+    return selected, stage, command([*patch, "-i", str(PATCH)], stage, "patch")
+
+
+def item(text, pattern, name):
+    """The one item of TEXT whose first line matches PATTERN outside comments and strings,
+    through its balanced closing brace and an initializer's semicolon; a DEFINE_ macro line
+    (DEFINE_SHOW_ATTRIBUTE) defines its item without a body of its own."""
+    code = UNCODE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text)
+    starts = [m.start() for m in re.finditer(r"(?m)^" + pattern, code)]
+    if len(starts) != 1:
+        raise ValueError(f"Missing or ambiguous source item in {name}: {pattern}")
+    line = text[starts[0] : text.index("\n", starts[0])]
+    if re.fullmatch(r"DEFINE_\w+\(.*\);", line):
+        return line + "\n"
+    start = code.index("{", starts[0])
+    depth, end = 1, start + 1
+    while depth:
+        if end == len(code):
+            raise ValueError(f"Unclosed source item in {name}: {pattern}")
+        depth += (code[end] == "{") - (code[end] == "}")
+        end += 1
+    if code[end : end + 1] == ";":
+        end += 1
+    return text[starts[0] : end] + "\n"

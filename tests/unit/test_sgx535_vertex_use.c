@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "sgx535_vertex_use.h"
-#include "sgx535_usse.h"
+#include "sgx535_use_encode.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -43,12 +43,14 @@ int main(void)
         CHECK(guarded.projection.instruction_count == (n + 15u) / 16u + 1u);
         terminal = guarded.projection.instruction_count - 1u;
         for (i = 0; i < terminal; i++) {
-            struct sgx535_mov mov = {.source = {SGX535_MOV_PRIMARY, covered},
-                                     .destination = {SGX535_MOV_OUTPUT, covered},
-                                     .end = 0};
+            const struct sgx535_use_instruction mov = {
+                .opcode = SGX535_USE_MOV,
+                .skipinv = 1,
+                .dst = {SGX535_USE_O, (uint8_t)covered},
+                .src = {[1] = {SGX535_USE_PA, (uint8_t)covered}}};
             uint32_t direct[2];
             uint32_t raw_count;
-            CHECK(sgx535_mov_encode(&mov, direct) == SGX535_MOV_OK);
+            CHECK(sgx535_use_encode(&mov, direct) == SGX535_USE_OK);
             CHECK(guarded.projection.words[2u * i] == direct[0]);
             CHECK((guarded.projection.words[2u * i + 1u] & ~UINT32_C(0x0000f000)) == direct[1]);
             raw_count = ((guarded.projection.words[2u * i + 1u] >> 12) & 15u) + 1u;

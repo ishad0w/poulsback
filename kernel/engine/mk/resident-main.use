@@ -1,0 +1,926 @@
+; SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+; SPDX-License-Identifier: MIT
+;
+; Resident microkernel event task (docs/hardware/microkernel.md). event.pds starts it
+; for every event EVENT_PDS_ENABLE (0xa58) routes to the microkernel and for every
+; host kick (EVENT_KICK 0xac8). One task handles, in this order: TA finished, the 3D
+; completion pair (which may start the next chained job), 2D complete, then the
+; command ring if the host kicked. It ends by raising one SW_EVENT host interrupt if
+; any of that work asked for one. The job chain's code is at the end of the file: it
+; runs from the second USE code page (0xe0001000), so the hot path stays in the first.
+;
+; Inputs (event.pds): pa0 = IR0 (bit 14 0x4000 2D complete);
+;   pa1 = IR1 (bit 4 0x10 pixel end, bit 8 0x100 host kick, bit 9 0x200 TA finished,
+;   bit 22 0x400000 3D memory free).
+; Secondary attributes (loaded once at init from the control page, kept across tasks):
+;   sa1 = ring control VA 0xe0400100, sa2 = ring slots VA 0xe0400200,
+;   sa3 = scratch page VA 0xe0401000, sa6 = 2D payload base 0xe0404000,
+;   sa7 = 3D/action payload base 0xe0408000. A command's payload slot is flags & 0x3000
+;   (4 KiB pages 0..3) added to sa6 or sa7.
+;
+; Registers kept for the whole task:
+;   r10 ring control (word 0 write_idx, word 1 read_idx, word 16 ta_notify_seq,
+;   word 48 chain_gen),
+;   r11 ring slots, r12 scratch page, r14 = 1, r13 bit 0 = raise SW_EVENT at the end,
+;   r21 = IR0 and r23 = IR1 (r21 is reused once a 2D job starts), r9 = ring read index,
+;   r15 = ring write index, r22 = continuation code (below).
+; Per command and per packet loop: r0..r3 the fetched slot {opcode, flags, arg0, arg1}
+;   or quad {w0, w1, w2, w3}; r5 payload pointer; r7 items done (quads) or words left
+;   (2D); r17 quad count (packet loop) or SOCIF wait count (2D); r16 the value cmd_ok
+;   publishes as last_seq (or the 2D count advance); r18 wait-loop iteration count;
+;   r4, r6, r8 scratch; the job chain also uses r19 (cancel generation, drop count)
+;   and r20 (FIFO entry address) as scratch.
+;
+; Continuation code r22: where work goes when its packet list or 2D words end, and
+; whether an abort advances the ring.
+;   0  ring command (TWOD_STREAM started at once, EXEC_ACTIONS): retire it (cmd_ok).
+;   1  event-started work: a 2D job chained from the 2D FIFO (then enter_ring), or
+;      Phase 2 started by TA finished (count it, check the doorbell, then the 3D events).
+;   2  Phase 1 of EXEC_TA3D or ARM_NEXT_3D (a ring command): retire it (cmd_ok).
+;   3  Phase 2 started by the 3D completion of the previous job: count it, then the 2D
+;      events.
+;   4  a 2D busy wait that timed out outside the ring: abort without advancing it.
+;   5  Phase 1 of a chained job started by the 3D completion of the job before it: then
+;      the 2D events; an abort does not advance the ring.
+; "Phase 1" of a TA -> 3D job is its TA part (TA program, USE cache invalidate,
+; TA finished armed in 0xa58, TA kick); "Phase 2" is its raster part (TPC flush,
+; DPM context, ISP reset, raster program, 0xa58 and HOST_ENABLE restored, 3D kick),
+; kept at ta_pending_va/ta_pending_count until TA finished.
+;
+; Scratch page words ([r12, #n], struct poulsback_mk_scratch_page):
+;   #0 completed_cmds   #1 kicks_served     #2 last_seq          #3 core_id
+;   #4 core_rev         #5 ping_out0        #6 ping_out1         #7 unknown_cmds
+;   #8 twod_jobs        #9 ta3d_jobs        #10 act_abort        #11 hwr_ta_sig
+;   #12 hwr_3d_sig      #13 hwr_2d_sig      #14 hwr_samples      #15 last_ir0
+;   #16 last_ir1        #17 ta_irqs         #18 ta_pending_count #19 ta_pending_va
+;   #20 r3d_events      #21 r3d_done_seq    #22 r3d_irqs         #23 pipe_wait_r3d_seq
+;   #24 pipe_ta_ready   #25 twod_done_seq   #26 twod_irqs        #27 twod_active
+;   #28 twod_target     #29 twod_busy_waits #30 twod_q_head      #31 twod_q_tail
+;   #32..#47 twod_q: 4 entries of {payload VA, word count, count advance, 0} (+0x80)
+;   #48 chain_q_head    #49 chain_q_tail
+;   #50..#65 chain_q: 4 entries of {Phase 1 VA, counts, r3d_done_seq to start at, flags}
+;   #66..#69 chain_result (by id & 3)          #70 chain_started    #71 chain_decl_busy
+;   #72 chain_decl_state #73 chain_decl_cancel #74 chain_dropped    #75 chain_late
+;   #76 chain_irq_skipped #77 chain_run_flags
+; Register operands are dword indices: str #77[0x0134] writes byte offset 0x134.
+;
+; Wait budgets: every register-poll loop (one ldr + wdf + 7 ALU/branch instructions)
+; gives up after 0x40000 iterations. Measured 576.5 ns per iteration on Dell and LOOX
+; (SGX535 rev 121; 16384-iteration calibration against a NOP): ~151 ms, above the
+; host's 100 ms register wait and below its 200 ms synchronous MK wait and 2 s job
+; timeout, so the MK never outlives a host that already gave up. The budget is per
+; loop, not per command. A timeout ends at act_abort_timeout.
+mov.wm1 r10, sa1
+mov.wm1 r11, sa2
+mov.wm1 r12, sa3
+limm r13, #0
+limm r14, #1
+
+mov.wm1 r21, pa0
+mov.wm1 r23, pa1
+stad.bpcache [r12, #15], r21
+stad.bpcache [r12, #16], r23
+limm r4, #0x200
+and.tnz p0, r23, r4
+!p0 br check_3d_events
+
+; Hardware TA_FINISHED event routed via EVENT_PDS_ENABLE (0xa58 bit 13 -> IR1 bit 9).
+; Guard against OOM-cancel race and handle pipelined TA(N+1) waiting for 3D(N).
+ldad.bpcache r17, [r12, #18], drc0
+ldad.bpcache r5, [r12, #19], drc0
+ldad.bpcache r8, [r12, #17], drc0
+ldr r4, #662[0x0a58], drc0
+wdf drc0
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #17], r8
+or.tzero p0, r17, r17
+p0 br check_3d_events
+limm r6, #0x2000
+and.tnz p0, r4, r6
+!p0 br ta_cancel_drop
+ldad.bpcache r6, [r12, #23], drc0
+ldad.bpcache r4, [r12, #21], drc0
+wdf drc0
+or.tzero p0, r6, r6
+p0 br ta_launch_3d
+xor.tzero p0, r4, r6
+p0 br ta_launch_3d
+; 3D(N) still running: ack TA_FINISHED and defer Phase 2 until r3d_both_done(N).
+limm r0, #0x2000
+str #77[0x0134], r0
+stad.bpcache [r12, #24], r14
+idf drc0, st
+wdf drc0
+br check_3d_events
+; The host cancelled the job (0xa58 bit 13 cleared on out of memory): drop Phase 2.
+ta_cancel_drop:
+limm r6, #0
+stad.bpcache [r12, #18], r6
+stad.bpcache [r12, #23], r6
+stad.bpcache [r12, #24], r6
+br check_3d_events
+; Run Phase 2 now (r22 = 1); the packet loop returns to check_3d_events.
+ta_launch_3d:
+limm r6, #0
+stad.bpcache [r12, #18], r6
+stad.bpcache [r12, #23], r6
+stad.bpcache [r12, #24], r6
+limm r22, #1
+limm r7, #0
+br pkt_loop
+
+check_3d_events:
+; Coalesce PIXELBE_END (IR1 bit 4 = 0x10) and DPM_3D_MEM_FREE (IR1 bit 22 = 0x400000)
+; into a single SW_EVENT IRQ per completed 3D frame.
+limm r4, #0x400010
+and.tzero r6, p0, r23, r4
+p0 br check_2d_events
+and.tnz p0, r6, #0x10
+!p0 br chk_3d_memfree
+limm r0, #0x40000
+str #77[0x0134], r0
+chk_3d_memfree:
+limm r4, #0x400000
+and.tnz p0, r6, r4
+!p0 br merge_3d_events
+str #77[0x0134], r14
+merge_3d_events:
+ldad.bpcache r5, [r12, #20], drc0
+ldad.bpcache r7, [r12, #21], drc0
+ldad.bpcache r8, [r12, #22], drc0
+wdf drc0
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #22], r8
+or r5, r5, r6
+limm r4, #0x400010
+xor.tzero p0, r5, r4
+p0 br r3d_both_done
+stad.bpcache [r12, #20], r5
+br check_2d_events
+r3d_both_done:
+limm r4, #0
+stad.bpcache [r12, #20], r4
+imae.u r7, r14.lo, #1.lo, r7, u32
+; r7 = the new r3d_done_seq: with an entry in the job chain's FIFO (r4 head,
+; r6 tail) the chain decides first and publishes it; an empty FIFO stays in this
+; page. A completion that started no chained job raises SW_EVENT.
+ldad.bpcache r4, [r12, #48], drc0
+ldad.bpcache r6, [r12, #49], drc0
+wdf drc0
+xor.tzero p0, r4, r6
+!p0 br chain_at_r3d
+r3d_seq_store:
+or r13, r13, r14
+stad.bpcache [r12, #21], r7
+; If pipelined TA(N+1) already finished waiting for 3D(N), kick 3D(N+1) immediately.
+ldad.bpcache r6, [r12, #24], drc0
+ldad.bpcache r17, [r12, #18], drc0
+ldad.bpcache r5, [r12, #19], drc0
+ldr r4, #662[0x0a58], drc0
+wdf drc0
+or.tzero p0, r6, r6
+p0 br check_2d_events
+or.tzero p0, r17, r17
+p0 br check_2d_events
+limm r6, #0
+stad.bpcache [r12, #18], r6
+stad.bpcache [r12, #23], r6
+stad.bpcache [r12, #24], r6
+limm r6, #0x2000
+and.tnz p0, r4, r6
+!p0 br check_2d_events
+limm r22, #3
+limm r7, #0
+br pkt_loop
+
+check_2d_events:
+; Hardware EV_TWOD_COMPLETE (0xa58 bit 27 -> IR0 bit 14 = 0x4000).
+; Complete multi-op 2D job once BLIT_STATUS count reaches twod_target and !TWOD_BUSY,
+; coalesce SW_EVENT, and immediately chain the next queued 2D job from scratch->twod_q.
+limm r4, #0x4000
+and.tnz p0, r21, r4
+!p0 br enter_ring
+limm r0, #0x08000000
+str #77[0x0134], r0
+ldad.bpcache r5, [r12, #27], drc0
+ldad.bpcache r6, [r12, #28], drc0
+ldad.bpcache r8, [r12, #26], drc0
+ldr r0, #897[0x0e04], drc0
+wdf drc0
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #26], r8
+or.tzero p0, r5, r5
+p0 br enter_ring
+limm r4, #0x00ffffff
+and r1, r0, r4
+xor.tzero p0, r1, r6
+!p0 br enter_ring
+limm r4, #0x01000000
+and.tnz p0, r0, r4
+!p0 br twod_ev_complete
+ldad.bpcache r8, [r12, #29], drc0
+wdf drc0
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #29], r8
+limm r18, #0
+twod_busy_loop:
+ldr r0, #897[0x0e04], drc0
+wdf drc0
+and.tnz p0, r0, r4
+!p0 br twod_ev_complete
+; Budget 0x40000 iterations (~151 ms, see the header).
+limm r1, #0x40000
+xor.tzero p0, r18, r1
+p0 br twod_busy_timeout
+imae.u r18, r14.lo, #1.lo, r18, u32
+br twod_busy_loop
+; Count reached but TWOD_BUSY never cleared: abort outside the ring (r22 = 4).
+twod_busy_timeout:
+limm r22, #4
+br act_abort_timeout
+; 2D job done: count it, raise SW_EVENT, start the next queued job if any.
+twod_ev_complete:
+limm r0, #0x08000000
+str #77[0x0134], r0
+ldad.bpcache r7, [r12, #25], drc0
+ldad.bpcache r5, [r12, #30], drc0
+ldad.bpcache r6, [r12, #31], drc0
+wdf drc0
+imae.u r7, r14.lo, #1.lo, r7, u32
+stad.bpcache [r12, #25], r7
+or r13, r13, r14
+xor.tzero p0, r5, r6
+!p0 br twod_chain_next
+limm r4, #0
+stad.bpcache [r12, #27], r4
+br enter_ring
+; Pop the 2D FIFO entry {payload VA, words, count advance} and start it (r22 = 1).
+twod_chain_next:
+and r6, r5, #3
+limm r4, #128
+imae.u r4, r14.lo, r4.lo, r12, u32
+imae.u r4, r6.lo, #16.lo, r4, u32
+ldad.bpcache.postinc.fetch4 r0, [r4, #0], drc0
+wdf drc0
+imae.u r5, r14.lo, #1.lo, r5, u32
+stad.bpcache [r12, #30], r5
+mov.wm1 r5, r0
+mov.wm1 r7, r1
+mov.wm1 r16, r2
+limm r22, #1
+br twod_launch
+
+; Command ring: only on a host kick (IR1 bit 8). Drain every slot up to write_idx.
+enter_ring:
+limm r4, #0x100
+and.tnz p0, r23, r4
+!p0 br done
+ldad.bpcache r15, [r10, #0], drc0
+ldad.bpcache r9, [r10, #1], drc0
+wdf drc0
+
+; One slot per iteration. Flags bit 0 asks for SW_EVENT. NOP (1) retires; CORE_ID (2)
+; stores CORE_ID and CORE_REVISION.
+loop:
+xor.tzero p0, r9, r15
+p0 br done
+
+and r8, r9, #0x3f
+imae.u r8, r8.lo, #16.lo, r11, u32
+ldad.bpcache.postinc.fetch4 r0, [r8, #0], drc0
+wdf drc0
+
+and r4, r1, #1
+or r13, r13, r4
+
+xor.tzero p0, r0, #1
+p0 br cmd_ok
+
+xor.tzero p0, r0, #2
+!p0 br check_ping
+ldr r5, #4[0x010], drc0
+ldr r6, #5[0x014], drc0
+wdf drc0
+stad.bpcache [r12, #3], r5
+stad.bpcache [r12, #4], r6
+br cmd_ok
+
+; PING (3): echo arg0 ^ 0x5a5a0000 and arg1. The driver sends no NOP, CORE_ID, PING or
+; HWR_SAMPLE command; their handlers remain in the image.
+check_ping:
+xor.tzero p0, r0, #3
+!p0 br check_twod
+limm r5, #0x5a5a0000
+xor r5, r2, r5
+stad.bpcache [r12, #5], r5
+stad.bpcache [r12, #6], r3
+br cmd_ok
+
+; TWOD_STREAM (4): arg0 = the job's BLIT_STATUS count advance, arg1 = word count,
+; payload in a 2D slot. Start it now if no MK 2D job is active, else queue it in the
+; 2D FIFO.
+check_twod:
+xor.tzero p0, r0, #4
+!p0 br check_actions
+and r4, r1, #0x3000
+mov.wm1 r5, sa6
+or r5, r5, r4
+ldad.bpcache r6, [r12, #27], drc0
+ldad.bpcache r8, [r12, #31], drc0
+wdf drc0
+or.tzero p0, r6, r6
+p0 br twod_start_now
+; A 2D job is already running on hardware: push onto scratch->twod_q and keep draining ring.
+and r6, r8, #3
+limm r4, #128
+imae.u r4, r14.lo, r4.lo, r12, u32
+imae.u r4, r6.lo, #16.lo, r4, u32
+stad.bpcache [r4, #0], r5
+stad.bpcache [r4, #1], r3
+stad.bpcache [r4, #2], r2
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #31], r8
+idf drc0, st
+wdf drc0
+br cmd_ok
+twod_start_now:
+mov.wm1 r16, r2
+mov.wm1 r7, r3
+limm r22, #0
+; Start a 2D job: twod_target = BLIT_STATUS count + r16, twod_active = 1, then
+; feed its words to the slave port (0x4000) as SOCIF has room.
+twod_launch:
+ldr r6, #897[0x0e04], drc0
+wdf drc0
+imae.u r6, r14.lo, r16.lo, r6, u32
+limm r4, #0x00ffffff
+and r6, r6, r4
+stad.bpcache [r12, #28], r6
+stad.bpcache [r12, #27], r14
+idf drc0, st
+wdf drc0
+limm r4, #0xff
+limm r17, #0
+limm r18, #-4
+limm r19, #-1
+limm r20, #0xfc
+limm r21, #0x7fc
+twod_refill:
+or.tzero p0, r7, r7
+p0 br twod_done
+ldr r6, #902[0x0e18], drc0
+wdf drc0
+and.tzero r6, p0, r6, r4
+!p0 br twod_refill_ok
+; Budget 0x40000 iterations (~151 ms, see the header).
+limm r0, #0x40000
+xor.tzero p0, r17, r0
+p0 br twod_refill_timeout
+imae.u r17, r14.lo, #1.lo, r17, u32
+br twod_refill
+; SOCIF never had room: abort (r22 = 0 advances the ring, else r22 = 4).
+twod_refill_timeout:
+or.tnz p0, r22, r22
+p0 br twod_busy_timeout
+br act_abort_timeout
+twod_refill_ok:
+limm r17, #0
+twod_burst4:
+and.tzero p0, r6, r20
+p0 br twod_single
+and.tzero p0, r7, r21
+p0 br twod_single
+ldad.bpcache.postinc.fetch4 r0, [r5, #0], drc0
+wdf drc0
+str #4096, r0
+str #4096, r1
+str #4096, r2
+str #4096, r3
+imae.u r6, r14.lo, r6.lo, r18, u32
+imae.u r7, r14.lo, r7.lo, r18, u32
+br twod_burst4
+twod_single:
+or.tzero p0, r7, r7
+p0 br twod_done
+or.tzero p0, r6, r6
+p0 br twod_refill
+ldad.bpcache.postinc r0, [r5, #1], drc0
+wdf drc0
+str #4096, r0
+imae.u r6, r14.lo, r6.lo, r19, u32
+imae.u r7, r14.lo, r7.lo, r19, u32
+br twod_single
+; All words fed: twod_jobs++. A ring command retires; an event-started job continues
+; at enter_ring. Completion itself comes later with 2D complete.
+twod_done:
+ldad.bpcache r5, [r12, #8], drc0
+wdf drc0
+imae.u r5, r14.lo, #1.lo, r5, u32
+stad.bpcache [r12, #8], r5
+or.tnz p0, r22, r22
+p0 br enter_ring
+mov.wm1 r2, r16
+br cmd_ok
+
+; EXEC_ACTIONS (5): arg0 = sequence, arg1 = quad count, quads in a 3D/action slot.
+; Runs a host-built packet list synchronously (partial-render steps); the host waits
+; for read_idx with the 200 ms MK budget.
+check_actions:
+xor.tzero p0, r0, #5
+!p0 br check_hwr
+mov.wm1 r16, r2
+mov.wm1 r17, r3
+and r4, r1, #0x3000
+mov.wm1 r5, sa7
+or r5, r5, r4
+limm r22, #0
+limm r7, #0
+br pkt_loop
+
+; HWR_SAMPLE (6): record TA, 3D and 2D progress signatures.
+check_hwr:
+xor.tzero p0, r0, #6
+!p0 br check_ta3d
+ldr r0, #457[0x0724], drc0
+ldr r5, #706[0x0b08], drc0
+ldr r6, #709[0x0b14], drc0
+ldr r7, #897[0x0e04], drc0
+ldad.bpcache r8, [r12, #14], drc0
+wdf drc0
+stad.bpcache [r12, #11], r0
+xor r5, r5, r6
+stad.bpcache [r12, #12], r5
+stad.bpcache [r12, #13], r7
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #14], r8
+br cmd_ok
+
+; EXEC_TA3D (7): arg0 = Phase 1 quads, arg1 = Phase 2 quads, both in one action slot.
+check_ta3d:
+xor.tzero p0, r0, #7
+!p0 br check_pipe_ta3d
+; Event-driven standalone TA -> 3D: store Phase 2 slice, kick TA, retire immediately.
+and r4, r1, #0x3000
+mov.wm1 r5, sa7
+or r5, r5, r4
+imae.u r6, r2.lo, #16.lo, r5, u32
+limm r4, #0
+stad.bpcache [r12, #18], r3
+stad.bpcache [r12, #19], r6
+stad.bpcache [r12, #23], r4
+stad.bpcache [r12, #24], r4
+idf drc0, st
+wdf drc0
+mov.wm1 r16, r9
+mov.wm1 r17, r2
+limm r22, #2
+limm r7, #0
+br pkt_loop
+
+; ARM_NEXT_3D (8): the host already set up TA(N+1) beside 3D(N).
+check_pipe_ta3d:
+xor.tzero p0, r0, #8
+!p0 br check_chain
+; Pipelined TA(N+1) -> 3D(N+1): slot[0]=arm0xa58+TA_KICK, slot[1..arg0]=Phase 2, arg1=wait_r3d_seq.
+and r4, r1, #0x3000
+mov.wm1 r5, sa7
+or r5, r5, r4
+imae.u r6, r14.lo, #16.lo, r5, u32
+limm r4, #0
+stad.bpcache [r12, #18], r2
+stad.bpcache [r12, #19], r6
+stad.bpcache [r12, #23], r3
+stad.bpcache [r12, #24], r4
+idf drc0, st
+wdf drc0
+mov.wm1 r16, r9
+limm r17, #1
+limm r22, #2
+limm r7, #0
+
+; Compact 16-byte quad interpreter: fast path executes 2 register writes per fetch4 burst.
+pkt_loop:
+xor.tzero p0, r7, r17
+p0 br act_done
+ldad.bpcache.postinc.fetch4 r0, [r5, #0], drc0
+wdf drc0
+or.tneg p0, r0, r2
+p0 br pkt_slow
+str r0, r1
+str r2, r3
+imae.u r7, r14.lo, #1.lo, r7, u32
+br pkt_loop
+
+; Single write (w2 = 0x80000000 pad) or an extended operation.
+pkt_slow:
+or.tneg p0, r0, r0
+p0 br pkt_ext
+str r0, r1
+br pkt_next
+
+; Extended op: w0 = 0x80000000 | op << 16 | dword index. 1 READ, 2 WAIT_EQ
+; ((reg & w1) == w2), 5 SET_BITS (reg |= w1), 6 CLEAR_BITS (reg &= w1),
+; 7 USE_INV (USE cache invalidate). Other ops are skipped.
+pkt_ext:
+and r3, r0, #0x3fff
+and r0, r0, #0x70000
+limm r4, #0x10000
+xor.tzero p0, r0, r4
+!p0 br pkt_check_wait
+ldr r6, r3, drc0
+wdf drc0
+br pkt_next
+
+pkt_check_wait:
+limm r4, #0x20000
+xor.tzero p0, r0, r4
+!p0 br pkt_check_set
+limm r18, #0
+pkt_wait_loop:
+ldr r6, r3, drc0
+wdf drc0
+and r6, r6, r1
+xor.tzero p0, r6, r2
+p0 br pkt_next
+; Budget 0x40000 iterations (~151 ms, see the header).
+limm r4, #0x40000
+xor.tzero p0, r18, r4
+p0 br act_abort_timeout
+imae.u r18, r14.lo, #1.lo, r18, u32
+br pkt_wait_loop
+
+pkt_check_set:
+limm r4, #0x50000
+xor.tzero p0, r0, r4
+!p0 br pkt_check_clr
+ldr r6, r3, drc0
+wdf drc0
+or r6, r6, r1
+str r3, r6
+br pkt_next
+
+pkt_check_clr:
+limm r4, #0x60000
+xor.tzero p0, r0, r4
+!p0 br pkt_check_use_inv
+ldr r6, r3, drc0
+wdf drc0
+and r6, r6, r1
+str r3, r6
+br pkt_next
+
+pkt_check_use_inv:
+limm r4, #0x70000
+xor.tzero p0, r0, r4
+!p0 br pkt_next
+; USE cache invalidation store + readback + wait must stay within one 128-byte
+; USE instruction-cache line (verified by tools/check-mk.py).
+str #642[0x0a08], r14
+ldr r6, #642[0x0a08], drc0
+wdf drc0
+
+pkt_next:
+imae.u r7, r14.lo, #1.lo, r7, u32
+br pkt_loop
+
+; Abort: stop routing events to the MK (0xa58 = 0), publish act_abort = 0xdead0001
+; (the host reads any non-zero value as a timeout and stops the engine: HOLD) and
+; raise SW_EVENT.
+act_abort_timeout:
+limm r4, #0
+str #662[0x0a58], r4
+limm r6, #0xdead0001
+stad.bpcache [r12, #10], r6
+or r13, r13, r14
+; For in-ring aborts (r22 == 0 or r22 == 2), advance ring.read_idx once so
+; synchronous host waiters wake immediately, then exit via done without
+; executing any further ring commands or coalesced events.
+xor.tzero p0, r22, #0
+p0 br act_abort_ring
+xor.tzero p0, r22, #2
+!p0 br done
+act_abort_ring:
+stad.bpcache [r12, #2], r16
+; Fence scratch->act_abort and last_seq (page 6) before advancing ring.read_idx
+; (page 5) so synchronous host waiters always observe act_abort != 0 on wake.
+idf drc0, st
+wdf drc0
+imae.u r9, r14.lo, #1.lo, r9, u32
+stad.bpcache [r10, #1], r9
+br done
+
+; Packet list done.
+act_done:
+xor.tzero p0, r22, #5
+p0 br check_2d_events
+xor.tzero p0, r22, #2
+!p0 br act_done_count
+mov.wm1 r2, r16
+br cmd_ok
+act_done_count:
+ldad.bpcache r5, [r12, #9], drc0
+wdf drc0
+imae.u r5, r14.lo, #1.lo, r5, u32
+stad.bpcache [r12, #9], r5
+xor.tzero p0, r22, #3
+p0 br check_2d_events
+xor.tzero p0, r22, #1
+!p0 br act_done_ring
+; Fence ta3d_jobs store before reading ta_notify_seq (Dekker/Peterson pair with CPU clflush+mb).
+idf drc0, st
+wdf drc0
+ldad.bpcache r6, [r10, #16], drc0
+wdf drc0
+; If host registered a waiter doorbell matching ta3d_jobs, emit SW_EVENT to overlap waiter now.
+xor.tzero p0, r5, r6
+!p0 br check_3d_events
+or r13, r13, r14
+br check_3d_events
+act_done_ring:
+mov.wm1 r2, r16
+br cmd_ok
+
+; Unknown opcode: count it and advance without completing it.
+cmd_unknown:
+ldad.bpcache r5, [r12, #7], drc0
+wdf drc0
+imae.u r5, r14.lo, #1.lo, r5, u32
+stad.bpcache [r12, #7], r5
+br cmd_advance
+
+; Retire the command: completed_cmds++, last_seq = r2, read_idx++.
+cmd_ok:
+ldad.bpcache r5, [r12, #0], drc0
+wdf drc0
+imae.u r5, r14.lo, #1.lo, r5, u32
+stad.bpcache [r12, #0], r5
+
+cmd_advance:
+stad.bpcache [r12, #2], r2
+imae.u r9, r14.lo, #1.lo, r9, u32
+stad.bpcache [r10, #1], r9
+ldad.bpcache r15, [r10, #0], drc0
+wdf drc0
+br loop
+
+; End of task: kicks_served++, fence, then one SW_EVENT if r13 bit 0 is set.
+done:
+ldad.bpcache r5, [r12, #1], drc0
+wdf drc0
+imae.u r5, r14.lo, #1.lo, r5, u32
+stad.bpcache [r12, #1], r5
+idf drc0, st
+wdf drc0
+and.tnz p0, r13, r14
+!p0 br finish
+limm r0, #0x4000
+str #75, r0
+
+finish:
+nop.end
+
+; Job chain (CHAIN_TA3D, op 9; docs/hardware/microkernel.md "Job chain"). The FIFO's
+; entries are {Phase 1 VA, Phase 1 quads | Phase 2 quads << 16, the r3d_done_seq to
+; start at, flags}, flags = the host's id << 16 | its payload slot | its cancel
+; generation << 4. Each entry is decided once: chain_result[id & 3] = flags | 1 when
+; it started, flags | 2 when it was dropped. A decision is visible before the
+; r3d_done_seq it was taken at and before its TA kick. Phase 1 starts with the head
+; quads (BIF_BASE0, DPM context, HOST_ENABLE), then the job's own: TA program,
+; USE_INV, 0xa58 and the TA kick, so a chained TA invalidates the USE cache before any
+; 3D kick of this task. Mode r22: 5 at a 3D completion, 2 for a late command.
+
+; At a 3D completion (r7 = the new r3d_done_seq, not yet stored; r4 head, r6 tail,
+; the FIFO not empty): drop the entries the host cancelled, then start the head if
+; it waits for this completion.
+chain_at_r3d:
+ldad.bpcache r19, [r10, #48], drc0
+wdf drc0
+chain_r3d_head:
+xor.tzero p0, r4, r6
+p0 br r3d_seq_store
+and r8, r4, #3
+limm r20, #200
+imae.u r20, r14.lo, r20.lo, r12, u32
+imae.u r20, r8.lo, #16.lo, r20, u32
+ldad.bpcache.postinc.fetch4 r0, [r20, #0], drc0
+wdf drc0
+mov.wm1 r5, r0
+shr r8, r3, #4
+and r8, r8, #0xff
+xor.tzero p0, r8, r19
+p0 br chain_r3d_live
+imae.u r4, r14.lo, #1.lo, r4, u32
+stad.bpcache [r12, #48], r4
+shr r8, r3, #16
+and r8, r8, #3
+limm r0, #264
+imae.u r0, r14.lo, r0.lo, r12, u32
+imae.u r0, r8.lo, #4.lo, r0, u32
+or r8, r3, #2
+stad.bpcache [r0, #0], r8
+ldad.bpcache r8, [r12, #73], drc0
+wdf drc0
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #73], r8
+br chain_r3d_head
+chain_r3d_live:
+xor.tzero p0, r2, r7
+!p0 br r3d_seq_store
+limm r22, #5
+br chain_check
+
+; CHAIN_TA3D (9): arg0 = counts, arg1 = the r3d_done_seq to start at, flags above.
+; A cancelled command is dropped; one whose 3D completion already passed is decided
+; now (late, r22 = 2); any other waits at the FIFO's tail.
+check_chain:
+xor.tzero p0, r0, #9
+!p0 br cmd_unknown
+and r4, r1, #0x3000
+mov.wm1 r5, sa7
+or r5, r5, r4
+mov.wm1 r8, r1
+mov.wm1 r1, r2
+mov.wm1 r2, r3
+mov.wm1 r3, r8
+ldad.bpcache r19, [r10, #48], drc0
+ldad.bpcache r6, [r12, #21], drc0
+wdf drc0
+shr r8, r3, #4
+and r8, r8, #0xff
+xor.tzero p0, r8, r19
+!p0 br chain_cmd_cancel
+; It waits when its completion is 1 or 2 (the chain's depth) ahead of
+; r3d_done_seq; any other has passed (late; the host never sends one further).
+limm r22, #2
+imae.u r8, r14.lo, #1.lo, r6, u32
+xor.tzero p0, r8, r2
+p0 br chain_push
+imae.u r8, r14.lo, #1.lo, r8, u32
+xor.tzero p0, r8, r2
+!p0 br chain_check
+chain_push:
+ldad.bpcache r6, [r12, #49], drc0
+wdf drc0
+and r8, r6, #3
+limm r20, #200
+imae.u r20, r14.lo, r20.lo, r12, u32
+imae.u r20, r8.lo, #16.lo, r20, u32
+stad.bpcache [r20, #0], r5
+stad.bpcache [r20, #1], r1
+stad.bpcache [r20, #2], r2
+stad.bpcache [r20, #3], r3
+imae.u r6, r14.lo, #1.lo, r6, u32
+stad.bpcache [r12, #49], r6
+idf drc0, st
+wdf drc0
+br cmd_ok
+chain_cmd_cancel:
+shr r8, r3, #16
+and r8, r8, #3
+limm r0, #264
+imae.u r0, r14.lo, r0.lo, r12, u32
+imae.u r0, r8.lo, #4.lo, r0, u32
+or r8, r3, #2
+stad.bpcache [r0, #0], r8
+ldad.bpcache r8, [r12, #73], drc0
+wdf drc0
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #73], r8
+idf drc0, st
+wdf drc0
+or r13, r13, r14
+br cmd_ok
+
+; The candidate (r5 Phase 1 VA, r1 counts, r3 flags) starts only with the MK owning
+; exactly its steady events (0xa58 = 0x08040001), no MK 2D job, and the USSE idle as
+; the host's drain test reads it: USE0/1 task slots idle except this task's own USE0
+; slot (3 << 2 * g22) and both pixel queues empty.
+chain_check:
+ldr r8, #662[0x0a58], drc0
+ldad.bpcache r16, [r12, #27], drc0
+wdf drc0
+limm r17, #0x08040001
+xor.tzero p0, r8, r17
+!p0 br chain_decl_state
+or.tzero p0, r16, r16
+!p0 br chain_decl_state
+ldr r8, #681[0x0aa4], drc0
+ldr r16, #682[0x0aa8], drc0
+ldr r17, #706[0x0b08], drc0
+ldr r18, #709[0x0b14], drc0
+wdf drc0
+limm r0, #0xaaaaaaaa
+xor r8, r8, r0
+xor r16, r16, r0
+shl r0, g22, #1
+shl r0, #3, r0
+and r8, r8, ~r0
+or.tnz p0, r8, r16
+p0 br chain_decl_busy
+and r17, r17, r18
+and r17, r17, #0x10000
+or.tzero p0, r17, r17
+p0 br chain_decl_busy
+; Start: result flags | 1, chain_started++, Phase 2 kept for TA finished as after
+; EXEC_TA3D. At a completion the entry leaves the FIFO and r3d_done_seq follows.
+shr r8, r3, #16
+and r8, r8, #3
+limm r0, #264
+imae.u r0, r14.lo, r0.lo, r12, u32
+imae.u r0, r8.lo, #4.lo, r0, u32
+or r8, r3, #1
+stad.bpcache [r0, #0], r8
+stad.bpcache [r12, #77], r3
+ldad.bpcache r8, [r12, #70], drc0
+wdf drc0
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #70], r8
+and r17, r1, #0xffff
+shr r16, r1, #16
+imae.u r0, r17.lo, #16.lo, r5, u32
+stad.bpcache [r12, #18], r16
+stad.bpcache [r12, #19], r0
+limm r0, #0
+stad.bpcache [r12, #23], r0
+stad.bpcache [r12, #24], r0
+idf drc0, st
+wdf drc0
+xor.tzero p0, r22, #5
+!p0 br chain_start_late
+imae.u r4, r14.lo, #1.lo, r4, u32
+stad.bpcache [r12, #48], r4
+stad.bpcache [r12, #21], r7
+idf drc0, st
+wdf drc0
+; One SW_EVENT per completed job.
+or r13, r13, r14
+limm r7, #0
+br pkt_loop
+; A late start retires its command after Phase 1 (act_done) and tells the host.
+chain_start_late:
+ldad.bpcache r8, [r12, #75], drc0
+wdf drc0
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #75], r8
+or r13, r13, r14
+mov.wm1 r16, r9
+limm r7, #0
+br pkt_loop
+
+; Decline: count the reason, drop the candidate and every queued entry behind it
+; (flags | 2 each, chain_dropped), raise SW_EVENT; at a completion r3d_done_seq
+; follows, a late command retires.
+chain_decl_state:
+ldad.bpcache r8, [r12, #72], drc0
+wdf drc0
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #72], r8
+br chain_drop
+chain_decl_busy:
+ldad.bpcache r8, [r12, #71], drc0
+wdf drc0
+imae.u r8, r14.lo, #1.lo, r8, u32
+stad.bpcache [r12, #71], r8
+chain_drop:
+ldad.bpcache r4, [r12, #48], drc0
+ldad.bpcache r6, [r12, #49], drc0
+ldad.bpcache r19, [r12, #74], drc0
+wdf drc0
+xor.tzero p0, r22, #5
+p0 br chain_drop_loop
+shr r8, r3, #16
+and r8, r8, #3
+limm r0, #264
+imae.u r0, r14.lo, r0.lo, r12, u32
+imae.u r0, r8.lo, #4.lo, r0, u32
+or r8, r3, #2
+stad.bpcache [r0, #0], r8
+imae.u r19, r14.lo, #1.lo, r19, u32
+chain_drop_loop:
+xor.tzero p0, r4, r6
+p0 br chain_drop_end
+and r8, r4, #3
+limm r20, #200
+imae.u r20, r14.lo, r20.lo, r12, u32
+imae.u r20, r8.lo, #16.lo, r20, u32
+ldad.bpcache r3, [r20, #3], drc0
+wdf drc0
+shr r8, r3, #16
+and r8, r8, #3
+limm r0, #264
+imae.u r0, r14.lo, r0.lo, r12, u32
+imae.u r0, r8.lo, #4.lo, r0, u32
+or r8, r3, #2
+stad.bpcache [r0, #0], r8
+imae.u r19, r14.lo, #1.lo, r19, u32
+imae.u r4, r14.lo, #1.lo, r4, u32
+br chain_drop_loop
+chain_drop_end:
+stad.bpcache [r12, #48], r4
+stad.bpcache [r12, #74], r19
+idf drc0, st
+wdf drc0
+or r13, r13, r14
+xor.tzero p0, r22, #5
+p0 br r3d_seq_store
+br cmd_ok

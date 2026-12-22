@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
+# ruff: noqa: E402
 
 """Local builder/runner checks. No display, driver, VM or hardware access."""
 
@@ -8,7 +9,9 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -218,6 +221,72 @@ class BenchmarkTests(unittest.TestCase):
         with patch.dict(TOOL['bundle_notices'].__globals__, ROOT=benchmark):
             with self.assertRaisesRegex(ValueError, 'missing the benchmark tools section'):
                 TOOL['bundle_notices']()
+
+    def test_poulscube_builds_for_glx_and_native_wayland(self):
+        """Both window systems compile warning-free, reject a bad -geometry before any
+        display and report a missing Wayland display; no display is opened."""
+        packages = ['gl', 'x11', 'egl', 'wayland-client', 'wayland-egl', 'wayland-protocols']
+        tools = [shutil.which(name) for name in ('cc', 'pkg-config', 'wayland-scanner')]
+        if not all(tools) or subprocess.run(['pkg-config', '--exists', *packages]).returncode:
+            self.skipTest('needs cc, wayland-scanner and pkg-config for ' + ' '.join(packages))
+
+        def flags(*names):
+            return subprocess.check_output(['pkg-config', *names], text=True).split()
+
+        source = TOOL['ROOT'] / '3D/poulscube/poulscube.c'
+        xml = (
+            subprocess.check_output(
+                ['pkg-config', '--variable=pkgdatadir', 'wayland-protocols'], text=True
+            ).strip()
+            + '/stable/xdg-shell/xdg-shell.xml'
+        )
+        for part, name in (
+            ('client-header', 'xdg-shell-client-protocol.h'),
+            ('private-code', 'xdg-shell-protocol.c'),
+        ):
+            subprocess.run(['wayland-scanner', part, xml, self.root / name], check=True)
+        strict = ['cc', '-std=c11', '-D_GNU_SOURCE', '-O2', '-Wall', '-Wextra', '-Werror']
+        glx, wayland = self.root / 'poulscube', self.root / 'poulscube-wayland'
+        subprocess.run(
+            [*strict, '-o', glx, source, *flags('--cflags', '--libs', 'gl', 'x11'), '-lm'],
+            check=True,
+        )
+        subprocess.run(
+            [
+                *strict,
+                '-DPOULSCUBE_WAYLAND',
+                '-I',
+                self.root,
+                '-o',
+                wayland,
+                source,
+                self.root / 'xdg-shell-protocol.c',
+                *flags('--cflags', '--libs', 'gl', 'egl', 'wayland-client', 'wayland-egl'),
+                '-lm',
+            ],
+            check=True,
+        )
+        environment = {'PATH': os.environ.get('PATH', ''), 'XDG_RUNTIME_DIR': str(self.root)}
+        for binary in (glx, wayland):
+            for geometry in ('640x', '640x480+1', '0x480', '640x480junk'):
+                result = subprocess.run(
+                    [binary, '-geometry', geometry],
+                    capture_output=True,
+                    text=True,
+                    env=environment,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, (binary.name, geometry))
+                self.assertIn('-geometry expects WxH[+X+Y]', result.stderr)
+        result = subprocess.run(
+            [wayland, '-geometry', '320x240-5+7', '-display', 'missing-0'],
+            capture_output=True,
+            text=True,
+            env=environment,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('cannot connect to Wayland display missing-0', result.stderr)
 
 
 if __name__ == '__main__':

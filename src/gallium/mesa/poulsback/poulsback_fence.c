@@ -3,30 +3,35 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "poulsback_fence.h"
+#include "poulsback_lost.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "drm-uapi/drm.h"
+#include "util/libsync.h"
 #include "util/u_inlines.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/sync_file.h>
 #include <poll.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
-#include <time.h>
 #include <unistd.h>
 
 struct pipe_fence_handle {
     struct pipe_reference reference;
     int fd;
     atomic_int error;
+    atomic_int completion;
+    atomic_bool loss_counted; /* its -EIO has been counted (poulsback_fence_lost) */
 };
-static int query(int fd, int *status)
+static int sync_file_status(int fd, int *status)
 {
     struct sync_file_info info = {0};
     int ret;
+    if (fd < 0 || !status)
+        return -EINVAL;
     ret = ioctl(fd, SYNC_IOC_FILE_INFO, &info);
     if (ret)
         return -errno;
@@ -35,6 +40,57 @@ static int query(int fd, int *status)
     *status = info.status;
     return 0;
 }
+static void completed(struct pipe_fence_handle *f, int status)
+{
+    int expected = 0;
+    if (status)
+        atomic_compare_exchange_strong(&f->completion, &expected, status);
+}
+int poulsback_fence_completion(struct pipe_fence_handle *f, int *status)
+{
+    int value, ret;
+    if (!f || !status)
+        return -EINVAL;
+    value = atomic_load(&f->completion);
+    if (!value) {
+        ret = sync_file_status(f->fd, &value);
+        if (ret)
+            return ret;
+        completed(f, value);
+        int cached = atomic_load(&f->completion);
+        if (cached)
+            value = cached;
+    }
+    *status = value;
+    return 0;
+}
+void poulsback_fence_poll(struct pipe_fence_handle *const *fences, unsigned count, bool *ready)
+{
+    struct pollfd fds[POULSBACK_FENCE_POLL_MAX];
+    unsigned n = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const struct pipe_fence_handle *f = fences[i];
+        ready[i] = !f || f->fd < 0 || atomic_load(&f->completion);
+        if (!ready[i])
+            fds[n++] = (struct pollfd){.fd = f->fd, .events = POLLIN};
+    }
+    if (!n)
+        return;
+    const bool polled = poll(fds, n, 0) >= 0;
+    n = 0;
+    for (unsigned i = 0; i < count; i++)
+        if (!ready[i])
+            ready[i] = !polled || fds[n++].revents;
+}
+int poulsback_fence_error(struct pipe_fence_handle *f)
+{
+    int error, completion;
+    if (!f)
+        return -EINVAL;
+    error = atomic_load(&f->error);
+    completion = atomic_load(&f->completion);
+    return error ? error : completion < 0 ? completion : 0;
+}
 static int sticky(struct pipe_fence_handle *f, int ret)
 {
     int expected = 0;
@@ -42,47 +98,36 @@ static int sticky(struct pipe_fence_handle *f, int ret)
         atomic_compare_exchange_strong(&f->error, &expected, ret);
     return ret;
 }
-/* Borrows fd and owns a validated CLOEXEC duplicate; errors preserve output.
- * Only sync-file FDs pass SYNC_IOC_FILE_INFO; a readable ordinary FD cannot
- * become a completed fence. Externally failed fences keep their error. */
-static int fence_import(int fd, struct pipe_fence_handle **out)
+int poulsback_fence_prepare_native(struct pipe_fence_handle **out)
 {
     struct pipe_fence_handle *f;
-    int owned, status, ret;
-    if (fd < 0 || !out)
+    if (!out)
         return -EINVAL;
-    owned = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    if (owned < 0)
-        return -errno;
-    ret = query(owned, &status);
-    if (ret) {
-        close(owned);
-        return ret;
-    }
     f = calloc(1, sizeof(*f));
-    if (!f) {
-        close(owned);
+    if (!f)
         return -ENOMEM;
-    }
     pipe_reference_init(&f->reference, 1);
-    f->fd = owned;
-    atomic_init(&f->error, status < 0 ? status : 0);
+    f->fd = -1;
+    atomic_init(&f->error, 0);
+    atomic_init(&f->completion, 0);
     *out = f;
     return 0;
 }
-int poulsback_fence_adopt(int fd, struct pipe_fence_handle **out)
+int poulsback_fence_bind_native(struct pipe_fence_handle *f, int fd)
 {
-    struct pipe_fence_handle *f = fd >= 0 && out ? calloc(1, sizeof(*f)) : NULL;
-    if (!f) {
+    if (!f || fd < 0 || f->fd >= 0 || atomic_load(&f->error) || atomic_load(&f->completion)) {
         if (fd >= 0)
             close(fd);
-        return fd < 0 || !out ? -EINVAL : -ENOMEM;
+        return -EINVAL;
     }
-    pipe_reference_init(&f->reference, 1);
     f->fd = fd;
-    atomic_init(&f->error, 0);
-    *out = f;
     return 0;
+}
+int poulsback_fence_lost(struct pipe_fence_handle *f, int error)
+{
+    if (error == -EIO && f && atomic_exchange(&f->loss_counted, true))
+        return error;
+    return poulsback_lost_note(error);
 }
 struct pipe_fence_handle *poulsback_fence_create_failed(int error)
 {
@@ -95,13 +140,19 @@ struct pipe_fence_handle *poulsback_fence_create_failed(int error)
     pipe_reference_init(&f->reference, 1);
     f->fd = -1;
     atomic_init(&f->error, error);
+    atomic_init(&f->completion, 0);
     return f;
 }
-static void reference(struct pipe_screen *screen, struct pipe_fence_handle **ptr,
-                      struct pipe_fence_handle *fence)
+struct pipe_fence_handle *poulsback_fence_create_signalled(void)
+{
+    struct pipe_fence_handle *f = NULL;
+    if (!poulsback_fence_prepare_native(&f))
+        atomic_store(&f->completion, 1);
+    return f;
+}
+void poulsback_fence_reference(struct pipe_fence_handle **ptr, struct pipe_fence_handle *fence)
 {
     struct pipe_fence_handle *old = *ptr;
-    (void)screen;
     if (pipe_reference(old ? &old->reference : NULL, fence ? &fence->reference : NULL)) {
         if (old->fd >= 0)
             close(old->fd);
@@ -109,117 +160,103 @@ static void reference(struct pipe_screen *screen, struct pipe_fence_handle **ptr
     }
     *ptr = fence;
 }
-static int now_ns(uint64_t *out)
+static void reference(struct pipe_screen *screen, struct pipe_fence_handle **ptr,
+                      struct pipe_fence_handle *fence)
 {
-    struct timespec t;
-    if (clock_gettime(CLOCK_MONOTONIC, &t))
-        return -errno;
-    if (t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1000000000 ||
-        (uint64_t)t.tv_sec > (UINT64_MAX - (uint64_t)t.tv_nsec) / UINT64_C(1000000000))
-        return -EOVERFLOW;
-    *out = (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
-    return 0;
+    (void)screen;
+    poulsback_fence_reference(ptr, fence);
 }
-/* Only a finite, non-zero timeout reads the clock. */
+/* TRUE once the status is terminal, a failure too: poulsback_fence_error tells. A failed query or
+ * poll leaves the outcome unknown, so it returns FALSE. */
 static bool finish(struct pipe_screen *screen, struct pipe_context *ctx,
                    struct pipe_fence_handle *f, uint64_t timeout)
 {
-    uint64_t start = 0, now, previous, elapsed, remaining = UINT64_MAX;
-    int status, ret, milliseconds;
-    bool infinite = timeout == UINT64_MAX;
+    int status, ret;
     (void)screen;
     (void)ctx;
-    if (!f || atomic_load(&f->error))
+    if (!f)
         return false;
-    if (!infinite && timeout) {
-        ret = now_ns(&start);
-        if (ret) {
-            sticky(f, ret);
-            return false;
-        }
+    if (atomic_load(&f->completion) || (f->fd < 0 && atomic_load(&f->error)))
+        return true;
+    if (atomic_load(&f->error))
+        return false;
+    while ((ret = sync_file_status(f->fd, &status)) == -EINTR) {
     }
-    previous = start;
-    for (;;) {
-        struct pollfd pfd = {.fd = f->fd, .events = POLLIN};
-        ret = query(f->fd, &status);
-        if (ret && ret != -EINTR) {
-            sticky(f, ret);
+    if (!ret && !status && timeout) {
+        const uint64_t ms = timeout / UINT64_C(1000000) + !!(timeout % UINT64_C(1000000));
+        if (sync_wait(f->fd, timeout == UINT64_MAX ? -1 : ms >= INT_MAX ? INT_MAX : (int)ms)) {
+            if (errno != ETIME)
+                sticky(f, -errno);
             return false;
         }
-        if (!ret && status != 0)
-            return sticky(f, status) == 1;
-        if (!timeout)
-            return false;
-        if (!infinite) {
-            int clock_error = now_ns(&now);
-            if (clock_error || now < previous) {
-                sticky(f, clock_error ? clock_error : -EOVERFLOW);
-                return false;
-            }
-            previous = now;
-            elapsed = now - start;
-            if (elapsed >= timeout)
-                return false;
-            remaining = timeout - elapsed;
+        /* readable is not yet success: the status may be an error */
+        while ((ret = sync_file_status(f->fd, &status)) == -EINTR) {
         }
-        if (ret == -EINTR)
-            continue;
-        milliseconds =
-            remaining / UINT64_C(1000000) >= INT_MAX
-                ? INT_MAX
-                : (int)(remaining / UINT64_C(1000000) + !!(remaining % UINT64_C(1000000)));
-        ret = poll(&pfd, 1, milliseconds);
-        if (ret < 0) {
-            if (errno == EINTR)
-                continue;
-            sticky(f, -errno);
-            return false;
-        }
-        if (ret > 0) {
-            if (pfd.revents & (POLLNVAL | POLLHUP)) {
-                sticky(f, -EIO);
-                return false;
-            }
-            /* POLLIN alone is not success; re-read the immutable sync-file's
-             * status and propagate its negative error. */
-            ret = query(f->fd, &status);
-            if (ret == -EINTR)
-                continue;
-            if (ret) {
-                sticky(f, ret);
-                return false;
-            }
-            if (status == 1)
-                return true;
-            sticky(f, status < 0 ? status : -EPROTO);
-            return false;
-        }
+        if (!ret && !status)
+            ret = -EPROTO;
     }
+    if (ret) {
+        sticky(f, ret);
+        return false;
+    }
+    if (!status)
+        return false;
+    completed(f, status);
+    sticky(f, status);
+    return true;
 }
+static int drm_ioctl(int fd, unsigned long request, void *arg)
+{
+    int ret;
+    do
+        ret = ioctl(fd, request, arg);
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    return ret;
+}
+/* Exports the DRM core's signalled stub fence through a temporary syncobj; -1 on failure. */
+static int signalled_sync_file(int drm)
+{
+    struct drm_syncobj_create create = {.flags = DRM_SYNCOBJ_CREATE_SIGNALED};
+    struct drm_syncobj_handle exported = {.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+                                          .fd = -1};
+    if (drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_CREATE, &create))
+        return -1;
+    exported.handle = create.handle;
+    if (drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exported))
+        exported.fd = -1;
+    struct drm_syncobj_destroy destroy = {.handle = create.handle};
+    drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+    return exported.fd;
+}
+/* The caller owns the fd. The signalled fence has no sync-file, so it gets a new one. A
+ * failure-only fence gives -1. */
 static int get_fd(struct pipe_screen *screen, struct pipe_fence_handle *f)
 {
-    (void)screen;
-    return f && f->fd >= 0 ? fcntl(f->fd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (!f)
+        return -1;
+    if (f->fd >= 0)
+        return fcntl(f->fd, F_DUPFD_CLOEXEC, 3);
+    if (atomic_load(&f->error) || atomic_load(&f->completion) != 1)
+        return -1;
+    return signalled_sync_file(screen->get_screen_fd(screen));
 }
-static void create_fd(struct pipe_context *ctx, struct pipe_fence_handle **out, int fd,
-                      enum pipe_fd_type type)
+struct pipe_fence_handle *poulsback_fence_import(int fd)
 {
-    (void)ctx;
-    if (!out)
-        return;
-    /* Mesa's DRI image consumer supplies uninitialized output storage.
-     * Reference replacement belongs to screen->fence_reference, not this
-     * fresh-output callback. Import borrows fd and owns only its duplicate. */
-    *out = NULL;
-    if (type == PIPE_FD_TYPE_NATIVE_SYNC)
-        (void)fence_import(fd, out);
-}
-int poulsback_fence_context_init(struct pipe_context *ctx)
-{
-    if (!ctx || !ctx->screen || !ctx->screen->fence_reference || ctx->create_fence_fd)
-        return -EINVAL;
-    ctx->create_fence_fd = create_fd;
-    return 0;
+    struct pipe_fence_handle *f = NULL;
+    int status, copy, ret;
+    while ((ret = sync_file_status(fd, &status)) == -EINTR) {
+    }
+    if (ret)
+        return NULL;
+    copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (copy < 0)
+        return NULL;
+    if (poulsback_fence_prepare_native(&f)) {
+        close(copy);
+        return NULL;
+    }
+    f->fd = copy;
+    return f;
 }
 int poulsback_fence_screen_init(struct pipe_screen *screen)
 {

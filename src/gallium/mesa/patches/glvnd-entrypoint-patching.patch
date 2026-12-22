@@ -1,0 +1,137 @@
+Description: Let libglvnd patch its i386 entrypoints to jump through Mesa's dispatch slot (EGL and GLX vendors).
+Forwarded: not-needed
+--- a/src/egl/main/eglglvnd.c
++++ b/src/egl/main/eglglvnd.c
+@@ -33,6 +33,7 @@
+ #include "eglcurrent.h"
+ #include "egldispatchstubs.h"
+ #include "eglglobals.h"
++#include "glapi/glvnd_patch.h"
+ 
+ static const __EGLapiExports *__eglGLVNDApiExports = NULL;
+ 
+@@ -96,6 +97,10 @@
+    imports->getProcAddress = __eglGLVNDGetProcAddress;
+    imports->getDispatchAddress = __eglDispatchFindDispatchFunction;
+    imports->setDispatchIndex = __eglSetDispatchIndex;
++#if MESA_GLVND_PATCH
++   imports->isPatchSupported = _mesa_glapi_glvnd_patch_supported;
++   imports->initiatePatch = _mesa_glapi_glvnd_patch;
++#endif
+ 
+    return EGL_TRUE;
+ }
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -8,6 +8,8 @@
+                 _mesa_glapi_set_dispatch;
+                 _mesa_glapi_tls_Context;
+                 _mesa_glapi_tls_Dispatch;
++                _mesa_glapi_glvnd_patch_supported;
++                _mesa_glapi_glvnd_patch;
+ 
+ 		ddebug_screen_create;
+ 		noop_screen_create;
+--- a/src/glx/glxglvnd.c
++++ b/src/glx/glxglvnd.c
+@@ -5,6 +5,7 @@
+ #include "glvnd/libglxabi.h"
+ 
+ #include "glxglvnd.h"
++#include "glapi/glvnd_patch.h"
+ 
+ static Bool __glXGLVNDIsScreenSupported(Display *dpy, int screen)
+ {
+@@ -74,8 +75,13 @@
+         imports->getDispatchAddress = __glXGLVNDGetDispatchAddress;
+         imports->setDispatchIndex = __glXGLVNDSetDispatchIndex;
+         imports->notifyError = NULL;
++#if MESA_GLVND_PATCH
++        imports->isPatchSupported = _mesa_glapi_glvnd_patch_supported;
++        imports->initiatePatch = _mesa_glapi_glvnd_patch;
++#else
+         imports->isPatchSupported = NULL;
+         imports->initiatePatch = NULL;
++#endif
+     }
+ 
+     return True;
+--- /dev/null
++++ b/src/mesa/glapi/glvnd_patch.h
+@@ -0,0 +1,23 @@
++/* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
++/* SPDX-License-Identifier: MIT */
++#ifndef GLAPI_GLVND_PATCH_H
++#define GLAPI_GLVND_PATCH_H
++
++#include <glvnd/GLdispatchABI.h>
++
++#include "glapi/glapi_priv.h"
++
++/* libglvnd entrypoint patching, defined in Mesa's shared glapi in libgallium
++ * exactly where it generates the i386 TLS entrypoints (core.c); the EGL and GLX
++ * vendor libraries hand both to libglvnd. Elsewhere (e.g. i386 without glibc's
++ * initial-exec TLS) libglvnd keeps its own stubs. */
++#if defined(_GLAPI_ENTRY_ARCH_TLS_H) && DETECT_ARCH_X86
++#define MESA_GLVND_PATCH 1
++GLboolean _mesa_glapi_glvnd_patch_supported(int type, int stub_size);
++GLboolean _mesa_glapi_glvnd_patch(int type, int stub_size,
++                                  DispatchPatchLookupStubOffset lookup_stub);
++#else
++#define MESA_GLVND_PATCH 0
++#endif
++
++#endif
+--- a/src/mesa/glapi/shared-glapi/core.c
++++ b/src/mesa/glapi/shared-glapi/core.c
+@@ -89,6 +89,50 @@
+    return entry;
+ }
+ 
++#if USE_LIBGLVND
++#include "glapi/glvnd_patch.h"
++static_assert(MESA_GLVND_PATCH, "glvnd_patch.h and core.c select i386 TLS alike");
++
++_GLAPI_EXPORT GLboolean
++_mesa_glapi_glvnd_patch_supported(int type, int stub_size)
++{
++   return type == __GLDISPATCH_STUB_X86 && stub_size >= 16;
++}
++
++/* libglvnd calls this with its stubs writable while no other thread has a
++ * current context (GLdispatch.c PatchingIsSafe). Other threads may still be
++ * executing a stub while its 16 bytes are rewritten; libglvnd accepts that
++ * race because such calls have no context (they land in a no-op table). */
++_GLAPI_EXPORT GLboolean
++_mesa_glapi_glvnd_patch(int type, int stub_size,
++                        DispatchPatchLookupStubOffset lookup_stub)
++{
++   const uint32_t tls = x86_current_tls();
++   char name[128] = "gl";
++
++   if (!_mesa_glapi_glvnd_patch_supported(type, stub_size))
++      return GL_FALSE;
++   for (unsigned i = 0; i < ARRAY_SIZE(public_stubs); i++) {
++      const char *suffix = &public_string_pool[public_stubs[i].name_offset];
++      const uint32_t offset = public_stubs[i].slot * sizeof(_glapi_proc);
++      void *write;
++      const void *exec;
++      /* endbr32; movl %gs:tls, %eax; jmp *offset(%eax) */
++      uint8_t code[16] = {0xf3, 0x0f, 0x1e, 0xfb, 0x65, 0xa1, 0, 0, 0, 0, 0xff, 0xa0};
++
++      if (strlen(suffix) + 3 > sizeof(name))
++         continue;
++      strcpy(name + 2, suffix);
++      if (!lookup_stub(name, &write, &exec))
++         continue;
++      memcpy(code + 6, &tls, sizeof(tls));
++      memcpy(code + 12, &offset, sizeof(offset));
++      memcpy(write, code, sizeof(code));
++   }
++   return GL_TRUE;
++}
++#endif /* USE_LIBGLVND */
++
+ #elif DETECT_ARCH_X86_64
+ 
+ static void

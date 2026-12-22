@@ -55,6 +55,38 @@ executable(
     install_dir: 'bin/3D',
 )
 
+wayland_protocols = dependency('wayland-protocols')
+wayland_scanner = find_program(
+    dependency('wayland-scanner', native: true).get_variable(pkgconfig: 'wayland_scanner'),
+)
+xdg_shell_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') + '/stable/xdg-shell/xdg-shell.xml'
+xdg_shell = []
+foreach part : [
+    ['client-header', 'xdg-shell-client-protocol.h'],
+    ['private-code', 'xdg-shell-protocol.c'],
+]
+    xdg_shell += custom_target(
+        part[1],
+        input: xdg_shell_xml,
+        output: part[1],
+        command: [wayland_scanner, part[0], '@INPUT@', '@OUTPUT@'],
+    )
+endforeach
+executable(
+    'poulscube-wayland',
+    ['3D/poulscube/poulscube.c'] + xdg_shell,
+    c_args: ['-Werror', '-DPOULSCUBE_WAYLAND'],
+    dependencies: [
+        gl,
+        egl,
+        dependency('wayland-client'),
+        dependency('wayland-egl'),
+        math,
+    ],
+    install: true,
+    install_dir: 'bin/3D',
+)
+
 executable(
     'glxinfo',
     [mesa + 'xdemos/glxinfo.c', 'OpenGL/common/util/glinfo_common.c'],
@@ -71,22 +103,9 @@ executable(
     install_dir: 'bin/OpenGL',
 )
 
-metrics = configure_file(
-    input: metrics_dir + 'glxgears.c',
-    output: 'glxgears-metrics.c',
-    copy: true,
-)
-run_command(
-    find_program('patch'),
-    '--batch',
-    '--fuzz=0',
-    metrics,
-    files(metrics_dir + 'glxgears-metrics.patch'),
-    check: true,
-)
 executable(
     'glxgears-metrics',
-    [metrics, metrics_dir + 'frame_stats.c'],
+    [metrics_dir + 'glxgears.c', metrics_dir + 'frame_stats.c'],
     include_directories: headers,
     c_args: ['-Werror'],
     dependencies: glx + [rt],

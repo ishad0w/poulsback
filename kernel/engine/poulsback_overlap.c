@@ -17,35 +17,44 @@ sgx535_u32 poulsback_overlap_bank0(const struct poulsback_overlap *s)
 	return SLOT_KERNEL | ta << 4 | SLOT_KERNEL << 8 | d3 << 12 | d2 << 16;
 }
 
-/* Starts what may start now: the ready job's raster; then the first waiting
- * TA when the TA unit and a DPM context are free, no 2D job runs, and it may
- * join the jobs holding contexts; else the waiting 2D job when no TA runs. */
-static void next(struct poulsback_overlap *s, bool joins, struct poulsback_overlap_start *out)
+/* No TA starts in the event that moved a raster-only job: the caller's JOINS was for the head
+ * before it (a raster then runs, so an event follows). No TA starts while a queued job holds a
+ * context, so at most two jobs hold one. */
+static void next(struct poulsback_overlap *s, bool joins, sgx535_u32 ro,
+		 struct poulsback_overlap_start *out)
 {
-	int held;
 	out->raster = out->ta = out->twod = false;
-	if (s->ready && !s->raster) {
-		s->ready = false;
-		s->raster = out->raster = true;
-	}
-	held = s->ready + s->raster;
-	if (s->wait3d && !s->ta && !s->run2d && held < 2 && (!held || joins)) {
+	out->ready_ro = 0;
+	while (!s->ta && s->wait3d && (ro & 1U)) {
 		s->wait3d--;
-		s->ta = out->ta = true;
+		ro >>= 1;
+		s->ready++;
+		out->ready_ro++;
+	}
+	/* A TA job's raster (its DPM_CONTEXT_ID write) never starts beside a running TA. */
+	if (s->ready && !s->raster && (!s->ta || !(s->ready_ctx & 1U))) {
+		s->ready--;
+		s->raster = out->raster = true;
+		s->raster_ctx = s->ready_ctx & 1U;
+		s->ready_ctx >>= 1;
 	}
 	if (s->wait2d && !s->run2d && !s->ta) {
 		s->wait2d = false;
 		s->run2d = out->twod = true;
 	}
-	out->bank0 = poulsback_overlap_bank0(s);
+	if (s->wait3d && !(ro & 1U) && !out->ready_ro && !s->ta && !s->run2d && !s->ready_ctx &&
+	    ((!s->raster && !s->ready) || joins)) {
+		s->wait3d--;
+		s->ta = out->ta = true;
+	}
 }
 
 bool poulsback_overlap_event(struct poulsback_overlap *s, enum poulsback_overlap_event event,
-			     bool joins, struct poulsback_overlap_start *out)
+			     bool joins, sgx535_u32 ro, struct poulsback_overlap_start *out)
 {
 	switch (event) {
 	case POULSBACK_OVERLAP_ARRIVE3D:
-		if (s->wait3d + s->ta + s->ready + s->raster >= POULSBACK_OVERLAP_CREDITS_3D)
+		if (s->wait3d + s->ta + s->ready + s->raster >= POULSBACK_OVERLAP_JOBS_3D)
 			return false;
 		s->wait3d++;
 		break;
@@ -58,21 +67,28 @@ bool poulsback_overlap_event(struct poulsback_overlap *s, enum poulsback_overlap
 		if (!s->ta)
 			return false;
 		s->ta = false;
-		s->ready = true;
+		s->ready_ctx |= 1U << s->ready;
+		s->ready++;
 		break;
 	case POULSBACK_OVERLAP_DONE3D:
 		if (!s->raster)
 			return false;
-		s->raster = false;
+		s->raster = s->raster_ctx = false;
 		break;
 	case POULSBACK_OVERLAP_DONE2D:
 		if (!s->run2d)
 			return false;
 		s->run2d = false;
 		break;
+	case POULSBACK_OVERLAP_TA_DEFERRED:
+		if (!s->ta)
+			return false;
+		s->ta = false;
+		s->wait3d++;
+		break;
 	default:
 		return false;
 	}
-	next(s, joins, out);
+	next(s, joins, ro, out);
 	return true;
 }

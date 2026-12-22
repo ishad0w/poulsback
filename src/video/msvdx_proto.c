@@ -1,15 +1,18 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-// Interface contract: docs/video-protocol.md
+// Interface contract: docs/internals/video/protocol.md
 
 #include "msvdx_proto.h"
+#ifdef __KERNEL__
+#include <linux/string.h>
+#else
 #include <string.h>
+#endif
 
 struct layout {
     uint8_t id, bytes;
     enum msvdx_direction direction;
 };
-/* Byte 0 is the envelope size in bytes, byte 1 its ID; fields little-endian. */
 static const struct layout layouts[] = {
     {MSVDX_RENDER_ID, 32, MSVDX_HOST_TO_MTX},          {MSVDX_COMPLETED_ID, 12, MSVDX_MTX_TO_HOST},
     {MSVDX_DEBLOCK_REQUIRED_ID, 8, MSVDX_MTX_TO_HOST}, {MSVDX_FAILED_ID, 12, MSVDX_MTX_TO_HOST},
@@ -45,12 +48,6 @@ static void put32(uint8_t *p, uint32_t v)
 {
     put16(p, v);
     put16(p + 2, v >> 16);
-}
-
-size_t msvdx_proto_envelope_size(uint8_t id)
-{
-    const struct layout *l = find(id);
-    return l ? l->bytes : 0;
 }
 
 enum msvdx_status msvdx_message_encode(const struct msvdx_message *message,
@@ -150,91 +147,99 @@ enum msvdx_status msvdx_message_decode(const uint8_t *input, size_t bytes,
     return MSVDX_OK;
 }
 
-static struct msvdx_proto_scan refuse(enum msvdx_status status)
+void msvdx_proto_stamp_renders(uint8_t *renders, uint32_t count, uint32_t ptd, uint32_t fence,
+                               bool invalidate_first)
 {
-    struct msvdx_proto_scan r = {status, 0, 0};
-    return r;
-}
-
-struct msvdx_proto_scan msvdx_proto_scan(const uint8_t *span, size_t bytes,
-                                         enum msvdx_direction direction, size_t max_bytes,
-                                         uint32_t max_messages)
-{
-    struct msvdx_proto_scan r = {MSVDX_OK, 0, 0};
-    size_t at = 0;
-    if (!span || !max_bytes || !max_messages || !direction_valid(direction))
-        return refuse(MSVDX_ARGUMENT);
-    if (!bytes)
-        return refuse(MSVDX_LENGTH);
-    if (bytes > max_bytes)
-        return refuse(MSVDX_LIMIT);
-    while (at < bytes) {
-        struct msvdx_message m;
-        enum msvdx_status s;
-        size_t n;
-        if (r.messages == max_messages)
-            return refuse(MSVDX_LIMIT);
-        if (bytes - at < 2)
-            return refuse(MSVDX_LENGTH);
-        n = span[at];
-        if (n < 2 || n > bytes - at)
-            return refuse(MSVDX_LENGTH);
-        s = msvdx_message_decode(span + at, n, direction, &m);
-        if (s != MSVDX_OK)
-            return refuse(s);
-        ++r.messages;
-        r.renders += m.message_id == MSVDX_RENDER_ID;
-        at += n;
-    }
-    return r;
-}
-
-struct msvdx_proto_scan msvdx_proto_stamp_render(uint8_t *span, size_t bytes, size_t max_bytes,
-                                                 uint32_t max_messages, uint32_t ptd,
-                                                 uint32_t fence, bool invalidate_first)
-{
-    struct msvdx_proto_scan r =
-        msvdx_proto_scan(span, bytes, MSVDX_HOST_TO_MTX, max_bytes, max_messages);
-    size_t at;
-    if (r.status != MSVDX_OK)
-        return r;
-    for (at = 0; at < bytes; at += span[at])
-        if (span[at + 1] == MSVDX_RENDER_ID) {
-            put32(span + at + 4, at == 0 && invalidate_first ? ptd | MSVDX_PTD_INVALIDATE : ptd);
-            put32(span + at + 16, fence);
-        }
-    return r;
-}
-
-enum msvdx_ring_status msvdx_ring_plan_render(const uint8_t *packet, size_t bytes,
-                                              uint32_t read_index, uint32_t write_index,
-                                              struct msvdx_ring_plan *plan)
-{
-    const uint32_t ring = MSVDX_HOST_RING_WORDS, envelope = MSVDX_RENDER_BYTES / 4u;
-    struct msvdx_ring_plan p;
-    struct msvdx_message m;
     uint32_t i;
-    if (!packet || !plan)
+    for (i = 0; i < count; ++i) {
+        uint8_t *r = renders + (size_t)i * MSVDX_RENDER_BYTES;
+        put32(r + 4, i == 0 && invalidate_first ? ptd | MSVDX_PTD_INVALIDATE : ptd);
+        put32(r + 16, fence);
+    }
+}
+
+enum msvdx_ring_status msvdx_ring_plan_words(const uint8_t *packet, size_t bytes,
+                                             uint32_t ring_words, uint32_t read_index,
+                                             uint32_t write_index, struct msvdx_ring_plan *plan)
+{
+    struct msvdx_ring_plan p;
+    uint32_t envelope, i;
+    if (!packet || !plan || ring_words < 2u || ring_words > MSVDX_RING_MAX_WORDS)
         return MSVDX_RING_ARGUMENT;
-    if (read_index >= ring || write_index >= ring)
+    if (read_index >= ring_words || write_index >= ring_words)
         return MSVDX_RING_INDEX;
-    if (bytes != MSVDX_RENDER_BYTES ||
-        msvdx_message_decode(packet, bytes, MSVDX_HOST_TO_MTX, &m) != MSVDX_OK ||
-        m.message_id != MSVDX_RENDER_ID)
+    if (bytes < 4u || bytes > MSVDX_MAX_ENVELOPE_BYTES || (bytes & 3u) || packet[0] != bytes ||
+        packet[1] == 0u)
         return MSVDX_RING_PACKET;
+    envelope = (uint32_t)(bytes / 4u);
+    if (envelope >= ring_words)
+        return MSVDX_RING_FULL;
     memset(&p, 0, sizeof(p));
     /* An envelope never wraps: pad the rest of the ring first. */
-    p.padding_words = write_index + envelope > ring ? ring - write_index : 0;
+    p.padding_words = write_index + envelope > ring_words ? ring_words - write_index : 0;
     p.word_count = p.padding_words + envelope;
-    if (p.word_count > (read_index + ring - write_index - 1u) % ring)
+    if (p.word_count > (read_index + ring_words - write_index - 1u) % ring_words)
         return MSVDX_RING_FULL;
     p.read_snapshot = read_index;
     p.initial_write = write_index;
-    p.final_write = (write_index + p.word_count) % ring;
+    p.final_write = (write_index + p.word_count) % ring_words;
     if (p.padding_words)
         p.words[0] = p.padding_words * 4u; /* size in bytes, ID 0 */
     for (i = 0; i < envelope; ++i)
         p.words[p.padding_words + i] = le32(packet + 4u * i);
     memcpy(plan, &p, sizeof(p));
     return MSVDX_RING_OK;
+}
+
+enum msvdx_status msvdx_proto_classify_reply(const uint8_t *input, size_t bytes,
+                                             struct msvdx_reply *out)
+{
+    struct msvdx_reply r;
+    struct msvdx_message m;
+    enum msvdx_status s;
+    uint8_t id;
+    if (!input || !out)
+        return MSVDX_ARGUMENT;
+    if (bytes < 4u || bytes > MSVDX_MAX_ENVELOPE_BYTES || (bytes & 3u) || input[0] != bytes)
+        return MSVDX_LENGTH;
+    memset(&r, 0, sizeof(r));
+    id = input[1];
+    r.message_id = id;
+    r.size_bytes = (uint8_t)bytes;
+    if (id == MSVDX_COMPLETED_ID || id == MSVDX_DEBLOCK_REQUIRED_ID || id == MSVDX_FAILED_ID ||
+        id == MSVDX_PANIC_ID) {
+        s = msvdx_message_decode(input, bytes, MSVDX_MTX_TO_HOST, &m);
+        if (s != MSVDX_OK)
+            return s;
+        if (id == MSVDX_COMPLETED_ID) {
+            r.kind = MSVDX_REPLY_COMPLETED;
+            r.header = m.payload.completed.header;
+            r.fence_value = m.payload.completed.fence_value;
+            r.status_flags = m.payload.completed.flags;
+        } else if (id == MSVDX_DEBLOCK_REQUIRED_ID) {
+            r.kind = MSVDX_REPLY_DEBLOCK_REQUIRED;
+            r.header = m.payload.deblock.header;
+            r.status_flags = m.payload.deblock.context;
+        } else {
+            r.kind = id == MSVDX_FAILED_ID ? MSVDX_REPLY_FAILED : MSVDX_REPLY_PANIC;
+            r.header = m.payload.failed.flags;
+            r.fence_value = m.payload.failed.fence_value;
+            r.status_flags = m.payload.failed.irq_status;
+        }
+    } else if (id == MSVDX_TEST_RESPONSE_ID || id == MSVDX_TEST1_ID || id == MSVDX_TEST2_ID) {
+        r.kind = MSVDX_REPLY_TEST;
+        r.header = le16(input + 2);
+        if (bytes >= 8u)
+            r.status_flags = le32(input + 4);
+    } else if (id == MSVDX_ACK_ID) {
+        r.kind = MSVDX_REPLY_ACK;
+        r.header = le16(input + 2);
+    } else if (id == MSVDX_UNSUPPORTED_ID) {
+        r.kind = MSVDX_REPLY_UNSUPPORTED;
+        r.header = le16(input + 2);
+    } else {
+        return MSVDX_UNSUPPORTED;
+    }
+    memcpy(out, &r, sizeof(r));
+    return MSVDX_OK;
 }

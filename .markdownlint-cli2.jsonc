@@ -1,0 +1,11 @@
+// markdownlint-cli2 options; the rules live in .markdownlint.json.
+{
+  "ignores": [
+    // Build output, not source.
+    "build/**",
+    // The PR template opens with a guidance comment before its first heading.
+    ".github/pull_request_template.md",
+    // Vendored upstream file, kept as shipped.
+    "benchmark/OpenGL/glmark2/src/glad/README.md"
+  ]
+}

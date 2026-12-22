@@ -17,8 +17,8 @@ enum sgx535_vertex_dma_status sgx535_vertex_dma_build(uint32_t input_words,
         columns = input_words;
         rows = 1;
     } else {
-        /* The retained producer chooses the largest divisor below sixteen.
-         * A smaller divisor only increases a quotient already over sixteen. */
+        /* The largest divisor below sixteen: a smaller one only raises a quotient already over
+         * sixteen. */
         for (columns = 15; columns > 1u; columns--) {
             if (!(input_words % columns)) {
                 rows = input_words / columns;

@@ -1,0 +1,9 @@
+{
+  "stages": {
+    "image": "common",
+    "graphics_image": "graphics",
+    "xlibre_image": "xlibre",
+    "apps_image": "apps"
+  },
+  "test": "docker.io/i386/debian:trixie-20261123@sha256:ac0ef3f4a9a01cd2d236e4b657323c0cf9a7bdafc2f8fd62e3eb302c82405fbc"
+}

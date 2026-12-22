@@ -1,0 +1,28 @@
+name: Pull request title
+
+# pull_request_target: a fork's pull request gets its labels too. Its token can write, so this
+# runs the base branch's code only: the checkout never takes the pull request's, and its title and
+# paths are read as data by tools/pr-title.py, never put into a command here.
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# The variable RUNS_ON moves the jobs to the repository's own runners (tests.md, "Checks on GitHub").
+jobs:
+  title:
+    runs-on: ${{ vars.RUNS_ON && fromJSON(vars.RUNS_ON) || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I -B tools/pr-title.py ci
+        env:
+          GH_TOKEN: ${{ github.token }}

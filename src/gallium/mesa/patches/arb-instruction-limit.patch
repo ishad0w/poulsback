@@ -1,0 +1,15 @@
+Description: Upstream candidate (driver-agnostic): an ARB vertex or fragment program with more instructions than MAX_PROGRAM_INSTRUCTIONS_ARB fails to load (GL_INVALID_OPERATION), as the extensions require; the parser checked only the temporaries.
+Forwarded: no
+--- a/src/mesa/program/program_parse.y
++++ b/src/mesa/program/program_parse.y
+@@ -365,6 +365,10 @@
+          $1->next = NULL;
+ 
+               state->prog->arb.NumInstructions++;
++         if (state->prog->arb.NumInstructions > state->limits->MaxInstructions) {
++            yyerror(& @1, state, "too many instructions");
++            YYERROR;
++         }
+       }
+    }
+    | namingStatement ';'

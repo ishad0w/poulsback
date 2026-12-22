@@ -70,7 +70,9 @@ static int sgx535_epoch_external_end(struct drm_device *dev)
     owner_task = 0;
     return 0;
 }
-void psb_mmu_flush(struct psb_mmu_driver *);
+void psb_mmu_set_pd_context(struct psb_mmu_pd *, int);
+void psb_mmu_driver_takedown(struct psb_mmu_driver *);
+struct psb_mmu_driver *psb_mmu_driver_init(struct drm_device *, int, int, atomic_t *);
 static void write_action(struct drm_device *dev)
 {
     if (!sgx535_epoch_external_active(dev))
@@ -78,15 +80,11 @@ static void write_action(struct drm_device *dev)
     writes++;
     if (nested && !depth) {
         depth++;
-        psb_mmu_flush(&fixture_driver);
+        psb_mmu_set_pd_context(&directory, 7);
         depth--;
     }
     if (lose_owner)
         owner_task = 99;
-}
-static void psb_mmu_flush_unguarded(struct psb_mmu_driver *d)
-{
-    write_action(d->dev);
 }
 static void psb_mmu_set_pd_context_unguarded(struct psb_mmu_pd *pd, int context)
 {
@@ -119,18 +117,15 @@ static int call(unsigned entry)
 
     switch (entry) {
     case 0:
-        psb_mmu_flush(&fixture_driver);
-        return 0;
-    case 1:
         psb_mmu_set_pd_context(&directory, 7);
         return 0;
-    case 2:
+    case 1:
         psb_mmu_free_pagedir(&directory);
         return 0;
-    case 3:
+    case 2:
         psb_mmu_driver_takedown(&fixture_driver);
         return 0;
-    case 4:
+    case 3:
         return psb_mmu_driver_init(&device, 1, 2, &counter) ? 0 : -EBUSY;
     default:
         abort();
@@ -148,7 +143,7 @@ int main(void)
 {
     unsigned entry, kind;
 
-    for (entry = 0; entry < 5; entry++) {
+    for (entry = 0; entry < 4; entry++) {
         reset();
         CHECK(call(entry) == 0);
         CHECK(begins == 1 && ends == 1 && writes == 1 && !invalid && boundary == NONE && !warnings);
@@ -171,7 +166,7 @@ int main(void)
             owner_device = kind == 0 ? &other : &device;
             owner_task = kind == 1 ? 99 : current_task;
             result = call(entry);
-            CHECK(result == (entry == 4 ? -EBUSY : 0));
+            CHECK(result == (entry == 3 ? -EBUSY : 0));
             CHECK(begins == 1 && !ends && !writes && !fixture_driver.destroyed &&
                   !directory.destroyed && !warnings);
         }

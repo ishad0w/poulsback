@@ -1,0 +1,14 @@
+# line-stipple: GL 2.1 requires glLineStipple, but a stippled line draw is refused ("line
+# stipple") and skipped, not even drawn plain.
+case R3/-/-/lines,stipple,factor=1,pattern=0x00ff,smooth=off
+case R3/-/-/lines,stipple,factor=1,pattern=0x00ff,smooth=on
+case R3/-/-/lines,stipple,factor=1,pattern=0xaaaa,smooth=off
+case R3/-/-/lines,stipple,factor=1,pattern=0xaaaa,smooth=on
+case R3/-/-/lines,stipple,factor=2,pattern=0x00ff,smooth=off
+case R3/-/-/lines,stipple,factor=2,pattern=0x00ff,smooth=on
+case R3/-/-/lines,stipple,factor=2,pattern=0xaaaa,smooth=off
+case R3/-/-/lines,stipple,factor=2,pattern=0xaaaa,smooth=on
+case R3/-/-/lines,stipple,factor=256,pattern=0x00ff,smooth=off
+case R3/-/-/lines,stipple,factor=256,pattern=0x00ff,smooth=on
+case R3/-/-/lines,stipple,factor=256,pattern=0xaaaa,smooth=off
+case R3/-/-/lines,stipple,factor=256,pattern=0xaaaa,smooth=on

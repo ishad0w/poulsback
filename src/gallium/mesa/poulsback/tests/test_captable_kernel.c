@@ -1,0 +1,411 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+
+/* The capability table's kernel (test_captable.c): the poulsback UAPI as the userspace driver
+ * calls it, answering every legal request with success, so a refusal the table sees is
+ * userspace's own. The device is /dev/zero (a character device the winsys can reopen through
+ * /proc/self/fd, as it does a DRM node); every BO's pages are its own range of one memfd, which
+ * mappings of the device, of a BO's dma-buf and of a 2D view all reach. BO_CREATE places a BO in
+ * its class's VA range as the kernel lays them out (a CODE BO aligned to its size, never crossing a
+ * 512 KiB code bank window; E2BIG past a class's largest BO, ENOSPC when a class is full), and a
+ * BO's VA, pages and handle are reused once its handle, views and dma-bufs are gone, as the
+ * kernel's are; a job, a sync-file and a syncobj are done when made. Memory budgets are not
+ * modelled: the table judges what userspace accepts, the kernel's budget has its own suites. */
+#include "test_captable.h"
+#include "poulsback_bo_uapi.h"
+#include "poulsback_exec_uapi.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/falloc.h>
+#include <linux/dma-buf.h>
+#include <linux/sync_file.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <xf86drm.h>
+
+#define BOS 65536
+#define FDS 4096
+#define RANGES 4096
+/* A BO's handle; its storage (pages, VA) belongs to its base BO and lives while the base, a 2D view
+ * of it or a dma-buf of it holds a reference. */
+static struct bo {
+    uint64_t size, offset, gpu_va, bytes;
+    uint32_t bo_class, flags, base;
+    unsigned refs; /* a base's: its handle, its views' handles and its dma-bufs */
+    bool live;
+} bos[BOS];
+static uint32_t syncobjs;
+static int memory = -1;
+/* What a descriptor exports (a dma-buf): a copy of the exported handle's BO as it was, whose
+ * base holds the storage (the handle itself can be closed and reused), and the handle. */
+static struct {
+    struct bo bo;
+    uint32_t handle;
+    bool used;
+} fd_bo[FDS];
+struct captable_kernel captable_kernel;
+
+/* Free ranges, sorted and coalesced: one set per VA class, one for the memfd's pages. */
+struct ranges {
+    unsigned n;
+    struct {
+        uint64_t start, size;
+    } r[RANGES];
+};
+/* The classes as kernel/memory/poulsback_vm_layout.c lays them out (start, end past the guard
+ * page, the largest BO): PDS ends at the 3D request base, CODE is six 512 KiB banks. */
+static const struct {
+    uint64_t start, end, max_bytes;
+} classes[6] = {
+    [POULSBACK_BO_CLASS_GENERAL] = {0x60000000u, 0xD0000000u - 4096u, 64u << 20},
+    [POULSBACK_BO_CLASS_PDS] = {0x20000000u, 0x30000000u - 4096u, 1u << 20},
+    [POULSBACK_BO_CLASS_CODE] = {0x40000000u, 0x40000000u + 6u * 0x80000u, 0x80000u},
+    [POULSBACK_BO_CLASS_DEPTH] = {0x50000000u, 0x60000000u - 4096u, 20u << 20},
+    [POULSBACK_BO_CLASS_2D] = {0xD0001000u, 0xE0000000u - 4096u, 64u << 20},
+    [POULSBACK_BO_CLASS_PARAMETER] = {0x34000000u, 0x40000000u - 4096u, 1u << 20},
+};
+static struct ranges va_free[6], memory_free;
+static uint64_t memory_size;
+
+static void ranges_put(struct ranges *s, uint64_t start, uint64_t size)
+{
+    unsigned i = 0;
+    while (i < s->n && s->r[i].start < start)
+        i++;
+    if (i && s->r[i - 1].start + s->r[i - 1].size == start) {
+        s->r[i - 1].size += size;
+        if (i < s->n && start + size == s->r[i].start) {
+            s->r[i - 1].size += s->r[i].size;
+            memmove(&s->r[i], &s->r[i + 1], (s->n - i - 1) * sizeof(s->r[0]));
+            s->n--;
+        }
+        return;
+    }
+    if (i < s->n && start + size == s->r[i].start) {
+        s->r[i].start = start, s->r[i].size += size;
+        return;
+    }
+    if (s->n == RANGES)
+        abort(); /* the table's own bound, never the driver's */
+    memmove(&s->r[i + 1], &s->r[i], (s->n - i) * sizeof(s->r[0]));
+    s->r[i].start = start, s->r[i].size = size;
+    s->n++;
+}
+/* The first ALIGNMENT-aligned SIZE bytes free in S, or UINT64_MAX. */
+static uint64_t ranges_take(struct ranges *s, uint64_t size, uint64_t alignment)
+{
+    for (unsigned i = 0; i < s->n; i++) {
+        const uint64_t start = (s->r[i].start + alignment - 1) & ~(alignment - 1),
+                       end = s->r[i].start + s->r[i].size;
+        if (start > end || end - start < size)
+            continue;
+        const uint64_t head = start - s->r[i].start, tail = end - start - size;
+        if (!head && !tail) {
+            memmove(&s->r[i], &s->r[i + 1], (s->n - i - 1) * sizeof(s->r[0]));
+            s->n--;
+        } else if (!head) {
+            s->r[i].start += size, s->r[i].size -= size;
+        } else {
+            s->r[i].size = head;
+            if (tail)
+                ranges_put(s, start + size, tail);
+        }
+        return start;
+    }
+    return UINT64_MAX;
+}
+
+int captable_device(void)
+{
+    if (memory < 0) {
+        memory = memfd_create("poulsback-captable", MFD_CLOEXEC);
+        for (unsigned c = 0; c < 6; c++)
+            ranges_put(&va_free[c], classes[c].start, classes[c].end - classes[c].start);
+        ranges_put(&memory_free, 0, UINT64_C(1) << 40);
+    }
+    return open("/dev/zero", O_RDWR | O_CLOEXEC);
+}
+
+static char driver_name[] = "poulsback";
+static drmVersion driver_version = {.name = driver_name, .name_len = sizeof(driver_name) - 1};
+drmVersionPtr drmGetVersion(int fd)
+{
+    (void)fd;
+    return &driver_version;
+}
+void drmFreeVersion(drmVersionPtr version)
+{
+    (void)version;
+}
+int drmGetNodeTypeFromFd(int fd)
+{
+    (void)fd;
+    return DRM_NODE_RENDER;
+}
+/* The GMA 500 the kernel binds (docs/re/register.md), as the loader fixture names it. */
+static drmPciBusInfo device_pci = {.domain = 0, .bus = 0, .dev = 2, .func = 0};
+static drmPciDeviceInfo device_info = {.vendor_id = 0x8086, .device_id = 0x8108};
+static drmDevice device_fixture = {
+    .bustype = DRM_BUS_PCI, .businfo.pci = &device_pci, .deviceinfo.pci = &device_info};
+int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *out)
+{
+    (void)fd, (void)flags;
+    *out = &device_fixture;
+    return 0;
+}
+void drmFreeDevice(drmDevicePtr *device)
+{
+    *device = NULL;
+}
+
+/* A free handle: neither live nor holding storage for a view or a dma-buf. */
+static uint32_t handle_take(void)
+{
+    static uint32_t cursor;
+    for (uint32_t n = 1; n < BOS; n++) {
+        const uint32_t h = (cursor + n) % BOS;
+        if (h && !bos[h].live && !bos[h].refs)
+            return cursor = h;
+    }
+    return 0;
+}
+/* A reference of base B's storage dropped: the last frees its VA and punches out its pages. */
+static void storage_put(uint32_t b)
+{
+    if (--bos[b].refs)
+        return;
+    ranges_put(&va_free[bos[b].bo_class], bos[b].gpu_va, bos[b].bytes);
+    ranges_put(&memory_free, bos[b].offset, bos[b].bytes);
+    fallocate(memory, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)bos[b].offset,
+              (off_t)bos[b].bytes);
+}
+
+static int bo_create(struct poulsback_bo_create *bo)
+{
+    const uint32_t h = handle_take();
+    if (bo->abi != POULSBACK_BO_ABI || bo->bo_class > POULSBACK_BO_CLASS_PARAMETER || !bo->size ||
+        !h) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (bo->flags & POULSBACK_BO_VIEW_2D) {
+        if (!bo->parent || bo->parent >= BOS || !bos[bo->parent].live) {
+            errno = ENOENT;
+            return -1;
+        }
+        bos[h] = bos[bo->parent];
+        bos[h].size = bo->size;
+        bos[h].refs = 0;
+        bos[bos[h].base].refs++;
+    } else {
+        if (bo->size > classes[bo->bo_class].max_bytes) {
+            errno = E2BIG; /* poulsback_vm_check_bo's POULSBACK_VM_TOO_BIG */
+            return -1;
+        }
+        const uint64_t bytes = (bo->size + 4095u) & ~UINT64_C(4095);
+        uint64_t alignment = 4096;
+        while (bo->bo_class == POULSBACK_BO_CLASS_CODE && alignment < bytes)
+            alignment <<= 1;
+        const uint64_t va = ranges_take(&va_free[bo->bo_class], bytes, alignment);
+        if (va == UINT64_MAX) {
+            errno = ENOSPC; /* the class is full: a capacity error the driver reclaims for */
+            return -1;
+        }
+        const uint64_t offset = ranges_take(&memory_free, bytes, 4096);
+        if (offset + bytes > memory_size) {
+            memory_size = offset + bytes;
+            if (ftruncate(memory, (off_t)memory_size))
+                return -1;
+        }
+        bos[h] = (struct bo){.size = bo->size,
+                             .offset = offset,
+                             .gpu_va = va,
+                             .bytes = bytes,
+                             .bo_class = bo->bo_class,
+                             .base = h,
+                             .refs = 1};
+    }
+    bos[h].flags = bo->flags & ~(POULSBACK_BO_NO_WAIT | POULSBACK_BO_VIEW_2D);
+    bos[h].live = true;
+    bo->handle = h;
+    bo->gpu_va = bos[h].gpu_va;
+    bo->mmap_offset = bos[h].offset;
+    captable_kernel.bos++;
+    return 0;
+}
+
+static int kernel(unsigned long request, void *arg)
+{
+    switch (request) {
+    case DRM_IOCTL_PB_BO_CREATE:
+        return bo_create(arg);
+    case DRM_IOCTL_PB_BO_INFO: {
+        struct poulsback_bo_info *bo = arg;
+        if (!bo->handle || bo->handle >= BOS || !bos[bo->handle].live) {
+            errno = ENOENT;
+            return -1;
+        }
+        bo->size = bos[bo->handle].size;
+        bo->gpu_va = bos[bo->handle].gpu_va;
+        bo->mmap_offset = bos[bo->handle].offset;
+        bo->bo_class = bos[bo->handle].bo_class;
+        bo->flags = bos[bo->handle].flags;
+        bo->features = POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW;
+        return 0;
+    }
+    case DRM_IOCTL_GEM_CLOSE: {
+        const struct drm_gem_close *close_bo = arg;
+        if (!close_bo->handle || close_bo->handle >= BOS || !bos[close_bo->handle].live) {
+            errno = EINVAL;
+            return -1;
+        }
+        bos[close_bo->handle].live = false;
+        storage_put(bos[close_bo->handle].base);
+        return 0;
+    }
+    case DRM_IOCTL_PB_DISPLAY_INFO:
+        return 0; /* no CRTC lit: a render node's answer */
+    case DRM_IOCTL_GET_CAP:
+        ((struct drm_get_cap *)arg)->value = 64;
+        return 0;
+    case DRM_IOCTL_SYNCOBJ_CREATE:
+        ((struct drm_syncobj_create *)arg)->handle = ++syncobjs;
+        return 0;
+    case DRM_IOCTL_SYNCOBJ_DESTROY:
+    case DRM_IOCTL_SYNCOBJ_WAIT:
+        return 0;
+    case DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: {
+        struct drm_syncobj_handle *h = arg;
+        h->fd = fcntl(memory, F_DUPFD_CLOEXEC, 0);
+        return h->fd < 0 ? -1 : 0;
+    }
+    case DMA_BUF_IOCTL_EXPORT_SYNC_FILE: {
+        struct dma_buf_export_sync_file *fence = arg;
+        fence->fd = fcntl(memory, F_DUPFD_CLOEXEC, 0);
+        return fence->fd < 0 ? -1 : 0;
+    }
+    case DRM_IOCTL_PB_CONTEXT_CREATE:
+        ((struct poulsback_context_create *)arg)->handle = 200;
+        return 0;
+    case DRM_IOCTL_PB_CONTEXT_DESTROY:
+        return 0;
+    case DRM_IOCTL_PB_SUBMIT:
+        captable_kernel.submits++;
+        return 0;
+    case DRM_IOCTL_PB_SUBMIT_2D:
+        captable_kernel.submits_2d++;
+        return 0;
+    case SYNC_IOC_FILE_INFO: {
+        struct sync_file_info *info = arg;
+        info->status = 1;
+        info->num_fences = 1;
+        return 0;
+    }
+    case DMA_BUF_IOCTL_SYNC:
+        return 0;
+    default:
+        fprintf(stderr, "captable: the kernel has no ioctl 0x%lx\n", request);
+        errno = ENOTTY;
+        return -1;
+    }
+}
+
+int drmIoctl(int fd, unsigned long request, void *arg)
+{
+    (void)fd;
+    return kernel(request, arg);
+}
+int ioctl(int fd, unsigned long request, ...)
+{
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    (void)fd;
+    return kernel(request, arg);
+}
+
+int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *out)
+{
+    (void)flags;
+    if (!handle || handle >= BOS || !bos[handle].live) {
+        errno = ENOENT;
+        return -1;
+    }
+    const int dup = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (dup < 0)
+        return -1;
+    if (dup >= FDS) {
+        syscall(SYS_close, dup);
+        errno = EMFILE;
+        return -1;
+    }
+    fd_bo[dup].bo = bos[handle], fd_bo[dup].handle = handle, fd_bo[dup].used = true;
+    bos[bos[handle].base].refs++; /* the dma-buf keeps the storage */
+    *out = dup;
+    return 0;
+}
+int drmPrimeFDToHandle(int fd, int prime, uint32_t *handle)
+{
+    (void)fd;
+    if (prime < 0 || prime >= FDS || !fd_bo[prime].used) {
+        errno = EINVAL;
+        return -1;
+    }
+    const struct bo *e = &fd_bo[prime].bo;
+    uint32_t h = fd_bo[prime].handle;
+    if (!bos[h].live || bos[h].base != e->base || bos[h].offset != e->offset ||
+        bos[h].size != e->size) { /* the exporter's handle is gone: a new one, same storage */
+        const uint32_t fresh = handle_take();
+        if (!fresh) {
+            errno = ENOSPC;
+            return -1;
+        }
+        bos[fresh] = *e;
+        bos[fresh].refs = 0, bos[fresh].live = true;
+        bos[e->base].refs++;
+        fd_bo[prime].handle = h = fresh;
+    }
+    *handle = h;
+    return 0;
+}
+int close(int fd)
+{
+    if (fd >= 0 && fd < FDS && fd_bo[fd].used) {
+        storage_put(fd_bo[fd].bo.base);
+        fd_bo[fd].used = false;
+    }
+    return (int)syscall(SYS_close, fd);
+}
+
+/* A job is done when submitted: every fence descriptor is readable. */
+int poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    (void)timeout;
+    for (nfds_t i = 0; i < count; i++)
+        fds[i].revents = (short)(fds[i].events & POLLIN);
+    return (int)count;
+}
+
+/* A mapping of the device at a BO's offset, or of a dma-buf from its start, is of the BO's
+ * memfd pages. */
+void *mmap(void *address, size_t length, int protection, int flags, int fd, off_t offset)
+{
+    if (fd >= 0 && fd != memory && memory >= 0) {
+        if (fd < FDS && fd_bo[fd].used)
+            offset += (off_t)fd_bo[fd].bo.offset;
+        fd = memory;
+    }
+#ifdef SYS_mmap2
+    return (void *)syscall(SYS_mmap2, address, length, protection, flags, fd, offset >> 12);
+#else
+    return (void *)syscall(SYS_mmap, address, length, protection, flags, fd, offset);
+#endif
+}

@@ -14,7 +14,7 @@ okay to state; we can discuss what else the change needs together.
 Describe only the test scopes relevant to your change: builds/CPU checks,
 kernel runtime, GPU execution or presentation.
 For device results, include the machine/GPU and relevant software versions.
-Use docs/tests.md to select checks appropriate to the change. -->
+Use docs/development/tests.md to select checks appropriate to the change. -->
 
 ## Source and attribution
 
@@ -23,11 +23,11 @@ retained notices. Ask if you are unsure how to record these.
 Mention any AI assistance that matters for reviewing the change, and how you
 verified the result. Omit this explanation if it is not relevant to the change. -->
 
-## Before merge
+## Checklist
 
-<!-- These items can be completed during review, before the patch is merged. -->
+Tick what applies; the rest can be finished during review.
 
-- [ ] I have the right to submit this contribution under its stated license and have
-  preserved applicable copyright and license notices.
-- [ ] Each submitted commit has the appropriate DCO sign-offs, as described in
-  CONTRIBUTING.md. Existing sign-offs and agreed author/coauthor credit are preserved.
+- [ ] The title looks like `fix(video): short summary` (not sure? we'll help)
+- [ ] The docs page for this area is updated, or behaviour didn't change
+
+We run the hardware tests before merging, so you don't need a device.

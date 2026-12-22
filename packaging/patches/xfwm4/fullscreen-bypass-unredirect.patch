@@ -1,0 +1,394 @@
+From: Alex <alex@kmn.io>
+Subject: compositor: unredirect fullscreen windows that bypass the compositor
+Forwarded: no
+
+A managed fullscreen window that sets _NET_WM_BYPASS_COMPOSITOR=1 (mpv by
+default, SDL2 games) is never unredirected, so every frame it presents is
+copied again by the compositor and cannot be flipped. Four faults combine:
+
+1. add_win() reads the hint from the window the compositor tracks, which
+   for a managed window is its frame (client.c registers c->frame); clients
+   set it on their own window. The PropertyNotify handler looks the client
+   window up in the compositor's table, which holds only the frame, so later
+   changes are dropped too, and a deleted hint is never reset.
+2. The decision is taken only in map_win(). A window normally goes
+   fullscreen, and mpv sets the hint, after it is mapped: that is a
+   ConfigureNotify (resize_win()) or a PropertyNotify, never a second map.
+3. unredirect_win() only calls XCompositeUnredirectWindow(). Counting the
+   unredirected fullscreen windows and unmapping the composite overlay
+   window happen in map_win()'s branch for already unredirected windows,
+   which only a second MapNotify reaches. The overlay stays mapped above
+   the unredirected window, which then shows nothing, and the compositor
+   stops painting it.
+4. unmap_win() marks the window redirected without XCompositeRedirectWindow
+   (the X server does not restore the redirection on its own), so a
+   window that is remapped or leaves fullscreen is no longer composited.
+
+Read the hint from the client window (as the _NET_WM_OPAQUE_REGION code
+next to it does) and treat a deleted hint as 0. The overlay covers every
+unredirected window and shows every composited one, so it may come down
+only under a window that covers the whole screen, with every window shown
+above that one unredirected as well. update_unredirect() therefore decides
+for the whole screen, from the top of the stack: the visible windows down
+to the first one that covers the screen are unredirected when each of them
+asks to (the old conditions: hint 1, or an override-redirect window with
+unredirect_overlays and no preference; opaque, not shaped), every other
+window is redirected, and the overlay is down exactly while such a window
+exists. It runs after every map, unmap, restack, resize, reshape and hint
+change, so a window that is covered (Alt+Tab drops the fullscreen layer),
+leaves fullscreen or withdraws the hint is composited again at once, and no
+count can go stale. A window covering one monitor of several stays
+composited: the overlay would otherwise hide the other monitors. The new
+redirect_win() redirects the window again, empties its Damage object,
+which nothing consumed while the window was unredirected and which, left
+non-empty, never reports the window again, and drops the picture and the
+pixmap name made meanwhile (fix_region() asks for the picture of every
+opaque window in front, and naming the pixmap of an unredirected window
+fails), so the window is painted again without waiting for a resize.
+
+Check (packaging/tests/xfwm4-unredirect-probe.c, under Xvfb with
+xfwm4 --compositor=on): the window is unredirected with the overlay
+unmapped only while fullscreen, on top and with the hint 1; it is
+composited again and repaints when windowed, when another window is raised
+above it and when the hint is 0, and is composited again after it is
+withdrawn; a second window asking to bypass is composited again when the
+first leaves fullscreen.
+Stock xfwm4 keeps it redirected.
+
+Applies to xfwm4 4.18.0 and 4.20.0.
+
+--- a/src/compositor.c
++++ b/src/compositor.c
+@@ -134,7 +134,6 @@ struct _CWindow
+     gboolean viewable;
+     gboolean shaped;
+     gboolean redirected;
+-    gboolean fulloverlay;
+     gboolean argb;
+     gboolean skipped;
+     gboolean native_opacity;
+@@ -3095,7 +3094,7 @@ set_win_opacity (CWindow *cw, guint32 opacity)
+ }
+ 
+ static void
+-map_win (CWindow *cw)
++redirect_win (CWindow *cw)
+ {
+     ScreenInfo *screen_info;
+     DisplayInfo *display_info;
+@@ -3103,31 +3102,159 @@ map_win (CWindow *cw)
+     g_return_if_fail (cw != NULL);
+     TRACE ("window 0x%lx", cw->id);
+ 
++    if (WIN_IS_REDIRECTED(cw))
++    {
++        return;
++    }
++
+     screen_info = cw->screen_info;
+     display_info = screen_info->display_info;
+ 
+-    if (!WIN_IS_REDIRECTED(cw))
++    /* XCompositeUnredirectWindow dropped the window's redirection for good: a later map
++     * or the root window's subwindow redirection does not restore it. */
++    myDisplayErrorTrapPush (display_info);
++    XCompositeRedirectWindow (display_info->dpy, cw->id, CompositeRedirectManual);
++    /* Both were made while it was unredirected (fix_region () asks for the picture of every
++     * opaque window in front): the picture names the window, not its new pixmap, and the
++     * pixmap id names nothing, which would keep the window from being painted. */
++#if HAVE_NAME_WINDOW_PIXMAP
++    if (cw->name_window_pixmap)
++    {
++        XFreePixmap (display_info->dpy, cw->name_window_pixmap);
++        cw->name_window_pixmap = None;
++    }
++#endif
++    if (cw->picture)
++    {
++        XRenderFreePicture (display_info->dpy, cw->picture);
++        cw->picture = None;
++    }
++    if (cw->damage)
++    {
++        /* Nothing consumed the damage it drew while unredirected; left non-empty, the
++         * XDamageReportNonEmpty object never reports the window again. */
++        XDamageSubtract (display_info->dpy, cw->damage, None, None);
++    }
++    myDisplayErrorTrapPopIgnored (display_info);
++    cw->redirected = TRUE;
++    TRACE ("window 0x%lx redirected", cw->id);
++
++    if (WIN_IS_VISIBLE(cw))
++    {
++        cw->damaged = TRUE;
++        damage_win (cw);
++    }
++}
++
++/* For NET_WM_BYPASS_COMPOSITOR, 0 indicates no preference, 1 hints
++ * the compositor to disabling compositing.
++ */
++static gboolean
++may_bypass (CWindow *cw)
++{
++    return WIN_IS_NATIVE_OPAQUE(cw) && !WIN_IS_SHAPED(cw) &&
++           ((cw->bypass_compositor == 1) ||
++            (cw->screen_info->params->unredirect_overlays &&
++             WIN_IS_OVERRIDE(cw) && cw->bypass_compositor == 0));
++}
++
++/* The overlay window covers every unredirected window and shows all composited ones, so it
++ * may come down only under a window that covers the whole screen, with every window shown
++ * above that one unredirected too. Windows therefore bypass the compositor only as the top
++ * of the stack: the visible windows from the top down to the first one covering the screen,
++ * each asking to. Re-decided after every map, unmap, restack, resize, shape or hint change,
++ * because a window usually goes fullscreen, asks to bypass or is covered after its map. */
++static void
++update_unredirect (ScreenInfo *screen_info)
++{
++    GList *list;
++    CWindow *cw;
++    CWindow *full;
++    gboolean on_top;
++
++    full = NULL;
++    for (list = screen_info->cwindows; list; list = g_list_next (list))
+     {
+-        cw->fulloverlay = is_fullscreen (cw);
+-        if (cw->fulloverlay)
++        cw = (CWindow *) list->data;
++        if (!WIN_IS_VISIBLE(cw) ||
++            (cw->attr.x + cw->attr.width < 1) || (cw->attr.y + cw->attr.height < 1) ||
++            (cw->attr.x >= screen_info->width) || (cw->attr.y >= screen_info->height))
++        {
++            continue;
++        }
++        if (!may_bypass (cw))
++        {
++            break;
++        }
++        if (WIN_IS_FULLSCREEN(cw))
++        {
++            full = cw;
++            break;
++        }
++    }
++
++    on_top = (full != NULL);
++    for (list = screen_info->cwindows; list; list = g_list_next (list))
++    {
++        cw = (CWindow *) list->data;
++        if (on_top && WIN_IS_VISIBLE(cw) && may_bypass (cw))
++        {
++            if (WIN_IS_REDIRECTED(cw))
++            {
++                TRACE ("unredirecting toplevel window 0x%lx", cw->id);
++                cw->opacity = NET_WM_OPAQUE;
++                unredirect_win (cw);
++            }
++        }
++        else if (!WIN_IS_REDIRECTED(cw))
+         {
+-            /*
+-             * To be safe, we only count the fullscreen un-redirected windows.
+-             * We do not want a smaller override redirect such as a tooltip
+-             * for example to prevent the overlay to be remapped and leave
+-             * a black screen until the tooltip is unmapped...
+-             */
+-            screen_info->wins_unredirected++;
+-            TRACE ("mapping fullscreen window 0x%lx, wins_unredirected increased to %i", cw->id, screen_info->wins_unredirected);
++            TRACE ("redirecting toplevel window 0x%lx", cw->id);
++            redirect_win (cw);
+         }
+-        TRACE ("mapping unredirected window 0x%lx, wins_unredirected is now %i", cw->id, screen_info->wins_unredirected);
++        if (cw == full)
++        {
++            on_top = FALSE;
++        }
++    }
++
++    /* wins_unredirected is 1 while the overlay is down. */
++    if ((full != NULL) != (screen_info->wins_unredirected > 0))
++    {
++        screen_info->wins_unredirected = (full != NULL);
+ #if HAVE_OVERLAYS
+-        if ((screen_info->wins_unredirected == 1) && (display_info->have_overlays))
++        if (screen_info->display_info->have_overlays)
+         {
+-            TRACE ("unmapping overlay window");
+-            XUnmapWindow (myScreenGetXDisplay (screen_info), screen_info->overlay);
++            TRACE ("%s overlay window", full ? "unmapping" : "remapping");
++            if (full)
++            {
++                XUnmapWindow (myScreenGetXDisplay (screen_info), screen_info->overlay);
++            }
++            else
++            {
++                XMapWindow (myScreenGetXDisplay (screen_info), screen_info->overlay);
++            }
+         }
+ #endif /* HAVE_OVERLAYS */
++        if (!full)
++        {
++            damage_screen (screen_info);
++        }
++    }
++}
++
++static void
++map_win (CWindow *cw)
++{
++    ScreenInfo *screen_info;
++
++    g_return_if_fail (cw != NULL);
++    TRACE ("window 0x%lx", cw->id);
++
++    screen_info = cw->screen_info;
++
++    if (!WIN_IS_REDIRECTED(cw))
++    {
++        /* Already unredirected by update_unredirect (). */
+         return;
+     }
+ 
+@@ -3141,65 +3268,28 @@ map_win (CWindow *cw)
+     {
+         /* Make those opaque, we don't want them to be transparent */
+         cw->opacity = NET_WM_OPAQUE;
+-
+-        /* For NET_WM_BYPASS_COMPOSITOR, 0 indicates no preference, 1 hints
+-         * the compositor to disabling compositing.
+-         */
+-        if ((cw->bypass_compositor == 1) ||
+-            (screen_info->params->unredirect_overlays &&
+-             WIN_IS_OVERRIDE(cw) && cw->bypass_compositor == 0))
+-        {
+-            TRACE ("unredirecting toplevel window 0x%lx", cw->id);
+-            unredirect_win (cw);
+-        }
+     }
++    update_unredirect (screen_info);
+ }
+ 
+ static void
+ unmap_win (CWindow *cw)
+ {
+-    ScreenInfo *screen_info;
+-    DisplayInfo *display_info;
+-
+     g_return_if_fail (cw != NULL);
+     TRACE ("window 0x%lx", cw->id);
+ 
+-    screen_info = cw->screen_info;
+-    display_info = screen_info->display_info;
+-
+-    if (!WIN_IS_REDIRECTED(cw) && (screen_info->wins_unredirected > 0))
+-    {
+-        if (cw->fulloverlay)
+-        {
+-            screen_info->wins_unredirected--;
+-            TRACE ("unmapping fullscreen window 0x%lx, wins_unredirected decreased to %i",
+-                   cw->id, screen_info->wins_unredirected);
+-        }
+-        TRACE ("unmapped window 0x%lx, wins_unredirected is now %i", cw->id, screen_info->wins_unredirected);
+-        if (!screen_info->wins_unredirected)
+-        {
+-            /* Restore the overlay if that was the last unredirected window */
+-#if HAVE_OVERLAYS
+-            if (display_info->have_overlays)
+-            {
+-                TRACE ("remapping overlay window");
+-                XMapWindow (myScreenGetXDisplay (screen_info), screen_info->overlay);
+-            }
+-#endif /* HAVE_OVERLAYS */
+-            damage_screen (screen_info);
+-       }
+-    }
+-    else if (WIN_IS_VISIBLE(cw))
++    if (WIN_IS_REDIRECTED(cw) && WIN_IS_VISIBLE(cw))
+     {
+         damage_win (cw);
+     }
+ 
+     cw->viewable = FALSE;
+     cw->damaged = FALSE;
+-    cw->redirected = TRUE;
+-    cw->fulloverlay = FALSE;
+ 
+     free_win_data (cw, FALSE);
++
++    /* Redirects it again for its next map, and re-decides for the windows it covered. */
++    update_unredirect (cw->screen_info);
+ }
+ 
+ static void
+@@ -3375,7 +3465,6 @@ add_win (DisplayInfo *display_info, Window id, Client *c)
+     new->id = id;
+     new->damaged = FALSE;
+     new->redirected = TRUE;
+-    new->fulloverlay = FALSE;
+     new->shaped = is_shaped (display_info, id);
+     new->viewable = (new->attr.map_state == IsViewable);
+ 
+@@ -3417,7 +3506,8 @@ add_win (DisplayInfo *display_info, Window id, Client *c)
+     {
+         update_opaque_region (new, id);
+     }
+-    getBypassCompositor (display_info, id, &new->bypass_compositor);
++    /* A managed window is tracked by its frame; the hint is on the client window. */
++    getBypassCompositor (display_info, c ? c->window : id, &new->bypass_compositor);
+     init_opacity (new);
+     determine_mode (new);
+ 
+@@ -3579,6 +3669,9 @@ resize_win (CWindow *cw, gint x, gint y, gint width, gint height, gint bw)
+     }
+ 
+     myDisplayErrorTrapPopIgnored (display_info);
++
++    /* Going fullscreen or back, and a restack, end here. */
++    update_unredirect (screen_info);
+ }
+ 
+ static void
+@@ -3646,6 +3739,8 @@ reshape_win (CWindow *cw)
+     }
+ 
+     myDisplayErrorTrapPopIgnored (display_info);
++
++    update_unredirect (screen_info);
+ }
+ 
+ static void
+@@ -3927,12 +4022,22 @@ compositorHandlePropertyNotify (DisplayInfo *display_info, XPropertyEvent *ev)
+     }
+     else if (ev->atom == display_info->atoms[NET_WM_BYPASS_COMPOSITOR])
+     {
+-        CWindow *cw = find_cwindow_in_display (display_info, ev->window);
++        Client* c;
++        CWindow *cw;
++
+         TRACE ("NET_WM_BYPASS_COMPOSITOR changed for id 0x%lx", ev->window);
++        /* The client window carries the hint, the compositor tracks its frame. */
++        c = myDisplayGetClientFromWindow (display_info, ev->window, SEARCH_WINDOW);
++        cw = find_cwindow_in_display (display_info, c ? c->frame : ev->window);
+ 
+         if (is_on_compositor (cw))
+         {
+-            getBypassCompositor (display_info, cw->id, &cw->bypass_compositor);
++            if (!getBypassCompositor (display_info, ev->window, &cw->bypass_compositor))
++            {
++                /* Deleted: no preference. */
++                cw->bypass_compositor = 0;
++            }
++            update_unredirect (cw->screen_info);
+         }
+     }
+     else if (ev->atom == display_info->atoms[NET_WM_OPAQUE_REGION])
+@@ -4042,6 +4147,7 @@ compositorHandleCirculateNotify (DisplayInfo *display_info, XCirculateEvent *ev)
+         above = None;
+     }
+     restack_win (cw, above);
++    update_unredirect (cw->screen_info);
+ }
+ 
+ static void

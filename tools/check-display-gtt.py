@@ -7,79 +7,264 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import resource
 import shutil
-import signal
-import subprocess
-import time
+import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests/kernel/test_display_gtt.c"
-LOCK = ROOT / "kernel/integration/linux.lock.json"
-PATCH = ROOT / "kernel/integration/linux.patch"
-
-
-def identity(path):
-    raw = path.read_bytes()
-    return {"path": str(path), "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
-
-
-def write_json(path, value):
-    with path.open("x") as stream:
-        json.dump(value, stream, indent=2)
-        stream.write("\n")
+IRQ_FIXTURE = ROOT / "tests/kernel/test_system_sleep_irq.c"
+VBLANK_FIXTURE = ROOT / "tests/kernel/test_sleep_vblank.c"
+DISPLAY_ACCESS_FIXTURE = ROOT / "tests/kernel/test_sleep_display_access.c"
+UNWIND_FIXTURE = ROOT / "tests/kernel/test_sleep_unwind.c"
+OPREGION_FIXTURE = ROOT / "tests/kernel/test_sleep_opregion.c"
+LVDS_INIT_FIXTURE = ROOT / "tests/kernel/test_lvds_init.c"
+OAKTRAIL_PM_FIXTURE = ROOT / "tests/kernel/test_oaktrail_system_sleep.c"
+PSB_BLANK_FIXTURE = ROOT / "tests/kernel/test_psb_sleep_blank.c"
+PROBE_TAKEOVER_FIXTURE = ROOT / "tests/kernel/test_probe_takeover.c"
+sys.path.insert(0, str(ROOT / "tools"))
+from kernel_fixture import LOCK, PATCH, command, identity, item, stage_sources, write_json  # noqa: E402
 
 
 def function(text, name):
-    """Select one complete function in the pinned C source profile."""
-    match = re.search(r"(?m)^(?:static )?(?:void|int|uint32_t) " + name + r"\([^;]*?\)\n\{", text)
-    if not match:
-        raise ValueError("Missing source function: " + name)
-    start = text.index("{", match.start())
-    depth, end = 1, start + 1
-    while depth:
-        depth += (text[end] == "{") - (text[end] == "}")
-        end += 1
-    return text[match.start() : end] + "\n"
+    """The one complete definition of function NAME in the pinned C source profile."""
+    return item(
+        text,
+        r"(?:static )?(?:(?:void|int|uint32_t|u32|bool|irqreturn_t|enum drm_connector_status)\s+|struct \w+ \*)"
+        + name
+        + r"\([^;]*?\)\n\{",
+        "function " + name,
+    )
 
 
-def command(argv, directory, name):
-    start = time.monotonic_ns()
-    timeout = False
-    with (
-        (directory / (name + ".stdout")).open("xb") as stdout,
-        (directory / (name + ".stderr")).open("xb") as stderr,
-    ):
-        child = subprocess.Popen(
-            argv, cwd=directory, stdout=stdout, stderr=stderr, start_new_session=True
+def statement(text, source, name):
+    """One exact statement that another owner's formula must keep."""
+    if text.count(source) != 1:
+        raise ValueError("Missing or ambiguous source statement: " + name)
+    return source
+
+
+def write_sleep_irq_fixture(stage, output, power, probe):
+    registers = (
+        "PSB_HWSTAM",
+        "PSB_INT_IDENTITY_R",
+        "PSB_INT_MASK_R",
+        "PSB_INT_ENABLE_R",
+        "_PSB_PIPE_EVENT_FLAG",
+        "_PSB_IRQ_ASLE",
+        "_PSB_IRQ_SGX_FLAG",
+        "_PSB_IRQ_MSVDX_FLAG",
+        "_PSB_IRQ_DISP_HOTSYNC",
+        "_PSB_VSYNC_PIPEA_FLAG",
+        "_PSB_VSYNC_PIPEB_FLAG",
+        "PORT_HOTPLUG_STAT",
+        "PIPE_VBLANK_INTERRUPT_ENABLE",
+        "PIPE_LEGACY_BLC_EVENT_ENABLE",
+        "PIPEASTAT",
+        "PIPEBSTAT",
+        "PSB_LID_DELAY",
+        "PP_CONTROL",
+        "POWER_TARGET_ON",
+        "ASLE_SET_BACKLIGHT",
+        "ASLE_REQ_MSK",
+    )
+    opregion = (stage / "opregion.c").read_text()
+    header = (stage / "psb_drv.h").read_text() + (stage / "psb_intel_reg.h").read_text()
+    definitions = {}
+    pattern = r"(?m)^#define (" + "|".join(registers) + r")[ \t]+(?:[^\n]*\\\n)*[^\n]*"
+    for match in re.finditer(pattern, header + opregion):
+        definitions[match[1]] = match[0]
+    if definitions.keys() != set(registers):
+        raise ValueError(f"Missing IRQ fixture constants: {set(registers) - definitions.keys()}")
+    (output / "sleep-irq-registers.current.inc").write_text("\n".join(definitions.values()) + "\n")
+    groups = (
+        (
+            power,
+            (
+                "gma_display_get",
+                "gma_display_put",
+                "poulsback_sleep_intx_inhibit",
+                "poulsback_sleep_intx_restore",
+            ),
+        ),
+        (probe, ("psb_sgx_irq", "psb_sgx_restore", "psb_sgx_power", "psb_msvdx_irq")),
+        (
+            (stage / "psb_irq.c").read_text(),
+            (
+                "gma_sgx_service",
+                "gma_irq_handler",
+                "gma_irq_preinstall",
+                "gma_irq_postinstall",
+                "gma_irq_request",
+                "gma_irq_install",
+                "gma_irq_install_masked",
+                "gma_irq_mask",
+                "gma_irq_reconcile_vblank",
+                "gma_irq_publish",
+                "gma_irq_free",
+                "gma_irq_seal",
+                "gma_irq_unseal",
+                "gma_irq_uninstall",
+            ),
+        ),
+        (
+            (stage / "psb_lid.c").read_text(),
+            (
+                "psb_lid_update",
+                "psb_lid_poll",
+                "psb_lid_init",
+                "psb_lid_pause",
+                "psb_lid_resume",
+                "psb_lid_fini",
+            ),
+        ),
+        (
+            opregion,
+            (
+                "psb_intel_opregion_asle_work",
+                "psb_intel_opregion_asle_intr",
+                "psb_intel_opregion_asle_pause",
+                "psb_intel_opregion_asle_resume",
+            ),
+        ),
+    )
+    (output / "sleep-irq.current.inc").write_text(
+        "\n".join(function(source, name) for source, names in groups for name in names)
+    )
+    (output / "test-irq.c").write_bytes(IRQ_FIXTURE.read_bytes())
+
+
+def write_oaktrail_pm_fixture(stage, output):
+    """The installed oaktrail_device.c system-sleep bodies, for test_oaktrail_system_sleep.c."""
+    oaktrail = (stage / "oaktrail_device.c").read_text()
+    header = (stage / "psb_drv.h").read_text()
+    structures = []
+    for name in ("psb_pipe", "psb_state", "cdv_state", "psb_save_area"):
+        match = re.search(rf"(?ms)^struct {name} \{{.*?^\}};", header)
+        if not match:
+            raise ValueError("Missing Oak Trail PM structure: " + name)
+        structures.append(match[0])
+    (output / "oaktrail-state.current.inc").write_text("\n".join(structures) + "\n")
+    (output / "oaktrail-pm.current.inc").write_text(
+        "\n".join(
+            function(oaktrail, name)
+            for name in (
+                "oaktrail_save_display_registers",
+                "oaktrail_wait_panel",
+                "oaktrail_sleep_blank",
+                "oaktrail_restore_display_registers",
+                "oaktrail_set_island",
+                "oaktrail_display_island",
+                "oaktrail_power_down",
+                "oaktrail_power_up",
+                "oaktrail_read_power_bases",
+                "oaktrail_is_q550",
+                "oaktrail_sleep_supported",
+                "oaktrail_power_bases_sane",
+                "oaktrail_power_bases",
+                "oaktrail_video_islands",
+                "oaktrail_sleep_ports",
+                "oaktrail_sleep_islands_note",
+                "oaktrail_sgx_clocks",
+                "oaktrail_sgx_island",
+                "oaktrail_sgx_power",
+            )
         )
-        try:
-            code = child.wait(timeout=120)
-        except subprocess.TimeoutExpired:
-            timeout = True
-            os.killpg(child.pid, signal.SIGTERM)
-            try:
-                code = child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL)
-                code = child.wait(timeout=5)
-    row = {
-        "argv": argv,
-        "pid": child.pid,
-        "returncode": code,
-        "timeout": timeout,
-        "begin_ns": start,
-        "end_ns": time.monotonic_ns(),
-    }
-    write_json(directory / (name + ".json"), row)
-    if code or timeout:
-        raise RuntimeError("Failed source check: " + name)
-    return row
+    )
+    (output / "oaktrail-lvds-power.current.inc").write_text(
+        function((stage / "oaktrail_lvds.c").read_text(), "oaktrail_lvds_set_power")
+    )
+    bases = re.findall(r"(?m)^#define Q550_(?:APM|OSPM)_BASE[^\n]+", oaktrail)
+    if len(bases) != 2:
+        raise ValueError("Missing Q550 PUnit base definitions")
+    (output / "oaktrail-bases.current.inc").write_text("\n".join(bases) + "\n")
+    shutil.copyfile(stage / "psb_intel_reg.h", output / "psb_intel_reg.h")
+    shutil.copyfile(OAKTRAIL_PM_FIXTURE, output / "test-oaktrail-pm.c")
+
+
+def write_psb_blank_fixture(stage, output):
+    """Poulsbo's stop of the pipes left lit, for test_psb_sleep_blank.c."""
+    offsets = re.search(r"(?ms)^struct psb_offset \{.*?^\};", (stage / "psb_drv.h").read_text())
+    if not offsets:
+        raise ValueError("Missing pipe register map structure")
+    (output / "psb-offset.current.inc").write_text(offsets[0] + "\n")
+    (output / "psb-blank.current.inc").write_text(
+        function((stage / "psb_intel_lvds.c").read_text(), "psb_intel_lvds_wait_power")
+        + function((stage / "psb_device.c").read_text(), "psb_sleep_blank")
+    )
+    shutil.copyfile(PSB_BLANK_FIXTURE, output / "test-psb-blank.c")
+
+
+def write_probe_takeover_fixture(stage, output):
+    """The probe, load and takeover bodies with the backlight helpers and the fbdev
+    console's setup and teardown, for test_probe_takeover.c; their constants and register macros come from the stage."""
+    definitions = []
+    for header, names in (
+        (
+            "psb_drv.h",
+            (
+                "IS_MRST",
+                "PSB_VDC_OFFSET",
+                "PSB_VDC_SIZE",
+                "PSB_SGX_SIZE",
+                "PSB_MMIO_RESOURCE",
+                "PSB_AUX_RESOURCE",
+                "PSB_LPC_GBA",
+                "PSB_HWSTAM",
+                "PSB_INT_MASK_R",
+                "PSB_INT_ENABLE_R",
+                "PSB_MAX_BRIGHTNESS",
+                "PSB_WVDC32",
+                "PSB_RSGX32",
+            ),
+        ),
+        ("psb_intel_drv.h", ("INTEL_OUTPUT_LVDS", "INTEL_OUTPUT_MIPI")),
+        ("psb_reg.h", ("PSB_CR_CORE_ID", "PSB_CR_CORE_REVISION")),
+    ):
+        text = (stage / header).read_text()
+        for name in names:
+            found = re.findall(rf"(?m)^#define {name}\b[^\n]*", text)
+            if len(found) != 1:
+                raise ValueError("Missing or ambiguous probe definition: " + name)
+            definitions.append(found[0])
+    (output / "probe-takeover-defines.current.inc").write_text("\n".join(definitions) + "\n")
+    probe = (stage / "psb_drv.c").read_text()
+    backlight = (stage / "backlight.c").read_text()
+    console = (stage / "framebuffer.c").read_text()
+    (output / "probe-takeover.current.inc").write_text(
+        "\n".join(
+            function(source, name)
+            for source, names in (
+                (
+                    backlight,
+                    (
+                        "gma_backlight_enable",
+                        "gma_backlight_disable",
+                        "gma_backlight_set",
+                        "gma_backlight_init",
+                    ),
+                ),
+                (
+                    console,
+                    (
+                        "psb_fbdev_destroy",
+                        "psb_fbdev_init",
+                        "psb_fbdev_fini",
+                        "psb_modeset_cleanup",
+                    ),
+                ),
+                (
+                    probe,
+                    ("psb_device_release", "psb_takeover", "psb_driver_load", "psb_pci_probe"),
+                ),
+            )
+            for name in names
+        )
+    )
+    shutil.copyfile(PROBE_TAKEOVER_FIXTURE, output / "test-probe-takeover.c")
 
 
 def main():
@@ -92,44 +277,55 @@ def main():
     output = args.output.absolute()
     if output.parent.resolve(strict=True) != output.parent:
         raise ValueError("Use a canonical output parent")
-    lock = json.loads(LOCK.read_bytes())
-    selected = {}
-    for relative, expected in lock["linux_source_files"].items():
-        path = source / relative
-        if path.resolve(strict=True) != path:
-            raise ValueError("Symlinked Linux input: " + relative)
-        actual = identity(path)
-        if {key: actual[key] for key in ("bytes", "sha256")} != expected:
-            raise ValueError("Linux input differs from lock: " + relative)
-        selected[relative] = actual
-    project = [identity(path) for path in (LOCK, PATCH, FIXTURE, Path(__file__).resolve())]
-    output.mkdir()  # Existing and partial outputs are never reused.
-    stage = output / "linux"
-    stage.mkdir()
-    for relative in selected:
-        path = Path(relative)
-        if str(path.parent) == "drivers/gpu/drm/gma500":
-            shutil.copyfile(source / relative, stage / path.name)
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    children = [
-        command(
-            [
-                "/usr/bin/patch",
-                "--batch",
-                "--fuzz=0",
-                "--no-backup-if-mismatch",
-                "-p1",
-                "-i",
-                str(PATCH),
-            ],
-            stage,
-            "patch",
+    linked = [
+        ROOT / name
+        for name in (
+            "kernel/memory/poulsback_vm_layout.c",
+            "kernel/memory/poulsback_vm_layout.h",
+            "kernel/engine/poulsback_twod.c",
+            "kernel/engine/poulsback_twod.h",
+            "src/raster/sgx535_2d_encoder.c",
+            "src/raster/sgx535_2d_encoder.h",
+            "kernel/engine/poulsback_teardown.c",
+            "kernel/engine/poulsback_teardown.h",
         )
     ]
+    display_source = ROOT / "kernel/display/poulsback_display_psb_source.c"
+    display_header = ROOT / "kernel/display/poulsback_display.h"
+    ddx_source = ROOT / "src/xorg/poulsback_drv.c"
+    mesa_source = ROOT / "src/gallium/mesa/poulsback/poulsback_texture.c"
+    inputs = (
+        LOCK,
+        PATCH,
+        FIXTURE,
+        IRQ_FIXTURE,
+        VBLANK_FIXTURE,
+        DISPLAY_ACCESS_FIXTURE,
+        UNWIND_FIXTURE,
+        OPREGION_FIXTURE,
+        LVDS_INIT_FIXTURE,
+        OAKTRAIL_PM_FIXTURE,
+        PSB_BLANK_FIXTURE,
+        PROBE_TAKEOVER_FIXTURE,
+        display_source,
+        display_header,
+        ROOT / "kernel/display/poulsback_display_psb_source.h",
+        ddx_source,
+        mesa_source,
+        Path(__file__).resolve(),
+        ROOT / "tools/kernel_fixture.py",
+        *linked,
+    )
+    project = [identity(path) for path in inputs]
+    output.mkdir()  # Existing and partial outputs are never reused.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    selected, stage, patched = stage_sources(source, output)
+    children = [patched]
     gtt = (stage / "gtt.c").read_text()
     gem = (stage / "gem.c").read_text()
     power = (stage / "power.c").read_text()
     header = (stage / "gtt.h").read_text()
+    probe = (stage / "psb_drv.c").read_text()
     structure = re.search(r"(?ms)^struct psb_gtt \{.*?^\};", header)
     if not structure:
         raise ValueError("Missing pinned GTT structure")
@@ -140,10 +336,393 @@ def main():
     )
     (output / "gtt-struct.current.inc").write_text(structure.group(0) + "\n")
     (output / "gem-stolen.current.inc").write_text(function(gem, "psb_gem_mm_populate_stolen"))
+    (output / "gem-init.current.inc").write_text(function(gem, "psb_gem_mm_init"))
+    (output / "sleep-pci-defines.current.inc").write_text(
+        "\n".join(re.findall(r"(?m)^#define SCH_(?:MSAC|GC_GMS)[^\n]+", power)) + "\n"
+    )
+    park_limits = re.findall(r"(?m)^#define POULSBACK_SLEEP_USERS_(?:MS|POLL_MS)[^\n]+", power)
+    if len(park_limits) != 2:
+        raise ValueError("Missing sleep display wait limits")
+    park_counts = re.search(
+        r"(?ms)^struct poulsback_display_park \{.*?^\};",
+        (ROOT / "kernel/display/poulsback_display_psb_source.h").read_text(),
+    )
+    if not park_counts:
+        raise ValueError("Missing sleep park counts")
+    notifier = re.search(
+        r"(?ms)^static bool gma_restoring;.*?^static struct notifier_block gma_pm_notifier = \{.*?^\};",
+        power,
+    )
+    if not notifier:
+        raise ValueError("Missing hibernation notifier")
     (output / "power-resume.current.inc").write_text(
-        function(power, "gma_resume_display") + "\n" + function(power, "gma_power_resume")
+        park_counts.group(0)
+        + "\n"
+        + notifier.group(0)
+        + "\n"
+        + "\n".join(park_limits)
+        + "\n"
+        + "\n".join(
+            function(power, name)
+            for name in (
+                "gma_display_get",
+                "gma_display_put",
+                "gma_display_bind",
+                "gma_display_unbind",
+                "gma_loading_image",
+                "gma_quiesce_display",
+                "gma_quiesce_pipe_b",
+                "gma_unquiesce_display",
+                "gma_display_reopen",
+                "poulsback_sleep_source",
+                "poulsback_sleep_refuse",
+                "poulsback_sleep_refuse_source",
+                "poulsback_sleep_refuse_island",
+                "poulsback_sleep_check_dstate",
+                "poulsback_sleep_validate_bar",
+                "poulsback_sleep_intx_inhibit",
+                "poulsback_sleep_intx_reinhibit",
+                "poulsback_sleep_intx_restore",
+                "poulsback_sleep_validate_pci",
+                "poulsback_sleep_validate_gtt",
+                "poulsback_save_sleep_gtt",
+                "poulsback_restore_sleep_gtt",
+                "poulsback_sleep_hold",
+                "poulsback_sleep_hold_all",
+                "poulsback_sleep_display_park",
+                "gma_system_prepare",
+                "gma_system_complete",
+                "poulsback_sleep_enter",
+                "gma_system_suspend",
+                "gma_system_freeze",
+                "gma_system_poweroff",
+                "poulsback_restore_stolen",
+                "poulsback_sleep_leave",
+                "gma_system_resume",
+                "gma_system_restore",
+            )
+        )
+    )
+    # Compile the applied PCI registration and PM table with the same bodies
+    # exercised below, so missing or miswired callbacks cannot pass as direct calls.
+    declarations = []
+    for kind, name in (
+        ("const struct dev_pm_ops", "psb_pm_ops"),
+        ("struct pci_driver", "psb_pci_driver"),
+    ):
+        match = re.search(r"(?ms)^static " + kind + r"\s+" + name + r"\s*=\s*\{.*?^\};", probe)
+        if not match:
+            raise ValueError("Missing PCI PM declaration: " + name)
+        declarations.append(match.group(0))
+    (output / "sleep-registration.current.inc").write_text("\n".join(declarations) + "\n")
+    bases = re.findall(
+        r"(?m)^\tPSB_WSGX32\([^\n]+, PSB_CR_(?:PDS_EXEC_BASE|BIF_3D_REQ_BASE)\);", probe
+    )
+    if len(bases) != 2:
+        raise ValueError("Missing or ambiguous initial requester writes")
+    (output / "probe.current.inc").write_text(
+        function(probe, "psb_spank")
+        + function(probe, "psb_sgx_bif_reset")
+        + function(probe, "psb_do_init")
+        + "static void probe_request_bases(struct drm_psb_private *dev_priv) {\n"
+        + "\n".join(bases)
+        + "\n}\n"
+    )
+    # Register constants come from the same locked Linux source, not test copies.
+    shutil.copyfile(stage / "psb_reg.h", output / "psb_reg.h")
+    mask = re.search(r"(?m)^#define _PSB_MMU_ER_MASK[^\n]+", (stage / "psb_drv.h").read_text())
+    if not mask:
+        raise ValueError("Missing locked requester mask")
+    (output / "probe-mask.current.inc").write_text(mask.group(0) + "\n")
+    (output / "display-geometry.current.inc").write_text(
+        function(display_source.read_text(), "psb_base_geometry")
+    )
+    finish_limits = re.findall(
+        r"(?m)^#define PSB_FINISH_(?:POLL_MS|POLLS)[^\n]+", display_source.read_text()
+    )
+    if len(finish_limits) != 2:
+        raise ValueError("Missing source finish polling limits")
+    (output / "display-finish.current.inc").write_text(
+        "\n".join(finish_limits)
+        + "\n"
+        + function(display_source.read_text(), "psb_owner")
+        + function(display_source.read_text(), "poulsback_display_psb_finish")
+        + function(display_source.read_text(), "psb_plane_scans_binding")
+        + function(display_source.read_text(), "psb_owner_untyped")
+        + function(display_source.read_text(), "poulsback_display_psb_sleep_park")
+        + function(display_source.read_text(), "psb_owner_frames_after")
+        + function(display_source.read_text(), "psb_owner_fetch_done")
+        + function(display_source.read_text(), "poulsback_display_psb_retire")
+        + function(display_source.read_text(), "psb_legacy_request_unchanged")
+        + function(display_source.read_text(), "psb_commit_legacy")
+    )
+    console = (stage / "framebuffer.c").read_text()
+    window = "".join(
+        statement(display_header.read_text(), line, line) + "\n"
+        for line in (
+            "#define POULSBACK_DISPLAY_SLOT_ALIGN SZ_256K",
+            "#define POULSBACK_DISPLAY_WINDOW SZ_32M",
+        )
+    )
+    # Each statement compiles unchanged over a stand-in for its own variables.
+    console_pitch = statement(
+        console,
+        "mode_cmd.pitches[0] = ALIGN(mode_cmd.width * DIV_ROUND_UP(bpp, 8), 64);",
+        "console pitch",
+    )
+    ddx_pitch = statement(
+        ddx_source.read_text(),
+        "uint32_t pitch = ((uint32_t)width * 4 + 127) & ~127u;",
+        "DDX front pitch",
+    )
+    mesa_row = statement(
+        mesa_source.read_text(),
+        "row = ((uint64_t)t->width0 * 4u + 127u) & ~UINT64_C(127);",
+        "Mesa linear stride",
+    )
+    (output / "display-join.current.inc").write_text(
+        window
+        + "static u32 console_pitch(u32 width, u32 bpp)\n{\n"
+        + "    struct {\n        u32 width, pitches[1];\n    } mode_cmd = {width, {0}};\n"
+        + f"    {console_pitch}\n    return mode_cmd.pitches[0];\n}}\n"
+        + "static u32 ddx_front_pitch(u32 front_width)\n{\n"
+        + "    const int width = (int)front_width;\n"
+        + f"    {ddx_pitch}\n    return pitch;\n}}\n"
+        + "static u32 mesa_linear_stride(u32 width)\n{\n"
+        + "    const struct {\n        u32 width0;\n    } resource = {width}, *t = &resource;\n"
+        + f"    uint64_t row;\n    {mesa_row}\n    return (u32)row;\n}}\n"
+        + function(console, "psbfb_probe")
+    )
+    # What stolen memory holds when fbdev sizes its console. psb_modeset_init gives each
+    # CRTC's cursor its stolen pages before psb_fbdev_init; psbfb_create's backing comes after.
+    load = (stage / "psb_drv.c").read_text()
+    modeset, fbdev = (
+        load.find("\tret = psb_modeset_init(dev);\n"),
+        load.find("\tret = psb_fbdev_init(dev);\n"),
+    )
+    if modeset < 0 or fbdev < 0 or load.count("psb_fbdev_init(dev);") != 1 or modeset > fbdev:
+        raise ValueError("Missing load order: CRTC cursors before the fbdev console")
+    crtcs = (stage / "psb_intel_display.c").read_text()
+    cursor = statement(
+        crtcs,
+        'cursor_pobj = psb_gem_create(dev, 4 * PAGE_SIZE, "cursor", true, PAGE_SIZE);',
+        "cursor stolen pages",
+    )
+    backing = "\n    ".join(
+        statement(console, line, line)
+        for line in (
+            "size = mode_cmd.pitches[0] * mode_cmd.height;",
+            "size = ALIGN(size, PAGE_SIZE);",
+            'backing = psb_gem_create(dev, size, "fb", true, PAGE_SIZE);',
+        )
+    )
+    # Each chip's CRTCs (num_pipe) take their cursor's stolen pages whatever cursor_needs_phys
+    # says (Oak Trail reads them through the GTT), and nothing but the console joins them there:
+    # the stage's only stolen psb_gem_create calls are these two, the cursor's unconditional.
+    pipes = [
+        re.findall(r"(?m)^\t\.pipes = (\d+),$", (stage / name).read_text())
+        for name in ("psb_device.c", "oaktrail_device.c")
+    ]
+    if (
+        any(len(found) != 1 for found in pipes)
+        or "dev_priv->num_pipe = dev_priv->ops->pipes;" not in load
+    ):
+        raise ValueError("Missing Poulsbo or Oak Trail pipe count")
+    init = function(crtcs, "psb_intel_cursor_init")
+    if "\n\t" + cursor + "\n" not in init or "cursor_needs_phys) {" in init:
+        raise ValueError("Missing unconditional cursor pages in stolen memory")
+    stolen = sorted(
+        call
+        for path in sorted(stage.glob("*.c"))
+        for call in re.findall(r"psb_gem_create\([^;]*,\s*true\s*,[^;]*\);", path.read_text())
+    )
+    if stolen != [
+        'psb_gem_create(dev, 4 * PAGE_SIZE, "cursor", true, PAGE_SIZE);',
+        'psb_gem_create(dev, size, "fb", true, PAGE_SIZE);',
+    ]:
+        raise ValueError(f"Stolen allocations other than the cursors and the console: {stolen}")
+    (output / "console-stolen.current.inc").write_text(
+        f"#define PSB_CRTC_CURSORS {pipes[0][0]} /* psb_chip_ops.pipes: num_pipe CRTCs, a cursor each */\n"
+        + f"#define OAKTRAIL_CRTC_CURSORS {pipes[1][0]} /* oaktrail_chip_ops.pipes */\n"
+        + "static struct psb_gem_object *cursor_stolen(struct drm_device *dev)\n{\n"
+        + f"    struct psb_gem_object *cursor_pobj;\n    {cursor}\n    return cursor_pobj;\n}}\n"
+        + "static int console_backing(struct drm_device *dev, u32 width, u32 height, u32 bpp)\n{\n"
+        + "    struct {\n        u32 width, height, pitches[1];\n    } mode_cmd = {width, height, {0}};\n"
+        + "    struct psb_gem_object *backing;\n    int size;\n"
+        + f"    {console_pitch}\n    {backing}\n"
+        + "    return IS_ERR(backing) ? (int)PTR_ERR(backing) : 0;\n}\n"
+    )
+    lvds = (stage / "psb_intel_lvds.c").read_text()
+    panel_words = re.findall(
+        r"(?m)^#\s*define (?:BLC_PWM_CTL|BACKLIGHT_(?:DUTY_CYCLE|MODULATION_FREQ)_\w+|PP_STATUS"
+        r"|PP_ON|PP_CONTROL|POWER_TARGET_ON|PFIT_CONTROL|PFIT_PGM_RATIOS|LVDSPP_ON|LVDSPP_OFF"
+        r"|PP_CYCLE|LVDS|DSPARB|DSPFW[1-6]|DSPCHICKENBIT|VGACNTRL)\s[^\n]*",
+        (stage / "psb_intel_reg.h").read_text(),
+    )
+    panel_policy = re.findall(
+        r"(?m)^#define (?:BRIGHTNESS_MAX_LEVEL|BLC_POLARITY_\w+|PSB_BACKLIGHT_PWM_\w+)\s[^\n]*",
+        lvds,
+    )
+    lvds_priv = re.search(r"(?ms)^struct psb_intel_lvds_priv \{.*?^\};", lvds)
+    if not lvds_priv:
+        raise ValueError("Missing pinned LVDS state")
+    (output / "display-lvds.current.inc").write_text(
+        "\n".join(panel_words + panel_policy)
+        + "\n"
+        + lvds_priv.group(0)
+        + "\n"
+        + "".join(
+            function(lvds, name)
+            for name in (
+                "psb_intel_lvds_get_max_backlight",
+                "psb_lvds_pwm_set_brightness",
+                "psb_intel_lvds_set_backlight",
+                "psb_intel_lvds_wait_power",
+                "psb_intel_lvds_set_power",
+                "psb_intel_lvds_dpms_on",
+                "psb_intel_lvds_encoder_dpms",
+                "psb_intel_lvds_prepare",
+                "psb_intel_lvds_commit",
+                "psb_intel_lvds_restore",
+            )
+        )
+    )
+    (output / "display-restore.current.inc").write_text(
+        function((stage / "psb_device.c").read_text(), "psb_restore_display_registers")
     )
     (output / "test.c").write_bytes(FIXTURE.read_bytes())
+    write_sleep_irq_fixture(stage, output, power, probe)
+    unload_source = (stage / "psb_drv.c").read_text()
+    (output / "unload.current.inc").write_text(function(unload_source, "psb_driver_unload"))
+    (output / "shutdown.current.inc").write_text(function(unload_source, "psb_pci_shutdown"))
+    load_source = function(unload_source, "psb_driver_load")
+    for name, field in (
+        ("chip_setup", "chip_initialized"),
+        ("psb_gtt_init", "gtt_initialized"),
+        ("psb_gem_mm_init", "gem_initialized"),
+    ):
+        if not re.search(
+            r"(?s)"
+            + name
+            + r"\(dev\);\s*if \(ret\)\s*goto out_err;\s*dev_priv->"
+            + field
+            + r" = true;",
+            load_source,
+        ):
+            raise ValueError("Missing successful acquisition boundary: " + field)
+    (output / "test-unwind.c").write_bytes(UNWIND_FIXTURE.read_bytes())
+    opregion_source = (stage / "opregion.c").read_text()
+    asle_constants = []
+    for name in ("ASLE_BACKLIGHT_FAILED", "ASLE_BCLP_VALID", "ASLE_BCLP_MSK", "ASLE_CBLV_VALID"):
+        match = re.search(r"(?m)^#define " + name + r"\b[^\n]*", opregion_source)
+        if not match:
+            raise ValueError("Missing ASLE constant: " + name)
+        asle_constants.append(match[0])
+    (output / "asle.current.inc").write_text(
+        "\n".join(asle_constants)
+        + "\n"
+        + "\n".join(
+            function(opregion_source, n)
+            for n in (
+                "asle_set_backlight",
+                "psb_intel_opregion_video_event",
+                "psb_intel_opregion_asle_announce",
+                "psb_intel_opregion_enable_asle",
+                "psb_intel_opregion_disable_asle",
+                "psb_intel_opregion_restore",
+                "psb_intel_opregion_fini",
+            )
+        )
+    )
+    (output / "test-opregion.c").write_bytes(OPREGION_FIXTURE.read_bytes())
+    # The LVDS init's error path and the unload's bus delete.
+    lvds_init_source = (stage / "psb_intel_lvds.c").read_text()
+    lvds_init_priv = re.search(r"(?ms)^struct psb_intel_lvds_priv \{.*?^\};", lvds_init_source)
+    if not lvds_init_priv:
+        raise ValueError("Missing source struct: psb_intel_lvds_priv")
+    # Oak Trail's init and the connector destroy.
+    oaktrail_lvds_source = (stage / "oaktrail_lvds.c").read_text()
+    (output / "lvds-init.current.inc").write_text(
+        lvds_init_priv.group(0)
+        + "\n"
+        + function(lvds_init_source, "psb_intel_lvds_init")
+        + "\n"
+        + function(lvds_init_source, "psb_intel_lvds_destroy")
+        + "\n"
+        + function(oaktrail_lvds_source, "oaktrail_lvds_init")
+    )
+    (output / "test-lvds-init.c").write_bytes(LVDS_INIT_FIXTURE.read_bytes())
+    write_oaktrail_pm_fixture(stage, output)
+    write_psb_blank_fixture(stage, output)
+    write_probe_takeover_fixture(stage, output)
+    # The extracted entry bodies matter only when each registered adapter uses them.
+    for filename, assignments in (
+        (
+            "intel_i2c.c",
+            (
+                "chan->algo.pre_xfer = gma_i2c_pre_xfer;",
+                "chan->algo.post_xfer = gma_i2c_post_xfer;",
+            ),
+        ),
+        (
+            "intel_gmbus.c",
+            (
+                "gpio->algo.pre_xfer = intel_gpio_pre_xfer;",
+                "gpio->algo.post_xfer = intel_gpio_post_xfer;",
+                ".master_xfer\t= gmbus_xfer,",
+            ),
+        ),
+        ("psb_intel_sdvo.c", (".master_xfer\t= psb_intel_sdvo_ddc_proxy_xfer,",)),
+    ):
+        adapter_source = (stage / filename).read_text()
+        for assignment in assignments:
+            statement(adapter_source, assignment, filename + " adapter admission")
+    access_groups = (
+        (power, ("gma_display_get", "gma_display_put", "gma_i2c_get", "gma_i2c_put")),
+        ((stage / "gma_display.c").read_text(), ("gma_crtc_gamma_set",)),
+        (
+            (stage / "psb_intel_lvds.c").read_text(),
+            ("psb_intel_lvds_get_modes",),
+        ),
+        (
+            (stage / "psb_intel_sdvo.c").read_text(),
+            (
+                "psb_intel_sdvo_detect",
+                "psb_intel_sdvo_get_modes",
+                "psb_intel_sdvo_set_property",
+                "psb_intel_sdvo_ddc_proxy_xfer",
+            ),
+        ),
+        ((stage / "intel_i2c.c").read_text(), ("gma_i2c_pre_xfer", "gma_i2c_post_xfer")),
+        (
+            (stage / "intel_gmbus.c").read_text(),
+            ("intel_gpio_pre_xfer", "intel_gpio_post_xfer", "gmbus_xfer"),
+        ),
+        (
+            (stage / "backlight.c").read_text(),
+            ("gma_acpi_backlight_get", "gma_acpi_backlight_update"),
+        ),
+    )
+    (output / "sleep-display-access.current.inc").write_text(
+        "\n".join(function(source, name) for source, names in access_groups for name in names)
+    )
+    (output / "test-display-access.c").write_bytes(DISPLAY_ACCESS_FIXTURE.read_bytes())
+    irq_source = (stage / "psb_irq.c").read_text()
+    display_source_text = (stage / "psb_intel_display.c").read_text()
+    (output / "sleep-vblank.current.inc").write_text(
+        "\n".join(
+            function(irq_source, name)
+            for name in (
+                "gma_irq_reconcile_vblank",
+                "gma_irq_unseal",
+                "gma_crtc_enable_vblank",
+                "gma_crtc_disable_vblank",
+                "gma_crtc_get_vblank_counter",
+            )
+        )
+        + function(display_source_text, "psb_intel_crtc_get_scanout_position")
+    )
+    (output / "test-vblank.c").write_bytes(VBLANK_FIXTURE.read_bytes())
     binaries = []
     for flavor in ("strict", "ubsan"):
         flags = [
@@ -163,7 +742,22 @@ def main():
         binary = output / flavor
         children.append(
             command(
-                ["/usr/bin/cc", *flags, str(output / "test.c"), "-o", str(binary)],
+                [
+                    "/usr/bin/cc",
+                    *flags,
+                    "-I" + str(ROOT / "kernel/memory"),
+                    "-I" + str(ROOT / "kernel/engine"),
+                    "-I" + str(ROOT / "src/raster"),
+                    "-I" + str(ROOT / "kernel/source"),
+                    "-I" + str(ROOT / "include/uapi/poulsback"),
+                    "-I/usr/include/libdrm",
+                    str(output / "test.c"),
+                    str(linked[0]),
+                    str(linked[2]),
+                    str(linked[4]),
+                    "-o",
+                    str(binary),
+                ],
                 output,
                 flavor + "-compile",
             )
@@ -175,7 +769,99 @@ def main():
             raise ValueError("Unexpected compiled target")
         binaries.append(identity(binary))
         children.append(command([str(binary)], output, flavor + "-run"))
-    if project != [identity(path) for path in (LOCK, PATCH, FIXTURE, Path(__file__).resolve())]:
+        irq_binary = output / f"sleep-irq-{flavor}"
+        children.append(
+            command(
+                [
+                    "/usr/bin/cc",
+                    *flags,
+                    "-Wno-unused-parameter",
+                    str(output / "test-irq.c"),
+                    "-o",
+                    str(irq_binary),
+                ],
+                output,
+                f"sleep-irq-{flavor}-compile",
+            )
+        )
+        binaries.append(identity(irq_binary))
+        children.append(command([str(irq_binary)], output, f"sleep-irq-{flavor}-run"))
+        for fixture in ("unwind", "opregion", "lvds-init", "probe-takeover", "psb-blank"):
+            fixture_binary = output / f"sleep-{fixture}-{flavor}"
+            children.append(
+                command(
+                    [
+                        "/usr/bin/cc",
+                        *flags,
+                        str(output / f"test-{fixture}.c"),
+                        "-o",
+                        str(fixture_binary),
+                    ],
+                    output,
+                    f"sleep-{fixture}-{flavor}-compile",
+                )
+            )
+            binaries.append(identity(fixture_binary))
+            cases = ("0", "1", "2", "3") if fixture == "unwind" else (None,)
+            for case in cases:
+                fixture_args = [str(fixture_binary)] + ([case] if case is not None else [])
+                children.append(
+                    command(fixture_args, output, f"sleep-{fixture}-{flavor}-run{case or ''}")
+                )
+        vblank_binary = output / f"sleep-vblank-{flavor}"
+        children.append(
+            command(
+                [
+                    "/usr/bin/cc",
+                    *flags,
+                    "-Wno-unused-parameter",
+                    str(output / "test-vblank.c"),
+                    "-o",
+                    str(vblank_binary),
+                ],
+                output,
+                f"sleep-vblank-{flavor}-compile",
+            )
+        )
+        binaries.append(identity(vblank_binary))
+        children.append(command([str(vblank_binary)], output, f"sleep-vblank-{flavor}-run"))
+        access_binary = output / f"sleep-display-access-{flavor}"
+        children.append(
+            command(
+                [
+                    "/usr/bin/cc",
+                    *flags,
+                    "-Wno-unused-parameter",
+                    str(output / "test-display-access.c"),
+                    "-o",
+                    str(access_binary),
+                ],
+                output,
+                f"sleep-display-access-{flavor}-compile",
+            )
+        )
+        binaries.append(identity(access_binary))
+        children.append(command([str(access_binary)], output, f"sleep-display-access-{flavor}-run"))
+        oaktrail_binary = output / f"oaktrail-pm-{flavor}"
+        children.append(
+            command(
+                [
+                    "/usr/bin/cc",
+                    *flags,
+                    "-I" + str(ROOT / "kernel/engine"),
+                    "-I" + str(ROOT / "kernel/source"),
+                    str(output / "test-oaktrail-pm.c"),
+                    str(linked[6]),
+                    "-o",
+                    str(oaktrail_binary),
+                ],
+                output,
+                f"oaktrail-pm-{flavor}-compile",
+            )
+        )
+        binaries.append(identity(oaktrail_binary))
+        children.append(command([str(oaktrail_binary)], output, f"oaktrail-pm-{flavor}-run"))
+    if project != [identity(path) for path in inputs]:
         raise ValueError("Project inputs changed")
     if selected != {relative: identity(source / relative) for relative in selected}:
         raise ValueError("Linux inputs changed")
@@ -185,7 +871,25 @@ def main():
         "project_inputs": project,
         "linux_inputs": selected,
         "patched_sources": [
-            identity(stage / name) for name in ("gtt.c", "gtt.h", "gem.c", "power.c")
+            identity(stage / name)
+            for name in (
+                "backlight.c",
+                "gtt.c",
+                "gtt.h",
+                "gem.c",
+                "power.c",
+                "psb_drv.c",
+                "psb_drv.h",
+                "psb_reg.h",
+                "psb_device.c",
+                "psb_intel_drv.h",
+                "psb_intel_lvds.c",
+                "psb_intel_reg.h",
+                "psb_irq.c",
+                "psb_lid.c",
+                "opregion.c",
+                "oaktrail_device.c",
+            )
         ],
         "binaries": binaries,
         "children": children,

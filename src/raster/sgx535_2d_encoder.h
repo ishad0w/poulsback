@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
-// Interface contract: docs/native-2d.md
+// Interface contract: docs/hardware/2d.md
 
 #ifndef SGX535_2D_ENCODER_H
 #define SGX535_2D_ENCODER_H
@@ -13,16 +13,20 @@
 #include <stdint.h>
 #endif
 
-/* One fill or one copy as the SGX535 2D core's slave-port words: CPU only.
- * The encoder validates, clips and encodes; it maps, submits and reads
- * nothing. Every command is FENCE ... FLUSH and stands alone; its size word is
- * the second-last word. */
+/* One fill or one copy as the SGX535 2D core's slave-port words. Every command is FENCE ... FLUSH
+ * and stands alone; its size word is the second-last word. */
 #define SGX535_2D_RASTER_FILL_WORDS 8u
 #define SGX535_2D_RASTER_COPY_WORDS 11u
 /* Offsets are relative to TWOD_REQ_BASE, inside this domain. */
 #define SGX535_2D_RASTER_ADDRESS_BYTES 0x10000000ull
-/* The core reads the 15-bit stride field as signed. */
+/* The core reads the 15-bit stride field as signed (HW-2D-002). */
 #define SGX535_2D_RASTER_MAX_STRIDE 16383u
+/* Positions and sizes are 12-bit fields. */
+#define SGX535_2D_RASTER_MAX_EXTENT 4095u
+/* The project's allocation policy for strides, not a hardware minimum. SUBMIT_2D publishes both
+ * as POULSBACK_2D_MAX_DIM and POULSBACK_2D_STRIDE_ALIGN (test_poulsback_frame_pbe.c checks they
+ * agree). */
+#define SGX535_2D_RASTER_STRIDE_ALIGN 128u
 
 enum sgx535_2d_raster_format {
     SGX535_2D_RASTER_ARGB8888 = 1,
@@ -100,5 +104,13 @@ enum sgx535_2d_raster_status sgx535_2d_raster_copy(const struct sgx535_2d_raster
                                                    const struct sgx535_2d_raster_rect *clip,
                                                    enum sgx535_2d_raster_rop rop, uint32_t *out,
                                                    size_t capacity, size_t *written);
+
+/* The pixels the command of sgx535_2d_raster_copy, or of _fill with src and src_rect NULL, writes
+ * for the same accepted arguments: 0 when clipping leaves nothing. */
+uint64_t sgx535_2d_raster_pixels(const struct sgx535_2d_raster_surface *src,
+                                 const struct sgx535_2d_raster_rect *src_rect,
+                                 const struct sgx535_2d_raster_surface *dst,
+                                 const struct sgx535_2d_raster_rect *dst_rect,
+                                 const struct sgx535_2d_raster_rect *clip);
 
 #endif

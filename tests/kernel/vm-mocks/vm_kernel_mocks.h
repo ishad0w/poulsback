@@ -13,12 +13,45 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef int32_t s32;
 typedef uint64_t u64;
+/* Normal VM/scene suites use the product's default disabled diagnostics
+ * (mock_debug_mask 0); a suite sets a category to reach its prints. Actual
+ * enabled release arguments/order have a separate source-body fixture. */
+static u32 mock_debug_mask;
+static inline bool sgx535_debug_on(u32 categories)
+{
+    return (mock_debug_mask & categories) != 0;
+}
+#define pr_debug(...) ((void)0)
+/* Host fixtures keep the driver's self-checks (the module builds with 0). */
+#define POULSBACK_SELFCHECK 1
+
+/* The engine's part of an unmap (poulsback_engine.c): counts the calls; a
+ * suite's hook sees the address space at the call and picks the result. */
+struct poulsback_vm;
+int poulsback_engine_vm_unmapped(struct poulsback_vm *vm);
+static unsigned mock_invalidations;
+static int (*mock_invalidate_hook)(struct poulsback_vm *vm);
+int poulsback_engine_vm_unmapped(struct poulsback_vm *vm)
+{
+    mock_invalidations++;
+    return mock_invalidate_hook ? mock_invalidate_hook(vm) : 0;
+}
+#ifndef MOCK_VIDEO_SUITE /* the video suite builds the real one */
+int poulsback_video_vm_unmapped(struct poulsback_vm *vm);
+int poulsback_video_vm_unmapped(struct poulsback_vm *vm)
+{
+    (void)vm;
+    return 0;
+}
+#endif
 /* The UAPI headers' types (include/uapi/poulsback, libdrm's drm.h). */
 typedef uint8_t __u8;
 typedef uint16_t __u16;
@@ -33,6 +66,7 @@ typedef size_t __kernel_size_t;
 #define PAGE_MASK (~(PAGE_SIZE - 1))
 #define GFP_KERNEL 0U
 #define __GFP_ZERO 1U
+#define __GFP_DMA32 2U
 
 #define container_of(ptr, type, member) ((type *)(void *)((char *)(ptr) - offsetof(type, member)))
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
@@ -40,6 +74,39 @@ typedef size_t __kernel_size_t;
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_store_release(p, v) (*(p) = (v))
 #define smp_load_acquire(p) (*(p))
+
+/* A real CPU lock: snapshot tests run the actual VM source on two threads.
+ * Depth checks reject sleeping/allocation/cache flush/free in the IRQ lock. */
+typedef struct {
+    atomic_bool held;
+} raw_spinlock_t;
+static _Thread_local unsigned mock_raw_depth, mock_irq_depth;
+static _Thread_local bool mock_in_irq;
+static void (*mock_before_raw_lock)(void);
+#define DEFINE_RAW_SPINLOCK(name) raw_spinlock_t name = {false}
+static inline void raw_spin_lock_init(raw_spinlock_t *lock)
+{
+    atomic_init(&lock->held, false);
+}
+static inline void mock_raw_lock(raw_spinlock_t *lock, unsigned long *flags)
+{
+    *flags = mock_irq_depth++;
+    if (mock_before_raw_lock)
+        mock_before_raw_lock();
+    while (atomic_exchange_explicit(&lock->held, true, memory_order_acquire))
+        ;
+    mock_raw_depth++;
+}
+static inline void mock_raw_unlock(raw_spinlock_t *lock, unsigned long flags)
+{
+    if (!mock_raw_depth || !mock_irq_depth)
+        abort();
+    mock_raw_depth--;
+    atomic_store_explicit(&lock->held, false, memory_order_release);
+    mock_irq_depth = (unsigned)flags;
+}
+#define raw_spin_lock_irqsave(lock, flags) mock_raw_lock((lock), &(flags))
+#define raw_spin_unlock_irqrestore(lock, flags) mock_raw_unlock((lock), (flags))
 
 static unsigned mock_warnings;
 static int mock_warn(int condition)
@@ -55,13 +122,17 @@ static int mock_warn(int condition)
 struct page {
     void *data;
     u64 phys;
+    unsigned gfp; /* the allocation's flags, for tests that pin them */
 };
+static void (*mock_page_address_hook)(const struct page *page);
+static void (*mock_flush_hook)(void *address);
 static unsigned mock_pages_live, mock_page_serial, mock_page_fail_in;
 
 static struct page *alloc_page(unsigned gfp)
 {
     struct page *page;
-    (void)gfp;
+    if (mock_raw_depth || mock_in_irq)
+        abort();
     if (mock_page_fail_in && !--mock_page_fail_in)
         return NULL;
     page = calloc(1, sizeof(*page));
@@ -72,12 +143,15 @@ static struct page *alloc_page(unsigned gfp)
         abort();
     memset(page->data, 0, PAGE_SIZE);
     page->phys = 0x10000000ULL + (u64)++mock_page_serial * PAGE_SIZE;
+    page->gfp = gfp;
     mock_pages_live++;
     return page;
 }
 
 static void __free_page(struct page *page)
 {
+    if (mock_raw_depth || mock_in_irq)
+        abort();
     free(page->data);
     free(page);
     mock_pages_live--;
@@ -85,6 +159,8 @@ static void __free_page(struct page *page)
 
 static void *page_address(const struct page *page)
 {
+    if (mock_page_address_hook)
+        mock_page_address_hook(page);
     return page->data;
 }
 
@@ -93,10 +169,16 @@ static u64 page_to_phys(const struct page *page)
     return page->phys;
 }
 
+static unsigned mock_flushes;
 static void clflush_cache_range(void *address, unsigned int size)
 {
-    (void)address;
-    (void)size;
+    /* Multi-line/page flushes stay outside raw_spinlock and IRQ lock; a single
+     * 64-byte cache-line clflush (MK ring head + kicker) is atomic and IRQ-safe. */
+    if (mock_raw_depth || (mock_in_irq && size > 64U))
+        abort();
+    mock_flushes++;
+    if (mock_flush_hook)
+        mock_flush_hook(address);
 }
 
 /* kvcalloc fails while mock_kvcalloc_fail is set; kvfree takes NULL. */
@@ -107,6 +189,11 @@ static void *kzalloc(size_t size, unsigned gfp)
 {
     (void)gfp;
     return calloc(1, size);
+}
+
+static inline void *kmalloc(size_t size, unsigned gfp)
+{
+    return kzalloc(size, gfp);
 }
 
 static void kfree(const void *p)
@@ -141,8 +228,14 @@ static void mutex_init(struct mutex *m)
 {
     m->held = 0;
 }
+/* Runs before each mutex_lock takes M: another thread just ahead of it. */
+static void (*mock_mutex_hook)(struct mutex *m);
 static void mutex_lock(struct mutex *m)
 {
+    if (mock_mutex_hook)
+        mock_mutex_hook(m);
+    if (mock_raw_depth || mock_in_irq)
+        abort();
     if (m->held++)
         abort();
 }
@@ -172,6 +265,14 @@ static void atomic_add(u32 i, atomic_t *v)
 {
     v->counter += (int)i;
 }
+typedef struct {
+    long long counter;
+} atomic64_t;
+#define ATOMIC64_INIT(i) {(i)}
+static long long atomic64_inc_return(atomic64_t *v)
+{
+    return ++v->counter;
+}
 
 struct kref {
     int refcount;
@@ -184,6 +285,10 @@ static void kref_get(struct kref *k)
 {
     k->refcount++;
 }
+static inline unsigned int kref_read(const struct kref *k)
+{
+    return (unsigned int)k->refcount;
+}
 static int kref_put(struct kref *k, void (*release)(struct kref *))
 {
     if (--k->refcount)
@@ -192,9 +297,14 @@ static int kref_put(struct kref *k, void (*release)(struct kref *))
     return 1;
 }
 
+#define ERR_PTR(e) ((void *)(intptr_t)(e))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define ERR_CAST(p) ((void *)(p))
+
 /* drm_mm: up to MOCK_MM_NODES nodes, first fit. */
-#define MOCK_MM_NODES 64
-#define DRM_MM_INSERT_BEST 0
+#define MOCK_MM_NODES 80 /* the scratch page and all 64 scene slots, with room */
+enum drm_mm_insert_mode { DRM_MM_INSERT_BEST, DRM_MM_INSERT_LOW };
 struct drm_mm;
 struct drm_mm_node {
     u64 start, size;
@@ -263,7 +373,7 @@ static int drm_mm_reserve_node(struct drm_mm *mm, struct drm_mm_node *node)
 
 static int drm_mm_insert_node_in_range(struct drm_mm *mm, struct drm_mm_node *node, u64 size,
                                        u64 alignment, unsigned long color, u64 start, u64 end,
-                                       int mode)
+                                       enum drm_mm_insert_mode mode)
 {
     (void)color;
     (void)mode;

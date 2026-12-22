@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 
-/* Included in the pinned Linux MMU translation unit. Normal callers own a
- * complete foreign transaction; a nested MMU helper joins only that exact
- * task/device boundary; no other writer can borrow it.
- * Void teardown helpers retain their storage on refusal. Their audited callers
- * must hold the whole transaction or preserve the complete containing owner.
- */
+/* Included in gma500's MMU source. An outer caller owns the whole foreign transaction; a nested MMU
+ * helper joins only an operation of the same task and device. A void teardown helper keeps its
+ * storage on refusal, so its caller must hold the whole transaction or keep the containing
+ * owner. */
 static int foreign_mmu_begin(struct drm_device *dev, bool *owned)
 {
 	int ret;
@@ -23,14 +21,6 @@ static void foreign_mmu_end(struct drm_device *dev, bool owned)
 	if (owned)
 		WARN_ON(sgx535_epoch_external_end(dev));
 }
-void psb_mmu_flush(struct psb_mmu_driver *driver)
-{
-	bool owned;
-	if (foreign_mmu_begin(driver->dev, &owned))
-		return;
-	psb_mmu_flush_unguarded(driver);
-	foreign_mmu_end(driver->dev, owned);
-}
 void psb_mmu_set_pd_context(struct psb_mmu_pd *pd, int context)
 {
 	struct drm_device *dev = pd->driver->dev;
@@ -40,7 +30,7 @@ void psb_mmu_set_pd_context(struct psb_mmu_pd *pd, int context)
 	psb_mmu_set_pd_context_unguarded(pd, context);
 	foreign_mmu_end(dev, owned);
 }
-void psb_mmu_free_pagedir(struct psb_mmu_pd *pd)
+static void psb_mmu_free_pagedir(struct psb_mmu_pd *pd)
 {
 	struct drm_device *dev = pd->driver->dev;
 	bool owned;

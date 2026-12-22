@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+# Recorded versions older than the stage3's (base stage).
+=app-arch/libarchive-3.8.10
+=dev-libs/elfutils-0.196-r1
+=dev-python/flit-core-4.1.0
+=dev-python/hatchling-1.32.4
+=dev-python/platformdirs-4.13.5
+=dev-python/setuptools-scm-10.3.2
+=dev-python/vcs-versioning-2.5.0
+=dev-util/debugedit-5.3
+=sys-apps/iproute2-7.0.0
+=sys-libs/timezone-data-2026e

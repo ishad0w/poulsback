@@ -1,0 +1,50 @@
+From: Vasily Khoruzhick <anarsoul@gmail.com>
+Subject: opengl/formats: r and rg formats on ES 2.0 with GL_EXT_texture_rg
+Origin: backport, https://github.com/mpv-player/mpv/commit/7c4f662c088d55fdb4f7049e9226de061ecad8c5
+Forwarded: not-needed
+
+The ES 2.0 half of upstream mpv 0.42.0's GL 2.1/ES 2.0 texture_rg format rows
+(video/out/opengl/formats.c, F_ES2RG), backported by Alex <alex@kmn.io>.
+
+Without it, mpv 0.41 and earlier know only l/la/rgb/rgba on OpenGL ES 2.0. The
+EGL dmabuf interop already accepts ES 2.0 when GL_EXT_texture_rg is present
+(MPGL_CAP_TEX_RG), but then wraps the GR88 chroma plane of NV12 in the
+luminance-alpha format "la" and samples it as .ra: U comes from red and V from
+alpha, which an RG texture defines as 1.0. Every hardware-decoded frame shows
+wrong colours (a V channel stuck at full scale). With the unsized GL_RED/GL_RG
+rows the plane maps to "rg" and is sampled as .rg.
+
+Needed for mpv 0.40.0 and 0.41.0; mpv 0.42.0 carries the change.
+
+--- a/video/out/opengl/formats.h
++++ b/video/out/opengl/formats.h
+@@ -25,6 +25,7 @@
+     F_EXTF16    = 1 << 6, // GL_EXT_color_buffer_half_float
+     F_GL2F      = 1 << 7, // GL2.1-only with texture_rg + texture_float + FBOs
+     F_APPL      = 1 << 8, // GL_APPLE_rgb_422
++    F_ES2RG     = 1 << 10, // ES2-only with GL_EXT_texture_rg
+ 
+     // Feature flags. They are additional and signal presence of features.
+     F_CR        = 1 << 16, // color-renderable
+--- a/video/out/opengl/formats.c
++++ b/video/out/opengl/formats.c
+@@ -24,6 +24,10 @@
+     // Specifically not color-renderable.
+     {"rgb16",   GL_RGB16,    GL_RGB,             T_U16, F_TF | F_EXT16},
+ 
++    // ES2 with GL_EXT_texture_rg. ES2 requires unsized internal formats.
++    {"r",       GL_RED,      GL_RED,             T_U8,  F_TF | F_ES2RG},
++    {"rg",      GL_RG,       GL_RG,              T_U8,  F_TF | F_ES2RG},
++
+     // GL2 legacy. Ignores possibly present FBO extensions (no CF flag set).
+     {"l8",    GL_LUMINANCE8, GL_LUMINANCE,       T_U8,  F_TF | F_GL2},
+     {"la8", GL_LUMINANCE8_ALPHA8, GL_LUMINANCE_ALPHA, T_U8,  F_TF | F_GL2},
+@@ -116,6 +120,8 @@
+             (gl->mpgl_caps & MPGL_CAP_ARB_FLOAT) &&
+             (gl->mpgl_caps & MPGL_CAP_TEX_RG) &&
+             (gl->mpgl_caps & MPGL_CAP_FB)) ? F_GL2F : 0)
++         | ((gl->es == 200 &&
++            (gl->mpgl_caps & MPGL_CAP_TEX_RG)) ? F_ES2RG : 0)
+          | (gl->mpgl_caps & MPGL_CAP_APPLE_RGB_422 ? F_APPL : 0);
+ }
+ 

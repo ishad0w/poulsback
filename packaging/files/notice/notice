@@ -1,0 +1,101 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+# Poulsback notices (docs/using/troubleshooting.md, docs/using/limits.md):
+#   notice sleep REASON  from udev, on the card's POULSBACK_SLEEP uevent after the driver
+#                        refused system sleep: logs why. A refusal that lasts until reboot
+#                        is also recorded for this boot and held as a logind sleep inhibitor
+#                        that names it, so the desktop and `systemctl suspend` give the
+#                        reason instead of a silent failure.
+#   notice session       XDG autostart at desktop login, once per boot: a desktop notification
+#                        when a GMA 500/600 runs without the Poulsback driver (a stock kernel)
+#                        or the driver refused system sleep until reboot.
+# Neither changes the boot entry or a setting; the session notice keeps a per-boot stamp in
+# the user's runtime directory.
+set -u
+record=/run/poulsback-sleep
+
+# The kernel's reasons (gma_system_prepare); anything else is ignored.
+why_sleep() {
+    case "$1" in
+        s2idle | state) echo "sleep refused: the Poulsback driver supports only deep sleep (S3) and hibernation; select deep in /sys/power/mem_sleep or boot with mem_sleep_default=deep" ;;
+        board) echo "sleep unavailable: the driver found no power ports on this Oak Trail board" ;;
+        hdmi) echo "sleep refused: turn the HDMI output off first" ;;
+        held | engine | video | display) echo "sleep unavailable: the GPU is held after an error; a reboot restores it" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Refusals that stay until reboot; the others depend on the request (its sleep state).
+lasting() {
+    case "$1" in
+        board | held | engine | video | display) return 0 ;;
+    esac
+    return 1
+}
+
+sleep_refused() {
+    why=$(why_sleep "$1") || return 0
+    if ! lasting "$1"; then
+        logger -t poulsback -p user.notice "$why" 2>/dev/null
+        return 0
+    fi
+    test -e "$record" && return 0
+    printf '%s\n' "$1" > "$record"
+    logger -t poulsback -p user.warning "$why" 2>/dev/null
+    if test -d /run/systemd/system && command -v systemd-run > /dev/null; then
+        systemd-run --quiet --collect --unit=poulsback-sleep-inhibit \
+            systemd-inhibit --what=sleep --who=Poulsback --why="$why" --mode=block sleep infinity
+    elif command -v elogind-inhibit > /dev/null; then
+        setsid elogind-inhibit --what=sleep --who=Poulsback --why="$why" --mode=block \
+            sleep infinity < /dev/null > /dev/null 2>&1 &
+    fi
+}
+
+# A GMA 500/600 (the driver's PCI IDs) bound to another driver or to none.
+driver_missing() {
+    for device in /sys/bus/pci/devices/*; do
+        case "$(cat "$device/vendor" "$device/device" 2> /dev/null | tr '\n' ' ')" in
+            "0x8086 0x8108 " | "0x8086 0x8109 " | "0x8086 0x410"[0-7]" ")
+                driver=$(readlink "$device/driver" 2> /dev/null) || return 0
+                test "${driver##*/}" = poulsback || return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+session() {
+    boot=$(cat /proc/sys/kernel/random/boot_id) || return 0
+    # This boot's id, in the runtime directory (gone after the user's last session ends)
+    # or else the cache directory.
+    stamp=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/poulsback-notice
+    test "$(cat "$stamp" 2> /dev/null)" = "$boot" && return 0
+    message=
+    if driver_missing; then
+        message="The Poulsback driver is not running on this kernel ($(uname -r)), so graphics and video use the CPU. To use it, choose the Poulsback entry in the boot menu (in GRUB it may be under Advanced options)."
+    fi
+    if test -r "$record" && lasting "$(cat "$record")" && why=$(why_sleep "$(cat "$record")"); then
+        message="${message:+$message }System ${why}."
+    fi
+    test -n "$message" || return 0
+    mkdir -p "${stamp%/*}" && printf '%s\n' "$boot" > "$stamp"
+    if command -v notify-send > /dev/null; then
+        notify-send --app-name=Poulsback Poulsback "$message"
+    elif command -v gdbus > /dev/null; then
+        gdbus call --session --dest org.freedesktop.Notifications \
+            --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.Notify \
+            Poulsback 0 '' Poulsback "$message" '[]' '{}' -1 > /dev/null
+    fi
+}
+
+case "${1:-}" in
+    sleep) sleep_refused "${2:-}" ;;
+    session) session ;;
+    *)
+        echo "usage: $0 sleep REASON | session" >&2
+        exit 2
+        ;;
+esac

@@ -1,6 +1,3 @@
-# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
-# SPDX-License-Identifier: MIT
-
 name: Feature request
 description: Describe a use case, missing capability or proposed improvement.
 body:
@@ -9,7 +6,7 @@ body:
       value: |
         Thanks for sharing an idea. Use cases are welcome even if you do not have an implementation plan.
 
-        The [current status](https://github.com/ishad0w/poulsback/blob/HEAD/docs/status/README.md) and [existing issues](https://github.com/ishad0w/poulsback/issues) may provide useful context.
+        The [stack overview](https://github.com/ishad0w/poulsback/blob/HEAD/README.md#the-stack) and [existing issues](https://github.com/ishad0w/poulsback/issues) may provide useful context.
 
         For a suspected vulnerability, please email [Alex](mailto:alex@kmn.io) privately so we can discuss the details there.
   - type: textarea

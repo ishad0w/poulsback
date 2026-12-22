@@ -1,0 +1,20 @@
+; SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+; SPDX-License-Identifier: MIT
+;
+; Secondary PDS: when IR0 == 0, DMA 48 dwords from the control page (0xe0400000) into
+; sa0..sa47 (0x01e0002f: 16-dword bursts, 3 lines); then start the 0-temporary
+; nop.end task at {target}.
+.datawords 12
+.data ds0[0] = 0xe0400000
+.data ds0[1] = 0x01e0002f
+.data ds0[2] = {target}
+.data ds0[3] = 0x04000000
+.data ds1[0] = 0
+tstz p0, ir0
+p0 bra load_attributes
+bra finish
+load_attributes:
+movs doutd, ds0[0], ds0[1], ds0[0], ds0[0]
+finish:
+movs doutu, ds0[2], ds0[3], ds1[0], ds0[2]
+halt

@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* poulscube: the poulsback terminal logo as a retro neon GLX demo.
+/* poulscube: the poulsback terminal logo as a retro neon GL demo, on GLX or,
+ * built with -DPOULSCUBE_WAYLAND, as poulscube-wayland on native Wayland.
  *
  * The logo's cube turns about its vertical axis at glxgears' 70 degrees per
  * second, seen from below like the logo, between the logo's terminal brackets
@@ -38,14 +39,29 @@
  * binary PPM frames to FILE without swapping or collecting performance data.
  * -record-fps clocks the cursor from the exported frame index, a quarter-cycle
  * ahead, instead of the supplied scene time. FPS is in the range 1..1000.
- * Keys: Escape or q quits; e toggles the effect.
+ * GLX keys: Escape or q quits; e toggles the effect.
+ * poulscube-wayland is a wl_compositor + xdg_shell client with EGL on a
+ * wl_egl_window and a desktop GL context, app_id and title "poulscube"; it
+ * prints the same lines. -display names the Wayland display (default
+ * $WAYLAND_DISPLAY); the compositor's configure sets the size (tiles, floating
+ * resizes, -fullscreen), -geometry's size is only the first request and its
+ * position is ignored. The compositor's close request ends the run.
  */
 #include <GL/gl.h>
+#ifdef POULSCUBE_WAYLAND
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <poll.h>
+#include <wayland-client.h>
+#include <wayland-egl.h>
+#include "xdg-shell-client-protocol.h"
+#else
 #include <GL/glx.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -74,9 +90,9 @@
 #define LOGO_X(px) (((px) - 118.0f) * LOGO_UNIT)
 #define LOGO_Y(py) ((80.0f - (py)) * LOGO_UNIT)
 
-static const GLfloat background[3] = {0.0f, 0.0f, 0.0f}; /* #000000 */
+static const GLfloat background[3] = {0.0f, 0.0f, 0.0f};       /* #000000 */
 static const GLfloat foreground[3] = {0.961f, 0.965f, 0.969f}; /* #F5F6F7 */
-static const GLfloat cursor_color[3] = {1.0f, 0.0f, 1.0f};      /* #FF00FF */
+static const GLfloat cursor_color[3] = {1.0f, 0.0f, 1.0f};     /* #FF00FF */
 static const GLfloat inner_color[3] = {0.10f, 0.10f, 0.12f};
 
 /* The neon colours, looped in this order with linear blends between them. */
@@ -113,40 +129,49 @@ static const struct glyph {
     int advance;
     const char *rows[GLYPH_ROWS];
 } wordmark[] = {
-    {11, {".........", ".........", ".........", "###.####.", "#########", "#########", "###...###",
-          "###...###", "###...###", "#########", "#########", "###.####.", "###......", "###......",
-          "###......"}}, /* p */
-    {11, {".........", ".........", ".........", ".#######.", "#########", "#########", "###...###",
-          "###...###", "###...###", "#########", "#########", ".#######.", ".........", ".........",
-          "........."}}, /* o */
-    {11, {".........", ".........", ".........", "###...###", "###...###", "###...###", "###...###",
-          "###...###", "###..####", "#########", "#########", ".####.###", ".........", ".........",
-          "........."}}, /* u */
-    {7, {"###..", "###..", "###..", "###..", "###..", "###..", "###..", "###..", "###..", "#####",
-         "#####", ".####", ".....", ".....", "....."}}, /* l */
-    {10, {"........", "........", "........", ".#######", "########", "########", "###.....",
-          ".######.", "..######", ".....###", "########", "#######.", "........", "........",
-          "........"}}, /* s */
-    {11, {"###......", "###......", "###......", "###.####.", "#########", "#########", "###...###",
-          "###...###", "###...###", "#########", "#########", "###.####.", ".........", ".........",
-          "........."}}, /* b */
-    {10, {"........", "........", "........", "#######.", "########", ".....###", ".#######",
-          "########", "###..###", "###..###", "########", ".###.###", "........", "........",
-          "........"}}, /* a */
-    {10, {"........", "........", "........", ".#######", "########", "########", "###.....",
-          "###.....", "###.....", "########", "########", ".#######", "........", "........",
-          "........"}}, /* c */
-    {10, {"###.....", "###.....", "###.....", "###...##", "###..###", "###.###.", "######..",
-          "#####...", "######..", "###.###.", "###..###", "###...##", "........", "........",
-          "........"}}, /* k */
+    {11,
+     {".........", ".........", ".........", "###.####.", "#########", "#########", "###...###",
+      "###...###", "###...###", "#########", "#########", "###.####.", "###......", "###......",
+      "###......"}}, /* p */
+    {11,
+     {".........", ".........", ".........", ".#######.", "#########", "#########", "###...###",
+      "###...###", "###...###", "#########", "#########", ".#######.", ".........", ".........",
+      "........."}}, /* o */
+    {11,
+     {".........", ".........", ".........", "###...###", "###...###", "###...###", "###...###",
+      "###...###", "###..####", "#########", "#########", ".####.###", ".........", ".........",
+      "........."}}, /* u */
+    {7,
+     {"###..", "###..", "###..", "###..", "###..", "###..", "###..", "###..", "###..", "#####",
+      "#####", ".####", ".....", ".....", "....."}}, /* l */
+    {10,
+     {"........", "........", "........", ".#######", "########", "########", "###.....",
+      ".######.", "..######", ".....###", "########", "#######.", "........", "........",
+      "........"}}, /* s */
+    {11,
+     {"###......", "###......", "###......", "###.####.", "#########", "#########", "###...###",
+      "###...###", "###...###", "#########", "#########", "###.####.", ".........", ".........",
+      "........."}}, /* b */
+    {10,
+     {"........", "........", "........", "#######.", "########", ".....###", ".#######",
+      "########", "###..###", "###..###", "########", ".###.###", "........", "........",
+      "........"}}, /* a */
+    {10,
+     {"........", "........", "........", ".#######", "########", "########", "###.....",
+      "###.....", "###.....", "########", "########", ".#######", "........", "........",
+      "........"}}, /* c */
+    {10,
+     {"###.....", "###.....", "###.....", "###...##", "###..###", "###.###.", "######..",
+      "#####...", "######..", "###.###.", "###..###", "###...##", "........", "........",
+      "........"}}, /* k */
 };
 #define WORDMARK_GLYPHS (int)(sizeof(wordmark) / sizeof(wordmark[0]))
-#define TRACKING 2      /* cells of tracking inside each advance */
-#define CURSOR_GAP 3    /* cells between the last glyph and the cursor */
-#define CURSOR_WIDTH 6  /* the cursor is 6 x 9 cells, rows 0-8 */
+#define TRACKING 2     /* cells of tracking inside each advance */
+#define CURSOR_GAP 3   /* cells between the last glyph and the cursor */
+#define CURSOR_WIDTH 6 /* the cursor is 6 x 9 cells, rows 0-8 */
 #define CURSOR_ROWS 9
-#define WORDMARK_GAP 10 /* logo pixels between the brackets and the wordmark */
-#define BREATH 0.04      /* the brackets' scale swing about the cube */
+#define WORDMARK_GAP 10   /* logo pixels between the brackets and the wordmark */
+#define BREATH 0.04       /* the brackets' scale swing about the cube */
 #define BREATH_PERIOD 3.0 /* seconds */
 
 /* The cube: 26 pieces (the hidden centre is left out) of 6 faces. */
@@ -259,15 +284,20 @@ static void frame_face(int axis, int sign, float x0, float y0, float x1, float y
     shade(colour, n, AMBIENT, rgba);
     glColor4ubv(rgba);
     if (axis == 2) {
-        glVertex3f(x0, y0, z1), glVertex3f(x1, y0, z1), glVertex3f(x1, y1, z1), glVertex3f(x0, y1, z1);
+        glVertex3f(x0, y0, z1), glVertex3f(x1, y0, z1), glVertex3f(x1, y1, z1),
+            glVertex3f(x0, y1, z1);
     } else if (axis == 0 && sign < 0) {
-        glVertex3f(x0, y0, z0), glVertex3f(x0, y0, z1), glVertex3f(x0, y1, z1), glVertex3f(x0, y1, z0);
+        glVertex3f(x0, y0, z0), glVertex3f(x0, y0, z1), glVertex3f(x0, y1, z1),
+            glVertex3f(x0, y1, z0);
     } else if (axis == 0) {
-        glVertex3f(x1, y0, z1), glVertex3f(x1, y0, z0), glVertex3f(x1, y1, z0), glVertex3f(x1, y1, z1);
+        glVertex3f(x1, y0, z1), glVertex3f(x1, y0, z0), glVertex3f(x1, y1, z0),
+            glVertex3f(x1, y1, z1);
     } else if (sign > 0) {
-        glVertex3f(x0, y1, z1), glVertex3f(x1, y1, z1), glVertex3f(x1, y1, z0), glVertex3f(x0, y1, z0);
+        glVertex3f(x0, y1, z1), glVertex3f(x1, y1, z1), glVertex3f(x1, y1, z0),
+            glVertex3f(x0, y1, z0);
     } else {
-        glVertex3f(x0, y0, z0), glVertex3f(x1, y0, z0), glVertex3f(x1, y0, z1), glVertex3f(x0, y0, z1);
+        glVertex3f(x0, y0, z0), glVertex3f(x1, y0, z0), glVertex3f(x1, y0, z1),
+            glVertex3f(x0, y0, z1);
     }
 }
 
@@ -445,7 +475,8 @@ static int build_cube(double t)
                 centre[k] += eye[k];
             if (dot(normal, centre) >= 0)
                 continue; /* faces away from the eye */
-            shade(outer ? neon_colour : inner_color, normal, outer ? AMBIENT + GLOW : AMBIENT, rgba);
+            shade(outer ? neon_colour : inner_color, normal, outer ? AMBIENT + GLOW : AMBIENT,
+                  rgba);
             for (int v = 0; v < 4; v++) {
                 const float *uv = corner[sign > 0 ? v : 3 - v];
                 float local[3];
@@ -531,8 +562,8 @@ static int cpu_times(unsigned long long *busy, unsigned long long *total)
 {
     unsigned long long v[8] = {0};
     FILE *f = fopen("/proc/stat", "r");
-    int n = f ? fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2],
-                       &v[3], &v[4], &v[5], &v[6], &v[7])
+    int n = f ? fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3],
+                       &v[4], &v[5], &v[6], &v[7])
               : 0;
     if (f)
         fclose(f);
@@ -598,33 +629,6 @@ static void summary(double seconds, unsigned long frames, int cpu_system, int cp
            seconds, frames, fps, mean, median, p99, worst, cpu_system, cpu_process, width, height,
            interval, effect ? "true" : "false");
     fflush(stdout);
-}
-
-/* A window of WIDTH x HEIGHT at X, Y; FULLSCREEN asks a window manager for the whole screen. */
-static Window make_window(Display *dpy, XVisualInfo *visual, int x, int y, int width, int height,
-                          int fullscreen)
-{
-    Window root = RootWindow(dpy, visual->screen);
-    XSetWindowAttributes attr = {0};
-    XSizeHints hints = {0};
-    Window win;
-    attr.colormap = XCreateColormap(dpy, root, visual->visual, AllocNone);
-    attr.event_mask = StructureNotifyMask | ExposureMask | KeyPressMask;
-    win = XCreateWindow(dpy, root, x, y, (unsigned)width, (unsigned)height, 0, visual->depth,
-                        InputOutput, visual->visual, CWColormap | CWEventMask, &attr);
-    hints.x = x;
-    hints.y = y;
-    hints.width = width;
-    hints.height = height;
-    hints.flags = USSize | USPosition;
-    XSetNormalHints(dpy, win, &hints);
-    XSetStandardProperties(dpy, win, "poulscube", "poulscube", None, NULL, 0, &hints);
-    if (fullscreen) {
-        Atom state = XInternAtom(dpy, "_NET_WM_STATE", False);
-        Atom full = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
-        XChangeProperty(dpy, win, state, XA_ATOM, 32, PropModeReplace, (unsigned char *)&full, 1);
-    }
-    return win;
 }
 
 /* Each PPM is self-delimiting; the same writer serves stills and frame streams. */
@@ -768,7 +772,374 @@ done:
     return failed;
 }
 
-static void set_swap_interval(int interval)
+/* -geometry WxH[+X+Y]: a positive size and an optional position, which may be negative. */
+static int parse_geometry(const char *text, int *x, int *y, int *width, int *height)
+{
+    int w, h, px, py, end = 0;
+    int n = sscanf(text, "%dx%d%n%d%d%n", &w, &h, &end, &px, &py, &end);
+    if ((n != 2 && n != 4) || text[end] || w < 1 || h < 1)
+        return 1;
+    *width = w;
+    *height = h;
+    if (n == 4) {
+        *x = px;
+        *y = py;
+    }
+    return 0;
+}
+
+/* The window system: one window with a current GL context, its events and its
+ * swaps. Each build has one; main() is the same for both. */
+#ifdef POULSCUBE_WAYLAND
+
+/* A native Wayland client: wl_compositor and xdg_shell, EGL on a wl_egl_window,
+ * desktop GL. The compositor sets the size with each xdg_toplevel configure
+ * (tiles, floating resizes, fullscreen); -geometry's size is the request until
+ * then. */
+static struct {
+    struct wl_display *display;
+    struct wl_registry *registry;
+    struct wl_compositor *compositor;
+    struct xdg_wm_base *wm_base;
+    struct wl_surface *surface;
+    struct xdg_surface *xdg_surface;
+    struct xdg_toplevel *toplevel;
+    struct wl_egl_window *native;
+    EGLDisplay egl;
+    EGLConfig config;
+    EGLContext context;
+    EGLSurface egl_surface;
+    int configured, closed, width, height;
+} ws;
+
+static void wm_ping(void *data, struct xdg_wm_base *wm_base, uint32_t serial)
+{
+    (void)data;
+    xdg_wm_base_pong(wm_base, serial);
+}
+
+static const struct xdg_wm_base_listener wm_listener = {.ping = wm_ping};
+
+static void global(void *data, struct wl_registry *registry, uint32_t name, const char *interface,
+                   uint32_t version)
+{
+    (void)data;
+    (void)version;
+    if (!strcmp(interface, wl_compositor_interface.name)) {
+        ws.compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 1);
+    } else if (!strcmp(interface, xdg_wm_base_interface.name)) {
+        ws.wm_base = wl_registry_bind(registry, name, &xdg_wm_base_interface, 1);
+        xdg_wm_base_add_listener(ws.wm_base, &wm_listener, NULL);
+    }
+}
+
+static void global_remove(void *data, struct wl_registry *registry, uint32_t name)
+{
+    (void)data;
+    (void)registry;
+    (void)name;
+}
+
+static const struct wl_registry_listener registry_listener = {
+    .global = global,
+    .global_remove = global_remove,
+};
+
+static void surface_configure(void *data, struct xdg_surface *xdg_surface, uint32_t serial)
+{
+    (void)data;
+    xdg_surface_ack_configure(xdg_surface, serial);
+    ws.configured = 1;
+}
+
+static const struct xdg_surface_listener surface_listener = {.configure = surface_configure};
+
+/* 0 x 0 leaves the size to the client: the current one is kept. */
+static void toplevel_configure(void *data, struct xdg_toplevel *toplevel, int32_t width,
+                               int32_t height, struct wl_array *states)
+{
+    (void)data;
+    (void)toplevel;
+    (void)states;
+    if (width > 0 && height > 0) {
+        ws.width = width;
+        ws.height = height;
+    }
+}
+
+static void toplevel_close(void *data, struct xdg_toplevel *toplevel)
+{
+    (void)data;
+    (void)toplevel;
+    ws.closed = 1;
+}
+
+static const struct xdg_toplevel_listener toplevel_listener = {
+    .configure = toplevel_configure,
+    .close = toplevel_close,
+};
+
+/* An opaque format first (no alpha), so the compositor need not blend the window. */
+static int choose_config(void)
+{
+    static const EGLint attrib[] = {EGL_SURFACE_TYPE,
+                                    EGL_WINDOW_BIT,
+                                    EGL_RENDERABLE_TYPE,
+                                    EGL_OPENGL_BIT,
+                                    EGL_RED_SIZE,
+                                    1,
+                                    EGL_GREEN_SIZE,
+                                    1,
+                                    EGL_BLUE_SIZE,
+                                    1,
+                                    EGL_DEPTH_SIZE,
+                                    1,
+                                    EGL_NONE};
+    EGLConfig configs[64];
+    EGLint count = 0;
+    if (!eglChooseConfig(ws.egl, attrib, configs, 64, &count) || count < 1)
+        return 1;
+    ws.config = configs[0];
+    for (EGLint i = 0; i < count; i++) {
+        EGLint alpha = 1;
+        if (eglGetConfigAttrib(ws.egl, configs[i], EGL_ALPHA_SIZE, &alpha) && !alpha) {
+            ws.config = configs[i];
+            break;
+        }
+    }
+    return 0;
+}
+
+static int ws_open(const char *display_name, int x, int y, int *width, int *height, int fullscreen)
+{
+    (void)x;
+    (void)y;
+    ws.display = wl_display_connect(display_name);
+    if (!ws.display) {
+        fprintf(stderr, "poulscube: cannot connect to Wayland display %s\n",
+                display_name ? display_name : "$WAYLAND_DISPLAY");
+        return 1;
+    }
+    ws.registry = wl_display_get_registry(ws.display);
+    wl_registry_add_listener(ws.registry, &registry_listener, NULL);
+    if (wl_display_roundtrip(ws.display) < 0 || !ws.compositor || !ws.wm_base) {
+        fprintf(stderr, "poulscube: the compositor has no wl_compositor or xdg_wm_base\n");
+        return 1;
+    }
+    ws.width = *width;
+    ws.height = *height;
+    ws.surface = wl_compositor_create_surface(ws.compositor);
+    ws.xdg_surface = xdg_wm_base_get_xdg_surface(ws.wm_base, ws.surface);
+    xdg_surface_add_listener(ws.xdg_surface, &surface_listener, NULL);
+    ws.toplevel = xdg_surface_get_toplevel(ws.xdg_surface);
+    xdg_toplevel_add_listener(ws.toplevel, &toplevel_listener, NULL);
+    xdg_toplevel_set_title(ws.toplevel, "poulscube");
+    xdg_toplevel_set_app_id(ws.toplevel, "poulscube");
+    if (fullscreen)
+        xdg_toplevel_set_fullscreen(ws.toplevel, NULL);
+    wl_surface_commit(ws.surface);
+    while (!ws.configured && !ws.closed)
+        if (wl_display_dispatch(ws.display) < 0) {
+            fprintf(stderr, "poulscube: Wayland connection lost before the first configure\n");
+            return 1;
+        }
+    *width = ws.width;
+    *height = ws.height;
+
+    ws.egl = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, ws.display, NULL);
+    if (ws.egl == EGL_NO_DISPLAY || !eglInitialize(ws.egl, NULL, NULL)) {
+        fprintf(stderr, "poulscube: no EGL display on Wayland\n");
+        ws.egl = EGL_NO_DISPLAY;
+        return 1;
+    }
+    if (!eglBindAPI(EGL_OPENGL_API) || choose_config()) {
+        fprintf(stderr, "poulscube: no desktop GL, double-buffered EGL config with depth\n");
+        return 1;
+    }
+    ws.context = eglCreateContext(ws.egl, ws.config, EGL_NO_CONTEXT, NULL);
+    if (ws.context == EGL_NO_CONTEXT) {
+        fprintf(stderr, "poulscube: eglCreateContext failed: 0x%x\n", (unsigned)eglGetError());
+        return 1;
+    }
+    ws.native = wl_egl_window_create(ws.surface, ws.width, ws.height);
+    if (ws.native)
+        ws.egl_surface = eglCreatePlatformWindowSurface(ws.egl, ws.config, ws.native, NULL);
+    if (!ws.native || ws.egl_surface == EGL_NO_SURFACE) {
+        fprintf(stderr, "poulscube: no EGL window surface\n");
+        ws.egl_surface = EGL_NO_SURFACE;
+        return 1;
+    }
+    if (!eglMakeCurrent(ws.egl, ws.egl_surface, ws.egl_surface, ws.context)) {
+        fprintf(stderr, "poulscube: eglMakeCurrent failed: 0x%x\n", (unsigned)eglGetError());
+        return 1;
+    }
+    return 0;
+}
+
+static void ws_info(void)
+{
+    EGLint id = 0;
+    eglGetConfigAttrib(ws.egl, ws.config, EGL_CONFIG_ID, &id);
+    printf("EGL_VERSION   = %s\n", eglQueryString(ws.egl, EGL_VERSION));
+    printf("EGLConfig %d, 0x%x\n", (int)id, (unsigned)id);
+}
+
+static void ws_swap_interval(int interval)
+{
+    if (!eglSwapInterval(ws.egl, interval))
+        fprintf(stderr, "poulscube: eglSwapInterval failed: 0x%x\n", (unsigned)eglGetError());
+}
+
+/* Dispatches what has arrived without waiting: 1 when the size changed, -1 when
+ * the connection is lost. A close request ends the run. */
+static int ws_events(int *running, int *width, int *height)
+{
+    struct pollfd fd = {.fd = wl_display_get_fd(ws.display), .events = POLLIN};
+    while (wl_display_prepare_read(ws.display))
+        if (wl_display_dispatch_pending(ws.display) < 0)
+            return -1;
+    wl_display_flush(ws.display);
+    if (poll(&fd, 1, 0) > 0) {
+        if (wl_display_read_events(ws.display) < 0)
+            return -1;
+    } else {
+        wl_display_cancel_read(ws.display);
+    }
+    if (wl_display_dispatch_pending(ws.display) < 0)
+        return -1;
+    if (ws.closed)
+        *running = 0;
+    if (ws.width == *width && ws.height == *height)
+        return 0;
+    wl_egl_window_resize(ws.native, ws.width, ws.height, 0, 0);
+    *width = ws.width;
+    *height = ws.height;
+    return 1;
+}
+
+static int ws_swap(void)
+{
+    if (eglSwapBuffers(ws.egl, ws.egl_surface))
+        return 0;
+    fprintf(stderr, "poulscube: eglSwapBuffers failed: 0x%x\n", (unsigned)eglGetError());
+    return 1;
+}
+
+static void ws_close(void)
+{
+    if (ws.egl != EGL_NO_DISPLAY) {
+        eglMakeCurrent(ws.egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (ws.egl_surface != EGL_NO_SURFACE)
+            eglDestroySurface(ws.egl, ws.egl_surface);
+        if (ws.context != EGL_NO_CONTEXT)
+            eglDestroyContext(ws.egl, ws.context);
+        eglTerminate(ws.egl);
+    }
+    if (ws.native)
+        wl_egl_window_destroy(ws.native);
+    if (ws.toplevel)
+        xdg_toplevel_destroy(ws.toplevel);
+    if (ws.xdg_surface)
+        xdg_surface_destroy(ws.xdg_surface);
+    if (ws.surface)
+        wl_surface_destroy(ws.surface);
+    if (ws.wm_base)
+        xdg_wm_base_destroy(ws.wm_base);
+    if (ws.compositor)
+        wl_compositor_destroy(ws.compositor);
+    if (ws.registry)
+        wl_registry_destroy(ws.registry);
+    if (ws.display)
+        wl_display_disconnect(ws.display);
+}
+
+#else /* GLX */
+
+static struct {
+    Display *dpy;
+    XVisualInfo *visual;
+    GLXContext ctx;
+    Window win;
+    Atom wm_delete;
+} ws;
+
+/* A window of WIDTH x HEIGHT at X, Y; FULLSCREEN asks a window manager for the whole screen. */
+static Window make_window(Display *dpy, XVisualInfo *visual, int x, int y, int width, int height,
+                          int fullscreen)
+{
+    Window root = RootWindow(dpy, visual->screen);
+    XSetWindowAttributes attr = {0};
+    XSizeHints hints = {0};
+    Window win;
+    attr.colormap = XCreateColormap(dpy, root, visual->visual, AllocNone);
+    attr.event_mask = StructureNotifyMask | ExposureMask | KeyPressMask;
+    win = XCreateWindow(dpy, root, x, y, (unsigned)width, (unsigned)height, 0, visual->depth,
+                        InputOutput, visual->visual, CWColormap | CWEventMask, &attr);
+    hints.x = x;
+    hints.y = y;
+    hints.width = width;
+    hints.height = height;
+    hints.flags = USSize | USPosition;
+    XSetNormalHints(dpy, win, &hints);
+    XSetStandardProperties(dpy, win, "poulscube", "poulscube", None, NULL, 0, &hints);
+    if (fullscreen) {
+        Atom state = XInternAtom(dpy, "_NET_WM_STATE", False);
+        Atom full = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
+        XChangeProperty(dpy, win, state, XA_ATOM, 32, PropModeReplace, (unsigned char *)&full, 1);
+    }
+    return win;
+}
+
+static int ws_open(const char *display_name, int x, int y, int *width, int *height, int fullscreen)
+{
+    int attrib[] = {GLX_RGBA,
+                    GLX_RED_SIZE,
+                    1,
+                    GLX_GREEN_SIZE,
+                    1,
+                    GLX_BLUE_SIZE,
+                    1,
+                    GLX_DOUBLEBUFFER,
+                    GLX_DEPTH_SIZE,
+                    1,
+                    None};
+    ws.dpy = XOpenDisplay(display_name);
+    if (!ws.dpy) {
+        fprintf(stderr, "poulscube: cannot open display %s\n", XDisplayName(display_name));
+        return 1;
+    }
+    if (fullscreen) {
+        x = y = 0;
+        *width = DisplayWidth(ws.dpy, DefaultScreen(ws.dpy));
+        *height = DisplayHeight(ws.dpy, DefaultScreen(ws.dpy));
+    }
+    ws.visual = glXChooseVisual(ws.dpy, DefaultScreen(ws.dpy), attrib);
+    if (!ws.visual) {
+        fprintf(stderr, "poulscube: no RGB, double-buffered visual with depth\n");
+        return 1;
+    }
+    ws.win = make_window(ws.dpy, ws.visual, x, y, *width, *height, fullscreen);
+    ws.ctx = glXCreateContext(ws.dpy, ws.visual, NULL, True);
+    if (!ws.ctx) {
+        fprintf(stderr, "poulscube: glXCreateContext failed\n");
+        return 1;
+    }
+    ws.wm_delete = XInternAtom(ws.dpy, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(ws.dpy, ws.win, &ws.wm_delete, 1);
+    XMapWindow(ws.dpy, ws.win);
+    if (!glXMakeCurrent(ws.dpy, ws.win, ws.ctx)) {
+        fprintf(stderr, "poulscube: glXMakeCurrent failed\n");
+        return 1;
+    }
+    return 0;
+}
+
+static void ws_info(void)
+{
+    printf("VisualID %d, 0x%x\n", (int)ws.visual->visualid, (int)ws.visual->visualid);
+}
+
+static void ws_swap_interval(int interval)
 {
     typedef int (*mesa_proc)(unsigned);
     typedef void (*ext_proc)(Display *, GLXDrawable, int);
@@ -782,10 +1153,53 @@ static void set_swap_interval(int interval)
         fprintf(stderr, "poulscube: no swap interval extension\n");
 }
 
+/* Handles the queued events: 1 when the size changed. Keys: Escape or q quits,
+ * e toggles the effect. */
+static int ws_events(int *running, int *width, int *height)
+{
+    int resized = 0;
+    while (XPending(ws.dpy)) {
+        XEvent event;
+        XNextEvent(ws.dpy, &event);
+        if (event.type == ConfigureNotify) {
+            *width = event.xconfigure.width;
+            *height = event.xconfigure.height;
+            resized = 1;
+        } else if (event.type == KeyPress) {
+            KeySym key = XLookupKeysym(&event.xkey, 0);
+            if (key == XK_Escape || key == XK_q)
+                *running = 0;
+            else if (key == XK_e)
+                effect = !effect;
+        } else if (event.type == ClientMessage && (Atom)event.xclient.data.l[0] == ws.wm_delete) {
+            *running = 0;
+        }
+    }
+    return resized;
+}
+
+static int ws_swap(void)
+{
+    glXSwapBuffers(ws.dpy, ws.win);
+    return 0;
+}
+
+static void ws_close(void)
+{
+    if (!ws.dpy)
+        return;
+    glXMakeCurrent(ws.dpy, None, NULL);
+    if (ws.ctx)
+        glXDestroyContext(ws.dpy, ws.ctx);
+    if (ws.win)
+        XDestroyWindow(ws.dpy, ws.win);
+    XCloseDisplay(ws.dpy);
+}
+
+#endif
+
 int main(int argc, char **argv)
 {
-    int attrib[] = {GLX_RGBA, GLX_RED_SIZE, 1, GLX_GREEN_SIZE, 1, GLX_BLUE_SIZE, 1,
-                    GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE, 1, None};
     static const double dump_at[] = {1.0, 3.5, 5.0, 6.5};
     const char *display_name = NULL, *dump_prefix = NULL, *record_path = NULL;
     int x = 0, y = 0, width = 300, height = 300, fullscreen = 0, info = 0, interval = -1;
@@ -793,19 +1207,17 @@ int main(int argc, char **argv)
     unsigned long long busy0 = 0, total0 = 0, run_busy0 = 0, run_total0 = 0;
     unsigned long run_frames = 0;
     double duration = 0, previous_end = 0, process0 = 0;
-    Display *dpy;
-    XVisualInfo *visual;
-    GLXContext ctx;
-    Window win;
-    Atom wm_delete;
     double start, last, process_last;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-display") && i + 1 < argc)
             display_name = argv[++i];
-        else if (!strcmp(argv[i], "-geometry") && i + 1 < argc)
-            XParseGeometry(argv[++i], &x, &y, (unsigned *)&width, (unsigned *)&height);
-        else if (!strcmp(argv[i], "-fullscreen"))
+        else if (!strcmp(argv[i], "-geometry") && i + 1 < argc) {
+            if (parse_geometry(argv[++i], &x, &y, &width, &height)) {
+                fprintf(stderr, "poulscube: -geometry expects WxH[+X+Y]\n");
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "-fullscreen"))
             fullscreen = 1;
         else if (!strcmp(argv[i], "-info"))
             info = 1;
@@ -845,43 +1257,18 @@ int main(int argc, char **argv)
         fprintf(stderr, "poulscube: -record-fps requires -record\n");
         return 2;
     }
-    dpy = XOpenDisplay(display_name);
-    if (!dpy) {
-        fprintf(stderr, "poulscube: cannot open display %s\n", XDisplayName(display_name));
+    if (ws_open(display_name, x, y, &width, &height, fullscreen)) {
+        ws_close();
         return 1;
-    }
-    if (fullscreen) {
-        x = y = 0;
-        width = DisplayWidth(dpy, DefaultScreen(dpy));
-        height = DisplayHeight(dpy, DefaultScreen(dpy));
-    }
-    visual = glXChooseVisual(dpy, DefaultScreen(dpy), attrib);
-    if (!visual) {
-        fprintf(stderr, "poulscube: no RGB, double-buffered visual with depth\n");
-        return 1;
-    }
-    win = make_window(dpy, visual, x, y, width, height, fullscreen);
-    ctx = glXCreateContext(dpy, visual, NULL, True);
-    if (!ctx) {
-        fprintf(stderr, "poulscube: glXCreateContext failed\n");
-        return 1;
-    }
-    wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
-    XSetWMProtocols(dpy, win, &wm_delete, 1);
-    XMapWindow(dpy, win);
-    if (!glXMakeCurrent(dpy, win, ctx)) {
-        fprintf(stderr, "poulscube: glXMakeCurrent failed\n");
-        failed = 1;
-        goto cleanup;
     }
     if (info) {
         printf("GL_RENDERER   = %s\n", (const char *)glGetString(GL_RENDERER));
         printf("GL_VERSION    = %s\n", (const char *)glGetString(GL_VERSION));
         printf("GL_VENDOR     = %s\n", (const char *)glGetString(GL_VENDOR));
-        printf("VisualID %d, 0x%x\n", (int)visual->visualid, (int)visual->visualid);
+        ws_info();
     }
     if (interval >= 0)
-        set_swap_interval(interval);
+        ws_swap_interval(interval);
     init();
     reshape(width, height);
 
@@ -897,26 +1284,17 @@ int main(int argc, char **argv)
     process0 = process_last = process_seconds();
     while (running) {
         double t;
+        int events;
         if (duration > 0 && now() - start >= duration)
             break;
-        while (XPending(dpy)) {
-            XEvent event;
-            XNextEvent(dpy, &event);
-            if (event.type == ConfigureNotify) {
-                width = event.xconfigure.width;
-                height = event.xconfigure.height;
-                reshape(width, height);
-            } else if (event.type == KeyPress) {
-                KeySym key = XLookupKeysym(&event.xkey, 0);
-                if (key == XK_Escape || key == XK_q)
-                    running = 0;
-                else if (key == XK_e)
-                    effect = !effect;
-            } else if (event.type == ClientMessage &&
-                       (Atom)event.xclient.data.l[0] == wm_delete) {
-                running = 0;
-            }
+        events = ws_events(&running, &width, &height);
+        if (events < 0) {
+            fprintf(stderr, "poulscube: lost the display connection\n");
+            failed = 1;
+            break;
         }
+        if (events)
+            reshape(width, height);
         t = now();
         draw(t - start, t - start);
         if (dump_prefix && dumped < 4 && t - start >= dump_at[dumped] &&
@@ -924,7 +1302,10 @@ int main(int argc, char **argv)
             failed = 1;
             break;
         }
-        glXSwapBuffers(dpy, win);
+        if (ws_swap()) {
+            failed = 1;
+            break;
+        }
         frames++;
         run_frames++;
         if (duration > 0) {
@@ -964,9 +1345,6 @@ int main(int argc, char **argv)
     }
 cleanup:
     free(frame_ms);
-    glXMakeCurrent(dpy, None, NULL);
-    glXDestroyContext(dpy, ctx);
-    XDestroyWindow(dpy, win);
-    XCloseDisplay(dpy);
+    ws_close();
     return failed;
 }

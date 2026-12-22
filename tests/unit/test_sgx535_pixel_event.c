@@ -33,29 +33,20 @@ static void serialize(const struct sgx535_pixel_event_program *program, uint8_t 
 
 static void variant(enum sgx535_pixel_event_variant selection)
 {
-    struct {
-        uint32_t before;
-        struct sgx535_pixel_event_program program;
-        uint32_t after;
-    } guarded;
+    const struct sgx535_pixel_event_program *program = sgx535_pixel_event(selection);
     uint8_t pds[148], use[32], actual[256], expected[256];
     uint32_t initial = selection == SGX535_PIXEL_EVENT_PTOFF_PBE;
     uint32_t pds_count = initial ? 37u : 32u;
     uint32_t use_count = initial ? 8u : 4u;
     uint32_t state_index = initial ? 2u : 0u, pbe_index = initial ? 4u : 2u;
-    memset(&guarded, 0xa5, sizeof(guarded));
-    guarded.before = 0x56341200u;
-    guarded.after = 0x89abcdefu;
-    CHECK(sgx535_pixel_event_build(selection, &guarded.program) == 0);
-    CHECK(guarded.before == 0x56341200u && guarded.after == 0x89abcdefu);
-    CHECK(guarded.program.pds_data_words == 16);
-    CHECK(guarded.program.pds_word_count == pds_count);
-    CHECK(guarded.program.use_word_count == use_count);
+    CHECK(program->pds_data_words == 16);
+    CHECK(program->pds_word_count == pds_count);
+    CHECK(program->use_word_count == use_count);
     for (uint32_t i = pds_count; i < 37; ++i)
-        CHECK(!guarded.program.pds_words[i]);
+        CHECK(!program->pds_words[i]);
     for (uint32_t i = use_count; i < 8; ++i)
-        CHECK(!guarded.program.use_words[i]);
-    serialize(&guarded.program, pds, use);
+        CHECK(!program->use_words[i]);
+    serialize(program, pds, use);
     CHECK(sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u, (int)initial,
                                              0, 0, 1u << 21));
 
@@ -122,20 +113,11 @@ static void variant(enum sgx535_pixel_event_variant selection)
 
 int main(void)
 {
-    struct sgx535_pixel_event_program output, before;
     struct pixel_event_ref_op loop[2] = {{0}};
     struct pixel_event_ref_trace trace;
     uint32_t data[16] = {0};
     variant(SGX535_PIXEL_EVENT_PBE_ONLY);
     variant(SGX535_PIXEL_EVENT_PTOFF_PBE);
-    memset(&output, 0xa5, sizeof(output));
-    before = output;
-    CHECK(sgx535_pixel_event_build((enum sgx535_pixel_event_variant) - 1, &output) == -1);
-    CHECK(!memcmp(&output, &before, sizeof(output)));
-    CHECK(sgx535_pixel_event_build((enum sgx535_pixel_event_variant)2, &output) == -1);
-    CHECK(!memcmp(&output, &before, sizeof(output)));
-    CHECK(sgx535_pixel_event_build(SGX535_PIXEL_EVENT_PBE_ONLY, NULL) == -1);
-    CHECK(sgx535_pixel_event_build(SGX535_PIXEL_EVENT_PTOFF_PBE, NULL) == -1);
     /* The model itself remains bounded on malformed code, independently of the
      * selected-profile structural rejection performed by the public helper. */
     loop[0].group = 2;

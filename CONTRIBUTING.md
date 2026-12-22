@@ -1,169 +1,87 @@
 # Contributing to poulsback
 
-Help make these old GPUs useful again.
+<a id="ways-to-help"></a>
 
-Whether you are learning about drivers, trying Poulsback on your machine or
-working on a patch, your participation is welcome.
+Questions, small fixes and unfinished ideas are useful starting points. Share
+what you saw, improve an explanation or send a focused patch. Use
+[Support](SUPPORT.md) for reports and patch routes, and report suspected
+vulnerabilities privately through [Security](SECURITY.md). Please follow the
+[code of conduct](CODE_OF_CONDUCT.md).
 
-Questions, small fixes and unfinished ideas are useful starting points.
+<a id="finding-your-way-around"></a>
 
-## Ways to help
-
-- Tell us what worked or went wrong on your machine. A useful report can start
-  with what you observed, even if you do not know the cause.
-- Improve a confusing explanation, fix a typo or share where the build
-  instructions left you stuck.
-- Reduce a bug to a small example, improve a test or help interpret a result.
-  Many CPU tests and documentation tasks need no GPU.
-- Share source references, hardware observations or a focused code change.
-
-If you are unsure where to start, open a question through [Support](SUPPORT.md)
-and tell us what interests you.
-
-Draft pull requests are welcome.
-
-You can discuss an approach before you have a finished patch, and explain any
-checks or build inputs you are missing so we can work out the next step during
-review.
-
-Small fixes can go straight to a pull request.
-
-For a large interface, architecture or dependency change, an early discussion
-helps everyone agree on the direction before investing substantial work.
-
-Existing issues and the [current status](README.md#status) can provide useful
-context.
-
-## Finding your way around
-
-The [architecture guide](docs/architecture.md) and [map](MAP.md) point to
-component documentation.
-
-[Building](docs/building.md) has dependencies and recipes;
-[Tests](docs/tests.md) explains check selection and commands.
-
-You can read the parts relevant to your change as you go.
+The [map](MAP.md) names the component owners. [Building](docs/development/building.md)
+and [Tests](docs/development/tests.md) cover dependencies and checks.
 
 ## Preparing a pull request
 
-1. Tell us which upstream revision you started from. Public source snapshots can
-   lag development, so a patch may need adapting during review.
-2. Explain the problem, the change and any interface or compatibility impact.
-   Include a minimal reproducer or an independent expected result when useful.
-3. Follow the affected files' style and the existing
-   [formatting rules](docs/building.md#source-formatting). Avoid unrelated
-   formatting or generated-file changes.
-4. Update the relevant documentation when behavior or an interface changes.
-5. Run the relevant checks you can and describe their results. If hardware,
-   dependencies or a working build are unavailable, say where you got stuck.
-   Review can help identify the checks still needed before integration.
-6. Keep contributors' credit and licence notices with the work. Before the patch
-   is merged, add the sign-off described below; ask if you need help with it.
+1. Name the starting revision. Explain the problem, change and compatibility
+   impact. Include a small reproducer when useful.
+2. Follow the [local formatting rules](docs/development/building.md#source-formatting) and
+   update the owner page in the same commit when behaviour or an interface changes.
+3. Run the relevant checks, report what ran and mention missing dependencies
+   or hardware. Discuss large changes early.
+4. Give the pull request a [title](#pull-request-titles) that says what it changes and where.
 
-Use the public repository's pull request form through [Support](SUPPORT.md).
+### Pull request titles
 
-Maintainers preserve your authorship and applicable notices when adapting or
-combining patches.
+A title has the form `type(area): summary`, for example
+`perf(video): scan MPEG-4 packets in cached memory`, so that pull requests can be found by
+component and by kind of change.
 
-The [author record](AUTHORS.md) and file notices keep credit with public source
-snapshots, including releases without the full development history.
+- **Type:** `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build` or `chore`.
+- **Area:** `kernel`, `display` (DRM/KMS), `mesa`, `compiler`, `raster`, `xorg` (the DDX),
+  `video` (MSVDX and VA-API), `packaging`, `benchmark`, `tests`, `docs`, `devices` or `tools`.
+  [`.github/areas.json`](.github/areas.json) lists the paths of each. Name the main one; the
+  change must touch it.
+- A `docs` or `test` title may name the area it is about, such as `docs(video): …`, or leave the
+  area out.
+
+Labels follow by themselves: `type:…` from the title, `area:…` from the changed paths and from the
+area a `docs` or `test` title names. `docs`, `devices` and `tests` are area labels only when
+nothing else changes or the title names them. Give a revert a title of this form too, in place of
+GitHub's `Revert "…"`.
+
+Not sure about the title? Open the pull request anyway: the check suggests one, and a maintainer
+can change it. To check a title first:
+
+```sh
+python3 -I -B tools/pr-title.py check "fix(video): short summary"
+```
+
+Commit subjects keep the form `area: summary`, with the same areas.
 
 ## Verification
 
-For a documentation change, run from the repository root:
+For documentation changes, follow the [documentation checks](docs/development/tests.md#selecting-checks),
+including the project regression. Build the site from the virtual environment of the pinned
+[site dependencies](requirements-docs.txt), as
+[Documentation checks](docs/development/tests.md#documentation-checks) describes:
 
 ```sh
-python3 -I -B tools/check-project.py check
-python3 -I -B -m unittest discover -s tests/project -p 'test_project.py'
-git diff --check
+mkdocs build --strict
 ```
 
-For code changes, follow the [test selection
-guide](docs/tests.md#selecting-checks) and [standalone CPU
-route](docs/tests.md#run-checks).
+For code changes, [select the relevant tests](docs/development/tests.md#selecting-checks) and
+[run the full checks](docs/development/tests.md#run-checks); GitHub runs them too
+([checks on GitHub](docs/development/tests.md#checks-on-github)).
 
-Full `make check` needs the prepared build inputs documented there.
-
-Report build, CPU tests, kernel runtime, GPU execution and presentation
-separately.
-
-A CPU pass does not establish a GPU result.
-
-Include the machine and loaded runtime identities for hardware results.
-
-Hardware experiments need identified source contracts, an expected outcome and a
-recovery procedure.
-
-The [diagnostic guide](docs/diagnostics.md) explains these boundaries, including
-stopping submissions after an unknown GPU outcome.
-
-Discuss an unfamiliar device experiment before running it.
-
-Normal build and CPU-check commands do not load a module or run GPU work.
+Report build, CPU, kernel runtime, GPU and presentation results separately. Include machine and
+loaded runtime identities for hardware results. A hardware experiment needs identified sources,
+a prediction and a [recovery procedure](docs/development/diagnostics.md). Discuss unfamiliar
+experiments before running them.
 
 ## Authorship, licences and sources
 
-Credit belongs with everyone's work.
+You retain the rights you hold in your contribution. Preserve applicable copyright
+and permission notices, and add new copyright notices alongside existing ones.
+Identify the origin, version and licence of adapted material. See
+[Notices](NOTICES.md) and the [SPDX convention](AGENTS.md#licensing). Hardware work
+follows the [source guide](docs/re/sources.md) and [publication rules](docs/re/publication.md).
 
-You retain the rights you hold in your contribution, and contributing does not
-require assigning copyright to the maintainer.
+<a id="credit"></a>
 
-Changes use the applicable licence of the affected material;
-[NOTICES](NOTICES.md) explains the MIT/GPL boundaries and redistribution terms.
-
-- Keep existing copyright and permission notices. Add accurate notices for new
-  copyright holders alongside existing ones, rather than replacing them.
-- Project-authored source files use the SPDX header described in
-  [the repository guide](AGENTS.md#licensing), with the applicable licence.
-  Add an individual `SPDX-FileCopyrightText` line when appropriate.
-- Identify the origin, version and licence of imported or adapted material.
-  Preserve its notices and explain compatibility before adding it.
-- For hardware work, use the [source guide](docs/re/sources.md) and checked
-  interface contracts. Vendor code, binaries, firmware and captures retain their
-  own terms; translating restricted code does not make it an independent
-  implementation.
-- Credit collaborators with accurate `Co-authored-by` trailers, with their
-  agreement, and update [AUTHORS](AUTHORS.md) when adding a named contributor.
-  Do not put another person's private contact details in a public contribution.
-- AI-assisted changes need the same understanding, provenance review and tests
-  as other changes. Describe material assistance in the pull request; the
-  submitter remains responsible for the contribution.
-
-## Sign-off for patches
-
-For patches, we use the [Developer Certificate of Origin 1.1](DCO): a
-certification that you have the right to contribute the work under its indicated
-licence.
-
-After reading it and confirming it applies, add your `Signed-off-by` trailer:
-
-```sh
-git commit -s
-```
-
-The command adds your current Git committer name and email, which can differ
-from the original author's identity.
-
-Use your own identity and an email you are willing to publish: commits and
-sign-offs become part of the public contribution record.
-
-A sign-off certifies your right to submit the work under its indicated licence;
-it does not transfer copyright or replace source and licence review.
-
-Do not add a sign-off on another person's behalf.
-
-Each new submitted commit needs the appropriate sign-off before integration.
-
-You can open a draft first and ask for help with this step.
-
-Questions, bug reports and discussions do not need a sign-off, and existing
-history does not need retrospective changes.
-
-Maintainers preserve sign-offs and agreed coauthor credit when adapting or
-combining contributions.
-
-Please help keep participation welcoming by following the [code of
-conduct](CODE_OF_CONDUCT.md).
-
-For suspected vulnerabilities, use the private reporting route in
-[Security](SECURITY.md).
+Maintainers preserve authorship and agreed coauthor credit. See
+[contributor credit](AUTHORS.md#contribution-credit) for adding names with consent.
+Describe material AI assistance in the pull request. The submitter is responsible
+for the change and its verification.

@@ -3,69 +3,163 @@
 
 PYTHON ?= python3
 BUILD_DIR ?= build
-# Prepared build-root inputs for the quality gates (docs/tests.md#quality-gates).
-# Empty: $POULSBACK_WORKSPACE, else the directory above the driver's git checkout.
-WORKSPACE ?=
-QUALITY_ENV = $(if $(WORKSPACE),--workspace $(WORKSPACE)) --build-dir $(BUILD_DIR)
+# Explicitly provision the pinned archives and tools with fetch-check-inputs.
+INPUTS ?= build/inputs
+CHECK_INPUTS = --inputs "$(abspath $(INPUTS))" --build-dir "$(abspath $(BUILD_DIR))"
+export PATH := $(abspath $(BUILD_DIR))/check-tools/bin:$(PATH)
 JOBS ?= 5
+# The host CPU suites' time limits (600 s for a suite, 120-300 s for one command) multiply by
+# CPU_TIME_SCALE, a whole number, on a slow host such as a CI runner.
+CPU_TIME_SCALE ?= 1
+export POULSBACK_CPU_TIME_SCALE := $(CPU_TIME_SCALE)
+# The kernel step of check-quality. KERNEL=auto (the default): tools/kernel_paths.py decides from
+# the changes against the merge base with main (staged, unstaged and untracked included; yes when
+# it cannot tell); the pre-commit hook passes its staged verdict. yes runs the module gate (the
+# module against the locked Linux tree after modules_prepare, cached in BUILD_DIR), no skips it.
+# Only check-kernel and the kernel packaging build build the full kernel.
+KERNEL ?= auto
+# Git exports its repository to what it runs (a hook, `rebase --exec`, `bisect run`). The gates
+# read the checkout by path (`git -C`), which GIT_DIR would override.
+unexport $(filter GIT_%,$(.VARIABLES))
 
-.PHONY: all check check-all check-ubsan check-project check-project-tests check-tool-tests check-userspace check-quality check-reach reconcile coverage lint format format-check help
+.PHONY: all build-va vc1-vlc check test fetch-check-inputs check-format-tools check-all test-all check-format check-shell check-actions check-ubsan check-project check-project-tests check-tool-tests check-userspace check-gallium check-quality check-kernel check-mk check-msvdx-fw check-reach check-display-modeset check-display-gtt check-gem-policy reconcile coverage lint format format-check help
 
 all: check
 
-lint:
+# RASTER_LIB: the same tree's Mesa libpoulsback.a (packaging/tools/build-graphics.sh builds both).
+build-va:
+	$(PYTHON) -I -B tools/build-va.py --output $(BUILD_DIR)/va --raster-lib "$(RASTER_LIB)"
+
+# Regenerates src/video/msvdx_vlc_vc1_codes.{c,h} from src/video/vc1-vlc/.
+vc1-vlc:
+	$(PYTHON) -I -B tools/vc1-vlc-gen.py
+
+lint: check-format-tools
 	$(PYTHON) -I -B tools/style.py lint $(FILES)
 
-format:
+format: check-format-tools
 	$(PYTHON) -I -B tools/style.py format $(FILES)
 
-format-check:
+format-check: check-format-tools
 	$(PYTHON) -I -B tools/style.py format-check $(FILES)
 
-# The parts are independent; they run side by side and print in turn. One check
-# per build directory at a time: a second caller of the same BUILD_DIR waits for
-# the first instead of failing on its locks. Independent callers can pass
+# One check or test per build directory at a time. Independent callers can pass
 # build directories of their own.
-check:
-	@mkdir -p $(BUILD_DIR) && flock $(BUILD_DIR)/.check.lock \
-		$(MAKE) --no-print-directory -j$(JOBS) --output-sync=target check-all
+define run-suites
+	@mkdir -p "$(BUILD_DIR)" && flock "$(BUILD_DIR)/.check.lock" \
+		$(MAKE) --no-print-directory -j$(JOBS) --output-sync=target $(1)
+endef
 
-check-all: check-project check-project-tests check-tool-tests check-userspace check-quality
+check:
+	$(call run-suites,check-all)
+
+test:
+	$(call run-suites,test-all)
+
+fetch-check-inputs:
+	$(PYTHON) -I -B tools/check-inputs.py fetch $(CHECK_INPUTS)
+
+check-format-tools:
+	@$(PYTHON) -I -B tools/check-inputs.py tools $(CHECK_INPUTS)
+
+# Keep the timed CPU suites separate from the linked product builds.
+check-all: test-all check-format check-shell check-actions check-project
+	$(MAKE) --no-print-directory check-quality
+
+test-all: check-project-tests check-tool-tests check-userspace check-mk check-msvdx-fw check-gallium
+
+check-mk:
+	$(PYTHON) -I -B tools/check-mk.py
+
+check-msvdx-fw:
+	$(PYTHON) -I -B tools/check-msvdx-fw.py
+
+# Every C, C++ and Python source of ours; tools/style.py lists the vendored ones it leaves alone.
+check-format: check-format-tools
+	$(PYTHON) -I -B tools/style.py format-check --all
+
+# Every shell script of ours, fragments without a shebang included.
+check-shell: check-format-tools
+	$(PYTHON) -I -B tools/style.py shellcheck --all
+
+# The GitHub workflows, with ShellCheck on their run: blocks.
+check-actions: check-format-tools
+	$(PYTHON) -I -B tools/style.py actionlint
 
 check-userspace:
-	$(PYTHON) -I -B tools/build-userspace.py --build-target host --output $(BUILD_DIR)/userspace
+	@libva=$$($(PYTHON) -I -B tools/check-inputs.py libva-headers $(CHECK_INPUTS)) && \
+		timeout --kill-after=10s $$((600 * $(CPU_TIME_SCALE)))s $(PYTHON) -I -B tools/check-userspace.py \
+		$(BUILD_DIR)/userspace "$$libva"
 
-check-quality:
-	$(PYTHON) -I -B tools/quality.py check $(QUALITY_ENV)
+# The Gallium driver's host fixtures, built in the locked Mesa with its build-tests option
+# (tools/quality.py gallium); check-quality reuses that Mesa tree.
+check-gallium: check-format-tools
+	$(PYTHON) -I -B tools/quality.py gallium $(CHECK_INPUTS) --jobs $(JOBS)
 
-# Slow reachability gates use the prepared module, Mesa and DDX links.
-check-reach:
-	$(PYTHON) -I -B tools/quality.py reach $(QUALITY_ENV)
+check-quality: check-format-tools
+	@kernel='$(KERNEL)'; case "$$kernel" in \
+		auto) kernel=$$($(PYTHON) -I -B tools/kernel_paths.py changed) || kernel=yes ;; \
+		yes|no) ;; \
+		*) echo "KERNEL=$$kernel: use auto, yes or no" >&2; exit 2 ;; \
+	esac; \
+	echo "check-quality: module gate $$kernel (KERNEL=$(KERNEL))"; \
+	$(PYTHON) -I -B tools/quality.py check $(CHECK_INPUTS) --jobs $(JOBS) --kernel $$kernel
+
+# The quality gates with the full kernel (bzImage and modules) built, whatever KERNEL says.
+check-kernel: check-format-tools
+	$(PYTHON) -I -B tools/quality.py check $(CHECK_INPUTS) --jobs $(JOBS) --kernel full
+
+# Slow reachability gates use the module gate's build and the Mesa and DDX links.
+check-reach: check-format-tools
+	$(PYTHON) -I -B tools/quality.py reach $(CHECK_INPUTS) --jobs $(JOBS)
+
+# The display path's register log against tests/kernel/display-modeset.golden
+# (docs/development/tests.md); the project tests also run it when the locked source is prepared.
+# LINUX_SOURCE: the locked Linux source; OUTPUT: a new directory.
+check-display-modeset:
+	$(PYTHON) -I -B tools/check-display-modeset.py --linux-source $(LINUX_SOURCE) --output $(OUTPUT)
+
+# The patched display GTT and resume bodies on RAM edges (tests/kernel/test_display_gtt.c);
+# LINUX_SOURCE: the locked Linux source; OUTPUT: a new directory; I386=--i386 for the 32-bit build.
+check-display-gtt:
+	$(PYTHON) -I -B tools/check-display-gtt.py --linux-source $(LINUX_SOURCE) --output $(OUTPUT) $(I386)
+
+# The compiled GEM entrypoint bodies under CPU policy models (tests/kernel/test_legacy_gem.c), in
+# a native i386 environment; KERNEL_BUILD: a fresh tools/build-kernel.py output; OUTPUT: a new directory.
+check-gem-policy:
+	$(PYTHON) -I -B tools/check-gem-policy.py --kernel-build $(KERNEL_BUILD) --output $(OUTPUT)
 
 # Reconcile merged quality debt entries: deletes and lowers only.
-reconcile:
-	$(PYTHON) -I -B tools/quality.py reconcile $(QUALITY_ENV)
+reconcile: check-format-tools
+	$(PYTHON) -I -B tools/quality.py reconcile $(CHECK_INPUTS) --jobs $(JOBS)
 
 check-ubsan:
-	$(PYTHON) -I -B tools/build-userspace.py --build-target host --output $(BUILD_DIR)/ubsan --flavor ubsan
+	timeout --kill-after=10s $$((600 * $(CPU_TIME_SCALE)))s $(PYTHON) -I -B tools/build-userspace.py --build-target host --output $(BUILD_DIR)/ubsan --flavor ubsan
 
 check-project:
 	$(PYTHON) -I -B tools/check-project.py check
 
-check-project-tests:
-	$(PYTHON) -I -B -m unittest discover -s tests/project -p 'test_*.py'
+check-project-tests: check-format-tools
+	@source=$$($(PYTHON) -I -B tools/check-inputs.py linux-source $(CHECK_INPUTS)) && \
+		POULSBACK_CHECK_LINUX_SOURCE="$$source" $(PYTHON) -I -B -m unittest discover -s tests/project -p 'test_*.py'
 
-check-tool-tests:
+check-tool-tests: check-format-tools
 	$(PYTHON) -I -B -m unittest discover -s tests/unit -p 'test_*.py'
 
-# Host gcov plus device function records from DELL_COVERAGE (none ship with the
-# source); the reach gates run in the same build.
-coverage:
-	$(PYTHON) -I -B tools/coverage.py check $(QUALITY_ENV) $(if $(DELL_COVERAGE),--dell $(DELL_COVERAGE))
+# Host gcov and, with LINUX_SOURCE, the display modeset fixture; the reach gates run in
+# the same build.
+coverage: check-format-tools
+	$(PYTHON) -I -B tools/coverage.py check $(CHECK_INPUTS) --jobs $(JOBS) $(if $(LINUX_SOURCE),--linux-source $(LINUX_SOURCE))
 
 help:
 	@echo 'make lint / format / format-check: FILES="path ..." or staged sources; developer tools only'
-	@echo 'make check: documentation, Python, strict/UBSAN host CPU suites and quality gates; needs the prepared build image and SDKs'
-	@echo 'Standalone: make check-project check-project-tests check-tool-tests check-userspace'
-	@echo 'make check-reach: prepared-build reachability and LTO gates; make coverage: those plus per-function coverage'
-	@echo 'Kernel, Mesa and DDX build routes are described in docs/building.md'
+	@echo 'make check: host tests, documentation, source formatting, ShellCheck and product quality gates;'
+	@echo '  KERNEL=auto (default) adds the module gate when the change touches a kernel path (tools/kernel_paths.py); KERNEL=yes|no overrides'
+	@echo 'make test: Python, locked Linux display fixtures, strict/UBSAN host CPU suites, microkernel and MSVDX firmware image checks and the Gallium fixtures'
+	@echo 'make fetch-check-inputs: download locked archives and tooling wheels to INPUTS (default build/inputs)'
+	@echo 'make check-kernel: the quality gates with the full kernel built; make check, the pre-commit hook and check-reach build only the module'
+	@echo 'make check-reach: product-link reachability and LTO gates; make coverage: those plus per-function coverage'
+	@echo 'make check-display-modeset LINUX_SOURCE=<locked Linux source> OUTPUT=<new dir>: the display register log against its golden file'
+	@echo 'make check-display-gtt LINUX_SOURCE=<locked Linux source> OUTPUT=<new dir> [I386=--i386]: the patched display GTT on RAM edges'
+	@echo 'make check-gem-policy KERNEL_BUILD=<build-kernel output> OUTPUT=<new dir>: the compiled GEM bodies, native i386 only'
+	@echo 'Kernel, Mesa and DDX build routes are described in docs/development/building.md'

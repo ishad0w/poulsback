@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 
-/* Full Linux GEM owner retention, including GTT reservation and page array.
- * This list has no reclaim/reset/retry operation. It does not resurrect a zero
- * GEM kref: final free keeps the allocation itself; live callers gain a kref.
- */
+/* Keeps a whole gma500 GEM object for good, GTT reservation and page array included. A zero GEM
+ * kref is not resurrected: the final free keeps the allocation itself; a live object gains a
+ * kref. */
 #include "poulsback_errsite.h"
 #include <drm/drm_drv.h>
 static LIST_HEAD(poulsback_gem_holds);
@@ -18,10 +17,9 @@ static int poulsback_gem_hold_record(struct psb_gem_object *pobj, int error,
 	mutex_lock(&poulsback_gem_holds_lock);
 	if (!pobj->poulsback_held) {
 		WRITE_ONCE(pobj->poulsback_held, true);
-		/* Every genuinely published nonstolen page array already owns this
-		 * reference. Transfer it, never try to pin code after a cache/PTE
-		 * failure. Stolen admission refusal has an existing engine owner
-		 * pinning the module; retain a separate reference for the full BO. */
+		/* A published nonstolen page array already owns a module reference: it is transferred, never
+		 * taken anew after a cache or PTE failure. The object of a refused stolen admission takes its
+		 * own. */
 		if (transfer_pages_ref &&
 		    (pobj->poulsback_pages_module_ref || pobj->poulsback_put_after_free)) {
 			pobj->poulsback_pages_module_ref = false;
@@ -42,16 +40,16 @@ static int poulsback_gem_hold_record(struct psb_gem_object *pobj, int error,
 		ret = POULSBACK_ERRSITE(-ENODEV);
 	}
 	mutex_unlock(&poulsback_gem_holds_lock);
-	/* Loss forbids a new engine epoch; retained(dev) also bars PM/teardown.
-	 * No device operation or IRQ source lock is taken while this mutex lives. */
+	/* The loss refuses every later external finalize (gma500's GEM, GTT and MMU writers), not the
+	 * engine's claim; the held object (psb_gem_retained) also bars system sleep and teardown. No
+	 * device operation or IRQ source lock is taken while the mutex is held. */
 	sgx535_epoch_lost(dev, SGX535_EPOCH_FAULT);
-	/* A contradictory/corrupted owner without a publication/producer ref is
-	 * an explicit refusal, never a successful code-lifetime certificate. */
+	/* Nonzero when no module reference was obtained: the module text is then not pinned for the
+	 * object. */
 	return ret;
 }
-/* The normal transition reads and transfers page/code ownership only while
- * holding the same reservation lock as pin/unpin. The admission lock is never
- * acquired from here: failed admission has already released that boundary. */
+/* Reads and transfers the page and module ownership only under the reservation lock of pin and
+ * unpin. Never takes the admission lock: a failed admission has already dropped it. */
 static int poulsback_gem_hold_locked(struct psb_gem_object *pobj, int error)
 {
 	dma_resv_assert_held(pobj->base.resv);
@@ -61,11 +59,9 @@ static int poulsback_gem_hold(struct psb_gem_object *pobj, int error)
 {
 	int ret = dma_resv_lock(pobj->base.resv, NULL);
 	if (ret) {
-		/* A NULL-context, noninterruptible reservation lock does not normally
-		 * fail. Preserve the complete object on an unexpected refusal without
-		 * reading/transferring the unsynchronized page reference. Its existing
-		 * publication reference stays with the page array; a separate module
-		 * reference is attempted, never fabricated on failure. */
+		/* Not expected from a noninterruptible lock without a context. The object is kept without reading
+		 * the page array's reference, which stays with the array; a module reference of its own is
+		 * attempted. */
 		(void)poulsback_gem_hold_record(pobj, error, false);
 		return ret;
 	}

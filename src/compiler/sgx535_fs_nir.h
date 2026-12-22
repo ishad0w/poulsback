@@ -1,35 +1,60 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* st/mesa's fragment NIR -> the fragment backend's IR (docs/compiler.md#fragment-backend). The
- * adapter lowers a private clone: texture projectors and rectangles, sin and
- * cos by our own polynomial, everything else by NIR's options; per-pixel ifs
- * are flattened into selects and discards; integers and booleans become
- * floats (GLSL 1.20's ranges); what remains branches only on conditions that
- * are uniform per task. */
+/* st/mesa's fragment NIR to the fragment backend's IR, on a private clone
+ * (docs/internals/compiler/fragment.md#nir-lowering). */
 #ifndef POULSBACK_SGX535_FS_NIR_H
 #define POULSBACK_SGX535_FS_NIR_H
 #include "sgx535_fs.h"
 
 struct nir_shader;
 
-/* Mesa's packed-uniforms cap: dword addresses or vec4 slots. */
+/* The unit of st's uniform addresses (packed_uniforms: dwords). */
 enum sgx535_fs_uniforms {
     SGX535_FS_UNIFORMS_DWORDS,
     SGX535_FS_UNIFORMS_VEC4,
 };
 
+/* A one-component varying a TC slot iterates in a dword (component 2 or 3; 0: none) that the slot's
+ * own varying does not read, for a program that needs more than SGX535_FS_MAX_VARYINGS slots. */
+struct sgx535_fs_guest {
+    uint16_t location;
+    uint8_t component;
+};
+
 struct sgx535_fs_nir {
     struct sgx535_fs_instruction ir[SGX535_FS_MAX_INSTRUCTIONS];
     uint32_t count;
-    struct sgx535_fs_key key; /* varyings and per-sampler result forms */
-    /* The gl_varying_slot each TC slot iterates, in location order. */
+    struct sgx535_fs_key key;
+    /* the gl_varying_slot each TC slot iterates, in location order */
     uint16_t varying_location[SGX535_FS_MAX_VARYINGS];
+    /* the first component each TC slot iterates: 2 for the z, w slot of a split pair (fs_nir.c
+     * split_pairs), else 0 */
+    uint8_t varying_component[SGX535_FS_MAX_VARYINGS];
+    struct sgx535_fs_guest guest[SGX535_FS_MAX_VARYINGS];
     uint32_t sampler_mask;
-    /* The refusal's site: a NIR op or intrinsic name, or a short reason. */
+    /* Words of the read-only arrays SGX535_FS_FETCH reads; the draw puts them, padded, into the
+     * frame's stream. */
+    uint32_t memory_words;
+    uint32_t memory[SGX535_FS_MAX_MEMORY_WORDS];
+    /* The constant buffer's dwords a FETCH may read, highest + 1 (0: none). The draw's copy holds
+     * them after the memory words, and the bound buffer must reach them. */
+    uint32_t cb_words;
+    /* Its per-pixel loops were unrolled to their static bound: no loop cap stops the code, so a
+     * draw charges all of it per pixel. */
+    bool unrolled;
+    /* a draw whose loop cap is below these rounds is reported truncated */
+    struct sgx535_loop_trips trips;
+    /* the refusal's NIR op or intrinsic, or a short reason */
     char reason[64];
 };
 
 enum sgx535_fs_status sgx535_fs_from_nir(const struct nir_shader *, enum sgx535_fs_uniforms,
                                          struct sgx535_fs_nir *);
+/* Replaces the reads, at constant offsets in the layout UNIFORMS, of the dwords FOLD names by what
+ * VALUE keys: a bool (kind 2) true or false by VALUE being nonzero, an int (1) VALUE's bits, a
+ * float (0) +0.0 when VALUE is 1 and no change when it is 0. Exact only for a draw whose constant
+ * buffer holds those keys. */
+void sgx535_fs_nir_fold(struct nir_shader *, enum sgx535_fs_uniforms, const struct sgx535_fs_fold *,
+                        const uint32_t *value, uint32_t count);
 #endif

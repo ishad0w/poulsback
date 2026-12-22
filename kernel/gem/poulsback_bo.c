@@ -5,14 +5,16 @@
 #include "poulsback_bo_use.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_errsite.h"
+#include "sgx535_debug.h"
 #include "poulsback_file.h"
+#include "poulsback_colour.h"
+#include "poulsback_wcpool.h"
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
 
-#include <asm/set_memory.h>
 #include <linux/dma-buf.h>
-#include <linux/dma-resv.h>
 #include <linux/fdtable.h>
+#include <linux/highmem.h>
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -20,21 +22,71 @@
 #include <drm/drm_prime.h>
 #include <drm/drm_vma_manager.h>
 #include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pagemap.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
 #include <linux/mutex.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/wait.h>
 
-/* All BOs of the device together; the Dell has 1 GiB. */
+/* The backing of BOs and scenes together: 256 MiB, at most a third of the RAM (bo_budget), since
+ * the pages stay pinned. */
 #define BO_TOTAL_BYTES (256ULL << 20)
+/* Room for a front buffer and its replacement within the same budget. */
+#define BO_DISPLAY_BYTES (2ULL * POULSBACK_VM_SCANOUT_MAX_BYTES)
+
+#define BO_ACCOUNT_SCENE POULSBACK_VM_CLASSES
+
+/* How long a charge over the budget waits for released jobs: the engine's job timeout, after which
+ * a job has ended or is lost. */
+#define BO_RECLAIM_MS 2000U
 
 static DEFINE_MUTEX(bo_account_lock);
-static u64 bo_total_bytes;
+static u64 bo_total_bytes, bo_peak_bytes, bo_account_bytes[BO_ACCOUNT_SCENE + 1];
+static u32 bo_account_charges[BO_ACCOUNT_SCENE + 1];
+static u64 bo_display_bytes;
+static u32 bo_reclaim_waits, bo_reclaim_fits, bo_refusals;
+/* Under bo_account_lock: the BOs with pages of their own, the 2D views, the bytes of scenes only
+ * jobs hold, and the count of uncharges, which wake a waiting charge. */
+static LIST_HEAD(bo_list);
+static LIST_HEAD(bo_view_list);
+static u64 bo_scene_job_bytes;
+static u32 bo_uncharges;
+static DECLARE_WAIT_QUEUE_HEAD(bo_released);
+/* Woken when any BO's last display pin goes; each waiter checks its own BO. */
+static DECLARE_WAIT_QUEUE_HEAD(bo_display_idle);
 
-/* Pages stay pinned for the BO's life. Each mapping is the BO's VA in one
- * file's address space; it exists while that file holds a handle. */
+static int bo_charge(u64 bytes, u32 account, bool wait, bool display);
+static void bo_uncharge_locked(u64 bytes, u32 account, bool display);
+static void bo_uncharge(u64 bytes, u32 account, bool display);
+
+int poulsback_bo_charge(u64 bytes)
+{
+	return bo_charge(bytes, BO_ACCOUNT_SCENE, true, false);
+}
+
+void poulsback_bo_uncharge(u64 bytes)
+{
+	bo_uncharge(bytes, BO_ACCOUNT_SCENE, false);
+}
+
+void poulsback_bo_scene_jobs_only(u64 bytes, bool only)
+{
+	mutex_lock(&bo_account_lock);
+	if (only)
+		bo_scene_job_bytes += bytes;
+	else
+		bo_scene_job_bytes -= bytes;
+	mutex_unlock(&bo_account_lock);
+}
+
+/* Pages stay pinned for the BO's life. LOCK guards the mappings, one per address space, the pins
+ * and the view. */
 struct poulsback_bo {
 	struct drm_gem_object base;
 	struct page **pages;
@@ -42,21 +94,49 @@ struct poulsback_bo {
 	u64 alignment;
 	struct mutex lock;
 	struct list_head mappings;
+	/* Unreleased jobs with a reference, without those retained for good. */
+	atomic_t jobs;
+	/* A mapping of it is kept for good (HOLD). */
+	bool kept;
+	/* A job an SGX recovery retained references it for good. */
+	bool retained;
+	/* The create's WB restore failed: pages, charge and module reference stay held (HOLD). */
+	bool pages_held;
+	bool display_budget;
+	/* A 2D view's parent, on which it holds a reference: it uses the parent's pages and
+	 * reservation. */
+	struct poulsback_bo *parent;
+	/* A parent's one live view. */
+	struct poulsback_bo *view;
+	/* In bo_list, or a view's in bo_view_list. */
+	struct list_head link;
+	struct rcu_head rcu;
 };
 
 struct bo_mapping {
 	struct list_head link;
 	struct poulsback_vm *vm;
 	struct drm_mm_node node;
-	/* Its handles and jobs; kept for good (HOLD) with a reference on the BO. */
+	/* Once kept (HOLD), the mapping holds a reference on the BO. */
 	struct poulsback_bo_use use;
 };
 
 static const struct drm_gem_object_funcs bo_funcs;
+static void bo_unmap(struct poulsback_bo *bo, struct bo_mapping *m);
 
 static struct poulsback_bo *to_bo(struct drm_gem_object *obj)
 {
 	return obj && obj->funcs == &bo_funcs ? container_of(obj, struct poulsback_bo, base) : NULL;
+}
+
+/* With a reference. NULL also for gma500's own object behind the handle. */
+static struct poulsback_bo *bo_lookup(struct drm_file *file, u32 handle)
+{
+	struct drm_gem_object *obj = drm_gem_object_lookup(file, handle);
+	struct poulsback_bo *bo = to_bo(obj);
+	if (!bo && obj)
+		drm_gem_object_put(obj);
+	return bo;
 }
 
 bool poulsback_bo_is_object(const struct drm_gem_object *obj)
@@ -70,9 +150,16 @@ bool poulsback_bo_is_scanout(const struct drm_gem_object *obj)
 	       (container_of(obj, struct poulsback_bo, base)->flags & POULSBACK_BO_SCANOUT);
 }
 
+bool poulsback_bo_is_display_source(const struct drm_gem_object *obj)
+{
+	const struct poulsback_bo *bo =
+		poulsback_bo_is_object(obj) ? container_of(obj, struct poulsback_bo, base) : NULL;
+	return bo && bo->pages && (bo->flags & POULSBACK_BO_CPU_WC) && !bo->parent;
+}
+
 int poulsback_bo_display_pin(struct drm_gem_object *obj, struct page ***pages, u32 *count)
 {
-	struct poulsback_bo *bo = poulsback_bo_is_scanout(obj) ? to_bo(obj) : NULL;
+	struct poulsback_bo *bo = poulsback_bo_is_display_source(obj) ? to_bo(obj) : NULL;
 	int ret = 0;
 	if (!bo)
 		return POULSBACK_ERRSITE(-EINVAL);
@@ -93,21 +180,53 @@ int poulsback_bo_display_pin(struct drm_gem_object *obj, struct page ***pages, u
 void poulsback_bo_display_unpin(struct drm_gem_object *obj)
 {
 	struct poulsback_bo *bo = to_bo(obj);
+	bool idle;
 	mutex_lock(&bo->lock);
 	if (!WARN_ON(!bo->display_pins))
 		WRITE_ONCE(bo->display_pins, bo->display_pins - 1);
+	idle = !bo->display_pins;
 	mutex_unlock(&bo->lock);
+	if (idle)
+		wake_up_all(&bo_display_idle);
 	drm_gem_object_put(obj);
 }
 
-int poulsback_bo_display_check(struct drm_gem_object *obj, struct page **pages, u32 count)
+/* Takes no modeset lock: a wedged pipe or a held unit costs the caller only its timeout. */
+int poulsback_bo_display_wait_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
 {
-	struct poulsback_bo *bo = poulsback_bo_is_scanout(obj) ? to_bo(obj) : NULL;
-	/* Lockless: callers hold their own pin and may hold GTT/source locks. */
-	if (!bo || bo->pages != pages || bo->count != count || !(bo->flags & POULSBACK_BO_CPU_WC) ||
-	    !READ_ONCE(bo->display_pins))
-		return POULSBACK_ERRSITE(-ESTALE);
-	return 0;
+	struct poulsback_bo_display_wait *args = data;
+	s64 timeout = args->timeout_ns;
+	struct poulsback_bo *bo;
+	u64 start;
+	long left;
+	int ret = 0;
+	if (args->abi != POULSBACK_BO_ABI ||
+	    !poulsback_reserved_clear(args->reserved, ARRAY_SIZE(args->reserved)))
+		return POULSBACK_REFUSE(-EINVAL);
+	bo = bo_lookup(file, args->handle);
+	if (!bo)
+		return POULSBACK_REFUSE(-ENOENT);
+	if (!READ_ONCE(bo->display_pins))
+		goto put;
+	if (!timeout) {
+		ret = -ETIMEDOUT;
+		goto put;
+	}
+	start = ktime_get_ns();
+	/* One jiffy more: the wait never ends before the limit. */
+	left = timeout < 0 ? MAX_SCHEDULE_TIMEOUT
+			   : (long)min_t(u64, nsecs_to_jiffies64(timeout) + 1,
+					 MAX_SCHEDULE_TIMEOUT - 1);
+	left = wait_event_interruptible_timeout(bo_display_idle, !READ_ONCE(bo->display_pins),
+						left);
+	ret = left > 0 ? 0 : left ? (int)left : -ETIMEDOUT;
+	if (timeout > 0 && ret == -ETIMEDOUT)
+		args->timeout_ns = 0;
+	else if (timeout > 0)
+		args->timeout_ns = max_t(s64, timeout - (s64)(ktime_get_ns() - start), 0);
+put:
+	drm_gem_object_put(&bo->base);
+	return ret;
 }
 
 static struct bo_mapping *bo_mapping(struct poulsback_bo *bo, struct poulsback_vm *vm)
@@ -126,6 +245,12 @@ static int bo_open(struct drm_gem_object *obj, struct drm_file *file)
 	if (!vm)
 		return POULSBACK_ERRSITE(-ENODEV);
 	mutex_lock(&bo->lock);
+	/* A held address space takes no handle: a mapping kept in it may have cleared PTEs. Under
+	 * the lock, since a racing last close holds the space before it keeps this BO's mapping. */
+	if (poulsback_vm_held(vm)) {
+		ret = POULSBACK_ERRSITE(-EIO);
+		goto unlock;
+	}
 	m = bo_mapping(bo, vm);
 	if (m) {
 		m->use.handles++;
@@ -138,6 +263,13 @@ static int bo_open(struct drm_gem_object *obj, struct drm_file *file)
 	}
 	ret = poulsback_vm_map(vm, bo->vm_class, bo->alignment, bo->pages, bo->count,
 			       !(bo->flags & POULSBACK_BO_CPU_WC), &m->node);
+	if (ret && drm_mm_node_allocated(&m->node)) {
+		/* The failed map could not be undone: kept (HOLD), as after a failed unmap. */
+		m->vm = vm;
+		list_add(&m->link, &bo->mappings);
+		bo_unmap(bo, m);
+		goto unlock;
+	}
 	if (ret) {
 		kfree(m);
 		goto unlock;
@@ -150,49 +282,56 @@ unlock:
 	return ret;
 }
 
-/* DRM releases a file's handles before its contexts (postclose), so a job may
- * still use this BO through the file's address space: wait for every job that
- * holds it (their READ and WRITE fences sit in its reservation) before
- * unmapping. The display's BOOKKEEP fence is not waited for: it reads through
- * the GTT, not this VA. A BO still busy after the wait (a hung engine), or one
- * whose address space the loss froze, keeps its mapping and pages for good
- * (HOLD): it is never unmapped under the GPU. */
-#define BO_CLOSE_WAIT (10 * HZ)
-
-/* The mapping's last holder is gone: unmap it, or keep it for good (HOLD). */
-static void bo_unmap(struct poulsback_bo *bo, struct bo_mapping *m, bool idle)
+/* For a mapping without holders. A failed unmap keeps it for good (HOLD). Nothing waits for the
+ * GPU: this file's jobs hold the mapping until their release, and other files' jobs use their
+ * own. */
+static void bo_unmap(struct poulsback_bo *bo, struct bo_mapping *m)
 {
-	if (idle && poulsback_vm_unmap(m->vm, &m->node)) {
+	if (poulsback_vm_unmap(m->vm, &m->node)) {
 		list_del(&m->link);
 		kfree(m);
 	} else {
 		m->use.kept = 1;
+		WRITE_ONCE(bo->kept, true);
 		drm_gem_object_get(&bo->base);
-		if (!idle)
-			(void)POULSBACK_ERRSITE(-EBUSY);
 	}
 }
 
 static void bo_close(struct drm_gem_object *obj, struct drm_file *file)
 {
 	struct poulsback_bo *bo = to_bo(obj);
-	long idle = dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_READ, false, BO_CLOSE_WAIT);
 	struct bo_mapping *m;
 	mutex_lock(&bo->lock);
 	m = bo_mapping(bo, poulsback_file_vm(file));
 	if (!WARN_ON(!m) && poulsback_bo_use_close(&m->use))
-		bo_unmap(bo, m, idle > 0);
+		bo_unmap(bo, m);
 	mutex_unlock(&bo->lock);
 }
+
+#define BO_FAULT_AROUND 16UL
 
 static vm_fault_t bo_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	struct poulsback_bo *bo = to_bo(vma->vm_private_data);
-	unsigned long index = (vmf->address - vma->vm_start) >> PAGE_SHIFT;
-	if (!bo || index >= bo->count)
+	unsigned long index, i;
+	vm_fault_t ret;
+	if (!bo)
 		return VM_FAULT_SIGBUS;
-	return vmf_insert_pfn(vma, vmf->address, page_to_pfn(bo->pages[index]));
+	/* GEM maps and dma-buf maps both carry the fake offset in vm_pgoff (drm_gem_prime_mmap). */
+	index = vmf->pgoff - drm_vma_node_start(&bo->base.vma_node);
+	if (index >= bo->count)
+		return VM_FAULT_SIGBUS;
+	ret = vmf_insert_pfn(vma, vmf->address, page_to_pfn(bo->pages[index]));
+	/* The pages are pinned: map up to 15 more now; a neighbour that fails is left to its own
+	 * fault. */
+	for (i = 1; ret == VM_FAULT_NOPAGE && i < BO_FAULT_AROUND && index + i < bo->count &&
+		    vmf->address + i * PAGE_SIZE < vma->vm_end;
+	     i++)
+		if (vmf_insert_pfn(vma, vmf->address + i * PAGE_SIZE,
+				   page_to_pfn(bo->pages[index + i])) != VM_FAULT_NOPAGE)
+			break;
+	return ret;
 }
 
 static const struct vm_operations_struct bo_vm_ops = {
@@ -204,6 +343,10 @@ static const struct vm_operations_struct bo_vm_ops = {
 static int bo_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
 	struct poulsback_bo *bo = to_bo(obj);
+	/* vmf_insert_pfn cannot serve a copy-on-write mapping; a view is mapped through its
+	 * parent. */
+	if (is_cow_mapping(vma->vm_flags) || bo->parent)
+		return POULSBACK_REFUSE(-EINVAL);
 	vma->vm_flags |= VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
 	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
 	if (bo->flags & POULSBACK_BO_CPU_WC)
@@ -212,33 +355,84 @@ static int bo_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 	return 0;
 }
 
+/* psb_exit's rcu_barrier() waits for this callback before the module text goes. */
+static void bo_free_rcu(struct rcu_head *rcu)
+{
+	struct poulsback_bo *bo = container_of(rcu, struct poulsback_bo, rcu);
+
+	kfree(bo);
+	module_put(THIS_MODULE);
+}
+
+static void bo_init_listed(struct poulsback_bo *bo, struct list_head *list)
+{
+	mutex_init(&bo->lock);
+	INIT_LIST_HEAD(&bo->mappings);
+	mutex_lock(&bo_account_lock);
+	list_add(&bo->link, list);
+	mutex_unlock(&bo_account_lock);
+}
+
+static void bo_free_view(struct poulsback_bo *bo)
+{
+	struct poulsback_bo *parent = bo->parent;
+
+	drm_gem_object_release(&bo->base);
+	mutex_lock(&bo_account_lock);
+	list_del(&bo->link);
+	mutex_unlock(&bo_account_lock);
+	mutex_lock(&parent->lock);
+	if (parent->view == bo)
+		parent->view = NULL;
+	mutex_unlock(&parent->lock);
+	mutex_destroy(&bo->lock);
+	call_rcu(&bo->rcu, bo_free_rcu);
+	drm_gem_object_put(&parent->base);
+}
+
 static void bo_free(struct drm_gem_object *obj)
 {
 	struct poulsback_bo *bo = to_bo(obj);
+	int ret = bo->pages_held ? -EIO : 0;
+
 	WARN_ON(!list_empty(&bo->mappings));
+	if (bo->parent) {
+		bo_free_view(bo);
+		return;
+	}
 	if (bo->pages) {
-		int ret = 0;
+		/* Pages whose WB restore failed never return to the allocator: they stay held with
+		 * the BO's charge and module reference (HOLD). */
 		if (bo->flags & POULSBACK_BO_CPU_WC)
-			ret = set_pages_array_wb(bo->pages, bo->count);
-		/* Pages whose write-back attribute was not restored never return to
-		 * the allocator: HOLD, as the patched gma500 unpin does. */
+			ret = poulsback_wcpool_free((bo->flags & POULSBACK_BO_SCANOUT)
+							    ? POULSBACK_COLOUR_DISPLAY
+							    : POULSBACK_COLOUR_GPU,
+						    bo->pages, bo->count);
+		else
+			poulsback_colour_free_pages(bo->pages, bo->count);
 		if (ret)
 			drm_err(obj->dev, "poulsback: BO pages held, set_pages_array_wb %d\n",
 				POULSBACK_ERRSITE(ret));
-		else
-			drm_gem_put_pages(obj, bo->pages, true, false);
 	}
-	drm_gem_free_mmap_offset(obj);
 	drm_gem_object_release(obj);
 	mutex_lock(&bo_account_lock);
-	bo_total_bytes -= obj->size;
+	list_del(&bo->link);
+	if (!ret)
+		bo_uncharge_locked(obj->size, bo->vm_class, bo->display_budget);
+	if (sgx535_debug_on(SGX535_DEBUG_MMU))
+		pr_debug("poulsback: %s obj=%px size=%llu total=%llu "
+			 "wb_error=%d mappings_empty=%u\n",
+			 __func__, obj, (unsigned long long)obj->size, bo_total_bytes, ret,
+			 (u32)list_empty(&bo->mappings));
 	mutex_unlock(&bo_account_lock);
 	mutex_destroy(&bo->lock);
-	kfree(bo);
+	if (ret)
+		kfree(bo);
+	else
+		call_rcu(&bo->rcu, bo_free_rcu);
 }
 
-/* Exported BOs carry their own ops so that imports can recognise them; the
- * callbacks are DRM's GEM helpers. */
+/* Own ops, so that poulsback_prime_import recognises them. */
 static const struct dma_buf_ops bo_dmabuf_ops = {
 	.cache_sgt_mapping = true,
 	.attach = drm_gem_map_attach,
@@ -251,15 +445,43 @@ static const struct dma_buf_ops bo_dmabuf_ops = {
 	.vunmap = drm_gem_dmabuf_vunmap,
 };
 
-static struct dma_buf *bo_export(struct drm_gem_object *obj, int flags)
+/* gma500's dumb objects export too: wlroots' dumb allocator hands each buffer to its DRM backend's
+ * file as a dma-buf. Their pages exist only while pinned, so no device attaches. */
+static int legacy_attach(struct dma_buf *buf, struct dma_buf_attachment *attach)
+{
+	return POULSBACK_REFUSE(-EOPNOTSUPP);
+}
+
+static const struct dma_buf_ops legacy_dmabuf_ops = {
+	.attach = legacy_attach,
+	.map_dma_buf = drm_gem_map_dma_buf,
+	.unmap_dma_buf = drm_gem_unmap_dma_buf,
+	.release = drm_gem_dmabuf_release,
+	.mmap = drm_gem_dmabuf_mmap,
+};
+
+static struct dma_buf *export_with(struct drm_gem_object *obj, int flags,
+				   const struct dma_buf_ops *ops)
 {
 	DEFINE_DMA_BUF_EXPORT_INFO(info);
-	info.ops = &bo_dmabuf_ops;
+	info.ops = ops;
 	info.size = obj->size;
 	info.flags = flags;
 	info.priv = obj;
 	info.resv = obj->resv;
 	return drm_gem_dmabuf_export(obj->dev, &info);
+}
+
+static struct dma_buf *bo_export(struct drm_gem_object *obj, int flags)
+{
+	if (to_bo(obj)->parent)
+		return ERR_PTR(POULSBACK_REFUSE(-EOPNOTSUPP));
+	return export_with(obj, flags, &bo_dmabuf_ops);
+}
+
+struct dma_buf *poulsback_prime_export_legacy(struct drm_gem_object *obj, int flags)
+{
+	return export_with(obj, flags, &legacy_dmabuf_ops);
 }
 
 static struct sg_table *bo_get_sg_table(struct drm_gem_object *obj)
@@ -278,55 +500,16 @@ static const struct drm_gem_object_funcs bo_funcs = {
 	.vm_ops = &bo_vm_ops,
 };
 
-/* PRIME entry points of the driver: BOs go through DRM's helpers (an import
- * is the same object, mapped into the importing file by bo_open); every other
- * object (gma500's own) and foreign dma-bufs are refused. */
-static bool bo_dmabuf(struct drm_device *dev, struct dma_buf *buf)
+static bool own_dmabuf(struct drm_device *dev, struct dma_buf *buf)
 {
-	return buf->ops == &bo_dmabuf_ops && ((struct drm_gem_object *)buf->priv)->dev == dev;
-}
-
-int poulsback_prime_handle_to_fd(struct drm_device *dev, struct drm_file *file, u32 handle,
-				 u32 flags, int *fd)
-{
-	struct drm_gem_object *obj = drm_gem_object_lookup(file, handle);
-	struct dma_buf *buf;
-	bool bo = to_bo(obj);
-	int ret;
-	if (obj)
-		drm_gem_object_put(obj);
-	if (!bo)
-		return POULSBACK_REFUSE(-EOPNOTSUPP);
-	ret = drm_gem_prime_handle_to_fd(dev, file, handle, flags, fd);
-	if (ret)
-		return ret;
-	/* The handle may have been replaced since the lookup. */
-	buf = dma_buf_get(*fd);
-	if (IS_ERR(buf) || !bo_dmabuf(dev, buf))
-		ret = POULSBACK_REFUSE(-EOPNOTSUPP);
-	if (!IS_ERR(buf))
-		dma_buf_put(buf);
-	if (ret)
-		close_fd(*fd);
-	return ret;
-}
-
-int poulsback_prime_fd_to_handle(struct drm_device *dev, struct drm_file *file, int fd, u32 *handle)
-{
-	struct dma_buf *buf = dma_buf_get(fd);
-	bool bo;
-	if (IS_ERR(buf))
-		return PTR_ERR(buf);
-	bo = bo_dmabuf(dev, buf);
-	dma_buf_put(buf);
-	return bo ? drm_gem_prime_fd_to_handle(dev, file, fd, handle)
-		  : POULSBACK_REFUSE(-EOPNOTSUPP);
+	return (buf->ops == &bo_dmabuf_ops || buf->ops == &legacy_dmabuf_ops) &&
+	       ((struct drm_gem_object *)buf->priv)->dev == dev;
 }
 
 struct drm_gem_object *poulsback_prime_import(struct drm_device *dev, struct dma_buf *buf)
 {
 	struct drm_gem_object *obj = buf->priv;
-	if (!bo_dmabuf(dev, buf))
+	if (!own_dmabuf(dev, buf))
 		return ERR_PTR(POULSBACK_REFUSE(-EOPNOTSUPP));
 	drm_gem_object_get(obj);
 	return obj;
@@ -343,13 +526,99 @@ static int bo_fill(struct poulsback_bo *bo, struct drm_file *file, u64 *gpu_va, 
 	return m ? 0 : POULSBACK_ERRSITE(-ENOENT);
 }
 
+/* BO_CREATE with POULSBACK_BO_VIEW_2D (docs/internals/kernel/memory.md, 2D views): the 2D core
+ * addresses only the 2D class (TWOD_REQ_BASE plus 256 MiB), so a write-combined GENERAL BO (a
+ * decoded video surface) gets a second object of the 2D class over the same pages, as the vendor's
+ * services map an existing allocation into another heap of the same context. One view per parent
+ * bounds the page tables views can cost. */
+static int bo_create_view(struct drm_device *dev, struct poulsback_bo_create *args,
+			  struct drm_file *file)
+{
+	struct poulsback_vm *vm = poulsback_file_vm(file);
+	struct poulsback_bo *parent, *bo;
+	u64 size, alignment;
+	u32 handle;
+	int ret, idx;
+	if ((args->flags & ~(POULSBACK_BO_VIEW_2D | POULSBACK_BO_NO_WAIT)) ||
+	    args->bo_class != POULSBACK_BO_CLASS_2D || args->handle || args->gpu_va ||
+	    args->mmap_offset ||
+	    !poulsback_reserved_clear(&args->reserved[1], ARRAY_SIZE(args->reserved) - 1))
+		return POULSBACK_REFUSE(-EINVAL);
+	if (poulsback_vm_check_bo(args->bo_class, args->size, &size, &alignment) != POULSBACK_VM_OK)
+		return POULSBACK_REFUSE(-EINVAL);
+	parent = bo_lookup(file, args->parent);
+	if (!parent)
+		return POULSBACK_REFUSE(-ENOENT);
+	if (parent->parent || parent->vm_class != POULSBACK_VM_GENERAL ||
+	    !(parent->flags & POULSBACK_BO_CPU_WC) || !parent->pages ||
+	    args->size != parent->base.size) {
+		ret = POULSBACK_REFUSE(-EINVAL);
+		goto put_parent;
+	}
+	if (!drm_dev_enter(dev, &idx)) {
+		ret = POULSBACK_ERRSITE(-ENODEV);
+		goto put_parent;
+	}
+	if (vm && poulsback_vm_held(vm)) {
+		ret = POULSBACK_ERRSITE(-EIO);
+		goto exit;
+	}
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (!bo) {
+		ret = -ENOMEM;
+		goto exit;
+	}
+	if (!try_module_get(THIS_MODULE)) {
+		kfree(bo);
+		ret = POULSBACK_ERRSITE(-ENODEV);
+		goto exit;
+	}
+	mutex_lock(&parent->lock);
+	ret = parent->view ? POULSBACK_REFUSE(-EBUSY) : 0;
+	if (!ret)
+		parent->view = bo;
+	mutex_unlock(&parent->lock);
+	if (ret) {
+		kfree(bo);
+		module_put(THIS_MODULE);
+		goto exit;
+	}
+	bo->base.funcs = &bo_funcs;
+	bo->parent = parent; /* the lookup's reference, dropped by bo_free_view */
+	bo->pages = parent->pages;
+	bo->count = parent->count;
+	bo->flags = POULSBACK_BO_CPU_WC | POULSBACK_BO_VIEW_2D;
+	bo->vm_class = POULSBACK_VM_2D;
+	bo->alignment = alignment;
+	bo_init_listed(bo, &bo_view_list);
+	drm_gem_private_object_init(dev, &bo->base, parent->base.size);
+	bo->base.resv = parent->base.resv;
+	ret = drm_gem_handle_create(file, &bo->base, &handle);
+	if (!ret)
+		ret = bo_fill(bo, file, &args->gpu_va, &args->mmap_offset);
+	if (!ret) {
+		args->handle = handle;
+		args->mmap_offset = 0;
+	}
+	/* On failure this was the last reference: bo_free_view undoes it all. */
+	drm_gem_object_put(&bo->base);
+	drm_dev_exit(idx);
+	return ret;
+exit:
+	drm_dev_exit(idx);
+put_parent:
+	drm_gem_object_put(&parent->base);
+	return ret;
+}
+
 int poulsback_bo_create_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
 {
 	struct poulsback_bo_create *args = data;
 	struct poulsback_vm *vm = poulsback_file_vm(file);
 	struct poulsback_bo *bo;
 	u64 size, alignment;
-	u32 i, handle;
+	bool display;
+	u32 handle;
 	int ret, idx;
 	BUILD_BUG_ON(POULSBACK_BO_CLASS_GENERAL != POULSBACK_VM_GENERAL ||
 		     POULSBACK_BO_CLASS_PDS != POULSBACK_VM_PDS ||
@@ -357,13 +626,14 @@ int poulsback_bo_create_ioctl(struct drm_device *dev, void *data, struct drm_fil
 		     POULSBACK_BO_CLASS_DEPTH != POULSBACK_VM_DEPTH ||
 		     POULSBACK_BO_CLASS_2D != POULSBACK_VM_2D ||
 		     POULSBACK_BO_CLASS_PARAMETER != POULSBACK_VM_PARAMETER);
+	if (args->abi == POULSBACK_BO_ABI && (args->flags & POULSBACK_BO_VIEW_2D))
+		return bo_create_view(dev, args, file);
 	if (args->abi != POULSBACK_BO_ABI ||
-	    (args->flags & ~(POULSBACK_BO_CPU_WC | POULSBACK_BO_SCANOUT)) || args->handle ||
-	    args->gpu_va || args->mmap_offset)
+	    (args->flags & ~(POULSBACK_BO_CPU_WC | POULSBACK_BO_SCANOUT | POULSBACK_BO_NO_WAIT)) ||
+	    args->handle || args->gpu_va || args->mmap_offset)
 		return POULSBACK_REFUSE(-EINVAL);
-	for (i = 0; i < ARRAY_SIZE(args->reserved); i++)
-		if (args->reserved[i])
-			return POULSBACK_REFUSE(-EINVAL);
+	if (!poulsback_reserved_clear(args->reserved, ARRAY_SIZE(args->reserved)))
+		return POULSBACK_REFUSE(-EINVAL);
 	switch (poulsback_vm_check_bo(args->bo_class, args->size, &size, &alignment)) {
 	case POULSBACK_VM_OK:
 		break;
@@ -372,59 +642,72 @@ int poulsback_bo_create_ioctl(struct drm_device *dev, void *data, struct drm_fil
 	default:
 		return POULSBACK_REFUSE(-EINVAL);
 	}
-	/* A scanout BO is WC for its life: the display reads it uncached and no
-	 * WB alias ever exists, so no cache flush is needed before a show. */
+	/* The display does not snoop: a BO that is WC for its life needs no cache flush before a
+	 * show. */
 	if ((args->flags & POULSBACK_BO_SCANOUT) &&
 	    (!(args->flags & POULSBACK_BO_CPU_WC) ||
 	     !poulsback_vm_scanout_ok(args->bo_class, size)))
 		return POULSBACK_REFUSE(-EINVAL);
 	if (!drm_dev_enter(dev, &idx))
 		return POULSBACK_ERRSITE(-ENODEV);
-	/* After the loss a file whose address space the GPU may still walk
-	 * creates no BO (docs/kernel/execution.md, "The loss"); a file opened
-	 * later does, in a space no BIF slot names (a restarted X's front). */
+	/* After a loss a file whose address space the GPU may still walk creates no BO; a file
+	 * opened later does (docs/internals/kernel/execution.md, "The loss"). */
 	if (vm && poulsback_vm_held(vm)) {
 		ret = POULSBACK_ERRSITE(-EIO);
 		goto exit;
 	}
-	mutex_lock(&bo_account_lock);
-	if (size > BO_TOTAL_BYTES - bo_total_bytes) {
-		mutex_unlock(&bo_account_lock);
-		ret = POULSBACK_ERRSITE(-ENOSPC);
-		goto exit;
+	display = false;
+	if (args->flags & POULSBACK_BO_SCANOUT) {
+		/* Lease files do not own the device's display reserve. */
+		mutex_lock(&dev->master_mutex);
+		display = file->is_master && file->master == dev->master;
+		mutex_unlock(&dev->master_mutex);
 	}
-	bo_total_bytes += size;
-	mutex_unlock(&bo_account_lock);
+	ret = bo_charge(size, args->bo_class, !(args->flags & POULSBACK_BO_NO_WAIT), display);
+	if (ret)
+		goto exit;
 	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
 	if (!bo) {
-		mutex_lock(&bo_account_lock);
-		bo_total_bytes -= size;
-		mutex_unlock(&bo_account_lock);
+		bo_uncharge(size, args->bo_class, display);
 		ret = -ENOMEM;
+		goto exit;
+	}
+	/* Taken before the pages: a kept mapping or a failed WB restore can keep the backing past
+	 * every file, job and export. */
+	if (!try_module_get(THIS_MODULE)) {
+		bo_uncharge(size, args->bo_class, display);
+		kfree(bo);
+		ret = POULSBACK_ERRSITE(-ENODEV);
 		goto exit;
 	}
 	bo->base.funcs = &bo_funcs;
 	bo->count = size >> PAGE_SHIFT;
-	bo->flags = args->flags;
+	bo->flags = args->flags & ~POULSBACK_BO_NO_WAIT;
 	bo->vm_class = args->bo_class;
+	bo->display_budget = display;
 	bo->alignment = alignment;
-	mutex_init(&bo->lock);
-	INIT_LIST_HEAD(&bo->mappings);
-	/* On failure the object is still initialised; bo_free releases it. */
-	ret = drm_gem_object_init(dev, &bo->base, size);
-	if (ret)
-		goto put;
-	mapping_set_gfp_mask(bo->base.filp->f_mapping, GFP_USER | __GFP_DMA32);
-	bo->pages = drm_gem_get_pages(&bo->base);
-	if (IS_ERR(bo->pages)) {
-		ret = PTR_ERR(bo->pages);
-		bo->pages = NULL;
-		goto put;
-	}
-	if ((bo->flags & POULSBACK_BO_CPU_WC) && set_pages_array_wc(bo->pages, bo->count)) {
-		ret = POULSBACK_ERRSITE(-ENOMEM);
-		bo->flags &= ~POULSBACK_BO_CPU_WC;
-		goto put;
+	bo_init_listed(bo, &bo_list);
+	/* From here on bo_free undoes a failure. */
+	drm_gem_private_object_init(dev, &bo->base, size);
+	if (bo->flags & POULSBACK_BO_CPU_WC) {
+		ret = poulsback_wcpool_alloc(
+			(bo->flags & POULSBACK_BO_SCANOUT) ? POULSBACK_COLOUR_DISPLAY
+							   : POULSBACK_COLOUR_GPU,
+			bo->count, GFP_USER | __GFP_DMA32 | __GFP_ACCOUNT, &bo->pages);
+		/* A failed WB restore holds the pages, so the BO keeps its charge. */
+		if (ret == -EIO) {
+			bo->pages_held = true;
+			ret = -ENOMEM;
+		}
+		if (ret)
+			goto put;
+	} else {
+		bo->pages = poulsback_colour_alloc_pages(POULSBACK_COLOUR_GPU, bo->count,
+							 GFP_USER | __GFP_DMA32 | __GFP_ACCOUNT);
+		if (!bo->pages) {
+			ret = -ENOMEM;
+			goto put;
+		}
 	}
 	ret = drm_gem_create_mmap_offset(&bo->base);
 	if (ret)
@@ -432,11 +715,17 @@ int poulsback_bo_create_ioctl(struct drm_device *dev, void *data, struct drm_fil
 	ret = drm_gem_handle_create(file, &bo->base, &handle);
 	if (ret)
 		goto put;
+	/* Fails only after a racing close of the published handle, whose number
+	 * may already name another object: nothing is left to delete. */
 	ret = bo_fill(bo, file, &args->gpu_va, &args->mmap_offset);
-	if (!ret)
+	if (!ret) {
 		args->handle = handle;
-	else
-		drm_gem_handle_delete(file, handle);
+		if (sgx535_debug_on(SGX535_DEBUG_MMU))
+			pr_debug(
+				"poulsback: %s obj=%px file=%px handle=%u size=%llu class=%u flags=%x\n",
+				__func__, &bo->base, file, handle,
+				(unsigned long long)bo->base.size, bo->vm_class, bo->flags);
+	}
 put:
 	drm_gem_object_put(&bo->base);
 exit:
@@ -444,17 +733,48 @@ exit:
 	return ret;
 }
 
+bool poulsback_bo_cpu_wb(struct drm_gem_object *obj)
+{
+	struct poulsback_bo *bo = to_bo(obj);
+	return bo && bo->pages && !(bo->flags & POULSBACK_BO_CPU_WC);
+}
+
+void poulsback_bo_write_u32(struct drm_gem_object *obj, u64 offset, u32 value)
+{
+	struct poulsback_bo *bo = to_bo(obj);
+	u32 *page = kmap_local_page(bo->pages[offset >> PAGE_SHIFT]);
+	page[(offset & ~PAGE_MASK) / 4] = value;
+	kunmap_local(page);
+}
+
+int poulsback_bo_read(struct drm_gem_object *obj, u64 offset, void *dst, size_t len)
+{
+	struct poulsback_bo *bo = to_bo(obj);
+	unsigned char *out = dst;
+	if (!bo || !bo->pages || offset > obj->size || len > obj->size - offset)
+		return POULSBACK_REFUSE(-EINVAL);
+	while (len) {
+		size_t page_off = (size_t)(offset & ~PAGE_MASK);
+		size_t chunk = min_t(size_t, len, PAGE_SIZE - page_off);
+		const unsigned char *src = kmap_local_page(bo->pages[offset >> PAGE_SHIFT]);
+		memcpy(out, src + page_off, chunk);
+		kunmap_local(src);
+		out += chunk;
+		offset += chunk;
+		len -= chunk;
+	}
+	return 0;
+}
+
 int poulsback_bo_resolve(struct drm_file *file, u32 handle, struct drm_gem_object **out, u64 *va,
 			 u64 *size)
 {
-	struct drm_gem_object *obj = drm_gem_object_lookup(file, handle);
-	struct poulsback_bo *bo = to_bo(obj);
+	struct poulsback_bo *bo = bo_lookup(file, handle);
+	struct drm_gem_object *obj;
 	struct bo_mapping *m;
-	if (!bo) {
-		if (obj)
-			drm_gem_object_put(obj);
+	if (!bo)
 		return POULSBACK_REFUSE(-ENOENT);
-	}
+	obj = &bo->base;
 	mutex_lock(&bo->lock);
 	m = bo_mapping(bo, poulsback_file_vm(file));
 	if (m) {
@@ -466,6 +786,7 @@ int poulsback_bo_resolve(struct drm_file *file, u32 handle, struct drm_gem_objec
 		drm_gem_object_put(obj);
 		return POULSBACK_REFUSE(-ENOENT);
 	}
+	atomic_inc(&bo->jobs);
 	*size = obj->size;
 	*out = obj;
 	return 0;
@@ -475,13 +796,21 @@ void poulsback_bo_release(struct drm_gem_object *obj, struct poulsback_vm *vm)
 {
 	struct poulsback_bo *bo = to_bo(obj);
 	struct bo_mapping *m;
+	atomic_dec(&bo->jobs);
 	mutex_lock(&bo->lock);
 	m = bo_mapping(bo, vm);
-	/* No job of this file holds it any more, so the GPU is done with the VA. */
 	if (!WARN_ON(!m) && poulsback_bo_use_release(&m->use))
-		bo_unmap(bo, m, true);
+		bo_unmap(bo, m);
 	mutex_unlock(&bo->lock);
 	drm_gem_object_put(obj);
+}
+
+void poulsback_bo_retain(struct drm_gem_object *obj)
+{
+	struct poulsback_bo *bo = to_bo(obj);
+	/* The reference stays, but no charge may wait for it. */
+	WRITE_ONCE(bo->retained, true);
+	atomic_dec(&bo->jobs);
 }
 
 int poulsback_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
@@ -489,14 +818,12 @@ int poulsback_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file 
 	struct poulsback_bo_info *args = data;
 	struct drm_gem_object *obj;
 	struct poulsback_bo *bo;
-	u32 i;
 	int ret;
 	if (args->abi != POULSBACK_BO_ABI || args->flags || args->bo_class || args->size ||
 	    args->gpu_va || args->mmap_offset)
 		return POULSBACK_REFUSE(-EINVAL);
-	for (i = 0; i < ARRAY_SIZE(args->reserved); i++)
-		if (args->reserved[i])
-			return POULSBACK_REFUSE(-EINVAL);
+	if (!poulsback_reserved_clear(args->reserved, ARRAY_SIZE(args->reserved)))
+		return POULSBACK_REFUSE(-EINVAL);
 	obj = drm_gem_object_lookup(file, args->handle);
 	bo = to_bo(obj);
 	if (!bo) {
@@ -508,6 +835,8 @@ int poulsback_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file 
 		args->size = obj->size;
 		args->flags = bo->flags;
 		args->bo_class = bo->vm_class;
+		args->features = POULSBACK_BO_FEATURE_DISPLAY_WAIT |
+				 POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW;
 	}
 put:
 	if (obj)
@@ -517,3 +846,210 @@ put:
 
 /* dma_buf_get/put in the PRIME hooks. */
 MODULE_IMPORT_NS(DMA_BUF);
+
+void poulsback_bo_file_usage(struct drm_file *file, u64 *bytes, u32 *objects, u32 *pinned_pages)
+{
+	struct drm_gem_object *obj;
+	int handle;
+	*bytes = 0;
+	*objects = 0;
+	*pinned_pages = 0;
+	spin_lock(&file->table_lock);
+	idr_for_each_entry(&file->object_idr, obj, handle)
+	{
+		/* A view's pages are its parent's. */
+		if (IS_ERR_OR_NULL(obj) || obj->funcs != &bo_funcs || to_bo(obj)->parent)
+			continue;
+		*bytes += obj->size;
+		++*objects;
+		if (READ_ONCE(to_bo(obj)->display_pins))
+			*pinned_pages += to_bo(obj)->count;
+	}
+	spin_unlock(&file->table_lock);
+}
+
+/* Divides pages, not bytes: a 32-bit division on i686. */
+static u64 bo_budget(void)
+{
+	const u64 third = (u64)(totalram_pages() / 3) << PAGE_SHIFT;
+	return third < BO_TOTAL_BYTES ? third : BO_TOTAL_BYTES;
+}
+
+/* Under bo_account_lock; 0 when a memory hot-remove shrank the budget below the charges. */
+static u64 bo_room_locked(u64 budget)
+{
+	return budget > bo_total_bytes ? budget - bo_total_bytes : 0;
+}
+
+/* The room after USED bytes, DISPLAY_USED of them from the display reserve; a charge that is not
+ * for the display leaves the rest of the reserve free. */
+static u64 bo_admission_room(u64 budget, u64 used, u64 display_used, bool display)
+{
+	u64 room = budget > used ? budget - used : 0;
+	u64 reserved = min_t(u64, BO_DISPLAY_BYTES, budget);
+
+	if (POULSBACK_SELFCHECK)
+		WARN_ON_ONCE(display_used > used);
+	reserved = display || display_used >= reserved ? 0 : reserved - display_used;
+	return room > reserved ? room - reserved : 0;
+}
+
+/* *SEEN is the uncharge count the answer is for, so that a later release wakes the wait. */
+static bool bo_try_charge(u64 bytes, u32 account, bool display, u32 *seen)
+{
+	bool fits;
+	mutex_lock(&bo_account_lock);
+	*seen = bo_uncharges;
+	fits = bytes <= bo_admission_room(bo_budget(), bo_total_bytes, bo_display_bytes, display);
+	if (fits) {
+		bo_total_bytes += bytes;
+		if (display)
+			bo_display_bytes += bytes;
+		bo_peak_bytes = max(bo_peak_bytes, bo_total_bytes);
+		bo_account_bytes[account] += bytes;
+		bo_account_charges[account]++;
+	}
+	mutex_unlock(&bo_account_lock);
+	return fits;
+}
+
+/* Under bo_account_lock. A handle, export, CPU map, display pin or kept mapping has its own
+ * reference. */
+static bool bo_held_by_jobs(const struct poulsback_bo *bo)
+{
+	u32 jobs = (u32)atomic_read(&bo->jobs);
+	return jobs && kref_read(&bo->base.refcount) == jobs;
+}
+
+static void bo_add_owned(const struct poulsback_bo *bo, u64 *owned, u64 *display_owned)
+{
+	*owned += bo->base.size;
+	if (bo->display_budget)
+		*display_owned += bo->base.size;
+}
+
+/* Whether the charge would fit once the unreleased jobs let go of what they alone hold. */
+static bool bo_reclaim_may_fit(u64 bytes, bool display)
+{
+	struct poulsback_bo *bo;
+	u64 owned, display_owned = 0;
+	bool may;
+	mutex_lock(&bo_account_lock);
+	owned = bo_scene_job_bytes;
+	list_for_each_entry(bo, &bo_list, link) if (bo_held_by_jobs(bo))
+		bo_add_owned(bo, &owned, &display_owned);
+	/* A parent whose one other reference is a view that only jobs hold. */
+	list_for_each_entry(bo, &bo_view_list, link)
+	{
+		const struct poulsback_bo *parent = bo->parent;
+		if (bo_held_by_jobs(bo) &&
+		    kref_read(&parent->base.refcount) == (u32)atomic_read(&parent->jobs) + 1)
+			bo_add_owned(parent, &owned, &display_owned);
+	}
+	may = bytes <= bo_admission_room(bo_budget(), bo_total_bytes - owned,
+					 bo_display_bytes - display_owned, display);
+	mutex_unlock(&bo_account_lock);
+	return may;
+}
+
+u64 poulsback_bo_held_bytes(void)
+{
+	struct poulsback_bo *bo;
+	u64 bytes = 0;
+	if (!poulsback_vm_frozen())
+		return 0;
+	mutex_lock(&bo_account_lock);
+	list_for_each_entry(bo, &bo_list, link) if (atomic_read(&bo->jobs) || READ_ONCE(bo->kept) ||
+						    READ_ONCE(bo->retained)) bytes += bo->base.size;
+	/* A parent the HOLD keeps through its view, once. */
+	list_for_each_entry(bo, &bo_view_list, link)
+	{
+		const struct poulsback_bo *parent = bo->parent;
+		if ((atomic_read(&bo->jobs) || READ_ONCE(bo->kept) || READ_ONCE(bo->retained)) &&
+		    !atomic_read(&parent->jobs) && !READ_ONCE(parent->kept) &&
+		    !READ_ONCE(parent->retained))
+			bytes += parent->base.size;
+	}
+	mutex_unlock(&bo_account_lock);
+	return bytes;
+}
+
+/* Over the budget, waits for backing that unreleased jobs alone hold, then fails with -ENOSPC
+ * (docs/internals/kernel/memory.md, "Buffer objects"). After the loss held jobs are never released,
+ * so nothing waits. */
+static int bo_charge(u64 bytes, u32 account, bool wait, bool display)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(BO_RECLAIM_MS);
+	u32 seen;
+	bool fits = bo_try_charge(bytes, account, display, &seen), waited = false;
+	long left;
+	while (!fits && wait && !poulsback_vm_frozen() && bo_reclaim_may_fit(bytes, display)) {
+		waited = true;
+		left = (long)(end - jiffies);
+		if (left <= 0 || wait_event_killable_timeout(bo_released,
+							     data_race(bo_uncharges) != seen ||
+								     poulsback_vm_frozen(),
+							     left) <= 0)
+			break;
+		fits = bo_try_charge(bytes, account, display, &seen);
+	}
+	mutex_lock(&bo_account_lock);
+	bo_reclaim_waits += waited;
+	bo_reclaim_fits += waited && fits;
+	bo_refusals += !fits;
+	mutex_unlock(&bo_account_lock);
+	/* A refusal its caller asked for (NO_WAIT) is not an error site. */
+	return fits ? 0 : wait ? POULSBACK_ERRSITE(-ENOSPC) : POULSBACK_REFUSE(-ENOSPC);
+}
+
+static void bo_uncharge_locked(u64 bytes, u32 account, bool display)
+{
+	bo_total_bytes -= bytes;
+	if (display)
+		bo_display_bytes -= bytes;
+	bo_account_bytes[account] -= bytes;
+	bo_account_charges[account]--;
+	bo_uncharges++;
+	wake_up_all(&bo_released);
+}
+
+void poulsback_bo_freeze(void)
+{
+	poulsback_vm_freeze();
+	wake_up_all(&bo_released);
+}
+
+static void bo_uncharge(u64 bytes, u32 account, bool display)
+{
+	mutex_lock(&bo_account_lock);
+	bo_uncharge_locked(bytes, account, display);
+	mutex_unlock(&bo_account_lock);
+}
+
+void poulsback_bo_metrics(struct seq_file *m)
+{
+	static const char *const names[BO_ACCOUNT_SCENE + 1] = {
+		[POULSBACK_VM_GENERAL] = "general", [POULSBACK_VM_PDS] = "pds",
+		[POULSBACK_VM_CODE] = "code",	    [POULSBACK_VM_DEPTH] = "depth",
+		[POULSBACK_VM_2D] = "2d",	    [POULSBACK_VM_PARAMETER] = "parameter",
+		[BO_ACCOUNT_SCENE] = "scene",
+	};
+	const u64 budget = bo_budget();
+	u32 i;
+	mutex_lock(&bo_account_lock);
+	seq_printf(m,
+		   "bo.budget_bytes %llu\nbo.used_bytes %llu\nbo.peak_bytes %llu\n"
+		   "bo.remaining_bytes %llu\n",
+		   budget, bo_total_bytes, bo_peak_bytes, bo_room_locked(budget));
+	seq_printf(m,
+		   "bo.display_reserve_bytes %llu\nbo.display_used_bytes %llu\n"
+		   "bo.ordinary_remaining_bytes %llu\n",
+		   min_t(u64, BO_DISPLAY_BYTES, budget), bo_display_bytes,
+		   bo_admission_room(budget, bo_total_bytes, bo_display_bytes, false));
+	seq_printf(m, "bo.reclaim_waits %u\nbo.reclaim_fits %u\nbo.refusals %u\n", bo_reclaim_waits,
+		   bo_reclaim_fits, bo_refusals);
+	for (i = 0; i <= BO_ACCOUNT_SCENE; i++)
+		seq_printf(m, "bo.%s.bytes %llu\nbo.%s.objects %u\n", names[i], bo_account_bytes[i],
+			   names[i], bo_account_charges[i]);
+	mutex_unlock(&bo_account_lock);
+}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
-// Interface contract: docs/native-2d.md
+// Interface contract: docs/hardware/2d.md
 
 #include "sgx535_2d_encoder.h"
 
@@ -11,23 +11,19 @@
 #define SRC_SURF 0x90000000u
 #define SRC_OFF 0x30000000u
 #define BLIT 0x80000000u
-/* A copy's colour word. */
 #define COPY_COLOUR 0xffffffffu
-/* Positions and sizes are 12-bit fields. */
-#define MAX_EXTENT 4095u
 /* The project's allocation policy, not a hardware minimum. */
 #define OFFSET_ALIGN 8u
-#define STRIDE_ALIGN 128u
 /* Ternary ROP operand: pattern (bit 2 of the code index) or source (bit 1). */
 #define PATTERN 2u
 #define SOURCE 1u
 
-/* A clipped command: starts and the common size, all inside 12 bits. */
+/* After clipping: every value fits in 12 bits. */
 struct geometry {
     uint32_t dst_x, dst_y, src_x, src_y, width, height;
 };
 
-/* Parameter range [lo, hi) of one axis of the rectangle. */
+/* Half-open, relative to the rectangle's origin. */
 struct axis {
     int64_t lo, hi;
 };
@@ -60,12 +56,14 @@ static enum sgx535_2d_raster_status check_surface(const struct sgx535_2d_raster_
         return SGX535_2D_RASTER_UNPROVEN_ALIAS;
     if (!format_code(s->format))
         return SGX535_2D_RASTER_UNSUPPORTED;
-    if (s->width - 1u >= MAX_EXTENT || s->height - 1u >= MAX_EXTENT ||
+    if (s->width - 1u >= SGX535_2D_RASTER_MAX_EXTENT ||
+        s->height - 1u >= SGX535_2D_RASTER_MAX_EXTENT ||
         s->stride_bytes - 1u >= SGX535_2D_RASTER_MAX_STRIDE ||
         s->offset_bytes >= SGX535_2D_RASTER_ADDRESS_BYTES || !s->allocation_bytes ||
         s->allocation_bytes > SGX535_2D_RASTER_ADDRESS_BYTES - s->offset_bytes)
         return SGX535_2D_RASTER_OUT_OF_RANGE;
-    if ((s->offset_bytes & (OFFSET_ALIGN - 1u)) || (s->stride_bytes & (STRIDE_ALIGN - 1u)))
+    if ((s->offset_bytes & (OFFSET_ALIGN - 1u)) ||
+        (s->stride_bytes & (SGX535_2D_RASTER_STRIDE_ALIGN - 1u)))
         return SGX535_2D_RASTER_BAD_ALIGNMENT;
     row = s->width * bytes_per_pixel(s->format);
     if (row > s->stride_bytes || (s->height - 1u) * s->stride_bytes + row > s->allocation_bytes)
@@ -94,9 +92,8 @@ static void keep_inside(struct axis *a, int64_t origin, int64_t first, int64_t e
         a->hi = end - origin;
 }
 
-/* Clip dst_rect to the destination, src_rect (when src is given) to the
- * source and both to the destination-space clip, keeping their displacement.
- * Returns 0 when nothing is left. */
+/* Clips src_rect, when src is given, and dst_rect together, which keeps their displacement. Returns
+ * 0 when nothing is left. */
 static int clip_geometry(const struct sgx535_2d_raster_surface *src,
                          const struct sgx535_2d_raster_rect *src_rect,
                          const struct sgx535_2d_raster_surface *dst,
@@ -126,7 +123,6 @@ static int clip_geometry(const struct sgx535_2d_raster_surface *src,
     return 1;
 }
 
-/* Position (x, y) or size (width, height) word. */
 static uint32_t pair(uint32_t a, uint32_t b)
 {
     return (a << 12) | b;
@@ -244,8 +240,8 @@ enum sgx535_2d_raster_status sgx535_2d_raster_copy(const struct sgx535_2d_raster
     }
     if (capacity < SGX535_2D_RASTER_COPY_WORDS)
         return SGX535_2D_RASTER_NO_SPACE;
-    /* Inside one view, run against the displacement from the far corner:
-     * COPYORDER 1 reverses x and y, 2 only x, 3 only y. */
+    /* Inside one view, run against the displacement from the far corner. Copy order 1 reverses x
+     * and y, 2 only x, 3 only y. */
     if (src->storage_id == dst->storage_id) {
         int reverse_x = g.src_x < g.dst_x, reverse_y = g.src_y < g.dst_y;
 
@@ -273,4 +269,16 @@ enum sgx535_2d_raster_status sgx535_2d_raster_copy(const struct sgx535_2d_raster
     out[10] = FLUSH;
     *written = SGX535_2D_RASTER_COPY_WORDS;
     return SGX535_2D_RASTER_OK;
+}
+
+uint64_t sgx535_2d_raster_pixels(const struct sgx535_2d_raster_surface *src,
+                                 const struct sgx535_2d_raster_rect *src_rect,
+                                 const struct sgx535_2d_raster_surface *dst,
+                                 const struct sgx535_2d_raster_rect *dst_rect,
+                                 const struct sgx535_2d_raster_rect *clip)
+{
+    struct geometry g;
+
+    return clip_geometry(src, src_rect, dst, dst_rect, clip, &g) ? (uint64_t)g.width * g.height
+                                                                 : 0u;
 }

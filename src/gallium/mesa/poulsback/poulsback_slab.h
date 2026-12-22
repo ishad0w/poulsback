@@ -1,24 +1,13 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* Buffer storage (docs/graphics.md#buffer-storage): PIPE_BUFFER resources
- * suballocated from slab BOs, so a frame lists slabs, not buffers.
+/* Suballocated buffer storage (docs/internals/mesa/resources.md#buffer-storage).
  *
- * - Placement: a buffer of at most POULSBACK_SLAB_BYTES goes first fit, at a
- *   multiple of POULSBACK_SLAB_ALIGN, into a slab that already holds entries,
- *   else into an empty slab, else into a new one. A larger buffer gets its own
- *   BO (pages).
- * - An entry's bytes are zero when it is allocated.
- * - Freed space returns to its slab. At most POULSBACK_SLAB_KEEP empty slabs
- *   stay for reuse; another emptied slab and a large buffer's BO are freed.
- * - Busy storage: the owner numbers its jobs from 1 upwards. A job N reads an
- *   entry once the owner calls poulsback_slab_use(N) (the open frame's N is
- *   the one its submit will get), and the entry is busy until the owner
- *   reports every job up to N complete. Storage freed or renamed while busy
- *   keeps its space and bytes until then.
+ * The owner numbers its jobs from 1 upwards. An entry is busy while a job that uses it
+ * (poulsback_slab_use) has not been reported complete, or while an open frame pins it. Storage
+ * freed or renamed while busy keeps its space and bytes until then.
  *
- * BOs come from the owner's ops; the allocator issues no ioctl. It is not
- * thread-safe: the owner serialises every call. */
+ * Not thread-safe: the owner serialises every call. */
 #ifndef POULSBACK_SLAB_H
 #define POULSBACK_SLAB_H
 #include <stdbool.h>
@@ -26,9 +15,8 @@
 
 #define POULSBACK_SLAB_BYTES (1u << 20)
 #define POULSBACK_SLAB_ALIGN 256u
-#define POULSBACK_SLAB_KEEP 2u
+#define POULSBACK_SLAB_KEEP 6u
 
-/* A CPU-mapped BO at a fixed GPU address. */
 struct poulsback_slab_bo {
     uint32_t handle;
     uint64_t gpu_va, size;
@@ -36,13 +24,13 @@ struct poulsback_slab_bo {
 };
 struct poulsback_slab_ops {
     void *data;
-    /* A mapped BO of at least BYTES (a multiple of 4096) whose bytes are zero. */
+    /* A mapped, zeroed BO of at least BYTES, a multiple of 4096. */
     int (*alloc)(void *data, uint64_t bytes, struct poulsback_slab_bo *out);
     void (*free)(void *data, struct poulsback_slab_bo *);
 };
 
-/* One buffer's storage: SIZE bytes at OFFSET in BO HANDLE, at GPU_VA and CPU.
- * Read-only for the owner. LAST_USE is the newest job that reads it (0: none). */
+/* One buffer's storage; read-only for the owner. LAST_USE is the newest job that reads it, 0 for
+ * none. */
 struct poulsback_slab_entry {
     uint32_t handle;
     uint64_t gpu_va, offset, size;
@@ -52,25 +40,35 @@ struct poulsback_slab_entry {
 
 struct poulsback_slab;
 int poulsback_slab_create(const struct poulsback_slab_ops *, struct poulsback_slab **);
-/* Frees every BO. -EBUSY, changing nothing, while an entry is allocated or
- * busy storage is kept. */
+/* -EBUSY, freeing nothing, while an entry is allocated or kept. */
 int poulsback_slab_destroy(struct poulsback_slab *);
-/* BYTES is at least 1. A failure changes nothing. */
+/* Zeroed storage; BYTES is at least 1. */
 int poulsback_slab_alloc(struct poulsback_slab *, uint32_t bytes,
                          struct poulsback_slab_entry **out);
-/* The entry's space returns once no job that reads it is outstanding. */
 void poulsback_slab_free(struct poulsback_slab *, struct poulsback_slab_entry *);
-/* Job SEQUENCE reads the entry. */
 void poulsback_slab_use(struct poulsback_slab_entry *, uint64_t sequence);
-/* Every job numbered at most SEQUENCE has completed or will never run; the
- * storage only they kept is freed. An older SEQUENCE changes nothing. */
+/* Pins the entry for the open frame SEQUENCE. TRUE when the pin is new; the owner unpins each TRUE
+ * once. */
+bool poulsback_slab_pin(struct poulsback_slab_entry *, uint64_t sequence);
+void poulsback_slab_unpin(struct poulsback_slab_entry *);
+/* Every job up to SEQUENCE has completed or will never run. SEQUENCE may fall: an open frame does
+ * not count until it becomes a job, which makes the storage it reads busy again. */
 void poulsback_slab_complete(struct poulsback_slab *, uint64_t sequence);
+/* RECLAIM_BYTES is the kept storage that poulsback_slab_complete(COMPLETED) would release; REPORTED
+ * is the last report. ROLLS counts allocations of a whole slab or more, as a stream uploader's next
+ * buffer. The pot and apron fields are the resource domain's. */
+struct poulsback_slab_stats {
+    uint64_t kept_entries, kept_bytes, reclaim_bytes, live_entries, bos, bo_bytes;
+    uint64_t allocs, frees, rolls, upload_bytes, completed, reported;
+    uint64_t pot_hits, pot_rebuilds, apron_hits, apron_rebuilds, apron_bytes;
+};
+void poulsback_slab_note_upload(struct poulsback_slab *, uint64_t bytes);
+void poulsback_slab_read_stats(const struct poulsback_slab *, uint64_t completed,
+                               struct poulsback_slab_stats *);
 bool poulsback_slab_busy(const struct poulsback_slab *, const struct poulsback_slab_entry *);
-/* Before a CPU write of [offset, offset + bytes), which lies in the entry:
- * busy storage is replaced by new storage of the same size holding every byte
- * outside that range (those inside are undefined), and the old storage is
- * freed as by poulsback_slab_free (it stays readable until then). Idle
- * storage is kept. A failure keeps *entry. */
+/* Before a CPU write of [offset, offset + bytes): replaces busy storage by new storage with every
+ * byte outside the range (those inside are undefined) and frees the old as poulsback_slab_free
+ * does. Idle storage stays. A failure keeps *entry. */
 int poulsback_slab_rename(struct poulsback_slab *, struct poulsback_slab_entry **entry,
                           uint64_t offset, uint64_t bytes);
 #endif

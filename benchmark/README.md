@@ -16,17 +16,19 @@ Run these commands from the repository root. On Debian 12, install the build
 and development packages first:
 
 ```sh
-sudo apt install build-essential python3 patch binutils pkg-config meson ninja-build \
+sudo apt install build-essential python3 binutils pkg-config meson ninja-build \
   libx11-dev libxext-dev libxrender-dev libxmu-dev libxmuu-dev libxft-dev libgl-dev \
-  libglu1-mesa-dev freeglut3-dev libegl-dev libgles-dev libpng-dev libjpeg-dev
+  libglu1-mesa-dev freeglut3-dev libegl-dev libgles-dev libpng-dev libjpeg-dev \
+  libwayland-dev libwayland-bin wayland-protocols
 
 python3 -I -B benchmark/tools/build.py build --jobs 2
 ```
 
 All program sources are in this repository. Building requires no source downloads
 and does not run graphics tests. Meson builds the tools from the files in these
-directories. Only the X11 GL and GLES2 variants of glmark2 are included. The metrics patch is
-applied to a generated copy of gears; the two acceptance sources remain unchanged.
+directories. Only the X11 GL and GLES2 variants of glmark2 are included. `3D/metrics/glxgears.c`
+is Mesa demos' glxgears with the metrics hooks added; the two acceptance sources in `3D/gears/`
+remain unchanged.
 
 The output is `build/benchmark/bundle/`, with executables in `bin/2D/`, `bin/3D/` and
 `bin/OpenGL/`. `--output build/benchmark/native-v1` selects another new directory.
@@ -34,8 +36,7 @@ Existing bundles are never overwritten. Build objects stay in
 `build/benchmark/.work/` and are reused on subsequent builds. `--jobs` accepts 1–8.
 
 The build records source and executable hashes, compiler options, ELF dependencies
-and command output. Build on Debian 12 i386 for the Dell; a host x86_64 build has
-its host ABI. Compatibility with Ubuntu 11.04 needs a separate build/runtime check.
+and command output. Build on Debian 12 i386 for an i386 target. An x86_64 build uses the host ABI.
 
 ## Run
 
@@ -70,7 +71,7 @@ elapsed time and actual exit status. GNU coreutils `stdbuf` preserves live outpu
 Interactive programs receive SIGINT after `--seconds` (default 30). Finite
 programs exceeding that interval are recorded as `TIMED_OUT`. A process that
 remains blocked is recorded as `STILL_RUNNING`; stop submissions and retain
-GPU-reachable resources according to the [device-loss policy](../docs/kernel/execution.md#the-loss).
+GPU-reachable resources according to the [device-loss policy](../docs/internals/kernel/execution.md#the-loss).
 The runner performs no reset or retry.
 
 `--seconds` limits how long the runner waits. The catalog's glmark2 performance
@@ -86,12 +87,24 @@ different case configuration, which must be recorded with the result.
 | `2D/x11-fill`, `2D/x11-copy` | Throughput of small/large fills, window copies and overlapping scroll; retain each operation's result. |
 | `3D/lighting`, `clipping`, `culling`, `flat`, `arrays`, `elements` | Visual behavior of the named geometry/state operation, compared with a recorded reference. Lighting exercises fixed-function API behavior; vertex work may run on CPU. |
 | `3D/gears`, `gears-fullscreen`, `heads` | Correct animation, resize/expose/input and multiple GLX connections; record actual directness and presentation separately. |
+| `3D/metrics` | [Gears timing](#gears-timing) based on application swap returns. |
 | `3D/poulscube`, `poulscube-fullscreen` | The neon logo scene described [below](#poulscube): crisp block edges, culling and depth while the pieces fly apart; the FPS lines for throughput. |
-| `3D/poulscube-timed` | The summary of a fixed 24-second run: FPS, the frame time's median, 99th percentile and worst case, and CPU load. |
+| `3D/poulscube-timed` | FPS, median, 99th-percentile and worst frame times, and CPU load for a run with a 24-second target. |
 | `OpenGL/texture`, `texture-update`, `fbo`, `fbo-clear`, `shared-texture` | Sampling, texture updates, render-to-texture, clear and sharing; exercise the relevant interactive controls. |
 | `OpenGL/blend`, `mask`, `scissor`, `stencil` | The corresponding visible state effect; preserve a screenshot or a precise observation. |
 | `OpenGL/glmark2-build`, `glmark2-texture`, `glmark2-gles` | Performance of the selected scene and API, with its renderer and options. |
 | `OpenGL/glmark2-validate` | The printed `Validation: Success`, `Failure` or `Unknown` result at 800×600. |
+
+### Gears timing
+
+`3D/metrics` runs `glxgears-metrics` for ten seconds and requests swap interval
+zero. It counts and timestamps returns from `glXSwapBuffers`. The `METRICS`
+reports give a one-second swap rate and the rate and frame intervals over a
+rolling window of up to 60 seconds. `window_s` gives the actual window length.
+GPU completion and displayed frames require separate evidence.
+
+The workload exercises a subset of each profile. Use the API conformance
+selection separately to qualify the full profile.
 
 ### poulscube
 
@@ -162,9 +175,9 @@ The `cursor_fps` field is zero when the option is absent. This is an animation
 export summary, not a performance measurement. A video consumer supplies the
 playback frame rate independently of the scene timestamps.
 
-`poulscube-timed` is the case for comparing builds. It runs exactly 24 seconds,
-three effect cycles, so the load repeats exactly. Then it exits and prints a
-summary, which fits inside the runner's default 30-second limit:
+`poulscube-timed` requests a 24-second run, covering three effect cycles.
+It checks elapsed time after a frame and swap, so the last frame can take the
+measured duration beyond 24 seconds. The summary reports the actual duration.
 
 ```text
 poulscube: <seconds> s, <frames> frames, <fps> FPS
@@ -193,9 +206,26 @@ interval and effect setting. Options:
 
 Keys: Escape or `q` quits, `e` toggles the effect.
 
+**Native Wayland.** `bin/3D/poulscube-wayland` is the same program built with
+`-DPOULSCUBE_WAYLAND`: a native Wayland client (`wl_compositor` and
+`xdg_shell`, EGL on a `wl_egl_window`, a desktop GL context, no X11 or
+Xwayland), with app_id and title `poulscube`. It prints the same FPS lines and
+summary, and takes the same options with these differences: `-display NAME`
+names the Wayland display (default `$WAYLAND_DISPLAY`); the compositor's
+configure sets the window size (tiles, floating resizes, `-fullscreen`), so
+`-geometry`'s size is only the first request and its position is ignored;
+`-swapinterval` goes through `eglSwapInterval`, and with interval 1 a hidden
+window waits for the compositor's frame callback; `-info` prints the EGL
+version and config instead of the visual; the compositor's close request ends
+the run, and there are no keys. A configure is applied before the next frame,
+whose `glViewport` and frustum then use the new size. Its build generates the
+`xdg-shell` glue with `wayland-scanner` from `wayland-protocols`' stable
+`xdg-shell.xml`.
+
 **Rendering structure.** The program batches geometry and computes its piece
 placement and face colours on the CPU. The selected GL driver determines where
-its vertex shader executes:
+its vertex shader executes.
+
 - **The cube is one draw.** Each frame the CPU places the 26 pieces in eye
   space: the shatter spacing, the turning layer, the cube's own turn and the
   logo pose. It keeps only the faces that face the eye, and drops the pieces'
@@ -257,7 +287,7 @@ From the copied bundle:
 ```sh
 sha256sum -c SHA256SUMS
 DISPLAY=:0 python3 -I -B tools/build.py run 3D/gears \
-  --seconds 120 --results /tmp/poulsback-gears-001
+  --seconds 120 --results ./gears-results
 ```
 
 On Debian 12 i386, check the loader and dependencies without opening a display:
@@ -290,9 +320,9 @@ background load comparable. Preserve failures even when a later run succeeds.
 X11perf measures X operations, which may use CPU, native 2D or a 3D composition
 path; native 2D execution
 needs separate engine evidence. Numerical depth/interpolation and resource
-release use the driver's own fixtures and oracles. Application acceptance stays
-in `tests/acceptance/integration.md` in the driver repository: observation time,
-active rendering time, GPU jobs and displayed frames are separate measurements.
+release use the driver's own fixtures and oracles. In application measurements,
+observation time, active rendering time, GPU jobs and displayed frames are separate
+measurements.
 These selected benchmark cases do not establish full API conformance.
 
 ## Licenses and local checks

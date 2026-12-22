@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+# shellcheck shell=sh
+# X sessions started by Xsession or xinit (which need not read /etc/profile): Poulsback's
+# environment sets (poulsback-env list). Part of the package, not a setting.
+if [ -x /usr/bin/poulsback-env ]; then
+    eval "$(/usr/bin/poulsback-env export)"
+fi

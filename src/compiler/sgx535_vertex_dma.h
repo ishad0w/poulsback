@@ -3,17 +3,9 @@
 
 #ifndef SGX535_VERTEX_DMA_H
 #define SGX535_VERTEX_DMA_H
-#ifdef __KERNEL__
-#include <linux/types.h>
-#ifndef UINT32_C
-#define UINT32_C(x) x##U
-#endif
-#else
 #include <stdint.h>
-#endif
 
-/* Static word projection only. 256 is this constructor's bounded policy,
- * not an architectural limit. No device address, task or cache permission. */
+/* This driver's choice, not a hardware limit. */
 #define SGX535_VERTEX_DMA_MAX_WORDS 256u
 enum sgx535_vertex_dma_status {
     SGX535_VERTEX_DMA_OK,
@@ -31,9 +23,9 @@ struct sgx535_vertex_dma_plan {
     uint32_t transfer_count;
     struct sgx535_vertex_dma_transfer transfers[2];
 };
-/* Source offsets are within the input object. Absolute address/domain,
- * destination interpretation and physical DMA completion are not established.
- * Refusal leaves the complete output unchanged. */
+/* The PDS DMA descriptors that load INPUT_WORDS dwords, in lines of at most 16 by 16, into one or
+ * two transfers. Source offsets are relative to the input object; the caller adds its address. OUT
+ * is unchanged on refusal. */
 enum sgx535_vertex_dma_status sgx535_vertex_dma_build(uint32_t input_words,
                                                       struct sgx535_vertex_dma_plan *out);
 #endif

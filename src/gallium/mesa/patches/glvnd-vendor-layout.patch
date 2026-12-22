@@ -1,0 +1,69 @@
+Description: Name and install the libglvnd vendor: a private libgallium-poulsback in libdir/poulsback, found through RUNPATH, poulsback_gbm.so and the 10_poulsback EGL vendor file.
+Forwarded: not-needed
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -204,6 +204,7 @@
+   link_depends : [link_deps_for_egl],
+   dependencies : [deps_for_egl, dep_dl, dep_libdrm, dep_clock, dep_thread, idep_mesautil],
+   install : true,
++  install_rpath : '$ORIGIN/poulsback',
+   version : egl_lib_version,
+   soversion : egl_lib_soversion,
+   name_prefix : host_machine.system() == 'windows' ? 'lib' : [],  # always use lib, but avoid warnings on !windows
+@@ -214,7 +215,7 @@
+   configure_file(
+     configuration: {'library_path' : 'libEGL_@0@.so.0'.format(glvnd_vendor_name)},
+     input : 'main/50_mesa.json',
+-    output: '50_@0@.json'.format(glvnd_vendor_name),
++    output: '10_@0@.json'.format(glvnd_vendor_name),
+     install : true,
+     install_tag : 'runtime',
+     install_dir : join_paths(get_option('datadir'), 'glvnd', 'egl_vendor.d')
+--- a/src/gallium/targets/dri/meson.build
++++ b/src/gallium/targets/dri/meson.build
+@@ -36,7 +36,7 @@
+ if get_option('unversion-libgallium') or with_platform_android
+   libgallium_name = 'gallium_dri'
+ else
+-  libgallium_name = 'gallium-@0@'.format(meson.project_version())
++  libgallium_name = 'gallium-poulsback-@0@'.format(meson.project_version())
+ endif
+ 
+ libgallium_dri = shared_library(
+@@ -64,6 +64,7 @@
+     driver_asahi, driver_crocus, driver_rocket, driver_ethosu, driver_poulsback
+   ],
+   install : true,
++  install_dir : join_paths(get_option('libdir'), 'poulsback'),
+   name_suffix : libname_suffix,
+ )
+ 
+--- a/src/gbm/backends/dri/meson.build
++++ b/src/gbm/backends/dri/meson.build
+@@ -13,7 +13,7 @@
+ endif
+ 
+ shared_library(
+-  'dri_gbm',
++  'poulsback_gbm',
+   files('gbm_dri.c', 'gbm_driint.h'),
+   include_directories : [inc_gallium, incs_gbm_dri, inc_loader, inc_st_dri, inc_gallium_aux],
+   c_args : [flags_gbm_dri],
+@@ -23,6 +23,7 @@
+   gnu_symbol_visibility : 'hidden',
+   install : true,
+   install_dir: join_paths(get_option('libdir'), 'gbm'),
++  install_rpath : '$ORIGIN/../poulsback',
+   name_prefix : '',
+ )
+ 
+--- a/src/glx/meson.build
++++ b/src/glx/meson.build
+@@ -140,6 +140,7 @@
+   version : gl_lib_version,
+   darwin_versions : '4.0.0',
+   install : true,
++  install_rpath : '$ORIGIN/poulsback',
+ )
+ 
+ if not with_glvnd

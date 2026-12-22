@@ -1,0 +1,103 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+#
+# Interlace MV block pattern codebooks: 4MVBP "<pattern> <codeword>",
+# 2MVBP "<top> <bottom> <codeword>".
+# Codewords restated from SMPTE ST 421:2013 (VC-1). tools/vc1-vlc-gen.py
+# documents the table lines, checks this file and converts it.
+
+table mvbp4_0 index 116 11.1.1 16 1
+0 01110
+1 111010
+2 111011
+3 11001
+4 01100
+5 11010
+6 01111
+7 1111
+8 01101
+9 11000
+10 11011
+11 000
+12 11100
+13 001
+14 010
+15 10
+
+table mvbp4_1 index 117 11.1.1 16 1
+0 1000
+1 10010
+2 10011
+3 0100
+4 10100
+5 0101
+6 11110
+7 1011
+8 10101
+9 11111
+10 0110
+11 1100
+12 0111
+13 1101
+14 1110
+15 00
+
+table mvbp4_2 index 118 11.1.1 16 1
+0 1111
+1 0110
+2 0111
+3 0010
+4 1000
+5 0011
+6 11100
+7 1001
+8 1010
+9 11101
+10 0100
+11 1011
+12 0101
+13 1100
+14 1101
+15 000
+
+table mvbp4_3 index 119 11.1.1 16 1
+0 00
+1 1011
+2 1100
+3 0100
+4 1101
+5 0101
+6 11110
+7 10000
+8 1110
+9 11111
+10 0110
+11 10001
+12 0111
+13 10010
+14 10011
+15 1010
+
+table mvbp2_0 mvbp2 120 11.1.2 4 1
+0 0 10
+0 1 01
+1 0 00
+1 1 11
+
+table mvbp2_1 mvbp2 121 11.1.2 4 1
+0 0 1
+0 1 00
+1 0 010
+1 1 011
+
+table mvbp2_2 mvbp2 122 11.1.2 4 1
+0 0 010
+0 1 00
+1 0 011
+1 1 1
+
+table mvbp2_3 mvbp2 123 11.1.2 4 1
+0 0 1
+0 1 011
+1 0 010
+1 1 00

@@ -1,0 +1,221 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+
+/* The open frame's room for a new texture (poulsback_context_textures.c, included for it): its
+ * 96 holds, and the bytes of textures the application deleted while the frame samples them,
+ * which stay charged against the kernel's BO budget until the frame's job completes. Past
+ * 32 MiB of them (not 95 small ones) a new texture ends a frame that has draws; a texture the
+ * frame already holds,
+ * a frame without draws and a mipmap pass are never ended for it; a capture is adopted on its
+ * slots alone. Each miss is counted by its cause, and an operation of every advertised unit with
+ * a target load in each attempt fits its capture and an ended frame. The frame's draws and the images' sizes are this fixture's. A volume slice's target in a mixed framebuffer
+ * (place_of). No GPU, GL or device.
+ *
+ * usage: poulsback-frame-textures */
+#define poulsback_ws_render_draws fixture_render_draws
+#define poulsback_ws_image_storage_info fixture_image_storage_info
+#define poulsback_metrics_texture_room fixture_texture_room
+#define poulsback_surface_mixed fixture_surface_mixed
+#include "poulsback_context_textures.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #x);                  \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
+
+enum { TEXTURES = 100, MIB = 1 << 20 };
+static uint32_t draws;
+static uint64_t image_bytes = 4u * MIB;
+static struct pipe_resource resource[TEXTURES];
+static char image_storage[TEXTURES]; /* each texture's image: an address of its own */
+static struct poulsback_ws_image *image(unsigned i)
+{
+    return (struct poulsback_ws_image *)(void *)&image_storage[i];
+}
+
+/* the room misses counted: holds taken, deleted bytes */
+static unsigned missed[2];
+void fixture_texture_room(bool deleted)
+{
+    missed[deleted]++;
+}
+/* the counted miss since the last call: 0 none, 1 holds, 2 deleted bytes */
+static unsigned miss(void)
+{
+    const unsigned m = missed[0] ? 1u : missed[1] ? 2u : 0u;
+    CHECK(missed[0] + missed[1] <= 1u);
+    missed[0] = missed[1] = 0;
+    return m;
+}
+
+uint32_t fixture_render_draws(struct poulsback_ws_render *r)
+{
+    (void)r;
+    return draws;
+}
+/* each image holds IMAGE_BYTES: 4 MiB, a 1024 x 1024 RGBA8 texture, unless a case says otherwise */
+int fixture_image_storage_info(struct poulsback_ws_image *i, struct poulsback_ws_storage_info *out)
+{
+    CHECK((char *)(void *)i >= image_storage && (char *)(void *)i < image_storage + TEXTURES);
+    *out = (struct poulsback_ws_storage_info){.handle = 1, .bytes = image_bytes};
+    return 0;
+}
+
+/* The frame holds textures 0..COUNT-1; the first DELETED of them only the frame references. */
+static void frame(struct poulsback_context *c, unsigned count, unsigned deleted)
+{
+    c->frame_texture_count = count;
+    for (unsigned i = 0; i < TEXTURES; i++)
+        pipe_reference_init(&resource[i].reference, i < deleted ? 1 : 2);
+    for (unsigned i = 0; i < count; i++) {
+        c->frame_texture[i] = &resource[i];
+        c->frame_image[i] = image(i);
+        c->frame_depth[i] = NULL;
+    }
+}
+static struct poulsback_texture_capture capture(unsigned i)
+{
+    struct poulsback_texture_capture cap = {.count = 1};
+    cap.resource[0] = &resource[i];
+    cap.image[0] = image(i);
+    return cap;
+}
+
+/* the framebuffer's mixed form, as a case sets it (poulsback_surface_mixed) */
+static enum poulsback_mixed_framebuffer mixed_form;
+enum poulsback_mixed_framebuffer fixture_surface_mixed(const struct pipe_framebuffer_state *fb)
+{
+    (void)fb;
+    return mixed_form;
+}
+/* A BGRA8 or BGRX8 volume slice's target (place_of): its staging image of the framebuffer's size, rows of
+ * its 128-byte pitch, the level's size unless the framebuffer is mixed, then any area of it; the
+ * depth keeps its own pitch when a width differs. */
+static void volume_slices(void)
+{
+    static const struct {
+        unsigned level, width, height;
+        enum poulsback_mixed_framebuffer mixed;
+        int result;
+    } cases[] = {
+        {0, 120, 100, POULSBACK_MIXED_NONE, 0},
+        {0, 87, 61, POULSBACK_MIXED_AXES, 0},
+        {0, 120, 61, POULSBACK_MIXED_HEIGHT, 0},
+        {0, 87, 61, POULSBACK_MIXED_NONE, -EOPNOTSUPP},
+        {1, 60, 50, POULSBACK_MIXED_NONE, 0},
+        {1, 40, 30, POULSBACK_MIXED_AXES, 0},
+        {1, 40, 50, POULSBACK_MIXED_NONE, -EOPNOTSUPP},
+    };
+    struct pipe_resource volume = {.target = PIPE_TEXTURE_3D,
+                                   .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                   .width0 = 120,
+                                   .height0 = 100,
+                                   .depth0 = 8,
+                                   .last_level = 1};
+    struct pipe_resource depth = {.target = PIPE_TEXTURE_2D, .width0 = 175, .height0 = 163};
+    static struct poulsback_context c;
+    /* B8G8R8X8 slices take the same BGRA8 staging route; 16-bit and 1-byte formats
+     * have none */
+    CHECK(poulsback_surface_slice_format(PIPE_FORMAT_B8G8R8A8_UNORM) &&
+          poulsback_surface_slice_format(PIPE_FORMAT_B8G8R8X8_UNORM) &&
+          !poulsback_surface_slice_format(PIPE_FORMAT_B5G6R5_UNORM) &&
+          !poulsback_surface_slice_format(PIPE_FORMAT_A8_UNORM) &&
+          !poulsback_surface_slice_format(PIPE_FORMAT_R8G8B8A8_UNORM));
+    for (unsigned n = 0; n < 2u * sizeof(cases) / sizeof(cases[0]); n++) {
+        const unsigned i = n % (sizeof(cases) / sizeof(cases[0]));
+        volume.format = n < sizeof(cases) / sizeof(cases[0]) ? PIPE_FORMAT_B8G8R8A8_UNORM
+                                                             : PIPE_FORMAT_B8G8R8X8_UNORM;
+        const struct pipe_framebuffer_state fb = {
+            .width = cases[i].width,
+            .height = cases[i].height,
+            .nr_cbufs = 1,
+            .cbufs = {{.texture = &volume,
+                       .format = volume.format,
+                       .level = cases[i].level,
+                       .first_layer = 3,
+                       .last_layer = 3}},
+            .zsbuf = {.texture = &depth, .format = PIPE_FORMAT_Z24_UNORM_S8_UINT}};
+        struct poulsback_ws_target place = {0};
+        mixed_form = cases[i].mixed;
+        CHECK(place_of(&c, &fb, &place) == cases[i].result);
+        if (cases[i].result)
+            continue;
+        const uint32_t stride = (4u * cases[i].width + 127u) & ~127u;
+        CHECK(place.stride == stride && place.span == (uint64_t)stride * cases[i].height &&
+              !place.offset && !place.twiddled && !place.level_width &&
+              place.mixed == (cases[i].mixed != POULSBACK_MIXED_NONE) &&
+              place.mixed_pitch == (cases[i].mixed == POULSBACK_MIXED_AXES));
+    }
+    mixed_form = POULSBACK_MIXED_NONE;
+    puts("volume slices (BGRA8 and BGRX8): a mixed framebuffer's area in staging of its size, "
+         "depth pitch when wider");
+}
+
+int main(void)
+{
+    volume_slices();
+    static struct poulsback_context c;
+    struct poulsback_mipmap_pass pass = {0};
+    struct poulsback_texture_capture cap = capture(97);
+    draws = 1;
+    /* live textures are charged whether or not the frame ends: no bound */
+    frame(&c, 95, 0);
+    CHECK(poulsback_context_texture_capture_room(&c, &cap) && !miss());
+    /* 32 MiB deleted is still room; 36 MiB ends the frame before a new texture */
+    frame(&c, 9, 8);
+    CHECK(poulsback_context_texture_capture_room(&c, &cap));
+    frame(&c, 9, 9);
+    CHECK(!poulsback_context_texture_capture_room(&c, &cap) && miss() == 2u);
+    /* small deleted textures stay under the bound: 95 of 4 KiB (a 32 x 32 RGBA8) */
+    frame(&c, 95, 95);
+    image_bytes = 4096;
+    CHECK(poulsback_context_texture_capture_room(&c, &cap));
+    image_bytes = 4u * MIB;
+    frame(&c, 9, 9);
+    /* a texture the frame holds adds nothing */
+    struct poulsback_texture_capture held = capture(3);
+    CHECK(poulsback_context_texture_capture_room(&c, &held));
+    /* a frame that cannot end keeps its textures: no draws, a mipmap pass */
+    draws = 0;
+    CHECK(poulsback_context_texture_capture_room(&c, &cap));
+    draws = 1;
+    c.mipmap_pass = &pass;
+    CHECK(poulsback_context_texture_capture_room(&c, &cap));
+    c.mipmap_pass = NULL;
+    /* the 96 holds bound every frame */
+    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES, 0);
+    CHECK(!poulsback_context_texture_capture_room(&c, &cap) && miss() == 1u);
+    draws = 0;
+    CHECK(!poulsback_context_texture_capture_room(&c, &cap) && miss() == 1u);
+    draws = 1;
+    /* An operation of every advertised unit and a target load in each attempt: its capture holds
+     * them all, a frame one hold short of them has no room, and the ended frame has. */
+    struct poulsback_texture_capture whole = {0};
+    const unsigned units = POULSBACK_FRAME_FRAGMENT_TEXTURES + SGX535_VERTEX_SAMPLERS + 2u;
+    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES - units + 1u, 0);
+    for (unsigned i = TEXTURES - units; i < TEXTURES; i++)
+        CHECK(capture_hold(&whole, &resource[i], image(i), NULL, false, 0));
+    CHECK(whole.count == units);
+    CHECK(!poulsback_context_texture_capture_room(&c, &whole) && miss() == 1u);
+    c.frame_texture_count = 0;
+    CHECK(poulsback_context_texture_capture_room(&c, &whole) && !miss());
+    for (unsigned i = 0; i < units; i++)
+        pipe_resource_reference(&whole.resource[i], NULL);
+    /* adoption takes the slots alone: a release after the operation's check refuses nothing */
+    frame(&c, 9, 9);
+    pipe_reference_init(&resource[97].reference, 2);
+    CHECK(!poulsback_context_texture_capture_adopt(&c, &cap));
+    CHECK(c.frame_texture_count == 10 && c.frame_texture[9] == &resource[97] &&
+          c.frame_image[9] == image(97) && !cap.count && !cap.resource[0]);
+    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES, 0);
+    cap = capture(98);
+    CHECK(poulsback_context_texture_capture_adopt(&c, &cap) == -ENOSPC && cap.count == 1);
+    c.frame_texture_count = 0;
+    puts("frame textures: 96 holds; a new texture past 32 MiB deleted ends a frame with draws");
+    return 0;
+}

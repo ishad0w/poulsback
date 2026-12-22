@@ -13,6 +13,7 @@
 #include <limits.h>
 
 typedef uint32_t u32;
+typedef uint64_t u64;
 struct page {
     unsigned int identity;
 };
@@ -27,11 +28,14 @@ struct drm_psb_private {
         u32 gatt_start;
     } gtt;
     void *mmu;
+    bool poulsback_sleep_prepared, poulsback_display_cycling;
+    unsigned int poulsback_display_users, poulsback_display_bindings;
 };
 struct drm_device {
     void *dev;
     struct drm_psb_private *private;
     unsigned int refs;
+    int event_lock;
 };
 struct drm_gem_object {
     struct drm_device *dev;
@@ -52,7 +56,7 @@ struct psb_gem_object {
     struct list_head poulsback_hold_link;
     bool poulsback_held, poulsback_module_ref;
     bool poulsback_pages_module_ref, poulsback_freeing, poulsback_put_after_free;
-    struct psb_gem_display_pin *poulsback_display_pins[2];
+    int poulsback_display_pins;
 };
 #define LIST_HEAD(name) struct list_head name = {&name, &name}
 #define DEFINE_MUTEX(name) int name
@@ -85,6 +89,7 @@ static struct {
     bool going, external, outer_free, ever_published, race_hold, resv_locked;
     bool delayed_unpin;
     int begin_error, resv_error, pages_error, wc_error, wb_error;
+    int store_error; /* the gated GTT store's refusal (a source loss) */
     struct psb_gem_object *owner;
 } model;
 static unsigned int checks, scenarios;
@@ -96,6 +101,7 @@ static unsigned int checks, scenarios;
 #define PAGE_SIZE 4096U
 #define PSB_MMU_CACHED_MEMORY 1
 #define SGX535_EPOCH_FAULT 8
+#define SGX535_EPOCH_REMOVE 4
 #define THIS_MODULE ((void *)1)
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
@@ -105,6 +111,8 @@ static unsigned int checks, scenarios;
 #define dev_err(d, ...) ((void)(d), (void)sizeof(printf(__VA_ARGS__)))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define spin_lock_irqsave(lock, flags) ((flags) = 0, mutex_lock(lock))
+#define spin_unlock_irqrestore(lock, flags) ((void)(flags), mutex_unlock(lock))
 #define dma_resv_assert_held(r) assert(model.resv_locked)
 static struct drm_psb_private *to_drm_psb_private(struct drm_device *d)
 {
@@ -237,22 +245,22 @@ static int set_pages_array_wb(struct page **p, unsigned int n)
     model.wb++;
     return model.wb_error;
 }
-static void psb_gtt_insert_pages(struct drm_psb_private *d, struct resource *r, struct page **p)
+/* poulsback_display_gtt_store: a first pin's words need a loss-free source
+ * at any epoch, a final unpin's tolerate a drained REMOVE alone;
+ * store_error refuses before the first word. */
+static int poulsback_display_gtt_store(struct drm_device *d, u64 epoch, u32 tolerated,
+                                       const struct resource *r, struct page **p, u32 *stored)
 {
     (void)d;
-    assert(r->live && p && model.refs && model.external);
-    model.gtt_insert++;
-}
-static void psb_gtt_remove_pages(struct drm_psb_private *d, struct resource *r)
-{
-    (void)d;
-    assert(r->live && model.refs && model.external);
-    model.gtt_remove++;
-}
-/* No scenario creates a display pin; the pin owners are tested elsewhere. */
-static int psb_gem_display_reserved(struct psb_gem_object *p)
-{
-    return !!p->poulsback_display_pins[0] + !!p->poulsback_display_pins[1];
+    assert(r->live && model.refs && model.external && !epoch && !stored);
+    assert(tolerated == (p ? 0 : SGX535_EPOCH_REMOVE));
+    if (model.store_error)
+        return model.store_error;
+    if (p)
+        model.gtt_insert++;
+    else
+        model.gtt_remove++;
+    return 0;
 }
 static void drm_gem_object_release(struct drm_gem_object *o)
 {
@@ -286,6 +294,7 @@ static struct psb_gem_object *new_owner(bool stolen)
 {
     struct psb_gem_object *p;
     model = (__typeof__(model)){.refs = 1};
+    private = (struct drm_psb_private){0};
     device = (struct drm_device){.dev = &device, .private = &private, .refs = 1};
     poulsback_gem_holds.next = poulsback_gem_holds.prev = &poulsback_gem_holds;
     scenarios++;
@@ -327,14 +336,23 @@ static void check_held(struct psb_gem_object *p)
 int main(void)
 {
     struct psb_gem_object *p = new_owner(false);
+    private.poulsback_sleep_prepared = true;
+    CHECK(psb_gem_pin(p) == -EBUSY && !model.begins && !model.pages_get);
+    CHECK(!private.poulsback_display_users && !model.gtt_insert);
+    private.poulsback_sleep_prepared = false;
     CHECK(!psb_gem_pin(p) && p->in_gart == 1 && model.refs == 2 && p->poulsback_pages_module_ref);
+    /* The published binding counts its display user (system sleep parks it). */
+    CHECK(private.poulsback_display_users == 1 && private.poulsback_display_bindings == 1);
     CHECK(!psb_gem_pin(p) && p->in_gart == 2 && model.gets == 1);
+    CHECK(private.poulsback_display_users == 1 && private.poulsback_display_bindings == 1);
     psb_gem_unpin(p);
     CHECK(p->in_gart == 1 && !model.pages_put && model.refs == 2);
+    CHECK(private.poulsback_display_users == 1 && private.poulsback_display_bindings == 1);
     psb_gem_unpin(p);
     CHECK(!p->pages && !p->poulsback_pages_module_ref && model.refs == 1);
     CHECK(model.wc == 1 && model.wb == 1 && model.pages_put == 1);
     CHECK(model.gtt_insert == 1 && model.gtt_remove == 1);
+    CHECK(!private.poulsback_display_users && !private.poulsback_display_bindings);
     final_free(p);
     CHECK(model.frees == 1 && model.resource_release == 1 && model.gem_release == 1);
 
@@ -343,6 +361,7 @@ int main(void)
     model.refs = 0;
     CHECK(psb_gem_pin(p) == -ENODEV && !p->pages && !p->poulsback_pages_module_ref);
     CHECK(!model.pages_get && !model.wc && !model.gtt_insert && !model.losses);
+    CHECK(!private.poulsback_display_users);
     final_free(p);
     CHECK(model.frees == 1 && !model.puts);
 
@@ -350,6 +369,7 @@ int main(void)
     model.pages_error = -ENOMEM;
     CHECK(psb_gem_pin(p) == -ENOMEM && model.refs == 1 && model.puts == 1 && !p->poulsback_held);
     CHECK(!model.wc && !model.gtt_insert && !p->poulsback_pages_module_ref);
+    CHECK(!private.poulsback_display_users);
     final_free(p);
 
     p = new_owner(false);
@@ -357,8 +377,25 @@ int main(void)
     CHECK(psb_gem_pin(p) == -EIO);
     check_held(p);
     CHECK(model.gets == 1 && !model.gtt_insert);
+    CHECK(!private.poulsback_display_users);
     final_free(p);
     CHECK(!model.frees && !model.gem_release);
+    discard_cpu_hold(p);
+
+    /* A source loss refuses the gated GTT store: the pages
+     * stay held, no WB transition follows a refused removal. */
+    p = new_owner(false);
+    model.store_error = -ESTALE;
+    CHECK(psb_gem_pin(p) == -ESTALE);
+    check_held(p);
+    CHECK(model.wc == 1 && !model.gtt_insert && !private.poulsback_display_users);
+    discard_cpu_hold(p);
+    p = new_owner(false);
+    CHECK(!psb_gem_pin(p));
+    model.store_error = -ESTALE;
+    psb_gem_unpin(p);
+    check_held(p);
+    CHECK(!model.gtt_remove && !model.wb && !model.pages_put);
     discard_cpu_hold(p);
 
     p = new_owner(false);
@@ -367,6 +404,7 @@ int main(void)
     psb_gem_unpin(p);
     check_held(p);
     CHECK(model.gets == 1 && model.gtt_remove == 1 && model.wb == 1);
+    CHECK(private.poulsback_display_users == 1);
     discard_cpu_hold(p);
 
     p = new_owner(false);

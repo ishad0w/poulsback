@@ -1,58 +1,81 @@
 # Working memory
 
-Read [AGENTS](AGENTS.md) for rules and [MAP](MAP.md) for documentation owners.
-This file holds the working boundary and decisions. Project history, dated
-progress, device queues and experiment records stay out of product documentation.
+This file records what the driver is and is not, and the decisions that shape
+it. It is kept current with the code and written to be read by anyone joining the
+project. Rules for changing the code are in [AGENTS](AGENTS.md), and
+[MAP](MAP.md) names the page that owns each component.
+
+It describes the current state; history is Git, and experiment records stay outside the
+repository.
 
 ## Working boundary
 
-- The [GPU engine](docs/kernel/execution.md#p3-engine) is the only GPU path:
+What the driver does today, and where each limit is explained.
+
+### One GPU path
+
+- The [GPU engine](docs/internals/kernel/engine.md#p3-engine) is the only GPU path:
   GEM BOs in per-file SGX address spaces, `CONTEXT_CREATE`, `SUBMIT` for TA/3D
   and `SUBMIT_2D` for the 2D core.
-- Unchanged glxgears, poulscube and glxheads run in Xorg on the Dell reference
-  machine. [Status pages](docs/status/README.md) own current capabilities,
-  limits and remaining API/desktop qualification.
-- Accepted vertex shaders run on the USSE; Mesa's draw module handles refused
-  shaders and draws. Removing this CPU fallback remains unfinished.
+- [Support limits](docs/using/limits.md) route current capabilities to their owners.
+  [Result scopes](docs/architecture/index.md#result-scopes) define what a test qualifies.
+
+### Shaders and draws
+
+- Accepted vertex shaders run on the USSE. A shader the backend refuses has its
+  draws skipped, named and counted. No CPU vertex fallback exists; that route is
+  owed only beyond a cited hardware limit.
 - The fragment backend wires per-draw depth/stencil/offset, blend, colour masks,
   logic operations, alpha/discard and depth feedback into GPU draws. The source
   also connects bounded 2D sampling, scissor objects and target preservation;
-  full texture/FBO and API qualification remain open. [Graphics](docs/graphics.md)
-  owns exact integration limits; [Compiler](docs/compiler.md) owns shader limits.
-  Source integration does not extend the named device results on the status pages.
+  full texture/FBO and API qualification remain open.
+- [Graphics](docs/internals/mesa/index.md) owns exact integration limits;
+  [Compiler](docs/internals/compiler/index.md) owns shader limits. Source
+  integration and device qualification have separate evidence scopes.
+
+### Presentation
+
 - Presentation uses our Xorg DDX: fullscreen SCANOUT buffers flip, while
-  windowed and covered-fullscreen frames use 2D copies. BO/fence and display
-  ownership are defined in [Memory](docs/kernel/memory.md) and
-  [Display](docs/kernel/display.md).
-- An unknown GPU outcome loses the engine for the boot. Lost fences signal
-  an error while GPU-reachable BOs, scene storage and address spaces stay held.
-  No retry, reset or release follows. Safe unload/reload and suspend/resume
-  remain unsupported; teardown helpers are not wired into the lifecycle.
-- The [hardware inventory](README.md#hardware-behind-the-project) owns machine
-  models and availability.
-  Results apply to their named device; Dell qualification does not establish
-  GMA 600 qualification on the Fujitsu.
+  windowed and covered-fullscreen frames use 2D copies.
+- Wayland and Xwayland use the shared Gallium screen
+  ([Wayland integration](docs/internals/mesa/wayland.md)).
+- BO/fence and display ownership are defined in
+  [Memory](docs/internals/kernel/memory.md) and
+  [Display](docs/internals/kernel/display.md).
+
+### Losing the engine
+
+- After a job timeout, a BIF fault or an out of memory it cannot split, the driver resets the
+  SGX core and goes on ([SGX recovery](docs/architecture/lifetime.md#sgx-recovery)). Address
+  spaces of jobs that may have reached the GPU stay held until reboot.
+- Any other unknown GPU outcome, or a failed recovery, loses the engine for the boot. Lost
+  fences signal an error while GPU-reachable BOs, scene storage and address spaces stay held.
+  No retry, reset or release follows.
+- Module unload, suspend and the idle power-down run the engine teardown
+  ([execution](docs/internals/kernel/execution.md)); system sleep is admitted on
+  Poulsbo and on every Oak Trail board whose power ports pass the check at load, of which only the
+  Q550/C is qualified ([accepted
+  machines](docs/internals/kernel/execution.md#accepted-machines-and-states)). Unload/reload memory
+  bounds remain unqualified. A lost engine stays pinned and cannot use the unload or idle power-down
+  route.
+
+### Which hardware a result covers
+
+- [Devices](docs/devices/index.md) identifies the machines used for the documented hardware
+  observations and owns their model-specific profiles, boot quirks and latest measured baselines
+  ([device metrics](docs/development/device-metrics.md)). Update the affected device page in the
+  same commit when a change or verified run alters its support status, quirks or measured numbers.
+- Results apply to the configuration measured. A Poulsbo result does not
+  establish Oak Trail behaviour.
 
 ## Decisions
 
-- One DRM/KMS and Gallium stack. Normal presentation flips or copies BOs;
-  readback is diagnostic. Full API conformance requires its complete selection.
-- The Render route under evaluation is EXA Composite through a render library
-  shared with Mesa; glamor remains a measured alternative.
-- Prioritize the 2D/3D/Mesa/X11 milestone. Video decode follows it. MPEG-2 has
-  no Vulkan prerequisite.
-- [Building](docs/building.md) owns recipes and dependencies. Full `make check`
-  needs the prepared build image and SDK inputs; standalone CPU checks have their
-  own documented targets. These commands grant no device action.
-- [The checklist](docs/checklist.md) and [case metadata](spec/dod.json) own
-  acceptance criteria and IDs. Implementation, host checks, device execution,
-  presentation and API results have separate scopes.
-- Resolve hardware questions through matched source contracts and the
-  [RE source guide](docs/re/sources.md). [Hardware](docs/hardware.md) owns
-  shared facts; component guides own interfaces. Source versions, hashes and
-  address units belong with the contract; experiment chronology stays out of product documentation.
-- README keeps compact 20-cell progress bars and WIP/Research labels. Each
-  filled cell is 5 percentage points of the approximate milestone estimate.
-  The linked status page owns its milestone basis, weights and scope. Credit
-  partial implementation explicitly; acceptance counts do not measure feature
-  completeness.
+| Decision | Owner |
+| --- | --- |
+| One DRM/KMS and Gallium stack. Normal presentation flips or copies BOs; readback is diagnostic. Full API conformance requires its complete selection. | [Architecture](docs/architecture/index.md) |
+| X Render goes through EXA Composite on the raster backend shared with Mesa; the supported DDX does not use glamor, and a glamor test must meet the [startup requirements](docs/internals/mesa/index.md#real-glamor-startup-requirements). | [X rendering](docs/internals/mesa/x-rendering.md) |
+| OpenGL 3.0 and Vulkan are outside this driver. | [Support limits](docs/using/limits.md#hardware-and-api-scope) |
+| Packages never change the default boot entry or a user's configuration. Where a choice is the user's, a notice says what to choose: a stock kernel running, or system sleep refused. Environment variables other applications need go through `poulsback-env` sets, each with a documented off switch in `/etc/poulsback`, which packages never write. | [Install](docs/using/install.md#boot-and-check-the-stack), [session environment](docs/using/environment.md) |
+| Standard builds, `make check` and `make test` use repository files and declared, pinned inputs. These commands grant no device action. | [Building](docs/development/building.md) |
+| Every test that `make check` and `make test` run needs only a host, without the target hardware. Implementation, host checks, device execution, presentation and API results have separate scopes. | [Tests](docs/development/tests.md) |
+| Hardware questions are resolved through matched source contracts. The register owns shared hardware facts; component guides own interfaces. Source versions, hashes and address units belong with the contract; experiment chronology stays out of product documentation. | [RE sources](docs/re/sources.md), [hardware register](docs/re/register.md) |

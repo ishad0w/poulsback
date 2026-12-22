@@ -1,0 +1,3476 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+
+/* The context's draw of one call's sub-draws (gpu_draw): runs of sub-draws that one
+ * index list takes are one GPU draw each, the others go alone, and the GPU reads the same indices
+ * either way. The real gpu_draw, gpu_operation, fragment binding and index plans (it includes
+ * poulsback_vertex.c and poulsback_context.c) run with a real fragment program; the frame's
+ * endpoints (the stream, the sequence, its plan, its draws, the batch boundary and the reclaim)
+ * and the vertex program and elements are fakes that record what the GPU would get. Checked:
+ * a polygon call [A, B, empty, C past 16 bits, D, E] is three GPU draws (A+B, C, D+E) whose
+ * indices are those of the five sub-draws drawn alone; a run without stream room after a reclaim
+ * goes as its sub-draws (-ENOSPC: one reclaim per run; -E2BIG: none); a split slice whose rows'
+ * copy no frame holds gathers its rows (a line loop's closing line); an indexed call changes
+ * runs where its bias changes, and a robust context's indexed sub-draws go alone, each from its
+ * own copy of the indices; a frame with runs takes at most POULSBACK_FRAME_WINDOW_DRAWS
+ * sub-draws (the batch ends before the operation that would pass it), a frame without them is
+ * bounded by its window alone. Open draws through the real draw hook: calls of mixed modes of one
+ * class with no hook between wait until a hook enters ctx and are then drawn with the state they
+ * had, in runs, a sub-draw the shared sequence takes alone keeping it, with the indices of the
+ * calls drawn alone; a class change, a user pointer, the open limit and the frame's sub-draw bound;
+ * calls from user pointers, copied when made and drawn at the hook as one indexed call of those
+ * copies (open_user);
+ * a call the GPU path refuses or has no room for is skipped alone, the open calls around it drawn,
+ * and an error that stops the context ends the open draw;
+ * draw()'s answers to a call's arguments over an open call (indirect, instanced or no list
+ * primitive, no vertex, a span past 32 bits); the context flags creation takes (robust buffer
+ * access) and refuses;
+ * a state change that bypasses ctx stops a self-check build; the buffer map hooks (an
+ * unsynchronized map keeps the draw open unless it reads the buffer, any other ends it; no open
+ * call is drawn from bytes an open transfer maps), invalidate_resource and flush_resource draw the
+ * open calls first; a write-only unsynchronized map of the vertex buffer they read past the bytes
+ * they fetch keeps them (Mesa's vbo), a join whose vertices reach into it does not join, and
+ * every other map of it ends them. No GPU, GL or device.
+ *
+ * usage: poulsback-draw-runs */
+#include "poulsback_context_private.h"
+#include "nir_builder.h"
+
+int fake_stream(struct poulsback_ws_render *, uint32_t bytes, uint32_t alignment, void **cpu,
+                uint64_t *address, uint32_t *handle);
+void fake_sequence(struct poulsback_ws_render *, uint64_t *address, uint32_t *handle);
+int fake_fetch_borrow(struct pipe_resource *, uint64_t first, uint64_t end, const void **,
+                      size_t *);
+#define poulsback_resource_buffer_fetch_borrow fake_fetch_borrow
+#define poulsback_ws_render_stream fake_stream
+#define poulsback_ws_render_sequence fake_sequence
+#include "poulsback_vertex.c"
+#undef poulsback_ws_render_sequence
+#undef poulsback_ws_render_stream
+
+int fake_textures_capture(struct poulsback_context *, mesa_shader_stage, uint32_t, uint32_t,
+                          struct poulsback_fragment_texture *, const char **,
+                          struct poulsback_texture_capture *);
+bool fake_capture_room(const struct poulsback_context *, const struct poulsback_texture_capture *);
+int fake_capture_release(struct poulsback_texture_capture *);
+int fake_load_begin(struct poulsback_context *, struct poulsback_texture_capture *, bool,
+                    struct poulsback_load_plan *);
+uint8_t fake_counter_peek(const struct poulsback_context *);
+uint8_t fake_counter(struct poulsback_context *);
+int fake_draw_shape(struct poulsback_context *, bool, bool, bool, const poulsback_frame_shape **);
+int fake_objects_prepare(struct poulsback_context *, bool, bool, bool,
+                         struct poulsback_object_plan *);
+bool fake_local_fits(struct poulsback_ws_render *, uint32_t, uint32_t);
+int fake_prepare(struct poulsback_context *, const struct poulsback_load_plan *,
+                 const struct poulsback_object_plan *, const struct poulsback_frame_prepare *,
+                 uint32_t stream_bytes, uint32_t anonymous_bos);
+int fake_batch_continue(struct poulsback_context *, unsigned attempt);
+int fake_reclaim(struct poulsback_context *);
+uint64_t fake_frame_sequence(struct poulsback_ws_render *);
+uint64_t fake_open_frame(const struct poulsback_ws_render *);
+int fake_commit(struct poulsback_context *, struct poulsback_texture_capture *,
+                const struct poulsback_load_plan *, const struct poulsback_object_plan *);
+int fake_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+                  const struct poulsback_frame_gpu_draw *);
+void fake_retried(struct poulsback_ws_render *);
+uint32_t fake_draws(struct poulsback_ws_render *);
+uint32_t fake_vs_inputs(const struct poulsback_vertex_shader *);
+uint32_t fake_vs_zero(const struct poulsback_vertex_shader *);
+uint32_t fake_vs_loop(const struct poulsback_vertex_shader *);
+uint32_t fake_vs_constants(const struct poulsback_vertex_shader *, const void *, uint32_t, uint64_t,
+                           uint32_t *, uint32_t *);
+bool fake_vs_local(const struct poulsback_vertex_shader *, struct poulsback_local_area *);
+uint32_t fake_vs_memory(const struct poulsback_vertex_shader *, uint32_t);
+int fake_elements_prepare(struct poulsback_context *, int32_t, uint32_t, uint32_t, uint32_t,
+                          const uint32_t *, uint32_t, uint32_t, struct poulsback_flat_entry *,
+                          struct poulsback_vertex_plan *);
+int fake_elements_emit(struct poulsback_context *, const struct poulsback_vertex_plan *, uint64_t,
+                       struct poulsback_frame_gpu_draw *);
+void fake_elements_release(struct poulsback_vertex_plan *);
+int fake_framebuffer_ready(struct poulsback_context *);
+int fake_ensure_frame(struct poulsback_context *);
+int fake_refresh_constants(struct poulsback_context *);
+int fake_render_create(struct pipe_screen *, struct poulsback_ws_render **);
+int fake_vs_tc_input(const struct poulsback_vertex_shader *, uint16_t);
+uint64_t fake_vs_invariant(const struct poulsback_vertex_shader *);
+int fake_vs_position_input(const struct poulsback_vertex_shader *, float[2]);
+const struct poulsback_frame_gpu_program *
+fake_vs_program_biased(struct poulsback_vertex_shader *, const uint8_t[SGX535_VERTEX_INPUTS],
+                       const struct sgx535_vertex_tc *, uint32_t, uint8_t,
+                       const struct sgx535_vertex_sampler[SGX535_VERTEX_SAMPLERS],
+                       const struct poulsback_vertex_bias *);
+int fake_binding_peek(struct poulsback_sampler_bank *, mesa_shader_stage, unsigned,
+                      struct poulsback_sampler_binding *);
+bool fake_box_texture(const struct poulsback_sampler_binding *, uint32_t *, uint32_t *);
+bool fake_stride_bias_texture(const struct poulsback_sampler_binding *, uint32_t *, uint32_t *);
+bool fake_bias_texture(const struct poulsback_sampler_binding *, uint32_t *, uint32_t *);
+const struct poulsback_frame_fragment *fake_fragment_draw(struct poulsback_fragment *,
+                                                          const struct poulsback_fragment_state *,
+                                                          const char **);
+int fake_fragment_witness(struct poulsback_fragment *, struct poulsback_ws_render *);
+void fake_loop_truncated(const char *program);
+#define poulsback_fragment_draw fake_fragment_draw
+#define poulsback_fragment_witness fake_fragment_witness
+#define poulsback_metrics_loop_truncated fake_loop_truncated
+#define poulsback_vertex_shader_tc_input fake_vs_tc_input
+#define poulsback_vertex_shader_invariant fake_vs_invariant
+#define poulsback_vertex_shader_position_input fake_vs_position_input
+#define poulsback_vertex_shader_program_biased fake_vs_program_biased
+#define poulsback_sampler_binding_peek fake_binding_peek
+#define poulsback_context_box_texture fake_box_texture
+#define poulsback_context_stride_bias_texture fake_stride_bias_texture
+#define poulsback_context_bias_texture fake_bias_texture
+#define poulsback_context_textures_capture fake_textures_capture
+#define poulsback_context_texture_capture_room fake_capture_room
+#define poulsback_context_texture_capture_release fake_capture_release
+#define poulsback_context_load_begin fake_load_begin
+#define poulsback_context_query_counter_peek fake_counter_peek
+#define poulsback_context_query_counter fake_counter
+#define poulsback_context_draw_shape fake_draw_shape
+#define poulsback_context_objects_draw_prepare fake_objects_prepare
+#define poulsback_ws_render_local_fits fake_local_fits
+#define poulsback_context_operation_prepare fake_prepare
+#define poulsback_context_batch_continue fake_batch_continue
+#define poulsback_context_reclaim fake_reclaim
+#define poulsback_ws_render_frame_sequence fake_frame_sequence
+#define poulsback_ws_render_open_frame fake_open_frame
+#define poulsback_context_operation_commit fake_commit
+#define poulsback_ws_render_draw_gpu fake_draw_gpu
+#define poulsback_ws_render_retried fake_retried
+#define poulsback_ws_render_draws fake_draws
+#define poulsback_vertex_shader_inputs fake_vs_inputs
+#define poulsback_vertex_shader_loop_instructions fake_vs_loop
+#define poulsback_vertex_shader_samplers fake_vs_zero
+#define poulsback_vertex_shader_constants fake_vs_constants
+#define poulsback_vertex_shader_local_area fake_vs_local
+#define poulsback_vertex_shader_memory_bytes fake_vs_memory
+#define poulsback_vertex_elements_prepare fake_elements_prepare
+#define poulsback_vertex_elements_emit fake_elements_emit
+#define poulsback_vertex_elements_release fake_elements_release
+#define poulsback_context_framebuffer_ready fake_framebuffer_ready
+#define poulsback_context_ensure_frame fake_ensure_frame
+#define poulsback_context_refresh_constants fake_refresh_constants
+#define poulsback_resource_render_create fake_render_create
+#include "poulsback_context.c"
+/* the real map_buffer, invalidate_resource and flush_resource hooks; the fakes end here */
+#undef poulsback_ws_render_stream
+#undef poulsback_ws_render_sequence
+#undef poulsback_resource_buffer_fetch_borrow
+#undef poulsback_context_textures_capture
+#undef poulsback_context_texture_capture_room
+#undef poulsback_context_texture_capture_release
+#undef poulsback_context_load_begin
+#undef poulsback_context_query_counter_peek
+#undef poulsback_context_query_counter
+#undef poulsback_context_draw_shape
+#undef poulsback_context_objects_draw_prepare
+#undef poulsback_ws_render_local_fits
+#undef poulsback_context_operation_prepare
+#undef poulsback_context_batch_continue
+#undef poulsback_context_reclaim
+#undef poulsback_ws_render_frame_sequence
+#undef poulsback_ws_render_open_frame
+#undef poulsback_context_operation_commit
+#undef poulsback_ws_render_draw_gpu
+#undef poulsback_ws_render_retried
+#undef poulsback_ws_render_draws
+#undef poulsback_vertex_shader_inputs
+#undef poulsback_vertex_shader_loop_instructions
+#undef poulsback_vertex_shader_samplers
+#undef poulsback_vertex_shader_constants
+#undef poulsback_vertex_shader_local_area
+#undef poulsback_vertex_shader_memory_bytes
+#undef poulsback_vertex_elements_prepare
+#undef poulsback_vertex_elements_emit
+#undef poulsback_vertex_elements_release
+#undef poulsback_context_framebuffer_ready
+#undef poulsback_context_ensure_frame
+#undef poulsback_context_refresh_constants
+#undef poulsback_resource_render_create
+#undef poulsback_fragment_draw
+#undef poulsback_fragment_witness
+#undef poulsback_metrics_loop_truncated
+#undef poulsback_vertex_shader_tc_input
+#undef poulsback_vertex_shader_invariant
+#undef poulsback_vertex_shader_position_input
+#undef poulsback_vertex_shader_program_biased
+#undef poulsback_sampler_binding_peek
+#undef poulsback_context_box_texture
+#undef poulsback_context_stride_bias_texture
+#undef poulsback_context_bias_texture
+#include "poulsback_context_state.c"
+
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static unsigned checks;
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #x);                  \
+            exit(1);                                                                               \
+        }                                                                                          \
+        checks++;                                                                                  \
+    } while (0)
+
+/* ---- the frame: a stream, the u16 sequence, its GPU draws as their index values ---- */
+#define STREAM_VA 0x100000u
+#define SEQUENCE_VA 0x8000000u
+static uint8_t stream[1u << 20];
+static uint32_t stream_used, frame_draws, flushes, stream_cap = UINT32_MAX;
+/* the next operations that find no room (cover_draws) */
+static unsigned prepare_misses;
+static int over_error;
+/* what the GPU reads: each draw's index count and bias, its index values one after another */
+static struct {
+    uint32_t draws, count[64], value[1u << 17];
+    int32_t bias[64];
+    float blend[64];      /* the context's blend colour (red) when the draw was made */
+    uint64_t program[64]; /* the vertex program's identity */
+    /* the fragment program's identity, its ISPA pass type (8: none) and whether one of its SA
+     * words is 3.0 (fold_draws' int uniform, uploaded) */
+    uint64_t fragment[64];
+    uint8_t pass[64];
+    bool three[64];
+    /* the fragment program's PDS reads (its texture_mask) and its instructions */
+    uint32_t texture_mask[64], instructions[64];
+    bool cover[64]; /* its operation's load had the cover argument */
+    /* its operation's draw mask rows (fake_objects_prepare) and whether one of its fragment SA
+     * words was WANT_WORD */
+    int32_t mask_y0[64], mask_y1[64];
+    bool want[64];
+    /* job_split_rounded: the job each draw went to (the context's loop-budget splits so far) and
+     * its draw mask's columns */
+    uint32_t job[64];
+    int32_t mask_x0[64], mask_x1[64];
+} got;
+static uint32_t want_word;
+/* job_split_rounded: the context whose loop-budget splits name each draw's job */
+static const struct poulsback_context *budget_ctx;
+/* the cover argument of the last operation's load (-1: none began) */
+static int load_cover = -1;
+/* the box route (box_draws): the fragment units the capture took in the clamp form, the bias the
+ * biased program was asked for, whether that link fails, each unit's box texture size (0: none),
+ * stride image size (LINEAR, the bias route's, 0: none) and NPOT bias texture size
+ * (poulsback_context_bias_texture, captured with the USE map; 0: none), the vertex input each
+ * TEXk copies */
+static struct {
+    uint32_t capture_box, biased_calls, size[SGX535_FS_MAX_SAMPLERS][2];
+    uint32_t stride[SGX535_FS_MAX_SAMPLERS][2], npot[SGX535_FS_MAX_SAMPLERS][2];
+    uint32_t volume_mip; /* units the capture takes as mip-filtered padded volumes */
+    struct poulsback_vertex_bias bias;
+    bool link_fails;
+    int input[2];
+} box;
+static const struct poulsback_context *drawing;
+static bool edges_ok; /* box_draws' outlined polygons */
+static int32_t element_bias;
+/* the user pointers the last element preparation read its vertex buffers from */
+static const void *drawn_user[PB_VERTEX_BUFFERS];
+/* the rows the vertex buffers hold: a fetch past them is refused, as the real elements refuse it */
+static uint32_t buffer_rows = UINT32_MAX;
+/* a fetch that ends at this row fails as a lost device does (-EIO): the context stops */
+static uint32_t lost_row = UINT32_MAX;
+/* the rows one frame's vertex bytes hold for a copy over a slice's span: a wider span is -E2BIG,
+ * as the real elements answer it; a gathered slice copies its own rows (the last ones kept) */
+static uint32_t span_rows = UINT32_MAX, gathered, gather_rows[64];
+/* the transfers fake_buffer_map left open, as the resource layer lists them, and its answer to a
+ * fetch of [FIRST, END) beside them (poulsback_resource_buffer_fetch): served only when every one
+ * on the buffer is an unsynchronized write-only map, no whole discard, disjoint from the range */
+static struct fake_transfer {
+    const struct pipe_resource *resource;
+    unsigned usage;
+    uint64_t first, end;
+} transfer[4];
+static unsigned transfers;
+static int fetch_spared(const struct pipe_resource *r, uint64_t first, uint64_t end)
+{
+    const unsigned spared =
+        PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+    for (unsigned k = 0; k < transfers; k++)
+        if (transfer[k].resource == r &&
+            ((transfer[k].usage & spared) != (PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED) ||
+             (first < transfer[k].end && transfer[k].first < end)))
+            return -EBUSY;
+    return 0;
+}
+/* the bytes a borrowing fetch gets (FETCH_DATA, 4096 of them; none when NULL) and the hull of
+ * the ranges asked for since the last reset */
+static const void *fetch_data;
+static uint64_t fetch_first = UINT64_MAX, fetch_end;
+int fake_fetch_borrow(struct pipe_resource *r, uint64_t first, uint64_t end, const void **out,
+                      size_t *bytes)
+{
+    *out = fetch_data, *bytes = fetch_data ? 4096u : 0u;
+    fetch_first = MIN2(fetch_first, first), fetch_end = MAX2(fetch_end, end);
+    return fetch_spared(r, first, end);
+}
+
+int fake_stream(struct poulsback_ws_render *r, uint32_t bytes, uint32_t alignment, void **cpu,
+                uint64_t *address, uint32_t *handle)
+{
+    (void)r;
+    stream_used = (stream_used + alignment - 1u) & ~(alignment - 1u);
+    CHECK(stream_used + bytes <= sizeof(stream));
+    *cpu = stream + stream_used;
+    *address = STREAM_VA + stream_used;
+    *handle = 7;
+    stream_used += bytes;
+    return 0;
+}
+void fake_sequence(struct poulsback_ws_render *r, uint64_t *address, uint32_t *handle)
+{
+    (void)r;
+    *address = SEQUENCE_VA;
+    *handle = 9;
+}
+int fake_draw_gpu(struct poulsback_ws_render *r, const poulsback_frame_shape *shape,
+                  const struct poulsback_frame_gpu_draw *g)
+{
+    (void)r, (void)shape;
+    CHECK(got.draws < ARRAY_SIZE(got.count));
+    uint32_t base = 0;
+    for (uint32_t k = 0; k < got.draws; ++k)
+        base += got.count[k];
+    CHECK(base + g->count <= ARRAY_SIZE(got.value) && (!g->edges || edges_ok));
+    for (uint32_t i = 0; i < g->count; ++i) {
+        uint32_t v = 0;
+        if (g->index_handle == 9)
+            v = (uint32_t)(g->index_address - SEQUENCE_VA) / 2u + i;
+        else {
+            CHECK(g->index_handle == 7);
+            memcpy(&v, stream + (g->index_address - STREAM_VA) + i * (g->index32 ? 4u : 2u),
+                   g->index32 ? 4u : 2u);
+        }
+        got.value[base + i] = v;
+    }
+    got.blend[got.draws] = drawing ? drawing->blend_color.color[0] : 0.0f;
+    const struct poulsback_frame_fragment *f = g->fragment;
+    got.fragment[got.draws] = f ? f->id : 0;
+    got.pass[got.draws] = f ? (uint8_t)(f->isp[0] >> 25 & 7u) : 8u;
+    got.three[got.draws] = false;
+    got.texture_mask[got.draws] = f ? f->texture_mask : 0;
+    got.instructions[got.draws] = f ? f->instruction_count : 0;
+    got.want[got.draws] = false;
+    got.job[got.draws] = budget_ctx ? budget_ctx->capacity[CAPACITY_LOOP] : 0;
+    for (uint32_t k = 0; f && k < f->constant_count; k++) {
+        got.three[got.draws] |= f->constants[k] == 0x40400000u;
+        got.want[got.draws] |= want_word && f->constants[k] == want_word;
+    }
+    got.program[got.draws] = g->program ? g->program->id : 0;
+    got.bias[got.draws] = element_bias;
+    got.cover[got.draws] = load_cover == 1;
+    got.count[got.draws++] = g->count;
+    frame_draws++;
+    return 0;
+}
+int fake_prepare(struct poulsback_context *c, const struct poulsback_load_plan *load,
+                 const struct poulsback_object_plan *objects,
+                 const struct poulsback_frame_prepare *foreground, uint32_t stream_bytes,
+                 uint32_t anonymous_bos)
+{
+    (void)c, (void)load, (void)objects, (void)foreground, (void)anonymous_bos;
+    if (prepare_misses) {
+        prepare_misses--;
+        return -ENOSPC;
+    }
+    return stream_bytes > stream_cap ? over_error : 0;
+}
+/* A fake of poulsback_context_batch_continue's two rules a draw's frame meets here: no second
+ * boundary in one operation, none for an empty batch. The real one also refuses inside a
+ * mipmap pass and ends an empty utility frame, and submits through the frame writer; this
+ * fixture checks where gpu_operation asks for the boundary, not the boundary itself. */
+int fake_batch_continue(struct poulsback_context *c, unsigned attempt)
+{
+    if (attempt || !frame_draws)
+        return -E2BIG;
+    flushes++;
+    frame_draws = 0;
+    poulsback_context_frame_closed(c);
+    return 0;
+}
+int fake_reclaim(struct poulsback_context *c)
+{
+    c->capacity[CAPACITY_RECLAIM]++;
+    return 0;
+}
+uint32_t fake_draws(struct poulsback_ws_render *r)
+{
+    (void)r;
+    return frame_draws;
+}
+int fake_elements_prepare(struct poulsback_context *c, int32_t bias, uint32_t low, uint32_t high,
+                          uint32_t first_vertex, const uint32_t *gather, uint32_t provoking,
+                          uint32_t per, struct poulsback_flat_entry *flat,
+                          struct poulsback_vertex_plan *p)
+{
+    (void)provoking, (void)per, (void)flat;
+    memset(p, 0, sizeof(*p));
+    /* the bytes element 0 fetches from its buffer: none an open transfer maps */
+    const struct pipe_vertex_element *a = &c->bound[ELEMENTS]->u.ve.element[0];
+    const struct pipe_vertex_buffer *vb = &c->vb[a->vertex_buffer_index];
+    const uint64_t origin = (uint64_t)vb->buffer_offset + a->src_offset,
+                   v = (uint64_t)((int64_t)bias + first_vertex);
+    for (unsigned i = 0; i < c->vb_count; i++)
+        drawn_user[i] = c->vb[i].is_user_buffer ? c->vb[i].buffer.user : NULL;
+    if (c->bound[ELEMENTS]->u.ve.count && !vb->is_user_buffer)
+        CHECK(!fetch_spared(vb->buffer.resource, origin + (v + low) * a->src_stride,
+                            origin + (v + high) * a->src_stride +
+                                ((c->bound[ELEMENTS]->u.ve.bytes[0] + 3u) & ~3u)));
+    if ((int64_t)bias + first_vertex + high >= buffer_rows)
+        return -EOPNOTSUPP;
+    if ((int64_t)bias + first_vertex + high == lost_row)
+        return -EIO;
+    if (!gather && high - low >= span_rows)
+        return -E2BIG;
+    if (gather) {
+        gathered++;
+        memcpy(gather_rows, gather, MIN2(high + 1u, ARRAY_SIZE(gather_rows)) * 4u);
+    }
+    p->element_count = 1;
+    p->element[0].dwords = 4;
+    element_bias = bias;
+    return 0;
+}
+/* the rest take no room and do nothing */
+int fake_textures_capture(struct poulsback_context *c, mesa_shader_stage stage, uint32_t mask,
+                          uint32_t box_units, struct poulsback_fragment_texture *t,
+                          const char **refusal, struct poulsback_texture_capture *capture)
+{
+    (void)c, (void)refusal, (void)capture;
+    CHECK(!mask || stage == MESA_SHADER_FRAGMENT);
+    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
+        if (mask >> u & 1u) {
+            t[u] = (struct poulsback_fragment_texture){.width = 64, .height = 64, .handle = 5};
+            /* an NPOT bias texture's capture takes the USE map (texture()) */
+            if (stage == MESA_SHADER_FRAGMENT && box.npot[u][0])
+                t[u].form.apron = SGX535_FS_APRON_BIAS;
+            if (stage == MESA_SHADER_FRAGMENT && box.volume_mip >> u & 1u)
+                t[u].form.padded_volume = SGX535_FS_VOLUME_MIP;
+        }
+    if (stage == MESA_SHADER_FRAGMENT)
+        box.capture_box = box_units;
+    return 0;
+}
+int fake_vs_tc_input(const struct poulsback_vertex_shader *vs, uint16_t location)
+{
+    (void)vs;
+    return location == VARYING_SLOT_TEX0   ? box.input[0]
+           : location == VARYING_SLOT_TEX1 ? box.input[1]
+                                           : -1;
+}
+/* the unbiased program's USE instructions (straight_line_split) */
+static uint32_t plain_instructions;
+const struct poulsback_frame_gpu_program *
+fake_vs_program_biased(struct poulsback_vertex_shader *vs,
+                       const uint8_t components[SGX535_VERTEX_INPUTS],
+                       const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
+                       const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
+                       const struct poulsback_vertex_bias *bias)
+{
+    static struct poulsback_frame_gpu_program plain = {.id = 1};
+    static const struct poulsback_frame_gpu_program program = {.id = 2};
+    (void)vs, (void)components, (void)tc, (void)tc_count, (void)clip_planes, (void)forms;
+    plain.instruction_count = plain_instructions;
+    if (!bias)
+        return &plain;
+    box.biased_calls++;
+    box.bias = *bias;
+    return box.link_fails ? NULL : &program;
+}
+/* no output is the same on every vertex: every varying keeps its own mode */
+uint64_t fake_vs_invariant(const struct poulsback_vertex_shader *vs)
+{
+    (void)vs;
+    return 0;
+}
+int fake_binding_peek(struct poulsback_sampler_bank *b, mesa_shader_stage stage, unsigned unit,
+                      struct poulsback_sampler_binding *out)
+{
+    (void)b;
+    CHECK(stage == MESA_SHADER_FRAGMENT && unit < SGX535_FS_MAX_SAMPLERS);
+    memset(out, 0, sizeof(*out));
+    out->texture_slot = unit;
+    return 0;
+}
+bool fake_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width, uint32_t *height)
+{
+    *width = box.size[b->texture_slot][0], *height = box.size[b->texture_slot][1];
+    return *width != 0;
+}
+bool fake_stride_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
+                              uint32_t *height)
+{
+    *width = box.stride[b->texture_slot][0], *height = box.stride[b->texture_slot][1];
+    return *width != 0;
+}
+bool fake_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width, uint32_t *height)
+{
+    *width = box.npot[b->texture_slot][0], *height = box.npot[b->texture_slot][1];
+    return *width != 0;
+}
+bool fake_capture_room(const struct poulsback_context *c, const struct poulsback_texture_capture *t)
+{
+    (void)c, (void)t;
+    return true;
+}
+int fake_capture_release(struct poulsback_texture_capture *t)
+{
+    (void)t;
+    return 0;
+}
+int fake_load_begin(struct poulsback_context *c, struct poulsback_texture_capture *t, bool cover,
+                    struct poulsback_load_plan *load)
+{
+    (void)c, (void)t;
+    load_cover = cover;
+    memset(load, 0, sizeof(*load));
+    return 0;
+}
+/* the vertex program's position: input POSITION_INPUT's x and y, z and w POSITION_ZW */
+static int position_input = -1;
+static float position_zw[2] = {0.0f, 1.0f};
+int fake_vs_position_input(const struct poulsback_vertex_shader *vs, float zw[2])
+{
+    (void)vs;
+    zw[0] = position_zw[0], zw[1] = position_zw[1];
+    return position_input;
+}
+uint8_t fake_counter_peek(const struct poulsback_context *c)
+{
+    (void)c;
+    return 0;
+}
+uint8_t fake_counter(struct poulsback_context *c)
+{
+    (void)c;
+    return 0;
+}
+int fake_draw_shape(struct poulsback_context *c, bool solid, bool flat, bool faces,
+                    const poulsback_frame_shape **shape)
+{
+    static poulsback_frame_shape none;
+    (void)c, (void)solid, (void)flat, (void)faces;
+    *shape = &none;
+    return 0;
+}
+int fake_objects_prepare(struct poulsback_context *c, bool stencil, bool scissor, bool loaded,
+                         struct poulsback_object_plan *p)
+{
+    (void)stencil, (void)scissor, (void)loaded;
+    memset(p, 0, sizeof(*p));
+    if (got.draws < ARRAY_SIZE(got.mask_y0)) {
+        struct sgx535_rect mask;
+        poulsback_context_draw_mask(c, &mask);
+        got.mask_y0[got.draws] = mask.y0, got.mask_y1[got.draws] = mask.y1;
+        got.mask_x0[got.draws] = mask.x0, got.mask_x1[got.draws] = mask.x1;
+    }
+    return 0;
+}
+bool fake_local_fits(struct poulsback_ws_render *r, uint32_t vertex, uint32_t fragment)
+{
+    (void)r, (void)vertex, (void)fragment;
+    return true;
+}
+uint64_t fake_frame_sequence(struct poulsback_ws_render *r)
+{
+    (void)r;
+    return 1;
+}
+static uint64_t open_frame; /* the open frame's number */
+uint64_t fake_open_frame(const struct poulsback_ws_render *r)
+{
+    (void)r;
+    return open_frame;
+}
+int fake_commit(struct poulsback_context *c, struct poulsback_texture_capture *t,
+                const struct poulsback_load_plan *load, const struct poulsback_object_plan *o)
+{
+    (void)c, (void)t, (void)load, (void)o;
+    return 0;
+}
+void fake_retried(struct poulsback_ws_render *r)
+{
+    (void)r;
+}
+uint32_t fake_vs_inputs(const struct poulsback_vertex_shader *vs)
+{
+    (void)vs;
+    return 1;
+}
+uint32_t fake_vs_zero(const struct poulsback_vertex_shader *vs)
+{
+    (void)vs;
+    return 0;
+}
+/* the vertex program's loop instructions (vertex_budget) */
+static uint32_t vertex_loop_k;
+uint32_t fake_vs_loop(const struct poulsback_vertex_shader *vs)
+{
+    (void)vs;
+    return vertex_loop_k;
+}
+uint32_t fake_vs_constants(const struct poulsback_vertex_shader *vs, const void *cb0,
+                           uint32_t bytes, uint64_t vertices, uint32_t *out, uint32_t *mask_slot)
+{
+    (void)vs, (void)cb0, (void)bytes, (void)vertices;
+    out[0] = 0;
+    *mask_slot = 0;
+    return 1;
+}
+bool fake_vs_local(const struct poulsback_vertex_shader *vs, struct poulsback_local_area *local)
+{
+    (void)vs;
+    memset(local, 0, sizeof(*local));
+    return true;
+}
+uint32_t fake_vs_memory(const struct poulsback_vertex_shader *vs, uint32_t bytes)
+{
+    (void)vs, (void)bytes;
+    return 0;
+}
+int fake_elements_emit(struct poulsback_context *c, const struct poulsback_vertex_plan *p,
+                       uint64_t sequence, struct poulsback_frame_gpu_draw *g)
+{
+    (void)c, (void)p, (void)sequence, (void)g;
+    return 0;
+}
+void fake_elements_release(struct poulsback_vertex_plan *p)
+{
+    (void)p;
+}
+int fake_framebuffer_ready(struct poulsback_context *c)
+{
+    (void)c;
+    return 0;
+}
+int fake_ensure_frame(struct poulsback_context *c)
+{
+    c->frame = true;
+    return 0;
+}
+int fake_refresh_constants(struct poulsback_context *c)
+{
+    (void)c;
+    return 0;
+}
+/* a context's creation ends here, after its flags were taken (context_flags) */
+static unsigned render_creates;
+int fake_render_create(struct pipe_screen *s, struct poulsback_ws_render **render)
+{
+    (void)s, (void)render;
+    render_creates++;
+    return -ENOMEM;
+}
+
+/* ---- a context with a real constant-colour fragment program ---- */
+static struct pipe_screen screen = {.caps.packed_uniforms = true};
+static struct state states[STATE_KINDS];
+static struct pipe_resource colour_image = {.format = PIPE_FORMAT_B8G8R8A8_UNORM};
+
+static struct poulsback_context *context(nir_shader **nir)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "run");
+    nir_store_output(&b, nir_imm_vec4(&b, 1.0f, 0.5f, 0.25f, 1.0f), nir_imm_int(&b, 0),
+                     .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    CHECK(f && !refusal);
+    *nir = b.shader;
+    struct poulsback_context *c = calloc(1, sizeof(*c));
+    CHECK(c);
+    c->base.screen = &screen;
+    c->fb.width = c->fb.height = 64;
+    c->fb.nr_cbufs = 1;
+    c->fb.cbufs[0] = (struct pipe_surface){.texture = &colour_image, .format = colour_image.format};
+    for (unsigned k = 0; k < STATE_KINDS; k++)
+        c->bound[k] = &states[k];
+    states[FS].kind = FS;
+    states[FS].u.fs.backend = f;
+    states[VS].u.vs.gpu = (struct poulsback_vertex_shader *)&states[VS]; /* faked calls only */
+    states[BLEND].u.blend.rt[0].colormask = PIPE_MASK_RGBA;
+    states[RASTER].u.raster =
+        (struct pipe_rasterizer_state){.depth_clip_near = 1, .depth_clip_far = 1};
+    states[ELEMENTS].u.ve.count = 1;
+    states[ELEMENTS].u.ve.components[0] = 4;
+    c->vb_count = 1;
+    return c;
+}
+
+/* One call drawn: its GPU draws as GOT records them, from an empty frame. */
+static void draw_call(struct poulsback_context *c, const struct pipe_draw_info *info,
+                      const struct pipe_draw_start_count_bias *draws, unsigned n)
+{
+    CHECK(gpu_draw(c, info, NULL, draws, n, false) == 1 && !c->refusal && !c->error);
+}
+static void reset(struct poulsback_context *c)
+{
+    memset(&got, 0, sizeof(got));
+    stream_used = frame_draws = flushes = 0;
+    c->user_lone = c->user_rest = 0; /* each case starts with no lone user calls behind it */
+    poulsback_context_frame_closed(c);
+}
+/* The same call with its sub-draws drawn one by one: N_DRAWS GPU draws and the same indices. */
+static void same_as_alone(struct poulsback_context *c, const struct pipe_draw_info *info,
+                          const struct pipe_draw_start_count_bias *draws, unsigned n,
+                          unsigned n_draws)
+{
+    static uint32_t values[4096];
+    uint32_t total = 0;
+    for (uint32_t k = 0; k < got.draws; ++k)
+        total += got.count[k];
+    memcpy(values, got.value, total * sizeof(*values));
+    const uint32_t stream_cap_was = stream_cap;
+    stream_cap = UINT32_MAX;
+    reset(c);
+    for (unsigned i = 0; i < n; ++i)
+        draw_call(c, info, &draws[i], 1);
+    stream_cap = stream_cap_was;
+    uint32_t alone = 0;
+    for (uint32_t k = 0; k < got.draws; ++k)
+        alone += got.count[k];
+    CHECK(got.draws == n_draws && alone == total && !memcmp(values, got.value, total * 4u));
+}
+
+/* ---- the open draw: the draw_vbo calls of one state generation as one call ---- */
+/* a pipe hook: it enters through ctx, then changes the bound state */
+static void hook(struct poulsback_context *c)
+{
+    ctx(&c->base)->blend_color.color[0] += 1.0f;
+}
+static void call(struct poulsback_context *c, enum mesa_prim mode, unsigned start, unsigned count)
+{
+    const struct pipe_draw_info info = {.mode = mode, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {start, count, 0};
+    draw(&c->base, &info, 0, NULL, &d, 1);
+    CHECK(!c->error && !c->refusal);
+}
+static const struct {
+    enum mesa_prim mode;
+    unsigned start, count;
+} calls_d2[6] = {{MESA_PRIM_POLYGON, 0, 4},        {MESA_PRIM_TRIANGLE_FAN, 4, 5},
+                 {MESA_PRIM_TRIANGLE_STRIP, 9, 6}, {MESA_PRIM_TRIANGLES, 15, 6},
+                 {MESA_PRIM_QUADS, 21, 8},         {MESA_PRIM_POLYGON, 29, 3}};
+static void open_draws(struct poulsback_context *c)
+{
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->bound[RASTER]->u.raster.line_width = 1.0f;
+    /* mixed modes of one class, no hook between: nothing is drawn until the hook, then with the
+     * state the calls had; polygon + fan + strip are one run, the triangles keep the shared
+     * sequence they take alone, quads + polygon are the next run */
+    reset(c);
+    for (unsigned i = 0; i < ARRAY_SIZE(calls_d2); i++)
+        call(c, calls_d2[i].mode, calls_d2[i].start, calls_d2[i].count);
+    CHECK(!got.draws && c->open.count == 6);
+    hook(c);
+    CHECK(!c->open.count && got.draws == 3 && got.count[0] == 6u + 9u + 12u && got.count[1] == 6 &&
+          got.count[2] == 12u + 3u && c->run_extra == 3);
+    CHECK(got.blend[0] == 0.0f && got.blend[2] == 0.0f && c->blend_color.color[0] == 1.0f);
+    /* the indices the six calls draw alone */
+    static uint32_t values[4096];
+    const uint32_t total = 27u + 6u + 15u;
+    memcpy(values, got.value, total * sizeof(*values));
+    reset(c);
+    for (unsigned i = 0; i < ARRAY_SIZE(calls_d2); i++) {
+        const struct pipe_draw_info info = {.mode = calls_d2[i].mode, .instance_count = 1};
+        const struct pipe_draw_start_count_bias d = {calls_d2[i].start, calls_d2[i].count, 0};
+        draw_call(c, &info, &d, 1);
+    }
+    CHECK(got.draws == 6 && !memcmp(values, got.value, total * 4u));
+
+    /* another primitive class draws the open draw first; so does a hook, and a call from a user
+     * pointer whose element has no stride (no row to copy, open_user) is drawn at once */
+    reset(c);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    call(c, MESA_PRIM_LINES, 4, 4);
+    CHECK(got.draws == 1 && c->open.count == 1);
+    ctx(&c->base)->vb[0].is_user_buffer = true;
+    CHECK(got.draws == 2 && !c->open.count);
+    call(c, MESA_PRIM_LINES, 8, 4);
+    CHECK(got.draws == 3 && !c->open.count);
+    ctx(&c->base)->vb[0].is_user_buffer = false;
+
+    /* an empty call of the same state joins the open draw; on a wide drawable whose stage
+     * followed the open draw's vertices (narrowed) it joins nothing: the open draw is drawn */
+    reset(c);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    call(c, MESA_PRIM_POLYGON, 4, 0);
+    CHECK(!got.draws && c->open.count == 1);
+    reset(c);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    c->wide.active = c->wide.narrowed = true;
+    call(c, MESA_PRIM_POLYGON, 4, 0);
+    CHECK(got.draws == 1 && !c->open.count);
+    c->wide.active = c->wide.narrowed = false;
+
+    /* POULSBACK_OPEN_DRAWS sub-draws at most: the next call draws them (runs of
+     * POULSBACK_MERGE_PARTS) and opens again */
+    reset(c);
+    for (unsigned i = 0; i <= POULSBACK_OPEN_DRAWS; i++)
+        call(c, MESA_PRIM_POLYGON, 4u * i, 4);
+    CHECK(got.draws == POULSBACK_OPEN_DRAWS / POULSBACK_MERGE_PARTS && c->open.count == 1);
+    hook(c);
+
+    /* the frame's sub-draw bound holds across calls: a run of four calls that would pass it ends
+     * the batch first */
+    reset(c);
+    frame_draws = POULSBACK_FRAME_WINDOW_DRAWS - 2u;
+    for (unsigned i = 0; i < 4; i++)
+        call(c, MESA_PRIM_POLYGON, 4u * i, 4);
+    hook(c);
+    CHECK(flushes == 1 && got.draws == 1 && frame_draws == 1 && c->run_extra == 3);
+
+    /* a state change that misses ctx (a hook that does not end the generation) under an open
+     * draw stops a self-check build at the next call */
+    if (POULSBACK_SELFCHECK) {
+        fflush(stdout);
+        fflush(stderr);
+        const pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (!pid) {
+            reset(c);
+            call(c, MESA_PRIM_POLYGON, 0, 4);
+            c->blend_color.color[0] += 1.0f;
+            call(c, MESA_PRIM_POLYGON, 4, 4);
+            _exit(0);
+        }
+        int status = 0;
+        CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
+              WTERMSIG(status) == SIGABRT);
+    }
+    drawing = NULL;
+}
+
+/* Mesa sends state again between calls that changes nothing, and its immediate-mode vertices at
+ * the next offset of the same buffer: an unchanged view, sampler, constant, stencil reference or
+ * sample mask call and a vertex-buffer call that moves every buffer by the same whole number of
+ * vertices keep the open calls; the calls after the move start that much later and draw what they
+ * draw alone. Any other such call draws the open calls first, and the latest offsets are bound
+ * once the open calls are drawn, refused or dropped. */
+static struct pipe_resource vbo[2] = {{.screen = &screen, .target = PIPE_BUFFER},
+                                      {.screen = &screen, .target = PIPE_BUFFER}};
+static void bind_vb(struct poulsback_context *c, unsigned n, unsigned resource, unsigned offset,
+                    bool user)
+{
+    struct pipe_vertex_buffer v[2] = {0};
+    for (unsigned i = 0; i < n; i++) {
+        v[i].is_user_buffer = user;
+        if (user)
+            v[i].buffer.user = vbo;
+        else
+            v[i].buffer.resource = &vbo[resource];
+        v[i].buffer_offset = offset;
+    }
+    vertex_buffers(&c->base, n, v);
+    CHECK(!c->error);
+}
+/* one polygon call opened: after ACT, the open call was drawn (and nothing else) or kept */
+static void opened(struct poulsback_context *c)
+{
+    /* the harness's state is checked once: a changed serial takes that answer again */
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    reset(c);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    CHECK(!got.draws && c->open.count == 1);
+}
+#define ENDED(c) CHECK(got.draws == 1 && !(c)->open.count && !(c)->open.shift && !(c)->error)
+#define STILL_OPEN(c) CHECK(!got.draws && (c)->open.count == 1 && !(c)->error)
+static void open_rebinds(struct poulsback_context *c)
+{
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->bound[RASTER]->u.raster.line_width = 1.0f;
+    struct pipe_vertex_element *e = &c->bound[ELEMENTS]->u.ve.element[0];
+    const struct pipe_vertex_element element_was = *e;
+    e->vertex_buffer_index = 0, e->src_stride = 16;
+    for (unsigned i = 0; i < 2; i++)
+        pipe_reference_init(&vbo[i].reference, 100);
+    CHECK(!poulsback_sampler_bank_create(&c->base, &c->samplers));
+    bind_vb(c, 1, 0, 0, false);
+    CHECK(vbo[0].reference.count == 101 && c->vb[0].buffer_offset == 0);
+
+    /* moved by 4 then 3 vertices: one open draw of the opening binding, the calls at 0, 4 and 7,
+     * the same indices as those three alone; then the latest offset is bound */
+    reset(c);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    bind_vb(c, 1, 0, 64, false);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    bind_vb(c, 1, 0, 64, false); /* not moved: kept, no shift */
+    bind_vb(c, 1, 0, 112, false);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    CHECK(!got.draws && c->open.count == 3 && c->open.shift == 7 && c->vb[0].buffer_offset == 0 &&
+          c->open.draw[1].start == 4 && c->open.draw[2].start == 7 &&
+          vbo[0].reference.count == 101);
+    hook(c);
+    CHECK(got.draws == 1 && !c->open.count && !c->open.shift && c->vb[0].buffer_offset == 112 &&
+          vbo[0].reference.count == 101);
+    {
+        const struct pipe_draw_info polygon = {.mode = MESA_PRIM_POLYGON, .instance_count = 1};
+        const struct pipe_draw_start_count_bias alone[3] = {{0, 4, 0}, {4, 4, 0}, {7, 4, 0}};
+        same_as_alone(c, &polygon, alone, 3, 3);
+    }
+    bind_vb(c, 1, 0, 0, false);
+
+    /* unchanged state calls keep the open call: views, samplers, constants, stencil, mask */
+    struct pipe_sampler_view templ = {.target = PIPE_TEXTURE_3D, .format = colour_image.format};
+    struct pipe_sampler_view *view = NULL, *empty[1] = {NULL};
+    static struct pipe_resource texture = {
+        .screen = &screen, .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_B8G8R8A8_UNORM};
+    pipe_reference_init(&texture.reference, 100);
+    CHECK(!poulsback_sampler_view_create(c->samplers, &texture, &templ, &view) && view);
+    const struct pipe_sampler_state sampler = {.min_img_filter = PIPE_TEX_FILTER_NEAREST};
+    void *state = NULL, *none[1] = {NULL};
+    CHECK(!poulsback_sampler_state_create(c->samplers, &sampler, &state) && state);
+    static uint32_t bytes[4] = {1, 2, 3, 4};
+    const struct pipe_constant_buffer cb = {.user_buffer = bytes, .buffer_size = sizeof(bytes)};
+    opened(c);
+    set_sampler_views(&c->base, MESA_SHADER_FRAGMENT, 0, 1, 0, empty);
+    bind_samplers(&c->base, MESA_SHADER_FRAGMENT, 0, 1, none);
+    stencil_ref(&c->base, c->stencil_ref);
+    sample_mask(&c->base, c->sample_mask);
+    STILL_OPEN(c);
+    /* a view, a sampler or constants that change it draw the open call first */
+    set_sampler_views(&c->base, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+    ENDED(c);
+    opened(c);
+    set_sampler_views(&c->base, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+    STILL_OPEN(c);
+    set_sampler_views(&c->base, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL); /* a trailing slot held */
+    ENDED(c);
+    opened(c);
+    bind_samplers(&c->base, MESA_SHADER_FRAGMENT, 0, 1, &state);
+    ENDED(c);
+    opened(c);
+    bind_samplers(&c->base, MESA_SHADER_FRAGMENT, 0, 1, &state);
+    STILL_OPEN(c);
+    constants(&c->base, MESA_SHADER_FRAGMENT, 0, &cb);
+    ENDED(c);
+    opened(c);
+    constants(&c->base, MESA_SHADER_FRAGMENT, 0, &cb);
+    STILL_OPEN(c);
+    bytes[3] = 5;
+    constants(&c->base, MESA_SHADER_FRAGMENT, 0, &cb);
+    ENDED(c);
+    opened(c);
+    struct pipe_stencil_ref ref = c->stencil_ref;
+    ref.ref_value[0] ^= 1u;
+    stencil_ref(&c->base, ref);
+    ENDED(c);
+    opened(c);
+    sample_mask(&c->base, c->sample_mask ^ 2u); /* a higher bit: sample 0 still drawn */
+    ENDED(c);
+    sample_mask(&c->base, c->sample_mask ^ 2u);
+    bind_samplers(&c->base, MESA_SHADER_FRAGMENT, 0, 1, none);
+    set_sampler_views(&c->base, MESA_SHADER_FRAGMENT, 0, 1, 0, empty);
+    constants(&c->base, MESA_SHADER_FRAGMENT, 0, NULL);
+
+    /* vertex-buffer calls that end the open call: another buffer, an offset of no whole vertex,
+     * offsets moved back, a user pointer, another count; each binds what it names */
+    opened(c);
+    bind_vb(c, 1, 1, 0, false);
+    ENDED(c);
+    CHECK(c->vb[0].buffer.resource == &vbo[1] && vbo[1].reference.count == 101 &&
+          vbo[0].reference.count == 100);
+    bind_vb(c, 1, 0, 32, false);
+    opened(c);
+    bind_vb(c, 1, 0, 40, false);
+    ENDED(c);
+    CHECK(c->vb[0].buffer_offset == 40);
+    opened(c);
+    bind_vb(c, 1, 0, 24, false);
+    ENDED(c);
+    CHECK(c->vb[0].buffer_offset == 24);
+    opened(c);
+    bind_vb(c, 1, 0, 40, true);
+    ENDED(c);
+    CHECK(c->vb[0].is_user_buffer && vbo[0].reference.count == 100);
+    bind_vb(c, 1, 0, 0, false);
+    opened(c);
+    bind_vb(c, 2, 0, 0, false);
+    ENDED(c);
+    CHECK(c->vb_count == 2);
+    bind_vb(c, 1, 0, 0, false);
+    /* a moved binding after a backwards move on top of an earlier shift ends it as well, and the
+     * offset bound is the call's, not the shifted one's */
+    opened(c);
+    bind_vb(c, 1, 0, 64, false);
+    STILL_OPEN(c);
+    bind_vb(c, 1, 0, 48, false);
+    ENDED(c);
+    CHECK(c->vb[0].buffer_offset == 48);
+    bind_vb(c, 1, 0, 0, false);
+    /* a buffer read per vertex by one element and as one row by another: a move would shift the
+     * one and not the other, so it ends them */
+    c->bound[ELEMENTS]->u.ve.count = 2;
+    c->bound[ELEMENTS]->u.ve.element[1] = *e;
+    c->bound[ELEMENTS]->u.ve.element[1].src_stride = 0;
+    c->bound[ELEMENTS]->u.ve.components[1] = c->bound[ELEMENTS]->u.ve.components[0];
+    opened(c);
+    bind_vb(c, 1, 0, 16, false);
+    ENDED(c);
+    c->bound[ELEMENTS]->u.ve.count = 1;
+    bind_vb(c, 1, 0, 0, false);
+
+    /* the absorbed offsets are bound whatever becomes of the open calls: drawn with a refused
+     * sub-draw (the shifted call fetches past the buffer), or dropped by an error */
+    buffer_rows = 8;
+    states[FS].u.fs.skipped = NULL;
+    reset(c);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    bind_vb(c, 1, 0, 64, false);
+    call(c, MESA_PRIM_POLYGON, 0, 4); /* rows 4..7 */
+    bind_vb(c, 1, 0, 128, false);
+    call(c, MESA_PRIM_POLYGON, 0, 4); /* rows 8..11 of 8: skipped */
+    hook(c);
+    CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6 && !c->error && !c->refusal &&
+          states[FS].u.fs.skipped && c->vb[0].buffer_offset == 128 && !c->open.shift);
+    buffer_rows = UINT32_MAX;
+    bind_vb(c, 1, 0, 0, false);
+    reset(c);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    bind_vb(c, 1, 0, 32, false);
+    c->error = -EIO;
+    poulsback_context_draw_close(c);
+    CHECK(!got.draws && !c->open.count && c->vb[0].buffer_offset == 32);
+    c->error = 0;
+
+    /* a call the summed shift would take past 32 bits draws the open calls first (stride 1) */
+    e->src_stride = 1;
+    bind_vb(c, 1, 0, 0, false);
+    reset(c);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    bind_vb(c, 1, 0, UINT_MAX - 2u, false);
+    CHECK(c->open.count == 1 && c->open.shift == UINT_MAX - 2u);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    CHECK(got.draws == 1 && c->open.count == 1 && !c->open.shift &&
+          c->vb[0].buffer_offset == UINT_MAX - 2u);
+    hook(c);
+    e->src_stride = 16;
+
+    vertex_buffers(&c->base, 0, NULL);
+    CHECK(vbo[0].reference.count == 100 && vbo[1].reference.count == 100);
+    CHECK(view->reference.count == 1);
+    view->reference.count = 0; /* the caller's last reference, as st's destroy hands it */
+    CHECK(!poulsback_sampler_view_destroy(&c->base, view));
+    CHECK(!poulsback_sampler_state_delete(c->samplers, state));
+    CHECK(!poulsback_sampler_bank_close(c->samplers) &&
+          !poulsback_sampler_bank_destroy(c->samplers));
+    c->samplers = NULL;
+    *e = element_was;
+    c->vb_count = 1;
+    drawing = NULL;
+}
+
+/* An open draw's sub-draws are several GL calls': one the GPU path refuses, or has no room for
+ * after its reclaim and split, is skipped and named as that call alone would be, and the calls
+ * before and after it are drawn with the indices they draw alone. One whose error stops the
+ * context ends the open draw. One call of several sub-draws is that many calls once it opened
+ * or joined; drawn directly it ends at its first refusal. */
+/* Calls whose vertices are user pointers (Mesa's client arrays): each call's rows, from its
+ * lowest to its highest vertex, and its indices into them are copied when it is made, so a
+ * user-pointer call of each state rebinding joins the open draw; it is drawn at the hook as one
+ * indexed call from the copies, whose rows are the rows the calls read. The opening binding stays
+ * bound while it is open, the latest one after. Rows past the u16 indices' reach, a buffer binding
+ * or another primitive class draw the open calls first; primitive restart and a robust context
+ * draw at once. */
+static void user_vb(struct poulsback_context *c, const void *rows)
+{
+    const struct pipe_vertex_buffer v = {.is_user_buffer = true, .buffer.user = rows};
+    vertex_buffers(&c->base, 1, &v);
+    CHECK(!c->error);
+}
+static void user_call(struct poulsback_context *c, unsigned size, const void *indices,
+                      unsigned start, unsigned count, int bias)
+{
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES,
+                                        .instance_count = 1,
+                                        .index_size = (uint8_t)size,
+                                        .has_user_indices = size != 0,
+                                        .index.user = indices};
+    const struct pipe_draw_start_count_bias d = {start, count, bias};
+    draw(&c->base, &info, 0, NULL, &d, 1);
+    CHECK(!c->error && !c->refusal);
+}
+/* every index the GPU got names a copied row equal to the source row the call's own index named */
+static void rows_match(const struct poulsback_context *c, uint32_t at, uint32_t n,
+                       const float (*src)[4], const uint32_t *source_rows)
+{
+    for (uint32_t i = 0; i < n; i++)
+        CHECK(!memcmp(c->open.row[0] + (size_t)got.value[at + i] * 16u, src[source_rows[i]], 16u));
+}
+static void open_user(struct poulsback_context *c)
+{
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->bound[RASTER]->u.raster.line_width = 1.0f;
+    struct pipe_vertex_element *e = &c->bound[ELEMENTS]->u.ve.element[0];
+    const struct pipe_vertex_element element_was = *e;
+    *e = (struct pipe_vertex_element){.src_stride = 16, .vertex_buffer_index = 0};
+    c->bound[ELEMENTS]->u.ve.bytes[0] = 16;
+    static float a[8][4], b[8][4];
+    for (unsigned i = 0; i < 8; i++)
+        for (unsigned k = 0; k < 4; k++)
+            a[i][k] = (float)(10 * i + k), b[i][k] = (float)(100 + 10 * i + k);
+    static const uint16_t quad[6] = {0, 1, 2, 2, 1, 3}, tail[3] = {1, 2, 3};
+
+    /* two indexed calls and an array call, each from its own pointer: one GPU draw at the hook,
+     * its rows the rows each call read; a write after a call returns is not drawn */
+    reset(c);
+    user_vb(c, a);
+    user_call(c, 2, quad, 0, 6, 0);
+    user_vb(c, b);
+    user_call(c, 2, tail, 0, 3, 0);
+    user_call(c, 0, NULL, 5, 3, 0);
+    CHECK(!got.draws && c->open.count == 3 && c->open.user && c->open.rows == 4u + 3u + 3u &&
+          c->vb[0].buffer.user == (const void *)a);
+    b[1][0] = -1.0f; /* after the call that read it: the copy keeps 110 */
+    hook(c);
+    /* drawn from the copies, the caller's pointer bound again after */
+    CHECK(got.draws == 1 && got.count[0] == 12 && !c->open.count && !c->open.user &&
+          drawn_user[0] == c->open.row[0] && c->vb[0].buffer.user == (const void *)b);
+    static const uint32_t merged[12] = {0, 1, 2, 2, 1, 3, 4, 5, 6, 7, 8, 9};
+    CHECK(!memcmp(got.value, merged, sizeof(merged)));
+    b[1][0] = 110.0f;
+    static const uint32_t from_a[6] = {0, 1, 2, 2, 1, 3}, from_b[6] = {1, 2, 3, 5, 6, 7};
+    rows_match(c, 0, 6, a, from_a);
+    rows_match(c, 6, 6, b, from_b);
+
+    /* an index bias moves the rows read: the copy starts at the lowest biased vertex */
+    reset(c);
+    user_vb(c, a);
+    user_call(c, 2, tail, 0, 3, 2);
+    hook(c);
+    static const uint32_t biased_rows[3] = {3, 4, 5};
+    CHECK(got.draws == 1 && got.count[0] == 3 && got.value[0] == 0 && got.value[2] == 2);
+    rows_match(c, 0, 3, a, biased_rows);
+
+    /* a buffer binding ends the open calls; so does another primitive class */
+    reset(c);
+    user_vb(c, a);
+    user_call(c, 2, quad, 0, 6, 0);
+    CHECK(!got.draws && c->open.user);
+    bind_vb(c, 1, 0, 0, false);
+    CHECK(got.draws == 1 && !c->open.count && !c->vb[0].is_user_buffer);
+    user_vb(c, a);
+    reset(c);
+    user_call(c, 2, quad, 0, 6, 0);
+    const struct pipe_draw_info lines = {.mode = MESA_PRIM_LINES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias two = {0, 2, 0};
+    draw(&c->base, &lines, 0, NULL, &two, 1);
+    CHECK(got.draws == 1 && c->open.count == 1 && c->open.user);
+    hook(c);
+    CHECK(got.draws == 2 && !c->open.count);
+
+    /* rows past the u16 indices' reach draw the open calls first and open again */
+    /* calls of 4,096 rows (64 KiB copies, the most one call copies) join up to the rows limit;
+     * the next one opens again; a call of more rows is drawn at once from the user's rows */
+    static float big[POULSBACK_OPEN_ROWS][4];
+    const unsigned chunk = POULSBACK_OPEN_CALL_BYTES / 16u;
+    reset(c);
+    user_vb(c, big);
+    for (unsigned i = 0; i < POULSBACK_OPEN_ROWS / chunk; i++)
+        user_call(c, 0, NULL, 0, chunk, 0);
+    CHECK(!got.draws && c->open.rows == POULSBACK_OPEN_ROWS);
+    user_call(c, 0, NULL, 0, chunk, 0);
+    /* the sixteen drawn (array sub-draws go alone: 4,095 vertices of triangles each) */
+    uint32_t drawn = 0;
+    for (uint32_t k = 0; k < got.draws; k++)
+        drawn += got.count[k];
+    CHECK(got.draws == POULSBACK_OPEN_ROWS / chunk && drawn == (chunk / 3u * 3u) * got.draws &&
+          c->open.count == 1 && c->open.rows == chunk);
+    const uint32_t before = got.draws;
+    user_call(c, 0, NULL, 0, chunk + 1u, 0);
+    CHECK(got.draws == before + 2u && !c->open.count && !c->open.user);
+
+    /* a sparse call (two indices 1,000 rows apart) is drawn at once, not copied */
+    static const uint16_t sparse[3] = {0, 1000, 500};
+    reset(c);
+    user_vb(c, big);
+    user_call(c, 2, sparse, 0, 3, 0);
+    CHECK(got.draws == 1 && !c->open.count && !c->open.user && c->open.rows == 0);
+
+    /* elements spanning more than their stride (overlapping rows) are drawn at once */
+    c->bound[ELEMENTS]->u.ve.bytes[0] = 20;
+    reset(c);
+    user_vb(c, a);
+    user_call(c, 2, quad, 0, 6, 0);
+    CHECK(got.draws == 1 && !c->open.count && !c->open.user);
+    c->bound[ELEMENTS]->u.ve.bytes[0] = 16;
+
+    /* indices that are no pointer (a no-error context) never open: nothing is read from them */
+    const struct pipe_draw_info no_indices = {.mode = MESA_PRIM_TRIANGLES,
+                                              .instance_count = 1,
+                                              .index_size = 2,
+                                              .has_user_indices = true};
+    reset(c);
+    user_vb(c, a);
+    draw(&c->base, &no_indices, 0, NULL, &(const struct pipe_draw_start_count_bias){0, 6, 0}, 1);
+    CHECK(!c->open.count && !c->open.user);
+    c->error = 0, c->refusal = NULL;
+
+    /* two buffers of their own strides, an element away from its row's start, a buffer offset,
+     * and one call of two sub-draws with byte indices and a bias: each buffer's rows copied from
+     * its own stride and offsets */
+    {
+        struct pipe_vertex_element *e1 = &c->bound[ELEMENTS]->u.ve.element[1];
+        const struct pipe_vertex_element e1_was = *e1;
+        const unsigned count_was = c->bound[ELEMENTS]->u.ve.count;
+        const uint32_t bytes1_was = c->bound[ELEMENTS]->u.ve.bytes[1];
+        *e = (struct pipe_vertex_element){
+            .src_offset = 4, .src_stride = 12, .vertex_buffer_index = 0};
+        *e1 = (struct pipe_vertex_element){.src_stride = 8, .vertex_buffer_index = 1};
+        c->bound[ELEMENTS]->u.ve.bytes[0] = 8, c->bound[ELEMENTS]->u.ve.bytes[1] = 4;
+        c->bound[ELEMENTS]->u.ve.count = 2;
+        static uint8_t p0[24 + 6 * 12], p1[6 * 8];
+        for (unsigned i = 0; i < sizeof(p0); i++)
+            p0[i] = (uint8_t)(i * 7u + 1u);
+        for (unsigned i = 0; i < sizeof(p1); i++)
+            p1[i] = (uint8_t)(i * 13u + 5u);
+        const struct pipe_vertex_buffer two[2] = {
+            {.is_user_buffer = true, .buffer_offset = 24, .buffer.user = p0},
+            {.is_user_buffer = true, .buffer.user = p1}};
+        static const uint8_t bytes_ix[6] = {0, 1, 2, 2, 3, 4};
+        const struct pipe_draw_info u8 = {.mode = MESA_PRIM_TRIANGLES,
+                                          .instance_count = 1,
+                                          .index_size = 1,
+                                          .has_user_indices = true,
+                                          .index.user = bytes_ix};
+        const struct pipe_draw_start_count_bias pair[2] = {{0, 3, 0}, {3, 3, 1}};
+        reset(c);
+        vertex_buffers(&c->base, 2, two);
+        draw(&c->base, &u8, 0, NULL, pair, 2);
+        CHECK(!c->error && !got.draws && c->open.count == 2 && c->open.rows == 6);
+        hook(c);
+        static const uint32_t six_rows[6] = {0, 1, 2, 3, 4, 5};
+        CHECK(got.draws == 1 && got.count[0] == 6 &&
+              !memcmp(got.value, six_rows, sizeof(six_rows)) && drawn_user[0] == c->open.row[0] &&
+              drawn_user[1] == c->open.row[1]);
+        for (unsigned r = 0; r < 6; r++)
+            CHECK(!memcmp(c->open.row[0] + r * 12u + 4u, p0 + 24u + r * 12u + 4u, 8u) &&
+                  !memcmp(c->open.row[1] + r * 8u, p1 + r * 8u, 4u));
+        *e1 = e1_was;
+        c->bound[ELEMENTS]->u.ve.count = count_was;
+        *e = (struct pipe_vertex_element){.src_stride = 16, .vertex_buffer_index = 0};
+        c->bound[ELEMENTS]->u.ve.bytes[0] = 16, c->bound[ELEMENTS]->u.ve.bytes[1] = bytes1_was;
+    }
+
+    /* lone calls (poulscube: one call a frame): after POULSBACK_USER_LONE user open draws of one
+     * call each, the next POULSBACK_USER_REST calls are drawn at once, not copied, then opening is
+     * tried again; a draw that merged two calls clears the count */
+    reset(c);
+    user_vb(c, a);
+    for (unsigned i = 0; i + 1u < POULSBACK_USER_LONE; i++) {
+        memset(&got, 0, sizeof(got));
+        user_call(c, 2, quad, 0, 6, 0);
+        CHECK(c->open.count == 1);
+        hook(c);
+    }
+    user_call(c, 2, quad, 0, 6, 0);
+    user_call(c, 2, tail, 0, 3, 0); /* two calls merged: the count starts again */
+    hook(c);
+    CHECK(c->user_lone == 0 && !c->user_rest);
+    for (unsigned i = 0; i < POULSBACK_USER_LONE; i++) {
+        memset(&got, 0, sizeof(got));
+        user_call(c, 2, quad, 0, 6, 0);
+        CHECK(c->open.count == 1);
+        hook(c);
+    }
+    CHECK(c->user_rest == POULSBACK_USER_REST);
+    for (unsigned i = 0; i < POULSBACK_USER_REST; i++) {
+        memset(&got, 0, sizeof(got));
+        user_call(c, 2, quad, 0, 6, 0);
+        CHECK(!c->open.count && !c->open.user && got.draws == 1);
+        hook(c); /* poulscube: a state change or a frame between its calls */
+        poulsback_context_frame_closed(c);
+    }
+    user_call(c, 2, quad, 0, 6, 0);
+    CHECK(c->open.count == 1 && c->open.user && !c->user_rest);
+    hook(c);
+    /* a mergeable burst after lone calls: the second skipped call on the same state in one frame
+     * ends the skip and opens, so the rest of the burst joins it (the retry above was lone 1) */
+    for (unsigned i = 0; i + 1u < POULSBACK_USER_LONE; i++) {
+        user_call(c, 2, quad, 0, 6, 0);
+        hook(c);
+    }
+    CHECK(c->user_rest == POULSBACK_USER_REST);
+    poulsback_context_frame_closed(c);
+    {
+        const uint32_t vb_before = (uint32_t)(uintptr_t)c->vb[0].buffer.user;
+        memset(&got, 0, sizeof(got));
+        user_call(c, 2, quad, 0, 6, 0); /* skipped: drawn at once, the binding unchanged */
+        CHECK(!c->open.count && got.draws == 1 && c->user_rest == POULSBACK_USER_REST - 1u);
+        CHECK((uint32_t)(uintptr_t)c->vb[0].buffer.user == vb_before);
+        user_call(c, 2, quad, 0, 6, 0); /* same state, same frame: would have joined */
+        CHECK(c->open.count == 1 && c->open.user && !c->user_rest && !c->user_lone);
+        user_call(c, 2, tail, 0, 3, 0);
+        CHECK(c->open.user && c->open.calls == 2);
+        hook(c);
+    }
+
+    /* drawn at once: primitive restart, a robust context */
+    const struct pipe_draw_info restart = {.mode = MESA_PRIM_TRIANGLES,
+                                           .instance_count = 1,
+                                           .index_size = 2,
+                                           .has_user_indices = true,
+                                           .primitive_restart = true,
+                                           .restart_index = 0xffff,
+                                           .index.user = quad};
+    const struct pipe_draw_start_count_bias six = {0, 6, 0};
+    reset(c);
+    draw(&c->base, &restart, 0, NULL, &six, 1);
+    CHECK(!c->open.count && !c->open.user);
+    c->robust_access = true;
+    reset(c);
+    user_call(c, 2, quad, 0, 6, 0);
+    CHECK(got.draws == 1 && !c->open.count && !c->open.user);
+    c->robust_access = false;
+
+    bind_vb(c, 1, 0, 0, false);
+    *e = element_was;
+    c->bound[ELEMENTS]->u.ve.bytes[0] = 0;
+    drawing = NULL;
+}
+static void open_refusals(struct poulsback_context *c)
+{
+    static uint32_t values[4096];
+    const char *const fetch = "a vertex fetch beyond its buffer";
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->bound[RASTER]->u.raster.line_width = 1.0f;
+    /* the second call fetches rows 60..67 of 64 and goes alone: the third is drawn after it */
+    const struct pipe_draw_info polygon = {.mode = MESA_PRIM_POLYGON, .instance_count = 1},
+                                fan = {.mode = MESA_PRIM_TRIANGLE_FAN, .instance_count = 1},
+                                triangles = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias apart[3] = {{0, 4, 0}, {60, 8, 0}, {4, 4, 0}};
+    buffer_rows = 64;
+    reset(c);
+    states[FS].u.fs.skipped = NULL;
+    for (unsigned i = 0; i < 3; i++)
+        draw(&c->base, &polygon, 0, NULL, &apart[i], 1);
+    CHECK(!got.draws && c->open.count == 3);
+    hook(c);
+    CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6);
+    CHECK(!c->error && !c->refusal && !c->open.count && states[FS].u.fs.skipped &&
+          !strcmp(states[FS].u.fs.skipped, fetch));
+    memcpy(values, got.value, 12 * sizeof(*values));
+    reset(c);
+    draw_call(c, &polygon, &apart[0], 1);
+    CHECK(gpu_draw(c, &polygon, NULL, &apart[1], 1, false) == -EOPNOTSUPP && !got.count[1]);
+    c->refusal = NULL;
+    draw_call(c, &polygon, &apart[2], 1);
+    CHECK(got.draws == 2 && !memcmp(values, got.value, 12 * sizeof(*values)));
+
+    /* three calls one index list takes (rows 0..11 of 10): the refused run goes as its
+     * sub-draws, the first and third drawn, the second skipped */
+    const struct pipe_draw_start_count_bias dense[3] = {{0, 4, 0}, {4, 8, 0}, {0, 4, 0}};
+    buffer_rows = 10;
+    reset(c);
+    states[FS].u.fs.skipped = NULL;
+    draw(&c->base, &polygon, 0, NULL, &dense[0], 1);
+    draw(&c->base, &polygon, 0, NULL, &dense[1], 1);
+    draw(&c->base, &fan, 0, NULL, &dense[2], 1);
+    CHECK(!got.draws && c->open.count == 3);
+    hook(c);
+    CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6);
+    CHECK(!c->error && !c->refusal && states[FS].u.fs.skipped &&
+          !strcmp(states[FS].u.fs.skipped, fetch));
+    memcpy(values, got.value, 12 * sizeof(*values));
+    reset(c);
+    draw_call(c, &polygon, &dense[0], 1);
+    draw_call(c, &fan, &dense[2], 1);
+    CHECK(got.draws == 2 && !memcmp(values, got.value, 12 * sizeof(*values)));
+    /* one call of the same sub-draws is one run, refused whole */
+    reset(c);
+    CHECK(gpu_draw(c, &polygon, NULL, dense, 3, false) == -EOPNOTSUPP && !got.draws);
+    c->refusal = NULL;
+    /* the same call through draw() opens: its sub-draws are three calls there (sub_draw_passed) */
+    reset(c);
+    states[FS].u.fs.skipped = NULL;
+    draw(&c->base, &polygon, 0, NULL, dense, 3);
+    CHECK(!got.draws && c->open.count == 3);
+    hook(c);
+    CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6 && !c->error && !c->refusal &&
+          states[FS].u.fs.skipped && !strcmp(states[FS].u.fs.skipped, fetch));
+    buffer_rows = UINT32_MAX;
+
+    /* a polygon whose single triangles find no stream room, between two calls of triangles that
+     * take the shared sequence: skipped and counted, the triangles drawn */
+    const struct pipe_draw_start_count_bias room[3] = {{0, 6, 0}, {6, 5, 0}, {11, 6, 0}};
+    const unsigned skips = c->capacity[CAPACITY_SKIP];
+    stream_cap = 4;
+    over_error = -ENOSPC;
+    reset(c);
+    draw(&c->base, &triangles, 0, NULL, &room[0], 1);
+    draw(&c->base, &polygon, 0, NULL, &room[1], 1);
+    draw(&c->base, &triangles, 0, NULL, &room[2], 1);
+    CHECK(!got.draws && c->open.count == 3);
+    hook(c);
+    stream_cap = UINT32_MAX;
+    CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6 && got.value[0] == 0 &&
+          got.value[6] == 11);
+    CHECK(!c->error && !c->refusal && c->capacity[CAPACITY_SKIP] == skips + 1u &&
+          !strcmp(states[FS].u.fs.skipped, "no room after reclaim and split"));
+    states[FS].u.fs.skipped = NULL;
+
+    /* an error that stops the context is no refusal: the second call's fetch fails with -EIO,
+     * the open draw ends there with the first call drawn and the third not */
+    lost_row = 67;
+    reset(c);
+    for (unsigned i = 0; i < 3; i++)
+        draw(&c->base, &polygon, 0, NULL, &apart[i], 1);
+    CHECK(!got.draws && c->open.count == 3 && !c->error);
+    hook(c);
+    CHECK(got.draws == 1 && got.count[0] == 6);
+    for (unsigned i = 0; i < 6; i++) /* the first call's rows */
+        CHECK(got.value[i] < 4);
+    CHECK(c->error == -EIO && !c->open.count && !states[FS].u.fs.skipped);
+    lost_row = UINT32_MAX;
+    c->error = 0;
+    c->refusal = NULL;
+    drawing = NULL;
+}
+
+/* draw()'s answers to a call's arguments, each over an open call: an indirect call and one that
+ * is instanced or of no list primitive are skipped and named after the open call is drawn, a
+ * call of no vertex is nothing and leaves the open call open when it is plain arrays, and a
+ * sub-draw that ends past 32 bits stops the context. */
+/* A line loop whose closing line spans more rows than a frame's vertex bytes copy: the split
+ * slices before it are drawn from the stream, the slice holding it gathers its own rows through
+ * the sequence (single_draw), and nothing is skipped (piglit long-line-loop). */
+static void gathered_slices(struct poulsback_context *c)
+{
+    const struct pipe_draw_info loop = {.mode = MESA_PRIM_LINE_LOOP};
+    const struct pipe_draw_start_count_bias rows = {0, 40, 0};
+    const unsigned skips = c->capacity[CAPACITY_SKIP];
+    span_rows = 24;
+    gathered = 0;
+    reset(c);
+    draw_call(c, &loop, &rows, 1);
+    span_rows = UINT32_MAX;
+    /* 80 line indices in two slices of 40: lines 0-19 (rows 0-20) and 20-39 with (39, 0) */
+    CHECK(got.draws == 2 && got.count[0] == 40 && got.count[1] == 40 && gathered == 1);
+    for (uint32_t i = 0; i < 40; i++)
+        CHECK(got.value[i] == (i + 1u) / 2u && got.value[40u + i] == i);
+    CHECK(gather_rows[0] == 20 && gather_rows[37] == 39 && gather_rows[38] == 39 &&
+          gather_rows[39] == 0 && c->capacity[CAPACITY_SKIP] == skips);
+}
+
+static void argument_outcomes(struct poulsback_context *c)
+{
+    static const struct pipe_draw_indirect_info indirect;
+    const char *const shape = "instancing, or a primitive other than points, lines or triangles";
+    const struct pipe_draw_start_count_bias d = {4, 4, 0}, none = {8, 0, 0},
+                                            past = {UINT_MAX, 2, 0};
+    const struct pipe_draw_info polygon = {.mode = MESA_PRIM_POLYGON, .instance_count = 1};
+    struct pipe_draw_info shapes[4] = {polygon, polygon, polygon, polygon};
+    shapes[0].instance_count = 2;
+    shapes[1].start_instance = 1;
+    shapes[2].index_size = 3;
+    shapes[3].mode = MESA_PRIM_LINES_ADJACENCY;
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->bound[RASTER]->u.raster.line_width = 1.0f;
+    for (unsigned k = 0; k < 6; k++) {
+        reset(c);
+        states[FS].u.fs.skipped = NULL;
+        call(c, MESA_PRIM_POLYGON, 0, 4);
+        CHECK(!got.draws && c->open.count == 1);
+        if (k < 2)
+            draw(&c->base, &polygon, 0, k ? NULL : &indirect, k ? NULL : &d, 1);
+        else
+            draw(&c->base, &shapes[k - 2], 0, NULL, &d, 1);
+        CHECK(got.draws == 1 && got.count[0] == 6 && !c->open.count && !c->error &&
+              states[FS].u.fs.skipped &&
+              !strcmp(states[FS].u.fs.skipped, k < 2 ? "an indirect draw" : shape));
+    }
+    /* no vertex: the open call stays open after plain arrays, and neither an instanced call
+     * without vertices nor a call without instances is refused */
+    reset(c);
+    states[FS].u.fs.skipped = NULL;
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    draw(&c->base, &polygon, 0, NULL, &none, 1);
+    CHECK(!got.draws && c->open.count == 1);
+    draw(&c->base, &shapes[0], 0, NULL, &none, 1);
+    shapes[0].instance_count = 0;
+    draw(&c->base, &shapes[0], 0, NULL, &d, 1);
+    hook(c);
+    CHECK(got.draws == 1 && got.count[0] == 6 && !states[FS].u.fs.skipped && !c->refusal &&
+          !c->error);
+    /* past 32 bits: the open call is drawn, then the context stops */
+    reset(c);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    draw(&c->base, &polygon, 0, NULL, &past, 1);
+    CHECK(got.draws == 1 && !c->open.count && c->error == -EINVAL);
+    c->error = 0;
+    drawing = NULL;
+}
+
+/* The context flags poulsback_context_create takes: robust buffer access (the screen's reset
+ * query lets dri pass it), alone and with debug and lose-context-on-reset, goes on to make the
+ * render (the fake's refusal ends the creation there); a flag it does not know is refused
+ * before anything is made, with robust access too. */
+static void context_flags(void)
+{
+    struct pipe_screen s = {0};
+    CHECK(!poulsback_fence_screen_init(&s));
+    render_creates = 0;
+    CHECK(!poulsback_context_create(&s, NULL, 0) && render_creates == 1);
+    CHECK(!poulsback_context_create(&s, NULL, PIPE_CONTEXT_ROBUST_BUFFER_ACCESS) &&
+          render_creates == 2);
+    CHECK(!poulsback_context_create(&s, NULL,
+                                    PIPE_CONTEXT_ROBUST_BUFFER_ACCESS | PIPE_CONTEXT_DEBUG |
+                                        PIPE_CONTEXT_LOSE_CONTEXT_ON_RESET) &&
+          render_creates == 3);
+    CHECK(!poulsback_context_create(&s, NULL, PIPE_CONTEXT_COMPUTE_ONLY) &&
+          !poulsback_context_create(&s, NULL,
+                                    PIPE_CONTEXT_ROBUST_BUFFER_ACCESS | PIPE_CONTEXT_PROTECTED) &&
+          !poulsback_context_create(&s, NULL, 1u << 31) && render_creates == 3);
+}
+
+/* the buffer the hooks below map: a fake storage map */
+static void *fake_buffer_map(struct pipe_context *p, struct pipe_resource *r, unsigned level,
+                             unsigned usage, const struct pipe_box *box, struct pipe_transfer **out)
+{
+    static uint8_t bytes[64];
+    (void)p, (void)level;
+    CHECK(transfers < ARRAY_SIZE(transfer));
+    transfer[transfers++] =
+        (struct fake_transfer){r, usage, (uint64_t)box->x, (uint64_t)box->x + (uint64_t)box->width};
+    *out = NULL;
+    return bytes;
+}
+static struct pipe_resource buffer = {.target = PIPE_BUFFER, .width0 = 64};
+/* Two open calls, then one hook: whether the open draw is still open after it. */
+static bool stays_open(struct poulsback_context *c, unsigned usage, int hook_kind)
+{
+    struct pipe_box box = {.width = 16, .height = 1, .depth = 1};
+    struct pipe_transfer *transfer;
+    reset(c);
+    transfers = 0;
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    call(c, MESA_PRIM_POLYGON, 4, 4);
+    CHECK(!got.draws && c->open.count == 2);
+    switch (hook_kind) {
+    case 0:
+        c->base.buffer_map(&c->base, &buffer, 0, usage, &box, &transfer);
+        break;
+    case 1:
+        c->base.invalidate_resource(&c->base, &buffer);
+        break;
+    default:
+        c->base.flush_resource(&c->base, &buffer);
+    }
+    const bool open = c->open.count == 2 && !got.draws;
+    if (!open)
+        CHECK(!c->open.count && got.draws == 1 && got.count[0] == 12);
+    else
+        hook(c);
+    return open;
+}
+/* The three map_buffer branches, invalidate_resource and flush_resource each
+ * draw the open calls first, except the unsynchronized map that keeps the storage of a buffer
+ * the open calls do not read. */
+static void close_points(struct poulsback_context *c)
+{
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->bound[RASTER]->u.raster.line_width = 1.0f;
+    c->buffer_map = fake_buffer_map;
+    c->base.buffer_map = map_buffer;
+    c->base.invalidate_resource = invalidate_resource;
+    c->base.flush_resource = flush_resource;
+    CHECK(stays_open(c, PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, 0));
+    CHECK(!stays_open(c, PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+                      0));
+    CHECK(!stays_open(c, PIPE_MAP_WRITE, 0));
+    CHECK(!stays_open(c, PIPE_MAP_READ, 0));
+    CHECK(!stays_open(c, 0, 1));
+    CHECK(!stays_open(c, 0, 2));
+    /* a map of the bytes the open calls fetch from their vertex buffer: drawn first, before it
+     * maps them (fake_elements_prepare) */
+    struct pipe_vertex_element *e = &c->bound[ELEMENTS]->u.ve.element[0];
+    e->src_stride = 16, c->bound[ELEMENTS]->u.ve.bytes[0] = 16;
+    c->vb[0].buffer.resource = &buffer;
+    CHECK(!stays_open(c, PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_RANGE, 0));
+    e->src_stride = 0, c->bound[ELEMENTS]->u.ve.bytes[0] = 0;
+    c->vb[0].buffer.resource = NULL;
+    transfers = 0;
+    drawing = NULL;
+}
+
+/* Mesa's vbo maps the tail of the vertex buffer it has just drawn from, unsynchronized and
+ * write-only, from the first byte past the vertices it drew, before the next hook: the open calls
+ * stay open (open_map_kept), are drawn beside that map (no byte they fetch is in it) and take the
+ * calls of the vertices written there once it is unmapped. A call whose vertices reach into a map
+ * still open does not join; a map that meets the bytes they fetch, may read, waits for the GPU
+ * (synchronized), discards the whole buffer or maps a constant buffer of theirs ends them. The
+ * bytes are fetched as the vertex elements do (16 per vertex, stride 16). */
+static void open_maps(struct poulsback_context *c)
+{
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->bound[RASTER]->u.raster.line_width = 1.0f;
+    c->buffer_map = fake_buffer_map;
+    c->base.buffer_map = map_buffer;
+    struct pipe_vertex_element *e = &c->bound[ELEMENTS]->u.ve.element[0];
+    const struct pipe_vertex_element element_was = *e;
+    e->vertex_buffer_index = 0, e->src_stride = 16, c->bound[ELEMENTS]->u.ve.bytes[0] = 16;
+    for (unsigned i = 0; i < 2; i++)
+        pipe_reference_init(&vbo[i].reference, 100);
+    bind_vb(c, 1, 0, 0, false);
+    struct pipe_transfer *t = NULL;
+    const unsigned tail = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_RANGE;
+#define MAP(resource, usage, from, bytes)                                                          \
+    c->base.buffer_map(&c->base, (resource), 0, (usage),                                           \
+                       &(struct pipe_box){.x = (from), .width = (bytes), .height = 1, .depth = 1}, \
+                       &t)
+
+    /* vertices 0..3 fetch [0, 64): the tail map from 64 keeps them; vertices 4..7 reach into it
+     * and do not join; the open calls are drawn first, beside the map */
+    transfers = 0;
+    opened(c);
+    CHECK(c->open.hull[0][0] == 0 && c->open.hull[0][1] == 64);
+    MAP(&vbo[0], tail, 64, 1024);
+    STILL_OPEN(c);
+    call(c, MESA_PRIM_POLYGON, 4, 4);
+    CHECK(got.draws == 1 && c->open.count == 1 && c->open.hull[0][0] == 64);
+    transfers = 0;
+    hook(c);
+    CHECK(got.draws == 2 && !c->open.count);
+
+    /* the vbo cycle: unmapped, the next vertices at the next offset join (16 bytes each), and the
+     * next tail map from 128 keeps them; a hook draws both calls beside it */
+    opened(c);
+    MAP(&vbo[0], tail, 64, 1024);
+    STILL_OPEN(c);
+    transfers = 0; /* unmapped */
+    bind_vb(c, 1, 0, 64, false);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    CHECK(!got.draws && c->open.count == 2 && c->open.shift == 4 && c->open.hull[0][1] == 128);
+    MAP(&vbo[0], tail, 128, 1024);
+    CHECK(!got.draws && c->open.count == 2);
+    /* a map of another buffer, even one that reads, is no fetch of theirs */
+    MAP(&vbo[1], PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED, 0, 64);
+    CHECK(!got.draws && c->open.count == 2);
+    hook(c);
+    CHECK(got.draws == 1 && got.count[0] == 12 && !c->open.count && c->vb[0].buffer_offset == 64);
+    transfers = 0;
+    bind_vb(c, 1, 0, 0, false);
+
+    /* each of these ends them first: a box meeting [0, 64) (one byte), a map that may read, a
+     * synchronized one, a whole discard, a constant buffer of theirs; then a map of the same box
+     * after an unmap is checked again */
+    static const struct {
+        unsigned usage;
+        int x;
+    } ends[] = {{tail, 63},
+                {PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, 64},
+                {PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, 64},
+                {PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 64}};
+    for (unsigned k = 0; k < ARRAY_SIZE(ends); k++) {
+        transfers = 0;
+        opened(c);
+        MAP(&vbo[0], ends[k].usage, ends[k].x, 64);
+        ENDED(c);
+    }
+    transfers = 0;
+    c->constant[1].resource = &vbo[0]; /* bound before they open: their state */
+    opened(c);
+    MAP(&vbo[0], tail, 64, 64);
+    ENDED(c);
+    c->constant[1].resource = NULL;
+    transfers = 0;
+    opened(c);
+    MAP(&vbo[0], tail, 64, 64);
+    STILL_OPEN(c);
+    transfers = 0; /* unmapped: the box is checked again at the next map */
+    MAP(&vbo[0], tail, 0, 64);
+    ENDED(c);
+#undef MAP
+    transfers = 0;
+    vertex_buffers(&c->base, 0, NULL);
+    CHECK(vbo[0].reference.count == 100);
+    *e = element_was, c->bound[ELEMENTS]->u.ve.bytes[0] = 0;
+    c->vb_count = 1;
+    drawing = NULL;
+}
+
+/* The box route's scan (docs/internals/mesa/resources.md#npot-repeat-inside-the-box): the s and t range of every
+ * vertex a call's sub-draws can fetch (arrays, indices with a bias), its cap, the elements it does
+ * not read and a NaN; and the texel-centre test on Quake's own coordinates (gl_mesh.c: (s + 0.5)
+ * / w in float) at the first and last centres of 296, 200 and 264 texels, 1/256 texel past them
+ * outside. */
+static void box_scan(void)
+{
+    static float st[64][2];
+    static uint16_t indices[6] = {3, 9, 4, 3, 4, 2};
+    struct poulsback_context *c = calloc(1, sizeof(*c));
+    struct state elements = {.kind = ELEMENTS};
+    float low[2], high[2];
+    uint32_t scanned = 0;
+    CHECK(c);
+    if (!c)
+        return;
+    for (unsigned v = 0; v < 64; v++)
+        st[v][0] = (float)v / 64.0f, st[v][1] = 1.0f - (float)v / 128.0f;
+    elements.u.ve.count = 2;
+    elements.u.ve.element[1] = (struct pipe_vertex_element){
+        .src_format = PIPE_FORMAT_R32G32_FLOAT, .src_stride = 8, .vertex_buffer_index = 0};
+    c->bound[ELEMENTS] = &elements;
+    c->vb_count = 1;
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = st};
+    const struct pipe_draw_info arrays = {.mode = MESA_PRIM_TRIANGLES},
+                                indexed = {.mode = MESA_PRIM_TRIANGLES,
+                                           .index_size = 2,
+                                           .has_user_indices = true,
+                                           .index.user = indices};
+    const struct pipe_draw_start_count_bias two[2] = {{4, 3}, {10, 6}}, biased[1] = {{0, 6, 20}};
+    CHECK(!poulsback_vertex_input_bounds(c, &arrays, two, 2, 1, 64, low, high, &scanned) &&
+          scanned == 9 && low[0] == st[4][0] && high[0] == st[15][0] && low[1] == st[15][1] &&
+          high[1] == st[4][1]);
+    CHECK(!poulsback_vertex_input_bounds(c, &indexed, biased, 1, 1, 64, low, high, &scanned) &&
+          scanned == 8 && low[0] == st[22][0] && high[0] == st[29][0]);
+    /* from a buffer: the scan asks for the rows it reads, [4 * 8, 15 * 8 + 8) */
+    c->vb[0] = (struct pipe_vertex_buffer){.buffer.resource = &vbo[0]};
+    fetch_data = st, fetch_first = UINT64_MAX, fetch_end = 0;
+    CHECK(!poulsback_vertex_input_bounds(c, &arrays, two, 2, 1, 64, low, high, &scanned) &&
+          scanned == 9 && low[0] == st[4][0] && high[0] == st[15][0] && fetch_first == 32 &&
+          fetch_end == 128);
+    fetch_data = NULL;
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = st};
+    CHECK(poulsback_vertex_input_bounds(c, &arrays, two, 2, 1, 8, low, high, &scanned) == -E2BIG);
+    st[12][1] = NAN;
+    CHECK(!poulsback_vertex_input_bounds(c, &arrays, two, 2, 1, 64, low, high, &scanned) &&
+          low[1] == -INFINITY && high[1] == INFINITY);
+    elements.u.ve.element[1].src_format = PIPE_FORMAT_R16G16_FLOAT;
+    CHECK(poulsback_vertex_input_bounds(c, &arrays, two, 2, 1, 64, low, high, &scanned) ==
+          -EOPNOTSUPP);
+    elements.u.ve.element[1].src_format = PIPE_FORMAT_R32G32_FLOAT;
+    elements.u.ve.element[1].instance_divisor = 1;
+    CHECK(poulsback_vertex_input_bounds(c, &arrays, two, 2, 1, 64, low, high, &scanned) ==
+          -EOPNOTSUPP);
+    free(c);
+    static const uint32_t sides[3] = {296, 200, 264};
+    for (unsigned k = 0; k < 3; k++) {
+        const uint32_t w = sides[k];
+        const float first = (0.0f + 0.5f) / (float)w, last = ((float)w - 1.0f + 0.5f) / (float)w,
+                    past = 1.0f / (256.0f * (float)w);
+        CHECK(centres_inside(first, last, w) && !centres_inside(first - past, last, w) &&
+              !centres_inside(first, last + past, w) && !centres_inside(NAN, last, w));
+    }
+}
+
+/* The covering first draw (docs/internals/mesa/frames.md#covering-first-draw) through the real
+ * gpu_draw and gpu_operation: the first operation of a frame no clear began asks its load for no
+ * colour (load_prepare then plans neither the load draw nor the sampled background) exactly when
+ * its draw writes every pixel of the target. mpv's pass into an uncleared 64 x 64 FBO (two
+ * triangles over [-1, 1]^2, from input 0) covers, as do its strip, fan and indexed forms, a
+ * larger quad, a flipped viewport and an X8 target under an RGB mask; each condition that leaves a pixel to
+ * the target keeps the load: blend, a scissor or viewport inside the target, discard, alpha test,
+ * a colour mask without a stored channel, a depth or stencil attachment the draw tests or
+ * writes (one it neither tests nor writes covers), culling, a half-target quad, two
+ * triangles over the same half, a vertex off the corners, a position that is not an input's,
+ * w = 0; and a cleared frame or one without a colour load asks for none. A capacity split after
+ * a reclaim draws the quad a triangle per operation, and no slice covers. */
+static int cover_call(struct poulsback_context *c, enum mesa_prim mode, unsigned count)
+{
+    const struct pipe_draw_info info = {.mode = mode, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, count, 0};
+    reset(c);
+    c->frame_cleared = false, c->color_load = true;
+    load_cover = -1;
+    draw_call(c, &info, &d, 1);
+    return load_cover;
+}
+static void cover_draws(struct poulsback_context *c, nir_shader *nir)
+{
+    static const float quad[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}},
+                       strip[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}},
+                       fan[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    static float xy[6][2];
+    const struct state elements_was = states[ELEMENTS];
+    const struct pipe_vertex_buffer vb_was = c->vb[0];
+    const bool cleared_was = c->frame_cleared, load_was = c->color_load;
+    struct pipe_rasterizer_state *r = &c->bound[RASTER]->u.raster;
+    struct pipe_blend_state *b = &c->bound[BLEND]->u.blend;
+    states[FS].u.fs.nir = nir;
+    states[ELEMENTS].u.ve.components[0] = 2;
+    states[ELEMENTS].u.ve.element[0] = (struct pipe_vertex_element){
+        .src_format = PIPE_FORMAT_R32G32_FLOAT, .src_stride = 8, .vertex_buffer_index = 0};
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = xy};
+    c->viewport =
+        (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
+    position_input = 0;
+    memcpy(xy, quad, sizeof(quad));
+
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 1);
+    memcpy(xy, strip, sizeof(strip));
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLE_STRIP, 4) == 1);
+    memcpy(xy, fan, sizeof(fan));
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLE_FAN, 4) == 1);
+    for (unsigned v = 0; v < 6; v++)
+        xy[v][0] = quad[v][0] * 3.0f, xy[v][1] = quad[v][1] * 3.0f;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 1);
+    /* two triangles whose off-target vertices (1.2, 5) and (5, 1.2) differ: a wedge from the
+     * (-1, -1) corner, around (0.9, 0), is in neither, so the load stays (clamped to the
+     * target both were its (1, 1) corner and the pair passed as one diagonal's halves) */
+    static const float wedge[6][2] = {{-1, -1}, {1.2f, 5}, {-1, 1}, {-1, -1}, {1, -1}, {5, 1.2f}};
+    memcpy(xy, wedge, sizeof(wedge));
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    memcpy(xy, quad, sizeof(quad));
+    c->viewport.scale[1] = -32;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 1);
+    c->viewport.scale[1] = 32;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 1);
+    /* a viewport inside the target clips and masks the draw, however far its quad reaches
+     * (window -16 to 80 around the 16 to 48 viewport): the border keeps its load */
+    for (unsigned v = 0; v < 6; v++)
+        xy[v][0] = quad[v][0] * 3.0f, xy[v][1] = quad[v][1] * 3.0f;
+    c->viewport.scale[0] = c->viewport.scale[1] = 16;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    c->viewport.scale[0] = c->viewport.scale[1] = 32;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 1);
+    memcpy(xy, quad, sizeof(quad));
+
+    /* indexed: the fan's four corners as two triangles */
+    static const uint16_t corners[6] = {0, 1, 2, 0, 2, 3};
+    memcpy(xy, fan, sizeof(fan));
+    reset(c);
+    c->frame_cleared = false, c->color_load = true, load_cover = -1;
+    draw_call(c,
+              &(struct pipe_draw_info){.mode = MESA_PRIM_TRIANGLES,
+                                       .index_size = 2,
+                                       .has_user_indices = true,
+                                       .index.user = corners,
+                                       .instance_count = 1},
+              &(struct pipe_draw_start_count_bias){0, 6, 0}, 1);
+    CHECK(load_cover == 1);
+
+    /* an open draw of a two-vertex strip (no primitive) and four TRIANGLES vertices at the
+     * strip's corners: its first drawn sub-draw is one triangle, read in its own mode, which
+     * covers nothing (the open draw's first mode, a strip, would read two halves) */
+    static const uint8_t open_modes[2] = {MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLES};
+    const struct pipe_draw_start_count_bias open_parts[2] = {{0, 2, 0}, {0, 4, 0}};
+    memcpy(xy, strip, sizeof(strip));
+    reset(c);
+    c->frame_cleared = false, c->color_load = true, load_cover = -1;
+    CHECK(gpu_draw(c,
+                   &(struct pipe_draw_info){.mode = MESA_PRIM_TRIANGLE_STRIP, .instance_count = 1},
+                   open_modes, open_parts, 2, false) == 1);
+    CHECK(load_cover == 0);
+    memcpy(xy, quad, sizeof(quad));
+
+    /* blend, logic op, alpha to coverage */
+    b->rt[0].blend_enable = 1;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    b->rt[0].blend_enable = 0, b->logicop_enable = 1;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    b->logicop_enable = 0, b->alpha_to_coverage = 1;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    b->alpha_to_coverage = 0;
+    /* a scissor inside the target; one over it */
+    r->scissor = 1;
+    c->scissor = (struct pipe_scissor_state){0, 0, 64, 63};
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    c->scissor.maxy = 64;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 1);
+    r->scissor = 0;
+    /* a viewport inside the target clips the quad */
+    c->viewport.scale[0] = 31;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    c->viewport.scale[0] = 32;
+    /* discard, alpha test */
+    nir->info.fs.uses_discard = true;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    nir->info.fs.uses_discard = false;
+    c->bound[DEPTH]->u.depth.alpha_enabled = 1;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    c->bound[DEPTH]->u.depth.alpha_enabled = 0;
+    /* an RGB mask keeps BGRA's alpha, not BGRX's */
+    b->rt[0].colormask = PIPE_MASK_RGB;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    c->fb.cbufs[0].format = PIPE_FORMAT_B8G8R8X8_UNORM;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 1);
+    b->rt[0].colormask = PIPE_MASK_R | PIPE_MASK_G | PIPE_MASK_A;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    c->fb.cbufs[0].format = colour_image.format;
+    b->rt[0].colormask = PIPE_MASK_RGBA;
+    /* a depth attachment the draw tests or writes (depth or stencil); one it neither tests nor
+     * writes (GstGL's convert pass into an FBO with its default depth) covers */
+    c->fb.zsbuf.texture = &colour_image;
+    struct pipe_depth_stencil_alpha_state *z = &c->bound[DEPTH]->u.depth;
+    const struct pipe_depth_stencil_alpha_state z_was = *z;
+    z->depth_enabled = 1;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    z->depth_enabled = 0, z->depth_writemask = 1;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    z->depth_writemask = 0, z->stencil[1].enabled = 1;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    *z = z_was;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 1);
+    c->fb.zsbuf.texture = NULL;
+    /* culling */
+    r->cull_face = PIPE_FACE_BACK;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    r->cull_face = PIPE_FACE_NONE;
+    /* half the target; both triangles over one half; a vertex off the corners */
+    for (unsigned v = 0; v < 6; v++)
+        xy[v][0] = quad[v][0] < 0 ? -1.0f : 0.0f;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    memcpy(xy, quad, sizeof(quad));
+    xy[5][0] = 1, xy[5][1] = -1; /* the second triangle over the first's corners */
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    memcpy(xy, quad, sizeof(quad));
+    xy[2][0] = 0.5f;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    memcpy(xy, quad, sizeof(quad));
+    /* not an input's position; w = 0; z outside the clip volume */
+    position_input = -1;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    position_input = 0;
+    position_zw[1] = 0.0f;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    position_zw[0] = 2.0f, position_zw[1] = 1.0f;
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 0);
+    position_zw[0] = 0.0f;
+    /* another count, lines */
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 3) == 0);
+    CHECK(cover_call(c, MESA_PRIM_LINES, 6) == 0);
+    /* a cleared frame, a frame without a colour load */
+    reset(c);
+    c->frame_cleared = true, c->color_load = true, load_cover = -1;
+    draw_call(c, &(struct pipe_draw_info){.mode = MESA_PRIM_TRIANGLES, .instance_count = 1},
+              &(struct pipe_draw_start_count_bias){0, 6, 0}, 1);
+    CHECK(load_cover == 0);
+    c->frame_cleared = false, c->color_load = false, load_cover = -1;
+    draw_call(c, &(struct pipe_draw_info){.mode = MESA_PRIM_TRIANGLES, .instance_count = 1},
+              &(struct pipe_draw_start_count_bias){0, 6, 0}, 1);
+    CHECK(load_cover == 0);
+
+    /* a capacity split after a reclaim draws the quad a triangle per operation: no slice covers
+     * the target, though the quad does (the quad, then its retry after the reclaim, find no room;
+     * the triangles do) */
+    const unsigned splits = c->capacity[CAPACITY_SPLIT], reclaims = c->capacity[CAPACITY_RECLAIM];
+    prepare_misses = 2;
+    cover_call(c, MESA_PRIM_TRIANGLES, 6);
+    CHECK(got.draws == 2 && got.count[0] == 3 && got.count[1] == 3 && !prepare_misses);
+    CHECK(c->capacity[CAPACITY_SPLIT] == splits + 1u &&
+          c->capacity[CAPACITY_RECLAIM] == reclaims + 1u);
+    CHECK(!got.cover[0] && !got.cover[1]);
+    /* the same quad whole covers */
+    CHECK(cover_call(c, MESA_PRIM_TRIANGLES, 6) == 1 && got.draws == 1 && got.cover[0]);
+
+    /* the later cases' fragment states have no NIR for a first draw's check */
+    c->frame_cleared = cleared_was, c->color_load = load_was;
+    position_input = -1;
+    states[FS].u.fs.nir = NULL;
+    states[ELEMENTS] = elements_was;
+    c->vb[0] = vb_was;
+    c->viewport = (struct pipe_viewport_state){0};
+}
+
+/* The box route through the real gpu_draw (docs/internals/mesa/resources.md#npot-repeat-inside-the-box):
+ * a unit is captured in the clamp form exactly when its coordinate carries the 1/128-texel bias.
+ * Units 0 and 1 read TEX0 and TEX1, copies of inputs 1 and 2 (or both TEX0); the sampler binding,
+ * the box texture test and the vertex program's link are fakes. Checked: in the box both units
+ * take the clamp form and the biased program with 1/(128 w), 1/(128 h) on their own coordinates;
+ * one vertex of input 2 out keeps unit 1 on the apron and its coordinate unbiased; two units on
+ * TEX0 at different sizes keep both off; a biased link failure keeps both off with the unbiased
+ * program; lines and GL_LINE polygons stay off, points and filled triangles qualify. */
+/* twin_draws: the fragment backend refuses the bound program's twin variant */
+static bool twin_bind_fails;
+/* The draws whose program asked for a truncation witness dword, and the programs the context
+ * reported truncated (the last one's name). */
+static unsigned witness_draws, truncated_reports;
+static char truncated_name[64];
+int fake_fragment_witness(struct poulsback_fragment *f, struct poulsback_ws_render *render)
+{
+    /* the real call without a render: -EINVAL exactly when the program has a witness dword */
+    (void)render;
+    witness_draws += poulsback_fragment_witness(f, NULL) == -EINVAL;
+    return 0;
+}
+void fake_loop_truncated(const char *program)
+{
+    truncated_reports++;
+    snprintf(truncated_name, sizeof(truncated_name), "%s", program);
+}
+const struct poulsback_frame_fragment *fake_fragment_draw(struct poulsback_fragment *f,
+                                                          const struct poulsback_fragment_state *st,
+                                                          const char **refusal)
+{
+    if (twin_bind_fails && f == states[FS].u.fs.twin_current) {
+        *refusal = "the twin variant (test)";
+        return NULL;
+    }
+    return poulsback_fragment_draw(f, st, refusal);
+}
+
+static nir_def *box_texel(nir_builder *b, nir_def *bary, unsigned unit, unsigned location,
+                          unsigned component)
+{
+    nir_def *uv = nir_load_interpolated_input(
+        b, 2, 32, bary, nir_imm_int(b, 0), .component = component, .dest_type = nir_type_float32,
+        .io_semantics = {.location = location, .num_slots = 1});
+    nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
+    tex->op = nir_texop_tex;
+    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    tex->coord_components = 2;
+    tex->dest_type = nir_type_float32;
+    tex->texture_index = tex->sampler_index = unit;
+    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+    nir_def_init(&tex->instr, &tex->def, 4, 32);
+    nir_builder_instr_insert(b, &tex->instr);
+    return &tex->def;
+}
+/* SHARED: both units read TEX0's s and t; PACKED: unit 1 reads TEX0's p and q */
+static struct poulsback_fragment *box_fragment(bool shared, bool packed)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "box");
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *c =
+        nir_fmul(&b, box_texel(&b, bary, 0, VARYING_SLOT_TEX0, 0),
+                 box_texel(&b, bary, 1, shared || packed ? VARYING_SLOT_TEX0 : VARYING_SLOT_TEX1,
+                           packed ? 2u : 0u));
+    nir_store_output(&b, c, nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    ralloc_free(b.shader);
+    CHECK(f && !refusal);
+    return f;
+}
+/* Unit 0 reads TEX0 and TEX1 (TWICE) or TEX0 * 0.5 (a computed coordinate), unit 1 reads TEX1. */
+static struct poulsback_fragment *npot_fragment(bool twice)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "npot");
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *c = nir_fmul(&b, box_texel(&b, bary, 0, VARYING_SLOT_TEX0, 0),
+                          box_texel(&b, bary, 1, VARYING_SLOT_TEX1, 0));
+    if (twice)
+        c = nir_fmul(&b, c, box_texel(&b, bary, 0, VARYING_SLOT_TEX1, 0));
+    else {
+        nir_def *uv = nir_load_interpolated_input(
+            &b, 2, 32, bary, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_TEX0, .num_slots = 1});
+        nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+        tex->op = nir_texop_tex;
+        tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+        tex->coord_components = 2;
+        tex->dest_type = nir_type_float32;
+        tex->texture_index = tex->sampler_index = 0;
+        tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_fmul_imm(&b, uv, 0.5));
+        nir_def_init(&tex->instr, &tex->def, 4, 32);
+        nir_builder_instr_insert(&b, &tex->instr);
+        c = nir_fmul(&b, c, &tex->def);
+    }
+    nir_store_output(&b, c, nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    ralloc_free(b.shader);
+    CHECK(f && !refusal);
+    return f;
+}
+/* One call of MODE over vertices 0..5: the units captured in the clamp form. */
+static uint32_t box_call(struct poulsback_context *c, enum mesa_prim mode)
+{
+    const struct pipe_draw_info info = {.mode = mode, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, 6, 0};
+    reset(c);
+    memset(&box.bias, 0xff, sizeof(box.bias));
+    box.capture_box = 0xffffffffu;
+    box.biased_calls = 0;
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    CHECK(got.draws >= 1 && box.capture_box != 0xffffffffu);
+    CHECK(got.program[0] == (box.biased_calls && !box.link_fails ? 2u : 1u));
+    return box.capture_box;
+}
+static uint32_t box_word(float x)
+{
+    uint32_t w;
+    memcpy(&w, &x, 4);
+    return w;
+}
+static void box_draws(struct poulsback_context *c)
+{
+    static float st[2][6][2];
+    struct poulsback_fragment *const f32 = states[FS].u.fs.backend;
+    struct poulsback_fragment *two = box_fragment(false, false),
+                              *shared = box_fragment(true, false),
+                              *packed = box_fragment(false, true);
+    const struct state elements_was = states[ELEMENTS];
+    const uint32_t vb_count = c->vb_count;
+    drawing = c;
+    /* texel centres of a 296 x 194 skin (unit 0) and a 200 x 194 one (unit 1) */
+    for (unsigned k = 0; k < 2; k++)
+        for (unsigned v = 0; v < 6; v++) {
+            const float w = k ? 200.0f : 296.0f;
+            st[k][v][0] = ((float)(v % 3 == 2 ? w - 1.0f : (float)v) + 0.5f) / w;
+            st[k][v][1] = ((float)(v % 2 ? 193.0f : 0.0f) + 0.5f) / 194.0f;
+        }
+    states[ELEMENTS].u.ve.count = 3;
+    for (unsigned k = 0; k < 3; k++) {
+        states[ELEMENTS].u.ve.components[k] = k ? 2 : 4;
+        states[ELEMENTS].u.ve.element[k] = (struct pipe_vertex_element){
+            .src_format = k ? PIPE_FORMAT_R32G32_FLOAT : PIPE_FORMAT_R32G32B32A32_FLOAT,
+            .src_stride = k ? 8u : 16u,
+            .vertex_buffer_index = k};
+    }
+    static float position[6][4];
+    c->vb_count = 3;
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = position};
+    c->vb[1] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = st[0]};
+    c->vb[2] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = st[1]};
+    c->bound[RASTER]->u.raster.line_width = 1.0f;
+    c->bound[RASTER]->u.raster.point_size = 1.0f;
+    box.input[0] = 1, box.input[1] = 2;
+    box.size[0][0] = 296, box.size[0][1] = 194, box.size[1][0] = 200, box.size[1][1] = 194;
+    states[FS].u.fs.backend = two;
+
+    /* in the box: both units, each coordinate biased by its own texture's size */
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 3u && box.biased_calls == 1);
+    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+    const uint32_t tcs = poulsback_fragment_tcs(draw_fragment(c, MESA_PRIM_TRIANGLES), tc);
+    CHECK(tcs == 2);
+    for (uint32_t t = 0; t < tcs; t++) {
+        const unsigned u = tc[t].location == VARYING_SLOT_TEX1;
+        CHECK(box.bias.word[t][0] == box_word(1.0f / (128.0f * (float)box.size[u][0])) &&
+              box.bias.word[t][1] == box_word(1.0f / (128.0f * (float)box.size[u][1])));
+    }
+    CHECK(box_call(c, MESA_PRIM_POINTS) == 3u);
+
+    /* one vertex of unit 1's coordinate 1/256 texel past its last centre: unit 1 on the apron,
+     * its coordinate unbiased; unit 0 keeps the clamp form and its bias */
+    const float keep = st[1][2][0];
+    st[1][2][0] = (199.5f + 1.0f / 256.0f) / 200.0f;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 1u && box.biased_calls == 1);
+    for (uint32_t t = 0; t < tcs; t++)
+        CHECK(tc[t].location == VARYING_SLOT_TEX1
+                  ? !box.bias.word[t][0] && !box.bias.word[t][1]
+                  : box.bias.word[t][0] == box_word(1.0f / (128.0f * 296.0f)));
+    st[1][2][0] = keep;
+
+    /* a biased link that fails: the unbiased program and both units on the apron */
+    box.link_fails = true;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1);
+    box.link_fails = false;
+
+    /* lines and polygons outlined (GL_LINE) end up to half a pixel past their vertices */
+    CHECK(box_call(c, MESA_PRIM_LINES) == 0 && !box.biased_calls);
+    c->bound[RASTER]->u.raster.fill_front = c->bound[RASTER]->u.raster.fill_back =
+        PIPE_POLYGON_MODE_LINE;
+    edges_ok = true;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && !box.biased_calls);
+    edges_ok = false;
+    c->bound[RASTER]->u.raster.fill_front = c->bound[RASTER]->u.raster.fill_back =
+        PIPE_POLYGON_MODE_FILL;
+
+    /* two units on TEX0 at different sizes: neither; at one size: both */
+    states[FS].u.fs.backend = shared;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && !box.biased_calls);
+    box.size[1][0] = 296;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 3u && box.biased_calls == 1);
+
+    /* the bias route (docs/internals/mesa/resources.md#linear-coordinate-bias): NPOT stride images under
+     * CLAMP_TO_EDGE take no words (USE maps their reads); POT ones take 1/128 texel on every axis
+     * of s, t, p and q, on lines too; TEX0 shared at two sizes takes none */
+    memset(box.size, 0, sizeof(box.size));
+    box.stride[0][0] = box.stride[0][1] = 160;
+    box.stride[1][0] = 100, box.stride[1][1] = 64;
+    states[FS].u.fs.backend = two;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && !box.biased_calls);
+    box.stride[0][0] = box.stride[0][1] = 128;
+    box.stride[1][0] = 256, box.stride[1][1] = 64;
+    for (unsigned lines = 0; lines < 2; lines++) {
+        CHECK(box_call(c, lines ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES) == 0 &&
+              box.biased_calls == 1);
+        for (uint32_t t = 0; t < tcs; t++) {
+            const bool tex1 = tc[t].location == VARYING_SLOT_TEX1;
+            CHECK(box.bias.word[t][0] == box_word(1.0f / (128.0f * (tex1 ? 256.0f : 128.0f))) &&
+                  box.bias.word[t][1] == box_word(1.0f / (128.0f * (tex1 ? 64.0f : 128.0f))));
+        }
+    }
+    states[FS].u.fs.backend = shared;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && !box.biased_calls);
+    /* a POT stride image on both units of the packed varying, split into two slots of TEX0
+     * (s, t, then p, q from its z): each slot's s and t */
+    box.stride[0][0] = box.stride[0][1] = box.stride[1][0] = box.stride[1][1] = 64;
+    states[FS].u.fs.backend = packed;
+    {
+        struct sgx535_vertex_tc ptc[SGX535_VERTEX_TCS];
+        CHECK(poulsback_fragment_tcs(packed, ptc) == 2 && ptc[0].components == 2 &&
+              ptc[1].components == 2 && ptc[0].location == VARYING_SLOT_TEX0 &&
+              ptc[1].location == (VARYING_SLOT_TEX0 | SGX535_VERTEX_FROM_Z));
+        const uint32_t w64 = box_word(1.0f / (128.0f * 64.0f));
+        CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1);
+        CHECK(box.bias.word[0][0] == w64 && box.bias.word[0][1] == w64 &&
+              box.bias.word[1][0] == w64 && box.bias.word[1][1] == w64 && !box.bias.word[0][2] &&
+              !box.bias.word[0][3] && !box.bias.word[1][2] && !box.bias.word[1][3]);
+    }
+    /* NPOT textures under CLAMP_TO_EDGE (poulsback_context_bias_texture) whose every read is the
+     * direct read of a slot the route biases: the USE map's bias as vertex words,
+     * sgx535_fs_npot_bias_steps(n) / (1024 n) on each NPOT axis and 0 on a POT one, and their
+     * reads drop the map and stay the PDS's (wlroots' tex_rgbx on a 1280 x 800 surface) */
+    memset(box.stride, 0, sizeof(box.stride));
+    box.npot[0][0] = 1280, box.npot[0][1] = 800;
+    box.npot[1][0] = 100, box.npot[1][1] = 64;
+    states[FS].u.fs.backend = two;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1);
+    CHECK(sgx535_fs_npot_bias_steps(1280) == 15u && sgx535_fs_npot_bias_steps(800) == 14u &&
+          sgx535_fs_npot_bias_steps(100) == 14u);
+    for (uint32_t t = 0; t < tcs; t++) {
+        const bool tex1 = tc[t].location == VARYING_SLOT_TEX1;
+        CHECK(box.bias.word[t][0] ==
+                  box_word(tex1 ? 14.0f / (1024.0f * 100.0f) : 15.0f / (1024.0f * 1280.0f)) &&
+              box.bias.word[t][1] == (tex1 ? 0u : box_word(14.0f / (1024.0f * 800.0f))));
+    }
+    CHECK(util_bitcount(got.texture_mask[0]) == 2u);
+    const uint32_t direct_instructions = got.instructions[0];
+    /* the biased link fails: the reads keep the map, which no PDS read has */
+    box.link_fails = true;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1 && !got.texture_mask[0] &&
+          got.instructions[0] > direct_instructions);
+    box.link_fails = false;
+    /* TEX0 shared at two sizes: no words, both units keep the map; at one size both take it */
+    states[FS].u.fs.backend = shared;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && !box.biased_calls && !got.texture_mask[0]);
+    box.npot[1][0] = 1280, box.npot[1][1] = 800;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1 &&
+          util_bitcount(got.texture_mask[0]) == 2u);
+    /* unit 0 also reads TEX1, which unit 1 reads at another size: unit 0 keeps the map, so
+     * neither slot takes words (TEX0's would add to the map) */
+    box.npot[1][0] = 100, box.npot[1][1] = 64;
+    {
+        struct poulsback_fragment *twice = npot_fragment(true), *computed = npot_fragment(false);
+        states[FS].u.fs.backend = twice;
+        CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && !box.biased_calls && !got.texture_mask[0]);
+        /* unit 0 at a coordinate the program computes keeps the map and TEX0 no words; unit 1's
+         * TEX1 still takes them and its read stays the PDS's */
+        states[FS].u.fs.backend = computed;
+        CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1);
+        struct sgx535_vertex_tc ctc[SGX535_VERTEX_TCS];
+        const uint32_t ctcs = poulsback_fragment_tcs(computed, ctc);
+        CHECK(ctcs == 2);
+        for (uint32_t t = 0; t < ctcs; t++)
+            CHECK(ctc[t].location == VARYING_SLOT_TEX1
+                      ? box.bias.word[t][0] == box_word(14.0f / (1024.0f * 100.0f)) &&
+                            !box.bias.word[t][1]
+                      : !box.bias.word[t][0] && !box.bias.word[t][1]);
+        CHECK(util_bitcount(got.texture_mask[0]) == 1u);
+        states[FS].u.fs.backend = two;
+        poulsback_fragment_destroy(twice);
+        poulsback_fragment_destroy(computed);
+    }
+    /* mpv's NV12 pass: luma and chroma packed into one varying, split into two slots of TEX0, an
+     * R8 1920 x 1080 and an R8G8 960 x 540 plane (poulsback_context_bias_texture admits both):
+     * each slot takes its own plane's words and both reads stay the PDS's */
+    box.npot[0][0] = 1920, box.npot[0][1] = 1080;
+    box.npot[1][0] = 960, box.npot[1][1] = 540;
+    states[FS].u.fs.backend = packed;
+    CHECK(sgx535_fs_npot_bias_steps(1920) == 15u && sgx535_fs_npot_bias_steps(1080) == 15u &&
+          sgx535_fs_npot_bias_steps(960) == 16u && sgx535_fs_npot_bias_steps(540) == 14u);
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1 &&
+          util_bitcount(got.texture_mask[0]) == 2u);
+    CHECK(box.bias.word[0][0] == box_word(15.0f / (1024.0f * 1920.0f)) &&
+          box.bias.word[0][1] == box_word(15.0f / (1024.0f * 1080.0f)) &&
+          box.bias.word[1][0] == box_word(16.0f / (1024.0f * 960.0f)) &&
+          box.bias.word[1][1] == box_word(14.0f / (1024.0f * 540.0f)) && !box.bias.word[0][2] &&
+          !box.bias.word[0][3] && !box.bias.word[1][2] && !box.bias.word[1][3]);
+    states[FS].u.fs.backend = two;
+    memset(box.npot, 0, sizeof(box.npot));
+
+    /* a box unit beside a bias unit: both biased in one link; when it fails, the box's alone */
+    states[FS].u.fs.backend = two;
+    box.size[0][0] = 296, box.size[0][1] = 194;
+    box.stride[0][0] = box.stride[0][1] = 0;
+    box.stride[1][0] = 256, box.stride[1][1] = 64;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 1u && box.biased_calls == 1);
+    for (uint32_t t = 0; t < tcs; t++)
+        CHECK(box.bias.word[t][0] ==
+              box_word(1.0f / (128.0f * (tc[t].location == VARYING_SLOT_TEX1 ? 256.0f : 296.0f))));
+    box.link_fails = true;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 2);
+    for (uint32_t t = 0; t < tcs; t++)
+        CHECK(tc[t].location == VARYING_SLOT_TEX1
+                  ? !box.bias.word[t][0] && !box.bias.word[t][1]
+                  : box.bias.word[t][0] == box_word(1.0f / (128.0f * 296.0f)));
+    box.link_fails = false;
+    memset(box.size, 0, sizeof(box.size));
+    memset(box.stride, 0, sizeof(box.stride));
+
+    /* a mip-filtered padded volume on unit 0: three sub-draws still merge into one run, which
+     * is charged the volume read once per part (each covers the target as a draw alone does) */
+    box.volume_mip = 1u;
+    /* the charge counts the draw mask's pixels: the 64 x 64 target's viewport */
+    const struct pipe_viewport_state viewport_was = c->viewport;
+    c->viewport =
+        (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
+    const struct pipe_draw_info volume_info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias one_part = {0, 3, 0};
+    const struct pipe_draw_start_count_bias three_parts[3] = {{0, 3, 0}, {3, 3, 0}, {6, 3, 0}};
+    reset(c);
+    c->loop_job = 0;
+    CHECK(gpu_draw(c, &volume_info, NULL, &one_part, 1, false) == 1 && !c->refusal && !c->error);
+    const uint64_t volume_one = c->loop_job;
+    CHECK(volume_one);
+    reset(c);
+    c->loop_job = 0;
+    CHECK(gpu_draw(c, &volume_info, NULL, three_parts, 3, false) == 1 && !c->refusal && !c->error);
+    CHECK(got.draws == 1 && c->loop_job == 3u * volume_one);
+    box.volume_mip = 0;
+    c->viewport = viewport_was;
+    c->loop_job = 0;
+
+    states[FS].u.fs.backend = f32;
+    states[ELEMENTS] = elements_was;
+    c->vb_count = vb_count;
+    memset(c->vb, 0, sizeof(c->vb));
+    poulsback_fragment_destroy(two);
+    poulsback_fragment_destroy(shared);
+    poulsback_fragment_destroy(packed);
+    drawing = NULL;
+}
+
+/* Coordinates of their own (docs/internals/mesa/resources.md#coordinates-of-their-own), through
+ * twin_prepare and the real gpu_draw: Mesa's external-image lowering of an NV12 read (GstGL's
+ * glimagesink on samplerExternalOES) reads TEX0 at unit 0 (the R8 1920 x 1080 luma plane) and
+ * unit 1 (the R8G8 960 x 540 chroma plane). The program alone biases neither and both keep the
+ * USE map; the variant gives unit 1 a slot of its own (TEX0, SGX535_VERTEX_TWIN), each slot its
+ * plane's words, and both reads stay the PDS's. GstGL's 2D convert (TEX0 times tex_scale0 at
+ * unit 0, times tex_scale1 at unit 1): both reads move, the first into TEX0's place (no other
+ * read keeps it), and the vertex program scales each by its uniforms. One size keeps the
+ * program; a scaled variant that does not link draws the program from then on. */
+static struct poulsback_fragment *scaled_fragment(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "convert");
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *uv = nir_load_interpolated_input(
+        &b, 2, 32, bary, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+    nir_def *texel[2];
+    for (unsigned u = 0; u < 2u; u++) {
+        nir_def *scale = nir_load_uniform(&b, 2, 32, nir_imm_int(&b, 0), .base = 2u * u, .range = 2,
+                                          .dest_type = nir_type_float32);
+        nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+        tex->op = nir_texop_tex;
+        tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+        tex->coord_components = 2;
+        tex->dest_type = nir_type_float32;
+        tex->texture_index = tex->sampler_index = u;
+        tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_fmul(&b, uv, scale));
+        nir_def_init(&tex->instr, &tex->def, 4, 32);
+        nir_builder_instr_insert(&b, &tex->instr);
+        texel[u] = &tex->def;
+    }
+    nir_store_output(&b, nir_fmul(&b, texel[0], texel[1]), nir_imm_int(&b, 0), .write_mask = 15,
+                     .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    ralloc_free(b.shader);
+    CHECK(f && !refusal);
+    return f;
+}
+/* Units 0 and 1 read LOCATION's s and t; with WIDE, nine more varyings (VAR0..VAR8) add into the
+ * colour, which leaves no TC slot free. */
+static struct poulsback_fragment *pair_fragment(unsigned location, bool wide)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "pair");
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *c =
+        nir_fmul(&b, box_texel(&b, bary, 0, location, 0), box_texel(&b, bary, 1, location, 0));
+    for (unsigned k = 0; wide && k < 9u; k++)
+        c = nir_fadd(&b, c,
+                     nir_load_interpolated_input(
+                         &b, 4, 32, bary, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+                         .io_semantics = {.location = VARYING_SLOT_VAR0 + k, .num_slots = 1}));
+    nir_store_output(&b, c, nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    ralloc_free(b.shader);
+    CHECK(f && !refusal);
+    return f;
+}
+/* The bound program's twin variants gone, the next frame open (a new variant spends fold_admit's
+ * token, one a frame). */
+static void twin_reset(void)
+{
+    for (unsigned k = 0; k < 2u; k++) {
+        poulsback_fragment_destroy(states[FS].u.fs.twin[k].fragment);
+        states[FS].u.fs.twin[k].fragment = NULL;
+        states[FS].u.fs.twin[k].refused_vs = NULL;
+        states[FS].u.fs.twin[k].used = false;
+    }
+    states[FS].u.fs.twin_next = 0;
+    open_frame++;
+}
+static uint32_t twin_call(struct poulsback_context *c)
+{
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, 6, 0};
+    reset(c);
+    memset(&box.bias, 0xff, sizeof(box.bias));
+    box.biased_calls = 0;
+    twin_prepare(c, MESA_PRIM_TRIANGLES);
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    states[FS].u.fs.twin_current = NULL;
+    return util_bitcount(got.texture_mask[0]);
+}
+static void twin_draws(struct poulsback_context *c)
+{
+    static float st[6][4];
+    static const float scale[4] = {1.0f, 1080.0f / 1088.0f, 0.5f, 0.25f};
+    struct poulsback_fragment *const f32 = states[FS].u.fs.backend;
+    struct poulsback_fragment *shared = box_fragment(true, false), *convert = scaled_fragment();
+    const struct state elements_was = states[ELEMENTS];
+    const uint32_t vb_count = c->vb_count;
+    drawing = c;
+    states[ELEMENTS].u.ve.count = 2;
+    for (unsigned k = 0; k < 2; k++) {
+        states[ELEMENTS].u.ve.components[k] = 4;
+        states[ELEMENTS].u.ve.element[k] =
+            (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                                         .src_stride = 16,
+                                         .vertex_buffer_index = k};
+    }
+    static float position[6][4];
+    c->vb_count = 2;
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = position};
+    c->vb[1] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = st};
+    box.npot[0][0] = 1920, box.npot[0][1] = 1080;
+    box.npot[1][0] = 960, box.npot[1][1] = 540;
+    const uint32_t luma[2] = {box_word(15.0f / (1024.0f * 1920.0f)),
+                              box_word(15.0f / (1024.0f * 1080.0f))},
+                   chroma[2] = {box_word(16.0f / (1024.0f * 960.0f)),
+                                box_word(14.0f / (1024.0f * 540.0f))};
+    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+
+    twin_reset();
+    /* the external read: the program alone keeps both maps, the variant takes both PDS reads */
+    states[FS].u.fs.backend = shared;
+    reset(c);
+    CHECK(gpu_draw(c, &(struct pipe_draw_info){.mode = MESA_PRIM_TRIANGLES, .instance_count = 1},
+                   NULL, &(struct pipe_draw_start_count_bias){0, 6, 0}, 1, false) == 1);
+    CHECK(!got.texture_mask[0]);
+    CHECK(twin_call(c) == 2u && box.biased_calls == 1 && !box.bias.scaled);
+    struct poulsback_fragment *twin = states[FS].u.fs.twin[0].fragment;
+    CHECK(twin && poulsback_fragment_tcs(twin, tc) == 2u && tc[0].location == VARYING_SLOT_TEX0 &&
+          tc[1].location == (VARYING_SLOT_TEX0 | SGX535_VERTEX_TWIN));
+    CHECK(box.bias.word[0][0] == luma[0] && box.bias.word[0][1] == luma[1] &&
+          box.bias.word[1][0] == chroma[0] && box.bias.word[1][1] == chroma[1]);
+    /* the next draw finds the variant; one size keeps the program */
+    CHECK(twin_call(c) == 2u && states[FS].u.fs.twin[0].fragment == twin &&
+          !states[FS].u.fs.twin[1].used);
+    box.npot[1][0] = 1920, box.npot[1][1] = 1080;
+    reset(c);
+    twin_prepare(c, MESA_PRIM_TRIANGLES);
+    CHECK(!states[FS].u.fs.twin_current);
+    box.npot[1][0] = 960, box.npot[1][1] = 540;
+
+    /* the 2D convert: without the variant neither read is the PDS's */
+    states[FS].u.fs.backend = convert;
+    c->constant[1].data = (uint8_t *)scale, c->constant[1].bytes = sizeof(scale);
+    /* one new variant a frame (fold_admit's token): in the frame of the last one the program
+     * draws and nothing is cached */
+    reset(c);
+    twin_prepare(c, MESA_PRIM_TRIANGLES);
+    CHECK(!states[FS].u.fs.twin_current && !states[FS].u.fs.twin[1].used);
+    open_frame++;
+    reset(c);
+    CHECK(gpu_draw(c, &(struct pipe_draw_info){.mode = MESA_PRIM_TRIANGLES, .instance_count = 1},
+                   NULL, &(struct pipe_draw_start_count_bias){0, 6, 0}, 1, false) == 1);
+    CHECK(!got.texture_mask[0]);
+    const uint32_t program_instructions = got.instructions[0];
+    CHECK(twin_call(c) == 2u && box.biased_calls == 2 && box.bias.scaled == 3u);
+    twin = states[FS].u.fs.twin[1].fragment;
+    CHECK(twin && poulsback_fragment_tcs(twin, tc) == 2u && tc[0].location == VARYING_SLOT_VAR0 &&
+          tc[1].location == (VARYING_SLOT_VAR0 | SGX535_VERTEX_TWIN));
+    CHECK(got.instructions[0] < program_instructions);
+    for (unsigned t = 0; t < 2u; t++)
+        CHECK(box.bias.scale[t][0] == box_word(scale[2u * t]) &&
+              box.bias.scale[t][1] == box_word(scale[2u * t + 1u]) &&
+              box.bias.word[t][0] == (t ? chroma : luma)[0] &&
+              box.bias.word[t][1] == (t ? chroma : luma)[1]);
+    /* other tex_scale values: the same variant, the draw's words */
+    static float rescale[4];
+    memcpy(rescale, scale, sizeof(rescale));
+    rescale[0] = 0.75f, rescale[3] = 0.125f;
+    c->constant[1].data = (uint8_t *)rescale;
+    CHECK(twin_call(c) == 2u && states[FS].u.fs.twin[1].fragment == twin &&
+          box.bias.scale[0][0] == box_word(0.75f) && box.bias.scale[1][1] == box_word(0.125f));
+    c->constant[1].data = (uint8_t *)scale;
+    /* the scaled link fails with the bound vertex program: the program draws, now and at its next
+     * draw; another vertex program takes the variant again */
+    box.link_fails = true;
+    twin_call(c);
+    CHECK(!got.texture_mask[0] && states[FS].u.fs.twin[1].fragment == twin &&
+          states[FS].u.fs.twin[1].refused_vs == states[VS].u.vs.gpu);
+    box.link_fails = false;
+    CHECK(twin_call(c) == 0u && !box.biased_calls);
+    struct poulsback_vertex_shader *const vs_was = states[VS].u.vs.gpu;
+    states[VS].u.vs.gpu = (struct poulsback_vertex_shader *)&states[FS];
+    CHECK(twin_call(c) == 2u);
+    states[VS].u.vs.gpu = vs_was;
+
+    /* POT stride images (256 x 256 and 128 x 128): the scaled reads move, 1/128 texel each */
+    twin_reset();
+    memset(box.npot, 0, sizeof(box.npot));
+    box.stride[0][0] = box.stride[0][1] = 256;
+    box.stride[1][0] = box.stride[1][1] = 128;
+    CHECK(twin_call(c) == 2u && box.bias.scaled == 3u &&
+          box.bias.word[0][0] == box_word(1.0f / (128.0f * 256.0f)) &&
+          box.bias.word[1][1] == box_word(1.0f / (128.0f * 128.0f)));
+    memset(box.stride, 0, sizeof(box.stride));
+    box.npot[0][0] = 1920, box.npot[0][1] = 1080;
+    box.npot[1][0] = 960, box.npot[1][1] = 540;
+
+    /* the fragment backend refuses the variant: the program draws (nothing skipped), and the
+     * grouping stays refused */
+    twin_reset();
+    states[FS].u.fs.backend = shared;
+    twin_bind_fails = true;
+    CHECK(twin_call(c) == 0u && got.draws == 1 && !states[FS].u.fs.twin[0].fragment &&
+          states[FS].u.fs.twin[0].used);
+    twin_bind_fails = false;
+    CHECK(twin_call(c) == 0u);
+
+    /* gl_PointCoord and the colour are no coordinates of their own: read at two sizes they keep
+     * the program (and its maps), on points too */
+    for (unsigned k = 0; k < 2u; k++) {
+        struct poulsback_fragment *f =
+            pair_fragment(k ? VARYING_SLOT_COL0 : VARYING_SLOT_PNTC, false);
+        CHECK(f && !poulsback_fragment_twin_candidates(f));
+        twin_reset();
+        states[FS].u.fs.backend = f;
+        reset(c);
+        twin_prepare(c, MESA_PRIM_POINTS);
+        CHECK(!states[FS].u.fs.twin_current && !states[FS].u.fs.twin[0].used);
+        poulsback_fragment_destroy(f);
+    }
+    /* no TC slot left (TEX0 and VAR0..VAR8): no variant, the program draws */
+    {
+        struct poulsback_fragment *f = pair_fragment(VARYING_SLOT_TEX0, true);
+        twin_reset();
+        states[FS].u.fs.backend = f;
+        CHECK(f && poulsback_fragment_tcs(f, tc) == 10u &&
+              poulsback_fragment_twin_candidates(f) == 3u);
+        CHECK(twin_call(c) == 0u && states[FS].u.fs.twin[0].used &&
+              !states[FS].u.fs.twin[0].fragment);
+        twin_reset();
+        states[FS].u.fs.backend = f32;
+        poulsback_fragment_destroy(f);
+    }
+
+    c->constant[1].data = NULL, c->constant[1].bytes = 0;
+    memset(box.npot, 0, sizeof(box.npot));
+    twin_reset();
+    states[FS].u.fs.backend = f32;
+    states[ELEMENTS] = elements_was;
+    c->vb_count = vb_count;
+    memset(c->vb, 0, sizeof(c->vb));
+    poulsback_fragment_destroy(shared);
+    poulsback_fragment_destroy(convert);
+    drawing = NULL;
+}
+
+/* ---- uniform-value variants (docs/internals/mesa/draw-state.md#uniform-value-variants) ---- */
+/* COL0, discarded where a bool (dword 0) holds and its alpha is below 1/2, then halved unless
+ * an int (dword 1) is 3. */
+static nir_shader *fold_program(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "fold");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *colour = nir_load_interpolated_input(
+        &b, 4, 32, bary, zero, .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_COL0, .num_slots = 1});
+    nir_def *test = nir_b2b1(
+        &b, nir_load_uniform(&b, 1, 32, zero, .base = 0, .range = 1, .dest_type = nir_type_bool32));
+    nir_if *nif =
+        nir_push_if(&b, nir_iand(&b, test, nir_flt_imm(&b, nir_channel(&b, colour, 3), 0.5)));
+    nir_demote(&b);
+    nir_pop_if(&b, nif);
+    nir_def *three = nir_ieq_imm(
+        &b, nir_load_uniform(&b, 1, 32, zero, .base = 1, .range = 1, .dest_type = nir_type_int32),
+        3);
+    nir_store_output(&b, nir_bcsel(&b, three, colour, nir_fmul_imm(&b, colour, 0.5)), zero,
+                     .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "fold");
+    return b.shader;
+}
+static void fold_slots_free(struct state *fs)
+{
+    for (unsigned k = 0; k < POULSBACK_FOLD_SLOTS; k++)
+        poulsback_fragment_destroy(fs->u.fs.fold_slot[k].fragment);
+    memset(fs->u.fs.fold_slot, 0, sizeof(fs->u.fs.fold_slot));
+    fs->u.fs.fold_last = fs->u.fs.fold_spent = 0;
+    fs->u.fs.fold_uses = fs->u.fs.fold_refill = fs->u.fs.fold_frame = 0;
+}
+static uint32_t fold_cb[2];
+/* One draw of a triangle from a user pointer (no open draw) in frame FRAME with the constants
+ * BOOL_WORD and INT_WORD: whether a variant was compiled for it. */
+static bool fold_draw(struct poulsback_context *c, uint64_t frame, uint32_t bool_word,
+                      uint32_t int_word)
+{
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, 3, 0};
+    const uint64_t compiled = states[FS].u.fs.fold_frame;
+    open_frame = frame;
+    fold_cb[0] = bool_word, fold_cb[1] = int_word;
+    draw(&c->base, &info, 0, NULL, &d, 1);
+    CHECK(!c->error && !states[FS].u.fs.fold_current);
+    return states[FS].u.fs.fold_frame != compiled;
+}
+/* A program whose guards test a bool and an int: the draws alternate variants with and without
+ * the discard (pass types 0 and 4) and every draw is drawn; a folded int is no SA word; ~0 and 1
+ * are one key; a key that changes on every draw compiles once a frame at most, 16 times from a
+ * full budget and then runs the program, and one compile per 64 frames after that; ten map
+ * changes (two keys each, twenty in all) each end on variants; a dword past the constant buffer
+ * leaves the draw to the program, refused as without folds. */
+static void fold_draws(struct poulsback_context *c)
+{
+    nir_shader *nir = fold_program();
+    const char *refusal = NULL;
+    const struct state saved = states[FS];
+    struct state *fs = &states[FS];
+    memset(&fs->u.fs, 0, sizeof(fs->u.fs));
+    fs->u.fs.nir = nir;
+    fs->u.fs.backend = poulsback_fragment_create(nir, true, &refusal);
+    CHECK(fs->u.fs.backend && !refusal);
+    fs->u.fs.folds = (uint8_t)poulsback_fragment_folds(fs->u.fs.backend, fs->u.fs.fold);
+    CHECK(fs->u.fs.folds == 2 && fs->u.fs.fold[0].dword == 0 && fs->u.fs.fold[0].kind == 2 &&
+          fs->u.fs.fold[1].dword == 1 && fs->u.fs.fold[1].kind == 1);
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->vb[0].is_user_buffer = true;
+    c->constant[1].data = (uint8_t *)fold_cb, c->constant[1].bytes = sizeof(fold_cb);
+
+    /* the guard off, on (~0), off, on (1): two compiles in two frames, then hits in one */
+    reset(c);
+    CHECK(fold_draw(c, 1, 0, 3) && fold_draw(c, 2, ~0u, 3));
+    CHECK(!fold_draw(c, 2, 0, 3) && !fold_draw(c, 2, 1, 3) && !fold_draw(c, 2, 0, 7));
+    CHECK(got.draws == 5 && got.pass[0] == 0 && got.pass[1] == 4 && got.pass[2] == 0 &&
+          got.pass[3] == 4 && got.fragment[0] == got.fragment[2] &&
+          got.fragment[1] == got.fragment[3] && got.fragment[0] != got.fragment[1]);
+    /* the fifth draw's key could not compile in frame 2: the program; then in frame 3 it does,
+     * and the other two keys still hit */
+    CHECK(got.pass[4] == 4 && got.fragment[4] != got.fragment[1]);
+    const uint64_t off = got.fragment[0], on = got.fragment[1], program = got.fragment[4];
+    reset(c);
+    CHECK(!fold_draw(c, 2, 0, 3) && fold_draw(c, 3, 0, 7) && !fold_draw(c, 3, 1, 3));
+    CHECK(got.draws == 3 && got.fragment[0] == off && got.fragment[2] == on && got.pass[1] == 0 &&
+          got.fragment[1] != program && got.fragment[1] != off);
+    /* the folded int is no SA word; the program uploads it (3.0) */
+    CHECK(!got.three[0] && !got.three[2]);
+    reset(c);
+    fs->u.fs.folds = 0;
+    fold_draw(c, 3, 0, 3);
+    fs->u.fs.folds = 2;
+    CHECK(got.draws == 1 && got.fragment[0] == program && got.three[0]);
+
+    /* an int that changes on every draw (six values, four slots): at most one compile a frame,
+     * sixteen from the full budget, then the program; one per 64 frames after */
+    fold_slots_free(fs);
+    unsigned compiles = 0;
+    for (uint64_t frame = 100; frame < 120; frame++) {
+        unsigned in_frame = 0, program_draws = 0;
+        reset(c);
+        for (unsigned k = 0; k < 6; k++)
+            in_frame += fold_draw(c, frame, 0, 10u + k);
+        CHECK(in_frame == (frame < 116 ? 1u : 0u) && got.draws == 6);
+        compiles += in_frame;
+        for (unsigned k = 0; k < 6; k++)
+            program_draws += got.pass[k] == 4; /* the program, discard and all */
+        CHECK(frame < 116 || program_draws == 2);
+    }
+    CHECK(compiles == 16);
+    /* the bucket empty: one token back per 64 frames, 640 frames ten compiles */
+    compiles = 0;
+    for (uint64_t frame = 120; frame < 120 + 640; frame++) {
+        reset(c);
+        for (unsigned k = 0; k < 6; k++)
+            compiles += fold_draw(c, frame, 0, 10u + k);
+    }
+    CHECK(compiles == 10);
+
+    /* ten maps of 300 frames, each with two keys of its own: every map ends on its variants */
+    for (unsigned map = 0; map < 10; map++) {
+        const uint64_t first = 1000 + 300u * map;
+        for (uint64_t frame = first; frame < first + 300; frame++) {
+            reset(c);
+            fold_draw(c, frame, 0, 100u + 2u * map);
+            fold_draw(c, frame, 0, 101u + 2u * map);
+        }
+        CHECK(got.draws == 2 && got.pass[0] == 0 && got.pass[1] == 0 &&
+              got.fragment[0] != got.fragment[1]);
+    }
+
+    /* the int's dword past the buffer: the program's own refusal, as without folds */
+    reset(c);
+    c->constant[1].bytes = 4;
+    fold_draw(c, 5000, 0, 3);
+    const char *folded = c->refusal;
+    const uint32_t drawn = got.draws;
+    fs->u.fs.folds = 0;
+    fold_draw(c, 5001, 0, 3);
+    CHECK(c->refusal && folded && !strcmp(folded, c->refusal) && drawn == got.draws && !drawn);
+
+    c->constant[1].data = NULL, c->constant[1].bytes = 0;
+    c->vb[0].is_user_buffer = false;
+    drawing = NULL;
+    fold_slots_free(fs);
+    poulsback_fragment_destroy(fs->u.fs.backend);
+    ralloc_free(nir);
+    states[FS] = saved;
+}
+
+/* QuakeSpasm 0.96.3's world guards on COL0 (test_blitter_fs.c quake_world has the textures):
+ * UseLightmapOnly (dword 6) replaces the colour, UseAlphaTest (2) discards below 0.666,
+ * UseLightmapWide (5) and UseOverbright (1) scale by 4 and 2, UseFullbrightTex (0) adds the
+ * colour's swizzle, then the fog of gl_Fog.density (4) towards the colour at 8-11; alpha at 3. */
+enum { FW_FULL, FW_OVER, FW_TEST, FW_ALPHA, FW_DENSITY, FW_WIDE, FW_ONLY, FW_FOG = 8 };
+static nir_def *fw_bool(nir_builder *b, unsigned dword)
+{
+    return nir_b2b1(b, nir_load_uniform(b, 1, 32, nir_imm_int(b, 0), .base = (int)dword, .range = 1,
+                                        .dest_type = nir_type_bool32));
+}
+static nir_def *fw_guard(nir_builder *b, unsigned dword, nir_def *colour)
+{
+    nir_if *nif = nir_push_if(b, fw_bool(b, dword));
+    nir_def *then;
+    if (dword == FW_ONLY)
+        then = nir_imm_vec4(b, 0.5f, 0.5f, 0.5f, 1.0f);
+    else if (dword == FW_FULL)
+        then = nir_fadd(b, colour, nir_swizzle(b, colour, (unsigned[]){2, 1, 0, 3}, 4));
+    else {
+        const float k = dword == FW_WIDE ? 4.0f : 2.0f;
+        then = nir_fmul(b, colour, nir_imm_vec4(b, k, k, k, 1.0f));
+    }
+    nir_push_else(b, nif);
+    nir_pop_if(b, nif);
+    return nir_if_phi(b, then, colour);
+}
+static nir_shader *fold_world_program(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "fold-world");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *colour = nir_load_interpolated_input(
+        &b, 4, 32, bary, zero, .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_COL0, .num_slots = 1});
+    colour = fw_guard(&b, FW_ONLY, colour);
+    nir_if *nif = nir_push_if(
+        &b, nir_iand(&b, fw_bool(&b, FW_TEST), nir_flt_imm(&b, nir_channel(&b, colour, 3), 0.666)));
+    nir_demote(&b);
+    nir_pop_if(&b, nif);
+    colour = fw_guard(&b, FW_WIDE, colour);
+    colour = fw_guard(&b, FW_OVER, colour);
+    colour = fw_guard(&b, FW_FULL, colour);
+    colour = nir_fsat(&b, colour);
+    nir_def *density = nir_load_uniform(&b, 1, 32, zero, .base = FW_DENSITY, .range = 1,
+                                        .dest_type = nir_type_float32);
+    nir_def *x =
+        nir_fmul(&b, nir_fmul(&b, nir_fneg(&b, density), density), nir_channel(&b, colour, 2));
+    nir_def *fog = nir_fsat(&b, nir_fexp2(&b, nir_fmul_imm(&b, x, M_LOG2E)));
+    colour = nir_flrp(&b,
+                      nir_load_uniform(&b, 4, 32, zero, .base = FW_FOG, .range = 4,
+                                       .dest_type = nir_type_float32),
+                      colour, nir_replicate(&b, fog, 4));
+    colour = nir_vector_insert_imm(&b, colour,
+                                   nir_load_uniform(&b, 1, 32, zero, .base = FW_ALPHA, .range = 1,
+                                                    .dest_type = nir_type_float32),
+                                   3);
+    nir_store_output(&b, colour, zero, .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "fold-world");
+    return b.shader;
+}
+/* A world frame's key mix (alpha test and fullbright on and off; lightmap, overbright and fog
+ * fixed), eight draws a frame: its four keys compile in its first four frames, one a frame, and
+ * then fit the four variants: no compile, no draw of the program and no variant replaced over
+ * the next 200 frames; each draw is opaque unless its alpha test is on. All six dwords are
+ * candidates. */
+static void fold_world_draws(struct poulsback_context *c)
+{
+    nir_shader *nir = fold_world_program();
+    const char *refusal = NULL;
+    const struct state saved = states[FS];
+    struct state *fs = &states[FS];
+    static uint32_t cb[12];
+    static const uint8_t mix[8][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1},
+                                      {1, 1}, {0, 0}, {0, 1}, {1, 0}};
+    memset(&fs->u.fs, 0, sizeof(fs->u.fs));
+    fs->u.fs.nir = nir;
+    fs->u.fs.backend = poulsback_fragment_create(nir, true, &refusal);
+    CHECK(fs->u.fs.backend && !refusal);
+    fs->u.fs.folds = (uint8_t)poulsback_fragment_folds(fs->u.fs.backend, fs->u.fs.fold);
+    CHECK(fs->u.fs.folds == 6 && fs->u.fs.fold[0].dword == FW_TEST);
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->vb[0].is_user_buffer = true;
+    c->constant[1].data = (uint8_t *)cb, c->constant[1].bytes = sizeof(cb);
+    memset(cb, 0, sizeof(cb));
+    cb[FW_OVER] = 1, cb[FW_ALPHA] = 0x3f800000u, cb[FW_DENSITY] = 0x3e800000u; /* 1.0, 0.25 */
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, 3, 0};
+    uint64_t variant[4] = {0};
+    unsigned compiles = 0;
+    for (uint64_t frame = 200; frame < 404; frame++) {
+        unsigned in_frame = 0;
+        reset(c);
+        open_frame = frame;
+        for (unsigned k = 0; k < 8; k++) {
+            const uint64_t compiled = fs->u.fs.fold_frame;
+            cb[FW_TEST] = mix[k][0], cb[FW_FULL] = mix[k][1] ? ~0u : 0u;
+            draw(&c->base, &info, 0, NULL, &d, 1);
+            CHECK(!c->error && !fs->u.fs.fold_current);
+            in_frame += fs->u.fs.fold_frame != compiled;
+        }
+        CHECK(in_frame == (frame < 204 ? 1u : 0u) && got.draws == 8);
+        compiles += in_frame;
+        if (frame < 204)
+            continue;
+        for (unsigned k = 0; k < 8; k++) {
+            const unsigned key = mix[k][0] | mix[k][1] << 1;
+            if (!variant[key])
+                variant[key] = got.fragment[k];
+            CHECK(got.fragment[k] == variant[key] && got.pass[k] == (mix[k][0] ? 4u : 0u));
+        }
+    }
+    /* the program itself, for its identity */
+    reset(c);
+    fs->u.fs.folds = 0;
+    draw(&c->base, &info, 0, NULL, &d, 1);
+    CHECK(!c->error && got.draws == 1 && got.pass[0] == 4);
+    CHECK(compiles == 4);
+    for (unsigned k = 0; k < 4; k++) {
+        CHECK(variant[k] && variant[k] != got.fragment[0]);
+        for (unsigned j = 0; j < k; j++)
+            CHECK(variant[j] != variant[k]);
+    }
+    for (unsigned k = 0; k < POULSBACK_FOLD_SLOTS; k++)
+        CHECK(fs->u.fs.fold_slot[k].fragment);
+
+    c->constant[1].data = NULL, c->constant[1].bytes = 0;
+    c->vb[0].is_user_buffer = false;
+    drawing = NULL;
+    fold_slots_free(fs);
+    poulsback_fragment_destroy(fs->u.fs.backend);
+    ralloc_free(nir);
+    states[FS] = saved;
+}
+
+/* A call's straight-line vertex code is charged to its job at SGX535_LOOP_JOB's rate, once per
+ * vertex invocation (gpu_draw): with the job SLACK short of full, a 6-vertex call of a program
+ * at the code cap passes it and starts another job; a short program's does not. */
+static void straight_line_split(struct poulsback_context *c)
+{
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, 6, 0};
+    const uint64_t slack = 6u * 1000u;
+    for (unsigned long_program = 0; long_program < 2u; long_program++) {
+        reset(c);
+        frame_draws = 1; /* the job holds a draw */
+        plain_instructions = long_program ? SGX535_VERTEX_MAX_CODE : 16u;
+        c->loop_job = SGX535_LOOP_JOB - slack;
+        const uint32_t splits = c->capacity[CAPACITY_LOOP];
+        CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+        CHECK(c->capacity[CAPACITY_LOOP] == splits + long_program);
+        /* the call's charge, 6 x the program's instructions, joins the job (this fixture's frame
+         * boundary keeps the sum; the real frame start clears it) */
+        CHECK(c->loop_job == SGX535_LOOP_JOB - slack + 6u * plain_instructions);
+    }
+    plain_instructions = 0;
+    c->loop_job = 0;
+}
+/* A discard after a loop of at most 20 rounds with a per-pixel exit: per-pixel flow refuses it, so
+ * it is unrolled (poulsback_fragment_unrolled). Its draw charges its whole program per target
+ * pixel to the job's loop sum (no loop cap stops it), its sub-draws never merge into one run, and
+ * a target where it passes SGX535_LOOP_BAND draws in bands of its rows. */
+static void unrolled_charge(struct poulsback_context *c)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "unrolled");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *exit_at = nir_load_interpolated_input(
+        &b, 1, 32, nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH), zero,
+        .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+    nir_variable *round = nir_local_variable_create(b.impl, glsl_int_type(), "round");
+    nir_variable *sum = nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+    nir_store_var(&b, round, zero, 1);
+    nir_store_var(&b, sum, nir_imm_float(&b, 0.0f), 1);
+    nir_push_loop(&b);
+    {
+        nir_def *i = nir_load_var(&b, round);
+        nir_break_if(&b, nir_ige_imm(&b, i, 20));
+        nir_break_if(&b, nir_fge(&b, nir_i2f32(&b, i), exit_at));
+        nir_store_var(&b, sum, nir_fadd_imm(&b, nir_load_var(&b, sum), 0.0625f), 1);
+        nir_store_var(&b, round, nir_iadd_imm(&b, i, 1), 1);
+    }
+    nir_pop_loop(&b, NULL);
+    nir_def *total = nir_load_var(&b, sum);
+    nir_terminate_if(&b, nir_flt_imm(&b, total, 0.25f));
+    nir_store_output(&b, nir_vec4(&b, total, total, total, nir_imm_float(&b, 1.0f)), zero,
+                     .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    CHECK(f && !refusal && poulsback_fragment_unrolled(f));
+    struct poulsback_fragment *saved = states[FS].u.fs.backend;
+    states[FS].u.fs.backend = f;
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, 3, 0};
+    c->viewport =
+        (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
+    reset(c);
+    c->loop_job = 0;
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    /* 64 x 64 pixels times the program's (unrolled: at least one instruction a round) */
+    CHECK(c->loop_job && c->loop_job % (64u * 64u) == 0 && c->loop_job / (64u * 64u) >= 20u);
+    /* three sub-draws stay three operations, each charged the whole target (a run would charge
+     * it once for all of them) */
+    const uint64_t one = c->loop_job;
+    const struct pipe_draw_start_count_bias three[3] = {{0, 3, 0}, {3, 3, 0}, {6, 3, 0}};
+    reset(c);
+    c->loop_job = 0;
+    CHECK(gpu_draw(c, &info, NULL, three, 3, false) == 1 && !c->refusal && !c->error);
+    CHECK(got.draws == 3 && c->loop_job == 3u * one);
+    /* a 4096 x 4096 target, where the program passes SGX535_LOOP_BAND: drawn in bands of
+     * even rows */
+    reset(c);
+    c->loop_job = 0;
+    c->fb.width = c->fb.height = 4096;
+    c->viewport =
+        (struct pipe_viewport_state){.scale = {2048, 2048, 0.5f}, .translate = {2048, 2048, 0.5f}};
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    CHECK(got.draws > 1 && got.mask_y0[0] == 0 && got.mask_y1[got.draws - 1] == 4096);
+    for (uint32_t k = 0; k < got.draws; k++)
+        CHECK(!(got.mask_y1[k] & 1) && (!k || got.mask_y0[k] == got.mask_y1[k - 1]) &&
+              (uint64_t)(got.mask_y1[k] - got.mask_y0[k]) * 4096u * got.instructions[k] <=
+                  SGX535_LOOP_BAND);
+    c->fb.width = c->fb.height = 64;
+    c->viewport =
+        (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
+    c->refusal = NULL;
+    states[FS].u.fs.backend = saved;
+    poulsback_fragment_destroy(f);
+    ralloc_free(b.shader);
+}
+
+/* A fragment program with ROUNDS chained multiply-adds of a varying outside any loop, and one
+ * loop (capped: no static bound, no per-pixel discard) of BODY more whose rounds a varying ends
+ * (LOOP BUDGET_VARYING: no known bound, per-pixel flow), the float uniform at dword 0
+ * (BUDGET_UNIFORM: a known bound) or a counter doubled up to that uniform (BUDGET_DOUBLING: no
+ * known bound, uniform flow). */
+enum { BUDGET_STRAIGHT, BUDGET_VARYING, BUDGET_UNIFORM, BUDGET_DOUBLING };
+static struct poulsback_fragment *budget_program(unsigned rounds, unsigned loop, unsigned body,
+                                                 nir_shader **out)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "budget");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *in = nir_load_interpolated_input(
+        &b, 1, 32, nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH), zero,
+        .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+    nir_def *total = in;
+    if (loop) {
+        nir_def *limit = loop == BUDGET_VARYING
+                             ? in
+                             : nir_load_uniform(&b, 1, 32, zero, .base = 0, .range = 4,
+                                                .dest_type = nir_type_float32);
+        nir_variable *x = nir_local_variable_create(b.impl, glsl_float_type(), "x");
+        nir_store_var(&b, x, nir_imm_float(&b, 1.0f), 1);
+        nir_variable *round = nir_local_variable_create(b.impl, glsl_int_type(), "round");
+        nir_variable *sum = nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+        nir_store_var(&b, round, zero, 1);
+        nir_store_var(&b, sum, nir_imm_float(&b, 0.0f), 1);
+        nir_push_loop(&b);
+        {
+            nir_def *i = nir_load_var(&b, round);
+            nir_def *counter = loop == BUDGET_DOUBLING ? nir_load_var(&b, x) : nir_i2f32(&b, i);
+            nir_break_if(&b, nir_fge(&b, counter, limit));
+            nir_store_var(&b, x, nir_fmul_imm(&b, nir_load_var(&b, x), 2.0f), 1);
+            nir_def *t = nir_fadd_imm(&b, nir_load_var(&b, sum), 0.0625f);
+            for (unsigned k = 0; k < body; k++)
+                t = nir_fadd(&b, nir_fmul(&b, t, in), in);
+            nir_store_var(&b, sum, t, 1);
+            nir_store_var(&b, round, nir_iadd_imm(&b, i, 1), 1);
+        }
+        nir_pop_loop(&b, NULL);
+        total = nir_load_var(&b, sum);
+    }
+    for (unsigned k = 0; k < rounds; k++)
+        total = nir_fadd(&b, nir_fmul(&b, total, in), in);
+    nir_store_output(&b, nir_vec4(&b, total, total, total, nir_imm_float(&b, 1.0f)), zero,
+                     .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    CHECK(f && !refusal && !poulsback_fragment_unrolled(f));
+    *out = b.shader;
+    return f;
+}
+/* A straight-line fragment program's code is charged per pixel of the draw mask; past
+ * SGX535_LOOP_BAND a full-target draw goes in bands of even rows, each its own operation within
+ * the band, which together cover the target once (as one uncharged operation it would run past
+ * 2 s at 1280 x 800 from about 933 instructions). A scissored draw's loop cap counts the
+ * scissor's pixels, not the target's, and at least SGX535_LOOP_N_OCC. A loop's draw past its cap
+ * is reported (docs/internals/compiler/index.md#truncation-reports): a known bound by the
+ * context, an unknown one through the witness dword. */
+static void fragment_budget(struct poulsback_context *c)
+{
+    struct poulsback_fragment *saved = states[FS].u.fs.backend;
+    const struct pipe_viewport_state full = {.scale = {640, 400, 0.5f},
+                                             .translate = {640, 400, 0.5f}};
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, 3, 0};
+    nir_shader *nir;
+    struct poulsback_fragment *heavy = budget_program(400, BUDGET_STRAIGHT, 0, &nir);
+    states[FS].u.fs.backend = heavy;
+    c->fb.width = 1280, c->fb.height = 800;
+    c->viewport = full;
+    reset(c);
+    c->loop_job = 0;
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    const uint32_t s = got.instructions[0];
+    CHECK(s >= 400u && (uint64_t)s * 1280u * 800u > SGX535_LOOP_BAND);
+    const uint32_t rows = (uint32_t)(SGX535_LOOP_BAND / ((uint64_t)s * 1280u) / 2u * 2u);
+    CHECK(got.draws == (800u + rows - 1u) / rows && got.mask_y0[0] == 0 &&
+          got.mask_y1[got.draws - 1] == 800);
+    uint64_t charged = 0;
+    for (uint32_t k = 0; k < got.draws; k++) {
+        CHECK(got.instructions[k] == s && (!k || got.mask_y0[k] == got.mask_y1[k - 1]) &&
+              (k + 1 == got.draws || got.mask_y1[k] == (int32_t)((k + 1) * rows)));
+        charged += (uint64_t)(got.mask_y1[k] - got.mask_y0[k]) * 1280u * s;
+    }
+    /* each band past SGX535_LOOP_SUMMED joins the sum (no split in this one-job fixture) */
+    CHECK(c->loop_job == charged);
+    poulsback_fragment_destroy(heavy);
+    ralloc_free(nir);
+
+    struct poulsback_fragment *looped = budget_program(0, BUDGET_VARYING, 0, &nir);
+    states[FS].u.fs.backend = looped;
+    reset(c);
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    const uint32_t k = poulsback_fragment_loop_instructions(looped); /* its bound variant's */
+    CHECK(k);
+    states[RASTER].u.raster.scissor = 1;
+    c->scissor = (struct pipe_scissor_state){.minx = 100, .miny = 200, .maxx = 164, .maxy = 264};
+    want_word = sgx535_loop_cap_word(64u * 64u, k);
+    CHECK(want_word != sgx535_loop_cap_word(1280u * 800u, k));
+    reset(c);
+    c->loop_job = 0;
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    CHECK(got.draws == 1 && got.want[0] && got.mask_y0[0] == 200 && got.mask_y1[0] == 264);
+    want_word = 0;
+    states[RASTER].u.raster.scissor = 0;
+    poulsback_fragment_destroy(looped);
+    ralloc_free(nir);
+
+    /* A 2 x 2 scissor's cap for a 1400-instruction loop body counts SGX535_LOOP_N_OCC = 16
+     * instances, not its 4 pixels: so few instances run each round slower than a full USE
+     * (docs/internals/compiler/index.md#the-per-draw-cap), and the cap of 4 would let this ALU
+     * body run to the job timeout. The count is asserted, not a model of the job's time; a cap
+     * of 4 instances (the budget over 4 K rounds) fails it. */
+    looped = budget_program(0, BUDGET_VARYING, 1400, &nir);
+    states[FS].u.fs.backend = looped;
+    reset(c);
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    const uint32_t body_k = poulsback_fragment_loop_instructions(looped);
+    const float four = (float)(SGX535_LOOP_BUDGET / (4u * body_k));
+    uint32_t four_word;
+    memcpy(&four_word, &four, sizeof(four_word));
+    CHECK(body_k >= 1400u && SGX535_LOOP_BUDGET / (4u * body_k) < 65536u);
+    want_word = sgx535_loop_cap_word(16u, body_k);
+    CHECK(want_word != four_word);
+    states[RASTER].u.raster.scissor = 1;
+    c->scissor = (struct pipe_scissor_state){.minx = 100, .miny = 200, .maxx = 102, .maxy = 202};
+    reset(c);
+    witness_draws = 0;
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    CHECK(got.draws == 1 && got.want[0]);
+    /* its varying bound is unknown, but its flow per-pixel: no witness dword, nothing reported */
+    CHECK(!witness_draws && !truncated_reports);
+    want_word = 0;
+    states[RASTER].u.raster.scissor = 0;
+    poulsback_fragment_destroy(looped);
+    ralloc_free(nir);
+
+    /* an unknown bound in uniform flow (a counter doubled up to a uniform): each draw takes the
+     * witness dword, and nothing is reported before it runs */
+    static float limit[4];
+    c->constant[1].data = (uint8_t *)limit, c->constant[1].bytes = sizeof(limit);
+    limit[0] = 1000.0f;
+    looped = budget_program(0, BUDGET_DOUBLING, 0, &nir);
+    states[FS].u.fs.backend = looped;
+    reset(c);
+    witness_draws = 0;
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    CHECK(witness_draws == 1 && !truncated_reports);
+    poulsback_fragment_destroy(looped);
+    ralloc_free(nir);
+
+    /* a known bound: the uniform's 1000 rounds pass the cap of 1280 x 800 pixels; each draw is
+     * reported truncated under the program's name (the counter's stderr line comes once,
+     * test_metrics), 2 rounds are not, and no draw takes a witness dword */
+    struct poulsback_fragment *bounded = budget_program(0, BUDGET_UNIFORM, 0, &nir);
+    states[FS].u.fs.backend = bounded;
+    limit[0] = 2.0f;
+    reset(c);
+    witness_draws = 0;
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    const uint32_t bounded_k = poulsback_fragment_loop_instructions(bounded);
+    CHECK(bounded_k && sgx535_loop_cap(1280u * 800u, bounded_k) < 1000u && !truncated_reports);
+    limit[0] = 1000.0f;
+    for (unsigned draws = 1; draws <= 2; draws++) {
+        reset(c);
+        CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+        CHECK(truncated_reports == draws &&
+              !strncmp(truncated_name, "fragment program budget (source ", 32));
+    }
+    CHECK(!witness_draws);
+    truncated_reports = 0;
+    c->constant[1].data = NULL, c->constant[1].bytes = 0;
+    poulsback_fragment_destroy(bounded);
+    ralloc_free(nir);
+    c->fb.width = c->fb.height = 64;
+    c->viewport =
+        (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
+    states[FS].u.fs.backend = saved;
+    reset(c);
+    c->loop_job = 0;
+}
+/* A call's vertex code outside the loops past SGX535_LOOP_VERTEX (1000 instructions times
+ * 70,002 or 60,000 vertices) goes in smaller slices, each below it; a loop's vertex
+ * program (its loops at the call's cap stay within the budget) draws whole. */
+static void vertex_budget(struct poulsback_context *c)
+{
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, 70002, 0};
+    plain_instructions = 1000u;
+    reset(c);
+    frame_draws = 0;
+    c->loop_job = 0;
+    const uint32_t split_count = c->capacity[CAPACITY_SPLIT];
+    CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+    uint32_t total = 0;
+    for (uint32_t k = 0; k < got.draws; k++) {
+        CHECK((uint64_t)got.count[k] * 1000u <= SGX535_LOOP_VERTEX);
+        total += got.count[k];
+    }
+    CHECK(got.draws == 3 && got.count[0] == 32766u && total == 70002u &&
+          c->capacity[CAPACITY_SPLIT] > split_count);
+    /* 60,000 vertices (16-bit indices fit) times 1000: two slices of 30,000, split directly with
+     * no reclaim (one operation before, its 60,000,000 charged as one draw) */
+    const struct pipe_draw_start_count_bias sixty = {0, 60000, 0};
+    reset(c);
+    c->loop_job = 0;
+    const uint32_t reclaimed = c->capacity[CAPACITY_RECLAIM];
+    CHECK(gpu_draw(c, &info, NULL, &sixty, 1, false) == 1 && !c->refusal && !c->error);
+    CHECK(got.draws == 2 && got.count[0] == 30000u && got.count[1] == 30000u &&
+          c->capacity[CAPACITY_RECLAIM] == reclaimed);
+    /* 600 vertices of a 40-instruction program, 10 of them a loop: one operation, no split */
+    const struct pipe_draw_start_count_bias small = {0, 600, 0};
+    plain_instructions = 40u;
+    vertex_loop_k = 10u;
+    reset(c);
+    c->loop_job = 0;
+    const uint32_t splits = c->capacity[CAPACITY_SPLIT], reclaims = c->capacity[CAPACITY_RECLAIM];
+    CHECK(gpu_draw(c, &info, NULL, &small, 1, false) == 1 && !c->refusal && !c->error);
+    CHECK(got.draws == 1 && got.count[0] == 600u && c->capacity[CAPACITY_SPLIT] == splits &&
+          c->capacity[CAPACITY_RECLAIM] == reclaims);
+    /* charged its loops at the cap and its 30 other instructions per vertex */
+    CHECK(c->loop_job >= 600u * 30u + 600u * 10u * sgx535_loop_cap(600u, 10u));
+    vertex_loop_k = 0;
+    plain_instructions = 0;
+    reset(c);
+    c->loop_job = 0;
+}
+
+/* A frame with a depth and stencil attachment whose F32Z split scratch the engine cannot make
+ * (about 1620 x 1620 and over with stencil) still splits at the job budget, through the
+ * attachment's own store (one D24 rounding per split), so no job's shading passes SGX535_LOOP_JOB.
+ * The draws are blended full-target quads of a summed program (each charged); the reference counts
+ * the pixel centres each triangle covers inside its draw mask (top-left rule), times the program's
+ * instructions, per job. The fixture has no scene depth target, so depth_split_ready() is false, as
+ * on a device for such a target. Without the attachment the same draws split as well, through the
+ * exact route. */
+#define JOB_QUADS 64u
+static float job_xy[6u * JOB_QUADS][2];
+static void blend_over(struct poulsback_context *c, bool on)
+{
+    struct pipe_blend_state *b = &c->bound[BLEND]->u.blend;
+    b->rt[0].blend_enable = on;
+    b->rt[0].rgb_func = b->rt[0].alpha_func = PIPE_BLEND_ADD;
+    b->rt[0].rgb_src_factor = b->rt[0].alpha_src_factor =
+        on ? PIPE_BLENDFACTOR_SRC_ALPHA : PIPE_BLENDFACTOR_ONE;
+    b->rt[0].rgb_dst_factor = b->rt[0].alpha_dst_factor =
+        on ? PIPE_BLENDFACTOR_INV_SRC_ALPHA : PIPE_BLENDFACTOR_ZERO;
+    c->state_serial++; /* the packed fragment state is cached per serial */
+}
+/* top-left rule: an edge from A to B (window y down, counter-clockwise inside) owns its pixel
+ * centres when it is a top or a left edge */
+static bool job_top_left(const float a[2], const float b[2])
+{
+    return (a[1] == b[1] && b[0] < a[0]) || b[1] < a[1];
+}
+static double job_edge(const float a[2], const float b[2], double x, double y)
+{
+    return ((double)b[0] - a[0]) * (y - a[1]) - ((double)b[1] - a[1]) * (x - a[0]);
+}
+/* the pixel centres of the window-space triangle T inside the box [x0, x1) x [y0, y1) */
+static uint64_t job_covered(const float t[3][2], int x0, int y0, int x1, int y1)
+{
+    float v[3][2];
+    memcpy(v, t, sizeof(v));
+    if (job_edge(v[0], v[1], v[2][0], v[2][1]) < 0) /* make it counter-clockwise */
+        for (unsigned a = 0; a < 2; a++) {
+            const float swap = v[1][a];
+            v[1][a] = v[2][a], v[2][a] = swap;
+        }
+    const float lo_x = MIN3(v[0][0], v[1][0], v[2][0]), hi_x = MAX3(v[0][0], v[1][0], v[2][0]);
+    const float lo_y = MIN3(v[0][1], v[1][1], v[2][1]), hi_y = MAX3(v[0][1], v[1][1], v[2][1]);
+    x0 = MAX2(x0, (int)floorf(lo_x)), x1 = MIN2(x1, (int)ceilf(hi_x) + 1);
+    y0 = MAX2(y0, (int)floorf(lo_y)), y1 = MIN2(y1, (int)ceilf(hi_y) + 1);
+    uint64_t n = 0;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) {
+            bool in = true;
+            for (unsigned e = 0; e < 3 && in; e++) {
+                const float *a = v[e], *b = v[(e + 1) % 3];
+                const double w = job_edge(a, b, x + 0.5, y + 0.5);
+                in = w > 0 || (w == 0 && job_top_left(a, b));
+            }
+            n += in;
+        }
+    return n;
+}
+/* the shading events of GPU draw I: the pixel centres its triangles (its index values into
+ * JOB_XY, window space by the viewport) cover inside its mask */
+static uint64_t job_events(const struct poulsback_context *c, uint32_t i)
+{
+    uint32_t base = 0;
+    for (uint32_t k = 0; k < i; k++)
+        base += got.count[k];
+    uint64_t n = 0;
+    for (uint32_t t = 0; t + 3u <= got.count[i]; t += 3u) {
+        float w[3][2];
+        for (unsigned v = 0; v < 3; v++) {
+            const uint32_t row = got.value[base + t + v];
+            CHECK(row < ARRAY_SIZE(job_xy));
+            for (unsigned a = 0; a < 2; a++)
+                w[v][a] = job_xy[row][a] * c->viewport.scale[a] + c->viewport.translate[a];
+        }
+        n += job_covered(w, got.mask_x0[i], got.mask_y0[i], got.mask_x1[i], got.mask_y1[i]);
+    }
+    return n;
+}
+/* the worst job's work: each GPU draw's shading events times PER_EVENT (0: its instructions) */
+static uint64_t job_worst(const struct poulsback_context *c, uint64_t per_event)
+{
+    uint64_t work = 0, worst = 0;
+    for (uint32_t i = 0; i < got.draws; i++) {
+        if (i && got.job[i] != got.job[i - 1])
+            work = 0;
+        work += job_events(c, i) * (per_event ? per_event : got.instructions[i]);
+        worst = MAX2(worst, work);
+    }
+    return worst;
+}
+static void job_split_rounded(struct poulsback_context *c)
+{
+    struct poulsback_fragment *saved = states[FS].u.fs.backend;
+    const struct state elements_was = states[ELEMENTS];
+    const struct pipe_vertex_buffer vb_was = c->vb[0];
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias quad = {0, 6, 0};
+    const uint64_t pixels = 1280u * 800u;
+    nir_shader *nir;
+    budget_ctx = c;
+    static const float full[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
+    for (uint32_t v = 0; v < ARRAY_SIZE(job_xy); v++)
+        job_xy[v][0] = full[v % 6u][0], job_xy[v][1] = full[v % 6u][1];
+    states[ELEMENTS].u.ve.components[0] = 2;
+    states[ELEMENTS].u.ve.element[0] = (struct pipe_vertex_element){
+        .src_format = PIPE_FORMAT_R32G32_FLOAT, .src_stride = 8, .vertex_buffer_index = 0};
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = job_xy};
+    position_input = 0;
+    c->fb.width = 1280, c->fb.height = 800;
+    c->viewport =
+        (struct pipe_viewport_state){.scale = {640, 400, 0.5f}, .translate = {640, 400, 0.5f}};
+    blend_over(c, true);
+    /* a straight program whose one full-target layer passes SGX535_LOOP_SUMMED (charged) but not
+     * SGX535_LOOP_BAND (one operation) */
+    struct poulsback_fragment *heavy = budget_program(57, BUDGET_STRAIGHT, 0, &nir);
+    states[FS].u.fs.backend = heavy;
+    reset(c);
+    CHECK(gpu_draw(c, &info, NULL, &quad, 1, false) == 1 && !c->refusal && !c->error);
+    const uint32_t h = got.instructions[0];
+    CHECK(got.pass[0] == 1u && job_events(c, 0) == pixels); /* translucent; the reference */
+    CHECK((uint64_t)h * pixels >= SGX535_LOOP_SUMMED && (uint64_t)h * pixels <= SGX535_LOOP_BAND);
+    /* enough layers for 2 s of shading in one job */
+    const uint32_t layers = (uint32_t)(2u * SGX535_LOOP_RATE / ((uint64_t)h * pixels)) + 1u;
+    CHECK(layers <= JOB_QUADS && layers <= ARRAY_SIZE(got.job));
+    static struct pipe_resource zs = {
+        .format = PIPE_FORMAT_Z24_UNORM_S8_UINT, .width0 = 1280, .height0 = 800};
+    for (unsigned with_zs = 0; with_zs < 2; with_zs++) {
+        c->fb.zsbuf = with_zs ? (struct pipe_surface){.texture = &zs, .format = zs.format}
+                              : (struct pipe_surface){0};
+        c->state_serial++;
+        reset(c);
+        c->loop_job = 0;
+        const uint32_t first = c->capacity[CAPACITY_LOOP];
+        for (uint32_t i = 0; i < layers; i++) {
+            const struct pipe_draw_start_count_bias d = {6u * i, 6, 0};
+            CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+        }
+        CHECK(got.draws == layers && c->capacity[CAPACITY_LOOP] > first);
+        CHECK(job_worst(c, 0) <= SGX535_LOOP_JOB);
+    }
+    c->fb.zsbuf = (struct pipe_surface){0};
+    c->state_serial++;
+    poulsback_fragment_destroy(heavy);
+    ralloc_free(nir);
+    blend_over(c, false);
+    budget_ctx = NULL;
+    position_input = -1;
+    states[ELEMENTS] = elements_was;
+    c->vb[0] = vb_was;
+    states[FS].u.fs.backend = saved;
+    reset(c);
+    c->loop_job = 0;
+}
+
+int main(void)
+{
+    nir_shader *nir;
+    struct poulsback_context *c = context(&nir);
+    /* GL_POLYGON from arrays: A + B (and the empty one) are a run, C's rows pass 16 bits (a
+     * rebase) and go alone, D + E are the next run */
+    const struct pipe_draw_info polygons = {.mode = MESA_PRIM_POLYGON};
+    const struct pipe_draw_start_count_bias calls[6] = {{0, 4},     {4, 5},  {9, 0},
+                                                        {70000, 4}, {20, 4}, {24, 4}};
+    reset(c);
+    draw_call(c, &polygons, calls, 6);
+    CHECK(got.draws == 3 && got.count[0] == 6u + 9u && got.count[1] == 6 && got.count[2] == 12);
+    CHECK(frame_draws == 3 && c->run_extra == 2 && !flushes);
+    same_as_alone(c, &polygons, calls, 6, 5);
+
+    /* A run the stream cannot take (its 30 index bytes; each sub-draw's 12 or 18 fit): -ENOSPC
+     * reclaims once per run, then its sub-draws go alone; -E2BIG reclaims nothing. */
+    const uint32_t reclaims = c->capacity[CAPACITY_RECLAIM];
+    stream_cap = 24;
+    over_error = -ENOSPC;
+    reset(c);
+    draw_call(c, &polygons, calls, 6);
+    CHECK(got.draws == 5 && c->capacity[CAPACITY_RECLAIM] == reclaims + 2u && !c->run_extra);
+    same_as_alone(c, &polygons, calls, 6, 5);
+    over_error = -E2BIG;
+    reset(c);
+    draw_call(c, &polygons, calls, 6);
+    CHECK(got.draws == 5 && c->capacity[CAPACITY_RECLAIM] == reclaims + 2u);
+    same_as_alone(c, &polygons, calls, 6, 5);
+    stream_cap = UINT32_MAX;
+    gathered_slices(c);
+
+    /* indexed triangles: a run per bias */
+    static const uint16_t words[12] = {0, 1, 2, 2, 1, 3, 0, 1, 2, 2, 1, 3};
+    const struct pipe_draw_info indexed = {.mode = MESA_PRIM_TRIANGLES,
+                                           .index_size = 2,
+                                           .has_user_indices = true,
+                                           .index.user = words};
+    const struct pipe_draw_start_count_bias biased[4] = {
+        {0, 3, 0}, {3, 3, 0}, {6, 3, 4}, {9, 3, 4}};
+    reset(c);
+    draw_call(c, &indexed, biased, 4);
+    CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6 && got.bias[0] == 0 &&
+          got.bias[1] == 4);
+    same_as_alone(c, &indexed, biased, 4, 4);
+    /* a robust context's sub-draws each read their own copy of the indices: no run, the same
+     * indices through gpu_operation */
+    uint32_t direct_values[12];
+    memcpy(direct_values, got.value, sizeof(direct_values));
+    c->robust_access = true;
+    reset(c);
+    draw_call(c, &indexed, biased, 4);
+    CHECK(got.draws == 4 && got.bias[0] == 0 && got.bias[3] == 4 &&
+          !memcmp(direct_values, got.value, sizeof(direct_values)));
+    c->robust_access = false;
+
+    /* POULSBACK_FRAME_WINDOW_DRAWS sub-draws a frame with runs: a run of four that would pass it
+     * ends the batch first; later sub-draws count the run's three extra ones */
+    const struct pipe_draw_start_count_bias four[4] = {{0, 4}, {4, 4}, {8, 4}, {12, 4}};
+    reset(c);
+    frame_draws = POULSBACK_FRAME_WINDOW_DRAWS - 2u; /* 1,084 + 4 > 1,086 */
+    draw_call(c, &polygons, four, 4);
+    CHECK(flushes == 1 && got.draws == 1 && frame_draws == 1 && c->run_extra == 3);
+    frame_draws = POULSBACK_FRAME_WINDOW_DRAWS - 4u; /* 1,082 + 3 + 1 fits */
+    draw_call(c, &polygons, four, 1);
+    CHECK(flushes == 1 && c->run_extra == 3);
+    frame_draws = POULSBACK_FRAME_WINDOW_DRAWS - 3u; /* 1,083 + 3 + 1 does not */
+    draw_call(c, &polygons, four, 1);
+    CHECK(flushes == 2 && frame_draws == 1 && !c->run_extra);
+    frame_draws = 1400; /* no runs: the TA window alone bounds the frame */
+    draw_call(c, &polygons, four, 1);
+    CHECK(flushes == 2 && frame_draws == 1401);
+
+    open_draws(c);
+    open_rebinds(c);
+    open_user(c);
+    open_refusals(c);
+    argument_outcomes(c);
+    context_flags();
+    close_points(c);
+    open_maps(c);
+    box_scan();
+    box_draws(c);
+    twin_draws(c);
+    cover_draws(c, nir);
+    fold_draws(c);
+    fold_world_draws(c);
+    straight_line_split(c);
+    unrolled_charge(c);
+    fragment_budget(c);
+    vertex_budget(c);
+    job_split_rounded(c);
+
+    poulsback_fragment_destroy(states[FS].u.fs.backend);
+    ralloc_free(nir);
+    free(c);
+    printf("poulsback-draw-runs: %u checks\n", checks);
+    return 0;
+}

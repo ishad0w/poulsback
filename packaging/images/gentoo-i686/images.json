@@ -1,0 +1,8 @@
+{
+  "stages": {
+    "image": "packaging",
+    "graphics_image": "sdk",
+    "apps_image": "apps"
+  },
+  "test": "image"
+}

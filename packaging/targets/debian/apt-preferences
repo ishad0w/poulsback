@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+Explanation: Installed by poulsback. The X server packages Poulsback builds come from
+Explanation: its repository (Release Origin: Poulsback) even when another configured
+Explanation: repository carries a higher version, such as antiX's XLibre server.
+Explanation: A priority below 1000 never downgrades an installed version.
+Package: xserver-xlibre-core xserver-xlibre-dev xserver-xlibre-input-libinput
+Pin: release o=Poulsback
+Pin-Priority: 990

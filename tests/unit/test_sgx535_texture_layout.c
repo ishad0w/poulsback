@@ -45,29 +45,22 @@ struct fmt {
     enum sgx535_texel_format format;
     uint32_t bytes, planes, element, block;
     enum sgx535_texture_hw_format hw;
-    bool depth;
 };
 
 static const struct fmt fmts[] = {
-    {SGX535_TEXEL_R8G8B8A8_UNORM, 4, 1, 4, 1, SGX535_TEXFORMAT_B8G8R8A8, false},
-    {SGX535_TEXEL_B8G8R8A8_UNORM, 4, 1, 4, 1, SGX535_TEXFORMAT_B8G8R8A8, false},
-    {SGX535_TEXEL_R8G8B8X8_UNORM, 4, 1, 4, 1, SGX535_TEXFORMAT_B8G8R8A8, false},
-    {SGX535_TEXEL_B8G8R8X8_UNORM, 4, 1, 4, 1, SGX535_TEXFORMAT_B8G8R8A8, false},
-    {SGX535_TEXEL_B5G6R5_UNORM, 2, 1, 2, 1, SGX535_TEXFORMAT_R5G6B5, false},
-    {SGX535_TEXEL_B4G4R4A4_UNORM, 2, 1, 2, 1, SGX535_TEXFORMAT_A4R4G4B4, false},
-    {SGX535_TEXEL_A4B4G4R4_UNORM, 2, 1, 2, 1, SGX535_TEXFORMAT_A4R4G4B4, false},
-    {SGX535_TEXEL_B5G5R5A1_UNORM, 2, 1, 2, 1, SGX535_TEXFORMAT_A1R5G5B5, false},
-    {SGX535_TEXEL_A1B5G5R5_UNORM, 2, 1, 2, 1, SGX535_TEXFORMAT_A1R5G5B5, false},
-    {SGX535_TEXEL_U8, 1, 1, 1, 1, SGX535_TEXFORMAT_U8, false},
-    {SGX535_TEXEL_U8U8, 2, 1, 2, 1, SGX535_TEXFORMAT_U88, false},
-    {SGX535_TEXEL_Z16_UNORM, 2, 1, 2, 1, SGX535_TEXFORMAT_U16, true},
-    {SGX535_TEXEL_Z24X8_UNORM, 4, 1, 4, 1, SGX535_TEXFORMAT_F32, true},
-    {SGX535_TEXEL_Z32_FLOAT, 4, 1, 4, 1, SGX535_TEXFORMAT_F32, true},
-    {SGX535_TEXEL_R16G16B16A16_FLOAT, 8, 2, 4, 1, SGX535_TEXFORMAT_F1616, false},
-    {SGX535_TEXEL_R32G32B32A32_FLOAT, 16, 4, 4, 1, SGX535_TEXFORMAT_F32, false},
-    {SGX535_TEXEL_DXT1, 8, 1, 8, 4, SGX535_TEXFORMAT_DXT1, false},
-    {SGX535_TEXEL_DXT3, 16, 1, 16, 4, SGX535_TEXFORMAT_DXT3, false},
-    {SGX535_TEXEL_DXT5, 16, 1, 16, 4, SGX535_TEXFORMAT_DXT5, false},
+    {SGX535_TEXEL_R8G8B8A8_UNORM, 4, 1, 4, 1, SGX535_TEXFORMAT_B8G8R8A8},
+    {SGX535_TEXEL_B8G8R8A8_UNORM, 4, 1, 4, 1, SGX535_TEXFORMAT_B8G8R8A8},
+    {SGX535_TEXEL_B8G8R8X8_UNORM, 4, 1, 4, 1, SGX535_TEXFORMAT_B8G8R8A8},
+    {SGX535_TEXEL_B5G6R5_UNORM, 2, 1, 2, 1, SGX535_TEXFORMAT_R5G6B5},
+    {SGX535_TEXEL_B4G4R4A4_UNORM, 2, 1, 2, 1, SGX535_TEXFORMAT_A4R4G4B4},
+    {SGX535_TEXEL_B5G5R5A1_UNORM, 2, 1, 2, 1, SGX535_TEXFORMAT_A1R5G5B5},
+    {SGX535_TEXEL_U8, 1, 1, 1, 1, SGX535_TEXFORMAT_U8},
+    {SGX535_TEXEL_U8U8, 2, 1, 2, 1, SGX535_TEXFORMAT_U88},
+    {SGX535_TEXEL_R16G16B16A16_FLOAT, 8, 2, 4, 1, SGX535_TEXFORMAT_F1616},
+    {SGX535_TEXEL_R32G32B32A32_FLOAT, 16, 4, 4, 1, SGX535_TEXFORMAT_F32},
+    {SGX535_TEXEL_DXT1, 8, 1, 8, 4, SGX535_TEXFORMAT_DXT1},
+    {SGX535_TEXEL_DXT3, 16, 1, 16, 4, SGX535_TEXFORMAT_DXT3},
+    {SGX535_TEXEL_DXT5, 16, 1, 16, 4, SGX535_TEXFORMAT_DXT5},
 };
 #define NFMTS (sizeof(fmts) / sizeof(fmts[0]))
 
@@ -104,6 +97,9 @@ static uint32_t model_offset(const struct sgx535_texture_layout *l, const struct
             off += bytes;
         face_bytes += bytes;
     }
+    if (l->target == SGX535_TEXTURE_CUBE && l->levels > 1 &&
+        l->width > (f->element == 1 || f->block > 1 ? 16 : 8))
+        face_bytes = (face_bytes + 2047) / 2048 * 2048; /* a mipmapped cube's face step */
     plane_bytes = (face_bytes * l->faces + 63) / 64 * 64;
     gx = (minify(l->width, level) + f->block - 1) / f->block;
     gy = (minify(l->height, level) + f->block - 1) / f->block;
@@ -117,37 +113,17 @@ static uint32_t model_offset(const struct sgx535_texture_layout *l, const struct
 /* The stored bytes of one linear element (plane p), per format. */
 static void model_store(const struct fmt *f, const uint8_t *s, uint32_t plane, uint8_t *out)
 {
-    uint32_t v;
     switch (f->format) {
     case SGX535_TEXEL_R8G8B8A8_UNORM:
-    case SGX535_TEXEL_R8G8B8X8_UNORM:
         out[0] = s[2];
         out[1] = s[1];
         out[2] = s[0];
-        out[3] = f->format == SGX535_TEXEL_R8G8B8X8_UNORM ? 255 : s[3];
+        out[3] = s[3];
         break;
     case SGX535_TEXEL_B8G8R8X8_UNORM:
         memcpy(out, s, 3);
         out[3] = 255;
         break;
-    case SGX535_TEXEL_A4B4G4R4_UNORM: /* R 15:12 G 11:8 B 7:4 A 3:0 -> A R G B */
-        v = (uint32_t)s[0] | (uint32_t)s[1] << 8;
-        v = (v & 15u) << 12 | (v >> 12 & 15u) << 8 | (v >> 8 & 15u) << 4 | (v >> 4 & 15u);
-        out[0] = (uint8_t)v;
-        out[1] = (uint8_t)(v >> 8);
-        break;
-    case SGX535_TEXEL_A1B5G5R5_UNORM: /* R 15:11 G 10:6 B 5:1 A 0 -> A R G B */
-        v = (uint32_t)s[0] | (uint32_t)s[1] << 8;
-        v = (v & 1u) << 15 | (v >> 11 & 31u) << 10 | (v >> 6 & 31u) << 5 | (v >> 1 & 31u);
-        out[0] = (uint8_t)v;
-        out[1] = (uint8_t)(v >> 8);
-        break;
-    case SGX535_TEXEL_Z24X8_UNORM: {
-        float z = (float)((double)((uint32_t)s[0] | (uint32_t)s[1] << 8 | (uint32_t)s[2] << 16) /
-                          16777215.0);
-        memcpy(out, &z, 4);
-        break;
-    }
     default:
         memcpy(out, s + plane * f->element, f->element);
         break;
@@ -157,10 +133,8 @@ static void model_store(const struct fmt *f, const uint8_t *s, uint32_t plane, u
 /* What a readback in the layout's own format returns for linear element s. */
 static void model_back(const struct fmt *f, uint8_t *s)
 {
-    if (f->format == SGX535_TEXEL_R8G8B8X8_UNORM || f->format == SGX535_TEXEL_B8G8R8X8_UNORM)
+    if (f->format == SGX535_TEXEL_B8G8R8X8_UNORM)
         s[3] = 255;
-    if (f->format == SGX535_TEXEL_Z24X8_UNORM)
-        s[3] = 0;
 }
 
 /* --- EMGD texture layout vectors ------------------------------------------ */
@@ -200,6 +174,29 @@ static void emgd_layouts(void)
     CHECK(l.type == SGX535_TEXTYPE_CEM && l.faces == 6 && l.size == 0x1800);
     for (i = 0; i < 6; i++)
         CHECK(sgx535_texture_offset(&l, 0, i, 0) == 0x400 * i);
+    /* Mipmapped cubes above 8x8 step faces in 2048 bytes: 32x32 RGBA8's 5460
+     * bytes of levels take 6144 (face 5 at 30720, its level 1 4096 on); 8x8's
+     * 340 stay packed. */
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_R8G8B8A8_UNORM, 32, 32,
+                                     1, 5, false) == SGX535_TEXTURE_OK);
+    CHECK(l.levels == 6 && l.face_bytes == 6144 && l.size == 6u * 6144u &&
+          sgx535_texture_offset(&l, 0, 5, 0) == 30720 &&
+          sgx535_texture_offset(&l, 0, 5, 1) == 30720 + 4096);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_R8G8B8A8_UNORM, 8, 8, 1,
+                                     3, false) == SGX535_TEXTURE_OK);
+    CHECK(l.face_bytes == 340 && sgx535_texture_offset(&l, 0, 1, 0) == 340);
+    /* 1-byte texels pack through 16x16 and step 2048 above it: a 16x16 U8 cube's 341 bytes of
+     * levels are the face step (face 5 at 1705); 32x32's 1365 take 2048. */
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_U8, 16, 16, 1, 4,
+                                     false) == SGX535_TEXTURE_OK);
+    CHECK(l.levels == 5 && l.face_bytes == 341 && sgx535_texture_offset(&l, 0, 5, 0) == 1705 &&
+          sgx535_texture_offset(&l, 0, 5, 1) == 1705 + 256);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_U8, 32, 32, 1, 5,
+                                     false) == SGX535_TEXTURE_OK);
+    CHECK(l.levels == 6 && l.face_bytes == 2048 && sgx535_texture_offset(&l, 0, 5, 0) == 10240);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_U8U8, 16, 16, 1, 4,
+                                     false) == SGX535_TEXTURE_OK);
+    CHECK(l.levels == 5 && l.face_bytes == 2048);
     /* 16^3 chain 0x4924; texel 4 is z = 1. */
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_3D, SGX535_TEXEL_R8G8B8A8_UNORM, 16, 16, 16,
                                      4, false) == SGX535_TEXTURE_OK);
@@ -210,15 +207,36 @@ static void emgd_layouts(void)
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_R8G8B8A8_UNORM, 100, 60, 1,
                                      0, false) == SGX535_TEXTURE_OK);
     CHECK(l.type == SGX535_TEXTYPE_STRIDE && l.level_pitch[0] == 512 && l.size == 0x7800);
-    /* Depth: stride U16 and F32, as EMGD's DOUTT1 says. */
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_Z16_UNORM, 32, 32, 1, 0,
-                                     false) == SGX535_TEXTURE_OK);
-    CHECK(l.type == SGX535_TEXTYPE_STRIDE && l.hw_format == SGX535_TEXFORMAT_U16 &&
-          l.level_pitch[0] == 64);
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_Z32_FLOAT, 32, 32, 1, 0,
-                                     false) == SGX535_TEXTURE_OK);
-    CHECK(l.type == SGX535_TEXTYPE_STRIDE && l.hw_format == SGX535_TEXFORMAT_F32 &&
-          l.level_pitch[0] == 128);
+    /* NPOT DXT: never stride blocks; encoded, its RGBA8 stride levels first,
+     * then its blocks. Power-of-two sizes and other formats are refused. */
+    CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_DXT5, 36, 20, 2) ==
+          SGX535_TEXTURE_OK);
+    CHECK(l.type == SGX535_TEXTYPE_STRIDE && l.hw_format == SGX535_TEXFORMAT_B8G8R8A8 &&
+          l.block == 1 && l.format == SGX535_TEXEL_R8G8B8A8_UNORM &&
+          l.encoded == SGX535_TEXEL_DXT5 && l.encoded_block_bytes == 16 && l.levels == 6 &&
+          l.level_pitch[0] == 64u * 4u && l.encoded_offset[0] >= l.plane_bytes &&
+          l.encoded_offset[1] == l.encoded_offset[0] + 9u * 5u * 16u && l.size % 64u == 0);
+    CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_DXT1, 32, 32, 0) ==
+          SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_B8G8R8A8_UNORM, 36, 20,
+                                        0) == SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_DXT1, 4096, 3, 0) ==
+          SGX535_TEXTURE_INVALID);
+    /* an NPOT DXT cube of one level: a padded RGBA8 cube (16x16 stored for 12x12), its six faces'
+     * 3x3 blocks after it; a mipmapped one, a 3D one and a POT cube are refused */
+    CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_DXT5, 12, 12, 0) ==
+          SGX535_TEXTURE_OK);
+    CHECK(l.type == SGX535_TEXTYPE_CEM && l.format == SGX535_TEXEL_R8G8B8A8_UNORM &&
+          l.faces == 6u && l.width == 16u && l.logical_width == 12u && l.levels == 1u &&
+          l.encoded == SGX535_TEXEL_DXT5 && l.encoded_offset[0] >= 6u * l.face_bytes &&
+          l.encoded_face_bytes == 3u * 3u * 16u &&
+          l.size >= l.encoded_offset[0] + 6u * l.encoded_face_bytes && l.size % 64u == 0);
+    CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_DXT1, 12, 12, 1) ==
+          SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_DXT1, 16, 16, 0) ==
+          SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_3D, SGX535_TEXEL_DXT1, 12, 12, 0) ==
+          SGX535_TEXTURE_INVALID);
     /* Planes: RGBA16F two F1616 textures, RGBA32F four F32, 0x1000 apart at 32x32. */
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_R16G16B16A16_FLOAT, 32, 32,
                                      1, 0, false) == SGX535_TEXTURE_OK);
@@ -235,6 +253,33 @@ static void emgd_layouts(void)
                                      false) == SGX535_TEXTURE_OK);
     CHECK(l.block == 4 && l.level_bytes[0] == 512 && l.level_bytes[2] == 32 &&
           l.level_bytes[3] == 8 && l.level_bytes[5] == 8 && l.face_bytes == 512 + 128 + 32 + 8 * 3);
+}
+
+static void dxt_cube_layouts(void)
+{
+    static const struct {
+        enum sgx535_texel_format format;
+        uint32_t side, levels, offsets[6], face, size;
+    } cases[] = {
+        {SGX535_TEXEL_DXT1, 8, 4, {0, 32, 40, 48}, 56, 384},
+        {SGX535_TEXEL_DXT5, 8, 4, {0, 64, 80, 96}, 112, 704},
+        {SGX535_TEXEL_DXT1, 16, 5, {0, 128, 160, 168, 176}, 184, 1152},
+        {SGX535_TEXEL_DXT5, 16, 5, {0, 256, 320, 336, 352}, 368, 2240},
+        {SGX535_TEXEL_DXT1, 32, 6, {0, 512, 640, 672, 680, 688}, 2048, 12288},
+        {SGX535_TEXEL_DXT5, 32, 6, {0, 1024, 1280, 1344, 1360, 1376}, 2048, 12288},
+    };
+    struct sgx535_texture_layout l;
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, cases[c].format, cases[c].side,
+                                         cases[c].side, 1, cases[c].levels - 1,
+                                         false) == SGX535_TEXTURE_OK);
+        CHECK(l.levels == cases[c].levels && l.face_bytes == cases[c].face &&
+              l.size == cases[c].size);
+        for (uint32_t face = 0; face < 6; face++)
+            for (uint32_t level = 0; level < cases[c].levels; level++)
+                CHECK(sgx535_texture_offset(&l, 0, face, level) ==
+                      face * cases[c].face + cases[c].offsets[level]);
+    }
 }
 
 static void refusals(void)
@@ -256,15 +301,30 @@ static void refusals(void)
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_3D, SGX535_TEXEL_U8, 512, 4, 4, 0, false) ==
           SGX535_TEXTURE_INVALID);
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_3D, SGX535_TEXEL_U8, 8, 8, 6, 0, false) ==
-          SGX535_TEXTURE_INVALID);
+              SGX535_TEXTURE_OK &&
+          l.depth == 8 && l.logical_depth == 6);
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_U8, 8, 4, 1, 0, false) ==
           SGX535_TEXTURE_INVALID);
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_U8, 12, 12, 1, 0,
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_U8, 12, 11, 1, 0,
                                      false) == SGX535_TEXTURE_INVALID);
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_U8, 8, 8, 1, 0, true) ==
           SGX535_TEXTURE_INVALID);
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_Z16_UNORM, 8, 8, 1, 0,
+    /* A cube is padded to a power of two only with one plane and no compression, and a stride
+     * or 3D texture never is. */
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_U8, 12, 12, 1, 0,
+                                     true) == SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_DXT1, 12, 12, 1, 0,
                                      false) == SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_DXT5, 12, 12, 1, 2,
+                                     false) == SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_R16G16B16A16_FLOAT, 12,
+                                     12, 1, 0, false) == SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_R32G32B32A32_FLOAT, 12,
+                                     12, 1, 0, false) == SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_U8, 2049, 2049, 1, 0,
+                                     false) == SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_3D, SGX535_TEXEL_R16G16B16A16_FLOAT, 12, 12,
+                                     12, 0, false) == SGX535_TEXTURE_INVALID);
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_DXT1, 12, 8, 1, 0,
                                      false) == SGX535_TEXTURE_INVALID);
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_U8, 8, 8, 1, 4, false) ==
@@ -292,13 +352,13 @@ static void refusals(void)
     box.width = 0;
     CHECK(sgx535_texture_upload(&l, storage, 0, &box, SGX535_TEXEL_R8G8B8A8_UNORM, src, 16, 64) ==
           SGX535_TEXTURE_INVALID);
-    /* Upload never widens 16 bits into 32; readback does, only into RGBA8/BGRA8. */
+    /* Neither upload nor readback converts between layouts of different stored form. */
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_B5G6R5_UNORM, 4, 4, 1, 0,
                                      false) == SGX535_TEXTURE_OK);
     box.width = 4;
     CHECK(sgx535_texture_upload(&l, storage, 0, &box, SGX535_TEXEL_R8G8B8A8_UNORM, src, 16, 64) ==
           SGX535_TEXTURE_INVALID);
-    CHECK(sgx535_texture_readback(&l, storage, 0, &box, SGX535_TEXEL_R8G8B8X8_UNORM, src, 16, 64) ==
+    CHECK(sgx535_texture_readback(&l, storage, 0, &box, SGX535_TEXEL_R8G8B8A8_UNORM, src, 16, 64) ==
           SGX535_TEXTURE_INVALID);
     /* DXT boxes on block boundaries, or ending at the level's edge. */
     CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_DXT1, 8, 8, 1, 3, false) ==
@@ -315,6 +375,161 @@ static void refusals(void)
     box.height = 2;
     CHECK(sgx535_texture_upload(&l, storage, 2, &box, SGX535_TEXEL_DXT1, src, 8, 64) ==
           SGX535_TEXTURE_OK);
+}
+
+/* A rectangular NPOT volume's logical limits differ from the physical twiddle grid. */
+static void padded_volume_layout(void)
+{
+    struct sgx535_texture_layout l;
+    const struct fmt *f = &fmts[1];
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_3D, f->format, 9, 7, 3, 3, false) ==
+          SGX535_TEXTURE_OK);
+    CHECK(l.width == 16 && l.height == 8 && l.depth == 4 && l.logical_width == 9 &&
+          l.logical_height == 7 && l.logical_depth == 3);
+    uint8_t *storage = malloc(l.size), pixel[4] = {1, 2, 3, 4}, out[4] = {0};
+    CHECK(storage != NULL);
+    if (!storage)
+        return;
+    memset(storage, 0xa5, l.size);
+    for (unsigned level = 0; level < 4; level++) {
+        const unsigned w = minify(9, level), h = minify(7, level), d = minify(3, level);
+        struct sgx535_texture_box box = {w - 1, h - 1, d - 1, 1, 1, 1};
+        const uint32_t offset = model_offset(&l, f, 0, 0, level, box.x, box.y, box.z);
+        CHECK(sgx535_texture_upload(&l, storage, level, &box, f->format, pixel, 4, 4) ==
+              SGX535_TEXTURE_OK);
+        CHECK(!memcmp(storage + offset, pixel, 4));
+        CHECK(sgx535_texture_readback(&l, storage, level, &box, f->format, out, 4, 4) ==
+              SGX535_TEXTURE_OK);
+        CHECK(!memcmp(out, pixel, 4));
+        box.z = d;
+        CHECK(sgx535_texture_upload(&l, storage, level, &box, f->format, pixel, 4, 4) ==
+              SGX535_TEXTURE_INVALID);
+    }
+    free(storage);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_3D, f->format, 9, 7, 3, 4, false) ==
+          SGX535_TEXTURE_INVALID);
+}
+
+/* --- padded cubes -------------------------------------------------------------- */
+
+/* A cube of a side N that is not a power of two is the stored cube of the next power of two P;
+ * its logical level l (N >> l, at least 1) is the top-left corner of stored level l (P >> l),
+ * and a transfer reaches no texel outside the logical level. */
+static void padded_cubes(void)
+{
+    /* RGBA8: the stored chain's levels and its face step (340 bytes of levels pack, 1364, 5460
+     * and 21844 round up to 2048), for the chain up to N's last level. */
+    static const struct {
+        uint32_t n, p, last, levels, face;
+    } cubes[] = {{5, 8, 2, 4, 340},
+                 {15, 16, 3, 5, 2048},
+                 {21, 32, 4, 6, 6144},
+                 {50, 64, 5, 7, 22528},
+                 {63, 64, 5, 7, 22528}};
+    struct sgx535_texture_layout l, pot;
+    uint32_t c, chain, fi, lv, off;
+
+    for (c = 0; c < sizeof(cubes) / sizeof(cubes[0]); c++)
+        for (chain = 0; chain < 2; chain++) {
+            const uint32_t n = cubes[c].n, p = cubes[c].p, last = chain ? cubes[c].last : 0;
+            CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_R8G8B8A8_UNORM,
+                                             n, n, 1, last, false) == SGX535_TEXTURE_OK);
+            CHECK(l.type == SGX535_TEXTYPE_CEM && l.faces == 6 && l.width == p && l.height == p &&
+                  l.logical_width == n && l.logical_height == n);
+            CHECK(l.levels == (chain ? cubes[c].levels : 1u));
+            CHECK(l.face_bytes == (chain ? cubes[c].face : p * p * 4u) &&
+                  l.size == (6u * l.face_bytes + 63u) / 64u * 64u);
+            for (lv = off = 0; lv < l.levels; lv++) {
+                CHECK(l.level_offset[lv] == off && l.level_bytes[lv] == (p >> lv) * (p >> lv) * 4u);
+                off += l.level_bytes[lv];
+            }
+            /* the words and addresses come from the stored cube alone: it is the power-of-two
+             * cube of side P in all but its logical size */
+            CHECK(sgx535_texture_layout_init(&pot, SGX535_TEXTURE_CUBE, SGX535_TEXEL_R8G8B8A8_UNORM,
+                                             p, p, 1, last, false) == SGX535_TEXTURE_OK);
+            CHECK(pot.logical_width == p && pot.logical_height == p && pot.levels == l.levels &&
+                  pot.face_bytes == l.face_bytes && pot.size == l.size && pot.type == l.type &&
+                  pot.hw_format == l.hw_format &&
+                  !memcmp(pot.level_offset, l.level_offset, sizeof(l.level_offset)) &&
+                  !memcmp(pot.level_bytes, l.level_bytes, sizeof(l.level_bytes)));
+        }
+    /* 15x15 RGBA8 of one level is the 16x16 cube, 1 KiB faces; a 63x63 chain of one-byte texels
+     * (5461 bytes of 64x64 levels) steps faces by 6144. */
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_R8G8B8A8_UNORM, 15, 15,
+                                     1, 0, false) == SGX535_TEXTURE_OK);
+    CHECK(l.face_bytes == 1024 && l.size == 6144 && sgx535_texture_offset(&l, 0, 3, 0) == 3072);
+    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_U8, 63, 63, 1, 5,
+                                     false) == SGX535_TEXTURE_OK);
+    CHECK(l.width == 64 && l.levels == 7 && l.level_offset[6] == 5460 && l.face_bytes == 6144 &&
+          sgx535_texture_offset(&l, 0, 5, 6) == 5 * 6144 + 5460);
+
+    /* Uploads fill each logical level's corner as the power-of-two model says and nothing around
+     * it; readback returns the box; a box past the logical level is refused where the stored
+     * level has room for it. */
+    for (fi = 0; fi < NFMTS; fi++) {
+        const struct fmt *f = &fmts[fi];
+        if (f->block > 1 || f->planes > 1)
+            continue;
+        for (c = 0; c < sizeof(cubes) / sizeof(cubes[0]); c++)
+            for (chain = 0; chain < 2; chain++) {
+                const uint32_t n = cubes[c].n, last = chain ? cubes[c].last : 0;
+                uint8_t *storage, *src, *back;
+                bool *written, clean = true;
+                CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_CUBE, f->format, n, n, 1, last,
+                                                 false) == SGX535_TEXTURE_OK);
+                storage = malloc(l.size);
+                written = calloc(l.size, sizeof(bool));
+                src = malloc((size_t)n * n * 6 * 4);
+                back = malloc((size_t)n * n * 6 * 4);
+                CHECK(storage && written && src && back);
+                memset(storage, 0xa5, l.size);
+                for (lv = 0; lv <= last; lv++) {
+                    const uint32_t nl = minify(n, lv), row = nl * f->bytes, layer = row * nl;
+                    const struct sgx535_texture_box box = {0, 0, 0, nl, nl, 6},
+                                                    wide = {0, 0, 0, nl + 1, nl, 1},
+                                                    tall = {0, 0, 0, nl, nl + 1, 1},
+                                                    past = {nl, 0, 0, 1, 1, 1};
+                    uint32_t x, y, z;
+                    fill(src, (size_t)layer * 6);
+                    CHECK(sgx535_texture_upload(&l, storage, lv, &box, f->format, src, row,
+                                                layer) == SGX535_TEXTURE_OK);
+                    CHECK(sgx535_texture_upload(&l, storage, lv, &wide, f->format, src, row,
+                                                layer) == SGX535_TEXTURE_INVALID);
+                    CHECK(sgx535_texture_upload(&l, storage, lv, &tall, f->format, src, row,
+                                                layer) == SGX535_TEXTURE_INVALID);
+                    CHECK(sgx535_texture_upload(&l, storage, lv, &past, f->format, src, row,
+                                                layer) == SGX535_TEXTURE_INVALID);
+                    CHECK(sgx535_texture_readback(&l, storage, lv, &wide, f->format, back, row,
+                                                  layer) == SGX535_TEXTURE_INVALID);
+                    for (z = 0; z < 6; z++)
+                        for (y = 0; y < nl; y++)
+                            for (x = 0; x < nl; x++) {
+                                uint8_t expect[16];
+                                off = model_offset(&l, f, 0, z, lv, x, y, 0);
+                                model_store(f, src + z * layer + y * row + x * f->bytes, 0, expect);
+                                CHECK(!memcmp(storage + off, expect, f->element));
+                                memset(written + off, 1, f->element);
+                            }
+                    CHECK(sgx535_texture_readback(&l, storage, lv, &box, f->format, back, row,
+                                                  layer) == SGX535_TEXTURE_OK);
+                    for (z = 0; z < 6; z++)
+                        for (y = 0; y < nl; y++)
+                            for (x = 0; x < nl; x++) {
+                                uint8_t *s = src + z * layer + y * row + x * f->bytes;
+                                model_back(f, s);
+                                CHECK(!memcmp(s, back + z * layer + y * row + x * f->bytes,
+                                              f->bytes));
+                            }
+                }
+                for (off = 0; off < l.size; off++)
+                    clean &= written[off] || storage[off] == 0xa5;
+                CHECK(clean);
+                free(storage);
+                free(written);
+                free(src);
+                free(back);
+            }
+    }
 }
 
 /* --- random round trips ----------------------------------------------------- */
@@ -334,12 +549,12 @@ static void round_trip(const struct fmt *f, enum sgx535_texture_target target, b
 {
     struct sgx535_texture_layout l;
     uint32_t w, h, d, last, level, i;
-    uint8_t *storage, *before, *src, *back;
-    bool stride = npot || f->depth;
+    uint8_t *storage, *before, *src, *back, *src_base, *back_base;
+    bool stride = npot;
 
     w = pick_size(npot, target == SGX535_TEXTURE_3D ? 32 : 256);
     h = target == SGX535_TEXTURE_CUBE ? w : pick_size(npot, target == SGX535_TEXTURE_3D ? 32 : 256);
-    d = target == SGX535_TEXTURE_3D ? pick_size(false, 32) : 1;
+    d = target == SGX535_TEXTURE_3D ? pick_size(npot, 32) : 1;
     if (f->block > 1 && (w < 4 || h < 4))
         w = h = target == SGX535_TEXTURE_CUBE ? 8 : 16;
     if (target == SGX535_TEXTURE_2D && !npot && rnd() % 4 == 0)
@@ -352,9 +567,12 @@ static void round_trip(const struct fmt *f, enum sgx535_texture_target target, b
     storage = malloc(l.size);
     before = malloc(l.size);
     i = ((w * 16 + 8) * h + 64) * (d > 6 ? d : 6);
-    src = malloc(i);
-    back = malloc(i);
-    CHECK(storage && before && src && back);
+    /* linear rows from any byte address: an element is one word load or store */
+    src_base = malloc(i + 3);
+    back_base = malloc(i + 3);
+    CHECK(storage && before && src_base && back_base);
+    src = src_base + rnd() % 4;
+    back = back_base + rnd() % 4;
     fill(storage, l.size);
     for (level = 0; level < l.levels; level++) {
         uint32_t lw = minify(w, level), lh = minify(h, level);
@@ -449,8 +667,8 @@ static void round_trip(const struct fmt *f, enum sgx535_texture_target target, b
     }
     free(storage);
     free(before);
-    free(src);
-    free(back);
+    free(src_base);
+    free(back_base);
 }
 
 static void round_trips(void)
@@ -459,153 +677,71 @@ static void round_trips(void)
     for (n = 0; n < 6; n++)
         for (i = 0; i < NFMTS; i++) {
             round_trip(&fmts[i], SGX535_TEXTURE_2D, n % 2 && fmts[i].block == 1);
-            if (!fmts[i].depth) {
-                round_trip(&fmts[i], SGX535_TEXTURE_CUBE, false);
-                round_trip(&fmts[i], SGX535_TEXTURE_3D, false);
-            }
+            round_trip(&fmts[i], SGX535_TEXTURE_CUBE, false);
+            round_trip(&fmts[i], SGX535_TEXTURE_3D, false);
+            if (fmts[i].planes == 1 && fmts[i].block == 1)
+                round_trip(&fmts[i], SGX535_TEXTURE_3D, true);
         }
 }
 
-/* --- 16-bit readback expands by bit replication ----------------------------- */
-
-static uint32_t rep5(uint32_t v)
+/* One power-of-two chain, whole: its levels lie on 4-byte boundaries (DOUTT2 holds the address from
+ * bit 2) but a U8 chain's 1x1 last level when its largest side is its own. The level before it is
+ * then 2x1x1 texels, so it lies two bytes past a boundary as the face's last byte, and the 4-byte
+ * read from the boundary below ends one byte past the face, inside the plane's padding. Returns 1
+ * for such a level. */
+static unsigned tail_alignment(enum sgx535_texture_target target, enum sgx535_texel_format format,
+                               uint32_t w, uint32_t h, uint32_t d)
 {
-    return (v * 0x21u) >> 2; /* v << 3 | v >> 2 */
-}
-
-static uint32_t rep6(uint32_t v)
-{
-    return (v * 0x41u) >> 4; /* v << 2 | v >> 4 */
-}
-
-static void replication(void)
-{
-    static const enum sgx535_texel_format sources[] = {
-        SGX535_TEXEL_B5G6R5_UNORM, SGX535_TEXEL_B4G4R4A4_UNORM, SGX535_TEXEL_B5G5R5A1_UNORM};
+    const uint32_t m = w > h ? (w > d ? w : d) : (h > d ? h : d);
+    const bool own_largest = (w == m) + (h == m) + (d == m) == 1;
     struct sgx535_texture_layout l;
-    struct sgx535_texture_box box = {0, 0, 0, 256, 256, 1};
-    static uint16_t texels[65536];
-    static uint8_t rgba[65536 * 4], bgra[65536 * 4];
-    uint8_t *storage;
-    uint32_t f, v;
-
-    for (v = 0; v < 65536; v++)
-        texels[v] = (uint16_t)v;
-    for (f = 0; f < 3; f++) {
-        CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, sources[f], 256, 256, 1, 0,
-                                         false) == SGX535_TEXTURE_OK);
-        storage = malloc(l.size);
-        CHECK(storage);
-        CHECK(sgx535_texture_upload(&l, storage, 0, &box, sources[f], texels, 512, 0) ==
-              SGX535_TEXTURE_OK);
-        CHECK(sgx535_texture_readback(&l, storage, 0, &box, SGX535_TEXEL_R8G8B8A8_UNORM, rgba, 1024,
-                                      0) == SGX535_TEXTURE_OK);
-        CHECK(sgx535_texture_readback(&l, storage, 0, &box, SGX535_TEXEL_B8G8R8A8_UNORM, bgra, 1024,
-                                      0) == SGX535_TEXTURE_OK);
-        for (v = 0; v < 65536; v++) {
-            uint32_t r, g, b, a;
-            const uint8_t *p = rgba + 4 * v, *q = bgra + 4 * v;
-            if (f == 0) {
-                r = rep5(v >> 11);
-                g = rep6(v >> 5 & 63);
-                b = rep5(v & 31);
-                a = 255;
-            } else if (f == 1) {
-                r = (v >> 8 & 15) * 0x11;
-                g = (v >> 4 & 15) * 0x11;
-                b = (v & 15) * 0x11;
-                a = (v >> 12) * 0x11;
-            } else {
-                r = rep5(v >> 10 & 31);
-                g = rep5(v >> 5 & 31);
-                b = rep5(v & 31);
-                a = v >> 15 ? 255 : 0;
-            }
-            CHECK(p[0] == r && p[1] == g && p[2] == b && p[3] == a);
-            CHECK(q[0] == b && q[1] == g && q[2] == r && q[3] == a);
-        }
-        /* Full intensity reads 255 (EMGD's glReadPixels gave 248, 252, 240). */
-        CHECK(rgba[4 * 0xffff] == 255 && rgba[4 * 0xffff + 1] == 255 &&
-              rgba[4 * 0xffff + 2] == 255);
-        free(storage);
+    uint32_t k, last = 0;
+    while (m >> last > 1u)
+        last++;
+    CHECK(sgx535_texture_layout_init(&l, target, format, w, h, d, last, false) ==
+          SGX535_TEXTURE_OK);
+    for (k = 0; k + 1 < l.levels; k++)
+        CHECK(l.level_offset[k] % 4u == 0);
+    k = l.levels - 1;
+    if (format != SGX535_TEXEL_U8 || !own_largest) {
+        CHECK(l.level_offset[k] % 4u == 0);
+        return 0;
     }
+    CHECK(l.level_offset[k] % 4u == 2u && l.face_bytes % 4u == 3u);
+    CHECK(l.level_offset[k] + 2u <= l.plane_bytes);
+    return 1;
 }
 
-/* --- depth ------------------------------------------------------------------ */
-
-static void depth24(void)
+/* Over every shape within the limits (2D up to 2048, 3D up to 256): 132 2D and 612 3D U8 chains. */
+static void u8_last_level_alignment(void)
 {
-    struct sgx535_texture_layout l;
-    struct sgx535_texture_box box = {0, 0, 0, 2048, 1, 1};
-    static uint32_t z[2048], back[2048];
-    uint8_t *storage;
-    uint32_t base, i;
-
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_Z24X8_UNORM, 2048, 1, 1, 0,
-                                     false) == SGX535_TEXTURE_OK);
-    storage = malloc(l.size);
-    CHECK(storage);
-    /* Every 24-bit depth survives the F32 store; X reads back as 0. */
-    for (base = 0; base < (1u << 24); base += 2048) {
-        for (i = 0; i < 2048; i++)
-            z[i] = (base + i) | 0xab000000u;
-        CHECK(sgx535_texture_upload(&l, storage, 0, &box, SGX535_TEXEL_Z24X8_UNORM, z, 8192, 0) ==
-              SGX535_TEXTURE_OK);
-        CHECK(sgx535_texture_readback(&l, storage, 0, &box, SGX535_TEXEL_Z24X8_UNORM, back, 8192,
-                                      0) == SGX535_TEXTURE_OK);
-        for (i = 0; i < 2048; i++)
-            CHECK(back[i] == base + i);
+    static const enum sgx535_texel_format formats[] = {
+        SGX535_TEXEL_U8, SGX535_TEXEL_U8U8, SGX535_TEXEL_B5G6R5_UNORM, SGX535_TEXEL_R8G8B8A8_UNORM,
+        SGX535_TEXEL_DXT1};
+    unsigned two_d = 0, three_d = 0;
+    for (unsigned f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+        for (uint32_t w = 1; w <= SGX535_TEXTURE_MAX_SIZE; w <<= 1)
+            for (uint32_t h = 1; h <= SGX535_TEXTURE_MAX_SIZE; h <<= 1)
+                two_d += tail_alignment(SGX535_TEXTURE_2D, formats[f], w, h, 1);
+        if (formats[f] == SGX535_TEXEL_DXT1)
+            continue; /* no volume of blocks */
+        for (uint32_t w = 1; w <= SGX535_TEXTURE_MAX_SIZE_3D; w <<= 1)
+            for (uint32_t h = 1; h <= SGX535_TEXTURE_MAX_SIZE_3D; h <<= 1)
+                for (uint32_t d = 1; d <= SGX535_TEXTURE_MAX_SIZE_3D; d <<= 1)
+                    three_d += tail_alignment(SGX535_TEXTURE_3D, formats[f], w, h, d);
     }
-    free(storage);
-}
-
-/* The border area (docs/native-3d.md#texture-memory):
- * 32x32 RGBA8 border textures are 0x14c0 bytes, 304 texels before the map,
- * the colour in texels 20-23 and 176-303, zeros elsewhere. */
-static void border_area(void)
-{
-    static uint8_t storage[0x14c0];
-    static const uint8_t colour[4] = {0xbf, 0x80, 0x40, 0xff};
-    struct sgx535_texture_layout l;
-    unsigned coloured = 0;
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_R8G8B8A8_UNORM, 32, 32, 1,
-                                     0, false) == SGX535_TEXTURE_OK);
-    CHECK(sgx535_texture_layout_border(&l) == SGX535_TEXTURE_OK);
-    CHECK(l.size == 0x14c0 && l.border_bytes == 0x4c0 &&
-          sgx535_texture_offset(&l, 0, 0, 0) == 0x4c0);
-    CHECK(sgx535_texture_layout_border(&l) != SGX535_TEXTURE_OK);
-    memset(storage, 0, sizeof(storage));
-    CHECK(sgx535_texture_border_fill(&l, storage, colour) == SGX535_TEXTURE_OK);
-    for (unsigned t = 0; t < 304; t++) {
-        bool in = (t >= 20 && t < 24) || (t >= 176 && t < 304);
-        bool set = !memcmp(storage + 4 * t, colour, 4);
-        CHECK(in == set);
-        coloured += set;
-    }
-    CHECK(coloured == 132);
-    for (unsigned b = 0x4c0; b < sizeof(storage); b++)
-        CHECK(!storage[b]);
-    /* other textures have no captured border layout */
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_R8G8B8A8_UNORM, 32, 16, 1,
-                                     0, false) == SGX535_TEXTURE_OK &&
-          sgx535_texture_layout_border(&l) != SGX535_TEXTURE_OK);
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_R8G8B8A8_UNORM, 32, 32, 1,
-                                     5, false) == SGX535_TEXTURE_OK &&
-          sgx535_texture_layout_border(&l) != SGX535_TEXTURE_OK);
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_R8G8B8A8_UNORM, 100, 100,
-                                     1, 0, false) == SGX535_TEXTURE_OK &&
-          sgx535_texture_layout_border(&l) != SGX535_TEXTURE_OK);
-    CHECK(sgx535_texture_border_fill(&l, storage, colour) != SGX535_TEXTURE_OK);
+    CHECK(two_d == 132u && three_d == 612u);
 }
 
 int main(void)
 {
-    border_area();
     emgd_layouts();
+    dxt_cube_layouts();
     refusals();
+    padded_volume_layout();
     round_trips();
-    replication();
-    depth24();
+    padded_cubes();
+    u8_last_level_alignment();
     printf("PASS: sgx535 texture layout (%lu checks)\n", checks);
     return 0;
 }

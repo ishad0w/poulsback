@@ -1,0 +1,86 @@
+From: Alex <alex@kmn.io>
+Subject: main: handle SIGTERM, SIGINT, SIGHUP and SIGUSR1 in the main loop
+Forwarded: no
+
+handleSignal() runs as a plain sigaction() handler and calls gtk_main_quit(),
+which is not async-signal-safe: it takes GLib's main-context lock and frees
+memory. A SIGTERM that arrives while the main thread holds such a lock
+deadlocks xfwm4 inside the handler, with SIGTERM blocked, so it never exits
+(9 of 80 SIGTERMs in a Debian 12 VM test of 4.18.0; 4.20.0 has the same code).
+
+Register the four signals with g_unix_signal_add() instead: GLib's own handler
+only wakes the main loop, and handleSignal() then runs there, where calling
+gtk_main_quit() is safe. Behaviour is otherwise unchanged; removing the sources
+at clean-up restores the default actions, as the SIG_DFL branch did.
+
+--- a/src/main.c
++++ b/src/main.c
+@@ -28,6 +28,7 @@
+ #include <X11/X.h>
+ #include <X11/Xlib.h>
+ #include <glib.h>
++#include <glib-unix.h>
+ #include <gdk/gdk.h>
+ #include <gdk/gdkx.h>
+ #include <gtk/gtk.h>
+@@ -145,10 +146,17 @@
+ }
+ #endif /* DEBUG */
+ 
+-static void
+-handleSignal (int sig)
++/* SIGINT, SIGTERM, SIGHUP and SIGUSR1 reach handleSignal() from the main loop: the
++ * signal handler of a plain sigaction() may not call gtk_main_quit(), which is not
++ * async-signal-safe and could deadlock on a lock the interrupted thread held. */
++static const int handled_signals[] = { SIGINT, SIGTERM, SIGHUP, SIGUSR1 };
++static guint signal_sources[G_N_ELEMENTS (handled_signals)];
++
++static gboolean
++handleSignal (gpointer data)
+ {
+     DisplayInfo *display_info;
++    int sig = GPOINTER_TO_INT (data);
+ 
+     display_info = myDisplayGetDefault ();
+     if (display_info)
+@@ -170,24 +178,28 @@
+                 break;
+         }
+     }
++    return G_SOURCE_CONTINUE;
+ }
+ 
+ static void
+ setupHandler (gboolean install)
+ {
+-    struct sigaction act;
++    guint i;
+ 
+-    if (install)
+-        act.sa_handler = handleSignal;
+-    else
+-        act.sa_handler = SIG_DFL;
+-
+-    sigemptyset (&act.sa_mask);
+-    act.sa_flags = 0;
+-    sigaction (SIGINT,  &act, NULL);
+-    sigaction (SIGTERM, &act, NULL);
+-    sigaction (SIGHUP,  &act, NULL);
+-    sigaction (SIGUSR1, &act, NULL);
++    /* Removing a signal's last source restores its default action. */
++    for (i = 0; i < G_N_ELEMENTS (handled_signals); i++)
++    {
++        if (install && !signal_sources[i])
++        {
++            signal_sources[i] = g_unix_signal_add (handled_signals[i], handleSignal,
++                                                   GINT_TO_POINTER (handled_signals[i]));
++        }
++        else if (!install && signal_sources[i])
++        {
++            g_source_remove (signal_sources[i]);
++            signal_sources[i] = 0;
++        }
++    }
+ }
+ 
+ static void

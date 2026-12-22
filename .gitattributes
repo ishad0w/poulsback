@@ -1,9 +1,14 @@
 # Unified diff context includes required whitespace; review the source itself.
-kernel/integration/*.patch -whitespace
+kernel/linux/*/*.patch -whitespace
+src/gallium/mesa/patches/*.patch -whitespace
 
 # Preserve the upstream exception text byte-for-byte, including its final blank line.
 LICENSES/Linux-syscall-note.txt whitespace=-blank-at-eof
 
+# Upstream's notices, unchanged: some lines end in blanks.
+benchmark/OpenGL/glmark2/COPYING.SGI -whitespace
+assets/licences/*.txt -whitespace
+
 # The debt list is a set of lines: a merge keeps both sides' entries, and
-# `make reconcile` deletes what no longer hits (docs/tests.md#quality-gates).
+# `make reconcile` deletes what no longer hits (docs/development/tests.md#quality-gates).
 quality-debts.txt merge=union

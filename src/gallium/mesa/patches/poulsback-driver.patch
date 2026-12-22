@@ -1,0 +1,171 @@
+Description: Register the poulsback Gallium driver and its poulsback-selfcheck option in Mesa's build, pipe loader, DRI and DRIL targets.
+Forwarded: not-needed
+--- a/meson.build
++++ b/meson.build
+@@ -230,6 +230,7 @@
+ with_gallium_svga = gallium_drivers.contains('svga')
+ with_gallium_virgl = gallium_drivers.contains('virgl')
+ with_gallium_lima = gallium_drivers.contains('lima')
++with_gallium_poulsback = gallium_drivers.contains('poulsback')
+ with_gallium_zink = gallium_drivers.contains('zink')
+ with_gallium_d3d12 = gallium_drivers.contains('d3d12')
+ with_gallium_asahi = gallium_drivers.contains('asahi')
+@@ -261,6 +262,7 @@
+   with_gallium_etnaviv,
+   with_gallium_freedreno,
+   with_gallium_lima,
++  with_gallium_poulsback,
+   with_gallium_panfrost,
+   with_gallium_v3d,
+   with_gallium_vc4,
+--- a/meson.options
++++ b/meson.options
+@@ -87,7 +87,7 @@
+     'all', 'auto',
+     'asahi', 'crocus', 'd3d12', 'ethosu', 'etnaviv', 'freedreno', 'i915', 'iris',
+     'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
+-    'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
++    'poulsback', 'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
+   ],
+   description : 'List of gallium drivers to build. If this is set to auto ' +
+                 'all drivers applicable to the target OS/architecture ' +
+@@ -923,3 +923,11 @@
+   value : true,
+   description : 'Build panfrost disassemblers. Explicitly setting this option to false will cause the panfrost stack to build without disassemblers. This should be left enabled for distro builds.'
+ )
++
++option(
++  'poulsback-selfcheck',
++  type : 'boolean',
++  value : false,
++  description : 'Build the poulsback driver and its fixtures with the driver\'s own data ' +
++                're-verification (POULSBACK_SELFCHECK). Release builds leave it off.'
++)
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+@@ -88,6 +88,7 @@
+    &ethosu_driver_descriptor,
+    &tegra_driver_descriptor,
+    &lima_driver_descriptor,
++   &poulsback_driver_descriptor,
+    &zink_driver_descriptor,
+    &kmsro_driver_descriptor,
+ };
+--- a/src/gallium/auxiliary/target-helpers/drm_helper.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper.h
+@@ -417,6 +417,19 @@
+ DRM_DRIVER_DESCRIPTOR_STUB(lima)
+ #endif
+ 
++#ifdef GALLIUM_POULSBACK
++#include "poulsback/poulsback_public.h"
++
++static struct pipe_screen *
++pipe_poulsback_create_screen(int fd, const struct pipe_screen_config *config)
++{
++   return poulsback_drm_screen_create(fd, config);
++}
++DRM_DRIVER_DESCRIPTOR(poulsback, NULL, 0)
++#else
++DRM_DRIVER_DESCRIPTOR_STUB(poulsback)
++#endif
++
+ #ifdef GALLIUM_ZINK
+ #include "zink/zink_public.h"
+ 
+--- a/src/gallium/auxiliary/target-helpers/drm_helper_public.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+@@ -26,6 +26,7 @@
+ extern const struct drm_driver_descriptor ethosu_driver_descriptor;
+ extern const struct drm_driver_descriptor tegra_driver_descriptor;
+ extern const struct drm_driver_descriptor lima_driver_descriptor;
++extern const struct drm_driver_descriptor poulsback_driver_descriptor;
+ extern const struct drm_driver_descriptor zink_driver_descriptor;
+ extern const struct drm_driver_descriptor kmsro_driver_descriptor;
+ 
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -184,6 +184,11 @@
+ else
+   driver_lima = declare_dependency()
+ endif
++if with_gallium_poulsback
++  subdir('drivers/poulsback')
++else
++  driver_poulsback = declare_dependency()
++endif
+ if with_gallium_rocket
+   subdir('winsys/rocket/drm')
+   subdir('drivers/rocket')
+--- a/src/gallium/targets/dri/meson.build
++++ b/src/gallium/targets/dri/meson.build
+@@ -61,7 +61,7 @@
+     driver_kmsro, driver_v3d, driver_vc4, driver_freedreno, driver_etnaviv,
+     driver_tegra, driver_i915, driver_svga, driver_virgl,
+     driver_panfrost, driver_iris, driver_lima, driver_zink, driver_d3d12,
+-    driver_asahi, driver_crocus, driver_rocket, driver_ethosu
++    driver_asahi, driver_crocus, driver_rocket, driver_ethosu, driver_poulsback
+   ],
+   install : true,
+   name_suffix : libname_suffix,
+--- a/src/gallium/targets/dril/dril_target.c
++++ b/src/gallium/targets/dril/dril_target.c
+@@ -685,5 +685,6 @@
+ DEFINE_LOADER_DRM_ENTRYPOINT(udl)
+ DEFINE_LOADER_DRM_ENTRYPOINT(zynqmp_dpsub)
+ DEFINE_LOADER_DRM_ENTRYPOINT(lima)
++DEFINE_LOADER_DRM_ENTRYPOINT(poulsback_glx)
+ DEFINE_LOADER_DRM_ENTRYPOINT(d3d12)
+ DEFINE_LOADER_DRM_ENTRYPOINT(zink)
+--- a/src/gallium/targets/dril/meson.build
++++ b/src/gallium/targets/dril/meson.build
+@@ -122,6 +122,7 @@
+                (with_gallium_radeonsi and with_amdgpu_virtio),
+                ['virtio_gpu']],
+              [with_gallium_lima, ['lima']],
++             [with_gallium_poulsback, ['poulsback_glx']],
+              [with_gallium_d3d12, ['d3d12']],
+              [with_gallium_zink, ['zink']],
+              [with_gallium_asahi, ['asahi']]]
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -146,6 +146,16 @@
+    return ret;
+ }
+ 
++bool
++poulsback_predicate(int fd, const char *driver)
++{
++   char *kernel_driver = loader_get_kernel_driver_name(fd);
++   bool ret = kernel_driver && strcmp(kernel_driver, driver) == 0;
++
++   free(kernel_driver);
++   return ret;
++}
++
+ /* choose zink or nouveau GL */
+ bool
+ nouveau_zink_predicate(int fd, const char *driver)
+--- a/src/loader/pci_id_driver_map.h
++++ b/src/loader/pci_id_driver_map.h
+@@ -44,6 +44,12 @@
+ #undef CHIPSET
+ };
+ 
++/* Every id the poulsback screen names (GMA 500, GMA 600): with the poulsback kernel driver
++ * bound they select it here, so no screen creation logs a PCI id without a driver. */
++static const int poulsback_chip_ids[] = { 0x8108, 0x8109, 0x4100, 0x4101, 0x4102,
++                                          0x4103, 0x4104, 0x4105, 0x4106, 0x4107 };
++
++bool poulsback_predicate(int fd, const char *driver);
+ bool amd_predicate(int fd, const char *driver);
+ bool iris_predicate(int fd, const char *driver);
+ bool nouveau_zink_predicate(int fd, const char *driver);
+@@ -55,6 +61,7 @@
+    int num_chips_ids;
+    bool (*predicate)(int fd, const char *driver);
+ } driver_map[] = {
++   { 0x8086, "poulsback", poulsback_chip_ids, ARRAY_SIZE(poulsback_chip_ids), poulsback_predicate },
+    { 0x8086, "i915", i915_chip_ids, ARRAY_SIZE(i915_chip_ids) },
+    { 0x8086, "crocus", crocus_chip_ids, ARRAY_SIZE(crocus_chip_ids) },
+    { 0x8086, "iris", NULL, -1, iris_predicate },

@@ -1,0 +1,44 @@
+Description: Give each single-sampled DRIL fbconfig a copy with a 16-bit accumulation buffer, after the one without.
+Forwarded: not-needed
+--- a/src/gallium/targets/dril/dril_target.c
++++ b/src/gallium/targets/dril/dril_target.c
+@@ -396,8 +396,8 @@
+    if (!peglGetConfigs(dpy, NULL, 0, &num_configs))
+       goto out_egl;
+    eglconfigs = malloc(sizeof(EGLConfig) * num_configs);
+-   /* overestimate: num_configs * doubleBuffer * sRGB + NULL */
+-   configs = calloc(num_configs * 2 * 2 + 1, sizeof(struct gl_config));
++   /* overestimate: num_configs * doubleBuffer * accum * sRGB + NULL */
++   configs = calloc(num_configs * 2 * 2 * 2 + 1, sizeof(struct gl_config));
+    if (!peglGetConfigs(dpy, eglconfigs, num_configs, &num_configs))
+       goto out_egl;
+ 
+@@ -427,13 +427,21 @@
+          if (pformat != drilConfigs[j].color_format || depth != depth_size || stencil != stencil_size)
+             continue;
+ 
+-         /* always create single-buffered and double-buffered */
+-         for (unsigned k = 0; k < 2; k++) {
+-            configs[c] = mem_dup(&drilConfigs[j], sizeof(drilConfigs[j]));
+-
+-            struct gl_config *cfg = configs[c++];
+-            cfg->samples = samples;
+-            cfg->doubleBufferMode = k;
++         /* always create single-buffered and double-buffered; poulsback: a
++          * single-sampled config also with the accumulation buffer that
++          * dri_fill_in_modes gives the driver's own configs, after the one
++          * without, so the server's visuals keep the configs without it
++          */
++         for (unsigned a = 0; a < (samples ? 1 : 2); a++) {
++            for (unsigned k = 0; k < 2; k++) {
++               configs[c] = mem_dup(&drilConfigs[j], sizeof(drilConfigs[j]));
++
++               struct gl_config *cfg = configs[c++];
++               cfg->samples = samples;
++               cfg->doubleBufferMode = k;
++               if (a)
++                  cfg->accum_format = PIPE_FORMAT_R16G16B16A16_SNORM;
++            }
+          }
+          break;
+       }

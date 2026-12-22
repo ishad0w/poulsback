@@ -1,0 +1,51 @@
+{
+  "libva": {
+    "name": "libva-2.24.1.tar.bz2",
+    "bytes": 557422,
+    "sha256": "eec6050b52876f229bd35e9df17cd31a06785e18e6f7990c445b584628483d67",
+    "url": "https://github.com/intel/libva/releases/download/2.24.1/libva-2.24.1.tar.bz2"
+  },
+  "meson": {
+    "name": "meson-1.12.1-py3-none-any.whl",
+    "sha256": "930bc7542cbd9f57009e182fd014eba48cf1a0180a7b9006d2d32d8f168d8b02",
+    "url": "https://files.pythonhosted.org/packages/57/99/36cd25f9598eef70db97577440a70a360af505f6f01c2338a18d1556079c/meson-1.12.1-py3-none-any.whl"
+  },
+  "shellcheck": {
+    "name": "shellcheck-v0.12.0.linux.x86_64.tar.xz",
+    "bytes": 1446328,
+    "sha256": "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754",
+    "url": "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz",
+    "program": "shellcheck-v0.12.0/shellcheck"
+  },
+  "i686": {
+    "clang-format": {
+      "name": "clang_format-23.1.4-py2.py3-none-manylinux_2_26_i686.manylinux_2_28_i686.whl",
+      "sha256": "3dfc7f0e79dcda207d273e0ab32c4ae23be29517b5fa9efd7b9a1b6a6705b30b",
+      "url": "https://files.pythonhosted.org/packages/50/ef/53b826b083522ec7a1896431cd9df5d18d589e337ae405c47b72381fc163/clang_format-23.1.4-py2.py3-none-manylinux_2_26_i686.manylinux_2_28_i686.whl"
+    },
+    "ruff": {
+      "name": "ruff-0.11.13-py3-none-manylinux_2_17_i686.manylinux2014_i686.whl",
+      "sha256": "1808b3ed53e1a777c2ef733aca9051dc9bf7c99b26ece15cb59a0320fbdbd629",
+      "url": "https://files.pythonhosted.org/packages/f3/10/e2e62f77c65ede8cd032c2ca39c41f48feabedb6e282bfd6073d81bb671d/ruff-0.11.13-py3-none-manylinux_2_17_i686.manylinux2014_i686.whl"
+    }
+  },
+  "x86_64": {
+    "clang-format": {
+      "name": "clang_format-23.1.4-py2.py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "sha256": "cef37c9b8516bacc7ce45ef7d5794c1aa7943707eb7277e7bb648f46b745d303",
+      "url": "https://files.pythonhosted.org/packages/56/93/25269be2fd50e53af60f60737906a14666c44daa64288bd0d24f33b6013e/clang_format-23.1.4-py2.py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+    },
+    "ruff": {
+      "name": "ruff-0.11.13-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "4ffbc82d70424b275b089166310448051afdc6e914fdab90e08df66c43bb5ca9",
+      "url": "https://files.pythonhosted.org/packages/75/f0/782e7d681d660eda8c536962920c41309e6dd4ebcea9a2714ed5127d44bd/ruff-0.11.13-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+    }
+  },
+  "actionlint": {
+    "name": "actionlint_1.7.12_linux_386.tar.gz",
+    "bytes": 2176736,
+    "sha256": "72a44b32c2d032700e6d0c23ca2f540b67519ec68db098ddfcfa96059e61f723",
+    "url": "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_386.tar.gz",
+    "program": "actionlint"
+  }
+}

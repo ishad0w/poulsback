@@ -1,0 +1,50 @@
+# stride-level-read: NPOT 1D and 2D mip chains held in stride layout read under
+# NEAREST_MIPMAP_NEAREST or LINEAR_MIPMAP_NEAREST are refused when the level choice is not a 2D
+# implicit read outside flow ("a read choosing its stride level other than 2D, implicit and
+# outside flow"). 124 cases (F1-1d/2d).
+case F1-1d/1d/*/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP_TO_BORDER
+case F1-1d/1d/*/size=63,levels=chain,min=NMN,mag=N,wrap=CLAMP_TO_BORDER
+case F1-1d/1d/a8_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/b4g4r4a4_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/b5g5r5a1_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/b5g5r5x1_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/b5g6r5_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/b8g8r8a8_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/b8g8r8x8_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/i8_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/l8_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/l8a8_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/r16g16b16a16_float/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-1d/1d/r16g16b16a16_float/size=63,levels=chain,min=LMN,mag=L,wrap=MIRRORED_REPEAT
+case F1-1d/1d/r16g16b16a16_float/size=63,levels=chain,min=LMN,mag=L,wrap=REPEAT
+case F1-1d/1d/r32g32b32a32_float/size=63,levels=chain,min=LMN,mag=L,wrap=*
+case F1-2d/2d/*/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP_TO_BORDER
+case F1-2d/2d/*/size=63x17,levels=chain,min=NMN,mag=N,wrap=CLAMP_TO_BORDER
+case F1-2d/2d/a8_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/b4g4r4a4_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/b5g5r5a1_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/b5g5r5x1_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/b5g6r5_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/b8g8r8a8_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/b8g8r8x8_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/dxt1_rgb/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/dxt1_rgb/size=63x17,levels=chain,min=LMN,mag=L,wrap=MIRRORED_REPEAT
+case F1-2d/2d/dxt1_rgb/size=63x17,levels=chain,min=LMN,mag=L,wrap=REPEAT
+case F1-2d/2d/dxt1_rgba/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/dxt1_rgba/size=63x17,levels=chain,min=LMN,mag=L,wrap=MIRRORED_REPEAT
+case F1-2d/2d/dxt1_rgba/size=63x17,levels=chain,min=LMN,mag=L,wrap=REPEAT
+case F1-2d/2d/dxt3_rgba/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/dxt3_rgba/size=63x17,levels=chain,min=LMN,mag=L,wrap=MIRRORED_REPEAT
+case F1-2d/2d/dxt3_rgba/size=63x17,levels=chain,min=LMN,mag=L,wrap=REPEAT
+case F1-2d/2d/dxt5_rgba/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/dxt5_rgba/size=63x17,levels=chain,min=LMN,mag=L,wrap=MIRRORED_REPEAT
+case F1-2d/2d/dxt5_rgba/size=63x17,levels=chain,min=LMN,mag=L,wrap=REPEAT
+case F1-2d/2d/i8_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/l8_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/l8a8_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/r16g16b16a16_float/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/r16g16b16a16_float/size=63x17,levels=chain,min=LMN,mag=L,wrap=MIRRORED_REPEAT
+case F1-2d/2d/r16g16b16a16_float/size=63x17,levels=chain,min=LMN,mag=L,wrap=REPEAT
+case F1-2d/2d/r32g32b32a32_float/size=63x17,levels=chain,min=LMN,mag=L,wrap=*
+case F1-2d/2d/r8_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP
+case F1-2d/2d/r8g8_unorm/size=63x17,levels=chain,min=LMN,mag=L,wrap=CLAMP

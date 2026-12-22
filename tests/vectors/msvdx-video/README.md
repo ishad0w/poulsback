@@ -1,11 +1,9 @@
-<!-- SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors -->
-<!-- SPDX-License-Identifier: MIT -->
 # msvdx-video black-box vectors
 
 Data only. Each vector records one call's inputs and the observable result of the
-reference implementation: the status class and the output bytes or fields. An
-implementation passes when it gives the same result for every line. The rules behind
-the vectors are the local [video protocol contract](../../../docs/video-protocol.md).
+project's earlier implementation, since replaced: the status class and the output bytes
+or fields. An implementation passes when it gives the same result for every line. The
+rules behind the vectors are the local [video protocol contract](../../../docs/internals/video/protocol.md).
 
 `MANIFEST.sha256` pins the versioned reference files. The CPU checks read these
 files directly; neither checking nor consuming them requires a generator.
@@ -17,17 +15,11 @@ files directly; neither checking nor consuming them requires a generator.
 | `message-size.txt` | 256 | envelope size for every ID |
 | `message-encode.txt` | 727 | fields → envelope bytes |
 | `message-decode.txt` | 1,013 | envelope bytes → fields |
-| `stream-validate.txt` | 116 | check a concatenation of envelopes |
-| `stream-patch.txt` | 63 | write PTD and fence into every render envelope |
+| `stream-patch.txt` | 53 | write PTD and fence into whole render envelopes |
 | `ring-grid.txt` | 10,000 | one render envelope at every read/write index pair |
 | `ring-plan.txt` | 512 | complete ring plans and every ring refusal |
 | `ring-sequence.txt` | 92 | chained submissions with the ring contents after each |
-| `mpeg2-picture.txt` | 98 | 24-byte picture descriptor → fields |
-| `mpeg2-normalize.txt` | 507 | picture descriptor → register words and sizes |
-| `mpeg2-iq.txt` | 84 | 272-byte IQ descriptor applied to a previous state |
-| `mpeg2-slice.txt` | 122 | 28-byte slice descriptor checked against a data size |
-| `mpeg2-prepare.txt` | 46 | picture + IQ + slice → one prepared record |
-| **total** | **13,636** | |
+| **total** | **12,653** | |
 
 ## Line grammar
 
@@ -54,7 +46,7 @@ Common input tokens:
   is not passed.
 
 Status classes: `ok`, `argument`, `length`, `unsupported`, `direction`, `range`
-(message and MPEG-2 operations), `limit` (stream budgets), `index`, `packet`,
+(message operations), `index`, `packet`,
 `full` (ring). A refused call writes nothing: output buffers and objects are
 unchanged.
 
@@ -75,11 +67,8 @@ bytes after it are untouched. Field keys by ID:
 
 `decode dir [null] in` → `status [id <fields>]`.
 
-`validate dir max_bytes max_msgs [null] in` → `status messages renders`
-(both counts 0 when refused).
-
-`patch max_bytes max_msgs ptd fence invalidate [null] in` → `status messages renders out`
-(`out` equals `in` when refused).
+`patch ptd fence invalidate in` → `out`; `in` is whole render envelopes (the
+validator's output), so there is no refusal.
 
 `grid r w` (with the preceding `@packet`) → `status [pad count final]`.
 
@@ -92,27 +81,10 @@ the plan's first `count` words are stored from index `w`, wrapping at 100. `ring
 lists all 100 words (8 hex digits each, no prefix) after that step. The next step's
 `r` and `w` are given explicitly.
 
-`picture [null] in` → `status [picture fields]`.
-
-`normalize progressive max_width max_height [null] in` →
-`status [picture fields] [word fields]`.
-
-- Picture fields: `hsize vsize fwd bwd type fcode ext dc_precision structure tff fpfd cmv qst ivlc alt rff progressive first_field`.
-- Word fields: `fe_pps0 fe_pps1 be_pps0 be_pps1 be_pps2 coded_width coded_height mb_width mb_height coded_size mb_first mb_last`.
-
-`iq [null] prev_intra prev_non_intra in` → `status [intra non_intra]` (64 bytes
-each, raster order).
-
-`slice data [null] in` → `status [size offset flag mb_bit_offset vertical qscale intra_slice]`.
-
-`prepare case progressive max_width max_height data [null] picture iq slice prev_intra prev_non_intra`
-→ `status [picture fields] [word fields] [intra non_intra] [slice fields] [sr_setup]`.
-`case` is a label only; `sr_setup` is three words.
-
 ## Provenance of inputs
 
-Synthetic inputs come from fixed-seed generators. Device inputs cover EMGD 1.8
-and PSB MPEG-2 I/P/B pictures, the libva 0.29 `test_12` fixture values,
-and this repository's MIT `mpeg2_dc_fixture` stream. Public 32-byte slice descriptors
-from the captures appear in their 28-byte form, with the zero horizontal-position
-word removed.
+Synthetic inputs come from fixed-seed generators. The only device inputs are the four
+32-byte render messages of one EMGD 1.8 request, which decoded a constant-colour 64x64
+MPEG-2 picture on our GMA 500 machine, recorded before and after its kernel module filled
+in the page directory and fence fields. They hold addresses, a context number, fence
+numbers, sizes and flags; no picture data and no bitstream is included.

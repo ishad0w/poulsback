@@ -29,14 +29,17 @@ int main(void)
     static const struct {
         sgx535_u32 vm_class;
         sgx535_u64 start, end;
-    } ranges[] = {{POULSBACK_VM_GENERAL, 0x60000000, 0xd0000000},
-                  {POULSBACK_VM_PDS, 0x20000000, 0x30000000},
+    } ranges[] = {{POULSBACK_VM_GENERAL, 0x60000000, 0xcffff000},
+                  {POULSBACK_VM_PDS, 0x20000000, 0x2ffff000},
                   {POULSBACK_VM_CODE, 0x40000000, 0x40300000},
-                  {POULSBACK_VM_DEPTH, 0x50000000, 0x60000000},
-                  {POULSBACK_VM_2D, 0xd0001000, 0xe0000000},
-                  {POULSBACK_VM_PARAMETER, 0x34000000, 0x40000000}};
+                  {POULSBACK_VM_DEPTH, 0x50000000, 0x5ffff000},
+                  {POULSBACK_VM_2D, 0xd0001000, 0xdffff000},
+                  {POULSBACK_VM_PARAMETER, 0x34000000, 0x3ffff000}};
+    /* the device ranges, below and above, and the guard after GENERAL, PDS, DEPTH,
+     * PARAMETER and 2D */
     static const sgx535_u64 device[] = {0x30000000, 0x33fff000, 0x48000000, 0x49fff000, 0x4c000000,
-                                        0x4ffff000, 0x1ffff000, 0xe0000000, 0};
+                                        0x4ffff000, 0x1ffff000, 0xe0000000, 0,          0xcffff000,
+                                        0x2ffff000, 0x5ffff000, 0x3ffff000, 0xdffff000};
     sgx535_u64 start, end, size, align;
     sgx535_u32 word;
 
@@ -52,11 +55,21 @@ int main(void)
                                     POULSBACK_VM_PAGE));
     }
     CHECK(poulsback_vm_class_range(POULSBACK_VM_CLASSES, &start, &end) == POULSBACK_VM_BAD_CLASS);
+    /* The page after every class is in no class and no device range (unmapped). */
+    for (unsigned i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
+        sgx535_u64 next = ranges[i].end;
+        CHECK(!in_class(next) && next != POULSBACK_VM_2D_SCRATCH_VA &&
+              !(next >= POULSBACK_VM_PARAM_VA && next < 0x34000000) &&
+              !(next >= POULSBACK_VM_TABLE_VA && next < 0x4a000000) &&
+              !(next >= POULSBACK_VM_SCENE_VA && next < POULSBACK_VM_SCENE_END));
+    }
     /* Device ranges and the guards belong to no class. */
     for (unsigned i = 0; i < sizeof(device) / sizeof(device[0]); i++)
         CHECK(!in_class(device[i]));
     CHECK(!in_class(POULSBACK_VM_2D_SCRATCH_VA) &&
           POULSBACK_VM_2D_SCRATCH_VA == POULSBACK_VM_TWOD_REQ_BASE);
+    /* The requester/scratch VA is private, not the platform's BAR2 address. */
+    CHECK(POULSBACK_VM_TWOD_REQ_BASE == 0xd0000000 && POULSBACK_VM_2D_SCRATCH_VA == 0xd0000000);
     /* The named device ranges and bases the engine and contexts map. */
     CHECK(POULSBACK_VM_START == 0x20000000 && POULSBACK_VM_END == 0xe0000000);
     CHECK(POULSBACK_VM_PDS_EXEC_BASE == 0x20000000 && POULSBACK_VM_PARAM_VA == 0x30000000);
@@ -67,6 +80,16 @@ int main(void)
     for (sgx535_u64 va = POULSBACK_VM_SCENE_VA; va < POULSBACK_VM_SCENE_END;
          va += POULSBACK_VM_SCENE_SLOT)
         CHECK(!in_class(va) && !in_class(va + POULSBACK_VM_SCENE_SLOT - POULSBACK_VM_PAGE));
+
+    /* MSVDX copies whole 4 MiB PDE windows of the GENERAL-class BOs a video job
+     * lists: every such window holds GENERAL pages only (no device range, no
+     * MSVDX-private window, no 2D scratch page). */
+    CHECK(!poulsback_vm_class_range(POULSBACK_VM_GENERAL, &start, &end));
+    /* The windows are exactly [start, end + guard): the class and its guard page. */
+    CHECK((start & 0x3fffffULL) == 0 && ((end + POULSBACK_VM_PAGE) & 0x3fffffULL) == 0);
+    CHECK(end + POULSBACK_VM_PAGE == POULSBACK_VM_2D_SCRATCH_VA && start > 0x50000000);
+    CHECK(POULSBACK_VM_MSVDX_RENDEC_VA == 0x4a000000 && POULSBACK_VM_MSVDX_STATE_VA == 0x4a300000 &&
+          !in_class(POULSBACK_VM_MSVDX_STATE_VA));
 
     /* Sizes: zero, limits, rounding. */
     CHECK(poulsback_vm_check_bo(POULSBACK_VM_GENERAL, 0, &size, &align) == POULSBACK_VM_BAD_SIZE);
@@ -79,8 +102,12 @@ int main(void)
           POULSBACK_VM_TOO_BIG);
     CHECK(poulsback_vm_check_bo(POULSBACK_VM_PDS, (1u << 20) + 1, &size, &align) ==
           POULSBACK_VM_TOO_BIG);
-    CHECK(poulsback_vm_check_bo(POULSBACK_VM_DEPTH, 16u << 20, &size, &align) == POULSBACK_VM_OK);
-    CHECK(poulsback_vm_check_bo(POULSBACK_VM_DEPTH, (16u << 20) + 1, &size, &align) ==
+    /* DEPTH holds the largest draw-mask scratch: a 2048 x 2048 frame's F32Z plane and stencil
+     * plane, 2048 * 2048 * 5 bytes */
+    CHECK(poulsback_vm_check_bo(POULSBACK_VM_DEPTH, 2048u * 2048u * 5u, &size, &align) ==
+              POULSBACK_VM_OK &&
+          size == 20u << 20);
+    CHECK(poulsback_vm_check_bo(POULSBACK_VM_DEPTH, (20u << 20) + 1, &size, &align) ==
           POULSBACK_VM_TOO_BIG);
     CHECK(poulsback_vm_check_bo(POULSBACK_VM_2D, 64u << 20, &size, &align) == POULSBACK_VM_OK);
     CHECK(poulsback_vm_check_bo(POULSBACK_VM_PARAMETER, 1u << 20, &size, &align) ==
@@ -131,6 +158,10 @@ int main(void)
     CHECK(!poulsback_vm_pte(0x12345000, 0, &word) && word == 0x12345001);
     CHECK(poulsback_vm_pte(0x12345800, 0, &word) == POULSBACK_VM_BAD_ADDRESS);
     CHECK(poulsback_vm_pte(0x100000000ULL, 0, &word) == POULSBACK_VM_BAD_ADDRESS);
+    /* Display pins use the same rule: the last 4 KiB page below 4 GiB is addressable. */
+    CHECK(!poulsback_vm_pte(0xfffff000ULL, 0, &word) && word == 0xfffff001);
+    CHECK(poulsback_vm_pte(0xffffffffULL, 0, &word) == POULSBACK_VM_BAD_ADDRESS);
+    CHECK(poulsback_vm_pte(0x600001000ULL, 0, &word) == POULSBACK_VM_BAD_ADDRESS);
     CHECK(!poulsback_vm_pde(0x0abcd000, &word) && word == 0x0abcd001);
     CHECK(poulsback_vm_pde(0x0abcd004, &word) == POULSBACK_VM_BAD_ADDRESS);
     CHECK(poulsback_vm_pde_index(0xd0000000) == 832 && poulsback_vm_pte_index(0xd0003000) == 3);

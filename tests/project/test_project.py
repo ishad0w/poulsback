@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
+# ruff: noqa: E402
 
-"""Regression tests for acceptance and public/private boundaries."""
+"""Regression tests for the documentation checks and public/private boundaries."""
 
-import copy
 import importlib.util
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -15,270 +16,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('project_checker', ROOT / 'tools/check-project.py')
 CHECKER = importlib.util.module_from_spec(SPEC)
 exec(compile(Path(SPEC.origin).read_bytes(), SPEC.origin, 'exec'), CHECKER.__dict__)
-
-
-class ContractTests(unittest.TestCase):
-    def setUp(self):
-        self.catalog = CHECKER.parse((ROOT / 'spec/dod.json').read_bytes())
-        self.baseline = CHECKER.parse((ROOT / 'tests/project/acceptance_ids.json').read_bytes())
-
-    def test_existing_ids_mandatory_cases_and_scopes_preserved(self):
-        CHECKER.validate_catalog(self.catalog)
-        CHECKER.validate_preserved_ids(self.catalog, self.baseline)
-
-    def test_new_requirement_is_allowed_without_a_count_or_hash_override(self):
-        node = copy.deepcopy(self.catalog['domains'][0]['requirements'][0])
-        node['id'] = '2d-native.additional-review'
-        node['criteria_ref'] = 'tests/acceptance/2d-native.md#' + node['id']
-        node['cases'][0]['id'] = '2d-native.additional-case'
-        node['cases'][0]['criteria_ref'] = 'tests/acceptance/2d-native.md#' + node['cases'][0]['id']
-        self.catalog['domains'][0]['requirements'].append(node)
-        result = CHECKER.validate_catalog(self.catalog)
-        CHECKER.validate_preserved_ids(self.catalog, self.baseline)
-        retired = sum(1 for e in self.catalog['retired'] if e['kind'] == 'requirement')
-        self.assertEqual(result['requirements'], len(self.baseline['requirements']) - retired + 1)
-
-    def test_lost_requirement_and_optionalizing_are_refused(self):
-        for change in ('remove', 'optional'):
-            self.setUp()
-            requirements = self.catalog['domains'][0]['requirements']
-            if change == 'remove':
-                requirements.pop(0)
-            else:
-                requirements[0]['mandatory'] = False
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                CHECKER.validate_preserved_ids(self.catalog, self.baseline)
-
-    def test_case_cannot_be_removed_reparented_or_promoted(self):
-        for change in ('remove', 'reparent', 'scope'):
-            self.setUp()
-            first, second = self.catalog['domains'][0]['requirements'][:2]
-            if change == 'remove':
-                second['cases'].pop()
-            elif change == 'reparent':
-                first['cases'].append(second['cases'].pop())
-            else:
-                second['cases'][0]['required_backend'] = 'CPU_VM'
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                CHECKER.validate_preserved_ids(self.catalog, self.baseline)
-
-    def test_dependency_cycles_and_unknown_nodes_refused(self):
-        for location in ('domains', 'integration_milestones'):
-            self.setUp()
-            self.catalog[location][0]['prerequisites'] = [self.catalog[location][0]['id']]
-            with self.subTest(location=location), self.assertRaisesRegex(ValueError, 'cycle'):
-                CHECKER.validate_catalog(self.catalog)
-        self.setUp()
-        self.catalog['domains'][0]['prerequisites'] = ['unknown']
-        with self.assertRaisesRegex(ValueError, 'unknown prerequisite'):
-            CHECKER.validate_catalog(self.catalog)
-
-    def test_criteria_anchor_must_belong_to_its_own_id(self):
-        first, second = self.catalog['domains'][0]['requirements'][:2]
-        first['criteria_ref'] = second['criteria_ref']
-        with self.assertRaisesRegex(ValueError, 'stable ID'):
-            CHECKER.validate_catalog(self.catalog)
-
-    def test_criteria_paths_are_canonical_local_markdown(self):
-        node = self.catalog['domains'][0]['requirements'][0]
-        for path in (
-            '../escape.md',
-            '/absolute.md',
-            './alias.md',
-            'dir\\file.md',
-            'https://host/a.md',
-        ):
-            node['criteria_ref'] = path + '#' + node['id']
-            with self.subTest(path=path), self.assertRaises(ValueError):
-                CHECKER.validate_catalog(self.catalog)
-
-    def test_shared_parameter_references_cannot_be_missing_or_cyclic(self):
-        node = self.catalog['integration_milestones'][0]['cases'][0]
-        for target in ('missing.case', node['id']):
-            node['parameters']['fault_matrix_case'] = target
-            with self.subTest(target=target), self.assertRaises(ValueError):
-                CHECKER.validate_catalog(self.catalog)
-
-    def test_removed_evidence_disposition_policy_is_not_a_valid_parameter_reference(self):
-        case = self.catalog['domains'][0]['requirements'][0]['cases'][0]
-        case['parameters']['artifact_stage_policy'] = (
-            'Apply coverage_policy.evidence_dispositions to this outcome.'
-        )
-        with self.assertRaisesRegex(ValueError, 'removed evidence disposition policy'):
-            CHECKER.validate_catalog(self.catalog)
-
-    def test_expanded_raster_lifetime_and_api_boundaries_are_present(self):
-        cases = {
-            c['id']: c
-            for d in self.catalog['domains']
-            for r in d['requirements']
-            for c in r['cases']
-        }
-        self.assertTrue(cases['gles2.winsys-contexts']['parameters']['concurrency'])
-        self.assertTrue(cases['gles2.winsys-contexts']['parameters']['client_failure'])
-        self.assertTrue(cases['gles2.raster-states']['parameters']['coordinate_cross_cases'])
-        self.assertTrue(cases['gles2.fragment-state-matrix']['parameters']['depth_cross_cases'])
-        self.assertTrue(cases['gles2.fragment-state-matrix']['parameters']['source_sample_state'])
-        self.assertTrue(cases['gles2.fbo-states']['parameters']['size_and_pressure'])
-        self.assertTrue(cases['gles2.spec-to-case-map']['parameters']['limit_boundaries'])
-
-    def test_mixed_scope_requires_every_constituent_backend(self):
-        node = next(
-            r
-            for d in self.catalog['domains']
-            for r in d['requirements']
-            if r['id'] == 'release.hang-recovery'
-        )
-        self.assertEqual(node['required_backend'], 'MIXED')
-        node['cases'][1]['required_backend'] = 'CPU_VM'
-        node['cases'][1]['runner_suite']['backend'] = 'CPU_VM'
-        with self.assertRaisesRegex(ValueError, 'aggregate backend'):
-            CHECKER.validate_catalog(self.catalog)
-
-    def test_run_status_is_not_an_acceptance_parameter(self):
-        node = self.catalog['domains'][0]['requirements'][0]
-        node['status'] = 'HW_PASS'
-        with self.assertRaisesRegex(ValueError, 'requirement fields'):
-            CHECKER.validate_catalog(self.catalog)
-
-    def test_runner_registration_is_allowed_but_must_match_case_scope(self):
-        case = self.catalog['integration_milestones'][0]['cases'][0]
-        case['runner_suite'] = dict(
-            entrypoint='tools/check-gem-policy.py',
-            arguments=[],
-            backend='CPU_VM',
-            repository='driver',
-            builder='C3',
-        )
-        CHECKER.validate_catalog(self.catalog)
-        case['runner_suite']['backend'] = 'HARDWARE'
-        with self.assertRaisesRegex(ValueError, 'scope mismatch'):
-            CHECKER.validate_catalog(self.catalog)
-        for field, value in (('repository', 'elsewhere'), ('builder', ''), ('entrypoint', '../x')):
-            self.setUp()
-            case = self.catalog['integration_milestones'][0]['cases'][0]
-            case['runner_suite'] = dict(
-                entrypoint='tools/check-gem-policy.py',
-                arguments=[],
-                backend='CPU_VM',
-                repository='driver',
-                builder='C3',
-            )
-            case['runner_suite'][field] = value
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                CHECKER.validate_catalog(self.catalog)
-
-    def test_every_domain_is_in_m1_or_after_it(self):
-        policy = self.catalog['coverage_policy']
-        policy['after_m1_domains'].remove('mpeg2')
-        with self.assertRaisesRegex(ValueError, 'in M1 or after it'):
-            CHECKER.validate_catalog(self.catalog)
-        self.setUp()
-        self.catalog['coverage_policy']['m1_domains'].append('mpeg2')
-        with self.assertRaisesRegex(ValueError, 'in M1 or after it'):
-            CHECKER.validate_catalog(self.catalog)
-
-    def test_an_id_is_retired_never_deleted(self):
-        retired = self.catalog['retired']
-        entry = next(e for e in retired if e['id'] == 'integration.typed-kms')
-        retired.remove(entry)
-        with self.assertRaisesRegex(ValueError, 'lost or reparented'):
-            CHECKER.validate_preserved_ids(self.catalog, self.baseline)
-        self.setUp()
-        self.catalog['retired'].append(
-            dict(id='gles2.alu-vectors', kind='case', parent='gles2.arithmetic', reason='x',
-                 replaced_by=[])
-        )
-        with self.assertRaisesRegex(ValueError, 'retired ID is live'):
-            CHECKER.validate_catalog(self.catalog)
-
-    def test_case_list_path_is_bound_to_the_case_id(self):
-        case = self.catalog['domains'][0]['requirements'][1]['cases'][0]
-        self.assertEqual(case['case_list'], 'spec/cases/' + case['id'] + '.json')
-        case['case_list'] = 'spec/cases/other.json'
-        with self.assertRaisesRegex(ValueError, 'case list path'):
-            CHECKER.validate_catalog(self.catalog)
-
-    def test_malformed_cases_and_unsafe_artifacts_refused(self):
-        for field, value in [
-            ('parameters', {}),
-            ('artifacts', []),
-            ('artifacts', ['../escape']),
-            ('artifacts', ['same', 'same']),
-            ('required_backend', []),
-            ('runner_suite', 'execute.py'),
-        ]:
-            self.setUp()
-            self.catalog['domains'][0]['requirements'][0]['cases'][0][field] = value
-            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
-                CHECKER.validate_catalog(self.catalog)
-
-    def test_release_and_integration_scopes_are_distinct(self):
-        self.catalog['required_for_release'].remove('mpeg2')
-        with self.assertRaisesRegex(ValueError, 'release domain coverage'):
-            CHECKER.validate_catalog(self.catalog)
-        self.setUp()
-        self.catalog['integration_milestones'][0]['closes_domains'] = True
-        with self.assertRaisesRegex(ValueError, 'cannot close'):
-            CHECKER.validate_catalog(self.catalog)
-
-    def test_gears_second_application_and_decoder_prerequisites_preserved(self):
-        milestone = next(
-            m for m in self.catalog['integration_milestones'] if m['id'] == 'integration.gears'
-        )
-        gears, heads = milestone['cases']
-        self.assertEqual(gears['id'], 'integration.gears-acceptance')
-        self.assertEqual(
-            [m['size'] for m in gears['parameters']['modes']], [[640, 640], [1280, 800]]
-        )
-        self.assertTrue(all(m['minimum_seconds'] >= 120 for m in gears['parameters']['modes']))
-        self.assertEqual(gears['parameters']['swap_control']['requested_interval'], 0)
-        self.assertIn('swap-control.original.json', gears['artifacts'])
-        self.assertGreaterEqual(heads['parameters']['minimum_local_connections'], 2)
-        self.assertEqual(
-            next(d for d in self.catalog['domains'] if d['id'] == 'mpeg2')['prerequisites'], []
-        )
-
-    def test_complete_blitter_matrix_keeps_required_formats_and_all_rops(self):
-        cases = {
-            c['id']: c
-            for d in self.catalog['domains']
-            for r in d['requirements']
-            for c in r['cases']
-        }
-        contract = cases['2d-native.contract-manifest']['parameters']
-        required_formats = {'ARGB8888', 'XRGB8888', 'RGB565'}
-        self.assertTrue(required_formats <= set(contract['required_formats']))
-        rops = contract['required_ROPs']
-        self.assertEqual(len(set(rops)), 16)
-        for ident in ('2d-native.fill-all-rops', '2d-native.copy-all-rops'):
-            self.assertTrue(required_formats <= set(cases[ident]['parameters']['formats']))
-            self.assertEqual(set(cases[ident]['parameters']['rops']), set(rops))
-
-    def test_limited_graphics_does_not_depend_on_full_release_domains(self):
-        domains = {d['id']: d for d in self.catalog['domains']}
-        for ident in ('gles2', '2d-x11'):
-            self.assertNotIn('2d-native', domains[ident]['prerequisites'])
-        self.assertNotIn('gles2', domains['2d-x11']['prerequisites'])
-        self.assertIn('integration.xorg', domains['2d-x11']['required_milestones'])
-        for ident in ('vulkan-feasibility', 'encode-feasibility'):
-            self.assertEqual(domains[ident]['required_milestones'], [])
-
-    def test_serial_draw_and_second_application_keep_their_acceptance_extent(self):
-        cases = {c['id']: c for m in self.catalog['integration_milestones'] for c in m['cases']}
-        repeat = cases['integration.repeat-depth']['parameters']
-        self.assertGreaterEqual(repeat['numbered_frames'], 256)
-        self.assertTrue({(64, 64), (1280, 800)} <= {tuple(s) for s in repeat['sizes']})
-        heads = cases['integration.glxheads-acceptance']
-        self.assertEqual(heads['required_backend'], 'HARDWARE')
-        self.assertGreaterEqual(heads['parameters']['minimum_seconds'], 120)
-        for fallback in ('indirect GLX context', 'software rasterizer'):
-            self.assertIn(fallback, heads['parameters']['refuse'])
-
-    def test_duplicate_and_nonfinite_json_refused(self):
-        for value in ('{"a":1,"a":2}', '{"a":NaN}', '{"a":1e999}'):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                CHECKER.parse(value)
 
 
 class PublicBoundaryTests(unittest.TestCase):
@@ -326,6 +63,25 @@ class PublicBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'symlinked project content'):
                 list(CHECKER.project_files(root))
 
+    def test_agent_guide_alias_is_the_only_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'AGENTS.md').write_text('# Agents\n', encoding='utf-8')
+            (root / 'CLAUDE.md').symlink_to('AGENTS.md')
+            self.assertEqual(
+                {relative for _, relative in CHECKER.project_files(root)}, {'AGENTS.md'}
+            )
+            (root / 'CLAUDE.md').unlink()
+            (root / 'README.md').write_text('# Readme\n', encoding='utf-8')
+            (root / 'CLAUDE.md').symlink_to('README.md')
+            with self.assertRaisesRegex(ValueError, 'symlinked project content'):
+                list(CHECKER.project_files(root))
+            (root / 'CLAUDE.md').unlink()
+            (root / 'docs').mkdir()
+            (root / 'docs' / 'CLAUDE.md').symlink_to('../AGENTS.md')
+            with self.assertRaisesRegex(ValueError, 'symlinked project content'):
+                list(CHECKER.project_files(root))
+
     def test_factual_source_attribution_allowed(self):
         CHECKER.scan_text('example.md', 'Linux and Mesa retain their source notices.')
 
@@ -344,11 +100,16 @@ class PublicBoundaryTests(unittest.TestCase):
     def test_credential_assignment_refused(self):
         with self.assertRaises(ValueError):
             CHECKER.scan_text('example.txt', 'pass' + 'word = literal')
+        with self.assertRaises(ValueError):
+            CHECKER.scan_text('w.yml', '          pass' + 'word:\n            literal')
+
+    def test_actions_expression_is_not_a_literal_credential(self):
+        CHECKER.scan_text('w.yml', '          pass' + 'word: ${{ github.token }}')
 
     def test_local_markdown_link_checks_target_and_escape(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / 'docs').mkdir()
+            (root / 'docs/development').mkdir(parents=True)
             (root / 'README.md').write_text('readme')
             CHECKER.markdown_links(root, 'docs/test.md', '[root](../README.md)')
             (root / 'docs/test.md').write_text('# Here\n')
@@ -449,7 +210,7 @@ class PublicBoundaryTests(unittest.TestCase):
     def test_new_document_requires_both_reader_route_and_owner_map(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / 'docs').mkdir()
+            (root / 'docs/development').mkdir(parents=True)
             (root / 'README.md').write_text('[agents](AGENTS.md)')
             (root / 'AGENTS.md').write_text('[map](MAP.md) [memory](MEMORY.md)')
             (root / 'MAP.md').write_text('# Map\n')
@@ -467,7 +228,7 @@ class PublicBoundaryTests(unittest.TestCase):
     def test_examples_and_remote_links_do_not_supply_a_document_route(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / 'docs').mkdir()
+            (root / 'docs/development').mkdir(parents=True)
             (root / 'README.md').write_text(
                 '```md\n[agents](AGENTS.md)\n```\n[remote](https://example.org/AGENTS.md)'
             )
@@ -476,7 +237,7 @@ class PublicBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unreachable.*AGENTS.md'):
                 CHECKER.documentation_routes(root)
 
-    def test_authored_docs_are_read_only_and_checked_marks_need_scoped_basis(self):
+    def test_authored_docs_are_read_only(self):
         import shutil
 
         with tempfile.TemporaryDirectory() as directory:
@@ -489,110 +250,285 @@ class PublicBoundaryTests(unittest.TestCase):
             readme.write_text(authored)
             report = CHECKER.check(root)
             self.assertEqual(readme.read_text(), authored)
-            self.assertFalse(report['run_results_evaluated'])
-            self.assertFalse(report['hardware_capability_promoted'])
-            checklist = root / 'docs/checklist.md'
-            text = checklist.read_text().replace(
-                '- [ ] `integration.bootstrap`', '- [x] `integration.bootstrap`'
-            )
-            checklist.write_text(text)
-            with self.assertRaisesRegex(ValueError, 'reviewed basis'):
-                CHECKER.check(root)
-            text = text.replace('- [x] `integration.bootstrap`', '- [ ] `integration.bootstrap`')
+            self.assertEqual(report, {'status': 'PASS_DOCUMENTS'})
+            tests = root / 'docs/development/tests.md'
             # An editorial change must not require regenerating the document.
-            checklist.write_text(text + '\nA human-maintained explanation.\n')
+            with tests.open('a') as output:
+                output.write('\nA human-maintained explanation.\n')
             CHECKER.check(root)
             with readme.open('a') as output:
                 output.write('\n[broken](missing.md)\n')
             with self.assertRaisesRegex(ValueError, 'broken Markdown link'):
                 CHECKER.check(root)
 
-    def test_checked_basis_scope_cannot_substitute_cpu_for_hardware(self):
-        import shutil
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'docs').mkdir()
-            (root / 'tests').mkdir()
-            shutil.copytree(ROOT / 'tests/acceptance', root / 'tests/acceptance')
-            text = (ROOT / 'docs/checklist.md').read_text()
-            text = text.replace('- [ ] `integration.bootstrap`', '- [x] `integration.bootstrap`')
-            lines = text.splitlines()
-            i = next(
-                i
-                for i, line in enumerate(lines)
-                if line.startswith('- [x] `integration.bootstrap`')
-            )
-            lines.insert(i + 1, '  Basis (CPU_VM): [review](review.md)')
-            (root / 'docs/review.md').write_text(
-                '# Reviewed binding\n\nSource/build/profile: fixture.\n'
-            )
-            (root / 'docs/checklist.md').write_text('\n'.join(lines) + '\n')
-            with self.assertRaisesRegex(ValueError, 'scope mismatch'):
-                CHECKER.validate_acceptance_documents(
-                    root, CHECKER.parse((ROOT / 'spec/dod.json').read_bytes())
-                )
-            (root / 'docs/checklist.md').write_text(
-                '\n'.join(lines).replace('Basis (CPU_VM)', 'Basis (HARDWARE)') + '\n'
-            )
-            CHECKER.validate_acceptance_documents(
-                root, CHECKER.parse((ROOT / 'spec/dod.json').read_bytes())
-            )
-
-    def test_fenced_example_cannot_replace_a_checklist_requirement(self):
-        import shutil
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'docs').mkdir()
-            shutil.copytree(ROOT / 'tests/acceptance', root / 'tests/acceptance')
-            text = (ROOT / 'docs/checklist.md').read_text()
-            lines = text.splitlines()
-            i = next(
-                i
-                for i, line in enumerate(lines)
-                if line.startswith('- [ ] `integration.bootstrap`')
-            )
-            for begin, end in (('```md', '```'), ('<!--', '-->')):
-                hidden = [*lines[:i], begin, *lines[i : i + 2], end, *lines[i + 2 :]]
-                (root / 'docs/checklist.md').write_text('\n'.join(hidden) + '\n')
-                with (
-                    self.subTest(begin=begin),
-                    self.assertRaisesRegex(ValueError, 'lost or unknown checklist'),
-                ):
-                    CHECKER.validate_acceptance_documents(
-                        root, CHECKER.parse((ROOT / 'spec/dod.json').read_bytes())
-                    )
-
     def test_tool_index_covers_commands_and_nested_helpers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'tools/helpers').mkdir(parents=True)
-            (root / 'docs').mkdir()
+            (root / 'docs/development').mkdir(parents=True)
             (root / 'tools/run.py').write_text('')
             (root / 'tools/helpers/inputs.py').write_text('')
-            guide = root / 'docs/tools.md'
-            guide.write_text('[run](../tools/run.py)\n')
+            guide = root / 'docs/development/tools.md'
+            guide.write_text('[run](../../tools/run.py)\n')
             with self.assertRaisesRegex(ValueError, 'missing.*tools/helpers/inputs.py'):
                 CHECKER.tool_documentation(root)
-            guide.write_text('[run](../tools/run.py)\n[inputs](../tools/helpers/inputs.py)\n')
+            guide.write_text('[run](../../tools/run.py)\n[inputs](../../tools/helpers/inputs.py)\n')
             CHECKER.tool_documentation(root)
+
+    def test_notices_gpl_list_equals_the_spdx_declarations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            notices = root / 'NOTICES.md'
+            head = 'The following files declare `GPL-2.0-only`, as below.\n\n'
+            notices.write_text(head + '- `kernel/a.c`\n- `kernel/b.h`\n\nNext paragraph.\n')
+            CHECKER.validate_notices(root, ['kernel/b.h', 'kernel/a.c'])
+            with self.assertRaisesRegex(ValueError, 'lacks kernel/cpu/c.c'):
+                CHECKER.validate_notices(root, ['kernel/a.c', 'kernel/b.h', 'kernel/cpu/c.c'])
+            with self.assertRaisesRegex(ValueError, 'without that SPDX line: kernel/b.h'):
+                CHECKER.validate_notices(root, ['kernel/a.c'])
+            notices.write_text(head + '- `kernel/b.h`\n- `kernel/a.c`\n')
+            with self.assertRaisesRegex(ValueError, 'not sorted'):
+                CHECKER.validate_notices(root, ['kernel/a.c', 'kernel/b.h'])
+        self.assertTrue(CHECKER.GPL_ONLY.search('/* SPDX-License-Identifier: GPL-2.0-only */'))
+        self.assertTrue(CHECKER.GPL_ONLY.search('// SPDX-License-Identifier: GPL-2.0-only'))
+        self.assertFalse(
+            CHECKER.GPL_ONLY.search('/* SPDX-License-Identifier: MIT OR GPL-2.0-only */')
+        )
+        self.assertFalse(
+            CHECKER.GPL_ONLY.search(
+                '// SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note'
+            )
+        )
+
+    def test_gma500_patch_table_counts_its_lines(self):
+        """docs/architecture/index.md's per-file gma500.patch table states each file's added and
+        removed lines as the patch itself has them (hunk bodies, never the file headers)."""
+        patch = next((ROOT / 'kernel/linux').glob('*/gma500.patch')).read_text().splitlines()
+        counts, name, left = {}, None, [0, 0]
+        for line in patch:
+            if left == [0, 0] and line.startswith('--- a/'):
+                name = line[len('--- a/') :]
+                counts[name] = [0, 0]
+            elif line.startswith('@@ '):
+                old, new = line.split(' ')[1:3]
+                left = [int((old.split(',') + ['1'])[1]), int((new.split(',') + ['1'])[1])]
+            elif left != [0, 0]:
+                if line.startswith('+'):
+                    counts[name][0] += 1
+                    left[1] -= 1
+                elif line.startswith('-'):
+                    counts[name][1] += 1
+                    left[0] -= 1
+                elif not line.startswith('\\'):
+                    left = [left[0] - 1, left[1] - 1]
+        page = (ROOT / 'docs/architecture/index.md').read_text()
+        rows = {
+            match.group(1): [int(match.group(2)), int(match.group(3))]
+            for match in re.finditer(r'^\| `([^`]+)` \| \+(\d+) −(\d+) \|', page, re.M)
+        }
+        self.assertEqual(rows, counts)
+
+    def test_docs_name_no_commit_hash(self):
+        text = 'main `897ca1e8`\nregister `0x1d9c`, `0xdead0001`, 1600000 kHz\nAOSP `psb_video` `dfc4b4b`\n'
+        self.assertEqual(CHECKER.commit_hashes('docs/a.md', text), ['docs/a.md:1: 897ca1e8'])
+        self.assertEqual(CHECKER.commit_hashes('README.md', text), [])
+        self.assertEqual(CHECKER.commit_hashes('docs/b.md', 'sha256 ' + 'ab12' * 16), [])
 
     def test_tool_index_rejects_deleted_links_and_example_only_coverage(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'tools').mkdir()
-            (root / 'docs').mkdir()
+            (root / 'docs/development').mkdir(parents=True)
             tool = root / 'tools/run.py'
             tool.write_text('')
-            guide = root / 'docs/tools.md'
-            guide.write_text('```md\n[run](../tools/run.py)\n```\n')
+            guide = root / 'docs/development/tools.md'
+            guide.write_text('```md\n[run](../../tools/run.py)\n```\n')
             with self.assertRaisesRegex(ValueError, 'missing.*tools/run.py'):
                 CHECKER.tool_documentation(root)
-            guide.write_text('[run](../tools/run.py)\n')
+            guide.write_text('[run](../../tools/run.py)\n')
             tool.unlink()
             with self.assertRaisesRegex(ValueError, 'broken Markdown link'):
                 CHECKER.tool_documentation(root)
+
+    def test_device_pages_are_exempt_from_map_but_validated_strictly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'docs/devices/umpc').mkdir(parents=True)
+            (root / 'docs/development').mkdir(parents=True)
+            (root / 'docs/re').mkdir(parents=True)
+            (root / 'README.md').write_text(
+                '[agents](AGENTS.md) [devices](docs/devices/index.md)\n'
+            )
+            (root / 'AGENTS.md').write_text('[map](MAP.md) [memory](MEMORY.md)\n')
+            (root / 'MEMORY.md').write_text('# Memory\n')
+            (root / 'MAP.md').write_text(
+                '[index](docs/devices/index.md) [metrics](docs/development/device-metrics.md) '
+                '[template](docs/development/adding-a-device.md) [reg](docs/re/register.md)\n'
+            )
+            (root / 'docs/re/register.md').write_text('# Register\n\nHW-BOOT-001\n')
+            (root / 'docs/devices/index.md').write_text(
+                '# Devices\n\n'
+                '## Device catalog\n\n'
+                '| Device | Page |\n'
+                '| --- | --- |\n'
+                '| Acme Board 1A | [Acme Board 1](umpc/acme-board-1.md) |\n'
+                '| Acme Board 1B | [Acme Board 1](umpc/acme-board-1.md) |\n\n'
+                '[metrics](../development/device-metrics.md) [template](../development/adding-a-device.md)\n'
+            )
+            (root / 'docs/development/device-metrics.md').write_text(
+                '# Metrics\n\n'
+                '| Metric ID | Section | Unit | Status | Command |\n'
+                '| --- | --- | --- | --- | --- |\n'
+                '| `gfx.3d.poulscube-timed` | Graphics | fps | active | probe |\n'
+                '| `video.wc-read.sse2` | Video | MB/s | active | probe |\n'
+            )
+            valid_page = (
+                '# Acme Board 1\n\n'
+                '## Identity\n\n'
+                '| Field | Value |\n'
+                '| --- | --- |\n'
+                '| Vendor | Acme |\n'
+                '| Model | Board 1 |\n'
+                '| Also sold as | — |\n'
+                '| Platform | Poulsbo (GMA 500) |\n'
+                '| CPU | Atom Z520 |\n'
+                '| GPU PCI ID | `8086:8108` |\n'
+                '| Subsystem ID | `1234:5678` |\n'
+                '| Memory | 1 GiB DDR2 |\n'
+                '| Panel and outputs | 1280×800 LVDS |\n'
+                '| Storage | PATA |\n'
+                '| Radios and peripherals | Wi-Fi |\n'
+                '| Firmware | BIOS 1.0 |\n\n'
+                '## Observed variants\n\n'
+                '| Variant | CPU | Notes |\n'
+                '| --- | --- | --- |\n'
+                '| `B1-A` | Atom Z520 | Base |\n\n'
+                '## Boot and setup\n\nNone.\n\n'
+                '## Support status\n\nOK.\n\n'
+                '## Display\n\nNot yet measured.\n\n'
+                '## Graphics\n\nNot yet measured.\n\n'
+                '## Video\n\n'
+                '| Metric ID | Variant | Value | Unit | OS / stack | Conditions '
+                '| Version / Commit | Notes |\n'
+                '| --- | --- | --- | --- | --- | --- | --- | --- |\n'
+                '| `video.wc-read.sse2` | `B1-A` | `98` | MB/s | Debian 12 '
+                '| `a=1, b=2` | `0.20261217.39941-1~deb12u1` | N=7 \\| median |\n\n'
+                '## Sleep and power\n\nNot yet measured.\n\n'
+                '## Quirks\n\nNo known quirks.\n\n'
+                '## Verification\n\nHW-BOOT-001.\n'
+            )
+            (root / 'docs/devices/umpc/acme-board-1.md').write_text(valid_page)
+            (root / 'docs/development/adding-a-device.md').write_text(
+                '# Template\n\n```markdown\n' + valid_page + '```\n'
+            )
+            (root / 'mkdocs.yml').write_text(
+                'site_name: Poulsback\n'
+                'nav:\n'
+                '  - Devices:\n'
+                '      - Overview: devices/index.md\n'
+                '      - Acme Board 1: devices/umpc/acme-board-1.md\n'
+            )
+            CHECKER.documentation_routes(root)
+            CHECKER.validate_devices(root)
+
+            bad_pages = (
+                (valid_page.replace('`B1-A` | `98`', '`UNKNOWN` | `98`'), 'unknown Variant'),
+                (valid_page.replace('`a=1, b=2`', '`z=1, a=2`'), 'unique sorted key=value'),
+                (valid_page.replace('`98`', '`98 / 100`'), 'non-numeric Value'),
+                (valid_page.replace('HW-BOOT-001', 'HW-FAKE-999'), 'unknown hardware claim'),
+                (valid_page.replace('MB/s', 'fps'), 'unit mismatch'),
+                (
+                    valid_page.replace('`video.wc-read.sse2`', '`gfx.3d.poulscube-timed`'),
+                    'belongs in Graphics, not Video',
+                ),
+                (
+                    valid_page.replace('Version / Commit', 'Commit'),
+                    'malformed measurement table header',
+                ),
+                (
+                    valid_page.replace(
+                        '## Sleep and power',
+                        '| Metric ID | Variant | Value | Unit | OS / stack | Conditions '
+                        '| Version / Commit | Notes |\n'
+                        '| --- | --- | --- | --- | --- | --- | --- | --- |\n'
+                        '| `video.wc-read.sse2` | `B1-A` | `99` | MB/s | `Debian 12` '
+                        '| `a=1,b=2` | `v0.1.0` | dup |\n\n## Sleep and power',
+                    ),
+                    'duplicate measurement key',
+                ),
+                (
+                    valid_page.replace('`0.20261217.39941-1~deb12u1`', '`fc5e4f04`'),
+                    'invalid Version / Commit',
+                ),
+            )
+            for mutated, error in bad_pages:
+                (root / 'docs/devices/umpc/acme-board-1.md').write_text(mutated)
+                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                    CHECKER.validate_devices(root)
+
+            # A page outside a form factor directory fails.
+            stray = root / 'docs/devices/acme-board-1.md'
+            stray.write_text(valid_page)
+            with self.assertRaisesRegex(ValueError, 'must be in docs/devices/<form factor>/'):
+                CHECKER.validate_devices(root)
+            stray.unlink()
+
+            # Duplicate or empty Device catalog rows fail.
+            (root / 'docs/devices/umpc/acme-board-1.md').write_text(valid_page)
+            (root / 'docs/devices/index.md').write_text(
+                '# Devices\n\n'
+                '## Device catalog\n\n'
+                '| Device | Page |\n'
+                '| --- | --- |\n'
+                '| Acme Board 1A | [Acme Board 1](umpc/acme-board-1.md) |\n'
+                '| Acme Board 1A | [Acme Board 1](umpc/acme-board-1.md) |\n\n'
+                '[metrics](../development/device-metrics.md) [template](../development/adding-a-device.md)\n'
+            )
+            with self.assertRaisesRegex(ValueError, 'duplicate device row'):
+                CHECKER.validate_devices(root)
+            (root / 'docs/devices/index.md').write_text(
+                '# Devices\n\n'
+                '## Device catalog\n\n'
+                '| Device | Page |\n'
+                '| --- | --- |\n'
+                '|  | [Acme Board 1](umpc/acme-board-1.md) |\n\n'
+                '[metrics](../development/device-metrics.md) [template](../development/adding-a-device.md)\n'
+            )
+            with self.assertRaisesRegex(ValueError, 'empty Device cell'):
+                CHECKER.validate_devices(root)
+
+            # Unsorted catalog and mkdocs nav fail.
+            (root / 'docs/devices/umpc/acme-board-0.md').write_text(valid_page)
+            (root / 'docs/devices/index.md').write_text(
+                '# Devices\n\n'
+                '## Device catalog\n\n'
+                '| Device | Page |\n'
+                '| --- | --- |\n'
+                '| Acme Board 1 | [Acme Board 1](umpc/acme-board-1.md) |\n'
+                '| Acme Board 0 | [Acme Board 0](umpc/acme-board-0.md) |\n\n'
+                '[metrics](../development/device-metrics.md) [template](../development/adding-a-device.md)\n'
+            )
+            with self.assertRaisesRegex(ValueError, 'Device catalog must be sorted'):
+                CHECKER.validate_devices(root)
+            (root / 'docs/devices/index.md').write_text(
+                '# Devices\n\n'
+                '## Device catalog\n\n'
+                '| Device | Page |\n'
+                '| --- | --- |\n'
+                '| Acme Board 0 | [Acme Board 0](umpc/acme-board-0.md) |\n'
+                '| Acme Board 1 | [Acme Board 1](umpc/acme-board-1.md) |\n\n'
+                '[metrics](../development/device-metrics.md) [template](../development/adding-a-device.md)\n'
+            )
+            (root / 'mkdocs.yml').write_text(
+                'site_name: Poulsback\n'
+                'nav:\n'
+                '  - Devices:\n'
+                '      - Overview: devices/index.md\n'
+                '      - Acme Board 1: devices/umpc/acme-board-1.md\n'
+                '      - Acme Board 0: devices/umpc/acme-board-0.md\n'
+            )
+            with self.assertRaisesRegex(ValueError, 'entries must be sorted by page path'):
+                CHECKER.validate_devices(root)
 
 
 if __name__ == '__main__':

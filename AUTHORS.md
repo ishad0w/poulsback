@@ -9,6 +9,8 @@ work when it is adapted or included in a release.
 ## Project contributors
 
 - [Alex / ishad0w](https://github.com/ishad0w) — project author and maintainer.
+- [DoubleDensity](https://github.com/DoubleDensity) — system sleep, display memory
+  reserve, MPEG-2 decoding fixes, the reference kernel container and tests.
 
 This file keeps project credit with source archives and public snapshots, even
 when they do not contain the full development history.
@@ -38,8 +40,8 @@ contributions.
 Git authorship and agreed coauthor trailers provide additional detail where
 history is available.
 
-[Contributing](CONTRIBUTING.md) explains sign-offs, applicable licences and
-preservation of original notices.
+[Contributing](CONTRIBUTING.md) explains applicable licences and preservation
+of original notices.
 
 ## Other acknowledgements
 

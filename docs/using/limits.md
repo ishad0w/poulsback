@@ -1,0 +1,377 @@
+# Support limits
+
+Use the component guide that owns the operation you are trying to run. A graphics context, a
+decoded surface and a displayed frame establish different things about the stack.
+
+## Hardware and API scope
+
+The kernel matches Intel GMA 500 (Poulsbo) and GMA 600 (Oak Trail) devices from the
+[platform profiles](../hardware/platforms.md#graphics-identity). A matching PCI ID is a starting
+point. The core revision, board wiring and boot configuration still govern admission and
+which outputs have been exercised. Compare your board with [Devices](../devices/index.md).
+
+Mesa exposes OpenGL 2.1 compatibility and OpenGL ES 2.0 contexts, with OpenGL ES-CM 1.1
+through the fixed-function state tracker. OpenGL 3.0 and Vulkan are outside this driver.
+See the [graphics admission guide](../internals/mesa/index.md#screen-admission) for compiler and draw
+limits.
+
+Poulsback has not gone through the Khronos conformance process. The version numbers name the API
+level that Mesa exposes, not a certified implementation.
+
+A render target (a texture or renderbuffer) can be up to 2048 pixels on each axis. A window that
+spans monitors draws up to 4064 pixels wide and 4095 high, with at most 16 MiB in its colour buffer
+(4064 × 1032, or 2560 × 1638; a larger one gets no back buffer).
+
+The viewport of such a window's scene stays within 2048 columns and rows, as GL's maximum viewport:
+a fullscreen application wider than 2048 draws its scene into 2048 columns and clears the rest. A
+viewport that hangs past such a window's right or bottom edge has its vertices there clamped to the
+edge. Full width is not supported yet. The output's scanout extent has separate limits.
+
+In such a window these operations are refused, counted and named on stderr instead of drawing
+wrong pixels; the rest of the frame draws:
+
+| Operation in a window over 2048 | Refusal |
+| --- | --- |
+| A depth or stencil test or write over pixels drawn at another stage origin since the last whole depth or stencil clear (views more than about 2048 apart that overlap) | `depth drawn at an overlapping wide stage` |
+| The same over pixels whose depth left with a replaced stage plane (more than four origins drawn since a whole clear), or over any pixel of a window depth another context drew or cleared since this context last did, or that this context drew before it bound another wide window's depth (until a whole depth or stencil clear) | `depth drawn at a wide stage origin no longer held` |
+| A scissored depth or stencil clear wider than one stage (a masked colour clear is drawn as Mesa's clear quad; the colour refusal guards a masked clear call Mesa does not make) | `a masked colour clear across the wide stage`, `a part depth or stencil clear across the wide stage` |
+| A draw over the whole window's viewport that is not one filled rectangle with linear attributes under a pass-through program whose other outputs are linear in its inputs, or whose vertex colour varies outside 0 to 1 or, flat-shaded, varies at all (the `GALLIUM_HUD` overlay; Mesa's own quads, blits and clears draw) | `a draw past the wide stage` |
+| `glReadPixels`, `glBlitFramebuffer` or `glCopyPixels` of the window's depth or stencil | `a map of a wide window's depth` |
+| Any draw or clear into an imported buffer over 2048 whose rows the 2D core cannot move (past 16256 bytes) | `a drawable over 2048 pixels` |
+
+The driver keeps no shader cache on disk, so Mesa's program cache is off as well: every process
+start links its GLSL programs again and compiles their GPU programs again.
+
+Smooth lines, points and polygons (`GL_LINE_SMOOTH`, `GL_POINT_SMOOTH`, `GL_POLYGON_SMOOTH`) are
+drawn aliased: the hardware has no coverage for them, and the driver draws their pixels without
+the smoothed edge. Smooth points and lines are also one pixel wide (`GL_SMOOTH_POINT_SIZE_RANGE`
+and `GL_SMOOTH_LINE_WIDTH_RANGE` are 1.0 to 1.0); aliased ones reach 16 pixels.
+
+In polygon mode `GL_LINE`, an edge flag turned off (`glEdgeFlag(GL_FALSE)`) is exact while the
+primitive lies inside the view volume. When the view volume clips the primitive, the hidden edge
+can move.
+
+On the near plane (measured on one GMA 500 board, one edge cut) the edge the clip creates is drawn,
+the edge that should be hidden is drawn and its neighbour is not. Other planes and primitives with
+two edges cut were not measured. The clip happens on the GPU after the vertex program, so the driver
+cannot detect it.
+
+A GLSL program fails its link only for a resource limit: more instructions, uniform words, varyings
+or vertex outputs than the GPU has, more constants or temporaries in a vertex program, more values
+carried across branches and loops in a fragment program, or no memory. The other temporaries of a
+fragment program are treated as described below. The link's info log names it ("poulsback: fragment
+program cannot run on the GPU: instructions").
+
+A program with a construct the GPU path does not run links, and its draws are skipped, each named in
+the log, so that an application which ends on a failed link (glamor) keeps running.
+
+Under glamor (Xorg's modesetting driver and Xwayland), gradients with more than six colour stops are
+not drawn: the program links, but its draws are skipped and named (indexed uniform in a branch
+condition).
+
+The same happens to a fragment program that indexes an array of samplers with a uniform: its draws
+are skipped and named (`texture source`). A constant index draws.
+
+A program that draws from a buffer while another of its threads writes into the same buffer can lose
+its GL context for good: its later drawing fails until it is started again.
+
+A fragment program with more than 64 live scalar temporaries (16 vec4 values) runs only through
+a spill to memory. A texture read the shader core finishes itself cannot take that spill (for
+example `GL_LINEAR` or `GL_REPEAT` on a non-power-of-two texture, or a float texture). Such a
+program links (or, as an ARB program, loads), and then:
+
+- its draws with such a texture are skipped for their temporaries;
+- its draws whose textures the unit reads directly run.
+
+A fragment program with derivatives (`dFdx`, `dFdy`, `fwidth`), or with branches or loops on
+per-pixel values that the compiler does not turn into selects, never takes the spill: past the
+register budget it still links or loads, but its draws are skipped, each named in the log.
+
+A frame with more than about 2 s of GPU work on one render target, for example several dozen
+full-screen blended draws with long shaders, passes the job timeout.
+
+The driver then stops that application's GPU access (its later calls fail) and resets the GPU core.
+Applications with GPU work in flight at that moment, a busy desktop session included, lose their GPU
+context too, and applications idle at that moment go on
+([isolation between clients](#isolation-between-clients)).
+
+The applications measured so far stay far from the timeout: their longest 3D jobs took less than
+about 150 ms.
+
+## Loop caps
+
+A shader's loops run at most a round cap per draw, so that no draw can pass the GPU's job
+timeout ([loop budget](../internals/compiler/index.md#loop-budget)). A loop that needs more rounds
+than the cap is cut short, and its pixels or vertices are wrong. When the driver can tell, it says
+so: the `loop_truncated` count in the [run metrics](../development/diagnostics.md#run-metrics) and
+one stderr line naming the program.
+
+- Loops whose bound is a constant or a uniform are reported when a draw passes the cap, in
+  fragment and vertex programs alike.
+- A fragment loop whose bound the driver cannot know is reported after its frame has run, unless
+  the program branches per pixel (`loop_unwitnessed` counts those).
+
+    The driver reads these reports when it next looks at finished frames: when the application reads
+    pixels back, waits for or flushes its work, or destroys its context. An application that ends
+    with a buffer swap and exits without any of those can lose the reports of its last frames.
+
+- A vertex program loop whose bound the driver cannot know runs at most the loop cap without a
+  report.
+
+## Isolation between clients
+
+Any program that can open the render node (`/dev/dri/renderD*`) can submit GPU work, and the
+driver checks every request at the ioctl. Two limits remain between clients.
+
+### One client can reset the GPU for all, and stop acceleration until reboot
+
+A client makes the driver reset the GPU core ([recovery](../architecture/lifetime.md#sgx-recovery))
+with any of these:
+
+- a 3D or 2D job that runs past the 2 s job timeout (for example a shader program too slow for even
+  one band of a frame's tiles to finish in time);
+- a GPU access in its own address space that hits no mapping (a BIF fault);
+- a `SUBMIT` whose scene runs out of parameter memory twice and cannot be split.
+
+A job can be split only when it names a continuation and its depth and stencil bases
+([split scenes](../internals/kernel/engine.md#out-of-memory-and-partial-renders)). Mesa names a
+continuation for every frame except a linear target whose row pitch suits neither of the texture
+unit's stride reads ([frames](../internals/mesa/frames.md#what-the-writer-builds)), or when
+`POULSBACK_NO_CONTINUATION` withholds it in a self-check build.
+
+Only clients idle at the moment of the reset go on.
+
+The others are affected like this:
+
+| Client | What the reset does to it |
+| --- | --- |
+| The client that caused the reset, and every other client with a job on the GPU at that moment (a display server's 2D blit beside the hung frame, for example) | It loses its GPU access until it opens the device again. |
+| A client with a job waiting in the engine | It sees that job fail with `-EIO`, which stops its GL context; a robust context gets the reset notification, any other application has to start again. |
+| An X server whose 2D work was caught (on stock XFCE the only GPU user besides the applications) | It runs without acceleration until it restarts. If its blit was on the GPU at that moment, it also refuses new buffers from OpenGL applications, so new or resized OpenGL windows fail until then. |
+| A GL compositor (glamor, Wayland) | It loses its context, and its session has to restart, without a reboot. |
+
+Any of these keeps the GPU in [HOLD](../architecture/lifetime.md#sgx-recovery):
+
+- a sixth such loss within 60 s;
+- a loss that would hold more than 16 address spaces in the boot's recoveries;
+- a recovery that fails;
+- an outcome the reset does not cover.
+
+3D and 2D acceleration then stay off for every client until reboot, and system sleep is refused; the
+display goes on without acceleration.
+
+Each recovery keeps the memory of the address spaces it held until reboot.
+
+Mesa splits a frame's jobs at the loop budget to stay under the job timeout: a frame of about
+1620 x 1620 or more with a stencil plane that splits at the loop budget rounds its depth to 24 bits
+at each split
+([splits and depth precision](../internals/compiler/index.md#splits-and-depth-precision)).
+
+### A 3D job can read another client's geometry
+
+Every client's address space maps the device's one 32 MiB parameter buffer, whose pages the GPU
+hands out again without clearing them. A crafted 3D job can therefore read parameter pages that
+another client's scene wrote, its transformed geometry.
+
+The parameter manager's tables, which every job can reach as well, are zeroed and reloaded before a
+TA job of another address space starts, so one client cannot leave another a corrupted table.
+
+## Sleep and hibernation
+
+The driver supports suspend to RAM (S3) and hibernation (suspend to disk) on the same
+[machines](../internals/kernel/execution.md#accepted-machines-and-states).
+
+On Oak Trail both are enabled on every board whose power ports the driver could read and check at
+load, and suspend is qualified only on the
+[Fujitsu STYLISTIC Q550](../devices/tablets/fujitsu-stylistic-q550.md#sleep-and-power)
+([what to report](troubleshooting.md#system-sleep-on-oak-trail)).
+
+Hibernation is verified on the four machines in the [device pages](../devices/index.md). On the Q550
+set `HibernateMode=shutdown`: its firmware changes the memory map on a wake from S4, and Linux then
+refuses the image.
+
+### What hibernation needs
+
+Hibernation writes memory to swap and powers the machine off. The packages do not set it up,
+because that means changing the disk layout or the boot entry. It needs:
+
+- A swap partition or swap file with free room for the memory in use. Swap as large as RAM and
+  mostly unused is enough. zram swap does not count.
+- A resume device the initramfs knows. Debian's initramfs-tools picks a swap partition it finds
+  when the initramfs is built. With more than one, name the right one in
+  `/etc/initramfs-tools/conf.d/resume` (`RESUME=UUID=<swap partition>`), followed by:
+
+    ```sh
+    sudo update-initramfs -u -k all
+    ```
+
+    With dracut, or for a swap file, add `resume=UUID=<...>` (and for a file `resume_offset=<...>`)
+    to the kernel command line yourself.
+
+- The same kernel at the next boot. Choose it in the boot menu if it is not the default entry.
+  Another kernel with hibernation may load the image too, but that is not tested.
+
+Hibernation then works, and desktops offer it:
+
+```sh
+systemctl hibernate
+```
+
+A lit HDMI output on Oak Trail refuses hibernation as it refuses suspend: turn it off first.
+
+On Oak Trail the GPU powers down after a second without work. While a CPU is offline it stays
+powered instead, because the Q550 hangs otherwise ([why](../internals/kernel/engine.md#cpu-hotplug)).
+If you turn SMT off for good (TLP's `SMT` setting, powertop, or
+`echo off > /sys/devices/system/cpu/smt/control`), the GPU never powers down and idle power use
+is higher. The same holds for booting with `nosmt` or `maxcpus=`.
+
+The kernel log says which applies:
+
+```sh
+journalctl -k | grep 'idle power-down held'
+```
+
+On a critical battery UPower uses hybrid sleep or hibernation when the system offers it, and
+otherwise powers the machine off. The system offers it from the swap space alone: it does not
+know that the resume device is missing, or that the driver will refuse.
+
+Try `systemctl hibernate` once before you rely on it, and save open work when the battery warning
+appears.
+
+### When suspend is refused
+
+The driver refuses suspend in a few cases, and the machine then stays on, also with its lid
+closed in a bag. It names the reason in the kernel log:
+
+```sh
+journalctl -k -b | grep -E 'System sleep refused|display still in use'
+```
+
+A line `System sleep: display still in use after ... ms` is a refusal too: something was still using
+the display when sleep began, and the next attempt usually works.
+
+| Reason in the log | What it means | What restores suspend |
+| --- | --- | --- |
+| `held`, `engine`, `video`, `display` | An earlier GPU, video or display error in this boot left the hardware held: its state is unknown, so the driver keeps its memory and will not power it down ([HOLD](../architecture/lifetime.md)). | A reboot. Save the first error for a report ([troubleshooting](troubleshooting.md#collect-logs-for-a-report)). |
+| `s2idle`, `state` | The system selected suspend-to-idle (s2idle) or another sleep state than deep suspend (S3). The driver supports only S3 and hibernation. | [Select deep suspend](#select-deep-suspend). |
+| `board` | An Oak Trail board whose power ports the driver could not read at load. | Nothing on this board yet; please [report it](troubleshooting.md#system-sleep-on-oak-trail). |
+| `busy` | A client's image was still on a display plane, or the GPU had more than 10 seconds of work queued, when sleep began. | Usually the next attempt; it is not kept. If it repeats, close the program that keeps the GPU busy. If every attempt is refused and the text consoles stay blank, the session most likely started over a graphical boot splash: remove `splash` from the [kernel command line](install.md#boot-and-check-the-stack) and reboot. |
+| `hdmi` | The HDMI output is lit on Oak Trail. | Turn it off first; the next attempt then suspends. |
+
+Before it sleeps, the driver lets the GPU finish the work already queued. That is normally well under
+a second. While a program renders about one frame per second or less, it can take up to 10 seconds
+with the picture standing still.
+
+<a id="select-deep-suspend"></a>
+To select deep suspend, first see the current choice; it stands in brackets:
+
+```sh
+cat /sys/power/mem_sleep
+```
+
+Select deep until the next boot:
+
+```sh
+echo deep | sudo tee /sys/power/mem_sleep
+```
+
+To keep it, add `mem_sleep_default=deep` to the kernel command line.
+
+The notice the packages install (`/usr/libexec/poulsback/notice`, run by a udev rule) writes the
+reason to the journal too, except for `busy`, which only the kernel log has. Of the refusals that
+last until reboot it writes only the first of a boot:
+
+```sh
+journalctl -t poulsback
+```
+
+The first refusal of a boot that lasts until reboot (`held`, `engine`, `video`, `display`, `board`)
+also takes a sleep inhibitor under systemd-logind or elogind that says why, for example "sleep
+unavailable: the GPU is held after an error; a reboot restores it". A refused sleep state or a lit
+HDMI output takes none, so suspend to RAM keeps working.
+
+With the inhibitor, desktops stop offering suspend or show that reason, and `systemctl suspend`
+prints it instead of failing silently. At the next desktop login a notification repeats it. This
+lists it:
+
+```sh
+systemd-inhibit --list
+```
+
+Closing the lid still tries to suspend, because logind ignores inhibitors for the lid switch by
+default, and the driver refuses again.
+
+Without logind only the log lines remain. Without udev (Alpine's default setup uses mdev) the notice
+does not run at all, and only the kernel's own line names the reason:
+
+```sh
+sudo dmesg | grep -E 'System sleep refused|display still in use'
+```
+
+Which cases refuse is not changed by any of this.
+
+## Texture forms not supported yet
+
+These GL-legal texture forms get an honest error or a named refusal instead of pixels. Each refusal
+names the sampler form on stderr and skips the draw that needs it; the rest of the frame draws.
+
+A texture is **stored by rows** when it is a 1D, 2D or rectangle texture and one of these holds:
+
+- a side is not a power of two;
+- it has only one level, whatever its size, in one of these formats: `GL_RGBA8` and `GL_RGB8` (sRGB
+  too), the packed 16-bit RGB and RGBA formats, `GL_ALPHA8`, `GL_R8` and `GL_RG8`.
+
+`GL_CLAMP` with a linear filter clamps to the edge (`GL_CLAMP_TO_EDGE`, as NVIDIA's drivers do by
+default) on cube maps and on RGBA16F 3D textures. Other textures with power-of-two sides that are
+not stored by rows do the same, unless both filters are `GL_LINEAR`, without a mipmap filter, at
+base level 0 ([GL_CLAMP on levels](../internals/mesa/resources.md#gl_clamp-on-levels)).
+
+An sRGB DXT texture is decoded to BGRA8 sRGB when it is uploaded: it takes four times the memory of
+its blocks (eight times for DXT1), and a magnified edge between two block colours reads up to 15 of
+255 darker than a decode-first filter
+([Gamma and DXT decoding](../internals/mesa/resources.md#gamma-and-dxt-decoding)).
+
+In this table the first row that fits a texture counts. "Equal filters" means `GL_NEAREST` or
+`GL_LINEAR` for both minification and magnification, without a mipmap filter; "different filters"
+means that one of the two is linear and the other nearest. The last column is for fragment shaders
+that read without a LOD or bias argument, and for GL's default base level, LOD range and LOD bias.
+How each kind is read:
+[wrap modes and filtering](../internals/mesa/resources.md#wrap-modes-and-filtering).
+
+| Texture | What can be refused | What always draws |
+| --- | --- | --- |
+| RGBA16F or RGBA32F cube map or 3D texture, or mipmapped DXT cube map, with a side that is not a power of two | Creating it: `GL_OUT_OF_MEMORY` | None; use power-of-two sides |
+| RGBA16F or RGBA32F as a colour attachment | The framebuffer: `GL_FRAMEBUFFER_UNSUPPORTED`, since the pixel back end has no float output mode | `GL_RGBA8` as the colour attachment |
+| RGBA32F | Reads with a linear or mipmap filter, or from a base level above 0. OpenGL ES and WebGL do not advertise `OES_texture_float_linear`: there a linear filter makes the texture incomplete, as the specification requires | `GL_NEAREST` for both filters; on a 1D, 2D or rectangle texture also `GL_LINEAR` for both (desktop OpenGL) |
+| sRGB | Reads with different filters or a mipmap filter, or from a base level above 0; cube maps and 3D textures also with any linear filter; every 3D texture with a side that is not a power of two | `GL_NEAREST` for both filters, except on that 3D texture; on a 1D or 2D texture also `GL_LINEAR` for both |
+| Depth | Reads with different filters, `GL_CLAMP` or `GL_CLAMP_TO_BORDER`; a linear filter on a 1D texture; some reads of a mipmapped texture | Equal filters with `GL_CLAMP_TO_EDGE`, on a 2D or rectangle texture with one level |
+| Cube map, power-of-two side | Reads from a base level above 0, or with a minimum LOD of 1 or more | Every filter |
+| Cube map, other side | Reads with different filters or a mipmap filter, or from a base level above 0 | Equal filters |
+| 3D, a side not a power of two | Reads with different filters or a mipmap filter, or with a LOD or bias argument | Equal filters |
+| Mipmapped 1D or 2D, a side not a power of two | Reads with different filters or a mipmap filter | Equal filters |
+| One level, stored by rows | Reads with different filters under a wrap mode other than `GL_CLAMP_TO_EDGE` | Equal filters; every filter with `GL_CLAMP_TO_EDGE` |
+| Any other 1D, 2D or 3D texture | Reads under `GL_CLAMP_TO_BORDER` with a linear or mipmap filter | Every filter with the other wrap modes; `GL_NEAREST` for both filters with all of them |
+
+## Look up an operation
+
+| Question | Where to check |
+| --- | --- |
+| Can this window or render target fit? | [Render-target dimensions and tiling](../internals/mesa/index.md#advertised-target-size), including a window spanning monitors. |
+| Can an X11 fill or copy use the blitter? | [Clipping and overlap](../hardware/2d.md#clipping-and-overlap) and the [Xorg DDX](../internals/xorg.md). |
+| Can this shader run on the native path? | [Compiler operations and numerical scope](../internals/compiler/index.md#operations-and-numerical-scope). |
+| Can several looped draws in one large depth+stencil frame pass the GPU's 2 s job limit? | No: they split into jobs. Frames up to about 1620 x 1620 (the 20 MiB split scratch) keep exact depth; larger ones round their depth to 24 bits at each split ([splits and depth precision](../internals/compiler/index.md#splits-and-depth-precision)). |
+| Which output is connected on this board? | [Devices](../devices/index.md) and [display hardware](../hardware/display.md). |
+| Does the driver decode this profile? | [Reported codecs and observed output](../internals/video/va-driver.md#reported-codecs-and-observed-output). |
+| Why does a video show a brief wrong block, or play in software? | [Known decode limits](playback.md#what-plays-in-hardware-and-known-limits). |
+| Why do GStreamer players decode in hardware, and how do I turn that off? | The `gstreamer-va` [environment set](environment.md) (on by default) lets GStreamer's `va` plugin use the driver; `poulsback-env disable --user gstreamer-va` turns it off for you. On X11 GStreamer copies the decoded frames and stays below 30 fps at 1080p; Weston with `waylandsink` plays at full rate ([GStreamer](playback.md#gstreamer-with-the-va-plugin)). |
+| Why does mpv decode MPEG-4 Part 2 in software? | [MPEG-4 Part 2 under mpv](playback.md#mpeg-4-part-2-under-mpv). |
+| Why does a decoder reset appear in the log during video playback on a compositing desktop? | [MSVDX bit 26](../hardware/memory-bus.md#msvdx-bit-26-mtx-command-timeout): most likely memory contention with the 3D core (it is load-gated by compositing); the kernel resubmits the picture up to twice (for H.264, VC-1 and MPEG-4 only when the failed job starts its picture). A later part of a split picture, or a picture whose second resubmit fails too, fails with a decode error ([when the player copies](playback.md#when-the-player-copies)). |
+| Why is an RGB window composited on the [Q550](../devices/tablets/fujitsu-stylistic-q550.md#display) panel while HDMI is on? | The Oak Trail overlay shows XRGB8888 up to 960x1080, and on the panel only while HDMI is off ([overlay formats](../internals/kernel/overlay.md#formats)). |
+| Is a scaled fullscreen game shown without a composite pass? | On Poulsbo with Weston 16, wlroots 0.19 or later (labwc, sway) or mutter 46 or later, a game image of at most 960x1080: the overlay scales it ([a primary plane's scaled image](../internals/kernel/overlay.md#a-primary-planes-scaled-image)). Older wlroots composites it; Oak Trail has no scaled primary. |
+| How many GL contexts can a process keep on one screen? | They share 3 MiB of shader code. A context between frames gives its cached code back when another needs room, and makes it again at its next frame. A new context is refused (`EGL_BAD_ALLOC`) only when the frames other contexts have open at that moment fill it; the kernel allows 64 contexts a file ([shader code shared between contexts](../internals/mesa/frames.md#shader-code-shared-between-contexts)). |
+| Does a fullscreen client learn when its page flip was not shown? | No. When the kernel cannot program a flip (the pipe was turned off, the display is held after an error, or the base update fails), the flip event still arrives: Present reports the frame as shown while the screen keeps the previous one ([flip sequence](../internals/xorg.md#flip-sequence)). |
+| Can a decoded picture be presented without another copy or draw? | [Video presentation limits](../internals/video/va-driver.md#known-presentation-limits). |
+| When can a client reuse a buffer after a failure? | [Resource lifetime](../architecture/lifetime.md) and [kernel execution](../internals/kernel/execution.md#the-loss). |
+
+For an unexpected result, record the platform, output, client renderer and operation, then
+use [troubleshooting](troubleshooting.md) to select the relevant observation.

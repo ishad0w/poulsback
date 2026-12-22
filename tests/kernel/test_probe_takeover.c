@@ -1,0 +1,1093 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+/* Executes psb_pci_probe, psb_driver_load and psb_takeover from
+ * kernel/linux/6.1.193/gma500.patch with gma_backlight_init/enable/disable/set
+ * from backlight.c: the firmware's framebuffer (efifb, vesafb, simpledrm) and
+ * vgacon are removed only after the load's checks passed. A refusal before
+ * the takeover (the SGX identity gate, a chip setup, GTT, stolen memory, MMU
+ * or SGX init failure) unwinds and removes nothing, so the console stays; a
+ * passed gate removes both once, before the CRTCs and the fbdev console. A
+ * failed removal fails the load through the unwind. An LVDS panel whose
+ * backlight init fails keeps the firmware's level: the load succeeds with a
+ * warning and the backlight helpers never call ops->backlight_set. The fbdev
+ * console's own setup and teardown (framebuffer.c) run in the load and the
+ * unload: with a framebuffer, with none (no connected output, fbdev emulation
+ * off) and after each failed setup. */
+#include <assert.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef unsigned long kernel_ulong_t;
+typedef uint64_t resource_size_t;
+#define __iomem
+#define __maybe_unused __attribute__((unused))
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define ENODEV 19
+#define ENOENT 2
+#define EIO 5
+#define ENOMEM 12
+#define EBUSY 16
+#define EINVAL 22
+#define EOPNOTSUPP 95
+#define GFP_DMA32 0x4u
+#define GFP_KERNEL 0xcc0u
+#define __GFP_ZERO 0x100u
+#define WQ_UNBOUND (1 << 1)
+#define WQ_HIGHPRI (1 << 4)
+#define BACKLIGHT_RAW 1
+#define CONFIG_BACKLIGHT_CLASS_DEVICE 1
+#define PCI_DEVFN(slot, func) ((((slot) & 0x1f) << 3) | ((func) & 0x07))
+#define DRM_DEBUG_KMS(...) ((void)0)
+
+static void *ERR_PTR(long error)
+{
+    return (void *)error;
+}
+static long PTR_ERR(const void *ptr)
+{
+    return (long)ptr;
+}
+static bool IS_ERR(const void *ptr)
+{
+    return (unsigned long)ptr >= (unsigned long)-4095;
+}
+
+/* Every boundary the bodies cross, in call order. */
+enum event {
+    E_MATCH,
+    E_DEV_WARN,
+    E_EPOCH_BOUND,
+    E_PCIM_ENABLE,
+    E_DEV_ALLOC,
+    E_SET_DRVDATA,
+    E_SET_MASTER,
+    E_IOREMAP,
+    E_DOMAIN_SLOT,
+    E_OPREGION_SETUP,
+    E_CHIP_SETUP,
+    E_POWER_INIT,
+    E_ALLOC_PAGE,
+    E_PAGES_UC,
+    E_GTT_INIT,
+    E_GEM_INIT,
+    E_MMU_INIT,
+    E_DO_INIT,
+    E_READ_CORE_ID,
+    E_READ_CORE_REVISION,
+    E_REMOVE_FB,
+    E_REMOVE_PCI_FB,
+    E_SGX_BASES,
+    E_ACPI_VIDEO,
+    E_VBLANK_INIT,
+    E_VDC_WRITE,
+    E_IRQ_INSTALL,
+    E_COLOUR_INIT,
+    E_ALLOC_WQ,
+    E_MODESET_INIT,
+    E_FBDEV_ALLOC,
+    E_FBDEV_HELPER,
+    E_FBDEV_INIT,
+    E_FBDEV_FINI,
+    E_POLL_INIT,
+    E_BL_HW_INIT,
+    E_BL_REGISTER,
+    E_ACPI_REGISTER_BL,
+    E_ACPI_BL_INIT,
+    E_WARN,
+    E_INFO,
+    E_ASLE,
+    E_DEVM_ACTION,
+    E_UNLOAD,
+    E_DEV_REGISTER,
+    E_COLOUR_DEBUGFS,
+    E_VIDEO_DEBUGFS,
+    E_BL_SET,
+};
+static struct {
+    enum event event;
+    long arg;
+} fx_log[128];
+static int fx_events;
+/* One injected failure: the fx_fail_nth call of fx_fail returns fx_fail_ret. */
+static enum event fx_fail;
+static int fx_fail_nth, fx_fail_ret;
+
+static int fx_count(enum event event)
+{
+    int n = 0;
+    for (int i = 0; i < fx_events; i++)
+        n += fx_log[i].event == event;
+    return n;
+}
+static int fx_first(enum event event)
+{
+    for (int i = 0; i < fx_events; i++)
+        if (fx_log[i].event == event)
+            return i;
+    return -1;
+}
+/* Records the call; true when it is the injected failure. */
+static bool fx_hit(enum event event, long arg)
+{
+    assert(fx_events < (int)(sizeof(fx_log) / sizeof(fx_log[0])));
+    fx_log[fx_events].event = event;
+    fx_log[fx_events].arg = arg;
+    fx_events++;
+    return event == fx_fail && fx_count(event) == fx_fail_nth;
+}
+static void fx_unexpected(const char *name)
+{
+    fprintf(stderr, "unexpected call: %s\n", name);
+    abort();
+}
+
+#include "probe-takeover-defines.current.inc"
+
+struct device {
+    int unused;
+};
+struct pci_bus {
+    int domain;
+};
+struct pci_dev {
+    struct device dev;
+    unsigned short vendor, device;
+    struct pci_bus *bus;
+    void *drvdata;
+};
+#define to_pci_dev(d) container_of(d, struct pci_dev, dev)
+struct pci_device_id {
+    kernel_ulong_t driver_data;
+};
+struct drm_fb_helper;
+struct drm_device {
+    struct device *dev;
+    u32 max_vblank_count;
+    struct drm_fb_helper *fb_helper;
+};
+struct drm_driver {
+    int unused;
+};
+struct page {
+    int unused;
+};
+struct psb_mmu_driver {
+    int unused;
+};
+struct workqueue_struct {
+    int unused;
+};
+struct backlight_device {
+    int unused;
+};
+struct backlight_ops {
+    int unused;
+};
+struct backlight_properties {
+    int brightness, max_brightness, type;
+};
+typedef struct {
+    bool locked;
+} spinlock_t;
+struct psb_ops {
+    const char *name;
+    int pipes;
+    u32 sgx_offset;
+    int (*chip_setup)(struct drm_device *dev);
+    int (*backlight_init)(struct drm_device *dev);
+    void (*backlight_set)(struct drm_device *dev, int level);
+    const char *backlight_name;
+};
+/* The fields the bodies use; the unload's are psb_driver_unload's own fixture's. */
+struct drm_psb_private {
+    struct drm_device dev;
+    const struct psb_ops *ops;
+    int num_pipe;
+    unsigned long vdc_phys_start;
+    uint8_t __iomem *vdc_reg, *sgx_reg, *aux_reg, *gmbus_reg;
+    struct pci_dev *aux_pdev, *lpc_pdev;
+    u16 lpc_gpio_base;
+    bool chip_initialized, gtt_initialized, gem_initialized;
+    struct page *scratch_page;
+    struct psb_mmu_driver *mmu;
+    u32 vdc_irq_mask, pipestat[3];
+    spinlock_t irqmask_lock;
+    struct workqueue_struct *poulsback_display_wq;
+    struct backlight_device *backlight_device;
+    bool backlight_enabled, backlight_uncontrolled, taken_over, modeset;
+    int backlight_level;
+    struct drm_fb_helper *fb_helper;
+};
+static struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
+{
+    return container_of(dev, struct drm_psb_private, dev);
+}
+
+/* gma500's driver and device table: only their addresses matter here. */
+static const struct drm_driver driver;
+static const struct pci_device_id pciidlist[1];
+
+/* The PCI function: BAR 0 is the MMIO window, the VDC at its start and the
+ * SGX at ops->sgx_offset. */
+#define FX_BAR0 0xfdf00000UL
+static struct pci_bus fx_bus;
+static struct pci_dev fx_pdev;
+static struct pci_device_id fx_entry;
+static bool fx_in_table, fx_epoch_bound;
+static uint8_t fx_vdc[PSB_VDC_SIZE], fx_sgx[PSB_SGX_SIZE];
+static u32 fx_core_id, fx_core_revision;
+
+static const struct pci_device_id *pci_match_id(const struct pci_device_id *ids,
+                                                struct pci_dev *pdev)
+{
+    assert(ids == pciidlist && pdev == &fx_pdev);
+    fx_hit(E_MATCH, 0);
+    return fx_in_table ? &fx_entry : NULL;
+}
+__attribute__((format(printf, 2, 3))) static void dev_warn(struct device *dev, const char *fmt, ...)
+{
+    assert(dev == &fx_pdev.dev && fmt);
+    fx_hit(E_DEV_WARN, 0);
+}
+static bool sgx535_epoch_pci_bound(struct pci_dev *pdev)
+{
+    assert(pdev == &fx_pdev);
+    fx_hit(E_EPOCH_BOUND, 0);
+    return fx_epoch_bound;
+}
+static int pcim_enable_device(struct pci_dev *pdev)
+{
+    assert(pdev == &fx_pdev);
+    return fx_hit(E_PCIM_ENABLE, 0) ? fx_fail_ret : 0;
+}
+static struct drm_psb_private fx_priv;
+static void *fx_dev_alloc(struct device *parent, const struct drm_driver *drv)
+{
+    assert(parent == &fx_pdev.dev && drv == &driver);
+    if (fx_hit(E_DEV_ALLOC, 0))
+        return ERR_PTR(fx_fail_ret);
+    fx_priv.dev.dev = parent;
+    return &fx_priv;
+}
+#define devm_drm_dev_alloc(parent, drv, type, member) ((type *)fx_dev_alloc(parent, drv))
+static void pci_set_drvdata(struct pci_dev *pdev, void *data)
+{
+    fx_hit(E_SET_DRVDATA, 0);
+    pdev->drvdata = data;
+}
+static void pci_set_master(struct pci_dev *pdev)
+{
+    assert(pdev == &fx_pdev);
+    fx_hit(E_SET_MASTER, 0);
+}
+static resource_size_t pci_resource_start(struct pci_dev *pdev, int bar)
+{
+    assert(pdev == &fx_pdev && bar == PSB_MMIO_RESOURCE);
+    return FX_BAR0;
+}
+static resource_size_t pci_resource_len(struct pci_dev *pdev, int bar)
+{
+    (void)pdev;
+    (void)bar;
+    fx_unexpected("pci_resource_len");
+    return 0;
+}
+static int pci_domain_nr(struct pci_bus *bus)
+{
+    assert(bus == &fx_bus);
+    return bus->domain;
+}
+/* Neither the aux VDC (00:03.0) nor the LPC bridge (00:1f.0) is found. */
+static struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned int bus, unsigned int devfn)
+{
+    assert(!domain && !bus && (devfn == PCI_DEVFN(3, 0) || devfn == PCI_DEVFN(31, 0)));
+    fx_hit(E_DOMAIN_SLOT, (long)devfn);
+    return NULL;
+}
+static int pci_read_config_word(struct pci_dev *pdev, int where, u16 *value)
+{
+    (void)pdev;
+    (void)where;
+    (void)value;
+    fx_unexpected("pci_read_config_word");
+    return 0;
+}
+static int pci_write_config_dword(struct pci_dev *pdev, int where, u32 value)
+{
+    (void)pdev;
+    (void)where;
+    (void)value;
+    fx_unexpected("pci_write_config_dword");
+    return 0;
+}
+static void pci_dev_put(struct pci_dev *pdev)
+{
+    (void)pdev;
+    fx_unexpected("pci_dev_put");
+}
+static void *ioremap(unsigned long offset, unsigned long size)
+{
+    const struct psb_ops *ops = fx_priv.ops;
+    int nth = fx_count(E_IOREMAP) + 1;
+
+    if (fx_hit(E_IOREMAP, (long)offset))
+        return NULL;
+    if (nth == 1) {
+        assert(offset == FX_BAR0 + PSB_VDC_OFFSET && size == PSB_VDC_SIZE);
+        return fx_vdc;
+    }
+    assert(nth == 2 && offset == FX_BAR0 + ops->sgx_offset && size == PSB_SGX_SIZE);
+    return fx_sgx;
+}
+/* The SGX window answers its identity registers; the VDC takes writes only. */
+static u32 ioread32(const void __iomem *addr)
+{
+    uintptr_t at = (uintptr_t)addr, sgx = (uintptr_t)fx_sgx;
+
+    if (at == sgx + PSB_CR_CORE_ID) {
+        fx_hit(E_READ_CORE_ID, 0);
+        return fx_core_id;
+    }
+    if (at == sgx + PSB_CR_CORE_REVISION) {
+        fx_hit(E_READ_CORE_REVISION, 0);
+        return fx_core_revision;
+    }
+    fx_unexpected("ioread32");
+    return 0;
+}
+static void iowrite32(u32 value, void __iomem *addr)
+{
+    uintptr_t at = (uintptr_t)addr, vdc = (uintptr_t)fx_vdc;
+
+    if (at < vdc || at >= vdc + sizeof(fx_vdc))
+        fx_unexpected("iowrite32 outside the VDC");
+    assert(fx_priv.irqmask_lock.locked);
+    fx_hit(E_VDC_WRITE, (long)(at - vdc));
+    (void)value;
+}
+static int psb_intel_opregion_setup(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_OPREGION_SETUP, 0);
+    return 0;
+}
+static int fx_chip_setup(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    return fx_hit(E_CHIP_SETUP, 0) ? fx_fail_ret : 0;
+}
+static void gma_power_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_POWER_INIT, 0);
+}
+static struct page fx_scratch;
+static struct page *alloc_page(unsigned int gfp)
+{
+    assert(gfp == (GFP_DMA32 | __GFP_ZERO));
+    return fx_hit(E_ALLOC_PAGE, 0) ? NULL : &fx_scratch;
+}
+static int set_pages_uc(struct page *page, int pages)
+{
+    assert(page == &fx_scratch && pages == 1);
+    fx_hit(E_PAGES_UC, 0);
+    return 0;
+}
+static int psb_gtt_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev && fx_priv.chip_initialized);
+    return fx_hit(E_GTT_INIT, 0) ? fx_fail_ret : 0;
+}
+static int psb_gem_mm_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev && fx_priv.gtt_initialized);
+    return fx_hit(E_GEM_INIT, 0) ? fx_fail_ret : 0;
+}
+static struct psb_mmu_driver fx_mmu;
+static struct psb_mmu_driver *psb_mmu_driver_init(struct drm_device *dev, int trap_pagefaults,
+                                                  int invalid_type, void *msvdx_mmu)
+{
+    assert(dev == &fx_priv.dev && trap_pagefaults == 1 && !invalid_type && !msvdx_mmu);
+    return fx_hit(E_MMU_INIT, 0) ? NULL : &fx_mmu;
+}
+static int psb_do_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev && fx_priv.mmu);
+    return fx_hit(E_DO_INIT, 0) ? fx_fail_ret : 0;
+}
+static int drm_aperture_remove_framebuffers(const struct drm_driver *req_driver)
+{
+    assert(req_driver == &driver);
+    return fx_hit(E_REMOVE_FB, 0) ? fx_fail_ret : 0;
+}
+static int drm_aperture_remove_conflicting_pci_framebuffers(struct pci_dev *pdev,
+                                                            const struct drm_driver *req_driver)
+{
+    assert(pdev == &fx_pdev && req_driver == &driver);
+    return fx_hit(E_REMOVE_PCI_FB, 0) ? fx_fail_ret : 0;
+}
+static void psb_sgx_bases(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_SGX_BASES, 0);
+}
+static int acpi_video_register(void)
+{
+    fx_hit(E_ACPI_VIDEO, 0);
+    return 0;
+}
+static int drm_vblank_init(struct drm_device *dev, int num_crtcs)
+{
+    assert(dev == &fx_priv.dev && num_crtcs == fx_priv.ops->pipes);
+    return fx_hit(E_VBLANK_INIT, 0) ? fx_fail_ret : 0;
+}
+static unsigned long fx_lock(spinlock_t *lock)
+{
+    assert(!lock->locked);
+    lock->locked = true;
+    return 0x200;
+}
+static void fx_unlock(spinlock_t *lock, unsigned long flags)
+{
+    assert(lock->locked && flags == 0x200);
+    lock->locked = false;
+}
+#define spin_lock_irqsave(lock, flags) ((flags) = fx_lock(lock))
+#define spin_unlock_irqrestore(lock, flags) fx_unlock(lock, flags)
+static int gma_irq_install(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    return fx_hit(E_IRQ_INSTALL, 0) ? fx_fail_ret : 0;
+}
+static void poulsback_colour_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_COLOUR_INIT, 0);
+}
+static struct workqueue_struct fx_wq;
+static struct workqueue_struct *alloc_workqueue(const char *name, unsigned int flags, int active)
+{
+    assert(!strcmp(name, "poulsback-display") && flags == (WQ_UNBOUND | WQ_HIGHPRI) && !active);
+    return fx_hit(E_ALLOC_WQ, 0) ? NULL : &fx_wq;
+}
+static int psb_modeset_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    if (fx_hit(E_MODESET_INIT, 0))
+        return fx_fail_ret;
+    fx_priv.modeset = true;
+    return 0;
+}
+static void drm_kms_helper_poll_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_POLL_INIT, 0);
+}
+static void drm_kms_helper_poll_fini(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+}
+
+/* The DRM fb helper around framebuffer.c's fbdev bodies: one helper, one
+ * framebuffer device and one framebuffer, each live from its making to its
+ * free, and no call may take a dead or absent one. */
+struct fb_info {
+    bool registered;
+};
+struct drm_gem_object {
+    int refs;
+};
+struct drm_framebuffer {
+    struct drm_gem_object *obj[1];
+};
+struct drm_fb_helper_funcs {
+    int unused;
+};
+struct drm_fb_helper {
+    struct drm_device *dev;
+    struct drm_framebuffer *fb;
+    struct fb_info *fbdev;
+};
+static const struct drm_fb_helper_funcs psb_fb_helper_funcs;
+static struct drm_fb_helper fx_fb_helper;
+static struct drm_framebuffer fx_fb;
+static struct drm_gem_object fx_fb_obj;
+static struct fb_info fx_fbdev;
+static bool fx_helper_live, fx_fb_live, fx_fb_listed, fx_fb_id;
+/* How far the helper's setup of the console gets. */
+static enum fx_console { CONSOLE_NONE, CONSOLE_FBDEV, CONSOLE_FB } fx_console;
+
+static void fx_make_console(enum fx_console console, bool registered)
+{
+    assert(fx_helper_live);
+    if (console >= CONSOLE_FBDEV)
+        fx_fb_helper.fbdev = &fx_fbdev;
+    if (console == CONSOLE_FB) {
+        fx_fb_obj.refs = 1;
+        fx_fb.obj[0] = &fx_fb_obj;
+        fx_fb_helper.fb = &fx_fb;
+        fx_fb_live = fx_fb_listed = fx_fb_id = true;
+    }
+    fx_fbdev.registered = registered;
+}
+static void *kzalloc(size_t size, unsigned int flags)
+{
+    assert(size == sizeof(fx_fb_helper) && flags == GFP_KERNEL && !fx_helper_live);
+    if (fx_hit(E_FBDEV_ALLOC, 0))
+        return NULL;
+    memset(&fx_fb_helper, 0, sizeof(fx_fb_helper));
+    fx_helper_live = true;
+    return &fx_fb_helper;
+}
+static void kfree(const void *ptr)
+{
+    if (ptr == &fx_fb) {
+        assert(fx_fb_live && !fx_fb_listed && !fx_fb_id);
+        fx_fb_live = false;
+        return;
+    }
+    assert(ptr == &fx_fb_helper && fx_helper_live && !fx_priv.dev.fb_helper);
+    fx_helper_live = false;
+}
+__attribute__((format(printf, 2, 3))) static void dev_err(struct device *dev, const char *fmt, ...)
+{
+    assert(dev == &fx_pdev.dev && fmt);
+}
+static void drm_fb_helper_prepare(struct drm_device *dev, struct drm_fb_helper *helper,
+                                  const struct drm_fb_helper_funcs *funcs)
+{
+    assert(fx_helper_live && funcs == &psb_fb_helper_funcs);
+    helper->dev = dev;
+}
+static int drm_fb_helper_init(struct drm_device *dev, struct drm_fb_helper *helper)
+{
+    assert(fx_helper_live && helper->dev == dev);
+    if (fx_hit(E_FBDEV_HELPER, 0))
+        return fx_fail_ret;
+    dev->fb_helper = helper;
+    return 0;
+}
+static void psb_intel_disable_unused(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+}
+/* 0 with no framebuffer when no output is connected or fbdev emulation is off. */
+static int drm_fb_helper_initial_config(struct drm_fb_helper *helper, int bpp)
+{
+    bool failed = fx_hit(E_FBDEV_INIT, 0);
+
+    assert(helper == &fx_fb_helper && bpp == 32);
+    fx_make_console(fx_console, fx_console == CONSOLE_FB && !failed);
+    return failed ? fx_fail_ret : 0;
+}
+static void drm_fb_helper_unregister_fbi(struct drm_fb_helper *helper)
+{
+    assert(fx_helper_live && helper == &fx_fb_helper);
+    if (!helper->fbdev)
+        return;
+    assert(helper->fbdev->registered);
+    helper->fbdev->registered = false;
+}
+static void drm_fb_helper_fini(struct drm_fb_helper *helper)
+{
+    assert(fx_helper_live && helper == &fx_fb_helper);
+    assert(!helper->fbdev || !helper->fbdev->registered);
+    fx_hit(E_FBDEV_FINI, 0);
+    helper->dev->fb_helper = NULL;
+    helper->fbdev = NULL;
+}
+static void drm_framebuffer_unregister_private(struct drm_framebuffer *fb)
+{
+    if (!fb)
+        return;
+    assert(fx_fb_live && fx_fb_id);
+    fx_fb_id = false;
+}
+static void drm_framebuffer_cleanup(struct drm_framebuffer *fb)
+{
+    assert(fb == &fx_fb && fx_fb_live && fx_fb_listed);
+    fx_fb_listed = false;
+}
+static void drm_gem_object_put(struct drm_gem_object *obj)
+{
+    assert(obj == &fx_fb_obj && obj->refs == 1);
+    obj->refs--;
+}
+
+/* The connectors psb_modeset_init made, each with its encoder's type. */
+struct gma_encoder {
+    int type;
+};
+struct drm_connector {
+    struct gma_encoder *encoder;
+};
+struct drm_connector_list_iter {
+    int next;
+    bool open;
+};
+static struct drm_connector *fx_connectors[2];
+static int fx_nconnectors;
+static void drm_connector_list_iter_begin(struct drm_device *dev,
+                                          struct drm_connector_list_iter *iter)
+{
+    assert(dev == &fx_priv.dev);
+    iter->next = 0;
+    iter->open = true;
+}
+static struct drm_connector *drm_connector_list_iter_next(struct drm_connector_list_iter *iter)
+{
+    assert(iter->open);
+    return iter->next < fx_nconnectors ? fx_connectors[iter->next++] : NULL;
+}
+static void drm_connector_list_iter_end(struct drm_connector_list_iter *iter)
+{
+    assert(iter->open);
+    iter->open = false;
+}
+#define drm_for_each_connector_iter(connector, iter)                                               \
+    while ((connector = drm_connector_list_iter_next(iter)))
+static struct gma_encoder *gma_attached_encoder(struct drm_connector *connector)
+{
+    return connector->encoder;
+}
+static void acpi_video_register_backlight(void)
+{
+    fx_hit(E_ACPI_REGISTER_BL, 0);
+}
+static void gma_acpi_backlight_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_ACPI_BL_INIT, 0);
+}
+static char fx_warning[64];
+__attribute__((format(printf, 2, 3))) static void drm_warn(struct drm_device *dev, const char *fmt,
+                                                           ...)
+{
+    va_list args;
+
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_WARN, 0);
+    va_start(args, fmt);
+    vsnprintf(fx_warning, sizeof(fx_warning), fmt, args);
+    va_end(args);
+}
+__attribute__((format(printf, 2, 3))) static void drm_info(struct drm_device *dev, const char *fmt,
+                                                           ...)
+{
+    assert(dev == &fx_priv.dev && fmt);
+    fx_hit(E_INFO, 0);
+}
+static void psb_intel_opregion_enable_asle(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_ASLE, 0);
+}
+/* The managed release: recorded, run by the case that checks it. */
+static void (*fx_action)(void *);
+static void *fx_action_data;
+static int devm_add_action_or_reset(struct device *dev, void (*action)(void *), void *data)
+{
+    assert(dev == &fx_pdev.dev);
+    fx_hit(E_DEVM_ACTION, 0);
+    fx_action = action;
+    fx_action_data = data;
+    return 0;
+}
+/* The unwind: counted, with the one step of its body (test_sleep_unwind.c) that
+ * ends the fbdev console. */
+void psb_modeset_cleanup(struct drm_device *dev);
+static void psb_driver_unload(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_UNLOAD, 0);
+    psb_modeset_cleanup(dev);
+}
+static int drm_dev_register(struct drm_device *dev, unsigned long flags)
+{
+    assert(dev == &fx_priv.dev && flags == fx_entry.driver_data);
+    return fx_hit(E_DEV_REGISTER, 0) ? fx_fail_ret : 0;
+}
+static void poulsback_colour_debugfs_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_COLOUR_DEBUGFS, 0);
+}
+static void poulsback_video_debugfs_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_VIDEO_DEBUGFS, 0);
+}
+
+/* backlight.c's surroundings: the native backlight class device. */
+static const struct backlight_ops gma_backlight_ops;
+static bool acpi_video_backlight_use_native(void)
+{
+    return true;
+}
+static struct backlight_device fx_backlight;
+static struct backlight_device *backlight_device_register(const char *name, struct device *parent,
+                                                          void *devdata,
+                                                          const struct backlight_ops *ops,
+                                                          const struct backlight_properties *props)
+{
+    assert(!strcmp(name, "fx-bl") && parent == &fx_pdev.dev && devdata == &fx_priv.dev);
+    assert(ops == &gma_backlight_ops && props->type == BACKLIGHT_RAW);
+    assert(props->brightness == 100 && props->max_brightness == PSB_MAX_BRIGHTNESS);
+    return fx_hit(E_BL_REGISTER, 0) ? ERR_PTR(fx_fail_ret) : &fx_backlight;
+}
+static int fx_backlight_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    return fx_hit(E_BL_HW_INIT, 0) ? fx_fail_ret : 0;
+}
+static void fx_backlight_set(struct drm_device *dev, int level)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_BL_SET, level);
+}
+
+#include "probe-takeover.current.inc"
+
+static const struct psb_ops fx_ops = {
+    .name = "fixture",
+    .pipes = 2,
+    .sgx_offset = 0x40000,
+    .chip_setup = fx_chip_setup,
+    .backlight_init = fx_backlight_init,
+    .backlight_set = fx_backlight_set,
+    .backlight_name = "fx-bl",
+};
+static struct gma_encoder fx_lvds = {INTEL_OUTPUT_LVDS}, fx_sdvo = {3};
+static struct drm_connector fx_lvds_connector = {&fx_lvds}, fx_sdvo_connector = {&fx_sdvo};
+
+/* A qualified SGX535 on a Poulsbo (8108) with no failure injected. */
+static void fx_reset(unsigned short device)
+{
+    memset(&fx_priv, 0, sizeof(fx_priv));
+    memset(fx_log, 0, sizeof(fx_log));
+    fx_events = 0;
+    fx_fail = E_MATCH;
+    fx_fail_nth = 0;
+    fx_fail_ret = 0;
+    fx_bus.domain = 0;
+    fx_pdev = (struct pci_dev){.vendor = 0x8086, .device = device, .bus = &fx_bus};
+    fx_entry.driver_data = (kernel_ulong_t)&fx_ops;
+    fx_in_table = true;
+    fx_epoch_bound = false;
+    fx_core_id = 0x01130000U;
+    fx_core_revision = 0x00010201U;
+    fx_connectors[0] = &fx_sdvo_connector;
+    fx_connectors[1] = &fx_lvds_connector;
+    fx_nconnectors = 2;
+    fx_action = NULL;
+    fx_action_data = NULL;
+    fx_warning[0] = '\0';
+    fx_helper_live = fx_fb_live = fx_fb_listed = fx_fb_id = false;
+    fx_fb_obj.refs = 0;
+    fx_fbdev.registered = false;
+    fx_console = CONSOLE_FB;
+}
+static void fx_inject(enum event event, int nth, int ret)
+{
+    fx_fail = event;
+    fx_fail_nth = nth;
+    fx_fail_ret = ret;
+}
+static int fx_probe(void)
+{
+    /* driver_override's entry carries no ops: the probe takes the table's. */
+    static const struct pci_device_id override_entry = {0};
+
+    return psb_pci_probe(&fx_pdev, &override_entry);
+}
+
+/* A load that stopped before or at the takeover: no removal, one unwind as
+ * the last step, nothing of the display side started, nothing registered. */
+static void fx_assert_kept_console(void)
+{
+    /* Not taken over: the unwind keeps the scratch page the console may reach. */
+    assert(!fx_priv.taken_over);
+    assert(!fx_count(E_REMOVE_FB) && !fx_count(E_REMOVE_PCI_FB));
+    assert(fx_count(E_UNLOAD) == 1 && fx_log[fx_events - 1].event == E_UNLOAD);
+    assert(!fx_count(E_SGX_BASES) && !fx_count(E_ACPI_VIDEO) && !fx_count(E_VBLANK_INIT));
+    assert(!fx_count(E_IRQ_INSTALL) && !fx_count(E_MODESET_INIT) && !fx_count(E_FBDEV_INIT));
+    assert(!fx_count(E_DEVM_ACTION) && !fx_count(E_DEV_REGISTER));
+}
+
+/* Devices the probe refuses: nothing touched. */
+static void refusals_before_the_device(void)
+{
+    fx_reset(0x8108);
+    fx_in_table = false;
+    assert(fx_probe() == -ENODEV);
+    assert(fx_events == 2 && fx_log[0].event == E_MATCH && fx_log[1].event == E_DEV_WARN);
+
+    fx_reset(0x8108);
+    fx_epoch_bound = true;
+    assert(fx_probe() == -EBUSY);
+    assert(fx_events == 2 && fx_log[1].event == E_EPOCH_BOUND);
+
+    /* No device memory or private data: no load, no unwind, no removal. */
+    fx_reset(0x8108);
+    fx_inject(E_PCIM_ENABLE, 1, -EIO);
+    assert(fx_probe() == -EIO && fx_events == 3);
+    fx_reset(0x8108);
+    fx_inject(E_DEV_ALLOC, 1, -ENOMEM);
+    assert(fx_probe() == -ENOMEM && fx_events == 4 && !fx_count(E_SET_DRVDATA));
+}
+
+/* The SGX identity gate: a wrong core ID (the revision is not read) or a
+ * wrong revision refuses the device with its console kept. */
+static void identity_gate_refusals(void)
+{
+    fx_reset(0x8108);
+    fx_core_id = 0x01120000U;
+    assert(fx_probe() == -EOPNOTSUPP);
+    assert(fx_count(E_READ_CORE_ID) == 1 && !fx_count(E_READ_CORE_REVISION));
+    assert(fx_first(E_DO_INIT) < fx_first(E_READ_CORE_ID));
+    fx_assert_kept_console();
+
+    fx_reset(0x8108);
+    fx_core_revision = 0x00010205U;
+    assert(fx_probe() == -EOPNOTSUPP);
+    assert(fx_count(E_READ_CORE_ID) == 1 && fx_count(E_READ_CORE_REVISION) == 1);
+    fx_assert_kept_console();
+}
+
+/* Each earlier failure (MMIO maps, chip setup and its VBT, scratch page, GTT,
+ * stolen memory, MMU, SGX init) returns its error before the gate is read. */
+static void failures_before_the_gate(void)
+{
+    static const struct {
+        enum event event;
+        int nth, injected, ret;
+    } failures[] = {
+        {E_IOREMAP, 1, 0, -ENOMEM},          {E_IOREMAP, 2, 0, -ENOMEM},
+        {E_CHIP_SETUP, 1, -ENODEV, -ENODEV}, {E_ALLOC_PAGE, 1, 0, -ENOMEM},
+        {E_GTT_INIT, 1, -EIO, -EIO},         {E_GEM_INIT, 1, -EINVAL, -EINVAL},
+        {E_MMU_INIT, 1, 0, -ENOMEM},         {E_DO_INIT, 1, -EIO, -EIO},
+    };
+
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+        fx_reset(0x8108);
+        fx_inject(failures[i].event, failures[i].nth, failures[i].injected);
+        assert(fx_probe() == failures[i].ret);
+        assert(fx_count(failures[i].event) == failures[i].nth);
+        assert(!fx_count(E_READ_CORE_ID) && !fx_count(E_READ_CORE_REVISION));
+        fx_assert_kept_console();
+    }
+}
+
+/* A passed gate: both removals once, in that order, after every check and
+ * before the SGX bases, IRQs, CRTCs and the fbdev console. */
+static void takeover_after_the_checks(unsigned short device)
+{
+    static const enum event order[] = {
+        E_PCIM_ENABLE, E_DEV_ALLOC,    E_SET_MASTER,         E_IOREMAP,      E_OPREGION_SETUP,
+        E_CHIP_SETUP,  E_ALLOC_PAGE,   E_GTT_INIT,           E_GEM_INIT,     E_MMU_INIT,
+        E_DO_INIT,     E_READ_CORE_ID, E_READ_CORE_REVISION, E_REMOVE_FB,    E_REMOVE_PCI_FB,
+        E_SGX_BASES,   E_ACPI_VIDEO,   E_VBLANK_INIT,        E_VDC_WRITE,    E_IRQ_INSTALL,
+        E_COLOUR_INIT, E_ALLOC_WQ,     E_MODESET_INIT,       E_FBDEV_INIT,   E_POLL_INIT,
+        E_BL_HW_INIT,  E_ASLE,         E_DEVM_ACTION,        E_DEV_REGISTER, E_INFO,
+    };
+
+    fx_reset(device);
+    assert(fx_probe() == 0);
+    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+        assert(fx_first(order[i]) >= 0);
+        assert(!i || fx_first(order[i - 1]) < fx_first(order[i]));
+    }
+    assert(fx_count(E_REMOVE_FB) == 1 && fx_count(E_REMOVE_PCI_FB) == 1 && fx_priv.taken_over);
+    assert(fx_count(E_IOREMAP) == 2 && fx_count(E_FBDEV_INIT) == 1 && !fx_count(E_UNLOAD));
+    /* The interrupt registers are masked before the handler goes in. */
+    assert(fx_count(E_VDC_WRITE) == 3 && fx_log[fx_first(E_VDC_WRITE)].arg == PSB_HWSTAM);
+    assert(fx_log[fx_first(E_VDC_WRITE) + 1].arg == PSB_INT_ENABLE_R);
+    assert(fx_log[fx_first(E_VDC_WRITE) + 2].arg == PSB_INT_MASK_R);
+    assert(fx_pdev.drvdata == &fx_priv.dev && fx_priv.ops == &fx_ops);
+    assert(fx_priv.num_pipe == fx_ops.pipes && fx_priv.dev.max_vblank_count == 0xffffff);
+    assert(fx_priv.chip_initialized && fx_priv.gtt_initialized && fx_priv.gem_initialized);
+    if (device == 0x8108) {
+        assert(!fx_count(E_DOMAIN_SLOT) && fx_priv.gmbus_reg == fx_priv.vdc_reg);
+    } else {
+        /* Oak Trail without the aux VDC and LPC GPIO: the primary VDC serves. */
+        assert(fx_count(E_DOMAIN_SLOT) == 2 && fx_priv.aux_reg == fx_priv.vdc_reg);
+        assert(fx_priv.gmbus_reg == fx_priv.aux_reg && !fx_priv.lpc_pdev);
+    }
+    /* The managed release is the unwind. */
+    assert(fx_action == psb_device_release && fx_action_data == &fx_priv.dev);
+    fx_action(fx_action_data);
+    assert(fx_count(E_UNLOAD) == 1);
+}
+
+/* A removal that fails fails the load through the unwind; nothing after it. */
+static void failed_removals(void)
+{
+    fx_reset(0x8108);
+    fx_inject(E_REMOVE_FB, 1, -EBUSY);
+    assert(fx_probe() == -EBUSY && !fx_priv.taken_over);
+    assert(fx_count(E_REMOVE_FB) == 1 && !fx_count(E_REMOVE_PCI_FB));
+    assert(fx_count(E_UNLOAD) == 1 && fx_log[fx_events - 1].event == E_UNLOAD);
+    assert(!fx_count(E_SGX_BASES) && !fx_count(E_FBDEV_INIT) && !fx_count(E_DEV_REGISTER));
+
+    fx_reset(0x8108);
+    fx_inject(E_REMOVE_PCI_FB, 1, -ENOMEM);
+    assert(fx_probe() == -ENOMEM && !fx_priv.taken_over);
+    assert(fx_count(E_REMOVE_FB) == 1 && fx_count(E_REMOVE_PCI_FB) == 1);
+    assert(fx_count(E_UNLOAD) == 1 && fx_log[fx_events - 1].event == E_UNLOAD);
+    assert(!fx_count(E_SGX_BASES) && !fx_count(E_FBDEV_INIT) && !fx_count(E_DEV_REGISTER));
+}
+
+static int fx_backlight_sets(void)
+{
+    return fx_count(E_BL_SET);
+}
+static long fx_last_backlight_set(void)
+{
+    for (int i = fx_events - 1; i >= 0; i--)
+        if (fx_log[i].event == E_BL_SET)
+            return fx_log[i].arg;
+    return -1;
+}
+
+/* The panel's backlight: a failed ops->backlight_init leaves it uncontrolled
+ * (the firmware's level) and the load succeeds with a warning; a failed class
+ * device registration warns but keeps the hardware control. */
+static void backlight_cases(void)
+{
+    struct drm_device *dev = &fx_priv.dev;
+
+    fx_reset(0x8108);
+    fx_inject(E_BL_HW_INIT, 1, -ENOENT);
+    assert(fx_probe() == 0);
+    assert(fx_count(E_BL_HW_INIT) == 1 && fx_count(E_WARN) == 1);
+    assert(!strcmp(fx_warning, "no backlight device (-2)\n"));
+    assert(fx_priv.backlight_uncontrolled && !fx_priv.backlight_device);
+    assert(!fx_count(E_BL_REGISTER) && !fx_count(E_ACPI_REGISTER_BL) && !fx_count(E_ACPI_BL_INIT));
+    assert(fx_count(E_ASLE) == 1 && fx_count(E_DEV_REGISTER) == 1 && !fx_count(E_UNLOAD));
+    assert(fx_count(E_REMOVE_FB) == 1 && fx_count(E_REMOVE_PCI_FB) == 1);
+    assert(fx_priv.backlight_enabled && fx_priv.backlight_level == 100);
+    gma_backlight_disable(dev);
+    assert(!fx_priv.backlight_enabled);
+    gma_backlight_set(dev, 40);
+    assert(fx_priv.backlight_level == 40);
+    gma_backlight_enable(dev);
+    assert(fx_priv.backlight_enabled);
+    gma_backlight_set(dev, 60);
+    assert(fx_priv.backlight_level == 60 && !fx_backlight_sets());
+
+    /* A controlled panel: registered, ACPI's view added, every helper writes. */
+    fx_reset(0x8108);
+    assert(fx_probe() == 0);
+    assert(!fx_count(E_WARN) && !fx_priv.backlight_uncontrolled);
+    assert(fx_priv.backlight_device == &fx_backlight && fx_count(E_BL_REGISTER) == 1);
+    assert(fx_count(E_ACPI_REGISTER_BL) == 1 && fx_count(E_ACPI_BL_INIT) == 1);
+    gma_backlight_disable(dev);
+    assert(fx_backlight_sets() == 1 && fx_last_backlight_set() == 0);
+    gma_backlight_set(dev, 40);
+    assert(fx_backlight_sets() == 1);
+    gma_backlight_enable(dev);
+    assert(fx_backlight_sets() == 2 && fx_last_backlight_set() == 40);
+    gma_backlight_set(dev, 60);
+    assert(fx_backlight_sets() == 3 && fx_last_backlight_set() == 60);
+
+    /* No class device: a warning, the hardware control stays. */
+    fx_reset(0x8108);
+    fx_inject(E_BL_REGISTER, 1, -ENODEV);
+    assert(fx_probe() == 0);
+    assert(fx_count(E_WARN) == 1 && !strcmp(fx_warning, "no backlight device (-19)\n"));
+    assert(!fx_priv.backlight_uncontrolled && !fx_priv.backlight_device);
+    assert(!fx_count(E_ACPI_REGISTER_BL) && !fx_count(E_ACPI_BL_INIT));
+    gma_backlight_set(dev, 30);
+    assert(fx_backlight_sets() == 1 && fx_last_backlight_set() == 30);
+
+    /* No LVDS or MIPI connector: no backlight at all. */
+    fx_reset(0x8108);
+    fx_nconnectors = 1;
+    assert(fx_probe() == 0);
+    assert(!fx_count(E_BL_HW_INIT) && !fx_count(E_WARN) && !fx_priv.backlight_uncontrolled);
+    assert(fx_count(E_ASLE) == 1);
+}
+
+/* Every part of the console is gone and nothing names it. */
+static void fx_assert_no_console(void)
+{
+    assert(!fx_priv.fb_helper && !fx_priv.dev.fb_helper && !fx_helper_live);
+    assert(!fx_fb_live && !fx_fb_listed && !fx_fb_id && !fx_fb_obj.refs && !fx_fbdev.registered);
+}
+
+/* The unload after a load whose fbdev setup got as far as CONSOLE; a hotplug
+ * may bring it to LATER before that. */
+static void unload_console(enum fx_console console, enum fx_console later)
+{
+    fx_reset(0x8108);
+    fx_console = console;
+    assert(fx_probe() == 0 && !fx_count(E_WARN));
+    assert(fx_helper_live && fx_priv.fb_helper == &fx_fb_helper);
+    if (later != console)
+        fx_make_console(later, later == CONSOLE_FB);
+    fx_action(fx_action_data);
+    assert(fx_count(E_UNLOAD) == 1 && fx_count(E_FBDEV_FINI) == 1);
+    fx_assert_no_console();
+    /* The managed release after a PCI shutdown finds nothing left. */
+    fx_action(fx_action_data);
+    assert(fx_count(E_FBDEV_FINI) == 1);
+}
+
+/* A failed fbdev setup releases what it made, and the load goes on without a
+ * console; the unload then has none to end. */
+static void failed_console(enum event event, enum fx_console console, int injected, int ret)
+{
+    char warning[sizeof(fx_warning)];
+    int finis;
+
+    fx_reset(0x8108);
+    fx_console = console;
+    fx_inject(event, 1, injected);
+    assert(fx_probe() == 0);
+    fx_assert_no_console();
+    snprintf(warning, sizeof(warning), "no fbdev console (%d)\n", ret);
+    assert(fx_count(E_WARN) == 1 && !strcmp(fx_warning, warning));
+    assert(fx_count(E_POLL_INIT) == 1 && fx_count(E_DEV_REGISTER) == 1 && !fx_count(E_UNLOAD));
+    finis = fx_count(E_FBDEV_FINI);
+    fx_action(fx_action_data);
+    assert(fx_count(E_UNLOAD) == 1 && fx_count(E_FBDEV_FINI) == finis);
+}
+
+static void console_cases(void)
+{
+    unload_console(CONSOLE_FB, CONSOLE_FB);
+    /* No connected output since the load, or fbdev emulation off. */
+    unload_console(CONSOLE_NONE, CONSOLE_NONE);
+    /* The first output came later: its setup passed, or failed over a
+     * framebuffer device that was never registered. */
+    unload_console(CONSOLE_NONE, CONSOLE_FB);
+    unload_console(CONSOLE_NONE, CONSOLE_FBDEV);
+
+    failed_console(E_FBDEV_ALLOC, CONSOLE_NONE, 0, -ENOMEM);
+    failed_console(E_FBDEV_HELPER, CONSOLE_NONE, -ENOMEM, -ENOMEM);
+    failed_console(E_FBDEV_INIT, CONSOLE_NONE, -ENOMEM, -ENOMEM);
+    failed_console(E_FBDEV_INIT, CONSOLE_FBDEV, -EINVAL, -EINVAL);
+    /* The framebuffer was made, its device not registered. */
+    failed_console(E_FBDEV_INIT, CONSOLE_FB, -ENODEV, -ENODEV);
+}
+
+int main(void)
+{
+    refusals_before_the_device();
+    identity_gate_refusals();
+    failures_before_the_gate();
+    takeover_after_the_checks(0x8108);
+    takeover_after_the_checks(0x4100);
+    failed_removals();
+    backlight_cases();
+    console_cases();
+    puts("probe takeover PASS");
+    return 0;
+}

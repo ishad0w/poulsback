@@ -5,73 +5,100 @@
   </a>
 </p>
 
-`poulsback` is an experimental open Linux driver for Intel GMA 500 / 600 (Poulsbo).
+`poulsback` is an experimental open Linux driver for Intel GMA 500 (Poulsbo) and
+GMA 600 (Oak Trail).
 
 It contains a DRM/KMS kernel module, a Mesa Gallium driver for SGX535,
-an Xorg DDX and libraries that prepare MSVDX video decode commands.
+an Xorg DDX and libraries that prepare MSVDX video decode commands. The resident
+SGX microkernel and the MSVDX video firmware are our own and are assembled from
+sources in this repository.
 
-## Status
+## The stack
 
-| Area | Progress | Current status |
+The base layers come first: poulsback drives the GPU's 2D core and its 3D core
+(SGX535) directly, through its own kernel module and libraries. Mesa, X11 and
+the graphics APIs are built on those layers.
+
+| Layer | What it provides | Documentation |
 | --- | --- | --- |
-| [2D](docs/status/2d.md) | `██████████████████▒░` | WIP |
-| [3D](docs/status/3d.md) | `███████████████▒░░░░` | WIP |
-| [Mesa / Gallium](docs/status/mesa.md) | `██████████▒░░░░░░░░░` | WIP |
-| [X11](docs/status/x11.md) | `████████▒░░░░░░░░░░░` | WIP |
-| [OpenGL 2.1](docs/status/opengl-21.md) | `██████▒░░░░░░░░░░░░░` | WIP |
-| [OpenGL ES 2.0](docs/status/opengl-es-20.md) | `██████▒░░░░░░░░░░░░░` | WIP |
-| [Video / VA-API](docs/status/video.md) | `████████▒░░░░░░░░░░░` | WIP |
-| [Wayland](docs/status/wayland.md) | `███▒░░░░░░░░░░░░░░░░` | Research |
-| [OpenGL 3.0](docs/status/opengl-3.md) | `██▒░░░░░░░░░░░░░░░░░` | Research |
-| [Vulkan](docs/status/vulkan.md) | `██▒░░░░░░░░░░░░░░░░░` | Research |
+| 2D hardware | Blitter fills and copies for X11 acceleration | [Native 2D](docs/hardware/2d.md) |
+| 3D hardware | SGX535 geometry, rasterization and partial renders, driven by our own resident microkernel | [Native 3D](docs/hardware/3d.md), [microkernel](docs/hardware/microkernel.md) |
+| Kernel / display | DRM/KMS, panel scanout, VGA (GMA 500) and HDMI (GMA 600) outputs, overlay plane | [Kernel display](docs/internals/kernel/display.md), [display hardware](docs/hardware/display.md) |
+| Mesa / Gallium | Gallium driver with its own USE shader compiler | [Graphics](docs/internals/mesa/index.md), [compiler](docs/internals/compiler/index.md) |
+| X11 | Xorg and XLibre DDX with EXA, DRI3, Present and Xv | [Xorg DDX](docs/internals/xorg.md) |
+| OpenGL ES 2.0 | OpenGL ES 2.0 contexts, plus OpenGL ES-CM 1.1 through Mesa's fixed-function translation | [Graphics](docs/internals/mesa/index.md) |
+| OpenGL 2.1 | OpenGL 2.1 compatibility contexts | [Graphics](docs/internals/mesa/index.md) |
+| EGL, GLX, GBM | EGL for X11 and Wayland, direct-rendering GLX, a GBM backend for DRM buffers | [Desktops](docs/using/desktops.md) |
+| Video / VA-API | MPEG-2, H.264, MPEG-4 Part 2 and VC-1 decode on our own MSVDX firmware; overlay or 3D presentation | [Video](docs/internals/video/va-driver.md), [playback](docs/using/playback.md) |
+| Wayland / Xwayland | Sway and Weston on the Mesa and KMS stack; direct GLX for Xwayland clients | [Desktops](docs/using/desktops.md) |
 
-Unchanged glxgears, poulscube and glxheads run in Xorg on the Dell reference
-machine. Full API conformance and everyday-desktop acceptance remain open.
-The approximate estimates and their scope are explained on the linked
-[status pages](docs/status/README.md).
+## Install
 
-Legacy-driver knowledge: [Research](docs/status/legacy-drivers.md).
-The [checklist](docs/checklist.md) owns acceptance criteria.
+> **Packages: [repo.poulsback.in](https://repo.poulsback.in/)**, signed, for Debian 12 and 13
+> i386, Void i686, Alpine x86 and Gentoo i686.
+
+1. Add the repository and its signing key with the commands the
+   [repository page](https://repo.poulsback.in/) gives for your distribution.
+2. Choose the packages for your distribution and display server in the
+   [installation guide](docs/using/install.md#select-the-packages).
+3. Keep a working recovery kernel in the boot menu, reboot and
+   [check the stack](docs/using/install.md#boot-and-check-the-stack).
+
+## Kernel
+
+Poulsback ships its own kernel: Linux 6.1.y, with the GMA 500/600 driver built as
+`poulsback.ko` in place of the stock `gma500_gfx` (the two never exist in one kernel).
+Distribution kernels are not supported, and neither is Cedar Trail (GMA 3600/3650), which
+the stock gma500 driver also handles.
+
+Kernel security fixes, upstream's included, reach you only through new Poulsback kernel
+packages. Upstream maintains Linux 6.1 until December 2027. The
+[installation guide](docs/using/install.md#the-poulsback-kernel) says what this means for
+your boot menu.
 
 ## Build and test
 
-For a standalone source checkout on Linux, install the
-[CPU build dependencies](docs/building.md#cpu-libraries), then run:
+Install the [build dependencies](docs/development/building.md) in a standalone source checkout on
+32-bit x86 (i386) Linux, such as a Debian 12 i386 container. The
+[test guide](docs/development/tests.md#run-checks) describes the checks that run without a GPU.
+
+Fetch the pinned inputs:
 
 ```sh
-make check-project check-project-tests check-tool-tests check-userspace
+make fetch-check-inputs
 ```
 
-This runs the documentation, Python and strict/UBSAN host C checks without a
-GPU or vendor firmware. For a focused check, use the
-[component test commands](docs/tests.md#run-checks).
-The full `make check` also runs quality gates that require the prepared
-build image and SDK inputs. The [build guide](docs/building.md)
-describes those dependencies and the kernel, Mesa and DDX build routes.
+Run the tests:
 
-For the Debian i386 development environment, start with the
-[Debian i386 VM setup](docs/building.md#debian-12-i386-vm).
+```sh
+make test
+```
+
+Run every check, tests included:
+
+```sh
+make check
+```
+
+To build the packages yourself, follow the
+[package recipes](docs/development/building.md#upstream-linux-kernel-packages).
 
 ## Documentation
 
-- **Understand the design:** [architecture](docs/architecture.md) explains the
-  component boundaries; the [GPU reference](docs/hardware.md) records checked
-  registers, address units, shader contracts, BIOS/display and legacy-driver findings.
-- **Understand the sources:** the [legacy implementation reference](docs/re/README.md)
-  explains driver/firmware mechanisms, source identities and unresolved contracts.
-- **Follow an interface:** [kernel memory and jobs](docs/kernel.md),
-  [Mesa and desktop integration](docs/graphics.md), [compiler](docs/compiler.md),
-  [2D](docs/native-2d.md), [3D packets and depth](docs/native-3d.md),
-  [video decode and firmware](docs/video.md). Each guide states its supported
-  inputs and unresolved limits.
-- **Build and verify:** [build recipes](docs/building.md), [test procedures](docs/tests.md),
-  [tool reference](docs/tools.md), [diagnostics](docs/diagnostics.md)
-  and [acceptance criteria](docs/checklist.md).
-- **Explore API feasibility:** [Wayland and OpenGL 3.0](docs/graphics.md#research-profiles),
-  [Vulkan assessment](docs/tests.md#vulkan-feasibility).
-- **Work on the repository:** [agent guide and commands](AGENTS.md),
-  [documentation map](MAP.md), [working context](MEMORY.md) and
-  [logo rendering](assets/logo/README.md).
+- **Understand the design:** the [architecture](docs/architecture/index.md) follows a
+  frame, a 2D copy and a video picture through the stack.
+- **Understand the hardware:** the [hardware register](docs/re/register.md) links
+  every hardware claim to the page that explains it and to its evidence.
+- **Follow an interface:** [kernel execution](docs/internals/kernel/execution.md),
+  [kernel memory](docs/internals/kernel/memory.md), [graphics](docs/internals/mesa/index.md),
+  [compiler](docs/internals/compiler/index.md), [Xorg DDX](docs/internals/xorg.md) and
+  [video](docs/internals/video/va-driver.md).
+- **Build and verify:** [building](docs/development/building.md), [tests](docs/development/tests.md),
+  [tools](docs/development/tools.md) and [diagnostics](docs/development/diagnostics.md).
+- **Know where it comes from:** [provenance](PROVENANCE.md) traces the code, firmware,
+  hardware knowledge and licences to their sources and shows how to check them.
+- **Work on the repository:** [agent guide](AGENTS.md),
+  [documentation map](MAP.md) and [working context](MEMORY.md).
 
 ## Contributing and support
 
@@ -80,29 +107,32 @@ tests, hardware observations and patches are welcome at any experience level.
 You can start with what you know, ask for help or open a draft pull request.
 
 [Support](SUPPORT.md) points to the community channels and maintainer's contact.
-[Contributing](CONTRIBUTING.md) suggests ways to help and explains checks,
-contributor credit and the [Developer Certificate of Origin](DCO) for patches.
+[Contributing](CONTRIBUTING.md) explains how to send a change.
 
 Report suspected vulnerabilities privately as described in [Security](SECURITY.md).
+
 Project participation follows the [code of conduct](CODE_OF_CONDUCT.md).
-[Authors](AUTHORS.md) records project credit, [Notices](NOTICES.md) explains
-licence and attribution obligations, and the [name and logo policy](TRADEMARK.md)
-describes references, distribution builds and independent forks.
+
+The [name and logo policy](TRADEMARK.md) describes references, distribution builds and
+independent forks.
 
 ## Hardware behind the project
 
-| Machine | Platform | Role and availability |
-| --- | --- | --- |
-| **Sony VAIO P Series VPCP11AKJ** | Intel Atom Z560 · GMA 500 | The machine that started poulsback. RIP. |
-| **Dell Inspiron 1210** | Intel Atom Z520 · GMA 500 | Current reference machine. |
-| **Fujitsu STYLISTIC Q550/C** | Intel Atom Z670 · GMA 600 | Current reference machine. |
+The machines the project is developed and tested on are listed in
+[Devices](docs/devices/index.md) with their processor, graphics, quirks and measured baselines.
 
 ## AI disclosure
 
-Parts of this driver were developed with assistance from both
-OpenAI Codex and Anthropic Claude, used in a mixed development workflow.
+Poulsback was developed with AI coding assistants, OpenAI Codex and Anthropic
+Claude, under the author's direction and review. The hardware knowledge comes
+from measurements on the author's own devices, from public documentation and
+open source, and from the study of vendor drivers; see
+[Provenance](PROVENANCE.md#how-the-hardware-was-learned).
 
-AI-assisted changes follow the same review and scoped verification requirements
-as other changes. CPU, kernel-runtime and hardware results are recorded separately.
+## License and credits
 
-[License](LICENSE) · [Third-party notices](NOTICES.md)
+[License (MIT)](LICENSE) · [Authors](AUTHORS.md) · [Third-party notices](NOTICES.md)
+
+Poulsback is an independent project, not affiliated with or endorsed by Intel, Imagination
+Technologies or the hardware makers and distributions it names
+([trademarks](TRADEMARK.md#third-party-trademarks)).

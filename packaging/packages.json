@@ -1,0 +1,243 @@
+{
+  "schema": "poulsback-packages-v2",
+  "kernel_uapi": 1,
+  "servers": {
+    "xorg": {
+      "abi_major": 25,
+      "ddx_artifact": "ddx/poulsback_drv.so",
+      "module_path": "usr/lib/xorg/modules/drivers/poulsback_drv.so",
+      "deb": {
+        "ddx_name": "xserver-xorg-video-poulsback",
+        "ddx_depends": ["xorg-video-abi-25", "xserver-xorg-core (>= 2:21.1)"],
+        "ddx_conflicts": ["xserver-xlibre-core"],
+        "meta_depends": ["xserver-xorg-core (>= 2:21.1)", "xserver-xorg-input-libinput"],
+        "meta_recommends": ["xserver-xorg-video-vesa"],
+        "meta_conflicts": ["xlibre-x11-common", "xserver-xlibre-common"]
+      },
+      "xbps": {
+        "ddx_name": "poulsback-ddx",
+        "ddx_depends": ["xorg-server>=21.1<22", "xserver-abi-video-25_1"],
+        "ddx_conflicts": ["xlibre-xserver>=0"],
+        "meta_depends": ["xorg-server>=21.1<22", "xf86-input-libinput>=0", "xf86-video-vesa>=0"],
+        "meta_replaces": ["xlibre-xserver>=0", "xlibre-xf86-input-libinput>=0"]
+      },
+      "apk": {
+        "ddx_name": "poulsback-ddx",
+        "server_depends": ["xorg-server>=21", "xorg-server<22"],
+        "server_conflicts": ["!xlibre-xserver"],
+        "input_depends": ["xf86-input-libinput"],
+        "fallback_depends": ["xf86-video-vesa"]
+      },
+      "gentoo": {
+        "use_flag": "xorg",
+        "rdepend": ["x11-base/xorg-server:=[-minimal]"]
+      }
+    },
+    "xlibre": {
+      "abi_major": 28,
+      "abi_minor": 0,
+      "ddx_artifact": "ddx-xlibre/poulsback_drv.so",
+      "module_path": "usr/lib/xorg/modules/xlibre-25/drivers/poulsback_drv.so",
+      "deb": {
+        "ddx_name": "xserver-xlibre-video-poulsback",
+        "ddx_depends": ["xorg-video-abi-28"],
+        "ddx_conflicts": [],
+        "meta_depends": ["xserver-xlibre-core (>= 25.2)", "xserver-xlibre-input-libinput"]
+      },
+      "xbps": {
+        "ddx_name": "poulsback-ddx-xlibre",
+        "ddx_depends": ["xlibre-xserver>=0"],
+        "ddx_conflicts": ["xorg-server<22.0"],
+        "meta_depends": ["xlibre-xserver>=0", "xlibre-xf86-input-libinput>=0"]
+      },
+      "apk": {
+        "ddx_name": "poulsback-ddx-xlibre",
+        "ddx_depends_server": false,
+        "server_depends": ["xlibre-xserver>=25.0"],
+        "server_conflicts": ["!xorg-server>0"],
+        "input_depends": ["xlibre-xf86-input-libinput"]
+      },
+      "gentoo": {
+        "use_flag": "xlibre",
+        "rdepend": ["x11-base/xlibre-server:=", "x11-drivers/xlibre-drivers"]
+      }
+    }
+  },
+  "packages": {
+    "poulsback-mesa": {
+      "description": "Poulsback OpenGL/EGL vendor for libglvnd",
+      "long_description": "The Mesa build with the Poulsback Gallium driver for the PowerVR SGX535 GPU\nof Intel GMA 500 and GMA 600, as the libglvnd vendor\n\"poulsback\": EGL and GLX vendor libraries, a GBM backend that the system\nlibgbm loads by DRM driver name, and the DRI stub for the X server's GLX.\nThe system Mesa stays installed and serves every other GPU.",
+      "uses_kernel_uapi": true,
+      "files": [
+        ["mesa/libEGL_poulsback.so.0", "@LIBDIR@/libEGL_poulsback.so.0"],
+        ["mesa/libGLX_poulsback.so.0", "@LIBDIR@/libGLX_poulsback.so.0"],
+        ["mesa/poulsback/", "@LIBDIR@/poulsback/"],
+        ["mesa/gbm/poulsback_gbm.so", "@LIBDIR@/gbm/poulsback_gbm.so"],
+        ["mesa/dri/poulsback_glx_dri.so", "@LIBDIR@/dri/poulsback_glx_dri.so"],
+        [
+          "mesa/egl_vendor.d/10_poulsback.json", "usr/share/glvnd/egl_vendor.d/10_poulsback.json"
+        ]
+      ],
+      "private_libdir": "@LIBDIR@/poulsback",
+      "removes": ["poulsback-desktop"],
+      "depends": {
+        "deb": ["libegl1", "libglx0", "libgbm1 (>= 22.3)", "libwayland-server0"],
+        "xbps": ["libglvnd>=0", "libgbm>=22.3"],
+        "apk": [
+          "libgcc", "libstdc++", "libdrm", "libexpat", "libunwind", "wayland-libs-client",
+          "wayland-libs-server", "libx11",
+          "libxcb", "libxext", "libxxf86vm", "libxshmfence", "zstd-libs", "zlib"
+        ]
+      },
+      "apk": {
+        "description": "Poulsback Mesa: GL, EGL, GLES, GBM and DRI in place of the system Mesa",
+        "replaces_mesa": ["mesa", "mesa-dri-gallium", "mesa-egl", "mesa-gbm", "mesa-gl", "mesa-gles"],
+        "provides_so": [
+          "so:libEGL.so.1=1.0.0", "so:libGL.so.1=1.2.0", "so:libGLESv1_CM.so.1=1.1.0",
+          "so:libGLESv2.so.2=2.0.0", "so:libgbm.so.1=1.0.0"
+        ]
+      }
+    },
+    "poulsback-vaapi": {
+      "description": "Poulsback VA-API video driver",
+      "long_description": "Hardware video decoding through VA-API on the GMA 500/600 video engine,\nfor players that use libva. Its poulsback-env tool sets the session\nenvironment GStreamer players need to use it (the gstreamer-va set, on by\ndefault; poulsback-env disable gstreamer-va turns it off).",
+      "uses_kernel_uapi": true,
+      "depends": {
+        "apk": ["libva", "libdrm", "libx11", "libxcb"]
+      },
+      "files": [["va/poulsback_drv_video.so", "@LIBDIR@/dri/poulsback_drv_video.so"]],
+      "symlinks": [["@LIBDIR@/dri/poulsback_glx_drv_video.so", "poulsback_drv_video.so"]]
+    },
+    "poulsback-desktop": {
+      "description": "transitional package (can be removed)",
+      "long_description": "The release of November 2026 selected its graphics libraries with this\npackage. It is now empty, so that an upgrade from that release drops the old\nlibrary override. It can be removed after the upgrade.",
+      "deb_obsolete_conffiles": ["/etc/ld.so.conf.d/00-poulsback-desktop.conf"]
+    },
+    "poulsback-ddx-xorg": {
+      "server": "xorg",
+      "description": "Poulsback Xorg video driver",
+      "long_description": "The Poulsback 2D/DRI driver for the Xorg server (video driver ABI 25).",
+      "virtual": "poulsback-ddx",
+      "uses_kernel_uapi": true,
+      "extra_depends": {
+        "apk": ["libdrm"]
+      },
+      "conflicts_ddx": "xlibre",
+      "replaces_ddx": "xlibre",
+      "files": [["src/xorg/10-poulsback.conf", "usr/share/X11/xorg.conf.d/10-poulsback.conf"]]
+    },
+    "poulsback-ddx-xlibre": {
+      "server": "xlibre",
+      "description": "Poulsback XLibre video driver",
+      "long_description": "The Poulsback 2D/DRI driver for the XLibre server (video driver ABI 28).",
+      "virtual": "poulsback-ddx",
+      "uses_kernel_uapi": true,
+      "extra_depends": {
+        "apk": ["libdrm"]
+      },
+      "conflicts_ddx": "xorg",
+      "replaces_ddx": "xorg",
+      "files": [["src/xorg/10-poulsback.conf", "usr/share/X11/xorg.conf.d/10-poulsback.conf"]]
+    },
+    "poulsback": {
+      "description": "Kernel and graphics stack for Intel GMA 500/600 (common part)",
+      "long_description": "Pulls the Poulsback kernel, its headers and the common graphics packages.\nInstall poulsback-xorg, poulsback-xlibre or poulsback-wayland to choose the\ndisplay server.",
+      "common_components": {
+        "deb": [
+          "linux-image-${kernel_release} (= ${kernel_version})",
+          "linux-headers-${kernel_release} (= ${kernel_version})", "poulsback-mesa (= ${version})",
+          "poulsback-vaapi (= ${version})"
+        ],
+        "xbps": [
+          "linux-poulsback-${kernel_version}", "linux-poulsback-headers-${kernel_version}",
+          "poulsback-mesa-${version}", "poulsback-vaapi-${version}"
+        ],
+        "apk": [
+          "linux-poulsback-${kernel_release}=${version}-r0",
+          "linux-poulsback-headers-${kernel_release}=${version}-r0",
+          "poulsback-mesa=${version}-r0", "poulsback-vaapi=${version}-r0"
+        ]
+      },
+      "mode_virtual": "poulsback-session-mode"
+    },
+    "poulsback-xorg": {
+      "description": "Poulsback stack for Xorg",
+      "long_description": "Selects the Xorg server with the Poulsback video driver.",
+      "server": "xorg",
+      "conflicts": ["poulsback-xlibre"],
+      "replaces": ["poulsback-xlibre"],
+      "provides_mode_priority": 100
+    },
+    "poulsback-xlibre": {
+      "description": "Poulsback stack for XLibre",
+      "long_description": "Selects the XLibre server and its libinput driver with the Poulsback\nvideo driver.",
+      "server": "xlibre",
+      "conflicts": ["poulsback-xorg"],
+      "replaces": ["poulsback-xorg"],
+      "provides_mode_priority": 50
+    },
+    "poulsback-wayland": {
+      "description": "Poulsback stack for Wayland (no X server or DDX)",
+      "long_description": "Selects a Wayland-only stack: no X server and no X video driver.",
+      "server": null,
+      "conflicts": [],
+      "replaces": [],
+      "provides_mode_priority": 10
+    },
+    "poulsback-exclusive": {
+      "description": "Make Poulsback the only EGL vendor (opt-in)",
+      "long_description": "Opt-in: hides the system Mesa from libglvnd's EGL vendor list, so EGL\nclients cannot fall back to Mesa's software renderer. On Debian this\nholds only while the Poulsback driver runs.\nRemoving it lifts the restriction (Void: reinstall mesa, mesa-dri\nand mesa-libgallium).\nNo metapackage pulls it.",
+      "requires": "poulsback-mesa",
+      "deb": {
+        "divert": ["/usr/share/glvnd/egl_vendor.d/50_mesa.json"]
+      },
+      "xbps": {
+        "replaces": ["mesa>=0", "mesa-dri>=0", "mesa-libgallium>=0"]
+      }
+    },
+    "poulsback-mpv": {
+      "description": "mpv media player tuned for GMA 500/600 (opt-in)",
+      "long_description": "The distribution's mpv release, rebuilt with small patches for its version:\non OpenGL 2.x and OpenGL ES 2.0 the built-in scaling and dither defaults\nrender in one pass (the cost of --profile=fast), OpenGL ES 2.0 maps NV12\nchroma to RG textures, and on Wayland the window geometry is set with each\nresize. Its /etc/mpv/mpv.conf selects VA-API decoding (hwdec=vaapi); the\nuser's own configuration wins. It takes the place of the distribution's\nmpv; removing it restores that mpv. No metapackage pulls it.",
+      "app": "mpv",
+      "system_package": "mpv",
+      "binary": "usr/bin/mpv",
+      "config": "etc/mpv/mpv.conf",
+      "apk_drop": ["usr/share/bash-completion", "usr/share/zsh", "usr/share/fish"],
+      "gentoo_atom": "media-video/mpv",
+      "gentoo_iuse": "+cplayer",
+      "license": "GPL-2.0-or-later"
+    },
+    "poulsback-xfwm4": {
+      "description": "xfwm4 window manager that unredirects fullscreen windows (opt-in)",
+      "long_description": "The distribution's xfwm4 release, rebuilt with one fix: fullscreen windows\nthat set _NET_WM_BYPASS_COMPOSITOR, such as video players and games, are\nunredirected with the compositor's overlay taken down, so they are presented\nwithout a composited copy per frame, and composited again when they leave\nfullscreen. It takes the place of the distribution's xfwm4; removing it\nrestores that xfwm4. No metapackage pulls it.",
+      "app": "xfwm4",
+      "system_package": "xfwm4",
+      "binary": "usr/bin/xfwm4",
+      "apk_drop": ["usr/share/locale"],
+      "gentoo_atom": "xfce-base/xfwm4",
+      "gentoo_iuse": "",
+      "license": "GPL-2.0-or-later"
+    },
+    "poulsback-labwc": {
+      "description": "labwc compositor that hides panels under fullscreen X11 games (opt-in)",
+      "long_description": "The distribution's labwc release, rebuilt with one fix: an override-redirect\nXwayland window that covers a whole output, as old X11 games (SDL 1.2) put up\ntheir fullscreen window, hides that output's top layer (panels) as a\nfullscreen window does, so the game is not drawn under the panel and can be\nscanned out without a composited copy. It takes the place of the\ndistribution's labwc; removing it restores that labwc. No metapackage pulls\nit.",
+      "app": "labwc",
+      "system_package": "labwc",
+      "binary": "usr/bin/labwc",
+      "apk_drop": ["usr/share/locale"],
+      "gentoo_atom": "gui-wm/labwc",
+      "gentoo_iuse": "",
+      "license": "GPL-2.0-only"
+    }
+  },
+  "gentoo": {
+    "iuse": "+xorg xlibre",
+    "required_use": "?? ( xorg xlibre )",
+    "common_rdepend": [
+      "media-libs/libva:=", "media-libs/libglvnd", ">=media-libs/mesa-22.3[gbm(+)]", "x11-libs/libdrm:=", "x11-libs/libX11",
+      "x11-libs/libxcb:=", "x11-libs/libXext", "x11-libs/libXxf86vm", "x11-libs/libxshmfence",
+      "sys-libs/libunwind:=", "dev-libs/wayland", "dev-libs/expat", "app-arch/zstd:=",
+      "sys-libs/zlib:="
+    ]
+  }
+}

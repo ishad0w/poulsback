@@ -313,6 +313,10 @@ static void memory_cases(void)
                     if (n != 0)
                         interpret(w, n, a + GUARD, self ? a + GUARD : b + GUARD, bpp);
                 }
+                /* The pixel query is the command's clipped size (its word before FLUSH). */
+                CHECK(sgx535_2d_raster_pixels(is_copy ? &s : NULL, is_copy ? &sr : NULL, &d, &dr,
+                                              &clip) ==
+                      (n ? (uint64_t)(w[n - 2] >> 12 & 4095u) * (w[n - 2] & 4095u) : 0u));
                 for (index = 0; index < BYTES; ++index) {
                     unsigned char actual = (self ? a : b)[GUARD + index];
                     /* XRGB top bytes of touched pixels are unspecified. */
@@ -543,8 +547,52 @@ static void rgb565_roundtrip(void)
     }
 }
 
+/* A padded scratch image copied to an exact physical 3D mip span. */
+static void volume_mip_copies(void)
+{
+    unsigned tested = 0, tiny = 0;
+    for (unsigned xb = 0; xb <= 7; xb++)
+        for (unsigned yb = 0; yb <= 7; yb++)
+            for (unsigned zb = 0; zb <= 7; zb++) {
+                uint32_t px = 1u << xb, py = 1u << yb, pz = 1u << zb, offset = 0;
+                for (;;) {
+                    const uint32_t count = px * py * pz, width = count < 2048u ? count : 2048u;
+                    const uint32_t height = count / width, stride = (width * 4u + 127u) & ~127u;
+                    const struct sgx535_2d_raster_surface src = {
+                        1,      0x01000000u, (uint64_t)stride * height, width,
+                        height, stride,      SGX535_2D_RASTER_ARGB8888};
+                    const struct sgx535_2d_raster_surface dst = {
+                        2,      0x02000000u + offset,     (uint64_t)count * 4u, width, height,
+                        stride, SGX535_2D_RASTER_ARGB8888};
+                    const struct sgx535_2d_raster_rect rect = {0, 0, width, height};
+                    uint32_t words[WORDS];
+                    size_t written = 0;
+                    CHECK(!(offset & 7u));
+                    CHECK(sgx535_2d_raster_copy(&src, &rect, &dst, &rect, NULL,
+                                                SGX535_2D_RASTER_COPY, words, WORDS,
+                                                &written) == SGX535_2D_RASTER_OK);
+                    CHECK(written == SGX535_2D_RASTER_COPY_WORDS);
+                    CHECK(sgx535_2d_raster_pixels(&src, &rect, &dst, &rect, NULL) == count);
+                    tested++;
+                    tiny += count < 32u;
+                    offset += count * 4u;
+                    if (px == 1 && py == 1 && pz == 1)
+                        break;
+                    if (px > 1)
+                        px >>= 1;
+                    if (py > 1)
+                        py >>= 1;
+                    if (pz > 1)
+                        pz >>= 1;
+                }
+            }
+    printf("volume scratch copies: %u 2D planner views, %u tiny spans; no GPU claim\n", tested,
+           tiny);
+}
+
 int main(void)
 {
+    volume_mip_copies();
     literal_vectors();
     rejection_and_edges();
     rgb565_roundtrip();

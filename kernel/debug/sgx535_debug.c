@@ -10,6 +10,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
+#include "poulsback_release.h"
 #include "sgx535_debug.h"
 #define CREATE_TRACE_POINTS
 #include "sgx535_trace.h"
@@ -29,10 +30,10 @@ static DEFINE_SPINLOCK(diag_lock);
 static DEFINE_MUTEX(diag_lifecycle);
 static struct snapshot cache;
 static struct proc_dir_entry *entry;
-/* References under diag_lifecycle (psb_init holds one). */
+/* References, under diag_lifecycle. */
 static unsigned int diag_users;
-/* The module's single parameter: the SGX535_DEBUG_* categories. */
 static unsigned int debug;
+bool sgx535_metrics_active, sgx535_engine_active;
 static void emit(struct work_struct *);
 static DECLARE_WORK(emit_work, emit);
 static int debug_set(const char *value, const struct kernel_param *param)
@@ -45,13 +46,19 @@ static int debug_set(const char *value, const struct kernel_param *param)
 	if (ret)
 		return ret;
 	WRITE_ONCE(*(unsigned int *)param->arg, mask);
+	WRITE_ONCE(sgx535_metrics_active, mask & SGX535_DEBUG_METRICS);
+	WRITE_ONCE(sgx535_engine_active, mask & SGX535_DEBUG_ENGINE);
 	return 0;
 }
 static const struct kernel_param_ops debug_ops = {.set = debug_set, .get = param_get_uint};
 module_param_cb(debug, &debug_ops, &debug, 0600);
 MODULE_PARM_DESC(debug, "Debug categories, root-writable at runtime: 0x1 core (epoch and lease "
-			"records), 0x2 mmu, 0x4 irq, 0x8 submit (refused requests), 0x10 display "
-			"(vblank and flip timing), 0x20 also dmesg (rate-limited)");
+			"records), 0x2 mmu, 0x4 engine (transition records), 0x8 submit "
+			"(refused requests), 0x10 display (vblank and flip timing), 0x20 also "
+			"dmesg (rate-limited), 0x40 run metrics (debugfs poulsback/metrics; "
+			"error-site counts stay on), 0x80 spm (each partial render's region "
+			"tails in dmesg)");
+MODULE_VERSION(POULSBACK_RELEASE);
 
 bool sgx535_debug_on(u32 categories)
 {
@@ -86,7 +93,7 @@ void sgx535_diag_record(u32 kind, u64 id, u64 epoch, u64 serial, u32 state, s32 
 			queue_work(system_unbound_wq, &emit_work);
 	}
 	spin_unlock_irqrestore(&diag_lock, flags);
-	/* Trace/log delivery runs on a worker, never within caller critical locks. */
+	/* Trace and log delivery runs on a worker, never under a caller's locks. */
 }
 static void emit(struct work_struct *work)
 {
@@ -177,13 +184,11 @@ static int open_cache(struct inode *inode, struct file *file)
 	(void)inode;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if (!try_module_get(THIS_MODULE))
-		return -ENODEV;
+	/* No module pin: proc_ops has no owner, and proc_remove at exit waits for every callback in
+	 * progress, close included, and closes the files still open. */
 	ret = seq_open_private(file, &seq_ops, sizeof(struct snapshot));
-	if (ret) {
-		module_put(THIS_MODULE);
+	if (ret)
 		return ret;
-	}
 	s = file->private_data;
 	spin_lock_irqsave(&diag_lock, flags);
 	memcpy(s->private, &cache, sizeof(cache));
@@ -193,9 +198,7 @@ static int open_cache(struct inode *inode, struct file *file)
 }
 static int close_cache(struct inode *inode, struct file *file)
 {
-	int ret = seq_release_private(inode, file);
-	module_put(THIS_MODULE);
-	return ret;
+	return seq_release_private(inode, file);
 }
 static const struct proc_ops proc_ops = {.proc_open = open_cache,
 					 .proc_read = seq_read,
@@ -232,7 +235,7 @@ void sgx535_diag_stop(void)
 	spin_lock_irqsave(&diag_lock, flags);
 	cache.online = false;
 	spin_unlock_irqrestore(&diag_lock, flags);
-	/* No producer may queue work after offline transition; drain before teardown. */
+	/* No producer may queue work once offline: drain before teardown. */
 	cancel_work_sync(&emit_work);
 	if (entry) {
 		proc_remove(entry);

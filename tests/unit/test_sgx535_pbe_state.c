@@ -2,23 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "sgx535_pbe_state.h"
-#include "sgx535_pixel_event_reference.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-static int event_reference(const struct sgx535_pbe_state *p)
-{
-    uint8_t pds[128], use[16];
-    for (unsigned i = 0; i < 32; i++)
-        for (unsigned j = 0; j < 4; j++)
-            pds[i * 4u + j] = (uint8_t)(p->pixel_pds_words[i] >> (j * 8u));
-    for (unsigned i = 0; i < 4; i++)
-        for (unsigned j = 0; j < 4; j++)
-            use[i * 4u + j] = (uint8_t)(p->event_use_words[i] >> (j * 8u));
-    return p->pixel_pds_data_words == 16 && p->pixel_pds_word_count == 32 &&
-           sgx535_pixel_event_reference_check(pds, sizeof(pds), use, sizeof(use), 0, 0, 0,
-                                              0x00200000u);
-}
 int main(void)
 {
     struct sgx535_pbe_surface s = {64, 64, 256, 0, 0, 16384}, bad;
@@ -28,7 +14,6 @@ int main(void)
     assert(!sgx535_pbe_state_project(&s, &p));
     assert(p.words[0] == 0x001f8000 && p.words[1] == 0 && p.words[2] == 0 &&
            p.words[3] == 0x0003f03f && p.required_bytes == 16384);
-    assert(event_reference(&p));
     {
         static const struct {
             struct sgx535_pbe_surface surface;
@@ -39,7 +24,6 @@ int main(void)
         static const uint32_t rejected_pitch[] = {8320, 32768};
         for (i = 0; i < sizeof(literal) / sizeof(literal[0]); i++) {
             assert(!sgx535_pbe_state_project(&literal[i].surface, &p));
-            assert(event_reference(&p));
             assert(p.words[0] == literal[i].word0 && p.words[1] == 0 && p.words[2] == 0 &&
                    p.words[3] == literal[i].word3 && p.required_bytes == literal[i].extent);
             /* Layout [27:26] and pack mode [31:28] remain the selected zero
@@ -74,6 +58,25 @@ int main(void)
                 assert(!p.words[1]);
             }
     }
+    /* Each physical 3D mip span, viewed as bounded linear BGRA pixels. */
+    for (unsigned xb = 0; xb <= 7; ++xb)
+        for (unsigned yb = 0; yb <= 7; ++yb)
+            for (unsigned zb = 0; zb <= 7; ++zb) {
+                uint32_t n = 1u << (xb + yb + zb);
+                uint32_t w = n < 2048 ? n : 2048;
+                uint32_t h = n / w;
+                uint32_t stride = (4 * w + 127) & ~127u;
+                s = (struct sgx535_pbe_surface){w, h, stride, 0, 0, 4u * n};
+                assert(!sgx535_pbe_state_project(&s, &p));
+                assert(p.required_bytes == 4u * n);
+                assert((p.words[3] & 4095u) + 1 == w && (p.words[3] >> 12) + 1 == h);
+                bad = s;
+                bad.allocation_bytes--;
+                before = p;
+                assert(sgx535_pbe_state_project(&bad, &p) == -1);
+                assert(!memcmp(&before, &p, sizeof(p)));
+            }
+    puts("PASS 512 raw volume PBE spans including tiny rows; no texture fetch claim");
     s = (struct sgx535_pbe_surface){65, 31, 384, 3, 7, 32768};
     assert(!sgx535_pbe_state_project(&s, &p));
     before = p;

@@ -1,0 +1,30 @@
+Description: Upstream candidate (driver-agnostic): list a sampled-only float format in the dma-buf format query only when the screen renders or shares it.
+Forwarded: no
+--- a/src/gallium/frontends/dri/dri_helpers.c
++++ b/src/gallium/frontends/dri/dri_helpers.c
+@@ -22,6 +22,7 @@
+ 
+ #include <dlfcn.h>
+ #include "drm-uapi/drm_fourcc.h"
++#include "util/format/u_format.h"
+ #include "util/u_memory.h"
+ #include "pipe/p_screen.h"
+ #include "state_tracker/st_texture.h"
+@@ -809,6 +810,17 @@
+       if (dri2_format_table[i].dri_fourcc == __DRI_IMAGE_FOURCC_SARGB8888)
+          continue;
+ 
++      /* A float format only sampled is listed only when a dma-buf of it can
++       * be imported: a screen that shares none (poulsback) refuses the import. */
++      if (util_format_is_float(map->pipe_format) &&
++          !pscreen->is_format_supported(pscreen, map->pipe_format,
++                                        screen->target, 0, 0,
++                                        PIPE_BIND_RENDER_TARGET) &&
++          !pscreen->is_format_supported(pscreen, map->pipe_format,
++                                        screen->target, 0, 0,
++                                        PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED))
++         continue;
++
+       if (pscreen->is_format_supported(pscreen, map->pipe_format,
+                                        screen->target, 0, 0,
+                                        PIPE_BIND_RENDER_TARGET) ||

@@ -1,0 +1,62 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Linux with the Poulsback GMA500 driver
+Source: https://github.com/ishad0w/poulsback
+Comment: Built from the upstream Linux release archive with the Poulsback
+ integration patch (kernel/linux/6.1.193/gma500.patch), the Poulsback driver
+ sources, the kernel configuration and the build scripts of the same Poulsback
+ source revision.
+ .
+ The module contains the project's own MSVDX video firmware and SGX microkernel.
+ They are under the MIT licence; their sources (kernel/video/fw,
+ kernel/engine/mk) and assemblers (tools/) are part of the driver sources.
+ .
+ Written offer (GNU GPL version 2, section 3(b)): for at least three years from
+ the date this package version was published, the Poulsback project will give
+ any third party, for a charge no more than the cost of physically performing
+ source distribution, a complete machine-readable copy of the corresponding
+ source code of this package (the upstream Linux release archive, the Poulsback
+ integration patch, the Poulsback driver sources, the kernel configuration and
+ the build scripts it was built with), to be distributed under the terms of
+ sections 1 and 2 of that licence, on a medium customarily used for software
+ interchange. Write to Alex <alex@kmn.io> and name the package and its version.
+ .
+ The same source is attached to the release of this version at
+ https://github.com/ishad0w/poulsback/releases
+
+Files: *
+Copyright: 1991-2026 Linus Torvalds and many others
+           2026 ishad0w and the poulsback contributors
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/display/poulsback_hdmi.c
+Copyright: 2010 Intel Corporation
+           2026 ishad0w and the poulsback contributors
+Comment: Parts follow the upstream gma500 driver's oaktrail_hdmi.c. Its notice is
+ the X11-style MIT wording that also names the next paragraph; SPDX identifies it
+ as MIT.
+License: MIT-next-paragraph
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of this software and associated documentation files (the "Software"),
+ to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to whom the
+ Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice (including the next
+ paragraph) shall be included in all copies or substantial portions of the
+ Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.

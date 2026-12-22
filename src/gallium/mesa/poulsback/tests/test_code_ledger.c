@@ -1,0 +1,360 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+
+/* The CODE reclaim between the engines of one file (poulsback_engine.c, code_reclaim): every GL
+ * context of a screen draws through its own engine on the screen's one file, whose CODE range
+ * (six 512 KiB windows, 3 MiB) they share.
+ * - Sixteen engines, each with its utility ring (256 KiB of CODE) and the four program chunks a
+ *   heavy frame fills (132 KiB), take turns: without the reclaim the range is full before the
+ *   first engine's programs fit; with it every engine's programs are placed, from the rings and
+ *   programs of the engines between frames.
+ * - An engine whose owner holds it (a frame open) keeps its caches; its claim is the owner's.
+ * - With every other engine held, a new engine's first frame slot does not fit: its creation
+ *   fails (-ENOSPC), and nothing of it stays registered.
+ * - An engine whose frame job still runs keeps its caches (closing their BOs would wait for the
+ *   job); once the job has ended, a reclaim frees them.
+ * - A destroyed engine leaves the registry: a later reclaim does not reach it.
+ * - A utility slot's truncation witnesses are reported before a reclaim frees the ring.
+ * drmIoctl is wrapped: BO_CREATE places a CODE BO in a model of the range (4 KiB pages, aligned to
+ * its power-of-two size, as the kernel's drm_mm with the class's alignment), refuses it for room
+ * with ENOSPC, and maps every BO from one memfd; ioctl answers a sync-file's status. No DRM node or
+ * GPU.
+ *
+ * usage: poulsback-code-ledger */
+#include "poulsback_engine.c"
+#include <linux/sync_file.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <sys/mman.h>
+
+static unsigned checks;
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #x);                  \
+            exit(1);                                                                               \
+        }                                                                                          \
+        checks++;                                                                                  \
+    } while (0)
+
+/* poulsback_frame_private.h: the writer's program places and the CODE range's start */
+int poulsback_frame_programs_prepare(struct poulsback_frame_writer *,
+                                     const struct poulsback_frame_space *);
+#define CODE_START 0x40000000u
+#define RANGE_PAGES 768u /* 3 MiB of 4 KiB pages */
+#define FAKE_BOS 4096u
+static uint32_t page_owner[RANGE_PAGES]; /* the handle holding each page, 0 free */
+static struct {
+    uint32_t first, pages; /* CODE only */
+    bool code;
+} fake_bo[FAKE_BOS];
+static uint32_t next_handle = 1;
+static int job_status = 1; /* a sync-file's status: 0 running, 1 signalled */
+static uint64_t next_offset;
+static unsigned code_refused, contexts;
+
+static uint32_t code_pages_used(void)
+{
+    uint32_t n = 0;
+    for (uint32_t p = 0; p < RANGE_PAGES; p++)
+        n += page_owner[p] != 0;
+    return n;
+}
+static int code_place(uint32_t pages, uint32_t handle)
+{
+    for (uint32_t at = 0; at + pages <= RANGE_PAGES; at += pages) {
+        uint32_t p = 0;
+        while (p < pages && !page_owner[at + p])
+            p++;
+        if (p == pages) {
+            for (p = 0; p < pages; p++)
+                page_owner[at + p] = handle;
+            return (int)at;
+        }
+    }
+    return -1;
+}
+
+int __real_drmIoctl(int fd, unsigned long request, void *arg);
+int __wrap_drmIoctl(int fd, unsigned long request, void *arg);
+int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
+{
+    (void)fd;
+    if (request == DRM_IOCTL_PB_BO_CREATE) {
+        struct poulsback_bo_create *c = arg;
+        const uint64_t size = (c->size + 4095u) & ~UINT64_C(4095);
+        const uint32_t handle = next_handle;
+        CHECK(handle < FAKE_BOS && size);
+        if (c->bo_class == POULSBACK_BO_CLASS_CODE) {
+            const uint32_t pages = (uint32_t)(size / 4096u);
+            CHECK(!(pages & (pages - 1u)) && pages <= 128u); /* a power of two, one window */
+            const int at = code_place(pages, handle);
+            if (at < 0) {
+                code_refused++;
+                errno = ENOSPC;
+                return -1;
+            }
+            fake_bo[handle].first = (uint32_t)at, fake_bo[handle].pages = pages;
+            fake_bo[handle].code = true;
+            c->gpu_va = CODE_START + (uint64_t)at * 4096u;
+        } else {
+            c->gpu_va = 0x10000000u + next_offset;
+        }
+        next_handle++;
+        c->handle = handle;
+        c->size = size;
+        c->mmap_offset = next_offset;
+        next_offset += size;
+        return 0;
+    }
+    if (request == DRM_IOCTL_GEM_CLOSE) {
+        const uint32_t handle = ((struct drm_gem_close *)arg)->handle;
+        CHECK(handle && handle < next_handle);
+        if (fake_bo[handle].code)
+            for (uint32_t p = 0; p < fake_bo[handle].pages; p++) {
+                CHECK(page_owner[fake_bo[handle].first + p] == handle);
+                page_owner[fake_bo[handle].first + p] = 0;
+            }
+        fake_bo[handle].code = false;
+        return 0;
+    }
+    if (request == DRM_IOCTL_SYNCOBJ_CREATE) {
+        static uint32_t syncobjs;
+        ((struct drm_syncobj_create *)arg)->handle = ++syncobjs;
+        return 0;
+    }
+    if (request == DRM_IOCTL_SYNCOBJ_DESTROY || request == DRM_IOCTL_PB_CONTEXT_DESTROY)
+        return 0;
+    if (request == DRM_IOCTL_PB_CONTEXT_CREATE) {
+        ((struct poulsback_context_create *)arg)->handle = ++contexts;
+        return 0;
+    }
+    if (request == DRM_IOCTL_SYNCOBJ_WAIT)
+        return 0;   /* every job has signalled */
+    errno = EINVAL; /* BO_INFO: an older kernel's features */
+    return -1;
+}
+
+int __real_ioctl(int fd, unsigned long request, ...);
+int __wrap_ioctl(int fd, unsigned long request, ...);
+int __wrap_ioctl(int fd, unsigned long request, ...)
+{
+    va_list args;
+    va_start(args, request);
+    void *arg = va_arg(args, void *);
+    va_end(args);
+    if (request != SYNC_IOC_FILE_INFO)
+        return __real_ioctl(fd, request, arg);
+    struct sync_file_info *info = arg;
+    memset(info, 0, sizeof(*info));
+    info->num_fences = 1;
+    info->status = job_status;
+    return 0;
+}
+
+/* A heavy frame's programs: four of 4,096 instructions, one 32 KiB chunk each, and the 4 KiB
+ * first chunk the writer makes before them (132 KiB of CODE). Placed in a frame the engine opens
+ * and gives up, as a context's frame that ends: 0 or the placement's error. */
+#define HEAVY 4u
+static uint32_t words[2u * 4096u];
+static int heavy_frame(struct poulsback_engine *e, uint64_t id)
+{
+    struct poulsback_frame_space space = {.program_count = HEAVY};
+    for (uint32_t i = 0; i < HEAVY; i++)
+        space.program[i] = (struct poulsback_frame_gpu_program){
+            .id = id + i, .words = words, .instruction_count = 4096u};
+    engine_enter(e);
+    int ret = frame_open(e, false);
+    if (!ret)
+        ret = poulsback_frame_programs_prepare(e->writer, &space);
+    discard_owned(e);
+    poulsback_frame_abort(e->writer);
+    engine_leave(e);
+    return ret;
+}
+static bool has_ring(const struct poulsback_engine *e)
+{
+    return e->ring == RING_MADE;
+}
+static unsigned registered(void)
+{
+    unsigned n = 0;
+    pthread_mutex_lock(&registry_lock);
+    for (const struct poulsback_engine *o = registry; o; o = o->registry_next)
+        n++;
+    pthread_mutex_unlock(&registry_lock);
+    return n;
+}
+
+#define ENGINES 16u
+static void test_turns(int fd)
+{
+    struct poulsback_engine *e[ENGINES];
+    unsigned rings = 0;
+    for (unsigned i = 0; i < ENGINES; i++) {
+        CHECK(!poulsback_engine_create(fd, &e[i]));
+        poulsback_engine_utility(e[i], true); /* its first pass makes its ring */
+        poulsback_engine_utility(e[i], false);
+        rings += has_ring(e[i]);
+    }
+    CHECK(registered() == ENGINES);
+    CHECK(rings >= 10u && rings < ENGINES); /* the range is full of rings */
+    const unsigned refused_before = code_refused;
+    /* every engine's heavy frame in turn, twice: each finds room */
+    for (unsigned round = 0; round < 2; round++)
+        for (unsigned i = 0; i < ENGINES; i++) {
+            const int ret = heavy_frame(e[i], 1000u * (i + 1u) + 100u * round);
+            if (ret)
+                fprintf(stderr, "engine %u round %u: heavy frame refused (%d), %u reclaims\n", i,
+                        round, ret, code_reclaims);
+            CHECK(ret == 0);
+        }
+    CHECK(code_reclaims > 0 && code_refused > refused_before);
+    /* the engines between frames are free for a reclaim; none is left claimed */
+    for (unsigned i = 0; i < ENGINES; i++)
+        CHECK(__atomic_load_n(&e[i]->busy, __ATOMIC_RELAXED) == ENGINE_FREE);
+    for (unsigned i = 0; i < ENGINES; i++) {
+        int status;
+        CHECK(!poulsback_engine_destroy(e[i], &status) && status == 1);
+    }
+    CHECK(registered() == 0 && code_pages_used() == 0);
+}
+
+/* An engine its owner holds (a frame open) is not trimmed; with all held, creation fails. */
+#define HELD_MAX 32u /* 140 KiB each: about 21 fit */
+static void test_held(int fd)
+{
+    struct poulsback_engine *e[HELD_MAX];
+    uint32_t programs_from[HELD_MAX], programs_to[HELD_MAX]; /* each held engine's program BOs */
+    unsigned made = 0;
+    struct poulsback_frame_space space = {.program_count = HEAVY};
+    for (; made < HELD_MAX; made++) {
+        if (poulsback_engine_create(fd, &e[made]))
+            break;
+        for (uint32_t i = 0; i < HEAVY; i++)
+            space.program[i] = (struct poulsback_frame_gpu_program){
+                .id = 50000u + 10u * made + i, .words = words, .instruction_count = 4096u};
+        engine_enter(e[made]); /* held: its frame stays open */
+        programs_from[made] = next_handle;
+        const bool placed = !frame_open(e[made], false) &&
+                            !poulsback_frame_programs_prepare(e[made]->writer, &space);
+        programs_to[made] = next_handle;
+        if (!placed) {
+            made++;
+            break;
+        }
+    }
+    const unsigned held = made;
+    CHECK(held >= 2u && held < HELD_MAX);
+    for (unsigned i = 0; i + 1u < held; i++) {
+        CHECK(__atomic_load_n(&e[i]->busy, __ATOMIC_RELAXED) == ENGINE_OWNED);
+        unsigned kept = 0; /* its five program chunks, 132 KiB */
+        for (uint32_t h = programs_from[i]; h < programs_to[i]; h++)
+            kept += fake_bo[h].code ? fake_bo[h].pages : 0;
+        CHECK(kept == 33u);
+    }
+    /* fill what is left with one more engine's slot, then a new engine does not fit */
+    struct poulsback_engine *extra[64];
+    unsigned extras = 0;
+    while (extras < 64u && !poulsback_engine_create(fd, &extra[extras])) {
+        engine_enter(extra[extras]);
+        CHECK(!frame_open(extra[extras], false)); /* held too */
+        extras++;
+    }
+    CHECK(extras < 64u);
+    const unsigned before = registered();
+    struct poulsback_engine *refused = NULL;
+    CHECK(poulsback_engine_create(fd, &refused) == -ENOSPC && !refused);
+    CHECK(registered() == before);
+    for (unsigned i = 0; i < extras; i++) {
+        int status;
+        abort_owned(extra[i]);
+        engine_leave(extra[i]);
+        CHECK(!poulsback_engine_destroy(extra[i], &status) && status == 1);
+    }
+    for (unsigned i = 0; i < held; i++) {
+        int status;
+        abort_owned(e[i]);
+        engine_leave(e[i]);
+        CHECK(!poulsback_engine_destroy(e[i], &status) && status == 1);
+    }
+    CHECK(registered() == 0 && code_pages_used() == 0);
+}
+
+/* A frame job still running on an engine keeps its caches from a reclaim; once it ended they go. */
+static void test_running(int fd)
+{
+    struct poulsback_engine *a, *b;
+    CHECK(!poulsback_engine_create(fd, &a) && !poulsback_engine_create(fd, &b));
+    const uint32_t from = next_handle;
+    CHECK(!heavy_frame(a, 90000u));
+    const uint32_t to = next_handle;
+    /* A's frame was submitted: its slot's job runs */
+    int sync_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK(sync_fd >= 0);
+    CHECK(!poulsback_fence_prepare_native(&a->slots[0].completion));
+    CHECK(!poulsback_fence_bind_native(a->slots[0].completion, sync_fd));
+    a->slots[0].used = OWNER_IN_FLIGHT;
+    job_status = 0;
+    const unsigned reclaims = code_reclaims;
+    CHECK(!code_reclaim(fd, b) && code_reclaims == reclaims);
+    unsigned kept = 0;
+    for (uint32_t h = from; h < to; h++)
+        kept += fake_bo[h].code ? fake_bo[h].pages : 0;
+    CHECK(kept == 33u && a->slots[0].used == OWNER_IN_FLIGHT);
+    job_status = 1; /* the job ended */
+    CHECK(code_reclaim(fd, b) && code_reclaims == reclaims + 1u);
+    for (uint32_t h = from; h < to; h++)
+        CHECK(!fake_bo[h].code);
+    CHECK(a->slots[0].used == OWNER_IDLE && !a->slots[0].completion);
+    int status;
+    CHECK(!poulsback_engine_destroy(a, &status) && status == 1);
+    CHECK(!code_reclaim(fd, b)); /* A has left the registry */
+    CHECK(!poulsback_engine_destroy(b, &status) && status == 1);
+    CHECK(registered() == 0 && code_pages_used() == 0);
+}
+
+/* A utility frame's witnesses, whose job has ended, are read before a reclaim frees the ring. */
+static char reported[64];
+static unsigned reports;
+static void report(const char *program)
+{
+    snprintf(reported, sizeof(reported), "%s", program);
+    reports++;
+}
+static void test_witness_trim(int fd)
+{
+    struct poulsback_engine *a, *b;
+    CHECK(!poulsback_engine_create(fd, &a) && !poulsback_engine_create(fd, &b));
+    poulsback_engine_witness_report(a, report);
+    poulsback_engine_utility(a, true); /* its first pass makes its ring */
+    poulsback_engine_utility(a, false);
+    CHECK(has_ring(a));
+    struct slot *s = &a->slots[SLOTS];
+    CHECK(!poulsback_bo_create(fd, POULSBACK_BO_CLASS_GENERAL, POULSBACK_BO_NO_WAIT,
+                               POULSBACK_ENGINE_WITNESSES * 4u, PROT_READ | PROT_WRITE,
+                               &s->witness_bo, NULL));
+    snprintf(s->witness[0], sizeof(s->witness[0]), "%s", "utility-loop");
+    s->witnesses = 1;
+    ((uint32_t *)s->witness_bo.map)[0] = 25u; /* the rounds its loop ran past the cap */
+    CHECK(code_reclaim(fd, b) && !has_ring(a));
+    CHECK(reports == 1u && !strcmp(reported, "utility-loop"));
+    CHECK(!s->witnesses && !s->witness_bo.handle);
+    int status;
+    CHECK(!poulsback_engine_destroy(a, &status) && status == 1 && reports == 1u);
+    CHECK(!poulsback_engine_destroy(b, &status) && status == 1);
+    CHECK(registered() == 0 && code_pages_used() == 0);
+}
+
+int main(void)
+{
+    int fd = memfd_create("poulsback-code-ledger", MFD_CLOEXEC);
+    CHECK(fd >= 0 && !ftruncate(fd, (off_t)1 << 30));
+    test_turns(fd);
+    test_held(fd);
+    test_running(fd);
+    test_witness_trim(fd);
+    printf("poulsback-code-ledger: %u checks, %u reclaims, %u CODE refusals\n", checks,
+           code_reclaims, code_refused);
+    return 0;
+}

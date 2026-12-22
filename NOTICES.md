@@ -2,17 +2,30 @@
 
 The [root MIT licence](LICENSE) covers project-owned material unless a file or
 this notice specifies different terms. Retained upstream copyright and permission
-notices apply to their respective contributions. The root licence does not
-relicense external material or every combined binary.
+notices apply to their respective contributions. External material
+and combined binaries retain their applicable terms.
 
-Unless a file says otherwise, the project's documentation, data (JSON and JSONL),
-test shaders and build and configuration files are also MIT under the root licence.
+Unless a file says otherwise, the project's documentation, data (JSON,
+JSONL, text and binary test data), test shaders and build and configuration files are also MIT under
+the root licence.
 [LICENSE](LICENSE) is the MIT text for the SPDX identifier `MIT` in file headers.
+
+The `LICENSES/` directory contains the [project MIT licence](LICENSES/MIT.txt),
+[GPL version 2](LICENSES/GPL-2.0-only.txt), [GPL version 2 or later](LICENSES/GPL-2.0-or-later.txt),
+[GPL version 3](LICENSES/GPL-3.0-or-later.txt),
+[Apache 2.0](LICENSES/Apache-2.0.txt) and the
+[Linux syscall exception](LICENSES/Linux-syscall-note.txt). The benchmark table below
+identifies where component-specific notices accompany the sources.
 
 ## Authorship and redistribution
 
 Reuse, forks and redistribution are welcome under the applicable licences.
 Keeping notices with the work preserves credit for everyone who contributed.
+
+If you use findings from the [hardware register](docs/re/register.md) or the hardware and
+reference pages in another driver or project, please name Poulsback as their source. This
+is a request, not a licence condition: facts about the hardware are free to use, and the
+licences cover only the code and text that express them.
 
 Poulsback's project copyright notice names `ishad0w and the poulsback contributors`.
 [AUTHORS](AUTHORS.md) records project credit; individual files and retained upstream
@@ -47,58 +60,143 @@ For missing credit or suspected notice removal, contact Alex at
 | Material | Licence and attribution |
 | --- | --- |
 | Project-authored source marked `MIT` | Root MIT licence and the file's copyright notice. |
-| GPL-marked engine, GEM and VM kernel files, listed below | `GPL-2.0-only`; preserve each file's project notices. These are parts of the current product module. |
+| Kernel implementation and fixture files listed below | The files declare `GPL-2.0-only`. Retain each file’s copyright and licence notices. |
 | External Linux/KMS and Mesa sources | Their own per-file licences and notices. |
+| [Debian's kernel configuration](kernel/linux/6.1.193/config/debian-6.1.0-54-686-pae.config) and the [resolved configuration](kernel/linux/6.1.193/config/i686-pae.config) derived from it | Debian's `linux` 6.1.190-1 686-pae configuration, unchanged; GPL-2.0, the terms of the `debian/` files of Debian's `linux` source package. |
+| [kernel.org release key](kernel/linux/6.1.193/kernel.org-release.asc) | The public OpenPGP key that checks the Linux archive; kernel.org's, not under the project licence. |
 | [`src/xorg/poulsback_display.c`](src/xorg/poulsback_display.c) | MIT; parts follow xf86-video-modesetting's `drmmode_display.c`, whose Red Hat and NVIDIA copyright and permission notice the file keeps. |
+| [`kernel/display/poulsback_hdmi.c`](kernel/display/poulsback_hdmi.c) | MIT; parts follow Linux gma500's `oaktrail_hdmi.c`, whose Intel copyright and permission notice the file keeps. |
+| [`src/va/codec_vc1.c`](src/va/codec_vc1.c), [`src/va/codec_h264.c`](src/va/codec_h264.c), [`src/va/codec_mpeg4.c`](src/va/codec_mpeg4.c), [`src/va/codec_mpeg2.c`](src/va/codec_mpeg2.c) | MIT; the register packing and command order, and in `codec_vc1.c` the intensity-compensation state, follow AOSP `psb_video`'s decoders of the same codecs (`src/mrst/psb_*.c`), whose Intel and Imagination Technologies copyright and permission notice the files keep. |
+| [`src/video/msvdx_cmd.c`](src/video/msvdx_cmd.c) | MIT; the DMA profile table follows AOSP `psb_video`'s `src/psb_cmdbuf.c`, whose Intel and Imagination Technologies copyright and permission notice the file keeps. |
 
-These thirteen project files are `GPL-2.0-only`; every other project-authored C
-source, header and `.inc` file under `kernel/` is MIT:
+The following files declare `GPL-2.0-only`, the licence of the Linux kernel the kernel
+sources are built into (patches excepted, which the next paragraph and the patch table cover);
+the two test files are CPU fixtures of those sources. The declarations identify the licence for each
+file, and
+`tools/check-project.py` keeps this list equal to them.
 
+- `kernel/cpu/poulsback_cpu_power_control.c`
+- `kernel/cpu/poulsback_cpu_power_control.h`
+- `kernel/debug/poulsback_metrics.c`
+- `kernel/debug/poulsback_metrics.h`
+- `kernel/debug/poulsback_transition.h`
 - `kernel/engine/poulsback_context.c`
 - `kernel/engine/poulsback_engine.c`
 - `kernel/engine/poulsback_engine.h`
 - `kernel/engine/poulsback_file.c`
 - `kernel/engine/poulsback_file.h`
 - `kernel/engine/poulsback_job.h`
+- `kernel/engine/poulsback_mk.c`
+- `kernel/engine/poulsback_mk.h`
+- `kernel/engine/poulsback_mk_layout.h`
+- `kernel/engine/poulsback_mk_ring.h`
 - `kernel/engine/poulsback_scene.c`
 - `kernel/engine/poulsback_scene.h`
+- `kernel/engine/poulsback_sgx_regs.h`
 - `kernel/engine/poulsback_submit.c`
 - `kernel/gem/poulsback_bo.c`
 - `kernel/gem/poulsback_bo.h`
+- `kernel/memory/poulsback_colour.c`
+- `kernel/memory/poulsback_colour.h`
 - `kernel/memory/poulsback_vm.c`
 - `kernel/memory/poulsback_vm.h`
+- `kernel/memory/poulsback_wcpool.c`
+- `kernel/memory/poulsback_wcpool.h`
+- `kernel/video/poulsback_msvdx_fw.c`
+- `kernel/video/poulsback_msvdx_hw.c`
+- `kernel/video/poulsback_msvdx_hw.h`
+- `kernel/video/poulsback_msvdx_hw_io.h`
+- `kernel/video/poulsback_msvdx_regs.h`
+- `kernel/video/poulsback_video.c`
+- `kernel/video/poulsback_video.h`
+- `tests/kernel/test_poulsback_colour.c`
+- `tests/kernel/test_poulsback_wcpool.c`
 
-The [Linux integration patch](kernel/integration/linux.patch) and combined
-kernel modules retain the applicable GPL conditions. Separable MIT files keep
-their grants. `MODULE_LICENSE("GPL")` is kernel metadata, not a source licence.
-The [GPLv2 text](LICENSES/GPL-2.0-only.txt) and
+The [Linux integration patch](kernel/linux/6.1.193/gma500.patch) and combined
+kernel modules retain the applicable GPL conditions. The gma500 files it changes keep their
+own notices: most are `GPL-2.0-only`, while `power.c`, `power.h`, `opregion.c`,
+`opregion.h`, `intel_gmbus.c` and `psb_intel_sdvo.c` carry MIT-style permission
+notices (Intel's, and also Dave Airlie's for `intel_gmbus.c` and `psb_intel_sdvo.c`), which their
+patched versions retain. Separable MIT files keep their grants. `MODULE_LICENSE("GPL")` is kernel
+metadata, not a source licence. The [GPLv2 text](LICENSES/GPL-2.0-only.txt) and
 [Linux syscall exception](LICENSES/Linux-syscall-note.txt) are included.
 
-The raster and video static libraries are MIT only. An executable's conditions
-depend on the objects actually linked into it; distributed archives also retain
+The raster and video sources under `src/` are MIT, and so are the userspace static
+libraries built from them. The `src/` files the kernel module also compiles
+(`project_sources` in [build-kernel.py](tools/build-kernel.py)) keep their MIT grant
+inside the GPL module. An executable's conditions depend on the objects actually
+linked into it; distributed archives also retain
 their members' licences and notices, and external dependency notices still apply.
 
 ## UAPI licences
 
-The [BO](include/uapi/poulsback/poulsback_bo_uapi.h) and
-[exec](include/uapi/poulsback/poulsback_exec_uapi.h) UAPI headers are project-owned
-and licensed under `MIT OR GPL-2.0-only`; recipients may choose either licence.
+The [BO](include/uapi/poulsback/poulsback_bo_uapi.h),
+[exec](include/uapi/poulsback/poulsback_exec_uapi.h) and
+[video](include/uapi/poulsback/poulsback_video_uapi.h) UAPI headers are project-owned
+and licensed under `MIT OR GPL-2.0-only`. Recipients may choose either licence.
 External included headers and kernel implementations retain their own terms.
+These UAPI declarations use the licence choice above. A syscall exception applies
+where the file’s own declaration specifies it.
 
 ## Project compiler and raster code
 
-[Fragment PDS](src/compiler/pds_fragment.c),
-[pixel-event construction](src/raster/sgx535_pixel_event.c), its
+[Pixel-event construction](src/raster/sgx535_pixel_event.c), its
 [packet](src/raster/sgx535_task_packet.c) and
 [PBE surface](src/raster/sgx535_pbe_state.c) consumers and their project fixtures
-use the project MIT grant. This covers these implementations; vendor binaries,
-extracted program images and external source files retain their own terms.
+use the project MIT grant. This covers these implementations; third-party binaries
+and external source files retain their own terms.
 
-## Mesa patches and generated sources
+## Third-party patches
 
-The [constant-array budget patch](src/gallium/mesa/patches/nir-const-array-budget.patch)
-is a project-authored MIT contribution to Mesa's MIT-licensed NIR pass.
-The original Valve copyright and permission notice are preserved.
+The patches in `src/gallium/mesa/patches/` and `packaging/patches/` are changes to
+third-party projects. Each patch is distributed under its upstream project's
+licence, with that project's copyright notices unchanged; the project's MIT grant
+does not apply to them. The patched programs are built from the upstream release archives, and their
+package copyright files (`packaging/files/copyright-*`) keep the upstream notices.
+
+| Patch | Upstream and licence |
+| --- | --- |
+| `src/gallium/mesa/patches/` | Changes to the [Mesa](https://www.mesa3d.org/) source, applied in the order of its `series` file: `poulsback-driver.patch` registers the `poulsback` Gallium driver in the build and loader; the libglvnd vendor patches adapt the EGL, GLX, GBM and DRI frontend code; the patches marked `Forwarded: no` are driver-agnostic Mesa fixes; `backbuffer-size-limit.patch`, `dril-accum-configs.patch` and `wayland-window-mark.patch` change the frontends for this driver. MIT, with each patched file's own Mesa licence and notice. The built libraries also contain Mesa files under SGI-B-2.0, BSD-3-Clause, BSD-2-Clause and X11-style (HPND, ICU) terms; [`packaging/files/copyright-poulsback`](packaging/files/copyright-poulsback) keeps their notices. The one file the patches add, `src/mesa/glapi/glvnd_patch.h`, is marked `MIT`. |
+| `packaging/patches/mpv/` | Changes to [mpv](https://github.com/mpv-player/mpv): GPL-2.0-or-later, as the `poulsback-mpv` package declares. |
+| `packaging/patches/xfwm4/` | Changes to [xfwm4](https://gitlab.xfce.org/xfce/xfwm4): GPL-2.0-or-later, as the `poulsback-xfwm4` package declares. |
+| `packaging/patches/labwc/` | Change to [labwc](https://github.com/labwc/labwc): GPL-2.0-only, as the `poulsback-labwc` package declares. |
+
+The `poulsback-mpv`, `poulsback-xfwm4` and `poulsback-labwc` binaries carry a written offer (GNU GPL
+version 2, section 3(b)) in their copyright file (`packaging/files/copyright-*`, installed as
+`/usr/share/licenses/poulsback-<application>/copyright` outside Debian): for at least three years
+from the date a package version was published, its complete corresponding source (the upstream
+release archive, these patches, and the build scripts and configuration) for no more than the cost of
+physical distribution, on request to Alex <alex@kmn.io>.
+
+The kernel image and headers packages carry the same kind of written offer in their copyright file
+([`packaging/files/copyright-kernel`](packaging/files/copyright-kernel), installed as
+`/usr/share/licenses/<package>/copyright` outside Debian): for at least three years from the date a
+package version was published, any third party gets, for no more than the cost of physically
+performing source distribution, a complete machine-readable copy of its corresponding source (the
+upstream Linux release archive, the Poulsback integration patch and driver sources, the kernel
+configuration and the build scripts), on request to Alex <alex@kmn.io> naming the package and its
+version.
+
+The GPL version 2 text is included as [GPL-2.0-only](LICENSES/GPL-2.0-only.txt) and
+[GPL-2.0-or-later](LICENSES/GPL-2.0-or-later.txt).
+
+## XLibre packages
+
+`packaging/` builds the XLibre X server and its libinput input driver from unpatched upstream
+release archives, which [the release lock](packaging/release.lock.json) pins by hash. The binary
+packages ship for Debian, Void and Alpine; Gentoo uses the upstream overlay. The sources are not in
+this tree.
+
+| Packages | Upstream and licence |
+| --- | --- |
+| `xserver-xlibre-core` (Debian), `xserver-xlibre-dev` (Debian 13), `xlibre-xserver` (Void, Alpine) | [XLibre X server 25.2.3](https://github.com/X11Libre/xserver), by the X.Org and XLibre authors. Several MIT/X11 style licences. |
+| `xserver-xlibre-input-libinput` (Debian), `xlibre-xf86-input-libinput` (Void, Alpine) | [xf86-input-libinput 25.0.1](https://github.com/X11Libre/xf86-input-libinput) of the XLibre project. MIT/X11 style licence. |
+
+Each package's copyright file is
+[`packaging/files/copyright-xlibre`](packaging/files/copyright-xlibre) followed by the complete
+upstream `COPYING` text.
+
+## Generated sources
 
 Captured Xorg/Mesa shader sources and copied fragments retain their upstream
 terms and producer notices. A capture tool's licence does not relicense its
@@ -114,12 +212,12 @@ licence. Third-party benchmark sources retain their original terms.
 
 | Sources | Origin and licence |
 | --- | --- |
-| `benchmark/OpenGL/glmark2/` | [glmark2 2023.01](https://github.com/glmark2/glmark2/tree/2023.01), by Ben Smith, Alexandros Frantzis, Jesse Barker and contributors. GPL-3.0-or-later for the main program; helpers retain their own notices. See its `COPYING` and per-file headers. |
+| `benchmark/OpenGL/glmark2/` | [glmark2 2023.01](https://github.com/glmark2/glmark2/tree/2023.01), by Ben Smith, Alexandros Frantzis, Jesse Barker and contributors. GPL-3.0-or-later for the main program; helpers retain their own notices. See its `COPYING`, `COPYING.SGI` (the "ideas" scene) and per-file headers. The `bunny` model is from the [Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/) (Stanford Computer Graphics Laboratory), whose terms allow free redistribution but no commercial use without permission. |
 | `benchmark/3D/geometry/`, `benchmark/OpenGL/mesa/`, `benchmark/OpenGL/common/` | Selected [Mesa demos 9.0.0](https://archive.mesa3d.org/demos/) sources and helpers, including Brian Paul's contributions. Original per-file notices apply; GLAD and Khronos headers retain their included terms. |
 | `benchmark/OpenGL/common/glad/`, `benchmark/OpenGL/glmark2/src/glad/` | Generated GLAD loaders and Khronos helper headers. The upstream licence references are retained in each directory's `LICENSE`; [Apache 2.0](benchmark/OpenGL/LICENSES/Apache-2.0.txt) supplies the full text for the Apache-marked EGL platform header and Khronos specification material. |
 | `benchmark/3D/gears/` | Unchanged `glxgears.c` and `glxheads.c` from Mesa demos 8.5.0, with their original copyright and permission notices. |
 | `benchmark/3D/poulscube/` | Project-authored under the root MIT licence. Its brackets, wordmark and cube colours are the project's own logo geometry (`assets/logo`). |
-| `benchmark/3D/metrics/` | Metrics sources and patch from [poulsback-utils](https://github.com/ishad0w/poulsback-utils). MIT; its original licence is retained as `COPYING`. `glxgears.c` is `src/xdemos/glxgears.c` from [Mesa demos 9.0.0](https://archive.mesa3d.org/demos/), with Brian Paul's original copyright and permission notice. The patch applies to it only for the separately named `glxgears-metrics`. |
+| `benchmark/3D/metrics/` | Metrics sources from [poulsback-utils](https://github.com/ishad0w/poulsback-utils). MIT; its original licence is retained as `COPYING`. `glxgears.c` is `src/xdemos/glxgears.c` from [Mesa demos 9.0.0](https://archive.mesa3d.org/demos/), with Brian Paul's original copyright and permission notice. It is modified to call the metrics hooks in `metrics_adapter.h` (application-timed swaps, timed stop and exit status); the program is the separately named `glxgears-metrics`. |
 | `benchmark/2D/rendercheck/` | [rendercheck 1.6](https://gitlab.freedesktop.org/xorg/test/rendercheck), combining MIT and GPL-2.0-or-later contributions. Original attribution is in `COPYING`; `COPYING.GPL-2` supplies the GPLv2 text. |
 | `benchmark/2D/x11perf/` | [x11perf 1.7.0](https://gitlab.freedesktop.org/xorg/test/x11perf). Original X11-style copyright and permission notices are in `COPYING` and the source files. |
 
@@ -143,26 +241,49 @@ remain separate system packages. Driver binaries and firmware are not included.
 Standalone bundles include the applicable section of this notice, the benchmark
 sources and their original notices, and a copy of the root MIT text.
 
+## Documentation site
+
+The site build downloads these and serves copies with the pages. The repository contains only their
+licence texts, in [`assets/licences/`](assets/licences/), which the site serves under `licences/`:
+
+| Material | Licence |
+| --- | --- |
+| [Inter](https://github.com/rsms/inter) | SIL Open Font License 1.1 |
+| [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) | SIL Open Font License 1.1 |
+| [Material for MkDocs](https://github.com/squidfunk/mkdocs-material), the theme with its scripts and styles | MIT; includes Lunr, clipboard.js, escape-html and material-design-color (MIT), RxJS (Apache 2.0) and focus-visible (W3C Software and Document License) |
+| Icons of the theme | Material Design Icons (Apache 2.0), Octicons (MIT), Font Awesome Free (CC BY 4.0) |
+| [Mermaid](https://github.com/mermaid-js/mermaid) | MIT; its bundle includes D3 (ISC, BSD-3-Clause), Cytoscape.js, KaTeX, Lodash and others (MIT), Chevrotain (Apache 2.0) and DOMPurify (Apache 2.0 or MPL 2.0) |
+
 ## Research acknowledgements
 
-Thanks to [Gaba](https://github.com/gabrieelgama) for the tips and
-encouragement, and for his work on [SGX535-reMESA](https://github.com/gabrieelgama/SGX535-reMESA).
+Thanks to Gama for the tips and encouragement, and for his work on
+[reMESA](https://github.com/reMESA-devgroup/reMESA).
 
-## Reference and Live releases
+## Vendor material
 
-Firmware, extracted programs and vendor binaries retain their original terms;
-research storage and a verified hash do not establish redistribution permission.
-The [reference and Live packages](docs/re/evidence.md#available-packages) are
-separate distributions, not MIT-licensed parts of this source tree.
+This source tree and the Poulsback packages contain no vendor firmware, vendor
+binaries, programs extracted from them, or BIOS and ROM payloads, and the driver
+loads none. Closed material used for comparison stays outside the tree and the
+packages; the tree carries project-authored explanations, the identities (names,
+versions, sizes and some hashes) of the artifacts they describe, and short register,
+command, message and PDS program words observed on our devices, each piece under a hundred
+bytes, some of them expected values in unit tests. The main vendor drivers and other
+vendor material studied, Intel's EMGD releases among them, are listed with their licence and use in
+[EMGD versions and their use](docs/re/sources.md#emgd-versions-and-their-use) and
+[other vendor material](docs/re/sources.md#other-vendor-material). During development,
+Intel's MSVDX firmware was analysed statically and ran under Poulsback on the project's
+machines for comparison, through a developer option that has since been removed
+([vendor MSVDX firmware](docs/re/sources.md#vendor-msvdx-firmware)).
+Live OS images are separate works. They contain distribution packages, including
+non-free firmware, and may contain other third-party programs and data under their
+own terms; each image carries a `SOURCES.txt` with its contents, licences and source offer.
 
-Selected PSB userspace/firmware notices allow binary redistribution only under
-their stated conditions, including unmodified binaries and Intel hardware.
-EMGD/Windows agreements distinguish conditional OEM/IHV/ISV rights from
-end-user rights; a public research subset is not automatically covered.
-Standalone extracted SGX programs and selected BIOS payloads have no established
-separate redistribution grant in the reviewed records. Live OS packages also
-need their applicable notices and corresponding-source obligations satisfied.
-Complete package-by-package clearance remains open.
+Video formats such as H.264, MPEG-4 Part 2, VC-1 and MPEG-2 may be covered by
+patents in some countries. The licences of this project grant no rights under
+patents of third parties.
+
+Third-party trademarks are acknowledged in
+[the trademark policy](TRADEMARK.md#third-party-trademarks).
 
 Ordinary CPU builds need no vendor binary. See the
 [Linux licensing rules](https://www.kernel.org/doc/html/latest/process/license-rules.html)

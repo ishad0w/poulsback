@@ -5,10 +5,9 @@
 #define SGX535_SECONDARY_UPLOAD_INTERNAL_H
 #include "sgx535_vertex_dma.h"
 
-/* Ordinary PSB SECONDARY, not the separate twelve-DWORD Boxee program.
- * Addresses and the empty DM1 USE entry remain zero relocation fields. */
+/* Ordinary PSB SECONDARY, not a separate twelve-DWORD vendor program. Addresses and the empty DM1
+ * USE entry remain zero relocation fields. The upload follows the program at this offset. */
 #define SGX535_ORDINARY_SECONDARY_CAPACITY 96u
-#define SGX535_ORDINARY_SECONDARY_UPLOAD_BYTES (128u * 4u)
 
 struct sgx535_ordinary_secondary_dms {
     uint32_t sa_budget_words, temp_bytes, instances, pixels, word;
@@ -20,7 +19,8 @@ static inline int sgx535_ordinary_secondary_dms(uint32_t primary, uint32_t tempo
 {
     struct sgx535_ordinary_secondary_dms p;
     uint32_t rounded_primary, bound;
-    if (!out || primary > 128u || !temporary || temporary > 128u || secondary > 128u)
+    if (!out || primary > 127u || !temporary || temporary > 96u /* SGX535_PIXEL_PDS_MAX_TEMPS */ ||
+        secondary > 128u) /* PIXELSIZE 6:0 */
         return 0;
     rounded_primary = (primary + 3u) & ~3u;
     p.sa_budget_words = ((0x4dfu - ((secondary + 31u) & ~31u)) & 0xffffffa0u) / 3u;
@@ -55,7 +55,7 @@ static inline void sgx535_ordinary_secondary_put(uint8_t *p, uint32_t v)
 
 static inline int sgx535_ordinary_secondary_plan(uint32_t words, struct sgx535_vertex_dma_plan *dma)
 {
-    /* Reserved-only SA0 needs a separate memory/state producer. */
+    /* A reserved SA0 alone has no upload. */
     return words >= 2u && words <= 128u &&
            sgx535_vertex_dma_build(words, dma) == SGX535_VERTEX_DMA_OK;
 }

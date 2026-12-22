@@ -9,19 +9,6 @@
 #define MASK_ISPB UINT32_C(0x000000f0)
 #define MASK_SET (UINT32_C(1) << 25)
 
-bool sgx535_scissor_rect(int32_t x, int32_t y, int32_t width, int32_t height,
-                         uint32_t target_height, bool bottom_up, struct sgx535_rect *rect)
-{
-    if (!rect || width < 0 || height < 0 || target_height > 4096u)
-        return false;
-    rect->x0 = x, rect->x1 = x + width;
-    if (bottom_up)
-        rect->y0 = y, rect->y1 = y + height;
-    else
-        rect->y0 = (int32_t)target_height - y - height, rect->y1 = (int32_t)target_height - y;
-    return true;
-}
-
 static bool empty(const struct sgx535_rect *r)
 {
     return r->x0 >= r->x1 || r->y0 >= r->y1;
@@ -41,14 +28,9 @@ int sgx535_draw_mask_objects(const struct sgx535_rect *from, const struct sgx535
         return -1;
     from = from ? from : &whole;
     if (!to) {
-        /* the whole target again: one set */
-        if (from == &whole)
-            return 0;
         object(&out[n++], &whole, true);
         return n;
     }
-    if (from->x0 == to->x0 && from->y0 == to->y0 && from->x1 == to->x1 && from->y1 == to->y1)
-        return 0;
     if (!empty(from))
         object(&out[n++], from, false);
     if (!empty(to))

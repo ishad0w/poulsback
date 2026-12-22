@@ -1,0 +1,21 @@
+# cube-base-level: A POT cube map read through GL_TEXTURE_BASE_LEVEL 1 / MAX_LEVEL 2 (view
+# first_level 1) is refused in every format: 17 as "a texture's image or words", the rest under
+# the sRGB-DXT, RGBA32F and NPOT-cube rows; all 44 F3-cube base-level cases fail, while 2D base-
+# level reads of POT formats pass.
+case F3-cube/cube/a8_unorm/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/b4g4r4a4_unorm/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/b5g5r5a1_unorm/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/b5g5r5x1_unorm/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/b5g6r5_unorm/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/b8g8r8a8_srgb/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/b8g8r8a8_unorm/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/b8g8r8x8_srgb/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/b8g8r8x8_unorm/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/dxt1_rgb/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/dxt1_rgba/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/dxt3_rgba/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/dxt5_rgba/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/i8_unorm/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/l8_unorm/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/l8a8_unorm/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2
+case F3-cube/cube/r16g16b16a16_float/size=64,levels=chain,min=LML,mag=L,wrap=REPEAT,base-level=1,max-level=2

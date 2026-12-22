@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+# The Poulsback driver refused system sleep and sent its reason on the card
+# (docs/using/limits.md): log it and let the desktop say why.
+ACTION=="change", SUBSYSTEM=="drm", ENV{POULSBACK_SLEEP}=="?*", RUN+="/usr/libexec/poulsback/notice sleep $env{POULSBACK_SLEEP}"

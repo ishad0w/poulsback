@@ -1,0 +1,5 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+
+/* The `file` host suite's stand-in for <linux/list.h>. */
+#include "../file_kernel_mocks.h"

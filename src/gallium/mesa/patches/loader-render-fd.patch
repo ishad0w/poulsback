@@ -1,0 +1,19 @@
+Description: Upstream candidate (driver-agnostic): keep the render fd as the display fd until another device is chosen, as before 26.3, so a failed render-node open means no offloading.
+Forwarded: no
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -663,6 +663,14 @@
+    drmDevicePtr render_dev, preferred_dev;
+    bool debug = debug_get_bool_option("DRI_PRIME_DEBUG", false);
+ 
++   /* Poulsback: until a different device is chosen, the display GPU is the render
++    * GPU. Every early return below (no device info, a render node this process may
++    * not open although the X server handed it a working fd) then means "no
++    * offloading", as before 26.3, not "a display GPU at fd -1", which sends GLX
++    * and EGL down the PRIME linear-buffer path on a single-GPU system. */
++   if (original_fd)
++      *original_fd = *fd_render_gpu;
++
+    if (drmGetDevice2(*fd_render_gpu, 0, &render_dev) != 0)
+       return false;
+    if (drmGetDevice2(*fd_render_gpu, 0, &preferred_dev) != 0) {

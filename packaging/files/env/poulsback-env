@@ -1,0 +1,175 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+# poulsback-env: the environment variables Poulsback sets for every session
+# (docs/using/environment.md). One resolver for every init system and session type:
+# the systemd user environment generator, /etc/profile.d, Xsession.d and xinitrc.d
+# all call `poulsback-env export` or `poulsback-env environment`.
+#
+#   /usr/share/poulsback/env/NAME.env       a set, KEY=VALUE lines (the package's)
+#   /usr/share/poulsback/env/default/NAME   present: the set is on by default
+#   /etc/poulsback/env.d/NAME -> /dev/null  the administrator turned it off
+#   /etc/poulsback/env.d/NAME.env           the administrator's own set: on, and
+#                                           replaces the package's set of that name
+#   ~/.config/poulsback/env.d/              the same for one user, over the above
+# Packages never write /etc/poulsback; `enable` and `disable` do, as root, and with
+# --user in the user's own directory. A variable the session already has is never replaced.
+set -u
+share=/usr/share/poulsback/env
+etc=/etc/poulsback/env.d
+user=
+test -n "${HOME:-}" && user=${XDG_CONFIG_HOME:-$HOME/.config}/poulsback/env.d
+
+usage() {
+    echo "usage: poulsback-env list | enable [--user] NAME | disable [--user] NAME | export | environment" >&2
+    exit 2
+}
+
+valid_name() {
+    case "$1" in
+        "" | *[!a-z0-9-]*) return 1 ;;
+    esac
+}
+
+# The names of every known set, one per line.
+names() {
+    for f in "$share"/*.env "$etc"/*.env "$etc"/* ${user:+"$user"/*}; do
+        test -e "$f" || test -L "$f" || continue
+        n=${f##*/}
+        n=${n%.env}
+        valid_name "$n" && echo "$n"
+    done | sort -u
+}
+
+masked() { test -L "$1/$2" && test "$(readlink "$1/$2")" = /dev/null; }
+
+# state NAME: prints "on|off SOURCE" and returns 0 when on.
+state() {
+    if test -n "$user" && masked "$user" "$1"; then
+        echo "off $user/$1 (disabled for this user)"
+        return 1
+    elif test -n "$user" && test -f "$user/$1.env"; then
+        echo "on $user/$1.env (this user)"
+    elif masked "$etc" "$1"; then
+        echo "off $etc/$1 (disabled)"
+        return 1
+    elif test -f "$etc/$1.env"; then
+        echo "on $etc/$1.env"
+    elif test -e "$share/default/$1" && test -f "$share/$1.env"; then
+        echo "on $share/$1.env (default)"
+    elif test -f "$share/$1.env"; then
+        echo "off $share/$1.env (not enabled)"
+        return 1
+    else
+        echo "off (unknown)"
+        return 1
+    fi
+}
+
+source_of() {
+    if test -n "$user" && test -f "$user/$1.env"; then
+        echo "$user/$1.env"
+    elif test -f "$etc/$1.env"; then
+        echo "$etc/$1.env"
+    else
+        echo "$share/$1.env"
+    fi
+}
+
+# The KEY=VALUE lines of every set that is on, the first set (by name) winning a key,
+# and none the session already has. Comments, blank lines and anything else are skipped.
+pairs() {
+    seen=" "
+    for n in $(names); do
+        state "$n" > /dev/null || continue
+        while IFS= read -r line || test -n "$line"; do
+            case "$line" in
+                "#"* | "") continue ;;
+            esac
+            key=${line%%=*}
+            test "$key" != "$line" || continue
+            case "$key" in
+                "" | [0-9]* | *[!A-Za-z0-9_]*) continue ;;
+            esac
+            case "$seen" in
+                *" $key "*) continue ;;
+            esac
+            seen="$seen$key "
+            eval "test -n \"\${$key+set}\"" && continue
+            printf '%s\n' "$line"
+        done < "$(source_of "$n")"
+    done
+}
+
+need_root() {
+    test "$(id -u)" = 0 || {
+        echo "poulsback-env: $1 needs root" >&2
+        exit 1
+    }
+}
+
+# enable|disable [--user] NAME: the directory they write and its owner check.
+scope() {
+    if test "${1:-}" = --user; then
+        test -n "$user" || {
+            echo "poulsback-env: --user needs HOME" >&2
+            exit 1
+        }
+        dir=$user
+        name=${2:-}
+    else
+        dir=$etc
+        name=${1:-}
+        need_root "$verb"
+    fi
+    valid_name "$name" || usage
+}
+
+verb=${1:-}
+case "$verb" in
+    list)
+        for n in $(names); do
+            printf '%-20s %s\n' "$n" "$(state "$n")"
+        done
+        ;;
+    enable)
+        shift
+        scope "$@"
+        test -f "$share/$name.env" || test -f "$etc/$name.env" || test -f "$dir/$name.env" || {
+            echo "poulsback-env: no set named $name" >&2
+            exit 1
+        }
+        masked "$dir" "$name" && rm -f "$dir/$name"
+        if ! state "$name" > /dev/null; then
+            mkdir -p "$dir"
+            ln -s "$(source_of "$name")" "$dir/$name.env"
+        fi
+        state "$name" || :
+        ;;
+    disable)
+        shift
+        scope "$@"
+        # Undo an `enable` link; a set of one's own stays, masked.
+        if test -L "$dir/$name.env" && test "$(readlink "$dir/$name.env")" != /dev/null; then
+            rm -f "$dir/$name.env"
+        fi
+        if state "$name" > /dev/null; then
+            mkdir -p "$dir"
+            ln -sfn /dev/null "$dir/$name"
+        fi
+        state "$name" || :
+        ;;
+    export)
+        # For a POSIX shell: eval "$(poulsback-env export)".
+        pairs | while IFS= read -r line; do
+            value=${line#*=}
+            printf "export %s='%s'\n" "${line%%=*}" "$(printf '%s' "$value" | sed "s/'/'\\\\''/g")"
+        done
+        ;;
+    environment)
+        # KEY=VALUE lines, for systemd's environment generators.
+        pairs
+        ;;
+    *) usage ;;
+esac

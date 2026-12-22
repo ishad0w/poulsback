@@ -1,0 +1,107 @@
+From: Alex <alex@kmn.io>
+Subject: vo_gpu: single-pass defaults below GLSL 1.30
+Forwarded: no
+
+Since mpv 0.37 the vo_gpu defaults are lanczos/hermite scalers, linear-light
+and correct downscaling, sigmoid upscaling and dither-depth=auto. Each of these
+makes check_dumb_mode() return false, so every frame renders in two
+full-screen passes (conversion into an FBO, then the FBO to the screen with
+dither). On desktop OpenGL 2.x and OpenGL ES 2.0 (GLSL below 1.30) those
+scalers are then dropped again for the old GLSL ("Disabling scaler #0
+lanczos"), so the second pass buys little and costs whole frames on weak GPUs:
+the PowerVR SGX535 of Intel GMA 500/600 plays 1080p30 at 5-7 fps where mpv
+0.35 (bilinear, no dither, one pass in dumb mode) dropped no frames.
+
+Below GLSL 1.30, while the user keeps the built-in values of --scale,
+--dscale, --cscale, --correct-downscaling, --linear-downscaling,
+--linear-upscaling, --sigmoid-upscaling and --dither-depth, use dumb mode with
+dithering off: the defaults of mpv 0.36 and earlier. Any other value of those
+options, --gpu-dumb-mode=no, or a feature that needs FBOs (interpolation,
+deband, unsharp, blend-subtitles, user shaders) keeps the full pipeline. A
+profile that sets any of them is the user's choice and is followed as
+before: --profile=fast still reaches dumb mode through the existing
+auto-detection. Dumb mode samples all four scalers bilinearly and drops
+deband, linear-light, sigmoid and correct downscaling, and dithering is off,
+so these defaults cost the same as --profile=fast. One info line names the
+reduced defaults. GLSL 1.30 and later (desktop GL 3+, GLES 3+) are unchanged.
+
+Applies to mpv 0.40.0 through 0.42.0.
+
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -8233,6 +8233,13 @@
+     useful for debugging. The default of ``auto`` will enable it automatically
+     if nothing uses features which require FBOs.
+ 
++    Below GLSL 1.30 (desktop OpenGL 2.x, OpenGL ES 2.0), ``auto`` also enables
++    it, and disables dithering, while ``--scale``, ``--dscale``, ``--cscale``,
++    ``--correct-downscaling``, ``--linear-downscaling``,
++    ``--linear-upscaling``, ``--sigmoid-upscaling`` and ``--dither-depth``
++    keep their default values. Setting any of them to another value, or
++    ``--gpu-dumb-mode=no``, keeps the full pipeline.
++
+     This option might be silently removed in the future.
+ 
+ ``--gpu-shader-cache``
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -3972,9 +3972,32 @@
+     return success;
+ }
+ 
++// Below GLSL 1.30 (desktop GL 2.x, GLES 2.0) every extra full-screen pass costs
++// whole frames on weak GPUs. While the scaling, linear-light and dither options
++// keep their built-in defaults, use the defaults of mpv 0.36 and earlier there
++// (bilinear, no linear-light or sigmoid scaling, no dither): one pass in dumb mode.
++static bool legacy_gl_defaults(struct gl_video *p)
++{
++    const struct gl_video_opts *o = &p->opts, *d = &gl_video_opts_def;
++    if (p->ra->glsl_version >= 130 || o->dumb_mode != 0)
++        return false;
++    if (o->correct_downscaling != d->correct_downscaling ||
++        o->linear_downscaling != d->linear_downscaling ||
++        o->linear_upscaling != d->linear_upscaling ||
++        o->sigmoid_upscaling != d->sigmoid_upscaling ||
++        o->dither_depth != d->dither_depth)
++        return false;
++    for (int i = 0; i < SCALER_COUNT; i++) {
++        if (i != SCALER_TSCALE &&
++            o->scaler[i].kernel.function != d->scaler[i].kernel.function)
++            return false;
++    }
++    return true;
++}
++
+ // Return whether dumb-mode can be used without disabling any features.
+ // Essentially, vo_gpu with --profile=fast will return true.
+-static bool check_dumb_mode(struct gl_video *p)
++static bool check_dumb_mode(struct gl_video *p, bool legacy)
+ {
+     struct gl_video_opts *o = &p->opts;
+     if (p->use_integer_conversion)
+@@ -3983,6 +4006,9 @@
+         return true;
+     if (o->dumb_mode < 0) // disabled by user
+         return false;
++    if (legacy)
++        return !(o->interpolation || o->blend_subs || o->deband ||
++                 o->unsharp || (o->user_shaders && o->user_shaders[0]));
+ 
+     // otherwise, use auto-detection
+     if (o->correct_downscaling || o->linear_downscaling ||
+@@ -4083,7 +4109,14 @@
+     }
+ 
+     p->forced_dumb_mode = p->opts.dumb_mode > 0 || !have_fbo || !have_texrg;
+-    bool voluntarily_dumb = check_dumb_mode(p);
++    bool legacy = legacy_gl_defaults(p);
++    bool voluntarily_dumb = check_dumb_mode(p, legacy);
++    if (voluntarily_dumb && legacy) {
++        MP_INFO(p, "GLSL < 1.30: single-pass defaults (bilinear scale, dscale, "
++                   "cscale; no linear-light, sigmoid or dither); set any of them, "
++                   "a --profile or --gpu-dumb-mode=no to override.\n");
++        p->opts.dither_depth = -1;
++    }
+     if (p->forced_dumb_mode || voluntarily_dumb) {
+         if (voluntarily_dumb) {
+             MP_VERBOSE(p, "No advanced processing required. Enabling dumb mode.\n");

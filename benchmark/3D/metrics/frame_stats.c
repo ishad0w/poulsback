@@ -6,14 +6,16 @@
 #include <string.h>
 #include <time.h>
 
-double frame_clock(void) {
+double frame_clock(void)
+{
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC, &t))
         return -1.0;
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-int frame_init(struct frame_stats *s, double now) {
+int frame_init(struct frame_stats *s, double now)
+{
     memset(s, 0, sizeof(*s));
     if (!isfinite(now) || now < 0)
         return -1;
@@ -24,12 +26,14 @@ int frame_init(struct frame_stats *s, double now) {
     return 0;
 }
 
-void frame_destroy(struct frame_stats *s) {
+void frame_destroy(struct frame_stats *s)
+{
     free(s->events);
     memset(s, 0, sizeof(*s));
 }
 
-int frame_add(struct frame_stats *s, double now) {
+int frame_add(struct frame_stats *s, double now)
+{
     size_t i;
     if (!s->events || !isfinite(now) || now <= s->previous)
         return -1;
@@ -48,12 +52,14 @@ int frame_add(struct frame_stats *s, double now) {
     return 0;
 }
 
-static int compare_double(const void *a, const void *b) {
+static int compare_double(const void *a, const void *b)
+{
     double x = *(const double *)a, y = *(const double *)b;
     return (x > y) - (x < y);
 }
 
-int frame_read(const struct frame_stats *s, double now, double window, struct frame_report *r) {
+int frame_read(const struct frame_stats *s, double now, double window, struct frame_report *r)
+{
     size_t i, n = 0;
     double sum = 0, *values;
     memset(r, 0, sizeof(*r));

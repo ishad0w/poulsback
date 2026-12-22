@@ -1,0 +1,14 @@
+poulsback-driver.patch
+glvnd-vendor-layout.patch
+gpu-only-vendor.patch
+glvnd-entrypoint-patching.patch
+wayland-window-mark.patch
+dril-accum-configs.patch
+copytex-validation.patch
+loader-render-fd.patch
+dma-buf-float-formats.patch
+vbo-vertex-alignment.patch
+fbo-force-alpha.patch
+arb-instruction-limit.patch
+s3tc-srgb-fallback.patch
+backbuffer-size-limit.patch

@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+# poulsback-exclusive hides Mesa's EGL vendor only while the Poulsback driver runs. A display
+# device without it (a recovery kernel, module_blacklist=poulsback) links the diverted Mesa
+# vendor back for this boot; the driver's bind takes it away again.
+ACTION=="add", SUBSYSTEM=="pci", ATTR{class}=="0x03*", DRIVER!="poulsback", RUN+="/bin/ln -sfn /usr/share/glvnd/egl_vendor.d/50_mesa.json.poulsback-exclusive /run/poulsback-egl-mesa.json"
+ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="poulsback", RUN+="/bin/rm -f /run/poulsback-egl-mesa.json"

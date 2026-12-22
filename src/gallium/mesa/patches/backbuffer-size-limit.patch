@@ -1,0 +1,17 @@
+Description: Let a window's back buffer past DRI image creation's max_texture_2d_size check; the driver's resource creation bounds it (a window over 2048 draws through a stage).
+Forwarded: not-needed
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -864,8 +864,10 @@
+    if (!pscreen->resource_create_with_modifiers && count > 0)
+       return NULL;
+ 
+-   if (width > pscreen->caps.max_texture_2d_size ||
+-       height > pscreen->caps.max_texture_2d_size)
++   /* poulsback: a window's back buffer may pass the texture limit; the driver's resource creation
++    * bounds it (a wide window draws through a stage, docs/internals/mesa/frames.md) */
++   if ((width > pscreen->caps.max_texture_2d_size ||
++        height > pscreen->caps.max_texture_2d_size) && !(use & __DRI_IMAGE_USE_BACKBUFFER))
+       return NULL;
+ 
+    if (pscreen->is_format_supported(pscreen, map->pipe_format, screen->target,

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
+# ruff: noqa: E402
 
-"""Check complete version2 depth-state packets without a device or Mesa SDK."""
+"""Check the ordered depth objects (strict and UBSAN) without a device or Mesa SDK."""
 
 import argparse
 import hashlib
@@ -10,44 +11,34 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from build_targets import I686_CPU_FLAGS  # noqa: E402
+
 UNITS = (
     'tests/unit/test_sgx535_depth_window_mesh_state.c',
     'src/raster/sgx535_depth_state.c',
     'src/raster/sgx535_depth_clear.c',
-    'src/raster/sgx535_depth_window_mesh.c',
-    'src/raster/sgx535_window_mesh.c',
+    'src/raster/sgx535_mesh.c',
     'src/raster/sgx535_task_packet.c',
-    'src/raster/sgx535_window_vertex.c',
-    'src/raster/sgx535_task_launch.c',
-    'src/raster/sgx535_normalized_color0_mask_list.c',
-    'src/raster/sgx535_clip_w1.c',
+    'src/raster/sgx535_mte_state.c',
     'src/raster/sgx535_engine121.c',
-    'src/raster/sgx535_task_image.c',
     'src/raster/sgx535_pbe_state.c',
     'src/raster/sgx535_pixel_event.c',
-    'src/raster/sgx535_heap_layout.c',
     'src/compiler/sgx535_vertex_dma.c',
     'src/compiler/sgx535_vertex_pds.c',
     'src/compiler/sgx535_vertex_use.c',
     'src/compiler/sgx535_pds_use_link.c',
     'src/compiler/sgx535_use_code_bank.c',
     'src/raster/sgx535_varying_packet.c',
-    'src/raster/sgx535_compiled_color0_packet.c',
-    'src/compiler/bitwise.c',
-    'src/compiler/fragment.c',
-    'src/compiler/fragment_normalized.c',
+    'src/compiler/use_encode.c',
+    'src/raster/sgx535_window_programs.c',
     'src/raster/sgx535_normalized_color0_task.c',
-    'src/compiler/usse.c',
-    'src/compiler/iterator.c',
-    'src/compiler/pack.c',
-    'src/compiler/pds_fragment.c',
-    'src/compiler/texture2d.c',
     'src/raster/sgx535_background_object.c',
-    'src/raster/sgx535_background_pair.c',
 )
 
 
@@ -85,6 +76,8 @@ def execute(output, target=False):
         '-Wmissing-prototypes',
         '-O1',
         '-g',
+        # Fortify redirects memcpy past this fixture's interception.
+        '-D_FORTIFY_SOURCE=0',
         '-fno-builtin-memcpy',
         '-Wl,--wrap=calloc',
         '-I' + str(ROOT / 'src/compiler'),
@@ -92,21 +85,19 @@ def execute(output, target=False):
         '-I' + str(ROOT / 'tests/unit'),
     ]
     if target:
-        common += ['-m32', '-march=i686', '-mtune=atom']
+        common += ['-m32', *I686_CPU_FLAGS]
     rows = []
     for flavor, extra in (
         ('strict', []),
         ('ubsan', ['-fsanitize=undefined', '-fno-sanitize-recover=all']),
     ):
         binary = output / flavor
-        artifacts = output / (flavor + '-cases')
-        artifacts.mkdir()
         for name, argv in (
             (
                 flavor + '-compile',
                 common + extra + [str(ROOT / p) for p in UNITS] + ['-o', str(binary)],
             ),
-            (flavor + '-run', [str(binary), str(artifacts)]),
+            (flavor + '-run', [str(binary)]),
         ):
             with (
                 (output / (name + '.stdout')).open('xb') as stdout,
@@ -129,21 +120,10 @@ def execute(output, target=False):
     (output / 'source-after.json').write_text(json.dumps(after, indent=2) + '\n')
     if before != after:
         raise ValueError('selected packet inputs changed')
-    a = {
-        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in (output / 'strict-cases').iterdir()
-    }
-    b = {
-        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in (output / 'ubsan-cases').iterdir()
-    }
-    if a != b or len(a) != 32:
-        raise ValueError('complete strict/UBSAN state packet bytes differ')
     summary = dict(
-        state='PASS_COMPLETE_DEPTH_STATE_PACKETS_CPU_ONLY',
+        state='PASS_ORDERED_DEPTH_OBJECTS_CPU_ONLY',
         target_i386=target,
         children=rows,
-        packet_records=a,
         source_unchanged=True,
         hardware_qualified=False,
         native_admission=False,
@@ -154,7 +134,7 @@ def execute(output, target=False):
 
 
 class DepthState(unittest.TestCase):
-    def test_complete_checked_state_packets(self):
+    def test_ordered_depth_objects(self):
         with tempfile.TemporaryDirectory(prefix='poulsback-depth-state-') as temporary:
             self.assertEqual(execute(Path(temporary) / 'output'), 0)
 

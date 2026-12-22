@@ -2,11 +2,10 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""Check the public contract and documentation without touching hardware."""
+"""Check the documentation, device pages and public text without touching hardware."""
 
 import argparse
 from fnmatch import fnmatchcase
-import hashlib
 from html.parser import HTMLParser
 import importlib.util
 import json
@@ -21,67 +20,6 @@ from urllib.parse import unquote, urlsplit
 def require(condition, message):
     if not condition:
         raise ValueError(message)
-
-
-def parse(raw):
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            require(key not in result, 'duplicate JSON key')
-            result[key] = value
-        return result
-
-    def constant(value):
-        raise ValueError('nonfinite JSON number')
-
-    value = json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
-    json.dumps(value, allow_nan=False)
-    return value
-
-
-def fields(value, expected, label):
-    require(type(value) is dict and set(value) == set(expected), label + ' fields')
-
-
-def fingerprint(value):
-    raw = json.dumps(
-        value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False
-    ).encode()
-    return hashlib.sha256(raw).hexdigest()
-
-
-BACKENDS = {'SOURCE', 'CPU_VM', 'HARDWARE', 'FEASIBILITY'}
-
-
-def plain_line(value, label):
-    require(
-        type(value) is str
-        and value.strip()
-        and all(unicodedata.category(c) not in ('Cc', 'Cf', 'Zl', 'Zp') for c in value)
-        and not any(c in value for c in '<>`'),
-        label + ' must be plain single-line text',
-    )
-
-
-def identifiers(values, label):
-    require(
-        type(values) is list
-        and all(type(x) is str and re.fullmatch(r'[a-z0-9]+(?:[.-][a-z0-9]+)*', x) for x in values)
-        and len(values) == len(set(values)),
-        label + ' IDs',
-    )
-
-
-def graph(nodes, label):
-    identifiers([n['id'] for n in nodes], label)
-    for node in nodes:
-        identifiers(node['prerequisites'], label + ' prerequisites')
-    edges = {n['id']: set(n['prerequisites']) for n in nodes}
-    require(all(e <= edges.keys() for e in edges.values()), label + ' unknown prerequisite')
-    while edges:
-        ready = {key for key, deps in edges.items() if not deps}
-        require(ready, label + ' dependency cycle')
-        edges = {key: deps - ready for key, deps in edges.items() if key not in ready}
 
 
 def ordinary(root, relative):
@@ -108,7 +46,10 @@ def scan_text(relative, text):
         'credential token in ' + relative,
     )
     require(
-        not re.search(r'(?im)^\s*(?:password|passwd|secret|token)\s*[:=]\s*["\']?[^\s"\']+', text),
+        # A GitHub Actions expression (${{ github.token }}) names a credential, not its value.
+        not re.search(
+            r'(?im)^\s*(?:password|passwd|secret|token)\s*[:=]\s*["\']?(?!\$\{\{)[^\s"\']+', text
+        ),
         'literal credential assignment in ' + relative,
     )
 
@@ -202,6 +143,59 @@ def markdown_links(root, relative, text):
             )
 
 
+DEVICE_INDEX = 'docs/devices/index.md'
+DEVICE_METRICS = 'docs/development/device-metrics.md'
+DEVICE_TEMPLATE = 'docs/development/adding-a-device.md'
+DEVICE_SECTIONS = (
+    'Identity',
+    'Observed variants',
+    'Boot and setup',
+    'Support status',
+    'Display',
+    'Graphics',
+    'Video',
+    'Sleep and power',
+    'Quirks',
+    'Verification',
+)
+DEVICE_IDENTITY_FIELDS = (
+    'Vendor',
+    'Model',
+    'Also sold as',
+    'Platform',
+    'CPU',
+    'GPU PCI ID',
+    'Subsystem ID',
+    'Memory',
+    'Panel and outputs',
+    'Storage',
+    'Radios and peripherals',
+    'Firmware',
+)
+DEVICE_MEASUREMENT_COLUMNS = (
+    'Metric ID',
+    'Variant',
+    'Value',
+    'Unit',
+    'OS / stack',
+    'Conditions',
+    'Version / Commit',
+    'Notes',
+)
+DEVICE_MEASUREMENT_SECTIONS = {
+    'Display': ('display.',),
+    'Graphics': ('gfx.',),
+    'Video': ('video.',),
+    'Sleep and power': ('sleep.', 'power.'),
+}
+DEVICE_SLUG_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
+DEVICE_VALUE_RE = re.compile(r'^(?:—|\d+(?:\.\d+)?)$')
+DEVICE_COND_TOKEN_RE = re.compile(r'^([a-z0-9-]+)=([A-Za-z0-9._+/-]+)$')
+DEVICE_VERSION_RE = re.compile(r'^(?:—|(?:v)?\d+\.\d+\.\d+(?:[.+~-][0-9A-Za-z]+)*)$')
+DEVICE_HW_CLAIM_RE = re.compile(r'\bHW-[A-Z0-9]+-[A-Z0-9]+\b')
+TABLE_SEP_RE = re.compile(r'^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$')
+
+
 def documentation_routes(root):
     """Require readable routes to guides and a map entry for each docs owner."""
     root = root.resolve()
@@ -229,8 +223,13 @@ def documentation_routes(root):
         not required - visited,
         'documents unreachable from README: ' + ', '.join(sorted(required - visited)),
     )
-    missing = guides - links('MAP.md')
+    device_pages = {p for p in guides if p.startswith('docs/devices/') and p != DEVICE_INDEX}
+    missing = (guides - device_pages) - links('MAP.md')
     require(not missing, 'documents missing from MAP: ' + ', '.join(sorted(missing)))
+
+
+# The one symlink a project may hold: the root CLAUDE.md, pointing at AGENTS.md.
+AGENT_ALIAS = Path('CLAUDE.md')
 
 
 def project_files(root):
@@ -277,6 +276,8 @@ def project_files(root):
             relative = path.relative_to(root)
             if omitted(relative):
                 continue
+            if relative == AGENT_ALIAS and path.is_symlink() and os.readlink(path) == 'AGENTS.md':
+                continue  # Claude Code's name for the agent guide; AGENTS.md is scanned itself
             require(not path.is_symlink(), 'symlinked project content')
             if path.is_file():
                 selected.append((path, relative.as_posix()))
@@ -286,7 +287,7 @@ def project_files(root):
 def tool_documentation(root):
     """Every maintained tool, including imported helpers, needs a reader route."""
     root = root.resolve()
-    guide = 'docs/tools.md'
+    guide = 'docs/development/tools.md'
     text = ordinary(root, guide).read_text(encoding='utf-8')
     markdown_links(root, guide, text)
     linked = set()
@@ -297,338 +298,16 @@ def tool_documentation(root):
         linked.add(destination.resolve().relative_to(root).as_posix())
     tools = {p.relative_to(root).as_posix() for p in (root / 'tools').rglob('*.py')}
     missing = tools - linked
-    require(not missing, 'tools missing from docs/tools.md: ' + ', '.join(sorted(missing)))
-
-
-def contract_sha(catalog):
-    """Identity of this catalog, not a hard-coded approval or run result."""
-    return fingerprint(catalog)
-
-
-def criteria_reference(value, expected_id=None):
-    plain_line(value, 'criteria reference')
-    require(type(value) is str and value.count('#') == 1, 'criteria reference')
-    path, anchor = value.split('#')
-    require(path.endswith('.md') and anchor, 'criteria Markdown anchor')
     require(
-        '\\' not in path
-        and ':' not in path
-        and PurePosixPath(path).parts
-        and not Path(path).is_absolute()
-        and '..' not in PurePosixPath(path).parts
-        and PurePosixPath(path).as_posix() == path,
-        'criteria path',
+        not missing,
+        'tools missing from docs/development/tools.md: ' + ', '.join(sorted(missing)),
     )
-    require(not urlsplit(value).scheme, 'local criteria reference')
-    if expected_id is not None:
-        require(anchor == expected_id, 'criteria anchor must match its stable ID')
-
-
-def project_path(value, label):
-    require(
-        type(value) is str
-        and value
-        and '\\' not in value
-        and not Path(value).is_absolute()
-        and '..' not in PurePosixPath(value).parts
-        and PurePosixPath(value).as_posix() == value,
-        label,
-    )
-    plain_line(value, label)
-
-
-def validate_catalog_layout(catalog):
-    fields(
-        catalog,
-        (
-            'schema',
-            'coverage_policy',
-            'required_for_release',
-            'domains',
-            'integration_milestones',
-            'retired',
-        ),
-        'catalog',
-    )
-    require(catalog['schema'] == 'poulsback-dod-catalog-v4', 'catalog schema')
-    policy = catalog['coverage_policy']
-    fields(
-        policy,
-        (
-            'optional_domains',
-            'assessment_domains',
-            'criteria_ref',
-            'm1_domains',
-            'after_m1_domains',
-            'exclusions_ref',
-        ),
-        'coverage policy',
-    )
-    criteria_reference(policy['criteria_ref'], 'acceptance-rules')
-    project_path(policy['exclusions_ref'], 'exclusions reference')
-    require(type(catalog['domains']) is list and catalog['domains'], 'domains')
-    require(type(catalog['integration_milestones']) is list, 'integration milestones')
-    counts = dict(domains=0, requirements=0, mandatory_requirements=0, case_families=0)
-    all_requirements, all_cases = [], []
-
-    def suite(node):
-        require(
-            type(node['required_backend']) is str
-            and node['required_backend'] in BACKENDS | {'MIXED'},
-            'required backend',
-        )
-        criteria_reference(node['criteria_ref'], node['id'])
-        require(type(node['cases']) is list and node['cases'], 'nonempty case families')
-        backends = set()
-        for case in node['cases']:
-            fields(
-                case,
-                (
-                    'id',
-                    'required_backend',
-                    'parameters',
-                    'artifacts',
-                    'runner_suite',
-                    'criteria_ref',
-                    'case_list',
-                ),
-                'case',
-            )
-            identifiers([case['id']], 'case')
-            require(case['id'].startswith(node['id'].split('.')[0] + '.'), 'case namespace')
-            require(
-                type(case['required_backend']) is str and case['required_backend'] in BACKENDS,
-                'case backend',
-            )
-            backends.add(case['required_backend'])
-            require(type(case['parameters']) is dict and case['parameters'], 'case parameters')
-            parameter_json = json.dumps(case['parameters'], allow_nan=False)
-            require(
-                'coverage_policy.evidence_dispositions' not in parameter_json,
-                'removed evidence disposition policy: use coverage_policy.criteria_ref',
-            )
-            artifacts = case['artifacts']
-            require(
-                type(artifacts) is list
-                and artifacts
-                and all(
-                    type(x) is str
-                    and x
-                    and '\\' not in x
-                    and PurePosixPath(x).parts
-                    and not PurePosixPath(x).is_absolute()
-                    and '..' not in PurePosixPath(x).parts
-                    and PurePosixPath(x).as_posix() == x
-                    for x in artifacts
-                )
-                and len(artifacts) == len(set(artifacts)),
-                'artifact paths',
-            )
-            for artifact in artifacts:
-                plain_line(artifact, 'artifact path')
-            criteria_reference(case['criteria_ref'], case['id'])
-            if case['case_list'] is not None:
-                project_path(case['case_list'], 'case list')
-                require(
-                    case['case_list'] == 'spec/cases/' + case['id'] + '.json',
-                    'case list path must be spec/cases/<case ID>.json',
-                )
-            runner = case['runner_suite']
-            if runner is not None:
-                # The entrypoint may still be planned: tools/coverage-report.py
-                # counts only runners that exist, so a plan is never a result.
-                fields(
-                    runner, ('entrypoint', 'arguments', 'backend', 'repository', 'builder'), 'runner'
-                )
-                require(runner['backend'] == case['required_backend'], 'runner scope mismatch')
-                project_path(runner['entrypoint'], 'runner entrypoint')
-                require(runner['repository'] in ('driver', 'workspace'), 'runner repository')
-                plain_line(runner['builder'], 'runner builder')
-                require(
-                    type(runner['arguments']) is list
-                    and all(type(x) is str and '\0' not in x for x in runner['arguments']),
-                    'runner arguments',
-                )
-            all_cases.append(case['id'])
-        require(
-            (node['required_backend'] == 'MIXED' and len(backends) > 1)
-            or backends == {node['required_backend']},
-            'aggregate backend scope',
-        )
-
-    for domain in catalog['domains']:
-        fields(
-            domain,
-            ('id', 'prerequisites', 'required_milestones', 'requirements', 'criteria_ref'),
-            'domain',
-        )
-        identifiers([domain['id']], 'domain')
-        identifiers(domain['prerequisites'], 'domain prerequisites')
-        identifiers(domain['required_milestones'], 'domain milestone dependencies')
-        criteria_reference(domain['criteria_ref'], domain['id'])
-        require(type(domain['requirements']) is list and domain['requirements'], 'requirements')
-        counts['domains'] += 1
-        for requirement in domain['requirements']:
-            fields(
-                requirement,
-                ('id', 'mandatory', 'required_backend', 'cases', 'criteria_ref'),
-                'requirement',
-            )
-            identifiers([requirement['id']], 'requirement')
-            require(requirement['id'].startswith(domain['id'] + '.'), 'requirement namespace')
-            require(type(requirement['mandatory']) is bool, 'mandatory must be boolean')
-            suite(requirement)
-            all_requirements.append(requirement['id'])
-            counts['requirements'] += 1
-            counts['mandatory_requirements'] += int(requirement['mandatory'])
-            counts['case_families'] += len(requirement['cases'])
-    identifiers(all_requirements, 'requirement')
-    for milestone in catalog['integration_milestones']:
-        fields(
-            milestone,
-            ('id', 'prerequisites', 'required_backend', 'closes_domains', 'cases', 'criteria_ref'),
-            'milestone',
-        )
-        identifiers([milestone['id']], 'milestone')
-        require(milestone['id'].startswith('integration.'), 'milestone namespace')
-        require(milestone['closes_domains'] is False, 'milestone cannot close a domain')
-        identifiers(milestone['prerequisites'], 'milestone prerequisites')
-        suite(milestone)
-    identifiers(all_cases, 'all case')
-    case_nodes = [c for d in catalog['domains'] for r in d['requirements'] for c in r['cases']]
-    case_nodes += [c for m in catalog['integration_milestones'] for c in m['cases']]
-    graph(
-        [
-            {
-                'id': c['id'],
-                'prerequisites': [v for k, v in c['parameters'].items() if k.endswith('_case')],
-            }
-            for c in case_nodes
-        ],
-        'shared case parameters',
-    )
-    graph(catalog['domains'], 'domain')
-    graph(catalog['integration_milestones'], 'milestone')
-    domains = {d['id'] for d in catalog['domains']}
-    milestones = {m['id'] for m in catalog['integration_milestones']}
-    require(
-        all(set(d['required_milestones']) <= milestones for d in catalog['domains']),
-        'unknown domain milestone',
-    )
-    for key in ('optional_domains', 'assessment_domains'):
-        identifiers(policy[key], key)
-        require(set(policy[key]) <= domains, 'unknown ' + key)
-    require(
-        not set(policy['optional_domains']) & set(policy['assessment_domains']),
-        'optional assessment conflict',
-    )
-    identifiers(catalog['required_for_release'], 'release')
-    require(
-        set(catalog['required_for_release']) == domains - set(policy['optional_domains']),
-        'release domain coverage',
-    )
-    # Retired IDs stay listed with their reason; check-project refuses deletions.
-    require(type(catalog['retired']) is list, 'retired list')
-    live = (
-        domains
-        | milestones
-        | {r['id'] for d in catalog['domains'] for r in d['requirements']}
-        | set(all_cases)
-    )
-    for entry in catalog['retired']:
-        fields(entry, ('id', 'kind', 'parent', 'reason', 'replaced_by'), 'retired entry')
-        identifiers([entry['id']], 'retired')
-        require(entry['id'] not in live, 'retired ID is live: ' + entry['id'])
-        require(entry['kind'] in ('requirement', 'milestone', 'case'), 'retired kind')
-        plain_line(entry['reason'], 'retired reason')
-        identifiers(entry['replaced_by'], 'retired replacement')
-        require(set(entry['replaced_by']) <= live, 'retired replacement must be live')
-    identifiers([e['id'] for e in catalog['retired']], 'retired')
-    for key in ('m1_domains', 'after_m1_domains'):
-        identifiers(policy[key], key)
-    require(
-        not set(policy['m1_domains']) & set(policy['after_m1_domains'])
-        and set(policy['m1_domains']) | set(policy['after_m1_domains']) == domains,
-        'every domain is in M1 or after it, not both',
-    )
-    return counts
-
-
-def validate_catalog(catalog):
-    return validate_catalog_layout(catalog)
-
-
-def validate_preserved_ids(catalog, baseline):
-    """Protect existing acceptance identities while allowing new requirements."""
-    requirements = {r['id']: r for d in catalog['domains'] for r in d['requirements']}
-    milestones = {m['id']: m for m in catalog['integration_milestones']}
-    retired = {e['id']: e['kind'] for e in catalog['retired']}
-    for kind, current in (('requirements', requirements), ('milestones', milestones)):
-        for ident, original in baseline[kind].items():
-            if ident not in current:
-                require(retired.get(ident) == kind[:-1], 'lost acceptance ID: ' + ident)
-                require(
-                    all(retired.get(c) == 'case' for c in original['cases']),
-                    'lost case of a retired node: ' + ident,
-                )
-                continue
-            node = current[ident]
-            require(
-                node['required_backend'] == original['required_backend'],
-                'changed required scope: ' + ident,
-            )
-            if 'mandatory' in original:
-                require(
-                    node['mandatory'] == original['mandatory'],
-                    'changed mandatory criterion: ' + ident,
-                )
-            cases = {c['id']: c['required_backend'] for c in node['cases']}
-            require(
-                all(
-                    cases.get(c) == scope or c not in cases and retired.get(c) == 'case'
-                    for c, scope in original['cases'].items()
-                ),
-                'lost or reparented case/scope: ' + ident,
-            )
-
-
-def validate_acceptance_documents(root, catalog):
-    """Check cross-references and review bindings; never evaluate a hardware result."""
-    nodes = [r for d in catalog['domains'] for r in d['requirements']]
-    nodes += catalog['integration_milestones']
-    references = [catalog['coverage_policy']['criteria_ref']]
-    references += [d['criteria_ref'] for d in catalog['domains']]
-    references += [n['criteria_ref'] for n in nodes]
-    references += [c['criteria_ref'] for n in nodes for c in n['cases']]
-    for ref in references:
-        markdown_links(root, 'acceptance-reference.md', '[criteria](' + ref + ')')
-    text = markdown_prose(ordinary(root, 'docs/checklist.md').read_text())
-    rows = re.findall(r'^- \[([ xX])\] `([a-z0-9.-]+)`[^\n]*(?:\n(?:  [^\n]*|\n))*', text, re.M)
-    expected = {n['id']: n for n in nodes}
-    identifiers([i for _, i in rows], 'checklist requirement')
-    require({i for _, i in rows} == set(expected), 'lost or unknown checklist requirement')
-    # A checked box is an authored, reviewed assertion. Requiring a scoped
-    # basis prevents an unbound mark; this checker cannot authenticate GPU work.
-    for mark, ident in rows:
-        if mark.lower() != 'x':
-            continue
-        block = re.search(
-            r'^- \[[xX]\] `' + re.escape(ident) + r'`[^\n]*\n((?:  [^\n]*\n|\n)*)',
-            text + '\n',
-            re.M,
-        )
-        basis = re.search(r'Basis \(([^)]+)\): (\[[^\]]+\]\([^)]+\))', block[1] if block else '')
-        require(basis is not None, 'checked requirement needs reviewed basis: ' + ident)
-        scopes = {x.strip() for x in basis[1].split(',')}
-        require(
-            scopes == {c['required_backend'] for c in expected[ident]['cases']},
-            'checked requirement scope mismatch: ' + ident,
-        )
-        markdown_links(root, 'docs/checklist.md', basis[2])
 
 
 # QC-stale: names a comment or document gives that nothing in the tree defines.
-OWN_NAME = re.compile(r'\b(?:DRM_IOCTL_POULSBACK|DRM_POULSBACK|POULSBACK|SGX535|poulsback|sgx535)_\w*')
+OWN_NAME = re.compile(
+    r'\b(?:DRM_IOCTL_POULSBACK|DRM_POULSBACK|POULSBACK|SGX535|poulsback|sgx535)_\w*'
+)
 COMMENT_CALL = re.compile(r'\b([a-z][a-z0-9]*_[a-z0-9_]+)\(')
 CODE_PATH = re.compile(
     r'`((?:kernel|tools|tests|include|spec|support|docs|src/(?:compiler|raster|gallium|video|xorg))'
@@ -646,7 +325,10 @@ def quality_module(root):
 
 
 def stale_names(root):
-    """Hits {path:name or path:path: (1, detail)} of QC-stale (docs/tests.md#quality-gates)."""
+    """Hits {path:name or path:path: (1, detail)} of QC-stale.
+
+    See docs/development/tests.md#quality-gates.
+    """
     known, texts = set(), []
     for path, relative in project_files(root):
         if relative.startswith('benchmark/'):
@@ -691,6 +373,357 @@ def stale_names(root):
     return hits
 
 
+def _strip_cell(value):
+    text = value.strip()
+    if len(text) >= 2 and text.startswith('`') and text.endswith('`'):
+        text = text[1:-1].strip()
+    if len(text) >= 4 and text.startswith('**') and text.endswith('**'):
+        text = text[2:-2].strip()
+    return text
+
+
+def _table_cells(line):
+    stripped = line.strip()
+    if stripped.startswith('|'):
+        stripped = stripped[1:]
+    if stripped.endswith('|') and not stripped.endswith(r'\|'):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in re.split(r'(?<!\\)\|', stripped)]
+
+
+def _markdown_tables(text):
+    """Extract GitHub-flavored Markdown tables from prose (outside fences/comments)."""
+    lines = markdown_prose(text).splitlines()
+    tables, index = [], 0
+    while index + 1 < len(lines):
+        if '|' in lines[index] and TABLE_SEP_RE.match(lines[index + 1]):
+            headers = _table_cells(lines[index])
+            rows = []
+            index += 2
+            while index < len(lines) and '|' in lines[index] and lines[index].strip():
+                rows.append(_table_cells(lines[index]))
+                index += 1
+            tables.append((headers, rows))
+            continue
+        index += 1
+    return tables
+
+
+def _split_h2_sections(text):
+    """Split Markdown prose into (heading, body) pairs for all level-2 headings."""
+    sections, current, body = [], None, []
+    for line in markdown_prose(text).splitlines():
+        match = re.match(r'^##\s+(.+?)\s*#*\s*$', line)
+        if match:
+            if current is not None:
+                sections.append((current, '\n'.join(body)))
+            current, body = match.group(1), []
+        elif current is not None:
+            body.append(line)
+    if current is not None:
+        sections.append((current, '\n'.join(body)))
+    return sections
+
+
+def _device_metrics(root):
+    text = ordinary(root, 'docs/development/device-metrics.md').read_text(encoding='utf-8')
+    metrics = {}
+    for headers, rows in _markdown_tables(text):
+        if headers[:4] != ['Metric ID', 'Section', 'Unit', 'Status']:
+            continue
+        for row in rows:
+            require(len(row) >= 4, 'short row in docs/development/device-metrics.md')
+            metric_id = _strip_cell(row[0])
+            section = row[1].strip()
+            unit = _strip_cell(row[2])
+            status = _strip_cell(row[3])
+            require(metric_id and metric_id not in metrics, 'duplicate metric ID: ' + metric_id)
+            require(
+                section in DEVICE_MEASUREMENT_SECTIONS,
+                'unknown metric section in docs/development/device-metrics.md: ' + section,
+            )
+            require(
+                metric_id.startswith(DEVICE_MEASUREMENT_SECTIONS[section]),
+                f'metric ID prefix mismatch for {metric_id} in section {section}',
+            )
+            require(bool(unit), 'empty unit for metric ID: ' + metric_id)
+            require(
+                status in {'active', 'deprecated'},
+                f'invalid status for metric {metric_id}: {status}',
+            )
+            metrics[metric_id] = dict(section=section, unit=unit, status=status)
+    require(bool(metrics), 'no metrics defined in docs/development/device-metrics.md')
+    return metrics
+
+
+def _mkdocs_device_nav(root):
+    """Extract all devices/*.md paths under nav -> Devices in mkdocs.yml without PyYAML."""
+    lines = ordinary(root, 'mkdocs.yml').read_text(encoding='utf-8').splitlines()
+    in_nav, devices_indent, pages = False, None, []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        indent = len(raw) - len(raw.lstrip(' '))
+        if not in_nav:
+            if indent == 0 and stripped == 'nav:':
+                in_nav = True
+            continue
+        if indent == 0:
+            break
+        if devices_indent is None:
+            if re.match(r'^-\s+Devices:\s*$', stripped):
+                devices_indent = indent
+            continue
+        if indent <= devices_indent:
+            break
+        match = re.search(r':\s*["\']?(devices/[^\s#"\']+\.md)["\']?(?:\s+#.*)?\s*$', stripped)
+        if match:
+            pages.append('docs/' + match.group(1))
+    require(devices_indent is not None, 'mkdocs.yml nav is missing the Devices section')
+    return pages
+
+
+def _validate_conditions(raw, label):
+    if raw == 'baseline':
+        return 'baseline'
+    parts = [part.strip() for part in raw.split(',')]
+    keys = []
+    for part in parts:
+        match = DEVICE_COND_TOKEN_RE.fullmatch(part)
+        require(match is not None, f'invalid condition token in {label}: {raw}')
+        keys.append(match.group(1))
+    require(
+        len(keys) == len(set(keys)) and keys == sorted(keys),
+        f'conditions must use unique sorted key=value pairs in {label}: {raw}',
+    )
+    return ', '.join(parts)
+
+
+def _validate_device_body(relative, text, metrics, register_claims):
+    sections = _split_h2_sections(text)
+    headings = [heading for heading, _ in sections]
+    require(
+        headings == list(DEVICE_SECTIONS),
+        f'canonical ## sections mismatch in {relative}: got {headings}',
+    )
+    by_name = dict(sections)
+
+    identity_tables = [
+        rows
+        for headers, rows in _markdown_tables(by_name['Identity'])
+        if headers == ['Field', 'Value']
+    ]
+    require(len(identity_tables) == 1, 'Identity must contain one Field/Value table in ' + relative)
+    identity_fields = [_strip_cell(row[0]) for row in identity_tables[0]]
+    require(
+        identity_fields == list(DEVICE_IDENTITY_FIELDS),
+        f'Identity fields mismatch in {relative}: got {identity_fields}',
+    )
+    for row in identity_tables[0]:
+        require(len(row) == 2 and bool(row[1].strip()), 'empty Identity value in ' + relative)
+
+    variant_tables = [
+        rows
+        for headers, rows in _markdown_tables(by_name['Observed variants'])
+        if headers and headers[0] == 'Variant'
+    ]
+    require(
+        len(variant_tables) == 1 and bool(variant_tables[0]),
+        'Observed variants must contain a non-empty Variant table in ' + relative,
+    )
+    variants = []
+    for row in variant_tables[0]:
+        variant = _strip_cell(row[0])
+        require(bool(variant), 'empty Variant cell in ' + relative)
+        variants.append(variant)
+    require(len(variants) == len(set(variants)), 'duplicate Variant in ' + relative)
+    variant_set = set(variants)
+
+    seen_keys = set()
+    for heading, body in sections:
+        for headers, rows in _markdown_tables(body):
+            if headers and _strip_cell(headers[0]) == 'Metric ID':
+                require(
+                    tuple(headers) == DEVICE_MEASUREMENT_COLUMNS,
+                    f'malformed measurement table header in {heading} of {relative}: {headers}',
+                )
+            elif tuple(headers) != DEVICE_MEASUREMENT_COLUMNS:
+                continue
+            require(
+                heading in DEVICE_MEASUREMENT_SECTIONS,
+                f'measurement table in unsupported section {heading} of {relative}',
+            )
+            for row in rows:
+                require(
+                    len(row) == len(DEVICE_MEASUREMENT_COLUMNS), 'short metric row in ' + relative
+                )
+                metric_id = _strip_cell(row[0])
+                variant = _strip_cell(row[1])
+                value = _strip_cell(row[2])
+                unit = _strip_cell(row[3])
+                os_stack = _strip_cell(row[4])
+                conditions = _strip_cell(row[5])
+                version = _strip_cell(row[6])
+                label = f'{relative}:{metric_id}'
+                require(metric_id in metrics, 'unknown Metric ID: ' + label)
+                meta = metrics[metric_id]
+                require(
+                    meta['section'] == heading,
+                    f'Metric ID {metric_id} belongs in {meta["section"]}, '
+                    f'not {heading} ({relative})',
+                )
+                require(
+                    unit == meta['unit'],
+                    f'unit mismatch for {label}: expected {meta["unit"]}, got {unit}',
+                )
+                require(
+                    variant == '—' or variant in variant_set,
+                    f'unknown Variant {variant!r} in {label} (not in Observed variants)',
+                )
+                require(
+                    DEVICE_VALUE_RE.fullmatch(value) is not None,
+                    f'non-numeric Value in {label}: {value}',
+                )
+                require(bool(os_stack), 'empty OS / stack in ' + label)
+                norm_conditions = _validate_conditions(conditions, label)
+                require(
+                    DEVICE_VERSION_RE.fullmatch(version) is not None,
+                    f'invalid Version / Commit in {label}: {version}',
+                )
+                key = (metric_id, variant, os_stack, norm_conditions)
+                require(key not in seen_keys, f'duplicate measurement key in {label}: {key}')
+                seen_keys.add(key)
+
+    for claim in DEVICE_HW_CLAIM_RE.findall(markdown_prose(text)):
+        require(claim in register_claims, f'unknown hardware claim in {relative}: {claim}')
+
+
+def _template_markdown_block(root):
+    text = ordinary(root, 'docs/development/adding-a-device.md').read_text(encoding='utf-8')
+    lines = text.splitlines()
+    blocks, index = [], 0
+    while index < len(lines):
+        match = re.match(r'^(`{3,}|~{3,})\s*(md|markdown)\s*$', lines[index].strip())
+        if match:
+            fence = match.group(1)
+            index += 1
+            body = []
+            while index < len(lines):
+                if re.match(rf'^{re.escape(fence[0])}{{{len(fence)},}}\s*$', lines[index].strip()):
+                    break
+                body.append(lines[index])
+                index += 1
+            blocks.append('\n'.join(body))
+        index += 1
+    require(
+        len(blocks) == 1,
+        'docs/development/adding-a-device.md must contain one fenced markdown template',
+    )
+    return blocks[0]
+
+
+def validate_devices(root):
+    """Validate docs/devices/ schema, 3-way registration and metric conformance."""
+    root = root.resolve()
+    for meta_page in (DEVICE_INDEX, DEVICE_METRICS, DEVICE_TEMPLATE):
+        ordinary(root, meta_page)
+    devices_dir = root / 'docs/devices'
+    disk_all = sorted(p.relative_to(root).as_posix() for p in devices_dir.rglob('*.md'))
+    disk_devices = []
+    for relative in disk_all:
+        if relative == DEVICE_INDEX:
+            continue
+        path = root / relative
+        require(
+            path.parent.parent == devices_dir,
+            'device page must be in docs/devices/<form factor>/: ' + relative,
+        )
+        require(
+            DEVICE_SLUG_RE.fullmatch(path.parent.name) is not None,
+            'invalid device directory name: ' + relative,
+        )
+        require(
+            DEVICE_SLUG_RE.fullmatch(path.stem) is not None,
+            'invalid device filename slug: ' + relative,
+        )
+        disk_devices.append(relative)
+    require(bool(disk_devices), 'no device pages found under docs/devices/')
+
+    metrics = _device_metrics(root)
+    register_text = ordinary(root, 'docs/re/register.md').read_text(encoding='utf-8')
+    register_claims = set(DEVICE_HW_CLAIM_RE.findall(register_text))
+
+    index_text = ordinary(root, 'docs/devices/index.md').read_text(encoding='utf-8')
+    index_sections = dict(_split_h2_sections(index_text))
+    require(
+        'Device catalog' in index_sections,
+        'docs/devices/index.md must contain a ## Device catalog section',
+    )
+    catalog_tables = _markdown_tables(index_sections['Device catalog'])
+    require(
+        len(catalog_tables) == 1,
+        'docs/devices/index.md ## Device catalog must contain one table',
+    )
+    catalog_devices, catalog_rows = [], set()
+    for row in catalog_tables[0][1]:
+        targets = []
+        for _, parsed in markdown_targets(' '.join(row)):
+            if parsed.scheme or parsed.netloc or not parsed.path:
+                continue
+            destination = (devices_dir / unquote(parsed.path)).resolve()
+            if destination.suffix == '.md' and destination.is_relative_to(root):
+                rel = destination.relative_to(root).as_posix()
+                if rel.startswith('docs/devices/') and rel != DEVICE_INDEX:
+                    targets.append(rel)
+        require(len(targets) == 1, f'Device catalog row must link one device page: {row}')
+        device_name = _strip_cell(row[0])
+        require(bool(device_name), 'empty Device cell in docs/devices/index.md Device catalog')
+        row_key = (device_name, targets[0])
+        require(
+            row_key not in catalog_rows,
+            f'duplicate device row in docs/devices/index.md Device catalog: {row_key}',
+        )
+        catalog_rows.add(row_key)
+        catalog_devices.append(targets[0])
+    require(
+        set(catalog_devices) == set(disk_devices),
+        'docs/devices/index.md device list mismatch: '
+        f'missing={sorted(set(disk_devices) - set(catalog_devices))}, '
+        f'extra={sorted(set(catalog_devices) - set(disk_devices))}',
+    )
+    require(
+        catalog_devices == sorted(catalog_devices),
+        'docs/devices/index.md Device catalog must be sorted by page path',
+    )
+
+    nav_pages = _mkdocs_device_nav(root)
+    require(len(nav_pages) == len(set(nav_pages)), 'duplicate Devices entries in mkdocs.yml')
+    expected_nav = {*disk_devices, DEVICE_INDEX}
+    require(
+        set(nav_pages) == expected_nav,
+        'mkdocs.yml Devices nav mismatch: '
+        f'missing={sorted(expected_nav - set(nav_pages))}, '
+        f'extra={sorted(set(nav_pages) - expected_nav)}',
+    )
+    nav_devices = [p for p in nav_pages if p != DEVICE_INDEX]
+    require(
+        nav_devices == sorted(nav_devices),
+        'mkdocs.yml Devices entries must be sorted by page path',
+    )
+
+    for relative in disk_devices:
+        text = ordinary(root, relative).read_text(encoding='utf-8')
+        _validate_device_body(relative, text, metrics, register_claims)
+
+    _validate_device_body(
+        'docs/development/adding-a-device.md (fenced template)',
+        _template_markdown_block(root),
+        metrics,
+        register_claims,
+    )
+
+
 def validate_stale(root):
     quality = quality_module(root)
     debts, closed = quality.load_debts(root)
@@ -698,33 +731,56 @@ def validate_stale(root):
     require(not errors, 'QC-stale:\n' + '\n'.join(errors))
 
 
-def validate_ledger(root):
-    """M1's rule: no case without a runner or criteria (tools/coverage-report.py)."""
-    import importlib.util
+# A hexadecimal word of commit length with a letter and a digit. The public history is not the
+# development history, so a commit hash under docs/ names nothing; an external source's revision
+# is listed here with its source.
+COMMIT_HASH = re.compile(
+    r'(?<![0-9A-Za-z_/#.x-])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}(?![0-9A-Za-z_-])'
+)
+EXTERNAL_REVISIONS = {'dfc4b4b': 'AOSP psb_video'}
 
-    path = root / 'tools/coverage-report.py'
-    spec = importlib.util.spec_from_file_location('coverage_report', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.check(module.Ledger(root, None))
+
+def commit_hashes(relative, text):
+    """The commit hashes a document under docs/ names, as `path:line: hash`."""
+    if not relative.startswith('docs/') or not relative.endswith('.md'):
+        return []
+    return [
+        f'{relative}:{number}: {match.group(0)}'
+        for number, line in enumerate(text.splitlines(), 1)
+        for match in COMMIT_HASH.finditer(line)
+        if match.group(0) not in EXTERNAL_REVISIONS
+    ]
+
+
+GPL_ONLY = re.compile(r'SPDX-License-Identifier:\s*GPL-2\.0-only\s*(?:\*/)?\s*$', re.M)
+NOTICES_GPL = 'The following files declare `GPL-2.0-only`'
+
+
+def validate_notices(root, declared):
+    """NOTICES.md lists exactly the files whose SPDX line is `GPL-2.0-only` (the Linux
+    integration patch has its own paragraph there)."""
+    text = (root / 'NOTICES.md').read_text(encoding='utf-8')
+    require(NOTICES_GPL in text, f'NOTICES.md has no "{NOTICES_GPL}" list')
+    listed = []
+    for line in text.split(NOTICES_GPL, 1)[1].splitlines()[1:]:
+        match = re.fullmatch(r'- `([^`]+)`', line)
+        if not match:
+            if listed:
+                break
+            continue
+        listed.append(match.group(1))
+    require(listed == sorted(set(listed)), 'NOTICES.md GPL-2.0-only list: not sorted or repeated')
+    missing = sorted(set(declared) - set(listed))
+    extra = sorted(set(listed) - set(declared))
+    require(not missing, 'NOTICES.md GPL-2.0-only list lacks ' + ', '.join(missing))
+    require(
+        not extra,
+        'NOTICES.md GPL-2.0-only list names files without that SPDX line: ' + ', '.join(extra),
+    )
 
 
 def check(root):
-    catalog = parse(ordinary(root, 'spec/dod.json').read_bytes())
-    counts = validate_catalog(catalog)
-    baseline = parse(ordinary(root, 'tests/project/acceptance_ids.json').read_bytes())
-    validate_preserved_ids(catalog, baseline)
-    validate_acceptance_documents(root, catalog)
-    # The case lists and exclusions themselves: tools/coverage-report.py check.
-    ordinary(root, catalog['coverage_policy']['exclusions_ref'])
-    for domain in catalog['domains']:
-        for case in (c for r in domain['requirements'] for c in r['cases']):
-            if case['case_list'] is not None:
-                ordinary(root, case['case_list'])
-    for case in (c for m in catalog['integration_milestones'] for c in m['cases']):
-        if case['case_list'] is not None:
-            ordinary(root, case['case_list'])
-    validate_ledger(root)
+    declared, hashes = [], []
     for path, relative in project_files(root):
         raw = path.read_bytes()
         if b'\0' in raw:
@@ -737,22 +793,18 @@ def check(root):
         if path.suffix == '.md':
             markdown_anchors(text)
             markdown_links(root, relative, text)
+            hashes += commit_hashes(relative, text)
+        elif path.suffix != '.patch' and GPL_ONLY.search(text):
+            declared.append(relative)
+    require(
+        not hashes, 'commit hash under docs/ (name a release or describe it): ' + ', '.join(hashes)
+    )
+    validate_notices(root, declared)
     documentation_routes(root)
     tool_documentation(root)
+    validate_devices(root)
     validate_stale(root)
-    return dict(
-        status='PASS_DOCUMENTS_AND_CATALOG',
-        counts=counts,
-        contract_sha256=contract_sha(catalog),
-        integration_counts=dict(
-            milestones=len(catalog['integration_milestones']),
-            case_families=sum(len(m['cases']) for m in catalog['integration_milestones']),
-        ),
-        run_results_evaluated=False,
-        hardware_capability_promoted=False,
-        private_corpus_required=False,
-        target_actions=False,
-    )
+    return dict(status='PASS_DOCUMENTS')
 
 
 def main(argv=None):

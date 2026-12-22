@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 
-/* Fixed per-file SGX VA layout and page-table words (docs/kernel/memory.md).
- * Pure functions; no device access, allocation or locking. */
+/* Fixed per-file SGX VA layout and page-table words (docs/internals/kernel/memory.md). Pure
+ * functions. */
 #ifndef POULSBACK_VM_LAYOUT_H
 #define POULSBACK_VM_LAYOUT_H
 
@@ -37,24 +37,29 @@ enum poulsback_vm_status {
  * BGOBJTAG's vertex pointer, reach [base, base + 256 MiB): the device range and
  * the PARAMETER class. */
 #define POULSBACK_VM_3D_REQ_BASE 0x30000000U
-/* Device ranges outside every class, at the same VAs in the kernel directory
- * and in every file's directory: the parameter buffer and kernel objects at
- * the 3D request base, the DPM tables, and the scene buffers, one 1 MiB slot
- * per execution context. */
+/* Device ranges outside every class: the parameter buffer and kernel objects at the 3D request base
+ * and the DPM tables, at the same VAs in the kernel directory and in every file's, and the scene
+ * buffers in each file's, one 1 MiB slot per live scene. */
 #define POULSBACK_VM_PARAM_VA POULSBACK_VM_3D_REQ_BASE
 #define POULSBACK_VM_TABLE_VA 0x48000000U
+/* The 4 MiB that only MSVDX's own directories map: the two RENDEC buffers, the shadow command
+ * buffer and the job's codec state page. */
+#define POULSBACK_VM_MSVDX_RENDEC_VA 0x4A000000U
+#define POULSBACK_VM_MSVDX_RENDEC_A_VA POULSBACK_VM_MSVDX_RENDEC_VA
+#define POULSBACK_VM_MSVDX_RENDEC_B_VA (POULSBACK_VM_MSVDX_RENDEC_VA + (2U << 20))
+#define POULSBACK_VM_MSVDX_CMD_VA (POULSBACK_VM_MSVDX_RENDEC_B_VA + (512U << 10))
+#define POULSBACK_VM_MSVDX_STATE_VA (POULSBACK_VM_MSVDX_CMD_VA + (512U << 10))
 #define POULSBACK_VM_SCENE_VA 0x4C000000ULL
 #define POULSBACK_VM_SCENE_END 0x50000000ULL
 #define POULSBACK_VM_SCENE_SLOT (1ULL << 20)
 /* Six 512 KiB code windows from CODE_VA, each covered by one vertex and
- * one pixel USE code bank (docs/kernel/memory.md). */
+ * one pixel USE code bank (docs/internals/kernel/memory.md). */
 #define POULSBACK_VM_CODE_VA 0x40000000U
 #define POULSBACK_VM_CODE_WINDOWS 6U
 #define POULSBACK_VM_CODE_BANK 0x80000U
-/* The 2D request base (BIF TWOD_REQ_BASE): the 2D core reaches [base,
- * base + 256 MiB), the 2D class above its first page. That page is the file's
- * 2D scratch page in every address space: after a job's last operation the 2D
- * core touches the last page it wrote again when the next 2D job starts, under
+/* The 2D request base (BIF TWOD_REQ_BASE) reaches [base, base + 256 MiB): the 2D class above its
+ * first page, which is the file's 2D scratch page in every address space. After a job's last
+ * operation the 2D core touches the last page it wrote again when the next 2D job starts, under
  * that job's directory (HW-2D-004), so every job ends with a write here. */
 #define POULSBACK_VM_TWOD_REQ_BASE 0xD0000000U
 #define POULSBACK_VM_2D_SCRATCH_VA POULSBACK_VM_TWOD_REQ_BASE
@@ -65,13 +70,12 @@ enum poulsback_vm_status {
 enum poulsback_vm_status poulsback_vm_class_range(sgx535_u32 vm_class, sgx535_u64 *start,
 						  sgx535_u64 *end);
 
-/* Checks a BO request: page-rounded size within the class limit, and the
- * allocator alignment that keeps a code BO inside one 512 KiB bank. */
+/* Rounds a BO's size to pages, within the class limit, and gives the alignment that keeps a code BO
+ * inside one 512 KiB bank. */
 enum poulsback_vm_status poulsback_vm_check_bo(sgx535_u32 vm_class, sgx535_u64 size,
 					       sgx535_u64 *rounded, sgx535_u64 *alignment);
 
-/* SCANOUT BOs: GENERAL or 2D class (the 2D core reaches only the 2D range),
- * at most 16 MiB. */
+/* SCANOUT BOs: GENERAL or 2D class (the 2D core reaches only the 2D range). */
 #define POULSBACK_VM_SCANOUT_MAX_BYTES (16U << 20)
 int poulsback_vm_scanout_ok(sgx535_u32 vm_class, sgx535_u64 size);
 
@@ -86,7 +90,6 @@ int poulsback_vm_span_ok(sgx535_u32 vm_class, sgx535_u64 va, sgx535_u64 size);
 /* PTE for a page at phys; snooped for write-back CPU pages. */
 enum poulsback_vm_status poulsback_vm_pte(sgx535_u64 phys, int snooped, sgx535_u32 *word);
 
-/* PDE for a page table at phys. */
 enum poulsback_vm_status poulsback_vm_pde(sgx535_u64 phys, sgx535_u32 *word);
 
 static inline sgx535_u32 poulsback_vm_pde_index(sgx535_u64 va)

@@ -7,20 +7,26 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* The pixel PDS program of a fragment program variant (docs/native-3d.md#pixel-pds-and-isp-words):
- * its data, then
- * code that copies it to the outputs (one MOVS per output) and HALT.
+/* The pixel PDS program of a fragment program variant
+ * (docs/hardware/3d.md#pixel-pds-and-isp-words): its data, one MOVS per output, then HALT.
  *
- * The outputs are the USE task (DOUTU: the code address, a wait for the
- * iterators when one issues to the USE, the temporaries, phase 2's entry
- * for punch-through and depth feedback) and one iteration
- * (DOUTI) per word of ITERATION, in order, the last one that issues to the
- * USE marked USELASTISSUE (25); the variant puts ZABS last.
- * Output k's four dwords are DS0 words 2k, 2k + 1 and DS1 words 2k, 2k + 1;
- * the data alternates DS0 and DS1 by rows of 8 dwords. EMGD packs its data
- * tighter; the outputs are the same. CPU only. */
+ * The outputs are the USE task (DOUTU: the code address, a wait for the iterators when one issues
+ * to the USE, the temporaries, phase 2's entry for punch-through and depth feedback) and one
+ * iteration (DOUTI) per word of ITERATION, in order, the last one that issues to the USE marked
+ * USELASTISSUE (25); the variant puts ZABS last. Output k's four dwords are DS0 words 2k, 2k + 1
+ * and DS1 words 2k, 2k + 1; the data alternates DS0 and DS1 by rows of 8 dwords. EMGD packs its
+ * data tighter; the outputs are the same. */
 
 #define SGX535_PIXEL_PDS_MAX_ITERATIONS 12u
+/* A program's outputs: the task, each iteration and each texture read. A data
+ * store bank keeps 48 constant dwords, two per output, and its temporaries from
+ * dword 48 on, so a 25th output's data would sit in the temporaries. */
+#define SGX535_PIXEL_PDS_MAX_OUTPUTS 24u
+#define SGX535_PIXEL_PDS_MAX_PRIMARY 127u /* DMS info PIXELSIZE, bits 6:0 */
+/* A pixel's temporaries: a 2x2 block must fit the USE's 384 global temporaries (USE_TMPREG 0xaac =
+ * 0x44 as EMGD programs it, sgx535_engine121.c: 24 granules of 16; a fragment program gets a
+ * quarter of them). On the GMA 500, 100 lost the GPU and 96 completed. */
+#define SGX535_PIXEL_PDS_MAX_TEMPS 96u
 #define SGX535_PIXEL_PDS_MAX_WORDS 160u
 
 struct sgx535_pixel_pds_request {
@@ -37,27 +43,35 @@ struct sgx535_pixel_pds_request {
      * texture (20) */
     uint32_t texture_mask;
     uint32_t texture[SGX535_PIXEL_PDS_MAX_ITERATIONS][3];
+    uint32_t per_instance; /* 0/1; isolated varying-flow task, without phase2 */
 };
 
 struct sgx535_pixel_pds {
     uint32_t words[SGX535_PIXEL_PDS_MAX_WORDS];
     uint32_t word_count; /* data, then code */
     uint32_t data_words; /* a multiple of 4: the program's data size in 16-byte units x 4 */
-    uint8_t iteration_at[SGX535_PIXEL_PDS_MAX_ITERATIONS]; /* iteration k's DOUTI data word */
 };
 
-/* false: a temporary count above 127, phase 2 odd or past the entry's 2048
- * 16-byte units, more iterations than outputs fit. */
+/* The outputs of ITERATION_COUNT iterations whose texture reads are the bits of TEXTURE_MASK (a bit
+ * past the iterations is not counted). The builder refuses more than SGX535_PIXEL_PDS_MAX_OUTPUTS;
+ * the gates that admit a fragment ahead of it use this count. */
+static inline uint32_t sgx535_pixel_pds_outputs(uint32_t iteration_count, uint32_t texture_mask)
+{
+    if (iteration_count < 32u)
+        texture_mask &= (UINT32_C(1) << iteration_count) - 1u;
+    return 1u + iteration_count + (uint32_t)__builtin_popcount(texture_mask);
+}
+
+/* false: a temporary count above 96, phase 2 odd or past the entry's 2048 16-byte units or beside
+ * per_instance, more than 12 iterations, a texture bit past them, or more than 24 outputs. */
 bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *request,
                             struct sgx535_pixel_pds *program);
 
-/* The TA pds group's middle word (DMS info) for a pixel task of PRIMARY
- * iterated dwords, TEMPS temporaries and SECONDARY SA dwords, as today's
- * window programs have it: without SA, primary at least 4, at most four
- * instances of the temporaries' 16-byte allocation in 192 bytes, 24 pixels
- * (fewer when the instances hold less); with SA, the ordinary SECONDARY rule
- * (sgx535_secondary_upload_internal.h), which gives EMGD's word for run
- * 231's constant-colour draws. false: past 128 of any. */
+/* The TA pds group's middle word (DMS info) for a pixel task of PRIMARY iterated dwords, TEMPS
+ * temporaries and SECONDARY SA dwords, by the ordinary SECONDARY rule
+ * (sgx535_secondary_upload_internal.h), which gives EMGD's word for its constant-colour draws;
+ * without SA, PRIMARY counts as at least 4. false: primary past 127 (the word's 7-bit PIXELSIZE
+ * field), temps past 96, secondary past 128. */
 bool sgx535_pixel_pds_dms(uint32_t primary, uint32_t temps, uint32_t secondary, uint32_t *word);
 
 #endif

@@ -1,0 +1,9 @@
+# shadow-linear: ARB_shadow and ARB_depth_texture are advertised, but a linear shadow
+# comparison on a single-level 1D depth texture and mixed min/mag filters on a single-level depth
+# texture are refused; the draw is skipped.
+case F4-1d/1d/*/size=*,levels=1,min=*,mag=L,wrap=CLAMP_TO_EDGE,compare=*
+case F4-1d/1d/*/size=*,levels=1,min=L,mag=*,wrap=CLAMP_TO_EDGE,compare=*
+case F4-2d/2d/*/size=*,levels=1,min=N,mag=L,wrap=CLAMP_TO_EDGE,compare=*
+case F4-2d/2d/*/size=*,levels=1,min=L,mag=N,wrap=CLAMP_TO_EDGE,compare=*
+case F4-rect/rect/*/size=63x17,levels=1,min=N,mag=L,wrap=CLAMP_TO_EDGE,compare=*
+case F4-rect/rect/*/size=63x17,levels=1,min=L,mag=N,wrap=CLAMP_TO_EDGE,compare=*

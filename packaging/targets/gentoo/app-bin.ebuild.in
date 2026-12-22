@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+EAPI=8
+DESCRIPTION="@DESCRIPTION@"
+HOMEPAGE="https://poulsback.in/"
+# Prebuilt binaries only; the written offer for the patched upstream source is in
+# /usr/share/licenses/poulsback-<application>/copyright.
+SRC_URI="https://repo.poulsback.in/gentoo/distfiles/@RELEASE_ID@/${P}-poulsback.tar.xz"
+S="${WORKDIR}"
+LICENSE="@LICENSE@"
+SLOT="@SLOT@"
+KEYWORDS="~x86"
+# The USE flags this build answers for (the system package's dependents ask for them).
+IUSE="@IUSE@"
+REQUIRED_USE="@REQUIRED_USE@"
+RESTRICT="strip test"
+QA_PREBUILT="*"
+RDEPEND="@RDEPEND@"
+
+src_install() {
+	cp -a -- . "${ED}/" || die
+}

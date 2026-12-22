@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 #include "sgx535_varying_packet.h"
+#include "sgx535_packet_internal.h"
+#include "sgx535_bytes.h"
+#include "poulsback_selfcheck.h"
 #include "sgx535_engine121.h"
-#include "sgx535_pack.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +20,30 @@ static unsigned checks;
 static uint32_t get(const uint8_t *p)
 {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+/* Complete source-derived 64x64 triangle: eight vertex output words, one
+ * four-component iterator and a generic PRIMARY->TEMP->packed OUTPUT program.
+ * This is word construction, not proof of interpolation, normalized PACK,
+ * perspective, task effects or physical execution. No depth/texture/blend.
+ * FLAT_REPLICATED requires all three complete RGBA vectors to be bit-identical
+ * in the same finite [0,1] input domain. It emits the existing smooth iterator
+ * and state; no native provoking-vertex or interpolation effect is inferred.
+ * No input/output/workspace overlap is accepted. Refusals preserve output;
+ * workspace is scratch. Existing packet versions 2 and 3 remain unchanged. */
+static enum sgx535_task_status sgx535_varying_packet_build(const struct sgx535_varying_request *r,
+                                                           struct sgx535_task_packet *out,
+                                                           struct sgx535_varying_workspace *w)
+{
+    enum sgx535_task_status status;
+    if (!r || !out || !w ||
+        (POULSBACK_SELFCHECK &&
+         (overlap(r, sizeof(*r), out, sizeof(*out)) || overlap(r, sizeof(*r), w, sizeof(*w)) ||
+          overlap(out, sizeof(*out), w, sizeof(*w)))))
+        return SGX535_TASK_INVALID;
+    status = sgx535_varying_construct(r, w, 64);
+    if (status == SGX535_TASK_OK)
+        *out = w->result;
+    return status;
 }
 static const struct sgx535_task_packet_section *find(const struct sgx535_task_packet *p,
                                                      uint32_t kind)
@@ -73,30 +99,15 @@ static void ranges(const struct sgx535_task_packet *p)
 }
 static void program(const struct sgx535_task_packet *p)
 {
+    /* Four moves r0..r3 <- pa2, pa1, pa0, pa3, then the byte packs 2, 1, 0, 3 of
+     * r0..r3 into o0 at scale one, the last ending the program. */
     static const uint32_t literal[16] = {0xa0000100u, 0x28a10000u, 0xa0200080u, 0x28a10000u,
                                          0xa0400000u, 0x28a10000u, 0xa0600180u, 0x28a10000u,
                                          0x20040000u, 0x40a10c11u, 0x20040080u, 0x40a10c09u,
                                          0x20040100u, 0x40a10c05u, 0x20040180u, 0x40a50c21u};
-    static const uint32_t byte[4] = {2, 1, 0, 3};
-    static const uint32_t primary[4] = {2, 1, 0, 3};
-    uint32_t i, words[2];
+    uint32_t i;
     for (i = 0; i < 16; i++)
         CHECK(sw(p, SGX535_PACKET_FRAGMENT_USE, i) == literal[i]);
-    for (i = 0; i < 4; i++) {
-        struct sgx535_mov m;
-        struct sgx535_pack_f32_u8_channel pack;
-        words[0] = sw(p, SGX535_PACKET_FRAGMENT_USE, i * 2u);
-        words[1] = sw(p, SGX535_PACKET_FRAGMENT_USE, i * 2u + 1u);
-        CHECK(sgx535_mov_decode(words, &m) == SGX535_MOV_OK);
-        CHECK(m.source.bank == SGX535_MOV_PRIMARY && m.source.number == primary[i]);
-        CHECK(m.destination.bank == SGX535_MOV_TEMP && m.destination.number == i && !m.end);
-        words[0] = sw(p, SGX535_PACKET_FRAGMENT_USE, 8u + i * 2u);
-        words[1] = sw(p, SGX535_PACKET_FRAGMENT_USE, 9u + i * 2u);
-        CHECK(sgx535_pack_f32_u8_channel_decode(words, &pack) == SGX535_PACK_OK);
-        CHECK(pack.source.bank == SGX535_MOV_TEMP && pack.source.number == i);
-        CHECK(pack.destination.bank == SGX535_MOV_OUTPUT && !pack.destination.number);
-        CHECK(pack.byte_index == byte[i] && pack.scale == 1 && pack.end == (i == 3u));
-    }
 }
 static void replicated_flat(const struct sgx535_varying_request *original)
 {
@@ -115,13 +126,12 @@ static void replicated_flat(const struct sgx535_varying_request *original)
         for (i = 0; i < 3; i++)
             memcpy(r.rgba[i], color[row], sizeof(r.rgba[i]));
         r.interpolation = SGX535_VARYING_SMOOTH;
-        CHECK(sgx535_varying_packet_build(&r, smooth, w) == SGX535_TASK_BLOCKED);
+        CHECK(sgx535_varying_packet_build(&r, smooth, w) == SGX535_TASK_OK);
         r.interpolation = SGX535_VARYING_FLAT_REPLICATED;
-        CHECK(sgx535_varying_packet_build(&r, p, w) == SGX535_TASK_BLOCKED);
-        CHECK(sgx535_varying_packet_validate(&r, p, w) == SGX535_TASK_BLOCKED);
+        CHECK(sgx535_varying_packet_build(&r, p, w) == SGX535_TASK_OK);
         /* A transport invariant changes no shader, iterator, shading state,
          * relocation, owner extent or physical qualification byte. */
-        CHECK(!memcmp(p, smooth, sizeof(*p)) && p->missing_contracts == 0x1ff);
+        CHECK(!memcmp(p, smooth, sizeof(*p)));
     }
     for (i = 1; i < 3; i++)
         for (j = 0; j < 4; j++) {
@@ -129,7 +139,6 @@ static void replicated_flat(const struct sgx535_varying_request *original)
             bad.rgba[i][j] ^= 1u; /* An admitted adjacent F32 value. */
             CHECK(sgx535_varying_packet_build(&bad, p, w) == SGX535_TASK_UNSUPPORTED);
             CHECK(!memcmp(p, smooth, sizeof(*p)));
-            CHECK(sgx535_varying_packet_validate(&bad, p, w) == SGX535_TASK_UNSUPPORTED);
         }
     for (row = 0; row < sizeof(invalid) / sizeof(invalid[0]); row++) {
         bad = r;
@@ -142,11 +151,6 @@ static void replicated_flat(const struct sgx535_varying_request *original)
     bad.interpolation = 3;
     CHECK(sgx535_varying_packet_build(&bad, p, w) == SGX535_TASK_UNSUPPORTED);
     CHECK(!memcmp(p, smooth, sizeof(*p)));
-    for (i = 0; i < sizeof(*p); i++) {
-        ((uint8_t *)p)[i] ^= 1;
-        CHECK(sgx535_varying_packet_validate(&r, p, w) == SGX535_TASK_UNSUPPORTED);
-        ((uint8_t *)p)[i] ^= 1;
-    }
     free(smooth);
     free(p);
     free(w);
@@ -157,9 +161,6 @@ int main(void)
                                        2,
                                        SGX535_ENGINE121_CORE_ID,
                                        SGX535_ENGINE121_REVISION,
-                                       {{0xbf000000u, 0xbf000000u, 0, 0x3f800000u},
-                                        {0x3f000000u, 0xbf000000u, 0, 0x3f800000u},
-                                        {0, 0x3f000000u, 0, 0x3f800000u}},
                                        {{0x3f800000u, 0, 0, 0x3f800000u},
                                         {0, 0x3f800000u, 0, 0x3f800000u},
                                         {0, 0, 0x3f800000u, 0x3f800000u}},
@@ -172,9 +173,8 @@ int main(void)
                                 0x7f800000u, 0xff800000u, 0x7fc00000u};
     uint32_t i, j;
     CHECK(w && p && saved);
-    CHECK(sgx535_varying_packet_build(&r, p, w) == SGX535_TASK_BLOCKED);
-    CHECK(sgx535_varying_packet_validate(&r, p, w) == SGX535_TASK_BLOCKED);
-    CHECK(p->version == 5 && p->profile == 2 && p->missing_contracts == 0x1ff);
+    CHECK(sgx535_varying_packet_build(&r, p, w) == SGX535_TASK_OK);
+    CHECK(p->version == 5 && p->profile == 2);
     CHECK(p->width == 64 && p->height == 64 && p->stride_bytes == 256);
     ranges(p);
     program(p);
@@ -197,13 +197,6 @@ int main(void)
         for (j = 0; j < 4; j++)
             CHECK(sw(p, SGX535_PACKET_VERTICES, i * 8u + 4u + j) == r.rgba[i][j]);
     *saved = *p;
-    /* Every byte, including flags, unused storage and relocation metadata,
-     * participates in regeneration. A cleared missing mask grants nothing. */
-    for (i = 0; i < sizeof(*p); i++) {
-        ((uint8_t *)p)[i] ^= 1;
-        CHECK(sgx535_varying_packet_validate(&r, p, w) == SGX535_TASK_UNSUPPORTED);
-        ((uint8_t *)p)[i] ^= 1;
-    }
     for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
         bad = r;
         bad.rgba[i % 3u][i % 4u] = invalid[i];
@@ -212,9 +205,6 @@ int main(void)
     }
     bad = r;
     bad.interpolation = 0;
-    CHECK(sgx535_varying_packet_build(&bad, p, w) == SGX535_TASK_UNSUPPORTED);
-    bad = r;
-    bad.clip_position[1][3] = 0x40000000;
     CHECK(sgx535_varying_packet_build(&bad, p, w) == SGX535_TASK_UNSUPPORTED);
     bad = r;
     bad.reserved[2] = 1;
@@ -231,12 +221,11 @@ int main(void)
     /* A different vertex attribute changes copied data, not the generic FS. */
     bad = r;
     bad.rgba[0][0] = 0x3e800000;
-    CHECK(sgx535_varying_packet_build(&bad, p, w) == SGX535_TASK_BLOCKED);
+    CHECK(sgx535_varying_packet_build(&bad, p, w) == SGX535_TASK_OK);
     CHECK(sw(p, SGX535_PACKET_VERTICES, 4) == 0x3e800000);
     CHECK(!memcmp(p->bytes + find(p, SGX535_PACKET_FRAGMENT_USE)->byte_offset,
                   saved->bytes + find(saved, SGX535_PACKET_FRAGMENT_USE)->byte_offset, 64));
     CHECK(sw(saved, SGX535_PACKET_VERTICES, 4) == 0x3f800000);
-    CHECK(sgx535_varying_packet_validate(&r, saved, w) == SGX535_TASK_BLOCKED);
     replicated_flat(&r);
     free(saved);
     free(p);

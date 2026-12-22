@@ -2,34 +2,57 @@
 // SPDX-License-Identifier: MIT
 
 #include "poulsback_fragment.h"
+#include "poulsback_image.h"
+#include "poulsback_metrics.h"
+#include "poulsback_refuse.h"
+#include "poulsback_scene_color.h"
+#include "poulsback_vertex.h"
 #include "compiler/shader_enums.h"
+#include "nir.h"
 #include "pipe/p_state.h"
 #include "sgx535_fs_nir.h"
+#include "sgx535_texture_layout.h"
+#include "sgx535_texture_words.h"
 #include "util/u_math.h"
+#include <errno.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 _Static_assert(SGX535_FS_MAX_VARYINGS == SGX535_VERTEX_TCS &&
                    SGX535_VERTEX_TCS == POULSBACK_FRAME_TCS,
                "a varying per texture coordinate");
-#define USEISSUE_TC0 0u
 #define USECOLFLOAT (UINT32_C(1) << 20)
+enum { DERIVATIVE_X = 1, DERIVATIVE_Y = 2, DERIVATIVE_POSITION = 4 };
+/* sgx535_pixel_pds_build's limit: one DOUTU, a DOUTI per iteration and a DOUTT per texture read. */
+#define PIXEL_PDS_OUTPUTS 24u
+static uint32_t pixel_pds_outputs(const struct sgx535_fs_variant *v)
+{
+    uint32_t outputs = 1u + v->iteration_count;
+    for (uint32_t i = 0; i < v->iteration_count; i++)
+        outputs += v->iteration[i].texture ? 1u : 0u;
+    return outputs;
+}
 
-/* A body per colour interpolation and form of the sampler reads, the least
- * recently used of BODIES replaced; a refused compile is kept with its
- * reason. */
 #define BODIES 4u
 struct body {
     uint64_t id, used; /* id 0: empty */
-    bool flat;
-    struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS]; /* the units read */
+    bool flat, clamped;
+    uint16_t routed;        /* the TC slots iterated flat for the vertex program */
+    uint16_t unorm_uniform; /* 1 + the uniform colour's dword when its values lie in [0, 1] */
+    uint16_t unorm_fog;     /* the same for the fog colour's */
+    uint16_t zero_uniforms; /* the zero_uniform dwords holding +0.0 */
+    bool color_matrix_f16;
+    bool alpha_dead;
+    bool swap_rb;
+    bool frag_origin; /* the target stands at a window column other than 0 */
+    struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS];
+    /* COL0 iterates from the vertex's BASE colour as one U8 dword (key packed V0, body_packed) */
+    bool packed;
     const char *refusal;
     struct sgx535_fs_program program;
 };
-/* A body linked with an epilogue key, the least recently used of VARIANTS
- * replaced (16: gltest --blend's nine keys cycled through eight, relinking
- * every one each frame). */
 #define VARIANTS 16u
 struct variant {
     uint64_t body;
@@ -37,24 +60,70 @@ struct variant {
     uint64_t id, used;
     const char *refusal;
     struct sgx535_fs_variant linked;
-    /* the ISP words of the last ISP state drawn with (ISP_VALID) */
     bool isp_valid, isp_ok;
     struct sgx535_isp_state isp_state;
     uint32_t isp[6], isp_groups;
 };
 struct poulsback_fragment {
     struct sgx535_fs_nir ir;
-    int color;           /* the TC slot the colour iterates in, or -1 */
-    uint32_t tcs;        /* the TC slots in use */
-    bool flat;           /* a generic varying is flat */
+    char name[64];
+    int color;              /* the TC slot the colour iterates in, or -1 */
+    int32_t color_uniform;  /* the uniform colour's first dword (sgx535_fs_color_uniform), or -1 */
+    uint8_t color_channels; /* the channels COLOR0 may read */
+    /* 1 + the fog colour's first dword, 0: no fog */
+    uint16_t fog_uniform;
+    /* the dwords whose +0.0 folds products (sgx535_fs_zero_uniforms) */
+    uint16_t zero_uniform[SGX535_FS_ZERO_UNIFORMS];
+    uint32_t zero_uniform_count;
+    /* COLOR0 as a colour matrix (sgx535_fs_color_matrix), when has_color_matrix */
+    struct sgx535_fs_color_matrix color_matrix;
+    bool has_color_matrix;
+    uint32_t colors; /* the TC slots of the secondary and back colours */
+    uint32_t tcs;    /* the TC slots in use */
+    /* a twin variant's TC slots that copy another slot's output, and those the vertex program
+     * scales */
+    uint32_t twins, scaled;
+    uint16_t scale[SGX535_FS_MAX_VARYINGS][2];
+    /* the units whose every read takes one coordinate, and of those the ones a draw may move */
+    uint32_t coordinate_units, twin_candidates;
+    struct poulsback_fragment_coordinate coordinate[SGX535_FS_MAX_SAMPLERS];
+    bool flat; /* a generic varying is flat */
+    /* the TC slots whose varying may iterate flat when the vertex program writes it alike on every
+     * vertex */
+    uint16_t routable;
+    uint64_t routable_locations; /* their locations */
+    uint8_t derivative_axes;
+    /* COLOR0's alpha is 1.0 where the texel channels and uniforms in ALPHA are (sgx535_fs_alpha_one) */
+    bool alpha_one;
+    struct sgx535_fs_alpha_one alpha;
     struct body body[BODIES];
     struct variant *variant[VARIANTS];
     uint64_t uses;
+    uint32_t memory_mask; /* the last draw's SA slot */
+    struct poulsback_local_area local;
+    uint32_t loop;
+    uint32_t witness; /* an SA slot, 0: none */
+    /* the frame of the last memory copy, and its address and mask words */
+    uint64_t memory_frame;
+    uint32_t memory_address, memory_words;
     uint32_t sa[SGX535_FS_MAX_CONSTANTS];
     struct poulsback_frame_fragment frame;
+    bool chained;
+    bool fogged;
+    bool last_valid;
+    bool last_tex_consts;
+    bool last_untested; /* the last draw ran without its alpha test */
+    const struct sgx535_fs_variant *last_variant;
+    struct poulsback_fragment_state last_state;
+    uint32_t last_viewport[6];
+    uint32_t last_cb0[SGX535_FS_MAX_CONSTANTS];
+    /* the range check that chose the last draw's body */
+    uint16_t last_unorm_uniform, last_unorm_fog, last_zero_uniforms;
+    bool last_color_matrix_f16;
+    struct poulsback_fragment_texture last_texture[SGX535_FS_MAX_SAMPLERS];
 };
 
-/* Program identities apart from the vertex programs' (poulsback_vertex.c). */
+/* Apart from the vertex programs' identities (poulsback_vertex.c). */
 static uint64_t next_id(void)
 {
     static uint64_t id;
@@ -68,12 +137,18 @@ static uint32_t bits(float f)
     return b;
 }
 
-/* F's TC slots: the colour, and generic varyings the vertex program writes
- * as they are, smooth or flat (iterated from a triangle's last vertex); the
- * refusal, or NULL. */
+/* F's TC slots; NULL, or the refusal. No vertex program writes gl_PointCoord: the vertex stage
+ * gives its slot zeros and a sprite's ISP object fills it (HW-PNT-001). */
 static const char *slots(struct poulsback_fragment *f)
 {
     f->color = -1;
+    f->colors = 0;
+    f->routable = 0;
+    f->color_uniform = sgx535_fs_color_uniform(f->ir.ir, f->ir.count, &f->color_channels);
+    f->fog_uniform = (uint16_t)(sgx535_fs_fog_uniform(f->ir.ir, f->ir.count) + 1);
+    f->zero_uniform_count = sgx535_fs_zero_uniforms(f->ir.ir, f->ir.count, f->zero_uniform);
+    f->has_color_matrix = sgx535_fs_color_matrix(f->ir.ir, f->ir.count, &f->color_matrix);
+    f->alpha_one = sgx535_fs_alpha_one(f->ir.ir, f->ir.count, &f->alpha);
     for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++) {
         const unsigned location = f->ir.varying_location[v];
         if (!f->ir.key.varying[v].components)
@@ -81,15 +156,157 @@ static const char *slots(struct poulsback_fragment *f)
         f->tcs = v + 1u;
         if (location == VARYING_SLOT_COL0)
             f->color = (int)v;
-        else if (location != VARYING_SLOT_FOGC && location < VARYING_SLOT_VAR0 &&
+        else if (location != VARYING_SLOT_FOGC && location != VARYING_SLOT_COL1 &&
+                 location != VARYING_SLOT_BFC0 && location != VARYING_SLOT_BFC1 &&
+                 location != VARYING_SLOT_PNTC && location < VARYING_SLOT_VAR0 &&
                  (location < VARYING_SLOT_TEX0 || location > VARYING_SLOT_TEX7))
             return "an input other than the colour and generic varyings";
-        else if (f->ir.key.varying[v].interp != SGX535_FS_SMOOTH)
-            f->flat = true;
+        else {
+            if (location == VARYING_SLOT_COL1 || location == VARYING_SLOT_BFC0 ||
+                location == VARYING_SLOT_BFC1)
+                f->colors |= UINT32_C(1) << v;
+            if (f->ir.key.varying[v].interp != SGX535_FS_SMOOTH)
+                f->flat = true;
+            /* A slot with a guest (sgx535_fs_guest) iterates another output in its free dword,
+             * which may differ by vertex: never routed. */
+            else if (!(f->colors >> v & 1u) && location != VARYING_SLOT_PNTC &&
+                     f->ir.key.varying[v].components == 4u && !f->ir.guest[v].component)
+                f->routable |= (uint16_t)(1u << v);
+        }
     }
+    for (uint32_t i = 0; i < f->ir.count; i++)
+        for (unsigned k = 0; f->ir.ir[i].op == SGX535_FS_TEX && k < sgx535_fs_sources(&f->ir.ir[i]);
+             k++)
+            if (f->ir.ir[f->ir.ir[i].src[k]].op == SGX535_FS_INPUT)
+                f->routable &= (uint16_t)~(1u << f->ir.ir[f->ir.ir[i].src[k]].index);
+    f->routable_locations = 0;
+    for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
+        if (f->routable >> v & 1u && f->ir.varying_location[v] < 64u)
+            f->routable_locations |= UINT64_C(1) << f->ir.varying_location[v];
     return NULL;
 }
 
+/* Read before the adapter scalarizes derivatives: only one in the entry's straight line has a
+ * helper-lane path. */
+static unsigned window_derivative_nir(const nir_shader *nir)
+{
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+    unsigned axes = 0;
+    if (!impl || !impl->structured)
+        return 0;
+    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+    {
+        if (instr->type == nir_instr_type_jump || instr->type == nir_instr_type_call)
+            return 0;
+        if (instr->type != nir_instr_type_intrinsic)
+            continue;
+        const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+        switch (in->intrinsic) {
+        case nir_intrinsic_ddx_fine:
+        case nir_intrinsic_ddx_coarse:
+        case nir_intrinsic_ddy_fine:
+        case nir_intrinsic_ddy_coarse:
+            return 0;
+        case nir_intrinsic_ddx:
+        case nir_intrinsic_ddy:
+            if (in->def.bit_size != 32 || block->cf_node.parent->type != nir_cf_node_function)
+                return 0;
+            axes |= in->intrinsic == nir_intrinsic_ddx ? DERIVATIVE_X : DERIVATIVE_Y;
+            break;
+        default:
+            break;
+        }
+    }
+    return axes;
+}
+
+/* Whether the IR has the derivative form: no control flow left, and no texture read beside
+ * gl_FragCoord (*POSITION). */
+static bool window_derivative_ir(const struct sgx535_fs_nir *fs, bool *position)
+{
+    *position = false;
+    /* No gradient of a texture's result and no derivative-driven implicit coordinate; an incoming
+     * varying must end before the first sample. */
+    unsigned output = 0, first_sample = fs->count;
+    uint32_t last_input[SGX535_FS_MAX_VARYINGS] = {0};
+    bool iterated[SGX535_FS_MAX_VARYINGS] = {false};
+    enum { SAMPLE = 1, GRADIENT = 2 };
+    uint8_t dependency[SGX535_FS_MAX_INSTRUCTIONS] = {0};
+    for (uint32_t i = 0; i < fs->count; i++) {
+        const struct sgx535_fs_instruction *in = &fs->ir[i];
+        unsigned sources;
+        if (in->op >= SGX535_FS_MOV && in->op <= SGX535_FS_SEL) {
+            sources =
+                in->op == SGX535_FS_MAD || in->op == SGX535_FS_SEL ? 3u
+                : in->op == SGX535_FS_MOV || (in->op >= SGX535_FS_RCP && in->op <= SGX535_FS_DDY)
+                    ? 1u
+                    : 2u;
+        } else
+            switch (in->op) {
+            case SGX535_FS_INPUT:
+                if (fs->key.varying[in->index].interp != SGX535_FS_SMOOTH ||
+                    fs->key.varying[in->index].packed ||
+                    fs->varying_location[in->index] < VARYING_SLOT_VAR0)
+                    return false;
+                last_input[in->index] = MAX2(last_input[in->index], i);
+                continue;
+            case SGX535_FS_UNIFORM:
+                if (in->comp)
+                    return false;
+                continue;
+            case SGX535_FS_SYSTEM:
+                if (in->index > SGX535_FS_FRAG_W)
+                    return false;
+                *position = true;
+                continue;
+            case SGX535_FS_CONST:
+                continue;
+            case SGX535_FS_TEX:
+                if (in->dim != 2 || in->comp != SGX535_FS_TEX_IMPLICIT || in->imm)
+                    return false;
+                first_sample = MIN2(first_sample, i);
+                sources = 2;
+                break;
+            case SGX535_FS_TEXC:
+                sources = 1;
+                break;
+            case SGX535_FS_OUTPUT:
+                if (in->index > SGX535_FS_COLOR_A)
+                    return false;
+                output |= 1u << in->index;
+                sources = 1;
+                break;
+            default:
+                return false;
+            }
+        for (unsigned c = 0; c < sources; c++) {
+            const struct sgx535_fs_instruction *src = &fs->ir[in->src[c]];
+            dependency[i] |= dependency[in->src[c]];
+            if (src->op == SGX535_FS_INPUT) {
+                last_input[src->index] =
+                    MAX2(last_input[src->index], in->op == SGX535_FS_OUTPUT ? fs->count : i);
+                iterated[src->index] |= in->op != SGX535_FS_TEX;
+            }
+        }
+        const bool gradient = in->op == SGX535_FS_DDX || in->op == SGX535_FS_DDY;
+        if ((gradient && (dependency[i] & SAMPLE)) || (in->op == SGX535_FS_TEX && dependency[i]))
+            return false;
+        dependency[i] |= in->op == SGX535_FS_TEX ? SAMPLE : gradient ? GRADIENT : 0;
+    }
+    if (first_sample < fs->count) {
+        bool reusable = false;
+        if (*position)
+            return false;
+        for (unsigned v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
+            reusable |=
+                iterated[v] && last_input[v] < first_sample && fs->key.varying[v].components >= 2;
+        if (!reusable)
+            return false;
+    }
+    return output == 15u;
+}
+
+static void unit_coordinates(struct poulsback_fragment *f);
 struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *nir,
                                                      bool packed_uniforms, const char **refusal)
 {
@@ -101,11 +318,16 @@ struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *ni
     *refusal = "memory";
     if (f && sgx535_fs_from_nir(nir, layout, &f->ir) == SGX535_FS_OK) {
         *refusal = slots(f);
-        /* fdsx and fdsy carry SYNCSTART, which hung the GPU on an smp: not
-         * until a derivative has run */
         for (uint32_t i = 0; !*refusal && i < f->ir.count; i++)
-            if (f->ir.ir[i].op == SGX535_FS_DDX || f->ir.ir[i].op == SGX535_FS_DDY)
-                *refusal = "derivatives";
+            if (f->ir.ir[i].op == SGX535_FS_DDX || f->ir.ir[i].op == SGX535_FS_DDY) {
+                const unsigned axes = window_derivative_nir(nir);
+                bool position;
+                if (axes && window_derivative_ir(&f->ir, &position))
+                    f->derivative_axes = (uint8_t)(axes | (position ? DERIVATIVE_POSITION : 0));
+                else
+                    *refusal = "derivatives";
+                break;
+            }
     } else if (f) {
         memcpy(reason, f->ir.reason, sizeof(reason));
         reason[sizeof(reason) - 1u] = 0;
@@ -115,6 +337,8 @@ struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *ni
         free(f);
         return NULL;
     }
+    poulsback_program_name(f->name, sizeof(f->name), "fragment", nir);
+    unit_coordinates(f);
     return f;
 }
 
@@ -125,7 +349,6 @@ struct poulsback_fragment *poulsback_fragment_create_load(void)
     if (!f)
         return NULL;
     in = f->ir.ir;
-    /* TC0's s and t, unit 0 read there, its four channels the colour */
     in[0] = (struct sgx535_fs_instruction){.op = SGX535_FS_INPUT, .comp = 0};
     in[1] = (struct sgx535_fs_instruction){.op = SGX535_FS_INPUT, .comp = 1};
     in[2] = (struct sgx535_fs_instruction){
@@ -145,6 +368,139 @@ struct poulsback_fragment *poulsback_fragment_create_load(void)
     return f;
 }
 
+/* The inverse of the physical volume's Y/X/Z order. */
+static uint16_t slice_emit(struct sgx535_fs_nir *ir, struct sgx535_fs_instruction instruction)
+{
+    uint16_t n = (uint16_t)ir->count++;
+    ir->ir[n] = instruction;
+    return n;
+}
+static uint16_t slice_const(struct sgx535_fs_nir *ir, float value)
+{
+    return slice_emit(ir,
+                      (struct sgx535_fs_instruction){.op = SGX535_FS_CONST, .imm = bits(value)});
+}
+static uint16_t slice_op(struct sgx535_fs_nir *ir, uint8_t op, uint16_t a, uint16_t b, uint16_t c)
+{
+    return slice_emit(ir, (struct sgx535_fs_instruction){.op = op, .src = {a, b, c}});
+}
+static bool slice_shape(uint32_t px, uint32_t py, uint32_t pz, uint32_t width, uint32_t height,
+                        uint32_t slice)
+{
+    return px && py && pz && px <= 128 && py <= 128 && pz <= 128 && !(px & (px - 1u)) &&
+           !(py & (py - 1u)) && !(pz & (pz - 1u)) && width && width <= px && height &&
+           height <= py && slice < pz;
+}
+static void slice_output(struct poulsback_fragment *f, uint16_t x, uint16_t y, uint16_t z,
+                         uint8_t dimension)
+{
+    struct sgx535_fs_nir *ir = &f->ir;
+    const uint16_t tex = slice_emit(
+        ir,
+        (struct sgx535_fs_instruction){.op = SGX535_FS_TEX, .dim = dimension, .src = {x, y, z}});
+    uint16_t channels[4];
+    for (uint16_t c = 0; c < 4; c++)
+        channels[c] = slice_emit(ir, (struct sgx535_fs_instruction){
+                                         .op = SGX535_FS_TEXC, .comp = (uint8_t)c, .src = {tex}});
+    for (uint16_t c = 0; c < 4; c++)
+        slice_emit(ir, (struct sgx535_fs_instruction){
+                           .op = SGX535_FS_OUTPUT, .index = c, .src = {channels[c]}});
+    ir->sampler_mask = 1;
+    slots(f);
+}
+struct poulsback_fragment *poulsback_fragment_create_slice_load(uint32_t px, uint32_t py,
+                                                                uint32_t pz, uint32_t width,
+                                                                uint32_t height, uint32_t slice)
+{
+    struct poulsback_fragment *f;
+    struct sgx535_fs_nir *ir;
+    uint16_t x, y, z;
+    if (!slice_shape(px, py, pz, width, height, slice))
+        return NULL;
+    f = calloc(1, sizeof(*f));
+    if (!f)
+        return NULL;
+    ir = &f->ir;
+    x = slice_emit(ir, (struct sgx535_fs_instruction){.op = SGX535_FS_INPUT, .comp = 0});
+    y = slice_emit(ir, (struct sgx535_fs_instruction){.op = SGX535_FS_INPUT, .comp = 1});
+    x = slice_op(ir, SGX535_FS_MUL, x, slice_const(ir, (float)width / (float)px), 0);
+    y = slice_op(ir, SGX535_FS_MUL, y, slice_const(ir, (float)height / (float)py), 0);
+    z = slice_const(ir, ((float)slice + .5f) / (float)pz);
+    ir->key.varying[0] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
+    ir->varying_location[0] = VARYING_SLOT_VAR0;
+    slice_output(f, x, y, z, 3);
+    return f;
+}
+
+struct poulsback_fragment *poulsback_fragment_create_slice(uint32_t px, uint32_t py, uint32_t pz,
+                                                           uint32_t width, uint32_t height,
+                                                           uint32_t slice, bool preserve,
+                                                           uint32_t end_row)
+{
+    uint8_t axes[21], bits_of_axis[21];
+    uint32_t n, raw_width, raw_height, count = 0;
+    uint16_t x, y, q, axis[3];
+    struct poulsback_fragment *f;
+    struct sgx535_fs_nir *ir;
+    if (!slice_shape(px, py, pz, width, height, slice))
+        return NULL;
+    n = px * py * pz;
+    raw_width = n < 2048u ? n : 2048u;
+    raw_height = n / raw_width;
+    if (!end_row || end_row > raw_height)
+        return NULL;
+    for (unsigned bit = 0; bit < 7; bit++) {
+        if ((1u << bit) < py)
+            axes[count] = 1, bits_of_axis[count++] = (uint8_t)bit;
+        if ((1u << bit) < px)
+            axes[count] = 0, bits_of_axis[count++] = (uint8_t)bit;
+        if ((1u << bit) < pz)
+            axes[count] = 2, bits_of_axis[count++] = (uint8_t)bit;
+    }
+    f = calloc(1, sizeof(*f));
+    if (!f)
+        return NULL;
+    ir = &f->ir;
+    x = slice_emit(
+        ir, (struct sgx535_fs_instruction){.op = SGX535_FS_SYSTEM, .index = SGX535_FS_FRAG_X});
+    y = slice_emit(
+        ir, (struct sgx535_fs_instruction){.op = SGX535_FS_SYSTEM, .index = SGX535_FS_FRAG_Y});
+    uint16_t minus = slice_const(ir, -1.0f), half = slice_const(ir, .5f);
+    uint16_t fractional = slice_op(ir, SGX535_FS_FRACT, x, 0, 0);
+    x = slice_op(ir, SGX535_FS_MAD, fractional, minus, x);
+    y = slice_op(ir, SGX535_FS_MAD, y, minus, slice_const(ir, (float)end_row));
+    fractional = slice_op(ir, SGX535_FS_FRACT, y, 0, 0);
+    y = slice_op(ir, SGX535_FS_MAD, fractional, minus, y);
+    q = slice_op(ir, SGX535_FS_MAD, y, slice_const(ir, (float)raw_width), x);
+    axis[0] = axis[1] = axis[2] = slice_const(ir, 0.0f);
+    for (unsigned bit = count; bit-- > 0;) {
+        const uint16_t flag =
+            slice_op(ir, SGX535_FS_SGE, q, slice_const(ir, (float)(1u << bit)), 0);
+        const unsigned a = axes[bit];
+        q = slice_op(ir, SGX535_FS_MAD, flag, slice_const(ir, -(float)(1u << bit)), q);
+        axis[a] = slice_op(ir, SGX535_FS_MAD, flag,
+                           slice_const(ir, (float)(1u << bits_of_axis[bit])), axis[a]);
+    }
+    if (!preserve) {
+        uint16_t bad = slice_op(ir, SGX535_FS_SNE, axis[2], slice_const(ir, (float)slice), 0);
+        const uint16_t bad_x =
+            slice_op(ir, SGX535_FS_SGE, axis[0], slice_const(ir, (float)width), 0);
+        const uint16_t bad_y =
+            slice_op(ir, SGX535_FS_SGE, axis[1], slice_const(ir, (float)height), 0);
+        bad = slice_op(ir, SGX535_FS_MAX, bad, bad_x, 0);
+        bad = slice_op(ir, SGX535_FS_MAX, bad, bad_y, 0);
+        slice_emit(ir, (struct sgx535_fs_instruction){.op = SGX535_FS_KILL, .src = {bad}});
+    }
+    x = slice_op(ir, SGX535_FS_ADD, axis[0], half, 0);
+    x = slice_op(ir, SGX535_FS_MUL, x, slice_const(ir, 1.0f / (float)(preserve ? px : width)), 0);
+    y = slice_op(ir, SGX535_FS_ADD, axis[1], half, 0);
+    y = slice_op(ir, SGX535_FS_MUL, y, slice_const(ir, 1.0f / (float)(preserve ? py : height)), 0);
+    uint16_t z = slice_op(ir, SGX535_FS_ADD, axis[2], half, 0);
+    z = slice_op(ir, SGX535_FS_MUL, z, slice_const(ir, 1.0f / (float)pz), 0);
+    slice_output(f, x, y, z, preserve ? 3 : 2);
+    return f;
+}
+
 void poulsback_fragment_destroy(struct poulsback_fragment *f)
 {
     for (uint32_t i = 0; f && i < VARIANTS; i++)
@@ -157,7 +513,323 @@ bool poulsback_fragment_reads_color(const struct poulsback_fragment *f)
     return f->color >= 0;
 }
 
+bool poulsback_fragment_reads_point_coord(const struct poulsback_fragment *f)
+{
+    return f->ir.key.varying[0].components && f->ir.varying_location[0] == VARYING_SLOT_PNTC;
+}
 
+uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f)
+{
+    return f->loop;
+}
+
+bool poulsback_fragment_loop_truncated(const struct poulsback_fragment *f, uint32_t cap,
+                                       const void *cb, uint32_t bytes, const char **name)
+{
+    *name = f->name;
+    return sgx535_loop_truncated(&f->ir.trips, cap, cb, bytes / 4u);
+}
+
+bool poulsback_fragment_unrolled(const struct poulsback_fragment *f)
+{
+    return f->ir.unrolled;
+}
+
+/* Whether IN is a 2D read at the implicit LOD, without offset or projector, at one smooth varying's
+ * components 0 and 1, or (*PAIR 1) 2 and 3, a coordinate the linker packed there and USE issues. */
+static bool coordinate_read(const struct poulsback_fragment *f,
+                            const struct sgx535_fs_instruction *in, unsigned *pair)
+{
+    uint32_t v;
+    return sgx535_fs_pair_read(f->ir.ir, in, &v, pair) &&
+           f->ir.key.varying[v].interp == SGX535_FS_SMOOTH;
+}
+static bool direct_read(const struct poulsback_fragment *f, const struct sgx535_fs_instruction *in)
+{
+    unsigned pair;
+    return coordinate_read(f, in, &pair) && !pair;
+}
+
+int poulsback_fragment_unit_varying(const struct poulsback_fragment *f, unsigned unit,
+                                    uint32_t *readers)
+{
+    const struct sgx535_fs_instruction *ir = f->ir.ir;
+    int v = -1;
+    *readers = 0;
+    for (uint32_t i = 0; i < f->ir.count; i++) {
+        const struct sgx535_fs_instruction *in = &ir[i];
+        if (in->op != SGX535_FS_TEX || in->index != unit)
+            continue;
+        if (!direct_read(f, in) || (v >= 0 && v != ir[in->src[0]].index))
+            return -1;
+        v = ir[in->src[0]].index;
+    }
+    /* every other use must be such a read; a split pair's second slot is no coordinate of its
+     * own */
+    uint32_t pairs;
+    /* such a slot is no input of the program's own */
+    return v < 0 || f->ir.varying_component[v] || ((f->twins | f->scaled) >> v & 1u) ||
+                   !poulsback_fragment_varying_readers(f, (uint32_t)v, readers, &pairs) ||
+                   pairs != 1u
+               ? -1
+               : f->ir.varying_location[v];
+}
+
+bool poulsback_fragment_varying_readers(const struct poulsback_fragment *f, uint32_t v,
+                                        uint32_t *readers, uint32_t *pairs)
+{
+    const struct sgx535_fs_instruction *ir = f->ir.ir;
+    *readers = *pairs = 0;
+    for (uint32_t i = 0; i < f->ir.count; i++) {
+        const struct sgx535_fs_instruction *in = &ir[i];
+        for (unsigned k = 0; k < sgx535_fs_sources(in); k++) {
+            const struct sgx535_fs_instruction *x = &ir[in->src[k]];
+            unsigned pair;
+            if (x->op != SGX535_FS_INPUT || x->index != v)
+                continue;
+            if (k > 1 || !coordinate_read(f, in, &pair))
+                return false;
+            *readers |= 1u << in->index;
+            *pairs |= 1u << pair;
+        }
+    }
+    return true;
+}
+
+/* The coordinate of IN, a 2D read at the implicit LOD, into *C: a smooth slot's components 0 and 1,
+ * unchanged or each times a uniform dword. */
+static bool read_coordinate(const struct sgx535_fs_nir *ir, const struct sgx535_fs_instruction *in,
+                            struct poulsback_fragment_coordinate *c)
+{
+    if (in->op != SGX535_FS_TEX || in->dim != 2 || in->comp != SGX535_FS_TEX_IMPLICIT ||
+        in->mod[0] || in->mod[1] || in->imm)
+        return false;
+    memset(c, 0, sizeof(*c));
+    for (unsigned k = 0; k < 2u; k++) {
+        const struct sgx535_fs_instruction *x = &ir->ir[in->src[k]], *input = x, *uniform = NULL;
+        if (x->op == SGX535_FS_MUL && !x->mod[0] && !x->mod[1]) {
+            const unsigned a = ir->ir[x->src[0]].op == SGX535_FS_INPUT ? 0u : 1u;
+            input = &ir->ir[x->src[a]], uniform = &ir->ir[x->src[1u - a]];
+            if (uniform->op != SGX535_FS_UNIFORM || uniform->comp)
+                return false;
+        }
+        if (input->op != SGX535_FS_INPUT || input->comp != k || (k && input->index != c->slot) ||
+            (k && (c->scale[0] == UINT16_MAX) != !uniform))
+            return false;
+        c->slot = (uint8_t)input->index;
+        c->scale[k] = uniform ? uniform->index : UINT16_MAX;
+    }
+    /* never gl_PointCoord, which the sprite fills in slot 0 alone, nor a colour */
+    const unsigned location = ir->varying_location[c->slot];
+    return ((location >= VARYING_SLOT_TEX0 && location <= VARYING_SLOT_TEX7) ||
+            location >= VARYING_SLOT_VAR0) &&
+           ir->key.varying[c->slot].interp == SGX535_FS_SMOOTH &&
+           !ir->key.varying[c->slot].packed && !ir->varying_component[c->slot] &&
+           !ir->guest[c->slot].component;
+}
+
+static void unit_coordinates(struct poulsback_fragment *f)
+{
+    uint32_t read = 0, bad = 0;
+    for (uint32_t i = 0; i < f->ir.count; i++) {
+        const struct sgx535_fs_instruction *in = &f->ir.ir[i];
+        struct poulsback_fragment_coordinate here;
+        if (in->op != SGX535_FS_TEX || in->index >= SGX535_FS_MAX_SAMPLERS)
+            continue;
+        const uint32_t bit = 1u << in->index;
+        if (!read_coordinate(&f->ir, in, &here) ||
+            (read & bit && memcmp(&here, &f->coordinate[in->index], sizeof(here))))
+            bad |= bit;
+        else
+            f->coordinate[in->index] = here;
+        read |= bit;
+    }
+    f->coordinate_units = read & ~bad;
+    f->twin_candidates = 0;
+    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++) {
+        const struct poulsback_fragment_coordinate *c = &f->coordinate[u];
+        bool shared = false;
+        for (uint32_t w = 0; w < SGX535_FS_MAX_SAMPLERS; w++)
+            shared |= w != u && f->coordinate_units >> w & 1u && f->coordinate[w].slot == c->slot &&
+                      f->coordinate[w].scale[0] == UINT16_MAX;
+        if (f->coordinate_units >> u & 1u && (c->scale[0] != UINT16_MAX || shared))
+            f->twin_candidates |= 1u << u;
+    }
+}
+
+bool poulsback_fragment_unit_coordinate(const struct poulsback_fragment *f, unsigned unit,
+                                        struct poulsback_fragment_coordinate *c)
+{
+    if (unit >= SGX535_FS_MAX_SAMPLERS || !(f->coordinate_units >> unit & 1u))
+        return false;
+    *c = f->coordinate[unit];
+    return true;
+}
+
+uint32_t poulsback_fragment_twin_candidates(const struct poulsback_fragment *f)
+{
+    return f->twin_candidates;
+}
+
+bool poulsback_fragment_slot_scale(const struct poulsback_fragment *f, uint32_t slot,
+                                   uint16_t scale[2])
+{
+    if (!(f->scaled >> slot & 1u))
+        return false;
+    memcpy(scale, f->scale[slot], sizeof(f->scale[slot]));
+    return true;
+}
+
+static bool slot_live(const struct sgx535_fs_nir *ir, uint32_t v)
+{
+    bool live[SGX535_FS_MAX_INSTRUCTIONS] = {false};
+    for (uint32_t i = ir->count; i-- > 0;) {
+        const struct sgx535_fs_instruction *in = &ir->ir[i];
+        live[i] |=
+            !(in->op <= SGX535_FS_SEL || in->op == SGX535_FS_TEX || in->op == SGX535_FS_TEXC ||
+              in->op == SGX535_FS_TEXSIZE || in->op == SGX535_FS_FETCH ||
+              in->op == SGX535_FS_FETCHC || in->op == SGX535_FS_LOAD);
+        if (!live[i])
+            continue;
+        if (in->op == SGX535_FS_INPUT && in->index == v)
+            return true;
+        for (unsigned k = 0; k < sgx535_fs_sources(in); k++)
+            if (in->src[k] < i)
+                live[in->src[k]] = true;
+    }
+    return false;
+}
+
+static void drop_slot(struct poulsback_fragment *n, uint32_t s)
+{
+    struct sgx535_fs_nir *ir = &n->ir;
+    const uint32_t low = (1u << s) - 1u;
+    for (uint32_t u = s; u + 1u < SGX535_FS_MAX_VARYINGS; u++) {
+        ir->key.varying[u] = ir->key.varying[u + 1u];
+        ir->varying_location[u] = ir->varying_location[u + 1u];
+        ir->varying_component[u] = ir->varying_component[u + 1u];
+        ir->guest[u] = ir->guest[u + 1u];
+        memcpy(n->scale[u], n->scale[u + 1u], sizeof(n->scale[u]));
+    }
+    ir->key.varying[SGX535_FS_MAX_VARYINGS - 1u] = (struct sgx535_fs_varying){0};
+    n->twins = (n->twins & low) | (n->twins >> (s + 1u)) << s;
+    n->scaled = (n->scaled & low) | (n->scaled >> (s + 1u)) << s;
+    for (uint32_t i = 0; i < ir->count; i++)
+        if (ir->ir[i].op == SGX535_FS_INPUT && ir->ir[i].index > s)
+            ir->ir[i].index--;
+}
+
+struct poulsback_fragment *
+poulsback_fragment_create_twins(const struct poulsback_fragment *f,
+                                const uint8_t group[SGX535_FS_MAX_SAMPLERS])
+{
+    struct poulsback_fragment_coordinate at[SGX535_FS_MAX_SAMPLERS + 1u];
+    uint32_t units[SGX535_FS_MAX_SAMPLERS + 1u] = {0}, reads = 0, groups = 0;
+    uint8_t slot_of[SGX535_FS_MAX_SAMPLERS + 1u];
+    if (f->derivative_axes || f->twins || f->scaled)
+        return NULL;
+    for (unsigned u = 0; u < SGX535_FS_MAX_SAMPLERS; u++) {
+        struct poulsback_fragment_coordinate c;
+        const unsigned g = group[u];
+        if (!g)
+            continue;
+        if (g > SGX535_FS_MAX_SAMPLERS || !poulsback_fragment_unit_coordinate(f, u, &c) ||
+            (units[g] && memcmp(&at[g], &c, sizeof(c))))
+            return NULL;
+        groups += !units[g];
+        at[g] = c, units[g] |= 1u << u;
+    }
+    for (uint32_t i = 0; i < f->ir.count; i++)
+        reads += f->ir.ir[i].op == SGX535_FS_TEX;
+    /* room for a slot and an iteration each */
+    if (!groups || f->tcs + groups > SGX535_FS_MAX_VARYINGS ||
+        f->tcs + groups > SGX535_VERTEX_TCS ||
+        f->tcs + groups + 1u + reads > SGX535_FS_MAX_ITERATIONS ||
+        f->ir.count + 2u * groups > SGX535_FS_MAX_INSTRUCTIONS)
+        return NULL;
+    struct poulsback_fragment *n = calloc(1, sizeof(*n));
+    if (!n)
+        return NULL;
+    struct sgx535_fs_nir *ir = &n->ir;
+    *ir = f->ir;
+    const uint16_t shift = (uint16_t)(2u * groups);
+    memmove(&ir->ir[shift], ir->ir, ir->count * sizeof(ir->ir[0]));
+    ir->count += shift;
+    for (uint32_t i = shift; i < ir->count; i++)
+        for (unsigned k = 0; k < sgx535_fs_sources(&ir->ir[i]); k++)
+            ir->ir[i].src[k] = (uint16_t)(ir->ir[i].src[k] + shift);
+    uint32_t s = f->tcs, j = 0;
+    for (unsigned g = 1; g <= SGX535_FS_MAX_SAMPLERS; g++) {
+        if (!units[g])
+            continue;
+        slot_of[g] = (uint8_t)s;
+        for (uint8_t k = 0; k < 2u; k++)
+            ir->ir[2u * j + k] = (struct sgx535_fs_instruction){
+                .op = SGX535_FS_INPUT, .comp = k, .index = (uint16_t)s};
+        for (uint32_t i = shift; i < ir->count; i++)
+            if (ir->ir[i].op == SGX535_FS_TEX && units[g] >> ir->ir[i].index & 1u)
+                ir->ir[i].src[0] = (uint16_t)(2u * j), ir->ir[i].src[1] = (uint16_t)(2u * j + 1u);
+        ir->key.varying[s] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
+        ir->varying_location[s] = ir->varying_location[at[g].slot];
+        ir->varying_component[s] = 0;
+        ir->guest[s] = (struct sgx535_fs_guest){0, 0};
+        n->twins |= 1u << s;
+        if (at[g].scale[0] != UINT16_MAX) {
+            n->scaled |= 1u << s;
+            memcpy(n->scale[s], at[g].scale, sizeof(n->scale[s]));
+        }
+        s++, j++;
+    }
+    /* A slot whose every read moved gives its place to its first own coordinate. */
+    for (unsigned g = SGX535_FS_MAX_SAMPLERS; g >= 1u; g--) {
+        const uint32_t v = units[g] ? at[g].slot : 0u;
+        bool first = units[g] != 0;
+        for (unsigned h = 1; first && h < g; h++)
+            first = !units[h] || at[h].slot != v;
+        if (!first || slot_live(ir, v))
+            continue;
+        const uint32_t own = slot_of[g];
+        for (uint32_t i = 0; i < ir->count; i++) {
+            struct sgx535_fs_instruction *x = &ir->ir[i];
+            if (x->op == SGX535_FS_INPUT && x->index == v)
+                *x = (struct sgx535_fs_instruction){.op = SGX535_FS_CONST};
+            else if (x->op == SGX535_FS_INPUT && x->index == own)
+                x->index = (uint16_t)v;
+        }
+        ir->key.varying[v] = ir->key.varying[own];
+        n->scaled = (n->scaled & ~(1u << v)) | (n->scaled >> own & 1u) << v;
+        memcpy(n->scale[v], n->scale[own], sizeof(n->scale[v]));
+        drop_slot(n, own);
+    }
+    n->tcs = 0;
+    slots(n);
+    return n;
+}
+
+bool poulsback_fragment_unit_slots(const struct poulsback_fragment *f, unsigned unit,
+                                   uint32_t *slots)
+{
+    const struct sgx535_fs_instruction *ir = f->ir.ir;
+    *slots = 0;
+    for (uint32_t i = 0; i < f->ir.count; i++) {
+        const struct sgx535_fs_instruction *in = &ir[i];
+        uint32_t v;
+        unsigned pair;
+        if (in->op != SGX535_FS_TEX || in->index != unit)
+            continue;
+        if (!sgx535_fs_pair_read(ir, in, &v, &pair) ||
+            f->ir.key.varying[v].interp != SGX535_FS_SMOOTH)
+            return false;
+        *slots |= 1u << v;
+    }
+    return true;
+}
+
+uint32_t poulsback_fragment_folds(const struct poulsback_fragment *f,
+                                  struct sgx535_fs_fold out[SGX535_FS_FOLDS])
+{
+    return sgx535_fs_fold_candidates(f->ir.ir, f->ir.count, out);
+}
 uint32_t poulsback_fragment_samplers(const struct poulsback_fragment *f)
 {
     return f->ir.sampler_mask;
@@ -168,21 +840,94 @@ uint32_t poulsback_fragment_tcs(const struct poulsback_fragment *f,
 {
     for (uint32_t v = 0; v < f->tcs; v++)
         tc[v] = (struct sgx535_vertex_tc){
-            f->ir.varying_location[v], (int)v == f->color ? 4u : f->ir.key.varying[v].components};
+            .location = (uint16_t)(f->ir.varying_location[v] |
+                                   (f->ir.varying_component[v] ? SGX535_VERTEX_FROM_Z : 0u) |
+                                   (f->twins >> v & 1u ? SGX535_VERTEX_TWIN : 0u)),
+            .components = (int)v == f->color ? 4u : f->ir.key.varying[v].components,
+            .guest = f->ir.guest[v].location,
+            .guest_component = f->ir.guest[v].component};
     return f->tcs;
 }
 
-/* The body for a FLAT or smooth colour and the sampler forms SAMPLER (the
- * units read), from the cache or compiled into its least recently used
- * slot. */
-static struct body *body(struct poulsback_fragment *f, bool flat,
+/* Applied twice it restores the IR. The program object is its context's alone. */
+static void swap_rb_outputs(struct poulsback_fragment *f)
+{
+    for (uint32_t i = 0; i < f->ir.count; i++)
+        if (f->ir.ir[i].op == SGX535_FS_OUTPUT &&
+            (f->ir.ir[i].index == SGX535_FS_COLOR_R || f->ir.ir[i].index == SGX535_FS_COLOR_B))
+            f->ir.ir[i].index =
+                (uint16_t)(SGX535_FS_COLOR_R + SGX535_FS_COLOR_B - f->ir.ir[i].index);
+}
+/* SWAP_RB: COLOR0's R and B outputs trade places, at no instruction, for a target whose tile holds
+ * them exchanged. A fogged colour then takes the F32 fog. */
+static enum sgx535_fs_status body_compile(struct poulsback_fragment *f,
+                                          const struct sgx535_fs_key *key, bool swap_rb,
+                                          struct sgx535_fs_program *out)
+{
+    poulsback_metrics_compiled(POULSBACK_METRICS_FS_BODY);
+    /* In place and put back: a copy could fail for memory and be cached as the key's refusal. */
+    if (swap_rb)
+        swap_rb_outputs(f);
+    const enum sgx535_fs_status status = sgx535_fs_compile(f->ir.ir, f->ir.count, key, out);
+    if (swap_rb)
+        swap_rb_outputs(f);
+    /* a looped body without its truncation witness stays silent past its cap: counted */
+    if (status == SGX535_FS_OK && out->unwitnessed)
+        poulsback_metrics_loop_unwitnessed();
+    return status;
+}
+/* COL0 as one U8 dword from the vertex's BASE colour (V0; USECOLFLOAT clear, EMGD's 0x0dc0a00f) in
+ * place of four F32 words through TC0: B takes that body when it compiles no longer and no wider
+ * than the F32 one. Only a clamped colour (GL 2.1 2.14.9) that is the first varying, whose place
+ * after POSITION is the BASE colour's. V0's U8 conversion rounds one step apart from PCKU8F32 at
+ * some values, so a colour that reaches COLOR0 alone, or a chain scaled by 4 or 8, keeps F32. Only
+ * the layouts read back on both devices pack: a smooth V0 as the first issue and nothing but
+ * texture reads after it, each right after the one before (one texel, with or without the alpha
+ * test's ZABS, and two texels, read back with the view model's chain, where EMGD issues texture 0
+ * with V0; docs/internals/compiler/index.md). Not known: where the issue after a flat V0 lands
+ * (docs/internals/compiler/fragment.md#packed-col0). Not measured: an F32 coordinate after V0. Both
+ * stay F32. */
+static void body_packed(struct poulsback_fragment *f, const struct sgx535_fs_key *f32, bool swap_rb,
+                        struct body *b)
+{
+    struct sgx535_fs_key key = *f32;
+    struct sgx535_fs_program *p = malloc(sizeof(*p));
+    if (!p || key.varying[0].components != 4u || key.varying[0].interp != SGX535_FS_SMOOTH) {
+        free(p);
+        return;
+    }
+    key.varying[0].packed = SGX535_FS_PACKED_V0;
+    key.unorm &= (uint16_t)~1u;
+    bool proven = body_compile(f, &key, swap_rb, p) == SGX535_FS_OK &&
+                  (p->color_form == SGX535_FS_COLOR_WORD ||
+                   (p->color_form == SGX535_FS_COLOR_CHAINED_WORD && p->color_scale <= 2u &&
+                    p->color_pre.opcode == SGX535_USE_SOP2)) &&
+                  p->color_word.opcode == SGX535_USE_SOP2 &&
+                  p->instruction_count <= b->program.instruction_count &&
+                  p->primary <= b->program.primary;
+    for (uint32_t i = 0; proven && i < p->iteration_count; i++)
+        proven = p->iteration[i].texture ||
+                 (i == 0 && (p->iteration[i].douti >> 12 & 15u) == SGX535_FS_PACKED_V0);
+    if (proven) {
+        b->program = *p;
+        b->packed = true;
+    }
+    free(p);
+}
+
+static struct body *body(struct poulsback_fragment *f, bool flat, bool clamped, uint16_t routed,
+                         uint16_t unorm_uniform, uint16_t unorm_fog, uint16_t zero_uniforms,
+                         bool color_matrix_f16, bool alpha_dead, bool swap_rb, bool frag_origin,
                          const struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS])
 {
     struct sgx535_fs_key key;
     struct body *b = &f->body[0];
     for (uint32_t i = 0; i < BODIES; i++) {
         struct body *x = &f->body[i];
-        if (x->id && x->flat == flat &&
+        if (x->id && x->flat == flat && x->clamped == clamped && x->routed == routed &&
+            x->unorm_uniform == unorm_uniform && x->unorm_fog == unorm_fog &&
+            x->zero_uniforms == zero_uniforms && x->color_matrix_f16 == color_matrix_f16 &&
+            x->alpha_dead == alpha_dead && x->swap_rb == swap_rb && x->frag_origin == frag_origin &&
             !memcmp(x->sampler, sampler, SGX535_FS_MAX_SAMPLERS * sizeof(*sampler))) {
             x->used = ++f->uses;
             return x;
@@ -190,26 +935,68 @@ static struct body *body(struct poulsback_fragment *f, bool flat,
         if (!x->id ? b->id != 0 : b->id && x->used < b->used)
             b = x;
     }
-    b->id = next_id(), b->used = ++f->uses, b->flat = flat, b->refusal = NULL;
+    b->id = next_id(), b->used = ++f->uses, b->flat = flat, b->clamped = clamped, b->refusal = NULL;
+    b->routed = routed;
+    b->unorm_uniform = unorm_uniform, b->unorm_fog = unorm_fog, b->zero_uniforms = zero_uniforms;
+    b->color_matrix_f16 = color_matrix_f16, b->alpha_dead = alpha_dead, b->swap_rb = swap_rb;
+    b->frag_origin = frag_origin;
     memcpy(b->sampler, sampler, SGX535_FS_MAX_SAMPLERS * sizeof(*sampler));
     key = f->ir.key;
     if (f->color >= 0) {
         key.varying[f->color].interp = flat ? SGX535_FS_FLAT : SGX535_FS_SMOOTH;
         key.varying[f->color].packed = 0;
+        /* a clamped colour has the target's 8-bit precision: the backend may keep it in bytes */
+        key.unorm = (uint16_t)(clamped ? 1u << f->color : 0u);
     }
+    /* The secondary and back colours follow the shade model too; one the program declares flat
+     * stays flat. */
+    for (uint32_t v = 0; flat && v < SGX535_FS_MAX_VARYINGS; v++)
+        if (f->colors >> v & 1u)
+            key.varying[v].interp = SGX535_FS_FLAT;
+    /* Alike on every vertex: any provoking vertex gives the same value
+     * (docs/internals/mesa/draw-state.md#constants-flat-shading-and-ownership). */
+    for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
+        if (routed >> v & 1u)
+            key.varying[v].interp = SGX535_FS_FLAT;
+    key.unorm_uniform = unorm_uniform;
+    key.unorm_channels = unorm_uniform ? f->color_channels : 0u;
+    key.unorm_fog = unorm_fog;
+    key.zero_uniforms = zero_uniforms;
+    key.color_matrix_f16 = color_matrix_f16;
+    key.alpha_dead = alpha_dead;
+    key.frag_origin = frag_origin;
     memcpy(key.sampler, sampler, sizeof(key.sampler));
-    if (sgx535_fs_compile(f->ir.ir, f->ir.count, &key, &b->program) != SGX535_FS_OK)
+    b->packed = false;
+    if (body_compile(f, &key, swap_rb, &b->program) != SGX535_FS_OK)
         b->refusal = b->program.reason ? b->program.reason : "the backend";
+    else if (clamped && f->color == 0)
+        body_packed(f, &key, swap_rb, b);
     return b;
 }
 
-/* The body linked for KEY, from the cache or linked into its least recently
- * used slot; NULL without memory. A refused link is cached with its reason. */
+/* NULL, or why a draw cannot use the link. *FIT: refused for its size. */
+static const char *link_variant(const struct body *b, const struct sgx535_fs_epilogue_key *key,
+                                struct sgx535_fs_variant *out, bool *fit)
+{
+    const enum sgx535_fs_status status = sgx535_fs_link(&b->program, key, out);
+    *fit = status == SGX535_FS_ERR_LIMIT;
+    if (status != SGX535_FS_OK)
+        return out->reason ? out->reason : "the epilogue";
+    *fit = out->iteration_count > POULSBACK_FRAME_FRAGMENT_ITERATIONS ||
+           pixel_pds_outputs(out) > PIXEL_PDS_OUTPUTS;
+    return out->iteration_count > POULSBACK_FRAME_FRAGMENT_ITERATIONS
+               ? "more iterations than the frame's pixel PDS takes"
+           : *fit ? "more outputs than the frame's pixel PDS takes"
+                  : NULL;
+}
+
+/* NULL: no memory. A refused link is cached with its reason. */
 static struct variant *variant(struct poulsback_fragment *f, const struct body *b,
                                const struct sgx535_fs_epilogue_key *key)
 {
     struct variant *v;
     uint32_t slot = 0;
+    bool fit;
     for (uint32_t i = 0; i < VARIANTS; i++) {
         v = f->variant[i];
         if (v && v->body == b->id && !memcmp(&v->key, key, sizeof(*key))) {
@@ -223,14 +1010,41 @@ static struct variant *variant(struct poulsback_fragment *f, const struct body *
         return NULL;
     v = f->variant[slot];
     *v = (struct variant){b->id, *key, next_id(), ++f->uses, NULL, {{0}}};
-    if (sgx535_fs_link(&b->program, key, &v->linked) != SGX535_FS_OK)
-        v->refusal = v->linked.reason ? v->linked.reason : "the epilogue";
-    else if (v->linked.iteration_count > POULSBACK_FRAME_FRAGMENT_ITERATIONS)
-        v->refusal = "more iterations than the frame's pixel PDS takes";
+    v->refusal = link_variant(b, key, &v->linked, &fit);
+    /* The stencil-update erratum's variant never refuses a draw for its size: a program without
+     * room for the ZABS issue links without the bit. */
+    if (v->refusal && fit && key->stencil_pt) {
+        struct sgx535_fs_epilogue_key plain = *key;
+        plain.stencil_pt = 0;
+        v->refusal = link_variant(b, &plain, &v->linked, &fit);
+    }
+    if (key->stencil_pt && !v->refusal && !v->linked.stencil_pt)
+        POULSBACK_TRACE("fs: the stencil-update erratum's variant is not used for variant %llu\n",
+                        (unsigned long long)v->id);
+    if (!v->refusal && poulsback_trace_on()) {
+        const uint32_t *w = v->linked.words, n = 2u * v->linked.instruction_count;
+        fprintf(stderr,
+                "poulsback trace: fs: variant %llu%s: blend %u alpha test %u logic %u "
+                "stencil_pt %u target %u colormask %x, %u instructions:",
+                (unsigned long long)v->id, b->alpha_dead ? " (alpha-dead body)" : "", key->blend,
+                key->alpha_test, key->logic, key->stencil_pt, key->target, key->colormask, n / 2u);
+        for (uint32_t k = 0; k < n; k += 2u)
+            fprintf(stderr, " %08x:%08x", w[k], w[k + 1u]);
+        fputc('\n', stderr);
+    }
     return v;
 }
 
-/* The SECONDARY word of constant K for S, false when a draw cannot supply it. */
+bool poulsback_fragment_gamma_canonical(const struct poulsback_fragment_texture *t)
+{
+    return !t->plane_bytes && t->width && t->height && t->width <= SGX535_TEXTURE_MAX_SIZE &&
+           t->height <= SGX535_TEXTURE_MAX_SIZE && t->words[0] == 0x0bfe0090u &&
+           t->words[1] ==
+               ((uint32_t)SGX535_TEXTYPE_STRIDE << 29 | (uint32_t)SGX535_TEXFORMAT_B8G8R8A8 << 24 |
+                (t->width - 1u) << 12 | (t->height - 1u));
+}
+
+/* False when a draw cannot supply constant K. */
 static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_fragment_state *s,
                      uint32_t *word)
 {
@@ -238,6 +1052,7 @@ static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_
     const uint32_t bytes = cb0 ? s->bytes : 0, height = s->height;
     const struct poulsback_fragment_texture *t;
     uint32_t u = 0, feedback[2];
+    struct sgx535_fs_feedback face;
     if ((k->kind == SGX535_FS_CONSTANT_UNIFORM || k->kind == SGX535_FS_CONSTANT_UNIFORM_INT ||
          k->kind == SGX535_FS_CONSTANT_UNIFORM_BOOL)) {
         if (k->value >= bytes / 4u)
@@ -257,11 +1072,51 @@ static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_
     case SGX535_FS_CONSTANT_UNIFORM_BOOL:
         *word = bits(u ? 1.0f : 0.0f);
         return true;
+    case SGX535_FS_CONSTANT_UNIFORM_U8X4: {
+        /* the blend colour's order: B8G8R8A8, R in byte 2 */
+        float c[4];
+        if (k->value > bytes / 4u || bytes / 4u - k->value < 4u)
+            return false;
+        memcpy(c, cb0 + 4u * k->value, sizeof(c));
+        *word = (uint32_t)float_to_ubyte(c[2]) | (uint32_t)float_to_ubyte(c[1]) << 8 |
+                (uint32_t)float_to_ubyte(c[0]) << 16 | (uint32_t)float_to_ubyte(c[3]) << 24;
+        return true;
+    }
+    case SGX535_FS_CONSTANT_UNIFORM_U8X1: {
+        float c;
+        if (k->value >= bytes / 4u)
+            return false;
+        memcpy(&c, cb0 + 4u * k->value, sizeof(c));
+        *word = (uint32_t)float_to_ubyte(c) * 0x01010101u;
+        return true;
+    }
+    case SGX535_FS_CONSTANT_UNIFORM_F16X2:
+        *word = 0;
+        for (unsigned half = 0; half < 2; half++) {
+            const uint32_t spec = k->value >> (16u * half) & 0xffffu;
+            uint32_t f = 0;
+            if (spec == SGX535_FS_F16_ONE)
+                f = 0x3c00u;
+            else if (spec != SGX535_FS_F16_ZERO) {
+                if (spec >= bytes / 4u)
+                    return false;
+                memcpy(&u, cb0 + 4u * spec, 4);
+                f = sgx535_fs_f32_to_f16(u);
+            }
+            *word |= f << (16u * half);
+        }
+        return true;
     case SGX535_FS_CONSTANT_LITERAL:
         *word = k->value;
         return true;
+    case SGX535_FS_CONSTANT_MEMORY_MASK: /* poulsback_fragment_memory */
+        *word = 0;
+        return true;
     case SGX535_FS_CONSTANT_FRAG_Y: /* the window: y = height - y */
         *word = bits((float)height);
+        return true;
+    case SGX535_FS_CONSTANT_FRAG_X:
+        *word = bits((float)s->frag_x);
         return true;
     case SGX535_FS_CONSTANT_FRAG_YSIGN:
         *word = bits(-1.0f);
@@ -270,28 +1125,168 @@ static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_
         *word = s->isp.front_ccw;
         return true;
     case SGX535_FS_CONSTANT_EPILOGUE:
-        sgx535_fs_feedback_words(&s->feedback, feedback);
+        face = s->feedback;
+        if (k->value >= SGX535_FS_FEEDBACK2) {
+            /* the second face's words: its reference and masks in the first's place */
+            face.stencil_ref = face.back_ref;
+            face.stencil_mask = face.back_mask;
+            face.stencil_writemask = face.back_writemask;
+        }
+        sgx535_fs_feedback_words(&face, feedback);
         *word = k->value == SGX535_FS_BLEND_COLOR ? s->blend_color
-                : k->value == SGX535_FS_FEEDBACK0 ? feedback[0]
-                                                  : feedback[1];
-        return k->value <= SGX535_FS_FEEDBACK1;
-    case SGX535_FS_CONSTANT_TEXTURE: /* sampler << 4 | plane << 2 | word: one plane */
+                : k->value == SGX535_FS_FEEDBACK0 || k->value == SGX535_FS_FEEDBACK2 ? feedback[0]
+                                                                                     : feedback[1];
+        return k->value <= SGX535_FS_FEEDBACK3;
+    case SGX535_FS_CONSTANT_TEXTURE_DECODE:
         t = s->texture[k->value >> 4 & 15u];
-        if (!t || k->value >> 2 & 3u || (k->value & 3u) > 2u)
+        if (!t || (k->value & 3u) > 2u)
             return false;
-        *word = t->words[k->value & 3u];
+        *word = t->words[k->value & 3u] &
+                ((k->value & 3u) ? UINT32_MAX : ~(UINT32_C(1) << 27 | UINT32_C(0xf) << 10));
         return true;
-    case SGX535_FS_CONSTANT_TEXSIZE: /* sampler << 2 | dimension: 2D, a depth of 1 */
+    case SGX535_FS_CONSTANT_TEXTURE_LEVEL0:
+        t = s->texture[k->value >> 4 & 15u];
+        if (!t || (k->value & 3u) > 2u)
+            return false;
+        *word =
+            (k->value & 3u) ? t->words[k->value & 3u] : sgx535_texture_word0_level0(t->words[0]);
+        return true;
+    case SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL:
+        t = s->texture[k->value >> 8 & 15u];
+        if (!t ||
+            (k->value >> 4 & 15u) >= (t->form.depth_levels    ? t->form.depth_levels
+                                      : t->form.volume_levels ? t->form.volume_levels
+                                                              : t->form.stride_levels) ||
+            (k->value & 3u) > 2u)
+            return false;
+        *word = t->level_words[k->value >> 4 & 15u][k->value >> 2 & 3u][k->value & 3u];
+        return true;
+    case SGX535_FS_CONSTANT_DEPTH_LEVEL_SIZE:
+    case SGX535_FS_CONSTANT_STRIDE_LEVEL_SIZE:
+        t = s->texture[k->value >> 8 & 15u];
+        if (!t || (k->value >> 1 & 127u) >= (k->kind == SGX535_FS_CONSTANT_DEPTH_LEVEL_SIZE
+                                                 ? t->form.depth_levels
+                                                 : t->form.stride_levels))
+            return false;
+        *word = t->level_size[k->value >> 1 & 127u][k->value & 1u];
+        return true;
+    case SGX535_FS_CONSTANT_TEXTURE_LOD:
+        t = s->texture[k->value >> 4 & 15u];
+        if (!t || (k->value & 3u) > 2u || !t->form.fractional_lod_clamp)
+            return false;
+        *word = t->lod_words[k->value & 3u];
+        return true;
+    case SGX535_FS_CONSTANT_COLOR_LOD:
+    case SGX535_FS_CONSTANT_STRIDE_LOD:
+    case SGX535_FS_CONSTANT_DEPTH_LOD:
+    case SGX535_FS_CONSTANT_BORDER: /* sampler << 2 | one of four F32 words */
+        t = s->texture[k->value >> 2 & 15u];
+        if (!t)
+            return false;
+        *word =
+            (k->kind == SGX535_FS_CONSTANT_DEPTH_LOD ? t->depth_lod
+             : k->kind == SGX535_FS_CONSTANT_COLOR_LOD || k->kind == SGX535_FS_CONSTANT_STRIDE_LOD
+                 ? t->color_lod
+                 : t->border)[k->value & 3u];
+        return true;
+    case SGX535_FS_CONSTANT_CUBE_SCALE: /* sampler << 5 | level << 1 | field */
+        t = s->texture[k->value >> 5 & 15u];
+        if (t && (k->value >> 1 & 15u) < t->form.padded_levels) {
+            *word = t->cube_scale[k->value >> 1 & 15u][k->value & 1u];
+            return true;
+        }
+        return false;
+    case SGX535_FS_CONSTANT_TEXTURE: /* sampler << 4 | plane << 2 | word */
+        t = s->texture[k->value >> 4 & 15u];
+        if (!t || (k->value >> 2 & 3u && !t->plane_bytes) || (k->value & 3u) > 2u)
+            return false;
+        if (t->form.result == SGX535_FS_RESULT_U16X4 && (k->value & 3u) == 0 &&
+            !poulsback_fragment_gamma_canonical(t))
+            return false;
+        /* a plane's words: the first's, its address PLANE steps on */
+        *word = t->words[k->value & 3u] +
+                ((k->value & 3u) == 2u ? (k->value >> 2 & 3u) * t->plane_bytes : 0u);
+        return true;
+    case SGX535_FS_CONSTANT_VOLUME_SCALE: {
+        t = s->texture[k->value >> 4 & 15u];
+        const unsigned axis = k->value >> 2 & 3u, part = k->value & 3u;
+        if (!t || axis >= 3 || !t->stored_size[axis])
+            return false;
+        const uint32_t logical[3] = {t->width, t->height, t->depth};
+        const float n = (float)logical[axis], p = (float)t->stored_size[axis];
+        *word = bits(part == 0   ? n / p
+                     : part == 1 ? 0.5f / p
+                     : part == 2 ? (n - 0.5f) / p
+                                 : 1.0f / p);
+        return true;
+    }
+    case SGX535_FS_CONSTANT_APRON: { /* sampler << 2 | axis << 1 | part */
+        t = s->texture[k->value >> 2 & 15u];
+        if (!t || !t->form.apron)
+            return false;
+        const unsigned axis = k->value >> 1 & 1u;
+        const uint32_t size = axis ? t->height : t->width;
+        const bool container = t->form.apron == SGX535_FS_APRON_CONTAINER;
+        const float n = (float)size, p = t->form.apron == SGX535_FS_APRON_COPY || container
+                                             ? (float)t->stored_size[axis]
+                                             : n;
+        /* 1/128 texel on a wrapped or folded axis; on one the unit clamps,
+         * sgx535_fs_npot_bias_steps / 1024 texel when NPOT, none when POT
+         * (docs/internals/mesa/resources.md#linear-coordinate-bias) */
+        const float bias = t->form.wrap[axis] != SGX535_FS_WRAP_HW ? 1.0f / 128.0f
+                           : !container && size & (size - 1u)
+                               ? (float)sgx535_fs_npot_bias_steps(size) / 1024.0f
+                               : 0.0f; /* a container's P is a power of two */
+        /* a copy's border is centred; a container's texels start at its corner */
+        *word = bits(k->value & 1u ? ((container ? 0.0f : (p - n) * 0.5f) + bias) / p : n / p);
+        return true;
+    }
+    case SGX535_FS_CONSTANT_TEXSIZE: /* sampler << 2 | dimension */
         t = s->texture[k->value >> 2 & 15u];
         if (!t)
             return false;
         *word = bits((float)((k->value & 3u) == 0   ? t->width
                              : (k->value & 3u) == 1 ? t->height
+                             : (k->value & 3u) == 2 ? MAX2(t->depth, 1u)
                                                     : 1u));
+        return true;
+    case SGX535_FS_CONSTANT_LOOP_CAP:
+        *word = sgx535_loop_cap_word(s->pixels, k->value);
+        return true;
+    case SGX535_FS_CONSTANT_LOCAL:   /* poulsback_fragment_local */
+    case SGX535_FS_CONSTANT_WITNESS: /* poulsback_fragment_witness */
+        *word = 0;
         return true;
     default:
         return false;
     }
+}
+
+bool poulsback_fragment_texture_constant(const struct poulsback_fragment_texture *t, uint32_t units,
+                                         uint32_t kind, uint32_t value, uint32_t *word)
+{
+    struct poulsback_fragment_state s = {0};
+    const struct sgx535_fs_constant k = {kind, value};
+    switch (kind) { /* the kinds a texture alone fills */
+    case SGX535_FS_CONSTANT_TEXTURE:
+    case SGX535_FS_CONSTANT_TEXTURE_DECODE:
+    case SGX535_FS_CONSTANT_TEXTURE_LEVEL0:
+    case SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL:
+    case SGX535_FS_CONSTANT_TEXSIZE:
+    case SGX535_FS_CONSTANT_BORDER:
+    case SGX535_FS_CONSTANT_COLOR_LOD:
+    case SGX535_FS_CONSTANT_APRON:
+    case SGX535_FS_CONSTANT_VOLUME_SCALE:
+    case SGX535_FS_CONSTANT_CUBE_SCALE:
+    case SGX535_FS_CONSTANT_STRIDE_LEVEL_SIZE:
+    case SGX535_FS_CONSTANT_DEPTH_LEVEL_SIZE:
+        break;
+    default:
+        return false;
+    }
+    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
+        s.texture[u] = units >> u & 1u ? &t[u] : NULL;
+    return constant(&k, &s, word);
 }
 
 /* A Gallium stencil face as the ISP's: Gallium's ops INCR_WRAP, DECR_WRAP and
@@ -316,11 +1311,8 @@ static uint8_t blend_factor(unsigned f)
     return base < 9u ? (f & PIPE_BLENDFACTOR_INVERT_BIT ? inverted : plain)[base] : 0;
 }
 
-/* The ISP state in the window's orientation (GL's compare functions and
- * colour mask bits are Gallium's), the epilogue's key, the
- * blend colour and the ISP state a visibility test feeds back, its faces as
- * sgx535_isp_words takes them (the window's GL back face first with CCW front
- * faces). */
+/* GL's compare functions and colour mask bits are Gallium's. The faces are as sgx535_isp_words
+ * takes them: the window's GL back face first with CCW front faces. */
 bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                               const struct pipe_depth_stencil_alpha_state *z,
                               const struct pipe_blend_state *b,
@@ -332,14 +1324,33 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
     /* Gallium's logic ops (by truth table) in GL's order */
     static const uint8_t logic[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
     const struct pipe_rt_blend_state *rt = &b->rt[0];
+    const struct pipe_surface *colour = &fb->cbufs[0];
+    const struct pipe_resource *target = colour->texture;
     const uint8_t f[4] = {blend_factor(rt->rgb_src_factor), blend_factor(rt->rgb_dst_factor),
                           blend_factor(rt->alpha_src_factor), blend_factor(rt->alpha_dst_factor)};
     struct sgx535_fs_feedback *k = &s->feedback;
     const struct sgx535_isp_stencil *main_face, *other;
+    /* BGRX8 differs from BGRA8 only in blend factors, which a derivative draw does not have. */
+    const bool derivative_colour = fb->samples <= 1 && fb->nr_cbufs == 1 && target &&
+                                   (colour->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                                    colour->format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
+                                   colour->nr_samples <= 1 && target->nr_samples <= 1 &&
+                                   !rs->multisample && !rt->blend_enable && !b->logicop_enable &&
+                                   rt->colormask == 15 && !z->depth_enabled &&
+                                   !z->stencil[0].enabled && !z->alpha_enabled;
+    const bool swap = poulsback_scene_color_swap_rb(fb->cbufs[0].format);
     *s = (struct poulsback_fragment_state){
         .flat = flat,
-        .first_vertex = rs->flatshade_first,
+        .clamped = rs->clamp_vertex_color,
+        .derivative_window = derivative_colour && (target->bind & PIPE_BIND_SHARED),
+        .derivative_fbo = derivative_colour && !fb->zsbuf.texture && !fb->resolve &&
+                          !fb->viewmask && !fb->pls_enabled &&
+                          target->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
+                          target->target == PIPE_TEXTURE_2D && !target->last_level &&
+                          target->nr_storage_samples <= 1 && target->format == colour->format &&
+                          !colour->level && !colour->first_layer && !colour->last_layer,
         .height = fb->height,
+        .pixels = (uint64_t)fb->width * fb->height,
         .isp = {.depth_test = z->depth_enabled,
                 .depth_func = (uint8_t)z->depth_func,
                 .depth_write = z->depth_writemask,
@@ -348,15 +1359,16 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                 .back = z->stencil[1].enabled ? isp_stencil(&z->stencil[1], ref->ref_value[1])
                                               : isp_stencil(&z->stencil[0], ref->ref_value[0]),
                 .offset = rs->offset_tri,
-                .offset_factor = (int8_t)rs->offset_scale,
-                .offset_units = (int8_t)rs->offset_units,
+                .offset_factor = rs->offset_scale,
+                .offset_units = rs->offset_tri ? rs->offset_units : 0,
                 .cull = (uint8_t)rs->cull_face,
                 .front_ccw = rs->front_ccw,
-                .colormask = (uint8_t)rt->colormask},
-        .key = {.target = fb->cbufs[0].format == PIPE_FORMAT_B8G8R8X8_UNORM
+                .colormask = poulsback_scene_color_mask((uint8_t)rt->colormask, swap)},
+        .key = {.target = poulsback_scene_color_opaque(fb->cbufs[0].format)
                               ? SGX535_FS_TARGET_RGB8
                               : SGX535_FS_TARGET_B8G8R8A8,
-                .colormask = (uint8_t)rt->colormask}};
+                .colormask = poulsback_scene_color_mask((uint8_t)rt->colormask, swap)},
+        .swap_rb = swap};
     /* a logic op replaces blending */
     if (b->logicop_enable) {
         s->key.logic = 1;
@@ -365,15 +1377,15 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
         if (!f[0] || !f[1] || !f[2] || !f[3])
             return false;
         s->key.blend = 1;
-        s->key.rgb_src = f[0] - 1u, s->key.rgb_dst = f[1] - 1u;
-        s->key.alpha_src = f[2] - 1u, s->key.alpha_dst = f[3] - 1u;
+        s->key.rgb_src = (uint8_t)(f[0] - 1u), s->key.rgb_dst = (uint8_t)(f[1] - 1u);
+        s->key.alpha_src = (uint8_t)(f[2] - 1u), s->key.alpha_dst = (uint8_t)(f[3] - 1u);
         s->key.rgb_eq = (uint8_t)rt->rgb_func, s->key.alpha_eq = (uint8_t)rt->alpha_func;
     }
-    s->blend_color = (uint32_t)float_to_ubyte(color->color[2]) |
+    s->blend_color = (uint32_t)float_to_ubyte(color->color[swap ? 0 : 2]) |
                      (uint32_t)float_to_ubyte(color->color[1]) << 8 |
-                     (uint32_t)float_to_ubyte(color->color[0]) << 16 |
+                     (uint32_t)float_to_ubyte(color->color[swap ? 2 : 0]) << 16 |
                      (uint32_t)float_to_ubyte(color->color[3]) << 24;
-    main_face = rs->front_ccw ? &s->isp.back : &s->isp.front;
+    main_face = sgx535_isp_main_face(&s->isp);
     other = main_face == &s->isp.back ? &s->isp.front : &s->isp.back;
     k->depth_func = z->depth_enabled ? (uint8_t)z->depth_func : PIPE_FUNC_ALWAYS;
     k->depth_write = z->depth_enabled && z->depth_writemask;
@@ -386,6 +1398,9 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
         k->stencil_zpass = main_face->zpass;
         k->back_func = other->func, k->back_fail = other->fail;
         k->back_zfail = other->zfail, k->back_zpass = other->zpass;
+        k->back_ref = other->ref;
+        k->back_mask = other->value_mask;
+        k->back_writemask = other->write_mask;
     }
     if (z->alpha_enabled) {
         s->key.alpha_test = 1;
@@ -395,20 +1410,15 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
     return true;
 }
 
-/* A filled triangle's polygon offset: none, or for BACKEND draws the one
- * ISPB holds, a whole factor and units in -16..15 without a clamp (EMGD
- * writes GL's integers). Values without offset_tri do nothing. */
+/* ISPB holds any finite factor and units, truncated and clamped to -16..15 (sgx535_isp_words), but
+ * no offset clamp. Without offset_tri the values do nothing. */
 bool poulsback_fragment_offset_supported(const struct pipe_rasterizer_state *r, bool backend)
 {
-    const float v[2] = {r->offset_scale, r->offset_units};
-    bool whole = true;
-    for (unsigned i = 0; i < 2; i++)
-        whole &= v[i] >= -16.0f && v[i] <= 15.0f && v[i] == (float)(int)v[i];
     if (!r->offset_tri)
         return backend || (r->offset_units == 0 && r->offset_scale == 0 && r->offset_clamp == 0);
-    return backend && whole && r->offset_clamp == 0;
+    return backend && isfinite(r->offset_scale) && isfinite(r->offset_units) &&
+           r->offset_clamp == 0;
 }
-/* Whether S writes the stencil. */
 bool poulsback_fragment_writes_stencil(const struct sgx535_isp_state *s)
 {
     const struct sgx535_isp_stencil *f[2] = {&s->front, &s->back};
@@ -418,9 +1428,19 @@ bool poulsback_fragment_writes_stencil(const struct sgx535_isp_state *s)
     return writes;
 }
 
-/* ISP's words for the program's pass type and colour write into OUT's
- * groups: ISPA and ISPB, ISPC with a stencil test, the back faces' when the
- * two faces' stencil differs. */
+bool poulsback_fragment_alpha_translucent(const struct poulsback_fragment_state *s)
+{
+    return s->key.alpha_test && s->isp.object == SGX535_ISP_TRIANGLES && !s->isp.back_own &&
+           !s->isp.vistest && !s->isp.stencil_test && s->feedback.depth_func == PIPE_FUNC_ALWAYS &&
+           !s->feedback.depth_write;
+}
+
+bool poulsback_fragment_one_reference(const struct sgx535_isp_state *s)
+{
+    return s->front.ref == s->back.ref && s->front.value_mask == s->back.value_mask &&
+           s->front.write_mask == s->back.write_mask;
+}
+
 static bool isp_groups(struct variant *x, const struct sgx535_isp_state *isp,
                        struct poulsback_frame_fragment *out)
 {
@@ -428,7 +1448,7 @@ static bool isp_groups(struct variant *x, const struct sgx535_isp_state *isp,
     struct sgx535_isp_words w = {0};
     s.pass_type = x->linked.pass_type;
     s.no_color = x->linked.no_color;
-    /* the words again only for an ISP state other than the last */
+    s.colormask = x->linked.colormask;
     if (!x->isp_valid || memcmp(&x->isp_state, &s, sizeof(s))) {
         x->isp_valid = true;
         x->isp_state = s;
@@ -442,17 +1462,271 @@ static bool isp_groups(struct variant *x, const struct sgx535_isp_state *isp,
     return x->isp_ok;
 }
 
-const struct poulsback_frame_fragment *
-poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fragment_state *s,
-                        const char **refusal)
+/* An FBO takes the window's gl_FragCoord Y words too (y = height - y). */
+static bool derivative_draw_supported(const struct poulsback_fragment_state *s)
 {
+    return s->isp.object == SGX535_ISP_TRIANGLES && (s->derivative_window || s->derivative_fbo);
+}
+
+/* False for an entry the encoder would not have written: a stride it refuses, a second area, or
+ * sa0. */
+static bool local_table(const struct sgx535_fs_constant *constant, uint32_t count,
+                        struct poulsback_local_area *local)
+{
+    *local = (struct poulsback_local_area){0};
+    for (uint32_t c = 0; c < count; c++)
+        if (constant[c].kind == SGX535_FS_CONSTANT_LOCAL &&
+            !poulsback_local_area_add(local, c, constant[c].value))
+            return false;
+    return true;
+}
+
+static bool constant_reads_texture(enum sgx535_fs_constant_kind kind)
+{
+    switch (kind) {
+    case SGX535_FS_CONSTANT_TEXTURE_DECODE:
+    case SGX535_FS_CONSTANT_TEXTURE_LEVEL0:
+    case SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL:
+    case SGX535_FS_CONSTANT_DEPTH_LEVEL_SIZE:
+    case SGX535_FS_CONSTANT_STRIDE_LEVEL_SIZE:
+    case SGX535_FS_CONSTANT_TEXTURE_LOD:
+    case SGX535_FS_CONSTANT_COLOR_LOD:
+    case SGX535_FS_CONSTANT_STRIDE_LOD:
+    case SGX535_FS_CONSTANT_DEPTH_LOD:
+    case SGX535_FS_CONSTANT_BORDER:
+    case SGX535_FS_CONSTANT_CUBE_SCALE:
+    case SGX535_FS_CONSTANT_TEXTURE:
+    case SGX535_FS_CONSTANT_VOLUME_SCALE:
+    case SGX535_FS_CONSTANT_APRON:
+    case SGX535_FS_CONSTANT_TEXSIZE:
+        return true;
+    default:
+        return false;
+    }
+}
+static bool fill_texture_bos(uint32_t sampler_mask,
+                             const struct poulsback_fragment_texture *const *tex, uint32_t *bos,
+                             uint32_t *count_out)
+{
+    uint32_t count = 0;
+    for (uint32_t m = sampler_mask; m; m &= m - 1u) {
+        uint32_t u = (uint32_t)__builtin_ctz(m);
+        uint32_t h = tex[u]->handle;
+        bool seen = false;
+        for (uint32_t k = 0; k < count; k++)
+            if (bos[k] == h) {
+                seen = true;
+                break;
+            }
+        if (seen)
+            continue;
+        if (count == POULSBACK_FRAME_FRAGMENT_TEXTURES)
+            return false;
+        bos[count++] = h;
+    }
+    *count_out = count;
+    return true;
+}
+/* 1 + FIRST when the values there lie in [0, 1] (a NaN does not), else 0. Only CHANNELS count: the
+ * other dwords are other uniforms. */
+static uint16_t unorm_range(int32_t first, uint8_t channels,
+                            const struct poulsback_fragment_state *s)
+{
+    const uint32_t dwords = channels & SGX535_FS_UNIFORM_SCALAR ? 1u : 4u;
+    float c[4];
+    if (first < 0 || !s->cb0 || s->bytes / 4u < (uint32_t)first + dwords)
+        return 0;
+    memcpy(c, (const uint8_t *)s->cb0 + 4u * (uint32_t)first, 4u * dwords);
+    for (unsigned k = 0; k < 4; k++) {
+        const float x = c[dwords == 4u ? k : 0u];
+        if ((channels >> k & 1u) && !(x >= 0.0f && x <= 1.0f))
+            return 0;
+    }
+    return (uint16_t)(first + 1);
+}
+/* -0.0 and a dword past the buffer do not count. */
+static uint16_t zero_uniforms(const struct poulsback_fragment *f,
+                              const struct poulsback_fragment_state *s)
+{
+    uint16_t mask = 0;
+    for (uint32_t k = 0; s->cb0 && k < f->zero_uniform_count; k++) {
+        uint32_t u;
+        if (f->zero_uniform[k] >= s->bytes / 4u)
+            continue;
+        memcpy(&u, (const uint8_t *)s->cb0 + 4u * f->zero_uniform[k], 4);
+        mask |= (uint16_t)(u == 0 ? 1u << k : 0u);
+    }
+    return mask;
+}
+static bool color_matrix_f16(const struct poulsback_fragment *f,
+                             const struct poulsback_fragment_state *s)
+{
+    return f->has_color_matrix &&
+           sgx535_fs_color_matrix_f16(&f->color_matrix, s->cb0, s->cb0 ? s->bytes / 4u : 0u);
+}
+
+/* Whether S's alpha test passes for every pixel: the function is ALWAYS, or COLOR0's alpha is 1.0
+ * everywhere, which packs as 255 and is compared with the 8-bit reference the visibility test feeds
+ * back. */
+static bool alpha_test_passes(const struct poulsback_fragment *f,
+                              const struct poulsback_fragment_state *s)
+{
+    if (!s->key.alpha_test || f->alpha.refused)
+        return false;
+    if (s->feedback.alpha_func == PIPE_FUNC_ALWAYS)
+        return true;
+    if (!f->alpha_one || !(s->feedback.alpha_func >> (s->feedback.alpha_ref == 255u ? 1 : 2) & 1u))
+        return false;
+    for (uint32_t k = 0; k < f->alpha.texels; k++) {
+        const struct poulsback_fragment_texture *t = s->texture[f->alpha.unit[k]];
+        if (!t || !sgx535_fs_sampler_one(&t->form, f->alpha.comp[k]))
+            return false;
+    }
+    for (uint32_t k = 0; k < f->alpha.uniforms; k++) {
+        uint32_t u;
+        if (!s->cb0 || f->alpha.dword[k] >= s->bytes / 4u)
+            return false;
+        memcpy(&u, (const uint8_t *)s->cb0 + 4u * f->alpha.dword[k], 4);
+        if (u != bits(1.0f))
+            return false;
+    }
+    return true;
+}
+/* S without a test that always passes, as if the test were off. derivative_window and
+ * derivative_fbo stay false: a program with derivatives stays refused. */
+static const struct poulsback_fragment_state *tested_state(const struct poulsback_fragment *f,
+                                                           const struct poulsback_fragment_state *s,
+                                                           struct poulsback_fragment_state *copy)
+{
+    if (!alpha_test_passes(f, s))
+        return s;
+    *copy = *s;
+    copy->key.alpha_test = copy->key.alpha_translucent = 0;
+    copy->feedback.alpha_func = PIPE_FUNC_ALWAYS;
+    copy->feedback.alpha_ref = 0;
+    return copy;
+}
+
+/* False when S cannot supply a word. The draw cache compares these words whole
+ * (fragment_last_matches). */
+static bool draw_constants(const struct poulsback_fragment *f, const struct sgx535_fs_variant *v,
+                           uint32_t count, const struct poulsback_fragment_state *s, uint32_t *sa)
+{
+    for (uint32_t c = 0; c < count; c++)
+        if (!constant(&v->constant[c], s, &sa[c]))
+            return false;
+    /* the last draw's address, until poulsback_fragment_local gives this one's */
+    if (f->local.slot)
+        sa[f->local.slot] = f->sa[f->local.slot];
+    /* the same, until poulsback_fragment_witness */
+    if (f->witness)
+        sa[f->witness] = f->sa[f->witness];
+    /* The frame's memory copy is reused; one that holds buffer dwords is made again for every draw
+     * after its binding. */
+    if (f->ir.cb_words || (f->ir.memory_words && s->frame && s->frame == f->memory_frame)) {
+        sa[0] = f->memory_address;
+        sa[f->memory_mask] = f->memory_words;
+    }
+    return true;
+}
+
+/* Whether S draws as the last draw did: the state, the choice of body and every SA word its table
+ * produces. */
+static bool fragment_last_matches(struct poulsback_fragment *f,
+                                  const struct poulsback_fragment_state *s)
+{
+    const struct poulsback_fragment_state *l = &f->last_state;
+    struct poulsback_fragment_state copy;
+    const struct poulsback_fragment_state *drawn = tested_state(f, s, &copy);
+    uint32_t sa[SGX535_FS_MAX_CONSTANTS];
+    if (!f->last_valid || (drawn != s) != f->last_untested || s->flat != l->flat ||
+        s->clamped != l->clamped || s->derivative_window != l->derivative_window ||
+        s->derivative_fbo != l->derivative_fbo ||
+        ((s->invariant ^ l->invariant) & f->routable_locations) || s->height != l->height ||
+        s->frag_x != l->frag_x || s->blend_color != l->blend_color || s->swap_rb != l->swap_rb ||
+        (s->viewport != NULL) != (l->viewport != NULL) ||
+        (s->viewport && memcmp(s->viewport, f->last_viewport, sizeof(f->last_viewport))) ||
+        (f->ir.cb_words && (!s->cb0 || s->bytes / 4u < f->ir.cb_words ||
+                            memcmp(s->cb0, f->last_cb0, f->ir.cb_words * 4u))) ||
+        (f->ir.memory_words && !f->ir.cb_words && (!s->frame || s->frame != f->memory_frame)) ||
+        memcmp(&s->isp, &l->isp, sizeof(s->isp)) || memcmp(&s->key, &l->key, sizeof(s->key)) ||
+        memcmp(&s->feedback, &l->feedback, sizeof(s->feedback)))
+        return false;
+    if (unorm_range(f->color_uniform, f->color_channels, s) != f->last_unorm_uniform ||
+        unorm_range((int32_t)f->fog_uniform - 1, 15u, s) != f->last_unorm_fog ||
+        zero_uniforms(f, s) != f->last_zero_uniforms ||
+        color_matrix_f16(f, s) != f->last_color_matrix_f16 ||
+        !draw_constants(f, f->last_variant, f->frame.constant_count, drawn, sa) ||
+        memcmp(sa, f->sa, f->frame.constant_count * 4u))
+        return false;
+    bool tex_words_changed = false;
+    for (uint32_t m = f->ir.sampler_mask; m; m &= m - 1u) {
+        uint32_t u = (uint32_t)__builtin_ctz(m);
+        const struct poulsback_fragment_texture *t = s->texture[u];
+        struct poulsback_fragment_texture *lt = &f->last_texture[u];
+        if (!t)
+            return false;
+        if (f->last_tex_consts) {
+            if (memcmp(t, lt, sizeof(*lt)))
+                return false;
+        } else {
+            if (memcmp(&t->form, &lt->form, sizeof(lt->form)))
+                return false;
+            if (t->handle != lt->handle || memcmp(t->words, lt->words, sizeof(lt->words)))
+                tex_words_changed = true;
+        }
+    }
+    if (!tex_words_changed)
+        return true;
+    uint32_t bos[POULSBACK_FRAME_FRAGMENT_TEXTURES] = {0}, bo_count = 0;
+    if (!fill_texture_bos(f->ir.sampler_mask, s->texture, bos, &bo_count))
+        return false;
+    bool gen_bump = bo_count != f->frame.texture_bo_count ||
+                    memcmp(bos, f->frame.texture_bo, bo_count * sizeof(*bos));
+    for (uint32_t i = 0; i < f->frame.iteration_count; i++)
+        if (f->last_variant->iteration[i].texture) {
+            const uint32_t *w = s->texture[f->last_variant->iteration[i].sampler]->words;
+            if (memcmp(f->frame.texture[i], w, 12)) {
+                memcpy(f->frame.texture[i], w, 12);
+                gen_bump = true;
+            }
+        }
+    f->frame.texture_bo_count = bo_count;
+    memcpy(f->frame.texture_bo, bos, sizeof(bos));
+    if (gen_bump)
+        f->frame.generation++;
+    for (uint32_t m = f->ir.sampler_mask; m; m &= m - 1u) {
+        uint32_t u = (uint32_t)__builtin_ctz(m);
+        memcpy(f->last_texture[u].words, s->texture[u]->words, sizeof(f->last_texture[u].words));
+        f->last_texture[u].handle = s->texture[u]->handle;
+    }
+    return true;
+}
+
+static bool filled_triangles(const struct sgx535_isp_state *isp)
+{
+    return isp->object == SGX535_ISP_TRIANGLES &&
+           (!isp->back_own || isp->back_object == SGX535_ISP_TRIANGLES);
+}
+
+static const struct poulsback_frame_fragment *
+fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_fragment_state *in,
+                       const char **refusal)
+{
+    struct poulsback_fragment_state copy;
+    const struct poulsback_fragment_state *s = tested_state(f, in, &copy);
+    f->last_valid = false;
     struct sgx535_fs_sampler forms[SGX535_FS_MAX_SAMPLERS] = {{0}};
-    /* the draw's words built aside, padding zeroed, so they compare whole */
+    /* Padding zeroed: the words compare whole. */
     struct poulsback_frame_fragment next, *out = &next;
     uint32_t sa[SGX535_FS_MAX_CONSTANTS];
     const struct sgx535_fs_variant *v;
     struct variant *x;
     struct body *b;
+    if (f->derivative_axes && !derivative_draw_supported(s)) {
+        *refusal = "derivatives require a supported target";
+        return NULL;
+    }
     for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
         if (f->ir.sampler_mask >> u & 1u) {
             if (!s->texture[u]) {
@@ -460,34 +1734,64 @@ poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fra
                 return NULL;
             }
             forms[u] = s->texture[u]->form;
+            if (f->derivative_axes &&
+                (!s->derivative_window || forms[u].result != SGX535_FS_RESULT_U8X4 ||
+                 forms[u].compare || forms[u].linear || forms[u].wrap[0] || forms[u].wrap[1])) {
+                *refusal = "mixed derivative sampling form";
+                return NULL;
+            }
         }
-    /* flat varyings iterate a triangle's last vertex */
-    if (f->flat && s->first_vertex) {
-        *refusal = "flat varyings from the first vertex";
-        return NULL;
+    const uint16_t uniform_range = unorm_range(f->color_uniform, f->color_channels, s),
+                   fog_range = unorm_range((int32_t)f->fog_uniform - 1, 15u, s),
+                   zeros = zero_uniforms(f, s);
+    const bool f16 = color_matrix_f16(f, s);
+    /* Filled triangles only: a line's last vertex is 1 and a sprite has one. Not measured: vertex 2
+     * of those. A derivative program reuses only smooth varyings' PAs. */
+    const bool triangles = filled_triangles(&s->isp);
+    uint16_t routed = 0;
+    for (uint32_t k = 0; triangles && !f->derivative_axes && k < SGX535_FS_MAX_VARYINGS; k++)
+        if (f->routable >> k & 1u && f->ir.varying_location[k] < 64u &&
+            s->invariant >> f->ir.varying_location[k] & 1u)
+            routed |= (uint16_t)(1u << k);
+    b = body(f, s->flat, s->clamped, routed, uniform_range, fog_range, zeros, f16, false,
+             s->swap_rb, s->frag_x != 0, forms);
+    /* Under a key that never reads alpha, the body without it where it is shorter; the ordinary
+     * body where that one or its variant refuses. A draw without a colour effect binds the masked
+     * write alike for each form (docs/internals/mesa/draw-state.md#occlusion-queries). */
+    x = NULL;
+    if (!b->refusal &&
+        (b->program.alpha_dead_bytes ||
+         (b->program.alpha_values && !sgx535_fs_epilogue_no_color(&s->key))) &&
+        sgx535_fs_alpha_dead(&s->key)) {
+        struct body *dead = body(f, s->flat, s->clamped, routed, uniform_range, fog_range, zeros,
+                                 f16, true, s->swap_rb, s->frag_x != 0, forms);
+        struct variant *y =
+            dead->refusal || (!b->program.alpha_dead_bytes &&
+                              dead->program.instruction_count >= b->program.instruction_count)
+                ? NULL
+                : variant(f, dead, &s->key);
+        if (y && !y->refusal)
+            b = dead, x = y;
     }
-    b = body(f, s->flat, forms);
     *refusal = b->refusal;
     if (b->refusal)
         return NULL;
-    x = variant(f, b, &s->key);
+    if (!x)
+        x = variant(f, b, &s->key);
     *refusal = x ? x->refusal : "memory";
     if (!x || x->refusal)
         return NULL;
     v = &x->linked;
-    /* a visibility test feeds back one stencil reference and mask pair */
-    if (v->phase2 && s->isp.stencil_test &&
-        (s->isp.front.ref != s->isp.back.ref || s->isp.front.value_mask != s->isp.back.value_mask ||
-         s->isp.front.write_mask != s->isp.back.write_mask)) {
+    /* a visibility test feeds back one stencil reference and mask pair, two only for a variant
+     * that tests the face */
+    if (v->phase2 && s->isp.stencil_test && !v->two_face &&
+        !poulsback_fragment_one_reference(&s->isp)) {
         *refusal = "a visibility test with two stencil references or masks";
         return NULL;
     }
-    /* a variant that writes no colour runs no pixel program (no tag) */
-    memset(out, 0, sizeof(*out));
-    out->id = x->id, out->words = v->words, out->instruction_count = v->instruction_count;
-    out->temps = v->temps, out->phase2 = v->phase2, out->primary = v->primary;
-    out->iteration_count = v->no_color ? 0 : v->iteration_count;
-    out->constants = f->sa, out->constant_count = v->no_color ? 0 : v->constant_count;
+    /* Only a variant with no colour or visibility effect omits its pixel task. */
+    poulsback_frame_fragment_init(v, x->id, f->sa, out);
+    out->base = b->packed && out->iteration_count;
     for (uint32_t i = 0; i < out->iteration_count; i++) {
         uint32_t douti = v->iteration[i].douti;
         /* a non-dependent texture read: its unit's words in a DOUTT */
@@ -495,33 +1799,58 @@ poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fra
             out->texture_mask |= 1u << i;
             memcpy(out->texture[i], s->texture[v->iteration[i].sampler]->words, 12);
         }
-        /* The GPU vertex program's colour, as the F32 family the writer puts
-         * a backend colour draw in delivers it: TC0, F32 (the legacy's F32
-         * iteration 0x0fd0000f). V0 delivers it with R and B exchanged (runs
-         * 095 and 097). */
-        if (f->color >= 0 && !v->iteration[i].texture && (douti >> 12 & 15u) == (uint32_t)f->color)
-            douti = (douti & ~(UINT32_C(15) << 12)) | USEISSUE_TC0 << 12 | USECOLFLOAT;
+        /* The colour arrives as F32 through its TC, where V0 would exchange R and B. FLATSHADE
+         * takes effect on a colour iteration only, so in a flat draw the secondary and back
+         * colours, and every four-dword varying iterated at vertex 2 (FLATSHADE 2, USEDIM 4), are
+         * colours too (HW-RASTER-H003). Sound while every flat input is convergent or a colour:
+         * GLSL 1.20 and ES 2 have no flat qualifier. A packed COL0 is the V0 issue's U8 form:
+         * USECOLFLOAT stays clear. */
+        if (!v->iteration[i].texture) {
+            const uint32_t slot = douti >> 12 & 15u;
+            /* the varying a TC slot holds: one more past a packed COL0 (sgx535_fs_tc) */
+            const uint32_t var = b->packed && slot < SGX535_FS_PACKED_V0 ? slot + 1u : slot;
+            if (b->packed && slot == SGX535_FS_PACKED_V0)
+                ;
+            else if ((f->color >= 0 && var == (uint32_t)f->color) ||
+                     (var < SGX535_FS_MAX_VARYINGS &&
+                      ((s->flat && f->colors >> var & 1u) ||
+                       (triangles && (douti >> 26 & 3u) == 2u && (douti >> 22 & 3u) == 3u))))
+                douti |= USECOLFLOAT;
+        }
         out->iteration[i] = douti;
     }
-    /* the BOs sampled, once each */
-    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++) {
-        uint32_t k = 0;
-        if (!(f->ir.sampler_mask >> u & 1u))
-            continue;
-        while (k < out->texture_bo_count && out->texture_bo[k] != s->texture[u]->handle)
-            k++;
-        if (k == POULSBACK_FRAME_FRAGMENT_TEXTURES) {
-            *refusal = "more textures than a draw's BO list takes";
-            return NULL;
-        }
-        if (k == out->texture_bo_count)
-            out->texture_bo[out->texture_bo_count++] = s->texture[u]->handle;
+    if (!fill_texture_bos(f->ir.sampler_mask, s->texture, out->texture_bo,
+                          &out->texture_bo_count)) {
+        *refusal = "more textures than a draw's BO list takes";
+        return NULL;
     }
-    for (uint32_t c = 0; c < out->constant_count; c++)
-        if (!constant(&v->constant[c], s, &sa[c])) {
-            *refusal = "a constant a draw cannot supply";
-            return NULL;
-        }
+    if (f->ir.cb_words && (!s->cb0 || s->bytes / 4u < f->ir.cb_words)) {
+        *refusal = "constants";
+        return NULL;
+    }
+    f->loop = f->witness = 0;
+    if (!local_table(v->constant, out->constant_count, &f->local)) {
+        *refusal = "scratch area";
+        return NULL;
+    }
+    bool tex_consts = false;
+    for (uint32_t c = 0; c < out->constant_count; c++) {
+        if (constant_reads_texture(v->constant[c].kind))
+            tex_consts = true;
+        if (v->constant[c].kind == SGX535_FS_CONSTANT_LOOP_CAP)
+            f->loop = v->constant[c].value;
+        if (v->constant[c].kind == SGX535_FS_CONSTANT_WITNESS)
+            f->witness = c;
+    }
+    /* the mask's slot in the variant's own table: a variant without a pixel task binds none, but
+     * the frame's memory copy it takes serves the frame's later draws */
+    for (uint32_t c = 0; c < v->constant_count; c++)
+        if (v->constant[c].kind == SGX535_FS_CONSTANT_MEMORY_MASK)
+            f->memory_mask = c;
+    if (!draw_constants(f, v, out->constant_count, s, sa)) {
+        *refusal = "a constant a draw cannot supply";
+        return NULL;
+    }
     if (!isp_groups(x, &s->isp, out)) {
         *refusal = "ISP state without a form";
         return NULL;
@@ -530,12 +1859,208 @@ poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fra
         out->has_viewport = true;
         memcpy(out->viewport, s->viewport, sizeof(out->viewport));
     }
-    /* a new generation only when the words or the constants changed */
+    /* a new generation only when program state or constants changed */
     if (memcmp(&f->frame, out, offsetof(struct poulsback_frame_fragment, generation)) ||
-        memcmp(f->sa, sa, out->constant_count * 4u)) {
+        f->frame.per_instance != out->per_instance || memcmp(f->sa, sa, out->constant_count * 4u)) {
         out->generation = f->frame.generation + 1u;
         memcpy(f->sa, sa, out->constant_count * 4u);
         memcpy(&f->frame, out, sizeof(*out));
     }
+    f->chained = b->packed && b->program.color_form == SGX535_FS_COLOR_CHAINED_WORD;
+    f->fogged = b->program.fog;
+    f->last_state = *in;
+    f->last_untested = s != in;
+    if (s->viewport)
+        memcpy(f->last_viewport, s->viewport, sizeof(f->last_viewport));
+    /* a fetched range longer than last_cb0 is not kept: the program stays uncached */
+    if (f->ir.cb_words > SGX535_FS_MAX_CONSTANTS)
+        return &f->frame;
+    if (f->ir.cb_words)
+        memcpy(f->last_cb0, s->cb0, f->ir.cb_words * 4u);
+    for (uint32_t m = f->ir.sampler_mask; m; m &= m - 1u) {
+        uint32_t u = (uint32_t)__builtin_ctz(m);
+        f->last_texture[u] = *s->texture[u];
+    }
+    f->last_tex_consts = tex_consts;
+    f->last_variant = v;
+    f->last_unorm_uniform = uniform_range;
+    f->last_unorm_fog = fog_range;
+    f->last_zero_uniforms = zeros;
+    f->last_color_matrix_f16 = f16;
+    f->last_valid = true;
     return &f->frame;
+}
+
+/* POULSBACK_SELFCHECK builds draw every hit again uncached and abort on a difference. */
+const struct poulsback_frame_fragment *
+poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fragment_state *s,
+                        const char **refusal)
+{
+    if (!fragment_last_matches(f, s))
+        return fragment_draw_uncached(f, s, refusal);
+    if (POULSBACK_SELFCHECK) {
+        struct poulsback_frame_fragment hit;
+        uint32_t hit_sa[SGX535_FS_MAX_CONSTANTS];
+        memcpy(&hit, &f->frame, sizeof(hit));
+        memcpy(hit_sa, f->sa, hit.constant_count * 4u);
+        const struct poulsback_frame_fragment *again = fragment_draw_uncached(f, s, refusal);
+        if (!again || memcmp(&hit, again, sizeof(hit)) ||
+            memcmp(hit_sa, f->sa, hit.constant_count * 4u)) {
+            fprintf(stderr, "poulsback: a fragment draw cache hit differs from the draw\n");
+            abort();
+        }
+    }
+    return &f->frame;
+}
+
+bool poulsback_fragment_chained(const struct poulsback_fragment *f)
+{
+    return f->chained;
+}
+
+enum poulsback_fragment_fog poulsback_fragment_fog(const struct poulsback_fragment *f)
+{
+    return !f->fog_uniform ? POULSBACK_FRAGMENT_FOG_NONE
+           : f->fogged     ? POULSBACK_FRAGMENT_FOG_BYTES
+                           : POULSBACK_FRAGMENT_FOG_PROGRAM;
+}
+
+uint32_t poulsback_fragment_memory_bytes(const struct poulsback_fragment *f)
+{
+    return (f->ir.memory_words + f->ir.cb_words) * 4u;
+}
+
+int poulsback_fragment_memory(struct poulsback_fragment *f, struct poulsback_ws_render *render,
+                              uint64_t frame, const void *cb0, uint32_t bytes)
+{
+    /* The program's own words are copied once a frame; with buffer dwords the copy is the draw's,
+     * as the buffer may change between draws. */
+    if (!f->ir.cb_words) {
+        if (frame == f->memory_frame)
+            return 0;
+    } else if (!cb0 || bytes / 4u < f->ir.cb_words) {
+        return -EINVAL;
+    } else {
+        frame = 0;
+    }
+    /* another address: another block of SECONDARY words */
+    f->frame.generation++;
+    int e = poulsback_vertex_stream_memory(render, f->ir.memory, f->ir.memory_words * 4u, cb0,
+                                           f->ir.cb_words * 4u, f->memory_mask, f->sa);
+    if (!e) {
+        f->memory_frame = frame;
+        f->memory_address = f->sa[0];
+        f->memory_words = f->sa[f->memory_mask];
+    }
+    return e;
+}
+
+void poulsback_fragment_local_area(const struct poulsback_fragment *f,
+                                   struct poulsback_local_area *local)
+{
+    *local = f->local;
+}
+
+int poulsback_fragment_local(struct poulsback_fragment *f, struct poulsback_ws_render *render)
+{
+    uint32_t before;
+    int e;
+    if (!f->local.slot)
+        return 0;
+    before = f->sa[f->local.slot];
+    e = poulsback_local_area_take(render, POULSBACK_LOCAL_FRAGMENT, &f->local, f->sa);
+    if (!e && f->sa[f->local.slot] != before)
+        f->frame.generation++;
+    return e;
+}
+
+int poulsback_fragment_witness(struct poulsback_fragment *f, struct poulsback_ws_render *render)
+{
+    uint32_t before, address;
+    int e;
+    if (!f->witness)
+        return 0;
+    before = f->sa[f->witness];
+    e = poulsback_ws_render_witness(render, f->name, &address);
+    if (e < 0)
+        return e;
+    /* the frame's witness BO was refused: the draw stores to a sink, its truncation unreported */
+    if (e > 0)
+        poulsback_metrics_loop_unwitnessed();
+    f->sa[f->witness] = address;
+    if (address != before)
+        f->frame.generation++;
+    return 0;
+}
+
+/* util_blitter's depth copy reads only the packed source's depth. */
+static bool depth_copy_shader(const struct sgx535_fs_nir *ir)
+{
+    unsigned sample = ir->count, output = ir->count;
+    if (ir->sampler_mask != 1)
+        return false;
+    for (unsigned i = 0; i < ir->count; i++) {
+        const struct sgx535_fs_instruction *in = &ir->ir[i];
+        if (in->op == SGX535_FS_TEX) {
+            if (sample != ir->count || in->index || in->dim != 2 ||
+                in->comp != SGX535_FS_TEX_IMPLICIT)
+                return false;
+            sample = i;
+        } else if (in->op == SGX535_FS_OUTPUT) {
+            if (output != ir->count || in->index != SGX535_FS_DEPTH || in->mod[0] ||
+                in->src[0] >= i)
+                return false;
+            output = in->src[0];
+        } else if (in->op != SGX535_FS_CONST && in->op != SGX535_FS_INPUT &&
+                   in->op != SGX535_FS_TEXC) {
+            return false;
+        }
+    }
+    if (sample >= output || output == ir->count)
+        return false;
+    const struct sgx535_fs_instruction *texture = &ir->ir[sample];
+    for (unsigned axis = 0; axis < 2; axis++) {
+        if (texture->mod[axis] || texture->src[axis] >= sample)
+            return false;
+        const struct sgx535_fs_instruction *coord = &ir->ir[texture->src[axis]];
+        if (coord->op != SGX535_FS_INPUT || coord->index || coord->comp != axis ||
+            ir->varying_location[0] != VARYING_SLOT_VAR0 ||
+            ir->key.varying[0].interp != SGX535_FS_SMOOTH)
+            return false;
+    }
+    const struct sgx535_fs_instruction *channel = &ir->ir[output];
+    return channel->op == SGX535_FS_TEXC && !channel->comp && !channel->mod[0] &&
+           channel->src[0] == sample;
+}
+
+const struct poulsback_frame_fragment *
+poulsback_fragment_draw_depth_sink(struct poulsback_fragment *f,
+                                   const struct poulsback_fragment_state *s, const char **refusal,
+                                   bool depth_copy)
+{
+    if (!depth_copy) {
+        if (!s->isp.vistest || s->key.colormask)
+            return poulsback_fragment_draw(f, s, refusal);
+        if (f->ir.count) {
+            *refusal = "depth-only query with fragment instructions";
+            return NULL;
+        }
+    }
+    const struct poulsback_fragment_texture *source = s->texture[0];
+    if (depth_copy &&
+        (!depth_copy_shader(&f->ir) || !source || source->form.result != SGX535_FS_RESULT_D24S8 ||
+         source->form.compare || source->form.linear || source->form.wrap[0] ||
+         source->form.wrap[1] || source->form.swizzle[0] != SGX535_FS_SWIZZLE_R || s->isp.vistest ||
+         s->isp.stencil_test || s->isp.colormask || !s->isp.depth_test || !s->isp.depth_write ||
+         s->isp.depth_func != PIPE_FUNC_ALWAYS || s->feedback.depth_func != PIPE_FUNC_ALWAYS ||
+         !s->feedback.depth_write || s->key.colormask || s->key.alpha_test || s->key.blend ||
+         s->key.logic)) {
+        *refusal = "depth copy shader, sampler or feedback state";
+        return NULL;
+    }
+    /* The private PBE sink tags empty queries and keeps the depth-copy
+     * DEPTHF second phase, which writes zero into that sink. */
+    struct poulsback_fragment_state tagged = *s;
+    tagged.key.colormask = tagged.isp.colormask = PIPE_MASK_RGBA;
+    return poulsback_fragment_draw(f, &tagged, refusal);
 }

@@ -33,8 +33,8 @@ Keep vulnerability details private.
 
 ## Before reporting a problem
 
-The [current status](docs/status/README.md), [build guide](docs/building.md),
-[diagnostics](docs/diagnostics.md) and existing issues may help explain a
+The [supported configurations](docs/using/limits.md), [build guide](docs/development/building.md),
+[diagnostics](docs/development/diagnostics.md) and existing issues may help explain a
 problem.
 
 Useful details include expected and observed behavior, steps to reproduce, the
@@ -84,11 +84,11 @@ Missing details can be clarified in the discussion.
 
 This is an experimental driver maintained as time and hardware access allow.
 
-The [hardware inventory](README.md#hardware-behind-the-project) records
-reference machines; the status and build guides own tested capabilities and
-target limits.
+[Devices](docs/devices/index.md) lists machines with documented observations and
+links to each model's support status and quirks. The
+[platform guide](docs/hardware/platforms.md) identifies the chipset-level paths.
 
-A machine's presence in the inventory does not establish every feature on it.
+A machine's presence in the device catalog does not establish every feature on it.
 
 If you are using another system, tell us your setup and what you observed.
 

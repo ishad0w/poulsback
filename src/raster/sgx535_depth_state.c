@@ -2,11 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "sgx535_depth_state.h"
-#ifdef __KERNEL__
-#include <linux/string.h>
-#else
 #include <string.h>
-#endif
 
 enum sgx535_depth_status sgx535_depth_prepare(const struct sgx535_depth_request *input,
                                               struct sgx535_depth_preparation *out)
@@ -21,7 +17,7 @@ enum sgx535_depth_status sgx535_depth_prepare(const struct sgx535_depth_request 
     r = *input;
     if (r.version != SGX535_DEPTH_VERSION || !r.width || !r.height ||
         r.width > SGX535_DEPTH_MAX_DIMENSION || r.height > SGX535_DEPTH_MAX_DIMENSION ||
-        (r.format != SGX535_DEPTH_D16 && r.format != SGX535_DEPTH_D24S8) ||
+        r.format != SGX535_DEPTH_D24S8 ||
         (r.content != SGX535_DEPTH_FRESH && r.content != SGX535_DEPTH_PREVIOUS_SCENE) ||
         r.preserve_after > 1 || r.compare > SGX535_DEPTH_ALWAYS || r.write_enable > 1)
         return SGX535_DEPTH_INVALID;
@@ -33,7 +29,7 @@ enum sgx535_depth_status sgx535_depth_prepare(const struct sgx535_depth_request 
     p.format = r.format;
     p.width = r.width;
     p.height = r.height;
-    p.bytes_per_element = r.format == SGX535_DEPTH_D16 ? 2u : 4u;
+    p.bytes_per_element = 4u;
     /* The selected PSB backing allocation pads both axes to32; pitch is in
      * elements. This row-byte product is not a decoded GPU depth layout. */
     p.pitch_pixels = (r.width + 31u) & ~31u;
@@ -41,13 +37,12 @@ enum sgx535_depth_status sgx535_depth_prepare(const struct sgx535_depth_request 
     p.stride_bytes = p.pitch_pixels * p.bytes_per_element;
     p.allocation_bytes = (uint64_t)p.stride_bytes * p.allocation_height;
     p.zls_control = ((p.pitch_pixels / 16u) - 1u) << 8;
-    p.zls_control |= r.format == SGX535_DEPTH_D16 ? 0xa0000u : 0x50000u;
+    p.zls_control |= sgx535_zls_formats(SGX535_ZLS_I24ZI8S, SGX535_ZLS_I24ZI8S);
     if (r.content == SGX535_DEPTH_PREVIOUS_SCENE)
-        p.zls_control |= 0x200026u;
+        p.zls_control |= SGX535_ZLS_LOAD;
     if (r.preserve_after)
-        p.zls_control |= 0x4000d0u;
+        p.zls_control |= SGX535_ZLS_STORE;
     p.clear_depth_f32 = 0x3f800000u;
-    p.missing_contracts = SGX535_DEPTH_MISSING_ALL;
     p.isp_clear_mask = 0x01d00000u;
     p.isp_set_bits = r.compare << 22;
     if (!r.write_enable)
@@ -60,5 +55,5 @@ enum sgx535_depth_status sgx535_depth_prepare(const struct sgx535_depth_request 
         p.address_pairs[i].required_span_bytes = p.allocation_bytes;
     }
     *out = p;
-    return SGX535_DEPTH_BLOCKED;
+    return SGX535_DEPTH_OK;
 }

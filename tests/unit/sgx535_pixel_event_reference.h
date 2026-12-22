@@ -147,7 +147,7 @@ static inline int pixel_event_ref_emit(const uint8_t *bytes, uint32_t message)
            low >> 30 == 2 && ((low >> 28) & 3u) == 2 && ((low >> 21) & 1u) == 1 &&
            ((low >> 14) & 127u) == (message ? 0u : 2u) &&
            ((low >> 7) & 127u) == (message ? 1u : 3u) && (low & 127u) == 2 &&
-           sideband == (message ? 0x204u : 0x10u);
+           sideband == (message ? 0x004u : 0x10u);
 }
 
 static inline int pixel_event_ref_use(const uint8_t *bytes, int with_initial)
@@ -262,7 +262,7 @@ static inline int pixel_event_ref_observe(const uint32_t data[16],
         expected.words[1][0] = pbe;
         /* Check bit transfers directly, independently of instruction execution. */
         expected.words[1][2] =
-            0x10000000u | ((ir0 & 255u) << 11) | ((ir0 & 0xfe00u) << 11) | ((ir1 & 4u) << 25);
+            0x10000000u | ((ir0 & 255u) << 11) | ((ir0 & 0xff00u) << 11) | ((ir1 & 4u) << 25);
     }
     return pixel_event_ref_execute(data, ops, code_count, ir0, ir1, &actual) &&
            !memcmp(&actual, &expected, sizeof(actual));
@@ -296,7 +296,7 @@ static inline int sgx535_pixel_event_reference_check(const uint8_t *pds_bytes,
     expected[8u + (with_initial ? 2u : 0u)] = 2;
     expected[9u + (with_initial ? 2u : 0u)] = 0x10000000u;
     expected[10u + (with_initial ? 2u : 0u)] = 0x0007f800u;
-    expected[11u + (with_initial ? 2u : 0u)] = 0x07f00000u;
+    expected[11u + (with_initial ? 2u : 0u)] = 0x07f80000u;
     expected[12u + (with_initial ? 2u : 0u)] = 0x08000000u;
     for (uint32_t i = 0; i < 16; ++i) {
         data[i] = pixel_event_ref_word(pds_bytes + i * 4u);

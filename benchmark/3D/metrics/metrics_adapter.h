@@ -13,10 +13,14 @@ static int metrics_debug, metrics_debug_frames, metrics_error;
 static unsigned long metrics_frames, metrics_max_frames;
 static double metrics_begin_time, metrics_last_report, metrics_duration, metrics_limit;
 
-static void metrics_signal_handler(int sig) { metrics_signal = sig; }
+static void metrics_signal_handler(int sig)
+{
+    metrics_signal = sig;
+}
 
 static void metrics_config(Display *dpy, GLXContext context, VisualID visual, unsigned int width,
-                           unsigned int height, int requested_swap) {
+                           unsigned int height, int requested_swap)
+{
     XVisualInfo template, *info;
     int count, i;
     static const int attributes[] = {GLX_RED_SIZE,       GLX_GREEN_SIZE, GLX_BLUE_SIZE,
@@ -44,7 +48,8 @@ static void metrics_config(Display *dpy, GLXContext context, VisualID visual, un
     XFree(info);
 }
 
-static void metrics_help(void) {
+static void metrics_help(void)
+{
     puts("glxgears-metrics: upstream rendering with application timing\n"
          "  --duration SECONDS  finish normally after this elapsed interval\n"
          "  --frames COUNT      finish normally after this many swaps\n"
@@ -56,7 +61,8 @@ static void metrics_help(void) {
          "Timing is application cadence including swap, not GPU or display completion.");
 }
 
-static int metrics_arguments(int argc, char **argv) {
+static int metrics_arguments(int argc, char **argv)
+{
     int i, out = 1;
     for (i = 1; i < argc; i++) {
         double *destination = NULL;
@@ -110,7 +116,8 @@ bad:
     exit(2);
 }
 
-static int metrics_stopped(void) {
+static int metrics_stopped(void)
+{
     double now = frame_clock();
     if (now < 0) {
         metrics_error = 1;
@@ -121,7 +128,8 @@ static int metrics_stopped(void) {
            (metrics_max_frames && metrics_frames >= metrics_max_frames);
 }
 
-static void metrics_report(double now, const char *kind) {
+static void metrics_report(double now, const char *kind)
+{
     struct frame_report short_window, minute;
     if (frame_read(&metrics_stats, now, 1, &short_window) ||
         frame_read(&metrics_stats, now, 60, &minute)) {
@@ -137,7 +145,8 @@ static void metrics_report(double now, const char *kind) {
     fflush(stdout);
 }
 
-static void metrics_begin(void) {
+static void metrics_begin(void)
+{
     struct sigaction action;
     metrics_begin_time = metrics_last_report = frame_clock();
     if (frame_init(&metrics_stats, metrics_begin_time)) {
@@ -156,7 +165,8 @@ static void metrics_begin(void) {
                glGetString(GL_RENDERER), glGetString(GL_VERSION), metrics_duration, metrics_limit);
 }
 
-static void metrics_tick(void) {
+static void metrics_tick(void)
+{
     double now = frame_clock();
     if (frame_add(&metrics_stats, now)) {
         fputs("Metrics clock/capacity failure; minute samples were not silently discarded\n",
@@ -189,7 +199,8 @@ static void metrics_tick(void) {
     }
 }
 
-static void metrics_end(void) {
+static void metrics_end(void)
+{
     metrics_report(frame_clock(), "final");
     if (metrics_debug)
         printf("DEBUG end frames=%lu signal=%d status=%d\n", metrics_frames, (int)metrics_signal,

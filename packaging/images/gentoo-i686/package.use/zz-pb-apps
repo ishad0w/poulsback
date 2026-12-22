@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+# The desktop USE a user of media-video/mpv 0.41 and xfce-base/xfwm4 4.20 on GMA 500/600 needs
+# (vaapi, EGL on X11/Wayland/DRM), without Vulkan.
+media-video/mpv X alsa cplayer drm egl gbm jpeg lcms libarchive lua pulseaudio uchardet vaapi wayland zimg -libmpv -vulkan -javascript -sdl -test
+media-video/ffmpeg X vaapi drm -vulkan -test
+media-libs/libplacebo opengl -vulkan -test
+media-libs/libva X drm wayland
+media-libs/mesa vaapi
+x11-libs/gtk+ X wayland -test
+x11-libs/cairo X
+x11-libs/libxkbcommon X
+media-libs/libglvnd X
+xfce-base/xfwm4 opengl startup-notification xcomposite xpresent
+dev-lang/lua deprecated
+*/* X -vulkan
+*/* CPU_FLAGS_X86: mmx mmxext sse sse2 sse3 ssse3

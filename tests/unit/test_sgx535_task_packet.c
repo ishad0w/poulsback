@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
+#include "sgx535_pixel_event_reference.h"
 #include "sgx535_task_packet.h"
 #include "sgx535_task_packet_internal.h"
 #include "sgx535_engine121.h"
@@ -81,7 +82,7 @@ static void ranges(const struct sgx535_task_packet *p)
  * bases. These numeric inputs are CPU oracles, never physical bank authority. */
 static void fields(const struct sgx535_task_packet *p)
 {
-    uint32_t (*patches)[32] = calloc(SGX535_TASK_PACKET_SECTIONS, sizeof(*patches));
+    uint32_t (*patches)[40] = calloc(SGX535_TASK_PACKET_SECTIONS, sizeof(*patches));
     const uint32_t bases[8] = {0x20000000, 0x41000000, 0x42000000, 0x43000000,
                                0x44000000, 0x45000000, 0x46000000, 0x30000000};
     uint32_t i, j, mask24 = 0, mask28 = 0;
@@ -121,10 +122,10 @@ static void fields(const struct sgx535_task_packet *p)
         } else if (s->kind == SGX535_PACKET_FRAGMENT_PDS) {
             assert((w[0] & 0xf) == 3 && w[8] == 0x20);
         } else if (s->kind == SGX535_PACKET_STATE_PDS) {
-            assert(w[0] == bases[0] + 416);
+            assert(w[0] == bases[0] + 448);
             assert((w[2] & 0x7ff00) >> 8 == 2 && (w[2] & 0xf) == 9);
         } else if (s->kind == SGX535_PACKET_TERMINATE_PDS) {
-            assert(w[0] == bases[0] + 464);
+            assert(w[0] == bases[0] + 496);
             assert((w[2] & 0x7ff00) >> 8 == 4);
         } else if (s->kind == SGX535_PACKET_MTE_STATE) {
             /* The source's 24-bit fields discard the2xx window bits; its
@@ -137,7 +138,7 @@ static void fields(const struct sgx535_task_packet *p)
         } else if (s->kind == SGX535_PACKET_PBE_STATE) {
             assert(w[1] == bases[5]);
         } else if (s->kind == SGX535_PACKET_EVENT_PDS) {
-            assert(w[0] == bases[0] + 480 && (w[2] & 0xf) == 3);
+            assert(w[2] == bases[0] + 512 && (w[0] & 0xf) == 3);
         } else if (s->kind == SGX535_PACKET_TA_STREAM) {
             assert(w[0] == 0x4200000a && w[3] == bases[3] + 64);
             /* Replacing generic OFFSET with PDS_OFFSET would change this
@@ -169,22 +170,16 @@ static void workspace_builds(const struct sgx535_task_request *source)
                                             .profile = SGX535_TASK_PAIR_MASK_SET_W1_PACKED_CONSTANT,
                                             .core_id = source->core_id,
                                             .revision = source->revision,
-                                            .packed_argb = source->packed_argb,
-                                            .width = 16,
-                                            .height = 16};
+                                            .packed_argb = source->packed_argb};
     assert(storage && legacy && out && packet && overlap);
     storage->before = UINT64_C(0x123456789abcdef0);
     storage->after = UINT64_C(0xfedcba9876543210);
-    for (unsigned version = 2; version <= 3; version++) {
-        r.version = version;
-        assert(sgx535_task_packet_build(&r, legacy, packet) == SGX535_TASK_BLOCKED);
-        memset(&storage->words, 0xa5, sizeof(storage->words));
-        assert(sgx535_task_packet_build_words(&r, out, packet, &storage->words) ==
-               SGX535_TASK_BLOCKED);
-        assert(!memcmp(legacy, out, sizeof(*out)));
-        assert(storage->before == UINT64_C(0x123456789abcdef0) &&
-               storage->after == UINT64_C(0xfedcba9876543210));
-    }
+    assert(sgx535_task_packet_build(&r, legacy, packet) == SGX535_TASK_OK);
+    memset(&storage->words, 0xa5, sizeof(storage->words));
+    assert(sgx535_task_packet_build_words(&r, out, packet, &storage->words) == SGX535_TASK_OK);
+    assert(!memcmp(legacy, out, sizeof(*out)));
+    assert(storage->before == UINT64_C(0x123456789abcdef0) &&
+           storage->after == UINT64_C(0xfedcba9876543210));
     assert(sgx535_task_packet_build_words(&r, out, packet, NULL) == SGX535_TASK_INVALID);
     assert(sgx535_task_packet_build_words(&r, out, packet,
                                           (struct sgx535_task_packet_word_workspace *)out) ==
@@ -199,11 +194,11 @@ static void workspace_builds(const struct sgx535_task_request *source)
     assert(sgx535_task_packet_build_words(&r, out, packet, &storage->words) ==
            SGX535_TASK_UNSUPPORTED);
     assert(!memcmp(legacy, out, sizeof(*out)));
-    for (unsigned triangle = 0; triangle < 2; triangle++)
-        memcpy(pair.clip_position[triangle], source->clip_position, sizeof(source->clip_position));
-    assert(sgx535_task_pair_mask_set_packet_build(&pair, legacy, packet) == SGX535_TASK_BLOCKED);
+    memset(&overlap->words, 0, sizeof(overlap->words));
+    assert(sgx535_task_pair_mask_set_packet_build_words(&pair, legacy, packet, &overlap->words) ==
+           SGX535_TASK_OK);
     assert(sgx535_task_pair_mask_set_packet_build_words(&pair, out, packet, &storage->words) ==
-           SGX535_TASK_BLOCKED);
+           SGX535_TASK_OK);
     assert(!memcmp(legacy, out, sizeof(*out)));
     assert(sgx535_task_pair_mask_set_packet_build_words(&pair, out, packet, NULL) ==
            SGX535_TASK_INVALID);
@@ -229,28 +224,41 @@ static void workspace_builds(const struct sgx535_task_request *source)
     free(storage);
 }
 
+/* The DRI v3 packet: its counts, the fixed event and PBE placements, and the
+ * event program against the independent reference. */
+static void event_packets(void)
+{
+    struct sgx535_task_request r = {
+        3, 1, SGX535_ENGINE121_CORE_ID, SGX535_ENGINE121_REVISION, 0xff123456, {0}};
+    struct sgx535_task_packet *p = malloc(sizeof(*p)), *work = malloc(sizeof(*work));
+    const struct sgx535_task_packet_section *epds, *euse;
+    assert(p && work);
+    assert(sgx535_task_packet_build(&r, p, work) == SGX535_TASK_OK);
+    assert(p->version == 3 && p->section_count == 16 && p->relocation_count == 29);
+    epds = find(p, SGX535_PACKET_EVENT_PDS);
+    euse = find(p, SGX535_PACKET_EVENT_USE);
+    assert(epds->byte_count == 148 && euse->byte_count == 32);
+    assert(find(p, SGX535_PACKET_MTE_STATE)->resource_byte_offset == 448);
+    assert(sgx535_pixel_event_reference_check(p->bytes + epds->byte_offset, epds->byte_count,
+                                              p->bytes + euse->byte_offset, euse->byte_count, 1, 0,
+                                              0, 0x00200000u));
+    assert(find(p, SGX535_PACKET_PBE_STATE)->resource_byte_offset == 512);
+    free(work);
+    free(p);
+}
+
 int main(void)
 {
-    struct sgx535_task_request r = {2,
-                                    1,
-                                    SGX535_ENGINE121_CORE_ID,
-                                    SGX535_ENGINE121_REVISION,
-                                    {{0xbf000000, 0xbf000000, 0, 0x3f800000},
-                                     {0x3f000000, 0xbf000000, 0, 0x3f800000},
-                                     {0, 0x3f000000, 0, 0x3f800000}},
-                                    0x12345678,
-                                    {0}};
+    struct sgx535_task_request r = {
+        3, 1, SGX535_ENGINE121_CORE_ID, SGX535_ENGINE121_REVISION, 0x12345678, {0}};
     struct sgx535_task_request bad;
     struct sgx535_task_packet *p = malloc(sizeof(*p)), *work = malloc(sizeof(*work));
     struct sgx535_task_packet *before = malloc(sizeof(*before));
-    uint8_t *b;
     size_t i;
     assert(p && work && before);
     workspace_builds(&r);
-    assert(SGX535_TASK_IMAGE_VERSION == 1 && SGX535_TASK_IMAGE_BYTES == 128);
-    assert(sgx535_task_packet_build(&r, p, work) == SGX535_TASK_BLOCKED);
-    assert(sgx535_task_packet_validate(&r, p, work) == SGX535_TASK_BLOCKED);
-    assert(p->missing_contracts == SGX535_PACKET_MISSING_ALL);
+    event_packets();
+    assert(sgx535_task_packet_build(&r, p, work) == SGX535_TASK_OK);
     ranges(p);
     fields(p);
     assert(sw(p, SGX535_PACKET_MTE_STATE, 0) == 0x54c1);
@@ -267,14 +275,7 @@ int main(void)
     assert(sw(p, SGX535_PACKET_TERMINATE_STATE, 1) == 0x40004);
     assert(sw(p, SGX535_PACKET_FRAGMENT_PDS, 12) == 0x07000345);
     *before = *p;
-    b = (uint8_t *)p;
-    for (i = 0; i < sizeof(*p); i++) {
-        b[i] ^= 1;
-        assert(sgx535_task_packet_validate(&r, p, work) == SGX535_TASK_INVALID);
-        b[i] ^= 1;
-    }
-    assert(!memcmp(before, p, sizeof(*p)));
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < 6; i++) {
         bad = r;
         switch (i) {
         case 0:
@@ -292,30 +293,23 @@ int main(void)
         case 4:
             bad.reserved[2] = 1;
             break;
-        case 5:
-            bad.clip_position[0][3] = 0;
-            break;
-        case 6:
-            bad.clip_position[1][0] = 0x7fc00000;
-            break;
-        default:
-            bad.clip_position[2][1] = 0x40000000;
+        default: /* A pair request's identity. */
+            bad.version = SGX535_TASK_PAIR_PACKET_VERSION;
+            bad.profile = SGX535_TASK_PAIR_MASK_SET_W1_PACKED_CONSTANT;
             break;
         }
         assert(sgx535_task_packet_build(&bad, p, work) == SGX535_TASK_UNSUPPORTED);
         assert(!memcmp(before, p, sizeof(*p)));
     }
     assert(sgx535_task_packet_build(&r, p, p) == SGX535_TASK_INVALID);
-    assert(sgx535_task_packet_validate(&r, p, p) == SGX535_TASK_INVALID);
     assert(!memcmp(before, p, sizeof(*p)));
     assert(sgx535_task_packet_build(NULL, p, work) == SGX535_TASK_INVALID);
     assert(sgx535_task_packet_build(&r, NULL, work) == SGX535_TASK_INVALID);
     assert(sgx535_task_packet_build(&r, p, NULL) == SGX535_TASK_INVALID);
     for (i = 0; i < 1000; i++) {
         r.packed_argb = r.packed_argb * 1664525u + 1013904223u;
-        assert(sgx535_task_packet_build(&r, p, work) == SGX535_TASK_BLOCKED);
+        assert(sgx535_task_packet_build(&r, p, work) == SGX535_TASK_OK);
         assert(p->packed_argb == r.packed_argb);
-        assert(sgx535_task_packet_validate(&r, p, work) == SGX535_TASK_BLOCKED);
     }
     {
         union overlapping_packet {
@@ -325,7 +319,7 @@ int main(void)
         union overlapping_packet *overlap = malloc(sizeof(*overlap));
         assert(overlap);
         overlap->r = r;
-        assert(sgx535_task_packet_build(&overlap->r, &overlap->p, work) == SGX535_TASK_BLOCKED);
+        assert(sgx535_task_packet_build(&overlap->r, &overlap->p, work) == SGX535_TASK_OK);
         assert(!memcmp(&overlap->p, p, sizeof(*p)));
         free(overlap);
     }

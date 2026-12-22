@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+# Glamor (image): Mesa and libepoxy; xorg-server is rebuilt with zz-pb-glamor's USE.
+=dev-util/spirv-headers-1.4.363.0
+=dev-util/spirv-tools-1.4.363.0
+=media-libs/libepoxy-1.5.10-r3
+=media-libs/mesa-26.2.7
+=x11-base/xorg-server-21.1.26
+=x11-libs/xcb-util-keysyms-0.4.1

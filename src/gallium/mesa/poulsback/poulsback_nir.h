@@ -3,50 +3,35 @@
 
 #ifndef POULSBACK_NIR_H
 #define POULSBACK_NIR_H
-#include "sgx535_fragment_linkage.h"
-#include "sgx535_fragment_normalized.h"
+#include <stdbool.h>
+#include <stdint.h>
 struct pipe_screen;
 struct nir_shader;
-/* Internal compiler configuration only, independent of API/render caps and
- * screen publication. VS follows Mesa's CPU draw/NIR-to-TGSI path; FS keeps
- * intrinsic IO for the strict fragment adapter. Options have static lifetime. */
+/* The compiler options, which have static lifetime. Not the API's or the screen's caps. */
 void poulsback_nir_screen_init(struct pipe_screen *);
-/* Standard structural passes on transferred, driver-owned valid FS NIR.
- * No floating arithmetic optimization, floating-constraint change, guessed uniform
- * layout or unrelated unsupported-instruction pruning. Idempotent with finalize_nir.
- * Constant scalar32 iadd/imul/ishl trees used as load_uniform offsets are
- * folded only under a checked non-wrapping address model. Only now-unused
- * nodes in that proven tree are removed; shared and unrelated uses remain.
- * The strict adapter still decides whether the complete result is supported. */
+/* Structural passes on a driver-owned fragment shader: globals to locals, variables to SSA, dead
+ * derefs and variables removed. No floating-point change and nothing pruned as unsupported: the
+ * fragment compiler decides that. Finalizing twice is harmless. */
 void poulsback_nir_finalize_fragment(struct nir_shader *);
-/* Own a per-draw clone with statically addressed FS CB0 loads replaced by
- * their exact 32-bit words. The complete original is validated first; no FP
- * evaluation, optimization, layout guessing or mutation of the bound shader.
- * Byte count must be DWORD-aligned and every referenced word must be present,
- * including dead loads. Caller serializes shader/constant ownership, owns the
- * returned ralloc shader, and must revalidate its chosen native profile.
- * Errors leave *out unchanged. This supplies no uniform upload/native caps. */
-int poulsback_nir_specialize_fragment(const struct nir_shader *,
-                                      enum sgx535_fragment_uniform_layout, const void *, size_t,
-                                      struct nir_shader **out);
-
-struct poulsback_nir_solid_fragment {
-    struct sgx535_fragment_instruction instruction[SGX535_NIR_MAX_INSTRUCTIONS];
-    struct sgx535_fragment_normalized_candidate program;
-    uint32_t instruction_count;
-};
-/* Compile an already specialized zero-input/no-uniform graph. All original
- * nodes are validated; no unused unsupported operation is pruned. The result
- * owns its scalar IR and existing normalized construction, with qualification
- * fields false. Errors preserve output; no driver capability is selected. */
-enum sgx535_nir_status poulsback_nir_solid_fragment_ir(const struct nir_shader *,
-                                                       enum sgx535_fragment_uniform_layout,
-                                                       struct poulsback_nir_solid_fragment *);
-/* Checked zero-input source before per-draw capture. MAD graphs require a
- * uniform load. Direct uniforms retain their checked logical DWORD extent;
- * this immutable CSO validation supplies no values or upload authority. */
-enum sgx535_nir_status
-poulsback_nir_solid_fragment_source_ir(const struct nir_shader *,
-                                       enum sgx535_fragment_uniform_layout,
-                                       struct poulsback_nir_solid_fragment *);
+/* Gallium's utility shaders come as TGSI: their NIR as st leaves a GLSL shader's, noperspective as
+ * smooth (w is 1), finalized. NULL without tokens or memory. */
+struct nir_shader *poulsback_nir_from_tgsi(const void *tokens, struct pipe_screen *);
+/* The lowest sampler unit below UNITS that the program does not read, for GL_POLYGON_STIPPLE's
+ * pattern (docs/internals/mesa/draw-state.md#polygon-stipple); UNITS when it reads them all. */
+unsigned poulsback_nir_stipple_unit(const struct nir_shader *, unsigned units);
+/* A copy that first discards where the 32 x 32 pattern on UNIT is not clear at the window position;
+ * NULL without memory. */
+struct nir_shader *poulsback_nir_stipple_fragment(const struct nir_shader *, unsigned unit);
+/* A copy for GL_COORD_REPLACE: reads of TEXk with bit k of MASK read gl_PointCoord as (x, y, 0, 1).
+ * MASK is not 0 and names coordinates the program reads. NULL without memory. */
+struct nir_shader *poulsback_nir_sprite_fragment(const struct nir_shader *, unsigned mask);
+/* Bit k: a texture operation takes its projector from TEXk.w, as fixed-function TXP does. */
+uint8_t poulsback_nir_proj_tex_mask(const struct nir_shader *);
+/* A copy without those projectors for the bits in MASK, whose TEXk.w must be 1.0. */
+struct nir_shader *poulsback_nir_drop_unit_projector_fragment(const struct nir_shader *,
+                                                              uint8_t mask);
+/* Whether REFUSAL names a resource limit. Only such a refusal may fail a GLSL link (GL 2.1 2.15.2,
+ * GLSL ES 1.00 Appendix A 7); any other reason, an unlisted one included, leaves the program linked
+ * and its draws skipped by name. */
+bool poulsback_link_limit(const char *refusal);
 #endif

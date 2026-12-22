@@ -1,0 +1,77 @@
+{
+  "device_ready": true,
+  "images": {
+    "completed": {
+      "data": {
+        "bytes": 2904,
+        "sha256": "59f833b5cb2af3a9642fda87dd4fbe70a5acda372a5cf48b9ba6f9ad9dc33b54"
+      },
+      "text": {
+        "bytes": 8704,
+        "sha256": "e274c82c08d326c0d277604130b0dc47f2ebc5c84b34a55c6716433e733345c0"
+      }
+    },
+    "failed": {
+      "data": {
+        "bytes": 2904,
+        "sha256": "59f833b5cb2af3a9642fda87dd4fbe70a5acda372a5cf48b9ba6f9ad9dc33b54"
+      },
+      "text": {
+        "bytes": 8592,
+        "sha256": "27f1d197d5b3d2352f8934fab448b8b2270ad663d4b652f0fbb94c4cc0fb30a3"
+      }
+    }
+  },
+  "schema": "poulsback-msvdx-fw-manifest-v1",
+  "shipped_variant": "completed",
+  "sources": {
+    "abi.s": {
+      "bytes": 13456,
+      "sha256": "4ce95274c3817ad316910679389156e41487d8286b3d798f430df7c51f5c9082"
+    },
+    "boot.s": {
+      "bytes": 3254,
+      "sha256": "cba49f48cf56661efa2acfed2c70c8b396e628012381ef57590f2e3d2d17f1fc"
+    },
+    "context.s": {
+      "bytes": 19252,
+      "sha256": "e3a6de47dbdd4e33cb0ff3e0cde6c9ecaedd3676ebb82aee3baf7764c9cd2971"
+    },
+    "ctrl.s": {
+      "bytes": 33557,
+      "sha256": "4356b6db1a320e4199b37065bf11112fe7c12133565764d67bda67dc32675efe"
+    },
+    "data.s": {
+      "bytes": 3277,
+      "sha256": "61b42708496321175c6fafe183e64fa855f7a15a08dcaf96fd81f894edaeb77e"
+    },
+    "dispatch.s": {
+      "bytes": 5185,
+      "sha256": "c1c0ba7ccc73e38a930f98c31089efe166747fc5816b150e51f516a70f55c18a"
+    },
+    "dma.s": {
+      "bytes": 4850,
+      "sha256": "31a8f378785eaf6f56525cd72689b32476e3c46d6a815469762255c82268411e"
+    },
+    "macros.s": {
+      "bytes": 3261,
+      "sha256": "d01da610d14e8dee55e41c0eb7c748c164e5e8e1fa19c5793f1b41f45c069200"
+    },
+    "msvdx-fw.s": {
+      "bytes": 1174,
+      "sha256": "013d1ebd1dcd7e52916db8b6a11d1047195d13a63b251772563b13284b94d55c"
+    },
+    "reply.s": {
+      "bytes": 2723,
+      "sha256": "d0733e1546a2e40ee692a84ad53abf5aa537b491a3f67a64f9468bd0871bbaaf"
+    },
+    "ring.s": {
+      "bytes": 3529,
+      "sha256": "a9cc0736c300382505acec17f2dc5eb27207e2738d8f7558b1f4ed5bf60558e5"
+    },
+    "slice.s": {
+      "bytes": 19953,
+      "sha256": "5e88e44e78e6d3aa50c869fc8088b2e5566bcdfe195818b8981554bcd06488a5"
+    }
+  }
+}

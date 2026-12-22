@@ -1,0 +1,20 @@
+; SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+; SPDX-License-Identifier: MIT
+;
+; Resident init step 2 (runs after secondary.pds loads sa0..sa47).
+; Install steady-state event PDS (sa4 -> 0xa68, sa5 -> 0xa6c), publish
+; init_done = 1 at ctrl +0xc0 ([sa0, #48]), fence, and signal SW_EVENT.
+mov.wm1 r0, sa4
+str #666, r0
+mov.wm1 r0, sa5
+str #667, r0
+mov.wm1 r1, sa0
+limm r0, #1
+stad.bpcache [r1, #48], r0
+idf drc0, st
+wdf drc0
+limm r0, #0x4000
+str #75, r0
+idf drc0, st
+wdf drc0
+nop.end

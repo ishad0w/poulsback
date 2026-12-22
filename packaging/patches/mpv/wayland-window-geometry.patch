@@ -1,0 +1,74 @@
+From: Alex <alex@kmn.io>
+Subject: wayland: set the xdg_surface window geometry with every resize
+Forwarded: no
+
+Since mpv 0.41 (upstream 9871ed5e, PR 16561) the window geometry is
+never set (0.40's prepare_resize() set it), so compositors use the
+bounding box of the main surface and its subsurfaces. Weston computes that
+box in the xdg_toplevel commit handler, before it applies the synchronized
+subsurfaces, and applies wl_subsurface.set_position at once: the video
+subsurface counts with its new position but its previous size.
+
+With --vo=dmabuf-wayland --fs, a 1920x1080 video on a 1280x800 output is
+first committed at 1920x1080 (the fullscreen configure has not arrived),
+then letterboxed at 1280x720, 40 px down. Weston sees 1920x1120, larger
+than the configured fullscreen state, and disconnects mpv
+("xdg_surface geometry (1920 x 1120) is larger than the configured
+fullscreen state (1280 x 800)"), seen with Weston 15 and 16. With the
+geometry set, Weston checks it instead of the box.
+
+Set the window geometry to the main surface's viewport size wherever that
+size is set for the next commit: vo_wayland_handle_scale() (vo=gpu,
+gpu-next, wlshm, vulkan contexts) and vo_dmabuf_wayland resize(). It is
+double-buffered state committed with that frame, so it never runs ahead of
+the surface, as setting it from the configure handler would.
+Requesting fullscreen before the first commit would also avoid the
+transient 1920x1080 frame; that is left out to keep this change small.
+
+Applies to mpv 0.42.0.
+
+--- a/video/out/vo_dmabuf_wayland.c
++++ b/video/out/vo_dmabuf_wayland.c
+@@ -554,6 +554,8 @@
+     int window_h = MPMAX(0, p->screen_osd_res.mt + p->screen_osd_res.mb) + mp_rect_h(dst);
+     wp_viewport_set_destination(wl->viewport, lround(window_w / wl->scaling_factor),
+                                 lround(window_h / wl->scaling_factor));
++    vo_wayland_set_window_geometry(wl, lround(window_w / wl->scaling_factor),
++                                   lround(window_h / wl->scaling_factor));
+ 
+     //now we restore pan for video viewport calculation
+     vo->opts->pan_x = opts->pan_x;
+--- a/video/out/wayland_common.c
++++ b/video/out/wayland_common.c
+@@ -4499,6 +4499,21 @@
+         height = lround(mp_rect_h(wl->geometry) / wl->scaling_factor);
+     }
+     wp_viewport_set_destination(wl->viewport, width, height);
++    vo_wayland_set_window_geometry(wl, width, height);
++}
++
++/*
++ * Set the xdg_surface window geometry to the size the next commit gives the main
++ * surface. Without it, compositors fall back to the bounding box of the surface and its
++ * subsurfaces, and Weston computes that box when the parent commit applies, with a
++ * subsurface's new position but its previous size: going fullscreen with a video larger
++ * than the output (1920x1080 on 1280x800, letterboxed 40 px down) gives 1920x1120, and
++ * Weston disconnects the client for exceeding the fullscreen size.
++ */
++void vo_wayland_set_window_geometry(struct vo_wayland_state *wl, int width, int height)
++{
++    if (width > 0 && height > 0)
++        xdg_surface_set_window_geometry(wl->xdg_surface, 0, 0, width, height);
+ }
+ 
+ bool vo_wayland_valid_format(struct vo_wayland_state *wl, uint32_t drm_format, uint64_t modifier)
+--- a/video/out/wayland_common.h
++++ b/video/out/wayland_common.h
+@@ -237,6 +237,7 @@
+ 
+ void vo_wayland_handle_color(struct vo_wayland_state *wl, struct mp_image_params *params);
+ void vo_wayland_handle_scale(struct vo_wayland_state *wl);
++void vo_wayland_set_window_geometry(struct vo_wayland_state *wl, int width, int height);
+ void vo_wayland_set_opaque_region(struct vo_wayland_state *wl, bool alpha);
+ void vo_wayland_sync_swap(struct vo_wayland_state *wl);
+ void vo_wayland_uninit(struct vo *vo);

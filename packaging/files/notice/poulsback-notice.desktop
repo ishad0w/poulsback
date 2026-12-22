@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+[Desktop Entry]
+Type=Application
+Name=Poulsback notices
+Comment=Says once per boot when the Poulsback driver is not running or system sleep is unavailable
+TryExec=/usr/libexec/poulsback/notice
+Exec=/usr/libexec/poulsback/notice session
+Terminal=false
+NoDisplay=true

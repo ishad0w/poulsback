@@ -1,0 +1,784 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+
+/* CPU-only join of the real uploader, canonical resource, slab, WS reservation
+ * accounting and frame discard. Fake BOs replace GEM allocation; the engine's
+ * one-line discard adapter calls the real writer. No SUBMIT is issued. */
+#define align frame_private_align
+#include "poulsback_frame_private.h"
+#undef align
+#include "test_frame_fakes.h"
+#include <errno.h>
+#include <pthread.h>
+#include "poulsback_image.c"
+#include "poulsback_resource.c"
+#include "util/u_upload_mgr.h"
+#include <linux/sync_file.h>
+#include <stdarg.h>
+#include <sys/eventfd.h>
+
+void __wrap_poulsback_engine_discard(struct poulsback_engine *);
+void __wrap_poulsback_engine_discard(struct poulsback_engine *engine)
+{
+    poulsback_frame_discard((struct poulsback_frame_writer *)engine);
+}
+uint32_t __wrap_poulsback_engine_draws(const struct poulsback_engine *);
+uint32_t __wrap_poulsback_engine_draws(const struct poulsback_engine *engine)
+{
+    return poulsback_frame_draws((const struct poulsback_frame_writer *)engine);
+}
+/* The model's engine runs no witness programs: nothing to read. */
+void __wrap_poulsback_engine_witnesses_done(struct poulsback_engine *);
+void __wrap_poulsback_engine_witnesses_done(struct poulsback_engine *engine)
+{
+    (void)engine;
+}
+int __wrap_poulsback_engine_destroy(struct poulsback_engine *, int *);
+int __wrap_poulsback_engine_destroy(struct poulsback_engine *engine, int *status)
+{
+    poulsback_frame_writer_destroy((struct poulsback_frame_writer *)engine);
+    *status = 1;
+    return 0;
+}
+static int model_fence = -1, model_status, model_query_error;
+int ioctl(int fd, unsigned long request, ...)
+{
+    va_list args;
+    CHECK(fd == model_fence && request == SYNC_IOC_FILE_INFO);
+    va_start(args, request);
+    struct sync_file_info *info = va_arg(args, struct sync_file_info *);
+    va_end(args);
+    if (model_query_error) {
+        errno = model_query_error;
+        return -1;
+    }
+    info->num_fences = 1;
+    info->status = model_status;
+    return 0;
+}
+static unsigned large_live, large_allocs, large_frees;
+static bool no_space; /* the kernel's BO budget refuses a creation */
+static unsigned nowait_refusals, waited_refusals;
+static bool fail_frame, tested_oom;
+static int frame_alloc(void *data, uint32_t cls, uint64_t bytes, struct poulsback_frame_bo *out)
+{
+    return fail_frame ? -ENOMEM : fake_alloc(data, cls, bytes, out);
+}
+int drmIoctl(int fd, unsigned long request, void *arg)
+{
+    CHECK(fd >= 0);
+    if (request == DRM_IOCTL_PB_BO_CREATE) {
+        struct poulsback_bo_create *bo = arg;
+        CHECK(bo->abi == POULSBACK_BO_ABI && bo->bo_class == POULSBACK_BO_CLASS_GENERAL &&
+              !(bo->flags & ~POULSBACK_BO_NO_WAIT) &&
+              (bo->size == (32u << 20) || bo->size == POULSBACK_SLAB_BYTES)); /* or a slab's */
+        if (no_space) {
+            (bo->flags & POULSBACK_BO_NO_WAIT) ? nowait_refusals++ : waited_refusals++;
+            errno = ENOSPC;
+            return -1;
+        }
+        large_live++;
+        bo->handle = 100u + ++large_allocs;
+        bo->gpu_va = 0x70000000u + (large_allocs - 1u) * (64u << 20);
+        bo->mmap_offset = 0; /* /dev/zero supplies CPU-only test mappings. */
+        return 0;
+    }
+    if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
+        /* Storage busy with no job of its own (another context's open frame reads it): a
+         * signalled fence, so wait_idle finds none to wait for. */
+        struct dma_buf_export_sync_file *sync = arg;
+        CHECK(sync->flags == DMA_BUF_SYNC_RW);
+        model_fence = sync->fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        CHECK(sync->fd >= 0);
+        model_status = 1;
+        return 0;
+    }
+    CHECK(request == DRM_IOCTL_GEM_CLOSE && large_live);
+    const struct drm_gem_close *bo = arg;
+    CHECK(bo->handle > 100u && bo->handle <= 100u + large_allocs);
+    large_live--;
+    large_frees++;
+    return 0;
+}
+/* A flush submits the open frame of FLUSH_ENDS, which then holds nothing. */
+static struct poulsback_ws_render *flush_ends;
+static unsigned flushes;
+static void model_flush(struct pipe_context *ctx, struct pipe_fence_handle **fence, unsigned flags)
+{
+    CHECK(ctx && !fence && !flags);
+    flushes++;
+    if (flush_ends)
+        flush_ends->open_sequence = 0;
+}
+int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd);
+int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
+{
+    CHECK(fd >= 0 && handle && flags == DRM_CLOEXEC && prime_fd);
+    *prime_fd = open("/dev/null", O_RDONLY | O_CLOEXEC); /* the caller closes it */
+    return *prime_fd < 0 ? -1 : 0;
+}
+#define BUFFER_BYTES 4096
+static void *map_range(struct pipe_context *ctx, struct pipe_resource *buffer, unsigned usage,
+                       int x, int width, struct pipe_transfer **transfer)
+{
+    const struct pipe_box box = {.x = x, .width = width, .height = 1, .depth = 1};
+    *transfer = NULL;
+    return ctx->buffer_map(ctx, buffer, 0, usage, &box, transfer);
+}
+static unsigned open_transfers(const struct poulsback_resource_domain *d)
+{
+    unsigned n = 0;
+    for (const struct poulsback_transfer *t = d->transfers; t; t = t->next)
+        n++;
+    return n;
+}
+/* A mapped buffer's other ranges stay reachable (glClearBufferSubData): a map or
+ * clear of a range no open transfer overlaps is admitted and the others refuse, bytes
+ * unchanged; a buffer with an open transfer is never renamed, so its pointer stays valid. */
+static void two_transfers(struct pipe_context *ctx, struct pipe_screen *screen,
+                          struct poulsback_resource_domain *d, struct poulsback_ws *ws)
+{
+    const struct pipe_resource t = {.target = PIPE_BUFFER,
+                                    .format = PIPE_FORMAT_R8_UNORM,
+                                    .width0 = BUFFER_BYTES,
+                                    .height0 = 1,
+                                    .depth0 = 1,
+                                    .array_size = 1,
+                                    .bind = PIPE_BIND_VERTEX_BUFFER};
+    const unsigned rw = PIPE_MAP_READ | PIPE_MAP_WRITE;
+    const uint8_t pattern[4] = {1, 2, 3, 4};
+    uint8_t model[BUFFER_BYTES];
+    struct pipe_resource *buffer = screen->resource_create(screen, &t);
+    struct poulsback_resource *r = (struct poulsback_resource *)buffer;
+    struct pipe_transfer *t1, *t2, *t3;
+    CHECK(buffer && !d->error);
+    memset(model, 0xaa, sizeof(model));
+    ctx->buffer_subdata(ctx, buffer, 0, 0, BUFFER_BYTES, model);
+    uint8_t *p1 = map_range(ctx, buffer, rw, 64, 16, &t1);
+    CHECK(p1 == r->cpu + 64 && t1 && r->mapped == 1);
+    memset(p1, 0x11, 16);
+    memset(model + 64, 0x11, 16);
+    /* every way to overlap [64, 80): inside, around, across either end, equal, whole */
+    static const int overlap[][2] = {{64, 16}, {70, 4}, {60, 8}, {72, 16}, {0, BUFFER_BYTES},
+                                     {63, 2},  {79, 2}, {0, 65}, {79, 100}};
+    for (unsigned i = 0; i < sizeof(overlap) / sizeof(overlap[0]); i++) {
+        CHECK(!map_range(ctx, buffer, rw, overlap[i][0], overlap[i][1], &t2) && !t2);
+        CHECK(d->error == -EBUSY && r->mapped == 1 && open_transfers(d) == 1);
+        d->error = 0;
+        CHECK(!memcmp(r->cpu, model, BUFFER_BYTES) && p1 == r->cpu + 64);
+    }
+    /* a whole-resource discard overlaps every transfer, its box aside: it would empty the valid range */
+    CHECK(!map_range(ctx, buffer, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0, 16, &t2));
+    CHECK(!t2 && d->error == -EBUSY && r->mapped == 1 && open_transfers(d) == 1);
+    CHECK(util_ranges_intersect(&r->valid, 64, 80) && !memcmp(r->cpu, model, BUFFER_BYTES));
+    d->error = 0;
+    /* disjoint ranges, touching or not, before, after and at the end: own pointer, same storage */
+    static const int disjoint[][2] = {{48, 16}, {80, 16}, {0, 16}, {BUFFER_BYTES - 16, 16}};
+    for (unsigned i = 0; i < sizeof(disjoint) / sizeof(disjoint[0]); i++) {
+        uint8_t *p = map_range(ctx, buffer, rw, disjoint[i][0], 16, &t2);
+        CHECK(p == r->cpu + disjoint[i][0] && p != p1 && t2 && r->mapped == 2 &&
+              open_transfers(d) == 2 && !d->error);
+        memset(p, 0x40 + (int)i, 16);
+        memset(model + disjoint[i][0], 0x40 + (int)i, 16);
+        ctx->buffer_unmap(ctx, t2);
+        CHECK(r->mapped == 1 && open_transfers(d) == 1 && p1 == r->cpu + 64);
+    }
+    /* either transfer may go first; the other keeps its bytes and its flush */
+    uint8_t *p2 = map_range(ctx, buffer, rw | PIPE_MAP_FLUSH_EXPLICIT, 16, 16, &t2);
+    CHECK(p2 == r->cpu + 16 && t2 && r->mapped == 2);
+    memset(p2, 0x22, 16);
+    memset(model + 16, 0x22, 16);
+    ctx->buffer_unmap(ctx, t1);
+    CHECK(r->mapped == 1 && open_transfers(d) == 1 && &d->transfers->base == t2);
+    const struct pipe_box part = {.x = 8, .width = 8, .height = 1, .depth = 1};
+    ctx->transfer_flush_region(ctx, t2, &part);
+    CHECK(!d->error && !memcmp(r->cpu, model, BUFFER_BYTES));
+    p1 = map_range(ctx, buffer, rw, 64, 16, &t1); /* the freed range maps again, the held one not */
+    CHECK(p1 == r->cpu + 64 && r->mapped == 2);
+    CHECK(!map_range(ctx, buffer, rw, 24, 16, &t3) && d->error == -EBUSY);
+    d->error = 0;
+    ctx->buffer_unmap(ctx, t2);
+    CHECK(r->mapped == 1 && &d->transfers->base == t1 && p1 == r->cpu + 64);
+    memset(p1, 0x33, 16);
+    memset(model + 64, 0x33, 16);
+    ctx->buffer_unmap(ctx, t1);
+    CHECK(!r->mapped && !d->transfers && !memcmp(r->cpu, model, BUFFER_BYTES));
+
+    /* clear_buffer is u_default_clear_buffer over buffer_map: beside a mapped range it writes
+     * exactly its pattern (a partial last element too) and leaves the mapped bytes, whose
+     * pointer stays valid; over it, it writes nothing. */
+    p1 = map_range(ctx, buffer, rw, 64, 16, &t1);
+    CHECK(p1 == r->cpu + 64);
+    static const unsigned clears[][2] = {{128, 25}, {48, 16}, {80, 16}, {0, 64}, {96, 3000}};
+    for (unsigned i = 0; i < sizeof(clears) / sizeof(clears[0]); i++) {
+        for (unsigned k = 0; k < clears[i][1]; k++)
+            model[clears[i][0] + k] = pattern[k % 4];
+        ctx->clear_buffer(ctx, buffer, clears[i][0], clears[i][1], pattern, 4);
+        CHECK(!d->error && !memcmp(r->cpu, model, BUFFER_BYTES) && p1 == r->cpu + 64);
+        CHECK(r->mapped == 1 && open_transfers(d) == 1);
+    }
+    static const unsigned refused[][2] = {{60, 8}, {64, 16}, {70, 4}, {79, 20}, {0, BUFFER_BYTES}};
+    for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        ctx->clear_buffer(ctx, buffer, refused[i][0], refused[i][1], pattern, 4);
+        CHECK(d->error == -EBUSY && !memcmp(r->cpu, model, BUFFER_BYTES) && r->mapped == 1);
+        d->error = 0;
+    }
+    ctx->buffer_unmap(ctx, t1);
+    ctx->clear_buffer(ctx, buffer, 60, 8, pattern, 4); /* nothing open: the same range clears */
+    for (unsigned k = 0; k < 8; k++)
+        model[60 + k] = pattern[k % 4];
+    CHECK(!d->error && !r->mapped && !memcmp(r->cpu, model, BUFFER_BYTES));
+    pipe_resource_reference(&buffer, NULL);
+
+    /* Busy storage (B's open frame reads it) beside an open transfer is waited for and never
+     * renamed; the same writes to buffers with no transfer rename them, as before. */
+    struct poulsback_ws_render *b = calloc(1, sizeof(*b));
+    struct pipe_resource *buffers[3];
+    struct poulsback_resource_gpu pinned[3];
+    struct poulsback_resource *rs[3];
+    uint8_t fresh[BUFFER_BYTES];
+    CHECK(b);
+    b->ws = ws;
+    b->next = ws->renders;
+    ws->renders = b;
+    ctx->flush = model_flush;
+    memset(fresh, 0xaa, sizeof(fresh));
+    for (unsigned i = 0; i < 3; i++) {
+        buffers[i] = screen->resource_create(screen, &t);
+        rs[i] = (struct poulsback_resource *)buffers[i];
+        CHECK(buffers[i]);
+        ctx->buffer_subdata(ctx, buffers[i], 0, 0, BUFFER_BYTES, fresh);
+        CHECK(!poulsback_resource_buffer_gpu(buffers[i], poulsback_ws_render_frame_sequence(b),
+                                             &pinned[i]));
+        CHECK(!pthread_mutex_lock(&d->lock) && storage_busy(d, rs[i]) &&
+              !pthread_mutex_unlock(&d->lock));
+    }
+    const struct poulsback_slab_entry *held = rs[0]->storage;
+    uint8_t *q1 = map_range(ctx, buffers[0], PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, 0, 16, &t1);
+    CHECK(q1 == pinned[0].cpu && t1 && rs[0]->mapped == 1);
+    memset(q1, 0x11, 16);
+    memcpy(model, fresh, sizeof(model));
+    memset(model, 0x11, 16);
+    /* A discard with DONTBLOCK is refused at once, with no flush and no rename;
+     * with no transfer it renames. */
+    const unsigned discard = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DONTBLOCK;
+    CHECK(!map_range(ctx, buffers[0], discard, 32, 16, &t2) && d->error == -EBUSY && !flushes);
+    d->error = 0;
+    CHECK(rs[0]->storage == held && rs[0]->cpu == q1 && !memcmp(q1, model, 16) &&
+          rs[0]->mapped == 1);
+    uint8_t *q = map_range(ctx, buffers[1], discard, 32, 16, &t2);
+    CHECK(q && q != pinned[1].cpu + 32 && !flushes && !d->error);
+    ctx->buffer_unmap(ctx, t2);
+    /* A write that keeps the bytes flushes and waits; the frame stays open and no fence is
+     * to be had, so it is refused beside the transfer, and renames without one. */
+    CHECK(!map_range(ctx, buffers[0], rw, 32, 16, &t2) && d->error == -EBUSY && flushes == 1);
+    d->error = 0;
+    CHECK(rs[0]->storage == held && rs[0]->cpu == q1 && !memcmp(q1, model, 16) &&
+          rs[0]->mapped == 1 && open_transfers(d) == 1);
+    const struct poulsback_slab_entry *old = rs[2]->storage;
+    q = map_range(ctx, buffers[2], rw, 32, 16, &t2);
+    CHECK(q && q == rs[2]->cpu + 32 && rs[2]->storage != old && flushes == 2 && !d->error);
+    CHECK(!memcmp(rs[2]->cpu, fresh, BUFFER_BYTES));
+    ctx->buffer_unmap(ctx, t2);
+    /* The flush submits the frame: the discard waited for it, found the storage idle and
+     * wrote in place beside the transfer, whose pointer and bytes held. */
+    flush_ends = b;
+    q = map_range(ctx, buffers[0], PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, 32, 16, &t2);
+    CHECK(q == pinned[0].cpu + 32 && t2 && flushes == 3 && !b->open_sequence && !d->error);
+    CHECK(rs[0]->storage == held && rs[0]->cpu == q1 && !memcmp(q1, model, 16));
+    ctx->buffer_unmap(ctx, t2);
+    ctx->buffer_unmap(ctx, t1);
+    CHECK(!rs[0]->mapped && !d->transfers && !memcmp(rs[0]->cpu, model, 16));
+    flush_ends = NULL;
+    ctx->flush = NULL;
+    /* A direct index list's bytes count as written from the draw on. Bytes the client never
+     * wrote are written in place while B's open frame uses the storage; the bytes a list of
+     * that frame reads are not: their write takes other storage, in every context. */
+    {
+        struct pipe_resource *ib = screen->resource_create(screen, &t);
+        struct poulsback_resource *ir = (struct poulsback_resource *)ib;
+        struct poulsback_resource_gpu g;
+        const uint64_t seq = poulsback_ws_render_frame_sequence(b);
+        const unsigned flushed = flushes;
+        CHECK(ib && seq);
+        ctx->buffer_subdata(ctx, ib, 0, 0, 64, fresh);
+        CHECK(!poulsback_resource_buffer_gpu(ib, seq, &g));
+        const struct poulsback_slab_entry *used = ir->storage;
+        ctx->buffer_subdata(ctx, ib, 0, 256, 64, fresh);
+        CHECK(ir->storage == used && !d->error);
+        CHECK(!poulsback_resource_buffer_read(ib, seq, 1024, 64, &g) && g.handle == used->handle &&
+              g.gpu_va == used->gpu_va && ir->storage == used);
+        memset(model, 0x33, 16);
+        ctx->buffer_subdata(ctx, ib, 0, 1024 + 32, 16, model);
+        CHECK(ir->storage != used && !d->error && flushes == flushed &&
+              !memcmp((const uint8_t *)ir->cpu + 1024 + 32, model, 16) &&
+              ((const uint8_t *)g.cpu)[1024 + 32] != 0x33);
+        pipe_resource_reference(&ib, NULL);
+    }
+    ws->renders = b->next;
+    free(b);
+    for (unsigned i = 0; i < 3; i++)
+        pipe_resource_reference(&buffers[i], NULL);
+}
+static struct u_upload_mgr *raw_upload(struct pipe_context *ctx, struct poulsback_ws_render *r,
+                                       bool referenced, bool retain_uploader)
+{
+    const unsigned bytes = 32u << 20;
+    struct u_upload_mgr *u = u_upload_create_default(ctx);
+    struct pipe_resource *buffer = NULL;
+    struct poulsback_resource_gpu gpu;
+    unsigned offset;
+    void *map = NULL;
+    CHECK(u);
+    u_upload_alloc_ref(u, 0, bytes, 16, &offset, &buffer, &map);
+    CHECK(map && buffer && buffer->width0 == bytes && !offset);
+    memset(map, 0x7b, bytes);
+    u_upload_unmap(u);
+    uint64_t sequence = poulsback_ws_render_frame_sequence(r);
+    CHECK(!poulsback_resource_buffer_gpu(buffer, sequence, &gpu));
+    CHECK(gpu.bytes == bytes && gpu.gpu_va >= 0x70000000u && gpu.gpu_va + bytes <= 0xd0000000u &&
+          ((const uint8_t *)gpu.cpu)[0] == 0x7b && ((const uint8_t *)gpu.cpu)[bytes - 1u] == 0x7b);
+    /* A rejected frame after marking the allocation has no submitted owner. */
+    poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    const struct poulsback_frame_gpu_draw invalid = {0};
+    CHECK(poulsback_frame_draw_gpu((struct poulsback_frame_writer *)r->engine, &s, &invalid) ==
+          -EINVAL);
+    CHECK(!poulsback_frame_draws((struct poulsback_frame_writer *)r->engine));
+    struct poulsback_frame_gpu_program p = program(false, 9000);
+    const uint32_t constants[] = {0, 0, 0x3f800000u};
+    struct poulsback_frame_gpu_draw draw = {.program = &p,
+                                            .element_count = 1,
+                                            .element = {{gpu.handle, gpu.gpu_va, 4, 16}},
+                                            .constants = constants,
+                                            .constant_count = 3,
+                                            .index_handle = gpu.handle,
+                                            .index_address = gpu.gpu_va,
+                                            .count = 3};
+    if (!tested_oom) {
+        fail_frame = true;
+        CHECK(poulsback_frame_draw_gpu((struct poulsback_frame_writer *)r->engine, &s, &draw) ==
+              -ENOMEM);
+        fail_frame = false;
+        tested_oom = true;
+        CHECK(!poulsback_frame_draws((struct poulsback_frame_writer *)r->engine));
+    }
+    if (referenced) {
+        CHECK(!poulsback_frame_draw_gpu((struct poulsback_frame_writer *)r->engine, &s, &draw));
+        CHECK(poulsback_frame_draws((struct poulsback_frame_writer *)r->engine) == 1);
+    }
+    pipe_resource_reference(&buffer, NULL);
+    if (retain_uploader)
+        return u;
+    u_upload_destroy(u);
+    return NULL;
+}
+/* Snapshot and copy callbacks share the canonical buffer owner, including map
+ * exclusion and overlapping copies. No submission is needed to observe bytes. */
+static void buffer_ranges(struct pipe_context *p, struct poulsback_resource_domain *d)
+{
+    const struct pipe_resource t = {.target = PIPE_BUFFER,
+                                    .format = PIPE_FORMAT_R8_UNORM,
+                                    .width0 = 32u << 20,
+                                    .height0 = 1,
+                                    .depth0 = 1,
+                                    .array_size = 1};
+    struct pipe_resource *a = p->screen->resource_create(p->screen, &t);
+    struct pipe_resource *b = p->screen->resource_create(p->screen, &t);
+    uint8_t bytes[64];
+    for (unsigned i = 0; i < sizeof(bytes); i++)
+        bytes[i] = (uint8_t)(3 * i + 7);
+    CHECK(a && b);
+    p->buffer_subdata(p, a, 0, 0, sizeof(bytes), bytes);
+    const struct pipe_box box = {.x = 5, .width = 17, .height = 1, .depth = 1};
+    p->resource_copy_region(p, b, 0, 9, 0, 0, a, 0, &box);
+    const void *borrowed = NULL;
+    size_t size = 0;
+    CHECK(!poulsback_resource_buffer_borrow(b, &borrowed, &size) && size == t.width0);
+    CHECK(!memcmp((const uint8_t *)borrowed + 9, bytes + 5, 17));
+    void *snapshot = NULL;
+    CHECK(!poulsback_resource_buffer_snapshot_range(b, 9, 17, &snapshot));
+    CHECK(snapshot != borrowed && !memcmp(snapshot, bytes + 5, 17));
+    p->clear_buffer(p, b, 9, 17, &(uint8_t){0}, 1);
+    CHECK(!memcmp(snapshot, bytes + 5, 17));
+    free(snapshot);
+    snapshot = NULL;
+    CHECK(poulsback_resource_buffer_snapshot_range(a, SIZE_MAX, 1, &snapshot) == -EINVAL &&
+          !snapshot);
+    CHECK(poulsback_resource_buffer_snapshot_range(a, t.width0 - 1, 2, &snapshot) == -EINVAL &&
+          !snapshot);
+    CHECK(!poulsback_resource_buffer_snapshot_range(a, t.width0, 0, &snapshot) && snapshot);
+    free(snapshot);
+    p->resource_copy_region(p, a, 0, 10, 0, 0, a, 0, &box);
+    memmove(bytes + 10, bytes + 5, 17);
+    CHECK(!poulsback_resource_buffer_borrow(a, &borrowed, &size) &&
+          !memcmp(borrowed, bytes, sizeof(bytes)));
+    struct pipe_transfer *transfer = NULL;
+    CHECK(p->buffer_map(p, a, 0, PIPE_MAP_READ, &box, &transfer));
+    snapshot = NULL;
+    CHECK(poulsback_resource_buffer_snapshot_range(a, 0, 4, &snapshot) == -EBUSY && !snapshot);
+    p->buffer_unmap(p, transfer);
+    CHECK(!poulsback_resource_domain_error(d));
+    p->resource_copy_region(p, b, 0, t.width0 - 1, 0, 0, a, 0, &box);
+    CHECK(poulsback_resource_domain_error(d) == -EINVAL);
+    d->error = 0; /* the domain keeps its first error; the expected one is not the next case's */
+    pipe_resource_reference(&a, NULL);
+    pipe_resource_reference(&b, NULL);
+}
+
+/* The vertex fetch beside open transfers (poulsback_resource_buffer_fetch, _fetch_borrow): served
+ * beside an unsynchronized write-only map whose box is disjoint from it, refused when the box meets
+ * it by one byte, beside a map that may read, a synchronized one and a whole discard; a flush
+ * keeps the transfer's claim on its box, an unmap ends it. Every other reader of a mapped buffer
+ * (get, borrow, read, a snapshot, a copy) keeps -EBUSY. */
+static void fetch_beside_maps(struct pipe_context *p, struct poulsback_resource_domain *d)
+{
+    const struct pipe_resource t = {.target = PIPE_BUFFER,
+                                    .format = PIPE_FORMAT_R8_UNORM,
+                                    .width0 = BUFFER_BYTES,
+                                    .height0 = 1,
+                                    .depth0 = 1,
+                                    .array_size = 1};
+    struct pipe_resource *a = p->screen->resource_create(p->screen, &t);
+    struct pipe_resource *b = p->screen->resource_create(p->screen, &t);
+    CHECK(a && b);
+    struct poulsback_resource_gpu g = {0};
+    const void *cpu = NULL;
+    size_t bytes = 0;
+    void *snapshot = NULL;
+    struct pipe_transfer *tail = NULL, *other = NULL;
+    const unsigned vbo = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_RANGE;
+    CHECK(map_range(p, a, vbo, 1024, 1024, &tail) && tail);
+    CHECK(!poulsback_resource_buffer_fetch(a, 0, 0, 1024, &g) && g.cpu && g.bytes == BUFFER_BYTES);
+    CHECK(!poulsback_resource_buffer_fetch(a, 0, 2048, 4096, &g));
+    CHECK(!poulsback_resource_buffer_fetch_borrow(a, 0, 1024, &cpu, &bytes) && cpu == g.cpu &&
+          bytes == BUFFER_BYTES);
+    CHECK(poulsback_resource_buffer_fetch(a, 0, 512, 1025, &g) == -EBUSY);
+    CHECK(poulsback_resource_buffer_fetch(a, 0, 2047, 2048, &g) == -EBUSY);
+    CHECK(poulsback_resource_buffer_fetch_borrow(a, 1500, 1600, &cpu, &bytes) == -EBUSY);
+    /* the other readers */
+    CHECK(poulsback_resource_buffer_get(a, 0, &g) == -EBUSY);
+    CHECK(poulsback_resource_buffer_read(a, 0, 0, 4, &g) == -EBUSY);
+    CHECK(poulsback_resource_buffer_borrow(a, &cpu, &bytes) == -EBUSY);
+    CHECK(poulsback_resource_buffer_snapshot_range(a, 0, 4, &snapshot) == -EBUSY && !snapshot);
+    p->resource_copy_region(p, b, 0, 0, 0, 0, a, 0,
+                            &(struct pipe_box){.width = 16, .height = 1, .depth = 1});
+    CHECK(poulsback_resource_domain_error(d) == -EBUSY);
+    d->error = 0;
+    /* a flush keeps the claim; an unmap ends it */
+    p->transfer_flush_region(p, tail, &(struct pipe_box){.width = 16, .height = 1, .depth = 1});
+    CHECK(!poulsback_resource_domain_error(d));
+    CHECK(poulsback_resource_buffer_fetch(a, 0, 1024, 1040, &g) == -EBUSY);
+    p->buffer_unmap(p, tail);
+    CHECK(!poulsback_resource_buffer_fetch(a, 0, 0, BUFFER_BYTES, &g));
+    CHECK(!poulsback_resource_buffer_get(a, 0, &g));
+    /* beside these, no fetch is served, however far from their box */
+    static const unsigned refused[] = {
+        PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
+        PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+        PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE};
+    for (unsigned k = 0; k < ARRAY_SIZE(refused); k++) {
+        CHECK(map_range(p, a, refused[k], 2048, 64, &other) && other);
+        CHECK(poulsback_resource_buffer_fetch(a, 0, 0, 64, &g) == -EBUSY);
+        CHECK(poulsback_resource_buffer_fetch_borrow(a, 0, 64, &cpu, &bytes) == -EBUSY);
+        p->buffer_unmap(p, other);
+    }
+    /* two spared maps: both are checked */
+    CHECK(map_range(p, a, vbo, 1024, 64, &tail) && map_range(p, a, vbo, 3072, 64, &other));
+    CHECK(!poulsback_resource_buffer_fetch(a, 0, 1088, 3072, &g));
+    CHECK(poulsback_resource_buffer_fetch(a, 0, 1088, 3073, &g) == -EBUSY);
+    p->buffer_unmap(p, tail);
+    p->buffer_unmap(p, other);
+    CHECK(!poulsback_resource_domain_error(d) && open_transfers(d) == 0);
+    pipe_resource_reference(&a, NULL);
+    pipe_resource_reference(&b, NULL);
+}
+
+int main(int argc, char **argv)
+{
+    bool destroy_order = argc == 2 && !strcmp(argv[1], "destroy");
+    bool failed_fence = argc == 2 && !strcmp(argv[1], "failed-fence");
+    bool stream = argc == 2 && !strcmp(argv[1], "stream");
+    bool contexts = argc == 2 && !strcmp(argv[1], "contexts");
+    const uint64_t bytes_kept = 32u << 20;
+    CHECK(argc == 1 || destroy_order || failed_fence || stream || contexts);
+    struct poulsback_slab_ops slab_ops;
+    const struct poulsback_frame_bo_ops frame_ops = {NULL, frame_alloc, fake_free, fake_idle};
+    struct poulsback_frame_writer *writer;
+    struct poulsback_frame_bo pds, vertices;
+    struct poulsback_ws *owned_ws = calloc(1, sizeof(*owned_ws));
+    CHECK(owned_ws);
+    struct poulsback_ws_render *owned_r = calloc(1, sizeof(*owned_r));
+    CHECK(owned_r);
+    owned_r->ws = owned_ws;
+    struct pipe_screen screen = {0};
+    struct poulsback_resource_domain *owned_d = calloc(1, sizeof(*owned_d));
+    CHECK(owned_d);
+    owned_d->screen = &screen;
+    owned_d->ws = owned_ws;
+    struct pipe_context ctx = {.screen = &screen};
+    /* ERRORCHECK: a call that takes ws->lock while the fixture holds it fails
+     * the fixture's unlock (the per-draw winsys calls' check below) */
+    pthread_mutexattr_t errorcheck;
+    CHECK(!pthread_mutexattr_init(&errorcheck) &&
+          !pthread_mutexattr_settype(&errorcheck, PTHREAD_MUTEX_ERRORCHECK));
+    CHECK(!pthread_mutex_init(&owned_ws->lock, &errorcheck) &&
+          !pthread_mutex_init(&owned_d->lock, NULL));
+    owned_ws->fd = open("/dev/zero", O_RDWR | O_CLOEXEC);
+    CHECK(owned_ws->fd >= 0);
+    owned_ws->renders = owned_r;
+    poulsback_ws_buffer_ops(owned_ws, &slab_ops);
+    screen.winsys_priv = owned_d;
+    screen.resource_create = create_resource;
+    screen.resource_destroy = destroy_resource;
+    poulsback_resource_context_init(&ctx);
+    CHECK(!poulsback_slab_create(&slab_ops, &owned_d->slab));
+    fake_reset();
+    CHECK(!poulsback_frame_writer_create(&frame_ops, &writer));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &vertices));
+    begin_slot(writer, &pds, &vertices);
+    owned_r->engine = (struct poulsback_engine *)writer;
+
+    if (contexts) {
+        /* Another context's open frame holds only the storage it reads: B's
+         * open frame pins X; Y, read only by A's dropped frame,
+         * takes a synchronised write map in place, with no flush or wait. */
+        const struct pipe_resource t = {.target = PIPE_BUFFER,
+                                        .format = PIPE_FORMAT_R8_UNORM,
+                                        .width0 = 32u << 20,
+                                        .height0 = 1,
+                                        .depth0 = 1,
+                                        .array_size = 1,
+                                        .bind = PIPE_BIND_VERTEX_BUFFER};
+        const struct pipe_box box = {.width = 16, .height = 1, .depth = 1};
+        struct poulsback_ws_render *b = calloc(1, sizeof(*b));
+        struct pipe_resource *x = screen.resource_create(&screen, &t);
+        struct pipe_resource *y = screen.resource_create(&screen, &t);
+        struct poulsback_resource_gpu pinned, dropped;
+        struct pipe_transfer *transfer = NULL;
+        CHECK(b && x && y);
+        b->ws = owned_ws;
+        b->next = owned_ws->renders;
+        owned_ws->renders = b;
+        CHECK(!poulsback_resource_buffer_gpu(x, poulsback_ws_render_frame_sequence(b), &pinned));
+        CHECK(!poulsback_resource_buffer_gpu(y, poulsback_ws_render_frame_sequence(owned_r),
+                                             &dropped));
+        poulsback_ws_render_discard(owned_r);
+        void *map = ctx.buffer_map(&ctx, y, 0, PIPE_MAP_WRITE, &box, &transfer);
+        CHECK(map == dropped.cpu && transfer);
+        ctx.buffer_unmap(&ctx, transfer);
+        {
+            /* Valid-range tracking: a write of bytes a busy buffer never
+             * held goes in place; the same bytes again, now written, are renamed. X and Y
+             * live beside it: 64 MiB of live buffers refuse no further one. */
+            const struct pipe_resource zt = {.target = PIPE_BUFFER,
+                                             .format = PIPE_FORMAT_R8_UNORM,
+                                             .width0 = 4096,
+                                             .height0 = 1,
+                                             .depth0 = 1,
+                                             .array_size = 1,
+                                             .bind = PIPE_BIND_VERTEX_BUFFER};
+            struct pipe_resource *z = screen.resource_create(&screen, &zt);
+            struct poulsback_resource_gpu zpin;
+            struct pipe_transfer *zx = NULL;
+            CHECK(z &&
+                  !poulsback_resource_buffer_gpu(z, poulsback_ws_render_frame_sequence(b), &zpin));
+            CHECK(!pthread_mutex_lock(&owned_d->lock));
+            CHECK(storage_busy(owned_d, (struct poulsback_resource *)z));
+            CHECK(!pthread_mutex_unlock(&owned_d->lock));
+            map = ctx.buffer_map(&ctx, z, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &zx);
+            CHECK(map == zpin.cpu && zx);
+            ctx.buffer_unmap(&ctx, zx);
+            map = ctx.buffer_map(&ctx, z, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &zx);
+            CHECK(map && map != zpin.cpu && zx);
+            ctx.buffer_unmap(&ctx, zx);
+            pipe_resource_reference(&z, NULL);
+        }
+        CHECK(!pthread_mutex_lock(&owned_d->lock));
+        buffers_completed(owned_d);
+        CHECK(storage_busy(owned_d, (struct poulsback_resource *)x) &&
+              !storage_busy(owned_d, (struct poulsback_resource *)y));
+        b->open_sequence = 0; /* B's frame is dropped: X is idle at the next report */
+        buffers_completed(owned_d);
+        CHECK(!storage_busy(owned_d, (struct poulsback_resource *)x));
+        CHECK(!pthread_mutex_unlock(&owned_d->lock));
+        /* Frames that only draw (static buffers, nothing else reports) keep
+         * one pinned frame each at most: a new frame's first pin settles. */
+        for (unsigned frame = 0; frame < 64; frame++) {
+            CHECK(
+                !poulsback_resource_buffer_gpu(x, poulsback_ws_render_frame_sequence(b), &pinned));
+            b->open_sequence = 0;
+        }
+        CHECK(!pthread_mutex_lock(&owned_d->lock));
+        unsigned frames = 0;
+        for (struct pinned_frame *f = owned_d->pinned; f; f = f->next)
+            frames++;
+        CHECK(frames == 1 && storage_busy(owned_d, (struct poulsback_resource *)x));
+        buffers_completed(owned_d);
+        CHECK(!owned_d->pinned && !storage_busy(owned_d, (struct poulsback_resource *)x));
+        CHECK(!pthread_mutex_unlock(&owned_d->lock));
+        pipe_resource_reference(&x, NULL);
+        pipe_resource_reference(&y, NULL);
+        owned_ws->renders = b->next;
+        free(b);
+        /* X's and Y's BOs are gone; the slab Z emptied is the one the screen keeps */
+        CHECK(large_live == 1 && large_frees == 2);
+        printf("PASS: another context's open frame holds only its own storage (%u checks)\n",
+               checks);
+        return 0;
+    }
+    if (stream) {
+        /* The uploader only creates and maps UNSYNCHRONIZED, so nothing else
+         * reports completion: a buffer whose job is done must not outlive the
+         * next creation, or a stream ends at the BO budget (256 MiB is 8 of these). */
+        for (unsigned i = 0; i < 16; i++) {
+            raw_upload(&ctx, owned_r, false, false);
+            CHECK(large_live == 1 && large_frees == i);
+            poulsback_ws_render_discard(owned_r);
+        }
+        printf("PASS: a stream's completed uploads return at the next creation (%u checks)\n",
+               checks);
+        return 0;
+    }
+    raw_upload(&ctx, owned_r, false, false);
+    CHECK(large_live == 1 && large_frees == 0 && !owned_d->resources);
+    /* the open frame is no submitted job: it pins its storage instead */
+    CHECK(poulsback_ws_completed(owned_ws) == 1);
+    buffers_completed(owned_d);
+    CHECK(large_live == 1 && poulsback_slab_destroy(owned_d->slab) == -EBUSY);
+    poulsback_ws_render_discard(owned_r);
+    CHECK(poulsback_ws_completed(owned_ws) == 1 && !owned_r->open_sequence);
+    buffers_completed(owned_d);
+    CHECK(!large_live && large_frees == 1);
+
+    /* An older real WS job still fences both its storage and a later canceled
+     * reservation. The eventfd models only a fence's readable transition. */
+    struct render_job *job = calloc(1, sizeof(*job));
+    CHECK(job);
+    job->sequence = ++owned_ws->sequence;
+    model_fence = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(model_fence >= 0);
+    CHECK(!poulsback_fence_prepare_native(&job->fence));
+    CHECK(!poulsback_fence_bind_native(job->fence, model_fence));
+    struct pipe_fence_handle *held_completion = job->fence;
+    owned_r->jobs = job;
+    raw_upload(&ctx, owned_r, true, false);
+    CHECK(owned_r->open_sequence == 3 && large_live == 1);
+    poulsback_ws_render_discard(owned_r);
+    CHECK(!owned_r->open_sequence && poulsback_ws_completed(owned_ws) == 1);
+    CHECK(!poulsback_frame_draws(writer));
+    buffers_completed(owned_d);
+    CHECK(large_live == 1 && large_frees == 1);
+    CHECK(poulsback_resource_domain_destroy(owned_d) == -EBUSY && owned_d->slab);
+    model_query_error = EINTR;
+    CHECK(poulsback_ws_completed(owned_ws) == 1 && !owned_r->held && owned_r->jobs == job);
+    model_query_error = 0;
+    uint64_t signal = 1;
+    CHECK(write(model_fence, &signal, sizeof(signal)) == sizeof(signal));
+    model_status = failed_fence ? -EIO : 1;
+    /* A metrics reading queries no fence: the signalled job stays unreaped and
+     * its storage kept, whatever the fence would say. */
+    struct poulsback_slab_stats counts;
+    CHECK(poulsback_resource_buffer_counts(&screen, &counts));
+    CHECK(counts.completed == 1 && !job->retired && owned_r->jobs == job && !owned_r->held);
+    CHECK(counts.kept_entries == 1 && counts.kept_bytes == bytes_kept && !counts.reclaim_bytes);
+    CHECK(counts.rolls == 2 && counts.upload_bytes == 2u * bytes_kept && large_live == 1);
+    buffers_completed(owned_d);
+    if (failed_fence) {
+        CHECK(owned_r->held && owned_r->error == -EIO && owned_r->jobs == job && !job->retired);
+        CHECK(job->fence == held_completion && fcntl(model_fence, F_GETFD) >= 0 &&
+              poulsback_ws_completed(owned_ws) == 1);
+        CHECK(large_live == 1 && large_frees == 1);
+        CHECK(poulsback_ws_render_destroy(owned_r) == -EIO && owned_r->engine == (void *)writer);
+        CHECK(poulsback_slab_destroy(owned_d->slab) == -EBUSY);
+        CHECK(poulsback_resource_domain_destroy(owned_d) == -EBUSY && owned_d->slab);
+        printf(
+            "PASS: readable negative fence keeps actual32MiB slab/job/engine in HOLD (%u checks)\n",
+            checks);
+        return 0;
+    }
+    CHECK(!owned_r->jobs && !large_live && large_frees == 2 &&
+          poulsback_ws_completed(owned_ws) == 3);
+
+    struct u_upload_mgr *retained = raw_upload(&ctx, owned_r, true, destroy_order);
+    CHECK(owned_r->open_sequence == 4 && large_live == 1);
+    if (destroy_order) {
+        /* The real context destroy removes its render before releasing the
+         * uploader. This kept storage was freed earlier under its reservation. */
+        CHECK(owned_d->resources && !owned_d->resources->next);
+        CHECK(!poulsback_ws_render_destroy(owned_r));
+        u_upload_destroy(retained);
+        CHECK(!owned_d->resources);
+        CHECK(!owned_ws->renders && poulsback_ws_completed(owned_ws) == 4);
+        CHECK(!poulsback_resource_domain_destroy(owned_d));
+        CHECK(!large_live && large_frees == 3);
+        fake_reset();
+        printf("PASS: known-unsubmitted render/context destroy releases32MiB (%u checks)\n",
+               checks);
+        return 0;
+    }
+    CHECK(render_hold(owned_r, -EIO) == -EIO);
+    poulsback_ws_render_discard(owned_r);
+    buffers_completed(owned_d);
+    CHECK(owned_r->held && owned_r->open_sequence == 4 && poulsback_ws_completed(owned_ws) == 4);
+    CHECK(poulsback_frame_draws(writer) == 1);
+    CHECK(large_live == 1 && large_frees == 2 && poulsback_slab_destroy(owned_d->slab) == -EBUSY);
+    CHECK(poulsback_resource_domain_destroy(owned_d) == -EBUSY && owned_d->slab);
+    /* The per-draw winsys calls take no screen-wide lock: a
+     * slot wait under it would stall every other context's draws. */
+    CHECK(!pthread_mutex_lock(&owned_ws->lock));
+    CHECK(poulsback_ws_render_draws(owned_r) == poulsback_frame_draws(writer));
+    CHECK(!pthread_mutex_unlock(&owned_ws->lock));
+    /* Buffers above 16 MiB (up to POULSBACK_BUFFER_MAX_BYTES) copy and clear
+     * like any other. */
+    {
+        const struct pipe_resource t = {.target = PIPE_BUFFER,
+                                        .format = PIPE_FORMAT_R8_UNORM,
+                                        .width0 = 32u << 20,
+                                        .height0 = 1,
+                                        .depth0 = 1,
+                                        .array_size = 1,
+                                        .bind = PIPE_BIND_VERTEX_BUFFER};
+        const unsigned live = large_live, frees = large_frees;
+        const uint32_t pattern = 0x5a5a1234u;
+        const struct pipe_box box = {.x = 20 << 20, .width = 8, .height = 1, .depth = 1};
+        struct pipe_resource *a = screen.resource_create(&screen, &t);
+        struct pipe_resource *b = screen.resource_create(&screen, &t);
+        const void *cpu = NULL;
+        size_t size = 0;
+        CHECK(a && b && large_live == live + 2);
+        /* The screen keeps no buffer total of its own: beside 64 MiB of live buffers a
+         * third is the kernel budget's to admit. Its refusal is the only one: one attempt
+         * without a wait, one after the reap that waits, then no buffer and nothing lost. */
+        {
+            struct pipe_resource *c = screen.resource_create(&screen, &t);
+            CHECK(c && large_live == live + 3);
+            no_space = true;
+            CHECK(!screen.resource_create(&screen, &t));
+            no_space = false;
+            CHECK(nowait_refusals == 1 && waited_refusals == 1 && large_live == live + 3);
+            CHECK(poulsback_resource_domain_error(owned_d) == -ENOSPC);
+            owned_d->error = 0; /* the expected refusal is not the next case's */
+            pipe_resource_reference(&c, NULL);
+            CHECK(large_live == live + 2 && large_frees == frees + 1);
+        }
+        ctx.clear_buffer(&ctx, a, 20u << 20, 8, &pattern, 4);
+        ctx.resource_copy_region(&ctx, b, 0, 30u << 20, 0, 0, a, 0, &box);
+        CHECK(!poulsback_resource_buffer_borrow(b, &cpu, &size) && size == (32u << 20));
+        CHECK(!memcmp((const uint8_t *)cpu + (30u << 20), &pattern, 4) &&
+              !memcmp((const uint8_t *)cpu + (30u << 20) + 4, &pattern, 4));
+        pipe_resource_reference(&a, NULL);
+        pipe_resource_reference(&b, NULL);
+        CHECK(large_live == live && large_frees == frees + 3);
+    }
+    buffer_ranges(&ctx, owned_d);
+    fetch_beside_maps(&ctx, owned_d);
+    two_transfers(&ctx, &screen, owned_d, owned_ws);
+    /* The held fake allocation intentionally survives until this HOST process
+     * exits. No product cancel/release operation follows an unknown outcome. */
+    printf("PASS: actual32MiB uploader/resource/slab; rejected frame cancellation; "
+           "pending job and HOLD retained; 32 MiB buffer copy and clear; two transfers of a buffer "
+           "(%u checks)\n",
+           checks);
+    return 0;
+}

@@ -1,0 +1,9 @@
+{
+  "stages": {
+    "image": "kernel",
+    "graphics_image": "common",
+    "xlibre_image": "xlibre",
+    "apps_image": "apps"
+  },
+  "test": "docker.io/i386/debian:bookworm-20261020-slim@sha256:69043d745eeca86e9b69b0d44a1736cc5a7ea99ae2b8016cf5843908531cc447"
+}

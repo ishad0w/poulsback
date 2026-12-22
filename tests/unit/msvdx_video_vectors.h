@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-// Interface contract: docs/video-protocol.md
+// Interface contract: docs/internals/video/protocol.md
 
 /* Test-only reader for tests/vectors/msvdx-video (grammar in its README.md).
  * A vector passes when the actual results, printed in the vector's own key

@@ -2,30 +2,58 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 #
-# Pre-commit gate: `make check` on the staged tree (docs/tests.md#pre-commit-hook).
+# Pre-commit gate: `make check` on the staged tree (docs/development/tests.md#pre-commit-hook).
 # The checkout may hold unstaged edits, so the working tree is never checked and
-# never stashed: the index is exported to tmpfs and checked there.
+# never stashed: the index is exported under the checkout's build directory.
+#
+# The staged paths decide the kernel step: when they touch a kernel path (tools/kernel_paths.py)
+# or cannot be listed, `make check` runs the module gate (KERNEL=yes: the module against the
+# prepared locked Linux tree, cached under build/precommit/build); otherwise KERNEL=no. The full
+# kernel is built only by `make check-kernel` and the kernel packaging build.
 #
 # Install (local, never pushed), from the driver checkout:
 #   ln -sf ../../tools/pre-commit .git/hooks/pre-commit
 set -eu
 
 top=$(git rev-parse --show-toplevel)
-# Resolve the prepared build root from the git common directory, including worktrees.
-workspace=${POULSBACK_WORKSPACE:-$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/../.." && pwd)}
-# Run the optional product-admission policy before exporting the staged tree.
-if [ -f "$workspace/eng/lab/chain.py" ]; then
-	(cd "$top" && python3 -I -B "$workspace/eng/lab/chain.py" hook)
+index=${GIT_INDEX_FILE:-}
+case "$index" in
+	'') ;;
+	/*) ;;
+	*) index=$top/$index ;;
+esac
+recipe=$(dirname "$(readlink -f "$0")")
+if [ "$(git symbolic-ref -q HEAD || :)" = refs/heads/main ]; then
+	echo "pre-commit: use a topic branch to propose changes to main" >&2
+	exit 1
 fi
-base=/dev/shm/poulsback-precommit-$(id -u)
+inputs=${INPUTS:-$top/build/inputs}
+inputs=$(realpath -m "$inputs")
+base=$top/build/precommit
 mkdir -p "$base"
 # One check at a time: a fixed export path keeps the host suites' object cache warm.
 exec 9>"$base/lock"
 flock 9
+# Every check adds build runs and objects to the cache; keep the last hour's (the tool sits beside
+# this hook). A failed prune never blocks a commit.
+for flavor in . strict ubsan libva; do
+	python3 -I -B "$recipe/prune-check-cache.py" "$base/build/userspace/$flavor" ||
+		echo "pre-commit: cache prune failed; $base keeps growing" >&2
+done
 tree=$base/tree
 rm -rf "$tree"
 trap 'rm -rf "$tree"' EXIT INT TERM HUP
 git checkout-index --all --prefix="$tree/"
+python3 -I -B "$tree/tools/check-inputs.py" tools --inputs "$inputs" --build-dir "$base/build"
+PATH=$base/build/check-tools/bin:$PATH
+export PATH
+# Git sees the real staged index while clang-format reads configuration from the export.
+git_dir=$(git rev-parse --absolute-git-dir)
+if [ -z "$index" ]; then
+	index=$(git rev-parse --path-format=absolute --git-path index)
+fi
+(cd "$tree" && GIT_DIR="$git_dir" GIT_WORK_TREE="$tree" GIT_INDEX_FILE="$index" \
+	python3 -I -B tools/style.py staged-lines)
 # Tests run git in their own temporary repositories; the hook's GIT_DIR and
 # GIT_INDEX_FILE must not reach them.
 for name in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do
@@ -33,8 +61,10 @@ for name in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do
 done
 cd "$tree"
 start=$(date +%s)
+kernel=$(cd "$top" && GIT_INDEX_FILE="$index" python3 -I -B "$tree/tools/kernel_paths.py" staged) || kernel=yes
+case "$kernel" in no) ;; *) kernel=yes; echo "pre-commit: kernel paths staged (tools/kernel_paths.py): the module gate runs" ;; esac
 python3 -I -B tools/quality.py --root "$tree" ratchet --base HEAD --repo "$top"
-if ! make check WORKSPACE="$workspace" BUILD_DIR="$base/build" >"$base/check.log" 2>&1; then
+if ! make check KERNEL="$kernel" INPUTS="$inputs" BUILD_DIR="$base/build" >"$base/check.log" 2>&1; then
 	# The failing parts' own lines first; make prints the parts in the order they end.
 	summary=$(grep -E '^(FAIL|ERROR)|INVALID|new hit|no longer hits|fell to|the list allows|rose from|\*\*\*' \
 		"$base/check.log" | head -n 40)

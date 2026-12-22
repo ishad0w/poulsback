@@ -2,29 +2,24 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""Stage and compile the physical kernel module from current source and exact inputs.
-
-This command never installs or loads a module. Build outputs must be new and
-outside input trees.
-"""
+"""Build the project Linux kernel and Poulsback module from signed upstream source."""
 
 import argparse
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
-from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_targets
+import kernel_source
 
 ROOT = Path(__file__).resolve().parents[1]
 LICENSE_PATHS = (
@@ -35,35 +30,49 @@ LICENSE_PATHS = (
 )
 # Project objects linked beside the patched gma500 sources.
 MODULE_OBJECTS = (
-    "poulsback_engine.o poulsback_overlap.o poulsback_teardown.o poulsback_context.o "
+    "poulsback_engine.o poulsback_mk.o poulsback_overlap.o poulsback_teardown.o "
+    "poulsback_context.o "
     "poulsback_scene.o "
     "poulsback_submit.o "
     "poulsback_regtable.o poulsback_twod.o sgx535_2d_encoder.o "
-    "poulsback_file.o poulsback_bo.o poulsback_bo_use.o poulsback_vm.o poulsback_vm_layout.o "
-    "poulsback_display.o poulsback_framebuffer.o poulsback_display_gtt.o "
-    "poulsback_display_psb_source.o sgx535_debug.o sgx535_source_epoch.o "
-    "sgx535_engine_irq.o sgx535_engine_irq_lock.o sgx535_engine121.o sgx535_use_code_bank.o "
-    "sgx535_spm.o sgx535_spm_state.o"
+    "poulsback_file.o poulsback_bo.o poulsback_bo_use.o poulsback_colour.o poulsback_wcpool.o poulsback_vm.o poulsback_vm_layout.o "
+    "poulsback_display.o poulsback_framebuffer.o poulsback_hdmi.o "
+    "poulsback_overlay.o poulsback_overlay_regs.o "
+    "poulsback_display_psb_source.o sgx535_debug.o poulsback_metrics.o sgx535_source_epoch.o "
+    "sgx535_engine_irq.o sgx535_engine121.o sgx535_use_code_bank.o "
+    "sgx535_spm.o "
+    "poulsback_cpu_power_control.o "
+    "poulsback_msvdx_hw.o poulsback_msvdx_fw.o poulsback_video.o msvdx_firmware.o msvdx_proto.o msvdx_s3.o msvdx_validate.o"
 )
 # Entry points of the module's own work: file hooks and ioctls, the BO's GEM,
 # mmap and dma-buf callbacks, the engine's scheduler callbacks and work items
-# (job starts, raster, OOM, 2D feeding, QoS relax), the IRQ handler, the typed
-# set_config and the page flip (typed and legacy), framebuffer callbacks and work items,
-# the display fence release, the debugfs files and the diagnostics' work item
-# and proc file. A callback missing here is not bounded.
+# (job starts, raster, OOM, TA ends, idle, 2D feeding, recovery, QoS relax, power-down), the
+# video's retry and watch work, the write-combined pool's ageing, the lid poll, the IRQ handler, the atomic
+# check and commit (every mode set, page flip and DPMS) and a page flip's commit work, the
+# primary plane's prepare_fb, the cursor plane's callbacks, the overlay plane's
+# callbacks, debugfs file and retirement work, the HDMI DDC transfer,
+# hotplug and audio packet work, framebuffer callbacks and work items (retire, unpin), the debugfs
+# files and the diagnostics' work item
+# and proc file, and the CPU power controls' sysfs files, CPU-online and policy callbacks and
+# the functions they run on each CPU. A callback missing here is not bounded.
 STACK_ROOTS = (
     "poulsback_file_open",
     "poulsback_file_close",
     "poulsback_bo_create_ioctl",
     "poulsback_bo_info_ioctl",
+    "poulsback_bo_display_wait_ioctl",
     "poulsback_context_create_ioctl",
     "poulsback_context_destroy_ioctl",
     "poulsback_submit_ioctl",
     "poulsback_submit_2d_ioctl",
+    "poulsback_video_info_ioctl",
+    "poulsback_video_submit_ioctl",
     "poulsback_display_info_ioctl",
-    "poulsback_prime_handle_to_fd",
-    "poulsback_prime_fd_to_handle",
     "poulsback_prime_import",
+    "colour_debugfs_open",
+    "colour_debugfs_show",
+    "colour_shrink_count",
+    "colour_shrink_scan",
     "bo_open",
     "bo_close",
     "bo_free",
@@ -74,35 +83,98 @@ STACK_ROOTS = (
     "engine_run_job",
     "engine_free_job",
     "engine_timedout_job",
+    "video_run_job",
+    "video_free_job",
+    "video_timedout_job",
+    "video_show",
     "engine_start_work",
     "engine_raster_work",
     "engine_oom_work",
+    "engine_ta_end_work",
+    "engine_idle_work",
     "engine_twod_work",
+    "engine_recover_work",
     "engine_qos_relax",
+    "engine_power_work",
+    "video_retry_work",
+    "video_watch_work",
+    "wc_age_work",
+    "psb_lid_poll",
     "gma_irq_handler",
-    "poulsback_display_psb_set_config",
-    "gma_crtc_page_flip",
+    "gma_system_prepare",
+    "gma_system_complete",
+    "gma_system_suspend",
+    "gma_system_resume",
+    "gma_system_freeze",
+    "gma_system_restore",
+    "psb_intel_atomic_check",
+    "psb_intel_atomic_commit",
+    "psb_intel_commit_work",
+    "poulsback_display_psb_prepare_fb",
+    "psb_intel_cursor_atomic_check",
+    "psb_intel_cursor_prepare_fb",
+    "psb_intel_cursor_cleanup_fb",
+    "psb_intel_cursor_async_update",
+    "ovl_atomic_check",
+    "ovl_prepare_fb",
+    "ovl_reset",
+    "ovl_duplicate_state",
+    "ovl_destroy_state",
+    "ovl_set_property",
+    "ovl_get_property",
+    "ovl_format_mod_supported",
+    "ovl_late_register",
+    "ovl_destroy",
+    "ovl_retire",
+    "ovl_debugfs_open",
+    "ovl_debugfs_show",
     "psb_flip_release_work",
+    "poulsback_hdmi_xfer",
+    "hdmi_hotplug_work",
+    "hdmi_audio_packets",
     "framebuffer_destroy",
-    "framebuffer_create_handle",
-    "framebuffer_retire_work",
-    "fence_release",
+    "framebuffer_retire",
+    "framebuffer_unpin",
     "poulsback_display_debugfs_init",
     "psb_display_show",
     "psb_position_show",
     "psb_flips_show",
     "engine_show",
+    "mk_show",
+    "metrics_show",
+    "transitions_show",  # seq_read through single_open_size
     "emit",
     "open_cache",
     "close_cache",
+    "external_prochot_show",
+    "external_prochot_store",
+    "pstates_show",
+    "voltage_max_mV_show",
+    "voltage_max_mV_store",
+    "pstate_mV_store",
+    "cpu_power_online",
+    "cpu_power_offline",
+    "cpu_power_apply_work",
+    "cpu_power_policy_event",
+    "cpu_power_prochot_local",
+    "cpu_power_perf_ctl_local",
+)
+# Static callbacks whose names repeat in other objects, as (object stem, function): the diagnostic
+# file's seq_operations, entered by seq_read.
+STACK_STATIC_ROOTS = (
+    ("sgx535_debug", "first"),
+    ("sgx535_debug", "next"),
+    ("sgx535_debug", "stop"),
+    ("sgx535_debug", "show"),
 )
 # Indirect calls the aggregate follows: the IRQ route's executor handler.
 STACK_CALLBACKS = {"sgx535_engine_irq_route_locked": ("engine_irq",)}
 
 
 def identity(path):
-    raw = path.read_bytes()
-    return {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+    with path.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+        return {"bytes": source.seek(0, os.SEEK_END), "sha256": digest}
 
 
 def tool_path(program, env):
@@ -115,7 +187,7 @@ def tool_path(program, env):
     return path
 
 
-def collect_toolchain(output, target, env, report):
+def collect_toolchain(output, env, report):
     """Retain selected executables and query output, not a transitive sysroot seal."""
     result = {
         "schema": "poulsback-kernel-toolchain-v1",
@@ -197,7 +269,7 @@ def collect_toolchain(output, target, env, report):
                 path.write_bytes(raw)
                 row[stream] = {"path": path.name, **identity(path)}
 
-    compiler = retain("gcc", target["toolchain"]["c"])
+    compiler = retain("gcc", "gcc")
     make = retain("make", "make")
     query("gcc-version", [str(compiler), "--version"])
     query("make-version", [str(make), "--version"])
@@ -311,8 +383,8 @@ def kernel_object_has_functions(path):
 
 
 def kernel_stack_symbol(name):
-    """GCC's .su names retain clone kinds but omit their terminal ordinal."""
-    return re.sub(r"\.(constprop|isra)\.\d+$", r".\1", name)
+    """GCC .su names retain each clone kind in order but omit its ordinal."""
+    return re.sub(r"\.(constprop|isra)\.\d+(?=\.|$)", r".\1", name)
 
 
 def kernel_section_relocations(raw):
@@ -446,12 +518,15 @@ def license_bytes():
     return inputs
 
 
-def kernel_module_stack_usage(stage, policy, frames, env=None):
+def kernel_module_stack_usage(stage, policy, frames, env=None, roots=None):
     """Conservative module-frame bound for every module entry point.
 
     Each root's deepest chain of emitted direct calls inside the module, plus
     the IRQ route's executor callback, is summed from GCC .su frames. Other
     indirect calls and kernel frames use the explicit reserve, not measured.
+    ROOTS, as (object stem or "", function) pairs, names the entry points of the
+    sources under check; by default STACK_ROOTS and STACK_STATIC_ROOTS, the
+    entry points of the sources beside this tool.
     """
     reserve = 2048
     result = {
@@ -500,8 +575,8 @@ def kernel_module_stack_usage(stage, policy, frames, env=None):
                 raise ValueError("Missing, ambiguous or unbounded .su frame: " + ":".join(key))
             return rows[0]["bytes"]
 
-        def emitted(name):
-            owners = [(stem, name) for stem in graphs if name in graphs[stem]]
+        def emitted(name, stem=""):
+            owners = [(o, name) for o in graphs if name in graphs[o] and stem in ("", o)]
             if len(owners) != 1:
                 raise ValueError("Missing or ambiguous emitted function: " + name)
             return owners[0]
@@ -548,11 +623,13 @@ def kernel_module_stack_usage(stage, policy, frames, env=None):
             cache[node] = best
             return best
 
-        for name in STACK_ROOTS:
-            size, path = deepest(emitted(name))
+        if roots is None:
+            roots = [("", name) for name in STACK_ROOTS] + list(STACK_STATIC_ROOTS)
+        for stem, name in roots:
+            size, path = deepest(emitted(name, stem))
             result["paths"].append(
                 {
-                    "name": name,
+                    "name": f"{stem}:{name}" if stem else name,
                     "conservative_su_bytes": size,
                     "frames": [
                         {"object": stem + ".o", "symbol": symbol, "bytes": frame((stem, symbol))}
@@ -581,7 +658,7 @@ def kernel_module_stack_usage(stage, policy, frames, env=None):
     return result
 
 
-def kernel_stack_usage(stage, policy, stdout, stderr, *, env=None):
+def kernel_stack_usage(stage, policy, stdout, stderr, *, env=None, roots=None):
     """Retain all frame warnings and reject unsafe or incomplete GCC stack data."""
     result = {"status": "FAIL", "warnings": [], "reports": [], "above_warn": [], "errors": []}
     fatal = policy["fatal_frame_bytes"]
@@ -648,7 +725,7 @@ def kernel_stack_usage(stage, policy, stdout, stderr, *, env=None):
         functions=len(frames),
         max_stack_usage_bytes=max((row["bytes"] for row in frames), default=0),
     )
-    aggregate = kernel_module_stack_usage(stage, policy, frames, env=env)
+    aggregate = kernel_module_stack_usage(stage, policy, frames, env=env, roots=roots)
     result["module_aggregate"] = aggregate
     result["errors"].extend(aggregate["errors"])
     for receipt in result["reports"]:
@@ -661,310 +738,329 @@ def kernel_stack_usage(stage, policy, stdout, stderr, *, env=None):
     return result
 
 
-def validate_inputs(headers, source, *, lock_path):
-    lock = json.loads(lock_path.read_text())
-    for relative, expected in lock["abi_inputs"].items():
-        if identity(headers / relative) != expected:
-            raise ValueError("Kernel ABI input differs: " + relative)
-    for relative, expected in lock["linux_source_files"].items():
-        if identity(source / relative) != expected:
-            raise ValueError("External Linux source differs: " + relative)
-    return lock
-
-
-def project_sources():
-    for path in sorted((ROOT / "kernel").rglob("*")):
+def project_sources(*, root=ROOT):
+    kernel = root / "kernel"
+    for path in sorted(kernel.rglob("*")):
+        relative = path.relative_to(kernel)
+        if relative.parts[0] == "linux":  # Linux inputs, no module source
+            continue
         if path.is_symlink():
             raise ValueError(
-                "Project source symlink is not allowed: " + str(path.relative_to(ROOT))
+                "Project source symlink is not allowed: " + str(path.relative_to(root))
             )
         if not path.is_file() or path.suffix not in (".c", ".h", ".inc"):
             continue
-        if "test" in path.relative_to(ROOT).parts or "_test." in path.name:
+        if "test" in relative.parts or "_test." in path.name:
             continue
         yield path
-    for name in ("poulsback_bo_uapi.h", "poulsback_exec_uapi.h"):
-        yield ROOT / "include/uapi/poulsback" / name
+    for name in ("poulsback_bo_uapi.h", "poulsback_exec_uapi.h", "poulsback_video_uapi.h"):
+        yield root / "include/uapi/poulsback" / name
+    # The release string's checked-in version (MODULE_VERSION).
+    yield root / "include/poulsback_release.h"
     for name in (
         "raster/sgx535_engine121",
         "raster/sgx535_2d_encoder",
         "compiler/sgx535_use_code_bank",
         "raster/sgx535_spm",
-        "raster/sgx535_spm_state",
+        "video/msvdx_firmware",
+        "video/msvdx_proto",
+        "video/msvdx_s3",
+        "video/msvdx_validate",
     ):
-        yield ROOT / "src" / (name + ".c")
-        yield ROOT / "src" / (name + ".h")
+        yield root / "src" / (name + ".c")
+        yield root / "src" / (name + ".h")
+    # sgx535_spm.c includes this header-only owner of the ZLS bits.
+    yield root / "src/raster/sgx535_zls.h"
+    # msvdx_validate.c includes the command-stream opcodes and limits (header only).
+    yield root / "src/video/msvdx_cmd.h"
 
 
-class KernelBuildPlan(NamedTuple):
-    """Resolved files, Kbuild and receipt; no admission or device authority.
-
-    Resolved once before output creation. Staging rechecks every source byte
-    against this plan before copying, then executes its fixed patch.
-    """
-
-    build_target: str
-    source: Path
-    files: tuple
-    patch: tuple
-    kbuild: str
-    license_inputs: str
+def module_selfcheck(selfcheck=False):
+    """Whether the module keeps POULSBACK_SELFCHECK (src/raster/poulsback_selfcheck.h). The
+    product module never does: release packaging (packaging/build.py, which records it in its
+    receipt) and the quality gate pass False; only a probe asks for it (--selfcheck, or
+    selfcheck=True). The report records it."""
+    return bool(selfcheck)
 
 
-def make_build_plan(source, build_target):
-    lock_path = build_targets.input_path(build_target, "kernel_lock")
-    patch_path = build_targets.input_path(build_target, "kernel_patch")
-    notices = license_bytes()
-    notice_pins = {
-        name: {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
-        for name, raw in notices.items()
-    }
-    files = []
-    names = set()
-
-    def add_file(name, path, expected, project=False):
-        if name in names:
-            raise ValueError("Source basename collision: " + name)
-        names.add(name)
-        files.append((name, path, expected["bytes"], expected["sha256"], project))
-
-    for name in notices:
-        add_file("licensing/" + name, ROOT / name, notice_pins[name])
-    stream = io.StringIO()
-    prefix = "drivers/gpu/drm/gma500/"
-    for relative, expected in sorted(json.loads(lock_path.read_text())["linux_source_files"].items()):
-        path = Path(relative)
-        if path.parent.as_posix() == prefix.rstrip("/") and (
-            path.suffix in (".c", ".h") or path.name == "Makefile"
-        ):
-            add_file(path.name, source / relative, expected)
-    for path in project_sources():
-        add_file(path.name, path, identity(path), project=True)
-    stream.write(
-        "\npoulsback-y += " + MODULE_OBJECTS + "\nccflags-y += -I$(src)\n"
-        "ccflags-y += -DPOULSBACK_SELFCHECK=0\n"
-    )
-    for name, *_ in files:
-        if name.endswith(".c") and name[:-2] + ".o" in MODULE_OBJECTS.split():
-            stream.write("CFLAGS_" + name[:-2] + ".o += -Werror=unused-value\n")
-    patch_pin = identity(patch_path)
-    return KernelBuildPlan(
-        json.dumps(build_target, sort_keys=True),
-        source,
-        tuple(files),
-        (patch_path, patch_pin["bytes"], patch_pin["sha256"]),
-        stream.getvalue(),
-        json.dumps(notice_pins, sort_keys=True),
-    )
-
-
-def stage_sources(destination, source, report, *, build_target, plan):
-    if (
-        type(plan) is not KernelBuildPlan
-        or plan.source != source
-        or plan.build_target != json.dumps(build_target, sort_keys=True)
-    ):
-        raise ValueError("Kernel staging plan and requested inputs disagree")
-    if json.loads(plan.license_inputs) != report["license_inputs"]:
-        raise ValueError("License inputs changed before staging")
-    external = source / "drivers/gpu/drm/gma500"
-    expected = {path.name for _, path, _, _, _ in plan.files if path.parent == external}
-    actual = {
-        path.name
-        for path in external.iterdir()
-        if path.is_file() and (path.suffix in (".c", ".h") or path.name == "Makefile")
-    }
-    if actual != expected:
-        raise ValueError("External source inventory changed before staging")
-    observed = []
-    for name, path, size, digest, project in plan.files:
-        raw = path.read_bytes()
-        if {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()} != {
-            "bytes": size,
-            "sha256": digest,
-        }:
-            raise ValueError("Source changed before staging: " + str(path))
-        observed.append((name, raw, path, project))
-    patch_raw = plan.patch[0].read_bytes()
-    if dict(bytes=len(patch_raw), sha256=hashlib.sha256(patch_raw).hexdigest()) != dict(
-        bytes=plan.patch[1], sha256=plan.patch[2]
-    ):
-        raise ValueError("Integration patch changed before staging")
-    destination.mkdir()
-    for name, raw, path, project in observed:
-        output = destination / name
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_bytes(raw)
-        if project:
-            report["inputs"].append(
-                dict(
-                    source=str(path.relative_to(ROOT)),
-                    bytes=len(raw),
-                    sha256=hashlib.sha256(raw).hexdigest(),
-                )
-            )
-    patch_command = ["patch", "--batch", "--fuzz=0", "--no-backup-if-mismatch", "-p1", "--input=-"]
-    (destination.parent / "physical-patch.stdin").write_bytes(patch_raw)
-    patched = subprocess.run(patch_command, input=patch_raw, cwd=destination, capture_output=True)
-    (destination.parent / "physical-patch.stdout").write_bytes(patched.stdout)
-    (destination.parent / "physical-patch.stderr").write_bytes(patched.stderr)
-    report["commands"].append(
-        dict(
-            target="physical-patch",
-            argv=patch_command,
-            returncode=patched.returncode,
-            stdin=dict(bytes=len(patch_raw), sha256=hashlib.sha256(patch_raw).hexdigest()),
+def stage_module(
+    stage,
+    sources,
+    *,
+    module_objects=MODULE_OBJECTS,
+    extra_flags=(),
+    selfcheck=False,
+    release_build=None,
+):
+    """Stage the project sources beside gma500. `release_build`, the package build's release id
+    (tools/poulsback_release.py build()), replaces the release string's `local`; every build outside
+    packaging leaves it None."""
+    selfcheck = module_selfcheck(selfcheck)
+    for path in sources:
+        with (stage / path.name).open("xb") as stream:
+            stream.write(path.read_bytes())
+    with (stage / "Makefile").open("a") as stream:
+        stream.write(f"\npoulsback-y += {module_objects}\n")
+        stream.write(
+            f"ccflags-y += -I$(src) -DPOULSBACK_SELFCHECK={int(selfcheck)} -fstack-usage\n"
         )
+        stream.write(
+            "ccflags-y += -ffile-prefix-map=$(src)=/poulsback-kernel "
+            "-ffile-prefix-map=$(abspath $(src))=/poulsback-kernel\n"
+        )
+        if release_build is not None:
+            if not re.fullmatch(r"[0-9a-z][0-9a-z.-]*", release_build):
+                raise ValueError("Invalid release build: " + release_build)
+            stream.write(f"ccflags-y += -DPOULSBACK_BUILD='\"{release_build}\"'\n")
+        if extra_flags:
+            stream.write("ccflags-y += " + " ".join(extra_flags) + "\n")
+        for name in module_objects.split():
+            stream.write(f"CFLAGS_{name} += -Werror=unused-value\n")
+
+
+def prepare_sources(
+    inputs,
+    output,
+    *,
+    driver=ROOT,
+    series=kernel_source.SERIES,
+    extra_flags=(),
+    selfcheck=False,
+    release_build=None,
+):
+    source_dir = kernel_source.series_directory(series, driver)
+    lock = kernel_source.load_lock(source_dir)
+    archive, signature = kernel_source.verified_archive(inputs, output, source_dir)
+    linux = output / "linux"
+    kernel_source.extract_archive(archive, linux)
+    # Recheck the same local input used by tar after signature verification.
+    for name in ("archive", "signature"):
+        kernel_source.checked_input(inputs, lock[name])
+    stage = linux / kernel_source.GMA500
+    for number, patch in enumerate(lock["patches"], 1):
+        if patch.get("tree") != "gma500":
+            raise ValueError(f"{patch['file']}: a lock patch applies to the gma500 tree only")
+        kernel_source.apply_patch(source_dir / patch["file"], stage, output / f"patch-{number}.log")
+    stage_module(
+        stage,
+        project_sources(root=driver),
+        extra_flags=extra_flags,
+        selfcheck=selfcheck,
+        release_build=release_build,
     )
-    patched.check_returncode()
-    with (destination / "Makefile").open("a") as stream:
-        stream.write(plan.kbuild)
+    return archive, signature
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build-target", required=True)
-    parser.add_argument("--headers", type=Path, required=True)
-    parser.add_argument("--kernel-source", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--target", choices=("physical",), required=True)
-    parser.add_argument("--jobs", type=int, default=2)
-    args = parser.parse_args()
-    try:
-        build_target = build_targets.load(args.build_target)
-        target_receipt = build_targets.receipt(build_target)
-    except (OSError, ValueError) as error:
-        parser.error(str(error))
-    lock_path = build_targets.input_path(build_target, "kernel_lock")
-    patch_path = build_targets.input_path(build_target, "kernel_patch")
-    headers = args.headers.resolve(strict=True)
-    source = args.kernel_source.resolve(strict=True)
-    try:
-        plan = make_build_plan(source, build_target)
-    except ValueError as error:
-        parser.error(str(error))
-    output = args.output.absolute()
-    if output.parent.resolve() != output.parent or output.exists() or output.is_symlink():
-        parser.error("--output requires a new directory beneath an existing canonical parent")
-    if any(output.is_relative_to(tree) for tree in (ROOT, headers, source)):
-        parser.error("--output must be outside source and header trees")
-    if platform.machine() != build_target["toolchain"]["native_machine"]:
-        parser.error("The selected reference ABI requires a native i686 build environment")
-    if args.jobs < 1 or args.jobs > 64:
-        parser.error("--jobs must be between 1 and 64")
-    lock = validate_inputs(headers, source, lock_path=lock_path)
-    stack_policy = kernel_stack_policy(lock)
-    metadata = {
-        str(path.relative_to(ROOT)): identity(path)
-        for path in (lock_path, Path(__file__), patch_path)
+def verify_stack(stage, config, policy, build_log, *, roots=None):
+    if (
+        f"CONFIG_FRAME_WARN={policy['config_frame_warn_bytes']}"
+        not in config.read_text().splitlines()
+    ):
+        raise ValueError("Resolved kernel config does not match the stack policy")
+    policy = kernel_stack_policy(
+        {"stack_policy": policy, "abi_inputs": {".config": identity(config)}}
+    )
+    if kernel_object_has_functions(stage / "poulsback.mod.o"):
+        raise ValueError("Generated module metadata unexpectedly contains functions")
+    with tempfile.TemporaryDirectory(dir=build_log.parent) as work:
+        scan = Path(work)
+        for path in stage.iterdir():
+            if path.suffix in (".c", ".o", ".su") and path.stem != "poulsback.mod":
+                if path.is_symlink():
+                    raise ValueError(f"Unexpected staged source symlink: {path}")
+                shutil.copyfile(path, scan / path.name)
+        result = kernel_stack_usage(scan, policy, build_log.read_bytes(), b"", roots=roots)
+    build_log.with_name("kernel-stack.json").write_text(json.dumps(result, indent=2) + "\n")
+    if result["status"] != "PASS_PER_FUNCTION_LIMIT_ONLY":
+        raise ValueError("Kernel module failed the stack check: " + "; ".join(result["errors"]))
+    return result
+
+
+def build_command(driver, series, release, jobs, payload, timestamp):
+    return [
+        "sh",
+        str(driver / "packaging/tools/build-kernel.sh"),
+        str(series),
+        release,
+        str(jobs),
+        str(payload),
+        timestamp,
+    ]
+
+
+def build_kernel(inputs, output, jobs, *, extra_flags=(), selfcheck=False):
+    inputs = inputs.resolve(strict=True)
+    output = Path(os.path.abspath(output))
+    if output != output.resolve():
+        raise ValueError("Use a canonical build output path")
+    if not 1 <= jobs <= 64:
+        raise ValueError("--jobs must be between 1 and 64")
+    if output.is_relative_to(inputs) or (
+        output.is_relative_to(ROOT) and not output.is_relative_to(ROOT / "build")
+    ):
+        raise ValueError("Use a new output directory outside the source and inputs")
+    lock = kernel_source.load_lock()
+    configs = [
+        kernel_source.SOURCE_DIRECTORY / lock[key]
+        for key in ("config", "config_base", "config_fragment")
+    ]
+    integration_patch = kernel_source.PATCH
+    source_files = {path.relative_to(ROOT).as_posix(): identity(path) for path in project_sources()}
+    recipe_files = {
+        path.relative_to(ROOT).as_posix(): identity(path)
+        for path in (
+            *configs,
+            ROOT / "tools/kernel_config.py",
+            integration_patch,
+            kernel_source.LOCK,
+            Path(kernel_source.__file__),
+            Path(__file__),
+            ROOT / "packaging/tools/build-kernel.sh",
+            kernel_source.SOURCE_DIRECTORY / lock["signature"]["key"],
+            *(
+                kernel_source.SOURCE_DIRECTORY.joinpath(patch["file"]).resolve()
+                for patch in lock["patches"]
+            ),
+        )
     }
     notices = license_bytes()
-    notice_pins = {
-        name: {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
-        for name, raw in notices.items()
-    }
-    metadata.update(notice_pins)
-    output.mkdir()
+    release = lock["version"] + "-poulsback"
+    timestamp = "2026-02-01 00:00:00 UTC"
     report = {
         "schema": "poulsback-kernel-build-v1",
-        "status": "BUILDING",
-        "target": args.target,
-        "build_target": target_receipt,
-        "kernel_release": lock["kernel_release"],
-        "inputs": [],
+        "status": "FAIL",
+        "selfcheck": module_selfcheck(selfcheck),
+        "kernel_release": release,
+        "inputs": [{"source": name, **pin} for name, pin in source_files.items()],
+        "recipe_inputs": recipe_files,
         "commands": [],
         "modules": {},
         "hardware_accessed": False,
         "module_loaded": False,
         "gpu_operations_qualified": False,
-        "kernel_stack_policy": stack_policy,
         "kernel_stack_usage": {},
-        "license_selection": "PER_FILE_TERMS_ROOT_MIT_WITH_GPL_EXCEPTIONS",
-        "license_inputs": notice_pins,
-        "lock": identity(lock_path),
-        "recipe": identity(Path(__file__)),
-        "integration_patch": identity(patch_path),
-        "external_source_pins": lock["linux_source_files"],
-        "abi_pins": lock["abi_inputs"],
+        "integration_patch": recipe_files[integration_patch.relative_to(ROOT).as_posix()],
     }
-    env = os.environ.copy()
+    env = kernel_source.kernel_env()
     env.update(
-        KBUILD_BUILD_TIMESTAMP=build_target["build_metadata"]["timestamp"],
-        KBUILD_BUILD_USER=build_target["build_metadata"]["user"],
-        KBUILD_BUILD_HOST=build_target["build_metadata"]["host"],
-        LC_ALL="C",
+        KBUILD_BUILD_TIMESTAMP=timestamp,
+        KBUILD_BUILD_USER="poulsback",
+        KBUILD_BUILD_HOST="i686",
     )
+    output.mkdir(mode=0o700)
     try:
-        report["toolchain"] = collect_toolchain(output, build_target, env, report)
-        stage = output / "physical"
-        stage_sources(stage, source, report, build_target=build_target, plan=plan)
-        command = [
-            "make",
-            "-C",
-            str(headers),
-            "M=" + str(stage),
-            "ARCH=" + build_target["toolchain"]["kernel_arch"],
-            "CC=" + build_target["toolchain"]["c"],
-            "HOSTCC=" + build_target["toolchain"]["c"],
-            "-j" + str(args.jobs),
-            "KCFLAGS=" + " ".join(build_target["architecture"]["c_flags"]) + " -fstack-usage "
-            "-ffile-prefix-map=" + str(stage) + "=/poulsback-kernel",
-            "modules",
-        ]
-        result = subprocess.run(command, capture_output=True, env=env)
-        (output / "physical.stdout").write_bytes(result.stdout)
-        (output / "physical.stderr").write_bytes(result.stderr)
-        report["commands"].append(
-            {"target": "physical", "argv": command, "returncode": result.returncode}
+        toolchain = collect_toolchain(output, env, report)
+        if not re.fullmatch(r"i[3-6]86(?:-[-\w]+)?-linux-gnu", toolchain["gcc_target"]):
+            raise ValueError("Build with a native 32-bit x86 GNU toolchain")
+        archive, signature = prepare_sources(
+            inputs, output, extra_flags=extra_flags, selfcheck=report["selfcheck"]
         )
-        stack_usage = kernel_stack_usage(stage, stack_policy, result.stdout, result.stderr, env=env)
-        report["kernel_stack_usage"]["physical"] = stack_usage
-        if result.returncode:
-            raise RuntimeError("Build failed: physical\n" + result.stderr.decode()[-8000:])
-        if stack_usage["status"] != "PASS_PER_FUNCTION_LIMIT_ONLY":
-            raise RuntimeError(
-                "Kernel stack gate failed: physical\n" + "\n".join(stack_usage["errors"])
-            )
+        report["upstream_inputs"] = {path.name: identity(path) for path in (archive, signature)}
+        payload = output / "payload"
+        payload.mkdir()
+        linux = output / "linux"
+        stage = linux / kernel_source.GMA500
+        (output / "physical").symlink_to(stage.relative_to(output), target_is_directory=True)
         report["staged_sources"] = {
             path.name: identity(path)
             for path in sorted(stage.iterdir())
-            if path.is_file()
-            and (path.suffix in (".c", ".h", ".inc") or path.name == "Makefile")
-            and not path.name.endswith(".mod.c")
+            if path.is_file() and (path.suffix in (".c", ".h", ".inc") or path.name == "Makefile")
         }
-        for name, expected in notice_pins.items():
-            if identity(stage / "licensing" / name) != expected:
-                raise ValueError("Staged license differs: " + name)
-        for module in stage.glob("*.ko"):
-            elf = build_targets.check_elf(module)
-            if elf["type"] != 1:
-                raise ValueError("Kernel module must be an ELF32 relocatable object")
-            report.setdefault("module_elf", {})[str(module.relative_to(output))] = elf
-            report["modules"][str(module.relative_to(output))] = identity(module)
-        for item in report["inputs"]:
-            if identity(ROOT / item["source"]) != {k: item[k] for k in ("bytes", "sha256")}:
-                raise ValueError("Project source changed during build: " + item["source"])
+        report["license_inputs"] = {}
+        for name, raw in notices.items():
+            path = stage / "licensing" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            report["license_inputs"][name] = identity(path)
+        command = build_command(
+            ROOT, kernel_source.SOURCE_DIRECTORY, release, jobs, payload, timestamp
+        )
+        build_log = output / "kernel-build.log"
+        with build_log.open("wb") as log:
+            result = subprocess.run(
+                command, cwd=linux, stdout=log, stderr=subprocess.STDOUT, env=env
+            )
+        report["commands"].append(
+            {"target": "physical", "argv": command, "returncode": result.returncode}
+        )
+        if result.returncode:
+            raise ValueError(f"Kernel compilation failed. See {build_log}")
+        report["kernel_stack_usage"]["physical"] = verify_stack(
+            stage, linux / ".config", lock["stack_policy"], build_log
+        )
+        module = stage / "poulsback.ko"
+        elf = build_targets.check_elf(module)
+        if elf["type"] != 1:
+            raise ValueError("Kernel module must be an ELF32 relocatable object")
+        report["module_elf"] = {"physical/poulsback.ko": elf}
+        report["modules"]["physical/poulsback.ko"] = identity(module)
+        report["abi_pins"] = {
+            name: identity(linux / name)
+            for name in (".config", "Module.symvers", "include/generated/utsrelease.h")
+        }
+        package_module = (
+            payload / "modules" / release / "kernel" / kernel_source.GMA500 / module.name
+        )
+        report["kernel_payload"] = {
+            path.relative_to(payload).as_posix(): identity(path)
+            for path in (
+                payload / "boot/vmlinuz",
+                package_module,
+                payload / "headers/Module.symvers",
+                payload / "boot/config",
+                payload / "boot/System.map",
+            )
+        }
+        report["module_signing_certificate"] = identity(linux / "certs/signing_key.x509")
+        for relative, expected in {**source_files, **recipe_files}.items():
+            if identity(ROOT / relative) != expected:
+                raise ValueError("Project input changed during build: " + relative)
+        for name, expected in report["staged_sources"].items():
+            if identity(stage / name) != expected:
+                raise ValueError("Staged source changed during build: " + name)
         if license_bytes() != notices:
             raise ValueError("License inputs changed during build")
-        for relative, expected in metadata.items():
-            if identity(ROOT / relative) != expected:
-                raise ValueError("Build recipe changed during build: " + relative)
-        if build_targets.receipt(build_target) != target_receipt:
-            raise ValueError("Build target or its inputs changed during build")
-        verify_toolchain(report["toolchain"], env)
+        verify_toolchain(toolchain, env)
         report["status"] = "PASS_COMPILE_ONLY_REQUALIFICATION_REQUIRED"
     except Exception as error:
-        report["status"] = "FAIL"
         report["error"] = str(error)
         raise
     finally:
         (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps({"status": report["status"], "modules": report["modules"]}, indent=2))
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--inputs", type=Path, required=True, help="Pinned Linux archive and signature"
+    )
+    parser.add_argument("--output", type=Path, required=True, help="New build output directory")
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument(
+        "--selfcheck",
+        action="store_true",
+        help="probe module: keep POULSBACK_SELFCHECK (never a product build)",
+    )
+    args = parser.parse_args()
+    if args.output.resolve().is_relative_to(ROOT):
+        parser.error("Use a new output directory outside the checkout")
+    try:
+        report = build_kernel(args.inputs, args.output, args.jobs, selfcheck=args.selfcheck)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{error}\n")
+    print(
+        json.dumps(
+            {
+                "status": report["status"],
+                "kernel_release": report["kernel_release"],
+                "modules": report["modules"],
+                "selfcheck": report["selfcheck"],
+            },
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-        print(str(error), file=sys.stderr)
-        sys.exit(1)
+    main()

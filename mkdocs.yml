@@ -1,0 +1,145 @@
+site_name: Poulsback
+site_description: Open Linux graphics for Intel GMA 500 and GMA 600
+site_url: https://ishad0w.github.io/poulsback/
+repo_name: !ENV [POULSBACK_DOCS_REPOSITORY, ishad0w/poulsback]
+repo_url: !ENV [POULSBACK_DOCS_REPO_URL, https://github.com/ishad0w/poulsback]
+edit_uri: edit/main/docs/
+copyright: >-
+  Documentation: MIT. Fonts and scripts of this site:
+  <a href="https://github.com/ishad0w/poulsback/blob/main/NOTICES.md#documentation-site">notices</a>.
+  Poulsback is not affiliated with or endorsed by Intel or Imagination Technologies.
+strict: true
+site_dir: build/docs-site
+
+theme:
+  name: material
+  favicon: assets/favicon.svg
+  logo: assets/favicon.svg
+  font:
+    text: Inter
+    code: JetBrains Mono
+  features:
+    - content.code.copy
+  palette:
+    scheme: poulsback
+
+extra_css:
+  - stylesheets/poulsback.css
+
+hooks:
+  - tools/mkdocs_site_links.py
+
+plugins:
+  - search
+  - source-links:
+      branch: !ENV [POULSBACK_DOCS_SOURCE_REF, main]
+  # The build fetches the fonts and Mermaid once and serves them from the site itself: a reader's
+  # browser asks no other host.
+  - privacy:
+      cache_dir: build/docs-privacy
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - toc:
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.snippets:
+      base_path: [!relative $config_dir]
+      check_paths: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+validation:
+  nav:
+    not_found: warn
+  links:
+    not_found: warn
+    absolute_links: relative_to_docs
+    anchors: warn
+    unrecognized_links: warn
+
+nav:
+  - Overview: index.md
+  - Using Poulsback:
+      - Install: using/install.md
+      - Desktops: using/desktops.md
+      - Video playback: using/playback.md
+      - Session environment: using/environment.md
+      - Support limits: using/limits.md
+      - Troubleshooting: using/troubleshooting.md
+  - Devices:
+      - Overview: devices/index.md
+      - Netbooks:
+          - Dell Inspiron 1210: devices/netbooks/dell-inspiron-1210.md
+      - Tablets:
+          - Fujitsu STYLISTIC Q550: devices/tablets/fujitsu-stylistic-q550.md
+      - UMPC:
+          - Fujitsu LOOX U/C50N: devices/umpc/fujitsu-loox-u-c50n.md
+          - Sony VAIO P (Gen 2): devices/umpc/sony-vaio-p-gen-2.md
+  - Architecture:
+      - Overview: architecture/index.md
+      - Job and resource lifetime: architecture/lifetime.md
+  - Hardware:
+      - 2D core: hardware/2d.md
+      - 3D pipeline: hardware/3d.md
+      - Shader execution and sampling: hardware/shaders.md
+      - Address translation: hardware/memory.md
+      - Shared memory bus and video decode: hardware/memory-bus.md
+      - Resident SGX microkernel: hardware/microkernel.md
+      - SGX microkernel assembly: hardware/microkernel-isa.md
+      - MTX video firmware: hardware/video-firmware.md
+      - MTX assembly: hardware/video-firmware-isa.md
+      - Display hardware: hardware/display.md
+      - CPU power controls: hardware/cpu-power.md
+      - Platforms: hardware/platforms.md
+  - Driver internals:
+      - Kernel GPU engine: internals/kernel/engine.md
+      - Kernel execution and UAPI: internals/kernel/execution.md
+      - Kernel memory: internals/kernel/memory.md
+      - Kernel display: internals/kernel/display.md
+      - Kernel overlay plane: internals/kernel/overlay.md
+      - Kernel diagnostics: internals/kernel/diagnostics.md
+      - Mesa and Gallium: internals/mesa/index.md
+      - Resources, surfaces and samplers: internals/mesa/resources.md
+      - Engine frames: internals/mesa/frames.md
+      - Draw state: internals/mesa/draw-state.md
+      - X rendering and video: internals/mesa/x-rendering.md
+      - Wayland integration: internals/mesa/wayland.md
+      - Shader compiler: internals/compiler/index.md
+      - Vertex programs: internals/compiler/vertex.md
+      - Fragment backend: internals/compiler/fragment.md
+      - Xorg DDX: internals/xorg.md
+      - Video decode and presentation: internals/video/va-driver.md
+      - MSVDX host protocol: internals/video/protocol.md
+  - RE and provenance:
+      - Methods: re/methods.md
+      - Publication: re/publication.md
+      - Evidence sources: re/sources.md
+      - Hardware claim register: re/register.md
+      - Fragment state and textures: re/findings/fragment-state-and-textures.md
+      - Vertex fetch and output: re/findings/vertex-fetch-and-output.md
+      - Depth and storage: re/findings/depth-contract.md
+      - Interpolation and packing: re/findings/interpolation-pack-contract.md
+      - USSE instruction contracts: re/findings/usse-instruction-contracts.md
+      - Partial rendering: re/findings/partial-render.md
+      - Clocks and render state: re/findings/runtime-render-state.md
+      - MSVDX command registers: re/findings/msvdx-command-registers.md
+      - MSVDX validator registers: re/findings/msvdx-validator-registers.md
+  - Development:
+      - Building: development/building.md
+      - Tests: development/tests.md
+      - Tools: development/tools.md
+      - Diagnostics: development/diagnostics.md
+      - Performance: development/performance.md
+      - Adding a device: development/adding-a-device.md
+      - Device metrics: development/device-metrics.md
+  - Reference:
+      - Userspace API: reference/uapi.md
+      - Configuration: reference/configuration.md
+      - Glossary: reference/glossary.md
+      - Public documents: reference/public-documents.md

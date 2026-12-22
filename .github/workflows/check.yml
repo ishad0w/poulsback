@@ -1,0 +1,87 @@
+name: Code (Lint & Test)
+
+# `make check` with the module gate (KERNEL=yes) in the i386 check image (tools/ci/check-image.sh),
+# the same `make check` as the pre-commit hook. pull_request runs the pull request's code with a read-only token, no secrets
+# and caches of its own, so a fork's pull request is safe here (pr-title.yml is the one
+# pull_request_target workflow, and it runs main's code only).
+#
+# Every push to a pull request is checked. A repository whose Actions minutes are limited sets the
+# variable CHECK_ON_DEMAND to true: a pull request is then checked when it becomes ready for review,
+# and on each push while it has the `check` label.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  # Main fills the caches that pull requests read, when an image or input pin changes.
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/check.yml
+      - tools/ci/check-image.sh
+      - tools/check-tools.lock.json
+      - kernel/linux/6.1.193/sources.lock.json
+      - src/gallium/graphics.lock.json
+      - packaging/release.lock.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# The variable RUNS_ON moves the jobs to the repository's own runners (tests.md, "Checks on GitHub").
+jobs:
+  check:
+    if: >-
+      github.event_name == 'push' ||
+      ((github.event.action != 'labeled' || github.event.label.name == 'check') &&
+       (vars.CHECK_ON_DEMAND != 'true' || github.event.action == 'ready_for_review' ||
+        contains(github.event.pull_request.labels.*.name, 'check')))
+    runs-on: ${{ vars.RUNS_ON && fromJSON(vars.RUNS_ON) || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: image
+        with:
+          path: build/ci/check-image.tar
+          key: check-image-${{ hashFiles('tools/ci/check-image.sh') }}
+      - name: Build the check image
+        if: steps.image.outputs.cache-hit != 'true'
+        run: |
+          tools/ci/check-image.sh poulsback-check
+          mkdir -p build/ci
+          docker save poulsback-check --output build/ci/check-image.tar
+          docker run --rm --platform linux/386 --network none poulsback-check dpkg-query -W
+      - name: Load the check image
+        if: steps.image.outputs.cache-hit == 'true'
+        run: docker load --input build/ci/check-image.tar
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: inputs
+        with:
+          path: build/inputs
+          key: >-
+            check-inputs-${{ hashFiles('tools/check-tools.lock.json', 'kernel/linux/6.1.193/sources.lock.json',
+            'src/gallium/graphics.lock.json', 'packaging/release.lock.json') }}
+      # Under setarch i686 the fetch takes the i686 tool wheels; every file is checked against its pin.
+      # Without seccomp's default profile: it refuses socket() to i386 programs here.
+      - name: Fetch the pinned inputs
+        if: steps.inputs.outputs.cache-hit != 'true'
+        run: >-
+          docker run --rm --platform linux/386 --security-opt seccomp=unconfined
+          --user "$(id -u):$(id -g)" --env HOME=/tmp
+          --volume "$PWD:$PWD" --workdir "$PWD" poulsback-check
+          setarch i686 python3 -I -B tools/check-inputs.py fetch --inputs build/inputs
+      # The container leaves the runner 1 GiB of its memory, takes at most 16 GiB and 256 tasks,
+      # and runs without seccomp's default profile (it refuses socket() to i386 programs). A
+      # private repository's runner has 2 slower cores: the CPU suites' time limits are tripled.
+      - name: make check
+        run: |
+          memory=$(( $(free -b | awk '/^Mem:/ { print $2 }') - (1 << 30) ))
+          [ "$memory" -le $(( 16 << 30 )) ] || memory=$(( 16 << 30 ))
+          docker run --rm --platform linux/386 --network none --memory "$memory" --pids-limit 256 \
+            --security-opt seccomp=unconfined --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" poulsback-check \
+            setarch i686 make check KERNEL=yes JOBS="$(nproc)" CPU_TIME_SCALE=3 INPUTS=build/inputs

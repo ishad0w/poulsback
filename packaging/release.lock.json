@@ -1,0 +1,199 @@
+{
+  "targets": {
+    "debian-12-i386": {
+      "apps_image": "sha256:69b7fe0399ac775208efb82b29df314fa6df47bc951e5cbf2e94577edb1b2e7e",
+      "apps": {"xfwm4": "4.18.0"},
+      "suite": "bookworm",
+      "kernel_series": [
+        "6.1"
+      ],
+      "image": "sha256:938722c069c319891335ef189eda85a72aea71821d4087639017036a74013f07",
+      "qemu_inputs": {
+        "disk.img": "7d233ca4c91c232f1e039db866e5282d03d8770990c034a159bee023eda2ed35",
+        "vmlinuz-6.1.0-54-686-pae": "26740a7d9dc300eb66830374d0dc0bc0db56dc4262654aede5f55037c470cd6b",
+        "initrd.img-6.1.0-54-686-pae": "b8977259995e7224e6248502dacfd8b0802b6162ed16fb7f6738043d88fd80a7"
+      },
+      "graphics_image": "sha256:47526db360e5af3c2db549f70c9e1f9df42837b9214c82e726cc552e417aba04",
+      "format": "deb",
+      "xlibre_image": "sha256:94f3ad40b35bd9550c7b851f7bab4419d0cc2e8faef7518595056d1c43eae4be",
+      "version_suffix": "~deb12"
+    },
+    "debian-13-i386": {
+      "apps_image": "sha256:243d11d480598c4331d57d2a4c8c0673826508592473a8eab446f45d68c94164",
+      "apps": {"mpv": "0.40.0", "xfwm4": "4.20.0"},
+      "format": "deb",
+      "suite": "trixie",
+      "kernel_series": [
+        "6.1"
+      ],
+      "image": "sha256:0f90cf5fdb355cc8573d5355cef5fe5c980c0f46ac324e6664cd92ed2205061b",
+      "graphics_image": "sha256:5fc66d2f127c87e7d034e412e663e23a9ce8fdfb7adf0253da046c77fb49dc10",
+      "xlibre_image": "sha256:cca707b081d08799e33b6910a2a6e7cbcb5579becd4c80293b8fa75c45eb5c43",
+      "version_suffix": "~deb13",
+      "qemu_inputs": {
+        "disk.img": "5554460969ff3c200eca2c600a256f31913bbece7f2ba613b8572cd19138a34a",
+        "vmlinuz-6.1.0-56-686-pae": "158fa32f7be50d80b626fdb9715546ad8c688f302393a6f595fbee5ce5db386a",
+        "initrd.img-6.1.0-56-686-pae": "761180473f4d9efe22e7022d874351d84361715c624a97c0fe30b80f1f4d807e"
+      }
+    },
+    "void-i686": {
+      "apps_image": "sha256:ba78c8ea76a25550f3efe97949d7857b747814cfa5e85f39114edb6edd20833e",
+      "apps": {"labwc": "0.20.3", "mpv": "0.42.0", "xfwm4": "4.20.0"},
+      "apps_images": {"labwc": "sha256:cf7068f7c22134e710a69e2a9ee88e000c1926d91748614ddb07c35966515e7c"},
+      "format": "xbps",
+      "kernel_series": [
+        "6.1"
+      ],
+      "image": "sha256:e1e762bba7f6e9ee1b4c7bf9a7118c9d083413a75436686f8d82a083bc73267b",
+      "qemu_inputs": {
+        "disk.img": "48b34ea967e1742436fc2e35dfdfd1c51b99fbcb5dd7a5167125bb3284deffd3"
+      }
+    },
+    "alpine-x86": {
+      "apps_image": "sha256:aa4ec89d6b08d850b13cb323ec0ce2ff793eb94bed28102dcfa46c092eec770f",
+      "apps": {"mpv": "0.42.0", "xfwm4": "4.20.0"},
+      "format": "apk",
+      "kernel_series": [
+        "6.1"
+      ],
+      "image": "sha256:4acd11d03b2799356259fe8d09db21c408cf5fc092d2de4790d75566f56ae65f",
+      "mesa_layout": "system",
+      "enabled": true,
+      "qemu_inputs": {
+        "disk.img": "1273067cee556c399e92a0d82567a7b96e7444409c11fe412aececa915bb1d57"
+      }
+    },
+    "gentoo-i686": {
+      "apps_image": "sha256:a119ca933ffe04f9b1ae9b8f83d67042075916abff1dfea66342e328c4c5022e",
+      "apps": {"mpv": "0.41.0", "xfwm4": "4.20.0"},
+      "format": "ebuild",
+      "kernel_series": [
+        "6.1"
+      ],
+      "image": "sha256:24c7d444415b27c40e3363e38268e3888585e90cb77cc7cbd9db11c43a15cbe2",
+      "graphics_image": "sha256:70ae01286b3152c8ac008d33e63fae28febafa3207242b073c0be0b7c52c4f6e",
+      "qemu_inputs": {
+        "disk.img": "08c34a76b9f18710efae8ffb3abc6503496f2ff38ad5646bc37951dced21fdda",
+        "guest.qcow2": "f1e05c47ea8b803b1889d5cc86d4a448c5feee6bda12f83787cba60010d13138"
+      }
+    }
+  },
+  "mesa": {
+    "meson_tree_sha256": "1765b6fe7658fb856a7d507120a4970dfb17b951f232c15d1a8201e0e76963e9",
+    "wayland": {
+      "name": "wayland-protocols-1.49.tar.xz",
+      "bytes": 150612,
+      "sha256": "ec4c8f74942d6dff7ace8b4ce4764f0ef9ff618a935d974ea77edee2ad240b14",
+      "url": "https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.49/downloads/wayland-protocols-1.49.tar.xz"
+    }
+  },
+  "xlibre": {
+    "xorgproto": {
+      "name": "xorgproto-2025.1.tar.xz",
+      "bytes": 766932,
+      "sha256": "56898c716c0578df8a2d828c9c3e5c528277705c0484381a81960fe1a67668e8",
+      "url": "https://xorg.freedesktop.org/archive/individual/proto/xorgproto-2025.1.tar.xz"
+    },
+    "server": {
+      "name": "xlibre-xserver-25.2.3.tar.gz",
+      "bytes": 5636975,
+      "sha256": "36f513390b777d6805d9bd7b4c72d376b1aaa01049dc7d8a37cbbd89eb862ec3",
+      "url": "https://github.com/X11Libre/xserver/archive/refs/tags/xlibre-xserver-25.2.3.tar.gz"
+    },
+    "input_libinput": {
+      "name": "xlibre-xf86-input-libinput-25.0.1.tar.gz",
+      "bytes": 61792,
+      "sha256": "d7d9246b6f9a03459a5b603b726aa4e4c0ec8ea669fff2f38976bc81eec96a44",
+      "url": "https://github.com/X11Libre/xf86-input-libinput/archive/refs/tags/xlibre-xf86-input-libinput-25.0.1.tar.gz"
+    },
+    "debian_versions": {
+      "server": "2:25.2.3-1~pb2",
+      "input_libinput": "25.0.1-1~pb2"
+    },
+    "alpine_version": "25.2.3-r1",
+    "void_versions": {
+      "server": "25.2.3_2",
+      "input_libinput": "25.0.1_2"
+    }
+  },
+  "apps": {
+    "labwc": {
+      "archives": {
+        "0.20.3": {
+          "name": "labwc-0.20.3.tar.gz",
+          "bytes": 566230,
+          "sha256": "1e70a5b74f149c5b47da76063dbdf967c44b2d7b6e94d3fdf65f70fc252f65c9",
+          "url": "https://github.com/labwc/labwc/archive/refs/tags/0.20.3.tar.gz"
+        }
+      },
+      "patches": {
+        "0.20.3": [
+          "patches/labwc/unmanaged-fullscreen-top-layer.patch"
+        ]
+      }
+    },
+    "mpv": {
+      "archives": {
+        "0.40.0": {
+          "name": "mpv-0.40.0.tar.gz",
+          "bytes": 3561474,
+          "sha256": "10a0f4654f62140a6dd4d380dcf0bbdbdcf6e697556863dc499c296182f081a3",
+          "url": "https://github.com/mpv-player/mpv/archive/refs/tags/v0.40.0.tar.gz"
+        },
+        "0.41.0": {
+          "name": "mpv-0.41.0.tar.gz",
+          "bytes": 7262018,
+          "sha256": "ee21092a5ee427353392360929dc64645c54479aefdb5babc5cfbb5fad626209",
+          "url": "https://github.com/mpv-player/mpv/archive/refs/tags/v0.41.0.tar.gz"
+        },
+        "0.42.0": {
+          "name": "mpv-0.42.0.tar.gz",
+          "bytes": 7515468,
+          "sha256": "bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd",
+          "url": "https://github.com/mpv-player/mpv/archive/refs/tags/v0.42.0.tar.gz"
+        }
+      },
+      "patches": {
+        "0.40.0": [
+          "patches/mpv/gl2-single-pass-defaults.patch",
+          "patches/mpv/es2-texture-rg-formats.patch"
+        ],
+        "0.41.0": [
+          "patches/mpv/gl2-single-pass-defaults.patch",
+          "patches/mpv/es2-texture-rg-formats.patch",
+          "patches/mpv/wayland-window-geometry-0.41.patch"
+        ],
+        "0.42.0": [
+          "patches/mpv/gl2-single-pass-defaults.patch",
+          "patches/mpv/wayland-window-geometry.patch"
+        ]
+      }
+    },
+    "xfwm4": {
+      "archives": {
+        "4.18.0": {
+          "name": "xfwm4-4.18.0.tar.bz2",
+          "bytes": 1220901,
+          "sha256": "92cd1b889bb25cb4bc06c1c6736c238d96e79c1e706b9f77fad0a89d6e5fc13f",
+          "url": "https://archive.xfce.org/src/xfce/xfwm4/4.18/xfwm4-4.18.0.tar.bz2"
+        },
+        "4.20.0": {
+          "name": "xfwm4-4.20.0.tar.bz2",
+          "bytes": 1487158,
+          "sha256": "a58b63e49397aa0d8d1dcf0636be93c8bb5926779aef5165e0852890190dcf06",
+          "url": "https://archive.xfce.org/src/xfce/xfwm4/4.20/xfwm4-4.20.0.tar.bz2"
+        }
+      },
+      "patches": {
+        "4.18.0": [
+          "patches/xfwm4/fullscreen-bypass-unredirect.patch",
+          "patches/xfwm4/signal-safe-quit.patch"
+        ],
+        "4.20.0": [
+          "patches/xfwm4/fullscreen-bypass-unredirect.patch",
+          "patches/xfwm4/signal-safe-quit.patch"
+        ]
+      }
+    }
+  }
+}

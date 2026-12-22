@@ -1,0 +1,19 @@
+; SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+; SPDX-License-Identifier: MIT
+;
+; Resident init step 1 (first task of the init kick): emit the secondary PDS (loads
+; sa0..sa47 from the control page) and then the primary2 PDS (runs resident-init2.use).
+; Emit sideband 0: 0x41800c00 / 0x41800100 = pipe 0, PDS data 3 x 16 bytes, attributes
+; 12 / 1 x 16 bytes; sideband 3: 0xc43 / 0x843 = sequence dependency, attribute persistence (0x400,
+; secondary only), one instance, event data master. tools/check-mk.py fills in
+; {secondary_pds} and {primary2_pds} (PDS address >> 4) and {secondary_input} (IR0 of
+; the secondary: 0 loads the attributes).
+limm r0, #0x41800c00
+limm r2, #{secondary_pds}
+limm r4, #{secondary_input}
+emitpds.tasks.taske incp=0, r0, r2, r4, sb=0xc43
+limm r0, #0x41800100
+limm r2, #{primary2_pds}
+limm r4, #0
+emitpds.tasks.taske incp=0, r0, r2, r4, sb=0x843
+nop.end

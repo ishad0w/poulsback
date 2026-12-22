@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 /* The ISP words (src/raster/sgx535_isp_words.c) against EMGD-form vectors
- * (docs/re/emgd-linux/fragment-path.md#isp-state-and-epilogues), bottom-up
- * orientation, and the refusals. CPU only. */
+ * (docs/re/findings/fragment-state-and-textures.md#isp-state-and-epilogues; the two-sided
+ * partial-mask rows and the punch-through rows are uncaptured, see their comments),
+ * bottom-up orientation, and the refusals. CPU only. */
 #include "sgx535_isp_words.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -40,6 +42,8 @@ static const struct expected cases[] = {
     {"depth test off",
      {.depth_func = LESS, .depth_write = 1, .colormask = 15},
      {.ispa = 0x01d00200, .ispb = 0xf0}},
+    /* factor and units fields (int) GL's values: EMGD's captured words (-1, -2) -> 31, 30 and
+     * (1, 2) -> 1, 2 */
     {"offset -1 -2",
      {DEPTH(LESS, 1), .offset = 1, .offset_factor = -1, .offset_units = -2, .colormask = 15},
      {.ispa = 0x00400200, .ispb = 0x01ff00f0}},
@@ -135,6 +139,137 @@ static const struct expected cases[] = {
     {"alpha never",
      {DEPTH(LESS, 0), .colormask = 15, .no_color = 1},
      {.ispa = 0x00700200, .ispb = 0xf0}},
+    /* the factor is cast toward zero: below one in size it is 0, 2.5 is 2, -2.5 is -2, 15.9 is 15 */
+    {"offset 0.25 0",
+     {DEPTH(LESS, 1), .offset = 1, .offset_factor = 0.25f, .colormask = 15},
+     {.ispa = 0x00400200, .ispb = 0x000000f0}},
+    {"offset -0.99 0",
+     {DEPTH(LESS, 1), .offset = 1, .offset_factor = -0.99f, .colormask = 15},
+     {.ispa = 0x00400200, .ispb = 0x000000f0}},
+    {"offset 2.5 0",
+     {DEPTH(LESS, 1), .offset = 1, .offset_factor = 2.5f, .colormask = 15},
+     {.ispa = 0x00400200, .ispb = 0x002000f0}},
+    {"offset -2.5 0",
+     {DEPTH(LESS, 1), .offset = 1, .offset_factor = -2.5f, .colormask = 15},
+     {.ispa = 0x00400200, .ispb = 0x01e000f0}},
+    {"offset 15.9 -16",
+     {DEPTH(LESS, 1), .offset = 1, .offset_factor = 15.9f, .offset_units = -16, .colormask = 15},
+     {.ispa = 0x00400200, .ispb = 0x00f800f0}},
+    /* a partial colour mask: UPASSCTL on both faces (the pass-spawn control of the object); the
+     * full-mask two-sided rows above keep BF-ISPB 0 like EMGD's capture. No capture has a partial
+     * mask: these rows rest on the device images.
+     * Mask none has UPASSCTL 0 on both faces. */
+    {"two-sided partial mask",
+     {DEPTH(LESS, 1),
+      STENCIL(FACE(ALWAYS, 0x11, 0xff, 0xff, KEEP, KEEP, REPLACE),
+              FACE(ALWAYS, 0x22, 0xff, 0xff, KEEP, KEEP, REPLACE)),
+      .front_ccw = 1, .colormask = 6},
+     {.ispa = 0x00400b22,
+      .ispb = 0x30,
+      .ispc = 0x0e02ffff,
+      .bf_ispa = 0x00400b11,
+      .bf_ispb = 0x30,
+      .bf_ispc = 0x0e02ffff,
+      .has_ispc = 1,
+      .two_sided = 1}},
+    {"two-sided mask none",
+     {DEPTH(LESS, 1),
+      STENCIL(FACE(ALWAYS, 0x11, 0xff, 0xff, KEEP, KEEP, REPLACE),
+              FACE(ALWAYS, 0x22, 0xff, 0xff, KEEP, KEEP, REPLACE)),
+      .front_ccw = 1, .colormask = 0},
+     {.ispa = 0x00400b22,
+      .ispb = 0x00,
+      .ispc = 0x0e02ffff,
+      .bf_ispa = 0x00400b11,
+      .bf_ispc = 0x0e02ffff,
+      .has_ispc = 1,
+      .two_sided = 1}},
+    {"two-sided mask 14 (no red)",
+     {DEPTH(LESS, 1),
+      STENCIL(FACE(ALWAYS, 0x11, 0xff, 0xff, KEEP, KEEP, REPLACE),
+              FACE(ALWAYS, 0x22, 0xff, 0xff, KEEP, KEEP, REPLACE)),
+      .front_ccw = 1, .colormask = 14},
+     {.ispa = 0x00400b22,
+      .ispb = 0xb0,
+      .ispc = 0x0e02ffff,
+      .bf_ispa = 0x00400b11,
+      .bf_ispb = 0xb0,
+      .bf_ispc = 0x0e02ffff,
+      .has_ispc = 1,
+      .two_sided = 1}},
+    {"two-sided mask 7 (no alpha)",
+     {DEPTH(LESS, 1),
+      STENCIL(FACE(ALWAYS, 0x11, 0xff, 0xff, KEEP, KEEP, REPLACE),
+              FACE(ALWAYS, 0x22, 0xff, 0xff, KEEP, KEEP, REPLACE)),
+      .front_ccw = 1, .colormask = 7},
+     {.ispa = 0x00400b22,
+      .ispb = 0x70,
+      .ispc = 0x0e02ffff,
+      .bf_ispa = 0x00400b11,
+      .bf_ispb = 0x70,
+      .bf_ispc = 0x0e02ffff,
+      .has_ispc = 1,
+      .two_sided = 1}},
+    /* A stencil write under a cut draw mask is a punch-through object
+     * (docs/internals/mesa/draw-state.md#stencil-writes-under-a-cut-draw-mask): pass type 4, or 2
+     * translucent, in ISPA 27:25 and in BF-ISPA, the tag written (bit 21 clear) even with no
+     * colour; BF-ISPB follows the colour mask alone. Uncaptured: the rows rest on the pass types of
+     * the alpha test and discard objects. */
+    {"stencil punch-through",
+     {DEPTH(LESS, 1),
+      STENCIL(FACE(LESS, 0x40, 0xff, 0xff, KEEP, KEEP, REPLACE),
+              FACE(LESS, 0x40, 0xff, 0xff, KEEP, KEEP, REPLACE)),
+      .pass_type = 4, .colormask = 15},
+     {.ispa = 0x08400340, .ispb = 0xf0, .ispc = 0x0202ffff, .has_ispc = 1}},
+    {"two-sided punch-through opaque",
+     {DEPTH(LESS, 1),
+      STENCIL(FACE(ALWAYS, 0x55, 0xff, 0xff, KEEP, KEEP, REPLACE),
+              FACE(LESS, 0x55, 0xff, 0xff, KEEP, KEEP, INCR)),
+      .front_ccw = 1, .pass_type = 4, .colormask = 15},
+     {.ispa = 0x08400b55,
+      .ispb = 0xf0,
+      .ispc = 0x0203ffff,
+      .bf_ispa = 0x08400b55,
+      .bf_ispc = 0x0e02ffff,
+      .has_ispc = 1,
+      .two_sided = 1}},
+    {"two-sided punch-through blend",
+     {DEPTH(LESS, 1),
+      STENCIL(FACE(ALWAYS, 0x55, 0xff, 0xff, KEEP, KEEP, REPLACE),
+              FACE(LESS, 0x55, 0xff, 0xff, KEEP, KEEP, INCR)),
+      .front_ccw = 1, .pass_type = 2, .colormask = 15},
+     {.ispa = 0x04400b55,
+      .ispb = 0xf0,
+      .ispc = 0x0203ffff,
+      .bf_ispa = 0x04400b55,
+      .bf_ispc = 0x0e02ffff,
+      .has_ispc = 1,
+      .two_sided = 1}},
+    {"two-sided punch-through partial mask",
+     {DEPTH(LESS, 1),
+      STENCIL(FACE(ALWAYS, 0x55, 0xff, 0xff, KEEP, KEEP, REPLACE),
+              FACE(LESS, 0x55, 0xff, 0xff, KEEP, KEEP, INCR)),
+      .front_ccw = 1, .pass_type = 4, .colormask = 6},
+     {.ispa = 0x08400b55,
+      .ispb = 0x30,
+      .ispc = 0x0203ffff,
+      .bf_ispa = 0x08400b55,
+      .bf_ispb = 0x30,
+      .bf_ispc = 0x0e02ffff,
+      .has_ispc = 1,
+      .two_sided = 1}},
+    {"two-sided punch-through no colour",
+     {DEPTH(LESS, 1),
+      STENCIL(FACE(ALWAYS, 0x55, 0xff, 0xff, KEEP, KEEP, REPLACE),
+              FACE(LESS, 0x55, 0xff, 0xff, KEEP, KEEP, INCR)),
+      .front_ccw = 1, .pass_type = 2, .colormask = 0},
+     {.ispa = 0x04400b55,
+      .ispb = 0x00,
+      .ispc = 0x0203ffff,
+      .bf_ispa = 0x04400b55,
+      .bf_ispc = 0x0e02ffff,
+      .has_ispc = 1,
+      .two_sided = 1}},
 };
 
 static bool same(const struct sgx535_isp_words *a, const struct sgx535_isp_words *b)
@@ -159,7 +294,7 @@ static void emgd_words(void)
 }
 
 /* A bottom-up FBO undoes the window's swap: GL's front in ISPA, the cull
- * values reversed (docs/native-3d.md#pixel-pds-and-isp-words; no capture). CW front faces swap the faces
+ * values reversed (docs/hardware/3d.md#pixel-pds-and-isp-words; no capture). CW front faces swap the faces
  * again, in either orientation. */
 static void bottom_up(void)
 {
@@ -177,14 +312,221 @@ static void bottom_up(void)
     CHECK(sgx535_isp_words(&s, &w) && w.cull == 1);
 }
 
+/* Every pass type is ISPA 27:25 and BF-ISPA 27:25 alone: on a two-sided stencil state the other
+ * words of both faces and the tag bit stay as pass type 0 has them. */
+static void pass_types(void)
+{
+    struct sgx535_isp_state s = cases[9].state;
+    struct sgx535_isp_words w, plain;
+    CHECK(sgx535_isp_words(&s, &plain) && plain.two_sided);
+    for (unsigned type = 1; type < 8; type++) {
+        s.pass_type = (uint8_t)type;
+        CHECK(sgx535_isp_words(&s, &w));
+        CHECK(w.ispa == (plain.ispa | type << 25) && w.bf_ispa == (plain.bf_ispa | type << 25));
+        CHECK(w.ispb == plain.ispb && w.bf_ispb == plain.bf_ispb);
+        CHECK(w.ispc == plain.ispc && w.bf_ispc == plain.bf_ispc && w.two_sided && w.has_ispc);
+        CHECK(!(w.ispa & (1u << 21)) && !(w.bf_ispa & (1u << 21)));
+    }
+}
+
+/* The main face is the one ISPA's reference belongs to: GL's front when the FBO's orientation
+ * and the front face's winding agree, GL's back otherwise (the shared choice of the words and of
+ * the stencil state a visibility test feeds back). */
+static void main_face(void)
+{
+    struct sgx535_isp_state s = {.stencil_test = 1};
+    s.front.ref = 0x11, s.back.ref = 0x22;
+    for (unsigned flags = 0; flags < 4; flags++) {
+        struct sgx535_isp_words w;
+        s.bottom_up = flags & 1u, s.front_ccw = flags >> 1 & 1u;
+        CHECK(sgx535_isp_main_face(&s) == (s.bottom_up == s.front_ccw ? &s.front : &s.back));
+        CHECK(sgx535_isp_words(&s, &w) && (w.ispa & 0xffu) == sgx535_isp_main_face(&s)->ref);
+        CHECK(!w.two_sided || (w.bf_ispa & 0xffu) != (w.ispa & 0xffu));
+    }
+}
+
+/* An occlusion query's counter: ISPB VISTEST (bit 3) and VISREG (2:0), on
+ * both faces of a two-sided stencil; the words are otherwise the same. */
+static void vistest(void)
+{
+    struct sgx535_isp_state s = cases[0].state;
+    struct sgx535_isp_words w, plain;
+    CHECK(sgx535_isp_words(&s, &plain));
+    s.vistest = 6;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispb == (plain.ispb | 8u | 5u) && w.ispa == plain.ispa);
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        if (cases[i].words.two_sided) {
+            s = cases[i].state;
+            CHECK(sgx535_isp_words(&s, &plain));
+            s.vistest = 1;
+            CHECK(sgx535_isp_words(&s, &w) && w.ispb == (plain.ispb | 8u) &&
+                  w.bf_ispb == (plain.bf_ispb | 8u));
+            break;
+        }
+    s.vistest = 9;
+    CHECK(!sgx535_isp_words(&s, &w));
+}
+
+/* EMGD's lines and points scenes: the triangle words with the object type in
+ * ISPA 18:15 (0x01d08200 lines, 0x01d18200 points), and points cull CCW
+ * though the scene culls nothing (vertex-fetch-and-output.md). The two
+ * sprite types that fill the coordinate TC0 are the field's values 2 and 4
+ * (EMGD's SPRITE10UV and SPRITE01UV), their cull the points'. */
+static void objects(void)
+{
+    struct sgx535_isp_state s = cases[3].state; /* depth test off */
+    struct sgx535_isp_words w;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d00200 && w.cull == 0);
+    s.object = SGX535_ISP_LINES;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d08200 && w.cull == 0);
+    s.object = SGX535_ISP_SPRITES;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d18200 && w.cull == 2);
+    CHECK(SGX535_ISP_SPRITE10UV == 2 && SGX535_ISP_SPRITE01UV == 4);
+    s.object = SGX535_ISP_SPRITE10UV;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d10200 && w.cull == 2);
+    s.object = SGX535_ISP_SPRITE01UV;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d20200 && w.cull == 2);
+    /* the other face-less object, lines, and the triangles keep the faces' cull */
+    s.cull = SGX535_CULL_BACK, s.front_ccw = 1;
+    s.object = SGX535_ISP_TRIANGLES;
+    CHECK(sgx535_isp_words(&s, &w) && w.cull == 1);
+    s.object = SGX535_ISP_LINES;
+    CHECK(sgx535_isp_words(&s, &w) && w.cull == 1);
+    s.object = SGX535_ISP_SPRITE01UV;
+    CHECK(sgx535_isp_words(&s, &w) && w.cull == 2);
+}
+
+/* A line or point width (ISPA 31:28, width - 1: the capture's width 1 is 0x01d08200, width 3 is
+ * 0x21d08200), the outline objects of polygon mode LINE and POINT (EMGD's LINETRI 5 and POINTTRI
+ * 6), and a face's own object when the modes of the two faces differ: bit 11 and BF-ISPA carry
+ * the other face's, mapped to the hardware's faces like the stencil. New fields only: the draws
+ * above (width 0, back_own 0) are the EMGD vectors unchanged. */
+static void outlines(void)
+{
+    struct sgx535_isp_state s = cases[3].state, f; /* depth test off */
+    struct sgx535_isp_words w;
+    s.object = SGX535_ISP_LINES;
+    for (unsigned width = 0; width < 16; width++) {
+        s.width = (uint8_t)width;
+        CHECK(sgx535_isp_words(&s, &w) && w.ispa == (0x01d08200u | width << 28) && !w.two_sided &&
+              w.ispb == 0xf0 && w.cull == 0);
+    }
+    s.width = 2;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x21d08200u);
+    s.width = 16;
+    CHECK(!sgx535_isp_words(&s, &w));
+    s.width = 0;
+    /* the two outline objects keep the faces' cull (only the sprites are copied CCW) */
+    CHECK(SGX535_ISP_LINETRI == 5 && SGX535_ISP_POINTTRI == 6);
+    s = cases[2].state; /* depth less, mask off: 0x00500200 */
+    s.object = SGX535_ISP_LINETRI;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00528200u && !w.two_sided && !w.has_ispc);
+    s.object = SGX535_ISP_POINTTRI, s.width = 4;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x40530200u && !w.two_sided);
+    s.cull = SGX535_CULL_BACK, s.front_ccw = 1;
+    CHECK(sgx535_isp_words(&s, &w) && w.cull == 1);
+    s.object = SGX535_ISP_LINETRI;
+    CHECK(sgx535_isp_words(&s, &w) && w.cull == 1);
+
+    /* Front LINE, back FILL, no stencil: two-sided by the mode alone (bit 11; EMGD's captured words:
+     * ISPA without C, BF-ISPA with C, BF-ISPB = ISPB, BF-ISPC 0e000000 = ALWAYS, KEEP, masks 0).
+     * The window (y flipped, CCW front) puts GL's back in ISPA and its front in BF-ISPA; a
+     * bottom-up FBO and CW front faces each swap them. */
+    s = cases[0].state; /* depth never: 0x00000200 */
+    s.depth_func = LESS, s.front_ccw = 1;
+    s.object = SGX535_ISP_LINETRI, s.width = 0;
+    s.back_own = 1, s.back_object = SGX535_ISP_TRIANGLES, s.back_width = 0;
+    /* the stencil state of a disabled test is stale, not part of the words */
+    s.front = (struct sgx535_isp_stencil)FACE(GREATER, 0x7e, 0xf0, 0x0f, REPLACE, INVERT, DECR);
+    s.back = (struct sgx535_isp_stencil)FACE(NOTEQUAL, 0x35, 0x3c, 0xc3, ZERO, INCR, KEEP);
+    CHECK(sgx535_isp_words(&s, &w) && w.two_sided && !w.has_ispc && w.ispa == 0x00400a00u &&
+          w.bf_ispa == 0x00428b00u && w.bf_ispb == 0xf0 && w.bf_ispc == 0x0e000000u &&
+          w.ispb == 0xf0);
+    s.bottom_up = 1;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00428a00u && w.bf_ispa == 0x00400b00u);
+    s.bottom_up = 0, s.front_ccw = 0;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00428a00u && w.bf_ispa == 0x00400b00u);
+    s.bottom_up = 1;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00400a00u && w.bf_ispa == 0x00428b00u);
+    /* the capture's own state: depth off (ALWAYS, no depth write) */
+    f = s;
+    f.bottom_up = 0, f.front_ccw = 1, f.depth_test = 0;
+    CHECK(sgx535_isp_words(&f, &w) && w.ispa == 0x01d00a00u && w.bf_ispa == 0x01d28b00u &&
+          w.ispb == 0xf0 && w.bf_ispb == 0xf0 && w.bf_ispc == 0x0e000000u);
+    /* both faces drawn, each with its own outline and width */
+    s.bottom_up = 0, s.front_ccw = 1;
+    s.object = SGX535_ISP_LINETRI, s.width = 2;
+    s.back_object = SGX535_ISP_POINTTRI, s.back_width = 4;
+    CHECK(sgx535_isp_words(&s, &w) && w.two_sided && w.ispa == 0x40430a00u &&
+          w.bf_ispa == 0x20428b00u);
+    /* equal faces are not two-sided, whatever back_own says: a plain draw of that object */
+    s.back_object = SGX535_ISP_LINETRI, s.back_width = 2;
+    CHECK(sgx535_isp_words(&s, &w) && !w.two_sided && w.ispa == 0x20428200u);
+    /* the back fields mean nothing without back_own (not even a bad value) */
+    f = s;
+    f.back_own = 0, f.back_object = 200, f.back_width = 99;
+    CHECK(sgx535_isp_words(&f, &w) && !w.two_sided && w.ispa == 0x20428200u);
+    f.back_own = 1;
+    CHECK(!sgx535_isp_words(&f, &w));
+    f.back_object = 5;
+    CHECK(!sgx535_isp_words(&f, &w));
+    f.back_width = 15;
+    CHECK(sgx535_isp_words(&f, &w) && w.two_sided && w.ispa == (0x00428a00u | 15u << 28) &&
+          w.bf_ispa == 0x20428b00u);
+
+    /* a partial colour mask and an offset travel on both faces of a two-sided object, as with
+     * the stencil; without a stencil BF-ISPB is ISPB whatever the mask (EMGD's capture) */
+    s = cases[0].state;
+    s.depth_func = LESS, s.front_ccw = 1, s.colormask = 1;
+    s.back_own = 1, s.back_object = SGX535_ISP_LINETRI;
+    CHECK(sgx535_isp_words(&s, &w) && w.two_sided && w.ispb == 0x40 && w.bf_ispb == 0x40);
+    s.colormask = 15, s.offset = 1, s.offset_factor = 1, s.offset_units = 2;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispb == 0x001100f0u && w.bf_ispb == 0x001100f0u);
+
+    /* with a stencil test the object differs but the stencil does not: ISPC and BF-ISPC are
+     * the stencil's, the references too; both together: the existing two-sided words plus the
+     * objects */
+    s = cases[6].state; /* "stencil less replace": ref 0x40, ISPA 0x00400340 */
+    s.object = SGX535_ISP_LINETRI, s.back_own = 1, s.back_object = SGX535_ISP_TRIANGLES;
+    s.front_ccw = 1;
+    CHECK(sgx535_isp_words(&s, &w) && w.two_sided && w.has_ispc && w.ispa == 0x00400b40u &&
+          w.ispc == 0x0202ffffu && w.bf_ispa == 0x00428b40u && w.bf_ispc == 0x0202ffffu);
+    s = cases[9].state; /* "two-sided refs": ISPA 0x00400b22, BF-ISPA 0x00400b11 */
+    s.object = SGX535_ISP_POINTTRI, s.width = 1, s.back_own = 1;
+    s.back_object = SGX535_ISP_LINETRI, s.back_width = 0;
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == (0x00400b22u | 5u << 15) &&
+          w.bf_ispa == (0x00400b11u | 6u << 15 | 1u << 28) && w.ispc == 0x0e02ffffu);
+}
+
 static void refusals(void)
 {
     struct sgx535_isp_state s = {DEPTH(LESS, 1), .colormask = 15};
     struct sgx535_isp_words w;
-    s.offset = 1, s.offset_factor = 16;
+    s.offset = 1, s.offset_factor = NAN;
     CHECK(!sgx535_isp_words(&s, &w));
-    s.offset_factor = 0, s.offset_units = -17;
-    CHECK(!sgx535_isp_words(&s, &w));
+    s.offset_factor = 16; /* clamped, not refused (EMGD clamps) */
+    CHECK(sgx535_isp_words(&s, &w) && (w.ispb >> 20 & 31u) == 15u);
+    s.offset_factor = -1e30f;
+    CHECK(sgx535_isp_words(&s, &w) && (w.ispb >> 20 & 31u) == 16u);
+    /* Units: truncated toward zero and clamped to the five-bit field (chosen;
+     * not refused). */
+    {
+        static const struct {
+            float units;
+            uint32_t field;
+        } units[] = {{0.9f, 0},    {-0.9f, 0}, {1.9f, 1},    {-1.9f, 31},    {15, 15},
+                     {15.9f, 15},  {16, 15},   {1e30f, 15},  {INFINITY, 15}, {-16, 16},
+                     {-16.5f, 16}, {-17, 16},  {-1e30f, 16}, {-INFINITY, 16}};
+        s.offset_factor = 0;
+        for (unsigned i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
+            s.offset_units = units[i].units;
+            CHECK(sgx535_isp_words(&s, &w) && (w.ispb >> 15 & 31u) == units[i].field &&
+                  (w.ispb >> 20 & 31u) == 0);
+        }
+        s.offset_units = NAN;
+        CHECK(!sgx535_isp_words(&s, &w));
+        s.offset_units = 0;
+    }
     s.offset = 0, s.cull = SGX535_CULL_BOTH;
     CHECK(!sgx535_isp_words(&s, &w));
     s.cull = 0, s.depth_func = 8;
@@ -194,11 +536,121 @@ static void refusals(void)
     CHECK(!sgx535_isp_words(NULL, &w) && !sgx535_isp_words(&s, NULL));
 }
 
+/* Whether the emitted words use depth or stencil (a Z-free frame's test): each EMGD row, a test
+ * without a depth write, a write under ALWAYS, the test on at ALWAYS without a write, stencil, a
+ * mode-only two-sided pair with and without its back face's words, the draw-mask object, and a
+ * word a group leaves out. */
+static bool uses(const struct sgx535_isp_state *s)
+{
+    struct sgx535_isp_words w;
+    CHECK(sgx535_isp_words(s, &w));
+    const uint32_t isp[6] = {w.ispa, w.ispb, w.ispc, w.bf_ispa, w.bf_ispb, w.bf_ispc};
+    return sgx535_isp_uses_zs(isp, 3u | (w.has_ispc ? 4u : 0) | (w.two_sided ? 0x38u : 0));
+}
+static void zs_use(void)
+{
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const struct sgx535_isp_state *s = &cases[i].state;
+        CHECK(uses(s) ==
+              ((s->depth_test && (s->depth_func != ALWAYS || s->depth_write)) || s->stencil_test));
+    }
+    struct sgx535_isp_state s = {.colormask = 15};
+    CHECK(!uses(&s));
+    s.depth_write = 1; /* st leaves the write off with the test; without the test it is no write */
+    CHECK(!uses(&s));
+    s.depth_test = 1, s.depth_func = ALWAYS;
+    CHECK(uses(&s));
+    s.depth_write = 0;
+    CHECK(!uses(&s));
+    s.depth_func = LESS;
+    CHECK(uses(&s));
+    s.depth_test = 0, s.stencil_test = 1;
+    s.front = s.back = (struct sgx535_isp_stencil)FACE(ALWAYS, 0, 0xff, 0, KEEP, KEEP, KEEP);
+    CHECK(uses(&s));
+    s.stencil_test = 0, s.back_own = 1, s.back_object = SGX535_ISP_LINETRI;
+    struct sgx535_isp_words w;
+    CHECK(sgx535_isp_words(&s, &w) && w.two_sided && (w.bf_ispa & (1u << 8)) && !uses(&s));
+    /* the same pair sent without its back face: that face's words are the group's */
+    const uint32_t pair[6] = {w.ispa, w.ispb, w.ispc, w.bf_ispa, w.bf_ispb, w.bf_ispc};
+    CHECK(sgx535_isp_uses_zs(pair, 3u) && sgx535_isp_uses_zs(pair, 7u));
+    const uint32_t mask[6] = {0x07f00300, 0xf0, 1u << 25};
+    CHECK(!sgx535_isp_uses_zs(mask, 7u));
+    CHECK(sgx535_isp_uses_zs(mask, 3u) && sgx535_isp_uses_zs(mask, 6u));
+}
+
+/* Whether the emitted words may write depth or stencil (an unchanged-planes job's test): a depth
+ * write under any compare, a test without one, stencil ops under a write mask, KEEP alone or a
+ * zero mask (no write), each op on its own, the back face of a two-sided pair, the draw-mask
+ * object, and a word a group leaves out. */
+static bool writes(const struct sgx535_isp_state *s)
+{
+    struct sgx535_isp_words w;
+    CHECK(sgx535_isp_words(s, &w));
+    const uint32_t isp[6] = {w.ispa, w.ispb, w.ispc, w.bf_ispa, w.bf_ispb, w.bf_ispc};
+    return sgx535_isp_writes_zs(isp, 3u | (w.has_ispc ? 4u : 0) | (w.two_sided ? 0x38u : 0));
+}
+static void zs_write(void)
+{
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const struct sgx535_isp_state *s = &cases[i].state;
+        const struct sgx535_isp_stencil *f = &s->front, *b = &s->back;
+        const bool stencil =
+            s->stencil_test && ((f->write_mask && (f->fail | f->zfail | f->zpass)) ||
+                                (b->write_mask && (b->fail | b->zfail | b->zpass)));
+        CHECK(writes(s) == ((s->depth_test && s->depth_write) || stencil));
+    }
+    struct sgx535_isp_state s = {.colormask = 15, .depth_test = 1, .depth_func = LESS};
+    CHECK(!writes(&s)); /* glDepthMask(GL_FALSE): the test reads, nothing writes */
+    s.depth_write = 1;
+    CHECK(writes(&s));
+    s.depth_func = ALWAYS;
+    CHECK(writes(&s));
+    s.depth_test = 0; /* no test, no write */
+    CHECK(!writes(&s));
+    s.stencil_test = 1;
+    s.front = s.back = (struct sgx535_isp_stencil)FACE(ALWAYS, 0, 0xff, 0xff, KEEP, KEEP, KEEP);
+    CHECK(!writes(&s)); /* KEEP everywhere */
+    s.front.zpass = s.back.zpass = REPLACE;
+    CHECK(writes(&s));
+    s.front.write_mask = s.back.write_mask = 0;
+    CHECK(!writes(&s)); /* a zero write mask */
+    s.front.write_mask = s.back.write_mask = 0x01;
+    CHECK(writes(&s));
+    s.front.zpass = s.back.zpass = KEEP, s.front.fail = s.back.fail = REPLACE;
+    CHECK(writes(&s));
+    s.front.fail = s.back.fail = KEEP, s.front.zfail = s.back.zfail = REPLACE;
+    CHECK(writes(&s));
+    /* two-sided: only the hardware's back face (BF-ISPC) writes */
+    s.front.zfail = s.back.zfail = KEEP;
+    sgx535_isp_main_face(&s) == &s.front ? (void)(s.back.zpass = REPLACE)
+                                         : (void)(s.front.zpass = REPLACE);
+    struct sgx535_isp_words w;
+    CHECK(sgx535_isp_words(&s, &w) && w.two_sided && writes(&s));
+    const uint32_t pair[6] = {w.ispa, w.ispb, w.ispc, w.bf_ispa, w.bf_ispb, w.bf_ispc};
+    /* sent without its back face: that face is the group's */
+    CHECK(sgx535_isp_writes_zs(pair, 7u));
+    struct sgx535_isp_words main_only = w;
+    main_only.bf_ispc &= ~0x01ff0000u; /* the back face's ops KEEP: nothing writes */
+    const uint32_t kept[6] = {main_only.ispa,    main_only.ispb,    main_only.ispc,
+                              main_only.bf_ispa, main_only.bf_ispb, main_only.bf_ispc};
+    CHECK(!sgx535_isp_writes_zs(kept, 0x3fu));
+    const uint32_t mask[6] = {0x07f00300, 0xf0, 1u << 25};
+    CHECK(!sgx535_isp_writes_zs(mask, 7u));
+    CHECK(sgx535_isp_writes_zs(mask, 3u) && sgx535_isp_writes_zs(mask, 6u));
+}
+
 int main(void)
 {
     emgd_words();
     bottom_up();
+    pass_types();
+    main_face();
+    vistest();
+    objects();
+    outlines();
     refusals();
+    zs_use();
+    zs_write();
     printf("PASS: sgx535 ISP words (%lu checks, %zu EMGD draws)\n", checks,
            sizeof(cases) / sizeof(cases[0]));
     return 0;
