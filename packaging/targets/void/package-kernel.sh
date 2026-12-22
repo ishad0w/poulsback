@@ -12,7 +12,7 @@
 # The single-quoted code is the INSTALL and REMOVE scripts', which expand it at install time.
 # shellcheck disable=SC2016
 set -eu
-test "$#" -eq 7
+test "$#" -eq 8
 release=$1
 version=$2
 boot=$3
@@ -20,6 +20,7 @@ modules=$4
 headers=$5
 output=$6
 provides=$7
+conflicts=$8
 case "$release" in ""|*[!a-zA-Z0-9.-]*) exit 2 ;; esac
 case "$version" in ""|*[!0-9._]*) exit 2 ;; esac
 test -s "$boot/vmlinuz"
@@ -105,7 +106,7 @@ header_depends=$(sh "$recipe/shlibs.sh" depends "$source")
 cd "$output"
 maintainer='Poulsback <repo@poulsback.in>'
 xbps-create -A i686 -n "linux-poulsback-$version" -s "Poulsback Linux kernel for GMA500 netbooks" \
-    --preserve -P "$provides" -D "poulsback-initramfs>=0" -l GPL-2.0-only -m "$maintainer" \
+    --preserve -P "$provides" -C "$conflicts" -D "poulsback-initramfs>=0" -l GPL-2.0-only -m "$maintainer" \
     -H https://poulsback.in/ "$image"
 xbps-create -A i686 -n "poulsback-initramfs-$version" \
     -s "Poulsback KMS driver in the initramfs, and its notices" \

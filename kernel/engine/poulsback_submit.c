@@ -14,6 +14,7 @@
 #include "poulsback_twod.h"
 #include "sgx535_zls.h"
 #include "poulsback_vm.h"
+#include "poulsback_vm_layout.h"
 
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
@@ -325,8 +326,13 @@ static int job_resolve(struct poulsback_job *job, struct drm_file *file,
 		if (ret)
 			return ret;
 		job->bo_count = i + 1;
-		if (bos[i].flags & POULSBACK_SUBMIT_BO_WRITE)
-			write_set(writes, i);
+		if (!(bos[i].flags & POULSBACK_SUBMIT_BO_WRITE))
+			continue;
+		/* Nothing a job writes, the query counters included, may be shader code. */
+		if (spans[i].va - POULSBACK_VM_CODE_VA <
+		    POULSBACK_VM_CODE_WINDOWS * POULSBACK_VM_CODE_BANK)
+			return POULSBACK_REFUSE(-EINVAL);
+		write_set(writes, i);
 	}
 	return 0;
 }

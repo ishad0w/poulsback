@@ -18,7 +18,7 @@ on:
       - .github/workflows/check.yml
       - tools/ci/check-image.sh
       - tools/check-tools.lock.json
-      - kernel/linux/6.1.193/sources.lock.json
+      - kernel/linux/6.1/sources.lock.json
       - src/gallium/graphics.lock.json
       - packaging/release.lock.json
 
@@ -63,7 +63,7 @@ jobs:
         with:
           path: build/inputs
           key: >-
-            check-inputs-${{ hashFiles('tools/check-tools.lock.json', 'kernel/linux/6.1.193/sources.lock.json',
+            check-inputs-${{ hashFiles('tools/check-tools.lock.json', 'kernel/linux/6.1/sources.lock.json',
             'src/gallium/graphics.lock.json', 'packaging/release.lock.json') }}
       # Under setarch i686 the fetch takes the i686 tool wheels; every file is checked against its pin.
       # Without seccomp's default profile: it refuses socket() to i386 programs here.

@@ -74,10 +74,10 @@
   "SGIS_generate_mipmap"
  ],
  "excluded": {
-  "ARB_matrix_palette": "not in Mesa 26.3.1",
-  "ARB_vertex_blend": "not in Mesa 26.3.1",
-  "IMG_texture_compression_pvrtc": "not in Mesa 26.3.1",
-  "ARB_shadow_ambient": "not in Mesa 26.3.1"
+  "ARB_matrix_palette": "not in Mesa 26.3.3",
+  "ARB_vertex_blend": "not in Mesa 26.3.3",
+  "IMG_texture_compression_pvrtc": "not in Mesa 26.3.3",
+  "ARB_shadow_ambient": "not in Mesa 26.3.3"
  },
  "separate": {
   "EXT_texture_filter_anisotropic": "follows its own feature and evidence (caps anisotropic_filter, max_texture_anisotropy)"

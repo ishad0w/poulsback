@@ -198,6 +198,7 @@ void poulsback_exec_ctx_job_put(struct poulsback_job *job)
  * BO across 0x70000000 (two 256 MiB ZLS windows), 8 a 4 KiB BO at 0x01000000
  * (window 0, where an unbound 0xcb0's 0 points); others unknown. */
 #define BOS 137
+#define CODE_BO 227 /* the last handle: shader code */
 static struct drm_gem_object objs[BOS];
 static u64 bo_va[BOS], bo_size[BOS];
 static bool bo_wb[BOS];
@@ -256,6 +257,8 @@ static void setup(void)
         bo_va[i] = start + (6ULL << 20) + (u64)(i - 9) * (2u * PAGE_SIZE);
         bo_size[i] = PAGE_SIZE;
     }
+    CHECK(!poulsback_vm_class_range(POULSBACK_VM_CODE, &start, &end));
+    bo_va[CODE_BO - 91] = start, bo_wb[CODE_BO - 91] = true;
     CHECK(!poulsback_vm_class_range(POULSBACK_VM_PARAMETER, &start, &end));
     bo_va[3] = start, bo_size[3] = 1 << 20;
     CHECK(!poulsback_vm_class_range(POULSBACK_VM_2D, &start, &end));
@@ -495,6 +498,9 @@ EDIT(s_query_room, (s_query_ok(s), s->a.query_offset = PAGE_SIZE - 28))
 EDIT(s_query_last, (s_query_ok(s), s->a.query_offset = PAGE_SIZE - 32))
 EDIT(s_query_wc, (s->a.query_bo = 1, s->a.query_mask = 1))
 EDIT(s_query_offset_only, s->a.query_offset = 4)
+EDIT(s_code_read, (s->a.bo_count = 2, s->bos[1] = (struct poulsback_submit_bo){CODE_BO, 0}))
+EDIT(s_code_write, (s_code_read(s), s->bos[1].flags = 1))
+EDIT(s_code_query, (s_code_write(s), s->a.query_bo = 2, s->a.query_mask = 0xff))
 EDIT(s_cont_bits, s->a.continuation = 1U << 8)
 EDIT(s_cont_tsp_nobo, s->a.continuation = 1U << 24)
 EDIT(s_cont_index, s->a.continuation = 2)
@@ -634,6 +640,9 @@ static const struct srow {
     {"query at its BO end", s_query_last, 0},
     {"query BO not write-back", s_query_wc, -EINVAL},
     {"query offset alone", s_query_offset_only, -EINVAL},
+    {"shader code BO", s_code_read, 0},
+    {"shader code BO listed WRITE", s_code_write, -EINVAL},
+    {"query in a shader code BO", s_code_query, -EINVAL},
     {"continuation bits", s_cont_bits, -EINVAL},
     {"continuation TSP without a BO", s_cont_tsp_nobo, -EINVAL},
     {"continuation BO index", s_cont_index, -EINVAL},
@@ -901,6 +910,30 @@ static void planes(void)
     }
 }
 
+/* A BO listed WRITE is refused in every code window, to the last page, and accepted beside them. */
+static void code_window_writes(void)
+{
+    const u64 start = POULSBACK_VM_CODE_VA,
+              end = start + (u64)POULSBACK_VM_CODE_WINDOWS * POULSBACK_VM_CODE_BANK;
+    const struct {
+        u64 va;
+        int want;
+    } rows[] = {{start - PAGE_SIZE, 0},
+                {start, -EINVAL},
+                {start + POULSBACK_VM_CODE_BANK, -EINVAL},
+                {end - PAGE_SIZE, -EINVAL},
+                {end, 0}};
+    const u64 kept = bo_va[CODE_BO - 91];
+    for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
+        struct sub s;
+        sub_base(&s);
+        s_code_write(&s);
+        bo_va[CODE_BO - 91] = rows[i].va;
+        CHECK(sub_call(&s) == rows[i].want);
+    }
+    bo_va[CODE_BO - 91] = kept;
+}
+
 /* Write flags on BOs >= 64 still mark DMA_RESV_USAGE_WRITE (bitmap, not u64 shift). */
 static void many_bos_writes(void)
 {
@@ -1101,6 +1134,7 @@ int main(void)
     setup();
     start = ledger();
     many_bos_writes();
+    code_window_writes();
     zsync();
     mk_prebake();
     accounting();

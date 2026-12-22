@@ -13,7 +13,7 @@
  * holds (the unused SDVO encoders' DPMS off and pipe A's DSPARB in every mode set and the disable).
  *
  * The core is not in the lock. Its entries are restated here as atomic states
- * from linux 6.1.193: drm_atomic_helper_set_config (drm_atomic_helper.c:
+ * from the locked linux 6.1: drm_atomic_helper_set_config (drm_atomic_helper.c:
  * 3196-3221, __drm_atomic_helper_set_config drm_atomic.c:1578-1650) and
  * drm_atomic_connector_commit_dpms (drm_atomic_uapi.c:917-969); of the core's
  * checks and commit steps, drm_atomic_helper_check_modeset's flags, routing
@@ -981,7 +981,7 @@ static void drm_crtc_vblank_off(struct drm_crtc *crtc)
     event("vblank-off", to_gma_crtc(crtc)->pipe);
 }
 
-/* linux 6.1.193 drivers/gpu/drm/drm_modes.c:870-930 for a progressive mode. */
+/* Locked linux 6.1 drivers/gpu/drm/drm_modes.c:870-930 for a progressive mode. */
 static void drm_mode_set_crtcinfo(struct drm_display_mode *p, int adjust_flags)
 {
     if (p->flags & DRM_MODE_FLAG_INTERLACE)
@@ -1341,7 +1341,7 @@ static int drm_atomic_helper_setup_commit(struct drm_atomic_state *s, bool nonbl
     return 0;
 }
 /* Each new plane state's fence, waited for and dropped (drm_atomic_helper.c
- * of linux 6.1.193, drm_atomic_helper_wait_for_fences). */
+ * of the locked linux 6.1, drm_atomic_helper_wait_for_fences). */
 static long dma_fence_wait(struct dma_fence *fence, bool intr);
 static int drm_atomic_helper_wait_for_fences(struct drm_device *drm, struct drm_atomic_state *s,
                                              bool pre_swap)
@@ -1442,7 +1442,7 @@ static void drm_crtc_send_vblank_event(struct drm_crtc *crtc, struct drm_pending
     e->sent = true;
     e->sent_count = drm_crtc_vblank_count(crtc);
     e->sent_cleanups = cleanup_done_calls;
-    if (e->base.fence) /* drm_send_event_helper, drm_file.c:783-788 (6.1.193) */
+    if (e->base.fence) /* drm_send_event_helper, drm_file.c:783-788 (locked 6.1) */
         dma_fence_signal(e->base.fence);
 }
 /* drm_atomic_helper_update_legacy_modeset_state (drm_atomic_helper.c:1298-1356). */
@@ -1882,7 +1882,7 @@ static void dma_fence_set_error(struct dma_fence *fence, int error)
         fail("an error set on a signalled fence");
     fence->error = error;
 }
-/* drm_gem_atomic_helper.c:143-200 (6.1.193): a client's IN_FENCE_FD (the
+/* drm_gem_atomic_helper.c:143-200 (locked 6.1): a client's IN_FENCE_FD (the
  * plane state's fence) takes only the BO's kernel fences; without one the
  * plane waits for its WRITE fences. One plane, no fence chain. */
 static int drm_gem_plane_helper_prepare_fb(struct drm_plane *plane, struct drm_plane_state *state)
@@ -3140,7 +3140,7 @@ static void add_connector(struct drm_atomic_state *s, unsigned int index)
 /* drm_atomic_commit: the driver's check, then its commit; the states that
  * lose are dropped, and every event the commit set up must have been sent.
  * TEST_ONLY (drm_mode_atomic_ioctl, drm_atomic_uapi.c:1434 in linux
- * 6.1.193) is the check alone; nonblock is
+ * 6.1) is the check alone; nonblock is
  * drm_atomic_nonblocking_commit's. */
 static int commit_flags(struct drm_atomic_state *s, bool test_only, bool nonblock)
 {

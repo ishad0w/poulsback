@@ -412,6 +412,17 @@ a failed part still running at the merge would be lost.
 queue finishes them in order), and reports any one's. One still running, another engine's, is waited
 for too, within what is left of `vaSyncSurface2`'s timeout.
 
+Several threads may wait for one picture. The first whose wait ends settles it, and the others report
+the same result. The surface keeps the result of the last settled picture (`settled_seq`,
+`settled_failed`), so a waiter that returns when the surface already holds the next picture still
+reports its own. If that result is gone too, or the surface was destroyed, a picture of several
+submissions is reported as a decoding error: only its last fence is known.
+
+Limit: the kernel looks up the fence when the wait request starts, after the driver has let go of its
+lock. If another thread sends the surface's next picture in between, the waiter waits for that one,
+and reports it unless its own was settled. A client that syncs a surface before it decodes into it
+again never gets there.
+
 A picture that stops after some of its submissions (a later submit failing, or an earlier fence that
 cannot be kept) is reported by `vaEndPicture` and again by `vaSyncSurface` as a decoding error.
 
@@ -675,6 +686,10 @@ the `irq_missed` count.
 
 A serviced fault fails that picture and resets before the next job; only a job still running after
 the service is a timeout. A stale timeout services nothing.
+
+A job that ended inside its timeout goes back to the scheduler, whose thread is woken to free it: at
+once, or when a suspend unparks the thread. The next timeout then belongs to the job that runs, not
+to the finished one.
 
 The faulted unit's reads also hold the shared memory bus, and SGX can time out as well ("GPU lost")
 before the 2 s, while a fault serviced within milliseconds leaves both engines running ([shared

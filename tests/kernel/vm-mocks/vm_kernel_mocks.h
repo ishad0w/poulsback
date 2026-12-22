@@ -239,6 +239,16 @@ static void mutex_lock(struct mutex *m)
     if (m->held++)
         abort();
 }
+static bool mock_mutex_signal; /* the next interruptible lock is interrupted */
+static inline int mutex_lock_interruptible(struct mutex *m)
+{
+    if (mock_mutex_signal) {
+        mock_mutex_signal = false;
+        return -EINTR;
+    }
+    mutex_lock(m);
+    return 0;
+}
 static void mutex_unlock(struct mutex *m)
 {
     if (!m->held--)

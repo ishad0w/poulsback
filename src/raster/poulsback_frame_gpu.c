@@ -187,7 +187,7 @@ static int program_place(struct poulsback_frame_writer *w, uint64_t id, const ui
             w->program_current = next;
             at = 0;
         }
-        memcpy(w->program[w->program_current].map + at, words, bytes);
+        poulsback_frame_put(&w->program[w->program_current], at, words, bytes);
         struct program_place *add = &w->place[w->places++];
         uint32_t slot = place_slot(id);
         *add = (struct program_place){id, w->program_current, at};
@@ -205,6 +205,19 @@ static int program_place(struct poulsback_frame_writer *w, uint64_t id, const ui
         return POULSBACK_REFUSED(-EINVAL);
     *link = l.address_fields;
     return 0;
+}
+uint64_t poulsback_frame_program_at(const struct poulsback_frame_writer *w, uint32_t handle,
+                                    uint64_t offset, uint32_t *instruction)
+{
+    const struct program_place *p = NULL;
+    for (uint32_t i = 0; i < w->places; i++)
+        if (w->program[w->place[i].chunk].handle == handle && w->place[i].offset <= offset &&
+            (!p || w->place[i].offset > p->offset))
+            p = &w->place[i];
+    if (!p)
+        return 0;
+    *instruction = (uint32_t)(offset - p->offset) / 8u;
+    return p->id;
 }
 /* The chunks emptied once the GPU is done with them. */
 static int programs_recycle(struct poulsback_frame_writer *w)

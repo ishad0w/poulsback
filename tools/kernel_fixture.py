@@ -16,8 +16,8 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = ROOT / "kernel/linux/6.1.193/sources.lock.json"
-PATCH = ROOT / "kernel/linux/6.1.193/gma500.patch"
+LOCK = ROOT / "kernel/linux/6.1/sources.lock.json"
+PATCH = ROOT / "kernel/linux/6.1/gma500.patch"
 GMA500 = "drivers/gpu/drm/gma500"
 # Comments, string and character literals: their braces are not the code's.
 UNCODE = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)

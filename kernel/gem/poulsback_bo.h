@@ -46,6 +46,9 @@ bool poulsback_bo_cpu_wb(struct drm_gem_object *obj);
 void poulsback_bo_write_u32(struct drm_gem_object *obj, u64 offset, u32 value);
 /* Copies from the pinned pages without a lock or a sleep; -EINVAL outside the BO. */
 int poulsback_bo_read(struct drm_gem_object *obj, u64 offset, void *dst, size_t len);
+/* Checks a client's words and stores them in its CODE BO
+ * (docs/internals/kernel/memory.md#checked-code). */
+int poulsback_bo_code_write_ioctl(struct drm_device *dev, void *data, struct drm_file *file);
 /* A poulsback BO, not a gma500 psb_gem_object. */
 bool poulsback_bo_is_object(const struct drm_gem_object *obj);
 /* Created with POULSBACK_BO_SCANOUT, hence CPU_WC. */

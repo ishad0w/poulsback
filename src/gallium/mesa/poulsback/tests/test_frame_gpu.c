@@ -3553,7 +3553,7 @@ static uint32_t constant_payload(const struct poulsback_frame_job *job,
     CHECK(primary >= pds->gpu_va + POULSBACK_FRAME_GPU_PDS &&
           primary + 68u <= pds->gpu_va + pds->size);
     const uint64_t entry = code_va(word_at(primary), 1);
-    CHECK(entry == code->gpu_va + 1536u);
+    CHECK(entry >= code->gpu_va + 1536u && entry + 8u <= code->gpu_va + code->size);
     const uint32_t low = word_at(entry), high = word_at(entry + 4u);
     CHECK(!(low & 0xffe00000u) && (high & ~0x0003f1f0u) == 0xfca40001u);
     return low | ((high >> 4 & 31u) << 21) | ((high >> 12 & 63u) << 26);
@@ -3626,6 +3626,36 @@ static void payload_slot_isolation(void)
             }
         }
     }
+    /* Colours that take turns in one slot: its code changes once for each. */
+    uint8_t turns[4096];
+    for (unsigned i = 0; i < 6; ++i) {
+        s.mesh.scene.packed_background_argb = colors[i & 1u];
+        begin_slot(w, &pds[0], &stream[0]);
+        CHECK(!poulsback_frame_draw_gpu(w, &s, &draw));
+        CHECK(!poulsback_frame_end(
+            w, &(struct poulsback_frame_buffer){target.handle, 256, target.gpu_va, target.size},
+            &(struct poulsback_frame_buffer){depth.handle, 0, depth.gpu_va, depth.size}, &jobs[0]));
+        CHECK(constant_payload(&jobs[0], &pds[0], first) == colors[i & 1u]);
+        CHECK(first->background_code.size == sizeof(turns));
+        CHECK(i < 2 || !memcmp(turns, first->background_code.map, sizeof(turns)));
+        memcpy(turns, first->background_code.map, sizeof(turns));
+    }
+    /* Every place, and colours that share one: the program found there holds the frame's colour. */
+    uint64_t places = 0;
+    for (unsigned i = 0; i < 1024; ++i) {
+        const uint32_t argb = i * 0x00010307u ^ 0xff000000u;
+        s.mesh.scene.packed_background_argb = argb;
+        begin_slot(w, &pds[0], &stream[0]);
+        CHECK(!poulsback_frame_draw_gpu(w, &s, &draw));
+        CHECK(!poulsback_frame_end(
+            w, &(struct poulsback_frame_buffer){target.handle, 256, target.gpu_va, target.size},
+            &(struct poulsback_frame_buffer){depth.handle, 0, depth.gpu_va, depth.size}, &jobs[0]));
+        CHECK(constant_payload(&jobs[0], &pds[0], first) == argb);
+    }
+    for (unsigned i = 0; i < 64; ++i)
+        places |= (uint64_t)(word_at(first->background_code.gpu_va + 1536u + 32u * i + 4u) != 0)
+                  << i;
+    CHECK(places == UINT64_MAX);
     poulsback_frame_writer_destroy(w);
     fake_reset();
     puts("A payload owners: two simulated pending slots retain exact CODE/PDS/object bytes PASS");

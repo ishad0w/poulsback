@@ -1,15 +1,15 @@
 {
-  "version": "6.1.193",
+  "version": "6.1.196",
   "archive": {
-    "name": "linux-6.1.193.tar.xz",
-    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.1.193.tar.xz",
-    "sha256": "e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80",
-    "bytes": 136154460
+    "name": "linux-6.1.196.tar.xz",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.1.196.tar.xz",
+    "sha256": "b344a808ebdd09b5fe3395c21f26b11db7579f3d424e2688e49b75d93d202e5c",
+    "bytes": 136219160
   },
   "signature": {
-    "name": "linux-6.1.193.tar.sign",
-    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.1.193.tar.sign",
-    "sha256": "29df9518219a03ffd47799688c70ff5f8dceb7b410ecb7cbc4edbb34750134af",
+    "name": "linux-6.1.196.tar.sign",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.1.196.tar.sign",
+    "sha256": "6bb595053b08f14293b0da75d77db32445c2f728eb123e46de5b62465a42b90b",
     "fingerprint": "647F28654894E3BD457199BE38DBBDC86092693E",
     "key": "kernel.org-release.asc",
     "bytes": 991
@@ -42,7 +42,7 @@
     },
     "Makefile": {
       "bytes": 73200,
-      "sha256": "6fa8f6bc7dc3525b1c4320a10cb5c616958d0cb2bd2d306c2c2c4003fb80b12d"
+      "sha256": "a0e82f87b4e364aa2396fee4ef749fe2793ea1e2ed5cca0824f08490301b36e5"
     },
     "drivers/gpu/drm/gma500/Kconfig": {
       "bytes": 567,
@@ -261,8 +261,8 @@
       "sha256": "124e8e80602a25d0bbe7a1019e95f6d780abcad5798b7d11f26496b7f3ead3d3"
     },
     "kernel/fork.c": {
-      "bytes": 85860,
-      "sha256": "7e7e0dc0532a242696dc30a2b928eaef53eaec57c7251bef29570effd4c1dea6"
+      "bytes": 86229,
+      "sha256": "69787655e6ba2aae5c320bffa2989077a936d8eecee61c948a555ea8c13b39c0"
     }
   }
 }

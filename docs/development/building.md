@@ -22,10 +22,11 @@ The [standalone kernel build](#kernel-dependencies) produces the payload for
 the kernel image and headers packages. On Debian i386, run the repository's
 package recipe with that payload (release, package version, payload, output
 directory and the userspace API level from `packages.json`). The release must be the one the payload
-holds under `modules/`:
+holds under `modules/`, the Linux version of the [source lock](../../kernel/linux/6.1/sources.lock.json) with `-poulsback`:
 
 ```sh
-sh packaging/targets/debian/package-kernel.sh 6.1.193-poulsback 6.1.193-1~ID \
+version=$(python3 -I -B -c 'import json; print(json.load(open("kernel/linux/6.1/sources.lock.json"))["version"])')
+sh packaging/targets/debian/package-kernel.sh "$version-poulsback" "$version-1~ID" \
   ../kernel-build/payload ../bookworm-kernel-debs 1
 ```
 
@@ -101,8 +102,8 @@ until the administrator configures and enables them.
 
 ### Signed release candidates
 
-The [kernel package builder](../../packaging/build.py) uses the signed Linux 6.1.193 archive and
-branch-specific Poulsback patches. The [source lock](../../kernel/linux/6.1.193/sources.lock.json)
+The [kernel package builder](../../packaging/build.py) uses the signed Linux 6.1 archive and
+branch-specific Poulsback patches. The [source lock](../../kernel/linux/6.1/sources.lock.json)
 records the archive, signing key, config and patch order.
 
 The [package lock](../../packaging/release.lock.json) names the locally loaded i386 build image by
@@ -165,7 +166,7 @@ of every target. A release id `YYYYMMDD-<commit7>-<seconds>` is rendered in each
 - **Alpine:** `0.<day>.<seconds>-r0`, the kernel packages included
 
 The Void and Gentoo kernel packages put the kernel version in place of the leading `0`
-(`6.1.193.<day>.<seconds>`).
+(`<kver>.<day>.<seconds>`).
 
 The lock also enables Alpine x86. The target adapter builds and indexes its APKs. An enabled
 recipe establishes the available build target. Use a signed candidate from a build or
@@ -221,7 +222,8 @@ installed kernels.
 
 - **Alpine:** the stock kernel stays the default, in extlinux while `default=` names an installed
   one (`default=lts`) and in GRUB because `lts` sorts above a version number.
-- **Debian 12:** the Poulsback kernel (6.1.193) sorts above the stock 6.1.0-NN kernels, so GRUB
+- **Debian 12:** the Poulsback kernel (6.1.N, a point release above 0) sorts above the stock
+  6.1.0-NN kernels, so GRUB
   boots it first.
 - **Debian 13 i386:** it has no kernel of its own.
 
@@ -498,7 +500,7 @@ Hardware graphics qualification uses the target GPU.
 ## Reference kernel container
 
 The [kernel container](../../tools/ci/Dockerfile.kernel) builds Poulsback Linux
-6.1.193 and its i686 module through `tools/build-kernel.py`. It uses the locked
+6.1 and its i686 module through `tools/build-kernel.py`. It uses the locked
 upstream sources and kernel build flags. An x86-64 Linux host with 32-bit
 execution support can run the i386 build without using a device.
 
@@ -521,7 +523,7 @@ sha256sum -c SHA256SUMS
 
 Dependency retrieval needs network access. The container copies the driver
 sources and build tools. Compilation uses the files pinned by the [Linux
-source lock](../../kernel/linux/6.1.193/sources.lock.json) with networking disabled. Kernel
+source lock](../../kernel/linux/6.1/sources.lock.json) with networking disabled. Kernel
 runtime, GPU and suspend behavior require separate device checks.
 
 ## Build targets and compatibility
@@ -533,7 +535,7 @@ builder uses the checked-in i686 PAE configuration for the project kernel.
 The Mesa/DDX build route is described [below](#mesa).
 
 The common compiler, raster, UAPI and renderer are shared across targets.
-`kernel/integration/` owns Linux API/KMS integration, and `kernel/linux/<version>/` its
+`kernel/integration/` owns Linux API/KMS integration, and `kernel/linux/<series>/` its
 patch and Linux inputs; the existing
 Mesa overlay owns the matched Gallium integration. One i686 kernel ABI and its shared
 build inputs serve the distro-specific package adapters.
@@ -547,7 +549,7 @@ Two different records have different purposes:
 
 | Record | Owner and meaning |
 | --- | --- |
-| Reference lock | [Linux](../../kernel/linux/6.1.193/sources.lock.json) and [graphics](../../src/gallium/graphics.lock.json) locks own exact external versions, bytes and hashes. |
+| Reference lock | [Linux](../../kernel/linux/6.1/sources.lock.json) and [graphics](../../src/gallium/graphics.lock.json) locks own exact external versions, bytes and hashes. |
 | Build receipt | The CPU builder records the selected target (`id`, the i686 `cpu_flags` and `scope`), the compiler and host identity, actual commands and outputs; the kernel builder records the source, recipe and toolchain identities, actual commands and outputs. Dirty source files must be identified by their actual bytes; HEAD alone is insufficient. |
 
 The [build_targets.py](../../tools/build_targets.py) helper holds the one i686 CPU
@@ -982,9 +984,26 @@ drivers are therefore removed or refused by their own dependencies.
 Gentoo uses upstream XLibre without version caps; Void and Alpine install the pinned server
 from the Poulsback repository. The build stages its ABI 28.0 SDK from the same pinned source.
 
-On Debian and Void, kernels provide `poulsback-kernel-uapi`, and Mesa, VA-API and the DDX break
-kernels with an older userspace API. Alpine's `poulsback` and Gentoo's `poulsback-bin` depend on the
-kernel package of their own release.
+#### Kernel and userspace of different releases
+
+Two fields of [packages.json](../../packaging/packages.json) name what Mesa, VA-API and the DDX need of
+the kernel, and the kernel of them:
+
+- **`kernel_uapi`, for an older kernel under newer userspace:** the level of the kernel interface.
+  Raise it when new userspace stops working on an older kernel. On Void the kernel package has one
+  name and provides `poulsback-kernel-uapi`; Mesa, VA-API and the DDX refuse an older one. The other
+  targets have no such relation. Debian must not: each of its kernels is a package of its own, and an
+  upgrade keeps the previous one.
+- **`kernel_uapi_since`, for older userspace under a newer kernel:** the first package version that
+  works with the kernel, as `<day>.<second of the day>` (UTC) like the versions themselves: one second
+  after the last release whose userspace a kernel change stopped. On every target the kernel package
+  refuses Mesa, VA-API and the DDX (Gentoo: `poulsback-bin`) below it. A build older than that would
+  refuse its own userspace, so `packaging/build.py` stops it.
+
+`poulsback` (Gentoo: `poulsback-bin`) depends on the kernel package of its own release, so an upgrade
+brings the new kernel. The previous one works with the new userspace, before the reboot and, where it
+was [kept](../using/install.md#keep-the-previous-poulsback-kernel), when it is chosen in the boot menu
+([shader code writes](../internals/mesa/frames.md#shader-code-writes)).
 
 ## CPU libraries
 
@@ -1010,7 +1029,7 @@ The direct entry point builds CPU fixtures with the dependencies above. The broa
 require a Python virtual environment and locked inputs.
 
 Install `python3-venv`, then prepare the
-[locked Linux archive](../../kernel/linux/6.1.193/sources.lock.json) and the
+[locked Linux archive](../../kernel/linux/6.1/sources.lock.json) and the
 [host wheels](../../tools/check-tools.lock.json) for Meson, Ruff and clang-format, with the
 ShellCheck, actionlint and libva releases locked beside them, in `INPUTS` (default `build/inputs`).
 
@@ -1130,17 +1149,21 @@ sudo apt-get install build-essential bc bison dwarves flex libelf-dev libssl-dev
   ca-certificates python3 patch xz-utils zstd gpg gpgv git kmod cpio rsync openssl
 ```
 
-The [source lock](../../kernel/linux/6.1.193/sources.lock.json) pins the Linux 6.1.193
-archive, detached signature and signing key. The build uses the headers and
+The [source lock](../../kernel/linux/6.1/sources.lock.json) pins the exact Linux 6.1
+release, 6.1.196: its archive, detached signature and signing key. The build uses the headers and
 symbols generated from that source and the [configuration](#kernel-configuration).
 
-Each Linux version has one input directory, `kernel/linux/<version>/`: its source lock, the
+Each Linux series has one input directory, `kernel/linux/<series>/`: its source lock, the
 kernel.org signing key, the configuration files and
-[gma500.patch](../../kernel/linux/6.1.193/gma500.patch), the project's changes to the upstream
+[gma500.patch](../../kernel/linux/6.1/gma500.patch), the project's changes to the upstream
 gma500 driver.
 
-An upgrade to another version is a new directory with all of these; the change that adds it deletes
-the old one, so the tree always names exactly one version per series.
+Only the source lock names the exact release, so the tree always names one release per series and
+an upgrade to another point release changes no path. The upgrade edits the source lock (version,
+archive and signature names, URLs, sizes and hashes, and `linux_source_files`), refreshes
+`gma500.patch` if it no longer applies without fuzz or offset, and replaces the
+[resolved configuration](#kernel-configuration) with the build's, whose header names the new
+release. A new series is a new directory with all of these.
 
 Fetch the declared inputs:
 
@@ -1160,7 +1183,7 @@ The build produces:
 - `payload/boot/vmlinuz`;
 - the matching headers under `payload/headers/`;
 - the signed `poulsback.ko` in the Linux module hierarchy under
-  `payload/modules/6.1.193-poulsback/`.
+  `payload/modules/<version>-poulsback/`, `<version>` the locked release.
 
 The `physical/` link exposes the compiler outputs and stack evidence. The module relies on the
 matching kernel's DRM, KMS, scheduler, video and I²C bit-banging modules. The package includes the
@@ -1197,8 +1220,8 @@ module or experiment profiles. The only compile-time selector is `POULSBACK_SELF
 ### Kernel configuration
 
 The configuration is Debian 12's 686-pae kernel configuration, unchanged
-([base](../../kernel/linux/6.1.193/config/debian-6.1.0-54-686-pae.config)), with the project's
-[fragment](../../kernel/linux/6.1.193/config/i686-pae.fragment) over it.
+([base](../../kernel/linux/6.1/config/debian-6.1.0-54-686-pae.config)), with the project's
+[fragment](../../kernel/linux/6.1/config/i686-pae.fragment) over it.
 
 The fragment lists each change grouped by its reason and pins the kept hardening options.
 
@@ -1213,7 +1236,7 @@ The kernel build ([build-kernel.sh](../../packaging/tools/build-kernel.sh)) and 
 
 The kernel build, whose tree carries the integration patch, also stops when the result, without its
 local version, differs from the checked-in
-[resolved configuration](../../kernel/linux/6.1.193/config/i686-pae.config).
+[resolved configuration](../../kernel/linux/6.1/config/i686-pae.config).
 
 That file is generated: after a fragment change, replace it with the `.config.resolved` the failed
 build leaves in the Linux tree, so the change's whole effect is in the diff.

@@ -1099,9 +1099,13 @@ static void video_dump_timeout_locked(struct poulsback_video *v)
  * runs, which keeps a held job's resources. */
 static enum drm_gpu_sched_stat video_timeout_requeue(struct drm_sched_job *sched_job)
 {
-	spin_lock(&sched_job->sched->job_list_lock);
-	list_add(&sched_job->list, &sched_job->sched->pending_list);
-	spin_unlock(&sched_job->sched->job_list_lock);
+	struct drm_gpu_scheduler *sched = sched_job->sched;
+
+	spin_lock(&sched->job_list_lock);
+	list_add(&sched_job->list, &sched->pending_list);
+	spin_unlock(&sched->job_list_lock);
+	/* its done fence may have woken the thread while it was off the list */
+	wake_up_interruptible(&sched->wake_up_worker);
 	return DRM_GPU_SCHED_STAT_NOMINAL;
 }
 

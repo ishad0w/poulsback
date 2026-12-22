@@ -27,6 +27,14 @@ _Static_assert(_IOC_NR(DRM_IOCTL_PB_BO_DISPLAY_WAIT) == 0x78, "BO display wait s
 /* DRM copies the remaining timeout back to the caller only for an _IOC_READ command */
 _Static_assert(_IOC_DIR(DRM_IOCTL_PB_BO_DISPLAY_WAIT) == (_IOC_READ | _IOC_WRITE),
                "BO display wait returns the remaining timeout");
+_Static_assert(sizeof(struct poulsback_bo_code_write) == 48 &&
+                   offsetof(struct poulsback_bo_code_write, refused_offset) == 32 &&
+                   offsetof(struct poulsback_bo_code_write, refused_word) == 40 &&
+                   POULSBACK_BO_FEATURE_CODE_WRITE == 8,
+               "BO code write ABI1");
+_Static_assert(_IOC_NR(DRM_IOCTL_PB_BO_CODE_WRITE) == 0x79, "BO code write slot57");
+_Static_assert(_IOC_DIR(DRM_IOCTL_PB_BO_CODE_WRITE) == (_IOC_READ | _IOC_WRITE),
+               "BO code write returns the refused instruction");
 _Static_assert(sizeof(struct poulsback_context_create) == 32, "context create ABI1");
 _Static_assert(sizeof(struct poulsback_context_destroy) == 16, "context destroy ABI1");
 _Static_assert(sizeof(struct poulsback_context_fence) == 32, "context fence ABI1");

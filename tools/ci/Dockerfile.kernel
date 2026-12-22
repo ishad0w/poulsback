@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /source
 COPY tools/fetch-kernel.py tools/kernel_source.py /source/tools/
-COPY kernel/linux/6.1.193/sources.lock.json kernel/linux/6.1.193/kernel.org-release.asc /source/kernel/linux/6.1.193/
+COPY kernel/linux/6.1/sources.lock.json kernel/linux/6.1/kernel.org-release.asc /source/kernel/linux/6.1/
 RUN python3 -I -B tools/fetch-kernel.py --output /kernel-inputs
 COPY kernel /source/kernel/
 COPY src /source/src/

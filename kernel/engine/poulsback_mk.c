@@ -242,15 +242,20 @@ void poulsback_mk_irq_sw_event(struct poulsback_mk *state)
 	wake_up_all(&state->wait);
 }
 
-bool poulsback_mk_aborted(const struct poulsback_mk *state)
+u32 poulsback_mk_abort_word(const struct poulsback_mk *state)
 {
 	const struct poulsback_mk_scratch_page *scratch;
 
-	if (!state->ready || !state->pages[6])
-		return false;
+	if (!state->pages[6])
+		return 0U;
 	rmb();
 	scratch = page_address(state->pages[6]);
-	return READ_ONCE(scratch->act_abort) != 0U;
+	return READ_ONCE(scratch->act_abort);
+}
+
+bool poulsback_mk_aborted(const struct poulsback_mk *state)
+{
+	return state->ready && poulsback_mk_abort_word(state) != 0U;
 }
 
 u32 poulsback_mk_ta3d_jobs(const struct poulsback_mk *state)

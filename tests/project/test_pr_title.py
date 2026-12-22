@@ -43,7 +43,7 @@ class Areas(unittest.TestCase):
         for path, areas in {
             "kernel/engine/poulsback_engine.c": {"kernel"},
             "kernel/display/poulsback_hdmi.c": {"display"},
-            "kernel/linux/6.1.193/gma500.patch": {"kernel", "display"},
+            "kernel/linux/6.1/gma500.patch": {"kernel", "display"},
             "kernel/video/poulsback_video.c": {"video"},
             "include/poulsback/poulsback_pbs1.h": {"xorg", "video"},
             "docs/devices/netbooks/dell-inspiron-1210.md": {"devices"},

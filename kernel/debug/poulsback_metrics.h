@@ -32,4 +32,6 @@ void poulsback_metrics_stop(void);
 void poulsback_bo_metrics(struct seq_file *m);
 void poulsback_engine_metrics(struct seq_file *m);
 void poulsback_video_metrics(struct seq_file *m);
+/* The hang dump (docs/internals/kernel/diagnostics.md#hang-dump): debugfs poulsback/hang. */
+int poulsback_engine_hang_show(struct seq_file *m, void *unused);
 #endif

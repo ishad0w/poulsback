@@ -167,7 +167,7 @@ The idle power-down stays off as long as a CPU is offline
 1. use the freshly zeroed areas, or zero and flush the DPM tables again on
    reprogramming (the pool's pages are reused uncleared while running anyway);
 2. program the USE code windows (bank 3 + 2*w* vertex, 4 + 2*w* pixel, *w* = 0–5,
-   from `0x40000000`) and `PDS_EXEC_BASE`;
+   from `0x40000000`), the unused banks 0 to 2 (address 0, unmapped) and `PDS_EXEC_BASE`;
 3. run engine121's 17-action enable program;
 4. put the kernel directory in `DIR_LIST_BASE15`, route every requester there
    (`BANK0` `0x000FFFFF`), set `TA_REQ_BASE`, pulse `INVALDC` with readback;

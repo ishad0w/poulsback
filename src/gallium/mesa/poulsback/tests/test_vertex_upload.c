@@ -41,6 +41,7 @@ int __wrap_poulsback_engine_destroy(struct poulsback_engine *engine, int *status
     return 0;
 }
 static int model_fence = -1, model_status, model_query_error;
+static bool storage_running; /* a job still writes the storage whose fence is exported */
 int ioctl(int fd, unsigned long request, ...)
 {
     va_list args;
@@ -90,7 +91,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         CHECK(sync->flags == DMA_BUF_SYNC_RW);
         model_fence = sync->fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         CHECK(sync->fd >= 0);
-        model_status = 1;
+        model_status = !storage_running;
         return 0;
     }
     CHECK(request == DRM_IOCTL_GEM_CLOSE && large_live);
@@ -493,6 +494,63 @@ static void fetch_beside_maps(struct pipe_context *p, struct poulsback_resource_
     pipe_resource_reference(&b, NULL);
 }
 
+/* A copy of another kind appears on an image while a request waits for the job that writes it. Any
+ * request then asks anew and is refused; it never takes the other kind's storage. KIND_AT is the
+ * wait that ends with it. No pair of public calls makes these two kinds on one image today, so the
+ * wait's end sets the state. */
+static struct poulsback_resource *kind_race;
+static unsigned kind_waits, kind_at;
+static bool kind_finish(struct pipe_screen *screen, struct pipe_context *ctx,
+                        struct pipe_fence_handle *fence, uint64_t timeout)
+{
+    struct poulsback_resource *r = kind_race;
+    CHECK(screen && !ctx && fence && timeout == OS_TIMEOUT_INFINITE && r);
+    model_status = 1;
+    if (++kind_waits < kind_at)
+        return true;
+    storage_running = false;
+    r->image->gpu_refs = 0;
+    r->has_shadow = true;
+    r->shadow_apron = r->external; /* the other of the two */
+    r->shadow_copy = !r->external;
+    return true;
+}
+static void shadow_kind_race(struct pipe_screen *screen, struct poulsback_resource_domain *d,
+                             bool copy, unsigned at)
+{
+    struct poulsback_ws_image image = {.ws = d->ws, .refs = 1, .gpu_refs = 1}, other = image;
+    struct poulsback_ws_image *out = NULL;
+    struct sgx535_texture_layout layout;
+    struct poulsback_resource *r = resource_alloc();
+    uint64_t gen = 0;
+    CHECK(r);
+    image.storage.handle = 1;
+    r->base = (struct pipe_resource){.target = PIPE_TEXTURE_2D,
+                                     .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                     .width0 = 60,
+                                     .height0 = 40,
+                                     .depth0 = 1,
+                                     .array_size = 1,
+                                     .bind = PIPE_BIND_SAMPLER_VIEW,
+                                     .screen = screen};
+    r->format = r->base.format;
+    r->info.width = 60, r->info.height = 40, r->info.stride = copy ? 512 : 256;
+    r->storage_bytes = 512u * 40u;
+    r->external = r->shadow_disqualified = copy;
+    r->image = &image, r->shadow_image = &other;
+    r->next = d->resources, d->resources = r;
+    kind_race = r, kind_waits = 0, kind_at = at;
+    storage_running = true;
+    screen->fence_finish = kind_finish;
+    CHECK((copy ? poulsback_resource_copy_acquire(&r->base, 0, &layout, &gen, &out)
+                : poulsback_resource_apron_acquire(&r->base, &layout, &gen, &out)) == -EOPNOTSUPP);
+    CHECK(kind_waits == at && !out && other.refs == 1 && r->shadow_image == &other);
+    screen->fence_finish = NULL;
+    kind_race = NULL;
+    d->resources = r->next;
+    FREE_CL(r);
+}
+
 int main(int argc, char **argv)
 {
     bool destroy_order = argc == 2 && !strcmp(argv[1], "destroy");
@@ -774,11 +832,16 @@ int main(int argc, char **argv)
     buffer_ranges(&ctx, owned_d);
     fetch_beside_maps(&ctx, owned_d);
     two_transfers(&ctx, &screen, owned_d, owned_ws);
+    shadow_kind_race(&screen, owned_d, false, 1);
+    shadow_kind_race(&screen, owned_d, true, 1);
+    shadow_kind_race(&screen, owned_d, true, 2); /* the copy waits a second time */
     /* The held fake allocation intentionally survives until this HOST process
      * exits. No product cancel/release operation follows an unknown outcome. */
-    printf("PASS: actual32MiB uploader/resource/slab; rejected frame cancellation; "
-           "pending job and HOLD retained; 32 MiB buffer copy and clear; two transfers of a buffer "
-           "(%u checks)\n",
-           checks);
+    printf(
+        "PASS: actual32MiB uploader/resource/slab; rejected frame cancellation; "
+        "pending job and HOLD retained; 32 MiB buffer copy and clear; two transfers of a buffer; "
+        "another kind of copy made during a wait "
+        "(%u checks)\n",
+        checks);
     return 0;
 }

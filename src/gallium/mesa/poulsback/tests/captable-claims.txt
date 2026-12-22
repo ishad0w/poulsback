@@ -1944,6 +1944,8 @@ ledger format texture-rect PIPE_FORMAT_Z24X8_UNORM depth-stencil 0
 ledger format texture-rect PIPE_FORMAT_Z24X8_UNORM sampler-view 0
 ledger format texture-rect PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
 ledger format texture-rect PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
+ledger format texture-rect PIPE_FORMAT_B8G8R8A8_SRGB sampler-view 0
+ledger format texture-rect PIPE_FORMAT_B8G8R8X8_SRGB sampler-view 0
 ledger format texture-cube PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
 ledger format texture-cube PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
 ledger format texture-cube PIPE_FORMAT_B8G8R8A8_UNORM render-target 0

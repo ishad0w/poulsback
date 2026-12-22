@@ -615,7 +615,7 @@ it per file), never ratcheted, so deleting tested dead code never fails.
 `LINUX_SOURCE` (the locked Linux source) also runs the display modeset fixture
 (`tools/check-display-modeset.py`) under gcov, its log equal to the golden file. The bodies it
 extracts count by name for their project file, the patched gma500 ones for
-`kernel/linux/6.1.193/gma500.patch`; its lines are not reported. The list's coverage entries assume
+`kernel/linux/6.1/gma500.patch`; its lines are not reported. The list's coverage entries assume
 a checkpoint that passes both.
 
 The Xorg PreInit fixture links under coverage through stand-ins for the VT entry
@@ -734,7 +734,7 @@ cannot be determined, the gates run with the module gate (`quality.py check --ke
 
 The kernel paths are `KERNEL_PATHS` in [`tools/kernel_paths.py`](../../tools/kernel_paths.py):
 
-- `kernel/`, which holds `kernel/linux/6.1.193/gma500.patch`;
+- `kernel/`, which holds `kernel/linux/6.1/gma500.patch`;
 - the UAPI headers;
 - the `src/` files the module compiles;
 - `tools/build-kernel.py` with its module stager, `tools/kernel_source.py`, `tools/build_targets.py`
@@ -923,13 +923,14 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_fence.c](../../src/gallium/mesa/poulsback/tests/test_fence.c) | Mesa's fence callbacks over a deterministic sync-file syscall boundary |
 | [test_lost.c](../../src/gallium/mesa/poulsback/tests/test_lost.c) | Device loss as Mesa sees it: only `EIO` marks it, and each context reports an unknown reset exactly once |
 | [test_query.c](../../src/gallium/mesa/poulsback/tests/test_query.c) | Occlusion query results after a failure, the empty answers of the off-spec context hooks, and every cap-gated context hook against the published caps |
-| [test_engine_wait.c](../../src/gallium/mesa/poulsback/tests/test_engine_wait.c) | The engine on modelled syncobjs and sync-files: slot and copy waits, a job lost with `EIO`, scratch areas and BO sizes, the two rings, Z-free and region choices, and the order jobs go out in |
-| [test_code_ledger.c](../../src/gallium/mesa/poulsback/tests/test_code_ledger.c) | The CODE reclaim between the engines of one file, on a model of its 3 MiB CODE range: sixteen engines with utility rings take turns at heavy frames and each finds room from the others between frames; an engine its owner holds keeps its caches; with all held, a new context fails at creation; a destroyed engine leaves the registry |
+| [test_engine_wait.c](../../src/gallium/mesa/poulsback/tests/test_engine_wait.c) | The engine on modelled syncobjs and sync-files: slot and copy waits, a job lost with `EIO`, scratch areas and BO sizes, the two rings, Z-free and region choices, the order jobs go out in, and the shader code written before each job, with every failure of that request |
+| [test_code_ledger.c](../../src/gallium/mesa/poulsback/tests/test_code_ledger.c) | The CODE reclaim between the engines of one file, on a model of its 3 MiB CODE range: sixteen engines with utility rings take turns at heavy frames and each finds room from the others between frames; an engine its owner holds keeps its caches; with all held, a new context fails at creation; a destroyed engine leaves the registry; an engine's shader code goes through the request, or straight to a mapped BO on a kernel without `BO_CODE_WRITE` |
 | [test_image_buffers.c](../../src/gallium/mesa/poulsback/tests/test_image_buffers.c) | The winsys buffer callbacks and their separate cleanup errors on modelled BO ioctls |
 | [test_threads.c](../../src/gallium/mesa/poulsback/tests/test_threads.c) | The process-wide vertex compiler options under racing threads and forked processes: every read is one full set |
 | [test_metrics.c](../../src/gallium/mesa/poulsback/tests/test_metrics.c) | Run metrics over a fake buffer domain: swap timing without a clock, errno and refusal counts, the route, compile and format counters, and the emitted line |
 | [test_frame.c](../../src/gallium/mesa/poulsback/tests/test_frame.c) | Frame writer words against the ordered constructor's on six synthetic frames (flat and uniform colour draws; legacy and F32, window and clip space, with and without depth), and flipped vertex, pixel event and code words of the first frame each found |
-| [test_frame_fakes.h](../../src/gallium/mesa/poulsback/tests/test_frame_fakes.h) | The frame writer fixtures' shared model: fake BOs placed as the kernel places them (a VA range per class, the CODE bank window), the idle wait and a draw's shape and vertex program; included by `test_frame.c`, `test_frame_gpu.c` and `test_vertex_upload.c` |
+| [test_frame_fakes.h](../../src/gallium/mesa/poulsback/tests/test_frame_fakes.h) | The frame writer fixtures' shared model: fake BOs placed as the kernel places them (a VA range per class, the CODE bank window), the idle wait and a draw's shape and vertex program; each frame's noted code changes go through the kernel's own check, and no write to a CODE BO goes unnoted; included by `test_frame.c`, `test_frame_gpu.c` and `test_vertex_upload.c` |
+| [test_code_write_model.h](../../src/gallium/mesa/poulsback/tests/test_code_write_model.h) | `BO_CODE_WRITE` for the fixtures whose kernel is a model: its argument rules and the kernel's own [check](../../kernel/memory/poulsback_code_check.c) |
 | [test_captable.c](../../src/gallium/mesa/poulsback/tests/test_captable.c) | The [capability table](#capability-table): every advertised claim's legal uses, generated from the published screen; with [test_captable_kernel.c](../../src/gallium/mesa/poulsback/tests/test_captable_kernel.c), the UAPI it grants |
 | [test_slab.c](../../src/gallium/mesa/poulsback/tests/test_slab.c) | Fake-BO placement, zeroing, reuse, retention, busy storage, renames, failure handling and a seeded byte model ending with every BO freed |
 | [test_surface_sampler.c](../../src/gallium/mesa/poulsback/tests/test_surface_sampler.c) | Surface and sampler-view descriptors and references through Mesa's own structures; no pixels or GPU operations |

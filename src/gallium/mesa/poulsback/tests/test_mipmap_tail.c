@@ -29,6 +29,7 @@
 #include "sgx535_texture_words.h"
 #include "sgx535_use_sim.h"
 #include "nir_builder.h"
+#include "test_code_write_model.h"
 #include "pipe/p_screen.h"
 #include "util/u_blitter.h"
 #include <errno.h>
@@ -313,9 +314,18 @@ int drmIoctl(int fd, unsigned long request, void *arg)
                 info->gpu_va = res_bos[i].va;
                 info->size = res_bos[i].size;
                 info->mmap_offset = res_bos[i].mmap_offset;
+                info->features = POULSBACK_BO_FEATURE_CODE_WRITE;
                 return 0;
             }
         }
+        errno = ENOENT;
+        return -1;
+    }
+    case DRM_IOCTL_PB_BO_CODE_WRITE: {
+        struct poulsback_bo_code_write *w = arg;
+        for (unsigned i = 0; i < res_bo_count; i++)
+            if (res_bos[i].handle == w->handle && res_bos[i].bo_class == POULSBACK_BO_CLASS_CODE)
+                return code_write_model(w, NULL, res_bos[i].size);
         errno = ENOENT;
         return -1;
     }

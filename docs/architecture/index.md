@@ -144,8 +144,9 @@ modeset and continuous presentation are separate observations. The
 `poulsback.ko` is Linux's gma500 driver, patched and renamed, with the project's
 kernel components added to it. The [kernel builder](../../tools/build-kernel.py):
 
-1. takes `drivers/gpu/drm/gma500` from the locked Linux 6.1.193 source;
-2. applies [`gma500.patch`](../../kernel/linux/6.1.193/gma500.patch) with no fuzz or offset;
+1. takes `drivers/gpu/drm/gma500` from the Linux 6.1 source that
+   [`sources.lock.json`](../../kernel/linux/6.1/sources.lock.json) locks;
+2. applies [`gma500.patch`](../../kernel/linux/6.1/gma500.patch) with no fuzz or offset;
 3. adds every source under `kernel/` (the Linux inputs in `kernel/linux/` excepted), plus the three
    UAPI headers, the release header and the `src/` files listed under [Repository
    layout](#repository-layout);
@@ -170,45 +171,6 @@ vendor driver code is copied
 ([sources and exceptions](../re/sources.md#attribution-and-implementation-boundaries)). Others can
 check and reuse these facts. The aim is the most complete driver this hardware allows. We are open
 to collaboration.
-
-The patch touches these files:
-
-| gma500 file | Lines (+ added, − removed) | Project headers it includes |
-| --- | --- | --- |
-| `Kconfig` | +6 −4 | gma500 code only |
-| `Makefile` | +4 −12 | gma500 code only |
-| `backlight.c` | +224 −10 | gma500 code only |
-| `framebuffer.c` | +101 −20 | `poulsback_bo.h`, `poulsback_display.h`, `poulsback_framebuffer.h`, `poulsback_overlay.h` |
-| `framebuffer.h` | +2 −0 | gma500 code only |
-| `gem.c` | +221 −85 | `sgx535_source_epoch.h`, `poulsback_bo.h`, `poulsback_display.h`, `poulsback_gem_hold.inc` |
-| `gem.h` | +9 −1 | gma500 code only |
-| `gma_display.c` | +392 −202 | `poulsback_bo.h`, `poulsback_framebuffer.h`, `poulsback_display_psb_source.h` |
-| `gma_display.h` | +44 −5 | gma500 code only |
-| `gtt.c` | +40 −46 | gma500 code only |
-| `gtt.h` | +0 −1 | gma500 code only |
-| `intel_gmbus.c` | +29 −1 | gma500 code only |
-| `intel_i2c.c` | +16 −0 | gma500 code only |
-| `mmu.c` | +12 −511 | `sgx535_source_epoch.h`, `poulsback_foreign_mmu.inc` |
-| `mmu.h` | +0 −19 | gma500 code only |
-| `oaktrail_crtc.c` | +96 −91 | `poulsback_hdmi.h` |
-| `oaktrail_device.c` | +456 −137 | `poulsback_errsite.h`, `poulsback_hdmi.h`, `poulsback_teardown.h` |
-| `oaktrail_lvds.c` | +40 −16 | gma500 code only |
-| `opregion.c` | +93 −24 | gma500 code only |
-| `opregion.h` | +20 −0 | gma500 code only |
-| `power.c` | +1176 −117 | `poulsback_errsite.h`, `poulsback_engine.h`, `poulsback_video.h`, `poulsback_hdmi.h`, `sgx535_source_epoch.h`, `poulsback_display_psb_source.h` |
-| `power.h` | +17 −2 | gma500 code only |
-| `psb_device.c` | +113 −12 | `poulsback_display_psb_source.h`, `poulsback_errsite.h`, `poulsback_teardown.h` |
-| `psb_drv.c` | +531 −105 | `sgx535_source_epoch.h`, `sgx535_debug.h`, `poulsback_hdmi.h`, `poulsback_metrics.h`, `poulsback_cpu_power_control.h`, `poulsback_colour.h`, `poulsback_bo.h`, `poulsback_bo_uapi.h`, `poulsback_engine.h`, `poulsback_file.h`, `poulsback_overlay.h`, `poulsback_vm_layout.h`, `poulsback_exec_uapi.h`, `poulsback_video.h`, `poulsback_video_uapi.h`, `poulsback_display_psb_source.h` |
-| `psb_drv.h` | +118 −13 | `poulsback_display_psb_source.h` |
-| `psb_intel_display.c` | +1272 −87 | `poulsback_bo.h`, `poulsback_errsite.h`, `poulsback_framebuffer.h`, `poulsback_display_psb_source.h`, `poulsback_hdmi.h`, `poulsback_overlay.h` |
-| `psb_intel_drv.h` | +44 −6 | gma500 code only |
-| `psb_intel_lvds.c` | +308 −117 | `poulsback_errsite.h` |
-| `psb_intel_reg.h` | +22 −22 | gma500 code only |
-| `psb_intel_sdvo.c` | +152 −99 | gma500 code only |
-| `psb_irq.c` | +290 −92 | `poulsback_display_psb_source.h`, `poulsback_display_vblank.h`, `poulsback_errsite.h`, `poulsback_video.h`, `sgx535_engine_irq.h` |
-| `psb_irq.h` | +11 −2 | gma500 code only |
-| `psb_lid.c` | +52 −54 | gma500 code only |
-| `psb_reg.h` | +1 −0 | gma500 code only |
 
 To change the patch:
 
@@ -252,7 +214,7 @@ Two KMS limits follow:
 | Path | Contents |
 | --- | --- |
 | `kernel/` | DRM/KMS components and Linux integration ([kernel components](#kernel-components)) |
-| `kernel/linux/6.1.193/` | The Linux inputs: source lock and signing key, `gma500.patch`, the kernel configuration |
+| `kernel/linux/6.1/` | The Linux inputs: source lock and signing key, `gma500.patch`, the kernel configuration |
 | `include/uapi/poulsback/` | Versioned kernel and userspace interfaces |
 | `src/compiler/`, `src/raster/` | Shader lowering, instruction codecs, geometry and packet construction |
 | `src/gallium/` | Mesa source overlay, Mesa patches (`src/gallium/mesa/patches/`), dependency lock and driver fixtures |

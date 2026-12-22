@@ -95,7 +95,10 @@ An imported buffer must meet all of these:
 - a pitch that covers each row, fits a signed 32-bit pixmap pitch (below 2 GiB), and a buffer that
   covers the whole image (pitch times height, computed in 64 bits).
 
-The server holds the import handle and CPU mapping for the pixmap's life.
+The server holds the import handle and CPU mapping for the pixmap's life. After a
+[GPU loss](#errors-and-fallback) that holds the server's address space, the kernel refuses it a handle
+for a new buffer (`EIO`). The pixmap is then made over the CPU mapping alone: windows show the client's
+frames as copies, never as flips.
 [DRI3 import and export](../../src/xorg/poulsback_drv.c).
 
 ## BO pixmaps and EXA

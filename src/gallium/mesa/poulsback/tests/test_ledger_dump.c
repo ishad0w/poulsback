@@ -47,7 +47,7 @@ struct field {
          uint64_t: FIELD_UINT64,                                                                   \
          float: FIELD_FLOAT,                                                                       \
          default: FIELD_BYTES)},
-/* Every field of the two Mesa 26.3.1 structs in declaration order. The rows
+/* Every field of the two Mesa 26.3.3 structs in declaration order. The rows
  * tile the struct: dump_fields refuses a gap larger than alignment padding, so
  * a field a Mesa update adds in between fails the fixture. */
 /* clang-format off */

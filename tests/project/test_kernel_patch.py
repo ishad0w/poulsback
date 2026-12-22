@@ -14,7 +14,7 @@ import tempfile
 import unittest
 
 
-PATCH = Path(__file__).resolve().parents[2] / "kernel/linux/6.1.193/gma500.patch"
+PATCH = Path(__file__).resolve().parents[2] / "kernel/linux/6.1/gma500.patch"
 HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 PCI_ENTRY = re.compile(r"\{\s*(0x[0-9a-f]+),\s*(0x[0-9a-f]+),")
 

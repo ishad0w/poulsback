@@ -1539,7 +1539,11 @@ static VAStatus vc1_skip_copy_cpu(struct pb_va_driver *drv, struct pb_va_surface
     if (fwd->colocated_bo.handle)
         memcpy(col->cpu, fwd->colocated_bo.cpu, fwd->colocated_bo.size);
     memcpy(target->bo.cpu, fwd->bo.cpu, target->bo.size);
-    fwd->submitted = false;
+    if (fwd->submitted) { /* all its fences were just checked */
+        fwd->submitted = false;
+        fwd->settled_seq = fwd->submit_seq;
+        fwd->settled_failed = false;
+    }
     ++drv->counters.vc1_skip_cpu;
     return VA_STATUS_SUCCESS;
 }

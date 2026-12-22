@@ -30,7 +30,8 @@ _kernel() {
     pkgdesc="Poulsback Linux kernel and modules"
     # Unversioned, so that a kernel the world keeps by name never holds poulsback-boot back.
     # The triggers of kmod and mkinitfs index the modules and build the initramfs.
-    depends="poulsback-boot mkinitfs kmod"
+    # Userspace that speaks an older kernel uAPI cannot stay.
+    depends="poulsback-boot mkinitfs kmod @KERNEL_CONFLICTS@"
     # Alpine's names for a kernel and its initramfs, which update-extlinux and GRUB's 10_linux list.
     install -Dm644 "$startdir/payload/boot/vmlinuz" "$subpkgdir/boot/vmlinuz-$release"
     mkdir -p "$subpkgdir/lib/modules"

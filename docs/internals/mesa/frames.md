@@ -85,6 +85,41 @@ TA/raster register tables, colour/depth storage and writer arenas. An absent dep
 attachment uses scratch depth with no-depth ISP state. The kernel owns the scene
 buffer, DPM tables and parameter pool.
 
+#### Shader code writes
+
+The kernel writes the CODE BOs, after [checking](../kernel/memory.md#checked-code) each instruction,
+and Mesa does not map them. The CPU side of a CODE BO (`struct poulsback_code` in
+[poulsback_frame.h](../../../src/raster/poulsback_frame.h)) is ordinary memory with the contents the
+BO is to have:
+
+- The frame writer puts its programs there as into any other buffer. `poulsback_frame_put` notes the
+  span that changed; the same bytes again change nothing, so the load and continuation programs that
+  every frame writes cost no request while they stay the same.
+- The clear program holds the clear colour. Each colour has one of 64 places in a frame slot's code BO
+  (`constant_code_at`), so a slot writes a colour once, and colours that take turns cost nothing more.
+  A clear colour that is new in every frame costs one request a frame, as do two colours that share a
+  place.
+- The span belongs to the BO, not to a frame: one noted in a frame that is given up is written before
+  the engine's next job.
+- Before `SUBMIT` the engine has the kernel write each changed BO of its own, one `BO_CODE_WRITE` a
+  BO over its whole span (`code_write` in
+  [poulsback_engine.c](../../../src/gallium/mesa/poulsback/poulsback_engine.c)). A span is forgotten
+  only when its write succeeded.
+
+A failed write submits nothing:
+
+| Error | Effect |
+| --- | --- |
+| `ENOMEM` | capacity: the frame and the span are kept for the [resubmission](#capacity-reclaim-and-split) |
+| `EINVAL` for an instruction | a fault of our compiler or frame programs: stops the context, with a line that names the program, the instruction and its words |
+| `EIO` | the loss, as from any request |
+| any other | a broken invariant: stops the context |
+
+An older kernel without the request (`BO_INFO` reports no `POULSBACK_BO_FEATURE_CODE_WRITE`) lets a
+client map a CODE BO. There the engine maps and writes them like its other buffers, notes nothing and
+sends no request (`bo_try`). So the kernel kept from before an upgrade still runs GL, X and video
+output; it checks no shader code, as before.
+
 ### Submission results
 
 Submission returns [publication](../../reference/glossary.md#publication) separately
@@ -239,7 +274,7 @@ gives the slice up the same way. A slice whose outcome is unknown keeps its cont
 | An image acquire's `EBUSY` at the flush (`target mapped`) | the same as a client error: a CPU transfer of the target's storage this thread holds open, or one whose CPU access could not end (an acquire waits for another thread's open transfer, which only copies and unmaps) |
 | A capacity refusal of a framebuffer binding's own image (a stride staging image, a depth level's image) | the change waits, as a slice's does, and is made again before the next draw or clear, which is skipped and counted while it waits; the context goes on |
 | The same errno from a driver guard (the writer, the engine, an image acquire's other refusals) | a broken invariant: stops the context |
-| A draw's `EBUSY` for a buffer that is mapped or being written by another thread ([maps beside open calls](draw-state.md#maps-beside-open-calls)) | stops the context |
+| A draw's `EBUSY` for a buffer that the drawing thread itself has mapped, or that another thread keeps mapped for more than 2 s ([maps beside open calls](draw-state.md#maps-beside-open-calls)) | stops the context |
 | `EFAULT` and an errno outside the SUBMIT result contract ([submission results](../kernel/execution.md#submission-results)) | may follow a push: the job is never submitted twice |
 
 A mipmap pass's level dropped in any of these ways is made on the CPU instead

@@ -60,6 +60,8 @@ Poulsback kernel packages. Upstream maintains Linux 6.1 until December 2027.
 Keep two other kernels in the boot menu: a distribution kernel for recovery and the last Poulsback
 kernel that worked.
 
+In this release the previous kernel works with the newer packages too: on a kernel without the checked shader code request, Mesa writes shader code directly, as before.
+
 Debian and Void keep the previous one after an upgrade. `apt autoremove` can remove it unless you
 run:
 

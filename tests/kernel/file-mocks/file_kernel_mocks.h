@@ -91,6 +91,15 @@ static inline void mutex_unlock(struct mutex *m)
         abort();
     m->held = false;
 }
+static inline void mutex_init(struct mutex *m)
+{
+    m->held = false;
+}
+static inline void mutex_destroy(struct mutex *m)
+{
+    if (m->held)
+        abort();
+}
 static int mock_rcu_depth;
 #define rcu_read_lock() (mock_rcu_depth++)
 #define rcu_read_unlock() (mock_rcu_depth--)

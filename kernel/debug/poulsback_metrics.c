@@ -168,11 +168,14 @@ static const struct file_operations transitions_fops = {
 	.release = single_release,
 };
 
+DEFINE_SHOW_ATTRIBUTE(poulsback_engine_hang);
+
 void poulsback_metrics_start(void)
 {
 	metrics_dir = debugfs_create_dir("poulsback", NULL);
 	debugfs_create_file("metrics", 0444, metrics_dir, NULL, &metrics_fops);
 	debugfs_create_file("transitions", 0400, metrics_dir, NULL, &transitions_fops);
+	debugfs_create_file("hang", 0400, metrics_dir, NULL, &poulsback_engine_hang_fops);
 }
 
 void poulsback_metrics_stop(void)

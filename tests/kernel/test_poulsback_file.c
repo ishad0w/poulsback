@@ -92,6 +92,7 @@ static void test_open_close(void)
 {
     struct drm_file a = {.pid = &client_pid}, b = {.pid = &client_pid};
     u32 first;
+    struct poulsback_code_page *code;
     CHECK(!poulsback_file_vm(NULL) && !poulsback_file_exec(NULL));
     CHECK(!poulsback_file_vm(&a) && !poulsback_file_exec(&a));
     debug_mmu = true;
@@ -107,7 +108,13 @@ static void test_open_close(void)
     CHECK(poulsback_file_vm(&b) != poulsback_file_vm(&a));
     CHECK(poulsback_file_exec(&b) != poulsback_file_exec(&a));
     CHECK(((struct poulsback_file *)b.driver_priv)->id == first + 1);
+    /* Its own page for checked code: none until the first write makes it, gone at close. */
+    code = poulsback_file_code_page(&a);
+    CHECK(code != poulsback_file_code_page(&b) && !code->words && !code->lock.held);
+    code->words = kzalloc(4096, GFP_KERNEL);
+    CHECK(mock_allocs == 3);
     poulsback_file_close(&dev, &a);
+    CHECK(mock_allocs == 1);
     CHECK(!a.driver_priv && !poulsback_file_vm(&a) && vms_live == 1 && execs_live == 1);
     poulsback_file_close(&dev, &a);
     CHECK(vms_live == 1 && execs_live == 1);

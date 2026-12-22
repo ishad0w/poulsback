@@ -654,6 +654,7 @@ struct drm_gpu_scheduler {
     struct list_head pending_list;
     struct task_struct *thread, mock_thread;
     struct delayed_work work_tdr;
+    wait_queue_head_t wake_up_worker;
 };
 struct drm_sched_fence {
     struct dma_fence finished;
@@ -682,10 +683,40 @@ struct drm_sched_backend_ops {
  * to its hardware fence: signalling that fence signals the job's finished
  * fence while the callback is still attached. */
 static struct drm_sched_job *mock_cb_job;
+/* One look of the scheduler's thread (drm_sched_main), where a case sets mock_sched_thread, at each
+ * wake: it frees the first pending job once that has finished, else takes the queued job, which
+ * drm_sched_job_begin lists before run_job. The real thread looks again after each of those steps;
+ * a case that needs no further wake after a step stands for the order where that second look came
+ * before the change it checks. No timer: a case runs the timeout itself. */
+static struct drm_gpu_scheduler *mock_sched_thread;
+static struct drm_sched_job *mock_sched_queued;
+static void mock_sched_look(void);
+#define wake_up_interruptible(w) ((void)(w), mock_sched_look())
 static void mock_sched_done_cb(struct dma_fence *f)
 {
-    if (mock_cb_job && mock_cb_job->mock_cb && mock_cb_job->mock_parent == f)
+    if (mock_cb_job && mock_cb_job->mock_cb && mock_cb_job->mock_parent == f) {
         dma_fence_signal(&mock_cb_job->s_fence->finished);
+        mock_sched_look();
+    }
+}
+static void mock_sched_look(void)
+{
+    struct drm_gpu_scheduler *s = mock_sched_thread;
+    struct drm_sched_job *job;
+
+    if (!s)
+        return;
+    if (!list_empty(&s->pending_list)) {
+        job = list_first_entry(&s->pending_list, struct drm_sched_job, list);
+        if (job->s_fence->finished.signaled) {
+            list_del_init(&job->list);
+            s->ops->free_job(job);
+            return;
+        }
+    }
+    if (mock_sched_queued)
+        list_add_tail(&mock_sched_queued->list, &s->pending_list);
+    mock_sched_queued = NULL;
 }
 static unsigned mock_sched_cleanups;
 struct drm_sched_init_args {

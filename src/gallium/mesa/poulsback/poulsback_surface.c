@@ -40,13 +40,14 @@ bool poulsback_surface_form(const struct pipe_surface *s)
 {
     const struct pipe_resource *r = s->texture;
     /* a texture in EMGD's layouts: a 2D level or a cube face of its size (the context renders the
-     * twiddled ones it can) */
+     * twiddled ones it can), or an sRGB rectangle, which st attaches as its linear twin */
     const bool laid_out = !poulsback_resource_texture(s->texture, NULL);
     return poulsback_surface_format(s) &&
            (laid_out
                 ? (r->target == PIPE_TEXTURE_3D && poulsback_surface_slice_format(r->format)) ||
                       r->target == PIPE_TEXTURE_2D || r->target == PIPE_TEXTURE_CUBE ||
-                      r->target == PIPE_TEXTURE_1D
+                      r->target == PIPE_TEXTURE_1D ||
+                      (r->target == PIPE_TEXTURE_RECT && util_format_is_srgb(r->format))
                 : r->target == PIPE_TEXTURE_2D || r->target == PIPE_TEXTURE_RECT ||
                       r->target == PIPE_TEXTURE_1D);
 }

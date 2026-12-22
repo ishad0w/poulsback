@@ -45,7 +45,8 @@ code inside a bank.
 - A bank covers 512 KiB.
 
 The driver programs six vertex/pixel pairs from `0x40000000`, with
-banks `3 + 2*w` and `4 + 2*w` for `w=0..5`. The compiler admits
+banks `3 + 2*w` and `4 + 2*w` for `w=0..5`, and points the unused banks 0
+to 2 at address 0, which is unmapped. The compiler admits
 vertex DM 0 and pixel DM 1. Address projection does not reserve a bank
 or establish upload visibility.
 

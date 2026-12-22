@@ -17,6 +17,8 @@ SLOT="${PV}"
 KEYWORDS="~x86"
 RESTRICT="test"
 QA_PREBUILT="*"
+# Userspace that speaks an older kernel uAPI cannot stay.
+RDEPEND="@KERNEL_CONFLICTS@"
 
 src_install() {
 	cp -a -- lib usr "${ED}/" || die

@@ -3,7 +3,7 @@
 
 /* The inputs a flat draw takes from each primitive's provoking vertex
  * (poulsback_vertex_shader_flat_inputs): those the vertex colours are computed from, when no
- * other output reads one of them. The programs have the dataflow of Mesa 26.3.1's
+ * other output reads one of them. The programs have the dataflow of Mesa 26.3.3's
  * fixed-function vertex programs (ffvertex_prog.c with st's position transform; state values
  * are uniforms): unlit colour; a directional light with the default infinite viewer (glxgears:
  * the normal alone); the same with GL_COLOR_MATERIAL, two-sided lighting, a separate specular

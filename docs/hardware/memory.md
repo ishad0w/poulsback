@@ -99,6 +99,17 @@ the protected scratch page reported BIF interrupt status `0x4` and the page
 address, and left the word unchanged. The next reset recovered.
 Other requesters need their own evidence.
 
+## Read-only pages
+
+Linux's gma500 driver names PTE bit 2 read-only (`PSB_PTE_RO` in `psb_drv.h`) and bit 14 of the
+fault status `PF_N_RW` (`_PSB_CBI_STAT_PF_N_RW` in `psb_reg.h`). The driver sets bit 2 on
+[CODE buffers](../internals/kernel/memory.md#checked-code) and on nothing else; it reads bit 14 as
+set for a missing page and clear for an access that the page's bits refuse.
+
+This is not measured: neither that a write to such a page is refused, nor what it reports, nor that
+every requester obeys the bit. A GPU write to such a page would decide it: the page unchanged and a
+fault with bit 14 clear.
+
 ## Withdrawal and last use
 
 An allocated page can remain reachable through an outstanding job, a code bank or scanout after

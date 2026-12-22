@@ -33,7 +33,7 @@ in question.
 
 ### Open reference sources
 
-The [Linux gma500 driver](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/drivers/gpu/drm/gma500?h=v6.1.193)
+The [Linux gma500 driver](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/drivers/gpu/drm/gma500?h=linux-6.1.y) of the 6.1 stable series
 supplies independently inspectable platform, display, GTT and
 interrupt code. It describes that kernel tree's supported paths.
 The pinned Mesa sources in [Building](../development/building.md) describe

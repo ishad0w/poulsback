@@ -34,6 +34,14 @@ void poulsback_video_metrics(struct seq_file *m)
     seq_printf(m, "video.state down\n");
 }
 
+static int hang_error;
+int poulsback_engine_hang_show(struct seq_file *m, void *unused)
+{
+    (void)unused;
+    seq_printf(m, "losses 1\n");
+    return hang_error;
+}
+
 static void read_file(struct seq_file *m)
 {
     memset(m, 0, sizeof(*m));
@@ -98,6 +106,18 @@ static void test_transitions(void)
     sgx535_engine_active = false;
 }
 
+/* poulsback/hang (root only) is the engine's text alone, whatever the category, and passes on its
+ * error; the category's own sections stay out of it. */
+static void test_hang(void)
+{
+    static struct seq_file m;
+    unsigned before = sections;
+    CHECK(mock_hang_fops && !sgx535_metrics_active);
+    CHECK(!mock_hang_fops->show(&m, NULL) && !strcmp(m.text, "losses 1\n") && sections == before);
+    hang_error = -ENOMEM;
+    CHECK(mock_hang_fops->show(&m, NULL) == -ENOMEM);
+}
+
 int main(void)
 {
     static struct poulsback_errsite plain = {.err = "-EIO", .where = "/stage/a.c:7"};
@@ -134,6 +154,7 @@ int main(void)
 
     sgx535_metrics_active = false;
     test_transitions();
+    test_hang();
     poulsback_metrics_stop();
     CHECK(mock_dir_removed == 1 && !transitions && mock_frees == mock_allocs);
     return 0;

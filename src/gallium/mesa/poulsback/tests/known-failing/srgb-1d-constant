@@ -1,6 +1,6 @@
 # srgb-1d-constant: sRGB BGRA8/BGRX8 1D textures are advertised, but their read needs a constant
 # the draw does not supply ("a constant a draw cannot supply"); two 2D cases under F3's add-ons
-# too. 126 cases (F1-1d, F3).
+# too, and sRGB rectangles under different filters. 130 cases (F1-1d, F2, F3).
 case F1-1d/1d/b8g8r8a8_srgb/size=*,levels=*,min=L,mag=N,wrap=CLAMP_TO_EDGE
 case F1-1d/1d/b8g8r8a8_srgb/size=*,levels=*,min=N,mag=L,wrap=CLAMP_TO_EDGE
 case F1-1d/1d/b8g8r8a8_srgb/size=*,levels=1,min=LML,mag=N,wrap=CLAMP_TO_EDGE
@@ -104,3 +104,8 @@ case F1-1d/1d/b8g8r8x8_srgb/size=64,levels=chain,min=LMN,mag=N,wrap=CLAMP
 case F1-1d/1d/b8g8r8x8_srgb/size=64,levels=chain,min=N,mag=L,wrap=CLAMP
 case F1-1d/1d/b8g8r8x8_srgb/size=64,levels=chain,min=NML,mag=L,wrap=CLAMP
 case F1-1d/1d/b8g8r8x8_srgb/size=64,levels=chain,min=NMN,mag=L,wrap=CLAMP
+# rectangles
+case F2/rect/b8g8r8a8_srgb/size=63x17,levels=1,min=L,mag=N,wrap=CLAMP_TO_EDGE
+case F2/rect/b8g8r8a8_srgb/size=63x17,levels=1,min=N,mag=L,wrap=CLAMP_TO_EDGE
+case F2/rect/b8g8r8x8_srgb/size=63x17,levels=1,min=L,mag=N,wrap=CLAMP_TO_EDGE
+case F2/rect/b8g8r8x8_srgb/size=63x17,levels=1,min=N,mag=L,wrap=CLAMP_TO_EDGE

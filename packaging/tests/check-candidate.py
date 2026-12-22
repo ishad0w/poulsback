@@ -28,7 +28,7 @@ import zlib
 
 LOCK = Path(__file__).resolve().parents[1] / "release.lock.json"
 SPEC = Path(__file__).resolve().parents[1] / "packages.json"
-KERNEL_LOCK = Path(__file__).resolve().parents[2] / "kernel/linux/6.1.193/sources.lock.json"
+KERNEL_LOCK = Path(__file__).resolve().parents[2] / "kernel/linux/6.1/sources.lock.json"
 SOURCE = re.compile(r"\.(c|cc|cpp|cxx|h|hh|hpp|S|s|rs|y|l|patch|diff|orig|rej)$")
 ARCHIVE = re.compile(r"\.(tar(\.[a-z0-9]+)?|tgz|tbz2?|txz|zip|7z|deb|rpm|xbps|gpkg|apk)$")
 # Files a kernel build adds to the headers tree (configuration, generated headers,

@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
+#include <time.h>
 
 /* A frame's jobs sample one version of a shadow, and at most the engine's slots are in flight. With
  * the version a whole rebuild gives up before it takes a spare, one of these is free. */
@@ -178,7 +179,7 @@ struct poulsback_resource_domain {
     struct poulsback_resource *resources;
     struct poulsback_transfer *transfers;
     pthread_mutex_t lock;
-    pthread_cond_t unmapped; /* a transfer left TRANSFERS */
+    pthread_cond_t unmapped; /* a transfer left TRANSFERS; its timed waits are CLOCK_MONOTONIC */
     int error, cleanup_error;
     uint64_t pot_hits, pot_rebuilds, apron_hits, apron_rebuilds, apron_bytes;
     /* The linear copy kept for the next map of a layout texture, up to STAGING_SPARE_MAX: 32-bit
@@ -677,7 +678,7 @@ static bool texture_storage_plan(const struct pipe_resource *t, bool private,
         return true;
     if (!private || texture->size > POULSBACK_IMAGE_TOTAL_BYTES)
         return false;
-    *bytes = texture->size;
+    *bytes = (texture->size + 127u) & ~127u;
     return true;
 }
 static struct pipe_resource *construct(struct pipe_screen *screen, const struct pipe_resource *t,
@@ -1518,6 +1519,18 @@ static void unmap_texture(struct pipe_context *ctx, struct pipe_transfer *base)
     (void)unmap_texture_internal(ctx, base, NULL);
 }
 
+static int unmapped_init(pthread_cond_t *unmapped)
+{
+    pthread_condattr_t monotonic;
+    int ret = pthread_condattr_init(&monotonic);
+    if (ret)
+        return ret;
+    ret = pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC);
+    if (!ret)
+        ret = pthread_cond_init(unmapped, &monotonic);
+    pthread_condattr_destroy(&monotonic);
+    return ret;
+}
 int poulsback_resource_domain_create(struct pipe_screen *screen, int fd,
                                      struct poulsback_resource_domain **out)
 {
@@ -1538,7 +1551,7 @@ int poulsback_resource_domain_create(struct pipe_screen *screen, int fd,
         free(d);
         return -ret;
     }
-    ret = pthread_cond_init(&d->unmapped, NULL);
+    ret = unmapped_init(&d->unmapped);
     if (ret) {
         pthread_mutex_destroy(&d->lock);
         free(d);
@@ -2205,6 +2218,7 @@ static void flush_buffer(struct pipe_context *ctx, struct pipe_transfer *base,
     error(d, ret);
     pthread_mutex_unlock(&d->lock);
 }
+#define BUFFER_UNMAP_WAIT_S 2 /* the GPU's job timeout */
 /* Whether every open transfer on R's storage spares a fetch of [FETCH[0], FETCH[1]): an
  * unsynchronized write-only map without a whole discard, disjoint from it. */
 static bool transfers_spare(const struct poulsback_resource_domain *d,
@@ -2229,17 +2243,32 @@ static bool transfers_spare(const struct poulsback_resource_domain *d,
     return true;
 }
 /* A buffer that may be read now: none mapped or, for a vertex fetch (FETCH), only transfers that
- * spare its bytes. */
+ * spare its bytes. Another thread's transfer (glBufferSubData in a shared context) is waited for,
+ * the lock dropped: it ends with a copy and the unmap. The limit is for a map the application keeps
+ * open, whose thread may wait for this one. -EBUSY: past the limit, or this thread's own transfer
+ * or a held one. */
 static int buffer_cpu_locked(struct poulsback_resource_domain *d, struct pipe_resource *base,
                              const uint64_t *fetch, struct poulsback_resource **out)
 {
-    struct poulsback_resource *r = find_resource(d, base);
-    if (!r || !r->cpu)
-        return -EINVAL;
-    if (r->mapped && (!fetch || !transfers_spare(d, r, fetch)))
-        return -EBUSY;
-    *out = r;
-    return 0;
+    struct timespec limit = {0};
+    for (;;) {
+        struct poulsback_resource *r = find_resource(d, base);
+        if (!r || !r->cpu)
+            return -EINVAL;
+        if (!r->mapped || (fetch && transfers_spare(d, r, fetch))) {
+            *out = r;
+            return 0;
+        }
+        for (const struct poulsback_transfer *t = d->transfers; t; t = t->next)
+            if (same_storage(t->owner, r) && (t->held || pthread_equal(t->thread, pthread_self())))
+                return -EBUSY;
+        if (!limit.tv_sec) {
+            clock_gettime(CLOCK_MONOTONIC, &limit);
+            limit.tv_sec += BUFFER_UNMAP_WAIT_S;
+        }
+        if (pthread_cond_timedwait(&d->unmapped, &d->lock, &limit))
+            return -EBUSY;
+    }
 }
 static int buffer_use(struct pipe_resource *base, uint64_t sequence, size_t offset, size_t bytes,
                       const uint64_t *fetch, struct poulsback_resource_gpu *out)
@@ -2798,6 +2827,14 @@ static int shadow_copy_forward(struct poulsback_resource_domain *d, struct pouls
     return 0;
 }
 
+/* R has a shadow of another kind than the one asked for. */
+static bool shadow_other_kind(const struct poulsback_resource *r, bool apron, bool copy,
+                              bool container)
+{
+    return r->has_shadow &&
+           (r->shadow_apron != apron || r->shadow_copy != copy || r->shadow_container != container);
+}
+
 static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, bool container,
                           uint64_t frame, struct sgx535_texture_layout *out_layout,
                           uint64_t *out_gen, struct poulsback_ws_image **out)
@@ -2871,9 +2908,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
         (!copy &&
          (r->base.bind & (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_DISPLAY_TARGET))) ||
         (!copy && (apron ? !apron_eligible : !linear_2d && !texture_eligible)) ||
-        (r->has_shadow && (r->shadow_apron != apron || r->shadow_copy != copy ||
-                           r->shadow_container != container)) ||
-        has_transfer_locked(d, r)) {
+        shadow_other_kind(r, apron, copy, container) || has_transfer_locked(d, r)) {
         pthread_mutex_unlock(&d->lock);
         return -EOPNOTSUPP;
     }
@@ -2897,8 +2932,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 goto fail;
             r = find_resource(d, base);
             if (!r || !r->image || r->slice_owner || r->stage_owner || has_transfer_locked(d, r) ||
-                (r->has_shadow && (r->shadow_apron != apron || r->shadow_copy != copy ||
-                                   r->shadow_container != container))) {
+                shadow_other_kind(r, apron, copy, container)) {
                 pthread_mutex_unlock(&d->lock);
                 return r ? -EOPNOTSUPP : -EINVAL;
             }
@@ -2906,7 +2940,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
     }
 
     if (!r->has_shadow || r->shadow_dirty_mask) {
-        bool idle = false;
+        bool idle = false, waited = false;
         while (r && (copy || !r->shadow_disqualified) && r->image && !r->slice_owner &&
                !r->stage_owner && !has_transfer_locked(d, r) &&
                (buffers_completed(d), poulsback_ws_image_gpu_busy(r->image))) {
@@ -2923,6 +2957,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 continue;
             }
             idle = false;
+            waited = true;
             pthread_mutex_unlock(&d->lock);
             ret = poulsback_ws_fence_wait(d->screen, fence);
             pthread_mutex_lock(&d->lock);
@@ -2933,6 +2968,13 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
         if (!r) {
             pthread_mutex_unlock(&d->lock);
             return -EINVAL;
+        }
+        /* Another context may have made another kind during the wait: ask anew. That ends: a
+         * resampled shadow never becomes a container again, and any other kind is refused. */
+        if (waited &&
+            (shadow_other_kind(r, apron, copy, container) || (container && r->shadow_resampled))) {
+            pthread_mutex_unlock(&d->lock);
+            return shadow_acquire(base, apron, copy, container, frame, out_layout, out_gen, out);
         }
         if ((!copy && r->shadow_disqualified) || !r->image || r->slice_owner || r->stage_owner ||
             has_transfer_locked(d, r)) {

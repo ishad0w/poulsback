@@ -101,6 +101,58 @@ PCI GATT aperture used for CPU/display mappings is separate and does not select 
 requester VA. The engine still validates that the programmed base matches its layout
 before taking ownership.
 
+### Checked code
+
+**The check (`kernel/memory/poulsback_code_check.c`, host-tested).** A shader runs with the access of
+its GPU task, so the kernel looks at a client's shader code before the GPU can fetch it. The rule is
+an allow-list over the high word of each 8-byte instruction:
+
+- Arithmetic, texture, load and store instructions pass: their memory accesses go through the
+  client's own page tables. A load or store with a reserved address mode, increment or size is
+  refused. Stores cannot be refused: indexed local arrays and the loop witness need them.
+- Opcodes 26 and 27 are refused: they are no SGX535 instructions.
+- Of the special instructions (opcode 31) only the forms our compiler and frame programs use pass:
+  `ba`, `br`, `nop`, `idf`, `wdf`, `limm`, `pcoeff`, `ptoff`, `atst8`, `depthf`, and `emit` to a
+  pixel, to the MTE as state or as a vertex. Each is an exact form: a bit it does not define must be
+  zero.
+
+Every other special form is refused, those our [decoder](../../development/tools.md) cannot name
+included, so a compiler that starts to use one needs a new row here first. For the other
+ordinary opcodes the check looks at the opcode alone: it does not refuse their reserved fields. The high word alone
+decides, so an instruction whose two words come from different writes is still one that was checked.
+`tests/unit/test_code_check.py` holds the table to the decoder.
+
+**The write (`BO_CODE_WRITE`, `poulsback_bo_code_write_ioctl`).** Each page's part is copied from the
+client into one kernel page of the open file, checked there and stored from there, so what the client
+does to its own memory during the call changes nothing. A part with a refused instruction is not
+stored. Words are stored whole: a GPU task that fetches meanwhile sees an old or a new high word, both
+checked. The kernel page is made at the file's first write and has a lock of its own, so a client
+whose memory is slow to read delays no other.
+
+**Other writers.** The check holds only while nothing else changes the buffer. The CPU has no way but
+`BO_CODE_WRITE`. The GPU has: a shader's stores and a job's pixels go to addresses that the client
+chooses, and only the MMU's [read-only page bit](../../hardware/memory.md#read-only-pages) keeps them
+out of a CODE BO. Its effect on these writes is not measured.
+
+| Way into a CODE BO | What stops it |
+| --- | --- |
+| The client's CPU, by a map | `mmap` answers `EINVAL`, for a read-only map too |
+| Another device or process, by a dma-buf | the export answers `EOPNOTSUPP` |
+| A job's pixels and a shader's stores | the read-only bit in its PTEs, in every address space; not measured |
+| A job's depth and stencil planes and mask scratch, and the counters the kernel writes for a query | `SUBMIT` answers `EINVAL` to a CODE BO listed `WRITE`, which each of them must be |
+| The 2D core | its addresses are offsets from `TWOD_REQ_BASE`, above every CODE BO |
+| The video decoder | takes only BOs of the general class |
+| The display | reads only, and a CODE BO is no framebuffer or overlay image |
+| What the pages held before | new pages are cleared, and a zero word is an instruction that passes |
+
+A client cannot move a code bank to other memory: the code base registers are not in `SUBMIT`'s
+[register table](engine.md#submit-limits-and-zls-bases).
+
+**Known limit.** The check covers shader code. PDS programs, and the code bank each one selects, come
+from the client unchecked. Whether a client can make the GPU run code it did not write this way is not
+measured; until a later release checks them, the render node gives a local user more than its own GPU
+work ([isolation between clients](../../using/limits.md#pds-programs-are-not-checked)).
+
 ### Backing budget
 
 The live backing budget is the smaller of 256 MiB and a third of the RAM the kernel
@@ -190,6 +242,10 @@ boot; metadata cleanup does not refund the allocation or permit module reload.
 | --- | --- |
 | Default CPU cache mode | write-back pages with snooped SGX PTEs |
 | `CPU_WC` | write-combined pages with non-snooped PTEs |
+
+A CODE BO takes only `CPU_WC` (`EINVAL` without it): whether the GPU's instruction fetch snoops the
+CPU's cache is not measured, and write-combined code does not depend on it. Its PTEs are read-only
+(bit 2).
 
 `POULSBACK_BO_SCANOUT` (only with `CPU_WC`, GENERAL or 2D class, at most 16 MiB) lets a
 KMS framebuffer be made of the BO ([display](display.md#typed-display-lifetime-foundation)).

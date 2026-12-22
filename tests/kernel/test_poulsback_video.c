@@ -1848,6 +1848,61 @@ static void test_timeout_during_sleep_park(void)
     CHECK(v->sched.thread->parks == v->sched.thread->unparks);
 }
 
+/* A job that ends inside its own timeout: its completion waits with no interrupt, the timeout
+ * services it, and the done fence wakes the scheduler's thread while the job is off the pending
+ * list. The job is freed when the timeout puts it back, without a later job's wake. QUEUED: the
+ * thread begins the next job and looks again, all before the timeout puts the first one back (its
+ * worker was preempted between the two); the next job then really hangs, the next timeout is its
+ * own, and the wake after that one frees the job but keeps what the held unit may still use. */
+static void timeout_ends_job_case(bool queued)
+{
+    struct poulsback_video *v = bring_up();
+    unsigned cleanups = mock_sched_cleanups;
+    struct test_job a, b;
+
+    make_job(&a, 1);
+    run(&a);
+    a.job->base.sched = &v->sched;
+    list_add_tail(&a.job->base.list, &v->sched.pending_list);
+    a.job->base.mock_parent = a.job->done;
+    a.job->base.mock_cb = true;
+    mock_cb_job = &a.job->base;
+    mock_sched_thread = &v->sched;
+    if (queued) {
+        make_job(&b, 1);
+        b.job->base.sched = &v->sched;
+        mock_sched_queued = &b.job->base;
+    }
+    mtx_took_all(v);
+    reply(v, MSVDX_COMPLETED_ID, a.job->fence_val, 0, false);
+    mock_tdr_inflight = &v->sched;
+    mock_tdr_run();
+    mock_cb_job = NULL;
+    CHECK(v->state == VIDEO_READY && v->irq_missed == 1 && v->completed_count == 1);
+    CHECK(a.s_fence.finished.signaled && !a.s_fence.finished.error);
+    CHECK(mock_sched_cleanups == cleanups + 1 && job_resources_released(&a));
+    if (!queued) {
+        CHECK(list_empty(&v->sched.pending_list));
+        mock_sched_thread = NULL;
+        CHECK(unit_unload());
+        return;
+    }
+    CHECK(!mock_sched_queued && v->sched.pending_list.next == &b.job->base.list);
+    run(&b);
+    b.job->base.mock_parent = b.job->done;
+    b.job->base.mock_cb = true;
+    mock_cb_job = &b.job->base;
+    mock_tdr_inflight = &v->sched;
+    mock_tdr_run();
+    mock_cb_job = NULL;
+    mock_sched_thread = NULL;
+    CHECK(v->state == VIDEO_WEDGED && v->error == -ETIMEDOUT);
+    CHECK(b.job->done->signaled && b.job->done->error == -EIO && b.s_fence.finished.signaled);
+    CHECK(mock_sched_cleanups == cleanups + 2 && list_empty(&v->sched.pending_list));
+    CHECK(b.job->held && job_resources_owned(&b));
+    CHECK(!unit_unload() && poulsback_video_held(&drm));
+}
+
 static void retry_twice_case(int which)
 {
     struct poulsback_video *v = bring_up();
@@ -2232,6 +2287,10 @@ int main(void)
     test_stale_timeout_no_service();
     video = NULL;
     test_timeout_during_sleep_park();
+    for (int i = 0; i < 2; i++) {
+        video = NULL;
+        timeout_ends_job_case(i);
+    }
     video = NULL;
     for (int i = 0; i < 2; i++) {
         video = NULL;

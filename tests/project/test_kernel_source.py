@@ -5,6 +5,7 @@
 
 import ast
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -23,22 +24,21 @@ import kernel_source  # noqa: E402
 
 
 class KernelSource(unittest.TestCase):
-    def test_a_series_has_exactly_one_input_directory(self):
-        """kernel/linux/VERSION/ is one directory per series: an upgrade adds the new one and
-        deletes the old (building.md), so none or two of a series is an error."""
+    def test_a_series_directory_locks_one_release_of_the_series(self):
+        """kernel/linux/SERIES/ holds a series' inputs; its source lock alone names the exact
+        release (building.md), so a point-release bump changes no path."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            with self.assertRaisesRegex(ValueError, "found 0"):
+            with self.assertRaisesRegex(ValueError, "input directory"):
                 kernel_source.series_directory("6.1", root)
-            for version in ("6.1.193", "6.1.200"):
-                (root / "kernel/linux" / version).mkdir(parents=True)
-                (root / "kernel/linux" / version / "sources.lock.json").write_text("{}")
-            with self.assertRaisesRegex(ValueError, "found 2"):
-                kernel_source.series_directory("6.1", root)
-            (root / "kernel/linux/6.1.200/sources.lock.json").unlink()
-            self.assertEqual(
-                kernel_source.series_directory("6.1", root), root / "kernel/linux/6.1.193"
-            )
+            lock = root / "kernel/linux/6.1/sources.lock.json"
+            lock.parent.mkdir(parents=True)
+            for version in (None, "6.18.2", "6.1", "6.10.1"):
+                lock.write_text(json.dumps({} if version is None else {"version": version}))
+                with self.assertRaisesRegex(ValueError, "not a 6.1 release"):
+                    kernel_source.series_directory("6.1", root)
+            lock.write_text(json.dumps({"version": "6.1.193"}))
+            self.assertEqual(kernel_source.series_directory("6.1", root), root / "kernel/linux/6.1")
 
     def test_locked_digest_rejects_same_size_replacement(self):
         with tempfile.TemporaryDirectory() as scratch:

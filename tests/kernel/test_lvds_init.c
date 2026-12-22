@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-/* Executes psb_intel_lvds_init from kernel/linux/6.1.193/gma500.patch:
+/* Executes psb_intel_lvds_init from kernel/linux/6.1/gma500.patch:
  * when no LVDS mode is found, the error path deletes the LVDSBLC_B
  * backlight bus and leaves no pointer to it, so the unload's delete of
  * dev_priv->lvds_i2c_bus deletes nothing twice; with a mode the bus stays

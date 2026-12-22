@@ -50,6 +50,10 @@ COMPONENTS = {
         ["kernel/memory/poulsback_vm_layout.c"],
         "kernel/test_poulsback_vm_layout.c",
     ),
+    "code-check": (
+        ["kernel/memory/poulsback_code_check.c"],
+        "kernel/test_poulsback_code_check.c",
+    ),
     "vm": (["kernel/memory/poulsback_vm_layout.c"], "kernel/test_poulsback_vm.c"),
     "colour": (["kernel/memory/poulsback_colour.c"], "kernel/test_poulsback_colour.c"),
     "wcpool": (
@@ -113,7 +117,11 @@ COMPONENTS = {
     ),
     "bo-use": (["kernel/gem/poulsback_bo_use.c"], "kernel/test_poulsback_bo_use.c"),
     "bo": (
-        ["kernel/gem/poulsback_bo_use.c", "kernel/memory/poulsback_vm_layout.c"],
+        [
+            "kernel/gem/poulsback_bo_use.c",
+            "kernel/memory/poulsback_vm_layout.c",
+            "kernel/memory/poulsback_code_check.c",
+        ],
         "kernel/test_poulsback_bo.c",
     ),
     "engine": (

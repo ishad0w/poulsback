@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 # Build the common i686 kernel, signed modules and external-module headers in the patched Linux
-# tree (the working directory). Arguments: the kernel series directory (kernel/linux/6.1.193, whose
+# tree (the working directory). Arguments: the kernel series directory (kernel/linux/6.1, whose
 # configuration tools/kernel_config.py resolves), the release, jobs, the payload directory and
 # the build timestamp.
 set -eu

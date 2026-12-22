@@ -480,13 +480,7 @@ def build_kernel(options):
     if git("status", "--porcelain"):
         raise ValueError("Build from a clean commit")
     revision = git("rev-parse", "HEAD")
-    epoch = options.build_epoch
-    timestamp = (
-        datetime.fromtimestamp(epoch, timezone.utc)
-        if epoch is not None
-        else datetime.now(timezone.utc)
-    )
-    timestamp = timestamp.replace(microsecond=0)
+    timestamp = datetime.fromtimestamp(options.build_epoch, timezone.utc)
     output = options.output.resolve()
     inputs = options.inputs.resolve()
     if output.is_relative_to(ROOT) or output.is_relative_to(inputs):
@@ -683,6 +677,11 @@ def build_target(options, lock, target_name, output, kernel_output, kernel_recei
 
 
 def build(options):
+    if options.build_epoch is None:
+        options.build_epoch = int(datetime.now(timezone.utc).timestamp())
+    renderer.require_own_userspace(
+        renderer.load_spec(), datetime.fromtimestamp(options.build_epoch, timezone.utc)
+    )
     lock = json.loads((ROOT / "packaging/release.lock.json").read_text())
     options.image_digests = apply_images(lock, options.images) if options.images else {}
     # The kernel builds in the Debian 12 image: the registry's when --images names it.
@@ -716,15 +715,11 @@ def build(options):
         raise ValueError("Use a new output directory outside the checkout and inputs")
     if options.matrix:
         output.mkdir(mode=0o700)
-    epoch = options.build_epoch
-    if epoch is None:
-        epoch = int(datetime.now(timezone.utc).timestamp())
     for series, targets in targets_by_series.items():
         kernel_output = output / f"linux-{series}" if options.matrix else output
         kernel_options = argparse.Namespace(**vars(options))
         kernel_options.output = kernel_output
         kernel_options.series = series
-        kernel_options.build_epoch = epoch
         receipt = build_kernel(kernel_options)
 
         def run_target(name):

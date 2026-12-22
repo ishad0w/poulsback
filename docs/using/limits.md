@@ -121,7 +121,7 @@ one stderr line naming the program.
 ## Isolation between clients
 
 Any program that can open the render node (`/dev/dri/renderD*`) can submit GPU work, and the
-driver checks every request at the ioctl. Two limits remain between clients.
+driver checks every request at the ioctl. Three limits remain between clients.
 
 ### One client can reset the GPU for all, and stop acceleration until reboot
 
@@ -147,7 +147,7 @@ The others are affected like this:
 | --- | --- |
 | The client that caused the reset, and every other client with a job on the GPU at that moment (a display server's 2D blit beside the hung frame, for example) | It loses its GPU access until it opens the device again. |
 | A client with a job waiting in the engine | It sees that job fail with `-EIO`, which stops its GL context; a robust context gets the reset notification, any other application has to start again. |
-| An X server whose 2D work was caught (on stock XFCE the only GPU user besides the applications) | It runs without acceleration until it restarts. If its blit was on the GPU at that moment, it also refuses new buffers from OpenGL applications, so new or resized OpenGL windows fail until then. |
+| An X server whose 2D work was caught (on stock XFCE the only GPU user besides the applications) | It runs without acceleration until it restarts. OpenGL applications that still have the GPU go on, and new ones start. If its blit was on the GPU at that moment, a new or resized OpenGL window is copied to the screen by the CPU instead of flipped, also in full screen. |
 | A GL compositor (glamor, Wayland) | It loses its context, and its session has to restart, without a reboot. |
 
 Any of these keeps the GPU in [HOLD](../architecture/lifetime.md#sgx-recovery):
@@ -175,6 +175,13 @@ another client's scene wrote, its transformed geometry.
 
 The parameter manager's tables, which every job can reach as well, are zeroed and reloaded before a
 TA job of another address space starts, so one client cannot leave another a corrupted table.
+
+### PDS programs are not checked
+
+The kernel writes and checks a client's shader code
+([checked code](../internals/kernel/memory.md#checked-code)), but not its PDS programs or the code
+bank they select. Whether a client can make the GPU run code it did not write this way is not
+measured.
 
 ## Sleep and hibernation
 
@@ -343,13 +350,13 @@ How each kind is read:
 | RGBA16F or RGBA32F cube map or 3D texture, or mipmapped DXT cube map, with a side that is not a power of two | Creating it: `GL_OUT_OF_MEMORY` | None; use power-of-two sides |
 | RGBA16F or RGBA32F as a colour attachment | The framebuffer: `GL_FRAMEBUFFER_UNSUPPORTED`, since the pixel back end has no float output mode | `GL_RGBA8` as the colour attachment |
 | RGBA32F | Reads with a linear or mipmap filter, or from a base level above 0. OpenGL ES and WebGL do not advertise `OES_texture_float_linear`: there a linear filter makes the texture incomplete, as the specification requires | `GL_NEAREST` for both filters; on a 1D, 2D or rectangle texture also `GL_LINEAR` for both (desktop OpenGL) |
-| sRGB | Reads with different filters or a mipmap filter, or from a base level above 0; cube maps and 3D textures also with any linear filter; every 3D texture with a side that is not a power of two | `GL_NEAREST` for both filters, except on that 3D texture; on a 1D or 2D texture also `GL_LINEAR` for both |
+| sRGB | Reads with different filters or a mipmap filter, or from a base level above 0; cube maps and 3D textures also with any linear filter; every 3D texture with a side that is not a power of two | `GL_NEAREST` for both filters, except on that 3D texture; on a 1D, 2D or rectangle texture also `GL_LINEAR` for both |
 | Depth | Reads with different filters, `GL_CLAMP` or `GL_CLAMP_TO_BORDER`; a linear filter on a 1D texture; some reads of a mipmapped texture | Equal filters with `GL_CLAMP_TO_EDGE`, on a 2D or rectangle texture with one level |
 | Cube map, power-of-two side | Reads from a base level above 0, or with a minimum LOD of 1 or more | Every filter |
 | Cube map, other side | Reads with different filters or a mipmap filter, or from a base level above 0 | Equal filters |
 | 3D, a side not a power of two | Reads with different filters or a mipmap filter, or with a LOD or bias argument | Equal filters |
 | Mipmapped 1D or 2D, a side not a power of two | Reads with different filters or a mipmap filter | Equal filters |
-| One level, stored by rows | Reads with different filters under a wrap mode other than `GL_CLAMP_TO_EDGE` | Equal filters; every filter with `GL_CLAMP_TO_EDGE` |
+| One level, stored by rows | Reads with different filters under a wrap mode other than `GL_CLAMP_TO_EDGE` | Equal filters; every filter with `GL_CLAMP_TO_EDGE`; on a 2D texture with power-of-two sides that was only uploaded, every filter with `GL_REPEAT` and `GL_MIRRORED_REPEAT` |
 | Any other 1D, 2D or 3D texture | Reads under `GL_CLAMP_TO_BORDER` with a linear or mipmap filter | Every filter with the other wrap modes; `GL_NEAREST` for both filters with all of them |
 
 ## Look up an operation

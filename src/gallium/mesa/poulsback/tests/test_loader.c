@@ -301,6 +301,16 @@ static const struct st_row {
      {PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32X32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT},
      PIPE_FORMAT_R32G32B32A32_FLOAT},
     {"GL_RGBA8", PIPE_BIND_RENDER_TARGET, {RGBA_FORMATS}, PIPE_FORMAT_B8G8R8A8_UNORM},
+    {"GL_SRGB8",
+     0,
+     {PIPE_FORMAT_R8G8B8X8_SRGB, PIPE_FORMAT_B8G8R8X8_SRGB, PIPE_FORMAT_R8G8B8A8_SRGB,
+      PIPE_FORMAT_B8G8R8A8_SRGB, PIPE_FORMAT_A8R8G8B8_SRGB, PIPE_FORMAT_A8B8G8R8_SRGB},
+     PIPE_FORMAT_B8G8R8X8_SRGB},
+    {"GL_SRGB8_ALPHA8",
+     0,
+     {PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_FORMAT_B8G8R8A8_SRGB, PIPE_FORMAT_A8R8G8B8_SRGB,
+      PIPE_FORMAT_A8B8G8R8_SRGB},
+     PIPE_FORMAT_B8G8R8A8_SRGB},
     {"GL_RGBA16", 0, {PIPE_FORMAT_R16G16B16A16_UNORM, RGBA_FORMATS}, PIPE_FORMAT_B8G8R8A8_UNORM},
     {"GL_RGBA16F",
      PIPE_BIND_RENDER_TARGET,
@@ -445,7 +455,7 @@ static unsigned st_choices(struct pipe_screen *screen, unsigned *gaps, unsigned 
             }
             const bool depth = row->bind & PIPE_BIND_DEPTH_STENCIL;
             const enum pipe_format pick = st_choice(screen, row, targets[t]);
-            /* A rectangle: the float forms and depth are claimed, every
+            /* A rectangle: the float and sRGB forms and depth are claimed, every
              * other row falls back to the BGRA8 or BGRX8 image that a frame
              * renders (an FBO with an RGB5_A1 or ALPHA8 rectangle). Dropping
              * a claim, or adding a sampled-only one for such a row, changes
@@ -715,8 +725,8 @@ int main(void)
            !screen->is_format_supported(screen, PIPE_FORMAT_NV12, PIPE_TEXTURE_2D, 0, 0,
                                         PIPE_BIND_SAMPLER_VIEW));
     /* A rectangle is a 2D texture of one level. Of the sampled forms only the
-     * two float ones are claimed, sampled only: st has no BGRA8 fallback for
-     * them. A8, L8, LA8, I8 and the 16-bit forms stay refused so that st
+     * two float and the two sRGB ones are claimed, sampled only: st has no BGRA8
+     * fallback for them. A8, L8, LA8, I8 and the 16-bit forms stay refused so that st
      * picks the BGRA8 or BGRX8 image, which an FBO can render (a RGB5_A1 or
      * ALPHA8 rectangle texture attached to a framebuffer). No compressed
      * rectangle (GL has none). */
@@ -724,6 +734,10 @@ int main(void)
                                        0, PIPE_BIND_SAMPLER_VIEW) &&
            screen->is_format_supported(screen, PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_TEXTURE_RECT, 0,
                                        0, PIPE_BIND_SAMPLER_VIEW) &&
+           screen->is_format_supported(screen, PIPE_FORMAT_B8G8R8A8_SRGB, PIPE_TEXTURE_RECT, 0, 0,
+                                       PIPE_BIND_SAMPLER_VIEW) &&
+           screen->is_format_supported(screen, PIPE_FORMAT_B8G8R8X8_SRGB, PIPE_TEXTURE_RECT, 0, 0,
+                                       PIPE_BIND_SAMPLER_VIEW) &&
            !screen->is_format_supported(screen, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_TEXTURE_RECT,
                                         0, 0, PIPE_BIND_RENDER_TARGET) &&
            !screen->is_format_supported(screen, PIPE_FORMAT_A8_UNORM, PIPE_TEXTURE_RECT, 0, 0,
@@ -907,7 +921,7 @@ int main(void)
         const unsigned picks = st_choices(screen, &gaps, &slice_gaps);
         printf("poulsback-loader: %u Mesa format picks, %u named gaps, %u slice gaps\n", picks,
                gaps, slice_gaps);
-        assert(picks == 122 && gaps == 4 && !slice_gaps);
+        assert(picks == 132 && gaps == 4 && !slice_gaps);
     }
     /* 1D textures are 2D ones of height 1 (GL 1.0's; Mesa asserts a format
      * for them), sampled and rendered */

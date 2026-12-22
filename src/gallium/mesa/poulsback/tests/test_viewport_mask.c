@@ -347,7 +347,8 @@ static int capacity_alloc(void *data, uint32_t cls, uint64_t bytes, struct pouls
     if (cls == POULSBACK_BO_CLASS_CODE && address / 0x80000 != (address + size - 1) / 0x80000)
         address = (address + 0x7ffff) & ~UINT64_C(0x7ffff);
     capacity_va[cls] = address + size;
-    *out = (struct poulsback_frame_bo){++capacity_handle, address, size, calloc(1, size)};
+    *out = (struct poulsback_frame_bo){
+        .handle = ++capacity_handle, .gpu_va = address, .size = size, .map = calloc(1, size)};
     return out->map ? 0 : -ENOMEM;
 }
 static void capacity_free(void *data, struct poulsback_frame_bo *bo)

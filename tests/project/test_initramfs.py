@@ -314,7 +314,7 @@ class TestFamilies(unittest.TestCase):
     def test_the_kernel_builds_poulsback_in_place_of_gma500_gfx(self):
         """The hooks name the module the kernel builds, and no package blocks gma500_gfx: the
         Poulsback kernel never has it, and a stock kernel needs it."""
-        patch = (ROOT / "kernel/linux/6.1.193/gma500.patch").read_text()
+        patch = (ROOT / "kernel/linux/6.1/gma500.patch").read_text()
         self.assertIn("\n-obj-$(CONFIG_DRM_GMA500) += gma500_gfx.o\n", patch)
         self.assertIn("\n+obj-$(CONFIG_DRM_GMA500) += poulsback.o\n", patch)
         self.assertIn(

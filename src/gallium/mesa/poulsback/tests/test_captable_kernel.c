@@ -12,6 +12,7 @@
  * kernel's are; a job, a sync-file and a syncobj are done when made. Memory budgets are not
  * modelled: the table judges what userspace accepts, the kernel's budget has its own suites. */
 #include "test_captable.h"
+#include "test_code_write_model.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_exec_uapi.h"
 #include <errno.h>
@@ -257,8 +258,23 @@ static int kernel(unsigned long request, void *arg)
         bo->mmap_offset = bos[bo->handle].offset;
         bo->bo_class = bos[bo->handle].bo_class;
         bo->flags = bos[bo->handle].flags;
-        bo->features = POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW;
+        bo->features = POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW |
+                       POULSBACK_BO_FEATURE_CODE_WRITE;
         return 0;
+    }
+    case DRM_IOCTL_PB_BO_CODE_WRITE: {
+        struct poulsback_bo_code_write *w = arg;
+        if (!w->handle || w->handle >= BOS || !bos[w->handle].live ||
+            bos[w->handle].bo_class != POULSBACK_BO_CLASS_CODE) {
+            errno = ENOENT;
+            return -1;
+        }
+        if (code_write_model(w, NULL, bos[w->handle].bytes))
+            return -1;
+        return pwrite(memory, (const void *)(uintptr_t)w->data, (size_t)w->size,
+                      (off_t)(bos[w->handle].offset + w->offset)) == (ssize_t)w->size
+                   ? 0
+                   : -1;
     }
     case DRM_IOCTL_GEM_CLOSE: {
         const struct drm_gem_close *close_bo = arg;

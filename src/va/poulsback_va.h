@@ -502,6 +502,10 @@ struct pb_va_surface {
     uint32_t submit_seq;
     bool submitted;
     bool last_failed;
+    /* The last picture that a sync settled, and its result, for a waiter that returns after the
+     * surface's next submission. */
+    uint32_t settled_seq;
+    bool settled_failed;
     /* Only some of the last picture's submissions were sent: sync reports a decoding error even if
      * the fence succeeds. */
     bool picture_incomplete;

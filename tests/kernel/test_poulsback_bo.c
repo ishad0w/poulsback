@@ -9,11 +9,14 @@
  * imported into another file maps there, a gma500 dumb object's export
  * imports as itself on this device only, foreign and non-BO buffers are
  * refused; a job's hold keeps its mapping past the last handle; faults index
- * the BO from its fake offset. A random sequence of those operations
+ * the BO from its fake offset. BO_CODE_WRITE stores into a CODE BO only what it checked, page by
+ * page, from one copy of the client's words. A random sequence of those operations
  * keeps, after every step, each BO's reference count equal to its holders,
  * a mapping in exactly the files that hold it, and the budget equal to the
  * live BOs, and hands everything back at the end. CPU evidence only. */
 #include "gem_kernel_mocks.h"
+
+#include <stdio.h>
 
 /* Every kzalloc/kfree of the BO and VM code, counted (the stand-ins' own
  * dma-bufs are counted apart). */
@@ -35,6 +38,7 @@ static void heap_free(const void *p)
 }
 #define kzalloc(size, gfp) heap_zalloc(size, gfp)
 #define kfree(p) heap_free(p)
+#define kmalloc(size, gfp) heap_zalloc(size, gfp)
 
 /* Logged error sites and quiet refusals, counted apart (both are the bare
  * errno outside the kernel). */
@@ -62,13 +66,40 @@ static long gem_wait_timeout;
      : (cond)   ? (gem_waits_met++, 1L)                                                            \
                 : 0L)
 static u64 gem_now;
+static unsigned gem_clock_reads;
 static u64 ktime_get_ns(void)
 {
+    gem_clock_reads++;
     return gem_now;
 }
+/* The debug mask's flags, and the last line printed. */
+bool sgx535_metrics_active, sgx535_engine_active;
+static unsigned gem_prints;
+static char gem_print[160];
+#define KERN_NOTICE ""
+#define printk_ratelimited(...)                                                                    \
+    (gem_prints++, (void)snprintf(gem_print, sizeof(gem_print), __VA_ARGS__))
 #define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
 /* One jiffy a millisecond. */
 #define nsecs_to_jiffies64(ns) ((u64)(ns) / 1000000)
+#define __user
+/* User memory is this process's: a copy fails when gem_copy_fault says so, and the hook runs after
+ * each copy, as another thread of the client may then change what was copied. */
+static struct gem_fault gem_copy_fault;
+static unsigned gem_copies;
+static void (*gem_after_copy)(void);
+#define u64_to_user_ptr(x) ((const void *)(uintptr_t)(x))
+static unsigned long copy_from_user(void *to, const void *from, unsigned long n)
+{
+    gem_copies++;
+    if (gem_fail(&gem_copy_fault))
+        return n;
+    memcpy(to, from, n);
+    if (gem_after_copy)
+        gem_after_copy();
+    return 0;
+}
+#define wmb() ((void)0)
 #include "../../kernel/gem/poulsback_bo.c"
 #include "../../kernel/memory/poulsback_vm.c"
 
@@ -88,6 +119,13 @@ static unsigned checks, failures;
 struct poulsback_vm *poulsback_file_vm(struct drm_file *file)
 {
     return file->vm;
+}
+
+static struct poulsback_code_page code_page;
+struct poulsback_code_page *poulsback_file_code_page(struct drm_file *file)
+{
+    (void)file;
+    return &code_page;
 }
 
 static struct drm_device dev, other_dev;
@@ -315,6 +353,8 @@ static int expected_create(u32 cls, u64 size, u32 flags)
     }
     if ((flags & POULSBACK_BO_SCANOUT) &&
         (!(flags & POULSBACK_BO_CPU_WC) || !poulsback_vm_scanout_ok(cls, rounded)))
+        return -EINVAL;
+    if (cls == POULSBACK_BO_CLASS_CODE && !(flags & POULSBACK_BO_CPU_WC))
         return -EINVAL;
     return 0;
 }
@@ -1132,7 +1172,7 @@ static void test_display_wait(void)
     out = (struct poulsback_bo_info){.abi = POULSBACK_BO_ABI, .handle = h};
     CHECK(poulsback_bo_info_ioctl(&dev, &out, &files[0]) == 0 &&
           out.features == (POULSBACK_BO_FEATURE_DISPLAY_WAIT | POULSBACK_BO_FEATURE_NOSTORE_SPLIT |
-                           POULSBACK_BO_FEATURE_2D_VIEW) &&
+                           POULSBACK_BO_FEATURE_2D_VIEW | POULSBACK_BO_FEATURE_CODE_WRITE) &&
           out.reserved[0] == out.features);
     /* Never shown: at once, whatever the limit. */
     t = 50000000;
@@ -1218,6 +1258,236 @@ static void test_read(void)
     CHECK(poulsback_bo_read(&bo->base, 3 * PAGE_SIZE - 128, out, 256) == -EINVAL);
     CHECK(poulsback_bo_read(&bo->base, 3 * PAGE_SIZE + 1, out, 0) == -EINVAL);
     CHECK(!out[0] && !out[255]);
+    drm_gem_handle_delete(&files[0], h);
+    CHECK_CLEAN();
+}
+
+#define CODE_PAIRS (PAGE_SIZE / 8)
+#define CODE_NOP 0xfc000000U
+static u32 code_words[3 * PAGE_SIZE / 4];
+
+static int code_write(struct drm_file *f, u32 h, u64 offset, u64 size,
+                      struct poulsback_bo_code_write *out)
+{
+    struct poulsback_bo_code_write a = {.abi = POULSBACK_BO_ABI,
+                                        .handle = h,
+                                        .offset = offset,
+                                        .size = size,
+                                        .data = (uintptr_t)code_words};
+    int ret = poulsback_bo_code_write_ioctl(&dev, &a, f);
+    if (out)
+        *out = a;
+    CHECK(!code_page.lock.held);
+    return ret;
+}
+
+/* Page PAGE of the BO holds the client's words from FIRST on. */
+static bool code_page_is(struct poulsback_bo *bo, u32 page, const u32 *words)
+{
+    return !memcmp(page_address(bo->pages[page]), words, PAGE_SIZE);
+}
+
+/* The client's other thread turns every word into a refused instruction once they are copied. */
+static void code_change(void)
+{
+    memset(code_words, 0xff, sizeof(code_words));
+}
+
+/* With no debug category a write reads no clock, prints nothing and counts nothing, refused or not.
+ * `submit` names a refused instruction, `metrics` counts what was stored; the refusal stays. */
+static void test_code_debug(void)
+{
+    struct poulsback_bo_code_write out;
+    u32 h = 0;
+    CHECK(create(&dev, &files[0], POULSBACK_BO_CLASS_CODE, 2 * PAGE_SIZE, POULSBACK_BO_CPU_WC,
+                 &h) == 0);
+    for (u32 mask = 0; mask < 4; mask++) {
+        const u32 calls = bo_code_calls;
+        const u64 bytes = bo_code_bytes, ns = bo_code_ns;
+        const bool log = mask & 1U, count = mask & 2U;
+        mock_debug_mask = log ? SGX535_DEBUG_SUBMIT : 0;
+        sgx535_metrics_active = count;
+        gem_prints = gem_clock_reads = 0;
+        for (u32 i = 0; i < 2 * CODE_PAIRS; i++)
+            code_words[2 * i] = 0x1234U, code_words[2 * i + 1] = CODE_NOP;
+        CHECK(code_write(&files[0], h, 0, 2 * PAGE_SIZE, NULL) == 0);
+        CHECK(!gem_prints && gem_clock_reads == (count ? 2U : 0U));
+        CHECK(bo_code_calls == calls + count && bo_code_ns == ns &&
+              bo_code_bytes == bytes + (count ? 2 * PAGE_SIZE : 0));
+        for (u32 bad = 0; bad < 3; bad++) {
+            static const struct {
+                u32 word;
+                const char *why;
+            } refused[] = {{0xf8000001U, "special form not on the list"},
+                           {0xd0000000U, "no SGX535 instruction"},
+                           {0xf0000030U, "reserved load or store mode"}};
+            code_words[2 * (CODE_PAIRS + 3) + 1] = refused[bad].word;
+            CHECK(code_write(&files[0], h, 0, 2 * PAGE_SIZE, &out) == -EINVAL &&
+                  out.refused_offset == PAGE_SIZE + 3 * 8);
+            CHECK(gem_prints == (log ? bad + 1 : 0));
+            if (log) {
+                char want[160];
+                snprintf(want, sizeof(want),
+                         "poulsback: BO %u: shader code at 0x1018 refused: 0x00001234 0x%08x, %s\n",
+                         h, refused[bad].word, refused[bad].why);
+                CHECK(!strcmp(gem_print, want));
+            }
+        }
+        CHECK(bo_code_calls == calls + count); /* only what was stored */
+    }
+    mock_debug_mask = 0;
+    sgx535_metrics_active = false;
+    kfree(code_page.words);
+    code_page.words = NULL;
+    CHECK(drm_gem_handle_delete(&files[0], h) == 0);
+    gem_rcu_grace();
+    CHECK_CLEAN();
+}
+
+/* Nobody but BO_CODE_WRITE writes shader code: no CPU map and no dma-buf of a CODE BO, and every
+ * page word names it read-only for the GPU. */
+static void test_code_doors(void)
+{
+    struct vm_area_struct vma = {.vm_flags = VM_SHARED | VM_MAYWRITE};
+    struct vm_area_struct reads = {.vm_flags = VM_SHARED};
+    struct poulsback_bo_info code;
+    struct poulsback_bo *bo;
+    u32 h = 0;
+    int fd = -1;
+    CHECK(create(&dev, &files[0], POULSBACK_BO_CLASS_CODE, 2 * PAGE_SIZE, POULSBACK_BO_CPU_WC,
+                 &h) == 0);
+    bo = handle_bo(&files[0], h);
+    CHECK(bo_mmap(&bo->base, &vma) == -EINVAL && bo_mmap(&bo->base, &reads) == -EINVAL);
+    CHECK(drm_gem_prime_handle_to_fd(&dev, &files[0], h, 0, &fd) == -EOPNOTSUPP && !gem_bufs_live);
+    CHECK(!poulsback_bo_is_display_source(&bo->base));
+    CHECK(info(&files[0], h, &code) == 0);
+    for (u32 i = 0; i < bo->count; i++) {
+        u32 pde, pte;
+        poulsback_vm_peek(poulsback_file_vm(&files[0]), code.gpu_va + i * PAGE_SIZE, &pde, &pte);
+        CHECK(pte == ((u32)page_to_phys(bo->pages[i]) | 5U));
+    }
+    CHECK(drm_gem_handle_delete(&files[0], h) == 0);
+    gem_rcu_grace();
+    CHECK_CLEAN();
+}
+
+static void test_code_write(void)
+{
+    static const u32 zero[PAGE_SIZE / 4];
+    static u32 want[3 * PAGE_SIZE / 4];
+    struct poulsback_bo_code_write a, out;
+    struct poulsback_bo_info features;
+    struct poulsback_bo *bo;
+    u32 h = 0, general = 0, i;
+    CHECK(create(&dev, &files[0], POULSBACK_BO_CLASS_CODE, 3 * PAGE_SIZE, POULSBACK_BO_CPU_WC,
+                 &h) == 0);
+    bo = handle_bo(&files[0], h);
+    CHECK(info(&files[0], h, &features) == 0 &&
+          (features.features & POULSBACK_BO_FEATURE_CODE_WRITE));
+    for (i = 0; i < 3 * CODE_PAIRS; i++) {
+        want[2 * i] = 0xffffffffU - i; /* a low word never decides */
+        want[2 * i + 1] = i % 3 ? CODE_NOP : i;
+    }
+    memcpy(code_words, want, sizeof(want));
+    /* The whole BO, one copy a page; then the words between two page middles. */
+    gem_copies = 0;
+    CHECK(code_write(&files[0], h, 0, sizeof(want), &out) == 0 && gem_copies == 3);
+    CHECK(!out.refused_word && !out.refused_offset);
+    for (i = 0; i < 3; i++)
+        CHECK(code_page_is(bo, i, want + i * PAGE_SIZE / 4));
+    CHECK(code_write(&files[0], h, PAGE_SIZE, PAGE_SIZE / 2, NULL) == 0);
+    memcpy(want + PAGE_SIZE / 4, code_words, PAGE_SIZE / 2);
+    CHECK(code_page_is(bo, 0, want) && code_page_is(bo, 1, want + PAGE_SIZE / 4) &&
+          code_page_is(bo, 2, want + PAGE_SIZE / 2));
+    gem_copies = 0;
+    CHECK(code_write(&files[0], h, PAGE_SIZE / 2 + 8, PAGE_SIZE, NULL) == 0 && gem_copies == 2);
+    memcpy(want + PAGE_SIZE / 8 + 2, code_words, PAGE_SIZE);
+    for (i = 0; i < 3; i++)
+        CHECK(code_page_is(bo, i, want + i * PAGE_SIZE / 4));
+    CHECK(code_write(&files[0], h, 3 * PAGE_SIZE - 8, 8, NULL) == 0);
+    memcpy(want + 3 * PAGE_SIZE / 4 - 2, code_words, 8);
+    CHECK(code_page_is(bo, 2, want + PAGE_SIZE / 2));
+    /* Refused in the second page of the call, twice: its first instruction is named, the pages
+     * before it are stored, it and the next are not. */
+    for (i = 0; i < 3 * CODE_PAIRS; i++)
+        code_words[2 * i + 1] = CODE_NOP;
+    code_words[2 * (CODE_PAIRS + 5) + 1] = 0xf8000001U;
+    code_words[2 * (CODE_PAIRS + 9) + 1] = 0xd0000000U;
+    CHECK(code_write(&files[0], h, 0, sizeof(want), &out) == -EINVAL);
+    CHECK(out.refused_word == 0xf8000001U && out.refused_offset == PAGE_SIZE + 5 * 8);
+    CHECK(code_page_is(bo, 0, code_words) && code_page_is(bo, 1, want + PAGE_SIZE / 4) &&
+          code_page_is(bo, 2, want + PAGE_SIZE / 2));
+    memcpy(want, code_words, PAGE_SIZE);
+    /* The offset names the BO's instruction, not the call's. */
+    CHECK(code_write(&files[0], h, 16, PAGE_SIZE + 6 * 8, &out) == -EINVAL);
+    CHECK(out.refused_offset == 16 + PAGE_SIZE + 5 * 8);
+    memcpy(want + 4, code_words, PAGE_SIZE - 16);
+    CHECK(code_page_is(bo, 0, want) && code_page_is(bo, 1, want + PAGE_SIZE / 4));
+    /* What is stored is what was checked, whatever the client's memory holds by then. */
+    for (i = 0; i < 3 * CODE_PAIRS; i++)
+        code_words[2 * i] = i, code_words[2 * i + 1] = CODE_NOP;
+    memcpy(want, code_words, PAGE_SIZE);
+    gem_after_copy = code_change;
+    CHECK(code_write(&files[0], h, 0, PAGE_SIZE, NULL) == 0);
+    gem_after_copy = NULL;
+    CHECK(code_page_is(bo, 0, want));
+    /* A failed copy stores nothing of its page. */
+    for (i = 0; i < 3 * CODE_PAIRS; i++)
+        code_words[2 * i] = ~i, code_words[2 * i + 1] = CODE_NOP;
+    gem_copy_fault = (struct gem_fault){2, 1};
+    CHECK(code_write(&files[0], h, 0, 2 * PAGE_SIZE, &out) == -EFAULT && !out.refused_word);
+    CHECK(code_page_is(bo, 0, code_words) && code_page_is(bo, 1, want + PAGE_SIZE / 4));
+#define CODE_ROW(err, field, value)                                                                \
+    do {                                                                                           \
+        a = (struct poulsback_bo_code_write){                                                      \
+            .abi = POULSBACK_BO_ABI, .handle = h, .size = 16, .data = (uintptr_t)code_words};      \
+        a.field = (value);                                                                         \
+        CHECK(poulsback_bo_code_write_ioctl(&dev, &a, &files[0]) == (err));                        \
+    } while (0)
+    gem_copies = 0;
+    CODE_ROW(-EINVAL, abi, 0);
+    CODE_ROW(-EINVAL, reserved, 1);
+    CODE_ROW(-EINVAL, refused_offset, 1);
+    CODE_ROW(-EINVAL, refused_word, 1);
+    CODE_ROW(-EINVAL, size, 0);
+    CODE_ROW(-EINVAL, size, 12);
+    CODE_ROW(-EINVAL, size, 3 * PAGE_SIZE + 8);
+    CODE_ROW(-EINVAL, size, ~7ULL);
+    CODE_ROW(-EINVAL, offset, 4);
+    CODE_ROW(-EINVAL, offset, 3 * PAGE_SIZE - 8);
+    CODE_ROW(-EINVAL, offset, 3 * PAGE_SIZE + 8);
+    CODE_ROW(-EINVAL, offset, ~7ULL);
+    CODE_ROW(-ENOENT, handle, 0);
+    CODE_ROW(-ENOENT, handle, h + 1);
+#undef CODE_ROW
+    CHECK(code_write(&files[1], h, 0, 8, NULL) == -ENOENT);
+    gem_unplugged = true;
+    CHECK(code_write(&files[0], h, 0, 8, NULL) == -ENODEV);
+    gem_unplugged = false;
+    mock_mutex_signal = true;
+    CHECK(code_write(&files[0], h, 0, 8, &out) == -EINTR && !out.refused_word &&
+          !out.refused_offset && !code_page.lock.held);
+    /* Only the CODE class. */
+    CHECK(create(&dev, &files[0], POULSBACK_BO_CLASS_GENERAL, PAGE_SIZE, 0, &general) == 0);
+    CHECK(code_write(&files[0], general, 0, 8, NULL) == -EINVAL);
+    CHECK(!memcmp(page_address(handle_bo(&files[0], general)->pages[0]), zero, PAGE_SIZE));
+    CHECK(gem_copies == 0);
+    drm_gem_handle_delete(&files[0], general);
+    drm_gem_handle_delete(&files[0], h);
+    /* The file's page is made at its first write, and only once. */
+    gem_rcu_grace();
+    CHECK(code_page.words && heap_live == base_heap + 1);
+    kfree(code_page.words);
+    code_page.words = NULL;
+    CHECK_CLEAN();
+    CHECK(create(&dev, &files[0], POULSBACK_BO_CLASS_CODE, PAGE_SIZE, POULSBACK_BO_CPU_WC, &h) ==
+          0);
+    heap_fault = (struct gem_fault){1, 1};
+    CHECK(code_write(&files[0], h, 0, 8, NULL) == -ENOMEM && !code_page.words);
+    CHECK(!memcmp(page_address(handle_bo(&files[0], h)->pages[0]), zero, PAGE_SIZE));
+    CHECK(code_write(&files[0], h, 0, 8, NULL) == 0);
+    kfree(code_page.words);
+    code_page.words = NULL;
     drm_gem_handle_delete(&files[0], h);
     CHECK_CLEAN();
 }
@@ -1331,9 +1601,16 @@ static void test_hold(void)
          * is not frozen (seen on the Dell: one MSVDX fault must not stop BO creation). */
         {
             struct drm_file video_file = {.vm = poulsback_vm_create()};
-            u32 hv = 0, ho = 0;
+            struct poulsback_bo_code_write out;
+            u32 hv = 0, ho = 0, code = 0;
             CHECK(create(&dev, &video_file, 0, PAGE_SIZE, 0, &hv) == 0);
+            CHECK(create(&dev, &video_file, POULSBACK_BO_CLASS_CODE, PAGE_SIZE, POULSBACK_BO_CPU_WC,
+                         &code) == 0);
             poulsback_vm_hold(video_file.vm);
+            gem_copies = 0;
+            code_words[0] = 0x1234U, code_words[1] = CODE_NOP;
+            CHECK(code_write(&video_file, code, 0, 8, &out) == -EIO && !out.refused_word &&
+                  !gem_copies && !code_page.words);
             CHECK(create(&dev, &video_file, 0, PAGE_SIZE, 0, &hv) == -EIO);
             CHECK(create(&dev, &files[1], 0, PAGE_SIZE, 0, &ho) == 0);
             CHECK(!poulsback_vm_frozen() && poulsback_bo_held_bytes() == 0);
@@ -1419,7 +1696,8 @@ static void fuzz(unsigned rounds)
             break;
         case 3:
             if (handle_bo(f, h) && gem_bufs_live < GEM_FDS - 4)
-                CHECK(drm_gem_prime_handle_to_fd(&dev, f, h, 0, &fd) == 0);
+                CHECK(drm_gem_prime_handle_to_fd(&dev, f, h, 0, &fd) ==
+                      (handle_bo(f, h)->vm_class == POULSBACK_VM_CODE ? -EOPNOTSUPP : 0));
             break;
         case 4:
             fd = 3 + (int)rnd(GEM_FDS - 3);
@@ -1454,7 +1732,9 @@ static void fuzz(unsigned rounds)
             u32 count;
             if (bo && pin_count < HOLDS) {
                 ret = poulsback_bo_display_pin(&bo->base, &pages, &count);
-                CHECK(ret == ((bo->flags & POULSBACK_BO_CPU_WC) ? 0 : -EINVAL));
+                CHECK(ret == ((bo->flags & POULSBACK_BO_CPU_WC) && bo->vm_class != POULSBACK_VM_CODE
+                                  ? 0
+                                  : -EINVAL));
                 if (!ret)
                     pins[pin_count++] = &bo->base;
             } else if (pin_count) {
@@ -1651,6 +1931,7 @@ static void test_view(void)
 int main(void)
 {
     mutex_init(&dev.master_mutex);
+    mutex_init(&code_page.lock);
     for (int f = 0; f < FILES; f++) {
         files[f].vm = poulsback_vm_create();
         masters[f].dev = &dev;
@@ -1676,6 +1957,9 @@ int main(void)
     test_display();
     test_display_wait();
     test_read();
+    test_code_write();
+    test_code_doors();
+    test_code_debug();
     test_rcu_free();
     test_view();
     fuzz(20000);

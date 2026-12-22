@@ -207,13 +207,22 @@ void poulsback_front_release(struct poulsback *pb, struct poulsback_front *front
     memset(front, 0, sizeof(*front));
 }
 
-/* The kernel imports only its own BOs. */
+/* The kernel imports only its own BOs. Once a loss holds X's address space it gives X no handle for a
+ * new one (EIO): the pixmap then has none (0) and lives on the client's mapping, which is all that X
+ * needs without the GPU. */
 static Bool import_handle(struct poulsback *pb, int fd, uint32_t *handle, uint32_t *flags,
                           uint32_t *bo_class, uint64_t *gpu_va)
 {
     struct poulsback_bo_info info = {.abi = POULSBACK_BO_ABI};
-    if (drmPrimeFDToHandle(pb->fd, fd, handle))
-        return FALSE;
+    if (drmPrimeFDToHandle(pb->fd, fd, handle)) {
+        if (errno != EIO)
+            return FALSE;
+        if (!pb->lost)
+            poulsback_exa_lost(pb, EIO);
+        *handle = *flags = *bo_class = 0;
+        *gpu_va = 0;
+        return TRUE;
+    }
     if (!poulsback_handles_ref(&pb->handles, *handle)) {
         gem_close(pb, *handle);
         return FALSE;
@@ -270,7 +279,7 @@ void poulsback_pixmap_release_bo(struct poulsback *pb, struct poulsback_pixmap *
         close(priv->fd);
     if (priv->listed)
         poulsback_handles_release(&pb->handles, priv->handle);
-    else
+    else if (priv->handle)
         gem_close(pb, priv->handle);
     priv->map = NULL;
     priv->listed = FALSE;
@@ -365,7 +374,7 @@ static PixmapPtr dri3_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds, const int
     priv->map = map;
     priv->size = (size_t)size;
     priv->handle = handle;
-    priv->listed = TRUE;
+    priv->listed = handle != 0;
     priv->gpu_va = gpu_va;
     priv->flags = flags;
     priv->bo_class = bo_class;
@@ -393,10 +402,10 @@ static PixmapPtr dri3_pixmap_from_fd(ScreenPtr screen, int fd, CARD16 width, CAR
 
 /* Lists the handle of one of X's own BOs at its first export: a client's re-import of the fd gives
  * the same GEM handle in X's file, and must take a reference instead of closing X's BO with its
- * pixmap. */
+ * pixmap. An import without a handle has none to list. */
 static Bool list_handle(struct poulsback *pb, struct poulsback_pixmap *priv)
 {
-    if (priv->listed)
+    if (priv->listed || !priv->handle)
         return TRUE;
     if (!poulsback_handles_ref(&pb->handles, priv->handle))
         return FALSE;

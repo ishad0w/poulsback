@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-/* Executes ASLE publication, teardown and backlight requests from kernel/linux/6.1.193/gma500.patch. */
+/* Executes ASLE publication, teardown and backlight requests from kernel/linux/6.1/gma500.patch. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>

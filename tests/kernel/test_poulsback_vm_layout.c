@@ -154,7 +154,8 @@ int main(void)
     CHECK(!poulsback_vm_scanout_view_ok(16, 0x10000, 0xffffffc0, 16u << 20));
 
     /* Page-table words. */
-    CHECK(!poulsback_vm_pte(0x12345000, 1, &word) && word == 0x12345009);
+    CHECK(!poulsback_vm_pte(0x12345000, POULSBACK_VM_PTE_SNOOPED, &word) && word == 0x12345009);
+    CHECK(!poulsback_vm_pte(0x12345000, POULSBACK_VM_PTE_READ_ONLY, &word) && word == 0x12345005);
     CHECK(!poulsback_vm_pte(0x12345000, 0, &word) && word == 0x12345001);
     CHECK(poulsback_vm_pte(0x12345800, 0, &word) == POULSBACK_VM_BAD_ADDRESS);
     CHECK(poulsback_vm_pte(0x100000000ULL, 0, &word) == POULSBACK_VM_BAD_ADDRESS);

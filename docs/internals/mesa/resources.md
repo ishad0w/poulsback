@@ -351,7 +351,7 @@ and the screen's `texrect` cap is off, so st normalizes their coordinates.
 | Wrap | Filters accepted |
 | --- | --- |
 | CLAMP_TO_EDGE | any, different minification and magnification filters included |
-| GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | nearest, or linear for both. Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
+| GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | nearest, or linear for both; different ones only for the POT shadow below. Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
 
 Under equal linear filters in a fragment read of a 2D (not sRGB) image:
 
@@ -374,11 +374,11 @@ texel-centre box reads such an image without the copy
 Laid-out POT textures also use their canonical mip levels, cube faces and volume
 storage with hardware addressing.
 
-A fragment read of a one-level 2D stride image with power-of-two sides up to 2048, not sRGB, under
-equal filters and with REPEAT or MIRRORED_REPEAT on an axis (and no border or filtered GL_CLAMP on
-the other) first tries the image's twiddled POT shadow, where the texture unit wraps and filters
+A fragment read (of BGRA8 and BGRX8 also a vertex read) of a one-level 2D stride image with
+power-of-two sides up to 2048, not sRGB, with REPEAT or MIRRORED_REPEAT on an axis (and no border or filtered GL_CLAMP on the other) first tries the image's
+twiddled POT shadow, where the texture unit wraps and filters, each of the two filters its own
 ([CPU routes](index.md#cpu-routes)). The folds above serve the other images, and those without a
-shadow (rendered to or shared).
+shadow (rendered to or shared), under equal filters.
 
 #### Float textures
 
@@ -602,16 +602,20 @@ relative to BASE_LEVEL.
   mapped-image path and preserves each Z24S8 destination level's stencil byte.
 - Chains use private native staging for depth attachment access.
 
-#### Rectangle textures of depth and float formats
+#### Rectangle textures of depth, float and sRGB formats
 
 Single-level Z24X8 and Z24S8 rectangle textures use the same planes and normalized
 coordinates; a depth cube has no form and no claim.
 
-The two float forms (RGBA16F, RGBA32F) are also rectangles (a one-level 2D layout,
-sampled only), since st has no fallback format for them. Every other internal format
-Mesa picks for a rectangle falls back to BGRA8 or BGRX8, which a frame renders. (A
-laid-out rectangle is refused as a frame target, so a sampled-only claim for the 8-bit
-and 16-bit forms would take render-to-texture away.)
+The two float forms (RGBA16F, RGBA32F) and the two sRGB ones (BGRA8, BGRX8) are also
+rectangles (a one-level 2D layout, claimed as sampled only), since st has no fallback
+format for them. A frame renders into an sRGB one as into the 2D texture ([sRGB
+targets](#rendering-into-srgb-textures)). Its coordinates are computed ones, so a linear
+filter blends decoded texels ([gamma](#gamma-and-dxt-decoding)), where a direct 2D read
+blends the encoded ones. Every other internal format Mesa picks for a
+rectangle falls back to BGRA8 or BGRX8, which a frame renders. (Any other laid-out
+rectangle is refused as a frame target, so a sampled-only claim for the 8-bit and 16-bit
+forms would take render-to-texture away.)
 
 #### Frame references to sampled resources
 

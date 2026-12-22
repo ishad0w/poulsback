@@ -227,7 +227,7 @@ struct drm_psb_private {
 
 /* seq_file into a buffer; debugfs records the one file it is asked for. */
 struct seq_file {
-    char buf[8192];
+    char buf[32768];
     size_t len;
     void *private;
 };
@@ -998,7 +998,7 @@ void sgx535_epoch_executor_release(struct drm_device *dev)
 }
 /* The engine IRQ lock: a spinlock with interrupts off, never nested; under
  * it nothing sleeps, allocates or frees (vm-mocks' mock_in_irq). */
-static unsigned engine_irq_depth;
+static unsigned engine_irq_depth, engine_irq_locks;
 static bool engine_irq_pending;
 static u32 engine_irq_pending1, engine_irq_pending2;
 static bool engine_interrupt(u32 status1, u32 status2);
@@ -1015,6 +1015,7 @@ unsigned long sgx535_engine_irq_lock(void)
     }
     if (engine_irq_depth++)
         abort();
+    engine_irq_locks++;
     mock_in_irq = true;
     return 0;
 }

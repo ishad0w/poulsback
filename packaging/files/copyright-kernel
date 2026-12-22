@@ -2,7 +2,7 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: Linux with the Poulsback GMA500 driver
 Source: https://github.com/ishad0w/poulsback
 Comment: Built from the upstream Linux release archive with the Poulsback
- integration patch (kernel/linux/6.1.193/gma500.patch), the Poulsback driver
+ integration patch (kernel/linux/6.1/gma500.patch), the Poulsback driver
  sources, the kernel configuration and the build scripts of the same Poulsback
  source revision.
  .

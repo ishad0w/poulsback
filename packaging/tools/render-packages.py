@@ -55,6 +55,36 @@ def versions(created_at, commit, kernel_base):
     }
 
 
+def older_userspace(spec, package_format):
+    """The packages this kernel no longer works with, as PACKAGE_FORMAT's (name, version) pairs: every
+    version below the one of kernel_uapi_since. A kernel package refuses them. The other direction is
+    Void's UAPI_VIRTUAL or an exact kernel dependency; Debian has none, as its older kernels stay
+    installed beside the new one."""
+    epoch = {"deb": "0~utc"}.get(package_format, "0.") + spec["kernel_uapi_since"]
+    if package_format == "gentoo":
+        return [("x11-drivers/poulsback-bin", epoch)]
+    return [
+        (spec["servers"][p["server"]][package_format]["ddx_name"] if "server" in p else name, epoch)
+        for name, p in spec["packages"].items()
+        if p.get("uses_kernel_uapi")
+    ]
+
+
+def require_own_userspace(spec, created_at):
+    """Refuses a build whose own packages lie below kernel_uapi_since: its kernel would refuse them."""
+    built = (int(f"{created_at:%Y%m%d}"), int(created_at.timestamp()) % 86400)
+    if built < tuple(int(part) for part in spec["kernel_uapi_since"].split(".")):
+        raise ValueError(
+            f"Built at {created_at.isoformat()}, before kernel_uapi_since "
+            f"{spec['kernel_uapi_since']}: the kernel package would refuse its own userspace"
+        )
+
+
+def deb_kernel_breaks(spec):
+    """The Breaks field of Debian's kernel image package (targets/debian/package-kernel.sh)."""
+    return ", ".join(f"{name} (<< {since})" for name, since in older_userspace(spec, "deb"))
+
+
 def deb_package(name, description, depends=(), **relations):
     return {
         "name": name,
@@ -64,23 +94,18 @@ def deb_package(name, description, depends=(), **relations):
             key: list(relations.get(key, ()))
             for key in ("recommends", "conflicts", "replaces", "provides")
         },
-        "breaks": list(relations.get("breaks", ())),
     }
 
 
 def render_deb(spec, *, version, kernel_release, kernel_version):
     servers = spec["servers"]
     pkgs = spec["packages"]
-    uapi_breaks = [f"{UAPI_VIRTUAL} (<< {spec['kernel_uapi']})"]
     ctx = {"version": version, "kernel_release": kernel_release, "kernel_version": kernel_version}
     out = {}
 
     mesa = pkgs["poulsback-mesa"]
     out["poulsback-mesa"] = deb_package(
-        "poulsback-mesa",
-        mesa["description"],
-        [SHLIBS, *mesa["depends"]["deb"]],
-        breaks=uapi_breaks,
+        "poulsback-mesa", mesa["description"], [SHLIBS, *mesa["depends"]["deb"]]
     )
     # Empty: an upgrade from the November 2026 release, whose poulsback-desktop holds a library
     # override, loses its files and conffile this way, as apt upgrade removes no package.
@@ -90,7 +115,7 @@ def render_deb(spec, *, version, kernel_release, kernel_version):
         "obsolete_conffiles": desktop["deb_obsolete_conffiles"],
     }
     out["poulsback-vaapi"] = deb_package(
-        "poulsback-vaapi", pkgs["poulsback-vaapi"]["description"], [SHLIBS], breaks=uapi_breaks
+        "poulsback-vaapi", pkgs["poulsback-vaapi"]["description"], [SHLIBS]
     )
     exclusive = pkgs["poulsback-exclusive"]
     out["poulsback-exclusive"] = {
@@ -114,7 +139,6 @@ def render_deb(spec, *, version, kernel_release, kernel_version):
                 conflicts=[*srv["ddx_conflicts"], other],
                 replaces=[other],
                 provides=[p["virtual"]],
-                breaks=uapi_breaks,
             ),
             "artifact": servers[p["server"]]["ddx_artifact"],
             "module_path": servers[p["server"]]["module_path"],
@@ -172,6 +196,10 @@ def render_xbps_env(spec, *, version, kernel_release, kernel_version):
         lines.append(f"{var}={shlex.quote(val)}")
 
     emit("PB_KERNEL_PROVIDES", f"{UAPI_VIRTUAL}-{uapi}_1")
+    emit(
+        "PB_KERNEL_CONFLICTS",
+        " ".join(f"{name}<{since}" for name, since in older_userspace(spec, "xbps")),
+    )
     # Userspace that talks to the kernel refuses kernels providing an older uAPI level.
     emit("PB_UAPI_CONFLICTS", f"{UAPI_VIRTUAL}<{uapi}")
     mesa = pkgs["poulsback-mesa"]
@@ -267,6 +295,9 @@ def render_apk_vars(spec, *, version, kernel_release):
         "@VERSION@": version,
         "@RELEASE@": kernel_release,
         "@COMMON_DEPENDS@": " ".join(common_deps),
+        "@KERNEL_CONFLICTS@": " ".join(
+            f"!{name}<{since}" for name, since in older_userspace(spec, "apk")
+        ),
         "@MESA_DEPENDS@": " ".join(pkgs["poulsback-mesa"]["depends"]["apk"]),
         "@MESA_DESCRIPTION@": mesa_apk["description"],
         # Versioned provides make apk swap the system Mesa set for this package.
@@ -357,6 +388,10 @@ def render_gentoo_vars(spec, *, kernel_release, kernel_version, release_id):
         "@RELEASE@": kernel_release,
         "@RELEASE_ID@": release_id,
         "@KERNEL_BASE@": kernel_release.split("-", 1)[0],
+        "@KERNEL_CONFLICTS@": " ".join(
+            ["!x11-drivers/poulsback"]  # the November 2026 release's name
+            + [f"!<{name}-{since}" for name, since in older_userspace(spec, "gentoo")]
+        ),
         "@CPU_CHECK@": ebuild_body("cpu-preinst.sh"),
         "@IUSE@": g["iuse"],
         "@REQUIRED_USE@": g["required_use"],
@@ -545,6 +580,7 @@ def main():
             p_app.add_argument("--output", required=True, type=Path)
             p_app.add_argument("--rdepend", required=True)
 
+    sub.add_parser("deb-kernel-breaks")
     p_needed = sub.add_parser("check-apk-depends")
     p_needed.add_argument("--payload", required=True, type=Path, help="APKBUILD payload directory")
 
@@ -561,6 +597,8 @@ def main():
             kernel_version=args.kernel_version,
         )
         print(json.dumps(rendered, indent=2))
+    elif args.cmd == "deb-kernel-breaks":
+        print(deb_kernel_breaks(spec))
     elif args.cmd == "xbps-env":
         rendered = render_xbps_env(
             spec,

@@ -12,7 +12,8 @@ extern "C" {
 #define POULSBACK_BO_ABI 1U
 
 /* CPU placement: write-back pages with snooped GPU access (default), or
- * write-combined pages with non-snooped GPU access. */
+ * write-combined pages with non-snooped GPU access. The CODE class takes only
+ * CPU_WC. */
 #define POULSBACK_BO_CPU_WC 1U
 /* Scanout: a KMS framebuffer may be made of it (ADDFB2). Only with CPU_WC, in
  * the GENERAL or 2D class, at most 16 MiB. */
@@ -61,6 +62,8 @@ struct poulsback_bo_create {
 #define POULSBACK_BO_FEATURE_NOSTORE_SPLIT 2U
 /* BO_CREATE takes POULSBACK_BO_VIEW_2D. */
 #define POULSBACK_BO_FEATURE_2D_VIEW 4U
+/* BO_CODE_WRITE exists, and is the CPU's only way to write a CODE BO. */
+#define POULSBACK_BO_FEATURE_CODE_WRITE 8U
 struct poulsback_bo_info {
     __u32 abi, handle, flags, bo_class;
     __u64 size, gpu_va, mmap_offset;
@@ -89,6 +92,21 @@ struct poulsback_bo_display_wait {
     __s64 timeout_ns;
     __u32 reserved[2];
 };
+/* Writes shader code into a CODE BO: `size` bytes at the user pointer `data` go to `offset`, both
+ * multiples of 8 and inside the BO, size not 0. The kernel checks each instruction before it stores
+ * it (docs/internals/kernel/memory.md, "Checked code") and stores page by page.
+ * -EINVAL with a nonzero refused_word: the instruction at BO offset refused_offset, whose high word
+ * that is, is refused; the BO pages before its page are stored, its page and the later ones are
+ * unchanged. Other errors: -EINVAL (a bad field, or not a CODE BO), -ENOENT (no BO of this driver),
+ * -EFAULT (earlier pages may be stored), -ENOMEM or -EINTR (nothing is stored), -EIO (the file's
+ * address space is held after a loss), -ENODEV (no device). The outputs are zero on input, also in a
+ * structure used again after a refusal. */
+struct poulsback_bo_code_write {
+    __u32 abi, handle;
+    __u64 offset, size, data;
+    __u64 refused_offset;
+    __u32 refused_word, reserved;
+};
 /* The mode of a lit CRTC and the pitch of the primary framebuffer that covers it, a typed
  * framebuffer preferred, else the first. The primary may be XRGB8888 or ARGB8888; format reports
  * XRGB8888. Every field but abi is zero on input, and all are zero when no CRTC qualifies. */
@@ -107,6 +125,7 @@ struct poulsback_display_info {
 #define DRM_IOCTL_PB_DISPLAY_INFO DRM_IOWR(DRM_COMMAND_BASE + 51, struct poulsback_display_info)
 #define DRM_IOCTL_PB_BO_DISPLAY_WAIT                                                               \
     DRM_IOWR(DRM_COMMAND_BASE + 56, struct poulsback_bo_display_wait)
+#define DRM_IOCTL_PB_BO_CODE_WRITE DRM_IOWR(DRM_COMMAND_BASE + 57, struct poulsback_bo_code_write)
 #if defined(__cplusplus)
 }
 #endif
