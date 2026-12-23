@@ -337,6 +337,9 @@ Rules for particular registers:
   be exactly zero; enabling samples or setting reserved bits is refused before the job
   is queued.
 - The prefix's MTE/ISP centre sample-position words remain `0x88`.
+- The pixel event's data size (`0xA60`, in groups of four dwords) must be 4 and its task
+  word (`0xA64`) `0x4FFF`, a pixel task: the user driver writes one event program shape,
+  and any other value is refused with `EINVAL` before the job is queued.
 
 The kernel derives tile, macrotile and scene words from the job's size. Kicks, resets,
 routing, DPM, code banks and enables are kernel-owned.
@@ -497,6 +500,25 @@ already holds the shared directory) nor the ISP reset pulse
 ([HW-BOOT-002](../../re/register.md)). The `BANK0` route and its directory-cache
 invalidate stay, as at every raster's end beside a TA. With no TA running it writes
 `BIF_BASE0` and the ISP reset pulse.
+
+It also leaves out the raster program's USE cache invalidate (`0xA08`), which needs the vertex tasks
+idle. The cache holds no stale code for it, whatever the TA is doing (out of memory included):
+
+1. Shader code is in CODE BOs, which the CPU writes only through `BO_CODE_WRITE`, and a client writes
+   the code of a job before its `SUBMIT`. The job keeps its BOs, so their addresses are not reused
+   before it ends. Whether the read-only page bit keeps the GPU's own writes out of a CODE BO is not
+   measured ([other writers](memory.md#checked-code)); this order does not cover such a write.
+2. A raster-only job joins the raster queue only while no TA runs. So a raster that starts during a
+   TA was in the queue before that TA started.
+3. That TA's start, which finds the queue filled, runs on the host and invalidates the USE cache
+   with the USSE idle ([TA start](#job-starts-and-register-waits)), before the queue's next raster
+   can start.
+
+A job with newer code, at a reused address too, reaches the queue only after the TA's end: its raster
+then invalidates the cache itself or starts beside a later TA, whose start did. No state is kept
+between jobs, so a reset, a power-down or a change of address space needs nothing here.
+`tests/kernel/test_poulsback_engine.c` checks the host's TA and raster kicks against this order,
+except the partial renders of a [split scene](#split-scenes).
 
 **Texturing TAs.** A TA job submitted without `POULSBACK_SUBMIT_TA_NO_TEXTURES` (its vertex
 program may sample a listed BO; the default for a client that does not know the flag) starts its

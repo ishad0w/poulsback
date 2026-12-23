@@ -56,6 +56,31 @@ static void single_sample_controls(void)
           value == 0x88);
 }
 
+/* The pixel event's data size and task word take the producer's value alone: each other
+ * bit pattern one flip away, 0 and all ones are refused and leave the slot unset. */
+static void pixel_event_words(void)
+{
+    static const struct {
+        sgx535_u32 offset, value, slot;
+    } words[] = {{0xa60, 4, 24}, {0xa64, 0x4fff, 25}};
+    for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        struct poulsback_reg_request r = {words[i].offset, words[i].value, 0, 0};
+        sgx535_u32 seen = 0, value = 0x13579bdfU;
+        CHECK(poulsback_reg_resolve(POULSBACK_REG_RASTER, &r, &seen, &value) == POULSBACK_REG_OK);
+        CHECK(value == words[i].value && seen == 1U << words[i].slot);
+        seen = 0;
+        value = 0x13579bdfU;
+        for (unsigned bit = 0; bit < 34; bit++) {
+            r.value = bit < 32 ? words[i].value ^ 1U << bit : bit == 32 ? 0 : 0xffffffffU;
+            CHECK(poulsback_reg_resolve(POULSBACK_REG_RASTER, &r, &seen, &value) ==
+                  POULSBACK_REG_BAD_VALUE);
+            CHECK(!seen && value == 0x13579bdfU);
+        }
+        CHECK(one(POULSBACK_REG_RASTER, words[i].offset, words[i].value, 1, 0x20000000, &value) ==
+              POULSBACK_REG_UNEXPECTED_BO);
+    }
+}
+
 int main(void)
 {
     /* Prefix registers and BO addresses, including a background object in a
@@ -168,6 +193,7 @@ int main(void)
 
     /* Value rules. */
     single_sample_controls();
+    pixel_event_words();
     CHECK(one(POULSBACK_REG_TA, 0x218, 0x01400000, 0, 0, &v) == POULSBACK_REG_BAD_VALUE);
     CHECK(one(POULSBACK_REG_TA, 0x204, 5, 1, 0x60000000, &v) == POULSBACK_REG_UNEXPECTED_BO);
     CHECK(one(POULSBACK_REG_TA, 0x238, 0x20001680, 0, 0, &v) == POULSBACK_REG_NEEDS_BO);

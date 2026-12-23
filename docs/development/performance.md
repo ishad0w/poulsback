@@ -38,3 +38,7 @@ The standalone [benchmark tools](../../benchmark/README.md) ship in this reposit
 them on hardware needs a supported board. A measurement describes the board and configuration
 that produced it, and the commit it measured; a number from one board says nothing about
 another.
+
+Mesa keeps linked GLSL programs on disk ([limits](../using/limits.md)), so the first run after an
+update compiles more than the second. When start time or a first frame is compared, give each side
+its own empty `MESA_SHADER_CACHE_DIR` and compare cold with cold or warm with warm.

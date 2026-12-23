@@ -288,14 +288,14 @@ bool poulsback_slab_busy(const struct poulsback_slab *s, const struct poulsback_
     return e->last_use > s->completed || ((const struct entry *)e)->pins;
 }
 int poulsback_slab_rename(struct poulsback_slab *s, struct poulsback_slab_entry **entry,
-                          uint64_t offset, uint64_t bytes)
+                          uint64_t offset, uint64_t bytes, bool zero)
 {
     struct poulsback_slab_entry *old = *entry, *renamed;
     uint64_t end = offset + bytes;
     int ret;
     if (!poulsback_slab_busy(s, old))
         return 0;
-    ret = allocate(s, (uint32_t)old->size, false, &renamed);
+    ret = allocate(s, (uint32_t)old->size, zero, &renamed);
     if (ret)
         return ret;
     memcpy(renamed->cpu, old->cpu, (size_t)(offset < old->size ? offset : old->size));

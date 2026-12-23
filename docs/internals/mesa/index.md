@@ -104,6 +104,65 @@ The vertex compiler options are one set per process, written once under `pthread
 first screen. Screens created on other threads (GLX beside EGL, two displays) therefore never
 rewrite them under a compiling context.
 
+### Program cache
+
+The screen's `get_disk_shader_cache` hands Mesa a cache for linked GLSL programs (`disk_cache`,
+`poulsback_screen.c`). The driver itself stores nothing in it.
+
+What a program found there skips and what it does not:
+
+| Work | Cached |
+| --- | --- |
+| GLSL parsing, compiling and linking, and the NIR passes st/mesa runs at link | yes |
+| `create_vs_state` and `create_fs_state`, at link for the program's first variant | no |
+| st/mesa's further variants for a state (user clip planes, two-sided colour), made at a draw | no |
+| Fixed-function and ARB assembly programs, and the shaders Mesa builds for its own blits | no |
+| Fragment bodies, epilogues and vertex links, made at a draw | no |
+
+A hit moves no work from the link to a draw: st/mesa still makes the first variant at link.
+
+The key of every entry holds:
+
+- the build id of the library the driver is in, so no build reads another's programs. A library
+  without a build id has no cache. Mesa's own helper would use the file's time instead, which two
+  builds can share;
+- the chip's name and device ID, and from Mesa the pointer size, so 32-bit and 64-bit libraries
+  share a directory;
+- `NIR_SKIP`, which drops compiler passes in a build with assertions;
+- Mesa's own inputs: the sources, the API and GLSL versions, attribute bindings, driconf options and
+  `MESA_EXTENSION_OVERRIDE`.
+
+A new option that changes what `create_vs_state` receives has to join the key. `POULSBACK_TRACE` and
+`POULSBACK_METRICS` change no program.
+
+Only a program that linked is stored, so one the link check refuses
+([fragment programs](../compiler/fragment.md)) is refused again on every run. That check does not
+run for a program from the cache, which passed it when it was stored; if memory runs out while its
+GPU program is made, its draws are skipped instead of the link failing.
+
+Mesa opens the cache with the screen: an index file of 2 MiB is made and mapped, and a background
+thread, up to four while programs wait, writes each new program to its own file (one or two
+kilobytes for an ordinary one). A directory that cannot be written and a setuid process each end in
+an ordinary compile. So does a damaged program file, which is then replaced
+([`disk-cache-damaged-entry.patch`](../../development/building.md#mesa)).
+
+Mesa's record that a source compiled needs
+[`glsl-cache-compile-key.patch`](../../development/building.md#mesa) to tell stages and APIs apart.
+
+What an application can see of the cache, besides the time:
+
+- A program from the cache has an empty info log, without the warnings of its first link.
+- `glCompileShader` reports success for a source that compiled before, and the compile runs only if
+  the link needs it. If that link is made in another context of the share group whose API refuses
+  the source, it fails; without the cache such a link succeeds.
+- Mesa reports one program binary format. `glProgramBinary` checks a binary against the library's
+  build id, the chip, `NIR_SKIP` and the pointer size, not against the API or the options it was
+  linked under.
+- EGL advertises `EGL_ANDROID_blob_cache`. An application that sets its two functions there replaces
+  the files: Mesa then reads and writes that display's programs only through them, also under
+  `MESA_SHADER_CACHE_DISABLE`. It calls them from its background threads too. Such an entry has no
+  checksum, so the application has to return what it was given.
+
 Loader symbols, source restoration and isolated packaging are covered by
 [Building](../../development/building.md#mesa) and [Tests](../../development/tests.md#graphics-apis).
 
@@ -371,8 +430,8 @@ Some names stay visible regardless:
     `poulsback-private-mip` checks that an R8 and a GR88 layer import gives one resource sampled
     with the base swizzle and no allocation (class `egl-image`).
 
-Mesa's EGL frontend sets its platform and client extension names itself; the driver advertises none
-of them.
+Mesa's EGL frontend sets its platform and client extension names itself. One of them,
+`EGL_ANDROID_blob_cache`, follows from the driver's [program cache](#program-cache).
 
 [gl-extensions.json](../../../src/gallium/mesa/poulsback/gl-extensions.json) records each name's
 state and evidence (its `egl` list the always-on EGL names), and

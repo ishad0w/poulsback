@@ -361,8 +361,8 @@ static int call(int (*ioctl)(struct drm_device *, void *, struct drm_file *), vo
     return ret;
 }
 
-/* SUBMIT: a 64x64 job on BO 1 (VDM stream 0x238 and pixel event 0xa5c), every
- * other register 0 without a BO. */
+/* SUBMIT: a 64x64 job on BO 1 (VDM stream 0x238 and pixel event 0xa5c), the pixel event's
+ * data size (0xa60) and task word (0xa64), every other register 0 without a BO. */
 static const u32 ta_offsets[] = {0x204, 0x218, 0x23c, 0x240, 0x244, 0x250, 0x238};
 static const u32 raster_offsets[] = {0x400, 0x404, 0x40c, 0x410, 0x414, 0x418, 0x41c, 0x420, 0x424,
                                      0x42c, 0x480, 0xcb0, 0x484, 0x488, 0x48c, 0x490, 0x494, 0x4c4,
@@ -391,6 +391,8 @@ static void sub_base(struct sub *s)
         s->raster[i].offset = raster_offsets[i];
     s->ta[6].bo = 1;
     s->raster[23].bo = 1;
+    s->raster[24].value = 4;
+    s->raster[25].value = 0x4fff;
 }
 static int sub_call(struct sub *s)
 {
@@ -443,6 +445,8 @@ EDIT(s_raster_short, s->a.raster_reg_count--)
 EDIT(s_raster_many, s->a.raster_reg_count = POULSBACK_REG_RASTER_SLOTS + 1)
 EDIT(s_raster_aa, s->raster[9].value = 1)
 EDIT(s_raster_pixel_align, s->raster[23].bo_offset = 8)
+EDIT(s_raster_pixel_size, s->raster[24].value = 0)
+EDIT(s_raster_pixel_word, s->raster[25].value = 0x5fff)
 EDIT(s_zls_nobo_value, s->raster[12].value = 1)
 EDIT(s_zls_fits, (s->a.bo_count = 2, s->bos[1] = (struct poulsback_submit_bo){6, 0},
                   s->a.width = s->a.height = 16, s->raster[11].bo = 2, s->raster[12].bo = 2))
@@ -607,6 +611,8 @@ static const struct srow {
     {"raster 27 registers", s_raster_many, -EINVAL},
     {"3D_AA_MODE", s_raster_aa, -EINVAL},
     {"pixel event misaligned", s_raster_pixel_align, -EINVAL},
+    {"pixel event data size", s_raster_pixel_size, -EINVAL},
+    {"pixel event task word", s_raster_pixel_word, -EINVAL},
     {"ZLS base value without a BO", s_zls_nobo_value, -EINVAL},
     {"ZLS base fits", s_zls_fits, 0},
     {"ZLS base too small", s_zls_small, -EINVAL},

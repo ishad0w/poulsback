@@ -81,7 +81,7 @@ ledger cap multi_draw_indirect_partial_stride true
 ledger cap fs_position_is_sysval false
 ledger cap fs_point_is_sysval false
 ledger cap fs_face_is_integer_sysval false
-ledger cap invalidate_buffer false
+ledger cap invalidate_buffer true
 ledger cap generate_mipmap true
 ledger cap string_marker false
 ledger cap surface_no_compress false

@@ -1287,6 +1287,8 @@ Each patch starts with a `Description` line and a `Forwarded` line:
 | `arb-instruction-limit.patch` | an ARB vertex or fragment program longer than `MAX_PROGRAM_INSTRUCTIONS_ARB` fails to load | no |
 | `s3tc-srgb-fallback.patch` | decodes sRGB S3TC on upload when the driver has S3TC but not its sRGB formats | no |
 | `backbuffer-size-limit.patch` | lets a window's back buffer past DRI image creation's 2048 texture limit | not-needed |
+| `glsl-cache-compile-key.patch` | keys the on-disk cache's "this source compiled" record by stage, API, versions and options too, and fails the link when a compile it skipped fails there | no |
+| `disk-cache-damaged-entry.patch` | removes a damaged entry of the on-disk cache, so that it is written again | no |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1406,6 +1408,20 @@ window wider or taller than 2048 got no back buffer and drew nothing.
 The driver's resource creation bounds such a buffer (up to 4064 × 4095 and 16 MiB, what the 2D core
 moves, drawn through a stage: [wide window stage](../internals/mesa/frames.md#wide-window-stage)).
 Every other image keeps the 2048 limit.
+
+`glsl-cache-compile-key.patch` (Mesa's GLSL front end) adds the stage, the API,
+the GL and GLSL versions, `MESA_EXTENSION_OVERRIDE` and the driconf options to the key under which
+Mesa's [program cache](../internals/mesa/index.md#program-cache) records that a source compiled.
+Upstream hashes the source alone, so a fragment shader that GL accepts was reported compiled in an
+OpenGL ES context that must refuse it, and linking it crashed.
+
+A compile that the record skipped runs at link when the program is not in the cache. It can fail
+there, because the link may be in another context of the share group than the compile. With the patch
+that is a failed link with a message; upstream links the missing shader and crashes.
+
+`disk-cache-damaged-entry.patch` (Mesa's `disk_cache_os.c`) removes a program file whose header,
+checksum or compressed data is wrong. Upstream ignores such a file and never writes over an existing
+one, so that program missed the cache in every later run.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

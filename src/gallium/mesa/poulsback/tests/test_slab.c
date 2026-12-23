@@ -293,12 +293,12 @@ static void rename_cases(void)
     memset(e->cpu, 0x11, 10000);
     /* Idle storage is written in place. */
     old = e;
-    CHECK(!poulsback_slab_rename(s, &e, 100, 50) && e == old && fake_allocs == 1);
+    CHECK(!poulsback_slab_rename(s, &e, 100, 50, false) && e == old && fake_allocs == 1);
     /* A range write into busy storage: new storage with every other byte;
      * the old storage stays readable until its job completes. */
     poulsback_slab_use(e, 7);
     old_bytes = e->cpu;
-    CHECK(!poulsback_slab_rename(s, &e, 100, 50) && e != old);
+    CHECK(!poulsback_slab_rename(s, &e, 100, 50, false) && e != old);
     described(e, 10000);
     CHECK(!poulsback_slab_busy(s, e) && e->handle == old->handle);
     CHECK(filled(e->cpu, 100, 0x11) && filled(e->cpu + 150, 10000 - 150, 0x11));
@@ -306,10 +306,10 @@ static void rename_cases(void)
     /* A write that reaches the end, and a whole discard. */
     memset(e->cpu, 0x22, 10000);
     poulsback_slab_use(e, 8);
-    CHECK(!poulsback_slab_rename(s, &e, 9990, 10) && filled(e->cpu, 9990, 0x22));
+    CHECK(!poulsback_slab_rename(s, &e, 9990, 10, false) && filled(e->cpu, 9990, 0x22));
     poulsback_slab_use(e, 8);
     old = e;
-    CHECK(!poulsback_slab_rename(s, &e, 0, 10000) && e != old);
+    CHECK(!poulsback_slab_rename(s, &e, 0, 10000, false) && e != old);
     /* The three old storages and e fill the slab from 0; the rest is taken,
      * so a rename needs a new BO. When that fails the busy storage stays. */
     CHECK(fake_live == 1 && e->offset == 3u * round_up(10000, ALIGN));
@@ -320,11 +320,11 @@ static void rename_cases(void)
     old = e;
     allocs = fake_allocs;
     fail_alloc = -ENOMEM;
-    CHECK(poulsback_slab_rename(s, &e, 0, 1) == -ENOMEM && e == old);
+    CHECK(poulsback_slab_rename(s, &e, 0, 1, false) == -ENOMEM && e == old);
     CHECK(fake_allocs == allocs && fake_live == 1);
     CHECK(poulsback_slab_busy(s, e) && filled(e->cpu, 10000, 0x33));
     /* With BOs to be had, the rename takes a new slab. */
-    CHECK(!poulsback_slab_rename(s, &e, 0, 1) && e != old && fake_live == 2);
+    CHECK(!poulsback_slab_rename(s, &e, 0, 1, false) && e != old && fake_live == 2);
     CHECK(filled(e->cpu + 1, 9999, 0x33));
     /* Everything kept for jobs 7 to 9 goes once they completed: the first
      * slab then holds rest alone. */
@@ -336,6 +336,25 @@ static void rename_cases(void)
     poulsback_slab_free(s, rest);
     CHECK(fake_live == 2);
     destroy(s);
+}
+
+/* A whole discard whose new storage is space that another buffer has filled: with ZERO nothing of it
+ * is left, without it the bytes are still there. */
+static void rename_zero(void)
+{
+    for (unsigned zero = 0; zero < 2; zero++) {
+        struct poulsback_slab *s = create();
+        struct poulsback_slab_entry *filler = alloc(s, 700), *e = alloc(s, 700);
+        const uint8_t *space = filler->cpu;
+        memset(filler->cpu, 0x44, 700);
+        poulsback_slab_use(e, 1);
+        poulsback_slab_free(s, filler);
+        CHECK(!poulsback_slab_rename(s, &e, 0, 700, zero) && e->cpu == space);
+        CHECK(filled(e->cpu, 700, zero ? 0 : 0x44));
+        poulsback_slab_free(s, e);
+        poulsback_slab_complete(s, 1);
+        destroy(s);
+    }
 }
 
 /* A failed BO allocation changes nothing. */
@@ -507,7 +526,7 @@ static void random_run(void)
                 memcpy(old.bytes, m->bytes, (size_t)before->size);
                 keep(&old);
             }
-            CHECK(!poulsback_slab_rename(s, &m->e, offset, bytes));
+            CHECK(!poulsback_slab_rename(s, &m->e, offset, bytes, false));
             CHECK((m->e != before) == was_busy && !poulsback_slab_busy(s, m->e));
             if (was_busy) {
                 described(m->e, before->size);
@@ -690,6 +709,7 @@ int main(void)
     pinned();
     repeated();
     rename_cases();
+    rename_zero();
     failure();
     random_run();
     printf("poulsback-slab: placement, reuse, retention, busy, pins, repeated reports, rename, "

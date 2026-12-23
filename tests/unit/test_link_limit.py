@@ -28,7 +28,7 @@ CONSTRUCTS = {
         "not 32-bit", "output form", "output other than COLOR0 and depth", "return",
         "sampler dimension", "scratch access", "scratch stride", "shadow texture form",
         "texture LOD", "texture form", "texture op", "texture size query", "texture source",
-        "the backend", "value not translated", "vector ALU",
+        "no reason from the compiler", "value not translated", "vector ALU",
     },
     "vertex": {
         "a texel in a branch condition", "bit size", "constant index", "constant size",
@@ -103,7 +103,30 @@ def limits():
     return set(LITERAL.findall(table))
 
 
+def literals(text):
+    """Every string of TEXT's code, its adjacent literals joined."""
+    code = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return [
+        "".join(LITERAL.findall(m.group()))
+        for m in re.finditer(r'(?:"(?:[^"\\\n]|\\.)*"\s*)+', code)
+    ]
+
+
 class LinkLimitTests(unittest.TestCase):
+    def test_no_reason_is_cut_in_a_debug_message(self):
+        """No string that may be a reason is longer than the skip message's buffer leaves it."""
+        size = re.search(
+            r"void poulsback_context_debug_skip\([^{]*\{\s*char text\[(\d+)\];",
+            read("src/gallium/mesa/poulsback/poulsback_context.c"),
+        )
+        room = int(size.group(1)) - len("clear skipped: ") - 1
+        mesa = ROOT / "src/gallium/mesa/poulsback"
+        paths = [mesa / "poulsback_fragment.c", mesa / "poulsback_vertex.c"]
+        paths += [*mesa.glob("poulsback_context*.c"), *(ROOT / "src/compiler").glob("*.c")]
+        found = [s for path in paths for s in literals(path.read_text())]
+        self.assertGreater(max(map(len, found)), 128)  # the scan joins the long ones
+        self.assertEqual([s for s in found if len(s) > room], [])
+
     def test_every_creation_reason_is_classified(self):
         limit = limits()
         for stage, found in emitted().items():

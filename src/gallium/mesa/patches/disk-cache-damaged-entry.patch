@@ -1,0 +1,20 @@
+Description: Upstream candidate (driver-agnostic): the on-disk cache removes an entry whose header, checksum or compressed data is wrong. The writer leaves an existing file alone, so a damaged entry was a miss in every later run.
+Forwarded: no
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -730,8 +730,14 @@
+ 
+     uint8_t *uncompressed_data =
+        parse_and_validate_cache_item(cache, data, sb.st_size, size);
+-   if (!uncompressed_data)
++   if (!uncompressed_data) {
++      /* An existing file is never written again, so a damaged one would be a
++       * miss for good.
++       */
++      disk_cache_evict_item(cache, filename);
++      filename = NULL;
+       goto fail;
++   }
+ 
+    free(data);
+    free(filename);

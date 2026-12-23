@@ -54,6 +54,8 @@ and device.
 | <a id="hw-addr-007--late-ta-requester-access"></a>HW-ADDR-007 | Late TA-requester access | T | [Address domains](../hardware/memory.md#requester-routing) |
 | <a id="hw-addr-008--edm-protected-pages"></a>HW-ADDR-008 | EDM-protected pages | T | [Address domains](../hardware/memory.md#resident-program-protection) |
 | <a id="hw-addr-009--read-only-pages"></a>HW-ADDR-009 | Read-only pages: the PTE bit's meaning | H | [Address domains](../hardware/memory.md#read-only-pages) |
+| <a id="hw-addr-010--fault-causes"></a>HW-ADDR-010 | Fault status bit 14 set: no valid page | T | [Address domains](../hardware/memory.md#fault-causes) |
+| <a id="hw-addr-h001"></a>HW-ADDR-H001 | Fault status bit 14 clear with a requester bit set: the page refused the access | H | [Address domains](../hardware/memory.md#fault-causes) |
 | <a id="hw-2d-001--rectangle-sizes"></a>HW-2D-001 | Rectangle sizes and ROP coverage | T | [Native 2D](../hardware/2d.md#rectangle-execution) |
 | <a id="hw-2d-002--signed-stride"></a>HW-2D-002 | Signed stride and encoder bounds | S | [Native 2D](../hardware/2d.md#general-raster-interface) |
 | <a id="hw-2d-003--per-command-ordering"></a>HW-2D-003 | Per-command ordering | T | [Native 2D](../hardware/2d.md#command-visibility-and-completion) |

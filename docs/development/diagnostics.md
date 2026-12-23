@@ -100,7 +100,19 @@ Refusals also report their origin, in every build and with no variable:
 - at exit one `poulsback: refused N times with errno E in this client` per errno that repeated.
 
 A skipped draw or clear names its reason once per fragment CSO (`poulsback: draw skipped: REASON`),
-a skipped blit when the reason differs from the context's previous one. At exit:
+a skipped blit when the reason differs from the context's previous one.
+
+An application that turns on `GL_DEBUG_OUTPUT` (`GL_KHR_debug`) gets the same text as a debug
+message of source API, type OTHER and severity NOTIFICATION: in its callback, or in the message log
+without one. The type is not ERROR, because no GL error is set and X servers log ERROR messages as GL
+errors. Each distinct text is sent once per context and at most 16 are, so a skip in every frame does
+not flood it; a skip made while debug output is off is not sent later. No link result changes.
+
+The driver may draw a call later than the application made it
+([open calls](../internals/mesa/draw-state.md#open-calls)), so the message can arrive during a later
+GL call, with `GL_DEBUG_OUTPUT_SYNCHRONOUS` too. The driver's own teardown of a context sends none.
+
+At exit:
 
 - `poulsback: skipped_draws N in this client` (and the other skip counters of the metrics table
   below) gives every skip's count;
@@ -217,7 +229,7 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
 | `mask_objects`, `mask_pixels` | Their mask objects and the pixels those cover, once per emitted operation: entering a cut from the whole target unsets the whole target and sets the cut, leaving it sets the whole target again, so each object over the whole target costs about a full-screen ISP pass |
 | `colour_loads_draw`, `colour_loads_sampled`, `colour_loads_covered` | Frame parts whose colour the job loads from the target: by a load draw; by the sampled background; and none, because the part's first draw writes every pixel ([covering first draw](../internals/mesa/frames.md#covering-first-draw)) |
 | `colour_chained_draws` | Every GPU draw whose pixel program packs COL0 under a chained colour word (two SOP2s, scaled by at most 2), such as Quake's view model (GL_ADD after a MODULATE unit) and Quake 3's lightmapped surfaces (two MODULATE units; [compiler](../internals/compiler/fragment.md)) |
-| `fog_draws` | GPU draws whose program has the fog shape the compiler recognises (C f + F (1 - f) after the colour, as st's fog lowering gives it; fogged programs outside that shape are not counted) |
+| `fog_draws` | GPU draws whose program has the fog shape the compiler recognises (C f + F (1 - f) after the colour, as st's fog lowering gives it, or GLSL's `mix()` of the two with a clamped factor; fogged programs outside that shape are not counted) |
 | `fog_byte_draws` | of those, draws whose program blends the fog in bytes (fog colour in [0, 1]; [compiler](../internals/compiler/index.md)) |
 | `open_joins`, `open_kept`, `open_vb_absorbed` | [Calls of one state](../internals/mesa/draw-state.md#open-calls): calls that joined the open calls; state calls that left the bound state as it was and returned before ending them; vertex-buffer calls taken into them (every buffer moved by the same whole number of vertices, or user pointers into open calls of user pointers) |
 | `open_vb_closed_buffers`, `open_vb_closed_stride`, `open_vb_closed_back`, `open_vb_closed_span` | vertex-buffer calls that ended the open calls instead: another count, buffer or a user pointer; an offset that is no whole number of the same vertices; offsets moved back; and a vertex-buffer call or a join the summed shift would take past 32 bits |

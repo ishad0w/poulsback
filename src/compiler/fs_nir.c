@@ -842,7 +842,8 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
      * which the driver does not use, is not served. */
     if (has_indexed_uniform(s)) {
         bool selects = false;
-        NIR_PASS(selects, s, uniform_selects, a->uniform_selects);
+        NIR_PASS(selects, s, uniform_selects, a->uniform_selects ? READS_ALL : READS_INTEGER, false,
+                 NULL);
         if (selects)
             optimize(s, preserve_loops);
     }

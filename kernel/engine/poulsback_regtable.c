@@ -4,16 +4,18 @@
 #include "poulsback_regtable.h"
 #include "poulsback_vm_layout.h"
 
-/* Value rules. PLAIN: bits outside `mask` must be zero. VA: the BO address, aligned to `align`.
- * VA_LOW28 / VA_HIGH4: the low 28 or high 4 bits of a BO address ORed with the value, whose bits
- * must lie in `mask`; a zero value without a BO means "unused". BGOBJ: BGOBJTAG, TSPDATASIZE (bits
- * 29:24) from the value and the vertex pointer (bits 23:0) from a 16-byte aligned PARAMETER BO
- * address, in 16-byte units from the 3D request base; zero without a BO means no background. */
-enum rule { PLAIN, VA, VA_LOW28, VA_HIGH4, BGOBJ };
+/* Value rules. PLAIN: bits outside `mask` must be zero. EXACT: only the value given in the mask's
+ * place. VA: the BO address, aligned to `align`. VA_LOW28 / VA_HIGH4: the low 28 or high 4 bits of a
+ * BO address ORed with the value, whose bits must lie in `mask`; a zero value without a BO means
+ * "unused". BGOBJ: BGOBJTAG, TSPDATASIZE (bits 29:24) from the value and the vertex pointer (bits
+ * 23:0) from a 16-byte aligned PARAMETER BO address, in 16-byte units from the 3D request base; zero
+ * without a BO means no background. */
+enum rule { PLAIN, EXACT, VA, VA_LOW28, VA_HIGH4, BGOBJ };
 #define BGOBJ_TSPDATASIZE 0x3f000000U
 #define TA_WORD(offset) {POULSBACK_REG_TA, (offset), PLAIN, 0xffffffffU}
 #define RASTER_WORD(offset) {POULSBACK_REG_RASTER, (offset), PLAIN, 0xffffffffU}
 #define RASTER_ZERO(offset) {POULSBACK_REG_RASTER, (offset), PLAIN, 0}
+#define RASTER_EXACT(offset, value) {POULSBACK_REG_RASTER, (offset), EXACT, (value)}
 
 static const struct entry {
 	sgx535_u32 phase, offset, rule, mask_or_align;
@@ -50,8 +52,8 @@ static const struct entry {
 	RASTER_WORD(0x4dc),
 	RASTER_WORD(0x800),
 	{POULSBACK_REG_RASTER, 0xa5c, VA, 16},
-	RASTER_WORD(0xa60),
-	RASTER_WORD(0xa64),
+	RASTER_EXACT(0xa60, 4),	     /* the pixel event program's data size */
+	RASTER_EXACT(0xa64, 0x4fff), /* its task word: a pixel task */
 };
 _Static_assert(sizeof(table) / sizeof(table[0]) ==
 		       POULSBACK_REG_TA_SLOTS + POULSBACK_REG_RASTER_SLOTS,
@@ -81,9 +83,10 @@ enum poulsback_reg_status poulsback_reg_resolve(sgx535_u32 phase,
 		return POULSBACK_REG_DUPLICATE;
 	switch (e->rule) {
 	case PLAIN:
+	case EXACT:
 		if (r->has_va)
 			return POULSBACK_REG_UNEXPECTED_BO;
-		if (r->value & ~e->mask_or_align)
+		if (e->rule == EXACT ? r->value != e->mask_or_align : r->value & ~e->mask_or_align)
 			return POULSBACK_REG_BAD_VALUE;
 		*value = r->value;
 		break;

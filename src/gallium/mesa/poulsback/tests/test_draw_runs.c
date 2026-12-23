@@ -24,7 +24,7 @@
  * and an error that stops the context ends the open draw;
  * draw()'s answers to a call's arguments over an open call (indirect, instanced or no list
  * primitive, no vertex, a span past 32 bits); the context flags creation takes (robust buffer
- * access) and refuses;
+ * access) and refuses; the message of a skipped draw to GL's debug output, once per reason;
  * a state change that bypasses ctx stops a self-check build; the buffer map hooks (an
  * unsynchronized map keeps the draw open unless it reads the buffer, any other ends it; no open
  * call is drawn from bytes an open transfer maps), invalidate_resource and flush_resource draw the
@@ -198,6 +198,8 @@ void fake_loop_truncated(const char *program);
 #undef poulsback_context_box_texture
 #undef poulsback_context_stride_bias_texture
 #undef poulsback_context_bias_texture
+void fake_buffer_invalidate(struct pipe_context *, struct pipe_resource *);
+#define poulsback_resource_buffer_invalidate fake_buffer_invalidate
 #include "poulsback_context_state.c"
 
 #include <signal.h>
@@ -1516,6 +1518,74 @@ static void argument_outcomes(struct poulsback_context *c)
     drawing = NULL;
 }
 
+static struct {
+    unsigned count;
+    enum util_debug_type type;
+    char text[160];
+} message;
+static void take_message(void *data, unsigned *id, enum util_debug_type type, const char *fmt,
+                         va_list args)
+{
+    CHECK(data == &message && id);
+    message.count++, message.type = type;
+    vsnprintf(message.text, sizeof(message.text), fmt, args);
+}
+/* GL's debug output (set_debug_callback), whose type CONFORMANCE is no GL error to its reader: the
+ * first skipped draw of each reason sends one message naming it, however often it repeats and
+ * whichever program draws; a drawn call sends none, nor does a context without a callback or one
+ * whose callback is taken away; a callback set again hears only of new reasons; and a context
+ * sends at most 16. */
+static void debug_messages(struct poulsback_context *c)
+{
+    static const struct pipe_draw_indirect_info indirect;
+    static struct poulsback_context hooks;
+    const struct util_debug_callback cb = {.debug_message = take_message, .data = &message};
+    const struct pipe_draw_start_count_bias d = {4, 4, 0};
+    const struct pipe_draw_info polygon = {.mode = MESA_PRIM_POLYGON, .instance_count = 1};
+    struct pipe_draw_info instanced = polygon;
+    instanced.instance_count = 2;
+    poulsback_context_state_init(&hooks);
+    CHECK(hooks.base.set_debug_callback);
+    if (!hooks.base.set_debug_callback)
+        return;
+    c->base.set_debug_callback = hooks.base.set_debug_callback;
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    reset(c);
+    draw(&c->base, &polygon, 0, &indirect, NULL, 1);
+    CHECK(!message.count);
+    c->base.set_debug_callback(&c->base, &cb);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    hook(c);
+    CHECK(got.draws == 1 && !message.count);
+    for (unsigned k = 0; k < 3; k++) {
+        states[FS].u.fs.skipped = NULL; /* another program */
+        draw(&c->base, &polygon, 0, &indirect, NULL, 1);
+        CHECK(message.count == 1 && message.type == UTIL_DEBUG_TYPE_CONFORMANCE &&
+              !strcmp(message.text, "draw skipped: an indirect draw"));
+    }
+    c->base.set_debug_callback(&c->base, NULL);
+    draw(&c->base, &instanced, 0, NULL, &d, 1);
+    CHECK(message.count == 1);
+    c->base.set_debug_callback(&c->base, &cb);
+    draw(&c->base, &polygon, 0, &indirect, NULL, 1);
+    CHECK(message.count == 1);
+    draw(&c->base, &instanced, 0, NULL, &d, 1);
+    CHECK(message.count == 2 && strstr(message.text, "draw skipped: instancing"));
+    for (unsigned k = 0; k < 40; k++) {
+        char why[16];
+        snprintf(why, sizeof(why), "reason %u", k % 20);
+        c->refusal = why;
+        poulsback_context_outcome(c, -EOPNOTSUPP, "draw");
+    }
+    CHECK(message.count == 16 && !strcmp(message.text, "draw skipped: reason 13") && !c->error);
+    c->base.set_debug_callback(&c->base, NULL);
+    c->refusal = NULL;
+    states[FS].u.fs.skipped = NULL;
+    drawing = NULL;
+}
+
 /* The context flags poulsback_context_create takes: robust buffer access (the screen's reset
  * query lets dri pass it), alone and with debug and lose-context-on-reset, goes on to make the
  * render (the fake's refusal ends the creation there); a flag it does not know is refused
@@ -1551,6 +1621,14 @@ static void *fake_buffer_map(struct pipe_context *p, struct pipe_resource *r, un
     return bytes;
 }
 static struct pipe_resource buffer = {.target = PIPE_BUFFER, .width0 = 64};
+/* the storage may change here, so the open calls that read it are drawn by now */
+static unsigned invalidates;
+void fake_buffer_invalidate(struct pipe_context *p, struct pipe_resource *r)
+{
+    const struct poulsback_context *c = (const struct poulsback_context *)p;
+    CHECK(r == &buffer && !c->open.count && got.draws == 1);
+    invalidates++;
+}
 /* Two open calls, then one hook: whether the open draw is still open after it. */
 static bool stays_open(struct poulsback_context *c, unsigned usage, int hook_kind)
 {
@@ -1596,8 +1674,13 @@ static void close_points(struct poulsback_context *c)
                       0));
     CHECK(!stays_open(c, PIPE_MAP_WRITE, 0));
     CHECK(!stays_open(c, PIPE_MAP_READ, 0));
-    CHECK(!stays_open(c, 0, 1));
-    CHECK(!stays_open(c, 0, 2));
+    invalidates = 0;
+    CHECK(!stays_open(c, 0, 1) && invalidates == 1);
+    CHECK(!stays_open(c, 0, 2) && invalidates == 1);
+    /* a depth texture is no buffer */
+    struct pipe_resource depth = {.target = PIPE_TEXTURE_2D};
+    c->base.invalidate_resource(&c->base, &depth);
+    CHECK(invalidates == 1);
     /* a map of the bytes the open calls fetch from their vertex buffer: drawn first, before it
      * maps them (fake_elements_prepare) */
     struct pipe_vertex_element *e = &c->bound[ELEMENTS]->u.ve.element[0];
@@ -3453,6 +3536,7 @@ int main(void)
     open_user(c);
     open_refusals(c);
     argument_outcomes(c);
+    debug_messages(c);
     context_flags();
     close_points(c);
     open_maps(c);

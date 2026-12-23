@@ -3285,10 +3285,14 @@ static bool product_term(const struct emitter *e, uint16_t x, uint16_t y, bool t
     out->n = (uint8_t)m;
     return m > 0;
 }
-static bool byte_term(const struct emitter *e, uint16_t x, unsigned k, struct byte_term *out)
+/* FUSED: X is an FMAD that stands for its product alone (struct fog_shape). */
+static bool byte_term(const struct emitter *e, uint16_t x, bool fused, unsigned k,
+                      struct byte_term *out)
 {
     const uint16_t y = unsaturated(e->ir, x);
     const struct sgx535_fs_instruction *in = &e->ir[y];
+    if (fused)
+        return product_term(e, in->src[0], in->src[1], true, k, out);
     if (in->op == SGX535_FS_MAD) {
         struct byte_source added;
         if (in->mod[0] || in->mod[1] || in->mod[2] || !byte_source(e, in->src[2], k, &added) ||
@@ -3411,13 +3415,15 @@ static bool byte_chain(const struct byte_term term[4], uint32_t src1, uint32_t s
 }
 /* ---- GL's fog after a colour of bytes ------------------------------------------------------- */
 
-/* Mesa's fog lowering (st_nir_lower_fog) on COLOR0: R, G and B are C f + F (1 - f), the alpha C's.
- * F is a vec4 uniform's channels, f one clamped F32 scalar of varyings, uniforms and arithmetic
- * (docs/internals/compiler/fragment.md#matched-shape). COLOUR: C's four values; FOG: F's uniforms;
- * G: f without its clamp, which PCKU8F32 applies. */
+/* Mesa's fog lowering (st_nir_lower_fog) on COLOR0, or a mix(): R, G and B are C f + F (1 - f), the
+ * alpha C's. F is three dwords of a uniform, f one clamped F32 scalar of varyings, uniforms and
+ * arithmetic (docs/internals/compiler/fragment.md#matched-shape). COLOUR: C's four values, a FUSED
+ * one an FMAD whose product alone is C; FOG: F's uniforms; G: f without its clamp, which PCKU8F32
+ * applies; SWAPPED: f weighs F, and 1 - f C. */
 struct fog_shape {
     uint16_t colour[4], fog[3], f, g;
     int32_t base;
+    bool fused[3], swapped;
 };
 static bool is_one(const struct sgx535_fs_instruction *ir, uint16_t v)
 {
@@ -3434,6 +3440,10 @@ static uint16_t one_minus(const struct sgx535_fs_instruction *ir, uint32_t count
             return in->src[1 - j];
     return NO_REG;
 }
+static bool fog_channel(const struct sgx535_fs_instruction *ir, uint16_t v)
+{
+    return ir[v].op == SGX535_FS_UNIFORM && !ir[v].comp;
+}
 /* F's channel times 1 - f, in either order. */
 static bool fog_term(const struct sgx535_fs_instruction *ir, uint32_t count, uint16_t v,
                      uint16_t *uniform, uint16_t *f)
@@ -3443,7 +3453,7 @@ static bool fog_term(const struct sgx535_fs_instruction *ir, uint32_t count, uin
         return false;
     for (unsigned j = 0; j < 2; j++) {
         const uint16_t u = in->src[j], g = one_minus(ir, count, in->src[1 - j]);
-        if (u < count && g != NO_REG && ir[u].op == SGX535_FS_UNIFORM && !ir[u].comp) {
+        if (u < count && g != NO_REG && fog_channel(ir, u)) {
             *uniform = u, *f = g;
             return true;
         }
@@ -3458,6 +3468,49 @@ static uint16_t times(const struct sgx535_fs_instruction *ir, uint32_t count, ui
     if (v >= count || in->op != SGX535_FS_MUL || in->mod[0] || in->mod[1])
         return NO_REG;
     return in->src[1] == f ? in->src[0] : in->src[0] == f ? in->src[1] : NO_REG;
+}
+/* D = X - Z: X, or D itself where X is a product fused with the subtraction (FUSED), else NO_REG. */
+static uint16_t minuend(const struct sgx535_fs_instruction *ir, uint16_t d, uint16_t z, bool *fused)
+{
+    const struct sgx535_fs_instruction *in = &ir[d];
+    *fused = in->op == SGX535_FS_MAD;
+    if (*fused)
+        return in->src[2] == z && in->mod[2] == SGX535_USE_NEG && !in->mod[0] && !in->mod[1]
+                   ? d
+                   : NO_REG;
+    for (unsigned j = 0; in->op == SGX535_FS_ADD && j < 2; j++)
+        if (in->src[j] == z && in->mod[j] == SGX535_USE_NEG && !in->mod[1 - j])
+            return in->src[1 - j];
+    return NO_REG;
+}
+/* V = mix(F, C, f), F + f (C - F), or mix(C, F, f), C + f (F - C) (SWAPPED): C, else NO_REG. Where
+ * C is a product FUSED with a sum, that FMAD stands for it. */
+static uint16_t fog_mix(const struct sgx535_fs_instruction *ir, uint16_t v, uint16_t *uniform,
+                        uint16_t *f, bool *fused, bool *swapped)
+{
+    const struct sgx535_fs_instruction *in = &ir[v];
+    if (in->op != SGX535_FS_MAD || in->mod[0] || in->mod[1] || in->mod[2])
+        return NO_REG;
+    const uint16_t z = in->src[2];
+    for (unsigned j = 0; j < 2; j++) {
+        const uint16_t x = minuend(ir, in->src[1 - j], z, fused);
+        *swapped = !fog_channel(ir, z);
+        *uniform = *swapped ? x : z, *f = in->src[j];
+        if (x != NO_REG && fog_channel(ir, *uniform))
+            return *swapped ? z : x;
+    }
+    /* C = a b: a b + f (F - a b), its sum and its difference both fused */
+    *fused = *swapped = true;
+    for (unsigned j = 0; ir[z].op == SGX535_FS_MUL && !ir[z].mod[0] && !ir[z].mod[1] && j < 2;
+         j++) {
+        const struct sgx535_fs_instruction *d = &ir[ir[z].src[1 - j]];
+        *uniform = d->src[2], *f = ir[z].src[j];
+        if (d->op == SGX535_FS_MAD && d->src[0] == in->src[0] && d->src[1] == in->src[1] &&
+            (d->mod[0] ^ d->mod[1]) == SGX535_USE_NEG && !(d->mod[0] & d->mod[1]) && !d->mod[2] &&
+            fog_channel(ir, *uniform))
+            return v;
+    }
+    return NO_REG;
 }
 /* Whether V is a scalar of varyings, uniforms, constants and arithmetic (no texel, no flow). */
 static bool fog_factor(const struct sgx535_fs_instruction *ir, uint32_t count, uint16_t v,
@@ -3498,6 +3551,8 @@ static bool fog_shape(const struct sgx535_fs_instruction *ir, uint32_t count, st
     for (unsigned k = 0; k < 3; k++) {
         const struct sgx535_fs_instruction *in = output[k] < count ? &ir[output[k]] : NULL;
         uint16_t uniform = NO_REG, c = NO_REG, g = NO_REG;
+        bool swapped = false;
+        out->fused[k] = false;
         if (in && in->op == SGX535_FS_ADD && !in->mod[0] && !in->mod[1]) {
             for (unsigned j = 0; j < 2 && c == NO_REG; j++)
                 if (fog_term(ir, count, in->src[j], &uniform, &g))
@@ -3505,10 +3560,16 @@ static bool fog_shape(const struct sgx535_fs_instruction *ir, uint32_t count, st
         } else if (in && in->op == SGX535_FS_MAD && !in->mod[0] && !in->mod[1] && !in->mod[2] &&
                    fog_term(ir, count, in->src[2], &uniform, &g))
             c = in->src[1] == g ? in->src[0] : in->src[0] == g ? in->src[1] : NO_REG;
-        if (c == NO_REG || (k && g != f) ||
+        else if (in &&
+                 (c = fog_mix(ir, output[k], &uniform, &g, &out->fused[k], &swapped)) != NO_REG) {
+            const uint16_t rest = one_minus(ir, count, g);
+            if (rest != NO_REG) /* the factor is 1 - f */
+                g = rest, swapped = !swapped;
+        }
+        if (c == NO_REG || (k && (g != f || swapped != out->swapped)) ||
             (k && (int32_t)ir[uniform].index != out->base + (int32_t)k) || ir[uniform].index < k)
             return false;
-        f = g;
+        f = g, out->swapped = swapped;
         out->base = (int32_t)(ir[uniform].index - k);
         out->colour[k] = c, out->fog[k] = uniform;
     }
@@ -3999,7 +4060,7 @@ static bool color_word(struct emitter *e, const struct fog_shape *fog)
         }
     }
     for (unsigned k = 0; k < 3; k++)
-        if (output[k] == NO_REG || !byte_term(e, output[k], k, &term[k]))
+        if (output[k] == NO_REG || !byte_term(e, output[k], fog && fog->fused[k], k, &term[k]))
             return false;
     /* Fog blends the colour GL has. A scaled product or a sum can pass 1 and its SOP2 cuts it at 1
      * before the blend, which is GL's value only where the IR clamps it there; a colour sum, an ARB
@@ -4016,7 +4077,7 @@ static bool color_word(struct emitter *e, const struct fog_shape *fog)
             if (term[k].f[n].id != term[0].f[n].id)
                 return false;
     }
-    if (output[3] != NO_REG && byte_term(e, output[3], 3, &term[3]) &&
+    if (output[3] != NO_REG && byte_term(e, output[3], false, 3, &term[3]) &&
         color_bytes(e, term, true, false))
         return true;
     /* With COLOR0's alpha unread R's term takes its place, which needs one source fewer. Without
@@ -4100,6 +4161,7 @@ static bool fog_body(struct emitter *e, const struct fog_shape *fog)
                                                      .src = {none, pair[k][0], pair[k][1]}}))
             return false;
     e->out->fog = 1;
+    e->out->fog_swapped = fog->swapped;
     e->out->fog_src = TEMP(t);
     return true;
 }
@@ -4157,7 +4219,8 @@ static int32_t color_uniform(const struct sgx535_fs_instruction *ir, uint32_t co
                 !product_leaves(ir, count, t->src[0], 0, leaf, &n, &scale) ||
                 !product_leaves(ir, count, t->src[1], 0, leaf, &n, &scale))
                 n = 0, leaf[n++] = t->src[0], leaf[n++] = t->src[1];
-            leaf[n++] = t->src[2];
+            if (!fogged || in->index > 2 || !fog.fused[in->index]) /* else the fog's */
+                leaf[n++] = t->src[2];
         } else /* as product_term(): two clamps off the value, two off the product */
             color_leaves(ir, count, unsaturated(ir, value), leaf, &n);
         for (unsigned j = 0; j < n; j++) {

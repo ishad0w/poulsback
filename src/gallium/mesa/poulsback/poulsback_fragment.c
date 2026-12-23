@@ -331,7 +331,7 @@ struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *ni
     } else if (f) {
         memcpy(reason, f->ir.reason, sizeof(reason));
         reason[sizeof(reason) - 1u] = 0;
-        *refusal = reason[0] ? reason : "the backend";
+        *refusal = reason[0] ? reason : "no reason from the compiler";
     }
     if (*refusal) {
         free(f);
@@ -968,7 +968,7 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool clamped, 
     memcpy(key.sampler, sampler, sizeof(key.sampler));
     b->packed = false;
     if (body_compile(f, &key, swap_rb, &b->program) != SGX535_FS_OK)
-        b->refusal = b->program.reason ? b->program.reason : "the backend";
+        b->refusal = b->program.reason ? b->program.reason : "no reason from the compiler";
     else if (clamped && f->color == 0)
         body_packed(f, &key, swap_rb, b);
     return b;
@@ -1527,22 +1527,34 @@ static bool fill_texture_bos(uint32_t sampler_mask,
     *count_out = count;
     return true;
 }
-/* 1 + FIRST when the values there lie in [0, 1] (a NaN does not), else 0. Only CHANNELS count: the
- * other dwords are other uniforms. */
-static uint16_t unorm_range(int32_t first, uint8_t channels,
+/* 1 + FIRST when the values there lie in [0, 1] (a NaN does not), else 0. Only CHANNELS of the
+ * DWORDS a program reads count: the others are other uniforms. */
+static uint16_t unorm_range(int32_t first, uint8_t channels, uint32_t dwords,
                             const struct poulsback_fragment_state *s)
 {
-    const uint32_t dwords = channels & SGX535_FS_UNIFORM_SCALAR ? 1u : 4u;
-    float c[4];
+    float c[4] = {0};
     if (first < 0 || !s->cb0 || s->bytes / 4u < (uint32_t)first + dwords)
         return 0;
     memcpy(c, (const uint8_t *)s->cb0 + 4u * (uint32_t)first, 4u * dwords);
     for (unsigned k = 0; k < 4; k++) {
-        const float x = c[dwords == 4u ? k : 0u];
+        const float x = c[dwords > 1u ? k : 0u];
         if ((channels >> k & 1u) && !(x >= 0.0f && x <= 1.0f))
             return 0;
     }
     return (uint16_t)(first + 1);
+}
+/* the colour uniform is uploaded as four dwords, or one */
+static uint16_t color_range(const struct poulsback_fragment *f,
+                            const struct poulsback_fragment_state *s)
+{
+    return unorm_range(f->color_uniform, f->color_channels,
+                       f->color_channels & SGX535_FS_UNIFORM_SCALAR ? 1u : 4u, s);
+}
+/* the fog colour's three; the alpha is never the fog's */
+static uint16_t fog_range(const struct poulsback_fragment *f,
+                          const struct poulsback_fragment_state *s)
+{
+    return unorm_range((int32_t)f->fog_uniform - 1, 7u, 3u, s);
 }
 /* -0.0 and a dword past the buffer do not count. */
 static uint16_t zero_uniforms(const struct poulsback_fragment *f,
@@ -1652,8 +1664,7 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
         memcmp(&s->isp, &l->isp, sizeof(s->isp)) || memcmp(&s->key, &l->key, sizeof(s->key)) ||
         memcmp(&s->feedback, &l->feedback, sizeof(s->feedback)))
         return false;
-    if (unorm_range(f->color_uniform, f->color_channels, s) != f->last_unorm_uniform ||
-        unorm_range((int32_t)f->fog_uniform - 1, 15u, s) != f->last_unorm_fog ||
+    if (color_range(f, s) != f->last_unorm_uniform || fog_range(f, s) != f->last_unorm_fog ||
         zero_uniforms(f, s) != f->last_zero_uniforms ||
         color_matrix_f16(f, s) != f->last_color_matrix_f16 ||
         !draw_constants(f, f->last_variant, f->frame.constant_count, drawn, sa) ||
@@ -1741,8 +1752,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
                 return NULL;
             }
         }
-    const uint16_t uniform_range = unorm_range(f->color_uniform, f->color_channels, s),
-                   fog_range = unorm_range((int32_t)f->fog_uniform - 1, 15u, s),
+    const uint16_t unorm_uniform = color_range(f, s), unorm_fog = fog_range(f, s),
                    zeros = zero_uniforms(f, s);
     const bool f16 = color_matrix_f16(f, s);
     /* Filled triangles only: a line's last vertex is 1 and a sprite has one. Not measured: vertex 2
@@ -1753,7 +1763,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         if (f->routable >> k & 1u && f->ir.varying_location[k] < 64u &&
             s->invariant >> f->ir.varying_location[k] & 1u)
             routed |= (uint16_t)(1u << k);
-    b = body(f, s->flat, s->clamped, routed, uniform_range, fog_range, zeros, f16, false,
+    b = body(f, s->flat, s->clamped, routed, unorm_uniform, unorm_fog, zeros, f16, false,
              s->swap_rb, s->frag_x != 0, forms);
     /* Under a key that never reads alpha, the body without it where it is shorter; the ordinary
      * body where that one or its variant refuses. A draw without a colour effect binds the masked
@@ -1763,7 +1773,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         (b->program.alpha_dead_bytes ||
          (b->program.alpha_values && !sgx535_fs_epilogue_no_color(&s->key))) &&
         sgx535_fs_alpha_dead(&s->key)) {
-        struct body *dead = body(f, s->flat, s->clamped, routed, uniform_range, fog_range, zeros,
+        struct body *dead = body(f, s->flat, s->clamped, routed, unorm_uniform, unorm_fog, zeros,
                                  f16, true, s->swap_rb, s->frag_x != 0, forms);
         struct variant *y =
             dead->refusal || (!b->program.alpha_dead_bytes &&
@@ -1883,8 +1893,8 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     }
     f->last_tex_consts = tex_consts;
     f->last_variant = v;
-    f->last_unorm_uniform = uniform_range;
-    f->last_unorm_fog = fog_range;
+    f->last_unorm_uniform = unorm_uniform;
+    f->last_unorm_fog = unorm_fog;
     f->last_zero_uniforms = zeros;
     f->last_color_matrix_f16 = f16;
     f->last_valid = true;

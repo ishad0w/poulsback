@@ -2171,6 +2171,7 @@ int main(int argc, char **argv)
                         "--claims FILE\n");
         return 2;
     }
+    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1); /* no file in the caller's home */
     const int fd = captable_device();
     CHECK(fd >= 0);
     glsl_type_singleton_init_or_ref(); /* st holds one for its contexts: TGSI arrays need it */

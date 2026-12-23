@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""The fragment backend's count pins in make check (the quality gate `fs-pins`).
+"""The shader backends' count pins in make check (the quality gate `fs-pins`).
 
 A tests/compiler/*.frag whose comment states `instructions-at-most N`,
 `instructions-at-least N`, `waits-at-most N`, `alpha-dead-saves-at-least N` or
@@ -9,11 +9,12 @@ A tests/compiler/*.frag whose comment states `instructions-at-most N`,
 (tests/unit/test_fs_nir.cpp owns their meaning) is a pin. The quality gates' Mesa
 tree also builds the poulsback-fs-nir fixture, and each pin runs through it
 with a generated vertex shader (run): any exit but 0 is a hit, so a pin fails on its
-bound, on a difference from NIR and on a refusal.
+bound, on a difference from NIR and on a refusal. A tests/compiler/*.vert that states
+`vertex-instructions-at-most N` is a pin of the vertex backend: it runs with the fragment shader
+beside it and the fixture's --vertex.
 """
 
 import concurrent.futures
-from pathlib import Path
 import re
 import subprocess
 
@@ -23,16 +24,18 @@ STATED = re.compile(
     r"\b(?:(?:instructions-at-most|instructions-at-least|waits-at-most|alpha-dead-saves-at-least) \d"
     r"|compare-marks \d+ \d)"
 )
+VERTEX_STATED = re.compile(r"\bvertex-instructions-at-most \d")
 ROUNDS = 64
 VARYING = re.compile(r"^\s*varying\s+(\w+)\s+(\w+)\s*(\[\s*\d+\s*\])?\s*;", re.M)
 
 
 def pins(root):
-    """The pinned fragment shaders, repository-relative."""
+    """The pinned shaders, repository-relative: the fragment ones, then the vertex ones."""
     return [
         path.relative_to(root).as_posix()
-        for path in sorted((root / "tests/compiler").glob("*.frag"))
-        if STATED.search(path.read_text())
+        for suffix, stated in ((".frag", STATED), (".vert", VERTEX_STATED))
+        for path in sorted((root / "tests/compiler").glob(f"*{suffix}"))
+        if stated.search(path.read_text())
     ]
 
 
@@ -57,22 +60,26 @@ def vertex_for(fs):
 
 
 def run(binary, root, scratch, jobs, env=None):
-    """{pin: why} for each pin whose fixture run does not exit 0; SCRATCH takes the vertex shaders."""
+    """{pin: why} for each pin whose fixture run does not exit 0; SCRATCH takes the generated vertex
+    shaders."""
     scratch.mkdir(parents=True, exist_ok=True)
 
     def one(relative):
-        frag = root / relative
-        vert = scratch / (Path(relative).stem + ".vert")
-        vert.write_text(vertex_for(frag.read_text()))
+        pin = root / relative
+        frag, vert, stage = pin.with_suffix(".frag"), pin, ["--vertex"]
+        if pin == frag:
+            vert, stage = scratch / f"{pin.stem}.vert", []
+            vert.write_text(vertex_for(frag.read_text()))
         done = subprocess.run(
-            [str(binary), "--rounds", str(ROUNDS), str(vert), str(frag)],
+            [str(binary), *stage, "--rounds", str(ROUNDS), str(vert), str(frag)],
             env=env, capture_output=True, text=True, timeout=120,
         )  # fmt: skip
         if done.returncode == 0:
             return relative, None
         lines = (done.stdout + done.stderr).strip().splitlines() or ["no output"]
-        why = next((line for line in reversed(lines) if line.startswith("SHADER ")), lines[-1])
-        return relative, f"exit {done.returncode}: {why.replace(str(frag), relative)[:300]}"
+        why = next((line for line in reversed(lines) if line.startswith(("SHADER ", "VERTEX "))),
+                   lines[-1])  # fmt: skip
+        return relative, f"exit {done.returncode}: {why.replace(str(pin), relative)[:300]}"
 
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         return {relative: why for relative, why in pool.map(one, pins(root)) if why}

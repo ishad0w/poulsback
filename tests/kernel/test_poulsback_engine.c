@@ -34,6 +34,20 @@ static void heap_free(const void *p)
 #define kmalloc(size, gfp) heap_zalloc(size, gfp)
 #define kfree(p) heap_free(p)
 
+/* The engine's error lines, counted as before and kept as text until a test clears err_log. */
+static char err_log[4096];
+__attribute__((format(printf, 1, 2))) static void log_err(const char *format, ...)
+{
+    size_t used = strlen(err_log);
+    va_list args;
+    va_start(args, format);
+    vsnprintf(err_log + used, sizeof(err_log) - used, format, args);
+    va_end(args);
+    gem_drm_errs++;
+}
+#undef drm_err
+#define drm_err(dev, ...) ((void)(dev), log_err(__VA_ARGS__))
+
 #include "../../kernel/engine/poulsback_engine.c"
 #include "../../kernel/engine/poulsback_mk.c"
 #include "../../kernel/memory/poulsback_vm.c"
@@ -341,6 +355,29 @@ static u32 engine_model_read(u32 offset)
     mmio_note(offset, v, false);
     return v;
 }
+/* The USE cache at its worst: from an invalidate on it holds all shader code as it was then, whatever
+ * is written later at the same addresses. So a pass the host kicks needs an invalidate later than its
+ * job's SUBMIT, before which the client wrote the code. And an invalidate needs the vertex tasks idle:
+ * none while a TA the host kicked runs, unless DMS_CTRL stops the PDS (a split's renders follow the
+ * TA's abort). use_clock orders SUBMITs and invalidates; the kick of a TA names its job. The kicks of
+ * a split scene (e->spm), its partial renders among them, are not checked against the SUBMIT. */
+static unsigned use_clock, use_inv_at, use_submitted_at[256];
+static u32 use_ta_kicked;
+static void use_cache_write(u32 offset)
+{
+    const struct poulsback_engine *e = READ_ONCE(engine);
+    const struct poulsback_job *ta = e ? e->ta_job : NULL, *job;
+    if (offset == REG_USE_CACHE) {
+        CHECK(!ta || ta->serial != use_ta_kicked || e->ta_ending || e->spm ||
+              (REG(REG_DMS_CTRL) & DMS_DISABLE_VERTEX_PIXEL_EVENT) ==
+                  DMS_DISABLE_VERTEX_PIXEL_EVENT);
+        use_inv_at = ++use_clock;
+    }
+    job = !e || e->spm ? NULL : offset == 0x200 ? ta : offset == 0x428 ? e->raster_job : NULL;
+    CHECK(!job || use_inv_at > use_submitted_at[job->serial % ARRAY_SIZE(use_submitted_at)]);
+    if (offset == 0x200 && ta && !e->mk.ta3d_active)
+        use_ta_kicked = ta->serial;
+}
 static void (*mk_kick_hook)(void);
 /* The MK ring's write_idx when REG_USE_CACHE was last written (~0: no MK ring). */
 static u32 use_inv_write_idx;
@@ -353,6 +390,7 @@ static void engine_model_write(u32 offset, u32 value)
         {0xad0, 0x138, 0x22}, {0xad4, 0x138, 0x44}, {0xae0, 0x138, 0x1},
     };
     mmio_note(offset, value, true);
+    use_cache_write(offset);
     {
         const struct poulsback_engine *e = READ_ONCE(engine);
         lost_writes += e && e->state != ENGINE_READY && !engine_irq_depth;
@@ -547,6 +585,7 @@ static struct poulsback_job *job_common(struct file_parts *f, size_t bytes, u32 
     {
         static u32 serials;
         job->serial = ++serials;
+        use_submitted_at[job->serial % ARRAY_SIZE(use_submitted_at)] = ++use_clock;
     }
     drm_sched_job_init(&job->base, entity, NULL);
     drm_sched_job_arm(&job->base);
@@ -615,6 +654,8 @@ static void raise(u32 status1)
     struct poulsback_engine *e = READ_ONCE(engine);
     u32 mk_owned = e && e->mk.ready ? status1 & REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) : 0;
     REG(REG_EVENT_STATUS) |= status1;
+    if (status1 & EV_TA_FINISHED)
+        use_ta_kicked = 0;
     if (mk_owned & EV_TA_FINISHED)
         mk_mock_ta_finished_event(e);
     if (mk_owned & EV_DONE)
@@ -7663,6 +7704,119 @@ static void recover_done(void)
     gpu_recovery = false;
 }
 
+/* The USE cache invalidates of raster-only rasters (docs/internals/kernel/engine.md "Raster-only
+ * jobs"), over use_cache_write's model, with mk on or off. A raster that starts beside a TA makes
+ * none: it was queued before the TA started, whose own start invalidated with the USSE idle. A job
+ * with newer code (written later, or in a new buffer at a freed one's address) waits for the TA's
+ * end or for the next TA's start, so an invalidate always comes between. */
+static void test_raster_use_cache(void)
+{
+    unsigned from;
+    struct poulsback_engine *e = recover_boot();
+    struct poulsback_job *ro[4], *w, *t;
+    struct file_parts f, g;
+    CHECK(e != NULL);
+    if (!e)
+        goto out;
+    open_file(e, &f);
+
+    /* R0 alone, W's TA beside it with R1 queued: one invalidate each, W's while DMS_CTRL
+     * stops the PDS */
+    ro[0] = job_ro(&f);
+    ro[1] = job_ro(&f);
+    w = job3d(&f, 1);
+    from = mmio_n;
+    CHECK(engine_sched_run(&e->sched) == 3);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[0] && e->ready3d[0] == ro[1] && e->ta_job == w &&
+          writes_to(from, REG_USE_CACHE) == 2);
+    /* new code, and a job that runs it, while W's TA runs: R1 starts without an invalidate, R2
+     * does not start */
+    ro[2] = job_ro(&f);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    from = mmio_n;
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[1] && e->ta_job == w && e->wait3d[0] == ro[2] &&
+          !writes_to(from, REG_USE_CACHE) && find_write((int)from, 0x428, 1) >= 0);
+    /* out of memory: R1 is all there is to drain, and W resumes without an invalidate */
+    raise(EV_OOM_MT);
+    CHECK(e->oom_drain == w);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(!e->oom_drain && w->oom_resumed && e->ta_job == w && !e->raster_job &&
+          !writes_to(from, REG_USE_CACHE));
+    /* W's raster, then R2's: each with no TA running, each with its invalidate */
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == w && writes_to(from, REG_USE_CACHE) == 1);
+    ro[3] = job_ro(&f);
+    t = job3d(&f, 1);
+    CHECK(engine_sched_run(&e->sched) == 2);
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[2] && !e->ta_job && writes_to(from, REG_USE_CACHE) == 2);
+    /* R2 ends: R3's raster; the reserve's ZLS keeps T waiting until nothing rasters */
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[3] && !e->ta_job && writes_to(from, REG_USE_CACHE) == 3);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == t);
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    CHECK(dma_fence_is_signaled(t->done) && !e->raster_job && !e->ta_job);
+
+    /* W's start is put back (the 3D's USSE does not drain): no invalidate reached it, and R1
+     * then starts with no TA running, with its own */
+    ro[0] = job_ro(&f);
+    ro[1] = job_ro(&f);
+    w = job3d(&f, 1);
+    usse_busy_reads = ~0U;
+    from = mmio_n;
+    CHECK(engine_sched_run(&e->sched) == 3);
+    engine_run_work(NULL);
+    usse_busy_reads = 0;
+    CHECK(e->ta_deferred == 1 && !e->ta_job && e->raster_job == ro[0] &&
+          writes_to(from, REG_USE_CACHE) == 1);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[1] && !e->ta_job && writes_to(from, REG_USE_CACHE) == 2);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == w);
+
+    /* A loss, the core's reset, then another space's jobs: the first raster invalidates, the TA
+     * too, the raster beside it does not. */
+    model_bif_hold();
+    engine_run_work(NULL);
+    CHECK(e->state == ENGINE_READY && e->recoveries == 1);
+    done_both(e);
+    open_file(e, &g);
+    ro[0] = job_ro(&g);
+    ro[1] = job_ro(&g);
+    w = job3d(&g, 1);
+    from = mmio_n;
+    CHECK(engine_sched_run(&e->sched) == 3);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[0] && writes_to(from, REG_USE_CACHE) >= 1);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == w);
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    CHECK(dma_fence_is_signaled(w->done) && !w->done->error);
+    done_both(e);
+    close_file(&g);
+    close_file(&f);
+out:
+    recover_done();
+}
+
 /* JOB of F on the GPU (its TA), then its timeout: the loss. */
 static struct poulsback_job *recover_lose(struct poulsback_engine *e, struct file_parts *f)
 {
@@ -9242,6 +9396,56 @@ static void test_hang_chained(void)
     chain_end();
 }
 
+/* The fault status in words, beside the numbers, in the log, the engine's debugfs file and the hang
+ * dump: bit 14 set names a missing page, a requester without it a likely refusal; no fault, no
+ * line. The words cost no register access. */
+static void test_fault_cause(void)
+{
+    static const struct {
+        u32 stat;
+        const char *cause;
+    } rows[] = {{0x4002U, "no valid page"},
+                {0x4004U, "no valid page"},
+                {0x4020U, "no valid page"},
+                {0x4080U, "no valid page"},
+                {0x4U, "the page likely refused the access"},
+                {0x2000U, "the page likely refused the access"},
+                {0U, "unknown cause"}};
+    unsigned accesses = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
+        struct poulsback_engine *e = hang_boot(false);
+        struct poulsback_job *jobs[2];
+        struct file_parts f;
+        char line[96];
+        unsigned at;
+        CHECK(e != NULL);
+        if (!e)
+            return;
+        CHECK(!strstr(show(e), "fault_cause"));
+        hang_load(e, &f, jobs, true);
+        REG(REG_BIF_INT_STAT) = rows[i].stat;
+        REG(REG_BIF_FAULT) = 0x12345000U;
+        err_log[0] = 0;
+        at = mmio_n;
+        CHECK(engine_interrupt(0, ENGINE_STATUS2_BIF_FAULT) && e->error == -EFAULT);
+        CHECK(!i || mmio_n - at == accesses);
+        accesses = mmio_n - at;
+        snprintf(line, sizeof(line), "BIF fault %08x at 12345000 (%s), ", rows[i].stat,
+                 rows[i].cause);
+        CHECK(strstr(err_log, line) != NULL);
+        snprintf(line, sizeof(line), " fault %08x at 12345000\n%s%s%s", rows[i].stat,
+                 rows[i].stat ? "fault_cause " : "", rows[i].stat ? rows[i].cause : "",
+                 rows[i].stat ? "\n" : "mk_protect_faults ");
+        CHECK(strstr(show(e), line) != NULL);
+        snprintf(line, sizeof(line), "\nfault %08x at 12345000\nfault_cause %s\n", rows[i].stat,
+                 rows[i].cause);
+        CHECK(strstr(hang(), line) != NULL);
+        done_both(e);
+        close_file(&f);
+        reboot(NULL);
+    }
+}
+
 /* A page fault names its address, the job that ran and its page entries' flags, no page address;
  * reports after the HOLD count only. */
 static void test_hang_fault(void)
@@ -9556,6 +9760,8 @@ int main(void)
     with_mk(test_oom_deferred_signal);
     test_raster_queue_hold();
     with_mk(test_raster_queue_hold);
+    test_raster_use_cache();
+    with_mk(test_raster_use_cache);
     test_mk_chain_raster_only();
     with_mk(test_unload);
     with_mk(test_timeout_hold);
@@ -9642,6 +9848,7 @@ int main(void)
     test_hang_slots();
     test_hang_chained();
     test_hang_fault();
+    test_fault_cause();
     test_hang_recovered();
     with_mk(test_hang_recovered);
     test_hang_recovery_failed();

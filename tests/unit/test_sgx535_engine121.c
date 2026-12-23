@@ -334,6 +334,8 @@ static void plan_tests(void)
     CHECK(n == 20 && SGX535_ENGINE121_RASTER_ACTIONS == 20);
     for (i = 0; i < n; i++)
         action(a + i, raster[i].kind, raster[i].offset, raster[i].value, raster[i].mask);
+    /* what a raster beside a TA leaves out: the plan's end but its kick */
+    CHECK(SGX535_ENGINE121_RASTER_END == 3 && a[n - 3].offset == 0xa08 && a[n - 2].offset == 0xa08);
     for (capacity = 0; capacity < SGX535_ENGINE121_RASTER_ACTIONS; capacity++)
         CHECK(sgx535_engine121_raster_build(&scene, a, capacity, &n) == SGX535_ENGINE121_NO_SPACE);
     scene.allocation_bytes = 0x141f;

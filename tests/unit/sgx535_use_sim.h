@@ -71,6 +71,13 @@ struct sgx535_sim {
         bool active[4];
         uint32_t value[4];
     } landing[14];
+    /* Fetches in flight (ldad.fetch4): their registers hold FETCH_MARKER until the wdf. */
+    unsigned fetches;
+    struct {
+        uint8_t reg;
+        bool pa, active[4];
+        uint32_t value[4][4]; /* by pixel */
+    } fetch[8];
     char error[96];
 };
 
@@ -83,12 +90,14 @@ bool sgx535_sim_text(uint32_t w0, uint32_t w1, char *text, size_t size);
  * predicated, an offset that is not a register, an address outside the local area, a
  * load while a store is not fenced (idf, then wdf), a fifth load in flight (unverified: the
  * compiler's group) and a program ending with a store not fenced or a load not waited
- * for. A load's register holds LOCAL_LOAD_MARKER until the wdf. Of the samples: an eighth
+ * for. A load's register holds LOCAL_LOAD_MARKER until the wdf, and an ldad's four FETCH_MARKER,
+ * with the same error at the end. Of the samples: an eighth
  * read in flight on the DRC, and a branch or the program's end with a read in flight; a
  * sample's result words hold SAMPLE_MARKER until the wdf. DRC numbers are not modelled: every
  * read counts toward the eight whatever its DRC, local loads are counted apart, and a wdf of
  * any DRC lands all reads (the emitters use DRC 0 only). */
 #define SGX535_SIM_LOCAL_LOAD_MARKER UINT32_C(0x7fc0dead)
+#define SGX535_SIM_FETCH_MARKER UINT32_C(0x7fc0fe7c)
 #define SGX535_SIM_SAMPLE_MARKER UINT32_C(0x7fc0beef)
 bool sgx535_sim_run(struct sgx535_sim *, const uint32_t *words, uint32_t instruction_count);
 /* An SA word as F32. */

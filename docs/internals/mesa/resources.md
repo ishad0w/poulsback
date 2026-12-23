@@ -202,7 +202,8 @@ resource domain's DRM file.
 
 - A buffer up to 1 MiB gets a 256-byte-aligned span in a 1 MiB slab; a larger one
   gets its own BO.
-- New/reused storage is zeroed.
+- New/reused storage is zeroed. Storage that replaces busy storage is not, except as
+  [Invalidated buffers](#invalidated-buffers) says.
 - At most six empty slabs are retained (`POULSBACK_SLAB_KEEP`).
 - A suballocation returns only when its buffer is destroyed and its last GPU reader
   has finished.
@@ -226,7 +227,8 @@ A write must not overwrite bytes that a GPU job can still read.
   destination rename it and preserve bytes outside the write. The old span lives
   through its reader's completion.
 - **In place.** `UNSYNCHRONIZED` range writes stay in place, and so do writes of bytes
-  that nothing has written before.
+  that nothing has written before. The exception is a buffer whose
+  [invalidation](#invalidated-buffers) kept busy storage.
 - **Wait.** Other synchronized write maps flush, then wait without a deadline on the
   fences the storage's BO reservation holds (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`), so
   jobs of every context and process count. A hung job ends at the kernel's job
@@ -236,6 +238,38 @@ A write must not overwrite bytes that a GPU job can still read.
 - **Open transfer.** A buffer with an open transfer is never renamed (the transfer's
   pointer stays valid). A second write map beside it, a discard included, waits the
   same way and is refused with `-EBUSY` while the storage stays busy.
+
+#### Invalidated buffers
+
+`caps.invalidate_buffer` makes Mesa keep a buffer's resource and call `invalidate_resource`
+(`poulsback_resource_buffer_invalidate`) in these cases, when the application has not mapped the
+buffer:
+
+- `glBufferData` without data and with the buffer's current size, usage and storage flags. Mesa's
+  own `glBegin` vertex buffer is refilled this way;
+- `glInvalidateBufferData`, and `glInvalidateBufferSubData` of the whole buffer.
+
+A partial `glInvalidateBufferSubData` does nothing, and maps do not depend on the capability.
+Mesa writes the buffer unsynchronized afterwards, so no reader queued before may be left on
+its storage. The context first draws its open calls, then:
+
+| Buffer | Result |
+| --- | --- |
+| Nothing written since it was created or last invalidated | Nothing changes |
+| Idle | The storage stays, and its bytes count as never written |
+| Read by a submitted job or any context's open frame | New storage without a copy; the old one lives through its readers' completion |
+| Busy, and mapped by a transfer or without memory for new storage | Storage and bytes stay. `UNSYNCHRONIZED` writes are then synchronized until one replaces the storage or finds it idle. Their map returns `NULL` when a discarding write still has no memory, when another context's open frame reads the storage and a transfer is open or memory is short, or when `DONTBLOCK` would have to wait |
+
+Draws look up a buffer's storage each time, and results computed from its bytes are keyed by its
+write count, which an invalidation changes; the bindings stay valid.
+
+The new storage may be slab space that another buffer used. It is zeroed unless the caller is the
+only context of the screen that has written buffer bytes, so an invalidation never shows a context
+bytes that a context outside its share group wrote. A buffer over 1 MiB gets a new BO, which the
+kernel zeroes.
+
+`poulsback-vertex-upload` and `poulsback-draw-runs` check these cases
+([Gallium fixtures](../../development/tests.md#gallium-fixtures)).
 
 #### CPU maps of textures in the open frame
 

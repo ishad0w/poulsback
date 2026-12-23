@@ -150,8 +150,7 @@ A client cannot move a code bank to other memory: the code base registers are no
 
 **Known limit.** The check covers shader code. PDS programs, and the code bank each one selects, come
 from the client unchecked. Whether a client can make the GPU run code it did not write this way is not
-measured; until a later release checks them, the render node gives a local user more than its own GPU
-work ([isolation between clients](../../using/limits.md#pds-programs-are-not-checked)).
+measured ([isolation between clients](../../using/limits.md#pds-programs-are-not-checked)).
 
 ### Backing budget
 

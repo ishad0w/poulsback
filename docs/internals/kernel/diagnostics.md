@@ -174,6 +174,7 @@ The lines are:
 | `power off`, `downs`, `wakes`, `kept_on`, `wake_us avg`, `max`, `idle_off_ms` | [Idle power-down](engine.md#p3-engine): 1 while the SGX is powered down (then the file ends after `dpm_reloads`: the lines below it read registers); power-downs and wakes; power-downs an idle readout refused; the wake time, from power-up to programmed; the delay in effect (0: never) |
 | `lost` | What the loss holds, [field by field](#the-lost-line) |
 | `last_event`, `fault … at …` | The last two event status words; BIF fault status and address, set by a fault (0 before) |
+| `fault_cause` | Only after a fault: [its cause in words](../../hardware/memory.md#fault-causes), from the status alone |
 | `mk_protect_faults` | BIF faults inside the microkernel's address window: the page protection refused a requester |
 | `root` | The scene root's CPU clears, [field by field](#the-root-line) |
 | `dpm_reloads`, `max_ns` | Software state, printed also while powered down. DPM table reloads at an [owner change](engine.md#bring-up) (a TA of another address space than the 3D jobs since the last load) and the longest in ns, from the table zeroing to the DPM program's end |
@@ -461,6 +462,7 @@ loaded), then per record:
 | --- | --- |
 | `loss N` | The loss's number; `ns` on the clock of `t_ns`; `error` (`-110` a timeout, `-14` a BIF fault, `-28` the parameter memory ran out; `dmesg` names the source line of most others); `outcome`; `reset_error`, only when a recovery ended in the HOLD; `absorbed`; `off` (1: the SGX was powered down) |
 | `fault … at …` | After a BIF fault only: its status and address |
+| `fault_cause` | After a BIF fault only: [the cause in words](../../hardware/memory.md#fault-causes) |
 | `last_event` | The last two event status words the interrupt read |
 | `mk` | The microkernel's `act_abort` word (0: no abort) and `ta3d_jobs` count |
 | `regs` | `offset=value`: `BANK0` (`c78`), the TE's and the ISP's region bases (`21c`, `408`), the DPM's free list, page and global status (`700`, `724`, `72c`), `EVENT_STATUS` and `EVENT_STATUS2`. Missing when `off` is 1: no register is read then |

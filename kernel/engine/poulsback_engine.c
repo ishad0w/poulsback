@@ -125,6 +125,7 @@ static_assert(ENGINE_TABLE_PAGES * PAGE_SIZE >= ENGINE_DPM_PAGES * sizeof(u32));
 #define BIF_CTRL_INVALDC 0x8U
 #define BIF_CTRL_CLEAR_FAULT 0x10U
 #define BIF_INT_STAT_FAULT 0x3fffU
+#define BIF_INT_STAT_PF_N_RW 0x4000U
 #define BIF_REQUESTER_BASES 16U
 #define SOFT_RESET_ALL 0x7fU
 #define SOFT_RESET_ALL_BUT_BIF 0x7eU
@@ -962,6 +963,15 @@ static void engine_hang_note_locked(const struct poulsback_engine *e, int error,
 	engine_hang_job_locked(h, "twod_start", e->start2d);
 }
 
+/* What a stored BIF_INT_STAT says about the fault, for the log and debugfs only
+ * (docs/hardware/memory.md#fault-causes). */
+static const char *engine_fault_cause(u32 stat)
+{
+	if (stat & BIF_INT_STAT_PF_N_RW)
+		return "no valid page";
+	return stat & BIF_INT_STAT_FAULT ? "the page likely refused the access" : "unknown cause";
+}
+
 static void engine_hang_print(struct seq_file *m, const struct engine_hang *h, u32 loss)
 {
 	static const char *const outcomes[] = {"recovering", "recovered", "held"};
@@ -972,7 +982,8 @@ static void engine_hang_print(struct seq_file *m, const struct engine_hang *h, u
 		seq_printf(m, " reset_error %d", h->reset_error);
 	seq_printf(m, " absorbed %u off %u\n", h->absorbed, h->off);
 	if (h->error == -EFAULT)
-		seq_printf(m, "fault %08x at %08x\n", h->fault_stat, h->fault_addr);
+		seq_printf(m, "fault %08x at %08x\nfault_cause %s\n", h->fault_stat, h->fault_addr,
+			   engine_fault_cause(h->fault_stat));
 	seq_printf(m, "last_event %08x %08x\nmk act_abort %08x ta3d_jobs %u\n", h->event1,
 		   h->event2, h->mk_abort, h->mk_ta3d_jobs);
 	if (!h->off) {
@@ -1527,11 +1538,9 @@ static enum twod_state engine_twod_check_locked(struct poulsback_engine *e,
 /* A protection fault (PF_N_RW clear) inside the MK's PDEs 0x380-0x381 in
  * directory 15 (poulsback_mk_layout.h): EDM protect refused a requester. A
  * page-walk fault in the same window is not one. */
-#define ENGINE_BIF_PF_N_RW 0x4000U
-
 static bool engine_mk_protect(u32 stat, u32 va)
 {
-	return stat && !(stat & ENGINE_BIF_PF_N_RW) &&
+	return stat && !(stat & BIF_INT_STAT_PF_N_RW) &&
 	       va - POULSBACK_MK_USE_VA < 2U * 4096U * 1024U;
 }
 
@@ -1544,6 +1553,7 @@ static void engine_fault_note(struct drm_device *dev, struct poulsback_engine *e
 					    "3D job waiting for the raster, slot 0",
 					    "3D job in its raster pass, slot 0", "2D job, slot 1"};
 	struct poulsback_job *jobs[4] = {e->ta_job, e->ready3d[0], e->raster_job, e->job2d};
+	const char *cause = engine_fault_cause(e->fault_stat);
 	bool any = false;
 	u32 i;
 	for (i = 0; i < ARRAY_SIZE(jobs); i++) {
@@ -1554,17 +1564,19 @@ static void engine_fault_note(struct drm_device *dev, struct poulsback_engine *e
 		any = true;
 		poulsback_vm_peek(job->vm, e->fault_addr, &pde, &pte);
 		drm_err(dev,
-			"BIF fault %08x at %08x, %s, directory %08x, pde %08x pte %08x, "
+			"BIF fault %08x at %08x (%s), %s, directory %08x, pde %08x pte %08x, "
 			"words %u fed %u, bank0 %08x dpm %08x\n",
-			e->fault_stat, e->fault_addr, roles[i], poulsback_vm_directory(job->vm),
-			pde, pte, job->count, job->fed, readl(e->regs + REG_BIF_BANK0), e->dpm_id);
+			e->fault_stat, e->fault_addr, cause, roles[i],
+			poulsback_vm_directory(job->vm), pde, pte, job->count, job->fed,
+			readl(e->regs + REG_BIF_BANK0), e->dpm_id);
 		if (job->twod)
 			print_hex_dump(KERN_ERR, "poulsback: BIF fault 2D words ",
 				       DUMP_PREFIX_OFFSET, 32, 4, job->words,
 				       min(job->count, 44U) * sizeof(u32), false);
 	}
 	if (!any)
-		drm_err(dev, "BIF fault %08x at %08x, no job\n", e->fault_stat, e->fault_addr);
+		drm_err(dev, "BIF fault %08x at %08x (%s), no job\n", e->fault_stat, e->fault_addr,
+			cause);
 	for (i = 1; i < POULSBACK_OVERLAP_JOBS_3D && e->ready3d[i]; i++)
 		;
 	if (e->ready3d[0])
@@ -3101,6 +3113,21 @@ static bool engine_scene_empty_write(struct poulsback_engine *e, struct poulsbac
 	return true;
 }
 
+/* JOB's raster program. Beside a running TA it goes without the USE cache invalidate, which needs the
+ * vertex tasks idle. Nothing is stale then: JOB was queued when that TA started (the overlap queues
+ * no raster during a TA), so its code was written before the TA's start invalidated the cache
+ * (docs/internals/kernel/engine.md#raster-only-jobs). */
+static int engine_raster_program(struct poulsback_engine *e, const struct poulsback_job *job,
+				 bool beside_ta)
+{
+	const u32 end = job->raster_count - SGX535_ENGINE121_RASTER_END;
+	int ret;
+	if (!beside_ta)
+		return engine_actions_ready(e, job->raster, job->raster_count);
+	ret = engine_actions_ready(e, job->raster, end);
+	return ret ? ret : engine_actions_ready(e, job->raster + job->raster_count - 1, 1);
+}
+
 static void engine_raster_work(struct work_struct *work)
 {
 	struct poulsback_engine *e = container_of(work, struct poulsback_engine, raster_work);
@@ -3159,7 +3186,7 @@ static void engine_raster_work(struct work_struct *work)
 		ret = engine_dpm_write(e, REG_ISP_VISTEST_CTRL, ~0U, job->query_mask);
 	if (!ret)
 		ret = job->partials ? engine_spm_final(e, job)
-				    : engine_actions_ready(e, job->raster, job->raster_count);
+				    : engine_raster_program(e, job, beside_ta);
 	if (ret)
 		engine_wedge(e, ret);
 	else
@@ -4477,6 +4504,8 @@ static int engine_show(struct seq_file *m, void *unused)
 		engine_idle_off_ms(e));
 	seq_printf(m, "last_event %08x %08x fault %08x at %08x\n", e->last_event1, e->last_event2,
 		   e->fault_stat, e->fault_addr);
+	if (e->fault_stat)
+		seq_printf(m, "fault_cause %s\n", engine_fault_cause(e->fault_stat));
 	seq_printf(m, "mk_protect_faults %u\n", e->mk_protect_faults);
 	seq_printf(m,
 		   "root skips %u clears first_use %u partial %u oom_abort %u recovery %u other %u"

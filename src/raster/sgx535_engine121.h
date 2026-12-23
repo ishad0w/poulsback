@@ -25,6 +25,8 @@
 #define SGX535_ENGINE121_BOOTSTRAP_ACTIONS 17u
 #define SGX535_ENGINE121_TA_ACTIONS 30u
 #define SGX535_ENGINE121_RASTER_ACTIONS 20u
+/* The raster plan's last actions: the USE cache invalidate, its readback and the kick. */
+#define SGX535_ENGINE121_RASTER_END 3u
 #define SGX535_ENGINE121_ADDRESS_WINDOW UINT64_C(0x10000000)
 
 enum sgx535_engine121_status {
@@ -122,7 +124,8 @@ struct sgx535_engine121_scene_binding {
  * (0x630): ALLOC and LS name the TA's context before this plan, whose CLEARs act on LS, and DALLOC
  * the job's context before the raster's (docs/hardware/3d.md#dpm-scene-storage). The caller also
  * owns the USE cache invalidate before the TA (0xa08; beside a raster only with the 3D's USSE tasks
- * idle); the raster plan keeps its own, as no TA runs at a raster kick. */
+ * idle). The raster plan has its own, for a raster that starts with no TA running: beside one the
+ * caller leaves it out (SGX535_ENGINE121_RASTER_END), as vertex tasks may run. */
 enum sgx535_engine121_status
 sgx535_engine121_ta_build(const struct sgx535_engine121_scene_binding *scene,
                           struct sgx535_engine121_action *out, size_t capacity, size_t *written);

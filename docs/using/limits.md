@@ -39,8 +39,18 @@ wrong pixels; the rest of the frame draws:
 | `glReadPixels`, `glBlitFramebuffer` or `glCopyPixels` of the window's depth or stencil | `a map of a wide window's depth` |
 | Any draw or clear into an imported buffer over 2048 whose rows the 2D core cannot move (past 16256 bytes) | `a drawable over 2048 pixels` |
 
-The driver keeps no shader cache on disk, so Mesa's program cache is off as well: every process
-start links its GLSL programs again and compiles their GPU programs again.
+Mesa keeps linked GLSL programs on disk between runs, in `~/.cache/mesa_shader_cache` (under
+`$XDG_CACHE_HOME`, if set). The GPU code made from them is not kept: every process start compiles
+it again, and so does the first draw under a new combination of state, which can still cause a short
+stutter. An update of the driver starts the cache afresh; the old files stay until the cache
+reaches its size limit, 1 GB by default. It is safe to delete the directory while no OpenGL program
+runs.
+
+These Mesa variables change it: `MESA_SHADER_CACHE_DISABLE=true` turns it off,
+`MESA_SHADER_CACHE_MAX_SIZE` sets the limit (`64M`) and `MESA_SHADER_CACHE_DIR` the place.
+
+A program taken from the cache has an empty info log: compiler and linker warnings appear only when
+it is first built.
 
 Smooth lines, points and polygons (`GL_LINE_SMOOTH`, `GL_POINT_SMOOTH`, `GL_POLYGON_SMOOTH`) are
 drawn aliased: the hardware has no coverage for them, and the driver draws their pixels without
@@ -63,7 +73,9 @@ fragment program are treated as described below. The link's info log names it ("
 program cannot run on the GPU: instructions").
 
 A program with a construct the GPU path does not run links, and its draws are skipped, each named in
-the log, so that an application which ends on a failed link (glamor) keeps running.
+the log, so that an application which ends on a failed link (glamor) keeps running. With
+`GL_DEBUG_OUTPUT` on, the application gets the reason as a
+[debug message](../development/diagnostics.md) too.
 
 Under glamor (Xorg's modesetting driver and Xwayland), gradients with more than six colour stops are
 not drawn: the program links, but its draws are skipped and named (indexed uniform in a branch

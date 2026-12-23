@@ -9,7 +9,8 @@
  * that overflow 64 bits, and a base whose bound proves no wrap. The selects must hold every
  * element the index can reach in range: the NIR before and after the pass, run by Mesa's own
  * constant evaluator, read the same element at each index; the element counts pin the cost.
- * Most cases are shaped as the product's fragment NIR, without uniform variables.
+ * Most cases are shaped as the product's fragment NIR, without uniform variables. Reads at an index
+ * a loop counts keep its stride, and with READS_CONDITION only a branch condition's become selects.
  *
  * Texture size queries (fs_nir.c): a query names its texture by texture_index, not the sampler
  * field, which differs here; the units' textures differ in size. The queried unit must be among
@@ -256,7 +257,8 @@ static void uniform_selects_reach(void)
     for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
         nir_shader *shader = index_shader(cases[c].form, cases[c].layout),
                    *reference = nir_shader_clone(NULL, shader);
-        bool progress = uniform_selects(shader, cases[c].form == UBO_BIAS);
+        bool progress = uniform_selects(
+            shader, cases[c].form == UBO_BIAS ? READS_ALL : READS_INTEGER, false, NULL);
         nir_validate_shader(shader, "after uniform_selects");
         CHECK(progress == !!cases[c].elements && direct_loads(shader) == cases[c].elements);
         for (unsigned n = 0; n < cases[c].ks; n++) {
@@ -271,6 +273,92 @@ static void uniform_selects_reach(void)
         }
         ralloc_free(reference);
         ralloc_free(shader);
+    }
+}
+
+/* Reads in a loop, as Mesa leaves them: the index is no product but a phi of its own, byte 16
+ * and 32 more each round (even forms), or 32 times the next round's number (odd ones). The selects
+ * are the elements of that stride, not every dword, which they are when the strides are left unused.
+ * With READS_CONDITION only the table the loop's condition reads becomes selects, up to 192
+ * elements. */
+static void loop_selects(void)
+{
+    for (unsigned form = 0; form < 6u; form++) {
+        const bool rounds = form & 1u;
+        const unsigned elements = form < 2u ? 4u : form < 4u ? 192u : 193u;
+        const uint32_t bytes = 32u * elements;
+        nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "loop");
+        nir_def *zero = nir_imm_int(&b, 0);
+        nir_variable *at = nir_local_variable_create(b.impl, glsl_int_type(), "at"),
+                     *round = nir_local_variable_create(b.impl, glsl_int_type(), "round"),
+                     *sum = nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+        nir_store_var(&b, at, nir_imm_int(&b, rounds ? 0 : 16), 1);
+        nir_store_var(&b, round, zero, 1);
+        nir_store_var(&b, sum, nir_imm_float(&b, 0), 1);
+        nir_push_loop(&b);
+        nir_def *offset = nir_load_var(&b, at), *value[2];
+        for (unsigned table = 0; table < 2u; table++)
+            value[table] = nir_load_ubo(&b, 1, 32, zero, nir_iadd_imm(&b, offset, table * bytes),
+                                        .align_mul = 4, .align_offset = 0,
+                                        .range_base = table * bytes, .range = bytes);
+        nir_break_if(&b, nir_flt_imm(&b, value[0], 0.5));
+        nir_store_var(&b, sum, nir_fadd(&b, nir_load_var(&b, sum), value[1]), 1);
+        nir_store_var(&b, round, nir_iadd_imm(&b, nir_load_var(&b, round), 1), 1);
+        nir_store_var(&b, at,
+                      rounds ? nir_imul_imm(&b, nir_load_var(&b, round), 32)
+                             : nir_iadd_imm(&b, offset, 32),
+                      1);
+        nir_pop_loop(&b, NULL);
+        nir_store_output(&b, nir_load_var(&b, sum), zero, .write_mask = 1,
+                         .src_type = nir_type_float32,
+                         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+        b.shader->info.io_lowered = true;
+        nir_lower_vars_to_ssa(b.shader);
+        nir_opt_copy_prop(b.shader);
+        nir_opt_dce(b.shader);
+        nir_shader *all = nir_shader_clone(NULL, b.shader),
+                   *plain = nir_shader_clone(NULL, b.shader);
+        bool strided = false;
+        CHECK(uniform_selects(plain, READS_ALL, false, &strided) == (elements == 4u));
+        CHECK(strided == (elements <= SELECT_ELEMENTS));
+        CHECK(direct_loads(plain) == (elements == 4u ? 2u * bytes / 4u : 0u));
+        ralloc_free(plain);
+        CHECK(uniform_selects(b.shader, READS_CONDITION, true, NULL) ==
+              (elements <= SELECT_ELEMENTS));
+        nir_validate_shader(b.shader, "after uniform_selects in a loop");
+        CHECK(direct_loads(b.shader) == (elements <= SELECT_ELEMENTS ? elements : 0u));
+        CHECK(uniform_selects(all, READS_ALL, true, NULL) == (elements <= SELECT_ELEMENTS));
+        CHECK(direct_loads(all) == (elements <= SELECT_ELEMENTS ? 2u * elements : 0u));
+        ralloc_free(all);
+        ralloc_free(b.shader);
+    }
+}
+
+/* A phi that is no loop's: 6, or 2k for a k of at most 2. Its bound holds beside its stride: of the
+ * 200 elements it selects among 0, 2, 4 and 6, and without the stride among 0 to 6. */
+static void bounded_phi_selects(void)
+{
+    for (unsigned strides = 0; strides < 2u; strides++) {
+        nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "phi");
+        nir_def *zero = nir_imm_int(&b, 0);
+        nir_def *k =
+            nir_load_uniform(&b, 1, 32, zero, .base = 0, .range = 1, .dest_type = nir_type_int32);
+        nir_push_if(&b, nir_ieq_imm(&b, k, 7));
+        nir_def *constant = nir_imm_int(&b, 6);
+        nir_push_else(&b, NULL);
+        nir_def *twice = nir_imul_imm(&b, nir_umin(&b, k, nir_imm_int(&b, 2)), 2);
+        nir_pop_if(&b, NULL);
+        nir_def *offset = nir_imul_imm(&b, nir_if_phi(&b, constant, twice), 4);
+        nir_def *value = nir_load_ubo(&b, 1, 32, zero, offset, .align_mul = 4, .align_offset = 0,
+                                      .range_base = 0, .range = 800);
+        nir_store_output(&b, value, zero, .write_mask = 1, .src_type = nir_type_float32,
+                         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+        b.shader->info.io_lowered = true;
+        bool strided = false;
+        CHECK(uniform_selects(b.shader, READS_ALL, strides, &strided) && strided);
+        nir_validate_shader(b.shader, "after uniform_selects of a phi");
+        CHECK(direct_loads(b.shader) == (strides ? 4u : 7u));
+        ralloc_free(b.shader);
     }
 }
 
@@ -427,6 +515,8 @@ int main(void)
 {
     glsl_type_singleton_init_or_ref();
     uniform_selects_reach();
+    loop_selects();
+    bounded_phi_selects();
     fragment_selects();
     texture_size_queries();
     glsl_type_singleton_decref();

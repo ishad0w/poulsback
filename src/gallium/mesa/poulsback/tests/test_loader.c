@@ -147,9 +147,10 @@ bool poulsback_resource_buffer_writes(struct pipe_resource *r, uint64_t *serial,
     (void)r, (void)serial, (void)writes;
     return false;
 }
-int poulsback_resource_buffer_initial(struct pipe_resource *r, void **cpu, size_t *bytes)
+int poulsback_resource_buffer_initial(const struct pipe_context *p, struct pipe_resource *r,
+                                      void **cpu, size_t *bytes)
 {
-    (void)r, (void)cpu, (void)bytes;
+    (void)p, (void)r, (void)cpu, (void)bytes;
     return -EINVAL;
 }
 
@@ -517,6 +518,7 @@ int main(void)
     static char nul_name[] = "pouls\0ack";
     static char wrong[] = "i915";
 
+    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1); /* no file in the caller's home */
     assert(poulsback_drm_identify(-1) == POULSBACK_DRM_INVALID_FD);
     assert(query_count == 0 && free_count == 0);
     query_fails = 1;

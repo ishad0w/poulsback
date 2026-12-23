@@ -190,7 +190,8 @@ static void fanout_draw(struct poulsback_context *c, struct pipe_resource *front
     if (both)
         assert(skips == 2 && skipped[0].target == front && !skipped[0].paused &&
                skipped[1].target == back && skipped[1].paused &&
-               !strcmp(skipped[0].why, "bound state") && !strcmp(skipped[1].why, "bound state"));
+               !strcmp(skipped[0].why, "a program or state object is missing") &&
+               !strcmp(skipped[1].why, "a program or state object is missing"));
     else
         assert(skips == 1 && skipped[0].target == front && !skipped[0].paused &&
                !strcmp(skipped[0].why, "a depth or stencil write into two colour targets"));
@@ -355,7 +356,8 @@ static void wide_targets(struct pipe_screen *screen)
     draw(&c->base, &info, 0, NULL, &one, 1);
     drawing = NULL;
     assert(!c->error && skips == 2 && !skipped[0].paused && skipped[1].paused &&
-           !strcmp(skipped[0].why, "bound state") && !strcmp(skipped[1].why, "bound state") &&
+           !strcmp(skipped[0].why, "a program or state object is missing") &&
+           !strcmp(skipped[1].why, "a program or state object is missing") &&
            skipped[0].target == c->wide.stage && skipped[1].target == c->wide.stage);
     destroy(&c->base);
     pipe_resource_reference(&front, NULL);
@@ -410,8 +412,9 @@ static void wide_replays(struct pipe_screen *screen)
     skips = 0;
     drawing = c;
     draw(&c->base, &fan, 0, NULL, &four, 1);
-    assert(!c->error && skips == 2 && !strcmp(skipped[0].why, "bound state") &&
-           !strcmp(skipped[1].why, "bound state"));
+    assert(!c->error && skips == 2 &&
+           !strcmp(skipped[0].why, "a program or state object is missing") &&
+           !strcmp(skipped[1].why, "a program or state object is missing"));
     assert(skipped[0].tile.x0 == 0 && skipped[0].tile.x1 == 2048 && skipped[0].tile.y1 == 1080 &&
            skipped[0].x == 0 && skipped[1].tile.x0 == 2048 && skipped[1].tile.x1 == 2944 &&
            skipped[1].x == 896);
@@ -449,7 +452,7 @@ static void wide_replays(struct pipe_screen *screen)
     lines.u.raster.flatshade = 1;
     skips = 0;
     draw(&c->base, &fan, 0, NULL, &four, 1);
-    assert(skips == 2 && !strcmp(skipped[0].why, "bound state"));
+    assert(skips == 2 && !strcmp(skipped[0].why, "a program or state object is missing"));
     wrap_colour = 1u << 1;
     skips = 0;
     draw(&c->base, &fan, 0, NULL, &four, 1);
@@ -459,7 +462,7 @@ static void wide_replays(struct pipe_screen *screen)
     /* plain fill: tiled again */
     skips = 0;
     draw(&c->base, &fan, 0, NULL, &four, 1);
-    assert(skips == 2 && !strcmp(skipped[0].why, "bound state"));
+    assert(skips == 2 && !strcmp(skipped[0].why, "a program or state object is missing"));
     c->bound[RASTER] = NULL;
     /* a triangle over the whole drawable is no rectangle: refused by name, nothing drawn */
     const struct pipe_draw_info list = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
@@ -542,23 +545,24 @@ static void wide_dispatch(struct pipe_screen *screen)
     c->wide.view.x = 1792;
     skips = 0;
     draw(&c->base, &list, 0, NULL, &three, 1);
-    assert(skips == 1 && !strcmp(skipped[0].why, "bound state") && c->wide.view.x == 1024 &&
-           !c->wide.narrowed);
+    assert(skips == 1 && !strcmp(skipped[0].why, "a program or state object is missing") &&
+           c->wide.view.x == 1024 && !c->wide.narrowed);
     /* a viewport at -1500..548: clipped to -1024 its reach holds at origin 0; drawn, not refused */
     c->viewport = c->wide.viewport =
         (struct pipe_viewport_state){.scale = {1024, 540, 1}, .translate = {-476, 540, 0}};
     c->wide.scissor = (struct pipe_scissor_state){0, 0, 3840, 1080};
     skips = 0;
     draw(&c->base, &list, 0, NULL, &three, 1);
-    assert(skips == 1 && !strcmp(skipped[0].why, "bound state") && c->wide.view.x == 0);
+    assert(skips == 1 && !strcmp(skipped[0].why, "a program or state object is missing") &&
+           c->wide.view.x == 0);
     /* a viewport at 2000..4048 hangs past the window's edge: clipped there its reach holds at the
      * last origin, 1792; drawn (its vertices past 3840 clamp, as documented), not refused */
     c->viewport = c->wide.viewport =
         (struct pipe_viewport_state){.scale = {1024, 540, 1}, .translate = {3024, 540, 0}};
     skips = 0;
     draw(&c->base, &list, 0, NULL, &three, 1);
-    assert(skips == 1 && !strcmp(skipped[0].why, "bound state") && c->wide.view.x == 1792 &&
-           joinable(c));
+    assert(skips == 1 && !strcmp(skipped[0].why, "a program or state object is missing") &&
+           c->wide.view.x == 1792 && joinable(c));
     /* a whole-drawable quad of a literal-w program under a scissor at 3000..3100, its vertices
      * over 0..1000: no pixel, nothing drawn, the stage where it was, the draw marked */
     literal_w = true;
@@ -572,8 +576,8 @@ static void wide_dispatch(struct pipe_screen *screen)
         quad[k][0] = quad[k][0] < 0 ? -1.0f + 4000.0f / 3840.0f : -1.0f + 7600.0f / 3840.0f;
     skips = 0;
     draw(&c->base, &fan, 0, NULL, &four, 1);
-    assert(skips == 1 && !strcmp(skipped[0].why, "bound state") && c->wide.view.x == 1792 &&
-           c->wide.narrowed && !joinable(c));
+    assert(skips == 1 && !strcmp(skipped[0].why, "a program or state object is missing") &&
+           c->wide.view.x == 1792 && c->wide.narrowed && !joinable(c));
     for (unsigned k = 0; k < 4; k++)
         quad[k][0] = quad[k][0] < -1.0f + 5000.0f / 3840.0f ? -1.0f : -1.0f + 2000.0f / 3840.0f;
     c->wide.view.x = 0;
@@ -586,8 +590,8 @@ static void wide_dispatch(struct pipe_screen *screen)
     /* the same quad under a scissor it covers: the stage follows its vertices */
     c->wide.scissor = (struct pipe_scissor_state){0, 0, 3840, 1080};
     draw(&c->base, &fan, 0, NULL, &four, 1);
-    assert(skips == 1 && !strcmp(skipped[0].why, "bound state") && c->wide.narrowed &&
-           c->wide.view.x == 0);
+    assert(skips == 1 && !strcmp(skipped[0].why, "a program or state object is missing") &&
+           c->wide.narrowed && c->wide.view.x == 0);
     literal_w = false;
     drawing = NULL;
     /* the wide depth is the planes': a map of it is refused by name */

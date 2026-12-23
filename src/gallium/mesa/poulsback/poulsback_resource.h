@@ -153,7 +153,12 @@ void poulsback_resource_index_range_keep(struct pipe_resource *,
 bool poulsback_resource_buffer_writes(struct pipe_resource *, uint64_t *serial, uint32_t *writes);
 /* A new buffer's bytes for its creator to fill, all of them written from now on. -EINVAL once
  * anything has written or mapped the buffer. */
-int poulsback_resource_buffer_initial(struct pipe_resource *, void **cpu, size_t *bytes);
+int poulsback_resource_buffer_initial(const struct pipe_context *, struct pipe_resource *,
+                                      void **cpu, size_t *bytes);
+/* The buffer's bytes become undefined (glBufferData without data, glInvalidateBufferData) and later
+ * writes meet no reader queued before:
+ * docs/internals/mesa/resources.md#invalidated-buffers. Nothing for another resource. */
+void poulsback_resource_buffer_invalidate(struct pipe_context *, struct pipe_resource *);
 /* The buffer's bytes for reading during the call; -EBUSY while a transfer maps it. */
 int poulsback_resource_buffer_borrow(struct pipe_resource *, const void **out, size_t *bytes);
 /* Buffer storage for the open frame's job; CPU is valid during the draw only. */

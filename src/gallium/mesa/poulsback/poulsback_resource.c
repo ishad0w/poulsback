@@ -56,6 +56,9 @@ struct poulsback_resource {
      * a buffer's CPU writes, and RANGES are the index ranges scanned since the last. */
     struct util_range valid;
     uint32_t writes;
+    /* An invalidation could not replace busy storage: until a write does, or finds it idle,
+     * unsynchronized writes are synchronized. */
+    bool kept_busy;
     uint32_t wide_depth_writes;
     struct poulsback_index_range ranges[POULSBACK_INDEX_RANGES];
     unsigned range_next;
@@ -181,6 +184,10 @@ struct poulsback_resource_domain {
     pthread_mutex_t lock;
     pthread_cond_t unmapped; /* a transfer left TRANSFERS; its timed waits are CLOCK_MONOTONIC */
     int error, cleanup_error;
+    /* The context that wrote buffer bytes, and whether it is not the only one so far: storage used
+     * before may then hold another's. */
+    const struct pipe_context *writer;
+    bool writers;
     uint64_t pot_hits, pot_rebuilds, apron_hits, apron_rebuilds, apron_bytes;
     /* The linear copy kept for the next map of a layout texture, up to STAGING_SPARE_MAX: 32-bit
      * glibc maps and unmaps every allocation over 512 KiB, which costs a streamed upload a page
@@ -1650,6 +1657,13 @@ bool poulsback_resource_buffer_counts(struct pipe_screen *screen, struct poulsba
 }
 void poulsback_resource_context_init(struct pipe_context *ctx)
 {
+    struct poulsback_resource_domain *d = domain(ctx->screen);
+    if (d) {
+        /* a new context at the address of the writer, which is gone */
+        pthread_mutex_lock(&d->lock);
+        d->writers |= d->writer == ctx;
+        pthread_mutex_unlock(&d->lock);
+    }
     ctx->texture_map = map_texture;
     ctx->texture_unmap = unmap_texture;
     ctx->texture_subdata = u_default_texture_subdata; /* through map_texture */
@@ -2037,6 +2051,12 @@ bool poulsback_resource_generate_mipmap(struct pipe_context *ctx, struct pipe_re
     return !ret;
 }
 
+/* Before CTX's bytes go into buffer storage. */
+static void buffer_writer(struct poulsback_resource_domain *d, const struct pipe_context *ctx)
+{
+    d->writers |= d->writer && d->writer != ctx;
+    d->writer = ctx;
+}
 static void buffer_written(struct poulsback_resource *r)
 {
     r->writes++;
@@ -2053,11 +2073,32 @@ static int buffer_write(struct poulsback_resource_domain *d, struct poulsback_re
         bytes && !util_ranges_intersect(&r->valid, (unsigned)offset, (unsigned)(offset + bytes));
     buffer_written(r);
     buffers_completed(d);
-    ret = fresh ? 0 : poulsback_slab_rename(d->slab, &r->storage, offset, bytes);
+    ret = fresh ? 0 : poulsback_slab_rename(d->slab, &r->storage, offset, bytes, false);
     r->cpu = r->storage->cpu;
+    r->kept_busy &= fresh || ret;
     if (bytes)
         util_range_add(&r->base, &r->valid, (unsigned)offset, (unsigned)(offset + bytes));
     return ret;
+}
+void poulsback_resource_buffer_invalidate(struct pipe_context *ctx, struct pipe_resource *base)
+{
+    struct poulsback_resource_domain *d = lock_domain(base);
+    struct poulsback_resource *r;
+    if (!d)
+        return;
+    r = find_resource(d, base);
+    /* bytes never written are undefined already */
+    if (r && r->storage && r->valid.start < r->valid.end) {
+        buffers_completed(d);
+        if (!r->mapped && !poulsback_slab_rename(d->slab, &r->storage, 0, r->cpu_bytes,
+                                                 d->writers || d->writer != ctx)) {
+            r->cpu = r->storage->cpu;
+            buffer_written(r);
+            util_range_set_empty(&r->valid);
+        }
+        r->kept_busy = storage_busy(d, r);
+    }
+    pthread_mutex_unlock(&d->lock);
 }
 static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, unsigned level,
                         unsigned usage, const struct pipe_box *box, struct pipe_transfer **out)
@@ -2082,7 +2123,7 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
         (usage & UINT32_C(0xff000000)))
         goto done;
     /* nor does a write of bytes never written: no job reads a defined byte of them */
-    const bool unsynced = (usage & PIPE_MAP_UNSYNCHRONIZED) ||
+    const bool unsynced = ((usage & PIPE_MAP_UNSYNCHRONIZED) && !r->kept_busy) ||
                           ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
                            !util_ranges_intersect(&r->valid, (unsigned)box->x,
                                                   (unsigned)box->x + (unsigned)box->width));
@@ -2100,6 +2141,7 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
             ret = buffer_write(d, r, 0, 0);
         if (ret)
             goto done;
+        r->kept_busy = false; /* idle or replaced */
     }
     /* Only now is the list final, as the waits above may have dropped the lock. A whole discard
      * empties the valid range, so it overlaps every open transfer. */
@@ -2116,8 +2158,10 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
         ret = -ENOMEM;
         goto done;
     }
-    if (usage & PIPE_MAP_WRITE)
+    if (usage & PIPE_MAP_WRITE) {
+        buffer_writer(d, ctx);
         buffer_written(r);
+    }
     /* UNSYNCHRONIZED writes in place, the caller's promise; a whole discard keeps no byte */
     ret = 0;
     if ((usage & PIPE_MAP_WRITE) && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE))
@@ -2189,6 +2233,7 @@ static void copy_region(struct pipe_context *ctx, struct pipe_resource *dst, uns
     /* A busy destination is renamed first. A same-buffer source is then read from the old storage,
      * which stays until its last job completes, or overlaps in place. */
     const uint8_t *source = s->cpu + (unsigned)b.x;
+    buffer_writer(d, ctx);
     ret = buffer_write(d, r, dstx, (unsigned)b.width);
     if (!ret)
         memmove(r->cpu + dstx, source, (unsigned)b.width);
@@ -2376,7 +2421,8 @@ bool poulsback_resource_buffer_writes(struct pipe_resource *base, uint64_t *seri
     pthread_mutex_unlock(&d->lock);
     return ok;
 }
-int poulsback_resource_buffer_initial(struct pipe_resource *base, void **cpu, size_t *bytes)
+int poulsback_resource_buffer_initial(const struct pipe_context *ctx, struct pipe_resource *base,
+                                      void **cpu, size_t *bytes)
 {
     struct poulsback_resource_domain *d;
     struct poulsback_resource *r;
@@ -2385,6 +2431,7 @@ int poulsback_resource_buffer_initial(struct pipe_resource *base, void **cpu, si
         return -EINVAL;
     r = find_resource(d, base);
     if (r && r->cpu && r->storage && !r->mapped && !r->writes && r->valid.start >= r->valid.end) {
+        buffer_writer(d, ctx);
         buffer_written(r);
         util_range_add(&r->base, &r->valid, 0, (unsigned)r->cpu_bytes);
         *cpu = (void *)r->cpu;

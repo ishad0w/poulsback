@@ -30,7 +30,7 @@ static unsigned checks;
  * earns it. */
 #define ROWS(X)                                                                                    \
     X(polygon_offset, "polygon offset", r->offset_tri = 1; r->offset_clamp = 1)                    \
-    X(multisample, "rasterizer", r->multisample = 1)
+    X(multisample, "an unsupported rasterizer state", r->multisample = 1)
 
 #define X(id, why, set)                                                                            \
     static void set_##id(struct pipe_rasterizer_state *r)                                          \
@@ -793,7 +793,8 @@ int main(void)
                 c->refusal = NULL;
                 CHECK(draw_supported(c, shapes[i]) && !c->refusal);
                 draw(&c->base, &info, 0, NULL, &d, 1);
-                CHECK(!c->error && c->refusal && !strcmp(c->refusal, "no GPU program"));
+                CHECK(!c->error && c->refusal &&
+                      !strcmp(c->refusal, "no vertex program for the GPU"));
             }
         /* an adjacency primitive meets the refusal it meets on a colour target */
         const struct pipe_draw_info adjacency = {.mode = MESA_PRIM_LINES_ADJACENCY,
@@ -814,7 +815,8 @@ int main(void)
                                               .depth0 = 1};
         struct pipe_depth_stencil_alpha_state *z = &states[DEPTH].u.depth;
         static const char *const refusals[] = {
-            "depth without a depth buffer", "depth without a depth buffer", "stencil", "stencil"};
+            "depth without a depth buffer", "depth without a depth buffer",
+            "stencil without a stencil buffer", "stencil without a stencil buffer"};
         *r = plain;
         memset(z, 0, sizeof(*z));
         c->fb.nr_cbufs = 1;

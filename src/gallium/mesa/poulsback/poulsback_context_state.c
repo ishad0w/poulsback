@@ -10,6 +10,7 @@
 #include "sgx535_texture_words.h"
 #include "nir_builder.h"
 #include "util/u_blitter.h"
+#include "util/u_debug_cb.h"
 #include "util/u_transfer.h"
 
 /* Gallium passes a context only the CSOs it created (shareable_shaders is off), so the owner tag
@@ -1011,6 +1012,10 @@ static void flush_resource(struct pipe_context *p, struct pipe_resource *r)
 static void invalidate_resource(struct pipe_context *p, struct pipe_resource *r)
 {
     struct poulsback_context *c = ctx(p);
+    if (r && r->target == PIPE_BUFFER) {
+        poulsback_resource_buffer_invalidate(p, r);
+        return;
+    }
     poulsback_resource_zs_set_valid(r, false);
     /* the open frame's own depth attachment is discarded at the frame's swap unless a clear or
      * a draw comes first (docs/internals/mesa/frames.md#discarded-window-depth) */
@@ -2255,6 +2260,7 @@ cpu:
 static void blit_skip(struct poulsback_context *c, const char *why)
 {
     poulsback_metrics_skipped(POULSBACK_METRICS_BLIT, why);
+    poulsback_context_debug_skip(c, "blit", why);
     if (c->blit_refusal != why)
         fprintf(stderr, "poulsback: blit skipped: %s\n", why);
     c->blit_refusal = why;
@@ -2456,6 +2462,7 @@ void poulsback_context_state_init(struct poulsback_context *c)
 {
     c->base.get_device_reset_status = reset_status;
     c->base.set_device_reset_callback = reset_callback;
+    c->base.set_debug_callback = u_default_set_debug_callback;
     c->base.create_rasterizer_state = create_raster;
     c->base.bind_rasterizer_state = bind_raster;
     c->base.delete_rasterizer_state = delete_raster;

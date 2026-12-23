@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -155,6 +156,10 @@ static drmPciBusInfo device_pci = {.domain = 0, .bus = 0, .dev = 2, .func = 0};
 static drmPciDeviceInfo device_info = {.vendor_id = 0x8086, .device_id = 0x8108};
 static drmDevice device_fixture = {
     .bustype = DRM_BUS_PCI, .businfo.pci = &device_pci, .deviceinfo.pci = &device_info};
+void captable_device_id(uint16_t id)
+{
+    device_info.device_id = id;
+}
 int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *out)
 {
     (void)fd, (void)flags;
@@ -411,13 +416,16 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
 }
 
 /* A mapping of the device at a BO's offset, or of a dma-buf from its start, is of the BO's
- * memfd pages. */
+ * memfd pages. A file of the disk (Mesa's shader cache index) is mapped as it is. */
 void *mmap(void *address, size_t length, int protection, int flags, int fd, off_t offset)
 {
     if (fd >= 0 && fd != memory && memory >= 0) {
-        if (fd < FDS && fd_bo[fd].used)
+        const bool dma_buf = fd < FDS && fd_bo[fd].used;
+        struct stat st;
+        if (dma_buf)
             offset += (off_t)fd_bo[fd].bo.offset;
-        fd = memory;
+        if (dma_buf || fstat(fd, &st) || !S_ISREG(st.st_mode))
+            fd = memory;
     }
 #ifdef SYS_mmap2
     return (void *)syscall(SYS_mmap2, address, length, protection, flags, fd, offset >> 12);

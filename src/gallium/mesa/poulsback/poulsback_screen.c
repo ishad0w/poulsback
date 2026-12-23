@@ -13,6 +13,11 @@
 #include "poulsback_vertex.h"
 #include "pipe/p_screen.h"
 #include "tgsi/tgsi_exec.h"
+#include "util/build_id.h"
+#include "util/disk_cache.h"
+#include "util/hex.h"
+#include "util/mesa-blake3.h"
+#include "util/os_misc.h"
 #include "util/u_screen.h"
 #include "util/format/u_format.h"
 #include "sgx535_fs.h"
@@ -36,6 +41,7 @@ _Static_assert(ARB_VERTEX_INSTRUCTIONS >= 128u && ARB_FRAGMENT_INSTRUCTIONS >= 7
 struct poulsback_screen {
     struct pipe_screen base;
     struct poulsback_resource_domain *resources;
+    struct disk_cache *programs;
     int fd;
 };
 static const char *name(struct pipe_screen *s)
@@ -64,7 +70,33 @@ static void destroy(struct pipe_screen *base)
     poulsback_metrics_bind(base, false);
     if (poulsback_resource_domain_destroy(s->resources))
         return;
+    disk_cache_destroy(s->programs); /* after its queued writes */
     free(s);
+}
+/* Mesa's cache of linked GLSL programs on disk (docs/internals/mesa/index.md#program-cache). The
+ * key holds the build id of the library this code is in, the chip, and NIR_SKIP, which drops
+ * compiler passes in a build with assertions and is in none of Mesa's own keys. Without a build id
+ * there is no cache: Mesa's substitute, the file's time, can be the same for two builds. */
+static struct disk_cache *open_programs(struct pipe_screen *screen)
+{
+    const struct build_id_note *build = build_id_find_nhdr_for_addr(open_programs);
+    const char *skip = os_get_option("NIR_SKIP");
+    blake3_hasher hash;
+    uint8_t digest[BLAKE3_KEY_LEN];
+    char id[BLAKE3_HEX_LEN];
+    if (!build || !build_id_length(build))
+        return NULL;
+    _mesa_blake3_init(&hash);
+    _mesa_blake3_update(&hash, build_id_data(build), build_id_length(build));
+    if (skip)
+        _mesa_blake3_update(&hash, skip, strlen(skip));
+    _mesa_blake3_final(&hash, digest);
+    mesa_bytes_to_hex(id, digest, sizeof(digest));
+    return disk_cache_create(name(screen), id, screen->caps.device_id);
+}
+static struct disk_cache *programs(struct pipe_screen *screen)
+{
+    return ((struct poulsback_screen *)screen)->programs;
 }
 /* The formats, their storage and how they are read and rendered:
  * docs/internals/mesa/resources.md#surface-and-sampler-ownership. */
@@ -200,6 +232,8 @@ static void init_caps(struct pipe_screen *screen)
     c->texrect = false;
     /* GBM and the DRI image loader allocate window buffers through dma-bufs */
     c->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
+    /* invalidate_resource takes buffers, so glBufferData without data keeps its resource */
+    c->invalidate_buffer = true;
     /* buffers map per transfer */
     c->buffer_map_persistent_coherent = false;
     /* A mapped buffer refuses a vertex fetch unless its transfers spare the fetched bytes
@@ -410,6 +444,8 @@ static struct pipe_screen *screen_create(int fd)
     s->base.context_create = published_context_create;
     s->base.get_screen_fd = screen_fd;
     s->base.is_format_supported = is_format_supported;
+    s->programs = open_programs(&s->base);
+    s->base.get_disk_shader_cache = programs;
     return &s->base;
 }
 

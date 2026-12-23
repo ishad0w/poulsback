@@ -483,7 +483,7 @@ required change, and its component guide defines the applicable interface or int
 | `size` | never fails: `check` reports a product file over 1,500 lines or a function over 200 |
 | `size-literals` | any unqualified hardware constant ([details](#size-literals-gate)) |
 | `vendor-strings` | a C string literal in `kernel/`, `src/`, `include/` or the added lines of `gma500.patch` that names the vendor driver, one hit per literal; comments, tests and docs are outside it, and the list holds no `vendor-strings` entry |
-| `fs-pins` | a fragment shader in `tests/compiler/` that states a count (`instructions-at-most N`, `instructions-at-least N`, `waits-at-most N`, `alpha-dead-saves-at-least N` or `compare-marks MARKED PLAIN`, [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp)) whose run of that fixture does not exit 0 ([details](#fs-pins-gate)) |
+| `fs-pins` | a fragment shader in `tests/compiler/` that states a count (`instructions-at-most N`, `instructions-at-least N`, `waits-at-most N`, `alpha-dead-saves-at-least N` or `compare-marks MARKED PLAIN`, [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp)), or a vertex shader there that states `vertex-instructions-at-most N`, whose run of that fixture does not exit 0 ([details](#fs-pins-gate)) |
 | `stale` | a `poulsback_`/`sgx535_`/`POULSBACK_`/`SGX535_` name in a comment, document or JSON file, or a `name()` in a C comment, that no code, string or file defines; a backticked driver path that does not exist (the RE book `docs/re/` is exempt from the path rule) |
 | `dead` | a product function the real link drops: libgallium (the SDK's link line with this archive: members it never extracts count) and the DDX with `--gc-sections`, or a module function unreachable through relocations from the loader's sections (`.gnu.linkonce.this_module`, `__param`, tracepoints; metadata such as `__mcount_loc` lists code without calling it) |
 | `test-reach` | such a function a test names, or one a test-named such function reaches through the relocation graph (its hit names that caller, whose ENDS it takes) |
@@ -570,8 +570,31 @@ difference from NIR or a refusal.
 
 The gate builds the fixture (`poulsback-fs-nir`, declared in
 `src/gallium/mesa/poulsback/tests/meson.build`) in its Mesa tree and
-[fs_pins.py](../../tools/fs_pins.py) runs each such shader with a generated vertex shader. The list
-holds no `fs-pins` entry.
+[fs_pins.py](../../tools/fs_pins.py) runs each such fragment shader with a generated vertex shader,
+and each such vertex shader with the fragment shader of the same name. The list holds no `fs-pins`
+entry.
+
+A vertex shader's run (`--vertex`) links the program a draw of `vec4` attributes takes, once for every
+ten outputs NIR stores and once with the point size, and compares those outputs with NIR's. It draws
+four random vertices at a time, once with all four valid and once with one to three invalid ones: a
+fetch leaves an invalid instance's register as it was, and a branch such a register could turn is an
+error of the model. To run it on any pair:
+
+```sh
+poulsback-fs-nir --vertex shader.vert shader.frag
+```
+
+It prints the counts of IR and linked instructions, fetches, temporaries and SA registers, or the
+refusal.
+
+Its limits:
+
+- a vertex shader that reads a texture is not run;
+- packed attributes, clamped colours and clip planes are not covered, nor whether a program that runs
+  per instance had to;
+- a vertex in which NIR computes a NaN is not compared; more than half of them is a failure;
+- integer uniforms are 0 to 5, so a program that indexes a smaller array with one is undefined there
+  and may differ.
 
 ### Gate builds
 
@@ -914,7 +937,7 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_ledger_dump.c](../../src/gallium/mesa/poulsback/tests/test_ledger_dump.c) | The ledger dump of a published screen (every `pipe_caps` and vertex/fragment `pipe_shader_caps` field, every format claim, one `ledger` line each in a fixed format), linked by `test_loader.c` and `test_caps_dump.c`; a field a Mesa update adds between two listed ones fails it |
 | [test_caps_dump.c](../../src/gallium/mesa/poulsback/tests/test_caps_dump.c) | `poulsback-caps-dump`, a device client: the same dump for the screen on the device's own DRM node; built with the set, run only on the device |
 | [test_private_mip.c](../../src/gallium/mesa/poulsback/tests/test_private_mip.c) | Resources, views and target words on fake GEM namespaces (and the stride image a level without them is drawn through) ([cases](#larger-fixtures)) |
-| [test_shader_indices.c](../../src/gallium/mesa/poulsback/tests/test_shader_indices.c) | Indexed uniform reads lowered to selects (affine indices that wrap at 32 bits, tables in the uniform space or UBO 0) against Mesa's NIR evaluator, and texture size queries; CPU only |
+| [test_shader_indices.c](../../src/gallium/mesa/poulsback/tests/test_shader_indices.c) | Indexed uniform reads lowered to selects (affine indices that wrap at 32 bits, a loop's strides, a branch condition's reads alone, tables in the uniform space or UBO 0) against Mesa's NIR evaluator, and texture size queries; CPU only |
 | [test_mipmap_tail.c](../../src/gallium/mesa/poulsback/tests/test_mipmap_tail.c) | The 32×32 twiddled mipmap-tail coalescing ([GPU mipmap generation](../internals/mesa/resources.md#gpu-mipmap-generation)): utility-job count, every square power-of-two size from 32 to 512, exact tail texel placement on a USSE simulation and the edge and refusal cases; no GPU |
 | [test_glvnd_patch.c](../../src/gallium/mesa/poulsback/tests/test_glvnd_patch.c) | libglvnd entrypoint patching on a modelled lookup: a patched stub reaches the calling thread's dispatch entry, also through an alias; names Mesa does not export stay untouched; built only with GLVND on i386 and run by the Mesa package build |
 | [test_texture.c](../../src/gallium/mesa/poulsback/tests/test_texture.c) | Textures in EMGD's layouts: templates, byte images, level boxes, staging copies and CPU-generated levels against a box filter and the texel-by-texel reference; `bench` prints host ns per texel and is no test |
@@ -932,10 +955,11 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_frame_fakes.h](../../src/gallium/mesa/poulsback/tests/test_frame_fakes.h) | The frame writer fixtures' shared model: fake BOs placed as the kernel places them (a VA range per class, the CODE bank window), the idle wait and a draw's shape and vertex program; each frame's noted code changes go through the kernel's own check, and no write to a CODE BO goes unnoted; included by `test_frame.c`, `test_frame_gpu.c` and `test_vertex_upload.c` |
 | [test_code_write_model.h](../../src/gallium/mesa/poulsback/tests/test_code_write_model.h) | `BO_CODE_WRITE` for the fixtures whose kernel is a model: its argument rules and the kernel's own [check](../../kernel/memory/poulsback_code_check.c) |
 | [test_captable.c](../../src/gallium/mesa/poulsback/tests/test_captable.c) | The [capability table](#capability-table): every advertised claim's legal uses, generated from the published screen; with [test_captable_kernel.c](../../src/gallium/mesa/poulsback/tests/test_captable_kernel.c), the UAPI it grants |
+| [test_disk_cache.c](../../src/gallium/mesa/poulsback/tests/test_disk_cache.c) | The [program cache](../internals/mesa/index.md#program-cache) through real GL contexts over the modelled kernel, one process per run: the key's inputs, no cache without a build id, programs alike without the cache, cold and warm, damaged files and their replacement, a directory that cannot be written, a setuid process, sources another stage, API or context of the share group refuses, program binaries, and an application's own cache in its place, several processes and threads at once |
 | [test_slab.c](../../src/gallium/mesa/poulsback/tests/test_slab.c) | Fake-BO placement, zeroing, reuse, retention, busy storage, renames, failure handling and a seeded byte model ending with every BO freed |
 | [test_surface_sampler.c](../../src/gallium/mesa/poulsback/tests/test_surface_sampler.c) | Surface and sampler-view descriptors and references through Mesa's own structures; no pixels or GPU operations |
 | [test_vertex_elements.c](../../src/gallium/mesa/poulsback/tests/test_vertex_elements.c) | The raw-input planner with fake buffer and uploader ownership: the storage it marks busy, unmap before acquire, byte extents and rollback |
-| [test_vertex_upload.c](../../src/gallium/mesa/poulsback/tests/test_vertex_upload.c) | The uploader joined with the canonical resource, the slab, reservation accounting and frame discard on fake BOs, and a direct index list's bytes, whose later write takes other storage; five cases by argument |
+| [test_vertex_upload.c](../../src/gallium/mesa/poulsback/tests/test_vertex_upload.c) | The uploader joined with the canonical resource, the slab, reservation accounting and frame discard on fake BOs, a direct index list's bytes, whose later write takes other storage, and buffers invalidated idle, busy, mapped and without memory; five cases by argument |
 | [test_viewport_mask.c](../../src/gallium/mesa/poulsback/tests/test_viewport_mask.c) | The context's mask, clear and stencil orchestration on a raster model of the emitted mask rectangles, whole operations against the writer's TA window, the region a frame asks, and the wide window stage's origins, loads, stores and clear fills |
 | [test_vertex_primitives.c](../../src/gallium/mesa/poulsback/tests/test_vertex_primitives.c) | The primitives `poulsback_vertex.c` emits, read back as the GPU fetches them and compared with the GL reference for every primitive type, count and index form ([cases](#larger-fixtures)) |
 | [test_raster_state.c](../../src/gallium/mesa/poulsback/tests/test_raster_state.c) | The rasterizer states a draw may have: one without a path is refused under its own name; polygon mode LINE and POINT per triangle draw; points and lines, one pixel or wide, into a depth-only framebuffer as triangles go, an adjacency primitive refused as on a colour target |
@@ -952,7 +976,7 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_frame_textures.c](../../src/gallium/mesa/poulsback/tests/test_frame_textures.c) | The open frame's room for a new texture: its 96 holds and the deleted textures it still samples, each miss counted by its cause, and an operation of every advertised unit fitting its capture |
 | [test_frame_gpu.c](../../src/gallium/mesa/poulsback/tests/test_frame_gpu.c) | GPU-shaded and CPU draws through the frame writer on fake BOs: TA entries, state records, PDS, programs, indices, BO lists, mip passes and their raster-only jobs, split chains, region frames, the unchanged-planes, discarded and depthless store skips (ISP depth and stencil writes, loads, chains) with the kernel's `NOSTORE_SPLIT`, and without it every store bit kept, and transactional refusals |
 | [test_blitter_fs.c](../../src/gallium/mesa/poulsback/tests/test_blitter_fs.c) | Mesa-built shaders (util_blitter's, fixed-function and application shapes) through `poulsback_nir_from_tgsi` and both backends, and the fragment program cache's keys |
-| [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp) | Backend word evaluation against Mesa's NIR evaluation for a supplied shader corpus; built with the set, run on a corpus; `make check` runs it on the shaders that state a count ([`fs-pins`](#quality-gates)) |
+| [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp) | Backend word evaluation, fragment or with `--vertex` vertex, against Mesa's NIR evaluation for a supplied shader corpus; built with the set, run on a corpus; `make check` runs it on the shaders that state a count ([`fs-pins`](#quality-gates)) |
 
 A NIR/model comparison has host scope, separate from device execution or API conformance.
 
@@ -986,6 +1010,7 @@ A NIR/model comparison has host scope, separate from device execution or API con
 - a refused sub-draw skipped under its own name;
 - what ends open calls, and open calls of user pointers drawn from their copies;
 - `draw`'s answers to a call's arguments, and the context flags;
+- the debug message of a skipped draw: once per reason, at most 16, none without a callback;
 - the NPOT box route;
 - the linear coordinate bias route (its vertex words, and the NPOT units whose reads drop the USE
   map and stay the PDS's).
@@ -1176,6 +1201,10 @@ runtime case enumeration.
 
 External suite binaries and complete external test-name files are not bundled with this repository.
 Smoke and regression selections do not substitute for the complete lists.
+
+Run API conformance suites with `MESA_SHADER_CACHE_DISABLE=true`: a program from the
+[program cache](../internals/mesa/index.md#program-cache) has no compiler or linker messages, so a
+result would depend on what ran before.
 
 A result binds one exact commit and the board that produced it; host results keep their own scope.
 

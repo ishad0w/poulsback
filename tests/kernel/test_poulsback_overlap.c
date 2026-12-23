@@ -391,9 +391,10 @@ int main(void)
             }
             if (o.raster) {
                 /* rasters in submission order; beside a running TA (not one
-                 * this event starts after it) only a raster-only one */
+                 * this event starts after it) only a raster-only one, queued
+                 * before that TA started (its USE cache invalidate covers it) */
                 id_bad |= !nr || raster_id || rq[0] <= last_raster ||
-                          (before.ta && e != TAF && !is_ro[rq[0]]);
+                          (before.ta && e != TAF && !is_ro[rq[0]]) || (ta_id && rq[0] >= ta_id);
                 raster_id = last_raster = rq[0];
                 memmove(rq, rq + 1, --nr * sizeof(*rq));
             }
