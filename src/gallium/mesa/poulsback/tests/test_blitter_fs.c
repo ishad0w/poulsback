@@ -7620,6 +7620,22 @@ static void vertex_texel_bias(void)
     CHECK(poulsback_vertex_shader_program_biased(vs, components, tc, 2, 0, NULL, &bias) == biased &&
           poulsback_vertex_shader_program_biased(vs, components, tc, 2, 0, NULL, NULL) == plain &&
           program_ir(vs)->constant_count == constants);
+    /* draws with and without a bias in turn: each has its own program and words, whichever way the
+     * draw without one says so (NULL, or words all zero) */
+    for (unsigned k = 0; k < 6; k++) {
+        const struct poulsback_vertex_bias zero = {0};
+        const float turn = 1.0f / (128.0f * (float)(65u + k));
+        uint32_t mask_slot = 0;
+        memcpy(&bias.word[0][0], &turn, 4);
+        CHECK(poulsback_vertex_shader_program_biased(vs, components, tc, 2, 0, NULL, &bias) ==
+              biased);
+        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) ==
+                  constants + 2u &&
+              out[constants] == bias.word[0][0] && out[constants + 1u] == bias.word[0][1]);
+        CHECK(poulsback_vertex_shader_program_biased(vs, components, tc, 2, 0, NULL,
+                                                     k & 1u ? &zero : NULL) == plain);
+        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) == constants);
+    }
     /* each layout's link is one attempt in the run metrics; a layout that has its variant, the
      * other skin size too, links nothing; and no fragment body compiled here */
     compile_counts(links[3]);
@@ -7646,6 +7662,60 @@ static void vertex_texel_bias(void)
         for (uint32_t o = 0; o < program_ir(vs)->output_count; o++)
             if (program_ir(vs)->output[o].location == VARYING_SLOT_TEX0)
                 CHECK(varying[o][2] == 0.25f + z && varying[o][3] == 1.0f + w);
+    }
+    /* the same output at two slots, s and t and (SGX535_VERTEX_FROM_Z) z and w: each slot's words
+     * are its first two components', and each reaches its own component of the output */
+    {
+        const struct sgx535_vertex_tc split[2] = {{VARYING_SLOT_TEX0, 2, 0},
+                                                  {VARYING_SLOT_TEX0 | SGX535_VERTEX_FROM_Z, 2, 0}};
+        struct poulsback_vertex_bias words = {0};
+        const float own[4] = {x, y, z, w};
+        memcpy(words.word[0], own, 8);
+        memcpy(words.word[1], own + 2, 8);
+        CHECK(poulsback_vertex_shader_program_biased(vs, components, split, 2, 0, NULL, &words) &&
+              program_ir(vs)->constant_count == constants + 4u);
+        uint32_t mask_slot = 0;
+        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) == constants + 4u);
+        struct vertex_run r = {.attribute = {1, 2, 3, 1, 1, 2, 3, 1}, .sa = out};
+        r.attribute[4 * input] = 0.75f, r.attribute[4 * input + 1] = 0.5f;
+        r.attribute[4 * input + 2] = 0.25f;
+        float position[4];
+        unsigned seen = 0;
+        vertex_run(program_ir(vs), &r, position, varying);
+        for (uint32_t o = 0; o < program_ir(vs)->output_count; o++)
+            if (program_ir(vs)->output[o].location == VARYING_SLOT_TEX0) {
+                seen++;
+                CHECK(varying[o][0] == 0.75f + x && varying[o][1] == 0.5f + y &&
+                      varying[o][2] == 0.25f + z && varying[o][3] == 1.0f + w);
+            }
+        CHECK(seen == 1);
+    }
+    /* two such slots in one layout, TEX0's z and w and TEX1's: each keeps its own words */
+    {
+        const struct sgx535_vertex_tc both[2] = {{VARYING_SLOT_TEX0 | SGX535_VERTEX_FROM_Z, 2, 0},
+                                                 {VARYING_SLOT_TEX1 | SGX535_VERTEX_FROM_Z, 2, 0}};
+        struct poulsback_vertex_bias words = {0};
+        const float own[4] = {x, y, z, w};
+        memcpy(words.word[0], own, 8);
+        memcpy(words.word[1], own + 2, 8);
+        CHECK(poulsback_vertex_shader_program_biased(vs, components, both, 2, 0, NULL, &words));
+        uint32_t mask_slot = 0;
+        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) == constants + 4u);
+        struct vertex_run r = {.attribute = {1, 2, 3, 1, 1, 2, 3, 1}, .sa = out};
+        r.attribute[4 * input + 2] = 0.25f;
+        float position[4];
+        unsigned seen = 0;
+        vertex_run(program_ir(vs), &r, position, varying);
+        for (uint32_t o = 0; o < program_ir(vs)->output_count; o++) {
+            const uint16_t location = program_ir(vs)->output[o].location;
+            if (location != VARYING_SLOT_TEX0 && location != VARYING_SLOT_TEX1)
+                continue;
+            const bool second = location == VARYING_SLOT_TEX1;
+            seen++;
+            CHECK(varying[o][2] == (second ? 0.5f + z : 0.25f + x) &&
+                  varying[o][3] == (second ? 2.0f + w : 1.0f + y));
+        }
+        CHECK(seen == 2);
     }
     /* coordinates of their own (docs/internals/mesa/resources.md#coordinates-of-their-own): TEX0
      * at two slots, the first biased in place, the second (SGX535_VERTEX_TWIN) on its own copy
@@ -7695,6 +7765,18 @@ static void vertex_texel_bias(void)
             for (uint32_t k = constants; k < constants + 6u; k++)
                 found |= out[k] == words.scale[1][0];
             CHECK(found);
+            /* a scale without a bias, linked and then found again with another factor */
+            for (unsigned k = 0; k < 3; k++) {
+                struct poulsback_vertex_bias alone = {.scaled = 2u};
+                const float factors[2] = {0.5f / (float)(k + 1u), 0.75f};
+                memcpy(alone.scale[1], factors, 8);
+                CHECK(poulsback_vertex_shader_program_biased(vs, components, twin, 2, 0, NULL,
+                                                             &alone));
+                CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) ==
+                      constants + 2u);
+                CHECK(out[constants] == alone.scale[1][0] &&
+                      out[constants + 1u] == alone.scale[1][1]);
+            }
         }
         CHECK(poulsback_vertex_shader_program_biased(vs, components, twin, 2, 0, NULL, NULL));
     }

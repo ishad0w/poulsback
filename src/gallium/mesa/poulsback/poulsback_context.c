@@ -1585,18 +1585,17 @@ static uint32_t coordinate_units(struct poulsback_context *c, enum mesa_prim mod
     return poulsback_fragment_samplers(fragment) & ~pattern & ~sprite_mask(c, mode);
 }
 
-/* The units read inside their texel-centre box over the call's DRAWS
+/* The ones of UNITS (coordinate_units) read inside their texel-centre box over the call's DRAWS
  * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box), their coordinates' bias into BIAS,
  * the vertices read into *SCANNED. Filled triangles and points only: the end fragments of a line,
  * or of a polygon in LINE or POINT mode, lie up to half a pixel past its vertices (GL 2.1
  * 3.4.1). */
 static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_info *info,
                           const struct pipe_draw_start_count_bias *draws, unsigned n,
-                          const struct poulsback_fragment *fragment,
+                          const struct poulsback_fragment *fragment, uint32_t units,
                           const struct sgx535_vertex_tc *tc, uint32_t tc_count,
                           struct poulsback_vertex_bias *bias, uint32_t *scanned)
 {
-    const uint32_t units = coordinate_units(c, info->mode, fragment);
     uint32_t ok = 0, readers[SGX535_FS_MAX_SAMPLERS] = {0}, size[SGX535_FS_MAX_SAMPLERS][2];
     uint32_t read[SGX535_FS_MAX_SAMPLERS] = {0};
     uint8_t slot[SGX535_FS_MAX_SAMPLERS];
@@ -1689,13 +1688,11 @@ static bool bias_unit(struct poulsback_context *c, uint32_t u, uint32_t size[2],
  * biased stay as they are. *LINEAR_UNITS: the units that qualify, *BIASED_UNITS: those whose reads
  * a biased slot covers, *DIRECT_UNITS: the NPOT ones among them. An NPOT unit is biased in all its
  * reads or in none: one read left without keeps the USE map, which would add the bias again. */
-static uint32_t bias_slots(struct poulsback_context *c, enum mesa_prim mode,
-                           const struct poulsback_fragment *fragment,
-                           const struct sgx535_vertex_tc *tc, uint32_t tc_count,
+static uint32_t bias_slots(struct poulsback_context *c, const struct poulsback_fragment *fragment,
+                           uint32_t units, const struct sgx535_vertex_tc *tc, uint32_t tc_count,
                            struct poulsback_vertex_bias *bias, uint32_t *linear_units,
                            uint32_t *biased_units, uint32_t *direct_units)
 {
-    const uint32_t units = coordinate_units(c, mode, fragment);
     uint32_t linear = 0, npot = 0, size[SGX535_FS_MAX_SAMPLERS][2],
              unit_slots[SGX535_FS_MAX_SAMPLERS] = {0};
     for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++) {
@@ -1708,6 +1705,10 @@ static uint32_t bias_slots(struct poulsback_context *c, enum mesa_prim mode,
             linear |= 1u << u, npot |= 1u << u;
     }
     const uint32_t taken = linear;
+    *direct_units = 0;
+    *linear_units = taken;
+    if (!linear)
+        return 0;
     struct poulsback_vertex_bias out;
     uint32_t slots, covered;
     /* Dropping a unit can open another's slot: chosen again, at most once per unit. */
@@ -1751,7 +1752,6 @@ static uint32_t bias_slots(struct poulsback_context *c, enum mesa_prim mode,
     *bias = out;
     *biased_units |= covered;
     *direct_units = npot;
-    *linear_units = taken;
     return slots;
 }
 
@@ -1939,32 +1939,38 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         if (result)
             return result == -EOPNOTSUPP ? gpu_refused(c, why) : result;
     }
-    struct poulsback_vertex_bias bias, box_bias;
     const uint32_t tcs = tc_count + (info->mode == MESA_PRIM_POINTS);
     /* Every program the draw may take scales its own coordinates; a twin variant that does not link
      * gives way to the program before anything is counted. */
-    struct poulsback_vertex_bias scale = {0};
-    if (fragment == c->bound[FS]->u.fs.twin_current &&
-        (!twin_scale(c, fragment, tc_count, &scale) ||
-         !poulsback_vertex_shader_program_biased(vs->u.vs.gpu, components, tc, tcs, clip_planes,
-                                                 forms, scale.scaled ? &scale : NULL))) {
-        twin_refuse(c, true);
-        return gpu_draw(c, info, modes, draws, n, depth_copy);
+    struct poulsback_vertex_bias bias, box_bias, scale;
+    scale.scaled = 0;
+    if (fragment == c->bound[FS]->u.fs.twin_current) {
+        memset(&scale, 0, sizeof(scale));
+        if (!twin_scale(c, fragment, tc_count, &scale) ||
+            !poulsback_vertex_shader_program_biased(vs->u.vs.gpu, components, tc, tcs, clip_planes,
+                                                    forms, scale.scaled ? &scale : NULL)) {
+            twin_refuse(c, true);
+            return gpu_draw(c, info, modes, draws, n, depth_copy);
+        }
     }
-    uint32_t scanned;
-    uint32_t box = box_units(c, info, draws, n, fragment, tc, tc_count, &bias, &scanned);
-    box_bias = bias;
+    uint32_t scanned = 0, box = 0, biased = 0;
     uint32_t linear_units = 0, covered_units = 0, direct_units = 0;
-    const uint32_t biased = bias_slots(c, info->mode, fragment, tc, tc_count, &bias, &linear_units,
-                                       &covered_units, &direct_units);
-    memcpy(bias.scale, scale.scale, sizeof(scale.scale));
-    memcpy(box_bias.scale, scale.scale, sizeof(scale.scale));
-    bias.scaled = box_bias.scaled = scale.scaled;
-    const struct poulsback_frame_gpu_program *vertex =
-        box || biased || scale.scaled
-            ? poulsback_vertex_shader_program_biased(vs->u.vs.gpu, components, tc, tcs, clip_planes,
-                                                     forms, &bias)
-            : NULL;
+    const struct poulsback_frame_gpu_program *vertex = NULL;
+    const uint32_t units = coordinate_units(c, info->mode, fragment);
+    if (units) {
+        box = box_units(c, info, draws, n, fragment, units, tc, tc_count, &bias, &scanned);
+        if (scale.scaled) {
+            memcpy(bias.scale, scale.scale, sizeof(scale.scale));
+            bias.scaled = scale.scaled;
+        }
+        if (box)
+            box_bias = bias;
+        biased = bias_slots(c, fragment, units, tc, tc_count, &bias, &linear_units, &covered_units,
+                            &direct_units);
+        if (box || biased || scale.scaled)
+            vertex = poulsback_vertex_shader_program_biased(vs->u.vs.gpu, components, tc, tcs,
+                                                            clip_planes, forms, &bias);
+    }
     /* Without the linked bias words the reads keep the USE map. */
     direct_units = vertex ? direct_units : 0;
     if (linear_units) {

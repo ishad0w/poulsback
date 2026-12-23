@@ -263,6 +263,7 @@ static struct {
     uint32_t volume_mip; /* units the capture takes as mip-filtered padded volumes */
     struct poulsback_vertex_bias bias;
     bool link_fails;
+    uint32_t fail_call; /* the one biased call whose link fails (1 the first), or 0 */
     int input[2];
 } box;
 static const struct poulsback_context *drawing;
@@ -479,7 +480,7 @@ fake_vs_program_biased(struct poulsback_vertex_shader *vs,
         return &plain;
     box.biased_calls++;
     box.bias = *bias;
-    return box.link_fails ? NULL : &program;
+    return box.link_fails || box.biased_calls == box.fail_call ? NULL : &program;
 }
 /* no output is the same on every vertex: every varying keeps its own mode */
 uint64_t fake_vs_invariant(const struct poulsback_vertex_shader *vs)
@@ -2276,6 +2277,24 @@ static void box_draws(struct poulsback_context *c)
               box.bias.word[t][1] == box_word(1.0f / (128.0f * (float)box.size[u][1])));
     }
     CHECK(box_call(c, MESA_PRIM_POINTS) == 3u);
+    /* between two such draws one whose program reads no texture: the plain program, no unit in the
+     * clamp form, and the next draw's words are its own again */
+    for (unsigned k = 0; k < 3; k++) {
+        states[FS].u.fs.backend = f32;
+        CHECK(!box_call(c, MESA_PRIM_TRIANGLES) && !box.biased_calls && got.program[0] == 1u);
+        states[FS].u.fs.backend = two;
+        box.size[0][0] = 296 + k, st[0][2][0] = st[0][5][0] = 295.5f / (296.0f + (float)k);
+        CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 3u && box.biased_calls == 1);
+        unsigned words = 0;
+        for (uint32_t t = 0; t < SGX535_VERTEX_TCS; t++)
+            for (uint32_t w = 0; w < 4u; w++)
+                words += box.bias.word[t][w] != 0;
+        CHECK(words == 4 && !box.bias.scaled);
+        for (uint32_t t = 0; t < tcs; t++)
+            CHECK(tc[t].location == VARYING_SLOT_TEX1 ||
+                  box.bias.word[t][0] == box_word(1.0f / (128.0f * (float)box.size[0][0])));
+    }
+    box.size[0][0] = 296, st[0][2][0] = st[0][5][0] = 295.5f / 296.0f;
 
     /* one vertex of unit 1's coordinate 1/256 texel past its last centre: unit 1 on the apron,
      * its coordinate unbiased; unit 0 keeps the clamp form and its bias */
@@ -2478,7 +2497,7 @@ static void box_draws(struct poulsback_context *c)
  * unit 0, times tex_scale1 at unit 1): both reads move, the first into TEX0's place (no other
  * read keeps it), and the vertex program scales each by its uniforms. One size keeps the
  * program; a scaled variant that does not link draws the program from then on. */
-static struct poulsback_fragment *scaled_fragment(void)
+static struct poulsback_fragment *scaled_fragment(bool boxed) /* BOXED: times unit 2 at TEX1 */
 {
     static const nir_shader_compiler_options options = {0};
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "convert");
@@ -2501,7 +2520,10 @@ static struct poulsback_fragment *scaled_fragment(void)
         nir_builder_instr_insert(&b, &tex->instr);
         texel[u] = &tex->def;
     }
-    nir_store_output(&b, nir_fmul(&b, texel[0], texel[1]), nir_imm_int(&b, 0), .write_mask = 15,
+    nir_def *product = nir_fmul(&b, texel[0], texel[1]);
+    if (boxed)
+        product = nir_fmul(&b, product, box_texel(&b, bary, 2, VARYING_SLOT_TEX1, 0));
+    nir_store_output(&b, product, nir_imm_int(&b, 0), .write_mask = 15,
                      .src_type = nir_type_float32,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
@@ -2564,7 +2586,8 @@ static void twin_draws(struct poulsback_context *c)
     static float st[6][4];
     static const float scale[4] = {1.0f, 1080.0f / 1088.0f, 0.5f, 0.25f};
     struct poulsback_fragment *const f32 = states[FS].u.fs.backend;
-    struct poulsback_fragment *shared = box_fragment(true, false), *convert = scaled_fragment();
+    struct poulsback_fragment *shared = box_fragment(true, false),
+                              *convert = scaled_fragment(false);
     const struct state elements_was = states[ELEMENTS];
     const uint32_t vb_count = c->vb_count;
     drawing = c;
@@ -2654,6 +2677,47 @@ static void twin_draws(struct poulsback_context *c)
     states[VS].u.vs.gpu = (struct poulsback_vertex_shader *)&states[FS];
     CHECK(twin_call(c) == 2u);
     states[VS].u.vs.gpu = vs_was;
+
+    /* beside the scaled reads one inside its box, and the link with all their words fails: the box
+     * words alone are linked, with the scale of both coordinates */
+    {
+        struct poulsback_fragment *f = scaled_fragment(true);
+        static float centre[6][4];
+        for (unsigned v = 0; v < 6; v++)
+            centre[v][0] = (v % 2 ? 295.5f : 0.5f) / 296.0f,
+            centre[v][1] = (v % 3 ? 193.5f : 0.5f) / 194.0f;
+        twin_reset();
+        states[FS].u.fs.backend = f;
+        states[ELEMENTS].u.ve.count = 3;
+        states[ELEMENTS].u.ve.components[2] = 4;
+        states[ELEMENTS].u.ve.element[2] =
+            (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                                         .src_stride = 16,
+                                         .vertex_buffer_index = 2};
+        c->vb_count = 3;
+        c->vb[2] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = centre};
+        box.size[2][0] = 296, box.size[2][1] = 194;
+        box.fail_call = 2; /* the first asks whether the variant links at all */
+        twin_call(c);
+        CHECK(box.biased_calls == 3 && got.program[0] == 2u && box.capture_box == 4u);
+        box.fail_call = 0;
+        const uint32_t tcs = poulsback_fragment_tcs(states[FS].u.fs.twin[0].fragment, tc);
+        CHECK(tcs == 3u && util_bitcount(box.bias.scaled) == 2u);
+        for (uint32_t t = 0; t < tcs; t++) {
+            const bool boxed = tc[t].location == VARYING_SLOT_TEX1;
+            const unsigned u = tc[t].location & SGX535_VERTEX_TWIN ? 1u : 0u;
+            CHECK(boxed == !(box.bias.scaled >> t & 1u));
+            CHECK(box.bias.word[t][0] == (boxed ? box_word(1.0f / (128.0f * 296.0f)) : 0u) &&
+                  box.bias.word[t][1] == (boxed ? box_word(1.0f / (128.0f * 194.0f)) : 0u));
+            CHECK(boxed || (box.bias.scale[t][0] == box_word(scale[2u * u]) &&
+                            box.bias.scale[t][1] == box_word(scale[2u * u + 1u])));
+        }
+        box.size[2][0] = box.size[2][1] = 0;
+        c->vb_count = 2, states[ELEMENTS].u.ve.count = 2;
+        twin_reset();
+        states[FS].u.fs.backend = convert;
+        poulsback_fragment_destroy(f);
+    }
 
     /* POT stride images (256 x 256 and 128 x 128): the scaled reads move, 1/128 texel each */
     twin_reset();
