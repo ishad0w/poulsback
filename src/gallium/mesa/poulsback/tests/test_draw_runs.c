@@ -1758,6 +1758,38 @@ static void open_maps(struct poulsback_context *c)
     transfers = 0;
     bind_vb(c, 1, 0, 0, false);
 
+    /* two vertex buffers: a map of the second is held against the bytes fetched from it, those of
+     * a joined call too */
+    {
+        struct state *ve = c->bound[ELEMENTS];
+        const struct pipe_vertex_element second_was = ve->u.ve.element[1];
+        const unsigned count_was = ve->u.ve.count;
+        const uint8_t bytes_was = ve->u.ve.bytes[1], components_was = ve->u.ve.components[1];
+        ve->u.ve.element[1] =
+            (struct pipe_vertex_element){.src_stride = 8, .vertex_buffer_index = 1};
+        ve->u.ve.count = 2, ve->u.ve.bytes[1] = 8, ve->u.ve.components[1] = 2;
+        const struct pipe_vertex_buffer pair[2] = {{.buffer.resource = &vbo[0]},
+                                                   {.buffer.resource = &vbo[1]}};
+        vertex_buffers(&c->base, 2, pair);
+        for (unsigned joined = 0; joined < 2; joined++)
+            for (unsigned meets = 0; meets < 2; meets++) {
+                const unsigned end = joined ? 64 : 32;
+                transfers = 0;
+                opened(c);
+                if (joined)
+                    call(c, MESA_PRIM_POLYGON, 4, 4);
+                CHECK(c->open.count == 1 + joined && c->open.hull[0][1] == 2u * end &&
+                      c->open.hull[1][0] == 0 && c->open.hull[1][1] == end);
+                MAP(&vbo[1], tail, (int)(end - meets), 64);
+                CHECK(got.draws == meets && c->open.count == (meets ? 0 : 1 + joined));
+                hook(c);
+            }
+        transfers = 0;
+        ve->u.ve.element[1] = second_was, ve->u.ve.count = count_was;
+        ve->u.ve.bytes[1] = bytes_was, ve->u.ve.components[1] = components_was;
+        bind_vb(c, 1, 0, 0, false);
+    }
+
     /* each of these ends them first: a box meeting [0, 64) (one byte), a map that may read, a
      * synchronized one, a whole discard, a constant buffer of theirs; then a map of the same box
      * after an unmap is checked again */

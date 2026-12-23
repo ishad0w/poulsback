@@ -272,22 +272,29 @@ static int emit_objects(struct poulsback_context *c, const struct poulsback_obje
     CHECK(!capacity_writer || poulsback_frame_draws(capacity_writer) == objects);
     return e ? e : poulsback_context_objects_emit(c, p);
 }
-static int draw_mask(struct poulsback_context *c, bool scissor)
+/* A plan as the stack may hold it: every byte stale. */
+static struct poulsback_object_plan stale_plan(void)
 {
     struct poulsback_object_plan p;
+    memset(&p, 0xa5, sizeof(p));
+    return p;
+}
+static int draw_mask(struct poulsback_context *c, bool scissor)
+{
+    struct poulsback_object_plan p = stale_plan();
     int e = poulsback_context_objects_draw_prepare(c, false, scissor, false, &p);
     return e ? e : emit_objects(c, &p, NULL);
 }
 static int full_mask(struct poulsback_context *c)
 {
-    struct poulsback_object_plan p;
+    struct poulsback_object_plan p = stale_plan();
     object_plan_begin(c, &p);
     int e = object_plan_mask(c, &p, NULL);
     return e ? e : emit_objects(c, &p, NULL);
 }
 static int stencil_object(struct poulsback_context *c)
 {
-    struct poulsback_object_plan p;
+    struct poulsback_object_plan p = stale_plan();
     object_plan_begin(c, &p);
     int e = object_plan_stencil(c, &p);
     return e ? e : emit_objects(c, &p, NULL);
@@ -296,7 +303,7 @@ static int clear_object(struct poulsback_context *c, unsigned buffers, uint32_t 
                         uint8_t stencil_mask, const struct pipe_scissor_state *s,
                         const union pipe_color_union *value, double depth, unsigned stencil)
 {
-    struct poulsback_object_plan p;
+    struct poulsback_object_plan p = stale_plan();
     int e = poulsback_context_objects_clear_prepare(c, buffers, colors, stencil_mask, s, value,
                                                     depth, stencil, false, &p);
     return e ? e : emit_objects(c, &p, NULL);
@@ -424,7 +431,7 @@ static void stencil_capacity(bool compare)
                             0, (unsigned)clear_stencil));
         const unsigned quads = compare ? (target_stencil < 255 ? 2 : 0) : 1;
         for (unsigned q = 0; q < quads; q++) {
-            struct poulsback_object_plan objects;
+            struct poulsback_object_plan objects = stale_plan();
             CHECK(!poulsback_context_objects_draw_prepare(&c, false, false, false, &objects));
             const struct poulsback_frame_prepare fg = {.shape = &shape, .gpu = &draw};
             CHECK(!emit_objects(&c, &objects, &fg));
@@ -437,7 +444,7 @@ static void stencil_capacity(bool compare)
         }
     }
     for (unsigned i = 0; i < 33; i++) {
-        struct poulsback_object_plan objects;
+        struct poulsback_object_plan objects = stale_plan();
         CHECK(!poulsback_context_objects_draw_prepare(&c, false, false, false, &objects));
         const struct poulsback_frame_prepare fg = {.shape = &shape, .gpu = &draw};
         CHECK(!emit_objects(&c, &objects, &fg));
@@ -461,7 +468,7 @@ static void stencil_capacity(bool compare)
     int e;
     for (;;) {
         viewport(&c, operations % 2 ? 32 : 40, 48, 128, 128, false);
-        struct poulsback_object_plan objects;
+        struct poulsback_object_plan objects = stale_plan();
         CHECK(!poulsback_context_objects_draw_prepare(&c, false, false, false, &objects));
         const struct poulsback_frame_prepare fg = {.shape = &shape, .gpu = &draw};
         const unsigned before = poulsback_frame_draws(capacity_writer);
@@ -484,7 +491,7 @@ static void stencil_capacity(bool compare)
     poulsback_frame_begin(capacity_writer, &pds, &stream, &background_code, &background_object);
     c.mask_cut = false;
     {
-        struct poulsback_object_plan objects;
+        struct poulsback_object_plan objects = stale_plan();
         CHECK(!poulsback_context_objects_draw_prepare(&c, false, false, false, &objects));
         const struct poulsback_frame_prepare fg = {.shape = &shape, .gpu = &draw};
         CHECK(objects.count && !emit_objects(&c, &objects, &fg));
@@ -1264,7 +1271,7 @@ static void gpu_draw(struct poulsback_context *c, bool scissor)
     const char *refusal = NULL;
     const struct poulsback_frame_fragment *fragment =
         poulsback_fragment_draw(use_fragment, &state, &refusal);
-    struct poulsback_object_plan objects;
+    struct poulsback_object_plan objects = stale_plan();
     poulsback_frame_shape shape;
     capacity_shape(&shape);
     CHECK(fragment && !poulsback_context_objects_draw_prepare(c, false, scissor, false, &objects));
@@ -1887,9 +1894,47 @@ static void whole_clear_no_room(void)
     render_draws = 0;
     tracked_zs = NULL;
 }
+/* A plan prepared over stale bytes is the bound state's own: its counters, its copies of the mask
+ * and stencil state and the draw's cover; and a load without a load draw answers from its marks
+ * alone (a cleared frame's loads nothing). */
+static void stale_plans(void)
+{
+    struct poulsback_context c;
+    struct poulsback_texture_capture capture = {0};
+    scene(&c, 256, 256);
+    viewport(&c, 0, 0, 256, 256, false);
+    for (unsigned state = 0; state < 8; state++) {
+        c.mask_cut = false;
+        c.stencil_ready = state & 1u, c.stencil_dirty = state >> 1 & 1u;
+        c.stencil_value = state & 4u ? 0x81 : 0;
+        struct poulsback_object_plan p = stale_plan();
+        CHECK(!poulsback_context_objects_draw_prepare(&c, false, false, false, &p));
+        CHECK(!p.count && !p.mask_changes && !p.mask_cut && p.stencil_ready == c.stencil_ready &&
+              p.stencil_dirty == c.stencil_dirty && p.stencil_value == c.stencil_value);
+        CHECK(!memcmp(&p.mask, &c.mask, sizeof(p.mask)) && rect_is(&p.cover, 0, 0, 256, 256));
+    }
+    for (unsigned state = 0; state < 8; state++) {
+        const bool cover = state & 1u, colour = state & 2u, cleared = state & 4u;
+        struct poulsback_load_plan load;
+        memset(&load, 0xa5, sizeof(load));
+        c.frame_cleared = cleared, c.color_load = colour;
+        if (!cleared && colour && !cover)
+            continue; /* the old colour is read: test_private_mip.c's mixed_laid_out */
+        CHECK(!poulsback_context_load_prepare(&c, &capture, cover, &load));
+        CHECK(load.needed == !cleared && !load.sampled &&
+              load.covered == (!cleared && cover && colour) && load.no_color_load == !cleared);
+        if (cleared) {
+            const struct poulsback_context before = c;
+            CHECK(!poulsback_context_load_commit(&c, &load) && !memcmp(&before, &c, sizeof(c)));
+        }
+    }
+    CHECK(!capture.count);
+}
+
 int main(void)
 {
     struct poulsback_context c;
+    stale_plans();
     frame_extent();
     wide_model();
     wide_context();

@@ -8865,6 +8865,24 @@ static void mixed_laid_out(int fd)
               (texture.words[1] >> 16 & 15u) == (unsigned)__builtin_ctz(side) &&
               (texture.words[1] & 15u) == (unsigned)__builtin_ctz(side));
         CHECK(!poulsback_context_texture_capture_release(&capture));
+        /* and that load draw's plan is the same over a stack that holds zeros or anything else */
+        struct poulsback_load_plan plan[2];
+        for (unsigned k = 0; k < 2; k++) {
+            struct poulsback_load_plan *p = &plan[k];
+            memset(p, k ? 0xa5 : 0, sizeof(*p));
+            c.frame_cleared = false, c.color_load = true;
+            CHECK(!poulsback_context_load_prepare(&c, &capture, false, p));
+            CHECK(!poulsback_context_texture_capture_release(&capture));
+            CHECK(p->needed && !p->sampled && !p->no_color_load && !p->covered);
+            CHECK(p->gpu.program == &c.load_program && p->gpu.fragment && p->gpu.count == 6 &&
+                  p->gpu.element_count == 2 && p->gpu.element[0].stride == 24 &&
+                  p->gpu.element[1].dwords == 2 && p->gpu.tc_count == 1 && p->gpu.tc[0] == 2 &&
+                  !p->gpu.cover && !p->gpu.index32 && !p->gpu.edges && !p->gpu.clip_planes);
+            CHECK(p->vertices[2][4] == (float)fb.width / (float)side &&
+                  p->vertices[2][5] == (float)fb.height / (float)side);
+        }
+        CHECK(!memcmp(&plan[0].shape, &plan[1].shape, sizeof(plan[0].shape)) &&
+              !memcmp(plan[0].vertices, plan[1].vertices, sizeof(plan[0].vertices)));
         /* the same level without a depth attachment: not mixed, the binder refuses an area
          * smaller than the level */
         struct pipe_framebuffer_state alone = fb;
@@ -8959,6 +8977,7 @@ static void mixed_laid_out(int fd)
     pipe_resource_reference(&wide, NULL);
     pipe_resource_reference(&small, NULL);
     pipe_resource_reference(&tall, NULL);
+    poulsback_fragment_destroy(c.load_fragment);
     CHECK(!poulsback_ws_render_destroy(c.render));
     pipe_resource_reference(&c.depth_only_sink, NULL);
     CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !engine_live &&

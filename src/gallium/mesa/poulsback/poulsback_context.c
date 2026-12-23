@@ -2230,7 +2230,8 @@ static bool open_add(struct poulsback_context *c, const struct pipe_draw_info *i
         }
     }
     uint64_t hull[PB_VERTEX_BUFFERS][2];
-    memcpy(hull, o->hull, sizeof(hull));
+    const size_t hull_bytes = c->vb_count * sizeof(hull[0]);
+    memcpy(hull, o->hull, hull_bytes);
     if (k)
         open_hull(c, first, last, hull);
     for (unsigned i = 0; o->count && i < c->vb_count; i++) {
@@ -2244,7 +2245,7 @@ static bool open_add(struct poulsback_context *c, const struct pipe_draw_info *i
             return false;
         }
     }
-    memcpy(o->hull, hull, sizeof(hull));
+    memcpy(o->hull, hull, hull_bytes);
     for (unsigned i = 0; i < n; i++)
         if (draws[i].count) {
             o->mode[o->count] = (uint8_t)info->mode;
@@ -2483,7 +2484,10 @@ void poulsback_context_draw_close(struct poulsback_context *c)
     if (!c->open.count)
         return;
     /* The draw enters hooks: they must find nothing open. */
-    const struct poulsback_open_draw open = c->open;
+    struct poulsback_open_draw open;
+    memcpy(&open, &c->open, offsetof(struct poulsback_open_draw, mode));
+    memcpy(open.mode, c->open.mode, open.count * sizeof(open.mode[0]));
+    memcpy(open.draw, c->open.draw, open.count * sizeof(open.draw[0]));
     c->open.count = 0;
     c->open.shift = 0;
     c->open.user = false;
