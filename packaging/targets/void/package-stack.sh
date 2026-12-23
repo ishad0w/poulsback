@@ -15,7 +15,7 @@ recipe=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 eval "$(python3 -I -B "$recipe/../../tools/render-packages.py" xbps-env \
     --version "$version" --kernel-release "$release" --kernel-version "$kernel_version")"
 "$recipe/package-kernel.sh" "$release" "$kernel_version" "$payload/boot" \
-    "$payload/modules" "$payload/headers" "$output" "$PB_KERNEL_PROVIDES"
+    "$payload/modules" "$payload/headers" "$output" "$PB_KERNEL_PROVIDES" "$PB_KERNEL_CONFLICTS"
 output=$(realpath "$output")
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT HUP INT TERM

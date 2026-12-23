@@ -64,6 +64,7 @@ enum poulsback_vm_status {
 #define POULSBACK_VM_TWOD_REQ_BASE 0xD0000000U
 #define POULSBACK_VM_2D_SCRATCH_VA POULSBACK_VM_TWOD_REQ_BASE
 #define POULSBACK_VM_PTE_VALID 1U
+#define POULSBACK_VM_PTE_READ_ONLY 4U
 #define POULSBACK_VM_PTE_SNOOPED 8U
 
 /* [start, end) of a class's range. */
@@ -87,8 +88,8 @@ int poulsback_vm_scanout_view_ok(sgx535_u32 width, sgx535_u32 height, sgx535_u32
 /* Whether [va, va + size) lies in the class range (and, for code, one bank). */
 int poulsback_vm_span_ok(sgx535_u32 vm_class, sgx535_u64 va, sgx535_u64 size);
 
-/* PTE for a page at phys; snooped for write-back CPU pages. */
-enum poulsback_vm_status poulsback_vm_pte(sgx535_u64 phys, int snooped, sgx535_u32 *word);
+/* PTE for a page at phys with BITS: SNOOPED for write-back CPU pages, READ_ONLY for shader code. */
+enum poulsback_vm_status poulsback_vm_pte(sgx535_u64 phys, sgx535_u32 bits, sgx535_u32 *word);
 
 enum poulsback_vm_status poulsback_vm_pde(sgx535_u64 phys, sgx535_u32 *word);
 

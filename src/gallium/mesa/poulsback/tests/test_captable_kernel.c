@@ -12,6 +12,7 @@
  * kernel's are; a job, a sync-file and a syncobj are done when made. Memory budgets are not
  * modelled: the table judges what userspace accepts, the kernel's budget has its own suites. */
 #include "test_captable.h"
+#include "test_code_write_model.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_exec_uapi.h"
 #include <errno.h>
@@ -26,6 +27,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -154,6 +156,10 @@ static drmPciBusInfo device_pci = {.domain = 0, .bus = 0, .dev = 2, .func = 0};
 static drmPciDeviceInfo device_info = {.vendor_id = 0x8086, .device_id = 0x8108};
 static drmDevice device_fixture = {
     .bustype = DRM_BUS_PCI, .businfo.pci = &device_pci, .deviceinfo.pci = &device_info};
+void captable_device_id(uint16_t id)
+{
+    device_info.device_id = id;
+}
 int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *out)
 {
     (void)fd, (void)flags;
@@ -257,8 +263,23 @@ static int kernel(unsigned long request, void *arg)
         bo->mmap_offset = bos[bo->handle].offset;
         bo->bo_class = bos[bo->handle].bo_class;
         bo->flags = bos[bo->handle].flags;
-        bo->features = POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW;
+        bo->features = POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW |
+                       POULSBACK_BO_FEATURE_CODE_WRITE;
         return 0;
+    }
+    case DRM_IOCTL_PB_BO_CODE_WRITE: {
+        struct poulsback_bo_code_write *w = arg;
+        if (!w->handle || w->handle >= BOS || !bos[w->handle].live ||
+            bos[w->handle].bo_class != POULSBACK_BO_CLASS_CODE) {
+            errno = ENOENT;
+            return -1;
+        }
+        if (code_write_model(w, NULL, bos[w->handle].bytes))
+            return -1;
+        return pwrite(memory, (const void *)(uintptr_t)w->data, (size_t)w->size,
+                      (off_t)(bos[w->handle].offset + w->offset)) == (ssize_t)w->size
+                   ? 0
+                   : -1;
     }
     case DRM_IOCTL_GEM_CLOSE: {
         const struct drm_gem_close *close_bo = arg;
@@ -395,13 +416,16 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
 }
 
 /* A mapping of the device at a BO's offset, or of a dma-buf from its start, is of the BO's
- * memfd pages. */
+ * memfd pages. A file of the disk (Mesa's shader cache index) is mapped as it is. */
 void *mmap(void *address, size_t length, int protection, int flags, int fd, off_t offset)
 {
     if (fd >= 0 && fd != memory && memory >= 0) {
-        if (fd < FDS && fd_bo[fd].used)
+        const bool dma_buf = fd < FDS && fd_bo[fd].used;
+        struct stat st;
+        if (dma_buf)
             offset += (off_t)fd_bo[fd].bo.offset;
-        fd = memory;
+        if (dma_buf || fstat(fd, &st) || !S_ISREG(st.st_mode))
+            fd = memory;
     }
 #ifdef SYS_mmap2
     return (void *)syscall(SYS_mmap2, address, length, protection, flags, fd, offset >> 12);

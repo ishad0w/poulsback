@@ -6,6 +6,7 @@
 #ifndef POULSBACK_FILE_H
 #define POULSBACK_FILE_H
 
+#include <linux/mutex.h>
 #include <linux/types.h>
 
 struct drm_device;
@@ -21,6 +22,14 @@ int poulsback_file_open(struct drm_device *dev, struct drm_file *file);
 void poulsback_file_close(struct drm_device *dev, struct drm_file *file);
 struct poulsback_vm *poulsback_file_vm(struct drm_file *file);
 struct poulsback_exec_file *poulsback_file_exec(struct drm_file *file);
+/* The file's own page of kernel memory, where shader code is checked before it is stored: a client
+ * whose memory is slow to read delays no other client. LOCK guards the page, made at the first
+ * write. */
+struct poulsback_code_page {
+	struct mutex lock;
+	u32 *words;
+};
+struct poulsback_code_page *poulsback_file_code_page(struct drm_file *file);
 /* Allocated at the file's first video use. */
 struct poulsback_video_file *poulsback_file_video(struct drm_file *file);
 void poulsback_file_set_video(struct drm_file *file, struct poulsback_video_file *video);

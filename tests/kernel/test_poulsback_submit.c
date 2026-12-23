@@ -198,6 +198,7 @@ void poulsback_exec_ctx_job_put(struct poulsback_job *job)
  * BO across 0x70000000 (two 256 MiB ZLS windows), 8 a 4 KiB BO at 0x01000000
  * (window 0, where an unbound 0xcb0's 0 points); others unknown. */
 #define BOS 137
+#define CODE_BO 227 /* the last handle: shader code */
 static struct drm_gem_object objs[BOS];
 static u64 bo_va[BOS], bo_size[BOS];
 static bool bo_wb[BOS];
@@ -256,6 +257,8 @@ static void setup(void)
         bo_va[i] = start + (6ULL << 20) + (u64)(i - 9) * (2u * PAGE_SIZE);
         bo_size[i] = PAGE_SIZE;
     }
+    CHECK(!poulsback_vm_class_range(POULSBACK_VM_CODE, &start, &end));
+    bo_va[CODE_BO - 91] = start, bo_wb[CODE_BO - 91] = true;
     CHECK(!poulsback_vm_class_range(POULSBACK_VM_PARAMETER, &start, &end));
     bo_va[3] = start, bo_size[3] = 1 << 20;
     CHECK(!poulsback_vm_class_range(POULSBACK_VM_2D, &start, &end));
@@ -358,8 +361,8 @@ static int call(int (*ioctl)(struct drm_device *, void *, struct drm_file *), vo
     return ret;
 }
 
-/* SUBMIT: a 64x64 job on BO 1 (VDM stream 0x238 and pixel event 0xa5c), every
- * other register 0 without a BO. */
+/* SUBMIT: a 64x64 job on BO 1 (VDM stream 0x238 and pixel event 0xa5c), the pixel event's
+ * data size (0xa60) and task word (0xa64), every other register 0 without a BO. */
 static const u32 ta_offsets[] = {0x204, 0x218, 0x23c, 0x240, 0x244, 0x250, 0x238};
 static const u32 raster_offsets[] = {0x400, 0x404, 0x40c, 0x410, 0x414, 0x418, 0x41c, 0x420, 0x424,
                                      0x42c, 0x480, 0xcb0, 0x484, 0x488, 0x48c, 0x490, 0x494, 0x4c4,
@@ -388,6 +391,8 @@ static void sub_base(struct sub *s)
         s->raster[i].offset = raster_offsets[i];
     s->ta[6].bo = 1;
     s->raster[23].bo = 1;
+    s->raster[24].value = 4;
+    s->raster[25].value = 0x4fff;
 }
 static int sub_call(struct sub *s)
 {
@@ -440,6 +445,8 @@ EDIT(s_raster_short, s->a.raster_reg_count--)
 EDIT(s_raster_many, s->a.raster_reg_count = POULSBACK_REG_RASTER_SLOTS + 1)
 EDIT(s_raster_aa, s->raster[9].value = 1)
 EDIT(s_raster_pixel_align, s->raster[23].bo_offset = 8)
+EDIT(s_raster_pixel_size, s->raster[24].value = 0)
+EDIT(s_raster_pixel_word, s->raster[25].value = 0x5fff)
 EDIT(s_zls_nobo_value, s->raster[12].value = 1)
 EDIT(s_zls_fits, (s->a.bo_count = 2, s->bos[1] = (struct poulsback_submit_bo){6, 0},
                   s->a.width = s->a.height = 16, s->raster[11].bo = 2, s->raster[12].bo = 2))
@@ -495,6 +502,9 @@ EDIT(s_query_room, (s_query_ok(s), s->a.query_offset = PAGE_SIZE - 28))
 EDIT(s_query_last, (s_query_ok(s), s->a.query_offset = PAGE_SIZE - 32))
 EDIT(s_query_wc, (s->a.query_bo = 1, s->a.query_mask = 1))
 EDIT(s_query_offset_only, s->a.query_offset = 4)
+EDIT(s_code_read, (s->a.bo_count = 2, s->bos[1] = (struct poulsback_submit_bo){CODE_BO, 0}))
+EDIT(s_code_write, (s_code_read(s), s->bos[1].flags = 1))
+EDIT(s_code_query, (s_code_write(s), s->a.query_bo = 2, s->a.query_mask = 0xff))
 EDIT(s_cont_bits, s->a.continuation = 1U << 8)
 EDIT(s_cont_tsp_nobo, s->a.continuation = 1U << 24)
 EDIT(s_cont_index, s->a.continuation = 2)
@@ -601,6 +611,8 @@ static const struct srow {
     {"raster 27 registers", s_raster_many, -EINVAL},
     {"3D_AA_MODE", s_raster_aa, -EINVAL},
     {"pixel event misaligned", s_raster_pixel_align, -EINVAL},
+    {"pixel event data size", s_raster_pixel_size, -EINVAL},
+    {"pixel event task word", s_raster_pixel_word, -EINVAL},
     {"ZLS base value without a BO", s_zls_nobo_value, -EINVAL},
     {"ZLS base fits", s_zls_fits, 0},
     {"ZLS base too small", s_zls_small, -EINVAL},
@@ -634,6 +646,9 @@ static const struct srow {
     {"query at its BO end", s_query_last, 0},
     {"query BO not write-back", s_query_wc, -EINVAL},
     {"query offset alone", s_query_offset_only, -EINVAL},
+    {"shader code BO", s_code_read, 0},
+    {"shader code BO listed WRITE", s_code_write, -EINVAL},
+    {"query in a shader code BO", s_code_query, -EINVAL},
     {"continuation bits", s_cont_bits, -EINVAL},
     {"continuation TSP without a BO", s_cont_tsp_nobo, -EINVAL},
     {"continuation BO index", s_cont_index, -EINVAL},
@@ -901,6 +916,30 @@ static void planes(void)
     }
 }
 
+/* A BO listed WRITE is refused in every code window, to the last page, and accepted beside them. */
+static void code_window_writes(void)
+{
+    const u64 start = POULSBACK_VM_CODE_VA,
+              end = start + (u64)POULSBACK_VM_CODE_WINDOWS * POULSBACK_VM_CODE_BANK;
+    const struct {
+        u64 va;
+        int want;
+    } rows[] = {{start - PAGE_SIZE, 0},
+                {start, -EINVAL},
+                {start + POULSBACK_VM_CODE_BANK, -EINVAL},
+                {end - PAGE_SIZE, -EINVAL},
+                {end, 0}};
+    const u64 kept = bo_va[CODE_BO - 91];
+    for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
+        struct sub s;
+        sub_base(&s);
+        s_code_write(&s);
+        bo_va[CODE_BO - 91] = rows[i].va;
+        CHECK(sub_call(&s) == rows[i].want);
+    }
+    bo_va[CODE_BO - 91] = kept;
+}
+
 /* Write flags on BOs >= 64 still mark DMA_RESV_USAGE_WRITE (bitmap, not u64 shift). */
 static void many_bos_writes(void)
 {
@@ -1101,6 +1140,7 @@ int main(void)
     setup();
     start = ledger();
     many_bos_writes();
+    code_window_writes();
     zsync();
     mk_prebake();
     accounting();

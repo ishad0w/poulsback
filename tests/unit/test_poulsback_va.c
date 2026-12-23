@@ -49,6 +49,14 @@ struct mock_bo_rec {
 };
 
 struct mock_hw {
+    /* A second client thread's whole vaSyncSurface, run inside the next timed wait on syncobj. */
+    struct {
+        uint32_t syncobj;
+        VADriverContextP ctx;
+        VASurfaceID surface;
+        VAStatus (*sync)(VADriverContextP, VASurfaceID);
+        VAStatus status;
+    } sync_during_wait;
     pthread_mutex_t mu;
     uint32_t fail_submit_at; /* submit_count value whose submit fails (0: none) */
     struct pb_va_info info;
@@ -208,7 +216,41 @@ static int mock_syncobj_wait(void *user, int drm_fd, uint32_t handle, uint64_t t
         rc = 1;
     }
     pthread_mutex_unlock(&hw->mu);
+    if (handle == hw->sync_during_wait.syncobj && timeout_ns) {
+        hw->sync_during_wait.syncobj = 0u;
+        hw->sync_during_wait.status =
+            hw->sync_during_wait.sync(hw->sync_during_wait.ctx, hw->sync_during_wait.surface);
+    }
     return rc;
+}
+
+/* For sync_during_wait: the surface gets its next picture, a good one, before the first waiter
+ * returns, with the failed one settled by this sync, with both settled, or with neither. */
+static VAStatus next_unsynced(VADriverContextP ctx, VASurfaceID surface)
+{
+    struct pb_va_surface *s = pb_va_lookup_surface(ctx->pDriverData, surface);
+    CHECK(s);
+    ++s->submit_seq;
+    s->submitted = true;
+    s->last_failed = s->picture_incomplete = false;
+    s->part_count = 0u;
+    return VA_STATUS_ERROR_DECODING_ERROR;
+}
+static VAStatus destroy_during_wait(VADriverContextP ctx, VASurfaceID surface)
+{
+    return ctx->vtable->vaDestroySurfaces(ctx, &surface, 1);
+}
+static VAStatus sync_then_next(VADriverContextP ctx, VASurfaceID surface)
+{
+    const VAStatus status = ctx->vtable->vaSyncSurface(ctx, surface);
+    (void)next_unsynced(ctx, surface);
+    return status;
+}
+static VAStatus sync_then_next_synced(VADriverContextP ctx, VASurfaceID surface)
+{
+    const VAStatus status = sync_then_next(ctx, surface);
+    CHECK(ctx->vtable->vaSyncSurface(ctx, surface) == VA_STATUS_SUCCESS);
+    return status;
 }
 
 /* The 3D draw (va_draw.c, over the Mesa archive) is not in this suite: the DRM ops' draw entries
@@ -4044,13 +4086,31 @@ static void test_vc1_end_picture_e2e(void)
                 hw.wait_cost_ns = 0u;
                 drv->ops.clock_ns = clock;
             }
-            /* The forward picture's decode fails. */
-            s0->submitted = true;
+            /* The forward picture's decode fails. Two waiters of the skipped picture: the second
+             * one's whole sync runs while the first waits without the lock. Both get the error, and
+             * so does every later sync of it. Also when the surface holds a later, good picture
+             * before the first one returns, and when that picture was settled too, or the failed
+             * one never was. */
             hw.fence_err[s0->syncobj] = -EIO;
-            CHECK(vt.vaBeginPicture(&ctx, vc_a, surfs[1]) == VA_STATUS_SUCCESS);
-            CHECK(vt.vaRenderPicture(&ctx, vc_a, &b_pic, 1) == VA_STATUS_SUCCESS);
-            CHECK(vt.vaEndPicture(&ctx, vc_a) == VA_STATUS_SUCCESS);
-            CHECK(vt.vaSyncSurface(&ctx, surfs[1]) == VA_STATUS_ERROR_DECODING_ERROR);
+            for (unsigned k = 0; k < 4; k++) {
+                VAStatus (*const during[4])(VADriverContextP, VASurfaceID) = {
+                    vt.vaSyncSurface, sync_then_next, sync_then_next_synced, next_unsynced};
+                s0->submitted = true;
+                CHECK(vt.vaBeginPicture(&ctx, vc_a, surfs[1]) == VA_STATUS_SUCCESS);
+                CHECK(vt.vaRenderPicture(&ctx, vc_a, &b_pic, 1) == VA_STATUS_SUCCESS);
+                CHECK(vt.vaEndPicture(&ctx, vc_a) == VA_STATUS_SUCCESS);
+                hw.sync_during_wait.ctx = &ctx;
+                hw.sync_during_wait.sync = during[k];
+                hw.sync_during_wait.surface = surfs[1];
+                hw.sync_during_wait.syncobj = s1->syncobj;
+                hw.sync_during_wait.status = VA_STATUS_SUCCESS;
+                CHECK(vt.vaSyncSurface(&ctx, surfs[1]) == VA_STATUS_ERROR_DECODING_ERROR);
+                CHECK(!hw.sync_during_wait.syncobj &&
+                      hw.sync_during_wait.status == VA_STATUS_ERROR_DECODING_ERROR);
+                CHECK(s1->last_failed == !k &&
+                      vt.vaSyncSurface(&ctx, surfs[1]) ==
+                          (k ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_DECODING_ERROR));
+            }
             hw.fence_err[s0->syncobj] = 0;
             /* A forward picture that stopped part way (its fence fine): the skip fails too. */
             s0->submitted = true, s0->picture_incomplete = true, s0->last_failed = false;
@@ -4071,7 +4131,25 @@ static void test_vc1_end_picture_e2e(void)
                 CHECK(hw.wait_calls > syncs && hw.copies_2d == copies + 1u);
                 CHECK(vt.vaSyncSurface(&ctx, surfs[1]) == VA_STATUS_SUCCESS);
             }
-            CHECK(drv->counters.vc1_skip_cpu == 1u && drv->counters.vc1_skip_2d == 5u);
+            /* The surface is destroyed during the wait for a picture whose earlier part failed. */
+            {
+                VASurfaceID gone;
+                struct pb_va_surface *g;
+                CHECK(vt.vaCreateSurfaces(&ctx, (int)s1->width, (int)s1->height,
+                                          VA_RT_FORMAT_YUV420, 1, &gone) == VA_STATUS_SUCCESS);
+                g = pb_va_lookup_surface(drv, gone);
+                CHECK(g && !pb_va_surface_add_part(drv, g, g->syncobj));
+                ++g->submit_seq;
+                g->submitted = true;
+                hw.fence_err[g->part_syncobjs[0]] = -EIO;
+                hw.sync_during_wait.sync = destroy_during_wait;
+                hw.sync_during_wait.surface = gone;
+                hw.sync_during_wait.syncobj = g->syncobj;
+                CHECK(vt.vaSyncSurface(&ctx, gone) == VA_STATUS_ERROR_DECODING_ERROR);
+                CHECK(!hw.sync_during_wait.syncobj && !pb_va_lookup_surface(drv, gone));
+                memset(hw.fence_err, 0, sizeof(hw.fence_err));
+            }
+            CHECK(drv->counters.vc1_skip_cpu == 1u && drv->counters.vc1_skip_2d == 8u);
         }
         /* Aliased skip target == forward must be refused. */
         CHECK(vt.vaBeginPicture(&ctx, vc_a, surfs[0]) == VA_STATUS_SUCCESS);

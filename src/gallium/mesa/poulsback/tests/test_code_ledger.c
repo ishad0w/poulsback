@@ -46,6 +46,7 @@ int poulsback_frame_programs_prepare(struct poulsback_frame_writer *,
 static uint32_t page_owner[RANGE_PAGES]; /* the handle holding each page, 0 free */
 static struct {
     uint32_t first, pages; /* CODE only */
+    uint64_t offset;       /* its bytes in the memfd */
     bool code;
 } fake_bo[FAKE_BOS];
 static uint32_t next_handle = 1;
@@ -60,6 +61,9 @@ static uint32_t code_pages_used(void)
         n += page_owner[p] != 0;
     return n;
 }
+static uint32_t features = POULSBACK_BO_FEATURE_CODE_WRITE; /* BO_INFO's */
+static unsigned infos;
+static int info_errno; /* BO_INFO's refusal */
 static int code_place(uint32_t pages, uint32_t handle)
 {
     for (uint32_t at = 0; at + pages <= RANGE_PAGES; at += pages) {
@@ -88,6 +92,7 @@ int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
         if (c->bo_class == POULSBACK_BO_CLASS_CODE) {
             const uint32_t pages = (uint32_t)(size / 4096u);
             CHECK(!(pages & (pages - 1u)) && pages <= 128u); /* a power of two, one window */
+            CHECK(c->flags & POULSBACK_BO_CPU_WC);           /* the kernel refuses others */
             const int at = code_place(pages, handle);
             if (at < 0) {
                 code_refused++;
@@ -103,7 +108,7 @@ int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
         next_handle++;
         c->handle = handle;
         c->size = size;
-        c->mmap_offset = next_offset;
+        c->mmap_offset = fake_bo[handle].offset = next_offset;
         next_offset += size;
         return 0;
     }
@@ -130,8 +135,17 @@ int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
         return 0;
     }
     if (request == DRM_IOCTL_SYNCOBJ_WAIT)
-        return 0;   /* every job has signalled */
-    errno = EINVAL; /* BO_INFO: an older kernel's features */
+        return 0; /* every job has signalled */
+    if (request == DRM_IOCTL_PB_BO_INFO) {
+        infos++;
+        if (info_errno) {
+            errno = info_errno;
+            return -1;
+        }
+        ((struct poulsback_bo_info *)arg)->features = features;
+        return 0;
+    }
+    errno = EINVAL;
     return -1;
 }
 
@@ -346,6 +360,56 @@ static void test_witness_trim(int fd)
     CHECK(registered() == 0 && code_pages_used() == 0);
 }
 
+/* The process's maps of the memfd. */
+static unsigned maps(void)
+{
+    char line[512];
+    unsigned n = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    CHECK(f);
+    while (fgets(line, sizeof(line), f))
+        n += strstr(line, "poulsback-code-ledger") != NULL;
+    fclose(f);
+    return n;
+}
+/* An engine's shader code on both kernels. One with BO_CODE_WRITE: the CODE BOs are not mapped, a
+ * put is noted for the request and the BO's own bytes stay. An older one: they are mapped, a put
+ * goes straight there, and nothing is noted, so no request is ever sent. No map outlives the
+ * engine, nor a creation that fails: BO_INFO refused, or no room for the first slot's code. */
+static void test_kernels(int fd, bool writes)
+{
+    static const uint32_t nop[2] = {0x5a5a5a5au, 0xf8000140u};
+    struct poulsback_engine *e = NULL;
+    const unsigned asked = infos, mapped = maps();
+    uint32_t stored[2] = {0};
+    int status;
+    features = writes ? POULSBACK_BO_FEATURE_CODE_WRITE : 0u;
+    CHECK(!poulsback_engine_create(fd, &e) && e && infos == asked + 1u);
+    CHECK(!e->code); /* nothing to write yet */
+    for (unsigned b = 0; b < SLOT_BUFFERS; b++) {
+        const struct poulsback_frame_bo *bo = &e->slots[0].bo[b];
+        if (slot_class[b] != POULSBACK_BO_CLASS_CODE)
+            continue;
+        const off_t at = (off_t)fake_bo[bo->handle].offset + 64;
+        CHECK(!bo->code == !writes && bo->map);
+        poulsback_frame_put(bo, 64, nop, 8);
+        CHECK(!memcmp(bo->map + 64, nop, 8) && e->code == bo->code);
+        CHECK(pread(fd, stored, 8, at) == 8 && !memcmp(stored, nop, 8) == !writes);
+        CHECK(writes || !e->code);
+    }
+    CHECK(!poulsback_engine_destroy(e, &status) && status == 1);
+    CHECK(registered() == 0 && code_pages_used() == 0 && maps() == mapped);
+    info_errno = EIO;
+    CHECK(poulsback_engine_create(fd, &e) == -EIO && maps() == mapped);
+    info_errno = 0;
+    for (uint32_t p = 1; p < RANGE_PAGES; p++)
+        page_owner[p] = UINT32_MAX;
+    CHECK(poulsback_engine_create(fd, &e) == -ENOSPC && maps() == mapped);
+    memset(page_owner, 0, sizeof(page_owner));
+    CHECK(registered() == 0);
+    features = POULSBACK_BO_FEATURE_CODE_WRITE;
+}
+
 int main(void)
 {
     int fd = memfd_create("poulsback-code-ledger", MFD_CLOEXEC);
@@ -354,6 +418,8 @@ int main(void)
     test_held(fd);
     test_running(fd);
     test_witness_trim(fd);
+    test_kernels(fd, true);
+    test_kernels(fd, false);
     printf("poulsback-code-ledger: %u checks, %u reclaims, %u CODE refusals\n", checks,
            code_reclaims, code_refused);
     return 0;

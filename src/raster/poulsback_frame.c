@@ -37,6 +37,25 @@ static uint32_t arena_chunks(unsigned which)
     return which == ARENA_PDS ? ARENA_PDS_CHUNKS : ARENA_CHUNKS;
 }
 
+void poulsback_frame_put(const struct poulsback_frame_bo *bo, uint64_t offset, const void *data,
+                         uint32_t bytes)
+{
+    struct poulsback_code *c = bo->code;
+    if (c) {
+        const uint32_t from = (uint32_t)offset & ~7u, to = align((uint32_t)offset + bytes, 8);
+        if (!memcmp(bo->map + offset, data, bytes))
+            return;
+        if (c->from == c->to) {
+            c->next = *c->list;
+            *c->list = c;
+            c->from = from, c->to = to;
+        }
+        c->from = from < c->from ? from : c->from;
+        c->to = to > c->to ? to : c->to;
+    }
+    memcpy(bo->map + offset, data, bytes);
+}
+
 /* VALUE for relocation R to VA in OWNER. */
 static bool reloc_value(const struct sgx535_task_packet_reloc *r, uint64_t va,
                         const struct poulsback_frame_bo *owner, uint32_t *value)
@@ -451,7 +470,7 @@ static int background_copy(const struct sgx535_background_image *bg,
             s->byte_count > sizeof(bg->bytes) - s->byte_offset ||
             s->resource_offset + (uint64_t)s->byte_count > bo->size)
             return POULSBACK_REFUSED(-EINVAL);
-        memcpy(bo->map + s->resource_offset, bg->bytes + s->byte_offset, s->byte_count);
+        poulsback_frame_put(bo, s->resource_offset, bg->bytes + s->byte_offset, s->byte_count);
     }
     return 0;
 }
@@ -465,8 +484,8 @@ static int state_copy(struct state *fs, const struct sgx535_depth_window_mesh_or
             s->byte_count > b->byte_count - s->byte_offset ||
             s->resource_byte_offset + (uint64_t)s->byte_count > fs->bo[s->role].size)
             return POULSBACK_REFUSED(-EOPNOTSUPP);
-        memcpy(fs->bo[s->role].map + s->resource_byte_offset, b->bytes + s->byte_offset,
-               s->byte_count);
+        poulsback_frame_put(&fs->bo[s->role], s->resource_byte_offset, b->bytes + s->byte_offset,
+                            s->byte_count);
     }
     return 0;
 }
@@ -532,13 +551,15 @@ static int state_regs(struct state *fs, const struct sgx535_task_launch_stage_pl
  * (sgx535_pixel_event.c), zero in the program itself. */
 static int state_srcsels(struct state *fs, uint32_t pair_at)
 {
-    uint8_t *use = fs->bo[FS_USE_FRAGMENT].map;
+    const uint8_t *use = fs->bo[FS_USE_FRAGMENT].map;
     if ((uint64_t)pair_at + 16u > fs->srcsel_at || (ld32(use + pair_at + 12) >> 3 & 7u))
         return POULSBACK_REFUSED(-EOPNOTSUPP);
     for (uint32_t s = 1; s <= EVENT_SRCSELS; s++) {
-        uint8_t *copy = use + fs->srcsel_at + (s - 1u) * 16u;
-        memcpy(copy, use + pair_at, 16);
+        uint8_t copy[16];
+        memcpy(copy, use + pair_at, sizeof(copy));
         st32(copy + 12, ld32(copy + 12) | s << 3);
+        poulsback_frame_put(&fs->bo[FS_USE_FRAGMENT], fs->srcsel_at + (s - 1u) * 16u, copy,
+                            sizeof(copy));
     }
     return 0;
 }
@@ -902,7 +923,7 @@ static int template_build(struct poulsback_frame_writer *w, struct state *fs, st
             st32(buffer + 36, (iterate & ~0x0c000000u) | 0x08000000u);
         }
         if (!entry && !pds)
-            memcpy(p[i].bo->map + p[i].offset, buffer, bytes);
+            poulsback_frame_put(p[i].bo, p[i].offset, buffer, bytes);
     }
     /* INDEXLIST's count: the one triangle's 3 indices here. */
     t->count_base = ld32(t->entry + TA_COUNT) - 3u;
@@ -1391,6 +1412,13 @@ static struct sgx535_background_binding background_binding(const struct poulsbac
                        SGX535_TASK_ACCESS_READ}}};
 }
 
+/* The clear program holds its colour, so each colour has a place of its own in the slot's code BO,
+ * by a hash into the 64 places after the other backgrounds' program. Colours that take turns then
+ * change no code. */
+static uint32_t constant_code_at(uint32_t argb)
+{
+    return SGX535_BACKGROUND_NORMALIZED_USE_OFFSET + 32u * (argb * UINT32_C(0x9e3779b1) >> 26);
+}
 static int constant_background(struct poulsback_frame_writer *w, struct poulsback_frame_job *job,
                                uint32_t object_bo)
 {
@@ -1403,8 +1431,7 @@ static int constant_background(struct poulsback_frame_writer *w, struct poulsbac
                                                       .height = job->height,
                                                       .packed_argb = w->clear_argb};
     const struct sgx535_background_placement placement = {
-        SGX535_BACKGROUND_NORMALIZED_USE_OFFSET,
-        POULSBACK_FRAME_GPU_PDS + align(w->gpu_pds_bytes, 32), 0};
+        constant_code_at(w->clear_argb), POULSBACK_FRAME_GPU_PDS + align(w->gpu_pds_bytes, 32), 0};
     const struct sgx535_background_binding binding = background_binding(w, code, object);
     struct sgx535_background_bound bg;
     if (!w->clear_captured || sgx535_background_window_mesh_bind_placed(
@@ -2054,7 +2081,8 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
     memcpy(pbe, fs->pbe, PBE_BYTES);
     {
         /* Relocate the clipped write extent, never the final row's padding. */
-        struct poulsback_frame_bo t = {target->handle, target->gpu_va, target->size, NULL};
+        struct poulsback_frame_bo t = {
+            .handle = target->handle, .gpu_va = target->gpu_va, .size = target->size};
         struct sgx535_task_packet_reloc r = fs->pbe_target;
         if (target->twiddled)
             r.span_bytes = level_width(fs, target) * level_height(fs, target) * bytes;

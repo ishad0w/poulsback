@@ -67,8 +67,9 @@ void poulsback_slab_read_stats(const struct poulsback_slab *, uint64_t completed
                                struct poulsback_slab_stats *);
 bool poulsback_slab_busy(const struct poulsback_slab *, const struct poulsback_slab_entry *);
 /* Before a CPU write of [offset, offset + bytes): replaces busy storage by new storage with every
- * byte outside the range (those inside are undefined) and frees the old as poulsback_slab_free
- * does. Idle storage stays. A failure keeps *entry. */
+ * byte outside the range and frees the old as poulsback_slab_free does. Those inside are zero with
+ * ZERO, else whatever the space held before, of any buffer. Idle storage stays. A failure keeps
+ * *entry. */
 int poulsback_slab_rename(struct poulsback_slab *, struct poulsback_slab_entry **entry,
-                          uint64_t offset, uint64_t bytes);
+                          uint64_t offset, uint64_t bytes, bool zero);
 #endif

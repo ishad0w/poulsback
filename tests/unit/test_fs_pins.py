@@ -40,13 +40,20 @@ class FsPinsTests(unittest.TestCase):
             "d.frag": "// instructions-at-least 32\n",
             "e.frag": "// 25 instructions before, 14 after\n",
             "f.vert": "// instructions-at-most 1\n",
+            "g.vert": "// vertex-instructions-at-most 9\n",
+            "g.frag": "void main() {}\n",
         })  # fmt: skip
-        self.assertEqual(fs_pins.pins(root), [f"tests/compiler/{n}.frag" for n in "abcd"])
+        self.assertEqual(
+            fs_pins.pins(root),
+            [f"tests/compiler/{n}" for n in ("a.frag", "b.frag", "c.frag", "d.frag", "g.vert")],
+        )
 
     def test_the_repository_holds_the_pins_its_docs_name(self):
         pinned = fs_pins.pins(ROOT)
         for name in ("fs-fmad-fusion", "fs-fmad-precise", "fs-colour-matrix", "fs-reads-in-flight"):
             self.assertIn(f"tests/compiler/{name}.frag", pinned)
+        for name in ("vs-lights", "vs-skin", "vs-skin-limit", "vs-lights-registers"):
+            self.assertIn(f"tests/compiler/{name}.vert", pinned)
 
     def test_vertex_shader_writes_what_the_fragment_reads(self):
         vs = fs_pins.vertex_for(
@@ -75,6 +82,23 @@ class FsPinsTests(unittest.TestCase):
                                          "stated at most 16"},
         )  # fmt: skip
         self.assertIn("attribute vec4 p;", (root / "scratch/ok.vert").read_text())
+
+    def test_a_vertex_pin_runs_itself_with_the_fragment_shader_beside_it(self):
+        root = self.tree({
+            "v.vert": "// vertex-instructions-at-most 16\n",
+            "v.frag": "void main() {}\n",
+        })  # fmt: skip
+        binary = root / "fixture"
+        binary.write_text('#!/bin/sh\necho "VERTEX $4: $*"\nexit 1\n')
+        binary.chmod(0o755)
+        pair = (
+            f"--vertex --rounds {fs_pins.ROUNDS} tests/compiler/v.vert {root}/tests/compiler/v.frag"
+        )
+        self.assertEqual(
+            fs_pins.run(binary, root, root / "scratch", 1),
+            {"tests/compiler/v.vert": f"exit 1: VERTEX tests/compiler/v.vert: {pair}"},
+        )
+        self.assertEqual(list((root / "scratch").iterdir()), [])
 
 
 if __name__ == "__main__":

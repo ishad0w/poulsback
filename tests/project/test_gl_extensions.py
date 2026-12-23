@@ -112,6 +112,7 @@ class GlExtensions(unittest.TestCase):
         self.assertEqual(
             set(names),
             {
+                "EGL_ANDROID_blob_cache",
                 "EGL_ANGLE_sync_control_rate",
                 "EGL_EXT_config_select_group",
                 "EGL_EXT_explicit_device",

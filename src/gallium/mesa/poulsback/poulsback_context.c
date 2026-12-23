@@ -9,7 +9,9 @@
 #include "sgx535_fs.h"
 #include "sgx535_fs_nir.h"
 #include "poulsback_metrics.h"
+#include "util/hash_table.h"
 #include "util/u_blitter.h"
+#include "util/u_debug_cb.h"
 #include "util/u_prim.h"
 #include "util/u_pstipple.h"
 #include <math.h>
@@ -52,15 +54,33 @@ static uint32_t memory_staging(uint32_t bytes)
         words <<= 1;
     return bytes ? (words + 4u) * 4u + 15u : 0u;
 }
+void poulsback_context_debug_skip(struct poulsback_context *c, const char *what, const char *why)
+{
+    char text[256];
+    if (!c->base.debug.debug_message)
+        return;
+    /* the text: a reason may lie in a program's own buffer */
+    snprintf(text, sizeof(text), "%s skipped: %s", what, why);
+    const uint32_t hash = _mesa_hash_string(text);
+    for (unsigned i = 0; i < c->debug_sents; i++)
+        if (c->debug_sent[i] == hash)
+            return;
+    if (c->debug_sents == ARRAY_SIZE(c->debug_sent))
+        return;
+    c->debug_sent[c->debug_sents++] = hash;
+    /* no GL error: servers and tools that listen for type ERROR must not log a skip as one */
+    util_debug_message(&c->base.debug, CONFORMANCE, "%s", text);
+}
 /* Skips a draw or clear, with one line per fragment CSO and reason (REFUSAL compared by
  * pointer). */
 static void skip(struct poulsback_context *c, const char *what)
 {
     struct state *fs = c->bound[FS];
-    const char *why = c->refusal ? c->refusal : "refused";
+    const char *why = c->refusal ? c->refusal : "no reason given";
     c->skipped++;
     poulsback_metrics_skipped(
         strcmp(what, "clear") ? POULSBACK_METRICS_DRAW : POULSBACK_METRICS_CLEAR, why);
+    poulsback_context_debug_skip(c, what, why);
     if (fs && fs->u.fs.skipped == why)
         return;
     if (fs)
@@ -114,10 +134,10 @@ static bool bound_state_supported(struct poulsback_context *c)
         return refused(c, "constants without host memory");
     /* One sample a pixel: mask bits above 0 have no effect. */
     if (!(c->sample_mask & 1u) || c->min_samples > 1)
-        return refused(c, "sample mask");
+        return refused(c, "an unsupported sample mask");
     if (!c->bound[RASTER] || !c->bound[BLEND] || !c->bound[DEPTH] || !c->bound[ELEMENTS] ||
         !c->bound[VS] || !c->bound[FS] || !c->have_viewport)
-        return refused(c, "bound state");
+        return refused(c, "a program or state object is missing");
     if (c->bound[FS]->u.fs.refused)
         return refused(c, c->bound[FS]->u.fs.refusal);
     if (!c->fb.width || !c->fb.height || (!depth_only && c->fb.nr_cbufs != 1) ||
@@ -127,7 +147,7 @@ static bool bound_state_supported(struct poulsback_context *c)
                 "resolve %d\n",
                 c->fb.width, c->fb.height, c->fb.nr_cbufs, c->fb.samples, c->fb.viewmask,
                 (int)c->fb.pls_enabled, c->fb.resolve != NULL);
-        return refused(c, "framebuffer");
+        return refused(c, "an unsupported framebuffer");
     }
     if (!depth_only && (!s->texture || !poulsback_surface_format(s) || s->nr_samples > 1 ||
                         poulsback_context_target_place(c, &(struct poulsback_ws_target){0}))) {
@@ -136,7 +156,7 @@ static bool bound_state_supported(struct poulsback_context *c)
                 s->texture ? util_format_name(s->texture->format) : "(none)",
                 s->texture ? s->texture->width0 : 0, s->texture ? s->texture->height0 : 0,
                 c->fb.width, c->fb.height, c->fb.nr_cbufs);
-        return refused(c, "colour surface");
+        return refused(c, "an unsupported colour buffer");
     }
     r = &c->bound[RASTER]->u.raster;
     z = &c->bound[DEPTH]->u.depth;
@@ -144,9 +164,9 @@ static bool bound_state_supported(struct poulsback_context *c)
     if (!c->fb.zsbuf.texture && (z->depth_enabled || z->depth_writemask))
         return refused(c, "depth without a depth buffer");
     if (!poulsback_context_stencil_target(c) && (z->stencil[0].enabled || z->stencil[1].enabled))
-        return refused(c, "stencil");
+        return refused(c, "stencil without a stencil buffer");
     if (blend_unsupported(z, b))
-        return refused(c, "blend or stencil");
+        return refused(c, "an unsupported blend or depth-bounds state");
     /* flatshade_first is taken by poulsback_vertex_indices_prepare, which rotates the indices so
      * that the provoking vertex is last; clamp_vertex_color is the vertex program's. */
     if (!poulsback_fragment_offset_supported(r, true))
@@ -159,13 +179,14 @@ static bool bound_state_supported(struct poulsback_context *c)
         r->tile_raster_order_increasing_x || r->tile_raster_order_increasing_y ||
         r->unclamped_fragment_depth_values || r->representative_fragment_test ||
         r->conservative_raster_dilate != 0)
-        return refused(c, "rasterizer");
+        return refused(c, "an unsupported rasterizer state");
     /* The window's own transform or its bottom-up mirror, else any viewport that reaches the
      * target: a draw sends its viewport as the MTE's words. */
     return (c->viewport.scale[0] == hw && c->viewport.translate[0] == hw &&
             c->viewport.translate[1] == hh &&
             (c->viewport.scale[1] == -hh || c->viewport.scale[1] == hh)) ||
-           poulsback_context_viewport_reaches(c) || refused(c, "viewport");
+           poulsback_context_viewport_reaches(c) ||
+           refused(c, "a viewport outside the framebuffer");
 }
 /* The bound state is checked once per state_serial; the depth target's readiness and the depth-only
  * sink can change without one. */
@@ -184,10 +205,10 @@ static bool state_supported(struct poulsback_context *c, bool load_planned)
         return false;
     if (poulsback_context_depth_only(c) &&
         poulsback_context_target_place(c, &(struct poulsback_ws_target){0}))
-        return refused(c, "colour surface");
+        return refused(c, "an unsupported colour buffer");
     if (c->fb.zsbuf.texture && ((!c->scene_depth_ready && !load_planned) ||
                                 (!c->frame && !poulsback_context_target_supported(c))))
-        return refused(c, "depth");
+        return refused(c, "an unsupported depth buffer");
     return true;
 }
 static bool polygon_face_offset(const struct pipe_rasterizer_state *r, unsigned mode)
@@ -1870,9 +1891,10 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
     const struct pipe_rasterizer_state *rs = &c->bound[RASTER]->u.raster;
     const bool pair = u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES && polygon_offset_pair(rs);
     if (!vs->u.vs.gpu)
-        return gpu_refused(c, vs->u.vs.refusal[0] ? vs->u.vs.refusal : "no GPU program");
+        return gpu_refused(c, vs->u.vs.refusal[0] ? vs->u.vs.refusal
+                                                  : "no vertex program for the GPU");
     if (!fs->u.fs.backend)
-        return gpu_refused(c, "no backend fragment program");
+        return gpu_refused(c, "no fragment program for the GPU");
     if (rs->cull_face == PIPE_FACE_FRONT_AND_BACK &&
         u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES)
         return 1;
@@ -2082,11 +2104,11 @@ static int scene_snapshots(struct poulsback_context *c)
 static int unbacked_draw(struct poulsback_context *c)
 {
     const struct state *vs = c->bound[VS], *fs = c->bound[FS];
-    return gpu_refused(c, !vs || !fs         ? "bound state"
+    return gpu_refused(c, !vs || !fs         ? "a program or state object is missing"
                           : fs->u.fs.refused ? fs->u.fs.refusal
-                          : !vs->u.vs.gpu
-                              ? vs->u.vs.refusal[0] ? vs->u.vs.refusal : "no GPU program"
-                              : "no backend fragment program");
+                          : !vs->u.vs.gpu    ? vs->u.vs.refusal[0] ? vs->u.vs.refusal
+                                                                   : "no vertex program for the GPU"
+                                             : "no fragment program for the GPU");
 }
 /* draw() has admitted the call's arguments. */
 static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *info,
@@ -2724,6 +2746,9 @@ static void destroy(struct pipe_context *p)
     struct poulsback_context *c = ctx(p);
     unsigned i;
     int e;
+    /* the work below may still skip, and the application may have freed its callback's data; what
+     * Mesa released through the context before this call could still report */
+    u_default_set_debug_callback(p, NULL);
     /* held clears reach their targets, which may outlive the context */
     e = poulsback_context_pending_commit(c, NULL);
     if (e)

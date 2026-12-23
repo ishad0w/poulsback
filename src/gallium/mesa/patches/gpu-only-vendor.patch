@@ -16,7 +16,7 @@ Forwarded: not-needed
     }
 --- a/src/egl/drivers/dri2/platform_wayland.c
 +++ b/src/egl/drivers/dri2/platform_wayland.c
-@@ -2353,6 +2353,129 @@
+@@ -2357,6 +2357,129 @@
     .global_remove = registry_handle_global_remove,
  };
  

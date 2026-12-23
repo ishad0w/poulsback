@@ -113,7 +113,8 @@ sudo dmesg | grep -E 'GPU reset after a loss|acceleration off until reboot'
 
 [Isolation between clients](limits.md#isolation-between-clients) lists what causes a reset and who is
 affected; [SGX recovery](../architecture/lifetime.md#sgx-recovery) explains how it works. Please
-[collect logs](#collect-logs-for-a-report) and report it.
+[collect logs](#collect-logs-for-a-report) and report it, with the hang dump taken before you
+reboot.
 
 ## Video plays in software
 
@@ -203,6 +204,18 @@ sudo dmesg > kernel.log
 ```
 
 `journalctl -b -1` needs a persistent journal: create `/var/log/journal` once if it does not exist.
+
+After a [GPU reset or loss](#the-gpu-was-reset), also save the
+[hang dump](../internals/kernel/diagnostics.md#hang-dump), what the GPU was doing at that moment.
+Do it before you reboot: a reboot clears it.
+
+```sh
+sudo cat /sys/kernel/debug/poulsback/hang > hang.txt
+```
+
+An empty file means the GPU was not lost since the driver was loaded. The file holds job numbers,
+times, error codes, GPU status registers and GPU addresses, but no window content and no program
+names.
 
 If the screen is dark, log in on a text console (Ctrl+Alt+F2) or over ssh to run these.
 
@@ -339,6 +352,7 @@ with dynamic debug still needed for the `mmu` callsites.
 | Always: site counts | Any mask, while loaded | Hits and first time of every error and refusal site | None: a file | `/sys/kernel/debug/poulsback/metrics`, `errsite.*`, `refuse.*` | Only sites hit | One call and one atomic per hit |
 | Always: lifecycle errors | Any mask | Lifecycle records with an error or reason | None: tracepoint; `KERN_INFO` with `0x20` | `/proc/sgx535_cached_lifecycle` | None without a loss or reason | Only when hit |
 | Always: engine file | Any mask, after the first context | [Engine counters](../internals/kernel/diagnostics.md#engine-debugfs) | None: a file | Debugfs `dri/N/poulsback_engine` | `state ready` | Only when read |
+| Always: hang dump | Any mask, while loaded; root only (mode 0400) | What the GPU was doing at the first and at the latest loss ([records](../internals/kernel/diagnostics.md#hang-dump)) | None: a file | `/sys/kernel/debug/poulsback/hang` | Empty without a loss | Nothing before a loss |
 | Always: overlay file | Any mask, on both chips | The [overlay plane](../internals/kernel/overlay.md#overlay-plane)'s state (on, pipe, held, session, images, stuck, borrowed), its load counters `writes`, `loaded` and `early`, its registers while a session exists and the image's main words | None: a file | Debugfs `dri/N/poulsback_overlay` | `writes` and `loaded` rise by one per frame the plane shows, `early 0`, `held 0` | Only when read |
 | Always: video file | Any mask | The video decoder's state, picture, reset and [bit-26 resubmit](../internals/video/va-driver.md#completion-recovery-and-hold) counts ([fields](../internals/kernel/diagnostics.md#other-debugfs-files)) | None: a file | Debugfs `dri/N/poulsback_video` | `state: ready` once a player has used the decoder, `failed: 0` | Only when read |
 | Always: scanout readback | Any mask; root only (mode 0400) | What pipe A's or pipe B's primary plane scans out, copied once at open: a header line, then the visible rows ([scanout readback](../internals/kernel/display.md#scanout-readback-debugging)) | None: a file | Debugfs `dri/N/poulsback_scanout_a`, `dri/N/poulsback_scanout_b` | `note=ok`, `same_fb=1` | One copy of the scanned image per open |

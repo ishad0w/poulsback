@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import kernel_source  # noqa: E402
 
-KERNEL_LOCK = Path("kernel/linux/6.1.193/sources.lock.json")
+KERNEL_LOCK = Path("kernel/linux/6.1/sources.lock.json")
 TOOLS_LOCK = Path("tools/check-tools.lock.json")
 
 

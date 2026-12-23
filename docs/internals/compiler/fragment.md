@@ -901,14 +901,27 @@ The backend matches the shape of st's fog lowering
 (`st_nir_lower_fog`; GLSL that spells it out matches too) after a byte
 colour:
 
-- RGB = C f + F (1 - f), with F the fog colour (a vec4 uniform);
+- RGB = C f + F (1 - f), with F the fog colour (three dwords of a uniform);
 - f a clamped F32 scalar of varyings, uniforms and arithmetic (LINEAR
   `sat(FOGC p.x + p.y)`; EXP and EXP2 an `exp2` under `min 1`);
 - the alpha C's.
 
+GLSL usually writes the same blend as `mix()`, which arrives as a base plus
+f times a difference. These match too, with f or 1 - f as the factor:
+
+- `mix(F, C, f)`, F + f (C - F);
+- `mix(C, F, f)`, C + f (F - C), where f weighs the fog colour instead;
+- either with C a product that Mesa's late fusion took into the sums.
+
+The two spellings are equal in real numbers for every f, so the byte form has
+the same [error bound](#exactness) for both. The clamp stays a condition: with
+an f outside [0, 1] `mix()` extrapolates, which bytes cannot, so that program
+is F32.
+
 It is matched in the IR (`fs_emit.c fog_shape`) when the key's
 `unorm_fog` names the fog colour's dword (`sgx535_fs_fog_uniform`; the
-draw keys it on its four values lying in [0, 1], as `unorm_uniform`).
+draw keys it on its three values lying in [0, 1]). The dword after them may
+hold anything: in GLSL a vec3's is the next uniform.
 
 #### Unclamped colours
 
@@ -933,7 +946,8 @@ need not clamp.
   clamp, NaN to 0).
 - The epilogue writes the colour word to a temporary and one `sop2`
   blends: colour `s2a` and `s2a.comp`, alpha `zero.comp` and `zero`
-  (`fogged_word`).
+  (`fogged_word`). Where f weighs the fog colour, the colour's two selectors
+  trade their complements.
 
 There is no new instruction form, PDS word or iteration. A body that
 does not fit compiles the F32 program (`sgx535_fs_compile` drops
@@ -941,8 +955,8 @@ does not fit compiles the F32 program (`sgx535_fs_compile` drops
 
 #### Exactness
 
-For every colour form and fog mode, with fog coordinates past both clamps, an
-F32 COL0 and fog colours off the byte grid, the result is:
+For every colour form, fog mode and spelling, with fog coordinates past both
+clamps, an F32 COL0 and fog colours off the byte grid, the result is:
 
 - within one step of the F32 program and of GL for a colour of bytes
   (packed COL0, a uniform);

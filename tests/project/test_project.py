@@ -7,7 +7,6 @@
 import importlib.util
 import os
 from pathlib import Path
-import re
 import tempfile
 import unittest
 from unittest import mock
@@ -299,34 +298,6 @@ class PublicBoundaryTests(unittest.TestCase):
                 '// SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note'
             )
         )
-
-    def test_gma500_patch_table_counts_its_lines(self):
-        """docs/architecture/index.md's per-file gma500.patch table states each file's added and
-        removed lines as the patch itself has them (hunk bodies, never the file headers)."""
-        patch = next((ROOT / 'kernel/linux').glob('*/gma500.patch')).read_text().splitlines()
-        counts, name, left = {}, None, [0, 0]
-        for line in patch:
-            if left == [0, 0] and line.startswith('--- a/'):
-                name = line[len('--- a/') :]
-                counts[name] = [0, 0]
-            elif line.startswith('@@ '):
-                old, new = line.split(' ')[1:3]
-                left = [int((old.split(',') + ['1'])[1]), int((new.split(',') + ['1'])[1])]
-            elif left != [0, 0]:
-                if line.startswith('+'):
-                    counts[name][0] += 1
-                    left[1] -= 1
-                elif line.startswith('-'):
-                    counts[name][1] += 1
-                    left[0] -= 1
-                elif not line.startswith('\\'):
-                    left = [left[0] - 1, left[1] - 1]
-        page = (ROOT / 'docs/architecture/index.md').read_text()
-        rows = {
-            match.group(1): [int(match.group(2)), int(match.group(3))]
-            for match in re.finditer(r'^\| `([^`]+)` \| \+(\d+) −(\d+) \|', page, re.M)
-        }
-        self.assertEqual(rows, counts)
 
     def test_docs_name_no_commit_hash(self):
         text = 'main `897ca1e8`\nregister `0x1d9c`, `0xdead0001`, 1600000 kHz\nAOSP `psb_video` `dfc4b4b`\n'

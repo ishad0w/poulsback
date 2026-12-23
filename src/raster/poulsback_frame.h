@@ -39,12 +39,26 @@
 /* glDrawArrays' indices: 0, 1, ... in the writer's u16 sequence. */
 #define POULSBACK_FRAME_SEQUENCE 65536u
 
-/* A CPU-mapped (write-combined) buffer at a fixed GPU address. */
+/* The CPU's side of a CODE buffer that the kernel writes (BO_CODE_WRITE): MAP is ordinary memory
+ * with the contents the buffer is to have, and the bytes [from, to) of it, whole instructions, are
+ * not in the buffer yet. There is one per buffer, whatever copies of its poulsback_frame_bo exist;
+ * while from < to it is on *LIST, the owner's buffers to write before the next job. */
+struct poulsback_code {
+    struct poulsback_code *next, **list;
+    uint32_t handle, from, to;
+    uint8_t *map;
+};
+/* A buffer at a fixed GPU address: CPU-mapped (write-combined), as shader code is on a kernel
+ * without BO_CODE_WRITE, or with CODE its CPU side. */
 struct poulsback_frame_bo {
     uint32_t handle;
     uint64_t gpu_va, size;
     uint8_t *map;
+    struct poulsback_code *code;
 };
+/* Writes BYTES at OFFSET of BO, inside it. With BO's CODE only a change is written, and noted. */
+void poulsback_frame_put(const struct poulsback_frame_bo *bo, uint64_t offset, const void *data,
+                         uint32_t bytes);
 struct poulsback_frame_bo_ops {
     void *data;
     int (*alloc)(void *data, uint32_t bo_class, uint64_t bytes, struct poulsback_frame_bo *out);
@@ -170,6 +184,11 @@ void poulsback_frame_writer_destroy(struct poulsback_frame_writer *);
  * again. Their jobs may still run (closing a BO waits for its jobs in the kernel). The CODE bytes
  * freed; 0 with a frame open. */
 uint64_t poulsback_frame_writer_trim(struct poulsback_frame_writer *);
+
+/* The program whose code is at OFFSET of the CODE buffer HANDLE: its id and in *INSTRUCTION the
+ * instruction's number; 0 for one of the writer's own (clear, load, pixel event, emit). */
+uint64_t poulsback_frame_program_at(const struct poulsback_frame_writer *, uint32_t handle,
+                                    uint64_t offset, uint32_t *instruction);
 
 /* Opens a frame into one frame slot's buffers (PDS class, POULSBACK_FRAME_PDS_BYTES;
  * GENERAL, POULSBACK_FRAME_VERTEX_BYTES), which no running job reads. Smaller buffers (at least

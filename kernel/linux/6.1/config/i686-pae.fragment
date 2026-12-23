@@ -15,7 +15,8 @@
 # The base is Debian 12's 686-pae configuration, byte for byte: .config of
 # linux-headers-6.1.0-54-686-pae 6.1.190-1, SHA-256
 # d6c8d07967e514cde2c70b0f16ae861472b1d7afb3647fbe070d27c63a4c9612.
-# Its symbols that 6.1.193 lacks (Debian's own patches) fall away in olddefconfig.
+# Its symbols that the locked Linux 6.1 release lacks (Debian's own patches) fall away in
+# olddefconfig.
 #
 # The target is a platform class: the Bonnell Atoms Z5xx, Z6xx and E6xx
 # (netbooks, tablets and embedded boards of that generation, all with MOVBE).

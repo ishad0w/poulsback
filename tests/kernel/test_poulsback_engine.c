@@ -31,7 +31,22 @@ static void heap_free(const void *p)
     kfree(p);
 }
 #define kzalloc(size, gfp) heap_zalloc(size, gfp)
+#define kmalloc(size, gfp) heap_zalloc(size, gfp)
 #define kfree(p) heap_free(p)
+
+/* The engine's error lines, counted as before and kept as text until a test clears err_log. */
+static char err_log[4096];
+__attribute__((format(printf, 1, 2))) static void log_err(const char *format, ...)
+{
+    size_t used = strlen(err_log);
+    va_list args;
+    va_start(args, format);
+    vsnprintf(err_log + used, sizeof(err_log) - used, format, args);
+    va_end(args);
+    gem_drm_errs++;
+}
+#undef drm_err
+#define drm_err(dev, ...) ((void)(dev), log_err(__VA_ARGS__))
 
 #include "../../kernel/engine/poulsback_engine.c"
 #include "../../kernel/engine/poulsback_mk.c"
@@ -340,6 +355,30 @@ static u32 engine_model_read(u32 offset)
     mmio_note(offset, v, false);
     return v;
 }
+/* The USE cache at its worst: from an invalidate on it holds all shader code as it was then,
+ * whatever is written later at the same addresses. So a pass the host kicks needs an invalidate
+ * later than its job's SUBMIT, before which the client wrote the code. And an invalidate needs the
+ * vertex tasks idle: none while a TA the host kicked runs, unless DMS_CTRL stops the PDS (a split's
+ * renders follow the TA's abort). use_clock orders SUBMITs and invalidates; the kick of a TA names
+ * its job. The kicks of a split scene (e->spm), its partial renders among them, are not checked
+ * against the SUBMIT. */
+static unsigned use_clock, use_inv_at, use_submitted_at[256];
+static u32 use_ta_kicked;
+static void use_cache_write(u32 offset)
+{
+    const struct poulsback_engine *e = READ_ONCE(engine);
+    const struct poulsback_job *ta = e ? e->ta_job : NULL, *job;
+    if (offset == REG_USE_CACHE) {
+        CHECK(!ta || ta->serial != use_ta_kicked || e->ta_ending || e->spm ||
+              (REG(REG_DMS_CTRL) & DMS_DISABLE_VERTEX_PIXEL_EVENT) ==
+                  DMS_DISABLE_VERTEX_PIXEL_EVENT);
+        use_inv_at = ++use_clock;
+    }
+    job = !e || e->spm ? NULL : offset == 0x200 ? ta : offset == 0x428 ? e->raster_job : NULL;
+    CHECK(!job || use_inv_at > use_submitted_at[job->serial % ARRAY_SIZE(use_submitted_at)]);
+    if (offset == 0x200 && ta && !e->mk.ta3d_active)
+        use_ta_kicked = ta->serial;
+}
 static void (*mk_kick_hook)(void);
 /* The MK ring's write_idx when REG_USE_CACHE was last written (~0: no MK ring). */
 static u32 use_inv_write_idx;
@@ -352,6 +391,7 @@ static void engine_model_write(u32 offset, u32 value)
         {0xad0, 0x138, 0x22}, {0xad4, 0x138, 0x44}, {0xae0, 0x138, 0x1},
     };
     mmio_note(offset, value, true);
+    use_cache_write(offset);
     {
         const struct poulsback_engine *e = READ_ONCE(engine);
         lost_writes += e && e->state != ENGINE_READY && !engine_irq_depth;
@@ -546,6 +586,7 @@ static struct poulsback_job *job_common(struct file_parts *f, size_t bytes, u32 
     {
         static u32 serials;
         job->serial = ++serials;
+        use_submitted_at[job->serial % ARRAY_SIZE(use_submitted_at)] = ++use_clock;
     }
     drm_sched_job_init(&job->base, entity, NULL);
     drm_sched_job_arm(&job->base);
@@ -614,6 +655,8 @@ static void raise(u32 status1)
     struct poulsback_engine *e = READ_ONCE(engine);
     u32 mk_owned = e && e->mk.ready ? status1 & REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) : 0;
     REG(REG_EVENT_STATUS) |= status1;
+    if (status1 & EV_TA_FINISHED)
+        use_ta_kicked = 0;
     if (mk_owned & EV_TA_FINISHED)
         mk_mock_ta_finished_event(e);
     if (mk_owned & EV_DONE)
@@ -644,7 +687,7 @@ static void done_both(struct poulsback_engine *e)
     engine_sched_done(&e->sched2d);
 }
 
-static char show_text[8192];
+static char show_text[sizeof(((struct seq_file *)0)->buf)];
 static const char *show(struct poulsback_engine *e)
 {
     struct inode inode = {.i_private = e};
@@ -662,6 +705,19 @@ static const char *metrics(void)
     static struct seq_file m;
     memset(&m, 0, sizeof(m));
     poulsback_engine_metrics(&m);
+    memcpy(show_text, m.buf, sizeof(show_text));
+    return show_text;
+}
+
+/* debugfs poulsback/hang; the read copies under the engine lock, once, touches no register and
+ * gives its copy back. */
+static const char *hang(void)
+{
+    static struct seq_file m;
+    unsigned accesses = mmio_n, heap = heap_live, locks = engine_irq_locks;
+    memset(&m, 0, sizeof(m));
+    CHECK(!poulsback_engine_hang_show(&m, NULL) && mmio_n == accesses && heap_live == heap &&
+          !engine_irq_depth && engine_irq_locks == locks + 1);
     memcpy(show_text, m.buf, sizeof(show_text));
     return show_text;
 }
@@ -709,6 +765,11 @@ static void test_bringup(void)
     en = find_write(en2, REG_HOST_ENABLE, ENGINE_HOST_ENABLE);
     CHECK(find_write(0, REG_PDS_EXEC_BASE, POULSBACK_VM_PDS_EXEC_BASE) <
           find_write(0, 0xca0, 0xc07c));
+    /* Banks 0 to 2, which nothing uses, at address 0: no file maps it. */
+    for (n = 0; n < 3; n++)
+        CHECK(find_write(0, 0xa0c + 4 * n, 0) <
+                  find_write(0, REG_PDS_EXEC_BASE, POULSBACK_VM_PDS_EXEC_BASE) &&
+              REG(0xa0c + 4 * n) == 0 && writes_to(0, 0xa0c + 4 * n) == 1);
     CHECK(find_write(0, 0xca0, 0xc07c) < base15 && base15 > first);
     CHECK(bank0 > base15 && tareq > bank0 && inval == tareq + 2 && clear == inval + 1);
     CHECK(dpm > clear && en2 > dpm && en == en2 + 1 && en == last_write());
@@ -7579,8 +7640,10 @@ static void recover_case(enum recover_cause cause)
     CHECK(poulsback_vm_held(f.vm) && !poulsback_vm_held(h.vm) && !poulsback_vm_held(g.vm) &&
           !poulsback_vm_frozen());
     retained = jobs_retained;
-    engine_run_work(NULL); /* the recovery */
+    REG(0xa0c) = REG(0xa10) = REG(0xa14) = 0x800000; /* the unused code banks */
+    engine_run_work(NULL);                           /* the recovery */
     CHECK(e->state == ENGINE_READY && !e->error && gem_module.refs == mods);
+    CHECK(!REG(0xa0c) && !REG(0xa10) && !REG(0xa14));
     CHECK(strstr(show(e), "state ready error 0 ") != NULL);
     done_both(e);
     CHECK(jobs_retained >= retained + 1); /* the held job's BOs and scene, for good */
@@ -7640,6 +7703,119 @@ static void recover_done(void)
     reset_model = false;
     reset_faults = reset_drained = reset_fault_addr = 0;
     gpu_recovery = false;
+}
+
+/* The USE cache invalidates of raster-only rasters (docs/internals/kernel/engine.md "Raster-only
+ * jobs"), over use_cache_write's model, with mk on or off. A raster that starts beside a TA makes
+ * none: it was queued before the TA started, whose own start invalidated with the USSE idle. A job
+ * with newer code (written later, or in a new buffer at a freed one's address) waits for the TA's
+ * end or for the next TA's start, so an invalidate always comes between. */
+static void test_raster_use_cache(void)
+{
+    unsigned from;
+    struct poulsback_engine *e = recover_boot();
+    struct poulsback_job *ro[4], *w, *t;
+    struct file_parts f, g;
+    CHECK(e != NULL);
+    if (!e)
+        goto out;
+    open_file(e, &f);
+
+    /* R0 alone, W's TA beside it with R1 queued: one invalidate each, W's while DMS_CTRL
+     * stops the PDS */
+    ro[0] = job_ro(&f);
+    ro[1] = job_ro(&f);
+    w = job3d(&f, 1);
+    from = mmio_n;
+    CHECK(engine_sched_run(&e->sched) == 3);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[0] && e->ready3d[0] == ro[1] && e->ta_job == w &&
+          writes_to(from, REG_USE_CACHE) == 2);
+    /* new code, and a job that runs it, while W's TA runs: R1 starts without an invalidate, R2
+     * does not start */
+    ro[2] = job_ro(&f);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    from = mmio_n;
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[1] && e->ta_job == w && e->wait3d[0] == ro[2] &&
+          !writes_to(from, REG_USE_CACHE) && find_write((int)from, 0x428, 1) >= 0);
+    /* out of memory: R1 is all there is to drain, and W resumes without an invalidate */
+    raise(EV_OOM_MT);
+    CHECK(e->oom_drain == w);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(!e->oom_drain && w->oom_resumed && e->ta_job == w && !e->raster_job &&
+          !writes_to(from, REG_USE_CACHE));
+    /* W's raster, then R2's: each with no TA running, each with its invalidate */
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == w && writes_to(from, REG_USE_CACHE) == 1);
+    ro[3] = job_ro(&f);
+    t = job3d(&f, 1);
+    CHECK(engine_sched_run(&e->sched) == 2);
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[2] && !e->ta_job && writes_to(from, REG_USE_CACHE) == 2);
+    /* R2 ends: R3's raster; the reserve's ZLS keeps T waiting until nothing rasters */
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[3] && !e->ta_job && writes_to(from, REG_USE_CACHE) == 3);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == t);
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    CHECK(dma_fence_is_signaled(t->done) && !e->raster_job && !e->ta_job);
+
+    /* W's start is put back (the 3D's USSE does not drain): no invalidate reached it, and R1
+     * then starts with no TA running, with its own */
+    ro[0] = job_ro(&f);
+    ro[1] = job_ro(&f);
+    w = job3d(&f, 1);
+    usse_busy_reads = ~0U;
+    from = mmio_n;
+    CHECK(engine_sched_run(&e->sched) == 3);
+    engine_run_work(NULL);
+    usse_busy_reads = 0;
+    CHECK(e->ta_deferred == 1 && !e->ta_job && e->raster_job == ro[0] &&
+          writes_to(from, REG_USE_CACHE) == 1);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[1] && !e->ta_job && writes_to(from, REG_USE_CACHE) == 2);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == w);
+
+    /* A loss, the core's reset, then another space's jobs: the first raster invalidates, the TA
+     * too, the raster beside it does not. */
+    model_bif_hold();
+    engine_run_work(NULL);
+    CHECK(e->state == ENGINE_READY && e->recoveries == 1);
+    done_both(e);
+    open_file(e, &g);
+    ro[0] = job_ro(&g);
+    ro[1] = job_ro(&g);
+    w = job3d(&g, 1);
+    from = mmio_n;
+    CHECK(engine_sched_run(&e->sched) == 3);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro[0] && writes_to(from, REG_USE_CACHE) >= 1);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == w);
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    CHECK(dma_fence_is_signaled(w->done) && !w->done->error);
+    done_both(e);
+    close_file(&g);
+    close_file(&f);
+out:
+    recover_done();
 }
 
 /* JOB of F on the GPU (its TA), then its timeout: the loss. */
@@ -9046,6 +9222,458 @@ static void test_sleep_complete_recovering(void)
     recover_done();
 }
 
+/* The hang dump: a new module's record is empty; each suite below starts from one. */
+static struct poulsback_engine *hang_boot(bool recover)
+{
+    memset(&engine_hangs, 0, sizeof(engine_hangs));
+    CHECK(!hang()[0]);
+    return recover ? recover_boot() : boot();
+}
+
+/* A raster with a TA or a 2D job (TWOD) beside it on the GPU, and what the loss path reads set to
+ * values the text can be checked for. The host's paths: the MK's hand-off keeps both 3D passes in
+ * one slot. */
+static void hang_load(struct poulsback_engine *e, struct file_parts *f,
+                      struct poulsback_job *jobs[2], bool twod)
+{
+    open_file(e, f);
+    jobs[0] = job3d(f, 1);
+    jobs[1] = twod ? job2d(f, 8, 1) : job3d(f, 1);
+    engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    engine_sched_run(&e->sched2d);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == jobs[0] && (twod ? e->job2d : e->ta_job) == jobs[1]);
+    REG(REG_DPM_FREE_STATUS1) = 0x700700U;
+    REG(REG_DPM_PAGE_STATUS) = 0x724724U;
+    REG(REG_DPM_GLOBAL_STATUS) = 0x72c72cU;
+    REG(0x21c) = 0x21c21cU;
+    REG(REG_ISP_RGN_BASE) = 0x408408U;
+}
+
+/* Taking the record: one read of each listed register and no write, the engine and its jobs
+ * unchanged, no read at all while the SGX is off. So the loss decides as without it. */
+static void test_hang_note(void)
+{
+    struct poulsback_engine *e = hang_boot(false), *before;
+    struct poulsback_job *jobs[2];
+    struct poulsback_mk_scratch_page *scratch;
+    struct file_parts f;
+    unsigned at, writes;
+    char line[160];
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    hang_load(e, &f, jobs, false);
+    scratch = page_address(e->mk.pages[6]);
+    scratch->act_abort = 0xdead0001U;
+    scratch->ta3d_jobs = 41;
+    before = malloc(sizeof(*before));
+    memcpy(before, e, sizeof(*before));
+    at = mmio_n;
+    writes = mmio_writes;
+    engine_hang_note_locked(e, -ETIMEDOUT, ENGINE_HANG_HELD);
+    CHECK(mmio_n == at + ARRAY_SIZE(engine_hang_regs) && mmio_writes == writes);
+    for (u32 i = 0; i < ARRAY_SIZE(engine_hang_regs); i++)
+        CHECK(mmio_log[at + i].offset == engine_hang_regs[i]);
+    CHECK(!memcmp(before, e, sizeof(*before)));
+    CHECK(strstr(hang(), "schema 1\nt_ns ") == show_text &&
+          strstr(show_text, "\nlosses 1\nloss 1 ns ") &&
+          strstr(show_text, " error -110 outcome held absorbed 0 off 0\n"));
+    CHECK(strstr(show_text, "\nmk act_abort dead0001 ta3d_jobs 41\nregs c78=") &&
+          strstr(show_text, " 21c=0021c21c 408=00408408 700=00700700 724=00724724 72c=0072c72c "));
+    /* each job under its slot; an address, a fault line or flags only after a fault */
+    snprintf(line, sizeof(line), "\njob ta serial %u kind 3d submit_ns %llu ta_start_ns %llu ",
+             jobs[1]->serial, (unsigned long long)jobs[1]->submit_ns,
+             (unsigned long long)jobs[1]->ta_start_ns);
+    CHECK(strstr(show_text, line) != NULL);
+    snprintf(line, sizeof(line), "\njob raster serial %u kind 3d ", jobs[0]->serial);
+    CHECK(strstr(show_text, line) != NULL);
+    CHECK(!strstr(show_text, "fault") && !strstr(show_text, "pte_flags") &&
+          !strstr(show_text, "job ta_start") && !strstr(show_text, "job raster_"));
+    /* off: the jobs and the MK's words, no register */
+    e->off = true;
+    at = mmio_n;
+    engine_hang_note_locked(e, -EIO, ENGINE_HANG_HELD);
+    e->off = false;
+    CHECK(mmio_n == at && strstr(hang(), "\nloss 2 ns ") && strstr(show_text, " off 1\n") &&
+          strstr(strstr(show_text, "\nloss 2 "), "\njob ta serial ") &&
+          !strstr(strstr(show_text, "\nloss 2 "), "\nregs"));
+    CHECK(!memcmp(before, e, sizeof(*before)));
+    free(before);
+    CHECK(engine_sched_timeout(&e->sched) == &jobs[0]->base && e->state == ENGINE_WEDGED);
+    done_both(e);
+    close_file(&f);
+    reboot(NULL);
+}
+
+/* Every slot whose job may be on the GPU has its line, under its own name, a full engine's too; a
+ * waiting 3D job only once it is chained. */
+static void test_hang_slots(void)
+{
+    struct poulsback_engine *e = hang_boot(false);
+    struct poulsback_job *fake;
+    struct file_parts f;
+    unsigned long irq;
+    char line[64];
+    u32 n = 0;
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &f);
+    fake = kzalloc((ENGINE_HANG_JOBS + 1U) * sizeof(*fake), GFP_KERNEL);
+    CHECK(fake != NULL);
+    if (!fake)
+        return;
+    {
+        struct poulsback_job **slot[ENGINE_HANG_JOBS + 1U] = {
+            &e->ta_job,     &e->start_ta, &e->ready3d[0], &e->start_raster,
+            &e->raster_job, &e->job2d,    &e->start2d,
+        };
+        const char *name[ENGINE_HANG_JOBS + 1U] = {
+            "ta", "ta_start", "raster_ready", "raster_start", "raster", "twod", "twod_start",
+        };
+        n = 7;
+        for (u32 i = 0; i < POULSBACK_MK_BUF_SLOTS - 1U; i++, n++) {
+            slot[n] = &e->chain2d[i];
+            name[n] = "twod_chained";
+        }
+        for (u32 i = 0; i < POULSBACK_OVERLAP_JOBS_3D; i++, n++) {
+            slot[n] = &e->wait3d[i];
+            name[n] = "ta_chained";
+            fake[n].chain_id = 1;
+        }
+        CHECK(n == ENGINE_HANG_JOBS);
+        irq = sgx535_engine_irq_lock();
+        for (u32 i = 0; i < n; i++) {
+            fake[i].vm = f.vm;
+            fake[i].serial = 1000 + i;
+            *slot[i] = &fake[i];
+        }
+        engine_hang_note_locked(e, -ETIMEDOUT, ENGINE_HANG_HELD);
+        fake[n - 1].chain_id = 0;
+        engine_hang_note_locked(e, -ETIMEDOUT, ENGINE_HANG_HELD);
+        for (u32 i = 0; i < n; i++)
+            *slot[i] = NULL;
+        sgx535_engine_irq_unlock(irq);
+        CHECK(engine_hangs.record[0].job_count == n && engine_hangs.record[1].job_count == n - 1);
+        hang();
+        for (u32 i = 0; i < n; i++) {
+            const char *second = strstr(show_text, "\nloss 2 ");
+            snprintf(line, sizeof(line), "\njob %s serial %u kind ", name[i], fake[i].serial);
+            CHECK(strstr(show_text, line) != NULL && second &&
+                  !!strstr(second, line) == (i != n - 1));
+        }
+    }
+    kfree(fake);
+    close_file(&f);
+    poulsback_engine_unload(dev);
+    CHECK(!engine);
+}
+
+/* The MK ended a 3D job and started the one chained behind it, whose fault comes before the host
+ * saw the first end: the record names both. */
+static void test_hang_chained(void)
+{
+    struct poulsback_engine *e;
+    struct poulsback_job *j1, *j2;
+    struct file_parts f;
+    char line[64];
+    memset(&engine_hangs, 0, sizeof(engine_hangs));
+    e = chain_boot();
+    open_file(e, &f);
+    chain_pair(e, &f, &j1, &j2);
+    model_bif_hold();
+    CHECK(e->state == ENGINE_WEDGED && engine_hangs.losses == 1);
+    snprintf(line, sizeof(line), "\njob ta serial %u kind 3d ", j1->serial);
+    CHECK(strstr(hang(), line) != NULL);
+    snprintf(line, sizeof(line), "\njob ta_chained serial %u kind 3d ", j2->serial);
+    CHECK(strstr(show_text, line) && strstr(show_text, "\nfault 00000080 at 3f000000\n"));
+    done_both(e);
+    close_file(&f);
+    reboot(NULL);
+    chain_end();
+}
+
+/* The fault status in words, beside the numbers, in the log, the engine's debugfs file and the hang
+ * dump: bit 14 set names a missing page, a requester without it a likely refusal; no fault, no
+ * line. The words cost no register access. */
+static void test_fault_cause(void)
+{
+    static const struct {
+        u32 stat;
+        const char *cause;
+    } rows[] = {{0x4002U, "no valid page"},
+                {0x4004U, "no valid page"},
+                {0x4020U, "no valid page"},
+                {0x4080U, "no valid page"},
+                {0x4U, "the page likely refused the access"},
+                {0x2000U, "the page likely refused the access"},
+                {0U, "unknown cause"}};
+    unsigned accesses = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
+        struct poulsback_engine *e = hang_boot(false);
+        struct poulsback_job *jobs[2];
+        struct file_parts f;
+        char line[96];
+        unsigned at;
+        CHECK(e != NULL);
+        if (!e)
+            return;
+        CHECK(!strstr(show(e), "fault_cause"));
+        hang_load(e, &f, jobs, true);
+        REG(REG_BIF_INT_STAT) = rows[i].stat;
+        REG(REG_BIF_FAULT) = 0x12345000U;
+        err_log[0] = 0;
+        at = mmio_n;
+        CHECK(engine_interrupt(0, ENGINE_STATUS2_BIF_FAULT) && e->error == -EFAULT);
+        CHECK(!i || mmio_n - at == accesses);
+        accesses = mmio_n - at;
+        snprintf(line, sizeof(line), "BIF fault %08x at 12345000 (%s), ", rows[i].stat,
+                 rows[i].cause);
+        CHECK(strstr(err_log, line) != NULL);
+        snprintf(line, sizeof(line), " fault %08x at 12345000\n%s%s%s", rows[i].stat,
+                 rows[i].stat ? "fault_cause " : "", rows[i].stat ? rows[i].cause : "",
+                 rows[i].stat ? "\n" : "mk_protect_faults ");
+        CHECK(strstr(show(e), line) != NULL);
+        snprintf(line, sizeof(line), "\nfault %08x at 12345000\nfault_cause %s\n", rows[i].stat,
+                 rows[i].cause);
+        CHECK(strstr(hang(), line) != NULL);
+        done_both(e);
+        close_file(&f);
+        reboot(NULL);
+    }
+}
+
+/* A page fault names its address, the job that ran and its page entries' flags, no page address;
+ * reports after the HOLD count only. */
+static void test_hang_fault(void)
+{
+    struct poulsback_engine *e = hang_boot(false);
+    struct poulsback_job *jobs[2];
+    struct engine_hangs kept;
+    struct file_parts f;
+    unsigned at;
+    char line[96];
+    u32 pde, pte;
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    hang_load(e, &f, jobs, true);
+    REG(REG_BIF_INT_STAT) = 0x80U;
+    REG(REG_BIF_FAULT) = (u32)f.scene->node.start;
+    poulsback_vm_peek(f.vm, f.scene->node.start, &pde, &pte);
+    CHECK((pde & PAGE_MASK) && (pte & PAGE_MASK) && (pte & POULSBACK_VM_PTE_VALID));
+    CHECK(engine_interrupt(0, ENGINE_STATUS2_BIF_FAULT) && e->state == ENGINE_WEDGED);
+    snprintf(line, sizeof(line), "\nfault 00000080 at %08x\n", (u32)f.scene->node.start);
+    CHECK(strstr(hang(), line) && strstr(show_text, " error -14 outcome held absorbed 0 "));
+    snprintf(line, sizeof(line), "\njob twod serial %u kind 2d ", jobs[1]->serial);
+    CHECK(strstr(show_text, line) && strstr(show_text, " words 8 fed 8 "));
+    snprintf(line, sizeof(line), " pde_flags %03x pte_flags %03x\n", pde & 0xfffU, pte & 0xfffU);
+    CHECK(strstr(show_text, line) != NULL);
+    snprintf(line, sizeof(line), "%05x", pte >> PAGE_SHIFT);
+    CHECK(!strstr(show_text, line));
+    snprintf(line, sizeof(line), "%05x", pde >> PAGE_SHIFT);
+    CHECK(!strstr(show_text, line));
+    /* another fault and a work item's report: the record of the loss stays */
+    kept = engine_hangs;
+    REG(REG_BIF_FAULT) = 0x3f000000U;
+    CHECK(engine_interrupt(0, ENGINE_STATUS2_BIF_FAULT));
+    at = mmio_n;
+    engine_wedge(e, -EIO);
+    CHECK(mmio_n == at && engine_hangs.record[0].absorbed == 2);
+    kept.record[0].absorbed = 2;
+    CHECK(!memcmp(&kept, &engine_hangs, sizeof(kept)));
+    done_both(e);
+    close_file(&f);
+    reboot(NULL);
+    /* the record outlives the engine */
+    CHECK(!engine && strstr(hang(), "\nlosses 1\n"));
+}
+
+/* Recoveries: "recovering" until the reset ends, then "recovered"; the first and the latest of
+ * three losses stay; a report during a recovery counts and reads nothing. */
+static void test_hang_recovered(void)
+{
+    struct poulsback_engine *e = hang_boot(true);
+    struct file_parts f[3];
+    u32 serial[3];
+    unsigned at;
+    char line[64];
+    CHECK(e != NULL);
+    if (!e)
+        goto out;
+    for (u32 i = 0; i < 3; i++) {
+        open_file(e, &f[i]);
+        serial[i] = recover_lose(e, &f[i])->serial;
+        CHECK(e->state == ENGINE_RECOVERING && engine_hangs.losses == i + 1 &&
+              engine_hang_latest_locked()->outcome == ENGINE_HANG_RECOVERING);
+        CHECK(strstr(hang(), " error -110 outcome recovering absorbed 0 off 0\n"));
+        if (i == 1) {
+            at = mmio_n;
+            engine_wedge(e, -EIO);
+            CHECK(mmio_n == at && engine_hangs.losses == 2 && engine_hangs.record[1].absorbed == 1);
+        }
+        engine_run_work(NULL);
+        CHECK(e->state == ENGINE_READY &&
+              engine_hang_latest_locked()->outcome == ENGINE_HANG_RECOVERED);
+        done_both(e);
+    }
+    CHECK(strstr(hang(), "\nlosses 3\nloss 1 ns ") && strstr(show_text, "\nloss 3 ns ") &&
+          !strstr(show_text, "\nloss 2 ") && !strstr(show_text, "recovering"));
+    for (u32 i = 0; i < 3; i++) {
+        snprintf(line, sizeof(line), " serial %u kind 3d ", serial[i]);
+        CHECK(!!strstr(show_text, line) == (i != 1));
+        close_file(&f[i]);
+    }
+out:
+    recover_done();
+}
+
+/* A recovery that fails: its loss becomes "held" with the reset's error, and nothing is read for
+ * it. The late report that failed it is counted. */
+static void test_hang_recovery_failed(void)
+{
+    struct poulsback_engine *e = hang_boot(true);
+    struct engine_hang kept;
+    struct file_parts f;
+    unsigned at, reads = 0;
+    CHECK(e != NULL);
+    if (!e)
+        goto out;
+    open_file(e, &f);
+    recover_lose(e, &f);
+    kept = engine_hangs.record[0];
+    late_from_irq = true;
+    engine_sgx_power_hook = sgx_power_late_loss;
+    at = mmio_n;
+    engine_run_work(NULL);
+    for (unsigned i = at; i < mmio_n; i++)
+        reads += !mmio_log[i].write && mmio_log[i].offset == 0x21c;
+    CHECK(e->state == ENGINE_WEDGED && engine_hangs.losses == 1 && !reads);
+    CHECK(strstr(hang(), " error -110 outcome held reset_error -5 absorbed 1 off 0\n"));
+    kept.outcome = ENGINE_HANG_HELD;
+    kept.reset_error = -EIO;
+    kept.absorbed = 1;
+    CHECK(!memcmp(&kept, &engine_hangs.record[0], sizeof(kept)));
+    done_both(e);
+    close_file(&f);
+out:
+    recover_done();
+}
+
+/* A loss after a recovery that goes straight to the HOLD is a record of its own, and the first one
+ * keeps its outcome; a wake that fails finds the SGX off and reads nothing. */
+static void test_hang_second_held(void)
+{
+    struct poulsback_engine *e = hang_boot(true);
+    struct file_parts f;
+    unsigned at;
+    CHECK(e != NULL);
+    if (!e)
+        goto out;
+    open_file(e, &f);
+    recover_lose(e, &f);
+    engine_run_work(NULL);
+    done_both(e);
+    e->off = true;
+    at = mmio_n;
+    engine_wedge(e, -EIO);
+    CHECK(mmio_n == at && e->state == ENGINE_WEDGED);
+    CHECK(strstr(hang(), " error -110 outcome recovered absorbed 0 off 0\n") &&
+          strstr(show_text, "\nloss 2 ns ") &&
+          strstr(show_text, " error -5 outcome held absorbed 0 off 1\n"));
+    close_file(&f);
+out:
+    recover_done();
+}
+
+/* The two HOLDs outside engine_wedge_locked: a drain that times out, with the job still in its
+ * slot, and a bring-up that fails (recorded once when the interrupt lost the engine first). */
+static void test_hang_drain(void)
+{
+    static const u32 ms[] = {0};
+    struct poulsback_job *jobs[1];
+    struct poulsback_engine *e = hang_boot(false);
+    struct file_parts f;
+    char line[32];
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &f);
+    drain_start(e, &f, ms, 1, jobs);
+    snprintf(line, sizeof(line), " serial %u kind 3d ", jobs[0]->serial);
+    drain_timeouts = false;
+    CHECK(poulsback_engine_sleep_prepare(dev) == -EBUSY);
+    engine_sleep_hook = NULL;
+    CHECK(engine_hangs.losses == 1 && strstr(hang(), " error -110 outcome held absorbed 0 ") &&
+          strstr(show_text, line));
+    drain_abandon(e);
+}
+static void test_hang_bringup(void)
+{
+    CHECK(!engine);
+    memset(&engine_hangs, 0, sizeof(engine_hangs));
+    model_reset();
+    REG(REG_CORE_ID) = 0x01120000U;
+    CHECK(poulsback_engine_get(dev) == ERR_PTR(-EIO) && mmio_writes == 0);
+    CHECK(strstr(hang(), " error -19 outcome held absorbed 0 off 0\n") &&
+          !strstr(show_text, "\njob"));
+    CHECK(poulsback_engine_get(dev) == ERR_PTR(-EIO) && engine_hangs.losses == 1 &&
+          !engine_hangs.record[0].absorbed);
+    reboot(NULL);
+    memset(&engine_hangs, 0, sizeof(engine_hangs));
+    model_reset();
+    hold_at_host_enable_mk = mk;
+    invaldc_stuck = !mk;
+    CHECK(poulsback_engine_get(dev) == ERR_PTR(-EIO) && !hold_at_host_enable_mk);
+    CHECK(engine_hangs.losses == 1 && engine_hangs.record[0].error == (mk ? -EFAULT : -EIO));
+    reboot(NULL);
+}
+
+/* No cost before a loss: the records stay empty over frames, none of the registers only a loss
+ * reads is read, and after a recovery a frame makes the accesses it made before. */
+static unsigned hang_frame(struct poulsback_engine *e, struct file_parts *f)
+{
+    unsigned at = mmio_n;
+    struct poulsback_job *job = job3d(f, 1);
+    engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    play_3d();
+    engine_run_work(NULL);
+    CHECK(dma_fence_is_signaled(job->done) && !job->done->error);
+    done_both(e);
+    for (unsigned i = at; i < mmio_n; i++)
+        CHECK(mmio_log[i].write || (mmio_log[i].offset != 0x21c && mmio_log[i].offset != 0x72c));
+    return mmio_n - at;
+}
+static void test_hang_steady(void)
+{
+    static const struct engine_hangs none;
+    struct poulsback_engine *e = hang_boot(true);
+    struct file_parts f, g;
+    unsigned frame;
+    CHECK(e != NULL);
+    if (!e)
+        goto out;
+    open_file(e, &f);
+    open_file(e, &g);
+    hang_frame(e, &f);
+    frame = hang_frame(e, &f);
+    CHECK(hang_frame(e, &f) == frame && !memcmp(&none, &engine_hangs, sizeof(none)));
+    recover_lose(e, &g);
+    engine_run_work(NULL);
+    done_both(e);
+    hang_frame(e, &f);
+    CHECK(engine_hangs.losses == 1 && hang_frame(e, &f) == frame);
+    close_file(&g);
+    close_file(&f);
+out:
+    recover_done();
+}
+
 int main(void)
 {
     CHECK(mk == true && gpu_recovery == true);
@@ -9133,6 +9761,8 @@ int main(void)
     with_mk(test_oom_deferred_signal);
     test_raster_queue_hold();
     with_mk(test_raster_queue_hold);
+    test_raster_use_cache();
+    with_mk(test_raster_use_cache);
     test_mk_chain_raster_only();
     with_mk(test_unload);
     with_mk(test_timeout_hold);
@@ -9215,6 +9845,22 @@ int main(void)
     test_drain_limit();
     with_mk(test_drain_limit);
     test_sleep_complete_recovering();
+    test_hang_note();
+    test_hang_slots();
+    test_hang_chained();
+    test_hang_fault();
+    test_fault_cause();
+    test_hang_recovered();
+    with_mk(test_hang_recovered);
+    test_hang_recovery_failed();
+    with_mk(test_hang_recovery_failed);
+    test_hang_second_held();
+    test_hang_drain();
+    with_mk(test_hang_drain);
+    test_hang_bringup();
+    with_mk(test_hang_bringup);
+    test_hang_steady();
+    with_mk(test_hang_steady);
     printf("engine: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

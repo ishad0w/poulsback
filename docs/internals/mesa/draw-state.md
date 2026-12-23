@@ -352,19 +352,22 @@ buffer beside open transfers only if every transfer on its storage, of any conte
 layer lists them per screen), is such a write-only unsynchronized map whose box is disjoint from
 the bytes that draw fetches.
 
-Any other transfer or an overlap refuses the fetch with `EBUSY`, and every other reader of a mapped
-buffer (indices, constants, copies, snapshots) is refused the same way. A buffer copy refused so is
-dropped and the context goes on.
+For any other transfer or an overlap the fetch waits, and so does every other read of a mapped buffer
+for a draw (indices, constants, snapshots): another thread's transfer, such as a `glBufferSubData` in a
+shared context, only copies and unmaps. The read then uses the storage that the unmap left.
 
-A draw or a constant binding refused so stops its context
-([client errors and context stops](frames.md#client-errors-and-context-stops)).
+The read is refused with `EBUSY` at once when the drawing thread itself has the transfer open, and after
+2 s when another thread's is still open (a `glMapBuffer` that the application keeps). A draw or a
+constant binding refused so stops its context
+([client errors and context stops](frames.md#client-errors-and-context-stops)). A buffer copy does not
+wait: it is dropped while either buffer is mapped, and the context goes on.
 
 So no byte an open or queued draw reads lies in an open transfer's box: checked
 at the map, at each join and at the fetch. An unmap ends a transfer's claim on its
 box and a later map is checked again; a flush keeps the claim.
 
 The `open_map_*`, `open_join_closed_transfer` and `fetch_*` counters count the
-kept maps, each refusal by its reason, and the fetches served or refused beside a
+kept maps, each refusal by its reason, and the fetches served or held up beside a
 map.
 
 ### Constants, flat shading and ownership

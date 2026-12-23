@@ -548,6 +548,7 @@ VAStatus pb_va_sync_surface_locked(struct pb_va_driver *drv, VASurfaceID render_
         return s->last_failed ? VA_STATUS_ERROR_DECODING_ERROR : VA_STATUS_SUCCESS;
     syncobj = s->syncobj;
     seq = s->submit_seq;
+    const bool whole = !s->picture_incomplete && !s->part_count;
     /* All waits share the caller's one limit. */
     const bool timed = drv->ops.clock_ns && timeout_ns != UINT64_MAX;
     const uint64_t start = timed ? drv->ops.clock_ns(drv->ops.user) : 0u;
@@ -559,6 +560,10 @@ VAStatus pb_va_sync_surface_locked(struct pb_va_driver *drv, VASurfaceID render_
         if (rc > 0)
             return VA_STATUS_ERROR_TIMEDOUT;
         s = pb_va_lookup_surface(drv, render_target);
+        /* Another waiter settled this picture meanwhile and took its parts: its answer is the
+         * picture's, also when the surface holds a later picture by now. */
+        if (s && s->settled_seq == seq && !(s->submitted && s->submit_seq == seq))
+            return s->settled_failed ? VA_STATUS_ERROR_DECODING_ERROR : VA_STATUS_SUCCESS;
         if (!s || s->submit_seq != seq || rc != 0 ||
             (rc = surface_parts_error(drv, s, &syncobj)) <= 0)
             break;
@@ -572,6 +577,8 @@ VAStatus pb_va_sync_surface_locked(struct pb_va_driver *drv, VASurfaceID render_
         incomplete = s->picture_incomplete;
         s->submitted = false;
         s->last_failed = rc < 0 || s->picture_incomplete;
+        s->settled_seq = seq;
+        s->settled_failed = s->last_failed;
         /* A HOLD fails the active job's fence after the unit is marked wedged, for good, so a
          * failure seen while the unit is not ready may be the HOLD's, and the engine may still
          * access the BOs. After a CMD_FAILED the job's buffers stay owned until the next reset; a
@@ -580,6 +587,10 @@ VAStatus pb_va_sync_surface_locked(struct pb_va_driver *drv, VASurfaceID render_
             pb_va_surface_reset_probe(drv, s, true);
         else if (rc == 0 && s->reset_wait)
             surface_reset_mirror(s, false);
+    } else {
+        /* The surface is gone or holds a later picture, and this one's result went with its parts:
+         * the fence waited for here vouches only for a picture of one submission. */
+        incomplete = !whole;
     }
     return rc == 0 && !incomplete ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_DECODING_ERROR;
 }

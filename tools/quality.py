@@ -88,7 +88,7 @@ LTO = ("-O2", "-flto", "-fno-inline", "-fno-ipa-icf")
 WARNING_KINDS = re.compile(
     r"-W(?:missing-prototypes|missing-declarations|shadow(?:=[\w-]+)?|unused[\w-]*)"
 )
-PATCH = "kernel/linux/6.1.193/gma500.patch"
+PATCH = "kernel/linux/6.1/gma500.patch"
 # The Gallium driver's source directory; its host fixtures are in tests/ below it.
 OVERLAY = "src/gallium/mesa/poulsback"
 

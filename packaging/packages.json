@@ -1,6 +1,7 @@
 {
   "schema": "poulsback-packages-v2",
   "kernel_uapi": 1,
+  "kernel_uapi_since": "20261222.1833",
   "servers": {
     "xorg": {
       "abi_major": 25,

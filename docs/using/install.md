@@ -60,6 +60,18 @@ Poulsback kernel packages. Upstream maintains Linux 6.1 until December 2027.
 Keep two other kernels in the boot menu: a distribution kernel for recovery and the last Poulsback
 kernel that worked.
 
+In this release the previous kernel works with the newer packages too: on a kernel without the
+checked shader code request, Mesa writes shader code directly, as before.
+
+The new kernel package refuses older packages. To return to an earlier release:
+
+1. Start another kernel.
+2. Install the earlier version of all Poulsback packages, the kernel's included, in one command that
+   names each version: `apt install <package>=<version> ...`, `apk add <package>=<version> ...` or
+   `xbps-install -f <package>-<version> ...`. The earlier packages must still be in the repository.
+3. On Void run `vkpurge rm <release>` for the new kernel: its files stay in the boot menu, and it
+   does not work with the earlier packages.
+
 Debian and Void keep the previous one after an upgrade. `apt autoremove` can remove it unless you
 run:
 

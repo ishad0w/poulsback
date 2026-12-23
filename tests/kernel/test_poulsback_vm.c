@@ -66,7 +66,8 @@ static int mapped(struct poulsback_vm *vm, const struct bo *bo, int snooped)
 {
     for (u32 i = 0; i < bo->count; i++) {
         u32 word;
-        if (poulsback_vm_pte(page_to_phys(bo->pages[i]), snooped, &word) ||
+        if (poulsback_vm_pte(page_to_phys(bo->pages[i]), snooped ? POULSBACK_VM_PTE_SNOOPED : 0,
+                             &word) ||
             pte_of(vm, bo->node.start + (u64)i * PAGE_SIZE) != word)
             return 0;
     }
@@ -442,6 +443,37 @@ static void hold_at_store(void)
     vm_kept_maps.counter = vm_kept_pages.counter = vm_kept_spaces.counter = 0;
 }
 
+/* The GPU may only read a CODE BO's pages (PTE bit 2), cached or not; every other class, a scene
+ * and the 2D scratch page it may write. */
+static void code_read_only(void)
+{
+    static const u32 classes[] = {POULSBACK_VM_GENERAL, POULSBACK_VM_PDS, POULSBACK_VM_CODE,
+                                  POULSBACK_VM_DEPTH,   POULSBACK_VM_2D,  POULSBACK_VM_PARAMETER};
+    struct poulsback_vm *vm = poulsback_vm_create();
+    static struct bo m;
+    bo_init(&m, 3);
+    CHECK(pte_of(vm, POULSBACK_VM_2D_SCRATCH_VA) &&
+          !(pte_of(vm, POULSBACK_VM_2D_SCRATCH_VA) & POULSBACK_VM_PTE_READ_ONLY));
+    for (u32 i = 0; i < 2 * sizeof(classes) / sizeof(classes[0]); i++) {
+        const u32 vm_class = classes[i / 2];
+        const bool snooped = i % 2;
+        CHECK(!poulsback_vm_map(vm, vm_class, PAGE_SIZE, m.pages, m.count, snooped, &m.node));
+        for (u32 page = 0; page < m.count; page++) {
+            u32 word;
+            CHECK(!poulsback_vm_pte(page_to_phys(m.pages[page]),
+                                    (snooped ? POULSBACK_VM_PTE_SNOOPED : 0) |
+                                        (vm_class == POULSBACK_VM_CODE ? 4u : 0),
+                                    &word));
+            CHECK(pte_of(vm, m.node.start + (u64)page * PAGE_SIZE) == word);
+        }
+        CHECK(poulsback_vm_unmap(vm, &m.node));
+    }
+    CHECK(!poulsback_vm_map_scene(vm, m.pages, m.count, &m.node) && mapped(vm, &m, 0));
+    CHECK(poulsback_vm_unmap(vm, &m.node));
+    poulsback_vm_put(vm);
+    bo_fini(&m);
+}
+
 int main(void)
 {
     static struct bo a, b, c, d, s;
@@ -453,6 +485,7 @@ int main(void)
     snapshot_concurrency();
     hold_alone();
     hold_at_store();
+    code_read_only();
 
     /* Healthy: a map writes PTEs and a table, an unmap clears both. */
     vm = poulsback_vm_create();

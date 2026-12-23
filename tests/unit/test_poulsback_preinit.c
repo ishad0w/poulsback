@@ -297,11 +297,12 @@ int drmModeRmFB(int fd, uint32_t id)
 }
 /* DRI3's import reaches the buffer's handle only after its size checks: counted, refused. */
 static unsigned imports;
+static int import_errno = EBADF;
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 {
     imports++;
     *handle = 0;
-    errno = EBADF;
+    errno = import_errno;
     return -1;
 }
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
@@ -322,9 +323,30 @@ ScrnInfoPtr xf86ScreenToScrn(ScreenPtr screen)
 {
     return &dri3_scrn;
 }
+/* The one pixmap an import makes (dri3_import_lost), its devKind the client's stride. */
+static struct _Pixmap dri3_pixmap;
+static struct poulsback_pixmap dri3_priv;
+static unsigned pixmaps_destroyed;
 void *exaGetPixmapDriverPrivate(PixmapPtr pixmap)
 {
-    UNREACHED();
+    CHECK(pixmap == &dri3_pixmap);
+    return &dri3_priv;
+}
+static PixmapPtr dri3_create_pixmap(ScreenPtr s, int width, int height, int depth, unsigned hint)
+{
+    dri3_priv = (struct poulsback_pixmap){.fd = -1};
+    return &dri3_pixmap;
+}
+static Bool dri3_destroy_pixmap(PixmapPtr pixmap)
+{
+    pixmaps_destroyed++;
+    return TRUE;
+}
+static Bool dri3_modify_pixmap(PixmapPtr pixmap, int width, int height, int depth, int bpp,
+                               int pitch, void *data)
+{
+    pixmap->devKind = pitch;
+    return TRUE;
 }
 xf86CrtcConfigPtr XF86_CRTC_CONFIG_PTR(ScrnInfoPtr s)
 {
@@ -468,6 +490,18 @@ static Bool jobs_failed;
 Bool poulsback_exa_jobs_failed(struct poulsback *pb)
 {
     return jobs_failed;
+}
+static unsigned losses;
+void poulsback_exa_lost(struct poulsback *pb, int err)
+{
+    CHECK(err == EIO);
+    losses++;
+    pb->accel = FALSE;
+    pb->lost = TRUE;
+}
+void poulsback_exa_settle(PixmapPtr pixmap)
+{
+    CHECK(pixmap == &dri3_pixmap);
 }
 void poulsback_render_capture_fb(struct poulsback *pb, ScreenPtr screen)
 {
@@ -748,6 +782,52 @@ static void dri3_import(void)
     dri3_scrn.driverPrivate = NULL;
 }
 
+/* After a loss that held X's address space (its own blit was on the GPU) the kernel gives X no
+ * handle for a new buffer: -EIO. The client's pixmap is made all the same, over the mapping of its
+ * fd, without a handle or a GPU address; the loss is reported once. Such a pixmap can be exported
+ * again and never becomes a framebuffer, and its release closes no handle. */
+static void dri3_import_lost(void)
+{
+    struct poulsback pb = {.fd = -1, .accel = TRUE};
+    ScreenRec s = {.CreatePixmap = dri3_create_pixmap,
+                   .DestroyPixmap = dri3_destroy_pixmap,
+                   .ModifyPixmapHeader = dri3_modify_pixmap};
+    const CARD32 offsets[1] = {0}, stride[1] = {64};
+    FILE *bo = tmpfile();
+    const int fd = bo ? fileno(bo) : -1;
+    const unsigned closes = gem_closes;
+    CHECK(fd >= 0 && !ftruncate(fd, 4096));
+    CHECK(pwrite(fd, "client", 6, 0) == 6);
+    poulsback_handles_init(&pb.handles, gem_close, &pb);
+    dri3_scrn.driverPrivate = &pb;
+    import_errno = EIO;
+    for (unsigned n = 0; n < 2; n++) {
+        PixmapPtr pixmap = dri3_pixmap_from_fds(&s, 1, &fd, 16, 64, stride, offsets, 24, 32,
+                                                DRM_FORMAT_MOD_LINEAR);
+        CHECK(pixmap == &dri3_pixmap && pixmap->devKind == 64 && !pixmaps_destroyed);
+        CHECK(losses == 1 && pb.lost && !pb.accel);
+        CHECK(dri3_priv.map && !memcmp(dri3_priv.map, "client", 6) && dri3_priv.size == 4096);
+        CHECK(dri3_priv.shared && !dri3_priv.listed && !dri3_priv.handle && !dri3_priv.gpu_va &&
+              !dri3_priv.flags && dri3_priv.fd >= 0);
+        int out = -1;
+        uint32_t pitch, offset;
+        uint64_t modifier;
+        CHECK(dri3_fds_from_pixmap(&s, pixmap, &out, &pitch, &offset, &modifier) == 1 && out >= 0 &&
+              pitch == 64);
+        close(out);
+        poulsback_pixmap_recycle_bo(&pb, &dri3_priv);
+        CHECK(!dri3_priv.map && dri3_priv.fd == -1);
+    }
+    /* any other refusal is the client's */
+    import_errno = EBADF;
+    CHECK(
+        !dri3_pixmap_from_fds(&s, 1, &fd, 16, 64, stride, offsets, 24, 32, DRM_FORMAT_MOD_LINEAR));
+    const struct poulsback_handle_count count = poulsback_handles_finish(&pb.handles);
+    CHECK(gem_closes == closes && !count.opened && !count.left);
+    fclose(bo);
+    dri3_scrn.driverPrivate = NULL;
+}
+
 /* A BO's size is its whole pages, kept or new: a kept BO goes to the next pixmap of its page
  * count, so a 384-byte A8 pixmap's BO, kept and then taken by a 1536-byte ARGB pixmap, must not
  * say 384 bytes (Render's texture() then refused the sampled pixmap and its composite left the
@@ -780,6 +860,7 @@ int main(void)
     recycle();
     kept_size();
     dri3_import();
+    dri3_import_lost();
     printf(
         "PASS: DDX PlatformProbe refusals and PreInit on an autoconfigured screen (%lu checks)\n",
         checks);

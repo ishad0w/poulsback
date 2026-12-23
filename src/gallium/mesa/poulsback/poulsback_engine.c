@@ -81,6 +81,8 @@ struct poulsback_engine {
     struct pipe_fence_handle *copy_completion;
     struct pipe_fence_handle *prepared_frame, *prepared_copy;
     struct poulsback_frame_writer *writer;
+    /* the CODE buffers with bytes for the kernel to write (code_write) */
+    struct poulsback_code *code;
     struct poulsback_frame_bo depth; /* the scratch: depth-less and Z-free frames, split chains */
     /* A split chain is open: the scratch holds the attachment's depth as F32Z, and its stencil when
      * CHAIN_STENCIL. CHAIN_PITCH and CHAIN_ROWS are the attachment's. */
@@ -100,6 +102,8 @@ struct poulsback_engine {
     /* the last job has the scratch in its depth attachment's place */
     bool depth_spared;
     bool nostore_split;
+    /* the kernel writes shader code (BO_CODE_WRITE); an older one lets the engine map it */
+    bool kernel_writes_code;
     /* the test option POULSBACK_NO_CONTINUATION */
     bool withhold_continuation;
     /* frame BO allocations wait in the kernel (poulsback_engine_wait_next) */
@@ -124,27 +128,48 @@ struct poulsback_engine {
     struct poulsback_engine *registry_next; /* the process's engines (registry) */
 };
 
+static void code_free(struct poulsback_code *c)
+{
+    for (struct poulsback_code **p = c->list; *p; p = &(*p)->next)
+        if (*p == c) {
+            *p = c->next;
+            break;
+        }
+    free(c);
+}
 static void bo_free(int fd, struct poulsback_frame_bo *bo)
 {
     struct drm_gem_close close_request = {.handle = bo->handle};
-    if (bo->map)
+    if (bo->code)
+        code_free(bo->code);
+    else if (bo->map)
         munmap(bo->map, (size_t)bo->size);
     if (bo->handle)
         drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_request);
     memset(bo, 0, sizeof(*bo));
 }
 
-int poulsback_bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, int prot,
-                        struct poulsback_frame_bo *out, int *cleanup)
+/* poulsback_bo_create, or with LIST a CODE BO that the kernel writes: not mapped, out->map is memory
+ * of the process (struct poulsback_code) whose changes are noted on *LIST. */
+static int bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, int prot,
+                     struct poulsback_code **list, struct poulsback_frame_bo *out, int *cleanup)
 {
     struct poulsback_bo_create c = {
         .abi = POULSBACK_BO_ABI, .flags = flags, .bo_class = bo_class, .size = bytes};
+    struct poulsback_code *code = NULL;
     void *map = NULL;
     int ret;
     if (drmIoctl(fd, DRM_IOCTL_PB_BO_CREATE, &c))
         return poulsback_lost_note(-errno);
     ret = c.size < bytes || c.size > SIZE_MAX ? -EPROTO : 0;
-    if (!ret && prot != PROT_NONE) {
+    if (!ret && list) {
+        /* zeroed, as the kernel hands the buffer out; pages nobody writes take no memory */
+        code = calloc(1, sizeof(*code) + (size_t)c.size);
+        if (code)
+            code->list = list, code->handle = c.handle, code->map = map = (uint8_t *)(code + 1);
+        else
+            ret = -ENOMEM;
+    } else if (!ret && prot != PROT_NONE) {
         map = mmap(NULL, (size_t)c.size, prot, MAP_SHARED, fd, (off_t)c.mmap_offset);
         if (map == MAP_FAILED)
             ret = -errno;
@@ -155,8 +180,13 @@ int poulsback_bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t byte
             *cleanup = -errno;
         return ret;
     }
-    *out = (struct poulsback_frame_bo){c.handle, c.gpu_va, c.size, map};
+    *out = (struct poulsback_frame_bo){c.handle, c.gpu_va, c.size, map, code};
     return 0;
+}
+int poulsback_bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, int prot,
+                        struct poulsback_frame_bo *out, int *cleanup)
+{
+    return bo_create(fd, bo_class, flags, bytes, prot, NULL, out, cleanup);
 }
 
 /* A code BO takes the power of two that the kernel aligns its address to, so it fills that block;
@@ -171,19 +201,20 @@ static uint64_t bo_size(uint32_t bo_class, uint64_t bytes)
         size <<= 1;
     return size;
 }
-static int bo_try(int fd, uint32_t bo_class, uint64_t bytes, uint32_t flags,
+static int bo_try(struct poulsback_engine *e, uint32_t bo_class, uint64_t bytes, uint32_t flags,
                   struct poulsback_frame_bo *bo)
 {
-    return poulsback_bo_create(fd, bo_class, POULSBACK_BO_CPU_WC | flags, bo_size(bo_class, bytes),
-                               PROT_WRITE, bo, NULL);
+    const bool listed = bo_class == POULSBACK_BO_CLASS_CODE && e->kernel_writes_code;
+    return bo_create(e->fd, bo_class, POULSBACK_BO_CPU_WC | flags, bo_size(bo_class, bytes),
+                     PROT_WRITE, listed ? &e->code : NULL, bo, NULL);
 }
 /* bo_try with its refusal counted, and a capacity refusal named once per class: -ENOSPC is either
  * the BO budget or a class's full address range, and only the class tells which. */
-static int bo_alloc(int fd, uint32_t bo_class, uint64_t bytes, uint32_t flags,
+static int bo_alloc(struct poulsback_engine *e, uint32_t bo_class, uint64_t bytes, uint32_t flags,
                     struct poulsback_frame_bo *bo)
 {
     static uint32_t noted;
-    int ret = bo_try(fd, bo_class, bytes, flags, bo);
+    int ret = bo_try(e, bo_class, bytes, flags, bo);
     if ((ret == -ENOSPC || ret == -ENOMEM) && bo_class < 32u &&
         !(__atomic_fetch_or(&noted, 1u << bo_class, __ATOMIC_RELAXED) & (1u << bo_class)))
         fprintf(
@@ -357,19 +388,50 @@ static int slot_wait(int fd, struct slot *s, bool count)
     return syncobj_wait(fd, s->syncobj, &s->used, &s->completion, count);
 }
 
+/* Has the kernel write the changed code of E's buffers, each with one request. A buffer that fails
+ * stays listed. A refused instruction is a fault of our compiler or frame programs, never the
+ * application's, so its -EINVAL is not `rejected` and stops the context. */
+static int code_write(struct poulsback_engine *e)
+{
+    while (e->code) {
+        struct poulsback_code *c = e->code;
+        struct poulsback_bo_code_write request = {.abi = POULSBACK_BO_ABI,
+                                                  .handle = c->handle,
+                                                  .offset = c->from,
+                                                  .size = c->to - c->from,
+                                                  .data = (uintptr_t)(c->map + c->from)};
+        if (drmIoctl(e->fd, DRM_IOCTL_PB_BO_CODE_WRITE, &request)) {
+            const int ret = poulsback_lost_note(-errno);
+            if (ret == -EINVAL && request.refused_word) {
+                uint32_t low, at = (uint32_t)request.refused_offset / 8u;
+                const uint64_t id =
+                    poulsback_frame_program_at(e->writer, c->handle, request.refused_offset, &at);
+                memcpy(&low, c->map + request.refused_offset, sizeof(low));
+                fprintf(stderr,
+                        "poulsback: the kernel refused shader code: program %llu, instruction %u, "
+                        "words 0x%08x 0x%08x\n",
+                        (unsigned long long)id, at, low, request.refused_word);
+            }
+            return POULSBACK_REFUSED(ret);
+        }
+        POULSBACK_TRACE("code: %u bytes at %u of BO %u\n", c->to - c->from, c->from, c->handle);
+        e->code = c->next;
+        c->from = c->to = 0;
+    }
+    return 0;
+}
 static bool code_reclaim(int fd, const struct poulsback_engine *self);
 static int writer_alloc(void *data, uint32_t bo_class, uint64_t bytes,
                         struct poulsback_frame_bo *out)
 {
     struct poulsback_engine *e = data;
+    int ret = -ENOSPC;
     if (bo_class == POULSBACK_BO_CLASS_CODE) {
-        const int ret = bo_try(e->fd, bo_class, bytes, retried_flags(e), out);
-        if (!ret)
-            return 0;
+        ret = bo_try(e, bo_class, bytes, retried_flags(e), out);
         if (ret == -ENOSPC)
             code_reclaim(e->fd, e);
     }
-    return bo_alloc(e->fd, bo_class, bytes, retried_flags(e), out);
+    return ret ? bo_alloc(e, bo_class, bytes, retried_flags(e), out) : 0;
 }
 static void writer_free(void *data, struct poulsback_frame_bo *bo)
 {
@@ -437,16 +499,16 @@ static void abort_owned(struct poulsback_engine *e)
 }
 
 /* TRIAL: a refusal is not counted here. A failure leaves what was made to slot_free. */
-static int slot_make(int fd, struct slot *s, const uint64_t bytes[SLOT_BUFFERS], uint32_t flags,
-                     bool trial)
+static int slot_make(struct poulsback_engine *e, struct slot *s, const uint64_t bytes[SLOT_BUFFERS],
+                     uint32_t flags, bool trial)
 {
     struct drm_syncobj_create sync = {0};
-    if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync))
+    if (drmIoctl(e->fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync))
         return POULSBACK_REFUSED(-errno);
     s->syncobj = sync.handle;
     int ret = 0;
     for (unsigned b = 0; !ret && b < SLOT_BUFFERS; b++)
-        ret = (trial ? bo_try : bo_alloc)(fd, slot_class[b], bytes[b], flags, &s->bo[b]);
+        ret = (trial ? bo_try : bo_alloc)(e, slot_class[b], bytes[b], flags, &s->bo[b]);
     return ret;
 }
 /* S has no job. */
@@ -576,21 +638,7 @@ int poulsback_engine_create(int fd, struct poulsback_engine **out)
     e->withhold_continuation = no_continuation();
     ops.data = e;
     reserve_take();
-    ret = poulsback_frame_writer_create(&ops, &e->writer);
-    if (ret)
-        goto fail;
-    /* A slot refused for room is asked again after the other engines' caches are freed. Refused
-     * then, the context's creation fails, rather than its draws later. */
-    ret = slot_make(fd, &e->slots[0], slot_bytes[0], 0, true);
-    if (ret) {
-        slot_free(fd, &e->slots[0]);
-        if (ret == -ENOSPC)
-            code_reclaim(fd, NULL);
-        ret = slot_make(fd, &e->slots[0], slot_bytes[0], 0, false);
-    }
-    if (ret)
-        goto fail;
-    e->frames = 1;
+    /* the first BO, as its BO_INFO tells how the kernel takes the shader code of the others */
     ret = poulsback_bo_create(fd, POULSBACK_BO_CLASS_GENERAL, 0, WITNESS_SINK + 4u, PROT_READ,
                               &e->query, NULL);
     if (ret)
@@ -598,9 +646,28 @@ int poulsback_engine_create(int fd, struct poulsback_engine **out)
     {
         /* an older kernel leaves features zero */
         struct poulsback_bo_info info = {.abi = POULSBACK_BO_ABI, .handle = e->query.handle};
-        e->nostore_split = !drmIoctl(fd, DRM_IOCTL_PB_BO_INFO, &info) &&
-                           (info.features & POULSBACK_BO_FEATURE_NOSTORE_SPLIT);
+        if (drmIoctl(fd, DRM_IOCTL_PB_BO_INFO, &info)) {
+            ret = POULSBACK_REFUSED(-errno);
+            goto fail;
+        }
+        e->nostore_split = info.features & POULSBACK_BO_FEATURE_NOSTORE_SPLIT;
+        e->kernel_writes_code = info.features & POULSBACK_BO_FEATURE_CODE_WRITE;
     }
+    ret = poulsback_frame_writer_create(&ops, &e->writer);
+    if (ret)
+        goto fail;
+    /* A slot refused for room is asked again after the other engines' caches are freed. Refused
+     * then, the context's creation fails, rather than its draws later. */
+    ret = slot_make(e, &e->slots[0], slot_bytes[0], 0, true);
+    if (ret) {
+        slot_free(fd, &e->slots[0]);
+        if (ret == -ENOSPC)
+            code_reclaim(fd, NULL);
+        ret = slot_make(e, &e->slots[0], slot_bytes[0], 0, false);
+    }
+    if (ret)
+        goto fail;
+    e->frames = 1;
     {
         struct drm_syncobj_create sync = {0};
         if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync)) {
@@ -685,6 +752,9 @@ int poulsback_engine_destroy(struct poulsback_engine *e, int *status)
 static int submit(struct poulsback_engine *e, struct slot *s, struct poulsback_frame_job *j,
                   struct pipe_fence_handle **completion, enum poulsback_publication *publication)
 {
+    const int written = code_write(e);
+    if (written)
+        return written;
     /* The slot's own BO, so the write orders this job only after its frame's earlier ones. The
      * writer leaves the place for it and for the query BO (POULSBACK_FRAME_EXTRA_BOS). */
     if (s->witnesses && j->bo_count == POULSBACK_SUBMIT_MAX_BOS)
@@ -744,7 +814,7 @@ static int depth_bo_replace(struct poulsback_engine *e, struct poulsback_frame_b
         ret = slot_wait(e->fd, &e->slots[i], true);
     if (ret)
         return ret;
-    *made = bo_alloc(e->fd, POULSBACK_BO_CLASS_DEPTH, bytes, retried_flags(e), &next);
+    *made = bo_alloc(e, POULSBACK_BO_CLASS_DEPTH, bytes, retried_flags(e), &next);
     if (!*made) {
         bo_free(e->fd, bo);
         *bo = next;
@@ -947,7 +1017,7 @@ static int frame_slot_ready(struct poulsback_engine *e)
         return 0;
     }
     struct slot *s = &e->slots[e->frames];
-    int ret = slot_make(e->fd, s, slot_bytes[0], POULSBACK_BO_NO_WAIT, true);
+    int ret = slot_make(e, s, slot_bytes[0], POULSBACK_BO_NO_WAIT, true);
     if (!ret) {
         e->next = e->frames++;
         return 0;
@@ -1134,7 +1204,7 @@ static bool ring_ready(struct poulsback_engine *e)
     if (e->ring != RING_UNTRIED)
         return e->ring == RING_MADE;
     for (unsigned i = SLOTS; !ret && i < ALL_SLOTS; i++)
-        ret = slot_make(e->fd, &e->slots[i], slot_bytes[1], 0, false);
+        ret = slot_make(e, &e->slots[i], slot_bytes[1], 0, false);
     for (unsigned i = SLOTS; ret && i < ALL_SLOTS; i++)
         slot_free(e->fd, &e->slots[i]);
     e->ring = ret ? RING_REFUSED : RING_MADE;

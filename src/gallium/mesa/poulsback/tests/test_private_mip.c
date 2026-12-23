@@ -14,6 +14,7 @@
 #include "poulsback_texture.h"
 #include "poulsback_scene_color.h"
 #include "poulsback_context_private.h"
+#include "test_code_write_model.h"
 #include "poulsback_context.h"
 #include "sgx535_texture_words.h"
 #include "frontend/winsys_handle.h"
@@ -175,9 +176,11 @@ static bool frame_addresses;
 static uint64_t frame_va[6];
 static unsigned engine_next, engine_live;
 #define ENGINE_HANDLE 0x100u
-/* BO_INFO's features for the engine's BOs: a kernel that splits a job without store bits, or an
- * older one (0) */
-static uint32_t engine_features = POULSBACK_BO_FEATURE_NOSTORE_SPLIT;
+/* BO_INFO's features for the engine's BOs: a kernel that splits a job without store bits, or one
+ * that does not */
+static uint32_t engine_features =
+    POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_CODE_WRITE;
+static unsigned code_writes; /* BO_CODE_WRITEs; the model refuses none */
 static unsigned sync_objects, sync_destroys;
 /* Several live BOs of any size and class (the CPU copy between two resources),
  * handles from MULTI_HANDLE. */
@@ -426,6 +429,10 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             indices_live = true;
             bo->handle = HANDLE + 1;
             bo->gpu_va = GPU_VA + UINT32_C(0x4000000);
+            if (slice_pipeline || multi_bo) {
+                bo->mmap_offset = multi_end;
+                multi_end += (bo->size + 4095u) & ~UINT64_C(4095);
+            }
             return 0;
         }
         if (multi_bo && multi_create_refusals) {
@@ -461,6 +468,14 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         live_bytes = bo->size;
         bo->handle = HANDLE;
         bo->gpu_va = GPU_VA;
+        return 0;
+    }
+    case DRM_IOCTL_PB_BO_CODE_WRITE: {
+        struct poulsback_bo_code_write *w = arg;
+        CHECK(engine_live && w->handle >= ENGINE_HANDLE && w->handle < MULTI_HANDLE);
+        code_writes++;
+        const int refused = code_write_model(w, NULL, UINT64_C(0x80000));
+        CHECK(!refused);
         return 0;
     }
     case DRM_IOCTL_PB_BO_INFO: {
@@ -3025,17 +3040,23 @@ static void npot_pot_resample_unit(int fd)
         /* A vertex unit has no USE-side wrap: it reads the same shadow under the same words, as a
          * draw captures it (the fragment units first, one hold of the shadow). The words are the
          * absolute ones of a one-level twiddled 2D: DOUTT0 bias 0 (DADJUST 31), MIPMAPCLAMP 15 (no
-         * mipmapping), mag/min filter, no mip filter, U/V REPEAT (0) or FLIP (1), R 0; DOUTT1 type
-         * 2D (0), B8G8R8A8 (12), log2 sizes 5 and 5; DOUTT2 the shadow's address. On the vertex unit
-         * MIPMAPCLAMP 15 on a 2D target, and a replace LOD above 0 against it, are new there. */
+         * mipmapping), mag/min filter (each its own), no mip filter, U/V REPEAT (0) or FLIP (1),
+         * R 0; DOUTT1 type 2D (0), B8G8R8A8 (12), log2 sizes 5 and 5; DOUTT2 the shadow's address.
+         * On the vertex unit MIPMAPCLAMP 15 on a 2D target, and a replace LOD above 0 against it,
+         * are new there. */
         static const struct {
-            unsigned wrap, filter;
+            unsigned wrap, min, mag;
             uint32_t word0;
         } vreads[] = {
-            {PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, 0x03fe1400u},
-            {PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_FILTER_LINEAR, 0x03fe1448u},
-            {PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_NEAREST, 0x03fe0000u},
-            {PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_FILTER_NEAREST, 0x03fe0048u},
+            {PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, PIPE_TEX_FILTER_LINEAR, 0x03fe1400u},
+            {PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_FILTER_LINEAR, PIPE_TEX_FILTER_LINEAR,
+             0x03fe1448u},
+            {PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_NEAREST, PIPE_TEX_FILTER_NEAREST, 0x03fe0000u},
+            {PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_FILTER_NEAREST, PIPE_TEX_FILTER_NEAREST,
+             0x03fe0048u},
+            {PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_NEAREST, PIPE_TEX_FILTER_LINEAR, 0x03fe1000u},
+            {PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_FILTER_LINEAR, PIPE_TEX_FILTER_NEAREST,
+             0x03fe0448u},
         };
         const uint32_t shadow_va = (uint32_t)(GPU_VA + UINT64_C(0x400000) * (1u + bo1));
         CHECK(ftex1[0].words[0] == vreads[0].word0 && ftex1[0].words[1] == 0x0c050005u &&
@@ -3045,8 +3066,8 @@ static void npot_pot_resample_unit(int fd)
             const struct pipe_sampler_state s_vs = {.wrap_s = vreads[k].wrap,
                                                     .wrap_t = vreads[k].wrap,
                                                     .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-                                                    .min_img_filter = vreads[k].filter,
-                                                    .mag_img_filter = vreads[k].filter,
+                                                    .min_img_filter = vreads[k].min,
+                                                    .mag_img_filter = vreads[k].mag,
                                                     .min_mip_filter = PIPE_TEX_MIPFILTER_NONE};
             void *st_vs = NULL;
             struct poulsback_texture_capture vcap1 = {0};
@@ -3125,6 +3146,42 @@ static void npot_pot_resample_unit(int fd)
         CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
         CHECK(!poulsback_sampler_state_delete(vc.samplers, st_rep));
         CHECK(!poulsback_sampler_state_delete(vc.samplers, st_clamp));
+
+        /* A 16-bit texture of one level has stride rows of its own (st asks for a render target):
+         * the same shadow, each filter its own. */
+        for (unsigned k = 0; k < 4; k++) {
+            struct pipe_resource t565 = tpot1;
+            struct pipe_sampler_state s565 = s_rep;
+            struct pipe_sampler_view d565 = v_desc, *v565 = NULL;
+            struct poulsback_fragment_texture ftex565[SGX535_FS_MAX_SAMPLERS] = {{{0}}};
+            struct poulsback_texture_capture cap565 = {0};
+            struct sgx535_texture_layout l565;
+            const char *why565 = NULL;
+            void *st565 = NULL;
+            t565.format = d565.format = PIPE_FORMAT_B5G6R5_UNORM;
+            t565.bind |= PIPE_BIND_RENDER_TARGET;
+            struct pipe_resource *r565 = screen.resource_create(&screen, &t565);
+            CHECK(r565 && !poulsback_resource_texture(r565, &l565) &&
+                  l565.type == SGX535_TEXTYPE_STRIDE);
+            s565.min_img_filter = k & 1u ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+            s565.mag_img_filter = k & 2u ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+            CHECK(!poulsback_sampler_state_create(vc.samplers, &s565, &st565));
+            CHECK(!poulsback_sampler_view_create(vc.samplers, r565, &d565, &v565));
+            CHECK(!poulsback_sampler_views_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &v565));
+            CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, &st565));
+            CHECK(!poulsback_context_textures_capture(&vc, MESA_SHADER_FRAGMENT, 1u, 0, ftex565,
+                                                      &why565, &cap565) &&
+                  cap565.shadow[0] && !ftex565[0].form.linear && !ftex565[0].form.wrap[0] &&
+                  !ftex565[0].form.wrap[1]);
+            CHECK((ftex565[0].words[0] & 0x3c00u) == ((k & 2u) << 11 | (k & 1u) << 10) &&
+                  ftex565[0].words[1] >> 29 == SGX535_TEXTYPE_2D);
+            CHECK(!poulsback_context_texture_capture_release(&cap565));
+            CHECK(!poulsback_sampler_views_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
+            CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
+            CHECK(!poulsback_sampler_state_delete(vc.samplers, st565));
+            pipe_sampler_view_reference(&v565, NULL);
+            pipe_resource_reference(&r565, NULL);
+        }
         pipe_resource_reference(&rpot1_src, NULL);
         pipe_resource_reference(&rpot1, NULL);
     }
@@ -6891,6 +6948,59 @@ static void cpu_blits(int fd)
         screen.resource_destroy(&screen, rect);
     }
 
+    /* An sRGB rectangle is stored as the 2D texture of its size, and a frame draws into it: st's
+     * framebuffer check asks for the linear format on a 2D target alone, so one without a render
+     * form would be complete and its draws skipped. */
+    for (unsigned k = 0; k < 4; k++) {
+        const unsigned width = k & 1u ? 24 : 16, height = k & 1u ? 10 : 16;
+        const enum pipe_format format =
+            k & 2u ? PIPE_FORMAT_B8G8R8X8_SRGB : PIPE_FORMAT_B8G8R8A8_SRGB;
+        struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
+                                  .format = format,
+                                  .width0 = width,
+                                  .height0 = height,
+                                  .depth0 = 1,
+                                  .array_size = 1,
+                                  .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET};
+        struct pipe_resource *flat = screen.resource_create(&screen, &t);
+        t.target = PIPE_TEXTURE_RECT;
+        struct pipe_resource *rect = screen.resource_create(&screen, &t);
+        const struct pipe_box box = {.width = (int)width, .height = (int16_t)height, .depth = 1};
+        struct sgx535_texture_layout layout[2] = {0};
+        uint32_t texels[24 * 16];
+        CHECK(flat && rect && !poulsback_resource_texture(flat, &layout[0]) &&
+              !poulsback_resource_texture(rect, &layout[1]) &&
+              !memcmp(&layout[0], &layout[1], sizeof(layout[0])));
+        for (unsigned i = 0; i < ARRAY_SIZE(texels); i++)
+            texels[i] = 0x01030507u * (i + 1u);
+        cpu_write(p, flat, 0, &box, texels);
+        cpu_write(p, rect, 0, &box, texels);
+        uint8_t *a = cpu_read(p, flat, 0, &box), *b = cpu_read(p, rect, 0, &box);
+        CHECK(!memcmp(a, b, width * height * 4u));
+        for (unsigned i = 0; i < width * height; i++) {
+            uint32_t got;
+            memcpy(&got, b + i * 4u, sizeof(got));
+            /* X8 is not data */
+            CHECK(!((got ^ texels[i]) & (k & 2u ? 0x00ffffffu : 0xffffffffu)));
+        }
+        free(a);
+        free(b);
+        for (unsigned linear = 0; linear < 2; linear++) {
+            struct pipe_framebuffer_state fb = {0}, input = {.nr_cbufs = 1,
+                                                             .width = (uint16_t)width,
+                                                             .height = (uint16_t)height};
+            input.cbufs[0] = (struct pipe_surface){
+                .texture = rect, .format = linear ? util_format_linear(format) : format};
+            CHECK(!poulsback_context_level_target(&c, rect, 0, 0) &&
+                  poulsback_surface_form(&input.cbufs[0]));
+            CHECK(!poulsback_surface_framebuffer_set(&screen, &fb, &input) &&
+                  fb.cbufs[0].texture == rect);
+            pipe_resource_reference(&fb.cbufs[0].texture, NULL);
+        }
+        screen.resource_destroy(&screen, flat);
+        screen.resource_destroy(&screen, rect);
+    }
+
     /* glGetTexImage of an L8 and an I8 texture: st reads them through an R8 view
      * (st_pbo_get_src_format) into a BGRA8 target util_blitter could draw into. The view has no
      * sampler form, so the CPU copies it: (L, 0, 0, 1). */
@@ -9884,6 +9994,20 @@ static void frame_use_glue(int fd)
     frame_submits = previous;
 }
 
+static void count_message(void *data, unsigned *id, enum util_debug_type type, const char *format,
+                          va_list args)
+{
+    (void)id, (void)type, (void)format, (void)args;
+    ++*(unsigned *)data;
+}
+static void skipped_clear(struct pipe_context *p, unsigned buffers, uint32_t colors,
+                          uint8_t stencil_mask, const struct pipe_scissor_state *s,
+                          const union pipe_color_union *value, double depth, unsigned stencil)
+{
+    (void)buffers, (void)colors, (void)stencil_mask, (void)s, (void)value, (void)depth;
+    (void)stencil;
+    poulsback_context_outcome(ctx(p), -EOPNOTSUPP, "clear");
+}
 /* Pending clears (docs/internals/mesa/frames.md#pending-clears): a window's whole colour clear
  * that a framebuffer change leaves alone is held, not submitted; a rebind of the window replays
  * it (its frame starts cleared, nothing to load), and each other use renders it first: a flush
@@ -10087,6 +10211,27 @@ static void pending_clears(int fd)
     CHECK(!c->error && c->pending_clears == 1);
     p->destroy(p);
     CHECK(frame_submits == ++jobs);
+
+    /* a held clear that is skipped when its turn comes: GL's debug output hears of it from a
+     * flush, but not from the context's end, when the callback's data may be gone */
+    for (unsigned end = 0; end < 2; end++) {
+        unsigned messages = 0;
+        const struct util_debug_callback debug = {.debug_message = count_message,
+                                                  .data = &messages};
+        p = poulsback_context_create(&screen, NULL, 0);
+        CHECK(p);
+        c = ctx(p);
+        p->set_debug_callback(p, &debug);
+        HOLD();
+        p->clear = skipped_clear;
+        if (!end) {
+            p->flush(p, NULL, 0);
+            CHECK(!c->error && !c->pending_clears && c->skipped == 1 && messages == 1);
+            messages = 0;
+        }
+        p->destroy(p);
+        CHECK(!messages && frame_submits == jobs);
+    }
 
     /* a stopped context (its error set as a failed job sets it) cannot render held clears: each
      * is counted as a dropped frame, never lost unseen */
@@ -10421,7 +10566,10 @@ static void window_zs_discard(int fd, bool nostore)
     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
     glsl_type_singleton_init_or_ref();
     poulsback_nir_screen_init(&screen);
-    engine_features = nostore ? POULSBACK_BO_FEATURE_NOSTORE_SPLIT : 0u;
+    /* the older kernel has neither: the engine maps its shader code and never asks for a write */
+    engine_features =
+        nostore ? POULSBACK_BO_FEATURE_CODE_WRITE | POULSBACK_BO_FEATURE_NOSTORE_SPLIT : 0u;
+    const unsigned codes = code_writes;
     struct pipe_context *p = poulsback_context_create(&screen, NULL, 0);
     CHECK(p);
     struct poulsback_context *c = ctx(p);
@@ -10545,7 +10693,8 @@ static void window_zs_discard(int fd, bool nostore)
     CHECK(!close(multi_memory));
     multi_memory = -1;
     frame_submits = previous;
-    engine_features = POULSBACK_BO_FEATURE_NOSTORE_SPLIT;
+    engine_features = POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_CODE_WRITE;
+    CHECK((code_writes != codes) == nostore);
     printf("window depth discard%s: EGL's swap stores %s; GLX, FBOs, Z-free and chain parts and "
            "redefined planes store\n",
            nostore ? "" : " (older kernel)", nostore ? "no depth or stencil" : "as GLX's");
@@ -14161,21 +14310,25 @@ static void scanout_kms_fixture(int fd)
 }
 /* A laid-out texture past the shared-image bound (16 MiB) takes private storage up to the
  * winsys budget whatever its format and target (float, cube, 3D, one level too), and
- * can_create_resource (st's proxy and glTexImage size check) answers as creation does. */
+ * can_create_resource (st's proxy and glTexImage size check) answers as creation does.
+ * The DXT chains' layouts end on a multiple of 64 bytes; storage takes multiples of 128. */
 static void private_storage_forms(int fd)
 {
     static const struct {
         enum pipe_texture_target target;
         enum pipe_format format;
-        unsigned size, depth, last_level;
+        unsigned width, height, depth, last_level;
         bool fits;
     } forms[] = {
-        {PIPE_TEXTURE_CUBE, PIPE_FORMAT_R16G16B16A16_FLOAT, 512, 1, 9, true},  /* 16.0 MiB+ */
-        {PIPE_TEXTURE_2D, PIPE_FORMAT_R16G16B16A16_FLOAT, 2048, 1, 0, true},   /* 32 MiB */
-        {PIPE_TEXTURE_2D, PIPE_FORMAT_R32G32B32A32_FLOAT, 1024, 1, 10, true},  /* 21.3 MiB */
-        {PIPE_TEXTURE_3D, PIPE_FORMAT_R16G16B16A16_FLOAT, 128, 128, 7, true},  /* 18.3 MiB */
-        {PIPE_TEXTURE_CUBE, PIPE_FORMAT_R32G32B32A32_FLOAT, 512, 1, 9, true},  /* 32 MiB */
-        {PIPE_TEXTURE_2D, PIPE_FORMAT_R32G32B32A32_FLOAT, 2048, 1, 11, false}, /* 85 MiB */
+        {PIPE_TEXTURE_CUBE, PIPE_FORMAT_R16G16B16A16_FLOAT, 512, 512, 1, 9, true},   /* 16.0 MiB+ */
+        {PIPE_TEXTURE_2D, PIPE_FORMAT_R16G16B16A16_FLOAT, 2048, 2048, 1, 0, true},   /* 32 MiB */
+        {PIPE_TEXTURE_2D, PIPE_FORMAT_R32G32B32A32_FLOAT, 1024, 1024, 1, 10, true},  /* 21.3 MiB */
+        {PIPE_TEXTURE_3D, PIPE_FORMAT_R16G16B16A16_FLOAT, 128, 128, 128, 7, true},   /* 18.3 MiB */
+        {PIPE_TEXTURE_CUBE, PIPE_FORMAT_R32G32B32A32_FLOAT, 512, 512, 1, 9, true},   /* 32 MiB */
+        {PIPE_TEXTURE_2D, PIPE_FORMAT_R32G32B32A32_FLOAT, 2048, 2048, 1, 11, false}, /* 85 MiB */
+        {PIPE_TEXTURE_2D, PIPE_FORMAT_DXT1_RGB, 2048, 1536, 1, 11, true},
+        {PIPE_TEXTURE_2D, PIPE_FORMAT_DXT3_RGBA, 2048, 1536, 1, 11, true},
+        {PIPE_TEXTURE_2D, PIPE_FORMAT_DXT5_RGBA, 2048, 1536, 1, 11, true},
     };
     struct pipe_screen screen = {0};
     struct poulsback_resource_domain *domain;
@@ -14188,8 +14341,8 @@ static void private_storage_forms(int fd)
     for (unsigned i = 0; i < sizeof(forms) / sizeof(*forms); i++) {
         const struct pipe_resource t = {.target = forms[i].target,
                                         .format = forms[i].format,
-                                        .width0 = forms[i].size,
-                                        .height0 = forms[i].size,
+                                        .width0 = forms[i].width,
+                                        .height0 = forms[i].height,
                                         .depth0 = forms[i].depth,
                                         .array_size = forms[i].target == PIPE_TEXTURE_CUBE ? 6 : 1,
                                         .last_level = forms[i].last_level,
@@ -14252,6 +14405,214 @@ static void transfer_waits(int fd)
     other.texture_unmap(&other, t);
     pipe_resource_reference(&r, NULL);
     CHECK(!poulsback_resource_domain_destroy(domain));
+}
+/* Two contexts sample one NPOT chain while a job writes it: one asks for the container (levels
+ * unscaled), the other for the resampled shadow, and the second one's whole acquire runs while the
+ * first waits for the job. Both kinds use one storage, so the first asks again after its wait:
+ * after the shadow the container is refused (its caller then takes the shadow), and after the
+ * container the shadow is made anew. */
+static struct {
+    struct pipe_resource *r;
+    bool container;
+    struct poulsback_ws_image *image;
+} kind_race;
+static int kind_acquire(struct pipe_resource *r, bool container, struct poulsback_ws_image **image)
+{
+    struct sgx535_texture_layout layout;
+    uint64_t gen;
+    return container ? poulsback_resource_container_acquire(r, &layout, &gen, image)
+                     : poulsback_resource_pot_acquire(r, &layout, &gen, image);
+}
+static bool kind_race_finish(struct pipe_screen *screen, struct pipe_context *context,
+                             struct pipe_fence_handle *fence, uint64_t timeout)
+{
+    struct pipe_resource *r = kind_race.r;
+    jobs_finish();
+    kind_race.r = NULL;
+    if (r)
+        CHECK(!kind_acquire(r, kind_race.container, &kind_race.image) && kind_race.image);
+    return pipeline_fence_finish(screen, context, fence, timeout);
+}
+static void shadow_kind_race(int fd, bool container)
+{
+    struct pipe_screen screen = {.fence_reference = pipeline_fence_reference,
+                                 .fence_finish = kind_race_finish,
+                                 .is_format_supported = mip_format_supported};
+    struct poulsback_resource_domain *domain;
+    const unsigned previous = frame_submits;
+    multi_memory = memfd_create("poulsback-kind-race", MFD_CLOEXEC);
+    CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 256 << 20));
+    multi_bo = depth_sampling = engine_alloc = frame_addresses = true;
+    multi_next = multi_live = 0;
+    multi_end = 0;
+    const uint64_t starts[] = {0x60000000u, 0x20000000u, 0x40000000u,
+                               0x50000000u, 0x70000000u, 0x34000000u};
+    memcpy(frame_va, starts, sizeof(frame_va));
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    glsl_type_singleton_init_or_ref();
+    poulsback_nir_screen_init(&screen);
+    struct pipe_context *p = poulsback_context_create(&screen, NULL, 0);
+    CHECK(p);
+    engine_alloc = false;
+    struct pipe_resource *r = cpu_make(&screen, PIPE_FORMAT_B8G8R8A8_UNORM, 63, 39, 5,
+                                       PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+    CHECK(r);
+    engine_alloc = jobs_run = true;
+    CHECK(p->generate_mipmap(p, r, r->format, 0, 5, 0, 0));
+    p->flush(p, NULL, 0);
+    engine_alloc = false;
+    kind_race.r = r;
+    kind_race.container = !container;
+    struct poulsback_ws_image *image = NULL, *again = NULL;
+    const int ret = kind_acquire(r, container, &image);
+    CHECK(!kind_race.r && kind_race.image); /* the wait came, and the other acquire in it */
+    CHECK(container ? ret == -EOPNOTSUPP && !image : !ret && image && image != kind_race.image);
+    /* the storage stays resampled */
+    CHECK(kind_acquire(r, true, &again) == -EOPNOTSUPP && !again);
+    CHECK(!kind_acquire(r, false, &again) && again == (container ? kind_race.image : image));
+    jobs_run = false;
+    CHECK(!poulsback_ws_image_unref(again) && !poulsback_ws_image_unref(kind_race.image) &&
+          (!image || !poulsback_ws_image_unref(image)));
+    kind_race.image = NULL;
+    pipe_resource_reference(&r, NULL);
+    p->destroy(p);
+    glsl_type_singleton_decref();
+    CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !engine_live);
+    multi_bo = depth_sampling = engine_alloc = frame_addresses = false;
+    CHECK(!close(multi_memory));
+    multi_memory = -1;
+    frame_submits = previous;
+}
+/* Another thread's open map of a buffer (glBufferSubData in a shared context) makes a draw's reads
+ * of it wait until the unmap, also of bytes the map does not touch: the drawing context got -EBUSY
+ * and stopped. The map is open before the read starts, and its thread keeps it for 50 ms. The
+ * drawing thread's own map refuses at once, and a map that stays open refuses after the wait's
+ * limit. */
+struct buffer_holder {
+    struct pipe_context *p;
+    struct pipe_resource *r;
+    atomic_int state; /* 1 mapped, 2 unmapping */
+    atomic_bool stay; /* open until cleared */
+};
+static void *buffer_holder_run(void *arg)
+{
+    struct buffer_holder *h = arg;
+    const struct pipe_box box = {.x = 32, .width = 16, .height = 1, .depth = 1};
+    struct pipe_transfer *t = NULL;
+    uint32_t *map =
+        h->p->buffer_map(h->p, h->r, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &t);
+    CHECK(map && t);
+    atomic_store(&h->state, 1);
+    usleep(50000);
+    while (atomic_load(&h->stay))
+        usleep(1000);
+    map[0] = 99;
+    atomic_store(&h->state, 2);
+    h->p->buffer_unmap(h->p, t);
+    return NULL;
+}
+static pthread_t buffer_hold(struct buffer_holder *h)
+{
+    pthread_t thread;
+    atomic_store(&h->state, 0);
+    CHECK(!pthread_create(&thread, NULL, buffer_holder_run, h));
+    while (atomic_load(&h->state) < 1)
+        usleep(1000);
+    return thread;
+}
+static double seconds(const struct timespec *from, const struct timespec *to)
+{
+    return (double)(to->tv_sec - from->tv_sec) + 1e-9 * (double)(to->tv_nsec - from->tv_nsec);
+}
+static void buffer_waits(int fd)
+{
+    struct pipe_screen screen = {.fence_reference = pipeline_fence_reference,
+                                 .fence_finish = pipeline_fence_finish};
+    struct poulsback_resource_domain *domain;
+    multi_memory = memfd_create("poulsback-buffer-waits", MFD_CLOEXEC);
+    CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 64 << 20));
+    multi_bo = depth_sampling = engine_alloc = frame_addresses = true;
+    multi_next = multi_live = 0;
+    multi_end = 0;
+    const uint64_t starts[] = {0x60000000u, 0x20000000u, 0x40000000u,
+                               0x50000000u, 0x70000000u, 0x34000000u};
+    memcpy(frame_va, starts, sizeof(frame_va));
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    glsl_type_singleton_init_or_ref();
+    poulsback_nir_screen_init(&screen);
+    struct pipe_context *p = poulsback_context_create(&screen, NULL, 0);
+    CHECK(p);
+    struct poulsback_context *c = ctx(p);
+    struct pipe_context other = {.screen = &screen};
+    poulsback_resource_context_init(&other);
+    const struct pipe_resource t = {.target = PIPE_BUFFER,
+                                    .format = PIPE_FORMAT_R8_UNORM,
+                                    .width0 = 64,
+                                    .height0 = 1,
+                                    .depth0 = 1,
+                                    .array_size = 1,
+                                    .bind = PIPE_BIND_VERTEX_BUFFER};
+    struct pipe_resource *r = screen.resource_create(&screen, &t);
+    const uint32_t words[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    CHECK(r);
+    p->buffer_subdata(p, r, 0, 0, sizeof(words), words);
+    struct buffer_holder h = {.p = &other, .r = r};
+    /* the context: a constant binding reads the buffer and goes on */
+    pthread_t thread = buffer_hold(&h);
+    const struct pipe_constant_buffer cb = {.buffer = r, .buffer_size = 16};
+    p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
+    CHECK(!c->error && atomic_load(&h.state) == 2 && c->constant[0].bytes == 16 &&
+          !memcmp(c->constant[0].data, words, 16));
+    CHECK(!pthread_join(thread, NULL));
+    p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, NULL);
+    /* a vertex fetch, an index read on the GPU, one on the CPU */
+    for (unsigned reader = 0; reader < 3; reader++) {
+        struct poulsback_resource_gpu gpu = {0};
+        const void *cpu = NULL;
+        size_t bytes = 0;
+        thread = buffer_hold(&h);
+        CHECK(!(reader == 0   ? poulsback_resource_buffer_fetch(r, 0, 0, 16, &gpu)
+                : reader == 1 ? poulsback_resource_buffer_read(r, 0, 0, 16, &gpu)
+                              : poulsback_resource_buffer_borrow(r, &cpu, &bytes)));
+        CHECK(atomic_load(&h.state) == 2);
+        cpu = reader == 2 ? cpu : gpu.cpu;
+        /* the storage of after the wait, with the other thread's word */
+        CHECK(cpu && ((const uint32_t *)cpu)[8] == 99);
+        CHECK(!pthread_join(thread, NULL));
+    }
+    /* this thread's own map: refused at once, not after the wait's 2 s, whatever another
+     * thread's does */
+    const struct pipe_box box = {.width = 16, .height = 1, .depth = 1};
+    struct pipe_transfer *mine = NULL;
+    struct poulsback_resource_gpu gpu;
+    struct timespec from, to;
+    CHECK(p->buffer_map(p, r, 0, PIPE_MAP_READ, &box, &mine) && mine);
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    CHECK(poulsback_resource_buffer_read(r, 0, 0, 16, &gpu) == -EBUSY);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    CHECK(seconds(&from, &to) < 1.5);
+    atomic_store(&h.stay, true);
+    thread = buffer_hold(&h);
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    CHECK(poulsback_resource_buffer_read(r, 0, 0, 16, &gpu) == -EBUSY);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    CHECK(seconds(&from, &to) < 1.5);
+    p->buffer_unmap(p, mine);
+    /* a map of another thread that does not end */
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    CHECK(poulsback_resource_buffer_read(r, 0, 0, 16, &gpu) == -EBUSY);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    CHECK(atomic_load(&h.state) == 1 && to.tv_sec - from.tv_sec >= 1 &&
+          to.tv_sec - from.tv_sec <= 10);
+    atomic_store(&h.stay, false);
+    CHECK(!pthread_join(thread, NULL) && !c->error);
+    pipe_resource_reference(&r, NULL);
+    p->destroy(p);
+    glsl_type_singleton_decref();
+    CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !engine_live);
+    multi_bo = depth_sampling = engine_alloc = frame_addresses = false;
+    CHECK(!close(multi_memory));
+    multi_memory = -1;
 }
 int main(void)
 {
@@ -14605,6 +14966,9 @@ int main(void)
     CHECK(waits >= 0);
     if (!waits) {
         transfer_waits(fd);
+        buffer_waits(fd);
+        shadow_kind_race(fd, true);
+        shadow_kind_race(fd, false);
         private_storage_forms(fd);
         _exit(0);
     }

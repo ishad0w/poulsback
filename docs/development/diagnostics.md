@@ -100,7 +100,19 @@ Refusals also report their origin, in every build and with no variable:
 - at exit one `poulsback: refused N times with errno E in this client` per errno that repeated.
 
 A skipped draw or clear names its reason once per fragment CSO (`poulsback: draw skipped: REASON`),
-a skipped blit when the reason differs from the context's previous one. At exit:
+a skipped blit when the reason differs from the context's previous one.
+
+An application that turns on `GL_DEBUG_OUTPUT` (`GL_KHR_debug`) gets the same text as a debug
+message of source API, type OTHER and severity NOTIFICATION: in its callback, or in the message log
+without one. The type is not ERROR, because no GL error is set and X servers log ERROR messages as GL
+errors. Each distinct text is sent once per context and at most 16 are, so a skip in every frame does
+not flood it; a skip made while debug output is off is not sent later. No link result changes.
+
+The driver may draw a call later than the application made it
+([open calls](../internals/mesa/draw-state.md#open-calls)), so the message can arrive during a later
+GL call, with `GL_DEBUG_OUTPUT_SYNCHRONOUS` too. The driver's own teardown of a context sends none.
+
+At exit:
 
 - `poulsback: skipped_draws N in this client` (and the other skip counters of the metrics table
   below) gives every skip's count;
@@ -217,12 +229,12 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
 | `mask_objects`, `mask_pixels` | Their mask objects and the pixels those cover, once per emitted operation: entering a cut from the whole target unsets the whole target and sets the cut, leaving it sets the whole target again, so each object over the whole target costs about a full-screen ISP pass |
 | `colour_loads_draw`, `colour_loads_sampled`, `colour_loads_covered` | Frame parts whose colour the job loads from the target: by a load draw; by the sampled background; and none, because the part's first draw writes every pixel ([covering first draw](../internals/mesa/frames.md#covering-first-draw)) |
 | `colour_chained_draws` | Every GPU draw whose pixel program packs COL0 under a chained colour word (two SOP2s, scaled by at most 2), such as Quake's view model (GL_ADD after a MODULATE unit) and Quake 3's lightmapped surfaces (two MODULATE units; [compiler](../internals/compiler/fragment.md)) |
-| `fog_draws` | GPU draws whose program has the fog shape the compiler recognises (C f + F (1 - f) after the colour, as st's fog lowering gives it; fogged programs outside that shape are not counted) |
+| `fog_draws` | GPU draws whose program has the fog shape the compiler recognises (C f + F (1 - f) after the colour, as st's fog lowering gives it, or GLSL's `mix()` of the two with a clamped factor; fogged programs outside that shape are not counted) |
 | `fog_byte_draws` | of those, draws whose program blends the fog in bytes (fog colour in [0, 1]; [compiler](../internals/compiler/index.md)) |
 | `open_joins`, `open_kept`, `open_vb_absorbed` | [Calls of one state](../internals/mesa/draw-state.md#open-calls): calls that joined the open calls; state calls that left the bound state as it was and returned before ending them; vertex-buffer calls taken into them (every buffer moved by the same whole number of vertices, or user pointers into open calls of user pointers) |
 | `open_vb_closed_buffers`, `open_vb_closed_stride`, `open_vb_closed_back`, `open_vb_closed_span` | vertex-buffer calls that ended the open calls instead: another count, buffer or a user pointer; an offset that is no whole number of the same vertices; offsets moved back; and a vertex-buffer call or a join the summed shift would take past 32 bits |
 | `open_map_kept`, `open_map_closed_usage`, `open_map_closed_constant`, `open_map_closed_overlap`, `open_join_closed_transfer` | [Buffer maps beside the open calls](../internals/mesa/draw-state.md#maps-beside-open-calls): maps of a buffer they read that kept them; maps that ended them because the map may read, waits or discards the whole buffer, maps a constant buffer of theirs, or meets the bytes they fetch; and calls that did not join because the bytes they add meet an open transfer |
-| `fetch_beside_map`, `fetch_refused_usage`, `fetch_refused_overlap` | Vertex fetches of a buffer with transfers open, the joins' checks among them (a refused join also counts here): served (every transfer an unsynchronized write-only map disjoint from the fetch), refused for a transfer of another kind, refused for one whose box meets the fetch |
+| `fetch_beside_map`, `fetch_refused_usage`, `fetch_refused_overlap` | Vertex fetches of a buffer with transfers open, the joins' checks among them (a refused join also counts here): served (every transfer an unsynchronized write-only map disjoint from the fetch), not served for a transfer of another kind, not served for one whose box meets the fetch. The last two count looks, not refusals: a fetch that waits for another thread's unmap looks again after each unmap, so one that is served in the end counts in them too |
 | `fs_body_compiles`, `vs_links` | Backend compiles the draw path ran: fragment bodies (a body that also tries its packed COL0 form counts two) and vertex program links for a layout (each attempt). A client whose states the body and variant caches hold adds none after warm-up; a steady rate is a cache that thrashes |
 | `fs_fold_compiles`, `cpu_ns_fs_fold`, `cpu_calls_fs_fold`, `fs_fold_generic` | [Uniform-value variants](../internals/mesa/draw-state.md#uniform-value-variants): compiles (their bodies count in `fs_body_compiles` too) and their CPU time; draws whose key folds uniforms that ran the program instead (the compile budget spent, or the variant refused) |
 | `texture_renames`, `texture_renamed_bytes` | A write into a texture whose current storage the open frame samples: renamed ([texture rename](../internals/mesa/index.md#cpu-routes)) and the storage bytes taken |

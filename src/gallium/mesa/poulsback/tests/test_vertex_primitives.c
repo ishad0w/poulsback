@@ -199,9 +199,10 @@ bool poulsback_resource_buffer_writes(struct pipe_resource *r, uint64_t *serial,
     (void)r, (void)serial, (void)writes;
     return false;
 }
-int poulsback_resource_buffer_initial(struct pipe_resource *r, void **cpu, size_t *bytes)
+int poulsback_resource_buffer_initial(const struct pipe_context *p, struct pipe_resource *r,
+                                      void **cpu, size_t *bytes)
 {
-    (void)r, (void)cpu, (void)bytes;
+    (void)p, (void)r, (void)cpu, (void)bytes;
     return -EINVAL;
 }
 bool poulsback_resource_index_range(struct pipe_resource *r, struct poulsback_index_range *range,

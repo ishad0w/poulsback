@@ -35,7 +35,7 @@ MODULE_OBJECTS = (
     "poulsback_scene.o "
     "poulsback_submit.o "
     "poulsback_regtable.o poulsback_twod.o sgx535_2d_encoder.o "
-    "poulsback_file.o poulsback_bo.o poulsback_bo_use.o poulsback_colour.o poulsback_wcpool.o poulsback_vm.o poulsback_vm_layout.o "
+    "poulsback_file.o poulsback_bo.o poulsback_bo_use.o poulsback_colour.o poulsback_wcpool.o poulsback_vm.o poulsback_vm_layout.o poulsback_code_check.o "
     "poulsback_display.o poulsback_framebuffer.o poulsback_hdmi.o "
     "poulsback_overlay.o poulsback_overlay_regs.o "
     "poulsback_display_psb_source.o sgx535_debug.o poulsback_metrics.o sgx535_source_epoch.o "
@@ -60,6 +60,7 @@ STACK_ROOTS = (
     "poulsback_file_close",
     "poulsback_bo_create_ioctl",
     "poulsback_bo_info_ioctl",
+    "poulsback_bo_code_write_ioctl",
     "poulsback_bo_display_wait_ioctl",
     "poulsback_context_create_ioctl",
     "poulsback_context_destroy_ioctl",

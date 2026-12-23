@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 /* Executes psb_driver_unload and psb_pci_shutdown from
- * kernel/linux/6.1.193/gma500.patch: kept whole while an engine keeps its claim, a
+ * kernel/linux/6.1/gma500.patch: kept whole while an engine keeps its claim, a
  * decoder in HOLD, a held GEM object or a retained overlay holds the device (each
  * HOLD also pins the managed PCI enable), then each acquired-only unwind; a PCI
  * shutdown with MSVDX held touches nothing, an ordinary one releases. */

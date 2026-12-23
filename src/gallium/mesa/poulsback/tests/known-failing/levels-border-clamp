@@ -659,6 +659,14 @@ case F1-3d/3d/r16g16b16a16_float/size=16x16x16,levels=1,min=L,mag=*,wrap=CLAMP_T
 case F1-3d/3d/r16g16b16a16_float/size=16x16x16,levels=1,min=LML,mag=*,wrap=CLAMP_TO_BORDER
 case F1-3d/3d/r16g16b16a16_float/size=16x16x16,levels=1,min=LMN,mag=*,wrap=CLAMP_TO_BORDER
 case F1-3d/3d/r16g16b16a16_float/size=16x16x16,levels=1,min=NML,mag=*,wrap=CLAMP_TO_BORDER
+case F2/rect/b8g8r8a8_srgb/size=63x17,levels=1,min=L,mag=N,wrap=CLAMP_TO_BORDER
+case F2/rect/b8g8r8a8_srgb/size=63x17,levels=1,min=N,mag=L,wrap=CLAMP_TO_BORDER
+case F2/rect/b8g8r8a8_srgb/size=63x17,levels=1,min=L,mag=N,wrap=CLAMP
+case F2/rect/b8g8r8a8_srgb/size=63x17,levels=1,min=N,mag=L,wrap=CLAMP
+case F2/rect/b8g8r8x8_srgb/size=63x17,levels=1,min=L,mag=N,wrap=CLAMP_TO_BORDER
+case F2/rect/b8g8r8x8_srgb/size=63x17,levels=1,min=N,mag=L,wrap=CLAMP_TO_BORDER
+case F2/rect/b8g8r8x8_srgb/size=63x17,levels=1,min=L,mag=N,wrap=CLAMP
+case F2/rect/b8g8r8x8_srgb/size=63x17,levels=1,min=N,mag=L,wrap=CLAMP
 case F2/rect/r16g16b16a16_float/size=63x17,levels=1,min=L,mag=N,wrap=CLAMP_TO_BORDER
 case F2/rect/r16g16b16a16_float/size=63x17,levels=1,min=N,mag=L,wrap=CLAMP_TO_BORDER
 case F3-1d/1d/a8_unorm/size=64,levels=chain,min=LML,mag=L,wrap=CLAMP_TO_BORDER,border=nonzero

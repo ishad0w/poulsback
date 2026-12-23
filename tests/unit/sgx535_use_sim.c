@@ -977,6 +977,17 @@ static void loads_arrive(struct sgx535_sim *sim)
                       sim->load[k].value[pixel]);
     sim->loads = 0;
 }
+/* wdf: the fetches in flight have returned. */
+static void fetches_arrive(struct sgx535_sim *sim)
+{
+    for (unsigned k = 0; k < sim->fetches; k++)
+        for (unsigned pixel = 0; pixel < 4; pixel++)
+            for (unsigned c = 0; c < 4 && sim->fetch[k].active[pixel]; c++)
+                write(sim, pixel,
+                      (struct operand){sim->fetch[k].pa ? K_PA : K_R, sim->fetch[k].reg + c, 0},
+                      sim->fetch[k].value[pixel][c]);
+    sim->fetches = 0;
+}
 /* wdf: the samples in flight have landed. */
 static void samples_arrive(struct sgx535_sim *sim)
 {
@@ -1269,12 +1280,18 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                       read(sim, pixel, src2(w0, w1)));
         }
         return;
-    case 29: /* ldad.fetch4: four dwords from one past the address; else ldld */
+    case 29: /* ldad.fetch4: four dwords from one past the address, which arrive at the wdf; else
+              * ldld */
         if ((w1 | SKIPINV) != LDAD_FETCH4) {
             local_access(sim, w0, w1);
             return;
         }
+        if (sim->fetches == sizeof(sim->fetch) / sizeof(sim->fetch[0])) {
+            error(sim, "more than %u fetches in flight", sim->fetches);
+            return;
+        }
         for (pixel = 0; pixel < 4; pixel++) {
+            sim->fetch[sim->fetches].active[pixel] = false;
             if (sim->skip && sim->invalid[pixel])
                 continue;
             const uint32_t address = read(sim, pixel, (struct operand){K_R, BITS(w0, 20, 14), 0});
@@ -1285,9 +1302,19 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                       sim->memory_base);
                 return;
             }
-            for (unsigned k = 0; k < 4; k++)
-                write(sim, pixel, step(d, k), sim->memory[at + k]);
+            if (d.kind != K_R && d.kind != K_PA) {
+                error(sim, "ldad into another bank than r and pa");
+                return;
+            }
+            sim->fetch[sim->fetches].reg = (uint8_t)d.number;
+            sim->fetch[sim->fetches].pa = d.kind == K_PA;
+            sim->fetch[sim->fetches].active[pixel] = true;
+            for (unsigned k = 0; k < 4; k++) {
+                sim->fetch[sim->fetches].value[pixel][k] = sim->memory[at + k];
+                write(sim, pixel, step(d, k), SGX535_SIM_FETCH_MARKER);
+            }
         }
+        sim->fetches++;
         return;
     case 30:
         if (absolute_store_word(w0, w1))
@@ -1366,9 +1393,10 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
             }
             return;
         }
-        if (opcat == 2 && BITS(w1, 26, 24) == 1) { /* wdf: samples land, local loads arrive */
+        if (opcat == 2 && BITS(w1, 26, 24) == 1) { /* wdf: samples, loads and fetches arrive */
             sim->store_state = sim->store_state == 2 ? 0 : sim->store_state;
             loads_arrive(sim);
+            fetches_arrive(sim);
             samples_arrive(sim);
             return;
         }
@@ -1465,6 +1493,10 @@ bool sgx535_sim_run(struct sgx535_sim *sim, const uint32_t *words, uint32_t coun
         }
         if (end && sim->loads) {
             error(sim, "the program ends with local loads not waited for");
+            return false;
+        }
+        if (end && sim->fetches) {
+            error(sim, "the program ends with a fetch not waited for");
             return false;
         }
         if (end && sim->reads) {

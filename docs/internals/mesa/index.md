@@ -104,6 +104,65 @@ The vertex compiler options are one set per process, written once under `pthread
 first screen. Screens created on other threads (GLX beside EGL, two displays) therefore never
 rewrite them under a compiling context.
 
+### Program cache
+
+The screen's `get_disk_shader_cache` hands Mesa a cache for linked GLSL programs (`disk_cache`,
+`poulsback_screen.c`). The driver itself stores nothing in it.
+
+What a program found there skips and what it does not:
+
+| Work | Cached |
+| --- | --- |
+| GLSL parsing, compiling and linking, and the NIR passes st/mesa runs at link | yes |
+| `create_vs_state` and `create_fs_state`, at link for the program's first variant | no |
+| st/mesa's further variants for a state (user clip planes, two-sided colour), made at a draw | no |
+| Fixed-function and ARB assembly programs, and the shaders Mesa builds for its own blits | no |
+| Fragment bodies, epilogues and vertex links, made at a draw | no |
+
+A hit moves no work from the link to a draw: st/mesa still makes the first variant at link.
+
+The key of every entry holds:
+
+- the build id of the library the driver is in, so no build reads another's programs. A library
+  without a build id has no cache. Mesa's own helper would use the file's time instead, which two
+  builds can share;
+- the chip's name and device ID, and from Mesa the pointer size, so 32-bit and 64-bit libraries
+  share a directory;
+- `NIR_SKIP`, which drops compiler passes in a build with assertions;
+- Mesa's own inputs: the sources, the API and GLSL versions, attribute bindings, driconf options and
+  `MESA_EXTENSION_OVERRIDE`.
+
+A new option that changes what `create_vs_state` receives has to join the key. `POULSBACK_TRACE` and
+`POULSBACK_METRICS` change no program.
+
+Only a program that linked is stored, so one the link check refuses
+([fragment programs](../compiler/fragment.md)) is refused again on every run. That check does not
+run for a program from the cache, which passed it when it was stored; if memory runs out while its
+GPU program is made, its draws are skipped instead of the link failing.
+
+Mesa opens the cache with the screen: an index file of 2 MiB is made and mapped, and a background
+thread, up to four while programs wait, writes each new program to its own file (one or two
+kilobytes for an ordinary one). A directory that cannot be written and a setuid process each end in
+an ordinary compile. So does a damaged program file, which is then replaced
+([`disk-cache-damaged-entry.patch`](../../development/building.md#mesa)).
+
+Mesa's record that a source compiled needs
+[`glsl-cache-compile-key.patch`](../../development/building.md#mesa) to tell stages and APIs apart.
+
+What an application can see of the cache, besides the time:
+
+- A program from the cache has an empty info log, without the warnings of its first link.
+- `glCompileShader` reports success for a source that compiled before, and the compile runs only if
+  the link needs it. If that link is made in another context of the share group whose API refuses
+  the source, it fails; without the cache such a link succeeds.
+- Mesa reports one program binary format. `glProgramBinary` checks a binary against the library's
+  build id, the chip, `NIR_SKIP` and the pointer size, not against the API or the options it was
+  linked under.
+- EGL advertises `EGL_ANDROID_blob_cache`. An application that sets its two functions there replaces
+  the files: Mesa then reads and writes that display's programs only through them, also under
+  `MESA_SHADER_CACHE_DISABLE`. It calls them from its background threads too. Such an entry has no
+  checksum, so the application has to return what it was given.
+
 Loader symbols, source restoration and isolated packaging are covered by
 [Building](../../development/building.md#mesa) and [Tests](../../development/tests.md#graphics-apis).
 
@@ -371,8 +430,8 @@ Some names stay visible regardless:
     `poulsback-private-mip` checks that an R8 and a GR88 layer import gives one resource sampled
     with the base swizzle and no allocation (class `egl-image`).
 
-Mesa's EGL frontend sets its platform and client extension names itself; the driver advertises none
-of them.
+Mesa's EGL frontend sets its platform and client extension names itself. One of them,
+`EGL_ANDROID_blob_cache`, follows from the driver's [program cache](#program-cache).
 
 [gl-extensions.json](../../../src/gallium/mesa/poulsback/gl-extensions.json) records each name's
 state and evidence (its `egl` list the always-on EGL names), and
@@ -435,7 +494,7 @@ A frame's extent is 1…2048 pixels per axis, the SGX535's render-size maximum. 
 skips a draw or clear into a target outside it as `the frame's size or samples`, and a depth-only
 frame has the same bound.
 
-The locked Mesa 26.3.1 state tracker derives the renderbuffer and viewport limits from its
+The locked Mesa 26.3.3 state tracker derives the renderbuffer and viewport limits from its
 rectangle texture size. Poulsback reports 2048 through `max_texture_2d_size`.
 
 A window system's buffer is the window's size. A window larger than 2048 (fullscreen on a screen
@@ -553,7 +612,7 @@ describes the route table that applies them.
 | GL draw into a texture level without target words (`poulsback_context_copied_target`) | A level or face of a 2D or cube texture in EMGD's twiddled layouts, in a format the PBE packs (BGRA8, BGRX8, RGB565, RGB5A1, RGBA4, A8, R8, R8G8), that `poulsback_context_target_place` refuses (non-square, A8, R8 or R8G8, small): its frames draw into a one-level stride image of its format and the level's size (a mixed framebuffer's into the top-left part of it); the level is copied into it (`poulsback_resource_stage_copy`) before the first frame after a bind or a CPU access, and back after the frames that drew there, at the next flush, CPU access to the texture, framebuffer change or context end. Formats the PBE does not pack keep the "colour surface" refusal | H: the blit row above (no witnessed PBE target for these levels; no 2D-core copy into EMGD's layouts); the equal-format copy is exact. A GPU route for non-square levels from 16 needs a prediction | `target_copies`, `target_copy_bytes` (POULSBACK_METRICS); one "drawn through a stride copy" line per context |
 | GL mipmap generation | Shapes and formats outside the [GPU route](resources.md#gpu-mipmap-generation) | O: GPU route per format owed | O |
 | GL mipmap generation after a refused level | A level of the GPU route queues nothing (its draw refused; its job refused before `SUBMIT` queued it): the whole range, from the base, after the submitted levels' jobs | K: known refusal before submission, the same box filter as the row above | `skipped_draws` for a draw, `frames dropped` (capacity line) for a job |
-| GL sampled NPOT mipmap POT shadow (`poulsback_resource_pot_acquire`) | Resampling a sampled-only non-sRGB, non-scanout, non-shared 2D colour NPOT stride mip chain once (or per-dirty level) into a private POT twiddled storage so SGX535 filters mip levels in hardware; a one-level stride image of the same kind with power-of-two sides up to 2048, read in a fragment program under equal filters with REPEAT or MIRRORED_REPEAT on an axis and no CLAMP_TO_BORDER or filtered GL_CLAMP on the other, is copied into such storage texel for texel, so that the texture unit wraps it (exact, no rescale and no LOD bias); CPU writes, texture copies and the texture's own GPU mipmap generation mark levels dirty, any other render or blit into it disqualifies it, and so does its export (the holder's writes are not seen): the shadow and its spares are dropped. A read map keeps it. A sampler reading the shadow takes a LOD bias of -log2 of the smaller rescale ratio, so levels are chosen for the logical size. Under NEAREST image filters the shadow is a container instead (`poulsback_resource_container_acquire`): each level copied unscaled into the top-left of its POT level, its last column and row repeated, and the read scales its coordinates by N/P (`SGX535_FS_APRON_CONTAINER`) with the unit's own LOD where it clamps both axes and the sampler's LOD clamps leave the view whole (its lambda from the scaled coordinates is GL's to 1/64; the sampler's bias joins the shader's); with REPEAT or MIRRORED_REPEAT, no sampler bias and an implicit read, the unit's gradient read (`smp2dgrad`) of the unwrapped coordinates' derivatives scaled by N/P; otherwise GL's lambda computed in USE (bias and LOD clamps from the sampler, explicit-LOD read). A filtered read of the same chain turns its shadow into the resampled one for good | O: SGX535 STRIDE mode has no mipmaps (`DOUTT0[19]`), so each level is rescaled to a power of two (bilinear, 8-bit weights) and filtered in hardware. A GL deviation, not exact: the texels are resampled, and the same texture read as a stride chain in USE (once it is rendered to, shared or sRGB) filters differently. The container is exact at every level k with N/2^k whole on both axes; deeper levels read texels up to one apart from GL's. For the one-level image H: the texture unit takes REPEAT on a stride image only after USE wraps the coordinate, before a dependent read (hardware cite O), and there is no 2D-core copy into EMGD's layouts. | `pot_hits`, `pot_rebuilds`; a shadow a submitted job samples, copied before a box refresh: `shadow_copies`, `shadow_copy_bytes` (POULSBACK_METRICS) |
+| GL sampled NPOT mipmap POT shadow (`poulsback_resource_pot_acquire`) | Resampling a sampled-only non-sRGB, non-scanout, non-shared 2D colour NPOT stride mip chain once (or per-dirty level) into a private POT twiddled storage so SGX535 filters mip levels in hardware; a one-level stride image of the same kind with power-of-two sides up to 2048, read with REPEAT or MIRRORED_REPEAT on an axis and no CLAMP_TO_BORDER or filtered GL_CLAMP on the other, is copied into such storage texel for texel, so that the texture unit wraps it (exact, no rescale and no LOD bias); CPU writes, texture copies and the texture's own GPU mipmap generation mark levels dirty, any other render or blit into it disqualifies it, and so does its export (the holder's writes are not seen): the shadow and its spares are dropped. A read map keeps it. A sampler reading the shadow takes a LOD bias of -log2 of the smaller rescale ratio, so levels are chosen for the logical size. Under NEAREST image filters the shadow is a container instead (`poulsback_resource_container_acquire`): each level copied unscaled into the top-left of its POT level, its last column and row repeated, and the read scales its coordinates by N/P (`SGX535_FS_APRON_CONTAINER`) with the unit's own LOD where it clamps both axes and the sampler's LOD clamps leave the view whole (its lambda from the scaled coordinates is GL's to 1/64; the sampler's bias joins the shader's); with REPEAT or MIRRORED_REPEAT, no sampler bias and an implicit read, the unit's gradient read (`smp2dgrad`) of the unwrapped coordinates' derivatives scaled by N/P; otherwise GL's lambda computed in USE (bias and LOD clamps from the sampler, explicit-LOD read). A filtered read of the same chain turns its shadow into the resampled one for good | O: SGX535 STRIDE mode has no mipmaps (`DOUTT0[19]`), so each level is rescaled to a power of two (bilinear, 8-bit weights) and filtered in hardware. A GL deviation, not exact: the texels are resampled, and the same texture read as a stride chain in USE (once it is rendered to, shared or sRGB) filters differently. The container is exact at every level k with N/2^k whole on both axes; deeper levels read texels up to one apart from GL's. For the one-level image H: the texture unit takes REPEAT on a stride image only after USE wraps the coordinate, before a dependent read (hardware cite O), and there is no 2D-core copy into EMGD's layouts. | `pot_hits`, `pot_rebuilds`; a shadow a submitted job samples, copied before a box refresh: `shadow_copies`, `shadow_copy_bytes` (POULSBACK_METRICS) |
 | GL NPOT REPEAT apron copy (`poulsback_resource_apron_acquire`) | A fragment read of a one-level NPOT BGRA8/BGRX8 2D image (not sRGB, scanout or shared) under REPEAT on both axes and equal LINEAR filters, whose copy fits 2048 per side, in a draw that is not [inside the box](resources.md#npot-repeat-inside-the-box): the CPU builds a (w + 2) × (h + 2) stride copy whose one-texel border holds the wrapped neighbours ([wrap modes](resources.md#wrap-modes-and-filtering)). It is kept, dirtied and disqualified as the POT shadow above; a written box of rows that do not wrap refreshes only that box. A copy rebuilt twice within eight completed jobs of its previous build is dropped for good, and its reads keep the USE filter | H for the wrap: the texture unit takes REPEAT on a stride image only after USE wraps the coordinate, before a dependent read, so without the copy USE filters four wrapped taps (hardware cite O); O for the CPU build: a 2D-core build of the copy is owed, measured against it | `apron_hits`, `apron_rebuilds`, `apron_bytes`, `shadow_copies` (POULSBACK_METRICS) |
 | GL texture rename (`poulsback_resource_texture_rename`) | A write map of a private texture (stride image or EMGD layout, at most 1 MiB) whose current storage the open frame samples, within the frame's 4 MiB rename budget: a staged CPU copy of every byte into new storage (none when the write replaces them all), instead of a split; when the frame samples only its POT shadow or apron copy, the shadow is given up and the image written in place (`poulsback_resource_shadow_retire`, no copy) | H for the textures in EMGD's layouts (no 2D-core copy into them); O for stride images: a 2D-core copy is owed, measured against the CPU copy | `texture_renames`, `texture_renamed_bytes`, `shadow_retires`, `rename_flush_*` (POULSBACK_METRICS) |
 | GL NPOT REPEAT box scan (`poulsback_vertex_input_bounds`) | A draw whose fragment unit could read an NPOT REPEAT image [inside the box](resources.md#npot-repeat-inside-the-box): the CPU reads the s and t of every vertex its sub-draws can fetch, at most 8,192 per unit and call; a call outside the box scans and still takes the apron (no verdict cache) | H: the box is a property of the draw's vertex data, which no GPU stage reports before the 3D phase; the scan replaces a dependent USE read per pixel | `box_*`, `box_vertices` (POULSBACK_METRICS) |

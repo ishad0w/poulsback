@@ -390,6 +390,18 @@ if with_tests
   )
   test('poulsback-mipmap-tail', poulsback_mipmap_tail_test, suite : 'poulsback')
 
+  # GL contexts on the published screen over the capability table's kernel, against Mesa's on-disk
+  # cache of linked programs in a directory of its own.
+  poulsback_disk_cache_test = executable(
+    'poulsback-disk-cache', ['test_disk_cache.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=build_id_find_nhdr_for_addr,--wrap=geteuid'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-disk-cache', poulsback_disk_cache_test, suite : 'poulsback')
+
   # The capability table (test_captable.c): every advertised capability is accepted, one meson test
   # per section, suite captable; its known-failing/ and limits/ rows are read at run time.
   poulsback_captable = executable(

@@ -25,8 +25,8 @@ class KernelSelection(unittest.TestCase):
     def test_kernel_sources_are_kernel_paths(self):
         for path in (
             "kernel/source/poulsback_drv.c",
-            "kernel/linux/6.1.193/config",
-            "kernel/linux/6.1.193/gma500.patch",
+            "kernel/linux/6.1/config",
+            "kernel/linux/6.1/gma500.patch",
             "include/uapi/poulsback/poulsback_bo_uapi.h",
             "src/raster/sgx535_engine121.c",
             "tools/build-kernel.py",

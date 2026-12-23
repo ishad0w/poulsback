@@ -13,7 +13,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SERIES = ROOT / "kernel/linux/6.1.193"
+SERIES = ROOT / "kernel/linux/6.1"
 
 
 def load_kernel_config():

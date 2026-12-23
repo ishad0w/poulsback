@@ -6,12 +6,15 @@
  * up to a power of two and the VA aligned to it like the kernel's, a CODE BO never
  * crossing a 512 KiB code bank window, handles from 1000 in allocation order;
  * fake_reset() frees every fake and restarts the ranges, before the first
- * allocation. The idle wait reports idle_error and counts its calls. A draw's
+ * allocation. A CODE fake has the writer's side and what the kernel stored: each new frame has the
+ * noted changes stored through the kernel's check, which refuses none, and a fake that goes had
+ * every change noted. The idle wait reports idle_error and counts its calls. A draw's
  * shape is a 64x64 window with depth, its program a vertex program of moves. */
 #ifndef TEST_FRAME_FAKES_H
 #define TEST_FRAME_FAKES_H
 #include "poulsback_frame.h"
 #include "poulsback_bo_uapi.h"
+#include "test_code_write_model.h"
 #include "sgx535_vertex.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -32,7 +35,8 @@ static unsigned checks;
 struct fake {
     uint32_t handle, bo_class;
     uint64_t va, size;
-    uint8_t *bytes;
+    uint8_t *bytes, *stored;
+    struct poulsback_code code;
     struct poulsback_frame_bo background_code, background_object;
     bool live;
 };
@@ -40,12 +44,40 @@ struct fake {
 static struct fake fakes[FAKES];
 static uint32_t fake_count;
 static uint64_t next_va[6];
+static struct poulsback_code *fake_changed;
+static inline void fake_code_write(void)
+{
+    for (; fake_changed; fake_changed = fake_changed->next) {
+        struct poulsback_code *c = fake_changed;
+        const struct fake *f = &fakes[c->handle - 1000u];
+        struct poulsback_bo_code_write w = {.abi = POULSBACK_BO_ABI,
+                                            .handle = c->handle,
+                                            .offset = c->from,
+                                            .size = c->to - c->from,
+                                            .data = (uintptr_t)(c->map + c->from)};
+        CHECK(f->live && c->from < c->to);
+        const int refused = code_write_model(&w, f->stored, f->size);
+        if (refused)
+            fprintf(stderr, "refused at 0x%llx: 0x%08x\n", (unsigned long long)w.refused_offset,
+                    w.refused_word);
+        CHECK(!refused);
+        c->from = c->to = 0;
+    }
+}
+/* F goes: whatever the writer put into a CODE buffer was noted. */
+static inline void fake_code_noted(const struct fake *f)
+{
+    fake_code_write();
+    CHECK(!f->stored || !f->live || !memcmp(f->stored, f->bytes, (size_t)f->size));
+}
 static inline void fake_reset(void)
 {
     static const uint64_t first_va[6] = {0x60000000u, 0x20000000u, 0x40000000u,
                                          0x50000000u, 0x70000000u, 0x34000000u};
     for (uint32_t i = 0; i < fake_count; i++)
-        free(fakes[i].bytes);
+        fake_code_noted(&fakes[i]);
+    for (uint32_t i = 0; i < fake_count; i++)
+        free(fakes[i].bytes), free(fakes[i].stored);
     fake_count = 0;
     memcpy(next_va, first_va, sizeof(next_va));
 }
@@ -69,8 +101,11 @@ static inline int fake_alloc(void *data, uint32_t bo_class, uint64_t bytes,
     f->bytes = calloc(1, size);
     f->live = true;
     f->background_code = f->background_object = (struct poulsback_frame_bo){0};
-    CHECK(f->bytes);
-    *out = (struct poulsback_frame_bo){f->handle, f->va, f->size, f->bytes};
+    f->stored = bo_class == POULSBACK_BO_CLASS_CODE ? calloc(1, size) : NULL;
+    f->code = (struct poulsback_code){.list = &fake_changed, .handle = f->handle, .map = f->bytes};
+    CHECK(f->bytes && (f->stored || bo_class != POULSBACK_BO_CLASS_CODE));
+    *out = (struct poulsback_frame_bo){f->handle, f->va, f->size, f->bytes,
+                                       f->stored ? &f->code : NULL};
     return 0;
 }
 /* Match the engine's four owners: each slot PDS has its own CODE and
@@ -86,14 +121,17 @@ static inline void begin_slot(struct poulsback_frame_writer *w,
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_CODE, 4096, &slot->background_code));
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PARAMETER, 4096, &slot->background_object));
     }
+    fake_code_write();
     poulsback_frame_begin(w, pds, vertices, &slot->background_code, &slot->background_object);
 }
 static inline void fake_free(void *data, struct poulsback_frame_bo *bo)
 {
     (void)data;
     for (uint32_t i = 0; i < fake_count; i++)
-        if (fakes[i].handle == bo->handle)
+        if (fakes[i].handle == bo->handle) {
+            fake_code_noted(&fakes[i]);
             fakes[i].live = false;
+        }
     memset(bo, 0, sizeof(*bo));
 }
 static inline const struct fake *fake_handle(uint32_t handle)

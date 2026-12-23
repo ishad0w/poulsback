@@ -99,6 +99,33 @@ the protected scratch page reported BIF interrupt status `0x4` and the page
 address, and left the word unchanged. The next reset recovered.
 Other requesters need their own evidence.
 
+## Fault causes
+
+The driver reads bit 14 of the fault status (`BIF_INT_STAT`) as one of two causes; bits 13:0 name the
+requester. It prints the cause in words beside the status in the kernel log, in debugfs and in the
+hang dump ([diagnostics](../internals/kernel/diagnostics.md#hang-dump)):
+
+| Status | Words | Basis |
+| --- | --- | --- |
+| Bit 14 set | `no valid page` | Recorded faults at unmapped addresses, `0x4002` among them, on Poulsbo machines |
+| Bit 14 clear, a requester bit set | `the page likely refused the access` | One observed case: the write to an EDM-protected page [above](#resident-program-protection) |
+| Neither | `unknown cause` | |
+
+Recorded faults support the first meaning. The second is a hypothesis that rests on the one case: a
+read-only page or another requester may report differently. The page entries printed with the fault
+show whether the page was valid when the driver looked.
+
+## Read-only pages
+
+Linux's gma500 driver names PTE bit 2 read-only (`PSB_PTE_RO` in `psb_drv.h`) and bit 14 of the
+fault status `PF_N_RW` (`_PSB_CBI_STAT_PF_N_RW` in `psb_reg.h`). The driver sets bit 2 on
+[CODE buffers](../internals/kernel/memory.md#checked-code) and on nothing else; it reads bit 14 as
+[above](#fault-causes).
+
+This is not measured: neither that a write to such a page is refused, nor what it reports, nor that
+every requester obeys the bit. A GPU write to such a page would decide it: the page unchanged and a
+fault with bit 14 clear.
+
 ## Withdrawal and last use
 
 An allocated page can remain reachable through an outstanding job, a code bank or scanout after

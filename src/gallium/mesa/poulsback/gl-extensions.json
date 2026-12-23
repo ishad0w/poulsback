@@ -74,10 +74,10 @@
   "SGIS_generate_mipmap"
  ],
  "excluded": {
-  "ARB_matrix_palette": "not in Mesa 26.3.1",
-  "ARB_vertex_blend": "not in Mesa 26.3.1",
-  "IMG_texture_compression_pvrtc": "not in Mesa 26.3.1",
-  "ARB_shadow_ambient": "not in Mesa 26.3.1"
+  "ARB_matrix_palette": "not in Mesa 26.3.3",
+  "ARB_vertex_blend": "not in Mesa 26.3.3",
+  "IMG_texture_compression_pvrtc": "not in Mesa 26.3.3",
+  "ARB_shadow_ambient": "not in Mesa 26.3.3"
  },
  "separate": {
   "EXT_texture_filter_anisotropic": "follows its own feature and evidence (caps anisotropic_filter, max_texture_anisotropy)"
@@ -427,9 +427,8 @@
    "class": "mesa-always-on",
    "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
    "piglit": {
-    "crash": 4,
     "pass": 3,
-    "skip": 1
+    "skip": 5
    }
   },
   "ARB_get_texture_sub_image": {
@@ -1216,9 +1215,10 @@
   "egl-image": "the immutable (TexStorage) form of the OES_EGL_image import through the same state-tracker call; visible on the source proof and the host import fixture, device proof by the player's dma-buf interop"
  },
  "egl": {
-  "rule": "Mesa's EGL front end sets these names for every driver and offers no EGL extension override: EGL_EXT_config_select_group, EGL_KHR_cl_event2, EGL_KHR_context_flush_control and EGL_MESA_gl_interop on every display (egl_dri2.c), EGL_ANGLE_sync_control_rate and EGL_NOK_texture_from_pixmap on an X11 display (platform_x11.c; the latter outside swrast), EGL_EXT_explicit_device and EGL_EXT_platform_xcb as client extensions (eglglobals.c), so none can be hidden without patching Mesa. Kept visible without evidence for the same reason as the GL mesa-always-on class: the driver's Mesa patches do not hide extensions. No driver code advertises them, and no conformance case reaches them.",
+  "rule": "Mesa's EGL front end sets these names for every driver and offers no EGL extension override: EGL_EXT_config_select_group, EGL_KHR_cl_event2, EGL_KHR_context_flush_control and EGL_MESA_gl_interop on every display (egl_dri2.c), EGL_ANGLE_sync_control_rate and EGL_NOK_texture_from_pixmap on an X11 display (platform_x11.c; the latter outside swrast), EGL_EXT_explicit_device and EGL_EXT_platform_xcb as client extensions (eglglobals.c), so none can be hidden without patching Mesa. EGL_ANDROID_blob_cache (egl_dri2.c) comes with the screen's get_disk_shader_cache: hiding it would take the program cache away. Kept visible without evidence for the same reason as the GL mesa-always-on class: the driver's Mesa patches do not hide extensions. No driver code names them, and no conformance case reaches them. Host: poulsback-disk-cache runs Mesa's program cache through such functions.",
   "class": "mesa-always-on",
   "names": [
+   "EGL_ANDROID_blob_cache",
    "EGL_ANGLE_sync_control_rate",
    "EGL_EXT_config_select_group",
    "EGL_EXT_explicit_device",

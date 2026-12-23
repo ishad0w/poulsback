@@ -22,6 +22,7 @@ case "$release" in ""|*[!a-zA-Z0-9.-]*) exit 2 ;; esac
 recipe=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 files=$recipe/../../files
 debpkg="python3 -I -B $recipe/../../tools/debpkg.py"
+breaks=$(python3 -I -B "$recipe/../../tools/render-packages.py" deb-kernel-breaks)
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT HUP INT TERM
 mkdir -p "$out"
@@ -66,6 +67,7 @@ Priority: optional
 Depends: kmod, linux-base (>= 4.3~), initramfs-tools (>= 0.120+deb8u2) | linux-initramfs-tool, poulsback-initramfs
 Suggests: grub-pc | extlinux
 Provides: poulsback-kernel-uapi (= $uapi)
+Breaks: $breaks
 Homepage: https://poulsback.in/
 Description: Linux $release for Intel GMA 500/600 netbooks
  Upstream Linux with the Poulsback GMA500 driver, installed in the stock

@@ -63,6 +63,7 @@ static_assert(ENGINE_TABLE_PAGES * PAGE_SIZE >= ENGINE_DPM_PAGES * sizeof(u32));
 #define ENGINE_TABLE_LIVE_PAGES (ENGINE_DPM_PAGES * 4U / PAGE_SIZE)
 
 #define REG_ISP_RGN_BASE 0x0408U
+#define REG_USE_CODE_BASE0 0x0a0cU
 #define REG_PDS_EXEC_BASE 0x0ab8U
 #define REG_BIF_CTRL 0x0c00U
 #define REG_BIF_INT_STAT 0x0c04U
@@ -124,6 +125,7 @@ static_assert(ENGINE_TABLE_PAGES * PAGE_SIZE >= ENGINE_DPM_PAGES * sizeof(u32));
 #define BIF_CTRL_INVALDC 0x8U
 #define BIF_CTRL_CLEAR_FAULT 0x10U
 #define BIF_INT_STAT_FAULT 0x3fffU
+#define BIF_INT_STAT_PF_N_RW 0x4000U
 #define BIF_REQUESTER_BASES 16U
 #define SOFT_RESET_ALL 0x7fU
 #define SOFT_RESET_ALL_BUT_BIF 0x7eU
@@ -394,6 +396,40 @@ struct poulsback_engine {
 
 static DEFINE_MUTEX(engine_lock);
 static struct poulsback_engine *engine;
+
+/* The hang dump (docs/internals/kernel/diagnostics.md#hang-dump), under the engine IRQ lock: what
+ * the SGX was doing at the first loss since the module was loaded and at the latest. Not part of the
+ * engine, so that it outlives one. */
+#define ENGINE_HANG_SCHEMA 1U
+/* Seven slots, the MK's chained 2D jobs and the 3D jobs that wait. */
+#define ENGINE_HANG_JOBS (7U + POULSBACK_MK_BUF_SLOTS - 1U + POULSBACK_OVERLAP_JOBS_3D)
+static const u32 engine_hang_regs[] = {
+	REG_BIF_BANK0,	     0x21cU /* TE regions */, REG_ISP_RGN_BASE, REG_DPM_FREE_STATUS1,
+	REG_DPM_PAGE_STATUS, REG_DPM_GLOBAL_STATUS,   REG_EVENT_STATUS, REG_EVENT_STATUS2,
+};
+enum engine_hang_outcome { ENGINE_HANG_RECOVERING, ENGINE_HANG_RECOVERED, ENGINE_HANG_HELD };
+struct engine_hang {
+	u64 ns;
+	enum engine_hang_outcome outcome;
+	/* reset_error: of a recovery that failed. absorbed: the reports that came after the loss. */
+	int error, reset_error;
+	u32 absorbed;
+	bool off;
+	u32 fault_stat, fault_addr, event1, event2, mk_abort, mk_ta3d_jobs;
+	u32 regs[ARRAY_SIZE(engine_hang_regs)];
+	u32 job_count;
+	struct engine_hang_job {
+		const char *slot, *kind;
+		u64 submit_ns, ta_start_ns, run_start_ns;
+		u32 serial, count, fed, region_array, dpm, partials, pde_flags, pte_flags;
+	} jobs[ENGINE_HANG_JOBS];
+};
+static_assert(sizeof(struct engine_hang) <= 4096);
+/* record[0]: the first loss; record[1]: the latest, from the second on. */
+static struct engine_hangs {
+	u32 losses;
+	struct engine_hang record[2];
+} engine_hangs;
 
 /* The CPU hotplug hold (docs/internals/kernel/engine.md#cpu-hotplug): while a CPU is offline the
  * idle power-down does not cut the Oak Trail island. engine_hp_lock, then power_lock; never
@@ -854,13 +890,151 @@ static void engine_lose_slots_locked(struct poulsback_engine *e)
 		engine_hold_locked(e, &e->wait2d[i]);
 }
 
+static struct engine_hang *engine_hang_latest_locked(void)
+{
+	return &engine_hangs.record[engine_hangs.losses > 1U];
+}
+
+static void engine_hang_job_locked(struct engine_hang *h, const char *slot,
+				   const struct poulsback_job *job)
+{
+	u32 pde = 0, pte = 0;
+	if (!job)
+		return;
+	if (h->error == -EFAULT)
+		poulsback_vm_peek(job->vm, h->fault_addr, &pde, &pte);
+	h->jobs[h->job_count++] = (struct engine_hang_job){
+		.slot = slot,
+		.kind = job->twod	   ? "2d"
+			: job->raster_only ? "raster_only"
+					   : "3d",
+		.serial = job->serial,
+		.submit_ns = job->submit_ns,
+		.ta_start_ns = job->ta_start_ns,
+		.run_start_ns = job->run_start_ns,
+		/* the entries' flags, never their page address */
+		.pde_flags = pde & ~(u32)PAGE_MASK,
+		.pte_flags = pte & ~(u32)PAGE_MASK,
+		.count = job->count,
+		.fed = job->fed,
+		.region_array = job->region_array,
+		.dpm = job->dpm,
+		.partials = job->partials,
+	};
+}
+
+/* Records a loss while the jobs are still in their slots. Reads the SGX only while it is powered,
+ * and writes nothing but the record. */
+static void engine_hang_note_locked(const struct poulsback_engine *e, int error,
+				    enum engine_hang_outcome outcome)
+{
+	struct engine_hang *h;
+	u32 i;
+	engine_hangs.losses++;
+	h = engine_hang_latest_locked();
+	memset(h, 0, sizeof(*h));
+	h->ns = ktime_get_ns();
+	h->error = error;
+	h->outcome = outcome;
+	h->off = e->off;
+	h->event1 = e->last_event1;
+	h->event2 = e->last_event2;
+	h->mk_abort = poulsback_mk_abort_word(&e->mk);
+	h->mk_ta3d_jobs = poulsback_mk_ta3d_jobs(&e->mk);
+	if (error == -EFAULT) {
+		h->fault_stat = e->fault_stat;
+		h->fault_addr = e->fault_addr;
+	}
+	if (!e->off)
+		for (i = 0; i < ARRAY_SIZE(engine_hang_regs); i++)
+			h->regs[i] = readl(e->regs + engine_hang_regs[i]);
+	engine_hang_job_locked(h, "ta", e->ta_job);
+	engine_hang_job_locked(h, "ta_start", e->start_ta);
+	/* The MK may have started a chained job, and ended the one before it, unseen by the host. */
+	for (i = 0; i < POULSBACK_OVERLAP_JOBS_3D; i++)
+		if (e->wait3d[i] && e->wait3d[i]->chain_id)
+			engine_hang_job_locked(h, "ta_chained", e->wait3d[i]);
+	engine_hang_job_locked(h, "raster_ready", e->ready3d[0]);
+	engine_hang_job_locked(h, "raster_start", e->start_raster);
+	engine_hang_job_locked(h, "raster", e->raster_job);
+	engine_hang_job_locked(h, "twod", e->job2d);
+	for (i = 0; i < POULSBACK_MK_BUF_SLOTS - 1U; i++)
+		engine_hang_job_locked(h, "twod_chained", e->chain2d[i]);
+	engine_hang_job_locked(h, "twod_start", e->start2d);
+}
+
+/* What a stored BIF_INT_STAT says about the fault, for the log and debugfs only
+ * (docs/hardware/memory.md#fault-causes). */
+static const char *engine_fault_cause(u32 stat)
+{
+	if (stat & BIF_INT_STAT_PF_N_RW)
+		return "no valid page";
+	return stat & BIF_INT_STAT_FAULT ? "the page likely refused the access" : "unknown cause";
+}
+
+static void engine_hang_print(struct seq_file *m, const struct engine_hang *h, u32 loss)
+{
+	static const char *const outcomes[] = {"recovering", "recovered", "held"};
+	u32 i;
+	seq_printf(m, "loss %u ns %llu error %d outcome %s", loss, h->ns, h->error,
+		   outcomes[h->outcome]);
+	if (h->reset_error)
+		seq_printf(m, " reset_error %d", h->reset_error);
+	seq_printf(m, " absorbed %u off %u\n", h->absorbed, h->off);
+	if (h->error == -EFAULT)
+		seq_printf(m, "fault %08x at %08x\nfault_cause %s\n", h->fault_stat, h->fault_addr,
+			   engine_fault_cause(h->fault_stat));
+	seq_printf(m, "last_event %08x %08x\nmk act_abort %08x ta3d_jobs %u\n", h->event1,
+		   h->event2, h->mk_abort, h->mk_ta3d_jobs);
+	if (!h->off) {
+		seq_puts(m, "regs");
+		for (i = 0; i < ARRAY_SIZE(engine_hang_regs); i++)
+			seq_printf(m, " %03x=%08x", engine_hang_regs[i], h->regs[i]);
+		seq_puts(m, "\n");
+	}
+	for (i = 0; i < h->job_count; i++) {
+		const struct engine_hang_job *job = &h->jobs[i];
+		seq_printf(m, "job %s serial %u kind %s", job->slot, job->serial, job->kind);
+		seq_printf(m, " submit_ns %llu ta_start_ns %llu run_start_ns %llu", job->submit_ns,
+			   job->ta_start_ns, job->run_start_ns);
+		seq_printf(m, " words %u fed %u region_array %u dpm %u partials %u", job->count,
+			   job->fed, job->region_array, job->dpm, job->partials);
+		if (h->error == -EFAULT)
+			seq_printf(m, " pde_flags %03x pte_flags %03x", job->pde_flags,
+				   job->pte_flags);
+		seq_puts(m, "\n");
+	}
+}
+
+/* Software state only: no register, no power reference, no engine needed. */
+int poulsback_engine_hang_show(struct seq_file *m, void *unused)
+{
+	struct engine_hangs *copy = kmalloc(sizeof(*copy), GFP_KERNEL);
+	unsigned long irq;
+	(void)unused;
+	if (!copy)
+		return -ENOMEM;
+	irq = sgx535_engine_irq_lock();
+	*copy = engine_hangs;
+	sgx535_engine_irq_unlock(irq);
+	if (copy->losses) {
+		seq_printf(m, "schema %u\nt_ns %llu\nlosses %u\n", ENGINE_HANG_SCHEMA,
+			   ktime_get_ns(), copy->losses);
+		engine_hang_print(m, &copy->record[0], 1);
+	}
+	if (copy->losses > 1U)
+		engine_hang_print(m, &copy->record[1], copy->losses);
+	kfree(copy);
+	return 0;
+}
+
 /* An unknown GPU outcome: the engine stops for the boot (HOLD). The VM layer freezes before any
  * lost fence signals, so a close that waited for one finds it frozen. The first loss pins the
  * module for good: a lost engine never tears down, and a reload would reset a GPU in an unknown
  * state. */
 static void engine_hold_all_locked(struct poulsback_engine *e, int error)
 {
-	bool first = e->state != ENGINE_WEDGED;
+	bool first = e->state != ENGINE_WEDGED, recovering = e->state == ENGINE_RECOVERING;
 	u32 held = e->held;
 	poulsback_bo_freeze();
 	e->state = ENGINE_WEDGED;
@@ -873,6 +1047,15 @@ static void engine_hold_all_locked(struct poulsback_engine *e, int error)
 	if (!e->error)
 		e->error = error;
 	engine_qos_idle(e);
+	if (recovering) {
+		/* the loss whose recovery failed; the SGX may be without power */
+		engine_hang_latest_locked()->outcome = ENGINE_HANG_HELD;
+		engine_hang_latest_locked()->reset_error = error;
+	} else if (first) {
+		engine_hang_note_locked(e, error, ENGINE_HANG_HELD);
+	} else {
+		engine_hang_latest_locked()->absorbed++;
+	}
 	engine_lose_slots_locked(e);
 	if (first) {
 		__module_get(THIS_MODULE);
@@ -969,6 +1152,7 @@ static bool engine_recover_locked(struct poulsback_engine *e, int error)
 	if (e->mk.chain_seq != e->mk.chain_retired)
 		poulsback_mk_chain_cancel_locked(&e->mk);
 	engine_qos_idle(e);
+	engine_hang_note_locked(e, error, ENGINE_HANG_RECOVERING);
 	engine_retain_locked(e);
 	engine_lose_slots_locked(e);
 	queue_work(system_unbound_wq, &e->recover_work);
@@ -981,6 +1165,7 @@ static bool engine_recover_locked(struct poulsback_engine *e, int error)
 static void engine_wedge_locked(struct poulsback_engine *e, int error)
 {
 	if (e->state == ENGINE_RECOVERING) {
+		engine_hang_latest_locked()->absorbed++;
 		/* Only the interrupt reports the new core: a work item or a timeout reports the core the reset
 		 * replaces. */
 		if (e->recover_resetting && e->in_irq) {
@@ -1353,11 +1538,9 @@ static enum twod_state engine_twod_check_locked(struct poulsback_engine *e,
 /* A protection fault (PF_N_RW clear) inside the MK's PDEs 0x380-0x381 in
  * directory 15 (poulsback_mk_layout.h): EDM protect refused a requester. A
  * page-walk fault in the same window is not one. */
-#define ENGINE_BIF_PF_N_RW 0x4000U
-
 static bool engine_mk_protect(u32 stat, u32 va)
 {
-	return stat && !(stat & ENGINE_BIF_PF_N_RW) &&
+	return stat && !(stat & BIF_INT_STAT_PF_N_RW) &&
 	       va - POULSBACK_MK_USE_VA < 2U * 4096U * 1024U;
 }
 
@@ -1370,6 +1553,7 @@ static void engine_fault_note(struct drm_device *dev, struct poulsback_engine *e
 					    "3D job waiting for the raster, slot 0",
 					    "3D job in its raster pass, slot 0", "2D job, slot 1"};
 	struct poulsback_job *jobs[4] = {e->ta_job, e->ready3d[0], e->raster_job, e->job2d};
+	const char *cause = engine_fault_cause(e->fault_stat);
 	bool any = false;
 	u32 i;
 	for (i = 0; i < ARRAY_SIZE(jobs); i++) {
@@ -1380,17 +1564,19 @@ static void engine_fault_note(struct drm_device *dev, struct poulsback_engine *e
 		any = true;
 		poulsback_vm_peek(job->vm, e->fault_addr, &pde, &pte);
 		drm_err(dev,
-			"BIF fault %08x at %08x, %s, directory %08x, pde %08x pte %08x, "
+			"BIF fault %08x at %08x (%s), %s, directory %08x, pde %08x pte %08x, "
 			"words %u fed %u, bank0 %08x dpm %08x\n",
-			e->fault_stat, e->fault_addr, roles[i], poulsback_vm_directory(job->vm),
-			pde, pte, job->count, job->fed, readl(e->regs + REG_BIF_BANK0), e->dpm_id);
+			e->fault_stat, e->fault_addr, cause, roles[i],
+			poulsback_vm_directory(job->vm), pde, pte, job->count, job->fed,
+			readl(e->regs + REG_BIF_BANK0), e->dpm_id);
 		if (job->twod)
 			print_hex_dump(KERN_ERR, "poulsback: BIF fault 2D words ",
 				       DUMP_PREFIX_OFFSET, 32, 4, job->words,
 				       min(job->count, 44U) * sizeof(u32), false);
 	}
 	if (!any)
-		drm_err(dev, "BIF fault %08x at %08x, no job\n", e->fault_stat, e->fault_addr);
+		drm_err(dev, "BIF fault %08x at %08x (%s), no job\n", e->fault_stat, e->fault_addr,
+			cause);
 	for (i = 1; i < POULSBACK_OVERLAP_JOBS_3D && e->ready3d[i]; i++)
 		;
 	if (e->ready3d[0])
@@ -2927,6 +3113,21 @@ static bool engine_scene_empty_write(struct poulsback_engine *e, struct poulsbac
 	return true;
 }
 
+/* JOB's raster program. Beside a running TA it goes without the USE cache invalidate, which needs the
+ * vertex tasks idle. Nothing is stale then: JOB was queued when that TA started (the overlap queues
+ * no raster during a TA), so its code was written before the TA's start invalidated the cache
+ * (docs/internals/kernel/engine.md#raster-only-jobs). */
+static int engine_raster_program(struct poulsback_engine *e, const struct poulsback_job *job,
+				 bool beside_ta)
+{
+	const u32 end = job->raster_count - SGX535_ENGINE121_RASTER_END;
+	int ret;
+	if (!beside_ta)
+		return engine_actions_ready(e, job->raster, job->raster_count);
+	ret = engine_actions_ready(e, job->raster, end);
+	return ret ? ret : engine_actions_ready(e, job->raster + job->raster_count - 1, 1);
+}
+
 static void engine_raster_work(struct work_struct *work)
 {
 	struct poulsback_engine *e = container_of(work, struct poulsback_engine, raster_work);
@@ -2985,7 +3186,7 @@ static void engine_raster_work(struct work_struct *work)
 		ret = engine_dpm_write(e, REG_ISP_VISTEST_CTRL, ~0U, job->query_mask);
 	if (!ret)
 		ret = job->partials ? engine_spm_final(e, job)
-				    : engine_actions_ready(e, job->raster, job->raster_count);
+				    : engine_raster_program(e, job, beside_ta);
 	if (ret)
 		engine_wedge(e, ret);
 	else
@@ -4303,6 +4504,8 @@ static int engine_show(struct seq_file *m, void *unused)
 		engine_idle_off_ms(e));
 	seq_printf(m, "last_event %08x %08x fault %08x at %08x\n", e->last_event1, e->last_event2,
 		   e->fault_stat, e->fault_addr);
+	if (e->fault_stat)
+		seq_printf(m, "fault_cause %s\n", engine_fault_cause(e->fault_stat));
 	seq_printf(m, "mk_protect_faults %u\n", e->mk_protect_faults);
 	seq_printf(m,
 		   "root skips %u clears first_use %u partial %u oom_abort %u recovery %u other %u"
@@ -4408,10 +4611,13 @@ static int engine_memory(struct poulsback_engine *e)
 	return 0;
 }
 
-/* Window w is bank 3 + 2w (vertex) and 4 + 2w (pixel). */
+/* Window w is bank 3 + 2w (vertex) and 4 + 2w (pixel). No task of ours names banks 0 to 2: they
+ * point at address 0, which no directory maps. */
 static int engine_code_banks(void __iomem *regs)
 {
 	u32 w, dm;
+	for (w = 0; w < 3; w++)
+		writel(0, regs + REG_USE_CODE_BASE0 + 4 * w);
 	for (w = 0; w < POULSBACK_VM_CODE_WINDOWS; w++)
 		for (dm = 0; dm < 2; dm++) {
 			struct sgx535_use_code_bank_input in = {
@@ -4816,6 +5022,7 @@ static void engine_recover_work(struct work_struct *work)
 		e->held = 0;
 		e->recoveries++;
 		e->state = ENGINE_READY;
+		engine_hang_latest_locked()->outcome = ENGINE_HANG_RECOVERED;
 	}
 	e->recover_total_ns = ktime_get_ns() - e->recover_lost_ns;
 	cause = e->recover_cause;
@@ -5511,6 +5718,8 @@ struct poulsback_engine *poulsback_engine_get(struct drm_device *dev)
 	if (lost) {
 		ret = e->error;
 	} else {
+		if (ret)
+			engine_hang_note_locked(e, ret, ENGINE_HANG_HELD);
 		e->state = ret ? ENGINE_WEDGED : ENGINE_READY;
 		e->error = ret;
 	}

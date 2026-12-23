@@ -155,7 +155,7 @@ struct file_operations {
 #define DEFINE_SHOW_ATTRIBUTE(name)                                                                \
     static const struct file_operations name##_fops = {.show = name##_show}
 static struct dentry mock_dir;
-static const struct file_operations *mock_file_fops, *mock_transitions_fops;
+static const struct file_operations *mock_file_fops, *mock_transitions_fops, *mock_hang_fops;
 static unsigned mock_dir_removed;
 static inline struct dentry *debugfs_create_dir(const char *name, struct dentry *parent)
 {
@@ -172,6 +172,8 @@ static inline struct dentry *debugfs_create_file(const char *name, unsigned mode
         mock_file_fops = fops;
     if (!strcmp(name, "transitions") && mode == 0400 && parent == &mock_dir)
         mock_transitions_fops = fops;
+    if (!strcmp(name, "hang") && mode == 0400 && parent == &mock_dir)
+        mock_hang_fops = fops;
     return parent;
 }
 static inline void debugfs_remove(struct dentry *dir)

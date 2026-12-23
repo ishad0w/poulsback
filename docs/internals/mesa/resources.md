@@ -202,7 +202,8 @@ resource domain's DRM file.
 
 - A buffer up to 1 MiB gets a 256-byte-aligned span in a 1 MiB slab; a larger one
   gets its own BO.
-- New/reused storage is zeroed.
+- New/reused storage is zeroed. Storage that replaces busy storage is not, except as
+  [Invalidated buffers](#invalidated-buffers) says.
 - At most six empty slabs are retained (`POULSBACK_SLAB_KEEP`).
 - A suballocation returns only when its buffer is destroyed and its last GPU reader
   has finished.
@@ -226,7 +227,8 @@ A write must not overwrite bytes that a GPU job can still read.
   destination rename it and preserve bytes outside the write. The old span lives
   through its reader's completion.
 - **In place.** `UNSYNCHRONIZED` range writes stay in place, and so do writes of bytes
-  that nothing has written before.
+  that nothing has written before. The exception is a buffer whose
+  [invalidation](#invalidated-buffers) kept busy storage.
 - **Wait.** Other synchronized write maps flush, then wait without a deadline on the
   fences the storage's BO reservation holds (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`), so
   jobs of every context and process count. A hung job ends at the kernel's job
@@ -236,6 +238,38 @@ A write must not overwrite bytes that a GPU job can still read.
 - **Open transfer.** A buffer with an open transfer is never renamed (the transfer's
   pointer stays valid). A second write map beside it, a discard included, waits the
   same way and is refused with `-EBUSY` while the storage stays busy.
+
+#### Invalidated buffers
+
+`caps.invalidate_buffer` makes Mesa keep a buffer's resource and call `invalidate_resource`
+(`poulsback_resource_buffer_invalidate`) in these cases, when the application has not mapped the
+buffer:
+
+- `glBufferData` without data and with the buffer's current size, usage and storage flags. Mesa's
+  own `glBegin` vertex buffer is refilled this way;
+- `glInvalidateBufferData`, and `glInvalidateBufferSubData` of the whole buffer.
+
+A partial `glInvalidateBufferSubData` does nothing, and maps do not depend on the capability.
+Mesa writes the buffer unsynchronized afterwards, so no reader queued before may be left on
+its storage. The context first draws its open calls, then:
+
+| Buffer | Result |
+| --- | --- |
+| Nothing written since it was created or last invalidated | Nothing changes |
+| Idle | The storage stays, and its bytes count as never written |
+| Read by a submitted job or any context's open frame | New storage without a copy; the old one lives through its readers' completion |
+| Busy, and mapped by a transfer or without memory for new storage | Storage and bytes stay. `UNSYNCHRONIZED` writes are then synchronized until one replaces the storage or finds it idle. Their map returns `NULL` when a discarding write still has no memory, when another context's open frame reads the storage and a transfer is open or memory is short, or when `DONTBLOCK` would have to wait |
+
+Draws look up a buffer's storage each time, and results computed from its bytes are keyed by its
+write count, which an invalidation changes; the bindings stay valid.
+
+The new storage may be slab space that another buffer used. It is zeroed unless the caller is the
+only context of the screen that has written buffer bytes, so an invalidation never shows a context
+bytes that a context outside its share group wrote. A buffer over 1 MiB gets a new BO, which the
+kernel zeroes.
+
+`poulsback-vertex-upload` and `poulsback-draw-runs` check these cases
+([Gallium fixtures](../../development/tests.md#gallium-fixtures)).
 
 #### CPU maps of textures in the open frame
 
@@ -351,7 +385,7 @@ and the screen's `texrect` cap is off, so st normalizes their coordinates.
 | Wrap | Filters accepted |
 | --- | --- |
 | CLAMP_TO_EDGE | any, different minification and magnification filters included |
-| GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | nearest, or linear for both. Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
+| GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | nearest, or linear for both; different ones only for the POT shadow below. Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
 
 Under equal linear filters in a fragment read of a 2D (not sRGB) image:
 
@@ -374,11 +408,11 @@ texel-centre box reads such an image without the copy
 Laid-out POT textures also use their canonical mip levels, cube faces and volume
 storage with hardware addressing.
 
-A fragment read of a one-level 2D stride image with power-of-two sides up to 2048, not sRGB, under
-equal filters and with REPEAT or MIRRORED_REPEAT on an axis (and no border or filtered GL_CLAMP on
-the other) first tries the image's twiddled POT shadow, where the texture unit wraps and filters
+A fragment read (of BGRA8 and BGRX8 also a vertex read) of a one-level 2D stride image with
+power-of-two sides up to 2048, not sRGB, with REPEAT or MIRRORED_REPEAT on an axis (and no border or filtered GL_CLAMP on the other) first tries the image's
+twiddled POT shadow, where the texture unit wraps and filters, each of the two filters its own
 ([CPU routes](index.md#cpu-routes)). The folds above serve the other images, and those without a
-shadow (rendered to or shared).
+shadow (rendered to or shared), under equal filters.
 
 #### Float textures
 
@@ -602,16 +636,20 @@ relative to BASE_LEVEL.
   mapped-image path and preserves each Z24S8 destination level's stencil byte.
 - Chains use private native staging for depth attachment access.
 
-#### Rectangle textures of depth and float formats
+#### Rectangle textures of depth, float and sRGB formats
 
 Single-level Z24X8 and Z24S8 rectangle textures use the same planes and normalized
 coordinates; a depth cube has no form and no claim.
 
-The two float forms (RGBA16F, RGBA32F) are also rectangles (a one-level 2D layout,
-sampled only), since st has no fallback format for them. Every other internal format
-Mesa picks for a rectangle falls back to BGRA8 or BGRX8, which a frame renders. (A
-laid-out rectangle is refused as a frame target, so a sampled-only claim for the 8-bit
-and 16-bit forms would take render-to-texture away.)
+The two float forms (RGBA16F, RGBA32F) and the two sRGB ones (BGRA8, BGRX8) are also
+rectangles (a one-level 2D layout, claimed as sampled only), since st has no fallback
+format for them. A frame renders into an sRGB one as into the 2D texture ([sRGB
+targets](#rendering-into-srgb-textures)). Its coordinates are computed ones, so a linear
+filter blends decoded texels ([gamma](#gamma-and-dxt-decoding)), where a direct 2D read
+blends the encoded ones. Every other internal format Mesa picks for a
+rectangle falls back to BGRA8 or BGRX8, which a frame renders. (Any other laid-out
+rectangle is refused as a frame target, so a sampled-only claim for the 8-bit and 16-bit
+forms would take render-to-texture away.)
 
 #### Frame references to sampled resources
 

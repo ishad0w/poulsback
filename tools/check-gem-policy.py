@@ -55,7 +55,7 @@ def main():
         stage / 'poulsback_gem_hold.inc'
     ):
         raise ValueError("current HOLD policy differs from compiled stage")
-    if pin(ROOT / 'kernel/linux/6.1.193/gma500.patch') != report['integration_patch']:
+    if pin(ROOT / 'kernel/linux/6.1/gma500.patch') != report['integration_patch']:
         raise ValueError("current integration patch differs from compiled stage")
     output.mkdir()
     raw = (stage / 'gem.c').read_bytes()
@@ -81,7 +81,7 @@ def main():
             Path(__file__),
             ROOT / 'tools/kernel_fixture.py',
             ROOT / 'tests/kernel/test_legacy_gem.c',
-            ROOT / 'kernel/linux/6.1.193/gma500.patch',
+            ROOT / 'kernel/linux/6.1/gma500.patch',
             ROOT / 'kernel/integration/poulsback_gem_hold.inc',
             build / 'report.json',
             stage / 'gem.c',

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 /* Executes psb_pci_probe, psb_driver_load and psb_takeover from
- * kernel/linux/6.1.193/gma500.patch with gma_backlight_init/enable/disable/set
+ * kernel/linux/6.1/gma500.patch with gma_backlight_init/enable/disable/set
  * from backlight.c: the firmware's framebuffer (efifb, vesafb, simpledrm) and
  * vgacon are removed only after the load's checks passed. A refusal before
  * the takeover (the SGX identity gate, a chip setup, GTT, stolen memory, MMU

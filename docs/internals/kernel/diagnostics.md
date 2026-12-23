@@ -8,6 +8,7 @@ measure where time goes. The kernel observations are:
 - the cached lifecycle log behind the `debug` parameter;
 - engine debugfs;
 - run metrics and engine transition records;
+- the hang dump, the record of what the GPU was doing when it was lost;
 - the [display state and timing files](display.md#static-source-and-cache-custody).
 
 These observations do not select a different execution path.
@@ -45,7 +46,9 @@ A refused request is wrapped in `POULSBACK_REFUSE()` instead. The main groups ar
 - a picture or its buffers that the video ioctls refuse.
 
 It logs the same record, only while the `submit` category is set, so the product's
-default (0) logs no refusal.
+default (0) logs no refusal. A refused shader instruction has one more line under the same category and
+limit: the buffer's handle, the byte offset, both words and whether it is a special form outside the
+list, a load or store with a reserved mode or no SGX535 instruction. `tools/usse535_decode.py` names the words. No category turns the check off.
 
 Builds without Kbuild, including host tests that compile kernel sources directly, use
 the plain error value for both. A record names where an error was produced; it does not
@@ -171,6 +174,7 @@ The lines are:
 | `power off`, `downs`, `wakes`, `kept_on`, `wake_us avg`, `max`, `idle_off_ms` | [Idle power-down](engine.md#p3-engine): 1 while the SGX is powered down (then the file ends after `dpm_reloads`: the lines below it read registers); power-downs and wakes; power-downs an idle readout refused; the wake time, from power-up to programmed; the delay in effect (0: never) |
 | `lost` | What the loss holds, [field by field](#the-lost-line) |
 | `last_event`, `fault … at …` | The last two event status words; BIF fault status and address, set by a fault (0 before) |
+| `fault_cause` | Only after a fault: [its cause in words](../../hardware/memory.md#fault-causes), from the status alone |
 | `mk_protect_faults` | BIF faults inside the microkernel's address window: the page protection refused a requester |
 | `root` | The scene root's CPU clears, [field by field](#the-root-line) |
 | `dpm_reloads`, `max_ns` | Software state, printed also while powered down. DPM table reloads at an [owner change](engine.md#bring-up) (a TA of another address space than the 3D jobs since the last load) and the longest in ns, from the table zeroing to the DPM program's end |
@@ -336,6 +340,7 @@ reader derives rates and percentages from `t_ns` and deltas.
 | `bo.budget_bytes`, `used_bytes`, `peak_bytes`, `remaining_bytes` | The one budget of BOs and scene pages; peak since load |
 | `bo.display_reserve_bytes`, `display_used_bytes`, `ordinary_remaining_bytes` | Reserved display capacity within the total budget, live backing eligible for that reserve, and free capacity after withholding the unused reserve. Eligibility persists through sharing and HOLD ([display headroom](memory.md#buffer-objects-and-per-file-address-spaces)) |
 | `bo.reclaim_waits`, `reclaim_fits`, `refusals` | Charges over the budget that waited for released jobs, those that then fit, and `-ENOSPC` refusals ([buffer objects](memory.md#buffer-objects-and-per-file-address-spaces)) |
+| `bo.code_writes`, `code_write_bytes`, `code_write_ns` | `BO_CODE_WRITE` calls that stored everything, their bytes, and their time with the copy, the check and any wait for another thread's write ([checked code](memory.md#checked-code)). Over the rise of `gpu.jobs_3d` they give the cost per frame; a frame whose programs did not change writes nothing |
 | `bo.<account>.bytes`, `.objects` | Now, per account: `general`, `pds`, `code`, `depth`, `2d`, `parameter`, `scene`. A charge kept in HOLD stays |
 | `gpu.state`, `error`, `held` | `none` before the first context (the only `gpu`, `gtt` and `client` line then), `ready`, `recovering` or `wedged`; the first error; jobs held |
 | `gpu.recoveries`, `recovery_failures`, `retained_jobs` | [SGX recoveries](execution.md#recovery) that made the engine ready, those that ended in a HOLD, and the jobs recoveries held with their address space |
@@ -428,6 +433,64 @@ transition.
 **Not recorded.** A 2D job whose operations were all clipped has `submit2d` and `run` only.
 Partial-render steps are not recorded. Engine power-down and wake have the
 [engine file's](#engine-debugfs) counters.
+
+## Hang dump
+
+The hang dump records what the SGX was doing when it was lost, so a loss can be examined after
+the jobs are gone.
+
+`poulsback/hang` in the debugfs root (mode `0400`, present while the module is loaded) is empty
+until the first loss: a [recovery](execution.md#recovery) or a [HOLD](execution.md#the-loss), a
+failed bring-up included. It then holds the record of the first loss since the module was loaded
+and, from the second loss on, that of the latest: after a recovery a later loss may be the one that
+stops the GPU. The records belong to the module, not to the engine: after a HOLD they stay until reboot, after a
+recovery until the module is unloaded. A loss of the video decoder leaves none.
+
+**Cost.** Nothing runs before a loss: there is no code in `SUBMIT`, in a job's completion or in
+the interrupt's normal path. A loss copies a fixed set of words into static memory under the
+engine IRQ lock, with eight register reads and no write, allocation or wait. The recovery and the
+HOLD decide as they would without it.
+
+**When a record is taken.** At the loss, while the jobs are still in the engine's slots. Reports
+that follow, during the recovery or after the HOLD, find the slots empty: they only raise
+`absorbed`.
+
+**Format.** `schema` (1), `t_ns` (now, on `CLOCK_MONOTONIC`) and `losses` (all since the module was
+loaded), then per record:
+
+| Line | Fields |
+| --- | --- |
+| `loss N` | The loss's number; `ns` on the clock of `t_ns`; `error` (`-110` a timeout, `-14` a BIF fault, `-28` the parameter memory ran out; `dmesg` names the source line of most others); `outcome`; `reset_error`, only when a recovery ended in the HOLD; `absorbed`; `off` (1: the SGX was powered down) |
+| `fault … at …` | After a BIF fault only: its status and address |
+| `fault_cause` | After a BIF fault only: [the cause in words](../../hardware/memory.md#fault-causes) |
+| `last_event` | The last two event status words the interrupt read |
+| `mk` | The microkernel's `act_abort` word (0: no abort) and `ta3d_jobs` count |
+| `regs` | `offset=value`: `BANK0` (`c78`), the TE's and the ISP's region bases (`21c`, `408`), the DPM's free list, page and global status (`700`, `724`, `72c`), `EVENT_STATUS` and `EVENT_STATUS2`. Missing when `off` is 1: no register is read then |
+| `job` | One line per job on the GPU or due to start, below |
+
+`outcome` is `recovering` until the reset ends, then `recovered` or `held`. A loss that goes
+straight to the HOLD is `held` at once.
+
+A `job` line starts with the job's slot:
+
+- `ta`, `raster`, `twod`: the pass runs;
+- `ta_start`, `raster_start`, `twod_start`: it is due to start;
+- `raster_ready`: the first job waiting for the raster;
+- `ta_chained`, `twod_chained`: the microkernel starts it after the job before it.
+
+The slots are the host's view. A job the microkernel runs stays in `ta` until the host sees its
+raster, and at the loss the microkernel may have ended the job in `ta` or `twod` already and started
+the chained one. Then:
+
+| Field | Meaning |
+| --- | --- |
+| `serial`, `kind` | The job's key in the [transition records](#engine-transitions); `3d`, `raster_only` or `2d` |
+| `submit_ns`, `ta_start_ns`, `run_start_ns` | Its `SUBMIT`, its TA's start work and its raster's or 2D start work; 0: not started, or started by the microkernel |
+| `words`, `fed` | A 2D job's command words, and those the host wrote to the slave port |
+| `region_array`, `dpm`, `partials` | A 3D job's region-header array, its DPM context and its partial renders so far |
+| `pde_flags`, `pte_flags` | After a BIF fault only: the low 12 bits of the page entries for the fault address in the job's address space (bit 0: valid) |
+
+The dump holds GPU virtual addresses (the fault address, job buffers) but no physical address, shader code, buffer content or process name.
 
 ## Build from current sources
 

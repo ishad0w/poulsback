@@ -3,6 +3,7 @@
 """Verify the shared package description and per-server DDX invariants."""
 
 import base64
+from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import importlib.util
@@ -68,7 +69,7 @@ class TestPackages(unittest.TestCase):
         self.assertIn("xorg-video-abi-28", xl_ddx["depends"])
         self.assertIn("xserver-xlibre-video-poulsback", xorg_ddx["conflicts"])
         self.assertIn("xserver-xorg-video-poulsback", xl_ddx["conflicts"])
-        uapi = f"poulsback-kernel-uapi (<< {self.spec['kernel_uapi']})"
+        # An upgrade leaves older kernels installed: no package refuses them.
         for key in (
             "poulsback-mesa",
             "poulsback-vaapi",
@@ -76,7 +77,7 @@ class TestPackages(unittest.TestCase):
             "poulsback-ddx-xlibre",
         ):
             self.assertIn("${shlibs:Depends}", pkgs[key]["depends"])
-            self.assertEqual(pkgs[key]["breaks"][0], uapi)
+            self.assertNotIn("poulsback-kernel-uapi", json.dumps(pkgs[key]))
         common = " ".join(pkgs["poulsback"]["depends"])
         self.assertNotIn("poulsback-boot", common)
         self.assertEqual(pkgs["poulsback-wayland"]["depends"], [f"poulsback (= {version})"])
@@ -229,6 +230,75 @@ class TestPackages(unittest.TestCase):
             f"PB_KERNEL_PROVIDES=poulsback-kernel-uapi-{self.spec['kernel_uapi']}_1", xbps
         )
 
+    def test_kernel_refuses_older_userspace(self):
+        """Each target's kernel package refuses every older package that uses the kernel uAPI, and
+        none of the releases since `kernel_uapi_since`."""
+        since = self.spec["kernel_uapi_since"]
+        users = [n for n, p in self.spec["packages"].items() if p.get("uses_kernel_uapi")]
+        self.assertEqual(
+            users,
+            ["poulsback-mesa", "poulsback-vaapi", "poulsback-ddx-xorg", "poulsback-ddx-xlibre"],
+        )
+        breaks = self.renderer.deb_kernel_breaks(self.spec)
+        self.assertEqual(
+            [part.split(" ", 1)[0] for part in breaks.split(", ")],
+            ["poulsback-mesa", "poulsback-vaapi", "xserver-xorg-video-poulsback",
+             "xserver-xlibre-video-poulsback"],
+        )  # fmt: skip
+        bound = re.fullmatch(r"poulsback-mesa \(<< (\S+)\)", breaks.split(", ")[0])[1]
+        day, seconds = since.split(".")
+        first = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc) + timedelta(
+            seconds=int(seconds)
+        )
+        # the last release whose Mesa maps shader code, the bound, and a build later that day
+        beta = datetime(2026, 12, 22, 0, 30, 32, tzinfo=timezone.utc)
+        own = datetime(2026, 12, 22, 22, 26, 19, tzinfo=timezone.utc)
+        for stamp, older in (
+            (beta, True),
+            (first - timedelta(seconds=1), True),
+            (first, False),
+            (own, False),
+        ):
+            version = self.renderer.versions(stamp.isoformat(), "0" * 40, "6.1.193")
+            if older:
+                with self.assertRaisesRegex(ValueError, "refuse its own userspace"):
+                    self.renderer.require_own_userspace(self.spec, stamp)
+            else:
+                self.renderer.require_own_userspace(self.spec, stamp)
+            if shutil.which("dpkg"):
+                self.assertEqual(
+                    subprocess.run(["dpkg", "--compare-versions", version["deb"], "lt", bound])
+                    .returncode == 0,
+                    older,
+                )  # fmt: skip
+            for name in ("xbps", "apk", "gentoo"):
+                built = [int(part) for part in version[name].split("_")[0].split(".")]
+                self.assertEqual(built < [0, int(day), int(seconds)], older)
+        xbps = self.renderer.render_xbps_env(
+            self.spec, version="0.1_1", kernel_release="r", kernel_version="1_1"
+        )
+        self.assertIn(
+            f"PB_KERNEL_CONFLICTS='poulsback-mesa<0.{since} poulsback-vaapi<0.{since} "
+            f"poulsback-ddx<0.{since} poulsback-ddx-xlibre<0.{since}'",
+            xbps,
+        )
+        apk = self.renderer.render_apk_vars(self.spec, version="0.1", kernel_release="r")
+        self.assertEqual(
+            apk["@KERNEL_CONFLICTS@"].split(),
+            [f"!{name}<0.{since}" for name in
+             ("poulsback-mesa", "poulsback-vaapi", "poulsback-ddx", "poulsback-ddx-xlibre")],
+        )  # fmt: skip
+        gentoo = self.renderer.render_gentoo_vars(
+            self.spec, kernel_release="6.1.193-r", kernel_version="1", release_id="i"
+        )
+        self.assertEqual(
+            gentoo["@KERNEL_CONFLICTS@"],
+            f"!x11-drivers/poulsback !<x11-drivers/poulsback-bin-0.{since}",
+        )
+        targets = ROOT / "packaging/targets"
+        for template in ("alpine/APKBUILD.in", "gentoo/poulsback-kernel-bin.ebuild.in"):
+            self.assertEqual((targets / template).read_text().count("@KERNEL_CONFLICTS@"), 1)
+
     def test_apk_rendering_kept(self):
         apk = self.renderer.render_apk_vars(
             self.spec, version="0.20261129.0", kernel_release="6.1.193-poulsback"
@@ -248,7 +318,7 @@ class TestPackages(unittest.TestCase):
         priorities = {name: int(apk[f"@META_{name}_PRIO@"]) for name in ("XLIBRE", "WAYLAND")}
         self.assertGreater(int(apk["@META_XORG_PRIO@"]), max(priorities.values()))
         template = (ROOT / "packaging/targets/alpine/APKBUILD.in").read_text()
-        self.assertIn('depends="poulsback-boot mkinitfs kmod"', template)
+        self.assertIn('depends="poulsback-boot mkinitfs kmod @KERNEL_CONFLICTS@"', template)
         # !tracedeps: the libwayland-server link of -Dlegacy-wayland needs its package named.
         self.assertIn("wayland-libs-server", apk["@MESA_DEPENDS@"].split())
         # Alpine has no libglvnd: poulsback-mesa takes the place of the system Mesa set.
@@ -719,7 +789,7 @@ class TestDebianCpuCheck(unittest.TestCase):
             name="t",
             description="t",
             long_description="t",
-            **dict.fromkeys(("depends", "breaks", "conflicts", "replaces", "provides"), []),
+            **dict.fromkeys(("depends", "conflicts", "replaces", "provides"), []),
         )
         build = self.stack.debpkg.build
         self.stack.debpkg.build = lambda root, *_, **__: seen.append(
@@ -781,6 +851,13 @@ class TestDebianKernelCpuCheck(unittest.TestCase):
         (deb,) = (work / "debs").glob("linux-image-*.deb")
         subprocess.run(["dpkg-deb", "-e", deb, work / "control"], check=True)
         cls.preinst = (work / "control/preinst").read_text()
+        cls.control = (work / "control/control").read_text()
+
+    def test_breaks_older_userspace(self):
+        renderer = load_renderer()
+        self.assertIn(
+            f"\nBreaks: {renderer.deb_kernel_breaks(renderer.load_spec())}\n", self.control
+        )
 
     @classmethod
     def tearDownClass(cls):

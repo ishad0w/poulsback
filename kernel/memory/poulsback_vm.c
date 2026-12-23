@@ -117,7 +117,7 @@ static bool vm_store_run(struct poulsback_vm *vm, u32 *first, u32 count, const u
 	return !held;
 }
 
-static int vm_fill(struct poulsback_vm *vm, struct page **pages, u32 count, bool snooped,
+static int vm_fill(struct poulsback_vm *vm, struct page **pages, u32 count, u32 bits,
 		   struct drm_mm_node *node);
 static int vm_clear(struct poulsback_vm *vm, u64 va, u32 count);
 
@@ -134,7 +134,7 @@ static int vm_scratch(struct poulsback_vm *vm)
 	mutex_lock(&vm->lock);
 	ret = drm_mm_reserve_node(&vm->mm, &vm->scratch_node);
 	if (!ret)
-		ret = vm_fill(vm, &vm->scratch, 1, false, &vm->scratch_node);
+		ret = vm_fill(vm, &vm->scratch, 1, 0, &vm->scratch_node);
 	mutex_unlock(&vm->lock);
 	return ret;
 }
@@ -379,7 +379,7 @@ static int vm_clear(struct poulsback_vm *vm, u64 va, u32 count)
 
 /* Writes the PTEs of a node just allocated, with the VM lock held. On failure the node is removed,
  * unless its clear failed: then it stays allocated (HOLD). */
-static int vm_fill(struct poulsback_vm *vm, struct page **pages, u32 count, bool snooped,
+static int vm_fill(struct poulsback_vm *vm, struct page **pages, u32 count, u32 bits,
 		   struct drm_mm_node *node)
 {
 	bool dropped = false;
@@ -405,7 +405,7 @@ static int vm_fill(struct poulsback_vm *vm, struct page **pages, u32 count, bool
 			ret = POULSBACK_ERRSITE(-EBUSY);
 			break;
 		}
-		if (poulsback_vm_pte(page_to_phys(pages[i]), snooped, &words[run])) {
+		if (poulsback_vm_pte(page_to_phys(pages[i]), bits, &words[run])) {
 			ret = POULSBACK_ERRSITE(-EFAULT);
 			break;
 		}
@@ -427,7 +427,7 @@ static int vm_fill(struct poulsback_vm *vm, struct page **pages, u32 count, bool
 }
 
 static int vm_map_range(struct poulsback_vm *vm, u64 alignment, u64 start, u64 end,
-			enum drm_mm_insert_mode mode, struct page **pages, u32 count, bool snooped,
+			enum drm_mm_insert_mode mode, struct page **pages, u32 count, u32 bits,
 			struct drm_mm_node *node)
 {
 	int ret;
@@ -435,7 +435,7 @@ static int vm_map_range(struct poulsback_vm *vm, u64 alignment, u64 start, u64 e
 	ret = drm_mm_insert_node_in_range(&vm->mm, node, (u64)count << PAGE_SHIFT, alignment, 0,
 					  start, end, mode);
 	if (!ret)
-		ret = vm_fill(vm, pages, count, snooped, node);
+		ret = vm_fill(vm, pages, count, bits, node);
 	mutex_unlock(&vm->lock);
 	return ret;
 }
@@ -443,10 +443,12 @@ static int vm_map_range(struct poulsback_vm *vm, u64 alignment, u64 start, u64 e
 int poulsback_vm_map(struct poulsback_vm *vm, u32 vm_class, u64 alignment, struct page **pages,
 		     u32 count, bool snooped, struct drm_mm_node *node)
 {
+	const u32 bits = (snooped ? POULSBACK_VM_PTE_SNOOPED : 0) |
+			 (vm_class == POULSBACK_VM_CODE ? POULSBACK_VM_PTE_READ_ONLY : 0);
 	u64 start, end;
 	if (poulsback_vm_class_range(vm_class, &start, &end) || !count)
 		return POULSBACK_ERRSITE(-EINVAL);
-	return vm_map_range(vm, alignment, start, end, DRM_MM_INSERT_BEST, pages, count, snooped,
+	return vm_map_range(vm, alignment, start, end, DRM_MM_INSERT_BEST, pages, count, bits,
 			    node);
 }
 
@@ -457,7 +459,7 @@ int poulsback_vm_map_scene(struct poulsback_vm *vm, struct page **pages, u32 cou
 	if ((u64)count * PAGE_SIZE > POULSBACK_VM_SCENE_SLOT - PAGE_SIZE)
 		return POULSBACK_ERRSITE(-EINVAL);
 	return vm_map_range(vm, POULSBACK_VM_SCENE_SLOT, POULSBACK_VM_SCENE_VA,
-			    POULSBACK_VM_SCENE_END, DRM_MM_INSERT_LOW, pages, count, false, node);
+			    POULSBACK_VM_SCENE_END, DRM_MM_INSERT_LOW, pages, count, 0, node);
 }
 
 bool poulsback_vm_unmap(struct poulsback_vm *vm, struct drm_mm_node *node)

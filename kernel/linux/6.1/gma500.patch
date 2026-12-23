@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
-# Changes to drivers/gpu/drm/gma500 of Linux 6.1.193, made in 2026 by ishad0w and the poulsback
-# contributors. Each changed file keeps its own copyright notice and licence.
+# Changes to drivers/gpu/drm/gma500 of the Linux 6.1 release that sources.lock.json beside this
+# patch locks, made in 2026 by ishad0w and the poulsback contributors. Each changed file keeps its
+# own copyright notice and licence.
 --- a/Kconfig
 +++ b/Kconfig
 @@ -1,8 +1,9 @@
@@ -6002,7 +6003,7 @@
  	{ 0, }
  };
  MODULE_DEVICE_TABLE(pci, pciidlist);
-@@ -92,6 +96,17 @@
+@@ -92,6 +96,18 @@
   * Standard IOCTLs.
   */
  static const struct drm_ioctl_desc psb_ioctls[] = {
@@ -6017,10 +6018,11 @@
 +	DRM_IOCTL_DEF_DRV(PB_VIDEO_INFO, poulsback_video_info_ioctl, DRM_RENDER_ALLOW),
 +	DRM_IOCTL_DEF_DRV(PB_VIDEO_SUBMIT, poulsback_video_submit_ioctl, DRM_RENDER_ALLOW),
 +	DRM_IOCTL_DEF_DRV(PB_BO_DISPLAY_WAIT, poulsback_bo_display_wait_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(PB_BO_CODE_WRITE, poulsback_bo_code_write_ioctl, DRM_RENDER_ALLOW),
  };
  
  /**
-@@ -102,13 +117,40 @@
+@@ -102,13 +118,40 @@
   */
  static void psb_spank(struct drm_psb_private *dev_priv)
  {
@@ -6062,7 +6064,7 @@
  
  	PSB_WSGX32(0, PSB_CR_SOFT_RESET);
  	wmb();
-@@ -117,11 +159,33 @@
+@@ -117,11 +160,33 @@
  	wmb();
  	(void) PSB_RSGX32(PSB_CR_BIF_CTRL);
  
@@ -6099,7 +6101,7 @@
  }
  
  static int psb_do_init(struct drm_device *dev)
-@@ -144,63 +208,241 @@
+@@ -144,63 +209,241 @@
  	    (stolen_gtt << PAGE_SHIFT) * 1024;
  
  	spin_lock_init(&dev_priv->irqmask_lock);
@@ -6373,7 +6375,7 @@
  	if (dev_priv->vdc_reg) {
  		iounmap(dev_priv->vdc_reg);
  		dev_priv->vdc_reg = NULL;
-@@ -209,10 +451,6 @@
+@@ -209,10 +452,6 @@
  		iounmap(dev_priv->sgx_reg);
  		dev_priv->sgx_reg = NULL;
  	}
@@ -6384,7 +6386,7 @@
  	pci_dev_put(dev_priv->aux_pdev);
  	pci_dev_put(dev_priv->lpc_pdev);
  
-@@ -220,6 +458,7 @@
+@@ -220,6 +459,7 @@
  	psb_intel_destroy_bios(dev);
  
  	gma_power_uninit(dev);
@@ -6392,7 +6394,7 @@
  }
  
  static void psb_device_release(void *data)
-@@ -229,6 +468,21 @@
+@@ -229,6 +469,21 @@
  	psb_driver_unload(dev);
  }
  
@@ -6414,7 +6416,7 @@
  static int psb_driver_load(struct drm_device *dev, unsigned long flags)
  {
  	struct pci_dev *pdev = to_pci_dev(dev->dev);
-@@ -238,20 +492,18 @@
+@@ -238,20 +493,18 @@
  	struct drm_connector_list_iter conn_iter;
  	struct drm_connector *connector;
  	struct gma_encoder *gma_encoder;
@@ -6436,7 +6438,7 @@
  
  	dev_priv->vdc_reg =
  	    ioremap(resource_start + PSB_VDC_OFFSET, PSB_VDC_SIZE);
-@@ -316,6 +568,7 @@
+@@ -316,6 +569,7 @@
  	ret = dev_priv->ops->chip_setup(dev);
  	if (ret)
  		goto out_err;
@@ -6444,7 +6446,7 @@
  
  	/* Init OSPM support */
  	gma_power_init(dev);
-@@ -331,9 +584,11 @@
+@@ -331,9 +585,11 @@
  	ret = psb_gtt_init(dev);
  	if (ret)
  		goto out_err;
@@ -6456,7 +6458,7 @@
  
  	ret = -ENOMEM;
  
-@@ -341,25 +596,24 @@
+@@ -341,25 +597,24 @@
  	if (!dev_priv->mmu)
  		goto out_err;
  
@@ -6496,7 +6498,7 @@
  
  	acpi_video_register();
  
-@@ -382,12 +636,26 @@
+@@ -382,12 +637,26 @@
  	PSB_WVDC32(0xFFFFFFFF, PSB_INT_MASK_R);
  	spin_unlock_irqrestore(&dev_priv->irqmask_lock, irqflags);
  
@@ -6526,7 +6528,7 @@
  	drm_kms_helper_poll_init(dev);
  
  	/* Only add backlight support if we have LVDS or MIPI output */
-@@ -398,15 +666,18 @@
+@@ -398,15 +667,18 @@
  		if (gma_encoder->type == INTEL_OUTPUT_LVDS ||
  		    gma_encoder->type == INTEL_OUTPUT_MIPI) {
  			ret = gma_backlight_init(dev);
@@ -6548,7 +6550,7 @@
  	psb_intel_opregion_enable_asle(dev);
  
  	return devm_add_action_or_reset(dev->dev, psb_device_release, dev);
-@@ -422,22 +693,20 @@
+@@ -422,22 +694,20 @@
  	struct drm_device *dev;
  	int ret;
  
@@ -6584,7 +6586,7 @@
  	ret = pcim_enable_device(pdev);
  	if (ret)
  		return ret;
-@@ -457,17 +726,90 @@
+@@ -457,17 +727,90 @@
  	if (ret)
  		return ret;
  
@@ -6677,7 +6679,7 @@
  
  static const struct file_operations psb_gem_fops = {
  	.owner = THIS_MODULE,
-@@ -480,9 +822,64 @@
+@@ -480,9 +823,64 @@
  	.read = drm_read,
  };
  
@@ -6744,7 +6746,7 @@
  
  	.num_ioctls = ARRAY_SIZE(psb_ioctls),
  
-@@ -502,20 +899,49 @@
+@@ -502,20 +900,49 @@
  	.id_table = pciidlist,
  	.probe = psb_pci_probe,
  	.remove = psb_pci_remove,

@@ -144,8 +144,10 @@ bool poulsback_resource_buffer_writes(struct pipe_resource *r, uint64_t *serial,
     *serial = b->serial, *writes = b->writes;
     return counted && !b->mapped;
 }
-int poulsback_resource_buffer_initial(struct pipe_resource *r, void **cpu, size_t *bytes)
+int poulsback_resource_buffer_initial(const struct pipe_context *p, struct pipe_resource *r,
+                                      void **cpu, size_t *bytes)
 {
+    (void)p;
     struct buffer *b = (struct buffer *)r;
     if (!b->fresh)
         return -EINVAL;

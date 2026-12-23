@@ -82,6 +82,9 @@ struct sgx535_vertex_nir_program {
     /* the rounds its loops need, when known (docs/internals/compiler/index.md#known-bounds) */
     struct sgx535_loop_trips trips;
     const char *refusal;
+    /* What sgx535_nir_vertex_ir_shorter can improve, set for a refused program too: every indexed
+     * uniform became selects as a branch condition reads one; selects took no loop's stride. */
+    bool all_selects, unused_strides;
 };
 struct nir_shader;
 enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *,
@@ -90,6 +93,14 @@ enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *,
  * UNSUPPORTED when there is no such array or its area is past SGX535_VERTEX_LOCAL_MAX_STRIDE. */
 enum sgx535_vertex_status sgx535_nir_vertex_ir_scratch(const struct nir_shader *,
                                                        struct sgx535_vertex_nir_program *out);
+/* The program with selects only where FIRST, which sgx535_nir_vertex_ir made of the same shader,
+ * needs them, and with its loops' strides; SCRATCH: its arrays in the scratch area. UNSUPPORTED
+ * also when FIRST has nothing to improve. It can be the longer one, and only FIRST is known to link
+ * where it does. */
+enum sgx535_vertex_status
+sgx535_nir_vertex_ir_shorter(const struct nir_shader *,
+                             const struct sgx535_vertex_nir_program *first, bool scratch,
+                             struct sgx535_vertex_nir_program *out);
 /* COMPONENTS[i], input I's element: its component count (1..4), F32 dwords from PA 4I unless
  * PACKED. Packed integers are bytes in one dword (BGRA: blue first) or, with SHORT, halves, two to
  * a dword; unsigned they become c / (2^b - 1), SIGNED max(c / (2^(b-1) - 1), -1), and RAW converts

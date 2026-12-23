@@ -10589,6 +10589,40 @@ static bool texenv_fog_mad;
  * program's or GLSL's colour before fog), one bound alone, or MIN 1 inside MAX 0 */
 enum { LAST_CLAMP, LAST_NONE, LAST_MAX, LAST_MIN, LAST_MIN_MAX };
 static unsigned texenv_last;
+/* the blend as GLSL's mix() reaches our IR (nir_lower_flrp, then the fusion of a product that is
+ * only added): mix(F, C, f), mix(C, F, f) and each with 1 - f in f's place; 0 is the sum above */
+enum { BLEND_SUM, BLEND_MIX, BLEND_MIX_SWAPPED, BLEND_MIX_REST, BLEND_MIX_SWAPPED_REST, BLENDS };
+static unsigned texenv_fog_blend;
+/* whether f weighs the fog colour instead of C */
+static bool fog_weighs_fog(unsigned blend)
+{
+    return blend == BLEND_MIX_SWAPPED || blend == BLEND_MIX_REST;
+}
+/* X + W (Y - X), X the fog colour's channel U and Y C, or X C and Y U (SWAPPED) */
+static uint16_t fog_mix(struct builder *b, uint16_t c, uint16_t u, uint16_t w, bool swapped)
+{
+    const struct sgx535_fs_instruction p = b->ir[c];
+    const bool product = p.op == SGX535_FS_MUL && !p.mod[0] && !p.mod[1];
+    if (!swapped)
+        return add(b,
+                   I(.op = SGX535_FS_MAD,
+                     .src = {w,
+                             product ? add(b, I(.op = SGX535_FS_MAD, .src = {p.src[0], p.src[1], u},
+                                                .mod = {0, 0, SGX535_USE_NEG}))
+                                     : add(b, I(.op = SGX535_FS_ADD, .src = {c, u},
+                                                .mod = {0, SGX535_USE_NEG})),
+                             u}));
+    if (!product)
+        return add(
+            b,
+            I(.op = SGX535_FS_MAD,
+              .src = {w, add(b, I(.op = SGX535_FS_ADD, .src = {u, c}, .mod = {0, SGX535_USE_NEG})),
+                      c}));
+    const uint16_t difference =
+        add(b, I(.op = SGX535_FS_MAD, .src = {p.src[0], p.src[1], u}, .mod = {SGX535_USE_NEG}));
+    return add(b, I(.op = SGX535_FS_MAD,
+                    .src = {p.src[0], p.src[1], op2(b, SGX535_FS_MUL, w, difference)}));
+}
 static void fog_after(struct builder *b, uint16_t out[4], unsigned mode)
 {
     const uint16_t fogc = add(b, I(.op = SGX535_FS_INPUT, .index = 3)), zero = constf(b, 0.0f),
@@ -10615,6 +10649,15 @@ static void fog_after(struct builder *b, uint16_t out[4], unsigned mode)
     const uint16_t rest =
         add(b, I(.op = SGX535_FS_ADD, .src = {one, f}, .mod = {0, SGX535_USE_NEG}));
     for (unsigned k = 0; k < 3; k++) {
+        if (texenv_fog_blend) {
+            const uint16_t u =
+                add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(FOG_COLOUR + k)));
+            const bool minus = texenv_fog_blend >= BLEND_MIX_REST;
+            out[k] = fog_mix(b, out[k], u, minus ? rest : f,
+                             texenv_fog_blend == BLEND_MIX_SWAPPED ||
+                                 texenv_fog_blend == BLEND_MIX_SWAPPED_REST);
+            continue;
+        }
         const uint16_t share =
             op2(b, SGX535_FS_MUL,
                 add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(FOG_COLOUR + k))), rest);
@@ -11170,8 +11213,9 @@ static void color_word_combine(void)
  * and QuakeSpasm's wide-lightmap world with its uniform alpha). The alpha is the form's without
  * fog, byte for byte.
  * Outside the shape (the key's base not the fog colour's, or f from a texel) stays F32. */
-static void color_word_fog(void)
+static void color_word_fog(unsigned blend)
 {
+    const unsigned coarse = blend ? 3 : 1; /* steps of the colour and texel bytes */
     static const struct {
         unsigned env, colour, form;
         const char *name;
@@ -11190,15 +11234,16 @@ static void color_word_fog(void)
     /* LINEAR from 0.1 to 0.9 (p.x, p.y); EXP and EXP2 of density 2 (p.z, p.w) */
     static const float params[4] = {-1.25f, 1.125f, 2.8853901f, 2.4022448f};
     static const unsigned steps[4][2] = {{85, 51}, {37, 101}, {255, 1}, {1, 255}};
-    for (unsigned mode = 0; mode < 4; mode++)
+    for (unsigned mode = 0; mode < (blend ? 2 : 4); mode++)
         for (unsigned f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
             static struct sgx535_fs_variant word, f32, plain;
             struct builder b = {.n = 0}, w = {.n = 0};
             const bool uniform = forms[f].colour == COLOUR_UNIFORM,
                        unorm = forms[f].colour == COLOUR_UNORM;
-            texenv_fog = (int)mode;
-            const uint32_t n = texenv_program(&b, forms[f].env, false, true, false, uniform);
-            texenv_fog = -1;
+            texenv_fog = (int)mode, texenv_fog_blend = blend;
+            /* mix() after an unclamped product fuses it into its sums */
+            const uint32_t n = texenv_program(&b, forms[f].env, false, !blend, false, uniform);
+            texenv_fog = -1, texenv_fog_blend = BLEND_SUM;
             const uint32_t nw = texenv_program(&w, forms[f].env, false, true, false, uniform);
             struct sgx535_fs_key key = texenv_key(forms[f].colour);
             const struct sgx535_fs_key plain_key = key;
@@ -11216,12 +11261,13 @@ static void color_word_fog(void)
             key.unorm_fog = 0;
             CHECK(texenv_link(b.ir, n, &key, NULL, &f32) == SGX535_FS_OK && !body.fog &&
                   body.color_form == SGX535_FS_COLOR_FLOAT);
-            CHECK(word.instruction_count + 4u <= f32.instruction_count);
+            /* the F32 program of a mix() is up to three instructions shorter than the sum's */
+            CHECK(word.instruction_count + (blend ? 1u : 4u) <= f32.instruction_count);
             if (dump)
                 print_variant(forms[f].name, &word);
             unsigned f32_max = 0, gl_max = 0, alpha_off = 0;
-            for (unsigned c = 0; c < 256; c += 5)
-                for (unsigned t = 0; t < 256; t += 8)
+            for (unsigned c = 0; c < 256; c += 5 * coarse)
+                for (unsigned t = 0; t < 256; t += 8 * coarse)
                     for (unsigned set = 0; set < 6; set++) {
                         struct texenv_quad q = {.blend_color = 0};
                         float fogc[4], cb[16] = {0}, cf[16];
@@ -11268,9 +11314,10 @@ static void color_word_fog(void)
                                              : mode == FOG_EXP
                                                  ? exp2(-x * params[2])
                                                  : exp2(-(x * params[3]) * (x * params[3])),
-                                         fog = g < 0.0   ? 0.0
-                                               : g > 1.0 ? 1.0
-                                                         : g;
+                                         factor = g < 0.0   ? 0.0
+                                                  : g > 1.0 ? 1.0
+                                                            : g,
+                                         fog = fog_weighs_fog(blend) ? 1.0 - factor : factor;
                             for (unsigned k = 0; k < 4; k++) {
                                 const unsigned got_k = byte_at(got[p], k),
                                                colour = byte_at(uniform ? q.c[0] : q.c[p], k),
@@ -11305,18 +11352,19 @@ static void color_word_fog(void)
                                                                                             : 1u;
             CHECK(f32_max <= bound && gl_max <= bound && alpha_off == 0);
             if (dump)
-                printf("%s, fog %s (%u instructions, F32 %u): max error vs the F32 program %u, vs "
-                       "GL %u alpha %u\n",
-                       forms[f].name, modes[mode], word.instruction_count, f32.instruction_count,
-                       f32_max, gl_max, alpha_off);
+                printf(
+                    "%s, fog %s, blend %u (%u instructions, F32 %u): max error vs the F32 program "
+                    "%u, vs GL %u alpha %u\n",
+                    forms[f].name, modes[mode], blend, word.instruction_count,
+                    f32.instruction_count, f32_max, gl_max, alpha_off);
         }
     /* outside the shape: the key's base one dword off, f from a texel's alpha */
     {
         static struct sgx535_fs_variant v;
         struct builder b = {.n = 0};
-        texenv_fog = FOG_LINEAR;
+        texenv_fog = FOG_LINEAR, texenv_fog_blend = blend;
         const uint32_t n = texenv_program(&b, ENV_COMBINE2, false, true, false, false);
-        texenv_fog = -1;
+        texenv_fog = -1, texenv_fog_blend = BLEND_SUM;
         struct sgx535_fs_key key = texenv_key(COLOUR_UNORM);
         key.varying[3] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 1, 0};
         key.unorm_fog = FOG_COLOUR + 2u;
@@ -11334,6 +11382,43 @@ static void color_word_fog(void)
               texenv_link(b.ir, n, &key, NULL, &v) == SGX535_FS_OK && !body.fog &&
               body.color_form == SGX535_FS_COLOR_FLOAT);
     }
+    if (!blend)
+        return;
+    /* nor is a mix() of an unclamped f, or whose difference is a sum or takes away another value */
+    for (unsigned change = 0; change < 6; change++) {
+        static struct sgx535_fs_variant v;
+        struct builder b = {.n = 0};
+        texenv_fog = FOG_LINEAR, texenv_fog_blend = blend;
+        const uint32_t n = texenv_program(&b, ENV_MODULATE, false, change & 1u, false, false);
+        texenv_fog = -1, texenv_fog_blend = BLEND_SUM;
+        struct sgx535_fs_key key = texenv_key(COLOUR_UNORM);
+        key.varying[3] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 1, 0};
+        key.unorm_fog = FOG_COLOUR + 1u;
+        CHECK(sgx535_fs_fog_uniform(b.ir, n) == (int32_t)FOG_COLOUR);
+        unsigned changed = 0;
+        uint16_t f = 0xffffu;
+        for (uint32_t i = 0; i < n; i++)
+            if (b.ir[i].op == SGX535_FS_INPUT && b.ir[i].index == 3)
+                f = (uint16_t)i;
+        for (uint32_t i = f; i < n; i++) {
+            struct sgx535_fs_instruction *in = &b.ir[i];
+            if (change < 2 && in->op == SGX535_FS_MIN)
+                *in = I(.op = SGX535_FS_MOV, .src = {in->src[0]}), changed++;
+            else if (change >= 2 && in->op != SGX535_FS_MIN && in->op != SGX535_FS_MAX)
+                for (unsigned j = 0; j < sgx535_fs_sources(in); j++)
+                    if (in->mod[j] == SGX535_USE_NEG &&
+                        b.ir[in->src[0]].op != SGX535_FS_CONST) { /* 1 - f stays */
+                        if (change < 4)
+                            in->mod[j] = 0;
+                        else
+                            in->src[j] = f;
+                        changed++;
+                    }
+        }
+        CHECK(f != 0xffffu && changed && sgx535_fs_fog_uniform(b.ir, n) == -1 &&
+              texenv_link(b.ir, n, &key, NULL, &v) == SGX535_FS_OK && !body.fog &&
+              body.color_form == SGX535_FS_COLOR_FLOAT);
+    }
 }
 
 /* Fog over a colour that can pass 1 and that the IR does not clamp to 1 (st's fog after a
@@ -11345,8 +11430,9 @@ static void color_word_fog(void)
  * packed, an F32 and a uniform colour, x 4, a lone texel x 2, a sum, a product plus a texel),
  * LINEAR, EXP and EXP2, the blend as ADD and as st's MAD. A product of scale 1 needs no clamp
  * for fog in bytes; without fog the unclamped colour stays in bytes (the target cuts it). */
-static void color_word_fog_unclamped(void)
+static void color_word_fog_unclamped(unsigned blend)
 {
+    const unsigned coarse = blend ? 3 : 1;
     static const struct {
         unsigned env, colour, form, mode;
         bool mad;
@@ -11384,7 +11470,7 @@ static void color_word_fog_unclamped(void)
         const struct sgx535_fs_key plain_key = key;
         key.varying[3] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 1, 0};
         key.unorm_fog = FOG_COLOUR + 1u;
-        texenv_fog = (int)mode, texenv_fog_mad = forms[f].mad;
+        texenv_fog = (int)mode, texenv_fog_mad = forms[f].mad, texenv_fog_blend = blend;
         const uint32_t n = texenv_program(&b, env, false, true, false, uniform);
         /* Mesa's clamp: fog in bytes */
         CHECK(sgx535_fs_fog_uniform(b.ir, n) == (int32_t)FOG_COLOUR &&
@@ -11423,8 +11509,8 @@ static void color_word_fog_unclamped(void)
             if (dump)
                 print_variant(forms[f].name, &word);
             unsigned gl_max = 0, past = 0, cut_max = 0;
-            for (unsigned c = 0; c < 256; c += 5)
-                for (unsigned t = 0; t < 256; t += 8)
+            for (unsigned c = 0; c < 256; c += 5 * coarse)
+                for (unsigned t = 0; t < 256; t += 8 * coarse)
                     for (unsigned set = 0; set < 4; set++) {
                         struct texenv_quad q = {.blend_color = 0};
                         float fogc[4], cb[16] = {0}, cf[16];
@@ -11458,9 +11544,10 @@ static void color_word_fog_unclamped(void)
                                              : mode == FOG_EXP
                                                  ? exp2(-x * params[2])
                                                  : exp2(-(x * params[3]) * (x * params[3])),
-                                         fog = g < 0.0   ? 0.0
-                                               : g > 1.0 ? 1.0
-                                                         : g;
+                                         factor = g < 0.0   ? 0.0
+                                                  : g > 1.0 ? 1.0
+                                                            : g,
+                                         fog = fog_weighs_fog(blend) ? 1.0 - factor : factor;
                             for (unsigned k = 0; k < 3; k++) {
                                 const double cv = byte_at(uniform ? q.c[0] : q.c[p], k) / 255.0,
                                              tv = byte_at(q.t[p], k) / 255.0,
@@ -11492,14 +11579,15 @@ static void color_word_fog_unclamped(void)
                        word.instruction_count, gl_max, cut_max, past);
         }
         texenv_fog = -1, texenv_fog_mad = false, texenv_last = LAST_CLAMP;
+        texenv_fog_blend = BLEND_SUM;
     }
     /* a product of scale 1 never passes 1: fog in bytes without the clamp */
     {
         static struct sgx535_fs_variant v;
         struct builder b = {.n = 0};
-        texenv_fog = FOG_LINEAR, texenv_last = LAST_NONE;
+        texenv_fog = FOG_LINEAR, texenv_last = LAST_NONE, texenv_fog_blend = blend;
         const uint32_t n = texenv_program(&b, ENV_MODULATE, false, false, false, false);
-        texenv_fog = -1, texenv_last = LAST_CLAMP;
+        texenv_fog = -1, texenv_last = LAST_CLAMP, texenv_fog_blend = BLEND_SUM;
         struct sgx535_fs_key key = texenv_key(COLOUR_PACKED);
         key.varying[3] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 1, 0};
         key.unorm_fog = FOG_COLOUR + 1u;
@@ -13484,8 +13572,10 @@ int main(int argc, char **argv)
     direct_read_keeps_skipinv();
     color_word_rounding();
     color_word_combine();
-    color_word_fog();
-    color_word_fog_unclamped();
+    for (unsigned blend = 0; blend < BLENDS; blend++)
+        color_word_fog(blend);
+    for (unsigned blend = 0; blend < BLENDS; blend++)
+        color_word_fog_unclamped(blend);
     color_word_f32_colour();
     color_word_alpha_test();
     color_word_alpha_dead();

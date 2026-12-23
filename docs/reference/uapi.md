@@ -14,11 +14,11 @@ requests listed here are available on DRM render nodes.
 
 The interface promises no stability before it is submitted upstream. The kernel, Mesa, the X
 driver and the VA driver come from one Poulsback release and are upgraded together: the kernel
-refuses any `abi` value other than its own with `EINVAL`, and the packages keep the pair matched
-(kernels provide `poulsback-kernel-uapi`, and Mesa, the VA driver and the X driver break kernels
-with an older one; [packages](../development/building.md#x-module-abis)).
+refuses any `abi` value other than its own with `EINVAL`. The packages keep older userspace off a newer
+kernel; newer userspace on the kernel kept from before reads the feature bits below ([different
+releases](../development/building.md#kernel-and-userspace-of-different-releases)).
 
-The ioctls use driver slots 46 to 56. The slots below 46 are unassigned: a request on one gets
+The ioctls use driver slots 46 to 57. The slots below 46 are unassigned: a request on one gets
 `EINVAL`. Ioctl macros carry the
 `DRM_IOCTL_PB_` prefix, structures and flags `poulsback_` and `POULSBACK_`.
 
@@ -35,6 +35,7 @@ Within one ABI version a client learns what the kernel offers from these bits:
 | `POULSBACK_BO_FEATURE_DISPLAY_WAIT` | `BO_INFO` `features` | `BO_DISPLAY_WAIT` exists. |
 | `POULSBACK_BO_FEATURE_NOSTORE_SPLIT` | `BO_INFO` `features` | `SUBMIT` also splits a job whose raster `ZLSCTL` has no store bit; without it only a job with its store bits splits. |
 | `POULSBACK_BO_FEATURE_2D_VIEW` | `BO_INFO` `features` | `BO_CREATE` takes `POULSBACK_BO_VIEW_2D`. |
+| `POULSBACK_BO_FEATURE_CODE_WRITE` | `BO_INFO` `features` | `BO_CODE_WRITE` exists, and the CPU writes a CODE buffer only through it. |
 | `POULSBACK_VIDEO_CAP_PRESENT` | `VIDEO_INFO` `caps` | The decoder is bound. |
 | `POULSBACK_VIDEO_CAP_FW_READY` | `VIDEO_INFO` `caps` | Its firmware is loaded and ready for pictures. |
 | `POULSBACK_VIDEO_CAP_WEDGED` | `VIDEO_INFO` `caps` | The decoder is in HOLD until reboot. |
@@ -45,7 +46,7 @@ Within one ABI version a client learns what the kernel offers from these bits:
 | `POULSBACK_VIDEO_CAP_RETAINED` | `VIDEO_INFO` `caps` | A failed picture's buffers are still owned by the decoder until `reset_gen` changes. |
 | `POULSBACK_VIDEO_CAP_SUBMIT_LIMITS` | `VIDEO_INFO` `caps` | `max_msgs` and `max_cmd_bytes` give the submit limits; without it the header's base limits apply. |
 
-`BO_INFO` needs the handle of a buffer the client made; the current kernel sets all three of its
+`BO_INFO` needs the handle of a buffer the client made; the current kernel sets all four of its
 bits. `VIDEO_INFO` always sets `RESET_GEN` and `SUBMIT_LIMITS`, and `CODECS` with `FW_READY`.
 
 ## Buffer and display requests
@@ -57,8 +58,9 @@ for mapping through the DRM file serve different purposes.
 
 | Request | Input | What the client receives |
 | --- | --- | --- |
-| `BO_CREATE` | Size, address class and allocation flags | A handle, GPU address and mapping offset. For a typed XRGB8888 or ARGB8888 primary or cursor framebuffer, use SCANOUT with CPU_WC in a permitted class. YUV overlay framebuffers instead accept page-backed CPU_WC BOs or eligible non-stolen gma500 objects; their layout has separate limits. With `VIEW_2D`, a [2D view](#bo_create-with-view_2d). |
-| `BO_INFO` | Handle, with output fields zero on entry | Size, class, flags, GPU address and mapping offset, plus the kernel's feature bits. Check those bits before relying on a newer behaviour within ABI 1: `POULSBACK_BO_FEATURE_DISPLAY_WAIT` (the `BO_DISPLAY_WAIT` request), `POULSBACK_BO_FEATURE_NOSTORE_SPLIT` (`SUBMIT` splits a job whose depth store is off; on a kernel without it keep the store bits) and `POULSBACK_BO_FEATURE_2D_VIEW` (`BO_CREATE` takes `VIEW_2D`). |
+| `BO_CREATE` | Size, address class and allocation flags | A handle, GPU address and mapping offset. For a typed XRGB8888 or ARGB8888 primary or cursor framebuffer, use SCANOUT with CPU_WC in a permitted class. A CODE buffer needs CPU_WC. YUV overlay framebuffers instead accept page-backed CPU_WC BOs or eligible non-stolen gma500 objects; their layout has separate limits. With `VIEW_2D`, a [2D view](#bo_create-with-view_2d). |
+| `BO_INFO` | Handle, with output fields zero on entry | Size, class, flags, GPU address and mapping offset, plus the kernel's feature bits. Check those bits before relying on a newer behaviour within ABI 1: `POULSBACK_BO_FEATURE_DISPLAY_WAIT` (the `BO_DISPLAY_WAIT` request), `POULSBACK_BO_FEATURE_NOSTORE_SPLIT` (`SUBMIT` splits a job whose depth store is off; on a kernel without it keep the store bits), `POULSBACK_BO_FEATURE_2D_VIEW` (`BO_CREATE` takes `VIEW_2D`) and `POULSBACK_BO_FEATURE_CODE_WRITE` (the `BO_CODE_WRITE` request). |
+| `BO_CODE_WRITE` | Handle of a CODE buffer, offset, size and user pointer; offset and size are multiples of 8, the output fields zero | The instructions stored, each [checked](../internals/kernel/memory.md#checked-code) first. [A refused instruction](#bo_code_write) is reported by its offset and high word. |
 | `DISPLAY_INFO` | ABI version; all output and reserved fields zero on input | Mode width and height, the actual pitch and the format (always XRGB8888) of an eligible current primary on an enabled CRTC. All four fields are zero if none qualifies. The [answer is advisory](#display_info). |
 | `BO_DISPLAY_WAIT` | Handle and relative timeout in nanoseconds | Available when BO_INFO reports `POULSBACK_BO_FEATURE_DISPLAY_WAIT`; waits for the last display pin to retire. A zero timeout polls; a negative timeout waits without a deadline. A finite timeout returns `-ETIMEDOUT` if the pin remains. A held display unit may never retire it, so use a finite limit. A signal interrupts the wait; the returned remaining time can be used on retry. |
 
@@ -72,6 +74,29 @@ The errors are:
 - `-EBUSY` while the parent has a view;
 - `-EINVAL` for any other parent, size or flag;
 - otherwise the errors of any `BO_CREATE`.
+
+### BO_CODE_WRITE
+
+The CPU writes a CODE buffer only this way: `mmap` of one answers `-EINVAL`, its export as a dma-buf
+`-EOPNOTSUPP`, and `SUBMIT` answers `-EINVAL` when it is listed `WRITE`. The GPU's own writes are
+kept out only by the read-only bit of the buffer's page table entries, whose effect is [not
+measured](../internals/kernel/memory.md#checked-code).
+
+The kernel copies, checks and stores one page of the buffer at a time. The errors are:
+
+- `-EINVAL` with a nonzero `refused_word`: the instruction at `refused_offset` in the buffer, whose
+  high word that is, is not allowed. The buffer's pages before that one are stored; that page and the
+  later ones are unchanged;
+- `-EINVAL` with `refused_word` zero: a bad field, a range outside the buffer or a buffer of another
+  class. A structure used again after a refusal must have its output fields cleared first: they are a
+  bad field, and still show the old refusal;
+- `-ENOENT`: the handle names no Poulsback buffer;
+- `-EFAULT`: the client's memory cannot be read; earlier pages may be stored;
+- `-ENOMEM`: no kernel page to check in; nothing is stored;
+- `-EINTR`: a signal came while another thread's write held that page; nothing is stored (libdrm's
+  `drmIoctl` asks again);
+- `-EIO`: the file's address space is held after a loss;
+- `-ENODEV`: the device is gone.
 
 ### DISPLAY_INFO
 
@@ -96,7 +121,7 @@ reservation fences also order accesses by other users of the same storage.
 | Request | Client contract |
 | --- | --- |
 | `CONTEXT_CREATE`, `CONTEXT_DESTROY` | Create a context handle on this file or release it. Published jobs retain the resources they need to retire. |
-| `SUBMIT` | Supply the context, target dimensions, BO access list and raster registers; a TA job also supplies its TA registers. Raster-only submissions must have zero TA entries. Address fields refer to a listed BO and an offset. The kernel supplies engine-owned state. |
+| `SUBMIT` | Supply the context, target dimensions, BO access list and raster registers; a TA job also supplies its TA registers. Raster-only submissions must have zero TA entries. Address fields refer to a listed BO and an offset. A CODE buffer listed `WRITE` is `-EINVAL`. The kernel supplies engine-owned state. |
 | `SUBMIT_2D` | Supply ordered fills and copies, linear surface views and the referenced BOs. The driver derives read and write access from each operation. |
 | `CONTEXT_FENCE` | Install a fence in a valid output sync object for work published on the context through the snapshot boundary. A previous job error remains visible on subsequent snapshots. |
 

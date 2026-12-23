@@ -7,6 +7,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+from pathlib import Path
 
 
 def digest(path):
@@ -37,8 +38,16 @@ def series(driver):
 
 
 OVERLAY = "src/gallium/drivers/poulsback"
-# the fixtures' sources the compiler's host tests share (tests/meson.build names them)
-FIXTURE_SOURCES = ("test_fs_nir.cpp", "sgx535_use_sim.c", "sgx535_use_sim.h")
+# the fixtures' sources outside the overlay: what the compiler's host tests share (tests/meson.build
+# names them) and the kernel's check of shader code (tests/test_code_write_model.h)
+FIXTURE_SOURCES = (
+    "tests/unit/test_fs_nir.cpp",
+    "tests/unit/sgx535_use_sim.c",
+    "tests/unit/sgx535_use_sim.h",
+    "kernel/memory/poulsback_code_check.c",
+    "kernel/memory/poulsback_code_check.h",
+    "kernel/source/sgx535_types.h",
+)
 
 
 def overlay(driver, target, copy=shutil.copy2):
@@ -52,7 +61,7 @@ def overlay(driver, target, copy=shutil.copy2):
     ):
         shutil.copytree(source, destination, dirs_exist_ok=True, copy_function=copy)
     for name in FIXTURE_SOURCES:
-        copy(driver / "tests/unit" / name, target / "tests" / name)
+        copy(driver / name, target / "tests" / Path(name).name)
 
 
 def stage(output, archive, driver, protocols):

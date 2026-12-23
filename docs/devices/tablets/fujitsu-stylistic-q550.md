@@ -13,13 +13,13 @@ firmware.
 | Also sold as | Fujitsu STYLISTIC Q550/C |
 | Platform | Oak Trail (GMA 600) |
 | CPU | Intel Atom Z670 (1.50 GHz, 1 core / 2 threads) |
-| GPU PCI ID | `8086:4102` (PCI rev `04`, SGX core `0x01130000` / rev `0x00010201`, BAR0 1 MiB, SGX offset `0x80000`, aperture 256 MiB) |
+| GPU PCI ID | `8086:4102` (PCI rev `04`, SGX core `0x01130000` / rev `0x00010201`, BAR0 1 MiB, SGX offset `0x80000`, aperture 256 MiB); 400 MHz, inferred, not read: the same full-screen pass takes 31.6 ns per output pixel here and 62.5 ns on a 200 MHz GMA 500 |
 | Subsystem ID | `10cf:16b5` (host bridge `8086:4110`, HDMI function `01:01.0` `8086:080d`) |
 | Memory | 2 GiB DDR2-800 (single 32-bit channel) |
 | Panel and outputs | 1280×800 LVDS (58 Hz, pipe A) and HDMI (`8086:080d`, pipe B, with audio) |
 | Storage | Internal SSD |
 | Radios and peripherals | Wi-Fi, Bluetooth, capacitive touch and N-trig pen (no built-in Ethernet, no VGA, no lid) |
-| Firmware | Phoenix SecureCore Tiano 1.25 (32-bit UEFI only, board `FJNB230`, fuse word `0x02b20000` / 200 MHz nominal) |
+| Firmware | Phoenix SecureCore Tiano 1.25 (32-bit UEFI only, board `FJNB230`, fuse word `0x02b20000` / 200 MHz display core clock) |
 
 ## Observed variants
 

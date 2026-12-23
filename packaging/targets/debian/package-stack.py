@@ -154,7 +154,7 @@ def package(
             f"Section: {section or ('graphics' if files or stage_from else 'metapackages')}",
             "Priority: optional",
         ]
-        for field in ("depends", "recommends", "breaks", "conflicts", "replaces", "provides"):
+        for field in ("depends", "recommends", "conflicts", "replaces", "provides"):
             if meta.get(field):
                 fields.append(f"{field.capitalize()}: {', '.join(meta[field])}")
         extended = "".join(f"\n {line}" for line in meta["long_description"].splitlines())

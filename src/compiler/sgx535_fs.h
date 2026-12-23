@@ -325,7 +325,7 @@ struct sgx535_fs_key {
     /* the channels the draw checked: bit k, or SGX535_FS_UNIFORM_SCALAR; a byte source of another
      * channel compiles F32 */
     uint8_t unorm_channels;
-    /* 1 + the first of the fog colour's four constant-buffer dwords (sgx535_fs_fog_uniform) when
+    /* 1 + the first of the fog colour's three constant-buffer dwords (sgx535_fs_fog_uniform) when
      * the draw holds them in [0, 1], else 0: the fog may then blend in bytes. */
     uint16_t unorm_fog;
     /* 1: no epilogue of the draw reads COLOR0's alpha (sgx535_fs_alpha_dead), so a straight-line
@@ -514,8 +514,8 @@ struct sgx535_fs_program {
     uint8_t alpha_values;
     /* GL's fog (key unorm_fog): fog_src's bytes hold the fog colour's R, G and B and the factor in
      * the alpha, by which the epilogue blends the colour word with it; the alpha stays the colour
-     * word's */
-    uint8_t fog;
+     * word's. FOG_SWAPPED: the factor weighs the fog colour, not the word */
+    uint8_t fog, fog_swapped;
     struct sgx535_use_operand fog_src;
     /* The IR instruction and the reason of a failed compile. */
     uint32_t failed_at;
@@ -599,7 +599,7 @@ bool sgx535_fs_alpha_one(const struct sgx535_fs_instruction *, uint32_t count,
                          struct sgx535_fs_alpha_one *out);
 /* The first constant-buffer dword of the fog colour when COLOR0 is GL's fog after a colour, or -1
  * (docs/internals/compiler/fragment.md#gls-fog-in-bytes). The draw sets key unorm_fog to it + 1
- * when its four values lie in [0, 1]. */
+ * when its three values lie in [0, 1]. */
 int32_t sgx535_fs_fog_uniform(const struct sgx535_fs_instruction *, uint32_t count);
 /* A constant-buffer dword whose value a draw may fold into a variant. KIND: 2 a bool, folded by
  * being nonzero; 1 an int, by its bits; 0 a float, only when its bits are +0.0. */

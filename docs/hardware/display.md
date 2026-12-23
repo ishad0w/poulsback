@@ -404,7 +404,7 @@ single-pipe DPMS having run first.
 Each Oak Trail DPMS also sets bits `0xc040` of `DSPCHICKENBIT` after these words, keeping the
 others.
 
-The matched Oak Trail sources and the project's [display setup](../../kernel/linux/6.1.193/gma500.patch)
+The matched Oak Trail sources and the project's [display setup](../../kernel/linux/6.1/gma500.patch)
 carry those panel and dual-pipe cases.
 
 Using stock gma500's single-pipe split on the Q550/C, NV12 overlay

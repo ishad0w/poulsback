@@ -18,7 +18,7 @@ A live function is one a product link keeps and the LTO link does not drop
 the display modeset fixture (tools/check-display-modeset.py) under gcov; its log must
 match the golden file. It compiles extracted bodies, so its executed functions count by
 name: a project file's for that file, the patched gma500 files' for
-kernel/linux/6.1.193/gma500.patch; its lines are not reported. Without it the fixture does
+kernel/linux/6.1/gma500.patch; its lines are not reported. Without it the fixture does
 not count, so the list's entries assume a checkpoint that passes LINUX_SOURCE.
 """
 
@@ -143,7 +143,7 @@ def fixture_run(root, source, directory):
         raise RuntimeError(
             "display modeset fixture: the log under gcov differs from its golden file"
         )
-    paths = {name: "kernel/linux/6.1.193/gma500.patch" for name in check.ITEMS}
+    paths = {name: "kernel/linux/6.1/gma500.patch" for name in check.ITEMS}
     paths.update((name, name) for name in check.PROJECT_ITEMS)
     paths = {
         Path(name).name.replace(".", "-") + ".current.inc": path for name, path in paths.items()

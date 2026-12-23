@@ -77,6 +77,8 @@ void poulsback_mk_cancel_ta3d_locked(struct poulsback_mk *state, bool spm_active
 void poulsback_mk_set_spm_locked(struct poulsback_mk *state, bool spm_active);
 void poulsback_mk_set_twod_fallback_locked(struct poulsback_mk *state, bool fallback);
 void poulsback_mk_irq_sw_event(struct poulsback_mk *state);
+/* The MK's act_abort word, also once a loss cleared `ready`; 0 without its pages. */
+u32 poulsback_mk_abort_word(const struct poulsback_mk *state);
 bool poulsback_mk_aborted(const struct poulsback_mk *state);
 u32 poulsback_mk_ta3d_jobs(const struct poulsback_mk *state);
 bool poulsback_mk_ta_handed_off(const struct poulsback_mk *state);

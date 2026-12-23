@@ -24,12 +24,15 @@
  * never while the frame is open, and report without a callback to nothing.
  * The test option POULSBACK_NO_CONTINUATION: a frame opens with its slot's continuation, and
  * without one in an engine that withholds it; only a self-check build reads the option.
+ * Its shader code: a submit first has the kernel write each buffer whose code changed, once and
+ * whole; a failed write submits nothing and leaves the change to be written.
  * drmIoctl and ioctl are wrapped; no DRM node or GPU. So are poulsback_frame_extent and
  * poulsback_frame_end: a submitted frame is 1280 x 800 and its end records its buffers; and
  * poulsback_frame_continuation, which records what it binds.
  *
  * usage: poulsback-engine-wait */
 #include "poulsback_engine.c"
+#include "test_code_write_model.h"
 #include <fcntl.h>
 #include <linux/sync_file.h>
 #include <stdarg.h>
@@ -52,6 +55,14 @@ static uint64_t created_bytes; /* the last BO_CREATE's size, which the model ref
 static uint32_t created_flags; /* and its flags */
 static unsigned bo_creates;    /* BO_CREATEs asked */
 static int create_errno;       /* BO_CREATE's refusal (0: ENOMEM) */
+/* BO_CODE_WRITE: the requests with the SUBMITs before each, its refusal, two buffers' contents */
+static struct poulsback_bo_code_write code_written[8];
+static unsigned code_writes, code_after[8];
+static int code_errno;
+static struct {
+    uint32_t handle;
+    uint8_t bytes[4096];
+} code_bo[2];
 static unsigned syncobjs_made, syncobjs_freed; /* SYNCOBJ_CREATE (accepted) and _DESTROY */
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -150,6 +161,21 @@ int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
                    MIN2(j->op_count, POULSBACK_ENGINE_FILLS) * sizeof(last_2d_ops[0]));
         }
         errno = submit_errno;
+        return -1;
+    }
+    if (request == DRM_IOCTL_PB_BO_CODE_WRITE) {
+        struct poulsback_bo_code_write *w = arg;
+        CHECK(code_writes < 8);
+        code_written[code_writes] = *w;
+        code_after[code_writes++] = submits;
+        if (code_errno) {
+            errno = code_errno;
+            return -1;
+        }
+        for (unsigned i = 0; i < 2; i++)
+            if (code_bo[i].handle == w->handle)
+                return code_write_model(w, code_bo[i].bytes, sizeof(code_bo[i].bytes));
+        errno = ENOENT;
         return -1;
     }
     if (request == DRM_IOCTL_PB_SUBMIT) {
@@ -346,9 +372,10 @@ static void test_local_areas(void)
  * ends the chain; the scratch grows only while no chain holds it, and not past the DEPTH class's BO. */
 static uint64_t asked(uint32_t bo_class, uint64_t bytes)
 {
+    struct poulsback_engine e = {.fd = 3};
     struct poulsback_frame_bo bo;
     created_bytes = 0;
-    CHECK(bo_alloc(3, bo_class, bytes, 0, &bo) < 0);
+    CHECK(bo_alloc(&e, bo_class, bytes, 0, &bo) < 0);
     return created_bytes;
 }
 static void test_bo_sizes(void)
@@ -773,6 +800,113 @@ static void ring_engine_free(struct poulsback_engine *e)
         for (unsigned b = 0; b < SLOT_BUFFERS; b++)
             fake_free(NULL, &e->slots[s].bo[b]);
     }
+}
+/* A submit of the open frame's slot, or of the kept frame again: its result. */
+static int code_submit(struct poulsback_engine *e)
+{
+    struct poulsback_frame_job job = {.width = 8, .height = 8, .bo_count = 1};
+    struct pipe_fence_handle *out = NULL;
+    enum poulsback_publication publication = POULSBACK_PUBLICATION_NOT;
+    code_writes = 0;
+    if (!e->pending_valid)
+        CHECK(!frame_open(e, false));
+    const int ret = submit_job(e, &e->slots[e->open], e->pending_valid ? &e->pending : &job, false,
+                               &out, &publication);
+    CHECK((publication == POULSBACK_PUBLICATION_NOT) == (ret != 0));
+    poulsback_fence_reference(&out, NULL);
+    if (!e->pending_valid)
+        poulsback_frame_abort(e->writer);
+    return ret;
+}
+static void test_code_write(void)
+{
+    static const uint32_t nops[8] = {1, 0xfc000000u, 2, 0xfc000000u,
+                                     3, 0xfc000000u, 4, 0xfc000000u};
+    static const uint32_t bad[2] = {0x1234u, 0xf8000001u};
+    static struct poulsback_engine e;
+    struct poulsback_frame_bo *bo[2];
+    const int status = job_status;
+    unsigned before;
+    job_status = 1;
+    ring_engine(&e);
+    for (unsigned i = 0; i < 2; i++) {
+        bo[i] = &e.slots[i].bo[LOAD_CODE];
+        bo[i]->code = calloc(1, sizeof(*bo[i]->code));
+        CHECK(bo[i]->code);
+        *bo[i]->code =
+            (struct poulsback_code){.list = &e.code, .handle = bo[i]->handle, .map = bo[i]->map};
+        code_bo[i].handle = bo[i]->handle;
+    }
+    CHECK(!code_submit(&e) && !code_writes);
+    /* two writes into one buffer, the second through a copy of its poulsback_frame_bo, and one into
+     * another: a request a buffer, over all its changes, before the SUBMIT */
+    const struct poulsback_frame_bo copy = *bo[0];
+    poulsback_frame_put(bo[0], 64, nops, 16);
+    poulsback_frame_put(&copy, 32, nops, 8);
+    poulsback_frame_put(bo[1], 4088, nops, 8);
+    before = submits;
+    CHECK(!code_submit(&e) && code_writes == 2 && submits == before + 1u);
+    CHECK(code_written[0].handle == bo[1]->handle && code_written[0].offset == 4088 &&
+          code_written[0].size == 8 && code_after[0] == before);
+    CHECK(code_written[1].handle == bo[0]->handle && code_written[1].offset == 32 &&
+          code_written[1].size == 48 && code_after[1] == before);
+    CHECK(!memcmp(code_bo[0].bytes, bo[0]->map, 4096) &&
+          !memcmp(code_bo[1].bytes, bo[1]->map, 4096));
+    /* the same bytes again change nothing */
+    poulsback_frame_put(bo[0], 64, nops, 16);
+    CHECK(!e.code && !code_submit(&e) && !code_writes);
+    /* a frame given up after its write: the next submit still has the bytes written, once */
+    CHECK(!frame_open(&e, false));
+    poulsback_frame_put(bo[0], 128, nops, 32);
+    poulsback_frame_abort(e.writer);
+    poulsback_frame_put(bo[0], 128, nops, 32);
+    CHECK(!code_submit(&e) && code_writes == 1 && code_written[0].offset == 128 &&
+          code_written[0].size == 32 && !memcmp(code_bo[0].bytes, bo[0]->map, 4096));
+    CHECK(!code_submit(&e) && !code_writes);
+    /* no memory in the kernel: the frame and the change are kept for the resubmission */
+    poulsback_frame_put(bo[0], 256, nops, 8);
+    code_errno = ENOMEM, before = submits;
+    CHECK(code_submit(&e) == -ENOMEM && code_writes == 1 && submits == before);
+    CHECK(poulsback_engine_resubmittable(&e) && e.code == bo[0]->code);
+    code_errno = 0;
+    CHECK(!code_submit(&e) && code_writes == 1 && submits == before + 1u && !e.code);
+    CHECK(!poulsback_engine_resubmittable(&e) && !memcmp(code_bo[0].bytes, bo[0]->map, 4096));
+    /* any other failure submits nothing, keeps no frame and is no refusal of the client's */
+    static const int fatal[] = {EFAULT, ENOENT, EINVAL, EIO};
+    poulsback_frame_put(bo[0], 512, nops, 8);
+    for (unsigned i = 0; i < ARRAY_SIZE(fatal); i++) {
+        struct poulsback_lost_view view = {0};
+        poulsback_lost_view_init(&view);
+        code_errno = fatal[i], before = submits;
+        CHECK(code_submit(&e) == -fatal[i] && submits == before && e.code == bo[0]->code);
+        CHECK(!poulsback_engine_resubmittable(&e) && !poulsback_engine_rejected(&e));
+        CHECK((poulsback_lost_status(&view) == PIPE_UNKNOWN_CONTEXT_RESET) == (fatal[i] == EIO));
+    }
+    code_errno = 0;
+    CHECK(!code_submit(&e) && code_writes == 1);
+    /* a refused instruction is named by its program, here one of the writer's own */
+    char *text = NULL;
+    size_t length = 0;
+    FILE *const err = stderr, *const capture = open_memstream(&text, &length);
+    CHECK(capture);
+    poulsback_frame_put(bo[0], 520, bad, 8);
+    stderr = capture;
+    const int refused = code_submit(&e);
+    fclose(stderr);
+    stderr = err;
+    CHECK(refused == -EINVAL && !poulsback_engine_rejected(&e) && e.code == bo[0]->code);
+    CHECK(strstr(text, "program 0, instruction 65, words 0x00001234 0xf8000001"));
+    free(text);
+    /* a buffer that goes takes its change with it */
+    poulsback_frame_put(bo[1], 0, nops, 8);
+    CHECK(e.code == bo[1]->code);
+    for (unsigned i = 0; i < 2; i++) {
+        code_free(bo[i]->code);
+        bo[i]->code = NULL;
+        CHECK((e.code != NULL) == !i);
+    }
+    ring_engine_free(&e);
+    job_status = status;
 }
 /* The programs the witnesses reported, the last one's name */
 static unsigned witness_reports;
@@ -1498,6 +1632,7 @@ int main(void)
         submit_errno = 0;
     }
 
+    test_code_write();
     test_local_areas();
     test_utility_ring();
     test_utility_submits();

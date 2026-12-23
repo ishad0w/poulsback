@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* Actual kernel/linux/6.1.193/gma500.patch entry functions, extracted by check-display-gtt.py. */
+/* Actual kernel/linux/6.1/gma500.patch entry functions, extracted by check-display-gtt.py. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>

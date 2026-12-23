@@ -1,0 +1,56 @@
+Description: Upstream candidate (driver-agnostic): glCompileShader skips a source the on-disk cache recorded as compiled. The record was keyed by the source alone, so a source that GL accepts was reported compiled in a GLSL ES context, or as another stage, that must refuse it. The key now holds the stage, API, versions, extension override and driconf options too. A skipped compile that runs at link, because the program is not in the cache, can still fail there: the link may be in another context of the share group. That is now a failed link; it crashed on the missing NIR.
+Forwarded: no
+--- a/src/compiler/glsl/glsl_parser_extras.cpp
++++ b/src/compiler/glsl/glsl_parser_extras.cpp
+@@ -35,6 +35,7 @@
+ #include "util/ralloc.h"
+ #include "util/disk_cache.h"
+ #include "util/log.h"
++#include "util/os_misc.h"
+ #include "util/mesa-blake3.h"
+ #include "ast.h"
+ #include "glsl_parser_extras.h"
+@@ -2355,8 +2356,19 @@
+    if (!force_recompile) {
+       if (ctx->Cache) {
+          char buf[BLAKE3_HEX_LEN];
+-         disk_cache_compute_key(ctx->Cache, source, strlen(source),
++         /* The same source can compile in one stage or context and fail in
++          * another, so everything the compiler checks it against is hashed too.
++          */
++         const char *ext_override = os_get_option("MESA_EXTENSION_OVERRIDE");
++         _mesa_blake3_format(buf, ctx->Const.dri_config_options_blake3);
++         char *key = ralloc_asprintf(NULL, "%d %d %u %u %u %s %s\n%s",
++                                     shader->Stage, ctx->API, ctx->Version,
++                                     ctx->Const.GLSLVersion,
++                                     ctx->Const.ForceGLSLVersion, buf,
++                                     ext_override ? ext_override : "", source);
++         disk_cache_compute_key(ctx->Cache, key, strlen(key),
+                                 shader->disk_cache_blake3);
++         ralloc_free(key);
+          if (disk_cache_has_key(ctx->Cache, shader->disk_cache_blake3)) {
+             /* We've seen this shader before and know it compiles */
+             if (ctx->_Shader->Flags & GLSL_CACHE_INFO) {
+--- a/src/compiler/glsl/shader_cache.cpp
++++ b/src/compiler/glsl/shader_cache.cpp
+@@ -52,6 +52,7 @@
+ #include "ir.h"
+ #include "ir_optimization.h"
+ #include "ir_rvalue_visitor.h"
++#include "linker_util.h"
+ #include "nir.h"
+ #include "serialize.h"
+ #include "shader_cache.h"
+@@ -70,6 +71,12 @@
+    for (unsigned i = 0; i < prog->NumShaders; i++) {
+       _mesa_glsl_compile_shader(ctx, prog->Shaders[i], NULL,
+                                 false, false, true);
++      /* glCompileShader skipped this compile, perhaps in another context of
++       * the share group.  In this context it can fail, and then there is no
++       * NIR to link.
++       */
++      if (!prog->Shaders[i]->CompileStatus)
++         linker_error(prog, "a shader does not compile in this context\n");
+    }
+ }
+ 

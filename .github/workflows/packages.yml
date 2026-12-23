@@ -311,7 +311,7 @@ jobs:
           SERIES: ${{ matrix.series }}
         run: |
           test_image=$(python3 -I -B -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["test"])' build/images.json "$TARGET")
-          linux=$(python3 -I -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["archive"]["name"])' kernel/linux/"$SERIES".*/sources.lock.json)
+          linux=$(python3 -I -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["archive"]["name"])' kernel/linux/"$SERIES"/sources.lock.json)
           python3 -I -B packaging/tests/package-check.py "$RUNNER_TEMP/out/$CELL" "$RUNNER_TEMP/out/$CELL/checks" \
             --test-image "$test_image" --upstream-kernel "build/inputs/$linux"
       - name: Collect the artifact

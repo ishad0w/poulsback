@@ -873,6 +873,10 @@ struct poulsback_context {
     unsigned capacity[CAPACITY_KINDS];
     /* draws, clears and blits skipped by name */
     unsigned skipped;
+    /* hashes of the skip messages sent to GL's debug output, each once per context; full, the
+     * context sends no more */
+    uint32_t debug_sent[16];
+    unsigned debug_sents;
     /* the GPU's loss as this context reports it */
     struct poulsback_lost_view lost;
     /* Occlusion queries: the active one, the open frame's counters (the query each counts for), the
@@ -1068,6 +1072,8 @@ int poulsback_context_kept_frame_submit(struct poulsback_context *);
 int poulsback_context_ensure_frame(struct poulsback_context *);
 int poulsback_context_frame_start(struct poulsback_context *);
 void poulsback_context_outcome(struct poulsback_context *, int error, const char *operation);
+/* Tells GL's debug output, while the application has it on, that WHAT was skipped for WHY. */
+void poulsback_context_debug_skip(struct poulsback_context *, const char *what, const char *why);
 /* Submits the open frame, if any. */
 int poulsback_context_flush_frame(struct poulsback_context *);
 /* Pending clears (docs/internals/mesa/frames.md#pending-clears). _defer, before a change to NEXT:

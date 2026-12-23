@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /* tools/check-display-gtt.py extracts the IRQ, lid and ASLE bodies after
- * applying kernel/linux/6.1.193/gma500.patch to the locked Linux source.
+ * applying kernel/linux/6.1/gma500.patch to the locked Linux source.
  * Execute those bodies with explicit device stand-ins. */
 #include <assert.h>
 #include <errno.h>

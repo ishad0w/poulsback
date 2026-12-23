@@ -144,7 +144,7 @@ class TestSleepNotice(unittest.TestCase):
         self.assertFalse((self.box.run_dir / "poulsback-sleep").exists())
 
     def test_every_kernel_reason_has_a_text(self):
-        source = (ROOT / "kernel/linux/6.1.193/gma500.patch").read_text()
+        source = (ROOT / "kernel/linux/6.1/gma500.patch").read_text()
         reasons = set(re.findall(r'poulsback_sleep_refuse\(dev, [^,]+, "([a-z0-9]+)"', source))
         reasons |= set(
             re.search(r'PM_SUSPEND_TO_IDLE \?\s*\+?\s*"(\w+)" : "(\w+)"', source).groups()

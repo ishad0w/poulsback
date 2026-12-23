@@ -142,7 +142,8 @@ static bool word(struct linker *l, struct sgx535_use_instruction in, struct sgx5
     return put(l, in);
 }
 
-/* As word(), then GL's fog when the body has it: RGB = C f + F (1 - f), the alpha C's. */
+/* As word(), then GL's fog when the body has it: RGB = C f + F (1 - f), or C (1 - f) + F f where the
+ * body swaps them, the alpha C's. */
 static bool fogged_word(struct linker *l, struct sgx535_use_instruction in,
                         struct sgx535_use_operand dst, bool end)
 {
@@ -156,8 +157,9 @@ static bool fogged_word(struct linker *l, struct sgx535_use_instruction in,
             return false;
         c = reg(SGX535_USE_R, (uint32_t)t);
     }
-    /* colour: C x f + F x (1 - f); alpha: C's alpha x 1 + F's x 0 */
-    const uint8_t sel[4] = {C_S2A, C_S2A, A_ZERO, A_ZERO}, comp[4] = {0, 1, 1, 0};
+    /* alpha: C's alpha x 1 + F's x 0 */
+    const uint8_t sel[4] = {C_S2A, C_S2A, A_ZERO, A_ZERO},
+                  comp[4] = {p->fog_swapped, !p->fog_swapped, 1, 0};
     return word(l, sgx535_fs_sop2(c, p->fog_src, sel, comp, 0, 0), dst, end);
 }
 

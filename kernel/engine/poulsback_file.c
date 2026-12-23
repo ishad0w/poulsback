@@ -27,6 +27,7 @@ struct poulsback_file {
 	struct poulsback_vm *vm;
 	struct poulsback_exec_file *exec;
 	struct poulsback_video_file *video;
+	struct poulsback_code_page code;
 	u32 id;
 	pid_t client; /* who created a context last; DRI3's opener is the server */
 };
@@ -47,6 +48,7 @@ int poulsback_file_open(struct drm_device *dev, struct drm_file *file)
 		kfree(pf);
 		return -ENOMEM;
 	}
+	mutex_init(&pf->code.lock);
 	pf->id = atomic_inc_return(&file_ids);
 	file->driver_priv = pf;
 	if (sgx535_debug_on(SGX535_DEBUG_MMU))
@@ -65,6 +67,8 @@ void poulsback_file_close(struct drm_device *dev, struct drm_file *file)
 	file->driver_priv = NULL;
 	poulsback_exec_file_destroy(pf->exec);
 	poulsback_vm_put(pf->vm);
+	mutex_destroy(&pf->code.lock);
+	kfree(pf->code.words);
 	kfree(pf);
 }
 
@@ -78,6 +82,12 @@ struct poulsback_exec_file *poulsback_file_exec(struct drm_file *file)
 {
 	struct poulsback_file *pf = file ? file->driver_priv : NULL;
 	return pf ? pf->exec : NULL;
+}
+
+struct poulsback_code_page *poulsback_file_code_page(struct drm_file *file)
+{
+	struct poulsback_file *pf = file->driver_priv;
+	return &pf->code;
 }
 
 struct poulsback_video_file *poulsback_file_video(struct drm_file *file)

@@ -508,7 +508,8 @@ address-space retention is this driver's.
     - a failed restore or program.
 
 Debugfs's `recovery` lines hold the counters and the last recovery's record
-([diagnostics](diagnostics.md)).
+([diagnostics](diagnostics.md)). The [hang dump](diagnostics.md#hang-dump) records what the GPU was
+doing at a loss, with the loss's outcome, before the slots are emptied.
 
 ## The loss
 
@@ -602,7 +603,7 @@ This section lists the driver's ioctls, the rules all of them share and what eac
 from a submission means.
 
 Public headers are in `include/uapi/poulsback`; the driver's ioctl table
-(`psb_ioctls`) is in [gma500.patch](../../../kernel/linux/6.1.193/gma500.patch).
+(`psb_ioctls`) is in [gma500.patch](../../../kernel/linux/6.1/gma500.patch).
 
 - Every request carries its header's ABI number in `abi`: 1 in the buffer-object and execution
   headers, 2 in the video header. The kernel refuses a mismatch: kernel and userspace come from
@@ -610,12 +611,12 @@ Public headers are in `include/uapi/poulsback`; the driver's ioctl table
   ([versions](../../reference/uapi.md#versions-and-feature-bits)).
 - Layouts, reserved fields and ioctl numbers are versioned, and a change does not reinterpret an
   old wire format.
-- All eleven ioctls are allowed on the render node; the driver slots not listed are unassigned.
+- All twelve ioctls are allowed on the render node; the driver slots not listed are unassigned.
 - The client is Mesa's winsys ([engine frames](../mesa/frames.md#engine-frames)).
 
 | Driver slot | Interface |
 | --- | --- |
-| 46–47 | [Buffer objects](memory.md#buffer-objects-and-per-file-address-spaces): `BO_CREATE` (size, placement, class → handle, VA, mmap offset) and `BO_INFO` (a handle's size, placement, class, VA in this file, mmap offset, and `features`: `POULSBACK_BO_FEATURE_DISPLAY_WAIT` when slot 56 exists, `POULSBACK_BO_FEATURE_NOSTORE_SPLIT` when `SUBMIT` splits a job without store bits, `POULSBACK_BO_FEATURE_2D_VIEW` when `BO_CREATE` takes `VIEW_2D`); `poulsback_bo_uapi.h` ABI 1 |
+| 46–47 | [Buffer objects](memory.md#buffer-objects-and-per-file-address-spaces): `BO_CREATE` (size, placement, class → handle, VA, mmap offset) and `BO_INFO` (a handle's size, placement, class, VA in this file, mmap offset, and `features`: `POULSBACK_BO_FEATURE_DISPLAY_WAIT` when slot 56 exists, `POULSBACK_BO_FEATURE_NOSTORE_SPLIT` when `SUBMIT` splits a job without store bits, `POULSBACK_BO_FEATURE_2D_VIEW` when `BO_CREATE` takes `VIEW_2D`, `POULSBACK_BO_FEATURE_CODE_WRITE` when slot 57 exists); `poulsback_bo_uapi.h` ABI 1 |
 | 48–49 | [Execution contexts](engine.md#p3-engine): `CONTEXT_CREATE` (→ handle; the first in a boot brings the engine up) and `CONTEXT_DESTROY`; `poulsback_exec_uapi.h` ABI 1 |
 | 50 | `SUBMIT`: one TA → 3D job (context, size, BO list, TA and raster table registers, in/out syncobjs); `poulsback_exec_uapi.h` ABI 1 |
 | 51 | `DISPLAY_INFO`: query eligible current primary geometry and its actual pitch; the output format is XRGB8888, including for an eligible ARGB8888 primary. Output and reserved fields must be zero on input. It reads software state under CRTC and primary locks; see [query selection and limits](../../reference/uapi.md#buffer-and-display-requests). Mesa uses the query for scanout-bound allocation ([graphics](../mesa/index.md#owned-image-client)); `poulsback_bo_uapi.h` ABI 1 |
@@ -623,6 +624,7 @@ Public headers are in `include/uapi/poulsback`; the driver's ioctl table
 | 53 | `CONTEXT_FENCE`: replace a caller-owned syncobj with a fence covering every job published on the named context before the snapshot; `poulsback_exec_uapi.h` ABI 1 |
 | 54–55 | [Video](../video/va-driver.md#hardware-decode-path): `VIDEO_INFO` (MSVDX availability, hardware revision, the booted firmware's codecs, stride buckets and telemetry counters) and `VIDEO_SUBMIT` (one picture: its render messages in a command BO, the BO list, an 8-bit codec context, in/out syncobjs); `poulsback_video_uapi.h` ABI 2 |
 | 56 | `BO_DISPLAY_WAIT`: wait, with a relative limit, until no display plane reads a BO (its display pin, a typed primary's image until it retires, an overlay image until the load that replaced it is done); no modeset lock ([display](overlay.md#overlay-plane)); `poulsback_bo_uapi.h` ABI 1 |
+| 57 | `BO_CODE_WRITE`: copy shader code into a CODE BO after [checking it](memory.md#checked-code) (handle, offset, size, user pointer → the refused instruction's offset and high word); `poulsback_bo_uapi.h` ABI 1 |
 
 ### Context fences
 
@@ -661,7 +663,7 @@ fail.
 | 0 | queued | yes | a supplied out-syncobj holds the job's fence |
 | `ENOSPC`, `ENOMEM` | capacity: the BO budget (after the kernel's reclaim wait) or all 64 scene slots; kernel memory | no | flush or split, then retry; never a stop |
 | `EINTR`, `EAGAIN` | interrupted | no | repeat the same request |
-| `EINVAL`, `ENOENT` | invalid request or handle | no | a client error; the context continues |
+| `EINVAL`, `ENOENT` | invalid request, a [CODE BO](memory.md#checked-code) listed `WRITE` included, or handle | no | a client error; the context continues |
 | `EOPNOTSUPP` | `SUBMIT_2D` refusal | no | a CPU route may take it |
 | `ENODEV`, `EBUSY` | engine unavailable (device removed or SGX source closed) | no | no acceleration on this device; the return alone does not establish prior GPU state |
 | `EIO` | the loss | no | lost until reboot |

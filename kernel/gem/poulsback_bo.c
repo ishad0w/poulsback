@@ -7,6 +7,7 @@
 #include "poulsback_errsite.h"
 #include "sgx535_debug.h"
 #include "poulsback_file.h"
+#include "poulsback_code_check.h"
 #include "poulsback_colour.h"
 #include "poulsback_wcpool.h"
 #include "poulsback_vm.h"
@@ -32,6 +33,7 @@
 #include <linux/mutex.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/wait.h>
 
 /* The backing of BOs and scenes together: 256 MiB, at most a third of the RAM (bo_budget), since
@@ -51,6 +53,9 @@ static u64 bo_total_bytes, bo_peak_bytes, bo_account_bytes[BO_ACCOUNT_SCENE + 1]
 static u32 bo_account_charges[BO_ACCOUNT_SCENE + 1];
 static u64 bo_display_bytes;
 static u32 bo_reclaim_waits, bo_reclaim_fits, bo_refusals;
+/* BO_CODE_WRITE with the metrics category: whole successful calls */
+static u32 bo_code_calls;
+static u64 bo_code_bytes, bo_code_ns;
 /* Under bo_account_lock: the BOs with pages of their own, the 2D views, the bytes of scenes only
  * jobs hold, and the count of uncharges, which wake a waiting charge. */
 static LIST_HEAD(bo_list);
@@ -154,7 +159,8 @@ bool poulsback_bo_is_display_source(const struct drm_gem_object *obj)
 {
 	const struct poulsback_bo *bo =
 		poulsback_bo_is_object(obj) ? container_of(obj, struct poulsback_bo, base) : NULL;
-	return bo && bo->pages && (bo->flags & POULSBACK_BO_CPU_WC) && !bo->parent;
+	return bo && bo->pages && (bo->flags & POULSBACK_BO_CPU_WC) && !bo->parent &&
+	       bo->vm_class != POULSBACK_VM_CODE;
 }
 
 int poulsback_bo_display_pin(struct drm_gem_object *obj, struct page ***pages, u32 *count)
@@ -344,8 +350,8 @@ static int bo_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
 	struct poulsback_bo *bo = to_bo(obj);
 	/* vmf_insert_pfn cannot serve a copy-on-write mapping; a view is mapped through its
-	 * parent. */
-	if (is_cow_mapping(vma->vm_flags) || bo->parent)
+	 * parent; shader code is written by BO_CODE_WRITE only. */
+	if (is_cow_mapping(vma->vm_flags) || bo->parent || bo->vm_class == POULSBACK_VM_CODE)
 		return POULSBACK_REFUSE(-EINVAL);
 	vma->vm_flags |= VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
 	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
@@ -474,7 +480,7 @@ static struct dma_buf *export_with(struct drm_gem_object *obj, int flags,
 
 static struct dma_buf *bo_export(struct drm_gem_object *obj, int flags)
 {
-	if (to_bo(obj)->parent)
+	if (to_bo(obj)->parent || to_bo(obj)->vm_class == POULSBACK_VM_CODE)
 		return ERR_PTR(POULSBACK_REFUSE(-EOPNOTSUPP));
 	return export_with(obj, flags, &bo_dmabuf_ops);
 }
@@ -642,6 +648,10 @@ int poulsback_bo_create_ioctl(struct drm_device *dev, void *data, struct drm_fil
 	default:
 		return POULSBACK_REFUSE(-EINVAL);
 	}
+	/* Shader code: whether the instruction fetch snoops the CPU's cache is not measured, so what
+	 * was checked goes straight to memory. */
+	if (args->bo_class == POULSBACK_VM_CODE && !(args->flags & POULSBACK_BO_CPU_WC))
+		return POULSBACK_REFUSE(-EINVAL);
 	/* The display does not snoop: a BO that is WC for its life needs no cache flush before a
 	 * show. */
 	if ((args->flags & POULSBACK_BO_SCANOUT) &&
@@ -766,6 +776,99 @@ int poulsback_bo_read(struct drm_gem_object *obj, u64 offset, void *dst, size_t 
 	return 0;
 }
 
+/* One page's part: LEN bytes from SRC to OFFSET through WORDS, the file's page. The client may
+ * change its memory at any time, so only the copy is checked and only the copy is stored. */
+static int bo_code_store(struct poulsback_bo *bo, u64 offset, const void __user *src, u32 len,
+			 u32 *words, struct poulsback_bo_code_write *args)
+{
+	const u32 count = len / POULSBACK_CODE_INSTRUCTION;
+	u32 *page, *dst, i;
+	if (copy_from_user(words, src, len))
+		return POULSBACK_REFUSE(-EFAULT);
+	i = poulsback_code_check(words, count);
+	if (i < count) {
+		args->refused_offset = offset + i * POULSBACK_CODE_INSTRUCTION;
+		args->refused_word = words[2 * i + 1];
+		if (sgx535_debug_on(SGX535_DEBUG_SUBMIT))
+			printk_ratelimited(
+				KERN_NOTICE "poulsback: BO %u: shader code at 0x%llx refused: "
+					    "0x%08x 0x%08x, %s\n",
+				args->handle, (unsigned long long)args->refused_offset,
+				words[2 * i], args->refused_word,
+				args->refused_word >> 27 == 31	 ? "special form not on the list"
+				: args->refused_word >> 27 >= 29 ? "reserved load or store mode"
+								 : "no SGX535 instruction");
+		return POULSBACK_REFUSE(-EINVAL);
+	}
+	/* The GPU may be fetching from this page: whole words, so that it never sees a high word
+	 * that was not checked. The page may be write-combined, so it is not read. */
+	page = kmap_local_page(bo->pages[offset >> PAGE_SHIFT]);
+	dst = page + (offset & ~PAGE_MASK) / sizeof(*dst);
+	for (i = 0; i < 2 * count; i++)
+		WRITE_ONCE(dst[i], words[i]);
+	kunmap_local(page);
+	return 0;
+}
+
+int poulsback_bo_code_write_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct poulsback_bo_code_write *args = data;
+	struct poulsback_code_page *page = poulsback_file_code_page(file);
+	const char __user *src = u64_to_user_ptr(args->data);
+	u64 offset = args->offset, left = args->size, start;
+	const bool metrics = sgx535_metrics_on();
+	struct poulsback_bo *bo;
+	int ret, idx;
+	if (args->abi != POULSBACK_BO_ABI || args->refused_offset || args->refused_word ||
+	    args->reserved || !left || ((offset | left) & (POULSBACK_CODE_INSTRUCTION - 1)))
+		return POULSBACK_REFUSE(-EINVAL);
+	bo = bo_lookup(file, args->handle);
+	if (!bo)
+		return POULSBACK_REFUSE(-ENOENT);
+	if (bo->vm_class != POULSBACK_VM_CODE || offset > bo->base.size ||
+	    left > bo->base.size - offset) {
+		ret = POULSBACK_REFUSE(-EINVAL);
+		goto put;
+	}
+	if (!drm_dev_enter(dev, &idx)) {
+		ret = POULSBACK_ERRSITE(-ENODEV);
+		goto put;
+	}
+	if (poulsback_vm_held(poulsback_file_vm(file))) {
+		ret = POULSBACK_ERRSITE(-EIO);
+		goto exit;
+	}
+	start = metrics ? ktime_get_ns() : 0;
+	ret = mutex_lock_interruptible(&page->lock);
+	if (ret)
+		goto exit;
+	if (!page->words)
+		page->words = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!page->words)
+		ret = -ENOMEM;
+	while (!ret && left) {
+		const u32 len = min_t(u64, left, PAGE_SIZE - (offset & ~PAGE_MASK));
+		ret = bo_code_store(bo, offset, src, len, page->words, args);
+		offset += len;
+		src += len;
+		left -= len;
+	}
+	mutex_unlock(&page->lock);
+	wmb(); /* the code is in memory before the caller can submit a job that runs it */
+	if (metrics && !ret) {
+		mutex_lock(&bo_account_lock);
+		bo_code_calls++;
+		bo_code_bytes += args->size;
+		bo_code_ns += ktime_get_ns() - start;
+		mutex_unlock(&bo_account_lock);
+	}
+exit:
+	drm_dev_exit(idx);
+put:
+	drm_gem_object_put(&bo->base);
+	return ret;
+}
+
 int poulsback_bo_resolve(struct drm_file *file, u32 handle, struct drm_gem_object **out, u64 *va,
 			 u64 *size)
 {
@@ -836,7 +939,8 @@ int poulsback_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file 
 		args->flags = bo->flags;
 		args->bo_class = bo->vm_class;
 		args->features = POULSBACK_BO_FEATURE_DISPLAY_WAIT |
-				 POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW;
+				 POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW |
+				 POULSBACK_BO_FEATURE_CODE_WRITE;
 	}
 put:
 	if (obj)
@@ -1048,6 +1152,8 @@ void poulsback_bo_metrics(struct seq_file *m)
 		   bo_admission_room(budget, bo_total_bytes, bo_display_bytes, false));
 	seq_printf(m, "bo.reclaim_waits %u\nbo.reclaim_fits %u\nbo.refusals %u\n", bo_reclaim_waits,
 		   bo_reclaim_fits, bo_refusals);
+	seq_printf(m, "bo.code_writes %u\nbo.code_write_bytes %llu\nbo.code_write_ns %llu\n",
+		   bo_code_calls, bo_code_bytes, bo_code_ns);
 	for (i = 0; i <= BO_ACCOUNT_SCENE; i++)
 		seq_printf(m, "bo.%s.bytes %llu\nbo.%s.objects %u\n", names[i], bo_account_bytes[i],
 			   names[i], bo_account_charges[i]);

@@ -34,7 +34,8 @@ hardware before reporting a source finding.
 The [supported configurations](docs/using/limits.md) describe implementation and
 qualification limits.
 
-Two known limits need no report ([isolation between clients](docs/using/limits.md#isolation-between-clients)):
+Two known limits need no report, and a third only in part
+([isolation between clients](docs/using/limits.md#isolation-between-clients)):
 
 - Any local user who can open the render node can make the driver reset the GPU core, for
   example with a job that runs past the job timeout or a stray GPU access in its own address
@@ -49,6 +50,10 @@ Two known limits need no report ([isolation between clients](docs/using/limits.m
   acceleration.
 - A crafted 3D job can read pages of the shared parameter buffer that another client's scene
   wrote, that client's transformed geometry.
+- The kernel checks a client's shader code before the GPU can run it, but not its PDS programs
+  or the code bank they select. The missing check itself needs no report. Whether it lets a local
+  user who can open the render node run code on the GPU outside their own work is not measured:
+  please report a finding that shows it.
 
 An effect beyond these, such as writing another client's memory, reading other data or crashing
 the kernel, is in scope.

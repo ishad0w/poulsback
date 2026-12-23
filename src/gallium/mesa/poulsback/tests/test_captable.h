@@ -15,5 +15,7 @@ extern struct captable_kernel captable_kernel;
 
 /* A new descriptor of the fake device (the first call makes the kernel's BO memory). */
 int captable_device(void);
+/* The PCI device id the screens made next read. */
+void captable_device_id(uint16_t id);
 
 #endif

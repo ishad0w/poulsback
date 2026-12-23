@@ -18,13 +18,16 @@ SERIES = "6.1"
 
 
 def series_directory(series=SERIES, root=ROOT):
-    """The one input directory of a kernel series, kernel/linux/VERSION/ (docs/development/building.md)."""
-    found = sorted((root / "kernel/linux").glob(f"{series}.*/sources.lock.json"))
-    if len(found) != 1:
-        raise ValueError(
-            f"Expected one kernel/linux/{series}.N/ input directory, found {len(found)}"
-        )
-    return found[0].parent
+    """The input directory of a kernel series, kernel/linux/SERIES/; its source lock alone names the
+    exact release (docs/development/building.md#kernel-dependencies)."""
+    directory = root / "kernel/linux" / series
+    lock = directory / "sources.lock.json"
+    if not lock.is_file():
+        raise ValueError(f"Expected the kernel/linux/{series}/ input directory with its lock")
+    version = json.loads(lock.read_text()).get("version")
+    if not isinstance(version, str) or not re.fullmatch(re.escape(series) + r"\.[0-9]+", version):
+        raise ValueError(f"kernel/linux/{series}/ locks {version!r}, not a {series} release")
+    return directory
 
 
 SOURCE_DIRECTORY = series_directory()

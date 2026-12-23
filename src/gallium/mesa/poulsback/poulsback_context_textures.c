@@ -760,7 +760,7 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
          (layout->levels == 1u &&
           (wraps[0] == PIPE_TEX_WRAP_REPEAT || wraps[0] == PIPE_TEX_WRAP_MIRROR_REPEAT ||
            wraps[1] == PIPE_TEX_WRAP_REPEAT || wraps[1] == PIPE_TEX_WRAP_MIRROR_REPEAT) &&
-          (nearest || linear) && (layout->width & (layout->width - 1u)) == 0u &&
+          (layout->width & (layout->width - 1u)) == 0u &&
           (layout->height & (layout->height - 1u)) == 0u &&
           layout->width <= SGX535_TEXTURE_MAX_SIZE && layout->height <= SGX535_TEXTURE_MAX_SIZE)) &&
         wraps[0] != PIPE_TEX_WRAP_CLAMP_TO_BORDER && wraps[1] != PIPE_TEX_WRAP_CLAMP_TO_BORDER &&
@@ -1200,8 +1200,9 @@ static int colour_texture(const struct poulsback_context *c, struct poulsback_te
     if (s->compare_mode != PIPE_TEX_COMPARE_NONE || s->unnormalized_coords || s->max_anisotropy > 1)
         return -EOPNOTSUPP;
     sampler.wrap[2] = SGX535_WRAP_CLAMP_TO_EDGE;
-    /* A POT image under REPEAT or MIRRORED_REPEAT: its twiddled shadow under the unit's wraps. */
-    if (!laid_out && !sampler.srgb && b->target == PIPE_TEXTURE_2D && (nearest || linear) &&
+    /* A POT image under REPEAT or MIRRORED_REPEAT: its twiddled shadow under the unit's wraps, with
+     * its own minification and magnification filters. */
+    if (!laid_out && !sampler.srgb && b->target == PIPE_TEXTURE_2D &&
         (s->wrap_s == PIPE_TEX_WRAP_REPEAT || s->wrap_s == PIPE_TEX_WRAP_MIRROR_REPEAT ||
          s->wrap_t == PIPE_TEX_WRAP_REPEAT || s->wrap_t == PIPE_TEX_WRAP_MIRROR_REPEAT) &&
         (r->width0 & (r->width0 - 1u)) == 0u && (r->height0 & (r->height0 - 1u)) == 0u &&

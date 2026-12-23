@@ -420,9 +420,12 @@ worker waits for a late decision. The worker therefore rechecks the chain ID and
   request.
 - The host reads scratch with `READ_ONCE`, after `rmb()` where a second field
   depends on the first (`act_abort` after `read_idx`, the scratch after `init_done`).
-- The host writes `USE_CACHE` only while no USSE task runs: in re-arm before the init
-  kick, and in a TA it programs itself, which idles the USSE first beside a raster. The
-  standalone path's invalidate is the MK's own `USE_INV`.
+- The host writes `USE_CACHE` in re-arm before the init kick, in a TA it programs itself, which
+  idles the USSE first beside a raster, and in a raster it programs with no TA running. A split
+  scene's renders write it after the TA's abort or end; that the vertex tasks are idle then is not
+  checked. A raster-only raster that starts beside a TA
+  [leaves it out](../internals/kernel/engine.md#raster-only-jobs). The standalone path's
+  invalidate is the MK's own `USE_INV`.
 
 ## Waits and failures
 

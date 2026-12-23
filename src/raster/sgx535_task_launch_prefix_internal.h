@@ -90,7 +90,8 @@ static int sgx535_launch_prefix_build_convention(struct sgx535_task_launch_stage
     /* The normal single-sample tuple (1/88/1). TSP bit 0's edge equation is not established. */
     sgx535_launch_prefix_write(r, 0x800, SGX535_LAUNCH_PREFIX_SINGLE_SAMPLE_TUPLE, 0);
     sgx535_launch_prefix_write(r, 0xa5c, event_pds, 0);
-    /* The event program's data is 16 dwords; the register consumes groups of four. */
+    /* The event program's data is 16 dwords; the register consumes groups of four. The kernel's
+     * register table admits only 4 here and only 0x4fff in the task word below. */
     sgx535_launch_prefix_write(r, 0xa60, dri ? 4u : 0u, dri ? 0u : 0x3fu);
     sgx535_launch_prefix_write(r, 0xa64, 0x4fff, 0);
     return 1;

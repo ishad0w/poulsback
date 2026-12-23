@@ -97,8 +97,8 @@ The adapter lowers them in three ways:
 
 One LOAD4 reads the word at the index clamped to the array; the draw's CB0 copy
 holds the words first. Its fetch keeps `.skipinv` in task-uniform code, the only
-measured form. So a program whose branch condition reads such a word keeps its
-arrays as selects.
+measured form, so a branch condition may not read it:
+[arrays a branch condition reads](#arrays-a-branch-condition-reads).
 
 ### If-else trees
 
@@ -246,9 +246,58 @@ Dwords read as integers or Booleans stay in SA (the copy holds raw bits; SA
 words convert at the upload).
 
 A fetched dword in a branch condition (one the registers have no room
-for) is refused (the fetch skips invalid instances). An indexed uniform one reads is instead adapted
-again as selects among direct reads of its array (at most 192 elements, the last the default;
-`nir_uniform_selects.h`, which the fragment backend shares).
+for) is refused (the fetch skips invalid instances).
+
+### Arrays a branch condition reads
+
+A fetch leaves an invalid instance's register as it was, and a task-uniform branch could take that
+register. So an indexed array a branch condition is computed from is read as selects among direct
+reads of its elements, which are SA registers or literals (at most 192 elements, the last the
+default; `nir_uniform_selects.h`, which the fragment backend shares).
+
+A shader has up to three programs, and each draw layout takes the first that links for it:
+
+1. the shorter program (`sgx535_nir_vertex_ir_shorter`), if there is one: only the uniforms the
+   conditions read are selects, found after the optimizer, so an if that became selects does not
+   count. Constant tables become [if-else trees](#if-else-trees) only when the program is refused or
+   does not link with them fetched, all its outputs written and signed 16-bit attributes;
+2. the first program (`sgx535_nir_vertex_ir`): one such read makes every indexed array selects,
+   constant tables included;
+3. the [scratch program](#scratch-arrays) of the first one.
+
+The first and the scratch program do not depend on the shorter one, and what a draw asks about the
+shader before the link (inputs, units, passed positions) is answered from the first. So a shader or a
+layout they link is linked whatever becomes of the shorter program.
+
+When the first program is refused, the shorter one takes its place, but only if it links with the
+varyings its fragment shader reads, in the shortest form a draw may have (colours not clamped, any
+element width). Otherwise every draw would be skipped, so the first refusal stands and
+`glLinkProgram` can fail with it. The varyings are known only for a shader linked together with its
+fragment shader, whose link leaves the components it reads. The program of any other shader (linked
+alone, or before fixed-function fragments), or of one that samples a texture, is taken unchecked.
+
+The shorter program is kept only when it has fewer IR instructions than the first, its loops cost no
+more, and it reads the same inputs and units. An array of a few elements often gives none: its fetch
+takes more instructions than its selects. It costs more compiles, for these shaders alone: one, or
+two when the constant tables are tried as trees; up to four when the first program is refused or uses
+scratch, as the shorter one is then tried in scratch too. Each is repeated when it runs out of
+registers or constants.
+
+An index outside its array is undefined in GLSL. It may read another element than the first program
+would: selects give the last element, a fetch the nearest.
+
+Its selects also take the stride of a loop's phi (`affine_through_phi`): Mesa turns a multiplied loop
+index into a phi of its own, and without the stride every dword in reach is an element. A shader
+whose first program lacks such a stride gets a shorter program for that too. The fragment backend
+does not use these strides.
+
+How to check: `vertex_shorter_link` and `vertex_replacement_link` in `test_blitter_fs.c`,
+`loop_selects` and `bounded_phi_selects` in `test_shader_indices.c`, and the `vs-lights*.vert`,
+`vs-skin*.vert` and `vs-index-bounded.vert` programs of `tests/compiler` in the
+[fs-pins gate](../../development/tests.md#fs-pins-gate).
+
+On a GMA 500 a scene of 20,000 vertices with one or eight lights takes 29 to 43 % of its earlier
+time. Not measured: a fetch without `.skipinv`, which could leave these arrays in memory.
 
 ### Indexed integer and Boolean uniforms
 

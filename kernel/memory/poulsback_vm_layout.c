@@ -81,12 +81,11 @@ int poulsback_vm_span_ok(sgx535_u32 vm_class, sgx535_u64 va, sgx535_u64 size)
 	return 1;
 }
 
-enum poulsback_vm_status poulsback_vm_pte(sgx535_u64 phys, int snooped, sgx535_u32 *word)
+enum poulsback_vm_status poulsback_vm_pte(sgx535_u64 phys, sgx535_u32 bits, sgx535_u32 *word)
 {
 	if ((phys % POULSBACK_VM_PAGE) || phys >> 32)
 		return POULSBACK_VM_BAD_ADDRESS;
-	*word = (sgx535_u32)phys | POULSBACK_VM_PTE_VALID |
-		(snooped ? POULSBACK_VM_PTE_SNOOPED : 0);
+	*word = (sgx535_u32)phys | POULSBACK_VM_PTE_VALID | bits;
 	return POULSBACK_VM_OK;
 }
 

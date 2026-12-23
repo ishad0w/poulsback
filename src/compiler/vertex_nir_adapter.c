@@ -1840,6 +1840,19 @@ static void output_inputs(nir_function_impl *impl, struct sgx535_vertex_nir_prog
     p->other_inputs = other | condition;
 }
 
+/* How an attempt reads its indexed arrays. An integer uniform is always selects. */
+enum array_reads {
+    ARRAYS_FETCHED,    /* uniforms and constant tables from the draw's copy */
+    ARRAYS_CONDITIONS, /* the uniforms a branch condition is computed from as selects */
+    ARRAYS_TABLES,     /* the constant tables too */
+    ARRAYS_SELECTS,    /* every array */
+};
+/* STRIDES: selects take a loop's stride. LOCAL: the arrays a non-constant index reaches in the
+ * scratch area. */
+struct attempt {
+    enum array_reads arrays;
+    bool strides, local;
+};
 /* An attempt's SA table: BUDGET in (work.budget); out, EXCESS constants it lacked room for, WORDS
  * CB0 dwords it asked SA for, and whether it asked for the copy's mask, which a fetch needs. */
 struct sa_account {
@@ -1848,7 +1861,7 @@ struct sa_account {
 };
 static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
                                            struct sgx535_vertex_nir_program *out,
-                                           bool generic_registers, bool memory, bool local,
+                                           bool generic_registers, struct attempt attempt,
                                            struct sa_account *account)
 {
     struct work w = {.p = out,
@@ -1883,16 +1896,17 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
              nir_var_shader_out);
     NIR_PASS(_, s, nir_lower_global_vars_to_local);
     NIR_PASS(_, s, nir_lower_vars_to_ssa);
-    /* Indexed uniforms read as integers become selects, as the copy holds raw bits; without memory
-     * all of them do. */
-    if (memory)
+    /* The copy holds raw bits, so indexed uniforms read as integers become selects. */
+    if (attempt.arrays < ARRAYS_TABLES)
         NIR_PASS(_, s, arrays_to_memory, out->memory, &out->memory_words,
                  SGX535_VERTEX_MAX_MEMORY_WORDS);
     bool trees = false;
-    NIR_PASS(trees, s, uniform_selects, !memory);
+    NIR_PASS(trees, s, uniform_selects,
+             attempt.arrays == ARRAYS_SELECTS ? READS_ALL : READS_INTEGER, attempt.strides,
+             &out->unused_strides);
     /* Only arrays the trees could not hold bring a program here, so no array to move is a
      * refusal. */
-    if (local) {
+    if (attempt.local) {
         unsigned words = 0;
         NIR_PASS(_, s, arrays_to_local, &words);
         if (!words || !sgx535_use_local_stride_in_range(4u * words)) {
@@ -1932,6 +1946,13 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
             NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
             optimize(s);
         }
+    }
+    /* The conditions left are the program's branches: an if made of selects reads any word. */
+    if (attempt.arrays == ARRAYS_CONDITIONS || attempt.arrays == ARRAYS_TABLES) {
+        bool chosen = false;
+        NIR_PASS(chosen, s, uniform_selects, READS_CONDITION, attempt.strides, NULL);
+        if (chosen)
+            optimize(s);
     }
     /* After unrolling: loop analysis reads integer counters. */
     if (!integers_as_floats(&w, s)) {
@@ -1996,16 +2017,15 @@ static bool constants_refused(enum sgx535_vertex_status status,
  * includes the mask a spill adds; a repeat settles any difference. */
 static enum sgx535_vertex_status vertex_spill(const struct nir_shader *source,
                                               struct sgx535_vertex_nir_program *out,
-                                              bool generic_registers, bool memory, bool local)
+                                              bool generic_registers, struct attempt attempt)
 {
     struct sa_account account = {.budget = UINT32_MAX};
-    enum sgx535_vertex_status status =
-        vertex_ir(source, out, generic_registers, memory, local, &account);
+    enum sgx535_vertex_status status = vertex_ir(source, out, generic_registers, attempt, &account);
     if (!constants_refused(status, out))
         return status;
     account.budget = COUNTING;
-    for (unsigned attempt = 0; attempt < 4u; attempt++) {
-        status = vertex_ir(source, out, generic_registers, memory, local, &account);
+    for (unsigned k = 0; k < 4u; k++) {
+        status = vertex_ir(source, out, generic_registers, attempt, &account);
         const uint32_t lacking =
             account.excess + (account.budget == COUNTING && !account.mask ? 1u : 0u);
         if (!constants_refused(status, out) || !account.excess || account.words < lacking)
@@ -2015,20 +2035,34 @@ static enum sgx535_vertex_status vertex_spill(const struct nir_shader *source,
     return status;
 }
 
+/* The attempt again when its STATUS is too many registers: allocated by liveness within the same
+ * temporaries. */
+static enum sgx535_vertex_status retry_registers(enum sgx535_vertex_status status,
+                                                 const struct nir_shader *source,
+                                                 struct sgx535_vertex_nir_program *out,
+                                                 struct attempt attempt)
+{
+    if (status != SGX535_VERTEX_UNSUPPORTED || !out->refusal || strcmp(out->refusal, "registers"))
+        return status;
+    return vertex_spill(source, out, true, attempt);
+}
+
 static enum sgx535_vertex_status vertex_attempts(const struct nir_shader *source,
                                                  struct sgx535_vertex_nir_program *out, bool local)
 {
-    enum sgx535_vertex_status status = vertex_spill(source, out, false, true, local);
-    bool memory = true;
+    struct attempt attempt = {ARRAYS_FETCHED, false, local};
+    enum sgx535_vertex_status status = vertex_spill(source, out, false, attempt);
     /* a branch reads a memory word: the arrays become selects */
-    if (status == SGX535_VERTEX_UNSUPPORTED && out->refusal == memory_condition_refusal) {
-        memory = false;
-        status = vertex_spill(source, out, false, false, local);
+    const bool all_selects =
+        status == SGX535_VERTEX_UNSUPPORTED && out->refusal == memory_condition_refusal;
+    if (all_selects) {
+        attempt.arrays = ARRAYS_SELECTS;
+        status = vertex_spill(source, out, false, attempt);
     }
-    if (status != SGX535_VERTEX_UNSUPPORTED || !out->refusal || strcmp(out->refusal, "registers"))
-        return status;
-    /* too many registers: allocate them by liveness within the same temporaries */
-    return vertex_spill(source, out, true, memory, local);
+    status = retry_registers(status, source, out, attempt);
+    if (status != SGX535_VERTEX_INVALID)
+        out->all_selects = all_selects;
+    return status;
 }
 
 /* The only thing scratch is for; arrays_to_local looks further. */
@@ -2066,5 +2100,46 @@ enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *source,
         status = SGX535_VERTEX_OK;
     }
     free(scratch);
+    return status;
+}
+
+/* Whether P links with every output it writes, up to the coordinates a link takes, for the elements
+ * that cost most: signed halves, unpacked and clamped. A texture read is the unit's own. */
+static bool links_all(const struct sgx535_vertex_nir_program *p)
+{
+    static const struct sgx535_vertex_sampler unit[SGX535_VERTEX_SAMPLERS];
+    uint8_t components[SGX535_VERTEX_INPUTS];
+    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+    uint32_t n = 0;
+    struct sgx535_vertex_code *code = malloc(sizeof(*code));
+    memset(components, 4u | SGX535_VERTEX_PACKED | SGX535_VERTEX_SHORT | SGX535_VERTEX_SIGNED,
+           sizeof(components));
+    for (uint32_t o = 0; o < p->output_count && n < SGX535_VERTEX_TCS; o++)
+        tc[n++] = (struct sgx535_vertex_tc){
+            .location = p->output[o].location,
+            .components = p->output[o].location == SGX535_VERTEX_POINT_SIZE ? 1u : 4u};
+    const bool fits = code && sgx535_vertex_nir_link_forms(p, components, tc, n, 0, unit, code) !=
+                                  SGX535_VERTEX_RANGE;
+    free(code);
+    return fits;
+}
+
+enum sgx535_vertex_status
+sgx535_nir_vertex_ir_shorter(const struct nir_shader *source,
+                             const struct sgx535_vertex_nir_program *first, bool scratch,
+                             struct sgx535_vertex_nir_program *out)
+{
+    struct attempt attempt = {first->all_selects ? ARRAYS_CONDITIONS : ARRAYS_FETCHED, true,
+                              scratch};
+    enum sgx535_vertex_status status;
+    if (!first->all_selects && !first->unused_strides)
+        return SGX535_VERTEX_UNSUPPORTED;
+    status = retry_registers(vertex_spill(source, out, false, attempt), source, out, attempt);
+    /* A condition may read a constant table, and one that is fetched may not fit. */
+    if (first->all_selects && out->memory_words &&
+        (status == SGX535_VERTEX_UNSUPPORTED || (status == SGX535_VERTEX_OK && !links_all(out)))) {
+        attempt.arrays = ARRAYS_TABLES;
+        status = retry_registers(vertex_spill(source, out, false, attempt), source, out, attempt);
+    }
     return status;
 }
