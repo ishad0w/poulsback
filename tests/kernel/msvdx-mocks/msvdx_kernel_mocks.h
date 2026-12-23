@@ -169,9 +169,10 @@ static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
     (void)dev;
     return &mock_dev_priv;
 }
-static bool mock_lincroft;
+static bool mock_lincroft, mock_tnc;
 #define IS_PSB(dev) ((void)(dev), !mock_lincroft)
 #define IS_MRST(dev) ((void)(dev), mock_lincroft)
+#define IS_TNC(dev) ((void)(dev), mock_tnc)
 static inline int psb_msvdx_power(struct drm_device *dev, bool on)
 {
     (void)dev;

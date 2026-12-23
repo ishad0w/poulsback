@@ -1389,6 +1389,16 @@ Physical display setup uses gma500's OpRegion/VBT parsing and KMS mode selection
 - Keep the raw update data, runtime VBT and cached connector EDID as separate inputs.
 - Do not replace the selected mode with a timing from an offline ROM template.
 
+A panel with no EDID, VBT or GCT mode (as on Tunnel Creek boards whose vendor driver kept the
+timings in its own configuration) gets its mode from the kernel's EDID firmware loader, not from a
+driver option: `video=LVDS-1:e` forces the connector on, so `drm_get_edid` skips the DDC presence
+probe, and `drm.edid_firmware=LVDS-1:edid/<panel>.bin` returns the blob from `/lib/firmware/edid/`
+before any bus read (`CONFIG_DRM_LOAD_EDID_FIRMWARE`, enabled in the kernel configuration). The
+LVDS setup takes the blob's preferred detailed timing as the panel's fixed mode, at the clock the
+PLL reaches (HW-GMA600-010). When the module loads from the initramfs, the blob must be there too.
+On Tunnel Creek the LVDS EDID is read only on the LPC GPIO bus (HW-TNC-002), so the loader's blob
+is used only when that bus exists (the LPC bridge's GPIO base is set).
+
 ### GTT and stolen memory
 
 Firmware's display GTT and stolen-memory setup do not establish an SGX address space. The

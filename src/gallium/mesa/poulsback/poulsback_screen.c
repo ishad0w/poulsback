@@ -49,7 +49,7 @@ static const char *name(struct pipe_screen *s)
     if (s->caps.vendor_id == 0x8086) {
         if (s->caps.device_id == 0x8108 || s->caps.device_id == 0x8109)
             return "Intel(R) GMA 500 (PowerVR SGX535) Poulsback";
-        if (s->caps.device_id >= 0x4100 && s->caps.device_id <= 0x4107)
+        if (s->caps.device_id >= 0x4100 && s->caps.device_id <= 0x4108)
             return "Intel(R) GMA 600 (PowerVR SGX535) Poulsback";
     }
     return "poulsback";

@@ -57,7 +57,7 @@ sleep_refused() {
 driver_missing() {
     for device in /sys/bus/pci/devices/*; do
         case "$(cat "$device/vendor" "$device/device" 2> /dev/null | tr '\n' ' ')" in
-            "0x8086 0x8108 " | "0x8086 0x8109 " | "0x8086 0x410"[0-7]" ")
+            "0x8086 0x8108 " | "0x8086 0x8109 " | "0x8086 0x410"[0-8]" ")
                 driver=$(readlink "$device/driver" 2> /dev/null) || return 0
                 test "${driver##*/}" = poulsback || return 0
                 ;;

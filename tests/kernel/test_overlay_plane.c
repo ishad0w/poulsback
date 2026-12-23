@@ -646,10 +646,15 @@ static void test_init(void)
     check_listed_properties();
     teardown(false);
 
-    /* Neither chip: no plane. A refused registration frees everything. */
+    /* Neither chip, or Tunnel Creek (HW-TNC-004): no plane. A refused registration frees
+     * everything. */
     memset(&psb, 0, sizeof(psb));
     poulsback_overlay_init(dev);
     CHECK(!ovl_plane(dev) && mock_allocs == 0);
+    dev->mrst = dev->tnc = true;
+    poulsback_overlay_init(dev);
+    CHECK(!ovl_plane(dev) && mock_allocs == 0);
+    memset(&psb, 0, sizeof(psb));
     memset(&psb, 0, sizeof(psb));
     dev->psb = true;
     dev->plane_init_fail = true;

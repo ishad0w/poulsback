@@ -213,6 +213,19 @@ and device.
 | <a id="hw-gma600-015"></a>HW-GMA600-015 | Q550/C overlay under single-pipe FIFO policy | T | [Display](../hardware/display.md#oak-trail-display-fifo) |
 | <a id="hw-gma600-016"></a>HW-GMA600-016 | Q550/C overlay reset by display island cycle | T | [Display](../hardware/display.md#oak-trail-overlay-recovery) |
 
+### Tunnel Creek (GMA 600, `8086:4108`)
+
+| ID | Claim | Evidence | Details |
+| --- | --- | --- | --- |
+| <a id="hw-tnc-001"></a>HW-TNC-001 | A GTT root of 0 left by firmware | B | [Platforms](../hardware/platforms.md#hw-tnc-001) |
+| <a id="hw-tnc-002"></a>HW-TNC-002 | Display split over two PCI functions; LVDS DDC on the LPC GPIO pair | B | [Platforms](../hardware/platforms.md#hw-tnc-002) |
+| <a id="hw-tnc-003"></a>HW-TNC-003 | Core clock from the fuse SKU; Poulsbo's power code | B | [Platforms](../hardware/platforms.md#hw-tnc-003) |
+| <a id="hw-tnc-004"></a>HW-TNC-004 | Device 3 identity; no ASLE, plane rotation or overlay plane | B | [Platforms](../hardware/platforms.md#hw-tnc-004) |
+| <a id="hw-tnc-005"></a>HW-TNC-005 | A driver-owned GTT without stolen memory | B | [Platforms](../hardware/platforms.md#hw-tnc-005) |
+| <a id="hw-tnc-006"></a>HW-TNC-006 | LVDS port word, panel unlock and power down on reset | B | [Platforms](../hardware/platforms.md#hw-tnc-006) |
+| <a id="hw-tnc-007"></a>HW-TNC-007 | Display arbitration, priority and watermarks | B | [Platforms](../hardware/platforms.md#hw-tnc-007) |
+| <a id="hw-tnc-008"></a>HW-TNC-008 | Device 3's GMBUS and the SDVO receiver's identity | B | [Platforms](../hardware/platforms.md#hw-tnc-008) |
+
 ## MSVDX boundary
 
 | ID | Claim | Evidence | Details |

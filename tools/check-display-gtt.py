@@ -171,12 +171,17 @@ def write_oaktrail_pm_fixture(stage, output):
                 "oaktrail_sgx_clocks",
                 "oaktrail_sgx_island",
                 "oaktrail_sgx_power",
+                "tnc_chip_setup",
             )
         )
     )
+    lvds = (stage / "oaktrail_lvds.c").read_text()
     (output / "oaktrail-lvds-power.current.inc").write_text(
-        function((stage / "oaktrail_lvds.c").read_text(), "oaktrail_lvds_set_power")
+        function(lvds, "oaktrail_lvds_set_power")
     )
+    (output / "tnc-lvds.current.inc").write_text(function(lvds, "tnc_lvds_port"))
+    crtc = (stage / "oaktrail_crtc.c").read_text()
+    (output / "tnc-dsparb.current.inc").write_text(function(crtc, "tnc_dsparb"))
     bases = re.findall(r"(?m)^#define Q550_(?:APM|OSPM)_BASE[^\n]+", oaktrail)
     if len(bases) != 2:
         raise ValueError("Missing Q550 PUnit base definitions")
@@ -207,6 +212,7 @@ def write_probe_takeover_fixture(stage, output):
             "psb_drv.h",
             (
                 "IS_MRST",
+                "IS_TNC",
                 "PSB_VDC_OFFSET",
                 "PSB_VDC_SIZE",
                 "PSB_SGX_SIZE",
@@ -335,6 +341,10 @@ def main():
         "".join(line for line in gtt.splitlines(keepends=True) if not line.startswith("#include "))
     )
     (output / "gtt-struct.current.inc").write_text(structure.group(0) + "\n")
+    tnc = re.findall(r"(?m)^#define IS_TNC\(drm\)[^\n]+", (stage / "psb_drv.h").read_text())
+    if len(tnc) != 1:
+        raise ValueError("Missing Tunnel Creek identity")
+    (output / "chip-tnc.current.inc").write_text(tnc[0] + "\n")
     (output / "gem-stolen.current.inc").write_text(function(gem, "psb_gem_mm_populate_stolen"))
     (output / "gem-init.current.inc").write_text(function(gem, "psb_gem_mm_init"))
     (output / "sleep-pci-defines.current.inc").write_text(
@@ -520,8 +530,16 @@ def main():
     # says (Oak Trail reads them through the GTT), and nothing but the console joins them there:
     # the stage's only stolen psb_gem_create calls are these two, the cursor's unconditional.
     pipes = [
-        re.findall(r"(?m)^\t\.pipes = (\d+),$", (stage / name).read_text())
-        for name in ("psb_device.c", "oaktrail_device.c")
+        re.findall(r"(?m)^\t\.pipes = (\d+),$", "".join(body))
+        for name, ops in (
+            ("psb_device.c", "psb_chip_ops"),
+            ("oaktrail_device.c", "oaktrail_chip_ops"),
+        )
+        for body in [
+            re.findall(
+                rf"(?ms)^const struct psb_ops {ops} = {{\n(.*?)^}};", (stage / name).read_text()
+            )
+        ]
     ]
     if (
         any(len(found) != 1 for found in pipes)

@@ -643,7 +643,7 @@ struct drm_device {
     struct drm_dentry_owner *primary;
     struct drm_plane *planes[4];
     unsigned nplanes;
-    bool psb, mrst, plane_init_fail;
+    bool psb, mrst, tnc, plane_init_fail;
     /* The current master (NULL: none) under its mutex. */
     void *master;
     struct mutex master_mutex;
@@ -1066,6 +1066,7 @@ static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 }
 #define IS_PSB(dev) ((dev)->psb)
 #define IS_MRST(dev) ((dev)->mrst)
+#define IS_TNC(dev) ((dev)->tnc)
 
 /* Display users and power references are counted; each can be refused. The gate is power.c's
  * gma_display_get (a patched gma500 file the host suites cannot compile): closed for system sleep

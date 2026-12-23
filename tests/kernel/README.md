@@ -66,7 +66,8 @@ These need a staged kernel build or the locked Linux source:
   CPU boundaries here; the engine suite above covers their implementation.
   The same check runs [test_lvds_init.c](test_lvds_init.c): Poulsbo's LVDS init with
   and without a panel mode, its LVDSBLC_B backlight bus deleted on the error path
-  with no pointer left for the unload's delete.
+  with no pointer left for the unload's delete, and Oak Trail's and Tunnel Creek's (EDID on the
+  GPIO bus alone, HW-TNC-002) LVDS init.
   And [test_probe_takeover.c](test_probe_takeover.c): the probe and load remove the firmware
   framebuffer and vgacon only after the SGX identity gate passed (once each, before the fbdev
   console); a refusal or earlier failure unwinds with the console kept, a failed removal fails

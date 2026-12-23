@@ -23,6 +23,7 @@ typedef uint64_t u64;
 typedef uint16_t u16;
 typedef uint8_t u8;
 #define __iomem
+#define __force
 #define PAGE_SHIFT 12
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
 #define PAGE_MASK (~(PAGE_SIZE - 1))
@@ -150,6 +151,7 @@ struct resource {
 struct pci_dev {
     struct device dev;
     struct drm_device *drm;
+    u16 device;
     struct resource resource[6];
     resource_size_t length[6];
     unsigned int pm_cap;
@@ -206,6 +208,8 @@ struct drm_psb_private {
     unsigned long vram_stolen_size;
     void *vram_addr;
     struct mutex mmap_mutex;
+    struct page *tnc_gtt_table;
+    unsigned int tnc_gtt_order;
     resource_size_t vdc_phys_start;
     u32 apm_base, ospm_base;
     struct {
@@ -241,6 +245,11 @@ static unsigned int config_reads, config_writes, mmio_reads, mmio_writes;
 static int pm_suspend_target_state;
 static u16 gmch;
 static u32 pgetbl;
+static struct page owned_page;
+static bool owned_alloc_error, owned_uc, owned_uc_error;
+static unsigned int owned_allocs, owned_frees, owned_wb, owned_order, owned_uc_pages;
+static u32 owned_pgetbl_at_free;
+static size_t owned_writes_at_root;
 static bool post_read, table_locked, expect_clear_lock;
 static unsigned int checks;
 static unsigned int restore_calls, irq_calls, power_calls;
@@ -467,6 +476,7 @@ static void register_write(struct drm_psb_private *p, u32 value, u32 where)
 {
     CHECK(p == &owner && where == PSB_PGETBL_CTL);
     mmio_writes++;
+    owned_writes_at_root = writes;
     if (!sleep_model.root_write_ignored)
         pgetbl = value;
     if (sleep_model.root_enable_ignored)
@@ -499,6 +509,7 @@ static void iounmap(void *ptr)
 static void iowrite32(u32 value, u32 *where)
 {
     CHECK(allocation && where >= allocation + 1 && where <= allocation + capacity);
+    CHECK(!owned_allocs || owned_uc);
     CHECK(sleep_io || !post_read);
     CHECK(table_locked || !expect_clear_lock);
     *where = value;
@@ -522,6 +533,70 @@ static u32 ioread32(const u32 *where)
     return *where ^ (sleep_io && corrupt_sleep_read ? 1U : 0U);
 }
 
+/* HW-TNC-005: the owned table's RAM: one order-sized block, zeroed, whose
+ * cache mode and release order the tests record. */
+#define GFP_KERNEL 0
+#define __GFP_ZERO 2U
+#define dev_info(...) message(__VA_ARGS__)
+static __attribute__((unused)) unsigned int get_order(resource_size_t bytes)
+{
+    unsigned int order = 0;
+    while (((resource_size_t)PAGE_SIZE << order) < bytes)
+        order++;
+    return order;
+}
+static __attribute__((unused)) struct page *alloc_pages(unsigned int gfp, unsigned int order)
+{
+    size_t i;
+    CHECK(gfp == (GFP_KERNEL | __GFP_ZERO) && !allocation);
+    owned_allocs++;
+    if (owned_alloc_error)
+        return NULL;
+    owned_order = order;
+    capacity = (PAGE_SIZE << order) / sizeof(u32);
+    allocation = malloc((capacity + 2) * sizeof(u32));
+    CHECK(allocation);
+    allocation[0] = allocation[capacity + 1] = 0xdeadbeefU;
+    for (i = 1; i <= capacity; i++)
+        allocation[i] = 0;
+    return &owned_page;
+}
+static __attribute__((unused)) resource_size_t page_to_phys(struct page *p)
+{
+    CHECK(p == &owned_page);
+    return (resource_size_t)p->pfn << PAGE_SHIFT;
+}
+static __attribute__((unused)) void *page_address(struct page *p)
+{
+    CHECK(p == &owned_page && allocation);
+    return allocation + 1;
+}
+static __attribute__((unused)) int set_pages_uc(struct page *p, unsigned int pages)
+{
+    CHECK(p == &owned_page && pages == 1U << owned_order && !writes);
+    owned_uc_pages = pages;
+    if (owned_uc_error)
+        return -EINVAL;
+    owned_uc = true;
+    return 0;
+}
+static __attribute__((unused)) int set_pages_wb(struct page *p, unsigned int pages)
+{
+    CHECK(p == &owned_page && pages == 1U << owned_order);
+    owned_wb++;
+    owned_uc = false;
+    return 0;
+}
+static __attribute__((unused)) void __free_pages(struct page *p, unsigned int order)
+{
+    CHECK(p == &owned_page && order == owned_order && allocation && !owned_uc);
+    owned_frees++;
+    owned_pgetbl_at_free = pgetbl;
+    free(allocation);
+    allocation = NULL;
+}
+
+#include "chip-tnc.current.inc"
 #include "gtt.current.inc"
 #include "gem-stolen.current.inc"
 
@@ -1344,7 +1419,6 @@ struct sgx535_epoch_snapshot {
 #define IS_MRST(dev) (sleep_model.unsupported || sleep_model.oaktrail)
 #define IS_PSB(dev) (!IS_MRST(dev))
 #define THIS_MODULE (&sleep_model)
-#define GFP_KERNEL 0
 #define SGX535_EPOCH_PM 4
 #define drm_err(...) message(__VA_ARGS__)
 #define drm_info(...) message(__VA_ARGS__)
@@ -4160,6 +4234,134 @@ static void display_retire_dates(void)
     CHECK(poulsback_display_psb_retire(&old) == -EIO && old.mapped);
 }
 
+/* HW-TNC-001/005: a 4108 whose firmware left the root 0 gets a table the
+ * driver owns (here 64 table pages for a 256 MiB aperture, in RAM at
+ * 0x2d7c0000): filled with the scratch PTE while uncached, then the root
+ * alone, read back; unload restores the firmware's words before the free. */
+static void owned_reset(u32 firmware_word)
+{
+    reset(256, 64);
+    host_pci.device = 0x4108;
+    pgetbl = firmware_word;
+    owned_page.pfn = 0x2d7c0U;
+    owned_alloc_error = owned_uc = owned_uc_error = false;
+    owned_allocs = owned_frees = owned_wb = owned_order = owned_uc_pages = 0;
+    owned_pgetbl_at_free = 0xffffffffU;
+    owned_writes_at_root = 0;
+    wc_maps = 0;
+    sleep_model.stolen = 0x1e000000U;
+    sleep_model.root_write_ignored = false;
+}
+static void owned_table_refusal(void)
+{
+    /* Before any write: bad table BAR sizes, no memory, RAM above 4 GiB, an
+     * aperture the table cannot cover, cache mode or GC failures. */
+    static const unsigned int bad_pages[] = {0, 129};
+    unsigned int i;
+    for (i = 0; i < ARRAY_SIZE(bad_pages); i++) {
+        owned_reset(0);
+        host_pci.length[PSB_GTT_RESOURCE] = (resource_size_t)bad_pages[i] << PAGE_SHIFT;
+        CHECK(psb_gtt_init(&owner.dev) == -ENODEV && !owned_allocs);
+        CHECK(!config_writes && !mmio_writes && !writes && !owner.gtt_mutex.initialized);
+    }
+    /* An unassigned table or aperture BAR: no stand-in sizes the table. */
+    for (i = 0; i < 3; i++) {
+        owned_reset(0);
+        if (i == 0)
+            host_pci.resource[PSB_GTT_RESOURCE].start = 0;
+        else if (i == 1)
+            host_pci.resource[PSB_GATT_RESOURCE].start = 0;
+        else
+            host_pci.length[PSB_GATT_RESOURCE] = 0;
+        CHECK(psb_gtt_init(&owner.dev) == -ENODEV && !owned_allocs);
+        CHECK(!config_writes && !mmio_writes && !writes && !owner.gtt_mutex.initialized);
+    }
+    owned_reset(0);
+    owned_alloc_error = true;
+    CHECK(psb_gtt_init(&owner.dev) == -ENOMEM && owned_allocs == 1);
+    CHECK(!config_writes && !mmio_writes && !writes && !owner.gtt_mutex.initialized);
+    owned_reset(0);
+    owned_page.pfn = 0xfffc1U; /* the last of 64 pages would cross 4 GiB */
+    CHECK(psb_gtt_init(&owner.dev) == -ENODEV && owned_frees == 1 && !allocation);
+    CHECK(!config_writes && !mmio_writes && !writes && !owned_uc_pages);
+    owned_reset(0);
+    host_pci.length[PSB_GATT_RESOURCE] <<= 1; /* 512 MiB needs 128 table pages */
+    host_pci.resource[PSB_GATT_RESOURCE].end = 0x40000000 + host_pci.length[PSB_GATT_RESOURCE] - 1;
+    CHECK(psb_gtt_init(&owner.dev) == -EINVAL && owned_frees == 1 && !allocation);
+    CHECK(!config_writes && !mmio_writes && !writes && !owned_uc_pages);
+    owned_reset(0);
+    owned_uc_error = true;
+    CHECK(psb_gtt_init(&owner.dev) == -EINVAL && owned_frees == 1 && owned_wb == 1);
+    CHECK(!config_writes && !mmio_writes && !writes);
+    owned_reset(0);
+    config_write_error = 1;
+    CHECK(psb_gtt_init(&owner.dev) == -EIO && owned_frees == 1 && owned_wb == 1);
+    CHECK(!mmio_writes && !owner.gtt_map && !owner.tnc_gtt_table && gmch == 0x50);
+    config_write_error = 0;
+    /* The root does not stick: no further write, the table stays allocated. */
+    owned_reset(0);
+    sleep_model.root_write_ignored = true;
+    CHECK(psb_gtt_init(&owner.dev) == -ENODEV);
+    CHECK(mmio_writes == 1 && config_writes == 1 && pgetbl == 0 && !owned_frees && allocation);
+    CHECK(owned_uc && !owner.gtt_map && !owner.tnc_gtt_table && !owner.gtt_mutex.initialized);
+    free(allocation);
+    allocation = NULL;
+    sleep_model.root_write_ignored = false;
+}
+static void tnc_owned_table(void)
+{
+    static const u32 words[] = {0, _PSB_PGETBL_ENABLED, 0xffeU};
+    u32 expected = psb_gtt_mask_pte(scratch.pfn, PSB_MMU_CACHED_MEMORY);
+    unsigned int i;
+    size_t j;
+    for (i = 0; i < ARRAY_SIZE(words); i++) {
+        owned_reset(words[i]);
+        CHECK(psb_gtt_init(&owner.dev) == 0);
+        CHECK(owned_allocs == 1 && owned_order == 6 && owned_uc_pages == 64 && owned_uc);
+        CHECK(!map_calls && owner.tnc_gtt_table == &owned_page && owner.tnc_gtt_order == 6);
+        CHECK(owner.gtt_map == allocation + 1 && capacity == 65536);
+        CHECK(writes == 65536 && owned_writes_at_root == 65536 && mmio_writes == 1);
+        for (j = 0; j < capacity; j++)
+            CHECK(allocation[j + 1] == expected);
+        CHECK(allocation[0] == 0xdeadbeefU && allocation[capacity + 1] == 0xdeadbeefU);
+        CHECK(pgetbl == 0x2d7c0000U && owner.pge_ctl == words[i]);
+        CHECK(gmch == (0x50 | _PSB_GMCH_ENABLED) && owner.gmch_ctrl == 0x50);
+        CHECK(owner.gtt.gtt_phys_start == 0x2d7c0000U && owner.gtt.gatt_pages == 65536);
+        /* No stolen memory behind an owned table: no BSM read, no window, no PTE. */
+        writes = 0;
+        config_reads = 0;
+        CHECK(psb_gem_mm_init(&owner.dev) == 0);
+        CHECK(!config_reads && !wc_maps && !writes && !owner.vram_addr);
+        CHECK(!owner.gtt.stolen_size && !owner.vram_stolen_size && owner.mmap_mutex.initialized);
+        mutex_destroy(&owner.mmap_mutex);
+        psb_gtt_fini(&owner.dev);
+        CHECK(owned_frees == 1 && owned_wb == 1 && owned_pgetbl_at_free == words[i]);
+        CHECK(pgetbl == words[i] && gmch == 0x50 && !owner.tnc_gtt_table && !owner.gtt_map);
+        CHECK(!unmaps && !allocation && !owner.gtt_mutex.initialized);
+    }
+    /* Other IDs: root 0 on 4102 keeps today's path; a firmware root on 4108 too. */
+    owned_reset(0);
+    host_pci.device = 0x4102;
+    CHECK(psb_gtt_init(&owner.dev) == 0);
+    CHECK(!owned_allocs && map_calls == 1 && config_writes == 1 && mmio_writes == 1);
+    CHECK(writes == 65536 && pgetbl == _PSB_PGETBL_ENABLED);
+    release_owner();
+    owned_reset(0x1f000000U);
+    CHECK(psb_gtt_init(&owner.dev) == 0);
+    CHECK(!owned_allocs && map_calls == 1 && pgetbl == (0x1f000000U | _PSB_PGETBL_ENABLED));
+    writes = config_reads = 0;
+    post_read = expect_clear_lock = false; /* populate runs before any user */
+    CHECK(psb_gem_mm_init(&owner.dev) == 0 && config_reads == 1 && wc_maps == 1);
+    CHECK(owner.vram_stolen_size == 0x1000000U - PAGE_SIZE && writes == 4095);
+    release_owner();
+    owned_reset(0x1f000000U);
+    host_pci.device = 0x4102;
+    CHECK(psb_gtt_init(&owner.dev) == 0 && !owned_allocs && map_calls == 1);
+    writes = config_reads = 0;
+    post_read = expect_clear_lock = false; /* populate runs before any user */
+    CHECK(psb_gem_mm_init(&owner.dev) == 0 && config_reads == 1 && wc_maps == 1 && writes == 4095);
+    release_owner();
+}
 int main(int argc, char **argv)
 {
     (void)argv;
@@ -4182,6 +4384,8 @@ int main(int argc, char **argv)
     stolen_probe_bounds();
     invalid_ranges();
     error_paths();
+    owned_table_refusal();
+    tnc_owned_table();
     sleep_prepare_cancel();
     sleep_unsupported_untouched();
     sleep_cancel_before_power();
