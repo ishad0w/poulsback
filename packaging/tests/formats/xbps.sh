@@ -31,7 +31,9 @@ case "$1" in
         mkdir -p "$old/root/etc/profile.d"
         echo '# shipped' > "$old/root$hook"
         cd "$old"
-        xbps-create -A i686 -n poulsback-vaapi-0_1 -s old root
+        # The oldest version the installed kernel package accepts: it refuses the ones before.
+        oldest=$(xbps-query -p conflicts linux-poulsback | sed -n 's/^poulsback-vaapi<//p')
+        xbps-create -A i686 -n "poulsback-vaapi-${oldest}_1" -s old root
         xbps-rindex -a ./*.xbps
         for upgrade in -u -uU; do
             xbps-remove -Fy poulsback-vaapi
