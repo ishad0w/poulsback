@@ -1904,7 +1904,7 @@ static void random_uniforms(Inputs &in)
                                               : bits(rndf(-2.0f, 2.0f));
 }
 
-/* ---- the vertex stage's words ------------------------------------------------------------------ */
+/* ---- the vertex stage's words ---------------------------------------------------------------- */
 /* The constants of VS's program returned last, P, for a draw of four vertices, and its memory: the
  * copy as for the fragment stage, with every uniform dword in it. False: the driver refuses. */
 static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_shader *vs,
@@ -2027,10 +2027,10 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
  * for vec4 attributes and every output NIR stores, ten to a link as a draw has them, the point size
  * in one of its own. Each link's words run on the model for ROUNDS random draws of four vertices,
  * each once with four valid instances and once with one to three invalid ones, whose registers a
- * fetch leaves as they were. The valid instances' outputs must be NIR's. A program that runs per instance has no
- * invalid ones in it; each vertex runs alone. A vertex in which NIR computes a NaN is not compared,
- * and more than half of them is a failure. Not covered: packed attributes, clamped colours, clip
- * planes, texture reads, and whether a program had to run per instance. */
+ * fetch leaves as they were. The valid instances' outputs must be NIR's. A program that runs per
+ * instance has no invalid ones in it; each vertex runs alone. A vertex in which NIR computes a NaN
+ * is not compared, and more than half of them is a failure. Not covered: packed attributes, clamped
+ * colours, clip planes, texture reads, and whether a program had to run per instance. */
 static int vertex_words(const char *name, nir_shader *nir, long most, unsigned rounds, bool print)
 {
     static struct sgx535_vertex_nir_program p;

@@ -84,7 +84,8 @@ condition).
 The same happens to a fragment program that indexes an array of samplers with a uniform: its draws
 are skipped and named (`texture source`). A constant index draws.
 
-A program that draws from a buffer while another of its threads writes into the same buffer can lose
+A draw from a buffer that another thread of the program has mapped waits for the unmap, up to 2 s.
+If the buffer is still mapped then, or the drawing thread itself has it mapped, the program can lose
 its GL context for good: its later drawing fails until it is started again.
 
 A fragment program with more than 64 live scalar temporaries (16 vec4 values) runs only through
@@ -193,7 +194,8 @@ TA job of another address space starts, so one client cannot leave another a cor
 The kernel writes and checks a client's shader code
 ([checked code](../internals/kernel/memory.md#checked-code)), but not its PDS programs or the code
 bank they select. Whether a client can make the GPU run code it did not write this way is not
-measured.
+measured. A GPU write into shader code is stopped only by the page's read-only bit, whose effect is
+not measured either.
 
 ## Sleep and hibernation
 

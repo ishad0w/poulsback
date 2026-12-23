@@ -159,7 +159,8 @@ int poulsback_resource_buffer_initial(const struct pipe_context *, struct pipe_r
  * writes meet no reader queued before:
  * docs/internals/mesa/resources.md#invalidated-buffers. Nothing for another resource. */
 void poulsback_resource_buffer_invalidate(struct pipe_context *, struct pipe_resource *);
-/* The buffer's bytes for reading during the call; -EBUSY while a transfer maps it. */
+/* The buffer's bytes for reading during the call. Another thread's transfer is waited for, up to
+ * 2 s; -EBUSY past that, or at once for the caller's own. */
 int poulsback_resource_buffer_borrow(struct pipe_resource *, const void **out, size_t *bytes);
 /* Buffer storage for the open frame's job; CPU is valid during the draw only. */
 struct poulsback_resource_gpu {
@@ -189,8 +190,8 @@ int poulsback_resource_buffer_read(struct pipe_resource *, uint64_t sequence, si
                                    size_t bytes, struct poulsback_resource_gpu *out);
 /* As poulsback_resource_buffer_get and _borrow, for a vertex fetch that reads only [FIRST, END).
  * Beside open transfers it is served when each of them, of any context, is an unsynchronized
- * write-only map without a whole discard whose box is disjoint from the range; else -EBUSY. A flush
- * of part of a transfer does not shrink its box. */
+ * write-only map without a whole discard whose box is disjoint from the range; else it waits as
+ * _borrow does, or is -EBUSY. A flush of part of a transfer does not shrink its box. */
 int poulsback_resource_buffer_fetch(struct pipe_resource *, uint64_t sequence, uint64_t first,
                                     uint64_t end, struct poulsback_resource_gpu *out);
 int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *, uint64_t first, uint64_t end,

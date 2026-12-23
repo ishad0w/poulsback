@@ -69,7 +69,7 @@ class TestPackages(unittest.TestCase):
         self.assertIn("xorg-video-abi-28", xl_ddx["depends"])
         self.assertIn("xserver-xlibre-video-poulsback", xorg_ddx["conflicts"])
         self.assertIn("xserver-xorg-video-poulsback", xl_ddx["conflicts"])
-        # The kernels an upgrade leaves installed provide an older level: no package refuses them.
+        # An upgrade leaves older kernels installed: no package refuses them.
         for key in (
             "poulsback-mesa",
             "poulsback-vaapi",
@@ -232,7 +232,7 @@ class TestPackages(unittest.TestCase):
 
     def test_kernel_refuses_older_userspace(self):
         """Each target's kernel package refuses every older package that uses the kernel uAPI, and
-        none of the releases since the level was raised."""
+        none of the releases since `kernel_uapi_since`."""
         since = self.spec["kernel_uapi_since"]
         users = [n for n, p in self.spec["packages"].items() if p.get("uses_kernel_uapi")]
         self.assertEqual(

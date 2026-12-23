@@ -338,8 +338,8 @@ static void rename_cases(void)
     destroy(s);
 }
 
-/* A whole discard whose new storage is space that another buffer has filled: with ZERO nothing of it
- * is left, without it the bytes are still there. */
+/* A whole discard whose new storage is space that another buffer has filled: with ZERO nothing of
+ * it is left, without it the bytes are still there. */
 static void rename_zero(void)
 {
     for (unsigned zero = 0; zero < 2; zero++) {

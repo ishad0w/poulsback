@@ -3040,9 +3040,10 @@ static void npot_pot_resample_unit(int fd)
         /* A vertex unit has no USE-side wrap: it reads the same shadow under the same words, as a
          * draw captures it (the fragment units first, one hold of the shadow). The words are the
          * absolute ones of a one-level twiddled 2D: DOUTT0 bias 0 (DADJUST 31), MIPMAPCLAMP 15 (no
-         * mipmapping), mag/min filter (each its own), no mip filter, U/V REPEAT (0) or FLIP (1), R 0; DOUTT1 type
-         * 2D (0), B8G8R8A8 (12), log2 sizes 5 and 5; DOUTT2 the shadow's address. On the vertex unit
-         * MIPMAPCLAMP 15 on a 2D target, and a replace LOD above 0 against it, are new there. */
+         * mipmapping), mag/min filter (each its own), no mip filter, U/V REPEAT (0) or FLIP (1),
+         * R 0; DOUTT1 type 2D (0), B8G8R8A8 (12), log2 sizes 5 and 5; DOUTT2 the shadow's address.
+         * On the vertex unit MIPMAPCLAMP 15 on a 2D target, and a replace LOD above 0 against it,
+         * are new there. */
         static const struct {
             unsigned wrap, min, mag;
             uint32_t word0;
@@ -9993,6 +9994,20 @@ static void frame_use_glue(int fd)
     frame_submits = previous;
 }
 
+static void count_message(void *data, unsigned *id, enum util_debug_type type, const char *format,
+                          va_list args)
+{
+    (void)id, (void)type, (void)format, (void)args;
+    ++*(unsigned *)data;
+}
+static void skipped_clear(struct pipe_context *p, unsigned buffers, uint32_t colors,
+                          uint8_t stencil_mask, const struct pipe_scissor_state *s,
+                          const union pipe_color_union *value, double depth, unsigned stencil)
+{
+    (void)buffers, (void)colors, (void)stencil_mask, (void)s, (void)value, (void)depth;
+    (void)stencil;
+    poulsback_context_outcome(ctx(p), -EOPNOTSUPP, "clear");
+}
 /* Pending clears (docs/internals/mesa/frames.md#pending-clears): a window's whole colour clear
  * that a framebuffer change leaves alone is held, not submitted; a rebind of the window replays
  * it (its frame starts cleared, nothing to load), and each other use renders it first: a flush
@@ -10196,6 +10211,27 @@ static void pending_clears(int fd)
     CHECK(!c->error && c->pending_clears == 1);
     p->destroy(p);
     CHECK(frame_submits == ++jobs);
+
+    /* a held clear that is skipped when its turn comes: GL's debug output hears of it from a
+     * flush, but not from the context's end, when the callback's data may be gone */
+    for (unsigned end = 0; end < 2; end++) {
+        unsigned messages = 0;
+        const struct util_debug_callback debug = {.debug_message = count_message,
+                                                  .data = &messages};
+        p = poulsback_context_create(&screen, NULL, 0);
+        CHECK(p);
+        c = ctx(p);
+        p->set_debug_callback(p, &debug);
+        HOLD();
+        p->clear = skipped_clear;
+        if (!end) {
+            p->flush(p, NULL, 0);
+            CHECK(!c->error && !c->pending_clears && c->skipped == 1 && messages == 1);
+            messages = 0;
+        }
+        p->destroy(p);
+        CHECK(!messages && frame_submits == jobs);
+    }
 
     /* a stopped context (its error set as a failed job sets it) cannot render held clears: each
      * is counted as a dropped frame, never lost unseen */
@@ -14449,8 +14485,9 @@ static void shadow_kind_race(int fd, bool container)
 }
 /* Another thread's open map of a buffer (glBufferSubData in a shared context) makes a draw's reads
  * of it wait until the unmap, also of bytes the map does not touch: the drawing context got -EBUSY
- * and stopped. The map is open before the read starts, and its thread keeps it for 50 ms. The drawing thread's own map refuses at once, and a map that stays open refuses after
- * the wait's limit. */
+ * and stopped. The map is open before the read starts, and its thread keeps it for 50 ms. The
+ * drawing thread's own map refuses at once, and a map that stays open refuses after the wait's
+ * limit. */
 struct buffer_holder {
     struct pipe_context *p;
     struct pipe_resource *r;
@@ -14482,6 +14519,10 @@ static pthread_t buffer_hold(struct buffer_holder *h)
     while (atomic_load(&h->state) < 1)
         usleep(1000);
     return thread;
+}
+static double seconds(const struct timespec *from, const struct timespec *to)
+{
+    return (double)(to->tv_sec - from->tv_sec) + 1e-9 * (double)(to->tv_nsec - from->tv_nsec);
 }
 static void buffer_waits(int fd)
 {
@@ -14539,18 +14580,25 @@ static void buffer_waits(int fd)
         CHECK(cpu && ((const uint32_t *)cpu)[8] == 99);
         CHECK(!pthread_join(thread, NULL));
     }
-    /* this thread's own map: refused at once, whatever another thread's does */
+    /* this thread's own map: refused at once, not after the wait's 2 s, whatever another
+     * thread's does */
     const struct pipe_box box = {.width = 16, .height = 1, .depth = 1};
     struct pipe_transfer *mine = NULL;
     struct poulsback_resource_gpu gpu;
+    struct timespec from, to;
     CHECK(p->buffer_map(p, r, 0, PIPE_MAP_READ, &box, &mine) && mine);
+    clock_gettime(CLOCK_MONOTONIC, &from);
     CHECK(poulsback_resource_buffer_read(r, 0, 0, 16, &gpu) == -EBUSY);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    CHECK(seconds(&from, &to) < 1.5);
     atomic_store(&h.stay, true);
     thread = buffer_hold(&h);
+    clock_gettime(CLOCK_MONOTONIC, &from);
     CHECK(poulsback_resource_buffer_read(r, 0, 0, 16, &gpu) == -EBUSY);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    CHECK(seconds(&from, &to) < 1.5);
     p->buffer_unmap(p, mine);
     /* a map of another thread that does not end */
-    struct timespec from, to;
     clock_gettime(CLOCK_MONOTONIC, &from);
     CHECK(poulsback_resource_buffer_read(r, 0, 0, 16, &gpu) == -EBUSY);
     clock_gettime(CLOCK_MONOTONIC, &to);

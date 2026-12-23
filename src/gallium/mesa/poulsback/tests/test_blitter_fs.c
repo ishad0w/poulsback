@@ -8530,8 +8530,8 @@ static void vertex_array_link(void)
  * integer in dword 0. Beside it a read of float table[READ] at dword 500 (none for 0), LIVE
  * multiplications, all kept to be added at the end, and before that a read of float pair[2] at
  * dword 400, both at that index. The sum goes to TEX0 alone. EXTRA: a texel is added too; or each
- * round adds reads of four float[2] from dword 408 on at the round's number; or a second input is the index of a read of
- * float one[1] at dword 460, which selects do not need. */
+ * round adds reads of four float[2] from dword 408 on at the round's number; or a second input is
+ * the index of a read of float one[1] at dword 460, which selects do not need. */
 enum condition_extra {
     CONDITION_PLAIN,
     CONDITION_TEXTURED,

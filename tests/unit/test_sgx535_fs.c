@@ -11353,8 +11353,8 @@ static void color_word_fog(unsigned blend)
             CHECK(f32_max <= bound && gl_max <= bound && alpha_off == 0);
             if (dump)
                 printf(
-                    "%s, fog %s, blend %u (%u instructions, F32 %u): max error vs the F32 program %u, vs "
-                    "GL %u alpha %u\n",
+                    "%s, fog %s, blend %u (%u instructions, F32 %u): max error vs the F32 program "
+                    "%u, vs GL %u alpha %u\n",
                     forms[f].name, modes[mode], blend, word.instruction_count,
                     f32.instruction_count, f32_max, gl_max, alpha_off);
         }

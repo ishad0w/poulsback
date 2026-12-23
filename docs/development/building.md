@@ -1150,7 +1150,7 @@ sudo apt-get install build-essential bc bison dwarves flex libelf-dev libssl-dev
 ```
 
 The [source lock](../../kernel/linux/6.1/sources.lock.json) pins the exact Linux 6.1
-release, 6.1.196: its archive, detached signature and signing key. The build uses the headers and
+release: its archive, detached signature and signing key. The build uses the headers and
 symbols generated from that source and the [configuration](#kernel-configuration).
 
 Each Linux series has one input directory, `kernel/linux/<series>/`: its source lock, the

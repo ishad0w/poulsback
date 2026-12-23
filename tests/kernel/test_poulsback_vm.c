@@ -443,8 +443,8 @@ static void hold_at_store(void)
     vm_kept_maps.counter = vm_kept_pages.counter = vm_kept_spaces.counter = 0;
 }
 
-/* The GPU may only read a CODE BO's pages (PTE bit 2), cached or not; every other class, a scene and
- * the 2D scratch page it may write. */
+/* The GPU may only read a CODE BO's pages (PTE bit 2), cached or not; every other class, a scene
+ * and the 2D scratch page it may write. */
 static void code_read_only(void)
 {
     static const u32 classes[] = {POULSBACK_VM_GENERAL, POULSBACK_VM_PDS, POULSBACK_VM_CODE,

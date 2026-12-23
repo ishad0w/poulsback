@@ -236,7 +236,7 @@ static void init_caps(struct pipe_screen *screen)
     c->invalidate_buffer = true;
     /* buffers map per transfer */
     c->buffer_map_persistent_coherent = false;
-    /* A mapped buffer refuses a vertex fetch unless its transfers spare the fetched bytes
+    /* A mapped buffer delays or refuses a vertex fetch unless its transfers spare the fetched bytes
      * (buffer_cpu_locked in poulsback_resource.c). Without the cap vbo unmaps a display list's
      * internal map after its CPU loopback, so the next replay can fetch it. */
     c->allow_mapped_buffers_during_execution = false;

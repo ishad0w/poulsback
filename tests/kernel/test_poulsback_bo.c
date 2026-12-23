@@ -65,12 +65,14 @@ static long gem_wait_timeout;
      gem_signal ? (long)-ERESTARTSYS                                                               \
      : (cond)   ? (gem_waits_met++, 1L)                                                            \
                 : 0L)
-static u64 gem_now;
+static u64 gem_now, gem_clock_step; /* the step: what each read moves the clock on by */
 static unsigned gem_clock_reads;
 static u64 ktime_get_ns(void)
 {
+    const u64 now = gem_now;
     gem_clock_reads++;
-    return gem_now;
+    gem_now += gem_clock_step;
+    return now;
 }
 /* The debug mask's flags, and the last line printed. */
 bool sgx535_metrics_active, sgx535_engine_active;
@@ -1294,13 +1296,15 @@ static void code_change(void)
 }
 
 /* With no debug category a write reads no clock, prints nothing and counts nothing, refused or not.
- * `submit` names a refused instruction, `metrics` counts what was stored; the refusal stays. */
+ * `submit` names a refused instruction, `metrics` counts what was stored and the time it took; the
+ * refusal stays. */
 static void test_code_debug(void)
 {
     struct poulsback_bo_code_write out;
     u32 h = 0;
     CHECK(create(&dev, &files[0], POULSBACK_BO_CLASS_CODE, 2 * PAGE_SIZE, POULSBACK_BO_CPU_WC,
                  &h) == 0);
+    gem_clock_step = 7000;
     for (u32 mask = 0; mask < 4; mask++) {
         const u32 calls = bo_code_calls;
         const u64 bytes = bo_code_bytes, ns = bo_code_ns;
@@ -1312,7 +1316,7 @@ static void test_code_debug(void)
             code_words[2 * i] = 0x1234U, code_words[2 * i + 1] = CODE_NOP;
         CHECK(code_write(&files[0], h, 0, 2 * PAGE_SIZE, NULL) == 0);
         CHECK(!gem_prints && gem_clock_reads == (count ? 2U : 0U));
-        CHECK(bo_code_calls == calls + count && bo_code_ns == ns &&
+        CHECK(bo_code_calls == calls + count && bo_code_ns == ns + (count ? gem_clock_step : 0) &&
               bo_code_bytes == bytes + (count ? 2 * PAGE_SIZE : 0));
         for (u32 bad = 0; bad < 3; bad++) {
             static const struct {
@@ -1335,6 +1339,7 @@ static void test_code_debug(void)
         }
         CHECK(bo_code_calls == calls + count); /* only what was stored */
     }
+    gem_clock_step = 0;
     mock_debug_mask = 0;
     sgx535_metrics_active = false;
     kfree(code_page.words);

@@ -355,12 +355,13 @@ static u32 engine_model_read(u32 offset)
     mmio_note(offset, v, false);
     return v;
 }
-/* The USE cache at its worst: from an invalidate on it holds all shader code as it was then, whatever
- * is written later at the same addresses. So a pass the host kicks needs an invalidate later than its
- * job's SUBMIT, before which the client wrote the code. And an invalidate needs the vertex tasks idle:
- * none while a TA the host kicked runs, unless DMS_CTRL stops the PDS (a split's renders follow the
- * TA's abort). use_clock orders SUBMITs and invalidates; the kick of a TA names its job. The kicks of
- * a split scene (e->spm), its partial renders among them, are not checked against the SUBMIT. */
+/* The USE cache at its worst: from an invalidate on it holds all shader code as it was then,
+ * whatever is written later at the same addresses. So a pass the host kicks needs an invalidate
+ * later than its job's SUBMIT, before which the client wrote the code. And an invalidate needs the
+ * vertex tasks idle: none while a TA the host kicked runs, unless DMS_CTRL stops the PDS (a split's
+ * renders follow the TA's abort). use_clock orders SUBMITs and invalidates; the kick of a TA names
+ * its job. The kicks of a split scene (e->spm), its partial renders among them, are not checked
+ * against the SUBMIT. */
 static unsigned use_clock, use_inv_at, use_submitted_at[256];
 static u32 use_ta_kicked;
 static void use_cache_write(u32 offset)
@@ -9372,8 +9373,8 @@ static void test_hang_slots(void)
     CHECK(!engine);
 }
 
-/* The MK ended a 3D job and started the one chained behind it, whose fault comes before the host saw
- * the first end: the record names both. */
+/* The MK ended a 3D job and started the one chained behind it, whose fault comes before the host
+ * saw the first end: the record names both. */
 static void test_hang_chained(void)
 {
     struct poulsback_engine *e;
@@ -9531,8 +9532,8 @@ out:
     recover_done();
 }
 
-/* A recovery that fails: its loss becomes "held" with the reset's error, and nothing is read for it.
- * The late report that failed it is counted. */
+/* A recovery that fails: its loss becomes "held" with the reset's error, and nothing is read for
+ * it. The late report that failed it is counted. */
 static void test_hang_recovery_failed(void)
 {
     struct poulsback_engine *e = hang_boot(true);

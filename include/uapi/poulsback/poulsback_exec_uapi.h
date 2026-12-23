@@ -32,7 +32,8 @@ struct poulsback_context_fence {
 /* SUBMIT: one TA -> 3D job of `width` x `height` on a context. The BO list
  * names every buffer the job reads or writes (implicit sync through their
  * reservations), each it writes flagged POULSBACK_SUBMIT_BO_WRITE; a ZLS store
- * base (0x488, 0x490) on a BO without the flag is refused. Each phase lists
+ * base (0x488, 0x490) on a BO without the flag is refused, and so is the flag
+ * on a CODE BO. Each phase lists
  * every register of its fixed register table once (docs/internals/kernel/engine.md);
  * an address register names a BO by 1 + its index in the list (value 0,
  * bo_offset into the BO), a plain one has bo = 0. The kernel adds the scene,

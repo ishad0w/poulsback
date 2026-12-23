@@ -374,8 +374,8 @@ static unsigned maps(void)
 }
 /* An engine's shader code on both kernels. One with BO_CODE_WRITE: the CODE BOs are not mapped, a
  * put is noted for the request and the BO's own bytes stay. An older one: they are mapped, a put
- * goes straight there, and nothing is noted, so no request is ever sent. No map outlives the engine,
- * nor a creation that fails: BO_INFO refused, or no room for the first slot's code. */
+ * goes straight there, and nothing is noted, so no request is ever sent. No map outlives the
+ * engine, nor a creation that fails: BO_INFO refused, or no room for the first slot's code. */
 static void test_kernels(int fd, bool writes)
 {
     static const uint32_t nop[2] = {0x5a5a5a5au, 0xf8000140u};

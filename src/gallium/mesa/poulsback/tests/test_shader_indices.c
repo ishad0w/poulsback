@@ -278,9 +278,9 @@ static void uniform_selects_reach(void)
 
 /* Reads in a loop, as Mesa leaves them: the index is no product but a phi of its own, byte 16
  * and 32 more each round (even forms), or 32 times the next round's number (odd ones). The selects
- * are the elements of that stride, not every dword, which they are when the strides are left unused.
- * With READS_CONDITION only the table the loop's condition reads becomes selects, up to 192
- * elements. */
+ * are the elements of that stride, not every dword, which they are when the strides are left
+ * unused. With READS_CONDITION only the table the loop's condition reads becomes selects, up to
+ * 192 elements. */
 static void loop_selects(void)
 {
     for (unsigned form = 0; form < 6u; form++) {

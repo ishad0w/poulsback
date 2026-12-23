@@ -24,7 +24,7 @@
  * and an error that stops the context ends the open draw;
  * draw()'s answers to a call's arguments over an open call (indirect, instanced or no list
  * primitive, no vertex, a span past 32 bits); the context flags creation takes (robust buffer
- * access) and refuses; the message of a skipped draw to GL's debug output, once per reason;
+ * access) and refuses; the message of a skipped draw or blit to GL's debug output, once per reason;
  * a state change that bypasses ctx stops a self-check build; the buffer map hooks (an
  * unsynchronized map keeps the draw open unless it reads the buffer, any other ends it; no open
  * call is drawn from bytes an open transfer maps), invalidate_resource and flush_resource draw the
@@ -1531,9 +1531,9 @@ static void take_message(void *data, unsigned *id, enum util_debug_type type, co
     vsnprintf(message.text, sizeof(message.text), fmt, args);
 }
 /* GL's debug output (set_debug_callback), whose type CONFORMANCE is no GL error to its reader: the
- * first skipped draw of each reason sends one message naming it, however often it repeats and
- * whichever program draws; a drawn call sends none, nor does a context without a callback or one
- * whose callback is taken away; a callback set again hears only of new reasons; and a context
+ * first skipped draw or blit of each reason sends one message naming it, however often it repeats
+ * and whichever program draws; a drawn call sends none, nor does a context without a callback or
+ * one whose callback is taken away; a callback set again hears only of new reasons; and a context
  * sends at most 16. */
 static void debug_messages(struct poulsback_context *c)
 {
@@ -1573,13 +1573,18 @@ static void debug_messages(struct poulsback_context *c)
     CHECK(message.count == 1);
     draw(&c->base, &instanced, 0, NULL, &d, 1);
     CHECK(message.count == 2 && strstr(message.text, "draw skipped: instancing"));
+    for (unsigned k = 0; k < 2; k++) {
+        hooks.base.blit(&c->base, NULL);
+        CHECK(message.count == 3 && message.type == UTIL_DEBUG_TYPE_CONFORMANCE &&
+              !strcmp(message.text, "blit skipped: a blit neither util_blitter nor the CPU takes"));
+    }
     for (unsigned k = 0; k < 40; k++) {
         char why[16];
         snprintf(why, sizeof(why), "reason %u", k % 20);
         c->refusal = why;
         poulsback_context_outcome(c, -EOPNOTSUPP, "draw");
     }
-    CHECK(message.count == 16 && !strcmp(message.text, "draw skipped: reason 13") && !c->error);
+    CHECK(message.count == 16 && !strcmp(message.text, "draw skipped: reason 12") && !c->error);
     c->base.set_debug_callback(&c->base, NULL);
     c->refusal = NULL;
     states[FS].u.fs.skipped = NULL;

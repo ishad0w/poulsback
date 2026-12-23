@@ -543,9 +543,11 @@ int main(void)
     store = mmap(NULL, sizeof(*store), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     CHECK(shared != MAP_FAILED && binary != MAP_FAILED && store != MAP_FAILED &&
           mkdtemp(directory));
-    static const char *const ours[] = {"MESA_SHADER_CACHE_DISABLE", "MESA_GLSL_CACHE_DISABLE",
-                                       "MESA_EXTENSION_OVERRIDE",   "NIR_SKIP",
-                                       "MESA_GLSL_DISABLE_IO_OPT",  "MESA_SHADER_CACHE_MAX_SIZE"};
+    static const char *const ours[] = {"MESA_SHADER_CACHE_DISABLE",   "MESA_GLSL_CACHE_DISABLE",
+                                       "MESA_EXTENSION_OVERRIDE",     "NIR_SKIP",
+                                       "MESA_GLSL_DISABLE_IO_OPT",    "MESA_SHADER_CACHE_MAX_SIZE",
+                                       "MESA_DISK_CACHE_SINGLE_FILE", "MESA_DISK_CACHE_DATABASE",
+                                       "MESA_DISK_CACHE_MULTI_FILE"};
     for (unsigned i = 0; i < ARRAY_SIZE(ours); i++)
         unsetenv(ours[i]);
     setenv("MESA_SHADER_CACHE_DIR", directory, 1);

@@ -23,7 +23,8 @@ void poulsback_file_close(struct drm_device *dev, struct drm_file *file);
 struct poulsback_vm *poulsback_file_vm(struct drm_file *file);
 struct poulsback_exec_file *poulsback_file_exec(struct drm_file *file);
 /* The file's own page of kernel memory, where shader code is checked before it is stored: a client
- * whose memory is slow to read delays only itself. LOCK guards the page, made at the first write. */
+ * whose memory is slow to read delays no other client. LOCK guards the page, made at the first
+ * write. */
 struct poulsback_code_page {
 	struct mutex lock;
 	u32 *words;

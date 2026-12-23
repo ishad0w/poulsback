@@ -17,7 +17,7 @@ SLOT="${PV}"
 KEYWORDS="~x86"
 RESTRICT="test"
 QA_PREBUILT="*"
-# Userspace that speaks an older kernel uAPI cannot stay.
+# Userspace from before `kernel_uapi_since` (packages.json) cannot stay.
 RDEPEND="@KERNEL_CONFLICTS@"
 
 src_install() {
