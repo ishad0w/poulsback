@@ -16,8 +16,9 @@
  * sub-draws (the batch ends before the operation that would pass it), a frame without them is
  * bounded by its window alone. Open draws through the real draw hook: calls of mixed modes of one
  * class with no hook between wait until a hook enters ctx and are then drawn with the state they
- * had, in runs, a sub-draw the shared sequence takes alone keeping it, with the indices of the
- * calls drawn alone; a class change, a user pointer, the open limit and the frame's sub-draw bound;
+ * had, in runs, with the indices of the calls drawn alone; a class change, a user pointer, the open
+ * limit and the frame's sub-draw bound; which unindexed lists join a run and which keep the shared
+ * sequence (open_lists);
  * calls from user pointers, copied when made and drawn at the hook as one indexed call of those
  * copies (open_user);
  * a call the GPU path refuses or has no room for is skipped alone, the open calls around it drawn,
@@ -41,12 +42,15 @@ int fake_stream(struct poulsback_ws_render *, uint32_t bytes, uint32_t alignment
 void fake_sequence(struct poulsback_ws_render *, uint64_t *address, uint32_t *handle);
 int fake_fetch_borrow(struct pipe_resource *, uint64_t first, uint64_t end, const void **,
                       size_t *);
+bool fake_buffer_writes(const struct pipe_resource *, uint64_t *, uint32_t *);
 #define poulsback_resource_buffer_fetch_borrow fake_fetch_borrow
+#define poulsback_resource_buffer_writes fake_buffer_writes
 #define poulsback_ws_render_stream fake_stream
 #define poulsback_ws_render_sequence fake_sequence
 #include "poulsback_vertex.c"
 #undef poulsback_ws_render_sequence
 #undef poulsback_ws_render_stream
+#undef poulsback_resource_buffer_writes
 
 int fake_textures_capture(struct poulsback_context *, mesa_shader_stage, uint32_t, uint32_t,
                           struct poulsback_fragment_texture *, const char **,
@@ -95,6 +99,7 @@ int fake_refresh_constants(struct poulsback_context *);
 int fake_render_create(struct pipe_screen *, struct poulsback_ws_render **);
 int fake_vs_tc_input(const struct poulsback_vertex_shader *, uint16_t);
 uint64_t fake_vs_invariant(const struct poulsback_vertex_shader *);
+uint32_t fake_vs_flat_inputs(const struct poulsback_vertex_shader *);
 int fake_vs_position_input(const struct poulsback_vertex_shader *, float[2]);
 const struct poulsback_frame_gpu_program *
 fake_vs_program_biased(struct poulsback_vertex_shader *, const uint8_t[SGX535_VERTEX_INPUTS],
@@ -119,6 +124,7 @@ void fake_loop_truncated(const char *program);
 #define poulsback_metrics_loop_truncated fake_loop_truncated
 #define poulsback_vertex_shader_tc_input fake_vs_tc_input
 #define poulsback_vertex_shader_invariant fake_vs_invariant
+#define poulsback_vertex_shader_flat_inputs fake_vs_flat_inputs
 #define poulsback_vertex_shader_position_input fake_vs_position_input
 #define poulsback_vertex_shader_program_biased fake_vs_program_biased
 #define poulsback_sampler_binding_peek fake_binding_peek
@@ -201,6 +207,7 @@ void fake_loop_truncated(const char *program);
 #undef poulsback_metrics_loop_truncated
 #undef poulsback_vertex_shader_tc_input
 #undef poulsback_vertex_shader_invariant
+#undef poulsback_vertex_shader_flat_inputs
 #undef poulsback_vertex_shader_position_input
 #undef poulsback_vertex_shader_program_biased
 #undef poulsback_sampler_binding_peek
@@ -329,6 +336,12 @@ int fake_fetch_borrow(struct pipe_resource *r, uint64_t first, uint64_t end, con
     *out = fetch_data, *bytes = fetch_data ? 4096u : 0u;
     fetch_first = MIN2(fetch_first, first), fetch_end = MAX2(fetch_end, end);
     return fetch_spared(r, first, end);
+}
+/* no write counts: a flat draw keeps nothing (test_flat_cache.c has the cache) */
+bool fake_buffer_writes(const struct pipe_resource *r, uint64_t *serial, uint32_t *writes)
+{
+    (void)r, (void)serial, (void)writes;
+    return false;
 }
 
 int fake_stream(struct poulsback_ws_render *r, uint32_t bytes, uint32_t alignment, void **cpu,
@@ -655,6 +668,13 @@ uint32_t fake_vs_zero(const struct poulsback_vertex_shader *vs)
     (void)vs;
     return 0;
 }
+/* the elements the vertex program makes its colours from (open_lists) */
+static uint32_t vertex_flat_inputs;
+uint32_t fake_vs_flat_inputs(const struct poulsback_vertex_shader *vs)
+{
+    (void)vs;
+    return vertex_flat_inputs;
+}
 /* the vertex program's loop instructions (vertex_budget) */
 static uint32_t vertex_loop_k;
 uint32_t fake_vs_loop(const struct poulsback_vertex_shader *vs)
@@ -813,16 +833,15 @@ static void open_draws(struct poulsback_context *c)
         (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
     c->bound[RASTER]->u.raster.line_width = 1.0f;
     /* mixed modes of one class, no hook between: nothing is drawn until the hook, then with the
-     * state the calls had; polygon + fan + strip are one run, the triangles keep the shared
-     * sequence they take alone, quads + polygon are the next run */
+     * state the calls had, the six in one run */
     reset(c);
     for (unsigned i = 0; i < ARRAY_SIZE(calls_d2); i++)
         call(c, calls_d2[i].mode, calls_d2[i].start, calls_d2[i].count);
     CHECK(!got.draws && c->open.count == 6);
     hook(c);
-    CHECK(!c->open.count && got.draws == 3 && got.count[0] == 6u + 9u + 12u && got.count[1] == 6 &&
-          got.count[2] == 12u + 3u && c->run_extra == 3);
-    CHECK(got.blend[0] == 0.0f && got.blend[2] == 0.0f && c->blend_color.color[0] == 1.0f);
+    CHECK(!c->open.count && got.draws == 1 && got.count[0] == 6u + 9u + 12u + 6u + 12u + 3u &&
+          c->run_extra == 5);
+    CHECK(got.blend[0] == 0.0f && c->blend_color.color[0] == 1.0f);
     /* the indices the six calls draw alone */
     static uint32_t values[4096];
     const uint32_t total = 27u + 6u + 15u;
@@ -2194,6 +2213,253 @@ static void open_maps(struct poulsback_context *c)
     drawing = NULL;
 }
 
+/* A fragment program that gives the vertex colour. */
+static struct poulsback_fragment *colour_fragment(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "colour");
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *v = nir_load_interpolated_input(
+        &b, 4, 32, bary, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_COL0, .num_slots = 1});
+    nir_store_output(&b, v, nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    ralloc_free(b.shader);
+    CHECK(f && !refusal && poulsback_fragment_reads_color(f));
+    return f;
+}
+struct list_call {
+    enum mesa_prim mode;
+    unsigned start, count;
+};
+/* The N calls with no hook between them are the DRAWS GPU draws of COUNT indices; the GPU reads
+ * the indices, and gathers the rows, that it reads when each call is drawn at once. GOT and
+ * STREAM_USED stay those of the open calls. */
+static void list_calls(struct poulsback_context *c, const struct list_call *calls, unsigned n,
+                       const uint32_t *count, unsigned draws)
+{
+    static uint32_t values[ARRAY_SIZE(got.value)];
+    uint32_t total = 0, rows[ARRAY_SIZE(gather_rows)];
+    for (unsigned pass = 0; pass < 2; pass++) {
+        reset(c);
+        gathered = 0;
+        memset(gather_rows, 0, sizeof(gather_rows));
+        for (unsigned i = 0; i < n; i++) {
+            const struct pipe_draw_info info = {.mode = calls[i].mode, .instance_count = 1};
+            const struct pipe_draw_start_count_bias d = {calls[i].start, calls[i].count, 0};
+            if (pass)
+                call(c, calls[i].mode, calls[i].start, calls[i].count);
+            else
+                draw_call(c, &info, &d, 1);
+        }
+        if (pass) {
+            CHECK(!got.draws && c->open.count == n);
+            hook(c);
+        } else {
+            for (uint32_t k = 0; k < got.draws; k++)
+                total += got.count[k];
+            memcpy(values, got.value, total * sizeof(*values));
+            memcpy(rows, gather_rows, sizeof(rows));
+        }
+    }
+    CHECK(got.draws == draws && !c->error && !c->refusal);
+    for (unsigned k = 0; k < draws; k++) {
+        CHECK(got.count[k] == count[k]);
+        total -= count[k];
+    }
+    uint32_t drawn = 0;
+    for (unsigned k = 0; k < draws; k++)
+        drawn += count[k];
+    CHECK(!total && !memcmp(values, got.value, drawn * sizeof(*values)) &&
+          !memcmp(rows, gather_rows, sizeof(rows)));
+}
+#define LISTS(c, calls, ...)                                                                       \
+    list_calls(c, calls, ARRAY_SIZE(calls), (const uint32_t[]){__VA_ARGS__},                       \
+               ARRAY_SIZE(((const uint32_t[]){__VA_ARGS__})))
+/* Unindexed lists (points, lines, triangles), which the shared sequence takes when each is drawn
+ * alone, join a run of the open calls up to POULSBACK_OPEN_SEQUENCE indices. */
+static void open_lists(struct poulsback_context *c)
+{
+    enum { P = MESA_PRIM_POINTS, L = MESA_PRIM_LINES, T = MESA_PRIM_TRIANGLES };
+    struct pipe_rasterizer_state *const rs = &c->bound[RASTER]->u.raster;
+    struct state *const ve = c->bound[ELEMENTS];
+    const struct state ve_was = *ve;
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    rs->line_width = 1.0f;
+
+    /* the calls' order is the list's, also where a call draws earlier vertices or the same ones
+     * again */
+    static const struct list_call order[] = {{T, 3, 3}, {T, 0, 3}, {T, 6, 6}, {T, 3, 3}};
+    static const uint32_t ordered[15] = {3, 4, 5, 0, 1, 2, 6, 7, 8, 9, 10, 11, 3, 4, 5};
+    LISTS(c, order, 15);
+    CHECK(!memcmp(got.value, ordered, sizeof(ordered)) && stream_used == 30 && c->run_extra == 3);
+    /* vertices that make no whole triangle draw nothing */
+    static const struct list_call rest[] = {{T, 0, 5}, {T, 3, 2}, {T, 3, 4}};
+    LISTS(c, rest, 6);
+    /* a model of strips of three to six vertices, the shortest sent as triangles */
+    static const struct list_call model[] = {{MESA_PRIM_TRIANGLE_STRIP, 0, 4},
+                                             {T, 4, 3},
+                                             {MESA_PRIM_TRIANGLE_STRIP, 7, 6},
+                                             {T, 13, 3},
+                                             {T, 16, 3},
+                                             {MESA_PRIM_TRIANGLE_FAN, 19, 5}};
+    LISTS(c, model, 6 + 3 + 12 + 3 + 3 + 9);
+    static const struct list_call lines[] = {
+        {L, 0, 2}, {L, 2, 4}, {MESA_PRIM_LINE_STRIP, 6, 3}, {L, 9, 3}};
+    LISTS(c, lines, 2 + 4 + 4 + 2);
+    static const struct list_call points[] = {{P, 0, 1}, {P, 1, 5}, {P, 6, 1}};
+    LISTS(c, points, 7);
+    /* a call alone keeps the sequence: no index in the stream */
+    static const struct list_call one[] = {{T, 9, 6}};
+    LISTS(c, one, 6);
+    CHECK(!stream_used);
+
+    /* the longest list that joins, and one primitive more: it goes alone with the sequence, and so
+     * does the single call after it */
+    static const struct list_call triangles[] = {
+        {T, 0, 510}, {T, 510, 510}, {T, 1020, 513}, {T, 1533, 3}};
+    LISTS(c, triangles, 1020, 513, 3);
+    CHECK(stream_used == 2u * 1020u && c->run_extra == 1);
+    static const struct list_call long_lines[] = {{L, 0, 512}, {L, 512, 2}, {L, 514, 514}};
+    LISTS(c, long_lines, 514, 514);
+    CHECK(stream_used == 2u * 514u);
+    static const struct list_call long_points[] = {{P, 0, 512}, {P, 512, 2}, {P, 514, 513}};
+    LISTS(c, long_points, 514, 513);
+    CHECK(stream_used == 2u * 514u);
+    /* the limit is the lists' of open calls: neither a strip's, whose indices the stream takes
+     * anyway, nor a list's of one call with several sub-draws */
+    static const struct list_call long_strips[] = {
+        {MESA_PRIM_TRIANGLE_STRIP, 0, 200}, {T, 200, 3}, {MESA_PRIM_TRIANGLE_STRIP, 203, 200}};
+    LISTS(c, long_strips, 594 + 3 + 594);
+    const struct pipe_draw_info several = {.mode = T};
+    const struct pipe_draw_start_count_bias lists[2] = {{0, 3}, {3, 513}};
+    reset(c);
+    draw_call(c, &several, lists, 2);
+    CHECK(got.draws == 1 && got.count[0] == 516 && got.value[515] == 515);
+
+    /* the end of the 16-bit indices: Mesa's generator makes 32-bit ones from vertex 65,534 on,
+     * which are a run of their own; a call past 65,535 is rebased and goes alone */
+    static const struct list_call wide[] = {{T, 65525, 6}, {T, 65531, 3}, {T, 65532, 3},
+                                            {T, 65533, 3}, {T, 65536, 3}, {T, 65539, 3}};
+    LISTS(c, wide, 9, 6, 3, 3);
+    CHECK(got.value[8] == 65533 && got.value[14] == 65535 && got.value[15] == 0);
+    /* more vertices than 16 bits count, between two short calls: whole triangles in two slices */
+    static const struct list_call many[] = {{T, 0, 3}, {T, 0, 65538}, {T, 3, 3}, {T, 6, 3}};
+    LISTS(c, many, 3, 65535, 3, 6);
+
+    /* POULSBACK_MERGE_PARTS lists a run, POULSBACK_OPEN_DRAWS open: the next call draws them */
+    reset(c);
+    for (unsigned i = 0; i <= POULSBACK_OPEN_DRAWS; i++)
+        call(c, T, 3u * i, 3);
+    CHECK(got.draws == POULSBACK_OPEN_DRAWS / POULSBACK_MERGE_PARTS && c->open.count == 1);
+    for (uint32_t i = 0; i < 3u * POULSBACK_OPEN_DRAWS; i++)
+        CHECK(got.value[i] == i);
+    hook(c);
+    CHECK(got.draws == 5 && got.count[4] == 3 && got.value[384] == 384);
+
+    /* a run without stream room after one reclaim goes as its lists, which need none */
+    const uint32_t reclaims = c->capacity[CAPACITY_RECLAIM];
+    stream_cap = 4, over_error = -ENOSPC;
+    reset(c);
+    for (unsigned i = 0; i < 3; i++)
+        call(c, T, 3u * i, 3);
+    hook(c);
+    stream_cap = UINT32_MAX;
+    CHECK(got.draws == 3 && got.value[8] == 8 && !stream_used && !c->run_extra &&
+          c->capacity[CAPACITY_RECLAIM] == reclaims + 1u);
+    /* the second call fetches past its buffer: it alone is skipped */
+    buffer_rows = 9;
+    reset(c);
+    call(c, T, 3, 3);
+    call(c, T, 6, 6);
+    call(c, T, 0, 3);
+    hook(c);
+    buffer_rows = UINT32_MAX;
+    CHECK(got.draws == 2 && got.value[0] == 3 && got.value[3] == 0 && !c->error &&
+          states[FS].u.fs.skipped &&
+          !strcmp(states[FS].u.fs.skipped, "a vertex fetch beyond its buffer"));
+    states[FS].u.fs.skipped = NULL;
+
+    /* a state change between two calls: two draws, each with the state its call had */
+    reset(c);
+    const float blend = c->blend_color.color[0];
+    call(c, T, 0, 3);
+    hook(c);
+    call(c, T, 3, 3);
+    hook(c);
+    CHECK(got.draws == 2 && got.blend[0] == blend && got.blend[1] == blend + 1.0f &&
+          got.value[0] == 0 && got.value[3] == 3);
+
+    /* a rewritten vertex buffer: the call of the old bytes is drawn before the map, the next one
+     * after it; vertices written behind the open calls' own are no change of theirs */
+    c->buffer_map = fake_buffer_map;
+    c->base.buffer_map = map_buffer;
+    ve->u.ve.element[0] = (struct pipe_vertex_element){.src_stride = 16};
+    ve->u.ve.bytes[0] = 16;
+    pipe_reference_init(&vbo[0].reference, 100);
+    bind_vb(c, 1, 0, 0, false);
+    c->supported.serial = c->state_serial;
+    for (unsigned behind = 0; behind < 2; behind++) {
+        struct pipe_transfer *t = NULL;
+        const struct pipe_box box = {.x = behind ? 48 : 0, .width = 48, .height = 1, .depth = 1};
+        transfers = 0;
+        reset(c);
+        call(c, T, 0, 3);
+        c->base.buffer_map(&c->base, &vbo[0], 0, PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, &box,
+                           &t);
+        CHECK(got.draws == !behind && c->open.count == behind);
+        transfers = 0; /* unmapped */
+        call(c, T, behind ? 3 : 0, 3);
+        hook(c);
+        CHECK(got.draws == 2u - behind && got.count[0] == (behind ? 6 : 3));
+    }
+
+    /* flat shading: each triangle keeps its corners' order, the provoking one last. A list whose
+     * corners share their colour joins; one whose corners differ gathers the provoking vertex's
+     * colour for each corner and goes alone (poulsback_vertex_indices_flat) */
+    static uint32_t row[256][4]; /* a position and a colour */
+    for (unsigned i = 0; i < ARRAY_SIZE(row); i++)
+        row[i][3] = i < 12 ? i / 3u : i < 18 ? i : 7u;
+    fetch_data = row;
+    ve->u.ve.count = 2;
+    ve->u.ve.element[0] =
+        (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R32G32B32_FLOAT, .src_stride = 16};
+    ve->u.ve.element[1] = (struct pipe_vertex_element){
+        .src_offset = 12, .src_format = PIPE_FORMAT_R8G8B8A8_UNORM, .src_stride = 16};
+    ve->u.ve.bytes[0] = 12, ve->u.ve.bytes[1] = 4, ve->u.ve.components[1] = 4;
+    struct poulsback_fragment *const plain = states[FS].u.fs.backend;
+    states[FS].u.fs.backend = colour_fragment();
+    vertex_flat_inputs = 2;
+    rs->flatshade = 1;
+    static const struct list_call flat[] = {{T, 3, 3},  {T, 0, 3},  {T, 6, 6},
+                                            {T, 12, 3}, {T, 15, 3}, /* a colour each vertex */
+                                            {T, 18, 3}, {T, 21, 3}};
+    LISTS(c, flat, 12, 3, 3, 6);
+    CHECK(gathered == 2 && gather_rows[0] == 15 && gather_rows[2] == 17);
+    CHECK(!memcmp(got.value, ordered, 12 * sizeof(*ordered)) && got.value[18] == 18);
+    /* the first vertex provokes: the lists are rotated, and none is the sequence's */
+    rs->flatshade_first = 1;
+    static const struct list_call first[] = {{T, 0, 3}, {T, 3, 3}};
+    LISTS(c, first, 6);
+    CHECK(got.value[2] == 0 && got.value[5] == 3);
+    rs->flatshade = rs->flatshade_first = 0;
+    vertex_flat_inputs = 0;
+    poulsback_fragment_destroy(states[FS].u.fs.backend);
+    states[FS].u.fs.backend = plain;
+    fetch_data = NULL;
+    vertex_buffers(&c->base, 0, NULL);
+    CHECK(vbo[0].reference.count == 100);
+    *ve = ve_was;
+    c->vb_count = 1;
+    drawing = NULL;
+}
+#undef LISTS
+
 /* The box route's scan (docs/internals/mesa/resources.md#npot-repeat-inside-the-box): the s and t range of every
  * vertex a call's sub-draws can fetch (arrays, indices with a bias), its cap, the elements it does
  * not read and a NaN; and the texel-centre test on Quake's own coordinates (gl_mesh.c: (s + 0.5)
@@ -2286,7 +2552,7 @@ static void cover_draws(struct poulsback_context *c, nir_shader *nir)
     static const float quad[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}},
                        strip[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}},
                        fan[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
-    static float xy[6][2];
+    static float xy[12][2];
     const struct state elements_was = states[ELEMENTS];
     const struct pipe_vertex_buffer vb_was = c->vb[0];
     const bool cleared_was = c->frame_cleared, load_was = c->color_load;
@@ -2358,6 +2624,40 @@ static void cover_draws(struct poulsback_context *c, nir_shader *nir)
                    &(struct pipe_draw_info){.mode = MESA_PRIM_TRIANGLE_STRIP, .instance_count = 1},
                    &open, open_parts, 2, false) == 1);
     CHECK(load_cover == 0);
+
+    /* an open draw's run whose fetch of vertex 8 on is refused, drawn part by part: only what
+     * begins at the first sub-draw may cover. That one is refused: the list and the run of strips
+     * after it load the target. It is drawn, alone or as the first of a run: it covers */
+    {
+        enum { S = MESA_PRIM_TRIANGLE_STRIP, T = MESA_PRIM_TRIANGLES };
+        static const struct {
+            uint8_t mode[4];
+            struct pipe_draw_start_count_bias part[4];
+            unsigned parts, draws;
+            uint32_t count[2];
+            bool cover;
+        } rows[] = {{{T, T, S, S}, {{6, 6}, {0, 6}, {0, 4}, {0, 4}}, 4, 2, {6, 12}, false},
+                    {{T, T}, {{0, 6}, {6, 6}}, 2, 1, {6}, true},
+                    {{S, S, T}, {{0, 4}, {0, 4}, {4, 6}}, 3, 1, {12}, true}};
+        buffer_rows = 8;
+        for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
+            static struct poulsback_open_draw parts;
+            memcpy(xy, quad, sizeof(quad));
+            memcpy(xy[6], quad, sizeof(quad));
+            if (i == 2)
+                memcpy(xy, strip, sizeof(strip));
+            memcpy(parts.mode, rows[i].mode, sizeof(rows[i].mode));
+            reset(c);
+            c->frame_cleared = false, c->color_load = true, load_cover = -1;
+            CHECK(gpu_draw(c, &(struct pipe_draw_info){.mode = T, .instance_count = 1}, &parts,
+                           rows[i].part, rows[i].parts, false) == 1);
+            CHECK(got.draws == rows[i].draws && !c->error && states[FS].u.fs.skipped);
+            for (unsigned k = 0; k < got.draws; k++)
+                CHECK(got.count[k] == rows[i].count[k] && got.cover[k] == rows[i].cover);
+            states[FS].u.fs.skipped = NULL;
+        }
+        buffer_rows = UINT32_MAX;
+    }
     memcpy(xy, quad, sizeof(quad));
 
     /* blend, logic op, alpha to coverage */
@@ -2480,6 +2780,8 @@ static void cover_draws(struct poulsback_context *c, nir_shader *nir)
 /* twin_draws: the fragment backend refuses the bound program's twin variant */
 static bool twin_bind_fails;
 static uint32_t twin_bind_after; /* the draws before it fails */
+/* the one bind of a fragment program that is refused (1 the first; 0: none), and the binds so far */
+static uint32_t bind_fails_at, binds;
 /* the instructions a bound fragment program says it has, for bands; 0: its own */
 static uint32_t fragment_instructions;
 /* The draws whose program asked for a truncation witness dword, and the programs the context
@@ -2506,6 +2808,10 @@ const struct poulsback_frame_fragment *fake_fragment_draw(struct poulsback_fragm
         *refusal = "the twin variant (test)";
         return NULL;
     }
+    if (++binds == bind_fails_at) {
+        *refusal = "a changed form (test)";
+        return NULL;
+    }
     const struct poulsback_frame_fragment *program = poulsback_fragment_draw(f, st, refusal);
     static struct poulsback_frame_fragment longer;
     if (!program || !fragment_instructions)
@@ -2513,6 +2819,89 @@ const struct poulsback_frame_fragment *fake_fragment_draw(struct poulsback_fragm
     longer = *program;
     longer.instruction_count = fragment_instructions;
     return &longer;
+}
+
+/* An open call of strips around a list, or with the list first, in the state the caller set up: a
+ * program that takes its reads another way (a container's within one period, a twin's), which the
+ * bind may refuse. LIGHT: one run. Otherwise the code outside the loops is summed, and the run goes
+ * as its list and the runs between (run_draw). REFUSED: the bind that is refused, the run's own the
+ * first; before anything is drawn the whole call is drawn again, once, without that way; after it
+ * the part is skipped and counted alone. The draws' program is WITH, or WITHOUT in a call drawn
+ * again. */
+static void split_run(struct poulsback_context *c, bool list_first, bool light, uint32_t refused,
+                      uint32_t with, uint32_t without)
+{
+    enum { S = MESA_PRIM_TRIANGLE_STRIP, T = MESA_PRIM_TRIANGLES };
+    static const struct pipe_draw_start_count_bias around[] = {
+        {0, 4, 0}, {0, 4, 0}, {0, 6, 0}, {0, 4, 0}, {0, 4, 0}};
+    static const struct poulsback_open_draw open[2] = {{.mode = {S, S, T, S, S}},
+                                                       {.mode = {T, S, S}}};
+    static const uint32_t count[2][3] = {{12, 6, 12}, {6, 12}};
+    const struct pipe_draw_info info = {.mode = T, .instance_count = 1};
+    const struct pipe_viewport_state viewport_was = c->viewport;
+    const uint32_t parts = light ? 1u : list_first ? 2u : 3u;
+    const bool again = refused && refused <= (light ? 1u : 2u), skips = refused && !again;
+    c->viewport =
+        (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
+    fragment_instructions = light ? 0 : SGX535_LOOP_SUMMED / (64u * 64u) + 1u;
+    reset(c);
+    c->loop_job = 0;
+    states[FS].u.fs.skipped = NULL;
+    box.captures = box.shared = box.biased_calls = 0;
+    binds = 0, bind_fails_at = refused;
+    CHECK(gpu_draw(c, &info, &open[list_first], around + (list_first ? 2 : 0), list_first ? 3 : 5,
+                   false) == 1 &&
+          !c->refusal && !c->error && !c->period_declined && !c->twin_declined);
+    bind_fails_at = 0;
+    CHECK(got.draws == parts - skips && !states[FS].u.fs.skipped == !skips);
+    for (uint32_t i = 0, part = 0; i < got.draws; i++, part++) {
+        part += skips && part == refused - 2u;
+        CHECK(got.count[i] == (light ? (list_first ? 18u : 30u) : count[list_first][part]));
+        CHECK(got.program[i] == (again ? without : with));
+    }
+    /* the operations of one round: the run's, then each part's */
+    const uint32_t round = light ? 1u : 1u + parts;
+    CHECK(binds == round + (again ? refused : 0u));
+    states[FS].u.fs.skipped = NULL;
+    fragment_instructions = 0;
+    c->viewport = viewport_was;
+    c->loop_job = 0;
+    draw_end(c, 0);
+}
+
+/* Strips around a list, summed, in a stream that takes one strip's indices and not two's: the list's
+ * bind is refused after two strips are drawn. It alone is skipped, and the strips after it are drawn
+ * one by one as those before it. */
+static void split_after_refused(struct poulsback_context *c)
+{
+    enum { S = MESA_PRIM_TRIANGLE_STRIP, T = MESA_PRIM_TRIANGLES };
+    static const struct pipe_draw_start_count_bias around[] = {
+        {0, 4, 0}, {0, 4, 0}, {0, 6, 0}, {0, 4, 0}, {0, 4, 0}};
+    static const struct poulsback_open_draw open = {.mode = {S, S, T, S, S}};
+    const struct pipe_draw_info info = {.mode = T, .instance_count = 1};
+    const struct pipe_viewport_state viewport_was = c->viewport;
+    c->viewport =
+        (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
+    fragment_instructions = SGX535_LOOP_SUMMED / (64u * 64u) + 1u;
+    stream_cap = 20, over_error = -E2BIG;
+    reset(c);
+    c->loop_job = 0;
+    states[FS].u.fs.skipped = NULL;
+    /* the run, the first two strips' run and each of them, the list */
+    binds = 0, bind_fails_at = 5;
+    CHECK(gpu_draw(c, &info, &open, around, ARRAY_SIZE(around), false) == 1 && !c->refusal &&
+          !c->error);
+    bind_fails_at = 0;
+    CHECK(got.draws == 4 && binds == 8 && states[FS].u.fs.skipped &&
+          !strcmp(states[FS].u.fs.skipped, "a changed form (test)"));
+    for (uint32_t i = 0; i < got.draws; i++)
+        CHECK(got.count[i] == 6u && got.program[i] == 2u);
+    states[FS].u.fs.skipped = NULL;
+    fragment_instructions = 0;
+    stream_cap = UINT32_MAX;
+    c->viewport = viewport_was;
+    c->loop_job = 0;
+    draw_end(c, 0);
 }
 
 static nir_def *box_texel(nir_builder *b, nir_def *bary, unsigned unit, unsigned location,
@@ -3227,6 +3616,23 @@ static void period_draws(struct poulsback_context *c)
         c->viewport = viewport_was;
     }
 
+    /* lists that join the runs of open calls: the run, and the parts it is split into, share the
+     * one capture; a refused bind draws the call again by USE */
+    for (unsigned list_first = 0; list_first < 2u; list_first++)
+        for (unsigned light = 0; light < 2u; light++) {
+            const uint32_t operations = light ? 1u : list_first ? 3u : 4u;
+            for (uint32_t refused = 0; refused < operations || refused == light; refused++) {
+                split_run(c, list_first, light, refused, 2u, 1u);
+                CHECK(box.biased_calls == 1u);
+                CHECK(refused == 1u || refused == 2u ||
+                      (box.captures == 1u && box.shared == operations));
+            }
+            box.lost_at = 1;
+            split_run(c, list_first, light, 0, 1u, 1u);
+            box.lost_at = 0;
+        }
+    split_after_refused(c);
+
     /* each of the unit's own reads takes an iteration of the pixel PDS, USE's of one varying take
      * one together: a call that only USE's fit is drawn with them */
     for (unsigned units = 3; units <= 8u; units++)
@@ -3758,6 +4164,22 @@ static void twin_draws(struct poulsback_context *c)
         c->refusal = NULL;
         states[FS].u.fs.twin_current = NULL;
     }
+
+    /* open calls whose run is split (split_run) */
+    for (unsigned list_first = 0; list_first < 2u; list_first++)
+        for (uint32_t refused = 0; refused < (list_first ? 3u : 4u); refused++) {
+            twin_reset();
+            reset(c);
+            twin_prepare(c, MESA_PRIM_TRIANGLES);
+            CHECK(states[FS].u.fs.twin_current);
+            split_run(c, list_first, false, refused, 2u, 1u);
+            CHECK(!states[FS].u.fs.twin[0].fragment == (refused == 1u || refused == 2u));
+            if (refused)
+                continue;
+            twin_prepare(c, MESA_PRIM_TRIANGLES);
+            CHECK(states[FS].u.fs.twin_current);
+            split_after_refused(c);
+        }
 
     /* gl_PointCoord and the colour are no coordinates of their own: read at two sizes they keep
      * the program (and its maps), on points too */
@@ -4561,7 +4983,40 @@ static void job_split_rounded(struct poulsback_context *c)
             CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
         }
         CHECK(got.draws == layers && c->capacity[CAPACITY_LOOP] > first);
-        CHECK(job_worst(c, 0) <= SGX535_LOOP_JOB);
+        const uint64_t alone = job_worst(c, 0);
+        const uint32_t splits = c->capacity[CAPACITY_LOOP] - first;
+        CHECK(alone <= SGX535_LOOP_JOB);
+        /* the same lists as open calls: each keeps its charge, and the jobs are the same */
+        static struct poulsback_open_draw open;
+        struct pipe_draw_start_count_bias d[JOB_QUADS];
+        for (uint32_t i = 0; i < layers; i++)
+            open.mode[i] = MESA_PRIM_TRIANGLES,
+            d[i] = (struct pipe_draw_start_count_bias){6u * i, 6, 0};
+        reset(c);
+        c->loop_job = 0;
+        const uint32_t before = c->capacity[CAPACITY_LOOP];
+        CHECK(gpu_draw(c, &info, &open, d, layers, false) == 1 && !c->refusal && !c->error);
+        CHECK(got.draws == layers && c->capacity[CAPACITY_LOOP] - before == splits &&
+              job_worst(c, 0) == alone);
+        /* strips around such a list keep their runs */
+        static const uint8_t mixed[] = {MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_STRIP,
+                                        MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLES,
+                                        MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_STRIP};
+        static const struct pipe_draw_start_count_bias around[] = {{0, 4},  {4, 4},  {8, 4},
+                                                                   {12, 6}, {18, 4}, {22, 4}};
+        memcpy(open.mode, mixed, sizeof(mixed));
+        reset(c);
+        c->loop_job = 0;
+        CHECK(gpu_draw(c, &info, &open, around, ARRAY_SIZE(around), false) == 1 && !c->refusal &&
+              !c->error);
+        CHECK(got.draws == 3 && got.count[0] == 18 && got.count[1] == 6 && got.count[2] == 12);
+        CHECK(got.value[0] == 0 && got.value[18] == 12 && got.value[24] == 18 &&
+              c->loop_job / ((uint64_t)h * pixels) == 3);
+        /* the lists of one call are its one run */
+        reset(c);
+        c->loop_job = 0;
+        CHECK(gpu_draw(c, &info, NULL, d, 3, false) == 1 && !c->refusal && !c->error);
+        CHECK(got.draws == 1 && got.count[0] == 18 && c->loop_job / ((uint64_t)h * pixels) == 1);
     }
     c->fb.zsbuf = (struct pipe_surface){0};
     c->state_serial++;
@@ -4663,6 +5118,7 @@ int main(void)
     context_flags();
     close_points(c);
     open_maps(c);
+    open_lists(c);
     box_scan();
     box_draws(c);
     period_draws(c);

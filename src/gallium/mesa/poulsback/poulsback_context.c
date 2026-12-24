@@ -1024,7 +1024,8 @@ static bool first_draw_covers(struct poulsback_context *c, const struct gpu_call
     return poulsback_vertex_rect_corners(mode, xy, low, high, corner);
 }
 
-/* The backend refused FRAGMENT for an operation of CALL: what call_redrawn may draw it without. */
+/* The backend refused FRAGMENT for an operation of CALL: what call_redrawn may draw it without.
+ * Nothing once a part is drawn: the refusal is this operation's, not the later parts' (run_draw). */
 static void fragment_declined(struct poulsback_context *c, const struct gpu_call *call,
                               const struct poulsback_fragment *fragment)
 {
@@ -1032,9 +1033,17 @@ static void fragment_declined(struct poulsback_context *c, const struct gpu_call
     if (c->period_declined)
         poulsback_metrics_box(POULSBACK_METRICS_BOX_DECLINED, (uint32_t)util_bitcount(call->period),
                               0);
-    c->twin_declined = fragment == c->bound[FS]->u.fs.twin_current;
+    c->twin_declined = fragment == c->bound[FS]->u.fs.twin_current && !c->call_drawn;
 }
 
+/* Whether a sub-draw of RUN is an unindexed list, which the shared sequence takes alone. */
+static bool run_has_list(const struct poulsback_index_plan *run)
+{
+    for (uint32_t k = 0; k < run->part_count; k++)
+        if (run->parts[k].sequence)
+            return true;
+    return false;
+}
 /* One GPU draw of the index list INDICES. WHOLE: they are all of DRAW's, or a run from DRAW; a
  * covering first draw needs that. 1 drew it. -ERANGE: draw it in bands of band_rows rows. -E2BIG
  * with vertex_sliced: draw smaller slices. A capacity error or -EOPNOTSUPP appended nothing; any
@@ -1200,6 +1209,12 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
          * (docs/internals/compiler/index.md#open-overdraw-inside-one-draw). */
         const uint64_t summed =
             straight >= SGX535_LOOP_SUMMED || poulsback_fragment_unrolled(fragment) ? straight : 0;
+        /* A run is charged once, whatever its parts cover: the lists of an open draw, which the
+         * shared sequence lets go alone, keep a charge each (run_draw). */
+        if (summed && call->open && run_has_list(indices)) {
+            e = -E2BIG;
+            break;
+        }
         const uint64_t fragment_loop = capped;
         if (volume_cost > UINT64_MAX - vertex_cost - fragment_loop - summed) {
             e = -E2BIG;
@@ -1567,15 +1582,17 @@ static int single_draw(struct poulsback_context *c, const struct gpu_call *call,
 
 /* The joined sub-draws RUN from DRAW as one GPU operation; an empty run is drawn (1). A refusal
  * refuses the whole run of one call. After a capacity miss that one reclaim does not cure, and for
- * an open draw's refused run, the parts are drawn one by one. */
+ * an open draw's refused run, the parts are drawn one by one; an open draw's run with unindexed
+ * lists first as those lists and the runs between them. OWN: as single_draw's. */
 static int run_draw(struct poulsback_context *c, const struct gpu_call *call,
-                    const struct pipe_draw_start_count_bias *draw, struct poulsback_index_plan *run)
+                    const struct pipe_draw_start_count_bias *draw, struct poulsback_index_plan *run,
+                    bool own)
 {
     if (run->part_count < 2u)
-        return run->part_count ? single_draw(c, call, draw, &run->parts[0], 0, true) : 1;
+        return run->part_count ? single_draw(c, call, draw, &run->parts[0], 0, own) : 1;
     int result;
     for (bool reclaimed = false;; reclaimed = true) {
-        result = gpu_banded(c, call, draw, run, true);
+        result = gpu_banded(c, call, draw, run, own);
         poulsback_ws_render_retried(c->render);
         if (result >= 0 || c->error || !poulsback_context_capacity(result) || result == -E2BIG ||
             reclaimed || poulsback_context_reclaim(c))
@@ -1586,8 +1603,19 @@ static int run_draw(struct poulsback_context *c, const struct gpu_call *call,
         !(poulsback_context_capacity(result) || (call->open && result == -EOPNOTSUPP)))
         return result;
     c->refusal = NULL;
-    for (uint32_t k = 0; k < run->part_count; ++k) {
-        result = single_draw(c, call, draw, &run->parts[k], 0, !k);
+    const bool lists = run_has_list(run);
+    for (uint32_t k = 0, parts; k < run->part_count; k += parts) {
+        struct poulsback_index_plan between = {.parts = &run->parts[k]};
+        while (lists && k + between.part_count < run->part_count &&
+               !between.parts[between.part_count].sequence &&
+               poulsback_vertex_indices_join(&between, &between.parts[between.part_count]))
+            ;
+        parts = MAX2(between.part_count, 1u);
+        result = parts > 1u ? run_draw(c, call, draw, &between, own && !k)
+                            : single_draw(c, call, draw, &run->parts[k], 0, own && !k);
+        /* nothing is drawn yet: the call is drawn again (call_redrawn), no part of it skipped */
+        if ((c->period_declined || c->twin_declined) && !c->call_drawn)
+            return result;
         if (!sub_draw_passed(c, call, result))
             return result;
     }
@@ -2205,9 +2233,10 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
                 poulsback_vertex_indices_flat(c, &part, &draws[i], &indices, flat_inputs);
             result = flat ? flat : result;
         }
-        /* An open draw's sub-draw that the shared index sequence takes goes alone: a run would copy
-         * its indices into the stream. */
-        const bool joins = merge && !result && !(open && indices.sequence);
+        /* An open draw's long sub-draw that the shared index sequence takes goes alone: a run would
+         * copy its indices into the stream. */
+        const bool joins = merge && !result &&
+                           !(open && indices.sequence && indices.count > POULSBACK_OPEN_SEQUENCE);
         if (joins &&
             (!info->index_size || !run.part_count ||
              draws[i].index_bias == draws[first].index_bias) &&
@@ -2215,7 +2244,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             first = run.part_count == 1u ? i : first;
             continue;
         }
-        const int drawn = run_draw(c, &call, &draws[first], &run);
+        const int drawn = run_draw(c, &call, &draws[first], &run, true);
         run = (struct poulsback_index_plan){.parts = parts};
         if (call_redrawn(c)) {
             poulsback_vertex_indices_release(&indices);
@@ -2235,7 +2264,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         if (!sub_draw_passed(c, &call, result))
             return result;
     }
-    const int drawn = run_draw(c, &call, &draws[first], &run);
+    const int drawn = run_draw(c, &call, &draws[first], &run, true);
     if (call_redrawn(c))
         return gpu_draw(c, info, open, draws, n, depth_copy);
     return sub_draw_passed(c, &call, drawn) ? 1 : drawn;

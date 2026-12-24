@@ -402,6 +402,10 @@ struct poulsback_index_plan {
 /* The open draw: sub-draws of draw_vbo calls since the last pipe hook, not drawn yet
  * (docs/internals/mesa/draw-state.md#open-calls). ctx() draws it before any state changes. */
 #define POULSBACK_OPEN_DRAWS 128u
+/* The longest list that an open draw's run copies into the stream though the shared index sequence
+ * would take it alone. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that many
+ * such lists are about the stream's 1 MiB. */
+#define POULSBACK_OPEN_SEQUENCE 512u
 /* An open draw of user pointers holds at most this many rows (its indices are u16) and indices. A
  * call joins only when its copy is cheap: rows within 4 per index plus 32, and
  * POULSBACK_OPEN_CALL_BYTES. */

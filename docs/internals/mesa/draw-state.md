@@ -269,10 +269,22 @@ A call opens or joins only when all of these hold:
 At most 128 sub-draws wait, and a call that does not fit or join draws the open
 calls first.
 
-In the open calls, a sub-draw that the shared index sequence takes when drawn
-alone is drawn alone, so no sub-draw's index list grows beyond its own. A refused
-sub-draw of the open calls is skipped and counted by its own name; the others are
-drawn. An error that stops the context ends them.
+An unindexed list (`GL_POINTS`, `GL_LINES`, `GL_TRIANGLES`) drawn alone reads the
+shared index sequence and puts no index into the stream. In the open calls such a
+sub-draw joins a run as the others do when it has at most 512 indices
+(`POULSBACK_OPEN_SEQUENCE`), as the copy of a short list is expected to cost less
+than one more hardware draw. Mesa sends a `glBegin` strip or fan of three
+vertices as `GL_TRIANGLES`, so a model of short strips mixes them with real
+strips. A longer list goes alone, with the sequence, and so does every list whose
+fragment code counts toward its job ([splitting a frame into
+jobs](../compiler/index.md#splitting-a-frame-into-jobs)).
+
+A frame with runs holds at most 1,086 sub-draws, one without runs what the TA
+window takes ([writer limits](frames.md#writer-limits)). So a frame of some 1,087
+to 1,480 short lists needs a second batch only when they join.
+
+A refused sub-draw of the open calls is skipped and counted by its own name; the
+others are drawn. An error that stops the context ends them.
 
 With `POULSBACK_SELFCHECK`, a call that joins and the drawing of the open calls
 compare a digest of the bound state with the one taken when they opened and abort
