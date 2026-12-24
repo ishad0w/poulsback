@@ -136,9 +136,8 @@ static inline size_t poulsback_fragment_texture_bytes(const struct poulsback_fra
 }
 struct poulsback_fragment_state {
     bool flat;
-    bool clamped; /* the vertex colour lies in [0, 1] (clamp_vertex_color) */
-    bool derivative_window;
-    bool derivative_fbo;
+    bool clamped;           /* the vertex colour lies in [0, 1] (clamp_vertex_color) */
+    bool derivative_target; /* the target and tests take a program with derivatives */
     /* the vertex outputs that are the same on every vertex, by location below 64: a draw of filled
      * triangles may iterate them flat */
     uint64_t invariant;

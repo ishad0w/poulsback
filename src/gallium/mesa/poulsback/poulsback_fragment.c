@@ -231,11 +231,9 @@ static unsigned window_derivative_nir(const nir_shader *nir)
 static bool window_derivative_ir(const struct sgx535_fs_nir *fs, bool *position)
 {
     *position = false;
-    /* No gradient of a texture's result and no derivative-driven implicit coordinate; an incoming
-     * varying must end before the first sample. */
-    unsigned output = 0, first_sample = fs->count;
-    uint32_t last_input[SGX535_FS_MAX_VARYINGS] = {0};
-    bool iterated[SGX535_FS_MAX_VARYINGS] = {false};
+    /* No gradient of a texture's result and no derivative-driven implicit coordinate. */
+    unsigned output = 0;
+    bool sampled = false;
     enum { SAMPLE = 1, GRADIENT = 2 };
     uint8_t dependency[SGX535_FS_MAX_INSTRUCTIONS] = {0};
     for (uint32_t i = 0; i < fs->count; i++) {
@@ -254,23 +252,19 @@ static bool window_derivative_ir(const struct sgx535_fs_nir *fs, bool *position)
                     fs->key.varying[in->index].packed ||
                     fs->varying_location[in->index] < VARYING_SLOT_VAR0)
                     return false;
-                last_input[in->index] = MAX2(last_input[in->index], i);
-                continue;
-            case SGX535_FS_UNIFORM:
-                if (in->comp)
-                    return false;
                 continue;
             case SGX535_FS_SYSTEM:
                 if (in->index > SGX535_FS_FRAG_W)
                     return false;
                 *position = true;
                 continue;
+            case SGX535_FS_UNIFORM:
             case SGX535_FS_CONST:
                 continue;
             case SGX535_FS_TEX:
                 if (in->dim != 2 || in->comp != SGX535_FS_TEX_IMPLICIT || in->imm)
                     return false;
-                first_sample = MIN2(first_sample, i);
+                sampled = true;
                 sources = 2;
                 break;
             case SGX535_FS_TEXC:
@@ -285,31 +279,14 @@ static bool window_derivative_ir(const struct sgx535_fs_nir *fs, bool *position)
             default:
                 return false;
             }
-        for (unsigned c = 0; c < sources; c++) {
-            const struct sgx535_fs_instruction *src = &fs->ir[in->src[c]];
+        for (unsigned c = 0; c < sources; c++)
             dependency[i] |= dependency[in->src[c]];
-            if (src->op == SGX535_FS_INPUT) {
-                last_input[src->index] =
-                    MAX2(last_input[src->index], in->op == SGX535_FS_OUTPUT ? fs->count : i);
-                iterated[src->index] |= in->op != SGX535_FS_TEX;
-            }
-        }
         const bool gradient = in->op == SGX535_FS_DDX || in->op == SGX535_FS_DDY;
         if ((gradient && (dependency[i] & SAMPLE)) || (in->op == SGX535_FS_TEX && dependency[i]))
             return false;
         dependency[i] |= in->op == SGX535_FS_TEX ? SAMPLE : gradient ? GRADIENT : 0;
     }
-    if (first_sample < fs->count) {
-        bool reusable = false;
-        if (*position)
-            return false;
-        for (unsigned v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
-            reusable |=
-                iterated[v] && last_input[v] < first_sample && fs->key.varying[v].components >= 2;
-        if (!reusable)
-            return false;
-    }
-    return output == 15u;
+    return output == 15u && !(sampled && *position);
 }
 
 static void unit_coordinates(struct poulsback_fragment *f);
@@ -1392,25 +1369,16 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                           blend_factor(rt->alpha_src_factor), blend_factor(rt->alpha_dst_factor)};
     struct sgx535_fs_feedback *k = &s->feedback;
     const struct sgx535_isp_stencil *main_face, *other;
-    /* BGRX8 differs from BGRA8 only in blend factors, which a derivative draw does not have. */
-    const bool derivative_colour = fb->samples <= 1 && fb->nr_cbufs == 1 && target &&
-                                   (colour->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-                                    colour->format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
-                                   colour->nr_samples <= 1 && target->nr_samples <= 1 &&
-                                   !poulsback_fragment_multisample(rs, fb) && !rt->blend_enable &&
-                                   !b->logicop_enable && rt->colormask == 15 && !z->depth_enabled &&
-                                   !z->stencil[0].enabled && !z->alpha_enabled;
     const bool swap = poulsback_scene_color_swap_rb(fb->cbufs[0].format);
     *s = (struct poulsback_fragment_state){
         .flat = flat,
         .clamped = rs->clamp_vertex_color,
-        .derivative_window = derivative_colour && (target->bind & PIPE_BIND_SHARED),
-        .derivative_fbo = derivative_colour && !fb->zsbuf.texture && !fb->resolve &&
-                          !fb->viewmask && !fb->pls_enabled &&
-                          target->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
-                          target->target == PIPE_TEXTURE_2D && !target->last_level &&
-                          target->nr_storage_samples <= 1 && target->format == colour->format &&
-                          !colour->level && !colour->first_layer && !colour->last_layer,
+        .derivative_target = fb->samples <= 1 && fb->nr_cbufs == 1 && target &&
+                             (colour->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                              colour->format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
+                             colour->nr_samples <= 1 && target->nr_samples <= 1 &&
+                             !poulsback_fragment_multisample(rs, fb) && !b->logicop_enable &&
+                             rt->colormask == 15 && !z->stencil[0].enabled && !z->alpha_enabled,
         .height = fb->height,
         .pixels = (uint64_t)fb->width * fb->height,
         .isp = {.depth_test = z->depth_enabled,
@@ -1522,12 +1490,6 @@ static bool isp_groups(struct variant *x, const struct sgx535_isp_state *isp,
     memcpy(out->isp, x->isp, sizeof(out->isp));
     out->isp_groups = x->isp_groups;
     return x->isp_ok;
-}
-
-/* An FBO takes the window's gl_FragCoord Y words too (y = height - y). */
-static bool derivative_draw_supported(const struct poulsback_fragment_state *s)
-{
-    return s->isp.object == SGX535_ISP_TRIANGLES && (s->derivative_window || s->derivative_fbo);
 }
 
 /* False for an entry the encoder would not have written: a stride it refuses, a second area, or
@@ -1666,8 +1628,8 @@ static bool alpha_test_passes(const struct poulsback_fragment *f,
     }
     return true;
 }
-/* S without a test that always passes, as if the test were off. derivative_window and
- * derivative_fbo stay false: a program with derivatives stays refused. */
+/* S without a test that always passes, as if the test were off. derivative_target stays
+ * false: a program with derivatives stays refused. */
 static const struct poulsback_fragment_state *tested_state(const struct poulsback_fragment *f,
                                                            const struct poulsback_fragment_state *s,
                                                            struct poulsback_fragment_state *copy)
@@ -1714,8 +1676,7 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
     const struct poulsback_fragment_state *drawn = tested_state(f, s, &copy);
     uint32_t sa[SGX535_FS_MAX_CONSTANTS];
     if (!f->last_valid || (drawn != s) != f->last_untested || s->flat != l->flat ||
-        s->clamped != l->clamped || s->derivative_window != l->derivative_window ||
-        s->derivative_fbo != l->derivative_fbo ||
+        s->clamped != l->clamped || s->derivative_target != l->derivative_target ||
         ((s->invariant ^ l->invariant) & f->routable_locations) || s->height != l->height ||
         s->frag_x != l->frag_x || s->blend_color != l->blend_color || s->swap_rb != l->swap_rb ||
         (s->viewport != NULL) != (l->viewport != NULL) ||
@@ -1796,7 +1757,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     const struct sgx535_fs_variant *v;
     struct variant *x;
     const struct body *b;
-    if (f->derivative_axes && !derivative_draw_supported(s)) {
+    if (f->derivative_axes && !(s->derivative_target && s->isp.object == SGX535_ISP_TRIANGLES)) {
         *refusal = "derivatives require a supported target";
         return NULL;
     }
@@ -1807,9 +1768,8 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
                 return NULL;
             }
             const struct sgx535_fs_sampler *form = &s->texture[u]->form;
-            if (f->derivative_axes &&
-                (!s->derivative_window || form->result != SGX535_FS_RESULT_U8X4 || form->compare ||
-                 form->linear || form->wrap[0] || form->wrap[1])) {
+            if (f->derivative_axes && (form->result != SGX535_FS_RESULT_U8X4 || form->compare ||
+                                       form->linear || form->wrap[0] || form->wrap[1])) {
                 *refusal = "mixed derivative sampling form";
                 return NULL;
             }

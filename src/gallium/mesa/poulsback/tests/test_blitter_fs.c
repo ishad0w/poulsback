@@ -1118,13 +1118,13 @@ static void invariant_routing(void)
             continue;
         struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
         const uint32_t tcs = poulsback_fragment_tcs(f, tc);
-        /* a derivative program refuses lines (no derivative window there) */
+        /* a derivative program refuses lines */
         for (unsigned draw = 0; draw < 3; draw += form == 1 && draw == 0 ? 2u : 1u) {
             float cb[8];
             struct poulsback_fragment_texture t;
             struct poulsback_fragment_state s;
             cache_state(CHANGES, cb, &t, &s);
-            s.derivative_window = form == 1;
+            s.derivative_target = form == 1;
             s.invariant = draw == 2 ? 0 : UINT64_C(3) << VARYING_SLOT_VAR0;
             if (draw == 1)
                 s.isp.object = SGX535_ISP_LINES;
@@ -2379,10 +2379,18 @@ static void gamma_draws(void)
 static const uint32_t derivative_viewport[6] = {0x3f800000u, 0x3f000000u, 0x3f800000u,
                                                 0x3f000000u, 0x3f000000u, 0x3f000000u};
 
-/* The state of a draw to a window (shared) or an FBO texture (not) of FORMAT. */
-static void derivative_state(enum pipe_format format, unsigned width, unsigned height, bool window,
-                             struct poulsback_fragment_state *state)
+/* The state of a draw with DEPTH and BLEND to a window (shared) or an FBO texture (not) of FORMAT,
+ * with a depth attachment where a depth or stencil test is on. */
+static void derivative_tested_state(enum pipe_format format, unsigned width, unsigned height,
+                                    bool window, const struct pipe_depth_stencil_alpha_state *depth,
+                                    const struct pipe_blend_state *blend,
+                                    struct poulsback_fragment_state *state)
 {
+    struct pipe_resource zs = {.target = PIPE_TEXTURE_2D,
+                               .format = PIPE_FORMAT_S8_UINT_Z24_UNORM,
+                               .width0 = width,
+                               .height0 = height,
+                               .bind = PIPE_BIND_DEPTH_STENCIL};
     struct pipe_resource target = {.target = PIPE_TEXTURE_2D,
                                    .format = format,
                                    .width0 = width,
@@ -2394,10 +2402,18 @@ static void derivative_state(enum pipe_format format, unsigned width, unsigned h
                                         .nr_cbufs = 1,
                                         .cbufs = {{.texture = &target, .format = format}}};
     const struct pipe_rasterizer_state raster = {0};
-    const struct pipe_depth_stencil_alpha_state depth = {0};
-    const struct pipe_blend_state blend = {.rt = {{.colormask = PIPE_MASK_RGBA}}};
-    CHECK(poulsback_fragment_state(&raster, &depth, &blend, &(const struct pipe_blend_color){0},
+    if (depth->depth_enabled || depth->stencil[0].enabled)
+        fb.zsbuf = (struct pipe_surface){.texture = &zs, .format = zs.format};
+    CHECK(poulsback_fragment_state(&raster, depth, blend, &(const struct pipe_blend_color){0},
                                    &(const struct pipe_stencil_ref){0}, &fb, false, state));
+}
+
+static void derivative_state(enum pipe_format format, unsigned width, unsigned height, bool window,
+                             struct poulsback_fragment_state *state)
+{
+    derivative_tested_state(
+        format, width, height, window, &(const struct pipe_depth_stencil_alpha_state){0},
+        &(const struct pipe_blend_state){.rt = {{.colormask = PIPE_MASK_RGBA}}}, state);
 }
 
 /* A bound program kept past the next draw. */
@@ -2455,8 +2471,7 @@ static void derivative_targets(struct poulsback_fragment *f)
             const char *refusal = NULL;
             struct poulsback_fragment_state state;
             derivative_state(targets[t].format, 17, 31, window, &state);
-            CHECK(state.derivative_window == (window && targets[t].taken) &&
-                  state.derivative_fbo == (!window && targets[t].taken));
+            CHECK(state.derivative_target == targets[t].taken);
             state.cb0 = cb;
             state.bytes = sizeof(cb);
             state.viewport = derivative_viewport;
@@ -2476,17 +2491,69 @@ static void derivative_targets(struct poulsback_fragment *f)
         }
 }
 
+/* Which tests and colour operations take a derivative draw: a compositor's premultiplied blend and
+ * a UI toolkit's depth test do, on a window and on an FBO alike; what writes part of a pixel, reads
+ * the target through a logic op or discards by the colour or the stencil stays refused. */
+static void derivative_tests(struct poulsback_fragment *f)
+{
+    static const struct pipe_rt_blend_state replace = {.colormask = PIPE_MASK_RGBA},
+                                            over = {
+                                                .blend_enable = 1,
+                                                .rgb_func = PIPE_BLEND_ADD,
+                                                .rgb_src_factor = PIPE_BLENDFACTOR_ONE,
+                                                .rgb_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+                                                .alpha_func = PIPE_BLEND_ADD,
+                                                .alpha_src_factor = PIPE_BLENDFACTOR_ONE,
+                                                .alpha_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+                                                .colormask = PIPE_MASK_RGBA};
+    static const struct {
+        struct pipe_depth_stencil_alpha_state depth;
+        struct pipe_blend_state blend;
+        bool taken;
+    } draws[] = {
+        {.blend = {.rt = {over}}, .taken = true},
+        {.depth = {.depth_enabled = 1, .depth_func = PIPE_FUNC_LESS},
+         .blend = {.rt = {over}},
+         .taken = true},
+        {.depth = {.depth_enabled = 1, .depth_writemask = 1, .depth_func = PIPE_FUNC_LESS},
+         .blend = {.rt = {replace}},
+         .taken = true},
+        {.depth = {.stencil = {{.enabled = 1, .func = PIPE_FUNC_EQUAL, .valuemask = 0xff}}},
+         .blend = {.rt = {over}}},
+        {.depth = {.alpha_enabled = 1, .alpha_func = PIPE_FUNC_GREATER, .alpha_ref_value = .5f},
+         .blend = {.rt = {replace}}},
+        {.blend = {.logicop_enable = 1, .logicop_func = PIPE_LOGICOP_XOR, .rt = {replace}}},
+        {.blend = {.rt = {{.colormask = PIPE_MASK_RGB}}}},
+    };
+    for (unsigned window = 0; window < 2; ++window)
+        for (unsigned d = 0; d < ARRAY_SIZE(draws); ++d) {
+            const float cb[9] = {7, 6, 5, 4, 3, window ? -1.0f : 1.0f, 2, 9, 8};
+            const char *refusal = NULL;
+            struct poulsback_fragment_state state;
+            derivative_tested_state(PIPE_FORMAT_B8G8R8A8_UNORM, 17, 31, window, &draws[d].depth,
+                                    &draws[d].blend, &state);
+            CHECK(state.derivative_target == draws[d].taken);
+            state.cb0 = cb;
+            state.bytes = sizeof(cb);
+            state.viewport = derivative_viewport;
+            const struct poulsback_frame_fragment *bound =
+                poulsback_fragment_draw(f, &state, &refusal);
+            CHECK(draws[d].taken ? bound && !refusal : !bound && refusal);
+        }
+}
+
 static void derivative_bind(struct poulsback_fragment *f, unsigned axes)
 {
     static const unsigned dimensions[][2] = {
         {1, 1}, {17, 31}, {65, 63}, {127, 95}, {SGX535_TEXTURE_MAX_SIZE, SGX535_TEXTURE_MAX_SIZE}};
     derivative_targets(f);
+    derivative_tests(f);
     for (unsigned i = 0; i < ARRAY_SIZE(dimensions); ++i)
         for (unsigned window = 0; window < 2; ++window) {
             struct poulsback_fragment_state state;
             derivative_state(PIPE_FORMAT_B8G8R8A8_UNORM, dimensions[i][0], dimensions[i][1], window,
                              &state);
-            CHECK(state.derivative_window == !!window && state.derivative_fbo == !window);
+            CHECK(state.derivative_target);
             float cb[9] = {7, 6, 5, 4, 3, window ? -1.0f : 1.0f, 2, 9, 8};
             const char *refusal = NULL;
             state.cb0 = cb;
@@ -2518,7 +2585,7 @@ static void derivative_bind(struct poulsback_fragment *f, unsigned axes)
                 CHECK(!poulsback_fragment_draw(f, &state, &refusal) && refusal);
                 state.bytes = sizeof(cb);
             }
-            state.derivative_window = state.derivative_fbo = false;
+            state.derivative_target = false;
             CHECK(!poulsback_fragment_draw(f, &state, &refusal) && refusal);
         }
 }
@@ -2703,7 +2770,7 @@ static void derivative_flow(void)
             derivative_state(PIPE_FORMAT_B8G8R8A8_UNORM, 17, 31, false, &state);
             state.cb0 = cb, state.bytes = sizeof(cb), state.viewport = derivative_viewport;
             /* a colour-only FBO draws it, with the window's Y words: its height 31 and -1 */
-            CHECK(state.derivative_fbo && !state.derivative_window);
+            CHECK(state.derivative_target);
             bound = poulsback_fragment_draw(f, &state, &refusal);
             CHECK(bound && !refusal);
             height = sign = 0;
@@ -2718,10 +2785,13 @@ static void derivative_flow(void)
     }
 }
 
+/* A derivative beside a texture read: taken with every varying dead before the read (0), with one
+ * the output reads after it (3) and with an integer uniform (5); refused where the gradient is the
+ * read's own (1), the coordinate a gradient's (2) or the program reads gl_FragCoord (4). */
 static void derivative_texture(void)
 {
     static const nir_shader_compiler_options options = {0};
-    for (unsigned form = 0; form < 5; form++) {
+    for (unsigned form = 0; form < 6; form++) {
         nir_builder b =
             nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "mixed-derivative");
         nir_def *zero = nir_imm_int(&b, 0), *quarter = nir_imm_float(&b, .25f);
@@ -2748,6 +2818,8 @@ static void derivative_texture(void)
                      nir_ddy(&b, nir_channel(&b, q, 1)), nir_channel(&b, &tex->def, 0),
                      form == 3   ? nir_channel(&b, uv, 0)
                      : form == 4 ? nir_ddx(&b, nir_channel(&b, nir_load_frag_coord(&b), 0))
+                     : form == 5 ? nir_i2f32(&b, nir_load_uniform(&b, 1, 32, zero, .range = 1,
+                                                                  .dest_type = nir_type_int32))
                                  : nir_imm_float(&b, 1)),
             zero, .write_mask = 15, .src_type = nir_type_float32,
             .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
@@ -2755,12 +2827,13 @@ static void derivative_texture(void)
         nir_validate_shader(b.shader, "mixed derivative texture");
         const char *why = NULL;
         struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &why);
-        if (form) {
+        if (form == 1 || form == 2 || form == 4) {
             CHECK(!f && why);
             ralloc_free(b.shader);
             continue;
         }
         CHECK(f && !why);
+        const int32_t cb[4] = {3};
         struct pipe_resource resource = {.target = PIPE_TEXTURE_2D,
                                          .format = PIPE_FORMAT_B8G8R8A8_UNORM,
                                          .width0 = 8,
@@ -2776,7 +2849,9 @@ static void derivative_texture(void)
         CHECK(poulsback_texture_layout(&resource, &layout));
         CHECK(sgx535_texture_words(&layout, &sampler, &(const struct sgx535_texture_view){0},
                                    0x100000u, texture.words) == SGX535_TEXTURE_OK);
-        struct poulsback_fragment_state state = {.derivative_window = true,
+        struct poulsback_fragment_state state = {.derivative_target = true,
+                                                 .cb0 = cb,
+                                                 .bytes = sizeof(cb),
                                                  .key = {.colormask = 15},
                                                  .isp = {.object = SGX535_ISP_TRIANGLES},
                                                  .texture = {[0] = &texture}};
@@ -2785,15 +2860,30 @@ static void derivative_texture(void)
         unsigned samples = 0;
         for (uint32_t i = 0; i < bound->instruction_count; i++)
             if (bound->words[2u * i + 1u] >> 27 == 28) {
-                CHECK((bound->words[2u * i + 1u] & 0x00940004u) == 4u);
+                /* no .skipinv, .syncs or wide bank; coordinates in primaries unless the output reads
+                 * the varying they would replace */
+                CHECK((bound->words[2u * i + 1u] & 0x00940004u) == (form == 3 ? 0u : 4u));
                 samples++;
             }
         CHECK(samples == 1);
+        /* biased coordinates (an NPOT LINEAR texture under CLAMP_TO_EDGE): a longer program with the
+         * same sample */
+        const uint32_t unbiased = bound->instruction_count;
+        texture.form.apron = SGX535_FS_APRON_BIAS;
+        bound = poulsback_fragment_draw(f, &state, &why);
+        CHECK(bound && !why && !bound->per_instance && bound->instruction_count > unbiased);
+        samples = 0;
+        for (uint32_t i = 0; i < bound->instruction_count; i++)
+            if (bound->words[2u * i + 1u] >> 27 == 28) {
+                CHECK((bound->words[2u * i + 1u] & 0x00940004u) == (form == 3 ? 0u : 4u));
+                samples++;
+            }
+        CHECK(samples == 1);
+        texture.form.apron = SGX535_FS_APRON_NONE;
         texture.form.linear = true;
         CHECK(!poulsback_fragment_draw(f, &state, &why) && why);
         texture.form.linear = false;
-        state.derivative_window = false;
-        state.derivative_fbo = true;
+        texture.form.wrap[0] = 1;
         CHECK(!poulsback_fragment_draw(f, &state, &why) && why);
         poulsback_fragment_destroy(f);
         ralloc_free(b.shader);

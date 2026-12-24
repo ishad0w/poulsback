@@ -1439,8 +1439,8 @@ them through `GL_OES_standard_derivatives` (the screen's
 
 - smooth generic varyings;
 - `gl_FragCoord` (the window's Y words, height and −1, on the window and
-  on a colour-only FBO alike, as every program reads it);
-- float uniforms;
+  on an FBO alike, as every program reads it);
+- float, integer and boolean uniforms;
 - supported scalar ALU.
 
 Vector components, swizzles, modifiers and repeated derivatives use the
@@ -1450,11 +1450,13 @@ accepted once they flatten into selects, and any flow the backend IR
 keeps refuses (the check is on that IR).
 
 The draw takes triangles on a single-sample BGRA8 or BGRX8 colour
-surface (a 24-bit visual's window) with all four channels written and depth, stencil, alpha test,
-blending and logic op disabled. The window and
-colour-only FBO paths use the framebuffer's actual dimensions and the
-ordinary validated viewport; derivative instructions do not encode image
-sizes. An FBO has no depth attachment and renders into an unshared 2D texture of one level.
+surface with all four channels written and stencil, alpha test and logic op
+disabled. Blending and the depth test are free, and a window, an imported
+buffer and an FBO with or without a depth attachment are one path: a gradient
+comes from the quad's iterated values, and the epilogue, the tests and the
+target only decide what becomes of the pixel. Every path uses the framebuffer's
+actual dimensions and the ordinary validated viewport; derivative instructions
+do not encode image sizes.
 
 Mesa lowers Y derivatives by multiplying the operand by the X component
 of its framebuffer-orientation uniform: −1 for a top-down window, +1 for
@@ -1465,17 +1467,15 @@ shape.
 
 ### Derivatives with sampling
 
-On the window path, straight-line derivatives can coexist with implicit
-2D U8X4 sampling when:
+Straight-line derivatives can coexist with implicit 2D U8X4 sampling when:
 
 - derivative operands do not depend on texture results;
-- sample coordinates depend on neither texture nor derivative results;
-- at least one already iterated smooth F32 varying is dead before the
-  first sample.
+- sample coordinates depend on neither texture nor derivative results.
 
-Its existing primaries stage computed coordinates without increasing the
-primary budget; values kept for outputs or read later prevent reuse.
-Other live primary ranges are preserved.
+The primaries of a smooth F32 varying that is dead before the first sample
+stage computed coordinates without increasing the primary budget; values kept
+for outputs or read later prevent that reuse, and the coordinates then take
+temporaries. Other live primary ranges are preserved.
 
 Other limits:
 
