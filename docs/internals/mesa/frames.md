@@ -214,6 +214,11 @@ A new texture also ends a frame in two cases:
 `texture_room_holds` and `texture_room_deleted` count those ends
 ([run metrics](../../development/diagnostics.md#run-metrics)).
 
+Each draw asks whether the frame holds its textures already. The context keeps, by a
+hash of the image, the place in its list where it put it; the entry there decides, and
+the list is searched only when it is another. The image itself carries no mark, because
+contexts on several threads share it.
+
 ### Frames refused at submission
 
 A frame refused for capacity by `SUBMIT` (nothing queued, after the kernel's own

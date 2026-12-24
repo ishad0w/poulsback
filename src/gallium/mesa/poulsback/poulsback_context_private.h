@@ -132,6 +132,7 @@ struct state {
     } u;
 };
 #define POULSBACK_CONTEXT_FRAME_TEXTURES 96u
+#define POULSBACK_CONTEXT_FRAME_HOLDS 256u /* a power of two */
 #define POULSBACK_OPERATION_TEXTURES (2u * SGX535_FS_MAX_SAMPLERS + 1u)
 struct poulsback_texture_capture {
     uint32_t count;
@@ -856,6 +857,9 @@ struct poulsback_context {
     struct pipe_resource *frame_texture[POULSBACK_CONTEXT_FRAME_TEXTURES];
     struct poulsback_ws_image *frame_image[POULSBACK_CONTEXT_FRAME_TEXTURES];
     struct poulsback_ws_depth *frame_depth[POULSBACK_CONTEXT_FRAME_TEXTURES];
+    /* By a hash of the image or depth, its place in those lists. A hint: what stands there decides,
+     * so one of an earlier frame, or of another object of that hash, only costs a search. */
+    uint8_t frame_texture_at[POULSBACK_CONTEXT_FRAME_HOLDS];
     /* Each fragment unit's last colour texture and its words, valid while the sampler bank's BINDS
      * and the image are the same; the resource is referenced. */
     struct poulsback_texture_unit {

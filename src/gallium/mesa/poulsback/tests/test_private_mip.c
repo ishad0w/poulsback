@@ -1945,6 +1945,21 @@ static void wide_depth(int fd)
     printf("Wide window depth: metadata only, its planes refused\n");
 }
 
+/* A form with levels of any kind is copied with them. */
+static void texture_bytes(void)
+{
+    struct poulsback_fragment_texture t = {0};
+    uint8_t *const counts[] = {&t.form.stride_levels, &t.form.volume_levels, &t.form.depth_levels,
+                               &t.form.padded_levels};
+    CHECK(poulsback_fragment_texture_bytes(&t) ==
+          offsetof(struct poulsback_fragment_texture, level_words));
+    for (unsigned k = 0; k < ARRAY_SIZE(counts); k++) {
+        *counts[k] = 1;
+        CHECK(poulsback_fragment_texture_bytes(&t) == sizeof(t));
+        *counts[k] = 0;
+    }
+}
+
 /* A sampler's LOD bias (the texture's plus the unit's, which Mesa quantizes
  * but never clamps) reaches the word clamped to +-the screen's cap; the cap is
  * the screen's published one (test_loader.c ties it to the word's field). */
@@ -1999,6 +2014,17 @@ static void lod_bias_clamp(int fd)
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                   &capture));
         CHECK((sample.words[0] >> 21 & 63u) == field[k]);
+        CHECK(!poulsback_context_texture_capture_release(&capture));
+        /* the unit's kept words, into memory with other contents: a form without levels of its own
+         * is written up to them, and no further */
+        struct poulsback_fragment_texture again;
+        const size_t bytes_of = poulsback_fragment_texture_bytes(&sample);
+        memset(&again, 0xa5, sizeof(again));
+        capture = (struct poulsback_texture_capture){0};
+        CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &again, &why,
+                                                  &capture));
+        CHECK(bytes_of == offsetof(struct poulsback_fragment_texture, level_words) &&
+              !memcmp(&again, &sample, bytes_of) && again.level_words[0][0][0] == 0xa5a5a5a5u);
         CHECK(!poulsback_context_texture_capture_release(&capture));
         CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
         pipe_sampler_view_reference(&view, NULL);
@@ -2095,6 +2121,101 @@ static void color_lod_views(int fd)
         CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
         CHECK(!poulsback_sampler_state_delete(c.samplers, state));
     }
+    poulsback_context_texture_units_release(&c);
+    CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
+    screen.resource_destroy(&screen, r);
+    CHECK(!live_bytes && !poulsback_resource_domain_destroy(domain));
+}
+
+/* Kept words answer only for the same key: with one part of a texture's entry changed, and false
+ * words in it, the words are made anew; with none changed the false words are taken. */
+static void texture_words_key(int fd)
+{
+#define PART(field) offsetof(struct poulsback_texture_cache_entry, field)
+    static const size_t parts[] = {
+        PART(valid),
+        PART(kept.box),
+        PART(resource_serial),
+        PART(key.resource),
+        PART(key.target),
+        PART(key.format),
+        PART(key.first_level),
+        PART(key.last_level),
+        PART(key.first_layer),
+        PART(key.last_layer),
+        PART(key.swizzle[0]),
+        PART(key.swizzle[3]),
+        PART(key.sampler),
+        PART(key.sampler.lod_bias),
+        PART(key.sampler.min_lod),
+        PART(key.sampler.max_lod),
+    };
+#undef PART
+    struct pipe_screen screen = {.caps = {.max_texture_lod_bias = 3.875f}};
+    struct poulsback_resource_domain *domain;
+    const struct pipe_resource description = {.target = PIPE_TEXTURE_2D,
+                                              .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                              .width0 = 32,
+                                              .height0 = 32,
+                                              .depth0 = 1,
+                                              .array_size = 1,
+                                              .last_level = 2,
+                                              .bind = PIPE_BIND_SAMPLER_VIEW};
+    const struct pipe_sampler_state sampler = {.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                               .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                               .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                               .min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST,
+                                               .max_lod = 8};
+    const struct pipe_sampler_view d = {.target = PIPE_TEXTURE_2D,
+                                        .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                        .u.tex = {.last_level = 2},
+                                        .swizzle_r = PIPE_SWIZZLE_X,
+                                        .swizzle_g = PIPE_SWIZZLE_Y,
+                                        .swizzle_b = PIPE_SWIZZLE_Z,
+                                        .swizzle_a = PIPE_SWIZZLE_W};
+    struct sgx535_texture_layout layout;
+    uint32_t bytes;
+    CHECK(poulsback_texture_layout(&description, &layout) &&
+          poulsback_texture_storage_bytes(&layout, &bytes));
+    expected_bytes = (bytes + 4095u) & ~UINT64_C(4095);
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    struct pipe_resource *r = screen.resource_create(&screen, &description);
+    CHECK(r);
+    struct poulsback_context c = {
+        .base = {.screen = &screen, .sampler_view_destroy = destroy_sampler_view}};
+    CHECK(!poulsback_sampler_bank_create(&c.base, &c.samplers));
+    void *state = NULL;
+    struct pipe_sampler_view *view = NULL;
+    CHECK(!poulsback_sampler_state_create(c.samplers, &sampler, &state));
+    CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, &state));
+    CHECK(!poulsback_sampler_view_create(c.samplers, r, &d, &view));
+    CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &view));
+
+    struct poulsback_texture_cache_entry *place = NULL, good = {0};
+    for (unsigned i = 0; i <= ARRAY_SIZE(parts) + 1u; i++) {
+        const bool first = !i, same = i == ARRAY_SIZE(parts) + 1u;
+        struct poulsback_texture_cache_entry other = good;
+        struct poulsback_fragment_texture sample = {0};
+        struct poulsback_texture_capture cap = {0};
+        const char *why = NULL;
+        other.kept.t.words[0] ^= 1u;
+        if (!first && !same)
+            ((unsigned char *)&other)[parts[i - 1u]] ^= 1u;
+        if (!first)
+            *place = other;
+        pipe_resource_reference(&c.texture_unit[0].resource, NULL); /* the unit's own words */
+        CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
+                                                  &cap));
+        CHECK(!poulsback_context_texture_capture_release(&cap));
+        for (unsigned k = 0; first && k < POULSBACK_TEXTURE_CACHE_SIZE; k++)
+            if (c.texture_cache[k].valid)
+                place = &c.texture_cache[k], good = *place;
+        CHECK(place && !memcmp(&sample, same ? &other.kept.t : &good.kept.t, sizeof(sample)));
+    }
+    CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
+    pipe_sampler_view_reference(&view, NULL);
+    CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
+    CHECK(!poulsback_sampler_state_delete(c.samplers, state));
     poulsback_context_texture_units_release(&c);
     CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
     screen.resource_destroy(&screen, r);
@@ -2402,7 +2523,7 @@ static void stride_mip_linear_capture(int fd)
         const struct poulsback_texture_cache_entry entry = c.texture_cache[at];
         cap = (struct poulsback_texture_capture){0};
         pipe_resource_reference(&c.texture_unit[0].resource, NULL);
-        again = (struct poulsback_fragment_texture){0};
+        memset(&again, 0xa5, sizeof(again)); /* every level is written */
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &again, &why,
                                                   &cap));
         CHECK(cap.count == 1 && !memcmp(&again, &sample, sizeof(sample)));
@@ -14940,7 +15061,9 @@ int main(void)
     twin_views(fd);
     vertex_views(fd);
     vertex_depth_views(fd);
+    texture_bytes();
     lod_bias_clamp(fd);
+    texture_words_key(fd);
     color_lod_views(fd);
     unsubmitted_flush_fence(fd);
     colour_copy_cases(fd);

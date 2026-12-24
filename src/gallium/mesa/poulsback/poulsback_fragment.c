@@ -1735,7 +1735,8 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
         if (!t)
             return false;
         if (f->last_tex_consts) {
-            if (memcmp(t, lt, sizeof(*lt)))
+            /* another form differs in the bytes that both have */
+            if (memcmp(t, lt, poulsback_fragment_texture_bytes(t)))
                 return false;
         } else {
             if (memcmp(&t->form, &lt->form, sizeof(lt->form)))
@@ -1943,7 +1944,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         memcpy(f->last_cb0, s->cb0, f->ir.cb_words * 4u);
     for (uint32_t m = f->ir.sampler_mask; m; m &= m - 1u) {
         uint32_t u = (uint32_t)__builtin_ctz(m);
-        f->last_texture[u] = *s->texture[u];
+        memcpy(&f->last_texture[u], s->texture[u], poulsback_fragment_texture_bytes(s->texture[u]));
     }
     f->last_tex_consts = tex_consts;
     f->last_variant = v;

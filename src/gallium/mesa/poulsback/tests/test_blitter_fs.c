@@ -1926,6 +1926,13 @@ static void volume_texsize(void)
     }
     for (unsigned j = 0; bound && j < bound->constant_count; j++)
         CHECK(bound->constants[j] != expected[2]); /* (N - 0.5) / P of S: no map constant */
+    /* one word of the last level alone is another: the next draw has it in its constants */
+    const uint32_t last_word = t.level_words[2][0][1] ^= 0x1000u;
+    bool renewed = false;
+    bound = poulsback_fragment_draw(f, &state, &why);
+    for (unsigned j = 0; bound && j < bound->constant_count; j++)
+        renewed |= bound->constants[j] == last_word;
+    CHECK(renewed);
     t.form.volume_levels = SGX535_FS_MAX_VOLUME_LEVELS + 1u;
     CHECK(!poulsback_fragment_draw(f, &state, &why));
     t.form.volume_levels = 0;

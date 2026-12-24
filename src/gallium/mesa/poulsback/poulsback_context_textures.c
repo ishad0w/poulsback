@@ -110,14 +110,36 @@ static void bilinear_form(struct sgx535_texture_sampler *sampler,
     sampler->min_filter = sampler->mag_filter = SGX535_FILTER_NEAREST;
 }
 
-static bool holds(uint32_t count, struct poulsback_ws_image *const *images,
-                  struct poulsback_ws_depth *const *depths, struct poulsback_ws_image *image,
-                  struct poulsback_ws_depth *depth)
+/* COUNT: neither is in the lists. */
+static uint32_t held_at(uint32_t count, struct poulsback_ws_image *const *images,
+                        struct poulsback_ws_depth *const *depths,
+                        const struct poulsback_ws_image *image,
+                        const struct poulsback_ws_depth *depth)
 {
-    for (uint32_t i = 0; i < count; i++)
-        if (images[i] == image && depths[i] == depth)
-            return true;
-    return false;
+    uint32_t i = 0;
+    while (i < count && (images[i] != image || depths[i] != depth))
+        i++;
+    return i;
+}
+
+/* The place in frame_texture_at of an image or a depth, whichever is not NULL. */
+static uint32_t hold_slot(const struct poulsback_ws_image *image,
+                          const struct poulsback_ws_depth *depth)
+{
+    const uintptr_t object = image ? (uintptr_t)image : (uintptr_t)depth;
+    return (uint32_t)(object >> 4u ^ object >> 12u) % POULSBACK_CONTEXT_FRAME_HOLDS;
+}
+
+/* Where the open frame holds an image or a depth; frame_texture_count: nowhere. */
+static uint32_t frame_held_at(const struct poulsback_context *c,
+                              const struct poulsback_ws_image *image,
+                              const struct poulsback_ws_depth *depth)
+{
+    const uint32_t hint = c->frame_texture_at[hold_slot(image, depth)];
+    if (hint < c->frame_texture_count && c->frame_image[hint] == image &&
+        c->frame_depth[hint] == depth)
+        return hint;
+    return held_at(c->frame_texture_count, c->frame_image, c->frame_depth, image, depth);
 }
 
 /* On success CAP owns the native reference. A duplicate's is dropped, never as the last: the
@@ -126,7 +148,7 @@ static bool capture_hold(struct poulsback_texture_capture *cap, struct pipe_reso
                          struct poulsback_ws_image *image, struct poulsback_ws_depth *depth,
                          bool shadow, uint64_t shadow_gen)
 {
-    if (holds(cap->count, cap->image, cap->depth, image, depth)) {
+    if (held_at(cap->count, cap->image, cap->depth, image, depth) < cap->count) {
         if (image)
             poulsback_ws_image_unref(image);
         else
@@ -154,8 +176,7 @@ static uint32_t holds_needed(const struct poulsback_context *c,
 {
     uint32_t needed = c->frame_texture_count;
     for (uint32_t i = 0; i < cap->count; i++)
-        needed += !holds(c->frame_texture_count, c->frame_image, c->frame_depth, cap->image[i],
-                         cap->depth[i]);
+        needed += frame_held_at(c, cap->image[i], cap->depth[i]) == c->frame_texture_count;
     return needed;
 }
 
@@ -227,13 +248,15 @@ int poulsback_context_texture_capture_adopt(struct poulsback_context *c,
         return -ENOSPC;
     /* Duplicates are released before any hold moves to the frame: on failure CAP still owns every
      * remaining reference. */
-    for (uint32_t i = 0; i < cap->count; i++)
-        if (holds(c->frame_texture_count, c->frame_image, c->frame_depth, cap->image[i],
-                  cap->depth[i])) {
+    for (uint32_t i = 0; i < cap->count; i++) {
+        const uint32_t held = frame_held_at(c, cap->image[i], cap->depth[i]);
+        if (held < c->frame_texture_count) {
+            c->frame_texture_at[hold_slot(cap->image[i], cap->depth[i])] = (uint8_t)held;
             int e = capture_drop(cap, i);
             if (e)
                 return e;
         }
+    }
     for (uint32_t i = 0; i < cap->count; i++) {
         uint32_t at;
         if (!cap->resource[i])
@@ -242,6 +265,7 @@ int poulsback_context_texture_capture_adopt(struct poulsback_context *c,
         c->frame_texture[at] = cap->resource[i];
         c->frame_image[at] = cap->image[i];
         c->frame_depth[at] = cap->depth[i];
+        c->frame_texture_at[hold_slot(cap->image[i], cap->depth[i])] = (uint8_t)at;
         cap->resource[i] = NULL;
         cap->image[i] = NULL;
         cap->depth[i] = NULL;
@@ -1618,7 +1642,7 @@ static int cached_image_hold(struct poulsback_texture_capture *cap, struct pipe_
         *refusal = "more textures than an operation holds";
         return -EOPNOTSUPP;
     }
-    *t = kept->t;
+    memcpy(t, &kept->t, poulsback_fragment_texture_bytes(&kept->t));
     return 0;
 }
 static int unit_cached(struct poulsback_context *c, uint32_t u, uint32_t binds, bool box,
@@ -1684,13 +1708,18 @@ static uint32_t capture_find_colour(const struct poulsback_texture_capture *cap,
     }
     return cap->count;
 }
+static void kept_copy(struct poulsback_texture_kept *to, const struct poulsback_texture_kept *from)
+{
+    memcpy(to, from,
+           offsetof(struct poulsback_texture_kept, t) + poulsback_fragment_texture_bytes(&from->t));
+}
 static void unit_take(struct poulsback_context *c, uint32_t u, uint32_t binds,
                       struct pipe_resource *r, const struct poulsback_texture_kept *kept)
 {
     struct poulsback_texture_unit *k = &c->texture_unit[u];
     pipe_resource_reference(&k->resource, r);
     k->binds = binds;
-    k->kept = *kept;
+    kept_copy(&k->kept, kept);
 }
 static void unit_keep(struct poulsback_context *c, uint32_t u, uint32_t binds, bool box,
                       const struct poulsback_sampler_binding *b,
@@ -1714,12 +1743,11 @@ static void unit_keep(struct poulsback_context *c, uint32_t u, uint32_t binds, b
         .t = *t,
     };
     unit_take(c, u, binds, b->resource, &kept);
-    c->texture_cache[texture_cache_index(b->resource)] = (struct poulsback_texture_cache_entry){
-        .valid = true,
-        .resource_serial = poulsback_resource_serial(b->resource),
-        .key = *b,
-        .kept = kept,
-    };
+    struct poulsback_texture_cache_entry *e = &c->texture_cache[texture_cache_index(b->resource)];
+    e->valid = true;
+    e->resource_serial = poulsback_resource_serial(b->resource);
+    e->key = *b;
+    kept_copy(&e->kept, &kept);
 }
 /* What the unit cannot do alone from vertex words is made in USE (sgx535_vertex_nir_texture). NULL,
  * or what the unit is instead of a texture the stage reads. */
