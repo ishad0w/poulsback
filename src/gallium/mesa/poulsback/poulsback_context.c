@@ -623,6 +623,11 @@ static bool stipple_prepare(struct poulsback_context *c, enum mesa_prim mode)
     c->stipple.current = true;
     return true;
 }
+/* Gallium's 0 and 1 are the same one sample; GL takes a renderbuffer of one declared sample. */
+static unsigned declared_samples(unsigned samples)
+{
+    return samples > 1 ? samples : 0;
+}
 static int scene_sample_snapshot_of(const struct pipe_framebuffer_state *fb,
                                     const struct pipe_rasterizer_state *raster,
                                     unsigned min_samples, uint32_t sample_mask,
@@ -635,13 +640,14 @@ static int scene_sample_snapshot_of(const struct pipe_framebuffer_state *fb,
         raster = &unbound;
     r = (struct poulsback_scene_sample_input){
         .version = POULSBACK_SCENE_SAMPLE_INPUT_VERSION,
-        .framebuffer_samples = fb->samples,
+        .framebuffer_samples = declared_samples(fb->samples),
         .effective_framebuffer_samples = util_framebuffer_get_num_samples(fb),
         .min_samples = min_samples,
         .sample_mask = sample_mask,
-        .color_resource_samples = color->texture ? color->texture->nr_samples : 0,
-        .color_storage_samples = color->texture ? color->texture->nr_storage_samples : 0,
-        .color_surface_samples = color->nr_samples,
+        .color_resource_samples = declared_samples(color->texture ? color->texture->nr_samples : 0),
+        .color_storage_samples =
+            declared_samples(color->texture ? color->texture->nr_storage_samples : 0),
+        .color_surface_samples = declared_samples(color->nr_samples),
         .depth_resource_samples = depth->texture ? depth->texture->nr_samples : 0,
         .depth_storage_samples = depth->texture ? depth->texture->nr_storage_samples : 0,
         .depth_surface_samples = depth->texture ? depth->nr_samples : 0,
@@ -673,7 +679,7 @@ static uint32_t mte_cull(const struct pipe_rasterizer_state *r)
 }
 #define WINDOW_ORIGIN_UPPER_LEFT 1u
 /* FB's frame shape. OBJECT: a frame object drawn from the window's own state, none of the bound
- * one. RAW: FB alone, every sample, no clear and no depth target. UNIFORMS are borrowed. */
+ * one. RAW: FB alone, no clear and no depth target. UNIFORMS are borrowed. */
 static int shape_of(struct poulsback_context *c, const struct pipe_framebuffer_state *fb, bool raw,
                     bool solid, bool flat, const uint32_t *uniforms, uint32_t uniform_count,
                     bool object, poulsback_frame_shape *shape)
@@ -684,8 +690,10 @@ static int shape_of(struct poulsback_context *c, const struct pipe_framebuffer_s
     const struct pipe_depth_stencil_alpha_state *z = object ? NULL : &c->bound[DEPTH]->u.depth;
     const float scale[3] = {(float)fb->width * .5f, (float)fb->height * -.5f, .5f};
     const float translate[3] = {(float)fb->width * .5f, (float)fb->height * .5f, .5f};
-    const uint32_t sample_mask = raw ? UINT_MAX : c->sample_mask;
-    const unsigned min_samples = raw ? 0 : c->min_samples;
+    /* Of a target's one sample: bound_state_supported has refused a draw whose mask lacks it, the
+     * other bits have no effect, and a frame object is drawn whatever the application has set. */
+    const uint32_t sample_mask = UINT_MAX;
+    const unsigned min_samples = object ? 0 : c->min_samples;
     const bool depth = !raw && c->scene_depth_target;
     struct sgx535_window_mesh_request *m = &shape->mesh.scene.foreground;
     struct poulsback_scene_sample_input samples = c->scene_samples;
@@ -693,9 +701,7 @@ static int shape_of(struct poulsback_context *c, const struct pipe_framebuffer_s
     memset(shape, 0, sizeof(*shape));
     if (object) {
         const bool depth_only = !fb->nr_cbufs && fb->zsbuf.texture;
-        if (scene_sample_snapshot_of(fb,
-                                     raw || !c->bound[RASTER] ? NULL : &c->bound[RASTER]->u.raster,
-                                     min_samples, sample_mask, &samples))
+        if (scene_sample_snapshot_of(fb, NULL, min_samples, sample_mask, &samples))
             return -EOPNOTSUPP;
         colour = poulsback_scene_color_format(depth_only ? PIPE_FORMAT_B8G8R8A8_UNORM
                                                          : fb->cbufs[0].format);

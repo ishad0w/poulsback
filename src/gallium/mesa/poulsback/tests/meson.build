@@ -413,6 +413,16 @@ if with_tests
   )
   test('poulsback-row-uploads', poulsback_row_uploads_test, suite : 'poulsback')
 
+  # The sample mask of a target with one sample, over the capability table's kernel.
+  poulsback_one_sample_test = executable(
+    'poulsback-one-sample', ['test_one_sample.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-one-sample', poulsback_one_sample_test, suite : 'poulsback')
+
   # The capability table (test_captable.c): every advertised capability is accepted, one meson test
   # per section, suite captable; its known-failing/ and limits/ rows are read at run time.
   poulsback_captable = executable(
