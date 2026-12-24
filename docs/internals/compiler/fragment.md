@@ -1469,8 +1469,9 @@ and coarse forms and operands that are not F32 refuse before that, as the IR no 
 apart.
 
 The draw takes triangles on a single-sample BGRA8 or BGRX8 colour
-surface with all four channels written and stencil, alpha test and logic op
-disabled. Blending and the depth test are free, and a window, an imported
+surface with all four channels written, alpha test and logic op disabled and a
+stencil that cannot change: no test, no write mask, or KEEP for every operation. Blending, the
+depth test and such a stencil test are free, and a window, an imported
 buffer and an FBO with or without a depth attachment are one path: a gradient
 comes from the quad's iterated values, and the epilogue, the tests and the
 target only decide what becomes of the pixel. Every path uses the framebuffer's

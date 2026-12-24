@@ -2645,7 +2645,7 @@ static void derivative_targets(struct poulsback_fragment *f)
 
 /* Which tests and colour operations take a derivative draw: a compositor's premultiplied blend and
  * a UI toolkit's depth test do, on a window and on an FBO alike; what writes part of a pixel, reads
- * the target through a logic op or discards by the colour or the stencil stays refused. */
+ * the target through a logic op, discards by the colour or updates the stencil stays refused. */
 static void derivative_tests(struct poulsback_fragment *f)
 {
     static const struct pipe_rt_blend_state replace = {.colormask = PIPE_MASK_RGBA},
@@ -2671,6 +2671,31 @@ static void derivative_tests(struct poulsback_fragment *f)
          .blend = {.rt = {replace}},
          .taken = true},
         {.depth = {.stencil = {{.enabled = 1, .func = PIPE_FUNC_EQUAL, .valuemask = 0xff}}},
+         .blend = {.rt = {over}},
+         .taken = true},
+        /* a write mask without an operation, an operation without a write mask */
+        {.depth = {.stencil = {{.enabled = 1,
+                                .func = PIPE_FUNC_EQUAL,
+                                .valuemask = 0xff,
+                                .writemask = 0xff},
+                               {.enabled = 1,
+                                .func = PIPE_FUNC_NOTEQUAL,
+                                .zpass_op = PIPE_STENCIL_OP_INCR,
+                                .valuemask = 0xff}}},
+         .blend = {.rt = {over}},
+         .taken = true},
+        {.depth = {.stencil = {{.enabled = 1,
+                                .func = PIPE_FUNC_EQUAL,
+                                .zpass_op = PIPE_STENCIL_OP_INCR,
+                                .valuemask = 0xff,
+                                .writemask = 0xff}}},
+         .blend = {.rt = {over}}},
+        {.depth = {.stencil = {{.enabled = 1, .func = PIPE_FUNC_EQUAL, .valuemask = 0xff},
+                               {.enabled = 1,
+                                .func = PIPE_FUNC_EQUAL,
+                                .fail_op = PIPE_STENCIL_OP_ZERO,
+                                .valuemask = 0xff,
+                                .writemask = 1}}},
          .blend = {.rt = {over}}},
         {.depth = {.alpha_enabled = 1, .alpha_func = PIPE_FUNC_GREATER, .alpha_ref_value = .5f},
          .blend = {.rt = {replace}}},

@@ -1377,7 +1377,7 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                               colour->format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
                              colour->nr_samples <= 1 && target->nr_samples <= 1 &&
                              !poulsback_fragment_multisample(rs, fb) && !b->logicop_enable &&
-                             rt->colormask == 15 && !z->stencil[0].enabled && !z->alpha_enabled,
+                             rt->colormask == 15 && !z->alpha_enabled,
         .height = fb->height,
         .pixels = (uint64_t)fb->width * fb->height,
         .isp = {.depth_test = z->depth_enabled,
@@ -1398,6 +1398,9 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                               : SGX535_FS_TARGET_B8G8R8A8,
                 .colormask = poulsback_scene_color_mask((uint8_t)rt->colormask, swap)},
         .swap_rb = swap};
+    /* A stencil that only tests decides the pixel's fate as the depth test does; an updating one can
+     * change the pass type (HW-SHADER-015). */
+    s->derivative_target = s->derivative_target && !poulsback_fragment_writes_stencil(&s->isp);
     /* a logic op replaces blending */
     if (b->logicop_enable) {
         s->key.logic = 1;
