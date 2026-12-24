@@ -128,6 +128,11 @@ An attachment must match its resource's level, layer, dimensions (except in a mi
 framebuffer) and effective sample count. Foreign or unsupported surfaces refuse
 before replacing references.
 
+No format has two samples or more. `glRenderbufferStorageMultisample` takes one for a
+colour renderbuffer. A draw to such a target goes out as to one that declares none, also
+with GL's multisampling, which is on by default. Alpha to coverage and to one skip a draw
+to it, by name. A depth buffer that declares a sample is refused when it is made.
+
 Colour and depth attachments of different sizes in one framebuffer ([mixed
 framebuffers](#mixed-framebuffers)) take any of the three depth
 formats, which share the planes. A mipmapped depth level is staged as a level-0

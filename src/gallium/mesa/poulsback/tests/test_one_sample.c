@@ -4,7 +4,8 @@
 /* The sample state over a target with one sample, on contexts of the published screen over the
  * capability table's kernel (test_captable_kernel.c). A mask that has the one sample draws as a
  * full one, whatever its other bits, and a target of one declared sample draws as one that declares
- * none; a draw under any other mask, with two samples wanted or with multisampling on is skipped.
+ * none, multisampling on or off; a draw under any other mask, with two samples wanted, with
+ * multisampling on over a target that declares none or with alpha to coverage or to one is skipped.
  * The clear before it goes to the GPU in every case, and none stops the context.
  *
  * usage: poulsback-one-sample */
@@ -51,9 +52,10 @@ static struct pipe_resource *image(struct pipe_screen *screen, enum pipe_format 
 }
 struct samples {
     unsigned mask, min, declared; /* the target's own samples: 0 or 1, both are one sample */
-    bool multisample, skipped;
+    bool multisample, dither, to_coverage, to_one, skipped;
 };
-static void bind_state(struct pipe_screen *screen, struct pipe_context *p, const struct samples *s)
+static void bind_state(struct pipe_screen *screen, struct pipe_context *p, const struct samples *s,
+                       bool depth)
 {
     const struct pipe_rasterizer_state r = {.multisample = s->multisample,
                                             .half_pixel_center = 1,
@@ -62,20 +64,25 @@ static void bind_state(struct pipe_screen *screen, struct pipe_context *p, const
                                             .depth_clip_far = 1,
                                             .line_width = 1,
                                             .point_size = 1};
-    const struct pipe_blend_state b = {.rt[0].colormask = PIPE_MASK_RGBA};
+    const struct pipe_blend_state b = {.rt[0].colormask = PIPE_MASK_RGBA,
+                                       .alpha_to_coverage_dither = s->dither,
+                                       .alpha_to_coverage = s->to_coverage,
+                                       .alpha_to_one = s->to_one};
     const struct pipe_depth_stencil_alpha_state z = {
-        .depth_enabled = 1, .depth_writemask = 1, .depth_func = PIPE_FUNC_LEQUAL};
+        .depth_enabled = depth, .depth_writemask = depth, .depth_func = PIPE_FUNC_LEQUAL};
     const struct pipe_vertex_element e[2] = {
         {.src_format = PIPE_FORMAT_R32G32B32A32_FLOAT, .src_stride = 32},
         {.src_format = PIPE_FORMAT_R32G32B32A32_FLOAT, .src_stride = 32, .src_offset = 16}};
     struct pipe_framebuffer_state fb = {
         .width = 64, .height = 64, .nr_cbufs = 1, .samples = s->declared};
-    fb.cbufs[0].texture =
-        image(screen, PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_BIND_RENDER_TARGET, s->declared);
+    fb.cbufs[0].texture = image(screen, PIPE_FORMAT_B8G8R8A8_UNORM,
+                                PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW, s->declared);
     fb.cbufs[0].format = PIPE_FORMAT_B8G8R8A8_UNORM;
     fb.cbufs[0].nr_samples = s->declared;
-    fb.zsbuf.texture = image(screen, PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_BIND_DEPTH_STENCIL, 0);
-    fb.zsbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+    if (depth) {
+        fb.zsbuf.texture = image(screen, PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_BIND_DEPTH_STENCIL, 0);
+        fb.zsbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+    }
     p->bind_rasterizer_state(p, p->create_rasterizer_state(p, &r));
     p->bind_blend_state(p, p->create_blend_state(p, &b));
     p->bind_depth_stencil_alpha_state(p, p->create_depth_stencil_alpha_state(p, &z));
@@ -98,8 +105,13 @@ static void bind_state(struct pipe_screen *screen, struct pipe_context *p, const
     p->set_sample_mask(p, s->mask);
     p->set_min_samples(p, s->min);
 }
-/* A clear, or none, and a triangle on a context of its own; SHAPE gets the draw's frame shape. */
-static void drawn(struct samples s, bool clear, poulsback_frame_shape *shape)
+struct packed {
+    poulsback_frame_shape shape;
+    struct poulsback_fragment_state fragment;
+};
+/* A clear and a triangle over a colour and a depth buffer, or the triangle alone over a colour
+ * buffer, on a context of its own; PACKED gets what the draw made of the state. */
+static void drawn(struct samples s, bool clear, struct packed *packed)
 {
     static const float v[3][8] = {
         {-1, -1, 0, 1, 1, 0, 0, 1}, {3, -1, 0, 1, 0, 1, 0, 1}, {-1, 3, 0, 1, 0, 0, 1, 1}};
@@ -107,7 +119,7 @@ static void drawn(struct samples s, bool clear, poulsback_frame_shape *shape)
     struct pipe_context *p = screen ? screen->context_create(screen, NULL, 0) : NULL;
     const struct poulsback_context *c = (const struct poulsback_context *)p;
     CHECK(c);
-    bind_state(screen, p, &s);
+    bind_state(screen, p, &s, clear);
     captable_kernel.submits = 0;
     if (clear)
         p->clear(p, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTHSTENCIL, PIPE_MASK_RGBA, 0xff, NULL,
@@ -121,8 +133,10 @@ static void drawn(struct samples s, bool clear, poulsback_frame_shape *shape)
     p->flush(p, NULL, 0);
     CHECK(!c->error && c->skipped == s.skipped);
     CHECK(captable_kernel.submits || (s.skipped && !clear));
-    if (shape)
-        memcpy(shape, &c->packed_shape.shape, sizeof(*shape));
+    if (packed) {
+        memcpy(&packed->shape, &c->packed_shape.shape, sizeof(packed->shape));
+        memcpy(&packed->fragment, &c->packed_state.state, sizeof(packed->fragment));
+    }
 }
 
 int main(void)
@@ -131,19 +145,25 @@ int main(void)
     glsl_type_singleton_init_or_ref();
     for (unsigned clear = 0; clear < 2; clear++) {
         static const struct samples alike[] = {
-            {.mask = 1}, {.mask = 3, .min = 1}, {.mask = UINT_MAX, .declared = 1}};
+            {.mask = 1},
+            {.mask = 3, .min = 1},
+            {.mask = UINT_MAX, .declared = 1},
+            {.mask = UINT_MAX, .declared = 1, .multisample = true, .dither = true}};
         static const struct samples skipped[] = {
             {.mask = 0, .skipped = true},
             {.mask = ~1u, .skipped = true},
             {.mask = UINT_MAX, .min = 2, .skipped = true},
             {.mask = UINT_MAX, .multisample = true, .skipped = true},
-            {.mask = UINT_MAX, .declared = 1, .multisample = true, .skipped = true}};
-        poulsback_frame_shape whole, one;
+            {.mask = UINT_MAX, .declared = 1, .to_coverage = true, .skipped = true},
+            {.mask = UINT_MAX, .declared = 1, .to_one = true, .skipped = true}};
+        struct packed whole, one;
         drawn((struct samples){.mask = UINT_MAX}, clear, &whole);
-        CHECK(whole.mesh.scene.foreground.width == 64);
+        CHECK(whole.shape.mesh.scene.foreground.width == 64 &&
+              whole.fragment.derivative_fbo == !clear);
         for (unsigned i = 0; i < ARRAY_SIZE(alike); i++) {
             drawn(alike[i], clear, &one);
-            CHECK(!memcmp(&whole, &one, sizeof(one)));
+            CHECK(!memcmp(&whole.shape, &one.shape, sizeof(one.shape)) &&
+                  !memcmp(&whole.fragment, &one.fragment, sizeof(one.fragment)));
         }
         for (unsigned i = 0; i < ARRAY_SIZE(skipped); i++)
             drawn(skipped[i], clear, NULL);

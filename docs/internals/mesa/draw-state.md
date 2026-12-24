@@ -118,6 +118,7 @@ Rasterizer flags:
 | Primitive restart | Not advertised by the screen (`primitive_restart` 0), so no draw carries it. |
 | Line stipple | A line draw with line stipple on has no path: it is skipped as "line stipple", never drawn plain; triangle, quad and polygon draws ignore the flag. |
 | Smooth lines, points, polygons | Drawn aliased. Their smooth flags do not change the emitted state. |
+| Wide lines and points with multisampling on, over a target of one declared sample | Drawn as without multisampling. GL wants rectangular lines and round points there. |
 | Line width | An aliased line is 1 to 16 pixels wide (the screen advertises that range): `gpu_fragment_bind` rounds the rasterizer's `line_width` to the nearest pixel, clamps it, and ISPA 31:28 holds the width minus one; points and triangles keep the field clear. |
 | `GL_POLYGON_STIPPLE` | The opposite of line stipple: polygons only, served by a [program variant](#polygon-stipple), with the depth test on or off. |
 

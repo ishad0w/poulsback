@@ -117,12 +117,13 @@ void poulsback_context_outcome(struct poulsback_context *c, int e, const char *w
         fail(c, e);
 }
 /* One colour target is bound, so only rt[0] applies and independent blending is no refusal: st sets
- * it for GL_FRONT_AND_BACK after glColorMask. */
+ * it for GL_FRONT_AND_BACK after glColorMask. alpha_to_coverage_dither, on by default in GL, says
+ * how alpha_to_coverage dithers and nothing without it. */
 static bool blend_unsupported(const struct pipe_depth_stencil_alpha_state *z,
                               const struct pipe_blend_state *b)
 {
-    return z->depth_bounds_test || b->alpha_to_coverage || b->alpha_to_coverage_dither ||
-           b->alpha_to_one || b->advanced_blend_func;
+    return z->depth_bounds_test || b->alpha_to_coverage || b->alpha_to_one ||
+           b->advanced_blend_func;
 }
 static bool bound_state_supported(struct poulsback_context *c)
 {
@@ -174,8 +175,9 @@ static bool bound_state_supported(struct poulsback_context *c)
     if (!poulsback_fragment_offset_supported(r, true))
         return refused(c, "polygon offset");
     if (r->offset_units_unscaled || r->clamp_fragment_color || r->rasterizer_discard ||
-        r->multisample || r->no_ms_sample_mask_out || r->force_persample_interp || r->depth_clamp ||
-        r->clip_halfz || !r->depth_clip_near || !r->depth_clip_far || r->rasterization_stream ||
+        poulsback_fragment_multisample(r, &c->fb) || r->no_ms_sample_mask_out ||
+        r->force_persample_interp || r->depth_clamp || r->clip_halfz || !r->depth_clip_near ||
+        !r->depth_clip_far || r->rasterization_stream ||
         r->conservative_raster_mode != PIPE_CONSERVATIVE_RASTER_OFF || r->subpixel_precision_x ||
         r->subpixel_precision_y || r->tile_raster_order_fixed ||
         r->tile_raster_order_increasing_x || r->tile_raster_order_increasing_y ||
@@ -651,7 +653,7 @@ static int scene_sample_snapshot_of(const struct pipe_framebuffer_state *fb,
         .depth_resource_samples = depth->texture ? depth->texture->nr_samples : 0,
         .depth_storage_samples = depth->texture ? depth->texture->nr_storage_samples : 0,
         .depth_surface_samples = depth->texture ? depth->nr_samples : 0,
-        .multisample = raster->multisample,
+        .multisample = poulsback_fragment_multisample(raster, fb),
         .force_persample_interp = raster->force_persample_interp,
         .no_ms_sample_mask_out = raster->no_ms_sample_mask_out};
     memcpy(out, &r, sizeof(r));

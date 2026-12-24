@@ -1368,6 +1368,11 @@ static uint8_t blend_factor(unsigned f)
     return base < 9u ? (f & PIPE_BLENDFACTOR_INVERT_BIT ? inverted : plain)[base] : 0;
 }
 
+bool poulsback_fragment_multisample(const struct pipe_rasterizer_state *rs,
+                                    const struct pipe_framebuffer_state *fb)
+{
+    return rs->multisample && fb->samples != 1;
+}
 /* GL's compare functions and colour mask bits are Gallium's. The faces are as sgx535_isp_words
  * takes them: the window's GL back face first with CCW front faces. */
 bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
@@ -1392,8 +1397,8 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                                    (colour->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
                                     colour->format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
                                    colour->nr_samples <= 1 && target->nr_samples <= 1 &&
-                                   !rs->multisample && !rt->blend_enable && !b->logicop_enable &&
-                                   rt->colormask == 15 && !z->depth_enabled &&
+                                   !poulsback_fragment_multisample(rs, fb) && !rt->blend_enable &&
+                                   !b->logicop_enable && rt->colormask == 15 && !z->depth_enabled &&
                                    !z->stencil[0].enabled && !z->alpha_enabled;
     const bool swap = poulsback_scene_color_swap_rb(fb->cbufs[0].format);
     *s = (struct poulsback_fragment_state){

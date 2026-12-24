@@ -431,7 +431,7 @@ if with_tests
   )
   test('poulsback-row-uploads', poulsback_row_uploads_test, suite : 'poulsback')
 
-  # The sample mask of a target with one sample, over the capability table's kernel.
+  # The sample state over a target with one sample, on the capability table's kernel.
   poulsback_one_sample_test = executable(
     'poulsback-one-sample', ['test_one_sample.c', 'test_captable_kernel.c'],
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],

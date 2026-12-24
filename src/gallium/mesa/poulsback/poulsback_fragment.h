@@ -171,6 +171,11 @@ struct pipe_blend_state;
 struct pipe_blend_color;
 struct pipe_stencil_ref;
 struct pipe_framebuffer_state;
+/* Whether RS asks for multisampling that FB does not have. GL has it on by default, but Mesa hands
+ * it on for a target that declares samples only; over one declared sample a draw goes out as
+ * without it. */
+bool poulsback_fragment_multisample(const struct pipe_rasterizer_state *rs,
+                                    const struct pipe_framebuffer_state *fb);
 /* False: a dual-source blend factor. The caller sets the constant buffer. */
 bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                               const struct pipe_depth_stencil_alpha_state *z,
