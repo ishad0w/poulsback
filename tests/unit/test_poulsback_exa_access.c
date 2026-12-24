@@ -10,6 +10,7 @@
  * its pixels, and copies between X's own idle WB pixmaps are the CPU's, in the hooks EXA calls for
  * the 2D core. CPU only. */
 #include "poulsback_exa.c"
+#include "../../src/raster/sgx535_2d_encoder.h"
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -229,6 +230,44 @@ void fbPolySegment(DrawablePtr drawable, GCPtr gc, int n, xSegment *segments)
     (void)segments;
 }
 
+static Bool encode_jobs; /* the other tests' jobs name BOs of no size */
+/* The last job as the kernel encodes it for the 2D core: each operation's words, one after another
+ * (kernel/engine/poulsback_twod.c without its tiles and tails). */
+static uint32_t twod_words[8][SGX535_2D_RASTER_COPY_WORDS];
+static uint32_t twod_count;
+static void encode_2d(const struct poulsback_submit_2d *s)
+{
+    const struct poulsback_2d_surface *surfaces = (const void *)(uintptr_t)s->surfaces;
+    const struct poulsback_2d_op *ops = (const void *)(uintptr_t)s->ops;
+    struct sgx535_2d_raster_surface views[POULSBACK_2D_MAX_SURFACES];
+    for (uint32_t i = 0; i < s->surface_count; i++)
+        views[i] = (struct sgx535_2d_raster_surface){
+            .storage_id = surfaces[i].bo + 1u,
+            .offset_bytes = surfaces[i].bo * 0x1000000u,
+            .allocation_bytes = (uint64_t)surfaces[i].stride * surfaces[i].height,
+            .width = surfaces[i].width,
+            .height = surfaces[i].height,
+            .stride_bytes = surfaces[i].stride,
+            .format = (enum sgx535_2d_raster_format)surfaces[i].format};
+    twod_count = 0;
+    for (uint32_t i = 0; i < s->op_count && i < 8; i++) {
+        const struct sgx535_2d_raster_rect to = {ops[i].rect.x, ops[i].rect.y, ops[i].rect.width,
+                                                 ops[i].rect.height},
+                                           from = {ops[i].src_x, ops[i].src_y, ops[i].rect.width,
+                                                   ops[i].rect.height};
+        const enum sgx535_2d_raster_rop rop = (enum sgx535_2d_raster_rop)ops[i].rop;
+        size_t n = 0;
+        CHECK((ops[i].kind == POULSBACK_2D_FILL
+                   ? sgx535_2d_raster_fill(&views[ops[i].dst], &to, NULL, ops[i].pixel, rop,
+                                           twod_words[i], SGX535_2D_RASTER_COPY_WORDS, &n)
+                   : sgx535_2d_raster_copy(&views[ops[i].src], &from, &views[ops[i].dst], &to, NULL,
+                                           rop, twod_words[i], SGX535_2D_RASTER_COPY_WORDS, &n)) ==
+                  SGX535_2D_RASTER_OK &&
+              n);
+        twod_count++;
+    }
+}
+
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
     (void)fd;
@@ -250,6 +289,8 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             errno = submit_errno;
             return -1;
         }
+        if (encode_jobs)
+            encode_2d(arg);
     }
     if (request == DRM_IOCTL_SYNCOBJ_CREATE)
         ((struct drm_syncobj_create *)arg)->handle = 5;
@@ -1094,6 +1135,60 @@ static void check_partial_fill_writes(void)
     CHECK(big[1][0] == 0x99999999u && big[1][BIG_W * BIG_H - 1] == 0x99999999u);
 }
 
+/* For a composite that is a copy the 2D core takes a depth-32 pixmap into a depth-24 one: the
+ * surfaces the job names must be of one format, or the encoder (and the kernel) refuses it, and that
+ * format must be ARGB, which has bits 18:15 at 12 and takes a fill's pixel as it is. Depth 24 into
+ * 32 is no copy: its alpha would be the undefined top byte. */
+static void check_depth_copies(struct poulsback *pb)
+{
+    static struct poulsback_pixmap a = {
+        .map = big[0], .handle = 95, .bo_class = POULSBACK_BO_CLASS_2D, .shared = TRUE};
+    static struct poulsback_pixmap b = {
+        .map = big[1], .handle = 96, .bo_class = POULSBACK_BO_CLASS_2D, .shared = TRUE};
+    const uint32_t stride = BIG_W * 4u, argb = 12u << 15, format = 15u << 15;
+    PixmapRec argb32 = pixmap, rgb24;
+    argb32.drawable.width = BIG_W;
+    argb32.drawable.height = BIG_H;
+    argb32.devKind = (int)stride;
+    argb32.devPrivate.ptr = NULL;
+    rgb24 = argb32;
+    argb32.drawable.depth = 32;
+    argb32.exa_driver_priv = &a;
+    rgb24.exa_driver_priv = &b;
+    a.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    b.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK(a.fd >= 0 && b.fd >= 0);
+    encode_jobs = TRUE;
+    twod_count = 0;
+    CHECK(!driver->PrepareCopy(&argb32, &rgb24, 1, 1, GXcopy, ~0ul)); /* only for a composite */
+    pb->copies = POULSBACK_COPIES_NARROWER;
+    CHECK(driver->PrepareCopy(&argb32, &rgb24, 1, 1, GXcopy, ~0ul) && !op.cpu);
+    driver->Copy(&rgb24, 3, 2, 10, 20, 7, 5);
+    driver->DoneCopy(&rgb24);
+    CHECK(driver->PrepareCopy(&rgb24, &rgb24, 1, 1, GXcopy, ~0ul) && !op.cpu);
+    driver->Copy(&rgb24, 0, 0, 0, 1, 7, 5);
+    driver->DoneCopy(&rgb24);
+    CHECK(driver->PrepareSolid(&rgb24, GXcopy, ~0ul, 0x00123456));
+    driver->Solid(&rgb24, 1, 2, 4, 6);
+    driver->DoneSolid(&rgb24);
+    poulsback_exa_flush(pb);
+    CHECK(twod_count == 3);
+    /* words 1 and 3 of a copy, 1 of a fill: a surface's format and stride */
+    CHECK((twod_words[0][1] & format) == argb && (twod_words[0][3] & format) == argb);
+    CHECK((twod_words[0][1] & 0x7fffu) == stride && (twod_words[0][3] & 0x7fffu) == stride);
+    CHECK(twod_words[0][2] != twod_words[0][4]); /* two BOs */
+    CHECK((twod_words[0][5] & 0xffffffu) == (3u << 12 | 2u) &&
+          twod_words[0][8] == (10u << 12 | 20u) && twod_words[0][9] == (7u << 12 | 5u));
+    CHECK((twod_words[1][1] & format) == argb && twod_words[1][1] == twod_words[0][1] &&
+          (twod_words[1][3] & format) == argb && twod_words[1][2] == twod_words[1][4]);
+    CHECK((twod_words[2][1] & format) == argb && twod_words[2][4] == 0x00123456u);
+    CHECK(!driver->PrepareCopy(&rgb24, &argb32, 1, 1, GXcopy, ~0ul));
+    pb->copies = POULSBACK_COPIES_EQUAL;
+    encode_jobs = FALSE;
+    close(a.fd);
+    close(b.fd);
+}
+
 int main(void)
 {
     struct poulsback pb = {.fd = -1, .accel = TRUE};
@@ -1139,6 +1234,7 @@ int main(void)
     check_cpu_copies(&pb);
     check_fill_outside();
     check_partial_fill_writes();
+    check_depth_copies(&pb);
 
     check_demote(&pb);
     check_jobs_failed(&pb);

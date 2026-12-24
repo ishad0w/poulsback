@@ -50,6 +50,11 @@ EXA draws a Src of a Normal-repeating tile onto a window by its tiled fill, a wi
 For a window away from the screen's origin the DDX refuses the copies of that fill, so the request
 goes to the composite below or to fb.
 
+A window can stick out of its pixmap: over the screen's edge, or a child over its redirected
+parent's. EXA copies such a source's rectangle from outside the pixmap. The DDX refuses the copy
+unless all of the rectangle lies in the pixmap; fb then draws it, with transparent texels there when
+the picture does not repeat.
+
 The same builder holds the video sources of [Xv](#xv): planar YUV, NV12 and packed YUY2 and UYVY
 decoded from limited range, BT.601 or BT.709, to opaque RGB (Src, no mask, Pad).
 

@@ -6,7 +6,8 @@
  * formats, repeat and size; one with a nearest, bilinear or fast filter stays EXA's. EXA's stand-in
  * takes the shortcuts of the server's exaComposite, which looks at no filter: a copy, a tile or a
  * fill with the source's texels, and no repeat where the rectangle lies inside the source. It tiles
- * a window its position off unless the driver refuses the copies, which a copy must not lose. */
+ * a window its position off unless the driver refuses the copies, which a copy must not lose. It
+ * would also copy a window's rectangle from outside its pixmap. */
 #include "poulsback_render.c"
 
 static unsigned long checks;
@@ -139,7 +140,8 @@ static void exa_composite(CARD8 op, PicturePtr src, PicturePtr mask, PicturePtr 
         sx -= dst->pDrawable->x;
         sy -= dst->pDrawable->y;
     }
-    CHECK(!inside || pb.copies != POULSBACK_COPIES_NONE);
+    /* A copy between depths is allowed for one that EXA makes with every pixel right. */
+    CHECK((pb.copies == POULSBACK_COPIES_NARROWER) == (inside && !src->clientClip));
     for (int y = 0; y < height; y++)
         for (int x = 0; x < width; x++)
             d->bits[(dy + y) * SIZE + dx + x] = grey(texel(src, sx + x, sy + y));
@@ -165,6 +167,7 @@ static struct surface *surface(struct surface *s, uint32_t format, int width, in
 
 static struct surface source, second, target, alpha;
 static int window_x, window_y; /* the target's place on the screen */
+static RegionPtr source_clip;
 
 /* Draws SOURCE with FILTER into a target of FORMAT and checks who drew it and every pixel. */
 static void request(int op, uint32_t format, int filter, Bool repeat, int size, PicturePtr mask,
@@ -174,6 +177,7 @@ static void request(int op, uint32_t format, int filter, Bool repeat, int size, 
     surface(&target, format, SIZE, SIZE);
     target.pixmap.drawable.x = (short)window_x;
     target.pixmap.drawable.y = (short)window_y;
+    src->clientClip = source_clip;
     src->filter = filter;
     src->filter_params = kernel;
     src->filter_nparams = 5;
@@ -192,6 +196,51 @@ static void request(int op, uint32_t format, int filter, Bool repeat, int size, 
     CHECK(!source.pixmap.devPrivate.ptr && !target.pixmap.devPrivate.ptr);
     CHECK(!mask || !((PixmapPtr)mask->pDrawable)->devPrivate.ptr);
     CHECK(pb.copies == POULSBACK_COPIES_EQUAL);
+}
+
+static struct surface backing; /* the window's pixmap */
+static PixmapPtr window_pixmap(WindowPtr window)
+{
+    (void)window;
+    return &backing.pixmap;
+}
+/* EXA may copy a window's rectangle while all of it lies in the window's pixmap. */
+static void checks_window_source(void)
+{
+    static const struct {
+        int x, y; /* the window's place on the screen; its size is SIZE x SIZE */
+        int sx, sy;
+        enum poulsback_copies copies;
+    } cases[] = {
+        {0, 0, 0, 0, POULSBACK_COPIES_NARROWER}, /* the same place as the pixmap */
+        {0, 0, 4, 4, POULSBACK_COPIES_NARROWER}, /* its last pixels */
+        {2, 0, 2, 0, POULSBACK_COPIES_NARROWER}, /* to the pixmap's right edge */
+        {2, 0, 3, 0, POULSBACK_COPIES_NONE},     /* and past it */
+        {0, 2, 0, 2, POULSBACK_COPIES_NARROWER}, /* to the bottom edge */
+        {0, 2, 0, 3, POULSBACK_COPIES_NONE},     {-3, 0, 3, 0, POULSBACK_COPIES_NARROWER},
+        {-3, 0, 2, 0, POULSBACK_COPIES_NONE},    {0, -3, 0, 3, POULSBACK_COPIES_NARROWER},
+        {0, -3, 0, 2, POULSBACK_COPIES_NONE},
+    };
+    PicturePtr dst = &surface(&target, PICT_x8r8g8b8, SIZE, SIZE)->picture;
+    surface(&backing, PICT_a8r8g8b8, SIZE, SIZE);
+    screen.GetWindowPixmap = window_pixmap;
+    /* unredirected the pixmap is the screen's; redirected it has a place of its own */
+    for (int place = 0; place < 2; place++) {
+        backing.pixmap.screen_x = (short)(place * 100);
+        backing.pixmap.screen_y = (short)(place * 50);
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            WindowRec window = {.drawable = {.type = DRAWABLE_WINDOW,
+                                             .depth = 32,
+                                             .bitsPerPixel = 32,
+                                             .x = (short)(cases[i].x + place * 100),
+                                             .y = (short)(cases[i].y + place * 50),
+                                             .width = SIZE,
+                                             .height = SIZE,
+                                             .pScreen = &screen}};
+            PictureRec src = {.pDrawable = &window.drawable, .format = PICT_a8r8g8b8};
+            CHECK(composite_copies(&src, dst, cases[i].sx, cases[i].sy, 4, 4) == cases[i].copies);
+        }
+    }
 }
 
 int main(void)
@@ -218,6 +267,10 @@ int main(void)
         request(PictOpSrc, PICT_x8r8g8b8, PictFilterNearest, FALSE, SIZE, NULL, 1, 6);
     }
     window_x = window_y = 0;
+    static RegionRec whole = {.extents = {0, 0, SIZE, SIZE}};
+    source_clip = &whole;
+    request(PictOpSrc, PICT_x8r8g8b8, PictFilterNearest, FALSE, SIZE, NULL, 1, 6);
+    source_clip = NULL;
     /* a kernel whose sum is not one changes a fill's colour */
     kernel[3] = 1 << 13;
     request(PictOpSrc, PICT_x8r8g8b8, PictFilterConvolution, TRUE, 1, NULL, 0, 6);
@@ -228,6 +281,7 @@ int main(void)
     mask->alphaMap = &surface(&alpha, PICT_a8r8g8b8, SIZE, SIZE)->picture;
     request(PictOpOver, PICT_a8r8g8b8, PictFilterNearest, FALSE, SIZE, mask, 1, 6);
     CHECK(!alpha.pixmap.devPrivate.ptr);
+    checks_window_source();
     printf("PASS: DDX composite requests above EXA (%lu checks)\n", checks);
     return 0;
 }

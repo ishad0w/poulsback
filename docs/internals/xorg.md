@@ -142,6 +142,17 @@ idle server keeps its cached buffers longer.
 EXA batches fills and copies on 32-bpp 2D surfaces. They go to the 2D core when the CPU would read
 write-combined storage or wait for GPU work, and to the CPU otherwise.
 
+A depth-32 pixmap also copies into a depth-24 one, which is how X puts a redirected ARGB window on
+an RGB root or a compositor's buffer. Only a Render request that is a copy pixel for pixel opens
+that pair: Src, or Over from a format without alpha, with an exact filter, no transform, mask, alpha
+map or source clip, and the rectangle inside the source. The other direction stays on the CPU.
+
+The driver's 2D copy takes [equal formats only](../hardware/2d.md), so every surface is ARGB8888 and
+a pixel's word goes over whole. A depth-24 pixmap's top byte is therefore whatever was last written
+there, as it already is after a CPU draw or an `XPutImage`: its readers (Render's x8r8g8b8, a DRI3
+or `GLX_EXT_texture_from_pixmap` import as XRGB8888, the display) take the pixel as opaque from the
+format.
+
 Any of these submits the batch:
 
 - a full batch;

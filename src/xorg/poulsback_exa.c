@@ -346,7 +346,8 @@ static Bool twod(PixmapPtr pixmap)
            pixmap->drawable.height <= POULSBACK_2D_MAX_DIM;
 }
 
-/* -1 when the job is full. */
+/* -1 when the job is full. Every surface is ARGB: the 2D core copies between equal formats alone,
+ * and a word goes over whole, as in the job's CPU form (draw_on_cpu). */
 static int surface(PixmapPtr pixmap)
 {
     struct poulsback_pixmap *priv = exaGetPixmapDriverPrivate(pixmap);
@@ -364,12 +365,11 @@ static int surface(PixmapPtr pixmap)
     priv->queued = TRUE;
     job.pixmaps[i] = pixmap;
     job.privs[i] = priv;
-    job.surfaces[i] = (struct poulsback_2d_surface){
-        .bo = bo,
-        .stride = (uint32_t)pixmap->devKind,
-        .width = pixmap->drawable.width,
-        .height = pixmap->drawable.height,
-        .format = pixmap->drawable.depth == 32 ? POULSBACK_2D_ARGB8888 : POULSBACK_2D_XRGB8888};
+    job.surfaces[i] = (struct poulsback_2d_surface){.bo = bo,
+                                                    .stride = (uint32_t)pixmap->devKind,
+                                                    .width = pixmap->drawable.width,
+                                                    .height = pixmap->drawable.height,
+                                                    .format = POULSBACK_2D_ARGB8888};
     job.surface_count++;
     return (int)i;
 }
@@ -699,6 +699,15 @@ void poulsback_exa_pass_client_pixels(PixmapPtr src, PixmapPtr dst, uint32_t now
     }
 }
 
+/* Whether EXA may copy SRC's pixels into DST. Depth 24 leaves the top byte undefined, so it may take
+ * a depth-32 pixmap's alpha; the other way that byte would have to become 1.0. */
+static Bool copies(const struct poulsback *pb, PixmapPtr src, PixmapPtr dst)
+{
+    const int over = src->drawable.depth - dst->drawable.depth;
+    return pb->accel && pb->copies != POULSBACK_COPIES_NONE && twod(src) && twod(dst) &&
+           (!over || (over > 0 && pb->copies == POULSBACK_COPIES_NARROWER));
+}
+
 static Bool PrepareCopy(PixmapPtr src, PixmapPtr dst, int xdir, int ydir, int alu, Pixel planemask)
 {
     struct poulsback *pb = pb_of(xf86ScreenToScrn(dst->drawable.pScreen));
@@ -707,8 +716,7 @@ static Bool PrepareCopy(PixmapPtr src, PixmapPtr dst, int xdir, int ydir, int al
     poulsback_exa_pass_client_pixels(src, dst, poulsback_exa_now_ms());
     (void)xdir;
     (void)ydir;
-    if (!pb->accel || pb->copies == POULSBACK_COPIES_NONE || !twod(src) || !twod(dst) ||
-        src->drawable.depth != dst->drawable.depth || !EXA_PM_IS_SOLID(&dst->drawable, planemask) ||
+    if (!copies(pb, src, dst) || !EXA_PM_IS_SOLID(&dst->drawable, planemask) ||
         (s->handle == d->handle && src != dst)) {
         copy_declined++;
         return FALSE;

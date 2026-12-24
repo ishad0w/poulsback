@@ -1334,15 +1334,39 @@ static Bool filtered_request(CARD8 op, PicturePtr src, PicturePtr mask, PictureP
     return TRUE;
 }
 
-/* Whether EXA would tile DST with SRC a window's position off: its Composite passes the pattern's
- * origin on the screen and its tiled fill takes the window's position from it once more. A
- * rectangle inside the source is a copy, which is right. */
-static Bool misplaced_tile(PicturePtr src, PicturePtr dst, int sx, int sy, int width, int height)
+/* Whether the rectangle has its pixels in the picture's pixmap. A window may stick out of it: over
+ * the screen's edge, or a child over its redirected parent's. */
+static Bool in_pixmap(PicturePtr p, int x, int y, int width, int height)
 {
-    const DrawablePtr s = src->pDrawable;
-    return (dst->pDrawable->x || dst->pDrawable->y) && s && src->repeat &&
-           src->repeatType == RepeatNormal &&
-           (sx < 0 || sy < 0 || sx + width > s->width || sy + height > s->height);
+    const DrawablePtr d = p->pDrawable;
+    if (d->type != DRAWABLE_WINDOW)
+        return TRUE;
+    const PixmapPtr pixmap = d->pScreen->GetWindowPixmap((WindowPtr)d);
+    x += drawable_offset(p, pixmap, FALSE);
+    y += drawable_offset(p, pixmap, TRUE);
+    return x >= 0 && y >= 0 && x + width <= pixmap->drawable.width &&
+           y + height <= pixmap->drawable.height;
+}
+
+/* EXA makes a copy or a tile of a composite without looking at all of the request. The rectangle
+ * inside a drawable whose clip limits nothing is a copy, and the one request that may cross depths.
+ * EXA copies a window's rectangle from outside its pixmap too, where fb reads transparent texels.
+ * A tile would land a window's position off: EXA's Composite passes the pattern's origin on
+ * the screen and its tiled fill takes the window's position from it once more. */
+static enum poulsback_copies composite_copies(PicturePtr src, PicturePtr dst, int sx, int sy,
+                                              int width, int height)
+{
+    const DrawablePtr s = src->pDrawable, d = dst->pDrawable;
+    if (!s)
+        return POULSBACK_COPIES_EQUAL;
+    if (sx >= 0 && sy >= 0 && sx + width <= s->width && sy + height <= s->height) {
+        if (!in_pixmap(src, sx, sy, width, height))
+            return POULSBACK_COPIES_NONE;
+        return !src->clientClip ? POULSBACK_COPIES_NARROWER : POULSBACK_COPIES_EQUAL;
+    }
+    return (d->x || d->y) && src->repeat && src->repeatType == RepeatNormal
+               ? POULSBACK_COPIES_NONE
+               : POULSBACK_COPIES_EQUAL;
 }
 
 /* Above EXA's Composite, which learns the rectangles only after the target's CPU access: a request
@@ -1379,8 +1403,7 @@ static void CompositeRequest(CARD8 op, PicturePtr src, PicturePtr mask, PictureP
             return;
     }
     struct poulsback *pb = pb_of(xf86ScreenToScrn(dst->pDrawable->pScreen));
-    if (misplaced_tile(src, dst, sx, sy, width, height))
-        pb->copies = POULSBACK_COPIES_NONE;
+    pb->copies = composite_copies(src, dst, sx, sy, width, height);
     pb->render->composite(op, src, mask, dst, sx, sy, mx, my, dx, dy, width, height);
     pb->copies = POULSBACK_COPIES_EQUAL;
 }

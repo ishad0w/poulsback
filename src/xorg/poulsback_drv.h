@@ -107,8 +107,9 @@ struct poulsback_shadow {
 
 /* EXA's copies that the driver takes. */
 enum poulsback_copies {
-    POULSBACK_COPIES_EQUAL, /* between equal depths */
-    POULSBACK_COPIES_NONE,  /* none: EXA composites instead */
+    POULSBACK_COPIES_EQUAL,    /* between equal depths */
+    POULSBACK_COPIES_NONE,     /* none: EXA composites instead */
+    POULSBACK_COPIES_NARROWER, /* and from depth 32 into 24: the composite is a copy */
 };
 
 struct poulsback {

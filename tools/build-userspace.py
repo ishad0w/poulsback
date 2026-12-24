@@ -360,7 +360,10 @@ COMPONENTS = {
     "xorg-handles": (["xorg/poulsback_handles.c"], "test_poulsback_handles.c"),
     "xorg-bo-cache": (["xorg/poulsback_bo_cache.c"], "test_poulsback_bo_cache.c"),
     "xorg-copy": (["xorg/poulsback_copy.c"], "test_poulsback_copy.c"),
-    "xorg-exa-access": (["xorg/poulsback_copy.c"], "test_poulsback_exa_access.c"),
+    "xorg-exa-access": (
+        ["xorg/poulsback_copy.c", "raster/sgx535_2d_encoder.c"],
+        "test_poulsback_exa_access.c",
+    ),
     "xorg-render-request": (
         [
             "xorg/poulsback_copy.c",
