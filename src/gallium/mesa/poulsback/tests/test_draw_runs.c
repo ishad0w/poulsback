@@ -2436,6 +2436,9 @@ static void cover_draws(struct poulsback_context *c, nir_shader *nir)
  * program; lines and GL_LINE polygons stay off, points and filled triangles qualify. */
 /* twin_draws: the fragment backend refuses the bound program's twin variant */
 static bool twin_bind_fails;
+static uint32_t twin_bind_after; /* the draws before it fails */
+/* the instructions a bound fragment program says it has, for bands; 0: its own */
+static uint32_t fragment_instructions;
 /* The draws whose program asked for a truncation witness dword, and the programs the context
  * reported truncated (the last one's name). */
 static unsigned witness_draws, truncated_reports;
@@ -2456,11 +2459,17 @@ const struct poulsback_frame_fragment *fake_fragment_draw(struct poulsback_fragm
                                                           const struct poulsback_fragment_state *st,
                                                           const char **refusal)
 {
-    if (twin_bind_fails && f == states[FS].u.fs.twin_current) {
+    if (twin_bind_fails && got.draws >= twin_bind_after && f == states[FS].u.fs.twin_current) {
         *refusal = "the twin variant (test)";
         return NULL;
     }
-    return poulsback_fragment_draw(f, st, refusal);
+    const struct poulsback_frame_fragment *program = poulsback_fragment_draw(f, st, refusal);
+    static struct poulsback_frame_fragment longer;
+    if (!program || !fragment_instructions)
+        return program;
+    longer = *program;
+    longer.instruction_count = fragment_instructions;
+    return &longer;
 }
 
 static nir_def *box_texel(nir_builder *b, nir_def *bary, unsigned unit, unsigned location,
@@ -3063,6 +3072,43 @@ static void twin_draws(struct poulsback_context *c)
           states[FS].u.fs.twin[0].used);
     twin_bind_fails = false;
     CHECK(twin_call(c) == 0u);
+    /* it refuses the variant after a part of the call is drawn, as a texture's changed form may
+     * make it: nothing is drawn twice, the rest is refused. The parts: slices of one sub-draw, the
+     * two of a run without room, bands (their first operation draws nothing) */
+    for (unsigned k = 0; k < 3u; k++) {
+        static const uint16_t indices[12] = {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5};
+        const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES,
+                                            .instance_count = 1,
+                                            .index_size = 2,
+                                            .has_user_indices = true,
+                                            .index.user = indices};
+        const struct pipe_draw_start_count_bias whole = {0, 12, 0},
+                                                half[2] = {{0, 6, 0}, {6, 6, 0}};
+        const uint32_t cap_was = stream_cap;
+        const struct pipe_viewport_state viewport_was = c->viewport;
+        c->viewport =
+            (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
+        twin_reset();
+        reset(c);
+        twin_prepare(c, MESA_PRIM_TRIANGLES);
+        CHECK(states[FS].u.fs.twin_current);
+        twin_bind_fails = true, twin_bind_after = 1;
+        over_error = -ENOSPC;
+        if (k < 2u)
+            stream_cap = 24;
+        else
+            fragment_instructions = SGX535_LOOP_BAND / (64u * 64u) * 3u / 2u;
+        const int refused =
+            gpu_draw(c, &info, NULL, k == 1u ? half : &whole, k == 1u ? 2 : 1, false);
+        CHECK(refused < 0 && c->refusal && !c->error);
+        CHECK(got.draws == 1 && (got.count[0] == 12u) == (k == 2u));
+        stream_cap = cap_was;
+        c->viewport = viewport_was;
+        fragment_instructions = 0;
+        twin_bind_fails = false, twin_bind_after = 0;
+        c->refusal = NULL;
+        states[FS].u.fs.twin_current = NULL;
+    }
 
     /* gl_PointCoord and the colour are no coordinates of their own: read at two sizes they keep
      * the program (and its maps), on points too */

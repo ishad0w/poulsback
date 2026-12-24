@@ -800,6 +800,8 @@ struct poulsback_context {
     uint32_t run_extra;
     /* the backend refused the bound program's twin variant at an operation of the current call */
     bool twin_declined;
+    /* an operation of the current call drew */
+    bool call_drawn;
     struct poulsback_open_draw open;
     /* Cached memory where rewritten index lists are finished before one copy into the
      * write-combined stream. Grows only. */

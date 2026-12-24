@@ -1407,6 +1407,7 @@ done:
         return refuse(c, e);
     if (declined && !c->error)
         return gpu_refused(c, refusal);
+    c->call_drawn |= !e;
     return e ? e : 1;
 }
 
@@ -1847,13 +1848,14 @@ static void twin_refuse(struct poulsback_context *c, bool vertex)
     POULSBACK_TRACE("fs: coordinates of their own refused (%s), the program draws\n",
                     vertex ? "vertex link" : "fragment backend");
 }
-/* Whether the backend refused the call's twin variant before the call drew anything: the caller
- * then draws the call again with the program. After a drawn sub-draw the refusal is the call's. */
-static bool twin_declined(struct poulsback_context *c, bool drawn_any)
+/* Whether the backend refused the call's twin variant before an operation of the call drew: the
+ * caller then draws the call again with the program. Once something is drawn, a slice, a band or a
+ * part of a run too, the refusal is the call's. */
+static bool twin_declined(struct poulsback_context *c)
 {
     const bool declined = c->twin_declined;
     c->twin_declined = false;
-    if (!declined || drawn_any)
+    if (!declined || c->call_drawn)
         return false;
     c->refusal = NULL;
     twin_refuse(c, false);
@@ -2056,7 +2058,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
     /* an application's glDrawRangeElements range, which Mesa passes on as valid, may be wrong */
     part.index_bounds_valid = open && open->user;
     unsigned first = 0; /* its index_bias is the run's */
-    bool drawn_any = false;
+    c->call_drawn = false;
     for (unsigned i = 0; i < n; ++i) {
         struct poulsback_index_plan indices = {0};
         if (!draws[i].count)
@@ -2083,14 +2085,12 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             first = run.part_count == 1u ? i : first;
             continue;
         }
-        const bool parts_drawn = run.part_count != 0;
         const int drawn = run_draw(c, &call, &draws[first], &run);
         run = (struct poulsback_index_plan){.parts = parts};
-        if (twin_declined(c, drawn_any)) {
+        if (twin_declined(c)) {
             poulsback_vertex_indices_release(&indices);
             return gpu_draw(c, info, open, draws, n, depth_copy);
         }
-        drawn_any |= parts_drawn && drawn == 1;
         if (!sub_draw_passed(c, &call, drawn)) {
             poulsback_vertex_indices_release(&indices);
             return drawn;
@@ -2100,14 +2100,13 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             continue;
         }
         result = single_draw(c, &call, &draws[i], &indices, result, true);
-        if (twin_declined(c, drawn_any))
+        if (twin_declined(c))
             return gpu_draw(c, info, open, draws, n, depth_copy);
-        drawn_any |= result == 1;
         if (!sub_draw_passed(c, &call, result))
             return result;
     }
     const int drawn = run_draw(c, &call, &draws[first], &run);
-    if (twin_declined(c, drawn_any))
+    if (twin_declined(c))
         return gpu_draw(c, info, open, draws, n, depth_copy);
     return sub_draw_passed(c, &call, drawn) ? 1 : drawn;
 }
