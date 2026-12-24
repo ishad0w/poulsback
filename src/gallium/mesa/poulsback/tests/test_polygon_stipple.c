@@ -10,7 +10,8 @@
  * poulsback_context_state.c: before a write into storage the open frame samples, the
  * storage is renamed or the frame submitted); the resource layer's current image and
  * rename are wrapped by a storage model; the variants are compiled by the real fragment
- * backend. No GPU, GL or device.
+ * backend. Also the unit projector mask that is kept between binds, against every state it is made
+ * from (unproj_kept). No GPU, GL or device.
  *
  * usage: poulsback-polygon-stipple */
 #include "poulsback_context.c"

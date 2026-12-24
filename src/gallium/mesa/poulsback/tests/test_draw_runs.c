@@ -26,6 +26,10 @@
  * draw()'s answers to a call's arguments over an open call (indirect, instanced or no list
  * primitive, no vertex, a span past 32 bits); the context flags creation takes (robust buffer
  * access) and refuses; the message of a skipped draw or blit to GL's debug output, once per reason;
+ * the units that the PDS reads without USE: NPOT images inside the texel-centre box (box_draws) and
+ * containers within one period (period_draws); a call whose program is refused before anything of it
+ * is drawn goes again without them; a part refused after others of its run are drawn is skipped
+ * alone (split_after_refused);
  * a state change that bypasses ctx stops a self-check build; the buffer map hooks (an
  * unsynchronized map keeps the draw open unless it reads the buffer, any other ends it; no open
  * call is drawn from bytes an open transfer maps), invalidate_resource and flush_resource draw the

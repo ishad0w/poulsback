@@ -218,7 +218,7 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
 | `box_program` | Such units that keep the wrap in USE because a read, the varying or the vertex program is no copy |
 | `box_data` | The wrap in USE kept: the element or buffer is not one the scan reads |
 | `box_cap` | The wrap in USE kept: the call passes the scan's vertices (8,192, or 256 for a container) or indices |
-| `box_outside` | The wrap in USE kept: a coordinate lies outside the box or the period |
+| `box_outside` | The wrap in USE kept: a coordinate lies outside the box or the period, a container's lies too far from zero, or a primitive lies wholly on the period's upper end |
 | `box_link` | The wrap in USE kept: the biased vertex program does not link |
 | `box_declined` | Units of `box_taken` that USE wrapped after all, the call drawn again: the container could not be held, or the fragment program with the unit's own reads was refused |
 | `box_vertices` | The vertices the scans read |

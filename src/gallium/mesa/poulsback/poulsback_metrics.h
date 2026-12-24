@@ -101,7 +101,7 @@ enum poulsback_metrics_box {
     POULSBACK_METRICS_BOX_TAKEN,
     POULSBACK_METRICS_BOX_PROGRAM, /* a read, the varying or the vertex program is not a copy */
     POULSBACK_METRICS_BOX_DATA,    /* an element format, divisor or buffer the scan cannot read */
-    POULSBACK_METRICS_BOX_CAP,     /* more vertices than the scan reads */
+    POULSBACK_METRICS_BOX_CAP,     /* more vertices, or a container's indices, than are read */
     POULSBACK_METRICS_BOX_OUTSIDE,
     POULSBACK_METRICS_BOX_LINK,     /* the biased vertex program does not link */
     POULSBACK_METRICS_BOX_DECLINED, /* TAKEN before, and the call then drawn with the wrap */

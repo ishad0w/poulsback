@@ -234,11 +234,13 @@ A run is one operation: a refusal refuses all of it. So a vertex fetch past its
 buffer skips the sub-draws of the run before the bad one too, which drawn alone
 would have been drawn. A run with no room after one reclaim, or refused with
 `E2BIG` (no reclaim cures that), goes as its sub-draws, each with its own split.
+A run of [open calls](#open-calls) that holds unindexed lists goes first as those
+lists and the runs between them.
 
 A run charges the TA window one GPU draw and the stream its indices. A frame
 holding runs takes at most 1,086 sub-draws (`POULSBACK_FRAME_WINDOW_DRAWS`, what
-the window bounds a frame without runs to), and the operation that would pass
-that ends the batch first.
+the window takes when each draw has the largest entry), and the operation that
+would pass that ends the batch first.
 
 ### Open calls
 
@@ -720,7 +722,9 @@ Linked output variants supply blending, colour masks, logic operations, alpha
 tests, discard and depth feedback within the
 [compiler's limits](../compiler/fragment.md#fragment-backend).
 
-Dual-source and advanced blending and multisampling refuse.
+Dual-source and advanced blending, alpha to coverage and alpha to one refuse.
+Multisampling over a target of one declared sample draws as without it; over any
+other target it refuses.
 
 Each pass binds one colour target. GL_FRONT_AND_BACK replays the draw once per
 target and uses blend state slot zero for each pass:

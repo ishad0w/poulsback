@@ -970,7 +970,7 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_one_sample.c](../../src/gallium/mesa/poulsback/tests/test_one_sample.c) | The sample state over a target with one sample, on real contexts over the capability table's kernel: a mask that has the sample draws as a full one, a target of one declared sample as one that declares none, multisampling on or off; any other mask, two samples wanted, multisampling on over a target that declares none, alpha to coverage or to one skips the draw, the clear before it is done, and none stops the context |
 | [test_draw_runs.c](../../src/gallium/mesa/poulsback/tests/test_draw_runs.c) | Sub-draws and open calls through the context's real `gpu_draw` and `gpu_operation` ([cases](#larger-fixtures)) |
 | [test_depth_copy.c](../../src/gallium/mesa/poulsback/tests/test_depth_copy.c) | Which depth blits take the packed copy, and the vertex-elements state's admission |
-| [test_polygon_stipple.c](../../src/gallium/mesa/poulsback/tests/test_polygon_stipple.c) | `GL_POLYGON_STIPPLE`: the pattern's sampler unit, program variant and texture, and when the texture is written |
+| [test_polygon_stipple.c](../../src/gallium/mesa/poulsback/tests/test_polygon_stipple.c) | `GL_POLYGON_STIPPLE`: the pattern's sampler unit, program variant and texture, and when the texture is written; the unit projector mask kept between binds follows every state it is made from |
 | [test_query_mask.c](../../src/gallium/mesa/poulsback/tests/test_query_mask.c) | A colour-masked draw under an occlusion query keeps its tag and is counted |
 | [test_fanout.c](../../src/gallium/mesa/poulsback/tests/test_fanout.c) | Framebuffer admission and context destruction |
 | [test_point_sprite.c](../../src/gallium/mesa/poulsback/tests/test_point_sprite.c) | A point sprite's coordinate by `sprite_coord_mode`, a line's width word, and `GL_COORD_REPLACE`'s program variant and the units a draw replaces |
@@ -979,7 +979,7 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_flat_cache.c](../../src/gallium/mesa/poulsback/tests/test_flat_cache.c) | A flat draw's verdict, canonical list and gathered rows kept over buffers that keep their write counts ([cases](#larger-fixtures)) |
 | [test_stencil_scissor.c](../../src/gallium/mesa/poulsback/tests/test_stencil_scissor.c) | A stencil update under a draw mask smaller than the target takes the stencil punch-through variant |
 | [test_frame_textures.c](../../src/gallium/mesa/poulsback/tests/test_frame_textures.c) | The open frame's room for a new texture: its 96 holds and the deleted textures it still samples, each miss counted by its cause, an operation of every advertised unit fitting its capture, and two contexts that share images each finding what their own frame holds |
-| [test_frame_gpu.c](../../src/gallium/mesa/poulsback/tests/test_frame_gpu.c) | GPU-shaded and CPU draws through the frame writer on fake BOs: TA entries, state records, PDS, programs, indices, BO lists, mip passes and their raster-only jobs, split chains, region frames, the unchanged-planes, discarded and depthless store skips (ISP depth and stencil writes, loads, chains) with the kernel's `NOSTORE_SPLIT`, and without it every store bit kept, and transactional refusals |
+| [test_frame_gpu.c](../../src/gallium/mesa/poulsback/tests/test_frame_gpu.c) | GPU-shaded and CPU draws through the frame writer on fake BOs: TA entries, state records, PDS, programs, indices, BO lists, mip passes and their raster-only jobs, split chains, region frames, the unchanged-planes, discarded and depthless store skips (ISP depth and stencil writes, loads, chains) with the kernel's `NOSTORE_SPLIT`, and without it every store bit kept, transactional refusals, and the quick room check of one draw against the plan |
 | [test_blitter_fs.c](../../src/gallium/mesa/poulsback/tests/test_blitter_fs.c) | Mesa-built shaders (util_blitter's, fixed-function and application shapes) through `poulsback_nir_from_tgsi` and both backends, and the fragment program cache's keys |
 | [test_fragment_bodies.c](../../src/gallium/mesa/poulsback/tests/test_fragment_bodies.c) | The fragment body and variant a draw takes, with and without the colour's alpha, over programs and epilogues in shuffled order against the rule worked out from scratch; one search of each a draw, no compile once the slots hold a client's states, refused and evicted bodies |
 | [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp) | Backend word evaluation, fragment or with `--vertex` vertex, against Mesa's NIR evaluation for a supplied shader corpus; built with the set, run on a corpus; `make check` runs it on the shaders that state a count ([`fs-pins`](#quality-gates)) |
@@ -993,6 +993,10 @@ A NIR/model comparison has host scope, separate from device execution or API con
 - private mip storage, renames under an open frame, the texture binding cache, shadows and aprons,
   and slices;
 - capacity refusals kept or dropped by name;
+- a texture whose copy found no memory, read without it for the frame and asked for again in the
+  next;
+- kept texture words that answer only for their own key;
+- a container held for every operation of a call;
 - the depth entry's validity across a window frame's parts and after a split chain given up;
 - the [discarded window depth](../internals/mesa/frames.md#discarded-window-depth) at EGL's swap
   (Z-free and chain parts store; on a kernel without `NOSTORE_SPLIT` the swap's ZLSCTL is GLX's);
@@ -1019,7 +1023,11 @@ A NIR/model comparison has host scope, separate from device execution or API con
   indices, a rewritten vertex buffer and flat shading;
 - `draw`'s answers to a call's arguments, and the context flags;
 - the debug message of a skipped draw: once per reason, at most 16, none without a callback;
-- the NPOT box route;
+- the parts of a run that is refused, unindexed lists apart from the runs between them;
+- the NPOT box route, and containers [within one
+  period](../internals/mesa/resources.md#npot-chain-within-one-period);
+- a call whose fragment program the backend refuses before anything is drawn: drawn again without the
+  unit's own reads or the variant;
 - the linear coordinate bias route (its vertex words, and the NPOT units whose reads drop the USE
   map and stay the PDS's).
 
@@ -1031,8 +1039,10 @@ A NIR/model comparison has host scope, separate from device execution or API con
   inputs);
 - never kept for a mapped vertex or index buffer or user memory.
 
-It also checks that a split plan's partial slices stream their rows, that the oldest of 64 shapes is
-given up, and that no reference is held on the app's buffers.
+It also checks that a split plan's partial slices stream their rows, that the oldest of 64 shapes
+is given up, and that no reference is held on the app's buffers; that up to 64 rows of one colour
+need no list and no entry; and that a shape inside the view volume is drawn as it was prepared,
+one past any of its planes gathered.
 
 #### Fixture rules
 

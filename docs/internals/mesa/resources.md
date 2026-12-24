@@ -332,10 +332,11 @@ the shadow, else in a copy of it.
 That copy is one memcpy between the two maps, both open at once (one CPU access per image). A POT
 stride image's rows go from its own map into the shadow, with no staging.
 
-A shadow or copy that no memory is found for is not given up for good. The draw reads the texture
-without it, by the USE forms below, and so do the frame's other draws, whose words are kept: asking
-again would read the whole texture through the CPU at each of them. The end of the frame drops
-those words, and the next frame's first draw asks again.
+A shadow or copy that no memory is found for is not given up for good. Where USE has a form for it
+(below), the draw reads the texture without the copy, and so do the frame's other draws, whose words
+are kept: asking again would read the whole texture through the CPU at each of them. The end of the
+frame drops those words, and the next frame's first draw asks again. A draw without such a form is
+skipped.
 
 A nearest-filtered NPOT chain refused its container is read by its stride levels where USE has that
 form (BGRA8), and takes no POT shadow in its place: one that stands keeps the container away, and
@@ -652,19 +653,21 @@ A draw of filled triangles or points reads a container so when all of these hold
 - no triangle or point has that axis at k + 1 on every vertex, where GL reads the texel at k;
 - the call fetches at most 256 vertices, by at most 1536 indices.
 
-The map of such an axis is `u N / P + (1/128 - k N) / P`, on an axis that the unit repeats `u - k`.
-The 1/128 texel is the one USE adds ([above](#wrap-modes-and-filtering)). An interpolated coordinate
-may round past either end: below the first texel the sampler words clamp, and past the last one the
-container holds its copy, so the end's own texel is read. (A pixel centre exactly at k + 1, on a
-triangle's edge, also reads the last texel, where GL wraps to the first.)
+The map of such an axis is `u N / P + (1/128 - k N) / P`, on an axis that the unit repeats `u - k`,
+and on one that clamps `u N / P`. The 1/128 texel is the one USE adds
+([above](#wrap-modes-and-filtering)). An interpolated coordinate may round past either end: below
+the first texel the sampler words clamp, and past the last one the container holds its copy, so the
+end's own texel is read. (A pixel centre exactly at k + 1, on a triangle's edge, also reads the last
+texel, where GL wraps to the first.)
 
-A coordinate that the pixel's data unit issues is less exact than one from USE, for a container as
-for any other texture. Runs on the GPU fit a perspective division good to about 2^-16 of the
-coordinate, and gradients from coordinates of 14 significant bits; both are inferred from the texels
-and levels read, no document gives them. The error grows with the coordinate, not with its fraction.
-So whole periods come off on every axis that repeats, and at 256 texels from zero the coordinate errs
-by some 1/256 texel and each end of a gradient by at most 1/64: at one texel a pixel the level is then
-within about 1/45 for one axis. Farther out USE reads.
+A coordinate that the PDS issues is less exact than one from USE, for a container as for any other
+texture ([HW-TEX-H003](../../re/register.md#hw-tex-h003)). Runs on the GPU fit a perspective
+division good to about 2^-16 of the coordinate, and gradients from coordinates of 14 significant
+bits; both are inferred from the texels and levels read, no document gives them. The error grows
+with the coordinate, not with its fraction. So whole periods come off on every axis that repeats,
+and at 256 texels from zero the coordinate errs by some 1/256 texel and each end of a gradient by at
+most 1/64: at one texel a pixel the level is then within about 1/45 for one axis. Farther out USE
+reads.
 
 The CPU finds the range as for the [texel-centre box](#npot-repeat-inside-the-box), in rows read at
 each call, and the primitives' vertices only where the range ends at k + 1; a context that has read
@@ -1154,10 +1157,10 @@ its varying is a read by such units, all of one size
 - its s and t, or
 - a pair the linker packed into its p and q.
 
-The words and the link are the box route's (straight-line vertex programs only). When
-the biased program does not link, a draw with box units links their bias alone, else
-the unbiased program (`bias_link`). Each biased pair costs at most two vertex
-instructions and two SECONDARY words.
+The words and the link are the box route's (straight-line vertex programs only). When the
+biased program does not link, a draw with box units or containers within one period links
+their words alone, else the unbiased program (`bias_link`). Each biased pair costs at most
+two vertex instructions and two SECONDARY words.
 
 Measured on GMA 500 with images of 32 x 32 to 512 x 512 drawn at 256 x 160, the bias cuts the mean
 error of a magnified or minified POT read against Mesa llvmpipe by a third to a half.
@@ -1241,8 +1244,10 @@ Limits:
   link with the bound vertex program (or a scale dword is past the bound constants), the program
   draws, decided before the draw counts anything; the variant stays refused for that vertex
   program only;
-- when the fragment backend refuses the variant at the call's first operation, the program draws
-  the call and the grouping stays refused (that call's box and bias metrics count twice, once);
+- when the fragment backend refuses the variant before anything of the call is drawn, the
+  program draws the call and the grouping stays refused (that call's box and bias metrics
+  count twice, once); after a drawn part the refusal is that operation's alone, so nothing
+  is drawn twice;
 - a variant whose units do not take the bias keeps their map, as the program would.
 
 The per-unit coordinates and the candidate units are found once per program

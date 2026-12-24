@@ -109,10 +109,12 @@ held results exhaust the temporaries is refused, not waited earlier.
 The backend writes the registers of a read's coordinates, LOD and
 gradients again without a wait. Static evidence, not measured on a
 board, says that the unit takes them at issue and that only the result
-waits for the `wdf`. Coordinates staged in primary attributes are the
-exception: the backend waits for the reads under way before it writes
-them. A draw with two reads at computed coordinates, beside the same
-draw with a `wdf` between the reads, would test it.
+waits for the `wdf`
+([HW-SHADER-H004](../../re/register.md#hw-shader-h004)). Coordinates
+staged in primary attributes are the exception: the backend waits for
+the reads under way before it writes them. A draw with two reads at
+computed coordinates, beside the same draw with a `wdf` between the
+reads, would test it.
 
 ### NIR lowering
 
@@ -862,10 +864,11 @@ One `sop2` rounds `c t / 255` once, which is exact for byte inputs and within
 one step of the F32 program for an F32 colour. Measured on GMA 500 for every
 `sop2` selector and op on random bytes.
 
-That holds for a container's texel too: the coordinates, the read and the
-texel are the F32 program's bit for bit (`color_word_container`). What the
-rounding makes of a pixel is the same for a direct read and a container's.
-Beside the F32 program, in steps of 255:
+The same bounds hold for a container's texel, by the host test
+`color_word_container` and not measured on a board: the coordinates, the
+read and the texel are the F32 program's bit for bit. What the rounding
+makes of a pixel is the same for a direct read and a container's. Beside
+the F32 program, in steps of 255:
 
 - one SOP2 of bytes: none;
 - an F32 colour between two bytes: one;

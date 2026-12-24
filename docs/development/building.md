@@ -553,7 +553,8 @@ Two different records have different purposes:
 | Build receipt | The CPU builder records the selected target (`id`, the i686 `cpu_flags` and `scope`), the compiler and host identity, actual commands and outputs; the kernel builder records the source, recipe and toolchain identities, actual commands and outputs. Dirty source files must be identified by their actual bytes; HEAD alone is insufficient. |
 
 The [build_targets.py](../../tools/build_targets.py) helper holds the one i686 CPU
-baseline (`cpu-flags` and `libdir` print it for shell scripts), the ELF/ABI checks
+baseline (`cpu-flags` and `libdir` print it for shell scripts), the loop flags of
+the [Mesa build](#mesa) (`mesa-loop-flags`), the ELF/ABI checks
 and the compiler guard (`check-c` and `check-c++` for shell scripts). There is no
 manifest, ID registry, fallback target or inheritance. Package dependencies and
 install hooks stay in the packaging recipes.
@@ -1433,13 +1434,13 @@ read as `min_index` and `max_index`. Poulsback scans them itself, because Mesa p
 `glDrawRangeElements` on in the same members, so it sets the capability and Mesa's scan is left out.
 Feedback and selection, which Mesa draws on the CPU, still scan. So does Mesa's `u_vbuf` for client
 arrays of a vertex format that the driver lacks (half-float, double): it converts the vertices of one
-sub-draw at a time and now finds the range of each, where it was given the range of them all.
+sub-draw at a time and scans each for its range.
 
 `ff-program-draw-buffers.patch` (`src/mesa/main/state.c`). The generated fragment program depends on
 the number of draw buffers, which only `_NEW_BUFFERS` announces, and `glClear` consumes that flag.
 Upstream therefore draws with a program that writes no colour after a draw without colour buffers,
-another framebuffer or draw buffer and a clear, until something else asks for the program, as a
-texture change does there.
+another framebuffer or draw buffer and a clear, until something else, such as a texture change, asks
+for the program.
 
 `ff-program-lighting-pop.patch` (`src/mesa/main/attrib.c`). `glPopAttrib(GL_LIGHTING_BIT)` restores
 `GL_LIGHT_MODEL_COLOR_CONTROL`, which the generated fragment program depends on, but upstream asks for
@@ -1450,7 +1451,7 @@ driver leaves the choice between front and back colour to Mesa (`caps.two_sided_
 puts it into the fragment shader. Upstream keeps the shader of the draw before in three cases:
 `glPopAttrib(GL_LIGHTING_BIT)` restores `GL_LIGHT_MODEL_TWO_SIDE`; a vertex shader and fixed-function
 lighting, which have an enable each, follow one another in front of the same fragment program; and
-`GL_VERTEX_PROGRAM_TWO_SIDE` changes. A texture change hides none of them.
+`GL_VERTEX_PROGRAM_TWO_SIDE` changes. A texture change in between repairs none of them.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line
