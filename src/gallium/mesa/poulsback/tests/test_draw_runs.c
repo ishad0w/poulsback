@@ -269,6 +269,8 @@ static struct {
 static const struct poulsback_context *drawing;
 static bool edges_ok; /* box_draws' outlined polygons */
 static int32_t element_bias;
+/* the index bounds the last element preparation got */
+static uint32_t element_low, element_high;
 /* the user pointers the last element preparation read its vertex buffers from */
 static const void *drawn_user[PB_VERTEX_BUFFERS];
 /* the rows the vertex buffers hold: a fetch past them is refused, as the real elements refuse it */
@@ -409,6 +411,7 @@ int fake_elements_prepare(struct poulsback_context *c, int32_t bias, uint32_t lo
                           struct poulsback_vertex_plan *p)
 {
     (void)provoking, (void)per, (void)flat;
+    element_low = low, element_high = high;
     memset(p, 0, sizeof(*p));
     /* the bytes element 0 fetches from its buffer: none an open transfer maps */
     const struct pipe_vertex_element *a = &c->bound[ELEMENTS]->u.ve.element[0];
@@ -1342,6 +1345,149 @@ static void open_user(struct poulsback_context *c)
     c->bound[ELEMENTS]->u.ve.bytes[0] = 0;
     drawing = NULL;
 }
+/* index I of a list of SIZE-byte indices at AT, which has no alignment */
+static uint32_t index_of(const uint8_t *at, unsigned size, unsigned i)
+{
+    uint32_t v = 0;
+    for (unsigned b = 0; b < size; b++)
+        v |= (uint32_t)at[(size_t)i * size + b] << 8u * b;
+    return v;
+}
+/* poulsback_index_bounds against a byte-wise scan: every size, lengths around the compiler's vector
+ * steps and at every misalignment, each extreme at each place, values from 2^31 on. */
+static void index_scan(void)
+{
+    static uint8_t list[4u * 40u + 16u];
+    static const uint32_t edge[] = {0,      1,          0x7f,       0x80,      0x7fff,
+                                    0x8000, 0x7fffffff, 0x80000000, UINT32_MAX};
+    uint32_t low, high, random = 1;
+    for (unsigned size = 1; size <= 4u; size *= 2u)
+        for (unsigned count = 1; count <= 40u; count++)
+            for (unsigned at = 0; at < 16u; at++) {
+                for (unsigned i = 0; i < sizeof(list); i++)
+                    list[i] = (uint8_t)((random = random * 1103515245u + 12345u) >> 16u);
+                for (unsigned place = 0; place <= count; place++) {
+                    /* the list as it is, then one more extreme written into it each time */
+                    if (place)
+                        memcpy(list + at + (size_t)(place - 1u) * size,
+                               &edge[(place + at) % ARRAY_SIZE(edge)], size);
+                    uint32_t lo = UINT32_MAX, hi = 0;
+                    for (unsigned i = 0; i < count; i++) {
+                        const uint32_t v = index_of(list + at, size, i);
+                        lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+                    }
+                    poulsback_index_bounds(list + at, size, count, &low, &high);
+                    CHECK(low == lo && high == hi);
+                }
+            }
+}
+/* The bounds an open draw keeps of a call's indices reach the vertex plan and are those of the
+ * indices drawn; the range an application states with its call is never taken. */
+static void open_bounds(struct poulsback_context *c)
+{
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    struct pipe_vertex_element *e = &c->bound[ELEMENTS]->u.ve.element[0];
+    const struct pipe_vertex_element element_was = *e;
+    *e = (struct pipe_vertex_element){.src_stride = 16, .vertex_buffer_index = 0};
+    c->bound[ELEMENTS]->u.ve.bytes[0] = 16;
+    static float rows[64][4];
+    for (unsigned i = 0; i < 64; i++)
+        for (unsigned k = 0; k < 4; k++)
+            rows[i][k] = (float)(10 * i + k);
+    static const uint8_t vertex[11] = {7, 5, 9, 6, 6, 8, 5, 7, 12, 30, 4};
+    static uint8_t list[4 * 11 + 4];
+
+    /* each size, unaligned, lengths of 0 to 11; 32-bit indices from 2^31 on whose bias brings them
+     * back. A tail of no triangle is copied and not drawn: its indices (30 and 4) widen no draw. */
+    for (unsigned size = 1; size <= 4u; size *= 2u)
+        for (unsigned at = 0; at < size; at++)
+            for (unsigned n = 0; n <= ARRAY_SIZE(vertex); n++) {
+                const uint32_t base = size == 4u ? 0x80000000u : 0u;
+                for (unsigned i = 0; i < ARRAY_SIZE(vertex); i++) {
+                    const uint32_t v = base + vertex[i];
+                    memcpy(list + at + (size_t)i * size, &v, size);
+                }
+                reset(c);
+                user_vb(c, rows);
+                element_low = element_high = UINT32_MAX;
+                user_call(c, size, list + at, 0, n, size == 4u ? INT32_MIN : 0);
+                CHECK(!got.draws && c->open.count == (n != 0));
+                hook(c);
+                CHECK(!c->error && !c->refusal && got.draws == (n >= 3u));
+                if (n < 3u)
+                    continue;
+                uint32_t from[12], copied = UINT32_MAX, lo = UINT32_MAX, hi = 0;
+                for (unsigned i = 0; i < n; i++)
+                    copied = MIN2(copied, vertex[i]);
+                for (unsigned i = 0; i < n / 3u * 3u; i++) {
+                    from[i] = vertex[i];
+                    lo = MIN2(lo, vertex[i] - copied), hi = MAX2(hi, vertex[i] - copied);
+                }
+                CHECK(got.count[0] == n / 3u * 3u);
+                rows_match(c, 0, got.count[0], rows, from);
+                CHECK(element_low == lo && element_high == hi);
+            }
+
+    /* a stated range that is wrong, or past every row: drawn at once and in an open draw */
+    static const uint16_t words[6] = {3, 4, 5, 5, 4, 6};
+    static const uint32_t stated[3][2] = {{0, 0}, {5, 4}, {1000000, UINT32_MAX}};
+    static const uint32_t from_words[6] = {3, 4, 5, 5, 4, 6};
+    const struct pipe_draw_start_count_bias six = {0, 6, 0};
+    for (unsigned k = 0; k < ARRAY_SIZE(stated); k++) {
+        const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES,
+                                            .instance_count = 1,
+                                            .index_size = 2,
+                                            .has_user_indices = true,
+                                            .index_bounds_valid = true,
+                                            .min_index = stated[k][0],
+                                            .max_index = stated[k][1],
+                                            .index.user = words};
+        reset(c);
+        user_vb(c, rows);
+        draw(&c->base, &info, 0, NULL, &six, 1);
+        CHECK(!c->error && c->open.count == 1 && c->open.rows == 4u);
+        hook(c);
+        CHECK(got.draws == 1 && got.count[0] == 6 && element_low == 0 && element_high == 3);
+        rows_match(c, 0, 6, rows, from_words);
+        reset(c);
+        draw_call(c, &info, &six, 1);
+        CHECK(got.draws == 1 && element_low == 3 && element_high == 6);
+    }
+
+    /* two calls: each sub-draw has its own bounds, in the run's too */
+    reset(c);
+    user_vb(c, rows);
+    user_call(c, 2, words, 0, 6, 0);
+    user_call(c, 2, words, 0, 3, 7);
+    CHECK(c->open.bounds[0].low == 0 && c->open.bounds[0].high == 3 && c->open.bounds[1].low == 4 &&
+          c->open.bounds[1].high == 6);
+    hook(c);
+    CHECK(got.draws == 1 && got.count[0] == 9 && element_low == 0 && element_high == 6);
+
+    /* bounds that are not those of the indices stop a self-check build */
+    if (POULSBACK_SELFCHECK) {
+        fflush(stdout);
+        fflush(stderr);
+        const pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (!pid) {
+            reset(c);
+            user_call(c, 2, words, 0, 6, 0);
+            c->open.bounds[0].high++;
+            hook(c);
+            _exit(0);
+        }
+        int status = 0;
+        CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
+              WTERMSIG(status) == SIGABRT);
+    }
+    bind_vb(c, 1, 0, 0, false);
+    *e = element_was;
+    c->bound[ELEMENTS]->u.ve.bytes[0] = 0;
+    drawing = NULL;
+}
 static void open_refusals(struct poulsback_context *c)
 {
     static uint32_t values[4096];
@@ -1983,14 +2129,15 @@ static void cover_draws(struct poulsback_context *c, nir_shader *nir)
     /* an open draw of a two-vertex strip (no primitive) and four TRIANGLES vertices at the
      * strip's corners: its first drawn sub-draw is one triangle, read in its own mode, which
      * covers nothing (the open draw's first mode, a strip, would read two halves) */
-    static const uint8_t open_modes[2] = {MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLES};
+    static const struct poulsback_open_draw open = {
+        .mode = {MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLES}};
     const struct pipe_draw_start_count_bias open_parts[2] = {{0, 2, 0}, {0, 4, 0}};
     memcpy(xy, strip, sizeof(strip));
     reset(c);
     c->frame_cleared = false, c->color_load = true, load_cover = -1;
     CHECK(gpu_draw(c,
                    &(struct pipe_draw_info){.mode = MESA_PRIM_TRIANGLE_STRIP, .instance_count = 1},
-                   open_modes, open_parts, 2, false) == 1);
+                   &open, open_parts, 2, false) == 1);
     CHECK(load_cover == 0);
     memcpy(xy, quad, sizeof(quad));
 
@@ -3635,6 +3782,8 @@ int main(void)
     open_draws(c);
     open_rebinds(c);
     open_user(c);
+    index_scan();
+    open_bounds(c);
     open_refusals(c);
     argument_outcomes(c);
     debug_messages(c);

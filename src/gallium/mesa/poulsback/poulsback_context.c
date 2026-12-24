@@ -1887,13 +1887,13 @@ static bool runs_merge(const struct pipe_rasterizer_state *rs, enum mesa_prim mo
            (u_reduced_prim(mode) != MESA_PRIM_TRIANGLES || poulsback_polygon_fill_only(rs));
 }
 
-/* The call's draws on the GPU. MODES (an open draw's, else NULL): each sub-draw's mode, of INFO's
- * primitive class. 1 drew them all, or culled them whole; negative: the part drawn stays and the
- * rest is not drawn. An open draw's refused sub-draws are skipped and counted alone
- * (sub_draw_passed). */
+/* The call's draws on the GPU. OPEN (NULL for a call drawn at once): the open draw that DRAWS are,
+ * with each sub-draw's mode, of INFO's primitive class, and index bounds. 1 drew them all, or
+ * culled them whole; negative: the part drawn stays and the rest is not drawn. An open draw's
+ * refused sub-draws are skipped and counted alone (sub_draw_passed). */
 static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *info,
-                    const uint8_t *modes, const struct pipe_draw_start_count_bias *draws,
-                    unsigned n, bool depth_copy)
+                    const struct poulsback_open_draw *open,
+                    const struct pipe_draw_start_count_bias *draws, unsigned n, bool depth_copy)
 {
     const struct state *vs = c->bound[VS], *fs = c->bound[FS], *ve = c->bound[ELEMENTS];
     const struct pipe_rasterizer_state *rs = &c->bound[RASTER]->u.raster;
@@ -1958,7 +1958,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             !poulsback_vertex_shader_program_biased(vs->u.vs.gpu, components, tc, tcs, clip_planes,
                                                     forms, scale.scaled ? &scale : NULL)) {
             twin_refuse(c, true);
-            return gpu_draw(c, info, modes, draws, n, depth_copy);
+            return gpu_draw(c, info, open, draws, n, depth_copy);
         }
     }
     uint32_t scanned = 0, box = 0, biased = 0;
@@ -2006,7 +2006,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
     struct poulsback_local_area local;
     uint64_t vertices = 0; /* the loop cap's vertex invocations */
     for (unsigned i = 0; i < n; ++i) {
-        const enum mesa_prim mode = modes ? (enum mesa_prim)modes[i] : info->mode;
+        const enum mesa_prim mode = open ? (enum mesa_prim)open->mode[i] : info->mode;
         const uint64_t add = pair ? polygon_pair_vertices(mode, draws[i].count)
                                   : list_vertices(mode, draws[i].count);
         if (vertices > UINT64_MAX - add)
@@ -2046,19 +2046,23 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
                                   .depth_copy = depth_copy,
                                   .color_flat = color_flat,
                                   .pair = pair,
-                                  .open = modes != NULL,
-                                  .modes = modes,
+                                  .open = open != NULL,
+                                  .modes = open ? open->mode : NULL,
                                   .draws = draws};
     struct poulsback_index_plan parts[POULSBACK_MERGE_PARTS], run = {.parts = parts};
     struct pipe_draw_info part = *info;
+    /* an application's glDrawRangeElements range, which Mesa passes on as valid, may be wrong */
+    part.index_bounds_valid = open && open->user;
     unsigned first = 0; /* its index_bias is the run's */
     bool drawn_any = false;
     for (unsigned i = 0; i < n; ++i) {
         struct poulsback_index_plan indices = {0};
         if (!draws[i].count)
             continue;
-        if (modes)
-            part.mode = modes[i];
+        if (open)
+            part.mode = open->mode[i];
+        if (part.index_bounds_valid)
+            part.min_index = open->bounds[i].low, part.max_index = open->bounds[i].high;
         int result = poulsback_vertex_indices_prepare(c, &part, &draws[i], &indices);
         if (result == 1) /* no complete primitive */
             continue;
@@ -2069,7 +2073,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         }
         /* An open draw's sub-draw that the shared index sequence takes goes alone: a run would copy
          * its indices into the stream. */
-        const bool joins = merge && !result && !(modes && indices.sequence);
+        const bool joins = merge && !result && !(open && indices.sequence);
         if (joins &&
             (!info->index_size || !run.part_count ||
              draws[i].index_bias == draws[first].index_bias) &&
@@ -2082,7 +2086,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         run = (struct poulsback_index_plan){.parts = parts};
         if (twin_declined(c, drawn_any)) {
             poulsback_vertex_indices_release(&indices);
-            return gpu_draw(c, info, modes, draws, n, depth_copy);
+            return gpu_draw(c, info, open, draws, n, depth_copy);
         }
         drawn_any |= parts_drawn && drawn == 1;
         if (!sub_draw_passed(c, &call, drawn)) {
@@ -2095,14 +2099,14 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         }
         result = single_draw(c, &call, &draws[i], &indices, result, true);
         if (twin_declined(c, drawn_any))
-            return gpu_draw(c, info, modes, draws, n, depth_copy);
+            return gpu_draw(c, info, open, draws, n, depth_copy);
         drawn_any |= result == 1;
         if (!sub_draw_passed(c, &call, result))
             return result;
     }
     const int drawn = run_draw(c, &call, &draws[first], &run);
     if (twin_declined(c, drawn_any))
-        return gpu_draw(c, info, modes, draws, n, depth_copy);
+        return gpu_draw(c, info, open, draws, n, depth_copy);
     return sub_draw_passed(c, &call, drawn) ? 1 : drawn;
 }
 /* Taken for the draw and dropped in draw_end; scene_fragment is borrowed from the bound CSO. */
@@ -2126,8 +2130,8 @@ static int unbacked_draw(struct poulsback_context *c)
 }
 /* draw() has admitted the call's arguments. */
 static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *info,
-                      const uint8_t *modes, const struct pipe_draw_start_count_bias *draws,
-                      unsigned n, bool depth_copy)
+                      const struct poulsback_open_draw *open,
+                      const struct pipe_draw_start_count_bias *draws, unsigned n, bool depth_copy)
 {
     if (!stipple_prepare(c, info->mode) || !sprite_prepare(c, info->mode))
         return -EOPNOTSUPP;
@@ -2146,7 +2150,7 @@ static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *
     fold_prepare(c, info->mode);
     twin_prepare(c, info->mode);
     const uint64_t prepared = poulsback_metrics_clock();
-    const int drawn = gpu_draw(c, info, modes, draws, n, depth_copy);
+    const int drawn = gpu_draw(c, info, open, draws, n, depth_copy);
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_VERTEX_GPU, prepared);
     return drawn < 0 ? drawn : 0;
 }
@@ -2338,11 +2342,8 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
         if (info->index_size) {
             const void *at =
                 (const uint8_t *)info->index.user + (size_t)d->start * info->index_size;
-            uint32_t min = UINT32_MAX, max = 0;
-            for (unsigned q = 0; q < d->count; q++) {
-                const uint32_t v = poulsback_index_at(at, info->index_size, q);
-                min = MIN2(min, v), max = MAX2(max, v);
-            }
+            uint32_t min, max;
+            poulsback_index_bounds(at, info->index_size, d->count, &min, &max);
             low = (int64_t)min + d->index_bias, high = (int64_t)max + d->index_bias;
         }
         const uint64_t own = (uint64_t)(high - low + 1);
@@ -2389,6 +2390,8 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
                                                d->index_bias - first[j]
                                          : (int64_t)q));
         o->mode[o->count] = (uint8_t)info->mode;
+        o->bounds[o->count].low = (uint16_t)o->rows;
+        o->bounds[o->count].high = (uint16_t)(o->rows + span[j] - 1u);
         o->draw[o->count++] = (struct pipe_draw_start_count_bias){o->indices, d->count, 0};
         o->rows += span[j++];
         o->indices += d->count;
@@ -2400,10 +2403,10 @@ static int user_draw(struct poulsback_context *c, const struct poulsback_open_dr
 {
     struct pipe_draw_info info = open->info;
     info.index_size = 2, info.has_user_indices = true, info.index.user = open->index;
-    info.index_bounds_valid = false, info.primitive_restart = false;
+    info.primitive_restart = false;
     for (unsigned i = 0; i < c->vb_count; i++)
         c->vb[i] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = open->row[i]};
-    return state_draw(c, &info, open->mode, open->draw, open->count, false);
+    return state_draw(c, &info, open, open->draw, open->count, false);
 }
 /* Whether a call opens a draw instead of drawing (docs/internals/mesa/draw-state.md#open-calls): it
  * must merge into runs and need no variant per mode nor the state of a blit, depth copy or
@@ -2501,6 +2504,8 @@ void poulsback_context_draw_close(struct poulsback_context *c)
     struct poulsback_open_draw open;
     memcpy(&open, &c->open, offsetof(struct poulsback_open_draw, mode));
     memcpy(open.mode, c->open.mode, open.count * sizeof(open.mode[0]));
+    if (open.user)
+        memcpy(open.bounds, c->open.bounds, open.count * sizeof(open.bounds[0]));
     memcpy(open.draw, c->open.draw, open.count * sizeof(open.draw[0]));
     c->open.count = 0;
     c->open.shift = 0;
@@ -2509,7 +2514,7 @@ void poulsback_context_draw_close(struct poulsback_context *c)
         open_check(c);
         c->refusal = NULL;
         draw_end(c, open.user ? user_draw(c, &open)
-                              : state_draw(c, &open.info, open.mode, open.draw, open.count, false));
+                              : state_draw(c, &open.info, &open, open.draw, open.count, false));
     }
     if (open.user) {
         memcpy(c->vb, open.latest, sizeof(c->vb));

@@ -1,4 +1,4 @@
-ledger rows cap 316 shader-cap 32 formats 479
+ledger rows cap 317 shader-cap 32 formats 479
 ledger cap graphics true
 ledger cap npot_textures true
 ledger cap anisotropic_filter false
@@ -34,6 +34,7 @@ ledger cap vertex_color_unclamped false
 ledger cap vertex_color_clamped false
 ledger cap quads_follow_provoking_vertex_convention false
 ledger cap user_vertex_buffers true
+ledger cap ignores_index_bounds true
 ledger cap compute false
 ledger cap start_instance false
 ledger cap query_timestamp false

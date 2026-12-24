@@ -14,3 +14,4 @@ s3tc-srgb-fallback.patch
 backbuffer-size-limit.patch
 glsl-cache-compile-key.patch
 disk-cache-damaged-entry.patch
+index-bounds.patch

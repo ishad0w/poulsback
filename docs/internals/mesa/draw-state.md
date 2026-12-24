@@ -194,7 +194,10 @@ Index storage:
 - Ordinary U16/U32 index BOs remain direct when no normalization is required.
 - U8/client indices and converted lists use the frame stream.
 
-The index range a draw is checked by is read when the draw is made. A direct
+The index range a draw is checked by is read when the draw is made. The range an
+application states with `glDrawRangeElements`, which Mesa passes on as valid, is
+not used: it may be wrong. So Mesa's own scan for the same range is left out
+([`index-bounds.patch`](../../development/building.md#mesa)). A direct
 index BO is read by the GPU when the frame renders. The draw marks the bytes it
 reads as written, so a later write of them takes other storage or waits. Only a
 write through an unsynchronised map, the application's own promise, reaches the
@@ -309,6 +312,17 @@ Such open calls take every vertex-buffer call of the same count of user pointers
 (a game draws each object from its own arrays with the same state). They are
 drawn at the hook as one indexed call from the copies, with bias 0, in the runs
 above. The opening binding stays bound while they are open and the latest after.
+
+The copy reads a call's lowest and highest index once. The open calls keep them
+per sub-draw for the drawing, which reads the indices again only when a tail
+makes no whole primitive. With `POULSBACK_SELFCHECK` it always reads them and
+aborts on a difference.
+
+That range is of the application's own indices, which are read a second time for
+the copy. An application that writes them from another thread during the call can
+leave indices in the copy outside the range. As after a write through an
+unsynchronised map, the draw then reads vertices it was not given, which GL
+leaves undefined.
 
 Limits:
 

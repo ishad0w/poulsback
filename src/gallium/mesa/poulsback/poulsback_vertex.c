@@ -1386,25 +1386,28 @@ int poulsback_vertex_elements_emit(struct poulsback_context *c,
     return 0;
 }
 
-static void index_bounds(const void *indices, unsigned size, unsigned count, uint32_t *low,
-                         uint32_t *high)
+/* The bounds are kept in the indices' own type: the compiler then compares a vector of them without
+ * widening each. */
+#define INDEX_BOUNDS(type)                                                                         \
+    do {                                                                                           \
+        type lo = (type)UINT32_MAX, hi = 0;                                                        \
+        for (unsigned i = 0; i < count; i++) {                                                     \
+            type v;                                                                                \
+            memcpy(&v, (const uint8_t *)indices + (size_t)i * sizeof(v), sizeof(v));               \
+            lo = v < lo ? v : lo;                                                                  \
+            hi = v > hi ? v : hi;                                                                  \
+        }                                                                                          \
+        *low = lo, *high = hi;                                                                     \
+    } while (0)
+void poulsback_index_bounds(const void *indices, unsigned size, unsigned count, uint32_t *low,
+                            uint32_t *high)
 {
-    uint32_t lo = UINT32_MAX, hi = 0;
-    for (unsigned i = 0; i < count; i++) {
-        uint32_t v = 0;
-        if (size == 1)
-            v = ((const uint8_t *)indices)[i];
-        else if (size == 2) {
-            uint16_t word;
-            memcpy(&word, (const uint8_t *)indices + (size_t)i * 2u, sizeof(word));
-            v = word;
-        } else
-            memcpy(&v, (const uint8_t *)indices + (size_t)i * 4u, sizeof(v));
-        lo = v < lo ? v : lo;
-        hi = v > hi ? v : hi;
-    }
-    *low = lo;
-    *high = hi;
+    if (size == 1)
+        INDEX_BOUNDS(uint8_t);
+    else if (size == 2)
+        INDEX_BOUNDS(uint16_t);
+    else
+        INDEX_BOUNDS(uint32_t);
 }
 
 static int generated_indices(struct poulsback_index_plan *p, enum mesa_prim mode, unsigned pv)
@@ -1573,8 +1576,8 @@ static int index_range(const struct pipe_draw_info *info,
     const bool kept = !info->has_user_indices && count >= POULSBACK_INDEX_RANGE_MIN;
     uint32_t writes = 0;
     if (!kept || !poulsback_resource_index_range(*resource, &range, &writes)) {
-        index_bounds((const uint8_t *)*indices + (size_t)d->start * info->index_size,
-                     info->index_size, count, &range.low, &range.high);
+        poulsback_index_bounds((const uint8_t *)*indices + (size_t)d->start * info->index_size,
+                               info->index_size, count, &range.low, &range.high);
         if (kept)
             poulsback_resource_index_range_keep(*resource, &range, writes);
     }
@@ -1910,6 +1913,18 @@ static int edge_source(struct poulsback_context *c, const struct pipe_draw_info 
     return 0;
 }
 
+static void index_bounds_check(const struct poulsback_index_plan *p, unsigned size)
+{
+    uint32_t low, high;
+    poulsback_index_bounds((const uint8_t *)p->indices + (size_t)p->start * size, size,
+                           p->input_count, &low, &high);
+    if (low != p->low || high != p->high) {
+        fprintf(stderr, "poulsback: indices %u to %u, stated as %u to %u\n", low, high, p->low,
+                p->high);
+        abort();
+    }
+}
+
 /* No stream write, buffer use or open frame. */
 int poulsback_vertex_indices_prepare(struct poulsback_context *c, const struct pipe_draw_info *info,
                                      const struct pipe_draw_start_count_bias *d,
@@ -1959,9 +1974,14 @@ int poulsback_vertex_indices_prepare(struct poulsback_context *c, const struct p
             if (!e) {
                 memcpy(p->snapshot,
                        (const uint8_t *)p->indices + (size_t)p->start * info->index_size, bytes);
-                index_bounds(p->snapshot, info->index_size, count, &p->low, &p->high);
+                poulsback_index_bounds(p->snapshot, info->index_size, count, &p->low, &p->high);
                 p->indices = p->snapshot, p->start = 0;
             }
+        } else if (info->index_bounds_valid && count == d->count) {
+            e = index_source(info, d, count, &p->indices, &p->resource);
+            p->low = info->min_index, p->high = info->max_index;
+            if (POULSBACK_SELFCHECK && !e)
+                index_bounds_check(p, info->index_size);
         } else {
             e = index_range(info, d, count, &p->indices, &p->resource, &p->low, &p->high);
         }
@@ -2034,7 +2054,7 @@ int poulsback_vertex_indices_slice(const struct poulsback_index_plan *p, uint32_
     const uint32_t count = p->count - offset < limit ? p->count - offset : limit;
     uint32_t low, high;
     const uint32_t *indices = p->canonical + offset;
-    index_bounds(indices, 4, count, &low, &high);
+    poulsback_index_bounds(indices, 4, count, &low, &high);
     *slice = (struct poulsback_index_plan){.indices = indices,
                                            .list = p->list,
                                            .input_count = count,
@@ -2110,7 +2130,7 @@ static bool provoking_equal(const struct poulsback_context *c, const struct poul
     const struct state *ve = c->bound[ELEMENTS];
     const uint32_t per = mesa_vertices_per_prim(p->list);
     uint32_t low, high;
-    index_bounds(p->canonical, 4, p->count, &low, &high);
+    poulsback_index_bounds(p->canonical, 4, p->count, &low, &high);
     for (uint32_t i = 0; i < ve->u.ve.count; i++) {
         if (!(moving >> i & 1u))
             continue;

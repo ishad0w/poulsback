@@ -432,6 +432,17 @@ if with_tests
   )
   test('poulsback-one-sample', poulsback_one_sample_test, suite : 'poulsback')
 
+  # Client vertex arrays through a GL context on the published screen (patches/index-bounds.patch).
+  poulsback_client_arrays_test = executable(
+    'poulsback-client-arrays', ['test_client_arrays.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=vbo_get_minmax_indices_gallium,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-client-arrays', poulsback_client_arrays_test, suite : 'poulsback')
+
   # The capability table (test_captable.c): every advertised capability is accepted, one meson test
   # per section, suite captable; its known-failing/ and limits/ rows are read at run time.
   poulsback_captable = executable(

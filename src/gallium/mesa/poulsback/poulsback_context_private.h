@@ -408,6 +408,10 @@ struct poulsback_open_draw {
     size_t index_room;
     /* Of the members from here on poulsback_context_draw_close copies the COUNT sub-draws alone. */
     uint8_t mode[POULSBACK_OPEN_DRAWS];
+    /* USER: the lowest and highest of each sub-draw's indices, both among them */
+    struct {
+        uint16_t low, high;
+    } bounds[POULSBACK_OPEN_DRAWS];
     struct pipe_draw_start_count_bias draw[POULSBACK_OPEN_DRAWS];
     /* per vertex buffer the bytes [hull[i][0], hull[i][1]) every sub-draw's fetch lies in (empty:
      * none). No open transfer's box may meet it: checked by map_buffer, by a joining call and by
@@ -500,7 +504,12 @@ static inline uint32_t poulsback_index_at(const void *indices, unsigned size, si
 int poulsback_vertex_input_xy(struct poulsback_context *, const struct pipe_draw_info *info,
                               const struct pipe_draw_start_count_bias *d, unsigned input,
                               unsigned count, float xy[][2]);
-/* 0, 1 for no complete primitive, or a negative error. The plan owns its canonical list and
+/* The lowest and highest of COUNT indices, one or more, at any alignment. */
+void poulsback_index_bounds(const void *indices, unsigned size, unsigned count, uint32_t *low,
+                            uint32_t *high);
+/* INFO's index bounds, when it calls them valid, are the draw's own, found by a scan: never what
+ * an application or Mesa states (gpu_draw).
+ * 0, 1 for no complete primitive, or a negative error. The plan owns its canonical list and
  * snapshot until poulsback_vertex_indices_release; slices borrow them. */
 int poulsback_vertex_indices_prepare(struct poulsback_context *, const struct pipe_draw_info *,
                                      const struct pipe_draw_start_count_bias *,

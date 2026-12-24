@@ -1289,6 +1289,7 @@ Each patch starts with a `Description` line and a `Forwarded` line:
 | `backbuffer-size-limit.patch` | lets a window's back buffer past DRI image creation's 2048 texture limit | not-needed |
 | `glsl-cache-compile-key.patch` | keys the on-disk cache's "this source compiled" record by stage, API, versions and options too, and fails the link when a compile it skipped fails there | no |
 | `disk-cache-damaged-entry.patch` | removes a damaged entry of the on-disk cache, so that it is written again | no |
+| `index-bounds.patch` | leaves out the index scan of a draw from client vertex arrays for a driver that does not read its result | no |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1422,6 +1423,14 @@ that is a failed link with a message; upstream links the missing shader and cras
 `disk-cache-damaged-entry.patch` (Mesa's `disk_cache_os.c`) removes a program file whose header,
 checksum or compressed data is wrong. Upstream ignores such a file and never writes over an existing
 one, so that program missed the cache in every later run.
+
+`index-bounds.patch` (`p_defines.h`, `st_draw.c`) adds the capability `ignores_index_bounds`. For a
+draw with client vertex arrays Mesa scans the indices for the vertices they name, which a driver may
+read as `min_index` and `max_index`. Poulsback scans them itself, because Mesa passes a wrong range of
+`glDrawRangeElements` on in the same members, so it sets the capability and Mesa's scan is left out.
+Feedback and selection, which Mesa draws on the CPU, still scan. So does Mesa's `u_vbuf` for client
+arrays of a vertex format that the driver lacks (half-float, double): it converts the vertices of one
+sub-draw at a time and now finds the range of each, where it was given the range of them all.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

@@ -63,8 +63,8 @@ struct field {
     X(mixed_colorbuffer_formats) X(seamless_cube_map) X(seamless_cube_map_per_texture) \
     X(conditional_render) X(texture_barrier) X(stream_output_pause_resume) \
     X(tgsi_can_compact_constants) X(vertex_color_unclamped) X(vertex_color_clamped) \
-    X(quads_follow_provoking_vertex_convention) X(user_vertex_buffers) X(compute) \
-    X(start_instance) X(query_timestamp) X(texture_multisample) X(cube_map_array) \
+    X(quads_follow_provoking_vertex_convention) X(user_vertex_buffers) \
+    X(ignores_index_bounds) X(compute) X(start_instance) X(query_timestamp) X(texture_multisample) X(cube_map_array) \
     X(texture_buffer_objects) X(buffer_sampler_view_rgba_only) X(tgsi_texcoord) \
     X(query_pipeline_statistics) X(mixed_framebuffer_sizes) X(vs_layer_viewport) \
     X(texture_gather_sm5) X(buffer_map_persistent_coherent) X(fake_sw_msaa) \
