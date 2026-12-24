@@ -633,6 +633,58 @@ bool poulsback_frame_space_plan(const struct poulsback_frame_writer *w,
 {
     return space_plan(w, in, s, open_limits(w));
 }
+bool poulsback_frame_space_quick(const struct poulsback_frame_writer *w,
+                                 const struct poulsback_frame_space *in, uint32_t *stream_bytes,
+                                 uint32_t *gpu_pds_bytes)
+{
+    if (!w->open || !w->draw_count || in->objects != 1 || in->item_count != 1 || !in->items ||
+        !in->items->shape || !in->items->gpu || in->program_count || in->bo_count)
+        return false;
+    const struct poulsback_frame_gpu_draw *d = in->items->gpu;
+    const struct poulsback_frame_fragment *f = d->fragment;
+    if (!d->program || !d->element_count || d->element_count > POULSBACK_FRAME_GPU_ELEMENTS ||
+        !d->constant_count || d->constant_count > SGX535_VERTEX_CONSTANTS ||
+        d->texture_bo_count > POULSBACK_FRAME_VERTEX_TEXTURES ||
+        (f &&
+         (f->iteration_count > POULSBACK_FRAME_FRAGMENT_ITERATIONS ||
+          sgx535_pixel_pds_outputs(f->iteration_count, f->texture_mask) >
+              SGX535_PIXEL_PDS_MAX_OUTPUTS ||
+          f->constant_count > 128u || f->texture_bo_count > POULSBACK_FRAME_FRAGMENT_TEXTURES)))
+        return false;
+    const uint32_t primary = primary_pds_bytes(d);
+    if (!primary || in->stream_bytes > POULSBACK_FRAME_VERTEX_BYTES ||
+        in->gpu_pds_bytes > POULSBACK_FRAME_PDS_BYTES)
+        return false;
+    /* space_plan's charges with a new pixel state of two records, every BO new to the frame */
+    uint32_t stream = in->stream_bytes + d->constant_count * 4u + 15u;
+    uint32_t pds = in->gpu_pds_bytes + PDS_FIRST_START + pds_charge(primary) +
+                   pds_charge(SGX535_VERTEX_SECONDARY_MAX_WORDS * 4u);
+    uint32_t bos = in->anonymous_bos + d->element_count + 1u + d->texture_bo_count;
+    if (f) {
+        stream += 2u * (SGX535_MTE_EMIT_COUNT * 4u + 15u) + f->constant_count * 4u + 15u;
+        pds += pds_charge(SGX535_PIXEL_PDS_MAX_WORDS * 4u) +
+               2u * pds_charge(SGX535_MTE_TASK_WORDS * 4u) +
+               pds_charge(SGX535_VERTEX_SECONDARY_MAX_WORDS * 4u);
+        bos += f->texture_bo_count;
+    }
+    const struct frame_limits limit = open_limits(w);
+    *stream_bytes = stream, *gpu_pds_bytes = pds;
+    return w->window_bytes + WINDOW_GPU_DRAW <= TA_WINDOW &&
+           w->vertex_bytes + stream <= limit.stream && w->gpu_pds_bytes + pds <= limit.pds &&
+           w->extra_count + bos <= POULSBACK_FRAME_EXTRA_BOS && place_find(w, NOP_END_ID) &&
+           place_find(w, d->program->id) &&
+           (!f ||
+            (place_find(w, STATE_EMIT_ID) && (!f->instruction_count || place_find(w, f->id))));
+}
+bool poulsback_frame_quick_agrees(const struct poulsback_frame_writer *w,
+                                  const struct poulsback_frame_space *planned,
+                                  uint32_t stream_bytes, uint32_t gpu_pds_bytes)
+{
+    for (uint32_t i = 0; i < planned->program_count; i++)
+        if (!place_find(w, planned->program[i].id))
+            return false;
+    return planned->stream_bytes <= stream_bytes && planned->gpu_pds_bytes <= gpu_pds_bytes;
+}
 bool poulsback_frame_room_in(const struct poulsback_frame_writer *w,
                              const struct poulsback_frame_space *s, uint64_t pds_bytes,
                              uint64_t vertex_bytes)

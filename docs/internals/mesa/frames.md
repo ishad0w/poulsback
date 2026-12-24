@@ -528,6 +528,9 @@ clear or foreground objects.
 
 1. The plan accounts for object count, aligned stream/PDS storage, BO references and
    immutable program/template placement.
+   One GPU draw in a frame with draws first asks whether it fits by the most a draw can use, with
+   its programs placed already: then the plan could only agree and is left out. A `POULSBACK_SELFCHECK`
+   build makes the plan as well and refuses the draw where the two differ.
 2. Preparation reserves those resources, including sampled-background slot owners.
 3. Input emission then uploads and marks storage for the actual batch sequence before
    helpers or foreground are appended.

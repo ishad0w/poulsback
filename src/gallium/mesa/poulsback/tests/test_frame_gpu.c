@@ -4849,6 +4849,113 @@ int main(void)
         }
         CHECK(idle_calls > idles); /* emptied, between frames */
     }
+    /* The quick answer in an open frame says yes only where the plan does, with at least its figures:
+     * a preparation refuses at the plan's own point, whichever of the TA window, the stream, the
+     * PDS area and the BOs runs out first, and most draws before it take the quick answer. */
+    {
+        enum { WINDOW, STREAM, PDS, BOS, LIMITS };
+        for (unsigned limit = 0; limit < LIMITS; limit++) {
+            static const uint32_t fs_words[4] = {0x11111111u, 0x22222222u, 0x33333333u,
+                                                 0x44444444u};
+            struct poulsback_frame_fragment pixel = {
+                (UINT64_C(1) << 62) | 5000u, fs_words, 2, 2, 0, 4, 1, {0x0dc0a00fu}, constants, 3};
+            const struct poulsback_frame_prepare item = {.shape = &smooth, .gpu = &d, .f32 = true};
+            const struct poulsback_frame_space one = {.items = &item,
+                                                      .item_count = 1,
+                                                      .objects = 1,
+                                                      .stream_bytes = limit == STREAM ? 5003u : 0u};
+            struct poulsback_frame_space planned;
+            /* a slot whose PDS area runs out before the window */
+            struct poulsback_frame_bo slot = pds;
+            struct poulsback_frame_gpu_program vertex = colour;
+            uint32_t most_stream, most_pds, n = 0, quick = 0;
+            slot.size = limit == PDS ? 128u << 10 : pds.size;
+            d.program = &vertex, d.fragment = &pixel;
+            if (limit == PDS ||
+                limit == STREAM) /* each draw the most: a pixel state in two records */
+                d.tc_count = 1, d.tc[0] = 4, pixel.isp_groups = 0x3f, pixel.has_viewport = true;
+            begin_slot(w, &slot, &stream);
+            for (;; n++) {
+                if (limit == BOS)
+                    d.index_handle = 100000u + n;
+                const bool room = poulsback_frame_space_plan(w, &one, &planned);
+                const bool yes = poulsback_frame_space_quick(w, &one, &most_stream, &most_pds);
+                if (yes) {
+                    CHECK(room && poulsback_frame_quick_agrees(w, &planned, most_stream, most_pds));
+                    CHECK(!poulsback_frame_quick_agrees(w, &planned, planned.stream_bytes - 1u,
+                                                        most_pds));
+                    CHECK(!poulsback_frame_quick_agrees(w, &planned, most_stream,
+                                                        planned.gpu_pds_bytes - 1u));
+                }
+                quick += yes;
+                CHECK(poulsback_frame_prepare(w, &one, &item, 1) ==
+                      (room ? 0 : POULSBACK_PREPARE_NO_FIT));
+                if (!room)
+                    break;
+                if (limit == STREAM) {
+                    void *cpu;
+                    uint64_t va;
+                    uint32_t handle;
+                    CHECK(!poulsback_frame_stream(w, 5000, 4, &cpu, &va, &handle));
+                }
+                CHECK(!poulsback_frame_draw_gpu(w, &smooth, &d));
+            }
+            CHECK(n > 20u && quick < n && quick + 8u >= n);
+            poulsback_frame_discard(w);
+            d.index_handle = ibo.handle;
+            /* a program the frame does not hold yet is the plan's: the quick answer once placed */
+            begin_slot(w, &pds, &stream);
+            CHECK(!poulsback_frame_space_quick(w, &one, &most_stream, &most_pds));
+            CHECK(!poulsback_frame_draw_gpu(w, &smooth, &d));
+            if (limit & 1u)
+                vertex.id += (UINT64_C(1) << 61) + limit;
+            else
+                pixel.id += 1u + limit, pixel.generation++;
+            CHECK(!poulsback_frame_space_quick(w, &one, &most_stream, &most_pds));
+            CHECK(poulsback_frame_space_plan(w, &one, &planned) &&
+                  !poulsback_frame_quick_agrees(w, &planned, UINT32_MAX, UINT32_MAX));
+            CHECK(!poulsback_frame_prepare(w, &one, &item, 1));
+            CHECK(poulsback_frame_space_quick(w, &one, &most_stream, &most_pds));
+            poulsback_frame_discard(w);
+            d.program = &colour, d.tc_count = 0;
+        }
+        /* every kind of BO a draw brings, each new to the frame: two elements, the index buffer,
+         * two vertex and two fragment textures and the caller's three. Both answers turn at the
+         * same number of free places. */
+        const struct poulsback_frame_gpu_draw plain = d;
+        struct poulsback_frame_fragment sampled = {(UINT64_C(1) << 62) | 5100u,
+                                                   (const uint32_t[4]){1, 2, 3, 4},
+                                                   2,
+                                                   2,
+                                                   0,
+                                                   4,
+                                                   1,
+                                                   {0x0dc0a00fu},
+                                                   constants,
+                                                   3};
+        const struct poulsback_frame_prepare item = {.shape = &smooth, .gpu = &d, .f32 = true};
+        const struct poulsback_frame_space one = {
+            .items = &item, .item_count = 1, .objects = 1, .anonymous_bos = 3};
+        struct poulsback_frame_space planned;
+        uint32_t most_stream, most_pds;
+        for (uint32_t left = 0; left <= 11u; left++) {
+            d = plain, d.fragment = &sampled, sampled.texture_bo_count = 0;
+            begin_slot(w, &pds, &stream);
+            CHECK(!poulsback_frame_draw_gpu(w, &smooth, &d));
+            while (w->extra_count < POULSBACK_FRAME_EXTRA_BOS - left)
+                w->extra[w->extra_count] = 200000u + w->extra_count, w->extra_count++;
+            d.element[0].handle = 300000u, d.element[1].handle = 300001u;
+            d.index_handle = 300002u;
+            d.texture_bo[0] = 300003u, d.texture_bo[1] = 300004u, d.texture_bo_count = 2;
+            sampled.texture_bo[0] = 300005u, sampled.texture_bo[1] = 300006u;
+            sampled.texture_bo_count = 2;
+            CHECK(d.element_count == 2u);
+            CHECK(poulsback_frame_space_quick(w, &one, &most_stream, &most_pds) == (left >= 10u));
+            CHECK(poulsback_frame_space_plan(w, &one, &planned) == (left >= 10u));
+            poulsback_frame_discard(w);
+        }
+        d = plain;
+    }
     /* A CPU-shaded draw with ISP words of its own (the stencil
      * object): the group's STATE, the draw's after it, then the rest of the
      * entry as without them. */

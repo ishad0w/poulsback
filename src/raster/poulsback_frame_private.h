@@ -364,6 +364,17 @@ int poulsback_frame_group_for(struct poulsback_frame_writer *w, const poulsback_
 bool poulsback_frame_space_plan(const struct poulsback_frame_writer *,
                                 const struct poulsback_frame_space *,
                                 struct poulsback_frame_space *);
+/* Whether one more GPU draw in a frame with draws fits even by the most it can use, its programs
+ * placed already: then poulsback_frame_space_plan, whose sums and searches cost far more, could only
+ * agree and there is no program to prepare. *STREAM_BYTES and *GPU_PDS_BYTES: that most. False says
+ * nothing: ask the plan. */
+bool poulsback_frame_space_quick(const struct poulsback_frame_writer *,
+                                 const struct poulsback_frame_space *, uint32_t *stream_bytes,
+                                 uint32_t *gpu_pds_bytes);
+/* POULSBACK_SELFCHECK: the plan of a draw taken so needs no more and no program to place. */
+bool poulsback_frame_quick_agrees(const struct poulsback_frame_writer *,
+                                  const struct poulsback_frame_space *planned,
+                                  uint32_t stream_bytes, uint32_t gpu_pds_bytes);
 int poulsback_frame_programs_prepare(struct poulsback_frame_writer *,
                                      const struct poulsback_frame_space *);
 /* A CPU draw's own ISP state record (IN's ISP groups) into X. */
