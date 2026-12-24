@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 /* CPU stand-ins for the X server SDK headers the DDX's EXA and DRI2 layers include (xorg-server.h,
- * xf86.h, list.h, mipointer.h, exa.h, fb.h, fbrop.h, gcstruct.h, servermd.h; dri2.h on top): the
- * types and fields poulsback_exa.c and poulsback_dri2.c use (and the screen records poulsback_drv.c
- * fills, xorg_drv_mocks.h), X's values for its constants, and declarations of the server functions
- * they call, which a test defines. */
+ * xf86.h, list.h, mipointer.h, exa.h, fb.h, fbrop.h, gcstruct.h, misyncstr.h, servermd.h; dri2.h
+ * on top): the types and fields poulsback_exa.c and poulsback_dri2.c use (and the screen records
+ * poulsback_drv.c fills, xorg_drv_mocks.h), X's values for its constants, and declarations of the
+ * server functions they call, which a test defines. */
 #ifndef XORG_SERVER_MOCKS_H
 #define XORG_SERVER_MOCKS_H
 
@@ -285,6 +285,21 @@ typedef struct _ExaDriver {
 ExaDriverPtr exaDriverAlloc(void);
 Bool exaDriverInit(ScreenPtr screen, ExaDriverPtr driver);
 void *exaGetPixmapDriverPrivate(PixmapPtr pixmap);
+
+/* misync.h and misyncstr.h */
+typedef struct _SyncFence SyncFence;
+typedef void (*SyncScreenCreateFenceFunc)(ScreenPtr screen, SyncFence *fence, Bool triggered);
+typedef struct _syncScreenFuncs {
+    SyncScreenCreateFenceFunc CreateFence;
+} SyncScreenFuncsRec, *SyncScreenFuncsPtr;
+typedef void (*SyncFenceSetTriggeredFunc)(SyncFence *fence);
+struct _SyncFence {
+    ScreenPtr pScreen;
+    struct {
+        SyncFenceSetTriggeredFunc SetTriggered;
+    } funcs;
+};
+SyncScreenFuncsPtr miSyncGetScreenFuncs(ScreenPtr screen);
 
 /* fb.h and fbrop.h */
 typedef uint32_t FbBits;

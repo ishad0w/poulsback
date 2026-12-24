@@ -500,6 +500,60 @@ static void check_job_fences(struct poulsback *pb)
     close(fence[0]);
 }
 
+/* The server's shared-memory fences (miSyncShmScreenInit) and what the open job held as one woke its
+ * client: a client that waits for the fence draws from the pixmap at once. */
+static SyncScreenFuncsRec sync_funcs;
+static int fences_triggered;
+static uint32_t unsent;
+static void server_set_triggered(SyncFence *fence)
+{
+    CHECK(fence->pScreen == &screen);
+    fences_triggered++;
+    unsent = job.op_count;
+}
+static void server_create_fence(ScreenPtr s, SyncFence *fence, Bool triggered)
+{
+    (void)triggered;
+    fence->pScreen = s;
+    fence->funcs.SetTriggered = server_set_triggered;
+}
+SyncScreenFuncsPtr miSyncGetScreenFuncs(ScreenPtr s)
+{
+    CHECK(s == &screen);
+    return &sync_funcs;
+}
+static void check_sync_fences(struct poulsback *pb)
+{
+    static uint32_t store[64];
+    static struct poulsback_pixmap own = {.map = store, .handle = 97};
+    SyncFence fence;
+    own.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK(own.fd >= 0);
+    sync_funcs.CreateFence = server_create_fence;
+    sync_funcs.CreateFence(&screen, &fence, FALSE);
+    const int submits = submits_2d;
+    open_fill_job(&own, own.handle);
+    fence.funcs.SetTriggered(&fence); /* the server alone: the job is still X's */
+    CHECK(fences_triggered == 1 && unsent == 1 && submits_2d == submits);
+    /* a new generation sets the server's functions and the DDX's over them again */
+    for (int generation = 1; generation <= 2; generation++) {
+        sync_funcs.CreateFence = server_create_fence;
+        poulsback_exa_sync_init(&screen);
+        sync_funcs.CreateFence(&screen, &fence, FALSE);
+        CHECK(submits_2d == submits + generation - 1);
+        if (generation == 2)
+            open_fill_job(&own, own.handle);
+        fence.funcs.SetTriggered(&fence);
+        CHECK(fences_triggered == 1 + generation && !unsent && submits_2d == submits + generation);
+    }
+    fence.funcs.SetTriggered(&fence); /* nothing open: no job */
+    CHECK(fences_triggered == 4 && submits_2d == submits + 2 && own.pending);
+    close(own.fd);
+    own.fd = -1;
+    own.pending = FALSE;
+    CHECK(pb->accel);
+}
+
 /* A destroyed pixmap leaves the GetImage staging copy: a new record at its address is not served
  * the dead pixmap's pixels. */
 static void check_staged_destroy(void)
@@ -1229,6 +1283,7 @@ int main(void)
     check_absent_engine(&pb);
     check_job_fences(&pb);
     check_submit_classes(&pb);
+    check_sync_fences(&pb);
     check_promote(&pb);
     check_fills();
     check_cpu_copies(&pb);

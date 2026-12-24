@@ -159,6 +159,8 @@ Any of these submits the batch:
 - an overlapping CPU access;
 - pixmap destruction;
 - Present's flush;
+- the trigger of any `SyncFence` (a client's `TriggerFence`, Present's idle fence, DRI3's fences
+  from a file descriptor): the shared-memory fence wakes the client without a reply or event;
 - the block handler;
 - `FlushCallback`.
 

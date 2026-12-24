@@ -17,6 +17,7 @@
 #include "fb.h"
 #include "fbrop.h"
 #include "gcstruct.h"
+#include "misyncstr.h"
 #include "servermd.h"
 #include "xf86Crtc.h"
 #include <linux/dma-buf.h>
@@ -1071,6 +1072,31 @@ static void flush_callback(CallbackListPtr *list, void *data, void *call_data)
     (void)list;
     (void)call_data;
     poulsback_exa_flush(data);
+}
+
+/* A SyncFence of shared memory wakes its client as it triggers, without a reply or event: the open
+ * job goes first. The server gives every fence of a screen the same functions. */
+static SyncScreenCreateFenceFunc create_fence;
+static SyncFenceSetTriggeredFunc set_triggered;
+
+static void fence_set_triggered(SyncFence *fence)
+{
+    poulsback_exa_flush(pb_of(xf86ScreenToScrn(fence->pScreen)));
+    set_triggered(fence);
+}
+
+static void CreateFence(ScreenPtr screen, SyncFence *fence, Bool triggered)
+{
+    create_fence(screen, fence, triggered);
+    set_triggered = fence->funcs.SetTriggered;
+    fence->funcs.SetTriggered = fence_set_triggered;
+}
+
+void poulsback_exa_sync_init(ScreenPtr screen)
+{
+    SyncScreenFuncsPtr funcs = miSyncGetScreenFuncs(screen);
+    create_fence = funcs->CreateFence;
+    funcs->CreateFence = CreateFence;
 }
 
 /* EXA's global marker would make every CPU access wait for the last job; PrepareAccess waits per BO
