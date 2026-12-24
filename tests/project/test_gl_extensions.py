@@ -36,7 +36,7 @@ class GlExtensions(unittest.TestCase):
         self.assertEqual(set(EVIDENCE["extensions"]), measured)
         advertised = {n for n, e in EVIDENCE["extensions"].items() if e["state"] == "advertised"}
         self.assertEqual(advertised, measured - set(n[4:] for n in hidden_in_source()))
-        self.assertEqual(len(advertised), 138)
+        self.assertEqual(len(advertised), 139)
 
     def test_reference_names_stay_unless_excluded_or_separate(self):
         reference = set(EVIDENCE["reference"])
@@ -59,11 +59,11 @@ class GlExtensions(unittest.TestCase):
                 "reference": 65,
                 "mesa-always-on": 48,
                 "alias": 8,
-                "evidence": 11,
+                "evidence": 12,
                 "window-system": 1,
                 "robust-context": 3,
                 "egl-image": 2,
-                "hidden": 21,
+                "hidden": 20,
             },
         )
         self.assertFalse(classes["reference"] - set(EVIDENCE["reference"]))

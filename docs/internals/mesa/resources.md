@@ -170,6 +170,9 @@ completion.
 - A context that has submitted no job flushes to its preallocated signalled fence,
   never NULL, because EGL's fence sync takes NULL for `EGL_BAD_ALLOC`. It is
   finished at once without error or I/O.
+- GL sync objects (`GL_ARB_sync`, and `GL_APPLE_sync` in ES 1 and ES 2, which shares its enable)
+  use the same fences. `glFenceSync` submits the open frame. `glWaitSync` waits on the CPU, since the
+  driver has no GPU-side wait (`fence_server_sync`).
 
 `caps.native_fence_fd` is on, so EGL offers `EGL_ANDROID_native_fence_sync`: every
 job fence already is a kernel sync-file.

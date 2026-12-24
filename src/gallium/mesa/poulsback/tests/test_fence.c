@@ -375,6 +375,28 @@ static void signalled_fences(struct pipe_screen *screen)
     assert(queries == q && polls == p && closes == c + 1);
     puts("Mesa signalled fences: finished at once, no error, no IO, refs PASS");
 }
+/* What glFenceSync, glClientWaitSync and glGetSynciv ask of a fence (GL_ARB_sync): a zero timeout
+ * tells an unsignalled object from a signalled one without blocking, a finite one expires, and once
+ * a wait succeeds the object stays signalled for every context that holds it. */
+static void gl_sync(struct pipe_screen *screen)
+{
+    struct pipe_fence_handle *made = NULL, *shared = NULL;
+    status = 0;
+    made = native();
+    screen->fence_reference(screen, &shared, made);
+    const unsigned p = polls;
+    assert(!screen->fence_finish(screen, NULL, made, 0) && polls == p); /* GL_UNSIGNALED */
+    assert(!screen->fence_finish(screen, NULL, made, 1) && polls == p + 1 && last_timeout == 1);
+    status = 1;
+    assert(screen->fence_finish(screen, NULL, made, 0)); /* GL_ALREADY_SIGNALED */
+    release(screen, &made);
+    assert(screen->fence_finish(screen, NULL, shared, 0));
+    assert(screen->fence_finish(screen, NULL, shared, UINT64_MAX)); /* glWaitSync */
+    assert(polls == p + 1 && !poulsback_fence_error(shared));
+    release(screen, &shared);
+    status = 0;
+    puts("Mesa GL sync objects: unsignalled, expired, signalled for every holder PASS");
+}
 static int drm_fd(struct pipe_screen *screen)
 {
     (void)screen;
@@ -510,6 +532,7 @@ int main(void)
     assert(screen.fence_get_fd(&screen, NULL) == -1);
     failure_only_fences(&screen);
     signalled_fences(&screen);
+    gl_sync(&screen);
     status = 0;
     f = native();
     before = polls;

@@ -620,12 +620,11 @@
    "reason": "in the reference list"
   },
   "ARB_sync": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence",
+   "state": "advertised",
+   "class": "evidence",
+   "reason": "every measured piglit test passes or skips",
    "piglit": {
-    "crash": 6,
-    "pass": 3,
+    "pass": 10,
     "skip": 1
    }
   },

@@ -16,7 +16,7 @@ static const char poulsback_hidden_gl_extensions[] =
     "-GL_ARB_draw_elements_base_vertex "
     "-GL_ARB_explicit_attrib_location -GL_ARB_explicit_uniform_location "
     "-GL_ARB_half_float_vertex -GL_ARB_internalformat_query "
-    "-GL_ARB_internalformat_query2 -GL_ARB_provoking_vertex -GL_ARB_sync "
+    "-GL_ARB_internalformat_query2 -GL_ARB_provoking_vertex "
     "-GL_ATI_fragment_shader "
     "-GL_ATI_texture_compression_3dc -GL_ATI_texture_env_combine3 "
     "-GL_EXT_gpu_program_parameters -GL_EXT_provoking_vertex "
