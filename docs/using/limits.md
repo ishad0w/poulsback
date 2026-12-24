@@ -27,6 +27,11 @@ a fullscreen application wider than 2048 draws its scene into 2048 columns and c
 viewport that hangs past such a window's right or bottom edge has its vertices there clamped to the
 edge. Full width is not supported yet. The output's scanout extent has separate limits.
 
+A compositing manager that draws with OpenGL on X11 is such an application: its window spans the
+whole desktop. With outputs side by side past 2048 columns it squeezes every output's picture into
+the first 2048 and clears the rest. Turn its OpenGL compositing off, or place the outputs so that the
+desktop stays within 2048 columns and rows.
+
 In such a window these operations are refused, counted and named on stderr instead of drawing
 wrong pixels; the rest of the frame draws:
 
@@ -382,6 +387,7 @@ How each kind is read:
 | Can this shader run on the native path? | [Compiler operations and numerical scope](../internals/compiler/index.md#operations-and-numerical-scope). |
 | Can several looped draws in one large depth+stencil frame pass the GPU's 2 s job limit? | No: they split into jobs. Frames up to about 1620 x 1620 (the 20 MiB split scratch) keep exact depth; larger ones round their depth to 24 bits at each split ([splits and depth precision](../internals/compiler/index.md#splits-and-depth-precision)). |
 | Which output is connected on this board? | [Devices](../devices/index.md) and [display hardware](../hardware/display.md). |
+| Can X11 turn an output by 90 or 270 degrees, mirror it or scale it (`xrandr --rotate left`, `--reflect`, `--scale`)? | No: RandR offers 0 degrees, and 180 for an output that shows the whole desktop, and refuses a transform, because neither the display plane nor the DDX's shadow framebuffer does more ([rotation](../internals/xorg.md#rotation)). |
 | Does the driver decode this profile? | [Reported codecs and observed output](../internals/video/va-driver.md#reported-codecs-and-observed-output). |
 | Why does a video show a brief wrong block, or play in software? | [Known decode limits](playback.md#what-plays-in-hardware-and-known-limits). |
 | Why do GStreamer players decode in hardware, and how do I turn that off? | The `gstreamer-va` [environment set](environment.md) (on by default) lets GStreamer's `va` plugin use the driver; `poulsback-env disable --user gstreamer-va` turns it off for you. On X11 GStreamer copies the decoded frames and stays below 30 fps at 1080p; Weston with `waylandsink` plays at full rate ([GStreamer](playback.md#gstreamer-with-the-va-plugin)). |

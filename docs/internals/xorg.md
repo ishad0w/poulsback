@@ -398,7 +398,9 @@ DPMS-off keeps the panel's pipe and its vblanks running under a typed front, and
 
 ### Rotation
 
-RandR rotates a CRTC by 0 or 180 degrees, for a panel mounted upside down:
+RandR rotates a CRTC by 0 or 180 degrees, for a panel mounted upside down. It offers no 90 or 270
+degrees, no reflection and no transform (scale): the plane's property has only the 180-degree value,
+and the shadow has the mode's own size and turn.
 
 ```sh
 xrandr --output <output> --rotate inverted

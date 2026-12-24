@@ -74,8 +74,10 @@ shared video buffer goes to a display plane or into its composition.
 
 ### X11 desktops
 
-With xfwm4 4.18 compositing enabled, the compositor reports no vsync on the tested X servers
-and its output may tear. That observation is specific to the composited desktop path.
+In a user's first session xfwm4 4.18 composites without vsync (`No vsync support in compositor`)
+and its output may tear: it starts the compositor as it writes its default settings, before it reads
+its `vblank_mode`. In later sessions it presents through the X Present extension. Logging in again,
+or turning its compositing off and on, ends the first session's case.
 See the [presentation limits](../internals/video/va-driver.md#known-presentation-limits).
 
 Stock xfwm4 4.18 and 4.20 keeps fullscreen windows composited even when they ask to bypass
