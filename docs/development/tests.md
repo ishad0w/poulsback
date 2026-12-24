@@ -269,7 +269,10 @@ Run this in an i386 build environment. Strict and UBSAN cases check:
 - unchanged unused capacity;
 - scratch/stolen separation;
 - overflow and undersized mappings;
-- PCI/map failures.
+- PCI/map failures;
+- Tunnel Creek's driver-owned table for a zero root (HW-TNC-005): the fill before the root,
+  refusals before any write, a root that does not stick, no stolen memory, the firmware's words
+  restored before the free, and other IDs unchanged.
 
 The system-sleep cases cover:
 
@@ -305,7 +308,11 @@ MMIO and panel models:
 - the port and island checks before and after S3;
 - read-only capture;
 - the bounded island and panel waits;
-- all-ones status as unknown and no second graphics cut.
+- all-ones status as unknown and no second graphics cut;
+- Tunnel Creek's fuse clock (HW-TNC-003), LVDS port word over firmware words, sync polarities and
+  panel depths, the unlock and power-down writes around each panel power target (HW-TNC-006), its
+  arbitration (HW-TNC-007), and its setup with device 3 mapped: the GMBUS after the BIOS readers,
+  then the SDVO identity, or a warning and no identity when the GMBUS fails (HW-TNC-008).
 
 The same fixture extracts the production typed geometry check and exercises 1024×600, 1360×768,
 1366×768 and 1600×768 modes, including different valid padded pitches and the 128-byte-aligned row
@@ -424,7 +431,9 @@ two lines shorter centres within the total.
 
 Strict and UBSAN logs must be byte-identical to
 [`display-modeset.golden`](../../tests/kernel/display-modeset.golden); `--update-golden` rewrites
-it, and a changed golden is a reviewed hardware change with its prediction.
+it, and a changed golden is a reviewed hardware change with its prediction. Tunnel Creek's
+(`4108`) branches never run here: `IS_TNC` is 0 and its helpers fail if reached, so the golden
+stays the other IDs' sequence.
 
 The golden's `#` headings name every recorded scenario; the
 [kernel fixture page](../../tests/kernel/README.md#separate-checks-on-the-patched-linux-bodies)

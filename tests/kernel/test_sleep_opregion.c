@@ -36,8 +36,17 @@ struct psb_intel_opregion {
     int asle_work;
 };
 struct drm_psb_private;
+struct pci_dev;
+struct device {
+    struct pci_dev *pci;
+};
+struct pci_dev {
+    struct device dev;
+    unsigned short device;
+};
 struct drm_device {
     struct drm_psb_private *priv;
+    struct device *dev;
 };
 struct backlight_device {
     int brightness;
@@ -86,11 +95,16 @@ static struct drm_psb_private *to_drm_psb_private(struct drm_device *d)
 {
     return d->priv;
 }
+static unsigned int pipestat_writes;
 static void gma_enable_pipestat(struct drm_psb_private *p, int pipe, int flag)
 {
     (void)p;
-    (void)pipe;
-    (void)flag;
+    assert((pipe == 0 || pipe == 1) && flag == PIPE_LEGACY_BLC_EVENT_ENABLE);
+    pipestat_writes++;
+}
+static __attribute__((unused)) struct pci_dev *to_pci_dev(struct device *d)
+{
+    return d->pci;
 }
 static void unregister_acpi_notifier(int *n)
 {
@@ -108,14 +122,35 @@ static void iounmap(void *p)
 }
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+#include "chip-tnc.current.inc"
 #include "asle.current.inc"
 #pragma GCC diagnostic pop
+/* HW-TNC-004: Tunnel Creek never arms ASLE: no pipe status write, no ready flag. */
+static void tunnel_creek_keeps_asle_off(void)
+{
+    struct opregion_asle a = {0};
+    struct drm_psb_private p = {.opregion = {.header = &a, .asle = &a}};
+    struct pci_dev pci = {.dev = {.pci = &pci}, .device = 0x4108};
+    struct drm_device d = {.priv = &p, .dev = &pci.dev};
+    struct psb_intel_opregion *saved = system_opregion;
+    p.dev.priv = &p;
+    system_opregion = &p.opregion;
+    pipestat_writes = 0;
+    psb_intel_opregion_enable_asle(&d);
+    assert(!pipestat_writes && !a.ardy && !a.tche && !p.opregion.asle_ready);
+    pci.device = 0x4102;
+    psb_intel_opregion_enable_asle(&d);
+    assert(pipestat_writes == 2 && a.ardy == 1 && p.opregion.asle_ready);
+    system_opregion = saved;
+}
 int main(void)
 {
     struct opregion_asle a = {0};
     struct opregion_acpi ac = {.drdy = 1, .csts = 17};
     struct drm_psb_private p = {.opregion = {.header = &a, .asle = &a, .acpi = &ac}};
-    struct drm_device d = {.priv = &p};
+    struct pci_dev pci = {.dev = {.pci = &pci}, .device = 0x4100};
+    struct drm_device d = {.priv = &p, .dev = &pci.dev};
+    tunnel_creek_keeps_asle_off();
     p.dev.priv = &p;
     system_opregion = &p.opregion;
     struct notifier_block nb = {0};
@@ -145,7 +180,7 @@ int main(void)
     assert(a.ardy == 0);
     struct opregion_asle b = {.ardy = 7};
     struct drm_psb_private q = {.opregion = {.header = &b, .asle = &b}};
-    struct drm_device e = {.priv = &q};
+    struct drm_device e = {.priv = &q, .dev = &pci.dev};
     active_asle = &b;
     expected_ardy = 7;
     psb_intel_opregion_fini(&e);

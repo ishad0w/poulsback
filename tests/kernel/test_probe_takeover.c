@@ -28,6 +28,7 @@ typedef unsigned long kernel_ulong_t;
 typedef uint64_t resource_size_t;
 #define __iomem
 #define __maybe_unused __attribute__((unused))
+#define PCI_VENDOR_ID_INTEL 0x8086
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define ENODEV 19
 #define ENOENT 2
@@ -101,6 +102,7 @@ enum event {
     E_ACPI_REGISTER_BL,
     E_ACPI_BL_INIT,
     E_WARN,
+    E_ERR,
     E_INFO,
     E_ASLE,
     E_DEVM_ACTION,
@@ -224,6 +226,7 @@ struct drm_psb_private {
     bool backlight_enabled, backlight_uncontrolled, taken_over, modeset;
     int backlight_level;
     struct drm_fb_helper *fb_helper;
+    struct page *tnc_gtt_table;
 };
 static struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 {
@@ -678,6 +681,12 @@ __attribute__((format(printf, 2, 3))) static void drm_warn(struct drm_device *de
     vsnprintf(fx_warning, sizeof(fx_warning), fmt, args);
     va_end(args);
 }
+__attribute__((format(printf, 2, 3))) static void drm_err(struct drm_device *dev, const char *fmt,
+                                                          ...)
+{
+    assert(dev == &fx_priv.dev && fmt);
+    fx_hit(E_ERR, 0);
+}
 __attribute__((format(printf, 2, 3))) static void drm_info(struct drm_device *dev, const char *fmt,
                                                            ...)
 {
@@ -858,6 +867,7 @@ static void identity_gate_refusals(void)
     fx_core_revision = 0x00010205U;
     assert(fx_probe() == -EOPNOTSUPP);
     assert(fx_count(E_READ_CORE_ID) == 1 && fx_count(E_READ_CORE_REVISION) == 1);
+    assert(!fx_count(E_ERR));
     fx_assert_kept_console();
 }
 

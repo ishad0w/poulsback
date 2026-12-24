@@ -190,8 +190,12 @@ class TestSessionNotice(unittest.TestCase):
         self.box.device("0000:00:02.0", "0x8086", "0x8109")
         self.box.notice("session")
         self.assertEqual(len(self.notified()), 1)
+        tunnel_creek = Sandbox(tempfile.mkdtemp(dir=self.tmp.name))
+        tunnel_creek.device("0000:00:02.0", "0x8086", "0x4108")
+        tunnel_creek.notice("session")
+        self.assertEqual(len([c for c in tunnel_creek.calls() if c[0] == "notify-send"]), 1)
         other = Sandbox(tempfile.mkdtemp(dir=self.tmp.name))
-        other.device("0000:00:02.0", "0x8086", "0x4108")  # Tunnel Creek: not ours
+        other.device("0000:00:02.0", "0x8086", "0x4109")  # no GMA 500/600 ID
         other.notice("session")
         self.assertEqual(other.calls(), [])
 

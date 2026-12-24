@@ -547,6 +547,7 @@ struct drm_psb_private {
     int core_freq;
     u8 *vram_addr;
     u32 stolen_base;
+    void *tnc_gtt_table; /* never set here: IS_TNC is 0 */
     struct {
         u32 saveBLC_PWM_CTL;
         struct {
@@ -568,6 +569,9 @@ static bool model_mrst;
 #define IS_PSB(d) ((void)(d), !model_mrst)
 #define IS_MRST(d) ((void)(d), model_mrst)
 #define IS_CDV(d) 0
+/* Tunnel Creek (4108) never takes these paths here: its writes are
+ * tests/kernel/test_oaktrail_system_sleep.c's; the golden log stays the other IDs'. */
+#define IS_TNC(d) ((void)(d), 0)
 #define DRM_MODE_DPMS_ON 0
 #define DRM_MODE_DPMS_STANDBY 1
 #define DRM_MODE_DPMS_SUSPEND 2
@@ -2558,7 +2562,27 @@ static void poulsback_hdmi_crtc_dpms(struct drm_crtc *crtc, int mode)
     }
     drm_crtc_vblank_on(crtc);
 }
+static u32 tnc_dsparb(u32 plane_b)
+{
+    (void)plane_b;
+    fail("tnc_dsparb outside 4108");
+    return 0;
+}
 #include "oaktrail_crtc-c.current.inc"
+static u32 tnc_lvds_port(u32 firmware, u32 flags, unsigned int bpc)
+{
+    (void)firmware;
+    (void)flags;
+    (void)bpc;
+    fail("tnc_lvds_port outside 4108");
+    return 0;
+}
+static unsigned int tnc_lvds_bpc(struct drm_encoder *encoder)
+{
+    (void)encoder;
+    fail("tnc_lvds_bpc outside 4108");
+    return 0;
+}
 #include "oaktrail_lvds-c.current.inc"
 /* The SDVO device on its I2C bus (psb_intel_sdvo_write_cmd and
  * psb_intel_sdvo_read_response; the bus is not modelled): each command prints

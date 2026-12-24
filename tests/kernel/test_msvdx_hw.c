@@ -904,8 +904,24 @@ static void test_lincroft_clock_gating(void)
     CHECK(lincroft_gating(true, 0, U32_MAX, 0) == 0);
 }
 
+/* HW-TNC-002: Tunnel Creek's video engines are refused before any power or
+ * register access. */
+static void test_tunnel_creek_refused(void)
+{
+    struct poulsback_msvdx_hw hw;
+    unsigned int ons = mock_power_ons;
+    memset(regs, 0, sizeof(regs));
+    memset(&hw, 0, sizeof(hw));
+    writes = 0;
+    mock_lincroft = mock_tnc = true;
+    CHECK(poulsback_msvdx_hw_map(&drm, &hw) == -ENODEV);
+    CHECK(mock_power_ons == ons && !writes && !hw.regs);
+    mock_lincroft = mock_tnc = false;
+}
+
 int main(void)
 {
+    test_tunnel_creek_refused();
     test_upload();
     test_upload_faults();
     test_rings();

@@ -154,8 +154,8 @@ Forwarded: not-needed
  
 +/* Every id the poulsback screen names (GMA 500, GMA 600): with the poulsback kernel driver
 + * bound they select it here, so no screen creation logs a PCI id without a driver. */
-+static const int poulsback_chip_ids[] = { 0x8108, 0x8109, 0x4100, 0x4101, 0x4102,
-+                                          0x4103, 0x4104, 0x4105, 0x4106, 0x4107 };
++static const int poulsback_chip_ids[] = { 0x8108, 0x8109, 0x4100, 0x4101, 0x4102, 0x4103,
++                                          0x4104, 0x4105, 0x4106, 0x4107, 0x4108 };
 +
 +bool poulsback_predicate(int fd, const char *driver);
  bool amd_predicate(int fd, const char *driver);

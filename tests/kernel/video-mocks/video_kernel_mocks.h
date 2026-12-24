@@ -499,6 +499,7 @@ static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 }
 #define IS_PSB(dev) ((void)(dev), 1)
 #define IS_MRST(dev) ((void)(dev), 0)
+#define IS_TNC(dev) ((void)(dev), 0)
 static inline int psb_msvdx_power(struct drm_device *dev, bool on)
 {
     (void)dev;

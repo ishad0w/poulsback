@@ -570,7 +570,8 @@ int main(void)
         {0x8086, 0x8109, "Intel(R) GMA 500 (PowerVR SGX535) Poulsback"},
         {0x8086, 0x4100, "Intel(R) GMA 600 (PowerVR SGX535) Poulsback"},
         {0x8086, 0x4107, "Intel(R) GMA 600 (PowerVR SGX535) Poulsback"},
-        {0x8086, 0x4108, "poulsback"},
+        {0x8086, 0x4108, "Intel(R) GMA 600 (PowerVR SGX535) Poulsback"},
+        {0x8086, 0x4109, "poulsback"},
         {0xffff, 0x8108, "poulsback"},
     };
     for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {

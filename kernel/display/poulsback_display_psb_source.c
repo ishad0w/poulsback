@@ -1131,13 +1131,13 @@ void poulsback_display_psb_finish(struct drm_device *dev)
 	}
 }
 
-/* Only Oak Trail's pipe A turns 180 degrees (HW-GMA600-009): the vendor's Poulsbo code never sets
- * the bit, so its meaning there is not known. */
+/* Only Oak Trail's pipe A turns 180 degrees (HW-GMA600-009): the vendor's Poulsbo and Tunnel Creek
+ * code (HW-TNC-004) never sets the bit, so its meaning there is not known. */
 int poulsback_display_psb_plane_init(struct drm_plane *primary, int pipe)
 {
 	/* The overlay is 1 and the cursor 2: the core wants a zpos on every plane or on none. */
 	int ret = drm_plane_create_zpos_immutable_property(primary, 0);
-	if (ret || IS_PSB(primary->dev) || pipe)
+	if (ret || IS_PSB(primary->dev) || IS_TNC(primary->dev) || pipe)
 		return ret;
 	return drm_plane_create_rotation_property(primary, DRM_MODE_ROTATE_0,
 						  DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_180);

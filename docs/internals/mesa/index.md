@@ -60,7 +60,7 @@ entrypoints. Poulsback integration must not enable unrelated KMSRO targets or in
 aliases.
 
 The loader's PCI map selects `poulsback` for every device id the screen names (GMA 500 0x8108 and
-0x8109, GMA 600 0x4100 to 0x4107), only while the `poulsback` kernel driver is bound; a device
+0x8109, GMA 600 0x4100 to 0x4108), only while the `poulsback` kernel driver is bound; a device
 without a map entry would log a warning at every screen creation.
 
 ## Real glamor startup requirements

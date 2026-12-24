@@ -36,8 +36,8 @@ def patched_hunks(name):
 
 class KernelPatch(unittest.TestCase):
     def test_only_the_qualified_chips_bind(self):
-        # HW-GMA600-001: Poulsbo's GMA 500 IDs (8109 untested) and Oak Trail's GMA 600
-        # IDs (not Tunnel Creek's 4108); no other gma500 ID probes until a change adds it.
+        # HW-GMA600-001: Poulsbo's GMA 500 IDs (8109 untested), Oak Trail's GMA 600 IDs
+        # and Tunnel Creek's 4108 with its own ops (HW-TNC-002); no other gma500 ID probes.
         gma500 = self.locked_source() / "drivers/gpu/drm/gma500"
         with tempfile.TemporaryDirectory(prefix="poulsback-pciidlist-") as directory:
             tree = Path(directory) / "gma500"
@@ -53,10 +53,12 @@ class KernelPatch(unittest.TestCase):
         self.assertEqual(
             PCI_ENTRY.findall(table),
             [("0x8086", "0x8108"), ("0x8086", "0x8109")]
-            + [("0x8086", "0x%04x" % d) for d in range(0x4100, 0x4108)],
+            + [("0x8086", "0x%04x" % d) for d in range(0x4100, 0x4109)],
         )
         self.assertEqual(table.count("&psb_chip_ops"), 2)
         self.assertEqual(table.count("&oaktrail_chip_ops"), 8)
+        self.assertEqual(table.count("&tnc_chip_ops"), 1)
+        self.assertLess(table.index("0x4107"), table.index("&tnc_chip_ops"))
 
     def locked_source(self):
         source = os.environ.get("POULSBACK_CHECK_LINUX_SOURCE")
@@ -129,6 +131,114 @@ class KernelPatch(unittest.TestCase):
             r"poulsback_framebuffer_yuv\(cmd->pixel_format\)\) \{"
             r"\s*fb = poulsback_framebuffer_create\(dev, obj, cmd\);",
         )
+
+    def test_tunnel_creek_reads_no_foreign_bus_and_maps_no_video(self):
+        # HW-TNC-002: 4108's panel DDC is the LPC GPIO pair, never the system's
+        # I2C adapter i2c_bus; its MSVDX is refused before power or MMIO.
+        lvds = "\n".join("\n".join(hunk) for hunk in patched_hunks("oaktrail_lvds.c"))
+        self.assertIn(
+            "\ti2c_adap = IS_TNC(dev) ? NULL : i2c_get_adapter(dev_priv->ops->i2c_bus);", lvds
+        )
+        video = (PATCH.parents[3] / "kernel/video/poulsback_msvdx_hw.c").read_text()
+        start = video.index("int poulsback_msvdx_hw_map(struct drm_device *dev,")
+        body = video[start : video.index("\n}\n", start)]
+        refusal = body.index("\tif (IS_TNC(dev))\n\t\treturn POULSBACK_REFUSE(-ENODEV);")
+        self.assertLess(refusal, body.index("psb_msvdx_power(dev, true)"))
+        self.assertLess(refusal, body.index("ioremap("))
+
+    def test_tunnel_creek_maps_only_its_display_function_without_asle_or_rotation(self):
+        # HW-TNC-004: on 4108 device 3 is mapped only as 8086:8182 with a BAR, the OpRegion never
+        # arms ASLE (PIPEBSTAT lives on device 3, and 4108 drives no backlight), and its plane
+        # gets no rotation property (the plane bit is measured on Oak Trail only).
+        drv = "\n".join("\n".join(hunk) for hunk in patched_hunks("psb_drv.c"))
+        aux = drv.index("dev_priv->aux_pdev->device != 0x8182")
+        self.assertIn("IS_TNC(dev)", drv[aux - 200 : aux])
+        self.assertLess(aux, drv.index("\t\tif (dev_priv->aux_pdev) {", aux))
+        opregion = "\n".join("\n".join(hunk) for hunk in patched_hunks("opregion.c"))
+        self.assertIn("\tif (asle && system_opregion && !IS_TNC(dev)) {", opregion)
+        plane = (PATCH.parents[3] / "kernel/display/poulsback_display_psb_source.c").read_text()
+        start = plane.index(
+            "int poulsback_display_psb_plane_init(struct drm_plane *primary, int pipe)"
+        )
+        self.assertIn(
+            "\tif (ret || IS_PSB(primary->dev) || IS_TNC(primary->dev) || pipe)\n\t\treturn ret;",
+            plane[start : plane.index("\n}\n", start)],
+        )
+
+    def test_tunnel_creek_unlocks_the_panel_registers_before_each_write(self):
+        # HW-TNC-006: on 4108 PP_CONTROL takes the unlock word before the LVDS port word and
+        # before each power-target write, and the port word is the vendor driver's.
+        lvds = "\n".join("\n".join(hunk) for hunk in patched_hunks("oaktrail_lvds.c"))
+        unlock = "\t\tREG_WRITE(PP_CONTROL, TNC_PANEL_UNLOCK);\n"
+        port = lvds.index("\tREG_WRITE(LVDS, lvds_port);")
+        gate = lvds.rindex("\tif (IS_TNC(dev)) {\n" + unlock, 0, port)
+        self.assertIn(
+            "lvds_port = tnc_lvds_port(REG_READ(LVDS), adjusted_mode->flags,", lvds[gate:port]
+        )
+        guarded = "\t\tif (IS_TNC(dev)) /* HW-TNC-006 */\n\t\t\tREG_WRITE(PP_CONTROL, TNC_PANEL_UNLOCK);\n"
+        self.assertEqual(lvds.count(guarded + "\t\tREG_WRITE(PP_CONTROL, REG_READ(PP_CONTROL)"), 2)
+
+    def test_tunnel_creek_sets_power_down_on_reset_after_each_power_target(self):
+        # HW-TNC-006: on 4108 PP_CONTROL bit 1 follows each power-target write, as the
+        # vendor driver's masked write after its target write.
+        lvds = "\n".join("\n".join(hunk) for hunk in patched_hunks("oaktrail_lvds.c"))
+        reset = (
+            "\t\tif (IS_TNC(dev)) /* HW-TNC-006 */\n"
+            "\t\t\tREG_WRITE(PP_CONTROL, REG_READ(PP_CONTROL) | POWER_DOWN_ON_RESET);\n"
+        )
+        for target in ("|\n\t\t\t  POWER_TARGET_ON);\n", "&\n\t\t\t  ~POWER_TARGET_ON);\n"):
+            self.assertIn(target + reset, lvds)
+
+    def test_tunnel_creek_arbitrates_by_the_other_plane_and_mirrors_fp1(self):
+        # HW-TNC-007: on 4108 a plane coming on writes the arbitration from the other plane's
+        # state, the display priority bits and EMGD's watermarks, and no chicken bit; DPMS off
+        # writes none of the FIFO registers; FP1 takes FP0's value at both FP0 writes. Other IDs
+        # keep the shared split under the FIFO lock.
+        crtc = "\n".join("\n".join(hunk) for hunk in patched_hunks("oaktrail_crtc.c"))
+        start = crtc.index("static u32 tnc_dsparb(u32 plane_b)")
+        self.assertIn(
+            "\treturn plane_b & DISPLAY_PLANE_ENABLE ? 0x3232 : 0x3fff;",
+            crtc[start : crtc.index("\n}\n", start)],
+        )
+        gate = crtc.index("\tif (IS_TNC(dev)) {\n\t\tif (mode != DRM_MODE_DPMS_OFF) {\n")
+        branch = crtc[gate : crtc.index("\t\tgoto underrun;\n\t}\n", gate)]
+        self.assertIn("REG_WRITE(DSPARB, tnc_dsparb(REG_READ(DSPBCNTR)));", branch)
+        self.assertIn(
+            "REG_WRITE(TNC_DISPLAY_PRIORITY, REG_READ(TNC_DISPLAY_PRIORITY) | 0x3f0);", branch
+        )
+        for word in ("DSPFW1, 0x3f8f0404", "DSPFW2, 0x04040f04", "DSPFW6, 0x78"):
+            self.assertIn("\t\t\tREG_WRITE(" + word + ");", branch)
+        self.assertNotIn("DSPCHICKENBIT", branch)
+        self.assertLess(gate, crtc.index("spin_lock_irqsave(&dev_priv->poulsback_fifo_lock", gate))
+        self.assertEqual(crtc.count("\tif (IS_TNC(dev)) /* HW-TNC-007"), 2)
+        self.assertEqual(crtc.count("\t\tREG_WRITE(map->fp1, fp);\n"), 2)
+
+    def test_tunnel_creek_gmbus_never_bit_bangs_and_identifies_only(self):
+        # HW-TNC-008: on 4108 the GMBUS has no GPIO adapter, no bit-bang fallback and no
+        # client probing; the SDVO step sends GET_DEVICE_CAPS and creates nothing.
+        gmbus = "\n".join("\n".join(hunk) for hunk in patched_hunks("intel_gmbus.c"))
+        self.assertIn(
+            "bus->force_bit = IS_TNC(dev) ? NULL : intel_gpio_create(dev_priv, i);", gmbus
+        )
+        self.assertIn("bus->adapter.class = IS_TNC(dev) ? 0 : I2C_CLASS_DDC;", gmbus)
+        fallback = gmbus.index("\tif (IS_TNC(&dev_priv->dev)) {")
+        self.assertIn("return -ETIMEDOUT;", gmbus[fallback : fallback + 160])
+        self.assertLess(
+            fallback, gmbus.index('DRM_INFO("GMBUS timed out, falling back to bit banging')
+        )
+        sdvo = "\n".join("\n".join(hunk) for hunk in patched_hunks("psb_intel_sdvo.c"))
+        start = sdvo.index("void tnc_sdvo_identify(struct drm_device *dev)")
+        body = sdvo[start : sdvo.index("\n}\n", start)]
+        self.assertIn("psb_intel_sdvo_get_capabilities(sdvo, &caps)", body)
+        for call in (
+            "write_sdvox",
+            "set_target",
+            "set_active",
+            "encoder_init",
+            "connector_init",
+            "REG_WRITE",
+        ):
+            self.assertNotIn(call, body)
 
     def test_after_the_preamble_only_whole_file_sections_follow(self):
         # GNU patch ends a file's section at any line that is not in a hunk and skips that

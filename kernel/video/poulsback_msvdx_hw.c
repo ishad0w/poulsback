@@ -470,6 +470,9 @@ int poulsback_msvdx_hw_map(struct drm_device *dev, struct poulsback_msvdx_hw *hw
 	const struct msvdx_fw_profile *prof;
 	int ret;
 
+	/* HW-TNC-002: Tunnel Creek's video engines are not driven. */
+	if (IS_TNC(dev))
+		return POULSBACK_REFUSE(-ENODEV);
 	if (IS_PSB(dev)) {
 		hw->chip = MSVDX_FW_CHIP_POULSBO;
 		hw->mmio_base = MSVDX_PLB_MMIO_BASE;

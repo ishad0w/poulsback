@@ -1721,7 +1721,8 @@ void poulsback_overlay_init(struct drm_device *dev)
 	struct poulsback_overlay *o;
 	int ret = -ENOMEM;
 
-	if (!IS_PSB(dev) && !IS_MRST(dev))
+	/* Tunnel Creek's overlay words are not qualified (HW-TNC-004): no plane. */
+	if ((!IS_PSB(dev) && !IS_MRST(dev)) || IS_TNC(dev))
 		return;
 	o = kzalloc(sizeof(*o), GFP_KERNEL);
 	if (!o)
