@@ -41,12 +41,6 @@ struct drm_connector {
 struct drm_connector_state {
     int unused;
 };
-struct drm_crtc {
-    struct drm_device *dev;
-};
-struct drm_modeset_acquire_ctx {
-    int unused;
-};
 struct drm_property {
     int unused;
 };
@@ -114,11 +108,6 @@ static int body(void)
     effects++;
     gate_observed += owner.poulsback_display_users > 0;
     return error;
-}
-static void gma_crtc_load_lut(struct drm_crtc *crtc)
-{
-    (void)crtc;
-    body();
 }
 static int psb_intel_lvds_get_modes_body(struct drm_connector *c)
 {
@@ -189,7 +178,6 @@ static int master(struct i2c_adapter *a, struct i2c_msg *m, int n)
 int main(void)
 {
     struct drm_connector c = {&owner.dev};
-    struct drm_crtc crtc = {&owner.dev};
     struct drm_property p = {0};
     struct gma_i2c_chan chan = {&owner.dev};
     struct i2c_algorithm algo = {.master_xfer = master};
@@ -200,7 +188,6 @@ int main(void)
     struct acpi_levels levels = {{0, 0, 5, 10}};
     struct gma_acpi_backlight bl = {.dev = &owner.dev, .br = &levels};
     struct backlight_device bd = {.data = &bl};
-    assert(!gma_crtc_gamma_set(&crtc, NULL, NULL, NULL, 0, NULL));
     assert(!psb_intel_lvds_get_modes(&c));
     assert(psb_intel_sdvo_detect(&c, false) == connector_status_connected);
     assert(!psb_intel_sdvo_get_modes(&c));
@@ -225,7 +212,6 @@ int main(void)
     error = 0;
     owner.poulsback_sleep_prepared = true;
     effects = 0;
-    assert(gma_crtc_gamma_set(&crtc, NULL, NULL, NULL, 0, NULL) == -EBUSY);
     assert(psb_intel_lvds_get_modes(&c) == 0);
     assert(psb_intel_sdvo_detect(&c, false) == connector_status_unknown);
     assert(psb_intel_sdvo_get_modes(&c) == 0);

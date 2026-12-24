@@ -287,7 +287,7 @@ services the previous one latched for a second interrupt.
 The SGX and MSVDX route changes write the interrupt registers only under the island lock, taken
 before the mask lock, and the SGX power-off waits out a handler with neither held.
 
-Source-bound display-access cases exercise awake and closed connector, gamma, ACPI and registered
+Source-bound display-access cases exercise awake and closed connector, ACPI and registered
 I²C entry points, PM-owned transfer access, failure unwinding and live inaccessible-state HOLD,
 including live BAR faults, cached IRQ sealing and the cursor fast path.
 

@@ -505,11 +505,33 @@ under its owner.
 An atomic commit takes:
 
 - the plane's `FB_ID`, `CRTC_ID`, position and source and `IN_FENCE_FD`;
-- the CRTC's `MODE_ID`, `ACTIVE` and `OUT_FENCE_PTR`;
+- the CRTC's `MODE_ID`, `ACTIVE`, `OUT_FENCE_PTR` and `GAMMA_LUT` ([Gamma](#gamma));
 - the connectors' `CRTC_ID` and driver properties.
 
 `TEST_ONLY` runs the whole check and returns its answer with nothing stored, written, fenced or
 sent. It refuses `PAGE_FLIP_EVENT` (`EINVAL`, the core).
+
+### Gamma
+
+Each CRTC has `GAMMA_LUT` with a `GAMMA_LUT_SIZE` of 256, and no `DEGAMMA_LUT` or `CTM`: the pipe's
+palette is the only stage the driver programs, 256 words with eight bits a colour.
+
+- A table of any other size is refused (`EINVAL`), in `TEST_ONLY` too. Without a table the palette
+  is linear.
+- A commit that changes only the table on a running pipe loads the palette at once: no mode set, no
+  wait for a vblank. A frame scanned out during the load can mix both tables.
+- A pipe that is off or held stores the table and writes no register. Each mode set and DPMS on
+  loads the table of its CRTC's state. System resume writes back the words that the sleep saved.
+- The legacy gamma call sets the same table: the core turns its ramps into a blocking commit, which
+  waits for a pending flip.
+- The core keeps the table when a client exits; the next client that sets one replaces it.
+- The table is the pipe palette's alone. The overlay plane has its own gamma, which the driver keeps
+  linear. Whether the pipe's palette also reaches the overlay's image is not measured.
+
+The [display modeset](../../../tests/kernel/README.md) check covers the table's size, the load on a
+running pipe and at a panel's mode set and DPMS on, and the stopped and held pipes; the `hdmi` suite
+the load as an HDMI output starts. No check covers the palette over a system resume or a client's
+exit.
 
 ### Refused transitions
 
