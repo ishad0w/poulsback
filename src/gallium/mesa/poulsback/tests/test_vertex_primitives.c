@@ -667,9 +667,8 @@ static void run(struct draw_case *d)
                 /* a quad's pair hides its diagonal 1-3 (EMGD: 0500 then 0300); a slice
                  * starts at a pair. The oracle uses the absolute primitive number so an
                  * incorrectly split pair cannot restart the expected flags. */
-                const uint16_t want = d->mode != MESA_PRIM_QUADS ? 0x0700u
-                                      : drawn & 1u               ? 0x0300u
-                                                                 : 0x0500u;
+                const bool quad = d->mode == MESA_PRIM_QUADS || d->mode == MESA_PRIM_QUAD_STRIP;
+                const uint16_t want = !quad ? 0x0700u : drawn & 1u ? 0x0300u : 0x0500u;
                 if (flags != want) {
                     fprintf(stderr, "  triangle %u flags %04x\n", t, flags);
                     bad = true;
@@ -756,12 +755,15 @@ static void run(struct draw_case *d)
     for (unsigned t = 0; !bad && !result && t < drawn; t++) {
         const struct prim *w = &ref[t], *p = &got[t];
         bool ok;
-        if (d->edges && d->mode == MESA_PRIM_QUADS) {
+        if (d->edges && (d->mode == MESA_PRIM_QUADS || d->mode == MESA_PRIM_QUAD_STRIP)) {
             /* EDGETRIS flags belong to the exact ordered split: 0500 hides 1-3
-             * in (v0 v1 v3), 0300 hides 3-1 in (v1 v2 v3). Both provoke v3. */
-            const unsigned corner = t & 1u;
-            const uint32_t want[3] = {w->quad[corner], w->quad[corner + 1u], w->quad[3]};
-            ok = !memcmp(p->v, want, sizeof(want)) && p->pv == w->quad[3];
+             * in (v0 v1 v3), 0300 hides 3-1 in (v1 v2 v3). Both provoke v3, the
+             * strip's last vertex: its quad starts one corner earlier. */
+            const unsigned first = d->mode == MESA_PRIM_QUAD_STRIP ? 3u : 0;
+            const unsigned corner = first + (t & 1u);
+            const uint32_t last = w->quad[(first + 3u) % 4u];
+            const uint32_t want[3] = {w->quad[corner % 4u], w->quad[(corner + 1u) % 4u], last};
+            ok = !memcmp(p->v, want, sizeof(want)) && p->pv == last;
         } else if (d->mode == MESA_PRIM_QUADS || d->mode == MESA_PRIM_QUAD_STRIP) {
             /* the quad's two triangles: its corners in order, split along
              * one diagonal, and one provoking vertex */
@@ -1375,9 +1377,9 @@ static void test_ordered_face_pairs(void)
     raster.u.raster.fill_front = PIPE_POLYGON_MODE_FILL;
     raster.u.raster.fill_back = PIPE_POLYGON_MODE_LINE;
     const enum mesa_prim modes[] = {MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_QUADS,
-                                    MESA_PRIM_POLYGON};
-    const unsigned counts[] = {9, 5, 8, 6};
-    const unsigned whole[] = {3, 3, 6, 12};
+                                    MESA_PRIM_QUAD_STRIP, MESA_PRIM_POLYGON};
+    const unsigned counts[] = {9, 5, 8, 8, 6};
+    const unsigned whole[] = {3, 3, 6, 6, 12};
     for (unsigned k = 0; k < ARRAY_SIZE(modes); ++k) {
         const struct pipe_draw_info info = {.mode = modes[k]};
         const struct pipe_draw_start_count_bias draw = {.count = counts[k]};
@@ -1399,7 +1401,7 @@ static void test_ordered_face_pairs(void)
                 for (unsigned v = 0; v < 3; ++v)
                     CHECK(out[4u * t + v] + slice.first_vertex == p.canonical[off + 3u * t + v]);
                 uint16_t flags = 0x0700u;
-                if (modes[k] == MESA_PRIM_QUADS)
+                if (modes[k] == MESA_PRIM_QUADS || modes[k] == MESA_PRIM_QUAD_STRIP)
                     flags = t ? 0x0300u : 0x0500u;
                 if (modes[k] == MESA_PRIM_POLYGON)
                     flags = (uint16_t)(0x0100u | (t == 0 ? 0x0400u : 0u) |
@@ -2187,12 +2189,13 @@ int main(void)
                                   .edges = m >= 2};
             run(&d);
         }
-    /* Polygon mode LINE: triangles, strips, fans and quads as EDGETRIS lists from every index
+    /* Polygon mode LINE: triangles, strips, fans, quads and quad strips as EDGETRIS lists from every index
      * source whose rows span at most 16 bits (a wider span's gather is refused by name), split
      * or not; the vertices and the provoking one are the fill draw's, every flag 0x0700, a
      * quad's pair 0x0500 and 0x0300 (its diagonal hidden). */
     static const enum mesa_prim edge_modes[] = {MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP,
-                                                MESA_PRIM_TRIANGLE_FAN, MESA_PRIM_QUADS};
+                                                MESA_PRIM_TRIANGLE_FAN, MESA_PRIM_QUADS,
+                                                MESA_PRIM_QUAD_STRIP};
     for (unsigned m = 0; m < ARRAY_SIZE(edge_modes); m++) {
         for (unsigned count = 3; count <= 9; count += 3)
             for (unsigned si = 0; si < ARRAY_SIZE(starts); si++)

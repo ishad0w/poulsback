@@ -2101,7 +2101,7 @@ int poulsback_vertex_indices_prepare(struct poulsback_context *c, const struct p
                                        .strip = info->mode == MESA_PRIM_TRIANGLE_STRIP,
                                        .edges = list == MESA_PRIM_TRIANGLES &&
                                                 !poulsback_polygon_fill_only(rs)};
-    p->quads = p->edges && info->mode == MESA_PRIM_QUADS;
+    p->quads = p->edges && (info->mode == MESA_PRIM_QUADS || info->mode == MESA_PRIM_QUAD_STRIP);
     p->polygon = p->edges && info->mode == MESA_PRIM_POLYGON;
     if (p->edges && !p->quads && !p->polygon && info->mode != MESA_PRIM_TRIANGLES &&
         info->mode != MESA_PRIM_TRIANGLE_STRIP && info->mode != MESA_PRIM_TRIANGLE_FAN)

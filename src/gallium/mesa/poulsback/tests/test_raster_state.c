@@ -90,7 +90,7 @@ enum {
 #define POINT PIPE_POLYGON_MODE_POINT
 static const char pair_refusal[] =
     "a polygon mode pair outside the supported LINE/FILL or width-one POINT modes",
-                  quad_refusal[] = "polygon mode LINE or POINT of quad strips or polygons",
+                  polygon_refusal[] = "polygon mode LINE or POINT of polygons",
                   point_refusal[] =
                       "polygon mode POINT with a program point size or a sprite coordinate",
                   line_refusal[] = "polygon mode LINE with stippled lines",
@@ -142,11 +142,13 @@ static const struct {
     {LINE, LINE, MESA_PRIM_POLYGON, P_CULL, NULL},
     {LINE, LINE, MESA_PRIM_TRIANGLE_STRIP, P_CULL, NULL},
     {POINT, POINT, MESA_PRIM_TRIANGLE_FAN, P_CULL, NULL},
-    {LINE, LINE, MESA_PRIM_QUAD_STRIP, P_CULL, quad_refusal},
-    {POINT, POINT, MESA_PRIM_POLYGON, P_CULL, quad_refusal},
-    {LINE, LINE, MESA_PRIM_QUAD_STRIP, 0, quad_refusal},
-    {POINT, POINT, MESA_PRIM_POLYGON, 0, quad_refusal},
-    {LINE, FILL, MESA_PRIM_POLYGON, 0, quad_refusal},
+    {LINE, LINE, MESA_PRIM_QUAD_STRIP, P_CULL, NULL},
+    {POINT, POINT, MESA_PRIM_POLYGON, P_CULL, polygon_refusal},
+    {LINE, LINE, MESA_PRIM_QUAD_STRIP, 0, NULL},
+    {POINT, POINT, MESA_PRIM_QUAD_STRIP, 0, NULL},
+    {LINE, FILL, MESA_PRIM_QUAD_STRIP, 0, NULL},
+    {POINT, POINT, MESA_PRIM_POLYGON, 0, polygon_refusal},
+    {LINE, FILL, MESA_PRIM_POLYGON, 0, polygon_refusal},
     {POINT, POINT, MESA_PRIM_TRIANGLES, P_SIZE, point_refusal},
     {POINT, POINT, MESA_PRIM_TRIANGLES, P_SPRITE, point_refusal},
     {POINT, POINT, MESA_PRIM_TRIANGLES, P_SMOOTH | P_STIPPLE, NULL},
@@ -434,7 +436,7 @@ int main(void)
      * filled draw's words: a CW front face sends the cull word of the CCW front's other face
      * (MTE CULLMODE 1 or 2, the CCW window's pair), a bottom-up FBO the same words (st's
      * inverted front_ccw alone selects them), stencil its ISPC next to the unchanged cull word. Mixed
-     * modes, quad strips and POINT polygons remain guarded. */
+     * modes and POINT polygons remain guarded. */
     c->fb.zsbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
     static const enum mesa_prim cull_modes[] = {MESA_PRIM_TRIANGLES,      MESA_PRIM_QUADS,
                                                 MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_FAN,
@@ -450,10 +452,7 @@ int main(void)
                     r->line_width = 1;
                     r->point_size = 4;
                     const enum mesa_prim mode = cull_modes[m];
-                    const char *want =
-                        mode == MESA_PRIM_QUAD_STRIP || (point && mode == MESA_PRIM_POLYGON)
-                            ? quad_refusal
-                            : NULL;
+                    const char *want = point && mode == MESA_PRIM_POLYGON ? polygon_refusal : NULL;
                     c->refusal = NULL;
                     CHECK(draw_supported(c, mode) == !want &&
                           (want ? !strcmp(c->refusal, want) : !c->refusal));
@@ -717,6 +716,9 @@ int main(void)
         r->fill_front = r->fill_back = LINE;
         c->refusal = NULL;
         CHECK(!draw_supported(c, MESA_PRIM_TRIANGLE_STRIP) &&
+              !strcmp(c->refusal, "per-vertex edge flags"));
+        c->refusal = NULL;
+        CHECK(!draw_supported(c, MESA_PRIM_QUAD_STRIP) &&
               !strcmp(c->refusal, "per-vertex edge flags"));
         states[VS].u.vs.gpu = plain_vs;
         c->refusal = NULL;

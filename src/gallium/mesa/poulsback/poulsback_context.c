@@ -284,12 +284,12 @@ static bool polygon_mode_supported(struct poulsback_context *c, enum mesa_prim m
             return refused(c, "mixed polygon modes outside a CCW window");
     }
     if (mode != MESA_PRIM_TRIANGLES && mode != MESA_PRIM_TRIANGLE_STRIP &&
-        mode != MESA_PRIM_TRIANGLE_FAN && mode != MESA_PRIM_QUADS &&
+        mode != MESA_PRIM_TRIANGLE_FAN && mode != MESA_PRIM_QUADS && mode != MESA_PRIM_QUAD_STRIP &&
         !(mode == MESA_PRIM_POLYGON &&
           ((front == PIPE_POLYGON_MODE_LINE && back == PIPE_POLYGON_MODE_LINE) ||
            (pair && ((front == PIPE_POLYGON_MODE_LINE && back == PIPE_POLYGON_MODE_FILL) ||
                      (front == PIPE_POLYGON_MODE_FILL && back == PIPE_POLYGON_MODE_LINE))))))
-        return refused(c, "polygon mode LINE or POINT of quad strips or polygons");
+        return refused(c, "polygon mode LINE or POINT of polygons");
     if (vs && poulsback_vertex_shader_edge_flags(vs) &&
         (front != PIPE_POLYGON_MODE_LINE || back != PIPE_POLYGON_MODE_LINE ||
          (mode != MESA_PRIM_TRIANGLES && mode != MESA_PRIM_QUADS && mode != MESA_PRIM_POLYGON) ||
