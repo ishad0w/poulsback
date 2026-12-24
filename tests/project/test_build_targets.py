@@ -39,6 +39,7 @@ class BuildTargets(unittest.TestCase):
     def test_scripts_read_the_baseline_from_the_helper(self):
         for name, expected in (
             ("cpu-flags", " ".join(targets.I686_CPU_FLAGS)),
+            ("mesa-loop-flags", "-ftree-vectorize -funswitch-loops"),
             ("libdir", "lib/i386-linux-gnu"),
         ):
             done = subprocess.run(

@@ -1453,6 +1453,13 @@ vendors have distinct IDs. So:
 `__GLVND_DISALLOW_PATCHING=1` turns patching off for a process (each call then goes through
 libglvnd's stub and then Mesa's).
 
+Both setups build Mesa with `-Doptimization=2 -ftree-vectorize -funswitch-loops` in place of the
+release build's `-O3`. The code a draw runs is then smaller, by a quarter as estimated from its
+source lines, for the Atom's 32 KiB code cache. `-O2` alone is not enough: with it GCC 12 vectorises
+no loop whose length it does not know, such as the scans of a draw's indices and the conversion of
+pixels. A loop that tests the size of its elements in every pass can only be vectorised once
+`-funswitch-loops` has taken the test out.
+
 Both setups build Mesa with `-Dlegacy-wayland=bind-wayland-display`: the compositor's EGL display
 then offers `EGL_WL_bind_wayland_display`, so Weston creates the `wl_drm` global through which a
 Wayland VA client finds the DRM device

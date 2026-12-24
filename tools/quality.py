@@ -1455,8 +1455,9 @@ def mesa_tree(root, inputs, cache, env):
     changed files copied in (packaging/tools/mesa.py overlay) and the files it no longer has
     removed, so a build rebuilds what changed. (Mesa build directory, its environment)."""
     mesa_py = load_tool(root, "../packaging/tools/mesa.py")
-    mesa_flags = " ".join(
-        ["-m32", *load_tool(root, "build_targets.py").I686_CPU_FLAGS, "-D_FILE_OFFSET_BITS=64"]
+    targets = load_tool(root, "build_targets.py")
+    mesa_flags = " ".join(  # as build-mesa.sh, so that the fixtures run the loops of the product
+        ["-m32", *targets.I686_CPU_FLAGS, *targets.MESA_LOOP_FLAGS, "-D_FILE_OFFSET_BITS=64"]
     )
     link_flags = "-Wl,-Bsymbolic-functions"  # as build-mesa.sh links libgallium
     key = hashlib.sha256(
