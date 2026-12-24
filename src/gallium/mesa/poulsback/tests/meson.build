@@ -280,6 +280,15 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-blitter-shaders', poulsback_blitter_shaders_test, suite : 'poulsback')
+  # Includes poulsback_fragment.c to count its searches and compiles and to refuse one.
+  poulsback_fragment_bodies_test = executable(
+    'poulsback-fragment-bodies', 'test_fragment_bodies.c',
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_with : [libpoulsback, libgallium],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-fragment-bodies', poulsback_fragment_bodies_test, suite : 'poulsback')
   # Includes poulsback_context_state.c to reach which depth blits take the packed copy.
   poulsback_depth_copy_test = executable(
     'poulsback-depth-copy', 'test_depth_copy.c',

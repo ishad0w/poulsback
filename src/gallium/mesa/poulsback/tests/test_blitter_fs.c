@@ -848,6 +848,37 @@ static void dither_alpha_dead(void)
            count[1], pixel[0] & 0xffffffu);
 }
 
+/* A texel x a uniform colour drawn in four colours in turn on an RGB8 target, one without a +0.0
+ * channel and three with one: four bodies (sgx535_fs_key zero_uniforms), as many as the cache holds.
+ * All are compiled in the first frame and none after it: the form without the alpha that each was
+ * compared with pushes none of them out. */
+static void uniform_colour_turns(void)
+{
+    struct poulsback_fragment *f = cache_program(CACHE_UNIFORM);
+    uint64_t start[2], first[2], last[2];
+    compile_counts(start);
+    for (unsigned frame = 0; frame < 5; frame++) {
+        for (unsigned colour = 0; colour < 4; colour++) {
+            float cb[8];
+            struct poulsback_fragment_texture t;
+            struct poulsback_fragment_state s;
+            const char *why = NULL;
+            cache_state(CHANGES, cb, &t, &s);
+            s.key.target = SGX535_FS_TARGET_RGB8;
+            if (colour)
+                cb[3u + colour] = 0.0f;
+            const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &s, &why);
+            CHECK(bound && !why && bound->instruction_count == 1u);
+        }
+        compile_counts(frame ? last : first);
+    }
+    compile_counts_end();
+    poulsback_fragment_destroy(f);
+    CHECK(first[0] > start[0] && last[0] == first[0]);
+    printf("uniform colour in turns: %u compiles for four bodies, none after the first frame\n",
+           (unsigned)(first[0] - start[0]));
+}
+
 static void fragment_cache_one_change(void)
 {
     unsigned checked = 0;
@@ -9948,6 +9979,7 @@ int main(void)
     zero_uniform_draws();
     color_matrix_draws();
     dither_alpha_dead();
+    uniform_colour_turns();
     rg8_swap();
     packed_col0_draws();
     combine_scale_draws();

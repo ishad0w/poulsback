@@ -780,6 +780,12 @@ Where that body or its variant refuses, the draw keeps the F32 one. A
 colour with a byte form keeps it under that key, its alpha 1.0 where
 only the alpha read its values.
 
+The driver compiles that body once for each ordinary one and keeps the answer with it
+(`body_dead` in `poulsback_fragment.c`): the shorter body, or that there is none. It takes none of
+the program's four body slots, and goes with its ordinary body when another state takes the slot.
+How to check: `poulsback-fragment-bodies` (the choice for every state, the searches and compiles of
+a draw).
+
 #### GL_ADD after MODULATE
 
 A channel may also be the clamped sum of such a product of two (scale 1
