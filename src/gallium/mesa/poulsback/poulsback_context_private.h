@@ -156,6 +156,15 @@ bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, u
 /* The same under CLAMP_TO_EDGE at any size, POT ones too. */
 bool poulsback_context_stride_bias_texture(const struct poulsback_sampler_binding *b,
                                            uint32_t *width, uint32_t *height);
+/* The kept form of B's texture when it is a container whose axes each clamp, wrap in the unit or
+ * REPEAT in USE, read at the unit's LOD; else NULL. A draw that stays within one period of the last
+ * kind reads it without USE (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
+const struct poulsback_fragment_texture *
+poulsback_context_container_kept(const struct poulsback_context *,
+                                 const struct poulsback_sampler_binding *b);
+/* Makes such a T the unit's own read at coordinates that the vertex program scaled. False: T is no
+ * container. */
+bool poulsback_context_container_direct(struct poulsback_fragment_texture *t);
 /* Appends the images of the units of MASK of STAGE to the capture, whose count the caller has set
  * to 0; the capture owns them until operation_commit adopts it whole or texture_capture_release.
  * BOX_UNITS: the fragment units read inside their texel-centre box. -EOPNOTSUPP sets the
@@ -176,6 +185,9 @@ bool poulsback_context_texture_capture_room(const struct poulsback_context *,
 int poulsback_context_texture_capture_adopt(struct poulsback_context *,
                                             struct poulsback_texture_capture *);
 int poulsback_context_texture_capture_release(struct poulsback_texture_capture *);
+/* Appends HELD's images to the capture with references of their own. */
+int poulsback_context_texture_capture_share(struct poulsback_texture_capture *,
+                                            const struct poulsback_texture_capture *held);
 struct poulsback_rect_object {
     poulsback_frame_shape shape;
     struct sgx535_rect rect;
@@ -496,6 +508,12 @@ int poulsback_vertex_input_bounds(struct poulsback_context *, const struct pipe_
                                   const struct pipe_draw_start_count_bias *draws, unsigned n,
                                   unsigned input, uint32_t cap, float low[2], float high[2],
                                   uint32_t *scanned);
+/* Whether a primitive that DRAWS list has VALUE in INPUT's component AXIS (0 or 1) at every vertex,
+ * or may: the modes are INFO's, or MODES[i], filled triangles or points. */
+bool poulsback_vertex_input_level(struct poulsback_context *, const struct pipe_draw_info *info,
+                                  const uint8_t *modes,
+                                  const struct pipe_draw_start_count_bias *draws, unsigned n,
+                                  unsigned input, unsigned axis, float value);
 static inline uint32_t poulsback_index_at(const void *indices, unsigned size, size_t i)
 {
     uint32_t v = 0;
@@ -798,8 +816,9 @@ struct poulsback_context {
     unsigned band_rows;
     /* the open frame's sub-draws beyond one per GPU draw, from merged runs */
     uint32_t run_extra;
-    /* the backend refused the bound program's twin variant at an operation of the current call */
-    bool twin_declined;
+    /* the backend refused the current call's fragment program, undrawn: its containers within one
+     * period read without USE, else the twin variant */
+    bool period_declined, twin_declined;
     /* an operation of the current call drew */
     bool call_drawn;
     struct poulsback_open_draw open;
@@ -891,6 +910,16 @@ struct poulsback_context {
     /* Some of these words read a texture without the copy it had no memory for: they last until the
      * frame ends, and the next frame asks for the copy again. */
     bool texture_no_memory;
+    /* A container was read (SGX535_FS_APRON_CONTAINER): only then do draws look for one that they
+     * read within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
+    bool container_seen;
+    /* The containers that the draw reads within one period, held from the choice of its vertex
+     * program until its last operation. OFF: this draw could not take them. */
+    struct {
+        struct poulsback_texture_capture capture;
+        struct poulsback_fragment_texture t[SGX535_FS_MAX_SAMPLERS];
+    } period;
+    bool period_off;
     /* The last draw's packed fragment state and frame shape at state SERIAL; OK: it has a form. */
     struct poulsback_packed_state {
         bool valid, ok, flat;

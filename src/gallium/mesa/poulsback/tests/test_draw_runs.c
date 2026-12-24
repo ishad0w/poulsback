@@ -53,6 +53,8 @@ int fake_textures_capture(struct poulsback_context *, mesa_shader_stage, uint32_
                           struct poulsback_texture_capture *);
 bool fake_capture_room(const struct poulsback_context *, const struct poulsback_texture_capture *);
 int fake_capture_release(struct poulsback_texture_capture *);
+int fake_capture_share(struct poulsback_texture_capture *,
+                       const struct poulsback_texture_capture *);
 int fake_load_begin(struct poulsback_context *, struct poulsback_texture_capture *, bool,
                     struct poulsback_load_plan *);
 uint8_t fake_counter_peek(const struct poulsback_context *);
@@ -103,6 +105,9 @@ int fake_binding_peek(struct poulsback_sampler_bank *, mesa_shader_stage, unsign
                       struct poulsback_sampler_binding *);
 bool fake_box_texture(const struct poulsback_sampler_binding *, uint32_t *, uint32_t *);
 bool fake_stride_bias_texture(const struct poulsback_sampler_binding *, uint32_t *, uint32_t *);
+void fake_metrics_box(enum poulsback_metrics_box, uint32_t, uint32_t);
+const struct poulsback_fragment_texture *
+fake_container_kept(const struct poulsback_context *, const struct poulsback_sampler_binding *);
 bool fake_bias_texture(const struct poulsback_sampler_binding *, uint32_t *, uint32_t *);
 const struct poulsback_frame_fragment *fake_fragment_draw(struct poulsback_fragment *,
                                                           const struct poulsback_fragment_state *,
@@ -119,10 +124,13 @@ void fake_loop_truncated(const char *program);
 #define poulsback_sampler_binding_peek fake_binding_peek
 #define poulsback_context_box_texture fake_box_texture
 #define poulsback_context_stride_bias_texture fake_stride_bias_texture
+#define poulsback_context_container_kept fake_container_kept
+#define poulsback_metrics_box fake_metrics_box
 #define poulsback_context_bias_texture fake_bias_texture
 #define poulsback_context_textures_capture fake_textures_capture
 #define poulsback_context_texture_capture_room fake_capture_room
 #define poulsback_context_texture_capture_release fake_capture_release
+#define poulsback_context_texture_capture_share fake_capture_share
 #define poulsback_context_load_begin fake_load_begin
 #define poulsback_context_query_counter_peek fake_counter_peek
 #define poulsback_context_query_counter fake_counter
@@ -159,6 +167,7 @@ void fake_loop_truncated(const char *program);
 #undef poulsback_context_textures_capture
 #undef poulsback_context_texture_capture_room
 #undef poulsback_context_texture_capture_release
+#undef poulsback_context_texture_capture_share
 #undef poulsback_context_load_begin
 #undef poulsback_context_query_counter_peek
 #undef poulsback_context_query_counter
@@ -197,6 +206,8 @@ void fake_loop_truncated(const char *program);
 #undef poulsback_sampler_binding_peek
 #undef poulsback_context_box_texture
 #undef poulsback_context_stride_bias_texture
+#undef poulsback_context_container_kept
+#undef poulsback_metrics_box
 #undef poulsback_context_bias_texture
 void fake_buffer_invalidate(struct pipe_context *, struct pipe_resource *);
 #define poulsback_resource_buffer_invalidate fake_buffer_invalidate
@@ -263,6 +274,12 @@ static struct {
     uint32_t capture_box, biased_calls, size[SGX535_FS_MAX_SAMPLERS][2];
     uint32_t stride[SGX535_FS_MAX_SAMPLERS][2], npot[SGX535_FS_MAX_SAMPLERS][2];
     uint32_t volume_mip; /* units the capture takes as mip-filtered padded volumes */
+    /* period_draws: each unit's container (width 0: none); how often unit 0's was captured, the
+     * first capture that finds another form in its place (0: none), and the operations that shared
+     * one held */
+    struct poulsback_fragment_texture container[8];
+    uint32_t captures, lost_at, shared;
+    uint32_t metric[POULSBACK_METRICS_BOXES]; /* the units counted */
     struct poulsback_vertex_bias bias;
     bool link_fails;
     uint32_t fail_call; /* the one biased call whose link fails (1 the first), or 0 */
@@ -454,6 +471,12 @@ int fake_textures_capture(struct poulsback_context *c, mesa_shader_stage stage, 
             /* an NPOT bias texture's capture takes the USE map (texture()) */
             if (stage == MESA_SHADER_FRAGMENT && box.npot[u][0])
                 t[u].form.apron = SGX535_FS_APRON_BIAS;
+            if (stage == MESA_SHADER_FRAGMENT && u < 8u && box.container[u].width) {
+                t[u] = box.container[u];
+                box.captures += u == 0;
+                if (box.lost_at && box.captures >= box.lost_at)
+                    t[u].form.apron = SGX535_FS_APRON_NONE;
+            }
             if (stage == MESA_SHADER_FRAGMENT && box.volume_mip >> u & 1u)
                 t[u].form.padded_volume = SGX535_FS_VOLUME_MIP;
         }
@@ -467,6 +490,11 @@ int fake_vs_tc_input(const struct poulsback_vertex_shader *vs, uint16_t location
     return location == VARYING_SLOT_TEX0   ? box.input[0]
            : location == VARYING_SLOT_TEX1 ? box.input[1]
                                            : -1;
+}
+void fake_metrics_box(enum poulsback_metrics_box k, uint32_t units, uint32_t vertices)
+{
+    (void)vertices;
+    box.metric[k] += units;
 }
 /* the unbiased program's USE instructions (straight_line_split) */
 static uint32_t plain_instructions;
@@ -513,6 +541,14 @@ bool fake_stride_bias_texture(const struct poulsback_sampler_binding *b, uint32_
     *width = box.stride[b->texture_slot][0], *height = box.stride[b->texture_slot][1];
     return *width != 0;
 }
+const struct poulsback_fragment_texture *
+fake_container_kept(const struct poulsback_context *c, const struct poulsback_sampler_binding *b)
+{
+    (void)c;
+    return b->texture_slot < 8u && box.container[b->texture_slot].width
+               ? &box.container[b->texture_slot]
+               : NULL;
+}
 bool fake_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width, uint32_t *height)
 {
     *width = box.npot[b->texture_slot][0], *height = box.npot[b->texture_slot][1];
@@ -526,6 +562,13 @@ bool fake_capture_room(const struct poulsback_context *c, const struct poulsback
 int fake_capture_release(struct poulsback_texture_capture *t)
 {
     (void)t;
+    return 0;
+}
+int fake_capture_share(struct poulsback_texture_capture *t,
+                       const struct poulsback_texture_capture *held)
+{
+    (void)t, (void)held;
+    box.shared++;
     return 0;
 }
 int fake_load_begin(struct poulsback_context *c, struct poulsback_texture_capture *t, bool cover,
@@ -2508,6 +2551,29 @@ static struct poulsback_fragment *box_fragment(bool shared, bool packed)
     CHECK(f && !refusal);
     return f;
 }
+/* UNITS units read TEX0; VARYINGS more varyings are read as they are. */
+static struct poulsback_fragment *crowded_fragment(unsigned units, unsigned varyings)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "crowded");
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *c = box_texel(&b, bary, 0, VARYING_SLOT_TEX0, 0);
+    for (unsigned u = 1; u < units; u++)
+        c = nir_fadd(&b, c, box_texel(&b, bary, u, VARYING_SLOT_TEX0, 0));
+    for (unsigned k = 0; k < varyings; k++)
+        c = nir_fadd(&b, c,
+                     nir_load_interpolated_input(
+                         &b, 4, 32, bary, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+                         .io_semantics = {.location = VARYING_SLOT_VAR0 + k, .num_slots = 1}));
+    nir_store_output(&b, c, nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    ralloc_free(b.shader);
+    CHECK(f && !refusal);
+    return f;
+}
 /* Unit 0 reads TEX0 and TEX1 (TWICE) or TEX0 * 0.5 (a computed coordinate), unit 1 reads TEX1. */
 static struct poulsback_fragment *npot_fragment(bool twice)
 {
@@ -2818,6 +2884,589 @@ static void box_draws(struct poulsback_context *c)
     poulsback_fragment_destroy(shared);
     poulsback_fragment_destroy(packed);
     drawing = NULL;
+}
+
+/* The kept container of a W x H chain: the unit wraps a power-of-two axis, USE the others. */
+static uint32_t period_pot(uint32_t n)
+{
+    uint32_t p = 1;
+    while (p < n)
+        p <<= 1;
+    return p;
+}
+static struct poulsback_fragment_texture container_of_size(uint32_t w, uint32_t h)
+{
+    struct poulsback_fragment_texture t = {.width = w, .height = h, .handle = 5};
+    t.stored_size[0] = period_pot(w), t.stored_size[1] = period_pot(h);
+    t.form.apron = SGX535_FS_APRON_CONTAINER;
+    t.form.container_unit_lod = 3;
+    t.form.wrap[0] = w == period_pot(w) ? SGX535_FS_WRAP_HW : SGX535_FS_WRAP_REPEAT;
+    t.form.wrap[1] = h == period_pot(h) ? SGX535_FS_WRAP_HW : SGX535_FS_WRAP_REPEAT;
+    return t;
+}
+
+/* Whether a primitive of MODE over COUNT vertices has all its corners in MASK: each triangle that GL
+ * makes of the mode, a quad by either diagonal. */
+static bool level_corners(enum mesa_prim mode, unsigned count, uint32_t mask)
+{
+    const unsigned step = mode == MESA_PRIM_TRIANGLES    ? 3u
+                          : mode == MESA_PRIM_QUADS      ? 4u
+                          : mode == MESA_PRIM_QUAD_STRIP ? 2u
+                                                         : 1u,
+                   size = mode == MESA_PRIM_POINTS                                  ? 1u
+                          : mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP ? 4u
+                                                                                    : 3u;
+    const bool fan = mode == MESA_PRIM_TRIANGLE_FAN || mode == MESA_PRIM_POLYGON;
+    for (unsigned k = 0; k + size <= count; k += step) {
+        const uint32_t corners = fan ? 1u | 6u << k : ((1u << size) - 1u) << k;
+        if (util_bitcount(mask & corners) >= (int)MIN2(size, 3u))
+            return true;
+    }
+    return false;
+}
+/* A primitive on the period's upper end reads the period's lower one: every mode, by every set of
+ * eight vertices that lie there, in order, by an index list and as an open draw's second call. */
+static void period_level(struct poulsback_context *c, float (*st)[2])
+{
+    static const uint16_t backwards[8] = {7, 6, 5, 4, 3, 2, 1, 0};
+    const struct pipe_draw_start_count_bias one = {0, 8, 0}, moved = {0, 8, 40},
+                                            two[2] = {{100, 4, 0}, {0, 8, 0}};
+    unsigned level = 0, calls = 0;
+    for (unsigned mode = 0; mode <= MESA_PRIM_POLYGON; mode++) {
+        if (mode && mode < MESA_PRIM_TRIANGLES)
+            continue;
+        const uint8_t modes[2] = {MESA_PRIM_TRIANGLES, (uint8_t)mode};
+        const struct pipe_draw_info arrays = {.mode = (enum mesa_prim)mode, .instance_count = 1},
+                                    first = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1},
+                                    indexed = {.mode = (enum mesa_prim)mode,
+                                               .instance_count = 1,
+                                               .index_size = 2,
+                                               .has_user_indices = true,
+                                               .index.user = backwards};
+        struct pipe_draw_info restart = indexed;
+        restart.primitive_restart = true, restart.restart_index = 0xffff;
+        for (uint32_t mask = 0; mask < 256u; mask++) {
+            const unsigned axis = mask & 1u;
+            const bool want = level_corners((enum mesa_prim)mode, 8, mask);
+            for (unsigned v = 0; v < 8u; v++) {
+                const float at = mask >> v & 1u ? 3.0f : nextafterf(3.0f, 0.0f);
+                st[v][axis] = st[47u - v][axis] = at;
+                st[v][axis ^ 1u] = st[47u - v][axis ^ 1u] = 3.0f;
+                st[100u + v % 4u][axis] = 2.5f;
+            }
+            CHECK(poulsback_vertex_input_level(c, &arrays, NULL, &one, 1, 1, axis, 3.0f) == want);
+            CHECK(poulsback_vertex_input_level(c, &indexed, NULL, &moved, 1, 1, axis, 3.0f) ==
+                  want);
+            CHECK(poulsback_vertex_input_level(c, &first, modes, two, 2, 1, axis, 3.0f) == want);
+            CHECK(poulsback_vertex_input_level(c, &restart, NULL, &moved, 1, 1, axis, 3.0f) ==
+                  (mask != 0));
+            level += want, calls++;
+        }
+    }
+    CHECK(calls == 7u * 256u && level > 256u && level < calls - 256u);
+}
+
+/* Containers within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period): the
+ * vertex program maps the coordinate and the PDS reads exactly when each axis that USE would wrap
+ * stays within one period over every row the call can fetch; else the plain program and USE. */
+static void period_draws(struct poulsback_context *c)
+{
+    static float st[400][2], position[400][4];
+    static uint16_t indices[PERIOD_INDICES + 6u];
+    struct poulsback_fragment *const f32 = states[FS].u.fs.backend;
+    struct poulsback_fragment *two = box_fragment(false, false),
+                              *shared = box_fragment(true, false);
+    const struct state elements_was = states[ELEMENTS];
+    const uint32_t vb_count = c->vb_count;
+    const float up = nextafterf(1.0f, 2.0f), down = nextafterf(0.0f, -1.0f);
+    enum { OUTSIDE = -1000 };
+    const struct {
+        float low, high;
+        int periods;
+    } walls[] = {
+        {0.0f, 1.0f, 0},
+        {0.0f, 72.0f / 112.0f, 0},
+        {40.0f / 112.0f, 1.0f, 0},
+        {0.0f, 0.0f, 0},
+        {1.0f, 1.0f, 1},
+        {3.0f, 4.0f, 3},
+        {3.25f, 3.5f, 3},
+        {-1.0f, 0.0f, -1},
+        {-0.5f, -0.25f, -1},
+        {down, 0.0f, -1},
+        {-64.0f, -63.0f, -64},
+        {64.0f, 65.0f, 64},
+        /* past an end by the least there is */
+        {down, 0.5f, OUTSIDE},
+        {0.0f, up, OUTSIDE},
+        {nextafterf(3.0f, 0.0f), 3.5f, OUTSIDE},
+        {3.0f, nextafterf(4.0f, 5.0f), OUTSIDE},
+        {0.5f, 1.5f, OUTSIDE},
+        {0.0f, 2.0f, OUTSIDE},
+        /* too far for the F32 sum */
+        {-65.0f, -64.0f, OUTSIDE},
+        {65.0f, 66.0f, OUTSIDE},
+        {0.0f, INFINITY, OUTSIDE},
+        {-INFINITY, 0.0f, OUTSIDE},
+        {NAN, NAN, OUTSIDE},
+    };
+    drawing = c;
+    states[ELEMENTS].u.ve.count = 3;
+    for (unsigned k = 0; k < 3; k++) {
+        states[ELEMENTS].u.ve.components[k] = k ? 2 : 4;
+        states[ELEMENTS].u.ve.element[k] = (struct pipe_vertex_element){
+            .src_format = k ? PIPE_FORMAT_R32G32_FLOAT : PIPE_FORMAT_R32G32B32A32_FLOAT,
+            .src_stride = k ? 8u : 16u,
+            .vertex_buffer_index = k ? 1u : 0u};
+    }
+    c->vb_count = 2;
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = position};
+    c->vb[1] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = st};
+    c->bound[RASTER]->u.raster.line_width = c->bound[RASTER]->u.raster.point_size = 1.0f;
+    box.input[0] = 1, box.input[1] = 2;
+    box.container[0] = container_of_size(128, 112);
+    states[FS].u.fs.backend = two;
+    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+    CHECK(poulsback_fragment_tcs(draw_fragment(c, MESA_PRIM_TRIANGLES), tc) == 2);
+    const unsigned t0 = tc[0].location == VARYING_SLOT_TEX0 ? 0u : 1u;
+#define FILL(low, high)                                                                            \
+    for (unsigned v = 0; v < ARRAY_SIZE(st); v++)                                                  \
+    st[v][0] = (float)(v % 2u), st[v][1] = v % 2u ? (high) : (low)
+#define TAKEN() (box.biased_calls == 1 && box.bias.scaled == 1u << t0 && got.program[0] == 2u)
+#define KEPT() (!box.biased_calls && got.program[0] == 1u)
+    FILL(0.5f, 1.5f);
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && KEPT());
+    const uint32_t use_reads = util_bitcount(got.texture_mask[0]),
+                   use_instructions = got.instructions[0];
+    for (unsigned k = 0; k < ARRAY_SIZE(walls); k++) {
+        FILL(walls[k].low, walls[k].high);
+        CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0);
+        if (walls[k].periods == OUTSIDE) {
+            CHECK(KEPT());
+            continue;
+        }
+        const double scale = 112.0 / 128.0;
+        CHECK(TAKEN() && box.bias.scale[t0][0] == box_word(1.0f) && !(box.bias.word[t0][0] << 1) &&
+              box.bias.scale[t0][1] == box_word((float)scale) &&
+              box.bias.word[t0][1] ==
+                  box_word((float)(1.0 / (128.0 * 128.0) - walls[k].periods * scale)) &&
+              !box.bias.word[t0 ^ 1u][0] && !box.bias.word[t0 ^ 1u][1]);
+        CHECK(util_bitcount(got.texture_mask[0]) == use_reads + 1u &&
+              got.instructions[0] < use_instructions);
+    }
+    FILL(0.0f, 1.0f);
+    CHECK(box_call(c, MESA_PRIM_LINES) == 0 && KEPT());
+    FILL(0.0f, nextafterf(1.0f, 0.0f));
+    CHECK(box_call(c, MESA_PRIM_POINTS) == 0 && TAKEN());
+    FILL(0.0f, 1.0f);
+
+    /* an axis that the unit wraps loses whole periods, too, the ones about its middle, and one that
+     * clamps none; neither reaches farther than 256 texels from zero */
+    static const struct {
+        float low, high;
+        unsigned wrap;
+        int periods;
+    } spans[] = {
+        {0.0f, 1.0f, PIPE_TEX_WRAP_REPEAT, 0},
+        {40.0f, 41.0f, PIPE_TEX_WRAP_REPEAT, 40},
+        {40.25f, 40.5f, PIPE_TEX_WRAP_REPEAT, 40},
+        {-7.0f, -6.0f, PIPE_TEX_WRAP_REPEAT, -7},
+        {-0.25f, 0.25f, PIPE_TEX_WRAP_REPEAT, 0},
+        {0.0f, 2.0f, PIPE_TEX_WRAP_REPEAT, 1},
+        {5.0f, 9.0f, PIPE_TEX_WRAP_REPEAT, 7},
+        {63.0f, 65.0f, PIPE_TEX_WRAP_REPEAT, 64},
+        {5.0f, 10.0f, PIPE_TEX_WRAP_REPEAT, OUTSIDE},
+        {65.0f, 66.0f, PIPE_TEX_WRAP_REPEAT, OUTSIDE},
+        {-INFINITY, INFINITY, PIPE_TEX_WRAP_REPEAT, OUTSIDE},
+        {-1.0f, 2.0f, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0},
+        {0.0f, 2.25f, PIPE_TEX_WRAP_CLAMP_TO_EDGE, OUTSIDE},
+        {40.0f, 41.0f, PIPE_TEX_WRAP_CLAMP_TO_EDGE, OUTSIDE},
+        {40.0f, 41.0f, PIPE_TEX_WRAP_MIRROR_REPEAT, OUTSIDE},
+    };
+    for (unsigned k = 0; k < ARRAY_SIZE(spans); k++) {
+        const float low[2] = {spans[k].low}, high[2] = {spans[k].high, 1.0f};
+        const unsigned wrap[2] = {spans[k].wrap, PIPE_TEX_WRAP_REPEAT};
+        struct unit_map map;
+        const bool taken = period_map(&box.container[0], wrap, low, high, &map);
+        CHECK(taken == (spans[k].periods != OUTSIDE));
+        float word;
+        memcpy(&word, &map.word[0], 4);
+        CHECK(!taken || (map.scale[0] == box_word(1.0f) && word == (float)-spans[k].periods));
+        /* and in a call, whose sampler repeats */
+        for (unsigned v = 0; v < 6; v++)
+            st[v][0] = v % 2u ? high[0] : low[0];
+        if (spans[k].wrap == PIPE_TEX_WRAP_REPEAT)
+            CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 &&
+                  (taken ? TAKEN() && box.bias.word[t0][0] == map.word[0] : KEPT()));
+    }
+    /* the texels that are read count, not the image's */
+    box.container[0] = container_of_size(128, 300);
+    FILL(3.0f, 3.0f + 256.0f / 300.0f - 1e-6f);
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && TAKEN());
+    FILL(3.0f, 4.0f);
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && KEPT());
+
+    /* both axes REPEAT: both count */
+    box.container[0] = container_of_size(100, 112);
+    FILL(0.0f, 1.0f);
+    st[4][0] = 1.5f;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && KEPT());
+    for (unsigned v = 0; v < 6; v++)
+        st[v][0] = 2.0f + (float)v / 5.0f;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && TAKEN() &&
+          box.bias.word[t0][0] == box_word((float)(1.0 / (128.0 * 128.0) - 200.0 / 128.0)));
+    /* an axis that clamps has neither period nor bias */
+    box.container[0].form.wrap[0] = box.container[0].form.wrap[1] = SGX535_FS_WRAP_HW;
+    FILL(NAN, NAN);
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && KEPT());
+    FILL(0.0f, 1.0f);
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && TAKEN() && !(box.bias.word[t0][0] << 1) &&
+          !(box.bias.word[t0][1] << 1) && box.bias.scale[t0][0] == box_word(100.0f / 128.0f));
+    box.container[0] = container_of_size(128, 112);
+    FILL(0.0f, 1.0f);
+
+    /* a coordinate the vertex program computes, as by a texture matrix, is no copy of an input */
+    box.input[0] = -1;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && KEPT());
+    box.input[0] = 1;
+    /* two units at one coordinate: one map for both, or none */
+    states[FS].u.fs.backend = shared;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && KEPT());
+    box.container[1] = container_of_size(128, 96);
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && KEPT());
+    box.container[1] = container_of_size(128, 112);
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1 && box.bias.scaled == 1u);
+    memset(&box.container[1], 0, sizeof(box.container[1]));
+    states[FS].u.fs.backend = two;
+    /* the mapped program does not link: USE keeps the read */
+    box.link_fails = true;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1 &&
+          got.instructions[0] == use_instructions);
+    box.link_fails = false;
+    /* the texture has lost its container: the call is drawn again without the map, once, and the
+     * next call asks anew */
+    const struct pipe_draw_info arrays = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1},
+                                indexed = {.mode = MESA_PRIM_TRIANGLES,
+                                           .instance_count = 1,
+                                           .index_size = 2,
+                                           .has_user_indices = true,
+                                           .index.user = indices};
+#define CALL(info, ...)                                                                            \
+    (reset(c), box.biased_calls = 0, memset(box.metric, 0, sizeof(box.metric)),                    \
+     gpu_draw(c, &(info), NULL, (const struct pipe_draw_start_count_bias[]){__VA_ARGS__},          \
+              ARRAY_SIZE(((const struct pipe_draw_start_count_bias[]){__VA_ARGS__})), false) == 1)
+#define ONE(start, count, bias) ((struct pipe_draw_start_count_bias){start, count, bias})
+    box.captures = 0, box.lost_at = 1;
+    CHECK(CALL(arrays, ONE(0, 6, 0)) && box.biased_calls == 1 && got.draws == 1 &&
+          got.program[0] == 1u && c->period_off && !c->refusal);
+    CHECK(box.metric[POULSBACK_METRICS_BOX_TAKEN] == 1u &&
+          box.metric[POULSBACK_METRICS_BOX_DECLINED] == 1u);
+    box.lost_at = 0;
+    draw_end(c, 0);
+    CHECK(!c->period_off && box_call(c, MESA_PRIM_TRIANGLES) == 0 && TAKEN());
+
+    /* a primitive wholly on the period's upper end is read from its lower one, by USE */
+    st[0][1] = st[1][1] = st[2][1] = 1.0f;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && KEPT());
+    CHECK(box_call(c, MESA_PRIM_QUADS) == 0 && KEPT());
+    st[0][1] = 0.0f;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && TAKEN());
+    CHECK(box_call(c, MESA_PRIM_TRIANGLE_FAN) == 0 && TAKEN());
+    CHECK(box_call(c, MESA_PRIM_POINTS) == 0 && KEPT());
+    /* the axis that the unit wraps has no such end */
+    FILL(0.0f, 1.0f);
+    for (unsigned v = 0; v < 6; v++)
+        st[v][0] = 1.0f;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && TAKEN());
+    period_level(c, st);
+    FILL(0.0f, 1.0f);
+
+    /* one capture holds the container for every operation of the call, whoever takes it from the
+     * texture between two of them: sub-draws that do not merge, slices, the parts of a run without
+     * room, bands, the sub-draws of an open draw */
+    for (unsigned i = 0; i < 12u; i++)
+        indices[i] = (uint16_t)(i % 6u);
+    for (unsigned k = 0; k < 5u; k++) {
+        static struct poulsback_open_draw open = {
+            .mode = {MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLES}};
+        const struct pipe_draw_start_count_bias one = {0, 12, 0},
+                                                two_draws[2] = {
+                                                    {0, 6, 0}, {k == 4u ? 12u : 6u, 6, k ? 0 : 12}};
+        const bool whole = k == 1u || k == 3u;
+        const uint32_t cap_was = stream_cap;
+        const struct pipe_viewport_state viewport_was = c->viewport;
+        uint32_t draws = 0;
+        c->viewport =
+            (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
+        over_error = -ENOSPC;
+        stream_cap = k == 1u || k == 2u ? 24 : cap_was;
+        fragment_instructions = k == 3u ? SGX535_LOOP_BAND / (64u * 64u) * 3u / 2u : 0;
+        for (uint32_t lost_at = 0; lost_at < 5u; lost_at++) {
+            reset(c);
+            box.biased_calls = box.captures = box.shared = 0, box.lost_at = lost_at;
+            CHECK(gpu_draw(c, k == 4u ? &arrays : &indexed, k == 4u ? &open : NULL,
+                           whole ? &one : two_draws, whole ? 1 : 2, false) == 1 &&
+                  !c->refusal && !c->error);
+            const bool mapped = lost_at != 1u;
+            CHECK(c->period_off == !mapped && box.biased_calls == 1u);
+            CHECK(!mapped || (box.captures == 1u && box.shared >= 2u));
+            CHECK(got.draws >= 2u && (!lost_at || got.draws == draws));
+            draws = got.draws;
+            uint32_t drawn = 0;
+            for (uint32_t i = 0; i < got.draws; i++) {
+                CHECK(got.program[i] == (mapped ? 2u : 1u));
+                CHECK(k != 3u || got.count[i] == 12u);
+                drawn += got.count[i];
+            }
+            CHECK(drawn == 12u * (k == 3u ? got.draws : 1u));
+            draw_end(c, 0);
+        }
+        box.lost_at = 0;
+        stream_cap = cap_was;
+        fragment_instructions = 0;
+        c->viewport = viewport_was;
+    }
+
+    /* each of the unit's own reads takes an iteration of the pixel PDS, USE's of one varying take
+     * one together: a call that only USE's fit is drawn with them */
+    for (unsigned units = 3; units <= 8u; units++)
+        for (unsigned varyings = 0; varyings <= 9u; varyings++) {
+            struct poulsback_fragment *f = crowded_fragment(units, varyings);
+            for (unsigned u = 1; u < units; u++)
+                box.container[u] = container_of_size(128, 112);
+            states[FS].u.fs.backend = f;
+            c->period_off = true;
+            CHECK(CALL(arrays, ONE(0, 6, 0)) && !box.biased_calls && got.program[0] == 1u);
+            const uint32_t instructions = got.instructions[0];
+            draw_end(c, 0);
+            CHECK(CALL(arrays, ONE(0, 6, 0)) && box.biased_calls == 1 && got.draws == 1);
+            CHECK(!c->refusal && !c->error && got.program[0] == (c->period_off ? 1u : 2u));
+            CHECK(c->period_off ? got.instructions[0] == instructions
+                                : got.instructions[0] < instructions);
+            CHECK(c->period_off == (units + varyings > 12u));
+            CHECK(box.metric[POULSBACK_METRICS_BOX_TAKEN] == units &&
+                  box.metric[POULSBACK_METRICS_BOX_DECLINED] == (c->period_off ? units : 0u));
+            draw_end(c, 0);
+            /* two operations: the first one's refusal is the only one */
+            CHECK(CALL(indexed, ONE(0, 6, 0), ONE(0, 6, 12)) && got.draws == 2 && !c->refusal);
+            CHECK(c->period_off == (units + varyings > 12u) && box.biased_calls == 1);
+            CHECK(box.metric[POULSBACK_METRICS_BOX_DECLINED] == (c->period_off ? units : 0u));
+            CHECK(got.program[0] == got.program[1] && got.program[0] == (c->period_off ? 1u : 2u));
+            draw_end(c, 0);
+            poulsback_fragment_destroy(f);
+        }
+    memset(&box.container[1], 0, sizeof(box.container) - sizeof(box.container[0]));
+    states[FS].u.fs.backend = two;
+
+    /* every row the call can fetch counts, also one that its index list spans and does not name,
+     * and no other */
+    st[20][1] = 1.25f;
+    CHECK(CALL(arrays, ONE(0, 6, 0), ONE(12, 6, 0)) && box.biased_calls == 1);
+    CHECK(CALL(arrays, ONE(0, 6, 0), ONE(18, 6, 0)) && !box.biased_calls);
+    CHECK(CALL(arrays, ONE(21, 6, 0)) && box.biased_calls == 1);
+    for (unsigned i = 0; i < ARRAY_SIZE(indices); i++)
+        indices[i] = (uint16_t)(i % 3u + (i / 3u % 2u) * 27u); /* rows 0..2 and 27..29 */
+    CHECK(CALL(indexed, ONE(0, 6, 0)) && !box.biased_calls);
+    CHECK(CALL(indexed, ONE(0, 6, 21)) && box.biased_calls == 1);
+    CHECK(CALL(indexed, ONE(0, 3, 18)) && !box.biased_calls);
+    /* rows and indices that change between two calls are read again */
+    st[20][1] = 0.25f;
+    CHECK(CALL(indexed, ONE(0, 6, 0)) && box.biased_calls == 1);
+    st[1][1] = -0.25f;
+    CHECK(CALL(indexed, ONE(0, 6, 0)) && !box.biased_calls);
+    CHECK(CALL(indexed, ONE(3, 3, 0)) && box.biased_calls == 1);
+    indices[3] = 1;
+    CHECK(CALL(indexed, ONE(3, 3, 0)) && !box.biased_calls);
+    st[1][1] = 1.0f;
+    /* the limits */
+    CHECK(CALL(arrays, ONE(0, 255, 0)) && box.biased_calls == 1);
+    CHECK(CALL(arrays, ONE(0, 258, 0)) && !box.biased_calls);
+    CHECK(CALL(indexed, ONE(0, PERIOD_INDICES, 0)) && box.biased_calls == 1);
+    CHECK(CALL(indexed, ONE(0, PERIOD_INDICES + 3u, 0)) && !box.biased_calls);
+#undef ONE
+#undef CALL
+#undef KEPT
+#undef TAKEN
+#undef FILL
+    memset(box.container, 0, sizeof(box.container));
+    drawing = NULL;
+    states[FS].u.fs.backend = f32;
+    poulsback_fragment_destroy(two);
+    poulsback_fragment_destroy(shared);
+    states[ELEMENTS] = elements_was;
+    c->vb_count = vb_count;
+}
+
+/* The map's pixels: random walls over part of one period of t, in perspective and cut by the near
+ * plane, each attribute iterated in F32 as a plane over w, read nearest from levels 0 to 3. Every
+ * pixel must read the texel that GL names, or its neighbour where the position is as near to their
+ * edge as USE's own read errs. */
+enum period_fault {
+    PERIOD_RIGHT,
+    PERIOD_LOW_WRAPS,  /* the unit wraps at the container's edge instead of clamping */
+    PERIOD_HIGH_BARE,  /* nothing repeats the level's last texel */
+    PERIOD_ONE_LONGER, /* the wall reaches one texel past what the scan saw */
+};
+struct wall_corner {
+    double x, y, z; /* the eye's, then the window's x and y */
+    float t, map;
+};
+struct wall_plane {
+    float a, b, c;
+};
+static struct wall_plane wall_plane(const struct wall_corner v[3], float p, float q, float r)
+{
+    const double x1 = v[1].x - v[0].x, y1 = v[1].y - v[0].y, x2 = v[2].x - v[0].x,
+                 y2 = v[2].y - v[0].y, d = x1 * y2 - x2 * y1, dq = (double)q - (double)p,
+                 dr = (double)r - (double)p, a = (dq * y2 - dr * y1) / d,
+                 b = (dr * x1 - dq * x2) / d;
+    return (struct wall_plane){(float)a, (float)b, (float)((double)p - a * v[0].x - b * v[0].y)};
+}
+static float wall_at(const struct wall_plane *p, unsigned x, unsigned y)
+{
+    return p->a * ((float)x + 0.5f) + p->b * ((float)y + 0.5f) + p->c;
+}
+static double wall_random(uint32_t *seed)
+{
+    *seed = *seed * 1664525u + 1013904223u;
+    return (double)(*seed >> 8) / 16777216.0;
+}
+/* The nearest texel at AT of a level of P texels, N of them the image's, for a unit that reads LOW
+ * texels below its coordinate. */
+static int wall_texel(float at, uint32_t p, uint32_t n, float low, enum period_fault fault)
+{
+    const int texel = (int)floorf(at * (float)p - low);
+    if (texel < 0)
+        return fault == PERIOD_LOW_WRAPS ? (int)p - 1 : 0;
+    return texel >= (int)n && fault != PERIOD_HIGH_BARE ? (int)n - 1 : texel;
+}
+struct wall_count {
+    unsigned pixels, wrong;
+};
+static struct wall_count period_walls(enum period_fault fault, float low)
+{
+    static const uint32_t sizes[] = {112, 72, 56, 24, 96, 100, 3, 250};
+    struct wall_count count = {0};
+    uint32_t seed = 535;
+    for (unsigned k = 0; k < 800; k++) {
+        const uint32_t n = sizes[k % ARRAY_SIZE(sizes)], p = period_pot(n),
+                       nk = MAX2(n >> (k / 8u % 4u), 1u), pk = MAX2(p >> (k / 8u % 4u), 1u);
+        const struct poulsback_fragment_texture texture = container_of_size(128, n);
+        /* near zero, or as far as the map goes */
+        const int most = k % 2u ? 4 : (int)(8192u / p) - 1,
+                  periods = (int)(wall_random(&seed) * (2.0 * most + 1.0)) - most;
+        const double a = floor(wall_random(&seed) * n) / n, b = wall_random(&seed);
+        const unsigned kind = (unsigned)(wall_random(&seed) * 4.0);
+        /* the whole period, from either end to a texel's edge, or anything */
+        double from = kind == 3u ? b : kind == 2u ? a : 0.0, to = kind == 1u ? a : 1.0;
+        if (wall_random(&seed) < 0.5) {
+            const double t = from;
+            from = to, to = t;
+        }
+        if (from == to)
+            continue;
+        float t[2] = {(float)(from + periods), (float)(to + periods)};
+        struct unit_map map;
+        CHECK(period_map(&texture, (unsigned[2]){PIPE_TEX_WRAP_REPEAT},
+                         (float[]){0.0f, MIN2(t[0], t[1])}, (float[]){1.0f, MAX2(t[0], t[1])},
+                         &map));
+        if (fault == PERIOD_ONE_LONGER)
+            t[t[1] > t[0]] += 1.0f / (float)n;
+        float scale, word;
+        memcpy(&scale, &map.scale[1], 4), memcpy(&word, &map.word[1], 4);
+        /* an upright wall between two points of the floor plan, part of it behind the eye */
+        const double ex[2] = {wall_random(&seed) * 6.0 - 3.0, wall_random(&seed) * 6.0 - 3.0},
+                     ez[2] = {wall_random(&seed) * 6.0 - 1.0, wall_random(&seed) * 6.0 + 0.2},
+                     ey[2] = {-0.2 - wall_random(&seed) * 2.0, 0.2 + wall_random(&seed) * 2.0};
+        struct wall_corner corner[4], cut[8];
+        for (unsigned i = 0; i < 4u; i++) {
+            const unsigned right = i == 1u || i == 2u, top = i >= 2u;
+            corner[i] =
+                (struct wall_corner){ex[right], ey[top], ez[right], t[top], t[top] * scale + word};
+        }
+        unsigned corners = 0;
+        for (unsigned i = 0; i < 4u; i++) {
+            const struct wall_corner *u = &corner[i], *v = &corner[(i + 1u) % 4u];
+            if (u->z >= 0.1)
+                cut[corners++] = *u;
+            if ((u->z >= 0.1) != (v->z >= 0.1)) {
+                const double f = (0.1 - u->z) / (v->z - u->z);
+                cut[corners++] = (struct wall_corner){
+                    u->x + f * (v->x - u->x), u->y + f * (v->y - u->y), 0.1,
+                    u->t + (float)f * (v->t - u->t), u->map + (float)f * (v->map - u->map)};
+            }
+        }
+        for (unsigned i = 0; i < corners; i++)
+            cut[i].x = 24.0 + 24.0 * cut[i].x / cut[i].z,
+            cut[i].y = 24.0 + 24.0 * cut[i].y / cut[i].z;
+        for (unsigned i = 2; i < corners; i++) {
+            const struct wall_corner v[3] = {cut[0], cut[i - 1u], cut[i]};
+            const double area =
+                (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
+            if (fabs(area) < 0.01)
+                continue;
+            const float w[3] = {1.0f / (float)v[0].z, 1.0f / (float)v[1].z, 1.0f / (float)v[2].z};
+            const struct wall_plane over = wall_plane(v, w[0], w[1], w[2]),
+                                    plain =
+                                        wall_plane(v, v[0].t * w[0], v[1].t * w[1], v[2].t * w[2]),
+                                    mapped = wall_plane(v, v[0].map * w[0], v[1].map * w[1],
+                                                        v[2].map * w[2]);
+            for (unsigned at = 0; at < 48u * 48u; at++) {
+                const unsigned x = at % 48u, y = at / 48u;
+                bool in = true;
+                for (unsigned j = 0; j < 3u; j++) {
+                    const struct wall_corner *q = &v[j], *s = &v[(j + 1u) % 3u];
+                    const double side =
+                        (s->x - q->x) * (y + 0.5 - q->y) - (s->y - q->y) * (x + 0.5 - q->x);
+                    in &= area > 0.0 ? side >= 0.0 : side <= 0.0;
+                }
+                if (!in)
+                    continue;
+                /* GL's position: where the pixel's ray meets the wall */
+                const double rx = (x + 0.5 - 24.0) / 24.0, ry = (y + 0.5 - 24.0) / 24.0,
+                             dx = ex[1] - ex[0], dz = ez[1] - ez[0],
+                             z = (ex[0] * dz - ez[0] * dx) / (rx * dz - dx),
+                             part = CLAMP((ry * z - ey[0]) / (ey[1] - ey[0]), 0.0, 1.0),
+                             exact = (double)t[0] + part * ((double)t[1] - (double)t[0]) - periods,
+                             texels = (double)n / p * pk;
+                const float inverse = 1.0f / wall_at(&over, x, y),
+                            use = wall_at(&plain, x, y) * inverse,
+                            direct = wall_at(&mapped, x, y) * inverse;
+                const int read = wall_texel(direct, pk, nk, low, fault),
+                          use_read = wall_texel((use - floorf(use)) * (float)((double)n / p) +
+                                                    1.0f / (128.0f * (float)p),
+                                                pk, nk, low, PERIOD_RIGHT),
+                          want = MIN2((int)floor((exact > 1.0 ? exact - 1.0 : exact) * texels),
+                                      (int)nk - 1);
+                /* the unit's step, the bias, and the coordinate's own error twice */
+                const double error = fabs((double)use - periods - exact) * texels,
+                             near = 1.0 / 64.0 + 1.0 / 128.0 + 2.0 * error, texel = exact * texels,
+                             edge = fabs(texel - floor(texel + 0.5));
+                count.pixels++;
+                CHECK(error < 0.1);
+                if (read < 0 || read >= (int)nk)
+                    count.wrong++; /* no texel of the level */
+                else if (edge > near && fabs(exact - 1.0) * texels > near)
+                    count.wrong += read != want || (fault == PERIOD_RIGHT && read != use_read);
+                else
+                    count.wrong += abs(read - want) > 1;
+            }
+        }
+    }
+    return count;
+}
+static void period_pixels(void)
+{
+    for (unsigned k = 0; k < 2u; k++) {
+        struct wall_count count[4];
+        for (unsigned fault = 0; fault < 4u; fault++)
+            count[fault] = period_walls((enum period_fault)fault, k ? 1.0f / 64.0f : 0.0f);
+        printf("period: %u pixels, %u wrong; planted faults: %u, %u and %u wrong\n",
+               count[0].pixels, count[0].wrong, count[1].wrong, count[2].wrong, count[3].wrong);
+        CHECK(count[0].pixels > 100000u && !count[PERIOD_RIGHT].wrong);
+        CHECK((!k || count[PERIOD_LOW_WRAPS].wrong) && count[PERIOD_HIGH_BARE].wrong &&
+              count[PERIOD_ONE_LONGER].wrong);
+    }
 }
 
 /* Coordinates of their own (docs/internals/mesa/resources.md#coordinates-of-their-own), through
@@ -4016,6 +4665,8 @@ int main(void)
     open_maps(c);
     box_scan();
     box_draws(c);
+    period_draws(c);
+    period_pixels();
     twin_draws(c);
     cover_draws(c, nir);
     fold_draws(c);

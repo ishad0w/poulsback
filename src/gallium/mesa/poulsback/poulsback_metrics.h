@@ -95,15 +95,16 @@ void poulsback_metrics_shadow_copy(uint64_t bytes);
 /* A colour level without target words, loaded into or stored from its stride image. */
 void poulsback_metrics_target_copy(uint64_t bytes);
 /* The verdict for UNITS fragment units
- * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box); VERTICES are those the scans
- * read. */
+ * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box and
+ * #npot-chain-within-one-period); VERTICES are those the scans read. */
 enum poulsback_metrics_box {
     POULSBACK_METRICS_BOX_TAKEN,
     POULSBACK_METRICS_BOX_PROGRAM, /* a read, the varying or the vertex program is not a copy */
     POULSBACK_METRICS_BOX_DATA,    /* an element format, divisor or buffer the scan cannot read */
     POULSBACK_METRICS_BOX_CAP,     /* more vertices than the scan reads */
     POULSBACK_METRICS_BOX_OUTSIDE,
-    POULSBACK_METRICS_BOX_LINK, /* the biased vertex program does not link */
+    POULSBACK_METRICS_BOX_LINK,     /* the biased vertex program does not link */
+    POULSBACK_METRICS_BOX_DECLINED, /* TAKEN before, and the call then drawn with the wrap */
     POULSBACK_METRICS_BOXES
 };
 void poulsback_metrics_box(enum poulsback_metrics_box, uint32_t units, uint32_t vertices);

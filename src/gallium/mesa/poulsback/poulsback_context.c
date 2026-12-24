@@ -958,6 +958,7 @@ struct gpu_call {
     uint64_t vertices;                         /* the loop cap's instances */
     uint32_t mask_slot;
     uint32_t box;    /* the units read inside their texel-centre box (box_units) */
+    uint32_t period; /* the container units read within one period (box_units) */
     uint32_t direct; /* the NPOT units whose reads drop the USE map (bias_slots) */
     bool depth_copy, color_flat, pair;
     bool open; /* an open draw: DRAWS are several GL calls' */
@@ -1023,6 +1024,17 @@ static bool first_draw_covers(struct poulsback_context *c, const struct gpu_call
     return poulsback_vertex_rect_corners(mode, xy, low, high, corner);
 }
 
+/* The backend refused FRAGMENT for an operation of CALL: what call_redrawn may draw it without. */
+static void fragment_declined(struct poulsback_context *c, const struct gpu_call *call,
+                              const struct poulsback_fragment *fragment)
+{
+    c->period_declined = call->period && !c->call_drawn;
+    if (c->period_declined)
+        poulsback_metrics_box(POULSBACK_METRICS_BOX_DECLINED, (uint32_t)util_bitcount(call->period),
+                              0);
+    c->twin_declined = fragment == c->bound[FS]->u.fs.twin_current;
+}
+
 /* One GPU draw of the index list INDICES. WHOLE: they are all of DRAW's, or a run from DRAW; a
  * covering first draw needs that. 1 drew it. -ERANGE: draw it in bands of band_rows rows. -E2BIG
  * with vertex_sliced: draw smaller slices. A capacity error or -EOPNOTSUPP appended nothing; any
@@ -1051,9 +1063,16 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
     bool declined = false, fatal = false;
     const bool cover =
         whole && !c->frame_cleared && c->color_load && first_draw_covers(c, call, draw);
-    int e = poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT,
-                                               poulsback_fragment_samplers(fragment) & ~pattern,
-                                               call->box, textures, &refusal, &capture);
+    int e = poulsback_context_textures_capture(
+        c, MESA_SHADER_FRAGMENT, poulsback_fragment_samplers(fragment) & ~pattern & ~call->period,
+        call->box, textures, &refusal, &capture);
+    if (!e && call->period) {
+        for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
+            if (call->period >> u & 1u)
+                memcpy(&textures[u], &c->period.t[u],
+                       poulsback_fragment_texture_bytes(&c->period.t[u]));
+        e = poulsback_context_texture_capture_share(&capture, &c->period.capture);
+    }
     if (!e && pattern)
         e = poulsback_context_stipple_capture(c, &textures[fs->u.fs.stipple_unit], &refusal,
                                               &capture);
@@ -1097,7 +1116,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
                               pair ? PIPE_FACE_FRONT : 0, &stencil, &dirty, &refusal);
         if (!g.fragment) {
             declined = true;
-            c->twin_declined = fragment == fs->u.fs.twin_current;
+            fragment_declined(c, call, fragment);
             e = -EOPNOTSUPP;
             break;
         }
@@ -1112,7 +1131,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
                                   PIPE_FACE_BACK, &stencil, &dirty, &refusal);
             if (!back) {
                 declined = true;
-                c->twin_declined = fragment == fs->u.fs.twin_current;
+                fragment_declined(c, call, fragment);
                 e = -EOPNOTSUPP;
                 break;
             }
@@ -1563,7 +1582,7 @@ static int run_draw(struct poulsback_context *c, const struct gpu_call *call,
             break;
     }
     /* a run partly drawn in bands keeps them: its parts are not drawn again */
-    if (result >= 0 || c->error || c->twin_declined || c->band_partial ||
+    if (result >= 0 || c->error || c->period_declined || c->twin_declined || c->band_partial ||
         !(poulsback_context_capacity(result) || (call->open && result == -EOPNOTSUPP)))
         return result;
     c->refusal = NULL;
@@ -1596,33 +1615,94 @@ static uint32_t coordinate_units(struct poulsback_context *c, enum mesa_prim mod
     return poulsback_fragment_samplers(fragment) & ~pattern & ~sprite_mask(c, mode);
 }
 
-/* The ones of UNITS (coordinate_units) read inside their texel-centre box over the call's DRAWS
- * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box), their coordinates' bias into BIAS,
- * the vertices read into *SCANNED. Filled triangles and points only: the end fragments of a line,
- * or of a polygon in LINE or POINT mode, lie up to half a pixel past its vertices (GL 2.1
- * 3.4.1). */
-static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_info *info,
-                          const struct pipe_draw_start_count_bias *draws, unsigned n,
-                          const struct poulsback_fragment *fragment, uint32_t units,
-                          const struct sgx535_vertex_tc *tc, uint32_t tc_count,
-                          struct poulsback_vertex_bias *bias, uint32_t *scanned)
+/* Vertices and, for each, indices that a draw's container read is worth. */
+#define PERIOD_VERTICES 256u
+#define PERIOD_INDICES (6u * PERIOD_VERTICES)
+/* The texels from zero that a coordinate read without USE may reach
+ * (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
+#define PERIOD_TEXELS 256.0
+
+/* A unit's coordinate as the vertex program gives it: s and t times SCALE plus WORD, F32. */
+struct unit_map {
+    uint32_t word[2], scale[2];
+};
+static void map_axis(struct unit_map *m, unsigned axis, float scale, float word)
 {
-    uint32_t ok = 0, readers[SGX535_FS_MAX_SAMPLERS] = {0}, size[SGX535_FS_MAX_SAMPLERS][2];
+    memcpy(&m->scale[axis], &scale, 4);
+    memcpy(&m->word[axis], &word, 4);
+}
+/* Whether the call has at most PERIOD_INDICES, so that a scan for their range stays short. */
+static bool few_indices(const struct pipe_draw_start_count_bias *draws, unsigned n)
+{
+    uint64_t indices = 0;
+    for (unsigned i = 0; i < n && indices <= PERIOD_INDICES; i++)
+        indices += draws[i].count;
+    return indices <= PERIOD_INDICES;
+}
+
+/* The map of a container T (poulsback_context_container_kept), whose axes the sampler wraps as WRAP
+ * has it, for coordinates from LOW to HIGH less whole periods; false where an axis that USE repeats
+ * reaches past one period, or any axis farther from zero than the unit reads exactly enough. An
+ * interpolated coordinate's rounding past either end of the one period reads the texel at that end:
+ * the words clamp below, the container repeats its last texel above. */
+static bool period_map(const struct poulsback_fragment_texture *t, const unsigned wrap[2],
+                       const float low[2], const float high[2], struct unit_map *m)
+{
+    const uint32_t size[2] = {t->width, t->height};
+    for (unsigned k = 0; k < 2u; k++) {
+        const double n = size[k], p = t->stored_size[k], scale = n / p;
+        double periods = 0.0, bias = 0.0;
+        if (t->form.wrap[k] == SGX535_FS_WRAP_REPEAT) {
+            periods = floor((double)low[k]);
+            if (!((double)high[k] <= periods + 1.0))
+                return false;
+            bias = 1.0 / 128.0; /* as SGX535_FS_CONSTANT_APRON has it */
+        } else if (wrap[k] == PIPE_TEX_WRAP_REPEAT) {
+            /* the unit wraps: any whole number, the one that brings the middle nearest to zero */
+            periods = floor(((double)low[k] + (double)high[k]) * 0.5);
+        }
+        /* past these periods the F32 sum's error nears the bias */
+        if (!(fabs(periods) * p <= 8192.0) ||
+            !(fabs((double)low[k] - periods) * n <= PERIOD_TEXELS) ||
+            !(fabs((double)high[k] - periods) * n <= PERIOD_TEXELS))
+            return false;
+        map_axis(m, k, (float)scale, (float)(bias / p - periods * scale));
+    }
+    return true;
+}
+
+/* The ones of UNITS (coordinate_units) that the call's DRAWS read without USE, their coordinates'
+ * maps into BIAS, the vertices read into *SCANNED: those inside their texel-centre box
+ * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box), and into *PERIOD the containers
+ * within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period). Filled
+ * triangles and points only: the end fragments of a line, or of a polygon in LINE or POINT mode,
+ * lie up to half a pixel past its vertices (GL 2.1 3.4.1). */
+static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_info *info,
+                          const uint8_t *modes, const struct pipe_draw_start_count_bias *draws,
+                          unsigned n, const struct poulsback_fragment *fragment, uint32_t units,
+                          const struct sgx535_vertex_tc *tc, uint32_t tc_count,
+                          struct poulsback_vertex_bias *bias, uint32_t *period, uint32_t *scanned)
+{
+    uint32_t ok = 0, contained = 0, readers[SGX535_FS_MAX_SAMPLERS] = {0};
     uint32_t read[SGX535_FS_MAX_SAMPLERS] = {0};
+    struct unit_map map[SGX535_FS_MAX_SAMPLERS];
     uint8_t slot[SGX535_FS_MAX_SAMPLERS];
     const struct pipe_rasterizer_state *rs = &c->bound[RASTER]->u.raster;
     const enum mesa_prim prim = u_reduced_prim(info->mode);
     memset(bias, 0, sizeof(*bias));
-    *scanned = 0;
+    *period = *scanned = 0;
     if (prim != MESA_PRIM_POINTS &&
         (prim != MESA_PRIM_TRIANGLES || rs->fill_front != PIPE_POLYGON_MODE_FILL ||
          rs->fill_back != PIPE_POLYGON_MODE_FILL))
         return 0;
     for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++) {
         struct poulsback_sampler_binding b;
+        const struct poulsback_fragment_texture *container = NULL;
+        uint32_t size[2] = {0};
         if (!(units >> u & 1u) ||
             poulsback_sampler_binding_peek(c->samplers, MESA_SHADER_FRAGMENT, u, &b) ||
-            !poulsback_context_box_texture(&b, &size[u][0], &size[u][1]))
+            (!poulsback_context_box_texture(&b, &size[0], &size[1]) &&
+             (c->period_off || !(container = poulsback_context_container_kept(c, &b)))))
             continue;
         const int location = poulsback_fragment_unit_varying(fragment, u, &readers[u]);
         const int input = location < 0 ? -1
@@ -1635,11 +1715,31 @@ static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_in
             poulsback_metrics_box(POULSBACK_METRICS_BOX_PROGRAM, 1, 0);
             continue;
         }
-        float low[2], high[2];
-        const int e = poulsback_vertex_input_bounds(c, info, draws, n, (unsigned)input,
-                                                    BOX_VERTICES, low, high, &read[u]);
-        if (e || !centres_inside(low[0], high[0], size[u][0]) ||
-            !centres_inside(low[1], high[1], size[u][1])) {
+        float low[2] = {0}, high[2] = {0};
+        int e = 0;
+        if (container && info->index_size && !few_indices(draws, n))
+            e = -E2BIG;
+        else
+            e = poulsback_vertex_input_bounds(c, info, draws, n, (unsigned)input,
+                                              container ? PERIOD_VERTICES : BOX_VERTICES, low, high,
+                                              &read[u]);
+        bool inside = !e;
+        if (inside && container) {
+            inside = period_map(container, (unsigned[]){b.sampler.wrap_s, b.sampler.wrap_t}, low,
+                                high, &map[u]);
+            /* GL reads a primitive that lies on the period's upper end from its lower */
+            for (unsigned k = 0; k < 2u && inside; k++)
+                if (container->form.wrap[k] == SGX535_FS_WRAP_REPEAT && low[k] < high[k] &&
+                    high[k] == floorf(high[k]))
+                    inside = !poulsback_vertex_input_level(c, info, modes, draws, n,
+                                                           (unsigned)input, k, high[k]);
+        } else if (inside) {
+            inside = centres_inside(low[0], high[0], size[0]) &&
+                     centres_inside(low[1], high[1], size[1]);
+            for (unsigned k = 0; k < 2u; k++)
+                map_axis(&map[u], k, 1.0f, 1.0f / (128.0f * (float)size[k]));
+        }
+        if (!inside) {
             poulsback_metrics_box(e == -E2BIG ? POULSBACK_METRICS_BOX_CAP
                                   : e         ? POULSBACK_METRICS_BOX_DATA
                                               : POULSBACK_METRICS_BOX_OUTSIDE,
@@ -1648,27 +1748,31 @@ static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_in
         }
         slot[u] = (uint8_t)t;
         ok |= 1u << u;
+        contained |= (container ? 1u : 0u) << u;
     }
-    /* Units that share a varying share its bias: all of them qualify at one size, or none. */
-    uint32_t box = 0;
+    if (!ok)
+        return 0;
+    /* Units that share a varying share its map: all of them qualify with one, or none. */
+    uint32_t taken = 0;
     for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++) {
         bool same = ok >> u & 1u && !(readers[u] & ~ok);
         for (uint32_t v = 0; same && v < SGX535_FS_MAX_SAMPLERS; v++)
-            same =
-                !(readers[u] >> v & 1u) || (size[v][0] == size[u][0] && size[v][1] == size[u][1]);
+            same = !(readers[u] >> v & 1u) || !memcmp(&map[v], &map[u], sizeof(map[u]));
         if (!same) {
             if (ok >> u & 1u)
                 poulsback_metrics_box(POULSBACK_METRICS_BOX_PROGRAM, 1, read[u]);
             continue;
         }
         *scanned += read[u];
-        const float x = 1.0f / (128.0f * (float)size[u][0]),
-                    y = 1.0f / (128.0f * (float)size[u][1]);
-        memcpy(&bias->word[slot[u]][0], &x, 4);
-        memcpy(&bias->word[slot[u]][1], &y, 4);
-        box |= 1u << u;
+        memcpy(bias->word[slot[u]], map[u].word, sizeof(map[u].word));
+        if (contained >> u & 1u) {
+            memcpy(bias->scale[slot[u]], map[u].scale, sizeof(map[u].scale));
+            bias->scaled |= 1u << slot[u];
+        }
+        taken |= 1u << u;
     }
-    return box;
+    *period = taken & contained;
+    return taken & ~contained;
 }
 
 /* The bias of an axis of SIZE texels in normalized coordinates
@@ -1848,18 +1952,35 @@ static void twin_refuse(struct poulsback_context *c, bool vertex)
     POULSBACK_TRACE("fs: coordinates of their own refused (%s), the program draws\n",
                     vertex ? "vertex link" : "fragment backend");
 }
-/* Whether the backend refused the call's twin variant before an operation of the call drew: the
- * caller then draws the call again with the program. Once something is drawn, a slice, a band or a
- * part of a run too, the refusal is the call's. */
-static bool twin_declined(struct poulsback_context *c)
+/* Whether the backend refused the call's fragment program before an operation of the call drew: the
+ * caller then draws the call again, with USE's reads of the containers or, where none was read
+ * without, with the bound program for its twin variant. Once something is drawn, a slice, a band or
+ * a part of a run too, the refusal is the call's. */
+static bool call_redrawn(struct poulsback_context *c)
 {
-    const bool declined = c->twin_declined;
-    c->twin_declined = false;
-    if (!declined || c->call_drawn)
+    const bool period = c->period_declined, twin = c->twin_declined;
+    c->period_declined = c->twin_declined = false;
+    if (!(period || twin) || c->call_drawn)
         return false;
     c->refusal = NULL;
-    twin_refuse(c, false);
+    if (period)
+        c->period_off = true;
+    else
+        twin_refuse(c, false);
     return true;
+}
+/* Takes the containers of PERIOD for every operation of the call: another unit's capture of the
+ * same texture may replace its copy between two of them. False: one is no container any more, or
+ * its capture failed; the draw then makes its program without. */
+static bool period_hold(struct poulsback_context *c, uint32_t period)
+{
+    const char *refusal;
+    bool held = !poulsback_context_texture_capture_release(&c->period.capture) &&
+                !poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT, period, 0, c->period.t,
+                                                    &refusal, &c->period.capture);
+    for (uint32_t u = 0; held && u < SGX535_FS_MAX_SAMPLERS; u++)
+        held = !(period >> u & 1u) || poulsback_context_container_direct(&c->period.t[u]);
+    return held;
 }
 /* False when a scale's dword is past the draw's constants. */
 static bool twin_scale(const struct poulsback_context *c, const struct poulsback_fragment *fragment,
@@ -1965,21 +2086,23 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             return gpu_draw(c, info, open, draws, n, depth_copy);
         }
     }
-    uint32_t scanned = 0, box = 0, biased = 0;
+    uint32_t scanned = 0, box = 0, period = 0, biased = 0;
     uint32_t linear_units = 0, covered_units = 0, direct_units = 0;
     const struct poulsback_frame_gpu_program *vertex = NULL;
     const uint32_t units = coordinate_units(c, info->mode, fragment);
     if (units) {
-        box = box_units(c, info, draws, n, fragment, units, tc, tc_count, &bias, &scanned);
-        if (scale.scaled) {
-            memcpy(bias.scale, scale.scale, sizeof(scale.scale));
-            bias.scaled = scale.scaled;
-        }
-        if (box)
+        box = box_units(c, info, open ? open->mode : NULL, draws, n, fragment, units, tc, tc_count,
+                        &bias, &period, &scanned);
+        /* a slot of a twin's own has no unit of these (poulsback_fragment_unit_varying) */
+        for (uint32_t t = 0; t < tc_count; t++)
+            if (scale.scaled >> t & 1u)
+                memcpy(bias.scale[t], scale.scale[t], sizeof(bias.scale[t]));
+        bias.scaled |= scale.scaled;
+        if (box | period)
             box_bias = bias;
         biased = bias_slots(c, fragment, units, tc, tc_count, &bias, &linear_units, &covered_units,
                             &direct_units);
-        if (box || biased || scale.scaled)
+        if (box || biased || bias.scaled)
             vertex = poulsback_vertex_shader_program_biased(vs->u.vs.gpu, components, tc, tcs,
                                                             clip_planes, forms, &bias);
     }
@@ -1992,13 +2115,19 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         poulsback_metrics_bias(POULSBACK_METRICS_BIAS_NONE,
                                (uint32_t)util_bitcount(linear_units & ~covered_units));
     }
-    if (!vertex && box && biased)
+    if (!vertex && (box | period) && biased)
         vertex = poulsback_vertex_shader_program_biased(vs->u.vs.gpu, components, tc, tcs,
                                                         clip_planes, forms, &box_bias);
-    if (box)
+    if (box | period)
         poulsback_metrics_box(vertex ? POULSBACK_METRICS_BOX_TAKEN : POULSBACK_METRICS_BOX_LINK,
-                              (uint32_t)util_bitcount(box), scanned);
-    box = vertex ? box : 0;
+                              (uint32_t)util_bitcount(box | period), scanned);
+    if (!vertex)
+        box = period = 0;
+    if (period && !period_hold(c, period)) {
+        poulsback_metrics_box(POULSBACK_METRICS_BOX_DECLINED, (uint32_t)util_bitcount(period), 0);
+        c->period_off = true;
+        return gpu_draw(c, info, open, draws, n, depth_copy);
+    }
     if (!vertex)
         vertex = poulsback_vertex_shader_program_biased(
             vs->u.vs.gpu, components, tc, tcs, clip_planes, forms, scale.scaled ? &scale : NULL);
@@ -2046,6 +2175,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
                                   .vertices = vertices,
                                   .mask_slot = mask_slot,
                                   .box = box,
+                                  .period = period,
                                   .direct = direct_units,
                                   .depth_copy = depth_copy,
                                   .color_flat = color_flat,
@@ -2087,7 +2217,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         }
         const int drawn = run_draw(c, &call, &draws[first], &run);
         run = (struct poulsback_index_plan){.parts = parts};
-        if (twin_declined(c)) {
+        if (call_redrawn(c)) {
             poulsback_vertex_indices_release(&indices);
             return gpu_draw(c, info, open, draws, n, depth_copy);
         }
@@ -2100,13 +2230,13 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             continue;
         }
         result = single_draw(c, &call, &draws[i], &indices, result, true);
-        if (twin_declined(c))
+        if (call_redrawn(c))
             return gpu_draw(c, info, open, draws, n, depth_copy);
         if (!sub_draw_passed(c, &call, result))
             return result;
     }
     const int drawn = run_draw(c, &call, &draws[first], &run);
-    if (twin_declined(c))
+    if (call_redrawn(c))
         return gpu_draw(c, info, open, draws, n, depth_copy);
     return sub_draw_passed(c, &call, drawn) ? 1 : drawn;
 }
@@ -2153,12 +2283,16 @@ static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *
     const uint64_t prepared = poulsback_metrics_clock();
     const int drawn = gpu_draw(c, info, open, draws, n, depth_copy);
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_VERTEX_GPU, prepared);
+    e = poulsback_context_texture_capture_release(&c->period.capture);
+    if (e)
+        return refuse(c, e);
     return drawn < 0 ? drawn : 0;
 }
 static void draw_end(struct poulsback_context *c, int e)
 {
     if (c->bound[FS])
         c->bound[FS]->u.fs.fold_current = c->bound[FS]->u.fs.twin_current = NULL;
+    c->period_off = false;
     c->scene_fragment = NULL;
     memset(&c->scene_samples, 0, sizeof(c->scene_samples));
     c->scene_color_format = 0;

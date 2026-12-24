@@ -605,6 +605,10 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
         bias = output_bias(bias, tc, tc_count, &aligned);
         mask = bias_mask(bias);
         scaled = bias->scaled;
+        /* a scaled coordinate is two MADs whatever its words: one layout for all of them */
+        for (uint32_t t = 0; t < tc_count; t++)
+            if (scaled >> t & 1u && !(tc[t].location & (SGX535_VERTEX_TWIN | SGX535_VERTEX_FROM_Z)))
+                mask |= UINT64_C(3) << 4u * t;
     }
     for (unsigned n = 0, i = vs->last; n < VARIANTS; n++, i = (i + 1u) % VARIANTS)
         if (same_layout(&vs->variant[i].layout, components, tc, tc_count, clip_planes, key, mask,
@@ -1705,6 +1709,19 @@ static void widen(const float *v, unsigned n, float *low, float *high)
     }
 }
 
+/* The vertices FIRST to LAST that D, which is not empty, can fetch; INDICES stays NULL without. */
+static bool draw_span(const struct pipe_draw_info *info, const struct pipe_draw_start_count_bias *d,
+                      const void **indices, int64_t *first, int64_t *last)
+{
+    uint32_t low = d->start, high = d->start + d->count - 1u;
+    struct pipe_resource *resource = NULL;
+    if (info->index_size && index_range(info, d, d->count, indices, &resource, &low, &high))
+        return false;
+    const int64_t bias = info->index_size ? d->index_bias : 0;
+    *first = (int64_t)low + bias, *last = (int64_t)high + bias;
+    return true;
+}
+
 int poulsback_vertex_input_bounds(struct poulsback_context *c, const struct pipe_draw_info *info,
                                   const struct pipe_draw_start_count_bias *draws, unsigned n,
                                   unsigned input, uint32_t cap, float low[2], float high[2],
@@ -1717,17 +1734,12 @@ int poulsback_vertex_input_bounds(struct poulsback_context *c, const struct pipe
         return -EOPNOTSUPP;
     for (unsigned i = 0; i < n; i++) {
         const struct pipe_draw_start_count_bias *d = &draws[i];
-        uint32_t lo = d->start, hi = d->start + d->count - 1u;
+        const void *indices = NULL;
+        int64_t first, last;
         if (!d->count)
             continue;
-        if (info->index_size) {
-            const void *indices = NULL;
-            struct pipe_resource *resource = NULL;
-            if (index_range(info, d, d->count, &indices, &resource, &lo, &hi))
-                return -EOPNOTSUPP;
-        }
-        const int64_t bias = info->index_size ? d->index_bias : 0;
-        const int64_t first = (int64_t)lo + bias, last = (int64_t)hi + bias;
+        if (!draw_span(info, d, &indices, &first, &last))
+            return -EOPNOTSUPP;
         if (last >= first && (uint64_t)(last - first) >= cap - *scanned)
             return -E2BIG;
         const uint8_t *rows = element_rows(c, element, first, last, 8u);
@@ -1741,6 +1753,65 @@ int poulsback_vertex_input_bounds(struct poulsback_context *c, const struct pipe
         *scanned += (uint32_t)(last - first + 1);
     }
     return 0;
+}
+
+bool poulsback_vertex_input_level(struct poulsback_context *c, const struct pipe_draw_info *info,
+                                  const uint8_t *modes,
+                                  const struct pipe_draw_start_count_bias *draws, unsigned n,
+                                  unsigned input, unsigned axis, float value)
+{
+    const struct pipe_vertex_element *element = float_xy_element(c, input);
+    for (unsigned i = 0; i < n; i++) {
+        const struct pipe_draw_start_count_bias *d = &draws[i];
+        const enum mesa_prim mode = modes ? (enum mesa_prim)modes[i] : info->mode;
+        const void *indices = NULL;
+        const uint8_t *rows = NULL;
+        int64_t from, to;
+        if (!d->count)
+            continue;
+        if (!element || !draw_span(info, d, &indices, &from, &to) ||
+            !(rows = element_rows(c, element, from, to, 8u)))
+            return true;
+        /* the last vertices, the newest in bit 0, and the first: set where the value is VALUE */
+        unsigned last = 0;
+        bool first = false;
+        for (unsigned k = 0; k < d->count; k++) {
+            const int64_t v =
+                indices ? (int64_t)poulsback_index_at(indices, info->index_size, d->start + k) +
+                              d->index_bias
+                        : from + k;
+            float at;
+            if (v < from || v > to) /* another thread wrote the index meanwhile */
+                return true;
+            memcpy(&at, rows + (uint64_t)(v - from) * element->src_stride + axis * 4u, sizeof(at));
+            last = last << 1 | (at == value);
+            first = k ? first : last;
+            bool level;
+            switch (info->primitive_restart ? MESA_PRIM_POINTS : mode) {
+            case MESA_PRIM_TRIANGLES:
+                level = k % 3u == 2u && (last & 7u) == 7u;
+                break;
+            case MESA_PRIM_TRIANGLE_STRIP:
+                level = (last & 7u) == 7u;
+                break;
+            case MESA_PRIM_TRIANGLE_FAN:
+            case MESA_PRIM_POLYGON:
+                level = k >= 2u && first && (last & 3u) == 3u;
+                break;
+            case MESA_PRIM_QUADS:
+                level = k % 4u == 3u && util_bitcount(last & 15u) >= 3;
+                break;
+            case MESA_PRIM_QUAD_STRIP:
+                level = k % 2u && util_bitcount(last & 15u) >= 3;
+                break;
+            default: /* with restart any vertex may be a primitive's first */
+                level = last & 1u;
+            }
+            if (level)
+                return true;
+        }
+    }
+    return false;
 }
 
 int poulsback_vertex_input_xy(struct poulsback_context *c, const struct pipe_draw_info *info,

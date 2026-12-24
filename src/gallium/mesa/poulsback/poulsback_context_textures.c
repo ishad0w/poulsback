@@ -239,6 +239,23 @@ int poulsback_context_texture_capture_release(struct poulsback_texture_capture *
     return 0;
 }
 
+int poulsback_context_texture_capture_share(struct poulsback_texture_capture *cap,
+                                            const struct poulsback_texture_capture *held)
+{
+    for (uint32_t i = 0; i < held->count; i++) {
+        struct poulsback_ws_image *image = held->image[i];
+        int e = image ? poulsback_ws_image_ref(image) : -EINVAL;
+        if (e)
+            return e;
+        if (!capture_hold(cap, held->resource[i], image, NULL, held->shadow[i],
+                          held->shadow_gen[i])) {
+            poulsback_ws_image_unref(image);
+            return -ENOSPC;
+        }
+    }
+    return 0;
+}
+
 int poulsback_context_texture_capture_adopt(struct poulsback_context *c,
                                             struct poulsback_texture_capture *cap)
 {
@@ -1683,6 +1700,18 @@ static uint32_t texture_cache_index(const struct pipe_resource *r)
     return (uint32_t)(((uintptr_t)r >> 6) ^ ((uintptr_t)r >> 12)) &
            (POULSBACK_TEXTURE_CACHE_SIZE - 1u);
 }
+/* Whether E is of B's texture, view and sampler. */
+static bool cache_entry_of(const struct poulsback_texture_cache_entry *e,
+                           const struct poulsback_sampler_binding *b)
+{
+    return e->valid && e->key.resource == b->resource &&
+           e->resource_serial == poulsback_resource_serial(b->resource) &&
+           e->key.target == b->target && e->key.format == b->format &&
+           e->key.first_level == b->first_level && e->key.last_level == b->last_level &&
+           e->key.first_layer == b->first_layer && e->key.last_layer == b->last_layer &&
+           !memcmp(e->key.swizzle, b->swizzle, sizeof(e->key.swizzle)) &&
+           sampler_equal(&e->key.sampler, &b->sampler);
+}
 static int binding_cache_lookup(struct poulsback_context *c,
                                 const struct poulsback_sampler_binding *b, bool box,
                                 struct poulsback_fragment_texture *t, const char **refusal,
@@ -1690,15 +1719,35 @@ static int binding_cache_lookup(struct poulsback_context *c,
 {
     const struct poulsback_texture_cache_entry *e =
         &c->texture_cache[texture_cache_index(b->resource)];
-    const uint64_t serial = poulsback_resource_serial(b->resource);
-    if (!e->valid || e->kept.box != box || e->key.resource != b->resource ||
-        e->resource_serial != serial || e->key.target != b->target || e->key.format != b->format ||
-        e->key.first_level != b->first_level || e->key.last_level != b->last_level ||
-        e->key.first_layer != b->first_layer || e->key.last_layer != b->last_layer ||
-        memcmp(e->key.swizzle, b->swizzle, sizeof(e->key.swizzle)) ||
-        !sampler_equal(&e->key.sampler, &b->sampler))
+    if (e->kept.box != box || !cache_entry_of(e, b))
         return 1;
     return cached_image_hold(cap, b->resource, &e->kept, t, refusal);
+}
+const struct poulsback_fragment_texture *
+poulsback_context_container_kept(const struct poulsback_context *c,
+                                 const struct poulsback_sampler_binding *b)
+{
+    if (!c->container_seen || !b->resource)
+        return NULL;
+    const struct poulsback_texture_cache_entry *e =
+        &c->texture_cache[texture_cache_index(b->resource)];
+    const struct poulsback_fragment_texture *t = &e->kept.t;
+    /* no LOD clamp or bias, which the words of a read without USE would lack */
+    return t->form.apron == SGX535_FS_APRON_CONTAINER && t->form.container_unit_lod == 3u &&
+                   t->form.wrap[0] != SGX535_FS_WRAP_MIRRORED &&
+                   t->form.wrap[1] != SGX535_FS_WRAP_MIRRORED && cache_entry_of(e, b)
+               ? t
+               : NULL;
+}
+bool poulsback_context_container_direct(struct poulsback_fragment_texture *t)
+{
+    if (t->form.apron != SGX535_FS_APRON_CONTAINER)
+        return false;
+    /* the words clamp each axis that USE would wrap */
+    t->form.apron = SGX535_FS_APRON_NONE;
+    t->form.container_unit_lod = 0;
+    memset(t->form.wrap, SGX535_FS_WRAP_HW, sizeof(t->form.wrap));
+    return true;
 }
 static uint32_t capture_find_colour(const struct poulsback_texture_capture *cap,
                                     const struct pipe_resource *r, uint32_t tex_handle,
@@ -1747,6 +1796,7 @@ static void unit_keep(struct poulsback_context *c, uint32_t u, uint32_t binds, b
         .t = *t,
     };
     unit_take(c, u, binds, b->resource, &kept);
+    c->container_seen |= t->form.apron == SGX535_FS_APRON_CONTAINER;
     struct poulsback_texture_cache_entry *e = &c->texture_cache[texture_cache_index(b->resource)];
     e->valid = true;
     e->resource_serial = poulsback_resource_serial(b->resource);

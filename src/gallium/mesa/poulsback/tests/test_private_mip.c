@@ -2240,6 +2240,86 @@ static void cached_capture_fresh(struct poulsback_context *c)
 }
 
 /* Capture the exact NPOT chain from the PrBoom trace, plus a rebased view. */
+/* One chain at two units through sampler objects, the first nearest and the second filtered: the
+ * second unit's capture replaces the container, for good, between two operations of one draw. The
+ * one that the draw holds is shared with each and keeps its words, its storage and its references. */
+static void held_container(struct poulsback_context *c, const struct pipe_resource *d)
+{
+    struct pipe_resource *r = c->base.screen->resource_create(c->base.screen, d);
+    CHECK(r);
+    struct pipe_sampler_state sampler = {.wrap_s = PIPE_TEX_WRAP_REPEAT,
+                                         .wrap_t = PIPE_TEX_WRAP_REPEAT,
+                                         .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                         .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
+                                         .max_lod = 1000.0f};
+    const struct pipe_sampler_view dview = {.target = PIPE_TEXTURE_2D,
+                                            .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                            .u.tex = {.last_level = d->last_level},
+                                            .swizzle_r = PIPE_SWIZZLE_X,
+                                            .swizzle_g = PIPE_SWIZZLE_Y,
+                                            .swizzle_b = PIPE_SWIZZLE_Z,
+                                            .swizzle_a = PIPE_SWIZZLE_W};
+    struct pipe_sampler_view *view[2] = {NULL};
+    void *state[2] = {NULL};
+    const unsigned live = multi_live;
+    for (unsigned u = 0; u < 2u; u++) {
+        sampler.min_img_filter = sampler.mag_img_filter =
+            u ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+        CHECK(!poulsback_sampler_state_create(c->samplers, &sampler, &state[u]));
+        CHECK(!poulsback_sampler_view_create(c->samplers, r, &dview, &view[u]));
+    }
+    CHECK(!poulsback_sampler_states_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 2, state));
+    CHECK(!poulsback_sampler_views_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 2, 0, view));
+
+    struct poulsback_texture_capture held = {0}, operation = {0};
+    struct poulsback_fragment_texture first[SGX535_FS_MAX_SAMPLERS] = {0},
+                                      now[SGX535_FS_MAX_SAMPLERS] = {0};
+    const char *why = NULL;
+    CHECK(!poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT, 1, 0, first, &why, &held));
+    CHECK(held.count == 1 && held.shadow[0] && first[0].form.apron == SGX535_FS_APRON_CONTAINER);
+    const uint32_t handle = first[0].handle;
+    const uint64_t va = c->texture_unit[0].kept.va;
+    for (unsigned n = 0; n < 2u; n++) { /* two operations */
+        CHECK(!poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT, 2, 0, now, &why,
+                                                  &operation));
+        CHECK(operation.count == 1 && now[1].form.apron != SGX535_FS_APRON_CONTAINER &&
+              operation.image[0] != held.image[0] && now[1].handle != handle);
+        CHECK(!poulsback_context_texture_capture_share(&operation, &held));
+        CHECK(operation.count == 2 && operation.image[1] == held.image[0] &&
+              operation.resource[1] == r && operation.shadow[1] &&
+              operation.shadow_gen[1] == held.shadow_gen[0]);
+        /* an image that the operation has already is not appended again */
+        CHECK(!poulsback_context_texture_capture_share(&operation, &held) && operation.count == 2);
+        CHECK(!poulsback_context_texture_capture_release(&operation) && !operation.count);
+        uint32_t same_handle = 0;
+        uint64_t same_va = 0;
+        CHECK(!poulsback_ws_image_gpu(held.image[0], &same_handle, &same_va) &&
+              same_handle == handle && same_va == va);
+    }
+    /* what an operation would capture by itself has no container any more */
+    CHECK(
+        !poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT, 1, 0, now, &why, &operation));
+    CHECK(now[0].form.apron != SGX535_FS_APRON_CONTAINER);
+    CHECK(!poulsback_context_texture_capture_release(&operation));
+    /* the texture keeps the replaced storage as a spare, which nothing rewrites while the draw
+     * holds it */
+    struct poulsback_ws_image *container = held.image[0];
+    CHECK(multi_live == live + 2u && !poulsback_ws_image_sole(container));
+    CHECK(!poulsback_context_texture_capture_release(&held) && !held.count);
+    CHECK(poulsback_ws_image_sole(container));
+
+    CHECK(!poulsback_sampler_views_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 0, 2, NULL));
+    CHECK(!poulsback_sampler_states_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 2,
+                                         (void *[2]){NULL, NULL}));
+    for (unsigned u = 0; u < 2u; u++) {
+        pipe_sampler_view_reference(&view[u], NULL);
+        CHECK(!poulsback_sampler_state_delete(c->samplers, state[u]));
+    }
+    poulsback_context_texture_units_release(c);
+    pipe_resource_reference(&r, NULL);
+    CHECK(multi_live == live - 1u);
+}
+
 static void stride_mip_linear_capture(int fd)
 {
     struct pipe_screen screen = {.caps = {.max_texture_lod_bias = 3.875f}};
@@ -2365,6 +2445,36 @@ static void stride_mip_linear_capture(int fd)
                   !sample.form.stride_levels && sample.form.apron != SGX535_FS_APRON_CONTAINER &&
                   (sample.words[1] >> 29) == SGX535_TEXTYPE_2D && capture.shadow[0] &&
                   c.texture_unit[0].kept.shadow && (sample.words[0] >> 21 & 63u) == 31u + first);
+        }
+        /* a draw within one period reads the kept container by the unit's own words: only at the
+         * unit's LOD, for the bound sampler, and never on an axis that USE mirrors */
+        {
+            struct poulsback_sampler_binding bound;
+            CHECK(!poulsback_sampler_binding_peek(c.samplers, MESA_SHADER_FRAGMENT, 0, &bound));
+            const struct poulsback_fragment_texture *kept =
+                poulsback_context_container_kept(&c, &bound);
+            struct poulsback_fragment_texture direct = sample;
+            CHECK((kept != NULL) == (scenario == 0 || scenario == 9));
+            CHECK(poulsback_context_container_direct(&direct) == (!single && !spatial));
+            if (kept) {
+                CHECK(!memcmp(kept, &sample, sizeof(sample)));
+                CHECK(!memcmp(direct.words, sample.words, sizeof(sample.words)) &&
+                      direct.form.apron == SGX535_FS_APRON_NONE &&
+                      !direct.form.container_unit_lod && !direct.form.wrap[0] &&
+                      !direct.form.wrap[1]);
+                bound.sampler.lod_bias = 0.5f;
+                CHECK(!poulsback_context_container_kept(&c, &bound));
+                bound.sampler.lod_bias = 0.0f;
+                CHECK(poulsback_context_container_kept(&c, &bound) == kept);
+                struct poulsback_fragment_texture *entry =
+                    (struct poulsback_fragment_texture *)kept;
+                entry->form.wrap[1] = SGX535_FS_WRAP_MIRRORED;
+                CHECK(!poulsback_context_container_kept(&c, &bound));
+                entry->form.wrap[1] = sample.form.wrap[1];
+                c.container_seen = false;
+                CHECK(!poulsback_context_container_kept(&c, &bound));
+                c.container_seen = true;
+            }
         }
         CHECK(!poulsback_context_texture_capture_release(&capture));
         /* Second capture hits the unit cache on POT before any update. */
@@ -2644,6 +2754,7 @@ static void stride_mip_linear_capture(int fd)
         poulsback_context_texture_units_release(&c);
         screen.resource_destroy(&screen, npot);
     }
+    held_container(&c, &d);
     poulsback_context_texture_units_release(&c);
     CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
     screen.resource_destroy(&screen, r);

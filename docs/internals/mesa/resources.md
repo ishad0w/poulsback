@@ -632,6 +632,48 @@ The view may start above level zero.
 Compiler and descriptor limits still apply; other formats and filters are under
 [level selection](#level-selection-on-stride-chains).
 
+##### NPOT chain within one period
+
+The texture unit repeats a container at its power-of-two edge, not at the texture's, so USE wraps
+the coordinate of a REPEAT axis whose size is not a power of two. A draw whose coordinates stay
+within one period has nothing to wrap: the vertex program scales them into the container, and the
+texture unit reads them as it reads any chain, before the fragment program starts.
+
+A draw of filled triangles or points reads a container so when all of these hold:
+
+- each axis clamps or repeats (MIRRORED_REPEAT keeps USE), and the sampler has neither a LOD bias nor
+  LOD clamps that cut the chain;
+- the coordinate is a varying that the vertex program copies from an attribute, and every read of the
+  varying is such a read with the same map;
+- over every vertex that the call can fetch, a REPEAT axis with a size N in a container of P texels
+  runs from a whole number k of periods to at most k + 1, both ends included; on an axis that the
+  unit repeats k is the whole number below the middle of the range, and 0 on one that clamps;
+- |k| P is at most 8192, and no coordinate less k lies farther than 256 texels from zero;
+- no triangle or point has that axis at k + 1 on every vertex, where GL reads the texel at k;
+- the call fetches at most 256 vertices, by at most 1536 indices.
+
+The map of such an axis is `u N / P + (1/128 - k N) / P`, on an axis that the unit repeats `u - k`.
+The 1/128 texel is the one USE adds ([above](#wrap-modes-and-filtering)). An interpolated coordinate
+may round past either end: below the first texel the sampler words clamp, and past the last one the
+container holds its copy, so the end's own texel is read. (A pixel centre exactly at k + 1, on a
+triangle's edge, also reads the last texel, where GL wraps to the first.)
+
+A coordinate that the pixel's data unit issues is less exact than one from USE, for a container as
+for any other texture. Runs on the GPU fit a perspective division good to about 2^-16 of the
+coordinate, and gradients from coordinates of 14 significant bits; both are inferred from the texels
+and levels read, no document gives them. The error grows with the coordinate, not with its fraction.
+So whole periods come off on every axis that repeats, and at 256 texels from zero the coordinate errs
+by some 1/256 texel and each end of a gradient by at most 1/64: at one texel a pixel the level is then
+within about 1/45 for one axis. Farther out USE reads.
+
+The CPU finds the range as for the [texel-centre box](#npot-repeat-inside-the-box), in rows read at
+each call, and the primitives' vertices only where the range ends at k + 1; a context that has read
+no container asks nothing. The call then takes its containers once and holds them for every
+operation it is split into: a filtered read of the same texture at another unit replaces the
+container for good. Where one cannot be taken any more, the wrap stays in USE for the whole call. So
+it does where the program with the unit's own reads is refused: each of them takes an iteration of
+the pixel PDS, while USE reads several units from one.
+
 #### Depth mip chains
 
 Mipmapped 1D and 2D Z16, Z24X8 and Z24S8 uploads use image-backed stride chains,
