@@ -864,6 +864,46 @@ static bool pairs_legal(const uint32_t *words, uint32_t count)
     return true;
 }
 
+/* The key's unorm refuses nothing: with every F32 varying of four components marked, a program that
+ * compiles without the marks still does, and links with EPILOGUE and with a blend and an alpha test
+ * wherever it did. A colour without a byte form is compiled in F32 under the same key. */
+static bool unorm_refuses_nothing(const char *name, const struct sgx535_fs_instruction *ir,
+                                  uint32_t n, const struct sgx535_fs_key *key,
+                                  const struct sgx535_fs_epilogue_key *epilogue)
+{
+    static struct sgx535_fs_program form[2];
+    static struct sgx535_fs_variant linked;
+    struct sgx535_fs_epilogue_key epilogues[] = {
+        *epilogue,
+        {.target = SGX535_FS_TARGET_B8G8R8A8,
+         .colormask = 15,
+         .blend = 1,
+         .rgb_src = SGX535_FS_SRC_ALPHA,
+         .rgb_dst = SGX535_FS_ONE_MINUS_SRC_ALPHA,
+         .alpha_src = SGX535_FS_ONE,
+         .alpha_dst = SGX535_FS_ONE_MINUS_SRC_ALPHA},
+        {.target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15, .alpha_test = 1},
+    };
+    struct sgx535_fs_key marked = *key, plain = *key;
+    plain.unorm = marked.unorm = 0;
+    for (unsigned v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
+        if (key->varying[v].components == 4 && !key->varying[v].packed)
+            marked.unorm |= (uint16_t)(1u << v);
+    if (sgx535_fs_compile(ir, n, &plain, &form[0]) != SGX535_FS_OK)
+        return true;
+    if (sgx535_fs_compile(ir, n, &marked, &form[1]) != SGX535_FS_OK) {
+        fprintf(stderr, "%s: only the F32 form compiles\n", name);
+        return false;
+    }
+    for (unsigned e = 0; e < sizeof(epilogues) / sizeof(*epilogues); e++)
+        if (sgx535_fs_link(&form[0], &epilogues[e], &linked) == SGX535_FS_OK &&
+            sgx535_fs_link(&form[1], &epilogues[e], &linked) != SGX535_FS_OK) {
+            fprintf(stderr, "%s: only the F32 form links with epilogue %u\n", name, e);
+            return false;
+        }
+    return true;
+}
+
 /* Compile, link and compare with the interpreter on ROUNDS random inputs. */
 static bool run(const char *name, const struct sgx535_fs_instruction *ir, uint32_t n,
                 const struct sgx535_fs_key *key, unsigned rounds, unsigned *seed)
@@ -883,6 +923,8 @@ static bool run(const char *name, const struct sgx535_fs_instruction *ir, uint32
         fprintf(stderr, "%s: link %d\n", name, status);
         return false;
     }
+    if (!unorm_refuses_nothing(name, ir, n, key, &opaque))
+        return false;
     if (!pairs_legal(body.words, body.instruction_count) ||
         !pairs_legal(variant.words, variant.instruction_count)) {
         fprintf(stderr, "%s: two branches or two pcoeff in one instruction pair\n", name);
@@ -10783,6 +10825,7 @@ static enum sgx535_fs_status texenv_link(const struct sgx535_fs_instruction *ir,
     static const struct sgx535_fs_epilogue_key opaque = {.target = SGX535_FS_TARGET_B8G8R8A8,
                                                          .colormask = 15};
     const enum sgx535_fs_status status = sgx535_fs_compile(ir, n, key, &body);
+    CHECK(unorm_refuses_nothing("texenv", ir, n, key, epilogue ? epilogue : &opaque));
     return status != SGX535_FS_OK ? status
                                   : sgx535_fs_link(&body, epilogue ? epilogue : &opaque, out);
 }

@@ -886,8 +886,24 @@ differs from it by one step on 128 of the 1.07e9 floats in [0, 1],
 those nearest `(k + .5) / 255`, which the double rounding packs one
 lower. Every `k / 255` is exact, and one step is within GL's precision.
 
-Gallium marks COL0 `unorm` while `clamp_vertex_color` holds (GL 2.1
-2.14.9 keeps a clamped colour at the framebuffer's precision).
+Gallium marks `unorm`:
+
+- COL0 while `clamp_vertex_color` holds (GL 2.1 2.14.9 keeps a clamped
+  colour at the framebuffer's precision);
+- a varying of four components that the vertex program copies unchanged
+  from an attribute of four normalized bytes, RGBA or BGRA
+  (`poulsback_vertex_shader_passed`). GL gives such a varying no reduced
+  precision, but its values lie in [0, 1], so the program's result keeps the
+  bounds above: one step for a product, two for a blended pixel, and more
+  under fog, an alpha test or a logic op. The attribute's format is the bound
+  vertex elements', so one program can hold both forms. A varying that is a
+  texture coordinate, is flat or carries another output in its fourth
+  component stays F32.
+
+The mark refuses no program: a colour without a byte form is compiled in F32
+under the same key. Each form is a body of its own among the four a program
+keeps, and the least recently drawn one gives way; each has its own
+[form without the alpha](#dead-alpha), which takes none of the four.
 
 #### Packed COL0
 
@@ -997,7 +1013,8 @@ clamps, an F32 COL0 and fog colours off the byte grid, the result is:
 
 - within one step of the F32 program and of GL for a colour of bytes
   (packed COL0, a uniform);
-- within two for an F32 COL0 packed first and for a chained colour (f's
+- within two for an F32 colour packed first (COL0 or a varying marked
+  `unorm`) and for a chained colour (f's
   byte, F's byte and the `sop2`'s rounding on top of the colour's own
   step);
 - the alpha is the form's without fog, byte for byte.

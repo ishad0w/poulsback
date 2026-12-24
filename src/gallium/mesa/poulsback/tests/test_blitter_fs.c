@@ -976,11 +976,158 @@ static void packed_col0_draws(void)
     compile_counts_end();
 }
 
-/* GL_COMBINE MODULATE with RGB_SCALE 2 as Mesa's fixed-function program gives it (the texel scaled
- * first, then times the other factor, each channel clamped): Quake's world (unit 0's GL_RGB texel
- * x unit 1's lightmap x 2, the alpha the lightmap's x the uniform colour's) takes the chained
- * colour word, two SOP2s, while the uniform lies in [0, 1], and the F32 program outside it; its
- * alias models (the texel x a smooth clamped COL0 x 2) pack COL0 and take one SOP2. */
+/* A varying that is a vertex attribute of four normalized bytes (poulsback_fragment_state.unorm)
+ * combines in bytes as COL0 does: the texel x VAR0. The attribute's format is the draw's:
+ * F32, bytes and F32 again each take their own body, an unchanged state the cached draw. A program
+ * drawn from both kinds of array in two states has a body for each of the four and compiles no
+ * more; a fifth evicts the oldest like any other. GUEST: VAR0's fourth dword
+ * carries another output (invariant_routing_slots), which bytes would clamp: the draw is the cached
+ * one. */
+static struct poulsback_fragment *byte_attribute_program(bool guest)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "bytes");
+    nir_def *zero = nir_imm_int(&b, 0), *in[11], *out;
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    for (unsigned k = 0; k < (guest ? 11u : 2u); k++)
+        in[k] = nir_load_interpolated_input(
+            &b,
+            guest && !k ? 3
+            : k == 10u  ? 1
+                        : 4,
+            32, bary, zero, .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_VAR0 + k, .num_slots = 1});
+    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+    tex->op = nir_texop_tex;
+    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    tex->coord_components = 2;
+    tex->dest_type = nir_type_float32;
+    tex->texture_index = tex->sampler_index = 0;
+    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_channels(&b, in[1], 3));
+    nir_def_init(&tex->instr, &tex->def, 4, 32);
+    nir_builder_instr_insert(&b, &tex->instr);
+    if (guest) {
+        for (unsigned k = 3; k < 10; k++)
+            in[2] = nir_fadd(&b, in[2], in[k]);
+        nir_terminate_if(&b, nir_flt_imm(&b, nir_fdot(&b, in[2], in[2]), 0.5));
+        in[0] = nir_vec4(&b, nir_channel(&b, in[0], 0), nir_channel(&b, in[0], 1),
+                         nir_channel(&b, in[0], 2), in[10]);
+    }
+    out = nir_fmul(&b, &tex->def, in[0]);
+    nir_store_output(&b, out, zero, .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "byte attribute");
+    const char *why = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &why);
+    ralloc_free(b.shader);
+    CHECK(f && !why);
+    return f;
+}
+static void byte_attribute_draws(void)
+{
+    static const uint64_t bytes = UINT64_C(1) << VARYING_SLOT_VAR0;
+    static const struct {
+        uint64_t unorm;
+        unsigned compiled;
+    } draws[] = {{0, 1}, {0, 0}, {bytes, 1}, {bytes, 0}, {0, 0}, {bytes << 1, 0}, {bytes, 0}};
+    float cb[8];
+    struct poulsback_fragment_texture t;
+    struct poulsback_fragment_state s;
+    const char *why = NULL;
+    uint64_t before[2], after[2];
+    cache_state(CHANGES, cb, &t, &s);
+    struct poulsback_fragment *f = byte_attribute_program(false);
+    uint32_t f32 = 0;
+    for (unsigned d = 0; f && d < ARRAY_SIZE(draws); d++) {
+        s.unorm = draws[d].unorm;
+        compile_counts(before);
+        const struct poulsback_frame_fragment *v = poulsback_fragment_draw(f, &s, &why);
+        compile_counts(after);
+        CHECK(v && !why && after[0] - before[0] == draws[d].compiled);
+        if (!d)
+            f32 = v ? v->instruction_count : 0;
+        /* four words packed, then one sop2 */
+        CHECK(v && f32 > 3u && v->instruction_count == (s.unorm & bytes ? 3u : f32));
+    }
+    poulsback_fragment_destroy(f);
+
+    f = byte_attribute_program(false);
+    for (unsigned k = 0; f && k < 14; k++) {
+        s.flat = k & 1u, s.unorm = k == 12u || k >> 1 & 1u ? bytes : 0;
+        s.frag_x = k == 12u ? 64 : 0;
+        compile_counts(before);
+        const struct poulsback_frame_fragment *v = poulsback_fragment_draw(f, &s, &why);
+        compile_counts(after);
+        /* 12 evicts state 0 of 8 to 11, which 13 does not draw */
+        CHECK(v && !why && after[0] - before[0] == (k < 4u || k == 12u) &&
+              v->instruction_count == (s.unorm ? 3u : f32));
+    }
+    poulsback_fragment_destroy(f);
+
+    f = byte_attribute_program(true);
+    if (!f)
+        return;
+    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+    cache_state(CHANGES, cb, &t, &s);
+    poulsback_fragment_tcs(f, tc);
+    CHECK(tc[0].location == VARYING_SLOT_VAR0 && tc[0].guest == VARYING_SLOT_VAR0 + 10 &&
+          tc[0].guest_component == 3u);
+    const struct poulsback_frame_fragment *plain = poulsback_fragment_draw(f, &s, &why);
+    s.unorm = bytes;
+    compile_counts(before);
+    CHECK(plain && !why && poulsback_fragment_draw(f, &s, &why) == plain);
+    compile_counts(after);
+    CHECK(after[0] == before[0]);
+    poulsback_fragment_destroy(f);
+    compile_counts_end();
+}
+
+/* poulsback_vertex_shader_passed: VAR0 is input 1 whole, and so is VAR1 of input 2; a component
+ * out of place, negated, a constant or another input's (VAR2 to VAR5) is no copy, and an input not
+ * asked for gives none. */
+static void vertex_passed_inputs(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "passed");
+    nir_def *in[3], *out[7];
+    for (unsigned k = 0; k < 3u; k++) {
+        nir_variable *v = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in");
+        v->data.location = VERT_ATTRIB_GENERIC0 + k;
+        v->data.driver_location = k;
+        in[k] = nir_load_var(&b, v);
+    }
+    nir_def *x = nir_channel(&b, in[1], 0), *y = nir_channel(&b, in[1], 1),
+            *z = nir_channel(&b, in[1], 2), *w = nir_channel(&b, in[1], 3);
+    out[0] = in[0];
+    out[1] = nir_vec4(&b, x, y, z, w);
+    out[2] = in[2];
+    out[3] = nir_vec4(&b, z, y, x, w);
+    out[4] = nir_vec4(&b, x, y, z, nir_fneg(&b, w));
+    out[5] = nir_vec4(&b, x, y, z, nir_imm_float(&b, 1.0f));
+    out[6] = nir_vec4(&b, x, y, z, nir_channel(&b, in[2], 3));
+    for (unsigned k = 0; k < ARRAY_SIZE(out); k++) {
+        nir_variable *v =
+            nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "out");
+        v->data.location = k ? VARYING_SLOT_VAR0 + (int)k - 1 : VARYING_SLOT_POS;
+        nir_store_var(&b, v, out[k], 0xf);
+    }
+    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+    const char *refusal = NULL;
+    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+    ralloc_free(b.shader);
+    CHECK(vs && !refusal);
+    if (!vs)
+        return;
+    static const uint64_t var0 = UINT64_C(1) << VARYING_SLOT_VAR0;
+    CHECK(poulsback_vertex_shader_passed(vs, 7u) == var0 * 3u);
+    CHECK(poulsback_vertex_shader_passed(vs, 2u) == var0);
+    CHECK(poulsback_vertex_shader_passed(vs, 4u) == var0 << 1);
+    CHECK(!poulsback_vertex_shader_passed(vs, 1u) && !poulsback_vertex_shader_passed(vs, 0));
+    CHECK(!poulsback_vertex_shader_passed(NULL, 7u));
+    poulsback_vertex_shader_destroy(vs);
+}
+
 /* UNIT's read at components COMPONENT and COMPONENT + 1 of LOCATION. */
 static nir_def *pair_texel(nir_builder *b, nir_def *bary, unsigned unit, unsigned location,
                            unsigned component)
@@ -1238,6 +1385,11 @@ static void invariant_routing_slots(void)
         poulsback_fragment_destroy(f);
     }
 }
+/* GL_COMBINE MODULATE with RGB_SCALE 2 as Mesa's fixed-function program gives it (the texel scaled
+ * first, then times the other factor, each channel clamped): Quake's world (unit 0's GL_RGB texel
+ * x unit 1's lightmap x 2, the alpha the lightmap's x the uniform colour's) takes the chained
+ * colour word, two SOP2s, while the uniform lies in [0, 1], and the F32 program outside it; its
+ * alias models (the texel x a smooth clamped COL0 x 2) pack COL0 and take one SOP2. */
 static void combine_scale_draws(void)
 {
     static const nir_shader_compiler_options options = {0};
@@ -10126,6 +10278,7 @@ int main(void)
     uniform_colour_turns();
     rg8_swap();
     packed_col0_draws();
+    byte_attribute_draws();
     combine_scale_draws();
     viewmodel_draws();
     fog_draws();
@@ -10175,6 +10328,7 @@ int main(void)
     vertex_register_modifier();
     vertex_color_clamp();
     vertex_point_size();
+    vertex_passed_inputs();
     vertex_select();
     vertex_adjacent_compares();
     vertex_loop_rounds();

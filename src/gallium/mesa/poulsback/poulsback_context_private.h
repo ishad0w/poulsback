@@ -68,6 +68,7 @@ struct state {
             struct pipe_vertex_element element[PIPE_MAX_ATTRIBS];
             uint8_t components[PIPE_MAX_ATTRIBS]; /* poulsback_vertex_element's */
             uint8_t bytes[PIPE_MAX_ATTRIBS];
+            uint32_t unorm8; /* the elements of unsigned normalized bytes */
         } ve;
         struct {
             struct poulsback_vertex_shader *gpu; /* NULL: refused, its draws are skipped */

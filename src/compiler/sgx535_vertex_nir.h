@@ -239,6 +239,8 @@ static inline enum sgx535_vertex_status sgx535_vertex_nir_link(
 /* The input whose components 0 and 1 a program without branches, registers or scratch passes
  * unchanged as output LOCATION's s and t, or -1. */
 int sgx535_vertex_nir_tc_input(const struct sgx535_vertex_nir_program *, uint16_t location);
+/* The input whose four components such a program passes unchanged as output LOCATION's, or -1. */
+int sgx535_vertex_nir_vec4_input(const struct sgx535_vertex_nir_program *, uint16_t location);
 /* The input whose components 0 and 1 such a program passes unchanged as POSITION's x and y, its z
  * and w F32 literals (their bits in ZW), or -1. */
 int sgx535_vertex_nir_position_input(const struct sgx535_vertex_nir_program *, uint32_t zw[2]);

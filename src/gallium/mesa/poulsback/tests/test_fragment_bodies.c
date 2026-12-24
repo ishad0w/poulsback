@@ -121,6 +121,8 @@ enum program {
     KILL,       /* MODULATE that discards by the texel's alpha */
     LIT,        /* a texel x COL0, a sum in its alpha: packed COL0 only without the alpha */
     COLUMN,     /* a texel x gl_FragCoord.x: a body for a target at another window column */
+    BYTES,      /* a texel x VAR0: bytes while the attribute behind VAR0 is bytes */
+    BYTES_LIT,  /* LIT of VAR0 */
     PROGRAMS
 };
 static nir_def *texel(nir_builder *b, nir_def *uv, unsigned unit)
@@ -148,8 +150,9 @@ static struct poulsback_fragment *create(enum program program)
     static const nir_shader_compiler_options options = {0};
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "bodies");
     nir_def *zero = nir_imm_int(&b, 0), *uv = varying(&b, 2, VARYING_SLOT_TEX0), *out;
-    nir_def *colour = program == COL0 || program == LIT
-                          ? varying(&b, 4, VARYING_SLOT_COL0)
+    nir_def *colour = program == COL0 || program == LIT ? varying(&b, 4, VARYING_SLOT_COL0)
+                      : program == BYTES || program == BYTES_LIT
+                          ? varying(&b, 4, VARYING_SLOT_VAR0)
                           : nir_load_uniform(&b, 4, 32, zero, .base = 4, .range = 4,
                                              .dest_type = nir_type_float32);
     nir_def *t0 = texel(&b, uv, 0);
@@ -174,7 +177,8 @@ static struct poulsback_fragment *create(enum program program)
         out = nir_ffma(&b, nir_replicate(&b, nir_channel(&b, t0, 1), 4), colour,
                        nir_fmul_imm(&b, t0, 0.375));
         break;
-    case LIT: {
+    case LIT:
+    case BYTES_LIT: {
         nir_def *alpha =
             nir_load_uniform(&b, 1, 32, zero, .base = 7, .range = 1, .dest_type = nir_type_float32);
         out = nir_fmul(&b, t0, colour);
@@ -203,7 +207,8 @@ static struct poulsback_fragment *create(enum program program)
     return f;
 }
 
-/* A draw's state: a target and epilogue, and a colour whose +0.0 channels choose the body. */
+/* A draw's state: a target and epilogue, and a colour whose +0.0 channels choose the body. VAR0
+ * comes from an attribute of bytes with every other colour. */
 enum epilogue {
     BGRA8,
     RGB8,
@@ -250,6 +255,7 @@ static const struct poulsback_fragment_state *state(struct draw *d, unsigned epi
         .clamped = epilogue != UNCLAMPED,
         .flat = epilogue == FLAT,
         .swap_rb = epilogue == SWAP_RB,
+        .unorm = colour & 1u ? UINT64_C(1) << VARYING_SLOT_VAR0 : 0,
         .frag_x = epilogue == WINDOW_X ? 512 : 0,
         .key = {.target = epilogue == BGRA8 || epilogue == RGB_MASK || epilogue == ALPHA_MASK
                               ? SGX535_FS_TARGET_B8G8R8A8
@@ -320,6 +326,10 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
     poulsback_fragment_draw(f, s, &why);
     CHECK(f->body[0].id && !f->body[1].id);
     whole = f->body[0];
+    whole.unorm = 0;
+    for (unsigned v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
+        if (s->unorm && f->ir.varying_location[v] == VARYING_SLOT_VAR0)
+            whole.unorm = (uint16_t)(1u << v);
     memset(whole.sampler, 0, sizeof(whole.sampler));
     for (unsigned u = 0; u < 3; u++)
         if (f->ir.sampler_mask >> u & 1u)
@@ -329,6 +339,14 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
     dead.alpha_dead = true;
     body_build(f, &dead);
     CHECK(!whole.refusal && !dead.refusal);
+    /* VAR0 combines in bytes where its attribute is bytes, under LIT only once the alpha is gone;
+     * a target with R and B exchanged has no such form */
+    if (program == BYTES || program == BYTES_LIT) {
+        const bool combines = whole.unorm && !s->swap_rb;
+        CHECK((dead.program.color_form != SGX535_FS_COLOR_FLOAT) == combines);
+        CHECK((whole.program.color_form != SGX535_FS_COLOR_FLOAT) ==
+              (combines && program == BYTES));
+    }
     const bool reads_alpha = key->alpha_test || key->blend || key->logic || key->stencil_pt ||
                              (key->target != SGX535_FS_TARGET_RGB8 && key->colormask & 8u);
     const bool shorter = dead.program.instruction_count < whole.program.instruction_count;

@@ -27,8 +27,9 @@
  * primitive, no vertex, a span past 32 bits); the context flags creation takes (robust buffer
  * access) and refuses; the message of a skipped draw or blit to GL's debug output, once per reason;
  * the units that the PDS reads without USE: NPOT images inside the texel-centre box (box_draws) and
- * containers within one period (period_draws); a call whose program is refused before anything of it
- * is drawn goes again without them; a part refused after others of its run are drawn is skipped
+ * containers within one period (period_draws), also as one program meets them with a colour of bytes
+ * or floats or with a derivative (period_meetings); a call whose program is refused before anything
+ * of it is drawn goes again without them; a part refused after others of its run are drawn is skipped
  * alone (split_after_refused);
  * a state change that bypasses ctx stops a self-check build; the buffer map hooks (an
  * unsynchronized map keeps the draw open unless it reads the buffer, any other ends it; no open
@@ -104,6 +105,7 @@ int fake_render_create(struct pipe_screen *, struct poulsback_ws_render **);
 int fake_vs_tc_input(const struct poulsback_vertex_shader *, uint16_t);
 uint64_t fake_vs_invariant(const struct poulsback_vertex_shader *);
 uint32_t fake_vs_flat_inputs(const struct poulsback_vertex_shader *);
+uint64_t fake_vs_passed(const struct poulsback_vertex_shader *, uint32_t);
 int fake_vs_position_input(const struct poulsback_vertex_shader *, float[2]);
 const struct poulsback_frame_gpu_program *
 fake_vs_program_biased(struct poulsback_vertex_shader *, const uint8_t[SGX535_VERTEX_INPUTS],
@@ -129,6 +131,7 @@ void fake_loop_truncated(const char *program);
 #define poulsback_vertex_shader_tc_input fake_vs_tc_input
 #define poulsback_vertex_shader_invariant fake_vs_invariant
 #define poulsback_vertex_shader_flat_inputs fake_vs_flat_inputs
+#define poulsback_vertex_shader_passed fake_vs_passed
 #define poulsback_vertex_shader_position_input fake_vs_position_input
 #define poulsback_vertex_shader_program_biased fake_vs_program_biased
 #define poulsback_sampler_binding_peek fake_binding_peek
@@ -212,6 +215,7 @@ void fake_loop_truncated(const char *program);
 #undef poulsback_vertex_shader_tc_input
 #undef poulsback_vertex_shader_invariant
 #undef poulsback_vertex_shader_flat_inputs
+#undef poulsback_vertex_shader_passed
 #undef poulsback_vertex_shader_position_input
 #undef poulsback_vertex_shader_program_biased
 #undef poulsback_sampler_binding_peek
@@ -504,9 +508,9 @@ int fake_textures_capture(struct poulsback_context *c, mesa_shader_stage stage, 
 int fake_vs_tc_input(const struct poulsback_vertex_shader *vs, uint16_t location)
 {
     (void)vs;
-    return location == VARYING_SLOT_TEX0   ? box.input[0]
-           : location == VARYING_SLOT_TEX1 ? box.input[1]
-                                           : -1;
+    return location == VARYING_SLOT_TEX0 || location == VARYING_SLOT_VAR4 ? box.input[0]
+           : location == VARYING_SLOT_TEX1                                ? box.input[1]
+                                                                          : -1;
 }
 void fake_metrics_box(enum poulsback_metrics_box k, uint32_t units, uint32_t vertices)
 {
@@ -537,6 +541,18 @@ uint64_t fake_vs_invariant(const struct poulsback_vertex_shader *vs)
 {
     (void)vs;
     return 0;
+}
+/* input I is output VAR(I) unchanged; the mask the last fragment draw took */
+static uint64_t drawn_unorm;
+/* the words of the program that the last fragment draw gave, 0 instructions: refused */
+struct drawn_program {
+    uint32_t count, words[2u * SGX535_FS_MAX_INSTRUCTIONS];
+};
+static struct drawn_program drawn;
+uint64_t fake_vs_passed(const struct poulsback_vertex_shader *vs, uint32_t inputs)
+{
+    (void)vs;
+    return (uint64_t)inputs << VARYING_SLOT_VAR0;
 }
 int fake_binding_peek(struct poulsback_sampler_bank *b, mesa_shader_stage stage, unsigned unit,
                       struct poulsback_sampler_binding *out)
@@ -2816,7 +2832,11 @@ const struct poulsback_frame_fragment *fake_fragment_draw(struct poulsback_fragm
         *refusal = "a changed form (test)";
         return NULL;
     }
+    drawn_unorm = st->unorm;
     const struct poulsback_frame_fragment *program = poulsback_fragment_draw(f, st, refusal);
+    drawn.count = program ? program->instruction_count : 0;
+    if (program)
+        memcpy(drawn.words, program->words, drawn.count * 8u);
     static struct poulsback_frame_fragment longer;
     if (!program || !fragment_instructions)
         return program;
@@ -3359,6 +3379,91 @@ static void period_level(struct poulsback_context *c, float (*st)[2])
     CHECK(calls == 7u * 256u && level > 256u && level < calls - 256u);
 }
 
+/* What a period read meets in one program: a texel at VAR4 times VAR2, plain (COLOUR), with VAR3's
+ * derivative added (SLOPE) or VAR4's own (OWN). */
+enum meeting { COLOUR, SLOPE, OWN, MEETINGS };
+static struct poulsback_fragment *meeting_fragment(enum meeting kind)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "meeting");
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *colour = nir_load_interpolated_input(
+        &b, 4, 32, bary, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_VAR2, .num_slots = 1});
+    nir_def *c = nir_fmul(&b, box_texel(&b, bary, 0, VARYING_SLOT_VAR4, 0), colour);
+    if (kind != COLOUR) {
+        nir_def *slope = nir_load_interpolated_input(
+            &b, 2, 32, bary, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+            .io_semantics = {.location = kind == OWN ? VARYING_SLOT_VAR4 : VARYING_SLOT_VAR3,
+                             .num_slots = 1});
+        c = nir_fadd(&b, c, nir_replicate(&b, nir_ddx(&b, nir_channel(&b, slope, 0)), 4));
+    }
+    nir_store_output(&b, c, nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    ralloc_free(b.shader);
+    CHECK(f && !refusal);
+    return f;
+}
+/* One call whose coordinates lie WITHIN one period or not and whose VAR2 is an attribute of BYTES or
+ * floats: whether it drew, its program into DRAWN. */
+static bool meeting_call(struct poulsback_context *c, float (*st)[2], bool within, bool bytes)
+{
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, 6, 0};
+    for (unsigned v = 0; v < 6; v++)
+        st[v][0] = (float)(v % 2u), st[v][1] = v % 2u ? within ? 1.0f : 1.5f : 0.0f;
+    c->bound[ELEMENTS]->u.ve.unorm8 = bytes ? 1u << 2 : 0;
+    reset(c);
+    drawn.count = 0; /* a draw that makes no program leaves none */
+    box.biased_calls = 0;
+    states[FS].u.fs.skipped = NULL;
+    const int ret = gpu_draw(c, &info, NULL, &d, 1, false);
+    CHECK(ret == (drawn.count ? 1 : -EOPNOTSUPP) && !c->error);
+    draw_end(c, 0);
+    states[FS].u.fs.skipped = NULL;
+    c->refusal = NULL;
+    c->bound[ELEMENTS]->u.ve.unorm8 = 0;
+    CHECK(got.draws == (drawn.count != 0));
+    return got.draws;
+}
+/* A program drawn within and beyond one period, from bytes and from floats, in any order, draws each
+ * time with the program that a new one gets. A derivative is taken only of a varying that the period
+ * read does not scale. */
+static void period_meetings(struct poulsback_context *c, float (*st)[2])
+{
+    static struct drawn_program want[4];
+    for (enum meeting kind = COLOUR; kind < MEETINGS; kind++) {
+        /* a derivative program reads no container that USE wraps; one that only clamps it does */
+        box.container[0] = container_of_size(128, 112);
+        if (kind == OWN)
+            box.container[0].form.wrap[1] = SGX535_FS_WRAP_HW;
+        for (unsigned s = 0; s < 4u; s++) {
+            struct poulsback_fragment *fresh = states[FS].u.fs.backend = meeting_fragment(kind);
+            const bool within = s & 1u, bytes = s & 2u;
+            CHECK(meeting_call(c, st, within, bytes) == (kind != SLOPE || within));
+            CHECK(box.biased_calls == (kind != OWN && within));
+            want[s] = drawn;
+            poulsback_fragment_destroy(fresh);
+        }
+        for (unsigned s = 0; s < 4u; s++)
+            for (unsigned o = 0; kind == COLOUR && o < s; o++)
+                CHECK(want[s].count != want[o].count ||
+                      memcmp(want[s].words, want[o].words, want[s].count * 8u));
+        struct poulsback_fragment *f = states[FS].u.fs.backend = meeting_fragment(kind);
+        for (uint32_t n = 0, r = 1; n < 400u; n++) {
+            r = r * 1103515245u + 12345u;
+            const unsigned s = r >> 16 & 3u;
+            meeting_call(c, st, s & 1u, s & 2u);
+            CHECK(drawn.count == want[s].count &&
+                  !memcmp(drawn.words, want[s].words, drawn.count * 8u));
+        }
+        poulsback_fragment_destroy(f);
+    }
+}
+
 /* Containers within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period): the
  * vertex program maps the coordinate and the PDS reads exactly when each axis that USE would wrap
  * stays within one period over every row the call can fetch; else the plain program and USE. */
@@ -3698,6 +3803,7 @@ static void period_draws(struct poulsback_context *c)
 #undef KEPT
 #undef TAKEN
 #undef FILL
+    period_meetings(c, st);
     memset(box.container, 0, sizeof(box.container));
     drawing = NULL;
     states[FS].u.fs.backend = f32;
@@ -5050,6 +5156,14 @@ int main(void)
     CHECK(got.draws == 3 && got.count[0] == 6u + 9u && got.count[1] == 6 && got.count[2] == 12);
     CHECK(frame_draws == 3 && c->run_extra == 2 && !flushes);
     same_as_alone(c, &polygons, calls, 6, 5);
+    /* the outputs that are byte attributes follow the bound elements, draw by draw */
+    CHECK(!drawn_unorm);
+    c->bound[ELEMENTS]->u.ve.unorm8 = 2u;
+    draw_call(c, &polygons, calls, 1);
+    CHECK(drawn_unorm == UINT64_C(2) << VARYING_SLOT_VAR0);
+    c->bound[ELEMENTS]->u.ve.unorm8 = 0;
+    draw_call(c, &polygons, calls, 1);
+    CHECK(!drawn_unorm);
 
     /* A run the stream cannot take (its 30 index bytes; each sub-draw's 12 or 18 fit): -ENOSPC
      * reclaims once per run, then its sub-draws go alone; -E2BIG reclaims nothing. */

@@ -1722,6 +1722,21 @@ int sgx535_vertex_nir_tc_input(const struct sgx535_vertex_nir_program *p, uint16
     return pair_input(p, p->output[o].source);
 }
 
+int sgx535_vertex_nir_vec4_input(const struct sgx535_vertex_nir_program *p, uint16_t location)
+{
+    const int o = output_of(p, location);
+    if (o < 0 || !straight_line(p) || p->output[o].written != 15u)
+        return -1;
+    const int input = pair_input(p, p->output[o].source);
+    for (unsigned k = 2; k < 4u; k++) {
+        const struct sgx535_vertex_source s = copied(p, p->output[o].source[k]);
+        if (s.kind != SGX535_VERTEX_ATTRIBUTE || s.negate || s.absolute ||
+            s.index != (uint32_t)input * 4u + k)
+            return -1;
+    }
+    return input;
+}
+
 int sgx535_vertex_nir_position_input(const struct sgx535_vertex_nir_program *p, uint32_t zw[2])
 {
     if (!p->has_position || !straight_line(p))

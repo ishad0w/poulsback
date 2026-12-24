@@ -800,6 +800,8 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
     struct poulsback_fragment_state state = *packed;
     uint32_t viewport[6], samplers = poulsback_fragment_samplers(fragment);
     state.invariant = poulsback_vertex_shader_invariant(c->bound[VS]->u.vs.gpu);
+    state.unorm =
+        poulsback_vertex_shader_passed(c->bound[VS]->u.vs.gpu, c->bound[ELEMENTS]->u.ve.unorm8);
     const enum mesa_prim prim = u_reduced_prim(info->mode);
     const bool sink = poulsback_context_depth_only(c) && c->scene_target == c->depth_only_sink;
     state.isp.vistest = counter;

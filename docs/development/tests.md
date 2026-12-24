@@ -1025,7 +1025,8 @@ A NIR/model comparison has host scope, separate from device execution or API con
 - the debug message of a skipped draw: once per reason, at most 16, none without a callback;
 - the parts of a run that is refused, unindexed lists apart from the runs between them;
 - the NPOT box route, and containers [within one
-  period](../internals/mesa/resources.md#npot-chain-within-one-period);
+  period](../internals/mesa/resources.md#npot-chain-within-one-period), also with a vertex colour of
+  bytes or floats, or a derivative, in the same program;
 - a call whose fragment program the backend refuses before anything is drawn: drawn again without the
   unit's own reads or the variant;
 - the linear coordinate bias route (its vertex words, and the NPOT units whose reads drop the USE
