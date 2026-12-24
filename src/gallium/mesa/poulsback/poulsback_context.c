@@ -421,7 +421,8 @@ static bool bound_components(const struct poulsback_context *c,
     return true;
 }
 
-static uint8_t unproj_mask(const struct poulsback_context *c)
+/* The projective units whose w the vertex program and its inputs make one. */
+static uint8_t unproj_find(const struct poulsback_context *c)
 {
     const struct state *fs = c->bound[FS];
     uint8_t components[SGX535_VERTEX_INPUTS];
@@ -429,6 +430,19 @@ static uint8_t unproj_mask(const struct poulsback_context *c)
         return 0;
     return poulsback_vertex_shader_tex_w_one_mask(c->bound[VS]->u.vs.gpu, components) &
            fs->u.fs.proj_mask;
+}
+/* unproj_find's answer, kept until one of the three states it reads is bound. */
+static uint8_t unproj_mask(struct poulsback_context *c)
+{
+    if (!c->unproj_known || POULSBACK_SELFCHECK) {
+        const uint8_t mask = unproj_find(c);
+        if (POULSBACK_SELFCHECK && c->unproj_known && mask != c->unproj_mask) {
+            fprintf(stderr, "poulsback: a kept unit projector mask is stale\n");
+            abort();
+        }
+        c->unproj_mask = mask, c->unproj_known = true;
+    }
+    return c->unproj_mask;
 }
 
 static void unproj_prepare(struct poulsback_context *c, enum mesa_prim mode)
@@ -455,8 +469,7 @@ static void unproj_prepare(struct poulsback_context *c, enum mesa_prim mode)
 
 /* The program a draw of MODE runs. fold_current and twin_current are set only while a draw is
  * prepared. */
-static struct poulsback_fragment *draw_fragment(const struct poulsback_context *c,
-                                                enum mesa_prim mode)
+static struct poulsback_fragment *draw_fragment(struct poulsback_context *c, enum mesa_prim mode)
 {
     const struct state *fs = c->bound[FS];
     if (stippled(c, mode))

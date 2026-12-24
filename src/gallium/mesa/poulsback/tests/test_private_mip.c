@@ -3855,6 +3855,28 @@ static void apron_shadow(int fd)
         b.resource = ro, b.last_level = 0;
         CHECK(poulsback_context_stride_bias_texture(&b, &bw, &bh) && bw == 32u && bh == 32u &&
               !poulsback_context_bias_texture(&b, &bw, &bh));
+        /* either axis off a power of two takes the NPOT rules, both on one neither */
+        for (unsigned k = 0; k < 2; k++) {
+            one.height0 = k ? 30u : 32u;
+            pipe_resource_reference(&ro, NULL);
+            ro = screen.resource_create(&screen, &one);
+            CHECK(ro);
+            b.resource = ro;
+            b.sampler.wrap_s = b.sampler.wrap_t = PIPE_TEX_WRAP_REPEAT;
+            CHECK(poulsback_context_box_texture(&b, &bw, &bh) == (k == 1u) &&
+                  !poulsback_context_bias_texture(&b, &bw, &bh));
+            b.sampler.wrap_s = b.sampler.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+            CHECK(poulsback_context_bias_texture(&b, &bw, &bh) == (k == 1u) &&
+                  !poulsback_context_box_texture(&b, &bw, &bh));
+            /* one axis of each wrap mode is neither's */
+            for (unsigned s = 0; s < 2; s++) {
+                b.sampler.wrap_s = s ? PIPE_TEX_WRAP_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+                b.sampler.wrap_t = s ? PIPE_TEX_WRAP_CLAMP_TO_EDGE : PIPE_TEX_WRAP_REPEAT;
+                CHECK(!poulsback_context_box_texture(&b, &bw, &bh) &&
+                      !poulsback_context_bias_texture(&b, &bw, &bh));
+            }
+        }
+        CHECK(bw == 32u && bh == 30u);
         pipe_resource_reference(&ro, NULL);
         pipe_resource_reference(&rc, NULL);
         pipe_resource_reference(&rp, NULL);

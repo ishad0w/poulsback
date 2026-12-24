@@ -797,6 +797,9 @@ struct poulsback_context {
         bool valid, ok;
         const char *refusal;
     } supported;
+    /* unproj_mask's answer, dropped when a VS, FS or ELEMENTS is bound */
+    bool unproj_known;
+    uint8_t unproj_mask;
     nir_shader *scene_fragment;
     struct poulsback_scene_sample_input scene_samples;
     uint32_t scene_color_format;

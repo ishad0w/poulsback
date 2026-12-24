@@ -1178,7 +1178,7 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
     uint32_t stride;
     const enum pipe_format format = util_format_linear(b->format);
     const bool mono = format == PIPE_FORMAT_R8_UNORM || format == PIPE_FORMAT_R8G8_UNORM;
-    if (!r || b->target != r->target ||
+    if (!r || s->wrap_s != wrap || s->wrap_t != wrap || b->target != r->target ||
         (b->target != PIPE_TEXTURE_2D && (!levels || b->target != PIPE_TEXTURE_RECT)) ||
         !poulsback_sampler_view_compatible(r->format, b->format) ||
         util_format_is_srgb(b->format) ||
@@ -1188,7 +1188,7 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
         b->first_level || b->first_layer || b->last_layer ||
         s->compare_mode != PIPE_TEX_COMPARE_NONE || s->unnormalized_coords ||
         s->max_anisotropy > 1 || s->min_img_filter != PIPE_TEX_FILTER_LINEAR ||
-        s->mag_img_filter != PIPE_TEX_FILTER_LINEAR || s->wrap_s != wrap || s->wrap_t != wrap)
+        s->mag_img_filter != PIPE_TEX_FILTER_LINEAR)
         return false;
     if (!poulsback_resource_texture(r, &layout)
             ? !levels || layout.type != SGX535_TEXTYPE_STRIDE ||
@@ -1199,22 +1199,21 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
     return true;
 }
 
-static bool npot(uint32_t width, uint32_t height)
+static bool npot(const struct pipe_resource *r)
 {
-    return (width & (width - 1u)) || (height & (height - 1u));
+    return r && ((r->width0 & (r->width0 - 1u)) || (r->height0 & (r->height0 - 1u)));
 }
 
 bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                    uint32_t *height)
 {
-    return unit_linear(b, PIPE_TEX_WRAP_REPEAT, false, width, height) && npot(*width, *height);
+    return npot(b->resource) && unit_linear(b, PIPE_TEX_WRAP_REPEAT, false, width, height);
 }
 
 bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                     uint32_t *height)
 {
-    return unit_linear(b, PIPE_TEX_WRAP_CLAMP_TO_EDGE, true, width, height) &&
-           npot(*width, *height);
+    return npot(b->resource) && unit_linear(b, PIPE_TEX_WRAP_CLAMP_TO_EDGE, true, width, height);
 }
 
 bool poulsback_context_stride_bias_texture(const struct poulsback_sampler_binding *b,
