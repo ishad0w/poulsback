@@ -870,8 +870,12 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
             sampler->wrap[k] = SGX535_WRAP_CLAMP_TO_EDGE;
             wrap_ok = true;
         }
-        /* A 2D one's border (and filtered GL_CLAMP) in USE; a container's wraps too, as the unit
-         * clamps at its corner level. */
+        /* A container's power-of-two axis is whole at every level: the unit wraps it. */
+        else if (container && (k ? b->resource->height0 == layout->height
+                                 : b->resource->width0 == layout->width))
+            wrap_ok = twiddled_wrap(wraps[k], nearest, &sampler->wrap[k]);
+        /* A 2D one's border (and filtered GL_CLAMP) in USE; a container's other axis wraps there
+         * too, as the unit wraps at the level's edge, past the texture's. */
         else
             wrap_ok =
                 (stride || container ||
@@ -889,7 +893,7 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
     if (bilinear)
         bilinear_form(sampler, t, layout->planes == 4 || padded_volume);
     /* USE takes GL's bias and clamps for a container, so its words have none. Clamps that leave the
-     * view whole let it keep the unit's LOD on axes the unit clamps (container_unit_lod). */
+     * view whole let it keep the unit's LOD on axes the unit wraps (container_unit_lod). */
     if (container) {
         color_lod(t, s, b->resource->screen);
         sampler->lod_bias = sampler->min_lod = 0.0f;

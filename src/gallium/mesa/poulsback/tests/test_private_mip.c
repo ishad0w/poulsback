@@ -2273,18 +2273,20 @@ static void stride_mip_linear_capture(int fd)
     poulsback_resource_context_init(&c.base);
     poulsback_context_state_init(&c);
     CHECK(!poulsback_sampler_bank_create(&c.base, &c.samplers));
-    /* scenario 8: a fractional MAX_LOD below the chain's end on the container, run before the
-     * filtered scenarios 6 and 7, which turn the chain's shadow to the resampled one for good */
-    uint32_t whole_clamp = 0;
-    for (unsigned n = 0; n < 9; n++) {
-        const unsigned scenario = n < 6 ? n : n == 6 ? 8 : n - 1;
+    /* scenario 8: a fractional MAX_LOD below the chain's end on the container; 9: the container
+     * under REPEAT on both axes. Both run before the filtered scenarios 6 and 7, which turn the
+     * chain's shadow to the resampled one for good */
+    uint32_t whole_clamp = 0, clamped = 0;
+    for (unsigned n = 0; n < 10; n++) {
+        const unsigned scenario = n < 6 ? n : n < 8 ? n + 2 : n - 2;
         const unsigned first = scenario == 1 || scenario == 7 ? 1 : 0;
         const bool single = scenario >= 2 && scenario <= 5;
         const bool spatial = scenario == 6 || scenario == 7;
         const unsigned native_level = scenario == 3 ? 7 : scenario >= 4 ? 3 : 0;
         const struct pipe_sampler_state sampler = {
-            .wrap_s = scenario == 7 ? PIPE_TEX_WRAP_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-            .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .wrap_s =
+                scenario == 7 || scenario == 9 ? PIPE_TEX_WRAP_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .wrap_t = scenario == 9 ? PIPE_TEX_WRAP_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE,
             .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
             .min_img_filter = spatial ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
             .mag_img_filter = spatial ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
@@ -2338,10 +2340,13 @@ static void stride_mip_linear_capture(int fd)
              * clamps in its constants, none in the words */
             const float lod[4] = {sampler.lod_bias, sampler.min_lod, sampler.max_lod, 3.875f};
             CHECK(!sample.form.stride_mip_linear && !sample.form.linear &&
-                  !sample.form.stride_levels && !sample.form.wrap[0] && !sample.form.wrap[1] &&
+                  !sample.form.stride_levels && !sample.form.wrap[0] &&
+                  /* T's 112 texels lie in 128: USE wraps them */
+                  sample.form.wrap[1] ==
+                      (scenario == 9 ? SGX535_FS_WRAP_REPEAT : SGX535_FS_WRAP_HW) &&
                   sample.form.apron == SGX535_FS_APRON_CONTAINER &&
                   sample.form.container_unit_lod ==
-                      (scenario == 0 ? 3u : 0u) && /* clamps leave it whole */
+                      (scenario == 0 || scenario == 9 ? 3u : 0u) && /* clamps leave it whole */
                   !memcmp(sample.color_lod, lod, sizeof(lod)) &&
                   (sample.words[1] >> 29) == SGX535_TEXTYPE_2D &&
                   sample.words[2] == pot_va + pot_layout.level_offset[first] && capture.shadow[0] &&
@@ -2349,7 +2354,9 @@ static void stride_mip_linear_capture(int fd)
             /* MIPMAPCLAMP (20:17) of the whole chain under a fractional MAX_LOD: USE's lambda
              * clamps it (to 2.5), not a view cut at level 2 */
             if (scenario == 0)
-                whole_clamp = sample.words[0] >> 17 & 15u;
+                whole_clamp = sample.words[0] >> 17 & 15u, clamped = sample.words[0];
+            /* the unit wraps S, whose 128 texels are the level's (REPEAT is mode 0) */
+            CHECK(scenario != 9 || sample.words[0] == (clamped & ~(7u << 6)));
             CHECK(scenario != 8 || (sample.words[0] >> 17 & 15u) == whole_clamp);
         } else {
             /* a filtered read resamples the chain's shadow, for good: its unit LOD a bias of

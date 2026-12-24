@@ -106,6 +106,14 @@ Outside flow up to seven USE reads are in flight on drc0 before one
 and a lane waits only while its own read is in flight. A shader whose
 held results exhaust the temporaries is refused, not waited earlier.
 
+The backend writes the registers of a read's coordinates, LOD and
+gradients again without a wait. Static evidence, not measured on a
+board, says that the unit takes them at issue and that only the result
+waits for the `wdf`. Coordinates staged in primary attributes are the
+exception: the backend waits for the reads under way before it writes
+them. A draw with two reads at computed coordinates, beside the same
+draw with a `wdf` between the reads, would test it.
+
 ### NIR lowering
 
 This section lists the NIR lowerings and the retry paths that adapt a
@@ -813,6 +821,11 @@ Sources are:
 
 - a direct U8X4 read with no swizzle, compare or decode (its texel dword
   holds the channels' bytes);
+- the same read of a container (`dword_read` in `fs_emit.c`): USE maps the
+  iterated coordinates and reads, and the texel is that dword in a temporary,
+  which the epilogue keeps (`color_temps`). Not a read with a bias in the
+  shader, one at computed coordinates or one of a texel that USE decodes; a
+  sampler's bias and a LOD clamp that cuts the view leave it a source;
 - a packed colour;
 - an F32 colour the key's `unorm` marks, which the epilogue packs first;
 - a vec4 uniform the key's `unorm_uniform` names
@@ -848,6 +861,21 @@ F32 colour).
 One `sop2` rounds `c t / 255` once, which is exact for byte inputs and within
 one step of the F32 program for an F32 colour. Measured on GMA 500 for every
 `sop2` selector and op on random bytes.
+
+That holds for a container's texel too: the coordinates, the read and the
+texel are the F32 program's bit for bit (`color_word_container`). What the
+rounding makes of a pixel is the same for a direct read and a container's.
+Beside the F32 program, in steps of 255:
+
+- one SOP2 of bytes: none;
+- an F32 colour between two bytes: one;
+- a form that rounds twice (three sources, a scale of 4 or 8): as the table
+  above says, with exact bytes too;
+- fog: one more;
+- a SRC_ALPHA, ONE_MINUS_SRC_ALPHA blend: the alpha's steps on top of the
+  colour's, so two for an F32 colour;
+- an alpha test: the whole pixel, where the step crosses the reference;
+- a logic op: up to 255, as it works on the bits.
 
 The packed SA word uses Mesa's `float_to_ubyte`, as the blend colour
 does. The F32 program's `PCKU8F32` (modelled as `lrint(c x 255)`)

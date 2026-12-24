@@ -186,7 +186,7 @@ static bool pack(struct linker *l, struct sgx535_use_operand dst, bool end)
     }
     if (p->color_form == SGX535_FS_COLOR_WORD)
         return fogged_word(l, in, dst, end);
-    /* a word whose src[2] is unset too adds the temporary to itself */
+    /* a word without a third source adds the temporary to itself */
     if (p->color_form == SGX535_FS_COLOR_CHAINED_WORD) {
         struct sgx535_use_instruction first = p->color_pre;
         if ((t = scratch(l)) < 0)
@@ -204,7 +204,7 @@ static bool pack(struct linker *l, struct sgx535_use_operand dst, bool end)
                 return false;
             first.dst = twice.dst;
         }
-        if (in.src[2].bank == none.bank && in.src[2].number == none.number)
+        if (!p->color_third)
             in.src[2] = first.dst;
         in.src[1] = first.dst;
         return fogged_word(l, in, dst, end);
@@ -875,6 +875,8 @@ enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *body,
     for (unsigned c = 0; c < 4; c++)
         if (body->color[c].bank == SGX535_USE_R)
             l.busy[body->color[c].number] = true;
+    for (unsigned t = 0; t < SGX535_FS_TEMPS; t++)
+        l.busy[t] |= body->color_temps >> t & 1u;
     if (body->writes_depth && body->depth.bank == SGX535_USE_R)
         l.busy[body->depth.number] = true;
     if (body->kill != NO_REG)
