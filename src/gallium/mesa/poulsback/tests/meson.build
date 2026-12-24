@@ -410,6 +410,15 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-disk-cache', poulsback_disk_cache_test, suite : 'poulsback')
+  # GL contexts on the published screen, one that lives through changes of state against new ones.
+  poulsback_texture_units_test = executable(
+    'poulsback-texture-units', ['test_texture_units.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-texture-units', poulsback_texture_units_test, suite : 'poulsback')
 
   # A GL context as above: a draw's rows leave Mesa's stream uploader alone.
   poulsback_row_uploads_test = executable(

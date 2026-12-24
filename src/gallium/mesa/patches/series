@@ -15,3 +15,6 @@ backbuffer-size-limit.patch
 glsl-cache-compile-key.patch
 disk-cache-damaged-entry.patch
 index-bounds.patch
+ff-program-draw-buffers.patch
+ff-program-lighting-pop.patch
+two-sided-program.patch

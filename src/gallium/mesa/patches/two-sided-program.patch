@@ -1,0 +1,33 @@
+Description: Upstream candidate (driver-agnostic): for a driver that lowers two-sided colour, choose the fragment shader again when glPopAttrib restores the enable of fixed-function lighting, when another vertex program brings another enable and when that of the vertex shaders changes.
+Forwarded: no
+--- a/src/mesa/main/enable.c
++++ b/src/mesa/main/enable.c
+@@ -1204,11 +1204,8 @@
+          if (ctx->VertexProgram.TwoSideEnabled == state)
+             return;
+          FLUSH_VERTICES(ctx, 0, GL_ENABLE_BIT);
+-         if (!ctx->st->screen->caps.two_sided_color) {
+-            /* TODO: this could be smaller, but most drivers don't get here */
+-            ST_SET_STATE3(ctx->NewDriverState, ST_NEW_VS_STATE,
+-                          ST_NEW_TES_STATE, ST_NEW_GS_STATE);
+-         }
++         if (!ctx->st->screen->caps.two_sided_color)
++            ST_SET_STATE(ctx->NewDriverState, ST_NEW_FS_STATE);
+          ST_SET_STATE(ctx->NewDriverState, ST_NEW_RASTERIZER);
+          ctx->VertexProgram.TwoSideEnabled = state;
+          break;
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -123,6 +123,12 @@
+        (!st->screen->caps.flatshade || !st->screen->caps.two_sided_color))
+       ST_SET_STATE(ctx->NewDriverState, ST_NEW_FS_STATE);
+ 
++   /* Vertex shaders and fixed-function lighting have a two-side enable each,
++    * and glPopAttrib restores the latter without _NEW_LIGHT_STATE.
++    */
++   if ((new_state & _NEW_PROGRAM) && !st->screen->caps.two_sided_color)
++      ST_SET_STATE(ctx->NewDriverState, ST_NEW_FS_STATE);
++
+    if (new_state & _NEW_PROJECTION &&
+        st_user_clip_planes_enabled(ctx))
+       ST_SET_STATE(ctx->NewDriverState, ST_NEW_CLIP_STATE);

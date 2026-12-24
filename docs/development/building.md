@@ -1290,6 +1290,9 @@ Each patch starts with a `Description` line and a `Forwarded` line:
 | `glsl-cache-compile-key.patch` | keys the on-disk cache's "this source compiled" record by stage, API, versions and options too, and fails the link when a compile it skipped fails there | no |
 | `disk-cache-damaged-entry.patch` | removes a damaged entry of the on-disk cache, so that it is written again | no |
 | `index-bounds.patch` | leaves out the index scan of a draw from client vertex arrays for a driver that does not read its result | no |
+| `ff-program-draw-buffers.patch` | makes the fixed-function fragment program again after a change of the draw buffers that `glClear` sees first | no |
+| `ff-program-lighting-pop.patch` | makes the fixed-function fragment program again after `glPopAttrib(GL_LIGHTING_BIT)` | no |
+| `two-sided-program.patch` | lets the fragment shader follow every change of two-sided colour | no |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1431,6 +1434,23 @@ read as `min_index` and `max_index`. Poulsback scans them itself, because Mesa p
 Feedback and selection, which Mesa draws on the CPU, still scan. So does Mesa's `u_vbuf` for client
 arrays of a vertex format that the driver lacks (half-float, double): it converts the vertices of one
 sub-draw at a time and now finds the range of each, where it was given the range of them all.
+
+`ff-program-draw-buffers.patch` (`src/mesa/main/state.c`). The generated fragment program depends on
+the number of draw buffers, which only `_NEW_BUFFERS` announces, and `glClear` consumes that flag.
+Upstream therefore draws with a program that writes no colour after a draw without colour buffers,
+another framebuffer or draw buffer and a clear, until something else asks for the program, as a
+texture change does there.
+
+`ff-program-lighting-pop.patch` (`src/mesa/main/attrib.c`). `glPopAttrib(GL_LIGHTING_BIT)` restores
+`GL_LIGHT_MODEL_COLOR_CONTROL`, which the generated fragment program depends on, but upstream asks for
+the vertex program alone. Behind a vertex shader the secondary colour then stays on or off.
+
+`two-sided-program.patch` (`src/mesa/main/enable.c`, `src/mesa/state_tracker/st_context.c`). The
+driver leaves the choice between front and back colour to Mesa (`caps.two_sided_color` is false), which
+puts it into the fragment shader. Upstream keeps the shader of the draw before in three cases:
+`glPopAttrib(GL_LIGHTING_BIT)` restores `GL_LIGHT_MODEL_TWO_SIDE`; a vertex shader and fixed-function
+lighting, which have an enable each, follow one another in front of the same fragment program; and
+`GL_VERTEX_PROGRAM_TWO_SIDE` changes. A texture change hides none of them.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line
