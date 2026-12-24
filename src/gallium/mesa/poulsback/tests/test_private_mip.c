@@ -7719,6 +7719,130 @@ static void sampled_shadow_fresh(int fd)
            (unsigned)UPDATES, (unsigned)FLIGHT, (unsigned)FLIGHT + 1u);
 }
 
+/* A texture whose copy has no memory is read without it for the rest of that frame, with no other
+ * request for memory, and the next frame's first draw makes the copy: an apron copy, a POT shadow
+ * and an NPOT chain's container, then an apron copy that a job samples when its texture changes.
+ * A chain refused its container alone takes no POT shadow, whose resampled texels would stay; one
+ * that USE cannot read by levels takes it, for its draw would be lost. */
+static void refused_copy_again(int fd)
+{
+    static const struct {
+        uint32_t w, h, last_level;
+        unsigned apron, refusals;
+        enum pipe_format format;
+    } cases[] = {{60, 40, 0, SGX535_FS_APRON_COPY, 100, PIPE_FORMAT_B8G8R8A8_UNORM},
+                 {64, 64, 0, SGX535_FS_APRON_NONE, 100, PIPE_FORMAT_B8G8R8A8_UNORM},
+                 {128, 112, 7, SGX535_FS_APRON_CONTAINER, 100, PIPE_FORMAT_B8G8R8A8_UNORM},
+                 {128, 112, 7, SGX535_FS_APRON_CONTAINER, 1, PIPE_FORMAT_B8G8R8A8_UNORM},
+                 {128, 112, 7, SGX535_FS_APRON_CONTAINER, 1, PIPE_FORMAT_B5G6R5_UNORM}};
+    static uint32_t texels[128 * 112];
+    struct pipe_screen screen = {.caps = {.max_texture_lod_bias = 3.875f}};
+    struct poulsback_resource_domain *domain;
+    struct poulsback_context c = {.base = {.screen = &screen,
+                                           .flush = rename_flush,
+                                           .sampler_view_destroy = destroy_sampler_view}};
+    multi_memory = memfd_create("poulsback-refused-copy", MFD_CLOEXEC);
+    CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 64 << 20));
+    multi_bo = true;
+    multi_next = multi_live = 0;
+    multi_end = 0;
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    poulsback_resource_context_init(&c.base);
+    poulsback_context_state_init(&c);
+    CHECK(!poulsback_sampler_bank_create(&c.base, &c.samplers));
+    c.frame = true;
+    for (unsigned i = 0; i < 128 * 112; i++)
+        texels[i] = 0xff000000u + i;
+    for (unsigned k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        const bool chain = cases[k].last_level != 0;
+        const struct pipe_box all = {
+            .width = (int)cases[k].w, .height = (int)cases[k].h, .depth = 1};
+        const unsigned filter = chain ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+        const struct pipe_sampler_state sampler = {
+            .wrap_s = PIPE_TEX_WRAP_REPEAT,
+            .wrap_t = PIPE_TEX_WRAP_REPEAT,
+            .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .min_img_filter = filter,
+            .mag_img_filter = filter,
+            .min_mip_filter = chain ? PIPE_TEX_MIPFILTER_LINEAR : PIPE_TEX_MIPFILTER_NONE,
+            .max_lod = 8};
+        struct pipe_resource *r = cpu_make(&screen, cases[k].format, cases[k].w, cases[k].h,
+                                           cases[k].last_level, PIPE_BIND_SAMPLER_VIEW);
+        const struct pipe_sampler_view d = {.target = PIPE_TEXTURE_2D,
+                                            .format = r->format,
+                                            .u.tex = {.last_level = r->last_level},
+                                            .swizzle_r = PIPE_SWIZZLE_X,
+                                            .swizzle_g = PIPE_SWIZZLE_Y,
+                                            .swizzle_b = PIPE_SWIZZLE_Z,
+                                            .swizzle_a = PIPE_SWIZZLE_W};
+        struct pipe_sampler_view *view = NULL;
+        void *state = NULL;
+        struct poulsback_fragment_texture without = {0}, again = {0}, with = {0};
+        cpu_write(&c.base, r, 0, &all, texels);
+        CHECK(!poulsback_sampler_state_create(c.samplers, &sampler, &state));
+        CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, &state));
+        CHECK(!poulsback_sampler_view_create(c.samplers, r, &d, &view));
+        CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &view));
+
+        for (unsigned round = 0; round < (cases[k].apron == SGX535_FS_APRON_COPY ? 2u : 1u);
+             round++) {
+            struct poulsback_ws_image *sampled = round ? c.frame_image[0] : NULL;
+            if (round) { /* a job samples the copy, so the write asks for storage of its own */
+                CHECK(sampled && c.frame_texture_count == 1);
+                job_hold(sampled, true);
+                rename_next_frame(&c);
+                texels[0] ^= 0xffu;
+                cpu_write(&c.base, r, 0, &all, texels);
+            }
+            const unsigned before = multi_next;
+            multi_create_refusals = cases[k].refusals;
+            rename_draw(&c, &without);
+            const unsigned left = multi_create_refusals;
+            CHECK(left < cases[k].refusals && without.form.apron == SGX535_FS_APRON_NONE);
+            if (r->format != PIPE_FORMAT_B8G8R8A8_UNORM) {
+                CHECK(multi_next == before + 1u); /* the POT shadow */
+                break;
+            }
+            CHECK(multi_next == before && c.frame_texture_count == 1 &&
+                  poulsback_resource_current_image(r, c.frame_image[0]));
+            /* the frame's other draws read it the same way, from a unit's words or, after another
+             * binding, from the texture's */
+            rename_draw(&c, &again);
+            CHECK(!memcmp(&again, &without, sizeof(again)));
+            pipe_resource_reference(&c.texture_unit[0].resource, NULL);
+            rename_draw(&c, &again);
+            CHECK(!memcmp(&again, &without, sizeof(again)));
+            CHECK(multi_create_refusals == left && c.frame_texture_count == 1);
+
+            multi_create_refusals = 0;
+            rename_next_frame(&c);
+            const unsigned made = multi_next;
+            rename_draw(&c, &with);
+            CHECK(multi_next == made + 1u && with.form.apron == cases[k].apron);
+            CHECK(with.handle != without.handle &&
+                  memcmp(with.words, without.words, sizeof(with.words)));
+            rename_next_frame(&c);
+            memset(&again, 0, sizeof(again)); /* a capture writes only the words a texture has */
+            rename_draw(&c, &again);
+            CHECK(multi_next == made + 1u && !memcmp(&again, &with, sizeof(again)));
+            CHECK(!c.error && !poulsback_resource_domain_error(domain));
+            if (round)
+                job_hold(sampled, false);
+        }
+        rename_next_frame(&c);
+        rename_unbind(&c, &view, state);
+        screen.resource_destroy(&screen, r);
+    }
+    c.frame = false;
+    CHECK(!poulsback_context_textures_release(&c));
+    CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
+    multi_bo = false;
+    CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !close(multi_memory));
+    multi_memory = -1;
+    puts("refused copy: a texture without memory for its copy is read without it until the frame "
+         "ends, the next frame makes the copy");
+}
+
 static uint32_t box_seed = 0x7e57b0c5u;
 static uint32_t box_rand(void)
 {
@@ -14881,6 +15005,7 @@ int main(void)
     cpu_blits(fd);
     sampled_write_rename(fd);
     sampled_shadow_fresh(fd);
+    refused_copy_again(fd);
     sampled_shadow_retire(fd);
     shadow_box_refresh(fd);
     shadow_spares(fd);

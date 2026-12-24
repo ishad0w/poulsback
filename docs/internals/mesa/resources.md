@@ -327,6 +327,16 @@ the shadow, else in a copy of it.
 That copy is one memcpy between the two maps, both open at once (one CPU access per image). A POT
 stride image's rows go from its own map into the shadow, with no staging.
 
+A shadow or copy that no memory is found for is not given up for good. The draw reads the texture
+without it, by the USE forms below, and so do the frame's other draws, whose words are kept: asking
+again would read the whole texture through the CPU at each of them. The end of the frame drops
+those words, and the next frame's first draw asks again.
+
+A nearest-filtered NPOT chain refused its container is read by its stride levels where USE has that
+form (BGRA8), and takes no POT shadow in its place: one that stands keeps the container away, and
+its texels are resampled. A chain of another format takes the shadow, as its draw would be refused
+without one, and keeps it.
+
 ## Surface and sampler ownership
 
 This section covers who owns sampler and view objects, which format

@@ -140,6 +140,7 @@ struct poulsback_texture_capture {
     struct poulsback_ws_depth *depth[POULSBACK_OPERATION_TEXTURES];
     bool shadow[POULSBACK_OPERATION_TEXTURES]; /* the image is the resource's POT or apron copy */
     uint64_t shadow_gen[POULSBACK_OPERATION_TEXTURES];
+    bool no_memory; /* a form was chosen because memory for the resource's copy was refused */
 };
 /* Whether B is an NPOT one-level 2D BGRA8 or BGRX8 stride image under REPEAT and LINEAR, which a
  * draw that stays inside the texel-centre box reads without its apron copy or USE
@@ -869,6 +870,9 @@ struct poulsback_context {
         struct poulsback_sampler_binding key;
         struct poulsback_texture_kept kept;
     } texture_cache[POULSBACK_TEXTURE_CACHE_SIZE];
+    /* Some of these words read a texture without the copy it had no memory for: they last until the
+     * frame ends, and the next frame asks for the copy again. */
+    bool texture_no_memory;
     /* The last draw's packed fragment state and frame shape at state SERIAL; OK: it has a form. */
     struct poulsback_packed_state {
         bool valid, ok, flat;
