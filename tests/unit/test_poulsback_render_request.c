@@ -5,7 +5,8 @@
  * a convolution filter is fb's, with every pixmap open to the CPU, whatever EXA would make of its
  * formats, repeat and size; one with a nearest, bilinear or fast filter stays EXA's. EXA's stand-in
  * takes the shortcuts of the server's exaComposite, which looks at no filter: a copy, a tile or a
- * fill with the source's texels, and no repeat where the rectangle lies inside the source. */
+ * fill with the source's texels, and no repeat where the rectangle lies inside the source. It tiles
+ * a window its position off unless the driver refuses the copies, which a copy must not lose. */
 #include "poulsback_render.c"
 
 static unsigned long checks;
@@ -132,6 +133,13 @@ static void exa_composite(CARD8 op, PicturePtr src, PicturePtr mask, PicturePtr 
     (void)op, (void)mask, (void)mx, (void)my;
     by_exa++;
     CHECK(!d->pixmap.devPrivate.ptr);
+    const Bool inside =
+        sx + width <= src->pDrawable->width && sy + height <= src->pDrawable->height;
+    if (src->repeat && !inside && pb.copies != POULSBACK_COPIES_NONE) {
+        sx -= dst->pDrawable->x;
+        sy -= dst->pDrawable->y;
+    }
+    CHECK(!inside || pb.copies != POULSBACK_COPIES_NONE);
     for (int y = 0; y < height; y++)
         for (int x = 0; x < width; x++)
             d->bits[(dy + y) * SIZE + dx + x] = grey(texel(src, sx + x, sy + y));
@@ -156,6 +164,7 @@ static struct surface *surface(struct surface *s, uint32_t format, int width, in
 }
 
 static struct surface source, second, target, alpha;
+static int window_x, window_y; /* the target's place on the screen */
 
 /* Draws SOURCE with FILTER into a target of FORMAT and checks who drew it and every pixel. */
 static void request(int op, uint32_t format, int filter, Bool repeat, int size, PicturePtr mask,
@@ -163,6 +172,8 @@ static void request(int op, uint32_t format, int filter, Bool repeat, int size, 
 {
     PicturePtr src = &surface(&source, PICT_a8r8g8b8, size, size)->picture;
     surface(&target, format, SIZE, SIZE);
+    target.pixmap.drawable.x = (short)window_x;
+    target.pixmap.drawable.y = (short)window_y;
     src->filter = filter;
     src->filter_params = kernel;
     src->filter_nparams = 5;
@@ -180,6 +191,7 @@ static void request(int op, uint32_t format, int filter, Bool repeat, int size, 
     /* and hidden from the CPU again */
     CHECK(!source.pixmap.devPrivate.ptr && !target.pixmap.devPrivate.ptr);
     CHECK(!mask || !((PixmapPtr)mask->pDrawable)->devPrivate.ptr);
+    CHECK(pb.copies == POULSBACK_COPIES_EQUAL);
 }
 
 int main(void)
@@ -198,6 +210,14 @@ int main(void)
             request(PictOpSrc, formats[d], filters[f], TRUE, 1, NULL, 0, 6); /* a fill */
             request(PictOpOver, formats[d], filters[f], FALSE, SIZE, NULL, 1, 6);
         }
+    for (unsigned at = 0; at < 4; at++) {
+        window_x = at & 1 ? 5 : 0;
+        window_y = at & 2 ? 3 : 0;
+        request(PictOpSrc, PICT_x8r8g8b8, PictFilterNearest, TRUE, 4, NULL, 1, 6);
+        request(PictOpSrc, PICT_x8r8g8b8, PictFilterNearest, TRUE, SIZE, NULL, 1, 6);
+        request(PictOpSrc, PICT_x8r8g8b8, PictFilterNearest, FALSE, SIZE, NULL, 1, 6);
+    }
+    window_x = window_y = 0;
     /* a kernel whose sum is not one changes a fill's colour */
     kernel[3] = 1 << 13;
     request(PictOpSrc, PICT_x8r8g8b8, PictFilterConvolution, TRUE, 1, NULL, 0, 6);

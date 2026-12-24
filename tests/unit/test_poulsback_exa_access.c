@@ -871,6 +871,9 @@ static void check_cpu_copies(struct poulsback *pb)
 
     CHECK(!driver->PrepareCopy(&src, &dst, 1, 1, GXxor, ~0ul));
     CHECK(!driver->PrepareCopy(&src, &dst, 1, 1, GXcopy, 0xff));
+    pb->copies = POULSBACK_COPIES_NONE;
+    CHECK(!driver->PrepareCopy(&src, &dst, 1, 1, GXcopy, ~0ul));
+    pb->copies = POULSBACK_COPIES_EQUAL;
     CHECK(driver->PrepareCopy(&dst, &dst, 1, 1, GXcopy, ~0ul)); /* EXA doubles a tile */
     driver->Copy(&dst, 0, 0, 0, 1, BIG_W, BIG_H - 1);
     driver->DoneCopy(&dst);

@@ -46,6 +46,10 @@ A request whose source or mask has a convolution filter goes to fb before EXA se
 look at the filter: it would copy such a source, tile with it or fill with its one texel. The log's
 *Render shapes* line counts these requests too.
 
+EXA draws a Src of a Normal-repeating tile onto a window by its tiled fill, a window's position off.
+For a window away from the screen's origin the DDX refuses the copies of that fill, so the request
+goes to the composite below or to fb.
+
 The same builder holds the video sources of [Xv](#xv): planar YUV, NV12 and packed YUY2 and UYVY
 decoded from limited range, BT.601 or BT.709, to opaque RGB (Src, no mask, Pad).
 

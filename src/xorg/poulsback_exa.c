@@ -707,8 +707,9 @@ static Bool PrepareCopy(PixmapPtr src, PixmapPtr dst, int xdir, int ydir, int al
     poulsback_exa_pass_client_pixels(src, dst, poulsback_exa_now_ms());
     (void)xdir;
     (void)ydir;
-    if (!pb->accel || !twod(src) || !twod(dst) || src->drawable.depth != dst->drawable.depth ||
-        !EXA_PM_IS_SOLID(&dst->drawable, planemask) || (s->handle == d->handle && src != dst)) {
+    if (!pb->accel || pb->copies == POULSBACK_COPIES_NONE || !twod(src) || !twod(dst) ||
+        src->drawable.depth != dst->drawable.depth || !EXA_PM_IS_SOLID(&dst->drawable, planemask) ||
+        (s->handle == d->handle && src != dst)) {
         copy_declined++;
         return FALSE;
     }

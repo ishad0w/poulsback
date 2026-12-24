@@ -1334,6 +1334,17 @@ static Bool filtered_request(CARD8 op, PicturePtr src, PicturePtr mask, PictureP
     return TRUE;
 }
 
+/* Whether EXA would tile DST with SRC a window's position off: its Composite passes the pattern's
+ * origin on the screen and its tiled fill takes the window's position from it once more. A
+ * rectangle inside the source is a copy, which is right. */
+static Bool misplaced_tile(PicturePtr src, PicturePtr dst, int sx, int sy, int width, int height)
+{
+    const DrawablePtr s = src->pDrawable;
+    return (dst->pDrawable->x || dst->pDrawable->y) && s && src->repeat &&
+           src->repeatType == RepeatNormal &&
+           (sx < 0 || sy < 0 || sx + width > s->width || sy + height > s->height);
+}
+
 /* Above EXA's Composite, which learns the rectangles only after the target's CPU access: a request
  * that writes the whole target needs no postponed fill drawn under it, and an opaque picture over
  * all of it is a copy of rows. */
@@ -1367,7 +1378,11 @@ static void CompositeRequest(CARD8 op, PicturePtr src, PicturePtr mask, PictureP
         if (done)
             return;
     }
-    shape_render(dst)->composite(op, src, mask, dst, sx, sy, mx, my, dx, dy, width, height);
+    struct poulsback *pb = pb_of(xf86ScreenToScrn(dst->pDrawable->pScreen));
+    if (misplaced_tile(src, dst, sx, sy, width, height))
+        pb->copies = POULSBACK_COPIES_NONE;
+    pb->render->composite(op, src, mask, dst, sx, sy, mx, my, dx, dy, width, height);
+    pb->copies = POULSBACK_COPIES_EQUAL;
 }
 
 void poulsback_render_capture_fb(struct poulsback *pb, ScreenPtr screen)

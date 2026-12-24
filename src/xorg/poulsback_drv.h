@@ -105,6 +105,12 @@ struct poulsback_shadow {
     struct poulsback_pixmap *priv;
 };
 
+/* EXA's copies that the driver takes. */
+enum poulsback_copies {
+    POULSBACK_COPIES_EQUAL, /* between equal depths */
+    POULSBACK_COPIES_NONE,  /* none: EXA composites instead */
+};
+
 struct poulsback {
     /* server_fd: the server opened the card node (under logind or seatd) and closes it. */
     int fd;
@@ -172,6 +178,8 @@ struct poulsback {
     CopyWindowProcPtr copy_window;
     void (*fb_trapezoids)(void);
     void (*fb_triangles)(void);
+    /* What PrepareCopy admits: more or less while EXA runs a composite (poulsback_render.c). */
+    enum poulsback_copies copies;
 };
 
 /* X's own legacy framebuffer, for a CRTC whose console framebuffer X's typed ones cannot replace: a
