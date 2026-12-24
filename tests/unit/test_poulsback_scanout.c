@@ -46,7 +46,7 @@ bool poulsback_ws_scanout_matches(const struct poulsback_ws *ws,
                                             ws->display.stride, ws->display.format);
 }
 
-bool poulsback_ws_scanout_mode_listed(const struct poulsback_ws *ws,
+bool poulsback_ws_scanout_size_listed(const struct poulsback_ws *ws,
                                       const struct poulsback_ws_layout *layout)
 {
     ((struct poulsback_ws *)ws)->asks++;

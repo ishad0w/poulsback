@@ -71,9 +71,9 @@ static unsigned plane_imports, plane_closes;
 static unsigned kms_create_count, kms_primary_closes, kms_private_closes;
 static bool kms_prime_export_fail, kms_prime_import_fail, kms_primary_close_fail, kms_bad_bo_size;
 static int kms_scanout_create_errno; /* the next SCANOUT BO_CREATE fails with it */
-/* GET_LEASE on the KMS fd: -1 refused (not a master), 0 objects (an empty lease: wlroots'
- * allocator fd), more (a master's every mode object). */
-static int kms_lease_objects = 3;
+/* GET_LEASE on the KMS fd: -1 refused with kms_lease_errno (EACCES: not a master), 0 objects (an
+ * empty lease: wlroots' allocator fd), more (a master's every mode object). */
+static int kms_lease_objects = 3, kms_lease_errno = EACCES;
 static bool kms_display_dark; /* DISPLAY_INFO all zero: no CRTC lit (sway's output off) */
 /* The KMS fd's connectors (GETRESOURCES, GETCONNECTOR): two, the first disconnected; the second
  * connected unless kms_connector_off, listing 1024x600 and then the
@@ -298,7 +298,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         if (video_kms)
             kms_primary_fd = fd;
         if (kms_lease_objects < 0) {
-            errno = EACCES;
+            errno = kms_lease_errno;
             return -1;
         }
         lease->count_objects = (uint32_t)kms_lease_objects;
@@ -14584,24 +14584,22 @@ static void scanout_kms_fixture(int fd)
         CHECK(cursor && kms_create_count == made + 4);
         ls.resource_destroy(&ls, cursor);
         CHECK(!poulsback_resource_domain_destroy(ld));
-        /* A master's fd (GET_LEASE lists its objects) and a non-master's keep the mode rule: the
-         * glamor and kmscube pixmaps stay out of the display reserve. */
+        /* A master's fd (GET_LEASE lists its objects) keeps the mode rule: the glamor and kmscube
+         * pixmaps stay out of the display reserve. */
         p.bind = PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_RENDER_TARGET;
-        for (int objects = -1; objects <= 3; objects += 4) {
-            kms_lease_objects = objects;
-            ld = NULL;
-            CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
-            expected_bytes = 16384, live_bytes = 0;
-            primary = ls.resource_create(&ls, &p);
-            CHECK(primary && kms_create_count == made + 4);
-            ls.resource_destroy(&ls, primary);
-            /* the cursor's size too: no cursor rule off the lease (display dark) */
-            expected_bytes = 16384, live_bytes = 0;
-            cursor = ls.resource_create(&ls, &t);
-            CHECK(cursor && kms_create_count == made + 4);
-            ls.resource_destroy(&ls, cursor);
-            CHECK(!poulsback_resource_domain_destroy(ld));
-        }
+        kms_lease_objects = 3;
+        ld = NULL;
+        CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
+        expected_bytes = 16384, live_bytes = 0;
+        primary = ls.resource_create(&ls, &p);
+        CHECK(primary && kms_create_count == made + 4);
+        ls.resource_destroy(&ls, primary);
+        /* the cursor's size too: no cursor rule there (display dark) */
+        expected_bytes = 16384, live_bytes = 0;
+        cursor = ls.resource_create(&ls, &t);
+        CHECK(cursor && kms_create_count == made + 4);
+        ls.resource_destroy(&ls, cursor);
+        CHECK(!poulsback_resource_domain_destroy(ld));
         /* Weston on the master's fd makes its output's primaries before its first modeset, while
          * DISPLAY_INFO names another mode or none: bound for scanout at the
          * size of a mode a connected connector lists, they are SCANOUT images with a KMS handle
@@ -14637,9 +14635,9 @@ static void scanout_kms_fixture(int fd)
               kms_create_count == made + 7);
         /* write-back: SHARED alone (not bound for scanout: its KMS probe is answered quietly), and
          * bound for scanout at a size no connector lists (the listed mode's width, another
-         * height), with that connector disconnected (its stale modes do not count), or on a
-         * non-master's fd (each KMS refusal one stderr line: GBM would hand out handle 0) */
-        for (int c = 0; c < 4; c++) {
+         * height), or with that connector disconnected (its stale modes do not count); each KMS
+         * refusal one stderr line: GBM would hand out handle 0 */
+        for (int c = 0; c < 3; c++) {
             struct pipe_resource w = p;
             uint32_t bytes = 16384;
             if (c == 0)
@@ -14647,18 +14645,12 @@ static void scanout_kms_fixture(int fd)
             if (c == 1)
                 w.height0 = 64, bytes = 32768;
             kms_connector_off = c == 2;
-            if (c == 3) {
-                CHECK(!poulsback_resource_domain_destroy(ld));
-                kms_lease_objects = -1;
-                ld = NULL;
-                CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
-            }
             const unsigned queries = kms_connector_queries;
             expected_bytes = bytes, live_bytes = 0;
             struct pipe_resource *wb = ls.resource_create(&ls, &w);
             CHECK(wb && kms_create_count == made + 7);
-            /* SHARED alone and the non-master ask no connector */
-            CHECK((kms_connector_queries == queries) == (c == 0 || c == 3));
+            /* SHARED alone asks no connector */
+            CHECK((kms_connector_queries == queries) == (c == 0));
             char said[256];
             ph = (struct winsys_handle){.type = WINSYS_HANDLE_TYPE_KMS};
             err_begin();
@@ -14674,6 +14666,45 @@ static void scanout_kms_fixture(int fd)
         }
         kms_connector_off = false;
         CHECK(!poulsback_resource_domain_destroy(ld));
+        /* KWin allocates on a second open of the card, no master (GET_LEASE: EACCES), and hands
+         * the buffer to the master's fd: bound for scanout, an image of a listed mode's or the
+         * cursor plane's size is SCANOUT there; of any other size, or SHARED alone, write-back. */
+        kms_lease_objects = -1;
+        ld = NULL;
+        CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
+        const struct {
+            uint32_t width, height;
+            bool bound, scanout;
+        } sizes[] = {{128, 32, true, true}, {64, 64, true, true},    {128, 64, true, false},
+                     {64, 32, true, false}, {128, 32, false, false}, {64, 64, false, false}};
+        unsigned scanouts = made + 7;
+        for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+            struct pipe_resource w = p;
+            w.width0 = sizes[i].width, w.height0 = sizes[i].height;
+            w.bind = PIPE_BIND_SHARED | PIPE_BIND_RENDER_TARGET |
+                     (sizes[i].bound ? PIPE_BIND_SCANOUT : 0);
+            expected_bytes = w.width0 * w.height0 * 4, live_bytes = 0;
+            struct pipe_resource *made_w = ls.resource_create(&ls, &w);
+            scanouts += sizes[i].scanout;
+            CHECK(made_w && kms_create_count == scanouts);
+            ls.resource_destroy(&ls, made_w);
+        }
+        /* a cursor's failed SCANOUT creation fails: ADDFB2 would refuse a write-back one */
+        kms_scanout_create_errno = ENOMEM;
+        CHECK(!ls.resource_create(&ls, &t) && !kms_scanout_create_errno &&
+              kms_create_count == scanouts);
+        /* another error says nothing about the master: neither size is taken */
+        kms_lease_errno = EOPNOTSUPP;
+        for (unsigned i = 0; i < 2; i++) {
+            struct pipe_resource w = p;
+            w.width0 = sizes[i].width, w.height0 = sizes[i].height;
+            expected_bytes = 16384, live_bytes = 0;
+            struct pipe_resource *plain = ls.resource_create(&ls, &w);
+            CHECK(plain && kms_create_count == scanouts);
+            ls.resource_destroy(&ls, plain);
+        }
+        kms_lease_errno = EACCES;
+        CHECK(!poulsback_resource_domain_destroy(ld));
         /* on a render node (Xwayland's glamor asks every pixmap for scanout) the same KMS
          * refusal stays quiet: no KMS fd, no framebuffer to make */
         kms_fixture_mode = false;
@@ -14681,7 +14712,7 @@ static void scanout_kms_fixture(int fd)
         CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
         expected_bytes = 16384, live_bytes = 0;
         struct pipe_resource *node = ls.resource_create(&ls, &p);
-        CHECK(node && kms_create_count == made + 7);
+        CHECK(node && kms_create_count == scanouts);
         char node_said[256];
         ph = (struct winsys_handle){.type = WINSYS_HANDLE_TYPE_KMS};
         err_begin();

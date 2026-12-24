@@ -245,6 +245,25 @@ while the console's mode is lit.
 Other sizes on that file (glamor's and kmscube's pixmaps) keep the mode rule and stay out of the
 display reserve.
 
+#### A card file that is no master
+
+KWin from 6.0 allocates its buffers on a second open of the card node, which is neither the DRM
+master nor a lease, and hands them to the master's file as dma-bufs. There an XRGB8888/ARGB8888
+image bound for scanout is a WC SCANOUT BO, under the rules of the mode's layout, when its size
+is:
+
+- a mode that a connected connector lists, as on the master's file;
+- the cursor plane's (`DRM_CAP_CURSOR_WIDTH`/`HEIGHT`).
+
+`EACCES` from `DRM_IOCTL_MODE_GET_LEASE` marks such a file: the DRM core gives it to a primary-node
+file for this master-only ioctl exactly when the file is not the current master or its lease
+(`drm_ioctl_permit`), and the ioctl's handler has no `EACCES` of its own. A compositor's own file
+that lost the display to another VT gets it too, where the same sizes are as harmless; so does a
+render node, which is never asked.
+
+Such a BO is an ordinary charge: only the master's own file reaches the
+[display reserve](../kernel/memory.md#backing-budget). Any other size keeps the mode rule.
+
 #### Empty DRM leases
 
 On an empty DRM lease (wlroots' allocator file, whose SCANOUT BOs are 2D charges, not the display

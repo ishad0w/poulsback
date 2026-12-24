@@ -264,17 +264,33 @@ static bool connector_lists_mode(int fd, uint32_t id, uint32_t width, uint32_t h
     return found;
 }
 
-/* A lease with objects means the current master: an empty lease has its own rule. */
-bool poulsback_ws_scanout_mode_listed(const struct poulsback_ws *ws,
+static bool cursor_sized(int fd, const struct poulsback_ws_layout *layout)
+{
+    struct drm_get_cap width = {.capability = DRM_CAP_CURSOR_WIDTH};
+    struct drm_get_cap height = {.capability = DRM_CAP_CURSOR_HEIGHT};
+    return !drmIoctl(fd, DRM_IOCTL_GET_CAP, &width) && width.value == layout->width &&
+           !drmIoctl(fd, DRM_IOCTL_GET_CAP, &height) && height.value == layout->height;
+}
+
+/* A lease with objects means the current master, EACCES a file that is none: an empty lease has its
+ * own rule. */
+bool poulsback_ws_scanout_size_listed(const struct poulsback_ws *ws,
                                       const struct poulsback_ws_layout *layout)
 {
     struct drm_mode_get_lease lease = {0};
     struct drm_mode_card_res res = {0};
     uint32_t ids[32];
     bool found = false;
-    if (!ws || !layout || ws->kms_fd < 0 || !layout->width || !layout->height ||
-        drmIoctl(ws->kms_fd, DRM_IOCTL_MODE_GET_LEASE, &lease) || !lease.count_objects ||
-        drmIoctl(ws->kms_fd, DRM_IOCTL_MODE_GETRESOURCES, &res) || !res.count_connectors)
+    if (!ws || !layout || ws->kms_fd < 0 || !layout->width || !layout->height)
+        return false;
+    if (drmIoctl(ws->kms_fd, DRM_IOCTL_MODE_GET_LEASE, &lease)) {
+        if (errno != EACCES)
+            return false;
+        if (cursor_sized(ws->kms_fd, layout))
+            return true;
+    } else if (!lease.count_objects)
+        return false;
+    if (drmIoctl(ws->kms_fd, DRM_IOCTL_MODE_GETRESOURCES, &res) || !res.count_connectors)
         return false;
     const uint32_t asked = res.count_connectors < 32 ? res.count_connectors : 32;
     res = (struct drm_mode_card_res){.connector_id_ptr = (uintptr_t)ids, .count_connectors = asked};
