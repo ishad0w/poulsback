@@ -9,6 +9,7 @@
 #include "util/format/u_format.h"
 #include "util/u_prim.h"
 #include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -59,6 +60,8 @@ struct poulsback_vertex_shader {
     /* the program last returned is from scratch or shorter: the draw's IR is that one */
     bool use_scratch, use_shorter;
     bool edge_flags;
+    int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
+    struct sgx535_vertex_constant position_matrix[4][5];
     char name[64];
     /* the biased or expanded IR of the program last returned, or NULL; its facts are stale while it
      * is NULL */
@@ -234,6 +237,7 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
     if (vs->scratch)
         vs->scratch_facts = facts_of(vs->scratch);
     vs->edge_flags = !!(nir->info.inputs_read & VERT_BIT_EDGEFLAG);
+    vs->position_input = sgx535_vertex_nir_position_matrix(&vs->ir, vs->position_matrix);
     poulsback_program_name(vs->name, sizeof(vs->name), "vertex", nir);
     return vs;
 }
@@ -291,6 +295,21 @@ int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader 
     const int input = sgx535_vertex_nir_position_input(&vs->ir, bits);
     memcpy(zw, bits, sizeof(bits));
     return input;
+}
+
+int poulsback_vertex_shader_position_matrix(const struct poulsback_vertex_shader *vs,
+                                            const void *cb0, uint32_t bytes, float m[4][5])
+{
+    const struct sgx535_vertex_constant *from = vs->position_matrix[0];
+    for (float *to = m[0]; vs->position_input >= 0 && to < m[4]; to++, from++) {
+        if (from->kind != SGX535_VERTEX_WORD)
+            memcpy(to, &from->value, 4);
+        else if (from->value < bytes / 4u)
+            memcpy(to, (const uint8_t *)cb0 + 4u * from->value, 4);
+        else
+            return -1;
+    }
+    return vs->position_input;
 }
 
 int poulsback_vertex_shader_position_passed(const struct poulsback_vertex_shader *vs, float *w,
@@ -1674,6 +1693,18 @@ static const struct pipe_vertex_element *float_xy_element(const struct poulsback
                : NULL;
 }
 
+/* Widens the box from LOW to HIGH to hold the N floats of V. A NaN widens it to everything: no box
+ * holds it. */
+static void widen(const float *v, unsigned n, float *low, float *high)
+{
+    for (unsigned k = 0; k < n; k++) {
+        if (v[k] != v[k])
+            low[k] = -INFINITY, high[k] = INFINITY;
+        low[k] = v[k] < low[k] ? v[k] : low[k];
+        high[k] = v[k] > high[k] ? v[k] : high[k];
+    }
+}
+
 int poulsback_vertex_input_bounds(struct poulsback_context *c, const struct pipe_draw_info *info,
                                   const struct pipe_draw_start_count_bias *draws, unsigned n,
                                   unsigned input, uint32_t cap, float low[2], float high[2],
@@ -1705,13 +1736,7 @@ int poulsback_vertex_input_bounds(struct poulsback_context *c, const struct pipe
         for (int64_t v = 0; v <= last - first; v++) {
             float st[2];
             memcpy(st, rows + (uint64_t)v * element->src_stride, sizeof(st));
-            for (unsigned k = 0; k < 2u; k++) {
-                /* a NaN widens the range to everything: no box holds it */
-                if (st[k] != st[k])
-                    low[k] = -INFINITY, high[k] = INFINITY;
-                low[k] = st[k] < low[k] ? st[k] : low[k];
-                high[k] = st[k] > high[k] ? st[k] : high[k];
-            }
+            widen(st, 2, low, high);
         }
         *scanned += (uint32_t)(last - first + 1);
     }
@@ -2168,32 +2193,176 @@ int poulsback_vertex_indices_per_primitive(struct poulsback_index_plan *p,
     return e;
 }
 
+/* memcmp for a colour's or a normal's bytes: the usual sizes compile to loads, not to a call. */
+static bool same_bytes(const uint8_t *a, const uint8_t *b, uint32_t bytes)
+{
+    switch (bytes) {
+    case 4:
+        return !memcmp(a, b, 4);
+    case 12:
+        return !memcmp(a, b, 12);
+    case 16:
+        return !memcmp(a, b, 16);
+    default:
+        return !memcmp(a, b, bytes);
+    }
+}
+
+/* The bytes of one element in a run of rows; ROW NULL: the CPU cannot read them. */
+struct flat_rows {
+    const uint8_t *row;
+    uint32_t bytes, stride;
+};
+/* Takes the lowest element out of MOVING: its rows FIRST to LAST. */
+static struct flat_rows flat_rows(const struct poulsback_context *c, uint32_t *moving,
+                                  int64_t first, int64_t last)
+{
+    const struct state *ve = c->bound[ELEMENTS];
+    const int i = u_bit_scan(moving);
+    const struct pipe_vertex_element *element = &ve->u.ve.element[i];
+    const uint32_t bytes = ve->u.ve.bytes[i];
+    return (struct flat_rows){element_rows(c, element, first, last, bytes), bytes,
+                              element->src_stride};
+}
+
 /* Whether each element of MOVING reads the same bytes at every corner of P's primitives as at the
  * provoking one. False when the CPU cannot read them. */
 static bool provoking_equal(const struct poulsback_context *c, const struct poulsback_index_plan *p,
                             uint32_t moving, int64_t bias)
 {
-    const struct state *ve = c->bound[ELEMENTS];
     const uint32_t per = mesa_vertices_per_prim(p->list);
     uint32_t low, high;
     poulsback_index_bounds(p->canonical, 4, p->count, &low, &high);
-    for (uint32_t i = 0; i < ve->u.ve.count; i++) {
-        if (!(moving >> i & 1u))
-            continue;
-        const struct pipe_vertex_element *element = &ve->u.ve.element[i];
-        const uint32_t bytes = ve->u.ve.bytes[i], stride = element->src_stride;
-        const uint8_t *rows =
-            element_rows(c, element, (int64_t)low + bias, (int64_t)high + bias, bytes);
-        if (!rows)
-            return false;
-        for (uint32_t t = 0; t < p->count; t += per) {
-            const uint8_t *last = rows + (size_t)(p->canonical[t + per - 1u] - low) * stride;
+    while (moving) {
+        const struct flat_rows r = flat_rows(c, &moving, (int64_t)low + bias, (int64_t)high + bias);
+        for (uint32_t t = 0; r.row && t < p->count; t += per) {
+            const uint8_t *last = r.row + (size_t)(p->canonical[t + per - 1u] - low) * r.stride;
             for (uint32_t k = 0; k + 1u < per; ++k)
-                if (memcmp(rows + (size_t)(p->canonical[t + k] - low) * stride, last, bytes))
+                if (!same_bytes(r.row + (size_t)(p->canonical[t + k] - low) * r.stride, last,
+                                r.bytes))
                     return false;
         }
+        if (!r.row)
+            return false;
     }
     return true;
+}
+
+/* Whether each element of MOVING reads the same bytes in every row from P's lowest to its highest:
+ * then at every corner too, without a list. False past POULSBACK_FLAT_SCAN rows, whose verdict the
+ * cache keeps, and for more rows than corners, where the list reads fewer. A row in between that no
+ * index names is compared as well: at worst it sends the draw to the list. */
+static bool rows_equal(const struct poulsback_context *c, const struct poulsback_index_plan *p,
+                       uint32_t moving, int64_t bias)
+{
+    const uint32_t span = p->high - p->low;
+    const int64_t first = (int64_t)p->low + p->first_vertex + bias;
+    if (span >= POULSBACK_FLAT_SCAN || span >= p->count)
+        return false;
+    while (moving) {
+        const struct flat_rows r = flat_rows(c, &moving, first, first + span);
+        if (!r.row)
+            return false;
+        for (uint32_t k = 1; k <= span; k++)
+            if (!same_bytes(r.row + (size_t)k * r.stride, r.row, r.bytes))
+                return false;
+    }
+    return true;
+}
+
+/* The bounds of the rows FIRST to LAST of a float ELEMENT: components 0 to 3, a missing one 0 or, w,
+ * 1. A NaN or an infinity makes the box hold everything. False when the CPU cannot read them. */
+static bool rows_bounds(const struct poulsback_context *c,
+                        const struct pipe_vertex_element *element, int64_t first, int64_t last,
+                        struct poulsback_flat_bounds *b)
+{
+    const unsigned n = util_format_get_nr_components(element->src_format);
+    const size_t stride = element->src_stride, count = (size_t)(last - first) + 1u;
+    const uint8_t *rows = element_rows(c, element, first, last, 4u * n);
+    float centre[4], longest = 0.0f;
+    if (!rows)
+        return false;
+    for (unsigned k = 0; k < 4u; k++) { /* one component at a time: all in registers */
+        float low = INFINITY, high = -INFINITY, zero = 0.0f, v;
+        for (size_t row = 0; k < n && row < count; row++) {
+            memcpy(&v, rows + row * stride + 4u * k, 4);
+            low = v < low ? v : low;
+            high = v > high ? v : high;
+            zero += v * 0.0f;
+        }
+        if (k >= n)
+            low = high = k == 3u ? 1.0f : 0.0f;
+        if (zero != 0.0f)
+            low = -INFINITY, high = INFINITY;
+        b->low[k] = low, b->high[k] = high;
+        centre[k] = 0.5f * low + 0.5f * high;
+    }
+    for (size_t row = 0; row < count; row++) {
+        float v[4] = {centre[0], centre[1], centre[2], centre[3]};
+        memcpy(v, rows + row * stride, 8);
+        if (n > 2u)
+            memcpy(v + 2, rows + row * stride + 8u, 4);
+        if (n > 3u)
+            memcpy(v + 3, rows + row * stride + 12u, 4);
+        const float x = v[0] - centre[0], y = v[1] - centre[1], z = v[2] - centre[2],
+                    w = v[3] - centre[3], square = x * x + y * y + z * z + w * w;
+        longest = square > longest ? square : longest;
+    }
+    /* squares below F32's normal range lose the distance: then the box alone decides */
+    b->radius =
+        longest < FLT_MIN && memcmp(b->low, b->high, sizeof(b->low)) ? INFINITY : sqrtf(longest);
+    return true;
+}
+
+/* Whether the clip coordinates M gives every point within B lie inside each plane of the view
+ * volume (GL 2.1 2.12), by a margin far above what F32 rounding or the clipper's own can move them.
+ * A plane's distance is affine in the input: over the box its least value is at the corner that the
+ * signs of its factors name, over the ball at the radius against them. */
+static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bounds *b)
+{
+    for (unsigned plane = 0; plane < 6u; plane++) {
+        const float *axis = m[plane >> 1];
+        const float sign = plane & 1u ? -1.0f : 1.0f;
+        float centre = m[3][4] + sign * axis[4], size = fabsf(m[3][4]) + fabsf(axis[4]);
+        float reach = 0.0f, square = 0.0f;
+        for (unsigned k = 0; k < 4u; k++) {
+            const float factor = m[3][k] + sign * axis[k], half = 0.5f * (b->high[k] - b->low[k]);
+            centre += factor * (0.5f * b->low[k] + 0.5f * b->high[k]);
+            reach += fabsf(factor) * half;
+            square += half > 0.0f ? factor * factor : 0.0f;
+            size += (fabsf(m[3][k]) + fabsf(axis[k])) * MAX2(fabsf(b->low[k]), fabsf(b->high[k]));
+        }
+        const float least = centre - size * (1.0f / 1024.0f);
+        /* (an infinite SIZE makes it -infinity or a NaN, which neither passes) */
+        if (!(least > reach || least > sqrtf(square) * b->radius))
+            return false;
+    }
+    return true;
+}
+
+/* Whether the clipper cuts no triangle of P: then FLATSHADE alone gives each its provoking vertex's
+ * colours. F, P's entry, keeps the rows' bounds. Not known for a shape with more rows from its lowest
+ * to its highest than corners: a gather copies the corners' rows alone. */
+static bool unclipped(const struct poulsback_context *c, const struct poulsback_index_plan *p,
+                      int64_t bias, struct poulsback_flat_entry *f)
+{
+    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
+    float m[4][5];
+    if (p->list != MESA_PRIM_TRIANGLES || c->bound[RASTER]->u.raster.clip_plane_enable || !vs ||
+        p->high - p->low >= p->count)
+        return false;
+    const int input = poulsback_vertex_shader_position_matrix(vs->u.vs.gpu, c->constant[0].data,
+                                                              c->constant[0].bytes, m);
+    if (input < 0 || !float_xy_element(c, (unsigned)input))
+        return false;
+    if (f->bounded != input + 1) {
+        const int64_t first = (int64_t)p->low + p->first_vertex + bias;
+        if (!rows_bounds(c, &ve->u.ve.element[input], first, first + (p->high - p->low),
+                         &f->bounds))
+            return false;
+        f->bounded = input + 1;
+    }
+    return bounds_inside(m, &f->bounds);
 }
 
 /* FNV-1a a word at a time; BYTES is a multiple of 4. */
@@ -2348,7 +2517,8 @@ int poulsback_vertex_indices_flat(struct poulsback_context *c, const struct pipe
         if (inputs >> i & 1u && ve->u.ve.element[i].src_stride &&
             !ve->u.ve.element[i].instance_divisor)
             moving |= 1u << i;
-    if (!moving)
+    const int64_t bias = info->index_size ? d->index_bias : 0;
+    if (!moving || rows_equal(c, p, moving, bias))
         return 0;
     const bool was_canonical = p->canonical, direct = p->direct;
     const uint32_t size = p->size;
@@ -2358,30 +2528,28 @@ int poulsback_vertex_indices_flat(struct poulsback_context *c, const struct pipe
     const bool keyed = !was_canonical && flat_key(c, info, d, inputs, &key);
     if (keyed && !c->flat)
         c->flat = calloc(1, sizeof(*c->flat));
-    if (keyed && c->flat && (f = flat_find(c->flat, &key))) {
-        if (!f->provoking)
-            return 0;
-        if (f->canonical) {
-            p->canonical = f->canonical, p->canonical_kept = true;
-            p->size = 4, p->direct = false;
-        } else {
-            const int e = indices_canonical_once(p, info);
-            if (e)
-                return e;
-            flat_keep_canonical(c->flat, f, p);
-        }
-        p->provoking = f->provoking, p->flat = f;
+    if (keyed && c->flat && !(f = flat_find(c->flat, &key)))
+        f = flat_insert(c->flat, &key);
+    /* the shape was drawn before from the same bytes: only then are its bounds worth making */
+    const bool scanned = f && f->scanned;
+    if (scanned && (!f->provoking || unclipped(c, p, bias, f)))
         return 0;
+    if (f && f->canonical) {
+        p->canonical = f->canonical, p->canonical_kept = true;
+        p->size = 4, p->direct = false;
+    } else {
+        const int e = indices_canonical_once(p, info);
+        if (e)
+            return e;
     }
-    int e = indices_canonical_once(p, info);
-    if (e)
-        return e;
-    const bool equal = provoking_equal(c, p, moving, info->index_size ? d->index_bias : 0);
-    if (!equal)
-        p->provoking = moving;
-    if (keyed && c->flat && (f = flat_insert(c->flat, &key)) && !equal)
-        f->provoking = moving, p->flat = f;
-    if (equal && !was_canonical) { /* drawn as it was prepared */
+    const bool equal = !scanned && provoking_equal(c, p, moving, bias);
+    if (f && !scanned)
+        f->scanned = true, f->provoking = equal ? 0 : moving;
+    if (!equal) {
+        p->provoking = moving, p->flat = f;
+        if (f && f->hits && !f->canonical)
+            flat_keep_canonical(c->flat, f, p);
+    } else if (!was_canonical) { /* drawn as it was prepared */
         free(p->canonical);
         p->canonical = NULL, p->size = size, p->direct = direct;
     }

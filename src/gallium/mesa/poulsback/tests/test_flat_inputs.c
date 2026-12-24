@@ -10,7 +10,8 @@
  * colour and a shininess (normal and colour). A positional light or a local viewer computes the
  * colour from the position, and so do a GLSL program's branch on the position and a texture
  * coordinate copied from the colour input: none. A current colour (a uniform) reads no input:
- * none either. No GPU, GL or device.
+ * none either. Each program also gives the matrix of its position
+ * (poulsback_vertex_shader_position_matrix): the words of st's transform. No GPU, GL or device.
  *
  * usage: poulsback-flat-inputs */
 #include "nir_builder.h"
@@ -97,7 +98,8 @@ static nir_def *lit(struct program *p, nir_def *dot_l, nir_def *dot_h, nir_def *
     return nir_vec2(&p->b, diffuse, nir_bcsel(&p->b, nir_flt(&p->b, zero, dot_l), specular, zero));
 }
 
-static nir_shader *program(enum form form)
+/* *TRANSFORM_WORD: the first uniform dword of the position's matrix, by columns. */
+static nir_shader *program(enum form form, unsigned *transform_word)
 {
     static const nir_shader_compiler_options options = {0};
     struct program p = {nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "ff-vs")};
@@ -145,6 +147,7 @@ static nir_shader *program(enum form form)
                        nir_fmul(&p.b, nir_channel(&p.b, l, 1), uniform(&p, 4)), 0x7);
         }
     }
+    *transform_word = p.word;
     output(&p, VARYING_SLOT_POS, transform(&p, position), 0xf); /* st's MVP transform */
     nir_validate_shader(p.b.shader, "flat inputs test program");
     return p.b.shader;
@@ -158,7 +161,8 @@ int main(void)
         [DIRECTIONAL_MATERIAL] = 1u << NORMAL | 1u << COLOUR,
     };
     for (enum form form = 0; form < FORMS; form++) {
-        nir_shader *nir = program(form);
+        unsigned word;
+        nir_shader *nir = program(form, &word);
         const char *refusal = NULL;
         struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(nir, &refusal);
         CHECK(vs && !refusal);
@@ -166,6 +170,14 @@ int main(void)
         if (got != want[form])
             fprintf(stderr, "form %u: flat inputs 0x%x, want 0x%x\n", form, got, want[form]);
         CHECK(got == want[form]);
+        float cb0[128], m[4][5];
+        for (unsigned k = 0; k < 128; k++)
+            cb0[k] = (float)k;
+        const int position = poulsback_vertex_shader_position_matrix(vs, cb0, sizeof(cb0), m);
+        CHECK(position == POSITION);
+        for (unsigned k = 0; k < 20; k++)
+            CHECK(m[k / 5][k % 5] == (k % 5 < 4 ? (float)(word + 4 * (k % 5) + k / 5) : 0.0f));
+        CHECK(poulsback_vertex_shader_position_matrix(vs, cb0, 4u * (word + 15u), m) == -1);
         poulsback_vertex_shader_destroy(vs);
         ralloc_free(nir);
     }

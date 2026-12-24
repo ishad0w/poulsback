@@ -248,6 +248,11 @@ int sgx535_vertex_nir_position_input(const struct sgx535_vertex_nir_program *, u
  * there what the rasteriser interpolates. */
 int sgx535_vertex_nir_position_passed(const struct sgx535_vertex_nir_program *, bool *w_input,
                                       uint32_t *w);
+/* The input that such a program transforms into POSITION, or -1: component R is the sum over C of
+ * MATRIX[R][C] times the input's component C, plus MATRIX[R][4]. Each factor is a CB0 dword
+ * (SGX535_VERTEX_WORD) or an F32 literal, 0 for a term the program does not have. */
+int sgx535_vertex_nir_position_matrix(const struct sgx535_vertex_nir_program *,
+                                      struct sgx535_vertex_constant matrix[4][5]);
 /* The inputs (bit I: input I) that clamped outputs copy. Such a program is exact at a corner
  * between the vertices only where each is the same at every vertex or within [0, 1]
  * (poulsback_vertex_rect_read). */

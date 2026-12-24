@@ -305,6 +305,7 @@ int poulsback_context_operation_prepare_pair(struct poulsback_context *,
  * serial and write count and holds no reference: a deleted buffer's entries are only given up
  * later. A miss drops every entry that names one of its buffers at another count. */
 #define POULSBACK_FLAT_ENTRIES 64u
+#define POULSBACK_FLAT_SCAN 64u /* the rows compared in every draw, without an entry */
 #define POULSBACK_FLAT_ROW_BYTES (8u << 20)
 #define POULSBACK_FLAT_CANONICAL_BYTES (4u << 20)
 struct poulsback_flat_key {
@@ -323,13 +324,20 @@ struct poulsback_flat_key {
         uint8_t buffer, bytes;
     } element[SGX535_VERTEX_INPUTS];
 };
+/* Every row lies in the box from LOW to HIGH and in the ball of RADIUS about its centre. */
+struct poulsback_flat_bounds {
+    float low[4], high[4], radius;
+};
 struct poulsback_flat_entry {
     struct poulsback_flat_key key;
     uint64_t used; /* the cache clock at its last lookup */
     uint32_t hits;
-    /* 0: every colour input is equal within each primitive; else the provoking mask, with CANONICAL
-     * and ROWS once kept */
+    /* Once SCANNED: 0, every colour input is equal within each primitive; else the provoking mask,
+     * with CANONICAL and ROWS once kept. */
     uint32_t provoking;
+    bool scanned;
+    int bounded; /* the position's input + 1 whose rows BOUNDS holds; 0: not yet */
+    struct poulsback_flat_bounds bounds;
     uint32_t *canonical;
     uint64_t canonical_bytes;
     struct pipe_resource *rows;

@@ -1829,6 +1829,74 @@ int sgx535_vertex_nir_position_passed(const struct sgx535_vertex_nir_program *p,
                : -1;
 }
 
+/* Adds SOURCE to a row of POSITION's matrix; *BASE is the input so far, or -1. STEPS bounds the walk
+ * of a sum that shares its parts. */
+static bool matrix_add(const struct sgx535_vertex_nir_program *p,
+                       struct sgx535_vertex_source source, struct sgx535_vertex_constant row[5],
+                       uint32_t *seen, int *base, unsigned *steps)
+{
+    static const struct sgx535_vertex_constant one = {SGX535_VERTEX_LITERAL, 0x3f800000u};
+    const struct sgx535_vertex_source s = copied(p, source);
+    const struct sgx535_vertex_constant *factor = &one;
+    struct sgx535_vertex_source input = s;
+    if (s.negate || s.absolute || !(*steps)--)
+        return false;
+    if (s.kind == SGX535_VERTEX_VALUE) {
+        const struct sgx535_vertex_instruction *in = &p->instruction[s.index];
+        if (in->opcode != SGX535_VERTEX_MAD ||
+            !matrix_add(p, in->source[2], row, seen, base, steps))
+            return false;
+        struct sgx535_vertex_source k = copied(p, in->source[0]);
+        input = copied(p, in->source[1]);
+        if (k.kind != SGX535_VERTEX_CONSTANT) {
+            const struct sgx535_vertex_source t = k;
+            k = input, input = t;
+        }
+        if (k.kind != SGX535_VERTEX_CONSTANT || k.negate || k.absolute ||
+            k.index >= p->constant_count || input.negate || input.absolute)
+            return false;
+        factor = &p->constant[k.index];
+        if (factor->kind == SGX535_VERTEX_LITERAL && factor->value == one.value &&
+            input.kind != SGX535_VERTEX_ATTRIBUTE)
+            return matrix_add(p, input, row, seen, base, steps);
+    }
+    uint32_t column = 4;
+    if (input.kind == SGX535_VERTEX_ATTRIBUTE) {
+        if (*base >= 0 && *base != (int)(input.index / 4u))
+            return false;
+        *base = (int)(input.index / 4u), column = input.index & 3u;
+    } else if (input.kind == SGX535_VERTEX_CONSTANT && factor == &one &&
+               input.index < p->constant_count) {
+        factor = &p->constant[input.index];
+        if (factor->kind == SGX535_VERTEX_LITERAL && !(factor->value << 1))
+            return true;
+    } else
+        return false;
+    if (*seen >> column & 1u ||
+        (factor->kind != SGX535_VERTEX_WORD && factor->kind != SGX535_VERTEX_LITERAL))
+        return false;
+    *seen |= 1u << column;
+    row[column] = *factor;
+    return true;
+}
+
+int sgx535_vertex_nir_position_matrix(const struct sgx535_vertex_nir_program *p,
+                                      struct sgx535_vertex_constant matrix[4][5])
+{
+    int base = -1;
+    if (!p->has_position || !straight_line(p))
+        return -1;
+    for (unsigned r = 0; r < 4u; r++) {
+        uint32_t seen = 0;
+        unsigned steps = 32;
+        for (unsigned c = 0; c < 5u; c++)
+            matrix[r][c] = (struct sgx535_vertex_constant){SGX535_VERTEX_LITERAL, 0};
+        if (!matrix_add(p, p->position[r], matrix[r], &seen, &base, &steps))
+            return -1;
+    }
+    return base;
+}
+
 bool sgx535_vertex_nir_bias(struct sgx535_vertex_nir_program *p,
                             const struct sgx535_vertex_nir_program *original, uint16_t location,
                             uint32_t slot, uint32_t components, bool scale)

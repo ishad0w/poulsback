@@ -419,18 +419,45 @@ colour gives every corner the provoking vertex's colour inputs instead:
     word changes.
 
 - A colour input with stride 0 or a divisor, or bytes equal at every corner of
-  every primitive (a CPU scan of the canonical list), keeps the draw as it was
-  prepared, merged runs included.
+  every primitive, keeps the draw as it was prepared, merged runs included.
+  A sub-draw of at most 64 rows, and no more rows than corners, compares its rows
+  directly, in every draw: where all are equal (one glColor for a polygon) it
+  needs no list and no entry in the flat cache. Else the CPU scans the corners of
+  the canonical list.
+- A sub-draw that the clipper leaves whole is drawn as it was prepared too: no
+  vertex is generated, and FLATSHADE gives each triangle its provoking vertex's
+  colours. The driver finds out from the shape's second draw on, when it is in the
+  flat cache: a streamed shape is gathered, which costs less than bounds that serve
+  one draw. So is one whose rows, from the lowest to the highest, outnumber its
+  corners.
+
+    The CPU knows it for triangles without user clip planes whose position is a
+    matrix of constants times one float input (Mesa's fixed function,
+    `ftransform()`, `gl_ModelViewProjectionMatrix * gl_Vertex`;
+    `sgx535_vertex_nir_position_matrix`): it bounds the rows' positions by a box
+    and by a ball about its centre (a turned wheel's box is far wider than the
+    wheel), keeps both with the shape, and takes their least distance from each of
+    the six planes. The distance is affine in the position, so it is least at a
+    corner of the box and at one point of the ball.
+
+    Each must exceed 1/1024 of the sum of the terms' sizes, far more than the
+    rounding of F32 and of the clipper. The bounds are wider than the shape, so a
+    shape near a plane can be gathered without need, never the other way round.
+
+    A shape that the clipper may cut pays for this and gains nothing: for the test in
+    every draw, and for bounds that are lost with the next write. One that is drawn
+    only a few times from the same bytes costs the CPU about a fifth to a quarter
+    more. To make the bounds later would only move that to a later draw.
 - Points, polygon mode LINE or POINT, and programs whose colours share an input
   with another output (a positional light, a local viewer, a branch on the
   position) keep their own corners: their clipped primitives' colours are
   interpolated (a known failure).
 - The scan, the canonical list and the gathered rows depend only on the draw's
   shape and the bytes of its buffers, so the context keeps them per shape (the
-  flat cache): a display list or a static buffer object is scanned once, and
-  from the shape's second draw on its canonical list and gathered rows are kept
-  (at most 4 MiB of lists and 8 MiB of rows per context, the rows in a buffer of
-  their own).
+  flat cache): a display list's or a static buffer object's corners are scanned
+  once, and from the shape's second draw on its canonical list and gathered rows
+  are kept (at most 4 MiB of lists and 8 MiB of rows per context, the rows in a
+  buffer of their own).
 
     An entry stays valid while every buffer it reads keeps its CPU write count
     (the GPU only reads buffers); a buffer that is mapped, user memory and a

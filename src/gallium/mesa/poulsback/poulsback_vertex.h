@@ -79,6 +79,10 @@ int poulsback_vertex_shader_tc_input(const struct poulsback_vertex_shader *, uin
 uint64_t poulsback_vertex_shader_invariant(const struct poulsback_vertex_shader *);
 /* The input passed unchanged as POSITION's x and y, with constant z and w into ZW, or -1. */
 int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader *, float zw[2]);
+/* The input that the program transforms into the position (sgx535_vertex_nir_position_matrix), its
+ * matrix with the values of CB0 into M; or -1. */
+int poulsback_vertex_shader_position_matrix(const struct poulsback_vertex_shader *, const void *cb0,
+                                            uint32_t bytes, float m[4][5]);
 /* The input passed through as the position, or -1: its constant w into *W (0: the input's own
  * fourth component), the inputs the colours copy into *CLAMPED and those they are computed from
  * into *COLOUR. */
