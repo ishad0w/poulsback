@@ -1015,10 +1015,12 @@ static int coalesced_upload(struct poulsback_context *c, struct poulsback_vertex
         p->upload_offset = 0;
         return 0;
     }
-    /* the shape's second draw: its rows are kept with the entry */
+    /* the shape's second draw: its rows are kept with the entry. Rows larger than the uploader's
+     * buffer are the draw's alone: the uploader would keep a buffer of their size. */
     struct pipe_screen *screen = c->base.screen;
-    if (f && !f->rows && f->hits && c->flat &&
-        c->flat->row_bytes + p->upload_bytes <= POULSBACK_FLAT_ROW_BYTES && screen &&
+    const bool keep = f && !f->rows && f->hits && c->flat &&
+                      c->flat->row_bytes + p->upload_bytes <= POULSBACK_FLAT_ROW_BYTES;
+    if ((keep || p->upload_bytes > POULSBACK_ROW_UPLOADER_BYTES) && screen &&
         screen->resource_create) {
         const struct pipe_resource t = {.target = PIPE_BUFFER,
                                         .format = PIPE_FORMAT_R8_UNORM,
@@ -1028,23 +1030,28 @@ static int coalesced_upload(struct poulsback_context *c, struct poulsback_vertex
                                         .array_size = 1,
                                         .bind = PIPE_BIND_VERTEX_BUFFER,
                                         .usage = PIPE_USAGE_DEFAULT};
-        struct pipe_resource *kept = screen->resource_create(screen, &t);
+        struct pipe_resource *own = screen->resource_create(screen, &t);
         size_t bytes = 0;
-        if (kept && !poulsback_resource_buffer_initial(&c->base, kept, &map, &bytes) &&
+        if (own && !poulsback_resource_buffer_initial(&c->base, own, &map, &bytes) &&
             bytes >= p->upload_bytes) {
-            f->rows = kept, f->row_bytes = p->upload_bytes;
-            c->flat->row_bytes += p->upload_bytes;
-            pipe_resource_reference(&p->upload, kept);
+            if (keep) {
+                pipe_resource_reference(&f->rows, own);
+                f->row_bytes = p->upload_bytes;
+                c->flat->row_bytes += p->upload_bytes;
+            }
+            p->upload = own;
             p->upload_offset = 0;
         } else {
-            pipe_resource_reference(&kept, NULL);
+            pipe_resource_reference(&own, NULL);
+            if (p->upload_bytes > POULSBACK_ROW_UPLOADER_BYTES)
+                return -ENOMEM;
             map = NULL;
         }
     }
     const bool streamed = !map;
     if (streamed)
-        u_upload_alloc_ref(c->base.stream_uploader, 0, (uint32_t)p->upload_bytes, 16,
-                           &p->upload_offset, &p->upload, &map);
+        u_upload_alloc_ref(c->row_uploader, 0, (uint32_t)p->upload_bytes, 16, &p->upload_offset,
+                           &p->upload, &map);
     if (!map)
         return -ENOMEM;
     memset(map, 0, (size_t)p->upload_bytes);
@@ -1060,7 +1067,7 @@ static int coalesced_upload(struct poulsback_context *c, struct poulsback_vertex
         }
     }
     if (streamed)
-        u_upload_unmap(c->base.stream_uploader);
+        u_upload_unmap(c->row_uploader);
     return 0;
 }
 static int coalesced_elements(const struct poulsback_vertex_plan *p, uint64_t sequence,

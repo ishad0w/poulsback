@@ -148,7 +148,12 @@ Strides and spans:
 
 Compatible adjacent PA slots read directly from the same source BO through
 1–16-word PRIMARY spans, with at most eight descriptors and four moving strides.
-Other wide layouts use 16-byte raw slots in the existing uploader.
+Other wide layouts use 16-byte raw slots in an uploader of the driver's own. Mesa
+holds no reference to a buffer it took from `stream_uploader` until a later hook
+binds it, and a hook before that one may draw the [open calls](#open-calls),
+whose rows must not make that uploader let go of its buffer. The rows' uploader
+holds one 1 MiB buffer from the first upload to the context's end; rows larger
+than that go to a buffer of the draw's own, which is released with the draw.
 
 The driver converts no input values on the CPU. Its canonical PIPE_BUFFER owns up
 to 32MiB for a complete 16-bit input window and is unmapped before GPU use. Every

@@ -171,6 +171,14 @@ void drmFreeDevice(drmDevicePtr *device)
     *device = NULL;
 }
 
+unsigned captable_held(void)
+{
+    unsigned held = 0;
+    for (uint32_t h = 1; h < BOS; h++)
+        held += bos[h].refs != 0;
+    return held;
+}
+
 /* A free handle: neither live nor holding storage for a view or a dma-buf. */
 static uint32_t handle_take(void)
 {
@@ -193,8 +201,19 @@ static void storage_put(uint32_t b)
               (off_t)bos[b].bytes);
 }
 
+static uint64_t refuse_bytes;
+static unsigned refuse_times;
+void captable_refuse(uint64_t bytes, unsigned times)
+{
+    refuse_bytes = bytes, refuse_times = times;
+}
 static int bo_create(struct poulsback_bo_create *bo)
 {
+    if (refuse_times && bo->size >= refuse_bytes) {
+        refuse_times--;
+        errno = ENOMEM;
+        return -1;
+    }
     const uint32_t h = handle_take();
     if (bo->abi != POULSBACK_BO_ABI || bo->bo_class > POULSBACK_BO_CLASS_PARAMETER || !bo->size ||
         !h) {

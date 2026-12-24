@@ -15,15 +15,10 @@
 #include "poulsback_metrics.h"
 #include "poulsback_public.h"
 #include "compiler/nir/nir_serialize.h"
-#include "frontend/api.h"
-#define GL_GLEXT_PROTOTYPES
-#include "util/glheader.h"
 #include "main/mtypes.h"
 #include "main/shaderobj.h"
-#include "glapi/glapi/glapi.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
-#include "state_tracker/st_context.h"
 #include "util/blob.h"
 #include "util/build_id.h"
 #include "util/disk_cache.h"
@@ -46,7 +41,7 @@
             _exit(1);                                                                              \
         }                                                                                          \
     } while (0)
-#define GL(name) ((__typeof__(&gl##name))_mesa_glapi_get_proc_address("gl" #name))
+#include "test_gl_context.h"
 
 /* ---- the identity the driver reads: the real build id, another build's, or none ---- */
 static enum { BUILD_REAL, BUILD_OTHER, BUILD_NONE } build = BUILD_REAL;
@@ -168,10 +163,7 @@ static struct pipe_frontend_screen frontend;
 /* A context made current, its shaders noted, in the share group of SHARE. */
 static struct st_context *context_shared(gl_api api, struct st_context *share)
 {
-    struct st_context_attribs attribs = {.profile = api};
-    enum st_context_error error;
-    struct st_context *st = st_api_create_context(&frontend, &attribs, &error, share);
-    CHECK(st && st_api_make_current(st, NULL, NULL));
+    struct st_context *st = gl_context_current(&frontend, api, share);
     real_vs = st->pipe->create_vs_state, real_fs = st->pipe->create_fs_state;
     st->pipe->create_vs_state = spy_vs, st->pipe->create_fs_state = spy_fs;
     return st;
@@ -212,24 +204,15 @@ static GLuint link_pair(const char *vertex, const char *fragment, GLint compiled
                  second = compile(GL_FRAGMENT_SHADER, fragment, &compiled[1]);
     return link_shaders(first, second, linked, cached);
 }
-/* A 64 x 64 texture framebuffer: the contexts have no window. */
+/* A 64 x 64 target and a texture to read. */
 static void target(void)
 {
-    GLuint texture, framebuffer;
-    GL(GenTextures)(1, &texture);
-    GL(BindTexture)(GL_TEXTURE_2D, texture);
-    GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    GL(TexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    GL(GenFramebuffers)(1, &framebuffer);
-    GL(BindFramebuffer)(GL_FRAMEBUFFER, framebuffer);
-    GL(FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
-    CHECK(GL(CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-    GL(BindTexture)(GL_TEXTURE_2D, 0);
+    GLuint texture;
+    gl_target(64);
     GL(GenTextures)(1, &texture);
     GL(BindTexture)(GL_TEXTURE_2D, texture);
     GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     GL(TexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    GL(Viewport)(0, 0, 64, 64);
 }
 /* Draws with PROGRAM as it is, then under a user clip plane, which is lowered into another variant
  * of the vertex program. */

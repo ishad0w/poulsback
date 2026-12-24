@@ -425,7 +425,7 @@ static void run(struct draw_case *d)
         d->edges ? PIPE_POLYGON_MODE_LINE : PIPE_POLYGON_MODE_FILL;
     c->bound[RASTER] = &raster;
     c->bound[ELEMENTS] = &ve;
-    c->base.stream_uploader = (struct u_upload_mgr *)&screen; /* any non-NULL */
+    c->row_uploader = (struct u_upload_mgr *)&screen; /* any non-NULL */
     stream_left = d->stream_cap ? d->stream_cap : POULSBACK_FRAME_VERTEX_BYTES;
     cases++;
     next_va = 0x10000000u;
@@ -1622,7 +1622,7 @@ static void test_merged_lists(const enum mesa_prim *modes, unsigned mode_count)
     CHECK(c);
     c->bound[RASTER] = &raster;
     c->bound[ELEMENTS] = &ve;
-    c->base.stream_uploader = (struct u_upload_mgr *)&screen;
+    c->row_uploader = (struct u_upload_mgr *)&screen;
     ve.u.ve.count = 1;
     ve.u.ve.element[0] = (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R32G32_FLOAT,
                                                       .src_stride = sizeof(rows[0])};
@@ -1771,7 +1771,7 @@ static void test_robust_indices(void)
     CHECK(c);
     c->bound[RASTER] = &raster;
     c->bound[ELEMENTS] = &ve;
-    c->base.stream_uploader = (struct u_upload_mgr *)&screen;
+    c->row_uploader = (struct u_upload_mgr *)&screen;
     ve.u.ve.count = 1;
     ve.u.ve.element[0] = (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R32G32_FLOAT,
                                                       .src_stride = sizeof(rows[0])};
@@ -1918,7 +1918,7 @@ static void test_robust_out_of_range(void)
     c->robust_access = true;
     c->bound[RASTER] = &raster;
     c->bound[ELEMENTS] = &ve;
-    c->base.stream_uploader = (struct u_upload_mgr *)&screen;
+    c->row_uploader = (struct u_upload_mgr *)&screen;
     ve.u.ve.count = 1;
     ve.u.ve.element[0] = (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R32G32_FLOAT,
                                                       .src_stride = sizeof(rows[0])};

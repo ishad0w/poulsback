@@ -234,7 +234,7 @@ static void scene(struct poulsback_context *c)
     }
     c->bound[RASTER] = &raster;
     c->bound[ELEMENTS] = &elements;
-    c->base.stream_uploader = (struct u_upload_mgr *)&screen;
+    c->row_uploader = (struct u_upload_mgr *)&screen;
     c->base.screen = &screen;
     c->vb[0] = (struct pipe_vertex_buffer){.buffer.resource = &vbo->base};
     c->vb_count = 1;

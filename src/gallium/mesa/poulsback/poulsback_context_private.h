@@ -710,6 +710,11 @@ struct poulsback_context {
     struct blitter_context *blitter; /* made at the first blit it takes */
     void *mipmap_tail_fs[4];         /* the k = 2, 4, 8 and 16 box filters' CSOs, owned by states */
     struct poulsback_ws_render *render;
+    /* the rows a draw uploads, up to its buffer's size (coalesced_upload). Not
+     * base.stream_uploader: Mesa holds no reference to a buffer it has from there until a later
+     * hook binds it, and the hooks before may draw the open draw. */
+    struct u_upload_mgr *row_uploader;
+#define POULSBACK_ROW_UPLOADER_BYTES (1u << 20)
     struct poulsback_slice *slice;
     struct poulsback_sampler_bank *samplers;
     struct list_head states;

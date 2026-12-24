@@ -34,6 +34,8 @@ static void free_context(struct poulsback_context *c)
 {
     c->base.screen->fence_reference(c->base.screen, &c->failed_fence, NULL);
     c->base.screen->fence_reference(c->base.screen, &c->signalled_fence, NULL);
+    if (c->row_uploader)
+        u_upload_destroy(c->row_uploader);
     free(c);
 }
 static bool refused(struct poulsback_context *c, const char *what)
@@ -2857,7 +2859,7 @@ static void destroy(struct pipe_context *p)
         poulsback_context_release_state(c, s);
     }
     /* stream_uploader and const_uploader are one object, released only after the render's
-     * teardown. */
+     * teardown, as row_uploader is (free_context). */
     u_upload_destroy(p->stream_uploader);
     p->stream_uploader = p->const_uploader = NULL;
     for (i = 0; i < PB_VERTEX_BUFFERS; i++)
@@ -2936,7 +2938,9 @@ struct pipe_context *poulsback_context_create(struct pipe_screen *s, void *priv,
         return NULL;
     }
     c->base.const_uploader = c->base.stream_uploader;
-    e = poulsback_resource_render_create(s, &c->render);
+    c->row_uploader = u_upload_create(&c->base, POULSBACK_ROW_UPLOADER_BYTES,
+                                      PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_STREAM, 0);
+    e = c->row_uploader ? poulsback_resource_render_create(s, &c->render) : -ENOMEM;
     if (e) {
         u_upload_destroy(c->base.stream_uploader);
         free_context(c);
