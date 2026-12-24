@@ -7,7 +7,8 @@
  * takes the shortcuts of the server's exaComposite, which looks at no filter: a copy, a tile or a
  * fill with the source's texels, and no repeat where the rectangle lies inside the source. It tiles
  * a window its position off unless the driver refuses the copies, which a copy must not lose. It
- * would also copy a window's rectangle from outside its pixmap. */
+ * would also copy a window's rectangle from outside its pixmap. The driver's own CheckComposite
+ * takes for the 3D core a picture whose filter samples texel centres. */
 #include "poulsback_render.c"
 
 static unsigned long checks;
@@ -243,6 +244,28 @@ static void checks_window_source(void)
     }
 }
 
+static void checks_filters(void)
+{
+    static const int filters[] = {PictFilterNearest, PictFilterFast, PictFilterBilinear,
+                                  PictFilterConvolution};
+    static PictTransform half;
+    PicturePtr src = &surface(&source, PICT_a8r8g8b8, SIZE, SIZE)->picture;
+    PicturePtr mask = &surface(&second, PICT_a8r8g8b8, SIZE, SIZE)->picture;
+    PicturePtr dst = &surface(&target, PICT_x8r8g8b8, SIZE, SIZE)->picture;
+    for (unsigned f = 0; f < 4; f++) {
+        const Bool taken = filters[f] != PictFilterConvolution;
+        src->filter = filters[f];
+        CHECK(CheckComposite(PictOpOver, src, NULL, dst) == taken);
+        /* between texel centres the filters differ */
+        src->transform = &half;
+        CHECK(!CheckComposite(PictOpOver, src, NULL, dst));
+        src->transform = NULL;
+        src->filter = PictFilterNearest;
+        mask->filter = filters[f];
+        CHECK(CheckComposite(PictOpOver, src, mask, dst) == taken);
+    }
+}
+
 int main(void)
 {
     static const int filters[] = {PictFilterNearest, PictFilterBilinear, PictFilterFast,
@@ -282,6 +305,7 @@ int main(void)
     request(PictOpOver, PICT_a8r8g8b8, PictFilterNearest, FALSE, SIZE, mask, 1, 6);
     CHECK(!alpha.pixmap.devPrivate.ptr);
     checks_window_source();
+    checks_filters();
     printf("PASS: DDX composite requests above EXA (%lu checks)\n", checks);
     return 0;
 }

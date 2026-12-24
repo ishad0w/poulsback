@@ -17,7 +17,8 @@ draws on the CPU.
 - **Sources:** ARGB/xRGB/xBGR/A8 pixmaps or solid sources.
 - **Masks (optional):** A8, ARGB, xRGB or xBGR. A 32-bit mask without component alpha contributes
   only its alpha.
-- **Filtering:** nearest.
+- **Filtering:** nearest, bilinear or fast, without a transform. The samples then are texel centres,
+  where all three read the one texel, so the job samples with nearest. A convolution stays with fb.
 - **Repeat:** None, Normal or Pad.
 
 | Repeat | Behaviour |

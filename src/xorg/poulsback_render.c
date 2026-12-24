@@ -179,7 +179,7 @@ static Bool filter_exact(int filter)
 
 static Bool picture_supported(PicturePtr p, Bool source, Bool mask)
 {
-    if (!p || p->alphaMap || p->transform || p->filter != PictFilterNearest || p->componentAlpha ||
+    if (!p || p->alphaMap || p->transform || !filter_exact(p->filter) || p->componentAlpha ||
         (p->repeat && p->repeatType != RepeatNormal && p->repeatType != RepeatPad))
         return FALSE;
     if (!p->pDrawable)
