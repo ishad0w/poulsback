@@ -192,8 +192,9 @@ static const char *slots(struct poulsback_fragment *f)
     return NULL;
 }
 
-/* Read before the adapter scalarizes derivatives: only one in the entry's straight line has a
- * helper-lane path. */
+/* Read before the adapter scalarizes derivatives and drops their fine and coarse forms: 0 for one
+ * of those, which the screen does not offer (fs_fine_derivative). Their size is the adapter's
+ * matter, and where they stand the finished program's (window_derivative_ir). */
 static unsigned window_derivative_nir(const nir_shader *nir)
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -202,8 +203,6 @@ static unsigned window_derivative_nir(const nir_shader *nir)
         return 0;
     nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
     {
-        if (instr->type == nir_instr_type_jump || instr->type == nir_instr_type_call)
-            return 0;
         if (instr->type != nir_instr_type_intrinsic)
             continue;
         const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
@@ -215,8 +214,6 @@ static unsigned window_derivative_nir(const nir_shader *nir)
             return 0;
         case nir_intrinsic_ddx:
         case nir_intrinsic_ddy:
-            if (in->def.bit_size != 32 || block->cf_node.parent->type != nir_cf_node_function)
-                return 0;
             axes |= in->intrinsic == nir_intrinsic_ddx ? DERIVATIVE_X : DERIVATIVE_Y;
             break;
         default:

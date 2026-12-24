@@ -1432,8 +1432,8 @@ the colour then iterates from its own slot.
 
 ### Native derivatives
 
-Native derivatives take straight-line F32 `dFdx` and `dFdy` expressions
-over the inputs below. Desktop GLSL has them, and OpenGL ES 2 contexts get
+Native derivatives take F32 `dFdx` and `dFdy` expressions over the inputs below in a
+program that compiles to straight-line code. Desktop GLSL has them, and OpenGL ES 2 contexts get
 them through `GL_OES_standard_derivatives` (the screen's
 `fragment_shader_derivatives` cap). The same backend checks apply to both. Inputs:
 
@@ -1444,10 +1444,12 @@ them through `GL_OES_standard_derivatives` (the screen's
 - supported scalar ALU.
 
 Vector components, swizzles, modifiers and repeated derivatives use the
-same scalar backend. A derivative is called in the entry's straight
-line. Per-pixel conditionals around its operands or results are
-accepted once they flatten into selects, and any flow the backend IR
-keeps refuses (the check is on that IR).
+same scalar backend. Where the source calls a derivative does not matter: the check is on the
+backend IR. Conditionals around it, its operands or its results are accepted once they flatten into
+selects, and loops once they unroll; any flow that IR keeps refuses. A derivative from a flattened
+branch or an unrolled loop is then computed in every pixel of the quad, like any other. The fine
+and coarse forms and operands that are not F32 refuse before that, as the IR no longer tells them
+apart.
 
 The draw takes triangles on a single-sample BGRA8 or BGRX8 colour
 surface with all four channels written and stencil, alpha test and logic op

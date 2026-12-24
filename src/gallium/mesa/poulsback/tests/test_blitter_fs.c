@@ -2683,13 +2683,15 @@ static void derivative_expressions(void)
 /* A derivative stays admitted when per-pixel conditionals around it flatten into selects (the
  * backend IR, not the NIR's block count, decides). Form 0: over gl_FragCoord, as in
  * fs-dfdx-accuracy, which only a window draw takes (its Y constants are the window's); 1: a
- * value merged from a branch, differentiated after the merge; refused: 2, the derivative in
- * the branch; 3, a uniform branch the IR keeps (more instructions than the flatten limit).
+ * value merged from a branch, differentiated after the merge; 2: the derivative in the branch;
+ * 4: a derivative of what a loop sums and another in its body, two rounds that unroll; refused:
+ * 3, a uniform branch the IR keeps (more instructions than the flatten limit), and 5, a derivative
+ * of 16 bits.
  * gl_FragCoord beside a texture read is refused too (derivative_texture). */
 static void derivative_flow(void)
 {
     static const nir_shader_compiler_options options = {0};
-    for (unsigned form = 0; form < 4; ++form) {
+    for (unsigned form = 0; form < 6; ++form) {
         nir_builder b =
             nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "derivative-flow");
         nir_def *zero = nir_imm_int(&b, 0), *color;
@@ -2716,6 +2718,24 @@ static void derivative_flow(void)
             nir_def *green = nir_imm_vec4(&b, 0, 1, 0, 1);
             nir_pop_if(&b, nif);
             color = nir_if_phi(&b, red, green);
+        } else if (form == 4) {
+            nir_variable *i = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+            nir_variable *sum = nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+            nir_store_var(&b, i, zero, 1);
+            nir_store_var(&b, sum, nir_channel(&b, v, 0), 1);
+            nir_loop *loop = nir_push_loop(&b);
+            nir_if *stop = nir_push_if(&b, nir_ige_imm(&b, nir_load_var(&b, i), 2));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, stop);
+            nir_def *x = nir_load_var(&b, sum);
+            nir_store_var(&b, sum, nir_fmul(&b, x, nir_fadd(&b, x, nir_ddx(&b, x))), 1);
+            nir_store_var(&b, i, nir_iadd_imm(&b, nir_load_var(&b, i), 1), 1);
+            nir_pop_loop(&b, loop);
+            nir_def *d = nir_ddx(&b, nir_load_var(&b, sum));
+            color = nir_vec4(&b, d, d, d, nir_imm_float(&b, 1));
+        } else if (form == 5) {
+            nir_def *d = nir_f2f32(&b, nir_ddx(&b, nir_f2f16(&b, nir_channel(&b, v, 0))));
+            color = nir_vec4(&b, d, d, d, nir_imm_float(&b, 1));
         } else {
             nir_def *condition =
                 form == 3 ? nir_flt(&b,
@@ -2744,13 +2764,13 @@ static void derivative_flow(void)
         nir_validate_shader(b.shader, "derivative flow");
         const char *refusal = NULL;
         struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
-        if (form >= 2) {
+        if (form == 3 || form == 5) {
             CHECK(!f && refusal);
             ralloc_free(b.shader);
             continue;
         }
         CHECK(f && !refusal);
-        if (form == 1) {
+        if (form) {
             derivative_bind(f, 1);
         } else {
             struct poulsback_fragment_state state;
