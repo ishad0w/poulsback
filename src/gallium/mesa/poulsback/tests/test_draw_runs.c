@@ -202,7 +202,9 @@ void fake_buffer_invalidate(struct pipe_context *, struct pipe_resource *);
 #define poulsback_resource_buffer_invalidate fake_buffer_invalidate
 #include "poulsback_context_state.c"
 
+#include <pthread.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1353,8 +1355,9 @@ static uint32_t index_of(const uint8_t *at, unsigned size, unsigned i)
         v |= (uint32_t)at[(size_t)i * size + b] << 8u * b;
     return v;
 }
-/* poulsback_index_bounds against a byte-wise scan: every size, lengths around the compiler's vector
- * steps and at every misalignment, each extreme at each place, values from 2^31 on. */
+/* poulsback_index_bounds and poulsback_index_take against a byte-wise scan: every size, lengths
+ * around the compiler's vector steps and at every misalignment, each extreme at each place, values
+ * from 2^31 on. */
 static void index_scan(void)
 {
     static uint8_t list[4u * 40u + 16u];
@@ -1378,8 +1381,52 @@ static void index_scan(void)
                     }
                     poulsback_index_bounds(list + at, size, count, &low, &high);
                     CHECK(low == lo && high == hi);
+                    /* the copy: the same bounds, and nothing written beside it */
+                    uint16_t out[8 + 40 + 1];
+                    const unsigned to = 1u + at / 2u % 8u;
+                    out[to - 1u] = out[to + count] = 0xa55a;
+                    poulsback_index_take(out + to, list + at, size, count, &low, &high);
+                    CHECK(low == lo && high == hi);
+                    CHECK(out[to - 1u] == 0xa55a && out[to + count] == 0xa55a);
+                    for (unsigned i = 0; i < count; i++)
+                        CHECK(out[to + i] == (uint16_t)index_of(list + at, size, i));
                 }
             }
+}
+/* poulsback_index_take while another thread writes one index of the list: the range is that of the
+ * value OUT has. One of the three values fits 16 bits; the low halves of the others differ. The
+ * other indices are 20,000 to 20,010. */
+static const uint32_t raced[3] = {30000, 70000, 80000};
+static uint32_t race_list[37];
+static bool race_over;
+static void *race_writer(void *unused)
+{
+    for (unsigned i = 0; !__atomic_load_n(&race_over, __ATOMIC_RELAXED); i++)
+        __atomic_store_n(&race_list[17], raced[i % ARRAY_SIZE(raced)], __ATOMIC_RELAXED);
+    return unused;
+}
+static void index_race(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(race_list); i++)
+        race_list[i] = 20000u + i % 11u;
+    race_list[17] = raced[0];
+    pthread_t writer;
+    CHECK(!pthread_create(&writer, NULL, race_writer, NULL));
+    for (unsigned round = 0; round < 200000; round++) {
+        uint16_t out[ARRAY_SIZE(race_list)];
+        uint32_t low, high;
+        poulsback_index_take(out, race_list, 4, ARRAY_SIZE(race_list), &low, &high);
+        unsigned k = 0;
+        while (k < ARRAY_SIZE(raced) && out[17] != (uint16_t)raced[k])
+            k++;
+        CHECK(k < ARRAY_SIZE(raced));
+        /* a wide index that the first loop did not see as one counts as its low half */
+        const uint32_t whole = raced[k], half = (uint16_t)raced[k];
+        CHECK((low == 20000u && high == whole) ||
+              (low == MIN2(20000u, half) && high == MAX2(20010u, half)));
+    }
+    __atomic_store_n(&race_over, true, __ATOMIC_RELAXED);
+    CHECK(!pthread_join(writer, NULL));
 }
 /* The bounds an open draw keeps of a call's indices reach the vertex plan and are those of the
  * indices drawn; the range an application states with its call is never taken. */
@@ -1487,6 +1534,135 @@ static void open_bounds(struct poulsback_context *c)
     *e = element_was;
     c->bound[ELEMENTS]->u.ve.bytes[0] = 0;
     drawing = NULL;
+}
+/* user_add against a plain reading of what it is to do: random calls of every index size whose list
+ * ends at the last byte before an unmapped page, at every alignment. Counts of 0 and up, biases,
+ * the values that restart a primitive (here they are indices), ranges past 16 bits, and calls that
+ * are refused, which leave the open draw as it was. */
+static void user_copies(struct poulsback_context *c)
+{
+    enum { ROWS = 1 << 17, LIST = 1 << 16 };
+    static struct {
+        int64_t low, high;
+    } want[POULSBACK_OPEN_DRAWS];
+    static uint16_t index[4096];
+    const long page = sysconf(_SC_PAGESIZE);
+    uint8_t *const list = mmap(NULL, (size_t)(LIST + page), PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint32_t (*const rows)[4] = malloc(ROWS * sizeof(*rows));
+    CHECK(list != MAP_FAILED && rows && !mprotect(list + LIST, (size_t)page, PROT_NONE));
+    for (unsigned i = 0; i < ROWS; i++)
+        for (unsigned k = 0; k < 4; k++)
+            rows[i][k] = 4u * i + k;
+    struct pipe_vertex_element *e = &c->bound[ELEMENTS]->u.ve.element[0];
+    const struct pipe_vertex_element element_was = *e;
+    *e = (struct pipe_vertex_element){.src_stride = 16, .vertex_buffer_index = 0};
+    c->bound[ELEMENTS]->u.ve.bytes[0] = 16;
+    reset(c);
+    user_vb(c, rows);
+    struct poulsback_open_draw *o = &c->open;
+    memcpy(o->latest, c->vb, sizeof(o->latest));
+    unsigned taken = 0, refused = 0, wide = 0;
+    uint32_t random = 1;
+#define RANDOM(n) ((random = random * 1103515245u + 12345u) >> 12u) % (n)
+    for (unsigned round = 0; round < 6000; round++) {
+        o->count = o->rows = o->indices = 0;
+        for (unsigned calls = 1u + RANDOM(3u); calls; calls--) {
+            const unsigned size = 1u << RANDOM(3u), n = 1u + RANDOM(4u), slack = RANDOM(size);
+            const uint32_t top = size == 1 ? 0xffu : size == 2 ? 0xffffu : 0x7ffffff0u;
+            /* values from BASE on: at 0, in the middle, across 65,536 or up to the largest: of 32
+             * bits, the largest that a bias brings back to the rows */
+            const uint32_t reach = 1u + RANDOM(size == 1 ? 40u : 90u);
+            const uint32_t place = RANDOM(4u);
+            const uint32_t base = !place        ? 0
+                                  : place == 1u ? top - reach + 1u
+                                  : place == 2u ? top / 2u
+                                  : size == 4u  ? 0xffffu - reach / 2u
+                                                : top / 3u;
+            struct pipe_draw_start_count_bias d[4];
+            unsigned total = 0;
+            for (unsigned i = 0; i < n; i++) {
+                const unsigned gap = RANDOM(3u), count = RANDOM(5u) ? RANDOM(70u) : 0;
+                /* the lowest vertex: from -2 on, so a few calls name one before the first */
+                const int64_t before = RANDOM(20u) ? 0 : 2;
+                const int64_t to = (int64_t)(RANDOM(1000u)) - before;
+                d[i] = (struct pipe_draw_start_count_bias){total + gap, count,
+                                                           (int)(uint32_t)(to - (int64_t)base)};
+                total += gap + count;
+            }
+            uint8_t *const at = list + LIST - slack - (size_t)total * size;
+            for (unsigned i = 0; i < total; i++) {
+                /* one in 2,000 lies 65,536 on: a range that 16 bits do not hold */
+                uint32_t v = base + RANDOM(reach);
+                if (size == 4u && place != 1u && !(RANDOM(2000u)))
+                    v += 65536u, wide++;
+                memcpy(at + (size_t)i * size, &v, size);
+            }
+            const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES,
+                                                .instance_count = 1,
+                                                .index_size = (uint8_t)size,
+                                                .has_user_indices = true,
+                                                .index.user = at};
+            unsigned count = o->count, vertices = o->rows, indices = o->indices;
+            const unsigned was[3] = {count, vertices, indices};
+            bool joins = true;
+            for (unsigned i = 0; joins && i < n; i++) {
+                if (!d[i].count)
+                    continue;
+                int64_t low = INT64_MAX, high = INT64_MIN;
+                for (unsigned q = 0; q < d[i].count; q++) {
+                    const int64_t v = (int64_t)index_of(at, size, d[i].start + q) + d[i].index_bias;
+                    low = MIN2(low, v), high = MAX2(high, v);
+                }
+                const int64_t own = high - low + 1;
+                joins = low >= 0 && own <= 4 * (int64_t)d[i].count + 32;
+                if (!joins)
+                    break;
+                for (unsigned q = 0; q < d[i].count; q++)
+                    index[indices + q] = (uint16_t)(vertices + index_of(at, size, d[i].start + q) +
+                                                    d[i].index_bias - low);
+                want[count].low = low, want[count].high = high;
+                count++, vertices += (unsigned)own, indices += d[i].count;
+            }
+            CHECK(user_add(c, &info, d, n) == joins);
+            if (!joins) {
+                CHECK(o->count == was[0] && o->rows == was[1] && o->indices == was[2]);
+                refused++;
+                continue;
+            }
+            CHECK(o->count == count && o->rows == vertices && o->indices == indices);
+            taken++;
+        }
+        CHECK(!memcmp(o->index, index, o->indices * sizeof(index[0])) || !o->indices);
+        unsigned row = 0;
+        for (unsigned i = 0; i < o->count; i++) {
+            const unsigned own = (unsigned)(want[i].high - want[i].low + 1);
+            CHECK(o->bounds[i].low == row && o->bounds[i].high == row + own - 1u);
+            CHECK(!memcmp(o->row[0] + (size_t)row * 16u, rows[want[i].low], (size_t)own * 16u));
+            row += own;
+        }
+    }
+#undef RANDOM
+    CHECK(taken > 5000u && refused > 200u && wide > 20u);
+    /* as many indices as may wait, and one more */
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES,
+                                        .instance_count = 1,
+                                        .index_size = 1,
+                                        .has_user_indices = true,
+                                        .index.user = list};
+    const struct pipe_draw_start_count_bias most = {0, LIST, 0}, one = {0, 1, 0};
+    o->count = o->rows = o->indices = 0;
+    memset(list, 1, LIST);
+    for (unsigned i = LIST; i <= POULSBACK_OPEN_INDICES; i += LIST)
+        CHECK(user_add(c, &info, &most, 1) && o->indices == i);
+    CHECK(o->indices == POULSBACK_OPEN_INDICES && !user_add(c, &info, &one, 1) &&
+          o->indices == POULSBACK_OPEN_INDICES);
+    o->count = o->rows = o->indices = 0;
+    bind_vb(c, 1, 0, 0, false);
+    *e = element_was;
+    c->bound[ELEMENTS]->u.ve.bytes[0] = 0;
+    free(rows);
+    CHECK(!munmap(list, (size_t)(LIST + page)));
 }
 static void open_refusals(struct poulsback_context *c)
 {
@@ -3783,7 +3959,9 @@ int main(void)
     open_rebinds(c);
     open_user(c);
     index_scan();
+    index_race();
     open_bounds(c);
+    user_copies(c);
     open_refusals(c);
     argument_outcomes(c);
     debug_messages(c);

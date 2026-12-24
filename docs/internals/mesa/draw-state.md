@@ -314,16 +314,13 @@ Such open calls take every vertex-buffer call of the same count of user pointers
 drawn at the hook as one indexed call from the copies, with bias 0, in the runs
 above. The opening binding stays bound while they are open and the latest after.
 
-The copy reads a call's lowest and highest index once. The open calls keep them
-per sub-draw for the drawing, which reads the indices again only when a tail
-makes no whole primitive. With `POULSBACK_SELFCHECK` it always reads them and
-aborts on a difference.
-
-That range is of the application's own indices, which are read a second time for
-the copy. An application that writes them from another thread during the call can
-leave indices in the copy outside the range. As after a write through an
-unsynchronised map, the draw then reads vertices it was not given, which GL
-leaves undefined.
+The copy takes the low 16 bits of each index and the call's lowest and highest
+index from one reading, so the two agree whatever another thread of the
+application writes meanwhile. A list with an index past 16 bits is read a second
+time, and then all of it comes from that reading. The open calls keep the range
+per sub-draw for the drawing, which reads the copied indices again only when a
+tail makes no whole primitive. With `POULSBACK_SELFCHECK` it always reads them
+and aborts on a difference.
 
 Limits:
 

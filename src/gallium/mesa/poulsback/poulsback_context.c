@@ -2327,15 +2327,20 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
         !user_rows(c, vb, stride, lo, hi))
         return false;
     unsigned k = 0;
+    uint64_t rows = o->rows, indices = o->indices;
     for (unsigned i = 0; i < n; i++)
-        k += draws[i].count != 0;
-    if (k > POULSBACK_OPEN_DRAWS - o->count)
+        k += draws[i].count != 0, indices += draws[i].count;
+    if (k > POULSBACK_OPEN_DRAWS - o->count || indices > POULSBACK_OPEN_INDICES)
         return false;
     if (!k)
         return true;
+    uint16_t *const index = grown(o->index, &o->index_room, (size_t)indices * sizeof(*o->index));
+    if (!index)
+        return false;
+    o->index = index;
     int64_t first[POULSBACK_OPEN_DRAWS];
     uint32_t span[POULSBACK_OPEN_DRAWS];
-    uint64_t rows = o->rows, indices = o->indices;
+    uint16_t *out = index + o->indices;
     for (unsigned i = 0, j = 0; i < n; i++) {
         const struct pipe_draw_start_count_bias *d = &draws[i];
         if (!d->count)
@@ -2345,7 +2350,8 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
             const void *at =
                 (const uint8_t *)info->index.user + (size_t)d->start * info->index_size;
             uint32_t min, max;
-            poulsback_index_bounds(at, info->index_size, d->count, &min, &max);
+            poulsback_index_take(out, at, info->index_size, d->count, &min, &max);
+            out += d->count;
             low = (int64_t)min + d->index_bias, high = (int64_t)max + d->index_bias;
         }
         const uint64_t own = (uint64_t)(high - low + 1);
@@ -2354,9 +2360,8 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
             if (hi[b])
                 bytes += (own - 1u) * stride[b] + hi[b] - lo[b];
         rows += own;
-        indices += d->count;
         if (low < 0 || own > 4u * (uint64_t)d->count + 32u || bytes > POULSBACK_OPEN_CALL_BYTES ||
-            rows > POULSBACK_OPEN_ROWS || indices > POULSBACK_OPEN_INDICES)
+            rows > POULSBACK_OPEN_ROWS)
             return false;
         first[j] = low, span[j++] = (uint32_t)(high - low + 1);
     }
@@ -2368,10 +2373,6 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
             return false;
         o->row[i] = row;
     }
-    uint16_t *index = grown(o->index, &o->index_room, (size_t)indices * sizeof(*o->index));
-    if (!index)
-        return false;
-    o->index = index;
     for (unsigned i = 0, j = 0; i < n; i++) {
         const struct pipe_draw_start_count_bias *d = &draws[i];
         if (!d->count)
@@ -2382,15 +2383,15 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
                        (const uint8_t *)vb[b].buffer.user + vb[b].buffer_offset +
                            first[j] * (int64_t)stride[b] + lo[b],
                        (size_t)(span[j] - 1u) * stride[b] + hi[b] - lo[b]);
-        uint16_t *out = o->index + o->indices;
-        const void *at = info->index_size ? (const uint8_t *)info->index.user +
-                                                (size_t)d->start * info->index_size
-                                          : NULL;
-        for (unsigned q = 0; q < d->count; q++)
-            out[q] =
-                (uint16_t)(o->rows + (at ? (int64_t)poulsback_index_at(at, info->index_size, q) +
-                                               d->index_bias - first[j]
-                                         : (int64_t)q));
+        /* 65,536 rows at most are open, so an index's low 16 bits are enough to move it to them */
+        const uint16_t to = (uint16_t)(o->rows + (info->index_size ? d->index_bias - first[j] : 0));
+        out = index + o->indices;
+        if (info->index_size)
+            for (unsigned q = 0; q < d->count; q++)
+                out[q] = (uint16_t)(out[q] + to);
+        else
+            for (unsigned q = 0; q < d->count; q++)
+                out[q] = (uint16_t)(to + q);
         o->mode[o->count] = (uint8_t)info->mode;
         o->bounds[o->count].low = (uint16_t)o->rows;
         o->bounds[o->count].high = (uint16_t)(o->rows + span[j] - 1u);

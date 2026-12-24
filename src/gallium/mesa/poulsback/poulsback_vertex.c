@@ -1409,6 +1409,52 @@ void poulsback_index_bounds(const void *indices, unsigned size, unsigned count, 
     else
         INDEX_BOUNDS(uint32_t);
 }
+typedef uint32_t __attribute__((aligned(1), may_alias)) index_word;
+/* ALL: every bit that an index has. While they fit 16 bits the bounds are those of OUT, compared as
+ * signed words with the top bit changed: SSE2 has the least and the greatest of those in one
+ * instruction, of unsigned words and of 32-bit integers in none.
+ * Another thread may write the list meanwhile, and C does not promise one load for V. GCC makes OUT
+ * and the bounds from one; were ALL made from another, an index that becomes wide in between would
+ * count as its low 16 bits, and those are within the bounds. */
+#define INDEX_TAKE(type)                                                                           \
+    do {                                                                                           \
+        type all = 0;                                                                              \
+        int16_t lo = INT16_MAX, hi = INT16_MIN;                                                    \
+        for (unsigned i = 0; i < count; i++) {                                                     \
+            type v;                                                                                \
+            memcpy(&v, (const uint8_t *)indices + (size_t)i * sizeof(v), sizeof(v));               \
+            all |= v;                                                                              \
+            out[i] = (uint16_t)v;                                                                  \
+            const int16_t word = (int16_t)((uint16_t)v ^ 0x8000u);                                 \
+            lo = word < lo ? word : lo;                                                            \
+            hi = word > hi ? word : hi;                                                            \
+        }                                                                                          \
+        *low = (uint16_t)lo ^ 0x8000u, *high = (uint16_t)hi ^ 0x8000u;                             \
+        wide = (uint32_t)all >> 16u;                                                               \
+    } while (0)
+void poulsback_index_take(uint16_t *restrict out, const void *restrict indices, unsigned size,
+                          unsigned count, uint32_t *restrict low, uint32_t *restrict high)
+{
+    uint32_t wide;
+    if (size == 1)
+        INDEX_TAKE(uint8_t);
+    else if (size == 2)
+        INDEX_TAKE(uint16_t);
+    else
+        INDEX_TAKE(uint32_t);
+    if (!wide)
+        return;
+    /* An index past 16 bits: the list again, and nothing of the first reading stays. Volatile: one
+     * load for each index, where GCC would make a vector loop with several. */
+    uint32_t lo = UINT32_MAX, hi = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const uint32_t v = ((const volatile index_word *)indices)[i];
+        out[i] = (uint16_t)v;
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    *low = lo, *high = hi;
+}
 
 static int generated_indices(struct poulsback_index_plan *p, enum mesa_prim mode, unsigned pv)
 {

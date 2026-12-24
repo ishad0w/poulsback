@@ -509,6 +509,10 @@ int poulsback_vertex_input_xy(struct poulsback_context *, const struct pipe_draw
 /* The lowest and highest of COUNT indices, one or more, at any alignment. */
 void poulsback_index_bounds(const void *indices, unsigned size, unsigned count, uint32_t *low,
                             uint32_t *high);
+/* The same for indices that another thread may write meanwhile. OUT takes the low 16 bits of each;
+ * those, LOW and HIGH are of the same reading. */
+void poulsback_index_take(uint16_t *out, const void *indices, unsigned size, unsigned count,
+                          uint32_t *low, uint32_t *high);
 /* INFO's index bounds, when it calls them valid, are the draw's own, found by a scan: never what
  * an application or Mesa states (gpu_draw).
  * 0, 1 for no complete primitive, or a negative error. The plan owns its canonical list and
