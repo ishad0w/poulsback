@@ -67,14 +67,16 @@ static int rect_object(struct poulsback_context *c, const struct poulsback_rect_
                                            .cover = o->mask ? &none : r});
 }
 /* Plans on copies of the mask and stencil state: nothing is appended before the plan is
- * reserved. */
+ * reserved. The objects past COUNT stay unset, and COVER but for a draw. */
 static void object_plan_begin(struct poulsback_context *c, struct poulsback_object_plan *p)
 {
-    *p = (struct poulsback_object_plan){.mask_cut = c->mask_cut,
-                                        .mask = c->mask,
-                                        .stencil_ready = c->stencil_ready,
-                                        .stencil_dirty = c->stencil_dirty,
-                                        .stencil_value = c->stencil_value};
+    p->count = 0;
+    p->mask_changes = 0;
+    p->mask_cut = c->mask_cut;
+    p->mask = c->mask;
+    p->stencil_ready = c->stencil_ready;
+    p->stencil_dirty = c->stencil_dirty;
+    p->stencil_value = c->stencil_value;
 }
 static int object_plan_rect(struct poulsback_context *c, struct poulsback_object_plan *p,
                             const struct sgx535_rect *r, float z, const uint32_t *colour,
@@ -445,7 +447,8 @@ int poulsback_context_load_prepare(struct poulsback_context *c,
     static const float vertices[6][6] = {{-1, 1, 0, 1, 0, 0}, {1, 1, 0, 1, 1, 0},
                                          {1, -1, 0, 1, 1, 1}, {-1, 1, 0, 1, 0, 0},
                                          {1, -1, 0, 1, 1, 1}, {-1, -1, 0, 1, 0, 1}};
-    *p = (struct poulsback_load_plan){.needed = !c->frame_cleared};
+    p->needed = !c->frame_cleared;
+    p->covered = p->no_color_load = p->sampled = false;
     if (!p->needed)
         return 0;
     p->covered = cover && c->color_load;

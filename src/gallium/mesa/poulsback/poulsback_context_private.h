@@ -223,10 +223,10 @@ struct poulsback_attachment_plan {
 };
 /* How a frame's first operation loads its target. NEEDED: the frame is neither cleared nor loaded
  * yet. SAMPLED: by the background object, else by a load draw. COVERED: the first draw writes every
- * pixel (docs/internals/mesa/frames.md#covering-first-draw). */
+ * pixel (docs/internals/mesa/frames.md#covering-first-draw). SHAPE, GPU and VERTICES are the load
+ * draw's, unset without one. */
 struct poulsback_load_plan {
     bool needed, sampled, no_color_load, covered;
-    struct poulsback_object_plan inert;
     poulsback_frame_shape shape;
     struct poulsback_frame_gpu_draw gpu;
     float vertices[6][6];
@@ -391,17 +391,11 @@ struct poulsback_index_plan {
 struct poulsback_open_draw {
     struct pipe_draw_info info; /* the first call's; its mode gives the primitive class */
     unsigned count;
-    uint8_t mode[POULSBACK_OPEN_DRAWS];
-    struct pipe_draw_start_count_bias draw[POULSBACK_OPEN_DRAWS];
     uint64_t key; /* POULSBACK_SELFCHECK: the bound state's digest */
     /* the vertices by which the absorbed vertex-buffer calls moved the opening binding; vb_offset,
      * the latest offsets, are bound by poulsback_context_draw_close */
     unsigned shift;
     unsigned vb_offset[PB_VERTEX_BUFFERS];
-    /* per vertex buffer the bytes [hull[i][0], hull[i][1]) every sub-draw's fetch lies in (empty:
-     * none). No open transfer's box may meet it: checked by map_buffer, by a joining call and by
-     * the draw. */
-    uint64_t hull[PB_VERTEX_BUFFERS][2];
     /* Vertices from user pointers, valid only during their call: the rows (ROW[i], ROWS rows of
      * buffer i) and u16 indices are copied when a call joins, and drawn as one indexed call.
      * LATEST, the latest binding, is bound afterwards. The copies stay allocated. */
@@ -412,6 +406,13 @@ struct poulsback_open_draw {
     size_t row_room[PB_VERTEX_BUFFERS];
     uint16_t *index;
     size_t index_room;
+    /* Of the members from here on poulsback_context_draw_close copies the COUNT sub-draws alone. */
+    uint8_t mode[POULSBACK_OPEN_DRAWS];
+    struct pipe_draw_start_count_bias draw[POULSBACK_OPEN_DRAWS];
+    /* per vertex buffer the bytes [hull[i][0], hull[i][1]) every sub-draw's fetch lies in (empty:
+     * none). No open transfer's box may meet it: checked by map_buffer, by a joining call and by
+     * the draw. */
+    uint64_t hull[PB_VERTEX_BUFFERS][2];
 };
 struct poulsback_element_source {
     uint64_t first, end;

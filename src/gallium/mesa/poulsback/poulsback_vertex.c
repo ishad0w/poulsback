@@ -64,6 +64,7 @@ struct poulsback_vertex_shader {
      * is NULL */
     const struct sgx535_vertex_nir_program *biased;
     const struct facts *biased_facts;
+    /* the words of the biased program last returned; no other program has constants that read them */
     struct poulsback_vertex_bias bias;
 };
 
@@ -481,8 +482,6 @@ void poulsback_vertex_forms(uint32_t samplers, const struct poulsback_fragment_t
         }
 }
 
-static const struct poulsback_vertex_bias no_bias;
-
 /* Words of a coordinate packed into an output's z and w (SGX535_VERTEX_FROM_Z) move to that
  * output's components. */
 static const struct poulsback_vertex_bias *output_bias(const struct poulsback_vertex_bias *bias,
@@ -490,15 +489,17 @@ static const struct poulsback_vertex_bias *output_bias(const struct poulsback_ve
                                                        uint32_t tc_count,
                                                        struct poulsback_vertex_bias *out)
 {
-    bool moved = false;
-    *out = *bias;
+    const struct poulsback_vertex_bias *given = bias;
     for (uint32_t t = 0; t < tc_count; t++)
         if (tc[t].location & SGX535_VERTEX_FROM_Z) {
+            if (bias == given) {
+                *out = *given;
+                bias = out;
+            }
             for (uint32_t c = 0; c < 4u; c++)
-                out->word[t][c] = c < 2u ? 0u : bias->word[t][c - 2u];
-            moved = true;
+                out->word[t][c] = c < 2u ? 0u : given->word[t][c - 2u];
         }
-    return moved ? out : bias;
+    return bias;
 }
 
 static enum sgx535_vertex_status
@@ -578,10 +579,14 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     unsigned from;
     if (tc_count > SGX535_VERTEX_TCS)
         return NULL;
-    bias = output_bias(bias ? bias : &no_bias, tc, tc_count, &aligned);
     /* the layout keys on which coordinates carry a bias; the words are the draw's constants */
-    const uint64_t mask = bias_mask(bias);
-    const uint32_t scaled = bias->scaled;
+    uint64_t mask = 0;
+    uint32_t scaled = 0;
+    if (bias) {
+        bias = output_bias(bias, tc, tc_count, &aligned);
+        mask = bias_mask(bias);
+        scaled = bias->scaled;
+    }
     for (unsigned n = 0, i = vs->last; n < VARIANTS; n++, i = (i + 1u) % VARIANTS)
         if (same_layout(&vs->variant[i].layout, components, tc, tc_count, clip_planes, key, mask,
                         scaled)) {
@@ -589,7 +594,8 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
             vs->use_shorter = vs->variant[i].shorter;
             vs->biased = vs->variant[i].biased;
             vs->biased_facts = &vs->variant[i].biased_facts;
-            vs->bias = *bias;
+            if (mask || scaled)
+                vs->bias = *bias;
             vs->last = i;
             return &vs->variant[i].program;
         }
@@ -620,7 +626,8 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     vs->biased = biased;
     vs->biased_facts = &v->biased_facts;
     vs->last = vs->next;
-    vs->bias = *bias;
+    if (mask || scaled)
+        vs->bias = *bias;
     v->shorter = vs->use_shorter = programs[from] == vs->shorter;
     v->scratch = vs->use_scratch = programs[from] == vs->scratch;
     /* A replaced variant's program stays placed under its old identity; the
