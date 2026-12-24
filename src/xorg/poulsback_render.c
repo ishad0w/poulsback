@@ -92,7 +92,7 @@ struct poulsback_render {
     CompositeProcPtr composite;
     TrapezoidsProcPtr fb_trapezoids;
     TrianglesProcPtr fb_triangles;
-    unsigned long shapes; /* Shape requests answered by fb on the CPU. */
+    unsigned long shapes; /* Shape and filtered requests answered by fb on the CPU. */
     struct poulsback_route_fb_over fb_over;
     unsigned long single_over; /* Declined Overs whose OutReverse/Add split was refused. */
     unsigned long split_traps; /* Trapezoid requests drawn in parts (split_trapezoids)... */
@@ -166,6 +166,15 @@ static Bool blend(int op, Bool opaque, struct sgx535_fs_epilogue_key *out)
     key.rgb_dst = key.alpha_dst = destination;
     *out = key;
     return TRUE;
+}
+
+/* Whether a Picture's FILTER gives each pixel its own texel when there is no transform: the samples
+ * are texel centres, where bilinear weights the other three texels by 0. A convolution reads its
+ * whole kernel there too. The server resolves Good and Best to Bilinear before a Picture holds
+ * them. */
+static Bool filter_exact(int filter)
+{
+    return filter == PictFilterNearest || filter == PictFilterBilinear || filter == PictFilterFast;
 }
 
 static Bool picture_supported(PicturePtr p, Bool source, Bool mask)
@@ -1068,8 +1077,8 @@ static Bool shape_unbounded(CARD8 op)
 }
 
 struct shape_access {
-    PixmapPtr pixmap[4];
-    void *hidden[4];
+    PixmapPtr pixmap[6];
+    void *hidden[6];
     unsigned count;
 };
 
@@ -1278,9 +1287,7 @@ static Bool opaque_picture(PicturePtr src, PicturePtr mask, PicturePtr dst)
     return !mask && src->pDrawable && src->pDrawable->type == DRAWABLE_PIXMAP &&
            dst->pDrawable->type == DRAWABLE_PIXMAP && src->format == PICT_a8r8g8b8 &&
            dst->format == PICT_a8r8g8b8 && !src->transform && !src->alphaMap && !dst->alphaMap &&
-           !src->clientClip &&
-           (src->filter == PictFilterNearest || src->filter == PictFilterBilinear ||
-            src->filter == PictFilterFast) &&
+           !src->clientClip && filter_exact(src->filter) &&
            poulsback_exa_opaque((PixmapPtr)src->pDrawable);
 }
 
@@ -1305,6 +1312,28 @@ static Bool opaque_texels(PicturePtr src, PicturePtr dst, int sx, int sy, int *t
     return *top < s->height && *top - h >= -1;
 }
 
+static Bool filtered(PicturePtr p)
+{
+    return p && !filter_exact(p->filter);
+}
+
+/* A filter that reads more than a pixel's own texel is fb's, and EXA must not see it: without
+ * looking at the filter it copies such a source, tiles with it or fills with its one texel.
+ * FALSE, nothing drawn, for any other request. */
+static Bool filtered_request(CARD8 op, PicturePtr src, PicturePtr mask, PicturePtr dst, INT16 sx,
+                             INT16 sy, INT16 mx, INT16 my, INT16 dx, INT16 dy, CARD16 width,
+                             CARD16 height)
+{
+    struct shape_access access;
+    if (!(filtered(src) || filtered(mask)) || !shape_begin(&access, op, NULL, src, dst))
+        return FALSE;
+    shape_expose(&access, mask, FALSE);
+    shape_expose(&access, mask ? mask->alphaMap : NULL, FALSE);
+    fbComposite(op, src, mask, dst, sx, sy, mx, my, dx, dy, width, height);
+    shape_end(&access, dst);
+    return TRUE;
+}
+
 /* Above EXA's Composite, which learns the rectangles only after the target's CPU access: a request
  * that writes the whole target needs no postponed fill drawn under it, and an opaque picture over
  * all of it is a copy of rows. */
@@ -1312,6 +1341,8 @@ static void CompositeRequest(CARD8 op, PicturePtr src, PicturePtr mask, PictureP
                              INT16 sy, INT16 mx, INT16 my, INT16 dx, INT16 dy, CARD16 width,
                              CARD16 height)
 {
+    if (filtered_request(op, src, mask, dst, sx, sy, mx, my, dx, dy, width, height))
+        return;
     if ((op == PictOpSrc || op == PictOpOver) &&
         whole_target(src, mask, dst, dx, dy, width, height)) {
         int top;

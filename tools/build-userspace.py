@@ -361,6 +361,15 @@ COMPONENTS = {
     "xorg-bo-cache": (["xorg/poulsback_bo_cache.c"], "test_poulsback_bo_cache.c"),
     "xorg-copy": (["xorg/poulsback_copy.c"], "test_poulsback_copy.c"),
     "xorg-exa-access": (["xorg/poulsback_copy.c"], "test_poulsback_exa_access.c"),
+    "xorg-render-request": (
+        [
+            "xorg/poulsback_copy.c",
+            "xorg/poulsback_render_route.c",
+            "xorg/poulsback_render_tile.c",
+            "xorg/poulsback_render_trap.c",
+        ],
+        "test_poulsback_render_request.c",
+    ),
     "xorg-dri2": ([], "test_poulsback_dri2.c"),
     "xorg-display-shadow": ([], "test_poulsback_display_shadow.c"),
     "xorg-present": ([], "test_poulsback_present.c"),
@@ -449,6 +458,26 @@ def component_options(name, libva_include=None):
             "-Wno-unused-parameter",
             "-I" + str(ROOT / "tests/unit/xorg-mocks"),
             "-I" + str(ROOT / "src/xorg"),
+            *shlex.split(libdrm),
+        ]
+    if name == "xorg-render-request":
+        # The test includes poulsback_render.c under the stand-ins above and the warnings of
+        # packaging/tools/build-ddx.py.
+        libdrm = subprocess.check_output(["pkg-config", "--cflags", "libdrm"], text=True)
+        return [
+            "-std=gnu11",
+            "-Wno-conversion",
+            "-Wno-unused-parameter",
+            "-Wno-pedantic",
+            "-Wno-sign-compare",
+            "-Wno-missing-field-initializers",
+            "-ffunction-sections",
+            # ahead of the kernel's header of the same name
+            "-iquote",
+            str(ROOT / "src/gallium/mesa/poulsback"),
+            "-I" + str(ROOT / "tests/unit/xorg-mocks"),
+            "-I" + str(ROOT / "src/xorg"),
+            "-I" + str(ROOT / "include/uapi/poulsback"),
             *shlex.split(libdrm),
         ]
     if name == "fs-backend":
@@ -669,6 +698,8 @@ def component_link_options(name):
             else []
         ),
         *(["-lpixman-1"] if name == "render-trap" else []),
+        # poulsback_render.c's engine side, which no request to EXA or fb reaches.
+        *(["-Wl,--gc-sections"] if name == "xorg-render-request" else []),
     ]
 
 

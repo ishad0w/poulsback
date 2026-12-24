@@ -42,6 +42,10 @@ Operators:
   maps retain fb fallback, but for one transform: a large opaque picture whose rows are only
   reversed is [copied row by row](../xorg.md#copies-between-xs-own-pixmaps).
 
+A request whose source or mask has a convolution filter goes to fb before EXA sees it. EXA does not
+look at the filter: it would copy such a source, tile with it or fill with its one texel. The log's
+*Render shapes* line counts these requests too.
+
 The same builder holds the video sources of [Xv](#xv): planar YUV, NV12 and packed YUY2 and UYVY
 decoded from limited range, BT.601 or BT.709, to opaque RGB (Src, no mask, Pad).
 

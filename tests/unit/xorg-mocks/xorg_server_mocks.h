@@ -258,6 +258,7 @@ Bool miModifyPixmapHeader(PixmapPtr pixmap, int width, int height, int depth, in
 #define CREATE_PIXMAP_USAGE_GLYPH_PICTURE 3
 #define EXA_PM_IS_SOLID(drawable, pm)                                                              \
     (((pm) & ((1UL << (drawable)->depth) - 1)) == ((1UL << (drawable)->depth) - 1))
+struct _Picture;
 typedef struct _ExaDriver {
     int exa_major, exa_minor, flags, pixmapOffsetAlign, pixmapPitchAlign, maxX, maxY;
     void *(*CreatePixmap2)(ScreenPtr, int, int, int, int, int, int *);
@@ -273,6 +274,11 @@ typedef struct _ExaDriver {
     Bool (*PrepareCopy)(PixmapPtr, PixmapPtr, int, int, int, Pixel);
     void (*Copy)(PixmapPtr, int, int, int, int, int, int);
     void (*DoneCopy)(PixmapPtr);
+    Bool (*CheckComposite)(int, struct _Picture *, struct _Picture *, struct _Picture *);
+    Bool (*PrepareComposite)(int, struct _Picture *, struct _Picture *, struct _Picture *,
+                             PixmapPtr, PixmapPtr, PixmapPtr);
+    void (*Composite)(PixmapPtr, int, int, int, int, int, int, int, int);
+    void (*DoneComposite)(PixmapPtr);
     int (*MarkSync)(ScreenPtr);
     void (*WaitMarker)(ScreenPtr, int);
 } ExaDriverRec, *ExaDriverPtr;
