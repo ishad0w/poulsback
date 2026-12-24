@@ -1215,6 +1215,72 @@ static void wide_context(void)
     wide_no_room = false;
     active = NULL;
 }
+/* The depth plane of another origin finds no memory, or is no target: the draw is refused and the
+ * stage stays, with the viewport, the scissor and the plane of its place, so a later draw there is
+ * right and one elsewhere tries again. */
+static struct pipe_resource *wide_plane; /* what resource_create gives */
+static unsigned planes_asked;
+static struct pipe_resource *plane_create(struct pipe_screen *screen, const struct pipe_resource *t)
+{
+    (void)screen;
+    CHECK(t->format == PIPE_FORMAT_Z24_UNORM_S8_UINT && t->width0 == 2048 && t->height0 == 1080);
+    planes_asked++;
+    return wide_plane;
+}
+static void wide_no_plane(void)
+{
+    struct pipe_screen screen = {.resource_create = plane_create, .resource_destroy = trim_destroy};
+    struct pipe_resource window = {.format = PIPE_FORMAT_B8G8R8X8_UNORM}, stage = window,
+                         depth = {.format = PIPE_FORMAT_Z24_UNORM_S8_UINT}, plane = depth,
+                         foreign = {.screen = &screen, .format = PIPE_FORMAT_Z16_UNORM};
+    const struct pipe_scissor_state there = {2600, 0, 2700, 1080};
+    struct poulsback_context c;
+    scene(&c, 2048, 1080);
+    c.frame = c.frame_cleared = false;
+    c.base.screen = &screen;
+    c.fb.zsbuf = (struct pipe_surface){.format = depth.format, .texture = &plane};
+    c.wide.window = &window, c.wide.stage = &stage, c.wide.depth = &depth;
+    CHECK(poulsback_wide_view_init(2944, 1080, &c.wide.view));
+    c.wide.active = c.wide.depth_bound = true;
+    wide_job_count = trim_destroyed = 0;
+    c.wide.viewport = gl_viewport(2500, 0, 400, 1080, 1080);
+    c.wide.scissor = there;
+    /* four origins have planes and the bound one is the next to be replaced; or there is room */
+    for (unsigned full = 0; full < 2; full++) {
+        for (unsigned i = 0; i < POULSBACK_WIDE_PLANES; i++)
+            c.wide.planes[i] =
+                (struct poulsback_wide_plane){.plane = full || !i ? &plane : NULL, .y = 32u * i};
+        c.wide.planes[0].z_drawn = (struct sgx535_rect){0, 0, 64, 64};
+        const struct poulsback_wide_plane was = c.wide.planes[0];
+        for (unsigned made = 0; made < 2; made++) {
+            pipe_reference_init(&foreign.reference, 1);
+            wide_plane = made ? &foreign : NULL;
+            planes_asked = 0;
+            poulsback_context_wide_states(&c);
+            CHECK(poulsback_context_wide_draw(&c, NULL, NULL, 0) ==
+                  (full || made ? -EOPNOTSUPP : -ENOMEM));
+            CHECK(planes_asked == !full && trim_destroyed == (full ? 1u : made));
+            CHECK(!c.wide.view.x && !c.wide.view.y && !c.wide.plane && !c.wide.next_plane);
+            CHECK(!memcmp(&c.wide.planes[0], &was, sizeof(was)) && c.wide.planes[1].y == 32 &&
+                  !c.wide.planes[1].plane == !full && !c.wide.z_lost.x1);
+            CHECK(c.fb.zsbuf.texture == &plane && c.viewport.translate[0] == 2700);
+            CHECK(c.scissor.minx == 2048 && c.scissor.maxx == 2048);
+        }
+    }
+    c.wide.viewport = gl_viewport(0, 0, 2048, 1080, 1080);
+    poulsback_context_wide_states(&c);
+    CHECK(!poulsback_context_wide_draw(&c, NULL, NULL, 0) && !planes_asked &&
+          c.viewport.translate[0] == 1024);
+    /* without the depth the stage needs no plane */
+    c.wide.depth_bound = false;
+    c.wide.viewport = gl_viewport(2500, 0, 400, 1080, 1080);
+    poulsback_context_wide_states(&c);
+    CHECK(!poulsback_context_wide_draw(&c, NULL, NULL, 0) && c.wide.view.x == 896 &&
+          c.viewport.translate[0] == 2700 - 896 && c.scissor.minx == 1704);
+    CHECK(!planes_asked && !wide_job_count);
+    c.wide = (struct poulsback_wide){0};
+    active = NULL;
+}
 /* The frame's use through the context's own paths, on the actual frame writer
  * (docs/internals/mesa/frames.md#region-frames, #z-free-frames): mask_draw appends the context's objects to
  * it, and a GPU draw goes in as the context's does, with draw_prepare's cover and the viewport
@@ -1938,6 +2004,7 @@ int main(void)
     frame_extent();
     wide_model();
     wide_context();
+    wide_no_plane();
     wide_trim();
     wide_vertices();
     wide_rectangles();

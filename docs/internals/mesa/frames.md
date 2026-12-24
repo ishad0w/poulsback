@@ -1267,6 +1267,9 @@ A plane for a new origin starts from the last whole clears' values, or undefined
 depth before its first clear; a whole depth-only clear in its first frame clears its pending
 stencil first.
 
+Without memory for the plane of a new origin the draw or clear is refused. The stage, its viewport
+and the bound plane then stay as they were, and the next draw there tries again.
+
 Each origin's depth lives in its own plane; there is no drawable-sized depth to load from. Each
 plane records the drawable pixels whose depth, and apart from them whose stencil, its draws and part
 clears wrote since the last whole clear of that buffer (one rectangle each).
