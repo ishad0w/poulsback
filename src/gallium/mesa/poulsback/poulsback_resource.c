@@ -2143,11 +2143,11 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
             goto done;
         r->kept_busy = false; /* idle or replaced */
     }
-    /* Only now is the list final, as the waits above may have dropped the lock. A whole discard
-     * empties the valid range, so it overlaps every open transfer. */
+    /* Only now is the list final, as the waits above may have dropped the lock. Reads share bytes.
+     * A whole discard empties the valid range, so it overlaps every open transfer. */
     const bool whole = (usage & PIPE_MAP_WRITE) && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
     for (p = d->transfers; p; p = p->next)
-        if (same_storage(p->owner, r) &&
+        if (same_storage(p->owner, r) && ((usage | p->base.usage) & PIPE_MAP_WRITE) &&
             (whole || ((unsigned)box->x < (unsigned)p->base.box.x + (unsigned)p->base.box.width &&
                        (unsigned)p->base.box.x < (unsigned)box->x + (unsigned)box->width))) {
             ret = -EBUSY;

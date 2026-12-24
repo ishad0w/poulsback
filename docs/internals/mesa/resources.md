@@ -147,9 +147,9 @@ copy, on the CPU.
 - `resource_copy_region` between buffers supports same-domain 1D byte ranges only. Between textures
   the context's own hook copies on the CPU ([CPU routes](index.md#cpu-routes)).
 - A buffer copy refuses while either buffer has an open transfer.
-- `clear_buffer` and a second map refuse only a range overlapping an open transfer;
-  a disjoint range is admitted. A write map with DISCARD_WHOLE_RESOURCE overlaps every open
-  transfer.
+- `clear_buffer` and a second map refuse only a range overlapping an open transfer, unless both
+  only read: feedback and selection map an interleaved buffer once for each array. A write map with
+  DISCARD_WHOLE_RESOURCE overlaps every open transfer.
 - Foreign/image/depth resources and invalid spans refuse.
 
 ### Fences
