@@ -218,6 +218,59 @@ traffic sets the rate.
   slice state, whether a slice was pending and whether the first status read already saw the bit
   would separate slice 1's back end from slice 2's control stream.
 
+**Narrower hypothesis: the VEC's register port.** The transaction that times out is an MTX access to
+a VEC register while the VEC waits for memory ([HW-MSVDX-H004](../re/register.md#hw-msvdx-h004)).
+What speaks for it:
+
+- **Source.** The firmware polls VEC registers exactly while the VEC waits for memory. It reads
+  `RENDEC_STATUS` in a loop until the RENDEC has written its data out, after every token push and at
+  every front-end end of slice, and it reads the shift-register response in a loop while the first
+  bitstream words arrive. An async MPEG-2 slice makes at least 19 VEC reads and 17 VEC writes
+  besides its control stream's (counted on the host model, where every wait ends at once). The
+  firmware's event waits read only the core block's `INTERRUPT_STATUS`.
+- **Observed.** In the three S3 cases above the VEC refused the host's reads with the MTX parked; in the
+  one where core reads were timed, those stayed fast.
+
+What does not settle it:
+
+- **The slice count.** An MPEG-2 1080p picture repeats these accesses 68 times, a single-slice H.264
+  picture makes them once, which would explain why the events are mostly MPEG-2. But they are not
+  spread evenly over the slices: in the small set above they cluster in the first 16, and single-slice
+  H.264 pictures were hit too. So no rate per slice can be derived from these counts.
+- **The status-polling pause.** The one that showed no gain was in the event wait, which reads the core
+  block.
+
+**Main alternative: the control stream's own transfers.** The slice's control stream and its tables
+arrive by DMA, and the MTX writes the VEC registers that stream names. Loading the MPEG-2 tables once
+per context removed that DMA from every later slice and about a third of the events with it
+([levers](#levers)), which speaks for the transfers, or for the writes that queue behind them.
+
+What would test it, cheapest first; all but the first need composited load runs on a board:
+
+| Test | Supports the hypothesis | Contradicts it |
+| --- | --- | --- |
+| The slice of each event, from the `msg=` and `mtx=` fields the driver logs already. They name the slice, not the step inside it | Events spread like the slices that wait longest for memory | Events that follow slice 1 or 2 whatever the slices hold |
+| H.264 cut into 68 slices per 1080p picture, beside the MPEG-2 clip | Events per slice near MPEG-2's | Still none or almost none over a comparable number of slices |
+| A record of the first status read that shows the bit, with a status read after each step of the slice, sent in the HW_PANIC information word, which is zero for this reason | Mostly the flush waits, the shift-register waits or a step that writes the VEC | Mostly the event wait, with no VEC access since the last clean read |
+| A pause between the reads of the flush and shift-register waits only | Fewer events | No change, with the record above still naming those waits |
+
+If a flush wait's read is what times out, the read has no side effect and could be repeated in place
+instead of resubmitting the picture. Such a read returns 0, as the host's did, and 0 also means a
+finished flush: today the bit ends the picture at the next event wait before that matters.
+
+**Second hypothesis: a time window, not a slice number.** The events may cluster because composition
+starts at a fixed phase of the picture ([HW-MSVDX-H005](../re/register.md#hw-msvdx-h005)). None
+after slice 30 of 68, in the 31 events above, and a replay's failures in its first burst fit such a
+window of several milliseconds. The set is small: in a larger one, of mixed clips and firmware, more
+than half of the events were in slice 9 or later.
+The second replay, after a 5 ms pause, has too few cases to say whether the pause helps.
+
+The kernel can test it without a firmware change: record the time from the job's feed and from the last
+SGX start to each event, on clips whose time per slice differs several times over. 720p and 1080p
+MPEG-2 do not: a slice takes about 0.4 ms in both under the compositor. Events that keep their time
+after the SGX start while their slice number moves support it; events that keep their slice number
+contradict it. If it holds, a short delay of the job's start is a lever.
+
 A RENDEC base register read as zero while bit 24 rises after such an event is, by the same
 hypothesis ([HW-MSVDX-H002](../re/register.md#hw-msvdx-h002)), the host-port side of the same stall:
 a host read that timed out, not lost state. Every recorded case read the programmed value again
@@ -277,6 +330,7 @@ for this purpose.
 | --- | --- | --- |
 | Firmware status polling | **Observed: no gain.** Our slice engine reads `INTERRUPT_STATUS` in a tight loop while it waits. A pause between those reads did not lower the rate on the Dell or the LOOX. | Waiting on the MTX interrupt instead: not measured. |
 | MPEG-2 VLC tables per slice | **Observed: about a third fewer events.** Loading the VLC tables once per context (`CONDITIONAL_SKIP`, as H.264 does) instead of on every slice (68 table transfers per 1080p picture) lowered the events per 1,000 MPEG-2 pictures by 29 % on the Dell and 34 % on the LOOX, with no change in decode time per picture. | In place ([VA driver](../internals/video/va-driver.md)). |
+| Pause between the firmware's VEC reads | **Not measured.** The flush and shift-register waits read VEC registers in a tight loop while the VEC waits for memory; the [narrower hypothesis](#hypothesis-and-confidence) predicts fewer events with a pause there. | A longer wait per slice, up to one pause per flush. |
 | No early return for the first slice | **Observed: no gain.** Slice overlap lets slice 1's back end run while slice 2's control stream is written, where most events are detected. Disabling the early return for a picture's first slice did not lower the rate. | — |
 | SGX pixel-task cap while decoding | **Source.** Fewer pixel tasks or partitions in `DMS_CTRL` while a decode job runs would bound SGX's outstanding memory traffic (hypothesis). | Slower composition during decode. |
 | Holding SGX starts during the first slices | **Hypothesis.** Full exclusion cannot fit: at 1080p30 on the Dell, decode (25–30 ms per picture) and composition (about 26 ms) together exceed the 33 ms frame. A short window at picture start might. | Cross-engine scheduling. |
@@ -351,7 +405,8 @@ MPEG-2 plays, and none or almost none with compositing off.
 
 | Item | What would settle it |
 | --- | --- |
-| Which transaction times out | The diagnostic fields named under [hypothesis](#hypothesis-and-confidence) |
+| Which transaction times out; a VEC register access (hypothesis) | The tests listed under [hypothesis](#hypothesis-and-confidence) |
+| Whether the events follow the time since composition started (hypothesis) | Event times against the last SGX start, on clips with very different times per slice |
 | The remaining levers' effects | The comparison described under [levers](#levers), one lever at a time |
 | The post-reset first-DMA stall (about 1 % of resets, a HOLD) | The rate of that stall with the drain-first reset; the mechanism is a [firmware-page open item](video-firmware.md#open-items) |
 | Oak Trail bit-26 rate | The composited load on the Q550/C |

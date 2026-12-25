@@ -539,12 +539,11 @@ static VAStatus vc1_prepare_pic(struct pb_va_pic_job *job, const void *pic_param
         }
     }
 
-    /* FFmpeg sets intensity_compensation only for interlaced frame pictures (the INTCOMP bit) and
-     * signals the others by MVMODE, which the VA definition also allows: either turns it on. */
+    /* INTCOMP is an interlaced frame picture's element; the others code it as MVMODE. A
+     * client may leave its last INTCOMP set, so the flag counts only where it is coded. */
     rotate_ic = is_ref && is_first_field && (hw_fcm == VC1_HW_FCM_FLDI);
-    ic_on =
-        p->picture_fields.bits.intensity_compensation ||
-        (hw_fcm != VC1_HW_FCM_FRMI && p->mv_fields.bits.mv_mode == VAMvModeIntensityCompensation);
+    ic_on = hw_fcm == VC1_HW_FCM_FRMI ? p->picture_fields.bits.intensity_compensation
+                                      : p->mv_fields.bits.mv_mode == VAMvModeIntensityCompensation;
     if (hw_ptype == VC1_HW_PTYPE_P && ic_on) {
         if (hw_fcm == VC1_HW_FCM_FLDI) {
             uint8_t s1 = (uint8_t)(p->luma_scale & 0x3fu);
@@ -553,10 +552,8 @@ static VAStatus vc1_prepare_pic(struct pb_va_pic_job *job, const void *pic_param
             uint8_t sh2 = (uint8_t)(p->luma_shift2 & 0x3fu);
             uint8_t icf = p->intensity_compensation_field;
             /* Table 109: 0 both, 1 top, 2 bottom. Both: the second pair as given ((0, 0) is legal,
-             * ST 421 10.3.8). Bottom only: the bitstream's one pair is the bottom field's. FFmpeg
-             * passes it as the second pair with the first at its default (32, 0); a client that
-             * follows the syntax names passes it as the first with the second zero. The one
-             * ambiguous case, a coded (32, 0) from such a client, is read as FFmpeg's. */
+             * ST 421 10.3.8). Bottom only: the bitstream's one pair is the bottom field's, which
+             * may come as the first pair with a zero second one; a second pair counts if set. */
             if (icf > 2u)
                 return vc1_refuse(drv, VA_STATUS_ERROR_INVALID_PARAMETER);
             if (icf == 1u) {
@@ -564,7 +561,7 @@ static VAStatus vc1_prepare_pic(struct pb_va_pic_job *job, const void *pic_param
                 cur_s1 = s1;
                 cur_sh1 = sh1;
             } else if (icf == 2u) {
-                const bool second = s2 || sh2 || (s1 == 32u && !sh1);
+                const bool second = s2 || sh2;
                 ic_field = 2u;
                 cur_s2 = second ? s2 : s1;
                 cur_sh2 = second ? sh2 : sh1;
@@ -929,6 +926,13 @@ static void store_ic_slot(struct pb_va_vc1_ic_slot *slot, bool second, uint8_t t
     }
 }
 
+void pb_va_vc1_new_anchor(struct pb_va_context *c)
+{
+    memset(&c->vc1_frame_ic, 0, sizeof(c->vc1_frame_ic));
+    memcpy(&c->vc1_ic[0], &c->vc1_ic[1], sizeof(c->vc1_ic[0]));
+    memset(&c->vc1_ic[1], 0, sizeof(c->vc1_ic[1]));
+}
+
 void pb_va_vc1_commit_picture(struct pb_va_context *c, struct pb_va_surface *target,
                               const void *state_buf)
 {
@@ -940,31 +944,24 @@ void pb_va_vc1_commit_picture(struct pb_va_context *c, struct pb_va_surface *tar
     target->vc1_fcm = st->hw_fcm;
     target->vc1_rangered = st->rangered;
     target->vc1_tff = st->tff;
+    if (st->is_first_field) /* a frame is its own first field */
+        pb_va_vc1_new_anchor(c);
     /* The B pictures after a new anchor take its intensity compensation. */
-    c->vc1_frame_ic.on = st->frame_ic ? 1u : 0u;
-    c->vc1_frame_ic.scale = st->frame_ic ? st->ic_scale1 : 0u;
-    c->vc1_frame_ic.shift = st->frame_ic ? st->ic_shift1 : 0u;
-
-    if (st->hw_fcm == VC1_HW_FCM_FLDI) {
-        if (st->is_first_field) {
-            c->vc1_ic[0][0] = c->vc1_ic[1][0];
-            c->vc1_ic[0][1] = c->vc1_ic[1][1];
-            memset(&c->vc1_ic[1][0], 0, sizeof(c->vc1_ic[1]));
-        }
-        if (st->hw_ptype == VC1_HW_PTYPE_P && st->ic_field) {
-            if (st->ic_field & 1u) {
-                bool cur_frame = (st->tff != 0u && !st->is_first_field);
-                bool second = (st->tff != 0u) ? (st->is_first_field != 0u) : !st->is_first_field;
-                store_ic_slot(&c->vc1_ic[cur_frame ? 1 : 0][0], second, 1u, st->ic_scale1,
-                              st->ic_shift1);
-            }
-            if (st->ic_field & 2u) {
-                bool cur_frame = (st->tff == 0u && !st->is_first_field);
-                bool second = (st->tff != 0u) ? !st->is_first_field : (st->is_first_field != 0u);
-                store_ic_slot(&c->vc1_ic[cur_frame ? 1 : 0][1], second, 2u, st->ic_scale2,
-                              st->ic_shift2);
-            }
-        }
+    if (st->frame_ic) {
+        c->vc1_frame_ic.on = 1u;
+        c->vc1_frame_ic.scale = st->ic_scale1;
+        c->vc1_frame_ic.shift = st->ic_shift1;
+    }
+    /* Field pictures only. */
+    if (st->ic_field & 1u) {
+        bool cur_frame = (st->tff != 0u && !st->is_first_field);
+        bool second = (st->tff != 0u) ? (st->is_first_field != 0u) : !st->is_first_field;
+        store_ic_slot(&c->vc1_ic[cur_frame ? 1 : 0][0], second, 1u, st->ic_scale1, st->ic_shift1);
+    }
+    if (st->ic_field & 2u) {
+        bool cur_frame = (st->tff == 0u && !st->is_first_field);
+        bool second = (st->tff != 0u) ? !st->is_first_field : (st->is_first_field != 0u);
+        store_ic_slot(&c->vc1_ic[cur_frame ? 1 : 0][1], second, 2u, st->ic_scale2, st->ic_shift2);
     }
 }
 

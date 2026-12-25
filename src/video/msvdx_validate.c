@@ -25,6 +25,8 @@
      MSVDX_RENDER_FLAG_DEBLOCK_ENABLE | MSVDX_RENDER_FLAG_VLD | MSVDX_RENDER_FLAG_NO_RESPONSE |    \
      MSVDX_RENDER_FLAG_HOST_INT | MSVDX_RENDER_FLAG_VC1_BITPLANE)
 #define VAL_OPMODE_ALLOWED_MASK 0x07377f1fu
+/* Bound on SR_SETUP's bit offset: holds every codec's slice header and a VC-1 picture's bitplanes. */
+#define VAL_SR_MAX_BIT_OFFSET (1u << 17)
 
 enum val_lldma_mask {
     VAL_LLDMA_VLC = 1u << 0,
@@ -70,7 +72,7 @@ enum {
 #define VAL_CMDS_LAST_REG (0x1000u + 4u * (VAL_CMDS_COUNT - 1u))
 #define VAL_CMDS_BIT(i) ((uint32_t)1u << (i))
 /* Rows in val_regs[] (checked at the table). */
-#define VAL_REG_ROWS 52u
+#define VAL_REG_ROWS 61u
 /* room[] slots: 0..31 reference bases, then CMDS by index, then BE bases. */
 #define VAL_ROOM_CMDS 32u
 #define VAL_ROOM_COL_CUR (VAL_ROOM_CMDS + VAL_CMDS_COUNT)
@@ -79,7 +81,20 @@ enum {
 #define VAL_ROOM_COUNT (VAL_ROOM_BITPLANE + 1u)
 #define VAL_HAS(st, i) (((st)->cmds_written >> (i)) & 1u)
 
-enum val_vc1_geometry {
+/* Each codec's geometry registers: a slice writes them all, one value each, and slice_geometry_ok
+ * holds them to each other, the render message and the picture size. A front-end and a back-end
+ * register that hold the same word are a pair (H.264). */
+enum {
+    VAL_H264_SPS0,
+    VAL_H264_PPS0,
+    VAL_H264_CUR_PIC0,
+    VAL_H264_SLICE0,
+    VAL_H264_SLICE1,
+    VAL_H264_BE, /* the same five of the back end */
+    VAL_H264_FE_SLICE2 = VAL_H264_BE + 5,
+    VAL_GEOMETRY_MAX
+};
+enum {
     VAL_VC1_FE_PPS0,
     VAL_VC1_FE_MVD_LITE0,
     VAL_VC1_BE_SPS1,
@@ -87,8 +102,32 @@ enum val_vc1_geometry {
     VAL_VC1_BE_PPS0,
     VAL_VC1_BE_MVD2,
     VAL_VC1_BE_MVD3,
-    VAL_VC1_BE_MVD4,
-    VAL_VC1_GEOMETRY_COUNT
+    VAL_VC1_BE_MVD4
+};
+enum {
+    VAL_MPEG2_FE_PPS0,
+    VAL_MPEG2_FE_SLICE,
+    VAL_MPEG2_BE_SPS0,
+    VAL_MPEG2_BE_SPS1,
+    VAL_MPEG2_BE_PPS2,
+    VAL_MPEG2_BE_SLICE
+};
+enum {
+    VAL_MPEG4_FE_SPS0,
+    VAL_MPEG4_FE_VOP_SPS0,
+    VAL_MPEG4_FE_SLICE0,
+    VAL_MPEG4_BE_SPS0,
+    VAL_MPEG4_BE_SPS1,
+    VAL_MPEG4_BE_VOP_SPS1,
+    VAL_MPEG4_BE_SLICE0,
+    VAL_MPEG4_FE_PICSH_PPS0 /* a slice with short video headers only */
+};
+static const uint16_t val_geometry_regs[5][VAL_GEOMETRY_MAX] = {
+    {0},
+    {0x0a00, 0x0a04, 0x0a08, 0x0a0c, 0x0a10, 0x0ad8, 0x0adc, 0x0ae0, 0x0ae4, 0x0ae8, 0x0a18},
+    {0x0c04, 0x0c10, 0x0c54, 0x0c58, 0x0c64, 0x0c74, 0x0c78, 0x0c7c},
+    {0x0e0c, 0x0e14, 0x0e50, 0x0e54, 0x0e60, 0x0e64},
+    {0x0e00, 0x0e04, 0x0e10, 0x0e50, 0x0e54, 0x0e5c, 0x0e70, 0x0e0c},
 };
 
 /* What the job's slices have written so far. Hypothesis: MSVDX keeps register values across jobs
@@ -101,8 +140,10 @@ struct val_slice_vas {
     uint32_t cmds[VAL_CMDS_COUNT];
     /* req_seen[r] bit i: register lo + 4 * i of required row r written. */
     uint32_t req_seen[VAL_REG_ROWS];
-    uint32_t vc1_seen;
-    uint32_t vc1_geometry[VAL_VC1_GEOMETRY_COUNT];
+    /* Every required register of ix_codec is written; none is forgotten within a job. */
+    bool req_done;
+    uint32_t geometry_seen; /* bit i: this slice wrote val_geometry_regs[codec][i] */
+    uint32_t geometry[VAL_GEOMETRY_MAX];
     /* room[k]: the fewest bytes left in its BO, over every value the picture wrote to address
      * register k; 0 if one was outside or lacked the access. */
     uint32_t room[VAL_ROOM_COUNT];
@@ -233,17 +274,14 @@ static bool opmode_valid(uint32_t op_mode, uint32_t stride_mask, uint32_t *strid
     /* 1 = H.264, 2 = VC-1, 3 = MPEG-2, 4 = MPEG-4. */
     if (!stride || codec < 1u || codec > 4u)
         return false;
+    /* ASYNC_MODE as every producer sets it: 1 for MPEG-2 and MPEG-4, else 0. */
+    if (((op_mode >> 13) & 3u) != (codec >= 3u ? 1u : 0u))
+        return false;
     if (stride_out)
         *stride_out = stride;
     if (codec_out)
         *codec_out = codec;
     return true;
-}
-
-/* VEC RAM byte offset of the MPEG-4 front-end state area, the same on both chips. */
-static uint32_t mpeg4_fe_state_base(void)
-{
-    return MSVDX_FW_MPEG4_FE_BASE;
 }
 
 static bool check_lldma_desc(const struct msvdx_validate_in *in, uint32_t codec,
@@ -258,7 +296,7 @@ static bool check_lldma_desc(const struct msvdx_validate_in *in, uint32_t codec,
     uint32_t burst = (dw[3] >> 26) & 7u;
     uint32_t mmu = dw[3] & 0x0fu;
     uint32_t src = dw[6];
-    uint32_t pw_bytes, bytes, mpeg4_base;
+    uint32_t pw_bytes, bytes;
     bool ok = false;
 
     if ((dw[0] & 0x8fffffffu) || (dw[1] & 0x7ff80000u) || (dw[3] & 0xe3fffff0u) || dw[4] || dw[5] ||
@@ -266,7 +304,6 @@ static bool check_lldma_desc(const struct msvdx_validate_in *in, uint32_t codec,
         return false;
     pw_bytes = 4u >> pw;
     bytes = units * pw_bytes;
-    mpeg4_base = mpeg4_fe_state_base();
 
     /* VLC RAM: 16-bit entries at a 4-byte register stride (msvdx_cmd.h). */
     if ((kind_mask & VAL_LLDMA_VLC) && dir == 0u && pw == 1u && pi == 0u && incr == 1u &&
@@ -282,21 +319,21 @@ static bool check_lldma_desc(const struct msvdx_validate_in *in, uint32_t codec,
         bool want_save = (kind_mask & VAL_LLDMA_SAVE) != 0u;
         bool want_rest = (kind_mask & VAL_LLDMA_RESTORE) != 0u;
         if ((dir == 1u && want_save) || (dir == 0u && want_rest)) {
+            /* The whole state. */
             if (codec == 4u && pi == 0u && incr == 1u && burst == 2u && mmu == 0u &&
-                dest >= mpeg4_base && (dest & 3u) == 0u && dest - mpeg4_base <= 0x440u &&
-                bytes <= 0x440u - (dest - mpeg4_base))
+                dest == MSVDX_FW_MPEG4_FE_BASE && bytes == MSVDX_MPEG4_FE_STATE_BYTES)
                 ok = true;
             else if ((codec == 1u || codec == 2u) && pi == 2u && incr == 0u && burst == 1u &&
-                     mmu == 1u && dest == 0x0350u && bytes <= 0x200u)
+                     mmu == 1u && dest == 0x0350u &&
+                     bytes == (codec == 1u ? MSVDX_H264_PRELOAD_BYTES : MSVDX_VC1_PRELOAD_BYTES))
                 ok = true;
         }
     }
     if (!ok)
         return false;
-    /* repack_lldma_chain points SAVE and RESTORE at the kernel's state page, so only their size
-     * matters. */
+    /* repack_lldma_chain points SAVE and RESTORE at the kernel's state page. */
     if (kind_mask & (VAL_LLDMA_SAVE | VAL_LLDMA_RESTORE))
-        return bytes <= MSVDX_VALIDATE_STATE_BYTES;
+        return true;
     return bo_contains(in, src, bytes, dir == 1u);
 }
 
@@ -360,17 +397,16 @@ static bool repack_lldma_chain(struct val_ctx *ctx, uint32_t codec, uint32_t ori
         total += (dw[1] & 0xffffu) * (4u >> ((dw[0] >> 28) & 3u));
         if ((fin && next_field != 0u) || (!fin && (next_field == 0u || (next_field & 0xf0000000u))))
             return false;
+        /* A VLC table is one link. */
+        if (!fin && (kind_mask & VAL_LLDMA_VLC))
+            return false;
         if (kind_mask & (VAL_LLDMA_SAVE | VAL_LLDMA_RESTORE)) {
-            /* One link, sourced from or saved to the job's kernel state page:
-             * a RESTORE feeds the MTX core DMA port (CDMAT, 0x0350: EMGD 1.18
-             * msvdx.h) or the MPEG-4 front-end state in VEC RAM, which keeps
-             * its VEC RAM offset in the page (check_lldma_desc bounds both). */
-            uint32_t page_off = 0u;
+            /* One link, sourced from or saved to the job's kernel state page: a RESTORE feeds the
+             * MTX core DMA port (CDMAT, 0x0350: EMGD 1.18 msvdx.h) or the MPEG-4 front-end state
+             * in VEC RAM. */
             if (!fin || !ctx->in->state_va)
                 return false;
-            if (codec == 4u)
-                page_off = dw[2] - mpeg4_fe_state_base();
-            dw[6] = ctx->in->state_va + page_off;
+            dw[6] = ctx->in->state_va;
         }
         dw[7] = 0u;
         if (!emit_lldma_desc(ctx, dw, &sh_off, &sh_va))
@@ -406,7 +442,7 @@ static bool repack_lldma_chain(struct val_ctx *ctx, uint32_t codec, uint32_t ori
  * - mode: PIN bits must be 0 (features whose base registers no job writes stay off);
  * - entdec: PIN bits must be 0, and bits 2:0 the picture's codec;
  * - bound: sets the extents; one value per picture;
- * - vc1-geometry: slice or field geometry, checked per slice;
+ * - geometry: picture and slice geometry (val_geometry_regs), checked per slice;
  * - address, col-cur, col-ref: a GPU address, bounded per value (note_room);
  * - bitplane: the same for the VC-1 packed bitplane base, 4 KiB aligned.
  * FE address registers left out on purpose: H.264 0x0a14 (slice-group map), MPEG-4 0x0e14..0x0e20
@@ -419,7 +455,7 @@ enum val_class {
     VAL_DATA,
     VAL_MODE,
     VAL_ENTDEC,
-    VAL_GEOMETRY_VC1,
+    VAL_GEOMETRY,
     VAL_BOUND,
     VAL_ADDR,
     VAL_ADDR_COL_CUR,
@@ -442,41 +478,51 @@ static const struct val_reg {
     {VAL_FE, VAL_ANY, VAL_DATA, 0x0700, 0x07fc, 0, 0},
     {VAL_FE, VAL_ANY, VAL_ENTDEC, 0x080c, 0x0810, 0xffffffe0, VAL_REQ},
     {VAL_FE, VAL_ANY, VAL_DATA, 0x08ec, 0x0940, 0, 0},
-    {VAL_FE, VAL_H264, VAL_MODE, 0x0a00, 0x0a00, 0, 0},
-    {VAL_FE, VAL_H264, VAL_MODE, 0x0a04, 0x0a04, 0x00000070, 0},
-    {VAL_FE, VAL_H264, VAL_DATA, 0x0a08, 0x0a10, 0, 0},
-    {VAL_FE, VAL_H264, VAL_DATA, 0x0a18, 0x0a18, 0, 0},
+    {VAL_FE, VAL_H264, VAL_GEOMETRY, 0x0a00, 0x0a00, 0, VAL_REQ},
+    {VAL_FE, VAL_H264, VAL_GEOMETRY, 0x0a04, 0x0a04, 0x00000070, VAL_REQ},
+    {VAL_FE, VAL_H264, VAL_GEOMETRY, 0x0a08, 0x0a10, 0, VAL_REQ},
+    {VAL_FE, VAL_H264, VAL_GEOMETRY, 0x0a18, 0x0a18, 0, VAL_REQ},
     {VAL_FE, VAL_VC1, VAL_DATA, 0x0c00, 0x0c00, 0, 0},
-    {VAL_FE, VAL_VC1, VAL_GEOMETRY_VC1, 0x0c04, 0x0c04, 0, VAL_REQ},
+    {VAL_FE, VAL_VC1, VAL_GEOMETRY, 0x0c04, 0x0c04, 0, VAL_REQ},
     {VAL_FE, VAL_VC1, VAL_MODE, 0x0c08, 0x0c08, 0x20000000, VAL_REQ},
     {VAL_FE, VAL_VC1, VAL_DATA, 0x0c0c, 0x0c0c, 0, 0},
-    {VAL_FE, VAL_VC1, VAL_GEOMETRY_VC1, 0x0c10, 0x0c10, 0, VAL_REQ},
+    {VAL_FE, VAL_VC1, VAL_GEOMETRY, 0x0c10, 0x0c10, 0, VAL_REQ},
     {VAL_FE, VAL_VC1, VAL_DATA, 0x0c14, 0x0c14, 0, 0},
     {VAL_FE, VAL_VC1, VAL_ADDR_BITPLANE, 0x0c18, 0x0c18, 0, VAL_REQ},
-    {VAL_FE, VAL_MPEG2, VAL_DATA, 0x0e0c, 0x0e14, 0, 0},
-    {VAL_FE, VAL_MPEG4, VAL_DATA, 0x0e00, 0x0e00, 0, 0},
-    {VAL_FE, VAL_MPEG4, VAL_MODE, 0x0e04, 0x0e04, 0x00000006, 0},
-    {VAL_FE, VAL_MPEG4, VAL_DATA, 0x0e08, 0x0e10, 0, 0},
+    {VAL_FE, VAL_MPEG2, VAL_GEOMETRY, 0x0e0c, 0x0e0c, 0, VAL_REQ},
+    {VAL_FE, VAL_MPEG2, VAL_DATA, 0x0e10, 0x0e10, 0, VAL_REQ},
+    {VAL_FE, VAL_MPEG2, VAL_GEOMETRY, 0x0e14, 0x0e14, 0, VAL_REQ},
+    {VAL_FE, VAL_MPEG4, VAL_GEOMETRY, 0x0e00, 0x0e00, 0, VAL_REQ},
+    {VAL_FE, VAL_MPEG4, VAL_GEOMETRY, 0x0e04, 0x0e04, 0x00000006, VAL_REQ},
+    {VAL_FE, VAL_MPEG4, VAL_DATA, 0x0e08, 0x0e08, 0, VAL_REQ},
+    {VAL_FE, VAL_MPEG4, VAL_GEOMETRY, 0x0e0c, 0x0e0c, 0, 0},
+    {VAL_FE, VAL_MPEG4, VAL_GEOMETRY, 0x0e10, 0x0e10, 0, VAL_REQ},
     {VAL_RENDEC, VAL_ANY, VAL_DATA, 0x0700, 0x07fc, 0, 0},
     {VAL_RENDEC, VAL_ANY, VAL_ENTDEC, 0x0810, 0x0810, 0xffffffe0, VAL_REQ},
-    {VAL_RENDEC, VAL_H264, VAL_DATA, 0x0a50, 0x0ae8, 0, 0},
+    {VAL_RENDEC, VAL_H264, VAL_DATA, 0x0a50, 0x0ad4, 0, 0},
+    {VAL_RENDEC, VAL_H264, VAL_GEOMETRY, 0x0ad8, 0x0ae8, 0, VAL_REQ},
     {VAL_RENDEC, VAL_H264, VAL_ADDR_COL_CUR, 0x0aec, 0x0aec, 0, VAL_REQ},
     {VAL_RENDEC, VAL_H264, VAL_DATA, 0x0af0, 0x0af4, 0, 0},
     {VAL_RENDEC, VAL_H264, VAL_ADDR_COL_REF, 0x0af8, 0x0af8, 0, VAL_REQ},
     {VAL_RENDEC, VAL_H264, VAL_DATA, 0x0afc, 0x0b58, 0, 0},
     {VAL_RENDEC, VAL_VC1, VAL_DATA, 0x0c50, 0x0c50, 0, 0},
-    {VAL_RENDEC, VAL_VC1, VAL_GEOMETRY_VC1, 0x0c54, 0x0c58, 0, VAL_REQ},
+    {VAL_RENDEC, VAL_VC1, VAL_GEOMETRY, 0x0c54, 0x0c58, 0, VAL_REQ},
     {VAL_RENDEC, VAL_VC1, VAL_DATA, 0x0c5c, 0x0c60, 0, 0},
-    {VAL_RENDEC, VAL_VC1, VAL_GEOMETRY_VC1, 0x0c64, 0x0c64, 0, VAL_REQ},
+    {VAL_RENDEC, VAL_VC1, VAL_GEOMETRY, 0x0c64, 0x0c64, 0, VAL_REQ},
     {VAL_RENDEC, VAL_VC1, VAL_DATA, 0x0c68, 0x0c70, 0, 0},
-    {VAL_RENDEC, VAL_VC1, VAL_GEOMETRY_VC1, 0x0c74, 0x0c7c, 0, VAL_REQ},
+    {VAL_RENDEC, VAL_VC1, VAL_GEOMETRY, 0x0c74, 0x0c7c, 0, VAL_REQ},
     {VAL_RENDEC, VAL_VC1, VAL_DATA, 0x0c80, 0x0c80, 0, 0},
     {VAL_RENDEC, VAL_VC1, VAL_ADDR_COL_CUR, 0x0cec, 0x0cec, 0, VAL_REQ},
     {VAL_RENDEC, VAL_VC1, VAL_ADDR_COL_REF, 0x0cf8, 0x0cf8, 0, VAL_REQ},
-    {VAL_RENDEC, VAL_MPEG2, VAL_DATA, 0x0e50, 0x0e64, 0, 0},
-    {VAL_RENDEC, VAL_MPEG4, VAL_DATA, 0x0e50, 0x0e58, 0, 0},
-    {VAL_RENDEC, VAL_MPEG4, VAL_MODE, 0x0e5c, 0x0e5c, 0x00000002, VAL_REQ},
-    {VAL_RENDEC, VAL_MPEG4, VAL_DATA, 0x0e60, 0x0e7c, 0, 0},
+    {VAL_RENDEC, VAL_MPEG2, VAL_GEOMETRY, 0x0e50, 0x0e54, 0, VAL_REQ},
+    {VAL_RENDEC, VAL_MPEG2, VAL_DATA, 0x0e58, 0x0e5c, 0, VAL_REQ},
+    {VAL_RENDEC, VAL_MPEG2, VAL_GEOMETRY, 0x0e60, 0x0e64, 0, VAL_REQ},
+    {VAL_RENDEC, VAL_MPEG4, VAL_GEOMETRY, 0x0e50, 0x0e54, 0, VAL_REQ},
+    {VAL_RENDEC, VAL_MPEG4, VAL_DATA, 0x0e58, 0x0e58, 0, 0},
+    {VAL_RENDEC, VAL_MPEG4, VAL_GEOMETRY, 0x0e5c, 0x0e5c, 0x00000002, VAL_REQ},
+    {VAL_RENDEC, VAL_MPEG4, VAL_DATA, 0x0e60, 0x0e6c, 0, 0},
+    {VAL_RENDEC, VAL_MPEG4, VAL_GEOMETRY, 0x0e70, 0x0e70, 0, VAL_REQ},
+    {VAL_RENDEC, VAL_MPEG4, VAL_DATA, 0x0e74, 0x0e7c, 0, 0},
     {VAL_RENDEC, VAL_MPEG4, VAL_ADDR_COL_CUR, 0x0eec, 0x0eec, 0, VAL_REQ},
     {VAL_RENDEC, VAL_MPEG4, VAL_ADDR_COL_REF, 0x0ef8, 0x0ef8, 0, VAL_REQ},
     {VAL_RENDEC, VAL_ANY, VAL_BOUND, 0x1000, 0x1008, 0, VAL_REQ},
@@ -513,6 +559,7 @@ static void val_index_build(struct val_slice_vas *st, uint32_t codec)
     uint32_t i;
     uint64_t m, q;
     st->ix_codec = (uint8_t)codec;
+    st->req_done = false;
     st->ix_last[VAL_FE] = st->ix_last[VAL_RENDEC] = VAL_NO_ROW;
     st->ix_rows[VAL_FE] = st->ix_rows[VAL_RENDEC] = 0u;
     st->ix_req[VAL_FE] = st->ix_req[VAL_RENDEC] = 0u;
@@ -535,8 +582,8 @@ static void val_index_build(struct val_slice_vas *st, uint32_t codec)
     }
 }
 
-/* Rows of one space and codec never overlap (test_msvdx_register_table), so the last row matched is
- * tried first. */
+/* Rows of one space and codec never overlap and go upwards (test_msvdx_register_table), as do most
+ * writes: the last row matched is tried first, then the rows above it. */
 static uint32_t val_reg_find(struct val_slice_vas *st, uint32_t space, uint32_t codec, uint32_t reg)
 {
     uint32_t last;
@@ -548,12 +595,17 @@ static uint32_t val_reg_find(struct val_slice_vas *st, uint32_t space, uint32_t 
     last = st->ix_last[space];
     if (last != VAL_NO_ROW && val_reg_holds(&val_regs[last], reg))
         return last;
-    for (m = st->ix_rows[space]; m; m &= m - 1u) {
+    m = st->ix_rows[space];
+    if (last != VAL_NO_ROW && reg > val_regs[last].hi)
+        m &= ~(((uint64_t)2u << last) - 1u);
+    for (; m; m &= m - 1u) {
         uint32_t i = val_low_row(m);
         if (val_reg_holds(&val_regs[i], reg)) {
             st->ix_last[space] = (uint8_t)i;
             return i;
         }
+        if (val_regs[i].lo > reg)
+            break;
     }
     return VAL_NO_ROW;
 }
@@ -579,12 +631,14 @@ static void note_required(struct val_slice_vas *st, uint32_t space, uint32_t fou
     }
 }
 
-static bool required_written(const struct val_slice_vas *st, uint32_t codec)
+static bool required_written(struct val_slice_vas *st, uint32_t codec)
 {
     uint64_t m;
     /* No lookup built the index, so nothing of this codec was written. */
     if (st->ix_codec != codec)
         return false;
+    if (st->req_done)
+        return true;
     for (m = st->ix_req[VAL_FE] | st->ix_req[VAL_RENDEC]; m; m &= m - 1u) {
         uint32_t i = val_low_row(m);
         const struct val_reg *r = &val_regs[i];
@@ -593,45 +647,22 @@ static bool required_written(const struct val_slice_vas *st, uint32_t codec)
         if (st->req_seen[i] != all)
             return false;
     }
+    st->req_done = true;
     return true;
 }
 
-static bool note_vc1_geometry(struct val_slice_vas *st, uint32_t reg, uint32_t val)
+static bool note_geometry(struct val_slice_vas *st, uint32_t codec, uint32_t reg, uint32_t val)
 {
-    uint32_t index, bit;
-    switch (reg) {
-    case 0x0c04u:
-        index = VAL_VC1_FE_PPS0;
-        break;
-    case 0x0c10u:
-        index = VAL_VC1_FE_MVD_LITE0;
-        break;
-    case 0x0c54u:
-        index = VAL_VC1_BE_SPS1;
-        break;
-    case 0x0c58u:
-        index = VAL_VC1_BE_SPS2;
-        break;
-    case 0x0c64u:
-        index = VAL_VC1_BE_PPS0;
-        break;
-    case 0x0c74u:
-        index = VAL_VC1_BE_MVD2;
-        break;
-    case 0x0c78u:
-        index = VAL_VC1_BE_MVD3;
-        break;
-    case 0x0c7cu:
-        index = VAL_VC1_BE_MVD4;
-        break;
-    default:
+    uint32_t i, bit;
+    for (i = 0; i < VAL_GEOMETRY_MAX && val_geometry_regs[codec][i] != reg; ++i)
+        ;
+    if (i == VAL_GEOMETRY_MAX)
         return false;
-    }
-    bit = (uint32_t)1u << index;
-    if ((st->vc1_seen & bit) && st->vc1_geometry[index] != val)
+    bit = (uint32_t)1u << i;
+    if ((st->geometry_seen & bit) && st->geometry[i] != val)
         return false;
-    st->vc1_geometry[index] = val;
-    st->vc1_seen |= bit;
+    st->geometry[i] = val;
+    st->geometry_seen |= bit;
     return true;
 }
 
@@ -646,16 +677,17 @@ static bool validate_fe_reg(const struct msvdx_validate_in *in, struct val_slice
     if (i == VAL_NO_ROW)
         return false;
     r = &val_regs[i];
+    if (val & r->pin)
+        return false;
     if (r->cls == VAL_ADDR_BITPLANE) {
         /* Inside a skip body too: the firmware may run it. */
         if (val & (VAL_VC1_BASE_ALIGN - 1u))
             return false;
         note_room(in, st, VAL_ROOM_BITPLANE, val, false);
-    } else if (r->cls == VAL_GEOMETRY_VC1) {
-        if (!counts || !note_vc1_geometry(st, addr - VAL_MTX_REG_BASE, val))
+    } else if (r->cls == VAL_GEOMETRY) {
+        if (!counts || !note_geometry(st, codec, addr - VAL_MTX_REG_BASE, val))
             return false;
-    } else if (r->cls > VAL_ENTDEC || (val & r->pin) ||
-               (r->cls == VAL_ENTDEC && (val & 7u) != codec)) {
+    } else if (r->cls > VAL_ENTDEC || (r->cls == VAL_ENTDEC && (val & 7u) != codec)) {
         return false;
     }
     if (counts)
@@ -675,8 +707,8 @@ static bool validate_rendec_reg(const struct msvdx_validate_in *in, struct val_s
         return false;
     /* RENDEC blocks never sit in a skip body (validate_cmd_stream). */
     note_required(st, VAL_RENDEC, i, reg);
-    if (r->cls == VAL_GEOMETRY_VC1)
-        return note_vc1_geometry(st, reg, val);
+    if (r->cls == VAL_GEOMETRY)
+        return note_geometry(st, codec, reg, val);
     if (r->cls == VAL_ADDR_COL_CUR || r->cls == VAL_ADDR_COL_REF) {
         bool cur = r->cls == VAL_ADDR_COL_CUR;
         note_room(in, st, cur ? VAL_ROOM_COL_CUR : VAL_ROOM_COL_REF, val, cur);
@@ -767,12 +799,11 @@ static bool mb_in_picture(uint32_t mb, uint32_t mb_w, uint32_t mb_h)
     return (mb & 0xffu) < mb_w && (mb >> 8) < mb_h;
 }
 
-/* The macroblock rows of this frame or field; 0 when the geometry registers disagree with each
- * other, the operating mode or the picture size. */
-static uint32_t vc1_slice_rows(const struct val_slice_vas *st, uint32_t op, uint32_t mb_w,
-                               uint32_t mb_h, uint32_t display_h)
+/* VC-1: the macroblock rows of this frame or field; 0 when the geometry registers disagree with
+ * each other, the operating mode or the picture size. */
+static uint32_t vc1_slice_rows(const uint32_t *g, uint32_t op, uint32_t mb_w, uint32_t mb_h,
+                               uint32_t display_h)
 {
-    const uint32_t *g = st->vc1_geometry;
     uint32_t fe_pps0 = g[VAL_VC1_FE_PPS0], fcm = fe_pps0 & 3u;
     uint32_t profile = (op >> 20) & 3u;
     uint32_t frame_rows = (display_h + 15u) / 16u;
@@ -780,8 +811,7 @@ static uint32_t vc1_slice_rows(const struct val_slice_vas *st, uint32_t op, uint
     uint32_t rows = fcm == 3u ? mb_h / 2u : mb_h;
     uint32_t row = (fe_pps0 >> 5) & 0x7fu;
 
-    if (st->vc1_seen != ((uint32_t)1u << VAL_VC1_GEOMETRY_COUNT) - 1u ||
-        fcm != ((g[VAL_VC1_BE_PPS0] >> 1) & 3u) || fcm == 1u || (fcm >> 1) != ((op >> 11) & 1u) ||
+    if (fcm != ((g[VAL_VC1_BE_PPS0] >> 1) & 3u) || fcm == 1u || (fcm >> 1) != ((op >> 11) & 1u) ||
         (fcm != 0u && profile != 2u) ||
         (fcm == 3u ? (mb_h & 1u) || rows != (frame_rows + 1u) / 2u : mb_h != frame_rows))
         return 0u;
@@ -796,12 +826,110 @@ static uint32_t vc1_slice_rows(const struct val_slice_vas *st, uint32_t op, uint
     return rows;
 }
 
-static bool validate_slice_vas(const struct msvdx_validate_in *in, const struct val_slice_vas *st,
+/* The render message names the slice's first macroblock and the picture's last. */
+static bool mb_range_is(const struct msvdx_message *msg, uint32_t first, uint32_t mb_w,
+                        uint32_t rows)
+{
+    return msg->payload.render.first_mb == first &&
+           msg->payload.render.last_mb == ((rows - 1u) << 8 | (mb_w - 1u));
+}
+
+/* H.264: field pictures have half the rows, and an MBAFF slice starts at a macroblock pair. */
+static bool h264_geometry_ok(const uint32_t *g, const struct msvdx_message *msg, uint32_t mb_w,
+                             uint32_t mb_h)
+{
+    uint32_t pic = g[VAL_H264_CUR_PIC0], slice1 = g[VAL_H264_SLICE1];
+    uint32_t field = (pic >> 1) & 1u, mbaff = (pic >> 2) & 1u, rows = mb_h >> field;
+    uint32_t x = (slice1 >> 16) & 0x7fu, y = (slice1 >> 24) & 0x7fu, i;
+
+    for (i = VAL_H264_SPS0; i < VAL_H264_BE; ++i)
+        if (g[i] != g[VAL_H264_BE + i])
+            return false;
+    if ((field && mbaff) || ((field || mbaff) && (mb_h & 1u)) || (mbaff && (y & 1u)) ||
+        mbaff != ((msg->payload.render.flags & MSVDX_RENDER_FLAG_H264_MBAFF) ? 1u : 0u))
+        return false;
+    return (g[VAL_H264_SPS0] & 0x7fu) + 1u == mb_w && ((pic >> 8) & 0x7fu) + 1u == rows &&
+           ((pic >> 16) & 0x1fffu) + 1u == mb_w * rows && x < mb_w && y < rows &&
+           ((g[VAL_H264_FE_SLICE2] >> 16) & 0x3fffu) == (y >> mbaff) * mb_w + x &&
+           mb_range_is(msg, y << 8 | x, mb_w, rows);
+}
+
+/* MPEG-2: the size registers are the frame's in a field picture too; its slices start in half the
+ * rows. Which last macroblock a field's message should name, the frame's or the field's, is open
+ * (docs/hardware/video-firmware.md), so both pass: both lie in the frame. */
+static bool mpeg2_geometry_ok(const uint32_t *g, const struct msvdx_message *msg, uint32_t mb_w,
+                              uint32_t mb_h)
+{
+    uint32_t structure = (g[VAL_MPEG2_FE_PPS0] >> 1) & 3u;
+    uint32_t row = (g[VAL_MPEG2_FE_SLICE] >> 21) & 0x7fu;
+
+    if (!structure || structure != (g[VAL_MPEG2_BE_PPS2] & 3u) ||
+        (structure != 3u && (mb_h & 1u)) || row != ((g[VAL_MPEG2_BE_SLICE] >> 5) & 0x7fu))
+        return false;
+    return (g[VAL_MPEG2_BE_SPS0] & 0x7fu) + 1u == mb_w &&
+           (g[VAL_MPEG2_BE_SPS1] & 0x7fu) + 1u == mb_h &&
+           row < (structure == 3u ? mb_h : mb_h / 2u) &&
+           (mb_range_is(msg, 0u, mb_w, mb_h) ||
+            (structure != 3u && mb_range_is(msg, 0u, mb_w, mb_h / 2u)));
+}
+
+static bool mpeg4_geometry_ok(const struct val_slice_vas *st, const struct msvdx_message *msg,
+                              uint32_t mb_w, uint32_t mb_h)
+{
+    const uint32_t *g = st->geometry;
+    uint32_t start = g[VAL_MPEG4_FE_SLICE0] & 0x3fffu, sps1 = g[VAL_MPEG4_BE_SPS1];
+    uint32_t interlaced = (msg->payload.render.operating_mode >> 11) & 1u;
+    uint32_t short_header = (g[VAL_MPEG4_FE_SPS0] >> 10) & 1u;
+
+    if ((g[VAL_MPEG4_FE_VOP_SPS0] & 1u) != interlaced ||
+        (g[VAL_MPEG4_BE_VOP_SPS1] & 1u) != interlaced ||
+        ((g[VAL_MPEG4_BE_SPS0] >> 2) & 1u) != short_header)
+        return false;
+    if (short_header) {
+        /* Its macroblock groups may not run past the picture. */
+        uint32_t groups = g[VAL_MPEG4_FE_PICSH_PPS0];
+        if (!((st->geometry_seen >> VAL_MPEG4_FE_PICSH_PPS0) & 1u) ||
+            ((groups >> 6) & 0x1ffu) * ((groups >> 1) & 0x1fu) > mb_w * mb_h)
+            return false;
+    }
+    return (g[VAL_MPEG4_FE_SPS0] & 0x7fu) + 1u == mb_w && ((sps1 >> 7) & 0x7fu) + 1u == mb_w &&
+           ((g[VAL_MPEG4_FE_VOP_SPS0] >> 9) & 0x7fu) + 1u == mb_h && (sps1 & 0x7fu) + 1u == mb_h &&
+           start == (g[VAL_MPEG4_BE_SLICE0] & 0x3fffu) && (start & 0x7fu) < mb_w &&
+           (start >> 7) < mb_h && mb_range_is(msg, 0u, mb_w, mb_h);
+}
+
+/* The slice wrote its codec's geometry registers, and they fit each other, the render message and
+ * the picture. */
+static bool slice_geometry_ok(const struct val_slice_vas *st, const struct msvdx_message *msg,
+                              uint32_t codec, uint32_t mb_w, uint32_t mb_h, uint32_t display_h)
+{
+    uint32_t i, rows;
+
+    for (i = 0; i < VAL_GEOMETRY_MAX && val_geometry_regs[codec][i]; ++i)
+        if (!((st->geometry_seen >> i) & 1u) &&
+            !(codec == MSVDX_VALIDATE_CODEC_MPEG4 && i == VAL_MPEG4_FE_PICSH_PPS0))
+            return false;
+    switch (codec) {
+    case MSVDX_VALIDATE_CODEC_H264:
+        return h264_geometry_ok(st->geometry, msg, mb_w, mb_h);
+    case MSVDX_VALIDATE_CODEC_MPEG2:
+        return mpeg2_geometry_ok(st->geometry, msg, mb_w, mb_h);
+    case MSVDX_VALIDATE_CODEC_MPEG4:
+        return mpeg4_geometry_ok(st, msg, mb_w, mb_h);
+    default:
+        rows =
+            vc1_slice_rows(st->geometry, msg->payload.render.operating_mode, mb_w, mb_h, display_h);
+        return mb_in_picture(msg->payload.render.first_mb, mb_w, rows) &&
+               mb_in_picture(msg->payload.render.last_mb, mb_w, rows) &&
+               msg->payload.render.first_mb <= msg->payload.render.last_mb;
+    }
+}
+
+static bool validate_slice_vas(const struct msvdx_validate_in *in, struct val_slice_vas *st,
                                const struct msvdx_message *msg)
 {
     uint32_t msg_op = msg->payload.render.operating_mode;
-    uint32_t stride = 0u, codec = 0u, coded_w, coded_h, display_h, y_bytes, uv_bytes, mb_w, mb_h,
-             mb_rows, i;
+    uint32_t stride = 0u, codec = 0u, coded_w, coded_h, display_h, y_bytes, uv_bytes, mb_w, mb_h, i;
     if (st->cmds[VAL_CMDS_OP] != msg_op ||
         !opmode_valid(st->cmds[VAL_CMDS_OP], in->stride_mask, &stride, &codec))
         return false;
@@ -836,10 +964,7 @@ static bool validate_slice_vas(const struct msvdx_validate_in *in, const struct 
             return false;
     mb_w = coded_w / 16u;
     mb_h = coded_h / 16u;
-    mb_rows = codec == 2u ? vc1_slice_rows(st, msg_op, mb_w, mb_h, display_h) : mb_h;
-    if (!mb_in_picture(msg->payload.render.first_mb, mb_w, mb_rows) ||
-        !mb_in_picture(msg->payload.render.last_mb, mb_w, mb_rows) ||
-        msg->payload.render.first_mb > msg->payload.render.last_mb)
+    if (!slice_geometry_ok(st, msg, codec, mb_w, mb_h, display_h))
         return false;
     /* The packed bitplane holds 4 bits per macroblock. Where the fetch stops is not established, so
      * a byte per macroblock, in whole 4 KiB granules, must be readable. */
@@ -863,15 +988,14 @@ static bool repack_hdr_lldma(struct val_ctx *ctx, uint32_t codec, uint8_t *strea
 {
     uint32_t orig_va = rd32(stream + idx * 4u);
     uint32_t new_va = 0u;
-    if (!orig_va)
-        return true;
-    if (!repack_lldma_chain(ctx, codec, orig_va, kind_mask, &new_va, NULL))
+    /* Both addresses are required. */
+    if (!orig_va || !repack_lldma_chain(ctx, codec, orig_va, kind_mask, &new_va, NULL))
         return false;
     wr32(stream + idx * 4u, new_va);
     return true;
 }
 
-/* P: an LLDMA (bitstream) or SLLDMA (VLC) command word. BYTES_OUT may be NULL. */
+/* P: an LLDMA (bitstream) or SLLDMA (VLC) command word. BYTES_OUT: its chain's bytes. */
 static bool repack_list_word(struct val_ctx *ctx, uint32_t codec, uint8_t *p, uint32_t *bytes_out)
 {
     const uint32_t w = rd32(p), op = w & MSVDX_CMD_OP_MASK;
@@ -889,8 +1013,8 @@ static bool repack_list_word(struct val_ctx *ctx, uint32_t codec, uint8_t *p, ui
 static bool validate_cmd_stream(struct val_ctx *ctx, uint32_t codec, uint8_t *stream,
                                 uint32_t word_count, struct val_slice_vas *st)
 {
-    uint32_t pos = 0u, skip_end = 0u;
-    bool completed = false, vc1_header = false, sr_setup = false;
+    uint32_t pos = 0u, skip_end = 0u, vlc_bytes = 0u;
+    bool completed = false, header = false, sr_setup = false;
     while (pos < word_count) {
         uint32_t w = rd32(stream + pos * 4u);
         uint32_t op = w & MSVDX_CMD_OP_MASK;
@@ -902,10 +1026,12 @@ static bool validate_cmd_stream(struct val_ctx *ctx, uint32_t codec, uint8_t *st
             break;
         } else if (op == MSVDX_CMD_HEADER || op == MSVDX_CMD_HEADER_VC1) {
             uint32_t extra = (op == MSVDX_CMD_HEADER_VC1) ? 5u : 3u;
-            /* Never in a skip body, which the firmware could skip. */
+            /* Never in a skip body, which the firmware could skip. MPEG-2 has none: check_lldma_desc
+             * knows no state transfer of its. */
             if (skip_end || (op == MSVDX_CMD_HEADER_VC1) != (codec == 2u) ||
                 extra > word_count - pos)
                 return false;
+            header = true;
             if (op == MSVDX_CMD_HEADER_VC1) {
                 /* The range-map bases the firmware takes from the header: 4 KiB aligned, never 0.
                  * The first carries the range-map flags in bits 7:0. */
@@ -917,7 +1043,6 @@ static bool validate_cmd_stream(struct val_ctx *ctx, uint32_t codec, uint8_t *st
                 note_room(ctx->in, st, VAL_ROOM_CMDS + VAL_CMDS_RMAP_Y,
                           ry & ~(VAL_VC1_BASE_ALIGN - 1u), true);
                 note_room(ctx->in, st, VAL_ROOM_CMDS + VAL_CMDS_RMAP_UV, ruv, true);
-                vc1_header = true;
             }
             if (!repack_hdr_lldma(ctx, codec, stream, pos + extra - 2u, VAL_LLDMA_SAVE) ||
                 !repack_hdr_lldma(ctx, codec, stream, pos + extra - 1u, VAL_LLDMA_RESTORE))
@@ -950,27 +1075,32 @@ static bool validate_cmd_stream(struct val_ctx *ctx, uint32_t codec, uint8_t *st
             skip_end = pos + body;
             continue;
         } else if (op == MSVDX_CMD_SR_SETUP) {
-            /* Never in a skip body: the firmware fails a VLD slice whose stream ran no SR_SETUP. */
+            /* Once per slice, never in a skip body. */
             /* The firmware takes the count's low 24 bits and knows nothing of the chain. A count
              * past the chain stalls the shift register; one short of it leaves channel 2
              * undelivered, and the next SR_SETUP's DMA wait expires (a HOLD). So the count must be
              * the chain's total. */
             uint32_t offset, count, chain = 0u;
-            if (skip_end || (w & 0x0fffffffu & ~MSVDX_SR_SETUP_FLAGS) ||
+            if (skip_end || sr_setup || (w & 0x0fffffffu & ~MSVDX_SR_SETUP_FLAGS) ||
                 word_count - pos < MSVDX_SR_SETUP_OPERANDS)
                 return false;
             offset = rd32(stream + pos * 4u);
             count = rd32(stream + (pos + 1u) * 4u);
             if (!count || count >= (1u << 24) || offset >= 8u * count ||
+                offset >= VAL_SR_MAX_BIT_OFFSET ||
                 (rd32(stream + (pos + 2u) * 4u) & MSVDX_CMD_OP_MASK) != MSVDX_CMD_LLDMA ||
                 !repack_list_word(ctx, codec, stream + (pos + 2u) * 4u, &chain) || chain != count)
                 return false;
             pos += MSVDX_SR_SETUP_OPERANDS;
             sr_setup = true;
         } else if (op == MSVDX_CMD_SLLDMA) {
-            /* A VLC table. A bitstream LLDMA outside SR_SETUP is refused: it would feed the shift
-             * register past SR_SETUP's count. */
-            if (!repack_list_word(ctx, codec, stream + (pos - 1u) * 4u, NULL))
+            /* A VLC table; a slice's tables fill the VLC RAM once at most. A bitstream LLDMA outside
+             * SR_SETUP is refused: it would feed the shift register past SR_SETUP's count. */
+            uint32_t bytes = 0u;
+            if (!repack_list_word(ctx, codec, stream + (pos - 1u) * 4u, &bytes))
+                return false;
+            vlc_bytes += bytes;
+            if (vlc_bytes > MSVDX_VLC_RAM_MAX_WORDS * 2u)
                 return false;
         } else {
             return false;
@@ -982,7 +1112,7 @@ static bool validate_cmd_stream(struct val_ctx *ctx, uint32_t codec, uint8_t *st
                 skip_end = 0u;
         }
     }
-    return completed && sr_setup && (codec != 2u || vc1_header);
+    return completed && sr_setup && (codec == 3u || header);
 }
 
 static bool validate_render_slice(struct val_ctx *ctx, const struct msvdx_message *in_msg,
@@ -1011,7 +1141,7 @@ static bool validate_render_slice(struct val_ctx *ctx, const struct msvdx_messag
     stream_dst = ctx->out->shadow_buf + stream_sh_off;
     memcpy(stream_dst, ctx->in->cmd_data + slice_off, slice_bytes);
 
-    pic_st->vc1_seen = 0u;
+    pic_st->geometry_seen = 0u;
     if (!validate_cmd_stream(ctx, codec, stream_dst, slice_bytes / 4u, pic_st))
         return false;
     if (!validate_slice_vas(ctx->in, pic_st, in_msg))

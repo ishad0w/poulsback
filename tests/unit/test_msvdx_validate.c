@@ -96,18 +96,90 @@ enum {
 };
 static unsigned g_defaults_flags;
 static uint32_t g_mpeg4_fe_reg; /* optional extra FE write in the MPEG-4 job */
-static uint32_t g_mpeg4_fe_val; /* its value */
 static uint32_t g_h264_pps0;    /* H.264 FE PPS0 value */
 /* Entropy decoder controls (codec mode in bits 2:0, profile 4:3); 0: not written. */
 static uint32_t g_mpeg2_fe_entdec = 0x0bu;
 static uint32_t g_mpeg2_be_entdec = 0x0bu;
 static bool g_mpeg2_fe_entdec_in_skip; /* the FE control only inside a skip body */
-static unsigned g_mpeg2_sr; /* 0: the bitstream set up; 1: no SR_SETUP; 2: only in a skip body */
-static uint32_t g_mpeg4_sps1 = 0x11u; /* MPEG-4 BE VOP SPS1 (0x0e5c); 0: not written */
+static unsigned g_mpeg2_sr;           /* 0: one SR_SETUP; 1: none; 2: only in a skip body; 3: two */
+static uint32_t g_mpeg4_sps1 = 0x10u; /* MPEG-4 BE VOP SPS1 (0x0e5c); 0: not written */
 static bool g_mpeg2_no_disp;          /* the 0x1000 chunk starts at CODED */
 static uint32_t g_mpeg2_extra_dest;   /* an extra RENDEC chunk per slice: its register */
 static uint32_t g_mpeg2_extra_words;  /* and its word count (0: none) */
-static bool g_mpeg2_standalone_bs;    /* a standalone bitstream LLDMA after SR_SETUP */
+static uint32_t g_mpeg2_vlc_tables = 1u; /* VLC tables per slice */
+static bool g_mpeg2_standalone_bs;       /* a standalone bitstream LLDMA after SR_SETUP */
+
+/* The geometry of the H.264, MPEG-2 and MPEG-4 pictures: four macroblock columns, g_rows rows. */
+static uint32_t g_rows = 4u;
+static uint32_t g_first_x, g_first_y; /* of the H.264 or MPEG-4 slice */
+static bool g_h264_field, g_h264_mbaff;
+static uint32_t g_mpeg2_structure = 3u, g_mpeg2_row;
+#define NO_ROW 0xffffffffu
+static uint32_t g_mpeg2_raw_row = NO_ROW; /* a start row the builder does not wrap */
+static bool g_mpeg4_interlaced, g_mpeg4_short;
+static uint32_t g_mpeg4_gobs = 4u << 6 | 4u << 1; /* four macroblocks each, four of them */
+/* One geometry register, or a front-end and a back-end one, with some bits flipped; or one left out. */
+static uint32_t g_bend_reg, g_bend_reg2, g_bend_bits, g_omit_reg;
+static bool g_mpeg2_row_in_skip; /* the front end's start row a second time, inside a skip body */
+static uint32_t g_omit_after;    /* the writes of g_omit_reg that still go out */
+
+static uint32_t picture_size(void)
+{
+    return ((g_rows * 16u - 1u) << 12) | 63u;
+}
+
+static uint32_t bent(uint32_t reg, uint32_t value)
+{
+    return reg == g_bend_reg || reg == g_bend_reg2 ? value ^ g_bend_bits : value;
+}
+
+static void put_fe(struct msvdx_cmd_writer *w, uint32_t reg, uint32_t value)
+{
+    if (reg != g_omit_reg || (g_omit_after && g_omit_after--))
+        CHECK(msvdx_cmd_reg_put(w, 0x04800000u + reg, bent(reg, value)));
+}
+
+static void put_be(struct msvdx_cmd_writer *w, uint32_t reg, const uint32_t *words, uint32_t count)
+{
+    uint32_t i;
+    bool open = false;
+    for (i = 0; i < count; ++i) {
+        if (reg + i * 4u == g_omit_reg) {
+            if (open)
+                CHECK(msvdx_cmd_rendec_chunk_end(w));
+            open = false;
+            continue;
+        }
+        if (!open)
+            CHECK(msvdx_cmd_rendec_chunk_begin(w, reg + i * 4u));
+        open = true;
+        CHECK(msvdx_cmd_rendec_put(w, bent(reg + i * 4u, words[i])));
+    }
+    if (open)
+        CHECK(msvdx_cmd_rendec_chunk_end(w));
+}
+
+static void emit_mpeg2_geometry(struct msvdx_cmd_writer *w, uint32_t row)
+{
+    if (g_mpeg2_raw_row != NO_ROW)
+        row = g_mpeg2_raw_row;
+    const uint32_t be[6] = {3u, g_rows - 1u, 0u, 0u, 0x10u | g_mpeg2_structure, row << 5 | 1u};
+    CHECK(msvdx_cmd_reg_begin(w, 0u));
+    put_fe(w, 0x0e0cu, g_mpeg2_structure << 1);
+    put_fe(w, 0x0e10u, 0x0001ffffu);
+    put_fe(w, 0x0e14u, row << 21 | 1u << 16);
+    CHECK(msvdx_cmd_reg_end(w));
+    CHECK(msvdx_cmd_rendec_begin(w));
+    put_be(w, 0x0e50u, be, 6u);
+    CHECK(msvdx_cmd_rendec_end(w));
+    if (g_mpeg2_row_in_skip) {
+        CHECK(msvdx_cmd_skip_begin(w, MSVDX_SKIP_SAME_CONTEXT));
+        CHECK(msvdx_cmd_reg_begin(w, 0u));
+        put_fe(w, 0x0e14u, row << 21 | 1u << 16);
+        CHECK(msvdx_cmd_reg_end(w));
+        CHECK(msvdx_cmd_skip_end(w));
+    }
+}
 
 static void emit_addr_defaults(struct msvdx_cmd_writer *w)
 {
@@ -189,10 +261,10 @@ static enum msvdx_status run_val(struct fixture *f, enum msvdx_fw_chip chip, uin
 
 static uint32_t build_mpeg2_valid(struct fixture *f, uint32_t slices)
 {
-    uint32_t i;
+    uint32_t i, k;
     /* 64x64, stride_mode=4 (512 B), codec=3 (MPEG-2), chroma=1. */
     const uint32_t op = (4u << 24) | (1u << 20) | (3u << 16) | (1u << 13) | (1u << 12);
-    const uint32_t sz = ((63u) << 12) | 63u;
+    const uint32_t sz = picture_size();
     for (i = 0; i < slices; ++i) {
         CHECK(msvdx_cmd_begin_slice_raw(&f->w));
         if (i == 0u)
@@ -207,12 +279,16 @@ static uint32_t build_mpeg2_valid(struct fixture *f, uint32_t slices)
         CHECK(msvdx_cmd_reg_begin(&f->w, 0u));
         CHECK(msvdx_cmd_reg_put(&f->w, 0x048008ecu, 0x00000010u));
         CHECK(msvdx_cmd_reg_end(&f->w));
-        CHECK(msvdx_cmd_lldma_build(&f->w, MSVDX_LLDMA_VLC_TABLE, VLC_VA, 746u, 0u, true, NULL));
+        for (k = 0; k < g_mpeg2_vlc_tables; ++k)
+            CHECK(
+                msvdx_cmd_lldma_build(&f->w, MSVDX_LLDMA_VLC_TABLE, VLC_VA, 746u, 0u, true, NULL));
         if (g_mpeg2_sr == 2u)
             CHECK(msvdx_cmd_skip_begin(&f->w, MSVDX_SKIP_SAME_CONTEXT));
         if (g_mpeg2_sr != 1u) {
             CHECK(msvdx_cmd_bitstream_begin(&f->w, BS_VA + i * 256u, 128u, 0u, 0u));
             CHECK(msvdx_cmd_bitstream_chain(&f->w, BS_VA + i * 256u + 128u, 64u));
+            if (g_mpeg2_sr == 3u)
+                CHECK(msvdx_cmd_bitstream_begin(&f->w, BS_VA + i * 256u, 128u, 0u, 0u));
             if (g_mpeg2_standalone_bs)
                 CHECK(msvdx_cmd_lldma_build(&f->w, MSVDX_LLDMA_BITSTREAM, BS_VA + i * 256u + 192u,
                                             32u, 0u, true, NULL));
@@ -241,19 +317,20 @@ static uint32_t build_mpeg2_valid(struct fixture *f, uint32_t slices)
         CHECK(msvdx_cmd_rendec_put(&f->w, 0x0du));
         CHECK(msvdx_cmd_rendec_chunk_end(&f->w));
         if (g_mpeg2_extra_words) {
-            uint32_t k;
             CHECK(msvdx_cmd_rendec_chunk_begin(&f->w, g_mpeg2_extra_dest));
             for (k = 0; k < g_mpeg2_extra_words; ++k)
                 CHECK(msvdx_cmd_rendec_put(&f->w, 0xffffffffu - k));
             CHECK(msvdx_cmd_rendec_chunk_end(&f->w));
         }
         CHECK(msvdx_cmd_rendec_end(&f->w));
-        CHECK(msvdx_cmd_reg_begin(&f->w, 0u));
-        CHECK(msvdx_cmd_reg_put(&f->w, 0x04800e14u, 0x10010000u));
-        if (g_mpeg2_fe_entdec && !g_mpeg2_fe_entdec_in_skip)
+        emit_mpeg2_geometry(&f->w,
+                            (g_mpeg2_row + i) % (g_mpeg2_structure == 3u ? g_rows : g_rows / 2u));
+        if (g_mpeg2_fe_entdec && !g_mpeg2_fe_entdec_in_skip) {
+            CHECK(msvdx_cmd_reg_begin(&f->w, 0u));
             CHECK(msvdx_cmd_reg_put(&f->w, 0x0480080cu, g_mpeg2_fe_entdec));
-        CHECK(msvdx_cmd_reg_end(&f->w));
-        CHECK(msvdx_cmd_end_slice(&f->w, 1u, op, 0u, 0x0303u, 0u));
+            CHECK(msvdx_cmd_reg_end(&f->w));
+        }
+        CHECK(msvdx_cmd_end_slice(&f->w, 1u, op, 0u, (uint16_t)((g_rows - 1u) << 8 | 3u), 0u));
     }
     return msvdx_cmd_finalize_picture(&f->w, true);
 }
@@ -262,7 +339,20 @@ static uint32_t build_h264_valid(struct fixture *f)
 {
     uint32_t save_va = 0u, rest_va = 0u;
     const uint32_t op = (4u << 24) | (2u << 20) | (1u << 16) | (1u << 12);
-    const uint32_t sz = ((63u) << 12) | 63u;
+    const uint32_t sz = picture_size();
+    const uint32_t rows = g_h264_field ? g_rows / 2u : g_rows;
+    const uint32_t geometry[7] = {
+        0x2003u,
+        g_h264_pps0,
+        (rows * 4u - 1u) << 16 | (rows - 1u) << 8 | (g_h264_mbaff ? 4u : 0u) |
+            (g_h264_field ? 2u : 0u),
+        0x00050000u,
+        g_first_y << 24 | g_first_x << 16 | 26u << 10,
+        COL_CUR_VA,
+        0u,
+    };
+    const uint32_t first_mb = (g_first_y >> (g_h264_mbaff ? 1u : 0u)) * 4u + g_first_x;
+    uint32_t i;
     CHECK(msvdx_cmd_lldma_build(&f->w, MSVDX_LLDMA_H264_PRELOAD_SAVE, STATE_VA, 0x198u, 0u, false,
                                 &save_va));
     CHECK(msvdx_cmd_lldma_build(&f->w, MSVDX_LLDMA_H264_PRELOAD_RESTORE, STATE_VA, 0x198u, 0u,
@@ -284,22 +374,15 @@ static uint32_t build_h264_valid(struct fixture *f)
     CHECK(msvdx_cmd_bitstream_begin(&f->w, BS_VA, 256u, 8u, MSVDX_SR_FLAG_RBDU_EXTRACT));
     CHECK(msvdx_cmd_reg_begin(&f->w, 0u));
     CHECK(msvdx_cmd_reg_put(&f->w, 0x0480080cu, 0x11u));
-    CHECK(msvdx_cmd_reg_put(&f->w, 0x04800a00u, 0x03u));
-    CHECK(msvdx_cmd_reg_put(&f->w, 0x04800a04u, g_h264_pps0));
+    for (i = 0; i < 5u; ++i)
+        put_fe(&f->w, 0x0a00u + i * 4u, geometry[i]);
+    put_fe(&f->w, 0x0a18u, first_mb << 16);
     CHECK(msvdx_cmd_reg_end(&f->w));
     CHECK(msvdx_cmd_rendec_begin(&f->w));
     CHECK(msvdx_cmd_rendec_chunk_begin(&f->w, 0x0810u));
     CHECK(msvdx_cmd_rendec_put(&f->w, 0x11u));
     CHECK(msvdx_cmd_rendec_chunk_end(&f->w));
-    CHECK(msvdx_cmd_rendec_chunk_begin(&f->w, 0x0ad8u));
-    CHECK(msvdx_cmd_rendec_put(&f->w, 0u));
-    CHECK(msvdx_cmd_rendec_put(&f->w, 0u));
-    CHECK(msvdx_cmd_rendec_put(&f->w, 0u));
-    CHECK(msvdx_cmd_rendec_put(&f->w, 0u));
-    CHECK(msvdx_cmd_rendec_put(&f->w, 0u));
-    CHECK(msvdx_cmd_rendec_put(&f->w, COL_CUR_VA));
-    CHECK(msvdx_cmd_rendec_put(&f->w, 0u));
-    CHECK(msvdx_cmd_rendec_chunk_end(&f->w));
+    put_be(&f->w, 0x0ad8u, geometry, 7u);
     CHECK(msvdx_cmd_rendec_chunk_begin(&f->w, 0x0af4u));
     CHECK(msvdx_cmd_rendec_put(&f->w, 0u));
     CHECK(msvdx_cmd_rendec_put(&f->w, COL_REF_VA));
@@ -314,15 +397,21 @@ static uint32_t build_h264_valid(struct fixture *f)
     CHECK(msvdx_cmd_rendec_put(&f->w, CACHE_VA));
     CHECK(msvdx_cmd_rendec_chunk_end(&f->w));
     CHECK(msvdx_cmd_rendec_end(&f->w));
-    CHECK(msvdx_cmd_end_slice(&f->w, 1u, op, 0u, 0x0303u, 0u));
+    CHECK(msvdx_cmd_end_slice(&f->w, 1u, op, (uint16_t)(g_first_y << 8 | g_first_x),
+                              (uint16_t)((rows - 1u) << 8 | 3u),
+                              g_h264_mbaff ? MSVDX_RENDER_FLAG_H264_MBAFF : 0u));
     return msvdx_cmd_finalize_picture(&f->w, true);
 }
 
 static uint32_t build_mpeg4_valid(struct fixture *f)
 {
     uint32_t save_va = 0u, rest_va = 0u;
-    const uint32_t op = (4u << 24) | (2u << 20) | (4u << 16) | (1u << 13) | (1u << 12);
-    const uint32_t sz = ((63u) << 12) | 63u;
+    const uint32_t op = (4u << 24) | (2u << 20) | (4u << 16) | (1u << 13) | (1u << 12) |
+                        (g_mpeg4_interlaced ? 1u << 11 : 0u);
+    const uint32_t sz = picture_size();
+    const uint32_t be_sps[2] = {g_mpeg4_short ? 4u : 0u, 3u << 7 | (g_rows - 1u)};
+    const uint32_t start = g_first_y << 7 | g_first_x;
+    const uint32_t sps1 = g_mpeg4_sps1 | (g_mpeg4_interlaced ? 1u : 0u);
     CHECK(msvdx_cmd_lldma_build(&f->w, MSVDX_LLDMA_MPEG4_FE_SAVE, STATE_VA, 0x440u, 0u, false,
                                 &save_va));
     CHECK(msvdx_cmd_lldma_build(&f->w, MSVDX_LLDMA_MPEG4_FE_RESTORE, STATE_VA, 0x440u, 0u, false,
@@ -335,21 +424,26 @@ static uint32_t build_mpeg4_valid(struct fixture *f)
     CHECK(msvdx_cmd_bitstream_begin(&f->w, BS_VA, 128u, 0u, 0u));
     CHECK(msvdx_cmd_reg_begin(&f->w, 0u));
     CHECK(msvdx_cmd_reg_put(&f->w, 0x0480080cu, 0x14u));
+    put_fe(&f->w, 0x0e00u, (g_mpeg4_short ? 1u << 10 : 0u) | 3u);
+    put_fe(&f->w, 0x0e04u, (g_rows - 1u) << 9 | 5u << 5 | (g_mpeg4_interlaced ? 1u : 0u));
+    put_fe(&f->w, 0x0e08u, 0x00010000u);
+    if (g_mpeg4_short)
+        put_fe(&f->w, 0x0e0cu, g_mpeg4_gobs);
+    put_fe(&f->w, 0x0e10u, 5u << 14 | start);
     CHECK(msvdx_cmd_reg_end(&f->w));
     if (g_mpeg4_fe_reg) {
         CHECK(msvdx_cmd_reg_begin(&f->w, 0u));
-        CHECK(msvdx_cmd_reg_put(&f->w, g_mpeg4_fe_reg, g_mpeg4_fe_val));
+        CHECK(msvdx_cmd_reg_put(&f->w, g_mpeg4_fe_reg, 0u));
         CHECK(msvdx_cmd_reg_end(&f->w));
     }
     CHECK(msvdx_cmd_rendec_begin(&f->w));
     CHECK(msvdx_cmd_rendec_chunk_begin(&f->w, 0x0810u));
     CHECK(msvdx_cmd_rendec_put(&f->w, 0x14u));
     CHECK(msvdx_cmd_rendec_chunk_end(&f->w));
-    if (g_mpeg4_sps1) {
-        CHECK(msvdx_cmd_rendec_chunk_begin(&f->w, 0x0e5cu));
-        CHECK(msvdx_cmd_rendec_put(&f->w, g_mpeg4_sps1));
-        CHECK(msvdx_cmd_rendec_chunk_end(&f->w));
-    }
+    put_be(&f->w, 0x0e50u, be_sps, 2u);
+    if (g_mpeg4_sps1)
+        put_be(&f->w, 0x0e5cu, &sps1, 1u);
+    put_be(&f->w, 0x0e70u, &start, 1u);
     CHECK(msvdx_cmd_rendec_chunk_begin(&f->w, 0x0eecu));
     CHECK(msvdx_cmd_rendec_put(&f->w, COL_CUR_VA));
     CHECK(msvdx_cmd_rendec_chunk_end(&f->w));
@@ -364,7 +458,7 @@ static uint32_t build_mpeg4_valid(struct fixture *f)
     CHECK(msvdx_cmd_rendec_put(&f->w, SURF_VA + 512u * 64u));
     CHECK(msvdx_cmd_rendec_chunk_end(&f->w));
     CHECK(msvdx_cmd_rendec_end(&f->w));
-    CHECK(msvdx_cmd_end_slice(&f->w, 1u, op, 0u, 0x0303u, 0u));
+    CHECK(msvdx_cmd_end_slice(&f->w, 1u, op, 0u, (uint16_t)((g_rows - 1u) << 8 | 3u), 0u));
     return msvdx_cmd_finalize_picture(&f->w, true);
 }
 
@@ -706,54 +800,55 @@ static void test_valid_and_rebasing(void)
     store32(f.cmd + LLDMA_OFF + 8u, 0x2b90u);
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, &used) != MSVDX_OK);
     CHECK(run_val(&f, MSVDX_FW_CHIP_LINCROFT, 0x1fu, cnt, &used) != MSVDX_OK);
-    /* Exact boundary checks on [0x2000, 0x2440) and kernel state-page rebasing. */
-    {
-        uint32_t ctrl_hi = load32(f.cmd + LLDMA_OFF + 4u) & ~0xffffu;
-        static const struct {
-            enum msvdx_fw_chip chip;
-            uint32_t stride_mask;
-        } chips[2] = {
-            {MSVDX_FW_CHIP_POULSBO, 0x0fu},
-            {MSVDX_FW_CHIP_LINCROFT, 0x1fu},
-        };
-        for (i = 0u; i < 2u; ++i) {
-            struct msvdx_message m;
-            /* Below base (0x1ffc, 4 B) and unaligned (0x2002, 4 B): rejected. */
-            store32(f.cmd + LLDMA_OFF + 4u, ctrl_hi | 1u);
-            store32(f.cmd + LLDMA_OFF + 8u, 0x1ffcu);
-            CHECK(run_val(&f, chips[i].chip, chips[i].stride_mask, cnt, &used) != MSVDX_OK);
-            store32(f.cmd + LLDMA_OFF + 8u, 0x2002u);
-            CHECK(run_val(&f, chips[i].chip, chips[i].stride_mask, cnt, &used) != MSVDX_OK);
-            /* Exact top word [0x243c, 0x2440): accepted and rebased to KSTATE_VA + 0x43c. */
-            store32(f.cmd + LLDMA_OFF + 8u, 0x243cu);
-            CHECK(run_val(&f, chips[i].chip, chips[i].stride_mask, cnt, &used) == MSVDX_OK);
-            if (used >= 32u && used <= sizeof(f.shadow) &&
-                msvdx_message_decode(f.msgs_out, MSVDX_RENDER_BYTES, MSVDX_HOST_TO_MTX, &m) ==
-                    MSVDX_OK) {
-                uint32_t rva = m.payload.render.lldma_address;
-                CHECK(rva >= SHADOW_VA && rva - SHADOW_VA <= used - 32u);
-                if (rva >= SHADOW_VA && rva - SHADOW_VA <= used - 32u) {
-                    uint32_t sva = load32(f.shadow + (rva - SHADOW_VA) + 24u);
-                    CHECK(sva >= SHADOW_VA && sva - SHADOW_VA <= used - 16u);
-                    if (sva >= SHADOW_VA && sva - SHADOW_VA <= used - 16u) {
-                        uint32_t dsva = load32(f.shadow + (sva - SHADOW_VA) + 8u);
-                        CHECK(dsva >= SHADOW_VA && dsva - SHADOW_VA <= used - 32u);
-                        if (dsva >= SHADOW_VA && dsva - SHADOW_VA <= used - 32u)
-                            CHECK(load32(f.shadow + (dsva - SHADOW_VA) + 24u) ==
-                                  KSTATE_VA + 0x43cu);
-                    }
-                }
-            } else {
-                CHECK(0);
+}
+
+/* SAVE and RESTORE: both descriptor addresses, each of the codec's exact size, rebased to the
+ * kernel's state page. */
+static void test_state_transfers(void)
+{
+    static struct fixture f;
+    static const enum msvdx_fw_chip chips[2] = {MSVDX_FW_CHIP_POULSBO, MSVDX_FW_CHIP_LINCROFT};
+    uint32_t (*const build[])(struct fixture *) = {build_h264_valid, build_mpeg4_valid,
+                                                   build_vc1_valid};
+    uint32_t k, i, d;
+
+    for (k = 0; k < 6u; ++k) {
+        const enum msvdx_fw_chip chip = chips[k & 1u];
+        uint32_t cnt, used = 0u, found = 0u, hdr, units;
+
+        fixture_init(&f);
+        cnt = build[k / 2u](&f);
+        CHECK(run_val(&f, chip, 0x0fu, cnt, &used) == MSVDX_OK);
+        for (i = 0; i + 32u <= used; i += 16u)
+            found += load32(f.shadow + i + 24u) == KSTATE_VA;
+        CHECK(found == 2u);
+
+        /* The header is the stream's first command; its last two words are the addresses. */
+        hdr = (load32(f.cmd) & MSVDX_CMD_OP_MASK) == MSVDX_CMD_HEADER_VC1 ? 4u : 2u;
+        for (i = 0; i < 2u; ++i) {
+            uint32_t va = load32(f.cmd + (hdr + i) * 4u);
+            store32(f.cmd + (hdr + i) * 4u, 0u);
+            CHECK(run_val(&f, chip, 0x0fu, cnt, NULL) == MSVDX_RANGE);
+            store32(f.cmd + (hdr + i) * 4u, va);
+            /* One 4-byte unit less, one more, one alone. */
+            units = load32(f.cmd + (va - CMD_VA) + 4u);
+            for (d = 0; d < 3u; ++d) {
+                static const uint32_t delta[3] = {0xffffffffu, 1u, 0u};
+                store32(f.cmd + (va - CMD_VA) + 4u,
+                        d == 2u ? (units & 0xffff0000u) | 1u : units + delta[d]);
+                CHECK(run_val(&f, chip, 0x0fu, cnt, NULL) == MSVDX_RANGE);
             }
-            /* 8 B at 0x243c overflows 0x2440; 4 B at 0x2440 sits on ring floor: rejected. */
-            store32(f.cmd + LLDMA_OFF + 4u, ctrl_hi | 2u);
-            CHECK(run_val(&f, chips[i].chip, chips[i].stride_mask, cnt, &used) != MSVDX_OK);
-            store32(f.cmd + LLDMA_OFF + 4u, ctrl_hi | 1u);
-            store32(f.cmd + LLDMA_OFF + 8u, 0x2440u);
-            CHECK(run_val(&f, chips[i].chip, chips[i].stride_mask, cnt, &used) != MSVDX_OK);
+            store32(f.cmd + (va - CMD_VA) + 4u, units);
         }
+        CHECK(run_val(&f, chip, 0x0fu, cnt, NULL) == MSVDX_OK);
     }
+
+    /* The header only: without one an H.264 slice has no state to save. */
+    fixture_init(&f);
+    CHECK(build_h264_valid(&f) == 1u);
+    for (i = 0; i < 4u; ++i)
+        store32(f.cmd + i * 4u, MSVDX_CMD_NOP);
+    CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, 1u, NULL) == MSVDX_RANGE);
 }
 
 static void test_register_and_opcode_attacks(void)
@@ -802,8 +897,8 @@ static void test_register_and_opcode_attacks(void)
     }
 
     /* Every job is VLD: a slice that runs no SR_SETUP, or one only inside a skip body, is
-     * refused (the firmware would fail it with CTRL_E_NO_SR, at a unit reset). */
-    for (g_mpeg2_sr = 1u; g_mpeg2_sr <= 2u; ++g_mpeg2_sr) {
+     * refused (the firmware would fail it with CTRL_E_NO_SR, at a unit reset); so is a second. */
+    for (g_mpeg2_sr = 1u; g_mpeg2_sr <= 3u; ++g_mpeg2_sr) {
         uint32_t cnt;
         fixture_init(&f);
         cnt = build_mpeg2_valid(&f, 1u);
@@ -981,13 +1076,12 @@ static void test_bo_host_int_and_lldma_attacks(void)
         CHECK(msvdx_cmd_rendec_put(&f.w, SURF_VA + 512u * 64u));
         CHECK(msvdx_cmd_rendec_chunk_end(&f.w));
         CHECK(msvdx_cmd_rendec_end(&f.w));
+        emit_mpeg2_geometry(&f.w, 0u);
         CHECK(msvdx_cmd_end_slice(&f.w, 1u, op, 0u, 0x0303u, 0u));
-        /* Slice 1 omits display/recon RENDEC prefix and only writes FE slice reg. */
+        /* Slice 1 omits display/recon RENDEC prefix and only writes its geometry. */
         CHECK(msvdx_cmd_begin_slice_raw(&f.w));
         CHECK(msvdx_cmd_bitstream_begin(&f.w, BS_VA + 256u, 128u, 0u, 0u));
-        CHECK(msvdx_cmd_reg_begin(&f.w, 0u));
-        CHECK(msvdx_cmd_reg_put(&f.w, 0x04800e14u, 0x10010000u));
-        CHECK(msvdx_cmd_reg_end(&f.w));
+        emit_mpeg2_geometry(&f.w, 1u);
         CHECK(msvdx_cmd_end_slice(&f.w, 1u, op, 0u, 0x0303u, 0u));
         cnt = msvdx_cmd_finalize_picture(&f.w, true);
         CHECK(cnt == 2u);
@@ -1023,6 +1117,58 @@ static void test_bo_host_int_and_lldma_attacks(void)
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) != MSVDX_OK);
 }
 
+/* A slice's VLC tables: one link each, together no more than the VLC RAM's 1024 entries. */
+static void test_vlc_totals(void)
+{
+    static struct fixture f;
+    static const struct {
+        uint32_t tables, entries;
+        bool ok;
+    } cases[] = {
+        {1u, 1024u, true}, {2u, 512u, true}, {2u, 513u, false}, {9u, 113u, true}, {9u, 114u, false},
+    };
+    const uint32_t op = (4u << 24) | (1u << 20) | (3u << 16) | (1u << 13) | (1u << 12);
+    uint32_t k, i, off;
+
+    for (k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+        fixture_init(&f);
+        f.bos[2].size = 8192u;
+        g_mpeg2_vlc_tables = cases[k].tables;
+        CHECK(build_mpeg2_valid(&f, 1u) == 1u);
+        for (i = 0; i < cases[k].tables; ++i) {
+            off = LLDMA_OFF + i * MSVDX_LLDMA_DESC_BYTES + 4u;
+            store32(f.cmd + off, (load32(f.cmd + off) & 0xffff0000u) | cases[k].entries);
+        }
+        CHECK((run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, 1u, NULL) == MSVDX_OK) == cases[k].ok);
+    }
+
+    /* Two short links: the first loses its end bit and points at the second. */
+    fixture_init(&f);
+    g_mpeg2_vlc_tables = 2u;
+    CHECK(build_mpeg2_valid(&f, 1u) == 1u);
+    g_mpeg2_vlc_tables = 1u;
+    for (i = 0; i < 2u; ++i) {
+        off = LLDMA_OFF + i * MSVDX_LLDMA_DESC_BYTES + 4u;
+        store32(f.cmd + off, (load32(f.cmd + off) & 0xffff0000u) | 64u);
+    }
+    CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, 1u, NULL) == MSVDX_OK);
+    store32(f.cmd + LLDMA_OFF + 4u, load32(f.cmd + LLDMA_OFF + 4u) & ~0x80000000u);
+    store32(f.cmd + LLDMA_OFF + 28u, (CMD_VA + LLDMA_OFF + MSVDX_LLDMA_DESC_BYTES) >> 4);
+    CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, 1u, NULL) == MSVDX_RANGE);
+
+    /* ASYNC_MODE is the codec's own: 1 for MPEG-2. */
+    for (k = 0; k < 4u; ++k) {
+        const uint32_t with = (op & ~(3u << 13)) | (k << 13);
+        fixture_init(&f);
+        CHECK(build_mpeg2_valid(&f, 1u) == 1u);
+        for (off = 0u; off < f.w.cmd_pos * 4u; off += 4u)
+            if (load32(f.cmd + off) == op)
+                store32(f.cmd + off, with);
+        store32(f.cmd + MSG_OFF + 20u, with);
+        CHECK((run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, 1u, NULL) == MSVDX_OK) == (k == 1u));
+    }
+}
+
 /* The SR_SETUP word of slice N: its index in the command stream (offset, count and LLDMA follow). */
 static uint32_t sr_setup_word(const struct fixture *f, unsigned n)
 {
@@ -1056,6 +1202,7 @@ static void test_sr_setup_counts(void)
         {0u, 193u, false},                 /* past the chain (underrun) */
         {0u, 0x01000000u + 192u, false},   /* the firmware reads 24 bits (192) */
     };
+    uint32_t units, d;
     unsigned k;
 
     for (k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
@@ -1066,6 +1213,20 @@ static void test_sr_setup_counts(void)
         store32(f.cmd + (sr + 1u) * 4u, cases[k].offset);
         store32(f.cmd + (sr + 2u) * 4u, cases[k].count);
         CHECK((run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) == MSVDX_OK) == cases[k].ok);
+    }
+
+    /* The bits skipped before the slice data are bounded: 2^17, in a chain that holds more. */
+    for (k = 0; k < 2u; ++k) {
+        fixture_init(&f);
+        cnt = build_mpeg2_valid(&f, 1u);
+        sr = sr_setup_word(&f, 0u);
+        /* The chain's first link grows to 128 KiB (the two links are 128 + 64 bytes). */
+        d = (load32(f.cmd + (sr + 3u) * 4u) & 0x0fffffffu) << 4;
+        units = load32(f.cmd + (d - CMD_VA) + 4u);
+        store32(f.cmd + (d - CMD_VA) + 4u, (units & 0xffff0000u) | 0x8000u);
+        store32(f.cmd + (sr + 2u) * 4u, 0x8000u + 64u);
+        store32(f.cmd + (sr + 1u) * 4u, (1u << 17) - 1u + k);
+        CHECK((run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) == MSVDX_OK) == (k == 0u));
     }
 
     /* A standalone bitstream LLDMA after SR_SETUP. */
@@ -1153,9 +1314,9 @@ static void test_stale_state_and_bounds(void)
     CHECK(run_val(&f, MSVDX_FW_CHIP_LINCROFT, 0x1fu, cnt, NULL) != MSVDX_OK);
 
     /* MPEG-4 FE address registers (parser VLR 0x0e14, data partition bases)
-     * are refused; its FE parameter words (0x0e00..0x0e10) are data. */
+     * are refused; its VOP PPS0 and quantiser matrices are data. */
     {
-        static const uint32_t regs[] = {0x04800e00u, 0x04800e10u, 0x04800e14u, 0x04800e20u};
+        static const uint32_t regs[] = {0x04800e08u, 0x04800700u, 0x04800e14u, 0x04800e20u};
         for (k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
             g_mpeg4_fe_reg = regs[k];
             fixture_init(&f);
@@ -1217,22 +1378,22 @@ static void test_stale_state_and_bounds(void)
      * bit 1) and reversible VLC (bit 2). */
     {
         static const uint32_t pps[] = {0x00u, 0x10u, 0x70u, 0x0fu};
-        static const uint32_t vop[] = {0x01u, 0x02u, 0x04u, 0x08u};
+        static const uint32_t vop[] = {0x10u, 0x02u, 0x04u, 0x08u};
         for (k = 0; k < 4u; ++k) {
             g_h264_pps0 = pps[k];
             fixture_init(&f);
             cnt = build_h264_valid(&f);
             CHECK((run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) == MSVDX_OK) ==
                   ((pps[k] & 0x70u) == 0u));
-            g_mpeg4_fe_reg = 0x04800e04u;
-            g_mpeg4_fe_val = vop[k];
+            g_bend_reg = 0x0e04u;
+            g_bend_bits = vop[k];
             fixture_init(&f);
             cnt = build_mpeg4_valid(&f);
             CHECK((run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) == MSVDX_OK) ==
                   ((vop[k] & 0x06u) == 0u));
         }
         g_h264_pps0 = 0u;
-        g_mpeg4_fe_reg = g_mpeg4_fe_val = 0u;
+        g_bend_reg = 0u;
     }
 }
 
@@ -1250,8 +1411,9 @@ static void test_codec_switch_reload(void)
     CHECK(g_out.codec == MSVDX_VALIDATE_CODEC_H264 && !g_out.mbaff);
 
     fixture_init(&f);
+    g_h264_mbaff = true;
     cnt = build_h264_valid(&f);
-    store32(f.cmd + MSG_OFF + 28u, load32(f.cmd + MSG_OFF + 28u) | MSVDX_RENDER_FLAG_H264_MBAFF);
+    g_h264_mbaff = false;
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) == MSVDX_OK);
     CHECK(g_out.codec == MSVDX_VALIDATE_CODEC_H264 && g_out.mbaff);
 
@@ -1332,16 +1494,16 @@ static void test_disp_entdec_and_be_dp(void)
     fixture_init(&f);
     g_mpeg4_sps1 = 0u;
     cnt = build_mpeg4_valid(&f);
-    g_mpeg4_sps1 = 0x11u;
+    g_mpeg4_sps1 = 0x10u;
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) != MSVDX_OK);
 
     for (i = 0; i < 2u; ++i) {
         fixture_init(&f);
-        g_mpeg4_sps1 = i ? 0x02u : 0x11u; /* data partitioned / sprite + interlace */
+        g_mpeg4_sps1 = i ? 0x12u : 0x10u; /* data partitioned / sprite */
         cnt = build_mpeg4_valid(&f);
         CHECK((run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) == MSVDX_OK) == (i == 0u));
     }
-    g_mpeg4_sps1 = 0x11u;
+    g_mpeg4_sps1 = 0x10u;
 }
 
 /* RENDEC words of plain data rows are taken a run at a time: a chunk that fits
@@ -1358,9 +1520,9 @@ static void test_rendec_plain_runs(void)
         {0x0700u, 32u, true}, /* the MPEG-2 IQ upload */
         {0x07f8u, 2u, true},  /* the row's last two words */
         {0x07f8u, 3u, false}, /* past 0x07fc: 0x0800 is no RENDEC row */
-        {0x0e50u, 6u, true},  /* the MPEG-2 back-end header row */
-        {0x0e50u, 7u, false}, /* 0x0e68 is an MPEG-4 row, not MPEG-2 */
-        {0x0e60u, 3u, false}, /* from 0x0e60 into 0x0e68 */
+        {0x0e58u, 2u, true},  /* MPEG-2 PPS0 and PPS1 */
+        {0x0e58u, 3u, false}, /* into the geometry row at 0x0e60, another value than the slice's */
+        {0x0e68u, 1u, false}, /* an MPEG-4 row, not MPEG-2 */
         {0x0a50u, 1u, false}, /* an H.264 row in an MPEG-2 job */
         {0x1020u, 2u, true},  /* CMDS data words still go one by one */
     };
@@ -1378,7 +1540,7 @@ static void test_rendec_plain_runs(void)
 
 /* The largest submit: a command BO of MSVDX_VALIDATE_MAX_CMD_BYTES with 1024
  * one-slice renders (the kernel's POULSBACK_VIDEO_SUBMIT_MAX_MSGS_LARGE) whose
- * repacked shadow fills most of the 512 KiB shadow (54 IQ words per slice); a BO
+ * repacked shadow fills most of the 512 KiB shadow (36 IQ words per slice); a BO
  * a page larger is refused, and so is a shadow cap below what the picture needs. */
 #define BIG_CMD_BYTES MSVDX_VALIDATE_MAX_CMD_BYTES
 #define BIG_MSGS 1024u
@@ -1401,7 +1563,7 @@ static void test_largest_submit(void)
     CHECK(msvdx_cmd_init(&f.w, &lay));
     f.bos[0].size = sizeof(cmd);
     g_mpeg2_extra_dest = 0x0700u;
-    g_mpeg2_extra_words = 54u;
+    g_mpeg2_extra_words = 36u;
     cnt = build_mpeg2_valid(&f, BIG_MSGS);
     g_mpeg2_extra_words = 0u;
     CHECK(cnt == BIG_MSGS);
@@ -1446,7 +1608,7 @@ static void set_mb_range(struct fixture *f, uint16_t first, uint16_t last)
           MSVDX_OK);
 }
 
-/* A range whose first macroblock comes after its last in picture order is
+/* A VC-1 range whose first macroblock comes after its last in picture order is
  * refused (MSVDX_RANGE, -EINVAL in the kernel); every forward range still passes. */
 static void test_mb_order(void)
 {
@@ -1467,13 +1629,13 @@ static void test_mb_order(void)
 
     for (k = 0; k < sizeof(ok) / sizeof(ok[0]); ++k) {
         fixture_init(&f);
-        cnt = build_mpeg2_valid(&f, 1u);
+        cnt = build_vc1_valid(&f);
         set_mb_range(&f, ok[k][0], ok[k][1]);
         CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) == MSVDX_OK);
     }
     for (k = 0; k < sizeof(reversed) / sizeof(reversed[0]); ++k) {
         fixture_init(&f);
-        cnt = build_mpeg2_valid(&f, 1u);
+        cnt = build_vc1_valid(&f);
         set_mb_range(&f, reversed[k][0], reversed[k][1]);
         CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) == MSVDX_RANGE);
         CHECK(run_val(&f, MSVDX_FW_CHIP_LINCROFT, 0x1fu, cnt, NULL) == MSVDX_RANGE);
@@ -1495,10 +1657,186 @@ static void test_mb_order(void)
     g_vc1_fcm = 0u;
 }
 
+/* Every register that names the picture's size, its structure or the slice's start agrees with the
+ * others, the render message and the coded size. Each refusal is one flipped bit, or one register
+ * left out, in a job that passes without it. */
+static void test_slice_geometry(void)
+{
+    static struct fixture f;
+    enum { H264, MPEG2, MPEG4 };
+    static const struct {
+        uint32_t codec, reg, bits;
+    } bends[] = {
+        {H264, 0x0a00u, 1u},        {H264, 0x0ad8u, 1u},       /* width */
+        {H264, 0x0a04u, 1u << 2},   {H264, 0x0adcu, 1u << 2},  /* entropy coding mode */
+        {H264, 0x0a08u, 1u << 8},   {H264, 0x0ae0u, 1u << 16}, /* rows, macroblocks */
+        {H264, 0x0a0cu, 1u},        {H264, 0x0ae4u, 1u},       /* slice word 0 */
+        {H264, 0x0a10u, 1u << 16},  {H264, 0x0ae8u, 1u << 24}, /* start column, row */
+        {H264, 0x0a18u, 1u << 16},                             /* start macroblock */
+        {MPEG2, 0x0e0cu, 1u << 1},  {MPEG2, 0x0e60u, 1u},      /* structure */
+        {MPEG2, 0x0e14u, 1u << 21}, {MPEG2, 0x0e64u, 1u << 5}, /* start row */
+        {MPEG2, 0x0e50u, 1u},       {MPEG2, 0x0e54u, 1u},      /* width, height */
+        {MPEG4, 0x0e00u, 1u},       {MPEG4, 0x0e54u, 1u << 7}, /* width */
+        {MPEG4, 0x0e04u, 1u << 9},  {MPEG4, 0x0e54u, 1u},      /* height */
+        {MPEG4, 0x0e04u, 1u},       {MPEG4, 0x0e5cu, 1u},      /* interlaced */
+        {MPEG4, 0x0e00u, 1u << 10}, {MPEG4, 0x0e50u, 1u << 2}, /* short header */
+        {MPEG4, 0x0e10u, 1u},       {MPEG4, 0x0e70u, 1u << 7}, /* start column, row */
+    };
+    static const struct {
+        uint32_t fe, be, bits;
+    } both[] = {{0x0a00u, 0x0ad8u, 1u}, {0x0a08u, 0x0ae0u, 1u << 8}, {0x0a08u, 0x0ae0u, 1u << 16}};
+    static const struct {
+        uint32_t codec, reg;
+    } omits[] = {
+        {H264, 0x0a00u},  {H264, 0x0a04u},  {H264, 0x0a08u},  {H264, 0x0a0cu},  {H264, 0x0a10u},
+        {H264, 0x0a18u},  {MPEG2, 0x0e0cu}, {MPEG2, 0x0e10u}, {MPEG2, 0x0e14u}, {MPEG4, 0x0e00u},
+        {MPEG4, 0x0e04u}, {MPEG4, 0x0e08u}, {MPEG4, 0x0e10u}, {H264, 0x0ad8u},  {H264, 0x0ae0u},
+        {H264, 0x0ae8u},  {MPEG2, 0x0e50u}, {MPEG2, 0x0e54u}, {MPEG2, 0x0e58u}, {MPEG2, 0x0e5cu},
+        {MPEG2, 0x0e60u}, {MPEG2, 0x0e64u}, {MPEG4, 0x0e50u}, {MPEG4, 0x0e54u}, {MPEG4, 0x0e70u},
+    };
+    static const struct {
+        uint32_t codec, rows, x, y;
+        bool field, mbaff; /* MPEG-2 field, MPEG-4 interlaced; mbaff: MPEG-4 short header */
+        bool ok;
+    } shapes[] = {
+        {H264, 4u, 0u, 0u, false, false, true},
+        {H264, 3u, 3u, 2u, false, false, true},
+        {H264, 4u, 4u, 0u, false, false, false}, /* a column too far */
+        {H264, 4u, 0u, 4u, false, false, false}, /* a row too far */
+        {H264, 4u, 3u, 1u, true, false, true},   /* the last macroblock of a field */
+        {H264, 4u, 0u, 2u, true, false, false},  /* past the field, inside the frame */
+        {H264, 3u, 0u, 0u, true, false, false},  /* a field of an odd frame */
+        {H264, 4u, 2u, 2u, false, true, true},   /* the second row of macroblock pairs */
+        {H264, 4u, 2u, 1u, false, true, false},  /* the middle of a pair */
+        {H264, 3u, 0u, 0u, false, true, false},
+        {H264, 4u, 0u, 0u, true, true, false}, /* a field picture has no MBAFF */
+        {MPEG2, 4u, 0u, 3u, false, false, true},
+        {MPEG2, 3u, 0u, 2u, false, false, true},
+        {MPEG2, 4u, 0u, 1u, true, false, true},
+        {MPEG2, 3u, 0u, 0u, true, false, false},
+        {MPEG4, 4u, 3u, 3u, false, false, true},
+        {MPEG4, 3u, 1u, 1u, true, false, true},
+        {MPEG4, 4u, 4u, 0u, false, false, false},
+        {MPEG4, 4u, 0u, 4u, false, false, false},
+        {MPEG4, 4u, 0u, 0u, false, true, true},
+        {MPEG4, 3u, 0u, 0u, false, true, false}, /* its macroblock groups cover four rows */
+    };
+    static const uint16_t bad_mb[][2] = {
+        {0u, 0x0302u}, {0u, 0x0203u}, {0u, 0x0403u}, {1u, 0x0303u}};
+    uint32_t k, c;
+
+#define BUILD(c)                                                                                   \
+    ((c) == H264    ? build_h264_valid(&f)                                                         \
+     : (c) == MPEG2 ? build_mpeg2_valid(&f, 1u)                                                    \
+                    : build_mpeg4_valid(&f))
+#define PASSES() (run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, 1u, NULL) == MSVDX_OK)
+    for (k = 0; k < sizeof(bends) / sizeof(bends[0]); ++k) {
+        g_bend_reg = bends[k].reg;
+        g_bend_bits = bends[k].bits;
+        fixture_init(&f);
+        CHECK(BUILD(bends[k].codec) == 1u);
+        CHECK(!PASSES());
+    }
+    g_bend_reg = 0u;
+    /* H.264's two ends agree here, but not with the coded size: width, rows, macroblocks. */
+    for (k = 0; k < sizeof(both) / sizeof(both[0]); ++k) {
+        g_bend_reg = both[k].fe;
+        g_bend_reg2 = both[k].be;
+        g_bend_bits = both[k].bits;
+        fixture_init(&f);
+        CHECK(BUILD(H264) == 1u);
+        CHECK(!PASSES());
+    }
+    g_bend_reg = g_bend_reg2 = 0u;
+    /* A skip body may hold no geometry, not even the value the slice wrote before it. */
+    g_mpeg2_row_in_skip = true;
+    fixture_init(&f);
+    CHECK(BUILD(MPEG2) == 1u);
+    CHECK(!PASSES());
+    g_mpeg2_row_in_skip = false;
+    for (k = 0; k < sizeof(omits) / sizeof(omits[0]); ++k) {
+        g_omit_reg = omits[k].reg;
+        fixture_init(&f);
+        CHECK(BUILD(omits[k].codec) == 1u);
+        CHECK(!PASSES());
+    }
+    /* Every slice writes them, not only the job's first. */
+    g_omit_reg = 0x0e0cu;
+    g_omit_after = 1u;
+    fixture_init(&f);
+    CHECK(build_mpeg2_valid(&f, 2u) == 2u);
+    CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, 2u, NULL) != MSVDX_OK);
+    g_omit_reg = 0u;
+    for (k = 0; k < sizeof(shapes) / sizeof(shapes[0]); ++k) {
+        g_rows = shapes[k].rows;
+        g_first_x = shapes[k].x;
+        g_first_y = g_mpeg2_row = shapes[k].y;
+        g_h264_field = g_mpeg4_interlaced = shapes[k].field;
+        g_h264_mbaff = g_mpeg4_short = shapes[k].mbaff;
+        g_mpeg2_structure = shapes[k].field ? 2u : 3u;
+        fixture_init(&f);
+        CHECK(BUILD(shapes[k].codec) == 1u);
+        CHECK(PASSES() == shapes[k].ok);
+    }
+    /* A short-header slice that leaves its macroblock groups to an earlier job. */
+    g_rows = 4u;
+    g_omit_reg = 0x0e0cu;
+    g_first_x = g_first_y = g_mpeg2_row = 0u;
+    fixture_init(&f);
+    CHECK(BUILD(MPEG4) == 1u && !PASSES());
+    g_omit_reg = 0u;
+    g_h264_field = g_mpeg4_interlaced = g_h264_mbaff = g_mpeg4_short = false;
+    g_mpeg2_structure = 3u;
+
+    /* The message's macroblocks: the slice's first and the picture's last. */
+    for (c = H264; c <= MPEG4; ++c)
+        for (k = 0; k < sizeof(bad_mb) / sizeof(bad_mb[0]); ++k) {
+            fixture_init(&f);
+            CHECK(BUILD(c) == 1u && PASSES());
+            set_mb_range(&f, bad_mb[k][0], bad_mb[k][1]);
+            CHECK(!PASSES());
+        }
+    /* An MPEG-2 field's message may name the field's last macroblock, a frame's may not. */
+    g_mpeg2_structure = 1u;
+    fixture_init(&f);
+    CHECK(BUILD(MPEG2) == 1u && PASSES());
+    set_mb_range(&f, 0u, 0x0103u);
+    CHECK(PASSES());
+    set_mb_range(&f, 0u, 0x0203u);
+    CHECK(!PASSES());
+    g_mpeg2_structure = 3u;
+    fixture_init(&f);
+    CHECK(BUILD(MPEG2) == 1u);
+    set_mb_range(&f, 0u, 0x0103u);
+    CHECK(!PASSES());
+    /* A start row just past an MPEG-2 frame and field, the same at both ends; no structure. */
+    for (k = 0; k < 3u; ++k) {
+        static const struct {
+            uint32_t structure, row;
+        } bad[] = {{3u, 4u}, {1u, 2u}, {0u, 0u}};
+        fixture_init(&f);
+        g_mpeg2_structure = bad[k].structure;
+        g_mpeg2_raw_row = bad[k].row;
+        CHECK(BUILD(MPEG2) == 1u);
+        CHECK(!PASSES());
+    }
+    g_mpeg2_raw_row = NO_ROW;
+    g_mpeg2_structure = 3u;
+    /* The message's MBAFF flag without the register's. */
+    fixture_init(&f);
+    CHECK(BUILD(H264) == 1u);
+    store32(f.cmd + MSG_OFF + 28u, load32(f.cmd + MSG_OFF + 28u) | MSVDX_RENDER_FLAG_H264_MBAFF);
+    CHECK(!PASSES());
+
+#undef BUILD
+#undef PASSES
+}
+
 int main(void)
 {
     test_vc1();
     test_mb_order();
+    test_slice_geometry();
     test_rendec_plain_runs();
     test_disp_entdec_and_be_dp();
     test_codec_switch_reload();
@@ -1508,6 +1846,8 @@ int main(void)
     test_bo_host_int_and_lldma_attacks();
     test_largest_submit();
     test_sr_setup_counts();
+    test_state_transfers();
+    test_vlc_totals();
     if (failures) {
         fprintf(stderr, "FAIL: msvdx_validate (%d/%d failed)\n", failures, checks);
         return 1;

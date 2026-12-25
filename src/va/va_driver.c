@@ -1748,7 +1748,7 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID context_id)
                 /* A skipped P is an anchor without intensity compensation, as a P
                  * without it (pb_va_vc1_commit_picture): later B pictures apply none. */
                 if (st == VA_STATUS_SUCCESS)
-                    memset(&c->vc1_frame_ic, 0, sizeof(c->vc1_frame_ic));
+                    pb_va_vc1_new_anchor(c);
             } else {
                 st = run_codec_picture(drv, c, target, &pb_va_vc1_ops);
             }

@@ -383,15 +383,24 @@ static VAStatus pb_create_surfaces(VADriverContextP ctx, int width, int height, 
                                surfaces, (unsigned int)num_surfaces, NULL, 0u);
 }
 
-static void clear_surface_ring_refs(struct pb_va_driver *drv, VASurfaceID id)
+/* With PENDING the surface's job may still read its slots' buffers: the slots let go of them, the
+ * kernel keeps them alive until the job ends, and the next picture there allocates its own. */
+static void clear_surface_ring_refs(struct pb_va_driver *drv, VASurfaceID id, bool pending)
 {
     uint32_t ci, ri;
     for (ci = 0; ci < PB_VA_MAX_CONTEXTS; ++ci) {
-        if (!drv->contexts[ci].hdr.in_use)
+        struct pb_va_context *c = &drv->contexts[ci];
+        if (!c->hdr.in_use)
             continue;
-        for (ri = 0; ri < PB_VA_CMDBUF_RING_LEN; ++ri)
-            if (drv->contexts[ci].cmd_ring_surface[ri] == id)
-                drv->contexts[ci].cmd_ring_surface[ri] = VA_INVALID_SURFACE;
+        for (ri = 0; ri < PB_VA_CMDBUF_RING_LEN; ++ri) {
+            if (c->cmd_ring_surface[ri] != id)
+                continue;
+            c->cmd_ring_surface[ri] = VA_INVALID_SURFACE;
+            if (pending) {
+                pb_va_bo_free(drv, &c->bs_ring[ri]);
+                pb_va_bo_free(drv, &c->vc1_bp_ring[ri]);
+            }
+        }
     }
 }
 
@@ -422,7 +431,7 @@ static VAStatus pb_destroy_surfaces(VADriverContextP ctx, VASurfaceID *surface_l
             if (!s)
                 continue;
         }
-        clear_surface_ring_refs(drv, surface_list[i]);
+        clear_surface_ring_refs(drv, surface_list[i], s->submitted);
         pb_va_destroy_surface_slot(drv, s);
     }
     pthread_mutex_unlock(&drv->lock);

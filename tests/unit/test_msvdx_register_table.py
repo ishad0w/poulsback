@@ -24,7 +24,7 @@ CLASSES = {
     "VAL_DATA": "data",
     "VAL_MODE": "mode",
     "VAL_ENTDEC": "entdec",
-    "VAL_GEOMETRY_VC1": "vc1-geometry",
+    "VAL_GEOMETRY": "geometry",
     "VAL_BOUND": "bound",
     "VAL_ADDR": "address",
     "VAL_ADDR_COL_CUR": "col-cur",
@@ -37,7 +37,9 @@ ROW = re.compile(
 )
 # Classes whose every register a picture must write itself (no value from an
 # earlier job): a missing VAL_REQ on such a row fails the test.
-REQUIRED_CLASSES = {"entdec", "bound", "vc1-geometry", "address", "col-cur", "col-ref", "bitplane"}
+REQUIRED_CLASSES = {"entdec", "bound", "geometry", "address", "col-cur", "col-ref", "bitplane"}
+# The MPEG-4 short-header PPS0: mpeg4_geometry_ok asks for it when SPS0 enables short headers.
+OPTIONAL_ROWS = {("FE", "MPEG-4", 0x0E0C)}
 
 
 def source_rows():
@@ -101,23 +103,29 @@ class RegisterTable(unittest.TestCase):
                 self.assertTrue(cells[8], line)
 
     def test_value_carrying_classes_are_required(self):
-        missing = [r for r in source_rows() if r[2] in REQUIRED_CLASSES and not r[6]]
+        missing = [
+            r
+            for r in source_rows()
+            if r[2] in REQUIRED_CLASSES and not r[6] and (r[0], r[1], r[3]) not in OPTIONAL_ROWS
+        ]
         self.assertEqual(missing, [], "address, bound and entdec rows must be VAL_REQ")
 
-    def test_rows_of_one_space_and_codec_never_overlap(self):
-        # The validator's lookup returns the first row of the space and codec that
-        # holds a register and reuses the last row matched; both need one row each.
+    def test_rows_of_one_space_and_codec_go_upwards(self):
+        # The validator's lookup returns the first row of the space and codec that holds a
+        # register, reuses the last row matched, looks only at later rows for a higher register
+        # and stops at the first row above it. That needs one row each, in rising order.
         def codecs(name):
             return {"H.264", "VC-1", "MPEG-2", "MPEG-4"} if name == "any" else {name}
 
         rows = source_rows()
+        self.assertEqual([r for r in rows if r[3] > r[4]], [], "rows that end before they begin")
         clashes = [
             (a, b)
             for i, a in enumerate(rows)
             for b in rows[i + 1 :]
-            if a[0] == b[0] and codecs(a[1]) & codecs(b[1]) and a[3] <= b[4] and b[3] <= a[4]
+            if a[0] == b[0] and codecs(a[1]) & codecs(b[1]) and a[4] >= b[3]
         ]
-        self.assertEqual(clashes, [], "overlapping rows of one space and codec")
+        self.assertEqual(clashes, [], "overlapping or unsorted rows of one space and codec")
 
 
 if __name__ == "__main__":

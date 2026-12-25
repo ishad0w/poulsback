@@ -814,6 +814,54 @@ static void test_mpeg2_slice_offset_bound(void)
     CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u);
 }
 
+/* A surface destroyed while its job is still pending after the wait: the ring slot's bitstream may
+ * still be read, so the next picture in the slot gets another BO. A finished job's BO is reused. */
+static void test_mpeg2_destroy_pending_surface(void)
+{
+    struct mock_hw hw;
+    struct pb_va_ops ops;
+    struct VADriverContext ctx;
+    struct VADriverVTable vt;
+    VASurfaceID surfs[3] = {VA_INVALID_SURFACE, VA_INVALID_SURFACE, VA_INVALID_SURFACE};
+    VAContextID vactx = VA_INVALID_ID;
+    VAPictureParameterBufferMPEG2 pic;
+    VAIQMatrixBufferMPEG2 iq;
+    VASliceParameterBufferMPEG2 sps[4];
+    uint8_t bs[128];
+    VABufferID b4[4];
+    struct pb_va_driver *drv =
+        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, surfs, &vactx);
+    struct pb_va_context *c =
+        (struct pb_va_context *)PB_VA_LOOKUP(drv, contexts, PB_VA_ID_TAG_CONTEXT, vactx);
+    static const uint8_t target[3] = {0u, 1u, 0u};
+    struct pb_va_submit_bo bos[8];
+    uint32_t bo_count = 0u;
+    uint32_t i;
+    CHECK(c != NULL);
+    for (i = 0; i < 3u; ++i) {
+        mpeg2_inputs(&pic, &iq, sps, bs);
+        mpeg2_buffers(&ctx, vactx, &pic, &iq, sps, bs, b4);
+        CHECK(vt.vaBeginPicture(&ctx, vactx, surfs[target[i]]) == VA_STATUS_SUCCESS);
+        CHECK(vt.vaRenderPicture(&ctx, vactx, b4, 4) == VA_STATUS_SUCCESS);
+        CHECK(vt.vaEndPicture(&ctx, vactx) == VA_STATUS_SUCCESS);
+        CHECK(c->cmd_ring_surface[i] == surfs[target[i]] && c->bs_ring[i].handle != 0u);
+        CHECK(pb_va_ensure_bo(drv, &c->vc1_bp_ring[i], 4096u, bos, &bo_count, false));
+    }
+    hw.wait_rc = 1;
+    CHECK(vt.vaDestroySurfaces(&ctx, &surfs[0], 1) == VA_STATUS_SUCCESS);
+    hw.wait_rc = 0;
+    for (i = 0; i < 3u; i += 2u) {
+        CHECK(c->cmd_ring_surface[i] == VA_INVALID_SURFACE && c->bs_ring[i].handle == 0u);
+        CHECK(c->vc1_bp_ring[i].handle == 0u);
+    }
+    CHECK(c->cmd_ring_surface[1] == surfs[1] && c->bs_ring[1].handle != 0u);
+    CHECK(c->vc1_bp_ring[1].handle != 0u);
+    CHECK(vt.vaDestroySurfaces(&ctx, &surfs[1], 1) == VA_STATUS_SUCCESS);
+    CHECK(c->cmd_ring_surface[1] == VA_INVALID_SURFACE && c->bs_ring[1].handle != 0u);
+    CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
+    CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u);
+}
+
 static void mpeg2_buffers(struct VADriverContext *ctx, VAContextID vactx,
                           VAPictureParameterBufferMPEG2 *pic, VAIQMatrixBufferMPEG2 *iq,
                           VASliceParameterBufferMPEG2 *sps, uint8_t *bs, VABufferID out[4])
@@ -2469,6 +2517,7 @@ static void test_zero_alloc_ring_staging(void)
 struct h264_ref_case {
     VAPictureParameterBufferH264 pic;
     VASliceParameterBufferH264 sp;
+    const VAIQMatrixBufferH264 *iq; /* NULL: the client sends none */
 };
 
 static void h264_ref_case_init(struct h264_ref_case *k, VASurfaceID target, VASurfaceID ref)
@@ -2508,7 +2557,8 @@ static VAStatus h264_ref_case_decode(struct VADriverContext *ctx, struct VADrive
                                      VAContextID vactx, const struct h264_ref_case *k)
 {
     uint8_t bs[128];
-    VABufferID bufs[3];
+    VABufferID bufs[4];
+    const int count = k->iq ? 4 : 3;
     VAStatus st;
     memset(bs, 0xaa, sizeof(bs));
     CHECK(vt->vaCreateBuffer(ctx, vactx, VAPictureParameterBufferType, sizeof(k->pic), 1,
@@ -2517,10 +2567,13 @@ static VAStatus h264_ref_case_decode(struct VADriverContext *ctx, struct VADrive
                              (void *)&k->sp, &bufs[1]) == VA_STATUS_SUCCESS);
     CHECK(vt->vaCreateBuffer(ctx, vactx, VASliceDataBufferType, sizeof(bs), 1, bs, &bufs[2]) ==
           VA_STATUS_SUCCESS);
+    if (k->iq)
+        CHECK(vt->vaCreateBuffer(ctx, vactx, VAIQMatrixBufferType, sizeof(*k->iq), 1, (void *)k->iq,
+                                 &bufs[3]) == VA_STATUS_SUCCESS);
     CHECK(vt->vaBeginPicture(ctx, vactx, k->pic.CurrPic.picture_id) == VA_STATUS_SUCCESS);
-    CHECK(vt->vaRenderPicture(ctx, vactx, bufs, 3) == VA_STATUS_SUCCESS);
+    CHECK(vt->vaRenderPicture(ctx, vactx, bufs, count) == VA_STATUS_SUCCESS);
     st = vt->vaEndPicture(ctx, vactx);
-    for (uint32_t i = 0; i < 3u; ++i)
+    for (int i = 0; i < count; ++i)
         CHECK(vt->vaDestroyBuffer(ctx, bufs[i]) == VA_STATUS_SUCCESS);
     return st;
 }
@@ -2544,6 +2597,62 @@ static void h264_ref_case_open(struct mock_hw *hw, struct VADriverContext *ctx,
     CHECK(pb_va_init_with_ops(ctx, 7, &ops) == VA_STATUS_SUCCESS);
     CHECK(vt->vaCreateConfig(ctx, VAProfileH264High, VAEntrypointVLD, &cattr, 1, cfg) ==
           VA_STATUS_SUCCESS);
+}
+
+/* Field and MBAFF pictures that start their slice anywhere in the picture pass the kernel's
+ * validator (mock_submit runs it): a 720-line picture coded in 46 macroblock rows and
+ * the largest one. */
+static void test_h264_field_and_mbaff_slices(void)
+{
+    static const struct {
+        uint32_t mb_w, mb_h;
+        bool field, bottom;
+        uint32_t first, first_mb, last_mb; /* first_mb_in_slice; the render message's */
+    } cases[] = {
+        {80u, 46u, true, false, 0u, 0x0000u, 0x164fu},
+        {80u, 46u, true, true, 80u * 22u + 79u, 0x164fu, 0x164fu},
+        {80u, 46u, false, false, 0u, 0x0000u, 0x2d4fu},
+        {80u, 46u, false, false, 80u * 22u + 3u, 0x2c03u, 0x2d4fu}, /* the last row of pairs */
+        {120u, 68u, true, true, 120u * 33u + 119u, 0x2177u, 0x2177u},
+        {120u, 68u, false, false, 120u * 33u + 119u, 0x4277u, 0x4377u},
+    };
+    struct mock_hw hw;
+    struct VADriverContext ctx;
+    struct VADriverVTable vt;
+    VAConfigID cfg = VA_INVALID_ID;
+    uint32_t i;
+
+    h264_ref_case_open(&hw, &ctx, &vt, &cfg);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const uint32_t frames = hw.submit_count;
+        const uint32_t w = cases[i].mb_w * 16u, h = cases[i].mb_h * 16u - 8u;
+        VASurfaceID s[2];
+        VAContextID vactx = VA_INVALID_ID;
+        struct h264_ref_case k;
+        CHECK(vt.vaCreateSurfaces(&ctx, (int)w, (int)h, VA_RT_FORMAT_YUV420, 2, s) ==
+              VA_STATUS_SUCCESS);
+        CHECK(vt.vaCreateContext(&ctx, cfg, (int)w, (int)h, VA_PROGRESSIVE, s, 2, &vactx) ==
+              VA_STATUS_SUCCESS);
+        h264_ref_case_init(&k, s[1], s[0]);
+        k.pic.picture_width_in_mbs_minus1 = (uint16_t)(cases[i].mb_w - 1u);
+        k.pic.picture_height_in_mbs_minus1 = (uint16_t)(cases[i].mb_h - 1u);
+        k.pic.seq_fields.bits.frame_mbs_only_flag = 0;
+        k.pic.seq_fields.bits.mb_adaptive_frame_field_flag = 1;
+        k.pic.pic_fields.bits.field_pic_flag = cases[i].field;
+        if (cases[i].field)
+            k.pic.CurrPic.flags |=
+                cases[i].bottom ? VA_PICTURE_H264_BOTTOM_FIELD : VA_PICTURE_H264_TOP_FIELD;
+        k.sp.first_mb_in_slice = (uint16_t)cases[i].first;
+        CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
+        CHECK(hw.submit_count == frames + 1u);
+        CHECK(hw.log_first_mb[frames % 8u] == cases[i].first_mb);
+        CHECK(rd32(hw.last_cmdbuf + hw.last_submit.msg_offset + 24u) >> 16 == cases[i].last_mb);
+        CHECK(!(hw.log_first_flags[frames % 8u] & MSVDX_RENDER_FLAG_H264_MBAFF) == cases[i].field);
+        CHECK(vt.vaDestroyContext(&ctx, vactx) == VA_STATUS_SUCCESS);
+        CHECK(vt.vaDestroySurfaces(&ctx, s, 2) == VA_STATUS_SUCCESS);
+    }
+    CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
+    CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u);
 }
 
 /* A reference that names a destroyed surface, or a live surface outside the picture's DPB, is
@@ -2589,6 +2698,12 @@ static void test_h264_unknown_reference(void)
     CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_ERROR_INVALID_SURFACE);
     CHECK(hw.submit_count == submits && c->unknown_refs == 2u);
 
+    /* The current picture itself, not in the DPB; a second field's frame is there. */
+    h264_ref_case_init(&k, s[2], s[1]);
+    k.sp.RefPicList0[0].picture_id = s[2];
+    CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_ERROR_INVALID_SURFACE);
+    CHECK(hw.submit_count == submits && c->unknown_refs == 3u);
+
     /* A reference of another layout (a surface of a smaller pool: another stride): the picture
      * programs the target's pitch for it, so it is refused as VC-1, MPEG-2 and MPEG-4 refuse it. */
     {
@@ -2598,23 +2713,43 @@ static void test_h264_unknown_reference(void)
         CHECK(pb_va_lookup_surface(drv, small)->stride != pb_va_lookup_surface(drv, s[2])->stride);
         h264_ref_case_init(&k, s[2], small);
         CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_ERROR_INVALID_SURFACE);
-        CHECK(hw.submit_count == submits && c->unknown_refs == 3u);
+        CHECK(hw.submit_count == submits && c->unknown_refs == 4u);
         CHECK(vt.vaDestroySurfaces(&ctx, &small, 1) == VA_STATUS_SUCCESS);
     }
+
+    /* List 1 of a B slice is held to the same rule, past its first entry too. */
+    h264_ref_case_init(&k, s[2], s[1]);
+    k.sp.slice_type = 1u;
+    k.sp.num_ref_idx_l1_active_minus1 = 1u;
+    k.sp.RefPicList1[0] = k.sp.RefPicList0[0];
+    k.sp.RefPicList1[1] = k.sp.RefPicList0[0];
+    k.sp.RefPicList1[1].picture_id = s[3];
+    CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_ERROR_INVALID_SURFACE);
+    CHECK(hw.submit_count == submits && c->unknown_refs == 5u);
 
     /* The context still decodes after a refusal. */
     h264_ref_case_init(&k, s[2], s[1]);
     CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
     CHECK(hw.submit_count == submits + 1u);
 
+    /* A bottom field that reads the top field of its own frame, listed in the DPB. */
+    h264_ref_case_init(&k, s[2], s[2]);
+    k.pic.seq_fields.bits.frame_mbs_only_flag = 0;
+    k.pic.picture_height_in_mbs_minus1 = 45;
+    k.pic.pic_fields.bits.field_pic_flag = 1;
+    k.pic.CurrPic.flags |= VA_PICTURE_H264_BOTTOM_FIELD;
+    CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
+    submits = hw.submit_count - 1u;
+    h264_ref_case_init(&k, s[2], s[1]);
+
     /* A missing reference (no picture) keeps decoding and is counted. */
     k.sp.num_ref_idx_l0_active_minus1 = 1u;
     CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
-    CHECK(hw.submit_count == submits + 2u && c->missing_refs == 1u && c->unknown_refs == 3u);
+    CHECK(hw.submit_count == submits + 2u && c->missing_refs == 1u && c->unknown_refs == 5u);
 
     /* The context's counts reach the driver totals the trace prints. */
     CHECK(vt.vaDestroyContext(&ctx, vactx) == VA_STATUS_SUCCESS);
-    CHECK(drv->counters.unknown_refs == 3u && drv->counters.missing_refs == 1u);
+    CHECK(drv->counters.unknown_refs == 5u && drv->counters.missing_refs == 1u);
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
     CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u);
 }
@@ -2643,6 +2778,49 @@ static uint32_t fe_reg_value(const struct mock_hw *hw, uint32_t reg)
         }
     CHECK(found);
     return value;
+}
+
+/* The engine keeps the last scaling lists it was sent, so each picture sends its own: a High one the
+ * client's, or flat ones where the client sends none, and a Main or Constrained Baseline one flat
+ * ones whatever the client sends. */
+static void test_h264_scaling_lists(void)
+{
+    static const VAProfile profiles[3] = {VAProfileH264High, VAProfileH264Main,
+                                          VAProfileH264ConstrainedBaseline};
+    struct mock_hw hw;
+    struct VADriverContext ctx;
+    struct VADriverVTable vt;
+    VAConfigAttrib cattr = {VAConfigAttribRTFormat, VA_RT_FORMAT_YUV420};
+    VAConfigID cfg = VA_INVALID_ID;
+    VASurfaceID s[2];
+    VAIQMatrixBufferH264 iq;
+    struct h264_ref_case k;
+    uint8_t own[2u * 64u + 6u * 16u], flat[sizeof(own)];
+    uint32_t p;
+
+    memset(&iq, 20, sizeof(iq));
+    memset(own, 20, sizeof(own));
+    memset(flat, 16, sizeof(flat));
+    h264_ref_case_open(&hw, &ctx, &vt, &cfg);
+    CHECK(vt.vaCreateSurfaces(&ctx, 1280, 720, VA_RT_FORMAT_YUV420, 2, s) == VA_STATUS_SUCCESS);
+    for (p = 0; p < 3u; ++p) {
+        VAContextID vactx = VA_INVALID_ID;
+        CHECK(vt.vaCreateConfig(&ctx, profiles[p], VAEntrypointVLD, &cattr, 1, &cfg) ==
+              VA_STATUS_SUCCESS);
+        CHECK(vt.vaCreateContext(&ctx, cfg, 1280, 720, VA_PROGRESSIVE, s, 2, &vactx) ==
+              VA_STATUS_SUCCESS);
+        h264_ref_case_init(&k, s[1], s[0]);
+        k.iq = &iq;
+        CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
+        CHECK(memcmp(cmdbuf_last_chunk(&hw, MSVDX_VEC_IQRAM_OFF), p == 0u ? own : flat,
+                     sizeof(own)) == 0);
+        k.iq = NULL;
+        CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
+        CHECK(memcmp(cmdbuf_last_chunk(&hw, MSVDX_VEC_IQRAM_OFF), flat, sizeof(flat)) == 0);
+        CHECK(vt.vaDestroyContext(&ctx, vactx) == VA_STATUS_SUCCESS);
+    }
+    CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
+    CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u);
 }
 
 /* One frame of the slot test: TARGET at POC, the references newest first as FFmpeg passes
@@ -4177,7 +4355,7 @@ static void test_vc1_end_picture_e2e(void)
     CHECK(pb_va_lookup_surface(drv, surfs[2])->vc1_tff == 1u);
     pic.picture_fields.bits.is_first_field = 0u;
     pic.picture_fields.bits.picture_type = 3u; /* P field referencing 1st field of surfs[2] */
-    pic.picture_fields.bits.intensity_compensation = 1u;
+    pic.mv_fields.bits.mv_mode = VAMvModeIntensityCompensation;
     pic.luma_scale = 20u;
     pic.luma_shift = 10u;
     CHECK(vt.vaCreateBuffer(&ctx, vc_a, VAPictureParameterBufferType, sizeof(pic), 1, &pic,
@@ -4316,19 +4494,23 @@ static void test_vc1_intensity_comp(void)
         bool ic;
         unsigned target, fwd, bwd;
         uint32_t want_ic; /* the VC1SLICE01 word; 0 with MODE_CONFIG[1:0] 0 */
+        uint8_t fcm;      /* VA: 1 interlaced frame, Advanced only */
     } steps[] = {
-        {0u, false, 0u, 3u, 3u, 0u},
-        {1u, true, 1u, 0u, 3u, (30u << 6) | 19u},
-        {2u, false, 2u, 0u, 1u, (30u << 6) | 19u},
-        {2u, false, 2u, 0u, 1u, (30u << 6) | 19u},
-        {1u, false, 0u, 1u, 3u, 0u},
-        {2u, false, 2u, 1u, 0u, 0u},
-        {1u, true, 1u, 0u, 3u, (31u << 6) | 22u},
-        {0u, false, 0u, 3u, 3u, 0u},
-        {2u, false, 2u, 1u, 0u, 0u},
-        {1u, true, 1u, 0u, 3u, (29u << 6) | 17u},
-        {4u, false, 2u, 1u, 3u, 0u},
-        {2u, false, 0u, 1u, 2u, 0u},
+        {0u, false, 0u, 3u, 3u, 0u, 0u},
+        {1u, true, 1u, 0u, 3u, (30u << 6) | 19u, 0u},
+        {2u, false, 2u, 0u, 1u, (30u << 6) | 19u, 0u},
+        {2u, false, 2u, 0u, 1u, (30u << 6) | 19u, 0u},
+        {1u, false, 0u, 1u, 3u, 0u, 0u},
+        {2u, false, 2u, 1u, 0u, 0u, 0u},
+        {1u, true, 1u, 0u, 3u, (31u << 6) | 22u, 0u},
+        {0u, false, 0u, 3u, 3u, 0u, 0u},
+        {2u, false, 2u, 1u, 0u, 0u, 0u},
+        {1u, true, 1u, 0u, 3u, (29u << 6) | 17u, 0u},
+        {4u, false, 2u, 1u, 3u, 0u, 0u},
+        {2u, false, 0u, 1u, 2u, 0u, 0u},
+        {1u, true, 1u, 0u, 3u, (28u << 6) | 21u, 1u},
+        {2u, false, 2u, 0u, 1u, (28u << 6) | 21u, 1u},
+        {1u, false, 0u, 1u, 3u, 0u, 1u},
     };
     static const VAProfile profiles[] = {VAProfileVC1Main, VAProfileVC1Advanced};
     struct mock_hw hw = {0};
@@ -4364,6 +4546,8 @@ static void test_vc1_intensity_comp(void)
             const uint8_t *chunk;
             uint32_t mode_ic;
 
+            if (steps[i].fcm && !k)
+                continue;
             pic.forward_reference_picture =
                 steps[i].fwd < 3u ? surfs[steps[i].fwd] : VA_INVALID_SURFACE;
             pic.backward_reference_picture =
@@ -4376,8 +4560,13 @@ static void test_vc1_intensity_comp(void)
             pic.pic_quantizer_fields.bits.pic_quantizer_scale = 4u;
             pic.pic_quantizer_fields.bits.pic_quantizer_type = 1u;
             pic.b_picture_fraction = 1u;
+            pic.sequence_fields.bits.interlace = steps[i].fcm & 1u;
+            pic.picture_fields.bits.frame_coding_mode = steps[i].fcm & 7u;
+            /* INTCOMP is an interlaced frame picture's; a client may leave it set elsewhere. */
+            pic.picture_fields.bits.intensity_compensation = !steps[i].fcm || steps[i].ic;
             if (steps[i].ic) {
-                pic.mv_fields.bits.mv_mode = VAMvModeIntensityCompensation;
+                pic.mv_fields.bits.mv_mode =
+                    steps[i].fcm ? VAMvMode1Mv : VAMvModeIntensityCompensation;
                 pic.mv_fields.bits.mv_mode2 = VAMvMode1Mv;
                 pic.luma_scale = (uint8_t)(steps[i].want_ic & 0x3fu);
                 pic.luma_shift = (uint8_t)(steps[i].want_ic >> 6);
@@ -4412,17 +4601,39 @@ static void test_vc1_intensity_comp(void)
 /* vc1-interlaced-360p output frames 46 and 47 (Dell): the first field of a B field pair
  * compensates the forward anchor's fields through MODE_CONFIG[1:0] and VC1SLICE01 with the
  * parameters the anchor's P field applied (top and bottom separately), PREV_INT_COMP off; the
- * second field keeps MODE_CONFIG[1:0] at 0. */
-static void test_vc1_field_b_ic(uint32_t bottom, uint8_t icf)
+ * second field keeps MODE_CONFIG[1:0] at 0. A frame P or a skipped P is a new anchor: the pair
+ * after it takes none of that compensation. ONE_PAIR passes the bottom field's parameters alone as
+ * the first pair with a zero second one. */
+static void test_vc1_field_b_ic(uint32_t bottom, uint8_t icf, bool one_pair)
 {
     static const struct {
-        uint8_t ptype; /* VA field-pair type: 0 I/I, 3 P/P, 4 B/B */
+        uint8_t fcm;   /* VA: 0 progressive frame, 2 field pair */
+        uint8_t ptype; /* field pair: 0 I/I, 3 P/P, 4 B/B; frame: 1 P, 4 skipped P */
         bool first, ic;
         unsigned target, fwd, bwd;
+        bool want_ic; /* of a B pair: its forward anchor's fields are compensated */
     } steps[] = {
-        {0u, true, false, 0u, 3u, 3u}, {0u, false, false, 0u, 3u, 3u},
-        {3u, true, true, 1u, 0u, 3u},  {3u, false, false, 1u, 0u, 3u},
-        {4u, true, false, 2u, 0u, 1u}, {4u, false, false, 2u, 0u, 1u},
+        {2u, 0u, true, false, 0u, 3u, 3u, false},
+        {2u, 0u, false, false, 0u, 3u, 3u, false},
+        {2u, 3u, true, true, 1u, 0u, 3u, false},
+        {2u, 3u, false, false, 1u, 0u, 3u, false},
+        {2u, 4u, true, false, 2u, 0u, 1u, true},
+        {2u, 4u, false, false, 2u, 0u, 1u, true},
+        {0u, 1u, true, false, 0u, 1u, 3u, false},
+        {2u, 4u, true, false, 2u, 1u, 0u, false},
+        {2u, 4u, false, false, 2u, 1u, 0u, false},
+        {2u, 3u, true, true, 1u, 0u, 3u, false},
+        {2u, 3u, false, false, 1u, 0u, 3u, false},
+        {0u, 4u, true, false, 0u, 1u, 3u, false},
+        {2u, 4u, true, false, 2u, 1u, 0u, false},
+        {2u, 4u, false, false, 2u, 1u, 0u, false},
+        /* A second field compensates its own frame's first: gone two anchors later. */
+        {2u, 3u, true, false, 1u, 0u, 3u, false},
+        {2u, 3u, false, true, 1u, 0u, 3u, false},
+        {0u, 1u, true, false, 0u, 1u, 3u, false},
+        {0u, 1u, true, false, 1u, 0u, 3u, false},
+        {2u, 4u, true, false, 2u, 0u, 1u, false},
+        {2u, 4u, false, false, 2u, 0u, 1u, false},
     };
     const uint32_t top = icf == 2u ? 32u : (31u << 6) | 18u;
     struct mock_hw hw = {0};
@@ -4446,6 +4657,7 @@ static void test_vc1_field_b_ic(uint32_t bottom, uint8_t icf)
     hw.next_va = 0x60000000u;
     struct pb_va_ops ops = make_ops(&hw);
     CHECK(pb_va_init_with_ops(&ctx, 11, &ops) == VA_STATUS_SUCCESS);
+    hw.bo_wait_lock = &((struct pb_va_driver *)ctx.pDriverData)->lock; /* the skipped P's wait */
     CHECK(vt.vaCreateSurfaces(&ctx, 64, 64, VA_RT_FORMAT_YUV420, 3, surfs) == VA_STATUS_SUCCESS);
     CHECK(vt.vaCreateConfig(&ctx, VAProfileVC1Advanced, VAEntrypointVLD, NULL, 0, &cfg) ==
           VA_STATUS_SUCCESS);
@@ -4467,21 +4679,23 @@ static void test_vc1_field_b_ic(uint32_t bottom, uint8_t icf)
             pic.coded_width = 64u;
             pic.coded_height = 64u;
             pic.picture_fields.bits.picture_type = steps[i].ptype & 7u;
-            pic.picture_fields.bits.frame_coding_mode = 2u;
+            pic.picture_fields.bits.frame_coding_mode = steps[i].fcm & 3u;
             pic.picture_fields.bits.top_field_first = (k ? 0u : 1u) & 1u;
             pic.picture_fields.bits.is_first_field = steps[i].first ? 1u : 0u;
             pic.pic_quantizer_fields.bits.pic_quantizer_scale = 4u;
             pic.pic_quantizer_fields.bits.pic_quantizer_type = 1u;
             pic.b_picture_fraction = 1u;
             pic.reference_fields.bits.num_reference_pictures = 1u;
+            pic.picture_fields.bits.intensity_compensation = 1u; /* left from an earlier one */
             if (steps[i].ic) {
+                const uint32_t pair1 = one_pair ? bottom : top, pair2 = one_pair ? 0u : bottom;
                 pic.mv_fields.bits.mv_mode = VAMvModeIntensityCompensation;
                 pic.mv_fields.bits.mv_mode2 = VAMvMode1Mv;
                 pic.intensity_compensation_field = icf;
-                pic.luma_scale = (uint8_t)(top & 0x3fu);
-                pic.luma_shift = (uint8_t)(top >> 6);
-                pic.luma_scale2 = (uint8_t)(bottom & 0x3fu);
-                pic.luma_shift2 = (uint8_t)(bottom >> 6);
+                pic.luma_scale = (uint8_t)(pair1 & 0x3fu);
+                pic.luma_shift = (uint8_t)(pair1 >> 6);
+                pic.luma_scale2 = (uint8_t)(pair2 & 0x3fu);
+                pic.luma_shift2 = (uint8_t)(pair2 >> 6);
             } else {
                 pic.mv_fields.bits.mv_mode = VAMvMode1Mv;
             }
@@ -4494,12 +4708,15 @@ static void test_vc1_field_b_ic(uint32_t bottom, uint8_t icf)
             CHECK(vt.vaBeginPicture(&ctx, vc, surfs[steps[i].target]) == VA_STATUS_SUCCESS);
             CHECK(vt.vaRenderPicture(&ctx, vc, bufs, 3) == VA_STATUS_SUCCESS);
             CHECK(vt.vaEndPicture(&ctx, vc) == VA_STATUS_SUCCESS);
+            if (steps[i].fcm != 2u || steps[i].ptype != 4u)
+                continue;
             chunk = cmdbuf_last_chunk(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_SLICE_PARAMS));
             slice_params = rd32(chunk);
-            if (steps[i].ptype != 4u)
-                continue;
             chunk = cmdbuf_last_chunk(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_MC_CACHE_CFG));
-            if (steps[i].first) {
+            if (!steps[i].want_ic) {
+                CHECK(((slice_params >> 17) & 3u) == 0u && ((slice_params >> 24) & 15u) == 0u);
+                CHECK(rd32(chunk + 4u) == 0u);
+            } else if (steps[i].first) {
                 CHECK(((slice_params >> 17) & 3u) == (icf == 2u ? 2u : 3u) &&
                       ((slice_params >> 26) & 3u) == 0u);
                 CHECK(rd32(chunk + 4u) == ((bottom << 12) | (icf == 2u ? 0u : top)));
@@ -7442,6 +7659,50 @@ static void test_mpeg2_interlaced_rows(void)
     CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows3, 2u) == VA_STATUS_SUCCESS);
     CHECK(rd32(cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG2_BE_SPS0)) + 4u) == 3u);
 
+    /* A stream's first frame as an I field and a P field: the P field has no earlier frame. A P
+     * first field needs one. */
+    pic.picture_coding_extension.bits.picture_structure = 2;
+    pic.picture_coding_extension.bits.is_first_field = 0;
+    pic.picture_coding_type = 2;
+    CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows3, 2u) == VA_STATUS_SUCCESS);
+    pic.forward_reference_picture = 0u; /* no surface has this ID */
+    CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows3, 2u) == VA_STATUS_SUCCESS);
+    pic.picture_coding_extension.bits.is_first_field = 1;
+    CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows3, 2u) ==
+          VA_STATUS_ERROR_INVALID_SURFACE);
+    pic.forward_reference_picture = VA_INVALID_SURFACE;
+    CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows3, 2u) ==
+          VA_STATUS_ERROR_INVALID_SURFACE);
+    /* Neither a B second field nor a frame has a field of its own frame to read. */
+    pic.picture_coding_extension.bits.is_first_field = 0;
+    pic.picture_coding_type = 3;
+    pic.backward_reference_picture = surfs[1];
+    CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows3, 2u) ==
+          VA_STATUS_ERROR_INVALID_SURFACE);
+    pic.picture_coding_type = 2;
+    pic.picture_coding_extension.bits.picture_structure = 3;
+    CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows3, 3u) ==
+          VA_STATUS_ERROR_INVALID_SURFACE);
+    pic.picture_coding_extension.bits.is_first_field = 1;
+    pic.picture_coding_extension.bits.picture_structure = 1;
+    /* A first P field reads the earlier frame; a second one its own frame first, then that. */
+    pic.forward_reference_picture = surfs[2];
+    for (uint32_t second = 0u; second < 2u; ++second) {
+        const uint32_t own = pb_va_lookup_surface(drv, surfs[0])->bo.gpu_va;
+        const uint32_t earlier = pb_va_lookup_surface(drv, surfs[2])->bo.gpu_va;
+        uint32_t at = 0u, seen = 0u;
+        pic.picture_coding_extension.bits.is_first_field = !second;
+        CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows3, 2u) == VA_STATUS_SUCCESS);
+        for (; at + 16u <= hw.last_cmd_size && seen < 2u; at += 4u) /* past the defaults' chunk */
+            seen += (rd32(hw.last_cmdbuf + at) & 0xffffu) ==
+                    (((MSVDX_BE_CMD_REG(MSVDX_CMDS_REF_PIC_BASES) >> 2) << 4) |
+                     MSVDX_RENDEC_CHUNK_TYPE);
+        CHECK(seen == 2u && rd32(hw.last_cmdbuf + at) == (second ? own : earlier));
+        CHECK(rd32(hw.last_cmdbuf + at + 8u) == (second ? earlier : own));
+    }
+    pic.picture_coding_extension.bits.is_first_field = 1;
+    pic.picture_coding_type = 1;
+
     /* A field slice counts field rows: half the frame's, so row 2 is below a field's last. */
     submits = hw.submit_count;
     refused = drv->counters.refused_op;
@@ -7696,8 +7957,10 @@ static void test_mpeg4_gmc(void)
     memset(bs, 0x55, sizeof(bs));
 
     /* Cases: three points on an S-VOP, three on an I-VOP, two points with zero later
-     * trajectories, four points: all refused; then one point: decoded. */
-    for (pts = 0; pts < 5u; ++pts) {
+     * trajectories, four points: all refused; then one point: decoded. Then an interlaced P-VOP and
+     * a short-header one: their geometry passes the kernel's validator (mock_submit runs it). Last
+     * a slice one macroblock past the picture: refused before its submission. */
+    for (pts = 0; pts < 8u; ++pts) {
         VABufferID bufs[3];
         VAStatus st;
         submits = hw.submit_count;
@@ -7711,7 +7974,23 @@ static void test_mpeg4_gmc(void)
             pic.no_of_sprite_warping_points = 4;
         } else if (pts == 4u) {
             pic.no_of_sprite_warping_points = 1;
+        } else if (pts == 5u) {
+            pic.vol_fields.bits.sprite_enable = 0;
+            pic.no_of_sprite_warping_points = 0;
+            pic.vol_fields.bits.interlaced = 1;
+            sp.macroblock_number = 40u * 23u - 1u;
+        } else if (pts == 6u) {
+            pic.vol_fields.bits.interlaced = 0;
+            pic.vol_fields.bits.short_video_header = 1;
+            pic.num_macroblocks_in_gob = 40;
+            pic.num_gobs_in_vop = 23;
+            sp.macroblock_number = 0;
+        } else if (pts == 7u) {
+            pic.vol_fields.bits.short_video_header = 0;
+            sp.macroblock_number = 40u * 23u;
         }
+        if (pts >= 5u)
+            pic.vop_fields.bits.vop_coding_type = 1;
         CHECK(vt.vaCreateBuffer(&ctx, vactx, VAPictureParameterBufferType, sizeof(pic), 1, &pic,
                                 &bufs[0]) == VA_STATUS_SUCCESS);
         CHECK(vt.vaCreateBuffer(&ctx, vactx, VASliceParameterBufferType, sizeof(sp), 1, &sp,
@@ -7728,8 +8007,12 @@ static void test_mpeg4_gmc(void)
             CHECK(hw.submit_count == submits && drv->counters.refused_mpeg4_gmc == refused + 1u);
             continue;
         }
+        if (pts == 7u) {
+            CHECK(st == VA_STATUS_ERROR_INVALID_PARAMETER && hw.submit_count == submits);
+            continue;
+        }
         CHECK(st == VA_STATUS_SUCCESS && hw.submit_count == submits + 1u);
-        {
+        if (pts == 4u) {
             const uint8_t *gmc = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG4_BE_GMC_X));
             const uint8_t *vop =
                 cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG4_BE_VOP_SPS0));
@@ -8059,8 +8342,11 @@ int main(void)
     test_mpeg2_end_picture_e2e();
     test_mpeg2_destroy_after_render();
     test_mpeg2_slice_offset_bound();
+    test_mpeg2_destroy_pending_surface();
     test_h264_end_picture_e2e();
+    test_h264_field_and_mbaff_slices();
     test_h264_unknown_reference();
+    test_h264_scaling_lists();
     test_h264_stable_dpb_slots();
     test_h264_dynamic_pool();
     test_h264_many_slices(0u, 0u);
@@ -8072,12 +8358,14 @@ int main(void)
     test_vc1_end_picture_e2e();
     test_vc1_condover();
     test_vc1_intensity_comp();
-    test_vc1_field_b_ic((25u << 6) | 20u, 0u);
+    test_vc1_field_b_ic((25u << 6) | 20u, 0u, false);
     /* Both fields with a legal zero second pair (LUMSCALE2 = LUMSHIFT2 = 0: an inverting map),
      * and the bottom field alone as FFmpeg passes it (the second pair; the first at 32, 0). */
-    test_vc1_field_b_ic(0u, 0u);
-    test_vc1_field_b_ic((25u << 6) | 20u, 2u);
-    test_vc1_field_b_ic(0u, 2u);
+    test_vc1_field_b_ic(0u, 0u, false);
+    test_vc1_field_b_ic((25u << 6) | 20u, 2u, false);
+    test_vc1_field_b_ic((25u << 6) | 20u, 2u, true);
+    test_vc1_field_b_ic(0u, 2u, true);
+    test_vc1_field_b_ic(32u, 2u, true);
     test_zero_alloc_ring_staging();
     test_multithread_va_safety();
     test_copyback_threads();

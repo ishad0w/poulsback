@@ -51,6 +51,11 @@
 #define MSVDX_VLC_RAM_MAX_WORDS 1024u
 #define MSVDX_LLDMA_MAX_UNITS 0xffffu
 
+/* The exact size of each codec's SAVE and RESTORE transfer. */
+#define MSVDX_H264_PRELOAD_BYTES 0x198u
+#define MSVDX_VC1_PRELOAD_BYTES 12u
+#define MSVDX_MPEG4_FE_STATE_BYTES 0x440u
+
 enum msvdx_lldma_kind {
     MSVDX_LLDMA_VLC_TABLE = 0,
     MSVDX_LLDMA_BITSTREAM,

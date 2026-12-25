@@ -374,7 +374,9 @@ static bool emit_h264_slice_tail(struct pb_va_driver *drv, struct pb_va_context 
             !pb_va_emit_rendec_words(w, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_SPS0), be_hdr, 7u))
             return false;
     }
-    if (st->hw_profile == 2u && !emit_sca_chunk(w, st->iq))
+    /* For every profile: the engine keeps the last lists it was sent, whichever clip they belong to.
+     * Baseline and Main have none of their own, which means flat ones. */
+    if (!emit_sca_chunk(w, st->hw_profile == 2u ? st->iq : NULL))
         return false;
     if (stype == 1u && !emit_b_slice_chunks(drv, target, w, st, sp, bos, bo_count))
         return false;
@@ -608,8 +610,9 @@ static VAStatus h264_prepare_pic(struct pb_va_pic_job *job, const void *pic_para
                           &job->bo_count, (struct h264_pic_state *)state_buf);
 }
 
-/* Each active entry must name a DPB picture or the current one (its first field). One that names no
- * picture is FFmpeg's missing reference: counted, and decoded with the entry unset. */
+/* Each active entry must name a DPB picture; a second field that reads its frame's first one has the
+ * frame in ReferenceFrames. One that names no picture is FFmpeg's missing reference: counted, and
+ * decoded with the entry unset. */
 static bool h264_check_ref_list(struct pb_va_pic_job *job, const struct h264_pic_state *st,
                                 const VAPictureH264 *list, uint32_t active_m1)
 {
@@ -618,8 +621,7 @@ static bool h264_check_ref_list(struct pb_va_pic_job *job, const struct h264_pic
         if (p->picture_id == VA_INVALID_SURFACE || (p->flags & VA_PICTURE_H264_INVALID)) {
             ++job->ctx->missing_refs;
             h264_ref_log(job->ctx, p->picture_id, NULL);
-        } else if (h264_pic_to_index(st, p, NULL) == 0xffu &&
-                   p->picture_id != st->pic->CurrPic.picture_id) {
+        } else if (h264_pic_to_index(st, p, NULL) == 0xffu) {
             job->refusal = h264_refuse_ref(job->drv, job->ctx, job->target, p->picture_id);
             return false;
         }

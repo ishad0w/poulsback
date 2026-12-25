@@ -119,7 +119,9 @@ static VAStatus resolve_mpeg4_refs(struct pb_va_pic_job *job,
         return va_st;
 
     /* Direct mode reads the backward anchor's co-located macroblocks (ISO/IEC 14496-2 7.7.2.2).
-     * REF_PIC_BASES takes the reference decoded last in [0..1] and the older one in [2..3]. */
+     * REF_PIC_BASES takes the reference decoded last in [0..1] and the older one in [2..3]. With
+     * the forward one first, forward macroblocks of a B-VOP read the backward anchor on a Poulsbo
+     * board. */
     col_ref = (coding == 2u) ? bwd : fwd;
     if (!pb_va_ensure_colocated(job->drv, job->target, col_bytes, job->bos, &job->bo_count, true) ||
         !pb_va_ensure_colocated(job->drv, col_ref, col_bytes, job->bos, &job->bo_count, false))
@@ -546,6 +548,8 @@ static bool mpeg4_begin_slice(struct pb_va_pic_job *job, void *state_buf, const 
         (void)refuse_mpeg4_packets(job);
         return false;
     }
+    if (sp->macroblock_number >= (uint32_t)st->mb_w * st->mb_h)
+        return false; /* a slice outside the picture; the kernel would refuse its job */
     /* The packet scan reads one VA slice's bytes. A VOP sent in fragments is refused, or the front
      * end would read its packet headers as macroblocks. */
     if (st->scan_resync && sp->slice_data_flag != VA_SLICE_DATA_FLAG_ALL)

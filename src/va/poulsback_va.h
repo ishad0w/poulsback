@@ -909,6 +909,8 @@ void pb_va_load_iq_pair(struct pb_va_context *c, int load_non_intra, const uint8
 void pb_va_mpeg2_init_defaults(struct pb_va_context *c);
 void pb_va_mpeg4_init_defaults(struct pb_va_context *c);
 bool pb_va_vc1_is_skipped(VAProfile profile, const VAPictureParameterBufferVC1 *pic);
+/* A new anchor picture, skipped ones too: the history of intensity compensation moves on by one. */
+void pb_va_vc1_new_anchor(struct pb_va_context *c);
 void pb_va_vc1_commit_picture(struct pb_va_context *c, struct pb_va_surface *target,
                               const void *state_buf);
 /* Calls VISIT for each slice parameter element of the picture, in submission order; false if a
