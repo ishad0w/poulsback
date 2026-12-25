@@ -93,7 +93,7 @@ struct module {
 };
 static struct module gem_module;
 #define THIS_MODULE (&gem_module)
-#define MODULE_IMPORT_NS(ns) extern int gem_import_ns
+#define MODULE_INFO(tag, info) extern int gem_import_ns
 static bool gem_module_gone;
 static bool try_module_get(struct module *m)
 {
@@ -159,7 +159,7 @@ static unsigned long page_to_pfn(const struct page *p)
     return (unsigned long)(page_to_phys(p) >> PAGE_SHIFT);
 }
 
-/* seq_file: the metrics text is not checked here. */
+/* seq_file: a suite that checks the text keeps it itself. */
 struct seq_file {
     int unused;
 };
@@ -199,6 +199,7 @@ struct drm_file {
     struct poulsback_vm *vm;
     struct drm_master *master;
     bool is_master;
+    u64 client_id;
 };
 static bool drm_is_current_master(struct drm_file *file)
 {
@@ -413,9 +414,13 @@ struct vm_fault {
     struct vm_area_struct *vma;
     unsigned long address, pgoff;
 };
-static bool is_cow_mapping(unsigned long flags)
+static bool vma_is_cow_mapping(const struct vm_area_struct *vma)
 {
-    return (flags & (VM_SHARED | VM_MAYWRITE)) == VM_MAYWRITE;
+    return (vma->vm_flags & (VM_SHARED | VM_MAYWRITE)) == VM_MAYWRITE;
+}
+static void vm_flags_set(struct vm_area_struct *vma, unsigned long flags)
+{
+    vma->vm_flags |= flags;
 }
 #define vm_get_page_prot(flags) ((pgprot_t)0)
 #define pgprot_writecombine(p) ((p) | 1UL)
@@ -447,7 +452,6 @@ struct sg_table {
 };
 struct dma_buf_attachment;
 struct dma_buf_ops {
-    bool cache_sgt_mapping;
     int (*attach)(struct dma_buf *, struct dma_buf_attachment *);
     void (*detach)(struct dma_buf *, struct dma_buf_attachment *);
     struct sg_table *(*map_dma_buf)(struct dma_buf_attachment *, int);

@@ -393,7 +393,8 @@ s2idle is refused.
 
 This section describes what the PCI shutdown hook (reboot, power-off, kexec) leaves behind.
 
-The shutdown leaves the hardware as an unbind (`rmmod`) does, in three stages:
+The shutdown leaves the hardware as an unbind (`rmmod`) does, in three stages (the
+[I²C adapters](#bus-transfers-at-unload) differ):
 
 1. The removal's sequence: every CRTC off through the atomic shutdown, flip releases drained, the
    source closed, and the device unplugged so no ioctl reaches it.
@@ -414,6 +415,23 @@ The dmesg line tells which case applied:
 Display and overlay retention are also checked later, after detach. The removal and the unload
 each run once per load. On Oak Trail the unload logs
 `Oak Trail islands: APM_STS 0x… at load, 0x… -> 0x… at teardown`.
+
+### Bus transfers at unload
+
+An open `/dev/i2c-N` can start a transfer at any time, and the connectors' buses stay registered
+until the DRM device's release, after the registers are unmapped. So the unload (an unbind, the
+shutdown, a failed load, also one that keeps the engine) closes the transfers for good
+(`gma_i2c_close`). It does so when the backlight, the outputs and the HDMI unit's work have ended,
+before it frees a bus or unmaps a register. It waits for the running transfers; every later one
+fails with `-ENODEV` and touches no register. An unload that releases nothing leaves them open.
+The Oak Trail panel's fallback bus on the LPC's GPIO pins is outside this: it uses I/O ports, which
+the unload does not release.
+
+- **An unbind** then deletes the LVDS backlight, GMBUS and HDMI DDC adapters. The I²C core waits
+  there for every open `/dev/i2c-N` of an adapter.
+- **The PCI shutdown** deletes no adapter: a forced reboot or a kexec leaves processes alive, and
+  one with such a file open would block it. The adapters stay registered and refuse transfers; a
+  module and a device reference keep their code and memory.
 
 ## Recovery
 
@@ -489,8 +507,8 @@ address-space retention is this driver's.
       reset.
     - A space a video HOLD held before the loss is not one of the recovery's and keeps running its
       SGX jobs.
-    - A job of a space a recovery held fails in `run_job` with `-EIO` and runs nothing; `BO_CREATE`
-      for it returns `-EIO`.
+    - `SUBMIT`, `SUBMIT_2D` and `BO_CREATE` return `-EIO` for a space a recovery held. A job it
+      queued before fails in `run_job` with `-EIO` and runs nothing.
     - A job `run_job` meets during a recovery waits for its end.
     - dmesg gets one line: `GPU reset after a loss (cause): ready in N us, N faults drained,
       recovery N`.
@@ -571,13 +589,21 @@ interrupt lock before declaring loss. A completion that has already signalled ow
   resubmission.
 - So is a job whose `run_job` still waits for a recovery in progress, the power lock or the
   SGX's wake (a recovery's restore can wait there too): it is not on the GPU, stays
-  pending and the scheduler's timer (one per scheduler on 6.1) runs again. drm_sched arms the
+  pending and the scheduler's timer (one per scheduler) runs again. drm_sched arms the
   timer before `run_job`, so without this a slow wake would read as a loss, and with the
   island off no recovery takes it (a HOLD).
 
     After a wake or a recovery while the job waited (its own wake, or another scheduler's job's
     while it waited for the power lock) the timer starts over, so the job's 2 s count from its
     arrival, as a 2D job's from its start.
+
+- From [Linux 6.12](../../development/building.md#kernel-series) on, the timer also starts over
+  whenever another job of the scheduler starts. A job that hangs is then judged 2 s after the last
+  start behind it. New starts end when the scheduler's credits are used, so a hang is normally found
+  within 2 s for each credit: 54 s for 3D and 8 s for 2D (calculated, not measured). A job of a
+  space a recovery held fails as it starts and gives its credit back at once, so such a space
+  submits nothing more ([recovery](#recovery)); each job it queued before can still start the timer
+  over once.
 
 - A chained TA wait rechecks its chain identity, engine state and current TA owner.
 - Host-fed 2D, TA and raster kicks and guarded split-scene register and cache operations check
@@ -666,7 +692,7 @@ fail.
 | `EINVAL`, `ENOENT` | invalid request, a [CODE BO](memory.md#checked-code) listed `WRITE` included, or handle | no | a client error; the context continues |
 | `EOPNOTSUPP` | `SUBMIT_2D` refusal | no | a CPU route may take it |
 | `ENODEV`, `EBUSY` | engine unavailable (device removed or SGX source closed) | no | no acceleration on this device; the return alone does not establish prior GPU state |
-| `EIO` | the loss | no | lost until reboot |
+| `EIO` | the loss, or a recovery held the file's address space | no | lost until reboot; after a recovery a newly opened device file works |
 | `EFAULT` | an unreadable request pointer, or DRM's copy-out of the arguments after queueing | maybe | treat as possibly queued |
 | any other | not part of the contract | maybe | treat as possibly queued |
 

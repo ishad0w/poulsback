@@ -14,7 +14,14 @@ import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# The series a command takes when none is named: the one the packages build.
 SERIES = "6.1"
+
+
+def all_series(root=ROOT):
+    """Every kernel series with an input directory, the oldest first."""
+    locks = (root / "kernel/linux").glob("*/sources.lock.json")
+    return sorted((p.parent.name for p in locks), key=lambda n: [int(x) for x in n.split(".")])
 
 
 def series_directory(series=SERIES, root=ROOT):
@@ -31,8 +38,9 @@ def series_directory(series=SERIES, root=ROOT):
 
 
 SOURCE_DIRECTORY = series_directory()
-LOCK = SOURCE_DIRECTORY / "sources.lock.json"
-PATCH = SOURCE_DIRECTORY / "gma500.patch"
+# The lock keys that name a series' configuration files: the result, the base and the fragments
+# in merge order.
+CONFIG_INPUTS = ("config", "config_base", "config_common", "config_fragment")
 GMA500 = Path("drivers/gpu/drm/gma500")
 # Every kernel and module build's make prefix and environment.
 KERNEL_MAKE = ("make", "ARCH=x86", "CC=gcc", "HOSTCC=gcc")
@@ -182,14 +190,15 @@ def download(item, destination):
             raise ValueError(f"Download is shorter than the locked size: {url}")
 
 
-def fetch(output, inputs=None, *, extract=False):
+def fetch(output, inputs=None, *, extract=False, series=SERIES):
     output = Path(os.path.abspath(output))
     if output != output.resolve():
         raise ValueError("Use a canonical restoration output path")
     if output.is_relative_to(ROOT) or (inputs and output.is_relative_to(inputs.resolve())):
         raise ValueError("Use a new output directory outside the checkout and inputs")
+    directory = series_directory(series)
     output.mkdir(mode=0o700)
-    lock = load_lock()
+    lock = load_lock(directory)
     for name in ("archive", "signature"):
         item = lock[name]
         destination = output / item["name"]
@@ -197,13 +206,13 @@ def fetch(output, inputs=None, *, extract=False):
             download(item, destination)
         else:
             shutil.copyfile(checked_input(inputs, item), destination)
-    archive, signature = verified_archive(output, output)
+    archive, signature = verified_archive(output, output, directory)
     if extract:
         extract_archive(archive, output / "linux")
     report = {
         "status": "VERIFIED_SIGNED_LINUX_SOURCES",
         "version": lock["version"],
-        "source_lock_sha256": digest(LOCK),
+        "source_lock_sha256": digest(directory / "sources.lock.json"),
         "archive": archive.name,
         "signature": signature.name,
     }

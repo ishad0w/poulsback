@@ -62,7 +62,7 @@ For missing credit or suspected notice removal, contact Alex at
 | Project-authored source marked `MIT` | Root MIT licence and the file's copyright notice. |
 | Kernel implementation and fixture files listed below | The files declare `GPL-2.0-only`. Retain each file’s copyright and licence notices. |
 | External Linux/KMS and Mesa sources | Their own per-file licences and notices. |
-| [Debian's kernel configuration](kernel/linux/6.1/config/debian-6.1.0-54-686-pae.config) and the [resolved configuration](kernel/linux/6.1/config/i686-pae.config) derived from it | Debian's `linux` 6.1.190-1 686-pae configuration, unchanged; GPL-2.0, the terms of the `debian/` files of Debian's `linux` source package. |
+| [Debian's kernel configuration](kernel/linux/6.1/config/debian-6.1.0-54-686-pae.config) and the resolved configurations (each series' `config/i686-pae.config`) derived from it | Debian's `linux` 6.1.190-1 686-pae configuration, unchanged; GPL-2.0, the terms of the `debian/` files of Debian's `linux` source package. |
 | [kernel.org release key](kernel/linux/6.1/kernel.org-release.asc) | The public OpenPGP key that checks the Linux archive; kernel.org's, not under the project licence. |
 | [`src/xorg/poulsback_display.c`](src/xorg/poulsback_display.c) | MIT; parts follow xf86-video-modesetting's `drmmode_display.c`, whose Red Hat and NVIDIA copyright and permission notice the file keeps. |
 | [`kernel/display/poulsback_hdmi.c`](kernel/display/poulsback_hdmi.c) | MIT; parts follow Linux gma500's `oaktrail_hdmi.c`, whose Intel copyright and permission notice the file keeps. |
@@ -75,6 +75,8 @@ the two test files are CPU fixtures of those sources. The declarations identify 
 file, and
 `tools/check-project.py` keeps this list equal to them.
 
+- `kernel/compat/poulsback_compat.h`
+- `kernel/compat/poulsback_sched_compat.h`
 - `kernel/cpu/poulsback_cpu_power_control.c`
 - `kernel/cpu/poulsback_cpu_power_control.h`
 - `kernel/debug/poulsback_metrics.c`
@@ -112,14 +114,15 @@ file, and
 - `tests/kernel/test_poulsback_colour.c`
 - `tests/kernel/test_poulsback_wcpool.c`
 
-The [Linux integration patch](kernel/linux/6.1/gma500.patch) and combined
-kernel modules retain the applicable GPL conditions. The gma500 files it changes keep their
-own notices: most are `GPL-2.0-only`, while `power.c`, `power.h`, `opregion.c`,
-`opregion.h`, `intel_gmbus.c` and `psb_intel_sdvo.c` carry MIT-style permission
-notices (Intel's, and also Dave Airlie's for `intel_gmbus.c` and `psb_intel_sdvo.c`), which their
-patched versions retain. Separable MIT files keep their grants. `MODULE_LICENSE("GPL")` is kernel
-metadata, not a source licence. The [GPLv2 text](LICENSES/GPL-2.0-only.txt) and
-[Linux syscall exception](LICENSES/Linux-syscall-note.txt) are included.
+The Linux integration patch of each kernel series (`gma500.patch` in
+[`kernel/linux/`](kernel/linux/)) and combined kernel modules retain the applicable GPL
+conditions. The gma500 files it changes keep their own notices: most are `GPL-2.0-only`, while
+`power.c`, `power.h`, `opregion.c`, `opregion.h`, `intel_gmbus.c` and `psb_intel_sdvo.c` carry
+MIT-style permission notices (Intel's, and also Dave Airlie's for `intel_gmbus.c` and
+`psb_intel_sdvo.c`), which their patched versions retain. Separable MIT files keep their grants.
+`MODULE_LICENSE("GPL")` is kernel metadata, not a source licence. The [GPLv2
+text](LICENSES/GPL-2.0-only.txt) and [Linux syscall exception](LICENSES/Linux-syscall-note.txt)
+are included.
 
 The raster and video sources under `src/` are MIT, and so are the userspace static
 libraries built from them. The `src/` files the kernel module also compiles

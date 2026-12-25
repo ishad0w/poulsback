@@ -819,15 +819,16 @@ void poulsback_overlay_master_gone(struct drm_device *dev, struct drm_file *file
 	/* master_mutex keeps a new master out until the commit is done, as DRM's internal master
 	 * acquire does for fbdev's restore. The order is master_mutex, then the modeset locks. */
 	mutex_lock(&dev->master_mutex);
-	if (dev->master) {
-		mutex_unlock(&dev->master_mutex);
-		return;
+	if (dev->master)
+		goto unlock;
+	/* Inside master_mutex: a master's drop holds it while it waits for the display's users. */
+	if (gma_display_get(dev)) {
+		drm_dbg_kms(dev, "overlay defaults kept: the display gate is closed\n");
+		goto unlock;
 	}
 	state = drm_atomic_state_alloc(dev);
-	if (!state) {
-		mutex_unlock(&dev->master_mutex);
-		return;
-	}
+	if (!state)
+		goto put;
 	drm_modeset_acquire_init(&ctx, 0);
 	state->acquire_ctx = &ctx;
 retry:
@@ -848,9 +849,12 @@ retry:
 	drm_atomic_state_put(state);
 	drm_modeset_drop_locks(&ctx);
 	drm_modeset_acquire_fini(&ctx);
-	mutex_unlock(&dev->master_mutex);
 	if (ret)
 		drm_err(dev, "overlay defaults not restored (%d)\n", ret);
+put:
+	gma_display_put(dev);
+unlock:
+	mutex_unlock(&dev->master_mutex);
 }
 
 /* The MSVDX clock-gating override and the auto-clock-gating disable bits the video sets before a
@@ -1058,7 +1062,9 @@ gate:
 	spin_unlock_irqrestore(&dev->event_lock, flags);
 	smp_mb();
 	wake_up_var(&dev_priv->poulsback_display_cycling);
-	/* With the gate open: a hotplug work run during the cycle was refused. */
+	/* With the gate open: a firmware brightness request and a hotplug work run during the
+	 * cycle were refused. */
+	psb_intel_opregion_asle_resume(dev);
 	poulsback_hdmi_reprobe(dev);
 	return ret;
 }

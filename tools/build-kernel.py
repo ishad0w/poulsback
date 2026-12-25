@@ -756,8 +756,6 @@ def project_sources(*, root=ROOT):
         yield path
     for name in ("poulsback_bo_uapi.h", "poulsback_exec_uapi.h", "poulsback_video_uapi.h"):
         yield root / "include/uapi/poulsback" / name
-    # The release string's checked-in version (MODULE_VERSION).
-    yield root / "include/poulsback_release.h"
     for name in (
         "raster/sgx535_engine121",
         "raster/sgx535_2d_encoder",
@@ -791,11 +789,10 @@ def stage_module(
     module_objects=MODULE_OBJECTS,
     extra_flags=(),
     selfcheck=False,
-    release_build=None,
+    release=None,
 ):
-    """Stage the project sources beside gma500. `release_build`, the package build's release id
-    (tools/poulsback_release.py build()), replaces the release string's `local`; every build outside
-    packaging leaves it None."""
+    """Stage the project sources beside gma500. RELEASE is the module's version, which
+    only the package build gives."""
     selfcheck = module_selfcheck(selfcheck)
     for path in sources:
         with (stage / path.name).open("xb") as stream:
@@ -809,10 +806,10 @@ def stage_module(
             "ccflags-y += -ffile-prefix-map=$(src)=/poulsback-kernel "
             "-ffile-prefix-map=$(abspath $(src))=/poulsback-kernel\n"
         )
-        if release_build is not None:
-            if not re.fullmatch(r"[0-9a-z][0-9a-z.-]*", release_build):
-                raise ValueError("Invalid release build: " + release_build)
-            stream.write(f"ccflags-y += -DPOULSBACK_BUILD='\"{release_build}\"'\n")
+        if release is not None:
+            if not re.fullmatch(r"0\.[0-9]{8}\.[0-9]{1,5}", release):
+                raise ValueError("Invalid release: " + release)
+            stream.write(f"ccflags-y += -DPOULSBACK_RELEASE='\"{release}\"'\n")
         if extra_flags:
             stream.write("ccflags-y += " + " ".join(extra_flags) + "\n")
         for name in module_objects.split():
@@ -827,7 +824,7 @@ def prepare_sources(
     series=kernel_source.SERIES,
     extra_flags=(),
     selfcheck=False,
-    release_build=None,
+    release=None,
 ):
     source_dir = kernel_source.series_directory(series, driver)
     lock = kernel_source.load_lock(source_dir)
@@ -847,7 +844,7 @@ def prepare_sources(
         project_sources(root=driver),
         extra_flags=extra_flags,
         selfcheck=selfcheck,
-        release_build=release_build,
+        release=release,
     )
     return archive, signature
 
@@ -889,7 +886,9 @@ def build_command(driver, series, release, jobs, payload, timestamp):
     ]
 
 
-def build_kernel(inputs, output, jobs, *, extra_flags=(), selfcheck=False):
+def build_kernel(
+    inputs, output, jobs, *, series=kernel_source.SERIES, extra_flags=(), selfcheck=False
+):
     inputs = inputs.resolve(strict=True)
     output = Path(os.path.abspath(output))
     if output != output.resolve():
@@ -900,28 +899,22 @@ def build_kernel(inputs, output, jobs, *, extra_flags=(), selfcheck=False):
         output.is_relative_to(ROOT) and not output.is_relative_to(ROOT / "build")
     ):
         raise ValueError("Use a new output directory outside the source and inputs")
-    lock = kernel_source.load_lock()
-    configs = [
-        kernel_source.SOURCE_DIRECTORY / lock[key]
-        for key in ("config", "config_base", "config_fragment")
-    ]
-    integration_patch = kernel_source.PATCH
+    source_dir = kernel_source.series_directory(series)
+    lock = kernel_source.load_lock(source_dir)
+    integration_patch = source_dir / "gma500.patch"
     source_files = {path.relative_to(ROOT).as_posix(): identity(path) for path in project_sources()}
     recipe_files = {
         path.relative_to(ROOT).as_posix(): identity(path)
         for path in (
-            *configs,
+            *((source_dir / lock[key]).resolve() for key in kernel_source.CONFIG_INPUTS),
             ROOT / "tools/kernel_config.py",
             integration_patch,
-            kernel_source.LOCK,
+            source_dir / "sources.lock.json",
             Path(kernel_source.__file__),
             Path(__file__),
             ROOT / "packaging/tools/build-kernel.sh",
-            kernel_source.SOURCE_DIRECTORY / lock["signature"]["key"],
-            *(
-                kernel_source.SOURCE_DIRECTORY.joinpath(patch["file"]).resolve()
-                for patch in lock["patches"]
-            ),
+            (source_dir / lock["signature"]["key"]).resolve(),
+            *((source_dir / patch["file"]).resolve() for patch in lock["patches"]),
         )
     }
     notices = license_bytes()
@@ -954,7 +947,11 @@ def build_kernel(inputs, output, jobs, *, extra_flags=(), selfcheck=False):
         if not re.fullmatch(r"i[3-6]86(?:-[-\w]+)?-linux-gnu", toolchain["gcc_target"]):
             raise ValueError("Build with a native 32-bit x86 GNU toolchain")
         archive, signature = prepare_sources(
-            inputs, output, extra_flags=extra_flags, selfcheck=report["selfcheck"]
+            inputs,
+            output,
+            series=series,
+            extra_flags=extra_flags,
+            selfcheck=report["selfcheck"],
         )
         report["upstream_inputs"] = {path.name: identity(path) for path in (archive, signature)}
         payload = output / "payload"
@@ -973,9 +970,7 @@ def build_kernel(inputs, output, jobs, *, extra_flags=(), selfcheck=False):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(raw)
             report["license_inputs"][name] = identity(path)
-        command = build_command(
-            ROOT, kernel_source.SOURCE_DIRECTORY, release, jobs, payload, timestamp
-        )
+        command = build_command(ROOT, source_dir, release, jobs, payload, timestamp)
         build_log = output / "kernel-build.log"
         with build_log.open("wb") as log:
             result = subprocess.run(
@@ -1037,6 +1032,9 @@ def main():
         "--inputs", type=Path, required=True, help="Pinned Linux archive and signature"
     )
     parser.add_argument("--output", type=Path, required=True, help="New build output directory")
+    parser.add_argument(
+        "--series", choices=kernel_source.all_series(), default=kernel_source.SERIES
+    )
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument(
         "--selfcheck",
@@ -1047,7 +1045,9 @@ def main():
     if args.output.resolve().is_relative_to(ROOT):
         parser.error("Use a new output directory outside the checkout")
     try:
-        report = build_kernel(args.inputs, args.output, args.jobs, selfcheck=args.selfcheck)
+        report = build_kernel(
+            args.inputs, args.output, args.jobs, series=args.series, selfcheck=args.selfcheck
+        )
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
     print(

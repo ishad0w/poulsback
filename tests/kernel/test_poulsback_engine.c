@@ -10,10 +10,12 @@
  * readbacks and completes the programs' event barriers; the suite raises
  * the TA, raster and 2D events through the engine's IRQ route and runs the
  * scheduler's calls and the queued work itself. Covered: bring-up and its
- * refusals (HOLD), a 3D job and a second one's TA beside its raster, 2D jobs
- * fed through the slave port, a job timeout's HOLD, a file's close with jobs
- * queued and running, the hardware fence's RCU free and its module
- * reference, unload's teardown, the idle power-down and its CPU hotplug hold.
+ * refusals (HOLD), a 3D job and a second one's TA beside its raster, scenes
+ * that run out of parameter memory (TE steps, partial renders, the
+ * whole-scene render), 2D jobs fed through the slave port, a job timeout's
+ * HOLD, a file's close with jobs queued and running, the hardware fence's RCU
+ * free and its module reference, unload's teardown, the idle power-down and
+ * its CPU hotplug hold.
  * CPU evidence only. */
 #include "engine_kernel_mocks.h"
 
@@ -52,6 +54,12 @@ __attribute__((format(printf, 1, 2))) static void log_err(const char *format, ..
 #include "../../kernel/engine/poulsback_mk.c"
 #include "../../kernel/memory/poulsback_vm.c"
 #include "../../kernel/engine/poulsback_scene.c"
+
+/* The 2D scheduler lets JOBS run at once, or has a fixed bound. */
+static bool twod_bound(const struct poulsback_engine *e, u32 jobs)
+{
+    return MOCK_SCHED_WQ || mock_sched_bound(&e->sched2d) == jobs;
+}
 
 static unsigned checks, failures;
 #define CHECK(x)                                                                                   \
@@ -233,6 +241,12 @@ static u32 *csm_at, csm_value;
 static u32 hold_state_op;
 static unsigned hold_state_nth;
 static bool hold_state_late, hold_state_armed;
+/* The DPM state operation (0x694) whose event does not come; 0: none. */
+static u32 state_op_stuck;
+/* A word of the stored DPM state as each LOAD (0x694 = 4) takes it. */
+static const u32 *state_word;
+static u32 state_loads[2];
+static unsigned state_loads_n;
 /* A BIF fault at the Nth next read of hold_read_reg (under the IRQ lock it
  * lands at the unlock); host writes made outside the IRQ lock while the engine is not
  * READY (the HOLD's own acks are written under it). */
@@ -417,8 +431,11 @@ static void engine_model_write(u32 offset, u32 value)
         reset_drained++;
         reset_fault_addr = 0;
     }
-    if (offset == 0x694) /* DPM state op: STORE 1, CLEAR 2, LOAD 4 and their events */
-        REG(0x12c) |= value == 1 ? 0x10U : value == 4 ? 0x20U : 0x40U;
+    /* DPM state op: STORE 1, CLEAR 2, LOAD 4 and their events */
+    if (offset == 0x694 && value != state_op_stuck)
+        REG(0x12c) |= state_op_bit(value);
+    if (offset == 0x694 && value == 4 && state_word && state_loads_n < ARRAY_SIZE(state_loads))
+        state_loads[state_loads_n++] = *state_word;
     if (offset == 0x24c && value == 4) { /* CSM_FLUSH: the entries, then OTPM_FLUSHED */
         if (csm_at)
             *csm_at = csm_value;
@@ -507,6 +524,7 @@ struct file_parts {
     u32 arrays;
 };
 static struct drm_gem_object objs[4];
+static struct drm_file job_file;
 
 static struct poulsback_engine *boot(void)
 {
@@ -529,6 +547,21 @@ static struct poulsback_engine *boot(void)
     return IS_ERR(e) ? NULL : e;
 }
 
+/* The scheduler queues that still hold a job after an unload kept the engine. The workqueue
+ * scheduler is stopped there, not finished: a job of it may still wait in an entity. */
+static unsigned kept_jobs(struct poulsback_engine *e)
+{
+    unsigned left = engine_fini_left;
+#if MOCK_SCHED_WQ
+    CHECK(left == 0 && mock_sched_parked(&e->sched) && mock_sched_parked(&e->sched2d) &&
+          !e->sched.work_tdr.armed && !e->sched2d.work_tdr.armed);
+    left = !list_empty(&e->sched.queue) + !list_empty(&e->sched.pending_list) +
+           !list_empty(&e->sched2d.queue) + !list_empty(&e->sched2d.pending_list);
+#endif
+    engine_fini_left = 0;
+    return left;
+}
+
 /* After a HOLD the boot ends: what the lost engine and the frozen VM layer
  * kept goes with it, and the pinned module with the machine. */
 static void reboot(struct poulsback_engine *kept)
@@ -539,6 +572,12 @@ static void reboot(struct poulsback_engine *kept)
         CHECK(!engine && engine_fini_left == 0);
     }
     if (kept) {
+#if MOCK_SCHED_WQ
+        mock_sched_end(&kept->sched);
+        destroy_workqueue(kept->sched.submit_wq);
+        mock_sched_end(&kept->sched2d);
+        destroy_workqueue(kept->sched2d.submit_wq);
+#endif
         engine_free_memory(kept);
         kfree(kept);
     }
@@ -588,7 +627,7 @@ static struct poulsback_job *job_common(struct file_parts *f, size_t bytes, u32 
         job->serial = ++serials;
         use_submitted_at[job->serial % ARRAY_SIZE(use_submitted_at)] = ++use_clock;
     }
-    drm_sched_job_init(&job->base, entity, NULL);
+    poulsback_sched_job_init(&job->base, entity, &job_file);
     drm_sched_job_arm(&job->base);
     drm_sched_entity_push_job(&job->base);
     return job;
@@ -742,6 +781,7 @@ static void test_bringup(void)
     if (!e)
         return;
     CHECK(engine_claims == claims + 1 && engine_irq_handler == engine_irq && engine_irq_dev == dev);
+    CHECK(!poulsback_engine_mk_enabled(e));
     CHECK(engine_debugfs_fops == &engine_fops && engine_debugfs_data == e);
     /* the engine's directory and tables below 4 GiB (BIF_BASE15 and PDEs take 32 bits) */
     CHECK(e->directory->gfp & __GFP_DMA32);
@@ -801,9 +841,8 @@ static void test_bringup(void)
         CHECK(last[0] && last[64 - 1] && !last[64] && !last[1023]);
     }
     CHECK(e->cpu_qos.added && e->cpu_qos.value == PM_QOS_DEFAULT_VALUE && !e->qos_held);
-    CHECK(e->sched.hw_submission_limit == POULSBACK_OVERLAP_JOBS_3D &&
-          e->sched2d.hw_submission_limit == 1 && e->sched.timeout == ENGINE_JOB_TIMEOUT_MS &&
-          e->fence_context);
+    CHECK(mock_sched_bound(&e->sched) == POULSBACK_OVERLAP_JOBS_3D && twod_bound(e, 1) &&
+          e->sched.timeout == ENGINE_JOB_TIMEOUT_MS && e->fence_context);
     /* A second user finds it up: no second bring-up. */
     n = mmio_n;
     CHECK(poulsback_engine_get(dev) == e && mmio_n == n && engine_claims == claims + 1);
@@ -982,7 +1021,7 @@ static void test_job_3d(void)
     raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
     CHECK(dma_fence_is_signaled(fb) && e->jobs == 2 && REG(REG_BIF_BANK0) == ENGINE_BANK0_IDLE);
     CHECK(engine_sched_done(&e->sched) == 1 && jobs_released == 2 && bo_holds == 0);
-    CHECK(atomic_read(&e->sched.hw_rq_count) == 0 && engine_sched_fences_live == 0);
+    CHECK(atomic_read(mock_sched_running(&e->sched)) == 0 && engine_sched_fences_live == 0);
     CHECK(atomic_read(&e->fences) == 0 && gem_module.refs == 2);
     gem_rcu_grace();
     CHECK(gem_module.refs == 0 && engine_fence_resignals == 0 && e->irqs == 5);
@@ -1421,7 +1460,7 @@ static void test_unload(void)
     play_3d();
     engine_sched_done(&e->sched);
     close_file(&f);
-    CHECK(engine_qos_live == 1 && engine_wqs_live == 2);
+    CHECK(engine_qos_live == 1 && engine_wqs_live == (MOCK_SCHED_WQ ? 4 : 2));
     parks = engine_parks;
     infos = engine_drm_infos;
     from = mmio_n;
@@ -1767,8 +1806,7 @@ static void test_unload_stuck(void)
     CHECK(!engine && e->state == ENGINE_WEDGED && e->error == -ETIMEDOUT && e->held == 1);
     CHECK(engine_clock_ns - start >= (u64)ENGINE_QUIESCE_MS * NSEC_PER_MSEC);
     CHECK(mmio_writes == writes && mock_pages_live == pages && gem_module.refs == 2);
-    CHECK(engine_fini_left == 1); /* the held job: the scheduler had not freed it */
-    engine_fini_left = 0;
+    CHECK(kept_jobs(e) == 1); /* the held job: the scheduler had not freed it */
     reboot(e);
 }
 
@@ -1990,7 +2028,7 @@ static void test_te_step_pause(void)
  * starts at the base; the job then completes. */
 static void test_find_end(void)
 {
-    unsigned pages = mock_pages_live, heap = heap_live, from;
+    unsigned pages = mock_pages_live, heap = heap_live, from, records;
     struct poulsback_engine *e = boot();
     struct poulsback_job *a;
     struct file_parts f;
@@ -2006,9 +2044,13 @@ static void test_find_end(void)
     e->zls_saved = ENGINE_ZLS_BASE;
     REG(REG_DPM_ZLS_THRESHOLD) = 0;
     from = mmio_n;
+    records = transitions_n;
+    sgx535_engine_active = true;
     raise(EV_TA_FINISHED);
     CHECK(e->spm == SPM_TA_END && e->ta_job == a && writes_to(from, REG_DPM_ZLS_THRESHOLD) == 0);
     engine_run_work(NULL);
+    sgx535_engine_active = false;
+    CHECK(transitions_of(records, POULSBACK_TRANSITION_TA_END, ~0U, ~0U) == 1);
     CHECK(e->spm == SPM_NONE && !e->mte_find && e->ta_job == NULL && e->finds == 0);
     CHECK(REG(REG_DPM_ZLS_THRESHOLD) == ENGINE_ZLS_BASE && !(REG(REG_DMS_CTRL) & REG_DMS_VERTEX));
     CHECK(find_write((int)from, REG_DPM_ZLS_THRESHOLD, ENGINE_ZLS_BASE) <
@@ -2138,6 +2180,505 @@ static void test_find_reissue(void)
         close_file(&f);
         unload_clean(pages, heap);
     }
+}
+
+/* The writes W ({register, value}) in this order from FROM on, others allowed between them: the
+ * log's index of the last, or -1. */
+static int writes_in_order(int from, const u32 (*w)[2], size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        from = find_write(i && from >= 0 ? from + 1 : from, w[i][0], w[i][1]);
+    return from;
+}
+
+/* A job whose scene can split (docs/internals/kernel/engine.md#split-scenes): D24S8 planes it loads
+ * from one place and stores to another, its background, a continuation, and a query of counters 0
+ * and 2. */
+#define REG_PARTIAL_RENDER 0x658U
+#define SPLIT_LOAD 0x02000000U
+#define SPLIT_STORE 0x03000000U
+#define SPLIT_BACKGROUND 0x08012340U
+#define SPLIT_CONTINUATION 0x08045670U
+static struct poulsback_job *job_split(struct file_parts *f, u32 bos)
+{
+    static const struct sgx535_engine121_action client[] = {
+        {SGX535_ENGINE121_WRITE, 0x480, 0x004513d0U, 0},
+        {SGX535_ENGINE121_WRITE, 0x484, SPLIT_LOAD, 0},
+        {SGX535_ENGINE121_WRITE, 0x488, SPLIT_STORE, 0},
+        {SGX535_ENGINE121_WRITE, 0x48c, SPLIT_LOAD, 0},
+        {SGX535_ENGINE121_WRITE, 0x490, SPLIT_STORE, 0},
+        {SGX535_ENGINE121_WRITE, 0x414, 0x000f0000U, 0},
+        {SGX535_ENGINE121_WRITE, 0x4c4, SPLIT_BACKGROUND, 0},
+    };
+    struct poulsback_job *job = job3d(f, bos);
+    memmove(job->raster + ARRAY_SIZE(client), job->raster,
+            job->raster_count * sizeof(*job->raster));
+    memcpy(job->raster, client, sizeof(client));
+    job->raster_client = ARRAY_SIZE(client);
+    job->raster_count += ARRAY_SIZE(client);
+    job->planes = SGX535_SPM_DEPTH | SGX535_SPM_STENCIL;
+    job->continuation = SPLIT_CONTINUATION;
+    job->state_table = poulsback_scene_state_table(job->scene);
+    job->query_mask = 5U;
+    return job;
+}
+
+/* The TA runs out of memory with DENIED's requesters refused (1 the TE, 2 the MTE). */
+static void split_oom(struct poulsback_engine *e, u32 denied)
+{
+    REG(REG_DPM_REQUESTING) = denied;
+    raise(EV_OOM_MT);
+    engine_run_work(NULL);
+}
+
+/* A split's render ends with its pages freed. */
+static void split_render_end(void)
+{
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    engine_run_work(NULL);
+}
+
+/* The DPM state operations from FROM on, a byte each in order: the operation (1 STORE, 2 CLEAR,
+ * 4 LOAD), then the context it works on (0x630 LS). */
+static u64 state_ops(unsigned from)
+{
+    u64 ops = 0;
+    u32 ls = 0;
+    for (unsigned i = 0; i < mmio_n; i++) {
+        if (mmio_log[i].write && mmio_log[i].offset == REG_DPM_CONTEXT_ID)
+            ls = mmio_log[i].value & 1U;
+        else if (i >= from && mmio_log[i].write && mmio_log[i].offset == 0x694)
+            ops = ops << 8 | mmio_log[i].value << 4 | ls;
+    }
+    return ops;
+}
+
+/* A render of JOB's scene from the DPM context that is not C, the TA's, from FROM on: the TA's
+ * state goes through the scene's table (OPS) and the kick follows with no ISP reset; empty tiles
+ * are processed. The scene's first render (FIRST) clears the query's counters and loads the job's
+ * planes and background, a later one what the render before stored and the continuation. With a
+ * draw-mask scratch the renders of the scene hand the planes on through it, and the last one stores
+ * to the job's own. */
+static void check_split_render(unsigned from, const struct poulsback_job *job, u32 c, bool first,
+                               u64 ops)
+{
+    const u32 id = c ? 5U : 2U; /* the TA's ALLOC and LS on c, the render's DALLOC on the other */
+    const u32 handoff[][2] = {
+        {REG_DPM_CONTEXT_ID, id},
+        {REG_DPM_STATE_TABLE, job->state_table},
+        {0x694, 1},
+        {0x694, 4},
+        {REG_DPM_CONTEXT_ID, id},
+        {REG_BIF_CTRL, 8},
+        {0x428, 1},
+    };
+    const int kick = writes_in_order((int)from, handoff, ARRAY_SIZE(handoff));
+    const u32 between = job->mask ? job->mask_depth : SPLIT_STORE;
+    const u32 stencil = job->mask ? job->mask_stencil | 1U << 31 : SPLIT_STORE;
+    CHECK(kick > last_write_to(from, 0x694) && writes_to(from, 0x428) == 1 &&
+          writes_to(from, REG_SOFT_RESET) == 0 && state_ops(from) == ops);
+    CHECK(writes_to(from, REG_ISP_VISTEST_CTRL) == first &&
+          (!first || find_write((int)from, REG_ISP_VISTEST_CTRL, job->query_mask) < kick));
+    CHECK(REG(0x484) == (first ? SPLIT_LOAD : between) &&
+          REG(0x488) == (REG(REG_PARTIAL_RENDER) ? between : SPLIT_STORE) &&
+          REG(0x48c) == (first ? SPLIT_LOAD : stencil) &&
+          REG(0x490) == (REG(REG_PARTIAL_RENDER) ? stencil : SPLIT_STORE) &&
+          REG(0x4c4) == (first ? SPLIT_BACKGROUND : SPLIT_CONTINUATION) && (REG(0x414) & 0x100U));
+}
+
+/* The whole-scene route (docs/internals/kernel/engine.md#whole-scene-route), with the TA in either
+ * DPM context: a TA that finishes after TE steps has ZLS back at its base and every data master on,
+ * then its scene rendered from the other context without PARTIAL_RENDER; at that render's end the
+ * state, control and OTPM clears, the TPC flush and the job's one fence, with no raster of its own.
+ * Until then the job keeps the TA and the next job waits. That one starts anew: ZLS at the base and
+ * its own raster at its TA's end, and (c 1, both requesters denied in the scene before) a plain
+ * handoff at its own split, with no search after the render. */
+static void test_split_whole(void)
+{
+    static const u32 start[][2] = {
+        {REG_DPM_ZLS_THRESHOLD, ENGINE_ZLS_BASE},
+        {REG_DPM_TASK_TA_FREE, 1},
+        {REG_DMS_CTRL, 0x05188200U},
+        {0x694, 1},
+    };
+    static const u32 end[][2] = {
+        {0x694, 2},
+        {0x698, 2},
+        {0x24c, 1},
+        {REG_TE_TPCCONTROL, TPC_FLUSH},
+        {REG_HOST_CLEAR, EV_TPC_FLUSH},
+        {0x200, 1},
+    };
+    for (u32 c = 0; c < 2; c++) {
+        unsigned pages = mock_pages_live, heap = heap_live, from, signals, queries, released,
+                 records;
+        struct poulsback_engine *e = boot();
+        struct poulsback_job *a, *b;
+        struct dma_fence *fa;
+        u32 serial;
+        struct file_parts f;
+        const int holds = bo_holds;
+        CHECK(e != NULL);
+        if (!e)
+            return;
+        open_file(e, &f);
+        if (c) { /* a job before it had context 0 */
+            job3d(&f, 1);
+            engine_sched_run(&e->sched);
+            engine_run_work(NULL);
+            play_3d();
+            CHECK(engine_sched_done(&e->sched) == 1);
+        }
+        a = job_split(&f, 2);
+        b = job_split(&f, 1);
+        CHECK(engine_sched_run(&e->sched) == 2);
+        engine_run_work(NULL);
+        CHECK(e->ta_job == a && a->dpm == c && e->wait3d[0] == b);
+        fa = a->done;
+        split_oom(e, 1);
+        split_oom(e, c ? 3 : 1);
+        CHECK(REG(REG_DPM_ZLS_THRESHOLD) == ENGINE_ZLS_BASE + 2U &&
+              (REG(REG_DMS_CTRL) & REG_DMS_VERTEX) && e->idle_work.armed);
+        signals = engine_fence_signals;
+        queries = query_writes;
+        released = jobs_released;
+        serial = a->serial;
+        records = transitions_n;
+        sgx535_engine_active = true;
+
+        from = mmio_n;
+        raise(EV_TA_FINISHED);
+        engine_run_work(NULL);
+        CHECK(writes_in_order((int)from, start, ARRAY_SIZE(start)) >= 0 && !e->idle_work.armed);
+        check_split_render(from, a, c, true, c ? 0x112140U : 0x102041U);
+        CHECK(writes_to(from, REG_PARTIAL_RENDER) == 0 && writes_to(from, REG_DPM_OUTOFMEM) == 0 &&
+              writes_to(from, REG_TE_TPCCONTROL) == 0);
+        raise(EV_PIXELBE_END);
+        CHECK(!engine_queued(e->wq));
+        raise(EV_DPM_3D_MEM_FREE);
+        CHECK(e->ta_job == a && e->wait3d[0] == b && !dma_fence_is_signaled(fa) &&
+              query_writes == queries);
+
+        from = mmio_n;
+        engine_run_work(NULL);
+        CHECK(writes_in_order((int)from, end, ARRAY_SIZE(end)) >= 0);
+        CHECK(writes_to(from, 0x428) == 0 && writes_to(from, REG_SOFT_RESET) == 0 &&
+              writes_to(from, REG_DPM_OUTOFMEM) == 0);
+        CHECK(dma_fence_is_signaled(fa) && !fa->error && engine_fence_signals == signals + 1 &&
+              query_writes == queries + 2);
+        CHECK(strstr(show(e), c ? " te_steps 2 both 1 moves 0 wholes 1 "
+                                : " te_steps 2 both 0 moves 0 wholes 1 ") &&
+              e->partials == 0);
+        /* its TA's end recorded as any other, at the interrupt */
+        CHECK(transitions_of(records, POULSBACK_TRANSITION_TA_END, ~0U, ~0U) == 1 &&
+              transitions_of(records, POULSBACK_TRANSITION_TA_END, serial,
+                             POULSBACK_TRANSITION_HOST) == 1 &&
+              transition_at(records, POULSBACK_TRANSITION_TA_END, serial) == (int)records + 1 &&
+              transitions_of(records, POULSBACK_TRANSITION_RASTER_START, serial, ~0U) == 0 &&
+              transitions_of(records, POULSBACK_TRANSITION_RASTER_END, serial, 0) == 1);
+        sgx535_engine_active = false;
+        /* the next job's TA in the other context (DALLOC on this one's, as after a raster of its
+         * own), from the base ZLS */
+        CHECK(e->ta_job == b && (REG(REG_DPM_CONTEXT_ID) & 7U) == (c ? 2U : 5U) &&
+              REG(REG_DPM_ZLS_THRESHOLD) == ENGINE_ZLS_BASE);
+        if (c) {
+            split_oom(e, 2);
+            from = mmio_n;
+            raise(EV_TA_TERMINATE);
+            engine_run_work(NULL);
+            check_split_render(from, b, 0, true, 0x102041U);
+            split_render_end();
+            CHECK(REG(REG_DPM_ZLS_THRESHOLD) == ENGINE_ZLS_BASE);
+        }
+        from = mmio_n;
+        play_3d();
+        CHECK(writes_to(from, 0x428) == 1 && writes_to(from, 0x694) == 0 && e->wholes == 1);
+        CHECK(e->state == ENGINE_READY && dma_fence_is_signaled(b->done) && !b->done->error);
+        CHECK(engine_sched_done(&e->sched) == 2 && jobs_released == released + 2 &&
+              bo_holds == holds);
+        close_file(&f);
+        unload_clean(pages, heap);
+    }
+}
+
+/* Partial renders (docs/internals/kernel/engine.md#partial-render-abort): the MTE denied, ABORTALL,
+ * and at TA_TERMINATE a render from the other context with PARTIAL_RENDER left set; its end clears
+ * the control and RESTARTs the TA, gives the job another 2 s and signals nothing. The scene then
+ * ends in its own raster (pass 0) or, after a TE step, in the whole-scene render (pass 1, with a
+ * draw-mask scratch): either reloads the planes, uses the continuation and carries the job's one
+ * fence. */
+static void test_split_partial(void)
+{
+    static const u32 abort_all[][2] = {{0x24c, 1}, {REG_DPM_OUTOFMEM, DPM_OOM_ABORTALL}};
+    static const u32 restart[][2] = {
+        {0x698, 2},
+        {REG_PARTIAL_RENDER, 0},
+        {REG_DPM_OUTOFMEM, DPM_OOM_RESTART},
+    };
+    static const u32 final[][2] = {
+        {REG_TE_TPCCONTROL, TPC_FLUSH},
+        {REG_HOST_CLEAR, EV_TPC_FLUSH},
+        {REG_SOFT_RESET, 0x20},
+        {REG_PARTIAL_RENDER, 0},
+        {0x428, 1},
+    };
+    for (unsigned pass = 0; pass < 2; pass++) {
+        unsigned pages = mock_pages_live, heap = heap_live, from, signals, queries;
+        struct poulsback_engine *e = boot();
+        struct poulsback_job *a;
+        struct file_parts f;
+        CHECK(e != NULL);
+        if (!e)
+            return;
+        open_file(e, &f);
+        a = job_split(&f, 1);
+        if (pass) {
+            a->mask = true;
+            a->mask_depth = 0x04000000U;
+            a->mask_stencil = 0x04100000U;
+        }
+        engine_sched_run(&e->sched);
+        engine_run_work(NULL);
+        CHECK(e->ta_job == a);
+        signals = engine_fence_signals;
+        queries = query_writes;
+        for (u32 render = 0; render < 2; render++) {
+            from = mmio_n;
+            split_oom(e, 2);
+            CHECK(writes_in_order((int)from, abort_all, ARRAY_SIZE(abort_all)) >= 0 &&
+                  (REG(REG_DMS_CTRL) & REG_DMS_VERTEX) && writes_to(from, 0x694) == 0);
+            from = mmio_n;
+            raise(EV_TA_TERMINATE);
+            engine_run_work(NULL);
+            check_split_render(from, a, 0, !render, 0x102041U);
+            CHECK(find_write((int)from, REG_PARTIAL_RENDER, 1) < find_write((int)from, 0x694, 1) &&
+                  REG(REG_PARTIAL_RENDER) == 1);
+            REG(REG_DPM_PAGE_STATUS) = (ENGINE_ZLS_BASE - 1U) << 16;
+            e->sched.resumed = 0;
+            from = mmio_n;
+            split_render_end();
+            CHECK(writes_in_order((int)from, restart, ARRAY_SIZE(restart)) >= 0 &&
+                  !(REG(REG_DMS_CTRL) & REG_DMS_VERTEX) && writes_to(from, 0x428) == 0);
+            CHECK(e->ta_job == a && a->partials == render + 1U && e->state == ENGINE_READY &&
+                  e->sched.resumed == ENGINE_JOB_TIMEOUT_MS && engine_fence_signals == signals);
+        }
+        if (pass)
+            split_oom(e, 1);
+        from = mmio_n;
+        raise(EV_TA_FINISHED);
+        engine_run_work(NULL);
+        if (pass) {
+            check_split_render(from, a, 0, false, 0x102041U);
+            CHECK(writes_to(from, REG_PARTIAL_RENDER) == 0);
+        } else {
+            CHECK(writes_in_order((int)from, final, ARRAY_SIZE(final)) >= 0 &&
+                  writes_to(from, 0x694) == 0 && writes_to(from, REG_ISP_VISTEST_CTRL) == 0);
+            CHECK(REG(0x484) == SPLIT_STORE && REG(0x4c4) == SPLIT_CONTINUATION);
+        }
+        CHECK(engine_fence_signals == signals && query_writes == queries);
+        split_render_end();
+        CHECK(dma_fence_is_signaled(a->done) && !a->done->error &&
+              engine_fence_signals == signals + 1 && query_writes == queries + 2);
+        CHECK(e->partials == 2 && e->wholes == pass && engine_sched_done(&e->sched) == 1);
+        close_file(&f);
+        unload_clean(pages, heap);
+    }
+}
+
+/* The MTE's last page across a partial render (docs/internals/kernel/engine.md#te-steps and
+ * #idle-abort-route). Both requesters denied and the page the tail of a region: the render's
+ * context loads the region without it, the TA's gets it alone, and nothing is searched later, an
+ * idle TA included. In no region, or with the TE alone denied and the TA then idle: the plain
+ * handoff, and the render's end leaves ZLS at 0, so that the next out of memory runs the search and
+ * restores ZLS. The scene's next partial render starts afresh: the plain handoff, ZLS kept. */
+static void test_split_mte_page(void)
+{
+    enum { MOVED, MOVED_IDLE, HIDDEN, IDLE, PASSES };
+    for (unsigned pass = 0; pass < PASSES; pass++) {
+        const bool moved = pass <= MOVED_IDLE;
+        unsigned pages = mock_pages_live, heap = heap_live, from;
+        struct poulsback_engine *e = boot();
+        struct poulsback_job *a;
+        struct file_parts f;
+        u32 *table;
+        CHECK(e != NULL);
+        if (!e)
+            return;
+        open_file(e, &f);
+        a = job_split(&f, 1);
+        engine_sched_run(&e->sched);
+        engine_run_work(NULL);
+        table = engine_mte_table(a);
+        CHECK(e->ta_job == a && table != NULL);
+        if (!table)
+            return;
+        /* the TA's state as the DPM stores it: region 5 holds pages 41 and 40 */
+        table[10] = 2U << 16 | 41U;
+        table[11] = 40U;
+        *engine_mte_pt(e, 41) = 0xffff0000U | 40U;
+        *engine_mte_pt(e, 40) = 41U << 16 | 0xffffU;
+        REG(REG_DPM_FREE_STATUS1) = pass == HIDDEN ? 50U : 40U;
+        split_oom(e, pass == IDLE ? 1 : 3);
+        CHECK(e->spm_steps == 1 && REG(REG_DPM_ZLS_THRESHOLD) == ENGINE_ZLS_BASE + 1U);
+        if (pass == IDLE || pass == MOVED_IDLE)
+            CHECK(engine_fire(&e->idle_work));
+        else
+            split_oom(e, 2);
+        state_word = &table[10];
+        state_loads_n = 0;
+        from = mmio_n;
+        raise(EV_TA_TERMINATE);
+        engine_run_work(NULL);
+        state_word = NULL;
+        check_split_render(from, a, 0, true, moved ? 0x101041201040ULL : 0x102041U);
+        CHECK(REG(REG_PARTIAL_RENDER) == 1);
+        if (moved)
+            CHECK(state_loads_n == 2 && state_loads[0] == (1U << 16 | 41U) &&
+                  state_loads[1] == (1U << 16 | 40U) && table[11] == 40U &&
+                  *engine_mte_pt(e, 40) == 0xffffffffU && *engine_mte_pt(e, 41) == 0xffffffffU);
+        else
+            CHECK(state_loads_n == 1 && state_loads[0] == (2U << 16 | 41U));
+
+        split_render_end();
+        CHECK(e->ta_job == a && REG(REG_DPM_OUTOFMEM) == DPM_OOM_RESTART &&
+              REG(REG_DPM_ZLS_THRESHOLD) == (moved ? ENGINE_ZLS_BASE : 0U));
+        if (!moved) {
+            from = mmio_n;
+            split_oom(e, 2);
+            CHECK(find_write((int)from, 0x24c, 4) >= 0 &&
+                  find_write((int)from, REG_DPM_OUTOFMEM, DPM_OOM_RESTART) >= 0 &&
+                  writes_to(from, REG_DPM_OUTOFMEM) == 1 &&
+                  REG(REG_DPM_ZLS_THRESHOLD) == ENGINE_ZLS_BASE);
+        }
+        split_oom(e, 2);
+        from = mmio_n;
+        raise(EV_TA_TERMINATE);
+        engine_run_work(NULL);
+        check_split_render(from, a, 0, false, 0x102041U);
+        split_render_end();
+        CHECK(REG(REG_DPM_ZLS_THRESHOLD) == ENGINE_ZLS_BASE);
+        play_3d();
+        CHECK(dma_fence_is_signaled(a->done) && !a->done->error && e->state == ENGINE_READY);
+        CHECK(e->boths == (pass != IDLE) && e->moves == moved &&
+              e->idles == (pass == IDLE || pass == MOVED_IDLE) && e->finds == !moved &&
+              e->partials == 2);
+        CHECK(engine_sched_done(&e->sched) == 1);
+        close_file(&f);
+        unload_clean(pages, heap);
+    }
+}
+
+/* Each loss on the whole-scene route, with the recovery off, is a HOLD: no register is written
+ * after it, the fences of the scene's job and of the one that waits end in -EIO and nothing of
+ * either is released. */
+static void test_split_whole_loss(void)
+{
+    enum {
+        ZLS_MOVED,   /* ZLS is not where the steps left it */
+        STORE_FAULT, /* a BIF fault in the handoff */
+        STORE_STUCK, /* the handoff's state store does not end (the MK bounds its own waits) */
+        TIMEOUT,     /* the render does not end */
+        OOM,         /* an out of memory during the render */
+        TA_FINISHED, /* a second TA end during it */
+        EVENT_TWICE, /* one of its end's events twice */
+        CLEAR_FAULT, /* a BIF fault in the state clear after it */
+        CLEAR_STUCK, /* that clear does not end */
+        FLUSH_FAULT, /* a BIF fault while the TPC flush runs */
+        LOSSES
+    };
+    static const int errors[LOSSES] = {-EPROTO, -EFAULT, -ETIMEDOUT, -ETIMEDOUT, -EPROTO,
+                                       -EPROTO, -EPROTO, -EFAULT,    -ETIMEDOUT, -EFAULT};
+    for (unsigned loss = 0; loss < LOSSES; loss++) {
+        unsigned from, lost, released, signals;
+        struct poulsback_engine *e;
+        struct poulsback_job *a, *b;
+        struct file_parts f;
+        int holds;
+        if (mk && (loss == STORE_STUCK || loss == CLEAR_STUCK))
+            continue;
+        e = boot();
+        CHECK(e != NULL);
+        if (!e)
+            return;
+        open_file(e, &f);
+        a = job_split(&f, 2);
+        b = job3d(&f, 1);
+        engine_sched_run(&e->sched);
+        engine_run_work(NULL);
+        split_oom(e, 1);
+        CHECK(e->ta_job == a && e->wait3d[0] == b && e->spm_steps == 1);
+        holds = bo_holds;
+        released = jobs_released;
+        lost = lost_writes;
+        signals = engine_fence_signals;
+        err_log[0] = 0;
+        if (loss == ZLS_MOVED)
+            REG(REG_DPM_ZLS_THRESHOLD) = ENGINE_ZLS_BASE;
+        hold_state_op = loss == STORE_FAULT ? 1 : 2;
+        hold_state_nth = loss == STORE_FAULT;
+        state_op_stuck = loss == STORE_STUCK ? 1 : 0;
+        from = mmio_n;
+        raise(EV_TA_FINISHED);
+        engine_run_work(NULL);
+        CHECK(writes_to(from, 0x428) == (loss > STORE_STUCK));
+        state_op_stuck = loss == CLEAR_STUCK ? 2 : 0;
+        from = mmio_n;
+        hold_state_nth = loss == CLEAR_FAULT;
+        if (loss == TIMEOUT)
+            CHECK(engine_sched_timeout(&e->sched) == &a->base &&
+                  strstr(err_log, "split-snapshot "));
+        else if (loss == OOM)
+            raise(EV_OOM_MT);
+        else if (loss == TA_FINISHED)
+            raise(EV_TA_FINISHED);
+        else if (loss == EVENT_TWICE)
+            raise(EV_PIXELBE_END), raise(EV_PIXELBE_END);
+        else if (loss > EVENT_TWICE)
+            raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+        tpc_flush_reads = loss == FLUSH_FAULT;
+        hold_at_tpc_read = loss == FLUSH_FAULT;
+        engine_run_work(NULL);
+        state_op_stuck = 0;
+        CHECK(!hold_state_nth && !hold_state_armed && !hold_at_tpc_read);
+        CHECK(e->state == ENGINE_WEDGED && e->error == errors[loss] && lost_writes == lost);
+        CHECK(writes_to(from, 0x428) == 0 && writes_to(from, REG_DPM_OUTOFMEM) == 0 &&
+              writes_to(from, REG_TE_TPCCONTROL) == (loss == FLUSH_FAULT) &&
+              find_write((int)from, REG_HOST_CLEAR, EV_TPC_FLUSH) < 0);
+        CHECK(a->held && b->held && a->done->error == -EIO && b->done->error == -EIO &&
+              engine_fence_signals == signals + 2);
+        done_both(e);
+        CHECK(jobs_released == released && bo_holds == holds && poulsback_vm_frozen());
+        hold_state_op = 0;
+        close_file(&f);
+        reboot(NULL);
+    }
+}
+
+/* A partial render that leaves the TA's pages at the ZLS base is a HOLD, with no RESTART. */
+static void test_split_no_progress(void)
+{
+    struct poulsback_engine *e = boot();
+    struct poulsback_job *a;
+    struct file_parts f;
+    unsigned from;
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &f);
+    a = job_split(&f, 1);
+    engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    split_oom(e, 2);
+    raise(EV_TA_TERMINATE);
+    engine_run_work(NULL);
+    REG(REG_DPM_PAGE_STATUS) = ENGINE_ZLS_BASE << 16;
+    from = mmio_n;
+    split_render_end();
+    CHECK(e->state == ENGINE_WEDGED && a->held && a->done->error == -EIO &&
+          writes_to(from, REG_DPM_OUTOFMEM) == 0);
+    done_both(e);
+    close_file(&f);
+    reboot(NULL);
 }
 
 /* Debug spm only: the handoff's print reads the stored state's non-empty regions
@@ -2782,7 +3323,7 @@ static void test_idle_power(void)
           !strstr(show_text, "overlap ") && !strstr(show_text, "bank0 "));
     CHECK(mmio_n == from);
     /* A second power-down finds it off: nothing. */
-    mod_delayed_work(system_wq, &e->power_work, 0);
+    mod_delayed_work(system_percpu_wq, &e->power_work, 0);
     CHECK(engine_fire(&e->power_work) && sgx_offs == 1);
 
     /* The next job wakes it: island, then bring-up's program (directory, enables). */
@@ -2800,10 +3341,10 @@ static void test_idle_power(void)
      * the next job. mk=1 starts the TA in run_job: no such gap. */
     if (!mk) {
         struct poulsback_job *gap = job3d(&f, 1);
-        mod_delayed_work(system_wq, &e->power_work, 0);
+        mod_delayed_work(system_percpu_wq, &e->power_work, 0);
         CHECK(engine_sched_run(&e->sched) == 1 && e->start_ta == gap && !e->power_work.armed);
         e->start_ta = NULL;
-        mod_delayed_work(system_wq, &e->power_work, 0);
+        mod_delayed_work(system_percpu_wq, &e->power_work, 0);
         CHECK(engine_fire(&e->power_work) && !e->off && sgx_offs == 1);
         e->start_ta = gap;
         engine_run_work(NULL);
@@ -2873,8 +3414,7 @@ static void test_idle_power(void)
     n = engine_releases;
     poulsback_engine_unload(dev);
     /* The claim stays, so gma500's teardown leaves the SGX alone (HOLD). */
-    CHECK(!engine && engine_fini_left == 1 && mmio_n == from && engine_releases == n);
-    engine_fini_left = 0;
+    CHECK(!engine && kept_jobs(e) == 1 && mmio_n == from && engine_releases == n);
     model_off = false;
     reboot(e);
 
@@ -2953,7 +3493,7 @@ static void test_cpu_hold(void)
     CHECK(engine_hp_teardown(1) == 0 && !engine_island_ons);
     infos = engine_drm_infos;
     CHECK(engine_fire(&e->power_work) && !e->off && sgx_offs == 0 && engine_drm_infos == infos + 1);
-    mod_delayed_work(system_wq, &e->power_work, 0);
+    mod_delayed_work(system_percpu_wq, &e->power_work, 0);
     CHECK(engine_fire(&e->power_work) && engine_drm_infos == infos + 1);
     /* Back: the power-down is armed again and runs; the resume is said. */
     CHECK(engine_hp_startup(1) == 0 && bitmap_empty(engine_cpus_down, NR_CPUS) &&
@@ -3852,6 +4392,8 @@ static void test_mk_resident(void)
     CHECK(mk_debugfs_fops->open(&ino, &fil) == 0);
     CHECK(engine_seq_show(&engine_seq, NULL) == 0 &&
           strstr(engine_seq.buf, "mk enabled 1 ready 1") && !strstr(engine_seq.buf, "lat_ns"));
+    /* SUBMIT packs a job's programs for it (test_bringup: not without it) */
+    CHECK(poulsback_engine_mk_enabled(e));
 
     /* Direct 2D dispatch, coalesced 3D SW_EVENT IRQ, zero-IRQ overlap promotion,
      * ta_notify_seq waiter doorbell, and disjoint SPM handoff. */
@@ -4226,27 +4768,27 @@ static void test_mk_resident(void)
             dep_f.context = 20U;
             other_f.context = 30U;
             poulsback_engine_twod_prepare_push(e, &pa, &self_f);
-            CHECK(e->sched2d.hw_submission_limit == POULSBACK_MK_BUF_SLOTS && !pa.push_blocked);
+            CHECK(twod_bound(e, POULSBACK_MK_BUF_SLOTS) && !pa.push_blocked);
             pb.base.dependencies.dep = &dep_f;
             poulsback_engine_twod_prepare_push(e, &pb, &self_f);
-            CHECK(e->sched2d.hw_submission_limit == 1U && pb.push_blocked && e->twod_blocked == 1);
+            CHECK(twod_bound(e, 1) && pb.push_blocked && e->twod_blocked == 1);
             /* Another client's pure-2D push leaves the bound at 1 while pb
              * waits (a last-push-wins bound would lift it to POULSBACK_MK_BUF_SLOTS). */
             poulsback_engine_twod_prepare_push(e, &pc, &other_f);
-            CHECK(e->sched2d.hw_submission_limit == 1U && !pc.push_blocked);
+            CHECK(twod_bound(e, 1) && !pc.push_blocked);
             /* pb's freed without running (its client killed): the bound lifts. */
             engine_twod_unblock(e, &pb);
-            CHECK(e->sched2d.hw_submission_limit == POULSBACK_MK_BUF_SLOTS && !pb.push_blocked &&
+            CHECK(twod_bound(e, POULSBACK_MK_BUF_SLOTS) && !pb.push_blocked &&
                   e->twod_blocked == 0);
             engine_twod_unblock(e, &pb);
             CHECK(e->twod_blocked == 0);
             dep_f.context = self_f.context;
             poulsback_engine_twod_prepare_push(e, &pb, &self_f);
-            CHECK(e->sched2d.hw_submission_limit == POULSBACK_MK_BUF_SLOTS && !pb.push_blocked);
+            CHECK(twod_bound(e, POULSBACK_MK_BUF_SLOTS) && !pb.push_blocked);
             dep_f.context = 20U;
             dma_fence_signal(&dep_f);
             poulsback_engine_twod_prepare_push(e, &pb, &self_f);
-            CHECK(e->sched2d.hw_submission_limit == POULSBACK_MK_BUF_SLOTS && !pb.push_blocked);
+            CHECK(twod_bound(e, POULSBACK_MK_BUF_SLOTS) && !pb.push_blocked);
         }
 
         /* Through the scheduler: a pushed 2D job blocked on another context's fence
@@ -4260,16 +4802,16 @@ static void test_mk_resident(void)
             q = job2d(&f, 8, 1);
             q->base.dependencies.dep = &dep_f;
             poulsback_engine_twod_prepare_push(e, q, &q->base.s_fence->finished);
-            CHECK(q->push_blocked && e->twod_blocked == 1 && e->sched2d.hw_submission_limit == 1U);
+            CHECK(q->push_blocked && e->twod_blocked == 1 && twod_bound(e, 1));
             CHECK(engine_sched_kill(&f.entity2d) == 1 && jobs_released == released + 1);
-            CHECK(e->twod_blocked == 0 && e->sched2d.hw_submission_limit == POULSBACK_MK_BUF_SLOTS);
+            CHECK(e->twod_blocked == 0 && twod_bound(e, POULSBACK_MK_BUF_SLOTS));
             q = job2d(&f, 8, 1);
             q->base.dependencies.dep = &dep_f;
             poulsback_engine_twod_prepare_push(e, q, &q->base.s_fence->finished);
-            CHECK(q->push_blocked && e->sched2d.hw_submission_limit == 1U);
+            CHECK(q->push_blocked && twod_bound(e, 1));
             dma_fence_signal(&dep_f);
             CHECK(engine_sched_run(&e->sched2d) == 1 && !q->push_blocked && e->twod_blocked == 0 &&
-                  e->sched2d.hw_submission_limit == POULSBACK_MK_BUF_SLOTS);
+                  twod_bound(e, POULSBACK_MK_BUF_SLOTS));
             REG(REG_TWOD_BLIT_STATUS) = scratch->twod_target;
             mk_mock_twod_complete_event(e);
             CHECK(dma_fence_is_signaled(q->done) && engine_sched_done(&e->sched2d) == 1);
@@ -4353,18 +4895,18 @@ static void test_mk_resident(void)
             engine_sgx_island = true;
             engine_sgx_power_hook = sgx_power;
             sgx_offs = sgx_ons = 0;
-            mod_delayed_work(system_wq, &e->power_work, 0);
+            mod_delayed_work(system_percpu_wq, &e->power_work, 0);
             CHECK(engine_fire(&e->power_work) && e->off && !e->mk.ready && e->power_downs == 1U &&
                   sgx_offs == 1);
             {
                 struct poulsback_job pj = {0};
                 struct dma_fence self_f = {0};
                 poulsback_engine_twod_prepare_push(e, &pj, &self_f);
-                CHECK(e->sched2d.hw_submission_limit == POULSBACK_MK_BUF_SLOTS);
+                CHECK(twod_bound(e, POULSBACK_MK_BUF_SLOTS));
             }
             mk_twod_job(e, &f);
             CHECK(!e->off && e->mk.ready && e->power_wakes == 1U && sgx_ons == 1);
-            mod_delayed_work(system_wq, &e->power_work, 0);
+            mod_delayed_work(system_percpu_wq, &e->power_work, 0);
             CHECK(engine_fire(&e->power_work) && e->off && !e->mk.ready && e->power_downs == 2U &&
                   sgx_offs == 2);
             mk_twod_job(e, &f);
@@ -4838,7 +5380,7 @@ static void test_mk_chain_run(void)
     CHECK(find_write((int)n, REG_HOST_CLEAR, EV_TA_FINISHED) < 0);
     REG(REG_EVENT_STATUS) &= ~EV_TA_FINISHED;
     /* Armed jobs keep the SGX on. */
-    mod_delayed_work(system_wq, &e->power_work, 0);
+    mod_delayed_work(system_percpu_wq, &e->power_work, 0);
     CHECK(engine_fire(&e->power_work) && !e->off);
     /* TA(j1) ends: no IRQ (Phase 2 in the MK). */
     sw = e->mk.sw_irqs;
@@ -4903,7 +5445,7 @@ static void test_mk_chain_run(void)
     CHECK(transitions_of(first, POULSBACK_TRANSITION_RASTER_START, ~0U, ~0U) == 0);
     sgx535_engine_active = false;
     /* Idle again: the power-down goes ahead. */
-    mod_delayed_work(system_wq, &e->power_work, 0);
+    mod_delayed_work(system_percpu_wq, &e->power_work, 0);
     CHECK(engine_fire(&e->power_work));
     close_file(&f);
     unload_clean(pages, heap);
@@ -6012,7 +6554,7 @@ static void test_mk_failures(void)
     if (e) {
         struct file_parts f;
         struct poulsback_job *j;
-        mod_delayed_work(system_wq, &e->power_work, 0);
+        mod_delayed_work(system_percpu_wq, &e->power_work, 0);
         CHECK(engine_fire(&e->power_work) && e->off && !e->mk.ready);
         mk_kick_hook = mk_fault_at_init_kick;
         open_file(e, &f);
@@ -6068,7 +6610,7 @@ static void test_mk_failures(void)
         engine_sgx_island = true;
         engine_sgx_power_hook = sgx_power;
         REG(REG_USE1_DM_SLOT) = 0xaaaaaaabU;
-        mod_delayed_work(system_wq, &e->power_work, 0);
+        mod_delayed_work(system_percpu_wq, &e->power_work, 0);
         CHECK(engine_fire(&e->power_work) && !e->off && e->power_refusals == 1 && e->mk.ready);
         REG(REG_USE1_DM_SLOT) = USE_DM_SLOTS_IDLE;
         engine_sgx_island = false;
@@ -7323,13 +7865,13 @@ static void test_sleep_park_race(void)
 static void park_race_slotless(void)
 {
     engine_park_hook = NULL;
-    atomic_inc(&park_race_engine->sched.hw_rq_count);
+    atomic_inc(mock_sched_running(&park_race_engine->sched));
 }
 static void park_race_slotless_done(void)
 {
     engine_sleep_hook = NULL;
     CHECK(park_race_engine->sched.work_tdr.armed && park_race_engine->idle_work.armed);
-    atomic_dec(&park_race_engine->sched.hw_rq_count);
+    atomic_dec(mock_sched_running(&park_race_engine->sched));
 }
 
 /* A dispatched job can be counted before it reaches an engine slot. */
@@ -7341,8 +7883,8 @@ static void test_sleep_slotless_dispatch(void)
     if (!e)
         return;
     park_race_engine = e;
-    mod_delayed_work(system_wq, &e->sched.work_tdr, 100);
-    mod_delayed_work(system_wq, &e->idle_work, 100);
+    mod_delayed_work(system_percpu_wq, &e->sched.work_tdr, 100);
+    mod_delayed_work(system_percpu_wq, &e->idle_work, 100);
     engine_park_hook = park_race_slotless;
     engine_sleep_hook = park_race_slotless_done;
     CHECK(!poulsback_engine_sleep_prepare(dev));
@@ -7392,7 +7934,7 @@ static void test_system_sleep_mk(void)
         CHECK(REG(REG_HOST_ENABLE) == ENGINE_HOST_ENABLE_MK &&
               REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) == POULSBACK_MK_PDS_ENABLE_BASE);
         poulsback_engine_sleep_complete(dev);
-        CHECK(!e->quiesced && !e->sched.thread->parked && !e->sched2d.thread->parked);
+        CHECK(!e->quiesced && !mock_sched_parked(&e->sched) && !mock_sched_parked(&e->sched2d));
         /* The ring restarts empty and the MK feeds and completes the first 2D job. */
         CHECK(ctrl->ring.write_idx == ctrl->ring.read_idx);
         open_file(e, &f);
@@ -7426,7 +7968,7 @@ static void test_system_sleep_mk(void)
         CHECK(mmio_writes == writes && !e->off && e->mk.ready);
         ctrl->ring.write_idx--;
         poulsback_engine_sleep_complete(dev);
-        CHECK(!e->quiesced && !e->power_closed && !e->sched.thread->parked);
+        CHECK(!e->quiesced && !e->power_closed && !mock_sched_parked(&e->sched));
         unload_clean(pages, heap);
     }
     /* A cold re-arm that never reports init is an unknown outcome (HOLD). */
@@ -7439,7 +7981,7 @@ static void test_system_sleep_mk(void)
         CHECK(e->state == ENGINE_WEDGED && e->off && !e->mk.ready);
         mk_mock_stall = false;
         poulsback_engine_sleep_complete(dev);
-        CHECK(e->power_closed && !e->sched.thread->parked && !e->sched2d.thread->parked);
+        CHECK(e->power_closed && !mock_sched_parked(&e->sched) && !mock_sched_parked(&e->sched2d));
         poulsback_engine_unload(dev);
         CHECK(!engine && engine_releases == releases && mock_pages_live == pages);
         engine_fini_left = 0;
@@ -7455,6 +7997,7 @@ static void test_system_sleep(void)
     u32 skips, recovery;
     struct poulsback_engine *e;
     struct file_parts f;
+    struct poulsback_job *late;
 
     engine_sgx_island = true;
     engine_sgx_power_hook = sgx_power;
@@ -7464,18 +8007,30 @@ static void test_system_sleep(void)
         return;
     open_file(e, &f);
     idle_3d(e, &f);
-    mod_delayed_work(system_wq, &e->sched.work_tdr, 100);
-    mod_delayed_work(system_wq, &e->sched2d.work_tdr, 100);
+    mod_delayed_work(system_percpu_wq, &e->sched.work_tdr, 100);
+    mod_delayed_work(system_percpu_wq, &e->sched2d.work_tdr, 100);
     CHECK(poulsback_engine_sleep_prepare(dev) == 0);
     CHECK(!e->sched.work_tdr.armed && !e->sched2d.work_tdr.armed);
     CHECK(e->power_closed && e->quiesced && !e->power_work.armed);
-    CHECK(e->sched.thread->parked && e->sched2d.thread->parked);
+    CHECK(mock_sched_parked(&e->sched) && mock_sched_parked(&e->sched2d));
+#if MOCK_SCHED_WQ
+    /* A wake-up that read the scheduler before the park and queues only now runs nothing. */
+    CHECK(!queue_work(e->sched.submit_wq, &e->sched.work_run_job) &&
+          !queue_work(e->sched2d.submit_wq, &e->sched2d.work_run_job) &&
+          !queue_work(e->sched.submit_wq, &e->sched.work_free_job) &&
+          !queue_work(e->sched2d.submit_wq, &e->sched2d.work_free_job));
+#endif
     CHECK(!engine_queued(e->wq) && !engine_queued(e->wq2d));
+    /* A job pushed now (clipped away) waits, and runs after the park with no other push. */
+    late = job2d(&f, 0, 0);
+    CHECK(engine_sched_run(&e->sched2d) == 0);
     /* Cancellation must reopen both schedulers without reprogramming the GPU. */
     from = mmio_n;
     poulsback_engine_sleep_complete(dev);
     CHECK(!e->power_closed && !e->quiesced && e->state == ENGINE_READY);
-    CHECK(!e->sched.thread->parked && !e->sched2d.thread->parked && mmio_n == from);
+    CHECK(!mock_sched_parked(&e->sched) && !mock_sched_parked(&e->sched2d) && mmio_n == from);
+    CHECK(engine_sched_run(&e->sched2d) == 1 && dma_fence_is_signaled(late->done) &&
+          engine_sched_done(&e->sched2d) == 1);
     /* no program: the next TA skips its root clear */
     skips = e->root_skips;
     idle_3d(e, &f);
@@ -7530,7 +8085,7 @@ static void test_system_sleep_restore_failed(bool program_error)
     model_off = true; /* A later callback must keep diagnostics and teardown off the BAR. */
     poulsback_engine_sleep_complete(dev);
     CHECK(e->power_closed && !e->quiesced);
-    CHECK(!e->sched.thread->parked && !e->sched2d.thread->parked);
+    CHECK(!mock_sched_parked(&e->sched) && !mock_sched_parked(&e->sched2d));
     poulsback_engine_unload(dev);
     CHECK(!engine && engine_fini_left == 0 && engine_releases == releases);
     CHECK(mock_pages_live == pages && mmio_n == from);
@@ -7849,7 +8404,7 @@ static void test_recover_drain(void)
     reset_faults = 2;
     model_bif_hold();
     CHECK(e->state == ENGINE_RECOVERING && a->held && poulsback_vm_held(f.vm) &&
-          engine_queued(system_unbound_wq) == 1 && e->recover_cause == -EFAULT);
+          engine_queued(system_dfl_wq) == 1 && e->recover_cause == -EFAULT);
     from = mmio_n;
     engine_run_work(NULL);
     pause = find_write((int)from, REG_BIF_CTRL, BIF_CTRL_PAUSE);
@@ -7990,6 +8545,7 @@ static void test_recover_retain_slots(void)
     e->wait2d[0] = NULL;
     e->wait3d[1] = NULL;
     sgx535_engine_irq_unlock(irq);
+    CHECK(poulsback_engine_vm_lost(e, f[0].vm) && !poulsback_engine_vm_lost(e, f[1].vm));
 close:
     for (i = 0; i < 3; i++) {
         kfree(fake[i]);
@@ -8022,6 +8578,59 @@ out:
     recover_done();
 }
 
+/* A quiesce at its limit puts a loss in HOLD before the queued recovery runs: the recovery does
+ * nothing, without a warning. */
+static void test_recover_after_hold(void)
+{
+    struct poulsback_engine *e = recover_boot();
+    struct file_parts f;
+    unsigned warnings = mock_warnings;
+    unsigned long irq;
+    CHECK(e != NULL);
+    if (!e)
+        goto out;
+    open_file(e, &f);
+    recover_lose(e, &f);
+    CHECK(e->state == ENGINE_RECOVERING);
+    irq = sgx535_engine_irq_lock();
+    engine_hold_all_locked(e, -ETIMEDOUT);
+    sgx535_engine_irq_unlock(irq);
+    engine_run_work(NULL);
+    CHECK(e->state == ENGINE_WEDGED && !e->recoveries && mock_warnings == warnings);
+    done_both(e);
+    close_file(&f);
+out:
+    recover_done();
+}
+
+/* A job of a held address space takes no slot and has no completion: its arrival cancelled the
+ * idle work, which its refusal queues again. */
+static void test_recover_refused_idles(void)
+{
+    struct poulsback_engine *e = recover_boot();
+    struct file_parts f;
+    CHECK(e != NULL);
+    if (!e)
+        goto out;
+    open_file(e, &f);
+    job3d(&f, 1);
+    engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    job3d(&f, 1);
+    engine_sched_timeout(&e->sched);
+    engine_run_work(NULL);
+    CHECK(e->state == ENGINE_READY && e->recoveries == 1);
+    done_both(e);
+    CHECK(engine_fire(&e->qos_relax) && !e->qos_held && !e->qos_relax.armed);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    CHECK(e->state == ENGINE_READY && e->qos_held && e->qos_relax.armed);
+    CHECK(engine_fire(&e->qos_relax) && !e->qos_held);
+    done_both(e);
+    close_file(&f);
+out:
+    recover_done();
+}
+
 /* The timeout of a job no slot put on the GPU (a 3D job waiting behind another file's
  * TA): the recovery fails it without its space, and cleanup frees it. */
 static void test_recover_timeout_frees(void)
@@ -8044,7 +8653,7 @@ static void test_recover_timeout_frees(void)
     release_watch = b;
     released = jobs_released;
     list_del(&b->base.list); /* drm_sched_job_timedout takes it off the list */
-    e->sched.ops->timedout_job(&b->base);
+    mock_sched_timedout(&e->sched, &b->base);
     CHECK(e->state == ENGINE_RECOVERING && a->held && !b->held && b->done->error == -EIO &&
           poulsback_vm_held(f.vm) && !poulsback_vm_held(h.vm));
     engine_run_work(NULL);
@@ -8262,7 +8871,7 @@ static void test_recover_named_causes(void)
         engine_run_work(NULL);
         engine_wedge(e, errors[i]);
         CHECK(e->state == ENGINE_WEDGED && e->error == errors[i] && a->held && !e->recoveries &&
-              !engine_queued(system_unbound_wq) && poulsback_vm_frozen());
+              !engine_queued(system_dfl_wq) && poulsback_vm_frozen());
         done_both(e);
         close_file(&f);
         recover_done();
@@ -8307,12 +8916,12 @@ static bool recover_blocks(struct poulsback_engine *e)
     const unsigned depth = mock_work_depth, blocks = mock_blocks;
     if (!setjmp(jmp)) {
         mock_block_jmp = &jmp;
-        engine_run_work(system_unbound_wq);
+        engine_run_work(system_dfl_wq);
         mock_block_jmp = NULL;
         return false;
     }
     mock_work_depth = depth;
-    queue_work(system_unbound_wq, &e->recover_work);
+    queue_work(system_dfl_wq, &e->recover_work);
     return mock_blocks == blocks + 1;
 }
 
@@ -8369,7 +8978,7 @@ static void between_slots_timeout(void)
         return;
     }
     list_del(&slot_job->base.list); /* drm_sched_job_timedout takes it off the list */
-    e->sched.ops->timedout_job(&slot_job->base);
+    mock_sched_timedout(&e->sched, &slot_job->base);
     CHECK(e->state == ENGINE_RECOVERING && !slot_job->held);
     slot_blocked = recover_blocks(e);
 }
@@ -8583,8 +9192,55 @@ static void test_recover_not_fatal(void)
     engine_run_work(NULL);
     raise(EV_TA_TERMINATE);
     CHECK(e->state == ENGINE_WEDGED && e->error == -EIO && a->held && !e->recoveries &&
-          !engine_queued(system_unbound_wq) && poulsback_vm_frozen());
+          !engine_queued(system_dfl_wq) && poulsback_vm_frozen());
     done_both(e);
+    close_file(&f);
+out:
+    recover_done();
+}
+
+/* A whole-scene render that does not end: recovered as any timeout, and nothing of that split is
+ * left. Another file's next split ends its partial render with a RESTART and its scene with a
+ * raster. */
+static void test_recover_split_whole(void)
+{
+    struct poulsback_engine *e = recover_boot();
+    struct poulsback_job *a, *b;
+    struct file_parts f, g;
+    unsigned from;
+    CHECK(e != NULL);
+    if (!e)
+        goto out;
+    open_file(e, &f);
+    open_file(e, &g);
+    a = job_split(&f, 1);
+    engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    split_oom(e, 1);
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    CHECK(engine_sched_timeout(&e->sched) == &a->base && e->state == ENGINE_RECOVERING);
+    engine_run_work(NULL);
+    CHECK(e->state == ENGINE_READY && a->held && a->done->error == -EIO &&
+          poulsback_vm_held(f.vm) && !poulsback_vm_held(g.vm));
+    done_both(e);
+    b = job_split(&g, 1);
+    engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == b && REG(REG_DPM_ZLS_THRESHOLD) == ENGINE_ZLS_BASE);
+    split_oom(e, 2);
+    raise(EV_TA_TERMINATE);
+    engine_run_work(NULL);
+    from = mmio_n;
+    split_render_end();
+    CHECK(e->ta_job == b && find_write((int)from, REG_DPM_OUTOFMEM, DPM_OOM_RESTART) >= 0 &&
+          !dma_fence_is_signaled(b->done));
+    from = mmio_n;
+    play_3d();
+    CHECK(writes_to(from, 0x428) == 1 && dma_fence_is_signaled(b->done) && !b->done->error &&
+          e->partials == 1 && e->wholes == 0);
+    done_both(e);
+    close_file(&g);
     close_file(&f);
 out:
     recover_done();
@@ -8875,7 +9531,7 @@ static void test_drain_hung(void)
                   !e->held);
         } else {
             CHECK(ret == -EBUSY && e->state == ENGINE_WEDGED && e->error == -ETIMEDOUT &&
-                  !e->sched.thread->parked && !e->sched2d.thread->parked);
+                  !mock_sched_parked(&e->sched) && !mock_sched_parked(&e->sched2d));
         }
         if (!ret) {
             CHECK(!poulsback_engine_sleep_suspend(dev) && !psb_sgx_power(dev, false) &&
@@ -8893,7 +9549,7 @@ static unsigned drain_race_left;
 static void drain_race_lose(void)
 {
     CHECK(engine_sched_timeout(&engine->sched) != NULL && engine->state == ENGINE_RECOVERING &&
-          engine_queued(system_unbound_wq) == 1);
+          engine_queued(system_dfl_wq) == 1);
     drain_callbacks(&engine->sched);
 }
 static void drain_race_arm(void)
@@ -8938,7 +9594,7 @@ static void test_drain_loss_race(void)
         } else if (c == RESET_FAILS) {
             CHECK(poulsback_engine_sleep_prepare(dev) == -EBUSY && !mock_irq_lock_hook);
             CHECK(e->state == ENGINE_WEDGED && e->recover_failures == 1 && !e->quiesced &&
-                  !e->sched.thread->parked && !e->sched2d.thread->parked);
+                  !mock_sched_parked(&e->sched) && !mock_sched_parked(&e->sched2d));
             held = e->held;
             CHECK(engine_drain_state(e) == POULSBACK_TEARDOWN_LOST && e->held == held);
         } else {
@@ -8984,7 +9640,7 @@ static void drain_take_and_end(void)
 }
 static void drain_put_back(void)
 {
-    engine->sched.ops->timedout_job(drain_taken);
+    mock_sched_timedout(&engine->sched, drain_taken);
 }
 static void test_drain_timeout_late(void)
 {
@@ -9046,7 +9702,7 @@ static void test_drain_timer_due(void)
     (void)drain_start(e, &f, ms, 2, jobs);
     engine_sleep_hook = drain_play_due;
     drain_due = false;
-    mod_delayed_work(system_wq, &e->sched.work_tdr, msecs_to_jiffies(ENGINE_JOB_TIMEOUT_MS));
+    mod_delayed_work(system_percpu_wq, &e->sched.work_tdr, msecs_to_jiffies(ENGINE_JOB_TIMEOUT_MS));
     CHECK(!poulsback_engine_sleep_prepare(dev) && drain_due);
     CHECK(e->state == ENGINE_READY && !e->recoveries && drain_ended == 2 && !drain_lost_n);
     engine_sleep_hook = NULL;
@@ -9157,8 +9813,8 @@ static void test_drain_limit(void)
     ret = poulsback_engine_sleep_prepare(dev);
     CHECK(ret == -EAGAIN && DRAIN_WITHIN(engine_clock_ns - start, ENGINE_SLEEP_DRAIN_MS));
     CHECK(e->state == ENGINE_READY && !e->error && !e->held && drain_ended == 5 && !drain_lost_n);
-    CHECK(!e->quiesced && !e->power_closed && !e->sched.thread->parked &&
-          !e->sched2d.thread->parked);
+    CHECK(!e->quiesced && !e->power_closed && !mock_sched_parked(&e->sched) &&
+          !mock_sched_parked(&e->sched2d));
     if (e->state != ENGINE_READY) {
         engine_sleep_hook = NULL;
         drain_abandon(e);
@@ -9705,6 +10361,11 @@ int main(void)
     test_te_step_refusals();
     test_find_end();
     test_find_reissue();
+    test_split_whole();
+    test_split_partial();
+    test_split_mte_page();
+    test_split_whole_loss();
+    test_split_no_progress();
     test_spm_tails();
     test_spm_state_after_hold();
     test_reissue_after_hold();
@@ -9774,6 +10435,10 @@ int main(void)
     with_mk(test_te_step_pause);
     with_mk(test_find_end);
     with_mk(test_find_reissue);
+    with_mk(test_split_whole);
+    with_mk(test_split_partial);
+    with_mk(test_split_mte_page);
+    with_mk(test_split_whole_loss);
     with_mk(test_oom_work_after_hold);
     with_mk(test_irq_hold);
     with_mk(test_unload_stuck);
@@ -9811,6 +10476,8 @@ int main(void)
     with_mk(test_recover_late_software_loss);
     test_recover_retain_slots();
     test_recover_ceiling();
+    test_recover_after_hold();
+    test_recover_refused_idles();
     test_recover_timeout_frees();
     with_mk(test_recover_timeout_frees);
     test_recover_late_irq_fault();
@@ -9826,6 +10493,8 @@ int main(void)
     test_recover_stale_poll();
     test_off_poll_ignored();
     test_recover_not_fatal();
+    test_recover_split_whole();
+    with_mk(test_recover_split_whole);
     test_recover_run_waits();
     with_mk(test_recover_run_waits);
     test_drain_slow();

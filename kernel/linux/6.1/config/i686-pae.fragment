@@ -1,262 +1,36 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 #
-# Poulsback's i686 kernel configuration: what it changes in the Debian base.
+# Linux 6.1's own changes to the Debian base. Those of every series are in
+# common.fragment, whose header describes the base, the target and the build.
 #
-# The build merges this fragment over debian-6.1.0-54-686-pae.config with
-# scripts/kconfig/merge_config.sh -m, runs olddefconfig and stops unless every
-# value below is in the result and every kept hardening option below is set
-# here (tools/kernel_config.py); the result, but for the release's local
-# version, must then equal i686-pae.config, the resolved configuration checked
-# in beside them. After a change here,
-# replace i686-pae.config with the build's resolved configuration
-# (docs/development/building.md#kernel-configuration).
-#
-# The base is Debian 12's 686-pae configuration, byte for byte: .config of
-# linux-headers-6.1.0-54-686-pae 6.1.190-1, SHA-256
-# d6c8d07967e514cde2c70b0f16ae861472b1d7afb3647fbe070d27c63a4c9612.
-# Its symbols that the locked Linux 6.1 release lacks (Debian's own patches) fall away in
-# olddefconfig.
-#
-# The target is a platform class: the Bonnell Atoms Z5xx, Z6xx and E6xx
-# (netbooks, tablets and embedded boards of that generation, all with MOVBE).
-# What that generation never carries goes: foreign GPUs, Thunderbolt/USB4,
-# server, cluster and hypervisor hardware. Every NIC, Wi-Fi, Bluetooth, sound
-# and camera driver stays, as do CardBus and the EG20T companion's drivers.
-# It is tested on four boards: Dell Inspiron 1210 (Z520), Fujitsu LOOX
-# U/C50N (Z550), Sony VAIO P (Z560) and Fujitsu Q550 (Z670).
-# Options below only switch things off or on; what they hide (for example the
-# drivers under a disabled bus or menu) is not listed again.
-
-# --- Build identity: ours, not Debian's ---
-CONFIG_BUILD_SALT=""
-CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"
-
-# --- CPU: Bonnell code generation ---
-# MATOM compiles with -march=atom -mtune=atom (GCC's bonnell). X86_GENERIC
-# would override the tuning with -mtune=generic, so it is off too. The kernel
-# then needs MOVBE and refuses to boot without it (the minimum CPU:
-# docs/development/building.md#build-targets-and-compatibility).
-CONFIG_MATOM=y
-# CONFIG_X86_GENERIC is not set
-
-# --- Timer and idle ---
-# Debian asks for full dynticks, which needs context tracking (x86-64 only),
-# so the choice fell back to a periodic tick. Idle dynticks stop the tick in
-# idle; menu stays the cpuidle governor and TEO is built beside it.
-CONFIG_NO_HZ_IDLE=y
-CONFIG_NO_HZ=y
-CONFIG_CPU_IDLE_GOV_TEO=y
+# Linux 6.1 is tested on four boards: Dell Inspiron 1210 (Z520), Fujitsu LOOX
+# U/C50N (Z550), Sony VAIO P (Z530) and Fujitsu Q550 (Z670).
 
 # --- CPU features Bonnell lacks, other vendors' CPU drivers ---
-# Uncore, RAPL and C-state perf counters, AMD perf and cpufreq drivers, the
-# PCC and P4 clock drivers, AES-NI, PCLMUL, SSE4.2 CRC32C and other vendors'
-# crypto engines.
-# intel_pstate (X86_INTEL_PSTATE, its CPU table starts at Sandy Bridge and
-# Silvermont, so it does not bind on Bonnell) and the RAPL powercap driver
-# (INTEL_RAPL, no RAPL MSRs on Bonnell) stay on. Both are harmless here; only
-# the RAPL perf counter below is off.
-# CONFIG_PERF_EVENTS_INTEL_UNCORE is not set
-# CONFIG_PERF_EVENTS_INTEL_RAPL is not set
-# CONFIG_PERF_EVENTS_INTEL_CSTATE is not set
-# CONFIG_PERF_EVENTS_AMD_POWER is not set
-# CONFIG_PERF_EVENTS_AMD_UNCORE is not set
-# CONFIG_X86_PCC_CPUFREQ is not set
-# CONFIG_X86_AMD_PSTATE is not set
-# CONFIG_X86_P4_CLOCKMOD is not set
-# CONFIG_CRYPTO_AES_NI_INTEL is not set
+# PCLMUL and SSE4.2 CRC32C.
 # CONFIG_CRYPTO_CRC32C_INTEL is not set
 # CONFIG_CRYPTO_CRC32_PCLMUL is not set
-# CONFIG_CRYPTO_DEV_PADLOCK is not set
-# CONFIG_CRYPTO_DEV_GEODE is not set
-# CONFIG_CRYPTO_DEV_CCP is not set
-# CONFIG_CRYPTO_DEV_CHELSIO is not set
-
-# --- Hypervisor guests ---
-# HYPERVISOR_GUEST off removes the paravirt guest support of KVM, Xen,
-# Hyper-V, VMware and others, among them kvm-clock and the VMware mouse: in a
-# VM the clock comes from the emulated timers and the mouse from the emulated
-# PS/2 or USB devices. virtio and the QEMU displays stay for the VM install
-# and boot tests.
-# CONFIG_HYPERVISOR_GUEST is not set
-# CONFIG_VMWARE_VMCI is not set
-# CONFIG_VMXNET3 is not set
-# CONFIG_VBOXGUEST is not set
-# CONFIG_DRM_VBOXVIDEO is not set
-
-# --- Virtualization host: no VM host on this class ---
-# KVM, vhost and VFIO (MITIGATION_VMSCAPE, a KVM host's protection from its
-# guests, depends on KVM and goes with it).
-# CONFIG_KVM is not set
-# CONFIG_VHOST_MENU is not set
-# CONFIG_VFIO is not set
-
-# --- Storage this class does not carry ---
-# NVMe, SCSI host adapters, Fusion MPT, the LIO target and MTD. With
-# SCSI_LOWLEVEL off virtio-scsi and the iSCSI initiator (ISCSI_TCP) are gone
-# too; the VM tests use IDE (ATA_PIIX) and virtio-blk, which stay. SATA, USB
-# storage and MMC stay.
-# CONFIG_BLK_DEV_NVME is not set
-# CONFIG_NVME_FC is not set
-# CONFIG_NVME_TCP is not set
-# CONFIG_NVME_TARGET is not set
-# CONFIG_SCSI_SPI_ATTRS is not set
-# CONFIG_SCSI_FC_ATTRS is not set
-# CONFIG_SCSI_ISCSI_ATTRS is not set
-# CONFIG_SCSI_SAS_ATTRS is not set
-# CONFIG_SCSI_SAS_LIBSAS is not set
-# CONFIG_SCSI_SRP_ATTRS is not set
-# CONFIG_SCSI_LOWLEVEL is not set
-# CONFIG_TARGET_CORE is not set
-# CONFIG_FUSION is not set
-# CONFIG_MTD is not set
-
-# --- Network storage clients and cluster filesystems ---
-# ATA over Ethernet, Ceph (RBD and CephFS), AFS, Coda, OrangeFS, DRBD, GFS2,
-# OCFS2 and their lock manager; with ISCSI_TCP above, no network block or
-# cluster storage client is left. NFS, SMB and FUSE stay.
-# CONFIG_ATA_OVER_ETH is not set
-# CONFIG_BLK_DEV_RBD is not set
-# CONFIG_CEPH_FS is not set
-# CONFIG_AFS_FS is not set
-# CONFIG_CODA_FS is not set
-# CONFIG_ORANGEFS_FS is not set
-# CONFIG_BLK_DEV_DRBD is not set
-# CONFIG_GFS2_FS is not set
-# CONFIG_OCFS2_FS is not set
-# CONFIG_DLM is not set
 
 # --- Server, telecom and lab buses ---
-# InfiniBand, IPMI, EDAC, ISDN, ATM (with the USB ADSL modems), USB4, Intel
-# Trace Hub, SLIMbus and COMEDI.
-# CONFIG_INFINIBAND is not set
-# CONFIG_IPMI_HANDLER is not set
-# CONFIG_EDAC is not set
 # CONFIG_ISDN is not set
-# CONFIG_ATM is not set
-# CONFIG_USB4 is not set
-# CONFIG_INTEL_TH is not set
-# CONFIG_SLIMBUS is not set
-# CONFIG_COMEDI is not set
 
 # --- Graphics: foreign GPUs, AGP and legacy fbdev ---
-# gma500 drives this class's GPU. Other vendors' GPUs and server BMC displays,
-# AGP and the legacy PCI/ISA fbdev drivers go; the QEMU displays, udl and
-# vgem stay, and gud USB displays are built beside udl.
-# CONFIG_AGP is not set
+# The encoders of nVidia cards and legacy fbdev drivers.
 # CONFIG_DRM_I2C_CH7006 is not set
 # CONFIG_DRM_I2C_SIL164 is not set
-# CONFIG_DRM_RADEON is not set
-# CONFIG_DRM_AMDGPU is not set
-# CONFIG_DRM_NOUVEAU is not set
-# CONFIG_DRM_I915 is not set
-# CONFIG_DRM_AST is not set
-# CONFIG_DRM_MGAG200 is not set
-CONFIG_DRM_GUD=m
-# CONFIG_FB_CIRRUS is not set
-# CONFIG_FB_PM2 is not set
-# CONFIG_FB_CYBER2000 is not set
-# CONFIG_FB_ARC is not set
-# CONFIG_FB_VGA16 is not set
-# CONFIG_FB_UVESA is not set
-# CONFIG_FB_N411 is not set
 # CONFIG_FB_HGA is not set
 # CONFIG_FB_LE80578 is not set
-# CONFIG_FB_MATROX is not set
-# CONFIG_FB_RADEON is not set
-# CONFIG_FB_ATY128 is not set
-# CONFIG_FB_ATY is not set
-# CONFIG_FB_S3 is not set
-# CONFIG_FB_SAVAGE is not set
-# CONFIG_FB_SIS is not set
-# CONFIG_FB_VIA is not set
-# CONFIG_FB_NEOMAGIC is not set
-# CONFIG_FB_KYRO is not set
-# CONFIG_FB_3DFX is not set
-# CONFIG_FB_VOODOO1 is not set
-# CONFIG_FB_VT8623 is not set
-# CONFIG_FB_TRIDENT is not set
-# CONFIG_FB_ARK is not set
-# CONFIG_FB_PM3 is not set
-# CONFIG_FB_UDL is not set
-# CONFIG_FB_MB862XX is not set
-
-# --- Media: cameras only ---
-# TV, DVB, radio and SDR tuners, IR remotes, CEC and PCI capture cards go;
-# USB cameras stay.
-# CONFIG_RC_CORE is not set
-# CONFIG_MEDIA_CEC_SUPPORT is not set
-CONFIG_MEDIA_SUPPORT_FILTER=y
-# CONFIG_MEDIA_ANALOG_TV_SUPPORT is not set
-# CONFIG_MEDIA_DIGITAL_TV_SUPPORT is not set
-# CONFIG_MEDIA_RADIO_SUPPORT is not set
-# CONFIG_MEDIA_SDR_SUPPORT is not set
-# CONFIG_MEDIA_TEST_SUPPORT is not set
-# CONFIG_MEDIA_PCI_SUPPORT is not set
-
-# --- Sound ---
-# snd-pcsp registered the PC speaker a second time; pcspkr stays.
-# CONFIG_SND_PCSP is not set
 
 # --- Staging drivers other than Wi-Fi ---
 # CONFIG_RTS5208 is not set
 # CONFIG_QLGE is not set
 
-# --- Firmware files ---
-# Debian ships plain firmware files and its kernel also reads .xz; Alpine and
-# Void ship theirs only as .zst.
-CONFIG_FW_LOADER_COMPRESS_ZSTD=y
-
 # --- Self-test modules ---
-# CONFIG_BLK_DEV_NULL_BLK is not set
-# CONFIG_USB_TEST is not set
-# CONFIG_USB_EHSET_TEST_FIXTURE is not set
 # CONFIG_CRYPTO_TEST is not set
 # CONFIG_TEST_USER_COPY is not set
-# CONFIG_TEST_BPF is not set
-# CONFIG_TEST_FIRMWARE is not set
-# CONFIG_TEST_STATIC_KEYS is not set
-
-# --- Embedded controller access ---
-# ec_sys as a module, for reading the embedded controller (fan, battery,
-# thermal) when diagnosing a board; nothing loads it by default
-# (docs/development/diagnostics.md#embedded-controller-access).
-CONFIG_ACPI_EC_DEBUGFS=m
-
-# --- Debug information ---
-# Modules are installed stripped and vmlinux is not shipped; oopses use
-# kallsyms. To decode a field oops by line, rebuild the same tree with DWARF.
-CONFIG_DEBUG_INFO_NONE=y
 
 # --- Kept hardening ---
-# The base already has these; they are pinned here so that the build stops if
-# one is lost (tools/kernel_config.py KEPT_HARDENING lists the options that
-# must be set here).
-CONFIG_STACKPROTECTOR_STRONG=y
-CONFIG_FORTIFY_SOURCE=y
-CONFIG_HARDENED_USERCOPY=y
-CONFIG_STRICT_KERNEL_RWX=y
-CONFIG_STRICT_MODULE_RWX=y
+# Pinned as in the common fragment; Linux 6.9 and later name these differently.
 CONFIG_PAGE_TABLE_ISOLATION=y
 CONFIG_RETPOLINE=y
-CONFIG_X86_UMIP=y
-CONFIG_RANDOMIZE_BASE=y
-CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y
-CONFIG_SECCOMP_FILTER=y
-CONFIG_MODULE_SIG=y
-CONFIG_MODULE_SIG_ALL=y
-CONFIG_MODULE_SIG_SHA256=y
-CONFIG_SECURITY_LOCKDOWN_LSM_EARLY=y
-CONFIG_SECURITY_DMESG_RESTRICT=y
-CONFIG_LSM="landlock,lockdown,yama,loadpin,safesetid,integrity,apparmor,selinux,smack,tomoyo,bpf"
-CONFIG_IMA=y
-CONFIG_EVM=y
-CONFIG_DEFAULT_MMAP_MIN_ADDR=65536
-CONFIG_SLAB_FREELIST_HARDENED=y
-CONFIG_SLAB_FREELIST_RANDOM=y
-CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
-CONFIG_INIT_STACK_ALL_ZERO=y
-CONFIG_BUG_ON_DATA_CORRUPTION=y
-CONFIG_SCHED_STACK_END_CHECK=y
-CONFIG_STRICT_DEVMEM=y
-CONFIG_IO_STRICT_DEVMEM=y

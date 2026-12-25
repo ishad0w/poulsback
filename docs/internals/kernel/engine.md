@@ -224,7 +224,7 @@ release.
 for the jobs already in the engine; those still queued behind the schedulers stay
 there. System sleep and unload share it:
 
-- **Each job keeps its own 2 s.** A parked scheduler thread frees nothing, and the
+- **Each job keeps its own 2 s.** A parked scheduler frees nothing, and the
   scheduler's timeout looks only at the oldest job on its list. The drain therefore
   frees finished jobs itself and restarts the timer for the next one, so a job that
   hangs is lost 2 s after it became the oldest, wherever it stood in the queue.
@@ -270,7 +270,7 @@ refusal:
 - the SGX gets no further write;
 - PCI enable and bus mastering remain retained;
 - if no video, GEM, display or overlay owner prevents it, the display side, IRQ
-  handler and I²C adapters are released;
+  handler and [I²C adapters](execution.md#bus-transfers-at-unload) are released;
 - the driver logs `GPU engine kept at unload`.
 
 The decisions are `kernel/engine/poulsback_teardown.c` (host suite `teardown`).
@@ -288,9 +288,9 @@ lookup until its job is pushed (or refused). The last user drops the context's s
 reference.
 
 Its two scheduler entities, its memory and a module reference stay until the last
-pushed job's release as well (6.1's `drm_sched_entity_fini` waits only for
-queued jobs, while `drm_sched_main` uses the entity until the last popped job's
-`run_job` returns). The module reference goes in an RCU callback. A held job (GPU
+pushed job's release as well: in Linux 6.1 `drm_sched_entity_fini` waits only for
+queued jobs, while the scheduler uses the entity until the last popped job's
+`run_job` returns. The module reference goes in an RCU callback. A held job (GPU
 loss) keeps them until reboot.
 
 A job is armed and pushed under the context's lock, so jobs reach its entities in the
@@ -657,9 +657,15 @@ hold no context.
 | 3D | `POULSBACK_OVERLAP_JOBS_3D` credits: three (a raster, a TA or waiting job, and the next one in the engine), and 24 for a frame's raster-only jobs, so that a TA behind them reaches the engine and runs beside their rasters. A waiting job holds no GPU resource |
 | 2D | Up to four adaptive credits under `mk=1`; 1 under `mk=0`, and 1 while any pushed 2D job of any client waits on an unsignalled fence of another context, until it runs or is freed (one shared bound, not the last push's) ([2D flow](../../hardware/microkernel.md#flows)) |
 
+The engine orders the 2D jobs itself, so four credits are always right: one only spares an early
+wake of the scheduler. From [Linux 6.12](../../development/building.md#kernel-series) on the bound
+cannot change while the scheduler runs, and a push wakes it whatever the bound: the 2D scheduler
+then always has four credits (1 under `mk=0`).
+
 ### Job starts and register waits
 
-With the microkernel ready, `run_job` starts these itself, in the scheduler's thread:
+With the microkernel ready, `run_job` starts these itself, in the scheduler's own thread (from
+Linux 6.12 on, a work queue of high priority):
 
 - a TA that may start while no raster is queued, starting or running, unless a scene is split, the
   job had a partial render or ZLS is still raised after an out of memory;
@@ -955,7 +961,8 @@ ordered by their buffers' reservations, not by the context.
 A 2D job never overlaps a TA pass: the 2D core writes through `BANK0.TA` and reads
 through `BANK0.2D` ([HW-ADDR-004](../../re/register.md)). It starts at once when no TA
 pass runs, else when that pass finishes, before the next waiting TA. Its 2 s timeout
-counts from that start; a timeout while it waits is spurious.
+counts from that start ([on 6.1 and 6.6](execution.md#deciding-the-loss)); a timeout while it waits
+is spurious.
 
 The start:
 

@@ -499,22 +499,21 @@ def build_kernel(options):
     source = json.loads((source_dir / "sources.lock.json").read_text())
     versions = renderer.versions(timestamp, revision, source["version"])
     builder = kernel_builder(driver)
-    release_tool = load_tool("poulsback_release", driver / "tools/poulsback_release.py")
     # the release module never keeps POULSBACK_SELFCHECK, whatever the builder's environment;
-    # only this build puts its release id into the release string
+    # only this build gives the module a version
     archive, signature = builder.prepare_sources(
         inputs,
         output,
         driver=driver,
         series=options.series,
         selfcheck=False,
-        release_build=release_tool.build(versions["release_id"]),
+        release=versions["release"],
     )
     receipt = {
         "commit": revision,
         "created_at": timestamp.isoformat(),
         "release_id": versions["release_id"],
-        "release": release_tool.release(versions["release_id"], root=driver),
+        "release": versions["release"],
         "series": options.series,
         "kernel_release": versions["kernel_release"],
         "package_version": versions["deb_kernel"],

@@ -149,8 +149,8 @@ executes its private copy. Decoder state and surface ownership after an error ar
 An unknown device outcome is not a safe retry or release point. The affected engine retains its
 reachable resources in HOLD until reboot.
 
-An SGX recovery holds the address spaces of the jobs that reached the GPU: their files' later jobs
-complete with fence error `-EIO` and their `BO_CREATE` returns `-EIO`
+An SGX recovery holds the address spaces of the jobs that reached the GPU: their files' queued jobs
+complete with fence error `-EIO`, and their `SUBMIT`, `SUBMIT_2D` and `BO_CREATE` return `-EIO`
 ([recovery](../internals/kernel/execution.md#recovery)). See
 [the SGX loss contract](../internals/kernel/execution.md#the-loss) and
 [video ownership](../internals/video/va-driver.md#ownership-and-error-handling).

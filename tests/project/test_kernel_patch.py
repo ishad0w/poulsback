@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 # ruff: noqa: E402
 
-"""Check patch framing and run display fixtures against the locked Linux sources."""
+"""Check every series' patch framing and run the display fixtures against the locked Linux source
+of the series in POULSBACK_CHECK_LINUX_SOURCE (make check-series: each)."""
 
 import os
 from pathlib import Path
@@ -14,15 +15,20 @@ import tempfile
 import unittest
 
 
-PATCH = Path(__file__).resolve().parents[2] / "kernel/linux/6.1/gma500.patch"
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from kernel_fixture import source_series
+import kernel_source
+
+PATCHES = {s: ROOT / "kernel/linux" / s / "gma500.patch" for s in kernel_source.all_series()}
 HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
-PCI_ENTRY = re.compile(r"\{\s*(0x[0-9a-f]+),\s*(0x[0-9a-f]+),")
+PCI_ENTRY = re.compile(r"\{\s*(?:PCI_DEVICE\()?(0x[0-9a-f]+),\s*(0x[0-9a-f]+)[,)]")
 
 
-def patched_hunks(name):
+def patched_hunks(patch, name):
     """The patched side of every hunk of `name`: context and added lines."""
     hunks, target = [], None
-    for line in PATCH.read_text().splitlines():
+    for line in patch.read_text().splitlines():
         if line.startswith("+++ "):
             target = line[len("+++ b/") :]
         elif target != name:
@@ -38,12 +44,13 @@ class KernelPatch(unittest.TestCase):
     def test_only_the_qualified_chips_bind(self):
         # HW-GMA600-001: Poulsbo's GMA 500 IDs (8109 untested) and Oak Trail's GMA 600
         # IDs (not Tunnel Creek's 4108); no other gma500 ID probes until a change adds it.
-        gma500 = self.locked_source() / "drivers/gpu/drm/gma500"
+        linux = self.locked_source()
+        patch = str(PATCHES[source_series(linux)])
         with tempfile.TemporaryDirectory(prefix="poulsback-pciidlist-") as directory:
             tree = Path(directory) / "gma500"
-            shutil.copytree(gma500, tree)
+            shutil.copytree(linux / "drivers/gpu/drm/gma500", tree)
             subprocess.run(
-                ["patch", "--batch", "--fuzz=0", "--quiet", "-p1", "-i", str(PATCH)],
+                ["patch", "--batch", "--fuzz=0", "--quiet", "-p1", "-i", patch],
                 cwd=tree,
                 check=True,
             )
@@ -71,7 +78,7 @@ class KernelPatch(unittest.TestCase):
                     sys.executable,
                     "-I",
                     "-B",
-                    str(PATCH.parents[3] / "tools" / tool),
+                    str(ROOT / "tools" / tool),
                     "--linux-source",
                     str(self.locked_source()),
                     "--output",
@@ -92,7 +99,10 @@ class KernelPatch(unittest.TestCase):
         self.run_source_check("check-display-modeset.py", "poulsback-display-modeset-")
 
     def test_every_hunk_accounts_for_removed_and_added_source(self):
-        lines = PATCH.read_text().splitlines()
+        for series, patch in PATCHES.items():
+            self.check_hunks(series, patch.read_text().splitlines())
+
+    def check_hunks(self, series, lines):
         hunks = 0
         for index, line in enumerate(lines):
             match = HEADER.match(line)
@@ -112,7 +122,7 @@ class KernelPatch(unittest.TestCase):
                     new += 1
                 else:
                     self.assertEqual(record, r"\ No newline at end of file")
-            with self.subTest(line=index + 1, header=line):
+            with self.subTest(series, line=index + 1, header=line):
                 self.assertEqual(
                     (old, new), tuple(int(n) if n is not None else 1 for n in match.groups())
                 )
@@ -122,20 +132,26 @@ class KernelPatch(unittest.TestCase):
         # docs/internals/kernel/display.md: ADDFB2 hands every poulsback BO, and every overlay YUV
         # format over gma500's own object (a dumb buffer), to poulsback_framebuffer, whose
         # refusals tests/kernel/test_poulsback_framebuffer.c checks.
-        body = "\n".join("\n".join(hunk) for hunk in patched_hunks("framebuffer.c"))
-        self.assertRegex(
-            body,
-            r"if \(poulsback_bo_is_object\(obj\) \|\| "
-            r"poulsback_framebuffer_yuv\(cmd->pixel_format\)\) \{"
-            r"\s*fb = poulsback_framebuffer_create\(dev, obj, cmd\);",
-        )
+        for series, patch in PATCHES.items():
+            body = "\n".join("\n".join(h) for h in patched_hunks(patch, "framebuffer.c"))
+            with self.subTest(series):
+                self.assertRegex(
+                    body,
+                    r"if \(poulsback_bo_is_object\(obj\) \|\| "
+                    r"poulsback_framebuffer_yuv\(cmd->pixel_format\)\)(?: \{)?"
+                    r"\s*fb = poulsback_framebuffer_create\(dev, obj, cmd\);",
+                )
 
     def test_after_the_preamble_only_whole_file_sections_follow(self):
         # GNU patch ends a file's section at any line that is not in a hunk and skips that
         # file's later hunks without a message (--batch --fuzz=0, tools/build-kernel.py). A section is
         # an optional `diff` line, `---`, `+++` and whole hunks; a stray `diff` line between
         # hunks drops the rest the same way.
-        lines = PATCH.read_text().splitlines()
+        for series, patch in PATCHES.items():
+            with self.subTest(series):
+                self.check_sections(patch.read_text().splitlines())
+
+    def check_sections(self, lines):
         index = next(i for i, line in enumerate(lines) if line.startswith(("diff ", "--- ")))
         prefixes = (("diff ", "d"), ("--- ", "m"), ("+++ ", "p"))
         kinds, starts = [], []

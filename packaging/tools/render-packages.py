@@ -39,19 +39,20 @@ def versions(created_at, commit, kernel_base):
     """One release identity rendered in each package manager's version grammar."""
     stamp = datetime.fromisoformat(created_at) if isinstance(created_at, str) else created_at
     day, seconds, short = f"{stamp:%Y%m%d}", int(stamp.timestamp()) % 86400, commit[:7]
-    release_id = f"{day}-{short}-{seconds:05d}"
+    release_id, release = f"{day}-{short}-{seconds:05d}", f"0.{day}.{seconds}"
     return {
         "release_id": release_id,
+        "release": release,
         "kernel_release": f"{kernel_base}-poulsback-{release_id}",
         "deb": f"0~utc{day}.{seconds}+g{short}",
         "deb_kernel": f"{kernel_base}-1~utc{day}.{seconds}+g{short}",
-        "xbps": f"0.{day}.{seconds}_1",
+        "xbps": f"{release}_1",
         "xbps_kernel": f"{kernel_base}.{day}.{seconds}_1",
-        "gentoo": f"0.{day}.{seconds}",
-        "apk": f"0.{day}.{seconds}",
+        "gentoo": release,
+        "apk": release,
         "gentoo_kernel": f"{kernel_base}.{day}.{seconds}",
         # A replacement application keeps its upstream version on Gentoo (APPS): <version>_p<this>.
-        "gentoo_app_suffix": gentoo_app_version("", f"0.{day}.{seconds}"),
+        "gentoo_app_suffix": gentoo_app_version("", release),
     }
 
 

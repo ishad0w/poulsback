@@ -9,6 +9,7 @@
 (.github/workflows/pr-title.yml). `labels` creates or updates a repository's labels."""
 
 import argparse
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -28,11 +29,11 @@ SUBJECT_TYPES = {'docs', 'test'}
 
 
 def path_areas(path):
-    """The areas with the longest entry that names PATH or a directory above it."""
+    """The areas with the longest entry that names PATH, a pattern of it or a directory above it."""
     best, found = 0, set()
     for area, entry in AREAS.items():
         for prefix in entry['paths']:
-            if path != prefix and not (prefix.endswith('/') and path.startswith(prefix)):
+            if not fnmatchcase(path, prefix + '*' if prefix.endswith('/') else prefix):
                 continue
             if len(prefix) > best:
                 best, found = len(prefix), set()

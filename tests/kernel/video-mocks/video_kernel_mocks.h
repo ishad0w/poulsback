@@ -6,8 +6,9 @@
  * suite's pages, allocations and locks. MMIO goes to the suite's register model
  * (mock_mmio_read/write, defined by the test); the clock moves 1 us per read.
  * The scheduler, fences, GEM objects, files and address spaces are counters the
- * suite reads: nothing here models a device. Every kernel header the two files
- * name resolves to this one. */
+ * suite reads, and mock_step_fail_in fails one of the calls between a submit's
+ * validation and its queueing: nothing here models a device. Every kernel header
+ * the two files name resolves to this one. */
 #ifndef VIDEO_KERNEL_MOCKS_H
 #define VIDEO_KERNEL_MOCKS_H
 
@@ -17,6 +18,7 @@
 #include "../vm-mocks/vm_kernel_mocks.h"
 
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 
 typedef uint8_t u8;
@@ -55,8 +57,11 @@ static inline void *memchr_inv(const void *p, int c, size_t n)
             return (void *)(b + i);
     return NULL;
 }
+/* Nothing is mapped in the first page. */
 static inline unsigned long copy_from_user(void *to, const void *from, unsigned long n)
 {
+    if ((uintptr_t)from < PAGE_SIZE)
+        return n;
     memcpy(to, from, n);
     return 0;
 }
@@ -141,8 +146,9 @@ static inline void usleep_range(unsigned long min, unsigned long max)
 struct work_struct {
     void (*func)(struct work_struct *work);
     bool pending;
+    unsigned disabled;
 };
-#define INIT_WORK(w, f) ((w)->func = (f), (w)->pending = false)
+#define INIT_WORK(w, f) ((w)->func = (f), (w)->pending = false, (w)->disabled = 0)
 static unsigned mock_works_scheduled;
 static inline bool schedule_work(struct work_struct *w)
 {
@@ -189,6 +195,15 @@ static inline bool cancel_delayed_work_sync(struct delayed_work *w)
     pending = w->work.pending;
     w->work.pending = false;
     mock_delayed_cancelled += pending;
+    return pending;
+}
+
+/* Without waiting: a running item goes on. */
+static inline bool cancel_delayed_work(struct delayed_work *w)
+{
+    bool pending = w->work.pending;
+
+    w->work.pending = false;
     return pending;
 }
 
@@ -335,6 +350,8 @@ static inline int list_empty(const struct list_head *h)
 }
 #define list_entry(p, type, member) container_of(p, type, member)
 #define list_first_entry(h, type, member) list_entry((h)->next, type, member)
+#define list_first_entry_or_null(h, type, member)                                                  \
+    (list_empty(h) ? NULL : list_first_entry(h, type, member))
 #define list_for_each_entry(pos, h, member)                                                        \
     for (pos = list_entry((h)->next, __typeof__(*pos), member); &pos->member != (h);               \
          pos = list_entry(pos->member.next, __typeof__(*pos), member))
@@ -379,7 +396,9 @@ static int mock_module_refs;
 struct device {
     int unused;
 };
-struct dentry;
+struct dentry {
+    int unused;
+};
 struct drm_minor {
     struct dentry *debugfs_root;
 };
@@ -389,6 +408,7 @@ struct drm_device {
 };
 struct drm_file {
     void *driver_priv;
+    u64 client_id;
 };
 /* The errors since a test set mock_drm_errors to 0: the count, the first and the
  * last line. */
@@ -446,18 +466,22 @@ static inline bool mock_ratelimit(struct ratelimit_state *rs)
 #define dev_warn_ratelimited(dev, ...) MOCK_RATELIMITED(drm_info(dev, __VA_ARGS__))
 #define dev_info_ratelimited(dev, ...) MOCK_RATELIMITED(drm_info(dev, __VA_ARGS__))
 #define dev_info(dev, ...) drm_info(dev, __VA_ARGS__)
+static bool mock_unplugged;
+static unsigned mock_dev_entered;
 static inline bool drm_dev_enter(struct drm_device *dev, int *idx)
 {
     (void)dev;
     *idx = 0;
-    return true;
+    mock_dev_entered += !mock_unplugged;
+    return !mock_unplugged;
 }
 static inline void drm_dev_exit(int idx)
 {
     (void)idx;
+    mock_dev_entered--;
 }
 
-/* PCI: one Poulsbo function. */
+/* PCI: one function. */
 struct pci_dev {
     u16 device;
     int irq;
@@ -477,8 +501,9 @@ static inline int pci_read_config_byte(const struct pci_dev *pdev, int where, u8
     return 0;
 }
 
-/* psb_drv.h: a Poulsbo device. The MSVDX route (psb_msvdx_irq) and the IRQ
- * drain are logged in the suite's order log beside the register writes. */
+/* psb_drv.h: a Poulsbo device; with mock_lincroft an Oak Trail one. The MSVDX
+ * route (psb_msvdx_irq) and the IRQ drain are logged in the suite's order log
+ * beside the register writes. */
 struct drm_psb_private {
     u64 vdc_phys_start;
     void *vdc_reg;
@@ -497,8 +522,9 @@ static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
     (void)dev;
     return &mock_dev_priv;
 }
-#define IS_PSB(dev) ((void)(dev), 1)
-#define IS_MRST(dev) ((void)(dev), 0)
+static bool mock_lincroft;
+#define IS_PSB(dev) ((void)(dev), !mock_lincroft)
+#define IS_MRST(dev) ((void)(dev), mock_lincroft)
 static inline int psb_msvdx_power(struct drm_device *dev, bool on)
 {
     (void)dev;
@@ -530,40 +556,65 @@ static inline void synchronize_irq(int irq)
         mock_sync_irq_hook();
     mock_order(MOCK_ORDER_SYNC_IRQ);
 }
-static inline bool gma_display_get(struct drm_device *dev)
+/* The display gate, shut while mock_display_off, and the runtime power behind
+ * it: who holds them. */
+static bool mock_display_off;
+static int mock_display_users, mock_power_users;
+static inline int gma_display_get(struct drm_device *dev)
 {
     (void)dev;
-    return true;
+    if (mock_display_off)
+        return -EBUSY;
+    mock_display_users++;
+    return 0;
 }
 static inline void gma_display_put(struct drm_device *dev)
 {
     (void)dev;
+    mock_display_users--;
 }
 static inline bool gma_power_begin(struct drm_device *dev, bool force)
 {
     (void)dev;
     (void)force;
+    mock_power_users++;
     return true;
 }
 static inline void gma_power_end(struct drm_device *dev)
 {
     (void)dev;
+    mock_power_users--;
 }
 static inline bool oaktrail_sleep_supported(struct drm_device *dev)
 {
     (void)dev;
-    return false;
+    return mock_lincroft;
 }
-/* Reached only on Lincroft (Oak Trail), which this suite does not model. */
-#define PSB_PM_SSS 0
-#define PSB_APM_STS 0
-#define PSB_PWRGT_DISPLAY_MASK 0U
-#define PSB_PWRGT_VID_DEC_MASK 0U
-#define PSB_MSVDX_CLOCKGATING 0
+/* gma500's psb_reg.h and psb_drv.h values. The PUnit's display island word (a
+ * bit set: off) and the display controller's clock-gating register, which
+ * answers only a holder of the display's power; the others read 0. */
+#define PSB_PM_SSS 0x30
+#define PSB_APM_STS 0x04
+#define PSB_PWRGT_DISPLAY_MASK 0xcU
+#define PSB_PWRGT_VID_DEC_MASK 0xcU
+#define PSB_MSVDX_CLOCKGATING 0x2064
 #define MRST_PERF_MODE 0
-#define inl(port) ((void)(port), 0U)
-#define PSB_RVDC32(reg) ((void)dev_priv, (void)(reg), 0U)
-#define PSB_WVDC32(value, reg) ((void)(value), (void)(reg))
+static u32 mock_pm_sss, mock_vdc_clockgating;
+static inline u32 inl(unsigned long port)
+{
+    return port == mock_dev_priv.ospm_base + PSB_PM_SSS ? mock_pm_sss : 0;
+}
+static inline u32 *mock_vdc_reg(u32 reg)
+{
+    static u32 other;
+
+    if (mock_lincroft && (!mock_power_users || (mock_pm_sss & PSB_PWRGT_DISPLAY_MASK)))
+        abort(); /* the read would hang the bus */
+    other = 0;
+    return reg == PSB_MSVDX_CLOCKGATING ? &mock_vdc_clockgating : &other;
+}
+#define PSB_RVDC32(reg) ((void)dev_priv, *mock_vdc_reg(reg))
+#define PSB_WVDC32(value, reg) ((void)dev_priv, (void)(*mock_vdc_reg(reg) = (value)))
 #define PSB_INT_IDENTITY_R 0x20A4
 #define PSB_INT_MASK_R 0x20A8
 #define PSB_INT_ENABLE_R 0x20A0
@@ -628,83 +679,53 @@ static inline int dma_fence_signal(struct dma_fence *f)
     return 0;
 }
 
-/* The scheduler: the suite drives run_job, timedout_job and free_job itself.
- * Its thread is a park flag; its timeout work runs only as mock_tdr_inflight
- * (a timeout already running, which a synchronous cancel waits for). */
-struct task_struct {
-    bool parked;
-    unsigned parks, unparks;
-};
-static inline void kthread_park(struct task_struct *t)
+/* The scheduler (sched_mocks.h): the suite drives run_job, timedout_job and free_job itself. Its
+ * timeout work runs only as mock_tdr_inflight (a timeout already running, which a synchronous
+ * cancel waits for). */
+#include "../engine-mocks/sched_mocks.h"
+#if MOCK_SCHED_WQ
+static struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned flags, ...)
 {
-    if (t->parked)
-        abort(); /* a second park WARNs in the kernel */
-    t->parked = true;
-    t->parks++;
+    struct workqueue_struct *wq = calloc(1, sizeof(*wq));
+
+    (void)fmt;
+    if (wq)
+        wq->flags = flags;
+    return wq;
 }
-static inline void kthread_unpark(struct task_struct *t)
+static void destroy_workqueue(struct workqueue_struct *wq)
 {
-    t->parked = false;
-    t->unparks++;
+    if (wq->scheds)
+        abort(); /* a scheduler that submits here would use the freed queue */
+    free(wq);
 }
-struct drm_sched_backend_ops;
-struct drm_gpu_scheduler {
-    const struct drm_sched_backend_ops *ops;
-    spinlock_t job_list_lock;
-    struct list_head pending_list;
-    struct task_struct *thread, mock_thread;
-    struct delayed_work work_tdr;
-    wait_queue_head_t wake_up_worker;
-};
-struct drm_sched_fence {
-    struct dma_fence finished;
-};
-struct drm_sched_entity {
-    struct drm_gpu_scheduler *sched;
-};
-/* mock_parent and mock_cb: the hardware fence run_job returned and whether the
- * scheduler's callback on it (which signals finished) is still attached; a
- * case that lists a job sets them. */
-struct drm_sched_job {
-    struct drm_sched_fence *s_fence;
-    struct drm_gpu_scheduler *sched;
-    struct list_head list;
-    struct dma_fence *mock_parent;
-    bool mock_cb;
-};
-enum drm_gpu_sched_stat { DRM_GPU_SCHED_STAT_NONE, DRM_GPU_SCHED_STAT_NOMINAL };
+/* The scheduler's items only: they run at once. */
+static bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
+{
+    (void)wq;
+    if (w->disabled)
+        return false;
+    w->func(w);
+    return true;
+}
+#endif
 enum drm_sched_priority { DRM_SCHED_PRIORITY_NORMAL = 1 };
-struct drm_sched_backend_ops {
-    struct dma_fence *(*run_job)(struct drm_sched_job *);
-    enum drm_gpu_sched_stat (*timedout_job)(struct drm_sched_job *);
-    void (*free_job)(struct drm_sched_job *);
-};
 /* The job whose scheduler callback (drm_sched_job_done_cb) a case attached
- * to its hardware fence: signalling that fence signals the job's finished
- * fence while the callback is still attached. */
+ * to its hardware fence: signalling that fence, once, signals the job's
+ * finished fence. */
 static struct drm_sched_job *mock_cb_job;
-/* One look of the scheduler's thread (drm_sched_main), where a case sets mock_sched_thread, at each
- * wake: it frees the first pending job once that has finished, else takes the queued job, which
- * drm_sched_job_begin lists before run_job. The real thread looks again after each of those steps;
- * a case that needs no further wake after a step stands for the order where that second look came
- * before the change it checks. No timer: a case runs the timeout itself. */
-static struct drm_gpu_scheduler *mock_sched_thread;
+/* One look of the scheduler, where a case sets mock_sched_looks, at each wake: it frees the first
+ * pending job once that has finished, else takes the queued job, which drm_sched_job_begin lists
+ * before run_job. The real one looks again after each of those steps; a case that needs no further
+ * wake after a step stands for the order where that second look came before the change it checks.
+ * No timer: a case runs the timeout itself. */
+static struct drm_gpu_scheduler *mock_sched_looks;
 static struct drm_sched_job *mock_sched_queued;
-static void mock_sched_look(void);
-#define wake_up_interruptible(w) ((void)(w), mock_sched_look())
-static void mock_sched_done_cb(struct dma_fence *f)
+static void mock_sched_wake(struct drm_gpu_scheduler *s)
 {
-    if (mock_cb_job && mock_cb_job->mock_cb && mock_cb_job->mock_parent == f) {
-        dma_fence_signal(&mock_cb_job->s_fence->finished);
-        mock_sched_look();
-    }
-}
-static void mock_sched_look(void)
-{
-    struct drm_gpu_scheduler *s = mock_sched_thread;
     struct drm_sched_job *job;
 
-    if (!s)
+    if (s != mock_sched_looks || mock_sched_parked(s))
         return;
     if (!list_empty(&s->pending_list)) {
         job = list_first_entry(&s->pending_list, struct drm_sched_job, list);
@@ -714,33 +735,43 @@ static void mock_sched_look(void)
             return;
         }
     }
-    if (mock_sched_queued)
-        list_add_tail(&mock_sched_queued->list, &s->pending_list);
+    if (!mock_sched_queued || (u32)atomic_read(mock_sched_running(s)) >= mock_sched_bound(s))
+        return;
+    atomic_inc(mock_sched_running(s));
+    list_add_tail(&mock_sched_queued->list, &s->pending_list);
     mock_sched_queued = NULL;
 }
+static void mock_sched_done_cb(struct dma_fence *f)
+{
+    struct drm_sched_job *job = mock_cb_job;
+
+    if (!job || job->parent != f)
+        return;
+    mock_cb_job = NULL;
+    atomic_dec(mock_sched_running(job->sched));
+    dma_fence_signal(&job->s_fence->finished);
+    mock_sched_wake(job->sched);
+}
+static unsigned mock_sched_parks;
+static void mock_sched_parking(void)
+{
+    if (mock_raw_depth)
+        abort(); /* never waits under irq_lock */
+    mock_sched_parks++;
+}
 static unsigned mock_sched_cleanups;
-struct drm_sched_init_args {
-    const struct drm_sched_backend_ops *ops;
-    struct workqueue_struct *timeout_wq;
-    u32 credit_limit;
-    unsigned int hang_limit;
-    long timeout;
-    atomic_t *score;
-    const char *name;
-    struct device *dev;
-};
 static inline int drm_sched_init(struct drm_gpu_scheduler *s,
                                  const struct drm_sched_init_args *args)
 {
-    s->ops = args->ops;
+    mock_sched_setup(s, args);
     spin_lock_init(&s->job_list_lock);
-    INIT_LIST_HEAD(&s->pending_list);
-    s->thread = &s->mock_thread;
     return 0;
 }
 static inline void drm_sched_fini(struct drm_gpu_scheduler *s)
 {
-    (void)s;
+    if (!list_empty(&s->pending_list))
+        abort(); /* it frees no job */
+    mock_sched_end(s);
 }
 
 /* A timeout already running on system_wq when the case starts: it takes the
@@ -759,16 +790,57 @@ static void mock_tdr_run(void)
     mock_tdr_runs++;
     job = list_first_entry(&s->pending_list, struct drm_sched_job, list);
     list_del_init(&job->list);
-    s->ops->timedout_job(job);
+    mock_sched_timedout(s, job);
 }
 static void mock_tdr_cancel_sync(struct delayed_work *w)
 {
     if (mock_tdr_inflight && w == &mock_tdr_inflight->work_tdr)
         mock_tdr_run();
 }
+/* A submit's calls from the scheduler's job to the last BO's dependencies: the
+ * Nth from now fails (0: none). */
+static unsigned mock_step_fail_in;
+static int mock_step(void)
+{
+    return mock_step_fail_in && !--mock_step_fail_in ? -EINTR : 0;
+}
+/* A job's finished fence: allocated by its init, live from its arm on, gone
+ * with its last reference. */
+static unsigned mock_finished_live;
+static void mock_finished_free(struct dma_fence *f)
+{
+    mock_finished_live--;
+    free(container_of(f, struct drm_sched_fence, finished));
+}
+static const struct dma_fence_ops mock_finished_ops = {.release = mock_finished_free};
+static int mock_sched_job_init(struct drm_sched_job *job, struct drm_sched_entity *e)
+{
+    int ret = mock_step();
+
+    if (ret)
+        return ret;
+    job->sched = e->sched;
+    job->s_fence = calloc(1, sizeof(*job->s_fence));
+    if (!job->s_fence)
+        abort();
+    mock_finished_live++;
+    return 0;
+}
+static inline void drm_sched_job_arm(struct drm_sched_job *job)
+{
+    dma_fence_init(&job->s_fence->finished, &mock_finished_ops, NULL, 0, 0);
+}
 static inline void drm_sched_job_cleanup(struct drm_sched_job *job)
 {
-    (void)job;
+    struct dma_fence *finished = &job->s_fence->finished;
+
+    dma_fence_put(job->dependencies.dep);
+    job->dependencies.dep = NULL;
+    if (finished->refs)
+        dma_fence_put(finished);
+    else
+        mock_finished_free(finished); /* never armed */
+    job->s_fence = NULL;
     mock_sched_cleanups++;
 }
 static inline int drm_sched_entity_init(struct drm_sched_entity *e, enum drm_sched_priority p,
@@ -782,106 +854,182 @@ static inline void drm_sched_entity_destroy(struct drm_sched_entity *e)
 {
     (void)e;
 }
-static inline int drm_sched_job_init(struct drm_sched_job *job, struct drm_sched_entity *e,
-                                     void *owner)
-{
-    (void)owner;
-    job->sched = e->sched;
-    return 0;
-}
-static inline void drm_sched_job_arm(struct drm_sched_job *job)
-{
-    (void)job;
-}
+/* The last job pushed; a case runs and frees it. */
+static struct drm_sched_job *mock_sched_pushed;
 static inline void drm_sched_entity_push_job(struct drm_sched_job *job)
 {
-    (void)job;
+    mock_sched_pushed = job;
 }
+/* Takes the fence's reference, on failure too. */
 static inline int drm_sched_job_add_dependency(struct drm_sched_job *job, struct dma_fence *f)
 {
-    (void)job;
-    dma_fence_put(f);
-    return 0;
-}
-struct drm_gem_object;
-static inline int drm_sched_job_add_implicit_dependencies(struct drm_sched_job *job,
-                                                          struct drm_gem_object *obj, bool write)
-{
-    (void)job, (void)obj, (void)write;
+    int ret = mock_step();
+
+    if (ret) {
+        dma_fence_put(f);
+        return ret;
+    }
+    if (job->dependencies.dep)
+        abort(); /* room for one */
+    job->dependencies.dep = f;
     return 0;
 }
 
-/* GEM objects, reservations and syncobjs: the submit path, unused by the suite. */
-struct dma_resv {
-    int unused;
-};
+/* Reservations: whose lock is held (the slots and the dependencies are taken
+ * under it), the slots reserved, and the last fence added (its job's
+ * reference) with its usage. */
 enum dma_resv_usage { DMA_RESV_USAGE_WRITE, DMA_RESV_USAGE_READ };
+struct dma_resv {
+    bool locked;
+    unsigned slots;
+    const struct dma_fence *fence;
+    enum dma_resv_usage usage;
+};
 struct ww_acquire_ctx {
     int unused;
 };
 struct drm_gem_object {
-    struct dma_resv *resv;
-    int refs; /* the suite's: one per job holding it */
+    struct dma_resv *resv, _resv;
+    int refs;             /* the suite's: one per job holding it */
+    const u8 *bytes;      /* the suite's: what a read returns (NULL: it fails) */
+    bool waits_for_reads; /* the last job's implicit dependencies: as a write */
 };
+static unsigned mock_resv_locked;
 static inline int drm_gem_lock_reservations(struct drm_gem_object **objs, int count,
                                             struct ww_acquire_ctx *ctx)
 {
-    (void)objs, (void)count, (void)ctx;
-    return 0;
+    int i, ret = mock_step();
+
+    (void)ctx;
+    for (i = 0; !ret && i < count; i++) {
+        if (objs[i]->resv->locked)
+            abort(); /* an object listed twice */
+        objs[i]->resv->locked = true;
+        mock_resv_locked++;
+    }
+    return ret;
 }
 static inline void drm_gem_unlock_reservations(struct drm_gem_object **objs, int count,
                                                struct ww_acquire_ctx *ctx)
 {
-    (void)objs, (void)count, (void)ctx;
+    (void)ctx;
+    while (count--) {
+        if (!objs[count]->resv->locked)
+            abort();
+        objs[count]->resv->locked = false;
+        objs[count]->resv->slots = 0;
+        mock_resv_locked--;
+    }
 }
 static inline int dma_resv_reserve_fences(struct dma_resv *r, unsigned n)
 {
-    (void)r, (void)n;
-    return 0;
+    int ret = mock_step();
+
+    if (!r->locked)
+        abort();
+    if (!ret)
+        r->slots += n;
+    return ret;
 }
 static inline void dma_resv_add_fence(struct dma_resv *r, struct dma_fence *f,
                                       enum dma_resv_usage u)
 {
-    (void)r, (void)f, (void)u;
+    if (!r->locked || !r->slots--)
+        abort();
+    r->fence = f;
+    r->usage = u;
 }
+static inline int drm_sched_job_add_implicit_dependencies(struct drm_sched_job *job,
+                                                          struct drm_gem_object *obj, bool write)
+{
+    (void)job;
+    if (!obj->resv->locked)
+        abort();
+    obj->waits_for_reads = write;
+    return mock_step();
+}
+
+/* Syncobjs 1 and 2. */
 struct drm_syncobj {
-    int unused;
+    struct dma_fence *fence;
+    int refs;
 };
+static struct drm_syncobj mock_syncobjs[2];
 static inline struct drm_syncobj *drm_syncobj_find(struct drm_file *file, u32 handle)
 {
-    (void)file, (void)handle;
-    return NULL;
+    (void)file;
+    if (!handle || handle > ARRAY_SIZE(mock_syncobjs))
+        return NULL;
+    mock_syncobjs[handle - 1].refs++;
+    return &mock_syncobjs[handle - 1];
+}
+static inline void drm_syncobj_put(struct drm_syncobj *s)
+{
+    s->refs--;
 }
 static inline int drm_syncobj_find_fence(struct drm_file *file, u32 handle, u64 point, u64 flags,
                                          struct dma_fence **fence)
 {
-    (void)file, (void)handle, (void)point, (void)flags;
-    *fence = NULL;
-    return -ENOENT;
+    struct drm_syncobj *s = drm_syncobj_find(file, handle);
+
+    (void)point, (void)flags;
+    if (!s)
+        return -ENOENT;
+    *fence = dma_fence_get(s->fence);
+    drm_syncobj_put(s);
+    return *fence ? 0 : -EINVAL;
 }
 static inline void drm_syncobj_replace_fence(struct drm_syncobj *s, struct dma_fence *f)
 {
-    (void)s, (void)f;
-}
-static inline void drm_syncobj_put(struct drm_syncobj *s)
-{
-    (void)s;
+    dma_fence_get(f);
+    dma_fence_put(s->fence);
+    s->fence = f;
 }
 
-/* debugfs and seq_file: present, never shown by the suite. */
+/* debugfs and seq_file: the one file created, whose open names the show that
+ * prints into the seq_file's buffer. */
 struct seq_file {
     void *private;
+    size_t len;
+    char buf[2048];
 };
-struct inode;
-struct file;
-#define seq_printf(m, ...)                                                                         \
-    ((void)(m), (void)snprintf(mock_drm_line, sizeof(mock_drm_line), __VA_ARGS__))
-#define seq_puts(m, s) ((void)(m), (void)(s))
-#define DEFINE_SHOW_ATTRIBUTE(name) static const int name##_fops __attribute__((unused)) = 0
-static inline struct dentry *debugfs_create_file(const char *name, unsigned mode,
-                                                 struct dentry *parent, void *data, const int *fops)
+struct inode {
+    void *i_private;
+};
+struct file {
+    int (*show)(struct seq_file *m, void *unused);
+};
+struct file_operations {
+    int (*open)(struct inode *inode, struct file *file);
+};
+static inline void seq_printf(struct seq_file *m, const char *fmt, ...)
 {
-    (void)name, (void)mode, (void)parent, (void)data, (void)fops;
+    va_list ap;
+
+    va_start(ap, fmt);
+    m->len += (size_t)vsnprintf(m->buf + m->len, sizeof(m->buf) - m->len, fmt, ap);
+    va_end(ap);
+    if (m->len >= sizeof(m->buf))
+        abort();
+}
+#define seq_puts(m, s) seq_printf((m), "%s", (s))
+#define DEFINE_SHOW_ATTRIBUTE(name)                                                                \
+    static int name##_open(struct inode *inode, struct file *file)                                 \
+    {                                                                                              \
+        (void)inode;                                                                               \
+        file->show = name##_show;                                                                  \
+        return 0;                                                                                  \
+    }                                                                                              \
+    static const struct file_operations name##_fops = {.open = name##_open}
+static const char *mock_debugfs_name;
+static const struct file_operations *mock_debugfs_fops;
+static inline struct dentry *debugfs_create_file(const char *name, unsigned mode,
+                                                 struct dentry *parent, void *data,
+                                                 const struct file_operations *fops)
+{
+    (void)mode, (void)parent, (void)data;
+    mock_debugfs_name = name;
+    mock_debugfs_fops = fops;
     return NULL;
 }
 

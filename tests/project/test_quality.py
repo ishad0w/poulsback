@@ -311,6 +311,24 @@ class DeadAndStatic(Tree):
         self.assertEqual(hits["src/a.c:-Wmissing-prototypes"][0], 1)
         self.assertEqual(len(hits), 2)
 
+    def test_a_module_build_refuses_every_other_warning(self):
+        known = (
+            "  CC [M]  drm_plane.o\n"
+            "include/linux/wait.h:9:1: warning: declaration of 'x' shadows a local [-Wshadow]\n"
+            "v.c:9:1: warning: the frame size of 1116 bytes is larger [-Wframe-larger-than=]\n"
+            'WARNING: modpost: "drm_dev_put" [poulsback.ko] undefined!\n'
+        )
+        QUALITY.refuse_warnings(known)
+        for warning in (
+            "include/drm/drm_print.h:5:3: warning: format '%u' expects an int [-Wformat=]",
+            "psb_drv.c:7:2: warning: makes integer from pointer without a cast [-Wint-conversion]",
+            "psb_drv.c:9:2: warning: 'f' defined but not used [-Wunused-function]",
+            "engine.h:1:2: warning: 'a' defined but not used [-Wunused-const-variable=]",
+            "engine.c:1:2: warning: no option names this one",
+        ):
+            with self.subTest(warning), self.assertRaisesRegex(ValueError, "Compiler warnings"):
+                QUALITY.refuse_warnings(known + warning + "\n")
+
 
 class TextGates(Tree):
     def test_planted_long_function_and_file(self):
@@ -776,14 +794,16 @@ class SizeLiterals(Tree):
             QUALITY.load_debts(self.root)
 
     def test_own_linux_patch_additions_do_not_bypass_the_platform_gate(self):
-        self.write(
-            QUALITY.PATCH,
-            "--- a/display.c\n+++ b/display.c\n@@ -1 +1,2 @@\n"
-            "-old_width = 1280;\n+panel_height = 600;\n"
-            "+physical_base = 0xF0000000; /* HW-TEX-001 */\n",
-        )
+        patches = [QUALITY.PATCH, "kernel/linux/7.3/gma500.patch"]
+        for path in patches:
+            self.write(
+                path,
+                "--- a/display.c\n+++ b/display.c\n@@ -1 +1,2 @@\n"
+                "-old_width = 1280;\n+panel_height = 600;\n"
+                "+physical_base = 0xF0000000; /* HW-TEX-001 */\n",
+            )
         hits = QUALITY.collect(self.root, ["size-literals"], self.root, 1)["size-literals"]
-        self.assertEqual(list(hits), [QUALITY.PATCH + ":global:panel_height=600"])
+        self.assertEqual(sorted(hits), [p + ":global:panel_height=600" for p in patches])
         self.assertIn("line 5:", next(iter(hits.values()))[1])
 
     def test_new_hit_fails_collect_and_cannot_be_hidden_in_debts(self):
@@ -1204,12 +1224,31 @@ class Coverage(Tree):
         }
         self.assertEqual(len(coverage.excluded_debts(listed, exclusions)), 1)
         self.assertIn("kernel/t.h:glue", coverage.excluded_debts(listed, exclusions)[0])
+        names = [
+            n for files in coverage.EXCLUDED.values() for n in " ".join(files.values()).split()
+        ]
+        self.assertEqual(len(coverage.COVERAGE_EXCLUSIONS), len(names))  # one reason each
+        # Every exclusion is named here again, so that none joins the table unseen.
+        expected = {
+            "kernel/compat/poulsback_compat.h": """
+                bus_get_dev_root poulsback_set_pages poulsback_shrinker shrinker_free
+                vm_flags_set""",
+            "kernel/debug/poulsback_metrics.c": "metrics_open poulsback_engine_hang_open",
+            "kernel/debug/sgx535_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
+            "kernel/debug/sgx535_trace.h": "trace_sgx535_cached_lifecycle",
+            "kernel/display/poulsback_display_psb_source.c": "poulsback_display_psb_plane_init",
+            "kernel/display/poulsback_hdmi.c": "hdmi_connector_destroy hdmi_ddc_functionality",
+            "kernel/display/poulsback_overlay.c": "ovl_debugfs_open",
+            "kernel/linux/6.1/gma500.patch": """
+                gma_connector_destroy_state gma_connector_duplicate_state gma_connector_reset
+                gma_pm_notifier_register gma_pm_notifier_unregister psb_chip_sgx_power
+                psb_fbdev_clear psb_intel_sdvo_get_modes_body psb_master_drop psb_master_set
+                psb_msvdx_power psb_postclose psb_sgx_bases psb_sgx_has_island psb_sgx_island""",
+            "kernel/video/poulsback_video.c": "video_fence_driver",
+        }
         self.assertEqual(
             set(coverage.COVERAGE_EXCLUSIONS),
-            {
-                "kernel/debug/sgx535_debug.c:__SCT__tp_func_sgx535_cached_lifecycle",
-                "kernel/debug/sgx535_trace.h:trace_sgx535_cached_lifecycle",
-            },
+            {f"{path}:{name}" for path, names in expected.items() for name in names.split()},
         )
         self.assertIs(coverage.debts.__defaults__[0], coverage.COVERAGE_EXCLUSIONS)
 
@@ -1241,13 +1280,15 @@ class VendorStrings(Tree):
         self.write("src/test_a.c", 'const char *t = "EMGD";\n')
         self.write("tests/a.c", 'const char *t = "EMGD";\n')
         self.write("docs/a.md", '"EMGD"\n')
-        self.write(
-            QUALITY.PATCH,
-            '--- a/x.c\n+++ b/x.c\n@@ -1 +1,2 @@\n puts("EMGD");\n+puts("EMGD");\n',
-        )
+        patches = [QUALITY.PATCH, "kernel/linux/7.3/gma500.patch"]
+        for path in patches:
+            self.write(
+                path,
+                '--- a/x.c\n+++ b/x.c\n@@ -1 +1,2 @@\n puts("EMGD");\n+puts("EMGD");\n',
+            )
         self.assertEqual(
             sorted(self.hits()),
-            ["include/uapi/x.h:1", QUALITY.PATCH + ":5", "src/a.c:1-2", "src/a.c:9"],
+            ["include/uapi/x.h:1", *(p + ":5" for p in patches), "src/a.c:1-2", "src/a.c:9"],
         )
 
     def test_a_hit_fails_and_cannot_be_hidden_in_debts(self):
@@ -1311,13 +1352,14 @@ class Keep(Tree):
 
 class ModuleGate(Tree):
     """The module gate's prepared Linux tree is built once per digest of its inputs (archive,
-    config inputs and resolver, release, toolchain), and only the newest is kept; --kernel
+    config inputs and resolver, release, toolchain), and each series' newest is kept; --kernel
     belongs to check."""
 
     def setUp(self):
         super().setUp()
         self.config = self.write("k/config/i686.config", "CONFIG_X86_32=y\n")
         self.base = self.write("k/config/base.config", "CONFIG_X86_32=y\n")
+        self.common = self.write("k/config/common.fragment", "")
         self.fragment = self.write("k/config/i686.fragment", "")
         self.resolver = self.write("tools/kernel_config.py", "")
         self.gcc, self.commands, self.resolve_error = "1" * 64, [], None
@@ -1325,6 +1367,7 @@ class ModuleGate(Tree):
             "version": "6.1.193",
             "config": "config/i686.config",
             "config_base": "config/base.config",
+            "config_common": "config/common.fragment",
             "config_fragment": "config/i686.fragment",
             "archive": {"sha256": "a" * 64},
         }
@@ -1334,9 +1377,11 @@ class ModuleGate(Tree):
 
         self.builder = types.SimpleNamespace(
             kernel_source=types.SimpleNamespace(
-                load_lock=lambda: lock,
-                SOURCE_DIRECTORY=self.root / "k",
-                verified_archive=lambda inputs, output: (inputs / "linux.tar.xz", None),
+                CONFIG_INPUTS=("config", "config_base", "config_common", "config_fragment"),
+                all_series=lambda: ["6.1", "6.6"],
+                series_directory=lambda series: self.root / "k",
+                load_lock=lambda directory: lock,
+                verified_archive=lambda inputs, output, directory: (inputs / "linux.tar.xz", None),
                 extract_archive=extract,
                 checked_input=lambda inputs, item: None,
             ),
@@ -1361,9 +1406,9 @@ class ModuleGate(Tree):
         self.addCleanup(setattr, QUALITY, "logged", QUALITY.logged)
         QUALITY.logged = logged
 
-    def prepared(self):
+    def prepared(self, series="6.1"):
         tree, _ = QUALITY.prepared_linux(
-            self.builder, self.kernel_config, self.root, self.root / "cache", 2, {}
+            self.builder, self.kernel_config, self.root, self.root / "cache", 2, {}, series
         )
         return tree
 
@@ -1373,15 +1418,24 @@ class ModuleGate(Tree):
         self.assertEqual(self.prepared(), first)
         self.assertEqual(self.commands.count("modules_prepare"), 1)
         trees = [first]
-        for path in (self.config, self.base, self.fragment, self.resolver):
+        for path in (self.config, self.base, self.common, self.fragment, self.resolver):
             path.write_text(path.read_text() + "# changed\n")
             trees.append(self.prepared())
         self.gcc = "2" * 64
         trees.append(self.prepared())
-        self.assertEqual(self.commands.count("modules_prepare"), 6)
-        self.assertEqual(len(set(trees)), 6)
+        self.assertEqual(self.commands.count("modules_prepare"), 7)
+        self.assertEqual(len(set(trees)), 7)
         kept = [p.name for p in (self.root / "cache").iterdir() if p.name.startswith("linux-")]
         self.assertEqual(kept, [trees[-1].name])
+
+    def test_each_series_keeps_its_own_tree(self):
+        (self.root / "cache").mkdir()
+        (self.root / "cache/linux-prepared-5.10-0").mkdir()
+        trees = [self.prepared(series) for series in ("6.1", "6.6", "6.1", "6.6")]
+        self.assertEqual(self.commands.count("modules_prepare"), 2)
+        self.assertEqual(trees[:2], trees[2:])
+        kept = sorted(p for p in (self.root / "cache").iterdir() if p.is_dir())
+        self.assertEqual(kept, sorted(trees[:2]))
 
     def test_a_failed_resolution_leaves_no_tree(self):
         self.resolve_error = "The configured Linux tree is not 6.1.193-poulsback"

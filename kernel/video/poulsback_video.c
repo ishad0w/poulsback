@@ -5,10 +5,12 @@
 #include "msvdx_proto.h"
 #include "msvdx_validate.h"
 #include "poulsback_bo.h"
+#include "poulsback_compat.h"
 #include "poulsback_errsite.h"
 #include "poulsback_file.h"
 #include "poulsback_msvdx_hw.h"
 #include "poulsback_msvdx_regs.h"
+#include "poulsback_sched_compat.h"
 #include "poulsback_video_uapi.h"
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
@@ -16,7 +18,6 @@
 #include "psb_intel_reg.h"
 #include "sgx535_debug.h"
 
-#include <asm/unaligned.h>
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -93,7 +94,7 @@ enum video_state { VIDEO_DOWN = 0, VIDEO_PRESENT, VIDEO_READY, VIDEO_WEDGED };
 struct poulsback_video;
 
 /* `ref`: the file's own and one for each charged job until its release. The close flushes and
- * finishes the entity, but drm_sched_main still completes entity_idle after the run_job of a popped
+ * finishes the entity, but the scheduler still completes entity_idle after the run_job of a popped
  * last job, and a dependency callback may still read the entity under its fence lock, so the memory
  * goes after the last job, through RCU. */
 struct poulsback_video_file {
@@ -896,7 +897,7 @@ static struct dma_fence *video_run_job(struct drm_sched_job *sched_job)
 	struct poulsback_video *v;
 	int ret;
 
-	/* Serialized on the single drm_sched kthread; never takes video_lock
+	/* Serialized by the scheduler; never takes video_lock
 	 * so the park under video_lock (video_sched_park) cannot deadlock. */
 	v = rcu_dereference_protected(video, true);
 	if (!v || READ_ONCE(v->state) != VIDEO_READY)
@@ -1095,20 +1096,8 @@ static void video_dump_timeout_locked(struct poulsback_video *v)
 	video_log_timeout_state(v, r[2]);
 }
 
-/* The scheduler's timeout work took the job off the pending list: back on it, so that free_job
- * runs, which keeps a held job's resources. */
-static enum drm_gpu_sched_stat video_timeout_requeue(struct drm_sched_job *sched_job)
-{
-	struct drm_gpu_scheduler *sched = sched_job->sched;
-
-	spin_lock(&sched->job_list_lock);
-	list_add(&sched_job->list, &sched->pending_list);
-	spin_unlock(&sched->job_list_lock);
-	/* its done fence may have woken the thread while it was off the list */
-	wake_up_interruptible(&sched->wake_up_worker);
-	return DRM_GPU_SCHED_STAT_NOMINAL;
-}
-
+/* Every timeout but one after the teardown requeues its job, so that free_job runs, which keeps a
+ * held job's resources. */
 static enum drm_gpu_sched_stat video_timedout_job(struct drm_sched_job *sched_job)
 {
 	struct poulsback_video_job *job = container_of(sched_job, struct poulsback_video_job, base);
@@ -1120,13 +1109,13 @@ static enum drm_gpu_sched_stat video_timedout_job(struct drm_sched_job *sched_jo
 	v = rcu_dereference(video);
 	if (!v) {
 		rcu_read_unlock();
-		return DRM_GPU_SCHED_STAT_NOMINAL;
+		return DRM_GPU_SCHED_STAT_RESET;
 	}
 	spin_lock_irqsave(&v->irq_lock, flags);
 	if (v->state == VIDEO_WEDGED) {
 		spin_unlock_irqrestore(&v->irq_lock, flags);
 		rcu_read_unlock();
-		return video_timeout_requeue(sched_job);
+		return poulsback_sched_requeue(sched_job);
 	}
 	/* An event no interrupt delivered (video_watch_work). For the job the unit runs, the active
 	 * one or a CMD_FAILED's picture whose HW_PANIC has not come, the status is serviced as the
@@ -1147,7 +1136,7 @@ static enum drm_gpu_sched_stat video_timedout_job(struct drm_sched_job *sched_jo
 			if (v->state == VIDEO_WEDGED) {
 				spin_unlock_irqrestore(&v->irq_lock, flags);
 				rcu_read_unlock();
-				return video_timeout_requeue(sched_job);
+				return poulsback_sched_requeue(sched_job);
 			}
 		}
 	}
@@ -1161,14 +1150,14 @@ static enum drm_gpu_sched_stat video_timedout_job(struct drm_sched_job *sched_jo
 	if (v->active_job != job || (job->done && dma_fence_is_signaled(job->done))) {
 		spin_unlock_irqrestore(&v->irq_lock, flags);
 		rcu_read_unlock();
-		return video_timeout_requeue(sched_job);
+		return poulsback_sched_requeue(sched_job);
 	}
 	if (!dumped)
 		video_dump_timeout_locked(v);
 	video_wedge_locked(v, POULSBACK_ERRSITE(-ETIMEDOUT));
 	spin_unlock_irqrestore(&v->irq_lock, flags);
 	rcu_read_unlock();
-	return video_timeout_requeue(sched_job);
+	return poulsback_sched_requeue(sched_job);
 }
 
 static const struct drm_sched_backend_ops video_sched_ops = {
@@ -1653,13 +1642,8 @@ static struct poulsback_video *video_ensure_init(struct drm_device *dev, bool no
 	if (v->state == VIDEO_PRESENT) {
 		bool hw_touched = false;
 		if (!v->sched_ready) {
-			ret = drm_sched_init(&v->sched, &(struct drm_sched_init_args){
-								.ops = &video_sched_ops,
-								.credit_limit = 1,
-								.timeout = VIDEO_JOB_TIMEOUT,
-								.name = "poulsback-video",
-								.dev = dev->dev,
-							});
+			ret = poulsback_sched_init(&v->sched, &video_sched_ops, 1,
+						   VIDEO_JOB_TIMEOUT, "poulsback-video", dev->dev);
 			if (ret) {
 				mutex_unlock(&video_lock);
 				return ERR_PTR(POULSBACK_ERRSITE(ret));
@@ -2009,7 +1993,7 @@ static int video_push_job(struct poulsback_video_file *vf, struct poulsback_vide
 
 	if (out_syncobj && !out)
 		return POULSBACK_REFUSE(-ENOENT);
-	ret = drm_sched_job_init(&job->base, &vf->entity, file);
+	ret = poulsback_sched_job_init(&job->base, &vf->entity, file);
 	if (!ret) {
 		ret = video_attach_deps(job, file, in_syncobj, &acquire);
 		if (ret)
@@ -2266,13 +2250,13 @@ int poulsback_video_vm_unmapped(struct poulsback_vm *vm)
 	return ret;
 }
 
-/* The thread first, so that nothing arms the timeout again, then the timeout work. Not
+/* The scheduler first, so that nothing arms the timeout again, then the timeout work. Not
  * drm_sched_stop: its walk takes the running job's done callback while a timeout that already runs
  * may take that job off the pending list and wedge; drm_sched_start then never sees the job, and
  * its finished fence never signals. Parked, every job keeps its callback and its place. */
 static void video_sched_park(struct poulsback_video *v)
 {
-	kthread_park(v->sched.thread);
+	poulsback_sched_park(&v->sched);
 	cancel_delayed_work_sync(&v->sched.work_tdr);
 	v->quiesced = true;
 }
@@ -2280,7 +2264,7 @@ static void video_sched_park(struct poulsback_video *v)
 static void video_sched_unpark(struct poulsback_video *v)
 {
 	v->quiesced = false;
-	kthread_unpark(v->sched.thread);
+	poulsback_sched_unpark(&v->sched);
 }
 
 static int video_quiesce_locked(struct poulsback_video *v)
@@ -2348,6 +2332,10 @@ bool poulsback_video_unload(struct drm_device *dev)
 		synchronize_irq(to_pci_dev(dev->dev)->irq);
 	mutex_unlock(&video_lock);
 
+	/* The parked scheduler frees no job, and no timeout runs that could put one back: the last
+	 * finished one goes here. */
+	if (!ret && v->sched_ready)
+		poulsback_sched_reap(&v->sched);
 	rcu_barrier();
 	/* A killed client's queued jobs are released by the scheduler's kill work
 	 * after its close; their file states go with the last of them. */
@@ -2376,7 +2364,7 @@ bool poulsback_video_unload(struct drm_device *dev)
 		return false;
 	}
 	if (v->sched_ready) {
-		drm_sched_fini(&v->sched);
+		poulsback_sched_fini(&v->sched, true);
 		v->sched_ready = false;
 	}
 	poulsback_msvdx_hw_unmap(dev, &v->hw, false);

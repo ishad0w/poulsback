@@ -100,6 +100,35 @@ static void fail(const char *what)
     failures++;
 }
 
+/* --- Bitmaps (linux/types.h, bitmap.h, bitops.h), in words of the build's long ---- */
+
+#define BITS_PER_LONG (8 * sizeof(long))
+#define BITS_TO_LONGS(bits) (((bits) + BITS_PER_LONG - 1) / BITS_PER_LONG)
+#define DECLARE_BITMAP(name, bits) unsigned long name[BITS_TO_LONGS(bits)]
+static bool test_bit(unsigned int bit, const unsigned long *map)
+{
+    return map[bit / BITS_PER_LONG] >> bit % BITS_PER_LONG & 1;
+}
+static void __set_bit(unsigned int bit, unsigned long *map)
+{
+    map[bit / BITS_PER_LONG] |= BIT(bit % BITS_PER_LONG);
+}
+static void bitmap_zero(unsigned long *map, unsigned int bits)
+{
+    memset(map, 0, BITS_TO_LONGS(bits) * sizeof(long));
+}
+/* OBJECT, the bytes of the map where the compiler knows them (its own array, not the structure
+ * around it), must hold every word of BITS. */
+static void bitmap_bound(size_t object, unsigned int bits)
+{
+    if (object < BITS_TO_LONGS(bits) * sizeof(long))
+        fail("a bit operation leaves its bitmap");
+}
+#define BITMAP_BOUND(map, bits) bitmap_bound(__builtin_object_size((map), 1), (bits))
+#define test_bit(bit, map) (BITMAP_BOUND(map, (bit) + 1), (test_bit)((bit), (map)))
+#define __set_bit(bit, map) (BITMAP_BOUND(map, (bit) + 1), (__set_bit)((bit), (map)))
+#define bitmap_zero(map, bits) (BITMAP_BOUND(map, bits), (bitmap_zero)((map), (bits)))
+
 /* Consecutive palette writes, or reads, of one pipe print as one line with an
  * FNV-1a hash of the words. */
 static struct {
@@ -323,6 +352,11 @@ struct drm_crtc_state {
     struct drm_pending_vblank_event *event;
     struct drm_crtc_commit *commit;
 };
+#if LINUX_SERIES >= 703
+#define drm_atomic_commit drm_atomic_state
+#define drm_atomic_commit_get drm_atomic_state_get
+#define drm_atomic_commit_put drm_atomic_state_put
+#endif
 struct drm_atomic_state;
 /* drm_modes.h's mode status values the source returns. */
 enum drm_mode_status {
@@ -353,8 +387,9 @@ struct drm_property {
     int tag;
     const char *name;
 };
-/* drm_mode_object.h: a connector's properties and their stored values. */
-#define DRM_OBJECT_MAX_PROPERTY 4
+/* drm_mode_object.h: a connector's properties and their stored values. The bound is 24 before 6.12
+ * and more than an i386 word has bits from there on. */
+#define DRM_OBJECT_MAX_PROPERTY 64
 struct drm_object_properties {
     int count;
     struct drm_property *properties[DRM_OBJECT_MAX_PROPERTY];
@@ -368,6 +403,7 @@ struct drm_device {
         u32 cursor_width, cursor_height;
     } mode_config;
     int event_lock;
+    struct drm_fb_helper *fb_helper;
 };
 struct drm_crtc {
     struct drm_device *dev;
@@ -571,8 +607,8 @@ struct drm_psb_private {
 #define to_gma_connector(c) (&(c)->gma)
 #define to_gma_connector_state(x) container_of(x, struct gma_connector_state, base)
 #define for_each_set_bit(bit, addr, size)                                                          \
-    for ((bit) = 0; (bit) < (size); (bit)++)                                                       \
-    for_each_if(*(addr) & BIT(bit))
+    for (BITMAP_BOUND(addr, size), (bit) = 0; (bit) < (size); (bit)++)                             \
+    for_each_if(test_bit((bit), (addr)))
 #define to_gma_encoder(e) container_of((e), struct gma_encoder, base)
 #define to_psb_gem_object(o) container_of((o), struct psb_gem_object, base)
 static bool model_mrst;
@@ -720,6 +756,8 @@ static u32 reg_read(struct drm_device *dev, u32 where)
 static void reg_write(struct drm_device *dev, u32 where, u32 value)
 {
     char name[32];
+    if ((where == PIPEASTAT || where == PIPEBSTAT) && !to_drm_psb_private(dev)->irqmask_lock)
+        fail("PIPExSTAT written outside irqmask_lock");
     if (where == PFIT_CONTROL) {
         if (*slot(model_mrst ? PIPEACONF : PIPEBCONF) & PIPEACONF_ENABLE)
             fail("PFIT_CONTROL written while panel pipe is enabled");
@@ -987,8 +1025,12 @@ static void drm_crtc_vblank_on(struct drm_crtc *crtc)
 {
     event("vblank-on", to_gma_crtc(crtc)->pipe);
 }
+/* DRM's clock for a pipe's vblank times: vblank_off clears it, the timestamping constants set
+ * it; from 6.6 on a commit without a mode set that finds it clear warns (set_fence_deadline). */
+static bool vblank_clock[2];
 static void drm_crtc_vblank_off(struct drm_crtc *crtc)
 {
+    vblank_clock[to_gma_crtc(crtc)->pipe] = false;
     event("vblank-off", to_gma_crtc(crtc)->pipe);
 }
 
@@ -1299,7 +1341,12 @@ static int drm_atomic_helper_check_modeset(struct drm_device *drm, struct drm_at
 static int psb_intel_cursor_atomic_check(struct drm_plane *plane, struct drm_atomic_state *s);
 static int psb_intel_cursor_prepare_fb(struct drm_plane *plane, struct drm_plane_state *ps);
 static void psb_intel_cursor_cleanup_fb(struct drm_plane *plane, struct drm_plane_state *ps);
+#if LINUX_SERIES >= 618
+static int psb_intel_cursor_async_check(struct drm_plane *plane, struct drm_atomic_state *s,
+                                        bool flip);
+#else
 static int psb_intel_cursor_async_check(struct drm_plane *plane, struct drm_atomic_state *s);
+#endif
 static void psb_intel_cursor_async_update(struct drm_plane *plane, struct drm_atomic_state *s);
 int poulsback_display_psb_prepare_fb(struct drm_plane *plane, struct drm_plane_state *ps);
 static int drm_atomic_helper_check_planes(struct drm_device *drm, struct drm_atomic_state *s)
@@ -1326,7 +1373,13 @@ static int drm_atomic_helper_async_check(struct drm_device *drm, struct drm_atom
     if (n != 1 || !s->planes[at].new_state->crtc ||
         s->planes[at].old_state->crtc != s->planes[at].new_state->crtc)
         return -22;
-    return at < 2 ? -22 : psb_intel_cursor_async_check(s->planes[at].ptr, s);
+    if (at < 2)
+        return -22;
+#if LINUX_SERIES >= 618
+    return psb_intel_cursor_async_check(s->planes[at].ptr, s, false);
+#else
+    return psb_intel_cursor_async_check(s->planes[at].ptr, s);
+#endif
 }
 static void drm_atomic_helper_async_commit(struct drm_device *drm, struct drm_atomic_state *s)
 {
@@ -1417,16 +1470,28 @@ static void drm_atomic_helper_commit_hw_done(struct drm_atomic_state *s)
         if (s->crtcs[i].ptr && s->crtcs[i].new_state->event)
             fail("an event left at hw_done");
 }
-/* The new state before the swap (or in place), else the old (2897-2920). */
+/* The old state. 6.1's took the new one before the swap (or in place), which is
+ * drm_atomic_helper_unprepare_planes's from 6.6 on. */
 static void drm_atomic_helper_cleanup_planes(struct drm_device *drm, struct drm_atomic_state *s)
 {
     unsigned int i;
     for (i = 2; i < 4; i++)
         if (s->planes[i].ptr)
             psb_intel_cursor_cleanup_fb(s->planes[i].ptr,
-                                        s->planes[i].old_state == s->planes[i].ptr->state
+                                        LINUX_SERIES < 606 &&
+                                                s->planes[i].old_state == s->planes[i].ptr->state
                                             ? s->planes[i].new_state
                                             : s->planes[i].old_state);
+}
+/* The planes a commit prepared and does not swap in, or an update in place replaced; inline: not
+ * every series has a caller of it, nor of each helper below that is inline. */
+static inline void drm_atomic_helper_unprepare_planes(struct drm_device *drm,
+                                                      struct drm_atomic_state *s)
+{
+    unsigned int i;
+    for (i = 2; i < 4; i++)
+        if (s->planes[i].ptr)
+            psb_intel_cursor_cleanup_fb(s->planes[i].ptr, s->planes[i].new_state);
 }
 static unsigned int cleanup_done_calls;
 static void drm_atomic_helper_commit_cleanup_done(struct drm_atomic_state *s)
@@ -1437,6 +1502,7 @@ static void drm_atomic_helper_commit_cleanup_done(struct drm_atomic_state *s)
 static void drm_calc_timestamping_constants(struct drm_crtc *crtc,
                                             const struct drm_display_mode *mode)
 {
+    vblank_clock[to_gma_crtc(crtc)->pipe] = true;
     event("timestamp-constants", to_gma_crtc(crtc)->pipe);
 }
 static void drm_atomic_helper_calc_timestamping_constants(struct drm_atomic_state *s)
@@ -1576,8 +1642,8 @@ static bool warn_expected;
     } while (0)
 #define wmb() mark("wmb")
 #define msleep(ms) event("msleep", (ms))
-#define spin_lock_irqsave(lock, flags) ((void)(lock), local_irq_save(flags))
-#define spin_unlock_irqrestore(lock, flags) ((void)(lock), local_irq_restore(flags))
+#define spin_lock_irqsave(lock, flags) ((void)++*(lock), local_irq_save(flags))
+#define spin_unlock_irqrestore(lock, flags) ((void)--*(lock), local_irq_restore(flags))
 #define drm_info(drm, ...) message(__VA_ARGS__)
 #define drm_err(drm, ...) message(__VA_ARGS__)
 #define drm_err_once(drm, ...) message(__VA_ARGS__)
@@ -1827,7 +1893,7 @@ static bool dma_resv_test_signaled(struct dma_resv *resv, enum dma_resv_usage us
         return dma_fence_children_signaled(&resv_writers_array);
     return usage != DMA_RESV_USAGE_WRITE || !resv_write_fence || resv_write_fence->signaled;
 }
-static void dma_fence_enable_sw_signaling(struct dma_fence *fence)
+static void dma_fence_enable_signaling(struct dma_fence *fence)
 {
     fence->enabled = true;
 }
@@ -1877,9 +1943,9 @@ static u64 dma_fence_context_alloc(unsigned num)
 }
 /* An array of a client's IN fence and a kernel fence: none in these scenarios. */
 static struct dma_fence_array *dma_fence_array_create(int num, struct dma_fence **fences,
-                                                      u64 context, unsigned seqno, bool any)
+                                                      u64 context, unsigned seqno)
 {
-    (void)num, (void)fences, (void)context, (void)seqno, (void)any;
+    (void)num, (void)fences, (void)context, (void)seqno;
     fail("an IN fence beside a kernel fence, which no scenario sets");
     return NULL;
 }
@@ -2066,7 +2132,20 @@ static vm_fault_t vmf_insert_pfn(struct vm_area_struct *vma, unsigned long addr,
 #define VM_DONTDUMP 0x4000000UL
 #define PGPROT_WC 0x10000000UL
 #define PGPROT_DECRYPTED 0x20000000UL
-static bool is_cow_mapping(unsigned long flags)
+static inline void vm_flags_set(struct vm_area_struct *vma, unsigned long flags)
+{
+    vma->vm_flags |= flags;
+}
+static inline bool vma_is_cow_mapping(const struct vm_area_struct *vma)
+{
+    return (vma->vm_flags & (VM_SHARED | VM_MAYWRITE)) == VM_MAYWRITE;
+}
+static inline unsigned long linear_page_delta(const struct vm_area_struct *vma,
+                                              unsigned long address)
+{
+    return (address - vma->vm_start) >> PAGE_SHIFT;
+}
+static inline bool is_cow_mapping(unsigned long flags)
 {
     return (flags & (VM_SHARED | VM_MAYWRITE)) == VM_MAYWRITE;
 }
@@ -2143,6 +2222,11 @@ static int set_pages_array_wb(struct page **pages, int count)
     (void)pages;
     event("set wb", count);
     return pages_wb_error;
+}
+static inline int poulsback_set_pages(struct page **pages, int count,
+                                      int (*set)(struct page **, int))
+{
+    return set(pages, count);
 }
 static int poulsback_gem_hold_locked(struct psb_gem_object *pobj, int error)
 {
@@ -2452,9 +2536,17 @@ static int psb_intel_sdvo_set_property(struct drm_connector *connector,
     printf("sdvo set_property value %llu\n", (unsigned long long)val);
     return sdvo_set_result;
 }
+#if LINUX_SERIES >= 612
+static bool restore_forced;
+static void drm_fb_helper_restore_fbdev_mode_unlocked(struct drm_fb_helper *helper, bool force)
+{
+    (void)helper;
+    restore_forced = force;
+#else
 static void drm_fb_helper_lastclose(struct drm_device *dev)
 {
     (void)dev;
+#endif
     flush_palette();
     printf("fb helper lastclose after %u modeset lock-alls\n", lock_all_calls - lock_all_base);
 }
@@ -2641,14 +2733,36 @@ static struct psb_intel_sdvo_connector *to_psb_intel_sdvo_connector(struct drm_c
 {
     return &container_of(connector, struct sdvo_connector_model, connector)->sdvo;
 }
+#if LINUX_SERIES >= 606
+struct drm_client_dev {
+    struct drm_device *dev;
+};
+#include "fbdev-c.current.inc"
+#else
 #include "psb_drv-c.current.inc"
+#endif
+static void last_close(struct drm_device *dev)
+{
+#if LINUX_SERIES >= 606
+    struct drm_client_dev client = {.dev = dev};
+    if (psb_fbdev_client_restore(&client
+#if LINUX_SERIES >= 612
+                                 ,
+                                 false
+#endif
+                                 ))
+        fail("the last close's restore");
+#else
+    psb_lastclose(dev);
+#endif
+}
 
 /* gma500's PIPExSTAT helpers and pipe event handler (psb_irq.c), on the
- * register model; the handler's vblank path is not taken here. */
+ * register model. */
 #define PSB_RVDC32(offset) reg_read(&dev_priv->dev, (offset))
 #define PSB_WVDC32(value, offset) reg_write(&dev_priv->dev, (offset), (value))
-#define spin_lock(lock) ((void)(lock))
-#define spin_unlock(lock) ((void)(lock))
+#define spin_lock(lock) ((void)++*(lock))
+#define spin_unlock(lock) ((void)--*(lock))
 #define BUG()                                                                                      \
     do {                                                                                           \
         fail("BUG()");                                                                             \
@@ -2656,7 +2770,9 @@ static struct psb_intel_sdvo_connector *to_psb_intel_sdvo_connector(struct drm_c
     } while (0)
 static void drm_handle_vblank(struct drm_device *dev, unsigned int pipe)
 {
-    (void)dev;
+    /* DRM's timestamp query takes it (psb_intel_crtc_get_scanout_position). */
+    if (to_drm_psb_private(dev)->irqmask_lock)
+        fail("a vblank handled under irqmask_lock");
     event("drm_handle_vblank", (long)pipe);
 }
 #include "psb_irq-c.current.inc"
@@ -3161,7 +3277,8 @@ static void add_connector(struct drm_atomic_state *s, unsigned int index)
     s->connectors[index].old_state = connector->state;
     /* gma_connector_duplicate_state: a duplicate sets no property. */
     s->connectors[index].new_state = copy(connector->state, sizeof(struct gma_connector_state));
-    to_gma_connector_state(s->connectors[index].new_state)->set = 0;
+    bitmap_zero(to_gma_connector_state(s->connectors[index].new_state)->set,
+                DRM_OBJECT_MAX_PROPERTY);
 }
 /* drm_atomic_commit: the driver's check, then its commit; the states that
  * lose are dropped, and every event the commit set up must have been sent.
@@ -6678,6 +6795,8 @@ static void atomic_unstopped_tail_writes(const struct panel *panel)
             fail("a cursor reached a held owner's pipe after its failed stop");
         else if (strstr(tail, "W PP_CONTROL") || strstr(tail, "W LVDS"))
             fail("the panel's DPMS reached a held owner's pipe after its failed stop");
+        else if (!vblank_clock[1])
+            fail("a failed stop left the held owner's pipe without its vblank clock");
         free(log);
         if (!k) {
             /* Later cursor requests on the held pipe: X's legacy move (the
@@ -7935,7 +8054,7 @@ static void atomic_checks(void)
 #define DRM_MODE_FB_MODIFIERS (1 << 1)
 struct drm_mode_fb_cmd2 {
     u32 width, height, pixel_format, flags;
-    u32 pitches[4], offsets[4];
+    u32 handles[4], pitches[4], offsets[4];
     u64 modifier[4];
 };
 static const struct drm_format_info *drm_get_format_info(struct drm_device *dev,
@@ -7945,6 +8064,9 @@ static const struct drm_format_info *drm_get_format_info(struct drm_device *dev,
     return cmd->pixel_format == DRM_FORMAT_XRGB8888 ? &xrgb8888 : NULL;
 }
 static void drm_helper_mode_fill_fb_struct(struct drm_device *dev, struct drm_framebuffer *fb,
+#if LINUX_SERIES >= 618
+                                           const struct drm_format_info *info,
+#endif
                                            const struct drm_mode_fb_cmd2 *cmd)
 {
     fb->dev = dev;
@@ -7984,7 +8106,62 @@ static struct drm_property *drm_property_create_enum(struct drm_device *dev, u32
     created_enum_count = num_values;
     return &created_scaling;
 }
+#if LINUX_SERIES >= 703
+/* The object of the client's handle, the core's framebuffer after gma500's checks. */
+static struct drm_gem_object *addfb_object;
+static struct drm_framebuffer *addfb_framebuffer;
+static struct drm_gem_object *drm_gem_object_lookup(struct drm_file *file, u32 handle)
+{
+    (void)file, (void)handle;
+    return addfb_object;
+}
+static void drm_gem_object_put(struct drm_gem_object *obj)
+{
+    if (obj != addfb_object)
+        fail("another object's reference put");
+}
+static bool poulsback_framebuffer_yuv(u32 format)
+{
+    return format != DRM_FORMAT_XRGB8888;
+}
+static struct drm_framebuffer *poulsback_framebuffer_create(struct drm_device *dev,
+                                                            struct drm_gem_object *obj,
+                                                            const struct drm_mode_fb_cmd2 *cmd)
+{
+    (void)dev, (void)obj, (void)cmd;
+    fail("a legacy framebuffer made a typed one");
+    return NULL;
+}
+static struct drm_framebuffer *
+drm_gem_fb_create_with_funcs(struct drm_device *dev, struct drm_file *file,
+                             const struct drm_format_info *info, const struct drm_mode_fb_cmd2 *cmd,
+                             const struct drm_framebuffer_funcs *funcs)
+{
+    (void)file;
+    drm_helper_mode_fill_fb_struct(dev, addfb_framebuffer, info, cmd);
+    addfb_framebuffer->obj[0] = addfb_object;
+    return drm_framebuffer_init(dev, addfb_framebuffer, funcs) ? ERR_PTR(-EINVAL)
+                                                               : addfb_framebuffer;
+}
+#endif
 #include "framebuffer-c.current.inc"
+
+/* The legacy ADDFB2 of CMD over OBJECT into FB. */
+static int addfb(struct drm_framebuffer *fb, const struct drm_mode_fb_cmd2 *cmd,
+                 struct drm_gem_object *object)
+{
+#if LINUX_SERIES >= 703
+    addfb_object = object;
+    addfb_framebuffer = fb;
+    struct drm_framebuffer *made =
+        psb_user_framebuffer_create(&owner.dev, NULL, drm_get_format_info(&owner.dev, cmd), cmd);
+    return IS_ERR(made) ? (int)PTR_ERR(made) : 0;
+#elif LINUX_SERIES >= 618
+    return psb_framebuffer_init(&owner.dev, fb, drm_get_format_info(&owner.dev, cmd), cmd, object);
+#else
+    return psb_framebuffer_init(&owner.dev, fb, cmd, object);
+#endif
+}
 
 /* IGT kms_addfb_basic's refusals on a 1024x768 XRGB8888 dumb object of
  * exactly 768 lines at pitch 4096, and kms_invalid_mode's clocks on pipe B. */
@@ -8001,7 +8178,7 @@ static void legacy_addfb(const char *name, u32 height, u32 pitch, u32 offset, u3
                                    .modifier = {modifier}};
     struct drm_framebuffer fb = {0};
     flush_palette();
-    printf("addfb %s: %d\n", name, psb_framebuffer_init(&owner.dev, &fb, &cmd, &object));
+    printf("addfb %s: %d\n", name, addfb(&fb, &cmd, &object));
 }
 /* On Poulsbo the legacy primary's DSPBASE is the object's GTT offset plus
  * the framebuffer's plane offset plus the pan, so the plane's first pixel is shown;
@@ -8180,6 +8357,7 @@ static void psb_mmu_free_pagedir(struct psb_mmu_pd *pd);
     (kmalloc_fails ? (kmalloc_fails = false, (void *)NULL) : mmu_alloc(size))
 #define vfree(p) mmu_free(p)
 #define __free_page(p) mmu_free(p)
+#define kmalloc_obj(object) kmalloc(sizeof(object), GFP_KERNEL)
 #include "mmu-c.current.inc"
 #undef kmalloc
 #undef kfree
@@ -8640,13 +8818,13 @@ static void connector_checks(void)
            psb_intel_lvds_atomic_set_property(connector, &state.base, &foreign, 5));
     for (i = 0; i < 5; i++) {
         printf("=== lvds set scaling mode %u\n", i);
-        state.set = 0;
+        bitmap_zero(state.set, DRM_OBJECT_MAX_PROPERTY);
         ret = psb_intel_lvds_atomic_set_property(connector, &state.base, &scaling, i);
-        printf("set: ret %d staged %d stored %llu\n", ret, state.set ? (int)state.values[0] : -1,
-               props.values[0]);
+        printf("set: ret %d staged %d stored %llu\n", ret,
+               test_bit(0, state.set) ? (int)state.values[0] : -1, props.values[0]);
     }
     printf("=== lvds set backlight, then the commit's apply\n");
-    state.set = 0;
+    bitmap_zero(state.set, DRM_OBJECT_MAX_PROPERTY);
     ret = psb_intel_lvds_atomic_set_property(connector, &state.base, &backlight, 55);
     value = 0x77;
     gma_connector_atomic_get_property(connector, &state.base, &backlight, &value);
@@ -8659,7 +8837,7 @@ static void connector_checks(void)
         printf("applied: ret %d stored %llu\n", ret, props.values[1]);
     }
     printf("=== lvds set other stored property\n");
-    state.set = 0;
+    bitmap_zero(state.set, DRM_OBJECT_MAX_PROPERTY);
     ret = psb_intel_lvds_atomic_set_property(connector, &state.base, &other, 9);
     printf("set: ret %d stored %llu\n", ret, props.values[2]);
     for (i = 0; i < 2; i++) {
@@ -8669,7 +8847,7 @@ static void connector_checks(void)
         sdvo_set_property_seen = NULL;
         sdvo_set_connector_seen = NULL;
         vga_connector.base.properties = &props;
-        state.set = 0;
+        bitmap_zero(state.set, DRM_OBJECT_MAX_PROPERTY);
         ret = psb_intel_sdvo_atomic_set_property(&vga_connector, &state.base, &backlight, 1234 + i);
         printf("sdvo set: ret %d sent %s\n", ret, sdvo_set_property_seen ? "now" : "not yet");
         commit.connectors[1].ptr = &vga_connector;
@@ -8687,7 +8865,7 @@ static void connector_checks(void)
         struct gma_connector_state vga_state = {0};
         struct drm_atomic_state commit = {.dev = &owner.dev};
         props.values[1] = 40;
-        state.set = 0;
+        bitmap_zero(state.set, DRM_OBJECT_MAX_PROPERTY);
         psb_intel_lvds_atomic_set_property(connector, &state.base, &backlight, 60);
         vga_connector.base.properties = &vga_props;
         gma_connector_atomic_set_value(&vga_connector, &vga_state.base, &other, 9);
@@ -8702,6 +8880,27 @@ static void connector_checks(void)
         if (!ret || props.values[1] != 40 || vga_props.values[0] != 5)
             fail("a refused connector value left another connector's value applied");
         sdvo_set_result = 0;
+    }
+    /* A commit applies the slots it set and no other, those past an i386 word's bits included. */
+    {
+        static struct drm_property last = {.name = "last"};
+        static struct drm_object_properties many = {.count = DRM_OBJECT_MAX_PROPERTY};
+        struct gma_connector_state vga_state = {0};
+        struct drm_atomic_state commit = {.dev = &owner.dev};
+        many.properties[DRM_OBJECT_MAX_PROPERTY - 1] = &last;
+        vga_connector.base.properties = &many;
+        commit.connectors[1].ptr = &vga_connector;
+        commit.connectors[1].new_state = &vga_state.base;
+        sdvo_set_property_seen = NULL;
+        if (gma_connector_apply(&commit) || sdvo_set_property_seen)
+            fail("a commit that sets no connector property applied one");
+        if (gma_connector_atomic_set_value(&vga_connector, &vga_state.base, &last, 9) ||
+            gma_connector_apply(&commit) || sdvo_set_property_seen != &last ||
+            many.values[DRM_OBJECT_MAX_PROPERTY - 1] != 9)
+            fail("the last property slot was not applied");
+        gma_connector_unapply(&commit);
+        if (many.values[DRM_OBJECT_MAX_PROPERTY - 1])
+            fail("the last property slot was not put back");
     }
     vga_connector.base.properties = NULL;
     sdvo_property_checks();
@@ -8861,8 +9060,21 @@ static void display_checks(void)
 
     printf("=== lastclose: fbdev first, then the display finish\n");
     lock_all_base = lock_all_calls;
-    psb_lastclose(&owner.dev);
+    last_close(&owner.dev);
     printf("lastclose done after %u modeset lock-alls\n", lock_all_calls - lock_all_base);
+#if LINUX_SERIES >= 612
+    /* A forced restore (SysRq-v) finishes nothing: the owners are a running master's. */
+    {
+        struct drm_client_dev client = {.dev = &owner.dev};
+        struct capture c;
+        lock_all_base = lock_all_calls;
+        capture_begin(&c);
+        ret = psb_fbdev_client_restore(&client, true);
+        free(capture_end(&c));
+        if (ret || !restore_forced || lock_all_calls != lock_all_base)
+            fail("a forced restore was not forced, or ran the last close's finish");
+    }
+#endif
 }
 
 /* A mode set on Oak Trail's HDMI pipe B with FRONT in MODE, through the HDMI connector
@@ -9907,8 +10119,10 @@ static void cursor_typed_pipe_a(void)
  * TEST_ONLY of a new typed cursor touches nothing; no cursor memory refuses. */
 static void cursor_typed_writers(const struct panel *panel)
 {
+    static struct drm_property margin = {.name = "left_margin"};
+    static struct drm_object_properties props = {1, {&margin}, {10}};
     struct drm_atomic_state s;
-    struct buffer console, front[2], cur[3];
+    struct buffer console, front[2], cur[3], dumb;
     struct dma_fence running = {0}, failed = {0}, client = {.signaled = true}, late = {0};
     struct capture c, inner;
     char *log, *hw;
@@ -9983,6 +10197,28 @@ static void cursor_typed_writers(const struct panel *panel)
     pipe_vblank(1);
     if (poulsback_display_psb_retire(&front[0].image))
         fail("the flipped-out front did not retire");
+    /* A commit that a connector's property refuses, after its planes were prepared, drops the new
+     * image's pin and keeps the shown one's. */
+    buffer_init(&dumb, &argb8888, 64, 64, 0x00700000, false);
+    event("cursor_set", cursor_ioctl(1, &cursor_fb, 1, 2));
+    vga_connector.base.properties = &props;
+    capture_begin(&inner);
+    atomic_cursor(&s, 1, &dumb.fb, 1, 2);
+    add_connector(&s, 1);
+    __set_bit(0, to_gma_connector_state(s.connectors[1].new_state)->set);
+    to_gma_connector_state(s.connectors[1].new_state)->values[0] = 12;
+    sdvo_set_result = -EIO;
+    ret = commit_flags(&s, false, false);
+    sdvo_set_result = 0;
+    vga_connector.base.properties = NULL;
+    log = capture_end(&inner);
+    if (ret != -EIO ||
+        strcmp(log, "pin 0x00700000\nsdvo set_property value 12\n"
+                    "message connector VGA-1: left_margin not applied (-5)\n"
+                    "unpin 0x00700000\n") ||
+        cursors[1].state->fb != &cursor_fb || props.values[0] != 10)
+        fail("a refused cursor commit kept its image's pin or dropped the shown one's");
+    free(log);
     event("cursor_set", cursor_ioctl(1, NULL, 0, 0));
     atomic_finish(&console, &front[1]);
     typed_free(&front[0]);
@@ -10175,6 +10411,7 @@ static void sdvo_checks(void)
         .dev = &owner.dev, .name = "VGA-1", .status = connector_status_connected};
     struct gma_connector_state *gs;
     struct drm_atomic_state s;
+    const unsigned int last = DRM_OBJECT_MAX_PROPERTY - 1;
     unsigned int i, before;
     int ret;
     puts("=== sdvo encoder");
@@ -10218,18 +10455,20 @@ static void sdvo_checks(void)
     if (sdvo_commands != before || *slot(SDVOB) != port.saveSDVO)
         fail("SDVO restore without a running pipe and sink sent a command");
     crtcs[0].base.state->active = false;
-    /* A connector property set: the committed value again, then another. */
+    /* A connector property set, in the last slot: the committed value again, then another. */
     vga_connector.dev = &owner.dev;
+    props.count = DRM_OBJECT_MAX_PROPERTY;
+    props.values[last] = 10;
     vga_connector.base.properties = &props;
     for (i = 0; i < 3; i++) {
         s = (struct drm_atomic_state){.dev = &owner.dev};
         add_connector(&s, 1);
         s.connectors[1].new_state->crtc = i < 2 ? &crtcs[0].base : NULL;
         gs = to_gma_connector_state(s.connectors[1].new_state);
-        gs->set = BIT(0);
-        gs->values[0] = i == 0 ? 10 : 12;
+        __set_bit(last, gs->set);
+        gs->values[last] = i == 0 ? 10 : 12;
         ret = psb_intel_sdvo_connector_atomic_check(&vga_connector, &s);
-        printf("sdvo connector check value %llu crtc %d: %d, mode set %d\n", gs->values[0],
+        printf("sdvo connector check value %llu crtc %d: %d, mode set %d\n", gs->values[last],
                s.connectors[1].new_state->crtc != NULL, ret,
                s.crtcs[0].ptr && s.crtcs[0].new_state->mode_changed);
         if (ret || (s.crtcs[0].ptr != NULL) != (i == 1) ||
@@ -10252,8 +10491,14 @@ static void underrun_checks(void)
     *slot(PIPEBSTAT) =
         PIPE_FIFO_UNDERRUN | PIPE_LEGACY_BLC_EVENT_ENABLE | PIPE_VSYNC_STATUS | PIPE_VBLANK_STATUS;
     gma_pipe_event_handler(&owner.dev, 1);
+    owner.irqmask_lock = 1;
     gma_enable_pipestat(&owner, 1, PIPE_VBLANK_INTERRUPT_ENABLE);
+    owner.irqmask_lock = 0;
+    *slot(PIPEBSTAT) |= PIPE_VBLANK_STATUS;
+    gma_pipe_event_handler(&owner.dev, 1);
+    owner.irqmask_lock = 1;
     gma_disable_pipestat(&owner, 1, PIPE_VBLANK_INTERRUPT_ENABLE);
+    owner.irqmask_lock = 0;
     if (*slot(PIPEBSTAT) != (PIPE_FIFO_UNDERRUN | PIPE_LEGACY_BLC_EVENT_ENABLE))
         fail("the interrupt code cleared FIFO underrun or kept another status bit");
     mark("show with an underrun");
@@ -10346,7 +10591,7 @@ static void lvds_connector_checks(void)
         add_connector(&s, 0);
         s.connectors[0].new_state->crtc = cases[i].crtc ? &crtcs[1].base : NULL;
         gs = to_gma_connector_state(s.connectors[0].new_state);
-        gs->set = BIT(cases[i].slot);
+        __set_bit(cases[i].slot, gs->set);
         gs->values[cases[i].slot] = cases[i].value;
         ret = psb_intel_lvds_connector_atomic_check(&lvds_connector, &s);
         cs = s.crtcs[1].ptr ? s.crtcs[1].new_state : NULL;

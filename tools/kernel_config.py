@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""Resolve a kernel series' configuration in a Linux tree: its base merged with its fragment.
+"""Resolve a kernel series' configuration in a Linux tree: its base merged with its fragments.
 
 Run in the Linux source tree as `kernel_config.py SERIES_DIRECTORY RELEASE`. The series' source
-lock names the base (`config_base`), the fragment (`config_fragment`) and the resolved
-configuration (`config`) they must produce; docs/development/building.md#kernel-configuration.
+lock names the base (`config_base`), the fragment of every series (`config_common`), the series'
+own (`config_fragment`) and the resolved configuration (`config`) they must produce;
+docs/development/building.md#kernel-configuration.
 """
 
 import json
@@ -19,8 +20,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import kernel_source  # noqa: E402
 
-# Hardening the base has and the fragment pins: each must be set in the fragment, so that losing
-# one fails the build instead of passing unnoticed.
+# Hardening the base has and the fragments pin: each must be set in one of them, so that losing
+# one fails the build instead of passing unnoticed. The CPU mitigations' names start with MITIGATION_
+# from Linux 6.9 on.
 KEPT_HARDENING = (
     "STACKPROTECTOR_STRONG",
     "FORTIFY_SOURCE",
@@ -60,13 +62,13 @@ UNSET = None
 def settings(text, *, unique=False):
     """{symbol: value} of a configuration's setting lines; UNSET for `# ... is not set`."""
     found = {}
-    for number, line in enumerate(text.splitlines(), 1):
+    for line in text.splitlines():
         match = SETTING.fullmatch(line)
         if not match:
             continue
         symbol = match[1] or match[3]
         if unique and symbol in found:
-            raise ValueError(f"line {number}: {symbol} is set twice")
+            raise ValueError(f"{symbol} is set twice")
         found[symbol] = match[2] if match[1] else UNSET
     return found
 
@@ -75,10 +77,11 @@ def setting_line(symbol, value):
     return f"# {symbol} is not set" if value is UNSET else f"{symbol}={value}"
 
 
-def fragment_errors(fragment, config):
-    """What merge_config.sh would warn about for the fragment's values in the resolved CONFIG
-    (a value that did not take), and each kept hardening option the fragment does not set."""
-    requested = settings(fragment, unique=True)
+def fragment_errors(fragments, config):
+    """What merge_config.sh would warn about for the FRAGMENTS' values in the resolved CONFIG
+    (a value that did not take), and each kept hardening option they do not set. FRAGMENTS: the
+    text of both; they set no symbol twice."""
+    requested = settings(fragments, unique=True)
     resolved = settings(config)
     errors = [
         f"{setting_line(symbol, value)} requested, "
@@ -88,24 +91,23 @@ def fragment_errors(fragment, config):
         if symbol not in resolved or resolved[symbol] != value
     ]
     errors += [
-        f"CONFIG_{name}: kept hardening, not set in the fragment"
+        f"CONFIG_{name}: kept hardening, not set in a fragment"
         for name in KEPT_HARDENING
         if requested.get(f"CONFIG_{name}", UNSET) is UNSET
+        and requested.get(f"CONFIG_MITIGATION_{name}", UNSET) is UNSET
     ]
     return errors
 
 
 def resolve(linux, directory, release, env=None, log=None, *, compare=True):
-    """Write LINUX/.config for RELEASE: the series DIRECTORY's base merged with its fragment,
+    """Write LINUX/.config for RELEASE: the series DIRECTORY's base merged with its fragments,
     given RELEASE's local version and resolved by olddefconfig, then checked against the
-    fragment and, with COMPARE, but for the local version against the series' resolved
+    fragments and, with COMPARE, but for the local version against the series' resolved
     configuration. That needs the patched tree of the kernel build: the integration patch's
     Kconfig makes gma500 select DRM_SCHED. LOG: a file for the tools' output, else standard
     output."""
     lock = json.loads((directory / "sources.lock.json").read_text())
-    base, fragment, expected = (
-        directory / lock[key] for key in ("config_base", "config_fragment", "config")
-    )
+    expected, base, *fragments = (directory / lock[key] for key in kernel_source.CONFIG_INPUTS)
     # merge_config.sh takes its output path and setting prefix from these.
     env = {
         name: value
@@ -124,22 +126,22 @@ def resolve(linux, directory, release, env=None, log=None, *, compare=True):
             raise ValueError(f"{' '.join(argv)} failed ({done.returncode})")
         return done.stdout
 
-    run("sh", "scripts/kconfig/merge_config.sh", "-m", str(base), str(fragment))
+    run("sh", "scripts/kconfig/merge_config.sh", "-m", str(base), *map(str, fragments))
     # The local version goes in before the first olddefconfig: that one writes
     # include/config/auto.conf, which kernelrelease reads.
     local = release.removeprefix(run(*MAKE, "-s", "kernelversion").strip())
     run("scripts/config", "--set-str", "LOCALVERSION", local, "--disable", "LOCALVERSION_AUTO")
     run(*MAKE, "olddefconfig")
     config = (linux / ".config").read_text()
-    errors = fragment_errors(fragment.read_text(), config)
+    errors = fragment_errors("".join(path.read_text() for path in fragments), config)
     if errors:
-        raise ValueError(f"{fragment.name}: " + "; ".join(errors))
+        raise ValueError("; ".join(errors))
     # The checked-in result carries no local version.
     resolved = config.replace(f'CONFIG_LOCALVERSION="{local}"\n', 'CONFIG_LOCALVERSION=""\n', 1)
     if compare and resolved != expected.read_text():
         (linux / ".config.resolved").write_text(resolved)
         raise ValueError(
-            f"{base.name} with {fragment.name} resolves to .config.resolved in {linux}, not to "
+            f"{base.name} with the fragments resolves to .config.resolved in {linux}, not to "
             f"{expected.name}; replace it with that file when the change is intended"
         )
     if run(*MAKE, "-s", "kernelrelease").strip() != release:

@@ -24,16 +24,20 @@ struct poulsback_vm;
  * the module for good. */
 struct poulsback_engine *poulsback_engine_get(struct drm_device *dev);
 struct drm_gpu_scheduler *poulsback_engine_scheduler(struct poulsback_engine *engine, bool twod);
-/* Before pushing a 2D job (FENCE its finished fence): sched2d's credit bound is 1 while any pushed
- * 2D job of any context waits on another context's fence, else POULSBACK_MK_BUF_SLOTS under the MK.
- * At 1, a push while an earlier 2D job runs does not wake poulsback-2d early on the sibling
- * hardware thread. */
+/* Before pushing a 2D job (FENCE its finished fence): before Linux 6.12 sched2d's credit bound is 1
+ * while any pushed 2D job of any context waits on another context's fence, else
+ * POULSBACK_MK_BUF_SLOTS under the MK. At 1, a push while an earlier 2D job runs does not wake
+ * poulsback-2d early on the sibling hardware thread. */
 void poulsback_engine_twod_prepare_push(struct poulsback_engine *engine, struct poulsback_job *job,
 					const struct dma_fence *fence);
 /* Before pushing a 3D job: a wait for an unsignalled fence of another context keeps it out of the
  * MK job chain. */
 void poulsback_engine_prepare_push3d(struct poulsback_job *job, const struct dma_fence *fence);
 bool poulsback_engine_mk_enabled(const struct poulsback_engine *engine);
+/* Whether a recovery held VM: its jobs would only fail in run_job, and each that starts gives the
+ * scheduler's one timer a new 2 s from Linux 6.12 on, so a client that went on submitting would hide
+ * another client's hang. SUBMIT and SUBMIT_2D refuse it. */
+bool poulsback_engine_vm_lost(const struct poulsback_engine *engine, const struct poulsback_vm *vm);
 /* SUBMIT's CPU time by phase (docs/internals/kernel/diagnostics.md, submit_us_per_job). */
 enum poulsback_submit_phase {
 	POULSBACK_SUBMIT_BEGIN,

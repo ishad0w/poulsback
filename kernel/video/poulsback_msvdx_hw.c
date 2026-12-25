@@ -5,6 +5,7 @@
 #include "poulsback_msvdx_hw_io.h"
 #include "msvdx_proto.h"
 #include "msvdx_validate.h"
+#include "poulsback_compat.h"
 #include "poulsback_errsite.h"
 #include "poulsback_msvdx_regs.h"
 #include "poulsback_video_uapi.h"
@@ -14,7 +15,6 @@
 #include "sgx535_debug.h"
 
 #include <asm/cacheflush.h>
-#include <asm/unaligned.h>
 #include <drm/drm_print.h>
 #include <linux/io.h>
 #include <linux/mm.h>

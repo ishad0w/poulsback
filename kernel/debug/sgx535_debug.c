@@ -10,7 +10,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
-#include "poulsback_release.h"
+#include "poulsback_compat.h"
 #include "sgx535_debug.h"
 #define CREATE_TRACE_POINTS
 #include "sgx535_trace.h"
@@ -58,7 +58,10 @@ MODULE_PARM_DESC(debug, "Debug categories, root-writable at runtime: 0x1 core (e
 			"dmesg (rate-limited), 0x40 run metrics (debugfs poulsback/metrics; "
 			"error-site counts stay on), 0x80 spm (each partial render's region "
 			"tails in dmesg)");
+/* The package build alone defines it, from its release id (docs/development/building.md). */
+#ifdef POULSBACK_RELEASE
 MODULE_VERSION(POULSBACK_RELEASE);
+#endif
 
 bool sgx535_debug_on(u32 categories)
 {
@@ -90,7 +93,7 @@ void sgx535_diag_record(u32 kind, u64 id, u64 epoch, u64 serial, u32 state, s32 
 		cache.ring[cache.head % DIAG_RING] = r;
 		cache.head++;
 		if (cache.online)
-			queue_work(system_unbound_wq, &emit_work);
+			queue_work(system_dfl_wq, &emit_work);
 	}
 	spin_unlock_irqrestore(&diag_lock, flags);
 	/* Trace and log delivery runs on a worker, never under a caller's locks. */
@@ -131,7 +134,7 @@ static void emit(struct work_struct *work)
 	spin_lock_irqsave(&diag_lock, flags);
 	again = cache.online && cache.tail < cache.head;
 	if (again)
-		queue_work(system_unbound_wq, &emit_work);
+		queue_work(system_dfl_wq, &emit_work);
 	spin_unlock_irqrestore(&diag_lock, flags);
 }
 static void print_record(struct seq_file *s, const char *label, const struct record *r)
@@ -220,7 +223,7 @@ int sgx535_diag_start(void)
 	spin_lock_irqsave(&diag_lock, flags);
 	cache.online = true;
 	if (cache.tail < cache.head)
-		queue_work(system_unbound_wq, &emit_work);
+		queue_work(system_dfl_wq, &emit_work);
 	spin_unlock_irqrestore(&diag_lock, flags);
 out:
 	mutex_unlock(&diag_lifecycle);

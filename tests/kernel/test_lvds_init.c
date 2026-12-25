@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-/* Executes psb_intel_lvds_init from kernel/linux/6.1/gma500.patch:
+/* Executes psb_intel_lvds_init from a series' gma500.patch:
  * when no LVDS mode is found, the error path deletes the LVDSBLC_B
  * backlight bus and leaves no pointer to it, so the unload's delete of
  * dev_priv->lvds_i2c_bus deletes nothing twice; with a mode the bus stays
@@ -10,7 +10,9 @@
  * number is another owner's (or this module's GMBUS pin), so its reference is
  * returned by the end of init and it never becomes connector->ddc, which the
  * destroy deletes and frees as a gma_i2c_chan; only the GPIO DDC bus the init
- * created does; every panel mode it finds is rounded to the PLL's clock. */
+ * created does; every panel mode it finds is rounded to the PLL's clock.
+ * After either init the unload's psb_intel_destroy_bios and the destroys of the
+ * encoder and the connector free everything allocated, once. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -70,20 +72,25 @@ static void mutex_unlock(struct mutex *m)
 struct i2c_adapter {
     int unused;
 };
+#if LINUX_SERIES < 612
+#define target_addr slave_addr
+#endif
 struct gma_i2c_chan {
     struct i2c_adapter base;
-    u32 slave_addr;
+    u32 target_addr;
     bool live;
 };
 struct drm_display_mode {
     int type;
     struct list_head head;
 };
+struct drm_device;
 struct drm_mode_object {
     int unused;
 };
 struct drm_connector {
     struct drm_mode_object base;
+    struct drm_device *dev;
     struct i2c_adapter *ddc;
     struct list_head probed_modes;
     struct {
@@ -92,7 +99,10 @@ struct drm_connector {
     bool interlace_allowed, doublescan_allowed;
 };
 struct drm_encoder {
-    int unused;
+    const struct drm_encoder_funcs *funcs;
+};
+struct drm_encoder_funcs {
+    void (*destroy)(struct drm_encoder *);
 };
 struct drm_crtc {
     int unused;
@@ -110,21 +120,23 @@ struct drm_device {
 struct psb_ops {
     int i2c_bus;
 };
+struct psb_intel_mode_device {
+    struct mutex backlight_lock;
+    struct drm_display_mode *panel_fixed_mode;
+    bool panel_wants_dither;
+};
 struct drm_psb_private {
+    struct psb_intel_mode_device mode_dev;
     struct drm_property *backlight_property;
     struct gma_i2c_chan *lvds_i2c_bus;
-    struct drm_display_mode *lfp_lvds_vbt_mode;
+    struct drm_display_mode *lfp_lvds_vbt_mode, *sdvo_lvds_vbt_mode;
+    void *lvds_bl, *child_dev;
     const struct psb_ops *ops;
     bool is_lvds_on, has_gct, lvds_dither;
     struct {
         u32 Panel_Port_Control;
     } gct_data;
     u32 lpc_gpio_base;
-};
-struct psb_intel_mode_device {
-    struct mutex backlight_lock;
-    struct drm_display_mode *panel_fixed_mode;
-    bool panel_wants_dither;
 };
 struct gma_encoder {
     struct drm_encoder base;
@@ -143,14 +155,43 @@ static struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
     (void)dev;
     return &psb;
 }
+/* Every allocation that is not freed yet: a kfree takes a live one. */
+static const void *allocated[16];
 static void *kzalloc(size_t size, int flags)
 {
+    unsigned int i = 0;
     (void)flags;
-    return calloc(1, size);
+    while (allocated[i])
+        assert(++i < sizeof(allocated) / sizeof(allocated[0]));
+    void *p = calloc(1, size);
+    allocated[i] = p;
+    return p;
 }
+#define kzalloc_obj(object) kzalloc(sizeof(object), GFP_KERNEL)
 static void kfree(const void *p)
 {
+    unsigned int i = 0;
+    if (!p)
+        return;
+    while (allocated[i] != p)
+        assert(++i < sizeof(allocated) / sizeof(allocated[0]));
+    allocated[i] = NULL;
     free((void *)p);
+}
+/* The device's own: freed at its release, before its mode config. */
+static void *managed;
+static void *drmm_kzalloc(struct drm_device *dev, size_t size, int flags)
+{
+    (void)dev;
+    assert(!managed);
+    return managed = kzalloc(size, flags);
+}
+static bool all_freed(void)
+{
+    for (unsigned int i = 0; i < sizeof(allocated) / sizeof(allocated[0]); i++)
+        if (allocated[i])
+            return false;
+    return true;
 }
 
 /* Registered adapters: each create registers one, each destroy must delete a
@@ -193,26 +234,27 @@ static void psb_intel_lvds_apply(struct drm_connector *c)
 }
 static const int psb_intel_lvds_connector_funcs, psb_intel_lvds_helper_funcs,
     psb_intel_lvds_connector_helper_funcs;
+static struct drm_connector *last_connector;
 static int drm_connector_init_with_ddc(struct drm_device *dev, struct drm_connector *c,
                                        const int *funcs, int type, struct i2c_adapter *ddc)
 {
-    (void)dev;
     (void)funcs;
     (void)type;
+    last_connector = c;
+    c->dev = dev;
     c->ddc = ddc;
     c->probed_modes.next = c->probed_modes.prev = &c->probed_modes;
     return 0;
 }
 /* Oak Trail's init: drm_connector_init, then connector->ddc set by hand. */
-static struct drm_connector *last_connector;
 static int drm_connector_init(struct drm_device *dev, struct drm_connector *c, const int *funcs,
                               int type)
 {
-    last_connector = c;
     return drm_connector_init_with_ddc(dev, c, funcs, type, NULL);
 }
 static const int oaktrail_lvds_helper_funcs;
 #define to_gma_connector(c) container_of(c, struct gma_connector, base)
+#define to_gma_encoder(e) container_of(e, struct gma_encoder, base)
 #define to_gma_i2c_chan(a) container_of(a, struct gma_i2c_chan, base)
 /* The adapter by number (another owner's, with a module and device reference
  * each lookup) and the panel's EDID on it or on the GPIO bus. */
@@ -240,7 +282,7 @@ static struct edid *drm_get_edid(struct drm_connector *c, struct i2c_adapter *ad
     (void)c;
     if (adap == &foreign ? !edid_on_foreign : !edid_on_gpio)
         return NULL;
-    return calloc(1, sizeof(struct edid));
+    return kzalloc(sizeof(struct edid), GFP_KERNEL);
 }
 static void drm_connector_update_edid_property(struct drm_connector *c, struct edid *e)
 {
@@ -274,11 +316,15 @@ static void oaktrail_lvds_panel_clock(struct drm_device *dev, struct drm_display
     (void)dev;
     clocked_mode = mode;
 }
-static int drm_simple_encoder_init(struct drm_device *dev, struct drm_encoder *e, int type)
+static struct drm_encoder *last_encoder;
+static int drm_encoder_init(struct drm_device *dev, struct drm_encoder *e,
+                            const struct drm_encoder_funcs *funcs, int type, const char *name)
 {
     (void)dev;
-    (void)e;
     (void)type;
+    (void)name;
+    last_encoder = e;
+    e->funcs = funcs;
     return 0;
 }
 static void gma_connector_attach_encoder(struct gma_connector *c, struct gma_encoder *e)
@@ -311,9 +357,14 @@ static struct drm_display_mode *drm_mode_duplicate(struct drm_device *dev,
                                                    const struct drm_display_mode *m)
 {
     (void)dev;
-    struct drm_display_mode *copy = calloc(1, sizeof(*copy));
+    struct drm_display_mode *copy = kzalloc(sizeof(*copy), GFP_KERNEL);
     *copy = *m;
     return copy;
+}
+static void drm_mode_destroy(struct drm_device *dev, struct drm_display_mode *m)
+{
+    (void)dev;
+    kfree(m);
 }
 static u32 REG_READ(u32 reg)
 {
@@ -343,31 +394,47 @@ static void drm_connector_cleanup(struct drm_connector *c)
 }
 #include "lvds-init.current.inc"
 
+/* The unload, then drm_mode_config_cleanup at the device's release: the
+ * encoders' destroy before the connectors'. */
+static void teardown(struct drm_device *dev, bool panel)
+{
+    psb.child_dev = kzalloc(1, GFP_KERNEL);
+    psb_intel_destroy_bios(dev);
+    kfree(managed);
+    managed = NULL;
+    if (panel) {
+        last_encoder->funcs->destroy(last_encoder);
+        psb_intel_lvds_destroy(last_connector);
+    }
+    assert(!live_chans && all_freed());
+}
+
 int main(void)
 {
-    static struct drm_display_mode vbt = {.type = 0};
+    struct psb_intel_mode_device *mode_dev = &psb.mode_dev;
     struct drm_device dev = {0};
     for (int with_mode = 0; with_mode < 2; with_mode++) {
-        struct psb_intel_mode_device mode_dev = {0};
         memset(chans, 0, sizeof(chans));
         chan_count = live_chans = 0;
         psb.lvds_i2c_bus = NULL;
-        psb.lfp_lvds_vbt_mode = with_mode ? &vbt : NULL;
-        psb_intel_lvds_init(&dev, &mode_dev);
+        psb.lfp_lvds_vbt_mode =
+            with_mode ? kzalloc(sizeof(struct drm_display_mode), GFP_KERNEL) : NULL;
+        psb_intel_lvds_init(&dev, mode_dev);
         assert(chan_count == 2 && !dev.mode_config.mutex.locked);
         if (with_mode) {
             /* The DDC bus and the backlight bus stay; the unload deletes it. */
             assert(live_chans == 2 && psb.lvds_i2c_bus == &chans[1] && chans[1].live);
-            assert(mode_dev.panel_fixed_mode);
-            free(mode_dev.panel_fixed_mode);
+            assert(mode_dev->panel_fixed_mode);
         } else {
             /* Both buses deleted, nothing left for the unload to delete. */
-            assert(!live_chans && !psb.lvds_i2c_bus && !mode_dev.panel_fixed_mode);
+            assert(!live_chans && !psb.lvds_i2c_bus && !mode_dev->panel_fixed_mode);
         }
         /* psb_driver_unload's delete of the published bus. */
         gma_i2c_destroy(psb.lvds_i2c_bus);
         assert(live_chans == with_mode);
+        teardown(&dev, with_mode);
     }
+    psb.lfp_lvds_vbt_mode = NULL;
     /* Oak Trail: adapter 1 present or not, the EDID on it, on the GPIO bus
      * (created or refused) or nowhere, a configuration mode or none. */
     static const struct psb_ops oaktrail_ops = {.i2c_bus = 1};
@@ -382,9 +449,9 @@ int main(void)
         {false, false, true, true, false, false, true, true},    /* no adapter 1 */
     };
     for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        struct psb_intel_mode_device mode_dev = {0};
         memset(chans, 0, sizeof(chans));
         chan_count = live_chans = foreign_refs = 0;
+        mode_dev->panel_fixed_mode = NULL;
         last_connector = NULL;
         clocked_mode = NULL;
         psb.ops = &oaktrail_ops;
@@ -394,23 +461,22 @@ int main(void)
         edid_on_gpio = cases[i].on_gpio;
         gpio_bus_fails = cases[i].gpio_fails;
         config_mode = cases[i].config;
-        oaktrail_lvds_init(&dev, &mode_dev);
+        oaktrail_lvds_init(&dev, mode_dev);
         assert(!dev.mode_config.mutex.locked);
         /* Adapter 1's reference is returned whatever the init found. */
         assert(foreign_refs == 0);
         if (!cases[i].panel) {
-            assert(!live_chans && !mode_dev.panel_fixed_mode && !clocked_mode);
+            assert(!live_chans && !mode_dev->panel_fixed_mode && !clocked_mode);
+            teardown(&dev, false);
             continue;
         }
         /* The EDID and the configuration paths alike list the panel mode at the PLL's clock. */
-        assert(mode_dev.panel_fixed_mode && last_connector);
-        assert(clocked_mode == mode_dev.panel_fixed_mode);
+        assert(mode_dev->panel_fixed_mode && last_connector);
+        assert(clocked_mode == mode_dev->panel_fixed_mode);
         assert(last_connector->ddc == (cases[i].ddc_gpio ? &chans[0].base : NULL));
-        if (mode_dev.panel_fixed_mode != &edid_mode)
-            free(mode_dev.panel_fixed_mode);
         /* The connector's destroy deletes only the init's own GPIO bus. */
-        psb_intel_lvds_destroy(last_connector);
-        assert(!live_chans && foreign_refs == 0);
+        teardown(&dev, true);
+        assert(foreign_refs == 0);
     }
     puts("lvds init PASS");
     return 0;

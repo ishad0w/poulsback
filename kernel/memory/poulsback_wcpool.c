@@ -5,6 +5,7 @@
 #include "poulsback_errsite.h"
 
 #ifdef __KERNEL__
+#include "poulsback_compat.h"
 #include <asm/set_memory.h>
 #include <linux/memcontrol.h>
 #include <linux/ktime.h>
@@ -14,7 +15,6 @@
 #include <linux/printk.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
-#include <linux/shrinker.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -191,7 +191,7 @@ static int set_attr_timed(struct poulsback_wcpool *pool,
 	return ret;
 }
 
-/* One call for all pages (one TLB flush). After a failure they stay WC for good. */
+/* One call for all pages (poulsback_set_pages). After a failure they stay WC for good. */
 static int restore_wb(struct poulsback_wcpool *pool, void **pages, u32 count)
 {
 	int ret = set_attr_timed(pool, pool->ops->set_wb, pages, count, &pool->st.wb_ns,
@@ -367,12 +367,12 @@ static int pool_free(struct poulsback_wcpool *pool, enum poulsback_colour_class 
 
 static int kern_set_wc(void *ctx, void **pages, u32 count)
 {
-	return set_pages_array_wc((struct page **)pages, (int)count);
+	return poulsback_set_pages((struct page **)pages, (int)count, set_pages_array_wc);
 }
 
 static int kern_set_wb(void *ctx, void **pages, u32 count)
 {
-	return set_pages_array_wb((struct page **)pages, (int)count);
+	return poulsback_set_pages((struct page **)pages, (int)count, set_pages_array_wb);
 }
 
 /* BO pages are lowmem, so the direct map is the page's WC mapping: no WB alias is created. */
@@ -450,7 +450,7 @@ static struct poulsback_wcpool wc_pool = {
 	.release_lock = __MUTEX_INITIALIZER(wc_pool.release_lock),
 	.age_work = __DELAYED_WORK_INITIALIZER(wc_pool.age_work, wc_age_work, 0),
 };
-static bool wc_shrinker_registered;
+static struct shrinker *wc_shrinker;
 
 static void wc_age_work(struct work_struct *work)
 {
@@ -486,18 +486,11 @@ static unsigned long wc_shrink_scan(struct shrinker *s, struct shrink_control *s
 	return freed ? freed : SHRINK_STOP;
 }
 
-static struct shrinker wc_shrinker = {
-	.count_objects = wc_shrink_count,
-	.scan_objects = wc_shrink_scan,
-	.seeks = DEFAULT_SEEKS,
-};
-
 void poulsback_wcpool_init(u64 lowmem_pages, bool coloured)
 {
 	u32 bound = pool_bound(lowmem_pages);
 	struct wc_entry *ring;
 	void **scratch;
-	int err;
 
 	if (!bound)
 		return;
@@ -510,11 +503,10 @@ void poulsback_wcpool_init(u64 lowmem_pages, bool coloured)
 		return;
 	}
 	pool_setup(&wc_pool, ring, scratch, bound, coloured);
-	err = register_shrinker(&wc_shrinker, "poulsback-wcpool");
-	wc_shrinker_registered = !err;
-	if (err)
-		pr_warn("poulsback: WC pool shrinker not registered (%d): up to %u pooled pages wait for the %llu s age\n",
-			err, bound, POULSBACK_WCPOOL_AGE_NS / 1000000000ULL);
+	wc_shrinker = poulsback_shrinker("poulsback-wcpool", wc_shrink_count, wc_shrink_scan);
+	if (!wc_shrinker)
+		pr_warn("poulsback: WC pool shrinker not registered: up to %u pooled pages wait for the %llu s age\n",
+			bound, POULSBACK_WCPOOL_AGE_NS / 1000000000ULL);
 }
 
 /* Later frees, of BOs still alive, take the WB path. */
@@ -526,10 +518,8 @@ void poulsback_wcpool_fini(void)
 	spin_lock(&wc_pool.lock);
 	wc_pool.ready = false;
 	spin_unlock(&wc_pool.lock);
-	if (wc_shrinker_registered) {
-		unregister_shrinker(&wc_shrinker);
-		wc_shrinker_registered = false;
-	}
+	shrinker_free(wc_shrinker);
+	wc_shrinker = NULL;
 	cancel_delayed_work_sync(&wc_pool.age_work);
 	if (!wc_pool.ring)
 		return;

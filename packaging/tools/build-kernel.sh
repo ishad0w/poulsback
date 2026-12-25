@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 # Build the common i686 kernel, signed modules and external-module headers in the patched Linux
-# tree (the working directory). Arguments: the kernel series directory (kernel/linux/6.1, whose
+# tree (the working directory). Arguments: the kernel series directory (kernel/linux/SERIES, whose
 # configuration tools/kernel_config.py resolves), the release, jobs, the payload directory and
 # the build timestamp.
 set -eu
@@ -23,7 +23,7 @@ kernel_make()
 }
 
 python3 -I -B "$(dirname "$0")/../../tools/kernel_config.py" "$series" "$release"
-for setting in X86_32 X86_PAE BLK_DEV_INITRD MODULES MODVERSIONS MODULE_SIG MODULE_SIG_ALL; do
+for setting in X86_32 X86_PAE HIGHMEM BLK_DEV_INITRD MODULES MODVERSIONS MODULE_SIG MODULE_SIG_ALL; do
     grep -Fx "CONFIG_${setting}=y" .config
 done
 grep -Fx CONFIG_DRM_GMA500=m .config

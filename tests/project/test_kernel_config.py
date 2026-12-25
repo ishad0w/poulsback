@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
-"""The kernel configuration: the fragment check and the checked-in base, fragment and result."""
+"""The kernel configuration: the fragment check and the checked-in base, fragments and result."""
 
 import hashlib
 import importlib.util
@@ -13,7 +13,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SERIES = ROOT / "kernel/linux/6.1"
+SERIES = sorted(path.parent for path in (ROOT / "kernel/linux").glob("*/sources.lock.json"))
 
 
 def load_kernel_config():
@@ -65,7 +65,7 @@ class FragmentCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CONFIG_A is set twice"):
             self.errors("CONFIG_A=y\n# CONFIG_A is not set\n", "CONFIG_A=y\n")
 
-    def test_each_kept_hardening_option_must_be_set_in_the_fragment(self):
+    def test_each_kept_hardening_option_must_be_set_in_a_fragment(self):
         for name in self.kc.KEPT_HARDENING:
             line = f"CONFIG_{name}=y\n"
             for replacement in ("", f"# CONFIG_{name} is not set\n"):
@@ -73,7 +73,7 @@ class FragmentCheck(unittest.TestCase):
                     text = self.hardening.replace(line, replacement)
                     self.assertEqual(
                         self.kc.fragment_errors(text, text),
-                        [f"CONFIG_{name}: kept hardening, not set in the fragment"],
+                        [f"CONFIG_{name}: kept hardening, not set in a fragment"],
                     )
 
 
@@ -94,7 +94,7 @@ class Resolve(unittest.TestCase):
         (self.linux / "scripts/kconfig").mkdir(parents=True)
         self.series.mkdir()
         (self.linux / "scripts/kconfig/merge_config.sh").write_text(
-            'test "$1" = -m\ncat "$2" "$3" > .config\n'
+            'test "$1" = -m\ncat "$2" "$3" "$4" > .config\n'
         )
         (self.linux / "scripts/config").write_text(
             '#!/bin/sh\ntest "$*" = "--set-str LOCALVERSION -poulsback --disable LOCALVERSION_AUTO"\n'
@@ -107,94 +107,117 @@ class Resolve(unittest.TestCase):
             f"kernelrelease:\n\t@echo {self.RELEASE}\n"
         )
         (self.series / "sources.lock.json").write_text(
-            json.dumps({"config": "r", "config_base": "b", "config_fragment": "f"})
+            json.dumps(
+                {"config": "r", "config_base": "b", "config_common": "c", "config_fragment": "f"}
+            )
         )
         self.hardening = "".join(f"CONFIG_{name}=y\n" for name in self.kc.KEPT_HARDENING)
 
-    def resolve(self, base, fragment, resolved, **kwargs):
-        (self.series / "b").write_text(base)
-        (self.series / "f").write_text(fragment + self.hardening)
-        (self.series / "r").write_text(resolved + self.hardening)
+    def resolve(self, fragment, expected, **kwargs):
+        """The hardening is in the common fragment. FRAGMENT: the series' own; EXPECTED: what the
+        checked-in result has of it."""
+        (self.series / "b").write_text(self.BASE)
+        (self.series / "c").write_text(self.hardening)
+        (self.series / "f").write_text(fragment)
+        (self.series / "r").write_text(self.BASE + self.hardening + expected)
         env, log = {"PATH": os.environ["PATH"]}, self.linux / "log"
         self.kc.resolve(self.linux, self.series, self.RELEASE, env, log, **kwargs)
         return (self.linux / ".config").read_text()
 
     def test_the_expected_result_gets_the_local_version(self):
-        config = self.resolve(
-            self.BASE, "# CONFIG_B is not set\n", self.BASE + "# CONFIG_B is not set\n"
-        )
+        config = self.resolve("# CONFIG_B is not set\n", "# CONFIG_B is not set\n")
         self.assertEqual(
             config,
-            'CONFIG_LOCALVERSION="-poulsback"\nCONFIG_A=y\n# CONFIG_B is not set\n'
-            + self.hardening,
+            'CONFIG_LOCALVERSION="-poulsback"\nCONFIG_A=y\n'
+            + self.hardening
+            + "# CONFIG_B is not set\n",
         )
 
     def test_a_requested_value_that_does_not_take_stops(self):
         with self.assertRaisesRegex(ValueError, "CONFIG_GONE_X=y requested, absent"):
-            self.resolve(self.BASE, "CONFIG_GONE_X=y\n", self.BASE)
+            self.resolve("CONFIG_GONE_X=y\n", "")
 
-    def test_the_module_gate_checks_the_fragment_only(self):
+    def test_a_symbol_that_both_fragments_set_stops(self):
+        with self.assertRaisesRegex(ValueError, "CONFIG_SECCOMP_FILTER is set twice"):
+            self.resolve("CONFIG_SECCOMP_FILTER=y\n", "")
+
+    def test_the_module_gate_checks_the_fragments_only(self):
         """Its tree lacks the integration patch's Kconfig, so the results differ there."""
-        self.resolve(self.BASE, "CONFIG_A=m\n", self.BASE, compare=False)
+        self.resolve("CONFIG_A=m\n", "", compare=False)
         with self.assertRaisesRegex(ValueError, "CONFIG_GONE_X=y requested, absent"):
-            self.resolve(self.BASE, "CONFIG_GONE_X=y\n", self.BASE, compare=False)
+            self.resolve("CONFIG_GONE_X=y\n", "", compare=False)
 
     def test_a_different_result_stops_and_is_kept_without_the_local_version(self):
         with self.assertRaisesRegex(ValueError, "resolves to .config.resolved"):
-            self.resolve(self.BASE, "CONFIG_A=m\n", self.BASE)
+            self.resolve("CONFIG_A=m\n", "")
         self.assertEqual(
             (self.linux / ".config.resolved").read_text(),
-            'CONFIG_LOCALVERSION=""\nCONFIG_A=y\nCONFIG_A=m\n' + self.hardening,
+            'CONFIG_LOCALVERSION=""\nCONFIG_A=y\n' + self.hardening + "CONFIG_A=m\n",
         )
 
 
 class CheckedInConfiguration(unittest.TestCase):
+    """What holds in every series' directory."""
+
     def setUp(self):
         self.kc = load_kernel_config()
-        self.lock = json.loads((SERIES / "sources.lock.json").read_text())
 
-    def read(self, key):
-        return (SERIES / self.lock[key]).read_text()
+    def each(self):
+        """(directory, {lock key: its file's text}) of every series."""
+        for directory in SERIES:
+            lock = json.loads((directory / "sources.lock.json").read_text())
+            keys = self.kc.kernel_source.CONFIG_INPUTS
+            yield directory, {key: (directory / lock[key]).read_text() for key in keys}
 
     def test_the_resolved_configuration_has_every_fragment_value(self):
-        """The build resolves base and fragment and requires `config`; here, without a Linux tree,
+        """The build resolves base and fragments and requires `config`; here, without a Linux tree,
         `config` must already hold every fragment value and the kept hardening."""
-        errors = self.kc.fragment_errors(self.read("config_fragment"), self.read("config"))
-        self.assertEqual(errors, [])
+        for directory, read in self.each():
+            with self.subTest(series=directory.name):
+                fragments = read["config_common"] + read["config_fragment"]
+                errors = self.kc.fragment_errors(fragments, read["config"])
+                self.assertEqual(errors, [])
 
     def test_the_kernel_reads_every_distribution_firmware_format(self):
         """Debian ships plain firmware files, Alpine and Void .zst, Gentoo plain, .xz or .zst by
         USE flag."""
-        for format_name in ("XZ", "ZSTD"):
-            self.assertIn(f"\nCONFIG_FW_LOADER_COMPRESS_{format_name}=y\n", self.read("config"))
+        for directory, read in self.each():
+            for format_name in ("XZ", "ZSTD"):
+                with self.subTest(series=directory.name, format=format_name):
+                    self.assertIn(f"\nCONFIG_FW_LOADER_COMPRESS_{format_name}=y\n", read["config"])
 
     def test_hibernation_is_offered_only_with_every_driver_callback(self):
         """A kernel that offers hibernation lets logind's critical-battery action choose it, so
         the display driver must have each of its transitions."""
-        patch = (SERIES / "gma500.patch").read_text()
-        for callback, body in (
-            ("freeze", "gma_system_freeze"),
-            ("thaw", "gma_system_resume"),
-            ("poweroff", "gma_system_poweroff"),
-            ("restore", "gma_system_restore"),
-        ):
-            self.assertIn(f"+\t.{callback} = {body},\n", patch)
-        self.assertIn("\nCONFIG_HIBERNATION=y\n", self.read("config"))
+        for directory, read in self.each():
+            patch = (directory / "gma500.patch").read_text()
+            for callback, body in (
+                ("freeze", "gma_system_freeze"),
+                ("thaw", "gma_system_resume"),
+                ("poweroff", "gma_system_poweroff"),
+                ("restore", "gma_system_restore"),
+            ):
+                with self.subTest(series=directory.name, callback=callback):
+                    self.assertIn(f"+\t.{callback} = {body},\n", patch)
+            with self.subTest(series=directory.name):
+                self.assertIn("\nCONFIG_HIBERNATION=y\n", read["config"])
 
     def test_fragment_comments_name_no_symbol(self):
-        """merge_config.sh greps the fragment for each symbol; a comment naming one would join
+        """merge_config.sh greps a fragment for each symbol; a comment naming one would join
         that symbol's value in its messages."""
-        for number, line in enumerate(self.read("config_fragment").splitlines(), 1):
-            if line and not self.kc.SETTING.fullmatch(line):
-                with self.subTest(line=number):
-                    self.assertTrue(line == "#" or line.startswith("# "), line)
-                    self.assertNotIn("CONFIG_", line)
+        for directory, read in self.each():
+            for line in (read["config_common"] + read["config_fragment"]).splitlines():
+                if line and not self.kc.SETTING.fullmatch(line):
+                    with self.subTest(series=directory.name, line=line):
+                        self.assertTrue(line == "#" or line.startswith("# "), line)
+                        self.assertNotIn("CONFIG_", line)
 
     def test_the_base_is_the_named_debian_file(self):
-        """The fragment's header names the base's SHA-256: the unchanged Debian file."""
-        named = re.findall(r"^# ([0-9a-f]{64})\.?$", self.read("config_fragment"), re.M)
-        base = (SERIES / self.lock["config_base"]).read_bytes()
-        self.assertEqual(named, [hashlib.sha256(base).hexdigest()])
+        """The common fragment's header names the base's SHA-256: the unchanged Debian file."""
+        for directory, read in self.each():
+            named = re.findall(r"^# ([0-9a-f]{64})\.?$", read["config_common"], re.M)
+            with self.subTest(series=directory.name):
+                self.assertEqual(named, [hashlib.sha256(read["config_base"].encode()).hexdigest()])
 
 
 if __name__ == "__main__":

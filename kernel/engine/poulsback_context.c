@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 
+#include "poulsback_compat.h"
 #include "poulsback_engine.h"
 #include "poulsback_errsite.h"
 #include "sgx535_debug.h"
@@ -36,9 +37,9 @@ struct poulsback_exec_file {
 
 /* `ref`: the file's table and each submission from lookup to push; the last user lets the scene go.
  * `entities`: one count for all users and one for each pushed job until its release, so both
- * entities outlive every job pushed to them: drm_sched_main still uses an entity after it pops the
- * entity's last job, until that job's run_job returns, and drm_sched_entity_fini waits for that
- * only while the queue is not empty. `push` is held from arming a job to pushing it: the entities
+ * entities outlive every job pushed to them: the scheduler still uses an entity after it pops the
+ * entity's last job, until that job's run_job returns, and drm_sched_entity_fini need not wait for
+ * that once the queue is empty (6.1). `push` is held from arming a job to pushing it: the entities
  * get their jobs in the order of the jobs' fences (drm_sched_entity_push_job). */
 struct poulsback_exec_ctx {
 	struct kref ref, entities;
@@ -122,7 +123,7 @@ static void context_free_rcu(struct rcu_head *rcu)
 }
 
 /* At the last user's put or the last job's release. A job's release runs in free_job: in a later
- * pass of drm_sched_main than its run_job, or in the engine's drain with both threads parked. So no
+ * pass of its scheduler than its run_job, or in the engine's drain with both parked. So no
  * scheduler uses either entity any more; both queues are empty (each queued job holds a count), so
  * neither destroy waits. */
 static void context_free(struct kref *ref)
@@ -190,14 +191,10 @@ void poulsback_exec_ctx_track(struct poulsback_job *job, struct dma_fence *fence
 void poulsback_exec_ctx_job_put(struct poulsback_job *job)
 {
 	if (job->ctx) {
-		unsigned long flags;
-
-		/* free_job can see the signal bit while the callback still runs; the fence lock serializes its
-		 * release with that callback. */
-		if (job->snapshot_fence) {
-			spin_lock_irqsave(job->snapshot_fence->lock, flags);
-			spin_unlock_irqrestore(job->snapshot_fence->lock, flags);
-		}
+		/* free_job can see the signal bit while the callback still runs: this takes the fence lock and
+		 * so waits for it. */
+		if (job->snapshot_fence)
+			dma_fence_remove_callback(job->snapshot_fence, &job->snapshot_cb);
 		dma_fence_put(job->snapshot_fence);
 		kref_put(&job->ctx->entities, context_free);
 	}
@@ -240,7 +237,7 @@ static struct dma_fence *context_snapshot(struct poulsback_exec_ctx *ctx)
 		result = fences[0];
 		kfree(fences);
 	} else {
-		array = dma_fence_array_create(n, fences, dma_fence_context_alloc(1), 1, false);
+		array = dma_fence_array_create(n, fences, dma_fence_context_alloc(1), 1);
 		if (!array) {
 			while (n)
 				dma_fence_put(fences[--n]);
@@ -249,9 +246,9 @@ static struct dma_fence *context_snapshot(struct poulsback_exec_ctx *ctx)
 			goto unlock;
 		}
 		result = &array->base;
-		/* 6.1's array fast path for signalled fences does not collect child errors: enable the callbacks
+		/* The array's fast path for signalled fences does not collect child errors: enable the callbacks
 		 * before exposing the array. */
-		dma_fence_enable_sw_signaling(result);
+		dma_fence_enable_signaling(result);
 	}
 unlock:
 	mutex_unlock(&ctx->push);

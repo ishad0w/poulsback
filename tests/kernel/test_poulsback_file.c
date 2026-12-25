@@ -3,10 +3,10 @@
 
 /* A DRM file's driver state on CPU stand-ins (file-mocks): open creates one address space
  * and one context table and numbers the file, a failed half frees the other, close
- * releases both once, the accessors read nothing from an unopened file, and the metrics
- * lines name each file's client by the id the transition records use. The address space,
- * context table, BO usage and queue counts are this suite's own stand-ins, which count what
- * the file holds. */
+ * releases both once, after the file's video client, the accessors read nothing from an
+ * unopened file, and the metrics lines name each file's client by the id the transition
+ * records use. The address space, context table, BO usage and queue counts are this suite's
+ * own stand-ins, which count what the file holds. */
 #include "../../kernel/engine/poulsback_file.c"
 
 static unsigned checks, failures;
@@ -44,9 +44,13 @@ void poulsback_vm_put(struct poulsback_vm *vm)
         free(vm);
     }
 }
+/* The file's video client as its close finds it, and the address spaces then live. */
+static struct poulsback_video_file *video_closed;
+static unsigned vms_at_video_close;
 void poulsback_video_file_close(struct drm_file *file)
 {
-    (void)file;
+    video_closed = poulsback_file_video(file);
+    vms_at_video_close = vms_live;
 }
 struct poulsback_exec_file *poulsback_exec_file_create(void)
 {
@@ -93,8 +97,9 @@ static void test_open_close(void)
     struct drm_file a = {.pid = &client_pid}, b = {.pid = &client_pid};
     u32 first;
     struct poulsback_code_page *code;
-    CHECK(!poulsback_file_vm(NULL) && !poulsback_file_exec(NULL));
-    CHECK(!poulsback_file_vm(&a) && !poulsback_file_exec(&a));
+    struct poulsback_video_file *video = (struct poulsback_video_file *)&first; /* a token */
+    CHECK(!poulsback_file_vm(NULL) && !poulsback_file_exec(NULL) && !poulsback_file_video(NULL));
+    CHECK(!poulsback_file_vm(&a) && !poulsback_file_exec(&a) && !poulsback_file_video(&a));
     debug_mmu = true;
     CHECK(poulsback_file_open(&dev, &a) == 0 && a.driver_priv);
     debug_mmu = false;
@@ -113,7 +118,12 @@ static void test_open_close(void)
     CHECK(code != poulsback_file_code_page(&b) && !code->words && !code->lock.held);
     code->words = kzalloc(4096, GFP_KERNEL);
     CHECK(mock_allocs == 3);
+    /* Its video client: none before the first use, its own, still found by its close. */
+    CHECK(!poulsback_file_video(&a));
+    poulsback_file_set_video(&a, video);
+    CHECK(poulsback_file_video(&a) == video && !poulsback_file_video(&b));
     poulsback_file_close(&dev, &a);
+    CHECK(video_closed == video && vms_at_video_close == 2 && !poulsback_file_video(&a));
     CHECK(mock_allocs == 1);
     CHECK(!a.driver_priv && !poulsback_file_vm(&a) && vms_live == 1 && execs_live == 1);
     poulsback_file_close(&dev, &a);

@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* Actual kernel/linux/6.1/gma500.patch entry functions, extracted by check-display-gtt.py. */
+/* Actual entry functions of a series' gma500.patch, extracted by check-display-gtt.py. */
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -17,6 +18,28 @@ typedef uint16_t u16;
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define spin_lock_irqsave(lock, flags) ((void)(lock), (flags) = 0)
 #define spin_unlock_irqrestore(lock, flags) ((void)(lock), (void)(flags))
+#define POULSBACK_REFUSE(err) (err)
+typedef struct {
+    int counter;
+} atomic_t;
+#define atomic_read_acquire(v) ((v)->counter)
+#define atomic_dec_return(v) (--(v)->counter)
+#define atomic_or(i, v) ((v)->counter |= (i))
+#define atomic_inc_unless_negative(v) ((v)->counter < 0 ? false : ((v)->counter++, true))
+/* The other tasks' transfers go on while the unload sleeps; only a wake-up lets
+ * it look again. */
+static int wakeups;
+static void others_run(void);
+#define wake_up_var(v) ((void)(v), wakeups++)
+#define wait_var_event(v, cond)                                                                    \
+    do {                                                                                           \
+        (void)(v);                                                                                 \
+        while (!(cond)) {                                                                          \
+            int before_ = wakeups;                                                                 \
+            others_run();                                                                          \
+            assert(wakeups == before_ + 1);                                                        \
+        }                                                                                          \
+    } while (0)
 struct drm_device {
     unsigned int event_lock;
 };
@@ -25,6 +48,7 @@ struct drm_psb_private {
     bool poulsback_sleep_prepared, poulsback_display_cycling, is_lvds_on;
     unsigned int poulsback_display_users;
     void *poulsback_pm_i2c_owner;
+    atomic_t poulsback_i2c_users;
 };
 static struct drm_psb_private owner;
 static int task, pm_task;
@@ -114,10 +138,13 @@ static int psb_intel_lvds_get_modes_body(struct drm_connector *c)
     (void)c;
     return body();
 }
-static enum drm_connector_status psb_intel_sdvo_detect_body(struct drm_connector *c, bool f)
+#if LINUX_SERIES < 606
+static enum drm_connector_status psb_intel_sdvo_detect_body(struct drm_connector *c, bool force)
+#else
+static enum drm_connector_status psb_intel_sdvo_detect_body(struct drm_connector *c)
+#endif
 {
     (void)c;
-    (void)f;
     body();
     return connector_status_connected;
 }
@@ -175,6 +202,47 @@ static int master(struct i2c_adapter *a, struct i2c_msg *m, int n)
     return body();
 }
 
+/* The unload closes the I2C transfers while two run, one of them a GMBUS port
+ * inside its bit-banging adapter: it returns after their last register access. */
+static struct i2c_adapter *running_chan, *running_gpio, *running_proxy;
+static void transfers_refused(void)
+{
+    int before = effects;
+
+    assert(gma_i2c_pre_xfer(running_chan) == -ENODEV);
+    assert(intel_gpio_pre_xfer(running_gpio) == -ENODEV);
+    assert(gmbus_xfer(running_chan, NULL, 0) == -ENODEV);
+    assert(psb_intel_sdvo_ddc_proxy_xfer(running_proxy, NULL, 0) == -ENODEV);
+    assert(effects == before);
+}
+static void others_run(void)
+{
+    transfers_refused();
+    assert(owner.poulsback_display_users == 3);
+    gma_i2c_post_xfer(running_chan);
+    intel_gpio_post_xfer(running_gpio);
+    assert(!wakeups);
+    gma_i2c_put(&owner.dev);
+}
+static void close_transfers(struct i2c_adapter *chan, struct i2c_adapter *gpio,
+                            struct i2c_adapter *proxy)
+{
+    owner = (struct drm_psb_private){0};
+    running_chan = chan;
+    running_gpio = gpio;
+    running_proxy = proxy;
+    assert(!gma_i2c_pre_xfer(chan) && !gma_i2c_get(&owner.dev) && !intel_gpio_pre_xfer(gpio));
+    gma_i2c_close(&owner.dev);
+    assert(wakeups == 1 && !owner.poulsback_display_users);
+    transfers_refused();
+    assert(!owner.poulsback_display_users);
+    /* With none running it does not wait, a second time neither. */
+    gma_i2c_close(&owner.dev);
+    owner = (struct drm_psb_private){0};
+    gma_i2c_close(&owner.dev);
+    transfers_refused();
+}
+
 int main(void)
 {
     struct drm_connector c = {&owner.dev};
@@ -229,6 +297,7 @@ int main(void)
     assert(!owner.poulsback_display_users);
     owner.poulsback_pm_i2c_owner = &pm_task;
     assert(gma_i2c_pre_xfer(&a) == -EBUSY);
+    close_transfers(&a, &gpio.adapter, &proxy);
     puts("sleep-display-access: PASS");
     return 0;
 }

@@ -213,8 +213,8 @@ array, VA mappings and PRIME operations.
 before the physical allocation; a failure rolls it back once.
 
 **Over the budget.** A charge over the budget is a capacity error, `-ENOSPC`, never a
-stop. Before refusing, it waits up to 2 s (the job timeout), only while the backing that
-unreleased jobs alone hold could make room.
+stop. Before refusing, it waits up to 2 s ([the job timeout](execution.md#deciding-the-loss)), only
+while the backing that unreleased jobs alone hold could make room.
 
 That backing is BOs with no handle, export, CPU map, display pin or kept mapping, and scenes whose
 context is gone. The charge checks again at each release, until it fits or that is no longer so.
@@ -487,7 +487,9 @@ Only `BO_CREATE` and the BO's final free use it; scene and DPM pages do not.
 | `wc_ns`, `wc_pages` | Time and pages of every `set_pages_array_wc` call at create, failed calls included |
 | `wb_ns`, `wb_pages` | Time and pages of every `set_pages_array_wb` call at pool release or a BO's WB-path free, failed calls included |
 
-The `wcpool` host suite checks it ([kernel tests](../../../tests/kernel/README.md)).
+The `wcpool` host suite checks the pool's logic; `page-pools` checks the kernel side of both pools:
+setup, shrinkers, the age work, teardown and this file
+([kernel tests](../../../tests/kernel/README.md)).
 
 ## Memory, locking and lifetime
 

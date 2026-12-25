@@ -60,6 +60,10 @@ COMPONENTS = {
         ["kernel/memory/poulsback_colour.c", "kernel/memory/poulsback_wcpool.c"],
         "kernel/test_poulsback_wcpool.c",
     ),
+    "page-pools": (
+        ["kernel/memory/poulsback_colour.c", "kernel/memory/poulsback_wcpool.c"],
+        "kernel/test_poulsback_page_pools.c",
+    ),
     "scene": (
         ["kernel/memory/poulsback_vm_layout.c", "raster/sgx535_engine121.c"],
         "kernel/test_poulsback_scene.c",
@@ -77,6 +81,7 @@ COMPONENTS = {
     "display-vblank": ([], "kernel/test_display_vblank.c"),
     "hdmi-ddc": ([], "kernel/test_hdmi_ddc.c"),
     "hdmi-mode": ([], "kernel/test_hdmi_mode.c"),
+    "cpu-power-control": ([], "kernel/test_cpu_power_control.c"),
     "cpu-power-control-table": ([], "kernel/test_cpu_power_control_table.c"),
     "hdmi": ([], "kernel/test_hdmi.c"),
     "regtable": (
@@ -391,6 +396,16 @@ COMPONENTS = {
         "test_sgx535_texture_words.c",
     ),
 }
+# A suite again with the GPU scheduler of another kernel series (tests/kernel/engine-mocks/
+# sched_mocks.h): the suite and LINUX_VERSION_CODE. A suite alone runs on 6.1's.
+SERIES_SUITES = {
+    "engine-workqueue-6.12": ("engine", "0x60c00"),
+    "engine-workqueue": ("engine", "0x70300"),
+    "video-6.6": ("video", "0x60600"),
+    "video-workqueue-6.12": ("video", "0x60c00"),
+    "video-workqueue": ("video", "0x70300"),
+}
+COMPONENTS |= {name: COMPONENTS[suite] for name, (suite, _) in SERIES_SUITES.items()}
 
 
 def identity(path):
@@ -411,6 +426,9 @@ def component_test(name):
 
 
 def component_options(name, libva_include=None):
+    if name in SERIES_SUITES:
+        suite, code = SERIES_SUITES[name]
+        return [f"-DLINUX_VERSION_CODE={code}", *component_options(suite)]
     if name in ("uapi", "twod-plan", "frame-pbe"):
         libdrm = subprocess.check_output(["pkg-config", "--cflags", "libdrm"], text=True)
         return [*shlex.split(libdrm), "-I" + str(ROOT / "include/uapi/poulsback")]
@@ -502,7 +520,7 @@ def component_options(name, libva_include=None):
         return [
             "-std=gnu11",
             "-I" + str(ROOT / "tests/kernel/debug-mocks"),
-            "-I" + str(ROOT / "include"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
         ]
     if name == "epoch":
         # The test includes sgx535_source_epoch.c and sgx535_engine_irq.c; their kernel headers
@@ -529,6 +547,7 @@ def component_options(name, libva_include=None):
         return [
             "-Wno-sign-conversion",
             "-I" + str(ROOT / "tests/kernel/framebuffer-mocks"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
             "-I" + str(ROOT / "kernel/gem"),
         ]
     if name == "overlay-plane":
@@ -544,6 +563,7 @@ def component_options(name, libva_include=None):
             "-Wno-conversion",
             "-Wno-sign-conversion",
             "-I" + str(ROOT / "tests/kernel/overlay-mocks"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
         ]
     if name == "hdmi":
         # The test includes poulsback_hdmi.c; its kernel, DRM and gma500 headers resolve to
@@ -558,6 +578,36 @@ def component_options(name, libva_include=None):
             "-Wno-sign-compare",
             "-Wno-unused-function",
             "-I" + str(ROOT / "tests/kernel/hdmi-mocks"),
+        ]
+    if name == "cpu-power-control":
+        # The test includes poulsback_cpu_power_control.c; its kernel headers resolve to CPU
+        # stand-ins. The kernel file builds under Kbuild's dialect: empty initializers, callback
+        # parameters it does not use, narrowing word arithmetic, no maybe-uninitialized.
+        return [
+            "-std=gnu11",
+            "-Wno-pedantic",
+            "-Wno-unused-parameter",
+            "-Wno-conversion",
+            "-Wno-sign-conversion",
+            "-Wno-maybe-uninitialized",
+            "-I" + str(ROOT / "tests/kernel/cpu-mocks"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
+        ]
+    if name == "page-pools":
+        # The kernel halves of both files, built as Kbuild builds them; their kernel headers
+        # resolve to CPU stand-ins, which the test defines once for both. Kbuild's dialect and
+        # warnings: empty initializers, callback parameters they do not use, narrowing arithmetic,
+        # a 64-bit bound on i386's unsigned long.
+        return [
+            "-std=gnu11",
+            "-D__KERNEL__",
+            "-Wno-pedantic",
+            "-Wno-unused-parameter",
+            "-Wno-conversion",
+            "-Wno-sign-conversion",
+            "-Wno-type-limits",
+            "-I" + str(ROOT / "tests/kernel/pool-mocks"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
         ]
     if name == "metrics":
         # The test includes poulsback_metrics.c; its kernel headers resolve to CPU stand-ins.
@@ -581,6 +631,7 @@ def component_options(name, libva_include=None):
             "-Wno-sign-conversion",
             "-Wno-unused-function",
             "-I" + str(ROOT / "tests/kernel/context-mocks"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
             "-I" + str(ROOT / "tests/kernel/vm-mocks"),
             *shlex.split(libdrm),
             "-I" + str(ROOT / "include/uapi/poulsback"),
@@ -595,6 +646,7 @@ def component_options(name, libva_include=None):
             "-Wno-conversion",
             "-Wno-unused-function",
             "-I" + str(ROOT / "tests/kernel/submit-mocks"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
             "-I" + str(ROOT / "kernel/gem"),
             "-I" + str(ROOT / "tests/kernel/vm-mocks"),
             *shlex.split(libdrm),
@@ -609,6 +661,7 @@ def component_options(name, libva_include=None):
             "-Wno-conversion",
             "-Wno-unused-function",
             "-I" + str(ROOT / "tests/kernel/gem-mocks"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
             "-I" + str(ROOT / "kernel/gem"),
             "-I" + str(ROOT / "tests/kernel/vm-mocks"),
             *shlex.split(libdrm),
@@ -627,6 +680,8 @@ def component_options(name, libva_include=None):
             "-Wno-unused-variable",
             "-Wno-pointer-arith",
             "-I" + str(ROOT / "tests/kernel/engine-mocks"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
+            "-I" + str(ROOT / "kernel/compat"),
             "-I" + str(ROOT / "tests/kernel/gem-mocks"),
             "-I" + str(ROOT / "kernel/gem"),
             "-I" + str(ROOT / "tests/kernel/vm-mocks"),
@@ -644,6 +699,7 @@ def component_options(name, libva_include=None):
             "-Wno-unused-function",
             "-Wno-pointer-arith",
             "-I" + str(ROOT / "tests/kernel/msvdx-mocks"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
             "-I" + str(ROOT / "tests/kernel/vm-mocks"),
             "-I" + str(ROOT / "kernel/video"),
             *shlex.split(libdrm),
@@ -664,6 +720,8 @@ def component_options(name, libva_include=None):
             # The vm suite's u64 is uint64_t; the kernel prints it as %llu.
             "-Wno-format",
             "-I" + str(ROOT / "tests/kernel/video-mocks"),
+            "-I" + str(ROOT / "tests/kernel/compat-mocks"),
+            "-I" + str(ROOT / "kernel/compat"),
             "-I" + str(ROOT / "tests/kernel/vm-mocks"),
             "-I" + str(ROOT / "kernel/video"),
             "-I" + str(ROOT / "kernel/gem"),

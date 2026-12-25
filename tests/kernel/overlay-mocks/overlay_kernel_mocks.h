@@ -1245,12 +1245,19 @@ static inline void wake_up_var(void *var)
     if (!p->poulsback_display_cycling || p->poulsback_display_island_unknown)
         mock_cycle_woken = true;
 }
-/* A probe while the display gate is still closed would be refused: counted. */
-static int mock_reprobe_gated;
+/* A brightness request (logged 'a') or probe ('p') while the display gate is still closed would
+ * be refused: counted. */
+static int mock_reopen_gated;
+static inline void psb_intel_opregion_asle_resume(struct drm_device *dev)
+{
+    if (to_drm_psb_private(dev)->poulsback_display_cycling)
+        mock_reopen_gated++;
+    mock_cycle_note('a');
+}
 static inline void poulsback_hdmi_reprobe(struct drm_device *dev)
 {
     if (to_drm_psb_private(dev)->poulsback_display_cycling)
-        mock_reprobe_gated++;
+        mock_reopen_gated++;
     mock_cycle_note('p');
 }
 static inline int poulsback_hdmi_cycle(struct drm_device *dev, bool begin)

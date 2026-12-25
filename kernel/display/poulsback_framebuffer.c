@@ -11,9 +11,11 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modeset_helper.h>
+#include <drm/drm_print.h>
 #include "psb_drv.h"
 #include "gem.h"
 #include "poulsback_bo.h"
+#include "poulsback_compat.h"
 #include "poulsback_display.h"
 #include "poulsback_display_psb_source.h"
 #include "poulsback_framebuffer.h"
@@ -212,7 +214,7 @@ struct drm_framebuffer *poulsback_framebuffer_create(struct drm_device *dev,
 		}
 	}
 	INIT_DELAYED_WORK(&o->retire, o->gem ? framebuffer_unpin : framebuffer_retire);
-	drm_helper_mode_fill_fb_struct(dev, &o->base, cmd);
+	poulsback_fill_fb(dev, &o->base, cmd);
 	/* DRM's prepare_fb helper reads each plane's object; the one reference is on obj[0]. */
 	for (i = 0; i < ARRAY_SIZE(o->base.obj) && (!i || cmd->pitches[i]); i++)
 		o->base.obj[i] = obj;

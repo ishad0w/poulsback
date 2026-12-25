@@ -8,6 +8,7 @@
 #include "poulsback_exec_uapi.h"
 #include "poulsback_job.h"
 #include "poulsback_transition.h"
+#include "poulsback_sched_compat.h"
 #include "poulsback_regtable.h"
 #include "poulsback_sgx_regs.h"
 #include "poulsback_file.h"
@@ -281,6 +282,8 @@ static struct poulsback_job *job_begin(struct drm_device *dev, struct drm_file *
 	*engine = poulsback_engine_get(dev);
 	if (IS_ERR(*engine))
 		return ERR_CAST(*engine);
+	if (poulsback_engine_vm_lost(*engine, poulsback_file_vm(file)))
+		return ERR_PTR(POULSBACK_ERRSITE(-EIO));
 	job = kmalloc(bytes, GFP_KERNEL);
 	if (!job)
 		return ERR_PTR(-ENOMEM);
@@ -356,7 +359,7 @@ static int job_push(struct poulsback_engine *engine, struct poulsback_job *job,
 		if (!out)
 			return POULSBACK_REFUSE(-ENOENT);
 	}
-	ret = drm_sched_job_init(&job->base, entity, file);
+	ret = poulsback_sched_job_init(&job->base, entity, file);
 	if (ret)
 		goto put;
 	if (in_syncobj) {

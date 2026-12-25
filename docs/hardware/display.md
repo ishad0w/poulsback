@@ -241,8 +241,8 @@ kernel disabled the line. Enabling DDC interrupts also left pending
 events.
 
 The driver polls for the DDC status. Its interrupt handler takes the
-hotplug interrupt, and saves and masks the I²C bits that a transfer
-enables. The handler stays off the unit during a reset: a machine stop
+hotplug interrupt, and saves and masks each I²C bit that has latched; the
+transfer's other bits stay enabled. The handler stays off the unit during a reset: a machine stop
 during reset coincided with such an access. This observation does not identify the
 sole cause.
 
