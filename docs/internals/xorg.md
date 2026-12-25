@@ -372,8 +372,8 @@ panel fitter can scale a smaller mode to the panel.
 
 A connector with the kernel's `scaling mode` enum (the panel) has the RandR output property of
 that name (`output_create_resources`). It offers the kernel's value names in the kernel's order,
-without `None`, which the kernel refuses on every connector. It shows the kernel's value at
-creation and at each read, and the DDX never sets one of its own.
+without `None`: Poulsback's kernel does not list it, and a kernel that does refuses it. It shows the
+kernel's value at creation and at each read, and the DDX never sets one of its own.
 
 A set passes the name's value to the kernel (`drmModeConnectorSetProperty`). The kernel's refusal,
 a name not offered or a value other than one atom is RandR's `BadValue`.

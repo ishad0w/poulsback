@@ -1591,7 +1591,8 @@ static bool module_get_refused;
 #define PTR_ERR(pointer) ((long)(pointer))
 #define IS_ERR(pointer) ((unsigned long)(pointer) >= (unsigned long)-4095)
 #define DRM_MODE_SCALE_FULLSCREEN 1 /* drm_mode.h; NO_SCALE is gma500's name for CENTER */
-#define DRM_MODE_SCALE_NO_SCALE 2
+#define DRM_MODE_SCALE_CENTER 2
+#define DRM_MODE_SCALE_NO_SCALE DRM_MODE_SCALE_CENTER
 #define DRM_MODE_SCALE_ASPECT 3
 #define DRM_PLANE_NO_SCALING (1 << 16)
 /* drm_fourcc.h */
@@ -7969,7 +7970,7 @@ struct drm_prop_enum_list {
     const char *name;
 };
 static const struct drm_prop_enum_list *created_enum;
-static int created_enum_count, core_scaling_calls;
+static int created_enum_count;
 static struct drm_property created_scaling = {.name = "scaling mode"};
 static struct drm_property *drm_property_create_enum(struct drm_device *dev, u32 flags,
                                                      const char *name,
@@ -7982,12 +7983,6 @@ static struct drm_property *drm_property_create_enum(struct drm_device *dev, u32
     created_enum = props;
     created_enum_count = num_values;
     return &created_scaling;
-}
-static int drm_mode_create_scaling_mode_property(struct drm_device *dev)
-{
-    dev->mode_config.scaling_mode_property = &created_scaling;
-    core_scaling_calls++;
-    return 0;
 }
 #include "framebuffer-c.current.inc"
 
@@ -10365,34 +10360,42 @@ static void lvds_connector_checks(void)
     owner.backlight_property = NULL;
 }
 
-/* Poulsbo's "scaling mode" lists exactly the modes its panel has a path for
- * (Full, Full aspect: no Center, no None); Oak Trail keeps the core's list. */
+/* The "scaling mode" lists exactly the modes the chip's panel has a path for: Full and Full aspect,
+ * and Center on Oak Trail. Every listed value is one that the set takes: KWin sets the core's None
+ * when it is listed, and leaves the panel off when the commit is refused. */
 static void scaling_property_checks(void)
 {
     static const struct drm_prop_enum_list want[] = {{DRM_MODE_SCALE_FULLSCREEN, "Full"},
-                                                     {DRM_MODE_SCALE_ASPECT, "Full aspect"}};
-    int i;
+                                                     {DRM_MODE_SCALE_ASPECT, "Full aspect"},
+                                                     {DRM_MODE_SCALE_CENTER, "Center"}};
     puts("=== scaling mode property");
-    reset_device(&panels[0]);
-    owner.dev.mode_config.scaling_mode_property = NULL;
-    psb_create_scaling_property(&owner.dev);
-    for (i = 0; i < created_enum_count; i++)
-        printf("poulsbo scaling mode %d %s\n", created_enum[i].type, created_enum[i].name);
-    if (owner.dev.mode_config.scaling_mode_property != &created_scaling || core_scaling_calls ||
-        created_enum_count != (int)ARRAY_SIZE(want))
-        fail("Poulsbo scaling mode property not its own enum");
-    for (i = 0; i < created_enum_count && i < (int)ARRAY_SIZE(want); i++)
-        if (created_enum[i].type != want[i].type || strcmp(created_enum[i].name, want[i].name))
-            fail("Poulsbo scaling mode enum not exactly Full, Full aspect");
-    model_mrst = true;
-    created_enum = NULL;
-    owner.dev.mode_config.scaling_mode_property = NULL;
-    psb_create_scaling_property(&owner.dev);
-    printf("oak trail scaling mode: core list %d\n", core_scaling_calls);
-    if (core_scaling_calls != 1 || created_enum ||
-        owner.dev.mode_config.scaling_mode_property != &created_scaling)
-        fail("Oak Trail scaling mode property not the core's");
-    core_scaling_calls = 0;
+    for (int chip = 0; chip < 2; chip++) {
+        const char *name = chip ? "oak trail" : "poulsbo";
+        const int count = chip ? 3 : 2;
+        struct drm_object_properties props = {1, {&created_scaling}, {DRM_MODE_SCALE_FULLSCREEN}};
+        struct gma_connector_state state = {0};
+        reset_device(&panels[0]);
+        model_mrst = chip;
+        created_enum = NULL;
+        created_enum_count = 0;
+        owner.dev.mode_config.scaling_mode_property = NULL;
+        psb_create_scaling_property(&owner.dev);
+        lvds_connector.dev = &owner.dev;
+        lvds_connector.base.properties = &props;
+        if (owner.dev.mode_config.scaling_mode_property != &created_scaling ||
+            created_enum_count != count)
+            fail("scaling mode property not the driver's own list");
+        for (int i = 0; i < created_enum_count; i++) {
+            printf("%s scaling mode %d %s\n", name, created_enum[i].type, created_enum[i].name);
+            if (i < count && (created_enum[i].type != want[i].type ||
+                              strcmp(created_enum[i].name, want[i].name)))
+                fail("scaling mode list");
+            if (psb_intel_lvds_atomic_set_property(&lvds_connector, &state.base, &created_scaling,
+                                                   (u64)created_enum[i].type))
+                fail("a listed scaling mode is refused");
+        }
+    }
+    lvds_connector.base.properties = &psb_lvds_props;
     reset_device(&panels[0]);
 }
 

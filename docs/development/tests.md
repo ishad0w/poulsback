@@ -407,7 +407,7 @@ The panel connector's check (`lvds_connector_checks`) makes a mode set only for 
 value on an enabled CRTC in a scaled mode.
 
 `scaling_property_checks` holds Poulsbo's `scaling mode` enum to exactly `Full` and `Full aspect`
-(Center and None fail it) and Oak Trail's to the core's list.
+(Center and None fail it) and Oak Trail's to `Full`, `Full aspect` and `Center` (None fails it).
 
 Full aspect runs on both panels (`aspect_checks`):
 

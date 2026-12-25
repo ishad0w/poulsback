@@ -438,12 +438,13 @@ The connector's `scaling mode` property selects how:
 | --- | --- | --- |
 | `Full` (default) | `PFIT_CONTROL` auto-scaling (`0x80000660`, bit 3 with a dithered panel): the picture fills the panel | `PFIT_CONTROL 0x80000000` |
 | `Full aspect` | A mode narrower than the panel's aspect (pillarbox) or wider (letterbox): centred active area, `LVDS` border bit, the same `PFIT_CONTROL` word. A mode of the panel's aspect: as `Full` | `PFIT_CONTROL` pillarbox (`0x88000000`) or letterbox (`0x8c000000`). A mode of the panel's aspect: as `Full` |
-| `None` | Not listed | `PFIT_CONTROL 0`: the fitter is off |
-| `Center` | Not listed | Listed but refused (`-EINVAL`) |
+| `Center` | Not listed | `PFIT_CONTROL 0`: the fitter is off, and the mode set centres the picture |
 
-Poulsbo's enum lists only `Full` and `Full aspect` (`psb_create_scaling_property`), so the core
-refuses any other value with `-EINVAL`. Oak Trail lists the core's four values; its property check
-(`psb_intel_lvds_atomic_set_property`) refuses `Center`.
+The enum lists only what the chip's panel has a path for (`psb_create_scaling_property`), so the
+core refuses any other value with `-EINVAL`, and `psb_intel_lvds_atomic_set_property` takes every
+listed one. A compositor may set any value that the enum lists: KWin sets `None` when it is there,
+and leaves the panel off when that commit is refused. So the core's list, which has `None`, is not
+used.
 
 On Poulsbo, `psb_intel_lvds_fixup` centres a pillarboxed picture in the commit's check, with the
 picture's width the mode's at the panel's height (`hdisplay × panel vdisplay / vdisplay`):

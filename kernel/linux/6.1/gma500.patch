@@ -553,22 +553,22 @@
 +	.atomic_commit = psb_intel_atomic_commit,
  };
  
-+/* The panel's "scaling mode": on Poulsbo only the modes its panel has a path
-+ * for (psb_intel_lvds_fixup), no centred mode and not None, which no panel
-+ * takes; Oak Trail keeps the core's list. */
++/* The panel's "scaling mode": only the modes its panel has a path for, as a
++ * compositor may set any listed value. Not the core's list: its None, which
++ * KWin sets when listed, no panel takes. Only Oak Trail's mode set centres. */
 +static void psb_create_scaling_property(struct drm_device *dev)
 +{
-+	static const struct drm_prop_enum_list psb_scaling_modes[] = {
++	static const struct drm_prop_enum_list scaling_modes[] = {
 +		{ DRM_MODE_SCALE_FULLSCREEN, "Full" },
 +		{ DRM_MODE_SCALE_ASPECT, "Full aspect" },
++		{ DRM_MODE_SCALE_CENTER, "Center" },
 +	};
++	int count = ARRAY_SIZE(scaling_modes);
 +
 +	if (IS_PSB(dev))
-+		dev->mode_config.scaling_mode_property =
-+			drm_property_create_enum(dev, 0, "scaling mode", psb_scaling_modes,
-+						 ARRAY_SIZE(psb_scaling_modes));
-+	else
-+		drm_mode_create_scaling_mode_property(dev);
++		count--;
++	dev->mode_config.scaling_mode_property =
++		drm_property_create_enum(dev, 0, "scaling mode", scaling_modes, count);
 +}
 +
  static void psb_setup_outputs(struct drm_device *dev)
@@ -9335,8 +9335,8 @@
 +/* The connector's properties under the atomic core: a scaling mode (a mode
 + * set's: psb_intel_lvds_fixup, Oak Trail's mode sets) or the backlight, in the
 + * commit's state; the commit, before its state swap, stores both and sets the
-+ * backlight (psb_intel_lvds_apply). Poulsbo's enum lists Full and Full aspect
-+ * only (psb_setup_outputs). */
++ * backlight (psb_intel_lvds_apply). Takes every scaling mode that
++ * psb_create_scaling_property lists. */
 +static int psb_intel_lvds_atomic_set_property(struct drm_connector *connector,
 +					      struct drm_connector_state *state,
 +					      struct drm_property *property, u64 value)
