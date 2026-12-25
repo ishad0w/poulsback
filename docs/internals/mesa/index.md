@@ -396,6 +396,10 @@ Texture creation accepts Mesa's texturing and unsynchronized-map hints. Neither 
 layout, allocation, bind restrictions or CPU/GPU ownership. Staging textures use the same checked
 transfers; maps retain the existing synchronization and alias exclusions.
 
+Mesa reads pixels back in another format by a blit into a staging render target. One of A8 or of a
+16-bit form is not made without the sampler bind; Mesa then converts on the CPU, and only
+`POULSBACK_TRACE` names it.
+
 ### CPU access and cleanup
 
 CPU access owns a temporary CLOEXEC dma-buf and a BEGIN/END interval. The mapping is made at the

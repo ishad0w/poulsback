@@ -14907,6 +14907,50 @@ static void private_storage_forms(int fd)
         pipe_resource_reference(&r, NULL);
     }
     CHECK(!poulsback_resource_domain_destroy(domain));
+    /* st's read-back of alpha: a STAGING target of that form is not made and st copies on the CPU,
+     * so nothing is said. That goes by the creation's own error: the line for a staging texture
+     * without memory comes after it, and it stays away after a refused KMS handle, the domain's
+     * first error. The same form asked for otherwise is named. */
+    for (unsigned kms = 0; kms < 2; kms++) {
+        const struct {
+            enum pipe_format format;
+            enum pipe_resource_usage usage;
+            bool no_memory;
+            const char *line; /* NULL: none */
+        } asked[] = {
+            {PIPE_FORMAT_A8_UNORM, PIPE_USAGE_STAGING, false, NULL},
+            {PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_USAGE_STAGING, true, "error -12 "},
+            {PIPE_FORMAT_A8_UNORM, PIPE_USAGE_STAGING, false, NULL},
+            {PIPE_FORMAT_A8_UNORM, PIPE_USAGE_DEFAULT, false, "error -22 "},
+        };
+        struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
+                                  .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                  .width0 = 79,
+                                  .height0 = 15,
+                                  .depth0 = 1,
+                                  .array_size = 1,
+                                  .bind = PIPE_BIND_RENDER_TARGET};
+        CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+        if (kms) {
+            struct pipe_resource *r = screen.resource_create(&screen, &t);
+            struct winsys_handle handle = {.type = WINSYS_HANDLE_TYPE_KMS};
+            CHECK(r && !screen.resource_get_handle(&screen, NULL, r, &handle, 0) &&
+                  poulsback_resource_domain_error(domain) == -EOPNOTSUPP);
+            pipe_resource_reference(&r, NULL);
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(asked); i++) {
+            char said[256];
+            t.format = asked[i].format;
+            t.usage = asked[i].usage;
+            multi_create_refusals = asked[i].no_memory;
+            err_begin();
+            struct pipe_resource *r = screen.resource_create(&screen, &t);
+            err_end(said, sizeof(said));
+            CHECK(!r && !multi_create_refusals);
+            CHECK(asked[i].line ? strstr(said, asked[i].line) != NULL : !said[0]);
+        }
+        CHECK(!poulsback_resource_domain_destroy(domain));
+    }
 }
 /* Another thread's open map of a texture's storage (a shared context's glTexSubImage or
  * glGetTexImage) makes a GPU use of it wait until the unmap, not fail with -EBUSY, which stopped
