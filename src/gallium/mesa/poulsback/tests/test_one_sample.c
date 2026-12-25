@@ -134,8 +134,8 @@ static void drawn(struct samples s, bool clear, struct packed *packed)
     CHECK(!c->error && c->skipped == s.skipped);
     CHECK(captable_kernel.submits || (s.skipped && !clear));
     if (packed) {
-        memcpy(&packed->shape, &c->packed_shape.shape, sizeof(packed->shape));
-        memcpy(&packed->fragment, &c->packed_state.state, sizeof(packed->fragment));
+        memcpy(&packed->shape, &c->packed[c->packed_at].shape.shape, sizeof(packed->shape));
+        memcpy(&packed->fragment, &c->packed[c->packed_at].state.state, sizeof(packed->fragment));
     }
 }
 

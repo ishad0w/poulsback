@@ -154,13 +154,16 @@ bool poulsback_ws_image_sole(struct poulsback_ws_image *image);
 /* Whether the CPU reads the image's map slowly; true of imports too. */
 bool poulsback_ws_image_write_combined(const struct poulsback_ws_image *image);
 bool poulsback_ws_depth_gpu_busy(struct poulsback_ws_depth *);
-/* One CPU access at a time, between DMA_BUF_IOCTL_SYNC's START and END. -EBUSY while the image is
- * mapped or a job holds it. The access holds a reference; a failed end keeps both and may be
- * retried. */
+/* Whether a submitted job uses the image, as of the last reap (poulsback_ws_completed). Unlike
+ * poulsback_ws_image_gpu_busy it counts the jobs that sample it, and other clients' jobs on a
+ * shared image. */
+int poulsback_ws_image_jobs(struct poulsback_ws_image *image, bool *busy);
+/* One CPU access at a time, after the jobs that it would race. -EBUSY while the image is mapped or
+ * a job of this winsys renders to it or copies it. The access holds a reference until its end. */
 int poulsback_ws_image_cpu_begin(struct poulsback_ws_image *image,
                                  enum poulsback_ws_cpu_access access, void **address,
                                  uint64_t *size);
-int poulsback_ws_image_cpu_end(struct poulsback_ws_image *image);
+void poulsback_ws_image_cpu_end(struct poulsback_ws_image *image);
 
 /* Storage for poulsback_slab.h: GENERAL, write-back BOs. A failed free is kept as cleanup_error,
  * not retried. */

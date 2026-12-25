@@ -293,6 +293,7 @@ struct poulsback_frame_writer {
         uint32_t draws, stream, pds, places;
     } plan;
     uint32_t extra[POULSBACK_FRAME_EXTRA_BOS];
+    uint16_t extra_slot[16]; /* where a handle was in EXTRA, by its low bits: a hint */
     struct draw draws[POULSBACK_FRAME_MAX_DRAWS];
     struct pixel_memo memo[PIXEL_STATES];
     uint32_t memo_epoch;
@@ -320,6 +321,12 @@ struct poulsback_frame_writer {
     uint32_t last_generation, last_outputs[2];
     struct draw_state last_state;
     bool last_outputs_set;
+    /* the SECONDARY program of the frame's last named vertex constants (constants_serial, 0:
+     * none) */
+    struct {
+        uint64_t program, va;
+        uint32_t serial, data_words;
+    } secondary;
 };
 
 static inline uint32_t align(uint32_t n, uint32_t a)

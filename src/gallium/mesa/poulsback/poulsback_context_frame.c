@@ -997,6 +997,7 @@ int poulsback_context_batch_continue(struct poulsback_context *c, unsigned attem
 static int retire_jobs(struct poulsback_context *c)
 {
     int e = 0;
+    poulsback_resource_spares_drop(c->base.screen);
     if (c->last_fence) {
         const bool finished =
             c->base.screen->fence_finish(c->base.screen, NULL, c->last_fence, OS_TIMEOUT_INFINITE);

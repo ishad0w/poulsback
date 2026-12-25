@@ -59,7 +59,7 @@ static unsigned creates, infos, closes, primes, syncs, exports, nowait_creates, 
 static bool no_space, bad_info, bad_close;
 static uint32_t cpu_sync_fault_handle;
 static int cpu_sync_fault_errno;
-static bool cpu_sync_fault_end, colour_copy_fixture;
+static bool colour_copy_fixture;
 static bool kms_fixture_mode;
 /* An imported video plane's BO (plane_imports): its own handle, size and class. */
 #define PLANE_HANDLE 61u
@@ -199,6 +199,7 @@ static bool multi_bo;
 static unsigned multi_next, multi_live, multi_class[64];
 static uint32_t multi_flags[64];       /* each BO's page flags, NO_WAIT aside */
 static uint32_t multi_flags_or;        /* flags the kernel reports for the next multi BOs */
+static unsigned multi_cap;             /* unless 0: a creation past as many live BOs has no room */
 static unsigned multi_create_refusals; /* the next multi BO creations fail with ENOMEM */
 /* SUBMIT_2D copies its rectangle between two multi BOs' memfd pages and names them */
 static bool staged_copies;
@@ -212,7 +213,6 @@ static int multi_memory = -1;
  * FD_HANDLE names each dma-buf descriptor's BO, FD_PENDING each pending fence's. */
 #define FD_TABLE 4096
 static uint32_t reserved[16], fd_handle[FD_TABLE];
-static bool sync_open[FD_TABLE];
 static bool fd_pending[FD_TABLE];
 static unsigned reserved_count, reserved_write_syncs;
 /* The next reservation export (DMA_BUF_IOCTL_EXPORT_SYNC_FILE) fails with this errno. */
@@ -451,6 +451,10 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             return -1;
         }
         if (multi_bo) {
+            if (multi_cap && multi_live >= multi_cap) {
+                errno = ENOSPC;
+                return -1;
+            }
             CHECK(bo->abi == POULSBACK_BO_ABI && multi_next < 64);
             /* each BO has its own pages of the memfd the domain was made on, so
              * what a mapping wrote is there for the next */
@@ -932,8 +936,6 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
 /* An export's close is counted; every close is the system call's. */
 int close(int fd)
 {
-    if (fd >= 0 && fd < FD_TABLE)
-        sync_open[fd] = false; /* a reused number starts with no access */
     if (fd >= 0 && fd < FD_TABLE && fd_fence[fd]) {
         fd_fence[fd] = false;
         fence_closes++;
@@ -966,24 +968,17 @@ int ioctl(int fd, unsigned long request, ...)
     }
     CHECK(request == DMA_BUF_IOCTL_SYNC);
     const struct dma_buf_sync *sync = arg;
-    /* START and END alternate on each access's own dma-buf fd: two images may be open at once */
     CHECK(fd < FD_TABLE);
-    const bool open = sync_open[fd];
     if (multi_bo) /* a read-only or write-only map asks for its own direction */
-        CHECK((sync->flags & DMA_BUF_SYNC_RW) &&
-              !(sync->flags & ~(DMA_BUF_SYNC_RW | DMA_BUF_SYNC_END)) &&
-              !!(sync->flags & DMA_BUF_SYNC_END) == open);
+        CHECK((sync->flags & DMA_BUF_SYNC_RW) && !(sync->flags & ~DMA_BUF_SYNC_RW));
     else
-        CHECK(sync->flags == (DMA_BUF_SYNC_RW | (open ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START)));
-    if (cpu_sync_fault_errno && fd_handle[fd] == cpu_sync_fault_handle &&
-        open == cpu_sync_fault_end) {
+        CHECK(sync->flags == DMA_BUF_SYNC_RW);
+    if (cpu_sync_fault_errno && fd_handle[fd] == cpu_sync_fault_handle) {
         errno = cpu_sync_fault_errno;
         cpu_sync_fault_errno = 0;
         return -1;
     }
-    sync_open[fd] = !open;
-    if (!(sync->flags & DMA_BUF_SYNC_END) && (sync->flags & DMA_BUF_SYNC_WRITE) && fd < FD_TABLE &&
-        is_reserved(fd_handle[fd]))
+    if ((sync->flags & DMA_BUF_SYNC_WRITE) && is_reserved(fd_handle[fd]))
         reserved_write_syncs++;
     syncs++;
     return 0;
@@ -2183,11 +2178,11 @@ static void texture_words_key(int fd)
                                         .swizzle_g = PIPE_SWIZZLE_Y,
                                         .swizzle_b = PIPE_SWIZZLE_Z,
                                         .swizzle_a = PIPE_SWIZZLE_W};
-    struct sgx535_texture_layout layout;
-    uint32_t bytes;
-    CHECK(poulsback_texture_layout(&description, &layout) &&
-          poulsback_texture_storage_bytes(&layout, &bytes));
-    expected_bytes = (bytes + 4095u) & ~UINT64_C(4095);
+    multi_memory = memfd_create("poulsback-texture-words", MFD_CLOEXEC);
+    CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 64 << 20));
+    multi_bo = true;
+    multi_next = multi_live = 0;
+    multi_end = 0;
     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
     struct pipe_resource *r = screen.resource_create(&screen, &description);
     CHECK(r);
@@ -2222,14 +2217,39 @@ static void texture_words_key(int fd)
                 place = &c.texture_cache[k], good = *place;
         CHECK(place && !memcmp(&sample, same ? &other.kept.t : &good.kept.t, sizeof(sample)));
     }
+    /* textures made one after another are kept beside each other */
+    struct pipe_resource *made[POULSBACK_TEXTURE_CACHE_SIZE / 2u];
+    unsigned kept = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(made); i++) {
+        struct poulsback_fragment_texture sample;
+        struct poulsback_texture_capture cap = {0};
+        const char *why = NULL;
+        struct pipe_sampler_view *next = NULL;
+        CHECK((made[i] = screen.resource_create(&screen, &description)));
+        CHECK(!poulsback_sampler_view_create(c.samplers, made[i], &d, &next));
+        CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &next));
+        CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
+                                                  &cap));
+        CHECK(!poulsback_context_texture_capture_release(&cap));
+        pipe_sampler_view_reference(&next, NULL);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(made); i++)
+        for (unsigned k = 0; k < POULSBACK_TEXTURE_CACHE_SIZE; k++)
+            kept += c.texture_cache[k].valid && c.texture_cache[k].key.resource == made[i];
+    CHECK(kept == ARRAY_SIZE(made));
     CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
     pipe_sampler_view_reference(&view, NULL);
     CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
     CHECK(!poulsback_sampler_state_delete(c.samplers, state));
     poulsback_context_texture_units_release(&c);
     CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
+    for (unsigned i = 0; i < ARRAY_SIZE(made); i++)
+        screen.resource_destroy(&screen, made[i]);
     screen.resource_destroy(&screen, r);
-    CHECK(!live_bytes && !poulsback_resource_domain_destroy(domain));
+    CHECK(!multi_live && !poulsback_resource_domain_destroy(domain));
+    multi_bo = false;
+    CHECK(!close(multi_memory));
+    multi_memory = -1;
 }
 
 /* The fragment unit 0 capture of C, through its caches, is the capture made without them. */
@@ -4833,14 +4853,13 @@ static void concurrent_levels(int fd)
     const unsigned sync_before = syncs;
     void *read = context.texture_map(&context, r, 0, PIPE_MAP_READ, &source, &from);
     uint8_t *write = context.texture_map(&context, r, 1, PIPE_MAP_WRITE, &target, &to);
-    CHECK(read && write && syncs == sync_before + 1u);
+    CHECK(read && write);
     CHECK(!context.texture_map(&context, r, 1, PIPE_MAP_READ, &target, &alias) && !alias &&
           poulsback_resource_domain_error(domain) == -EBUSY);
     memset(write, 0x5a, (size_t)to->stride * 4u);
     context.texture_unmap(&context, from);
-    CHECK(syncs == sync_before + 1u);
     context.texture_unmap(&context, to);
-    CHECK(syncs == sync_before + 2u);
+    CHECK(syncs == sync_before); /* no job uses the own image */
     screen.resource_destroy(&screen, r);
     CHECK(!live_bytes && !poulsback_resource_domain_destroy(domain));
 }
@@ -4893,18 +4912,18 @@ static void staging_hint_resources(int fd)
                     void *pixels = context.texture_map(
                         &context, r, 0, PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, &box, &transfer);
                     const unsigned cpp = f == 2 ? 8u : 16u;
-                    /* the write first waits, unlocked, for jobs that sample it */
+                    /* no job samples the own image: nothing to ask the kernel */
                     CHECK(pixels && transfer && transfer->resource == r &&
-                          transfer->stride == width * cpp && syncs == sync_before + 1u &&
-                          exports == export_before + 1u);
+                          transfer->stride == width * cpp && syncs == sync_before &&
+                          exports == export_before);
                     memset(pixels, 0x37, (size_t)transfer->stride * height);
                     CHECK(!context.texture_map(&context, r, 0,
                                                PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, &box,
                                                &alias) &&
                           !alias && poulsback_resource_domain_error(domain) == -EBUSY);
                     context.texture_unmap(&context, transfer);
-                    CHECK(syncs == sync_before + 2u && r->reference.count == 1 &&
-                          creates == allocated && r->flags == description.flags);
+                    CHECK(syncs == sync_before && r->reference.count == 1 && creates == allocated &&
+                          r->flags == description.flags);
                     maps++;
                 }
                 screen.resource_destroy(&screen, r);
@@ -7514,7 +7533,7 @@ static uint8_t *image_bytes(struct poulsback_ws_image *image, size_t bytes)
     CHECK(out && !poulsback_ws_image_cpu_begin(image, POULSBACK_WS_CPU_READ, &map, &size) &&
           size >= bytes);
     memcpy(out, map, bytes);
-    CHECK(!poulsback_ws_image_cpu_end(image));
+    poulsback_ws_image_cpu_end(image);
     return out;
 }
 /* One draw's texture capture of unit 0, adopted by the open frame as a draw's commit does. */
@@ -7582,6 +7601,19 @@ static bool rename_level_is(struct pipe_context *p, struct pipe_resource *r, uns
         same &= got[i] == value;
     free(got);
     return same;
+}
+/* A submitted job's hold on IMAGE (ON) or its retirement: a reference and the BO's
+ * reservation. The export makes the image one whose jobs only the kernel knows: no job of this
+ * winsys is behind the reservation. */
+static void job_hold(struct poulsback_ws_image *image, bool on)
+{
+    uint32_t handle = 0;
+    uint64_t va = 0;
+    int fd = -1;
+    CHECK(!poulsback_ws_image_gpu(image, &handle, &va));
+    CHECK(!on || (!poulsback_ws_image_export(image, &fd) && !close(fd)));
+    reserve(handle, on);
+    CHECK(on ? !poulsback_ws_image_ref(image) : !poulsback_ws_image_unref(image));
 }
 /* A CPU write into a texture whose current storage the open frame samples renames it, a
  * stride image (one level), a mip chain in EMGD's layouts and a sampled POT shadow alike:
@@ -7722,12 +7754,12 @@ static void sampled_write_rename(int fd)
             rename_next_frame(&c);
             CHECK(!poulsback_resource_image_acquire(r, &now) &&
                   !poulsback_ws_image_storage_info(now, &busy));
-            reserved[reserved_count++] = busy.handle;
+            job_hold(now, true);
             rename_flushes = 0;
             cpu_write(p, r, 0, &all, texels);
             CHECK(!rename_flushes && !c.error && !poulsback_resource_current_image(r, now) &&
                   c.frame_renamed_bytes == busy.bytes);
-            jobs_finish();
+            job_hold(now, false);
             /* idle storage takes the write in place */
             CHECK(!poulsback_resource_image_acquire(r, &again));
             cpu_write(p, r, 0, &all, texels);
@@ -7777,10 +7809,11 @@ static void sampled_write_rename(int fd)
         screen.resource_destroy(&screen, r);
     }
 
-    /* more than 1 MiB; shared and exported storage */
+    /* more than 1 MiB, unless nothing is copied; shared and exported storage */
     struct pipe_resource *big =
         cpu_make(&screen, PIPE_FORMAT_B8G8R8A8_UNORM, 1024, 512, 0, PIPE_BIND_SAMPLER_VIEW);
     CHECK(poulsback_resource_texture_rename(big, UINT64_MAX, false, &charged) == -EOPNOTSUPP);
+    CHECK(!poulsback_resource_texture_rename(big, UINT64_MAX, true, &charged));
     screen.resource_destroy(&screen, big);
     struct pipe_resource *shared = cpu_make(&screen, PIPE_FORMAT_B8G8R8A8_UNORM, SIDE, SIDE, 0,
                                             PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED);
@@ -7842,16 +7875,6 @@ static struct poulsback_ws_image *shadow_now(struct pipe_resource *r, bool apron
     *bytes = image_bytes(image, storage.bytes);
     CHECK(!poulsback_ws_image_unref(image));
     return image;
-}
-/* A submitted job's hold on IMAGE (ON) or its retirement: a reference and the BO's
- * reservation. */
-static void job_hold(struct poulsback_ws_image *image, bool on)
-{
-    uint32_t handle = 0;
-    uint64_t va = 0;
-    CHECK(!poulsback_ws_image_gpu(image, &handle, &va));
-    reserve(handle, on);
-    CHECK(on ? !poulsback_ws_image_ref(image) : !poulsback_ws_image_unref(image));
 }
 /* A POT shadow a submitted job samples holds the BO's reservation, not gpu_refs. A CPU write
  * of its texture and the next draw take fresh shadow storage with no SYNC_START that writes
@@ -8319,7 +8342,8 @@ static void raw_texel(struct pipe_resource *r, uint32_t x, uint32_t y, uint32_t 
           !poulsback_ws_image_cpu_begin(image, POULSBACK_WS_CPU_WRITE, &map, &size) &&
           size >= (uint64_t)y * stride + x * 4u + 4u);
     memcpy((uint8_t *)map + (size_t)y * stride + x * 4u, &value, 4u);
-    CHECK(!poulsback_ws_image_cpu_end(image) && !poulsback_ws_image_unref(image));
+    poulsback_ws_image_cpu_end(image);
+    CHECK(!poulsback_ws_image_unref(image));
 }
 /* A write of a box of level 0 refreshes only the shadow's texels it maps to (an apron copy:
  * its whole rows), in place when no job samples the shadow and in a copy of it when one does:
@@ -9581,11 +9605,9 @@ enum colour_copy_case {
     COLOUR_SAMPLED_MAP,
     COLOUR_MIP_RESTORE,
     COLOUR_TARGET_MAP,
-    COLOUR_TARGET_END,
     COLOUR_INVALID_BIND,
     COLOUR_ALLOC_BIND,
     COLOUR_DESTROY_MAP,
-    COLOUR_DESTROY_END,
     COLOUR_PENDING_STORE,
     COLOUR_PENDING_LOSS,
     COLOUR_CASES
@@ -9679,15 +9701,15 @@ static void colour_copy_lifecycle(int fd, enum colour_copy_case case_id)
         p->flush(p, NULL, 0);
         CHECK(!c->error && frame_submits == previous + 3);
         pipe_resource_reference(&square, NULL);
-    } else if (case_id == COLOUR_TARGET_MAP || case_id == COLOUR_TARGET_END ||
-               case_id == COLOUR_DESTROY_MAP || case_id == COLOUR_DESTROY_END) {
-        const bool destroying = case_id == COLOUR_DESTROY_MAP || case_id == COLOUR_DESTROY_END;
-        const bool end_failure = case_id == COLOUR_TARGET_END || case_id == COLOUR_DESTROY_END;
+    } else if (case_id == COLOUR_TARGET_MAP || case_id == COLOUR_DESTROY_MAP) {
+        const bool destroying = case_id == COLOUR_DESTROY_MAP;
         struct poulsback_ws_image *canonical = NULL;
         uint32_t handle;
         uint64_t va;
+        int shared = -1; /* so that its CPU access asks the kernel, where the fault is */
         CHECK(!poulsback_resource_image_acquire(r, &canonical) &&
               !poulsback_ws_image_gpu(canonical, &handle, &va) &&
+              !poulsback_ws_image_export(canonical, &shared) && !close(shared) &&
               !poulsback_ws_image_unref(canonical));
         if (destroying)
             cpu_write(&other, r, 1, &pixel, &patch);
@@ -9695,17 +9717,12 @@ static void colour_copy_lifecycle(int fd, enum colour_copy_case case_id)
         p->clear(p, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &black, 1.0, 0);
         cpu_write(&other, stage, 0, &pixel, &draw);
         cpu_sync_fault_handle = handle;
-        cpu_sync_fault_end = end_failure;
         /* a START that fails for good (ENOMEM); EINTR and EAGAIN are repeated (drmIoctl) */
-        cpu_sync_fault_errno = end_failure ? EIO : ENOMEM;
+        cpu_sync_fault_errno = ENOMEM;
         if (destroying) {
             p->destroy(p);
             p = NULL;
             CHECK(!cpu_sync_fault_errno);
-            if (end_failure) {
-                CHECK(context_live && !other.texture_map(&other, r, 1, PIPE_MAP_READ, &pixel, &t));
-                return; /* unknown publication still owns the transfer and both resources */
-            }
             CHECK(!context_live);
             const uint32_t *read = (const uint32_t *)cpu_read(&other, r, 1, &pixel);
             CHECK(*read == patch);
@@ -9720,15 +9737,6 @@ static void colour_copy_lifecycle(int fd, enum colour_copy_case case_id)
         CHECK(!map && !cpu_sync_fault_errno && c->colour_copy.written &&
               c->fb.cbufs[0].texture == stage);
         CHECK(!other.texture_map(&other, r, 1, PIPE_MAP_READ, &pixel, &t));
-        if (case_id == COLOUR_TARGET_END) {
-            struct pipe_fence_handle *fence = NULL;
-            CHECK(c->error == -EIO);
-            p->flush(p, &fence, 0);
-            CHECK(fence && poulsback_fence_error(fence) && c->colour_copy.written &&
-                  c->error == -EIO);
-            screen.fence_reference(&screen, &fence, NULL);
-            return; /* the child owns the held transfer and stage until it exits */
-        }
         CHECK(!c->error && c->colour_copy.error == -ENOMEM);
         p->flush(p, NULL, 0);
         CHECK(!c->error && !c->colour_copy.written && !c->colour_copy.error);
@@ -9736,7 +9744,6 @@ static void colour_copy_lifecycle(int fd, enum colour_copy_case case_id)
          * repeated, as every other ioctl of the winsys is, and the map goes on */
         const unsigned started = syncs;
         cpu_sync_fault_handle = handle;
-        cpu_sync_fault_end = false;
         cpu_sync_fault_errno = EINTR;
         void *again = other.texture_map(&other, r, 1, PIPE_MAP_READ, &pixel, &t);
         CHECK(again && !cpu_sync_fault_errno && syncs == started + 1u);
@@ -9764,7 +9771,7 @@ static void colour_copy_lifecycle(int fd, enum colour_copy_case case_id)
             return;
         }
         CHECK(!poulsback_fence_error(fence) && !c->error && !c->colour_copy.written &&
-              !c->colour_copy.leased && syncs == transfers + 4u);
+              !c->colour_copy.leased && syncs == transfers);
         screen.fence_reference(&screen, &fence, NULL);
         const uint32_t *read = (const uint32_t *)cpu_read(&other, r, 1, &pixel);
         CHECK(*read == draw);
@@ -10327,6 +10334,137 @@ static void cover_copy_jobs(int fd)
     frame_submits = previous;
 }
 
+/* The storage that R kept at its rename, idle now, is given back when a creation finds no room, at a
+ * context's reclaim and when R is exported; and all textures together keep at most 8 MiB. */
+static void kept_storage(struct pipe_context *p, struct pipe_resource *r)
+{
+    enum { MIB = 512, COUNT = 12 };
+    const struct pipe_box all = {.width = 64, .height = 64, .depth = 1};
+    struct pipe_resource *more, *big[COUNT];
+    uint64_t charged;
+    const unsigned kept = multi_live;
+    multi_cap = multi_live;
+    more = cpu_make(p->screen, PIPE_FORMAT_B8G8R8A8_UNORM, 64, 64, 0, PIPE_BIND_SAMPLER_VIEW);
+    CHECK(multi_live == kept);
+    multi_cap = 0;
+    pipe_resource_reference(&more, NULL);
+    CHECK(multi_live == kept - 1u);
+    free(cpu_read(p, r, 0, &all));
+    CHECK(!poulsback_resource_texture_rename(r, 1u << 20, false, &charged) && multi_live == kept);
+    CHECK(!poulsback_context_reclaim((struct poulsback_context *)p) && multi_live == kept - 1u);
+    for (unsigned i = 0; i < COUNT; i++)
+        big[i] =
+            cpu_make(p->screen, PIPE_FORMAT_B8G8R8A8_UNORM, MIB, MIB, 0, PIPE_BIND_SAMPLER_VIEW);
+    const unsigned all_live = multi_live;
+    for (unsigned i = 0; i < COUNT; i++) {
+        CHECK(!poulsback_resource_texture_rename(big[i], 1u << 20, false, &charged) &&
+              charged == 1u << 20);
+        CHECK(multi_live == all_live + i % 8u + 1u);
+    }
+    for (unsigned i = 0; i < COUNT; i++)
+        pipe_resource_reference(&big[i], NULL);
+    CHECK(multi_live == kept - 1u);
+    CHECK(!poulsback_resource_texture_rename(r, 1u << 20, false, &charged) && multi_live == kept);
+    struct winsys_handle handle = {.type = WINSYS_HANDLE_TYPE_FD};
+    CHECK(p->screen->resource_get_handle(p->screen, p, r, &handle, 0) && multi_live == kept - 1u);
+    close((int)handle.handle);
+}
+
+/* An own image: the jobs that this winsys submitted say whether one still samples it, without a
+ * question to the kernel. A whole write past a running job renames, and the storage before is the
+ * next one's once its job ends, so a texture written every frame makes no BO. A write of a part
+ * waits, and a read of a texture in the GPU's own layout does not. */
+static void own_image_jobs(int fd)
+{
+    enum { SIDE = 64, FRAMES = 4 };
+    struct pipe_screen screen = {.fence_reference = pipeline_fence_reference,
+                                 .fence_finish = pipeline_fence_finish,
+                                 .is_format_supported = mip_format_supported};
+    struct poulsback_resource_domain *domain;
+    const unsigned previous = frame_submits;
+    multi_memory = memfd_create("poulsback-own-image", MFD_CLOEXEC);
+    CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 256 << 20));
+    multi_bo = depth_sampling = engine_alloc = frame_addresses = true;
+    multi_next = multi_live = 0;
+    multi_end = 0;
+    const uint64_t starts[] = {0x60000000u, 0x20000000u, 0x40000000u,
+                               0x50000000u, 0x70000000u, 0x34000000u};
+    memcpy(frame_va, starts, sizeof(frame_va));
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    glsl_type_singleton_init_or_ref();
+    poulsback_nir_screen_init(&screen);
+    struct pipe_context *p = poulsback_context_create(&screen, NULL, 0);
+    CHECK(p);
+    engine_alloc = false;
+    struct pipe_resource *r = cpu_make(&screen, PIPE_FORMAT_B8G8R8A8_UNORM, SIDE, SIDE, 0,
+                                       PIPE_BIND_SAMPLER_VIEW),
+                         *target = cpu_make(&screen, PIPE_FORMAT_B8G8R8A8_UNORM, SIDE, SIDE, 6,
+                                            PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+    const struct pipe_box all = {.width = SIDE, .height = SIDE, .depth = 1};
+    const struct pipe_box part = {.x = 8, .y = 16, .width = 4, .height = 4, .depth = 1};
+    static uint32_t texels[SIDE * SIDE];
+    /* upside down, so a draw */
+    const struct pipe_box flipped = {.y = SIDE, .width = SIDE, .height = -SIDE, .depth = 1};
+    const struct pipe_blit_info info = cpu_blit_info(target, target->format, 0, &all, r, &flipped);
+    struct poulsback_ws_image *image[FRAMES + 1] = {0};
+    unsigned live = 0;
+    jobs_run = true;
+    for (unsigned frame = 0; frame < FRAMES; frame++) {
+        uint64_t va;
+        texels[0] = frame;
+        /* the write before the job of the last frame ends */
+        const unsigned asked = primes, waits = pipeline_finishes, made = multi_live;
+        engine_alloc = false; /* the BOs made here are the texture's */
+        cpu_write(p, r, 0, &all, texels);
+        engine_alloc = true;
+        CHECK(primes == asked && pipeline_finishes == waits);
+        CHECK(!poulsback_resource_image_acquire(r, &image[frame]) &&
+              !poulsback_ws_image_gpu(image[frame], &job_watch, &va) &&
+              !poulsback_ws_image_unref(image[frame]));
+        CHECK(!frame || image[frame] != image[frame - 1]);
+        CHECK(frame < 2 || (image[frame] == image[frame - 2] && multi_live == made));
+        jobs_finish();
+        p->blit(p, &info);
+        CHECK(job_listed && poulsback_resource_sampled_pending(r));
+        live = multi_live;
+    }
+    /* a part keeps the storage: it waits for the job */
+    const unsigned waits = pipeline_finishes;
+    cpu_write(p, r, 0, &part, texels);
+    CHECK(pipeline_finishes == waits + 1u && multi_live == live &&
+          poulsback_resource_current_image(r, image[FRAMES - 1]) &&
+          !poulsback_resource_sampled_pending(r));
+    engine_alloc = false;
+    struct pipe_resource *chain =
+        cpu_make(&screen, PIPE_FORMAT_B8G8R8A8_UNORM, SIDE, SIDE, 6, PIPE_BIND_SAMPLER_VIEW);
+    engine_alloc = true;
+    CHECK(!poulsback_resource_texture(chain, NULL));
+    cpu_write(p, chain, 0, &all, texels);
+    const struct pipe_blit_info laid =
+        cpu_blit_info(target, target->format, 0, &all, chain, &flipped);
+    p->blit(p, &laid);
+    reserved_write_syncs = 0;
+    const unsigned finishes = pipeline_finishes;
+    CHECK(poulsback_resource_sampled_pending(chain));
+    free(cpu_read(p, chain, 0, &all));
+    CHECK(pipeline_finishes == finishes && !reserved_write_syncs &&
+          poulsback_resource_sampled_pending(chain));
+    pipe_resource_reference(&chain, NULL);
+    jobs_run = engine_alloc = false;
+    jobs_finish();
+    job_watch = 0;
+    kept_storage(p, r);
+    pipe_resource_reference(&target, NULL);
+    pipe_resource_reference(&r, NULL);
+    p->destroy(p);
+    glsl_type_singleton_decref();
+    CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !engine_live &&
+          !context_live && !indices_live);
+    multi_bo = depth_sampling = engine_alloc = frame_addresses = false;
+    CHECK(!close(multi_memory));
+    multi_memory = -1;
+    frame_submits = previous;
+}
 static bool use_is(const struct poulsback_frame_use *u, bool whole, bool zs, int32_t x0, int32_t y0,
                    int32_t x1, int32_t y1)
 {
@@ -14106,7 +14244,8 @@ static void video_plane_kms(int fd)
     const bool mapped_given = KMS(gbm, 0);
     err_end(said, sizeof(said));
     CHECK(!mapped_given && h.handle == 77 && strstr(said, "refused (-16)") && !kms_video_imports);
-    CHECK(!poulsback_ws_image_cpu_end(image) && !poulsback_ws_image_unref(image));
+    poulsback_ws_image_cpu_end(image);
+    CHECK(!poulsback_ws_image_unref(image));
     /* both planes: the one handle, each plane's own pitch and offset, LINEAR; nothing on stderr */
     uint64_t value = 0;
     err_begin();
@@ -14362,7 +14501,8 @@ static void scanout_kms_fixture(int fd)
     CHECK(!poulsback_ws_image_cpu_begin(mapped, POULSBACK_WS_CPU_READ_WRITE, &cpu, &bytes));
     h.handle = 77;
     CHECK(!screen.resource_get_handle(&screen, NULL, r, &h, 0) && h.handle == 77);
-    CHECK(!poulsback_ws_image_cpu_end(mapped) && !poulsback_ws_image_unref(mapped));
+    poulsback_ws_image_cpu_end(mapped);
+    CHECK(!poulsback_ws_image_unref(mapped));
     CHECK(screen.resource_get_handle(&screen, NULL, r, &h, 0) && h.handle == 51);
     CHECK(!kms_primary_closes && !kms_private_closes);
     struct winsys_handle foreign = {.type = WINSYS_HANDLE_TYPE_FD,
@@ -15315,17 +15455,16 @@ int main(void)
     uint64_t size;
     const unsigned fds_before = open_fds();
     CHECK(!poulsback_ws_image_cpu_begin(image, POULSBACK_WS_CPU_READ_WRITE, &mapping, &size));
-    CHECK(size == BO_BYTES && primes == 1 && syncs == 1 && open_fds() == fds_before + 1);
+    /* an own image that no job uses: no dma-buf, so no descriptor; the mapping is the image's until
+     * its last unref and the next map reuses it */
+    CHECK(size == BO_BYTES && !primes && !syncs && open_fds() == fds_before);
     ((unsigned char *)mapping)[22369616] = 0x5a;
-    CHECK(!poulsback_ws_image_cpu_end(image) && syncs == 2);
-    /* the dma-buf fd lives from START to END; the mapping is the image's until its last unref and the
-     * next map reuses it (a thousand mapped images must not hold a thousand fds) */
-    CHECK(open_fds() == fds_before);
+    poulsback_ws_image_cpu_end(image);
     void *again;
     CHECK(!poulsback_ws_image_cpu_begin(image, POULSBACK_WS_CPU_READ_WRITE, &again, &size));
-    CHECK(again == mapping && primes == 2 && syncs == 3 &&
-          ((unsigned char *)again)[22369616] == 0x5a);
-    CHECK(!poulsback_ws_image_cpu_end(image) && syncs == 4 && open_fds() == fds_before);
+    CHECK(again == mapping && ((unsigned char *)again)[22369616] == 0x5a);
+    poulsback_ws_image_cpu_end(image);
+    CHECK(!primes && !syncs && open_fds() == fds_before);
 
     screen.resource_destroy(&screen, resource);
     bad_close = true;
@@ -15350,7 +15489,7 @@ int main(void)
           normal.span == POULSBACK_IMAGE_MAX_BYTES && normal.layout == SGX535_TEXTYPE_STRIDE &&
           !normal.offset && normal.planes == 1);
     CHECK(screen.resource_get_handle(&screen, NULL, resource, &wh, 0));
-    CHECK(primes == 3);
+    CHECK(primes == 1);
     struct pipe_resource *alias = screen.resource_from_handle(&screen, &t, &wh, 0);
     CHECK(alias && imports == 1 && closes == 3);
     struct poulsback_ws_image *alias_image = NULL, *base_image = NULL;
@@ -15374,7 +15513,7 @@ int main(void)
           !memcmp(&absent, &original, sizeof(absent)));
     struct winsys_handle old_handle = wh;
     CHECK(!screen.resource_get_handle(&screen, NULL, resource, &wh, 0) &&
-          !memcmp(&wh, &old_handle, sizeof(wh)) && primes == 3);
+          !memcmp(&wh, &old_handle, sizeof(wh)) && primes == 1);
     param = UINT64_MAX;
     CHECK(!screen.resource_get_param(&screen, NULL, resource, 0, 0, 0, PIPE_RESOURCE_PARAM_STRIDE,
                                      0, &param) &&
@@ -15386,7 +15525,7 @@ int main(void)
     struct poulsback_resource_view small;
     CHECK(!poulsback_resource_view_get(resource, 3, 0, &small) && small.width == 8 &&
           small.height == 8 && small.span == 256 && small.offset == 21504 && !small.pitch);
-    CHECK(!poulsback_ws_image_export(image, &exported) && exported >= 0 && primes == 4);
+    CHECK(!poulsback_ws_image_export(image, &exported) && exported >= 0 && primes == 2);
     CHECK(!close(exported) && !poulsback_ws_image_unref(image));
     screen.resource_destroy(&screen, resource);
     CHECK(closes == 5 && !live_bytes && !poulsback_resource_domain_destroy(domain));
@@ -15403,6 +15542,7 @@ int main(void)
     npot_mipmap_jobs(fd);
     x8_mipmap_jobs(fd);
     cover_copy_jobs(fd);
+    own_image_jobs(fd);
     frame_use_glue(fd);
     pending_clears(fd);
     depth_entry_parts(fd, PIPE_FORMAT_Z24X8_UNORM);

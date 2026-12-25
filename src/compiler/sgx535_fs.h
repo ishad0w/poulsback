@@ -318,10 +318,10 @@ enum { SGX535_FS_PACKED_V0 = 10, SGX535_FS_PACKED_V1 = 11 };
 struct sgx535_fs_key {
     struct sgx535_fs_varying varying[SGX535_FS_MAX_VARYINGS];
     struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS];
-    /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, the product within
-     * one step of the F32 one before the epilogue: a clamped GL colour, whose precision is the
-     * framebuffer's (GL 2.1 2.14.9), or an attribute of four normalized bytes that the vertex
-     * program passes unchanged. */
+    /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, a product or a blend
+     * within one step of the F32 one before the epilogue, a chain of two within two: a clamped GL
+     * colour, whose precision is the framebuffer's (GL 2.1 2.14.9), or an attribute of four
+     * normalized bytes that the vertex program passes unchanged. */
     uint16_t unorm;
     /* 1 + the first of four constant-buffer dwords (sgx535_fs_color_uniform), else 0. The draw
      * holds the values of unorm_channels in [0, 1], so they may feed COLOR0 as bytes
@@ -526,7 +526,8 @@ struct sgx535_fs_program {
     struct sgx535_use_instruction color_double[2];
     /* An F32 colour that has a byte form under key alpha_dead */
     uint8_t alpha_dead_bytes;
-    /* A straight-line program with values that key alpha_dead would drop */
+    /* A straight-line program with values that key alpha_dead would drop, or a byte form whose
+     * alpha may cost a SOP2 of its own */
     uint8_t alpha_values;
     /* GL's fog (key unorm_fog): fog_src's bytes hold the fog colour's R, G and B and the factor in
      * the alpha, by which the epilogue blends the colour word with it; the alpha stays the colour
@@ -550,6 +551,9 @@ enum sgx535_fs_status sgx535_fs_varying_flow(const struct sgx535_fs_instruction 
 #define SGX535_FS_UNIFORM_SCALAR 16u
 int32_t sgx535_fs_color_uniform(const struct sgx535_fs_instruction *, uint32_t count,
                                 uint8_t *channels);
+/* The varyings that COLOR0 reads through sums, products and clamps alone, each channel its own
+ * component or the alpha: those whose bytes a byte form may take (key unorm). */
+uint16_t sgx535_fs_color_varyings(const struct sgx535_fs_instruction *, uint32_t count);
 /* The float uniform dwords whose +0.0 removes a product exactly, bit by bit those of key
  * zero_uniforms; returns their count
  * (docs/internals/compiler/fragment.md#zero-uniform-products). */
@@ -732,6 +736,8 @@ struct sgx535_fs_epilogue_key {
 };
 /* A zero colour mask, the logic op NOOP, or the blend ZERO, ONE with the add equation. */
 bool sgx535_fs_epilogue_no_color(const struct sgx535_fs_epilogue_key *key);
+/* The instructions an opaque link adds to PROGRAM's body for COLOR0, but for a pack's moves. */
+uint32_t sgx535_fs_color_instructions(const struct sgx535_fs_program *program);
 /* Whether KEY never reads COLOR0's alpha (sgx535_fs_key alpha_dead). */
 bool sgx535_fs_alpha_dead(const struct sgx535_fs_epilogue_key *key);
 /* The value of SGX535_FS_CONSTANT_EPILOGUE. */

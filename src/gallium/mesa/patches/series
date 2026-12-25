@@ -18,6 +18,8 @@ index-bounds.patch
 ff-program-draw-buffers.patch
 ff-program-lighting-pop.patch
 two-sided-program.patch
+opaque-colour-rows.patch
 bitmap-discard.patch
 bitmap-hold.patch
 bitmap-no-memory.patch
+generic0-client-array.patch

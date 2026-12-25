@@ -793,6 +793,8 @@ struct poulsback_context {
     unsigned sample_mask, min_samples;
     /* bumped by every bind and setter of the state above */
     uint32_t state_serial;
+    /* those of a RASTER, BLEND or DEPTH bind */
+    uint32_t object_serial;
     /* the bound state's check at SERIAL */
     struct poulsback_supported {
         uint32_t serial;
@@ -802,6 +804,7 @@ struct poulsback_context {
     /* unproj_mask's answer, dropped when a VS, FS or ELEMENTS is bound */
     bool unproj_known;
     uint8_t unproj_mask;
+    uint64_t vertex_unorm; /* poulsback_vertex_shader_passed of the bound VS and byte ELEMENTS */
     nir_shader *scene_fragment;
     struct poulsback_scene_sample_input scene_samples;
     uint32_t scene_color_format;
@@ -872,7 +875,8 @@ struct poulsback_context {
         uint8_t *data;
         struct pipe_resource *resource;
         unsigned bytes, offset;
-        bool lost; /* the last update found no host memory: the stage's draws are refused */
+        uint32_t serial; /* of DATA, from 1 */
+        bool lost;       /* the last update found no host memory: the stage's draws are refused */
     } constant[2];
     struct pipe_fence_handle *last_fence, *failed_fence, *signalled_fence;
     bool have_viewport, scene_depth_ready;
@@ -929,20 +933,26 @@ struct poulsback_context {
         struct poulsback_fragment_texture t[SGX535_FS_MAX_SAMPLERS];
     } period;
     bool period_off;
-    /* The last draw's packed fragment state and frame shape at state SERIAL; OK: it has a form. */
-    struct poulsback_packed_state {
-        bool valid, ok, flat;
-        uint32_t serial;
-        struct poulsback_fragment_state state;
-    } packed_state;
-    struct poulsback_packed_shape {
-        bool valid, solid, flat, depth, unculled;
-        uint32_t serial, clear;
-        const nir_shader *fragment;
-        int status;
-        const char *refusal;
-        poulsback_frame_shape shape;
-    } packed_shape;
+    /* The packed fragment states and frame shapes of the last two sets of RASTER, BLEND
+     * and DEPTH at SERIAL of the rest of the bound state, last found at state_serial SEEN; OK: the
+     * state has a form. */
+    struct poulsback_packed {
+        const struct state *raster, *blend, *depth;
+        uint32_t serial, seen;
+        struct poulsback_packed_state {
+            bool valid, ok, flat;
+            struct poulsback_fragment_state state;
+        } state;
+        struct poulsback_packed_shape {
+            bool valid, solid, flat, depth, unculled;
+            uint32_t clear;
+            const nir_shader *fragment;
+            int status;
+            const char *refusal;
+            poulsback_frame_shape shape;
+        } shape;
+    } packed[2];
+    uint32_t packed_at; /* the last draw's */
     int error;
     /* outcomes by enum poulsback_capacity, printed at destroy */
     unsigned capacity[CAPACITY_KINDS];

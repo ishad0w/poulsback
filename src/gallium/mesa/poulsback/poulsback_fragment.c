@@ -35,9 +35,10 @@ struct body {
     bool dead_tried;
     bool alpha_dead; /* it is such a form: in no slot */
     /* from here to PACKED the key, which that form shares */
-    bool flat, clamped;
+    bool flat;
+    bool flat_last;         /* flat filled triangles whose epilogue issues nothing (body_packed) */
+    uint16_t unorm;         /* the key's: a clamped COL0 and byte vertex attributes */
     uint16_t routed;        /* the TC slots iterated flat for the vertex program */
-    uint16_t unorm;         /* the TC slots of byte vertex attributes, which may combine as bytes */
     uint16_t unorm_uniform; /* 1 + the uniform colour's dword when its values lie in [0, 1] */
     uint16_t unorm_fog;     /* the same for the fog colour's */
     uint16_t zero_uniforms; /* the zero_uniform dwords holding +0.0 */
@@ -87,9 +88,10 @@ struct poulsback_fragment {
     struct poulsback_fragment_coordinate coordinate[SGX535_FS_MAX_SAMPLERS];
     bool flat; /* a generic varying is flat */
     /* the TC slots whose varying may iterate flat when the vertex program writes it alike on every
-     * vertex, and combine in bytes when it is a byte attribute */
+     * vertex */
     uint16_t routable;
     uint64_t routable_locations; /* their locations */
+    uint64_t unorm_locations;    /* of these, those of sgx535_fs_color_varyings */
     uint8_t derivative_axes;
     /* COLOR0's alpha is 1.0 where the texel channels and uniforms in ALPHA are (sgx535_fs_alpha_one) */
     bool alpha_one;
@@ -111,7 +113,7 @@ struct poulsback_fragment {
     bool fogged;
     bool last_valid;
     bool last_tex_consts;
-    bool last_untested; /* the last draw ran without its alpha test */
+    uint8_t last_alpha_test, last_blend; /* the last draw's key by tested_state() */
     const struct sgx535_fs_variant *last_variant;
     struct poulsback_fragment_state last_state;
     uint32_t last_viewport[6];
@@ -178,10 +180,13 @@ static const char *slots(struct poulsback_fragment *f)
              k++)
             if (f->ir.ir[f->ir.ir[i].src[k]].op == SGX535_FS_INPUT)
                 f->routable &= (uint16_t)~(1u << f->ir.ir[f->ir.ir[i].src[k]].index);
-    f->routable_locations = 0;
+    const uint16_t colours = sgx535_fs_color_varyings(f->ir.ir, f->ir.count);
+    f->routable_locations = f->unorm_locations = 0;
     for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
-        if (f->routable >> v & 1u && f->ir.varying_location[v] < 64u)
+        if (f->routable >> v & 1u && f->ir.varying_location[v] < 64u) {
             f->routable_locations |= UINT64_C(1) << f->ir.varying_location[v];
+            f->unorm_locations |= (uint64_t)(colours >> v & 1u) << f->ir.varying_location[v];
+        }
     return NULL;
 }
 
@@ -851,20 +856,23 @@ static enum sgx535_fs_status body_compile(struct poulsback_fragment *f,
 /* COL0 as one U8 dword from the vertex's BASE colour (V0; USECOLFLOAT clear, EMGD's 0x0dc0a00f) in
  * place of four F32 words through TC0: B takes that body when it compiles no longer and no wider
  * than the F32 one. Only a clamped colour (GL 2.1 2.14.9) that is the first varying, whose place
- * after POSITION is the BASE colour's. V0's U8 conversion rounds one step apart from PCKU8F32 at
- * some values, so a colour that reaches COLOR0 alone, or a chain scaled by 4 or 8, keeps F32. Only
- * the layouts read back on both devices pack: a smooth V0 as the first issue and nothing but
- * texture reads after it, each right after the one before (one texel, with or without the alpha
+ * after POSITION is the BASE colour's. V0's U8 interpolation rounds one step apart from PCKU8F32 at
+ * some values, so a smooth colour that reaches COLOR0 alone, or a chain scaled by 4 or 8, keeps
+ * F32. Only the layouts read back on both devices pack: a smooth V0 as the first issue and nothing
+ * but texture reads after it, each right after the one before (one texel, with or without the alpha
  * test's ZABS, and two texels, read back with the view model's chain, where EMGD issues texture 0
  * with V0; docs/internals/compiler/index.md). Not known: where the issue after a flat V0 lands
- * (docs/internals/compiler/fragment.md#packed-col0). Not measured: an F32 coordinate after V0. Both
- * stay F32. */
+ * (docs/internals/compiler/fragment.md#packed-col0), so a flat one packs only as the draw's one
+ * issue, with none after it. Not measured: an F32 coordinate after V0. Both stay F32. */
 static void body_packed(struct poulsback_fragment *f, const struct sgx535_fs_key *f32, bool swap_rb,
                         struct body *b)
 {
     struct sgx535_fs_key key = *f32;
+    const bool flat = key.varying[0].interp == SGX535_FS_FLAT;
     struct sgx535_fs_program *p = malloc(sizeof(*p));
-    if (!p || key.varying[0].components != 4u || key.varying[0].interp != SGX535_FS_SMOOTH) {
+    if (!p || key.varying[0].components != 4u ||
+        (flat && (!b->flat_last || b->program.iteration_count != 1u || b->program.kill != 0xffu ||
+                  b->program.kill_pred))) {
         free(p);
         return;
     }
@@ -874,7 +882,7 @@ static void body_packed(struct poulsback_fragment *f, const struct sgx535_fs_key
                   (p->color_form == SGX535_FS_COLOR_WORD ||
                    (p->color_form == SGX535_FS_COLOR_CHAINED_WORD && p->color_scale <= 2u &&
                     p->color_pre.opcode == SGX535_USE_SOP2)) &&
-                  p->color_word.opcode == SGX535_USE_SOP2 &&
+                  (flat || p->color_word.opcode == SGX535_USE_SOP2) &&
                   p->instruction_count <= b->program.instruction_count &&
                   p->primary <= b->program.primary;
     for (uint32_t i = 0; proven && i < p->iteration_count; i++)
@@ -895,10 +903,8 @@ static void body_build(struct poulsback_fragment *f, struct body *b)
     if (f->color >= 0) {
         key.varying[f->color].interp = b->flat ? SGX535_FS_FLAT : SGX535_FS_SMOOTH;
         key.varying[f->color].packed = 0;
-        /* a clamped colour has the target's 8-bit precision: the backend may keep it in bytes */
-        key.unorm = (uint16_t)(b->clamped ? 1u << f->color : 0u);
     }
-    key.unorm |= b->unorm;
+    key.unorm = b->unorm;
     /* The secondary and back colours follow the shade model too; one the program declares flat
      * stays flat. */
     for (uint32_t v = 0; b->flat && v < SGX535_FS_MAX_VARYINGS; v++)
@@ -919,7 +925,7 @@ static void body_build(struct poulsback_fragment *f, struct body *b)
     memcpy(key.sampler, b->sampler, sizeof(key.sampler));
     if (body_compile(f, &key, b->swap_rb, &b->program) != SGX535_FS_OK)
         b->refusal = b->program.reason ? b->program.reason : "no reason from the compiler";
-    else if (b->clamped && f->color == 0)
+    else if (b->unorm & 1u && f->color == 0)
         body_packed(f, &key, b->swap_rb, b);
 }
 
@@ -935,16 +941,16 @@ static bool body_forms(const struct body *x, uint32_t units,
     return true;
 }
 
-static struct body *body(struct poulsback_fragment *f, bool flat, bool clamped, uint16_t routed,
-                         uint16_t unorm, uint16_t unorm_uniform, uint16_t unorm_fog,
+static struct body *body(struct poulsback_fragment *f, bool flat, bool flat_last, uint16_t unorm,
+                         uint16_t routed, uint16_t unorm_uniform, uint16_t unorm_fog,
                          uint16_t zero_uniforms, bool color_matrix_f16, bool swap_rb,
                          bool frag_origin, const struct poulsback_fragment_texture *const *texture)
 {
     struct body *b = &f->body[0];
     for (uint32_t i = 0; i < BODIES; i++) {
         struct body *x = &f->body[(f->body_at + i) % BODIES];
-        if (x->id && x->flat == flat && x->clamped == clamped && x->routed == routed &&
-            x->unorm == unorm && x->unorm_uniform == unorm_uniform && x->unorm_fog == unorm_fog &&
+        if (x->id && x->flat == flat && x->flat_last == flat_last && x->unorm == unorm &&
+            x->routed == routed && x->unorm_uniform == unorm_uniform && x->unorm_fog == unorm_fog &&
             x->zero_uniforms == zero_uniforms && x->color_matrix_f16 == color_matrix_f16 &&
             x->swap_rb == swap_rb && x->frag_origin == frag_origin && x->zabs == f->ir.key.zabs &&
             body_forms(x, f->ir.sampler_mask, texture)) {
@@ -957,8 +963,8 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool clamped, 
     }
     free(b->dead);
     b->dead = NULL, b->dead_tried = false;
-    b->used = ++f->uses, b->flat = flat, b->clamped = clamped;
-    b->routed = routed, b->unorm = unorm;
+    b->used = ++f->uses, b->flat = flat, b->flat_last = flat_last, b->unorm = unorm;
+    b->routed = routed;
     b->unorm_uniform = unorm_uniform, b->unorm_fog = unorm_fog, b->zero_uniforms = zero_uniforms;
     b->color_matrix_f16 = color_matrix_f16, b->swap_rb = swap_rb;
     b->frag_origin = frag_origin, b->zabs = f->ir.key.zabs;
@@ -984,8 +990,10 @@ static const struct body *body_dead(struct poulsback_fragment *f, struct body *b
     *d = *b;
     d->dead = NULL, d->alpha_dead = true;
     body_build(f, d);
-    if (d->refusal || (!b->program.alpha_dead_bytes &&
-                       d->program.instruction_count >= b->program.instruction_count)) {
+    if (d->refusal ||
+        (!b->program.alpha_dead_bytes &&
+         d->program.instruction_count + sgx535_fs_color_instructions(&d->program) >=
+             b->program.instruction_count + sgx535_fs_color_instructions(&b->program))) {
         free(d);
         d = NULL;
     }
@@ -1585,17 +1593,11 @@ static bool color_matrix_f16(const struct poulsback_fragment *f,
            sgx535_fs_color_matrix_f16(&f->color_matrix, s->cb0, s->cb0 ? s->bytes / 4u : 0u);
 }
 
-/* Whether S's alpha test passes for every pixel: the function is ALWAYS, or COLOR0's alpha is 1.0
- * everywhere, which packs as 255 and is compared with the 8-bit reference the visibility test feeds
- * back. */
-static bool alpha_test_passes(const struct poulsback_fragment *f,
-                              const struct poulsback_fragment_state *s)
+/* Whether COLOR0's alpha is 1.0, which packs as 255, at every pixel S draws. */
+static bool alpha_is_one(const struct poulsback_fragment *f,
+                         const struct poulsback_fragment_state *s)
 {
-    if (!s->key.alpha_test || f->alpha.refused)
-        return false;
-    if (s->feedback.alpha_func == PIPE_FUNC_ALWAYS)
-        return true;
-    if (!f->alpha_one || !(s->feedback.alpha_func >> (s->feedback.alpha_ref == 255u ? 1 : 2) & 1u))
+    if (!f->alpha_one)
         return false;
     for (uint32_t k = 0; k < f->alpha.texels; k++) {
         const struct poulsback_fragment_texture *t = s->texture[f->alpha.unit[k]];
@@ -1612,18 +1614,46 @@ static bool alpha_test_passes(const struct poulsback_fragment *f,
     }
     return true;
 }
-/* S without a test that always passes, as if the test were off. derivative_target stays
- * false: a program with derivatives stays refused. */
+/* Whether S's alpha test passes for every pixel: the function is ALWAYS, or passes 255 against the
+ * 8-bit reference the visibility test feeds back and the alpha is 1.0 everywhere. */
+static bool alpha_test_passes(const struct poulsback_fragment *f,
+                              const struct poulsback_fragment_state *s)
+{
+    if (!s->key.alpha_test || f->alpha.refused)
+        return false;
+    return s->feedback.alpha_func == PIPE_FUNC_ALWAYS ||
+           ((s->feedback.alpha_func >> (s->feedback.alpha_ref == 255u ? 1 : 2) & 1u) &&
+            alpha_is_one(f, s));
+}
+/* Whether K's blend gives the source where its alpha is 1.0: each half adds the source times
+ * ONE or SRC_ALPHA and the target times ZERO or ONE_MINUS_SRC_ALPHA. */
+static bool blend_gives_source(const struct sgx535_fs_epilogue_key *k)
+{
+    const uint32_t one = 1u << SGX535_FS_ONE | 1u << SGX535_FS_SRC_ALPHA,
+                   zero = 1u << SGX535_FS_ZERO | 1u << SGX535_FS_ONE_MINUS_SRC_ALPHA;
+    return k->blend && k->rgb_eq == SGX535_FS_EQ_ADD && k->alpha_eq == SGX535_FS_EQ_ADD &&
+           (one >> k->rgb_src & one >> k->alpha_src & zero >> k->rgb_dst & zero >> k->alpha_dst &
+            1u);
+}
+/* S without a test that always passes and without a blend that gives the source, as if they were
+ * off. derivative_target stays false: a program with derivatives stays refused. */
 static const struct poulsback_fragment_state *tested_state(const struct poulsback_fragment *f,
                                                            const struct poulsback_fragment_state *s,
                                                            struct poulsback_fragment_state *copy)
 {
-    if (!alpha_test_passes(f, s))
+    const bool untested = alpha_test_passes(f, s),
+               opaque = blend_gives_source(&s->key) && alpha_is_one(f, s);
+    if (!untested && !opaque)
         return s;
     *copy = *s;
-    copy->key.alpha_test = copy->key.alpha_translucent = 0;
-    copy->feedback.alpha_func = PIPE_FUNC_ALWAYS;
-    copy->feedback.alpha_ref = 0;
+    if (untested) {
+        copy->key.alpha_test = copy->key.alpha_translucent = 0;
+        copy->feedback.alpha_func = PIPE_FUNC_ALWAYS;
+        copy->feedback.alpha_ref = 0;
+    }
+    if (opaque)
+        copy->key.blend = copy->key.rgb_src = copy->key.rgb_dst = copy->key.alpha_src =
+            copy->key.alpha_dst = 0;
     return copy;
 }
 
@@ -1659,11 +1689,13 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
     struct poulsback_fragment_state copy;
     const struct poulsback_fragment_state *drawn = tested_state(f, s, &copy);
     uint32_t sa[SGX535_FS_MAX_CONSTANTS];
-    if (!f->last_valid || (drawn != s) != f->last_untested || s->flat != l->flat ||
-        s->clamped != l->clamped || s->derivative_target != l->derivative_target ||
-        (((s->invariant ^ l->invariant) | (s->unorm ^ l->unorm)) & f->routable_locations) ||
-        s->height != l->height || s->frag_x != l->frag_x || s->blend_color != l->blend_color ||
-        s->swap_rb != l->swap_rb || (s->viewport != NULL) != (l->viewport != NULL) ||
+    if (!f->last_valid || drawn->key.alpha_test != f->last_alpha_test ||
+        drawn->key.blend != f->last_blend || s->flat != l->flat || s->clamped != l->clamped ||
+        s->derivative_target != l->derivative_target ||
+        ((s->invariant ^ l->invariant) & f->routable_locations) ||
+        ((s->unorm ^ l->unorm) & f->unorm_locations) || s->height != l->height ||
+        s->frag_x != l->frag_x || s->blend_color != l->blend_color || s->swap_rb != l->swap_rb ||
+        (s->viewport != NULL) != (l->viewport != NULL) ||
         (s->viewport && memcmp(s->viewport, f->last_viewport, sizeof(f->last_viewport))) ||
         (f->ir.cb_words && (!s->cb0 || s->bytes / 4u < f->ir.cb_words ||
                             memcmp(s->cb0, f->last_cb0, f->ir.cb_words * 4u))) ||
@@ -1764,18 +1796,25 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     /* Filled triangles only: a line's last vertex is 1 and a sprite has one. Not measured: vertex 2
      * of those. A derivative program reuses only smooth varyings' PAs. */
     const bool triangles = filled_triangles(&s->isp);
-    uint16_t routed = 0, unorm = 0;
+    uint16_t routed = 0;
     for (uint32_t m = f->routable; m; m &= m - 1u) {
         const uint32_t k = (uint32_t)__builtin_ctz(m), location = f->ir.varying_location[k];
         if (location >= 64u)
             continue;
         if (triangles && !f->derivative_axes && s->invariant >> location & 1u)
             routed |= (uint16_t)(1u << k);
-        if (s->unorm >> location & 1u)
-            unorm |= (uint16_t)(1u << k);
     }
-    struct body *whole = body(f, s->flat, s->clamped, routed, unorm, unorm_uniform, unorm_fog,
-                              zeros, f16, s->swap_rb, s->frag_x != 0, s->texture);
+    /* a clamped colour has the target's 8-bit precision, a byte attribute lies in [0, 1] */
+    uint16_t unorm = (uint16_t)(s->clamped && f->color >= 0 ? 1u << f->color : 0u);
+    for (uint32_t k = 0; s->unorm & f->unorm_locations && k < SGX535_FS_MAX_VARYINGS; k++)
+        if (f->ir.varying_location[k] < 64u &&
+            s->unorm & f->unorm_locations & UINT64_C(1) << f->ir.varying_location[k])
+            unorm |= (uint16_t)(1u << k);
+    /* only of a program whose one input is COL0: body_packed takes no other */
+    const bool flat_last = s->flat && triangles && f->color == 0 && unorm & 1u && f->tcs == 1u &&
+                           !f->ir.sampler_mask && !s->key.alpha_test && !s->key.stencil_pt;
+    struct body *whole = body(f, s->flat, flat_last, unorm, routed, unorm_uniform, unorm_fog, zeros,
+                              f16, s->swap_rb, s->frag_x != 0, s->texture);
     b = whole;
     /* Under a key that never reads alpha, the body without it where it is shorter; the ordinary
      * body where that one or its variant refuses. A draw without a colour effect binds the masked
@@ -1895,7 +1934,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     f->chained = b->packed && b->program.color_form == SGX535_FS_COLOR_CHAINED_WORD;
     f->fogged = b->program.fog;
     f->last_state = *in;
-    f->last_untested = s != in;
+    f->last_alpha_test = s->key.alpha_test, f->last_blend = s->key.blend;
     if (s->viewport)
         memcpy(f->last_viewport, s->viewport, sizeof(f->last_viewport));
     /* a fetched range longer than last_cb0 is not kept: the program stays uncached */

@@ -1118,6 +1118,7 @@ static void frame_reset(struct poulsback_frame_writer *w)
     w->ta_samples = false;
     memo_reset(w); /* a memo names this frame's state tasks */
     w->last_fragment = NULL;
+    w->secondary.serial = 0;
 }
 void poulsback_frame_begin(struct poulsback_frame_writer *w, const struct poulsback_frame_bo *pds,
                            const struct poulsback_frame_bo *vertices,

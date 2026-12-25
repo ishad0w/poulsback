@@ -1694,10 +1694,11 @@ static bool sampler_equal(const struct pipe_sampler_state *a, const struct pipe_
            a->unnormalized_coords == b->unnormalized_coords &&
            a->border_color_is_integer == b->border_color_is_integer;
 }
+/* Fibonacci hashing: half as many textures as entries, made one after another, never collide. */
 static uint32_t texture_cache_index(const struct pipe_resource *r)
 {
-    return (uint32_t)(((uintptr_t)r >> 6) ^ ((uintptr_t)r >> 12)) &
-           (POULSBACK_TEXTURE_CACHE_SIZE - 1u);
+    return (uint32_t)poulsback_resource_serial(r) * 0x9e3779b1u /
+           (UINT32_MAX / POULSBACK_TEXTURE_CACHE_SIZE + 1u);
 }
 /* Whether E is of B's texture, view and sampler. */
 static bool cache_entry_of(const struct poulsback_texture_cache_entry *e,
@@ -1876,11 +1877,10 @@ int poulsback_context_textures_capture(struct poulsback_context *c, mesa_shader_
     /* the cache is the fragment units' */
     const bool cached = stage == MESA_SHADER_FRAGMENT;
     cap->no_memory = false;
-    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++) {
+    for (uint32_t left = mask; left; left &= left - 1u) {
+        const uint32_t u = (uint32_t)__builtin_ctz(left);
         struct poulsback_sampler_binding b;
         int e;
-        if (!(mask >> u & 1u))
-            continue;
         const bool box = cached && (box_units >> u & 1u);
         e = cached ? unit_cached(c, u, binds, box, &t[u], refusal, cap) : 1;
         if (e <= 0) {

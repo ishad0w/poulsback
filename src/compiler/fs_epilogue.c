@@ -163,6 +163,17 @@ static bool fogged_word(struct linker *l, struct sgx535_use_instruction in,
     return word(l, sgx535_fs_sop2(c, p->fog_src, sel, comp, 0, 0), dst, end);
 }
 
+uint32_t sgx535_fs_color_instructions(const struct sgx535_fs_program *p)
+{
+    const bool chained = p->color_form == SGX535_FS_COLOR_CHAINED_WORD,
+               floats =
+                   p->color_form == SGX535_FS_COLOR_FLOAT || p->color_form == SGX535_FS_COLOR_F16,
+               packs = floats || p->color_form == SGX535_FS_COLOR_PACKED_WORD;
+    /* fog takes a moved source itself */
+    const bool word = !floats && !(p->fog && p->color_word.opcode == SGX535_USE_MOV);
+    return (packs ? 2u : 0u) + (chained ? 1u + p->color_doubles : 0u) + word + p->fog;
+}
+
 /* COLOR0 into DST's bytes B, G, R, A: G and R by mask 0110, whose lower byte takes the first
  * source, then B and A by mask 1001. */
 static bool pack(struct linker *l, struct sgx535_use_operand dst, bool end)
@@ -844,7 +855,11 @@ bool sgx535_fs_epilogue_no_color(const struct sgx535_fs_epilogue_key *k)
 }
 bool sgx535_fs_alpha_dead(const struct sgx535_fs_epilogue_key *k)
 {
-    return !k->alpha_test && !k->blend && !k->logic && !k->stencil_pt &&
+    /* the factors of the colour channels that take the source's alpha */
+    const uint32_t reads = 1u << SGX535_FS_SRC_ALPHA | 1u << SGX535_FS_ONE_MINUS_SRC_ALPHA |
+                           1u << SGX535_FS_SRC_ALPHA_SATURATE;
+    return !k->alpha_test && !k->logic && !k->stencil_pt &&
+           !(k->blend && (reads >> k->rgb_src & 1u || reads >> k->rgb_dst & 1u)) &&
            (k->target == SGX535_FS_TARGET_RGB8 || !(k->colormask & 8u));
 }
 

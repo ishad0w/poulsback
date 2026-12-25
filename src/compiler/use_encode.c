@@ -548,6 +548,17 @@ void sgx535_use_run_invalid(uint32_t *words, uint32_t count)
             words[2u * i + 1u] &= ~(UINT32_C(1) << 23);
 }
 
+void sgx535_use_skip_tail(uint32_t *words, uint32_t count)
+{
+    for (; count; count--) {
+        const uint32_t op = words[2u * count - 1u] >> 27;
+        if (op == OP_SMP || op == OP_FGRADIENT)
+            return;
+        if (op != OP_SPECIAL)
+            words[2u * count - 1u] |= UINT32_C(1) << 23;
+    }
+}
+
 enum sgx535_use_status sgx535_use_fetch4(uint32_t *words, uint32_t dst, uint32_t addr,
                                          uint32_t index_bank, uint32_t index, uint32_t mask)
 {

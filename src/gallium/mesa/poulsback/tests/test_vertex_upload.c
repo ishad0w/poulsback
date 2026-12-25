@@ -790,6 +790,14 @@ static void shadow_kind_race(struct pipe_screen *screen, struct poulsback_resour
     FREE_CL(r);
 }
 
+/* the fixture's engine is a bare frame writer: it has no slots to wait for */
+int __wrap_poulsback_engine_idle(struct poulsback_engine *e);
+int __wrap_poulsback_engine_idle(struct poulsback_engine *e)
+{
+    (void)e;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     bool destroy_order = argc == 2 && !strcmp(argv[1], "destroy");

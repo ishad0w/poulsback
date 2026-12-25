@@ -49,7 +49,6 @@ static struct state *allocate(struct poulsback_context *c, enum state_kind k)
 }
 void poulsback_context_release_state(struct poulsback_context *c, struct state *s)
 {
-    (void)c;
     if (!s || --s->refs)
         return;
     if (s->kind == VS)
@@ -68,6 +67,12 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
     }
     list_del(&s->link);
     free(s);
+    c->state_serial++; /* struct poulsback_packed names objects by address */
+}
+static void keep_vertex_unorm(struct poulsback_context *c)
+{
+    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
+    c->vertex_unorm = vs && ve ? poulsback_vertex_shader_passed(vs->u.vs.gpu, ve->u.ve.unorm8) : 0;
 }
 void poulsback_context_bind_state(struct poulsback_context *c, void *p, enum state_kind k)
 {
@@ -80,8 +85,11 @@ void poulsback_context_bind_state(struct poulsback_context *c, void *p, enum sta
         ++s->refs;
     c->bound[k] = s;
     c->state_serial++;
+    c->object_serial += k == RASTER || k == BLEND || k == DEPTH;
     if (k == VS || k == FS || k == ELEMENTS)
         c->unproj_known = false;
+    if (k == VS || k == ELEMENTS)
+        keep_vertex_unorm(c);
     poulsback_context_release_state(c, old);
 }
 static void remove_state(struct pipe_context *p, void *data, enum state_kind k)
@@ -450,8 +458,10 @@ static void constants(struct pipe_context *p, mesa_shader_stage stage, uint inde
                 return;
             }
         } else {
-            copy = malloc(bytes);
-            if (!copy) {
+            if (c->constant[k].bytes == bytes) { /* the replaced copy's memory again */
+                copy = c->constant[k].data;
+                c->constant[k].data = NULL;
+            } else if (!(copy = malloc(bytes))) {
                 constants_lost(c, k);
                 return;
             }
@@ -460,6 +470,7 @@ static void constants(struct pipe_context *p, mesa_shader_stage stage, uint inde
     }
     free(c->constant[k].data);
     c->constant[k].data = copy;
+    c->constant[k].serial++;
     if (c->constant[k].lost)
         c->constant[k].lost = false, c->state_serial++;
     c->constant[k].bytes = bytes;
@@ -484,6 +495,7 @@ int poulsback_context_refresh_constants(struct poulsback_context *c)
         if (c->constant[k].resource) {
             free(c->constant[k].data);
             c->constant[k].data = next[k];
+            c->constant[k].serial++;
             next[k] = NULL;
         }
 done:
@@ -1461,7 +1473,7 @@ static bool cpu_copy(struct pipe_context *p, const struct pipe_blit_info *b)
     free(copy);
     return ok;
 }
-/* A missed CPU END or an unknown render outcome keeps the stage and its canonical lease. */
+/* An unknown render outcome keeps the stage and its canonical lease. */
 void poulsback_context_colour_copy_hold(struct poulsback_context *c, int error)
 {
     if (c->colour_copy.held)
@@ -2402,16 +2414,39 @@ static void min_samples(struct pipe_context *p, unsigned count)
     ctx(p)->min_samples = count > 1 ? count : 0;
     ctx(p)->state_serial++;
 }
-/* Cached per state_serial. NULL: a blend factor without a form. */
+static bool packed_current(const struct poulsback_context *c, const struct poulsback_packed *k)
+{
+    return k->serial == c->state_serial - c->object_serial && k->raster == c->bound[RASTER] &&
+           k->blend == c->bound[BLEND] && k->depth == c->bound[DEPTH];
+}
+/* The bound state's entry: a state that neither has takes the older. */
+static struct poulsback_packed *packed_now(struct poulsback_context *c)
+{
+    struct poulsback_packed *k = &c->packed[c->packed_at];
+    if (k->seen == c->state_serial)
+        return k;
+    if (!packed_current(c, k)) {
+        c->packed_at ^= 1u;
+        k = &c->packed[c->packed_at];
+        if (!packed_current(c, k)) {
+            k->serial = c->state_serial - c->object_serial;
+            k->raster = c->bound[RASTER], k->blend = c->bound[BLEND], k->depth = c->bound[DEPTH];
+            k->state.valid = k->shape.valid = false;
+        }
+    }
+    k->seen = c->state_serial;
+    return k;
+}
+/* Cached per state (packed). NULL: a blend factor without a form. */
 const struct poulsback_fragment_state *poulsback_context_fragment_state(struct poulsback_context *c,
                                                                         bool flat)
 {
-    struct poulsback_packed_state *k = &c->packed_state;
-    if (!k->valid || k->serial != c->state_serial || k->flat != flat) {
+    struct poulsback_packed_state *k = &packed_now(c)->state;
+    if (!k->valid || k->flat != flat) {
         static const struct pipe_blend_state no_colour;
         const bool depth_only = poulsback_context_depth_only(c);
         const struct pipe_blend_state *blend = depth_only ? &no_colour : &c->bound[BLEND]->u.blend;
-        k->valid = true, k->serial = c->state_serial, k->flat = flat;
+        k->valid = true, k->flat = flat;
         k->ok =
             poulsback_fragment_state(&c->bound[RASTER]->u.raster, &c->bound[DEPTH]->u.depth, blend,
                                      &c->blend_color, &c->stencil_ref, &c->fb, flat, &k->state);
@@ -2424,14 +2459,13 @@ const struct poulsback_fragment_state *poulsback_context_fragment_state(struct p
 int poulsback_context_draw_shape(struct poulsback_context *c, bool solid, bool flat, bool faces,
                                  const poulsback_frame_shape **shape)
 {
-    struct poulsback_packed_shape *k = &c->packed_shape;
+    struct poulsback_packed_shape *k = &packed_now(c)->shape;
     const bool depth = c->scene_depth_target != NULL;
     /* points and lines are not faces: the MTE culls none of them */
     const bool unculled = !faces && c->bound[RASTER]->u.raster.cull_face != PIPE_FACE_NONE;
-    if (!k->valid || k->serial != c->state_serial || k->solid != solid || k->flat != flat ||
-        k->clear != c->frame_clear || k->depth != depth || k->fragment != c->scene_fragment ||
-        k->unculled != unculled) {
-        k->valid = true, k->serial = c->state_serial, k->solid = solid, k->flat = flat;
+    if (!k->valid || k->solid != solid || k->flat != flat || k->clear != c->frame_clear ||
+        k->depth != depth || k->fragment != c->scene_fragment || k->unculled != unculled) {
+        k->valid = true, k->solid = solid, k->flat = flat;
         k->clear = c->frame_clear, k->depth = depth, k->fragment = c->scene_fragment;
         k->unculled = unculled;
         k->status = poulsback_context_frame_shape(c, solid, flat,

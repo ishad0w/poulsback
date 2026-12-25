@@ -112,6 +112,8 @@ struct poulsback_engine {
      * frame is given up (discard, abort or the next frame's start). */
     struct poulsback_frame_job pending;
     bool pending_valid, pending_split;
+    struct poulsback_submit_bo job_bos[POULSBACK_SUBMIT_MAX_BOS]; /* the last published job's */
+    uint32_t job_bo_count;
     /* Eight u32 counters a slot, in a write-back BO: the kernel writes them with the CPU. */
     struct poulsback_frame_bo query;
     uint8_t query_mask;
@@ -1266,6 +1268,8 @@ static int submit_job(struct poulsback_engine *e, struct slot *s,
     if (*publication != POULSBACK_PUBLICATION_NOT) {
         e->query_mask = 0;
         e->depth_in_scratch = split;
+        e->job_bo_count = attempt.bo_count;
+        memcpy(e->job_bos, attempt.bos, attempt.bo_count * sizeof(*e->job_bos));
     }
     if (!ret && s >= &e->slots[SLOTS])
         e->utility_next = (e->utility_next + 1u) % UTILITY_SLOTS;
@@ -1397,6 +1401,12 @@ static int engine_submit(struct poulsback_engine *e, const struct poulsback_engi
 bool poulsback_engine_rejected(const struct poulsback_engine *e)
 {
     return e->rejected;
+}
+const struct poulsback_submit_bo *poulsback_engine_job_bos(const struct poulsback_engine *e,
+                                                           uint32_t *count)
+{
+    *count = e->job_bo_count;
+    return e->job_bos;
 }
 unsigned poulsback_engine_outcome(const struct poulsback_engine *e)
 {

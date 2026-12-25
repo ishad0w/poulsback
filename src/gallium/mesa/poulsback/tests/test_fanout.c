@@ -266,10 +266,11 @@ static void allocation_failures(struct poulsback_context *c)
     void *state = create_blend(&c->base, &blend);
     assert(state && !c->error);
     delete_blend(&c->base, state);
-    /* a user constant buffer whose copy fails: the stage's constants are lost (its draws refused,
+    /* a user constant buffer of another size (one of the held size takes its memory) whose copy
+     * fails: the stage's constants are lost (its draws refused,
      * not drawn with the old uniforms) until an update succeeds, which may repeat the same data */
     const uint32_t words[4] = {1, 2, 3, 4};
-    const uint32_t other[4] = {5, 6, 7, 8};
+    const uint32_t other[2] = {5, 6};
     const struct pipe_constant_buffer user = {.user_buffer = words, .buffer_size = sizeof(words)},
                                       next = {.user_buffer = other, .buffer_size = sizeof(other)};
     constants(&c->base, MESA_SHADER_FRAGMENT, 0, &next);

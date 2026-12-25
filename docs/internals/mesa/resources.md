@@ -107,8 +107,9 @@ allocations applies independently of image layout limits. Their sum has no
 userspace bound: the kernel's BO budget admits or refuses each creation.
 
 1. The first attempt asks without a wait.
-2. The one retry comes after the screen has reaped its completed buffer storage,
-   with the kernel's reclaim wait.
+2. The one retry comes after the screen has given back the
+   [storage kept for texture renames](#cpu-maps-of-textures-in-the-open-frame) and reaped its
+   completed buffer storage, with the kernel's reclaim wait.
 
 Large buffers get dedicated page-rounded BOs. A creation the kernel still refuses
 returns no resource. Frontend paths that check the result report
@@ -282,6 +283,19 @@ kernel zeroes.
 `poulsback-vertex-upload` and `poulsback-draw-runs` check these cases
 ([Gallium fixtures](../../development/tests.md#gallium-fixtures)).
 
+#### Transfers of textures
+
+A transfer maps the box for the CPU:
+
+- A stride image is mapped in place.
+- A texture in the GPU's twiddled or stride layout is mapped in place when its own rows are what the transfer asks for
+  (`poulsback_texture_rows`): a stride layout of one plane in the format's own bytes, such as an L8
+  video plane. RGBA8 and BGRX8 are stored as BGRA8, so they are not.
+- Any other laid-out box is a copy in linear rows. It is read first unless the caller discards the
+  box, and written back at the unmap.
+
+A read map waits for the jobs that write the texture, a write map also for those that sample it.
+
 #### CPU maps of textures in the open frame
 
 A CPU map of a texture the open frame draws into, or a read map of one it samples,
@@ -294,7 +308,7 @@ shared or scanout. The rename needs all of these:
 
 - no queued job writes or copies from it;
 - no slice or transfer owns it;
-- it holds at most 1 MiB;
+- it holds at most 1 MiB, unless the write replaces every byte;
 - the frame's renames stay within 4 MiB.
 
 New storage takes a copy of every byte (none when the write replaces them all) and
@@ -316,15 +330,20 @@ A write that replaces the whole image renames it with no copy also when no open 
 samples it but a submitted job still does (`poulsback_resource_sampled_pending`), under the
 same conditions and budget: the job keeps the old storage and the CPU does not wait for it.
 
+The storage before the last rename stays with the texture. The next rename takes it once no frame
+holds it and no job uses it, so a texture that is rewritten every frame alternates between two BOs.
+All textures of a screen keep at most 8 MiB so, the renames of two frames: a rename that would pass
+it first gives back what the others keep. All of it is also given back before a creation that found
+no room is tried again, and a texture's own when it is exported (`poulsback_resource_spares_drop`).
+
 Any other case, or a refused allocation, submits the frame first.
 
 #### Shadow and apron copies
 
-A POT shadow or apron copy that a submitted job samples (the job holds its BO's
-reservation, not a GPU reference) is never written in place. The next draw after a
-write of its texture rebuilds into fresh storage, and the job keeps the old one. So
-the CPU does not wait for the GPU, and each texture's shadows stay bounded by the
-jobs in flight plus one.
+A POT shadow or apron copy that a submitted job samples (`poulsback_ws_image_jobs`) is
+never written in place. The next draw after a write of its texture rebuilds into fresh
+storage, and the job keeps the old one. So the CPU does not wait for the GPU, and each
+texture's shadows stay bounded by the jobs in flight plus one.
 
 The given-up shadows stay with the texture as spares (at most the engine's frame
 slots plus one). Fresh storage is a spare that no reference other than the spare's

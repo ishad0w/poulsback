@@ -23,6 +23,11 @@ static bool unpack_op(unsigned op)
 {
     return op >= SGX535_VERTEX_UNPACK && op < SGX535_VERTEX_SELECT;
 }
+/* unpckf32u8.scale, whose result is in [0, 1] (HW-SHADER-014) */
+static bool unorm8_unpack(unsigned op)
+{
+    return unpack_op(op) && (op - SGX535_VERTEX_UNPACK) / 4u == SGX535_VERTEX_U8_UNORM;
+}
 static bool sample_op(unsigned op)
 {
     return op == SGX535_VERTEX_SAMPLE || op == SGX535_VERTEX_SAMPLE_CUBE;
@@ -1162,6 +1167,58 @@ struct link_work {
     } unscheduled[2];
 };
 
+/* S past a value forward_constant_factors() replaced (LIVE). */
+static struct sgx535_vertex_source forwarded(const struct link_work *w, uint32_t total,
+                                             struct sgx535_vertex_source s)
+{
+    if (s.kind == SGX535_VERTEX_VALUE && s.index < total && w->live[s.index]) {
+        const struct sgx535_vertex_source same = w->work[s.index].source[0];
+        s.kind = same.kind, s.index = same.index;
+    }
+    return s;
+}
+/* What an attribute's defaults make of the MADs past the K unpacks, where NIR would have folded
+ * written ones. A product by 0.0 leaves its addend, and 1.0 x - 0.0 is x: their readers take that
+ * instead. The first differs from the sum only for an infinite or NaN other factor and an addend
+ * -0.0, the second in nothing. A register may change before the reader, and not every reader takes
+ * a modifier: such a MAD stays. fuse() has run, so what it joins does not depend on this.
+ *
+ * MAD's first factor is a temporary or PA (encode() moves another into a temporary): 1.0 times an
+ * SA factor plus a temporary or PA becomes that addend times 1.0 plus the factor. Both products are
+ * exact and the sum commutes, so the bits are the same for every operand. */
+static void forward_constant_factors(struct link_work *w, const struct sgx535_vertex_nir_program *p,
+                                     uint32_t k, uint32_t total,
+                                     struct sgx535_vertex_source *result, uint32_t outputs)
+{
+    memset(w->live, 0, sizeof(w->live));
+    for (uint32_t i = k; i < total; i++) {
+        struct sgx535_vertex_instruction *x = &w->work[i];
+        struct sgx535_vertex_source *s = x->source, same;
+        for (unsigned j = 0; j < sources(x->opcode); j++)
+            s[j] = forwarded(w, total, s[j]);
+        if (x->opcode != SGX535_VERTEX_MAD)
+            continue;
+        const bool gone = is_constant(&s[0], p->zero) || is_constant(&s[1], p->zero);
+        same = s[gone ? 2 : 0];
+        if ((gone || (is_constant(&s[1], p->one) && s[2].kind == SGX535_VERTEX_CONSTANT &&
+                      s[2].index == p->zero && s[2].negate)) &&
+            defines_value(x) && plain(&same) && same.kind != SGX535_VERTEX_REGISTER) {
+            w->live[i] = true;
+            s[0] = same;
+        } else if (s[0].kind == SGX535_VERTEX_CONSTANT && s[1].kind == SGX535_VERTEX_CONSTANT &&
+                   s[2].kind != SGX535_VERTEX_CONSTANT &&
+                   (is_constant(&s[0], p->one) || is_constant(&s[1], p->one))) {
+            const bool first = is_constant(&s[0], p->one);
+            const struct sgx535_vertex_source addend = s[2];
+            s[2] = s[first];
+            s[1] = s[!first];
+            s[0] = addend;
+        }
+    }
+    for (uint32_t o = 0; o < outputs; o++)
+        result[o] = forwarded(w, total, result[o]);
+}
+
 /* A register's snapshot is forwarded only within its block and before the register is written; an
  * output's stays a snapshot until its export. */
 static uint32_t forward_register_copies(struct link_work *w, uint32_t count,
@@ -1537,6 +1594,7 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
             uses[s.index]++;
     }
     fuse(p, work, total, uses);
+    forward_constant_factors(w, p, k, total, result, outputs);
     /* Keeps what the outputs, registers and branches need, renumbered; a branch to a dropped
      * instruction continues at the next one kept. */
     memset(live, 0, sizeof(w->live));
@@ -1579,7 +1637,7 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
         n = forward_register_copies(w, n, result, outputs);
     /* The defining instruction writes the output itself when nothing else reads the value and no
      * branch can skip it; else a move does (a MAX of the value with itself when it carries
-     * modifiers). */
+     * modifiers). A vertex colour is clamped to [0, 1] unless its source is there already. */
     for (uint32_t o = 0; o < outputs; o++) {
         struct sgx535_vertex_source s = result[o];
         if (n + 2u > SGX535_VERTEX_MAX_INSTRUCTIONS)
@@ -1589,7 +1647,9 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
                                                          .output = (int8_t)o,
                                                          .source = {s},
                                                          .target = (uint16_t)(clip[o] - 1u)};
-        else if (clamp[o]) {
+        else if (clamp[o] && !is_constant(&s, p->zero) && !is_constant(&s, p->one) &&
+                 !(s.kind == SGX535_VERTEX_VALUE && plain(&s) &&
+                   unorm8_unpack(in[s.index].opcode))) {
             const struct sgx535_vertex_source zero = {SGX535_VERTEX_CONSTANT, 0, 0,
                                                       (uint16_t)p->zero},
                                               one = {SGX535_VERTEX_CONSTANT, 0, 0,

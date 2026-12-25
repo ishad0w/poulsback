@@ -356,6 +356,24 @@ labels. Pure integer attributes remain unsupported.
 
 Single-use multiply/add pairs may become one MAD.
 
+A MAD's first factor is a temporary or an attribute, so 1.0 times a constant plus a value (a matrix
+column under a missing w, or `constant - x`) is linked as the value times 1.0 plus the constant,
+without a move. Both products are exact, so the bits are the same for every operand.
+
+After that joining, the link drops what a missing component's 0.0 multiplies
+(`forward_constant_factors`): a two-component position by a matrix costs what its x, y and the
+matrix's last column do. NIR has already folded a 0.0 the shader writes. The result is the MAD's
+except where:
+
+- the other factor is infinite or NaN: the product counts as nothing, where the MAD gives NaN
+  (GL leaves such arithmetic undefined, OpenGL 2.1 section 2.1.1);
+- the sum of 0.0 and -0.0 is -0.0 instead of 0.0.
+
+Which MADs go depends on the instructions and the draw's layout alone, not on the varyings the
+fragment program reads. The same position arithmetic over the same layout therefore gives equal
+coordinates in every program (a zero's sign may differ where one program reads a product again),
+which passes with `GL_EQUAL` depth rely on.
+
 The IR also records which inputs the vertex colours are computed from and which
 inputs every other output reads, through data and branch conditions; a flat draw
 uses the two sets
@@ -370,7 +388,9 @@ The vertex outputs are written in this order:
    in its order and of the sizes it reads (a three-component one as four
    ([UVST](../../re/register.md#hw-tex-003--texture-coordinate-sizes)) and a
    one-component one as two), up to ten 4-DWORD slots (the vertex colours
-   COLOR0, COLOR1, BFC0 and BFC1 clamped to [0,1]).
+   COLOR0, COLOR1, BFC0 and BFC1 clamped to [0,1], a component without the clamp where it is the
+   constant 0.0 or 1.0 or an unmodified [UNORM8 unpack](../../hardware/shaders.md#unpack-to-f32),
+   which are inside).
 3. A point draw's size follows.
 4. Then a dword for each enabled
    [user clip plane](../mesa/draw-state.md#user-clip-planes).

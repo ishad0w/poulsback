@@ -1,0 +1,50 @@
+Description: Upstream candidate (driver-agnostic): 8-bit RGB and BGR pixels convert into four channels with an opaque alpha a word at a time, not a channel at a time.
+Forwarded: no
+--- a/src/mesa/main/format_utils.c
++++ b/src/mesa/main/format_utils.c
+@@ -970,6 +970,35 @@
+    }
+ }
+ 
++/* COUNT three-byte pixels as words with alpha one, red and blue exchanged when SWAP. */
++static ALWAYS_INLINE void
++opaque_row(uint8_t *dst, const uint8_t *src, bool swap, int count)
++{
++   for (int i = 0; i < count; i++) {
++      uint32_t v = 0;
++      /* the word at a pixel reaches into the next one, which the last lacks */
++      memcpy(&v, src + i * 3, i < count - 1 ? 4 : 3);
++      if (swap)
++         v = util_bswap32(v) >> 8;
++      v |= 0xff000000;
++      memcpy(dst + i * 4, &v, 4);
++   }
++}
++
++/* 8-bit RGB or BGR into four channels with alpha one, a word per pixel. False: another swizzle. */
++static ATTRIBUTE_NOINLINE bool
++convert_ubyte_to_opaque(uint8_t *dst, const uint8_t *src, int num_src_channels,
++                        const uint8_t swizzle[4], int count)
++{
++   const bool swap = swizzle[0] == 2 && swizzle[2] == 0;
++
++   if (!UTIL_ARCH_LITTLE_ENDIAN || num_src_channels != 3 || swizzle[1] != 1 ||
++       (!swap && (swizzle[0] != 0 || swizzle[2] != 2)) || swizzle[3] < MESA_FORMAT_SWIZZLE_ONE)
++      return false;
++   opaque_row(dst, src, swap, count);
++   return true;
++}
++
+ static void
+ convert_ubyte(void *void_dst, int num_dst_channels,
+               const void *void_src, GLenum src_type, int num_src_channels,
+@@ -993,6 +1022,9 @@
+       }
+       break;
+    case MESA_ARRAY_FORMAT_TYPE_UBYTE:
++      if (normalized && num_dst_channels == 4 &&
++          convert_ubyte_to_opaque(void_dst, void_src, num_src_channels, swizzle, count))
++         break;
+       SWIZZLE_CONVERT(uint8_t, uint8_t, src);
+       break;
+    case MESA_ARRAY_FORMAT_TYPE_BYTE:

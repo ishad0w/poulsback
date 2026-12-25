@@ -1357,9 +1357,11 @@ Each patch starts with a `Description` line and a `Forwarded` line:
 | `ff-program-draw-buffers.patch` | makes the fixed-function fragment program again after a change of the draw buffers that `glClear` sees first | no |
 | `ff-program-lighting-pop.patch` | makes the fixed-function fragment program again after `glPopAttrib(GL_LIGHTING_BIT)` | no |
 | `two-sided-program.patch` | lets the fragment shader follow every change of two-sided colour | no |
+| `opaque-colour-rows.patch` | converts 8-bit RGB and BGR into opaque four-channel pixels a word at a time | no |
 | `bitmap-discard.patch` | `glBitmap` discards the texture it is about to fill | no |
 | `bitmap-hold.patch` | `glBitmap` draws the bitmaps it holds back before a change of what they are drawn with, and before one too large to hold | no |
 | `bitmap-no-memory.patch` | `glBitmap` without memory raises `GL_OUT_OF_MEMORY` | no |
+| `generic0-client-array.patch` | a draw without a program takes generic attribute 0 from the client's memory | no |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1519,6 +1521,10 @@ puts it into the fragment shader. Upstream keeps the shader of the draw before i
 lighting, which have an enable each, follow one another in front of the same fragment program; and
 `GL_VERTEX_PROGRAM_TWO_SIDE` changes. A texture change in between repairs none of them.
 
+`opaque-colour-rows.patch` (`src/mesa/main/format_utils.c`). RGB and BGR bytes that become RGBA or
+BGRA with alpha one (`glTexImage2D` from `GL_RGB` data) take one loop of 32-bit words. Upstream
+converts them channel by channel.
+
 `bitmap-discard.patch` (`src/mesa/state_tracker/st_cb_bitmap.c`). `glBitmap` sets every texel of the
 texture it maps, but its map does not say so, and a driver whose maps are copies reads the texture
 first.
@@ -1540,6 +1546,12 @@ pointer of a refused texture map, and loses a bitmap without memory for its text
 the patch a bitmap that cannot be held gets a texture of its own size, and `GL_OUT_OF_MEMORY` when
 that is refused too. A null image pointer without a pixel buffer draws nothing and is no error, as in
 upstream.
+
+`generic0-client-array.patch` (`src/mesa/main/arrayobj.h`). An array of generic attribute 0 is also the
+position. For a draw without a program, upstream filters the generic attributes out before it maps
+that one to the position, so an array in the client's memory was taken for one in a buffer. The draw
+crashed when it read no other array from the client's memory. A program that did not link leads
+there when no other was in use. The patch maps first.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

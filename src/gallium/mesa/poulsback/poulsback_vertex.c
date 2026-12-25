@@ -60,6 +60,7 @@ struct poulsback_vertex_shader {
     /* the program last returned is from scratch or shorter: the draw's IR is that one */
     bool use_scratch, use_shorter;
     bool edge_flags;
+    uint64_t invariant; /* poulsback_vertex_shader_invariant's */
     int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
     struct sgx535_vertex_constant position_matrix[4][5];
     /* the input each of IR's outputs passes whole (sgx535_vertex_nir_vec4_input), or -1 */
@@ -117,6 +118,17 @@ static struct facts facts_of(const struct sgx535_vertex_nir_program *p)
     return f;
 }
 
+/* Whether every draw of one uniform buffer has the same constant block. */
+static bool uniform_constants(const struct sgx535_vertex_nir_program *p)
+{
+    for (uint32_t k = 0; k < p->constant_count; k++) {
+        const uint32_t kind = p->constant[k].kind;
+        if (kind != SGX535_VERTEX_RESERVED && kind != SGX535_VERTEX_WORD &&
+            kind != SGX535_VERTEX_LITERAL && kind != SGX535_VERTEX_INTEGER)
+            return false;
+    }
+    return true;
+}
 /* Whether P reads IR's inputs and units: the draw captured IR's, so another unit would reach the TA
  * unheld. */
 static bool same_reads(const struct sgx535_vertex_nir_program *p,
@@ -240,8 +252,12 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
         vs->scratch_facts = facts_of(vs->scratch);
     vs->edge_flags = !!(nir->info.inputs_read & VERT_BIT_EDGEFLAG);
     vs->position_input = sgx535_vertex_nir_position_matrix(&vs->ir, vs->position_matrix);
-    for (uint32_t i = 0; i < vs->ir.output_count; ++i)
-        vs->passed[i] = (int8_t)sgx535_vertex_nir_vec4_input(&vs->ir, vs->ir.output[i].location);
+    for (uint32_t i = 0; i < vs->ir.output_count; i++) {
+        const struct sgx535_vertex_nir_output *o = &vs->ir.output[i];
+        if (o->location < 64u && o->written && !(o->written & ~o->invariant))
+            vs->invariant |= UINT64_C(1) << o->location;
+        vs->passed[i] = (int8_t)sgx535_vertex_nir_vec4_input(&vs->ir, o->location);
+    }
     poulsback_program_name(vs->name, sizeof(vs->name), "vertex", nir);
     return vs;
 }
@@ -285,13 +301,7 @@ int poulsback_vertex_shader_tc_input(const struct poulsback_vertex_shader *vs, u
 /* The IR's masks: the shader's other programs compute the same values from the same NIR. */
 uint64_t poulsback_vertex_shader_invariant(const struct poulsback_vertex_shader *vs)
 {
-    uint64_t mask = 0;
-    for (uint32_t i = 0; vs && i < vs->ir.output_count; ++i) {
-        const struct sgx535_vertex_nir_output *o = &vs->ir.output[i];
-        if (o->location < 64u && o->written && !(o->written & ~o->invariant))
-            mask |= UINT64_C(1) << o->location;
-    }
-    return mask;
+    return vs ? vs->invariant : 0;
 }
 uint64_t poulsback_vertex_shader_passed(const struct poulsback_vertex_shader *vs, uint32_t inputs)
 {
@@ -667,9 +677,13 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     v->scratch = vs->use_scratch = programs[from] == vs->scratch;
     /* A replaced variant's program stays placed under its old identity; the
      * new one gets its own. */
-    v->program = (struct poulsback_frame_gpu_program){
-        next_id(),     v->code.words,        v->code.instruction_count,
-        v->code.temps, v->code.per_instance, program_facts(vs)->samplers};
+    v->program = (struct poulsback_frame_gpu_program){next_id(),
+                                                      v->code.words,
+                                                      v->code.instruction_count,
+                                                      v->code.temps,
+                                                      v->code.per_instance,
+                                                      program_facts(vs)->samplers,
+                                                      uniform_constants(program_ir(vs))};
     v->layout = layout;
     vs->next = (vs->next + 1u) % VARIANTS;
     if (poulsback_trace_on()) {
