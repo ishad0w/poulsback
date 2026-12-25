@@ -65,10 +65,12 @@ struct emitter {
     uint32_t output_loop[5]; /* the outermost loop of an output's first write, or NONE_AT */
     uint32_t kill_compare;   /* the compare of EMGD's discard form, + 1 */
     uint8_t rounds;          /* the temporary counting every loop's rounds */
-    uint32_t rounds_end;     /* the last ENDLOOP, which frees it (none with key witness); 0: none */
+    /* the last ENDLOOP or STORE that reads it, which frees it (none with key witness); 0: none */
+    uint32_t rounds_end;
     /* open loops, the outermost one's first instruction, and the instructions
      * inside loops (the loop cap's cost per round) */
     uint32_t loops, loop_top, loop_instructions, loop_local;
+    bool cap_test; /* a LOOP whose test of the cap waits for the LOADs behind it */
     /* local memory (SGX535_FS_LOCAL_*): the stride of its accesses (0: none), the temporary that
      * holds the instance's area base, whether the program stores, the stores possibly not
      * fenced where the code is, and the loads in flight (waited for before anything else) */
@@ -463,6 +465,11 @@ static enum sgx535_fs_status kill_flag(struct emitter *e)
     return copy(e, 0, TEMP(t), ZERO) ? SGX535_FS_OK : fail(e, 0, "code size", SGX535_FS_ERR_LIMIT);
 }
 
+static bool capped_store(const struct sgx535_fs_instruction *in)
+{
+    return in->op == SGX535_FS_STORE && in->imm;
+}
+
 /* One count of rounds for the whole program: nested loops share one bound instead of multiplying
  * theirs, which keeps the job within its 2 s timeout. */
 static enum sgx535_fs_status loop_rounds(struct emitter *e)
@@ -470,7 +477,7 @@ static enum sgx535_fs_status loop_rounds(struct emitter *e)
     int t;
     bool any = false;
     for (uint32_t i = 0; i < e->count; i++)
-        if (e->ir[i].op == SGX535_FS_ENDLOOP)
+        if (e->ir[i].op == SGX535_FS_ENDLOOP || capped_store(&e->ir[i]))
             any = true, e->rounds_end = i;
     if (!any)
         return SGX535_FS_OK;
@@ -2966,6 +2973,14 @@ static enum sgx535_fs_status local_dword(struct emitter *e, uint32_t i)
     return SGX535_FS_OK;
 }
 
+/* p0: the round count has passed the draw's cap, which ends every loop. */
+static bool past_cap(struct emitter *e)
+{
+    const int slot = constant(e, SGX535_FS_CONSTANT_LOOP_CAP, 0);
+    return slot >= 0 &&
+           compare(e, SGX535_USE_TEST_GT, TEMP(e->rounds), reg(SGX535_USE_SA, (uint32_t)slot));
+}
+
 static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
 {
     const struct sgx535_fs_instruction *in = &e->ir[i];
@@ -3130,7 +3145,10 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
         if (!var_register(e, in->index))
             return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
         a = operand(e, in->src[0], in->mod[0]);
-        if (a.bank != SGX535_USE_R || a.number != e->var_reg[in->index] || a.mod)
+        if (capped_store(in)) /* one test for a row of them */
+            ok =
+                (capped_store(in - 1) || past_cap(e)) && copy(e, 1, TEMP(e->var_reg[in->index]), a);
+        else if (a.bank != SGX535_USE_R || a.number != e->var_reg[in->index] || a.mod)
             ok = copy(e, 0, TEMP(e->var_reg[in->index]), a);
         break;
     case SGX535_FS_IF:
@@ -3151,21 +3169,19 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
         break;
     case SGX535_FS_LOOP: {
         /* Every instance adds one to the program's round count (loop_rounds), and the top past the
-         * draw's cap leaves, so that a wrong condition cannot spin the USE past the job timeout.
-         * Continues and ENDLOOP enter the next round through it. */
-        const int slot = constant(e, SGX535_FS_CONSTANT_LOOP_CAP, 0);
-        const struct sgx535_use_operand cap = reg(SGX535_USE_SA, slot < 0 ? 0u : (uint32_t)slot);
+         * draw's cap leaves (cap_test), so that a wrong condition cannot spin the USE past the job
+         * timeout. Continues and ENDLOOP enter the next round through it. */
+        const int slot = constant(e, SGX535_FS_CONSTANT_LOOP_CAP, 0); /* before the body's */
         e->scope[e->depth++] = (struct scope){.op = SGX535_FS_LOOP};
         s = &e->scope[e->depth - 1u];
         ok = slot >= 0 && wait(e);
         ok = label_here(e, &s->top) && ok;
         if (!e->loops++)
             e->loop_top = e->out->instruction_count;
-        ok = ok &&
-             emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_FMAD,
-                                                     .dst = TEMP(e->rounds),
-                                                     .src = {TEMP(e->rounds), ONE, ONE}}) &&
-             compare(e, SGX535_USE_TEST_GT, TEMP(e->rounds), cap) && branch(e, &s->exit, 1, false);
+        ok = ok && emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_FMAD,
+                                                           .dst = TEMP(e->rounds),
+                                                           .src = {TEMP(e->rounds), ONE, ONE}});
+        e->cap_test = true;
         break;
     }
     case SGX535_FS_BREAK:
@@ -3185,14 +3201,31 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
             e->loop_local = 0;
         }
         ok = label_here(e, &s->exit) && ok;
-        if (i == e->rounds_end && !e->witness)
-            release(e, e->rounds);
         e->depth--;
         break;
     default:
         return alu(e, i);
     }
     return ok ? SGX535_FS_OK : fail(e, i, "code size", SGX535_FS_ERR_LIMIT);
+}
+
+/* Whether I still belongs to the values a loop's rounds hand on: their LOADs, the STORE of one (a
+ * register program's copy) or its way to local memory (spill_value), and what costs no code. A
+ * local store of the program's own belongs to the round. */
+static bool hands_on(const struct sgx535_fs_instruction *ir, uint32_t i)
+{
+    const struct sgx535_fs_instruction *in = &ir[i];
+    return in->op == SGX535_FS_LOAD || in->op == SGX535_FS_CONST || in->op == SGX535_FS_UNIFORM ||
+           in->op == SGX535_FS_LOCAL_INDEX ||
+           (in->op == SGX535_FS_STORE && !in->imm && ir[in->src[0]].op == SGX535_FS_LOAD) ||
+           (in->op == SGX535_FS_LOCAL_STORE && in->index && ir[in->src[1]].op == SGX535_FS_LOAD);
+}
+/* The end of a loop's top, behind the LOADs of the values its rounds hand on: a loop the cap ends
+ * leaves with those of its last whole round, or with the ones it was entered with. */
+static bool cap_test(struct emitter *e)
+{
+    e->cap_test = false;
+    return past_cap(e) && branch(e, &e->scope[e->depth - 1u].exit, 1, false);
 }
 
 /* ---- COLOR0 as one integer instruction ------------------------------------------------------ */
@@ -4712,6 +4745,10 @@ static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir
         status =
             loop_registers(e, i) ? statement(e, i) : fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
         retire(e, i);
+        if (e->rounds_end && i == e->rounds_end && !e->witness)
+            release(e, e->rounds);
+        if (status == SGX535_FS_OK && e->cap_test && !hands_on(ir, i + 1u) && !cap_test(e))
+            status = fail(e, i, "code size", SGX535_FS_ERR_LIMIT);
     }
     /* A branch to the end lands on the fence: the stores reach memory before the epilogue. A sample
      * in flight is waited for before it. */
@@ -4804,7 +4841,7 @@ static bool spillable(const struct sgx535_fs_instruction *in)
 }
 
 /* One local access at OUT[*N]: the index 0.0, its dword index, the access OP at IMM (a store writes
- * VALUE). False when the program is full. */
+ * VALUE, and its index 1 names it as a spill's). False when the program is full. */
 static bool spill_access(struct sgx535_fs_instruction *out, uint32_t *n, uint8_t op, uint16_t value,
                          uint32_t imm)
 {
@@ -4813,8 +4850,10 @@ static bool spill_access(struct sgx535_fs_instruction *out, uint32_t *n, uint8_t
         return false;
     out[at] = (struct sgx535_fs_instruction){.op = SGX535_FS_CONST};
     out[at + 1u] = (struct sgx535_fs_instruction){.op = SGX535_FS_LOCAL_INDEX, .src = {at}};
-    out[at + 2u] =
-        (struct sgx535_fs_instruction){.op = op, .src = {(uint16_t)(at + 1u), value}, .imm = imm};
+    out[at + 2u] = (struct sgx535_fs_instruction){.op = op,
+                                                  .index = op == SGX535_FS_LOCAL_STORE,
+                                                  .src = {(uint16_t)(at + 1u), value},
+                                                  .imm = imm};
     *n += 3u;
     return true;
 }

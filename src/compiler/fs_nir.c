@@ -256,12 +256,81 @@ static const nir_shader_compiler_options options = {
     .io_options = nir_io_has_intrinsics,
 };
 
-static bool inside_loop(nir_def *value, nir_loop *loop)
+static bool block_inside_loop(nir_block *block, nir_loop *loop)
 {
-    for (nir_cf_node *node = &nir_def_instr(value)->block->cf_node; node; node = node->parent)
+    for (nir_cf_node *node = &block->cf_node; node; node = node->parent)
         if (node == &loop->cf_node)
             return true;
     return false;
+}
+static bool inside_loop(nir_def *value, nir_loop *loop)
+{
+    return block_inside_loop(nir_def_instr(value)->block, loop);
+}
+
+/* The value V of LOOP as its top finds it: V itself from before the loop or handed on by the
+ * rounds, or the phi that hands V on, which holds V of the round before and, in the first, the
+ * value the loop was entered with. NULL when nothing hands V on. */
+static nir_def *at_loop_top(nir_def *v, nir_loop *loop)
+{
+    if (!inside_loop(v, loop))
+        return v;
+    nir_foreach_phi(phi, nir_loop_first_block(loop)) if (&phi->def == v) return v;
+    nir_foreach_phi(phi, nir_loop_first_block(loop))
+        nir_foreach_phi_src(src, phi) if (src->src.ssa == v) return &phi->def;
+    return NULL;
+}
+
+static nir_block *use_block(nir_src *use)
+{
+    if (nir_src_is_if(use))
+        return nir_cf_node_as_block(nir_cf_node_prev(&nir_src_use_if(use)->cf_node));
+    if (nir_src_use_instr(use)->type == nir_instr_type_phi)
+        nir_foreach_phi_src(
+            src, nir_instr_as_phi(nir_src_use_instr(use))) if (&src->src == use) return src->pred;
+    return nir_src_use_instr(use)->block;
+}
+
+/* Gives each value that LOOP's rounds hand on and code behind it reads a phi there, where the
+ * loop's end by the cap can put the value of the last whole round (capped_exit). A phi at the
+ * loop's top needs none: the cap is tested behind it. */
+static void close_loop(nir_function_impl *impl, nir_loop *loop)
+{
+    nir_block *exit = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+    nir_foreach_phi(top, nir_loop_first_block(loop)) nir_foreach_phi_src(back, top)
+    {
+        nir_def *v = back->src.ssa;
+        nir_phi_instr *phi = NULL;
+        if (!inside_loop(v, loop) || at_loop_top(v, loop) == v)
+            continue;
+        nir_foreach_use_including_if_safe(use, v)
+        {
+            if (block_inside_loop(use_block(use), loop))
+                continue;
+            if (!phi) {
+                phi = nir_phi_instr_create(impl->function->shader);
+                nir_def_init(&phi->instr, &phi->def, v->num_components, v->bit_size);
+                phi->def.divergent = v->divergent || nir_loop_is_divergent(loop);
+                nir_foreach_block_in_cf_node(b, &loop->cf_node) if (b->successors[0] == exit)
+                    nir_phi_instr_add_src(phi, b, v);
+                nir_instr_insert_before_block(exit, &phi->instr);
+            }
+            nir_src_rewrite(use, &phi->def);
+        }
+    }
+}
+static void close_loops(nir_function_impl *impl, struct exec_list *list)
+{
+    foreach_list_typed(nir_cf_node, node, node, list)
+    {
+        if (node->type == nir_cf_node_if) {
+            close_loops(impl, &nir_cf_node_as_if(node)->then_list);
+            close_loops(impl, &nir_cf_node_as_if(node)->else_list);
+        } else if (node->type == nir_cf_node_loop) {
+            close_loops(impl, &nir_cf_node_as_loop(node)->body);
+            close_loop(impl, nir_cf_node_as_loop(node));
+        }
+    }
 }
 
 static bool pure_loop_block(nir_block *block)
@@ -1644,6 +1713,42 @@ static void phi_stores(struct adapter *a, nir_block *block)
     }
 }
 
+/* Behind a loop the draw's cap has ended: no BREAK stored the phis there, so each takes the value
+ * its first break would have given at the top the cap was found passed, or 0 when no round hands
+ * that value on. */
+static void capped_exit(struct adapter *a, nir_loop *loop)
+{
+    struct sgx535_fs_instruction store[SGX535_FS_MAX_VARS];
+    unsigned n = 0;
+    nir_foreach_phi(phi, nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node)))
+    {
+        nir_def *v = NULL;
+        nir_foreach_block_in_cf_node(b, &loop->cf_node) nir_foreach_phi_src(src, phi)
+        {
+            if (!v && src->pred == b)
+                v = at_loop_top(src->src.ssa, loop);
+        }
+        for (unsigned c = 0; c < phi->def.num_components && n < SGX535_FS_MAX_VARS; c++) {
+            struct ref r;
+            if (!v)
+                r = (struct ref){.v = constant(a, 0.0f)};
+            else if (inside_loop(v, loop)) /* its VAR still holds it */
+                r = (struct ref){
+                    .v = emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_LOAD,
+                                                                .index = phi_var(a, v, c)})};
+            else
+                r = get(a, v, c);
+            store[n++] = (struct sgx535_fs_instruction){.op = SGX535_FS_STORE,
+                                                        .index = phi_var(a, &phi->def, c),
+                                                        .src = {r.v},
+                                                        .mod = {r.mod},
+                                                        .imm = 1};
+        }
+    }
+    for (unsigned k = 0; k < n; k++)
+        emit(a, store[k]);
+}
+
 /* Reads whose lanes wait for the first instruction that uses one of them, so that the backend
  * issues several reads before it waits for any. */
 struct held_reads {
@@ -1782,6 +1887,7 @@ static bool cf_list(struct adapter *a, struct exec_list *list)
             if (!cf_list(a, &loop->body))
                 return false;
             emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_ENDLOOP});
+            capped_exit(a, loop);
             break;
         }
         default:
@@ -1930,6 +2036,8 @@ static enum sgx535_fs_status adapt(const nir_shader *source, enum sgx535_fs_unif
             a.varying_flow = true;
         }
     }
+    if (!a.outer_guard)
+        close_loops(impl, &impl->body);
     a.quad_reads = quad_program(impl);
     if (budget != UINT32_MAX) {
         if (!plan_spill(&a, impl)) {

@@ -66,6 +66,8 @@ when the difference is unordered. The less-than test is assumed to treat
 either sign of zero as zero.
 
 VAR loads and stores carry values across merges and loop iterations.
+A store with imm 1 acts only when the draw's cap has ended a loop
+([counting rounds](index.md#counting-rounds)).
 
 #### Size limits
 
