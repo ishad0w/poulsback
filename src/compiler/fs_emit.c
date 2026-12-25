@@ -4812,9 +4812,9 @@ static enum sgx535_fs_status compile_fallbacks(const struct sgx535_fs_instructio
 /* A witness must cost no fallback: only a first form that compiles and leaves the link its constant
  * headroom has one. Otherwise the program is compiled without it and marked unwitnessed; its cap
  * stays. */
-static enum sgx535_fs_status compile_fitting(const struct sgx535_fs_instruction *ir, uint32_t count,
-                                             const struct sgx535_fs_key *key,
-                                             struct sgx535_fs_program *out)
+enum sgx535_fs_status sgx535_fs_compile_registers(const struct sgx535_fs_instruction *ir,
+                                                  uint32_t count, const struct sgx535_fs_key *key,
+                                                  struct sgx535_fs_program *out)
 {
     if (!key || !out || !key->witness)
         return compile_fallbacks(ir, count, key, out);
@@ -4897,7 +4897,7 @@ static enum sgx535_fs_status compile_spilling(const struct sgx535_fs_instruction
                                               uint32_t count, const struct sgx535_fs_key *key,
                                               struct sgx535_fs_program *out)
 {
-    enum sgx535_fs_status status = compile_fitting(ir, count, key, out);
+    enum sgx535_fs_status status = sgx535_fs_compile_registers(ir, count, key, out);
     struct sgx535_fs_instruction *work, *next;
     uint16_t *map;
     uint32_t n = count, stride = 0;
@@ -4943,7 +4943,7 @@ static enum sgx535_fs_status compile_spilling(const struct sgx535_fs_instruction
         stride += 4u;
         memcpy(work, next, m * sizeof(*work));
         n = m;
-        again = compile_fitting(work, n, key, out);
+        again = sgx535_fs_compile_registers(work, n, key, out);
         if (again == SGX535_FS_OK) {
             status = again;
             break;
@@ -4952,7 +4952,7 @@ static enum sgx535_fs_status compile_spilling(const struct sgx535_fs_instruction
             break;
     }
     free(work), free(map);
-    return status == SGX535_FS_OK ? status : compile_fitting(ir, count, key, out);
+    return status == SGX535_FS_OK ? status : sgx535_fs_compile_registers(ir, count, key, out);
 }
 
 /* Takes the zero-uniform fold only where its program links no longer and no wider than the unfolded
@@ -4972,7 +4972,7 @@ enum sgx535_fs_status sgx535_fs_compile(const struct sgx535_fs_instruction *ir, 
         return compile_spilling(ir, count, &unfolded, out);
     struct sgx535_fs_program *p = malloc(sizeof(*p));
     struct sgx535_fs_variant *v = malloc(2u * sizeof(*v));
-    if (p && v && compile_fitting(ir, count, &unfolded, p) == SGX535_FS_OK &&
+    if (p && v && sgx535_fs_compile_registers(ir, count, &unfolded, p) == SGX535_FS_OK &&
         sgx535_fs_link(p, &write, &v[1]) == SGX535_FS_OK &&
         (sgx535_fs_link(out, &write, &v[0]) != SGX535_FS_OK ||
          v[0].instruction_count > v[1].instruction_count || v[0].primary > v[1].primary))

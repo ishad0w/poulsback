@@ -276,12 +276,18 @@ more form is tried:
 If that is refused too, the first reason stands.
 
 Selects hold the whole array in registers. When the adapter takes them and the backend refuses the
-program (temporaries, code size), or a later step does, it is adapted once more without them, and
-the fetches in the invalid pixels are taken when that form compiles (`fetch_choice`). A loop over an
+program (temporaries, code size), or a later step does, it is adapted again without them, and the
+fetches in the invalid pixels (for a read in a per-pixel loop, the unrolled loop) are taken when
+that form compiles (`fetch_choice`). A loop over an
 array of boxes that discards, as a browser's clip to round corners is, needs this where no variant
 with the number of boxes folded in draws it
 ([uniform-value variants](../mesa/draw-state.md#uniform-value-variants)). If that form does not
 compile either, the selects' reason stands.
+
+A program that does not fit its registers can still compile by a search for values to spill, one
+compile for each value it moves ([temporaries by spill](#temporaries-by-spill)). So the forms are
+tried in this order: the selects in registers, the fetches in registers, the selects with that
+search, the fetches with it.
 
 An index past the table is undefined in GLSL: a fetch reads the
 variable's first or last dwords, the selects the last element.

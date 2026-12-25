@@ -624,6 +624,11 @@ uint32_t sgx535_fs_fold_candidates(const struct sgx535_fs_instruction *, uint32_
  * instructions, and control flow must be balanced. */
 enum sgx535_fs_status sgx535_fs_compile(const struct sgx535_fs_instruction *, uint32_t count,
                                         const struct sgx535_fs_key *, struct sgx535_fs_program *);
+/* The same with every temporary in a register: no search for values to spill, whose every step is a
+ * compile. */
+enum sgx535_fs_status sgx535_fs_compile_registers(const struct sgx535_fs_instruction *,
+                                                  uint32_t count, const struct sgx535_fs_key *,
+                                                  struct sgx535_fs_program *);
 
 /* The SA word for KIND and VALUE in TABLE, appended if new, or -1 when full. */
 int sgx535_fs_constant(struct sgx535_fs_constant *table, uint32_t *count, uint32_t kind,

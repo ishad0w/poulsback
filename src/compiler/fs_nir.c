@@ -2073,10 +2073,10 @@ static enum sgx535_fs_status adapt(const nir_shader *source, enum sgx535_fs_unif
     return SGX535_FS_OK;
 }
 
-/* Compiles IR with the program's own key: the status, a refusal's reason, and the SA words the body
- * took. */
-static enum sgx535_fs_status trial(const struct sgx535_fs_nir *ir, const char **reason,
-                                   uint32_t *constants)
+/* Compiles IR with the program's own key, its temporaries in registers only or SPILLED where they do
+ * not fit: the status, a refusal's reason, and the SA words the body took. */
+static enum sgx535_fs_status trial(const struct sgx535_fs_nir *ir, bool spilled,
+                                   const char **reason, uint32_t *constants)
 {
     struct sgx535_fs_program *program = malloc(sizeof(*program));
     enum sgx535_fs_status status;
@@ -2084,7 +2084,8 @@ static enum sgx535_fs_status trial(const struct sgx535_fs_nir *ir, const char **
         *reason = "memory";
         return SGX535_FS_ERR_LIMIT;
     }
-    status = sgx535_fs_compile(ir->ir, ir->count, &ir->key, program);
+    status = (spilled ? sgx535_fs_compile : sgx535_fs_compile_registers)(ir->ir, ir->count,
+                                                                         &ir->key, program);
     *reason = program->reason;
     *constants = program->constant_count;
     free(program);
@@ -2099,11 +2100,11 @@ static bool per_pixel_flow(const struct sgx535_fs_nir *ir)
     return false;
 }
 
-static bool compiles(const struct sgx535_fs_nir *ir)
+static bool compiles(const struct sgx535_fs_nir *ir, bool spilled)
 {
     const char *reason;
     uint32_t constants;
-    return trial(ir, &reason, &constants) == SGX535_FS_OK;
+    return trial(ir, spilled, &reason, &constants) == SGX535_FS_OK;
 }
 
 /* Whether sgx535_fs_varying_flow refuses IR; false without memory. */
@@ -2130,7 +2131,7 @@ static enum sgx535_fs_status bounded_choice(const nir_shader *source,
     if (!flat)
         return status;
     if (adapt(source, uniforms, flat, bounded, UINT32_MAX) == SGX535_FS_OK &&
-        !per_pixel_flow(flat) && compiles(flat)) {
+        !per_pixel_flow(flat) && compiles(flat, true)) {
         *out = *flat;
         *selects = bounded;
         status = SGX535_FS_OK;
@@ -2180,20 +2181,20 @@ static bool uniforms_fill(const struct sgx535_fs_nir *ir)
  * draw's copy: first all of them, to count the other SA words, then all but those that fit beside
  * these and the epilogue's (docs/internals/compiler/fragment.md#bodies-with-too-many-uniforms).
  * When the backend refuses the count itself, no dword is kept, since a draw's own key may still
- * compile that. */
+ * compile that. SPILLED: the trials' temporaries (trial). */
 static enum sgx535_fs_status spill(const nir_shader *source, enum sgx535_fs_uniforms uniforms,
-                                   unsigned selects, struct sgx535_fs_nir *out)
+                                   unsigned selects, bool spilled, struct sgx535_fs_nir *out)
 {
     enum { EPILOGUE_WORDS = SGX535_FS_FEEDBACK1 + 1 };
     const char *reason;
     uint32_t others;
-    enum sgx535_fs_status status = trial(out, &reason, &others);
+    enum sgx535_fs_status status = trial(out, spilled, &reason, &others);
     if (status != SGX535_FS_ERR_LIMIT || !reason || strcmp(reason, "constants"))
         return SGX535_FS_OK;
     status = adapt(source, uniforms, out, selects, COUNTING);
     if (status != SGX535_FS_OK)
         return status;
-    if (trial(out, &reason, &others) != SGX535_FS_OK)
+    if (trial(out, spilled, &reason, &others) != SGX535_FS_OK)
         return adapt(source, uniforms, out, selects, 0);
     return adapt(source, uniforms, out, selects,
                  others + EPILOGUE_WORDS < SGX535_FS_MAX_CONSTANTS
@@ -2288,7 +2289,7 @@ static enum sgx535_fs_status scratch_choice(const nir_shader *source,
     selects = (selects & ~(unsigned)ARRAY_SELECTS) | ARRAY_LOCAL;
     other = adapt(source, uniforms, scratch, selects, UINT32_MAX);
     if (other == SGX535_FS_OK && uniforms_fill(scratch))
-        other = spill(source, uniforms, selects, scratch);
+        other = spill(source, uniforms, selects, true, scratch);
     if (other == SGX535_FS_OK && !quad_texture(scratch) && compiled_cost(scratch, &scratch_loop) &&
         (status != SGX535_FS_OK || !compiled_cost(out, &trees_loop) || scratch_loop < trees_loop)) {
         *out = *scratch;
@@ -2315,7 +2316,7 @@ static bool retry(const nir_shader *source, enum sgx535_fs_uniforms uniforms, un
         got == SGX535_FS_OK &&
         (accept == RETRY_COMPILES ||
          (accept == RETRY_ARRAYS_FIT ? !arrays_exhausted(again, got)
-                                     : trial(again, &reason, &constants) == SGX535_FS_OK));
+                                     : trial(again, true, &reason, &constants) == SGX535_FS_OK));
     if (take) {
         *out = *again;
         *status = got;
@@ -2325,9 +2326,10 @@ static bool retry(const nir_shader *source, enum sgx535_fs_uniforms uniforms, un
 }
 
 /* The program in the first form that adapts, *CHOSEN its lowerings; UNIFORM_SELECTS only where ARRAYS
- * allows it. */
+ * allows it. SPILLED as in spill(). */
 static enum sgx535_fs_status first_form(const nir_shader *source, enum sgx535_fs_uniforms uniforms,
-                                        bool arrays, unsigned *chosen, struct sgx535_fs_nir *out)
+                                        bool arrays, bool spilled, unsigned *chosen,
+                                        struct sgx535_fs_nir *out)
 {
     enum sgx535_fs_status status;
     unsigned selects = 0;
@@ -2353,13 +2355,15 @@ static enum sgx535_fs_status first_form(const nir_shader *source, enum sgx535_fs
                                : strstr(out->reason, "per-pixel") != NULL)
         status = bounded_choice(source, uniforms, &selects, out, status);
     if (status == SGX535_FS_OK && uniforms_fill(out)) {
-        status = spill(source, uniforms, selects, out);
+        /* without the selects there is no other form to try before the search */
+        spilled |= arrays && !(selects & UNIFORM_SELECTS);
+        status = spill(source, uniforms, selects, spilled, out);
         /* a branch condition's dwords past the registers: fetched in the invalid pixels too */
         if (status == SGX535_FS_ERR_UNSUPPORTED && fetch_invalid_reason(out->reason)) {
             selects |= FETCH_INVALID;
             status = adapt(source, uniforms, out, selects, UINT32_MAX);
             if (status == SGX535_FS_OK)
-                status = spill(source, uniforms, selects, out);
+                status = spill(source, uniforms, selects, spilled, out);
         }
     }
     *chosen = selects;
@@ -2367,21 +2371,27 @@ static enum sgx535_fs_status first_form(const nir_shader *source, enum sgx535_fs
 }
 
 /* Selects over an array of uniforms hold all of it: a program they leave without registers or code
- * space takes the fetches in the invalid pixels, when it compiles so. */
+ * space takes the fetches in the invalid pixels, or its per-pixel loop unrolled, when it compiles
+ * so. Both are tried without a search for spills first, as that search is a compile for each value
+ * it moves. */
 static enum sgx535_fs_status fetch_choice(const nir_shader *source,
                                           enum sgx535_fs_uniforms uniforms, unsigned *selects,
                                           struct sgx535_fs_nir *out, enum sgx535_fs_status status)
 {
-    struct sgx535_fs_nir *fetched;
-    unsigned chosen;
-    if (!(*selects & UNIFORM_SELECTS) || (status == SGX535_FS_OK && compiles(out)))
-        return status;
-    fetched = malloc(sizeof(*fetched));
-    if (fetched && first_form(source, uniforms, false, &chosen, fetched) == SGX535_FS_OK &&
-        compiles(fetched)) {
-        *out = *fetched;
-        *selects = chosen;
-        status = SGX535_FS_OK;
+    struct sgx535_fs_nir *fetched = malloc(sizeof(*fetched));
+    for (unsigned spilled = 0; fetched && spilled < 2; spilled++) {
+        unsigned chosen;
+        if (spilled)
+            status = first_form(source, uniforms, true, true, selects, out);
+        if (status == SGX535_FS_OK && compiles(out, spilled))
+            break;
+        if (first_form(source, uniforms, false, spilled, &chosen, fetched) == SGX535_FS_OK &&
+            compiles(fetched, spilled)) {
+            *out = *fetched;
+            *selects = chosen;
+            status = SGX535_FS_OK;
+            break;
+        }
     }
     free(fetched);
     return status;
@@ -2394,8 +2404,9 @@ enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, enum sgx535_f
     unsigned selects;
     if (!source || !out || source->info.stage != MESA_SHADER_FRAGMENT)
         return SGX535_FS_ERR_ARGUMENT;
-    status = first_form(source, uniforms, true, &selects, out);
-    status = fetch_choice(source, uniforms, &selects, out, status);
+    status = first_form(source, uniforms, true, false, &selects, out);
+    if (selects & UNIFORM_SELECTS)
+        status = fetch_choice(source, uniforms, &selects, out, status);
     if (has_indirect_array(source) && array_written_in_loop(source))
         status = scratch_choice(source, uniforms, selects, out, status);
     return status;
