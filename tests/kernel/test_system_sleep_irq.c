@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /* tools/check-display-gtt.py extracts the IRQ, lid and ASLE bodies after
- * applying kernel/linux/6.1/gma500.patch to the locked Linux source.
+ * applying a series' gma500.patch to its locked Linux source.
  * Execute those bodies with explicit device stand-ins. */
 #include <assert.h>
 #include <errno.h>
@@ -18,6 +18,7 @@ typedef uint16_t u16;
 #define PCI_COMMAND 4
 #define PCI_COMMAND_INTX_DISABLE 0x400U
 #define IS_PSB(dev) (true)
+#define IS_MRST(dev) ((void)(dev), false)
 typedef int irqreturn_t;
 #define BIT(n) (1U << (n))
 #define IRQ_NONE 0
@@ -292,12 +293,6 @@ static u32 gma_pipestat(int pipe)
 {
     assert(pipe == 0 || pipe == 1);
     return pipe ? PIPEBSTAT : PIPEASTAT;
-}
-/* The IIR vblank bit per pipe; the fixture models Poulsbo's bits. */
-static u32 gma_vblank_flag(struct drm_device *dev, unsigned int pipe)
-{
-    (void)dev;
-    return pipe == 0 ? _PSB_VSYNC_PIPEA_FLAG : pipe == 1 ? _PSB_VSYNC_PIPEB_FLAG : 0U;
 }
 static void gma_enable_pipestat(struct drm_psb_private *p, int i, u32 which)
 {

@@ -136,6 +136,7 @@ modeset and continuous presentation are separate observations. The
 | `kernel/display/` | [KMS framebuffers, the display GTT and scanout lifetime](../internals/kernel/display.md); [overlay plane](../internals/kernel/overlay.md) |
 | `kernel/source/`, `kernel/integration/` | [Source epoch, writer admission, ownership and loss](../internals/kernel/memory.md#physical-source-transaction-boundary) |
 | `kernel/debug/` | [Error sites, tracepoints and debugfs records](../internals/kernel/diagnostics.md) |
+| `kernel/compat/` | [The interfaces that differ between kernel series](../development/building.md#kernel-series) |
 | `kernel/engine/mk/` | [Resident SGX microkernel](../hardware/microkernel.md) |
 | `kernel/video/` | [MSVDX decode and surface custody](../internals/video/va-driver.md#hardware-decode-path) and [MTX firmware](../hardware/video-firmware.md) |
 
@@ -144,12 +145,13 @@ modeset and continuous presentation are separate observations. The
 `poulsback.ko` is Linux's gma500 driver, patched and renamed, with the project's
 kernel components added to it. The [kernel builder](../../tools/build-kernel.py):
 
-1. takes `drivers/gpu/drm/gma500` from the Linux 6.1 source that
+1. takes `drivers/gpu/drm/gma500` from the Linux source that the
+   [kernel series'](../development/building.md#kernel-series)
    [`sources.lock.json`](../../kernel/linux/6.1/sources.lock.json) locks;
-2. applies [`gma500.patch`](../../kernel/linux/6.1/gma500.patch) with no fuzz or offset;
+2. applies that series' [`gma500.patch`](../../kernel/linux/6.1/gma500.patch) with no fuzz or
+   offset;
 3. adds every source under `kernel/` (the Linux inputs in `kernel/linux/` excepted), plus the three
-   UAPI headers, the release header and the `src/` files listed under [Repository
-   layout](#repository-layout);
+   UAPI headers and the `src/` files listed under [Repository layout](#repository-layout);
 4. builds the result inside the project's own kernel as
    `drivers/gpu/drm/gma500/poulsback.ko` ([kernel
    packages](../development/building.md#upstream-linux-kernel-packages)).
@@ -172,16 +174,8 @@ vendor driver code is copied
 check and reuse these facts. The aim is the most complete driver this hardware allows. We are open
 to collaboration.
 
-To change the patch:
-
-1. Extract `drivers/gpu/drm/gma500` from the locked Linux archive into a scratch Git repository and
-   commit it.
-2. Apply `gma500.patch` with `patch -p1`.
-3. Make the change.
-4. Write the result back as `git diff` of the whole directory against that first commit (paths
-   `a/FILE` and `b/FILE`), keeping the patch's two SPDX comment lines at the top.
-
-`make check` then applies it with no fuzz or offset in the module gate.
+Every [kernel series](../development/building.md#kernel-series) has its own patch, and that section
+says how to change them.
 
 ### Two kinds of framebuffer
 
@@ -214,7 +208,7 @@ Two KMS limits follow:
 | Path | Contents |
 | --- | --- |
 | `kernel/` | DRM/KMS components and Linux integration ([kernel components](#kernel-components)) |
-| `kernel/linux/6.1/` | The Linux inputs: source lock and signing key, `gma500.patch`, the kernel configuration |
+| `kernel/linux/` | The Linux inputs of each [kernel series](../development/building.md#kernel-series): source lock, `gma500.patch` and the kernel configuration |
 | `include/uapi/poulsback/` | Versioned kernel and userspace interfaces |
 | `src/compiler/`, `src/raster/` | Shader lowering, instruction codecs, geometry and packet construction |
 | `src/gallium/` | Mesa source overlay, Mesa patches (`src/gallium/mesa/patches/`), dependency lock and driver fixtures |

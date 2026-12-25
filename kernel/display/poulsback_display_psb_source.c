@@ -30,6 +30,7 @@
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_modeset_lock.h>
+#include <drm/drm_print.h>
 #include <drm/drm_vblank.h>
 #include "framebuffer.h"
 #include "gem.h"
@@ -1514,8 +1515,8 @@ static int psb_commit_flip(struct drm_crtc *crtc, struct drm_framebuffer *old,
 	/* A held owner's pipe is in an unknown state. */
 	if (o && o->held)
 		return POULSBACK_ERRSITE(-EBUSY);
-	/* Unreachable while fb_create makes every poulsback BO's framebuffer a typed one, so
-	 * atomic_check does not test it. */
+	/* A legacy framebuffer over a poulsback BO exists only until fb_create, whose handle was
+	 * exchanged under it, drops it, so atomic_check does not test for it. */
 	ret = poulsback_framebuffer_legacy_check(fb, old);
 	if (ret)
 		return ret;
@@ -1687,8 +1688,7 @@ int poulsback_display_psb_prepare_writers(struct drm_plane_state *ps)
 		if (two) {
 			two[0] = fence;
 			two[1] = next;
-			array = dma_fence_array_create(2, two, dma_fence_context_alloc(1), 1,
-						       false);
+			array = dma_fence_array_create(2, two, dma_fence_context_alloc(1), 1);
 		}
 		if (!array) {
 			kfree(two);
@@ -1701,7 +1701,7 @@ int poulsback_display_psb_prepare_writers(struct drm_plane_state *ps)
 		fence = next;
 	}
 	if (fence && dma_fence_is_array(fence))
-		dma_fence_enable_sw_signaling(fence);
+		dma_fence_enable_signaling(fence);
 out:
 	dma_fence_put(ps->fence);
 	ps->fence = fence;

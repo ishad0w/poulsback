@@ -216,7 +216,8 @@ def build_all(mk_dir=MK_DIR):
 
 
 def _format_u8_array(name, blob):
-    lines = [f"static const unsigned char {name}[] = {{"]
+    # One object reads the pages; DRM builds every other one with -Wunused-const-variable.
+    lines = [f"static const unsigned char {name}[] __attribute__((unused)) = {{"]
     for i in range(0, len(blob), 15):
         chunk = ", ".join(f"0x{b:02x}" for b in blob[i : i + 15])
         lines.append(f"\t{chunk},")

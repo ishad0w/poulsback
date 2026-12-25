@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-/* Executes psb_pci_probe, psb_driver_load and psb_takeover from
- * kernel/linux/6.1/gma500.patch with gma_backlight_init/enable/disable/set
+/* Executes the module's entry points, psb_pci_probe, psb_driver_load and the takeover of a series' gma500
+ * (LINUX_SERIES: 601 for 6.1) with gma_backlight_init/enable/disable/set
  * from backlight.c: the firmware's framebuffer (efifb, vesafb, simpledrm) and
  * vgacon are removed only after the load's checks passed. A refusal before
  * the takeover (the SGX identity gate, a chip setup, GTT, stolen memory, MMU
@@ -10,9 +10,9 @@
  * failed removal fails the load through the unwind. An LVDS panel whose
  * backlight init fails keeps the firmware's level: the load succeeds with a
  * warning and the backlight helpers never call ops->backlight_set. The fbdev
- * console's own setup and teardown (framebuffer.c) run in the load and the
- * unload: with a framebuffer, with none (no connected output, fbdev emulation
- * off) and after each failed setup. */
+ * console's own setup and teardown (framebuffer.c, or fbdev.c's DRM client from
+ * 6.6 on) run in the load and the unload: with a framebuffer, with none (no
+ * connected output, fbdev emulation off) and after each failed setup. */
 #include <assert.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -92,6 +92,7 @@ enum event {
     E_ALLOC_WQ,
     E_MODESET_INIT,
     E_FBDEV_ALLOC,
+    E_FBDEV_CLIENT,
     E_FBDEV_HELPER,
     E_FBDEV_INIT,
     E_FBDEV_FINI,
@@ -106,9 +107,26 @@ enum event {
     E_DEVM_ACTION,
     E_UNLOAD,
     E_DEV_REGISTER,
+    E_POLL_FINI,
+    E_HOTPLUG_FLUSH,
+    E_SHUTDOWN,
+    E_DRAIN,
     E_COLOUR_DEBUGFS,
     E_VIDEO_DEBUGFS,
     E_BL_SET,
+    /* the module's own starts, each followed by its stop, and the unload's barrier */
+    E_DIAG_START,
+    E_DIAG_STOP,
+    E_METRICS_START,
+    E_METRICS_STOP,
+    E_CPU_START,
+    E_CPU_STOP,
+    E_PM_REGISTER,
+    E_PM_UNREGISTER,
+    E_PCI_REGISTER,
+    E_PCI_UNREGISTER,
+    E_RCU_BARRIER,
+    E_COLOUR_FINI,
 };
 static struct {
     enum event event;
@@ -170,7 +188,11 @@ struct drm_fb_helper;
 struct drm_device {
     struct device *dev;
     u32 max_vblank_count;
+    struct {
+        bool poll_running;
+    } mode_config;
     struct drm_fb_helper *fb_helper;
+    int clientlist, clientlist_mutex;
 };
 struct drm_driver {
     int unused;
@@ -422,6 +444,17 @@ static int psb_do_init(struct drm_device *dev)
     assert(dev == &fx_priv.dev && fx_priv.mmu);
     return fx_hit(E_DO_INIT, 0) ? fx_fail_ret : 0;
 }
+#if LINUX_SERIES >= 606
+/* gma500's own takeover (psb_drv.c, unchanged), whole: both removals. */
+static int gma_remove_conflicting_framebuffers(struct pci_dev *pdev,
+                                               const struct drm_driver *req_driver)
+{
+    assert(pdev == &fx_pdev && req_driver == &driver);
+    if (fx_hit(E_REMOVE_FB, 0))
+        return fx_fail_ret;
+    return fx_hit(E_REMOVE_PCI_FB, 0) ? fx_fail_ret : 0;
+}
+#else
 static int drm_aperture_remove_framebuffers(const struct drm_driver *req_driver)
 {
     assert(req_driver == &driver);
@@ -433,6 +466,7 @@ static int drm_aperture_remove_conflicting_pci_framebuffers(struct pci_dev *pdev
     assert(pdev == &fx_pdev && req_driver == &driver);
     return fx_hit(E_REMOVE_PCI_FB, 0) ? fx_fail_ret : 0;
 }
+#endif
 static void psb_sgx_bases(struct drm_device *dev)
 {
     assert(dev == &fx_priv.dev);
@@ -485,30 +519,242 @@ static int psb_modeset_init(struct drm_device *dev)
     fx_priv.modeset = true;
     return 0;
 }
+/* drm_probe_helper.c: it queues the poll of a VGA connector unless poll_running is set, which the
+ * console's probe does on 6.1: no poll runs from the load on there. */
 static void drm_kms_helper_poll_init(struct drm_device *dev)
 {
     assert(dev == &fx_priv.dev);
+    assert(dev->mode_config.poll_running == (LINUX_SERIES < 606 && fx_count(E_FBDEV_INIT)));
     fx_hit(E_POLL_INIT, 0);
 }
 static void drm_kms_helper_poll_fini(struct drm_device *dev)
 {
     assert(dev == &fx_priv.dev);
+    fx_hit(E_POLL_FINI, 0);
 }
 
+/* How far the helper's setup of the console gets. */
+static enum fx_console { CONSOLE_NONE, CONSOLE_FBDEV, CONSOLE_FB } fx_console;
+struct drm_fb_helper_funcs {
+    int unused;
+};
+/* The console's one framebuffer and its private id. */
+struct drm_framebuffer {
+    bool live, id;
+};
+static struct drm_framebuffer fx_fb;
+static inline void drm_framebuffer_unregister_private(struct drm_framebuffer *fb)
+{
+    assert(fb == &fx_fb && fb->live && fb->id);
+    fb->id = false;
+}
+static inline void drm_framebuffer_put(struct drm_framebuffer *fb)
+{
+    assert(fb == &fx_fb && fb->live && !fb->id);
+    fb->live = false;
+}
+#if LINUX_SERIES >= 606
+/* The DRM client core and fb helper around fbdev.c's client: one client, listed from
+ * its registration to its unregistering, one framebuffer device, whose last user's
+ * end calls fb_destroy, and one framebuffer; no call may take a dead or absent one. */
+struct fb_info {
+    struct drm_fb_helper *par;
+    bool registered;
+};
+struct drm_client_buffer {
+    struct drm_framebuffer *fb;
+};
+struct drm_client_funcs;
+struct drm_client_dev {
+    struct drm_device *dev;
+    const struct drm_client_funcs *funcs;
+    int list;
+};
+struct drm_client_funcs {
+    const void *owner;
+    void (*free)(struct drm_client_dev *client);
+    void (*unregister)(struct drm_client_dev *client);
+    void (*restore)(void);
+    int (*hotplug)(struct drm_client_dev *client);
+};
+struct drm_fb_helper {
+    struct drm_client_dev client;
+    struct drm_device *dev;
+    struct drm_client_buffer *buffer;
+    struct drm_framebuffer *fb;
+    struct fb_info *info;
+};
+static __attribute__((unused)) int fx_module;
+#define THIS_MODULE (&fx_module)
+#define drm_fb_helper_from_client(c) container_of(c, struct drm_fb_helper, client)
+/* The mode set fixture runs it. */
+#define psb_fbdev_client_restore NULL
+static const struct drm_fb_helper_funcs psb_fbdev_fb_helper_funcs;
+static struct drm_fb_helper fx_fb_helper;
+static struct drm_client_buffer fx_buffer = {&fx_fb};
+static struct fb_info fx_fbdev;
+static bool fx_helper_live, fx_helper_prepared, fx_client_live, fx_fbdev_open;
+static struct drm_client_dev *fx_client;
+static bool fx_hotplug_failed;
+static int fx_disables;
+
+static void psb_fbdev_fb_destroy(struct fb_info *info);
+
+static void fx_make_console(void)
+{
+    assert(fx_helper_live && fx_client_live && !fx_fb_helper.info);
+    if (fx_console >= CONSOLE_FBDEV) {
+        fx_fbdev.par = &fx_fb_helper;
+        fx_fb_helper.info = &fx_fbdev;
+    }
+    if (fx_console == CONSOLE_FB) {
+        fx_fb = (struct drm_framebuffer){true, true};
+        fx_fb_helper.fb = &fx_fb;
+        fx_fb_helper.buffer = &fx_buffer;
+    }
+}
+static void kfree(const void *ptr)
+{
+    assert(ptr == &fx_fb_helper && fx_helper_live && !fx_priv.dev.fb_helper);
+    assert(!fx_helper_prepared && !fx_client_live && !fx_client && !fx_fb.live);
+    fx_helper_live = false;
+}
+__attribute__((format(printf, 2, 3))) static void drm_err(struct drm_device *dev, const char *fmt,
+                                                          ...)
+{
+    assert(dev == &fx_priv.dev && fmt);
+}
+static void drm_fb_helper_prepare(struct drm_device *dev, struct drm_fb_helper *helper, int bpp,
+                                  const struct drm_fb_helper_funcs *funcs)
+{
+    assert(fx_helper_live && bpp == 32 && funcs == &psb_fbdev_fb_helper_funcs);
+    helper->dev = dev;
+    fx_helper_prepared = true;
+}
+static void drm_fb_helper_unprepare(struct drm_fb_helper *helper)
+{
+    assert(helper == &fx_fb_helper && fx_helper_prepared);
+    fx_helper_prepared = false;
+}
+static int drm_client_init(struct drm_device *dev, struct drm_client_dev *client, const char *name,
+                           const struct drm_client_funcs *funcs)
+{
+    assert(fx_helper_prepared && !fx_client_live && !strcmp(name, "fbdev-gma500"));
+    /* Before 6.12 a client holds its owner's module: the driver could not be unloaded. */
+    assert(LINUX_SERIES >= 612 || !funcs->owner);
+    if (fx_hit(E_FBDEV_CLIENT, 0))
+        return fx_fail_ret;
+    client->dev = dev;
+    client->funcs = funcs;
+    fx_client_live = true;
+    return 0;
+}
+/* A hotplug that failed is the client's last; the registration's own does not count. */
+static void fx_hotplug(void)
+{
+    if (!fx_hotplug_failed && fx_client->funcs->hotplug(fx_client))
+        fx_hotplug_failed = true;
+}
+static void drm_client_register(struct drm_client_dev *client)
+{
+    assert(fx_client_live && !fx_client && fx_disables == 1);
+    fx_client = client;
+    (void)client->funcs->hotplug(client);
+}
+/* From Linux 7.3 on the release frees the client, before its caller did. */
+static void drm_client_release(struct drm_client_dev *client)
+{
+    assert(fx_client_live && !fx_client && client == &fx_fb_helper.client);
+    fx_client_live = false;
+    if (LINUX_SERIES >= 703)
+        client->funcs->free(client);
+    else
+        assert(!client->funcs->free);
+}
+#if LINUX_SERIES >= 612
+static void drm_client_dev_unregister(struct drm_device *dev)
+{
+    struct drm_client_dev *client = fx_client;
+
+    assert(dev == &fx_priv.dev);
+    fx_client = NULL;
+    if (client)
+        client->funcs->unregister(client);
+}
+#else
+#define mutex_lock(lock) ((void)(lock))
+#define mutex_unlock(lock) ((void)(lock))
+#define list_for_each_entry_safe(entry, next, head, member)                                        \
+    for ((void)(head), next = NULL, entry = fx_client; entry; entry = next)
+static void list_del(const int *list)
+{
+    assert(fx_client && list == &fx_client->list);
+    fx_client = NULL;
+}
+#endif
+static int drm_fb_helper_init(struct drm_device *dev, struct drm_fb_helper *helper)
+{
+    assert(fx_helper_prepared && helper->dev == dev && !dev->fb_helper);
+    if (fx_hit(E_FBDEV_HELPER, 0))
+        return fx_fail_ret;
+    dev->fb_helper = helper;
+    return 0;
+}
+static void psb_intel_disable_unused(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev && fx_client_live);
+    fx_disables++;
+}
+/* 0 with no framebuffer when no output is connected or fbdev emulation is off. */
+static int drm_fb_helper_initial_config(struct drm_fb_helper *helper)
+{
+    bool failed = fx_hit(E_FBDEV_INIT, 0);
+
+    assert(helper == &fx_fb_helper);
+    fx_make_console();
+    fx_fbdev.registered = fx_console == CONSOLE_FB && !failed;
+    return failed ? fx_fail_ret : 0;
+}
+/* A helper that waited for an output makes its console now. */
+static int drm_fb_helper_hotplug_event(struct drm_fb_helper *helper)
+{
+    return helper->info ? 0 : drm_fb_helper_initial_config(helper);
+}
+static void fx_fbdev_close(void)
+{
+    fx_fbdev_open = false;
+    if (!fx_fbdev.registered)
+        psb_fbdev_fb_destroy(&fx_fbdev);
+}
+static void drm_fb_helper_unregister_info(struct drm_fb_helper *helper)
+{
+    assert(fx_helper_live && helper->info == &fx_fbdev && fx_fbdev.registered);
+    fx_fbdev.registered = false;
+    if (!fx_fbdev_open)
+        psb_fbdev_fb_destroy(&fx_fbdev);
+}
+static void drm_fb_helper_fini(struct drm_fb_helper *helper)
+{
+    assert(fx_helper_prepared && helper == &fx_fb_helper && !fx_fbdev.registered);
+    fx_hit(E_FBDEV_FINI, 0);
+    helper->dev->fb_helper = NULL;
+    helper->info = NULL;
+}
+#if LINUX_SERIES >= 703
+static void drm_client_buffer_delete(struct drm_client_buffer *buffer)
+{
+    if (!buffer)
+        return;
+    assert(buffer == &fx_buffer && buffer->fb->live && fx_client_live);
+    buffer->fb->live = false;
+}
+#endif
+#else
 /* The DRM fb helper around framebuffer.c's fbdev bodies: one helper, one
  * framebuffer device and one framebuffer, each live from its making to its
  * free, and no call may take a dead or absent one. */
 struct fb_info {
     bool registered;
-};
-struct drm_gem_object {
-    int refs;
-};
-struct drm_framebuffer {
-    struct drm_gem_object *obj[1];
-};
-struct drm_fb_helper_funcs {
-    int unused;
 };
 struct drm_fb_helper {
     struct drm_device *dev;
@@ -517,12 +763,8 @@ struct drm_fb_helper {
 };
 static const struct drm_fb_helper_funcs psb_fb_helper_funcs;
 static struct drm_fb_helper fx_fb_helper;
-static struct drm_framebuffer fx_fb;
-static struct drm_gem_object fx_fb_obj;
 static struct fb_info fx_fbdev;
-static bool fx_helper_live, fx_fb_live, fx_fb_listed, fx_fb_id;
-/* How far the helper's setup of the console gets. */
-static enum fx_console { CONSOLE_NONE, CONSOLE_FBDEV, CONSOLE_FB } fx_console;
+static bool fx_helper_live;
 
 static void fx_make_console(enum fx_console console, bool registered)
 {
@@ -530,30 +772,14 @@ static void fx_make_console(enum fx_console console, bool registered)
     if (console >= CONSOLE_FBDEV)
         fx_fb_helper.fbdev = &fx_fbdev;
     if (console == CONSOLE_FB) {
-        fx_fb_obj.refs = 1;
-        fx_fb.obj[0] = &fx_fb_obj;
+        fx_fb = (struct drm_framebuffer){true, true};
         fx_fb_helper.fb = &fx_fb;
-        fx_fb_live = fx_fb_listed = fx_fb_id = true;
     }
     fx_fbdev.registered = registered;
 }
-static void *kzalloc(size_t size, unsigned int flags)
-{
-    assert(size == sizeof(fx_fb_helper) && flags == GFP_KERNEL && !fx_helper_live);
-    if (fx_hit(E_FBDEV_ALLOC, 0))
-        return NULL;
-    memset(&fx_fb_helper, 0, sizeof(fx_fb_helper));
-    fx_helper_live = true;
-    return &fx_fb_helper;
-}
 static void kfree(const void *ptr)
 {
-    if (ptr == &fx_fb) {
-        assert(fx_fb_live && !fx_fb_listed && !fx_fb_id);
-        fx_fb_live = false;
-        return;
-    }
-    assert(ptr == &fx_fb_helper && fx_helper_live && !fx_priv.dev.fb_helper);
+    assert(ptr == &fx_fb_helper && fx_helper_live && !fx_priv.dev.fb_helper && !fx_fb.live);
     fx_helper_live = false;
 }
 __attribute__((format(printf, 2, 3))) static void dev_err(struct device *dev, const char *fmt, ...)
@@ -584,6 +810,8 @@ static int drm_fb_helper_initial_config(struct drm_fb_helper *helper, int bpp)
     bool failed = fx_hit(E_FBDEV_INIT, 0);
 
     assert(helper == &fx_fb_helper && bpp == 32);
+    /* Its probe of the connectors, before polling is initialised; later series check that. */
+    helper->dev->mode_config.poll_running = true;
     fx_make_console(fx_console, fx_console == CONSOLE_FB && !failed);
     return failed ? fx_fail_ret : 0;
 }
@@ -603,22 +831,16 @@ static void drm_fb_helper_fini(struct drm_fb_helper *helper)
     helper->dev->fb_helper = NULL;
     helper->fbdev = NULL;
 }
-static void drm_framebuffer_unregister_private(struct drm_framebuffer *fb)
+#endif
+#define kzalloc_obj(object) kzalloc(sizeof(object), GFP_KERNEL)
+static void *kzalloc(size_t size, unsigned int flags)
 {
-    if (!fb)
-        return;
-    assert(fx_fb_live && fx_fb_id);
-    fx_fb_id = false;
-}
-static void drm_framebuffer_cleanup(struct drm_framebuffer *fb)
-{
-    assert(fb == &fx_fb && fx_fb_live && fx_fb_listed);
-    fx_fb_listed = false;
-}
-static void drm_gem_object_put(struct drm_gem_object *obj)
-{
-    assert(obj == &fx_fb_obj && obj->refs == 1);
-    obj->refs--;
+    assert(size == sizeof(fx_fb_helper) && flags == GFP_KERNEL && !fx_helper_live);
+    if (fx_hit(E_FBDEV_ALLOC, 0))
+        return NULL;
+    memset(&fx_fb_helper, 0, sizeof(fx_fb_helper));
+    fx_helper_live = true;
+    return &fx_fb_helper;
 }
 
 /* The connectors psb_modeset_init made, each with its encoder's type. */
@@ -692,10 +914,11 @@ static void psb_intel_opregion_enable_asle(struct drm_device *dev)
 /* The managed release: recorded, run by the case that checks it. */
 static void (*fx_action)(void *);
 static void *fx_action_data;
-static int devm_add_action_or_reset(struct device *dev, void (*action)(void *), void *data)
+static int devm_add_action(struct device *dev, void (*action)(void *), void *data)
 {
     assert(dev == &fx_pdev.dev);
-    fx_hit(E_DEVM_ACTION, 0);
+    if (fx_hit(E_DEVM_ACTION, 0))
+        return -ENOMEM;
     fx_action = action;
     fx_action_data = data;
     return 0;
@@ -713,6 +936,22 @@ static int drm_dev_register(struct drm_device *dev, unsigned long flags)
 {
     assert(dev == &fx_priv.dev && flags == fx_entry.driver_data);
     return fx_hit(E_DEV_REGISTER, 0) ? fx_fail_ret : 0;
+}
+/* The console's end where the load fails after it (psb_outputs_off). */
+static void poulsback_hdmi_hotplug_flush(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_HOTPLUG_FLUSH, 0);
+}
+static void drm_atomic_helper_shutdown(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_SHUTDOWN, 0);
+}
+static void poulsback_display_psb_drain(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_DRAIN, 0);
 }
 static void poulsback_colour_debugfs_init(struct drm_device *dev)
 {
@@ -753,6 +992,38 @@ static void fx_backlight_set(struct drm_device *dev, int level)
     fx_hit(E_BL_SET, level);
 }
 
+/* The module's entry points as the module loader names them. */
+#define __init
+#define __exit
+#define late_initcall(fn)                                                                          \
+    static int init_module(void)                                                                   \
+    {                                                                                              \
+        return fn();                                                                               \
+    }
+#define module_exit(fn)                                                                            \
+    static void cleanup_module(void)                                                               \
+    {                                                                                              \
+        fn();                                                                                      \
+    }
+static bool fx_firmware_drivers_only;
+static bool drm_firmware_drivers_only(void)
+{
+    return fx_firmware_drivers_only;
+}
+#define FX_START(event) (fx_hit(event, 0) ? fx_fail_ret : 0)
+#define sgx535_diag_start() FX_START(E_DIAG_START)
+#define sgx535_diag_stop() ((void)fx_hit(E_DIAG_STOP, 0))
+#define poulsback_metrics_start() ((void)fx_hit(E_METRICS_START, 0))
+#define poulsback_metrics_stop() ((void)fx_hit(E_METRICS_STOP, 0))
+#define poulsback_cpu_power_control_start() ((void)fx_hit(E_CPU_START, 0))
+#define poulsback_cpu_power_control_stop() ((void)fx_hit(E_CPU_STOP, 0))
+#define gma_pm_notifier_register() FX_START(E_PM_REGISTER)
+#define gma_pm_notifier_unregister() ((void)fx_hit(E_PM_UNREGISTER, 0))
+#define pci_register_driver(driver) ((void)(driver), FX_START(E_PCI_REGISTER))
+#define pci_unregister_driver(driver) ((void)(driver), (void)fx_hit(E_PCI_UNREGISTER, 0))
+#define rcu_barrier() ((void)fx_hit(E_RCU_BARRIER, 0))
+#define poulsback_colour_fini() ((void)fx_hit(E_COLOUR_FINI, 0))
+static const int psb_pci_driver;
 #include "probe-takeover.current.inc"
 
 static const struct psb_ops fx_ops = {
@@ -789,10 +1060,16 @@ static void fx_reset(unsigned short device)
     fx_action = NULL;
     fx_action_data = NULL;
     fx_warning[0] = '\0';
-    fx_helper_live = fx_fb_live = fx_fb_listed = fx_fb_id = false;
-    fx_fb_obj.refs = 0;
+    fx_helper_live = false;
     fx_fbdev.registered = false;
+    fx_fb.live = false;
     fx_console = CONSOLE_FB;
+#if LINUX_SERIES >= 606
+    fx_helper_prepared = fx_client_live = fx_fbdev_open = false;
+    fx_client = NULL;
+    fx_hotplug_failed = false;
+    fx_disables = 0;
+#endif
 }
 static void fx_inject(enum event event, int nth, int ret)
 {
@@ -819,6 +1096,40 @@ static void fx_assert_kept_console(void)
     assert(!fx_count(E_SGX_BASES) && !fx_count(E_ACPI_VIDEO) && !fx_count(E_VBLANK_INIT));
     assert(!fx_count(E_IRQ_INSTALL) && !fx_count(E_MODESET_INIT) && !fx_count(E_FBDEV_INIT));
     assert(!fx_count(E_DEVM_ACTION) && !fx_count(E_DEV_REGISTER));
+}
+
+/* The module's load: what a start refuses is returned after the starts before it are stopped in
+ * reverse, and with the firmware's drivers alone asked for nothing starts. Its unload ends every
+ * device first and frees the page pools only after the last RCU callback. */
+static void module_entry(void)
+{
+    static const enum event starts[] = {E_DIAG_START, E_METRICS_START, E_CPU_START, E_PM_REGISTER,
+                                        E_PCI_REGISTER};
+    static const enum event unload[] = {E_PCI_UNREGISTER, E_PM_UNREGISTER, E_RCU_BARRIER,
+                                        E_COLOUR_FINI,    E_CPU_STOP,      E_METRICS_STOP,
+                                        E_DIAG_STOP};
+    const int n = sizeof(starts) / sizeof(starts[0]);
+    fx_reset(0x8108);
+    assert(!init_module() && fx_events == n);
+    for (int i = 0; i < n; i++)
+        assert(fx_log[i].event == starts[i]);
+    cleanup_module();
+    assert(fx_events == n + (int)(sizeof(unload) / sizeof(unload[0])));
+    for (int i = n; i < fx_events; i++)
+        assert(fx_log[i].event == unload[i - n]);
+    for (int fail = 0; fail < n; fail++) {
+        if (starts[fail] == E_METRICS_START || starts[fail] == E_CPU_START)
+            continue; /* cannot fail */
+        fx_reset(0x8108);
+        fx_inject(starts[fail], 1, -EBUSY);
+        assert(init_module() == -EBUSY && fx_events == 2 * fail + 1);
+        for (int i = 0; i < fail; i++)
+            assert(fx_log[fail + 1 + i].event == starts[fail - 1 - i] + 1);
+    }
+    fx_reset(0x8108);
+    fx_firmware_drivers_only = true;
+    assert(init_module() == -ENODEV && !fx_events);
+    fx_firmware_drivers_only = false;
 }
 
 /* Devices the probe refuses: nothing touched. */
@@ -1015,11 +1326,122 @@ static void backlight_cases(void)
     assert(fx_count(E_ASLE) == 1);
 }
 
+/* A load that fails after the console was lit ends as a detach does: polling
+ * stops, a hotplug on its way finishes, the CRTCs go off and the flip releases drain, before the
+ * unwind. */
+static void failures_after_the_console(void)
+{
+    static const enum event order[] = {E_FBDEV_INIT, E_POLL_INIT, E_POLL_FINI, E_HOTPLUG_FLUSH,
+                                       E_SHUTDOWN,   E_DRAIN,     E_UNLOAD};
+
+    for (int registered = 0; registered < 2; registered++) {
+        fx_reset(0x8108);
+        fx_inject(registered ? E_DEV_REGISTER : E_DEVM_ACTION, 1, registered ? -EIO : -ENOMEM);
+        assert(fx_probe() == (registered ? -EIO : -ENOMEM));
+        assert(fx_count(E_DEV_REGISTER) == registered);
+        assert(fx_count(E_SHUTDOWN) == 1 && fx_count(E_DRAIN) == 1);
+        /* The managed release unwinds a failed registration after the probe. */
+        assert(fx_count(E_UNLOAD) == !registered);
+        if (registered)
+            fx_action(fx_action_data);
+        for (size_t i = 1; i < sizeof(order) / sizeof(order[0]); i++)
+            assert(fx_first(order[i - 1]) < fx_first(order[i]));
+    }
+}
+
+#if LINUX_SERIES >= 606
+/* Every part of the console and its client is gone and nothing names it. */
+static void fx_assert_no_client(void)
+{
+    assert(!fx_client && !fx_client_live && !fx_helper_live && !fx_priv.dev.fb_helper);
+    assert(!fx_fb.live && !fx_fbdev.registered);
+}
+
+/* The unload after a load whose console setup got as far as CONSOLE; a hotplug
+ * brings it to LATER before that. */
+static void unload_console(enum fx_console console, enum fx_console later)
+{
+    fx_reset(0x8108);
+    fx_console = console;
+    assert(fx_probe() == 0 && fx_client && fx_priv.dev.fb_helper == &fx_fb_helper);
+    fx_console = later;
+    fx_hotplug();
+    assert(fx_disables == 1 && fx_fbdev.registered == (later == CONSOLE_FB));
+    fx_action(fx_action_data);
+    assert(fx_count(E_UNLOAD) == 1 && fx_count(E_FBDEV_FINI) == 1);
+    fx_assert_no_client();
+}
+
+/* A console that cannot be made keeps the load and its client. The next hotplug
+ * makes it, or fails AGAIN and is the last to try. */
+static void failed_console(enum event event, enum fx_console console, bool again)
+{
+    fx_reset(0x8108);
+    fx_console = console;
+    fx_inject(event, 1, -ENODEV);
+    assert(fx_probe() == 0 && fx_count(E_DEV_REGISTER) == 1);
+    assert(fx_client && !fx_priv.dev.fb_helper && !fx_fb.live && !fx_fbdev.registered);
+    fx_console = CONSOLE_FB;
+    if (again)
+        fx_inject(event, 2, -ENODEV);
+    fx_hotplug();
+    fx_hotplug();
+    assert(fx_count(event) == 2 && fx_fbdev.registered == !again && fx_disables == 1);
+    fx_action(fx_action_data);
+    assert(fx_count(E_UNLOAD) == 1);
+    fx_assert_no_client();
+}
+
+/* No client is no last close's finish: the load fails. */
+static void failed_client(enum event event)
+{
+    fx_reset(0x8108);
+    fx_inject(event, 1, -ENOMEM);
+    assert(fx_probe() == -ENOMEM && fx_count(E_UNLOAD) == 1);
+    assert(!fx_count(E_POLL_INIT) && !fx_count(E_BL_HW_INIT) && !fx_count(E_DEV_REGISTER));
+    fx_assert_no_client();
+}
+
+static void console_cases(void)
+{
+    unload_console(CONSOLE_FB, CONSOLE_FB);
+    /* No connected output, or fbdev emulation off; or the first output came later. */
+    unload_console(CONSOLE_NONE, CONSOLE_NONE);
+    unload_console(CONSOLE_NONE, CONSOLE_FB);
+
+    failed_client(E_FBDEV_ALLOC);
+    failed_client(E_FBDEV_CLIENT);
+    for (int again = 0; again < 2; again++) {
+        failed_console(E_FBDEV_HELPER, CONSOLE_NONE, again);
+        failed_console(E_FBDEV_INIT, CONSOLE_NONE, again);
+        failed_console(E_FBDEV_INIT, CONSOLE_FBDEV, again);
+        /* The framebuffer was made, its device not registered. */
+        failed_console(E_FBDEV_INIT, CONSOLE_FB, again);
+    }
+
+    /* A later failure ends the client its setup registered. */
+    fx_reset(0x8108);
+    fx_inject(E_DEV_REGISTER, 1, -EIO);
+    assert(fx_probe() == -EIO && fx_client && !fx_count(E_UNLOAD));
+    fx_action(fx_action_data);
+    assert(fx_count(E_UNLOAD) == 1);
+    fx_assert_no_client();
+
+    /* An open framebuffer device keeps the console's parts until its close. */
+    fx_reset(0x8108);
+    assert(fx_probe() == 0);
+    fx_fbdev_open = true;
+    fx_action(fx_action_data);
+    assert(!fx_client && fx_client_live && fx_helper_live && fx_fb.live);
+    fx_fbdev_close();
+    fx_assert_no_client();
+}
+#else
 /* Every part of the console is gone and nothing names it. */
 static void fx_assert_no_console(void)
 {
     assert(!fx_priv.fb_helper && !fx_priv.dev.fb_helper && !fx_helper_live);
-    assert(!fx_fb_live && !fx_fb_listed && !fx_fb_id && !fx_fb_obj.refs && !fx_fbdev.registered);
+    assert(!fx_fb.live && !fx_fbdev.registered);
 }
 
 /* The unload after a load whose fbdev setup got as far as CONSOLE; a hotplug
@@ -1077,15 +1499,18 @@ static void console_cases(void)
     /* The framebuffer was made, its device not registered. */
     failed_console(E_FBDEV_INIT, CONSOLE_FB, -ENODEV, -ENODEV);
 }
+#endif
 
 int main(void)
 {
+    module_entry();
     refusals_before_the_device();
     identity_gate_refusals();
     failures_before_the_gate();
     takeover_after_the_checks(0x8108);
     takeover_after_the_checks(0x4100);
     failed_removals();
+    failures_after_the_console();
     backlight_cases();
     console_cases();
     puts("probe takeover PASS");

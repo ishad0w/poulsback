@@ -4,6 +4,7 @@
 #include "poulsback_bo.h"
 #include "poulsback_bo_use.h"
 #include "poulsback_bo_uapi.h"
+#include "poulsback_compat.h"
 #include "poulsback_errsite.h"
 #include "sgx535_debug.h"
 #include "poulsback_file.h"
@@ -20,6 +21,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_print.h>
 #include <drm/drm_prime.h>
 #include <drm/drm_vma_manager.h>
 #include <linux/io.h>
@@ -44,8 +46,9 @@
 
 #define BO_ACCOUNT_SCENE POULSBACK_VM_CLASSES
 
-/* How long a charge over the budget waits for released jobs: the engine's job timeout, after which
- * a job has ended or is lost. */
+/* How long a charge over the budget waits for released jobs: the engine's job timeout, by which a
+ * hung job is lost unless others started behind it (docs/internals/kernel/execution.md,
+ * "Deciding the loss"). */
 #define BO_RECLAIM_MS 2000U
 
 static DEFINE_MUTEX(bo_account_lock);
@@ -351,9 +354,9 @@ static int bo_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 	struct poulsback_bo *bo = to_bo(obj);
 	/* vmf_insert_pfn cannot serve a copy-on-write mapping; a view is mapped through its
 	 * parent; shader code is written by BO_CODE_WRITE only. */
-	if (is_cow_mapping(vma->vm_flags) || bo->parent || bo->vm_class == POULSBACK_VM_CODE)
+	if (vma_is_cow_mapping(vma) || bo->parent || bo->vm_class == POULSBACK_VM_CODE)
 		return POULSBACK_REFUSE(-EINVAL);
-	vma->vm_flags |= VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
+	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
 	if (bo->flags & POULSBACK_BO_CPU_WC)
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
@@ -440,7 +443,6 @@ static void bo_free(struct drm_gem_object *obj)
 
 /* Own ops, so that poulsback_prime_import recognises them. */
 static const struct dma_buf_ops bo_dmabuf_ops = {
-	.cache_sgt_mapping = true,
 	.attach = drm_gem_map_attach,
 	.detach = drm_gem_map_detach,
 	.map_dma_buf = drm_gem_map_dma_buf,
@@ -949,7 +951,7 @@ put:
 }
 
 /* dma_buf_get/put in the PRIME hooks. */
-MODULE_IMPORT_NS(DMA_BUF);
+MODULE_INFO(import_ns, "DMA_BUF");
 
 void poulsback_bo_file_usage(struct drm_file *file, u64 *bytes, u32 *objects, u32 *pinned_pages)
 {

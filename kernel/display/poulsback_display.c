@@ -6,6 +6,7 @@
 #include "poulsback_errsite.h"
 #include <drm/drm_drv.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_print.h>
 #include "psb_drv.h"
 #include "poulsback_bo.h"
 #include "poulsback_display.h"

@@ -279,12 +279,12 @@ The MK does not check its FIFO for overflow: the host's four 2D payload slots
 allow at most four jobs between `TWOD_STREAM` and completion, one running and
 three queued.
 
-The 2D scheduler gets four credits. It gets one:
+The 2D scheduler gets four credits, and one with `mk=0`. On Linux 6.1 and 6.6
+([scheduler credits](../internals/kernel/engine.md#overlapping-passes)) it also gets one:
 
 - while a pushed 2D job waits for an unsignalled fence of another fence context
   (`poulsback_engine_twod_prepare_push`);
-- while the MK is not ready on a powered engine;
-- with `mk=0`.
+- while the MK is not ready on a powered engine.
 
 A larger job is fed by the host as with `mk=0`, with 2D complete moved to the host until it
 completes.

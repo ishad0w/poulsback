@@ -319,6 +319,10 @@ and their individual bounds. Each written address must fit a listed BO with the 
 bound-setting register keeps one value per picture, and RENDEC writes stay outside conditional
 skips.
 
+A submission that finds no working decoder fails before that: `ENODEV` when the device is removed,
+`EIO` for a unit without a core ID or in HOLD, `ENOENT` when no firmware loaded (the next video
+ioctl tries the load again).
+
 Each slice's `SR_SETUP` byte count must equal the total bytes of its bitstream LLDMA chain
 exactly and be below 2^24, and its bit offset must lie inside those bytes. A bitstream LLDMA
 outside `SR_SETUP` is refused.
@@ -562,7 +566,7 @@ govern which failures permit that reset.
 
 The scheduler runs one decoder job at a time. A file's scheduler entity is flushed and finished
 when the file closes, but its memory stays until the file's last pushed job is released: the
-scheduler thread still completes the entity's idle signal after that job's `run_job` returns.
+scheduler still completes the entity's idle signal after that job's `run_job` returns.
 
 Each file state pins the module until its RCU free; an unload waits up to 3 s for the states of
 closed files (a killed client's queued jobs are released by the scheduler's kill work after the
@@ -687,9 +691,9 @@ the `irq_missed` count.
 A serviced fault fails that picture and resets before the next job; only a job still running after
 the service is a timeout. A stale timeout services nothing.
 
-A job that ended inside its timeout goes back to the scheduler, whose thread is woken to free it: at
-once, or when a suspend unparks the thread. The next timeout then belongs to the job that runs, not
-to the finished one.
+A job that ended inside its timeout goes back to the scheduler, which is woken to free it: at once,
+or when the end of a suspend restarts it. At an unload the driver frees it. The next timeout then
+belongs to the job that runs, not to the finished one.
 
 The faulted unit's reads also hold the shared memory bus, and SGX can time out as well ("GPU lost")
 before the 2 s, while a fault serviced within milliseconds leaves both engines running ([shared

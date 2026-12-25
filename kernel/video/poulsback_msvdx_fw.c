@@ -6,10 +6,10 @@
 #include "poulsback_msvdx_hw.h"
 #include "poulsback_msvdx_hw_io.h"
 #include "poulsback_msvdx_fw_image.h"
+#include "poulsback_compat.h"
 #include "poulsback_errsite.h"
 #include "poulsback_msvdx_regs.h"
 
-#include <asm/unaligned.h>
 #include <drm/drm_device.h>
 #include <drm/drm_print.h>
 #include <linux/minmax.h>

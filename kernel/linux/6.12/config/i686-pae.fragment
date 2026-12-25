@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+#
+# Linux 6.12's own changes to the Debian base. Those of every series are in
+# ../../6.1/config/common.fragment, whose header describes the base, the
+# target and the build.
+
+# --- CPU features Bonnell lacks, other vendors' CPU drivers ---
+# SCHED_MC_PRIO, the scheduler's order of cores by their turbo limit (Intel's
+# Turbo Boost Max 3.0, AMD's preferred cores), selects the AMD P-state driver,
+# so it is off too.
+# CONFIG_SCHED_MC_PRIO is not set
+# PCLMUL and SSE4.2 CRC32C.
+# CONFIG_CRYPTO_CRC32C_INTEL is not set
+# CONFIG_CRYPTO_CRC32_PCLMUL is not set
+
+# --- Control groups ---
+# The base's memory and cpuset controllers include their cgroup v1 files,
+# which are options of their own here (default off).
+CONFIG_MEMCG_V1=y
+CONFIG_CPUSETS_V1=y
+
+# --- Compressed RAM disks ---
+# zram has its own compressors here, each an option (default: LZO alone). These
+# are the ones the base gives it through the crypto API; LZO-RLE stays the
+# default compressor.
+CONFIG_ZRAM_BACKEND_LZO=y
+CONFIG_ZRAM_BACKEND_LZ4=y
+CONFIG_ZRAM_BACKEND_LZ4HC=y
+CONFIG_ZRAM_BACKEND_ZSTD=y
+CONFIG_ZRAM_BACKEND_DEFLATE=y
+
+# --- Server, telecom and lab buses ---
+# CONFIG_ISDN is not set
+
+# --- Graphics: foreign GPUs, AGP and legacy fbdev ---
+# The encoders of nVidia cards and legacy fbdev drivers.
+# CONFIG_DRM_I2C_CH7006 is not set
+# CONFIG_DRM_I2C_SIL164 is not set
+# CONFIG_FB_HGA is not set
+
+# --- EG20T companion (E6xx): CAN ---
+# c_can with its PCI glue drives the companion's CAN controller; the base has
+# only pch_can, which this release lacks.
+CONFIG_CAN_C_CAN=m
+CONFIG_CAN_C_CAN_PCI=m
+
+# --- Ethernet PHYs ---
+# The base's at803x driver also covers the QCA8327, QCA8337 and QCA8081, which
+# have their own drivers here.
+CONFIG_QCA83XX_PHY=m
+CONFIG_QCA808X_PHY=m
+
+# --- Staging drivers other than Wi-Fi ---
+# CONFIG_RTS5208 is not set
+
+# --- Filesystems ---
+# SquashFS with one decompressor per CPU, as in the base, whose symbol a
+# choice sets here (its default is a single decompressor).
+CONFIG_SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU=y
+
+# --- Self-test modules ---
+# CONFIG_CRYPTO_TEST is not set
+
+# --- Debug options the base does not have ---
+# On by default in this release: FW_LOADER_DEBUG hashes every firmware file for
+# a debug message.
+# CONFIG_FW_LOADER_DEBUG is not set
+
+# --- Kept hardening ---
+# Pinned as in the common fragment; before Linux 6.9 these had other names.
+CONFIG_MITIGATION_PAGE_TABLE_ISOLATION=y
+CONFIG_MITIGATION_RETPOLINE=y

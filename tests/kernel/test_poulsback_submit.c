@@ -69,6 +69,12 @@ void poulsback_engine_prepare_push3d(struct poulsback_job *job, const struct dma
 {
     (void)job, (void)fence;
 }
+static bool vm_lost;
+bool poulsback_engine_vm_lost(const struct poulsback_engine *e, const struct poulsback_vm *vm)
+{
+    CHECK((const char *)e == &engine_token && (const char *)vm == &vm_token);
+    return vm_lost;
+}
 static bool mock_mk_enabled = true;
 bool poulsback_engine_mk_enabled(const struct poulsback_engine *e)
 {
@@ -812,6 +818,11 @@ static void faults(void)
     twod_base(&t);
     CHECK(twod_call(&t) == -EIO);
     engine_error = 0;
+    /* A space a recovery held queues nothing: its job would only fail in run_job. */
+    vm_lost = true;
+    CHECK(sub_call(&s) == -EIO);
+    CHECK(twod_call(&t) == -EIO);
+    vm_lost = false;
     scene_error = -ENOSPC;
     CHECK(sub_call(&s) == -ENOSPC);
     CHECK(twod_call(&t) == 0); /* a 2D job takes no scene */

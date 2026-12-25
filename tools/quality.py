@@ -15,6 +15,7 @@ t[] = {...};`) also counts for the later table, which is then skipped.
 
 usage: quality.py check [--gates G,G] [--inputs DIR] [--hits] [--kernel yes|no|full]   (make check)
        quality.py reach [--gates G,G] [--inputs DIR] [--hits]   (make check-reach)
+       quality.py series --series SERIES [--inputs DIR]   (make check-series)
        quality.py ratchet --base REV      (pre-commit: no new debts)
        quality.py reconcile [--inputs DIR]   (merge maintenance: deletes and lowers only)
 
@@ -89,6 +90,7 @@ WARNING_KINDS = re.compile(
     r"-W(?:missing-prototypes|missing-declarations|shadow(?:=[\w-]+)?|unused[\w-]*)"
 )
 PATCH = "kernel/linux/6.1/gma500.patch"
+SERIES_PATCH = re.compile(r"kernel/linux/[^/]+/gma500\.patch")
 # The Gallium driver's source directory; its host fixtures are in tests/ below it.
 OVERLAY = "src/gallium/mesa/poulsback"
 
@@ -341,11 +343,11 @@ def product_files(root):
 
 
 def with_patch(root, texts):
-    """TEXTS plus gma500.patch's own added lines: own added Linux integration code is product
-    code too. Patch line numbers stay, and upstream context is not newly owned code."""
-    texts, patch = dict(texts), root / PATCH
-    if patch.is_file():
-        texts[PATCH] = "".join(
+    """TEXTS plus the own added lines of every series' gma500.patch: own added Linux integration
+    code is product code too. Patch line numbers stay, and upstream context is not newly owned code."""
+    texts = dict(texts)
+    for patch in root.glob("kernel/linux/*/gma500.patch"):
+        texts[patch.relative_to(root).as_posix()] = "".join(
             line[1:] if line.startswith("+") and not line.startswith("+++") else "\n"
             for line in patch.read_text(encoding="utf-8").splitlines(keepends=True)
         )
@@ -390,7 +392,8 @@ def gate_vendor_strings(root, texts):
             texts[path.relative_to(root).as_posix()] = path.read_text(errors="replace")
     hits = {}
     for relative, text in sorted(texts.items()):
-        if relative != PATCH and not is_product(relative) and not relative.startswith("include/"):
+        own = is_product(relative) or relative.startswith("include/")
+        if not own and not SERIES_PATCH.fullmatch(relative):
             continue
         for first, last, value in string_literals(text):
             match = VENDOR_NAME.search(value)
@@ -533,7 +536,7 @@ def gate_size_literals(root, texts):
     hits = {}
     texts = with_patch(root, texts)
     for relative, text in texts.items():
-        if relative != PATCH and not is_product(relative):
+        if not is_product(relative) and not SERIES_PATCH.fullmatch(relative):
             continue
         platform = relative.startswith(("kernel/", "src/xorg/", "src/gallium/"))
         cited = set()
@@ -1586,13 +1589,13 @@ def ddx_tool(argv, **kwargs):
 # and the patched gma500 objects built with `make M=` against the locked Linux source after
 # `make modules_prepare` with the config tools/kernel_config.py resolves. That tree depends only
 # on the archive, the config inputs, the release name and the toolchain (the patches apply to
-# staged copies), so it is kept in the build directory under the digest of those inputs, the
-# newest only. The full kernel (bzImage and every module) is built by the kernel packaging build
-# and make check-kernel.
+# staged copies), so it is kept in the build directory under the digest of those inputs, each
+# series' newest only. The gates judge the packaged series' build; make check-series builds the
+# module against the others. The full kernel (bzImage and every module) is built by the kernel
+# packaging build and make check-kernel.
 PREPARED = "linux-prepared-"
 # Part of the digest: change it with the preparation steps in prepared_linux.
 PREPARE_RECIPE = ("merge_config", "olddefconfig", "modules_prepare")
-CONFIG_INPUTS = ("config", "config_base", "config_fragment")
 # The reach gates name each function's file from DWARF (nm -l): a header's static inline,
 # emitted out of line under -fno-inline, belongs to that header and not to the file that
 # includes it. A kernel configured without debug info (DEBUG_INFO_NONE) passes no -g, so the
@@ -1608,13 +1611,14 @@ def logged(argv, log, **kwargs):
         raise RuntimeError(f"{shlex.join(argv)} failed ({done.returncode})\n{tail}")
 
 
-def prepared_linux(builder, kernel_config, inputs, cache, jobs, env):
-    """The verified locked Linux tree with the resolved locked config after `make
+def prepared_linux(builder, kernel_config, inputs, cache, jobs, env, series):
+    """The series' verified locked Linux tree with its resolved locked config after `make
     modules_prepare`."""
     kernel_source = builder.kernel_source
-    lock = kernel_source.load_lock()
+    directory = kernel_source.series_directory(series)
+    lock = kernel_source.load_lock(directory)
     configs = [Path(kernel_config.__file__)]
-    configs += [kernel_source.SOURCE_DIRECTORY / lock[key] for key in CONFIG_INPUTS]
+    configs += [directory / lock[key] for key in kernel_source.CONFIG_INPUTS]
     release = lock["version"] + "-poulsback"
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / ".linux-prepared.lock").open("a") as guard:
@@ -1630,22 +1634,21 @@ def prepared_linux(builder, kernel_config, inputs, cache, jobs, env):
                 "toolchain": {name: tool["sha256"] for name, tool in tools["tools"].items()},
             }
             digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
-            tree = cache / (PREPARED + digest)
+            tree = cache / f"{PREPARED}{series}-{digest}"
             if (tree / ".poulsback-prepared.json").is_file():
                 return tree, lock
+            others = tuple(f"{PREPARED}{s}-" for s in kernel_source.all_series() if s != series)
             for old in cache.glob(PREPARED + "*"):
-                if old != work:
+                if old != work and not old.name.startswith(others):
                     shutil.rmtree(old)
-            archive, _ = kernel_source.verified_archive(inputs, work)
+            archive, _ = kernel_source.verified_archive(inputs, work, directory)
             linux = work / "linux"
             kernel_source.extract_archive(archive, linux)
             kernel_source.checked_input(inputs, lock["archive"])
             log = work / "prepare.log"
             # The patches apply to staged copies, so this tree lacks the integration patch's
             # Kconfig change: the kernel build compares the result with the resolved config.
-            kernel_config.resolve(
-                linux, kernel_source.SOURCE_DIRECTORY, release, env, log, compare=False
-            )
+            kernel_config.resolve(linux, directory, release, env, log, compare=False)
             make = list(kernel_config.MAKE)
             logged([*make, f"-j{jobs}", "modules_prepare"], log, cwd=linux, env=env)
             (linux / ".poulsback-prepared.json").write_text(json.dumps(key, indent=2) + "\n")
@@ -1653,26 +1656,29 @@ def prepared_linux(builder, kernel_config, inputs, cache, jobs, env):
     return tree, lock
 
 
-def build_module(source, inputs, out, jobs, cache):
+def build_module(source, inputs, out, jobs, cache, series=None):
     """The module and the patched gma500 objects in out/physical, staged as an external-module
     build stages them (gma500 with gma500.patch, then the project sources), with the gate's
-    flags; the stack bound is checked."""
+    flags; the stack bound and the compiler's warnings are checked. SERIES: a kernel series, the
+    packaged one by default."""
     builder = load_tool(source, "build-kernel.py")
     env = builder.kernel_source.kernel_env()
     config = load_tool(source, "kernel_config.py")
-    linux, lock = prepared_linux(builder, config, inputs["linux"].parent, cache, jobs, env)
+    series = series or builder.kernel_source.SERIES
+    linux, lock = prepared_linux(builder, config, inputs, cache, jobs, env, series)
     out.mkdir()
     stage = out / "physical"
     shutil.copytree(linux / builder.kernel_source.GMA500, stage, symlinks=True)
-    builder.kernel_source.apply_patch(
-        builder.kernel_source.PATCH, stage, out / "integration-patch.log"
-    )
+    patch = builder.kernel_source.series_directory(series) / "gma500.patch"
+    builder.kernel_source.apply_patch(patch, stage, out / "integration-patch.log")
     builder.stage_module(
         stage, builder.project_sources(root=source), extra_flags=KERNEL_FLAGS, selfcheck=False
     )
     log = out / "kernel-build.log"
+    # The prepared tree has no Module.symvers: only the full kernel build resolves the symbols.
     command = [
         *builder.kernel_source.KERNEL_MAKE,
+        "KBUILD_MODPOST_WARN=1",
         "-C",
         str(linux),
         f"M={stage.resolve()}",
@@ -1681,6 +1687,38 @@ def build_module(source, inputs, out, jobs, cache):
     ]
     logged(command, log, env=env)
     builder.verify_stack(stage, linux / ".config", lock["stack_policy"], log)
+    refuse_warnings(log.read_text(errors="replace"))
+
+
+def refuse_warnings(log):
+    """Refuse every compiler warning of a module build, in any file and of any kind, but -Wshadow
+    (the kernel's own headers have it; the warning gate judges our sources) and the frame size,
+    which the stack bound covers."""
+    known = re.compile(r"\[-W(?:shadow|frame-larger-than)\b[^\]]*\]$")
+    found = [line for line in log.splitlines() if " warning: " in line and not known.search(line)]
+    if found:
+        raise ValueError("Compiler warnings in the module build:\n" + "\n".join(found))
+
+
+def series(args):
+    """The module against one kernel series as the module gate builds it (build_module), and no
+    warning in our sources."""
+    root = args.root.resolve()
+    build_dir = (root / args.build_dir).resolve()
+    build_dir.mkdir(parents=True, exist_ok=True)
+    begin, staged = time.monotonic(), BuildLists(root).kernel_staged
+    with tempfile.TemporaryDirectory(prefix="quality-", dir=build_dir) as scratch:
+        out = Path(scratch) / "kernel"
+        inputs = input_directory(root, args.inputs)
+        build_module(root, inputs, out, args.jobs, build_dir, args.series)
+        log = (out / "kernel-build.log").read_text(errors="replace")
+    found = gate_warning([log], lambda file: staged.get(PurePosixPath(file).name))
+    errors = [f"warning {subject}: {detail}" for subject, (_, detail) in found.items()]
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+    verdict = "FAIL" if errors else "PASS"
+    print(f"{verdict}: module on Linux {args.series} ({time.monotonic() - begin:.1f} s)")
+    return 1 if errors else 0
 
 
 def build_product(
@@ -1849,7 +1887,7 @@ def build_product(
             builder = load_tool(source, "build-kernel.py")
             builder.build_kernel(inputs["linux"].parent, out / "kernel", jobs, extra_flags=KERNEL_FLAGS)  # fmt: skip
         else:
-            build_module(source, inputs, out / "kernel", jobs, cache)
+            build_module(source, inputs["linux"].parent, out / "kernel", jobs, cache)
         return {"staged": lists.kernel_staged}
 
     with concurrent.futures.ThreadPoolExecutor(2) as workers:
@@ -2458,6 +2496,18 @@ def main(argv=None):
             default=Path("build"),
             help="scratch parent (relative to the root)",
         )
+    building = commands.add_parser("series")
+    building.add_argument("--series", required=True, help="a directory of kernel/linux/")
+    building.add_argument(
+        "--inputs", type=Path, help="locked source archives (default: build/inputs)"
+    )
+    building.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4))
+    building.add_argument(
+        "--build-dir",
+        type=Path,
+        default=Path("build"),
+        help="where the prepared Linux trees are kept (relative to the root)",
+    )
     reconciling = commands.add_parser("reconcile")
     reconciling.add_argument(
         "--inputs", type=Path, help="locked source archives (default: build/inputs)"
@@ -2491,6 +2541,8 @@ def main(argv=None):
             return reconcile(args)
         if args.command == "gallium":
             return gallium(args)
+        if args.command == "series":
+            return series(args)
         return ratchet(args) if args.command == "ratchet" else check(args)
     except (
         OSError,

@@ -3,12 +3,12 @@
   "kernel": {
    "description": "Kernel module: engine, memory, GEM, microkernel, UAPI",
    "color": "b60205",
-   "paths": ["kernel/", "kernel/linux/6.1/gma500.patch", "include/uapi/"]
+   "paths": ["kernel/", "include/uapi/", "kernel/linux/*/gma500.patch"]
   },
   "display": {
    "description": "DRM/KMS: modes, planes, overlay, HDMI, VGA",
    "color": "d93f0b",
-   "paths": ["kernel/display/", "kernel/linux/6.1/gma500.patch"]
+   "paths": ["kernel/display/", "kernel/linux/*/gma500.patch"]
   },
   "mesa": {
    "description": "Gallium driver and its Mesa patches",
@@ -68,7 +68,7 @@
    "description": "Build, checks, CI and repository configuration",
    "color": "bfd4f2",
    "paths": [
-    "tools/", "include/poulsback_release.h", ".github/", "Makefile", "ruff.toml", ".clang-format",
+    "tools/", ".github/", "Makefile", "ruff.toml", ".clang-format",
     ".editorconfig", ".gitattributes", ".gitignore", ".markdownlint.json",
     ".markdownlint-cli2.jsonc"
    ]

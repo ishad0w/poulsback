@@ -329,7 +329,7 @@ static void setup(bool poulsbo)
     mock_service_unlocked = 0;
     mock_route_at = 0;
     mock_sleep_hook = panel_delay_sleep;
-    mock_reprobe_gated = 0;
+    mock_reopen_gated = 0;
     mock_cycle_log[0] = 0;
     mock_q550 = true;
     mock_pipe_running[0] = mock_pipe_running[1] = true;
@@ -391,8 +391,8 @@ static void teardown(bool held)
     /* No panel wait or register restore under the islands' lock; the SGX
      * serviced only under it. */
     CHECK(mock_island_waits == 0 && mock_service_unlocked == 0);
-    /* Every HDMI probe after a cycle ran with the display gate open. */
-    CHECK(mock_reprobe_gated == 0);
+    /* Every brightness request and HDMI probe after a cycle ran with the display gate open. */
+    CHECK(mock_reopen_gated == 0);
     CHECK(!psb.poulsback_display_cycling && !psb.poulsback_island_lock.held);
     CHECK(outside_session == 0);
     CHECK(mock_admitted == 0 && mock_admitted_sleeps == 0 && mock_unadmitted_io == 0);
@@ -781,12 +781,12 @@ static void test_key_and_colour(void)
 
 /* poulsback_overlay_master_gone's commit: the case's commit path takes the
  * state's plane state. It counts the commits that ran without master_mutex
- * held (no master may take over mid-commit). */
+ * held (no master may take over mid-commit) or without a display user. */
 static int commits_unlocked;
 static int master_gone_commit(struct drm_atomic_state *s)
 {
     struct drm_plane_state *ps = s->new_plane;
-    if (!dev->master_mutex.held)
+    if (!dev->master_mutex.held || !mock_display_users)
         commits_unlocked++;
     s->new_plane = NULL;
     return commit_full(ps, NULL);
@@ -825,6 +825,11 @@ static void test_master_gone(void)
     poulsback_overlay_master_gone(dev, &last);
     CHECK(plane->state->crtc && plane->state->color_encoding == DRM_COLOR_YCBCR_BT709);
     dev->master = NULL;
+    /* System sleep holds the display: the defaults wait for the next master's own commits. */
+    mock_display_get_err = -EBUSY;
+    poulsback_overlay_master_gone(dev, &last);
+    CHECK(plane->state->crtc && !dev->master_mutex.held && mock_errors == 0);
+    mock_display_get_err = 0;
     mock_deadlk_once = 1;
     poulsback_overlay_master_gone(dev, &last);
     mock_vblank();
@@ -1628,7 +1633,7 @@ static void test_island_window(void)
     mock_route_change = 1;
     poulsback_overlay_master_drop(dev);
     CHECK(mock_cycles == 1 && ovl->cycles == 1 && mock_errors == 0);
-    CHECK(strcmp(mock_cycle_log, "HgisbDUGgvmrhp") == 0);
+    CHECK(strcmp(mock_cycle_log, "HgisbDUGgvmrhap") == 0);
     island_restored(_PSB_IRQ_MSVDX_FLAG);
     pipes_back();
     teardown(false);
@@ -1641,7 +1646,7 @@ static void test_island_window(void)
     ktime_t start = mock_now;
     int info = mock_info_lines;
     poulsback_overlay_master_drop(dev);
-    CHECK(mock_cycles == 0 && ovl->cycle && mock_errors == 0 && strcmp(mock_cycle_log, "p") == 0);
+    CHECK(mock_cycles == 0 && ovl->cycle && mock_errors == 0 && strcmp(mock_cycle_log, "ap") == 0);
     refused_as(1, "display-users", true, info);
     CHECK(mock_now - start >= 100 * 1000000 && mock_now - start < 200 * 1000000);
     CHECK(!psb.poulsback_display_cycling && gma_display_get(dev) == 0);
@@ -1673,7 +1678,7 @@ static void test_island_window(void)
     mock_hdmi_busy = 1;
     info = mock_info_lines;
     poulsback_overlay_master_drop(dev);
-    CHECK(mock_cycles == 0 && ovl->cycle && mock_errors == 0 && strcmp(mock_cycle_log, "p") == 0);
+    CHECK(mock_cycles == 0 && ovl->cycle && mock_errors == 0 && strcmp(mock_cycle_log, "ap") == 0);
     refused_as(1, "hdmi-work", true, info);
     CHECK(psb.vdc_irq_mask == (display_irqs | engine_irqs) && mock_regs[PIPEBSTAT / 4] == 0x202);
     mock_hdmi_busy = 0;
@@ -1690,7 +1695,7 @@ static void test_island_window(void)
     info = mock_info_lines;
     poulsback_overlay_master_drop(dev);
     mock_regs[PIPEBCONF / 4] = 0;
-    CHECK(mock_cycles == 0 && ovl->cycle && mock_errors == 0 && strcmp(mock_cycle_log, "p") == 0);
+    CHECK(mock_cycles == 0 && ovl->cycle && mock_errors == 0 && strcmp(mock_cycle_log, "ap") == 0);
     refused_as(1, "pipe-b-on", true, info);
     pipes_back();
     psb.poulsback_sleep_prepared = true;
@@ -1715,7 +1720,7 @@ static void test_island_window(void)
     mock_regs[PSB_PGETBL_CTL / 4] = 0x3f000000u | 1;
     poulsback_overlay_master_drop(dev);
     CHECK(mock_cycles == 0 && !ovl->cycle && mock_errors == 1 &&
-          strcmp(mock_cycle_log, "Hghp") == 0);
+          strcmp(mock_cycle_log, "Hghap") == 0);
     CHECK(psb.vdc_irq_mask == (display_irqs | engine_irqs));
     mock_regs[PSB_PGETBL_CTL / 4] = 0x3f800000u | 1;
     pipes_back();
@@ -1742,7 +1747,7 @@ static void test_island_window(void)
         CHECK(psb.vdc_irq_mask == engine_irqs && mock_regs[PIPEBSTAT / 4] == pipestat);
         CHECK(!(mock_regs[PSB_INT_ENABLE_R / 4] & display_irqs));
         CHECK(psb.poulsback_display_cycling && gma_display_get(dev) == -EBUSY);
-        CHECK(poulsback_overlay_retained(dev) && mock_module_refs == 1 && !mock_reprobe_gated);
+        CHECK(poulsback_overlay_retained(dev) && mock_module_refs == 1 && !mock_reopen_gated);
         forget_unknown();
         teardown(false);
     }
@@ -1751,7 +1756,7 @@ static void test_island_window(void)
     used_on_hdmi();
     mock_regs[PP_STATUS / 4] = PP_CYCLE_DELAY_ACTIVE;
     poulsback_overlay_master_drop(dev);
-    CHECK(mock_cycles == 0 && mock_errors == 1 && strcmp(mock_cycle_log, "Hgisbhp") == 0);
+    CHECK(mock_cycles == 0 && mock_errors == 1 && strcmp(mock_cycle_log, "Hgisbhap") == 0);
     mock_regs[PP_STATUS / 4] = 0;
     CHECK(psb.vdc_irq_mask == (display_irqs | engine_irqs));
     CHECK(mock_regs[PSB_INT_ENABLE_R / 4] == (display_irqs | engine_irqs));
@@ -1766,7 +1771,7 @@ static void test_island_window(void)
     used_on_hdmi();
     mock_blank_err = -ETIMEDOUT;
     poulsback_overlay_master_drop(dev);
-    CHECK(mock_cycles == 0 && mock_errors == 1 && strcmp(mock_cycle_log, "Hgisbhp") == 0);
+    CHECK(mock_cycles == 0 && mock_errors == 1 && strcmp(mock_cycle_log, "Hgisbhap") == 0);
     CHECK(psb.vdc_irq_mask == (display_irqs | engine_irqs));
     CHECK(mock_regs[PSB_INT_ENABLE_R / 4] == (display_irqs | engine_irqs));
     CHECK(!psb.poulsback_display_cycling && !psb.poulsback_display_island_unknown);
@@ -1784,7 +1789,7 @@ static void test_island_window(void)
     CHECK(psb.vdc_irq_mask == engine_irqs && mock_regs[PSB_INT_ENABLE_R / 4] == engine_irqs);
     CHECK(mock_regs[PSB_INT_MASK_R / 4] == ~engine_irqs && !psb.poulsback_island_lock.held);
     CHECK(psb.poulsback_display_cycling && gma_display_get(dev) == -EBUSY);
-    CHECK(poulsback_overlay_retained(dev) && mock_module_refs == 1 && !mock_reprobe_gated);
+    CHECK(poulsback_overlay_retained(dev) && mock_module_refs == 1 && !mock_reopen_gated);
     forget_unknown();
     teardown(false);
 
@@ -1866,7 +1871,7 @@ static void test_island_cycle(void)
      * masked and the handler waited out, save, scanout and panel off, the
      * island off and on, the table and GMCH written and read back, SGX
      * serviced, restore, HDMI open again. */
-    CHECK(strcmp(mock_cycle_log, "HgisbDUGgvrhp") == 0);
+    CHECK(strcmp(mock_cycle_log, "HgisbDUGgvrhap") == 0);
     island_restored(0);
     pipes_back();
     poulsback_overlay_master_drop(dev);
@@ -2572,11 +2577,11 @@ static void test_island_route_changes(void)
         const char *log;
         u32 mask;
     } cases[] = {
-        {'d', _PSB_IRQ_MSVDX_FLAG, true, "HgisbDUGgvmrhp", _PSB_IRQ_MSVDX_FLAG},
-        {'s', _PSB_IRQ_MSVDX_FLAG, true, "HgisbDUGgvmrhp", _PSB_IRQ_MSVDX_FLAG},
-        {'w', _PSB_IRQ_MSVDX_FLAG, true, "HgisbDUGgvmrhp", _PSB_IRQ_MSVDX_FLAG},
-        {'r', _PSB_IRQ_MSVDX_FLAG, true, "HgisbDUGgvrhp", _PSB_IRQ_MSVDX_FLAG},
-        {'w', _PSB_IRQ_SGX_FLAG, false, "HgisbDUGgrhp", 0},
+        {'d', _PSB_IRQ_MSVDX_FLAG, true, "HgisbDUGgvmrhap", _PSB_IRQ_MSVDX_FLAG},
+        {'s', _PSB_IRQ_MSVDX_FLAG, true, "HgisbDUGgvmrhap", _PSB_IRQ_MSVDX_FLAG},
+        {'w', _PSB_IRQ_MSVDX_FLAG, true, "HgisbDUGgvmrhap", _PSB_IRQ_MSVDX_FLAG},
+        {'r', _PSB_IRQ_MSVDX_FLAG, true, "HgisbDUGgvrhap", _PSB_IRQ_MSVDX_FLAG},
+        {'w', _PSB_IRQ_SGX_FLAG, false, "HgisbDUGgrhap", 0},
     };
 
     mock_disable_all = all_off;

@@ -56,7 +56,6 @@ struct dma_fence_array {
     struct dma_fence base;
     unsigned count;
     struct dma_fence **fences;
-    bool any; /* signal_on_any: the first member's completion signals the array */
 };
 static bool mock_array_alloc_fail, mock_snapshot_alloc_fail;
 static struct dma_fence *dma_fence_get(struct dma_fence *f)
@@ -122,7 +121,7 @@ static u64 dma_fence_context_alloc(unsigned n)
     return 1;
 }
 static struct dma_fence_array *dma_fence_array_create(int n, struct dma_fence **fences, u64 context,
-                                                      u64 seqno, bool any)
+                                                      u64 seqno)
 {
     struct dma_fence_array *a = kzalloc(sizeof(*a), GFP_KERNEL);
     (void)context;
@@ -137,10 +136,9 @@ static struct dma_fence_array *dma_fence_array_create(int n, struct dma_fence **
     a->base.array = true;
     a->count = (unsigned)n;
     a->fences = fences;
-    a->any = any;
     return a;
 }
-static void dma_fence_enable_sw_signaling(struct dma_fence *f)
+static void dma_fence_enable_signaling(struct dma_fence *f)
 {
     f->enabled = true;
 }
@@ -153,15 +151,11 @@ static int mock_fence_status(struct dma_fence *f)
     struct dma_fence_array *a = container_of(f, struct dma_fence_array, base);
     for (i = 0; i < a->count; i++) {
         status = mock_fence_status(a->fences[i]);
-        if (a->any && status)
-            return f->enabled && status < 0 ? status : 1;
-        if (!status && !a->any)
+        if (!status)
             return 0;
         if (status < 0)
             error = status;
     }
-    if (a->any)
-        return 0;
     return f->enabled && error ? error : 1;
 }
 static void (*mock_snapshot_alloc_hook)(void);

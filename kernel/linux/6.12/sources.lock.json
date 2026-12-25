@@ -1,0 +1,269 @@
+{
+  "version": "6.12.123",
+  "archive": {
+    "name": "linux-6.12.123.tar.xz",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.123.tar.xz",
+    "sha256": "392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5",
+    "bytes": 149272836
+  },
+  "signature": {
+    "name": "linux-6.12.123.tar.sign",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.123.tar.sign",
+    "sha256": "3879abb4b81d4f7f2dee4b3cfd079bce5fe23e186553943dd0f63a11cbd40c2b",
+    "fingerprint": "647F28654894E3BD457199BE38DBBDC86092693E",
+    "key": "../6.1/kernel.org-release.asc",
+    "bytes": 993
+  },
+  "config": "config/i686-pae.config",
+  "config_base": "../6.1/config/debian-6.1.0-54-686-pae.config",
+  "config_common": "../6.1/config/common.fragment",
+  "config_fragment": "config/i686-pae.fragment",
+  "stack_policy": {
+    "schema": "poulsback-kernel-stack-policy-v1",
+    "architecture": "x86_32",
+    "thread_size_bytes": 8192,
+    "config_frame_warn_bytes": 1024,
+    "fatal_frame_bytes": 4096,
+    "basis": "Linux 6.12 x86 PAGE_SHIFT=12, THREAD_SIZE_ORDER=1; half-stack ceiling"
+  },
+  "patches": [
+    {
+      "tree": "gma500",
+      "file": "gma500.patch"
+    }
+  ],
+  "linux_source_files": {
+    "COPYING": {
+      "bytes": 496,
+      "sha256": "fb5a425bd3b3cd6071a3a9aff9909a859e7c1158d54d32e07658398cd67eb6a0"
+    },
+    "LICENSES/preferred/GPL-2.0": {
+      "bytes": 18729,
+      "sha256": "f6b78c087c3ebdf0f3c13415070dd480a3f35d8fc76f3d02180a407c1c812f79"
+    },
+    "Makefile": {
+      "bytes": 70786,
+      "sha256": "3daf23f8b209397f37cd5c34bc7053c6d862b1d9392919c49e11f13ed0751a98"
+    },
+    "drivers/gpu/drm/gma500/Kconfig": {
+      "bytes": 647,
+      "sha256": "54eb74c9047fdf367a17f4db3942b715f2076410c0af882d65c77c901c6c9cff"
+    },
+    "drivers/gpu/drm/gma500/Makefile": {
+      "bytes": 814,
+      "sha256": "ff3295c3e94bd54e7584370b2ab1f26489d9a48f53972a2c160f496283eb0449"
+    },
+    "drivers/gpu/drm/gma500/backlight.c": {
+      "bytes": 2836,
+      "sha256": "67566a7bc75ece26da755465e5787036f3eac6bccfe1ab86840ad46204b4d625"
+    },
+    "drivers/gpu/drm/gma500/cdv_device.c": {
+      "bytes": 15800,
+      "sha256": "8a42afc9d9838c5d12c363667e93e745a7c4a3b8a726d995f05749bc4f9a8b67"
+    },
+    "drivers/gpu/drm/gma500/cdv_device.h": {
+      "bytes": 819,
+      "sha256": "65c58ab2ad781214f6bb761e501a6f92a60387b56adf3e8075f13fd1dfc0a090"
+    },
+    "drivers/gpu/drm/gma500/cdv_intel_crt.c": {
+      "bytes": 8161,
+      "sha256": "bc7b0f717a2e25262be3b7b1ce3af787412371a74b6978691d00577d3cf560ee"
+    },
+    "drivers/gpu/drm/gma500/cdv_intel_display.c": {
+      "bytes": 25664,
+      "sha256": "15641f5f0adc7d94f347029604f968cfa85ecfb6750a64731222136c9e6c55b5"
+    },
+    "drivers/gpu/drm/gma500/cdv_intel_dp.c": {
+      "bytes": 56847,
+      "sha256": "5b485b16846a35a0eb5598c5bfcb2cc9cbb8516c0e7b10eaafe6320411c83d5c"
+    },
+    "drivers/gpu/drm/gma500/cdv_intel_hdmi.c": {
+      "bytes": 10183,
+      "sha256": "a1b8f689156973894f263e89d81c6b9b193d08a44c3a6b83ac569ae3a695b735"
+    },
+    "drivers/gpu/drm/gma500/cdv_intel_lvds.c": {
+      "bytes": 18162,
+      "sha256": "eb33ddd80821d162145cc65bee8c94926e66836aaa15471c62c68944fac72f4d"
+    },
+    "drivers/gpu/drm/gma500/fbdev.c": {
+      "bytes": 7194,
+      "sha256": "f48751395eeffdd43f49f33371a04229d25dd8f9e1496c5d6e934d5ac2ace4b5"
+    },
+    "drivers/gpu/drm/gma500/framebuffer.c": {
+      "bytes": 5665,
+      "sha256": "34dc81263d25f2ca9dac05a44054593f6ab26f4e80d5d13beaf592e71f43b4e5"
+    },
+    "drivers/gpu/drm/gma500/framebuffer.h": {
+      "bytes": 303,
+      "sha256": "7518d4e7e8477ea4d112ee0693753ccb52069acfbd241dd0c32e46627424bd80"
+    },
+    "drivers/gpu/drm/gma500/gem.c": {
+      "bytes": 10476,
+      "sha256": "97eaef39d68d2d6a2a7b90ce561b4b0525e8a2fc9fdc26de7ec0fba40d5bd079"
+    },
+    "drivers/gpu/drm/gma500/gem.h": {
+      "bytes": 1284,
+      "sha256": "2a632aece3a32088ab394a7b38090d97798efbd2b0441f0fbd18619c60218361"
+    },
+    "drivers/gpu/drm/gma500/gma_device.c": {
+      "bytes": 1192,
+      "sha256": "d970a14700c7c5ccddd2d87b3f5c4787da1bb164b1853252b61ba297a60939c8"
+    },
+    "drivers/gpu/drm/gma500/gma_device.h": {
+      "bytes": 394,
+      "sha256": "5d6bc147e1fcc15a7e72d4d6d25b4d9555db1336fc29347bdb8773c721dec085"
+    },
+    "drivers/gpu/drm/gma500/gma_display.c": {
+      "bytes": 21632,
+      "sha256": "8c0853f1bdce4b2d95828a9db5f0707bbd6ec4298a510a8eb565cd3bfa2d190c"
+    },
+    "drivers/gpu/drm/gma500/gma_display.h": {
+      "bytes": 2654,
+      "sha256": "5be734888e24dc72ac7b8b170f967d3f130788c50ed4596edf9a4a1925efebad"
+    },
+    "drivers/gpu/drm/gma500/gtt.c": {
+      "bytes": 8102,
+      "sha256": "6ee3c406c02f9d34328f566743899272e596d37924edad1da7e204fe225a8166"
+    },
+    "drivers/gpu/drm/gma500/gtt.h": {
+      "bytes": 1262,
+      "sha256": "5575356c9f330f48e71d343c397a27f3e24f7d230ec89020215fedff41fd82b8"
+    },
+    "drivers/gpu/drm/gma500/intel_bios.c": {
+      "bytes": 16202,
+      "sha256": "c3715d032745c0bc8e59c616a7a6cdbfc9318e5e9c2d3418d2626f562b1c116a"
+    },
+    "drivers/gpu/drm/gma500/intel_bios.h": {
+      "bytes": 15977,
+      "sha256": "1feef6b19cac3c4d8eec21624d60cee8e5eca7a3e7d5eda4d134f21f1b31a138"
+    },
+    "drivers/gpu/drm/gma500/intel_gmbus.c": {
+      "bytes": 12780,
+      "sha256": "415c4fc55d4e574c9ad687f22c9197119ff73b6b8d8392495dd8a8ac3b7bf4ea"
+    },
+    "drivers/gpu/drm/gma500/intel_i2c.c": {
+      "bytes": 3647,
+      "sha256": "0618fa7dcdd4811dc59bb9881a9d71cb8e3c2789436dc37082a44d748c68350f"
+    },
+    "drivers/gpu/drm/gma500/mid_bios.c": {
+      "bytes": 8358,
+      "sha256": "297e2b99b91256f26088f0fbe218858008b6847534848e78f05cbce58875e4ee"
+    },
+    "drivers/gpu/drm/gma500/mid_bios.h": {
+      "bytes": 338,
+      "sha256": "6c3086d48b8fc131822e4d51cb8b6c1dece5e9237390c20e9d7d2b191a54f697"
+    },
+    "drivers/gpu/drm/gma500/mmu.c": {
+      "bytes": 17562,
+      "sha256": "c6d4f93b4372274de28960654aeeae0b682ddb61434e7c7772dd52bf756e9e64"
+    },
+    "drivers/gpu/drm/gma500/mmu.h": {
+      "bytes": 2550,
+      "sha256": "8855805afae1571590808ae8008a1933288381ee4f301c722c96eda2ccbd412b"
+    },
+    "drivers/gpu/drm/gma500/oaktrail.h": {
+      "bytes": 7616,
+      "sha256": "19d8c7ddc224958b63529ff4246ae33f5ffa4b3d1cef5c74758e7917de259891"
+    },
+    "drivers/gpu/drm/gma500/oaktrail_crtc.c": {
+      "bytes": 18607,
+      "sha256": "e74af8301dd52ea4ba22e0ed5c4b98e280b370eea6bdb97303e6e26b2a26e408"
+    },
+    "drivers/gpu/drm/gma500/oaktrail_device.c": {
+      "bytes": 13691,
+      "sha256": "afe6b9c817ab8598352c45950d496ba2b2807b9e14a7ed850db9e55ca5792752"
+    },
+    "drivers/gpu/drm/gma500/oaktrail_hdmi.c": {
+      "bytes": 24479,
+      "sha256": "09ee8bed8a1ac7a6ecafa75489c889e098ba142a5d85ccad55e0e09749b2a1c1"
+    },
+    "drivers/gpu/drm/gma500/oaktrail_hdmi_i2c.c": {
+      "bytes": 8516,
+      "sha256": "81e322b8dfc6746a6f2b0a8f0370ae61edb8dfaf33472c453f6d9b41dc795054"
+    },
+    "drivers/gpu/drm/gma500/oaktrail_lvds.c": {
+      "bytes": 12963,
+      "sha256": "36f7bd2dd7a0d5d7732ae713ca8ceb091db1b7cfed3aed92999b194c554ba174"
+    },
+    "drivers/gpu/drm/gma500/oaktrail_lvds_i2c.c": {
+      "bytes": 4516,
+      "sha256": "35e8799d02e142d639faf4e20f9ef20a8794ca786648d722aaedc46ef87104d1"
+    },
+    "drivers/gpu/drm/gma500/opregion.c": {
+      "bytes": 10194,
+      "sha256": "b998c123edb4f84df8433597a6436a3333e7ee18868edd82d9ed6c39424e846c"
+    },
+    "drivers/gpu/drm/gma500/opregion.h": {
+      "bytes": 1896,
+      "sha256": "6261ac8ebc13bdf48deaac006132df2f68bf728276c651165b95adc345a304ed"
+    },
+    "drivers/gpu/drm/gma500/power.c": {
+      "bytes": 6594,
+      "sha256": "ed871429e827f8098f387effa3a772aa80aa64206b89fb8e5a6cd7c7cfa262fe"
+    },
+    "drivers/gpu/drm/gma500/power.h": {
+      "bytes": 2054,
+      "sha256": "9d57d40eeeccc41f36ca66bc7de97f61de21d1d19b8d7e7b835755556b2080d4"
+    },
+    "drivers/gpu/drm/gma500/psb_device.c": {
+      "bytes": 7545,
+      "sha256": "e744a0902d458748c1570ee7d048151030f173f215ab0df5053353ad38978ca2"
+    },
+    "drivers/gpu/drm/gma500/psb_device.h": {
+      "bytes": 237,
+      "sha256": "b549d59a0a9195f6ede0d96634c5fa49d3ae2d48bbcdf24e75aa34c1a331e06a"
+    },
+    "drivers/gpu/drm/gma500/psb_drv.c": {
+      "bytes": 15319,
+      "sha256": "70396fb7b26ab33f6c02f3bddde804bb0e66f72276deb11942968c5eafc1b8cd"
+    },
+    "drivers/gpu/drm/gma500/psb_drv.h": {
+      "bytes": 18829,
+      "sha256": "894318c48cb9aa701c460147f6ddf77e831d699b452da5b4428119293b8414cc"
+    },
+    "drivers/gpu/drm/gma500/psb_intel_display.c": {
+      "bytes": 15193,
+      "sha256": "13308d614f9eb65cccf43ee8b177c5298cf6d206538b6e791b005cd637883bbb"
+    },
+    "drivers/gpu/drm/gma500/psb_intel_drv.h": {
+      "bytes": 7322,
+      "sha256": "168b1a78979db5b98ab2790dbc53f68be304ea344f17285c63c9f65b78f79249"
+    },
+    "drivers/gpu/drm/gma500/psb_intel_lvds.c": {
+      "bytes": 22632,
+      "sha256": "e96c6a8aba16487b2c2ec8a0de582fbefa425e75968a4ec54588beb779872cc7"
+    },
+    "drivers/gpu/drm/gma500/psb_intel_modes.c": {
+      "bytes": 1202,
+      "sha256": "68c6efeba0ebd0bc67b594b4ee971eb341b5bf1e5cd0872014e9bc88a952d4f9"
+    },
+    "drivers/gpu/drm/gma500/psb_intel_reg.h": {
+      "bytes": 49461,
+      "sha256": "fd218b3aa34c681be95b71edd8e92605857ab4a3b35ecb08eaed99c95d4a85ff"
+    },
+    "drivers/gpu/drm/gma500/psb_intel_sdvo.c": {
+      "bytes": 80430,
+      "sha256": "5560150de24226cb31b49672c98c50bf50d02aafc3efc4b2c7ad63e18040238e"
+    },
+    "drivers/gpu/drm/gma500/psb_intel_sdvo_regs.h": {
+      "bytes": 24416,
+      "sha256": "4e02101a042d248f34fb910534d74b704cde5a721e3a1993b5359d1085d341be"
+    },
+    "drivers/gpu/drm/gma500/psb_irq.c": {
+      "bytes": 13027,
+      "sha256": "d70f3cd7b0b62cf0aa1a0c62b7e3c5f9ba83c6f3305a4951c6f799b6d487298a"
+    },
+    "drivers/gpu/drm/gma500/psb_irq.h": {
+      "bytes": 1022,
+      "sha256": "08a1ef596eb1ac76342266802e2f9ccccb0f28d92681cc08b55699dddb537942"
+    },
+    "drivers/gpu/drm/gma500/psb_reg.h": {
+      "bytes": 17335,
+      "sha256": "124e8e80602a25d0bbe7a1019e95f6d780abcad5798b7d11f26496b7f3ead3d3"
+    },
+    "kernel/fork.c": {
+      "bytes": 88119,
+      "sha256": "a061967d5f7a133fa5f91f18f7006cfad1a9239def7ec73f418bff11c2509aaf"
+    }
+  }
+}

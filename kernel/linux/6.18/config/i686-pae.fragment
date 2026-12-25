@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+#
+# Linux 6.18's own changes to the Debian base. Those of every series are in
+# ../../6.1/config/common.fragment, whose header describes the base, the
+# target and the build.
+
+# --- Memory: PAE and high memory up to 4 GB ---
+# HIGHMEM4G is the only high-memory option of this release (the base has
+# HIGHMEM64G, for more than 4 GB, which no board of this class holds); without
+# it only the first 896 MB are used. PAE, which the NX bit needs, is an option
+# of its own.
+CONFIG_HIGHMEM4G=y
+CONFIG_X86_PAE=y
+
+# --- CPU features Bonnell lacks, other vendors' CPU drivers ---
+# SCHED_MC_PRIO, the scheduler's order of cores by their turbo limit (Intel's
+# Turbo Boost Max 3.0, AMD's preferred cores), selects the AMD P-state driver,
+# so it is off too.
+# CONFIG_SCHED_MC_PRIO is not set
+# The x86 CRC code (all of it PCLMUL or SSE4.2).
+# CONFIG_CRC_OPTIMIZATIONS is not set
+
+# --- Control groups ---
+# The base's memory and cpuset controllers include their cgroup v1 files,
+# which are options of their own here (default off).
+CONFIG_MEMCG_V1=y
+CONFIG_CPUSETS_V1=y
+
+# --- Compressed RAM disks ---
+# zram has its own compressors here, each an option (default: LZO alone). These
+# are the ones the base gives it through the crypto API; LZO-RLE stays the
+# default compressor.
+CONFIG_ZRAM_BACKEND_LZO=y
+CONFIG_ZRAM_BACKEND_LZ4=y
+CONFIG_ZRAM_BACKEND_LZ4HC=y
+CONFIG_ZRAM_BACKEND_ZSTD=y
+CONFIG_ZRAM_BACKEND_DEFLATE=y
+
+# --- Packet filter ---
+# The base has the legacy tables of iptables, arptables and ebtables. Here they
+# depend on one option, and the ebtables ones on a second; both are off by
+# default.
+CONFIG_NETFILTER_XTABLES_LEGACY=y
+CONFIG_BRIDGE_NF_EBTABLES_LEGACY=m
+
+# --- Server, telecom and lab buses ---
+# CONFIG_ISDN is not set
+# The driver of the Hub6 serial card (ISA), a module in the base, can only be
+# built in here and would then probe the card's ports at every boot.
+# CONFIG_SERIAL_8250_HUB6 is not set
+
+# --- Graphics: foreign GPUs, AGP and legacy fbdev ---
+# A legacy fbdev driver.
+# CONFIG_FB_HGA is not set
+
+# --- CAN: EG20T companion (E6xx) and PC/104 ---
+# c_can with its PCI glue drives the companion's CAN controller; the base has
+# only pch_can, which this release lacks. The base's TS-CAN1 driver (CAN_TSCAN1)
+# needs PC104 here.
+CONFIG_CAN_C_CAN=m
+CONFIG_CAN_C_CAN_PCI=m
+CONFIG_PC104=y
+
+# --- Ethernet PHYs ---
+# The base's at803x driver also covers the QCA8327, QCA8337 and QCA8081, which
+# have their own drivers here.
+CONFIG_QCA83XX_PHY=m
+CONFIG_QCA808X_PHY=m
+
+# --- Sound ---
+# The Tascam US-144MKII, which snd-usb-us122l drove, has its own driver.
+CONFIG_SND_USB_US144MKII=m
+
+# --- Filesystems ---
+# SquashFS with one decompressor per CPU, as in the base, whose symbol a
+# choice sets here (its default is a single decompressor).
+CONFIG_SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU=y
+# XFS volumes with case-insensitive names (ascii-ci=1), which the base mounts.
+CONFIG_XFS_SUPPORT_ASCII_CI=y
+
+# --- Crypto self-tests ---
+# The base tests each algorithm when it is registered and has the FIPS mode
+# that needs these tests (CRYPTO_FIPS); here they are off by default. The slow
+# full set (CRYPTO_SELFTESTS_FULL) stays off, as in the base.
+CONFIG_CRYPTO_SELFTESTS=y
+
+# --- Self-test modules ---
+# CONFIG_CRYPTO_BENCHMARK is not set
+
+# --- Debug options the base does not have ---
+# On by default in this release: FW_LOADER_DEBUG hashes every firmware file for
+# a debug message; DETECT_HUNG_TASK_BLOCKER records what each task waits for,
+# to name the lock's holder in a hung task report.
+# CONFIG_FW_LOADER_DEBUG is not set
+# CONFIG_DETECT_HUNG_TASK_BLOCKER is not set
+
+# --- Kept hardening ---
+# Pinned as in the common fragment; before Linux 6.9 these had other names.
+CONFIG_MITIGATION_PAGE_TABLE_ISOLATION=y
+CONFIG_MITIGATION_RETPOLINE=y
+# The user copy checks the common fragment pins are on at boot only with an
+# option of their own here.
+CONFIG_HARDENED_USERCOPY_DEFAULT_ON=y

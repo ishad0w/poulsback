@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
-# Build the i386 image that `make check` runs in on GitHub (.github/workflows/check.yml): Debian 12
-# bookworm, with the packages `make check` needs, from the Debian archive as it was on
-# 2026-11-28.
+# Build the i386 image that `make check` and `make check-series` run in on GitHub
+# (.github/workflows/check.yml, kernel-series.yml): Debian 12 bookworm, with the packages they need,
+# from the Debian archive as it was on 2026-11-28.
 #   tools/ci/check-image.sh [TAG]   (default poulsback-check)
 # Docker's default seccomp profile refuses socket() to i386 programs on some hosts, GitHub's runners
 # among them, and `docker build` cannot lift it: the packages are installed in a container without

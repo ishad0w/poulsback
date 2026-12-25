@@ -15,6 +15,7 @@
  * notifier (a new policy) or from a work item the CPU-online callback queues
  * (a policy re-initialised as its CPU comes back). Lock order: CPU hotplug
  * lock, policy rwsem, cpu_power_lock. */
+#include "poulsback_compat.h"
 #include "poulsback_cpu_power_control.h"
 #include "poulsback_cpu_power_control_table.h"
 
@@ -48,9 +49,7 @@ MODULE_PARM_DESC(
 #define CPU_POWER_BD_PROCHOT BIT_ULL(17)
 
 static const struct x86_cpu_id cpu_power_cpus[] = {
-	X86_MATCH_INTEL_FAM6_MODEL(ATOM_BONNELL, NULL),
-	X86_MATCH_INTEL_FAM6_MODEL(ATOM_BONNELL_MID, NULL),
-	{}};
+	X86_MATCH_VFM(INTEL_ATOM_BONNELL, NULL), X86_MATCH_VFM(INTEL_ATOM_BONNELL_MID, NULL), {}};
 
 static DEFINE_MUTEX(cpu_power_lock); /* guards everything below */
 static struct kobject *cpu_power_kobj;
@@ -83,10 +82,10 @@ static void cpu_power_prochot_local(void *unused)
 {
 	u64 v;
 
-	if (rdmsrl_safe(MSR_IA32_MISC_ENABLE, &v) ||
+	if (rdmsrq_safe(MSR_IA32_MISC_ENABLE, &v) ||
 	    !(v & CPU_POWER_BD_PROCHOT) == cpu_power_prochot_off)
 		return;
-	wrmsrl_safe(MSR_IA32_MISC_ENABLE, v ^ CPU_POWER_BD_PROCHOT);
+	wrmsrq_safe(MSR_IA32_MISC_ENABLE, v ^ CPU_POWER_BD_PROCHOT);
 }
 
 /* A CPU going down, and every CPU as the module stops: bit 17 set again, as
@@ -96,9 +95,9 @@ static int cpu_power_offline(unsigned int cpu)
 {
 	u64 v;
 
-	if (cpu_power_prochot_known && !rdmsrl_safe(MSR_IA32_MISC_ENABLE, &v) &&
+	if (cpu_power_prochot_known && !rdmsrq_safe(MSR_IA32_MISC_ENABLE, &v) &&
 	    !(v & CPU_POWER_BD_PROCHOT))
-		wrmsrl_safe(MSR_IA32_MISC_ENABLE, v | CPU_POWER_BD_PROCHOT);
+		wrmsrq_safe(MSR_IA32_MISC_ENABLE, v | CPU_POWER_BD_PROCHOT);
 	return 0;
 }
 
@@ -330,7 +329,7 @@ static ssize_t external_prochot_show(struct kobject *kobj, struct kobj_attribute
 	for_each_online_cpu(cpu)
 	{
 		n++;
-		if (!rdmsrl_safe_on_cpu(cpu, MSR_IA32_MISC_ENABLE, &v) &&
+		if (!rdmsrq_safe_on_cpu(cpu, MSR_IA32_MISC_ENABLE, &v) &&
 		    (v & CPU_POWER_BD_PROCHOT))
 			set++;
 	}
@@ -526,20 +525,21 @@ void poulsback_cpu_power_control_start(void)
 {
 	unsigned int cpu;
 	bool prochot = true;
+	struct device *root;
 	u64 status = 0, v;
 	int ret;
 
-	if (!cpu_power_control_enabled || !x86_match_cpu(cpu_power_cpus) || !cpu_subsys.dev_root)
+	if (!cpu_power_control_enabled || !x86_match_cpu(cpu_power_cpus))
 		return;
 	cpus_read_lock();
 	for_each_online_cpu(cpu)
 	{
-		if (rdmsrl_safe_on_cpu(cpu, MSR_IA32_PERF_STATUS, &v) ||
+		if (rdmsrq_safe_on_cpu(cpu, MSR_IA32_PERF_STATUS, &v) ||
 		    (status && v >> 32 != status >> 32))
 			status = BIT_ULL(63); /* the CPUs disagree: no table passes */
 		else if (!status)
 			status = v;
-		if (rdmsrl_safe_on_cpu(cpu, MSR_IA32_MISC_ENABLE, &v) ||
+		if (rdmsrq_safe_on_cpu(cpu, MSR_IA32_MISC_ENABLE, &v) ||
 		    !(v & CPU_POWER_BD_PROCHOT))
 			prochot = false;
 	}
@@ -549,8 +549,11 @@ void poulsback_cpu_power_control_start(void)
 	cpu_power_prochot_known = prochot;
 	memset(cpu_power_req, CPU_POWER_NONE, sizeof(cpu_power_req));
 
-	cpu_power_kobj =
-		kobject_create_and_add("poulsback_cpu_power_control", &cpu_subsys.dev_root->kobj);
+	root = bus_get_dev_root(&cpu_subsys);
+	if (!root)
+		return;
+	cpu_power_kobj = kobject_create_and_add("poulsback_cpu_power_control", &root->kobj);
+	put_device(root);
 	if (!cpu_power_kobj)
 		return;
 	if (sysfs_create_group(cpu_power_kobj, &cpu_power_group))

@@ -31,6 +31,7 @@ typedef int64_t ktime_t;
 #define PIPE_PIXEL_MASK 0xffffffU
 /* gma500's own bits (psb_intel_reg.h, psb_drv.h): the extracted code uses these names */
 #define PIPE_VBLANK_INTERRUPT_ENABLE (1U << 17)
+#define _MDFLD_PIPEB_EVENT_FLAG (1U << 4)
 #define _PSB_VSYNC_PIPEA_FLAG (1U << 7)
 #define _PSB_VSYNC_PIPEB_FLAG (1U << 5)
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -59,7 +60,8 @@ struct drm_display_mode {
 static struct drm_psb_private owner;
 static u32 regs[64];
 static unsigned int reads, writes, refs;
-static bool seal_on_lock, reconcile;
+static bool seal_on_lock, reconcile, oaktrail;
+#define IS_MRST(dev) ((void)(dev), oaktrail)
 static struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 {
     assert(dev == &owner.dev);
@@ -118,12 +120,6 @@ static u32 gma_pipeconf(unsigned int pipe)
 static u32 gma_pipestat(unsigned int pipe)
 {
     return 20 + pipe;
-}
-/* The IIR vblank bit per pipe; the fixture models Poulsbo's bits. */
-static u32 gma_vblank_flag(struct drm_device *dev, unsigned int pipe)
-{
-    (void)dev;
-    return pipe == 0 ? _PSB_VSYNC_PIPEA_FLAG : pipe == 1 ? _PSB_VSYNC_PIPEB_FLAG : 0U;
 }
 static void gma_enable_pipestat(struct drm_psb_private *p, unsigned int pipe, u32 m)
 {
@@ -186,6 +182,16 @@ int main(void)
            !(regs[gma_pipestat(0)] & 0xffff));
     assert(!(owner.vdc_irq_mask & _PSB_VSYNC_PIPEA_FLAG));
     assert(gma_crtc_enable_vblank(&c) == 0 && !refs);
+    /* Pipe B: IIR bit 5 on Poulsbo, bit 4 on Oak Trail (HW-GMA600-013). */
+    c.index = c.pipe = 1;
+    regs[PIPEBCONF] = PIPEACONF_ENABLE;
+    for (int chip = 0; chip < 2; chip++) {
+        oaktrail = chip;
+        assert(gma_crtc_enable_vblank(&c) == 0);
+        assert(owner.vdc_irq_mask == (_PSB_VSYNC_PIPEA_FLAG | (chip ? BIT(4) : BIT(5))));
+        gma_crtc_disable_vblank(&c);
+        assert(owner.vdc_irq_mask == _PSB_VSYNC_PIPEA_FLAG && !refs);
+    }
     puts("sleep vblank callbacks: PASS");
     return 0;
 }

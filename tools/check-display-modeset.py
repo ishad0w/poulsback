@@ -18,7 +18,16 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 # stage_sources is also tools/coverage.py's way to this fixture's stage.
-from kernel_fixture import LOCK, PATCH, command, identity, item, stage_sources, write_json  # noqa: E402
+from kernel_fixture import (  # noqa: E402
+    command,
+    identity,
+    item,
+    series_inputs,
+    series_number,
+    source_series,
+    stage_sources,
+    write_json,
+)
 
 FIXTURE = ROOT / "tests/kernel/test_display_modeset.c"
 GOLDEN = ROOT / "tests/kernel/display-modeset.golden"
@@ -232,6 +241,22 @@ ITEMS = {
         r"static void oaktrail_lvds_panel_clock\(",
     ),
 }
+# What a series after 6.1 has in place of an item: from this series on, {file: patterns}.
+LATER_ITEMS = {
+    # The console is a DRM client, whose restore is the last close's.
+    "6.6": {
+        "psb_drv.c": (),
+        "fbdev.c": (r"static int psb_fbdev_client_restore\(",),
+    },
+    # The core's drm_gem_fb_create_with_funcs makes the framebuffer after gma500's checks.
+    "7.3": {
+        "framebuffer.c": (
+            r"bool psb_framebuffer_is_legacy\(",
+            r"static struct drm_framebuffer \*\npsb_user_framebuffer_create\(",
+            r"static void psb_create_scaling_property\(",
+        ),
+    },
+}
 # Single-line definitions the bodies use, from the same patched files.
 DEFINES = {
     "psb_reg.h": r"#define (?:PSB_CR_BIF_(?:CTRL|DIR_LIST_BASE[01])|_PSB_CB_CTRL_(?:INVALDC|CLEAR_FAULT))\s[^\n]*",
@@ -425,9 +450,19 @@ def extract_items(texts, items, defines, output):
         (output / (Path(name).name.replace(".", "-") + ".current.inc")).write_text(body)
 
 
-def extract(stage, output):
-    texts = {name: (stage / name).read_text() for name in {*ITEMS, *DEFINES}}
-    extract_items(texts, ITEMS, DEFINES, output)
+def series_items(series):
+    """ITEMS of a kernel series; a file it has no item of is left out."""
+    items = dict(ITEMS)
+    for first, later in LATER_ITEMS.items():
+        if series_number(series) >= series_number(first):
+            items.update(later)
+    return {name: patterns for name, patterns in items.items() if patterns}
+
+
+def extract(stage, output, series):
+    items = series_items(series)
+    texts = {name: (stage / name).read_text() for name in {*items, *DEFINES}}
+    extract_items(texts, items, DEFINES, output)
     # What the CRTC's init declares of its gamma; the fixture checks that nothing is missing.
     gamma = r"(?m)^\t(?:drm_mode_crtc_set_gamma_size|drm_crtc_enable_color_mgmt)\(.*\);\n"
     (output / "crtc-gamma-init.current.inc").write_text(
@@ -451,12 +486,12 @@ def main():
     )
     args = parser.parse_args()
     source = args.linux_source.resolve(strict=True)
+    series = source_series(source)
     output = args.output.absolute()
     if output.parent.resolve(strict=True) != output.parent:
         raise ValueError("Use a canonical output parent")
     inputs = (
-        LOCK,
-        PATCH,
+        *series_inputs(series),
         FIXTURE,
         Path(__file__).resolve(),
         ROOT / "tools/kernel_fixture.py",
@@ -464,9 +499,9 @@ def main():
     )
     project = [identity(path) for path in inputs]
     output.mkdir()  # Existing and partial outputs are never reused.
-    selected, stage, patched = stage_sources(source, output)
+    selected, stage, patched = stage_sources(source, output, series)
     children = [patched]
-    extract(stage, output)
+    extract(stage, output, series)
     (output / "test.c").write_bytes(FIXTURE.read_bytes())
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     logs, binaries = {}, []
@@ -481,6 +516,7 @@ def main():
             "-Wshadow",
             "-Wstrict-prototypes",
             "-Wno-unused-parameter",
+            f"-DLINUX_SERIES={series_number(series)}",
         ]
         if args.i386:
             flags += ["-m32"]
@@ -527,7 +563,7 @@ def main():
         "golden": identity(GOLDEN),
         "events": recorded.count(b"\n"),
         "linux_inputs": selected,
-        "patched_sources": [identity(stage / name) for name in sorted(ITEMS)],
+        "patched_sources": [identity(stage / name) for name in sorted(series_items(series))],
         "binaries": binaries,
         "children": children,
         "hardware": False,

@@ -187,9 +187,8 @@ static const struct drm_format_info mock_formats[] = {
     {DRM_FORMAT_ARGB8888, {4}},
 };
 /* The command's layout into the framebuffer, as DRM's helper copies it. */
-static inline void drm_helper_mode_fill_fb_struct(struct drm_device *dev,
-                                                  struct drm_framebuffer *fb,
-                                                  const struct drm_mode_fb_cmd2 *cmd)
+static inline void poulsback_fill_fb(struct drm_device *dev, struct drm_framebuffer *fb,
+                                     const struct drm_mode_fb_cmd2 *cmd)
 {
     size_t i;
     fb->dev = dev;

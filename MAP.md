@@ -28,6 +28,7 @@ owns that contract, and you update it in the same commit.
 | Engine scheduling, jobs and `kernel/engine/` | [GPU engine](docs/internals/kernel/engine.md), [execution, sleep, loss and UAPI](docs/internals/kernel/execution.md) |
 | `kernel/gem/`, `kernel/memory/` and `kernel/source/` | [Buffer ownership, translation and source epochs](docs/internals/kernel/memory.md) |
 | `kernel/display/`, integration and scanout lifetime | [Kernel display](docs/internals/kernel/display.md), [overlay plane](docs/internals/kernel/overlay.md) |
+| `kernel/linux/`, `kernel/compat/` and the kernel series | [Kernel series](docs/development/building.md#kernel-series) |
 | `kernel/debug/`, engine debugfs and error sites | [Kernel diagnostics](docs/internals/kernel/diagnostics.md) |
 | `kernel/engine/mk/` and `poulsback_mk*` | [SGX microkernel](docs/hardware/microkernel.md), [its assembly](docs/hardware/microkernel-isa.md) |
 | `kernel/video/fw/` and `poulsback_msvdx_fw_image.h` | [MSVDX firmware](docs/hardware/video-firmware.md), [its assembly](docs/hardware/video-firmware-isa.md) |

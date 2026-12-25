@@ -414,7 +414,7 @@ carries it.
 | `run` | The scheduler hands the job to the engine (`run_job`): its dependencies are met | 0 |
 | `ta_start` | After the TA kick is written (host) or sent in the ring (`EXEC_TA3D`, `ARM_NEXT_3D`); for a chained job, when the host installs it | Route: 0 host, 1 MK, 2 MK beside the raster before it, 3 MK at that raster's completion |
 | `ta_end` | The host's `TA_FINISHED` interrupt; the host seeing the MK's hand-off | Route: 0 host, 1 MK, 2 MK seen only with the job's completion |
-| `raster_start` | After a host raster kick (`engine_raster_work`). The MK's raster starts at its hand-off (`ta_end` route 1 or 2) or at the raster before it | 0 |
+| `raster_start` | After a host raster kick (`engine_raster_work`). The MK's raster starts at its hand-off (`ta_end` route 1 or 2) or at the raster before it; a scene [rendered whole](engine.md#whole-scene-route) has none | 0 |
 | `raster_end` | The job's done fence signals: its raster completed | 1 for a raster-only job |
 | `chain_arm` | `CHAIN_TA3D` sent ([job chain](../../hardware/microkernel.md#job-chain)) | The `r3d_done_seq` it starts at, low 16 bits |
 | `twod_start` | A 2D job becomes the running one: host-fed, sent to the MK, or started by the MK at the completion before it | Route: 0 host, 1 MK, 3 MK at the completion before |

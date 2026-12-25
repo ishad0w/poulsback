@@ -8,8 +8,9 @@
  * the last user puts the scene reference. A pushed job holds the entities:
  * CONTEXT_DESTROY or the close right after a push destroys them only at the
  * last job's release (free_job), and the memory and the module reference go
- * one RCU grace later. Failed creates unwind. CPU evidence only; arm/push
- * ordering under the lock and the scheduler's passes are not modelled here. */
+ * one RCU grace later. Failed creates unwind. The queue counts cover every
+ * context of the file. CPU evidence only; arm/push ordering under the lock and
+ * the scheduler's passes are not modelled here. */
 #include "../../kernel/engine/poulsback_context.c"
 
 #include <stdio.h>
@@ -218,6 +219,25 @@ int main(void)
     CHECK(mock_entities_live == 0);
     poulsback_scene_put(scene);
     CHECK(scenes_live == 0);
+
+    /* The metrics' waiting jobs of a file: each queue's, over its contexts. */
+    {
+        u32 queued3d, queued2d;
+        CHECK(!create(&h) && !create(&h2));
+        CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, NULL));
+        CHECK(!poulsback_exec_context(&file, h2, &ctx2, &entity2, NULL));
+        ctx->entity.job_queue = 3;
+        ctx2->entity.job_queue = 1;
+        ctx2->entity2d.job_queue = 5;
+        poulsback_exec_file_queued(exec, &queued3d, &queued2d);
+        CHECK(queued3d == 4 && queued2d == 5);
+        poulsback_exec_ctx_put(ctx);
+        poulsback_exec_ctx_put(ctx2);
+        CHECK(!destroy(h2));
+        poulsback_exec_file_queued(exec, &queued3d, &queued2d);
+        CHECK(queued3d == 3 && queued2d == 0);
+        CHECK(!destroy(h) && mock_entities_live == 0);
+    }
 
     /* Entity initialisation failures unwind; the table's limit too. */
     mock_entity_fail_in = 1;

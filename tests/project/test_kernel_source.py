@@ -40,6 +40,24 @@ class KernelSource(unittest.TestCase):
             lock.write_text(json.dumps({"version": "6.1.193"}))
             self.assertEqual(kernel_source.series_directory("6.1", root), root / "kernel/linux/6.1")
 
+    def test_every_series_locks_inputs_that_exist_from_the_oldest_on(self):
+        series = kernel_source.all_series()
+        self.assertIn(kernel_source.SERIES, series)
+        self.assertEqual(series, sorted(series, key=lambda s: [int(n) for n in s.split(".")]))
+        for name in series:
+            directory = kernel_source.series_directory(name)
+            lock = kernel_source.load_lock(directory)
+            files = [lock[key] for key in kernel_source.CONFIG_INPUTS]
+            files += [lock["signature"]["key"], *(patch["file"] for patch in lock["patches"])]
+            for file in files:
+                with self.subTest(series=name, file=file):
+                    self.assertTrue((directory / file).is_file())
+
+    def test_the_workflow_checks_every_series_that_is_not_packaged(self):
+        workflow = (ROOT / ".github/workflows/kernel-series.yml").read_text()
+        matrix = json.loads(re.search(r"^ +series: (\[.*\])$", workflow, re.M).group(1))
+        self.assertEqual([kernel_source.SERIES, *matrix], kernel_source.all_series())
+
     def test_locked_digest_rejects_same_size_replacement(self):
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
@@ -202,13 +220,14 @@ class KernelBuild(unittest.TestCase):
             series.mkdir()
             (series / "sources.lock.json").write_text(
                 '{"config": "pinned.config", "config_base": "base.config",'
-                ' "config_fragment": "pinned.fragment"}'
+                ' "config_common": "common.fragment", "config_fragment": "pinned.fragment"}'
             )
             base = "".join(
                 f"CONFIG_{name}=y\n"
                 for name in (
                     "X86_32",
                     "X86_PAE",
+                    "HIGHMEM",
                     "BLK_DEV_INITRD",
                     "MODULES",
                     "MODVERSIONS",
@@ -219,7 +238,8 @@ class KernelBuild(unittest.TestCase):
             fragment = "CONFIG_DRM_GMA500=m\n" + "".join(
                 f"CONFIG_{name}=y\n" for name in kernel_config.KEPT_HARDENING
             )
-            (series / "pinned.fragment").write_text(fragment)
+            (series / "common.fragment").write_text(fragment)
+            (series / "pinned.fragment").write_text("")
             # The merged result: kernel_config.py needs it equal to the checked-in one.
             config = series / "pinned.config"
             config.write_text(base + fragment)
@@ -230,7 +250,7 @@ class KernelBuild(unittest.TestCase):
                 (tree / directory).mkdir(parents=True)
             # Like merge_config.sh -m: the merged files go to $KCONFIG_CONFIG, else .config.
             (tree / "scripts/kconfig/merge_config.sh").write_text(
-                'out=${KCONFIG_CONFIG:-.config}\ntest "$1" = -m\ncat "$2" "$3" > "$out"\n'
+                'out=${KCONFIG_CONFIG:-.config}\ntest "$1" = -m\ncat "$2" "$3" "$4" > "$out"\n'
             )
             module = stage / "lib/modules" / release / "kernel/drivers/gpu/drm/gma500/poulsback.ko"
             module.parent.mkdir(parents=True)

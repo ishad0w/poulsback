@@ -117,7 +117,7 @@ struct work_struct {
     void (*function)(struct work_struct *);
 };
 #define DECLARE_WORK(name, callback) struct work_struct name = {callback}
-#define system_unbound_wq ((void *)1)
+#define system_dfl_wq ((void *)1)
 static void queue_work(void *queue, struct work_struct *work)
 {
     assert(queue && work);

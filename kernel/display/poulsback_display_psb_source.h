@@ -4,6 +4,7 @@
 #ifndef POULSBACK_DISPLAY_PSB_SOURCE_H
 #define POULSBACK_DISPLAY_PSB_SOURCE_H
 #include <linux/types.h>
+#include "poulsback_compat.h"
 struct drm_atomic_state;
 struct drm_crtc;
 struct drm_crtc_state;

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 
 #include "poulsback_bo.h"
+#include "poulsback_compat.h"
 #include "poulsback_engine.h"
 #include "poulsback_errsite.h"
 #include "poulsback_file.h"
@@ -12,6 +13,7 @@
 #include "poulsback_mk.h"
 #include "poulsback_overlap.h"
 #include "poulsback_regtable.h"
+#include "poulsback_sched_compat.h"
 #include "poulsback_sgx_regs.h"
 #include "poulsback_teardown.h"
 #include "poulsback_twod.h"
@@ -37,7 +39,6 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
-#include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/mm.h>
@@ -310,7 +311,7 @@ struct poulsback_engine {
 	u32 dpm_id, dpm_next;
 	spinlock_t fence_lock;
 	/* 2D jobs pushed waiting on another context's fence and not yet run or freed, under
-	 * twod_limit_lock with sched2d's hw_submission_limit they bound. */
+	 * twod_limit_lock with sched2d's bound on running jobs. */
 	spinlock_t twod_limit_lock;
 	u32 twod_blocked;
 	/* 3D fences on fence_context, 2D on the next: each scheduler's run_job
@@ -577,9 +578,9 @@ void poulsback_engine_metrics(struct seq_file *m)
 	seq_printf(m,
 		   "gpu.queue.3d_wait %u\ngpu.queue.ta %u\ngpu.queue.3d_ready %u\n"
 		   "gpu.queue.3d_raster %u\ngpu.queue.2d_wait %u\ngpu.queue.2d_run %u\n"
-		   "gpu.queue.hw_3d %d\ngpu.queue.hw_2d %d\n",
-		   wait3d, ta, ready, raster, wait2d, run2d, atomic_read(&e->sched.hw_rq_count),
-		   atomic_read(&e->sched2d.hw_rq_count));
+		   "gpu.queue.hw_3d %u\ngpu.queue.hw_2d %u\n",
+		   wait3d, ta, ready, raster, wait2d, run2d, poulsback_sched_running(&e->sched),
+		   poulsback_sched_running(&e->sched2d));
 	seq_printf(
 		m,
 		"gpu.wait3d_max %u\ngpu.ta_beside_ro %u\ngpu.oom_drains %u\ngpu.ro_beside_ta %u\n",
@@ -600,14 +601,13 @@ static bool engine_poll(struct poulsback_engine *e, struct engine_wait *w,
 	u32 spin = min(timeout_us, ENGINE_SPIN_US), ns;
 	u64 start = ktime_get_ns();
 	bool ok = done(e, arg);
-	if (!ok) {
-		w->late++;
-		if (read_poll_timeout_atomic(done, ok, ok, 0, spin, false, e, arg) &&
-		    timeout_us > spin) {
-			w->slept++;
-			(void)read_poll_timeout(done, ok, ok, ENGINE_SLEEP_US, timeout_us - spin,
-						false, e, arg);
-		}
+	w->late += !ok;
+	/* A sleep of 0 spins. Not read_poll_timeout_atomic: from 6.6 on it does not count the reads'
+	 * own time. */
+	if (!ok && read_poll_timeout(done, ok, ok, 0, spin, false, e, arg) && timeout_us > spin) {
+		w->slept++;
+		(void)read_poll_timeout(done, ok, ok, ENGINE_SLEEP_US, timeout_us - spin, false, e,
+					arg);
 	}
 	w->count++;
 	ns = ktime_get_ns() - start;
@@ -706,7 +706,7 @@ static void engine_qos_busy(struct poulsback_engine *e)
 /* Any context. */
 static void engine_qos_idle(struct poulsback_engine *e)
 {
-	mod_delayed_work(system_wq, &e->qos_relax, msecs_to_jiffies(ENGINE_QOS_IDLE_MS));
+	mod_delayed_work(system_percpu_wq, &e->qos_relax, msecs_to_jiffies(ENGINE_QOS_IDLE_MS));
 }
 
 static u32 engine_host_enable_mask(const struct poulsback_engine *e)
@@ -819,7 +819,7 @@ static void engine_qos_relax(struct work_struct *work)
 	engine_idle_off_note(e);
 	ms = engine_idle_off_ms(e);
 	if (ms > 0)
-		mod_delayed_work(system_wq, &e->power_work,
+		mod_delayed_work(system_percpu_wq, &e->power_work,
 				 msecs_to_jiffies(max(ms - ENGINE_QOS_IDLE_MS, 0)));
 }
 
@@ -1155,7 +1155,7 @@ static bool engine_recover_locked(struct poulsback_engine *e, int error)
 	engine_hang_note_locked(e, error, ENGINE_HANG_RECOVERING);
 	engine_retain_locked(e);
 	engine_lose_slots_locked(e);
-	queue_work(system_unbound_wq, &e->recover_work);
+	queue_work(system_dfl_wq, &e->recover_work);
 	return true;
 }
 
@@ -3029,12 +3029,13 @@ static void engine_irq_events(struct drm_device *dev, struct poulsback_engine *e
 			return;
 		}
 	}
-	if (job && (status1 & EV_TA_FINISHED) && !e->ta_ending &&
-	    engine_spm_finish_fits_locked(e)) {
+	if (job && (status1 & EV_TA_FINISHED) && !e->ta_ending) {
 		poulsback_transition(POULSBACK_TRANSITION_TA_END, job->serial,
 				     POULSBACK_TRANSITION_HOST);
-		engine_ta_flush_locked(e, job);
-		queue_work(e->wq, &e->ta_end_work);
+		if (engine_spm_finish_fits_locked(e)) {
+			engine_ta_flush_locked(e, job);
+			queue_work(e->wq, &e->ta_end_work);
+		}
 	}
 	job = e->raster_job;
 	if (!job || e->state != ENGINE_READY)
@@ -3970,7 +3971,7 @@ static void engine_ta_defer_locked(struct poulsback_engine *e, struct poulsback_
 	if (!e->ta_deferred++)
 		drm_info(
 			e->dev,
-			"GPU: a TA waits for the raster's end: the 3D's USSE did not drain in %u ms\n",
+			"GPU: a TA waits for the raster's end: the 3D's USSE did not drain in %llu ms\n",
 			ENGINE_WAIT_US / 1000U);
 	fits = poulsback_overlap_event(&e->ov, POULSBACK_OVERLAP_TA_DEFERRED,
 				       engine_joins_locked(e), engine_ro_locked(e), &st);
@@ -4140,15 +4141,15 @@ static void engine_clipped_done(struct dma_fence *prev, struct dma_fence_cb *cb)
 	dma_fence_signal_locked(container_of(cb, struct poulsback_job, clip_cb)->done);
 }
 
-/* sched2d's credit bound, under twod_limit_lock: 1 without a ready MK or while any pushed 2D job
- * waits on another context's fence, whichever context pushed last: a push of one client must not
- * lift another's blocked job's bound. drm_sched still runs a job only after its dependencies; the
- * bound decides how early poulsback-2d wakes. */
+/* sched2d's bound on running jobs, under twod_limit_lock: 1 without a ready MK or while any pushed
+ * 2D job waits on another context's fence, whichever context pushed last: a push of one client must
+ * not lift another's blocked job's bound. drm_sched still runs a job only after its dependencies;
+ * the bound decides how early poulsback-2d wakes. */
 static void engine_twod_limit_locked(struct poulsback_engine *e)
 {
 	bool one = !mk || (!e->mk.ready && !e->off) || e->twod_blocked;
 
-	WRITE_ONCE(e->sched2d.hw_submission_limit, one ? 1U : POULSBACK_MK_BUF_SLOTS);
+	poulsback_sched_bound(&e->sched2d, one ? 1U : POULSBACK_MK_BUF_SLOTS);
 }
 
 static void engine_twod_unblock(struct poulsback_engine *e, struct poulsback_job *job)
@@ -4303,6 +4304,9 @@ static struct dma_fence *engine_run_job(struct drm_sched_job *sched_job)
 	}
 	if (!fits && !job->held)
 		engine_hold_job_locked(e, job);
+	/* A job that took no slot has no completion to queue the idle work engine_qos_busy cancelled. */
+	if (failed || job->held)
+		engine_qos_idle(e);
 	/* A lost job's fence signalled at once, out of order: never a clipped job's predecessor. */
 	if (job->twod && !job->held && !failed)
 		WRITE_ONCE(e->last2d, done);
@@ -4363,7 +4367,6 @@ static struct dma_fence *engine_run_job(struct drm_sched_job *sched_job)
 static enum drm_gpu_sched_stat engine_timedout_job(struct drm_sched_job *sched_job)
 {
 	struct poulsback_job *job = container_of(sched_job, struct poulsback_job, base);
-	struct drm_gpu_scheduler *sched = sched_job->sched;
 	struct poulsback_engine *e = READ_ONCE(engine);
 	bool waits = false, known;
 	if (e) {
@@ -4379,14 +4382,7 @@ static enum drm_gpu_sched_stat engine_timedout_job(struct drm_sched_job *sched_j
 	 * keeping a held job's references. After a HOLD nothing is freed. */
 	if (!waits && !known && e)
 		known = !engine_spm_timeout(e, job) || READ_ONCE(e->state) != ENGINE_WEDGED;
-	if (waits || known) {
-		spin_lock(&sched->job_list_lock);
-		list_add(&sched_job->list, &sched->pending_list);
-		spin_unlock(&sched->job_list_lock);
-		/* its done fence may have woken the thread while it was off the list */
-		wake_up_interruptible(&sched->wake_up_worker);
-	}
-	return DRM_GPU_SCHED_STAT_NOMINAL;
+	return waits || known ? poulsback_sched_requeue(sched_job) : DRM_GPU_SCHED_STAT_RESET;
 }
 
 static void engine_free_job(struct drm_sched_job *sched_job)
@@ -4680,25 +4676,17 @@ static int engine_alloc(struct poulsback_engine *e)
 	spin_lock_init(&e->fence_lock);
 	spin_lock_init(&e->twod_limit_lock);
 	e->fence_context = dma_fence_context_alloc(2);
-	ret = drm_sched_init(&e->sched, &(struct drm_sched_init_args){
-						.ops = &engine_sched_ops,
-						.credit_limit = POULSBACK_OVERLAP_JOBS_3D,
-						.timeout = msecs_to_jiffies(ENGINE_JOB_TIMEOUT_MS),
-						.name = "poulsback",
-						.dev = e->dev->dev,
-					});
+	ret = poulsback_sched_init(&e->sched, &engine_sched_ops, POULSBACK_OVERLAP_JOBS_3D,
+				   msecs_to_jiffies(ENGINE_JOB_TIMEOUT_MS), "poulsback",
+				   e->dev->dev);
 	if (ret)
 		goto qos;
-	ret = drm_sched_init(
-		&e->sched2d,
-		&(struct drm_sched_init_args){.ops = &engine_sched_ops,
-					      .credit_limit = mk ? POULSBACK_MK_BUF_SLOTS : 1,
-					      .timeout = msecs_to_jiffies(ENGINE_JOB_TIMEOUT_MS),
-					      .name = "poulsback-2d",
-					      .dev = e->dev->dev});
+	ret = poulsback_sched_init(&e->sched2d, &engine_sched_ops, mk ? POULSBACK_MK_BUF_SLOTS : 1,
+				   msecs_to_jiffies(ENGINE_JOB_TIMEOUT_MS), "poulsback-2d",
+				   e->dev->dev);
 	if (!ret)
 		return 0;
-	drm_sched_fini(&e->sched);
+	poulsback_sched_fini(&e->sched, true);
 qos:
 	cpu_latency_qos_remove_request(&e->cpu_qos);
 queues:
@@ -4973,7 +4961,9 @@ static void engine_recover_work(struct work_struct *work)
 	flush_workqueue(e->wq2d);
 	mutex_lock(&e->power_lock);
 	irq = sgx535_engine_irq_lock();
-	if (WARN_ON(e->state != ENGINE_RECOVERING)) {
+	if (e->state != ENGINE_RECOVERING) {
+		/* A quiesce at its limit may put a new loss in HOLD before this work runs. */
+		WARN_ON(e->state != ENGINE_WEDGED);
 		sgx535_engine_irq_unlock(irq);
 		mutex_unlock(&e->power_lock);
 		wake_up_all(&e->recover_wait);
@@ -5079,7 +5069,7 @@ static void engine_power_work(struct work_struct *work)
 	/* A job between its slots (start_work, twod_work) is in no slot, but its scheduler counts it until
 	 * its hardware fence signals. */
 	if (e->off || e->power_closed || e->state != ENGINE_READY || engine_busy_locked(e) ||
-	    atomic_read(&e->sched.hw_rq_count) || atomic_read(&e->sched2d.hw_rq_count) ||
+	    poulsback_sched_running(&e->sched) || poulsback_sched_running(&e->sched2d) ||
 	    engine_idle_off_ms(e) <= 0 || engine_hp_failed) {
 		sgx535_engine_irq_unlock(irq);
 		goto unlock;
@@ -5317,8 +5307,8 @@ static struct poulsback_teardown_engine engine_teardown_state(struct poulsback_e
 
 static void engine_unpark(struct poulsback_engine *e)
 {
-	kthread_unpark(e->sched.thread);
-	kthread_unpark(e->sched2d.thread);
+	poulsback_sched_unpark(&e->sched);
+	poulsback_sched_unpark(&e->sched2d);
 }
 
 static enum poulsback_teardown_refusal engine_drain_state(struct poulsback_engine *e)
@@ -5336,46 +5326,26 @@ static enum poulsback_teardown_refusal engine_drain_state(struct poulsback_engin
 		s = engine_teardown_state(e);
 	}
 	r = poulsback_teardown_drained(&s);
-	if (!r && (atomic_read(&e->sched.hw_rq_count) || atomic_read(&e->sched2d.hw_rq_count)))
+	if (!r && (poulsback_sched_running(&e->sched) || poulsback_sched_running(&e->sched2d)))
 		r = POULSBACK_TEARDOWN_BUSY;
 	return r;
 }
 
-/* With SCHED's thread parked: frees the finished jobs at the head of its pending list, as the thread
- * would, and starts the 2 s of the next. The timeout judges the head alone, so a finished job left
- * there would hide a hung one behind it. */
+/* Frees SCHED's finished jobs and starts the 2 s of the next. The timeout judges the head alone, so
+ * a finished job left there would hide a hung one behind it. */
 static void engine_drain_reap(struct drm_gpu_scheduler *sched)
 {
-	struct drm_sched_job *job;
-	bool freed = false;
-
-	for (;;) {
-		spin_lock(&sched->job_list_lock);
-		job = list_first_entry_or_null(&sched->pending_list, struct drm_sched_job, list);
-		if (job && !dma_fence_is_signaled(&job->s_fence->finished))
-			job = NULL;
-		if (job) {
-			list_del_init(&job->list);
-			/* its timer must not expire on the next job */
-			cancel_delayed_work(&sched->work_tdr);
-		}
-		spin_unlock(&sched->job_list_lock);
-		if (!job)
-			break;
-		engine_free_job(job);
-		freed = true;
-	}
-	if (freed)
+	if (poulsback_sched_reap(sched))
 		drm_sched_resume_timeout(sched, msecs_to_jiffies(ENGINE_JOB_TIMEOUT_MS));
 }
 
-/* Changes only where a job's 2 s start again: with both threads parked no job starts, so the counts
+/* Changes only where a job's 2 s start again: with both schedulers parked no job starts, so the counts
  * only fall, at each job's end; a split scene's render gives its job another 2 s
  * (engine_spm_end). */
 static u32 engine_drain_mark(const struct poulsback_engine *e)
 {
-	return READ_ONCE(e->partials) - (u32)atomic_read(&e->sched.hw_rq_count) -
-	       (u32)atomic_read(&e->sched2d.hw_rq_count);
+	return READ_ONCE(e->partials) - poulsback_sched_running(&e->sched) -
+	       poulsback_sched_running(&e->sched2d);
 }
 
 /* Parks both schedulers and waits for the jobs in the engine; those still queued in their entities
@@ -5399,8 +5369,8 @@ static int engine_quiesce(struct drm_device *dev, bool sleep)
 		ret = POULSBACK_ERRSITE(-EBUSY);
 		goto unlock;
 	}
-	kthread_park(e->sched.thread);
-	kthread_park(e->sched2d.thread);
+	poulsback_sched_park(&e->sched);
+	poulsback_sched_park(&e->sched2d);
 	mark = engine_drain_mark(e);
 	start = moved = ktime_get_ns();
 	for (;;) {
@@ -5605,8 +5575,8 @@ static u32 engine_free_memory(struct poulsback_engine *e)
 static void engine_stop(struct poulsback_engine *e, bool release)
 {
 	unsigned long irq;
-	drm_sched_fini(&e->sched);
-	drm_sched_fini(&e->sched2d);
+	poulsback_sched_fini(&e->sched, release);
+	poulsback_sched_fini(&e->sched2d, release);
 	flush_work(&e->recover_work); /* a recovery programs host enables: before the unbind */
 	irq = sgx535_engine_irq_lock();
 	sgx535_engine_irq_unbind_executor_locked(e->dev);
@@ -5815,6 +5785,20 @@ void poulsback_engine_twod_prepare_push(struct poulsback_engine *e, struct pouls
 bool poulsback_engine_mk_enabled(const struct poulsback_engine *e)
 {
 	return mk && e->mk.enabled;
+}
+
+bool poulsback_engine_vm_lost(const struct poulsback_engine *e, const struct poulsback_vm *vm)
+{
+	unsigned long irq;
+	bool lost;
+
+	/* A hold marks the space before it lists it, and never clears the mark. */
+	if (!poulsback_vm_held(vm))
+		return false;
+	irq = sgx535_engine_irq_lock();
+	lost = engine_recover_held_locked(e, vm);
+	sgx535_engine_irq_unlock(irq);
+	return lost;
 }
 
 void poulsback_engine_link_vm(struct poulsback_engine *e, struct poulsback_vm *vm)

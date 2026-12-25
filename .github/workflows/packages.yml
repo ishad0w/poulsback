@@ -16,6 +16,9 @@ on:
       - '!assets/**'
       - '!benchmark/**'
       - '!tests/**'
+      # Of the kernel series only the packaged one.
+      - '!kernel/linux/**'
+      - 'kernel/linux/6.1/**'
       - '!mkdocs.yml'
       - '!requirements-docs.txt'
       - '!quality-debts.txt'
@@ -23,6 +26,7 @@ on:
       - '!.github/pull_request_template.md'
       - '!.github/workflows/check.yml'
       - '!.github/workflows/docs.yml'
+      - '!.github/workflows/kernel-series.yml'
       - '!.github/workflows/pr-title.yml'
   workflow_dispatch:
 

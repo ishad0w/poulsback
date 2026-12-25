@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-/* Executes ASLE publication, teardown and backlight requests from kernel/linux/6.1/gma500.patch. */
+/* Executes ASLE publication, teardown and backlight requests from a series' gma500.patch. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -45,10 +45,22 @@ struct backlight_device {
 struct drm_psb_private {
     struct drm_device dev;
     struct psb_intel_opregion opregion;
+    unsigned int irqmask_lock;
     bool backlight_uncontrolled;
     int backlight_level;
     struct backlight_device *backlight_device;
 };
+#define spin_lock_irqsave(l, f)                                                                    \
+    do {                                                                                           \
+        assert(!*(l));                                                                             \
+        *(l) = 1;                                                                                  \
+        (f) = 1;                                                                                   \
+    } while (0)
+#define spin_unlock_irqrestore(l, f)                                                               \
+    do {                                                                                           \
+        assert(*(l) && (f) == 1);                                                                  \
+        *(l) = 0;                                                                                  \
+    } while (0)
 static bool gate_closed;
 static unsigned int users;
 static int gma_display_get(struct drm_device *dev)
@@ -86,11 +98,11 @@ static struct drm_psb_private *to_drm_psb_private(struct drm_device *d)
 {
     return d->priv;
 }
+static unsigned int pipes_enabled;
 static void gma_enable_pipestat(struct drm_psb_private *p, int pipe, int flag)
 {
-    (void)p;
-    (void)pipe;
-    (void)flag;
+    assert(p->irqmask_lock && flag == PIPE_LEGACY_BLC_EVENT_ENABLE);
+    pipes_enabled |= 1U << pipe;
 }
 static void unregister_acpi_notifier(int *n)
 {
@@ -128,7 +140,7 @@ int main(void)
     active_asle = &a;
     expected_ardy = 0;
     psb_intel_opregion_enable_asle(&d);
-    assert(a.ardy == 1);
+    assert(a.ardy == 1 && pipes_enabled == 3 && !p.irqmask_lock);
     /* The firmware booted again before a hibernation image came back. */
     const u32 technologies = a.tche;
     a = (struct opregion_asle){0};

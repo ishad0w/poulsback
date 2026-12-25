@@ -16,6 +16,7 @@
   },
   "config": "config/i686-pae.config",
   "config_base": "config/debian-6.1.0-54-686-pae.config",
+  "config_common": "config/common.fragment",
   "config_fragment": "config/i686-pae.fragment",
   "stack_policy": {
     "schema": "poulsback-kernel-stack-policy-v1",

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* tools/check-display-gtt.py compiles the installed oaktrail_device.c PM
+/* tools/check-display-gtt.py compiles the installed oaktrail_device.c power
  * bodies with PCI, port, MMIO and panel models. */
 #include <assert.h>
 #include <errno.h>
@@ -58,8 +58,9 @@ struct mutex {
 struct drm_psb_private {
     struct drm_device dev;
     struct psb_save_area regs;
-    u32 apm_reg, ospm_base;
+    u32 apm_reg, ospm_base, apm_sts_load;
     u16 apm_base;
+    void *backlight_device;
     bool iLVDS_enable, is_lvds_on;
     struct mutex poulsback_island_lock;
     const struct psb_ops *ops;
@@ -94,6 +95,7 @@ static struct {
     unsigned int pipe_b_stops;
     bool backlight_lit, config_error, cfg_locked, stall_port, stall_panel, dsm_fail;
     bool pipe_b_stuck;
+    unsigned int pwm_switches, teardowns;
     /* The ports the PUnit decodes (the bases it reports unless a test moves them). */
     u16 apm_port, ospm_port;
     char line[256];
@@ -337,6 +339,24 @@ static void poulsback_hdmi_pipe_stop(struct drm_device *dev)
 #define PSB_WVDC32(value, reg) vdc_write(dev_priv, (value), (reg))
 #define PSB_RSGX32(reg) sgx_read(dev_priv, (reg))
 #define PSB_WSGX32(value, reg) sgx_write(dev_priv, (value), (reg))
+/* backlight.c's PWM switch, and the two teardowns that end the chip's. */
+static void gma_backlight_enable(struct drm_device *dev)
+{
+    model.pwm_switches++;
+    backlight(dev, true);
+}
+static void gma_backlight_disable(struct drm_device *dev)
+{
+    model.pwm_switches++;
+    backlight(dev, false);
+}
+static void poulsback_hdmi_teardown(struct drm_device *dev)
+{
+    CHECK(dev == &owner.dev);
+    model.teardowns++;
+}
+#define gma_intel_teardown_gmbus poulsback_hdmi_teardown
+#define dev_warn(device, ...) drm_warn(&owner.dev, __VA_ARGS__)
 #include "oaktrail-pm.current.inc"
 
 /* oaktrail_lvds.c's DPMS power step over the same panel model. */
@@ -344,7 +364,7 @@ struct gma_encoder;
 struct psb_ops {
     void (*lvds_bl_power)(struct drm_device *dev, bool on);
 };
-static const struct psb_ops lvds_ops = {.lvds_bl_power = backlight};
+static const struct psb_ops lvds_ops = {.lvds_bl_power = oaktrail_lvds_bl_power};
 static bool gma_power_begin(struct drm_device *dev, bool force)
 {
     CHECK(dev == &owner.dev && force);
@@ -756,6 +776,92 @@ static void power_failures(void)
     CHECK(oaktrail_power_down(&owner.dev) == -ENODEV && model.port_reads == reads);
 }
 
+/* The video decoder's island switches alone, under the islands' lock; a unit without the
+ * PUnit's port is left as it is. */
+static void video_island(void)
+{
+    reset(true);
+    oaktrail_power_bases(&owner.dev);
+    const u32 others = model.apm_cmd & ~PSB_PWRGT_VID_DEC_MASK;
+    const unsigned int taken = owner.poulsback_island_lock.taken;
+    CHECK(!oaktrail_msvdx_power(&owner.dev, false) &&
+          model.apm_cmd == (others | PSB_PWRGT_VID_DEC_MASK));
+    CHECK(!oaktrail_msvdx_power(&owner.dev, true) && model.apm_cmd == others);
+    CHECK(owner.poulsback_island_lock.taken == taken + 2 && !owner.poulsback_island_lock.held);
+    model.stall_port = true;
+    CHECK(oaktrail_msvdx_power(&owner.dev, false) == -ETIMEDOUT);
+    owner.apm_base = 0;
+    const unsigned int writes = model.port_writes;
+    CHECK(!oaktrail_msvdx_power(&owner.dev, true) && model.port_writes == writes);
+}
+
+/* The load turns the SGX unit's clocks on and records which islands the firmware left off (a set
+ * status bit) before it cuts the video ones. The teardown powers those again unless both were off,
+ * and the graphics island, which the engine's sleep may have cut, unless it was off too. A status
+ * of all ones is unknown: at load the islands count as on, at the teardown graphics stays. */
+static void islands_load_to_teardown(void)
+{
+    static const u32 loads[] = {0, PSB_PWRGT_VID_ENC_MASK, VIDEO};
+    for (unsigned int i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
+        reset(true);
+        model.apm_status = loads[i];
+        model.apm_cmd = 0x700 | loads[i];
+        oaktrail_init_pm(&owner.dev);
+        CHECK(owner.apm_sts_load == loads[i] && model.apm_status == VIDEO && !model.warns);
+        CHECK(model.clock_writes == 1 && model.clock_offset == PSB_CR_CLKGATECTL);
+        model.apm_status |= PSB_PWRGT_GFX_MASK;
+        model.apm_cmd |= PSB_PWRGT_GFX_MASK;
+        model.teardowns = 0;
+        oaktrail_teardown(&owner.dev);
+        CHECK(model.apm_status == (loads[i] == VIDEO ? VIDEO : 0));
+        CHECK((model.apm_cmd & ~APM_ISLANDS) == 0x700 && model.teardowns == 2 && !model.warns);
+    }
+    static const struct {
+        u32 load, status, after;
+    } teardowns[] = {
+        {PSB_PWRGT_GFX_MASK | VIDEO, PSB_PWRGT_GFX_MASK | VIDEO, PSB_PWRGT_GFX_MASK | VIDEO},
+        {PSB_PWRGT_GFX_MASK, PSB_PWRGT_GFX_MASK | VIDEO, PSB_PWRGT_GFX_MASK},
+        {U32_MAX, PSB_PWRGT_GFX_MASK | VIDEO, 0},
+        {VIDEO, U32_MAX, U32_MAX},
+    };
+    for (unsigned int i = 0; i < sizeof(teardowns) / sizeof(teardowns[0]); i++) {
+        reset(true);
+        oaktrail_power_bases(&owner.dev);
+        owner.apm_sts_load = teardowns[i].load;
+        model.apm_status = teardowns[i].status;
+        model.apm_cmd = 0x700 | (teardowns[i].status & APM_ISLANDS);
+        oaktrail_teardown(&owner.dev);
+        CHECK(model.apm_status == teardowns[i].after && !model.warns);
+    }
+    /* No usable ports: no island is touched, the rest is still torn down. */
+    reset(true);
+    model.apm_base = 0;
+    oaktrail_init_pm(&owner.dev);
+    CHECK(owner.apm_sts_load == U32_MAX && !owner.apm_base);
+    model.teardowns = 0;
+    oaktrail_teardown(&owner.dev);
+    CHECK(!model.port_writes && model.teardowns == 2);
+}
+
+/* The panel's backlight goes through the firmware's method, else through the PWM the driver
+ * registered, else it is left as it is. */
+static void backlight_switch(void)
+{
+    reset(true);
+    model.pwm_switches = 0;
+    owner.backlight_device = &owner;
+    oaktrail_lvds_bl_power(&owner.dev, false);
+    CHECK(!model.backlight_lit && !model.pwm_switches);
+    model.dsm_fail = true;
+    oaktrail_lvds_bl_power(&owner.dev, true);
+    CHECK(model.backlight_lit && model.pwm_switches == 1);
+    oaktrail_lvds_bl_power(&owner.dev, false);
+    CHECK(!model.backlight_lit && model.pwm_switches == 2);
+    owner.backlight_device = NULL;
+    oaktrail_lvds_bl_power(&owner.dev, true);
+    CHECK(!model.backlight_lit && model.pwm_switches == 2);
+}
+
 /* Without the backlight method the panel sequence still runs. */
 static void backlight_dsm_missing(void)
 {
@@ -830,6 +936,9 @@ int main(void)
     other_board_cycle(false, true);
     save_unreadable();
     power_failures();
+    video_island();
+    islands_load_to_teardown();
+    backlight_switch();
     backlight_dsm_missing();
     panel_restore_failure(false);
     panel_restore_failure(true);

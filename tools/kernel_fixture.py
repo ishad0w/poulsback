@@ -13,11 +13,13 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = ROOT / "kernel/linux/6.1/sources.lock.json"
-PATCH = ROOT / "kernel/linux/6.1/gma500.patch"
+sys.path.insert(0, str(ROOT / "tools"))
+import kernel_source  # noqa: E402
+
 GMA500 = "drivers/gpu/drm/gma500"
 # Comments, string and character literals: their braces are not the code's.
 UNCODE = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
@@ -74,11 +76,30 @@ def command(argv, directory, name, stdout_path=None):
     return row
 
 
-def stage_sources(source, output):
-    """The locked Linux files of SOURCE ({relative: identity}), each checked against the lock,
+def source_series(source):
+    """The kernel series of the Linux tree SOURCE, as its Makefile names it."""
+    makefile = (source / "Makefile").read_text()
+    return ".".join(re.findall(r"(?m)^(?:VERSION|PATCHLEVEL) = (\d+)$", makefile))
+
+
+def series_number(series):
+    """SERIES as a fixture's LINUX_SERIES: 6.12 is 612."""
+    major, minor = map(int, series.split("."))
+    return major * 100 + minor
+
+
+def series_inputs(series):
+    """The source lock and the gma500 patch of SERIES."""
+    directory = kernel_source.series_directory(series)
+    return directory / "sources.lock.json", directory / "gma500.patch"
+
+
+def stage_sources(source, output, series):
+    """The Linux files of SOURCE that SERIES locks ({relative: identity}), each checked against the lock,
     the gma500 ones copied to OUTPUT/linux and the integration patch applied there."""
+    lock, integration = series_inputs(series)
     selected = {}
-    for relative, expected in json.loads(LOCK.read_bytes())["linux_source_files"].items():
+    for relative, expected in json.loads(lock.read_bytes())["linux_source_files"].items():
         path = source / relative
         if path.resolve(strict=True) != path:
             raise ValueError("Symlinked Linux input: " + relative)
@@ -93,7 +114,7 @@ def stage_sources(source, output):
         if str(path.parent) == GMA500:
             shutil.copyfile(source / relative, stage / path.name)
     patch = ["/usr/bin/patch", "--batch", "--fuzz=0", "--no-backup-if-mismatch", "-p1"]
-    return selected, stage, command([*patch, "-i", str(PATCH)], stage, "patch")
+    return selected, stage, command([*patch, "-i", str(integration)], stage, "patch")
 
 
 def item(text, pattern, name):

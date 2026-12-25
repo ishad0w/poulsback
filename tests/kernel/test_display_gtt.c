@@ -102,6 +102,7 @@ struct drm_device {
     struct {
         struct drm_crtc *crtc_list;
         struct drm_encoder *encoder_list;
+        bool poll_running;
     } mode_config;
 };
 struct drm_plane;
@@ -363,7 +364,7 @@ static int allocate_resource(struct resource *root, struct resource *r, resource
     if (align)
         begin = (begin + align - 1) & ~(align - 1);
     if (!size || begin > end || size - 1 > end - begin)
-        return -ENOSPC;
+        return -EBUSY;
     r->start = begin;
     r->end = begin + size - 1;
     if (allocations_tracked)
@@ -648,8 +649,15 @@ static void spank_pause(unsigned long us)
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define SZ_256K 0x40000U
 #define SZ_32M 0x2000000U
+struct drm_client_dev {
+    struct drm_device *dev;
+    struct drm_file *file;
+};
 struct drm_fb_helper {
     struct drm_device *dev;
+    struct fb_info *info;
+    struct drm_framebuffer *fb;
+    struct drm_client_dev client;
 };
 struct drm_fb_helper_surface_size {
     u32 surface_width, surface_height, surface_bpp, surface_depth;
@@ -664,7 +672,8 @@ struct psb_gem_object {
     struct drm_gem_object base;
     bool stolen;
 };
-static struct psb_gem_object gem_objects[4];
+static bool console_allocate; /* the console's backing comes from the GTT */
+static struct psb_gem_object gem_objects[5];
 static size_t gem_objects_used;
 static bool IS_ERR(const void *p)
 {
@@ -679,6 +688,12 @@ static struct psb_gem_object *psb_gem_create(struct drm_device *dev, u64 size, c
 {
     struct psb_gem_object *pobj;
     int ret;
+#if LINUX_SERIES >= 606
+    if (!console_allocate)
+        return size > to_drm_psb_private(dev)->vram_stolen_size
+                   ? (struct psb_gem_object *)(intptr_t)-EBUSY
+                   : &gem_objects[0];
+#endif
     CHECK(gem_objects_used < sizeof(gem_objects) / sizeof(gem_objects[0]));
     pobj = &gem_objects[gem_objects_used++];
     ret = psb_gtt_allocate_resource(to_drm_psb_private(dev), &pobj->resource, name, size, align,
@@ -687,7 +702,7 @@ static struct psb_gem_object *psb_gem_create(struct drm_device *dev, u64 size, c
 }
 #include "console-stolen.current.inc"
 static u32 console_bpp;
-static bool console_allocate; /* psbfb_create's backing, as fbdev allocates it */
+#if LINUX_SERIES < 606
 static int psbfb_create(struct drm_fb_helper *helper, struct drm_fb_helper_surface_size *size)
 {
     CHECK(helper && size);
@@ -697,6 +712,96 @@ static int psbfb_create(struct drm_fb_helper *helper, struct drm_fb_helper_surfa
                             : 0;
 }
 #include "display-join.current.inc"
+#else
+/* The console's probe up to its buffer (fbdev.c). */
+struct fb_info;
+struct drm_framebuffer;
+struct drm_file;
+struct drm_client_buffer;
+struct drm_format_info {
+    u32 bpp;
+};
+#define DRM_FORMAT_MOD_LINEAR 0
+#define SZ_64 64U
+__attribute__((unused)) static u32 drm_mode_legacy_fb_format(u32 bpp, u32 depth)
+{
+    CHECK((bpp == 32 && depth == 24) || (bpp == 16 && depth == 16));
+    return bpp;
+}
+__attribute__((unused)) static const struct drm_format_info *
+drm_get_format_info(struct drm_device *dev, u32 format, u64 modifier)
+{
+    static struct drm_format_info info;
+    CHECK(dev && !modifier);
+    info.bpp = format;
+    return &info;
+}
+__attribute__((unused)) static u64 drm_format_info_min_pitch(const struct drm_format_info *info,
+                                                             int plane, unsigned int width)
+{
+    CHECK(!plane);
+    return DIV_ROUND_UP((u64)width * info->bpp, 8);
+}
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#include "display-join.current.inc"
+#pragma GCC diagnostic pop
+static int psbfb_probe(struct drm_fb_helper *helper, struct drm_fb_helper_surface_size *size)
+{
+    int ret = console_probe(helper, size);
+    console_bpp = size->surface_bpp;
+    return ret;
+}
+#endif
+
+/* /dev/fb0's mapping: its fault maps every page of the area from the console's first one, so an
+ * area past the console's buffer would name the stolen memory and the GTT's table behind it. */
+struct vm_area_struct {
+    unsigned long vm_start, vm_end, vm_pgoff, vm_flags;
+    const void *vm_ops;
+    void *vm_private_data;
+};
+struct fb_info {
+    struct {
+        u32 smem_len;
+    } fix;
+    void *par;
+};
+#define PAGE_ALIGN(x) ALIGN((unsigned long)(x), PAGE_SIZE)
+#define VM_IO 1UL
+#define VM_MIXEDMAP 2UL
+#define VM_DONTEXPAND 4UL
+#define VM_DONTDUMP 8UL
+#if LINUX_SERIES >= 606
+#define psb_fbdev_fb_mmap console_mmap
+static const int psb_fbdev_vm_ops;
+static void vm_flags_set(struct vm_area_struct *vma, unsigned long flags)
+{
+    vma->vm_flags |= flags;
+}
+#else
+#define psbfb_mmap console_mmap
+static const int psbfb_vm_ops;
+#endif
+#include "console-mmap.current.inc"
+static void console_mapping(void)
+{
+    struct drm_fb_helper helper = {0};
+    struct fb_info info = {{3 * PAGE_SIZE - 64}, &helper};
+    static const struct {
+        unsigned long pages, pgoff;
+        int ret;
+    } rows[] = {{1, 0, 0}, {3, 0, 0}, {4, 0, -EINVAL}, {0x40000, 0, -EINVAL}, {1, 1, -EINVAL}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        struct vm_area_struct vma = {.vm_start = 0x10000000UL, .vm_pgoff = rows[i].pgoff};
+
+        vma.vm_end = vma.vm_start + rows[i].pages * PAGE_SIZE;
+        CHECK(console_mmap(&info, &vma) == rows[i].ret && !vma.vm_ops == !!rows[i].ret);
+    }
+}
 
 static void display_geometry(void)
 {
@@ -744,7 +849,8 @@ static void display_pitch_join(void)
         u32 width, height;
     } panels[] = {{1024, 600}, {1366, 768}, {1600, 768}};
     static const u32 padded_widths[] = {848, 1360, 1680};
-    static struct drm_fb_helper helper = {&owner.dev};
+    static struct drm_fb_helper helper = {.dev = &owner.dev, .client = {&owner.dev, NULL}};
+    owner.dev.dev = &host_pci.dev;
     for (size_t i = 0; i < sizeof(panels) / sizeof(panels[0]); i++) {
         const u32 width = panels[i].width, height = panels[i].height;
         const u32 pitch = console_pitch(width, 32);
@@ -818,7 +924,7 @@ static void display_windows(void)
                 owner.gtt.stolen_size = (u32)(bytes - (POULSBACK_DISPLAY_WINDOW - PAGE_SIZE));
                 CHECK(psb_gtt_allocate_resource(&owner, &window, "window", POULSBACK_DISPLAY_WINDOW,
                                                 POULSBACK_DISPLAY_SLOT_ALIGN, false,
-                                                &offset) == -ENOSPC);
+                                                &offset) == -EBUSY);
                 CHECK(!window.start && !window.end && !offset);
             }
             release_owner();
@@ -888,7 +994,6 @@ static void panel_write(u32 where, u32 value)
 #define to_gma_encoder(encoder) container_of(encoder, struct gma_encoder, base)
 #define drm_for_each_encoder(encoder, dev)                                                         \
     for ((encoder) = (dev)->mode_config.encoder_list; (encoder); (encoder) = (encoder)->next)
-#define dev_info(...) message(__VA_ARGS__)
 #define usleep_range(min, max) panel_sleep(min)
 static bool gma_power_begin(struct drm_device *dev, bool force)
 {
@@ -1504,15 +1609,21 @@ static void stolen_probe_bounds(void)
           written == aperture >> PAGE_SHIFT && written == capacity);
     release_owner();
 }
+/* drm_probe_helper.c: poll_enable queues the connector poll unless poll_running is set, which a
+ * probe sets. Linux 6.1's poll_disable does not clear it. */
 static void drm_kms_helper_poll_disable(struct drm_device *dev)
 {
     CHECK(dev == &owner.dev);
     sleep_model.poll_disables++;
+    if (LINUX_SERIES >= 606)
+        dev->mode_config.poll_running = false;
 }
 static void drm_kms_helper_poll_enable(struct drm_device *dev)
 {
-    CHECK(dev == &owner.dev);
+    /* Left set on 6.1, so that no poll runs after a sleep. */
+    CHECK(dev == &owner.dev && dev->mode_config.poll_running == (LINUX_SERIES < 606));
     sleep_model.poll_enables++;
+    dev->mode_config.poll_running = true;
 }
 static int poulsback_engine_sleep_prepare(struct drm_device *dev)
 {
@@ -1873,6 +1984,10 @@ static char duplicated_state;
 static struct drm_crtc_state kept_crtc;
 #define for_each_new_crtc_in_state(state, crtc, new_state, i)                                      \
     for ((void)(state), (void)(crtc = NULL), (new_state) = &kept_crtc, (i) = 0; (i) < 1; (i)++)
+#if LINUX_SERIES >= 703
+#define drm_atomic_commit drm_atomic_state
+#define drm_atomic_commit_put drm_atomic_state_put
+#endif
 static struct drm_atomic_state *drm_atomic_helper_suspend(struct drm_device *dev)
 {
     /* A commit takes a display user: the gate must be open. */
@@ -2273,15 +2388,16 @@ static void display_finish_budget(void)
  * its stolen pages (psb_modeset_init), on Poulsbo and Oak Trail alike, before psbfb_probe sizes
  * the console against all of stolen memory and psbfb_create allocates it there. 32 bpp needs
  * the console beside the cursors; a console that fits stolen memory but not beside them gets
- * no buffer at all (no 16 bpp retry); below that 16 bpp, whose typed shows display_pitch_join
- * refuses; below 16 bpp beside the cursors, no console. */
+ * no buffer at all before Linux 7.3 and 16 bpp from there on; below that 16 bpp, whose typed
+ * shows display_pitch_join refuses; below 16 bpp beside the cursors, no console. */
 static void console_stolen(void)
 {
     static const u32 panels[][2] = {
         {1024, 600}, {1280, 800}, {1366, 768}, {1600, 768}, {1920, 1080}};
-    static struct drm_fb_helper helper = {&owner.dev};
+    static struct drm_fb_helper helper = {.dev = &owner.dev, .client = {&owner.dev, NULL}};
     static const unsigned int chip_crtcs[] = {PSB_CRTC_CURSORS, OAKTRAIL_CRTC_CURSORS};
     const size_t count = sizeof(panels) / sizeof(panels[0]);
+    const bool retry = LINUX_SERIES >= 703;
     reset(256, 64);
     host_pci.resource[PSB_GATT_RESOURCE].start = 0xD0000000UL;
     host_pci.resource[PSB_GATT_RESOURCE].end = 0xD0000000UL + (256UL << 20) - 1;
@@ -2299,9 +2415,10 @@ static void console_stolen(void)
             unsigned long stolen;
             bool console;
             u32 bpp;
-        } rows[] = {{b32 + cursors, true, 32}, {b32 + cursors - PAGE_SIZE, false, 32},
-                    {b32, false, 32},          {b32 - PAGE_SIZE, true, 16},
-                    {b16 + cursors, true, 16}, {b16 + cursors - PAGE_SIZE, false, 16}};
+        } rows[] = {
+            {b32 + cursors, true, 32},     {b32 + cursors - PAGE_SIZE, retry, retry ? 16 : 32},
+            {b32, retry, retry ? 16 : 32}, {b32 - PAGE_SIZE, true, 16},
+            {b16 + cursors, true, 16},     {b16 + cursors - PAGE_SIZE, false, 16}};
         CHECK(b16 + cursors < b32 - PAGE_SIZE);
         for (size_t r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
             struct drm_fb_helper_surface_size size = {width, height, 32, 24};
@@ -2329,6 +2446,7 @@ static void sleep_prepared_for(unsigned int aperture_mb)
     jiffies = 0;
     unsigned int pages = aperture_mb / 4;
     reset(aperture_mb, pages);
+    owner.dev.mode_config.poll_running = true;
     sleep_model.stolen = 0x3f800000U;
     pgetbl = sleep_model.stolen + SZ_8M - (pages << PAGE_SHIFT);
     gmch = 0x30;
@@ -4167,6 +4285,7 @@ int main(int argc, char **argv)
     display_finish_budget();
     display_legacy_change();
     display_geometry();
+    console_mapping();
     display_pitch_join();
     console_stolen();
     display_windows();

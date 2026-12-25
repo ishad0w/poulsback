@@ -34,8 +34,9 @@ class Areas(unittest.TestCase):
     def test_every_entry_names_an_existing_path(self):
         for area, entry in PR.AREAS.items():
             for name in entry["paths"]:
-                path = ROOT / name
-                self.assertTrue(path.is_dir() if name.endswith("/") else path.is_file(), name)
+                found = list(ROOT.glob(name))
+                kind = Path.is_dir if name.endswith("/") else Path.is_file
+                self.assertTrue(found and all(map(kind, found)), name)
             self.assertRegex(entry["color"], r"^[0-9a-f]{6}$", area)
             self.assertLessEqual(len(entry["description"]), 100, area)  # GitHub's limit
 
@@ -43,7 +44,10 @@ class Areas(unittest.TestCase):
         for path, areas in {
             "kernel/engine/poulsback_engine.c": {"kernel"},
             "kernel/display/poulsback_hdmi.c": {"display"},
-            "kernel/linux/6.1/gma500.patch": {"kernel", "display"},
+            **{
+                path.relative_to(ROOT).as_posix(): {"kernel", "display"}
+                for path in (ROOT / "kernel/linux").glob("*/gma500.patch")
+            },
             "kernel/video/poulsback_video.c": {"video"},
             "include/poulsback/poulsback_pbs1.h": {"xorg", "video"},
             "docs/devices/netbooks/dell-inspiron-1210.md": {"devices"},

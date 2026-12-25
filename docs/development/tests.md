@@ -323,7 +323,8 @@ The console's stolen backing goes through the real resource call after both CRTC
 at load:
 
 - 32 bpp needs the console beside them;
-- one that fits stolen memory but not beside them gets no buffer (gma500 does not retry at 16 bpp);
+- one that fits stolen memory but not beside them gets no buffer up to Linux 6.18, and a 16 bpp one
+  from 7.3 on;
 - 16 bpp fails the same way below its own size beside them.
 
 The display window goes through the real resource call at aperture bases `0xC0000000`,
@@ -341,6 +342,7 @@ The same command also runs:
 - ASLE publication, teardown and backlight requests;
 - the stop of pipes that a power cut left lit;
 - Poulsbo's LVDS init with and without a panel mode, and Oak Trail's over its DDC buses;
+- the SDVO encoder's init with each of its steps failing in turn, and its VGA detection;
 - the takeover of the firmware framebuffer, only after the SGX identity gate.
 
 All of these display cases are CPU contract checks, not qualification of those physical panels.
@@ -426,6 +428,10 @@ Strict and UBSAN logs must be byte-identical to
 [`display-modeset.golden`](../../tests/kernel/display-modeset.golden); `--update-golden` rewrites
 it, and a changed golden is a reviewed hardware change with its prediction.
 
+Both fixtures take the locked source of any [kernel series](building.md#kernel-series) as
+`--linux-source`. The golden is one for all series:
+the display registers get the same sequence on each.
+
 The golden's `#` headings name every recorded scenario; the
 [kernel fixture page](../../tests/kernel/README.md#separate-checks-on-the-patched-linux-bodies)
 describes the rest, among them the SDVO encoder, GEM export, mmap and fault, and the FIFO underrun
@@ -482,13 +488,13 @@ required change, and its component guide defines the applicable interface or int
 | `clones` | windows of 50 tokens equal after identifiers and literals are normalized, counted per file as maximal regions; constant tables are skipped ([details](#clones-gate)) |
 | `size` | never fails: `check` reports a product file over 1,500 lines or a function over 200 |
 | `size-literals` | any unqualified hardware constant ([details](#size-literals-gate)) |
-| `vendor-strings` | a C string literal in `kernel/`, `src/`, `include/` or the added lines of `gma500.patch` that names the vendor driver, one hit per literal; comments, tests and docs are outside it, and the list holds no `vendor-strings` entry |
+| `vendor-strings` | a C string literal in `kernel/`, `src/`, `include/` or the added lines of any series' `gma500.patch` that names the vendor driver, one hit per literal; comments, tests and docs are outside it, and the list holds no `vendor-strings` entry |
 | `fs-pins` | a fragment shader in `tests/compiler/` that states a count (`instructions-at-most N`, `instructions-at-least N`, `waits-at-most N`, `alpha-dead-saves-at-least N` or `compare-marks MARKED PLAIN`, [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp)), or a vertex shader there that states `vertex-instructions-at-most N`, whose run of that fixture does not exit 0 ([details](#fs-pins-gate)) |
 | `stale` | a `poulsback_`/`sgx535_`/`POULSBACK_`/`SGX535_` name in a comment, document or JSON file, or a `name()` in a C comment, that no code, string or file defines; a backticked driver path that does not exist (the RE book `docs/re/` is exempt from the path rule) |
 | `dead` | a product function the real link drops: libgallium (the SDK's link line with this archive: members it never extracts count) and the DDX with `--gc-sections`, or a module function unreachable through relocations from the loader's sections (`.gnu.linkonce.this_module`, `__param`, tracepoints; metadata such as `__mcount_loc` lists code without calling it) |
 | `test-reach` | such a function a test names, or one a test-named such function reaches through the relocation graph (its hit names that caller, whose ENDS it takes) |
 | `never-runs` | a function those links keep but an LTO link of the component from its roots drops: the product's constant arguments make it unreachable (functions are told apart by name and file, so statics of one name in two files are two) |
-| `coverage` | a live product function (kept, and not `never-runs`) that no host suite executes (gcov; with `LINUX_SOURCE`, the display modeset fixture counts too) |
+| `coverage` | a live product function (kept, and not `never-runs`) that no host suite executes (gcov; with `LINUX_SOURCE`, the display fixtures count too) |
 
 ### Tools gate
 
@@ -635,11 +641,11 @@ reported as `ddx: load check: ... failed` with its stderr.
 Line coverage is printed (the [coverage reader](../../tools/coverage.py)'s `--report` writes
 it per file), never ratcheted, so deleting tested dead code never fails.
 
-`LINUX_SOURCE` (the locked Linux source) also runs the display modeset fixture
-(`tools/check-display-modeset.py`) under gcov, its log equal to the golden file. The bodies it
-extracts count by name for their project file, the patched gma500 ones for
-`kernel/linux/6.1/gma500.patch`; its lines are not reported. The list's coverage entries assume
-a checkpoint that passes both.
+`LINUX_SOURCE` (the locked Linux source) also runs the display fixtures under gcov:
+`tools/check-display-modeset.py`, its log equal to the golden file, and
+`tools/check-display-gtt.py`. The bodies they extract count by name for their project file, the
+patched gma500 ones for `kernel/linux/6.1/gma500.patch`; their lines are not reported. The list's
+coverage entries assume a checkpoint that passes `LINUX_SOURCE`.
 
 The Xorg PreInit fixture links under coverage through stand-ins for the VT entry
 and exit callbacks, which fail the fixture if PreInit ever calls them.
@@ -650,11 +656,11 @@ judged, because their objects' source paths are not mapped.
 DDX functions that host suites do not execute (among them the VT switch, DRI3 buffer sharing, EXA
 core drawing and Present vblank abort paths) are therefore tracked neither as debts nor as gaps.
 
-A live function that no host suite can reach may instead be a named exclusion,
-`COVERAGE_EXCLUSIONS` in `tools/coverage.py`, keyed `path:function` with its reason (the
-two tracepoint glue functions, which the host coverage fixtures do not reach).
+A live function that no host suite can reach, or whose test would only repeat its text, may instead
+be a named exclusion: `EXCLUDED` in `tools/coverage.py` lists them under their reasons.
 The gate counts an exclusion that is no longer live, or that a suite
 executes, as a hit, and refuses a coverage debt that names one, so the table cannot rot.
+`tests/project/test_quality.py` names every exclusion again: a new one shows in two places.
 
 `tests/project/test_quality.py` plants these, and each must fail its gate:
 
@@ -691,7 +697,7 @@ Review the resulting list changes with the source changes that remove those hits
 `make coverage` build the module, not the kernel.
 
 The locked Linux archive, verified as for the kernel build, is configured from the locked base and
-fragment with the project release name ([kernel configuration](building.md#kernel-configuration),
+fragments with the project release name ([kernel configuration](building.md#kernel-configuration),
 with its fragment checks) and prepared once with `make modules_prepare`.
 
 That tree depends only on:
@@ -705,8 +711,8 @@ The patches apply to staged copies. The tree therefore lacks the integration pat
 (gma500 selects `DRM_SCHED`), so the comparison with the resolved configuration belongs to the
 kernel build.
 
-The tree is kept in the build directory (`linux-prepared-<digest>`) under the digest of those
-inputs, the newest only.
+The tree is kept in the build directory (`linux-prepared-<series>-<digest>`) under the digest of
+those inputs, each series' newest only.
 
 Each run:
 
@@ -715,10 +721,14 @@ Each run:
    [build-kernel.py](../../tools/build-kernel.py));
 2. adds the gate's flags;
 3. builds them with `make M=`;
-4. checks the stack bound.
+4. checks the stack bound;
+5. refuses every compiler warning, in our files and in the kernel's, except `-Wshadow`, which the
+   kernel's own headers have and the `warning` gate judges in our files, and the frame size, which
+   the stack bound covers.
 
 Without a vmlinux link, modpost warns that `Module.symvers` is missing; the gates judge the compiled
-objects and the build log's diagnostics, which the full build produces the same way.
+objects and the build log's diagnostics, which the full build produces the same way. A symbol the
+kernel does not export therefore passes here: only the full build finds it.
 
 This builds the full kernel (bzImage and every module) through `tools/build-kernel.py` with the same
 flags:
@@ -726,6 +736,27 @@ flags:
 ```sh
 make check-kernel
 ```
+
+### Other kernel series
+
+`make check` covers the packaged [series](building.md#kernel-series). After a change to `kernel/` or
+to a UAPI header, check them all:
+
+```sh
+make fetch-series
+make check-series
+```
+
+`SERIES="6.6 7.3"` names some of them. On each series it:
+
+1. builds the module as the module gate does, with its stack bound and its refusal of warnings;
+2. runs the patch checks and both [display fixtures](#display-fixtures) on that series' source.
+
+Each series keeps a prepared Linux tree of about 2 GB in the build directory.
+
+The [kernel series workflow](../../.github/workflows/kernel-series.yml) runs the same for a pull
+request that touches what the module or its checks are built from, one job for each series that is
+not packaged.
 
 ### Pre-commit hook
 
@@ -757,7 +788,7 @@ cannot be determined, the gates run with the module gate (`quality.py check --ke
 
 The kernel paths are `KERNEL_PATHS` in [`tools/kernel_paths.py`](../../tools/kernel_paths.py):
 
-- `kernel/`, which holds `kernel/linux/6.1/gma500.patch`;
+- `kernel/`, which holds every series' `gma500.patch`;
 - the UAPI headers;
 - the `src/` files the module compiles;
 - `tools/build-kernel.py` with its module stager, `tools/kernel_source.py`, `tools/build_targets.py`

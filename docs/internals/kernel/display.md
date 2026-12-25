@@ -217,7 +217,8 @@ Refusals:
 Each CRTC owns 4 stolen pages of cursor memory, allocated at load on both chips.
 
 - The console's stolen backing follows them (at 32 KiB with two CRTCs, on Oak Trail as on
-  Poulsbo), and a console that fits stolen memory but not beside them gets no buffer.
+  Poulsbo). A console that fits stolen memory but not beside them gets no buffer; from Linux 7.3
+  on it is made at 16 bpp instead.
 - A failed allocation is a load-time error (`no cursor memory`), after which that pipe refuses
   typed cursors (`ENOMEM`).
 
@@ -490,9 +491,30 @@ register sequences for both Poulsbo panels are in
 
 ### SDVO detection
 
+Nothing polls the SDVO VGA connector from the load on: a monitor is noticed when user space asks for
+a probe (`xrandr`). A poll holds the connector lock for some 45 ms, 30 ms of them a wait for an
+encoder with TV outputs, and a page flip that comes meanwhile waits for it. The DRM core would poll
+every 10 s:
+
+- From 6.6 on it always starts the poll, after every sleep too. There the driver does not mark the
+  connector for polling.
+- On 6.1 the driver does not start the poll after its console's probe. It runs only once a probe that
+  user space asks for has found a change, and ends at the next sleep. If the console never probed
+  (fbdev emulation is off), the core starts it at the load. The connector is marked for plugging and
+  unplugging (stock gma500: plugging only), so a poll asks with a monitor connected too.
+
+6.1's poll asks the encoder what it senses, and reads the EDID only when no monitor was connected
+before: the driver makes the DDC bus's clock itself, so by calculation one 128-byte block keeps a CPU
+busy for some 50 ms. A monitor put in another's place between two polls, or during a sleep, is
+therefore noticed at the next probe that user space asks for; such a probe always reads the EDID.
+
 An SDVO output's detection and modes read EDID only on the SDVO's own DDC bus. Poulsbo has no CRT
 port, so the analog connector's DDC that stock gma500 falls back to is GMBUS pin 0: five 50 ms
 timeouts per read on a sinkless output forced on, and never an EDID.
+
+An SDVO device whose init fails after some of its outputs were set up (a command it refuses) is
+left out whole: `psb_intel_sdvo_init` removes the connectors it made before the encoder they name,
+and the load goes on with the other outputs.
 
 ## Atomic uAPI
 
@@ -1065,7 +1087,8 @@ idle: the legacy framebuffer back on the plane, no flip pending and nothing mapp
   `pipe N display kept (error)`: a kept owner holds its module reference, so `rmmod` stays
   refused.
 
-At removal every CRTC goes off first (the atomic shutdown); the panel stays dark until the next
+At removal, and when a load fails after fbdev's setup, the polling ends, a running HDMI hotplug
+finishes, and every CRTC goes off (the atomic shutdown); the panel stays dark until the next
 load's modeset. The display debugfs file reads the owners under every modeset lock, as the finish
 frees them.
 
@@ -1074,6 +1097,14 @@ or at a later hotplug, and never with `drm_kms_helper.fbdev_emulation=0`. The un
 reboot, power-off) releases what was made, which may be no framebuffer at all. A failed fbdev setup
 releases its own parts and does not fail the load: dmesg gets `no fbdev console (error)`, and
 display clients work as usual.
+
+From [Linux 6.6](../../development/building.md#kernel-series) on, the console is a DRM client of the
+module's own (`psb_fbdev_setup`), and its restore callback runs the audit, fbdev's restore and the
+finish at lastclose. That finish is needed without a console too, so a load without the client
+fails. A console that cannot be made still does not fail the load: dmesg gets
+`Failed to setup gma500 fbdev emulation`, and the next hotplug tries once more. SysRq+V shows the
+console while a client may still show its images, and finishes nothing. In 7.3 it does so through
+the same callback.
 
 **Owners across system sleep.** System sleep finishes no owner; it parks each idle one in
 prepare: the legacy framebuffer on the plane (X's LeaveVT and fbcon's restore during the suspend
@@ -1385,9 +1416,10 @@ display follow (`BACKLIGHT_UPDATE_HOTKEY`).
 A failed backlight init does not fail the load; the log says `no backlight device (N)` and no
 backlight device is registered.
 
-- When the hardware setup failed (on Poulsbo, a VBT without LVDS backlight data), the panel keeps
-  the firmware's level: level requests (ASLE, the connector's backlight property) write nothing, and
-  on Poulsbo the lid switch no longer blanks the panel (its polling starts with the backlight).
+- When the hardware setup failed (on Poulsbo, a VBT without LVDS backlight data: no backlight block,
+  no entry in it for the panel's type or a PWM frequency of 0), the panel keeps the firmware's level:
+  level requests (ASLE, the connector's backlight property) write nothing, and on Poulsbo the lid
+  switch no longer blanks the panel (its polling starts with the backlight).
 - When only the device registration failed, the driver still sets the level.
 
 ### Oak Trail power islands

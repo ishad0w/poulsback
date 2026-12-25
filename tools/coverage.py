@@ -15,11 +15,11 @@ A live function is one a product link keeps and the LTO link does not drop
 (the `dead` and `never-runs` gates of docs/development/tests.md#quality-gates).
 
 --linux-source DIR (`make coverage LINUX_SOURCE=DIR`, the locked Linux source) also runs
-the display modeset fixture (tools/check-display-modeset.py) under gcov; its log must
-match the golden file. It compiles extracted bodies, so its executed functions count by
-name: a project file's for that file, the patched gma500 files' for
-kernel/linux/6.1/gma500.patch; its lines are not reported. Without it the fixture does
-not count, so the list's entries assume a checkpoint that passes LINUX_SOURCE.
+the display fixtures (tools/check-display-modeset.py, whose log must match the golden file,
+and tools/check-display-gtt.py) under gcov. They compile extracted bodies, so their executed
+functions count by name: a project file's for that file, the patched gma500 files' for
+kernel/linux/6.1/gma500.patch; their lines are not reported. Without it they do not count,
+so the list's entries assume a checkpoint that passes LINUX_SOURCE.
 """
 
 import argparse
@@ -37,18 +37,43 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = ("kernel", "src", "include")
+PATCH = "kernel/linux/6.1/gma500.patch"
 # The strict host flags (tools/build-userspace.py) at -O0, so every line maps to code.
 FLAGS = ["-std=c11", "-O0", "-g", "--coverage", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow"]
 TIMEOUT = 600
-TRACEPOINT_GLUE = (
-    "tracepoint glue (the event's inline call and its static-call trampoline): no host fixture reaches it"
-    " and the project has no kernel gcov producer"
-)
-# Live functions the coverage gate does not count, each named with its reason. A key that is no longer
+# Live functions the coverage gate does not count: {reason: {path: names}}. A key that is no longer
 # live, or that a suite now executes, is itself a hit, so the table cannot outlive its functions.
+EXCLUDED = {
+    "tracepoint glue (the event's inline call and its static-call trampoline): no host fixture "
+    "reaches it and the project has no kernel gcov producer": {
+        "kernel/debug/sgx535_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
+        "kernel/debug/sgx535_trace.h": "trace_sgx535_cached_lifecycle",
+    },
+    "run as the kernel series compile them by tests/project/test_compat.py, outside gcov": {
+        "kernel/compat/poulsback_compat.h": "poulsback_set_pages poulsback_shrinker shrinker_free",
+    },
+    "a few calls or one choice between constants: a test would only repeat the text": {
+        "kernel/compat/poulsback_compat.h": "bus_get_dev_root vm_flags_set",
+        "kernel/debug/poulsback_metrics.c": "metrics_open poulsback_engine_hang_open",
+        "kernel/display/poulsback_display_psb_source.c": "poulsback_display_psb_plane_init",
+        "kernel/display/poulsback_hdmi.c": "hdmi_connector_destroy hdmi_ddc_functionality",
+        "kernel/display/poulsback_overlay.c": "ovl_debugfs_open",
+        "kernel/video/poulsback_video.c": "video_fence_driver",
+        PATCH: """
+            gma_connector_destroy_state gma_connector_duplicate_state
+            gma_connector_reset gma_pm_notifier_register gma_pm_notifier_unregister
+            psb_chip_sgx_power psb_fbdev_clear psb_master_drop psb_master_set
+            psb_msvdx_power psb_sgx_has_island psb_sgx_island""",
+    },
+    "an order, two register words and a branch, held by review: a test would repeat the text": {
+        PATCH: "psb_intel_sdvo_get_modes_body psb_postclose psb_sgx_bases",
+    },
+}
 COVERAGE_EXCLUSIONS = {
-    "kernel/debug/sgx535_debug.c:__SCT__tp_func_sgx535_cached_lifecycle": TRACEPOINT_GLUE,
-    "kernel/debug/sgx535_trace.h:trace_sgx535_cached_lifecycle": TRACEPOINT_GLUE,
+    f"{path}:{name}": reason
+    for reason, files in EXCLUDED.items()
+    for path, names in files.items()
+    for name in names.split()
 }
 
 
@@ -120,16 +145,31 @@ def gcov(root, objects):
     return merged
 
 
-def fixture_run(root, source, directory):
+def extracted(directory):
+    """{(file name, function)} the fixtures run in DIRECTORY executed in bodies they extracted."""
+    return {
+        (Path(entry["file"]).name, function["name"])
+        for data in directory.glob("*.gcda")
+        for entry in gcov_files(data)
+        if entry["file"].endswith(".current.inc")
+        for function in entry["functions"]
+        if function["execution_count"]
+    }
+
+
+def modeset_run(root, source, directory):
     """{(path, function)} the display modeset fixture executes on the locked Linux source.
     It stages, patches and extracts the sources as tools/check-display-modeset.py does, so
     gcov names each body's <file>.current.inc."""
     check = tool(root, "poulsback_display_modeset", "tools/check-display-modeset.py")
     directory.mkdir()
-    _, stage, _ = check.stage_sources(source.resolve(strict=True), directory)
-    check.extract(stage, directory)
+    source = source.resolve(strict=True)
+    series = check.source_series(source)
+    _, stage, _ = check.stage_sources(source, directory, series)
+    check.extract(stage, directory, series)
     (directory / "test.c").write_bytes(check.FIXTURE.read_bytes())
-    subprocess.run(["cc", "-std=gnu11", "-O0", "-g", "--coverage", "test.c", "-o", "fixture"], cwd=directory,
+    number = f"-DLINUX_SERIES={check.series_number(series)}"
+    subprocess.run(["cc", "-std=gnu11", "-O0", "-g", "--coverage", number, "test.c", "-o", "fixture"], cwd=directory,
                    check=True, capture_output=True)  # fmt: skip
     done = subprocess.run(
         [str(directory / "fixture")], cwd=directory, capture_output=True, timeout=TIMEOUT
@@ -143,21 +183,23 @@ def fixture_run(root, source, directory):
         raise RuntimeError(
             "display modeset fixture: the log under gcov differs from its golden file"
         )
-    paths = {name: "kernel/linux/6.1/gma500.patch" for name in check.ITEMS}
+    paths = dict.fromkeys(check.ITEMS, PATCH)
     paths.update((name, name) for name in check.PROJECT_ITEMS)
     paths = {
         Path(name).name.replace(".", "-") + ".current.inc": path for name, path in paths.items()
     }
     if len(paths) != len(check.ITEMS) + len(check.PROJECT_ITEMS):
         raise ValueError("display modeset fixture: two extracted items share a file name")
-    return {
-        (paths[Path(entry["file"]).name], function["name"])
-        for data in directory.glob("*.gcda")
-        for entry in gcov_files(data)
-        if Path(entry["file"]).name in paths
-        for function in entry["functions"]
-        if function["execution_count"]
-    }
+    return {(paths[name], function) for name, function in extracted(directory) if name in paths}
+
+
+def gtt_run(root, source, directory):
+    """{(path, function)} the fixtures of tools/check-display-gtt.py execute on the locked Linux
+    source. At -O0: gcov does not list a function the compiler inlined away."""
+    check = tool(root, "poulsback_display_gtt", "tools/check-display-gtt.py")
+    check.run(source, directory, flavors={"gcov": ["-O0", "--coverage"]})
+    paths = dict.fromkeys(check.DISPLAY_BODIES, str(check.DISPLAY_SOURCE.relative_to(check.ROOT)))
+    return {(paths.get(name, PATCH), function) for name, function in extracted(directory)}
 
 
 UNEXECUTED = "no host suite executes it"
@@ -214,7 +256,7 @@ def main(argv=None):
     parser.add_argument(
         "--linux-source",
         type=Path,
-        help="the locked Linux source (LINUX_SOURCE): count the display modeset fixture too",
+        help="the locked Linux source (LINUX_SOURCE): count the display fixtures too",
     )
     parser.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4))
     parser.add_argument(
@@ -246,15 +288,16 @@ def main(argv=None):
                     tools.build_gates, root, lists, directory, args.jobs, None, args.build_dir, True
                 )
                 with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-                    fixture = args.linux_source and pool.submit(
-                        fixture_run, root, args.linux_source, scratch / "display-modeset-fixture"
-                    )
+                    fixtures = args.linux_source and [
+                        pool.submit(run, root, args.linux_source, scratch / run.__name__)
+                        for run in (modeset_run, gtt_run)
+                    ]
                     futures = [
                         pool.submit(suite_run, root, lists, n, scratch / n)
                         for n in lists.components
                     ]
                     objects = [item for future in futures for item in future.result()]
-                    executed = fixture.result() if fixture else set()
+                    executed = {f for run in fixtures or () for f in run.result()}
                 merged = gcov(root, objects)
                 hits, state = product.result()
         finally:
@@ -281,7 +324,7 @@ def main(argv=None):
         summary = (f"live product functions {len(live)}, {len(unexecuted)} unexecuted; host lines {hit}/{total} "
                    "(reported, not ratcheted); "
                    + ", ".join(f"{g} {len(hits[g])}" for g in tools.REACH_GATES)
-                   + (f"; display modeset fixture {len(executed)} functions" if args.linux_source else "")
+                   + (f"; display fixtures {len(executed)} functions" if args.linux_source else "")
                    + f"; {time.monotonic() - begin:.0f} s")  # fmt: skip
         if errors:
             print("\n".join(errors), file=sys.stderr)

@@ -21,11 +21,19 @@ def main():
         "--inputs", type=Path, help="Read archive and signature from this directory"
     )
     parser.add_argument(
+        "--series",
+        choices=kernel_source.all_series(),
+        default=kernel_source.SERIES,
+        help="The kernel series (default: %(default)s)",
+    )
+    parser.add_argument(
         "--extract", action="store_true", help="Also extract pristine Linux sources"
     )
     args = parser.parse_args()
     try:
-        report = kernel_source.fetch(args.output, args.inputs, extract=args.extract)
+        report = kernel_source.fetch(
+            args.output, args.inputs, extract=args.extract, series=args.series
+        )
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(report, indent=2))

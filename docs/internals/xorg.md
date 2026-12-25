@@ -471,8 +471,10 @@ The DDX watches the kernel's uevents from ScreenInit to CloseScreen. It reads th
 socket's group, which any user may read: no udev, no root, so a server under logind gets them too.
 
 A `change` of its card with `HOTPLUG=1` probes the outputs again and sends RandR's change events,
-so a desktop's display settings see the monitor come and go. Such events come from gma500's output
-poll (every 10 s for VGA) or HDMI's hot-plug interrupt.
+so a desktop's display settings see the monitor come and go. HDMI's come from its hot-plug interrupt,
+VGA has none, and nothing polls it from the load on
+([why](kernel/display.md#sdvo-detection)): a VGA monitor is noticed when something probes the
+outputs, as `xrandr` does.
 
 - The DDX lights and turns off nothing on its own: the desktop, or `xrandr --auto`, decides.
 - An unplugged monitor's CRTC stays as it was until RandR turns it off.

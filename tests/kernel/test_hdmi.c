@@ -12,8 +12,11 @@
  * sink rewrites nothing; a mode set whose reset release never
  * went out holds the unit: DPMS on then starts neither the pipe, its plane, its
  * vblank nor the output, and the pipe reads as held; system sleep with the
- * pipe off quiets the line and resumes. After each case: no lock taken twice
- * or released unheld, no power, display or I2C reference left. */
+ * pipe off quiets the line and resumes; a DDC transfer switches the pins to
+ * the engine, reads an EDID block whose status bits the interrupt took, ends in
+ * an error when the engine never answers and leaves a held unit alone; a setup
+ * that fails returns all it took. After each case: no lock taken twice or
+ * released unheld, no power, display or I2C reference left. */
 #include "../../kernel/display/poulsback_hdmi.c"
 
 static unsigned checks, failures;
@@ -93,6 +96,28 @@ static u32 *aud_reg(u32 index)
         return NULL;
     }
 }
+/* The DDC engine as the interrupt sees it (its protocol is hdmi-ddc's): each GO or NEXT of a read
+ * puts the next 64 bytes, counting up from 1, in the FIFO and raises FULL; after the last DONE, with
+ * or without a FULL of its own before it. An enabled bit latches and interrupts at once. */
+static bool ddc_answers, ddc_last_full;
+static u32 ddc_at;
+static void ddc_raise(u32 bit)
+{
+    mock_bar0[POULSBACK_HDMI_HISR / 4] |= bit & mock_bar0[POULSBACK_HDMI_HICR / 4];
+    mock_irq_handler(16, mock_irq_arg);
+}
+static void ddc_engine(u32 hcr)
+{
+    const u32 left = (hcr >> 20) - ddc_at, n = left < 64 ? left : 64;
+    u8 *fifo = (u8 *)&mock_bar0[POULSBACK_HDMI_HI2CRDB0 / 4];
+
+    for (u32 i = 0; i < n; i++)
+        fifo[i] = (u8)++ddc_at;
+    if (n < left || ddc_last_full)
+        ddc_raise(POULSBACK_HDMI_I2C_FULL);
+    if (n == left)
+        ddc_raise(POULSBACK_HDMI_I2C_DONE);
+}
 static unsigned int mock_bar0_reads;
 u32 ioread32(const void *addr)
 {
@@ -108,6 +133,8 @@ u32 ioread32(const void *addr)
     }
     if (in(addr, mock_scu, sizeof(mock_scu)) && (const char *)addr - (const char *)mock_scu == 4)
         return scu_busy_from && scu_commands >= scu_busy_from;
+    if (addr == &mock_bar0[POULSBACK_HDMI_HISR / 4]) /* the I2C bits only while enabled */
+        return *(const u32 *)addr & (mock_bar0[POULSBACK_HDMI_HICR / 4] | ~POULSBACK_HDMI_I2C_BITS);
     return *(const u32 *)addr;
 }
 void iowrite32(u32 value, void *addr)
@@ -135,6 +162,10 @@ void iowrite32(u32 value, void *addr)
         return;
     }
     *(u32 *)addr = value;
+    if (ddc_answers && addr == &mock_bar0[POULSBACK_HDMI_HI2CHCR / 4] && value) {
+        *(u32 *)addr = value & ~POULSBACK_HDMI_HCR_NEXT;
+        ddc_engine(value);
+    }
     frames_update();
 }
 
@@ -222,12 +253,22 @@ static void teardown(struct poulsback_hdmi *hdmi)
 {
     poulsback_hdmi_quiesce(&priv.dev);
     poulsback_hdmi_teardown(&priv.dev);
+    /* The PCI shutdown leaves the DDC adapter: a /dev/i2c-N may be open. */
+    CHECK(hdmi->ddc.added == priv.poulsback_shut_down);
     drmm_kfree(&priv.dev, hdmi);
     CHECK(!mock_deadlocks && !mock_unbalanced);
     CHECK(!mock_power_refs && !mock_display_users && !mock_i2c_users);
     CHECK(!mock_mapped && !mock_pdev.refs && !mock_pdev.enabled && !mock_allocs);
     CHECK(!mock_bad_probes && !mock_irq_handler);
     mock_deadlocks = mock_unbalanced = 0;
+}
+
+static void shutdown_keeps_ddc(void)
+{
+    struct poulsback_hdmi *hdmi = setup(true);
+
+    priv.poulsback_shut_down = true;
+    teardown(hdmi);
 }
 
 /* The connector probed (GETCONNECTOR, under mode_config.mutex). */
@@ -267,6 +308,11 @@ static void hotplug_before_output(void)
     CHECK(poulsback_hdmi_hotplug(&priv.dev) == 1 && hdmi->hotplug.queued);
     mock_run(&hdmi->hotplug);
     CHECK(mock_hpd_events == 1 && mock_probes == 1 && hdmi->eld[20] == 'M');
+    /* The outputs' end waits for a hotplug on its way. */
+    mock_bar0[POULSBACK_HDMI_HISR / 4] = HDMI_HPD;
+    CHECK(poulsback_hdmi_hotplug(&priv.dev) == 1 && hdmi->hotplug.queued);
+    poulsback_hdmi_hotplug_flush(&priv.dev);
+    CHECK(mock_hpd_events == 2 && !hdmi->hotplug.queued);
     teardown(hdmi);
     mock_hpd_events = mock_probes = 0;
 
@@ -468,9 +514,8 @@ static int atomic_mode_valid(struct drm_encoder *encoder, const struct drm_displ
     return f->mode_valid && f->mode_valid(encoder, mode) != MODE_OK ? -EINVAL : 0;
 }
 
-/* A client's mode the connector would drop is
- * refused at check, before any register write; the probed list's filter says
- * the same. */
+/* A client's mode that the probed list drops is
+ * refused at check, before any register write: the encoder's hook decides both. */
 static void user_modes(void)
 {
     struct poulsback_hdmi *hdmi = setup(true);
@@ -489,8 +534,7 @@ static void user_modes(void)
     CHECK(atomic_mode_valid(encoder, &fast) == -EINVAL);
     CHECK(atomic_mode_valid(encoder, &interlaced) == -EINVAL);
     CHECK(atomic_mode_valid(encoder, &wide) == -EINVAL);
-    CHECK(hdmi->connector.base.helper_private->mode_valid(&hdmi->connector.base, &p30) ==
-          MODE_H_ILLEGAL);
+    CHECK(encoder->helper_private->mode_valid(encoder, &p30) == MODE_H_ILLEGAL);
     CHECK(!memcmp(gpu_before, gpu, sizeof(gpu)) &&
           !memcmp(bar0_before, mock_bar0, sizeof(mock_bar0)));
     teardown(hdmi);
@@ -641,6 +685,61 @@ static void irq_cases(void)
     teardown(hdmi);
 }
 
+/* A DDC transfer through the adapter. The engine's own protocol is hdmi-ddc's. */
+static void ddc_transfer(void)
+{
+    struct poulsback_hdmi *hdmi = setup(true);
+    u32 *hicr = &mock_bar0[POULSBACK_HDMI_HICR / 4];
+    u8 byte, offset = 0, block[128];
+    struct i2c_msg edid[] = {{.addr = 0x50, .len = 1, .buf = &offset},
+                             {.addr = 0x50, .flags = I2C_M_RD, .len = 128, .buf = block}};
+    struct i2c_msg read = {.addr = 0x50, .flags = I2C_M_RD, .len = 1, .buf = &byte};
+    struct i2c_msg ten_bit = {.addr = 0x50, .flags = 0x10, .len = 1, .buf = &byte};
+    unsigned int reads;
+
+    mock_gpio[HDMI_GPIO_MUX / 4] = ~0u;
+    CHECK(hdmi->ddc.algo->master_xfer(&hdmi->ddc, &ten_bit, 1) == -EOPNOTSUPP);
+    CHECK(mock_gpio[HDMI_GPIO_MUX / 4] == (~HDMI_GPIO_MUX_MASK | HDMI_GPIO_MUX_DDC));
+    /* An engine that never answers: its enables go, the hotplug's stays. */
+    *hicr = HDMI_HPD;
+    CHECK(hdmi->ddc.algo->master_xfer(&hdmi->ddc, &read, 1) < 0);
+    CHECK(*hicr == HDMI_HPD && !hdmi->i2c_enable && !mock_i2c_users);
+    /* An EDID block whose every status bit the interrupt takes first: whole, and the line quiet. */
+    ddc_answers = true;
+    for (u32 last_full = 0; last_full < 2; last_full++) {
+        ddc_last_full = last_full;
+        ddc_at = 0;
+        memset(block, 0, sizeof(block));
+        CHECK(hdmi->ddc.algo->master_xfer(&hdmi->ddc, edid, 2) == 2);
+        for (u32 i = 0; i < sizeof(block); i++)
+            CHECK(block[i] == i + 1);
+        CHECK(ddc_at == sizeof(block) && *hicr == HDMI_HPD && !hdmi->i2c_enable && !mock_i2c_users);
+    }
+    ddc_answers = false;
+    poulsback_hdmi_sleep(&priv.dev, true);
+    reads = mock_bar0_reads;
+    CHECK(hdmi->ddc.algo->master_xfer(&hdmi->ddc, &read, 1) == -EIO && mock_bar0_reads == reads);
+    poulsback_hdmi_sleep(&priv.dev, false);
+    teardown(hdmi);
+}
+
+static void setup_failures(void)
+{
+    priv.hdmi = NULL;
+    mock_pci_enable_ret = -EIO;
+    CHECK(poulsback_hdmi_setup(&priv.dev) == -EIO && !priv.hdmi);
+    CHECK(!mock_mapped && !mock_pdev.refs && !mock_pdev.enabled && !mock_allocs);
+    mock_pci_enable_ret = 0;
+    mock_ioremap_fails = true;
+    CHECK(poulsback_hdmi_setup(&priv.dev) == -ENOMEM && !priv.hdmi);
+    CHECK(!mock_mapped && !mock_pdev.refs && !mock_pdev.enabled && !mock_allocs);
+    mock_ioremap_fails = false;
+    mock_i2c_add_ret = -EBUSY;
+    CHECK(poulsback_hdmi_setup(&priv.dev) == -EBUSY && !priv.hdmi && !mock_irq_handler);
+    CHECK(!mock_mapped && !mock_pdev.refs && !mock_pdev.enabled && !mock_allocs);
+    mock_i2c_add_ret = 0;
+}
+
 int main(void)
 {
     sink_edid.bytes[0] = 0;
@@ -656,6 +755,9 @@ int main(void)
     hpd_in_reset();
     hdmi_dvi_replug();
     irq_cases();
+    ddc_transfer();
+    setup_failures();
+    shutdown_keeps_ddc();
     printf("hdmi: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

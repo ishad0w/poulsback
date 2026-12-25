@@ -23,12 +23,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import kernel_source  # noqa: E402
 
-KERNEL_LOCK = Path("kernel/linux/6.1/sources.lock.json")
 TOOLS_LOCK = Path("tools/check-tools.lock.json")
 
 
+def kernel_lock(root, series=kernel_source.SERIES):
+    return json.loads((root / "kernel/linux" / series / "sources.lock.json").read_text())
+
+
 def inputs_for(root):
-    kernel = json.loads((root / KERNEL_LOCK).read_text())
+    kernel = kernel_lock(root)
     graphics = json.loads((root / "src/gallium/graphics.lock.json").read_text())
     mesa = graphics["artifacts"]["mesa"]
     release = json.loads((root / "packaging/release.lock.json").read_text())
@@ -48,7 +51,10 @@ def digest(path):
 
 def checked(path, expected):
     if not path.is_file():
-        raise ValueError(f"Missing {path}; run make fetch-check-inputs INPUTS={path.parent}")
+        raise ValueError(
+            f"Missing {path}; run make fetch-check-inputs, for a kernel series that is not packaged "
+            f"make fetch-series, with INPUTS={path.parent}"
+        )
     if ("bytes" in expected and path.stat().st_size != expected["bytes"]) or digest(
         path
     ) != expected["sha256"]:
@@ -67,9 +73,9 @@ def linux_files(source, lock):
     return selected
 
 
-def linux_source(root, directory, build_dir):
+def linux_source(root, directory, build_dir, series=kernel_source.SERIES):
     """Restore the exact source needed by the display fixtures and ELF attribution."""
-    lock = json.loads((root / KERNEL_LOCK).read_text())
+    lock = kernel_lock(root, series)
     archive = directory / lock["archive"]["name"]
     build_dir.mkdir(parents=True, exist_ok=True)
     destination = build_dir / f"linux-source-{lock['archive']['sha256']}"
@@ -233,10 +239,18 @@ def main():
     )
     parser.add_argument("--inputs", type=Path, default=ROOT / "build/inputs")
     parser.add_argument("--build-dir", type=Path, default=ROOT / "build")
+    parser.add_argument(
+        "--series",
+        choices=kernel_source.all_series(),
+        help="fetch: only this kernel series' source; linux-source: this series'",
+    )
     args = parser.parse_args()
+    if args.series and args.command not in ("fetch", "linux-source"):
+        parser.error("--series is for fetch and linux-source")
     directory = args.inputs.resolve()
     if args.command == "fetch":
-        fetch(ROOT, directory)
+        lock = args.series and kernel_lock(ROOT, args.series)
+        fetch(ROOT, directory, lock and [lock["archive"], lock["signature"]])
     elif args.command == "release":
         fetch(ROOT, directory, release_inputs(ROOT))
         print(meson_tree(ROOT, directory))
@@ -245,7 +259,8 @@ def main():
     elif args.command == "libva-headers":
         print(libva_headers(ROOT, directory, args.build_dir.resolve()))
     else:
-        print(linux_source(ROOT, directory, args.build_dir.resolve()))
+        series = args.series or kernel_source.SERIES
+        print(linux_source(ROOT, directory, args.build_dir.resolve(), series))
 
 
 if __name__ == "__main__":

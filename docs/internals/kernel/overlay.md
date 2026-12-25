@@ -378,8 +378,9 @@ The cycle runs these steps:
 
 8. The registers come back (the panel's wait again outside the lock), then the display sources
    open from the software mask, as after a resume (a route an engine changed meanwhile is kept).
-9. Last, the HDMI line and its HPD enable come back, and once the display gate is open a probe
-   runs for an edge the gate refused.
+9. Last, the HDMI line and its HPD enable come back. Once the display gate is open, a firmware
+   brightness request (ASLE) that the gate refused is answered, and a probe runs for an edge it
+   refused.
 
 Every pipe's next mode set is a full one, which fbdev's restore or the next master makes
 (HW-GMA600-016).

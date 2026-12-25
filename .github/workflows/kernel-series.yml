@@ -1,0 +1,77 @@
+name: Kernel series
+
+# `make check-series` for each kernel series that is not packaged, in the i386 check image
+# (docs/development/tests.md, "Other kernel series"); check.yml covers the packaged one. It runs for
+# a pull request that touches what the module or its checks are built from, under check.yml's rules:
+# a read-only token, no secrets, and the variables CHECK_ON_DEMAND and RUNS_ON.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    paths:
+      - .github/workflows/kernel-series.yml
+      - Makefile
+      - kernel/**
+      - include/**
+      - src/compiler/**
+      - src/gallium/mesa/poulsback/meson.build
+      - src/gallium/mesa/poulsback/poulsback_texture.c
+      - src/raster/**
+      - src/video/**
+      - src/xorg/poulsback_drv.c
+      - tests/kernel/**
+      - tests/project/test_kernel_patch.py
+      - tools/build-*.py
+      - tools/build_targets.py
+      - tools/check-display-*.py
+      - tools/check-inputs.py
+      - tools/ci/check-image.sh
+      - tools/kernel_*.py
+      - tools/quality.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-series-${{ github.event.pull_request.number }}
+  # A label that asks for no check must not end one.
+  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'check' }}
+
+jobs:
+  series:
+    if: >-
+      (github.event.action != 'labeled' || github.event.label.name == 'check') &&
+      (vars.CHECK_ON_DEMAND != 'true' || github.event.action == 'ready_for_review' ||
+       contains(github.event.pull_request.labels.*.name, 'check'))
+    strategy:
+      fail-fast: false
+      matrix:
+        series: ["6.6", "6.12", "6.18", "7.3"]
+    runs-on: ${{ vars.RUNS_ON && fromJSON(vars.RUNS_ON) || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # check.yml's image, which main's runs of it keep in the cache.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: image
+        with:
+          path: build/ci/check-image.tar
+          key: check-image-${{ hashFiles('tools/ci/check-image.sh') }}
+      - name: Build the check image
+        if: steps.image.outputs.cache-hit != 'true'
+        run: |
+          tools/ci/check-image.sh poulsback-check
+          mkdir -p build/ci
+          docker save poulsback-check --output build/ci/check-image.tar
+      - name: Load the check image
+        if: steps.image.outputs.cache-hit == 'true'
+        run: docker load --input build/ci/check-image.tar
+      # No cache: only pull requests run this, and a pull request's cache serves no other.
+      - name: make check-series
+        run: |
+          make fetch-series SERIES=${{ matrix.series }}
+          docker run --rm --platform linux/386 --network none --pids-limit 256 \
+            --security-opt seccomp=unconfined --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" poulsback-check \
+            setarch i686 make check-series SERIES=${{ matrix.series }} JOBS="$(nproc)"

@@ -40,22 +40,54 @@
  * - A file's queued jobs hold at most VIDEO_FILE_QUEUE_BYTES of copies: a
  *   submit past it waits until an earlier job's release, returns
  *   -ERESTARTSYS on a signal and -EIO on a HOLD, uncharged; a file with
- *   nothing queued always queues one job. */
+ *   nothing queued always queues one job.
+ * - SUBMIT, from a client's arguments, through the real validator, to a queued
+ *   job: the unit runs the kernel's copy of the commands and the page of the
+ *   job's (file, context). Every refusal, and a failure of each allocation and
+ *   call on the way, returns its errno and leaves what was held before.
+ * - A system sleep, hibernation's second suspend included, leaves the unit off
+ *   and its resume boots it once; a failed platform restore or boot is HOLD,
+ *   and the suspend of a held unit refuses and leaves it alone.
+ * - An unmap invalidates the MMU of a unit that runs a job of that space.
+ * - debugfs and the metrics name each count; on Oak Trail the clock-gating
+ *   note reads the display controller only under its power. */
 #include "video-mocks/video_kernel_mocks.h"
 
-/* The one allocation a case watches: freed once kfree takes it. */
+/* The driver's allocations: the Nth from now fails (0: none), heap_live counts
+ * its kzalloc against its kfree, and the one a case watches is freed once kfree
+ * takes it. */
+static unsigned alloc_fail_in;
+static int heap_live;
 static const void *kfree_watch;
 static bool watched_freed;
+static bool alloc_fails(void)
+{
+    return alloc_fail_in && !--alloc_fail_in;
+}
+static void *watch_kzalloc(size_t size, unsigned gfp)
+{
+    if (alloc_fails())
+        return NULL;
+    heap_live++;
+    return kzalloc(size, gfp);
+}
 static void watch_kfree(const void *p)
 {
     if (p && p == kfree_watch)
         watched_freed = true;
+    heap_live -= p != NULL;
     kfree(p);
 }
+#define kzalloc watch_kzalloc
 #define kfree watch_kfree
+#define kvcalloc(n, size, gfp) (alloc_fails() ? NULL : kvcalloc(n, size, gfp))
+#define kvmalloc(size, gfp) (alloc_fails() ? NULL : kvmalloc(size, gfp))
+#define kvmalloc_array(n, size, gfp) (alloc_fails() ? NULL : kvmalloc_array(n, size, gfp))
+#define alloc_page(gfp) (alloc_fails() ? NULL : alloc_page(gfp))
 
 #include "../../kernel/video/poulsback_msvdx_hw.c"
 #include "../../kernel/video/poulsback_video.c"
+#include "msvdx_cmd.h"
 
 static unsigned checks, failures;
 #define CHECK(x)                                                                                   \
@@ -89,12 +121,15 @@ static void mock_order(u32 event)
 }
 
 static bool dmac_stuck; /* channel 0's enable reads back set: a failed writer stop */
+static bool mmu_stuck;  /* the MMU's request bits stay set: a failed invalidate */
 static u32 mock_mmio_read(u32 offset)
 {
     if (offset == MSVDX_MMU_MEM_REQ)
         return 0;
     if (dmac_stuck && offset == MSVDX_DMAC_COUNT_CH0)
         return REG(offset) | MSVDX_DMAC_COUNT_EN;
+    if (mmu_stuck && offset == MSVDX_MMU_CONTROL0)
+        return REG(offset) | MSVDX_MMU_CTRL0_FLUSH_INVALDC;
     return REG(offset);
 }
 
@@ -136,11 +171,14 @@ static unsigned first_of(unsigned w, u32 offset)
 #define TO_HOST_WORDS 32U
 #define TO_MTX_WORDS 64U
 static unsigned boots;
+static int boot_error; /* the upload's, on a unit already reset */
 int poulsback_msvdx_fw_upload(struct drm_device *dev, struct poulsback_msvdx_hw *hw,
                               const struct msvdx_fw_profile *prof)
 {
     (void)dev;
     (void)prof;
+    if (boot_error)
+        return boot_error;
     boots++;
     hw->to_host_words = TO_HOST_WORDS;
     hw->to_host_off = MSVDX_COMMS_FW_STATUS(hw->comms_base) - 4U * TO_HOST_WORDS;
@@ -154,10 +192,14 @@ int poulsback_msvdx_fw_upload(struct drm_device *dev, struct poulsback_msvdx_hw 
     return 0;
 }
 
-/* poulsback_msvdx_fw.c: our built-in image, cached, booted by the real reload. */
+/* poulsback_msvdx_fw.c: our built-in image, cached, booted by the real reload;
+ * load_error: refused before the unit is touched. */
+static int load_error;
 int poulsback_msvdx_hw_load_fw(struct drm_device *dev, struct poulsback_msvdx_hw *hw,
                                bool vdc_owned, bool *hw_touched)
 {
+    if (load_error)
+        return load_error;
     if (hw_touched)
         *hw_touched = true;
     if (!hw->fw_blob) {
@@ -214,21 +256,46 @@ void poulsback_bo_release(struct drm_gem_object *obj, struct poulsback_vm *vm)
     obj->refs--;
     bo_releases++;
 }
+static void bo_init(struct drm_gem_object *obj, int refs)
+{
+    *obj = (struct drm_gem_object){.resv = &obj->_resv, .refs = refs};
+}
+/* A file in its own space, its BOs (handle I + 1) and the submit it makes. */
+struct client {
+    struct drm_file file;
+    struct poulsback_vm vm;
+    struct {
+        struct drm_gem_object obj;
+        u64 va, size;
+    } bo[4];
+    u8 cmd[3 * PAGE_SIZE]; /* BO 1's bytes */
+    struct poulsback_video_submit args;
+    struct poulsback_video_bo list[5];
+};
 int poulsback_bo_resolve(struct drm_file *file, u32 handle, struct drm_gem_object **obj, u64 *va,
                          u64 *size)
 {
-    (void)file, (void)handle, (void)obj, (void)va, (void)size;
-    return -ENOENT;
+    struct client *c = container_of(file, struct client, file);
+
+    if (!handle || handle > ARRAY_SIZE(c->bo))
+        return -ENOENT;
+    *obj = &c->bo[handle - 1].obj;
+    *va = c->bo[handle - 1].va;
+    *size = c->bo[handle - 1].size;
+    (*obj)->refs++;
+    return 0;
 }
-/* Reads fail; each one's length is recorded. */
+/* Each read's length is recorded; one of a BO without bytes fails. */
 static unsigned bo_reads;
 static size_t bo_read_len;
 int poulsback_bo_read(struct drm_gem_object *obj, u64 offset, void *dst, size_t len)
 {
-    (void)obj, (void)offset, (void)dst;
     bo_reads++;
     bo_read_len = len;
-    return -EIO;
+    if (!obj->bytes)
+        return -EIO;
+    memcpy(dst, obj->bytes + offset, len);
+    return 0;
 }
 /* A file's address space (none unless a case sets one) and its video state. */
 static struct poulsback_vm *file_vm;
@@ -259,7 +326,23 @@ static struct poulsback_video *bring_up(void)
     REG(MSVDX_CORE_REV) = 0x00010009U;
     v = video_ensure_init(&drm, false, false);
     CHECK(!IS_ERR(v) && v->state == VIDEO_READY && v->hw.fw_ready);
+    CHECK(mock_sched_bound(&v->sched) == 1);
     return v;
+}
+
+/* What ends a hold: the unit's own memory goes, which no unload frees, and the next bring_up makes
+ * another unit. Without it the suite would keep some 180 units, 5 MB each. */
+static void reboot(void)
+{
+    struct poulsback_video *v = video;
+
+    if (!v)
+        return;
+    hw_free_rendec(&v->hw);
+    kfree(v->hw.fw_blob);
+    v->pd_vm = NULL; /* a job's of the case that ended */
+    video_free_device(v);
+    video = NULL;
 }
 
 /* A one-envelope job over two BOs in its own space, with a state page. */
@@ -278,14 +361,15 @@ static void make_job(struct test_job *t, u32 file_id)
 
     memset(&t->vm, 0, sizeof(t->vm));
     memset(&t->s_fence, 0, sizeof(t->s_fence));
-    t->vm.refs = 1; /* the file's */
+    t->s_fence.finished.refs = 1; /* the job's */
+    t->vm.refs = 1;               /* the file's */
     job->vm = poulsback_vm_get(&t->vm);
     job->bos = kvcalloc(2, sizeof(*job->bos), GFP_KERNEL);
     job->bo_info = kvcalloc(2, sizeof(*job->bo_info), GFP_KERNEL);
     job->bo_info[0].gpu_va = JOB_VA;
     job->bo_info[0].size = PAGE_SIZE;
     for (i = 0; i < 2; i++) {
-        t->bos[i].refs = 1;
+        bo_init(&t->bos[i], 1);
         job->bos[i] = &t->bos[i];
     }
     job->bo_count = 2;
@@ -359,6 +443,25 @@ static void drop_job(struct test_job *t)
 {
     video_free_job(&t->job->base);
     t->job = NULL;
+}
+
+/* JOB runs in V's scheduler: on its pending list, with its callback on the done fence. */
+static void sched_begin(struct poulsback_video *v, struct test_job *t)
+{
+    t->job->base.sched = &v->sched;
+    list_add_tail(&t->job->base.list, &v->sched.pending_list);
+    atomic_inc(mock_sched_running(&v->sched));
+    t->job->base.parent = t->job->done;
+    mock_cb_job = &t->job->base;
+}
+
+/* JOB's timeout: whatever it finds, the job goes back to the scheduler, for free_job. */
+static void time_out(struct poulsback_video *v, struct poulsback_video_job *job)
+{
+    job->base.sched = &v->sched;
+    mock_sched_timedout(&v->sched, &job->base);
+    CHECK(v->sched.pending_list.next == &job->base.list);
+    list_del_init(&job->base.list);
 }
 
 static bool unit_unload(void)
@@ -731,7 +834,7 @@ static void test_prep_after_hold(void)
     picks[0] = 1, picks[1] = 2, picks[2] = 3, picks[3] = 4, picks[4] = n / 2;
     picks[5] = n - 3, picks[6] = n - 2, picks[7] = n - 1, picks[8] = n;
     for (i = 0; i < 9; i++) {
-        video = NULL;
+        reboot();
         v = bring_up();
         make_job(&a, 1);
         run_held_at(v, &a, picks[i]);
@@ -741,7 +844,7 @@ static void test_prep_after_hold(void)
     /* A HOLD between flushes (an IRQ anywhere in the preparation), in the
      * first job of a file and in the next one of that file. */
     make_job(&a, 1);
-    video = NULL;
+    reboot();
     v = bring_up();
     run_held(v, &a, 0, 0);
     nf = flush_count;
@@ -757,7 +860,7 @@ static void test_prep_after_hold(void)
     picks[0] = 1, picks[1] = 2, picks[2] = nf / 2, picks[3] = MSVDX_RENDEC_TOTAL_PAGES;
     picks[4] = MSVDX_RENDEC_TOTAL_PAGES + 1, picks[5] = nf - 2, picks[6] = nf - 1;
     for (i = 0; i < 7; i++) {
-        video = NULL;
+        reboot();
         v = bring_up();
         make_job(&a, 1);
         run_held(v, &a, 0, picks[i]);
@@ -765,7 +868,7 @@ static void test_prep_after_hold(void)
         drop_job(&a);
     }
     for (k = 1; k < mf; k++) {
-        video = NULL;
+        reboot();
         v = bring_up();
         make_job(&a, 1);
         run(&a);
@@ -778,7 +881,7 @@ static void test_prep_after_hold(void)
     }
     /* The next job of the same file (no RENDEC: only the unbound set). */
     for (k = 1; k <= m; k++) {
-        video = NULL;
+        reboot();
         v = bring_up();
         make_job(&a, 1);
         run(&a);
@@ -962,7 +1065,7 @@ static void test_route_open_line(void)
 
     for (mask = 0; mask < 2; mask++) {
         mock_debug_mask = mask ? SGX535_DEBUG_DMESG : 0;
-        video = NULL;
+        reboot();
         v = failed_then_next(&a, &b);
         route_raise = MSVDX_IRQ_MTX;
         mock_drm_line[0] = 0;
@@ -1099,7 +1202,7 @@ static void fault_case(int which)
         CHECK(v->state == VIDEO_WEDGED && b.job->done->error == -EIO);
         drop_job(&b);
         CHECK(!unit_unload() && poulsback_video_held(&drm));
-        video = NULL;
+        reboot();
         /* After VIDEO_FAULT_REARM_JOBS completions a fault resets again. */
         v = bring_up();
         v->fault_rearm = VIDEO_FAULT_REARM_JOBS;
@@ -1579,7 +1682,6 @@ static void missed_irq_case(int which)
 
     make_job(&a, 1);
     run(&a);
-    a.job->base.sched = &v->sched;
     mock_drm_errors = 0;
     if (which == 1) {
         bit26_pair(v, &a, MSVDX_PANIC_REASON_DECODE, bit26, true);
@@ -1592,21 +1694,15 @@ static void missed_irq_case(int which)
         reply(v, MSVDX_PANIC_ID, panic_dma, 0x100U, false);
         REG(MSVDX_INTERRUPT_STATUS) |= 0x100U;
     }
-    CHECK(video_timedout_job(&a.job->base) == DRM_GPU_SCHED_STAT_NOMINAL);
+    time_out(v, a.job);
     CHECK(a.job->done->signaled && a.job->done->error == -EIO);
     CHECK(v->irq_missed == (which == 2 ? 0U : 1U));
     CHECK(strstr(mock_drm_first_error, "MSVDX job timeout: irq=0x") != NULL);
     if (which >= 2) {
         CHECK(v->state == VIDEO_WEDGED && v->error == (which == 2 ? -ETIMEDOUT : -EIO));
-        /* The HOLD's job goes back on the pending list too, so free_job runs for it. */
-        CHECK(!list_empty(&v->sched.pending_list));
-        list_del_init(&a.job->base.list);
-        /* A later job timing out on the lost unit: back on the list as well. */
+        /* A later job times out on the lost unit. */
         make_job(&b, 1);
-        b.job->base.sched = &v->sched;
-        CHECK(video_timedout_job(&b.job->base) == DRM_GPU_SCHED_STAT_NOMINAL &&
-              !list_empty(&v->sched.pending_list));
-        list_del_init(&b.job->base.list);
+        time_out(v, b.job);
         drop_job(&b);
         drop_job(&a);
         CHECK(!unit_unload() && poulsback_video_held(&drm));
@@ -1614,8 +1710,6 @@ static void missed_irq_case(int which)
     }
     CHECK(v->state == VIDEO_READY && v->needs_reset && !v->active_job && !v->retry_job);
     CHECK(strstr(mock_drm_last_error, "reset before the next job") != NULL);
-    CHECK(!list_empty(&v->sched.pending_list)); /* back for free_job */
-    list_del_init(&a.job->base.list);
     drop_job(&a);
     make_job(&b, 1);
     run(&b);
@@ -1660,7 +1754,6 @@ static void watch_case(int which)
 
     make_job(&a, 1);
     run(&a);
-    a.job->base.sched = &v->sched;
     if (which == 3) {
         CHECK(!v->watch_work.work.pending);
         complete(v, &a);
@@ -1718,10 +1811,8 @@ static void watch_case(int which)
         errors = mock_drm_errors;
         if (which == 6)
             poulsback_video_irq(&drm);
-        if (which == 8) {
-            CHECK(video_timedout_job(&a.job->base) == DRM_GPU_SCHED_STAT_NOMINAL);
-            list_del_init(&a.job->base.list);
-        }
+        if (which == 8)
+            time_out(v, a.job);
         CHECK(v->state == VIDEO_READY && v->irq_missed == 1 && mock_drm_errors == errors);
         CHECK(which == 6 || writes == w);
         drop_job(&a);
@@ -1736,8 +1827,7 @@ static void watch_case(int which)
         return;
     case 7:
         missed_fault(v, &a, fault_mapped);
-        CHECK(video_timedout_job(&a.job->base) == DRM_GPU_SCHED_STAT_NOMINAL);
-        list_del_init(&a.job->base.list);
+        time_out(v, a.job);
         CHECK(a.job->done->signaled && a.job->done->error == -EIO && v->irq_missed == 1);
         w = writes;
         CHECK(flush_work(&v->watch_work.work) && !v->watch_work.work.pending);
@@ -1778,7 +1868,7 @@ static void during_retry_pause(void)
         REG(MSVDX_INTERRUPT_STATUS) |= MSVDX_IRQ_MMU_FAULT;
         poulsback_video_irq(&drm);
     } else if (pause_event == 3) {
-        CHECK(video_timedout_job(&pause_job->base) == DRM_GPU_SCHED_STAT_NOMINAL);
+        time_out(v, pause_job);
         CHECK(v->state == VIDEO_READY && v->retry_job == pause_job);
         CHECK(!pause_job->done->signaled);
     }
@@ -1796,7 +1886,6 @@ static void test_stale_timeout_no_service(void)
 
     make_job(&a, 1);
     run(&a);
-    a.job->base.sched = &v->sched;
     complete(v, &a);
     make_job(&b, 1);
     run(&b);
@@ -1804,11 +1893,9 @@ static void test_stale_timeout_no_service(void)
     REG(MSVDX_INTERRUPT_STATUS) |= 0x100U;
     w = writes;
     mock_drm_errors = 0;
-    CHECK(video_timedout_job(&a.job->base) == DRM_GPU_SCHED_STAT_NOMINAL);
+    time_out(v, a.job);
     CHECK(v->state == VIDEO_READY && v->active_job == b.job && !b.job->done->signaled);
     CHECK(writes == w && mock_drm_errors == 0 && v->irq_missed == 0);
-    CHECK(!list_empty(&v->sched.pending_list)); /* back for free_job */
-    list_del_init(&a.job->base.list);
     drop_job(&a);
     REG(MSVDX_INTERRUPT_STATUS) &= ~0x100U;
     REG(MSVDX_MMU_STATUS) = 0;
@@ -1822,36 +1909,57 @@ static void test_stale_timeout_no_service(void)
  * suspend's quiesce stops the scheduler. The timeout takes the hung job off
  * the pending list and wedges; the job's finished fence must still signal
  * (through its done fence's callback, or at the restart), or its syncobj and
- * reservation waiters block for good. The scheduler thread is unparked again
- * after the refused suspend. */
+ * reservation waiters block for good. The scheduler is unparked again after
+ * the refused suspend. */
 static void test_timeout_during_sleep_park(void)
 {
     struct poulsback_video *v = bring_up();
     struct test_job a;
-    unsigned runs = mock_tdr_runs;
+    unsigned runs = mock_tdr_runs, parks = mock_sched_parks;
 
     make_job(&a, 1);
     run(&a);
-    a.job->base.sched = &v->sched;
-    /* The scheduler's view of a running job: listed, its callback on done. */
-    list_add_tail(&a.job->base.list, &v->sched.pending_list);
-    a.job->base.mock_parent = a.job->done;
-    a.job->base.mock_cb = true;
-    mock_cb_job = &a.job->base;
+    sched_begin(v, &a);
     mock_tdr_inflight = &v->sched;
     CHECK(poulsback_video_sleep_prepare(&drm) != 0);
     CHECK(mock_tdr_runs == runs + 1 && !mock_tdr_inflight);
     CHECK(v->state == VIDEO_WEDGED && a.job->done->signaled && a.job->done->error == -EIO);
     CHECK(a.s_fence.finished.signaled);
-    mock_cb_job = NULL;
-    CHECK(!v->quiesced && !v->sched.thread->parked);
-    CHECK(v->sched.thread->parks == v->sched.thread->unparks);
+    CHECK(!v->quiesced && mock_sched_parks == parks + 1 && !mock_sched_parked(&v->sched));
+}
+
+/* A quiesce that parks the scheduler before it freed the last finished job, or while that job's
+ * timeout still runs: parked, it frees nothing. The UNLOAD frees the job and releases the unit;
+ * after a system sleep the unparked scheduler does. */
+static void parked_job_case(bool unload, bool timeout)
+{
+    struct poulsback_video *v = bring_up();
+    unsigned cleanups = mock_sched_cleanups;
+    struct test_job a;
+
+    make_job(&a, 1);
+    run(&a);
+    sched_begin(v, &a);
+    complete(v, &a);
+    CHECK(a.s_fence.finished.signaled && !list_empty(&v->sched.pending_list));
+    mock_tdr_inflight = timeout ? &v->sched : NULL;
+    if (!unload) {
+        mock_sched_looks = &v->sched;
+        CHECK(poulsback_video_sleep_prepare(&drm) == 0 && !mock_tdr_inflight);
+        CHECK(mock_sched_parked(&v->sched) && mock_sched_cleanups == cleanups);
+        poulsback_video_sleep_complete(&drm);
+        CHECK(!mock_sched_parked(&v->sched) && list_empty(&v->sched.pending_list));
+        CHECK(mock_sched_cleanups == cleanups + 1);
+        mock_sched_looks = NULL;
+    }
+    CHECK(unit_unload() && !mock_tdr_inflight);
+    CHECK(mock_sched_cleanups == cleanups + 1 && job_resources_released(&a));
 }
 
 /* A job that ends inside its own timeout: its completion waits with no interrupt, the timeout
- * services it, and the done fence wakes the scheduler's thread while the job is off the pending
- * list. The job is freed when the timeout puts it back, without a later job's wake. QUEUED: the
- * thread begins the next job and looks again, all before the timeout puts the first one back (its
+ * services it, and the done fence wakes the scheduler while the job is off the pending list. The
+ * job is freed when the timeout puts it back, without a later job's wake. QUEUED: the scheduler
+ * begins the next job and looks again, all before the timeout puts the first one back (its
  * worker was preempted between the two); the next job then really hangs, the next timeout is its
  * own, and the wake after that one frees the job but keeps what the held unit may still use. */
 static void timeout_ends_job_case(bool queued)
@@ -1862,12 +1970,8 @@ static void timeout_ends_job_case(bool queued)
 
     make_job(&a, 1);
     run(&a);
-    a.job->base.sched = &v->sched;
-    list_add_tail(&a.job->base.list, &v->sched.pending_list);
-    a.job->base.mock_parent = a.job->done;
-    a.job->base.mock_cb = true;
-    mock_cb_job = &a.job->base;
-    mock_sched_thread = &v->sched;
+    sched_begin(v, &a);
+    mock_sched_looks = &v->sched;
     if (queued) {
         make_job(&b, 1);
         b.job->base.sched = &v->sched;
@@ -1877,25 +1981,22 @@ static void timeout_ends_job_case(bool queued)
     reply(v, MSVDX_COMPLETED_ID, a.job->fence_val, 0, false);
     mock_tdr_inflight = &v->sched;
     mock_tdr_run();
-    mock_cb_job = NULL;
     CHECK(v->state == VIDEO_READY && v->irq_missed == 1 && v->completed_count == 1);
     CHECK(a.s_fence.finished.signaled && !a.s_fence.finished.error);
     CHECK(mock_sched_cleanups == cleanups + 1 && job_resources_released(&a));
     if (!queued) {
-        CHECK(list_empty(&v->sched.pending_list));
-        mock_sched_thread = NULL;
+        CHECK(list_empty(&v->sched.pending_list) && !poulsback_sched_running(&v->sched));
+        mock_sched_looks = NULL;
         CHECK(unit_unload());
         return;
     }
     CHECK(!mock_sched_queued && v->sched.pending_list.next == &b.job->base.list);
     run(&b);
-    b.job->base.mock_parent = b.job->done;
-    b.job->base.mock_cb = true;
+    b.job->base.parent = b.job->done;
     mock_cb_job = &b.job->base;
     mock_tdr_inflight = &v->sched;
     mock_tdr_run();
-    mock_cb_job = NULL;
-    mock_sched_thread = NULL;
+    mock_sched_looks = NULL;
     CHECK(v->state == VIDEO_WEDGED && v->error == -ETIMEDOUT);
     CHECK(b.job->done->signaled && b.job->done->error == -EIO && b.s_fence.finished.signaled);
     CHECK(mock_sched_cleanups == cleanups + 2 && list_empty(&v->sched.pending_list));
@@ -1912,7 +2013,6 @@ static void retry_twice_case(int which)
 
     make_job(&a, 1);
     run(&a);
-    a.job->base.sched = &v->sched;
     bit26_pair(v, &a, MSVDX_PANIC_REASON_DECODE, bit26, true);
     t0 = mock_now_ns;
     CHECK(flush_work(&v->retry_work) && v->active_job == a.job);
@@ -1947,8 +2047,6 @@ static void retry_twice_case(int which)
         complete(v, &a);
         CHECK(a.job->done->signaled && !a.job->done->error && v->resubmit.ok == 1);
         CHECK(strstr(mock_drm_line, "completed in") && strstr(mock_drm_line, "attempt 3"));
-        if (which == 3)
-            list_del_init(&a.job->base.list);
         drop_job(&a);
         CHECK(v->state == VIDEO_READY && unit_unload());
         return;
@@ -1993,15 +2091,12 @@ static void retry_edge_case(int which)
 
     make_job(&a, 1);
     run(&a);
-    a.job->base.sched = &v->sched;
     if (which == 0) {
         reply(v, MSVDX_FAILED_ID, a.job->fence_val, bit26, true);
         CHECK(v->retry_job == a.job && !a.job->done->signaled);
-        CHECK(video_timedout_job(&a.job->base) == DRM_GPU_SCHED_STAT_NOMINAL);
+        time_out(v, a.job);
         CHECK(v->state == VIDEO_READY && !v->retry_job && v->needs_reset);
         CHECK(a.job->done->signaled && a.job->done->error == -EIO && v->failed_count == 1);
-        CHECK(!list_empty(&v->sched.pending_list)); /* back for free_job */
-        list_del_init(&a.job->base.list);
         drop_job(&a);
         CHECK(job_resources_owned(&a) && unit_unload());
         return;
@@ -2013,9 +2108,8 @@ static void retry_edge_case(int which)
         CHECK(v->retry_job == a.job && v->retry_work.pending);
     }
     if (which == 1) {
-        CHECK(video_timedout_job(&a.job->base) == DRM_GPU_SCHED_STAT_NOMINAL);
+        time_out(v, a.job);
         CHECK(v->state == VIDEO_READY && v->retry_job == a.job && !a.job->done->signaled);
-        list_del_init(&a.job->base.list);
         CHECK(flush_work(&v->retry_work) && v->active_job == a.job);
         complete(v, &a);
         CHECK(a.job->done->signaled && !a.job->done->error);
@@ -2094,7 +2188,6 @@ static void test_close_during_run(void)
     struct poulsback_vm space = {.refs = 1};
     struct drm_file file = {0};
     struct poulsback_video_file *vf;
-    struct ww_acquire_ctx acquire;
     struct test_job t;
 
     int modules = mock_module_refs;
@@ -2107,7 +2200,7 @@ static void test_close_during_run(void)
     make_job(&t, vf->file_id);
     mock_wait_hook = NULL;
     CHECK(video_file_charge(v, vf, t.job) == 0); /* the submit's admission */
-    video_publish_job(vf, t.job, &acquire, NULL);
+    CHECK(video_push_job(vf, t.job, &file, 0, 0) == 0);
     kfree_watch = vf;
     watched_freed = false;
     run(&t);
@@ -2133,7 +2226,6 @@ static void test_unload_keeps_closed_state(void)
     struct poulsback_vm space = {.refs = 1};
     struct drm_file file = {0};
     struct poulsback_video_file *vf;
-    struct ww_acquire_ctx acquire;
     struct test_job t;
 
     file_vm = &space;
@@ -2141,7 +2233,7 @@ static void test_unload_keeps_closed_state(void)
     make_job(&t, vf->file_id);
     mock_wait_hook = NULL;
     CHECK(video_file_charge(v, vf, t.job) == 0);
-    video_publish_job(vf, t.job, &acquire, NULL);
+    CHECK(video_push_job(vf, t.job, &file, 0, 0) == 0);
     poulsback_video_file_close(&file);
     CHECK(list_empty(&v->files) && atomic_read(&v->file_states) == 1);
     CHECK(!unit_unload() && strstr(mock_drm_last_error, "states=1"));
@@ -2174,7 +2266,6 @@ static void test_file_queue_bound(void)
     struct poulsback_vm space = {.refs = 1};
     struct drm_file file = {0};
     struct poulsback_video_file *vf;
-    struct ww_acquire_ctx acquire;
     struct test_job a, b, c, d;
     unsigned wakeups;
 
@@ -2187,7 +2278,7 @@ static void test_file_queue_bound(void)
     CHECK(video_file_charge(v, vf, a.job) == 0 && a.job->file == vf);
     CHECK(vf->queued == a.job->charge && a.job->charge > (3U << 20));
     a.job->cmd_len = 64; /* what the unit is fed */
-    video_publish_job(vf, a.job, &acquire, NULL);
+    CHECK(video_push_job(vf, a.job, &file, 0, 0) == 0);
 
     make_job(&b, vf->file_id);
     b.job->cmd_len = 2U << 20;
@@ -2224,6 +2315,671 @@ static void test_file_queue_bound(void)
     CHECK(!unit_unload() && poulsback_video_held(&drm));
 }
 
+/* SUBMIT from the client's arguments. Its picture is one MPEG-2 slice of 64x64: BO 1 holds the
+ * command stream, its descriptors and its message, one page each, 2 the bitstream, 3 is the target
+ * surface, 4 a BO the picture does not name. */
+#define BITSTREAM_VA 0x61000000U
+#define SURFACE_VA 0x62000000U
+#define SPARE_VA 0x63000000U
+
+static bool rendec_words(struct msvdx_cmd_writer *w, u32 reg, const u32 *words, u32 n)
+{
+    bool ok = msvdx_cmd_rendec_chunk_begin(w, reg);
+
+    while (n--)
+        ok = ok && msvdx_cmd_rendec_put(w, *words++);
+    return ok && msvdx_cmd_rendec_chunk_end(w);
+}
+
+static void build_picture(u8 *cmd)
+{
+    const struct msvdx_cmd_layout layout = {cmd, JOB_VA, PAGE_SIZE, PAGE_SIZE, 8, 2 * PAGE_SIZE, 1};
+    const u32 entropy = 0x0bU, size = 63U << 12 | 63U, luma = SURFACE_VA;
+    const u32 chroma = SURFACE_VA + 512U * 64U;
+    /* OPERATING_MODE: 512-byte rows, MPEG-2 */
+    const u32 mode = 4U << 24 | 1U << 20 | 3U << 16 | 1U << 13 | 1U << 12;
+    const u32 frame[] = {size, size, mode, luma, chroma, luma, luma}, range_map[] = {luma, chroma};
+    struct msvdx_cmd_writer w;
+    u32 refs[32], i;
+
+    for (i = 0; i < ARRAY_SIZE(refs); i++)
+        refs[i] = i & 1 ? chroma : luma;
+    CHECK(msvdx_cmd_init(&w, &layout) && msvdx_cmd_begin_slice_raw(&w));
+    CHECK(msvdx_cmd_bitstream_begin(&w, BITSTREAM_VA, 128, 0, 0));
+    CHECK(msvdx_cmd_reg_begin(&w, 0) && msvdx_cmd_reg_put(&w, 0x0480080cU, entropy) &&
+          msvdx_cmd_reg_end(&w));
+    CHECK(msvdx_cmd_rendec_begin(&w) && rendec_words(&w, 0x0810, &entropy, 1) &&
+          rendec_words(&w, 0x1000, frame, ARRAY_SIZE(frame)) &&
+          rendec_words(&w, 0x1028, range_map, ARRAY_SIZE(range_map)) &&
+          rendec_words(&w, 0x1100, refs, ARRAY_SIZE(refs)) && msvdx_cmd_rendec_end(&w));
+    CHECK(msvdx_cmd_end_slice(&w, 1, mode, 0, 0x0303, 0) &&
+          msvdx_cmd_finalize_picture(&w, true) == 1);
+}
+
+static void client_open(struct client *c)
+{
+    static const struct {
+        u32 va, size, flags;
+    } bos[] = {
+        {JOB_VA, 3 * PAGE_SIZE, 0},
+        {BITSTREAM_VA, PAGE_SIZE, 0},
+        {SURFACE_VA, 512 * 96, POULSBACK_VIDEO_BO_WRITE},
+        {SPARE_VA, PAGE_SIZE, 0},
+    };
+    unsigned i;
+
+    memset(c, 0, sizeof(*c));
+    c->vm.refs = 1;
+    file_vm = &c->vm;
+    for (i = 0; i < ARRAY_SIZE(bos); i++) {
+        bo_init(&c->bo[i].obj, 0);
+        c->bo[i].va = bos[i].va;
+        c->bo[i].size = bos[i].size;
+        c->list[i] = (struct poulsback_video_bo){i + 1, bos[i].flags};
+    }
+    c->list[i] = c->list[i - 1]; /* past bo_count: BO 4 again */
+    c->bo[0].obj.bytes = c->cmd;
+    build_picture(c->cmd);
+    c->args = (struct poulsback_video_submit){
+        .abi = POULSBACK_VIDEO_ABI,
+        .cmd_bo_handle = 1,
+        .msg_offset = 2 * PAGE_SIZE,
+        .msg_count = 1,
+        .msg_bytes = MSVDX_RENDER_BYTES,
+        .bo_count = ARRAY_SIZE(bos),
+        .bos = (uintptr_t)c->list,
+    };
+}
+
+static int submit(struct client *c)
+{
+    struct poulsback_video_submit args = c->args;
+
+    return poulsback_video_submit_ioctl(&drm, &args, &c->file);
+}
+
+/* The job the last accepted submit queued. */
+static struct test_job queued_job(void)
+{
+    return (struct test_job){.job =
+                                 container_of(mock_sched_pushed, struct poulsback_video_job, base)};
+}
+
+/* The running queued job's completion and its free_job. */
+static void end_queued(struct poulsback_video *v, struct test_job *t)
+{
+    CHECK(v->active_job == t->job);
+    sched_begin(v, t);
+    complete(v, t);
+    CHECK(t->job->base.s_fence->finished.signaled && !t->job->base.s_fence->finished.error);
+    list_del_init(&t->job->base.list);
+    drop_job(t);
+}
+
+/* What a submit may hold only until it is refused or its job is released. */
+struct ledger {
+    int heap, space, bos, syncobjs, in_fence, file_states, modules;
+    unsigned kv, pages, finished, entered, locked, charge;
+};
+static struct ledger ledger(const struct client *c)
+{
+    const struct poulsback_video_file *vf = c->file.driver_priv;
+    const struct poulsback_video *v = rcu_dereference(video);
+
+    return (struct ledger){
+        .heap = heap_live,
+        .space = c->vm.refs - (v && v->pd_vm == &c->vm),
+        .bos = c->bo[0].obj.refs + c->bo[1].obj.refs + c->bo[2].obj.refs + c->bo[3].obj.refs,
+        .syncobjs = mock_syncobjs[0].refs + mock_syncobjs[1].refs,
+        .in_fence = mock_syncobjs[0].fence ? mock_syncobjs[0].fence->refs : 0,
+        .file_states = v ? atomic_read(&v->file_states) : 0,
+        .modules = mock_module_refs,
+        .kv = mock_kv_live,
+        .pages = mock_pages_live,
+        .finished = mock_finished_live,
+        .entered = mock_dev_entered,
+        .locked = mock_resv_locked,
+        .charge = vf ? vf->queued : 0,
+    };
+}
+static bool same(struct ledger a, struct ledger b)
+{
+    return !memcmp(&a, &b, sizeof(a));
+}
+
+/* C's submit is refused with ERR, queues nothing and leaves what was held before. */
+static void refused(struct client *c, int err, const char *what)
+{
+    const struct drm_sched_job *pushed = mock_sched_pushed;
+    struct ledger before = ledger(c);
+    int ret = submit(c);
+    bool ok = ret == err && mock_sched_pushed == pushed && same(before, ledger(c));
+
+    CHECK(ok);
+    if (!ok)
+        fprintf(stderr, "refused submit, %s: %d\n", what, ret);
+}
+
+/* A legal submit: each BO is referenced and synchronized as listed, the in-syncobj's fence is
+ * waited for and the out-syncobj holds the job's end. The client rewrites its command BO after the
+ * ioctl and closes its file: the unit is fed the kernel's copy, from the kernel's addresses. The
+ * job's release gives back the rest. */
+static void test_submit_accepted(void)
+{
+    struct poulsback_video *v = bring_up();
+    static struct client c;
+    static u8 copy[PAGE_SIZE];
+    struct dma_fence in = {.refs = 1}, *out;
+    struct ledger before;
+    struct msvdx_message m;
+    struct test_job t;
+    u8 fed[MSVDX_RENDER_BYTES];
+    unsigned i;
+
+    client_open(&c);
+    mock_syncobjs[0].fence = &in;
+    before = ledger(&c);
+    c.args.in_syncobj = 1;
+    c.args.out_syncobj = 2;
+    CHECK(submit(&c) == 0);
+    t = queued_job();
+    out = mock_syncobjs[1].fence;
+    CHECK(out == &t.job->base.s_fence->finished && !out->signaled);
+    CHECK(t.job->base.dependencies.dep == &in);
+    for (i = 0; i < ARRAY_SIZE(c.bo); i++) {
+        const struct drm_gem_object *obj = &c.bo[i].obj;
+
+        CHECK(obj->refs == 1 && obj->resv->fence == out && !obj->resv->locked);
+        CHECK(obj->waits_for_reads == (i == 2) &&
+              obj->resv->usage == (i == 2 ? DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ));
+    }
+    CHECK(poulsback_file_video(&c.file)->queued == t.job->charge && t.job->charge);
+
+    CHECK(t.job->cmd_len <= PAGE_SIZE);
+    memcpy(copy, t.job->cmd_buf, t.job->cmd_len);
+    memset(c.cmd, 0xff, sizeof(c.cmd));
+    run(&t);
+    poulsback_video_file_close(&c.file);
+    CHECK(!memcmp(page_address(v->hw.cmd_set[v->hw.bound][0]), copy, sizeof(copy)));
+    for (i = 0; i < MSVDX_RENDER_BYTES; i += 4)
+        put_unaligned_le32(REG(v->hw.to_mtx_off + i), fed + i);
+    CHECK(msvdx_message_decode(fed, sizeof(fed), MSVDX_HOST_TO_MTX, &m) == MSVDX_OK &&
+          m.message_id == MSVDX_RENDER_ID);
+    CHECK(m.payload.render.lldma_address - POULSBACK_VM_MSVDX_CMD_VA < t.job->cmd_len);
+    CHECK(m.payload.render.fence_value == t.job->fence_val &&
+          (m.payload.render.mmu_ptd & PAGE_MASK) == v->hw.msvdx_pd_phys);
+
+    end_queued(v, &t);
+    CHECK(out->signaled && !out->error); /* the syncobj keeps it past the job */
+    dma_fence_put(out);
+    mock_syncobjs[1].fence = NULL;
+    CHECK(same(before, ledger(&c)));
+    mock_syncobjs[0].fence = NULL;
+    file_vm = NULL;
+    CHECK(unit_unload());
+}
+
+/* One word of a legal submit changed. */
+static void test_submit_refused(void)
+{
+#define WORD(field) offsetof(struct client, field)
+    static const struct {
+        const char *name;
+        size_t word;
+        u32 value;
+        int err;
+    } rows[] = {
+        {"ABI", WORD(args.abi), POULSBACK_VIDEO_ABI + 1, -EINVAL},
+        {"flags", WORD(args.flags), 1, -EINVAL},
+        {"reserved word", WORD(args.reserved[3]), 1, -EINVAL},
+        {"context past 8 bits", WORD(args.context_id), 0x100, -EINVAL},
+        {"no command BO", WORD(args.cmd_bo_handle), 0, -EINVAL},
+        {"command BO not listed", WORD(args.cmd_bo_handle), 5, -EINVAL},
+        {"no BO list", WORD(args.bos), 0, -EINVAL},
+        {"unmapped BO list", WORD(args.bos), 16, -EFAULT},
+        {"no BO", WORD(args.bo_count), 0, -EINVAL},
+        {"too many BOs", WORD(args.bo_count), POULSBACK_VIDEO_SUBMIT_MAX_BOS + 1, -EINVAL},
+        {"BO listed twice", WORD(args.bo_count), 5, -EINVAL},
+        {"unknown BO", WORD(list[3].handle), 5, -ENOENT},
+        {"unknown BO flag", WORD(list[3].flags), 2, -EINVAL},
+        {"BO of another class", WORD(bo[3].va), 0x34000000U, -EINVAL},
+        {"BO past its class", WORD(bo[3].size), 0x70000000U, -EINVAL},
+        {"BO above 4 GiB", WORD(bo[3].va) + 4, 1, -EINVAL},
+        {"target listed for reading", WORD(list[2].flags), 0, -EINVAL},
+        {"target smaller than the picture", WORD(bo[2].size), PAGE_SIZE, -EINVAL},
+        {"message misaligned", WORD(args.msg_offset), 2 * PAGE_SIZE + 2, -EINVAL},
+        {"message past the command BO", WORD(args.msg_offset), 3 * PAGE_SIZE, -EINVAL},
+        {"message offset wraps", WORD(args.msg_offset), 0xfffffffcU, -EINVAL},
+        {"no message there", WORD(args.msg_offset), 0, -EINVAL},
+        {"unknown in-syncobj", WORD(args.in_syncobj), 3, -ENOENT},
+        {"in-syncobj without a fence", WORD(args.in_syncobj), 1, -EINVAL},
+        {"unknown out-syncobj", WORD(args.out_syncobj), 3, -ENOENT},
+        {"unreadable command BO", WORD(bo[0].obj.bytes), 0, -EIO},
+    };
+#undef WORD
+    struct poulsback_video *v = bring_up();
+    static struct client legal, c;
+    struct test_job t;
+    unsigned i, w;
+
+    /* The file has its video state and its context's page already. */
+    client_open(&c);
+    CHECK(submit(&c) == 0);
+    t = queued_job();
+    drop_job(&t);
+    legal = c;
+    w = writes;
+    for (i = 0; i < ARRAY_SIZE(rows); i++) {
+        memcpy((char *)&c + rows[i].word, &rows[i].value, sizeof(rows[i].value));
+        if (rows[i].word == offsetof(struct client, args.bos))
+            c.args.bos = rows[i].value; /* a 64-bit host's pointer has a high word too */
+        else if (rows[i].word == offsetof(struct client, bo[0].obj.bytes))
+            c.bo[0].obj.bytes = NULL;
+        refused(&c, rows[i].err, rows[i].name);
+        c = legal;
+    }
+    CHECK(writes == w && v->state == VIDEO_READY); /* none reached the unit */
+    CHECK(submit(&c) == 0);
+    t = queued_job();
+    drop_job(&t);
+    poulsback_video_file_close(&c.file);
+    file_vm = NULL;
+    CHECK(unit_unload());
+}
+
+/* Each allocation of a file's first submit, then each call from the scheduler's job to the last
+ * BO's dependencies, fails once: the errno, no charge, and nothing left at the file's close. */
+static void submit_fault_case(unsigned *fail_in, int err)
+{
+    static struct client c;
+    struct dma_fence in = {.refs = 1};
+    unsigned n;
+
+    bring_up();
+    mock_syncobjs[0].fence = &in;
+    for (n = 1;; n++) {
+        const struct poulsback_video_file *vf;
+        struct ledger before;
+        struct test_job t;
+        bool done;
+        int ret;
+
+        client_open(&c);
+        c.args.in_syncobj = 1;
+        c.args.out_syncobj = 2;
+        before = ledger(&c);
+        *fail_in = n;
+        ret = submit(&c);
+        done = *fail_in; /* past the last one */
+        *fail_in = 0;
+        CHECK(ret == (done ? 0 : err));
+        if (!ret) {
+            t = queued_job();
+            drop_job(&t);
+            dma_fence_put(mock_syncobjs[1].fence);
+            mock_syncobjs[1].fence = NULL;
+        }
+        vf = poulsback_file_video(&c.file);
+        CHECK(!vf || !vf->queued);
+        poulsback_video_file_close(&c.file);
+        CHECK(same(before, ledger(&c)));
+        if (done || ret != err)
+            break;
+    }
+    CHECK(n > 8);
+    mock_syncobjs[0].fence = NULL;
+    file_vm = NULL;
+    CHECK(unit_unload());
+}
+
+/* What a legal submit is refused for: a removed device, a unit that does not answer, no firmware
+ * (the next submit probes and loads again), a signal or a HOLD while the file's queue is full, a
+ * file without a space, and the HOLD from then on, for a new file too. */
+static void test_submit_unavailable(void)
+{
+    static struct client c, other;
+    struct poulsback_video_file *vf;
+    struct test_job t;
+    u32 more;
+
+    memset(regs, 0, sizeof(regs));
+    client_open(&c);
+    mock_unplugged = true;
+    refused(&c, -ENODEV, "removed device");
+    mock_unplugged = false;
+    refused(&c, -EIO, "unit without a core ID");
+    CHECK(!rcu_dereference(video));
+    REG(MSVDX_CORE_ID) = 0x0303807fU;
+    load_error = -EINVAL; /* a bad video_fw */
+    CHECK(submit(&c) == -ENOENT);
+    refused(&c, -ENOENT, "no firmware");
+    load_error = 0;
+    CHECK(submit(&c) == 0);
+    t = queued_job();
+    vf = t.job->file;
+
+    more = VIDEO_FILE_QUEUE_BYTES - vf->queued;
+    vf->queued += more; /* as of more queued jobs */
+    mock_wait_hook = wait_signal;
+    refused(&c, -ERESTARTSYS, "signal at a full queue");
+    client_open(&other);
+    file_vm = NULL;
+    refused(&other, -ENODEV, "file without a space");
+
+    file_vm = &c.vm;
+    bound_v = rcu_dereference(video);
+    mock_wait_hook = wait_hold;
+    CHECK(submit(&c) == -EIO && poulsback_video_held(&drm));
+    mock_wait_hook = NULL;
+    CHECK(vf->queued == VIDEO_FILE_QUEUE_BYTES);
+    vf->queued -= more;
+    refused(&c, -EIO, "HOLD");
+    file_vm = &other.vm;
+    refused(&other, -EIO, "HOLD, new file");
+    CHECK(!poulsback_file_video(&other.file));
+
+    /* The job queued before the HOLD never reaches the unit. */
+    CHECK(IS_ERR(video_run_job(&t.job->base)));
+    drop_job(&t);
+    CHECK(!c.bo[0].obj.refs && !vf->queued);
+    poulsback_video_file_close(&c.file);
+    file_vm = NULL;
+    CHECK(!unit_unload());
+}
+
+/* The codec state page the unit's directory maps: zeroed for a new (file, context), the same with
+ * its content for a later job of it, never another context's or file's. */
+static u8 *run_state_page(struct poulsback_video *v, struct client *c, u32 context)
+{
+    struct test_job t;
+    u8 *state;
+    u32 pte;
+
+    file_vm = &c->vm;
+    c->args.context_id = context;
+    CHECK(submit(c) == 0);
+    t = queued_job();
+    state = page_address(t.job->state_page);
+    CHECK(!poulsback_vm_pte(page_to_phys(t.job->state_page), 0, &pte));
+    run(&t);
+    end_queued(v, &t);
+    CHECK(((u32 *)page_address(v->hw.pt_set[v->hw.bound]))[MSVDX_STATE_PT_INDEX] == pte);
+    return state;
+}
+
+static void test_submit_state_page(void)
+{
+    struct poulsback_video *v = bring_up();
+    static struct client a, b;
+    unsigned pages = mock_pages_live;
+    u8 *page, *next;
+
+    client_open(&a);
+    client_open(&b);
+    page = run_state_page(v, &a, 255);
+    CHECK(!memchr_inv(page, 0, PAGE_SIZE));
+    memset(page, 0x5a, PAGE_SIZE); /* the firmware's save */
+    next = run_state_page(v, &a, 0);
+    CHECK(next != page && !memchr_inv(next, 0, PAGE_SIZE));
+    next = run_state_page(v, &b, 255);
+    CHECK(next != page && !memchr_inv(next, 0, PAGE_SIZE));
+    CHECK(run_state_page(v, &a, 255) == page && !memchr_inv(page, 0x5a, PAGE_SIZE));
+    poulsback_video_file_close(&a.file);
+    poulsback_video_file_close(&b.file);
+    CHECK(mock_pages_live == pages);
+    file_vm = NULL;
+    CHECK(unit_unload());
+}
+
+/* An unmap in the space of the job that runs invalidates the unit's translations, in another space
+ * or with no job nothing; one that does not finish is HOLD, and a held unit takes no write. */
+static void test_vm_unmapped(void)
+{
+    struct poulsback_video *v = bring_up();
+    struct poulsback_vm other = {.refs = 1};
+    struct test_job a;
+    unsigned w = writes;
+
+    make_job(&a, 1);
+    CHECK(poulsback_video_vm_unmapped(&a.vm) == 0 && writes == w);
+    run(&a);
+    w = writes;
+    CHECK(poulsback_video_vm_unmapped(&other) == 0 && writes == w);
+    CHECK(poulsback_video_vm_unmapped(&a.vm) == 0);
+    CHECK(writes_of(w, MSVDX_MMU_CONTROL0, false, MSVDX_MMU_CTRL0_FLUSH_INVALDC) == 1);
+    CHECK(!REG(MSVDX_MMU_CONTROL0) && v->active_job == a.job && !a.job->done->signaled);
+    mmu_stuck = true;
+    CHECK(poulsback_video_vm_unmapped(&a.vm) == -EIO);
+    mmu_stuck = false;
+    CHECK(v->state == VIDEO_WEDGED && a.job->done->signaled && a.job->done->error == -EIO);
+    w = writes;
+    CHECK(poulsback_video_vm_unmapped(&a.vm) == 0 && writes == w);
+    drop_job(&a);
+    CHECK(job_resources_owned(&a) && !unit_unload());
+}
+
+/* A reply that latched no interrupt while the route was closed for a system sleep is serviced when
+ * the display's handler opens it, on this device only. */
+static void test_route_opened_after_resume(void)
+{
+    struct poulsback_video *v;
+    struct drm_device other = {.dev = &mock_device};
+    struct test_job a;
+
+    poulsback_video_route_opened(&drm); /* no decoder yet */
+    v = bring_up();
+    make_job(&a, 1);
+    run(&a);
+    mtx_took_all(v);
+    reply(v, MSVDX_COMPLETED_ID, a.job->fence_val, 0, false);
+    poulsback_video_route_opened(&other);
+    CHECK(v->active_job == a.job && !a.job->done->signaled);
+    poulsback_video_route_opened(&drm);
+    CHECK(!v->active_job && a.job->done->signaled && !a.job->done->error);
+    drop_job(&a);
+    CHECK(unit_unload());
+}
+
+/* Hibernation: prepare, the image's freeze and thaw, the power-off and its resume, complete. The
+ * unit is off after each suspend and booted once by each resume; the scheduler stays parked until
+ * complete, which boots nothing again, and the next job runs on wiped RENDEC pages. */
+static void test_sleep_cycle(void)
+{
+    struct poulsback_video *v = bring_up();
+    unsigned i, w, offs = mock_power_offs, booted = boots;
+    struct test_job a;
+
+    CHECK(poulsback_video_sleep_prepare(&drm) == 0);
+    for (i = 1; i <= 2; i++) {
+        CHECK(poulsback_video_sleep_suspend(&drm) == 0);
+        CHECK(!v->hw.power_on && mock_power_offs == offs + i && !mock_route_open);
+        CHECK(poulsback_video_sleep_resume(&drm, 0) == 0);
+        CHECK(v->hw.power_on && v->hw.fw_ready && boots == booted + i && mock_route_open);
+        CHECK(mock_sched_parked(&v->sched));
+    }
+    w = writes;
+    poulsback_video_sleep_complete(&drm);
+    CHECK(!mock_sched_parked(&v->sched) && writes == w && v->state == VIDEO_READY);
+    make_job(&a, 1);
+    run(&a);
+    CHECK(writes_of(w, MSVDX_RENDEC_BASE_ADDR0, false, POULSBACK_VM_MSVDX_RENDEC_A_VA) == 1);
+    complete(v, &a);
+    CHECK(a.job->done->signaled && !a.job->done->error);
+    drop_job(&a);
+    CHECK(unit_unload());
+}
+
+/* CASE 0: the platform's restore failed: HOLD, the unit left off and untouched. 1: the resume's
+ * boot fails: its error and HOLD. 2: a fault between the thaw and the power-off: HOLD, and the
+ * suspend refuses with the unit on. Complete then unparks the scheduler and retries no boot. */
+static void sleep_failure_case(int which)
+{
+    struct poulsback_video *v = bring_up();
+    unsigned w, offs, booted;
+
+    CHECK(poulsback_video_sleep_prepare(&drm) == 0 && poulsback_video_sleep_suspend(&drm) == 0);
+    offs = mock_power_offs;
+    w = writes;
+    if (which == 0) {
+        CHECK(poulsback_video_sleep_resume(&drm, -ENODEV) == -ENODEV);
+        CHECK(writes == w && !v->hw.power_on);
+    } else if (which == 1) {
+        boot_error = -ETIMEDOUT;
+        CHECK(poulsback_video_sleep_resume(&drm, 0) == -ETIMEDOUT);
+        boot_error = 0;
+    } else {
+        CHECK(poulsback_video_sleep_resume(&drm, 0) == 0);
+        msvdx_event(MSVDX_IRQ_MMU_FAULT);
+        w = writes;
+        CHECK(poulsback_video_sleep_suspend(&drm) == -EBUSY);
+        CHECK(writes == w && v->hw.power_on);
+    }
+    CHECK(poulsback_video_held(&drm) && mock_power_offs == offs);
+    w = writes;
+    booted = boots;
+    poulsback_video_sleep_complete(&drm);
+    CHECK(!mock_sched_parked(&v->sched) && writes == w && boots == booted);
+    CHECK(!unit_unload());
+}
+
+/* A CMD_FAILED with a watchdog's compare match in its status logs what the engine waits on; the
+ * job then fails like any other. */
+static void test_watchdog_line(void)
+{
+    struct poulsback_video *v = bring_up();
+    struct test_job t[2];
+    unsigned i;
+
+    for (i = 0; i < 2; i++) {
+        make_job(&t[i], 1);
+        run(&t[i]);
+        REG(MSVDX_DMAC_COUNT_CH0 + 2 * MSVDX_DMAC_CHANNEL_SPAN) = 0x1234;
+        REG(MSVDX_FE_WDTIMER) = 820;
+        reply(v, MSVDX_FAILED_ID, t[i].job->fence_val, i ? MSVDX_IRQ_FE_WDT_CM0 : 0, true);
+        CHECK(!strstr(mock_drm_line, "MSVDX watchdog") == !i);
+        CHECK(v->state == VIDEO_READY && v->needs_reset && t[i].job->done->error == -EIO);
+        drop_job(&t[i]);
+    }
+    CHECK(strstr(mock_drm_line, "/00001234/") && strstr(mock_drm_line, "fe=820 "));
+    CHECK(unit_unload());
+}
+
+static const char *metrics_text(void)
+{
+    static struct seq_file m;
+
+    memset(&m, 0, sizeof(m));
+    poulsback_video_metrics(&m);
+    return m.buf;
+}
+static const char *debugfs_text(void)
+{
+    static struct seq_file m;
+    struct inode inode = {.i_private = &drm};
+    struct file file;
+
+    memset(&m, 0, sizeof(m));
+    CHECK(mock_debugfs_fops->open(&inode, &file) == 0 && file.show(&m, NULL) == 0);
+    return m.buf;
+}
+
+/* The metrics and the debugfs file name each count by the same key. The firmware's scratch word is
+ * read only while the firmware runs. */
+static void test_counts_text(void)
+{
+    struct dentry root;
+    struct drm_minor primary = {0};
+    struct drm_device dev = {.dev = &mock_device, .primary = &primary};
+    struct poulsback_video *v;
+    char line[64];
+    unsigned i;
+
+    poulsback_video_debugfs_init(&dev);
+    CHECK(!mock_debugfs_name); /* no debugfs */
+    primary.debugfs_root = &root;
+    poulsback_video_debugfs_init(&dev);
+    CHECK(mock_debugfs_name && !strcmp(mock_debugfs_name, "poulsback_video"));
+    CHECK(!strcmp(metrics_text(), "video.state down\n"));
+    CHECK(!strcmp(debugfs_text(), "state: uninitialized\n"));
+
+    v = bring_up();
+    {
+        const struct {
+            const char *key;
+            u32 *count;
+        } rows[] = {
+            {"completed", &v->completed_count},
+            {"failed", &v->failed_count},
+            {"resets", &v->reset_count},
+            {"switch_reloads", &v->switch_reloads},
+            {"s3_reread_recovered", &v->hw.s3.recovered},
+            {"s3_drain_reread_recovered", &v->hw.s3_drain_recovered},
+            {"s3_unreadable_reset", &v->hw.s3_unreadable_resets},
+            {"irq_missed", &v->irq_missed},
+            {"retries", &v->resubmit.count},
+            {"retry_ok", &v->resubmit.ok},
+            {"retry_failed", &v->resubmit.failed},
+            {"retry_storms", &v->resubmit.storms},
+            {"retry_us_max", &v->resubmit.us_max},
+            {"retry_again", &v->resubmit.again},
+        };
+
+        v->busy_ns = 5000000000ULL;
+        v->resubmit.us_sum = 6000000000ULL;
+        for (i = 0; i < ARRAY_SIZE(rows); i++)
+            *rows[i].count = 100 + i;
+        for (i = 0; i < ARRAY_SIZE(rows); i++) {
+            snprintf(line, sizeof(line), "video.%s %u\n", rows[i].key, 100 + i);
+            CHECK(strstr(metrics_text(), line));
+            snprintf(line, sizeof(line), "\n%s: %u\n", rows[i].key, 100 + i);
+            CHECK(strstr(debugfs_text(), line));
+        }
+    }
+    CHECK(strstr(metrics_text(), "video.state ready\n") &&
+          strstr(metrics_text(), "video.busy_ns 5000000000\n") &&
+          strstr(metrics_text(), "video.retry_us_sum 6000000000\n"));
+    REG(MSVDX_COMMS_SCRATCH(v->hw.comms_base)) = 7;
+    CHECK(strstr(debugfs_text(), "state: ready\n") && strstr(debugfs_text(), "\nfw_scratch: 7\n") &&
+          strstr(debugfs_text(), "\nretry_us_sum: 6000000000\n"));
+    CHECK(poulsback_video_sleep_prepare(&drm) == 0);
+    CHECK(strstr(debugfs_text(), "\nfw_ready: 0\n") && strstr(debugfs_text(), "\nfw_scratch: -\n"));
+    poulsback_video_sleep_complete(&drm);
+    video_wedge(v, -EIO);
+    CHECK(strstr(metrics_text(), "video.state wedged\n"));
+    CHECK(!unit_unload());
+}
+
+/* VIDEO_INFO's boot of an Oak Trail decoder, with the debug mask's dmesg category, notes the
+ * clock-gating register, or that it cannot be read: the gate shut, the display's island off, or
+ * all ones. The model aborts on a read without the display's power. */
+static void oaktrail_note_case(int which)
+{
+    char want[64] = "unavailable";
+    u32 gen;
+
+    memset(regs, 0, sizeof(regs));
+    REG(MSVDX_CORE_ID) = 0x0303807fU;
+    mock_lincroft = true;
+    mock_debug_mask = SGX535_DEBUG_DMESG;
+    mock_dev_priv.vdc_reg = &mock_dev_priv;
+    mock_dev_priv.ospm_base = 0x1000;
+    mock_dev_priv.apm_base = 0x2000;
+    mock_vdc_clockgating = which == 3 ? U32_MAX : 0x00f00000U;
+    mock_display_off = which == 1;
+    mock_pm_sss = which == 2 ? PSB_PWRGT_DISPLAY_MASK : 0;
+    CHECK(info_caps(&gen) & POULSBACK_VIDEO_CAP_FW_READY);
+    if (which == 0)
+        snprintf(want, sizeof(want), "0x%08x", 0x00f00000U | MSVDX_VDC_CLOCKGATING_DISABLE);
+    CHECK(strstr(mock_drm_line, "MSVDX Oak Trail VDC clock gating") && strstr(mock_drm_line, want));
+    CHECK(!mock_display_users && !mock_power_users);
+    mock_display_off = false;
+    mock_pm_sss = 0;
+    CHECK(unit_unload());
+    mock_dev_priv.vdc_reg = NULL;
+    mock_debug_mask = 0;
+    mock_lincroft = false;
+}
+
 int main(void)
 {
     /* Each held unit stays registered (as until reboot): start each case on a
@@ -2231,91 +2987,116 @@ int main(void)
     test_failed_job_owned_until_reload();
     test_failed_job_released_by_suspend_and_unload();
     test_hold_keeps_failed_job();
-    video = NULL;
+    reboot();
     admission_case(0);
-    video = NULL;
+    reboot();
     admission_case(1);
-    video = NULL;
+    reboot();
     admission_case(2);
-    video = NULL;
+    reboot();
     test_info_reset_gen();
-    video = NULL;
+    reboot();
     test_prep_after_hold();
-    video = NULL;
+    reboot();
     test_sleep_after_drain_hold();
-    video = NULL;
+    reboot();
     test_reload_mask_after_hold();
-    video = NULL;
+    reboot();
     route_open_case(0);
-    video = NULL;
+    reboot();
     route_open_case(1);
-    video = NULL;
+    reboot();
     route_open_case(2);
     test_route_open_line();
-    video = NULL;
+    reboot();
     test_failed_retain_stops_service();
     for (int i = 0; i < 9; i++) {
-        video = NULL;
+        reboot();
         fault_case(i);
     }
-    video = NULL;
+    reboot();
     feed_window_case(194U);
-    video = NULL;
+    reboot();
     feed_window_case(100U);
-    video = NULL;
+    reboot();
     test_submit_limits();
-    video = NULL;
+    reboot();
     test_retry_bit26_succeeds(true);
-    video = NULL;
+    reboot();
     test_retry_bit26_succeeds(false);
     test_retry_bit26_codecs();
     test_replay_every();
     for (int i = 0; i < 6; i++) {
-        video = NULL;
+        reboot();
         retry_refused_case(i);
     }
-    video = NULL;
+    reboot();
     for (int i = 0; i < 4; i++) {
-        video = NULL;
+        reboot();
         missed_irq_case(i);
     }
     for (int i = 0; i < 10; i++) {
-        video = NULL;
+        reboot();
         watch_case(i);
     }
-    video = NULL;
+    reboot();
     test_stale_timeout_no_service();
-    video = NULL;
+    reboot();
     test_timeout_during_sleep_park();
+    for (int i = 0; i < 4; i++) {
+        reboot();
+        parked_job_case(i & 1, i & 2);
+    }
     for (int i = 0; i < 2; i++) {
-        video = NULL;
+        reboot();
         timeout_ends_job_case(i);
     }
-    video = NULL;
+    reboot();
     for (int i = 0; i < 2; i++) {
-        video = NULL;
+        reboot();
         codec_tag_case(i);
     }
-    video = NULL;
+    reboot();
     test_retry_rendec_wipe();
     for (int i = 0; i < 4; i++) {
-        video = NULL;
+        reboot();
         retry_twice_case(i);
     }
-    video = NULL;
+    reboot();
     test_retry_storm_guard();
     for (int i = 0; i < 5; i++) {
-        video = NULL;
+        reboot();
         retry_edge_case(i);
     }
-    video = NULL;
+    reboot();
     test_corrupt_stream_log();
-    video = NULL;
+    reboot();
     test_close_during_run();
-    video = NULL;
+    reboot();
     test_file_queue_bound();
-    video = NULL;
+    reboot();
     test_unload_keeps_closed_state();
+    reboot();
+    test_submit_accepted();
+    test_submit_refused();
+    submit_fault_case(&alloc_fail_in, -ENOMEM);
+    submit_fault_case(&mock_step_fail_in, -EINTR);
+    test_submit_unavailable();
+    reboot();
+    test_submit_state_page();
+    test_vm_unmapped();
+    reboot();
+    test_route_opened_after_resume();
+    test_sleep_cycle();
+    for (int i = 0; i < 3; i++) {
+        sleep_failure_case(i);
+        reboot();
+    }
+    test_watchdog_line();
+    test_counts_text();
+    reboot();
+    for (int i = 0; i < 4; i++)
+        oaktrail_note_case(i);
     printf("video: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

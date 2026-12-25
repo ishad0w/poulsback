@@ -4341,9 +4341,9 @@ udelay 150
 W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000800
 W G_DEBUG 0x00000800
+timestamp-constants 1
 msleep 17
 R B.conf = 0x00000000
-timestamp-constants 1
 W PFIT_CONTROL 0x80000660
 R LVDS = 0xc0000300
 R LVDS = 0xc0000300
@@ -4455,9 +4455,9 @@ udelay 150
 W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000800
 W G_DEBUG 0x00000800
+timestamp-constants 1
 msleep 17
 R B.conf = 0x00000000
-timestamp-constants 1
 W PFIT_CONTROL 0x00000000
 R LVDS = 0xc0000300
 R LVDS = 0xc0000300
@@ -7412,9 +7412,9 @@ udelay 150
 W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000800
 W G_DEBUG 0x00000800
+timestamp-constants 1
 msleep 17
 R B.conf = 0x00000000
-timestamp-constants 1
 W PFIT_CONTROL 0x80000660
 R LVDS = 0xc0000300
 R LVDS = 0xc0000300
@@ -7526,9 +7526,9 @@ udelay 150
 W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000800
 W G_DEBUG 0x00000800
+timestamp-constants 1
 msleep 17
 R B.conf = 0x00000000
-timestamp-constants 1
 W PFIT_CONTROL 0x00000000
 R LVDS = 0xc0000300
 R LVDS = 0xc0000300
@@ -9287,9 +9287,9 @@ udelay 150
 W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000800
 W G_DEBUG 0x00000800
+timestamp-constants 1
 msleep 17
 R B.conf = 0x00000000
-timestamp-constants 1
 W PFIT_CONTROL 0x00000000
 R LVDS = 0xc0000300
 R LVDS = 0xc0000300
@@ -9603,9 +9603,9 @@ udelay 150
 W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000800
 W G_DEBUG 0x00000800
+timestamp-constants 1
 msleep 17
 R B.conf = 0x00000000
-timestamp-constants 1
 W PFIT_CONTROL 0x00000000
 R LVDS = 0xc0000300
 R LVDS = 0xc0000300
@@ -9813,9 +9813,9 @@ udelay 150
 W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000800
 W G_DEBUG 0x00000800
+timestamp-constants 1
 msleep 17
 R B.conf = 0x00000000
-timestamp-constants 1
 W PFIT_CONTROL 0x00000000
 R LVDS = 0xc0000300
 R LVDS = 0xc0000300
@@ -10817,9 +10817,9 @@ udelay 150
 W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000800
 W G_DEBUG 0x00000800
+timestamp-constants 1
 msleep 17
 R B.conf = 0x00000000
-timestamp-constants 1
 W PFIT_CONTROL 0x00000000
 R LVDS = 0xc0000300
 R LVDS = 0xc0000300
@@ -11133,9 +11133,9 @@ udelay 150
 W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000800
 W G_DEBUG 0x00000800
+timestamp-constants 1
 msleep 17
 R B.conf = 0x00000000
-timestamp-constants 1
 W PFIT_CONTROL 0x00000000
 R LVDS = 0xc0000300
 R LVDS = 0xc0000300
@@ -11343,9 +11343,9 @@ udelay 150
 W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000800
 W G_DEBUG 0x00000800
+timestamp-constants 1
 msleep 17
 R B.conf = 0x00000000
-timestamp-constants 1
 W PFIT_CONTROL 0x00000000
 R LVDS = 0xc0000300
 R LVDS = 0xc0000300
@@ -13323,6 +13323,8 @@ sdvo set_property value 9
 message connector VGA-1: other not applied (-5)
 backlight 40
 apply: ret -5 backlight stored 40 sdvo stored 5
+sdvo set_property value 9
+sdvo set_property value 0
 === sdvo margin taken
 sdvo cmd 0x63 16 00
 set left 10: ret 0 margins 10 10 right store 10
@@ -15545,6 +15547,11 @@ R B.status = 0x80400000
 R B.status = 0x80400000
 W B.status 0x00420002
 R B.status = 0x80420000
+R B.status = 0x80420002
+R B.status = 0x80420002
+W B.status 0x00420002
+R B.status = 0x80420000
+drm_handle_vblank 1
 R B.status = 0x80420000
 W B.status 0x00400000
 R B.status = 0x80400000

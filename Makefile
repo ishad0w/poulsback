@@ -18,11 +18,13 @@ export POULSBACK_CPU_TIME_SCALE := $(CPU_TIME_SCALE)
 # module against the locked Linux tree after modules_prepare, cached in BUILD_DIR), no skips it.
 # Only check-kernel and the kernel packaging build build the full kernel.
 KERNEL ?= auto
+# The kernel series of check-series: every one with an input directory.
+SERIES ?= $(notdir $(patsubst %/sources.lock.json,%,$(wildcard kernel/linux/*/sources.lock.json)))
 # Git exports its repository to what it runs (a hook, `rebase --exec`, `bisect run`). The gates
 # read the checkout by path (`git -C`), which GIT_DIR would override.
 unexport $(filter GIT_%,$(.VARIABLES))
 
-.PHONY: all build-va vc1-vlc check test fetch-check-inputs check-format-tools check-all test-all check-format check-shell check-actions check-ubsan check-project check-project-tests check-tool-tests check-userspace check-gallium check-quality check-kernel check-mk check-msvdx-fw check-reach check-display-modeset check-display-gtt check-gem-policy reconcile coverage lint format format-check help
+.PHONY: all build-va vc1-vlc check test fetch-check-inputs check-format-tools check-all test-all check-format check-shell check-actions check-ubsan check-project check-project-tests check-tool-tests check-userspace check-gallium check-quality check-kernel check-mk check-msvdx-fw check-reach check-series fetch-series check-display-modeset check-display-gtt check-gem-policy reconcile coverage lint format format-check help
 
 all: check
 
@@ -109,6 +111,21 @@ check-quality: check-format-tools
 check-kernel: check-format-tools
 	$(PYTHON) -I -B tools/quality.py check $(CHECK_INPUTS) --jobs $(JOBS) --kernel full
 
+# On each kernel series of SERIES (all by default), whose sources fetch-series downloads: the
+# module built as the module gate builds it, and the patch and display checks. make check covers
+# the packaged series only.
+fetch-series: $(addprefix fetch-series-,$(SERIES))
+check-series: $(addprefix check-series-,$(SERIES))
+
+fetch-series-%:
+	$(PYTHON) -I -B tools/check-inputs.py fetch --series $* $(CHECK_INPUTS)
+
+check-series-%:
+	$(PYTHON) -I -B tools/quality.py series --series $* $(CHECK_INPUTS) --jobs $(JOBS)
+	@source=$$($(PYTHON) -I -B tools/check-inputs.py linux-source --series $* $(CHECK_INPUTS)) && \
+		POULSBACK_CHECK_LINUX_SOURCE="$$source" \
+		$(PYTHON) -I -B tests/project/test_kernel_patch.py
+
 # Slow reachability gates use the module gate's build and the Mesa and DDX links.
 check-reach: check-format-tools
 	$(PYTHON) -I -B tools/quality.py reach $(CHECK_INPUTS) --jobs $(JOBS)
@@ -146,7 +163,7 @@ check-project-tests: check-format-tools
 check-tool-tests: check-format-tools
 	$(PYTHON) -I -B -m unittest discover -s tests/unit -p 'test_*.py'
 
-# Host gcov and, with LINUX_SOURCE, the display modeset fixture; the reach gates run in
+# Host gcov and, with LINUX_SOURCE, the display fixtures; the reach gates run in
 # the same build.
 coverage: check-format-tools
 	$(PYTHON) -I -B tools/coverage.py check $(CHECK_INPUTS) --jobs $(JOBS) $(if $(LINUX_SOURCE),--linux-source $(LINUX_SOURCE))
@@ -159,6 +176,7 @@ help:
 	@echo 'make fetch-check-inputs: download locked archives and tooling wheels to INPUTS (default build/inputs)'
 	@echo 'make check-kernel: the quality gates with the full kernel built; make check, the pre-commit hook and check-reach build only the module'
 	@echo 'make check-reach: product-link reachability and LTO gates; make coverage: those plus per-function coverage'
+	@echo 'make fetch-series / check-series [SERIES="6.6 6.12"]: the kernel series (all by default) downloaded; the module and the display checks on each'
 	@echo 'make check-display-modeset LINUX_SOURCE=<locked Linux source> OUTPUT=<new dir>: the display register log against its golden file'
 	@echo 'make check-display-gtt LINUX_SOURCE=<locked Linux source> OUTPUT=<new dir> [I386=--i386]: the patched display GTT on RAM edges'
 	@echo 'make check-gem-policy KERNEL_BUILD=<build-kernel output> OUTPUT=<new dir>: the compiled GEM bodies, native i386 only'

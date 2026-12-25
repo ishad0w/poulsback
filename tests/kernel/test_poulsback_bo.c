@@ -13,9 +13,11 @@
  * page, from one copy of the client's words. A random sequence of those operations
  * keeps, after every step, each BO's reference count equal to its holders,
  * a mapping in exactly the files that hold it, and the budget equal to the
- * live BOs, and hands everything back at the end. CPU evidence only. */
+ * live BOs, and hands everything back at the end. The metrics lines name the budget, the display
+ * reserve and each account's bytes. CPU evidence only. */
 #include "gem_kernel_mocks.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 
 /* Every kzalloc/kfree of the BO and VM code, counted (the stand-ins' own
@@ -48,6 +50,18 @@ static unsigned errsite_hits, refuse_hits;
 #undef POULSBACK_REFUSE
 #define POULSBACK_ERRSITE(err) (errsite_hits++, (err))
 #define POULSBACK_REFUSE(err) (refuse_hits++, (err))
+
+/* The text of poulsback_bo_metrics. */
+static char metrics_text[2048];
+__attribute__((format(printf, 1, 2))) static void metrics_print(const char *fmt, ...)
+{
+    const size_t used = strlen(metrics_text);
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(metrics_text + used, sizeof(metrics_text) - used, fmt, args);
+    va_end(args);
+}
+#define seq_printf(m, ...) ((void)(m), metrics_print(__VA_ARGS__))
 
 /* The RAM the kernel manages: the Dell's MemTotal (1011756 KiB) unless a test sets another. */
 static unsigned long mock_totalram = 1011756UL * 1024 / PAGE_SIZE;
@@ -642,6 +656,29 @@ static void test_budget_small_ram(void)
     CHECK_CLEAN();
 }
 
+/* The lines of a full ordinary budget (one scene charge) with one display page. */
+static void check_metrics(u64 ordinary)
+{
+    char head[512], scene[128];
+    struct seq_file m;
+    metrics_text[0] = 0;
+    poulsback_bo_metrics(&m);
+    snprintf(head, sizeof(head), "bo.budget_bytes %llu\nbo.used_bytes %llu\n",
+             (unsigned long long)BO_TOTAL_BYTES, (unsigned long long)(ordinary + PAGE_SIZE));
+    CHECK(strncmp(metrics_text, head, strlen(head)) == 0);
+    snprintf(head, sizeof(head),
+             "\nbo.remaining_bytes %llu\nbo.display_reserve_bytes %llu\n"
+             "bo.display_used_bytes 4096\nbo.ordinary_remaining_bytes 0\n",
+             (unsigned long long)(BO_DISPLAY_BYTES - PAGE_SIZE),
+             (unsigned long long)BO_DISPLAY_BYTES);
+    CHECK(strstr(metrics_text, head) != NULL);
+    snprintf(scene, sizeof(scene), "\nbo.scene.bytes %llu\nbo.scene.objects 1\n",
+             (unsigned long long)ordinary);
+    CHECK(strstr(metrics_text, "\nbo.general.bytes 4096\nbo.general.objects 1\n") &&
+          strstr(metrics_text, "\nbo.2d.bytes 0\nbo.2d.objects 0\n") &&
+          strstr(metrics_text, scene));
+}
+
 /* Display headroom belongs to the backing, not its handles or current master. */
 static void test_display_budget(void)
 {
@@ -660,6 +697,7 @@ static void test_display_budget(void)
     CHECK(create(&dev, &files[0], 0, PAGE_SIZE, 0, &h) == -ENOSPC);
     CHECK(create(&dev, &files[0], 0, PAGE_SIZE, flags, &h) == 0);
     CHECK(bo_display_bytes == PAGE_SIZE && bo_total_bytes == ordinary + PAGE_SIZE);
+    check_metrics(ordinary);
     CHECK(create(&dev, &files[1], 0, PAGE_SIZE, flags, &other) == -ENOSPC);
     CHECK(drm_gem_prime_handle_to_fd(&dev, &files[0], h, 0, &fd) == 0);
     CHECK(drm_gem_prime_fd_to_handle(&dev, &files[1], fd, &imported) == 0);

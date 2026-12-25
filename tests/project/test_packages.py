@@ -41,6 +41,7 @@ class TestPackages(unittest.TestCase):
     def test_versions_share_one_release_identity(self):
         v = self.renderer.versions("2026-11-29T10:00:05+00:00", "1234567abcdef", "6.1.193")
         self.assertEqual(v["release_id"], "20261129-1234567-36005")
+        self.assertEqual({v[key] for key in ("release", "gentoo", "apk")}, {"0.20261129.36005"})
         self.assertEqual(v["kernel_release"], "6.1.193-poulsback-20261129-1234567-36005")
         self.assertEqual(v["deb"], "0~utc20261129.36005+g1234567")
         self.assertEqual(v["deb_kernel"], "6.1.193-1~utc20261129.36005+g1234567")

@@ -5,12 +5,14 @@
 #include "poulsback_wcpool.h"
 
 #ifdef __KERNEL__
+#include "poulsback_compat.h"
 #include <drm/drm_debugfs.h>
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
 #include <drm/drm_print.h>
 #include <linux/atomic.h>
 #include <linux/bug.h>
+#include <linux/debugfs.h>
 #include <linux/dmi.h>
 #include <linux/gfp.h>
 #include <linux/kernel.h>
@@ -21,7 +23,6 @@
 #include <linux/pci.h>
 #include <linux/ratelimit.h>
 #include <linux/seq_file.h>
-#include <linux/shrinker.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -829,7 +830,7 @@ static const struct poulsback_page_ops kern_page_ops = {
 
 static struct poulsback_colour_pool active_pool;
 static bool active_pool_ready;
-static bool shrinker_registered;
+static struct shrinker *colour_shrinker;
 
 static const char *const class_names[POULSBACK_COLOUR_CLASSES] = {
 	[POULSBACK_COLOUR_NONE] = "none",
@@ -863,12 +864,6 @@ static unsigned long colour_shrink_scan(struct shrinker *s, struct shrink_contro
 				  sc->nr_to_scan > U32_MAX ? U32_MAX : (u32)sc->nr_to_scan, true);
 	return freed ? freed : SHRINK_STOP;
 }
-
-static struct shrinker colour_shrinker = {
-	.count_objects = colour_shrink_count,
-	.scan_objects = colour_shrink_scan,
-	.seeks = DEFAULT_SEEKS,
-};
 
 static u32 sch_gms_bytes(u16 gmch_ctrl)
 {
@@ -944,15 +939,13 @@ void poulsback_colour_init(struct drm_device *dev)
 	poulsback_wcpool_init(lowmem_end >> PAGE_SHIFT, pol.enabled);
 
 	if (pol.enabled) {
-		int err = register_shrinker(&colour_shrinker, "poulsback-colour");
-
-		if (!err)
-			shrinker_registered = true;
-		else
+		colour_shrinker = poulsback_shrinker("poulsback-colour", colour_shrink_count,
+						     colour_shrink_scan);
+		if (!colour_shrinker)
 			drm_warn(
 				dev,
-				"poulsback: colour cache shrinker not registered (%d): up to %uMiB of cached pages are not reclaimable under memory pressure\n",
-				err, cache_cap >> 8);
+				"poulsback: colour cache shrinker not registered: up to %uMiB of cached pages are not reclaimable under memory pressure\n",
+				cache_cap >> 8);
 		drm_info(
 			dev,
 			"poulsback: DRAM colour active bridge=%04x:%04x tom=%lluMiB lowmem=%lluMiB primary=A%u secondary=%s%u cache_max=%uMiB\n",
@@ -969,10 +962,8 @@ void poulsback_colour_init(struct drm_device *dev)
 void poulsback_colour_fini(void)
 {
 	poulsback_wcpool_fini();
-	if (shrinker_registered) {
-		unregister_shrinker(&colour_shrinker);
-		shrinker_registered = false;
-	}
+	shrinker_free(colour_shrinker);
+	colour_shrinker = NULL;
 	if (active_pool_ready) {
 		pool_shrink_pages(&active_pool, U32_MAX, false);
 		active_pool_ready = false;

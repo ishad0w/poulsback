@@ -156,6 +156,19 @@ static inline bool cancel_work_sync(struct work_struct *w)
         mock_sync_cancel_blocked++;
     return cancel_work(w);
 }
+static inline void mock_run(struct work_struct *w)
+{
+    if (w->queued) {
+        w->queued = false;
+        w->func(w);
+    }
+}
+static inline bool flush_work(struct work_struct *w)
+{
+    bool was = w->queued;
+    mock_run(w);
+    return was;
+}
 static inline unsigned int work_busy(struct work_struct *w)
 {
     return (w->queued ? WORK_BUSY_PENDING : 0) | (w->running ? WORK_BUSY_RUNNING : 0);
@@ -163,13 +176,6 @@ static inline unsigned int work_busy(struct work_struct *w)
 static inline bool cancel_delayed_work_sync(struct delayed_work *w)
 {
     return cancel_work_sync(&w->work);
-}
-static inline void mock_run(struct work_struct *w)
-{
-    if (w->queued) {
-        w->queued = false;
-        w->func(w);
-    }
 }
 
 /* Modules, allocations and the PCI function. */
@@ -232,10 +238,11 @@ static inline void pci_dev_put(struct pci_dev *p)
 {
     p->refs--;
 }
+static int mock_pci_enable_ret;
 static inline int pci_enable_device(struct pci_dev *p)
 {
-    p->enabled++;
-    return 0;
+    p->enabled += !mock_pci_enable_ret;
+    return mock_pci_enable_ret;
 }
 static inline void pci_disable_device(struct pci_dev *p)
 {
@@ -256,6 +263,7 @@ static inline unsigned long pci_resource_len(struct pci_dev *p, int bar)
 static u32 mock_bar0[0x6000 / 4], mock_bar1[0x20 / 4], mock_gpio[PAGE_SIZE / 4],
     mock_scu[0x100 / 4];
 static int mock_mapped;
+static bool mock_ioremap_fails;
 static inline void *pci_iomap(struct pci_dev *p, int bar, unsigned long max)
 {
     (void)p, (void)max;
@@ -270,6 +278,8 @@ static inline void pci_iounmap(struct pci_dev *p, void *addr)
 static inline void *ioremap(u64 addr, unsigned long size)
 {
     (void)size;
+    if (mock_ioremap_fails)
+        return NULL;
     mock_mapped++;
     return addr == 0xff11c000 ? (void *)mock_scu : (void *)mock_gpio;
 }
@@ -353,10 +363,11 @@ struct i2c_adapter {
 #define i2c_get_adapdata(a) ((a)->data)
 #define i2c_lock_bus(a, f) ((void)(f), mock_take(&(a)->locked))
 #define i2c_unlock_bus(a, f) ((void)(f), mock_drop(&(a)->locked))
+static int mock_i2c_add_ret;
 static inline int i2c_add_adapter(struct i2c_adapter *a)
 {
-    a->added = true;
-    return 0;
+    a->added = !mock_i2c_add_ret;
+    return mock_i2c_add_ret;
 }
 static inline void i2c_del_adapter(struct i2c_adapter *a)
 {
@@ -443,7 +454,6 @@ struct drm_connector_funcs {
 };
 struct drm_connector_helper_funcs {
     int (*get_modes)(struct drm_connector *);
-    enum drm_mode_status (*mode_valid)(struct drm_connector *, struct drm_display_mode *);
     struct drm_encoder *(*best_encoder)(struct drm_connector *);
 };
 struct drm_display_info {
@@ -495,6 +505,7 @@ struct drm_device {
 struct drm_psb_private {
     struct drm_device dev;
     struct poulsback_hdmi *hdmi;
+    bool poulsback_shut_down;
 };
 #define to_drm_psb_private(d) container_of(d, struct drm_psb_private, dev)
 static inline void *drmm_kzalloc(struct drm_device *dev, size_t size, int gfp)

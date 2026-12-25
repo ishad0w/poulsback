@@ -27,6 +27,7 @@ struct dma_fence_cb {
 #define poulsback_prime_import gem_mocks_prime_import
 #define seq_file gem_mocks_seq_file
 #define seq_printf gem_mocks_seq_printf
+#include <linux/version.h>
 #include "gem_kernel_mocks.h"
 #undef poulsback_engine_vm_unmapped
 #undef drm_device
@@ -70,6 +71,7 @@ typedef int64_t ktime_t;
         x3_ < y3_ ? (x3_ < z3_ ? x3_ : z3_) : (y3_ < z3_ ? y3_ : z3_);                             \
     })
 #define NSEC_PER_MSEC 1000000ULL
+#define NSEC_PER_USEC 1000ULL
 #define mb() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define wmb() mb()
 #define rmb() mb()
@@ -102,13 +104,13 @@ static void mock_block(void)
     if (jmp)
         longjmp(*jmp, 1);
 }
-/* An unbounded wait: the work another CPU runs meanwhile (system_unbound_wq) runs first. */
+/* An unbounded wait: the work another CPU runs meanwhile (system_dfl_wq) runs first. */
 #define wait_event(wq, cond)                                                                       \
     do {                                                                                           \
         (void)(wq);                                                                                \
         mock_wait_hook_run();                                                                      \
         if (!(cond))                                                                               \
-            engine_run_work(system_unbound_wq);                                                    \
+            engine_run_work(system_dfl_wq);                                                        \
         if (!(cond))                                                                               \
             mock_block();                                                                          \
     } while (0)
@@ -554,25 +556,26 @@ static void dma_fence_put(struct dma_fence *f)
 
 /* Work items: one FIFO of queued items that the suite runs; delayed work
  * waits armed until the suite fires it. */
-#define WQ_HIGHPRI 1U
-struct workqueue_struct {
-    const char *name;
-};
 struct work_struct {
     void (*func)(struct work_struct *work);
     struct workqueue_struct *wq;
     struct work_struct *next;
     bool pending;
+    unsigned disabled;
 };
 struct delayed_work {
     struct work_struct work;
     unsigned long delay;
     bool armed;
 };
-static struct workqueue_struct engine_system_wq = {"system"};
-#define system_wq (&engine_system_wq)
-static struct workqueue_struct engine_system_unbound_wq = {"system_unbound"};
-#define system_unbound_wq (&engine_system_unbound_wq)
+#define INIT_WORK(w, f) ((w)->func = (f), (w)->pending = false, (w)->next = NULL, (w)->disabled = 0)
+#define INIT_DELAYED_WORK(d, f) (INIT_WORK(&(d)->work, f), (d)->armed = false)
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#include "sched_mocks.h"
+static struct workqueue_struct engine_system_wq = {.name = "system"};
+#define system_percpu_wq (&engine_system_wq)
+static struct workqueue_struct engine_system_unbound_wq = {.name = "system_unbound"};
+#define system_dfl_wq (&engine_system_unbound_wq)
 static struct work_struct *engine_work_head;
 /* The items running now, outermost first (a flush of their queue would block). */
 static struct work_struct *mock_work_running[16];
@@ -586,17 +589,16 @@ static void mock_work_call(struct work_struct *w)
     mock_work_depth--;
 }
 static unsigned engine_wqs_live, engine_works_run;
+/* Each asks the scheduler to run free_job again. */
+static unsigned engine_sched_wakes;
 static bool engine_wq_fail;
-#define INIT_WORK(w, f) ((w)->func = (f), (w)->pending = false, (w)->next = NULL)
-#define INIT_DELAYED_WORK(d, f) (INIT_WORK(&(d)->work, f), (d)->armed = false)
-#define to_delayed_work(w) container_of(w, struct delayed_work, work)
 #define alloc_ordered_workqueue(...) engine_alloc_wq(__VA_ARGS__)
-static struct workqueue_struct *engine_alloc_wq(const char *name, unsigned flags)
+static struct workqueue_struct *engine_alloc_wq(const char *name, unsigned flags, ...)
 {
-    (void)flags;
     struct workqueue_struct *wq = engine_wq_fail ? NULL : calloc(1, sizeof(*wq));
     if (wq) {
         wq->name = name;
+        wq->flags = flags;
         engine_wqs_live++;
     }
     return wq;
@@ -604,8 +606,15 @@ static struct workqueue_struct *engine_alloc_wq(const char *name, unsigned flags
 static bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
 {
     struct work_struct **tail = &engine_work_head;
-    if (w->pending)
+    if (w->pending || w->disabled)
         return false;
+#if MOCK_SCHED_WQ
+    /* the suite frees the jobs itself: only a wake */
+    if (w->func == mock_sched_free_work) {
+        w->func(w);
+        return true;
+    }
+#endif
     while (*tail)
         tail = &(*tail)->next;
     w->pending = true;
@@ -671,8 +680,9 @@ static bool cancel_delayed_work_sync(struct delayed_work *d)
 }
 static void destroy_workqueue(struct workqueue_struct *wq)
 {
-    if (engine_queued(wq))
-        abort(); /* a queued item would run freed text */
+    /* a queued item, or a scheduler that submits here, would use the freed queue */
+    if (engine_queued(wq) || wq->scheds)
+        abort();
     engine_wqs_live--;
     free(wq);
 }
@@ -724,27 +734,6 @@ static bool engine_fire(struct delayed_work *d)
     return true;
 }
 
-/* kthreads: only parking. */
-struct task_struct {
-    bool parked;
-    unsigned parks;
-};
-static unsigned engine_parks;
-static void (*engine_park_hook)(void);
-static int kthread_park(struct task_struct *t)
-{
-    engine_parks++;
-    if (engine_park_hook)
-        engine_park_hook();
-    t->parked = true;
-    t->parks++;
-    return 0;
-}
-static void kthread_unpark(struct task_struct *t)
-{
-    t->parked = false;
-}
-
 /* The CPU latency request. */
 #define PM_QOS_DEFAULT_VALUE (-1)
 struct pm_qos_request {
@@ -780,74 +769,38 @@ static void list_del_init(struct list_head *n)
     INIT_LIST_HEAD(n);
 }
 
-/* The DRM scheduler as 6.1 with the product's patch: jobs pushed to an
- * entity wait in its scheduler's queue; engine_sched_run calls run_job up
- * to the credits, engine_sched_done finishes and frees the jobs whose
- * hardware fence signalled (or whose run failed), engine_sched_timeout takes
- * the oldest pending job off the list for timedout_job. The finished fence
- * does not inherit the hardware fence's error (6.1). */
-enum drm_gpu_sched_stat { DRM_GPU_SCHED_STAT_NONE, DRM_GPU_SCHED_STAT_NOMINAL };
-struct drm_sched_job;
-struct drm_sched_backend_ops {
-    struct dma_fence *(*run_job)(struct drm_sched_job *job);
-    enum drm_gpu_sched_stat (*timedout_job)(struct drm_sched_job *job);
-    void (*free_job)(struct drm_sched_job *job);
-};
-struct xarray {
-    struct dma_fence *dep;
-};
+/* The DRM scheduler: jobs pushed to an entity wait in its scheduler's queue;
+ * engine_sched_run calls run_job up to the credits, engine_sched_done finishes
+ * and frees the jobs whose hardware fence signalled (or whose run failed),
+ * engine_sched_timeout takes the oldest pending job off the list for
+ * timedout_job. The finished fence does not inherit the hardware fence's error
+ * (6.1's rule: a later scheduler passes it on). sched_mocks.h has what the
+ * kernel series differ in. */
 #define xa_for_each(xa, idx, entry)                                                                \
     for ((idx) = 0, (entry) = (xa)->dep; (idx) == 0 && (entry) != NULL; (idx)++)
-struct drm_gpu_scheduler {
-    const struct drm_sched_backend_ops *ops;
-    unsigned hw_submission_limit;
-    long timeout, resumed;
-    struct delayed_work work_tdr;
-    const char *name;
-    atomic_t hw_rq_count;
-    struct task_struct *thread, thread_state;
-    struct list_head pending_list, queue;
-    spinlock_t job_list_lock;
-    wait_queue_head_t wake_up_worker;
-    bool ready;
-};
-static unsigned engine_sched_wakes;
-#define wake_up_interruptible(wq) ((void)(wq), engine_sched_wakes++)
-struct drm_sched_entity {
-    struct drm_gpu_scheduler *sched;
-};
-struct drm_sched_fence {
-    struct dma_fence finished;
-};
-struct drm_sched_job {
-    struct drm_gpu_scheduler *sched;
-    struct drm_sched_entity *entity;
-    struct drm_sched_fence *s_fence;
-    struct dma_fence *parent;
-    struct xarray dependencies;
-    struct list_head list, queued;
-};
+static unsigned engine_parks;
+static void (*engine_park_hook)(void);
+static void mock_sched_parking(void)
+{
+    if (mock_in_irq)
+        abort();
+    engine_parks++;
+    if (engine_park_hook)
+        engine_park_hook();
+}
+static void mock_sched_wake(struct drm_gpu_scheduler *s)
+{
+    (void)s;
+    engine_sched_wakes++;
+}
 static unsigned engine_sched_fences_live, engine_sched_fail, engine_fini_left;
-struct drm_sched_init_args {
-    const struct drm_sched_backend_ops *ops;
-    struct workqueue_struct *timeout_wq;
-    u32 credit_limit;
-    unsigned int hang_limit;
-    long timeout;
-    atomic_t *score;
-    const char *name;
-    struct device *dev;
-};
 static int drm_sched_init(struct drm_gpu_scheduler *s, const struct drm_sched_init_args *args)
 {
     if (engine_sched_fail && !--engine_sched_fail)
         return -ENOMEM;
-    s->ops = args->ops;
-    s->hw_submission_limit = args->credit_limit;
+    mock_sched_setup(s, args);
     s->timeout = args->timeout;
     s->name = args->name;
-    s->thread = &s->thread_state;
-    INIT_LIST_HEAD(&s->pending_list);
     INIT_LIST_HEAD(&s->queue);
     s->ready = true;
     return 0;
@@ -856,6 +809,7 @@ static void drm_sched_fini(struct drm_gpu_scheduler *s)
 {
     /* the module pins while a job lives: none is left */
     engine_fini_left += !list_empty(&s->queue) + !list_empty(&s->pending_list);
+    mock_sched_end(s);
     s->ready = false;
 }
 /* Runs once in engine_start2d's first call, before the 2D job is the running
@@ -875,10 +829,8 @@ static void engine_sched_fence_release(struct dma_fence *f)
     free(container_of(f, struct drm_sched_fence, finished));
 }
 static const struct dma_fence_ops engine_sched_fence_ops = {.release = engine_sched_fence_release};
-static int drm_sched_job_init(struct drm_sched_job *job, struct drm_sched_entity *entity,
-                              void *owner)
+static int mock_sched_job_init(struct drm_sched_job *job, struct drm_sched_entity *entity)
 {
-    (void)owner;
     job->entity = entity;
     job->s_fence = calloc(1, sizeof(*job->s_fence));
     if (!job->s_fence)
@@ -893,6 +845,15 @@ static void drm_sched_job_arm(struct drm_sched_job *job)
 }
 static void drm_sched_entity_push_job(struct drm_sched_job *job)
 {
+#if MOCK_SCHED_WQ
+    /* only the first job of an entity's queue wakes the scheduler */
+    struct list_head *at = job->sched->queue.next;
+    while (at != &job->sched->queue &&
+           container_of(at, struct drm_sched_job, queued)->entity != job->entity)
+        at = at->next;
+    if (at == &job->sched->queue && !mock_sched_parked(job->sched))
+        job->sched->asleep = false;
+#endif
     list_add(&job->queued, job->sched->queue.prev);
 }
 static void drm_sched_job_cleanup(struct drm_sched_job *job)
@@ -904,21 +865,28 @@ static void drm_sched_job_cleanup(struct drm_sched_job *job)
 }
 static void engine_sched_finish(struct drm_sched_job *job)
 {
-    atomic_dec(&job->sched->hw_rq_count);
+    atomic_dec(mock_sched_running(job->sched));
     if (!dma_fence_is_signaled(&job->s_fence->finished))
         dma_fence_signal(&job->s_fence->finished);
 }
-/* drm_sched_main: run_job for queued jobs while credits remain. */
+/* run_job for queued jobs while credits remain. */
 static unsigned engine_sched_run(struct drm_gpu_scheduler *s)
 {
     unsigned ran = 0;
-    while (!s->thread->parked && !list_empty(&s->queue) &&
-           (unsigned)atomic_read(&s->hw_rq_count) < s->hw_submission_limit) {
+#if MOCK_SCHED_WQ
+    if (s->asleep)
+        return 0;
+#endif
+    while (!mock_sched_parked(s) && !list_empty(&s->queue) &&
+           (unsigned)atomic_read(mock_sched_running(s)) < mock_sched_bound(s)) {
         struct drm_sched_job *job = container_of(s->queue.next, struct drm_sched_job, queued);
         struct dma_fence *fence;
         list_del(&job->queued);
-        atomic_inc(&s->hw_rq_count);
+        atomic_inc(mock_sched_running(s));
         list_add(&job->list, s->pending_list.prev);
+#if MOCK_SCHED_WQ
+        mod_delayed_work(system_percpu_wq, &s->work_tdr, s->timeout);
+#endif
         fence = s->ops->run_job(job);
         ran++;
         if (IS_ERR(fence)) {
@@ -948,7 +916,7 @@ static unsigned engine_sched_done(struct drm_gpu_scheduler *s)
     }
     return freed;
 }
-/* drm_sched_job_timedout: the oldest pending job, off the list. */
+/* The oldest pending job's timeout. */
 static struct drm_sched_job *engine_sched_timeout(struct drm_gpu_scheduler *s)
 {
     struct drm_sched_job *job;
@@ -956,7 +924,7 @@ static struct drm_sched_job *engine_sched_timeout(struct drm_gpu_scheduler *s)
         return NULL;
     job = container_of(s->pending_list.next, struct drm_sched_job, list);
     list_del(&job->list);
-    s->ops->timedout_job(job);
+    mock_sched_timedout(s, job);
     return job;
 }
 /* drm_sched_entity_destroy of a file's context: its jobs that never ran

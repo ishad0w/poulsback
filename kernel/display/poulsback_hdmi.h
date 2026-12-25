@@ -24,6 +24,7 @@ void poulsback_hdmi_pipe_stop(struct drm_device *dev);
 bool poulsback_hdmi_pipe_held(struct drm_crtc *crtc, const struct drm_crtc_state *cs);
 int poulsback_hdmi_hotplug(struct drm_device *dev);
 void poulsback_hdmi_hotplug_enable(struct drm_device *dev, bool on);
+void poulsback_hdmi_hotplug_flush(struct drm_device *dev);
 void poulsback_hdmi_sleep(struct drm_device *dev, bool sleep);
 int poulsback_hdmi_cycle(struct drm_device *dev, bool begin);
 void poulsback_hdmi_reprobe(struct drm_device *dev);

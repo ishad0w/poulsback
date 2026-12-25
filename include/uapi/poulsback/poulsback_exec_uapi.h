@@ -168,8 +168,8 @@ struct poulsback_submit_2d {
  *   unavailable, no acceleration: ENODEV, EBUSY;
  *   lost until reboot: EIO.
  * After a recovery the GPU runs on, but a file whose address space the recovery
- * held is lost: its jobs are still queued and their fences complete with EIO, and its
- * BO_CREATE returns EIO.
+ * held is lost: its SUBMIT, SUBMIT_2D and BO_CREATE return EIO, and the fences of the
+ * jobs it queued before complete with EIO.
  * EFAULT is the one ambiguous result: a request pointer the kernel could not
  * read (not queued) or DRM's copy-out of the arguments after a queued job.
  * A client treats EFAULT and any errno not listed here as possibly queued. */

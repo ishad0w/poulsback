@@ -102,9 +102,10 @@ until the administrator configures and enables them.
 
 ### Signed release candidates
 
-The [kernel package builder](../../packaging/build.py) uses the signed Linux 6.1 archive and
-branch-specific Poulsback patches. The [source lock](../../kernel/linux/6.1/sources.lock.json)
-records the archive, signing key, config and patch order.
+The [kernel package builder](../../packaging/build.py) uses the signed Linux archive
+of the packaged [series](#kernel-series), 6.1, and that series' `gma500.patch`. The
+[source lock](../../kernel/linux/6.1/sources.lock.json) records the archive, signing key, config and
+patch.
 
 The [package lock](../../packaging/release.lock.json) names the locally loaded i386 build image by
 digest. Those images exist only where they were built: elsewhere, build them first and add
@@ -151,10 +152,10 @@ Build options:
 - `--prepare-only` stops after input verification and source preparation.
 - `--ccache DIR` compiles the kernel through [ccache](#kernel-compiler-cache).
 
-Use `--matrix` in place of `--target` and `--series` to run the enabled targets and branches with
-one UTC build timestamp. The runner compiles each Linux branch once and passes a read-only kernel
-payload to every target adapter. Native headers include host tools compatible with the target libc.
-The matrix currently uses Linux 6.1.
+Use `--matrix` in place of `--target` and `--series` to run the enabled targets and kernel series
+with one UTC build timestamp. The runner compiles each series' kernel once and passes a read-only
+kernel payload to every target adapter. Native headers include host tools compatible with the target
+libc. The matrix currently uses Linux 6.1.
 
 The runner also writes `release-linux-<series>.json` with the one release id and the manifest digest
 of every target. A release id `YYYYMMDD-<commit7>-<seconds>` is rendered in each version grammar:
@@ -353,29 +354,14 @@ module-signing certificate) always compiles. The per-build signing key still dif
 builds. `DIR/ccache.conf` sets the cache's limits (`max_size = 1G`); the kernel receipt records
 `"kernel_ccache": true` and `ccache-stats.log` beside it gives this build's statistics.
 
-### Release string
+### Module version
 
-One release string identifies a build of the module (`modinfo poulsback`): `<version>+<build>`.
+The package build gives the module the version `0.<day>.<seconds>`, for example `0.20261220.3723`,
+from the release id that every package's version carries in its own grammar, and records it as
+`release` in its receipts. `modinfo -F version poulsback` and `/sys/module/poulsback/version` show
+it. The commit is in the packaged kernel's release (`uname -r`).
 
-- `<version>` is `POULSBACK_VERSION`, `X.Y.Z`, in the checked-in
-  [poulsback_release.h](../../include/poulsback_release.h), the one place a version change is made.
-- `<build>` is `local` for every build outside packaging, so its string changes only when that line
-  does: it carries no commit, tree hash, build time or dirty flag, and identical inputs still give
-  an identical module.
-
-Only the [package builder](../../packaging/build.py) defines `POULSBACK_BUILD` as its release id,
-for example `0.1.0+20261220-f202857-03723`, and records the string as `release` in its receipts.
-
-C code includes the header and uses `POULSBACK_RELEASE`; the module declares it as its
-`MODULE_VERSION` (`modinfo -F version poulsback`, `/sys/module/poulsback/version`; modpost then also
-records a `srcversion` checksum of the module's sources).
-
-Build scripts read it with [poulsback_release.py](../../tools/poulsback_release.py). This prints the
-string:
-
-```sh
-python3 -I -B tools/poulsback_release.py [--release-id ID]
-```
+A module from any other build has no version, so identical inputs give an identical module.
 
 This checks a candidate:
 
@@ -1155,16 +1141,16 @@ release: its archive, detached signature and signing key. The build uses the hea
 symbols generated from that source and the [configuration](#kernel-configuration).
 
 Each Linux series has one input directory, `kernel/linux/<series>/`: its source lock, the
-kernel.org signing key, the configuration files and
-[gma500.patch](../../kernel/linux/6.1/gma500.patch), the project's changes to the upstream
-gma500 driver.
+configuration files and [gma500.patch](../../kernel/linux/6.1/gma500.patch), the project's changes
+to that series' gma500 driver. What the series share, the kernel.org signing key, the Debian base
+configuration and the common fragment, is in 6.1's directory, and every lock names it there.
 
 Only the source lock names the exact release, so the tree always names one release per series and
 an upgrade to another point release changes no path. The upgrade edits the source lock (version,
 archive and signature names, URLs, sizes and hashes, and `linux_source_files`), refreshes
 `gma500.patch` if it no longer applies without fuzz or offset, and replaces the
 [resolved configuration](#kernel-configuration) with the build's, whose header names the new
-release. A new series is a new directory with all of these.
+release. [Kernel series](#kernel-series) lists the series and how to add one.
 
 Fetch the declared inputs:
 
@@ -1178,6 +1164,8 @@ Then build:
 python3 -I -B tools/build-kernel.py --inputs ../kernel-inputs \
   --output ../kernel-build --jobs 2
 ```
+
+Both take `--series` for [another series](#kernel-series) than the packaged one.
 
 The build produces:
 
@@ -1218,13 +1206,85 @@ The module's DRM and PCI driver name is `poulsback`. It has one product build, w
 module or experiment profiles. The only compile-time selector is `POULSBACK_SELFCHECK`, which
 `build-kernel.py --selfcheck` turns on for a debug build and packages never set.
 
+### Kernel series
+
+| Series | State |
+| --- | --- |
+| 6.1 | The packaged series (`kernel_series` in the [package lock](../../packaging/release.lock.json)) and the default of every tool. Every device result in these documents is from it |
+| 6.6, 6.12, 6.18, 7.3 | Built and checked on a host, not packaged. The full test set has run with each of them on GMA 500 and GMA 600 boards and found no fault of the driver that 6.1 does not have. A frame costs more processor time than on 6.1: 1 to 14 % more for X11 windows, least on 6.6 and most on 7.3. A device result of 6.1 says nothing about them |
+
+The sources under `kernel/` are the same for every series and use the newest series' interfaces.
+Two headers give those to the older series: `kernel/compat/poulsback_compat.h` and, for the GPU
+scheduler, `kernel/compat/poulsback_sched_compat.h`. Only these headers compare kernel versions.
+gma500's own files take only `poulsback_set_pages` from them, in 6.18's `gem.c`, because each
+series has its own patch.
+
+What the driver does differently where the kernel does:
+
+| Series | Difference from 6.1 |
+| --- | --- |
+| 6.6 and later | The DRM core would start the poll of a VGA output by itself, which holds up page flips, so the driver does not mark the output for it ([SDVO detection](../internals/kernel/display.md#sdvo-detection)). The console is a DRM client of the module's own ([the console](../internals/kernel/display.md#xs-death-lastclose-sleep-and-legacy-changes)). A GPU scheduler starts the oldest waiting job of all contexts first; `gpu_sched.sched_policy=0` on the kernel command line gives 6.1's round robin between contexts |
+| 6.12 and later | The GPU scheduler runs on a work queue of high priority, not on a thread with a real-time policy, and its timer starts over at every job start ([deciding the loss](../internals/kernel/execution.md#deciding-the-loss)). Its bound is fixed, so the 2D scheduler keeps its four credits ([scheduler credits](../internals/kernel/engine.md#overlapping-passes)) |
+| 6.18 and later | Blanking the console no longer reaches the backlight devices in this configuration (`CONFIG_FB_BACKLIGHT` is off). The panel still goes dark by DPMS; only an Oak Trail board whose light `poulsback-acpi` drives without a `_DSM` no longer dims that light |
+| 6.18 | `set_pages_array_wc` and `set_pages_array_wb` flush the TLB as if the pages were contiguous, so up to 33 pages change one at a time. 7.3 flushes them right |
+| 7.3 | x86 offers no voluntary preemption: the configuration selects lazy preemption. A console that fits stolen memory only without the cursors' pages is made at 16 bpp, not refused ([cursor memory](../internals/kernel/display.md#cursor-memory)). SysRq+V goes through the console's restore callback. Hibernation's prepare, which parks the driver, runs before the kernel reclaims memory for the image, not after. The primary and cursor planes have a `pixel blend mode` property, which 7.3 wants on each plane with an alpha format |
+
+[`make check-series`](tests.md#other-kernel-series) checks the module on every series.
+
+A change to `gma500.patch` is made in the patch of every series. In a scratch Git repository, for
+each series commit the locked release's `drivers/gpu/drm/gma500`, then the patched one on a branch.
+Commit the change on one branch and `git cherry-pick` it to the others: a conflict shows where a
+series differs. Each patch is then its old header and the `git diff` of its two commits, without the
+lines `diff --git`, `index` and `new file mode`. `make check` applies 6.1's with no fuzz or offset,
+`make check-series` every one.
+
+To add a series:
+
+1. Add its directory with a source lock of a signed release and copies of the previous series' two
+   configuration files. `make fetch-series SERIES=<series>` downloads the release. Take
+   `linux_source_files` from the series before it, with the new release's sizes and hashes.
+2. Carry `gma500.patch` over in a scratch Git repository: commit the previous series'
+   `drivers/gpu/drm/gma500`, commit the new release's over it on one branch and the patched
+   previous one on another, and rebase the patch onto the new release (a three-way merge). Read
+   every upstream commit to the directory in between. A conflict shows only what both sides
+   changed: also look for what upstream deleted or moved that the patch or `kernel/` uses, and for
+   new files and entry points.
+3. Resolve the copied [configuration](#kernel-configuration) in the patched Linux tree with
+   `kernel_config.py` and compare the result with the previous series' `i686-pae.config`: each
+   option that went away, was renamed or has a new default is either right as it is or set in the
+   series' own fragment. A common setting the release does not have moves to the own fragments of the
+   series that have it.
+4. Build it with `make check-series SERIES=<series>`. Move the shared source to a changed
+   interface and give that interface to the older series in the `kernel/compat/` header. An
+   interface whose meaning changed under the same name still compiles, so read the upstream
+   commits to each interface the module uses (the GPU scheduler, atomic modesetting, fbdev, dma-fence, page
+   attributes, shrinkers).
+5. Build the full kernel with `tools/build-kernel.py --series <series>`. Only this build resolves
+   the module's symbols.
+6. Add the series to the [workflow's matrix](../../.github/workflows/kernel-series.yml). Move the
+   host suites of the newest series (`SERIES_SUITES` in
+   [build-userspace.py](../../tools/build-userspace.py),
+   [test_compat.py](../../tests/project/test_compat.py)) to it.
+
+A series is packaged by its entry in `kernel_series`, after the
+[kernel runtime procedure](tests.md#kernel-runtime) has passed on boards. Its archive then also goes
+into the release inputs (`inputs_for` in [check-inputs.py](../../tools/check-inputs.py)) and the
+candidate check (`KERNEL_LOCK` in
+[check-candidate.py](../../packaging/tests/check-candidate.py)), and its directory into
+the [packages workflow](../../.github/workflows/packages.yml)'s paths; these know 6.1's only.
+
 ### Kernel configuration
 
 The configuration is Debian 12's 686-pae kernel configuration, unchanged
-([base](../../kernel/linux/6.1/config/debian-6.1.0-54-686-pae.config)), with the project's
-[fragment](../../kernel/linux/6.1/config/i686-pae.fragment) over it.
+([base](../../kernel/linux/6.1/config/debian-6.1.0-54-686-pae.config)), with two fragments over it:
+the [common one](../../kernel/linux/6.1/config/common.fragment), which has the settings that are the
+same in every series, and the series' own
+([6.1's](../../kernel/linux/6.1/config/i686-pae.fragment)). Every series has the same base, so all
+of them keep the same choices.
 
-The fragment lists each change grouped by its reason and pins the kept hardening options.
+The fragments list each change grouped by its reason and pin the kept hardening options. A series'
+own fragment has the options that not every series has and those whose names or defaults changed
+since the base. No symbol is in both.
 
 The kernel build ([build-kernel.sh](../../packaging/tools/build-kernel.sh)) and the
 [module gate](tests.md#module-gate) of `make check` resolve them with
@@ -1233,14 +1293,17 @@ The kernel build ([build-kernel.sh](../../packaging/tools/build-kernel.sh)) and 
 
 - when a fragment value is not in the result (what `merge_config.sh` only warns about, for example a
   symbol whose dependency is off);
-- when a kept hardening option is not set in the fragment.
+- when a kept hardening option is not set in a fragment;
+- when a symbol is set twice, in one fragment or in both.
 
 The kernel build, whose tree carries the integration patch, also stops when the result, without its
 local version, differs from the checked-in
 [resolved configuration](../../kernel/linux/6.1/config/i686-pae.config).
 
 That file is generated: after a fragment change, replace it with the `.config.resolved` the failed
-build leaves in the Linux tree, so the change's whole effect is in the diff.
+build leaves in the Linux tree, so the change's whole effect is in the diff. A change to the common
+fragment does this in every [series](#kernel-series): only `tools/build-kernel.py --series <series>`
+compares the file, `make check-series` does not.
 
 The kernel image package installs the resolved configuration with the local version as
 `/boot/config-<release>`.

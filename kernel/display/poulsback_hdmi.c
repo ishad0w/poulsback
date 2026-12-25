@@ -44,9 +44,12 @@
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
+#include <drm/drm_crtc_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
 
@@ -170,8 +173,8 @@ struct poulsback_hdmi {
 	struct delayed_work audio_packets;
 	bool audio;
 	/* Under audio_lock: a copy of the ELD of the connector's last probe, because a commit tail
-	 * cannot take the mode_config.mutex that guards connector->eld; and the one the codec
-	 * has. */
+	 * cannot take the mode_config.mutex a probe holds while it writes connector->eld; and the
+	 * one the codec has. */
 	u8 eld[MAX_ELD_BYTES], eld_sent[MAX_ELD_BYTES];
 	/* The pipe is on, but its vblank waits for the frame counter to run. */
 	bool vblank_pending;
@@ -336,9 +339,9 @@ static int hdmi_get_modes(struct drm_connector *connector)
 	return count;
 }
 
-/* Both the probed list's filter and the encoder's: atomic check asks only the encoder and the CRTC
- * about a mode a client gives. */
-static enum drm_mode_status hdmi_mode_status(const struct drm_display_mode *mode)
+/* Both the probed list and the atomic check ask it. */
+static enum drm_mode_status hdmi_encoder_mode_valid(struct drm_encoder *encoder,
+						    const struct drm_display_mode *mode)
 {
 	struct poulsback_hdmi_pll pll;
 
@@ -359,18 +362,6 @@ static enum drm_mode_status hdmi_mode_status(const struct drm_display_mode *mode
 	return MODE_OK;
 }
 
-static enum drm_mode_status hdmi_mode_valid(struct drm_connector *connector,
-					    struct drm_display_mode *mode)
-{
-	return hdmi_mode_status(mode);
-}
-
-static enum drm_mode_status hdmi_encoder_mode_valid(struct drm_encoder *encoder,
-						    const struct drm_display_mode *mode)
-{
-	return hdmi_mode_status(mode);
-}
-
 static void hdmi_connector_destroy(struct drm_connector *connector)
 {
 	drm_connector_unregister(connector);
@@ -389,7 +380,6 @@ static const struct drm_connector_funcs hdmi_connector_funcs = {
 
 static const struct drm_connector_helper_funcs hdmi_connector_helper_funcs = {
 	.get_modes = hdmi_get_modes,
-	.mode_valid = hdmi_mode_valid,
 	.best_encoder = gma_best_encoder,
 };
 
@@ -968,8 +958,8 @@ int poulsback_hdmi_hotplug(struct drm_device *dev)
 }
 
 /* The function's own shared line: a latched HISR bit that HICR enables holds it (HW-GMA600-012).
- * I2C bits latch only while enabled, so the handler saves them for the transfer's poll and masks
- * their enables; the poll enables them again. */
+ * I2C bits latch only while enabled, so the handler saves those it finds for the transfer's poll and
+ * masks their enables alone: another may latch before the poll enables them again. */
 static irqreturn_t hdmi_irq(int irq, void *arg)
 {
 	struct poulsback_hdmi *hdmi = arg;
@@ -991,7 +981,8 @@ static irqreturn_t hdmi_irq(int irq, void *arg)
 	pending &= hicr & (HDMI_HPD | POULSBACK_HDMI_I2C_BITS);
 	if (pending & POULSBACK_HDMI_I2C_BITS) {
 		hdmi->i2c_seen |= pending & POULSBACK_HDMI_I2C_BITS;
-		iowrite32(hicr & ~POULSBACK_HDMI_I2C_BITS, hdmi->regs + POULSBACK_HDMI_HICR);
+		iowrite32(hicr & ~(pending & POULSBACK_HDMI_I2C_BITS),
+			  hdmi->regs + POULSBACK_HDMI_HICR);
 	}
 	if (pending & HDMI_HPD)
 		iowrite32(HDMI_HPD, hdmi->regs + POULSBACK_HDMI_HISR);
@@ -1097,6 +1088,16 @@ static void hdmi_hotplug_run(struct poulsback_hdmi *hdmi)
 	gma_display_put(dev);
 }
 
+/* Waits for a queued or running hotplug: once the polling ended, none after it reaches a client,
+ * so none lights an output. */
+void poulsback_hdmi_hotplug_flush(struct drm_device *dev)
+{
+	struct poulsback_hdmi *hdmi = to_drm_psb_private(dev)->hdmi;
+
+	if (hdmi)
+		flush_work(&hdmi->hotplug);
+}
+
 /* After the device's logical removal the work must not touch it. */
 static void hdmi_hotplug_work(struct work_struct *work)
 {
@@ -1166,7 +1167,6 @@ int poulsback_hdmi_setup(struct drm_device *dev)
 	    pci_resource_len(pdev, 1) >= HDMI_AUD_BAR_LEN)
 		hdmi->aud = pci_iomap(pdev, 1, 0);
 	hdmi->ddc.owner = THIS_MODULE;
-	hdmi->ddc.class = I2C_CLASS_DDC;
 	hdmi->ddc.algo = &hdmi_ddc_algorithm;
 	hdmi->ddc.dev.parent = &pdev->dev;
 	strscpy(hdmi->ddc.name, "poulsback hdmi ddc", sizeof(hdmi->ddc.name));
@@ -1299,6 +1299,8 @@ void poulsback_hdmi_teardown(struct drm_device *dev)
 		return;
 	hdmi_irq_release(hdmi);
 	dev_priv->hdmi = NULL;
-	i2c_del_adapter(&hdmi->ddc);
+	/* psb_driver_unload closed the transfers; the PCI shutdown keeps the adapter. */
+	if (!dev_priv->poulsback_shut_down)
+		i2c_del_adapter(&hdmi->ddc);
 	hdmi_unbind(hdmi);
 }

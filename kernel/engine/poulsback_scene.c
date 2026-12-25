@@ -39,7 +39,7 @@ void poulsback_scene_put(struct poulsback_scene *scene)
 		kref_put(&scene->ref, scene_release);
 }
 
-/* A context's put (ioctl) and a retained job's free (scheduler thread) may race: jobs_only and
+/* A context's put (ioctl) and a retained job's free (the scheduler) may race: jobs_only and
  * retained are decided together. Taken before bo_account_lock. */
 static DEFINE_MUTEX(scene_flags_lock);
 
