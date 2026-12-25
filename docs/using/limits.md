@@ -77,10 +77,6 @@ carried across branches and loops in a fragment program, or no memory. The other
 fragment program are treated as described below. The link's info log names it ("poulsback: fragment
 program cannot run on the GPU: instructions").
 
-KDE Plasma's pie charts (KQuickCharts) are such a program: the ring that counts down at a
-notification's close button and the pies of the system monitor are not drawn. The rest of the
-desktop is.
-
 A program with a construct the GPU path does not run links, and its draws are skipped, each named in
 the log, so that an application which ends on a failed link (glamor) keeps running. With
 `GL_DEBUG_OUTPUT` on, the application gets the reason as a
@@ -99,6 +95,17 @@ condition).
 
 The same happens to a fragment program that indexes an array of samplers with a uniform: its draws
 are skipped and named (`texture source`). A constant index draws.
+
+KDE Plasma's pie charts (KQuickCharts) take a derivative inside a loop, which the GPU path does not
+run: the ring that counts down at a notification's close button and the pies of the system monitor
+are not drawn (`derivatives`). The rest of the desktop is.
+
+A browser that clips a moving layer to boxes with round corners runs about 200 instructions a pixel
+for each box around the layer. With one box such a draw over a whole 1024 x 600 screen takes about
+0.3 s of the GPU's time (computed from its rate, not measured), one over 300 x 200 pixels about
+0.03 s; each further box adds as much. Where no variant for the number of boxes draws (eight boxes
+or more, more than four different numbers at once, or a number's first frame), a draw over a large
+area can pass its [loop cap](#loop-caps): the boxes left over then do not clip.
 
 A draw from a buffer that another thread of the program has mapped waits for the unmap, up to 2 s.
 If the buffer is still mapped then, or the drawing thread itself has it mapped, the program can lose

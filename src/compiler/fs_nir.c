@@ -2324,16 +2324,17 @@ static bool retry(const nir_shader *source, enum sgx535_fs_uniforms uniforms, un
     return take;
 }
 
-enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, enum sgx535_fs_uniforms uniforms,
-                                         struct sgx535_fs_nir *out)
+/* The program in the first form that adapts, *CHOSEN its lowerings; UNIFORM_SELECTS only where ARRAYS
+ * allows it. */
+static enum sgx535_fs_status first_form(const nir_shader *source, enum sgx535_fs_uniforms uniforms,
+                                        bool arrays, unsigned *chosen, struct sgx535_fs_nir *out)
 {
     enum sgx535_fs_status status;
     unsigned selects = 0;
-    if (!source || !out || source->info.stage != MESA_SHADER_FRAGMENT)
-        return SGX535_FS_ERR_ARGUMENT;
     status = adapt(source, uniforms, out, selects, UINT32_MAX);
     /* An indexed uniform the fetch cannot serve becomes selects over its array. */
-    if (status == SGX535_FS_ERR_UNSUPPORTED && !strncmp(out->reason, "indexed uniform", 15) &&
+    if (arrays && status == SGX535_FS_ERR_UNSUPPORTED &&
+        !strncmp(out->reason, "indexed uniform", 15) &&
         retry(source, uniforms, UNIFORM_SELECTS, RETRY_COMPILES, out, &status))
         selects = UNIFORM_SELECTS;
     /* Selects that do not fit either: the fetch runs in the invalid pixels too. */
@@ -2361,6 +2362,40 @@ enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, enum sgx535_f
                 status = spill(source, uniforms, selects, out);
         }
     }
+    *chosen = selects;
+    return status;
+}
+
+/* Selects over an array of uniforms hold all of it: a program they leave without registers or code
+ * space takes the fetches in the invalid pixels, when it compiles so. */
+static enum sgx535_fs_status fetch_choice(const nir_shader *source,
+                                          enum sgx535_fs_uniforms uniforms, unsigned *selects,
+                                          struct sgx535_fs_nir *out, enum sgx535_fs_status status)
+{
+    struct sgx535_fs_nir *fetched;
+    unsigned chosen;
+    if (!(*selects & UNIFORM_SELECTS) || (status == SGX535_FS_OK && compiles(out)))
+        return status;
+    fetched = malloc(sizeof(*fetched));
+    if (fetched && first_form(source, uniforms, false, &chosen, fetched) == SGX535_FS_OK &&
+        compiles(fetched)) {
+        *out = *fetched;
+        *selects = chosen;
+        status = SGX535_FS_OK;
+    }
+    free(fetched);
+    return status;
+}
+
+enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, enum sgx535_fs_uniforms uniforms,
+                                         struct sgx535_fs_nir *out)
+{
+    enum sgx535_fs_status status;
+    unsigned selects;
+    if (!source || !out || source->info.stage != MESA_SHADER_FRAGMENT)
+        return SGX535_FS_ERR_ARGUMENT;
+    status = first_form(source, uniforms, true, &selects, out);
+    status = fetch_choice(source, uniforms, &selects, out, status);
     if (has_indirect_array(source) && array_written_in_loop(source))
         status = scratch_choice(source, uniforms, selects, out, status);
     return status;

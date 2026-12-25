@@ -985,13 +985,15 @@ A miss compiles (a NIR clone, the fold, the adapter, the backend; off the per-dr
 when the program's budget admits it: one compile per frame (the open frame's number), from a
 bucket of 16 tokens that regains one every 64 frames (`FOLD_TOKENS`, `FOLD_REFILL`).
 
-Otherwise, and for a variant the backend refuses (a subset of a program it took; traced, never
-skipped), the draw runs the program, counted as `fs_fold_generic`.
+Otherwise, and for a variant the backend refuses (traced), the draw runs the program, counted as
+`fs_fold_generic`. It is skipped only where the backend refused the program too.
 
 Consequences:
 
 - A key that changes on every draw costs at most one compile a frame and
   16 + W/64 over W frames.
+- A program that the backend refuses can still have variants that draw. Its draws are skipped
+  where no variant is there: refused too, not yet compiled, or more keys in use than slots.
 - A client whose keys settle, as a map's do, is back on variants within 16 × 64
   frames.
 - QuakeSpasm's world keys six dwords, and a frame's mix (alpha test and

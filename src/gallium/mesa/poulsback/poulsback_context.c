@@ -555,7 +555,7 @@ static struct poulsback_fragment *fold_variant(struct poulsback_context *c, stru
     struct poulsback_fragment *f = variant_create(c, nir, "uniform fold", refusal);
     poulsback_metrics_compiled(POULSBACK_METRICS_FS_FOLD);
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_FS_FOLD, start);
-    /* a subset of a program the backend took: a refusal is a backend gap, traced, never a skip */
+    /* traced only: the draw runs the program, and is skipped where the backend refused that too */
     if (!f)
         POULSBACK_TRACE("fs: a uniform-value variant refused, the program draws: %s\n", refusal);
     poulsback_fragment_destroy(fs->u.fs.fold_slot[victim].fragment);
