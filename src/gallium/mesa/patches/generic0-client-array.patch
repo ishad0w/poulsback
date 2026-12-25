@@ -1,0 +1,52 @@
+Description: Upstream candidate (driver-agnostic): a draw without a program finds generic attribute 0's array in the client's memory.
+Forwarded: no
+--- a/src/mesa/main/arrayobj.h
++++ b/src/mesa/main/arrayobj.h
+@@ -169,36 +169,17 @@
+                             GLbitfield *nonzero_divisor_attribs)
+ {
+    const struct gl_vertex_array_object *const vao = ctx->Array._DrawVAO;
+-   const GLbitfield enabled = vao->Enabled;
+-   const GLbitfield enabled_nonuser = enabled & vao->VertexAttribBufferMask;
+-   const GLbitfield enabled_nonzero_divisor = enabled & vao->NonZeroDivisorMask;
+-
+-   *enabled_user_attribs = ~enabled_nonuser & enabled_attribs;
+-   *nonzero_divisor_attribs = enabled_nonzero_divisor & enabled_attribs;
+-
+-   switch (vao->_AttributeMapMode) {
+-   case ATTRIBUTE_MAP_MODE_POSITION:
+-      /* Copy VERT_ATTRIB_POS enable bit into GENERIC0 position */
+-      *enabled_user_attribs =
+-         (*enabled_user_attribs & ~VERT_BIT_GENERIC0) |
+-         ((*enabled_user_attribs & VERT_BIT_POS) << VERT_ATTRIB_GENERIC0);
+-      *nonzero_divisor_attribs =
+-         (*nonzero_divisor_attribs & ~VERT_BIT_GENERIC0) |
+-         ((*nonzero_divisor_attribs & VERT_BIT_POS) << VERT_ATTRIB_GENERIC0);
+-      break;
+-
+-   case ATTRIBUTE_MAP_MODE_GENERIC0:
+-      /* Copy VERT_ATTRIB_GENERIC0 enable bit into POS position */
+-      *enabled_user_attribs =
+-         (*enabled_user_attribs & ~VERT_BIT_POS) |
+-         ((*enabled_user_attribs & VERT_BIT_GENERIC0) >> VERT_ATTRIB_GENERIC0);
+-      *nonzero_divisor_attribs =
+-         (*nonzero_divisor_attribs & ~VERT_BIT_POS) |
+-         ((*nonzero_divisor_attribs & VERT_BIT_GENERIC0) >> VERT_ATTRIB_GENERIC0);
+-      break;
+-   default:
+-      break;
+-   }
++   const gl_attribute_map_mode mode = vao->_AttributeMapMode;
++
++   /* Map before the filter: without a program it has no GENERIC0, whose array
++    * is the position's.
++    */
++   *enabled_user_attribs = enabled_attribs &
++      _mesa_vao_enable_to_vp_inputs(mode, vao->Enabled &
++                                          ~vao->VertexAttribBufferMask);
++   *nonzero_divisor_attribs = enabled_attribs &
++      _mesa_vao_enable_to_vp_inputs(mode, vao->Enabled &
++                                          vao->NonZeroDivisorMask);
+ }
+ 
+ 

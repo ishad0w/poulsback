@@ -123,6 +123,7 @@ enum program {
     COLUMN,     /* a texel x gl_FragCoord.x: a body for a target at another window column */
     BYTES,      /* a texel x VAR0: bytes while the attribute behind VAR0 is bytes */
     BYTES_LIT,  /* LIT of VAR0 */
+    WEIGHTED,   /* a texel x VAR0's red in every channel: no byte form */
     PROGRAMS
 };
 static nir_def *texel(nir_builder *b, nir_def *uv, unsigned unit)
@@ -151,7 +152,7 @@ static struct poulsback_fragment *create(enum program program)
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "bodies");
     nir_def *zero = nir_imm_int(&b, 0), *uv = varying(&b, 2, VARYING_SLOT_TEX0), *out;
     nir_def *colour = program == COL0 || program == LIT ? varying(&b, 4, VARYING_SLOT_COL0)
-                      : program == BYTES || program == BYTES_LIT
+                      : program == BYTES || program == BYTES_LIT || program == WEIGHTED
                           ? varying(&b, 4, VARYING_SLOT_VAR0)
                           : nir_load_uniform(&b, 4, 32, zero, .base = 4, .range = 4,
                                              .dest_type = nir_type_float32);
@@ -189,6 +190,9 @@ static struct poulsback_fragment *create(enum program program)
     case COLUMN:
         out = nir_fmul(&b, t0,
                        nir_fmul_imm(&b, nir_channel(&b, nir_load_frag_coord(&b), 0), 1.0 / 1024.0));
+        break;
+    case WEIGHTED:
+        out = nir_fmul(&b, t0, nir_replicate(&b, nir_channel(&b, colour, 0), 4));
         break;
     default:
         if (program == KILL)
@@ -316,6 +320,9 @@ struct want {
  * the rule applied, the form linked. */
 static void want(enum program program, const struct poulsback_fragment_state *s, struct want *w)
 {
+    static const struct sgx535_fs_epilogue_key opaque = {.target = SGX535_FS_TARGET_RGB8,
+                                                         .colormask = 15};
+    static struct sgx535_fs_variant with, without;
     static struct body whole, dead;
     struct poulsback_fragment *f = create(program);
     struct poulsback_fragment_state copy;
@@ -328,8 +335,10 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
     whole = f->body[0];
     whole.unorm = 0;
     for (unsigned v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
-        if (s->unorm && f->ir.varying_location[v] == VARYING_SLOT_VAR0)
-            whole.unorm = (uint16_t)(1u << v);
+        if ((s->clamped && f->ir.varying_location[v] == VARYING_SLOT_COL0) ||
+            (s->unorm && program != WEIGHTED && f->ir.varying_location[v] == VARYING_SLOT_VAR0))
+            whole.unorm |= (uint16_t)(1u << v);
+    CHECK(whole.unorm == f->body[0].unorm);
     memset(whole.sampler, 0, sizeof(whole.sampler));
     for (unsigned u = 0; u < 3; u++)
         if (f->ir.sampler_mask >> u & 1u)
@@ -347,9 +356,12 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
         CHECK((whole.program.color_form != SGX535_FS_COLOR_FLOAT) ==
               (combines && program == BYTES));
     }
-    const bool reads_alpha = key->alpha_test || key->blend || key->logic || key->stencil_pt ||
-                             (key->target != SGX535_FS_TARGET_RGB8 && key->colormask & 8u);
-    const bool shorter = dead.program.instruction_count < whole.program.instruction_count;
+    CHECK(!link_variant(&whole, &opaque, &with, &fit) &&
+          !link_variant(&dead, &opaque, &without, &fit));
+    const bool reads_alpha =
+        key->alpha_test || (key->blend && key->rgb_src == SGX535_FS_SRC_ALPHA) || key->logic ||
+        key->stencil_pt || (key->target != SGX535_FS_TARGET_RGB8 && key->colormask & 8u);
+    const bool shorter = without.instruction_count < with.instruction_count;
     w->dead = !reads_alpha &&
               (whole.program.alpha_dead_bytes ||
                (whole.program.alpha_values && shorter && !sgx535_fs_epilogue_no_color(key)));
@@ -456,6 +468,32 @@ static void rounds_without_compiles(void)
         destroy(f);
     }
     puts("as many bodies as slots in turn: compiled in the first round only");
+}
+
+/* A texel times a generic varying is bytes, its two packs and a SOP2, while the vertices' values
+ * are normalized bytes: the next draw of others, all else alike, has the F32 body, and each keeps
+ * its own. The varying's red in every channel is no byte form, so both draws have one body. */
+static void unorm_varying(void)
+{
+    static const enum program programs[] = {BYTES, WEIGHTED};
+    for (unsigned p = 0; p < 2; p++) {
+        struct poulsback_fragment *f = create(programs[p]);
+        struct draw d;
+        for (unsigned n = 0; n < 6; n++) {
+            const unsigned before = compiles[0];
+            const char *why = NULL;
+            const bool bytes = !p && !(n & 1u);
+            state(&d, BGRA8, 1);
+            if (n & 1u)
+                d.state.unorm = 0;
+            const struct poulsback_frame_fragment *bound =
+                poulsback_fragment_draw(f, &d.state, &why);
+            CHECK(bound && !why && (compiles[0] != before) == (n < 2u - p));
+            CHECK((bound->instruction_count == 3u) == bytes);
+        }
+        destroy(f);
+    }
+    puts("a generic varying in bytes for UNORM vertices alone");
 }
 
 /* What the form without the alpha may refuse: its body for good, its link per epilogue, its memory
@@ -593,10 +631,30 @@ static void evicted_form(void)
     puts("evicted form: made again with its body");
 }
 
+/* Whether a flat colour could be the draw's one issue tells no bodies apart where the program reads
+ * a texel: triangles with and without the alpha test share one. */
+static void flat_bodies(void)
+{
+    struct poulsback_fragment *f = create(COL0);
+    struct draw d;
+    const unsigned before = compiles[0];
+    for (unsigned n = 0; n < 4; n++) {
+        const char *why = NULL;
+        state(&d, FLAT, 0);
+        d.state.key.alpha_test = n & 1u;
+        d.state.feedback.alpha_func = n & 1u ? 4 : 7, d.state.feedback.alpha_ref = 128;
+        CHECK(poulsback_fragment_draw(f, &d.state, &why) && !why);
+    }
+    CHECK(compiles[0] - before == 1u && !f->body[1].id);
+    destroy(f);
+}
+
 int main(void)
 {
     shuffled_draws();
+    flat_bodies();
     rounds_without_compiles();
+    unorm_varying();
     refused_forms();
     without_memory();
     refused_body();

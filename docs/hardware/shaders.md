@@ -301,8 +301,9 @@ Measured on one Poulsbo machine, under the reset `RAST_ROUNDMODE`
   to an 8-bit target rounds to nearest.
 - A U8 V0 colour iteration first converts each vertex colour to the
   nearest 8-bit value (0.25 becomes 64), then interpolates between those
-  bytes and rounds to nearest. The driver uses this route only for a
-  colour combined with a texel.
+  bytes and rounds to nearest. The driver uses this route for a colour
+  combined with a texel and for a flat colour alone
+  ([packed COL0](../internals/compiler/fragment.md#packed-col0)).
 - No other rounding step is visible in 1024 pixels on each route.
 
 A texture request reaches the USE in one of two ways:

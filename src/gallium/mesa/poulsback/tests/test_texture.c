@@ -674,6 +674,45 @@ static void mipmap(struct pipe_resource t, unsigned base, unsigned last, unsigne
     free(storage);
 }
 
+/* A transfer's own rows: a write through them stores what poulsback_texture_write stores. Only a
+ * linear layout of one plane in the format's own bytes has them. */
+static void own_rows(void)
+{
+    static const struct {
+        enum pipe_format format;
+        unsigned width, height, last, bytes; /* 0: none */
+    } cases[] = {
+        {PIPE_FORMAT_L8_UNORM, 45, 23, 0, 1},           {PIPE_FORMAT_L8A8_UNORM, 45, 23, 5, 2},
+        {PIPE_FORMAT_B5G6R5_UNORM, 64, 23, 5, 2},       {PIPE_FORMAT_B8G8R8A8_UNORM, 45, 23, 5, 4},
+        {PIPE_FORMAT_B8G8R8X8_UNORM, 45, 23, 5, 0},     {PIPE_FORMAT_L8_UNORM, 64, 32, 0, 0},
+        {PIPE_FORMAT_R16G16B16A16_FLOAT, 45, 23, 0, 0}, {PIPE_FORMAT_DXT1_RGB, 45, 23, 0, 0}};
+    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+        const struct pipe_resource t = sampled(cases[i].format, PIPE_TEXTURE_2D, cases[i].width,
+                                               cases[i].height, 1, cases[i].last);
+        const unsigned level = cases[i].last ? 1u : 0u, bytes = cases[i].bytes;
+        const struct pipe_box area = box(4, 4, 0, 13, 5, 1);
+        struct sgx535_texture_layout l;
+        unsigned stride = 0;
+        uint8_t source[13 * 5 * 4];
+        CHECK(poulsback_texture_layout(&t, &l));
+        uint8_t *written = calloc(1, l.size), *mapped = calloc(1, l.size);
+        CHECK(written && mapped);
+        uint8_t *rows = poulsback_texture_rows(&l, mapped, level, &area, &stride);
+        CHECK(!rows == !bytes);
+        if (rows) {
+            for (unsigned k = 0; k < sizeof(source); k++)
+                source[k] = random_byte();
+            CHECK(stride == l.level_pitch[level] &&
+                  poulsback_texture_write(&l, written, level, &area, source, 13u * bytes, 0));
+            for (unsigned y = 0; y < 5; y++)
+                memcpy(rows + (size_t)y * stride, source + y * 13u * bytes, 13u * bytes);
+            CHECK(!memcmp(written, mapped, l.size));
+        }
+        free(written);
+        free(mapped);
+    }
+}
+
 /* A 50x50 cube, full chain, in its stored 64x64 cube: a face written level by level through
  * the staging copy and the CPU mipmap fill the logical corners and no texel of the padding
  * (the storage is poisoned and the data stays below the poison); a padded face's view is its
@@ -1182,6 +1221,7 @@ int main(int argc, char **argv)
     contiguous_levels();
     depth_chain_templates();
     depth_mipmap();
+    own_rows();
     padded_cube();
     encoded_cube();
     mipmap(texture(PIPE_TEXTURE_2D, 16, 8, 1, 4), 0, 4, 0, 0);

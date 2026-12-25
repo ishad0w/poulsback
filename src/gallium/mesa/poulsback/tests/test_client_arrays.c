@@ -5,7 +5,8 @@
  * screen and context, over the capability table's kernel (test_captable_kernel.c): Mesa does not
  * scan the indices for a draw that the driver takes (patches/index-bounds.patch), the driver is
  * handed the application's own range and draws, and Mesa's feedback, which reads the bounds, still
- * scans.
+ * scans. A draw without a program takes the vertices of generic attribute 0 from the client's
+ * memory too (patches/generic0-client-array.patch).
  *
  * usage: poulsback-client-arrays */
 #include "test_captable.h"
@@ -67,6 +68,14 @@ static void spy_draw(struct pipe_context *p, const struct pipe_draw_info *info, 
     real_draw(p, info, drawid, indirect, draw, n);
 }
 
+static struct pipe_vertex_buffer first;
+static __typeof__(((struct pipe_context *)0)->set_vertex_buffers) real_buffers;
+static void spy_buffers(struct pipe_context *p, unsigned n, const struct pipe_vertex_buffer *vb)
+{
+    first = n ? vb[0] : (struct pipe_vertex_buffer){0};
+    real_buffers(p, n, vb);
+}
+
 int main(void)
 {
     const int fd = captable_device();
@@ -80,6 +89,8 @@ int main(void)
     CHECK(st && st_api_make_current(st, NULL, NULL));
     real_draw = st->pipe->draw_vbo;
     st->pipe->draw_vbo = spy_draw;
+    real_buffers = st->pipe->set_vertex_buffers;
+    st->pipe->set_vertex_buffers = spy_buffers;
 
     GLuint texture, framebuffer;
     GL(GenTextures)(1, &texture);
@@ -133,6 +144,32 @@ int main(void)
         x += values[2 + 2 * v], y += values[3 + 2 * v];
     CHECK(x == 128.0f && y == 128.0f); /* the corners (64, 0), (0, 64) and (64, 64) */
     CHECK(GL(GetError)() == GL_NO_ERROR);
+
+    /* generic attribute 0 is the position: in the client's memory, then in a buffer, then there
+     * beside a colour in the client's memory */
+    GLuint buffer;
+    GL(DisableClientState)(GL_VERTEX_ARRAY);
+    GL(EnableVertexAttribArray)(0);
+    GL(GenBuffers)(1, &buffer);
+    for (unsigned k = 0; k < 3; k++) {
+        if (k == 2) {
+            GL(BindBuffer)(GL_ARRAY_BUFFER, 0);
+            GL(ColorPointer)(4, GL_FLOAT, 0, rows);
+            GL(EnableClientState)(GL_COLOR_ARRAY);
+        }
+        GL(BindBuffer)(GL_ARRAY_BUFFER, k ? buffer : 0);
+        if (k == 1)
+            GL(BufferData)(GL_ARRAY_BUFFER, sizeof(rows), rows, GL_STATIC_DRAW);
+        /* not the address of the draws before: Mesa hands the same buffers on only once */
+        GL(VertexAttribPointer)(0, 4, GL_FLOAT, GL_FALSE, 0, k ? NULL : rows[1]);
+        draws = 0;
+        first = (struct pipe_vertex_buffer){0};
+        GL(DrawArrays)(GL_TRIANGLES, 0, 3);
+        CHECK(draws == 1 && first.is_user_buffer == !k);
+        CHECK(k ? first.buffer.resource != NULL : first.buffer.user == rows[1]);
+        GL(Finish)();
+        CHECK(GL(GetError)() == GL_NO_ERROR && !skips);
+    }
 
     CHECK(st_api_make_current(NULL, NULL, NULL));
     st_destroy_context(st);

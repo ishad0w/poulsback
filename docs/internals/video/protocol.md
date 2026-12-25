@@ -117,10 +117,9 @@ buffer. The memory-side address is rewritten to the kernel codec-state page for 
 DRM file and context.
 
 A SAVE descriptor uses direction 1 and writes that page. RESTORE uses direction 0 and reads
-it. H.264 and VC-1 use the MTX core DMA port. The MPEG-4 VEC RAM state keeps its
-window-relative offset on the memory side.
+it. H.264 and VC-1 use the MTX core DMA port, MPEG-4 the front-end state in VEC RAM.
 
-The validator requires one link per state descriptor and bounds both endpoints.
+The validator requires one link per state descriptor, of the codec's exact size.
 
 These fields and directions describe the
 [open validator](../../../src/video/msvdx_validate.c) and

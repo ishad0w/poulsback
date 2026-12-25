@@ -210,8 +210,15 @@ static VAStatus setup_mpeg2_pic(struct pb_va_driver *drv, struct pb_va_surface *
     st->coding_type = (uint32_t)pic->picture_coding_type;
     st->first_field = pic->picture_coding_extension.bits.is_first_field ? 1u : 0u;
 
-    if ((st->coding_type == 2u || st->coding_type == 3u) &&
-        !lookup_mpeg2_ref(drv, target, pic->forward_reference_picture, bos, bo_count, &fwd))
+    /* A stream's first frame: its P field reads only its I field. A client may name no
+     * earlier frame as surface 0, which is never a surface. */
+    if (st->coding_type == 2u && !st->first_field &&
+        pic->picture_coding_extension.bits.picture_structure != 3u &&
+        (pic->forward_reference_picture == VA_INVALID_SURFACE ||
+         pic->forward_reference_picture == 0u))
+        fwd = target;
+    else if ((st->coding_type == 2u || st->coding_type == 3u) &&
+             !lookup_mpeg2_ref(drv, target, pic->forward_reference_picture, bos, bo_count, &fwd))
         return VA_STATUS_ERROR_INVALID_SURFACE;
     if (st->coding_type == 3u &&
         !lookup_mpeg2_ref(drv, target, pic->backward_reference_picture, bos, bo_count, &bwd))

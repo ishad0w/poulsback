@@ -155,8 +155,9 @@ Capacity is not a device error. `-ENOSPC`, `-ENOMEM`, `-E2BIG` and a preparation
 does not fit, met before anything of the operation is appended, reclaim:
 
 1. The open frame is submitted.
-2. The context waits (no client deadline) for its last job, whose completion retires
-   every earlier job's kept storage.
+2. The [storage kept for texture renames](resources.md#cpu-maps-of-textures-in-the-open-frame) is
+   given back, and the context waits (no client deadline) for its last job, whose completion
+   retires every earlier job's kept storage.
 3. The operation runs again.
 
 The frame BOs and the scratch depth of that operation first ask the kernel for no
@@ -369,7 +370,12 @@ and how clears and depth readback work.
   names VBO spans in place; client arrays and converted indices go through the
   stream.
 
-    Each draw supplies vertex SECONDARY constants/PDS and an index list.
+    Each draw supplies vertex SECONDARY constants/PDS and an index list. When the
+    constant table holds only literals and dwords of the bound uniforms, a draw names
+    its block (`constants_serial`, the uniforms' change count). A draw with the last
+    draw's program and name sends its SECONDARY state tasks with that block's address,
+    in one frame only. A block with a bias, a texture word, a loop cap or an address
+    has no name.
 
     The stream is write-combined, so a converted list that is rewritten
     afterwards (rebased, an odd-start strip's swapped pairs, EDGETRIS) is built

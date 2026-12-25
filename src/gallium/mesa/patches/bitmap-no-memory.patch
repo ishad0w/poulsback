@@ -1,0 +1,85 @@
+Description: Upstream candidate (driver-agnostic): glBitmap without memory for its texture or the map of it raises GL_OUT_OF_MEMORY and does not write through NULL.
+Forwarded: no
+--- a/src/mesa/state_tracker/st_cb_bitmap.c
++++ b/src/mesa/state_tracker/st_cb_bitmap.c
+@@ -151,6 +151,11 @@
+                             PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED |
+                             PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+                             0, 0, width, height, &transfer);
++   if (!dest) {
++      _mesa_unmap_pbo_source(ctx, unpack);
++      pipe_resource_reference(&pt, NULL);
++      return NULL;
++   }
+ 
+    /* Put image into texture transfer */
+    memset(dest, 0xff, height * (size_t)transfer->stride);
+@@ -409,15 +414,18 @@
+ 
+ /**
+  * Create gallium pipe_transfer object for the bitmap cache.
++ * \return  false without memory for the texture or its map
+  */
+-static void
++static bool
+ create_cache_trans(struct st_context *st)
+ {
+    struct pipe_context *pipe = st->pipe;
+    struct st_bitmap_cache *cache = &st->bitmap.cache;
+ 
+-   if (cache->trans)
+-      return;
++   if (!cache->texture)
++      reset_cache(st);
++   if (!cache->texture)
++      return false;
+ 
+    /* Map the texture transfer.
+     * Subsequent glBitmap calls will write into the texture image.
+@@ -427,9 +435,12 @@
+                                      PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0, 0,
+                                      BITMAP_CACHE_WIDTH,
+                                      BITMAP_CACHE_HEIGHT, &cache->trans);
++   if (!cache->buffer)
++      return false;
+ 
+    /* init image to all 0xff */
+    memset(cache->buffer, 0xff, cache->trans->stride * BITMAP_CACHE_HEIGHT);
++   return true;
+ }
+ 
+ 
+@@ -530,6 +541,9 @@
+    }
+ 
+    if (cache->empty) {
++      if (!create_cache_trans(st))
++         return GL_FALSE;
++
+       /* Initialize.  Center bitmap vertically in the buffer. */
+       px = 0;
+       py = (BITMAP_CACHE_HEIGHT - height) / 2;
+@@ -563,9 +577,6 @@
+    if (y + height > cache->ymax)
+       cache->ymax = y + height;
+ 
+-   /* create the transfer if needed */
+-   create_cache_trans(st);
+-
+    /* PBO source... */
+    bitmap = _mesa_map_pbo_source(ctx, unpack, bitmap);
+    if (!bitmap) {
+@@ -673,8 +684,12 @@
+ 
+       struct pipe_resource *pt =
+          st_make_bitmap_texture(ctx, width, height, unpack, bitmap);
+-      if (!pt)
++      if (!pt) {
++         /* no error without an image */
++         if (bitmap || unpack->BufferObj)
++            _mesa_error(ctx, GL_OUT_OF_MEMORY, "glBitmap");
+          return;
++      }
+ 
+       assert(pt->target == PIPE_TEXTURE_2D || pt->target == PIPE_TEXTURE_RECT);
+ 

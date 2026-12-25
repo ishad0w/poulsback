@@ -340,6 +340,8 @@ Limits:
 
 - At most 65,536 rows (the u16 indices' reach) and 196,608 indices wait; a call
   past them draws the open calls first.
+- A buffer's copied rows keep its stride, which GL does not bound: a call that
+  would take them past 16 MiB is drawn at once.
 - Drawn at once, not copied: a call alone past them, a buffer binding, primitive restart,
   an index buffer and a robust context's calls (whose indexed sub-draws go
   alone).
@@ -761,6 +763,21 @@ blended single-phase object (pass type 0 or 1) instead of the punch-through one
 
 Under any other function, any other alpha source keeps the test. Under every
 function, a program the alpha test's link refuses (per-pixel flow) stays refused.
+
+### Blends that give the source
+
+Where the program's alpha is 1.0 by the same rule, a blend whose halves both add
+the source times ONE or SRC_ALPHA and the target times ZERO or
+ONE_MINUS_SRC_ALPHA stores the source. Such a draw takes the words of the same
+draw with blending off: an opaque object (pass type 0), so hidden surface removal
+drops what it covers, and the program without the blend's `sop2`. A
+discard keeps its punch-through object (pass type 4).
+
+Every other factor pair or equation keeps the blend, as does an alpha that
+is not known to be 1.0: a varying, a texel's own, a border read, a uniform with
+another value. The frame's load of the target is decided from the API's blend state and does
+not change. How to check: `poulsback-blitter-shaders`
+(every factor pair and equation against GL's arithmetic).
 
 ### Translucent alpha tests
 

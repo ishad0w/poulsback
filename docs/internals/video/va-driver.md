@@ -324,17 +324,30 @@ A submission that finds no working decoder fails before that: `ENODEV` when the 
 ioctl tries the load again).
 
 Each slice's `SR_SETUP` byte count must equal the total bytes of its bitstream LLDMA chain
-exactly and be below 2^24, and its bit offset must lie inside those bytes. A bitstream LLDMA
-outside `SR_SETUP` is refused.
+exactly and be below 2^24, and its bit offset must lie inside those bytes and below 2^17, which
+holds any slice header and a VC-1 picture's coded bitplanes. A slice has one `SR_SETUP`, and a
+bitstream LLDMA outside it is refused.
 
 The firmware sees only the count, not the chain behind it: a count past the chain stalls the
 shift register, and one short of it leaves channel 2 holding data, so the next slice's DMA wait
 expires and the decoder enters HOLD. The VA backend always sets the count from the chain it builds.
 Host test `test_sr_setup_counts`.
 
+Each VLC table is one LLDMA link, and a slice's tables together hold at most the 1024 entries of the
+VLC RAM. `ASYNC_MODE` in `OPERATING_MODE` is the codec's own: 1 for MPEG-2 and MPEG-4, else 0. Host
+test `test_vlc_totals`.
+
 The validator requires the reconstruction, AUX, both range-map and all 32 reference bases, plus
 codec-specific parameters. MPEG-2, H.264 and MPEG-4 Part 2 also supply the intra-buffer base. The
 VA backend writes defaults that point to the target surface.
+
+Every slice also writes the registers that name the picture's size, its frame, field or MBAFF
+structure and the slice's first macroblock, in both the front end and the back end. The validator
+holds them to each other, to the render message and to the coded size, so they all
+describe the picture whose buffers were checked
+([slice geometry](../../re/findings/msvdx-validator-registers.md#slice-geometry)). The VA backend
+refuses an MPEG-4 slice that starts past the last macroblock before its submission. Host tests
+`test_slice_geometry` and `test_h264_field_and_mbaff_slices`.
 
 Register retention across jobs is a scoped
 [hypothesis](../../re/findings/msvdx-command-registers.md#retained-register-hypothesis). The
@@ -387,6 +400,10 @@ VA carries no `progressive_sequence`, and FFmpeg and GStreamer create every cont
 
 A slice that starts below the last row is refused before submission; the firmware would stop the
 picture with CMD_FAILED. Host test `test_mpeg2_interlaced_rows`.
+
+A stream's first frame can be an I field and a P field, which has no earlier frame to name: clients
+send `VA_INVALID_SURFACE` or surface 0. The P field then reads its own frame's I field
+alone. Any other MPEG-2 picture without a reference it needs is refused.
 
 One submission holds at most `VIDEO_INFO.max_msgs` render messages (one per slice or MPEG-4 video
 packet) and a command BO of `max_cmd_bytes`, of which the control words take 3/4. This kernel
@@ -455,11 +472,11 @@ A slot taken from the position would move under the co-located store and break e
 B picture. The host test `test_h264_stable_dpb_slots` checks the map.
 
 An H.264 picture returns `VA_STATUS_ERROR_INVALID_SURFACE` before submission when its
-`ReferenceFrames` names a surface that is not live or not of the target's stride and height, or
-when an active `RefPicList0`/`RefPicList1` entry names a surface outside that DPB (other than the
-current picture). MSVDX would otherwise
-predict from an unset DPB entry. The refusal is counted in `refused_op` and in the context's
-`unknown_refs`.
+`ReferenceFrames` names a surface that is not live or not of the target's stride and height, or when
+an active `RefPicList0`/`RefPicList1` entry names a surface outside that DPB, the current picture
+included: a second field that reads its frame's first field has the frame in `ReferenceFrames`.
+MSVDX would otherwise predict from an unset DPB entry. The refusal is counted in `refused_op` and in
+the context's `unknown_refs`.
 
 An active entry that names no picture (FFmpeg's missing reference) is decoded with the entry unset
 and counted in `missing_refs`.
@@ -505,12 +522,20 @@ another context's job, a codec change or a reload runs.
 That saves an MPEG-2 picture a table transfer per slice, and with them some of the memory traffic
 behind [bit 26](../../hardware/memory-bus.md#msvdx-bit-26-mtx-command-timeout).
 
-The selected page is mapped at `POULSBACK_VM_MSVDX_STATE_VA`. The validator repacks one-link LLDMA
-state transfers to that page and checks each transfer's direction and extent.
+Scaling lists are never skipped: every H.264 slice sends its own, and one of a profile without them
+sends flat ones. The engine keeps the last lists it was sent, whichever clip they belong to, and the
+flat-lists bit of the sequence register does not undo them: on GMA 500 and GMA 600 a Main clip after
+or beside a High one with lists of its own decoded wrong from the first picture. With flat lists in
+its own slices it is bit-exact there on both. Host test `test_h264_scaling_lists`.
+
+The selected page is mapped at `POULSBACK_VM_MSVDX_STATE_VA`. Every H.264, VC-1 and MPEG-4 slice
+carries a header with both descriptor addresses, neither of them 0. The validator repacks the one-link
+LLDMA state transfers to that page and holds each to its direction and exact size: 0x198 bytes for
+H.264, 12 for VC-1 and 0x440 for MPEG-4. Host test `test_state_transfers`.
 
 SAVE writes decoder state into the page (direction 1). RESTORE reads the page back to the decoder
 (direction 0). H.264 and VC-1 preload transfers use the MTX core DMA port. MPEG-4 front-end state
-uses VEC RAM, keeping its offset in the state page.
+uses VEC RAM.
 
 The file owns its state page, and queued or retained pictures keep their own references. [State
 descriptor contract](protocol.md#picture-and-owner-contract).
@@ -674,11 +699,20 @@ Suspend also checks for HOLD after draining the route and before stopping writer
 off. A successful checked reset or suspension releases non-HOLD retained owners after the writers
 stop and advances `reset_gen`. This includes the checked suspension used by successful unmap.
 
+From the power-off request on, the kernel touches no decoder register: an Oak Trail island whose
+request failed may be off or on, and the decoder enters HOLD without the usual interrupt mask. Host
+test `test_power_off_failure`.
+
 An MMU fault of the running job on a page its bound directory maps fails that job and resets
 before the next one ([MMU fault reset](../../hardware/video-firmware.md#failures-and-safety)); a
 repeat within 16 jobs does not. Any other MMU fault, a timeout of an active job or an otherwise
 unknown outcome enters HOLD. A stale timeout for an already completed picture does not create a new
 HOLD.
+
+The interrupt service clears the reply's status bit and then reads the status again for a fault. By
+its documentation the display controller latches an edge of the unit's output, and a fault that
+rises while the reply's bit is still set raises none: without the second read the unit would run on
+with its MMU faulted until the job timeout. Host test `test_fault_during_reply`.
 
 The first job after a bit-26 reset sometimes faults on its first command fetch (the mapped command
 page) with no MSVDX interrupt reaching the display controller.
@@ -1092,6 +1126,29 @@ mpv falls back after three failed frames in a row, at the start of the stream. W
 *What you can do.* Use a player with a fallback, or decode in software. `ffmpeg -hwaccel vaapi`
 has no fallback: it drops every refused frame, so leave `-hwaccel` out for these files.
 
+#### H.264 without chroma
+
+*What you see.* Not measured. A monochrome (4:0:0) H.264 stream may play with wrong colours: green, or
+the colours an earlier picture left in the surface.
+
+*Why.* The driver programs the decoder for luma only and does not touch the surface's chroma plane.
+Whether the decoder writes that plane for such a picture is not known.
+
+*What would settle it.* One 8-bit 4:0:0 High profile clip on a board, its chroma read back.
+
+*What you can do.* If the colours are wrong, decode the file in software.
+
+#### MPEG-4 Part 2: quantiser steps in B-VOPs
+
+*What you see.* Not measured. In a B-VOP that changes its quantiser between macroblocks, the picture
+may differ slightly from a software decode after a macroblock whose `dbquant` is -2.
+
+*Why it is open.* The driver's VLC table gives that code (`10`) the symbol 4. As a 3-bit two's
+complement number -2 is 6, as the symbol 2 is +2, so 6 may be the right one.
+
+*What would settle it.* An Advanced Simple clip with B-VOPs and adaptive quantisation, compared frame
+by frame with a software decoder.
+
 #### Slices per picture
 
 *What you see.* Nothing for H.264, VC-1 and MPEG-2: a picture with more slices than one
@@ -1239,29 +1296,28 @@ Simple and Main support full-resolution pictures when `MULTIRES` is set.
 Nonzero `RESPIC` selects scaled macroblock geometry (ST 421:2013 §§7.1.1.10
 and 8.1.1.3), which the driver refuses with `VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED`.
 
-A P picture uses intensity compensation when its picture parameters set
-`intensity_compensation` or, for progressive and field pictures, `mv_mode` is
-`VAMvModeIntensityCompensation` (FFmpeg sets the flag only for interlaced frame pictures,
-where the bitstream codes `INTCOMP`).
+A P picture uses intensity compensation when `mv_mode` is `VAMvModeIntensityCompensation`, or, for
+an interlaced frame picture, when `intensity_compensation` (the bitstream's `INTCOMP`) is set. The
+flag counts for no other picture: a client may leave it set from an earlier one, and a field
+or progressive picture that took it would read its reference through a (0, 0) pair, an inverting map.
 
 A frame B picture applies the compensation of its backward anchor P to its forward
 reference, as SMPTE ST 421 and FFmpeg do; after an I picture, a P picture without it or a
 skipped P picture (an anchor without compensation), B pictures apply none. Host test
 `test_vc1_intensity_comp`.
 
+A new anchor of any kind (frame, field pair or skipped P) ends the compensation of the anchor before
+it, because the parameters belong to the reference picture they were sent for (SMPTE ST 421). No
+stream that shows the difference has been compared on a board. Host test `test_vc1_field_b_ic`.
+
 A P field picture compensates the fields `intensity_compensation_field` names (SMPTE ST 421
 Table 109).
 
 - For both fields the second pair is `luma_scale2`/`luma_shift2` as given: (0, 0) is a legal
   pair (ST 421 10.3.8), never read as unset.
-- For the bottom field alone the bitstream codes one pair: FFmpeg passes it as the second pair
-  with the first at its identity default (32, 0), another client may pass it as the first with
-  the second zero; the driver takes the second pair unless it is zero while the first is not
-  that default.
-
-One case reads two ways: a client that passes the coded pair (32, 0) as the first pair with a
-zero second gets (0, 0); it cannot be told from FFmpeg's identity default, and FFmpeg's reading
-is kept.
+- For the bottom field alone the bitstream codes one pair. A client may pass it as the first pair with
+  the second zero, or as the second: the driver takes the second pair unless
+  it is zero.
 
 A B field pair after a compensated P field anchor has two fields that need different settings.
 
@@ -1272,15 +1328,37 @@ A B field pair after a compensated P field anchor has two fields that need diffe
   field of its own frame, and that first field must stay uncompensated. So the driver sets only
   the single `PREV_INT_COMP` field.
 
-`BACK_INT_COMP` selects a field of the backward anchor. Measured on GMA 500 with a
-bottom-field-first stream, which this split decodes bit-exactly. Not measured: the second field of
-a top-field-first stream. Host test `test_vc1_field_b_ic`.
+Measured on GMA 500 with one bottom-field-first stream: this split decodes its B field pair
+bit-exactly. Host test `test_vc1_field_b_ic`.
+
+Other combinations may not follow the standard, so their B fields can come out too bright or too
+dark. No stream with them has been compared on a board:
+
+- `BACK_INT_COMP` names a field of the backward anchor, but the driver fills it from the forward one,
+  in both field orders. A backward anchor whose second field compensated its
+  first is sent nothing.
+- The second B field of a top-field-first pair never compensates the forward anchor's bottom field.
+- A field that two P fields compensated one after the other gets only one of the two maps.
+
+An interlaced fade in each field order, compared with a software decoder, would settle them.
+
+Frame and field coding mixed around one compensated anchor is not covered. B pictures then use an
+uncompensated reference, and the brightness of the parts they predict from it can be wrong, for:
+
+- a frame B picture after a compensated P field anchor;
+- a B field pair after a compensated frame P picture;
+- a frame picture whose reference is a field pair that compensated its own first field.
+
+How the fields' two pairs apply to a frame picture, and a frame's one pair to the second B field, is not
+established: a stream with such a mix, compared with a software decoder, would show it.
 
 #### VC-1 skipped pictures
 
-A skipped picture repeats its forward picture, co-located parameters included (later B
-pictures' direct mode reads them). The driver queues one 2D-core job for it and does not wait
-on the CPU:
+A skipped picture repeats its forward picture, co-located parameters included. Later B pictures'
+direct mode reads those, so it scales the older picture's vectors. SMPTE ST 421 (8.4.1, 10.7.1 and
+10.8.1) sets them to zero: after motion, such a B picture can be wrong.
+No stream that shows it has been compared on a board. The driver queues one 2D-core job for the
+skipped picture and does not wait on the CPU:
 
 - The planes are copied between the two surfaces' 2D views. The co-located parameters are
   copied as rows of 4,096 bytes between the two co-located BOs' views.

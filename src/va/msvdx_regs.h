@@ -42,9 +42,7 @@
 
 /* reference offset 72, row offset 4 */
 #define MSVDX_H264_MC_CACHE_CFG ((UINT32_C(72) << 12) | UINT32_C(4))
-#define MSVDX_H264_PRELOAD_BYTES 0x198u
 #define MSVDX_H264_REF_CACHE_BYTES (512u * 1024u)
-#define MSVDX_MPEG4_FE_STATE_BYTES 0x440u
 
 #define MSVDX_VEC_MPEG2_FE_PPS0 UINT32_C(0x060c)
 #define MSVDX_VEC_MPEG2_FE_PPS1 UINT32_C(0x0610)
@@ -77,7 +75,6 @@
 
 #define MSVDX_CMDS_MC_CACHE_CFG UINT32_C(0x001c) /* then the VC-1 intensity parameters */
 #define MSVDX_VC1_MC_CACHE_CFG ((UINT32_C(72) << 12) | UINT32_C(4))
-#define MSVDX_VC1_PRELOAD_BYTES 12u
 #define MSVDX_VC1_AUX_BYTES (UINT32_C(1) << 20)
 #define MSVDX_VC1_MB_PARAM_BYTES 128u
 

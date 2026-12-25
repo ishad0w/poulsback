@@ -174,7 +174,7 @@ color0_mask_seed_request(const struct sgx535_normalized_color0_tile16_request *r
     return SGX535_TASK_OK;
 }
 /* The template depends on the core alone and window meshes ask for it per draw group and frame, so
- * the last one is kept. Callers read only OUT: a kept result leaves the workspace as it was. */
+ * the last one is kept. Callers read only W->seed: a kept result leaves the rest as it was. */
 static pthread_mutex_t mask_template_lock = PTHREAD_MUTEX_INITIALIZER;
 #define mask_template_take() pthread_mutex_lock(&mask_template_lock)
 #define mask_template_drop() pthread_mutex_unlock(&mask_template_lock)
@@ -185,7 +185,6 @@ static struct {
 } mask_template;
 enum sgx535_task_status
 sgx535_normalized_color0_mask_mesh_template(uint32_t core, uint32_t revision,
-                                            struct sgx535_task_packet *out,
                                             struct sgx535_normalized_color0_workspace *w)
 {
     struct sgx535_normalized_color0_tile16_request r = {0};
@@ -194,7 +193,7 @@ sgx535_normalized_color0_mask_mesh_template(uint32_t core, uint32_t revision,
     mask_template_take();
     kept = mask_template.kept && mask_template.core == core && mask_template.revision == revision;
     if (kept)
-        *out = mask_template.seed;
+        w->seed = mask_template.seed;
     mask_template_drop();
     if (kept)
         return SGX535_TASK_OK;
@@ -205,9 +204,8 @@ sgx535_normalized_color0_mask_mesh_template(uint32_t core, uint32_t revision,
     r.interpolation = SGX535_VARYING_SMOOTH;
     status = color0_mask_seed_request(&r, w);
     if (status == SGX535_TASK_OK) {
-        *out = w->seed;
         mask_template_take();
-        mask_template.seed = *out;
+        mask_template.seed = w->seed;
         mask_template.core = core;
         mask_template.revision = revision;
         mask_template.kept = true;
@@ -219,18 +217,15 @@ sgx535_normalized_color0_mask_mesh_template(uint32_t core, uint32_t revision,
  * output state. */
 enum sgx535_task_status
 sgx535_normalized_no_input_mask_mesh_template(const struct sgx535_task_packet *foreground,
-                                              struct sgx535_task_packet *out,
                                               struct sgx535_normalized_color0_workspace *w)
 {
     enum sgx535_task_status status;
-    if (!foreground || !out || !w || foreground->version != SGX535_TASK_PACKET_DRI_VERSION ||
+    if (!foreground || !w || foreground->version != SGX535_TASK_PACKET_DRI_VERSION ||
         foreground->profile != SGX535_TASK_W1_PACKED_CONSTANT)
         return SGX535_TASK_UNSUPPORTED;
     w->varying.result = *foreground;
     status = mask_set_seed(foreground->core_id, foreground->revision, w);
     if (status == SGX535_TASK_OK)
         status = color0_mask_seed(w, 1);
-    if (status == SGX535_TASK_OK)
-        *out = w->seed;
     return status;
 }

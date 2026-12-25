@@ -590,11 +590,9 @@ static enum sgx535_task_status construct(const struct sgx535_window_mesh_request
         if (status != SGX535_TASK_OK)
             return status;
         p->fragment = w->pa0_task.fragment;
-        status = sgx535_normalized_no_input_mask_mesh_template(&w->pa0_seed.common.seed,
-                                                               &w->seed.seed, &w->seed);
+        status = sgx535_normalized_no_input_mask_mesh_template(&w->pa0_seed.common.seed, &w->seed);
     } else
-        status = sgx535_normalized_color0_mask_mesh_template(r->core_id, r->revision, &w->seed.seed,
-                                                             &w->seed);
+        status = sgx535_normalized_color0_mask_mesh_template(r->core_id, r->revision, &w->seed);
     if (status != SGX535_TASK_OK)
         return status;
     seed = &w->seed.seed;

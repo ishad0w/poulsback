@@ -1947,18 +1947,13 @@ static nir_if *find_outer_guard(struct exec_list *list)
 
 /* Splits a smooth coordinate whose x, y and z, w are each read only as 2D coordinates into two
  * slots, so that both reads can be the pixel PDS's own
- * (docs/internals/compiler/vertex.md#split-coordinate-pairs). Needs a free slot and iterations for
- * every slot, the position and every texture read. */
+ * (docs/internals/compiler/vertex.md#split-coordinate-pairs). Needs a free slot. */
 static void split_pairs(struct sgx535_fs_nir *out, const bool *centroid)
 {
-    uint32_t slots = 0, reads = 0;
+    uint32_t slots = 0;
     while (slots < SGX535_FS_MAX_VARYINGS && out->key.varying[slots].components)
         slots++;
-    for (uint32_t i = 0; i < out->count; i++)
-        reads += out->ir[i].op == SGX535_FS_TEX;
-    for (uint32_t v = 0; v < slots && slots < SGX535_FS_MAX_VARYINGS &&
-                         slots + 2u + reads <= SGX535_FS_MAX_ITERATIONS;
-         v++) {
+    for (uint32_t v = 0; v < slots && slots < SGX535_FS_MAX_VARYINGS; v++) {
         const unsigned location = out->varying_location[v];
         unsigned halves = 0, pair;
         uint32_t read;

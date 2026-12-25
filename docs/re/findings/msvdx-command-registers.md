@@ -41,8 +41,6 @@ and replaces the memory-side address in both directions with the kernel-owned st
 writes that page from the MTX port or, for MPEG-4, from the front-end state in VEC RAM. RESTORE
 reads the page and sends the data back to the corresponding device endpoint.
 
-The MPEG-4 repack retains the VEC RAM offset within the state page.
-
 ## VC-1
 
 Every row here comes from AOSP `psb_video` (`src/mrst/psb_VC1.c`, `src/vc1_defs.h`,

@@ -404,6 +404,18 @@ void *poulsback_texture_staging(const struct sgx535_texture_layout *layout, cons
     return p;
 }
 
+void *poulsback_texture_rows(const struct sgx535_texture_layout *layout, void *storage,
+                             unsigned level, const struct pipe_box *box, unsigned *stride)
+{
+    if (layout->type != SGX535_TEXTYPE_STRIDE || layout->planes > 1u || layout->encoded ||
+        layout->format == SGX535_TEXEL_R8G8B8A8_UNORM ||
+        layout->format == SGX535_TEXEL_B8G8R8X8_UNORM)
+        return NULL;
+    *stride = layout->level_pitch[level];
+    return (uint8_t *)storage + sgx535_texture_offset(layout, 0, 0, level) +
+           (size_t)(unsigned)box->y * *stride + (size_t)(unsigned)box->x * layout->element_bytes;
+}
+
 bool poulsback_texture_write(const struct sgx535_texture_layout *layout, void *storage,
                              unsigned level, const struct pipe_box *box, const void *src,
                              unsigned stride, uintptr_t layer_stride)

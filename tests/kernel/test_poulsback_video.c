@@ -100,9 +100,11 @@ static unsigned checks, failures;
     } while (0)
 
 /* The register model: plain storage, except MSVDX_CONTROL's soft reset, which
- * completes at once, MMU_MEM_REQ, which shows no read in flight, and
- * INTERRUPT_CLEAR, which clears the status bits it names. Every write and the
- * route/drain events (mock_order) go to one log in order. */
+ * completes at once, MMU_MEM_REQ, which shows no read in flight,
+ * INTERRUPT_CLEAR, which clears the status bits it names, and the comms words,
+ * which lie in VEC local RAM: with the VEC clocks off a read of one is lost and
+ * counted. Every write and the route/drain events (mock_order) go to one log in
+ * order. */
 static u32 regs[sizeof(mock_mmio_window) / 4];
 #define REG(offset) regs[(offset) / 4U]
 #define MAX_LOG 65536
@@ -120,6 +122,7 @@ static void mock_order(u32 event)
     writes++;
 }
 
+static unsigned unclocked_reads;
 static bool dmac_stuck; /* channel 0's enable reads back set: a failed writer stop */
 static bool mmu_stuck;  /* the MMU's request bits stay set: a failed invalidate */
 static u32 mock_mmio_read(u32 offset)
@@ -130,9 +133,14 @@ static u32 mock_mmio_read(u32 offset)
         return REG(offset) | MSVDX_DMAC_COUNT_EN;
     if (mmu_stuck && offset == MSVDX_MMU_CONTROL0)
         return REG(offset) | MSVDX_MMU_CTRL0_FLUSH_INVALDC;
+    if (offset >= 0x2000U && REG(MSVDX_MAN_CLK_ENABLE) != MSVDX_CLK_ALL) {
+        unclocked_reads++;
+        return 0;
+    }
     return REG(offset);
 }
 
+static bool fault_before_mtx_clear; /* an MMU fault rises just before the next MTX clear */
 static void mock_mmio_write(u32 offset, u32 value)
 {
     if (writes < MAX_LOG) {
@@ -143,6 +151,10 @@ static void mock_mmio_write(u32 offset, u32 value)
     if (offset == MSVDX_CONTROL)
         value &= ~MSVDX_CONTROL_SOFT_RESET;
     if (offset == MSVDX_INTERRUPT_CLEAR) {
+        if (fault_before_mtx_clear && value == MSVDX_IRQ_MTX) {
+            fault_before_mtx_clear = false;
+            REG(MSVDX_INTERRUPT_STATUS) |= 0x100U;
+        }
         REG(MSVDX_INTERRUPT_STATUS) &= ~value;
         return;
     }
@@ -2339,6 +2351,7 @@ static void build_picture(u8 *cmd)
     /* OPERATING_MODE: 512-byte rows, MPEG-2 */
     const u32 mode = 4U << 24 | 1U << 20 | 3U << 16 | 1U << 13 | 1U << 12;
     const u32 frame[] = {size, size, mode, luma, chroma, luma, luma}, range_map[] = {luma, chroma};
+    const u32 geometry[] = {3, 3, 0, 0, 0x13, 1};
     struct msvdx_cmd_writer w;
     u32 refs[32], i;
 
@@ -2346,9 +2359,13 @@ static void build_picture(u8 *cmd)
         refs[i] = i & 1 ? chroma : luma;
     CHECK(msvdx_cmd_init(&w, &layout) && msvdx_cmd_begin_slice_raw(&w));
     CHECK(msvdx_cmd_bitstream_begin(&w, BITSTREAM_VA, 128, 0, 0));
+    /* The geometry of a 64x64 frame picture, its one slice from row 0. */
     CHECK(msvdx_cmd_reg_begin(&w, 0) && msvdx_cmd_reg_put(&w, 0x0480080cU, entropy) &&
-          msvdx_cmd_reg_end(&w));
+          msvdx_cmd_reg_put(&w, 0x04800e0cU, 3U << 1) &&
+          msvdx_cmd_reg_put(&w, 0x04800e10U, 0x0001ffffU) &&
+          msvdx_cmd_reg_put(&w, 0x04800e14U, 1U << 16) && msvdx_cmd_reg_end(&w));
     CHECK(msvdx_cmd_rendec_begin(&w) && rendec_words(&w, 0x0810, &entropy, 1) &&
+          rendec_words(&w, 0x0e50, geometry, ARRAY_SIZE(geometry)) &&
           rendec_words(&w, 0x1000, frame, ARRAY_SIZE(frame)) &&
           rendec_words(&w, 0x1028, range_map, ARRAY_SIZE(range_map)) &&
           rendec_words(&w, 0x1100, refs, ARRAY_SIZE(refs)) && msvdx_cmd_rendec_end(&w));
@@ -2884,7 +2901,7 @@ static const char *debugfs_text(void)
 }
 
 /* The metrics and the debugfs file name each count by the same key. The firmware's scratch word is
- * read only while the firmware runs. */
+ * shown only while the firmware runs. */
 static void test_counts_text(void)
 {
     struct dentry root;
@@ -2938,7 +2955,7 @@ static void test_counts_text(void)
     CHECK(strstr(metrics_text(), "video.state ready\n") &&
           strstr(metrics_text(), "video.busy_ns 5000000000\n") &&
           strstr(metrics_text(), "video.retry_us_sum 6000000000\n"));
-    REG(MSVDX_COMMS_SCRATCH(v->hw.comms_base)) = 7;
+    v->fw_scratch = 7; /* as the last reply took it */
     CHECK(strstr(debugfs_text(), "state: ready\n") && strstr(debugfs_text(), "\nfw_scratch: 7\n") &&
           strstr(debugfs_text(), "\nretry_us_sum: 6000000000\n"));
     CHECK(poulsback_video_sleep_prepare(&drm) == 0);
@@ -2980,6 +2997,100 @@ static void oaktrail_note_case(int which)
     mock_lincroft = false;
 }
 
+/* The debugfs file shows the scratch word the last reply took and touches no register: an idle unit
+ * has the VEC clocks off, and a reload that runs meanwhile owns them. */
+static void test_debugfs_without_mmio(void)
+{
+    struct poulsback_video *v = bring_up();
+    const u32 base = v->hw.comms_base;
+    struct video_stats_snap snap;
+    struct seq_file m = {0};
+    struct test_job t;
+    unsigned before;
+
+    make_job(&t, 1);
+    run(&t);
+    REG(MSVDX_COMMS_SCRATCH(base)) = 59U;
+    REG(MSVDX_COMMS_TO_MTX_RD(base)) = REG(MSVDX_COMMS_TO_MTX_WRT(base));
+    REG(MSVDX_COMMS_FW_STATUS(base)) = MSVDX_FW_STATUS_HW_IDLE;
+    reply(v, MSVDX_COMPLETED_ID, t.job->fence_val, 0, true);
+    drop_job(&t);
+    CHECK(REG(MSVDX_MAN_CLK_ENABLE) == MSVDX_CLK_MINIMAL);
+
+    unclocked_reads = 0;
+    before = writes;
+    CHECK(!video_show(&m, NULL));
+    CHECK(!unclocked_reads && writes == before);
+    video_snapshot_stats(v, &snap);
+    CHECK(snap.fw_ready && snap.fw_scratch == 59U);
+    CHECK(!video_reload_hw(v, NULL, false));
+    video_snapshot_stats(v, &snap);
+    CHECK(snap.fw_ready && snap.fw_scratch == 0U);
+    CHECK(unit_unload());
+}
+
+/* A fault that rises while a reply's MTX bit is still set raises no edge of its own, so the same
+ * service must see it: the MMU is paused and the job fails now, not at its 2 s timeout. */
+static void test_fault_during_reply(void)
+{
+    struct poulsback_video *v = bring_up();
+    struct test_job t;
+
+    make_job(&t, 1);
+    run(&t);
+    REG(MSVDX_MMU_STATUS) = fault_mapped;
+    fault_before_mtx_clear = true;
+    reply(v, MSVDX_COMPLETED_ID, t.job->fence_val + 1U, 0, true);
+    CHECK(!fault_before_mtx_clear);
+    CHECK(!(REG(MSVDX_INTERRUPT_STATUS) & MSVDX_IRQ_ENABLE_MASK));
+    CHECK(REG(MSVDX_MMU_CONTROL0) == MSVDX_MMU_CTRL0_PAUSE);
+    CHECK(!v->active_job && t.job->done->signaled && t.job->done->error == -EIO);
+    CHECK(v->state == VIDEO_READY && v->needs_reset);
+    drop_job(&t);
+    CHECK(unit_unload());
+}
+
+static bool powered_in_request;
+static void note_power_flag(void)
+{
+    powered_in_request = rcu_dereference_protected(video, true)->hw.power_on;
+}
+
+/* A power-off whose request fails leaves the island in an unknown state: the unit enters HOLD
+ * without another register access. */
+static void test_power_off_failure(void)
+{
+    struct poulsback_video *v = bring_up();
+    unsigned i;
+
+    i = writes;
+    mock_power_off_ret = -ETIMEDOUT;
+    mock_power_off_hook = note_power_flag;
+    powered_in_request = true;
+    CHECK(poulsback_video_sleep_prepare(&drm) == -ETIMEDOUT);
+    CHECK(!powered_in_request);
+    mock_power_off_hook = NULL;
+    mock_power_off_ret = 0;
+    CHECK(v->state == VIDEO_WEDGED && !v->hw.power_on);
+    /* The last write is the clock stop before the request. */
+    CHECK(writes > i && log_[writes - 1U].offset == MSVDX_MAN_CLK_ENABLE &&
+          log_[writes - 1U].value == 0U);
+    CHECK(!unit_unload() && poulsback_video_held(&drm));
+}
+
+/* A fault with no job on an idle unit is a HOLD whose log reads the rings with the clocks on. */
+static void test_idle_fault_clocks(void)
+{
+    struct poulsback_video *v = bring_up();
+
+    CHECK(REG(MSVDX_MAN_CLK_ENABLE) == MSVDX_CLK_MINIMAL);
+    unclocked_reads = 0;
+    REG(MSVDX_INTERRUPT_STATUS) |= 0x100U;
+    poulsback_video_irq(&drm);
+    CHECK(!unclocked_reads && v->state == VIDEO_WEDGED);
+    CHECK(!unit_unload() && poulsback_video_held(&drm));
+}
+
 int main(void)
 {
     /* Each held unit stays registered (as until reboot): start each case on a
@@ -2995,6 +3106,14 @@ int main(void)
     admission_case(2);
     reboot();
     test_info_reset_gen();
+    reboot();
+    test_debugfs_without_mmio();
+    reboot();
+    test_fault_during_reply();
+    reboot();
+    test_power_off_failure();
+    reboot();
+    test_idle_fault_clocks();
     reboot();
     test_prep_after_hold();
     reboot();

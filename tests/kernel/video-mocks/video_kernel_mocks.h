@@ -512,6 +512,8 @@ struct drm_psb_private {
 };
 static struct drm_psb_private mock_dev_priv = {.irq_enabled = true};
 static unsigned mock_power_ons, mock_power_offs;
+static int mock_power_off_ret;            /* what the power-off request returns */
+static void (*mock_power_off_hook)(void); /* runs in the power-off request */
 static bool mock_route_open;
 static void mock_order(u32 event);
 #define MOCK_ORDER_ROUTE_OFF 0xF0000001U
@@ -528,11 +530,14 @@ static bool mock_lincroft;
 static inline int psb_msvdx_power(struct drm_device *dev, bool on)
 {
     (void)dev;
-    if (on)
+    if (on) {
         mock_power_ons++;
-    else
+    } else {
         mock_power_offs++;
-    return 0;
+        if (mock_power_off_hook)
+            mock_power_off_hook();
+    }
+    return on ? 0 : mock_power_off_ret;
 }
 /* An MSVDX event raised after the unit's interrupt enable and before the
  * route opens (the suite's hook): no edge latches, so no handler runs. */

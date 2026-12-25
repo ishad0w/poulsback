@@ -169,14 +169,13 @@ struct sgx535_window_mesh_workspace {
     struct sgx535_window_mesh_background_bound bound;
 };
 
-/* Fill the packet from trusted scratch. The vertex and index sections are layout alone (zero
- * bytes): the mesh writes its own geometry. */
+/* Fill the workspace's seed. The vertex and index sections are layout alone (zero bytes): the mesh
+ * writes its own geometry. */
 enum sgx535_task_status
-sgx535_normalized_color0_mask_mesh_template(uint32_t, uint32_t, struct sgx535_task_packet *,
+sgx535_normalized_color0_mask_mesh_template(uint32_t, uint32_t,
                                             struct sgx535_normalized_color0_workspace *);
 enum sgx535_task_status
 sgx535_normalized_no_input_mask_mesh_template(const struct sgx535_task_packet *,
-                                              struct sgx535_task_packet *,
                                               struct sgx535_normalized_color0_workspace *);
 struct sgx535_window_mesh_fragment_layout {
     uint32_t code_bytes, event_offset_bytes, foreground_extent_bytes;

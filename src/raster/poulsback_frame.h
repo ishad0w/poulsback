@@ -22,6 +22,7 @@
 #include "poulsback_exec_uapi.h"
 #include "sgx535_draw_mask.h"
 #include "sgx535_mesh.h"
+#include "sgx535_pixel_pds.h"
 
 /* Bounds the draw table only: the TA window below POULSBACK_FRAME_GPU_PDS is full before it is. A
  * batch holds what fits its buffers; the caller asks poulsback_frame_room before it appends
@@ -236,6 +237,7 @@ struct poulsback_frame_gpu_program {
     uint32_t instruction_count, temps;
     bool per_instance; /* Final vertex control flow can differ per input. */
     uint32_t samplers; /* the units it samples (bit u): its draw lists their BOs */
+    bool uniform;      /* a draw's constants are its own literals and the bound uniforms alone */
 };
 /* Conservative space for one atomic context operation. STREAM/PDS include every alignment gap. BO
  * names are deduplicated against the open batch; anonymous BOs reserve distinct, not-yet-allocated
@@ -286,7 +288,7 @@ struct poulsback_frame_gpu_element {
  * frame with such a draw is F32); PRIMARY iterated dwords; the pixel SECONDARY block, sa0 first.
  * The writer sends the draw's pixel state in a TA state record after the group's, so the uniforms
  * are the draw's data, not its group's. */
-#define POULSBACK_FRAME_FRAGMENT_ITERATIONS 12u
+#define POULSBACK_FRAME_FRAGMENT_ITERATIONS SGX535_PIXEL_PDS_MAX_ITERATIONS
 #define POULSBACK_FRAME_FRAGMENT_TEXTURES 8u
 #define POULSBACK_FRAME_TCS 10u
 struct poulsback_frame_fragment {
@@ -345,6 +347,8 @@ struct poulsback_frame_gpu_draw {
     struct poulsback_frame_gpu_element element[POULSBACK_FRAME_GPU_ELEMENTS];
     const uint32_t *constants; /* the SA block, sa0 first */
     uint32_t constant_count;
+    /* 0, or what names CONSTANTS among PROGRAM's draws: the frame holds a repeated block once */
+    uint32_t constants_serial;
     uint32_t index_handle; /* the BO holding the indices */
     uint64_t index_address;
     uint32_t count; /* indices: a triangle list, or a points or lines list */

@@ -249,6 +249,32 @@ static void two_transfers(struct pipe_context *ctx, struct pipe_screen *screen,
     for (unsigned k = 0; k < 8; k++)
         model[60 + k] = pattern[k % 4];
     CHECK(!d->error && !r->mapped && !memcmp(r->cpu, model, BUFFER_BYTES));
+
+    /* Whichever read map ends first, no write joins the one still open, and an invalidation leaves
+     * the storage and its bytes while one is open. */
+    const struct poulsback_slab_entry *shared = r->storage;
+    for (unsigned first = 0; first < 2; first++) {
+        const uint8_t *whole = map_range(ctx, buffer, PIPE_MAP_READ, 0, BUFFER_BYTES, &t1);
+        const uint8_t *some = map_range(ctx, buffer, PIPE_MAP_READ, 60, 8, &t2);
+        struct pipe_transfer *const pair[2] = {t1, t2};
+        CHECK(whole && whole == r->cpu && some == whole + 60 && r->mapped == 2 && !d->error);
+        for (unsigned open = 2; open; open--) {
+            static const unsigned writes[] = {PIPE_MAP_READ | PIPE_MAP_WRITE, PIPE_MAP_WRITE,
+                                              PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
+                                              PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+                                              PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE};
+            for (unsigned i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
+                CHECK(!map_range(ctx, buffer, writes[i], 64, 16, &t3) && d->error == -EBUSY);
+                d->error = 0;
+            }
+            poulsback_resource_buffer_invalidate(ctx, buffer);
+            CHECK(r->mapped == open && open_transfers(d) == open && r->storage == shared &&
+                  util_ranges_intersect(&r->valid, 0, BUFFER_BYTES) &&
+                  !memcmp(whole, model, BUFFER_BYTES));
+            ctx->buffer_unmap(ctx, pair[open == 2 ? first : !first]);
+        }
+        CHECK(!r->mapped && !d->error);
+    }
     pipe_resource_reference(&buffer, NULL);
 
     /* Busy storage (B's open frame reads it) beside an open transfer is waited for and never
@@ -762,6 +788,14 @@ static void shadow_kind_race(struct pipe_screen *screen, struct poulsback_resour
     kind_race = NULL;
     d->resources = r->next;
     FREE_CL(r);
+}
+
+/* the fixture's engine is a bare frame writer: it has no slots to wait for */
+int __wrap_poulsback_engine_idle(struct poulsback_engine *e);
+int __wrap_poulsback_engine_idle(struct poulsback_engine *e)
+{
+    (void)e;
+    return 0;
 }
 
 int main(int argc, char **argv)

@@ -233,6 +233,8 @@ and device.
 | <a id="hw-msvdx-h001"></a>HW-MSVDX-H001 | Intra buffer address retained across firmware idle | H | [Register evidence](findings/msvdx-command-registers.md#retained-register-hypothesis) |
 | <a id="hw-msvdx-h002"></a>HW-MSVDX-H002 | Bit 26 is an internal bus timeout under memory contention | H | [Shared memory bus](../hardware/memory-bus.md#hypothesis-and-confidence) |
 | <a id="hw-msvdx-h003"></a>HW-MSVDX-H003 | The interrupt-status store keeps other pending bits on Oak Trail too | H | [MSVDX firmware](../hardware/video-firmware.md#open-items) |
+| <a id="hw-msvdx-h004"></a>HW-MSVDX-H004 | Bit 26 is an MTX access to a VEC register refused while the VEC waits for memory | H | [Shared memory bus](../hardware/memory-bus.md#hypothesis-and-confidence) |
+| <a id="hw-msvdx-h005"></a>HW-MSVDX-H005 | Bit-26 events follow the time since composition started, not the slice number | H | [Shared memory bus](../hardware/memory-bus.md#hypothesis-and-confidence) |
 | <a id="hw-mk-001"></a>HW-MK-001 | Event data-master assembly contract | S | [SGX assembly](../hardware/microkernel-isa.md#event-data-master-contract) |
 
 ## Unresolved hardware contracts

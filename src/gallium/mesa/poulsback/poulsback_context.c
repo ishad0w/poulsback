@@ -125,24 +125,10 @@ static bool blend_unsupported(const struct pipe_depth_stencil_alpha_state *z,
     return z->depth_bounds_test || b->alpha_to_coverage || b->alpha_to_one ||
            b->advanced_blend_func;
 }
-static bool bound_state_supported(struct poulsback_context *c)
+static bool framebuffer_supported(struct poulsback_context *c)
 {
-    const struct pipe_rasterizer_state *r;
-    const struct pipe_depth_stencil_alpha_state *z;
-    const struct pipe_blend_state *b;
     const struct pipe_surface *s = &c->fb.cbufs[0];
     const bool depth_only = poulsback_context_depth_only(c);
-    float hw = (float)c->fb.width * .5f, hh = (float)c->fb.height * .5f;
-    if (c->constant[0].lost || c->constant[1].lost)
-        return refused(c, "constants without host memory");
-    /* One sample a pixel: mask bits above 0 have no effect. */
-    if (!(c->sample_mask & 1u) || c->min_samples > 1)
-        return refused(c, "an unsupported sample mask");
-    if (!c->bound[RASTER] || !c->bound[BLEND] || !c->bound[DEPTH] || !c->bound[ELEMENTS] ||
-        !c->bound[VS] || !c->bound[FS] || !c->have_viewport)
-        return refused(c, "a program or state object is missing");
-    if (c->bound[FS]->u.fs.refused)
-        return refused(c, c->bound[FS]->u.fs.refusal);
     if (!c->fb.width || !c->fb.height || (!depth_only && c->fb.nr_cbufs != 1) ||
         c->fb.samples > 1 || c->fb.viewmask || c->fb.pls_enabled || c->fb.resolve) {
         fprintf(stderr,
@@ -161,6 +147,27 @@ static bool bound_state_supported(struct poulsback_context *c)
                 c->fb.width, c->fb.height, c->fb.nr_cbufs);
         return refused(c, "an unsupported colour buffer");
     }
+    return true;
+}
+static bool bound_state_supported(struct poulsback_context *c)
+{
+    const struct pipe_rasterizer_state *r;
+    const struct pipe_depth_stencil_alpha_state *z;
+    const struct pipe_blend_state *b;
+    float hw = (float)c->fb.width * .5f, hh = (float)c->fb.height * .5f;
+    if (c->constant[0].lost || c->constant[1].lost)
+        return refused(c, "constants without host memory");
+    /* One sample a pixel: mask bits above 0 have no effect. */
+    if (!(c->sample_mask & 1u) || c->min_samples > 1)
+        return refused(c, "an unsupported sample mask");
+    if (!c->bound[RASTER] || !c->bound[BLEND] || !c->bound[DEPTH] || !c->bound[ELEMENTS] ||
+        !c->bound[VS] || !c->bound[FS] || !c->have_viewport)
+        return refused(c, "a program or state object is missing");
+    if (c->bound[FS]->u.fs.refused)
+        return refused(c, c->bound[FS]->u.fs.refusal);
+    /* the open frame's target passed poulsback_context_target_supported */
+    if (!c->frame && !framebuffer_supported(c))
+        return false;
     r = &c->bound[RASTER]->u.raster;
     z = &c->bound[DEPTH]->u.depth;
     b = &c->bound[BLEND]->u.blend;
@@ -800,8 +807,7 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
     struct poulsback_fragment_state state = *packed;
     uint32_t viewport[6], samplers = poulsback_fragment_samplers(fragment);
     state.invariant = poulsback_vertex_shader_invariant(c->bound[VS]->u.vs.gpu);
-    state.unorm =
-        poulsback_vertex_shader_passed(c->bound[VS]->u.vs.gpu, c->bound[ELEMENTS]->u.ve.unorm8);
+    state.unorm = c->vertex_unorm;
     const enum mesa_prim prim = u_reduced_prim(info->mode);
     const bool sink = poulsback_context_depth_only(c) && c->scene_target == c->depth_only_sink;
     state.isp.vistest = counter;
@@ -1101,7 +1107,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
     if (!e && pattern)
         e = poulsback_context_stipple_capture(c, &textures[fs->u.fs.stipple_unit], &refusal,
                                               &capture);
-    if (!e)
+    if (!e && vertex_samplers)
         e = poulsback_context_textures_capture(c, MESA_SHADER_VERTEX, vertex_samplers, 0,
                                                vertex_textures, &refusal, &capture);
     /* A split, reclaim or batch change can change a texture's form after gpu_draw linked the
@@ -2205,13 +2211,14 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         return gpu_refused(c, "constants");
     if (!poulsback_vertex_shader_local_area(vs->u.vs.gpu, &local))
         return gpu_refused(c, "scratch area");
-    struct poulsback_frame_gpu_draw prototype = {.program = vertex,
-                                                 .constants = constants,
-                                                 .constant_count = count,
-                                                 .color = !solid,
-                                                 .flat = !solid && color_flat,
-                                                 .clip_planes =
-                                                     (uint8_t)util_bitcount(clip_planes)};
+    struct poulsback_frame_gpu_draw prototype = {
+        .program = vertex,
+        .constants = constants,
+        .constant_count = count,
+        .constants_serial = vertex->uniform ? c->constant[0].serial : 0,
+        .color = !solid,
+        .flat = !solid && color_flat,
+        .clip_planes = (uint8_t)util_bitcount(clip_planes)};
     if (tc_count != !solid || info->mode == MESA_PRIM_POINTS || clip_planes) {
         prototype.tc_count = tc_count;
         for (uint32_t t = 0; t < tc_count; ++t)
@@ -2562,9 +2569,11 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
         first[j] = low, span[j++] = (uint32_t)(high - low + 1);
     }
     for (unsigned i = 0; i < c->vb_count; i++) {
-        uint8_t *row =
-            hi[i] ? grown(o->row[i], &o->row_room[i], (size_t)(rows - 1u) * stride[i] + hi[i])
-                  : o->row[i];
+        /* the copy keeps the stride, which GL does not bound: the most rows at 256 bytes */
+        const uint64_t need = hi[i] ? (rows - 1u) * stride[i] + hi[i] : 0;
+        if (need > 256u * POULSBACK_OPEN_ROWS)
+            return false;
+        uint8_t *row = hi[i] ? grown(o->row[i], &o->row_room[i], (size_t)need) : o->row[i];
         if (hi[i] && !row)
             return false;
         o->row[i] = row;

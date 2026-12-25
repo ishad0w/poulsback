@@ -48,6 +48,9 @@ struct poulsback_ws {
     /* The last job number (poulsback_slab.h), one sequence for all renders. A render's open frame
      * reserves the number its job will get. */
     uint64_t sequence;
+    /* the own images by GEM handle, for a submit to number those that its job names */
+    struct poulsback_ws_image **own_image;
+    uint32_t own_images;
 };
 
 struct poulsback_ws_image {
@@ -57,10 +60,12 @@ struct poulsback_ws_image {
     struct poulsback_ws_layout layout; /* zero for byte backing */
     unsigned refs, gpu_refs;
     void *mapping;
-    uint64_t sync_flags;
-    int dma_fd;
     uint32_t kms_handle;
-    bool mapped, sync_ended, private_texture, write_combined, cursor;
+    bool mapped, private_texture, write_combined, cursor;
+    /* Made here and never exported, imported or given to KMS, so that no other client's job uses
+     * it. LAST_USE, the number of its last frame job, then says whether one still samples it. */
+    bool own;
+    uint64_t last_use;
     uint64_t gpu_va, mmap_offset;
 };
 
@@ -90,6 +95,8 @@ static int close_image_handles(struct poulsback_ws_image *image)
         ret = close_handle(image->ws, image->storage.handle);
         if (ret)
             return ret;
+        if (image->own)
+            image->ws->own_image[image->storage.handle] = NULL;
         image->storage.handle = 0;
     }
     if (image->kms_handle) {
@@ -334,10 +341,27 @@ int poulsback_ws_destroy(struct poulsback_ws *ws)
     if (ws->kms_fd >= 0)
         close(ws->kms_fd);
     pthread_mutex_destroy(&ws->lock);
+    free(ws->own_image);
     free(ws);
     return 0;
 }
 
+/* Lists IMAGE by its handle. Without memory it is not an own image. */
+static void own_image_add(struct poulsback_ws *ws, struct poulsback_ws_image *image)
+{
+    const uint32_t handle = image->storage.handle;
+    if (handle >= ws->own_images) {
+        const uint32_t count = handle + 256u;
+        struct poulsback_ws_image **grown = realloc(ws->own_image, count * sizeof(*grown));
+        if (!grown)
+            return;
+        memset(grown + ws->own_images, 0, (count - ws->own_images) * sizeof(*grown));
+        ws->own_image = grown;
+        ws->own_images = count;
+    }
+    ws->own_image[handle] = image;
+    image->own = true;
+}
 static int publish_image(struct poulsback_ws *ws, uint32_t handle,
                          const struct poulsback_ws_layout *layout, uint64_t required,
                          struct poulsback_ws_image *image, struct poulsback_ws_image **out)
@@ -383,8 +407,6 @@ static int publish_image(struct poulsback_ws *ws, uint32_t handle,
     } else {
         image->refs = 1;
     }
-    image->ws = ws;
-    image->dma_fd = -1;
     image->next = ws->images;
     ws->images = image;
     if (!ret)
@@ -412,6 +434,8 @@ static int create_image(struct poulsback_ws *ws, const struct poulsback_ws_layou
         ret = publish_image(ws, bo.handle, layout, required, image, out);
     else
         free(image);
+    if (!ret)
+        own_image_add(ws, *out);
     pthread_mutex_unlock(&ws->lock);
     return ret;
 }
@@ -441,7 +465,6 @@ static int create_scanout_image(struct poulsback_ws *ws, const struct poulsback_
     if (!image)
         return -ENOMEM;
     image->ws = ws;
-    image->dma_fd = -1;
     image->cursor = cursor;
     pthread_mutex_lock(&ws->lock);
     if (cursor && cursors_full(ws)) {
@@ -568,6 +591,7 @@ int poulsback_ws_image_ref(struct poulsback_ws_image *image)
 }
 
 static int image_cpu_release(struct poulsback_ws_image *image);
+static bool own_idle_reaped(struct poulsback_ws_image *image);
 static int image_unref_locked(struct poulsback_ws_image *image)
 {
     struct poulsback_ws_image **link;
@@ -649,6 +673,13 @@ int poulsback_ws_image_gpu(struct poulsback_ws_image *image, uint32_t *handle, u
     return 0;
 }
 
+/* Another client's jobs may use IMAGE from here on. */
+static void image_shared_locked(struct poulsback_ws_image *image)
+{
+    if (image->own)
+        image->ws->own_image[image->storage.handle] = NULL;
+    image->own = false;
+}
 int poulsback_ws_image_export(struct poulsback_ws_image *image, int *fd)
 {
     int exported, ret;
@@ -658,11 +689,13 @@ int poulsback_ws_image_export(struct poulsback_ws_image *image, int *fd)
         return -EOPNOTSUPP;
     pthread_mutex_lock(&image->ws->lock);
     ret = !image->storage.handle ? -EIO : -EBUSY;
-    if (image->storage.handle && !image->mapped)
+    if (image->storage.handle && !image->mapped) {
+        image_shared_locked(image);
         ret = drmPrimeHandleToFD(image->ws->fd, image->storage.handle, DRM_CLOEXEC | DRM_RDWR,
                                  &exported)
                   ? -errno
                   : 0;
+    }
     if (!ret)
         *fd = exported;
     pthread_mutex_unlock(&image->ws->lock);
@@ -719,12 +752,23 @@ static int image_cpu_release(struct poulsback_ws_image *image)
     image->mapping = NULL;
     return 0;
 }
+/* Waits for the jobs whose use of IMAGE excludes ACCESS: START does nothing else, as the kernel's BO
+ * dma-bufs have no CPU access hooks, and so it needs no END. */
+static int image_sync(struct poulsback_ws_image *image, enum poulsback_ws_cpu_access access)
+{
+    struct dma_buf_sync sync = {.flags = (uint64_t)access | DMA_BUF_SYNC_START};
+    int fd, ret;
+    if (drmPrimeHandleToFD(image->ws->fd, image->storage.handle, DRM_CLOEXEC | DRM_RDWR, &fd))
+        return -errno;
+    ret = drmIoctl(fd, DMA_BUF_IOCTL_SYNC, &sync) ? -errno : 0;
+    close(fd);
+    return ret;
+}
 int poulsback_ws_image_cpu_begin(struct poulsback_ws_image *image,
                                  enum poulsback_ws_cpu_access access, void **address,
                                  uint64_t *size)
 {
-    struct dma_buf_sync sync;
-    int fd, ret;
+    int ret;
     if (!image || !address || !size || access < POULSBACK_WS_CPU_READ ||
         access > POULSBACK_WS_CPU_READ_WRITE)
         return -EINVAL;
@@ -741,20 +785,11 @@ int poulsback_ws_image_cpu_begin(struct poulsback_ws_image *image,
     ret = image_cpu_cache(image);
     if (ret)
         goto done;
-    if (drmPrimeHandleToFD(image->ws->fd, image->storage.handle, DRM_CLOEXEC | DRM_RDWR, &fd)) {
-        ret = -errno;
+    if (!own_idle_reaped(image))
+        ret = image_sync(image, access);
+    if (ret) /* the mapping stays cached */
         goto done;
-    }
-    sync.flags = (uint64_t)access | DMA_BUF_SYNC_START;
-    if (drmIoctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) {
-        ret = -errno; /* the mapping stays cached */
-        close(fd);
-        goto done;
-    }
-    image->dma_fd = fd;
     image->mapped = true;
-    image->sync_flags = (uint64_t)access;
-    image->sync_ended = false;
     image->refs++;
     *address = image->mapping;
     *size = image->storage.bytes;
@@ -763,32 +798,12 @@ done:
     return ret;
 }
 
-int poulsback_ws_image_cpu_end(struct poulsback_ws_image *image)
+void poulsback_ws_image_cpu_end(struct poulsback_ws_image *image)
 {
-    struct dma_buf_sync sync;
-    int ret = 0;
-    if (!image)
-        return -EINVAL;
     pthread_mutex_lock(&image->ws->lock);
-    if (!image->mapped) {
-        ret = -EINVAL;
-        goto done;
-    }
-    if (!image->sync_ended) {
-        sync.flags = image->sync_flags | DMA_BUF_SYNC_END;
-        if (drmIoctl(image->dma_fd, DMA_BUF_IOCTL_SYNC, &sync)) {
-            ret = -errno;
-            goto done;
-        }
-        image->sync_ended = true;
-    }
-    close(image->dma_fd);
-    image->dma_fd = -1;
     image->mapped = false;
     image->refs--;
-done:
     pthread_mutex_unlock(&image->ws->lock);
-    return ret;
 }
 
 static void buffer_cleanup_error(struct poulsback_ws *ws, int ret)
@@ -911,6 +926,7 @@ static int kms_import_locked(struct poulsback_ws_image *image)
 {
     uint32_t handle;
     int fd, ret;
+    image_shared_locked(image);
     if (drmPrimeHandleToFD(image->ws->fd, image->storage.handle, DRM_CLOEXEC, &fd))
         return -errno;
     ret = drmPrimeFDToHandle(image->ws->kms_fd, fd, &handle) ? -errno : 0;
@@ -1394,13 +1410,13 @@ void poulsback_ws_render_sequence(struct poulsback_ws_render *r, uint64_t *addre
 }
 uint64_t poulsback_ws_render_frame_sequence(struct poulsback_ws_render *r)
 {
-    uint64_t sequence;
-    pthread_mutex_lock(&r->ws->lock);
-    if (!r->open_sequence)
+    /* only the render's own thread changes it, under the lock for the others' reads */
+    if (!r->open_sequence) {
+        pthread_mutex_lock(&r->ws->lock);
         r->open_sequence = ++r->ws->sequence;
-    sequence = r->open_sequence;
-    pthread_mutex_unlock(&r->ws->lock);
-    return sequence;
+        pthread_mutex_unlock(&r->ws->lock);
+    }
+    return r->open_sequence;
 }
 static uint64_t completed_locked(const struct poulsback_ws *ws)
 {
@@ -1425,12 +1441,43 @@ bool poulsback_ws_frame_open(struct poulsback_ws *ws, uint64_t sequence)
     pthread_mutex_unlock(&ws->lock);
     return open;
 }
+static void reap_all_locked(struct poulsback_ws *ws)
+{
+    for (struct poulsback_ws_render *r = ws->renders; r; r = r->next)
+        (void)reap_locked(r);
+}
+/* Whether IMAGE is an own one that no submitted job uses, as of the last reap. */
+static bool own_idle(const struct poulsback_ws_image *image)
+{
+    return image->own && !image->gpu_refs && image->last_use <= completed_locked(image->ws);
+}
+static bool own_idle_reaped(struct poulsback_ws_image *image)
+{
+    if (!image->own || own_idle(image))
+        return image->own;
+    reap_all_locked(image->ws);
+    return own_idle(image);
+}
+int poulsback_ws_image_jobs(struct poulsback_ws_image *image, bool *busy)
+{
+    struct pipe_fence_handle *fence = NULL;
+    int ret;
+    pthread_mutex_lock(&image->ws->lock);
+    const bool own = image->own;
+    *busy = !own_idle(image);
+    pthread_mutex_unlock(&image->ws->lock);
+    if (own)
+        return 0;
+    ret = poulsback_ws_storage_fence(image->ws, image, NULL, NULL, &fence);
+    *busy = fence != NULL;
+    poulsback_fence_reference(&fence, NULL);
+    return ret;
+}
 uint64_t poulsback_ws_completed(struct poulsback_ws *ws)
 {
     uint64_t done;
     pthread_mutex_lock(&ws->lock);
-    for (struct poulsback_ws_render *r = ws->renders; r; r = r->next)
-        (void)reap_locked(r);
+    reap_all_locked(ws);
     done = completed_locked(ws);
     pthread_mutex_unlock(&ws->lock);
     return done;
@@ -1452,6 +1499,13 @@ int poulsback_ws_storage_fence(struct poulsback_ws *ws, struct poulsback_ws_imag
     handle = image ? image->storage.handle : depth ? depth->handle : buffer ? buffer->handle : 0;
     if (!ws || !handle)
         return -EINVAL;
+    if (image) {
+        pthread_mutex_lock(&ws->lock);
+        const bool idle = own_idle_reaped(image);
+        pthread_mutex_unlock(&ws->lock);
+        if (idle)
+            return 0;
+    }
     if (drmPrimeHandleToFD(ws->fd, handle, DRM_CLOEXEC, &buf))
         return -errno;
     ret = drmIoctl(buf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &sync) ? -errno : 0;
@@ -1627,6 +1681,19 @@ static int record_job(struct poulsback_ws_render *r, struct render_job *job,
     poulsback_fence_reference(completion, job->fence);
     return 0;
 }
+/* SEQUENCE is the last use of the own images that R's published job names. */
+static void number_images(const struct poulsback_ws_render *r, uint64_t sequence)
+{
+    const struct poulsback_ws *ws = r->ws;
+    uint32_t count;
+    const struct poulsback_submit_bo *bos = poulsback_engine_job_bos(r->engine, &count);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t handle = bos[i].handle;
+        struct poulsback_ws_image *image = handle < ws->own_images ? ws->own_image[handle] : NULL;
+        if (image && image->last_use < sequence)
+            image->last_use = sequence;
+    }
+}
 /* For a job that queued nothing: the reap drops its references. A failed cleanup is kept apart from
  * the submit's error. */
 static void cancel_job(struct poulsback_ws_render *r, struct render_job *job)
@@ -1720,7 +1787,8 @@ int poulsback_ws_render_submit_engine(struct poulsback_ws_render *r,
         ret = -ENOMEM;
         goto unpublished;
     }
-    capture_job(r, job, target, NULL, depth, r->open_sequence);
+    capture_job(r, job, target, NULL, depth,
+                r->open_sequence ? r->open_sequence : ++r->ws->sequence);
     captured = true;
     t = (struct poulsback_engine_buffer){target->storage.handle,
                                          place->stride ? place->stride : target->layout.stride,
@@ -1751,6 +1819,7 @@ int poulsback_ws_render_submit_engine(struct poulsback_ws_render *r,
     *rejected = poulsback_engine_rejected(r->engine);
     if (*publication == POULSBACK_PUBLICATION_NOT)
         goto unpublished;
+    number_images(r, job->sequence);
     /* counted for the job that publishes, since a refused one is submitted again */
     outcome = poulsback_engine_outcome(r->engine);
     if (outcome & POULSBACK_ENGINE_REGION)

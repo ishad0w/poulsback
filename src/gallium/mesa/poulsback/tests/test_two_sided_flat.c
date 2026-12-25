@@ -129,7 +129,8 @@ static void shade_of(struct poulsback_context *c, bool flat, unsigned shade[SLOT
  * uniform, or the attribute; a uniform times the round made in an attribute-bound loop before its
  * break and stored past it (an SSA value, no phi); xy from the uniform and zw from the attribute (partly invariant);
  * the attribute written whole, then the uniform over it; the uniform written whole, then the
- * attribute over its zw (the last store of each component decides). */
+ * attribute over its zw (the last store of each component decides); the attribute as it is, and with
+ * 1.0 for its w. */
 enum {
     UNIFORM,
     UNIFORM_BRANCH,
@@ -141,6 +142,8 @@ enum {
     PARTIAL,
     LATE_UNIFORM,
     LATE_ATTRIBUTE,
+    COPY,
+    COPY_ONE,
     FORMS
 };
 static bool form_invariant(unsigned form)
@@ -215,6 +218,12 @@ static struct poulsback_vertex_shader *vertex(unsigned form, bool *branches)
         nir_store_var(&b, var, nir_fmul_imm(&b, u, 1.1), 0x3);
         nir_store_var(&b, var, nir_fmul_imm(&b, a, 1.1), 0xc);
         break;
+    case COPY:
+    case COPY_ONE:
+        nir_store_var(&b, var,
+                      form == COPY ? a : nir_vector_insert_imm(&b, a, nir_imm_float(&b, 1.0f), 3),
+                      0xf);
+        break;
     case LATE_UNIFORM:
     case LATE_ATTRIBUTE:
         nir_store_var(&b, var, nir_fmul_imm(&b, form == LATE_UNIFORM ? a : u, 1.1), 0xf);
@@ -274,6 +283,9 @@ static void invariant_outputs(struct poulsback_context *c)
               (form == UNIFORM_LOOP || form == ATTRIBUTE_LOOP || form == ATTRIBUTE_LOOP_VALUE));
         CHECK(!!(poulsback_vertex_shader_invariant(vs) >> VARYING_SLOT_VAR0 & 1u) == invariant);
         CHECK(!(poulsback_vertex_shader_invariant(vs) >> VARYING_SLOT_POS & 1u));
+        /* the attribute whole, not with a component of its own */
+        CHECK((poulsback_vertex_shader_passed(vs, 1u) >> VARYING_SLOT_VAR0 & 1u) == (form == COPY));
+        CHECK(!(poulsback_vertex_shader_passed(vs, ~1u) | poulsback_vertex_shader_passed(vs, 0)));
         states[VS].u.vs.gpu = vs;
         shade_of(c, false, smooth);
         CHECK(smooth[COL0] == 3u && smooth[COL1] == 3u && smooth[BFC0] == 3u &&

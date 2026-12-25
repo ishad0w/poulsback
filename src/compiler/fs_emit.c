@@ -490,14 +490,14 @@ static enum sgx535_fs_status loop_rounds(struct emitter *e)
 
 /* Whether a TEX is the PDS's read of its unit (DOUTT): one plane, no wrap in USE, no apron map, no
  * NPOT LINEAR correction (docs/internals/mesa/resources.md#linear-coordinate-bias), not one of the
- * units in DECODED. */
+ * units in DECODED, not left to the USE (assign_reads). */
 static bool sgx535_fs_direct(const struct sgx535_fs_instruction *ir,
                              const struct sgx535_fs_key *key, uint16_t decoded,
                              const struct sgx535_fs_instruction *in)
 {
     const struct sgx535_fs_instruction *u, *v;
     if (in->op != SGX535_FS_TEX || ((uint32_t)decoded >> in->index & 1u) || in->dim != 2 ||
-        in->comp != SGX535_FS_TEX_IMPLICIT || in->mod[0] || in->mod[1])
+        in->comp != SGX535_FS_TEX_IMPLICIT || in->mod[0] || in->mod[1] || in->use)
         return false;
     u = &ir[in->src[0]], v = &ir[in->src[1]];
     return u->op == SGX535_FS_INPUT && v->op == SGX535_FS_INPUT && u->index == v->index &&
@@ -593,6 +593,74 @@ static bool srgb_channel(struct emitter *e, uint8_t result, unsigned ch,
     return ok;
 }
 
+/* Marks in READ the varyings that the USE reads. Returns whether it reads the position. */
+static bool use_inputs(const struct emitter *e, bool read[SGX535_FS_MAX_VARYINGS])
+{
+    bool position = false;
+    memset(read, 0, SGX535_FS_MAX_VARYINGS * sizeof(*read));
+    for (uint32_t i = 0; i < e->count; i++) {
+        const struct sgx535_fs_instruction *in = &e->ir[i];
+        const unsigned n = sgx535_fs_sources(in);
+        const bool direct = sgx535_fs_direct(e->ir, e->key, e->decoded, in);
+        for (unsigned s = 0; s < n; s++)
+            if (e->ir[in->src[s]].op == SGX535_FS_INPUT && !(direct && s < 2))
+                read[e->ir[in->src[s]].index] = true;
+        position |= in->op == SGX535_FS_SYSTEM && in->index <= SGX535_FS_FRAG_W;
+    }
+    return position;
+}
+
+/* Which reads the pixel PDS issues and which units the USE decodes: every direct read, as far as
+ * the iterations and outputs go beside the USE's inputs and a visibility test's ZABS. The rest are
+ * the USE's, the cheapest first: one of a unit that is no gamma read (the USE decodes it, or has no
+ * form for it), on a varying the USE reads already (an issue saved) or else on the one with the most
+ * reads (its next ones then save an issue each). It ends: ten varyings, the position and ZABS fit. */
+static void assign_reads(struct emitter *e)
+{
+    const struct sgx535_fs_key *key = e->key;
+    bool kill = false, depth = false;
+    for (uint32_t i = 0; i < e->count; i++) {
+        kill |= e->ir[i].op == SGX535_FS_KILL;
+        depth |= e->ir[i].op == SGX535_FS_OUTPUT && e->ir[i].index == SGX535_FS_DEPTH;
+    }
+    for (;;) {
+        bool read[SGX535_FS_MAX_VARYINGS];
+        uint32_t direct[SGX535_FS_MAX_VARYINGS] = {0}, reads = 0, best = 0, at = 0;
+        e->decoded = sgx535_fs_decoded_units(e->ir, e->count, key, &e->decoded_key);
+        /* Gradients inside control flow do not serve the clamp: a sampler with a nested read keeps
+         * the unit's own LOD everywhere. */
+        for (uint32_t i = 0; i < e->count; i++)
+            if (e->ir[i].op == SGX535_FS_TEX && e->nest[i])
+                e->decoded_key.sampler[e->ir[i].index].fractional_lod_clamp = 0;
+        e->key = &e->decoded_key;
+        uint32_t issues =
+            (use_inputs(e, read) ? 1u : 0u) + (key->zabs || (kill && !depth) ? 1u : 0u);
+        for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
+            issues += read[v];
+        for (uint32_t i = 0; i < e->count; i++)
+            if (sgx535_fs_direct(e->ir, e->key, e->decoded, &e->ir[i]))
+                reads++, direct[e->ir[e->ir[i].src[0]].index]++;
+        if (sgx535_fs_issues_fit(issues + reads, reads))
+            return;
+        for (uint32_t i = 0; i < e->count; i++) {
+            if (!sgx535_fs_direct(e->ir, e->key, e->decoded, &e->ir[i]))
+                continue;
+            const struct sgx535_fs_instruction *in = &e->ir[i];
+            const uint32_t v = e->ir[in->src[0]].index,
+                           rank = (read[v] ? SGX535_FS_MAX_INSTRUCTIONS : direct[v]) +
+                                  (key->sampler[in->index].result == SGX535_FS_RESULT_U16X4
+                                       ? 0u
+                                       : 2u * SGX535_FS_MAX_INSTRUCTIONS);
+            if (rank > best)
+                best = rank, at = i;
+        }
+        if (e->ir != e->folded)
+            memcpy(e->folded, e->ir, e->count * sizeof(*e->folded));
+        e->ir = e->folded;
+        e->folded[at].use = 1;
+    }
+}
+
 /* The pixel PDS issues and the PA layout: varyings for the USE, position,
  * then the direct texture reads. Every issue follows the one before it
  * directly, odd or even, as EMGD counts them (a running sum): the texture
@@ -605,23 +673,14 @@ static bool srgb_channel(struct emitter *e, uint8_t result, unsigned ch,
 static enum sgx535_fs_status iterations(struct emitter *e)
 {
     struct sgx535_fs_program *p = e->out;
-    bool read[SGX535_FS_MAX_VARYINGS] = {false}, position = false;
+    bool read[SGX535_FS_MAX_VARYINGS];
+    const bool position = use_inputs(e, read);
     uint32_t pa = 0;
-    for (uint32_t i = 0; i < e->count; i++) {
-        const struct sgx535_fs_instruction *in = &e->ir[i];
-        unsigned n = sgx535_fs_sources(in);
-        bool direct = sgx535_fs_direct(e->ir, e->key, e->decoded, in);
-        for (unsigned s = 0; s < n; s++)
-            if (e->ir[in->src[s]].op == SGX535_FS_INPUT && !(direct && s < 2))
-                read[e->ir[in->src[s]].index] = true;
-        if (in->op == SGX535_FS_SYSTEM && in->index <= SGX535_FS_FRAG_W)
-            position = true;
-    }
     for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++) {
         const struct sgx535_fs_varying *var = &e->key->varying[v];
         if (!read[v])
             continue;
-        if (var->interp > SGX535_FS_FLAT || p->iteration_count == SGX535_FS_MAX_ITERATIONS)
+        if (var->interp > SGX535_FS_FLAT)
             return fail(e, 0, "varying", SGX535_FS_ERR_UNSUPPORTED);
         /* TEXISSUE none, USEISSUE TCv, USEDIM, USEPERSPECTIVE
          * (docs/re/findings/interpolation-pack-contract.md "Linux: compiled
@@ -639,8 +698,6 @@ static enum sgx535_fs_status iterations(struct emitter *e)
         pa += dwords;
     }
     if (position) {
-        if (p->iteration_count == SGX535_FS_MAX_ITERATIONS)
-            return fail(e, 0, "iterations", SGX535_FS_ERR_LIMIT);
         /* USEISSUE POSITION (13), four FP components */
         e->pos_pa = (uint8_t)pa;
         p->iteration[p->iteration_count++] = sgx535_fs_use_issue(13, 4, pa);
@@ -650,8 +707,6 @@ static enum sgx535_fs_status iterations(struct emitter *e)
         const struct sgx535_fs_instruction *in = &e->ir[i];
         if (!sgx535_fs_direct(e->ir, e->key, e->decoded, in))
             continue;
-        if (p->iteration_count == SGX535_FS_MAX_ITERATIONS)
-            return fail(e, i, "iterations", SGX535_FS_ERR_LIMIT);
         /* TEXISSUE TCv, TEXPROJ RHW, USEISSUE none: EMGD's 0x0c00f100 form;
          * a gamma read's two dwords (EMGD's srgb8a8 tile reads pa0 and pa1) */
         const uint8_t dwords = (uint8_t)sample_words(&e->key->sampler[in->index]);
@@ -3232,20 +3287,26 @@ static bool cap_test(struct emitter *e)
 
 /* GL's colour from UNORM8 bytes in one or two SOP2s, with no F32 math
  * (docs/internals/compiler/fragment.md#byte-forms). R, G and B have the same form: the saturated
- * sum of two sources, a product of up to three times 1, 2, 4 or 8, or such a product of at most two
- * plus a source. A source is a direct U8X4 read, a container's (dword_read), a packed colour, a vec4
- * uniform the key packs, or an F32 colour the key marks unorm. */
+ * sum of two sources, a product of up to three times 1, 2, 4 or 8, such a product of at most two
+ * plus a source, or two sources weighted by a third (TERM_BLEND). A source is a direct U8X4
+ * read, one USE makes (dword_read), a packed colour, a vec4 uniform the key packs, or an F32
+ * colour the key marks unorm. */
 struct byte_source {
     uint32_t id; /* the TEX + 1, the varying + 0x10000, or the uniform's dword + 0x20000 */
     struct sgx535_use_operand at;
     bool f32;     /* the unorm F32 colour: the epilogue packs it */
     bool uniform; /* a vec4 uniform in [0, 1]: the upload packs it into an SA word */
-    bool read;    /* a container's: color_bytes() makes it, AT is its temporary */
+    bool read;    /* color_bytes() makes it, AT is its temporary */
+    bool alpha;   /* its alpha byte, in R, G or B: a factor only */
+    bool wide;    /* all four bytes alike */
 };
-/* TERM_ADDX: the product of the first N - 1 factors times SCALE, plus the last */
-enum { TERM_SOURCE, TERM_MUL, TERM_ADD, TERM_ADDX };
+/* TERM_ADDX: the product of the first N - 1 factors times SCALE, plus the last. TERM_BLEND: f[0]
+ * and f[1], each times its WEIGHT of f[2]. */
+enum { TERM_SOURCE, TERM_MUL, TERM_ADD, TERM_ADDX, TERM_BLEND };
+enum { WEIGHT_ZERO, WEIGHT_ONE, WEIGHT_X, WEIGHT_REST }; /* 0, 1, f[2] and 1 - f[2] */
 struct byte_term {
     uint8_t op, n, scale; /* N factors of a product (or the two of a sum), times SCALE */
+    uint8_t weight[2];
     struct byte_source f[3];
 };
 
@@ -3301,41 +3362,48 @@ static bool product_leaves(const struct sgx535_fs_instruction *ir, uint32_t coun
     leaf[(*n)++] = x;
     return true;
 }
-/* Whether a TEX is a container's implicit read at iterated coordinates: USE maps them, and the texel
- * comes back as one dword in a temporary. Not a texel that USE decodes. */
+/* The read IN, made in USE, leaves the unit's dword as it is: TEXC neither decodes nor weights
+ * it. */
 static bool dword_read(const struct emitter *e, const struct sgx535_fs_instruction *in)
 {
-    return e->key->sampler[in->index].apron == SGX535_FS_APRON_CONTAINER && in->dim == 2 &&
-           !((uint32_t)e->decoded >> in->index & 1u) && in->comp == SGX535_FS_TEX_IMPLICIT &&
-           !in->imm && e->ir[in->src[0]].op == SGX535_FS_INPUT &&
-           e->ir[in->src[1]].op == SGX535_FS_INPUT;
+    const struct sgx535_fs_sampler *s = &e->key->sampler[in->index];
+    return !((uint32_t)e->decoded >> in->index & 1u) && !s->linear && !bordered(s);
 }
 static bool byte_source(const struct emitter *e, uint16_t x, unsigned k, struct byte_source *out)
 {
     const struct sgx535_fs_instruction *in = &e->ir[x];
-    if (in->op == SGX535_FS_TEXC && in->comp == k) {
+    if (in->op == SGX535_FS_TEXC) {
         const struct sgx535_fs_instruction *t = &e->ir[in->src[0]];
         const struct sgx535_fs_sampler *s = &e->key->sampler[t->index];
         const bool direct = sgx535_fs_direct(e->ir, e->key, e->decoded, t);
-        if ((!direct && !dword_read(e, t)) || s->result != SGX535_FS_RESULT_U8X4 || s->compare ||
-            s->wrap[2] || (s->swizzle[k] && s->swizzle[k] != SGX535_FS_SWIZZLE_R + k))
+        const unsigned ch =
+            s->swizzle[in->comp] ? s->swizzle[in->comp] - SGX535_FS_SWIZZLE_R : in->comp;
+        if ((!direct && !dword_read(e, t)) || s->compare || s->wrap[2] ||
+            s->result != SGX535_FS_RESULT_U8X4 || (ch != k && ch != 3))
             return false;
-        *out = (struct byte_source){in->src[0] + 1u, reg(SGX535_USE_PA, e->texture_pa[in->src[0]]),
-                                    false, false, !direct};
+        *out = (struct byte_source){.id = in->src[0] + 1u,
+                                    .at = reg(SGX535_USE_PA, e->texture_pa[in->src[0]]),
+                                    .read = !direct,
+                                    .alpha = ch != k};
         return true;
     }
     /* color_bytes() chooses the SA word */
     if (in->op == SGX535_FS_UNIFORM) {
         const bool scalar = e->key->unorm_channels & SGX535_FS_UNIFORM_SCALAR;
-        *out =
-            (struct byte_source){e->key->unorm_uniform - 1u + 0x20000u, none, false, true, false};
+        *out = (struct byte_source){.id = e->key->unorm_uniform - 1u + 0x20000u,
+                                    .at = none,
+                                    .uniform = true,
+                                    .wide = scalar};
         return !in->comp && e->key->unorm_uniform && (e->key->unorm_channels >> k & 1u) &&
                in->index + 1u == e->key->unorm_uniform + (scalar ? 0u : k);
     }
-    if (in->op != SGX535_FS_INPUT || in->comp != k || e->key->varying[in->index].components != 4)
+    if (in->op != SGX535_FS_INPUT || (in->comp != k && in->comp != 3) ||
+        e->key->varying[in->index].components != 4)
         return false;
-    *out = (struct byte_source){in->index + 0x10000u, reg(SGX535_USE_PA, e->varying_pa[in->index]),
-                                !e->key->varying[in->index].packed, false, false};
+    *out = (struct byte_source){.id = in->index + 0x10000u,
+                                .at = reg(SGX535_USE_PA, e->varying_pa[in->index]),
+                                .f32 = !e->key->varying[in->index].packed,
+                                .alpha = in->comp != k};
     return !out->f32 || (e->key->unorm >> in->index & 1u);
 }
 /* A sampler bordered in USE reads its border word outside, which a format's ONE does not set to 1
@@ -3367,6 +3435,122 @@ static bool product_term(const struct emitter *e, uint16_t x, uint16_t y, bool t
     out->op = m == 1 ? TERM_SOURCE : TERM_MUL;
     out->n = (uint8_t)m;
     return m > 0;
+}
+/* A signed product of leaves, and factors it has still to be multiplied by. */
+struct product {
+    bool minus;
+    uint8_t n, factors;
+    uint16_t leaf[3], factor[4];
+};
+struct product_sum {
+    struct product term[4];
+    unsigned n, visits;
+};
+/* Adds P's value to SUM as products of leaves, whichever way sums and products nest in the IR;
+ * false past the room of either struct. */
+static bool expand(const struct sgx535_fs_instruction *ir, struct product p,
+                   struct product_sum *sum)
+{
+    if (sum->visits++ == 64)
+        return false;
+    if (!p.factors) {
+        if (sum->n == 4)
+            return false;
+        sum->term[sum->n++] = p;
+        return true;
+    }
+    const uint16_t v = p.factor[--p.factors];
+    const struct sgx535_fs_instruction *in = &ir[v];
+    const bool two = in->op == SGX535_FS_MUL || in->op == SGX535_FS_MAD;
+    if (!two && in->op != SGX535_FS_ADD) {
+        if (in->op == SGX535_FS_CONST && !(in->imm & ~F32_MINUS_ZERO))
+            return true;
+        if (!f32_constant(ir, v, F32_ONE)) {
+            if (p.n == 3)
+                return false;
+            p.leaf[p.n++] = v;
+        }
+        return expand(ir, p, sum);
+    }
+    /* a product's two factors, then a sum's terms */
+    for (unsigned s = 0, n = sgx535_fs_sources(in); s < n; s++) {
+        struct product q = p;
+        if (q.factors + 2u > 4u || (in->mod[s] & SGX535_USE_ABS))
+            return false;
+        q.minus ^= (in->mod[s] & SGX535_USE_NEG) != 0;
+        q.factor[q.factors++] = in->src[s];
+        if (two && !s) {
+            if (in->mod[1] & SGX535_USE_ABS)
+                return false;
+            q.minus ^= (in->mod[1] & SGX535_USE_NEG) != 0;
+            q.factor[q.factors++] = in->src[++s];
+        }
+        if (!expand(ir, q, sum))
+            return false;
+    }
+    return true;
+}
+static bool same_source(const struct byte_source *a, const struct byte_source *b)
+{
+    return a->id == b->id && a->alpha == b->alpha;
+}
+/* X as one or two sources, each times 1, one source W or 1 - W: a lerp, texels over a colour, a
+ * share of a colour. Its real value is what counts, so every nesting of the IR matches. */
+static bool blend_term(const struct emitter *e, uint16_t x, unsigned k, struct byte_term *out)
+{
+    struct product_sum sum = {.n = 0};
+    struct byte_source f[4][2], w = {0};
+    unsigned n[4] = {0}, terms = 0, used = 0;
+    if (!expand(e->ir, (struct product){.factors = 1, .factor = {unsaturated(e->ir, x)}}, &sum) ||
+        sum.n < 2)
+        return false;
+    for (unsigned i = 0; i < sum.n; i++) {
+        for (unsigned j = 0; j < sum.term[i].n; j++) {
+            if (texel_one(e, sum.term[i].leaf[j]))
+                continue;
+            if (n[i] == 2 || !byte_source(e, sum.term[i].leaf[j], k, &f[i][n[i]++]))
+                return false;
+        }
+        if (!n[i])
+            return false;
+    }
+    /* S less S W is S times 1 - W */
+    uint8_t weight[4] = {0};
+    for (unsigned j = 0; j < sum.n; j++)
+        for (unsigned i = 0; sum.term[j].minus && n[j] == 2 && i < 2 * sum.n; i++) {
+            const unsigned s = i / 2;
+            if (sum.term[s].minus || n[s] != 1 || weight[s] || !same_source(&f[s][0], &f[j][i % 2]))
+                continue;
+            w = f[s][1] = f[j][1 - i % 2];
+            weight[s] = WEIGHT_REST;
+            used |= 1u << j;
+            break;
+        }
+    *out = (struct byte_term){.op = TERM_BLEND, .n = 3, .scale = 1};
+    for (unsigned i = 0; i < sum.n; i++) {
+        if (sum.term[i].minus)
+            continue;
+        if (!weight[i])
+            weight[i] = n[i] == 2 ? WEIGHT_X : WEIGHT_ONE;
+        const unsigned by =
+            weight[i] == WEIGHT_REST || !(f[i][0].alpha || same_source(&f[i][0], &w));
+        const struct byte_source share = f[i][weight[i] == WEIGHT_ONE ? 0 : 1 - by];
+        if (terms == 2 || share.alpha)
+            return false;
+        if (weight[i] != WEIGHT_ONE) {
+            if (w.id && !same_source(&w, &f[i][by]))
+                return false;
+            w = f[i][by];
+        }
+        used |= 1u << i;
+        out->f[terms] = share, out->weight[terms++] = weight[i];
+    }
+    if (used != (1u << sum.n) - 1u || !w.id)
+        return false;
+    if (terms == 1)
+        out->f[1] = w, out->f[1].alpha = false;
+    out->f[2] = w;
+    return true;
 }
 /* FUSED: X is an FMAD that stands for its product alone (struct fog_shape). */
 static bool byte_term(const struct emitter *e, uint16_t x, bool fused, unsigned k,
@@ -3407,27 +3591,65 @@ static bool byte_term(const struct emitter *e, uint16_t x, bool fused, unsigned 
     }
     return false;
 }
-/* TERM's SOP2 factors of src1 and src2 (zero 0, s1 or s1a 1, s2 or s2a 2; ONE is zero
- * complemented, EMGD's blend form) with the ADD op; a scale of 2 adds the product, or a lone
- * source, to itself. False when it needs a source twice beside another, three factors or a
- * scale of 4. */
+/* Channel K of the colour X. A blend of two sources is one SOP2 where a product plus a source,
+ * which any three take, is two. */
+static bool channel_term(const struct emitter *e, uint16_t x, bool fused, unsigned k,
+                         struct byte_term *out)
+{
+    struct byte_term blend;
+    const bool term = byte_term(e, x, fused, k, out);
+    if (fused || (term && out->op != TERM_ADDX) || !blend_term(e, x, k, &blend) ||
+        (term && blend.f[2].id != blend.f[0].id && blend.f[2].id != blend.f[1].id))
+        return term;
+    *out = blend;
+    return true;
+}
+/* F as a SOP2 factor: s1 or s2 (SECOND), or that source's alpha in R, G and B. */
+static uint8_t byte_selector(const struct byte_source *f, bool second)
+{
+    return (uint8_t)(1u + second + (f->alpha ? 2u : 0u));
+}
+/* TERM's SOP2 factors of src1 and src2 (zero 0, s1 or s1a 1, s2 or s2a 2, in R, G and B s1a 3 and
+ * s2a 4; ONE is zero complemented) with the ADD op; a scale of 2 adds the
+ * product, or a lone source, to itself. False when it needs another source, a source twice beside
+ * another, three factors or a scale of 4. */
 static bool byte_factors(const struct byte_term *t, uint32_t src1, uint32_t src2, uint8_t sel[2],
                          uint8_t comp[2])
 {
     const bool one = src1 == src2;
     const uint32_t a = t->f[0].id, b = t->f[t->n - 1].id;
     sel[0] = sel[1] = comp[0] = comp[1] = 0;
-    if (t->op == TERM_ADDX || t->n > 2 || t->scale > 2 || (t->scale == 2 && t->op == TERM_ADD))
+    for (unsigned n = 0; n < t->n; n++)
+        if (t->f[n].id != src1 && t->f[n].id != src2)
+            return false;
+    if (t->op == TERM_BLEND) {
+        const struct byte_source *w = &t->f[2];
+        const unsigned at = a == src1 ? 0 : 1; /* f[0]'s place */
+        if (t->f[1].id != (at ? src1 : src2))
+            return false;
+        for (unsigned i = 0; i < 2; i++) {
+            const uint8_t weight = t->weight[i];
+            sel[at ^ i] = weight >= WEIGHT_X ? byte_selector(w, w->id != src1) : 0u;
+            comp[at ^ i] = weight == WEIGHT_ONE || weight == WEIGHT_REST;
+        }
+        return true;
+    }
+    const struct byte_source *x = &t->f[a == src1 ? 0 : t->n - 1],
+                             *y = &t->f[a == src1 ? t->n - 1 : 0]; /* a product's src1 and src2 */
+    const bool alpha = x->alpha || y->alpha;
+    if (t->op == TERM_ADDX || t->n > 2 || t->scale > 2 || (t->scale == 2 && t->op == TERM_ADD) ||
+        (alpha && (t->op != TERM_MUL || t->scale == 2 || (x->alpha && y->alpha))))
         return false;
     if (t->op == TERM_SOURCE && t->scale == 1)
         comp[a == src1 ? 0 : 1] = 1;
     else if (t->op != TERM_MUL && (one || a != b))
         comp[0] = comp[1] = 1; /* the sum, or the lone source twice */
     else if (t->op == TERM_MUL && (one || a != b)) {
-        sel[0] = 2;                       /* src1 times src2 */
-        sel[1] = t->scale == 2 ? 1u : 0u; /* plus src2 times src1 */
-    } else if (t->op == TERM_MUL && t->scale == 1)
-        sel[a == src1 ? 0 : 1] = a == src1 ? 1u : 2u; /* a source squared */
+        /* src1 times src2, plus src2 times src1 */
+        sel[0] = x->alpha ? 0u : byte_selector(y, true);
+        sel[1] = t->scale == 2 || x->alpha ? byte_selector(x, false) : 0u;
+    } else if (t->op == TERM_MUL && t->scale == 1) /* a source squared, or times its alpha */
+        sel[a == src1 ? 0 : 1] = byte_selector(x->alpha ? x : y, a != src1);
     else
         return false;
     return true;
@@ -3460,26 +3682,29 @@ static bool byte_chain(const struct byte_term term[4], uint32_t src1, uint32_t s
                 with++, at = i;
         s[0] = s[1] = c[0] = c[1] = 0;
         doubled[h] = 0;
+        if (t.op == TERM_BLEND)
+            return false;
+        const bool alpha = with && t.f[at].alpha;
         if (t.op == TERM_ADDX) {
-            if (!x || with != 1 || t.f[t.n - 1].id != x)
+            if (!x || with != 1 || t.f[t.n - 1].id != x || alpha)
                 return false;
             t.n--;
             t.op = t.n == 1 ? TERM_SOURCE : TERM_MUL;
             if (!doubled_factors(t, doubling, src1, src2, s0, c0, &doubled[h]))
                 return false;
             c[0] = c[1] = 1; /* R plus X */
-        } else if (doubling && t.op == TERM_SOURCE && t.scale == 1 && with == 1) {
+        } else if (doubling && t.op == TERM_SOURCE && t.scale == 1 && with == 1 && !alpha) {
             s0[0] = s0[1] = c0[1] = 0, c0[0] = 1; /* unread: src1 alone, as other colours send */
             c[1] = 1;                             /* X alone */
         } else if (with) {
             const unsigned scale = t.scale;
-            if (with > 1 || t.op != TERM_MUL || scale > 2)
+            if (with > 1 || t.op != TERM_MUL || scale > (alpha ? 1u : 2u))
                 return false;
             t.f[at] = t.f[--t.n];
             t.op = t.n == 1 ? TERM_SOURCE : TERM_MUL, t.scale = 1;
             if (!byte_factors(&t, src1, src2, s0, c0))
                 return false;
-            s[0] = 2;                    /* R times X */
+            s[0] = alpha ? 4u : 2u;      /* R times X */
             s[1] = scale == 2 ? 1u : 0u; /* plus X times R */
         } else if (byte_factors(&t, src1, src2, s0, c0)) {
             c[0] = 1; /* R alone */
@@ -3496,6 +3721,24 @@ static bool byte_chain(const struct byte_term term[4], uint32_t src1, uint32_t s
     }
     return true;
 }
+/* Two SOP2s for a blend of three sources: the first puts the one of src1 and src2 that is no weight
+ * beside the weight, in the alpha of a temporary R, the second blends R with X by that alpha. R
+ * holds no alpha of the first source, so the colour's reads the weight and X alone. */
+static bool byte_weighted(const struct byte_term term[4], uint32_t src1, uint32_t src2, uint32_t x,
+                          uint8_t sel[2][4], uint8_t comp[2][4])
+{
+    struct byte_term t = term[0], a = term[3];
+    const unsigned w = t.f[2].id == src1 ? 0 : 1, base = t.f[0].id == x ? 1 : 0;
+    if (t.op != TERM_BLEND || !x || t.f[2].id != (w ? src2 : src1) || t.f[1 - base].id != x ||
+        t.f[base].id != (w ? src1 : src2) || (!t.f[2].alpha && !t.f[2].wide))
+        return false;
+    memset(sel[0], 0, sizeof(sel[0])), memset(comp[0], 0, sizeof(comp[0]));
+    comp[0][1 - w] = comp[0][2 + w] = 1;
+    t.f[base].id = t.f[2].id, t.f[2].alpha = true;
+    return byte_factors(&t, t.f[2].id, x, &sel[1][0], &comp[1][0]) &&
+           byte_factors(&a, t.f[2].id, x, &sel[1][2], &comp[1][2]);
+}
+
 /* ---- GL's fog after a colour of bytes ------------------------------------------------------- */
 
 /* Mesa's fog lowering (st_nir_lower_fog) on COLOR0, or a mix(): R, G and B are C f + F (1 - f), the
@@ -3681,10 +3924,35 @@ int32_t sgx535_fs_fog_uniform(const struct sgx535_fs_instruction *ir, uint32_t c
     return fog_shape(ir, count, &s) ? s.base : -1;
 }
 
+/* The F32 values C as DST's bytes, C[0] in R's place: G and R into bytes 1 and 2, then B and A into
+ * 0 and 3. Packs take no modifiers. */
+static bool pack_bytes(struct emitter *e, const struct sgx535_use_operand c[4],
+                       struct sgx535_use_operand dst)
+{
+    for (unsigned k = 0; k < 2; k++) {
+        const struct sgx535_use_operand low = c[1 + k], high = c[3 * k];
+        if (low.mod || high.mod ||
+            !emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_PCKU8F32,
+                                                     .scale = 1,
+                                                     .writemask = 1,
+                                                     .mask = k ? 9 : 6,
+                                                     .dst = dst,
+                                                     .src = {none, low, high}}))
+            return false;
+    }
+    return true;
+}
+/* Closes NEED, a set of statements outside control flow, over what they read. */
+static void close_need(const struct emitter *e, bool need[])
+{
+    for (uint32_t i = e->count; i--;)
+        for (unsigned j = 0; need[i] && j < sgx535_fs_sources(&e->ir[i]); j++)
+            need[e->ir[i].src[j]] = true;
+}
 /* COLOR0 from TERM (R, G and B alike); false where no byte form fits. Only with EMIT does it write
  * the program. DEAD: the alpha is unread, R's term stands in its place, and its half is never
- * doubled. */
-static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, bool dead)
+ * doubled. FOG: fog follows, for which an F32 colour alone is packed too. */
+static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, bool dead, bool fog)
 {
     struct sgx535_fs_program *p = e->out;
     struct byte_source src[3] = {{0}};
@@ -3709,10 +3977,15 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, 
     }
     if (sources == 1)
         src[1] = src[0];
-    if (sources == 3 || src[1].f32 || (src[0].f32 && sources == 1) ||
+    const bool copy = sources == 1 && term[0].op == TERM_SOURCE && term[3].op == TERM_SOURCE &&
+                      term[0].scale == 1 && term[3].scale == 1;
+    if (sources == 3 || (src[1].f32 && !(copy && fog)) ||
         !byte_factors(&term[0], src[0].id, src[1].id, &sel[0][0], &comp[0][0]) ||
         !byte_factors(&term[3], src[0].id, src[1].id, &sel[0][2], &comp[0][2])) {
-        if (src[0].f32 || src[1].f32 || src[2].f32)
+        /* bytes once more than beside one source: not for a colour alone, nor scaled past 2 */
+        if (src[0].f32 + src[1].f32 + src[2].f32 > 1 ||
+            ((src[0].f32 || src[1].f32 || src[2].f32) &&
+             (sources == 1 || term[0].scale > 2 || term[3].scale > 2)))
             return false;
         /* the doublings only where the two SOP2s alone cannot */
         for (unsigned doubling = 0; doubling < 2 && !chain; doubling++) {
@@ -3723,6 +3996,7 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, 
                 const struct byte_source t = src[n];
                 src[n] = src[2], src[2] = t;
                 chain =
+                    byte_weighted(term, src[0].id, src[1].id, src[2].id, sel, comp) ||
                     byte_chain(term, src[0].id, src[1].id, src[2].id, doubling, sel, comp, doubled);
                 if (!chain)
                     src[2] = src[n], src[n] = t;
@@ -3751,17 +4025,40 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, 
                     src[m].at = reg(SGX535_USE_SA, (uint32_t)sa);
             break;
         }
-    /* What these reads do not fit, the F32 program, which makes them too, does not. */
+    /* The reads and the discards. What does not fit here does not in the F32 program, which has the
+     * same and more. */
+    bool need[SGX535_FS_MAX_INSTRUCTIONS] = {false};
+    for (uint32_t i = 0; i < e->count; i++)
+        need[i] = e->ir[i].op == SGX535_FS_KILL;
+    for (unsigned n = 0; n < 3; n++)
+        if (src[n].read)
+            need[src[n].id - 1u] = true, e->last[src[n].id - 1u] = e->count;
+    close_need(e, need);
+    if (kill_flag(e) != SGX535_FS_OK)
+        return false;
+    for (uint32_t i = 0; i < e->count; i++) {
+        if (!need[i])
+            continue;
+        if (statement(e, i) != SGX535_FS_OK)
+            return false;
+        retire(e, i);
+    }
     for (unsigned n = 0; n < 3; n++)
         if (src[n].read) {
-            const uint32_t i = src[n].id - 1u;
-            if (statement(e, e->ir[i].src[0]) != SGX535_FS_OK ||
-                statement(e, e->ir[i].src[1]) != SGX535_FS_OK || statement(e, i) != SGX535_FS_OK)
-                return false;
-            src[n].at = e->value[i];
+            src[n].at = e->value[src[n].id - 1u];
             p->color_temps |= UINT64_C(1) << src[n].at.number;
-            if (sources == 1)
-                src[1] = src[0], src[1].read = false;
+        }
+    /* A chain reads an F32 colour's bytes from a temporary. */
+    for (unsigned n = 0; chain && n < 3; n++)
+        if (src[n].f32) {
+            struct sgx535_use_operand c[4];
+            const int t = temp(e);
+            for (unsigned k = 0; k < 4; k++)
+                c[k] = reg(SGX535_USE_PA, (uint32_t)src[n].at.number + k);
+            if (t < 0 || !pack_bytes(e, c, TEMP(t)))
+                return false;
+            p->color_temps |= UINT64_C(1) << t;
+            src[n].at = TEMP(t);
         }
     if (!wait(e))
         return false;
@@ -3781,8 +4078,7 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, 
         }
         return true;
     }
-    if (sources == 1 && term[0].op == TERM_SOURCE && term[3].op == TERM_SOURCE &&
-        term[0].scale == 1 && term[3].scale == 1)
+    if (copy)
         p->color_word = (struct sgx535_use_instruction){.opcode = SGX535_USE_MOV,
                                                         .src = {none, src[0].at, none}};
     else
@@ -4043,6 +4339,16 @@ static bool f16_fmad(struct emitter *e, int dst, int a, struct f16_term lo, stru
            emit(e, (struct sgx535_use_instruction){
                        .opcode = SGX535_USE_FMAD16, .dst = TEMP(dst), .src = {TEMP(a), m, c}});
 }
+/* The alpha's term beside RGB when nothing reads it, one that adds no source: RGB's own, or the
+ * weight of a blend, which byte_weighted() leaves there. */
+static struct byte_term unread_alpha(struct byte_term rgb)
+{
+    if (rgb.op == TERM_BLEND)
+        rgb = (struct byte_term){.op = TERM_SOURCE, .n = 1, .scale = 1, .f = {rgb.f[2]}};
+    for (unsigned n = 0; n < rgb.n; n++)
+        rgb.f[n].alpha = false;
+    return rgb;
+}
 /* COLOR0 under key color_matrix_f16 in F16x2 halves, which the epilogue packs. Where two rows each
  * skip a different channel, five FMAD16 compute them two at a time; otherwise each half takes every
  * channel. Every read must be the PDS's. False leaves E as it was. */
@@ -4135,53 +4441,57 @@ static bool color_word(struct emitter *e, const struct fog_shape *fog)
                 return false;
             output[in->index] = fog ? fog->colour[in->index] : in->src[0];
             break;
-        case SGX535_FS_EXP2:
-            if (!fog)
+        case SGX535_FS_KILL:
+            if (fog)
                 return false;
             break;
-        case SGX535_FS_TEX:
-            if (!sgx535_fs_direct(e->ir, e->key, e->decoded, in) && !dword_read(e, in))
-                return false;
+        case SGX535_FS_FETCH: /* color_bytes() makes these where a discard or a read needs them */
+        case SGX535_FS_FETCHC:
+        case SGX535_FS_TEXSIZE:
             break;
-        case SGX535_FS_CONST:
-        case SGX535_FS_INPUT:
-        case SGX535_FS_UNIFORM:
-        case SGX535_FS_TEXC:
-        case SGX535_FS_MUL:
-        case SGX535_FS_ADD:
-        case SGX535_FS_MAD: /* fog's, or a colour's product plus a source */
-        case SGX535_FS_MIN:
-        case SGX535_FS_MAX:
-            break;
-        default:
+        case SGX535_FS_DDX: /* dead_varying_primary() would take the colour's PAs */
+        case SGX535_FS_DDY:
             return false;
+        default:
+            if (in->op > SGX535_FS_TEXC)
+                return false;
         }
     }
     for (unsigned k = 0; k < 3; k++)
-        if (output[k] == NO_REG || !byte_term(e, output[k], fog && fog->fused[k], k, &term[k]))
+        if (output[k] == NO_REG || !channel_term(e, output[k], fog && fog->fused[k], k, &term[k]))
             return false;
     /* Fog blends the colour GL has. A scaled product or a sum can pass 1 and its SOP2 cuts it at 1
      * before the blend, which is GL's value only where the IR clamps it there; a colour sum, an ARB
      * program and GLSL need not. Alpha is not fogged: its cut is the target's. */
     for (unsigned k = 0; fog && k < 3; k++)
-        if ((term[k].scale > 1 || term[k].op == TERM_ADD || term[k].op == TERM_ADDX) &&
+        if ((term[k].scale > 1 || term[k].op == TERM_ADD || term[k].op == TERM_ADDX ||
+             (term[k].op == TERM_BLEND && term[k].weight[1] != WEIGHT_ZERO &&
+              term[k].weight[0] + term[k].weight[1] != WEIGHT_X + WEIGHT_REST)) &&
             !clamped_to_one(e->ir, fog->colour[k]))
             return false;
     /* R, G and B share the colour selectors */
     for (unsigned k = 1; k < 3; k++) {
-        if (term[k].op != term[0].op || term[k].n != term[0].n || term[k].scale != term[0].scale)
+        if (term[k].op != term[0].op || term[k].n != term[0].n || term[k].scale != term[0].scale ||
+            term[k].weight[0] != term[0].weight[0] || term[k].weight[1] != term[0].weight[1])
             return false;
         for (unsigned n = 0; n < term[0].n; n++)
-            if (term[k].f[n].id != term[0].f[n].id)
+            if (!same_source(&term[k].f[n], &term[0].f[n]))
                 return false;
     }
-    if (output[3] != NO_REG && byte_term(e, output[3], false, 3, &term[3]) &&
-        color_bytes(e, term, true, false))
+    /* With COLOR0's alpha unread R's term takes its place, which needs no source of its own; a lone
+     * source outside fog is one instruction with any alpha. Without the key the draw learns that
+     * this fits, or that it may save the alpha's SOP2. */
+    term[3] = unread_alpha(term[0]);
+    if (e->key->alpha_dead && (fog || term[0].n > 1) &&
+        color_bytes(e, term, true, true, fog != NULL))
         return true;
-    /* With COLOR0's alpha unread R's term takes its place, which needs one source fewer. Without
-     * the key the draw learns that this fits. */
-    term[3] = term[0];
-    if (!color_bytes(e, term, e->key->alpha_dead, true))
+    if (output[3] != NO_REG && channel_term(e, output[3], false, 3, &term[3]) &&
+        color_bytes(e, term, true, false, fog != NULL)) {
+        p->alpha_values |= fog || p->color_form == SGX535_FS_COLOR_CHAINED_WORD;
+        return true;
+    }
+    term[3] = unread_alpha(term[0]);
+    if (!color_bytes(e, term, e->key->alpha_dead, true, fog != NULL))
         return false;
     p->alpha_dead_bytes = !e->key->alpha_dead;
     return e->key->alpha_dead;
@@ -4207,22 +4517,9 @@ static bool fog_body(struct emitter *e, const struct fog_shape *fog)
             readers += e->ir[i].src[j] == (uint16_t)(m - e->ir);
     if (readers != 1)
         m = NULL;
-    /* the statements f needs; a walk past its stack fails the form */
-    bool need[SGX535_FS_MAX_INSTRUCTIONS] = {false};
-    uint16_t stack[64];
-    unsigned top = 0;
-    stack[top++] = fog->g;
-    while (top) {
-        const uint16_t v = stack[--top];
-        if (need[v])
-            continue;
-        need[v] = true;
-        for (unsigned j = 0; j < sgx535_fs_sources(&e->ir[v]); j++) {
-            if (top == sizeof(stack) / sizeof(stack[0]))
-                return false;
-            stack[top++] = e->ir[v].src[j];
-        }
-    }
+    bool need[SGX535_FS_MAX_INSTRUCTIONS] = {false}; /* the statements f needs */
+    need[fog->g] = true;
+    close_need(e, need);
     if (m)
         need[fog->g] = false, need[m - e->ir] = false;
     for (unsigned k = 0; k < 3; k++)
@@ -4243,21 +4540,12 @@ static bool fog_body(struct emitter *e, const struct fog_shape *fog)
             return false;
         f = TEMP(t);
     }
-    /* packs take no modifiers */
     if (!plain(e, &f, &scratch) || (t = temp(e)) < 0)
         return false;
-    /* G and R into bytes 1 and 2, B and f into 0 and 3 */
-    const struct sgx535_use_operand pair[2][2] = {{e->value[fog->fog[1]], e->value[fog->fog[0]]},
-                                                  {e->value[fog->fog[2]], f}};
-    for (unsigned k = 0; k < 2; k++)
-        if (pair[k][0].mod || pair[k][1].mod ||
-            !emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_PCKU8F32,
-                                                     .scale = 1,
-                                                     .writemask = 1,
-                                                     .mask = k ? 9 : 6,
-                                                     .dst = TEMP(t),
-                                                     .src = {none, pair[k][0], pair[k][1]}}))
-            return false;
+    const struct sgx535_use_operand c[4] = {e->value[fog->fog[0]], e->value[fog->fog[1]],
+                                            e->value[fog->fog[2]], f};
+    if (!pack_bytes(e, c, TEMP(t)))
+        return false;
     e->out->fog = 1;
     e->out->fog_swapped = fog->swapped;
     e->out->fog_src = TEMP(t);
@@ -4334,6 +4622,24 @@ static int32_t color_uniform(const struct sgx535_fs_instruction *ir, uint32_t co
     if (first < 0)
         *channels = 0;
     return first;
+}
+uint16_t sgx535_fs_color_varyings(const struct sgx535_fs_instruction *ir, uint32_t count)
+{
+    uint8_t reach[SGX535_FS_MAX_INSTRUCTIONS] = {0}; /* COLOR0's channels that read a value */
+    uint16_t bytes = 0, other = 0;
+    for (uint32_t i = count; i--;) {
+        const struct sgx535_fs_instruction *in = &ir[i];
+        if (in->op == SGX535_FS_OUTPUT && in->index <= SGX535_FS_COLOR_A)
+            reach[in->src[0]] |= (uint8_t)(1u << in->index);
+        else if (in->op == SGX535_FS_INPUT && reach[i])
+            *(in->comp == 3 || reach[i] == 1u << in->comp ? &bytes : &other) |=
+                (uint16_t)(1u << in->index);
+        else if (in->op == SGX535_FS_MUL || in->op == SGX535_FS_ADD || in->op == SGX535_FS_MAD ||
+                 in->op == SGX535_FS_MIN || in->op == SGX535_FS_MAX)
+            for (unsigned j = 0; j < sgx535_fs_sources(in); j++)
+                reach[in->src[j]] |= reach[i];
+    }
+    return bytes & (uint16_t)~other;
 }
 int32_t sgx535_fs_color_uniform(const struct sgx535_fs_instruction *ir, uint32_t count,
                                 uint8_t *channels)
@@ -4505,8 +4811,7 @@ static uint32_t alpha_values(const struct sgx535_fs_instruction *ir, uint32_t co
     }
     return n;
 }
-/* Under key alpha_dead the values only COLOR0's alpha reads become dead CONSTs and the alpha 1.0,
- * so an X8 target's X byte stays what a GL alpha of one stores. */
+/* Under key alpha_dead the values only COLOR0's alpha reads become dead CONSTs and the alpha 1.0. */
 static void drop_alpha(struct emitter *e)
 {
     bool drop[SGX535_FS_MAX_INSTRUCTIONS];
@@ -4685,18 +4990,13 @@ static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir
     if (status == SGX535_FS_OK)
         status = sgx535_fs_varying_flow(ir, count, out);
     if (status == SGX535_FS_OK) {
-        e->decoded = sgx535_fs_decoded_units(e->ir, e->count, e->key, &e->decoded_key);
-        /* Gradients inside control flow do not serve the clamp: a sampler with a nested read keeps
-         * the unit's own LOD everywhere. */
-        for (uint32_t i = 0; i < count; i++)
-            if (ir[i].op == SGX535_FS_TEX && e->nest[i])
-                e->decoded_key.sampler[ir[i].index].fractional_lod_clamp = 0;
-        e->key = &e->decoded_key;
+        assign_reads(e);
+        ir = e->ir;
     }
     /* Gradients and implicit-LOD or biased samples need the quad's invalid pixels computed, so
-     * nothing is .skipinv then. A direct read is the pixel PDS's (DOUTT, no USE gradient) and keeps
-     * it: without .skipinv a quad with one valid pixel costs several times the ALU time (measured
-     * on GMA 500). */
+     * nothing up to the last of them is .skipinv then. A direct read is the pixel PDS's (DOUTT, no
+     * USE gradient) and keeps it: without .skipinv a quad with one valid pixel costs several times
+     * the ALU time (measured on GMA 500). */
     e->skipinv = true;
     for (uint32_t i = 0; i < count; i++) {
         if (ir[i].op == SGX535_FS_DDX || ir[i].op == SGX535_FS_DDY) {
@@ -4727,6 +5027,8 @@ static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir
         if (color_word(e, fogged ? &fog : NULL)) {
             status = !fogged || fog_body(e, &fog) ? SGX535_FS_OK
                                                   : fail(e, count, "fog", SGX535_FS_ERR_LIMIT);
+            if (out->uses_derivatives && !e->branch_end)
+                sgx535_use_skip_tail(out->words, out->instruction_count);
             free(e);
             return status;
         }
@@ -4750,6 +5052,9 @@ static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir
         if (status == SGX535_FS_OK && e->cap_test && !hands_on(ir, i + 1u) && !cap_test(e))
             status = fail(e, i, "code size", SGX535_FS_ERR_LIMIT);
     }
+    /* A branch takes its condition in the invalid pixels too, and a loop's leads back to a read. */
+    if (out->uses_derivatives && !e->branch_end)
+        sgx535_use_skip_tail(out->words, out->instruction_count);
     /* A branch to the end lands on the fence: the stores reach memory before the epilogue. A sample
      * in flight is waited for before it. */
     if (status == SGX535_FS_OK && (!wait(e) || (e->witness && e->rounds_end && !witness(e)) ||

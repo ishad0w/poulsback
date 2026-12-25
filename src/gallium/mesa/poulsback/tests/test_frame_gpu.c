@@ -3740,6 +3740,66 @@ static void prepared_gpu_pair(void)
     poulsback_frame_writer_destroy(w);
 }
 
+/* Vertex constants named by a serial: a repeated name takes the frame's block again, in that frame
+ * alone, and another serial, another program or no name makes one. */
+static void named_constants_frame(void)
+{
+    fake_reset();
+    const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
+    struct poulsback_frame_writer *w;
+    struct poulsback_frame_bo pds, stream, vbo, ibo;
+    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &ibo));
+    const poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    const struct poulsback_frame_gpu_program vs = program(false, 0xf600),
+                                             other = program(false, 0xf601);
+    const uint32_t constants[2][3] = {{0, 1, 2}, {0, 1, 3}};
+    struct poulsback_frame_gpu_draw d = {.program = &vs,
+                                         .constants = constants[0],
+                                         .constant_count = 3,
+                                         .constants_serial = 7,
+                                         .element_count = 1,
+                                         .element = {{vbo.handle, vbo.gpu_va, 4, 16}},
+                                         .index_handle = ibo.handle,
+                                         .index_address = ibo.gpu_va,
+                                         .count = 3};
+    for (unsigned frame = 0; frame < 2; frame++) {
+        begin_slot(w, &pds, &stream);
+        CHECK(!poulsback_frame_draw_gpu(w, &solid, &d));
+        const uint32_t used = w->vertex_bytes;
+        CHECK(used && !poulsback_frame_draw_gpu(w, &solid, &d));
+        CHECK(w->vertex_bytes == used && !memcmp(w->draws[1].tail, w->draws[0].tail, 16));
+        /* a refused draw's block is taken back: the name stays the frame's block */
+        d.constants = constants[1];
+        d.constants_serial = 8;
+        d.index_handle = 0;
+        CHECK(poulsback_frame_draw_gpu(w, &solid, &d) == -EINVAL && w->vertex_bytes == used);
+        d.index_handle = ibo.handle;
+        CHECK(!poulsback_frame_draw_gpu(w, &solid, &d) && w->vertex_bytes > used);
+        d.program = &other;
+        CHECK(!poulsback_frame_draw_gpu(w, &solid, &d));
+        d.constants_serial = 0;
+        CHECK(!poulsback_frame_draw_gpu(w, &solid, &d));
+        CHECK(!poulsback_frame_draw_gpu(w, &solid, &d));
+        CHECK(w->draw_count == 6);
+        for (unsigned i = 0; i < 6; i++) {
+            check_secondary(w->draws[i].tail, constants[i > 1], 3);
+            CHECK(i < 2 || w->draws[i].tail[0] != w->draws[i - 1u].tail[0]);
+        }
+        d.program = &vs;
+        d.constants = constants[0];
+        d.constants_serial = 7;
+        /* the name the next frame starts with is its own block's, never this one's */
+        CHECK(!poulsback_frame_draw_gpu(w, &solid, &d));
+        memset(stream.map, 0xa5, POULSBACK_FRAME_VERTEX_BYTES);
+        poulsback_frame_discard(w);
+    }
+    poulsback_frame_writer_destroy(w);
+}
+
 /* The frame's use (poulsback_frame_use): what each kind of append adds to the record, which only
  * its caller starts over. */
 static bool use_is(struct poulsback_frame_writer *w, bool whole, bool zs, int32_t x0, int32_t y0,
@@ -5124,6 +5184,7 @@ int main(void)
     poulsback_frame_writer_destroy(w);
     prepared_mixed_frame();
     prepared_gpu_pair();
+    named_constants_frame();
     vertex_texture_bos();
     unsplit_rows_digest();
     long_program_placement();

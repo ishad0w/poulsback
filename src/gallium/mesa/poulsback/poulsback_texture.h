@@ -87,6 +87,11 @@ void *poulsback_texture_staging(const struct sgx535_texture_layout *layout, cons
                                 unsigned *stride, uintptr_t *layer_stride, void *reuse,
                                 size_t reuse_bytes);
 
+/* BOX's first texel in STORAGE when a transfer can use the layout's own rows, *STRIDE bytes apart:
+ * linear, of one plane and in the format's own bytes. NULL otherwise. */
+void *poulsback_texture_rows(const struct sgx535_texture_layout *layout, void *storage,
+                             unsigned level, const struct pipe_box *box, unsigned *stride);
+
 /* Writes linear rows into BOX; FALSE when the layout refuses the box. */
 bool poulsback_texture_write(const struct sgx535_texture_layout *layout, void *storage,
                              unsigned level, const struct pipe_box *box, const void *src,

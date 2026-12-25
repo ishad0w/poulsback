@@ -100,8 +100,8 @@ bool poulsback_resource_buffer_counts(struct pipe_screen *, struct poulsback_sla
  * any transfer (-EBUSY both) and unsupported usage, PIPE_MAP_DIRECTLY among it (-EINVAL). A copy
  * refuses a buffer with an open transfer; it takes buffers only. A failure changes no bytes and is
  * kept as the domain's error. Which writes rename, wait or go in place:
- * docs/internals/mesa/resources.md#writes-to-busy-storage. A transfer whose CPU access could not
- * end stays open, held. */
+ * docs/internals/mesa/resources.md#writes-to-busy-storage. A transfer of depth planes whose
+ * CPU access could not end stays open, held. */
 void poulsback_resource_context_init(struct pipe_context *);
 /* -EINVAL for a laid-out texture, which has no one stride. */
 int poulsback_resource_layout(struct pipe_resource *, uint32_t *stride, uint64_t *size);
@@ -217,6 +217,9 @@ bool poulsback_resource_sampled_pending(struct pipe_resource *);
  * it. *CHARGED is the new storage's size. -EOPNOTSUPP when it may not be renamed. */
 int poulsback_resource_texture_rename(struct pipe_resource *, uint64_t budget, bool discard,
                                       uint64_t *charged);
+/* Gives back the storage that renamed textures keep for their next rename: the owner of a retry
+ * after a capacity refusal calls it first. */
+void poulsback_resource_spares_drop(struct pipe_screen *);
 /* For a write into a texture of which the open frame's HELD images include the shadow (at most
  * BUDGET bytes, in *CHARGED) but not the image: the shadow is given up, its holders keep it, and
  * the write goes into the image in place. -EOPNOTSUPP: rename the texture instead; any other error

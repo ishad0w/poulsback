@@ -224,6 +224,10 @@ struct poulsback_video {
 	/* Statuses a job timeout or the post-reset watch serviced before any interrupt did. */
 	u32 irq_missed;
 	bool first_job_logged;
+	/* COMMS_SCRATCH, the firmware's count of MPEG-2 early returns, as of the last reply that
+	 * left the unit idle: debugfs reads no comms word itself, as an idle unit has the VEC
+	 * clocks off and a reload owns them. */
+	u32 fw_scratch;
 };
 
 static DEFINE_MUTEX(video_lock);
@@ -540,6 +544,7 @@ static int video_reload_hw(struct poulsback_video *v, u32 *count, bool vdc_owned
 	v->last_codec = 0;
 	v->boot_epoch++;
 	v->first_job_logged = false;
+	v->fw_scratch = 0;
 	spin_unlock_irqrestore(&v->irq_lock, flags);
 	video_open_route(v);
 	video_release_retained(v);
@@ -1184,6 +1189,8 @@ static bool video_log_mmu_fault_locked(struct drm_device *dev, struct poulsback_
 	u32 cur = job ? job->msg_cursor : 0, cnt = job ? job->msg_count : 0;
 	bool mapped;
 
+	/* The rings lie in VEC local RAM, whose clocks an idle unit has off. */
+	writel(MSVDX_CLK_ALL, v->hw.regs + MSVDX_MAN_CLK_ENABLE);
 	mapped = poulsback_msvdx_hw_peek(&v->hw, job ? job->vm : NULL, mmu_stat & 0xFFFFF000U, &pde,
 					 &pte);
 	video_read_rings(&v->hw, r);
@@ -1410,6 +1417,13 @@ static void video_service_locked(struct drm_device *dev, struct poulsback_video 
 	if (!v->hw.mapped || !v->hw.power_on || v->state == VIDEO_WEDGED)
 		return;
 	stat = readl(v->hw.regs + MSVDX_INTERRUPT_STATUS);
+	if (stat & MSVDX_IRQ_MTX) {
+		writel(MSVDX_IRQ_MTX, v->hw.regs + MSVDX_INTERRUPT_CLEAR);
+		(void)readl(v->hw.regs + MSVDX_INTERRUPT_CLEAR);
+		/* A fault that rose before the clear kept the unit's output asserted: no later
+		 * edge would latch it. One that rises after the clear is a new edge. */
+		stat |= readl(v->hw.regs + MSVDX_INTERRUPT_STATUS) & MSVDX_IRQ_MMU_FAULT;
+	}
 	if (stat & MSVDX_IRQ_MMU_FAULT) {
 		if (!video_fault_resets_locked(dev, v, stat,
 					       video_log_mmu_fault_locked(dev, v, stat))) {
@@ -1420,9 +1434,6 @@ static void video_service_locked(struct drm_device *dev, struct poulsback_video 
 	if (stat & MSVDX_IRQ_MTX) {
 		struct msvdx_reply r;
 		int popped;
-
-		writel(MSVDX_IRQ_MTX, v->hw.regs + MSVDX_INTERRUPT_CLEAR);
-		(void)readl(v->hw.regs + MSVDX_INTERRUPT_CLEAR);
 
 		while ((popped = poulsback_msvdx_hw_pop_reply(dev, &v->hw, &r)) > 0) {
 			/* A reply: the unit answers; the post-reset watch ends. */
@@ -1554,8 +1565,10 @@ static void video_service_locked(struct drm_device *dev, struct poulsback_video 
 			video_wedge_locked(v, popped);
 			return;
 		}
-		if (!v->active_job)
+		if (!v->active_job) {
+			v->fw_scratch = readl(v->hw.regs + MSVDX_COMMS_SCRATCH(v->hw.comms_base));
 			poulsback_msvdx_hw_set_idle_clocks(&v->hw);
+		}
 	}
 }
 
@@ -2482,6 +2495,7 @@ struct video_stats_snap {
 	u64 busy_ns;
 	u32 completed, failed, resets, switch_reloads, s3_reread_recovered;
 	u32 s3_drain_reread_recovered, s3_unreadable_reset, irq_missed, replays;
+	u32 fw_scratch;
 	struct video_resubmits resubmit;
 	bool fw_ready;
 };
@@ -2511,6 +2525,7 @@ static void video_snapshot_stats(struct poulsback_video *v, struct video_stats_s
 	out->s3_unreadable_reset = v->hw.s3_unreadable_resets;
 	out->irq_missed = v->irq_missed;
 	out->replays = v->replays;
+	out->fw_scratch = v->fw_scratch;
 	spin_unlock_irqrestore(&v->irq_lock, flags);
 }
 
@@ -2547,28 +2562,11 @@ void poulsback_video_metrics(struct seq_file *m)
 		   snap.s3_drain_reread_recovered, snap.s3_unreadable_reset, snap.irq_missed);
 }
 
-/* COMMS_SCRATCH: our firmware's count of MPEG-2 early returns (slice overlap,
- * docs/hardware/video-firmware.md), read only while the firmware runs. */
-static bool video_read_fw_scratch(struct poulsback_video *v, u32 *out)
-{
-	unsigned long flags;
-	bool ok;
-
-	spin_lock_irqsave(&v->irq_lock, flags);
-	ok = v->hw.mapped && v->hw.power_on && v->hw.fw_ready;
-	if (ok)
-		*out = readl(v->hw.regs + MSVDX_COMMS_SCRATCH(v->hw.comms_base));
-	spin_unlock_irqrestore(&v->irq_lock, flags);
-	return ok;
-}
-
 static int video_show(struct seq_file *m, void *unused)
 {
 	struct poulsback_video *v;
 	struct video_stats_snap snap;
 	const struct video_resubmits *r = &snap.resubmit;
-	u32 scratch = 0;
-	bool have_scratch;
 	(void)unused;
 
 	mutex_lock(&video_lock);
@@ -2596,10 +2594,9 @@ static int video_show(struct seq_file *m, void *unused)
 		seq_printf(m, "replays: %u\n", snap.replays);
 	seq_printf(m, "s3_drain_reread_recovered: %u\ns3_unreadable_reset: %u\nirq_missed: %u\n",
 		   snap.s3_drain_reread_recovered, snap.s3_unreadable_reset, snap.irq_missed);
-	have_scratch = video_read_fw_scratch(v, &scratch);
 	mutex_unlock(&video_lock);
-	if (have_scratch)
-		seq_printf(m, "fw_scratch: %u\n", scratch);
+	if (snap.fw_ready)
+		seq_printf(m, "fw_scratch: %u\n", snap.fw_scratch);
 	else
 		seq_puts(m, "fw_scratch: -\n");
 	return 0;

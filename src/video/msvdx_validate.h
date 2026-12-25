@@ -20,9 +20,6 @@
 
 #define MSVDX_VALIDATE_MAX_CMD_BYTES 524288u
 #define MSVDX_VALIDATE_MAX_LLDMA_CHAIN 256u
-/* The kernel's codec-state page of one (file, context). Every SAVE and RESTORE descriptor is
- * pointed at it (state_va), never at user memory. */
-#define MSVDX_VALIDATE_STATE_BYTES 4096u
 
 struct msvdx_validate_bo {
     uint32_t gpu_va;
@@ -43,7 +40,9 @@ struct msvdx_validate_in {
     uint32_t bo_count;
     uint32_t shadow_va;
     uint32_t shadow_cap;
-    uint32_t state_va; /* 0: the job may not save or restore codec state */
+    /* The kernel's codec-state page of one (file, context). Every SAVE and RESTORE descriptor is
+     * pointed at it, never at user memory. 0: the job may not save or restore codec state. */
+    uint32_t state_va;
 };
 
 struct msvdx_validate_out {

@@ -288,6 +288,9 @@ The tokens are a codec-change token when the codec differs from the previous job
 always a back-end-start token. COMPLETION waits for the codec-change token and pulses the
 back-end reset before it enables the front end for the new codec.
 
+So the back end is not reset while a front end decodes. [Slice overlap](#slice-overlap) keeps that
+rule: a job of another codec first resolves the pending slice, whose front end has already ended.
+
 [Control implementation](../../kernel/video/fw/ctrl.s)
 
 ### Slice engine
@@ -453,6 +456,10 @@ one. The debugfs file `poulsback_video` shows the
 scratch word as `fw_scratch: N` while the firmware runs (mapped, powered and
 ready), else `fw_scratch: -`; the job-timeout dump prints it as `scr=`.
 
+The comms words lie in VEC local RAM, and an idle Poulsbo unit has the VEC clocks off. The kernel
+takes the word with the last reply that leaves the unit idle, before it lowers the clocks, and the
+debugfs read touches no register.
+
 ### Context save and restore
 
 A synchronous slice that is not `LAST_SLICE` and did not reach the picture's end needs its decoder
@@ -483,7 +490,7 @@ and only then enables the front end, as Intel's firmware does
 ([vendor MSVDX firmware](../re/sources.md#vendor-msvdx-firmware)).
 
 On device, a front end decoding during the replay shifted VDEB's above-row writeback by one or two
-macroblocks until the next flush.
+macroblocks until the next flush, so the firmware waits for the restore.
 
 The save walks the register log, a ring of 8-byte entries in VEC RAM from
 `0x440` to `0x6c0`, from `VEC_VLR_COMMANDS_BUF_POINTER & 0xffc`. That
@@ -718,6 +725,43 @@ Each item says what is not known and what would settle it.
 
     A long decode run with bit-26 resets that shows no first-DMA stall supports it; such a stall
     after a drain that read zero refutes it.
+
+- **A picture that ends without its last macroblock.** At a slice done without the picture's end, an
+  async job or a `LAST_SLICE` one replies at once.
+
+    Two kinds of picture end so: a damaged one that never reaches its last macroblock, and an MPEG-2
+    field picture, for which the VA driver names the frame's last macroblock row. The field's own row
+    may be the right one: H.264 and VC-1 field pictures name theirs, and a field's slices start in no
+    later row.
+
+    Either can leave the VDEB with rows it has not written out, and the next picture of the same
+    context gets no back-end reset. Not observed, and MPEG-2 field pictures have no recorded device
+    result. Two clips against a software decoder decide it: an MPEG-2 stream of field pictures, and a
+    good picture after one with its last slice removed.
+
+- **A shift-register read of zero bits.** After its 16-bit peeks, COMPLETION sends one co-processor
+  command for the remaining bits of the slice's bit offset, also when none remain. It happens at a
+  slice whose offset is a multiple of 16: some of VC-1, H.264 and MPEG-4, not MPEG-2, whose offset is
+  38 (the start code and six header bits).
+
+    No failure is tied to it, and no board run has isolated such slices. It costs one more wait on
+    a VEC register ([HW-MSVDX-H004](../re/register.md#hw-msvdx-h004)). Skipping it needs the usual
+    decode set on a board.
+
+- **A slice after the picture's end.** A further slice after the picture's end fails the picture.
+  Whether to skip the restore there is open.
+
+- **Room in the RENDEC buffers.** The firmware writes a RENDEC word when `RENDEC_SPACE` bit 0 shows
+  room. Whether that bit also covers the two RENDEC buffers in memory (2 MiB and 512 KiB) is not
+  known. It would matter only when the front end has nearly filled one before the back end reads it,
+  as a very high bit rate intra picture could. Not observed. Such a clip decoded bit-exactly, with the
+  buffers' fill sampled near the limit, would show that bit 0 is enough.
+
+- **MPEG-4 base registers.** The firmware writes `0x0e20` = 0, `0x0e14` = `0x6c0` and `0x0ee4` = `0x440`
+  for MPEG-4. With a base of 0 in `0x0e14`, co-located skips in B-VOPs and 720p P-VOPs decoded wrongly
+  on a Poulsbo board. Whether that base alone caused it is not known: it was not tested apart from
+  the VEC RAM layout written at boot. MPEG-4 clips with B-VOPs and co-located skips, run with that one
+  value changed, would show it. The firmware keeps the values that decode correctly.
 
 - **Set-only effect of the MTX's `MSVDX_INTERRUPT_STATUS` store on Oak Trail.** Hypothesis: the
   store keeps other pending bits there too ([HW-MSVDX-H003](../re/register.md#hw-msvdx-h003)).

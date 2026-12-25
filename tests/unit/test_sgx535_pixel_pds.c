@@ -69,7 +69,7 @@ static const struct {
      {0x00000710, 0x08000000, 0xff102030, 0xff102030, 0xff102030, 0xff102030, 0xff102030,
       0xff102030, 0x00000020, 0xff102030, 0xff102030, 0xff102030, 0x07000365, 0xaf000000},
      14},
-    {"blend draw 1, a smooth colour",
+    {"blend draw 1, a flat colour",
      0x510,
      1,
      0,

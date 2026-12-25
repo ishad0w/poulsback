@@ -339,7 +339,25 @@ These keep the plain difference:
 
 Texture reads issue `smp` and `wdf` before first use.
 
-Derivative, implicit-LOD and biased-read programs avoid `.skipinv`.
+A direct read is the pixel PDS's own: a 2D read at the implicit LOD whose
+coordinates are the first two components of a smooth varying, in a form that needs
+no USE instructions. Each takes one of the PDS program's twelve iterations
+and two of its 24 outputs
+([pixel PDS words](../../hardware/3d.md#pixel-pds-and-isp-words)); a varying that
+the USE reads and the position take one iteration each. In a program with more
+to issue the USE makes some of these reads (`assign_reads` in `fs_emit.c`) until the rest fits,
+so no draw is refused for its iterations. First go reads of a varying that the USE reads
+already, then those of the varying with the most reads. Reads of an sRGB unit go last:
+the USE would have to decode them, or has no form for them and the draw would be skipped.
+
+A visibility test's ZABS needs an iteration too. A program that discards keeps one free. For an
+alpha test on a program that fills all twelve, the driver takes a second
+body that keeps one free (key `zabs`), and draws without the test keep the
+first. How to check: `iteration_limit` in `test_sgx535_fs.c` and
+`pixel_pds_outputs` in `test_blitter_fs.c`.
+
+Derivative, implicit-LOD and biased-read programs avoid `.skipinv` up to the last such read
+([invalid instances](#invalid-instances)).
 Straight-line FDSX and FDSY use the hardware's native axes with
 SYNCSTART clear. They are coarse (one value per quad: FDSX top right -
 top left, FDSY bottom left - top left), which GLSL's `dFdx`/`dFdy` allow
@@ -442,6 +460,11 @@ A program keeps `.skipinv` on its words unless it needs the quad's invalid
 pixels: then no word carries it (derivatives, an implicit-LOD or biased read
 that is not direct, per-pixel flow).
 
+In a program without control flow, the words after the last derivative or such read feed
+none, so they carry `.skipinv` again, as the epilogue does. With control flow the whole program
+stays without it: a loop can carry a later value back to the read, and a branch takes its
+condition in every pixel.
+
 The encoders' fixed forms (the fetch and its address arithmetic) are emitted
 with `.skipinv` and lose it there (`sgx535_use_run_invalid`): an instruction
 whose result reaches a gradient has to run in the invalid pixels too, and the
@@ -460,8 +483,8 @@ task-uniform branch may take their value.
 So a branch condition that reads a fetched dword (a condition's dword that does
 not fit the registers, also where the other SA words leave none, or an indexed
 uniform the selects cannot hold) marks its fetches (`FETCH` imm 1), and the
-backend then runs the whole program without `.skipinv` (`fetch_condition`). The
-same holds for a quad program's fetches.
+backend then runs the whole program without `.skipinv` (`fetch_condition`). A
+quad program's fetches run there too, up to its last derivative or sample.
 
 These forms are taken only where the program was refused before: the adapter
 first tries the selects over the array, then, where those are refused or do not compile, fetches in
@@ -758,7 +781,12 @@ needs no F32:
 - the sum of two;
 - a product of up to three sources times a scale of 1, 2, 4 or 8
   (GL_COMBINE's RGB_SCALE and ALPHA_SCALE, clamped after the scale;
-  R, G and B alike).
+  R, G and B alike);
+- a [blend](#blends-of-sources) of two sources by a third.
+
+One factor of an unscaled product may be a source's alpha in R, G and B: a mask's texel, or a colour
+times its own alpha. A discard and the arithmetic of a texture coordinate stay F32
+beside the colour's bytes ([byte sources](#byte-sources)).
 
 `color_word` gives one `sop2` (or `mov`) that the epilogue completes
 with its destination, `o0`, or `pa0` before a blend, mask or `atst8`
@@ -786,30 +814,57 @@ source, for example texel x lightmap x 8 plus a second texel with a uniform
 alpha) compiles F32 and marks `alpha_dead_bytes`.
 
 A draw whose epilogue never reads the alpha (`sgx535_fs_alpha_dead`: no
-alpha test, blend, logic op or stencil-erratum object, and an RGB8
-target or a colour mask without alpha) then takes a second body under
-key `alpha_dead`. There the alpha is R's term, its half never doubled.
+alpha test, logic op, stencil-erratum object or blend whose colour factors take
+the source's alpha, and an RGB8 target or a colour mask without alpha) then
+takes a second body under key `alpha_dead`. There the alpha is R's term, its
+half never doubled.
 
-A straight-line program with arithmetic or texel lanes only COLOR0's alpha reads marks
-`alpha_values`, and a draw of it that writes colour takes that body too where it has fewer
-instructions.
+A straight-line program marks `alpha_values` when only COLOR0's alpha reads
+some of its arithmetic or texel lanes, or when its byte colour is two `sop2` or
+fogged, where the alpha may cost one of its own. A draw of it that writes colour takes that body
+too where the body and its colour (`sgx535_fs_color_instructions`) have fewer
+instructions. For example, a texel x lightmap whose alpha is the current colour's takes one `sop2`
+in place of two.
 
 Under key `alpha_dead` the backend turns those values into dead constants and the alpha into 1.0
 before it analyses the program (`drop_alpha` in `fs_emit.c`): no code, temporary or constant for
-them, and an X8 target's X byte stays 0xff.
+them.
+
+An X8 target's X byte then holds that 1.0 or R's term, as it holds any value after a clear. No
+reader takes it for an alpha: the epilogue blends with a destination alpha of one
+(`substitute` in `fs_epilogue.c`), an X8 view returns 1.0, a readback of an RGB buffer gives one,
+and X and the display take a depth-24 pixmap as XRGB. A dma-buf exported as X8 and
+imported as ARGB would show it.
 
 A texture read stays while another channel of it is read; a program with control flow or VARs keeps
 its alpha. Only the alpha is dropped; a colour mask without R, G or B keeps those channels' code.
 
-Where that body or its variant refuses, the draw keeps the F32 one. A
-colour with a byte form keeps it under that key, its alpha 1.0 where
-only the alpha read its values.
+Where that body or its variant refuses, the draw keeps the F32 one. A colour
+that is one source outside fog keeps its byte form under that key, its alpha 1.0
+where only the alpha read its values.
 
 The driver compiles that body once for each ordinary one and keeps the answer with it
 (`body_dead` in `poulsback_fragment.c`): the shorter body, or that there is none. It takes none of
 the program's four body slots, and goes with its ordinary body when another state takes the slot.
 How to check: `poulsback-fragment-bodies` (the choice for every state, the searches and compiles of
 a draw).
+
+#### Blends of sources
+
+`blend_term` in `fs_emit.c` multiplies a channel out into products of sources and matches the sum,
+so the nesting does not matter: `x + w (y - x)`, `x (1 - w) + y w` and `y w + (x - x w)` are one
+colour. It takes X and Y, each times 1, the weight W or 1 - W, with at least one of them weighted:
+GL_DECAL, `mix()`, a texel over another (`y + x (1 - w)`), or `x (1 - w)` alone. W is a source's
+channel, or its alpha in R, G and B.
+
+| Weight | Form |
+| --- | --- |
+| X's or Y's own | one `sop2` |
+| a third source's alpha, or a scalar uniform | two (`byte_weighted`): the first moves X's colour and W into one temporary, the second blends that with Y by the temporary's alpha. X and Y are either way round; the temporary has lost X's alpha, so the colour's alpha must be unread or need no more than W and Y |
+
+Either rounds once, so the bytes are the F32 program's on every pair of X and Y
+(`color_word_shapes`). A blend whose alpha is another sum of three sources stays F32 unless a draw
+leaves the [alpha unread](#dead-alpha).
 
 #### GL_ADD after MODULATE
 
@@ -825,9 +880,8 @@ value on bytes, within one step of the F32 program.
 
 For example, a texel x COL0 x 2 with a second texel added takes 2 instructions
 in place of 35, and 3 PA in place of 6.
-Under a key whose colour is F32 (unpacked), a third source or a scale of
-4 or 8 keeps the F32 program; the draw's packed-COL0 key (below) takes
-the chained ADD form.
+Under a key whose colour is F32 (unpacked) the body packs it into a temporary
+before the two `sop2`s of a chain; a scale of 4 or 8 keeps the F32 program.
 
 A product's factor that the view reads as 1 (an RGB texture's alpha,
 B8G8R8X8) is no factor, so those programs keep the byte forms.
@@ -837,14 +891,16 @@ B8G8R8X8) is no factor, so those programs keep the byte forms.
 Sources are:
 
 - a direct U8X4 read with no swizzle, compare or decode (its texel dword
-  holds the channels' bytes);
-- the same read of a container (`dword_read` in `fs_emit.c`): USE maps the
-  iterated coordinates and reads, and the texel is that dword in a temporary,
-  which the epilogue keeps (`color_temps`). Not a read with a bias in the
-  shader, one at computed coordinates or one of a texel that USE decodes; a
-  sampler's bias and a LOD clamp that cuts the view leave it a source;
+  holds the channels' bytes), whose alpha may also stand in R, G and B;
+- the same read made in USE (`dword_read` in `fs_emit.c`): a container, coordinates the shader
+  computes, a bias or a LOD. The texel is the unit's dword in a temporary, which the epilogue keeps
+  (`color_temps`). Not a texel that USE decodes, filters or weights with a border. A texel of one
+  or two bytes (L8, A8, I8, L8A8) does not hold the four channels in their places and stays F32,
+  read either way;
 - a packed colour;
-- an F32 colour the key's `unorm` marks, which the epilogue packs first;
+- an F32 varying of four values the key's `unorm` marks, which is packed first. Alone it is
+  a source only under fog, whose blend needs its bytes (smooth shading: 6 instructions with LINEAR
+  fog);
 - a vec4 uniform the key's `unorm_uniform` names
   (`sgx535_fs_color_uniform`; Mesa's fixed-function colour without a
   colour array is one);
@@ -868,6 +924,11 @@ one dword and uploads its byte four times
 (`SGX535_FS_CONSTANT_UNIFORM_U8X1`). It is the same `sop2` as the
 vec4's, pixel for pixel the F32 program's on every alpha and texel byte.
 
+A discard or a read in USE needs F32 statements. `color_bytes` closes the set of those they read
+(`close_need`) and emits it alone, in the program's order, before the colour's `sop2`s. It is a part
+of what the F32 program emits, so a body that has no room for it has none for that one either.
+Control flow, and a discard under fog, keep the whole program F32.
+
 The factors are the blend's: a product is `s2`/`s2a` against `zero`, a
 source alone or a sum `zero.comp` (ONE). GL_REPLACE is
 `mov.end o0, pa0`; GL_MODULATE one `sop2` (three instructions with an
@@ -879,9 +940,9 @@ One `sop2` rounds `c t / 255` once, which is exact for byte inputs and within
 one step of the F32 program for an F32 colour. Measured on GMA 500 for every
 `sop2` selector and op on random bytes.
 
-The same bounds hold for a container's texel, by the host test
-`color_word_container` and not measured on a board: the coordinates, the
-read and the texel are the F32 program's bit for bit. What the rounding
+The same bounds hold for a texel that USE reads, by the host tests
+`color_word_container` and `color_word_statements` and not measured on a
+board: the coordinates, the read and the texel are the F32 program's bit for bit. What the rounding
 makes of a pixel is the same for a direct read and a container's. Beside
 the F32 program, in steps of 255:
 
@@ -907,13 +968,17 @@ Gallium marks `unorm`:
   colour at the framebuffer's precision);
 - a varying of four components that the vertex program copies unchanged
   from an attribute of four normalized bytes, RGBA or BGRA
-  (`poulsback_vertex_shader_passed`). GL gives such a varying no reduced
+  (`poulsback_vertex_shader_passed`), where COLOR0 reads it through sums,
+  products and clamps alone, each channel its own component or the alpha
+  (`sgx535_fs_color_varyings`). GL gives such a varying no reduced
   precision, but its values lie in [0, 1], so the program's result keeps the
-  bounds above: one step for a product, two for a blended pixel, and more
-  under fog, an alpha test or a logic op. The attribute's format is the bound
-  vertex elements', so one program can hold both forms. A varying that is a
-  texture coordinate, is flat or carries another output in its fourth
-  component stays F32.
+  bounds above: one step for a product or a blend of sources, two for a chain
+  of two or for a product that the epilogue blends, and more for a blended
+  chain, under fog, an alpha test or a logic op. The attribute's format is the
+  bound vertex elements', so one program can hold both forms; the context works
+  the mask out when a vertex program or vertex elements are bound. A varying that is a texture
+  coordinate, is flat or carries another output in its fourth component stays
+  F32.
 
 The mark refuses no program: a colour without a byte form is compiled in F32
 under the same key. Each form is a body of its own among the four a program
@@ -928,9 +993,9 @@ order, which the read-backs of the packed forms below agree with. It
 takes no TC slot: later varyings iterate from one TC lower
 (`sgx535_fs_tc`).
 
-The draw packs COL0 when all of these hold:
+The draw packs a smooth COL0 when all of these hold:
 
-- the colour is clamped, smooth and the first varying;
+- the colour is clamped and the first varying;
 - every other issue of the body is a texture read (the layouts measured on GMA 500:
   a smooth V0, texture reads and the alpha test's ZABS each right after the
   one before);
@@ -953,9 +1018,23 @@ The vertex program and its outputs stay as they are, since the colour
 already follows POSITION; the writer names those four outputs BASE and
 the coordinates after them TC0 up.
 
-A flat colour stays F32: where the issue after a flat V0 (`0x09c0a00f`) lands is
-not known. On GMA 500 a texel read two dwords on was right after a flat V0 and
-wrong after a smooth one.
+A flat colour packs only as the draw's one issue (`0x09c0a00f`: V0 at the
+provoking vertex, four bytes, one PA), of filled triangles: where the issue after a flat V0 lands
+is not known. On GMA 500 a texel read two dwords on was right after a flat V0 and
+wrong after a smooth one. So a flat COL0 beside a texture read, another varying,
+`gl_FragCoord`, a discard, the alpha test or the stencil punch-through (their
+ZABS) stays F32, as do lines and points.
+
+Alone it is the pixel, because nothing interpolates it: V0 converts the
+provoking vertex's colour to the nearest byte
+([iterators](../../hardware/shaders.md#iterators-and-texture-issues)), as
+`PCKU8F32` does. By that rule the two are equal for an unlit colour attribute of
+bytes or shorts, whose c x 255 stays at least 1/514 from a half. A float or lit
+colour may differ by one step where c x 255 is a half (c = 0.5) or within an F32
+rounding of one: which way V0 rounds a tie is not measured. As the only issue a
+flat V0 gave every byte value in each channel exactly, and one of the two
+neighbours at the halves, on GMA 500 and GMA 600.
+COL0 alone then takes one `mov` instead of two packs, and one PA instead of four.
 
 ### GL's fog in bytes
 

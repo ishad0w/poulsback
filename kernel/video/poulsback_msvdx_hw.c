@@ -839,11 +839,11 @@ int poulsback_msvdx_hw_suspend(struct drm_device *dev, struct poulsback_msvdx_hw
 	if (reset_ret)
 		return reset_ret;
 	hw_wr(hw, MSVDX_MAN_CLK_ENABLE, 0);
-	pwr_ret = psb_msvdx_power(dev, false);
-	if (pwr_ret)
-		return POULSBACK_ERRSITE(pwr_ret);
+	/* From the request on the island may be off, also when it reports a failure: no MMIO, the
+	 * HOLD's interrupt mask included. */
 	hw->power_on = false;
-	return 0;
+	pwr_ret = psb_msvdx_power(dev, false);
+	return pwr_ret ? POULSBACK_ERRSITE(pwr_ret) : 0;
 }
 
 void poulsback_msvdx_hw_unmap(struct drm_device *dev, struct poulsback_msvdx_hw *hw, bool wedged)

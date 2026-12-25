@@ -9,6 +9,7 @@
 #ifndef POULSBACK_SGX535_FS_H
 #define POULSBACK_SGX535_FS_H
 #include "sgx535_loop_budget.h"
+#include "sgx535_pixel_pds.h"
 #include "sgx535_use_encode.h"
 #include <stdbool.h>
 
@@ -23,7 +24,7 @@
 #define SGX535_FS_MAX_STRIDE_LEVELS 12u /* of a 2048-sided chain */
 #define SGX535_FS_MAX_CUBE_LEVELS 11u   /* of a padded cube's chain (2047-sided) */
 #define SGX535_FS_MAX_VOLUME_LEVELS 8u  /* of a padded volume's chain (128 texels on an axis) */
-#define SGX535_FS_MAX_ITERATIONS 24u
+#define SGX535_FS_MAX_ITERATIONS SGX535_PIXEL_PDS_MAX_ITERATIONS
 #define SGX535_FS_TEMPS 64u
 #define SGX535_FS_MAX_DEPTH 32u          /* nested IF and loops */
 #define SGX535_FS_MAX_MEMORY_WORDS 4096u /* a program's read-only arrays, in F32 dwords */
@@ -117,6 +118,7 @@ struct sgx535_fs_instruction {
     uint8_t comp;   /* INPUT, TEXC component; TEX form */
     uint8_t dim;    /* TEX: coordinates, 1-3 */
     uint8_t mod[4]; /* per source: SGX535_USE_NEG | SGX535_USE_ABS */
+    uint8_t use;    /* the backend's: a TEX the pixel PDS has no issue left for */
     uint16_t index;
     uint16_t src[4];
     uint32_t imm;
@@ -316,10 +318,10 @@ enum { SGX535_FS_PACKED_V0 = 10, SGX535_FS_PACKED_V1 = 11 };
 struct sgx535_fs_key {
     struct sgx535_fs_varying varying[SGX535_FS_MAX_VARYINGS];
     struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS];
-    /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, the product within
-     * one step of the F32 one before the epilogue: a clamped GL colour, whose precision is the
-     * framebuffer's (GL 2.1 2.14.9), or an attribute of four normalized bytes that the vertex
-     * program passes unchanged. */
+    /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, a product or a blend
+     * within one step of the F32 one before the epilogue, a chain of two within two: a clamped GL
+     * colour, whose precision is the framebuffer's (GL 2.1 2.14.9), or an attribute of four
+     * normalized bytes that the vertex program passes unchanged. */
     uint16_t unorm;
     /* 1 + the first of four constant-buffer dwords (sgx535_fs_color_uniform), else 0. The draw
      * holds the values of unorm_channels in [0, 1], so they may feed COLOR0 as bytes
@@ -347,7 +349,15 @@ struct sgx535_fs_key {
     /* 1: the target stands at a window column other than 0, so gl_FragCoord.x adds
      * SGX535_FS_CONSTANT_FRAG_X (docs/internals/mesa/frames.md#wide-window-stage). */
     uint8_t frag_origin;
+    /* 1: the body leaves an issue free for the link's ZABS. A body that discards does so itself. */
+    uint8_t zabs;
 };
+/* Whether the pixel PDS takes ISSUES iterations, READS of them its own texture reads. */
+static inline bool sgx535_fs_issues_fit(uint32_t issues, uint32_t reads)
+{
+    return issues <= SGX535_FS_MAX_ITERATIONS &&
+           1u + issues + reads <= SGX535_PIXEL_PDS_MAX_OUTPUTS;
+}
 /* The texture-coordinate slot varying V iterates from. One packed from the colour (V0, V1) takes no
  * slot, so the later ones move down. */
 static inline uint32_t sgx535_fs_tc(const struct sgx535_fs_key *k, uint32_t v)
@@ -516,7 +526,8 @@ struct sgx535_fs_program {
     struct sgx535_use_instruction color_double[2];
     /* An F32 colour that has a byte form under key alpha_dead */
     uint8_t alpha_dead_bytes;
-    /* A straight-line program with values that key alpha_dead would drop */
+    /* A straight-line program with values that key alpha_dead would drop, or a byte form whose
+     * alpha may cost a SOP2 of its own */
     uint8_t alpha_values;
     /* GL's fog (key unorm_fog): fog_src's bytes hold the fog colour's R, G and B and the factor in
      * the alpha, by which the epilogue blends the colour word with it; the alpha stays the colour
@@ -540,6 +551,9 @@ enum sgx535_fs_status sgx535_fs_varying_flow(const struct sgx535_fs_instruction 
 #define SGX535_FS_UNIFORM_SCALAR 16u
 int32_t sgx535_fs_color_uniform(const struct sgx535_fs_instruction *, uint32_t count,
                                 uint8_t *channels);
+/* The varyings that COLOR0 reads through sums, products and clamps alone, each channel its own
+ * component or the alpha: those whose bytes a byte form may take (key unorm). */
+uint16_t sgx535_fs_color_varyings(const struct sgx535_fs_instruction *, uint32_t count);
 /* The float uniform dwords whose +0.0 removes a product exactly, bit by bit those of key
  * zero_uniforms; returns their count
  * (docs/internals/compiler/fragment.md#zero-uniform-products). */
@@ -722,6 +736,8 @@ struct sgx535_fs_epilogue_key {
 };
 /* A zero colour mask, the logic op NOOP, or the blend ZERO, ONE with the add equation. */
 bool sgx535_fs_epilogue_no_color(const struct sgx535_fs_epilogue_key *key);
+/* The instructions an opaque link adds to PROGRAM's body for COLOR0, but for a pack's moves. */
+uint32_t sgx535_fs_color_instructions(const struct sgx535_fs_program *program);
 /* Whether KEY never reads COLOR0's alpha (sgx535_fs_key alpha_dead). */
 bool sgx535_fs_alpha_dead(const struct sgx535_fs_epilogue_key *key);
 /* The value of SGX535_FS_CONSTANT_EPILOGUE. */
@@ -737,7 +753,7 @@ struct sgx535_fs_variant {
     uint32_t words[SGX535_FS_MAX_WORDS + 2u * SGX535_FS_MAX_EPILOGUE];
     uint32_t instruction_count, temps, primary;
     uint32_t iteration_count, constant_count;
-    struct sgx535_fs_iteration iteration[SGX535_FS_MAX_ITERATIONS + 1u];
+    struct sgx535_fs_iteration iteration[SGX535_FS_MAX_ITERATIONS];
     struct sgx535_fs_constant constant[SGX535_FS_MAX_CONSTANTS];
     /* ISPA 27:25: 0 opaque, 1 translucent, 2 translucent punch-through, 4 fast
      * punch-through, 5 depth feedback */
@@ -754,6 +770,8 @@ struct sgx535_fs_variant {
     uint8_t two_face;   /* the key's bit took effect */
     const char *reason;
 };
+/* Whether PROGRAM leaves the pixel PDS an issue for a visibility test's ZABS. */
+bool sgx535_fs_zabs_fits(const struct sgx535_fs_program *program);
 /* The body followed by the epilogue for KEY, with its pixel PDS issues and SA layout. */
 enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *,
                                      const struct sgx535_fs_epilogue_key *,

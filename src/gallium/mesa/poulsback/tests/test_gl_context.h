@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 /* A GL context of the locked Mesa without a window, for the fixtures that drive the driver through
- * GL (test_disk_cache.c and test_row_uploads.c). The includer defines CHECK first. */
+ * GL (test_bitmaps.c, test_disk_cache.c and test_row_uploads.c). The includer defines CHECK
+ * first. */
 #ifndef POULSBACK_TEST_GL_CONTEXT_H
 #define POULSBACK_TEST_GL_CONTEXT_H
 #include "frontend/api.h"

@@ -219,7 +219,6 @@ void fake_loop_truncated(const char *program);
 #undef poulsback_vertex_shader_tc_input
 #undef poulsback_vertex_shader_invariant
 #undef poulsback_vertex_shader_flat_inputs
-#undef poulsback_vertex_shader_passed
 #undef poulsback_vertex_shader_position_input
 #undef poulsback_vertex_shader_program_biased
 #undef poulsback_sampler_binding_peek
@@ -260,8 +259,9 @@ static int over_error;
 static struct {
     uint32_t draws, count[64], value[1u << 17];
     int32_t bias[64];
-    float blend[64];      /* the context's blend colour (red) when the draw was made */
-    uint64_t program[64]; /* the vertex program's identity */
+    float blend[64];        /* the context's blend colour (red) when the draw was made */
+    uint64_t program[64];   /* the vertex program's identity */
+    uint32_t constants[64]; /* the name of its constants */
     /* the fragment program's identity, its ISPA pass type (8: none) and whether one of its SA
      * words is 3.0 (fold_draws' int uniform, uploaded) */
     uint64_t fragment[64];
@@ -416,6 +416,7 @@ int fake_draw_gpu(struct poulsback_ws_render *r, const poulsback_frame_shape *sh
         got.want[got.draws] |= want_word && f->constants[k] == want_word;
     }
     got.program[got.draws] = g->program ? g->program->id : 0;
+    got.constants[got.draws] = g->constants_serial;
     got.bias[got.draws] = element_bias;
     got.cover[got.draws] = load_cover == 1;
     got.count[got.draws++] = g->count;
@@ -538,7 +539,7 @@ fake_vs_program_biased(struct poulsback_vertex_shader *vs,
                        const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
                        const struct poulsback_vertex_bias *bias)
 {
-    static struct poulsback_frame_gpu_program plain = {.id = 1};
+    static struct poulsback_frame_gpu_program plain = {.id = 1, .uniform = true};
     static const struct poulsback_frame_gpu_program program = {.id = 2};
     (void)vs, (void)components, (void)tc, (void)tc_count, (void)clip_planes, (void)forms;
     plain.instruction_count = plain_instructions;
@@ -770,6 +771,12 @@ int fake_render_create(struct pipe_screen *s, struct poulsback_ws_render **rende
 /* ---- a context with a real constant-colour fragment program ---- */
 static struct pipe_screen screen = {.caps.packed_uniforms = true};
 static struct state states[STATE_KINDS];
+/* The bound elements of normalized bytes, as a bind of such elements leaves the context. */
+static void byte_elements(struct poulsback_context *c, uint32_t unorm8)
+{
+    c->bound[ELEMENTS]->u.ve.unorm8 = unorm8;
+    keep_vertex_unorm(c);
+}
 static struct pipe_resource colour_image = {.format = PIPE_FORMAT_B8G8R8A8_UNORM};
 
 static struct poulsback_context *context(nir_shader **nir)
@@ -837,6 +844,92 @@ static void same_as_alone(struct poulsback_context *c, const struct pipe_draw_in
     for (uint32_t k = 0; k < got.draws; ++k)
         alone += got.count[k];
     CHECK(got.draws == n_draws && alone == total && !memcmp(values, got.value, total * 4u));
+}
+
+/* A draw's vertex constants are named by the uniforms' change count where they are the uniforms'
+ * alone. */
+static void constant_names(struct poulsback_context *c)
+{
+    float words[4] = {1, 2, 3, 4};
+    const struct pipe_constant_buffer b = {.user_buffer = words, .buffer_size = sizeof(words)};
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES};
+    const struct pipe_draw_start_count_bias triangle = {.count = 3};
+    static struct sgx535_vertex_nir_program p = {
+        .constant = {{SGX535_VERTEX_RESERVED}, {SGX535_VERTEX_WORD, 3}, {SGX535_VERTEX_LITERAL}},
+        .constant_count = 3};
+    CHECK(uniform_constants(&p));
+    p.constant[1].kind = SGX535_VERTEX_INTEGER;
+    CHECK(uniform_constants(&p));
+    for (uint32_t kind = SGX535_VERTEX_CB0_MASK; kind <= SGX535_VERTEX_STATE; kind++) {
+        p.constant[1].kind = kind;
+        CHECK(!uniform_constants(&p));
+    }
+    reset(c);
+    for (unsigned i = 0; i < 4; i++) { /* words set, sent again, changed in place, sent again */
+        words[2] = i < 2 ? 3 : 5;
+        constants(&c->base, MESA_SHADER_VERTEX, 0, &b);
+        CHECK(!memcmp(c->constant[0].data, words, sizeof(words)));
+        draw_call(c, &info, &triangle, 1);
+    }
+    CHECK(got.constants[0] && got.constants[1] == got.constants[0] &&
+          got.constants[2] == got.constants[0] + 1u && got.constants[3] == got.constants[2]);
+    constants(&c->base, MESA_SHADER_VERTEX, 0, NULL);
+}
+
+/* Two sets of state objects in turn keep their packed state; another set, any other change of the
+ * state and a deleted object, whose address a new one may take, do not. */
+static void packed_states(void)
+{
+    struct poulsback_context *c = calloc(1, sizeof(*c));
+    CHECK(c);
+    list_inithead(&c->states);
+    c->fb.width = c->fb.height = 64;
+    c->fb.nr_cbufs = 1;
+    c->fb.cbufs[0] = (struct pipe_surface){.texture = &colour_image, .format = colour_image.format};
+    void *blend[3];
+    for (unsigned i = 0; i < 3; i++) {
+        const struct pipe_blend_state b = {.rt[0].colormask = (unsigned char)(PIPE_MASK_RGBA - i)};
+        blend[i] = create_blend(&c->base, &b);
+    }
+    bind_raster(&c->base, create_raster(&c->base, &states[RASTER].u.raster));
+    bind_depth(&c->base, create_depth(&c->base, &states[DEPTH].u.depth));
+    const struct {
+        unsigned blend; /* bound for the step */
+        bool colour, delete;
+        bool kept;
+    } step[] = {{0},
+                {1},
+                {0, .kept = true},
+                {1, .kept = true},
+                {2},
+                {1, .kept = true},
+                {0},
+                {1, .kept = true},
+                {1, .colour = true},
+                {1, .kept = true},
+                {1, .delete = true}};
+    const struct pipe_blend_color colour = {{0.5f}};
+    for (unsigned i = 0; i < ARRAY_SIZE(step); i++) {
+        bind_blend(&c->base, blend[step[i].blend]);
+        if (step[i].colour)
+            blend_color(&c->base, &colour);
+        if (step[i].delete)
+            delete_blend(&c->base, blend[0]);
+        struct poulsback_fragment_state *s =
+            (struct poulsback_fragment_state *)poulsback_context_fragment_state(c, false);
+        CHECK(s && s->key.colormask == PIPE_MASK_RGBA - step[i].blend);
+        CHECK((s->height == 1234u) == step[i].kept);
+        s->height = 1234u; /* the mark of a packed state that is taken again */
+    }
+    bind_blend(&c->base, NULL);
+    delete_blend(&c->base, blend[1]);
+    delete_blend(&c->base, blend[2]);
+    delete_raster(&c->base, c->bound[RASTER]);
+    delete_depth(&c->base, c->bound[DEPTH]);
+    bind_raster(&c->base, NULL);
+    bind_depth(&c->base, NULL);
+    CHECK(!c->error && list_is_empty(&c->states));
+    free(c);
 }
 
 /* ---- the open draw: the draw_vbo calls of one state generation as one call ---- */
@@ -1271,6 +1364,18 @@ static void open_user(struct poulsback_context *c)
     CHECK(got.draws == 1 && c->open.count == 1 && c->open.user);
     hook(c);
     CHECK(got.draws == 2 && !c->open.count);
+
+    /* rows 64 MiB apart, 65 of which span 4 GiB: drawn at once, each from its own place */
+    c->bound[ELEMENTS]->u.ve.element[0].src_stride = 1u << 26;
+    static const struct pipe_draw_info points = {.mode = MESA_PRIM_POINTS, .instance_count = 1};
+    static struct pipe_draw_start_count_bias apart[65];
+    for (unsigned i = 0; i < ARRAY_SIZE(apart); i++)
+        apart[i].count = 1;
+    reset(c);
+    user_vb(c, a);
+    draw(&c->base, &points, 0, NULL, apart, ARRAY_SIZE(apart));
+    CHECK(got.draws && !c->open.count && !c->open.user && !c->error && !c->refusal);
+    c->bound[ELEMENTS]->u.ve.element[0].src_stride = 16;
 
     /* rows past the u16 indices' reach draw the open calls first and open again */
     /* calls of 4,096 rows (64 KiB copies, the most one call copies) join up to the rows limit;
@@ -3434,7 +3539,7 @@ static bool meeting_call(struct poulsback_context *c, float (*st)[2], bool withi
     const struct pipe_draw_start_count_bias d = {0, 6, 0};
     for (unsigned v = 0; v < 6; v++)
         st[v][0] = (float)(v % 2u), st[v][1] = v % 2u ? within ? 1.0f : 1.5f : 0.0f;
-    c->bound[ELEMENTS]->u.ve.unorm8 = bytes ? 1u << 2 : 0;
+    byte_elements(c, bytes ? 1u << 2 : 0);
     reset(c);
     drawn.count = 0; /* a draw that makes no program leaves none */
     box.biased_calls = 0;
@@ -3444,7 +3549,7 @@ static bool meeting_call(struct poulsback_context *c, float (*st)[2], bool withi
     draw_end(c, 0);
     states[FS].u.fs.skipped = NULL;
     c->refusal = NULL;
-    c->bound[ELEMENTS]->u.ve.unorm8 = 0;
+    byte_elements(c, 0);
     CHECK(got.draws == (drawn.count != 0));
     return got.draws;
 }
@@ -3762,7 +3867,7 @@ static void period_draws(struct poulsback_context *c)
     split_after_refused(c);
 
     /* each of the unit's own reads takes an iteration of the pixel PDS, USE's of one varying take
-     * one together: a call that only USE's fit is drawn with them */
+     * one together: those past the limit are plain reads by USE, still without its map */
     for (unsigned units = 3; units <= 8u; units++)
         for (unsigned varyings = 0; varyings <= 9u; varyings++) {
             struct poulsback_fragment *f = crowded_fragment(units, varyings);
@@ -3774,18 +3879,10 @@ static void period_draws(struct poulsback_context *c)
             const uint32_t instructions = got.instructions[0];
             draw_end(c, 0);
             CHECK(CALL(arrays, ONE(0, 6, 0)) && box.biased_calls == 1 && got.draws == 1);
-            CHECK(!c->refusal && !c->error && got.program[0] == (c->period_off ? 1u : 2u));
-            CHECK(c->period_off ? got.instructions[0] == instructions
-                                : got.instructions[0] < instructions);
-            CHECK(c->period_off == (units + varyings > 12u));
+            CHECK(!c->refusal && !c->error && !c->period_off && got.program[0] == 2u);
+            CHECK(got.instructions[0] < instructions);
             CHECK(box.metric[POULSBACK_METRICS_BOX_TAKEN] == units &&
-                  box.metric[POULSBACK_METRICS_BOX_DECLINED] == (c->period_off ? units : 0u));
-            draw_end(c, 0);
-            /* two operations: the first one's refusal is the only one */
-            CHECK(CALL(indexed, ONE(0, 6, 0), ONE(0, 6, 12)) && got.draws == 2 && !c->refusal);
-            CHECK(c->period_off == (units + varyings > 12u) && box.biased_calls == 1);
-            CHECK(box.metric[POULSBACK_METRICS_BOX_DECLINED] == (c->period_off ? units : 0u));
-            CHECK(got.program[0] == got.program[1] && got.program[0] == (c->period_off ? 1u : 2u));
+                  !box.metric[POULSBACK_METRICS_BOX_DECLINED]);
             draw_end(c, 0);
             poulsback_fragment_destroy(f);
         }
@@ -5119,7 +5216,8 @@ static void vertex_budget(struct poulsback_context *c)
  * exact route. */
 #define JOB_QUADS 64u
 static float job_xy[6u * JOB_QUADS][2];
-static void blend_over(struct poulsback_context *c, bool on)
+/* additive: the programs' alpha is 1.0, with which SRC_ALPHA, ONE_MINUS_SRC_ALPHA is an opaque draw */
+static void blend_add(struct poulsback_context *c, bool on)
 {
     struct pipe_blend_state *b = &c->bound[BLEND]->u.blend;
     b->rt[0].blend_enable = on;
@@ -5127,7 +5225,7 @@ static void blend_over(struct poulsback_context *c, bool on)
     b->rt[0].rgb_src_factor = b->rt[0].alpha_src_factor =
         on ? PIPE_BLENDFACTOR_SRC_ALPHA : PIPE_BLENDFACTOR_ONE;
     b->rt[0].rgb_dst_factor = b->rt[0].alpha_dst_factor =
-        on ? PIPE_BLENDFACTOR_INV_SRC_ALPHA : PIPE_BLENDFACTOR_ZERO;
+        on ? PIPE_BLENDFACTOR_ONE : PIPE_BLENDFACTOR_ZERO;
     c->state_serial++; /* the packed fragment state is cached per serial */
 }
 /* top-left rule: an edge from A to B (window y down, counter-clockwise inside) owns its pixel
@@ -5220,7 +5318,7 @@ static void job_split_rounded(struct poulsback_context *c)
     c->fb.width = 1280, c->fb.height = 800;
     c->viewport =
         (struct pipe_viewport_state){.scale = {640, 400, 0.5f}, .translate = {640, 400, 0.5f}};
-    blend_over(c, true);
+    blend_add(c, true);
     /* a straight program whose one full-target layer passes SGX535_LOOP_SUMMED (charged) but not
      * SGX535_LOOP_BAND (one operation) */
     struct poulsback_fragment *heavy = budget_program(57, BUDGET_STRAIGHT, 0, &nir);
@@ -5286,7 +5384,7 @@ static void job_split_rounded(struct poulsback_context *c)
     c->state_serial++;
     poulsback_fragment_destroy(heavy);
     ralloc_free(nir);
-    blend_over(c, false);
+    blend_add(c, false);
     budget_ctx = NULL;
     position_input = -1;
     states[ELEMENTS] = elements_was;
@@ -5312,10 +5410,10 @@ int main(void)
     same_as_alone(c, &polygons, calls, 6, 5);
     /* the outputs that are byte attributes follow the bound elements, draw by draw */
     CHECK(!drawn_unorm);
-    c->bound[ELEMENTS]->u.ve.unorm8 = 2u;
+    byte_elements(c, 2u);
     draw_call(c, &polygons, calls, 1);
     CHECK(drawn_unorm == UINT64_C(2) << VARYING_SLOT_VAR0);
-    c->bound[ELEMENTS]->u.ve.unorm8 = 0;
+    byte_elements(c, 0);
     draw_call(c, &polygons, calls, 1);
     CHECK(!drawn_unorm);
 
@@ -5377,6 +5475,8 @@ int main(void)
     draw_call(c, &polygons, four, 1);
     CHECK(flushes == 2 && frame_draws == 1401);
 
+    constant_names(c);
+    packed_states();
     open_draws(c);
     open_rebinds(c);
     open_user(c);

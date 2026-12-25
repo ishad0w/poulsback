@@ -1037,7 +1037,8 @@ static struct poulsback_vertex_shader *texcoord_program(bool own_w)
 }
 /* The kept mask follows every state it is made from: a draw after a bind of the vertex program,
  * the fragment program or the vertex elements asks again, a bind of another state does not, and a
- * second context has its own. */
+ * second context has its own. So does the mask of the outputs that pass byte elements, but for the
+ * fragment program. */
 static void unproj_kept(void)
 {
     static struct state vs[2], fs[2], ve[2], blend;
@@ -1052,6 +1053,7 @@ static void unproj_kept(void)
         ve[i].u.ve.count = 2;
         ve[i].u.ve.components[0] = 4;
         ve[i].u.ve.components[1] = i ? 4 : 2; /* two components: w is one */
+        ve[i].u.ve.unorm8 = i ? 2u : 0;
     }
     own_state(c, &blend, BLEND);
     CHECK(!unproj_mask(c)); /* nothing bound */
@@ -1061,10 +1063,18 @@ static void unproj_kept(void)
     CHECK(!c->unproj_known && unproj_mask(c) == 1u && c->unproj_known && unproj_mask(c) == 1u);
     poulsback_context_bind_state(c, &blend, BLEND);
     CHECK(c->unproj_known && !other->unproj_known && !unproj_mask(other));
+    CHECK(!c->vertex_unorm);
     poulsback_context_bind_state(c, &ve[1], ELEMENTS);
-    CHECK(!unproj_mask(c));
+    CHECK(!unproj_mask(c) && c->vertex_unorm == UINT64_C(1) << VARYING_SLOT_TEX0);
+    poulsback_context_bind_state(c, &vs[1], VS); /* its TEX0 takes w from another input */
+    CHECK(!c->vertex_unorm);
+    poulsback_context_bind_state(c, &vs[0], VS);
+    CHECK(c->vertex_unorm == UINT64_C(1) << VARYING_SLOT_TEX0 && !other->vertex_unorm);
+    poulsback_context_bind_state(c, NULL, VS);
+    CHECK(!c->vertex_unorm);
+    poulsback_context_bind_state(c, &vs[0], VS);
     poulsback_context_bind_state(c, &ve[0], ELEMENTS);
-    CHECK(unproj_mask(c) == 1u);
+    CHECK(unproj_mask(c) == 1u && !c->vertex_unorm);
     poulsback_context_bind_state(c, &vs[1], VS);
     CHECK(!unproj_mask(c));
     poulsback_context_bind_state(c, &vs[0], VS);

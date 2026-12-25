@@ -138,6 +138,11 @@ enum sgx535_use_status sgx535_use_fetch4(uint32_t *words, uint32_t dst, uint32_t
  * (docs/internals/compiler/fragment.md#invalid-instances). */
 void sgx535_use_run_invalid(uint32_t *words, uint32_t count);
 
+/* The end of the branchless COUNT instructions at WORDS, past the last sample or gradient, with
+ * .skipinv: nothing there needs a quad's invalid instances. Flow controls and limm keep their
+ * words. */
+void sgx535_use_skip_tail(uint32_t *words, uint32_t count);
+
 /* fetch4's first two instructions: the index as an unsigned integer in the low half of temporary
  * ADDR, masked by SA word MASK. */
 enum sgx535_use_status sgx535_use_index(uint32_t *words, uint32_t addr, uint32_t index_bank,

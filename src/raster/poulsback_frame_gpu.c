@@ -32,11 +32,17 @@ static int frame_bo(struct poulsback_frame_writer *w, uint32_t handle)
         return POULSBACK_REFUSED(-EINVAL);
     if (handle == w->pds.handle || handle == w->vertices.handle || handle == w->indices.handle)
         return 0;
+    uint16_t *slot = &w->extra_slot[handle % 16u];
+    if (*slot < w->extra_count && w->extra[*slot] == handle)
+        return 0;
     for (uint32_t i = w->extra_count; i--;)
-        if (w->extra[i] == handle)
+        if (w->extra[i] == handle) {
+            *slot = (uint16_t)i;
             return 0;
+        }
     if (w->extra_count == POULSBACK_FRAME_EXTRA_BOS)
         return -ENOSPC;
+    *slot = (uint16_t)w->extra_count;
     w->extra[w->extra_count++] = handle;
     return 0;
 }
@@ -941,7 +947,11 @@ static int draw_gpu(struct poulsback_frame_writer *w, const poulsback_frame_shap
                         part + 1u);
     for (uint32_t e = 0; e < d->element_count; e++)
         vpds.words[vpds.source_word[e]] = (uint32_t)d->element[e].address;
-    ret = secondary(w, d->constants, d->constant_count, nop, &sec_va, &sec_words);
+    if (d->constants_serial && d->constants_serial == w->secondary.serial &&
+        d->program->id == w->secondary.program)
+        sec_va = w->secondary.va, sec_words = w->secondary.data_words;
+    else
+        ret = secondary(w, d->constants, d->constant_count, nop, &sec_va, &sec_words);
     if (!ret)
         ret = gpu_pds(w, vpds.words, vpds.word_count, &vpds_va);
     if (!ret)
@@ -987,6 +997,8 @@ static int draw_gpu(struct poulsback_frame_writer *w, const poulsback_frame_shap
     }
     if (POULSBACK_SELFCHECK && !within_plan(w, 0))
         return POULSBACK_REFUSED(-EPROTO);
+    w->secondary.program = d->program->id, w->secondary.serial = d->constants_serial;
+    w->secondary.va = sec_va, w->secondary.data_words = sec_words;
     w->window_bytes += draw_ta_bytes(x);
     w->draw_count++;
     w->ta_samples |= d->texture_bo_count != 0;

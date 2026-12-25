@@ -153,6 +153,9 @@ int poulsback_engine_mask_ready(struct poulsback_engine *, uint32_t width, uint3
 /* The last submit's -EINVAL or -ENOENT came from the kernel, so it is a client error. Any other
  * -EINVAL is a broken invariant. */
 bool poulsback_engine_rejected(const struct poulsback_engine *);
+/* The BOs that the last published frame job names. */
+const struct poulsback_submit_bo *poulsback_engine_job_bos(const struct poulsback_engine *,
+                                                           uint32_t *count);
 /* What the last submit decided, for the caller's metrics: 0 when it was refused earlier. A
  * resubmission reports what its refused submit decided. REGION and ZFREE were asked for; with
  * REGION_WHOLE and ZFREE_KEPT they were not granted. */

@@ -1901,9 +1901,8 @@ static void check_split_pairs()
     remove_pair(directory);
 }
 
-/* The split's limits (fs_nir.c split_pairs): a free slot (TC0-9) and, to stay inside the iteration
- * table, slots + 2 + every texture read <= 24. One shape just inside each bound splits; beyond the
- * iteration bound the shader keeps its slots. (A ten-slot shape through the GLSL linker, where the
+/* The split's limit (fs_nir.c split_pairs) is a free slot (TC0-9), not the number of reads: the
+ * backend leaves the ones past the pixel PDS's twelve iterations to the USE. (A ten-slot shape through the GLSL linker, where the
  * free-slot guard refuses, could not be built reliably: the linker folds the extra colour and fog
  * varyings into the pair's slot.) */
 static void check_split_limits()
@@ -1953,7 +1952,7 @@ static void check_split_limits()
     }
     assert(count == 10 && split == 1);
     lift_varying_limit = false;
-    /* iteration bound: slots + 2 + reads <= 24 splits (2 slots, 18 reads) */
+    /* 18 reads, then 26 */
     compile_pair(directory, 120, vertex_reads, reads_few.c_str(), ir, body);
     count = 0, split = 0;
     for (unsigned s = 0; s < SGX535_FS_MAX_VARYINGS; s++) {
@@ -1961,14 +1960,13 @@ static void check_split_limits()
         split += ir.varying_component[s] != 0;
     }
     assert(count == 3 && split == 1);
-    /* ... and beyond it (2 slots, 34 reads) the shader keeps its slots */
     compile_pair(directory, 120, vertex_reads, reads_many.c_str(), ir, body);
     count = 0, split = 0;
     for (unsigned s = 0; s < SGX535_FS_MAX_VARYINGS; s++) {
         count += ir.key.varying[s].components != 0;
         split += ir.varying_component[s] != 0;
     }
-    assert(count == 2 && !split);
+    assert(count == 3 && split == 1);
     remove_pair(directory);
 }
 
