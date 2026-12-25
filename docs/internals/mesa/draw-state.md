@@ -965,7 +965,8 @@ that snapshot, the one the upload reads:
 - a float's bits being +0.0, so −0.0 and other values keep that dword read.
 
 The draw's every reader of its program (binding, texture capture, box and bias
-units, the vertex link's texture coordinates) sees the variant until `draw_end`.
+units, the vertex link's texture coordinates) sees the variant until `draw_end`, or until the call
+is drawn again with the program ([below](#cache-and-compile-budget)).
 
 Exceptions:
 
@@ -985,13 +986,30 @@ A miss compiles (a NIR clone, the fold, the adapter, the backend; off the per-dr
 when the program's budget admits it: one compile per frame (the open frame's number), from a
 bucket of 16 tokens that regains one every 64 frames (`FOLD_TOKENS`, `FOLD_REFILL`).
 
-Otherwise, and for a variant the backend refuses (a subset of a program it took; traced, never
-skipped), the draw runs the program, counted as `fs_fold_generic`.
+Otherwise the draw runs the program, counted as `fs_fold_generic`. It is skipped only where the
+backend refuses the program too, with the program's reason.
+
+A variant can be refused (traced) at two points:
+
+- When it is made. Its slot keeps the key without a variant.
+- At its draw, as the backend compiles the body only then. The body alone can be too long
+  (`code size`), or it fits until the texture's form and the blend add words and instructions to it
+  (`constants`, `code size`). When nothing of the call is drawn yet, the call is drawn again with
+  the program (`call_redrawn`). Once the program has drawn, the slot gives up the variant.
+
+In both cases later draws of that key run the program at once, with no compile and no second
+attempt, until the slot goes to another key. Where the program was refused as well, the variant
+stays: another texture or blend may let it draw.
 
 Consequences:
 
 - A key that changes on every draw costs at most one compile a frame and
   16 + W/64 over W frames.
+- A program that the backend refuses can still have variants that draw. Its draws are skipped
+  where no variant draws: refused too, not yet compiled, or more keys in use than slots.
+- A variant that draws with one texture form and is refused with another is given up for both. It is
+  then also missing in a state where it would draw and the backend refuses the program: such a draw
+  is skipped. No program is known to have such a state.
 - A client whose keys settle, as a map's do, is back on variants within 16 × 64
   frames.
 - QuakeSpasm's world keys six dwords, and a frame's mix (alpha test and

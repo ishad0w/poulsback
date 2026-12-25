@@ -1263,43 +1263,204 @@ static float loop_bodies(const struct sgx535_fs_nir &ir, const struct sgx535_fs_
     assert(ran);
     return operand(&sim, 0, body.color[0]);
 }
+/* A loop the cap ends leaves with whole rounds: its values are those of the rounds the cap let run,
+ * at a cap of 0 those from before it, whatever the temporaries held. Each program is compared with
+ * the same loops on the host, whose tops count as the cap does. */
+static void check_capped_values()
+{
+    static const char *const vertex =
+        "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n";
+    using Run = void (*)(int n, unsigned cap, float x, float y, float out[2]);
+    static const struct {
+        const char *fragment;
+        bool per_instance;
+        Run run;
+    } cases[] = {
+        /* two values handed on, each to the other */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, b = gl_TexCoord[0].y; "
+         "for (int i = 0; i < n; i++) { float t = a; a = b * 0.5; b = t + 0.25; } "
+         "gl_FragColor = vec4(a, b, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float b, float out[2]) {
+             unsigned top = 0;
+             for (int i = 0; ++top <= cap && i < n; i++) {
+                 const float t = a;
+                 a = b * 0.5f, b = t + 0.25f;
+             }
+             out[0] = a, out[1] = b;
+         }},
+        /* the condition at the round's end: the value behind the loop is the round's own */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x; int i = 0; "
+         "do { a = a * 0.5 + 0.25; i++; } while (i < n); "
+         "gl_FragColor = vec4(a, gl_TexCoord[0].y, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float b, float out[2]) {
+             unsigned top = 0;
+             for (int i = 0; ++top <= cap && (i < n || !i); i++)
+                 a = a * 0.5f + 0.25f;
+             out[0] = a, out[1] = b;
+         }},
+        /* a second exit, per pixel, with values of its own */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, h = 0.125; "
+         "for (int i = 0; i < n; i++) { a = a * 0.5 + 0.25; "
+         "if (a > gl_TexCoord[0].y) { h = a * 2.0; break; } a += 0.125; } "
+         "gl_FragColor = vec4(a, h, 0.0, 1.0); }\n",
+         true,
+         [](int n, unsigned cap, float a, float b, float out[2]) {
+             unsigned top = 0;
+             float h = 0.125f;
+             for (int i = 0; ++top <= cap && i < n; i++) {
+                 a = a * 0.5f + 0.25f;
+                 if (a > b) {
+                     h = a * 2.0f;
+                     break;
+                 }
+                 a += 0.125f;
+             }
+             out[0] = a, out[1] = h;
+         }},
+        /* two exits each: the outer round in which the cap ends the inner loop goes on, and when its
+         * own exit ends it, the values are those of that round's top */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, c = 0.0; "
+         "for (int i = 0; i < n; i++) { float b = gl_TexCoord[0].y; "
+         "for (int j = 0; j < n; j++) { b = b * 0.5 + 0.25; if (b > a) break; } "
+         "a += b * 0.25; c += 1.0; if (a > 1.0) break; } gl_FragColor = vec4(a, c, 0.0, 1.0); }\n",
+         true,
+         [](int n, unsigned cap, float a, float y, float out[2]) {
+             unsigned top = 0;
+             float c = 0.0f;
+             for (int i = 0; ++top <= cap && i < n; i++) {
+                 const float a0 = a, c0 = c;
+                 float b = y;
+                 for (int j = 0; ++top <= cap && j < n; j++) {
+                     b = b * 0.5f + 0.25f;
+                     if (b > a)
+                         break;
+                 }
+                 a += b * 0.25f, c += 1.0f;
+                 if (a > 1.0f) {
+                     if (top > cap)
+                         a = a0, c = c0;
+                     break;
+                 }
+             }
+             out[0] = a, out[1] = c;
+         }},
+        /* uniform loops behind a per-pixel guard, whose values are registers */
+        {"uniform int n; void main() { vec2 v = vec2(0.5, 0.75); if (gl_TexCoord[0].x > 0.0) { "
+         "for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) { "
+         "float a = v.x; v.x = v.y; v.y = a + 0.25; } } gl_FragColor = vec4(v, 0.0, 1.0); }\n",
+         true,
+         [](int n, unsigned cap, float x, float, float out[2]) {
+             unsigned top = 0;
+             float a = 0.5f, b = 0.75f;
+             for (int i = 0; x > 0.0f && ++top <= cap && i < n; i++)
+                 for (int j = 0; ++top <= cap && j < n; j++) {
+                     const float t = a;
+                     a = b, b = t + 0.25f;
+                 }
+             out[0] = a, out[1] = b;
+         }},
+    };
+    for (const auto &k : cases) {
+        static struct sgx535_fs_nir ir;
+        static struct sgx535_fs_program body;
+        static Inputs in;
+        static struct sgx535_sim sim;
+        Textures textures;
+        char directory[] = "/tmp/poulsback-fs-cap-XXXXXX";
+        assert(mkdtemp(directory));
+        compile_pair(directory, 120, vertex, k.fragment, ir, body);
+        remove_pair(directory);
+        uint32_t slot = 0;
+        for (uint32_t c = 1; c < body.constant_count; c++)
+            if (body.constant[c].kind == SGX535_FS_CONSTANT_LOOP_CAP)
+                slot = c;
+        assert(slot && body.color_form == SGX535_FS_COLOR_FLOAT &&
+               (bool)body.per_instance == k.per_instance);
+        std::vector<uint32_t> code(body.words, body.words + 2 * body.instruction_count);
+        code.push_back(0);
+        code.push_back(0xf8040140u);
+        for (unsigned cap = 0; cap <= 9; cap++)
+            for (int n = 0; n <= 7; n++)
+                for (int pixel = -8; pixel <= 8; pixel++) {
+                    /* one pixel in all lanes: per-pixel flow runs alone */
+                    const float x = (float)pixel * 0.125f, y = 0.6875f - x * 0.5f,
+                                limit = (float)cap;
+                    float want[2];
+                    std::memset(&in, 0, sizeof(in));
+                    in.textures = &textures;
+                    in.uniform[0] = (uint32_t)n;
+                    in.height = 64.0f, in.ysign = 1.0f;
+                    for (auto &varying : in.varying)
+                        varying[VARYING_SLOT_TEX0][0] = x, varying[VARYING_SLOT_TEX0][1] = y;
+                    load(&sim, &ir, &body, in);
+                    sim.sa[slot] = bits(limit);
+                    for (auto &lane : sim.pixel)
+                        std::fill(std::begin(lane.r), std::end(lane.r), bits(77.0f));
+                    if (!sgx535_sim_run(&sim, code.data(), (uint32_t)code.size() / 2u)) {
+                        std::fprintf(stderr, "%s: %s\n", k.fragment, sim.error);
+                        assert(false);
+                    }
+                    k.run(n, cap, x, y, want);
+                    for (unsigned c = 0; c < 2; c++)
+                        if (operand(&sim, 0, body.color[c]) != want[c]) {
+                            std::fprintf(stderr,
+                                         "%s: cap %u, n %d, x %g, component %u: %g, want %g\n",
+                                         k.fragment, cap, n, (double)x, c,
+                                         (double)operand(&sim, 0, body.color[c]), (double)want[c]);
+                            assert(false);
+                        }
+                }
+    }
+}
 static void check_loop_trips()
 {
     static const char *const vertex = "void main() { gl_Position = gl_Vertex; }\n";
-    /* the bodies GLSL runs for the uniforms A and B */
+    /* the bodies GLSL runs for the uniforms A and B, and the tops its loops pass */
     using Want = double (*)(double a, double b);
     static const struct {
         const char *fragment;
         bool known, integer;
         unsigned loops;
-        Want want;
+        Want want, tops;
     } cases[] = {
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) acc += 1.0; gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
-         true, true, 1, [](double a, double) { return a > 0 ? a : 0.0; }},
+         true, true, 1, [](double a, double) { return a > 0 ? a : 0.0; },
+         [](double a, double) { return (a > 0 ? a : 0.0) + 1; }},
         {"uniform float u; uniform float v; void main() { float acc = 0.0; "
          "for (float i = 1.0; i < u; i += 2.0) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
-         true, false, 1, [](double a, double) { return a > 1.0 ? std::ceil((a - 1.0) / 2.0) : 0; }},
+         true, false, 1, [](double a, double) { return a > 1.0 ? std::ceil((a - 1.0) / 2.0) : 0; },
+         [](double a, double) { return (a > 1.0 ? std::ceil((a - 1.0) / 2.0) : 0) + 1; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < 300; i++) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
-         true, true, 1, [](double, double) { return 300.0; }},
+         true, true, 1, [](double, double) { return 300.0; }, [](double, double) { return 301.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) { acc += 1000.0; for (int j = 0; j < v; j++) acc += 1.0; } "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, true, 2,
-         [](double a, double b) { return a > 0 ? a * (1000.0 + (b > 0 ? b : 0.0)) : 0.0; }},
+         [](double a, double b) { return a > 0 ? a * (1000.0 + (b > 0 ? b : 0.0)) : 0.0; },
+         [](double a, double b) { return a > 0 ? a + 1 + a * ((b > 0 ? b : 0.0) + 1) : 1.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) acc += 1.0; for (int j = 10; j > v; j--) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, true, 2,
-         [](double a, double b) { return (a > 0 ? a : 0.0) + (b < 10 ? 10 - b : 0.0); }},
+         [](double a, double b) { return (a > 0 ? a : 0.0) + (b < 10 ? 10 - b : 0.0); },
+         [](double a, double b) { return (a > 0 ? a : 0.0) + (b < 10 ? 10 - b : 0.0) + 2; }},
         {"uniform float u; uniform float v; void main() { float acc = 0.0; float x = 1.0; "
          "while (x < u) { x *= 2.0; acc += 1.0; } gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          false, false, 1,
          [](double a, double) {
              double n = 0;
+             for (double x = 1.0; x < a; x *= 2.0)
+                 n++;
+             return n;
+         },
+         [](double a, double) {
+             double n = 1;
              for (double x = 1.0; x < a; x *= 2.0)
                  n++;
              return n;
@@ -1340,12 +1501,14 @@ static void check_loop_trips()
                     const double want = k.want(a, b);
                     const float got = loop_bodies(ir, body, textures, uniform, pixels);
                     const bool reported = sgx535_loop_truncated(&ir.trips, cap, uniform, 2);
-                    /* the known bound reports before the draw, the witness after it; a cap
-                     * of 0 (N' K past the budget) runs no body and cuts every draw, one that
-                     * wanted none too */
-                    const bool cut = cap ? got != want : got == 0.0f;
+                    /* The known bound reports before the draw, the witness after it: whenever the
+                     * cap ends a loop. At the last top that costs nothing here, where each loop's
+                     * first statement ends it; a cap of 0 (N' K past the budget) runs no body. */
+                    const double tops = k.tops(a, b);
+                    const bool cut = tops > cap;
                     if (cut != (k.known ? reported : witness_word != 0) ||
-                        (k.known && witness_word)) {
+                        (k.known && witness_word) ||
+                        (got == want) != (!want || tops <= cap + 1.0) || (!cap && got != 0.0f)) {
                         std::fprintf(stderr,
                                      "%s: u %d v %d, %llu pixels, K %u, cap %u: ran %g of %g, "
                                      "reported %d, witness %08x\n",
@@ -2221,6 +2384,7 @@ int main(int argc, char **argv)
     check_spill_plan();
     check_packable_varyings();
     check_loop_trips();
+    check_capped_values();
     check_vertex_loop_trips();
     Textures textures;
     std::string why;

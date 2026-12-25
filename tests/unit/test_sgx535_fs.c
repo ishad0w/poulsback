@@ -5312,6 +5312,61 @@ static void local_flow(unsigned *seed)
     free(b);
 }
 
+/* do { a[0] = x; x += 1; } while (...) with x from 1 and a[0] from 0: a cap of C leaves C in a[0].
+ * The store of a handed-on value stands where a spill's would, but the round that the cap refuses
+ * must not run it. */
+static void local_store_at_cap(unsigned *seed)
+{
+    struct builder *b = calloc(1, sizeof(*b));
+    struct sgx535_fs_key key = key4();
+    uint16_t idx, n, x, y, i, one;
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    idx = add(b, I(.op = SGX535_FS_LOCAL_INDEX, .src = {constf(b, 0.0f)}, .imm = 1u));
+    n = add(b, I(.op = SGX535_FS_UNIFORM, .index = 60));
+    y = add(b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 1));
+    one = constf(b, 1.0f);
+    add(b, I(.op = SGX535_FS_STORE, .index = 0, .src = {constf(b, 0.0f)}));
+    add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {one}));
+    add(b,
+        I(.op = SGX535_FS_LOCAL_STORE, .src = {idx, constf(b, 0.0f)}, .imm = LOCAL_STRIDE << 16));
+    add(b, I(.op = SGX535_FS_LOOP));
+    i = add(b, I(.op = SGX535_FS_LOAD, .index = 0));
+    x = add(b, I(.op = SGX535_FS_LOAD, .index = 1));
+    add(b, I(.op = SGX535_FS_LOCAL_STORE, .src = {idx, x}, .imm = LOCAL_STRIDE << 16));
+    i = op2(b, SGX535_FS_ADD, i, one);
+    x = op2(b, SGX535_FS_ADD, x, one);
+    add(b, I(.op = SGX535_FS_IF, .src = {op2(b, SGX535_FS_SGE, i, n)}));
+    add(b, I(.op = SGX535_FS_BREAK));
+    add(b, I(.op = SGX535_FS_ENDIF));
+    add(b, I(.op = SGX535_FS_STORE, .index = 0, .src = {i}));
+    add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {x}));
+    add(b, I(.op = SGX535_FS_ENDLOOP));
+    x = add(b, I(.op = SGX535_FS_LOCAL_LOAD, .src = {idx}, .imm = LOCAL_STRIDE << 16));
+    outputs(b, op2(b, SGX535_FS_MUL, x, constf(b, 0.125f)), y, constf(b, 0.0f), one);
+    CHECK(run("local store at a loop's top", b->ir, b->n, &key, 16, seed));
+    for (unsigned cap = 0; cap < 6; cap++) {
+        struct inputs in;
+        struct sgx535_sim sim;
+        unsigned caps = 0;
+        memset(&in, 0, sizeof(in));
+        in.uniform[60] = sgx535_sim_bits(9.0f);
+        for (unsigned p = 0; p < 4; p++)
+            local_instance[p] = p;
+        local_pipe = 0;
+        memset(local_mem, 0, sizeof(local_mem));
+        load(&sim, &key, &in);
+        for (uint32_t c = 1; c < body.constant_count; c++)
+            if (body.constant[c].kind == SGX535_FS_CONSTANT_LOOP_CAP)
+                sim.sa[c] = sgx535_sim_bits((float)cap), caps++;
+        CHECK(caps == 1 && sgx535_sim_run(&sim, variant.words, variant.instruction_count));
+        for (unsigned p = 0; p < 4; p++)
+            CHECK(f32(local_mem[p * LOCAL_STRIDE / 4u]) == (float)cap);
+    }
+    free(b);
+}
+
 /* The words of BODY's outermost loops: the instructions from each loop's first (the target of its
  * backward branch) to that branch, and among them the ones that wait for memory, which the loop cap
  * counts four times (fs_emit.c LOCAL_WEIGHT). */
@@ -13771,6 +13826,7 @@ int main(int argc, char **argv)
     local_memory_layout(&seed);
     local_load_groups(&seed);
     local_flow(&seed);
+    local_store_at_cap(&seed);
     local_loop_cost(&seed);
     local_after_sample(&seed);
     local_unread();

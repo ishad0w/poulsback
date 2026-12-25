@@ -67,7 +67,7 @@ enum sgx535_fs_op {
     SGX535_FS_TEXC,      /* comp of TEX src0 */
     SGX535_FS_KILL = 24, /* the pixel is discarded where src0 != 0 */
     SGX535_FS_OUTPUT,    /* index: enum sgx535_fs_output; src0 */
-    SGX535_FS_STORE,     /* VAR index = src0 */
+    SGX535_FS_STORE,     /* VAR index = src0; imm 1: only when the draw's cap has ended a loop */
     SGX535_FS_LOAD,      /* the current value of VAR index */
     SGX535_FS_IF,        /* src0 != 0; imm 1: the per-pixel guard around the loops */
     SGX535_FS_ELSE,
@@ -86,8 +86,8 @@ enum sgx535_fs_op {
      * STRIDE a multiple of four, at most SGX535_USE_LOCAL_MAX_STRIDE. LOCAL_INDEX: the dword index
      * of F32 src0 under the mask in imm, for the accesses only. LOCAL_LOAD and LOCAL_STORE: one
      * dword at index src0 plus the byte offset in imm (STRIDE << 16 | offset, STRIDE the same in
-     * all); a store writes src1. Refused with derivatives and per-pixel flow, since the accesses
-     * need .skipinv. */
+     * all); a store writes src1, index 1: the backend's own, of a spilled value. Refused with
+     * derivatives and per-pixel flow, since the accesses need .skipinv. */
     SGX535_FS_LOCAL_INDEX,
     SGX535_FS_LOCAL_LOAD,
     SGX535_FS_LOCAL_STORE,
@@ -624,6 +624,11 @@ uint32_t sgx535_fs_fold_candidates(const struct sgx535_fs_instruction *, uint32_
  * instructions, and control flow must be balanced. */
 enum sgx535_fs_status sgx535_fs_compile(const struct sgx535_fs_instruction *, uint32_t count,
                                         const struct sgx535_fs_key *, struct sgx535_fs_program *);
+/* The same with every temporary in a register: no search for values to spill, whose every step is a
+ * compile. */
+enum sgx535_fs_status sgx535_fs_compile_registers(const struct sgx535_fs_instruction *,
+                                                  uint32_t count, const struct sgx535_fs_key *,
+                                                  struct sgx535_fs_program *);
 
 /* The SA word for KIND and VALUE in TABLE, appended if new, or -1 when full. */
 int sgx535_fs_constant(struct sgx535_fs_constant *table, uint32_t *count, uint32_t kind,

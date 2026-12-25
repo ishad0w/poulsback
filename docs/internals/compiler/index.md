@@ -215,9 +215,33 @@ rounds, and two full-cap draws stay under the 2 s job timeout.
 - So two nested loops of a and b iterations pass a + 1 + a x (b + 1) tops in
   all.
 - The top that passes C ends every loop. A program whose loops pass T tops in
-  all runs whole exactly when T <= C; past it, the loops' values are those of
-  fewer rounds.
+  all is not cut when T <= C. Past it, the loops' values are those of fewer
+  rounds, and when T is C + 1 and the last top would only have ended its loop,
+  they are still those of the whole program.
 - A job is charged one pass of the loops more than the cap (`sgx535_loop_cost`).
+
+A loop the cap ends leaves with the values its rounds handed on, not with those of a round half
+done. In a fragment program:
+
+- The top reads the values handed on before it tests the cap. So a cap of C gives a single loop's
+  values after C rounds, and a cap of 0 those from before it.
+- Where the loop has several exits with values of their own, or its condition stands at the round's
+  end, no exit has stored the values the code behind the loop reads. Stores that act only when the
+  count has passed the cap (`capped_exit`) then give each the value of the loop's first exit, as
+  the top found it, or 0 when no round hands that value on. A constant that exit gives stands as it
+  is, though no round may have run. These stores and their test stand behind the loop and cost
+  nothing per round. Where an exit stands behind a part of the round, it can also store each value
+  inside the loop.
+- When an outer loop leaves by its own exit in the round in which the cap ended an inner one, the
+  values its rounds hand on are those of that round's top.
+
+Two gaps remain:
+
+- A fragment value that a round computes anew and does not hand on is undefined behind a loop that
+  was entered with the cap used up: by an earlier or an outer loop, or at a cap of 0 any loop.
+- A vertex program copies the values the code behind a loop reads on the way through the top or an
+  exit, and the cap's way out passes no such copy. When the cap ends its loop, a value read behind
+  it can be undefined or of another round, with one exit too.
 
 ### Known bounds
 

@@ -66,6 +66,8 @@ when the difference is unordered. The less-than test is assumed to treat
 either sign of zero as zero.
 
 VAR loads and stores carry values across merges and loop iterations.
+A store with imm 1 acts only when the draw's cap has ended a loop
+([counting rounds](index.md#counting-rounds)).
 
 #### Size limits
 
@@ -271,8 +273,21 @@ more form is tried:
   ([invalid instances](#invalid-instances));
 - a read in a per-pixel loop: the loop [unrolled](#unrolling-a-refused-per-pixel-loop).
 
-If that is refused too, the first reason stands. A retry the adapter takes and the backend then
-refuses (code size) is refused with the backend's reason.
+If that is refused too, the first reason stands.
+
+Selects hold the whole array in registers. When the adapter takes them and the backend refuses the
+program (temporaries, code size), or a later step does, it is adapted again without them, and the
+fetches in the invalid pixels (for a read in a per-pixel loop, the unrolled loop) are taken when
+that form compiles (`fetch_choice`). A loop over an
+array of boxes that discards, as a browser's clip to round corners is, needs this where no variant
+with the number of boxes folded in draws it
+([uniform-value variants](../mesa/draw-state.md#uniform-value-variants)). If that form does not
+compile either, the selects' reason stands.
+
+A program that does not fit its registers can still compile by a search for values to spill, one
+compile for each value it moves ([temporaries by spill](#temporaries-by-spill)). So the forms are
+tried in this order: the selects in registers, the fetches in registers, the selects with that
+search, the fetches with it.
 
 An index past the table is undefined in GLSL: a fetch reads the
 variable's first or last dwords, the selects the last element.
@@ -449,8 +464,8 @@ backend then runs the whole program without `.skipinv` (`fetch_condition`). The
 same holds for a quad program's fetches.
 
 These forms are taken only where the program was refused before: the adapter
-first tries the selects over the array, then fetches in the invalid pixels
-(`FETCH_INVALID`). A program that still does not fit is refused.
+first tries the selects over the array, then, where those are refused or do not compile, fetches in
+the invalid pixels (`FETCH_INVALID`). A program that still does not fit is refused.
 
 A constant-colour blend reads its colour as a SOP2 source, which reaches
 SA 0-63 only: past a body of 64 or more words the colour's word is moved

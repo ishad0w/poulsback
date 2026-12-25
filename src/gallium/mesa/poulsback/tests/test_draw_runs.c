@@ -45,6 +45,8 @@
 int fake_stream(struct poulsback_ws_render *, uint32_t bytes, uint32_t alignment, void **cpu,
                 uint64_t *address, uint32_t *handle);
 void fake_sequence(struct poulsback_ws_render *, uint64_t *address, uint32_t *handle);
+int fake_local(struct poulsback_ws_render *, enum poulsback_local_stage, uint32_t stride,
+               uint32_t bytes, uint64_t *address);
 int fake_fetch_borrow(struct pipe_resource *, uint64_t first, uint64_t end, const void **,
                       size_t *);
 bool fake_buffer_writes(const struct pipe_resource *, uint64_t *, uint32_t *);
@@ -52,7 +54,9 @@ bool fake_buffer_writes(const struct pipe_resource *, uint64_t *, uint32_t *);
 #define poulsback_resource_buffer_writes fake_buffer_writes
 #define poulsback_ws_render_stream fake_stream
 #define poulsback_ws_render_sequence fake_sequence
+#define poulsback_ws_render_local fake_local
 #include "poulsback_vertex.c"
+#undef poulsback_ws_render_local
 #undef poulsback_ws_render_sequence
 #undef poulsback_ws_render_stream
 #undef poulsback_resource_buffer_writes
@@ -363,6 +367,14 @@ int fake_stream(struct poulsback_ws_render *r, uint32_t bytes, uint32_t alignmen
     *handle = 7;
     stream_used += bytes;
     return 0;
+}
+int fake_local(struct poulsback_ws_render *r, enum poulsback_local_stage stage, uint32_t stride,
+               uint32_t bytes, uint64_t *address)
+{
+    uint32_t handle;
+    void *cpu;
+    (void)stage, (void)stride;
+    return fake_stream(r, bytes, 16, &cpu, address, &handle);
 }
 void fake_sequence(struct poulsback_ws_render *r, uint64_t *address, uint32_t *handle)
 {
@@ -2800,6 +2812,8 @@ static void cover_draws(struct poulsback_context *c, nir_shader *nir)
 /* twin_draws: the fragment backend refuses the bound program's twin variant */
 static bool twin_bind_fails;
 static uint32_t twin_bind_after; /* the draws before it fails */
+/* fold_refused_draws: the fragment backend refuses the bound program itself */
+static bool program_bind_fails;
 /* the one bind of a fragment program that is refused (1 the first; 0: none), and the binds so far */
 static uint32_t bind_fails_at, binds;
 /* the instructions a bound fragment program says it has, for bands; 0: its own */
@@ -2826,6 +2840,10 @@ const struct poulsback_frame_fragment *fake_fragment_draw(struct poulsback_fragm
 {
     if (twin_bind_fails && got.draws >= twin_bind_after && f == states[FS].u.fs.twin_current) {
         *refusal = "the twin variant (test)";
+        return NULL;
+    }
+    if (program_bind_fails && f == states[FS].u.fs.backend) {
+        *refusal = "the program (test)";
         return NULL;
     }
     if (++binds == bind_fails_at) {
@@ -2875,7 +2893,8 @@ static void split_run(struct poulsback_context *c, bool list_first, bool light, 
     binds = 0, bind_fails_at = refused;
     CHECK(gpu_draw(c, &info, &open[list_first], around + (list_first ? 2 : 0), list_first ? 3 : 5,
                    false) == 1 &&
-          !c->refusal && !c->error && !c->period_declined && !c->twin_declined);
+          !c->refusal && !c->error && !c->period_declined && !c->twin_declined &&
+          !c->fold_declined);
     bind_fails_at = 0;
     CHECK(got.draws == parts - skips && !states[FS].u.fs.skipped == !skips);
     for (uint32_t i = 0, part = 0; i < got.draws; i++, part++) {
@@ -4485,6 +4504,141 @@ static void fold_draws(struct poulsback_context *c)
     states[FS] = saved;
 }
 
+/* Unit 0's texel, blended over the target, through a loop that an int (dword 0) ends: each round
+ * multiplies by one vec4 of an array (from dword 4) and adds two more. A clip to boxes has this
+ * shape. */
+static nir_shader *fold_loop_program(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "fold-loop");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *count =
+        nir_load_uniform(&b, 1, 32, zero, .base = 0, .range = 1, .dest_type = nir_type_int32);
+    nir_variable *round = nir_local_variable_create(b.impl, glsl_int_type(), "round");
+    nir_variable *sum = nir_local_variable_create(b.impl, glsl_vec4_type(), "sum");
+    nir_store_var(&b, round, zero, 1);
+    nir_store_var(&b, sum, box_texel(&b, bary, 0, VARYING_SLOT_TEX0, 0), 15);
+    nir_push_loop(&b);
+    {
+        nir_def *i = nir_load_var(&b, round), *value = nir_load_var(&b, sum);
+        nir_break_if(&b, nir_ige(&b, i, count));
+        for (unsigned k = 0; k < 3; k++) {
+            nir_def *box =
+                nir_load_uniform(&b, 4, 32, nir_iadd_imm(&b, nir_imul_imm(&b, i, 12), 4u * k),
+                                 .base = 4, .range = 16 * 12, .dest_type = nir_type_float32);
+            value = k ? nir_fadd(&b, value, box) : nir_fmul(&b, value, box);
+        }
+        nir_store_var(&b, sum, value, 15);
+        nir_store_var(&b, round, nir_iadd_imm(&b, i, 1), 1);
+    }
+    nir_pop_loop(&b, NULL);
+    nir_store_output(&b, nir_load_var(&b, sum), zero, .write_mask = 15,
+                     .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "fold-loop");
+    return b.shader;
+}
+/* A variant that compiles alone and is refused at its draw: unrolled for 12 rounds it fills SA, and
+ * the draw's texture (filtered in USE) and blend need more words. The program
+ * draws the call, each sub-draw once and with no reason left, and the variant is not tried again;
+ * the variant for 2 rounds draws throughout. Where the program is refused as well, the draw is
+ * skipped with the program's reason, and the variant stays for another state. */
+static void fold_refused_draws(struct poulsback_context *c)
+{
+    static uint32_t cb[4 + 16 * 12];
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+    const struct pipe_draw_start_count_bias three[3] = {{0, 3, 0}, {3, 3, 0}, {6, 3, 0}};
+    nir_shader *nir = fold_loop_program();
+    const char *refusal = NULL;
+    const struct state saved = states[FS], blend = states[BLEND];
+    struct state *fs = &states[FS];
+    memset(&fs->u.fs, 0, sizeof(fs->u.fs));
+    fs->u.fs.nir = nir;
+    fs->u.fs.backend = poulsback_fragment_create(nir, true, &refusal);
+    CHECK(fs->u.fs.backend && !refusal);
+    fs->u.fs.folds = (uint8_t)poulsback_fragment_folds(fs->u.fs.backend, fs->u.fs.fold);
+    CHECK(fs->u.fs.folds == 1 && fs->u.fs.fold[0].dword == 0 && fs->u.fs.fold[0].kind == 1);
+    states[BLEND].u.blend.rt[0] =
+        (struct pipe_rt_blend_state){.blend_enable = 1,
+                                     .rgb_func = PIPE_BLEND_ADD,
+                                     .rgb_src_factor = PIPE_BLENDFACTOR_ONE,
+                                     .rgb_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+                                     .alpha_func = PIPE_BLEND_ADD,
+                                     .alpha_src_factor = PIPE_BLENDFACTOR_ONE,
+                                     .alpha_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+                                     .colormask = PIPE_MASK_RGBA};
+    c->state_serial++; /* the packed fragment state is cached per serial */
+    memset(&box, 0, sizeof(box));
+    box.container[0] = (struct poulsback_fragment_texture){
+        .width = 64, .height = 64, .handle = 5, .form.linear = 1};
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->vb[0].is_user_buffer = true;
+    c->constant[1].data = (uint8_t *)cb, c->constant[1].bytes = sizeof(cb);
+
+    /* the program's own identity */
+    reset(c);
+    c->refusal = NULL;
+    fs->u.fs.folds = 0;
+    cb[0] = 12, open_frame = 1;
+    draw(&c->base, &info, 0, NULL, three, 1);
+    CHECK(!c->error && !c->refusal && got.draws == 1);
+    const uint64_t program = got.fragment[0];
+    fs->u.fs.folds = 1;
+
+    /* 2 rounds: its variant */
+    reset(c);
+    cb[0] = 2, open_frame = 2;
+    draw(&c->base, &info, 0, NULL, three, 1);
+    CHECK(!c->error && !c->refusal && got.draws == 1 && got.fragment[0] != program);
+    const uint64_t variant = got.fragment[0];
+
+    /* 12 rounds, the program refused too */
+    reset(c);
+    cb[0] = 12, open_frame = 3;
+    program_bind_fails = true;
+    draw(&c->base, &info, 0, NULL, three, 1);
+    program_bind_fails = false;
+    CHECK(!c->error && !got.draws && c->refusal && !strcmp(c->refusal, "the program (test)"));
+    CHECK(fs->u.fs.fold_slot[0].fragment && fs->u.fs.fold_slot[1].fragment);
+
+    /* and drawn by it, in one call of three sub-draws */
+    reset(c);
+    c->refusal = NULL;
+    binds = 0;
+    draw(&c->base, &info, 0, NULL, three, 3);
+    CHECK(!c->error && !c->refusal && got.draws == 3 && binds == 4);
+    for (unsigned k = 0; k < 3; k++)
+        CHECK(got.fragment[k] == program && got.count[k] == 3);
+    CHECK(fs->u.fs.fold_slot[0].fragment && !fs->u.fs.fold_slot[1].fragment);
+
+    /* from then on at once, without a compile in any later frame; 2 rounds keep their variant */
+    const uint64_t compiled = fs->u.fs.fold_frame;
+    reset(c);
+    binds = 0;
+    for (unsigned k = 0; k < 8; k++) {
+        cb[0] = k & 1 ? 2 : 12, open_frame = 4 + k;
+        draw(&c->base, &info, 0, NULL, three, 1);
+    }
+    CHECK(!c->error && !c->refusal && got.draws == 8 && binds == 8);
+    CHECK(fs->u.fs.fold_frame == compiled);
+    for (unsigned k = 0; k < 8; k++)
+        CHECK(got.fragment[k] == (k & 1 ? variant : program));
+
+    c->constant[1].data = NULL, c->constant[1].bytes = 0;
+    c->vb[0].is_user_buffer = false;
+    drawing = NULL;
+    memset(&box, 0, sizeof(box));
+    fold_slots_free(fs);
+    poulsback_fragment_destroy(fs->u.fs.backend);
+    ralloc_free(nir);
+    states[FS] = saved, states[BLEND] = blend;
+    c->state_serial++;
+}
+
 /* QuakeSpasm 0.96.3's world guards on COL0 (test_blitter_fs.c quake_world has the textures):
  * UseLightmapOnly (dword 6) replaces the colour, UseAlphaTest (2) discards below 0.666,
  * UseLightmapWide (5) and UseOverbright (1) scale by 4 and 2, UseFullbrightTex (0) adds the
@@ -5244,6 +5398,7 @@ int main(void)
     twin_draws(c);
     cover_draws(c, nir);
     fold_draws(c);
+    fold_refused_draws(c);
     fold_world_draws(c);
     straight_line_split(c);
     unrolled_charge(c);
