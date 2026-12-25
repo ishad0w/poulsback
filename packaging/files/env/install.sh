@@ -14,11 +14,11 @@ case "$2" in
     *) exit 2 ;;
 esac
 install -Dm755 "$here/poulsback-env" "$root/usr/bin/poulsback-env"
-mkdir -p "$root/usr/share/poulsback/env/default"
 for set in gstreamer-va gtk3-gles; do
     install -Dm644 "$here/$set.env" "$root/usr/share/poulsback/env/$set.env"
-    ln -sfn "../$set.env" "$root/usr/share/poulsback/env/default/$set"
 done
+mkdir -p "$root/usr/share/poulsback/env/default"
+ln -sfn ../gstreamer-va.env "$root/usr/share/poulsback/env/default/gstreamer-va"
 install -Dm644 "$here/profile.sh" "$root/etc/profile.d/poulsback-env.sh"
 # xinit and display-manager session scripts source only executable xinitrc.d scripts;
 # Debian's Xsession.d (run-parts --list) takes any mode.
