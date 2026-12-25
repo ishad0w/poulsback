@@ -15711,7 +15711,9 @@ lvds connector check backlight, scaled: 0, mode set 0
 === scaling mode property
 poulsbo scaling mode 1 Full
 poulsbo scaling mode 3 Full aspect
-oak trail scaling mode: core list 1
+oak trail scaling mode 1 Full
+oak trail scaling mode 3 Full aspect
+oak trail scaling mode 2 Center
 # dell full aspect: cold native
 pin 0x00000000
 timestamp-constants 1

@@ -287,7 +287,7 @@ services the previous one latched for a second interrupt.
 The SGX and MSVDX route changes write the interrupt registers only under the island lock, taken
 before the mask lock, and the SGX power-off waits out a handler with neither held.
 
-Source-bound display-access cases exercise awake and closed connector, gamma, ACPI and registered
+Source-bound display-access cases exercise awake and closed connector, ACPI and registered
 I²C entry points, PM-owned transfer access, failure unwinding and live inaccessible-state HOLD,
 including live BAR faults, cached IRQ sealing and the cursor fast path.
 
@@ -407,7 +407,7 @@ The panel connector's check (`lvds_connector_checks`) makes a mode set only for 
 value on an enabled CRTC in a scaled mode.
 
 `scaling_property_checks` holds Poulsbo's `scaling mode` enum to exactly `Full` and `Full aspect`
-(Center and None fail it) and Oak Trail's to the core's list.
+(Center and None fail it) and Oak Trail's to `Full`, `Full aspect` and `Center` (None fails it).
 
 Full aspect runs on both panels (`aspect_checks`):
 
@@ -1025,7 +1025,8 @@ A NIR/model comparison has host scope, separate from device execution or API con
 - the debug message of a skipped draw: once per reason, at most 16, none without a callback;
 - the parts of a run that is refused, unindexed lists apart from the runs between them;
 - the NPOT box route, and containers [within one
-  period](../internals/mesa/resources.md#npot-chain-within-one-period);
+  period](../internals/mesa/resources.md#npot-chain-within-one-period), also with a vertex colour of
+  bytes or floats, or a derivative, in the same program;
 - a call whose fragment program the backend refuses before anything is drawn: drawn again without the
   unit's own reads or the variant;
 - the linear coordinate bias route (its vertex words, and the NPOT units whose reads drop the USE

@@ -994,8 +994,8 @@ static Atom scaling_name(const struct output_private *o, uint64_t value)
     return 0;
 }
 
-/* The kernel refuses "None" on every connector, so the output does not offer it. A current value
- * the output does not offer leaves the property out. */
+/* Our kernel does not list "None"; another one may, and refuse it when set, so the output never
+ * offers it. A current value the output does not offer leaves the property out. */
 static void output_create_resources(xf86OutputPtr output)
 {
     struct output_private *o = output->driver_private;

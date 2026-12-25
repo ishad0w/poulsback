@@ -184,6 +184,7 @@ struct poulsback_resource_domain {
     pthread_mutex_t lock;
     pthread_cond_t unmapped; /* a transfer left TRANSFERS; its timed waits are CLOCK_MONOTONIC */
     int error, cleanup_error;
+    bool kms_refusal_said;
     /* The context that wrote buffer bytes, and whether it is not the only one so far: storage used
      * before may then hold another's. */
     const struct pipe_context *writer;
@@ -688,9 +689,10 @@ static bool texture_storage_plan(const struct pipe_resource *t, bool private,
     *bytes = (texture->size + 127u) & ~127u;
     return true;
 }
+/* A refusal's error is the domain's, if it is the first, and *FAILURE. */
 static struct pipe_resource *construct(struct pipe_screen *screen, const struct pipe_resource *t,
                                        const struct winsys_handle *handle, unsigned usage,
-                                       bool allow_private_mip)
+                                       bool allow_private_mip, int *failure)
 {
     struct poulsback_resource_domain *d = domain(screen);
     struct poulsback_ws_layout image_layout;
@@ -714,13 +716,13 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
             t->nr_sparse_levels || t->compression_rate ||
             (t->flags & ~(unsigned)PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE) || t->next ||
             (t->bind & ~allowed) || !d->slab) {
-            error(d, -EINVAL);
+            error(d, *failure = -EINVAL);
             pthread_mutex_unlock(&d->lock);
             return NULL;
         }
         r = resource_alloc();
         if (!r) {
-            error(d, -ENOMEM);
+            error(d, *failure = -ENOMEM);
             pthread_mutex_unlock(&d->lock);
             return NULL;
         }
@@ -739,7 +741,7 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
         }
         if (ret) {
             FREE_CL(r);
-            error(d, ret);
+            error(d, *failure = ret);
             pthread_mutex_unlock(&d->lock);
             return NULL;
         }
@@ -772,7 +774,7 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
                      handle->modifier != DRM_FORMAT_MOD_INVALID) ||
                     handle->array_stride || handle->image_stride ||
                     (handle->format && handle->format != t->format)))) {
-        error(d, -EINVAL);
+        error(d, *failure = -EINVAL);
         pthread_mutex_unlock(&d->lock);
         return NULL;
     }
@@ -781,7 +783,7 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
         *r->texture = texture;
     if (!r || (laid_out && !r->texture)) {
         FREE_CL(r);
-        error(d, -ENOMEM);
+        error(d, *failure = -ENOMEM);
         pthread_mutex_unlock(&d->lock);
         return NULL;
     }
@@ -815,22 +817,28 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
                        wl_window = (t->bind & (PIPE_BIND_CUSTOM | PIPE_BIND_SHARED)) ==
                                    (PIPE_BIND_CUSTOM | PIPE_BIND_SHARED);
             enum poulsback_ws_placement placement =
-                poulsback_ws_window_placement(flippable, wl_window, bgr32);
+                role.master_cursor ? POULSBACK_WS_PLACEMENT_CURSOR
+                                   : poulsback_ws_window_placement(flippable, wl_window, bgr32);
             r->scanout_bound = bind_scanout;
             ret = poulsback_ws_image_create(d->ws, &image_layout, placement, &r->image);
             /* An image bound for scanout at the mode's layout needs a SCANOUT BO, and so does the
              * lease's cursor: ADDFB2 refuses a write-back one, and wlroots would then hide the
              * pointer. Any other candidate falls back. Not after -ENOSPC: outside the display
-             * reserve a SCANOUT BO is charged like any 2D one, so the retry below is for it too. */
-            if (ret && ret != -ENOSPC && flippable && !role.cursor &&
-                !(role.mode && bind_scanout)) {
+             * reserve a SCANOUT BO is charged like any 2D one, so the retry below is for it too.
+             * A master's cursor-sized image falls back after any error, quietly: glamor binds
+             * its exportable pixmaps for scanout and shows none of that size. */
+            if (ret && (role.master_cursor || (ret != -ENOSPC && flippable && !role.cursor &&
+                                               !(role.mode && bind_scanout)))) {
                 placement = poulsback_ws_window_placement(false, wl_window, bgr32);
-                fprintf(stderr, "poulsback: SCANOUT image %ux%u refused (%d), %s\n",
-                        image_layout.width, image_layout.height, ret,
-                        placement == POULSBACK_WS_PLACEMENT_WC ? "write-combined" : "write-back");
+                if (!role.master_cursor)
+                    fprintf(stderr, "poulsback: SCANOUT image %ux%u refused (%d), %s\n",
+                            image_layout.width, image_layout.height, ret,
+                            placement == POULSBACK_WS_PLACEMENT_WC ? "write-combined"
+                                                                   : "write-back");
                 ret = poulsback_ws_image_create(d->ws, &image_layout, placement, &r->image);
             }
-            if (!ret && placement == POULSBACK_WS_PLACEMENT_SCANOUT)
+            if (!ret && (placement == POULSBACK_WS_PLACEMENT_SCANOUT ||
+                         placement == POULSBACK_WS_PLACEMENT_CURSOR))
                 POULSBACK_TRACE("resource %ux%u in a SCANOUT image (write-combined)\n",
                                 image_layout.width, image_layout.height);
             else if (!ret && placement == POULSBACK_WS_PLACEMENT_WC)
@@ -844,7 +852,7 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
     }
     poulsback_ws_creation_nowait(d->ws, false);
     if (ret) {
-        error(d, ret);
+        error(d, *failure = ret);
         free(r->texture);
         FREE_CL(r);
         pthread_mutex_unlock(&d->lock);
@@ -863,7 +871,7 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
     if (ret) {
         int cleanup;
         r->destroy_pending = true;
-        error(d, ret);
+        error(d, *failure = ret);
         cleanup = poulsback_ws_image_unref(r->image);
         if (!cleanup)
             unlink_resource(d, r);
@@ -886,23 +894,28 @@ static bool normal_depth_class(const struct pipe_resource *t)
            t->height0 &&
            ((t->width0 <= 2048 && t->height0 <= 2048) || poulsback_texture_wide_depth(t));
 }
-/* Traces a made resource and names a refused one's template on stderr; the reason is the domain's
- * error. MODIFIERS: the count of a create_with_modifiers call. */
+/* Traces a made resource and names a refused one's template on stderr with FAILURE, its error.
+ * A STAGING texture of a form that is not made is traced only: st asks for it for a transfer
+ * by blit, and copies on the CPU without it. MODIFIERS: the count of a create_with_modifiers
+ * call. */
 static struct pipe_resource *created(struct pipe_screen *screen, const struct pipe_resource *t,
-                                     struct pipe_resource *r, int modifiers, uint64_t first)
+                                     struct pipe_resource *r, int failure, int modifiers,
+                                     uint64_t first)
 {
     if (!t)
         return r;
     if (r && t->target != PIPE_BUFFER)
         POULSBACK_TRACE("resource %s %ux%u bind 0x%x (%d modifiers)\n", util_format_name(t->format),
                         t->width0, t->height0, t->bind, modifiers);
-    if (!r)
+    if (!r && t->target != PIPE_BUFFER && t->usage == PIPE_USAGE_STAGING && failure == -EINVAL)
+        POULSBACK_TRACE("staging %s %ux%u bind 0x%x not made\n", util_format_name(t->format),
+                        t->width0, t->height0, t->bind);
+    else if (!r)
         fprintf(stderr,
                 "poulsback: resource: create target %u %s %ux%u bind 0x%x usage %u flags 0x%x "
                 "failed; domain error %d (%d modifiers, first 0x%llx)\n",
                 t->target, util_format_name(t->format), t->width0, t->height0, t->bind, t->usage,
-                t->flags, poulsback_resource_domain_error(domain(screen)), modifiers,
-                (unsigned long long)first);
+                t->flags, failure, modifiers, (unsigned long long)first);
     return r;
 }
 static struct pipe_resource *create_resource(struct pipe_screen *screen,
@@ -921,9 +934,11 @@ static struct pipe_resource *create_resource(struct pipe_screen *screen,
             error(d, ret);
             pthread_mutex_unlock(&d->lock);
         }
-        return created(screen, t, depth, 0, 0);
+        return created(screen, t, depth, ret, 0, 0);
     }
-    return created(screen, t, construct(screen, t, NULL, 0, true), 0, 0);
+    int failure = -EINVAL;
+    struct pipe_resource *r = construct(screen, t, NULL, 0, true, &failure);
+    return created(screen, t, r, failure, 0, 0);
 }
 /* Whether creation has room for T: st asks for its proxy textures and its glTexImage size check.
  * Forms other than a buffer and a laid-out texture are creation's to decide. */
@@ -943,7 +958,7 @@ static struct pipe_resource *create_resource_with_modifiers(struct pipe_screen *
 {
     struct poulsback_resource_domain *d = domain(screen);
     struct poulsback_ws_layout layout;
-    int i;
+    int i, failure = -EINVAL;
     if (!d)
         return NULL;
     if (!t || t->target != PIPE_TEXTURE_2D || !modifiers || count <= 0)
@@ -956,19 +971,22 @@ static struct pipe_resource *create_resource_with_modifiers(struct pipe_screen *
         if (modifiers[i] == POULSBACK_IMAGE_MOD_LINEAR)
             break;
     if ((i < count || (count == 1 && modifiers[0] == DRM_FORMAT_MOD_INVALID)) &&
-        poulsback_texture_linear_layout(t, 0, &layout))
-        return created(screen, t, construct(screen, t, NULL, 0, false), count, modifiers[0]);
+        poulsback_texture_linear_layout(t, 0, &layout)) {
+        struct pipe_resource *r = construct(screen, t, NULL, 0, false, &failure);
+        return created(screen, t, r, failure, count, modifiers[0]);
+    }
 unsupported:
     pthread_mutex_lock(&d->lock);
-    error(d, POULSBACK_REFUSED(-EINVAL));
+    error(d, POULSBACK_REFUSED(failure));
     pthread_mutex_unlock(&d->lock);
-    return created(screen, t, NULL, count, modifiers && count > 0 ? modifiers[0] : 0);
+    return created(screen, t, NULL, failure, count, modifiers && count > 0 ? modifiers[0] : 0);
 }
 static struct pipe_resource *import_resource(struct pipe_screen *screen,
                                              const struct pipe_resource *t,
                                              struct winsys_handle *handle, unsigned usage)
 {
-    return handle ? construct(screen, t, handle, usage, false) : NULL;
+    int failure;
+    return handle ? construct(screen, t, handle, usage, false, &failure) : NULL;
 }
 static bool export_resource(struct pipe_screen *screen, struct pipe_context *ctx,
                             struct pipe_resource *base, struct winsys_handle *handle,
@@ -1034,11 +1052,20 @@ static bool export_resource(struct pipe_screen *screen, struct pipe_context *ctx
     }
     /* GBM asks for every buffer's KMS handle, imports too, so a refusal is no news for a
      * non-scanout image or for a video plane off a KMS fd. It is for a window image made here for
-     * scanout: GBM keeps handle 0, and the compositor's ADDFB2 fails with ENOENT. */
-    if (ret && !(ret == -EOPNOTSUPP && handle->type == WINSYS_HANDLE_TYPE_KMS &&
-                 (plane || (!r->texture && !(r->scanout_bound && poulsback_ws_has_kms(d->ws))))))
+     * scanout: GBM keeps handle 0, and the compositor's ADDFB2 fails with ENOENT. Said once, then
+     * traced: KWin asks four times for each cursor image. */
+    const bool no_kms = ret == -EOPNOTSUPP && handle->type == WINSYS_HANDLE_TYPE_KMS;
+    const bool news =
+        ret &&
+        !(no_kms && (plane || (!r->texture && !(r->scanout_bound && poulsback_ws_has_kms(d->ws)))));
+    if (news && no_kms && d->kms_refusal_said) {
+        POULSBACK_TRACE("no KMS handle for image %ux%u, bound for scanout\n", r->base.width0,
+                        r->base.height0);
+    } else if (news) {
         fprintf(stderr, "poulsback: resource export (type %u usage 0x%x) refused (%d)\n",
                 handle->type, usage, ret);
+        d->kms_refusal_said |= no_kms;
+    }
     error(d, ret);
     pthread_mutex_unlock(&d->lock);
     return !ret;
@@ -2143,11 +2170,11 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
             goto done;
         r->kept_busy = false; /* idle or replaced */
     }
-    /* Only now is the list final, as the waits above may have dropped the lock. A whole discard
-     * empties the valid range, so it overlaps every open transfer. */
+    /* Only now is the list final, as the waits above may have dropped the lock. Reads share bytes.
+     * A whole discard empties the valid range, so it overlaps every open transfer. */
     const bool whole = (usage & PIPE_MAP_WRITE) && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
     for (p = d->transfers; p; p = p->next)
-        if (same_storage(p->owner, r) &&
+        if (same_storage(p->owner, r) && ((usage | p->base.usage) & PIPE_MAP_WRITE) &&
             (whole || ((unsigned)box->x < (unsigned)p->base.box.x + (unsigned)p->base.box.width &&
                        (unsigned)p->base.box.x < (unsigned)box->x + (unsigned)box->width))) {
             ret = -EBUSY;

@@ -668,6 +668,7 @@ static Bool ScreenInit(ScreenPtr screen, int argc, char **argv)
         xf86DrvMsg(scrn->scrnIndex, X_ERROR, "DRI3/Present/DRI2 setup failed\n");
         return FALSE;
     }
+    poulsback_exa_sync_init(screen);
     xf86DrvMsg(scrn->scrnIndex, X_INFO, "EXA, DRI3 on %s, Present with flips, DRI2 on %s\n",
                pb->render_node ? pb->render_node : "(no render node)", pb->card_node);
     scrn->vtSema = TRUE;

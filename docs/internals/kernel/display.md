@@ -438,12 +438,13 @@ The connector's `scaling mode` property selects how:
 | --- | --- | --- |
 | `Full` (default) | `PFIT_CONTROL` auto-scaling (`0x80000660`, bit 3 with a dithered panel): the picture fills the panel | `PFIT_CONTROL 0x80000000` |
 | `Full aspect` | A mode narrower than the panel's aspect (pillarbox) or wider (letterbox): centred active area, `LVDS` border bit, the same `PFIT_CONTROL` word. A mode of the panel's aspect: as `Full` | `PFIT_CONTROL` pillarbox (`0x88000000`) or letterbox (`0x8c000000`). A mode of the panel's aspect: as `Full` |
-| `None` | Not listed | `PFIT_CONTROL 0`: the fitter is off |
-| `Center` | Not listed | Listed but refused (`-EINVAL`) |
+| `Center` | Not listed | `PFIT_CONTROL 0`: the fitter is off, and the mode set centres the picture |
 
-Poulsbo's enum lists only `Full` and `Full aspect` (`psb_create_scaling_property`), so the core
-refuses any other value with `-EINVAL`. Oak Trail lists the core's four values; its property check
-(`psb_intel_lvds_atomic_set_property`) refuses `Center`.
+The enum lists only what the chip's panel has a path for (`psb_create_scaling_property`), so the
+core refuses any other value with `-EINVAL`, and `psb_intel_lvds_atomic_set_property` takes every
+listed one. A compositor may set any value that the enum lists: KWin sets `None` when it is there,
+and leaves the panel off when that commit is refused. So the core's list, which has `None`, is not
+used.
 
 On Poulsbo, `psb_intel_lvds_fixup` centres a pillarboxed picture in the commit's check, with the
 picture's width the mode's at the panel's height (`hdisplay × panel vdisplay / vdisplay`):
@@ -505,11 +506,33 @@ under its owner.
 An atomic commit takes:
 
 - the plane's `FB_ID`, `CRTC_ID`, position and source and `IN_FENCE_FD`;
-- the CRTC's `MODE_ID`, `ACTIVE` and `OUT_FENCE_PTR`;
+- the CRTC's `MODE_ID`, `ACTIVE`, `OUT_FENCE_PTR` and `GAMMA_LUT` ([Gamma](#gamma));
 - the connectors' `CRTC_ID` and driver properties.
 
 `TEST_ONLY` runs the whole check and returns its answer with nothing stored, written, fenced or
 sent. It refuses `PAGE_FLIP_EVENT` (`EINVAL`, the core).
+
+### Gamma
+
+Each CRTC has `GAMMA_LUT` with a `GAMMA_LUT_SIZE` of 256, and no `DEGAMMA_LUT` or `CTM`: the pipe's
+palette is the only stage the driver programs, 256 words with eight bits a colour.
+
+- A table of any other size is refused (`EINVAL`), in `TEST_ONLY` too. Without a table the palette
+  is linear.
+- A commit that changes only the table on a running pipe loads the palette at once: no mode set, no
+  wait for a vblank. A frame scanned out during the load can mix both tables.
+- A pipe that is off or held stores the table and writes no register. Each mode set and DPMS on
+  loads the table of its CRTC's state. System resume writes back the words that the sleep saved.
+- The legacy gamma call sets the same table: the core turns its ramps into a blocking commit, which
+  waits for a pending flip.
+- The core keeps the table when a client exits; the next client that sets one replaces it.
+- The table is the pipe palette's alone. The overlay plane has its own gamma, which the driver keeps
+  linear. Whether the pipe's palette also reaches the overlay's image is not measured.
+
+The [display modeset](../../../tests/kernel/README.md) check covers the table's size, the load on a
+running pipe and at a panel's mode set and DPMS on, and the stopped and held pipes; the `hdmi` suite
+the load as an HDMI output starts. No check covers the palette over a system resume or a client's
+exit.
 
 ### Refused transitions
 

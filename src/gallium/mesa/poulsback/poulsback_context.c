@@ -284,12 +284,12 @@ static bool polygon_mode_supported(struct poulsback_context *c, enum mesa_prim m
             return refused(c, "mixed polygon modes outside a CCW window");
     }
     if (mode != MESA_PRIM_TRIANGLES && mode != MESA_PRIM_TRIANGLE_STRIP &&
-        mode != MESA_PRIM_TRIANGLE_FAN && mode != MESA_PRIM_QUADS &&
+        mode != MESA_PRIM_TRIANGLE_FAN && mode != MESA_PRIM_QUADS && mode != MESA_PRIM_QUAD_STRIP &&
         !(mode == MESA_PRIM_POLYGON &&
           ((front == PIPE_POLYGON_MODE_LINE && back == PIPE_POLYGON_MODE_LINE) ||
            (pair && ((front == PIPE_POLYGON_MODE_LINE && back == PIPE_POLYGON_MODE_FILL) ||
                      (front == PIPE_POLYGON_MODE_FILL && back == PIPE_POLYGON_MODE_LINE))))))
-        return refused(c, "polygon mode LINE or POINT of quad strips or polygons");
+        return refused(c, "polygon mode LINE or POINT of polygons");
     if (vs && poulsback_vertex_shader_edge_flags(vs) &&
         (front != PIPE_POLYGON_MODE_LINE || back != PIPE_POLYGON_MODE_LINE ||
          (mode != MESA_PRIM_TRIANGLES && mode != MESA_PRIM_QUADS && mode != MESA_PRIM_POLYGON) ||
@@ -800,6 +800,8 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
     struct poulsback_fragment_state state = *packed;
     uint32_t viewport[6], samplers = poulsback_fragment_samplers(fragment);
     state.invariant = poulsback_vertex_shader_invariant(c->bound[VS]->u.vs.gpu);
+    state.unorm =
+        poulsback_vertex_shader_passed(c->bound[VS]->u.vs.gpu, c->bound[ELEMENTS]->u.ve.unorm8);
     const enum mesa_prim prim = u_reduced_prim(info->mode);
     const bool sink = poulsback_context_depth_only(c) && c->scene_target == c->depth_only_sink;
     state.isp.vistest = counter;
@@ -2853,6 +2855,10 @@ static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned
         fail(c, e);
     c->swap_flush = (flags & PIPE_FLUSH_END_OF_FRAME) != 0;
     e = poulsback_context_flush_frame(c);
+    /* A fence covers a frame that a refusal kept open: it is submitted or dropped now. It can be
+     * kept twice, before its SUBMIT and at it. */
+    for (unsigned kept = 0; kept < 2 && f && c->frame && poulsback_context_capacity(e); kept++)
+        e = poulsback_context_flush_frame(c);
     c->swap_flush = false;
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_FRAME_WRITER, written);
     if (e && !poulsback_context_capacity(e))
@@ -2877,12 +2883,17 @@ static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned
     if (e)
         fail(c, e);
     /* A failed or still pending operation answers with the failed fence, never with the last job's;
-     * before the first job the answer is signalled, never NULL. Both are preallocated. */
+     * before the first job the answer is signalled, never NULL. Both are preallocated. The failed
+     * fence is finished at once, so unless the context stopped, its jobs end first: a program may
+     * write over what they read. */
     if (f) {
         struct pipe_fence_handle *out = c->last_fence ? c->last_fence : c->signalled_fence;
         if (c->error || c->slice || c->depth_mip.active || c->colour_copy.written ||
-            c->wide.pending || c->wide.fill.fills)
+            c->wide.pending || c->wide.fill.fills) {
+            if (!c->error && c->last_fence)
+                (void)p->screen->fence_finish(p->screen, NULL, c->last_fence, OS_TIMEOUT_INFINITE);
             out = c->failed_fence;
+        }
         p->screen->fence_reference(p->screen, f, out);
     }
     if ((flags & PIPE_FLUSH_END_OF_FRAME) && poulsback_metrics_on())

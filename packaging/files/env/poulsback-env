@@ -120,6 +120,7 @@ scope() {
         name=${2:-}
     else
         dir=$etc
+        user= # root's own choice is not everyone's
         name=${1:-}
         need_root "$verb"
     fi

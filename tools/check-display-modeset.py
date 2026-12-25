@@ -428,6 +428,11 @@ def extract_items(texts, items, defines, output):
 def extract(stage, output):
     texts = {name: (stage / name).read_text() for name in {*ITEMS, *DEFINES}}
     extract_items(texts, ITEMS, DEFINES, output)
+    # What the CRTC's init declares of its gamma; the fixture checks that nothing is missing.
+    gamma = r"(?m)^\t(?:drm_mode_crtc_set_gamma_size|drm_crtc_enable_color_mgmt)\(.*\);\n"
+    (output / "crtc-gamma-init.current.inc").write_text(
+        "".join(re.findall(gamma, texts["psb_intel_display.c"]))
+    )
     texts = {name: (ROOT / name).read_text() for name in {*PROJECT_ITEMS, *PROJECT_DEFINES}}
     extract_items(texts, PROJECT_ITEMS, PROJECT_DEFINES, output)
     shutil.copyfile(stage / "psb_intel_reg.h", output / "psb_intel_reg.h")

@@ -146,6 +146,9 @@ static void *create_elements(struct pipe_context *p, unsigned count,
         for (i = 0; i < count; i++) {
             s->u.ve.components[i] = poulsback_vertex_element(e[i].src_format);
             s->u.ve.bytes[i] = (uint8_t)util_format_get_blocksize(e[i].src_format);
+            if (e[i].src_format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                e[i].src_format == PIPE_FORMAT_B8G8R8A8_UNORM)
+                s->u.ve.unorm8 |= 1u << i;
         }
     }
     return s;

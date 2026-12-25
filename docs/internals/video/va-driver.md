@@ -1124,8 +1124,9 @@ chips.
 
 ### Known presentation limits
 
-- xfwm4 4.18 reports no vsync on the tested X servers although they offer Present, GLX and
-  SYNC. Its composited desktop can tear. Its XRender compositor uses the EXA CPU path for
+- xfwm4 4.18 composites without vsync in a user's first session, although the X server offers
+  Present, GLX and SYNC, and can tear there
+  ([X11 desktops](../../using/playback.md#x11-desktops)). Its XRender compositor uses the EXA CPU path for
   window sources, and a fullscreen transition can cost a few frames at the start of playback.
 - Weston's GL composition reached about 6 to 10 frames per second with the tested 1080p30 video
   that missed the overlay.

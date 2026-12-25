@@ -80,7 +80,8 @@ static struct pipe_resource *make(struct pipe_screen *screen, enum pipe_format f
     return make_bound(screen, format, PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW);
 }
 
-/* st binds an empty element list for a vertex shader that reads no input (its draw fetches a
+/* The elements a colour may be read from as bytes (unorm8): four unsigned normalized ones, RGBA or
+ * BGRA. st binds an empty element list for a vertex shader that reads no input (its draw fetches a
  * dummy element, test_vertex_elements.c); the limits stay: a list past PIPE_MAX_ATTRIBS or
  * a count without elements is the caller's error. */
 static void vertex_elements(void)
@@ -95,6 +96,16 @@ static void vertex_elements(void)
     delete_elements(&c.base, s);
     s = create_elements(&c.base, 1, &one);
     CHECK(s && !c.error && s->u.ve.count == 1 && s->u.ve.components[0]);
+    delete_elements(&c.base, s);
+    static const enum pipe_format mixed[] = {
+        PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_SNORM,
+        PIPE_FORMAT_R8G8B8A8_USCALED,   PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16B16A16_UNORM,
+        PIPE_FORMAT_R8G8_UNORM};
+    struct pipe_vertex_element many[ARRAY_SIZE(mixed)] = {0};
+    for (unsigned i = 0; i < ARRAY_SIZE(mixed); i++)
+        many[i].src_format = mixed[i];
+    s = create_elements(&c.base, ARRAY_SIZE(many), many);
+    CHECK(s && !c.error && s->u.ve.unorm8 == (1u << 1 | 1u << 4));
     delete_elements(&c.base, s);
     CHECK(list_is_empty(&c.states));
     CHECK(!create_elements(&c.base, 1, NULL) && c.error == -EINVAL);

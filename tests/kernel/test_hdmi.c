@@ -301,10 +301,11 @@ static void mode_set_audio(void)
 {
     struct poulsback_hdmi *hdmi = setup(true);
     u8 junk[MAX_ELD_BYTES], sink[MAX_ELD_BYTES];
+    const int luts = mock_luts;
     memcpy(sink, mock_sink_eld, sizeof(sink));
     mock_bar0[HDMI_HSR / 4] = HDMI_HSR_HPD;
     probe(hdmi);
-    CHECK(!mode_set(hdmi) && bases == 1);
+    CHECK(!mode_set(hdmi) && bases == 1 && mock_luts == luts + 1);
     CHECK(gpu[PIPEBCONF / 4] & PIPEACONF_ENABLE && gpu[DSPBCNTR / 4] & DISPLAY_PLANE_ENABLE);
     CHECK(mock_bar0[HDMI_VIDEO / 4] ==
           (POULSBACK_HDMI_VIDEO_ENABLE | POULSBACK_HDMI_VIDEO_HSYNC_HIGH |

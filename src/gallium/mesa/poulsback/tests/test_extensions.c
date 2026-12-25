@@ -79,12 +79,14 @@ int main(void)
     CHECK(!strncmp(gl, "-GL_ARB_draw_elements_base_vertex ", 34));
     CHECK(!strstr(gl, "GLX_"));
     CHECK(!strstr(gl, "GL_EXT_EGL_image_storage"));
+    CHECK(!strstr(gl, "GL_ARB_sync"));
     driDestroyOptionCache(&cache);
 
-    configure(&info, &cache, "+GL_ARB_sync", "-GLX_ARB_create_context_robustness", &gl, &glx);
+    configure(&info, &cache, "+GL_ARB_provoking_vertex", "-GLX_ARB_create_context_robustness", &gl,
+              &glx);
     CHECK(!strcmp(glx, GLX_OURS " -GLX_ARB_create_context_robustness"));
     size_t n = strlen(gl);
-    CHECK(n > 13 && !strcmp(gl + n - 13, " +GL_ARB_sync"));
+    CHECK(n > 25 && !strcmp(gl + n - 25, " +GL_ARB_provoking_vertex"));
     CHECK(!strncmp(gl, "-GL_ARB_draw_elements_base_vertex ", 34));
     driDestroyOptionCache(&cache);
 

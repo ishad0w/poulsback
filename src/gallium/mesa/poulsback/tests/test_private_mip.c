@@ -70,10 +70,20 @@ static uint32_t plane_bo_flags, plane_bo_class = POULSBACK_BO_CLASS_GENERAL;
 static unsigned plane_imports, plane_closes;
 static unsigned kms_create_count, kms_primary_closes, kms_private_closes;
 static bool kms_prime_export_fail, kms_prime_import_fail, kms_primary_close_fail, kms_bad_bo_size;
+/* Set, each PRIME import on the driver's own fd is a BO of its own (KMS_POOL_HANDLE and up), so that
+ * several SCANOUT images live at once; else all are handle 52. */
+#define KMS_POOL_HANDLE 70u
+static bool kms_pool;
+static unsigned kms_pool_next;
+static bool kms_private_handle(uint32_t handle)
+{
+    return handle == 52 ||
+           (kms_pool && handle >= KMS_POOL_HANDLE && handle < KMS_POOL_HANDLE + kms_pool_next);
+}
 static int kms_scanout_create_errno; /* the next SCANOUT BO_CREATE fails with it */
-/* GET_LEASE on the KMS fd: -1 refused (not a master), 0 objects (an empty lease: wlroots'
- * allocator fd), more (a master's every mode object). */
-static int kms_lease_objects = 3;
+/* GET_LEASE on the KMS fd: -1 refused with kms_lease_errno (EACCES: not a master), 0 objects (an
+ * empty lease: wlroots' allocator fd), more (a master's every mode object). */
+static int kms_lease_objects = 3, kms_lease_errno = EACCES;
 static bool kms_display_dark; /* DISPLAY_INFO all zero: no CRTC lit (sway's output off) */
 /* The KMS fd's connectors (GETRESOURCES, GETCONNECTOR): two, the first disconnected; the second
  * connected unless kms_connector_off, listing 1024x600 and then the
@@ -298,7 +308,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         if (video_kms)
             kms_primary_fd = fd;
         if (kms_lease_objects < 0) {
-            errno = EACCES;
+            errno = kms_lease_errno;
             return -1;
         }
         lease->count_objects = (uint32_t)kms_lease_objects;
@@ -493,8 +503,8 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             return 0;
         }
         if (kms_fixture_mode && bo->handle != HANDLE) {
-            CHECK(bo->handle == 51 || bo->handle == 52);
-            if (bo->handle == 52)
+            CHECK(bo->handle == 51 || kms_private_handle(bo->handle));
+            if (bo->handle != 51)
                 CHECK(fd != kms_primary_fd);
             bo->size = 16384;
             bo->gpu_va = GPU_VA;
@@ -530,7 +540,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             kms_video_closes++;
             return 0;
         }
-        if (kms_fixture_mode && (close_bo->handle == 51 || close_bo->handle == 52)) {
+        if (kms_fixture_mode && (close_bo->handle == 51 || kms_private_handle(close_bo->handle))) {
             if (close_bo->handle == 51) {
                 CHECK(fd == kms_primary_fd);
                 kms_primary_closes++;
@@ -538,7 +548,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
                     errno = EIO;
                     return -1;
                 }
-            } else if (close_bo->handle == 52) {
+            } else {
                 CHECK(fd != kms_primary_fd);
                 kms_private_closes++;
             }
@@ -840,7 +850,7 @@ int drmPrimeFDToHandle(int fd, int prime, uint32_t *handle)
             errno = EIO;
             return -1;
         }
-        *handle = 52;
+        *handle = kms_pool ? KMS_POOL_HANDLE + kms_pool_next++ : 52;
         return 0;
     }
     CHECK(fd >= 0 && prime >= 0 && live_bytes);
@@ -9898,7 +9908,18 @@ static void npot_mipmap_jobs(int fd)
  * EGL's fence sync (dri_create_fence) takes NULL for EGL_BAD_ALLOC, while GL's glFenceSync takes
  * it for signalled, and both now read the same signalled fence. With the real fence callbacks the
  * wait is finished at once without error, a server wait returns and nothing is submitted. The
- * last job's fence, and a stopped context's failed fence, are handed out as before. */
+ * last job's fence, and a stopped context's failed fence, are handed out as before. The failed
+ * fence of a store that still waits (its image is mapped) comes after the last job's end, as it
+ * is finished at once itself. */
+static struct pipe_fence_handle *flush_waited;
+static bool flush_wait(struct pipe_screen *screen, struct pipe_context *p,
+                       struct pipe_fence_handle *fence, uint64_t timeout)
+{
+    (void)screen, (void)p;
+    CHECK(timeout == OS_TIMEOUT_INFINITE);
+    flush_waited = fence;
+    return true;
+}
 static void unsubmitted_flush_fence(int fd)
 {
     struct pipe_screen screen = {.is_format_supported = mip_format_supported};
@@ -9935,9 +9956,29 @@ static void unsubmitted_flush_fence(int fd)
     screen.fence_reference(&screen, &c->last_fence, job);
     p->flush(p, &gl, 0);
     CHECK(gl == job);
+    engine_alloc = false;
+    struct pipe_resource *mapped =
+        cpu_make(&screen, PIPE_FORMAT_B8G8R8A8_UNORM, 8, 8, 0, PIPE_BIND_SAMPLER_VIEW);
+    engine_alloc = true;
+    struct pipe_transfer *map = NULL;
+    const struct pipe_box box = {.width = 8, .height = 8, .depth = 1};
+    CHECK(p->texture_map(p, mapped, 0, PIPE_MAP_WRITE, &box, &map));
+    screen.fence_finish = flush_wait;
+    c->colour_copy.surface.texture = mapped;
+    c->colour_copy.written = true;
+    p->flush(p, NULL, 0);
+    CHECK(!flush_waited && !c->error);
+    p->flush(p, &gl, 0);
+    CHECK(gl == c->failed_fence && flush_waited == job && !c->error);
+    c->colour_copy.surface.texture = NULL;
+    c->colour_copy.written = false;
+    c->colour_copy.error = 0;
+    p->texture_unmap(p, map);
+    pipe_resource_reference(&mapped, NULL);
+    flush_waited = NULL;
     c->error = -EIO;
     p->flush(p, &gl, 0);
-    CHECK(gl == c->failed_fence);
+    CHECK(gl == c->failed_fence && !flush_waited);
     c->error = 0;
     screen.fence_reference(&screen, &c->last_fence, NULL);
     screen.fence_reference(&screen, &job, NULL);
@@ -12034,6 +12075,33 @@ static void slice_frame_unended(int fd)
     p->flush(p, NULL, 0);
     CHECK(!c->error && !c->frame && !c->slice && frame_submits == lasting_submits + 2u);
     pipe_resource_reference(&lasting, NULL);
+    /* A flush that hands out a fence keeps no refused frame: its fence is that frame's. Refused
+     * before its SUBMIT, then also by SUBMIT, twice as the refused flush retries once itself. */
+    for (unsigned refusals = 0; refusals <= 2; refusals += 2) {
+        struct pipe_resource *fenced_zs =
+            cpu_make(&screen, PIPE_FORMAT_Z24X8_UNORM, 8, 8, 0, PIPE_BIND_DEPTH_STENCIL);
+        struct pipe_framebuffer_state fenced = fb;
+        fenced.zsbuf.texture = fenced_zs;
+        p->set_framebuffer_state(p, &fenced);
+        p->clear(p, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &grey, 1.0, 0);
+        p->clear(p, PIPE_CLEAR_COLOR0, 0xf, 0, &part, &grey, 1.0, 0);
+        CHECK(!c->error && c->frame && c->slice && c->last_fence);
+        pipeline_roles(c);
+        const unsigned fenced_submits = frame_submits;
+        struct pipe_fence_handle *fence = NULL;
+        pipeline_alloc_fail = 0;
+        pipeline_alloc_retire = true;
+        submit_refuse_after = frame_submits;
+        submit_refuse_errno = ENOSPC;
+        submit_refusals = refusals;
+        p->flush(p, &fence, 0);
+        pipeline_alloc_retire = false;
+        CHECK(!c->error && !c->frame && !c->slice && pipeline_alloc_fail < 0 && !submit_refusals &&
+              frame_submits == fenced_submits + 2u && fence && fence == c->last_fence);
+        screen.fence_reference(&screen, &fence, NULL);
+        pipe_resource_reference(&fenced_zs, NULL);
+    }
+    puts("slice frame refused in a flush with a fence: submitted by that flush");
     const pid_t lost = fork();
     CHECK(lost >= 0);
     if (!lost) {
@@ -14584,24 +14652,72 @@ static void scanout_kms_fixture(int fd)
         CHECK(cursor && kms_create_count == made + 4);
         ls.resource_destroy(&ls, cursor);
         CHECK(!poulsback_resource_domain_destroy(ld));
-        /* A master's fd (GET_LEASE lists its objects) and a non-master's keep the mode rule: the
-         * glamor and kmscube pixmaps stay out of the display reserve. */
+        /* A master's fd (GET_LEASE lists its objects) keeps the mode rule: the glamor and kmscube
+         * pixmaps stay out of the display reserve. */
         p.bind = PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_RENDER_TARGET;
-        for (int objects = -1; objects <= 3; objects += 4) {
-            kms_lease_objects = objects;
-            ld = NULL;
-            CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
-            expected_bytes = 16384, live_bytes = 0;
-            primary = ls.resource_create(&ls, &p);
-            CHECK(primary && kms_create_count == made + 4);
-            ls.resource_destroy(&ls, primary);
-            /* the cursor's size too: no cursor rule off the lease (display dark) */
-            expected_bytes = 16384, live_bytes = 0;
-            cursor = ls.resource_create(&ls, &t);
-            CHECK(cursor && kms_create_count == made + 4);
-            ls.resource_destroy(&ls, cursor);
-            CHECK(!poulsback_resource_domain_destroy(ld));
+        kms_lease_objects = 3;
+        ld = NULL;
+        CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
+        expected_bytes = 16384, live_bytes = 0;
+        primary = ls.resource_create(&ls, &p);
+        CHECK(primary && kms_create_count == made + 4);
+        ls.resource_destroy(&ls, primary);
+        CHECK(!poulsback_resource_domain_destroy(ld));
+        /* KWin 5 makes its pointer's images on that file: at the cursor plane's size, bound for
+         * scanout, eight at a time are SCANOUT images with a KMS handle; the ninth is write-back
+         * without a line, and a destroyed one's place is taken again */
+        const unsigned before_cursors = kms_create_count;
+        struct pipe_resource *cursors[POULSBACK_WS_CURSORS], *over;
+        kms_pool = true;
+        ld = NULL;
+        CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
+        for (unsigned i = 0; i < POULSBACK_WS_CURSORS; i++) {
+            cursors[i] = ls.resource_create(&ls, &argb);
+            ph = (struct winsys_handle){.type = WINSYS_HANDLE_TYPE_KMS};
+            CHECK(cursors[i] && kms_create_count == before_cursors + i + 1);
+            CHECK(ls.resource_get_handle(&ls, NULL, cursors[i], &ph,
+                                         PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE) &&
+                  ph.handle == 51 && ph.stride == 256);
         }
+        char cursor_said[256];
+        for (unsigned i = 0; i < 2; i++) {
+            expected_bytes = 16384, live_bytes = 0;
+            err_begin();
+            over = ls.resource_create(&ls, &argb);
+            err_end(cursor_said, sizeof(cursor_said));
+            CHECK(over && live_bytes == 16384 && !cursor_said[0] &&
+                  kms_create_count == before_cursors + POULSBACK_WS_CURSORS + i);
+            ls.resource_destroy(&ls, over);
+            ls.resource_destroy(&ls, cursors[i]);
+            cursors[i] = ls.resource_create(&ls, &argb);
+            CHECK(cursors[i] && kms_create_count == before_cursors + POULSBACK_WS_CURSORS + i + 1);
+        }
+        /* a refusal, for room too, and a creation that fails after its BO was made: write-back,
+         * and no place is lost: the free one is still there after more of them than places */
+        ls.resource_destroy(&ls, cursors[0]);
+        for (unsigned i = 0; i < 4 * (POULSBACK_WS_CURSORS + 1); i++) {
+            kms_scanout_create_errno = i % 4 == 0 ? ENOSPC : i % 4 == 1 ? ENOMEM : 0;
+            kms_prime_export_fail = i % 4 == 2;
+            kms_bad_bo_size = i % 4 == 3;
+            expected_bytes = 16384, live_bytes = 0;
+            over = ls.resource_create(&ls, &argb);
+            CHECK(over && live_bytes == 16384 && !kms_scanout_create_errno);
+            ls.resource_destroy(&ls, over);
+        }
+        kms_prime_export_fail = kms_bad_bo_size = false;
+        const unsigned before_last = kms_create_count;
+        cursors[0] = ls.resource_create(&ls, &argb);
+        CHECK(cursors[0] && kms_create_count == before_last + 1);
+        for (unsigned i = 0; i < POULSBACK_WS_CURSORS; i++)
+            ls.resource_destroy(&ls, cursors[i]);
+        /* SHARED alone is no pointer image */
+        expected_bytes = 16384, live_bytes = 0;
+        over = ls.resource_create(&ls, &c);
+        CHECK(over && live_bytes == 16384 && kms_create_count == before_last + 1);
+        ls.resource_destroy(&ls, over);
+        CHECK(!poulsback_resource_domain_destroy(ld));
+        kms_pool = false;
+        kms_create_count = before_cursors; /* the counts below go on from there */
         /* Weston on the master's fd makes its output's primaries before its first modeset, while
          * DISPLAY_INFO names another mode or none: bound for scanout at the
          * size of a mode a connected connector lists, they are SCANOUT images with a KMS handle
@@ -14637,9 +14753,9 @@ static void scanout_kms_fixture(int fd)
               kms_create_count == made + 7);
         /* write-back: SHARED alone (not bound for scanout: its KMS probe is answered quietly), and
          * bound for scanout at a size no connector lists (the listed mode's width, another
-         * height), with that connector disconnected (its stale modes do not count), or on a
-         * non-master's fd (each KMS refusal one stderr line: GBM would hand out handle 0) */
-        for (int c = 0; c < 4; c++) {
+         * height), or with that connector disconnected (its stale modes do not count); the first
+         * KMS refusal of a screen is one stderr line: GBM would hand out handle 0 */
+        for (int c = 0; c < 3; c++) {
             struct pipe_resource w = p;
             uint32_t bytes = 16384;
             if (c == 0)
@@ -14647,24 +14763,18 @@ static void scanout_kms_fixture(int fd)
             if (c == 1)
                 w.height0 = 64, bytes = 32768;
             kms_connector_off = c == 2;
-            if (c == 3) {
-                CHECK(!poulsback_resource_domain_destroy(ld));
-                kms_lease_objects = -1;
-                ld = NULL;
-                CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
-            }
             const unsigned queries = kms_connector_queries;
             expected_bytes = bytes, live_bytes = 0;
             struct pipe_resource *wb = ls.resource_create(&ls, &w);
             CHECK(wb && kms_create_count == made + 7);
-            /* SHARED alone and the non-master ask no connector */
-            CHECK((kms_connector_queries == queries) == (c == 0 || c == 3));
+            /* SHARED alone asks no connector */
+            CHECK((kms_connector_queries == queries) == (c == 0));
             char said[256];
             ph = (struct winsys_handle){.type = WINSYS_HANDLE_TYPE_KMS};
             err_begin();
             CHECK(!ls.resource_get_handle(&ls, NULL, wb, &ph, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE));
             err_end(said, sizeof(said));
-            if (c == 0)
+            if (c != 1)
                 CHECK(!said[0]);
             else
                 CHECK(!strncmp(said, "poulsback: resource export (type 1 ", 35) &&
@@ -14674,6 +14784,45 @@ static void scanout_kms_fixture(int fd)
         }
         kms_connector_off = false;
         CHECK(!poulsback_resource_domain_destroy(ld));
+        /* KWin allocates on a second open of the card, no master (GET_LEASE: EACCES), and hands
+         * the buffer to the master's fd: bound for scanout, an image of a listed mode's or the
+         * cursor plane's size is SCANOUT there; of any other size, or SHARED alone, write-back. */
+        kms_lease_objects = -1;
+        ld = NULL;
+        CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
+        const struct {
+            uint32_t width, height;
+            bool bound, scanout;
+        } sizes[] = {{128, 32, true, true}, {64, 64, true, true},    {128, 64, true, false},
+                     {64, 32, true, false}, {128, 32, false, false}, {64, 64, false, false}};
+        unsigned scanouts = made + 7;
+        for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+            struct pipe_resource w = p;
+            w.width0 = sizes[i].width, w.height0 = sizes[i].height;
+            w.bind = PIPE_BIND_SHARED | PIPE_BIND_RENDER_TARGET |
+                     (sizes[i].bound ? PIPE_BIND_SCANOUT : 0);
+            expected_bytes = w.width0 * w.height0 * 4, live_bytes = 0;
+            struct pipe_resource *made_w = ls.resource_create(&ls, &w);
+            scanouts += sizes[i].scanout;
+            CHECK(made_w && kms_create_count == scanouts);
+            ls.resource_destroy(&ls, made_w);
+        }
+        /* a cursor's failed SCANOUT creation fails: ADDFB2 would refuse a write-back one */
+        kms_scanout_create_errno = ENOMEM;
+        CHECK(!ls.resource_create(&ls, &t) && !kms_scanout_create_errno &&
+              kms_create_count == scanouts);
+        /* another error says nothing about the master: neither size is taken */
+        kms_lease_errno = EOPNOTSUPP;
+        for (unsigned i = 0; i < 2; i++) {
+            struct pipe_resource w = p;
+            w.width0 = sizes[i].width, w.height0 = sizes[i].height;
+            expected_bytes = 16384, live_bytes = 0;
+            struct pipe_resource *plain = ls.resource_create(&ls, &w);
+            CHECK(plain && kms_create_count == scanouts);
+            ls.resource_destroy(&ls, plain);
+        }
+        kms_lease_errno = EACCES;
+        CHECK(!poulsback_resource_domain_destroy(ld));
         /* on a render node (Xwayland's glamor asks every pixmap for scanout) the same KMS
          * refusal stays quiet: no KMS fd, no framebuffer to make */
         kms_fixture_mode = false;
@@ -14681,7 +14830,7 @@ static void scanout_kms_fixture(int fd)
         CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
         expected_bytes = 16384, live_bytes = 0;
         struct pipe_resource *node = ls.resource_create(&ls, &p);
-        CHECK(node && kms_create_count == made + 7);
+        CHECK(node && kms_create_count == scanouts);
         char node_said[256];
         ph = (struct winsys_handle){.type = WINSYS_HANDLE_TYPE_KMS};
         err_begin();
@@ -14758,6 +14907,50 @@ static void private_storage_forms(int fd)
         pipe_resource_reference(&r, NULL);
     }
     CHECK(!poulsback_resource_domain_destroy(domain));
+    /* st's read-back of alpha: a STAGING target of that form is not made and st copies on the CPU,
+     * so nothing is said. That goes by the creation's own error: the line for a staging texture
+     * without memory comes after it, and it stays away after a refused KMS handle, the domain's
+     * first error. The same form asked for otherwise is named. */
+    for (unsigned kms = 0; kms < 2; kms++) {
+        const struct {
+            enum pipe_format format;
+            enum pipe_resource_usage usage;
+            bool no_memory;
+            const char *line; /* NULL: none */
+        } asked[] = {
+            {PIPE_FORMAT_A8_UNORM, PIPE_USAGE_STAGING, false, NULL},
+            {PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_USAGE_STAGING, true, "error -12 "},
+            {PIPE_FORMAT_A8_UNORM, PIPE_USAGE_STAGING, false, NULL},
+            {PIPE_FORMAT_A8_UNORM, PIPE_USAGE_DEFAULT, false, "error -22 "},
+        };
+        struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
+                                  .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                  .width0 = 79,
+                                  .height0 = 15,
+                                  .depth0 = 1,
+                                  .array_size = 1,
+                                  .bind = PIPE_BIND_RENDER_TARGET};
+        CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+        if (kms) {
+            struct pipe_resource *r = screen.resource_create(&screen, &t);
+            struct winsys_handle handle = {.type = WINSYS_HANDLE_TYPE_KMS};
+            CHECK(r && !screen.resource_get_handle(&screen, NULL, r, &handle, 0) &&
+                  poulsback_resource_domain_error(domain) == -EOPNOTSUPP);
+            pipe_resource_reference(&r, NULL);
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(asked); i++) {
+            char said[256];
+            t.format = asked[i].format;
+            t.usage = asked[i].usage;
+            multi_create_refusals = asked[i].no_memory;
+            err_begin();
+            struct pipe_resource *r = screen.resource_create(&screen, &t);
+            err_end(said, sizeof(said));
+            CHECK(!r && !multi_create_refusals);
+            CHECK(asked[i].line ? strstr(said, asked[i].line) != NULL : !said[0]);
+        }
+        CHECK(!poulsback_resource_domain_destroy(domain));
+    }
 }
 /* Another thread's open map of a texture's storage (a shared context's glTexSubImage or
  * glGetTexImage) makes a GPU use of it wait until the unmap, not fail with -EBUSY, which stopped

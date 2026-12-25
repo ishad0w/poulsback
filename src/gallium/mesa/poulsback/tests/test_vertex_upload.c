@@ -205,6 +205,26 @@ static void two_transfers(struct pipe_context *ctx, struct pipe_screen *screen,
     ctx->buffer_unmap(ctx, t1);
     CHECK(!r->mapped && !d->transfers && !memcmp(r->cpu, model, BUFFER_BYTES));
 
+    /* Reads share bytes: feedback maps an interleaved buffer once for each array. A write over
+     * either read refuses, and so does a read over a write. */
+    p1 = map_range(ctx, buffer, PIPE_MAP_READ, 0, 96, &t1);
+    p2 = map_range(ctx, buffer, PIPE_MAP_READ, 16, 96, &t2);
+    CHECK(p1 == r->cpu && p2 == r->cpu + 16 && !d->error && r->mapped == 2);
+    static const unsigned writes[] = {PIPE_MAP_WRITE, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+                                      PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
+                                      PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE};
+    for (unsigned i = 0; i < ARRAY_SIZE(writes); i++) {
+        CHECK(!map_range(ctx, buffer, writes[i], 100, 4, &t3) && d->error == -EBUSY);
+        d->error = 0;
+    }
+    ctx->buffer_unmap(ctx, t1);
+    ctx->buffer_unmap(ctx, t2);
+    p1 = map_range(ctx, buffer, PIPE_MAP_WRITE, 0, 16, &t1);
+    CHECK(p1 && !map_range(ctx, buffer, PIPE_MAP_READ, 8, 16, &t2) && d->error == -EBUSY);
+    d->error = 0;
+    ctx->buffer_unmap(ctx, t1);
+    CHECK(!r->mapped && !d->transfers && !memcmp(r->cpu, model, BUFFER_BYTES));
+
     /* clear_buffer is u_default_clear_buffer over buffer_map: beside a mapped range it writes
      * exactly its pattern (a partial last element too) and leaves the mapped bytes, whose
      * pointer stays valid; over it, it writes nothing. */

@@ -54,11 +54,14 @@ int poulsback_ws_create(int fd, struct poulsback_ws **out);
 /* -EBUSY while images, renders or depths exist. */
 int poulsback_ws_destroy(struct poulsback_ws *ws);
 /* WB is write-back and snooped by the GPU. SCANOUT is write-combined and can be page-flipped. WC is
- * write-combined and never page-flipped. The CPU reads both of these slowly. */
+ * write-combined and never page-flipped. The CPU reads both of these slowly. CURSOR is SCANOUT for
+ * a pointer image on the master's file, -ENOSPC while POULSBACK_WS_CURSORS of them exist. */
+#define POULSBACK_WS_CURSORS 8u
 enum poulsback_ws_placement {
     POULSBACK_WS_PLACEMENT_WB,
     POULSBACK_WS_PLACEMENT_SCANOUT,
     POULSBACK_WS_PLACEMENT_WC,
+    POULSBACK_WS_PLACEMENT_CURSOR,
 };
 /* A window-system image's placement (docs/internals/mesa/index.md#scanout-placement). WL_WINDOW is
  * our Mesa patch's mark on a Wayland window's images and an Xwayland window's back buffers, which
@@ -81,8 +84,12 @@ int poulsback_ws_image_create_storage(struct poulsback_ws *ws, uint32_t bytes,
 bool poulsback_ws_scanout_matches(const struct poulsback_ws *ws,
                                   const struct poulsback_ws_layout *layout);
 /* Whether LAYOUT has the size of a mode that a connected connector lists from its last probe,
- * though it may not be lit yet. Only on the current master's KMS fd; no probe is started. */
-bool poulsback_ws_scanout_mode_listed(const struct poulsback_ws *ws,
+ * though it may not be lit yet, or on a KMS fd that is no master (KWin's allocator fd) the cursor
+ * plane's. Not on an empty lease; no probe is started. */
+bool poulsback_ws_scanout_size_listed(const struct poulsback_ws *ws,
+                                      const struct poulsback_ws_layout *layout);
+/* The winsys was made on the current master's file and the layout is of the cursor plane's size. */
+bool poulsback_ws_master_cursor_sized(const struct poulsback_ws *ws,
                                       const struct poulsback_ws_layout *layout);
 /* The winsys was made on a primary node. */
 bool poulsback_ws_has_kms(const struct poulsback_ws *ws);
@@ -91,10 +98,11 @@ bool poulsback_ws_has_kms(const struct poulsback_ws *ws);
 void poulsback_ws_lease_cursor_size(const struct poulsback_ws *ws, uint32_t *width,
                                     uint32_t *height);
 /* A window image's scanout role at its creation (docs/internals/mesa/index.md#scanout-placement).
- * BGR32: the format is BGRX or BGRA. mode: of the display's layout, or of a listed mode. lease:
- * made on an empty lease; cursor: at the lease's cursor size. */
+ * BGR32: the format is BGRX or BGRA. mode: of the display's layout, or of a listed size. lease:
+ * made on an empty lease; cursor: at the lease's cursor size. master_cursor: none of these, at the
+ * cursor plane's size on the master's file. */
 struct poulsback_ws_scanout_role {
-    bool mode, lease, cursor;
+    bool mode, lease, cursor, master_cursor;
 };
 static inline struct poulsback_ws_scanout_role
 poulsback_ws_scanout_role(const struct poulsback_ws *ws, const struct poulsback_ws_layout *layout,
@@ -107,8 +115,10 @@ poulsback_ws_scanout_role(const struct poulsback_ws *ws, const struct poulsback_
         poulsback_scanout_lease_candidate(bind_scanout, bgr32, cursor_width, cursor_height);
     role.mode = (bind_scanout || bind_shared) && bgr32 &&
                 (poulsback_ws_scanout_matches(ws, layout) ||
-                 (bind_scanout && !role.lease && poulsback_ws_scanout_mode_listed(ws, layout)));
+                 (bind_scanout && !role.lease && poulsback_ws_scanout_size_listed(ws, layout)));
     role.cursor = role.lease && layout->width == cursor_width && layout->height == cursor_height;
+    role.master_cursor = bind_scanout && bgr32 && !role.mode && !role.lease &&
+                         poulsback_ws_master_cursor_sized(ws, layout);
     return role;
 }
 /* fd is borrowed. Importing a BO again gives another reference to the same image; -EPROTO when the

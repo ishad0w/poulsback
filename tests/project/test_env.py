@@ -134,6 +134,32 @@ class TestPoulsbackEnv(unittest.TestCase):
         own = {"GST_PLUGIN_FEATURE_RANK": "vah264dec:NONE"}
         self.assertEqual(self.r.exported(own)["GST_PLUGIN_FEATURE_RANK"], "vah264dec:NONE")
 
+    def test_gtk3_set_is_off_until_enabled(self):
+        self.assertRegex(self.r.run("list").stdout, r"gtk3-gles +off .*\(not enabled\)")
+        self.assertNotIn("GDK_GL", self.r.exported())
+        self.r.run("enable", "gtk3-gles")
+        # Without "legacy" GTK 3 aborts a program that asks for OpenGL 3.
+        self.assertEqual(self.r.exported().get("GDK_GL"), "gles:legacy")
+        self.assertIn("GDK_GL=gles:legacy\n", self.r.run("environment").stdout)
+        self.assertEqual(self.r.exported({"GDK_GL": "disable"})["GDK_GL"], "disable")
+        self.r.run("disable", "gtk3-gles")
+        self.assertNotIn("GDK_GL", self.r.exported())
+
+    def test_root_own_choice_is_not_everyones(self):
+        (self.r.share / "default/gstreamer-va").unlink()
+        home = Path(self.tmp.name) / "root-home"
+        home.mkdir()
+        env = {"HOME": str(home)}
+        self.r.run("enable", "--user", "gstreamer-va", env=env)
+        self.r.run("enable", "gstreamer-va", env=env)
+        self.assertEqual(
+            os.readlink(self.r.etc / "gstreamer-va.env"), str(self.r.share / "gstreamer-va.env")
+        )
+        self.r.run("disable", "gstreamer-va", env=env)
+        self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va.env"))
+        self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va"))
+        self.assertEqual(self.r.exported(env).get("GST_VA_ALL_DRIVERS"), "1")
+
     def test_a_user_opts_out_for_themselves(self):
         home = Path(self.tmp.name) / "home"
         home.mkdir()
@@ -223,9 +249,10 @@ class TestPoulsbackEnv(unittest.TestCase):
         self.assertIn(f'"Unsupported driver: {vendor}"', text)
 
     def test_set_file_says_what_why_when_and_how_off(self):
-        text = (ENV / "gstreamer-va.env").read_text()
-        for word in ("Why:", "On:", "Off:", "poulsback-env disable gstreamer-va"):
-            self.assertIn(word, text)
+        for name in ("gstreamer-va", "gtk3-gles"):
+            text = (ENV / f"{name}.env").read_text()
+            for word in ("Why:", "On:", "Off", f"poulsback-env disable {name}"):
+                self.assertIn(word, text, name)
 
 
 if __name__ == "__main__":

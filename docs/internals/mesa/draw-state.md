@@ -610,12 +610,13 @@ object or edge-index list is sent.
 
 ### Edge lists
 
-A remaining triangle, strip or fan draw with LINE or POINT on either face keeps
+A remaining triangle, strip, fan, quad or quad strip draw with LINE or POINT on either face keeps
 the vertices and vertex program.
 
 - Each edge-list triangle carries three indices and a fourth short selecting its
   visible edges.
-- A quad split into triangles keeps its outside edges and hides the diagonal.
+- A quad, or each quad of a strip, split into triangles keeps its outside edges and hides the
+  diagonal.
   Both triangles use vertex 3 as the provoking vertex.
 - For a LINE/LINE polygon the boundary flags also hide diagonals across slices.
 
@@ -643,7 +644,7 @@ shader-produced flags are refused.
 | --- | --- |
 | LINE/FILL, either face order | Separate front- and back-face object state. |
 | POINT/FILL, FILL/POINT, POINT/LINE, LINE/POINT | The same two-sided object route for triangles and quads, with point size and line width both exactly one, with no culling, stencil, bottom-up FBO or CW front face. |
-| Equal LINE/LINE or POINT/POINT on triangles, strips, fans and quads (and LINE/LINE polygons) | Support single-face culling with either front face, with stencil and in a bottom-up FBO. |
+| Equal LINE/LINE or POINT/POINT on triangles, strips, fans, quads and quad strips (and LINE/LINE polygons) | Support single-face culling with either front face, with stencil and in a bottom-up FBO. |
 
 LINE faces with smooth-line state draw aliased, as do ordinary smooth lines.
 
@@ -688,7 +689,7 @@ Refused by name (the draw is skipped):
 
 - face pairs outside LINE/LINE, POINT/POINT, mixed LINE/FILL and the width-one
   POINT pairs described above;
-- quad strips and POINT or mixed-mode polygons other than different-offset
+- POINT or mixed-mode polygons other than different-offset
   LINE/FILL;
 - per-vertex edge flags outside LINE/LINE triangles, quads or polygons with a
   direct scalar vertex input in R8_UNORM, R8_USCALED or R32_FLOAT;

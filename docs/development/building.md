@@ -802,7 +802,7 @@ table shows where each target's XLibre server comes from.
 - **Alpine:** Mesa is built as a replacement for the system libraries. The VA subpackage installs
   `poulsback_drv_video.so`.
 - **Every target:** the VA package also carries `packaging/files/env`: `poulsback-env`, its
-  `gstreamer-va` set (on by default) and the session hooks that apply the sets
+  `gstreamer-va` (on by default) and `gtk3-gles` (off) sets and the session hooks that apply the sets
   ([session environment](../using/environment.md)):
 
     - `/etc/profile.d/poulsback-env.sh`;

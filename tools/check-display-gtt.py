@@ -679,7 +679,6 @@ def main():
             statement(adapter_source, assignment, filename + " adapter admission")
     access_groups = (
         (power, ("gma_display_get", "gma_display_put", "gma_i2c_get", "gma_i2c_put")),
-        ((stage / "gma_display.c").read_text(), ("gma_crtc_gamma_set",)),
         (
             (stage / "psb_intel_lvds.c").read_text(),
             ("psb_intel_lvds_get_modes",),

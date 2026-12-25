@@ -77,6 +77,9 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
 int poulsback_vertex_shader_tc_input(const struct poulsback_vertex_shader *, uint16_t location);
 /* The outputs that are the same on every vertex of a draw, by location below 64; 0 for NULL. */
 uint64_t poulsback_vertex_shader_invariant(const struct poulsback_vertex_shader *);
+/* The outputs, by location below 64, that are one of INPUTS (bit I: input I) unchanged; 0 for
+ * NULL. */
+uint64_t poulsback_vertex_shader_passed(const struct poulsback_vertex_shader *, uint32_t inputs);
 /* The input passed unchanged as POSITION's x and y, with constant z and w into ZW, or -1. */
 int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader *, float zw[2]);
 /* The input that the program transforms into the position (sgx535_vertex_nir_position_matrix), its

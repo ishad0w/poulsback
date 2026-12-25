@@ -886,8 +886,24 @@ differs from it by one step on 128 of the 1.07e9 floats in [0, 1],
 those nearest `(k + .5) / 255`, which the double rounding packs one
 lower. Every `k / 255` is exact, and one step is within GL's precision.
 
-Gallium marks COL0 `unorm` while `clamp_vertex_color` holds (GL 2.1
-2.14.9 keeps a clamped colour at the framebuffer's precision).
+Gallium marks `unorm`:
+
+- COL0 while `clamp_vertex_color` holds (GL 2.1 2.14.9 keeps a clamped
+  colour at the framebuffer's precision);
+- a varying of four components that the vertex program copies unchanged
+  from an attribute of four normalized bytes, RGBA or BGRA
+  (`poulsback_vertex_shader_passed`). GL gives such a varying no reduced
+  precision, but its values lie in [0, 1], so the program's result keeps the
+  bounds above: one step for a product, two for a blended pixel, and more
+  under fog, an alpha test or a logic op. The attribute's format is the bound
+  vertex elements', so one program can hold both forms. A varying that is a
+  texture coordinate, is flat or carries another output in its fourth
+  component stays F32.
+
+The mark refuses no program: a colour without a byte form is compiled in F32
+under the same key. Each form is a body of its own among the four a program
+keeps, and the least recently drawn one gives way; each has its own
+[form without the alpha](#dead-alpha), which takes none of the four.
 
 #### Packed COL0
 
@@ -997,7 +1013,8 @@ clamps, an F32 COL0 and fog colours off the byte grid, the result is:
 
 - within one step of the F32 program and of GL for a colour of bytes
   (packed COL0, a uniform);
-- within two for an F32 COL0 packed first and for a chained colour (f's
+- within two for an F32 colour packed first (COL0 or a varying marked
+  `unorm`) and for a chained colour (f's
   byte, F's byte and the `sop2`'s rounding on top of the colour's own
   step);
 - the alpha is the form's without fog, byte for byte.
@@ -1432,29 +1449,34 @@ the colour then iterates from its own slot.
 
 ### Native derivatives
 
-Native derivatives take straight-line F32 `dFdx` and `dFdy` expressions
-over the inputs below. Desktop GLSL has them, and OpenGL ES 2 contexts get
+Native derivatives take F32 `dFdx` and `dFdy` expressions over the inputs below in a
+program that compiles to straight-line code. Desktop GLSL has them, and OpenGL ES 2 contexts get
 them through `GL_OES_standard_derivatives` (the screen's
 `fragment_shader_derivatives` cap). The same backend checks apply to both. Inputs:
 
 - smooth generic varyings;
 - `gl_FragCoord` (the window's Y words, height and −1, on the window and
-  on a colour-only FBO alike, as every program reads it);
-- float uniforms;
+  on an FBO alike, as every program reads it);
+- float, integer and boolean uniforms;
 - supported scalar ALU.
 
 Vector components, swizzles, modifiers and repeated derivatives use the
-same scalar backend. A derivative is called in the entry's straight
-line. Per-pixel conditionals around its operands or results are
-accepted once they flatten into selects, and any flow the backend IR
-keeps refuses (the check is on that IR).
+same scalar backend. Where the source calls a derivative does not matter: the check is on the
+backend IR. Conditionals around it, its operands or its results are accepted once they flatten into
+selects, and loops once they unroll; any flow that IR keeps refuses. A derivative from a flattened
+branch or an unrolled loop is then computed in every pixel of the quad, like any other. The fine
+and coarse forms and operands that are not F32 refuse before that, as the IR no longer tells them
+apart.
 
 The draw takes triangles on a single-sample BGRA8 or BGRX8 colour
-surface (a 24-bit visual's window) with all four channels written and depth, stencil, alpha test,
-blending and logic op disabled. The window and
-colour-only FBO paths use the framebuffer's actual dimensions and the
-ordinary validated viewport; derivative instructions do not encode image
-sizes. An FBO has no depth attachment and renders into an unshared 2D texture of one level.
+surface with all four channels written, alpha test and logic op disabled and a
+stencil that cannot change: no test, no write mask, or KEEP for every operation. Blending, the
+depth test and such a stencil test are free, and a window, an imported
+buffer and an FBO with or without a depth attachment are one path: a gradient
+comes from the quad's iterated values, and the epilogue, the tests and the
+target only decide what becomes of the pixel. Every path uses the framebuffer's
+actual dimensions and the ordinary validated viewport; derivative instructions
+do not encode image sizes.
 
 Mesa lowers Y derivatives by multiplying the operand by the X component
 of its framebuffer-orientation uniform: −1 for a top-down window, +1 for
@@ -1465,17 +1487,15 @@ shape.
 
 ### Derivatives with sampling
 
-On the window path, straight-line derivatives can coexist with implicit
-2D U8X4 sampling when:
+Straight-line derivatives can coexist with implicit 2D U8X4 sampling when:
 
 - derivative operands do not depend on texture results;
-- sample coordinates depend on neither texture nor derivative results;
-- at least one already iterated smooth F32 varying is dead before the
-  first sample.
+- sample coordinates depend on neither texture nor derivative results.
 
-Its existing primaries stage computed coordinates without increasing the
-primary budget; values kept for outputs or read later prevent reuse.
-Other live primary ranges are preserved.
+The primaries of a smooth F32 varying that is dead before the first sample
+stage computed coordinates without increasing the primary budget; values kept
+for outputs or read later prevent that reuse, and the coordinates then take
+temporaries. Other live primary ranges are preserved.
 
 Other limits:
 

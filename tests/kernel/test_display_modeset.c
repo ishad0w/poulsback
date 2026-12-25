@@ -304,9 +304,22 @@ struct drm_pending_vblank_event {
     u64 sent_count;
     unsigned int sent_cleanups;
 };
+/* drm_mode.h's entry and drm_property.h's blob, with drm_color_mgmt.h's size of a table. */
+struct drm_color_lut {
+    u16 red, green, blue, reserved;
+};
+struct drm_property_blob {
+    size_t length;
+    void *data;
+};
+static int drm_color_lut_size(const struct drm_property_blob *blob)
+{
+    return (int)(blob->length / sizeof(struct drm_color_lut));
+}
 struct drm_crtc_state {
-    bool enable, active, mode_changed, active_changed, connectors_changed;
+    bool enable, active, mode_changed, active_changed, connectors_changed, color_mgmt_changed;
     struct drm_display_mode mode, adjusted_mode;
+    struct drm_property_blob *gamma_lut;
     struct drm_pending_vblank_event *event;
     struct drm_crtc_commit *commit;
 };
@@ -366,8 +379,7 @@ struct drm_crtc {
         u32 id;
     } base;
     bool enabled;
-    u16 *gamma_store;
-    u32 gamma_size;
+    u32 gamma_size, gamma_lut_size;
     int x, y;
     struct drm_display_mode mode, hwmode;
 };
@@ -471,7 +483,6 @@ struct gma_crtc {
     bool programmed, typed_admitted;
     u32 primary_swaps;
     const struct gma_clock_funcs *clock_funcs;
-    u8 lut_adj[256];
     struct psb_gem_object *cursor_pobj;
     struct drm_gem_object *cursor_obj;
     uint32_t cursor_addr;
@@ -1580,7 +1591,8 @@ static bool module_get_refused;
 #define PTR_ERR(pointer) ((long)(pointer))
 #define IS_ERR(pointer) ((unsigned long)(pointer) >= (unsigned long)-4095)
 #define DRM_MODE_SCALE_FULLSCREEN 1 /* drm_mode.h; NO_SCALE is gma500's name for CENTER */
-#define DRM_MODE_SCALE_NO_SCALE 2
+#define DRM_MODE_SCALE_CENTER 2
+#define DRM_MODE_SCALE_NO_SCALE DRM_MODE_SCALE_CENTER
 #define DRM_MODE_SCALE_ASPECT 3
 #define DRM_PLANE_NO_SCALING (1 << 16)
 /* drm_fourcc.h */
@@ -2657,7 +2669,6 @@ static const struct psb_ops chip_ops = {.lvds_mask = 1 << 1, .cursor_needs_phys 
 static struct drm_psb_private owner;
 static struct gma_crtc crtcs[2];
 static struct drm_plane planes[2], cursors[2];
-static u16 gamma_ramp[2][3 * 256];
 static u8 vram[0x10000];
 static struct page cursor_pages[4];
 static struct page *cursor_page_list[4] = {&cursor_pages[0], &cursor_pages[1], &cursor_pages[2],
@@ -3000,9 +3011,27 @@ static int drm_add_modes_noedid(struct drm_connector *connector, int max_width, 
 static struct resource gtt_aperture;
 static struct page scratch_page_model = {.pfn = 0x10000UL};
 
+/* The legacy gamma size and GAMMA_LUT_SIZE that psb_intel_crtc_init declares. */
+static __attribute__((unused)) void drm_mode_crtc_set_gamma_size(struct drm_crtc *crtc, int size)
+{
+    crtc->gamma_size = (u32)size;
+}
+static __attribute__((unused)) void drm_crtc_enable_color_mgmt(struct drm_crtc *crtc,
+                                                               unsigned int degamma, bool ctm,
+                                                               unsigned int gamma)
+{
+    if (degamma || ctm)
+        fail("a CRTC declares a DEGAMMA_LUT or CTM that nothing programs");
+    crtc->gamma_lut_size = gamma;
+}
+static void crtc_gamma_init(struct gma_crtc *gma_crtc)
+{
+#include "crtc-gamma-init.current.inc"
+}
+
 static void reset_device(const struct panel *panel)
 {
-    unsigned int p, i;
+    unsigned int p;
     u32 table = MODEL_STOLEN_BASE + MODEL_STOLEN_BYTES - MODEL_APERTURE_PAGES * 4;
     model_mrst = false;
     memset(reg_model, 0, sizeof(reg_model));
@@ -3080,10 +3109,7 @@ static void reset_device(const struct panel *panel)
         c->base.primary = &planes[p];
         c->base.cursor = &cursors[p];
         c->base.helper_private = &psb_intel_helper_funcs;
-        for (i = 0; i < 3 * 256; i++)
-            gamma_ramp[p][i] = (u16)((i % 256) * 0x101);
-        c->base.gamma_store = gamma_ramp[p];
-        c->base.gamma_size = 256;
+        crtc_gamma_init(c);
         /* psb_intel_display.c:474-475 */
         c->cursor_pobj = &cursor_memory;
         c->cursor_addr = MODEL_STOLEN_BASE + cursor_memory.offset;
@@ -3113,7 +3139,7 @@ static void add_crtc(struct drm_atomic_state *s, unsigned int pipe)
     if (s->crtcs[pipe].ptr)
         return;
     n = copy(crtc->state, sizeof(*n));
-    n->mode_changed = n->active_changed = n->connectors_changed = false;
+    n->mode_changed = n->active_changed = n->connectors_changed = n->color_mgmt_changed = false;
     n->event = NULL;
     s->crtcs[pipe].ptr = crtc;
     s->crtcs[pipe].old_state = crtc->state;
@@ -7497,6 +7523,142 @@ static void atomic_event_no_plane(const struct panel *panel)
     free(capture_end(&c));
 }
 
+/* A commit of the CRTC alone with BLOB as its GAMMA_LUT
+ * (drm_atomic_crtc_set_property). */
+static int gamma_commit(unsigned int pipe, struct drm_property_blob *blob, bool test_only,
+                        bool nonblock)
+{
+    struct drm_atomic_state s = {.dev = &owner.dev};
+    struct drm_crtc_state *cs;
+    add_crtc(&s, pipe);
+    cs = s.crtcs[pipe].new_state;
+    cs->color_mgmt_changed = cs->gamma_lut != blob;
+    cs->gamma_lut = blob;
+    return commit_flags(&s, test_only, nonblock);
+}
+/* The legacy gamma ioctl with BLOB's ramps: refused without a gamma size or the
+ * property, or at another size, then the blocking commit the core makes for a
+ * CRTC without .gamma_set (drm_mode_gamma_set_ioctl, drm_crtc_legacy_gamma_set,
+ * drm_color_mgmt.c in linux 6.1). */
+static int gamma_legacy(unsigned int pipe, struct drm_property_blob *blob)
+{
+    const struct drm_crtc *crtc = &crtcs[pipe].base;
+    if (!crtc->gamma_size || !crtc->gamma_lut_size)
+        return -ENOSYS;
+    if ((u32)drm_color_lut_size(blob) != crtc->gamma_size)
+        return -EINVAL;
+    return gamma_commit(pipe, blob, false, false);
+}
+/* Whether the pipe's palette holds LUT, or the linear table for none. */
+static bool gamma_loaded(unsigned int pipe, const struct drm_color_lut *lut)
+{
+    unsigned int i;
+    for (i = 0; i < 256; i++) {
+        u32 r = lut ? lut[i].red >> 8 : i, g = lut ? lut[i].green >> 8 : i;
+        u32 b = lut ? lut[i].blue >> 8 : i;
+        if (*slot(psb_regmap[pipe].palette + 4 * i) != (r << 16 | g << 8 | b))
+            return false;
+    }
+    return true;
+}
+/* The hardware lines of a gamma_commit or gamma_legacy that must pass: LOADS
+ * palettes of 256 words and no other register. */
+static void gamma_lines(unsigned int pipe, struct drm_property_blob *blob, bool legacy,
+                        unsigned int loads, const char *what)
+{
+    struct capture c;
+    char *log, *hw, *line;
+    int ret;
+    capture_begin(&c);
+    ret = legacy ? gamma_legacy(pipe, blob) : gamma_commit(pipe, blob, false, true);
+    log = capture_end(&c);
+    hw = hardware_lines(log);
+    line = strchr(hw, '\n');
+    if (ret || (loads ? !line || line[1] || !strstr(hw, ".palette[256] ") || strncmp(hw, "W ", 2)
+                      : *hw != 0))
+        fail(what);
+    free(hw);
+    free(log);
+}
+/* GAMMA_LUT: a table of 256 entries only; loaded once by a commit that changes
+ * it on a running pipe, with no mode set, by every mode set and DPMS on
+ * otherwise, never on a stopped or held pipe; the linear table without one;
+ * each pipe its own. */
+static void atomic_gamma(const struct panel *panel)
+{
+    static struct drm_color_lut warm[256], dim[256];
+    struct drm_property_blob table = {sizeof(warm), warm}, other = {sizeof(dim), dim};
+    struct drm_property_blob small = {sizeof(warm) - sizeof(warm[0]), warm};
+    struct drm_property_blob large = {2 * sizeof(warm), warm};
+    struct poulsback_display_owner *o;
+    struct buffer console, vga, front;
+    struct capture c;
+    unsigned int i;
+    for (i = 0; i < 256; i++) {
+        warm[i] = (struct drm_color_lut){
+            .red = (u16)(i << 8 | 0xff), .green = (u16)(i * 0xc0), .blue = (u16)(i * 0x80)};
+        dim[i] = (struct drm_color_lut){
+            .red = (u16)(i * 0x40), .green = (u16)(0xffff - i * 0x101), .blue = (u16)(i * 0x101)};
+    }
+    capture_begin(&c);
+    atomic_console(panel, &console);
+    if (crtcs[0].base.gamma_lut_size != 256 || crtcs[1].base.gamma_lut_size != 256)
+        fail("a CRTC does not declare a GAMMA_LUT of 256 entries");
+    if (!gamma_loaded(1, NULL))
+        fail("a mode set without a gamma table did not load the linear one");
+    if (gamma_commit(1, &small, true, false) != -EINVAL ||
+        gamma_commit(1, &small, false, false) != -EINVAL ||
+        gamma_commit(1, &large, false, true) != -EINVAL || !gamma_loaded(1, NULL) ||
+        crtcs[1].base.state->gamma_lut)
+        fail("a gamma table of another size than 256 was not refused");
+    gamma_lines(1, &table, false, 1, "a new gamma table was not one palette load alone");
+    if (!gamma_loaded(1, warm))
+        fail("the palette does not hold the committed gamma table");
+    gamma_lines(1, &table, false, 0, "a commit that keeps the gamma table wrote the hardware");
+    gamma_lines(1, &other, true, 1, "a legacy gamma table was not one palette load alone");
+    if (!gamma_loaded(1, dim))
+        fail("the palette does not hold the legacy gamma table");
+    owner.poulsback_sleep_prepared = true;
+    if (gamma_commit(1, &table, false, false) != -EBUSY || !gamma_loaded(1, dim))
+        fail("the closed display gate let a gamma table through");
+    owner.poulsback_sleep_prepared = false;
+    /* The console's blank stops the pipe. */
+    fbdev_dpms(&console, DRM_MODE_DPMS_OFF);
+    gamma_lines(1, &table, true, 0, "a gamma table on a stopped pipe wrote the hardware");
+    fbdev_dpms(&console, DRM_MODE_DPMS_ON);
+    if (!gamma_loaded(1, warm))
+        fail("DPMS on did not load the gamma table set while the pipe was off");
+    buffer_init(&vga, &xrgb8888, 1280, 800, 0x04000000U, false);
+    if (set_config_vga(&vga) || !gamma_loaded(0, NULL))
+        fail("a second pipe did not start with its own linear table");
+    gamma_lines(0, &other, true, 1, "pipe A's gamma table was not one palette load alone");
+    if (!gamma_loaded(0, dim) || !gamma_loaded(1, warm))
+        fail("the two pipes do not keep their own gamma tables");
+    memset(slot(psb_regmap[1].palette), 0, 4 * 256);
+    if (crtc_only(false) || crtc_only(true) || !gamma_loaded(1, warm))
+        fail("a mode set did not load the CRTC's gamma table");
+    gamma_lines(1, NULL, false, 1, "dropping the gamma table was not one palette load alone");
+    if (!gamma_loaded(1, NULL))
+        fail("no gamma table did not bring the linear one back");
+    /* Under a typed front DPMS off keeps the pipe, whose palette still loads. */
+    atomic_console(panel, &console);
+    typed_init(&front, &xrgb8888, 1280, 800, 0);
+    set_config(1, &front, &panel_mode, 0, 0);
+    connector_dpms(DRM_MODE_DPMS_OFF);
+    gamma_lines(1, &table, true, 1, "a gamma table under a typed front was not one load alone");
+    o = owner.poulsback_display_owners[1];
+    if (!o || !gamma_loaded(1, warm))
+        fail("the palette under a typed front does not hold the gamma table");
+    if (o) {
+        o->held = true;
+        gamma_lines(1, &other, true, 0, "a gamma table on a held pipe wrote the hardware");
+        o->held = false;
+    }
+    atomic_finish(&console, &front);
+    typed_free(&front);
+    free(capture_end(&c));
+}
+
 /* Under an owner gma500's scanout pin is on the owner's
  * console; a gma500 flip may move it to another legacy framebuffer, and a
  * typed show over that one is refused (the disable returns the console's). */
@@ -7755,6 +7917,7 @@ static void atomic_checks(void)
         atomic_dark_first_show_abort(&panels[i]);
         atomic_window_reclaim(&panels[i]);
         atomic_event_no_plane(&panels[i]);
+        atomic_gamma(&panels[i]);
         atomic_dark_store_missed(&panels[i]);
         atomic_typed_over_other_legacy(&panels[i]);
         atomic_other_legacy_finish(&panels[i], true);
@@ -7807,7 +7970,7 @@ struct drm_prop_enum_list {
     const char *name;
 };
 static const struct drm_prop_enum_list *created_enum;
-static int created_enum_count, core_scaling_calls;
+static int created_enum_count;
 static struct drm_property created_scaling = {.name = "scaling mode"};
 static struct drm_property *drm_property_create_enum(struct drm_device *dev, u32 flags,
                                                      const char *name,
@@ -7820,12 +7983,6 @@ static struct drm_property *drm_property_create_enum(struct drm_device *dev, u32
     created_enum = props;
     created_enum_count = num_values;
     return &created_scaling;
-}
-static int drm_mode_create_scaling_mode_property(struct drm_device *dev)
-{
-    dev->mode_config.scaling_mode_property = &created_scaling;
-    core_scaling_calls++;
-    return 0;
 }
 #include "framebuffer-c.current.inc"
 
@@ -10203,34 +10360,42 @@ static void lvds_connector_checks(void)
     owner.backlight_property = NULL;
 }
 
-/* Poulsbo's "scaling mode" lists exactly the modes its panel has a path for
- * (Full, Full aspect: no Center, no None); Oak Trail keeps the core's list. */
+/* The "scaling mode" lists exactly the modes the chip's panel has a path for: Full and Full aspect,
+ * and Center on Oak Trail. Every listed value is one that the set takes: KWin sets the core's None
+ * when it is listed, and leaves the panel off when the commit is refused. */
 static void scaling_property_checks(void)
 {
     static const struct drm_prop_enum_list want[] = {{DRM_MODE_SCALE_FULLSCREEN, "Full"},
-                                                     {DRM_MODE_SCALE_ASPECT, "Full aspect"}};
-    int i;
+                                                     {DRM_MODE_SCALE_ASPECT, "Full aspect"},
+                                                     {DRM_MODE_SCALE_CENTER, "Center"}};
     puts("=== scaling mode property");
-    reset_device(&panels[0]);
-    owner.dev.mode_config.scaling_mode_property = NULL;
-    psb_create_scaling_property(&owner.dev);
-    for (i = 0; i < created_enum_count; i++)
-        printf("poulsbo scaling mode %d %s\n", created_enum[i].type, created_enum[i].name);
-    if (owner.dev.mode_config.scaling_mode_property != &created_scaling || core_scaling_calls ||
-        created_enum_count != (int)ARRAY_SIZE(want))
-        fail("Poulsbo scaling mode property not its own enum");
-    for (i = 0; i < created_enum_count && i < (int)ARRAY_SIZE(want); i++)
-        if (created_enum[i].type != want[i].type || strcmp(created_enum[i].name, want[i].name))
-            fail("Poulsbo scaling mode enum not exactly Full, Full aspect");
-    model_mrst = true;
-    created_enum = NULL;
-    owner.dev.mode_config.scaling_mode_property = NULL;
-    psb_create_scaling_property(&owner.dev);
-    printf("oak trail scaling mode: core list %d\n", core_scaling_calls);
-    if (core_scaling_calls != 1 || created_enum ||
-        owner.dev.mode_config.scaling_mode_property != &created_scaling)
-        fail("Oak Trail scaling mode property not the core's");
-    core_scaling_calls = 0;
+    for (int chip = 0; chip < 2; chip++) {
+        const char *name = chip ? "oak trail" : "poulsbo";
+        const int count = chip ? 3 : 2;
+        struct drm_object_properties props = {1, {&created_scaling}, {DRM_MODE_SCALE_FULLSCREEN}};
+        struct gma_connector_state state = {0};
+        reset_device(&panels[0]);
+        model_mrst = chip;
+        created_enum = NULL;
+        created_enum_count = 0;
+        owner.dev.mode_config.scaling_mode_property = NULL;
+        psb_create_scaling_property(&owner.dev);
+        lvds_connector.dev = &owner.dev;
+        lvds_connector.base.properties = &props;
+        if (owner.dev.mode_config.scaling_mode_property != &created_scaling ||
+            created_enum_count != count)
+            fail("scaling mode property not the driver's own list");
+        for (int i = 0; i < created_enum_count; i++) {
+            printf("%s scaling mode %d %s\n", name, created_enum[i].type, created_enum[i].name);
+            if (i < count && (created_enum[i].type != want[i].type ||
+                              strcmp(created_enum[i].name, want[i].name)))
+                fail("scaling mode list");
+            if (psb_intel_lvds_atomic_set_property(&lvds_connector, &state.base, &created_scaling,
+                                                   (u64)created_enum[i].type))
+                fail("a listed scaling mode is refused");
+        }
+    }
+    lvds_connector.base.properties = &psb_lvds_props;
     reset_device(&panels[0]);
 }
 

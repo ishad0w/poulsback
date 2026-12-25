@@ -96,10 +96,10 @@ int poulsback_resource_domain_error(struct poulsback_resource_domain *);
 struct poulsback_slab_stats;
 bool poulsback_resource_buffer_counts(struct pipe_screen *, struct poulsback_slab_stats *);
 /* Installs the context's map, copy and subdata callbacks. A buffer map refuses a range that
- * overlaps an open transfer of the buffer, a whole-resource discard beside any transfer (-EBUSY
- * both) and unsupported usage, PIPE_MAP_DIRECTLY among it (-EINVAL). A copy refuses a buffer with
- * an open transfer; it takes buffers only. A failure changes no bytes and is kept as the domain's
- * error. Which writes rename, wait or go in place:
+ * overlaps an open transfer of the buffer, unless both only read, a whole-resource discard beside
+ * any transfer (-EBUSY both) and unsupported usage, PIPE_MAP_DIRECTLY among it (-EINVAL). A copy
+ * refuses a buffer with an open transfer; it takes buffers only. A failure changes no bytes and is
+ * kept as the domain's error. Which writes rename, wait or go in place:
  * docs/internals/mesa/resources.md#writes-to-busy-storage. A transfer whose CPU access could not
  * end stays open, held. */
 void poulsback_resource_context_init(struct pipe_context *);

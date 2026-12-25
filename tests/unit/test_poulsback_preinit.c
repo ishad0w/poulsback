@@ -12,7 +12,8 @@
  * subsection, so it refuses a screen without them, and only xf86SetDepthBpp sets the Display (a
  * default one when the section has none). The device is the server's fd unless a case opens its
  * own node (/dev/null), and the KMS display pre-init is a seam. Also a destroyed pixmap's BO recycle (poulsback_pixmap_recycle_bo)
- * on a pipe standing in for its dma-buf, and DRI3's size checks before an import. CPU only. */
+ * on a pipe standing in for its dma-buf, DRI3's size checks before an import, and the steps of a
+ * ScreenInit that nothing refuses. CPU only. */
 #include "poulsback_drv.c"
 #include "poulsback_dri2.c"
 #include <stdarg.h>
@@ -29,8 +30,10 @@ static unsigned long checks;
             exit(1);                                                                               \
         }                                                                                          \
     } while (0)
-/* A server or driver function PreInit never reaches. */
+/* A server or driver function no case reaches, and one that ScreenInit alone does. */
 #define UNREACHED() (fprintf(stderr, "FAIL: %s called\n", __func__), exit(1))
+static Bool starting;
+#define SCREEN_INIT() (starting ? (void)0 : UNREACHED())
 
 /* An option list as the server keeps it: name, value, next. */
 struct _XF86OptionRec {
@@ -354,64 +357,76 @@ xf86CrtcConfigPtr XF86_CRTC_CONFIG_PTR(ScrnInfoPtr s)
 }
 void miClearVisualTypes(void)
 {
-    UNREACHED();
+    SCREEN_INIT();
 }
 Bool miSetVisualTypes(int depth, int visuals, int bits, int preferred)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 int miGetDefaultVisualMask(int depth)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return 0;
 }
 Bool miSetPixmapDepths(void)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 Bool fbScreenInit(ScreenPtr screen, void *base, int x, int y, int dpix, int dpiy, int width,
                   int bpp)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 Bool fbPictureInit(ScreenPtr screen, void *formats, int count)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 void xf86SetBlackWhitePixels(ScreenPtr screen)
 {
-    UNREACHED();
+    SCREEN_INIT();
 }
 void xf86SetBackingStore(ScreenPtr screen)
 {
-    UNREACHED();
+    SCREEN_INIT();
 }
 void xf86SetSilkenMouse(ScreenPtr screen)
 {
-    UNREACHED();
+    SCREEN_INIT();
 }
 void *xf86GetPointerScreenFuncs(void)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return NULL;
 }
 void miDCInitialize(ScreenPtr screen, void *funcs)
 {
-    UNREACHED();
+    SCREEN_INIT();
 }
 Bool miCreateDefColormap(ScreenPtr screen)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 Bool xf86SaveScreen(ScreenPtr screen, int mode_)
 {
     UNREACHED();
 }
+/* The fences' functions: the server's, then the DDX's around them. */
+static unsigned fences;
 Bool miSyncShmScreenInit(ScreenPtr screen)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    CHECK(!fences++);
+    return TRUE;
 }
 Bool xf86SetDesiredModes(ScrnInfoPtr s)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 void xf86_hide_cursors(ScrnInfoPtr s)
 {
@@ -419,7 +434,8 @@ void xf86_hide_cursors(ScrnInfoPtr s)
 }
 Bool dri3_screen_init(ScreenPtr screen, const dri3_screen_info_rec *info)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 void xf86AddDriver(DriverPtr driver, void *module, int flags)
 {
@@ -427,7 +443,8 @@ void xf86AddDriver(DriverPtr driver, void *module, int flags)
 }
 Bool DRI2ScreenInit(ScreenPtr screen, DRI2InfoPtr info)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 void DRI2CloseScreen(ScreenPtr screen)
 {
@@ -447,7 +464,8 @@ Bool poulsback_server_is_regenerating(void)
 }
 Bool poulsback_display_screen_init(ScreenPtr screen, struct poulsback *pb)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 void poulsback_display_close_screen(ScreenPtr screen, struct poulsback *pb)
 {
@@ -459,7 +477,8 @@ void poulsback_display_restore_console_gamma(ScrnInfoPtr s)
 }
 Bool poulsback_exa_init(ScreenPtr screen, struct poulsback *pb)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 Bool poulsback_exa_promote_scanout(struct poulsback *pb, PixmapPtr pixmap)
 {
@@ -487,6 +506,11 @@ void poulsback_exa_free(struct poulsback *pb)
 }
 /* Whether one of X's 2D jobs failed (a held job): set by a case. */
 static Bool jobs_failed;
+void poulsback_exa_sync_init(ScreenPtr screen)
+{
+    SCREEN_INIT();
+    CHECK(fences++ == 1);
+}
 Bool poulsback_exa_jobs_failed(struct poulsback *pb)
 {
     return jobs_failed;
@@ -505,11 +529,11 @@ void poulsback_exa_settle(PixmapPtr pixmap)
 }
 void poulsback_render_capture_fb(struct poulsback *pb, ScreenPtr screen)
 {
-    UNREACHED();
+    SCREEN_INIT();
 }
 void poulsback_video_screen_init(ScreenPtr screen, struct poulsback *pb)
 {
-    UNREACHED();
+    SCREEN_INIT();
 }
 void poulsback_video_close(struct poulsback *pb)
 {
@@ -541,7 +565,8 @@ void poulsback_display_adjust_frame(ScrnInfoPtr scrn, int x, int y)
 }
 Bool poulsback_present_screen_init(ScreenPtr screen, struct poulsback *pb)
 {
-    UNREACHED();
+    SCREEN_INIT();
+    return TRUE;
 }
 void poulsback_present_close_screen(struct poulsback *pb)
 {
@@ -848,6 +873,23 @@ static void kept_size(void)
     close(pb.fd);
 }
 
+/* A server generation's ScreenInit with a kept front, every step taken: X's sync fences submit the
+ * open job before they trigger (poulsback_exa_sync_init, tests/unit/test_poulsback_exa_access.c). */
+static void screen_init(void)
+{
+    static VisualRec visual = {.class = DirectColor};
+    static ScreenRec started = {.visuals = &visual, .numVisuals = 1};
+    static struct poulsback pb;
+    pb = (struct poulsback){.server_fd = TRUE, .front = {.handle = 1, .pitch = 256}};
+    dri3_scrn = (ScrnInfoRec){.driverPrivate = &pb, .mask.red = 0xff0000};
+    starting = TRUE;
+    fences = 0;
+    CHECK(ScreenInit(&started, 0, NULL));
+    starting = FALSE;
+    CHECK(fences == 2 && dri3_scrn.vtSema && started.CloseScreen == CloseScreen &&
+          visual.redMask == 0xff0000);
+}
+
 int main(void)
 {
     server_node = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -861,6 +903,7 @@ int main(void)
     kept_size();
     dri3_import();
     dri3_import_lost();
+    screen_init();
     printf(
         "PASS: DDX PlatformProbe refusals and PreInit on an autoconfigured screen (%lu checks)\n",
         checks);

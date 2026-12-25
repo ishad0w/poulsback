@@ -60,7 +60,7 @@ struct poulsback_ws_image {
     uint64_t sync_flags;
     int dma_fd;
     uint32_t kms_handle;
-    bool mapped, sync_ended, private_texture, write_combined;
+    bool mapped, sync_ended, private_texture, write_combined, cursor;
     uint64_t gpu_va, mmap_offset;
 };
 
@@ -264,17 +264,41 @@ static bool connector_lists_mode(int fd, uint32_t id, uint32_t width, uint32_t h
     return found;
 }
 
-/* A lease with objects means the current master: an empty lease has its own rule. */
-bool poulsback_ws_scanout_mode_listed(const struct poulsback_ws *ws,
+static bool cursor_sized(int fd, const struct poulsback_ws_layout *layout)
+{
+    struct drm_get_cap width = {.capability = DRM_CAP_CURSOR_WIDTH};
+    struct drm_get_cap height = {.capability = DRM_CAP_CURSOR_HEIGHT};
+    return !drmIoctl(fd, DRM_IOCTL_GET_CAP, &width) && width.value == layout->width &&
+           !drmIoctl(fd, DRM_IOCTL_GET_CAP, &height) && height.value == layout->height;
+}
+
+bool poulsback_ws_master_cursor_sized(const struct poulsback_ws *ws,
+                                      const struct poulsback_ws_layout *layout)
+{
+    struct drm_mode_get_lease lease = {0};
+    return ws->kms_fd >= 0 && cursor_sized(ws->kms_fd, layout) &&
+           !drmIoctl(ws->kms_fd, DRM_IOCTL_MODE_GET_LEASE, &lease) && lease.count_objects;
+}
+
+/* A lease with objects means the current master, EACCES a file that is none: an empty lease has its
+ * own rule. */
+bool poulsback_ws_scanout_size_listed(const struct poulsback_ws *ws,
                                       const struct poulsback_ws_layout *layout)
 {
     struct drm_mode_get_lease lease = {0};
     struct drm_mode_card_res res = {0};
     uint32_t ids[32];
     bool found = false;
-    if (!ws || !layout || ws->kms_fd < 0 || !layout->width || !layout->height ||
-        drmIoctl(ws->kms_fd, DRM_IOCTL_MODE_GET_LEASE, &lease) || !lease.count_objects ||
-        drmIoctl(ws->kms_fd, DRM_IOCTL_MODE_GETRESOURCES, &res) || !res.count_connectors)
+    if (!ws || !layout || ws->kms_fd < 0 || !layout->width || !layout->height)
+        return false;
+    if (drmIoctl(ws->kms_fd, DRM_IOCTL_MODE_GET_LEASE, &lease)) {
+        if (errno != EACCES)
+            return false;
+        if (cursor_sized(ws->kms_fd, layout))
+            return true;
+    } else if (!lease.count_objects)
+        return false;
+    if (drmIoctl(ws->kms_fd, DRM_IOCTL_MODE_GETRESOURCES, &res) || !res.count_connectors)
         return false;
     const uint32_t asked = res.count_connectors < 32 ? res.count_connectors : 32;
     res = (struct drm_mode_card_res){.connector_id_ptr = (uintptr_t)ids, .count_connectors = asked};
@@ -392,11 +416,20 @@ static int create_image(struct poulsback_ws *ws, const struct poulsback_ws_layou
     return ret;
 }
 
+/* Counted from the list, which holds an image exactly as long as its BO. */
+static bool cursors_full(const struct poulsback_ws *ws)
+{
+    unsigned count = 0;
+    for (const struct poulsback_ws_image *image = ws->images; image; image = image->next)
+        count += image->cursor;
+    return count >= POULSBACK_WS_CURSORS;
+}
+
 /* The KMS handle is new, not a PRIME import into the caller's namespace (the exception:
  * kms_import_locked), so closing it takes nothing from the caller. The renderer imports the BO into
  * its own file. */
 static int create_scanout_image(struct poulsback_ws *ws, const struct poulsback_ws_layout *layout,
-                                struct poulsback_ws_image **out)
+                                bool cursor, struct poulsback_ws_image **out)
 {
     struct poulsback_ws_image *image = calloc(1, sizeof(*image));
     uint64_t required = (uint64_t)layout->stride * layout->height;
@@ -409,7 +442,13 @@ static int create_scanout_image(struct poulsback_ws *ws, const struct poulsback_
         return -ENOMEM;
     image->ws = ws;
     image->dma_fd = -1;
+    image->cursor = cursor;
     pthread_mutex_lock(&ws->lock);
+    if (cursor && cursors_full(ws)) {
+        ret = -ENOSPC;
+        free(image);
+        goto done;
+    }
     bo.flags = POULSBACK_BO_SCANOUT | POULSBACK_BO_CPU_WC |
                (ws->creation_nowait ? POULSBACK_BO_NO_WAIT : 0u);
     if (drmIoctl(ws->kms_fd, DRM_IOCTL_PB_BO_CREATE, &bo)) {
@@ -451,13 +490,14 @@ int poulsback_ws_image_create(struct poulsback_ws *ws, const struct poulsback_ws
 {
     /* The 2D class even when never flipped: the display server copies from the image with the 2D
      * core. */
-    const bool scanout = placement == POULSBACK_WS_PLACEMENT_SCANOUT;
+    const bool cursor = placement == POULSBACK_WS_PLACEMENT_CURSOR,
+               scanout = cursor || placement == POULSBACK_WS_PLACEMENT_SCANOUT;
     const uint32_t flags = scanout ? POULSBACK_BO_SCANOUT | POULSBACK_BO_CPU_WC
                            : placement == POULSBACK_WS_PLACEMENT_WC ? POULSBACK_BO_CPU_WC
                                                                     : 0;
     const int ret = !ws || !out ? -EINVAL : checked_layout(layout);
     if (!ret && scanout && ws->kms_fd >= 0)
-        return create_scanout_image(ws, layout, out);
+        return create_scanout_image(ws, layout, cursor, out);
     return ret ? ret
                : create_image(ws, layout, (uint64_t)layout->stride * layout->height, flags, false,
                               out);

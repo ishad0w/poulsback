@@ -304,7 +304,7 @@ timeout or unreadable status stops restore before the SGX power-on and IRQ insta
 ### Display gate and interrupts
 
 Before PCI power-down, the display gate closes admission to lid, ASLE, backlight, connector
-property and mode queries, legacy gamma, fast cursor moves and registered display I²C transfers.
+property and mode queries, atomic commits, fast cursor moves and registered display I²C transfers.
 Synchronous PM snapshot and replay retain their own known-powered I²C access while the gate is
 closed.
 

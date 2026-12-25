@@ -976,11 +976,158 @@ static void packed_col0_draws(void)
     compile_counts_end();
 }
 
-/* GL_COMBINE MODULATE with RGB_SCALE 2 as Mesa's fixed-function program gives it (the texel scaled
- * first, then times the other factor, each channel clamped): Quake's world (unit 0's GL_RGB texel
- * x unit 1's lightmap x 2, the alpha the lightmap's x the uniform colour's) takes the chained
- * colour word, two SOP2s, while the uniform lies in [0, 1], and the F32 program outside it; its
- * alias models (the texel x a smooth clamped COL0 x 2) pack COL0 and take one SOP2. */
+/* A varying that is a vertex attribute of four normalized bytes (poulsback_fragment_state.unorm)
+ * combines in bytes as COL0 does: the texel x VAR0. The attribute's format is the draw's:
+ * F32, bytes and F32 again each take their own body, an unchanged state the cached draw. A program
+ * drawn from both kinds of array in two states has a body for each of the four and compiles no
+ * more; a fifth evicts the oldest like any other. GUEST: VAR0's fourth dword
+ * carries another output (invariant_routing_slots), which bytes would clamp: the draw is the cached
+ * one. */
+static struct poulsback_fragment *byte_attribute_program(bool guest)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "bytes");
+    nir_def *zero = nir_imm_int(&b, 0), *in[11], *out;
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    for (unsigned k = 0; k < (guest ? 11u : 2u); k++)
+        in[k] = nir_load_interpolated_input(
+            &b,
+            guest && !k ? 3
+            : k == 10u  ? 1
+                        : 4,
+            32, bary, zero, .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_VAR0 + k, .num_slots = 1});
+    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+    tex->op = nir_texop_tex;
+    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    tex->coord_components = 2;
+    tex->dest_type = nir_type_float32;
+    tex->texture_index = tex->sampler_index = 0;
+    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_channels(&b, in[1], 3));
+    nir_def_init(&tex->instr, &tex->def, 4, 32);
+    nir_builder_instr_insert(&b, &tex->instr);
+    if (guest) {
+        for (unsigned k = 3; k < 10; k++)
+            in[2] = nir_fadd(&b, in[2], in[k]);
+        nir_terminate_if(&b, nir_flt_imm(&b, nir_fdot(&b, in[2], in[2]), 0.5));
+        in[0] = nir_vec4(&b, nir_channel(&b, in[0], 0), nir_channel(&b, in[0], 1),
+                         nir_channel(&b, in[0], 2), in[10]);
+    }
+    out = nir_fmul(&b, &tex->def, in[0]);
+    nir_store_output(&b, out, zero, .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "byte attribute");
+    const char *why = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &why);
+    ralloc_free(b.shader);
+    CHECK(f && !why);
+    return f;
+}
+static void byte_attribute_draws(void)
+{
+    static const uint64_t bytes = UINT64_C(1) << VARYING_SLOT_VAR0;
+    static const struct {
+        uint64_t unorm;
+        unsigned compiled;
+    } draws[] = {{0, 1}, {0, 0}, {bytes, 1}, {bytes, 0}, {0, 0}, {bytes << 1, 0}, {bytes, 0}};
+    float cb[8];
+    struct poulsback_fragment_texture t;
+    struct poulsback_fragment_state s;
+    const char *why = NULL;
+    uint64_t before[2], after[2];
+    cache_state(CHANGES, cb, &t, &s);
+    struct poulsback_fragment *f = byte_attribute_program(false);
+    uint32_t f32 = 0;
+    for (unsigned d = 0; f && d < ARRAY_SIZE(draws); d++) {
+        s.unorm = draws[d].unorm;
+        compile_counts(before);
+        const struct poulsback_frame_fragment *v = poulsback_fragment_draw(f, &s, &why);
+        compile_counts(after);
+        CHECK(v && !why && after[0] - before[0] == draws[d].compiled);
+        if (!d)
+            f32 = v ? v->instruction_count : 0;
+        /* four words packed, then one sop2 */
+        CHECK(v && f32 > 3u && v->instruction_count == (s.unorm & bytes ? 3u : f32));
+    }
+    poulsback_fragment_destroy(f);
+
+    f = byte_attribute_program(false);
+    for (unsigned k = 0; f && k < 14; k++) {
+        s.flat = k & 1u, s.unorm = k == 12u || k >> 1 & 1u ? bytes : 0;
+        s.frag_x = k == 12u ? 64 : 0;
+        compile_counts(before);
+        const struct poulsback_frame_fragment *v = poulsback_fragment_draw(f, &s, &why);
+        compile_counts(after);
+        /* 12 evicts state 0 of 8 to 11, which 13 does not draw */
+        CHECK(v && !why && after[0] - before[0] == (k < 4u || k == 12u) &&
+              v->instruction_count == (s.unorm ? 3u : f32));
+    }
+    poulsback_fragment_destroy(f);
+
+    f = byte_attribute_program(true);
+    if (!f)
+        return;
+    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+    cache_state(CHANGES, cb, &t, &s);
+    poulsback_fragment_tcs(f, tc);
+    CHECK(tc[0].location == VARYING_SLOT_VAR0 && tc[0].guest == VARYING_SLOT_VAR0 + 10 &&
+          tc[0].guest_component == 3u);
+    const struct poulsback_frame_fragment *plain = poulsback_fragment_draw(f, &s, &why);
+    s.unorm = bytes;
+    compile_counts(before);
+    CHECK(plain && !why && poulsback_fragment_draw(f, &s, &why) == plain);
+    compile_counts(after);
+    CHECK(after[0] == before[0]);
+    poulsback_fragment_destroy(f);
+    compile_counts_end();
+}
+
+/* poulsback_vertex_shader_passed: VAR0 is input 1 whole, and so is VAR1 of input 2; a component
+ * out of place, negated, a constant or another input's (VAR2 to VAR5) is no copy, and an input not
+ * asked for gives none. */
+static void vertex_passed_inputs(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "passed");
+    nir_def *in[3], *out[7];
+    for (unsigned k = 0; k < 3u; k++) {
+        nir_variable *v = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in");
+        v->data.location = VERT_ATTRIB_GENERIC0 + k;
+        v->data.driver_location = k;
+        in[k] = nir_load_var(&b, v);
+    }
+    nir_def *x = nir_channel(&b, in[1], 0), *y = nir_channel(&b, in[1], 1),
+            *z = nir_channel(&b, in[1], 2), *w = nir_channel(&b, in[1], 3);
+    out[0] = in[0];
+    out[1] = nir_vec4(&b, x, y, z, w);
+    out[2] = in[2];
+    out[3] = nir_vec4(&b, z, y, x, w);
+    out[4] = nir_vec4(&b, x, y, z, nir_fneg(&b, w));
+    out[5] = nir_vec4(&b, x, y, z, nir_imm_float(&b, 1.0f));
+    out[6] = nir_vec4(&b, x, y, z, nir_channel(&b, in[2], 3));
+    for (unsigned k = 0; k < ARRAY_SIZE(out); k++) {
+        nir_variable *v =
+            nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "out");
+        v->data.location = k ? VARYING_SLOT_VAR0 + (int)k - 1 : VARYING_SLOT_POS;
+        nir_store_var(&b, v, out[k], 0xf);
+    }
+    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+    const char *refusal = NULL;
+    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+    ralloc_free(b.shader);
+    CHECK(vs && !refusal);
+    if (!vs)
+        return;
+    static const uint64_t var0 = UINT64_C(1) << VARYING_SLOT_VAR0;
+    CHECK(poulsback_vertex_shader_passed(vs, 7u) == var0 * 3u);
+    CHECK(poulsback_vertex_shader_passed(vs, 2u) == var0);
+    CHECK(poulsback_vertex_shader_passed(vs, 4u) == var0 << 1);
+    CHECK(!poulsback_vertex_shader_passed(vs, 1u) && !poulsback_vertex_shader_passed(vs, 0));
+    CHECK(!poulsback_vertex_shader_passed(NULL, 7u));
+    poulsback_vertex_shader_destroy(vs);
+}
+
 /* UNIT's read at components COMPONENT and COMPONENT + 1 of LOCATION. */
 static nir_def *pair_texel(nir_builder *b, nir_def *bary, unsigned unit, unsigned location,
                            unsigned component)
@@ -1118,13 +1265,13 @@ static void invariant_routing(void)
             continue;
         struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
         const uint32_t tcs = poulsback_fragment_tcs(f, tc);
-        /* a derivative program refuses lines (no derivative window there) */
+        /* a derivative program refuses lines */
         for (unsigned draw = 0; draw < 3; draw += form == 1 && draw == 0 ? 2u : 1u) {
             float cb[8];
             struct poulsback_fragment_texture t;
             struct poulsback_fragment_state s;
             cache_state(CHANGES, cb, &t, &s);
-            s.derivative_window = form == 1;
+            s.derivative_target = form == 1;
             s.invariant = draw == 2 ? 0 : UINT64_C(3) << VARYING_SLOT_VAR0;
             if (draw == 1)
                 s.isp.object = SGX535_ISP_LINES;
@@ -1238,6 +1385,11 @@ static void invariant_routing_slots(void)
         poulsback_fragment_destroy(f);
     }
 }
+/* GL_COMBINE MODULATE with RGB_SCALE 2 as Mesa's fixed-function program gives it (the texel scaled
+ * first, then times the other factor, each channel clamped): Quake's world (unit 0's GL_RGB texel
+ * x unit 1's lightmap x 2, the alpha the lightmap's x the uniform colour's) takes the chained
+ * colour word, two SOP2s, while the uniform lies in [0, 1], and the F32 program outside it; its
+ * alias models (the texel x a smooth clamped COL0 x 2) pack COL0 and take one SOP2. */
 static void combine_scale_draws(void)
 {
     static const nir_shader_compiler_options options = {0};
@@ -2379,10 +2531,18 @@ static void gamma_draws(void)
 static const uint32_t derivative_viewport[6] = {0x3f800000u, 0x3f000000u, 0x3f800000u,
                                                 0x3f000000u, 0x3f000000u, 0x3f000000u};
 
-/* The state of a draw to a window (shared) or an FBO texture (not) of FORMAT. */
-static void derivative_state(enum pipe_format format, unsigned width, unsigned height, bool window,
-                             struct poulsback_fragment_state *state)
+/* The state of a draw with DEPTH and BLEND to a window (shared) or an FBO texture (not) of FORMAT,
+ * with a depth attachment where a depth or stencil test is on. */
+static void derivative_tested_state(enum pipe_format format, unsigned width, unsigned height,
+                                    bool window, const struct pipe_depth_stencil_alpha_state *depth,
+                                    const struct pipe_blend_state *blend,
+                                    struct poulsback_fragment_state *state)
 {
+    struct pipe_resource zs = {.target = PIPE_TEXTURE_2D,
+                               .format = PIPE_FORMAT_S8_UINT_Z24_UNORM,
+                               .width0 = width,
+                               .height0 = height,
+                               .bind = PIPE_BIND_DEPTH_STENCIL};
     struct pipe_resource target = {.target = PIPE_TEXTURE_2D,
                                    .format = format,
                                    .width0 = width,
@@ -2394,10 +2554,18 @@ static void derivative_state(enum pipe_format format, unsigned width, unsigned h
                                         .nr_cbufs = 1,
                                         .cbufs = {{.texture = &target, .format = format}}};
     const struct pipe_rasterizer_state raster = {0};
-    const struct pipe_depth_stencil_alpha_state depth = {0};
-    const struct pipe_blend_state blend = {.rt = {{.colormask = PIPE_MASK_RGBA}}};
-    CHECK(poulsback_fragment_state(&raster, &depth, &blend, &(const struct pipe_blend_color){0},
+    if (depth->depth_enabled || depth->stencil[0].enabled)
+        fb.zsbuf = (struct pipe_surface){.texture = &zs, .format = zs.format};
+    CHECK(poulsback_fragment_state(&raster, depth, blend, &(const struct pipe_blend_color){0},
                                    &(const struct pipe_stencil_ref){0}, &fb, false, state));
+}
+
+static void derivative_state(enum pipe_format format, unsigned width, unsigned height, bool window,
+                             struct poulsback_fragment_state *state)
+{
+    derivative_tested_state(
+        format, width, height, window, &(const struct pipe_depth_stencil_alpha_state){0},
+        &(const struct pipe_blend_state){.rt = {{.colormask = PIPE_MASK_RGBA}}}, state);
 }
 
 /* A bound program kept past the next draw. */
@@ -2455,8 +2623,7 @@ static void derivative_targets(struct poulsback_fragment *f)
             const char *refusal = NULL;
             struct poulsback_fragment_state state;
             derivative_state(targets[t].format, 17, 31, window, &state);
-            CHECK(state.derivative_window == (window && targets[t].taken) &&
-                  state.derivative_fbo == (!window && targets[t].taken));
+            CHECK(state.derivative_target == targets[t].taken);
             state.cb0 = cb;
             state.bytes = sizeof(cb);
             state.viewport = derivative_viewport;
@@ -2476,17 +2643,94 @@ static void derivative_targets(struct poulsback_fragment *f)
         }
 }
 
+/* Which tests and colour operations take a derivative draw: a compositor's premultiplied blend and
+ * a UI toolkit's depth test do, on a window and on an FBO alike; what writes part of a pixel, reads
+ * the target through a logic op, discards by the colour or updates the stencil stays refused. */
+static void derivative_tests(struct poulsback_fragment *f)
+{
+    static const struct pipe_rt_blend_state replace = {.colormask = PIPE_MASK_RGBA},
+                                            over = {
+                                                .blend_enable = 1,
+                                                .rgb_func = PIPE_BLEND_ADD,
+                                                .rgb_src_factor = PIPE_BLENDFACTOR_ONE,
+                                                .rgb_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+                                                .alpha_func = PIPE_BLEND_ADD,
+                                                .alpha_src_factor = PIPE_BLENDFACTOR_ONE,
+                                                .alpha_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+                                                .colormask = PIPE_MASK_RGBA};
+    static const struct {
+        struct pipe_depth_stencil_alpha_state depth;
+        struct pipe_blend_state blend;
+        bool taken;
+    } draws[] = {
+        {.blend = {.rt = {over}}, .taken = true},
+        {.depth = {.depth_enabled = 1, .depth_func = PIPE_FUNC_LESS},
+         .blend = {.rt = {over}},
+         .taken = true},
+        {.depth = {.depth_enabled = 1, .depth_writemask = 1, .depth_func = PIPE_FUNC_LESS},
+         .blend = {.rt = {replace}},
+         .taken = true},
+        {.depth = {.stencil = {{.enabled = 1, .func = PIPE_FUNC_EQUAL, .valuemask = 0xff}}},
+         .blend = {.rt = {over}},
+         .taken = true},
+        /* a write mask without an operation, an operation without a write mask */
+        {.depth = {.stencil = {{.enabled = 1,
+                                .func = PIPE_FUNC_EQUAL,
+                                .valuemask = 0xff,
+                                .writemask = 0xff},
+                               {.enabled = 1,
+                                .func = PIPE_FUNC_NOTEQUAL,
+                                .zpass_op = PIPE_STENCIL_OP_INCR,
+                                .valuemask = 0xff}}},
+         .blend = {.rt = {over}},
+         .taken = true},
+        {.depth = {.stencil = {{.enabled = 1,
+                                .func = PIPE_FUNC_EQUAL,
+                                .zpass_op = PIPE_STENCIL_OP_INCR,
+                                .valuemask = 0xff,
+                                .writemask = 0xff}}},
+         .blend = {.rt = {over}}},
+        {.depth = {.stencil = {{.enabled = 1, .func = PIPE_FUNC_EQUAL, .valuemask = 0xff},
+                               {.enabled = 1,
+                                .func = PIPE_FUNC_EQUAL,
+                                .fail_op = PIPE_STENCIL_OP_ZERO,
+                                .valuemask = 0xff,
+                                .writemask = 1}}},
+         .blend = {.rt = {over}}},
+        {.depth = {.alpha_enabled = 1, .alpha_func = PIPE_FUNC_GREATER, .alpha_ref_value = .5f},
+         .blend = {.rt = {replace}}},
+        {.blend = {.logicop_enable = 1, .logicop_func = PIPE_LOGICOP_XOR, .rt = {replace}}},
+        {.blend = {.rt = {{.colormask = PIPE_MASK_RGB}}}},
+    };
+    for (unsigned window = 0; window < 2; ++window)
+        for (unsigned d = 0; d < ARRAY_SIZE(draws); ++d) {
+            const float cb[9] = {7, 6, 5, 4, 3, window ? -1.0f : 1.0f, 2, 9, 8};
+            const char *refusal = NULL;
+            struct poulsback_fragment_state state;
+            derivative_tested_state(PIPE_FORMAT_B8G8R8A8_UNORM, 17, 31, window, &draws[d].depth,
+                                    &draws[d].blend, &state);
+            CHECK(state.derivative_target == draws[d].taken);
+            state.cb0 = cb;
+            state.bytes = sizeof(cb);
+            state.viewport = derivative_viewport;
+            const struct poulsback_frame_fragment *bound =
+                poulsback_fragment_draw(f, &state, &refusal);
+            CHECK(draws[d].taken ? bound && !refusal : !bound && refusal);
+        }
+}
+
 static void derivative_bind(struct poulsback_fragment *f, unsigned axes)
 {
     static const unsigned dimensions[][2] = {
         {1, 1}, {17, 31}, {65, 63}, {127, 95}, {SGX535_TEXTURE_MAX_SIZE, SGX535_TEXTURE_MAX_SIZE}};
     derivative_targets(f);
+    derivative_tests(f);
     for (unsigned i = 0; i < ARRAY_SIZE(dimensions); ++i)
         for (unsigned window = 0; window < 2; ++window) {
             struct poulsback_fragment_state state;
             derivative_state(PIPE_FORMAT_B8G8R8A8_UNORM, dimensions[i][0], dimensions[i][1], window,
                              &state);
-            CHECK(state.derivative_window == !!window && state.derivative_fbo == !window);
+            CHECK(state.derivative_target);
             float cb[9] = {7, 6, 5, 4, 3, window ? -1.0f : 1.0f, 2, 9, 8};
             const char *refusal = NULL;
             state.cb0 = cb;
@@ -2518,7 +2762,7 @@ static void derivative_bind(struct poulsback_fragment *f, unsigned axes)
                 CHECK(!poulsback_fragment_draw(f, &state, &refusal) && refusal);
                 state.bytes = sizeof(cb);
             }
-            state.derivative_window = state.derivative_fbo = false;
+            state.derivative_target = false;
             CHECK(!poulsback_fragment_draw(f, &state, &refusal) && refusal);
         }
 }
@@ -2616,13 +2860,15 @@ static void derivative_expressions(void)
 /* A derivative stays admitted when per-pixel conditionals around it flatten into selects (the
  * backend IR, not the NIR's block count, decides). Form 0: over gl_FragCoord, as in
  * fs-dfdx-accuracy, which only a window draw takes (its Y constants are the window's); 1: a
- * value merged from a branch, differentiated after the merge; refused: 2, the derivative in
- * the branch; 3, a uniform branch the IR keeps (more instructions than the flatten limit).
+ * value merged from a branch, differentiated after the merge; 2: the derivative in the branch;
+ * 4: a derivative of what a loop sums and another in its body, two rounds that unroll; refused:
+ * 3, a uniform branch the IR keeps (more instructions than the flatten limit), and 5, a derivative
+ * of 16 bits.
  * gl_FragCoord beside a texture read is refused too (derivative_texture). */
 static void derivative_flow(void)
 {
     static const nir_shader_compiler_options options = {0};
-    for (unsigned form = 0; form < 4; ++form) {
+    for (unsigned form = 0; form < 6; ++form) {
         nir_builder b =
             nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "derivative-flow");
         nir_def *zero = nir_imm_int(&b, 0), *color;
@@ -2649,6 +2895,24 @@ static void derivative_flow(void)
             nir_def *green = nir_imm_vec4(&b, 0, 1, 0, 1);
             nir_pop_if(&b, nif);
             color = nir_if_phi(&b, red, green);
+        } else if (form == 4) {
+            nir_variable *i = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+            nir_variable *sum = nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+            nir_store_var(&b, i, zero, 1);
+            nir_store_var(&b, sum, nir_channel(&b, v, 0), 1);
+            nir_loop *loop = nir_push_loop(&b);
+            nir_if *stop = nir_push_if(&b, nir_ige_imm(&b, nir_load_var(&b, i), 2));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, stop);
+            nir_def *x = nir_load_var(&b, sum);
+            nir_store_var(&b, sum, nir_fmul(&b, x, nir_fadd(&b, x, nir_ddx(&b, x))), 1);
+            nir_store_var(&b, i, nir_iadd_imm(&b, nir_load_var(&b, i), 1), 1);
+            nir_pop_loop(&b, loop);
+            nir_def *d = nir_ddx(&b, nir_load_var(&b, sum));
+            color = nir_vec4(&b, d, d, d, nir_imm_float(&b, 1));
+        } else if (form == 5) {
+            nir_def *d = nir_f2f32(&b, nir_ddx(&b, nir_f2f16(&b, nir_channel(&b, v, 0))));
+            color = nir_vec4(&b, d, d, d, nir_imm_float(&b, 1));
         } else {
             nir_def *condition =
                 form == 3 ? nir_flt(&b,
@@ -2677,13 +2941,13 @@ static void derivative_flow(void)
         nir_validate_shader(b.shader, "derivative flow");
         const char *refusal = NULL;
         struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
-        if (form >= 2) {
+        if (form == 3 || form == 5) {
             CHECK(!f && refusal);
             ralloc_free(b.shader);
             continue;
         }
         CHECK(f && !refusal);
-        if (form == 1) {
+        if (form) {
             derivative_bind(f, 1);
         } else {
             struct poulsback_fragment_state state;
@@ -2703,7 +2967,7 @@ static void derivative_flow(void)
             derivative_state(PIPE_FORMAT_B8G8R8A8_UNORM, 17, 31, false, &state);
             state.cb0 = cb, state.bytes = sizeof(cb), state.viewport = derivative_viewport;
             /* a colour-only FBO draws it, with the window's Y words: its height 31 and -1 */
-            CHECK(state.derivative_fbo && !state.derivative_window);
+            CHECK(state.derivative_target);
             bound = poulsback_fragment_draw(f, &state, &refusal);
             CHECK(bound && !refusal);
             height = sign = 0;
@@ -2718,10 +2982,13 @@ static void derivative_flow(void)
     }
 }
 
+/* A derivative beside a texture read: taken with every varying dead before the read (0), with one
+ * the output reads after it (3) and with an integer uniform (5); refused where the gradient is the
+ * read's own (1), the coordinate a gradient's (2) or the program reads gl_FragCoord (4). */
 static void derivative_texture(void)
 {
     static const nir_shader_compiler_options options = {0};
-    for (unsigned form = 0; form < 5; form++) {
+    for (unsigned form = 0; form < 6; form++) {
         nir_builder b =
             nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "mixed-derivative");
         nir_def *zero = nir_imm_int(&b, 0), *quarter = nir_imm_float(&b, .25f);
@@ -2748,6 +3015,8 @@ static void derivative_texture(void)
                      nir_ddy(&b, nir_channel(&b, q, 1)), nir_channel(&b, &tex->def, 0),
                      form == 3   ? nir_channel(&b, uv, 0)
                      : form == 4 ? nir_ddx(&b, nir_channel(&b, nir_load_frag_coord(&b), 0))
+                     : form == 5 ? nir_i2f32(&b, nir_load_uniform(&b, 1, 32, zero, .range = 1,
+                                                                  .dest_type = nir_type_int32))
                                  : nir_imm_float(&b, 1)),
             zero, .write_mask = 15, .src_type = nir_type_float32,
             .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
@@ -2755,12 +3024,13 @@ static void derivative_texture(void)
         nir_validate_shader(b.shader, "mixed derivative texture");
         const char *why = NULL;
         struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &why);
-        if (form) {
+        if (form == 1 || form == 2 || form == 4) {
             CHECK(!f && why);
             ralloc_free(b.shader);
             continue;
         }
         CHECK(f && !why);
+        const int32_t cb[4] = {3};
         struct pipe_resource resource = {.target = PIPE_TEXTURE_2D,
                                          .format = PIPE_FORMAT_B8G8R8A8_UNORM,
                                          .width0 = 8,
@@ -2776,7 +3046,9 @@ static void derivative_texture(void)
         CHECK(poulsback_texture_layout(&resource, &layout));
         CHECK(sgx535_texture_words(&layout, &sampler, &(const struct sgx535_texture_view){0},
                                    0x100000u, texture.words) == SGX535_TEXTURE_OK);
-        struct poulsback_fragment_state state = {.derivative_window = true,
+        struct poulsback_fragment_state state = {.derivative_target = true,
+                                                 .cb0 = cb,
+                                                 .bytes = sizeof(cb),
                                                  .key = {.colormask = 15},
                                                  .isp = {.object = SGX535_ISP_TRIANGLES},
                                                  .texture = {[0] = &texture}};
@@ -2785,15 +3057,30 @@ static void derivative_texture(void)
         unsigned samples = 0;
         for (uint32_t i = 0; i < bound->instruction_count; i++)
             if (bound->words[2u * i + 1u] >> 27 == 28) {
-                CHECK((bound->words[2u * i + 1u] & 0x00940004u) == 4u);
+                /* no .skipinv, .syncs or wide bank; coordinates in primaries unless the output reads
+                 * the varying they would replace */
+                CHECK((bound->words[2u * i + 1u] & 0x00940004u) == (form == 3 ? 0u : 4u));
                 samples++;
             }
         CHECK(samples == 1);
+        /* biased coordinates (an NPOT LINEAR texture under CLAMP_TO_EDGE): a longer program with the
+         * same sample */
+        const uint32_t unbiased = bound->instruction_count;
+        texture.form.apron = SGX535_FS_APRON_BIAS;
+        bound = poulsback_fragment_draw(f, &state, &why);
+        CHECK(bound && !why && !bound->per_instance && bound->instruction_count > unbiased);
+        samples = 0;
+        for (uint32_t i = 0; i < bound->instruction_count; i++)
+            if (bound->words[2u * i + 1u] >> 27 == 28) {
+                CHECK((bound->words[2u * i + 1u] & 0x00940004u) == (form == 3 ? 0u : 4u));
+                samples++;
+            }
+        CHECK(samples == 1);
+        texture.form.apron = SGX535_FS_APRON_NONE;
         texture.form.linear = true;
         CHECK(!poulsback_fragment_draw(f, &state, &why) && why);
         texture.form.linear = false;
-        state.derivative_window = false;
-        state.derivative_fbo = true;
+        texture.form.wrap[0] = 1;
         CHECK(!poulsback_fragment_draw(f, &state, &why) && why);
         poulsback_fragment_destroy(f);
         ralloc_free(b.shader);
@@ -10016,6 +10303,7 @@ int main(void)
     uniform_colour_turns();
     rg8_swap();
     packed_col0_draws();
+    byte_attribute_draws();
     combine_scale_draws();
     viewmodel_draws();
     fog_draws();
@@ -10065,6 +10353,7 @@ int main(void)
     vertex_register_modifier();
     vertex_color_clamp();
     vertex_point_size();
+    vertex_passed_inputs();
     vertex_select();
     vertex_adjacent_compares();
     vertex_loop_rounds();

@@ -51,9 +51,10 @@ Write-back images do not return KMS handles, and nothing does off a primary node
 on a non-texture image or on a video plane off a primary node is refused without a stderr line (GBM
 and wlroots ask for every buffer, imports included).
 
-The exception is a window image created on a primary node bound for scanout. Its refusal prints
-`poulsback: resource export (type 1 ...) refused (-95)`, since GBM would hand the compositor
-handle 0 and its ADDFB2 would fail with ENOENT.
+The exception is a window image created on a primary node bound for scanout. The first such refusal
+of a screen prints `poulsback: resource export (type 1 ...) refused (-95)`, since GBM would hand the
+compositor handle 0 and its ADDFB2 would fail with ENOENT. `POULSBACK_TRACE` names each later one
+with its size.
 
 Lifetime and refusal rules for handles and FDs:
 
@@ -147,9 +148,9 @@ copy, on the CPU.
 - `resource_copy_region` between buffers supports same-domain 1D byte ranges only. Between textures
   the context's own hook copies on the CPU ([CPU routes](index.md#cpu-routes)).
 - A buffer copy refuses while either buffer has an open transfer.
-- `clear_buffer` and a second map refuse only a range overlapping an open transfer;
-  a disjoint range is admitted. A write map with DISCARD_WHOLE_RESOURCE overlaps every open
-  transfer.
+- `clear_buffer` and a second map refuse only a range overlapping an open transfer, unless both
+  only read: feedback and selection map an interleaved buffer once for each array. A write map with
+  DISCARD_WHOLE_RESOURCE overlaps every open transfer.
 - Foreign/image/depth resources and invalid spans refuse.
 
 ### Fences
@@ -163,11 +164,16 @@ completion.
 
 - A wait returns once the status is terminal, a failed job's too.
 - A stopped context's failure-only fence is finished at once.
+- A flush whose work still waits for room hands out that fence too, but only after the context's
+  last job has ended: a program may then write over what the job read.
 - Callers read the error apart (`poulsback_fence_error`), so GL and EGL sync waits
   never spin on a failure.
 - A context that has submitted no job flushes to its preallocated signalled fence,
   never NULL, because EGL's fence sync takes NULL for `EGL_BAD_ALLOC`. It is
   finished at once without error or I/O.
+- GL sync objects (`GL_ARB_sync`, and `GL_APPLE_sync` in ES 1 and ES 2, which shares its enable)
+  use the same fences. `glFenceSync` submits the open frame. `glWaitSync` waits on the CPU, since the
+  driver has no GPU-side wait (`fence_server_sync`).
 
 `caps.native_fence_fd` is on, so EGL offers `EGL_ANDROID_native_fence_sync`: every
 job fence already is a kernel sync-file.

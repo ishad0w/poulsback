@@ -17,7 +17,8 @@ draws on the CPU.
 - **Sources:** ARGB/xRGB/xBGR/A8 pixmaps or solid sources.
 - **Masks (optional):** A8, ARGB, xRGB or xBGR. A 32-bit mask without component alpha contributes
   only its alpha.
-- **Filtering:** nearest.
+- **Filtering:** nearest, bilinear or fast, without a transform. The samples then are texel centres,
+  where all three read the one texel, so the job samples with nearest. A convolution stays with fb.
 - **Repeat:** None, Normal or Pad.
 
 | Repeat | Behaviour |
@@ -38,9 +39,22 @@ Operators:
   default GL blend policy remains unchanged.
 - Dst is an identity and creates no owners or GPU work.
 - Saturate and the disjoint and conjoint ratio families use the X server's software path.
-- Other operators, formats, component alpha, transforms, filters, window source views and alpha
-  maps retain fb fallback, but for one transform: a large opaque picture whose rows are only
+- Other operators, formats, component alpha, transforms, convolution filters, window source views and
+  alpha maps retain fb fallback, but for one transform: a large opaque picture whose rows are only
   reversed is [copied row by row](../xorg.md#copies-between-xs-own-pixmaps).
+
+A request whose source or mask has a convolution filter goes to fb before EXA sees it. EXA does not
+look at the filter: it would copy such a source, tile with it or fill with its one texel. The log's
+*Render shapes* line counts these requests too.
+
+EXA draws a Src of a Normal-repeating tile onto a window by its tiled fill, a window's position off.
+For a window away from the screen's origin the DDX refuses the copies of that fill, so the request
+goes to the composite below or to fb.
+
+A window can stick out of its pixmap: over the screen's edge, or a child over its redirected
+parent's. EXA copies such a source's rectangle from outside the pixmap. The DDX refuses the copy
+unless all of the rectangle lies in the pixmap; fb then draws it, with transparent texels there when
+the picture does not repeat.
 
 The same builder holds the video sources of [Xv](#xv): planar YUV, NV12 and packed YUY2 and UYVY
 decoded from limited range, BT.601 or BT.709, to opaque RGB (Src, no mask, Pad).

@@ -62,6 +62,8 @@ struct poulsback_vertex_shader {
     bool edge_flags;
     int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
     struct sgx535_vertex_constant position_matrix[4][5];
+    /* the input each of IR's outputs passes whole (sgx535_vertex_nir_vec4_input), or -1 */
+    int8_t passed[SGX535_VERTEX_NIR_OUTPUTS];
     char name[64];
     /* the biased or expanded IR of the program last returned, or NULL; its facts are stale while it
      * is NULL */
@@ -238,6 +240,8 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
         vs->scratch_facts = facts_of(vs->scratch);
     vs->edge_flags = !!(nir->info.inputs_read & VERT_BIT_EDGEFLAG);
     vs->position_input = sgx535_vertex_nir_position_matrix(&vs->ir, vs->position_matrix);
+    for (uint32_t i = 0; i < vs->ir.output_count; ++i)
+        vs->passed[i] = (int8_t)sgx535_vertex_nir_vec4_input(&vs->ir, vs->ir.output[i].location);
     poulsback_program_name(vs->name, sizeof(vs->name), "vertex", nir);
     return vs;
 }
@@ -287,6 +291,14 @@ uint64_t poulsback_vertex_shader_invariant(const struct poulsback_vertex_shader 
         if (o->location < 64u && o->written && !(o->written & ~o->invariant))
             mask |= UINT64_C(1) << o->location;
     }
+    return mask;
+}
+uint64_t poulsback_vertex_shader_passed(const struct poulsback_vertex_shader *vs, uint32_t inputs)
+{
+    uint64_t mask = 0;
+    for (uint32_t i = 0; vs && inputs && i < vs->ir.output_count; ++i)
+        if (vs->ir.output[i].location < 64u && vs->passed[i] >= 0 && (inputs >> vs->passed[i] & 1u))
+            mask |= UINT64_C(1) << vs->ir.output[i].location;
     return mask;
 }
 int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader *vs, float zw[2])
@@ -2089,7 +2101,7 @@ int poulsback_vertex_indices_prepare(struct poulsback_context *c, const struct p
                                        .strip = info->mode == MESA_PRIM_TRIANGLE_STRIP,
                                        .edges = list == MESA_PRIM_TRIANGLES &&
                                                 !poulsback_polygon_fill_only(rs)};
-    p->quads = p->edges && info->mode == MESA_PRIM_QUADS;
+    p->quads = p->edges && (info->mode == MESA_PRIM_QUADS || info->mode == MESA_PRIM_QUAD_STRIP);
     p->polygon = p->edges && info->mode == MESA_PRIM_POLYGON;
     if (p->edges && !p->quads && !p->polygon && info->mode != MESA_PRIM_TRIANGLES &&
         info->mode != MESA_PRIM_TRIANGLE_STRIP && info->mode != MESA_PRIM_TRIANGLE_FAN)

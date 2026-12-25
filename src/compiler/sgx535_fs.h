@@ -316,8 +316,10 @@ enum { SGX535_FS_PACKED_V0 = 10, SGX535_FS_PACKED_V1 = 11 };
 struct sgx535_fs_key {
     struct sgx535_fs_varying varying[SGX535_FS_MAX_VARYINGS];
     struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS];
-    /* Bit v: F32 varying v is a GL colour clamped to [0, 1], whose precision is the framebuffer's
-     * (GL 2.1 2.14.9), so the backend may carry it as UNORM8 bytes. */
+    /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, the product within
+     * one step of the F32 one before the epilogue: a clamped GL colour, whose precision is the
+     * framebuffer's (GL 2.1 2.14.9), or an attribute of four normalized bytes that the vertex
+     * program passes unchanged. */
     uint16_t unorm;
     /* 1 + the first of four constant-buffer dwords (sgx535_fs_color_uniform), else 0. The draw
      * holds the values of unorm_channels in [0, 1], so they may feed COLOR0 as bytes

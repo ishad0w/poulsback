@@ -105,6 +105,13 @@ struct poulsback_shadow {
     struct poulsback_pixmap *priv;
 };
 
+/* EXA's copies that the driver takes. */
+enum poulsback_copies {
+    POULSBACK_COPIES_EQUAL,    /* between equal depths */
+    POULSBACK_COPIES_NONE,     /* none: EXA composites instead */
+    POULSBACK_COPIES_NARROWER, /* and from depth 32 into 24: the composite is a copy */
+};
+
 struct poulsback {
     /* server_fd: the server opened the card node (under logind or seatd) and closes it. */
     int fd;
@@ -172,6 +179,8 @@ struct poulsback {
     CopyWindowProcPtr copy_window;
     void (*fb_trapezoids)(void);
     void (*fb_triangles)(void);
+    /* What PrepareCopy admits: more or less while EXA runs a composite (poulsback_render.c). */
+    enum poulsback_copies copies;
 };
 
 /* X's own legacy framebuffer, for a CRTC whose console framebuffer X's typed ones cannot replace: a
@@ -280,6 +289,9 @@ void poulsback_pixmap_recycle_bo(struct poulsback *pb, struct poulsback_pixmap *
 /* poulsback_exa.c. Init comes after fbScreenInit and fbPictureInit; close_screen submits the open
  * job; free runs after the screen's CloseScreen. */
 Bool poulsback_exa_init(ScreenPtr screen, struct poulsback *pb);
+/* After miSyncShmScreenInit, once a server generation: no fence triggers before the open job is
+ * submitted. */
+void poulsback_exa_sync_init(ScreenPtr screen);
 /* Submits X's open 2D job. Present calls it before a copied pixmap is idle. */
 void poulsback_exa_flush(struct poulsback *pb);
 /* Moves X's own WB pixmap to scanout memory; the caller has checked that its geometry is the

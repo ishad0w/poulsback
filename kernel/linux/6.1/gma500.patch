@@ -553,22 +553,22 @@
 +	.atomic_commit = psb_intel_atomic_commit,
  };
  
-+/* The panel's "scaling mode": on Poulsbo only the modes its panel has a path
-+ * for (psb_intel_lvds_fixup), no centred mode and not None, which no panel
-+ * takes; Oak Trail keeps the core's list. */
++/* The panel's "scaling mode": only the modes its panel has a path for, as a
++ * compositor may set any listed value. Not the core's list: its None, which
++ * KWin sets when listed, no panel takes. Only Oak Trail's mode set centres. */
 +static void psb_create_scaling_property(struct drm_device *dev)
 +{
-+	static const struct drm_prop_enum_list psb_scaling_modes[] = {
++	static const struct drm_prop_enum_list scaling_modes[] = {
 +		{ DRM_MODE_SCALE_FULLSCREEN, "Full" },
 +		{ DRM_MODE_SCALE_ASPECT, "Full aspect" },
++		{ DRM_MODE_SCALE_CENTER, "Center" },
 +	};
++	int count = ARRAY_SIZE(scaling_modes);
 +
 +	if (IS_PSB(dev))
-+		dev->mode_config.scaling_mode_property =
-+			drm_property_create_enum(dev, 0, "scaling mode", psb_scaling_modes,
-+						 ARRAY_SIZE(psb_scaling_modes));
-+	else
-+		drm_mode_create_scaling_mode_property(dev);
++		count--;
++	dev->mode_config.scaling_mode_property =
++		drm_property_create_enum(dev, 0, "scaling mode", scaling_modes, count);
 +}
 +
  static void psb_setup_outputs(struct drm_device *dev)
@@ -1219,7 +1219,7 @@
  
  	REG_WRITE(map->stride, fb->pitches[0]);
  
-@@ -110,34 +147,69 @@
+@@ -110,88 +147,129 @@
  		ret = -EINVAL;
  		goto gma_pipe_set_base_exit;
  	}
@@ -1295,24 +1295,74 @@
 +	return gma_pipe_set_base_common(crtc, x, y, NULL, true);
 +}
 +
- /* Loads the palette/gamma unit for the CRTC with the prepared values */
+-/* Loads the palette/gamma unit for the CRTC with the prepared values */
++/* Loads the palette/gamma unit for the CRTC with its state's table, the
++ * linear one when it has none */
  void gma_crtc_load_lut(struct drm_crtc *crtc)
  {
-@@ -181,8 +253,12 @@
- 			      u16 *blue, u32 size,
- 			      struct drm_modeset_acquire_ctx *ctx)
- {
--	gma_crtc_load_lut(crtc);
-+	int ret = gma_display_get(crtc->dev);
+ 	struct drm_device *dev = crtc->dev;
+ 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+ 	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
+ 	const struct psb_offset *map = &dev_priv->regmap[gma_crtc->pipe];
++	const struct drm_property_blob *blob = crtc->state->gamma_lut;
++	const struct drm_color_lut *lut = blob ? blob->data : NULL;
+ 	int palreg = map->palette;
+-	u16 *r, *g, *b;
++	bool powered;
+ 	int i;
  
-+	if (ret)
-+		return ret;
-+	gma_crtc_load_lut(crtc);
-+	gma_display_put(crtc->dev);
- 	return 0;
+ 	/* The clocks have to be on to load the palette. */
+ 	if (!crtc->enabled)
+ 		return;
+ 
+-	r = crtc->gamma_store;
+-	g = r + crtc->gamma_size;
+-	b = g + crtc->gamma_size;
++	powered = gma_power_begin(dev, false);
++	for (i = 0; i < 256; i++) {
++		u32 word = lut ? (lut[i].red >> 8) << 16 |
++				 (lut[i].green >> 8) << 8 |
++				 lut[i].blue >> 8 : i * 0x010101;
+ 
+-	if (gma_power_begin(dev, false)) {
+-		for (i = 0; i < 256; i++) {
+-			REG_WRITE(palreg + 4 * i,
+-				  (((*r++ >> 8) + gma_crtc->lut_adj[i]) << 16) |
+-				  (((*g++ >> 8) + gma_crtc->lut_adj[i]) << 8) |
+-				  ((*b++ >> 8) + gma_crtc->lut_adj[i]));
+-		}
++		if (powered)
++			REG_WRITE(palreg + 4 * i, word);
++		else
++			/* FIXME: Why pipe[0] and not pipe[..._crtc->pipe]? */
++			dev_priv->regs.pipe[0].palette[i] = word;
++	}
++	if (powered)
+ 		gma_power_end(dev);
+-	} else {
+-		for (i = 0; i < 256; i++) {
+-			/* FIXME: Why pipe[0] and not pipe[..._crtc->pipe]? */
+-			dev_priv->regs.pipe[0].palette[i] =
+-				(((*r++ >> 8) + gma_crtc->lut_adj[i]) << 16) |
+-				(((*g++ >> 8) + gma_crtc->lut_adj[i]) << 8) |
+-				((*b++ >> 8) + gma_crtc->lut_adj[i]);
+-		}
+-
+-	}
  }
  
-@@ -192,6 +268,26 @@
+-static int gma_crtc_gamma_set(struct drm_crtc *crtc, u16 *red, u16 *green,
+-			      u16 *blue, u32 size,
+-			      struct drm_modeset_acquire_ctx *ctx)
+-{
+-	gma_crtc_load_lut(crtc);
+-
+-	return 0;
+-}
+-
+ /*
+  * Sets the power management mode of the pipe and plane.
+  *
   * This code should probably grow support for turning the cursor off and back
   * on appropriately at the same time as we're turning the pipe off/on.
   */
@@ -1339,7 +1389,7 @@
  void gma_crtc_dpms(struct drm_crtc *crtc, int mode)
  {
  	struct drm_device *dev = crtc->dev;
-@@ -201,6 +297,9 @@
+@@ -201,6 +279,9 @@
  	const struct psb_offset *map = &dev_priv->regmap[pipe];
  	u32 temp;
  
@@ -1349,7 +1399,7 @@
  	/* XXX: When our outputs are all unaware of DPMS modes other than off
  	 * and on, we should map those modes to DRM_MODE_DPMS_OFF in the CRTC.
  	 */
-@@ -234,22 +333,23 @@
+@@ -234,22 +315,23 @@
  			udelay(150);
  		}
  
@@ -1382,7 +1432,7 @@
  		temp = REG_READ(map->status);
  		temp &= ~(0xFFFF);
  		temp |= PIPE_FIFO_UNDERRUN;
-@@ -321,132 +421,84 @@
+@@ -321,132 +403,84 @@
  		dev_priv->ops->update_wm(dev, crtc);
  
  	/* Set FIFO watermarks */
@@ -1577,7 +1627,7 @@
  	if (x < 0) {
  		temp |= (CURSOR_POS_SIGN << CURSOR_X_SHIFT);
  		x = -x;
-@@ -459,14 +511,14 @@
+@@ -459,14 +493,14 @@
  	temp |= ((x & CURSOR_POS_MASK) << CURSOR_X_SHIFT);
  	temp |= ((y & CURSOR_POS_MASK) << CURSOR_Y_SHIFT);
  
@@ -1596,7 +1646,7 @@
  }
  
  void gma_crtc_prepare(struct drm_crtc *crtc)
-@@ -481,17 +533,38 @@
+@@ -481,17 +515,38 @@
  	crtc_funcs->dpms(crtc, DRM_MODE_DPMS_ON);
  }
  
@@ -1641,7 +1691,7 @@
  }
  
  void gma_crtc_destroy(struct drm_crtc *crtc)
-@@ -506,65 +579,18 @@
+@@ -506,65 +561,17 @@
  	kfree(gma_crtc);
  }
  
@@ -1697,7 +1747,7 @@
  const struct drm_crtc_funcs gma_crtc_funcs = {
 -	.cursor_set = gma_crtc_cursor_set,
 -	.cursor_move = gma_crtc_cursor_move,
- 	.gamma_set = gma_crtc_gamma_set,
+-	.gamma_set = gma_crtc_gamma_set,
 -	.set_config = drm_crtc_helper_set_config,
 +	.set_config = drm_atomic_helper_set_config,
  	.destroy = gma_crtc_destroy,
@@ -1713,7 +1763,7 @@
  };
  
  /*
-@@ -585,6 +611,10 @@
+@@ -585,6 +592,10 @@
  		return;
  	}
  
@@ -1724,7 +1774,7 @@
  	crtc_state->saveDSPCNTR = REG_READ(map->cntr);
  	crtc_state->savePIPECONF = REG_READ(map->conf);
  	crtc_state->savePIPESRC = REG_READ(map->src);
-@@ -623,6 +653,9 @@
+@@ -623,6 +634,9 @@
  	uint32_t palette_reg;
  	int i;
  
@@ -1734,7 +1784,7 @@
  	if (!crtc_state) {
  		dev_err(dev->dev, "No crtc state\n");
  		return;
-@@ -667,6 +700,10 @@
+@@ -667,6 +681,10 @@
  
  	gma_wait_for_vblank(dev);
  
@@ -1745,7 +1795,7 @@
  	palette_reg = map->palette;
  	for (i = 0; i < 256; ++i)
  		REG_WRITE(palette_reg + (i << 2), crtc_state->savePalette[i]);
-@@ -704,6 +741,159 @@
+@@ -704,6 +722,159 @@
  	return &gma_encoder->base;
  }
  
@@ -7091,7 +7141,7 @@
  #endif
 --- a/psb_intel_display.c
 +++ b/psb_intel_display.c
-@@ -7,7 +7,18 @@
+@@ -7,7 +7,19 @@
   */
  
  #include <linux/delay.h>
@@ -7103,6 +7153,7 @@
 +#include <drm/drm_atomic.h>
 +#include <drm/drm_atomic_helper.h>
 +#include <drm/drm_blend.h>
++#include <drm/drm_color_mgmt.h>
 +#include <drm/drm_fourcc.h>
 +#include <drm/drm_framebuffer.h>
 +#include <drm/drm_gem_atomic_helper.h>
@@ -7110,7 +7161,7 @@
  
  #include "framebuffer.h"
  #include "gem.h"
-@@ -15,6 +26,12 @@
+@@ -15,6 +27,12 @@
  #include "power.h"
  #include "psb_drv.h"
  #include "psb_intel_drv.h"
@@ -7123,7 +7174,7 @@
  #include "psb_intel_reg.h"
  
  #define INTEL_LIMIT_I9XX_SDVO_DAC   0
-@@ -87,70 +104,48 @@
+@@ -87,70 +105,48 @@
  	return 1;
  }
  
@@ -7230,7 +7281,7 @@
  
  	dpll = DPLL_VGA_MODE_DIS;
  	if (is_lvds) {
-@@ -158,17 +153,14 @@
+@@ -158,17 +154,14 @@
  		dpll |= DPLL_DVO_HIGH_SPEED;
  	} else
  		dpll |= DPLLB_MODE_DAC_SERIAL;
@@ -7252,7 +7303,7 @@
  	case 5:
  		dpll |= DPLL_DAC_SERIAL_P2_CLOCK_DIV_5;
  		break;
-@@ -201,13 +193,15 @@
+@@ -201,13 +194,15 @@
  	else
  		dspcntr |= DISPPLANE_SEL_PIPE_B;
  
@@ -7270,7 +7321,7 @@
  		REG_WRITE(PFIT_CONTROL, 0);
  
  	drm_mode_debug_printmodeline(mode);
-@@ -236,8 +230,15 @@
+@@ -236,8 +231,15 @@
  		 * set the DPLLs for dual-channel mode or not.
  		 */
  		lvds &= ~(LVDS_B0B3_POWER_UP | LVDS_CLKB_POWER_UP);
@@ -7287,7 +7338,7 @@
  
  		/* It would be nice to set 24 vs 18-bit mode (LVDS_A3_POWER_UP)
  		 * appropriately here, but we need to look more
-@@ -287,6 +288,64 @@
+@@ -287,6 +289,64 @@
  	gma_wait_for_vblank(dev);
  
  	REG_WRITE(map->cntr, dspcntr);
@@ -7352,7 +7403,7 @@
  
  	/* Flush the plane changes */
  	crtc_funcs->mode_set_base(crtc, x, y, old_fb);
-@@ -420,13 +479,852 @@
+@@ -420,13 +480,862 @@
  	return mode;
  }
  
@@ -7439,6 +7490,12 @@
 +		 * encoder or CRTC callback. */
 +		if (new_cs->enable && !(qualified & BIT(to_gma_crtc(crtc)->pipe))) {
 +			drm_dbg_kms(dev, "[CRTC:%d] pipe is not qualified\n",
++				    crtc->base.id);
++			return -EINVAL;
++		}
++		/* The palette's 256 entries, as GAMMA_LUT_SIZE says. */
++		if (new_cs->gamma_lut && drm_color_lut_size(new_cs->gamma_lut) != 256) {
++			drm_dbg_kms(dev, "[CRTC:%d] GAMMA_LUT is not 256 entries\n",
 +				    crtc->base.id);
 +			return -EINVAL;
 +		}
@@ -7882,6 +7939,10 @@
 +		 * DPMS is not written. */
 +		if (!new_cs->active || poulsback_display_psb_pipe_held(crtc))
 +			continue;
++		/* A new gamma table on a running pipe; a mode set and DPMS on
++		 * load the state's own. */
++		if (new_cs->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(new_cs))
++			gma_crtc_load_lut(crtc);
 +		/* A typed front's panel follows its connectors' DPMS. */
 +		psb_intel_set_config_dpms(state, crtc);
 +		dpms = psb_intel_connectors_dpms(crtc);
@@ -8205,7 +8266,7 @@
  };
  
  const struct gma_clock_funcs psb_clock_funcs = {
-@@ -435,8 +1333,14 @@
+@@ -435,8 +1344,14 @@
  	.pll_is_valid = gma_pll_is_valid,
  };
  
@@ -8221,7 +8282,7 @@
   * to zero. This is a workaround for h/w defect on Oaktrail
   */
  static void psb_intel_cursor_init(struct drm_device *dev,
-@@ -447,31 +1351,272 @@
+@@ -447,32 +1362,272 @@
  	u32 base[3] = { CURABASE, CURBBASE, CURCBASE };
  	struct psb_gem_object *cursor_pobj;
  
@@ -8506,10 +8567,11 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
  	struct gma_crtc *gma_crtc;
 +	struct drm_plane *primary, *cursor;
- 	int i;
+-	int i;
  
  	/* We allocate a extra array of drm_connector pointers
-@@ -480,17 +1625,47 @@
+ 	 * for fbdev after the crtc */
+@@ -480,28 +1635,56 @@
  			(INTELFB_CONN_LIMIT * sizeof(struct drm_connector *)),
  			GFP_KERNEL);
  	if (gma_crtc == NULL)
@@ -8560,7 +8622,19 @@
  
  	/* Set the CRTC clock functions from chip specific data */
  	gma_crtc->clock_funcs = dev_priv->ops->clock_funcs;
-@@ -520,6 +1695,16 @@
+ 
+ 	drm_mode_crtc_set_gamma_size(&gma_crtc->base, 256);
++	drm_crtc_enable_color_mgmt(&gma_crtc->base, 0, false, 256);
+ 	gma_crtc->pipe = pipe;
+ 	gma_crtc->plane = pipe;
+ 
+-	for (i = 0; i < 256; i++)
+-		gma_crtc->lut_adj[i] = 0;
+-
+ 	gma_crtc->mode_dev = mode_dev;
+ 	gma_crtc->cursor_addr = 0;
+ 
+@@ -520,6 +1703,16 @@
  
  	/* Set to true so that the pipe is forced off on initial config. */
  	gma_crtc->active = true;
@@ -8606,7 +8680,15 @@
  	uint32_t saveDSPCNTR;
  	uint32_t savePIPECONF;
  	uint32_t savePIPESRC;
-@@ -164,7 +172,21 @@
+@@ -141,7 +149,6 @@
+ 	int plane;
+ 	uint32_t cursor_addr;
+ 	struct psb_gem_object *cursor_pobj;
+-	u8 lut_adj[256];
+ 	struct psb_intel_framebuffer *fbdev_fb;
+ 	/* a mode_set for fbdev users on this crtc */
+ 	struct drm_mode_set mode_set;
+@@ -164,7 +171,21 @@
  
  	const struct gma_clock_funcs *clock_funcs;
  
@@ -8629,7 +8711,7 @@
  };
  
  #define to_gma_crtc(x)	\
-@@ -185,8 +207,13 @@
+@@ -185,8 +206,13 @@
  			    struct i2c_adapter *adapter);
  extern bool psb_intel_ddc_probe(struct i2c_adapter *adapter);
  
@@ -8644,7 +8726,7 @@
  extern void psb_intel_crt_init(struct drm_device *dev);
  extern bool psb_intel_sdvo_init(struct drm_device *dev, int output_device);
  extern void psb_intel_dvo_init(struct drm_device *dev);
-@@ -194,6 +221,9 @@
+@@ -194,6 +220,9 @@
  extern void psb_intel_lvds_init(struct drm_device *dev,
  			    struct psb_intel_mode_device *mode_dev);
  extern void psb_intel_lvds_set_brightness(struct drm_device *dev, int level);
@@ -8654,7 +8736,7 @@
  extern void oaktrail_lvds_init(struct drm_device *dev,
  			   struct psb_intel_mode_device *mode_dev);
  extern void oaktrail_wait_for_INTR_PKT_SENT(struct drm_device *dev);
-@@ -205,6 +235,14 @@
+@@ -205,6 +234,14 @@
  extern void gma_connector_attach_encoder(struct gma_connector *connector,
  					 struct gma_encoder *encoder);
  
@@ -8669,7 +8751,7 @@
  static inline struct gma_encoder *gma_attached_encoder(
  						struct drm_connector *connector)
  {
-@@ -223,11 +261,11 @@
+@@ -223,11 +260,11 @@
  extern bool psb_intel_lvds_mode_fixup(struct drm_encoder *encoder,
  				      const struct drm_display_mode *mode,
  				      struct drm_display_mode *adjusted_mode);
@@ -9253,8 +9335,8 @@
 +/* The connector's properties under the atomic core: a scaling mode (a mode
 + * set's: psb_intel_lvds_fixup, Oak Trail's mode sets) or the backlight, in the
 + * commit's state; the commit, before its state swap, stores both and sets the
-+ * backlight (psb_intel_lvds_apply). Poulsbo's enum lists Full and Full aspect
-+ * only (psb_setup_outputs). */
++ * backlight (psb_intel_lvds_apply). Takes every scaling mode that
++ * psb_create_scaling_property lists. */
 +static int psb_intel_lvds_atomic_set_property(struct drm_connector *connector,
 +					      struct drm_connector_state *state,
 +					      struct drm_property *property, u64 value)
