@@ -134,6 +134,21 @@ class TestPoulsbackEnv(unittest.TestCase):
         own = {"GST_PLUGIN_FEATURE_RANK": "vah264dec:NONE"}
         self.assertEqual(self.r.exported(own)["GST_PLUGIN_FEATURE_RANK"], "vah264dec:NONE")
 
+    def test_root_own_choice_is_not_everyones(self):
+        (self.r.share / "default/gstreamer-va").unlink()
+        home = Path(self.tmp.name) / "root-home"
+        home.mkdir()
+        env = {"HOME": str(home)}
+        self.r.run("enable", "--user", "gstreamer-va", env=env)
+        self.r.run("enable", "gstreamer-va", env=env)
+        self.assertEqual(
+            os.readlink(self.r.etc / "gstreamer-va.env"), str(self.r.share / "gstreamer-va.env")
+        )
+        self.r.run("disable", "gstreamer-va", env=env)
+        self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va.env"))
+        self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va"))
+        self.assertEqual(self.r.exported(env).get("GST_VA_ALL_DRIVERS"), "1")
+
     def test_a_user_opts_out_for_themselves(self):
         home = Path(self.tmp.name) / "home"
         home.mkdir()
