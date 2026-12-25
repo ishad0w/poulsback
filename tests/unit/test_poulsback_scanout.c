@@ -6,8 +6,9 @@
  * display's size, stride and format (alpha ignored), bound for scanout or shared, is a mode
  * candidate; bound for scanout on the master's fd, so is one of a listed mode's size; other
  * sizes, strides, formats and binds are not. On an empty lease an image bound for scanout is a
- * candidate at any size. The display is asked only for a candidate. The winsys queries are CPU
- * stand-ins; the layout comparison is the winsys' own (poulsback_scanout.h). */
+ * candidate at any size. On the master's fd one of the cursor plane's size is the pointer's. The
+ * display is asked only for a candidate. The winsys queries are CPU stand-ins; the layout
+ * comparison is the winsys' own (poulsback_scanout.h). */
 #include "poulsback_image.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@ struct poulsback_ws {
     struct poulsback_ws_layout display;   /* DISPLAY_INFO; width 0: no mode */
     uint32_t cursor_width, cursor_height; /* 0 x 0: not an empty lease */
     bool listed;                          /* a connected connector lists the layout's size */
+    bool master_cursor;                   /* the master's file, and the cursor plane is 64 x 64 */
     unsigned asks;                        /* display queries made */
 };
 
@@ -51,6 +53,13 @@ bool poulsback_ws_scanout_size_listed(const struct poulsback_ws *ws,
 {
     ((struct poulsback_ws *)ws)->asks++;
     return ws->listed && layout->width && layout->height;
+}
+
+bool poulsback_ws_master_cursor_sized(const struct poulsback_ws *ws,
+                                      const struct poulsback_ws_layout *layout)
+{
+    ((struct poulsback_ws *)ws)->asks++;
+    return ws->master_cursor && layout->width == 64 && layout->height == 64;
 }
 
 static struct poulsback_ws_scanout_role role(struct poulsback_ws *ws, uint32_t width,
@@ -109,6 +118,25 @@ int main(void)
     CHECK(!role(&ws, 64, 64, 256, ARGB, true, false, false).lease); /* not BGRX/BGRA */
     ws.cursor_width = ws.cursor_height = 0;
     CHECK(!role(&ws, 64, 64, 256, ARGB, true, false, true).lease); /* not a lease */
+
+    /* On the master's file an image of the cursor plane's size is the pointer's, unless a mode or a
+     * lease already claims it. */
+    ws.listed = false;
+    ws.master_cursor = true;
+    r = role(&ws, 64, 64, 256, ARGB, true, false, true);
+    CHECK(r.master_cursor && !r.mode && !r.lease && !r.cursor);
+    CHECK(!role(&ws, 128, 64, 512, ARGB, true, false, true).master_cursor);
+    r = role(&ws, 64, 64, 256, ARGB, false, true, true); /* SHARED alone */
+    CHECK(!r.master_cursor && ws.asks == 1);
+    r = role(&ws, 64, 64, 256, ARGB, true, false, false); /* not BGRX/BGRA */
+    CHECK(!r.master_cursor && !ws.asks);
+    ws.listed = true;
+    r = role(&ws, 64, 64, 256, ARGB, true, false, true);
+    CHECK(r.mode && !r.master_cursor);
+    ws.listed = false;
+    ws.cursor_width = ws.cursor_height = 64;
+    r = role(&ws, 64, 64, 256, ARGB, true, false, true);
+    CHECK(r.cursor && !r.master_cursor);
 
     /* Pages: a flippable image SCANOUT; a Wayland window's BGRX/BGRA image WC; else WB. */
     CHECK(poulsback_ws_window_placement(true, false, true) == POULSBACK_WS_PLACEMENT_SCANOUT);

@@ -243,7 +243,20 @@ This covers Weston's DRM backend, which makes its output's primaries before its 
 while the console's mode is lit.
 
 Other sizes on that file (glamor's and kmscube's pixmaps) keep the mode rule and stay out of the
-display reserve.
+display reserve, except the cursor plane's.
+
+#### Pointer images on the master's file
+
+KWin 5 draws its pointer into images it makes on the master's file, and shows them on the cursor
+plane. There an XRGB8888/ARGB8888 image bound for scanout at the cursor plane's size
+(`DRM_CAP_CURSOR_WIDTH`/`HEIGHT`) is a WC SCANOUT BO while fewer than eight such images exist
+(`POULSBACK_WS_CURSORS`) on the screen. Eight are enough for two outputs with four buffers each.
+
+Glamor binds the pixmaps it makes exportable for scanout, so those of that size take these places
+too. The limit keeps them from filling the display reserve. An image above it, or one whose SCANOUT
+creation is refused for any reason (`ENOSPC` too), is WB without a line on stderr: a framebuffer
+cannot be made of it, and KWin then draws the pointer into the picture. A place is free again when
+the screen closes its image; a framebuffer or an import elsewhere can keep the buffer for longer.
 
 #### A card file that is no master
 

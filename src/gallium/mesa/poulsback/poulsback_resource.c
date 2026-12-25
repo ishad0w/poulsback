@@ -816,22 +816,28 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
                        wl_window = (t->bind & (PIPE_BIND_CUSTOM | PIPE_BIND_SHARED)) ==
                                    (PIPE_BIND_CUSTOM | PIPE_BIND_SHARED);
             enum poulsback_ws_placement placement =
-                poulsback_ws_window_placement(flippable, wl_window, bgr32);
+                role.master_cursor ? POULSBACK_WS_PLACEMENT_CURSOR
+                                   : poulsback_ws_window_placement(flippable, wl_window, bgr32);
             r->scanout_bound = bind_scanout;
             ret = poulsback_ws_image_create(d->ws, &image_layout, placement, &r->image);
             /* An image bound for scanout at the mode's layout needs a SCANOUT BO, and so does the
              * lease's cursor: ADDFB2 refuses a write-back one, and wlroots would then hide the
              * pointer. Any other candidate falls back. Not after -ENOSPC: outside the display
-             * reserve a SCANOUT BO is charged like any 2D one, so the retry below is for it too. */
-            if (ret && ret != -ENOSPC && flippable && !role.cursor &&
-                !(role.mode && bind_scanout)) {
+             * reserve a SCANOUT BO is charged like any 2D one, so the retry below is for it too.
+             * A master's cursor-sized image falls back after any error, quietly: glamor binds
+             * its exportable pixmaps for scanout and shows none of that size. */
+            if (ret && (role.master_cursor || (ret != -ENOSPC && flippable && !role.cursor &&
+                                               !(role.mode && bind_scanout)))) {
                 placement = poulsback_ws_window_placement(false, wl_window, bgr32);
-                fprintf(stderr, "poulsback: SCANOUT image %ux%u refused (%d), %s\n",
-                        image_layout.width, image_layout.height, ret,
-                        placement == POULSBACK_WS_PLACEMENT_WC ? "write-combined" : "write-back");
+                if (!role.master_cursor)
+                    fprintf(stderr, "poulsback: SCANOUT image %ux%u refused (%d), %s\n",
+                            image_layout.width, image_layout.height, ret,
+                            placement == POULSBACK_WS_PLACEMENT_WC ? "write-combined"
+                                                                   : "write-back");
                 ret = poulsback_ws_image_create(d->ws, &image_layout, placement, &r->image);
             }
-            if (!ret && placement == POULSBACK_WS_PLACEMENT_SCANOUT)
+            if (!ret && (placement == POULSBACK_WS_PLACEMENT_SCANOUT ||
+                         placement == POULSBACK_WS_PLACEMENT_CURSOR))
                 POULSBACK_TRACE("resource %ux%u in a SCANOUT image (write-combined)\n",
                                 image_layout.width, image_layout.height);
             else if (!ret && placement == POULSBACK_WS_PLACEMENT_WC)

@@ -70,6 +70,16 @@ static uint32_t plane_bo_flags, plane_bo_class = POULSBACK_BO_CLASS_GENERAL;
 static unsigned plane_imports, plane_closes;
 static unsigned kms_create_count, kms_primary_closes, kms_private_closes;
 static bool kms_prime_export_fail, kms_prime_import_fail, kms_primary_close_fail, kms_bad_bo_size;
+/* Set, each PRIME import on the driver's own fd is a BO of its own (KMS_POOL_HANDLE and up), so that
+ * several SCANOUT images live at once; else all are handle 52. */
+#define KMS_POOL_HANDLE 70u
+static bool kms_pool;
+static unsigned kms_pool_next;
+static bool kms_private_handle(uint32_t handle)
+{
+    return handle == 52 ||
+           (kms_pool && handle >= KMS_POOL_HANDLE && handle < KMS_POOL_HANDLE + kms_pool_next);
+}
 static int kms_scanout_create_errno; /* the next SCANOUT BO_CREATE fails with it */
 /* GET_LEASE on the KMS fd: -1 refused with kms_lease_errno (EACCES: not a master), 0 objects (an
  * empty lease: wlroots' allocator fd), more (a master's every mode object). */
@@ -493,8 +503,8 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             return 0;
         }
         if (kms_fixture_mode && bo->handle != HANDLE) {
-            CHECK(bo->handle == 51 || bo->handle == 52);
-            if (bo->handle == 52)
+            CHECK(bo->handle == 51 || kms_private_handle(bo->handle));
+            if (bo->handle != 51)
                 CHECK(fd != kms_primary_fd);
             bo->size = 16384;
             bo->gpu_va = GPU_VA;
@@ -530,7 +540,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             kms_video_closes++;
             return 0;
         }
-        if (kms_fixture_mode && (close_bo->handle == 51 || close_bo->handle == 52)) {
+        if (kms_fixture_mode && (close_bo->handle == 51 || kms_private_handle(close_bo->handle))) {
             if (close_bo->handle == 51) {
                 CHECK(fd == kms_primary_fd);
                 kms_primary_closes++;
@@ -538,7 +548,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
                     errno = EIO;
                     return -1;
                 }
-            } else if (close_bo->handle == 52) {
+            } else {
                 CHECK(fd != kms_primary_fd);
                 kms_private_closes++;
             }
@@ -840,7 +850,7 @@ int drmPrimeFDToHandle(int fd, int prime, uint32_t *handle)
             errno = EIO;
             return -1;
         }
-        *handle = 52;
+        *handle = kms_pool ? KMS_POOL_HANDLE + kms_pool_next++ : 52;
         return 0;
     }
     CHECK(fd >= 0 && prime >= 0 && live_bytes);
@@ -14652,12 +14662,62 @@ static void scanout_kms_fixture(int fd)
         primary = ls.resource_create(&ls, &p);
         CHECK(primary && kms_create_count == made + 4);
         ls.resource_destroy(&ls, primary);
-        /* the cursor's size too: no cursor rule there (display dark) */
-        expected_bytes = 16384, live_bytes = 0;
-        cursor = ls.resource_create(&ls, &t);
-        CHECK(cursor && kms_create_count == made + 4);
-        ls.resource_destroy(&ls, cursor);
         CHECK(!poulsback_resource_domain_destroy(ld));
+        /* KWin 5 makes its pointer's images on that file: at the cursor plane's size, bound for
+         * scanout, eight at a time are SCANOUT images with a KMS handle; the ninth is write-back
+         * without a line, and a destroyed one's place is taken again */
+        const unsigned before_cursors = kms_create_count;
+        struct pipe_resource *cursors[POULSBACK_WS_CURSORS], *over;
+        kms_pool = true;
+        ld = NULL;
+        CHECK(!poulsback_resource_domain_create(&ls, fd, &ld));
+        for (unsigned i = 0; i < POULSBACK_WS_CURSORS; i++) {
+            cursors[i] = ls.resource_create(&ls, &argb);
+            ph = (struct winsys_handle){.type = WINSYS_HANDLE_TYPE_KMS};
+            CHECK(cursors[i] && kms_create_count == before_cursors + i + 1);
+            CHECK(ls.resource_get_handle(&ls, NULL, cursors[i], &ph,
+                                         PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE) &&
+                  ph.handle == 51 && ph.stride == 256);
+        }
+        char cursor_said[256];
+        for (unsigned i = 0; i < 2; i++) {
+            expected_bytes = 16384, live_bytes = 0;
+            err_begin();
+            over = ls.resource_create(&ls, &argb);
+            err_end(cursor_said, sizeof(cursor_said));
+            CHECK(over && live_bytes == 16384 && !cursor_said[0] &&
+                  kms_create_count == before_cursors + POULSBACK_WS_CURSORS + i);
+            ls.resource_destroy(&ls, over);
+            ls.resource_destroy(&ls, cursors[i]);
+            cursors[i] = ls.resource_create(&ls, &argb);
+            CHECK(cursors[i] && kms_create_count == before_cursors + POULSBACK_WS_CURSORS + i + 1);
+        }
+        /* a refusal, for room too, and a creation that fails after its BO was made: write-back,
+         * and no place is lost: the free one is still there after more of them than places */
+        ls.resource_destroy(&ls, cursors[0]);
+        for (unsigned i = 0; i < 4 * (POULSBACK_WS_CURSORS + 1); i++) {
+            kms_scanout_create_errno = i % 4 == 0 ? ENOSPC : i % 4 == 1 ? ENOMEM : 0;
+            kms_prime_export_fail = i % 4 == 2;
+            kms_bad_bo_size = i % 4 == 3;
+            expected_bytes = 16384, live_bytes = 0;
+            over = ls.resource_create(&ls, &argb);
+            CHECK(over && live_bytes == 16384 && !kms_scanout_create_errno);
+            ls.resource_destroy(&ls, over);
+        }
+        kms_prime_export_fail = kms_bad_bo_size = false;
+        const unsigned before_last = kms_create_count;
+        cursors[0] = ls.resource_create(&ls, &argb);
+        CHECK(cursors[0] && kms_create_count == before_last + 1);
+        for (unsigned i = 0; i < POULSBACK_WS_CURSORS; i++)
+            ls.resource_destroy(&ls, cursors[i]);
+        /* SHARED alone is no pointer image */
+        expected_bytes = 16384, live_bytes = 0;
+        over = ls.resource_create(&ls, &c);
+        CHECK(over && live_bytes == 16384 && kms_create_count == before_last + 1);
+        ls.resource_destroy(&ls, over);
+        CHECK(!poulsback_resource_domain_destroy(ld));
+        kms_pool = false;
+        kms_create_count = before_cursors; /* the counts below go on from there */
         /* Weston on the master's fd makes its output's primaries before its first modeset, while
          * DISPLAY_INFO names another mode or none: bound for scanout at the
          * size of a mode a connected connector lists, they are SCANOUT images with a KMS handle
