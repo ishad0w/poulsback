@@ -153,6 +153,9 @@ one stderr line naming the program.
 
 - A vertex program loop whose bound the driver cannot know runs at most the loop cap without a
   report.
+- When the cap ends a vertex program's loop, a value read behind it can be undefined or of another
+  round. Not repaired yet; a fragment program's loop leaves with the values of whole rounds, but for
+  the gap named in [counting rounds](../internals/compiler/index.md#counting-rounds).
 
 ## Isolation between clients
 
