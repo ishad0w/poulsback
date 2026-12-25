@@ -2855,6 +2855,10 @@ static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned
         fail(c, e);
     c->swap_flush = (flags & PIPE_FLUSH_END_OF_FRAME) != 0;
     e = poulsback_context_flush_frame(c);
+    /* A fence covers a frame that a refusal kept open: it is submitted or dropped now. It can be
+     * kept twice, before its SUBMIT and at it. */
+    for (unsigned kept = 0; kept < 2 && f && c->frame && poulsback_context_capacity(e); kept++)
+        e = poulsback_context_flush_frame(c);
     c->swap_flush = false;
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_FRAME_WRITER, written);
     if (e && !poulsback_context_capacity(e))
@@ -2879,12 +2883,17 @@ static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned
     if (e)
         fail(c, e);
     /* A failed or still pending operation answers with the failed fence, never with the last job's;
-     * before the first job the answer is signalled, never NULL. Both are preallocated. */
+     * before the first job the answer is signalled, never NULL. Both are preallocated. The failed
+     * fence is finished at once, so unless the context stopped, its jobs end first: a program may
+     * write over what they read. */
     if (f) {
         struct pipe_fence_handle *out = c->last_fence ? c->last_fence : c->signalled_fence;
         if (c->error || c->slice || c->depth_mip.active || c->colour_copy.written ||
-            c->wide.pending || c->wide.fill.fills)
+            c->wide.pending || c->wide.fill.fills) {
+            if (!c->error && c->last_fence)
+                (void)p->screen->fence_finish(p->screen, NULL, c->last_fence, OS_TIMEOUT_INFINITE);
             out = c->failed_fence;
+        }
         p->screen->fence_reference(p->screen, f, out);
     }
     if ((flags & PIPE_FLUSH_END_OF_FRAME) && poulsback_metrics_on())

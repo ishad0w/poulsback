@@ -9898,7 +9898,18 @@ static void npot_mipmap_jobs(int fd)
  * EGL's fence sync (dri_create_fence) takes NULL for EGL_BAD_ALLOC, while GL's glFenceSync takes
  * it for signalled, and both now read the same signalled fence. With the real fence callbacks the
  * wait is finished at once without error, a server wait returns and nothing is submitted. The
- * last job's fence, and a stopped context's failed fence, are handed out as before. */
+ * last job's fence, and a stopped context's failed fence, are handed out as before. The failed
+ * fence of a store that still waits (its image is mapped) comes after the last job's end, as it
+ * is finished at once itself. */
+static struct pipe_fence_handle *flush_waited;
+static bool flush_wait(struct pipe_screen *screen, struct pipe_context *p,
+                       struct pipe_fence_handle *fence, uint64_t timeout)
+{
+    (void)screen, (void)p;
+    CHECK(timeout == OS_TIMEOUT_INFINITE);
+    flush_waited = fence;
+    return true;
+}
 static void unsubmitted_flush_fence(int fd)
 {
     struct pipe_screen screen = {.is_format_supported = mip_format_supported};
@@ -9935,9 +9946,29 @@ static void unsubmitted_flush_fence(int fd)
     screen.fence_reference(&screen, &c->last_fence, job);
     p->flush(p, &gl, 0);
     CHECK(gl == job);
+    engine_alloc = false;
+    struct pipe_resource *mapped =
+        cpu_make(&screen, PIPE_FORMAT_B8G8R8A8_UNORM, 8, 8, 0, PIPE_BIND_SAMPLER_VIEW);
+    engine_alloc = true;
+    struct pipe_transfer *map = NULL;
+    const struct pipe_box box = {.width = 8, .height = 8, .depth = 1};
+    CHECK(p->texture_map(p, mapped, 0, PIPE_MAP_WRITE, &box, &map));
+    screen.fence_finish = flush_wait;
+    c->colour_copy.surface.texture = mapped;
+    c->colour_copy.written = true;
+    p->flush(p, NULL, 0);
+    CHECK(!flush_waited && !c->error);
+    p->flush(p, &gl, 0);
+    CHECK(gl == c->failed_fence && flush_waited == job && !c->error);
+    c->colour_copy.surface.texture = NULL;
+    c->colour_copy.written = false;
+    c->colour_copy.error = 0;
+    p->texture_unmap(p, map);
+    pipe_resource_reference(&mapped, NULL);
+    flush_waited = NULL;
     c->error = -EIO;
     p->flush(p, &gl, 0);
-    CHECK(gl == c->failed_fence);
+    CHECK(gl == c->failed_fence && !flush_waited);
     c->error = 0;
     screen.fence_reference(&screen, &c->last_fence, NULL);
     screen.fence_reference(&screen, &job, NULL);
@@ -12034,6 +12065,33 @@ static void slice_frame_unended(int fd)
     p->flush(p, NULL, 0);
     CHECK(!c->error && !c->frame && !c->slice && frame_submits == lasting_submits + 2u);
     pipe_resource_reference(&lasting, NULL);
+    /* A flush that hands out a fence keeps no refused frame: its fence is that frame's. Refused
+     * before its SUBMIT, then also by SUBMIT, twice as the refused flush retries once itself. */
+    for (unsigned refusals = 0; refusals <= 2; refusals += 2) {
+        struct pipe_resource *fenced_zs =
+            cpu_make(&screen, PIPE_FORMAT_Z24X8_UNORM, 8, 8, 0, PIPE_BIND_DEPTH_STENCIL);
+        struct pipe_framebuffer_state fenced = fb;
+        fenced.zsbuf.texture = fenced_zs;
+        p->set_framebuffer_state(p, &fenced);
+        p->clear(p, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &grey, 1.0, 0);
+        p->clear(p, PIPE_CLEAR_COLOR0, 0xf, 0, &part, &grey, 1.0, 0);
+        CHECK(!c->error && c->frame && c->slice && c->last_fence);
+        pipeline_roles(c);
+        const unsigned fenced_submits = frame_submits;
+        struct pipe_fence_handle *fence = NULL;
+        pipeline_alloc_fail = 0;
+        pipeline_alloc_retire = true;
+        submit_refuse_after = frame_submits;
+        submit_refuse_errno = ENOSPC;
+        submit_refusals = refusals;
+        p->flush(p, &fence, 0);
+        pipeline_alloc_retire = false;
+        CHECK(!c->error && !c->frame && !c->slice && pipeline_alloc_fail < 0 && !submit_refusals &&
+              frame_submits == fenced_submits + 2u && fence && fence == c->last_fence);
+        screen.fence_reference(&screen, &fence, NULL);
+        pipe_resource_reference(&fenced_zs, NULL);
+    }
+    puts("slice frame refused in a flush with a fence: submitted by that flush");
     const pid_t lost = fork();
     CHECK(lost >= 0);
     if (!lost) {

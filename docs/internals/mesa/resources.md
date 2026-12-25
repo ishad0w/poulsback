@@ -163,6 +163,8 @@ completion.
 
 - A wait returns once the status is terminal, a failed job's too.
 - A stopped context's failure-only fence is finished at once.
+- A flush whose work still waits for room hands out that fence too, but only after the context's
+  last job has ended: a program may then write over what the job read.
 - Callers read the error apart (`poulsback_fence_error`), so GL and EGL sync waits
   never spin on a failure.
 - A context that has submitted no job flushes to its preallocated signalled fence,

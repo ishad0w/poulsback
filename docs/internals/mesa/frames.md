@@ -230,7 +230,8 @@ counted.
 
 A volume slice's frame refused that way is kept instead, with its query units and
 texture holds. The next flush, or the next operation before it appends anything,
-submits the same job again, once. Refused again, it is dropped like any other frame
+submits the same job again, once; a flush that hands out a fence does so itself, so that the fence
+covers the frame. Refused again, it is dropped like any other frame
 and the operation goes on; a context destroyed with it gives it up, named and counted
 with the dropped frames.
 
@@ -1223,7 +1224,8 @@ Other images, a texture's included, keep the 2048 limit.
 - A store still refused stays pending, named `wide stage store awaits room`; the frame and the
   context go on. The stage holds the newest pixels: nothing loads over them, a draw that would move
   the stage is skipped and counted, and the next flush, access to the drawable, move or binding of
-  another drawable stores them first. A flush hands out the failed fence meanwhile.
+  another drawable stores them first. A flush hands out the failed fence meanwhile, after the
+  context's last job has ended.
 - A load or store that failed otherwise, or after submission, stops the context; the render keeps
   the images of an unknown outcome held ([HOLD](../../reference/glossary.md#hold)).
 - While another framebuffer is bound (an FBO pass, a smaller drawable), the context keeps the
