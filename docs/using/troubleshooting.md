@@ -149,17 +149,18 @@ Signs in a WebKitGTK browser (Epiphany, MiniBrowser): pages scroll slowly, WebGL
 per second or a black area, videos drop frames, and the terminal says "Disabled hardware
 acceleration because GTK failed to initialize GL".
 
-WebKitGTK browsers use the GPU under Wayland only with `GDK_GL=gles:legacy`. The `gtk3-gles`
-[environment set](environment.md#gtk-programs-and-opengl) sets it in new sessions and is off by
-default. With GTK 3 before 3.24.39, as in Debian 12, it swaps red and blue in Epiphany's pages: a
-fault of that GTK, and the reason to leave the set off there. Elsewhere turn it on, then log out and
-in again:
+WebKitGTK browsers built with GTK 3 (Epiphany before version 44) use the GPU under Wayland only with
+`GDK_GL=gles:legacy`. The `gtk3-gles` [environment set](environment.md#gtk-programs-and-opengl) sets
+it in new sessions and is off by default. With GTK 3 before 3.24.39, as in Debian 12, it swaps red
+and blue in Epiphany's pages: a fault of that GTK, and the reason to leave the set off there. With a
+newer GTK 3 turn it on, then log out and in again:
 
 ```sh
 poulsback-env enable --user gtk3-gles
 ```
 
-For a try, one program is enough: `GDK_GL=gles:legacy epiphany`.
+For a try, one program is enough: `GDK_GL=gles:legacy epiphany`. A browser built with GTK 4 does not
+read the variable, so the set changes nothing for it.
 
 Run this in a terminal of the session; it prints `gles:legacy` when the set applies:
 

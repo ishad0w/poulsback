@@ -39,8 +39,8 @@ Operators:
   default GL blend policy remains unchanged.
 - Dst is an identity and creates no owners or GPU work.
 - Saturate and the disjoint and conjoint ratio families use the X server's software path.
-- Other operators, formats, component alpha, transforms, filters, window source views and alpha
-  maps retain fb fallback, but for one transform: a large opaque picture whose rows are only
+- Other operators, formats, component alpha, transforms, convolution filters, window source views and
+  alpha maps retain fb fallback, but for one transform: a large opaque picture whose rows are only
   reversed is [copied row by row](../xorg.md#copies-between-xs-own-pixmaps).
 
 A request whose source or mask has a convolution filter goes to fb before EXA sees it. EXA does not

@@ -83,3 +83,12 @@ This lists the values the panel takes:
 ```sh
 xrandr --prop
 ```
+
+GMA 600 also takes `Center`, which shows the smaller mode unscaled in the middle of the panel.
+
+### Night light
+
+A desktop's night light makes the picture warmer through the display pipe's colour table, which X11
+and Wayland compositors can both set. Under Wayland, GNOME 43 sets no table for a panel without an
+EDID, so its night light changes nothing there; KDE Plasma 5.27's works on such a panel. See
+[gamma](../internals/kernel/display.md#gamma).

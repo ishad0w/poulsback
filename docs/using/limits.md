@@ -86,6 +86,13 @@ the log, so that an application which ends on a failed link (glamor) keeps runni
 `GL_DEBUG_OUTPUT` on, the application gets the reason as a
 [debug message](../development/diagnostics.md) too.
 
+A program that takes derivatives (`dFdx`, `dFdy`, `fwidth`) draws filled triangles, also with
+blending, a depth test or a stencil test that writes nothing. Its draws are skipped and named for
+points, lines and polygon mode `GL_LINE` or `GL_POINT`, with an alpha test, a logic op, a partial
+colour mask or a stencil that writes, and on a target other than 32-bit BGRA or BGRX. The
+[compiler's guide](../internals/compiler/fragment.md#native-derivatives) lists what the program
+itself may hold.
+
 Under glamor (Xorg's modesetting driver and Xwayland), gradients with more than six colour stops are
 not drawn: the program links, but its draws are skipped and named (indexed uniform in a branch
 condition).

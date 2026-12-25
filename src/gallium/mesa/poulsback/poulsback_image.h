@@ -85,7 +85,7 @@ bool poulsback_ws_scanout_matches(const struct poulsback_ws *ws,
                                   const struct poulsback_ws_layout *layout);
 /* Whether LAYOUT has the size of a mode that a connected connector lists from its last probe,
  * though it may not be lit yet, or on a KMS fd that is no master (KWin's allocator fd) the cursor
- * plane's. Not on a lease; no probe is started. */
+ * plane's. Not on an empty lease; no probe is started. */
 bool poulsback_ws_scanout_size_listed(const struct poulsback_ws *ws,
                                       const struct poulsback_ws_layout *layout);
 /* The winsys was made on the current master's file and the layout is of the cursor plane's size. */
