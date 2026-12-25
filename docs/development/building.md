@@ -1357,6 +1357,9 @@ Each patch starts with a `Description` line and a `Forwarded` line:
 | `ff-program-draw-buffers.patch` | makes the fixed-function fragment program again after a change of the draw buffers that `glClear` sees first | no |
 | `ff-program-lighting-pop.patch` | makes the fixed-function fragment program again after `glPopAttrib(GL_LIGHTING_BIT)` | no |
 | `two-sided-program.patch` | lets the fragment shader follow every change of two-sided colour | no |
+| `bitmap-discard.patch` | `glBitmap` discards the texture it is about to fill | no |
+| `bitmap-hold.patch` | `glBitmap` draws the bitmaps it holds back before a change of what they are drawn with, and before one too large to hold | no |
+| `bitmap-no-memory.patch` | `glBitmap` without memory raises `GL_OUT_OF_MEMORY` | no |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1515,6 +1518,28 @@ puts it into the fragment shader. Upstream keeps the shader of the draw before i
 `glPopAttrib(GL_LIGHTING_BIT)` restores `GL_LIGHT_MODEL_TWO_SIDE`; a vertex shader and fixed-function
 lighting, which have an enable each, follow one another in front of the same fragment program; and
 `GL_VERTEX_PROGRAM_TWO_SIDE` changes. A texture change in between repairs none of them.
+
+`bitmap-discard.patch` (`src/mesa/state_tracker/st_cb_bitmap.c`). `glBitmap` sets every texel of the
+texture it maps, but its map does not say so, and a driver whose maps are copies reads the texture
+first.
+
+`bitmap-hold.patch` (`src/mesa/state_tracker/st_cb_bitmap.c`, `src/mesa/vbo/vbo_exec_api.c`). Mesa
+holds bitmaps of up to 512 × 32 pixels and draws them together at the next draw or flush, in
+upstream with the textures and program constants of that time: it crashes after a change that leaves
+the program without a texture, such as `glDisable(GL_TEXTURE_2D)`, and reads the wrong one after
+another `glBindTexture`, or the wrong value after another `glUniform4f` or fog colour. With the
+patch the held bitmaps are drawn before the change, by the flush of stored vertices that precedes
+every change of state. Bitmaps with nothing but `glRasterPos`, `glWindowPos` or `glPixelStore`
+between them still share a draw. Those of a fixed-function program without textures and fog read
+no texture and stay held through other changes, as in upstream, so blending enabled between two of
+them, or another `GL_TEXTURE_ENV_COLOR`, applies to both. A bitmap too large to hold is drawn after
+the held ones, upstream before them.
+
+`bitmap-no-memory.patch` (`src/mesa/state_tracker/st_cb_bitmap.c`). Upstream writes through the null
+pointer of a refused texture map, and loses a bitmap without memory for its texture silently. With
+the patch a bitmap that cannot be held gets a texture of its own size, and `GL_OUT_OF_MEMORY` when
+that is refused too. A null image pointer without a pixel buffer draws nothing and is no error, as in
+upstream.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

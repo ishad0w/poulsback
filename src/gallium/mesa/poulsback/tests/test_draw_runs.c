@@ -1272,6 +1272,18 @@ static void open_user(struct poulsback_context *c)
     hook(c);
     CHECK(got.draws == 2 && !c->open.count);
 
+    /* rows 64 MiB apart, 65 of which span 4 GiB: drawn at once, each from its own place */
+    c->bound[ELEMENTS]->u.ve.element[0].src_stride = 1u << 26;
+    static const struct pipe_draw_info points = {.mode = MESA_PRIM_POINTS, .instance_count = 1};
+    static struct pipe_draw_start_count_bias apart[65];
+    for (unsigned i = 0; i < ARRAY_SIZE(apart); i++)
+        apart[i].count = 1;
+    reset(c);
+    user_vb(c, a);
+    draw(&c->base, &points, 0, NULL, apart, ARRAY_SIZE(apart));
+    CHECK(got.draws && !c->open.count && !c->open.user && !c->error && !c->refusal);
+    c->bound[ELEMENTS]->u.ve.element[0].src_stride = 16;
+
     /* rows past the u16 indices' reach draw the open calls first and open again */
     /* calls of 4,096 rows (64 KiB copies, the most one call copies) join up to the rows limit;
      * the next one opens again; a call of more rows is drawn at once from the user's rows */
@@ -3762,7 +3774,7 @@ static void period_draws(struct poulsback_context *c)
     split_after_refused(c);
 
     /* each of the unit's own reads takes an iteration of the pixel PDS, USE's of one varying take
-     * one together: a call that only USE's fit is drawn with them */
+     * one together: those past the limit are plain reads by USE, still without its map */
     for (unsigned units = 3; units <= 8u; units++)
         for (unsigned varyings = 0; varyings <= 9u; varyings++) {
             struct poulsback_fragment *f = crowded_fragment(units, varyings);
@@ -3774,18 +3786,10 @@ static void period_draws(struct poulsback_context *c)
             const uint32_t instructions = got.instructions[0];
             draw_end(c, 0);
             CHECK(CALL(arrays, ONE(0, 6, 0)) && box.biased_calls == 1 && got.draws == 1);
-            CHECK(!c->refusal && !c->error && got.program[0] == (c->period_off ? 1u : 2u));
-            CHECK(c->period_off ? got.instructions[0] == instructions
-                                : got.instructions[0] < instructions);
-            CHECK(c->period_off == (units + varyings > 12u));
+            CHECK(!c->refusal && !c->error && !c->period_off && got.program[0] == 2u);
+            CHECK(got.instructions[0] < instructions);
             CHECK(box.metric[POULSBACK_METRICS_BOX_TAKEN] == units &&
-                  box.metric[POULSBACK_METRICS_BOX_DECLINED] == (c->period_off ? units : 0u));
-            draw_end(c, 0);
-            /* two operations: the first one's refusal is the only one */
-            CHECK(CALL(indexed, ONE(0, 6, 0), ONE(0, 6, 12)) && got.draws == 2 && !c->refusal);
-            CHECK(c->period_off == (units + varyings > 12u) && box.biased_calls == 1);
-            CHECK(box.metric[POULSBACK_METRICS_BOX_DECLINED] == (c->period_off ? units : 0u));
-            CHECK(got.program[0] == got.program[1] && got.program[0] == (c->period_off ? 1u : 2u));
+                  !box.metric[POULSBACK_METRICS_BOX_DECLINED]);
             draw_end(c, 0);
             poulsback_fragment_destroy(f);
         }

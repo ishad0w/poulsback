@@ -696,6 +696,14 @@ static bool straddled_branches(const uint32_t *words, uint32_t count)
     return false;
 }
 
+bool sgx535_fs_zabs_fits(const struct sgx535_fs_program *program)
+{
+    uint32_t reads = 0;
+    for (uint32_t i = 0; i < program->iteration_count; i++)
+        reads += program->iteration[i].texture;
+    return sgx535_fs_issues_fit(program->iteration_count + 1u, reads);
+}
+
 static enum sgx535_fs_status visibility(struct linker *l, const struct sgx535_fs_epilogue_key *k)
 {
     const struct sgx535_fs_program *p = l->body;
@@ -753,8 +761,10 @@ static enum sgx535_fs_status visibility(struct linker *l, const struct sgx535_fs
      * the next PA, odd or even (EMGD counts the earlier issues as a running sum,
      * with no alignment): a program with no iterated input gets a POSITION issue
      * first, a gl_FragCoord program's layout. */
-    if (v->iteration_count == SGX535_FS_MAX_ITERATIONS + 1u)
+    if (!sgx535_fs_zabs_fits(p)) {
+        v->reason = "iterations";
         return SGX535_FS_ERR_LIMIT;
+    }
     {
         uint32_t zabs;
         if (!v->primary) {

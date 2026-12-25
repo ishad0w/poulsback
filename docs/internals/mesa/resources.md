@@ -680,8 +680,9 @@ each call, and the primitives' vertices only where the range ends at k + 1; a co
 no container asks nothing. The call then takes its containers once and holds them for every
 operation it is split into: a filtered read of the same texture at another unit replaces the
 container for good. Where one cannot be taken any more, the wrap stays in USE for the whole call. So
-it does where the program with the unit's own reads is refused: each of them takes an iteration of
-the pixel PDS, while USE reads several units from one.
+it does where the program with the unit's own reads is refused. Reads past the
+[pixel PDS's iterations](../compiler/fragment.md#texture-reads-and-derivatives) are no reason: USE
+makes them, without the map.
 
 #### Depth mip chains
 
@@ -1244,8 +1245,8 @@ Limits:
 
 - only texture coordinates (TEX0-TEX7) and generic varyings take slots of their own: never
   gl_PointCoord (a sprite fills slot 0 alone) nor a colour;
-- the variant needs a free TC slot per group (ten in all, `SGX535_VERTEX_TCS`), room for its
-  iterations, and no derivatives in the program;
+- the variant needs a free TC slot per group (ten in all, `SGX535_VERTEX_TCS`) and no derivatives
+  in the program;
 - a scaled variant needs a straight-line vertex program. When the variant's coordinates do not
   link with the bound vertex program (or a scale dword is past the bound constants), the program
   draws, decided before the draw counts anything; the variant stays refused for that vertex

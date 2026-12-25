@@ -340,6 +340,8 @@ Limits:
 
 - At most 65,536 rows (the u16 indices' reach) and 196,608 indices wait; a call
   past them draws the open calls first.
+- A buffer's copied rows keep its stride, which GL does not bound: a call that
+  would take them past 16 MiB is drawn at once.
 - Drawn at once, not copied: a call alone past them, a buffer binding, primitive restart,
   an index buffer and a robust context's calls (whose indexed sub-draws go
   alone).

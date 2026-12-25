@@ -1,0 +1,24 @@
+Description: Upstream candidate (driver-agnostic): glBitmap discards the texture that it is about to fill, so that a driver whose maps copy does not read it first.
+Forwarded: no
+--- a/src/mesa/state_tracker/st_cb_bitmap.c
++++ b/src/mesa/state_tracker/st_cb_bitmap.c
+@@ -148,7 +148,8 @@
+    }
+ 
+    dest = pipe_texture_map(st->pipe, pt, 0, 0,
+-                            PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
++                            PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED |
++                            PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+                             0, 0, width, height, &transfer);
+ 
+    /* Put image into texture transfer */
+@@ -422,7 +423,8 @@
+     * Subsequent glBitmap calls will write into the texture image.
+     */
+    cache->buffer = pipe_texture_map(pipe, cache->texture, 0, 0,
+-                                     PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, 0, 0,
++                                     PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED |
++                                     PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0, 0,
+                                      BITMAP_CACHE_WIDTH,
+                                      BITMAP_CACHE_HEIGHT, &cache->trans);
+ 

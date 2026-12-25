@@ -18,12 +18,8 @@
 /* The vertex layout of every draw here: position xyzw, TC0 st, TC1 st. */
 #define POULSBACK_VIDEO_DRAW_FLOATS 8u
 
-/* Whether the variant's outputs, its texture reads counted as the fragment marks them in the
- * frame's texture mask, fit the pixel PDS program (SGX535_PIXEL_PDS_MAX_OUTPUTS). */
-bool poulsback_video_pds_fits(const struct sgx535_fs_variant *);
-
 /* KEY's program with EPILOGUE, compiled and linked; false when it does not fit the frame writer
- * (iterations, pixel PDS outputs, constants) or needs a second phase or writes no colour. */
+ * (constants) or needs a second phase or writes no colour. */
 bool poulsback_video_program(const struct sgx535_render_key *key,
                              const struct sgx535_fs_epilogue_key *epilogue,
                              struct sgx535_fs_variant *out);

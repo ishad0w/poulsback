@@ -25,15 +25,6 @@ _Static_assert(SGX535_FS_MAX_VARYINGS == SGX535_VERTEX_TCS &&
                "a varying per texture coordinate");
 #define USECOLFLOAT (UINT32_C(1) << 20)
 enum { DERIVATIVE_X = 1, DERIVATIVE_Y = 2, DERIVATIVE_POSITION = 4 };
-/* sgx535_pixel_pds_build's limit: one DOUTU, a DOUTI per iteration and a DOUTT per texture read. */
-#define PIXEL_PDS_OUTPUTS 24u
-static uint32_t pixel_pds_outputs(const struct sgx535_fs_variant *v)
-{
-    uint32_t outputs = 1u + v->iteration_count;
-    for (uint32_t i = 0; i < v->iteration_count; i++)
-        outputs += v->iteration[i].texture ? 1u : 0u;
-    return outputs;
-}
 
 #define BODIES 4u
 struct body {
@@ -53,6 +44,7 @@ struct body {
     bool color_matrix_f16;
     bool swap_rb;
     bool frag_origin; /* the target stands at a window column other than 0 */
+    bool zabs;        /* it leaves an issue for the link's ZABS */
     struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS];
     /* COL0 iterates from the vertex's BASE colour as one U8 dword (key packed V0, body_packed) */
     bool packed;
@@ -106,7 +98,7 @@ struct poulsback_fragment {
     struct variant *variant[VARIANTS];
     uint32_t body_at, variant_at; /* the last search's slots, where the next begins */
     uint64_t uses;
-    uint32_t memory_mask; /* the last draw's SA slot */
+    uint32_t memory_mask; /* the last draw's SA slot, 0: none */
     struct poulsback_local_area local;
     uint32_t loop;
     uint32_t witness; /* an SA slot, 0: none */
@@ -707,7 +699,7 @@ poulsback_fragment_create_twins(const struct poulsback_fragment *f,
                                 const uint8_t group[SGX535_FS_MAX_SAMPLERS])
 {
     struct poulsback_fragment_coordinate at[SGX535_FS_MAX_SAMPLERS + 1u];
-    uint32_t units[SGX535_FS_MAX_SAMPLERS + 1u] = {0}, reads = 0, groups = 0;
+    uint32_t units[SGX535_FS_MAX_SAMPLERS + 1u] = {0}, groups = 0;
     uint8_t slot_of[SGX535_FS_MAX_SAMPLERS + 1u];
     if (f->derivative_axes || f->twins || f->scaled)
         return NULL;
@@ -722,12 +714,9 @@ poulsback_fragment_create_twins(const struct poulsback_fragment *f,
         groups += !units[g];
         at[g] = c, units[g] |= 1u << u;
     }
-    for (uint32_t i = 0; i < f->ir.count; i++)
-        reads += f->ir.ir[i].op == SGX535_FS_TEX;
-    /* room for a slot and an iteration each */
+    /* room for a slot each */
     if (!groups || f->tcs + groups > SGX535_FS_MAX_VARYINGS ||
         f->tcs + groups > SGX535_VERTEX_TCS ||
-        f->tcs + groups + 1u + reads > SGX535_FS_MAX_ITERATIONS ||
         f->ir.count + 2u * groups > SGX535_FS_MAX_INSTRUCTIONS)
         return NULL;
     struct poulsback_fragment *n = calloc(1, sizeof(*n));
@@ -957,7 +946,7 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool clamped, 
         if (x->id && x->flat == flat && x->clamped == clamped && x->routed == routed &&
             x->unorm == unorm && x->unorm_uniform == unorm_uniform && x->unorm_fog == unorm_fog &&
             x->zero_uniforms == zero_uniforms && x->color_matrix_f16 == color_matrix_f16 &&
-            x->swap_rb == swap_rb && x->frag_origin == frag_origin &&
+            x->swap_rb == swap_rb && x->frag_origin == frag_origin && x->zabs == f->ir.key.zabs &&
             body_forms(x, f->ir.sampler_mask, texture)) {
             x->used = ++f->uses;
             f->body_at = (uint32_t)(x - f->body);
@@ -972,7 +961,7 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool clamped, 
     b->routed = routed, b->unorm = unorm;
     b->unorm_uniform = unorm_uniform, b->unorm_fog = unorm_fog, b->zero_uniforms = zero_uniforms;
     b->color_matrix_f16 = color_matrix_f16, b->swap_rb = swap_rb;
-    b->frag_origin = frag_origin;
+    b->frag_origin = frag_origin, b->zabs = f->ir.key.zabs;
     memset(b->sampler, 0, sizeof(b->sampler));
     for (uint32_t m = f->ir.sampler_mask; m; m &= m - 1u)
         b->sampler[__builtin_ctz(m)] = texture[__builtin_ctz(m)]->form;
@@ -1010,14 +999,7 @@ static const char *link_variant(const struct body *b, const struct sgx535_fs_epi
 {
     const enum sgx535_fs_status status = sgx535_fs_link(&b->program, key, out);
     *fit = status == SGX535_FS_ERR_LIMIT;
-    if (status != SGX535_FS_OK)
-        return out->reason ? out->reason : "the epilogue";
-    *fit = out->iteration_count > POULSBACK_FRAME_FRAGMENT_ITERATIONS ||
-           pixel_pds_outputs(out) > PIXEL_PDS_OUTPUTS;
-    return out->iteration_count > POULSBACK_FRAME_FRAGMENT_ITERATIONS
-               ? "more iterations than the frame's pixel PDS takes"
-           : *fit ? "more outputs than the frame's pixel PDS takes"
-                  : NULL;
+    return status == SGX535_FS_OK ? NULL : out->reason ? out->reason : "the epilogue";
 }
 
 /* NULL: no memory. A refused link is cached with its reason. */
@@ -1662,8 +1644,8 @@ static bool draw_constants(const struct poulsback_fragment *f, const struct sgx5
     /* The frame's memory copy is reused; one that holds buffer dwords is made again for every draw
      * after its binding. */
     if (f->ir.cb_words || (f->ir.memory_words && s->frame && s->frame == f->memory_frame)) {
+        sa[f->memory_mask] = f->memory_words; /* into sa0, the address's, without a slot */
         sa[0] = f->memory_address;
-        sa[f->memory_mask] = f->memory_words;
     }
     return true;
 }
@@ -1815,6 +1797,13 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         return NULL;
     if (!x)
         x = variant(f, b, &s->key);
+    /* the body holds every issue and the variant's ZABS needs one: the body that leaves it one */
+    if (x && x->refusal && !f->ir.key.zabs && !sgx535_fs_zabs_fits(&b->program)) {
+        f->ir.key.zabs = 1;
+        const struct poulsback_frame_fragment *drawn = fragment_draw_uncached(f, in, refusal);
+        f->ir.key.zabs = 0;
+        return drawn;
+    }
     *refusal = x ? x->refusal : "memory";
     if (!x || x->refusal)
         return NULL;
@@ -1865,7 +1854,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         *refusal = "constants";
         return NULL;
     }
-    f->loop = f->witness = 0;
+    f->loop = f->witness = f->memory_mask = 0;
     if (!local_table(v->constant, out->constant_count, &f->local)) {
         *refusal = "scratch area";
         return NULL;
@@ -1982,12 +1971,13 @@ int poulsback_fragment_memory(struct poulsback_fragment *f, struct poulsback_ws_
     }
     /* another address: another block of SECONDARY words */
     f->frame.generation++;
+    uint32_t copy[2]; /* its address and mask */
     int e = poulsback_vertex_stream_memory(render, f->ir.memory, f->ir.memory_words * 4u, cb0,
-                                           f->ir.cb_words * 4u, f->memory_mask, f->sa);
+                                           f->ir.cb_words * 4u, 1, copy);
     if (!e) {
         f->memory_frame = frame;
-        f->memory_address = f->sa[0];
-        f->memory_words = f->sa[f->memory_mask];
+        f->sa[f->memory_mask] = f->memory_words = copy[1];
+        f->sa[0] = f->memory_address = copy[0];
     }
     return e;
 }

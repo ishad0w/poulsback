@@ -490,14 +490,14 @@ static enum sgx535_fs_status loop_rounds(struct emitter *e)
 
 /* Whether a TEX is the PDS's read of its unit (DOUTT): one plane, no wrap in USE, no apron map, no
  * NPOT LINEAR correction (docs/internals/mesa/resources.md#linear-coordinate-bias), not one of the
- * units in DECODED. */
+ * units in DECODED, not left to the USE (assign_reads). */
 static bool sgx535_fs_direct(const struct sgx535_fs_instruction *ir,
                              const struct sgx535_fs_key *key, uint16_t decoded,
                              const struct sgx535_fs_instruction *in)
 {
     const struct sgx535_fs_instruction *u, *v;
     if (in->op != SGX535_FS_TEX || ((uint32_t)decoded >> in->index & 1u) || in->dim != 2 ||
-        in->comp != SGX535_FS_TEX_IMPLICIT || in->mod[0] || in->mod[1])
+        in->comp != SGX535_FS_TEX_IMPLICIT || in->mod[0] || in->mod[1] || in->use)
         return false;
     u = &ir[in->src[0]], v = &ir[in->src[1]];
     return u->op == SGX535_FS_INPUT && v->op == SGX535_FS_INPUT && u->index == v->index &&
@@ -593,6 +593,74 @@ static bool srgb_channel(struct emitter *e, uint8_t result, unsigned ch,
     return ok;
 }
 
+/* Marks in READ the varyings that the USE reads. Returns whether it reads the position. */
+static bool use_inputs(const struct emitter *e, bool read[SGX535_FS_MAX_VARYINGS])
+{
+    bool position = false;
+    memset(read, 0, SGX535_FS_MAX_VARYINGS * sizeof(*read));
+    for (uint32_t i = 0; i < e->count; i++) {
+        const struct sgx535_fs_instruction *in = &e->ir[i];
+        const unsigned n = sgx535_fs_sources(in);
+        const bool direct = sgx535_fs_direct(e->ir, e->key, e->decoded, in);
+        for (unsigned s = 0; s < n; s++)
+            if (e->ir[in->src[s]].op == SGX535_FS_INPUT && !(direct && s < 2))
+                read[e->ir[in->src[s]].index] = true;
+        position |= in->op == SGX535_FS_SYSTEM && in->index <= SGX535_FS_FRAG_W;
+    }
+    return position;
+}
+
+/* Which reads the pixel PDS issues and which units the USE decodes: every direct read, as far as
+ * the iterations and outputs go beside the USE's inputs and a visibility test's ZABS. The rest are
+ * the USE's, the cheapest first: one of a unit with no sRGB to decode, on a varying the USE reads
+ * already (an issue saved) or else on the one with the most reads (its next ones then save an issue
+ * each). It ends: ten varyings, the position and ZABS fit. */
+static void assign_reads(struct emitter *e)
+{
+    const struct sgx535_fs_key *key = e->key;
+    bool kill = false, depth = false;
+    for (uint32_t i = 0; i < e->count; i++) {
+        kill |= e->ir[i].op == SGX535_FS_KILL;
+        depth |= e->ir[i].op == SGX535_FS_OUTPUT && e->ir[i].index == SGX535_FS_DEPTH;
+    }
+    for (;;) {
+        bool read[SGX535_FS_MAX_VARYINGS];
+        uint32_t direct[SGX535_FS_MAX_VARYINGS] = {0}, reads = 0, best = 0, at = 0;
+        e->decoded = sgx535_fs_decoded_units(e->ir, e->count, key, &e->decoded_key);
+        /* Gradients inside control flow do not serve the clamp: a sampler with a nested read keeps
+         * the unit's own LOD everywhere. */
+        for (uint32_t i = 0; i < e->count; i++)
+            if (e->ir[i].op == SGX535_FS_TEX && e->nest[i])
+                e->decoded_key.sampler[e->ir[i].index].fractional_lod_clamp = 0;
+        e->key = &e->decoded_key;
+        uint32_t issues =
+            (use_inputs(e, read) ? 1u : 0u) + (key->zabs || (kill && !depth) ? 1u : 0u);
+        for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
+            issues += read[v];
+        for (uint32_t i = 0; i < e->count; i++)
+            if (sgx535_fs_direct(e->ir, e->key, e->decoded, &e->ir[i]))
+                reads++, direct[e->ir[e->ir[i].src[0]].index]++;
+        if (sgx535_fs_issues_fit(issues + reads, reads))
+            return;
+        for (uint32_t i = 0; i < e->count; i++) {
+            if (!sgx535_fs_direct(e->ir, e->key, e->decoded, &e->ir[i]))
+                continue;
+            const struct sgx535_fs_instruction *in = &e->ir[i];
+            const uint32_t v = e->ir[in->src[0]].index,
+                           rank =
+                               (read[v] ? SGX535_FS_MAX_INSTRUCTIONS : direct[v]) +
+                               (key->sampler[in->index].decode ? 0u
+                                                               : 2u * SGX535_FS_MAX_INSTRUCTIONS);
+            if (rank > best)
+                best = rank, at = i;
+        }
+        if (e->ir != e->folded)
+            memcpy(e->folded, e->ir, e->count * sizeof(*e->folded));
+        e->ir = e->folded;
+        e->folded[at].use = 1;
+    }
+}
+
 /* The pixel PDS issues and the PA layout: varyings for the USE, position,
  * then the direct texture reads. Every issue follows the one before it
  * directly, odd or even, as EMGD counts them (a running sum): the texture
@@ -605,23 +673,14 @@ static bool srgb_channel(struct emitter *e, uint8_t result, unsigned ch,
 static enum sgx535_fs_status iterations(struct emitter *e)
 {
     struct sgx535_fs_program *p = e->out;
-    bool read[SGX535_FS_MAX_VARYINGS] = {false}, position = false;
+    bool read[SGX535_FS_MAX_VARYINGS];
+    const bool position = use_inputs(e, read);
     uint32_t pa = 0;
-    for (uint32_t i = 0; i < e->count; i++) {
-        const struct sgx535_fs_instruction *in = &e->ir[i];
-        unsigned n = sgx535_fs_sources(in);
-        bool direct = sgx535_fs_direct(e->ir, e->key, e->decoded, in);
-        for (unsigned s = 0; s < n; s++)
-            if (e->ir[in->src[s]].op == SGX535_FS_INPUT && !(direct && s < 2))
-                read[e->ir[in->src[s]].index] = true;
-        if (in->op == SGX535_FS_SYSTEM && in->index <= SGX535_FS_FRAG_W)
-            position = true;
-    }
     for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++) {
         const struct sgx535_fs_varying *var = &e->key->varying[v];
         if (!read[v])
             continue;
-        if (var->interp > SGX535_FS_FLAT || p->iteration_count == SGX535_FS_MAX_ITERATIONS)
+        if (var->interp > SGX535_FS_FLAT)
             return fail(e, 0, "varying", SGX535_FS_ERR_UNSUPPORTED);
         /* TEXISSUE none, USEISSUE TCv, USEDIM, USEPERSPECTIVE
          * (docs/re/findings/interpolation-pack-contract.md "Linux: compiled
@@ -639,8 +698,6 @@ static enum sgx535_fs_status iterations(struct emitter *e)
         pa += dwords;
     }
     if (position) {
-        if (p->iteration_count == SGX535_FS_MAX_ITERATIONS)
-            return fail(e, 0, "iterations", SGX535_FS_ERR_LIMIT);
         /* USEISSUE POSITION (13), four FP components */
         e->pos_pa = (uint8_t)pa;
         p->iteration[p->iteration_count++] = sgx535_fs_use_issue(13, 4, pa);
@@ -650,8 +707,6 @@ static enum sgx535_fs_status iterations(struct emitter *e)
         const struct sgx535_fs_instruction *in = &e->ir[i];
         if (!sgx535_fs_direct(e->ir, e->key, e->decoded, in))
             continue;
-        if (p->iteration_count == SGX535_FS_MAX_ITERATIONS)
-            return fail(e, i, "iterations", SGX535_FS_ERR_LIMIT);
         /* TEXISSUE TCv, TEXPROJ RHW, USEISSUE none: EMGD's 0x0c00f100 form;
          * a gamma read's two dwords (EMGD's srgb8a8 tile reads pa0 and pa1) */
         const uint8_t dwords = (uint8_t)sample_words(&e->key->sampler[in->index]);
@@ -4685,13 +4740,8 @@ static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir
     if (status == SGX535_FS_OK)
         status = sgx535_fs_varying_flow(ir, count, out);
     if (status == SGX535_FS_OK) {
-        e->decoded = sgx535_fs_decoded_units(e->ir, e->count, e->key, &e->decoded_key);
-        /* Gradients inside control flow do not serve the clamp: a sampler with a nested read keeps
-         * the unit's own LOD everywhere. */
-        for (uint32_t i = 0; i < count; i++)
-            if (ir[i].op == SGX535_FS_TEX && e->nest[i])
-                e->decoded_key.sampler[ir[i].index].fractional_lod_clamp = 0;
-        e->key = &e->decoded_key;
+        assign_reads(e);
+        ir = e->ir;
     }
     /* Gradients and implicit-LOD or biased samples need the quad's invalid pixels computed, so
      * nothing is .skipinv then. A direct read is the pixel PDS's (DOUTT, no USE gradient) and keeps

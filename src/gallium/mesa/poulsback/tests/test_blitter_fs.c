@@ -2245,26 +2245,23 @@ static void point_coord_fragments(void)
     }
 }
 
-/* The pixel PDS program takes 24 outputs: a DOUTU, a DOUTI per iteration and a DOUTT per texture
- * read. A direct read is an iteration of its own (its coordinate varying is not iterated), so a
- * program of twelve of them and no other varying has twelve iterations and 25 outputs: the
- * variant gate refuses it by name, where a draw reaching the pixel PDS builder would stop the
- * context. Eleven reads and a varying are 12 iterations and 24 outputs, taken; twelve reads and a
- * varying are the thirteenth iteration, refused by the iteration gate as before. The units share
- * one texture, so the draw's BO list does not refuse first. */
+/* The pixel PDS program takes twelve iterations and 24 outputs: a DOUTU, a DOUTI per iteration and a
+ * DOUTT per texture read. A direct read is an iteration of its own (its coordinate varying is not
+ * iterated), so the reads past either limit are the USE's, and one more where an alpha test's ZABS
+ * needs the issue; the draw is taken, and one without the test keeps its words. A packed row is a
+ * blur whose varyings hold two coordinates each. The units share one texture, so the draw's BO list
+ * does not refuse first. */
 static void pixel_pds_outputs(void)
 {
     static const nir_shader_compiler_options options = {0};
     static const struct {
         unsigned reads;
-        bool varying;
-        unsigned iterations, outputs;
-        const char *refusal; /* NULL: the draw is taken */
+        bool packed, varying;
+        unsigned direct[2]; /* without and with the alpha test */
     } rows[] = {
-        {11, false, 11, 23, NULL},
-        {11, true, 12, 24, NULL},
-        {12, false, 12, 25, "more outputs than the frame's pixel PDS takes"},
-        {12, true, 13, 26, "more iterations than the frame's pixel PDS takes"},
+        {11, false, false, {11, 11}}, {11, false, true, {11, 9}}, {12, false, false, {11, 10}},
+        {12, false, true, {10, 9}},   {12, true, false, {10, 9}}, {14, true, false, {8, 7}},
+        {14, true, true, {6, 5}},
     };
     struct sgx535_texture_layout layout;
     const struct sgx535_texture_sampler sampler = {
@@ -2280,8 +2277,13 @@ static void pixel_pds_outputs(void)
         nir_builder b =
             nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "pixel-pds-outputs");
         nir_def *zero = nir_imm_int(&b, 0);
-        nir_def *uv = varying_read(&b, VARYING_SLOT_VAR0, 2), *value = NULL;
-        for (unsigned unit = 0; unit < rows[row].reads; ++unit) {
+        nir_def *uv = rows[row].packed ? NULL : varying_read(&b, VARYING_SLOT_VAR0, 2),
+                *value = NULL;
+        for (unsigned read = 0; read < rows[row].reads; ++read) {
+            const unsigned unit = rows[row].packed ? 0 : read;
+            if (rows[row].packed)
+                uv = nir_channels(&b, varying_read(&b, VARYING_SLOT_VAR0 + read / 2u, 4),
+                                  read & 1u ? 12u : 3u);
             nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
             tex->op = nir_texop_tex;
             tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -2294,30 +2296,36 @@ static void pixel_pds_outputs(void)
             value = value ? nir_fadd(&b, value, &tex->def) : &tex->def;
         }
         if (rows[row].varying)
-            value = nir_fadd(&b, value, varying_read(&b, VARYING_SLOT_VAR0 + 1, 4));
+            value = nir_fadd(&b, value, varying_read(&b, VARYING_SLOT_VAR0 + 9, 4));
         nir_store_output(&b, value, zero, .write_mask = 15, .src_type = nir_type_float32,
                          .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
         b.shader->info.io_lowered = true;
         nir_validate_shader(b.shader, "pixel pds outputs");
         const char *why = NULL;
         struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &why);
-        CHECK(f && !why && poulsback_fragment_samplers(f) == (1u << rows[row].reads) - 1u);
+        CHECK(f && !why);
         struct poulsback_fragment_state state = {
             .height = 32,
             .key = {.target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15},
             .isp = {.front_ccw = 1, .colormask = 15}};
         for (unsigned unit = 0; unit < rows[row].reads; ++unit)
             state.texture[unit] = &source;
-        /* a refusal is kept with its variant: the second draw gives the same reason */
-        for (unsigned draw = 0; draw < 2; ++draw) {
+        uint32_t instructions = 0;
+        for (unsigned draw = 0; draw < 4; ++draw) {
+            const unsigned test = draw & 1u;
+            state.key.alpha_test = (uint8_t)test;
             const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &state, &why);
-            if (rows[row].refusal) {
-                CHECK(!bound && why && !strcmp(why, rows[row].refusal));
-                continue;
-            }
-            CHECK(bound && !why && bound->iteration_count == rows[row].iterations);
-            CHECK(1u + bound->iteration_count + (unsigned)__builtin_popcount(bound->texture_mask) ==
-                  rows[row].outputs);
+            CHECK(bound && !why);
+            const uint32_t iterations = bound->iteration_count,
+                           direct = (uint32_t)__builtin_popcount(bound->texture_mask);
+            if (direct != rows[row].direct[test])
+                fprintf(stderr, "pixel PDS row %u, test %u: %u direct reads\n", row, test, direct);
+            CHECK(direct == rows[row].direct[test] && iterations <= 12u &&
+                  1u + iterations + direct <= 24u);
+            /* nothing left over for one more: a read left to the USE saves an issue at most */
+            CHECK(direct == rows[row].reads || iterations == 12u);
+            CHECK(test || !draw || bound->instruction_count == instructions);
+            instructions = test ? instructions : bound->instruction_count;
             /* what the writer hands the pixel PDS builder is built */
             struct sgx535_pixel_pds_request request = {.temps = bound->temps,
                                                        .phase2 = bound->phase2,
@@ -4969,6 +4977,70 @@ static void fragment_constant_copy(void)
         poulsback_fragment_destroy(f);
         ralloc_free(shader);
     }
+    glsl_type_singleton_decref();
+}
+
+/* A read-only array read for the alpha alone. A draw that keeps no alpha has a constant table
+ * without the copy's mask. In one frame with draws that keep it, before or after them, it has the
+ * words of a draw without a copy, and they have the copy's address and mask. */
+static void fragment_memory_alpha(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    glsl_type_singleton_init_or_ref();
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "fs-alpha");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_variable *table =
+        nir_local_variable_create(b.impl, glsl_array_type(glsl_float_type(), 20, 0), "table");
+    for (unsigned k = 0; k < 20u; ++k)
+        nir_store_array_var_imm(&b, table, (int)k, nir_imm_float(&b, 0.5f * (float)k), 1);
+    nir_def *alpha = nir_load_array_var(
+        &b, table,
+        nir_load_uniform(&b, 1, 32, zero, .base = 0, .range = 1, .dest_type = nir_type_int32));
+    nir_def *colour =
+        nir_load_uniform(&b, 4, 32, zero, .base = 4, .range = 4, .dest_type = nir_type_float32);
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *out = nir_ffma(&b, colour,
+                            nir_load_interpolated_input(
+                                &b, 4, 32, bary, zero, .dest_type = nir_type_float32,
+                                .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1}),
+                            nir_channel(&b, colour, 3));
+    alpha = nir_fmul(&b, alpha, nir_channel(&b, out, 1));
+    nir_store_output(&b, nir_vector_insert_imm(&b, out, alpha, 3), zero, .write_mask = 15,
+                     .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "fragment alpha array fixture");
+    const uint32_t cb[8] = {3, 0, 0, 0, 0x3f000000u, 0x3e800000u, 0x3e000000u, 0x3f800000u};
+    for (unsigned first = 0; first < 2u; ++first) {
+        const char *why = NULL;
+        struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &why);
+        CHECK(f && !why);
+        for (unsigned draw = 0; draw < 4u; ++draw) {
+            const bool keeps = (draw ^ first) & 1u;
+            struct poulsback_fragment_state state = {
+                .height = 32,
+                .key = {.target = SGX535_FS_TARGET_B8G8R8A8, .colormask = keeps ? 15 : 7},
+                .isp = {.front_ccw = 1, .colormask = keeps ? 15 : 7},
+                .cb0 = cb,
+                .bytes = sizeof(cb)};
+            struct poulsback_fragment *fresh = poulsback_fragment_create(b.shader, true, &why);
+            const struct poulsback_frame_fragment *want =
+                poulsback_fragment_draw(fresh, &state, &why);
+            state.frame = 7;
+            const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &state, &why);
+            CHECK(want && bound && !why && bound->constant_count == want->constant_count);
+            CHECK(!poulsback_fragment_memory(f, (struct poulsback_ws_render *)&state, 7u, NULL, 0));
+            unsigned copy = 0;
+            for (uint32_t k = 1; k < bound->constant_count; ++k)
+                if (bound->constants[k] != want->constants[k])
+                    copy += keeps && bound->constants[k] == 31u ? 1u : 2u; /* 20 words up to 32 */
+            CHECK(copy == keeps);
+            CHECK(!keeps || bound->constants[0] == 0x50010000u);
+            poulsback_fragment_destroy(fresh);
+        }
+        poulsback_fragment_destroy(f);
+    }
+    ralloc_free(b.shader);
     glsl_type_singleton_decref();
 }
 
@@ -10340,6 +10412,7 @@ int main(void)
     fragment_constant_boundary();
     fragment_constant_unread();
     fragment_constant_copy();
+    fragment_memory_alpha();
     fragment_constant_range();
     fragment_uniform_selects();
     fragment_uniform_selects_reverse();

@@ -389,7 +389,7 @@ coordinate's r). The link writes the guest's value there (`sgx535_fs_guest`).
 
 A smooth slot whose x, y and z, w are each read only as 2D texture coordinates at the implicit
 LOD (two vec2 coordinates the GLSL linker packed) splits into two
-two-component slots when a slot and its iteration are free.
+two-component slots when a slot is free.
 
 The second iterates the location's z and w (`sgx535_fs_nir.varying_component`,
 `SGX535_VERTEX_FROM_Z` in the link), so both reads can be the pixel PDS's own (`split_pairs` in

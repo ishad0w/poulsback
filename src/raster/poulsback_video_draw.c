@@ -9,16 +9,6 @@
 #include <errno.h>
 #include <string.h>
 
-bool poulsback_video_pds_fits(const struct sgx535_fs_variant *v)
-{
-    uint32_t texture_mask = 0;
-    for (uint32_t i = 0; i < v->iteration_count; i++)
-        if (v->iteration[i].texture)
-            texture_mask |= UINT32_C(1) << i;
-    return sgx535_pixel_pds_outputs(v->iteration_count, texture_mask) <=
-           SGX535_PIXEL_PDS_MAX_OUTPUTS;
-}
-
 bool poulsback_video_program(const struct sgx535_render_key *key,
                              const struct sgx535_fs_epilogue_key *epilogue,
                              struct sgx535_fs_variant *out)
@@ -35,9 +25,7 @@ bool poulsback_video_program_ir(const struct sgx535_render_ir *ir, struct sgx535
     struct sgx535_fs_program body;
     return sgx535_fs_compile(ir->instruction, ir->count, &ir->key, &body) == SGX535_FS_OK &&
            sgx535_fs_link(&body, &ir->epilogue, out) == SGX535_FS_OK &&
-           out->iteration_count <= POULSBACK_FRAME_FRAGMENT_ITERATIONS &&
-           poulsback_video_pds_fits(out) && out->constant_count <= SGX535_FS_MAX_CONSTANTS &&
-           !out->phase2 && !out->no_color;
+           out->constant_count <= SGX535_FS_MAX_CONSTANTS && !out->phase2 && !out->no_color;
 }
 
 void poulsback_video_shape(uint32_t width, uint32_t height, poulsback_frame_shape *s)

@@ -452,6 +452,17 @@ if with_tests
   )
   test('poulsback-client-arrays', poulsback_client_arrays_test, suite : 'poulsback')
 
+  # glBitmap through a GL context on the published screen (patches/bitmap-hold.patch and
+  # patches/bitmap-no-memory.patch).
+  poulsback_bitmaps_test = executable(
+    'poulsback-bitmaps', ['test_bitmaps.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-bitmaps', poulsback_bitmaps_test, suite : 'poulsback')
+
   # The capability table (test_captable.c): every advertised capability is accepted, one meson test
   # per section, suite captable; its known-failing/ and limits/ rows are read at run time.
   poulsback_captable = executable(

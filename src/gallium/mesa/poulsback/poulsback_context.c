@@ -2562,9 +2562,11 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
         first[j] = low, span[j++] = (uint32_t)(high - low + 1);
     }
     for (unsigned i = 0; i < c->vb_count; i++) {
-        uint8_t *row =
-            hi[i] ? grown(o->row[i], &o->row_room[i], (size_t)(rows - 1u) * stride[i] + hi[i])
-                  : o->row[i];
+        /* the copy keeps the stride, which GL does not bound: the most rows at 256 bytes */
+        const uint64_t need = hi[i] ? (rows - 1u) * stride[i] + hi[i] : 0;
+        if (need > 256u * POULSBACK_OPEN_ROWS)
+            return false;
+        uint8_t *row = hi[i] ? grown(o->row[i], &o->row_room[i], (size_t)need) : o->row[i];
         if (hi[i] && !row)
             return false;
         o->row[i] = row;

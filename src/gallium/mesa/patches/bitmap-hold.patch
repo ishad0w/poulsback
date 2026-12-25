@@ -1,0 +1,128 @@
+Description: Upstream candidate (driver-agnostic): glBitmap draws the bitmaps that it holds back before a change of a texture, a program constant or the fog that they are drawn with, and before a bitmap too large to hold.
+Forwarded: no
+--- a/src/mesa/main/drawpix.c
++++ b/src/mesa/main/drawpix.c
+@@ -300,7 +300,9 @@
+              GLfloat xorig, GLfloat yorig, GLfloat xmove, GLfloat ymove,
+              const GLubyte *bitmap, struct pipe_resource *tex)
+ {
+-   FLUSH_VERTICES(ctx, 0, 0);
++   /* Without vertices leave held bitmaps, which this one may join. */
++   if (ctx->vbo_context.exec.vtx.vert_count)
++      FLUSH_VERTICES(ctx, 0, 0);
+ 
+    if (width < 0 || height < 0) {
+       _mesa_error( ctx, GL_INVALID_VALUE, "glBitmap(width or height < 0)" );
+--- a/src/mesa/main/rastpos.c
++++ b/src/mesa/main/rastpos.c
+@@ -540,7 +540,9 @@
+    p[2] = z;
+    p[3] = w;
+ 
+-   FLUSH_VERTICES(ctx, 0, 0);
++   /* Without vertices leave held bitmaps, which don't depend on this. */
++   if (ctx->vbo_context.exec.vtx.vert_count)
++      FLUSH_VERTICES(ctx, 0, 0);
+    FLUSH_CURRENT(ctx, 0);
+ 
+    if (ctx->NewState)
+@@ -712,7 +714,9 @@
+    GET_CURRENT_CONTEXT(ctx);
+    GLfloat z2;
+ 
+-   FLUSH_VERTICES(ctx, 0, GL_CURRENT_BIT);
++   if (ctx->vbo_context.exec.vtx.vert_count)
++      FLUSH_VERTICES(ctx, 0, 0);
++   ctx->PopAttribState |= GL_CURRENT_BIT;
+    FLUSH_CURRENT(ctx, 0);
+ 
+    z2 = CLAMP(z, 0.0F, 1.0F)
+--- a/src/mesa/state_tracker/st_atom_texture.c
++++ b/src/mesa/state_tracker/st_atom_texture.c
+@@ -66,7 +66,8 @@
+    struct gl_texture_object *texObj;
+ 
+    texObj = ctx->Texture.Unit[texUnit]._Current;
+-   assert(texObj);
++   if (!texObj)
++      return NULL; /* another context took it from a held bitmap */
+ 
+    GLenum target = texObj->Target;
+ 
+--- a/src/mesa/state_tracker/st_cb_bitmap.c
++++ b/src/mesa/state_tracker/st_cb_bitmap.c
+@@ -503,8 +503,10 @@
+    const GLfloat z = ctx->Current.RasterPos[2];
+ 
+    if (width > BITMAP_CACHE_WIDTH ||
+-       height > BITMAP_CACHE_HEIGHT)
++       height > BITMAP_CACHE_HEIGHT) {
++      st_flush_bitmap_cache(st);
+       return GL_FALSE; /* too big to cache */
++   }
+ 
+    bool scissor_enabled = ctx->Scissor.EnableFlags & 0x1;
+    bool clamp_frag_color = ctx->Color._ClampFragmentColor;
+@@ -539,6 +541,16 @@
+       _mesa_reference_program(ctx, &cache->fp, ctx->FragmentProgram._Current);
+       cache->scissor_enabled = scissor_enabled;
+       cache->clamp_frag_color = clamp_frag_color;
++
++      /* Draw it before a change of what the program reads, like stored
++       * vertices. A fixed-function program without textures and fog reads
++       * no more than colors.
++       */
++      cache->before_state =
++         cache->fp != ctx->FragmentProgram._TexEnvProgram ||
++         cache->fp->SamplersUsed || ctx->Fog.Enabled;
++      if (cache->before_state)
++         ctx->Driver.NeedFlush |= FLUSH_STORED_VERTICES;
+    }
+ 
+    assert(px != -999);
+--- a/src/mesa/state_tracker/st_context.h
++++ b/src/mesa/state_tracker/st_context.h
+@@ -64,6 +64,8 @@
+    struct gl_program *fp;
+    bool scissor_enabled;
+    bool clamp_frag_color;
++   /** Whether to draw it before the next change of state */
++   bool before_state;
+    GLfloat color[4];
+ 
+    /** Bitmap's Z position */
+--- a/src/mesa/state_tracker/st_manager.c
++++ b/src/mesa/state_tracker/st_manager.c
+@@ -842,6 +842,8 @@
+    GLenum internalFormat;
+    GLuint width, height, depth;
+ 
++   FLUSH_VERTICES(ctx, 0, 0);
++
+    texObj = _mesa_get_current_tex_object(ctx, target);
+ 
+    _mesa_lock_texture(ctx, texObj);
+--- a/src/mesa/vbo/vbo_exec_api.c
++++ b/src/mesa/vbo/vbo_exec_api.c
+@@ -44,6 +44,8 @@
+ #include "util/bitscan.h"
+ #include "util/u_memory.h"
+ #include "api_exec_decl.h"
++#include "state_tracker/st_cb_bitmap.h"
++#include "state_tracker/st_context.h"
+ 
+ #include "vbo_private.h"
+ 
+@@ -687,6 +689,12 @@
+       /* Update the flag before entering the flush to prevent re-entering. */
+       ctx->Driver.NeedFlush = 0;
+ 
++      /* glBitmap holds bitmaps back too, all from before the vertices. Those
++       * that no state changes are left to the next draw.
++       */
++      if (ctx->st->bitmap.cache.before_state)
++         st_flush_bitmap_cache(ctx->st);
++
+       if (exec->vtx.vert_count) {
+          vbo_exec_vtx_flush(exec);
+       }

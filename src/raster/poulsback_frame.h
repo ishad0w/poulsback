@@ -22,6 +22,7 @@
 #include "poulsback_exec_uapi.h"
 #include "sgx535_draw_mask.h"
 #include "sgx535_mesh.h"
+#include "sgx535_pixel_pds.h"
 
 /* Bounds the draw table only: the TA window below POULSBACK_FRAME_GPU_PDS is full before it is. A
  * batch holds what fits its buffers; the caller asks poulsback_frame_room before it appends
@@ -286,7 +287,7 @@ struct poulsback_frame_gpu_element {
  * frame with such a draw is F32); PRIMARY iterated dwords; the pixel SECONDARY block, sa0 first.
  * The writer sends the draw's pixel state in a TA state record after the group's, so the uniforms
  * are the draw's data, not its group's. */
-#define POULSBACK_FRAME_FRAGMENT_ITERATIONS 12u
+#define POULSBACK_FRAME_FRAGMENT_ITERATIONS SGX535_PIXEL_PDS_MAX_ITERATIONS
 #define POULSBACK_FRAME_FRAGMENT_TEXTURES 8u
 #define POULSBACK_FRAME_TCS 10u
 struct poulsback_frame_fragment {

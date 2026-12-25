@@ -3726,6 +3726,95 @@ static void sample_lifetime(unsigned *seed)
     free(b);
 }
 
+/* The pixel PDS takes twelve iterations and 24 outputs. A program with more to issue leaves reads to
+ * the USE until it fits and gives the same values; a discard, or key zabs, keeps an issue for the
+ * link's ZABS, without which a full body has no visibility test. */
+static void iteration_limit(unsigned *seed)
+{
+    static const struct sgx535_fs_epilogue_key tested = {
+        .target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15, .alpha_test = 1};
+    struct builder *b = calloc(1, sizeof(*b));
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    /* SLOTS varyings, each read READS times; the first USED ones by the USE too */
+    for (unsigned slots = 1; slots <= SGX535_FS_MAX_VARYINGS; slots++)
+        for (unsigned reads = 1; reads <= 12u; reads += reads < 3u ? 1u : 9u)
+            for (unsigned form = 0; form < 12u; form++) {
+                const unsigned used = form % 3u == 0 ? 0u : form % 3u == 1 ? slots / 2u : slots;
+                const bool position = form / 3u & 1u, kill = form / 6u & 1u;
+                struct sgx535_fs_key key = key4();
+                uint16_t sum[4], last = 0;
+                b->n = 0;
+                for (unsigned c = 0; c < 4; c++)
+                    sum[c] = position ? add(b, I(.op = SGX535_FS_SYSTEM, .index = (uint16_t)c))
+                                      : add(b, I(.op = SGX535_FS_CONST, .imm = 0x3e000000u + c));
+                for (unsigned v = 0; v < slots; v++) {
+                    key.varying[v] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 4, 0};
+                    uint16_t in[4];
+                    for (unsigned c = 0; c < 4; c++)
+                        in[c] = add(
+                            b, I(.op = SGX535_FS_INPUT, .index = (uint16_t)v, .comp = (uint8_t)c));
+                    for (unsigned r = 0; r < reads; r++) {
+                        const uint16_t t =
+                            add(b, I(.op = SGX535_FS_TEX, .index = (uint16_t)(r % 4u), .dim = 2,
+                                     .src = {in[0], in[1]}));
+                        const unsigned c = (v + r) % 4u;
+                        last = add(b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)c, .src = {t}));
+                        sum[c] = op2(b, SGX535_FS_ADD, sum[c], last);
+                    }
+                    if (v < used)
+                        sum[v % 4u] = op2(b, SGX535_FS_ADD, sum[v % 4u], in[2]);
+                }
+                if (kill)
+                    add(b, I(.op = SGX535_FS_KILL, .src = {op2(b, SGX535_FS_SLT, last, sum[0])}));
+                outputs(b, sum[0], sum[1], sum[2], sum[3]);
+                for (key.zabs = 0; key.zabs < 2u; key.zabs++) {
+                    const uint32_t others = used + position, all = slots * reads,
+                                   room = 12u - (kill || key.zabs);
+                    CHECK(run("iteration limit", b->ir, b->n, &key, 4, seed));
+                    uint32_t direct = 0;
+                    for (uint32_t i = 0; i < body.iteration_count; i++)
+                        direct += body.iteration[i].texture;
+                    /* a program that fits keeps every direct read, another one fills the PDS */
+                    const bool fits = sgx535_fs_issues_fit(others + all + (kill || key.zabs), all);
+                    CHECK(fits ? direct == all : direct < all);
+                    CHECK(sgx535_fs_issues_fit(body.iteration_count + (kill || key.zabs), direct));
+                    CHECK(fits || body.iteration_count == room || slots + position < room);
+                    CHECK((sgx535_fs_link(&body, &tested, &variant) == SGX535_FS_OK) ==
+                          (key.zabs || kill || sgx535_fs_zabs_fits(&body)));
+                }
+            }
+    /* A unit whose reads the USE would decode keeps them longest: slot 0 reads it, slot 1 reads the
+     * other ones, and both are read by the USE. */
+    for (unsigned other = 7; other <= 14u; other++) {
+        struct sgx535_fs_key key = key4();
+        uint16_t in[2][2], sum[4];
+        key.sampler[0].result = SGX535_FS_RESULT_U16X4;
+        key.sampler[0].storage = SGX535_FS_RESULT_U8X4;
+        key.sampler[0].decode = SGX535_FS_DECODE_DEPENDENT;
+        b->n = 0;
+        for (unsigned v = 0; v < 4; v++)
+            in[v / 2u][v & 1u] = add(b, I(.op = SGX535_FS_INPUT, .index = (uint16_t)(v / 2u),
+                                          .comp = (uint8_t)(v & 1u)));
+        for (unsigned c = 0; c < 4; c++)
+            sum[c] = in[c / 2u][c & 1u];
+        for (unsigned r = 0; r < other + 1u; r++) {
+            const uint16_t *at = in[r ? 1 : 0],
+                           t = add(b, I(.op = SGX535_FS_TEX, .index = r ? 1u : 0u, .dim = 2,
+                                        .src = {at[0], at[1]}));
+            sum[r % 4u] = op2(b, SGX535_FS_ADD, sum[r % 4u],
+                              add(b, I(.op = SGX535_FS_TEXC, .comp = 1, .src = {t})));
+        }
+        outputs(b, sum[0], sum[1], sum[2], sum[3]);
+        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK);
+        CHECK(body.iteration_count == (other < 9u ? other + 3u : 12u) &&
+              body.iteration[2].texture && body.iteration[2].sampler == 0 &&
+              body.iteration[2].dwords == 2u);
+    }
+    free(b);
+}
+
 static void constant_liveness(unsigned *seed)
 {
     struct builder *b = calloc(1, sizeof(*b));
@@ -13808,6 +13897,7 @@ int main(int argc, char **argv)
     random_programs(400, &seed);
     texture_programs(&seed);
     sample_lifetime(&seed);
+    iteration_limit(&seed);
     loop_registers(&seed);
     blend_color_high(&seed);
     epilogue_tests(&seed);

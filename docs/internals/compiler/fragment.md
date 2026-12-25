@@ -339,6 +339,23 @@ These keep the plain difference:
 
 Texture reads issue `smp` and `wdf` before first use.
 
+A direct read is the pixel PDS's own: a 2D read at the implicit LOD whose
+coordinates are the first two components of a smooth varying, in a form that needs
+no USE instructions. Each takes one of the PDS program's twelve iterations
+and two of its 24 outputs
+([pixel PDS words](../../hardware/3d.md#pixel-pds-and-isp-words)); a varying that
+the USE reads and the position take one iteration each. In a program with more
+to issue the USE makes some of these reads (`assign_reads` in `fs_emit.c`) until the rest fits,
+so no draw is refused for its iterations. First go reads of a varying that the USE reads
+already, then those of the varying with the most reads; reads that the USE would have
+to decode from sRGB go last.
+
+A visibility test's ZABS needs an iteration too. A program that discards keeps one free. For an
+alpha test on a program that fills all twelve, the driver takes a second
+body that keeps one free (key `zabs`), and draws without the test keep the
+first. How to check: `iteration_limit` in `test_sgx535_fs.c` and
+`pixel_pds_outputs` in `test_blitter_fs.c`.
+
 Derivative, implicit-LOD and biased-read programs avoid `.skipinv`.
 Straight-line FDSX and FDSY use the hardware's native axes with
 SYNCSTART clear. They are coarse (one value per quad: FDSX top right -
