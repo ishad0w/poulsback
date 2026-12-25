@@ -71,7 +71,7 @@ class TestPoulsbackEnv(unittest.TestCase):
         )
         self.assertEqual(
             self.r.run("environment").stdout,
-            "GST_VA_ALL_DRIVERS=1\nGST_PLUGIN_FEATURE_RANK=vah264dec:MAX\n",
+            "GST_VA_ALL_DRIVERS=1\nGST_PLUGIN_FEATURE_RANK=vah264dec:MAX\nGDK_GL=gles:legacy\n",
         )
 
     def test_missing_etc_is_no_error(self):
@@ -83,7 +83,7 @@ class TestPoulsbackEnv(unittest.TestCase):
         self.assertIn("off", out)
         self.assertEqual(os.readlink(self.r.etc / "gstreamer-va"), "/dev/null")
         self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported())
-        self.assertEqual(self.r.run("environment").stdout, "")
+        self.assertEqual(self.r.run("environment").stdout, "GDK_GL=gles:legacy\n")
         self.r.run("enable", "gstreamer-va")
         self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va"))
         # A default set needs no link of its own once unmasked.
@@ -122,7 +122,7 @@ class TestPoulsbackEnv(unittest.TestCase):
         )
         self.assertEqual(
             self.r.run("environment", env={"GST_VA_ALL_DRIVERS": "x"}).stdout,
-            "GST_PLUGIN_FEATURE_RANK=vah264dec:MAX\n",
+            "GST_PLUGIN_FEATURE_RANK=vah264dec:MAX\nGDK_GL=gles:legacy\n",
         )
 
     def test_gstreamer_set_ranks_the_decoder_first(self):
@@ -133,6 +133,15 @@ class TestPoulsbackEnv(unittest.TestCase):
         )
         own = {"GST_PLUGIN_FEATURE_RANK": "vah264dec:NONE"}
         self.assertEqual(self.r.exported(own)["GST_PLUGIN_FEATURE_RANK"], "vah264dec:NONE")
+
+    def test_gtk3_set_keeps_programs_that_want_opengl_3(self):
+        # Without "legacy" GTK 3 aborts a program that asks for OpenGL 3.
+        self.assertEqual(self.r.exported().get("GDK_GL"), "gles:legacy")
+        self.assertEqual(self.r.exported({"GDK_GL": "disable"})["GDK_GL"], "disable")
+        self.r.run("disable", "gtk3-gles")
+        self.assertNotIn("GDK_GL", self.r.exported())
+        self.r.run("enable", "gtk3-gles")
+        self.assertEqual(self.r.exported().get("GDK_GL"), "gles:legacy")
 
     def test_root_own_choice_is_not_everyones(self):
         (self.r.share / "default/gstreamer-va").unlink()
@@ -238,9 +247,10 @@ class TestPoulsbackEnv(unittest.TestCase):
         self.assertIn(f'"Unsupported driver: {vendor}"', text)
 
     def test_set_file_says_what_why_when_and_how_off(self):
-        text = (ENV / "gstreamer-va.env").read_text()
-        for word in ("Why:", "On:", "Off:", "poulsback-env disable gstreamer-va"):
-            self.assertIn(word, text)
+        for name in ("gstreamer-va", "gtk3-gles"):
+            text = (ENV / f"{name}.env").read_text()
+            for word in ("Why:", "On:", "Off", f"poulsback-env disable {name}"):
+                self.assertIn(word, text, name)
 
 
 if __name__ == "__main__":

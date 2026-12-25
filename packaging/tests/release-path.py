@@ -816,7 +816,8 @@ def notices(guest, distro):
 
 def session_environment(guest, distro):
     """poulsback-env's default gstreamer-va set reaches a fresh login shell, an X session's hook
-    and, under systemd, the user manager; disabled it reaches none; enabled again, it is back."""
+    and, under systemd, the user manager; disabled it reaches none; enabled again, it is back.
+    The gtk3-gles set reaches a login shell by default too; disabled, it does not."""
     unset = "${GST_VA_ALL_DRIVERS-unset}"
     xhook = (
         "/etc/X11/Xsession.d/60poulsback-env"
@@ -849,6 +850,11 @@ def session_environment(guest, distro):
     )
     if systemd:
         check(user == "1", f"and in the systemd user manager {user!r}")
+    gtk = "env -i HOME=/root TERM=dumb sh -lc 'echo ${GDK_GL-unset}'"
+    login = guest.run(gtk, check=False)
+    check(login == "gles:legacy", f"gtk3-gles on by default: in a login shell {login!r}")
+    guest.run("poulsback-env disable gtk3-gles")
+    check(guest.run(gtk, check=False) == "unset", "poulsback-env disable gtk3-gles turns it off")
     guest.run("poulsback-env disable gstreamer-va")
     login, xsession, user = seen()
     check(

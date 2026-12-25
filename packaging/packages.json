@@ -101,7 +101,7 @@
     },
     "poulsback-vaapi": {
       "description": "Poulsback VA-API video driver",
-      "long_description": "Hardware video decoding through VA-API on the GMA 500/600 video engine,\nfor players that use libva. Its poulsback-env tool sets the session\nenvironment GStreamer players need to use it (the gstreamer-va set, on by\ndefault; poulsback-env disable gstreamer-va turns it off).",
+      "long_description": "Hardware video decoding through VA-API on the GMA 500/600 video engine,\nfor players that use libva. Its poulsback-env tool sets the session\nenvironment GStreamer players need to use it (the gstreamer-va set) and lets\nGTK 3 programs use the GPU under Wayland (gtk3-gles). Both are on by default;\npoulsback-env disable NAME turns one off.",
       "uses_kernel_uapi": true,
       "depends": {
         "apk": ["libva", "libdrm", "libx11", "libxcb"]

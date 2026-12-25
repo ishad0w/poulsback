@@ -143,6 +143,40 @@ High CPU use and dropped frames during playback usually mean the player decodes 
 - A stream the decoder cannot handle, such as MPEG-4 with global motion compensation, falls back
   to software at its start; that is expected.
 
+## A browser is slow under Wayland, or a program finds no OpenGL 3
+
+Signs in a WebKitGTK browser (Epiphany, MiniBrowser): pages scroll slowly, WebGL shows a few frames
+per second or a black area, videos drop frames, and the terminal says "Disabled hardware
+acceleration because GTK failed to initialize GL".
+
+WebKitGTK browsers use the GPU under Wayland only with `GDK_GL=gles:legacy`. The `gtk3-gles`
+[environment set](environment.md#gtk-programs-and-opengl) sets it in new sessions and is on by
+default; after the first installation, log out and in again. To try it in one program:
+`GDK_GL=gles:legacy epiphany`.
+
+Run this in a terminal of the session; it prints `gles:legacy` when the set applies:
+
+```sh
+echo "$GDK_GL"
+```
+
+If it prints nothing, check `poulsback-env list` and
+[where sessions read it](environment.md#where-sessions-read-it).
+
+A program that needs OpenGL 3 or later cannot use this GPU, which has OpenGL 2.1. It can draw on the
+CPU, slowly: `LIBGL_ALWAYS_SOFTWARE=1` makes Poulsback leave the program to the system Mesa and its
+software renderer. Under Wayland:
+
+```sh
+GDK_GL= LIBGL_ALWAYS_SOFTWARE=1 program
+```
+
+Under X11, where most programs use GLX, name the system Mesa as well:
+
+```sh
+GDK_GL= __GLX_VENDOR_LIBRARY_NAME=mesa LIBGL_ALWAYS_SOFTWARE=1 program
+```
+
 ## Won't suspend
 
 The driver names the reason in the kernel log:
