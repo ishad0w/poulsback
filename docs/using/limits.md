@@ -101,11 +101,14 @@ run: the ring that counts down at a notification's close button and the pies of 
 are not drawn (`derivatives`). The rest of the desktop is.
 
 A browser that clips a moving layer to boxes with round corners runs about 200 instructions a pixel
-for each box around the layer. With one box such a draw over a whole 1024 x 600 screen takes about
-0.3 s of the GPU's time (computed from its rate, not measured), one over 300 x 200 pixels about
-0.03 s; each further box adds as much. Where no variant for the number of boxes draws (eight boxes
-or more, more than four different numbers at once, or a number's first frame), a draw over a large
-area can pass its [loop cap](#loop-caps): the boxes left over then do not clip.
+for each box around the layer, in the variant made for that number of boxes. With one box such a
+draw over a whole 1024 x 600 screen takes about 0.3 s of the GPU's time (computed from its rate, not
+measured), one over 300 x 200 pixels about 0.03 s; each further box adds as much. The program itself
+draws where no variant does: eight boxes or more, six or seven with a texture that the shader
+filters or whose coordinate it maps (and from then on that number with any texture), more than four
+different numbers at once, or a number's first frame. It runs about 294 instructions a pixel for
+each box, and a draw over a large area can pass its [loop cap](#loop-caps): with eight boxes from
+about 150,000 pixels on. The boxes left over then do not clip.
 
 A draw from a buffer that another thread of the program has mapped waits for the unmap, up to 2 s.
 If the buffer is still mapped then, or the drawing thread itself has it mapped, the program can lose

@@ -1049,6 +1049,7 @@ static void fragment_declined(struct poulsback_context *c, const struct gpu_call
         poulsback_metrics_box(POULSBACK_METRICS_BOX_DECLINED, (uint32_t)util_bitcount(call->period),
                               0);
     c->twin_declined = fragment == c->bound[FS]->u.fs.twin_current && !c->call_drawn;
+    c->fold_declined = fragment == c->bound[FS]->u.fs.fold_current && !c->call_drawn;
 }
 
 /* Whether a sub-draw of RUN is an unindexed list, which the shared sequence takes alone. */
@@ -1614,7 +1615,8 @@ static int run_draw(struct poulsback_context *c, const struct gpu_call *call,
             break;
     }
     /* a run partly drawn in bands keeps them: its parts are not drawn again */
-    if (result >= 0 || c->error || c->period_declined || c->twin_declined || c->band_partial ||
+    if (result >= 0 || c->error || c->period_declined || c->twin_declined || c->fold_declined ||
+        c->band_partial ||
         !(poulsback_context_capacity(result) || (call->open && result == -EOPNOTSUPP)))
         return result;
     c->refusal = NULL;
@@ -1629,7 +1631,7 @@ static int run_draw(struct poulsback_context *c, const struct gpu_call *call,
         result = parts > 1u ? run_draw(c, call, draw, &between, own && !k)
                             : single_draw(c, call, draw, &run->parts[k], 0, own && !k);
         /* nothing is drawn yet: the call is drawn again (call_redrawn), no part of it skipped */
-        if ((c->period_declined || c->twin_declined) && !c->call_drawn)
+        if ((c->period_declined || c->twin_declined || c->fold_declined) && !c->call_drawn)
             return result;
         if (!sub_draw_passed(c, call, result))
             return result;
@@ -1997,19 +1999,24 @@ static void twin_refuse(struct poulsback_context *c, bool vertex)
 }
 /* Whether the backend refused the call's fragment program before an operation of the call drew: the
  * caller then draws the call again, with USE's reads of the containers or, where none was read
- * without, with the bound program for its twin variant. Once something is drawn, a slice, a band or
- * a part of a run too, the refusal is the call's. */
+ * without, with the bound program for its twin or uniform-value variant. Once something is drawn, a
+ * slice, a band or a part of a run too, the refusal is the call's. */
 static bool call_redrawn(struct poulsback_context *c)
 {
-    const bool period = c->period_declined, twin = c->twin_declined;
-    c->period_declined = c->twin_declined = false;
-    if (!(period || twin) || c->call_drawn)
+    const bool period = c->period_declined, twin = c->twin_declined, fold = c->fold_declined;
+    c->period_declined = c->twin_declined = c->fold_declined = false;
+    if (!(period || twin || fold) || c->call_drawn)
         return false;
     c->refusal = NULL;
     if (period)
         c->period_off = true;
-    else
+    else if (twin)
         twin_refuse(c, false);
+    else {
+        /* state_draw drops the variant once the program has drawn */
+        c->bound[FS]->u.fs.fold_current = NULL;
+        poulsback_metrics_fold_generic();
+    }
     return true;
 }
 /* Takes the containers of PERIOD for every operation of the call: another unit's capture of the
@@ -2325,8 +2332,20 @@ static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *
     fold_prepare(c, info->mode);
     twin_prepare(c, info->mode);
     const uint64_t prepared = poulsback_metrics_clock();
+    struct state *fs = c->bound[FS];
+    const bool folded = fs->u.fs.fold_current != NULL;
     const int drawn = gpu_draw(c, info, open, draws, n, depth_copy);
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_VERTEX_GPU, prepared);
+    /* The backend refused the variant (fold_last, the call's) and the program drew: the slot keeps
+     * its key and leaves the next draws to the program at once. Where the program is refused too, a
+     * later state may draw the variant again. */
+    if (folded && !fs->u.fs.fold_current && c->call_drawn) {
+        struct poulsback_fragment **refused_variant =
+            &fs->u.fs.fold_slot[fs->u.fs.fold_last].fragment;
+        poulsback_fragment_destroy(*refused_variant);
+        *refused_variant = NULL;
+        POULSBACK_TRACE("fs: a uniform-value variant refused at its draw, the program draws\n");
+    }
     e = poulsback_context_texture_capture_release(&c->period.capture);
     if (e)
         return refuse(c, e);

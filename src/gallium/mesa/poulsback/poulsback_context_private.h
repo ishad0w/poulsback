@@ -106,8 +106,9 @@ struct state {
             uint8_t unproj_next;
             /* Uniform-value variants (docs/internals/mesa/draw-state.md#uniform-value-variants):
              * the FOLDS dwords the guards test, the cached variants (USED 0: empty; FRAGMENT NULL:
-             * refused, the program draws), the compile budget (FOLD_FRAME: the last compile's frame
-             * + 1), and FOLD_CURRENT, set only while a draw is prepared. */
+             * not made, or refused at a draw that the program drew: the program draws), the compile
+             * budget (FOLD_FRAME: the last compile's frame + 1), and FOLD_CURRENT, set only while a
+             * draw is prepared. */
             struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
             uint8_t folds, fold_last, fold_spent;
             struct {
@@ -825,8 +826,8 @@ struct poulsback_context {
     /* the open frame's sub-draws beyond one per GPU draw, from merged runs */
     uint32_t run_extra;
     /* the backend refused the current call's fragment program, undrawn: its containers within one
-     * period read without USE, else the twin variant */
-    bool period_declined, twin_declined;
+     * period read without USE, else the twin or the uniform-value variant */
+    bool period_declined, twin_declined, fold_declined;
     /* an operation of the current call drew */
     bool call_drawn;
     struct poulsback_open_draw open;
