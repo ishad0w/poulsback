@@ -77,6 +77,10 @@ carried across branches and loops in a fragment program, or no memory. The other
 fragment program are treated as described below. The link's info log names it ("poulsback: fragment
 program cannot run on the GPU: instructions").
 
+KDE Plasma's pie charts (KQuickCharts) are such a program: the ring that counts down at a
+notification's close button and the pies of the system monitor are not drawn. The rest of the
+desktop is.
+
 A program with a construct the GPU path does not run links, and its draws are skipped, each named in
 the log, so that an application which ends on a failed link (glamor) keeps running. With
 `GL_DEBUG_OUTPUT` on, the application gets the reason as a
