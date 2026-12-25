@@ -9,6 +9,7 @@
 #include "util/format/u_format.h"
 #include "util/u_prim.h"
 #include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -59,6 +60,8 @@ struct poulsback_vertex_shader {
     /* the program last returned is from scratch or shorter: the draw's IR is that one */
     bool use_scratch, use_shorter;
     bool edge_flags;
+    int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
+    struct sgx535_vertex_constant position_matrix[4][5];
     char name[64];
     /* the biased or expanded IR of the program last returned, or NULL; its facts are stale while it
      * is NULL */
@@ -234,6 +237,7 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
     if (vs->scratch)
         vs->scratch_facts = facts_of(vs->scratch);
     vs->edge_flags = !!(nir->info.inputs_read & VERT_BIT_EDGEFLAG);
+    vs->position_input = sgx535_vertex_nir_position_matrix(&vs->ir, vs->position_matrix);
     poulsback_program_name(vs->name, sizeof(vs->name), "vertex", nir);
     return vs;
 }
@@ -291,6 +295,21 @@ int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader 
     const int input = sgx535_vertex_nir_position_input(&vs->ir, bits);
     memcpy(zw, bits, sizeof(bits));
     return input;
+}
+
+int poulsback_vertex_shader_position_matrix(const struct poulsback_vertex_shader *vs,
+                                            const void *cb0, uint32_t bytes, float m[4][5])
+{
+    const struct sgx535_vertex_constant *from = vs->position_matrix[0];
+    for (float *to = m[0]; vs->position_input >= 0 && to < m[4]; to++, from++) {
+        if (from->kind != SGX535_VERTEX_WORD)
+            memcpy(to, &from->value, 4);
+        else if (from->value < bytes / 4u)
+            memcpy(to, (const uint8_t *)cb0 + 4u * from->value, 4);
+        else
+            return -1;
+    }
+    return vs->position_input;
 }
 
 int poulsback_vertex_shader_position_passed(const struct poulsback_vertex_shader *vs, float *w,
@@ -586,6 +605,10 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
         bias = output_bias(bias, tc, tc_count, &aligned);
         mask = bias_mask(bias);
         scaled = bias->scaled;
+        /* a scaled coordinate is two MADs whatever its words: one layout for all of them */
+        for (uint32_t t = 0; t < tc_count; t++)
+            if (scaled >> t & 1u && !(tc[t].location & (SGX535_VERTEX_TWIN | SGX535_VERTEX_FROM_Z)))
+                mask |= UINT64_C(3) << 4u * t;
     }
     for (unsigned n = 0, i = vs->last; n < VARIANTS; n++, i = (i + 1u) % VARIANTS)
         if (same_layout(&vs->variant[i].layout, components, tc, tc_count, clip_planes, key, mask,
@@ -1015,10 +1038,12 @@ static int coalesced_upload(struct poulsback_context *c, struct poulsback_vertex
         p->upload_offset = 0;
         return 0;
     }
-    /* the shape's second draw: its rows are kept with the entry */
+    /* the shape's second draw: its rows are kept with the entry. Rows larger than the uploader's
+     * buffer are the draw's alone: the uploader would keep a buffer of their size. */
     struct pipe_screen *screen = c->base.screen;
-    if (f && !f->rows && f->hits && c->flat &&
-        c->flat->row_bytes + p->upload_bytes <= POULSBACK_FLAT_ROW_BYTES && screen &&
+    const bool keep = f && !f->rows && f->hits && c->flat &&
+                      c->flat->row_bytes + p->upload_bytes <= POULSBACK_FLAT_ROW_BYTES;
+    if ((keep || p->upload_bytes > POULSBACK_ROW_UPLOADER_BYTES) && screen &&
         screen->resource_create) {
         const struct pipe_resource t = {.target = PIPE_BUFFER,
                                         .format = PIPE_FORMAT_R8_UNORM,
@@ -1028,23 +1053,28 @@ static int coalesced_upload(struct poulsback_context *c, struct poulsback_vertex
                                         .array_size = 1,
                                         .bind = PIPE_BIND_VERTEX_BUFFER,
                                         .usage = PIPE_USAGE_DEFAULT};
-        struct pipe_resource *kept = screen->resource_create(screen, &t);
+        struct pipe_resource *own = screen->resource_create(screen, &t);
         size_t bytes = 0;
-        if (kept && !poulsback_resource_buffer_initial(&c->base, kept, &map, &bytes) &&
+        if (own && !poulsback_resource_buffer_initial(&c->base, own, &map, &bytes) &&
             bytes >= p->upload_bytes) {
-            f->rows = kept, f->row_bytes = p->upload_bytes;
-            c->flat->row_bytes += p->upload_bytes;
-            pipe_resource_reference(&p->upload, kept);
+            if (keep) {
+                pipe_resource_reference(&f->rows, own);
+                f->row_bytes = p->upload_bytes;
+                c->flat->row_bytes += p->upload_bytes;
+            }
+            p->upload = own;
             p->upload_offset = 0;
         } else {
-            pipe_resource_reference(&kept, NULL);
+            pipe_resource_reference(&own, NULL);
+            if (p->upload_bytes > POULSBACK_ROW_UPLOADER_BYTES)
+                return -ENOMEM;
             map = NULL;
         }
     }
     const bool streamed = !map;
     if (streamed)
-        u_upload_alloc_ref(c->base.stream_uploader, 0, (uint32_t)p->upload_bytes, 16,
-                           &p->upload_offset, &p->upload, &map);
+        u_upload_alloc_ref(c->row_uploader, 0, (uint32_t)p->upload_bytes, 16, &p->upload_offset,
+                           &p->upload, &map);
     if (!map)
         return -ENOMEM;
     memset(map, 0, (size_t)p->upload_bytes);
@@ -1060,7 +1090,7 @@ static int coalesced_upload(struct poulsback_context *c, struct poulsback_vertex
         }
     }
     if (streamed)
-        u_upload_unmap(c->base.stream_uploader);
+        u_upload_unmap(c->row_uploader);
     return 0;
 }
 static int coalesced_elements(const struct poulsback_vertex_plan *p, uint64_t sequence,
@@ -1379,25 +1409,74 @@ int poulsback_vertex_elements_emit(struct poulsback_context *c,
     return 0;
 }
 
-static void index_bounds(const void *indices, unsigned size, unsigned count, uint32_t *low,
-                         uint32_t *high)
+/* The bounds are kept in the indices' own type: the compiler then compares a vector of them without
+ * widening each. */
+#define INDEX_BOUNDS(type)                                                                         \
+    do {                                                                                           \
+        type lo = (type)UINT32_MAX, hi = 0;                                                        \
+        for (unsigned i = 0; i < count; i++) {                                                     \
+            type v;                                                                                \
+            memcpy(&v, (const uint8_t *)indices + (size_t)i * sizeof(v), sizeof(v));               \
+            lo = v < lo ? v : lo;                                                                  \
+            hi = v > hi ? v : hi;                                                                  \
+        }                                                                                          \
+        *low = lo, *high = hi;                                                                     \
+    } while (0)
+void poulsback_index_bounds(const void *indices, unsigned size, unsigned count, uint32_t *low,
+                            uint32_t *high)
 {
+    if (size == 1)
+        INDEX_BOUNDS(uint8_t);
+    else if (size == 2)
+        INDEX_BOUNDS(uint16_t);
+    else
+        INDEX_BOUNDS(uint32_t);
+}
+typedef uint32_t __attribute__((aligned(1), may_alias)) index_word;
+/* ALL: every bit that an index has. While they fit 16 bits the bounds are those of OUT, compared as
+ * signed words with the top bit changed: SSE2 has the least and the greatest of those in one
+ * instruction, of unsigned words and of 32-bit integers in none.
+ * Another thread may write the list meanwhile, and C does not promise one load for V. GCC makes OUT
+ * and the bounds from one; were ALL made from another, an index that becomes wide in between would
+ * count as its low 16 bits, and those are within the bounds. */
+#define INDEX_TAKE(type)                                                                           \
+    do {                                                                                           \
+        type all = 0;                                                                              \
+        int16_t lo = INT16_MAX, hi = INT16_MIN;                                                    \
+        for (unsigned i = 0; i < count; i++) {                                                     \
+            type v;                                                                                \
+            memcpy(&v, (const uint8_t *)indices + (size_t)i * sizeof(v), sizeof(v));               \
+            all |= v;                                                                              \
+            out[i] = (uint16_t)v;                                                                  \
+            const int16_t word = (int16_t)((uint16_t)v ^ 0x8000u);                                 \
+            lo = word < lo ? word : lo;                                                            \
+            hi = word > hi ? word : hi;                                                            \
+        }                                                                                          \
+        *low = (uint16_t)lo ^ 0x8000u, *high = (uint16_t)hi ^ 0x8000u;                             \
+        wide = (uint32_t)all >> 16u;                                                               \
+    } while (0)
+void poulsback_index_take(uint16_t *restrict out, const void *restrict indices, unsigned size,
+                          unsigned count, uint32_t *restrict low, uint32_t *restrict high)
+{
+    uint32_t wide;
+    if (size == 1)
+        INDEX_TAKE(uint8_t);
+    else if (size == 2)
+        INDEX_TAKE(uint16_t);
+    else
+        INDEX_TAKE(uint32_t);
+    if (!wide)
+        return;
+    /* An index past 16 bits: the list again, and nothing of the first reading stays. Volatile: one
+     * load for each index, where GCC would make a vector loop with several. */
     uint32_t lo = UINT32_MAX, hi = 0;
     for (unsigned i = 0; i < count; i++) {
-        uint32_t v = 0;
-        if (size == 1)
-            v = ((const uint8_t *)indices)[i];
-        else if (size == 2) {
-            uint16_t word;
-            memcpy(&word, (const uint8_t *)indices + (size_t)i * 2u, sizeof(word));
-            v = word;
-        } else
-            memcpy(&v, (const uint8_t *)indices + (size_t)i * 4u, sizeof(v));
+        const uint32_t v = ((const volatile index_word *)indices)[i];
+        out[i] = (uint16_t)v;
         lo = v < lo ? v : lo;
         hi = v > hi ? v : hi;
     }
-    *low = lo;
-    *high = hi;
+    *low = lo, *high = hi;
 }
 
 static int generated_indices(struct poulsback_index_plan *p, enum mesa_prim mode, unsigned pv)
@@ -1566,8 +1645,8 @@ static int index_range(const struct pipe_draw_info *info,
     const bool kept = !info->has_user_indices && count >= POULSBACK_INDEX_RANGE_MIN;
     uint32_t writes = 0;
     if (!kept || !poulsback_resource_index_range(*resource, &range, &writes)) {
-        index_bounds((const uint8_t *)*indices + (size_t)d->start * info->index_size,
-                     info->index_size, count, &range.low, &range.high);
+        poulsback_index_bounds((const uint8_t *)*indices + (size_t)d->start * info->index_size,
+                               info->index_size, count, &range.low, &range.high);
         if (kept)
             poulsback_resource_index_range_keep(*resource, &range, writes);
     }
@@ -1618,6 +1697,31 @@ static const struct pipe_vertex_element *float_xy_element(const struct poulsback
                : NULL;
 }
 
+/* Widens the box from LOW to HIGH to hold the N floats of V. A NaN widens it to everything: no box
+ * holds it. */
+static void widen(const float *v, unsigned n, float *low, float *high)
+{
+    for (unsigned k = 0; k < n; k++) {
+        if (v[k] != v[k])
+            low[k] = -INFINITY, high[k] = INFINITY;
+        low[k] = v[k] < low[k] ? v[k] : low[k];
+        high[k] = v[k] > high[k] ? v[k] : high[k];
+    }
+}
+
+/* The vertices FIRST to LAST that D, which is not empty, can fetch; INDICES stays NULL without. */
+static bool draw_span(const struct pipe_draw_info *info, const struct pipe_draw_start_count_bias *d,
+                      const void **indices, int64_t *first, int64_t *last)
+{
+    uint32_t low = d->start, high = d->start + d->count - 1u;
+    struct pipe_resource *resource = NULL;
+    if (info->index_size && index_range(info, d, d->count, indices, &resource, &low, &high))
+        return false;
+    const int64_t bias = info->index_size ? d->index_bias : 0;
+    *first = (int64_t)low + bias, *last = (int64_t)high + bias;
+    return true;
+}
+
 int poulsback_vertex_input_bounds(struct poulsback_context *c, const struct pipe_draw_info *info,
                                   const struct pipe_draw_start_count_bias *draws, unsigned n,
                                   unsigned input, uint32_t cap, float low[2], float high[2],
@@ -1630,17 +1734,12 @@ int poulsback_vertex_input_bounds(struct poulsback_context *c, const struct pipe
         return -EOPNOTSUPP;
     for (unsigned i = 0; i < n; i++) {
         const struct pipe_draw_start_count_bias *d = &draws[i];
-        uint32_t lo = d->start, hi = d->start + d->count - 1u;
+        const void *indices = NULL;
+        int64_t first, last;
         if (!d->count)
             continue;
-        if (info->index_size) {
-            const void *indices = NULL;
-            struct pipe_resource *resource = NULL;
-            if (index_range(info, d, d->count, &indices, &resource, &lo, &hi))
-                return -EOPNOTSUPP;
-        }
-        const int64_t bias = info->index_size ? d->index_bias : 0;
-        const int64_t first = (int64_t)lo + bias, last = (int64_t)hi + bias;
+        if (!draw_span(info, d, &indices, &first, &last))
+            return -EOPNOTSUPP;
         if (last >= first && (uint64_t)(last - first) >= cap - *scanned)
             return -E2BIG;
         const uint8_t *rows = element_rows(c, element, first, last, 8u);
@@ -1649,17 +1748,70 @@ int poulsback_vertex_input_bounds(struct poulsback_context *c, const struct pipe
         for (int64_t v = 0; v <= last - first; v++) {
             float st[2];
             memcpy(st, rows + (uint64_t)v * element->src_stride, sizeof(st));
-            for (unsigned k = 0; k < 2u; k++) {
-                /* a NaN widens the range to everything: no box holds it */
-                if (st[k] != st[k])
-                    low[k] = -INFINITY, high[k] = INFINITY;
-                low[k] = st[k] < low[k] ? st[k] : low[k];
-                high[k] = st[k] > high[k] ? st[k] : high[k];
-            }
+            widen(st, 2, low, high);
         }
         *scanned += (uint32_t)(last - first + 1);
     }
     return 0;
+}
+
+bool poulsback_vertex_input_level(struct poulsback_context *c, const struct pipe_draw_info *info,
+                                  const uint8_t *modes,
+                                  const struct pipe_draw_start_count_bias *draws, unsigned n,
+                                  unsigned input, unsigned axis, float value)
+{
+    const struct pipe_vertex_element *element = float_xy_element(c, input);
+    for (unsigned i = 0; i < n; i++) {
+        const struct pipe_draw_start_count_bias *d = &draws[i];
+        const enum mesa_prim mode = modes ? (enum mesa_prim)modes[i] : info->mode;
+        const void *indices = NULL;
+        const uint8_t *rows = NULL;
+        int64_t from, to;
+        if (!d->count)
+            continue;
+        if (!element || !draw_span(info, d, &indices, &from, &to) ||
+            !(rows = element_rows(c, element, from, to, 8u)))
+            return true;
+        /* the last vertices, the newest in bit 0, and the first: set where the value is VALUE */
+        unsigned last = 0;
+        bool first = false;
+        for (unsigned k = 0; k < d->count; k++) {
+            const int64_t v =
+                indices ? (int64_t)poulsback_index_at(indices, info->index_size, d->start + k) +
+                              d->index_bias
+                        : from + k;
+            float at;
+            if (v < from || v > to) /* another thread wrote the index meanwhile */
+                return true;
+            memcpy(&at, rows + (uint64_t)(v - from) * element->src_stride + axis * 4u, sizeof(at));
+            last = last << 1 | (at == value);
+            first = k ? first : last;
+            bool level;
+            switch (info->primitive_restart ? MESA_PRIM_POINTS : mode) {
+            case MESA_PRIM_TRIANGLES:
+                level = k % 3u == 2u && (last & 7u) == 7u;
+                break;
+            case MESA_PRIM_TRIANGLE_STRIP:
+                level = (last & 7u) == 7u;
+                break;
+            case MESA_PRIM_TRIANGLE_FAN:
+            case MESA_PRIM_POLYGON:
+                level = k >= 2u && first && (last & 3u) == 3u;
+                break;
+            case MESA_PRIM_QUADS:
+                level = k % 4u == 3u && util_bitcount(last & 15u) >= 3;
+                break;
+            case MESA_PRIM_QUAD_STRIP:
+                level = k % 2u && util_bitcount(last & 15u) >= 3;
+                break;
+            default: /* with restart any vertex may be a primitive's first */
+                level = last & 1u;
+            }
+            if (level)
+                return true;
+        }
+    }
+    return false;
 }
 
 int poulsback_vertex_input_xy(struct poulsback_context *c, const struct pipe_draw_info *info,
@@ -1903,6 +2055,18 @@ static int edge_source(struct poulsback_context *c, const struct pipe_draw_info 
     return 0;
 }
 
+static void index_bounds_check(const struct poulsback_index_plan *p, unsigned size)
+{
+    uint32_t low, high;
+    poulsback_index_bounds((const uint8_t *)p->indices + (size_t)p->start * size, size,
+                           p->input_count, &low, &high);
+    if (low != p->low || high != p->high) {
+        fprintf(stderr, "poulsback: indices %u to %u, stated as %u to %u\n", low, high, p->low,
+                p->high);
+        abort();
+    }
+}
+
 /* No stream write, buffer use or open frame. */
 int poulsback_vertex_indices_prepare(struct poulsback_context *c, const struct pipe_draw_info *info,
                                      const struct pipe_draw_start_count_bias *d,
@@ -1952,9 +2116,14 @@ int poulsback_vertex_indices_prepare(struct poulsback_context *c, const struct p
             if (!e) {
                 memcpy(p->snapshot,
                        (const uint8_t *)p->indices + (size_t)p->start * info->index_size, bytes);
-                index_bounds(p->snapshot, info->index_size, count, &p->low, &p->high);
+                poulsback_index_bounds(p->snapshot, info->index_size, count, &p->low, &p->high);
                 p->indices = p->snapshot, p->start = 0;
             }
+        } else if (info->index_bounds_valid && count == d->count) {
+            e = index_source(info, d, count, &p->indices, &p->resource);
+            p->low = info->min_index, p->high = info->max_index;
+            if (POULSBACK_SELFCHECK && !e)
+                index_bounds_check(p, info->index_size);
         } else {
             e = index_range(info, d, count, &p->indices, &p->resource, &p->low, &p->high);
         }
@@ -2027,7 +2196,7 @@ int poulsback_vertex_indices_slice(const struct poulsback_index_plan *p, uint32_
     const uint32_t count = p->count - offset < limit ? p->count - offset : limit;
     uint32_t low, high;
     const uint32_t *indices = p->canonical + offset;
-    index_bounds(indices, 4, count, &low, &high);
+    poulsback_index_bounds(indices, 4, count, &low, &high);
     *slice = (struct poulsback_index_plan){.indices = indices,
                                            .list = p->list,
                                            .input_count = count,
@@ -2095,32 +2264,176 @@ int poulsback_vertex_indices_per_primitive(struct poulsback_index_plan *p,
     return e;
 }
 
+/* memcmp for a colour's or a normal's bytes: the usual sizes compile to loads, not to a call. */
+static bool same_bytes(const uint8_t *a, const uint8_t *b, uint32_t bytes)
+{
+    switch (bytes) {
+    case 4:
+        return !memcmp(a, b, 4);
+    case 12:
+        return !memcmp(a, b, 12);
+    case 16:
+        return !memcmp(a, b, 16);
+    default:
+        return !memcmp(a, b, bytes);
+    }
+}
+
+/* The bytes of one element in a run of rows; ROW NULL: the CPU cannot read them. */
+struct flat_rows {
+    const uint8_t *row;
+    uint32_t bytes, stride;
+};
+/* Takes the lowest element out of MOVING: its rows FIRST to LAST. */
+static struct flat_rows flat_rows(const struct poulsback_context *c, uint32_t *moving,
+                                  int64_t first, int64_t last)
+{
+    const struct state *ve = c->bound[ELEMENTS];
+    const int i = u_bit_scan(moving);
+    const struct pipe_vertex_element *element = &ve->u.ve.element[i];
+    const uint32_t bytes = ve->u.ve.bytes[i];
+    return (struct flat_rows){element_rows(c, element, first, last, bytes), bytes,
+                              element->src_stride};
+}
+
 /* Whether each element of MOVING reads the same bytes at every corner of P's primitives as at the
  * provoking one. False when the CPU cannot read them. */
 static bool provoking_equal(const struct poulsback_context *c, const struct poulsback_index_plan *p,
                             uint32_t moving, int64_t bias)
 {
-    const struct state *ve = c->bound[ELEMENTS];
     const uint32_t per = mesa_vertices_per_prim(p->list);
     uint32_t low, high;
-    index_bounds(p->canonical, 4, p->count, &low, &high);
-    for (uint32_t i = 0; i < ve->u.ve.count; i++) {
-        if (!(moving >> i & 1u))
-            continue;
-        const struct pipe_vertex_element *element = &ve->u.ve.element[i];
-        const uint32_t bytes = ve->u.ve.bytes[i], stride = element->src_stride;
-        const uint8_t *rows =
-            element_rows(c, element, (int64_t)low + bias, (int64_t)high + bias, bytes);
-        if (!rows)
-            return false;
-        for (uint32_t t = 0; t < p->count; t += per) {
-            const uint8_t *last = rows + (size_t)(p->canonical[t + per - 1u] - low) * stride;
+    poulsback_index_bounds(p->canonical, 4, p->count, &low, &high);
+    while (moving) {
+        const struct flat_rows r = flat_rows(c, &moving, (int64_t)low + bias, (int64_t)high + bias);
+        for (uint32_t t = 0; r.row && t < p->count; t += per) {
+            const uint8_t *last = r.row + (size_t)(p->canonical[t + per - 1u] - low) * r.stride;
             for (uint32_t k = 0; k + 1u < per; ++k)
-                if (memcmp(rows + (size_t)(p->canonical[t + k] - low) * stride, last, bytes))
+                if (!same_bytes(r.row + (size_t)(p->canonical[t + k] - low) * r.stride, last,
+                                r.bytes))
                     return false;
         }
+        if (!r.row)
+            return false;
     }
     return true;
+}
+
+/* Whether each element of MOVING reads the same bytes in every row from P's lowest to its highest:
+ * then at every corner too, without a list. False past POULSBACK_FLAT_SCAN rows, whose verdict the
+ * cache keeps, and for more rows than corners, where the list reads fewer. A row in between that no
+ * index names is compared as well: at worst it sends the draw to the list. */
+static bool rows_equal(const struct poulsback_context *c, const struct poulsback_index_plan *p,
+                       uint32_t moving, int64_t bias)
+{
+    const uint32_t span = p->high - p->low;
+    const int64_t first = (int64_t)p->low + p->first_vertex + bias;
+    if (span >= POULSBACK_FLAT_SCAN || span >= p->count)
+        return false;
+    while (moving) {
+        const struct flat_rows r = flat_rows(c, &moving, first, first + span);
+        if (!r.row)
+            return false;
+        for (uint32_t k = 1; k <= span; k++)
+            if (!same_bytes(r.row + (size_t)k * r.stride, r.row, r.bytes))
+                return false;
+    }
+    return true;
+}
+
+/* The bounds of the rows FIRST to LAST of a float ELEMENT: components 0 to 3, a missing one 0 or, w,
+ * 1. A NaN or an infinity makes the box hold everything. False when the CPU cannot read them. */
+static bool rows_bounds(const struct poulsback_context *c,
+                        const struct pipe_vertex_element *element, int64_t first, int64_t last,
+                        struct poulsback_flat_bounds *b)
+{
+    const unsigned n = util_format_get_nr_components(element->src_format);
+    const size_t stride = element->src_stride, count = (size_t)(last - first) + 1u;
+    const uint8_t *rows = element_rows(c, element, first, last, 4u * n);
+    float centre[4], longest = 0.0f;
+    if (!rows)
+        return false;
+    for (unsigned k = 0; k < 4u; k++) { /* one component at a time: all in registers */
+        float low = INFINITY, high = -INFINITY, zero = 0.0f, v;
+        for (size_t row = 0; k < n && row < count; row++) {
+            memcpy(&v, rows + row * stride + 4u * k, 4);
+            low = v < low ? v : low;
+            high = v > high ? v : high;
+            zero += v * 0.0f;
+        }
+        if (k >= n)
+            low = high = k == 3u ? 1.0f : 0.0f;
+        if (zero != 0.0f)
+            low = -INFINITY, high = INFINITY;
+        b->low[k] = low, b->high[k] = high;
+        centre[k] = 0.5f * low + 0.5f * high;
+    }
+    for (size_t row = 0; row < count; row++) {
+        float v[4] = {centre[0], centre[1], centre[2], centre[3]};
+        memcpy(v, rows + row * stride, 8);
+        if (n > 2u)
+            memcpy(v + 2, rows + row * stride + 8u, 4);
+        if (n > 3u)
+            memcpy(v + 3, rows + row * stride + 12u, 4);
+        const float x = v[0] - centre[0], y = v[1] - centre[1], z = v[2] - centre[2],
+                    w = v[3] - centre[3], square = x * x + y * y + z * z + w * w;
+        longest = square > longest ? square : longest;
+    }
+    /* squares below F32's normal range lose the distance: then the box alone decides */
+    b->radius =
+        longest < FLT_MIN && memcmp(b->low, b->high, sizeof(b->low)) ? INFINITY : sqrtf(longest);
+    return true;
+}
+
+/* Whether the clip coordinates M gives every point within B lie inside each plane of the view
+ * volume (GL 2.1 2.12), by a margin far above what F32 rounding or the clipper's own can move them.
+ * A plane's distance is affine in the input: over the box its least value is at the corner that the
+ * signs of its factors name, over the ball at the radius against them. */
+static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bounds *b)
+{
+    for (unsigned plane = 0; plane < 6u; plane++) {
+        const float *axis = m[plane >> 1];
+        const float sign = plane & 1u ? -1.0f : 1.0f;
+        float centre = m[3][4] + sign * axis[4], size = fabsf(m[3][4]) + fabsf(axis[4]);
+        float reach = 0.0f, square = 0.0f;
+        for (unsigned k = 0; k < 4u; k++) {
+            const float factor = m[3][k] + sign * axis[k], half = 0.5f * (b->high[k] - b->low[k]);
+            centre += factor * (0.5f * b->low[k] + 0.5f * b->high[k]);
+            reach += fabsf(factor) * half;
+            square += half > 0.0f ? factor * factor : 0.0f;
+            size += (fabsf(m[3][k]) + fabsf(axis[k])) * MAX2(fabsf(b->low[k]), fabsf(b->high[k]));
+        }
+        const float least = centre - size * (1.0f / 1024.0f);
+        /* (an infinite SIZE makes it -infinity or a NaN, which neither passes) */
+        if (!(least > reach || least > sqrtf(square) * b->radius))
+            return false;
+    }
+    return true;
+}
+
+/* Whether the clipper cuts no triangle of P: then FLATSHADE alone gives each its provoking vertex's
+ * colours. F, P's entry, keeps the rows' bounds. Not known for a shape with more rows from its lowest
+ * to its highest than corners: a gather copies the corners' rows alone. */
+static bool unclipped(const struct poulsback_context *c, const struct poulsback_index_plan *p,
+                      int64_t bias, struct poulsback_flat_entry *f)
+{
+    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
+    float m[4][5];
+    if (p->list != MESA_PRIM_TRIANGLES || c->bound[RASTER]->u.raster.clip_plane_enable || !vs ||
+        p->high - p->low >= p->count)
+        return false;
+    const int input = poulsback_vertex_shader_position_matrix(vs->u.vs.gpu, c->constant[0].data,
+                                                              c->constant[0].bytes, m);
+    if (input < 0 || !float_xy_element(c, (unsigned)input))
+        return false;
+    if (f->bounded != input + 1) {
+        const int64_t first = (int64_t)p->low + p->first_vertex + bias;
+        if (!rows_bounds(c, &ve->u.ve.element[input], first, first + (p->high - p->low),
+                         &f->bounds))
+            return false;
+        f->bounded = input + 1;
+    }
+    return bounds_inside(m, &f->bounds);
 }
 
 /* FNV-1a a word at a time; BYTES is a multiple of 4. */
@@ -2275,7 +2588,8 @@ int poulsback_vertex_indices_flat(struct poulsback_context *c, const struct pipe
         if (inputs >> i & 1u && ve->u.ve.element[i].src_stride &&
             !ve->u.ve.element[i].instance_divisor)
             moving |= 1u << i;
-    if (!moving)
+    const int64_t bias = info->index_size ? d->index_bias : 0;
+    if (!moving || rows_equal(c, p, moving, bias))
         return 0;
     const bool was_canonical = p->canonical, direct = p->direct;
     const uint32_t size = p->size;
@@ -2285,30 +2599,28 @@ int poulsback_vertex_indices_flat(struct poulsback_context *c, const struct pipe
     const bool keyed = !was_canonical && flat_key(c, info, d, inputs, &key);
     if (keyed && !c->flat)
         c->flat = calloc(1, sizeof(*c->flat));
-    if (keyed && c->flat && (f = flat_find(c->flat, &key))) {
-        if (!f->provoking)
-            return 0;
-        if (f->canonical) {
-            p->canonical = f->canonical, p->canonical_kept = true;
-            p->size = 4, p->direct = false;
-        } else {
-            const int e = indices_canonical_once(p, info);
-            if (e)
-                return e;
-            flat_keep_canonical(c->flat, f, p);
-        }
-        p->provoking = f->provoking, p->flat = f;
+    if (keyed && c->flat && !(f = flat_find(c->flat, &key)))
+        f = flat_insert(c->flat, &key);
+    /* the shape was drawn before from the same bytes: only then are its bounds worth making */
+    const bool scanned = f && f->scanned;
+    if (scanned && (!f->provoking || unclipped(c, p, bias, f)))
         return 0;
+    if (f && f->canonical) {
+        p->canonical = f->canonical, p->canonical_kept = true;
+        p->size = 4, p->direct = false;
+    } else {
+        const int e = indices_canonical_once(p, info);
+        if (e)
+            return e;
     }
-    int e = indices_canonical_once(p, info);
-    if (e)
-        return e;
-    const bool equal = provoking_equal(c, p, moving, info->index_size ? d->index_bias : 0);
-    if (!equal)
-        p->provoking = moving;
-    if (keyed && c->flat && (f = flat_insert(c->flat, &key)) && !equal)
-        f->provoking = moving, p->flat = f;
-    if (equal && !was_canonical) { /* drawn as it was prepared */
+    const bool equal = !scanned && provoking_equal(c, p, moving, bias);
+    if (f && !scanned)
+        f->scanned = true, f->provoking = equal ? 0 : moving;
+    if (!equal) {
+        p->provoking = moving, p->flat = f;
+        if (f && f->hits && !f->canonical)
+            flat_keep_canonical(c->flat, f, p);
+    } else if (!was_canonical) { /* drawn as it was prepared */
         free(p->canonical);
         p->canonical = NULL, p->size = size, p->direct = direct;
     }

@@ -38,13 +38,18 @@ static uint32_t pixel_pds_outputs(const struct sgx535_fs_variant *v)
 #define BODIES 4u
 struct body {
     uint64_t id, used; /* id 0: empty */
+    /* its form under key alpha_dead where a draw that never reads the alpha takes that one, with an
+     * id of its own; owned, gone with this body. NULL: none worth taking once dead_tried */
+    struct body *dead;
+    bool dead_tried;
+    bool alpha_dead; /* it is such a form: in no slot */
+    /* from here to PACKED the key, which that form shares */
     bool flat, clamped;
     uint16_t routed;        /* the TC slots iterated flat for the vertex program */
     uint16_t unorm_uniform; /* 1 + the uniform colour's dword when its values lie in [0, 1] */
     uint16_t unorm_fog;     /* the same for the fog colour's */
     uint16_t zero_uniforms; /* the zero_uniform dwords holding +0.0 */
     bool color_matrix_f16;
-    bool alpha_dead;
     bool swap_rb;
     bool frag_origin; /* the target stands at a window column other than 0 */
     struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS];
@@ -98,6 +103,7 @@ struct poulsback_fragment {
     struct sgx535_fs_alpha_one alpha;
     struct body body[BODIES];
     struct variant *variant[VARIANTS];
+    uint32_t body_at, variant_at; /* the last search's slots, where the next begins */
     uint64_t uses;
     uint32_t memory_mask; /* the last draw's SA slot */
     struct poulsback_local_area local;
@@ -505,6 +511,8 @@ void poulsback_fragment_destroy(struct poulsback_fragment *f)
 {
     for (uint32_t i = 0; f && i < VARIANTS; i++)
         free(f->variant[i]);
+    for (uint32_t i = 0; f && i < BODIES; i++)
+        free(f->body[i].dead);
     free(f);
 }
 
@@ -915,63 +923,109 @@ static void body_packed(struct poulsback_fragment *f, const struct sgx535_fs_key
     free(p);
 }
 
-static struct body *body(struct poulsback_fragment *f, bool flat, bool clamped, uint16_t routed,
-                         uint16_t unorm_uniform, uint16_t unorm_fog, uint16_t zero_uniforms,
-                         bool color_matrix_f16, bool alpha_dead, bool swap_rb, bool frag_origin,
-                         const struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS])
+/* B's program for its key, under an id of its own. */
+static void body_build(struct poulsback_fragment *f, struct body *b)
 {
-    struct sgx535_fs_key key;
-    struct body *b = &f->body[0];
-    for (uint32_t i = 0; i < BODIES; i++) {
-        struct body *x = &f->body[i];
-        if (x->id && x->flat == flat && x->clamped == clamped && x->routed == routed &&
-            x->unorm_uniform == unorm_uniform && x->unorm_fog == unorm_fog &&
-            x->zero_uniforms == zero_uniforms && x->color_matrix_f16 == color_matrix_f16 &&
-            x->alpha_dead == alpha_dead && x->swap_rb == swap_rb && x->frag_origin == frag_origin &&
-            !memcmp(x->sampler, sampler, SGX535_FS_MAX_SAMPLERS * sizeof(*sampler))) {
-            x->used = ++f->uses;
-            return x;
-        }
-        if (!x->id ? b->id != 0 : b->id && x->used < b->used)
-            b = x;
-    }
-    b->id = next_id(), b->used = ++f->uses, b->flat = flat, b->clamped = clamped, b->refusal = NULL;
-    b->routed = routed;
-    b->unorm_uniform = unorm_uniform, b->unorm_fog = unorm_fog, b->zero_uniforms = zero_uniforms;
-    b->color_matrix_f16 = color_matrix_f16, b->alpha_dead = alpha_dead, b->swap_rb = swap_rb;
-    b->frag_origin = frag_origin;
-    memcpy(b->sampler, sampler, SGX535_FS_MAX_SAMPLERS * sizeof(*sampler));
-    key = f->ir.key;
+    struct sgx535_fs_key key = f->ir.key;
+    b->id = next_id(), b->refusal = NULL, b->packed = false;
     if (f->color >= 0) {
-        key.varying[f->color].interp = flat ? SGX535_FS_FLAT : SGX535_FS_SMOOTH;
+        key.varying[f->color].interp = b->flat ? SGX535_FS_FLAT : SGX535_FS_SMOOTH;
         key.varying[f->color].packed = 0;
         /* a clamped colour has the target's 8-bit precision: the backend may keep it in bytes */
-        key.unorm = (uint16_t)(clamped ? 1u << f->color : 0u);
+        key.unorm = (uint16_t)(b->clamped ? 1u << f->color : 0u);
     }
     /* The secondary and back colours follow the shade model too; one the program declares flat
      * stays flat. */
-    for (uint32_t v = 0; flat && v < SGX535_FS_MAX_VARYINGS; v++)
+    for (uint32_t v = 0; b->flat && v < SGX535_FS_MAX_VARYINGS; v++)
         if (f->colors >> v & 1u)
             key.varying[v].interp = SGX535_FS_FLAT;
     /* Alike on every vertex: any provoking vertex gives the same value
      * (docs/internals/mesa/draw-state.md#constants-flat-shading-and-ownership). */
     for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
-        if (routed >> v & 1u)
+        if (b->routed >> v & 1u)
             key.varying[v].interp = SGX535_FS_FLAT;
-    key.unorm_uniform = unorm_uniform;
-    key.unorm_channels = unorm_uniform ? f->color_channels : 0u;
-    key.unorm_fog = unorm_fog;
-    key.zero_uniforms = zero_uniforms;
-    key.color_matrix_f16 = color_matrix_f16;
-    key.alpha_dead = alpha_dead;
-    key.frag_origin = frag_origin;
-    memcpy(key.sampler, sampler, sizeof(key.sampler));
-    b->packed = false;
-    if (body_compile(f, &key, swap_rb, &b->program) != SGX535_FS_OK)
+    key.unorm_uniform = b->unorm_uniform;
+    key.unorm_channels = b->unorm_uniform ? f->color_channels : 0u;
+    key.unorm_fog = b->unorm_fog;
+    key.zero_uniforms = b->zero_uniforms;
+    key.color_matrix_f16 = b->color_matrix_f16;
+    key.alpha_dead = b->alpha_dead;
+    key.frag_origin = b->frag_origin;
+    memcpy(key.sampler, b->sampler, sizeof(key.sampler));
+    if (body_compile(f, &key, b->swap_rb, &b->program) != SGX535_FS_OK)
         b->refusal = b->program.reason ? b->program.reason : "no reason from the compiler";
-    else if (clamped && f->color == 0)
-        body_packed(f, &key, swap_rb, b);
+    else if (b->clamped && f->color == 0)
+        body_packed(f, &key, b->swap_rb, b);
+}
+
+/* Whether X was compiled for the forms of the UNITS a program samples in T; its others are zero. */
+static bool body_forms(const struct body *x, uint32_t units,
+                       const struct poulsback_fragment_texture *const *t)
+{
+    for (; units; units &= units - 1u) {
+        const uint32_t u = (uint32_t)__builtin_ctz(units);
+        if (memcmp(&x->sampler[u], &t[u]->form, sizeof(x->sampler[u])))
+            return false;
+    }
+    return true;
+}
+
+static struct body *body(struct poulsback_fragment *f, bool flat, bool clamped, uint16_t routed,
+                         uint16_t unorm_uniform, uint16_t unorm_fog, uint16_t zero_uniforms,
+                         bool color_matrix_f16, bool swap_rb, bool frag_origin,
+                         const struct poulsback_fragment_texture *const *texture)
+{
+    struct body *b = &f->body[0];
+    for (uint32_t i = 0; i < BODIES; i++) {
+        struct body *x = &f->body[(f->body_at + i) % BODIES];
+        if (x->id && x->flat == flat && x->clamped == clamped && x->routed == routed &&
+            x->unorm_uniform == unorm_uniform && x->unorm_fog == unorm_fog &&
+            x->zero_uniforms == zero_uniforms && x->color_matrix_f16 == color_matrix_f16 &&
+            x->swap_rb == swap_rb && x->frag_origin == frag_origin &&
+            body_forms(x, f->ir.sampler_mask, texture)) {
+            x->used = ++f->uses;
+            f->body_at = (uint32_t)(x - f->body);
+            return x;
+        }
+        if (!x->id ? b->id != 0 : b->id && x->used < b->used)
+            b = x;
+    }
+    free(b->dead);
+    b->dead = NULL, b->dead_tried = false;
+    b->used = ++f->uses, b->flat = flat, b->clamped = clamped;
+    b->routed = routed;
+    b->unorm_uniform = unorm_uniform, b->unorm_fog = unorm_fog, b->zero_uniforms = zero_uniforms;
+    b->color_matrix_f16 = color_matrix_f16, b->swap_rb = swap_rb;
+    b->frag_origin = frag_origin;
+    memset(b->sampler, 0, sizeof(b->sampler));
+    for (uint32_t m = f->ir.sampler_mask; m; m &= m - 1u)
+        b->sampler[__builtin_ctz(m)] = texture[__builtin_ctz(m)]->form;
+    f->body_at = (uint32_t)(b - f->body);
+    body_build(f, b);
     return b;
+}
+
+/* B's form without the alpha, for a key that never reads it: where it compiles and is shorter, or
+ * has the byte form B lacks. NULL: B itself. B's key alone decides, so it is asked once in B's life;
+ * the losing form takes no slot, where it would push out a body that draws use. Without memory for
+ * it the next draw asks again; a compiler that has none refuses it for good, as it does any body. */
+static const struct body *body_dead(struct poulsback_fragment *f, struct body *b)
+{
+    if (b->dead_tried)
+        return b->dead;
+    struct body *d = malloc(sizeof(*d));
+    if (!d)
+        return NULL;
+    *d = *b;
+    d->dead = NULL, d->alpha_dead = true;
+    body_build(f, d);
+    if (d->refusal || (!b->program.alpha_dead_bytes &&
+                       d->program.instruction_count >= b->program.instruction_count)) {
+        free(d);
+        d = NULL;
+    }
+    b->dead = d, b->dead_tried = true;
+    return d;
 }
 
 /* NULL, or why a draw cannot use the link. *FIT: refused for its size. */
@@ -997,10 +1051,12 @@ static struct variant *variant(struct poulsback_fragment *f, const struct body *
     struct variant *v;
     uint32_t slot = 0;
     bool fit;
-    for (uint32_t i = 0; i < VARIANTS; i++) {
+    for (uint32_t k = 0; k < VARIANTS; k++) {
+        const uint32_t i = (f->variant_at + k) % VARIANTS;
         v = f->variant[i];
         if (v && v->body == b->id && !memcmp(&v->key, key, sizeof(*key))) {
             v->used = ++f->uses;
+            f->variant_at = i;
             return v;
         }
         if (!v || (f->variant[slot] && v->used < f->variant[slot]->used))
@@ -1009,6 +1065,7 @@ static struct variant *variant(struct poulsback_fragment *f, const struct body *
     if (!f->variant[slot] && !(f->variant[slot] = malloc(sizeof(*v))))
         return NULL;
     v = f->variant[slot];
+    f->variant_at = slot;
     *v = (struct variant){b->id, *key, next_id(), ++f->uses, NULL, {{0}}};
     v->refusal = link_variant(b, key, &v->linked, &fit);
     /* The stencil-update erratum's variant never refuses a draw for its size: a program without
@@ -1311,6 +1368,11 @@ static uint8_t blend_factor(unsigned f)
     return base < 9u ? (f & PIPE_BLENDFACTOR_INVERT_BIT ? inverted : plain)[base] : 0;
 }
 
+bool poulsback_fragment_multisample(const struct pipe_rasterizer_state *rs,
+                                    const struct pipe_framebuffer_state *fb)
+{
+    return rs->multisample && fb->samples != 1;
+}
 /* GL's compare functions and colour mask bits are Gallium's. The faces are as sgx535_isp_words
  * takes them: the window's GL back face first with CCW front faces. */
 bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
@@ -1335,8 +1397,8 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                                    (colour->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
                                     colour->format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
                                    colour->nr_samples <= 1 && target->nr_samples <= 1 &&
-                                   !rs->multisample && !rt->blend_enable && !b->logicop_enable &&
-                                   rt->colormask == 15 && !z->depth_enabled &&
+                                   !poulsback_fragment_multisample(rs, fb) && !rt->blend_enable &&
+                                   !b->logicop_enable && rt->colormask == 15 && !z->depth_enabled &&
                                    !z->stencil[0].enabled && !z->alpha_enabled;
     const bool swap = poulsback_scene_color_swap_rb(fb->cbufs[0].format);
     *s = (struct poulsback_fragment_state){
@@ -1678,7 +1740,8 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
         if (!t)
             return false;
         if (f->last_tex_consts) {
-            if (memcmp(t, lt, sizeof(*lt)))
+            /* another form differs in the bytes that both have */
+            if (memcmp(t, lt, poulsback_fragment_texture_bytes(t)))
                 return false;
         } else {
             if (memcmp(&t->form, &lt->form, sizeof(lt->form)))
@@ -1727,13 +1790,12 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     struct poulsback_fragment_state copy;
     const struct poulsback_fragment_state *s = tested_state(f, in, &copy);
     f->last_valid = false;
-    struct sgx535_fs_sampler forms[SGX535_FS_MAX_SAMPLERS] = {{0}};
     /* Padding zeroed: the words compare whole. */
     struct poulsback_frame_fragment next, *out = &next;
     uint32_t sa[SGX535_FS_MAX_CONSTANTS];
     const struct sgx535_fs_variant *v;
     struct variant *x;
-    struct body *b;
+    const struct body *b;
     if (f->derivative_axes && !derivative_draw_supported(s)) {
         *refusal = "derivatives require a supported target";
         return NULL;
@@ -1744,10 +1806,10 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
                 *refusal = "a sampler unit without a texture";
                 return NULL;
             }
-            forms[u] = s->texture[u]->form;
+            const struct sgx535_fs_sampler *form = &s->texture[u]->form;
             if (f->derivative_axes &&
-                (!s->derivative_window || forms[u].result != SGX535_FS_RESULT_U8X4 ||
-                 forms[u].compare || forms[u].linear || forms[u].wrap[0] || forms[u].wrap[1])) {
+                (!s->derivative_window || form->result != SGX535_FS_RESULT_U8X4 || form->compare ||
+                 form->linear || form->wrap[0] || form->wrap[1])) {
                 *refusal = "mixed derivative sampling form";
                 return NULL;
             }
@@ -1763,23 +1825,21 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         if (f->routable >> k & 1u && f->ir.varying_location[k] < 64u &&
             s->invariant >> f->ir.varying_location[k] & 1u)
             routed |= (uint16_t)(1u << k);
-    b = body(f, s->flat, s->clamped, routed, unorm_uniform, unorm_fog, zeros, f16, false,
-             s->swap_rb, s->frag_x != 0, forms);
+    struct body *whole = body(f, s->flat, s->clamped, routed, unorm_uniform, unorm_fog, zeros, f16,
+                              s->swap_rb, s->frag_x != 0, s->texture);
+    b = whole;
     /* Under a key that never reads alpha, the body without it where it is shorter; the ordinary
      * body where that one or its variant refuses. A draw without a colour effect binds the masked
      * write alike for each form (docs/internals/mesa/draw-state.md#occlusion-queries). */
     x = NULL;
+    bool settled = true; /* false: chosen for want of memory; the same draw may choose again */
     if (!b->refusal &&
         (b->program.alpha_dead_bytes ||
          (b->program.alpha_values && !sgx535_fs_epilogue_no_color(&s->key))) &&
         sgx535_fs_alpha_dead(&s->key)) {
-        struct body *dead = body(f, s->flat, s->clamped, routed, unorm_uniform, unorm_fog, zeros,
-                                 f16, true, s->swap_rb, s->frag_x != 0, forms);
-        struct variant *y =
-            dead->refusal || (!b->program.alpha_dead_bytes &&
-                              dead->program.instruction_count >= b->program.instruction_count)
-                ? NULL
-                : variant(f, dead, &s->key);
+        const struct body *dead = body_dead(f, whole);
+        struct variant *y = dead ? variant(f, dead, &s->key) : NULL;
+        settled = whole->dead_tried && (!dead || y);
         if (y && !y->refusal)
             b = dead, x = y;
     }
@@ -1889,7 +1949,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         memcpy(f->last_cb0, s->cb0, f->ir.cb_words * 4u);
     for (uint32_t m = f->ir.sampler_mask; m; m &= m - 1u) {
         uint32_t u = (uint32_t)__builtin_ctz(m);
-        f->last_texture[u] = *s->texture[u];
+        memcpy(&f->last_texture[u], s->texture[u], poulsback_fragment_texture_bytes(s->texture[u]));
     }
     f->last_tex_consts = tex_consts;
     f->last_variant = v;
@@ -1897,7 +1957,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     f->last_unorm_fog = unorm_fog;
     f->last_zero_uniforms = zeros;
     f->last_color_matrix_f16 = f16;
-    f->last_valid = true;
+    f->last_valid = settled;
     return &f->frame;
 }
 

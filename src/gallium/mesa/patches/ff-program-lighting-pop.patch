@@ -1,0 +1,13 @@
+Description: Upstream candidate (driver-agnostic): glPopAttrib(GL_LIGHTING_BIT) restores the colour control, on which the fixed-function fragment program depends; ask for that program, too.
+Forwarded: no
+--- a/src/mesa/main/attrib.c
++++ b/src/mesa/main/attrib.c
+@@ -879,6 +879,8 @@
+ 
+       /* Fast path for other drivers. */
+       ctx->NewState |= _NEW_LIGHT_CONSTANTS | _NEW_FF_VERT_PROGRAM;
++      /* Light.Model.ColorControl is used by the fixed-func fragment program. */
++      ctx->NewState |= _NEW_FF_FRAG_PROGRAM;
+ 
+       memcpy(ctx->Light.LightSource, attr->Light.LightSource,
+              sizeof(attr->Light.LightSource));

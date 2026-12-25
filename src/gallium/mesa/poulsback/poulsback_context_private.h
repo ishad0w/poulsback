@@ -132,6 +132,7 @@ struct state {
     } u;
 };
 #define POULSBACK_CONTEXT_FRAME_TEXTURES 96u
+#define POULSBACK_CONTEXT_FRAME_HOLDS 256u /* a power of two */
 #define POULSBACK_OPERATION_TEXTURES (2u * SGX535_FS_MAX_SAMPLERS + 1u)
 struct poulsback_texture_capture {
     uint32_t count;
@@ -140,6 +141,7 @@ struct poulsback_texture_capture {
     struct poulsback_ws_depth *depth[POULSBACK_OPERATION_TEXTURES];
     bool shadow[POULSBACK_OPERATION_TEXTURES]; /* the image is the resource's POT or apron copy */
     uint64_t shadow_gen[POULSBACK_OPERATION_TEXTURES];
+    bool no_memory; /* a form was chosen because memory for the resource's copy was refused */
 };
 /* Whether B is an NPOT one-level 2D BGRA8 or BGRX8 stride image under REPEAT and LINEAR, which a
  * draw that stays inside the texel-centre box reads without its apron copy or USE
@@ -154,6 +156,15 @@ bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, u
 /* The same under CLAMP_TO_EDGE at any size, POT ones too. */
 bool poulsback_context_stride_bias_texture(const struct poulsback_sampler_binding *b,
                                            uint32_t *width, uint32_t *height);
+/* The kept form of B's texture when it is a container whose axes each clamp, wrap in the unit or
+ * REPEAT in USE, read at the unit's LOD; else NULL. A draw that stays within one period of the last
+ * kind reads it without USE (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
+const struct poulsback_fragment_texture *
+poulsback_context_container_kept(const struct poulsback_context *,
+                                 const struct poulsback_sampler_binding *b);
+/* Makes such a T the unit's own read at coordinates that the vertex program scaled. False: T is no
+ * container. */
+bool poulsback_context_container_direct(struct poulsback_fragment_texture *t);
 /* Appends the images of the units of MASK of STAGE to the capture, whose count the caller has set
  * to 0; the capture owns them until operation_commit adopts it whole or texture_capture_release.
  * BOX_UNITS: the fragment units read inside their texel-centre box. -EOPNOTSUPP sets the
@@ -174,6 +185,9 @@ bool poulsback_context_texture_capture_room(const struct poulsback_context *,
 int poulsback_context_texture_capture_adopt(struct poulsback_context *,
                                             struct poulsback_texture_capture *);
 int poulsback_context_texture_capture_release(struct poulsback_texture_capture *);
+/* Appends HELD's images to the capture with references of their own. */
+int poulsback_context_texture_capture_share(struct poulsback_texture_capture *,
+                                            const struct poulsback_texture_capture *held);
 struct poulsback_rect_object {
     poulsback_frame_shape shape;
     struct sgx535_rect rect;
@@ -303,6 +317,7 @@ int poulsback_context_operation_prepare_pair(struct poulsback_context *,
  * serial and write count and holds no reference: a deleted buffer's entries are only given up
  * later. A miss drops every entry that names one of its buffers at another count. */
 #define POULSBACK_FLAT_ENTRIES 64u
+#define POULSBACK_FLAT_SCAN 64u /* the rows compared in every draw, without an entry */
 #define POULSBACK_FLAT_ROW_BYTES (8u << 20)
 #define POULSBACK_FLAT_CANONICAL_BYTES (4u << 20)
 struct poulsback_flat_key {
@@ -321,13 +336,20 @@ struct poulsback_flat_key {
         uint8_t buffer, bytes;
     } element[SGX535_VERTEX_INPUTS];
 };
+/* Every row lies in the box from LOW to HIGH and in the ball of RADIUS about its centre. */
+struct poulsback_flat_bounds {
+    float low[4], high[4], radius;
+};
 struct poulsback_flat_entry {
     struct poulsback_flat_key key;
     uint64_t used; /* the cache clock at its last lookup */
     uint32_t hits;
-    /* 0: every colour input is equal within each primitive; else the provoking mask, with CANONICAL
-     * and ROWS once kept */
+    /* Once SCANNED: 0, every colour input is equal within each primitive; else the provoking mask,
+     * with CANONICAL and ROWS once kept. */
     uint32_t provoking;
+    bool scanned;
+    int bounded; /* the position's input + 1 whose rows BOUNDS holds; 0: not yet */
+    struct poulsback_flat_bounds bounds;
     uint32_t *canonical;
     uint64_t canonical_bytes;
     struct pipe_resource *rows;
@@ -380,6 +402,10 @@ struct poulsback_index_plan {
 /* The open draw: sub-draws of draw_vbo calls since the last pipe hook, not drawn yet
  * (docs/internals/mesa/draw-state.md#open-calls). ctx() draws it before any state changes. */
 #define POULSBACK_OPEN_DRAWS 128u
+/* The longest list that an open draw's run copies into the stream though the shared index sequence
+ * would take it alone. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that many
+ * such lists are about the stream's 1 MiB. */
+#define POULSBACK_OPEN_SEQUENCE 512u
 /* An open draw of user pointers holds at most this many rows (its indices are u16) and indices. A
  * call joins only when its copy is cheap: rows within 4 per index plus 32, and
  * POULSBACK_OPEN_CALL_BYTES. */
@@ -408,6 +434,10 @@ struct poulsback_open_draw {
     size_t index_room;
     /* Of the members from here on poulsback_context_draw_close copies the COUNT sub-draws alone. */
     uint8_t mode[POULSBACK_OPEN_DRAWS];
+    /* USER: the lowest and highest of each sub-draw's indices, both among them */
+    struct {
+        uint16_t low, high;
+    } bounds[POULSBACK_OPEN_DRAWS];
     struct pipe_draw_start_count_bias draw[POULSBACK_OPEN_DRAWS];
     /* per vertex buffer the bytes [hull[i][0], hull[i][1]) every sub-draw's fetch lies in (empty:
      * none). No open transfer's box may meet it: checked by map_buffer, by a joining call and by
@@ -482,6 +512,12 @@ int poulsback_vertex_input_bounds(struct poulsback_context *, const struct pipe_
                                   const struct pipe_draw_start_count_bias *draws, unsigned n,
                                   unsigned input, uint32_t cap, float low[2], float high[2],
                                   uint32_t *scanned);
+/* Whether a primitive that DRAWS list has VALUE in INPUT's component AXIS (0 or 1) at every vertex,
+ * or may: the modes are INFO's, or MODES[i], filled triangles or points. */
+bool poulsback_vertex_input_level(struct poulsback_context *, const struct pipe_draw_info *info,
+                                  const uint8_t *modes,
+                                  const struct pipe_draw_start_count_bias *draws, unsigned n,
+                                  unsigned input, unsigned axis, float value);
 static inline uint32_t poulsback_index_at(const void *indices, unsigned size, size_t i)
 {
     uint32_t v = 0;
@@ -500,7 +536,16 @@ static inline uint32_t poulsback_index_at(const void *indices, unsigned size, si
 int poulsback_vertex_input_xy(struct poulsback_context *, const struct pipe_draw_info *info,
                               const struct pipe_draw_start_count_bias *d, unsigned input,
                               unsigned count, float xy[][2]);
-/* 0, 1 for no complete primitive, or a negative error. The plan owns its canonical list and
+/* The lowest and highest of COUNT indices, one or more, at any alignment. */
+void poulsback_index_bounds(const void *indices, unsigned size, unsigned count, uint32_t *low,
+                            uint32_t *high);
+/* The same for indices that another thread may write meanwhile. OUT takes the low 16 bits of each;
+ * those, LOW and HIGH are of the same reading. */
+void poulsback_index_take(uint16_t *out, const void *indices, unsigned size, unsigned count,
+                          uint32_t *low, uint32_t *high);
+/* INFO's index bounds, when it calls them valid, are the draw's own, found by a scan: never what
+ * an application or Mesa states (gpu_draw).
+ * 0, 1 for no complete primitive, or a negative error. The plan owns its canonical list and
  * snapshot until poulsback_vertex_indices_release; slices borrow them. */
 int poulsback_vertex_indices_prepare(struct poulsback_context *, const struct pipe_draw_info *,
                                      const struct pipe_draw_start_count_bias *,
@@ -710,6 +755,11 @@ struct poulsback_context {
     struct blitter_context *blitter; /* made at the first blit it takes */
     void *mipmap_tail_fs[4];         /* the k = 2, 4, 8 and 16 box filters' CSOs, owned by states */
     struct poulsback_ws_render *render;
+    /* the rows a draw uploads, up to its buffer's size (coalesced_upload). Not
+     * base.stream_uploader: Mesa holds no reference to a buffer it has from there until a later
+     * hook binds it, and the hooks before may draw the open draw. */
+    struct u_upload_mgr *row_uploader;
+#define POULSBACK_ROW_UPLOADER_BYTES (1u << 20)
     struct poulsback_slice *slice;
     struct poulsback_sampler_bank *samplers;
     struct list_head states;
@@ -747,6 +797,9 @@ struct poulsback_context {
         bool valid, ok;
         const char *refusal;
     } supported;
+    /* unproj_mask's answer, dropped when a VS, FS or ELEMENTS is bound */
+    bool unproj_known;
+    uint8_t unproj_mask;
     nir_shader *scene_fragment;
     struct poulsback_scene_sample_input scene_samples;
     uint32_t scene_color_format;
@@ -770,8 +823,11 @@ struct poulsback_context {
     unsigned band_rows;
     /* the open frame's sub-draws beyond one per GPU draw, from merged runs */
     uint32_t run_extra;
-    /* the backend refused the bound program's twin variant at an operation of the current call */
-    bool twin_declined;
+    /* the backend refused the current call's fragment program, undrawn: its containers within one
+     * period read without USE, else the twin variant */
+    bool period_declined, twin_declined;
+    /* an operation of the current call drew */
+    bool call_drawn;
     struct poulsback_open_draw open;
     /* Cached memory where rewritten index lists are finished before one copy into the
      * write-combined stream. Grows only. */
@@ -841,6 +897,9 @@ struct poulsback_context {
     struct pipe_resource *frame_texture[POULSBACK_CONTEXT_FRAME_TEXTURES];
     struct poulsback_ws_image *frame_image[POULSBACK_CONTEXT_FRAME_TEXTURES];
     struct poulsback_ws_depth *frame_depth[POULSBACK_CONTEXT_FRAME_TEXTURES];
+    /* By a hash of the image or depth, its place in those lists. A hint: what stands there decides,
+     * so one of an earlier frame, or of another object of that hash, only costs a search. */
+    uint8_t frame_texture_at[POULSBACK_CONTEXT_FRAME_HOLDS];
     /* Each fragment unit's last colour texture and its words, valid while the sampler bank's BINDS
      * and the image are the same; the resource is referenced. */
     struct poulsback_texture_unit {
@@ -855,6 +914,19 @@ struct poulsback_context {
         struct poulsback_sampler_binding key;
         struct poulsback_texture_kept kept;
     } texture_cache[POULSBACK_TEXTURE_CACHE_SIZE];
+    /* Some of these words read a texture without the copy it had no memory for: they last until the
+     * frame ends, and the next frame asks for the copy again. */
+    bool texture_no_memory;
+    /* A container was read (SGX535_FS_APRON_CONTAINER): only then do draws look for one that they
+     * read within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
+    bool container_seen;
+    /* The containers that the draw reads within one period, held from the choice of its vertex
+     * program until its last operation. OFF: this draw could not take them. */
+    struct {
+        struct poulsback_texture_capture capture;
+        struct poulsback_fragment_texture t[SGX535_FS_MAX_SAMPLERS];
+    } period;
+    bool period_off;
     /* The last draw's packed fragment state and frame shape at state SERIAL; OK: it has a form. */
     struct poulsback_packed_state {
         bool valid, ok, flat;

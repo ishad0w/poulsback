@@ -15,6 +15,10 @@ extern struct captable_kernel captable_kernel;
 
 /* A new descriptor of the fake device (the first call makes the kernel's BO memory). */
 int captable_device(void);
+/* The BOs whose memory the kernel still has: a handle, a view or a dma-buf holds each. */
+unsigned captable_held(void);
+/* The next TIMES creations of a BO of BYTES or more are refused for want of memory. */
+void captable_refuse(uint64_t bytes, unsigned times);
 /* The PCI device id the screens made next read. */
 void captable_device_id(uint16_t id);
 

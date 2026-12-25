@@ -214,12 +214,13 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
 | `frame_window_worst_us`, `frame_gap_p99_us` | Largest and 99th-percentile (nearest rank) gap since the previous sample |
 | `draws_gpu`, `vertices_gpu` | The vertex route: the USSE ([GPU vertex shading](../internals/mesa/draw-state.md#gpu-vertex-shading)) counts each accepted subdraw and its vertices. There is no CPU vertex route; a refused vertex program's draws are `skipped_draws` |
 | `cpu_ns_vertex_gpu`, `cpu_ns_frame_writer`, `cpu_ns_upload`, `cpu_ns_fs_fold` and `cpu_calls_*` | Monotonic ns and calls: a draw's GPU-route preparation; the frame's close and submission at each flush; buffer/texture subdata and every unmap; a uniform-value variant's compile, before that preparation |
-| `box_taken` | Fragment units whose NPOT REPEAT texture could be read [inside the texel-centre box](../internals/mesa/resources.md#npot-repeat-inside-the-box): read so |
-| `box_program` | Such units kept on the apron copy because a read, the varying or the vertex program is no copy |
-| `box_data` | Kept on the apron copy: the element or buffer is not one the scan reads |
-| `box_cap` | Kept on the apron copy: the call passes the scan's 8,192 vertices |
-| `box_outside` | Kept on the apron copy: a coordinate lies outside the box |
-| `box_link` | Kept on the apron copy: the biased vertex program does not link |
+| `box_taken` | Fragment units whose NPOT texture could be read [inside the texel-centre box](../internals/mesa/resources.md#npot-repeat-inside-the-box), or whose container [within one period](../internals/mesa/resources.md#npot-chain-within-one-period): read so |
+| `box_program` | Such units that keep the wrap in USE because a read, the varying or the vertex program is no copy |
+| `box_data` | The wrap in USE kept: the element or buffer is not one the scan reads |
+| `box_cap` | The wrap in USE kept: the call passes the scan's vertices (8,192, or 256 for a container) or indices |
+| `box_outside` | The wrap in USE kept: a coordinate lies outside the box or the period, a container's lies too far from zero, or a primitive lies wholly on the period's upper end |
+| `box_link` | The wrap in USE kept: the biased vertex program does not link |
+| `box_declined` | Units of `box_taken` that USE wrapped after all, the call drawn again: the container could not be held, or the fragment program with the unit's own reads was refused |
 | `box_vertices` | The vertices the scans read |
 | `bias_vertex` | Fragment units whose texture takes the [linear coordinate bias](../internals/mesa/resources.md#linear-coordinate-bias), per draw: their varying took the vertex bias (a POT stride image's 1/128 texel, or an NPOT texture's whose reads then stay the PDS's) |
 | `bias_none` | Such units, per draw: no varying of theirs did (another use, reader or size) |

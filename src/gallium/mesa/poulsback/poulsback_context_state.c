@@ -80,6 +80,8 @@ void poulsback_context_bind_state(struct poulsback_context *c, void *p, enum sta
         ++s->refs;
     c->bound[k] = s;
     c->state_serial++;
+    if (k == VS || k == FS || k == ELEMENTS)
+        c->unproj_known = false;
     poulsback_context_release_state(c, old);
 }
 static void remove_state(struct pipe_context *p, void *data, enum state_kind k)

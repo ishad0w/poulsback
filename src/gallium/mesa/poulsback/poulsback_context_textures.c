@@ -110,14 +110,36 @@ static void bilinear_form(struct sgx535_texture_sampler *sampler,
     sampler->min_filter = sampler->mag_filter = SGX535_FILTER_NEAREST;
 }
 
-static bool holds(uint32_t count, struct poulsback_ws_image *const *images,
-                  struct poulsback_ws_depth *const *depths, struct poulsback_ws_image *image,
-                  struct poulsback_ws_depth *depth)
+/* COUNT: neither is in the lists. */
+static uint32_t held_at(uint32_t count, struct poulsback_ws_image *const *images,
+                        struct poulsback_ws_depth *const *depths,
+                        const struct poulsback_ws_image *image,
+                        const struct poulsback_ws_depth *depth)
 {
-    for (uint32_t i = 0; i < count; i++)
-        if (images[i] == image && depths[i] == depth)
-            return true;
-    return false;
+    uint32_t i = 0;
+    while (i < count && (images[i] != image || depths[i] != depth))
+        i++;
+    return i;
+}
+
+/* The place in frame_texture_at of an image or a depth, whichever is not NULL. */
+static uint32_t hold_slot(const struct poulsback_ws_image *image,
+                          const struct poulsback_ws_depth *depth)
+{
+    const uintptr_t object = image ? (uintptr_t)image : (uintptr_t)depth;
+    return (uint32_t)(object >> 4u ^ object >> 12u) % POULSBACK_CONTEXT_FRAME_HOLDS;
+}
+
+/* Where the open frame holds an image or a depth; frame_texture_count: nowhere. */
+static uint32_t frame_held_at(const struct poulsback_context *c,
+                              const struct poulsback_ws_image *image,
+                              const struct poulsback_ws_depth *depth)
+{
+    const uint32_t hint = c->frame_texture_at[hold_slot(image, depth)];
+    if (hint < c->frame_texture_count && c->frame_image[hint] == image &&
+        c->frame_depth[hint] == depth)
+        return hint;
+    return held_at(c->frame_texture_count, c->frame_image, c->frame_depth, image, depth);
 }
 
 /* On success CAP owns the native reference. A duplicate's is dropped, never as the last: the
@@ -126,7 +148,7 @@ static bool capture_hold(struct poulsback_texture_capture *cap, struct pipe_reso
                          struct poulsback_ws_image *image, struct poulsback_ws_depth *depth,
                          bool shadow, uint64_t shadow_gen)
 {
-    if (holds(cap->count, cap->image, cap->depth, image, depth)) {
+    if (held_at(cap->count, cap->image, cap->depth, image, depth) < cap->count) {
         if (image)
             poulsback_ws_image_unref(image);
         else
@@ -154,8 +176,7 @@ static uint32_t holds_needed(const struct poulsback_context *c,
 {
     uint32_t needed = c->frame_texture_count;
     for (uint32_t i = 0; i < cap->count; i++)
-        needed += !holds(c->frame_texture_count, c->frame_image, c->frame_depth, cap->image[i],
-                         cap->depth[i]);
+        needed += frame_held_at(c, cap->image[i], cap->depth[i]) == c->frame_texture_count;
     return needed;
 }
 
@@ -218,6 +239,23 @@ int poulsback_context_texture_capture_release(struct poulsback_texture_capture *
     return 0;
 }
 
+int poulsback_context_texture_capture_share(struct poulsback_texture_capture *cap,
+                                            const struct poulsback_texture_capture *held)
+{
+    for (uint32_t i = 0; i < held->count; i++) {
+        struct poulsback_ws_image *image = held->image[i];
+        int e = image ? poulsback_ws_image_ref(image) : -EINVAL;
+        if (e)
+            return e;
+        if (!capture_hold(cap, held->resource[i], image, NULL, held->shadow[i],
+                          held->shadow_gen[i])) {
+            poulsback_ws_image_unref(image);
+            return -ENOSPC;
+        }
+    }
+    return 0;
+}
+
 int poulsback_context_texture_capture_adopt(struct poulsback_context *c,
                                             struct poulsback_texture_capture *cap)
 {
@@ -227,13 +265,15 @@ int poulsback_context_texture_capture_adopt(struct poulsback_context *c,
         return -ENOSPC;
     /* Duplicates are released before any hold moves to the frame: on failure CAP still owns every
      * remaining reference. */
-    for (uint32_t i = 0; i < cap->count; i++)
-        if (holds(c->frame_texture_count, c->frame_image, c->frame_depth, cap->image[i],
-                  cap->depth[i])) {
+    for (uint32_t i = 0; i < cap->count; i++) {
+        const uint32_t held = frame_held_at(c, cap->image[i], cap->depth[i]);
+        if (held < c->frame_texture_count) {
+            c->frame_texture_at[hold_slot(cap->image[i], cap->depth[i])] = (uint8_t)held;
             int e = capture_drop(cap, i);
             if (e)
                 return e;
         }
+    }
     for (uint32_t i = 0; i < cap->count; i++) {
         uint32_t at;
         if (!cap->resource[i])
@@ -242,6 +282,7 @@ int poulsback_context_texture_capture_adopt(struct poulsback_context *c,
         c->frame_texture[at] = cap->resource[i];
         c->frame_image[at] = cap->image[i];
         c->frame_depth[at] = cap->depth[i];
+        c->frame_texture_at[hold_slot(cap->image[i], cap->depth[i])] = (uint8_t)at;
         cap->resource[i] = NULL;
         cap->image[i] = NULL;
         cap->depth[i] = NULL;
@@ -507,9 +548,12 @@ static int image_texture(const struct poulsback_context *c, struct poulsback_tex
     *refusal = "a texture's rows apart from the stride layout's";
     const uint64_t frame = c->render ? poulsback_ws_render_frame_sequence(c->render) : 0u;
     const int got = poulsback_resource_copy_acquire(r, frame, &layout, &gen, &image);
+    if (got == -EAGAIN) /* nothing else reads it: the draw is refused, the next one asks again */
+        return -EOPNOTSUPP;
     return got ? got : copy_texture(cap, r, &layout, image, gen, sampler, t, refusal);
 }
-/* R's POT shadow, or its apron copy (APRON), into T; 1: R has none. */
+/* R's POT shadow, or its apron copy (APRON), into T; 1: R has none, or no memory for it now
+ * (CAP's no_memory). */
 static int shadow_texture(struct poulsback_texture_capture *cap, struct pipe_resource *r,
                           bool apron, const struct sgx535_texture_sampler *sampler,
                           struct poulsback_fragment_texture *t, const char **refusal)
@@ -519,8 +563,9 @@ static int shadow_texture(struct poulsback_texture_capture *cap, struct pipe_res
     uint64_t gen = 0;
     const int got = apron ? poulsback_resource_apron_acquire(r, &layout, &gen, &image)
                           : poulsback_resource_pot_acquire(r, &layout, &gen, &image);
+    cap->no_memory |= got == -EAGAIN;
     if (got)
-        return got == -EOPNOTSUPP ? 1 : got;
+        return got == -EOPNOTSUPP || got == -EAGAIN ? 1 : got;
     t->form.apron = apron ? SGX535_FS_APRON_COPY : SGX535_FS_APRON_NONE;
     return copy_texture(cap, r, &layout, image, gen, sampler, t, refusal);
 }
@@ -603,6 +648,19 @@ static bool mip_chain_active(const struct pipe_sampler_state *s,
     return !(s->min_lod >= s->max_lod && floorf(s->max_lod) == s->max_lod) &&
            !(s->min_lod >= (float)(b->last_level - b->first_level) &&
              s->max_lod >= (float)(b->last_level - b->first_level));
+}
+
+/* Whether USE reads B under a LINEAR mip filter from the levels of its stride chain LAYOUT. */
+static bool reads_stride_levels(const struct poulsback_sampler_binding *b,
+                                const struct sgx535_texture_layout *layout,
+                                const struct sgx535_texture_sampler *sampler)
+{
+    return sampler->mip_filter == SGX535_MIP_LINEAR && b->resource->target == PIPE_TEXTURE_2D &&
+           b->resource->format == PIPE_FORMAT_B8G8R8A8_UNORM && !sampler->srgb &&
+           b->last_level > b->first_level && b->last_level < layout->levels &&
+           b->sampler.max_lod > 0.0f && mip_chain_active(&b->sampler, b) &&
+           b->last_level - b->first_level < SGX535_FS_MAX_STRIDE_LEVELS &&
+           sampler->max_anisotropy <= 1;
 }
 
 /* The last level a mip-filtered read reaches, from the view's first. GL 4.6 8.14.3 clamps lambda to
@@ -771,9 +829,13 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
         int pot = container ? poulsback_resource_container_acquire(b->resource, &pot_layout,
                                                                    &pot_gen, &pot_image)
                             : -EOPNOTSUPP;
-        if (pot == -EOPNOTSUPP) {
+        cap->no_memory |= pot == -EAGAIN;
+        if (pot == -EAGAIN && reads_stride_levels(b, layout, sampler)) {
+            container = false; /* a POT shadow made now would stay, and the container never come */
+        } else if (pot == -EOPNOTSUPP || pot == -EAGAIN) {
             container = false;
             pot = poulsback_resource_pot_acquire(b->resource, &pot_layout, &pot_gen, &pot_image);
+            cap->no_memory |= pot == -EAGAIN;
         }
         if (!pot && container) {
             layout = &pot_layout;
@@ -788,7 +850,7 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
             layout = &pot_layout;
             stride = false;
             bilinear = false;
-        } else if (pot != -EOPNOTSUPP) {
+        } else if (pot != -EOPNOTSUPP && pot != -EAGAIN) {
             return pot;
         }
     }
@@ -825,8 +887,12 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
             sampler->wrap[k] = SGX535_WRAP_CLAMP_TO_EDGE;
             wrap_ok = true;
         }
-        /* A 2D one's border (and filtered GL_CLAMP) in USE; a container's wraps too, as the unit
-         * clamps at its corner level. */
+        /* A container's power-of-two axis is whole at every level: the unit wraps it. */
+        else if (container && (k ? b->resource->height0 == layout->height
+                                 : b->resource->width0 == layout->width))
+            wrap_ok = twiddled_wrap(wraps[k], nearest, &sampler->wrap[k]);
+        /* A 2D one's border (and filtered GL_CLAMP) in USE; a container's other axis wraps there
+         * too, as the unit wraps at the level's edge, past the texture's. */
         else
             wrap_ok =
                 (stride || container ||
@@ -844,7 +910,7 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
     if (bilinear)
         bilinear_form(sampler, t, layout->planes == 4 || padded_volume);
     /* USE takes GL's bias and clamps for a container, so its words have none. Clamps that leave the
-     * view whole let it keep the unit's LOD on axes the unit clamps (container_unit_lod). */
+     * view whole let it keep the unit's LOD on axes the unit wraps (container_unit_lod). */
     if (container) {
         color_lod(t, s, b->resource->screen);
         sampler->lod_bias = sampler->min_lod = 0.0f;
@@ -856,12 +922,7 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
                                                                                       : 1u;
     }
     /* USE filters each selected BGRA stride level and blends adjacent levels. */
-    if (stride && (nearest || bilinear) && sampler->mip_filter == SGX535_MIP_LINEAR &&
-        b->resource->target == PIPE_TEXTURE_2D &&
-        b->resource->format == PIPE_FORMAT_B8G8R8A8_UNORM && !sampler->srgb &&
-        b->last_level > b->first_level && b->last_level < layout->levels && s->max_lod > 0.0f &&
-        mip_chain_active(s, b) && b->last_level - b->first_level < SGX535_FS_MAX_STRIDE_LEVELS &&
-        sampler->max_anisotropy <= 1) {
+    if (stride && (nearest || bilinear) && reads_stride_levels(b, layout, sampler)) {
         t->form.stride_mip_linear = 1;
         t->form.stride_spatial_linear = bilinear;
         if (bilinear)
@@ -1117,7 +1178,7 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
     uint32_t stride;
     const enum pipe_format format = util_format_linear(b->format);
     const bool mono = format == PIPE_FORMAT_R8_UNORM || format == PIPE_FORMAT_R8G8_UNORM;
-    if (!r || b->target != r->target ||
+    if (!r || s->wrap_s != wrap || s->wrap_t != wrap || b->target != r->target ||
         (b->target != PIPE_TEXTURE_2D && (!levels || b->target != PIPE_TEXTURE_RECT)) ||
         !poulsback_sampler_view_compatible(r->format, b->format) ||
         util_format_is_srgb(b->format) ||
@@ -1127,7 +1188,7 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
         b->first_level || b->first_layer || b->last_layer ||
         s->compare_mode != PIPE_TEX_COMPARE_NONE || s->unnormalized_coords ||
         s->max_anisotropy > 1 || s->min_img_filter != PIPE_TEX_FILTER_LINEAR ||
-        s->mag_img_filter != PIPE_TEX_FILTER_LINEAR || s->wrap_s != wrap || s->wrap_t != wrap)
+        s->mag_img_filter != PIPE_TEX_FILTER_LINEAR)
         return false;
     if (!poulsback_resource_texture(r, &layout)
             ? !levels || layout.type != SGX535_TEXTYPE_STRIDE ||
@@ -1138,22 +1199,21 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
     return true;
 }
 
-static bool npot(uint32_t width, uint32_t height)
+static bool npot(const struct pipe_resource *r)
 {
-    return (width & (width - 1u)) || (height & (height - 1u));
+    return r && ((r->width0 & (r->width0 - 1u)) || (r->height0 & (r->height0 - 1u)));
 }
 
 bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                    uint32_t *height)
 {
-    return unit_linear(b, PIPE_TEX_WRAP_REPEAT, false, width, height) && npot(*width, *height);
+    return npot(b->resource) && unit_linear(b, PIPE_TEX_WRAP_REPEAT, false, width, height);
 }
 
 bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                     uint32_t *height)
 {
-    return unit_linear(b, PIPE_TEX_WRAP_CLAMP_TO_EDGE, true, width, height) &&
-           npot(*width, *height);
+    return npot(b->resource) && unit_linear(b, PIPE_TEX_WRAP_CLAMP_TO_EDGE, true, width, height);
 }
 
 bool poulsback_context_stride_bias_texture(const struct poulsback_sampler_binding *b,
@@ -1585,7 +1645,7 @@ static int cached_image_hold(struct poulsback_texture_capture *cap, struct pipe_
                        ? poulsback_resource_container_acquire(r, NULL, &gen, &image)
                        : poulsback_resource_pot_acquire(r, NULL, &gen, &image);
     /* texture_words names the refusal */
-    if (aq == -EOPNOTSUPP || aq == -EBUSY)
+    if (aq == -EOPNOTSUPP || aq == -EBUSY || aq == -EAGAIN)
         return 1;
     if (aq)
         return aq;
@@ -1602,7 +1662,7 @@ static int cached_image_hold(struct poulsback_texture_capture *cap, struct pipe_
         *refusal = "more textures than an operation holds";
         return -EOPNOTSUPP;
     }
-    *t = kept->t;
+    memcpy(t, &kept->t, poulsback_fragment_texture_bytes(&kept->t));
     return 0;
 }
 static int unit_cached(struct poulsback_context *c, uint32_t u, uint32_t binds, bool box,
@@ -1615,6 +1675,8 @@ static int unit_cached(struct poulsback_context *c, uint32_t u, uint32_t binds, 
     int e = slice_ready(c, k->resource);
     if (e)
         return e;
+    if (!k->resource) /* it ended the frame, and with it words of a texture without its copy */
+        return 1;
     return cached_image_hold(cap, k->resource, &k->kept, t, refusal);
 }
 static bool sampler_equal(const struct pipe_sampler_state *a, const struct pipe_sampler_state *b)
@@ -1637,6 +1699,18 @@ static uint32_t texture_cache_index(const struct pipe_resource *r)
     return (uint32_t)(((uintptr_t)r >> 6) ^ ((uintptr_t)r >> 12)) &
            (POULSBACK_TEXTURE_CACHE_SIZE - 1u);
 }
+/* Whether E is of B's texture, view and sampler. */
+static bool cache_entry_of(const struct poulsback_texture_cache_entry *e,
+                           const struct poulsback_sampler_binding *b)
+{
+    return e->valid && e->key.resource == b->resource &&
+           e->resource_serial == poulsback_resource_serial(b->resource) &&
+           e->key.target == b->target && e->key.format == b->format &&
+           e->key.first_level == b->first_level && e->key.last_level == b->last_level &&
+           e->key.first_layer == b->first_layer && e->key.last_layer == b->last_layer &&
+           !memcmp(e->key.swizzle, b->swizzle, sizeof(e->key.swizzle)) &&
+           sampler_equal(&e->key.sampler, &b->sampler);
+}
 static int binding_cache_lookup(struct poulsback_context *c,
                                 const struct poulsback_sampler_binding *b, bool box,
                                 struct poulsback_fragment_texture *t, const char **refusal,
@@ -1644,15 +1718,35 @@ static int binding_cache_lookup(struct poulsback_context *c,
 {
     const struct poulsback_texture_cache_entry *e =
         &c->texture_cache[texture_cache_index(b->resource)];
-    const uint64_t serial = poulsback_resource_serial(b->resource);
-    if (!e->valid || e->kept.box != box || e->key.resource != b->resource ||
-        e->resource_serial != serial || e->key.target != b->target || e->key.format != b->format ||
-        e->key.first_level != b->first_level || e->key.last_level != b->last_level ||
-        e->key.first_layer != b->first_layer || e->key.last_layer != b->last_layer ||
-        memcmp(e->key.swizzle, b->swizzle, sizeof(e->key.swizzle)) ||
-        !sampler_equal(&e->key.sampler, &b->sampler))
+    if (e->kept.box != box || !cache_entry_of(e, b))
         return 1;
     return cached_image_hold(cap, b->resource, &e->kept, t, refusal);
+}
+const struct poulsback_fragment_texture *
+poulsback_context_container_kept(const struct poulsback_context *c,
+                                 const struct poulsback_sampler_binding *b)
+{
+    if (!c->container_seen || !b->resource)
+        return NULL;
+    const struct poulsback_texture_cache_entry *e =
+        &c->texture_cache[texture_cache_index(b->resource)];
+    const struct poulsback_fragment_texture *t = &e->kept.t;
+    /* no LOD clamp or bias, which the words of a read without USE would lack */
+    return t->form.apron == SGX535_FS_APRON_CONTAINER && t->form.container_unit_lod == 3u &&
+                   t->form.wrap[0] != SGX535_FS_WRAP_MIRRORED &&
+                   t->form.wrap[1] != SGX535_FS_WRAP_MIRRORED && cache_entry_of(e, b)
+               ? t
+               : NULL;
+}
+bool poulsback_context_container_direct(struct poulsback_fragment_texture *t)
+{
+    if (t->form.apron != SGX535_FS_APRON_CONTAINER)
+        return false;
+    /* the words clamp each axis that USE would wrap */
+    t->form.apron = SGX535_FS_APRON_NONE;
+    t->form.container_unit_lod = 0;
+    memset(t->form.wrap, SGX535_FS_WRAP_HW, sizeof(t->form.wrap));
+    return true;
 }
 static uint32_t capture_find_colour(const struct poulsback_texture_capture *cap,
                                     const struct pipe_resource *r, uint32_t tex_handle,
@@ -1666,13 +1760,18 @@ static uint32_t capture_find_colour(const struct poulsback_texture_capture *cap,
     }
     return cap->count;
 }
+static void kept_copy(struct poulsback_texture_kept *to, const struct poulsback_texture_kept *from)
+{
+    memcpy(to, from,
+           offsetof(struct poulsback_texture_kept, t) + poulsback_fragment_texture_bytes(&from->t));
+}
 static void unit_take(struct poulsback_context *c, uint32_t u, uint32_t binds,
                       struct pipe_resource *r, const struct poulsback_texture_kept *kept)
 {
     struct poulsback_texture_unit *k = &c->texture_unit[u];
     pipe_resource_reference(&k->resource, r);
     k->binds = binds;
-    k->kept = *kept;
+    kept_copy(&k->kept, kept);
 }
 static void unit_keep(struct poulsback_context *c, uint32_t u, uint32_t binds, bool box,
                       const struct poulsback_sampler_binding *b,
@@ -1696,12 +1795,12 @@ static void unit_keep(struct poulsback_context *c, uint32_t u, uint32_t binds, b
         .t = *t,
     };
     unit_take(c, u, binds, b->resource, &kept);
-    c->texture_cache[texture_cache_index(b->resource)] = (struct poulsback_texture_cache_entry){
-        .valid = true,
-        .resource_serial = poulsback_resource_serial(b->resource),
-        .key = *b,
-        .kept = kept,
-    };
+    c->container_seen |= t->form.apron == SGX535_FS_APRON_CONTAINER;
+    struct poulsback_texture_cache_entry *e = &c->texture_cache[texture_cache_index(b->resource)];
+    e->valid = true;
+    e->resource_serial = poulsback_resource_serial(b->resource);
+    e->key = *b;
+    kept_copy(&e->kept, &kept);
 }
 /* What the unit cannot do alone from vertex words is made in USE (sgx535_vertex_nir_texture). NULL,
  * or what the unit is instead of a texture the stage reads. */
@@ -1776,6 +1875,7 @@ int poulsback_context_textures_capture(struct poulsback_context *c, mesa_shader_
     const uint32_t binds = poulsback_sampler_bank_binds(c->samplers);
     /* the cache is the fragment units' */
     const bool cached = stage == MESA_SHADER_FRAGMENT;
+    cap->no_memory = false;
     for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++) {
         struct poulsback_sampler_binding b;
         int e;
@@ -1846,8 +1946,10 @@ int poulsback_context_textures_capture(struct poulsback_context *c, mesa_shader_
                                                                    : SGX535_VERTEX_TARGET_2D;
             }
         }
-        if (!e && cached)
+        if (!e && cached) {
             unit_keep(c, u, binds, box, &b, &t[u], cap);
+            c->texture_no_memory |= cap->no_memory;
+        }
         if (!cached)
             pipe_resource_reference(&b.resource, NULL);
         if (e)
@@ -1873,6 +1975,12 @@ void poulsback_context_texture_units_release(struct poulsback_context *c)
 int poulsback_context_textures_release(struct poulsback_context *c)
 {
     int e = 0;
+    if (c->texture_no_memory) {
+        poulsback_context_texture_units_release(c);
+        for (uint32_t i = 0; i < POULSBACK_TEXTURE_CACHE_SIZE; i++)
+            c->texture_cache[i].valid = false;
+        c->texture_no_memory = false;
+    }
     while (c->frame_texture_count) {
         uint32_t i = --c->frame_texture_count;
         int cleanup = c->frame_image[i] ? poulsback_ws_image_unref(c->frame_image[i])

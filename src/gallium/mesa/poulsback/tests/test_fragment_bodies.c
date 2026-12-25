@@ -1,0 +1,588 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+
+/* Which body and variant a draw takes, and what the choice costs, CPU only.
+ *
+ * Programs with and without values that only COLOR0's alpha reads are drawn in a shuffled order of
+ * states, more of them than there are body slots. Each draw's linked program must be the one the
+ * rule of docs/internals/compiler/fragment.md#dead-alpha gives, worked out here from scratch: both
+ * bodies compiled and compared for every state. Includes poulsback_fragment.c to count the
+ * searches (its use counter) and the compiles, and to refuse a body, a link or an allocation.
+ *
+ * usage: poulsback-fragment-bodies */
+#include "sgx535_fs.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static enum sgx535_fs_status fixture_compile(const struct sgx535_fs_instruction *ir, uint32_t count,
+                                             const struct sgx535_fs_key *key,
+                                             struct sgx535_fs_program *out);
+static enum sgx535_fs_status fixture_link(const struct sgx535_fs_program *body,
+                                          const struct sgx535_fs_epilogue_key *key,
+                                          struct sgx535_fs_variant *out);
+static void *fixture_malloc(size_t bytes);
+static void fixture_free(void *p);
+#define sgx535_fs_compile fixture_compile
+#define sgx535_fs_link fixture_link
+#define malloc fixture_malloc
+#define free fixture_free
+#include "poulsback_fragment.c"
+#undef sgx535_fs_compile
+#undef sgx535_fs_link
+#undef malloc
+#undef free
+#include "nir_builder.h"
+
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #x);                  \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
+
+/* Compiles by key alpha_dead; what to refuse. */
+static unsigned compiles[2];
+static bool refuse_body, refuse_dead_body, refuse_dead_link, refuse_dead_memory,
+    refuse_variant_memory;
+/* the last alpha-dead program compiled */
+static const struct sgx535_fs_program *dead_program;
+
+static enum sgx535_fs_status fixture_compile(const struct sgx535_fs_instruction *ir, uint32_t count,
+                                             const struct sgx535_fs_key *key,
+                                             struct sgx535_fs_program *out)
+{
+    const enum sgx535_fs_status status = sgx535_fs_compile(ir, count, key, out);
+    compiles[key->alpha_dead]++;
+    if (key->alpha_dead)
+        dead_program = out;
+    if (key->alpha_dead ? !refuse_dead_body : !refuse_body)
+        return status;
+    out->reason = "the fixture";
+    return SGX535_FS_ERR_LIMIT;
+}
+static enum sgx535_fs_status fixture_link(const struct sgx535_fs_program *body,
+                                          const struct sgx535_fs_epilogue_key *key,
+                                          struct sgx535_fs_variant *out)
+{
+    const enum sgx535_fs_status status = sgx535_fs_link(body, key, out);
+    if (!refuse_dead_link || body != dead_program)
+        return status;
+    out->reason = "the fixture";
+    return SGX535_FS_ERR_UNSUPPORTED;
+}
+/* the forms without the alpha that are allocated */
+static void *forms[2 * BODIES];
+static unsigned form_count;
+static void *fixture_malloc(size_t bytes)
+{
+    if ((refuse_dead_memory && bytes == sizeof(struct body)) ||
+        (refuse_variant_memory && bytes == sizeof(struct variant)))
+        return NULL;
+    void *p = malloc(bytes);
+    if (p && bytes == sizeof(struct body)) {
+        CHECK(form_count < ARRAY_SIZE(forms));
+        forms[form_count++] = p;
+    }
+    return p;
+}
+static void fixture_free(void *p)
+{
+    for (unsigned i = 0; p && i < form_count; i++)
+        if (forms[i] == p) {
+            forms[i] = forms[--form_count];
+            break;
+        }
+    free(p);
+}
+/* Every form allocated is one that a body of F keeps. */
+static void check_forms(const struct poulsback_fragment *f)
+{
+    unsigned kept = 0;
+    for (unsigned i = 0; i < BODIES; i++)
+        kept += f->body[i].dead != NULL;
+    CHECK(form_count == kept);
+}
+static void destroy(struct poulsback_fragment *f)
+{
+    check_forms(f);
+    poulsback_fragment_destroy(f);
+    CHECK(!form_count);
+}
+
+enum program {
+    REPLACE,    /* a texel */
+    MODULATE,   /* a texel x a uniform colour: in range a byte form, no shorter without its alpha */
+    COL0,       /* a texel x COL0, which may iterate packed */
+    DITHER,     /* a video player's output: shorter without its alpha */
+    FULLBRIGHT, /* two texels x 2 plus a third, a uniform alpha: bytes only without the alpha */
+    TINT,       /* F32 products of each channel: shorter without its alpha, a body per +0.0 */
+    KILL,       /* MODULATE that discards by the texel's alpha */
+    LIT,        /* a texel x COL0, a sum in its alpha: packed COL0 only without the alpha */
+    COLUMN,     /* a texel x gl_FragCoord.x: a body for a target at another window column */
+    PROGRAMS
+};
+static nir_def *texel(nir_builder *b, nir_def *uv, unsigned unit)
+{
+    nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
+    tex->op = nir_texop_tex;
+    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    tex->coord_components = 2;
+    tex->dest_type = nir_type_float32;
+    tex->texture_index = tex->sampler_index = unit;
+    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+    nir_def_init(&tex->instr, &tex->def, 4, 32);
+    nir_builder_instr_insert(b, &tex->instr);
+    return &tex->def;
+}
+static nir_def *varying(nir_builder *b, unsigned components, unsigned location)
+{
+    nir_def *bary = nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    return nir_load_interpolated_input(b, components, 32, bary, nir_imm_int(b, 0),
+                                       .dest_type = nir_type_float32,
+                                       .io_semantics = {.location = location, .num_slots = 1});
+}
+static struct poulsback_fragment *create(enum program program)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "bodies");
+    nir_def *zero = nir_imm_int(&b, 0), *uv = varying(&b, 2, VARYING_SLOT_TEX0), *out;
+    nir_def *colour = program == COL0 || program == LIT
+                          ? varying(&b, 4, VARYING_SLOT_COL0)
+                          : nir_load_uniform(&b, 4, 32, zero, .base = 4, .range = 4,
+                                             .dest_type = nir_type_float32);
+    nir_def *t0 = texel(&b, uv, 0);
+    switch (program) {
+    case REPLACE:
+        out = t0;
+        break;
+    case DITHER: {
+        nir_def *t = nir_fadd_imm(&b, nir_channel(&b, texel(&b, uv, 1), 0), 1.0 / 8192.0);
+        nir_def *c = nir_vector_insert_imm(&b, t0, nir_imm_float(&b, 1.0f), 3);
+        out = nir_fadd(&b, nir_fmul_imm(&b, c, 255.0), nir_replicate(&b, t, 4));
+        out = nir_fmul_imm(&b, nir_ffloor(&b, out), 1.0 / 255.0);
+        break;
+    }
+    case FULLBRIGHT: {
+        nir_def *lit = nir_fmul_imm(&b, nir_fmul(&b, t0, texel(&b, uv, 1)), 2.0);
+        out = nir_fadd(&b, nir_fsat(&b, lit), texel(&b, uv, 2));
+        out = nir_vector_insert_imm(&b, nir_fsat(&b, out), nir_channel(&b, colour, 3), 3);
+        break;
+    }
+    case TINT:
+        out = nir_ffma(&b, nir_replicate(&b, nir_channel(&b, t0, 1), 4), colour,
+                       nir_fmul_imm(&b, t0, 0.375));
+        break;
+    case LIT: {
+        nir_def *alpha =
+            nir_load_uniform(&b, 1, 32, zero, .base = 7, .range = 1, .dest_type = nir_type_float32);
+        out = nir_fmul(&b, t0, colour);
+        alpha = nir_fadd(&b, nir_channel(&b, out, 3), alpha);
+        out = nir_vector_insert_imm(&b, out, nir_fmul_imm(&b, alpha, 0.3), 3);
+        break;
+    }
+    case COLUMN:
+        out = nir_fmul(&b, t0,
+                       nir_fmul_imm(&b, nir_channel(&b, nir_load_frag_coord(&b), 0), 1.0 / 1024.0));
+        break;
+    default:
+        if (program == KILL)
+            nir_terminate_if(&b, nir_flt_imm(&b, nir_channel(&b, t0, 3), 0.5));
+        out = nir_fmul(&b, t0, colour);
+        break;
+    }
+    nir_store_output(&b, out, zero, .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "bodies");
+    const char *why = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &why);
+    ralloc_free(b.shader);
+    CHECK(f && !why);
+    return f;
+}
+
+/* A draw's state: a target and epilogue, and a colour whose +0.0 channels choose the body. */
+enum epilogue {
+    BGRA8,
+    RGB8,
+    RGB_MASK,
+    ALPHA_MASK, /* an A8 target's */
+    NO_COLOUR,
+    NO_COLOUR_QUERY,
+    BLEND,
+    BLEND_NOTHING, /* ZERO, ONE */
+    LOGIC,
+    LOGIC_NOOP,
+    ALPHA_TEST,
+    ALPHA_ALWAYS, /* a test that is dropped: the alpha is dead */
+    SWAP_RB,
+    FLAT,
+    UNCLAMPED,
+    STENCIL_PT,
+    WINDOW_X,   /* a target at window column 512 */
+    UNIT1_FORM, /* unit 1's channels in another order */
+    EPILOGUES
+};
+#define COLOURS 6u
+#define STATES (EPILOGUES * COLOURS)
+struct draw {
+    float cb[8];
+    struct poulsback_fragment_texture texture, reordered;
+    struct poulsback_fragment_state state;
+};
+static const struct poulsback_fragment_state *state(struct draw *d, unsigned epilogue,
+                                                    unsigned colour)
+{
+    static const float colours[COLOURS][4] = {
+        {1.0f, 0.5f, 0.25f, 0.75f}, {0.0f, 0.5f, 0.25f, 1.0f}, {0.5f, 0.0f, 0.25f, 1.0f},
+        {0.5f, 0.25f, 0.0f, 1.0f},  {0.0f, 0.0f, 0.5f, 0.0f},  {0.5f, 1.5f, 0.25f, 1.0f}};
+    struct poulsback_fragment_state *s = &d->state;
+    memset(d, 0, sizeof(*d));
+    memcpy(d->cb + 4, colours[colour], sizeof(colours[colour]));
+    d->texture = (struct poulsback_fragment_texture){
+        .words = {0x11221122u, 0x22332233u, 0x33443344u}, .width = 32, .height = 32, .handle = 77};
+    d->reordered = d->texture;
+    memcpy(d->reordered.form.swizzle, (const uint8_t[4]){3, 2, 1, 4}, 4); /* B G R A */
+    *s = (struct poulsback_fragment_state){
+        .height = 64,
+        .clamped = epilogue != UNCLAMPED,
+        .flat = epilogue == FLAT,
+        .swap_rb = epilogue == SWAP_RB,
+        .frag_x = epilogue == WINDOW_X ? 512 : 0,
+        .key = {.target = epilogue == BGRA8 || epilogue == RGB_MASK || epilogue == ALPHA_MASK
+                              ? SGX535_FS_TARGET_B8G8R8A8
+                              : SGX535_FS_TARGET_RGB8,
+                .colormask = 15},
+        .feedback = {.depth_func = 7, .stencil_func = 7, .back_func = 7, .alpha_func = 7},
+        .cb0 = d->cb,
+        .bytes = sizeof(d->cb),
+        .texture = {&d->texture, &d->texture, &d->texture}};
+    switch (epilogue) {
+    case RGB_MASK:
+        s->key.colormask = 7;
+        break;
+    case ALPHA_MASK:
+        s->key.colormask = 8;
+        break;
+    case NO_COLOUR:
+    case NO_COLOUR_QUERY:
+        s->key.colormask = 0, s->key.keep_tag = epilogue == NO_COLOUR_QUERY;
+        break;
+    case BLEND:
+    case BLEND_NOTHING:
+        s->key.blend = 1;
+        s->key.rgb_src = s->key.alpha_src =
+            epilogue == BLEND ? SGX535_FS_SRC_ALPHA : SGX535_FS_ZERO;
+        s->key.rgb_dst = s->key.alpha_dst =
+            epilogue == BLEND ? SGX535_FS_ONE_MINUS_SRC_ALPHA : SGX535_FS_ONE;
+        break;
+    case LOGIC:
+    case LOGIC_NOOP:
+        s->key.logic = 1, s->key.logic_op = epilogue == LOGIC ? 6 : 5;
+        break;
+    case ALPHA_TEST:
+        s->feedback.alpha_func = 4, s->feedback.alpha_ref = 128;
+        s->key.alpha_test = 1;
+        break;
+    case ALPHA_ALWAYS:
+        s->key.alpha_test = 1;
+        break;
+    case STENCIL_PT:
+        s->key.stencil_pt = 1;
+        break;
+    case UNIT1_FORM:
+        s->texture[1] = &d->reordered;
+        break;
+    default:
+        break;
+    }
+    s->isp.colormask = s->key.colormask;
+    return s;
+}
+
+struct want {
+    bool drawn, dead, bytes, packed; /* DEAD: without the alpha, there in BYTES or COL0 PACKED */
+    struct sgx535_fs_variant linked;
+};
+/* What PROGRAM must draw with in S, worked out on a program object of its own: both forms compiled,
+ * the rule applied, the form linked. */
+static void want(enum program program, const struct poulsback_fragment_state *s, struct want *w)
+{
+    static struct body whole, dead;
+    struct poulsback_fragment *f = create(program);
+    struct poulsback_fragment_state copy;
+    const struct poulsback_fragment_state *t = tested_state(f, s, &copy);
+    const struct sgx535_fs_epilogue_key *key = &t->key;
+    const char *why = NULL;
+    bool fit;
+    poulsback_fragment_draw(f, s, &why);
+    CHECK(f->body[0].id && !f->body[1].id);
+    whole = f->body[0];
+    memset(whole.sampler, 0, sizeof(whole.sampler));
+    for (unsigned u = 0; u < 3; u++)
+        if (f->ir.sampler_mask >> u & 1u)
+            whole.sampler[u] = s->texture[u]->form;
+    body_build(f, &whole);
+    dead = whole;
+    dead.alpha_dead = true;
+    body_build(f, &dead);
+    CHECK(!whole.refusal && !dead.refusal);
+    const bool reads_alpha = key->alpha_test || key->blend || key->logic || key->stencil_pt ||
+                             (key->target != SGX535_FS_TARGET_RGB8 && key->colormask & 8u);
+    const bool shorter = dead.program.instruction_count < whole.program.instruction_count;
+    w->dead = !reads_alpha &&
+              (whole.program.alpha_dead_bytes ||
+               (whole.program.alpha_values && shorter && !sgx535_fs_epilogue_no_color(key)));
+    w->bytes = w->dead && whole.program.alpha_dead_bytes;
+    w->packed = w->dead && dead.packed && !whole.packed;
+    w->drawn = !link_variant(w->dead ? &dead : &whole, key, &w->linked, &fit);
+    poulsback_fragment_destroy(f);
+}
+static bool linked_same(const struct sgx535_fs_variant *a, const struct sgx535_fs_variant *b)
+{
+    bool same = a->instruction_count == b->instruction_count && a->temps == b->temps &&
+                a->primary == b->primary && a->iteration_count == b->iteration_count &&
+                a->constant_count == b->constant_count && a->pass_type == b->pass_type &&
+                a->phase2 == b->phase2 && a->colormask == b->colormask &&
+                a->no_color == b->no_color && a->stencil_pt == b->stencil_pt &&
+                !memcmp(a->words, b->words, a->instruction_count * 8u);
+    for (uint32_t i = 0; same && i < a->iteration_count; i++)
+        same = a->iteration[i].douti == b->iteration[i].douti &&
+               a->iteration[i].texture == b->iteration[i].texture &&
+               a->iteration[i].sampler == b->iteration[i].sampler;
+    for (uint32_t c = 0; same && c < a->constant_count; c++)
+        same = a->constant[c].kind == b->constant[c].kind &&
+               a->constant[c].value == b->constant[c].value;
+    return same;
+}
+
+/* One search of the body slots and one of the variants, or none for the last draw's state; the next
+ * search begins at the variant drawn. */
+static void draw_check(struct poulsback_fragment *f, const struct poulsback_fragment_state *s,
+                       const struct want *w)
+{
+    const uint64_t uses = f->uses;
+    const char *why = NULL;
+    const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, s, &why);
+    CHECK((bound != NULL) == w->drawn && (bound || why));
+    CHECK(!bound || (linked_same(f->last_variant, &w->linked) && f->last_valid));
+    CHECK(!bound || f->last_variant == &f->variant[f->variant_at]->linked);
+    const struct body *at = &f->body[f->body_at];
+    for (unsigned i = 0; i < BODIES; i++)
+        CHECK(f->body[i].used <= at->used);
+    CHECK(!bound || f->variant[f->variant_at]->body == (w->dead ? at->dead : at)->id);
+    CHECK(f->uses - uses == 2u || f->uses == uses);
+    check_forms(f);
+}
+
+static void shuffled_draws(void)
+{
+    struct want *w = malloc(STATES * sizeof(*w));
+    unsigned draws = 0, dead = 0, bytes = 0, packed = 0;
+    CHECK(w);
+    for (unsigned program = 0; program < PROGRAMS; program++) {
+        struct poulsback_fragment *f = create(program);
+        struct draw d;
+        unsigned taken = 0;
+        for (unsigned n = 0; n < STATES; n++) {
+            want(program, state(&d, n / COLOURS, n % COLOURS), &w[n]);
+            taken += w[n].dead;
+        }
+        CHECK((program != DITHER && program != FULLBRIGHT && program != TINT) || taken);
+        /* any state after any other, and spells of five states whose bodies may all stay */
+        uint32_t r = 1;
+        for (unsigned n = 0; n < 2000; n++) {
+            r = r * 1103515245u + 12345u;
+            const unsigned pick = r >> 16 & 0x7fffu,
+                           at = (n % 200 < 100 ? pick : n / 200 * 7 + pick % 5) % STATES;
+            draw_check(f, state(&d, at / COLOURS, at % COLOURS), &w[at]);
+            draws++, dead += w[at].dead, bytes += w[at].bytes, packed += w[at].packed;
+        }
+        destroy(f);
+    }
+    free(w);
+    CHECK(dead && bytes && packed);
+    printf("shuffled draws: %u, %u of them without the alpha\n", draws, dead);
+}
+
+/* As many bodies as there are slots, drawn in turn on a target without alpha: each compiled in the
+ * first round, with its form without the alpha, and never again, whether that form is taken (TINT)
+ * or not (MODULATE). */
+static void rounds_without_compiles(void)
+{
+    static const enum program programs[] = {MODULATE, TINT};
+    for (unsigned p = 0; p < 2; p++) {
+        struct poulsback_fragment *f = create(programs[p]);
+        for (unsigned round = 0; round < 10; round++)
+            for (unsigned colour = 0; colour < BODIES; colour++) {
+                struct draw d;
+                const char *why = NULL;
+                const unsigned before[2] = {compiles[0], compiles[1]};
+                const uint64_t uses = f->uses;
+                CHECK(poulsback_fragment_draw(f, state(&d, RGB8, colour), &why) && !why);
+                CHECK(f->uses - uses == 2u);
+                CHECK((compiles[0] == before[0]) == (round != 0) &&
+                      (compiles[1] == before[1]) == (round != 0));
+            }
+        for (unsigned i = 0; i < BODIES; i++)
+            CHECK(f->body[i].id && f->body[i].dead_tried && !f->body[i].dead == !p);
+        /* the same body for another form of a unit the program does not sample */
+        const unsigned before = compiles[0];
+        const uint32_t at = f->body_at;
+        struct draw d;
+        const char *why = NULL;
+        CHECK(poulsback_fragment_draw(f, state(&d, UNIT1_FORM, BODIES - 1u), &why) && !why);
+        CHECK(compiles[0] == before && f->body_at == at);
+        destroy(f);
+    }
+    puts("as many bodies as slots in turn: compiled in the first round only");
+}
+
+/* What the form without the alpha may refuse: its body for good, its link per epilogue, its memory
+ * until there is some. The draw takes the whole body then. */
+static void refused_forms(void)
+{
+    enum { BODY, LINK, MEMORY };
+    for (unsigned form = BODY; form <= MEMORY; form++) {
+        struct poulsback_fragment *f = create(DITHER);
+        struct draw d;
+        const char *why = NULL;
+        refuse_dead_body = form == BODY, refuse_dead_link = form == LINK;
+        refuse_dead_memory = form == MEMORY;
+        const unsigned before = compiles[1];
+        uint32_t count = 0;
+        for (unsigned n = 0; n < 6; n++) {
+            const struct poulsback_frame_fragment *bound =
+                poulsback_fragment_draw(f, state(&d, n & 1u ? RGB_MASK : RGB8, 0), &why);
+            CHECK(bound && !why && !f->body[1].id && f->last_valid == (form != MEMORY));
+            count = n & 1u ? count : bound->instruction_count;
+        }
+        CHECK(compiles[1] - before == (form == MEMORY ? 0u : 1u));
+        CHECK(!f->body[0].dead == (form != LINK) && f->body[0].dead_tried == (form != MEMORY));
+        refuse_dead_body = refuse_dead_link = refuse_dead_memory = false;
+        const struct poulsback_frame_fragment *bound =
+            poulsback_fragment_draw(f, state(&d, RGB8, 0), &why);
+        CHECK(bound && !why);
+        CHECK(form == MEMORY ? bound->instruction_count < count
+                             : bound->instruction_count == count);
+        destroy(f);
+    }
+    puts("refused forms: the whole body drawn, a refusal asked for once");
+}
+
+/* A whole body drawn for want of memory, first for its form without the alpha and then for that
+ * form's variant, is no answer for the next draw of the same state: it takes the form as soon as
+ * there is memory. */
+static void without_memory(void)
+{
+    struct poulsback_fragment *f = create(DITHER);
+    struct draw d;
+    const char *why = NULL;
+    uint32_t whole = 0;
+    for (unsigned n = 0; n < 6; n++) {
+        refuse_dead_memory = n < 2, refuse_variant_memory = n == 2 || n == 3;
+        const struct poulsback_frame_fragment *bound =
+            poulsback_fragment_draw(f, state(&d, RGB8, 0), &why);
+        CHECK(bound && !why);
+        whole = n ? whole : bound->instruction_count;
+        CHECK(n < 4 ? bound->instruction_count == whole : bound->instruction_count < whole);
+        CHECK(f->body[0].dead_tried == (n >= 2) && f->last_valid == (n >= 4));
+    }
+    destroy(f);
+    puts("without memory: the form taken as soon as there is some");
+}
+
+/* A refused body refuses the draw; its form without the alpha is not asked for. */
+static void refused_body(void)
+{
+    struct poulsback_fragment *f = create(FULLBRIGHT);
+    struct draw d;
+    const unsigned before = compiles[1];
+    refuse_body = true;
+    for (unsigned n = 0; n < 2; n++) {
+        const char *why = NULL;
+        CHECK(!poulsback_fragment_draw(f, state(&d, RGB8, 0), &why) && why);
+    }
+    refuse_body = false;
+    CHECK(compiles[1] == before && !f->body[0].dead_tried);
+    destroy(f);
+    puts("refused body: no form asked for");
+}
+
+/* A new body and a new variant take the slot not drawn with for longest: here the second filled,
+ * after the first has been drawn with again. */
+static void oldest_slot(void)
+{
+    struct poulsback_fragment *f = create(TINT);
+    struct draw d;
+    const char *why = NULL;
+    uint64_t id[VARIANTS];
+    const struct variant *drawn[VARIANTS];
+    for (unsigned colour = 0; colour < BODIES; colour++) {
+        CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, colour), &why) && !why);
+        id[colour] = f->body[colour].id;
+    }
+    CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, 0), &why) && !why);
+    CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, BODIES), &why) && !why);
+    for (unsigned i = 0; i < BODIES; i++)
+        CHECK((f->body[i].id == id[i]) == (i != 1));
+    destroy(f);
+
+    /* a variant for each colour mask with alpha, with and without blend, then one more */
+    f = create(REPLACE);
+    for (unsigned n = 0; n < VARIANTS + 2u; n++) {
+        const unsigned at = n == VARIANTS ? 0 : n;
+        state(&d, at < 8 ? BGRA8 : at < VARIANTS ? BLEND : ALPHA_TEST, 0);
+        d.state.key.target = SGX535_FS_TARGET_B8G8R8A8;
+        d.state.isp.colormask = d.state.key.colormask = (uint8_t)(8u + at % 8u);
+        CHECK(poulsback_fragment_draw(f, &d.state, &why) && !why);
+        for (unsigned i = 0; n < VARIANTS && i < VARIANTS; i++)
+            if (f->variant[i] && f->last_variant == &f->variant[i]->linked)
+                drawn[n] = f->variant[i], id[n] = drawn[n]->id;
+    }
+    for (unsigned i = 0; i < VARIANTS; i++)
+        CHECK((drawn[i]->id == id[i]) == (i != 1));
+    destroy(f);
+    puts("a full cache: the slot not drawn with for longest is taken");
+}
+
+/* A body pushed out of its slot between two draws takes its form with it: both are made again,
+ * under new ids that no older variant bears. */
+static void evicted_form(void)
+{
+    static struct want w;
+    struct poulsback_fragment *f = create(TINT);
+    struct draw d;
+    const char *why = NULL;
+    want(TINT, state(&d, RGB8, 0), &w);
+    CHECK(w.dead);
+    draw_check(f, state(&d, RGB8, 0), &w);
+    CHECK(f->body[0].dead);
+    const uint64_t whole = f->body[0].id, dead = f->body[0].dead->id;
+    for (unsigned colour = 1; colour <= BODIES; colour++)
+        CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, colour), &why) && !why);
+    /* the slot's new body has not been asked for its form */
+    CHECK(f->body[0].id != whole && !f->body[0].dead && !f->body[0].dead_tried);
+    const unsigned before = compiles[1];
+    draw_check(f, state(&d, RGB8, 0), &w);
+    CHECK(compiles[1] > before);
+    for (unsigned i = 0; i < BODIES; i++)
+        CHECK(f->body[i].id != whole && f->body[i].id != dead &&
+              (!f->body[i].dead || f->body[i].dead->id != dead));
+    destroy(f);
+    puts("evicted form: made again with its body");
+}
+
+int main(void)
+{
+    shuffled_draws();
+    rounds_without_compiles();
+    refused_forms();
+    without_memory();
+    refused_body();
+    evicted_form();
+    oldest_slot();
+    return 0;
+}

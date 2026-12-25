@@ -226,7 +226,7 @@ int poulsback_resource_shadow_retire(struct pipe_resource *, struct poulsback_ws
 /* A POT copy of an NPOT stride chain, each level resampled, or of a one-level POT stride image or
  * texture. *OUT is a reference the caller drops with poulsback_ws_image_unref; *OUT_GEN changes
  * with the shadow's storage. Texels written since the last call are refreshed first, on the CPU.
- * -EOPNOTSUPP: no shadow. */
+ * -EOPNOTSUPP: no shadow. -EAGAIN: no memory for one now, as for the copies below. */
 int poulsback_resource_pot_acquire(struct pipe_resource *, struct sgx535_texture_layout *out_layout,
                                    uint64_t *out_gen, struct poulsback_ws_image **);
 /* The POT chain with each level copied unscaled into its level's top-left corner and its edge

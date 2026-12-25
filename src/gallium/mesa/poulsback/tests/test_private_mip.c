@@ -1945,6 +1945,21 @@ static void wide_depth(int fd)
     printf("Wide window depth: metadata only, its planes refused\n");
 }
 
+/* A form with levels of any kind is copied with them. */
+static void texture_bytes(void)
+{
+    struct poulsback_fragment_texture t = {0};
+    uint8_t *const counts[] = {&t.form.stride_levels, &t.form.volume_levels, &t.form.depth_levels,
+                               &t.form.padded_levels};
+    CHECK(poulsback_fragment_texture_bytes(&t) ==
+          offsetof(struct poulsback_fragment_texture, level_words));
+    for (unsigned k = 0; k < ARRAY_SIZE(counts); k++) {
+        *counts[k] = 1;
+        CHECK(poulsback_fragment_texture_bytes(&t) == sizeof(t));
+        *counts[k] = 0;
+    }
+}
+
 /* A sampler's LOD bias (the texture's plus the unit's, which Mesa quantizes
  * but never clamps) reaches the word clamped to +-the screen's cap; the cap is
  * the screen's published one (test_loader.c ties it to the word's field). */
@@ -1999,6 +2014,17 @@ static void lod_bias_clamp(int fd)
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                   &capture));
         CHECK((sample.words[0] >> 21 & 63u) == field[k]);
+        CHECK(!poulsback_context_texture_capture_release(&capture));
+        /* the unit's kept words, into memory with other contents: a form without levels of its own
+         * is written up to them, and no further */
+        struct poulsback_fragment_texture again;
+        const size_t bytes_of = poulsback_fragment_texture_bytes(&sample);
+        memset(&again, 0xa5, sizeof(again));
+        capture = (struct poulsback_texture_capture){0};
+        CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &again, &why,
+                                                  &capture));
+        CHECK(bytes_of == offsetof(struct poulsback_fragment_texture, level_words) &&
+              !memcmp(&again, &sample, bytes_of) && again.level_words[0][0][0] == 0xa5a5a5a5u);
         CHECK(!poulsback_context_texture_capture_release(&capture));
         CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
         pipe_sampler_view_reference(&view, NULL);
@@ -2101,6 +2127,101 @@ static void color_lod_views(int fd)
     CHECK(!live_bytes && !poulsback_resource_domain_destroy(domain));
 }
 
+/* Kept words answer only for the same key: with one part of a texture's entry changed, and false
+ * words in it, the words are made anew; with none changed the false words are taken. */
+static void texture_words_key(int fd)
+{
+#define PART(field) offsetof(struct poulsback_texture_cache_entry, field)
+    static const size_t parts[] = {
+        PART(valid),
+        PART(kept.box),
+        PART(resource_serial),
+        PART(key.resource),
+        PART(key.target),
+        PART(key.format),
+        PART(key.first_level),
+        PART(key.last_level),
+        PART(key.first_layer),
+        PART(key.last_layer),
+        PART(key.swizzle[0]),
+        PART(key.swizzle[3]),
+        PART(key.sampler),
+        PART(key.sampler.lod_bias),
+        PART(key.sampler.min_lod),
+        PART(key.sampler.max_lod),
+    };
+#undef PART
+    struct pipe_screen screen = {.caps = {.max_texture_lod_bias = 3.875f}};
+    struct poulsback_resource_domain *domain;
+    const struct pipe_resource description = {.target = PIPE_TEXTURE_2D,
+                                              .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                              .width0 = 32,
+                                              .height0 = 32,
+                                              .depth0 = 1,
+                                              .array_size = 1,
+                                              .last_level = 2,
+                                              .bind = PIPE_BIND_SAMPLER_VIEW};
+    const struct pipe_sampler_state sampler = {.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                               .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                               .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                               .min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST,
+                                               .max_lod = 8};
+    const struct pipe_sampler_view d = {.target = PIPE_TEXTURE_2D,
+                                        .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                        .u.tex = {.last_level = 2},
+                                        .swizzle_r = PIPE_SWIZZLE_X,
+                                        .swizzle_g = PIPE_SWIZZLE_Y,
+                                        .swizzle_b = PIPE_SWIZZLE_Z,
+                                        .swizzle_a = PIPE_SWIZZLE_W};
+    struct sgx535_texture_layout layout;
+    uint32_t bytes;
+    CHECK(poulsback_texture_layout(&description, &layout) &&
+          poulsback_texture_storage_bytes(&layout, &bytes));
+    expected_bytes = (bytes + 4095u) & ~UINT64_C(4095);
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    struct pipe_resource *r = screen.resource_create(&screen, &description);
+    CHECK(r);
+    struct poulsback_context c = {
+        .base = {.screen = &screen, .sampler_view_destroy = destroy_sampler_view}};
+    CHECK(!poulsback_sampler_bank_create(&c.base, &c.samplers));
+    void *state = NULL;
+    struct pipe_sampler_view *view = NULL;
+    CHECK(!poulsback_sampler_state_create(c.samplers, &sampler, &state));
+    CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, &state));
+    CHECK(!poulsback_sampler_view_create(c.samplers, r, &d, &view));
+    CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &view));
+
+    struct poulsback_texture_cache_entry *place = NULL, good = {0};
+    for (unsigned i = 0; i <= ARRAY_SIZE(parts) + 1u; i++) {
+        const bool first = !i, same = i == ARRAY_SIZE(parts) + 1u;
+        struct poulsback_texture_cache_entry other = good;
+        struct poulsback_fragment_texture sample = {0};
+        struct poulsback_texture_capture cap = {0};
+        const char *why = NULL;
+        other.kept.t.words[0] ^= 1u;
+        if (!first && !same)
+            ((unsigned char *)&other)[parts[i - 1u]] ^= 1u;
+        if (!first)
+            *place = other;
+        pipe_resource_reference(&c.texture_unit[0].resource, NULL); /* the unit's own words */
+        CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
+                                                  &cap));
+        CHECK(!poulsback_context_texture_capture_release(&cap));
+        for (unsigned k = 0; first && k < POULSBACK_TEXTURE_CACHE_SIZE; k++)
+            if (c.texture_cache[k].valid)
+                place = &c.texture_cache[k], good = *place;
+        CHECK(place && !memcmp(&sample, same ? &other.kept.t : &good.kept.t, sizeof(sample)));
+    }
+    CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
+    pipe_sampler_view_reference(&view, NULL);
+    CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
+    CHECK(!poulsback_sampler_state_delete(c.samplers, state));
+    poulsback_context_texture_units_release(&c);
+    CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
+    screen.resource_destroy(&screen, r);
+    CHECK(!live_bytes && !poulsback_resource_domain_destroy(domain));
+}
+
 /* The fragment unit 0 capture of C, through its caches, is the capture made without them. */
 static void cached_capture_fresh(struct poulsback_context *c)
 {
@@ -2119,6 +2240,86 @@ static void cached_capture_fresh(struct poulsback_context *c)
 }
 
 /* Capture the exact NPOT chain from the PrBoom trace, plus a rebased view. */
+/* One chain at two units through sampler objects, the first nearest and the second filtered: the
+ * second unit's capture replaces the container, for good, between two operations of one draw. The
+ * one that the draw holds is shared with each and keeps its words, its storage and its references. */
+static void held_container(struct poulsback_context *c, const struct pipe_resource *d)
+{
+    struct pipe_resource *r = c->base.screen->resource_create(c->base.screen, d);
+    CHECK(r);
+    struct pipe_sampler_state sampler = {.wrap_s = PIPE_TEX_WRAP_REPEAT,
+                                         .wrap_t = PIPE_TEX_WRAP_REPEAT,
+                                         .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                         .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
+                                         .max_lod = 1000.0f};
+    const struct pipe_sampler_view dview = {.target = PIPE_TEXTURE_2D,
+                                            .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                            .u.tex = {.last_level = d->last_level},
+                                            .swizzle_r = PIPE_SWIZZLE_X,
+                                            .swizzle_g = PIPE_SWIZZLE_Y,
+                                            .swizzle_b = PIPE_SWIZZLE_Z,
+                                            .swizzle_a = PIPE_SWIZZLE_W};
+    struct pipe_sampler_view *view[2] = {NULL};
+    void *state[2] = {NULL};
+    const unsigned live = multi_live;
+    for (unsigned u = 0; u < 2u; u++) {
+        sampler.min_img_filter = sampler.mag_img_filter =
+            u ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+        CHECK(!poulsback_sampler_state_create(c->samplers, &sampler, &state[u]));
+        CHECK(!poulsback_sampler_view_create(c->samplers, r, &dview, &view[u]));
+    }
+    CHECK(!poulsback_sampler_states_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 2, state));
+    CHECK(!poulsback_sampler_views_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 2, 0, view));
+
+    struct poulsback_texture_capture held = {0}, operation = {0};
+    struct poulsback_fragment_texture first[SGX535_FS_MAX_SAMPLERS] = {0},
+                                      now[SGX535_FS_MAX_SAMPLERS] = {0};
+    const char *why = NULL;
+    CHECK(!poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT, 1, 0, first, &why, &held));
+    CHECK(held.count == 1 && held.shadow[0] && first[0].form.apron == SGX535_FS_APRON_CONTAINER);
+    const uint32_t handle = first[0].handle;
+    const uint64_t va = c->texture_unit[0].kept.va;
+    for (unsigned n = 0; n < 2u; n++) { /* two operations */
+        CHECK(!poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT, 2, 0, now, &why,
+                                                  &operation));
+        CHECK(operation.count == 1 && now[1].form.apron != SGX535_FS_APRON_CONTAINER &&
+              operation.image[0] != held.image[0] && now[1].handle != handle);
+        CHECK(!poulsback_context_texture_capture_share(&operation, &held));
+        CHECK(operation.count == 2 && operation.image[1] == held.image[0] &&
+              operation.resource[1] == r && operation.shadow[1] &&
+              operation.shadow_gen[1] == held.shadow_gen[0]);
+        /* an image that the operation has already is not appended again */
+        CHECK(!poulsback_context_texture_capture_share(&operation, &held) && operation.count == 2);
+        CHECK(!poulsback_context_texture_capture_release(&operation) && !operation.count);
+        uint32_t same_handle = 0;
+        uint64_t same_va = 0;
+        CHECK(!poulsback_ws_image_gpu(held.image[0], &same_handle, &same_va) &&
+              same_handle == handle && same_va == va);
+    }
+    /* what an operation would capture by itself has no container any more */
+    CHECK(
+        !poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT, 1, 0, now, &why, &operation));
+    CHECK(now[0].form.apron != SGX535_FS_APRON_CONTAINER);
+    CHECK(!poulsback_context_texture_capture_release(&operation));
+    /* the texture keeps the replaced storage as a spare, which nothing rewrites while the draw
+     * holds it */
+    struct poulsback_ws_image *container = held.image[0];
+    CHECK(multi_live == live + 2u && !poulsback_ws_image_sole(container));
+    CHECK(!poulsback_context_texture_capture_release(&held) && !held.count);
+    CHECK(poulsback_ws_image_sole(container));
+
+    CHECK(!poulsback_sampler_views_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 0, 2, NULL));
+    CHECK(!poulsback_sampler_states_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 2,
+                                         (void *[2]){NULL, NULL}));
+    for (unsigned u = 0; u < 2u; u++) {
+        pipe_sampler_view_reference(&view[u], NULL);
+        CHECK(!poulsback_sampler_state_delete(c->samplers, state[u]));
+    }
+    poulsback_context_texture_units_release(c);
+    pipe_resource_reference(&r, NULL);
+    CHECK(multi_live == live - 1u);
+}
+
 static void stride_mip_linear_capture(int fd)
 {
     struct pipe_screen screen = {.caps = {.max_texture_lod_bias = 3.875f}};
@@ -2152,18 +2353,20 @@ static void stride_mip_linear_capture(int fd)
     poulsback_resource_context_init(&c.base);
     poulsback_context_state_init(&c);
     CHECK(!poulsback_sampler_bank_create(&c.base, &c.samplers));
-    /* scenario 8: a fractional MAX_LOD below the chain's end on the container, run before the
-     * filtered scenarios 6 and 7, which turn the chain's shadow to the resampled one for good */
-    uint32_t whole_clamp = 0;
-    for (unsigned n = 0; n < 9; n++) {
-        const unsigned scenario = n < 6 ? n : n == 6 ? 8 : n - 1;
+    /* scenario 8: a fractional MAX_LOD below the chain's end on the container; 9: the container
+     * under REPEAT on both axes. Both run before the filtered scenarios 6 and 7, which turn the
+     * chain's shadow to the resampled one for good */
+    uint32_t whole_clamp = 0, clamped = 0;
+    for (unsigned n = 0; n < 10; n++) {
+        const unsigned scenario = n < 6 ? n : n < 8 ? n + 2 : n - 2;
         const unsigned first = scenario == 1 || scenario == 7 ? 1 : 0;
         const bool single = scenario >= 2 && scenario <= 5;
         const bool spatial = scenario == 6 || scenario == 7;
         const unsigned native_level = scenario == 3 ? 7 : scenario >= 4 ? 3 : 0;
         const struct pipe_sampler_state sampler = {
-            .wrap_s = scenario == 7 ? PIPE_TEX_WRAP_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-            .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .wrap_s =
+                scenario == 7 || scenario == 9 ? PIPE_TEX_WRAP_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .wrap_t = scenario == 9 ? PIPE_TEX_WRAP_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE,
             .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
             .min_img_filter = spatial ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
             .mag_img_filter = spatial ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
@@ -2217,10 +2420,13 @@ static void stride_mip_linear_capture(int fd)
              * clamps in its constants, none in the words */
             const float lod[4] = {sampler.lod_bias, sampler.min_lod, sampler.max_lod, 3.875f};
             CHECK(!sample.form.stride_mip_linear && !sample.form.linear &&
-                  !sample.form.stride_levels && !sample.form.wrap[0] && !sample.form.wrap[1] &&
+                  !sample.form.stride_levels && !sample.form.wrap[0] &&
+                  /* T's 112 texels lie in 128: USE wraps them */
+                  sample.form.wrap[1] ==
+                      (scenario == 9 ? SGX535_FS_WRAP_REPEAT : SGX535_FS_WRAP_HW) &&
                   sample.form.apron == SGX535_FS_APRON_CONTAINER &&
                   sample.form.container_unit_lod ==
-                      (scenario == 0 ? 3u : 0u) && /* clamps leave it whole */
+                      (scenario == 0 || scenario == 9 ? 3u : 0u) && /* clamps leave it whole */
                   !memcmp(sample.color_lod, lod, sizeof(lod)) &&
                   (sample.words[1] >> 29) == SGX535_TEXTYPE_2D &&
                   sample.words[2] == pot_va + pot_layout.level_offset[first] && capture.shadow[0] &&
@@ -2228,7 +2434,9 @@ static void stride_mip_linear_capture(int fd)
             /* MIPMAPCLAMP (20:17) of the whole chain under a fractional MAX_LOD: USE's lambda
              * clamps it (to 2.5), not a view cut at level 2 */
             if (scenario == 0)
-                whole_clamp = sample.words[0] >> 17 & 15u;
+                whole_clamp = sample.words[0] >> 17 & 15u, clamped = sample.words[0];
+            /* the unit wraps S, whose 128 texels are the level's (REPEAT is mode 0) */
+            CHECK(scenario != 9 || sample.words[0] == (clamped & ~(7u << 6)));
             CHECK(scenario != 8 || (sample.words[0] >> 17 & 15u) == whole_clamp);
         } else {
             /* a filtered read resamples the chain's shadow, for good: its unit LOD a bias of
@@ -2237,6 +2445,36 @@ static void stride_mip_linear_capture(int fd)
                   !sample.form.stride_levels && sample.form.apron != SGX535_FS_APRON_CONTAINER &&
                   (sample.words[1] >> 29) == SGX535_TEXTYPE_2D && capture.shadow[0] &&
                   c.texture_unit[0].kept.shadow && (sample.words[0] >> 21 & 63u) == 31u + first);
+        }
+        /* a draw within one period reads the kept container by the unit's own words: only at the
+         * unit's LOD, for the bound sampler, and never on an axis that USE mirrors */
+        {
+            struct poulsback_sampler_binding bound;
+            CHECK(!poulsback_sampler_binding_peek(c.samplers, MESA_SHADER_FRAGMENT, 0, &bound));
+            const struct poulsback_fragment_texture *kept =
+                poulsback_context_container_kept(&c, &bound);
+            struct poulsback_fragment_texture direct = sample;
+            CHECK((kept != NULL) == (scenario == 0 || scenario == 9));
+            CHECK(poulsback_context_container_direct(&direct) == (!single && !spatial));
+            if (kept) {
+                CHECK(!memcmp(kept, &sample, sizeof(sample)));
+                CHECK(!memcmp(direct.words, sample.words, sizeof(sample.words)) &&
+                      direct.form.apron == SGX535_FS_APRON_NONE &&
+                      !direct.form.container_unit_lod && !direct.form.wrap[0] &&
+                      !direct.form.wrap[1]);
+                bound.sampler.lod_bias = 0.5f;
+                CHECK(!poulsback_context_container_kept(&c, &bound));
+                bound.sampler.lod_bias = 0.0f;
+                CHECK(poulsback_context_container_kept(&c, &bound) == kept);
+                struct poulsback_fragment_texture *entry =
+                    (struct poulsback_fragment_texture *)kept;
+                entry->form.wrap[1] = SGX535_FS_WRAP_MIRRORED;
+                CHECK(!poulsback_context_container_kept(&c, &bound));
+                entry->form.wrap[1] = sample.form.wrap[1];
+                c.container_seen = false;
+                CHECK(!poulsback_context_container_kept(&c, &bound));
+                c.container_seen = true;
+            }
         }
         CHECK(!poulsback_context_texture_capture_release(&capture));
         /* Second capture hits the unit cache on POT before any update. */
@@ -2402,7 +2640,7 @@ static void stride_mip_linear_capture(int fd)
         const struct poulsback_texture_cache_entry entry = c.texture_cache[at];
         cap = (struct poulsback_texture_capture){0};
         pipe_resource_reference(&c.texture_unit[0].resource, NULL);
-        again = (struct poulsback_fragment_texture){0};
+        memset(&again, 0xa5, sizeof(again)); /* every level is written */
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &again, &why,
                                                   &cap));
         CHECK(cap.count == 1 && !memcmp(&again, &sample, sizeof(sample)));
@@ -2516,6 +2754,7 @@ static void stride_mip_linear_capture(int fd)
         poulsback_context_texture_units_release(&c);
         screen.resource_destroy(&screen, npot);
     }
+    held_container(&c, &d);
     poulsback_context_texture_units_release(&c);
     CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
     screen.resource_destroy(&screen, r);
@@ -3616,6 +3855,28 @@ static void apron_shadow(int fd)
         b.resource = ro, b.last_level = 0;
         CHECK(poulsback_context_stride_bias_texture(&b, &bw, &bh) && bw == 32u && bh == 32u &&
               !poulsback_context_bias_texture(&b, &bw, &bh));
+        /* either axis off a power of two takes the NPOT rules, both on one neither */
+        for (unsigned k = 0; k < 2; k++) {
+            one.height0 = k ? 30u : 32u;
+            pipe_resource_reference(&ro, NULL);
+            ro = screen.resource_create(&screen, &one);
+            CHECK(ro);
+            b.resource = ro;
+            b.sampler.wrap_s = b.sampler.wrap_t = PIPE_TEX_WRAP_REPEAT;
+            CHECK(poulsback_context_box_texture(&b, &bw, &bh) == (k == 1u) &&
+                  !poulsback_context_bias_texture(&b, &bw, &bh));
+            b.sampler.wrap_s = b.sampler.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+            CHECK(poulsback_context_bias_texture(&b, &bw, &bh) == (k == 1u) &&
+                  !poulsback_context_box_texture(&b, &bw, &bh));
+            /* one axis of each wrap mode is neither's */
+            for (unsigned s = 0; s < 2; s++) {
+                b.sampler.wrap_s = s ? PIPE_TEX_WRAP_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+                b.sampler.wrap_t = s ? PIPE_TEX_WRAP_CLAMP_TO_EDGE : PIPE_TEX_WRAP_REPEAT;
+                CHECK(!poulsback_context_box_texture(&b, &bw, &bh) &&
+                      !poulsback_context_bias_texture(&b, &bw, &bh));
+            }
+        }
+        CHECK(bw == 32u && bh == 30u);
         pipe_resource_reference(&ro, NULL);
         pipe_resource_reference(&rc, NULL);
         pipe_resource_reference(&rp, NULL);
@@ -7717,6 +7978,130 @@ static void sampled_shadow_fresh(int fd)
            "shadow storage without a wait, the job keeps its bytes; %u updates with %u frames in "
            "flight keep at most %u shadows\n",
            (unsigned)UPDATES, (unsigned)FLIGHT, (unsigned)FLIGHT + 1u);
+}
+
+/* A texture whose copy has no memory is read without it for the rest of that frame, with no other
+ * request for memory, and the next frame's first draw makes the copy: an apron copy, a POT shadow
+ * and an NPOT chain's container, then an apron copy that a job samples when its texture changes.
+ * A chain refused its container alone takes no POT shadow, whose resampled texels would stay; one
+ * that USE cannot read by levels takes it, for its draw would be lost. */
+static void refused_copy_again(int fd)
+{
+    static const struct {
+        uint32_t w, h, last_level;
+        unsigned apron, refusals;
+        enum pipe_format format;
+    } cases[] = {{60, 40, 0, SGX535_FS_APRON_COPY, 100, PIPE_FORMAT_B8G8R8A8_UNORM},
+                 {64, 64, 0, SGX535_FS_APRON_NONE, 100, PIPE_FORMAT_B8G8R8A8_UNORM},
+                 {128, 112, 7, SGX535_FS_APRON_CONTAINER, 100, PIPE_FORMAT_B8G8R8A8_UNORM},
+                 {128, 112, 7, SGX535_FS_APRON_CONTAINER, 1, PIPE_FORMAT_B8G8R8A8_UNORM},
+                 {128, 112, 7, SGX535_FS_APRON_CONTAINER, 1, PIPE_FORMAT_B5G6R5_UNORM}};
+    static uint32_t texels[128 * 112];
+    struct pipe_screen screen = {.caps = {.max_texture_lod_bias = 3.875f}};
+    struct poulsback_resource_domain *domain;
+    struct poulsback_context c = {.base = {.screen = &screen,
+                                           .flush = rename_flush,
+                                           .sampler_view_destroy = destroy_sampler_view}};
+    multi_memory = memfd_create("poulsback-refused-copy", MFD_CLOEXEC);
+    CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 64 << 20));
+    multi_bo = true;
+    multi_next = multi_live = 0;
+    multi_end = 0;
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    poulsback_resource_context_init(&c.base);
+    poulsback_context_state_init(&c);
+    CHECK(!poulsback_sampler_bank_create(&c.base, &c.samplers));
+    c.frame = true;
+    for (unsigned i = 0; i < 128 * 112; i++)
+        texels[i] = 0xff000000u + i;
+    for (unsigned k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        const bool chain = cases[k].last_level != 0;
+        const struct pipe_box all = {
+            .width = (int)cases[k].w, .height = (int)cases[k].h, .depth = 1};
+        const unsigned filter = chain ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+        const struct pipe_sampler_state sampler = {
+            .wrap_s = PIPE_TEX_WRAP_REPEAT,
+            .wrap_t = PIPE_TEX_WRAP_REPEAT,
+            .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .min_img_filter = filter,
+            .mag_img_filter = filter,
+            .min_mip_filter = chain ? PIPE_TEX_MIPFILTER_LINEAR : PIPE_TEX_MIPFILTER_NONE,
+            .max_lod = 8};
+        struct pipe_resource *r = cpu_make(&screen, cases[k].format, cases[k].w, cases[k].h,
+                                           cases[k].last_level, PIPE_BIND_SAMPLER_VIEW);
+        const struct pipe_sampler_view d = {.target = PIPE_TEXTURE_2D,
+                                            .format = r->format,
+                                            .u.tex = {.last_level = r->last_level},
+                                            .swizzle_r = PIPE_SWIZZLE_X,
+                                            .swizzle_g = PIPE_SWIZZLE_Y,
+                                            .swizzle_b = PIPE_SWIZZLE_Z,
+                                            .swizzle_a = PIPE_SWIZZLE_W};
+        struct pipe_sampler_view *view = NULL;
+        void *state = NULL;
+        struct poulsback_fragment_texture without = {0}, again = {0}, with = {0};
+        cpu_write(&c.base, r, 0, &all, texels);
+        CHECK(!poulsback_sampler_state_create(c.samplers, &sampler, &state));
+        CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, &state));
+        CHECK(!poulsback_sampler_view_create(c.samplers, r, &d, &view));
+        CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &view));
+
+        for (unsigned round = 0; round < (cases[k].apron == SGX535_FS_APRON_COPY ? 2u : 1u);
+             round++) {
+            struct poulsback_ws_image *sampled = round ? c.frame_image[0] : NULL;
+            if (round) { /* a job samples the copy, so the write asks for storage of its own */
+                CHECK(sampled && c.frame_texture_count == 1);
+                job_hold(sampled, true);
+                rename_next_frame(&c);
+                texels[0] ^= 0xffu;
+                cpu_write(&c.base, r, 0, &all, texels);
+            }
+            const unsigned before = multi_next;
+            multi_create_refusals = cases[k].refusals;
+            rename_draw(&c, &without);
+            const unsigned left = multi_create_refusals;
+            CHECK(left < cases[k].refusals && without.form.apron == SGX535_FS_APRON_NONE);
+            if (r->format != PIPE_FORMAT_B8G8R8A8_UNORM) {
+                CHECK(multi_next == before + 1u); /* the POT shadow */
+                break;
+            }
+            CHECK(multi_next == before && c.frame_texture_count == 1 &&
+                  poulsback_resource_current_image(r, c.frame_image[0]));
+            /* the frame's other draws read it the same way, from a unit's words or, after another
+             * binding, from the texture's */
+            rename_draw(&c, &again);
+            CHECK(!memcmp(&again, &without, sizeof(again)));
+            pipe_resource_reference(&c.texture_unit[0].resource, NULL);
+            rename_draw(&c, &again);
+            CHECK(!memcmp(&again, &without, sizeof(again)));
+            CHECK(multi_create_refusals == left && c.frame_texture_count == 1);
+
+            multi_create_refusals = 0;
+            rename_next_frame(&c);
+            const unsigned made = multi_next;
+            rename_draw(&c, &with);
+            CHECK(multi_next == made + 1u && with.form.apron == cases[k].apron);
+            CHECK(with.handle != without.handle &&
+                  memcmp(with.words, without.words, sizeof(with.words)));
+            rename_next_frame(&c);
+            memset(&again, 0, sizeof(again)); /* a capture writes only the words a texture has */
+            rename_draw(&c, &again);
+            CHECK(multi_next == made + 1u && !memcmp(&again, &with, sizeof(again)));
+            CHECK(!c.error && !poulsback_resource_domain_error(domain));
+            if (round)
+                job_hold(sampled, false);
+        }
+        rename_next_frame(&c);
+        rename_unbind(&c, &view, state);
+        screen.resource_destroy(&screen, r);
+    }
+    c.frame = false;
+    CHECK(!poulsback_context_textures_release(&c));
+    CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
+    multi_bo = false;
+    CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !close(multi_memory));
+    multi_memory = -1;
+    puts("refused copy: a texture without memory for its copy is read without it until the frame "
+         "ends, the next frame makes the copy");
 }
 
 static uint32_t box_seed = 0x7e57b0c5u;
@@ -14816,7 +15201,9 @@ int main(void)
     twin_views(fd);
     vertex_views(fd);
     vertex_depth_views(fd);
+    texture_bytes();
     lod_bias_clamp(fd);
+    texture_words_key(fd);
     color_lod_views(fd);
     unsubmitted_flush_fence(fd);
     colour_copy_cases(fd);
@@ -14881,6 +15268,7 @@ int main(void)
     cpu_blits(fd);
     sampled_write_rename(fd);
     sampled_shadow_fresh(fd);
+    refused_copy_again(fd);
     sampled_shadow_retire(fd);
     shadow_box_refresh(fd);
     shadow_spares(fd);

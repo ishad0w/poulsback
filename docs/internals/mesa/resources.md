@@ -128,6 +128,11 @@ An attachment must match its resource's level, layer, dimensions (except in a mi
 framebuffer) and effective sample count. Foreign or unsupported surfaces refuse
 before replacing references.
 
+No format has two samples or more. `glRenderbufferStorageMultisample` takes one for a
+colour renderbuffer. A draw to such a target goes out as to one that declares none, also
+with GL's multisampling, which is on by default. Alpha to coverage and to one skip a draw
+to it, by name. A depth buffer that declares a sample is refused when it is made.
+
 Colour and depth attachments of different sizes in one framebuffer ([mixed
 framebuffers](#mixed-framebuffers)) take any of the three depth
 formats, which share the planes. A mipmapped depth level is staged as a level-0
@@ -326,6 +331,17 @@ the shadow, else in a copy of it.
 
 That copy is one memcpy between the two maps, both open at once (one CPU access per image). A POT
 stride image's rows go from its own map into the shadow, with no staging.
+
+A shadow or copy that no memory is found for is not given up for good. Where USE has a form for it
+(below), the draw reads the texture without the copy, and so do the frame's other draws, whose words
+are kept: asking again would read the whole texture through the CPU at each of them. The end of the
+frame drops those words, and the next frame's first draw asks again. A draw without such a form is
+skipped.
+
+A nearest-filtered NPOT chain refused its container is read by its stride levels where USE has that
+form (BGRA8), and takes no POT shadow in its place: one that stands keeps the container away, and
+its texels are resampled. A chain of another format takes the shadow, as its draw would be refused
+without one, and keeps it.
 
 ## Surface and sampler ownership
 
@@ -616,6 +632,50 @@ The view may start above level zero.
 
 Compiler and descriptor limits still apply; other formats and filters are under
 [level selection](#level-selection-on-stride-chains).
+
+##### NPOT chain within one period
+
+The texture unit repeats a container at its power-of-two edge, not at the texture's, so USE wraps
+the coordinate of a REPEAT axis whose size is not a power of two. A draw whose coordinates stay
+within one period has nothing to wrap: the vertex program scales them into the container, and the
+texture unit reads them as it reads any chain, before the fragment program starts.
+
+A draw of filled triangles or points reads a container so when all of these hold:
+
+- each axis clamps or repeats (MIRRORED_REPEAT keeps USE), and the sampler has neither a LOD bias nor
+  LOD clamps that cut the chain;
+- the coordinate is a varying that the vertex program copies from an attribute, and every read of the
+  varying is such a read with the same map;
+- over every vertex that the call can fetch, a REPEAT axis with a size N in a container of P texels
+  runs from a whole number k of periods to at most k + 1, both ends included; on an axis that the
+  unit repeats k is the whole number below the middle of the range, and 0 on one that clamps;
+- |k| P is at most 8192, and no coordinate less k lies farther than 256 texels from zero;
+- no triangle or point has that axis at k + 1 on every vertex, where GL reads the texel at k;
+- the call fetches at most 256 vertices, by at most 1536 indices.
+
+The map of such an axis is `u N / P + (1/128 - k N) / P`, on an axis that the unit repeats `u - k`,
+and on one that clamps `u N / P`. The 1/128 texel is the one USE adds
+([above](#wrap-modes-and-filtering)). An interpolated coordinate may round past either end: below
+the first texel the sampler words clamp, and past the last one the container holds its copy, so the
+end's own texel is read. (A pixel centre exactly at k + 1, on a triangle's edge, also reads the last
+texel, where GL wraps to the first.)
+
+A coordinate that the PDS issues is less exact than one from USE, for a container as for any other
+texture ([HW-TEX-H003](../../re/register.md#hw-tex-h003)). Runs on the GPU fit a perspective
+division good to about 2^-16 of the coordinate, and gradients from coordinates of 14 significant
+bits; both are inferred from the texels and levels read, no document gives them. The error grows
+with the coordinate, not with its fraction. So whole periods come off on every axis that repeats,
+and at 256 texels from zero the coordinate errs by some 1/256 texel and each end of a gradient by at
+most 1/64: at one texel a pixel the level is then within about 1/45 for one axis. Farther out USE
+reads.
+
+The CPU finds the range as for the [texel-centre box](#npot-repeat-inside-the-box), in rows read at
+each call, and the primitives' vertices only where the range ends at k + 1; a context that has read
+no container asks nothing. The call then takes its containers once and holds them for every
+operation it is split into: a filtered read of the same texture at another unit replaces the
+container for good. Where one cannot be taken any more, the wrap stays in USE for the whole call. So
+it does where the program with the unit's own reads is refused: each of them takes an iteration of
+the pixel PDS, while USE reads several units from one.
 
 #### Depth mip chains
 
@@ -1097,10 +1157,10 @@ its varying is a read by such units, all of one size
 - its s and t, or
 - a pair the linker packed into its p and q.
 
-The words and the link are the box route's (straight-line vertex programs only). When
-the biased program does not link, a draw with box units links their bias alone, else
-the unbiased program (`bias_link`). Each biased pair costs at most two vertex
-instructions and two SECONDARY words.
+The words and the link are the box route's (straight-line vertex programs only). When the
+biased program does not link, a draw with box units or containers within one period links
+their words alone, else the unbiased program (`bias_link`). Each biased pair costs at most
+two vertex instructions and two SECONDARY words.
 
 Measured on GMA 500 with images of 32 x 32 to 512 x 512 drawn at 256 x 160, the bias cuts the mean
 error of a magnified or minified POT read against Mesa llvmpipe by a third to a half.
@@ -1184,8 +1244,10 @@ Limits:
   link with the bound vertex program (or a scale dword is past the bound constants), the program
   draws, decided before the draw counts anything; the variant stays refused for that vertex
   program only;
-- when the fragment backend refuses the variant at the call's first operation, the program draws
-  the call and the grouping stays refused (that call's box and bias metrics count twice, once);
+- when the fragment backend refuses the variant before anything of the call is drawn, the
+  program draws the call and the grouping stays refused (that call's box and bias metrics
+  count twice, once); after a drawn part the refusal is that operation's alone, so nothing
+  is drawn twice;
 - a variant whose units do not take the bias keeps their map, as the program would.
 
 The per-unit coordinates and the candidate units are found once per program

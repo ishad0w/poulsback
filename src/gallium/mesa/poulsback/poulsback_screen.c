@@ -210,6 +210,7 @@ static void init_caps(struct pipe_screen *screen)
     c->max_vertex_buffers = SGX535_VERTEX_INPUTS;
     /* copied into the draw stream before the draw returns */
     c->user_vertex_buffers = true;
+    c->ignores_index_bounds = true; /* it scans the indices itself: index_range */
     c->packed_uniforms = true;
     /* ES2 gets them as OES_standard_derivatives (docs/internals/compiler/fragment.md) */
     c->fragment_shader_derivatives = true;

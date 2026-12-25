@@ -1,0 +1,36 @@
+Description: Upstream candidate (driver-agnostic): a driver that never reads a draw's index bounds says so, and st leaves out the scan that finds them for client vertex arrays.
+Forwarded: no
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -927,6 +927,7 @@
+    bool vertex_color_clamped;
+    bool quads_follow_provoking_vertex_convention;
+    bool user_vertex_buffers;
++   bool ignores_index_bounds;
+    bool compute;
+    bool start_instance;
+    bool query_timestamp;
+--- a/src/mesa/state_tracker/st_draw.c
++++ b/src/mesa/state_tracker/st_draw.c
+@@ -168,7 +168,8 @@
+ {
+    struct st_context *st = st_context(ctx);
+ 
+-   if (!st_prepare_index_bounds(ctx, info, indirect, draws, num_draws))
++   if (!st->screen->caps.ignores_index_bounds &&
++       !st_prepare_index_bounds(ctx, info, indirect, draws, num_draws))
+       return;
+ 
+    cso_draw_vbo(st->cso_context, info, drawid_offset, indirect, draws, num_draws);
+--- a/docs/gallium/screen.rst
++++ b/docs/gallium/screen.rst
+@@ -126,6 +126,9 @@
+   buffers.  If not, gallium frontends must upload all data which is not in HW
+   resources.  If user-space buffers are supported, the driver must also still
+   accept HW resource buffers.
++* ``pipe_caps.ignores_index_bounds``: Whether the driver never reads
++  ``pipe_draw_info::min_index`` and ``max_index``.  The frontend then does not
++  scan the indices of a draw with user vertex buffers to find them.
+ * ``pipe_caps.vertex_input_alignment``: This CAP describes a HW
+   limitation.
+   If ``PIPE_VERTEX_INPUT_ALIGNMENT_4BYTE```,

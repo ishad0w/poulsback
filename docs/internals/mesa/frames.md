@@ -214,6 +214,11 @@ A new texture also ends a frame in two cases:
 `texture_room_holds` and `texture_room_deleted` count those ends
 ([run metrics](../../development/diagnostics.md#run-metrics)).
 
+Each draw asks whether the frame holds its textures already. The context keeps, by a
+hash of the image, the place in its list where it put it; the entry there decides, and
+the list is searched only when it is another. The image itself carries no mark, because
+contexts on several threads share it.
+
 ### Frames refused at submission
 
 A frame refused for capacity by `SUBMIT` (nothing queued, after the kernel's own
@@ -523,6 +528,10 @@ clear or foreground objects.
 
 1. The plan accounts for object count, aligned stream/PDS storage, BO references and
    immutable program/template placement.
+   One GPU draw in a frame with draws first asks whether it fits by the most a draw can use, with
+   its programs placed already: then the plan could only agree and is left out. A `POULSBACK_SELFCHECK`
+   build makes the plan as well and refuses the draw where the plan does not fit, needs more or has a
+   program to place.
 2. Preparation reserves those resources, including sampled-background slot owners.
 3. Input emission then uploads and marks storage for the actual batch sequence before
    helpers or foreground are appended.
@@ -1266,6 +1275,9 @@ depth-only clear keeps the stencil the planes hold.
 A plane for a new origin starts from the last whole clears' values, or undefined as a window's
 depth before its first clear; a whole depth-only clear in its first frame clears its pending
 stencil first.
+
+Without memory for the plane of a new origin the draw or clear is refused. The stage, its viewport
+and the bound plane then stay as they were, and the next draw there tries again.
 
 Each origin's depth lives in its own plane; there is no drawable-sized depth to load from. Each
 plane records the drawable pixels whose depth, and apart from them whose stencil, its draws and part

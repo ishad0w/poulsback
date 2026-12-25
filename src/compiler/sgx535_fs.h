@@ -279,9 +279,9 @@ struct sgx535_fs_sampler {
     uint8_t volume_levels, volume_filter;
     uint8_t apron; /* enum sgx535_fs_apron */
     /* Container reads. Bit 0: the LOD clamps leave the view whole (min_lod <= 0, max_lod >= its
-     * last level), so an axis pair the unit clamps reads at the unit's own LOD. Bit 1: the
-     * sampler's bias is 0 too, so an implicit read on a USE-wrapped axis gives the unit its
-     * unwrapped coordinates' gradients. */
+     * last level), so an axis pair the unit wraps reads at the unit's own LOD. Bit 1: the
+     * sampler's bias is 0 too, so an implicit read has no bias to add, and one with a USE-wrapped
+     * axis gives the unit its unwrapped coordinates' gradients. */
     uint8_t container_unit_lod;
 };
 /* A 2D texture the unit filters under CLAMP_TO_EDGE on a coordinate USE makes (an iterated one
@@ -293,7 +293,8 @@ enum sgx535_fs_apron {
     SGX535_FS_APRON_COPY,
     SGX535_FS_APRON_BIAS,
     /* An NPOT chain read through its container: each level of N texels unscaled in the corner of a
-     * POT level of P, its edge repeated. Each coordinate is wrapped, then scaled by N/P. USE
+     * POT level of P, its edge repeated. Each coordinate is wrapped, where N is not P (the unit
+     * wraps an axis of N = P), then scaled by N/P. USE
      * computes GL's lambda from the unwrapped coordinates (SGX535_FS_CONSTANT_STRIDE_LOD) except
      * where container_unit_lod allows the unit's LOD or gradients; the unit's LOD is GL's at N to
      * 1/64. Exact at every level whose size is N/2^k. */
@@ -473,8 +474,8 @@ enum sgx535_fs_color_form {
     SGX535_FS_COLOR_FLOAT,       /* color[]: four F32 operands, packed by two PCKU8F32 */
     SGX535_FS_COLOR_WORD,        /* color_word alone: a body of UNORM8 sources and products */
     SGX535_FS_COLOR_PACKED_WORD, /* color[] packed, then color_word with that dword as src[1] */
-    /* color_pre into a temporary, then color_word with it as src[1] (and as src[2] where that is
-     * src[1]'s placeholder too) */
+    /* color_pre into a temporary, then color_word with it as src[1] (and as src[2] unless
+     * color_third) */
     SGX535_FS_COLOR_CHAINED_WORD,
     /* color[k]'s F16 half at byte color_lane[k] (0 or 2), packed by two PCKU8F16 */
     SGX535_FS_COLOR_F16,
@@ -501,6 +502,9 @@ struct sgx535_fs_program {
     struct sgx535_use_instruction color_word;
     /* COLOR_CHAINED_WORD: the SOP2 before color_word, without its destination */
     struct sgx535_use_instruction color_pre;
+    bool color_third;
+    /* bit T: temporary T holds a texel that these instructions read */
+    uint64_t color_temps;
     /* COLOR_CHAINED_WORD at scale 8: color_doubles SOP2s between color_pre and color_word, each
      * adding the temporary before it to itself into another, without sources and destination */
     uint8_t color_doubles;

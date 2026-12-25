@@ -333,8 +333,9 @@ half the rounds of the same draw unpaired.
 The job keeps the sum of its operations' charges, the fragment code outside the loops from
 B / 8 (`SGX535_LOOP_SUMMED`) and always for an unrolled program. An operation that would take
 the sum past `SGX535_LOOP_JOB` (1.0 s) starts another job first (the sum resets as the frame
-closes). The sub-draws of a fragment program with loops, or of an unrolled one, never merge into
-one run.
+closes). A run of sub-draws is charged once, as one operation; the unindexed lists of open calls,
+which need no run, go alone where the code outside the loops is charged. The sub-draws of a
+fragment program with loops, or of an unrolled one, never merge into one run.
 
 Below B / 8 the code outside the loops stays out of the sum: N is the mask's pixels for every
 operation, so summing it would split ordinary frames of many small draws at every few dozen

@@ -430,7 +430,8 @@ static void append_routes(char *line, size_t *used)
            __atomic_load_n(&target_copies, __ATOMIC_RELAXED),
            __atomic_load_n(&target_copy_bytes, __ATOMIC_RELAXED));
     static const char *const box[POULSBACK_METRICS_BOXES] = {
-        "box_taken", "box_program", "box_data", "box_cap", "box_outside", "box_link"};
+        "box_taken",   "box_program", "box_data",    "box_cap",
+        "box_outside", "box_link",    "box_declined"};
     append_counts(line, used, box, boxes, POULSBACK_METRICS_BOXES);
     APPEND(KEY("box_vertices"), __atomic_load_n(&box_vertices, __ATOMIC_RELAXED));
     static const char *const bias[POULSBACK_METRICS_BIASES] = {"bias_vertex", "bias_none",

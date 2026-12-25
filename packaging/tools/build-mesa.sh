@@ -58,6 +58,11 @@ PKG_CONFIG_LIBDIR=/nonexistent PKG_CONFIG_PATH='' python3 -m mesonbuild.mesonmai
     wl-build wayland-protocols --prefix="$deps" --libdir=lib -Dtests=false --wrap-mode=nofallback
 ninja -C wl-build install
 
+# -Doptimization=2 below, in place of the release build's -O3, and what -O2 leaves out
+# (MESA_LOOP_FLAGS in build_targets.py).
+loop_flags=$(python3 -I -B "$targets" mesa-loop-flags)
+export CFLAGS="$CFLAGS $loop_flags" CXXFLAGS="$CXXFLAGS $loop_flags"
+
 # alpine-x86 (lock "mesa_layout": "system"): Alpine packages no libglvnd, so this Mesa
 # replaces the system Mesa set (libGL, libEGL, GLES, libgbm, DRI) with matching sonames.
 # softpipe (no LLVM) is the software fallback without a GMA 500/600 and in QEMU.
@@ -66,7 +71,7 @@ ninja -C wl-build install
 if test "${POULSBACK_MESA_LAYOUT:-glvnd}" = system; then
     export LDFLAGS=-Wl,-Bsymbolic-functions
     python3 -m mesonbuild.mesonmain setup mesa-build mesa-source \
-        --prefix=/usr --libdir=lib --buildtype=release \
+        --prefix=/usr --libdir=lib --buildtype=release -Doptimization=2 \
         -Db_ndebug="$ndebug" -Dpoulsback-selfcheck="$selfcheck" \
         -Dgallium-drivers=poulsback,softpipe '-Dvulkan-drivers=[]' \
         -Dplatforms=x11,wayland -Dlegacy-wayland=bind-wayland-display \
@@ -104,7 +109,7 @@ fi
 # wl_drm global, the only way libva 2.17's Wayland backend learns the DRM device.
 export LDFLAGS=-Wl,-Bsymbolic-functions
 python3 -m mesonbuild.mesonmain setup mesa-build mesa-source \
-    --prefix=/usr --libdir=lib --buildtype=release \
+    --prefix=/usr --libdir=lib --buildtype=release -Doptimization=2 \
     -Db_ndebug="$ndebug" -Dpoulsback-selfcheck="$selfcheck" \
     -Dgallium-drivers=poulsback '-Dvulkan-drivers=[]' \
     -Dplatforms=x11,wayland -Dlegacy-wayland=bind-wayland-display \

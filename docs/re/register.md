@@ -112,6 +112,7 @@ and device.
 | <a id="hw-shader-016--local-memory-words"></a>HW-SHADER-016 | Local-memory load, store and fence words | B | [Compiler](../internals/compiler/vertex.md#local-memory-encoding) |
 | <a id="hw-shader-h002"></a>HW-SHADER-H002 | Local loads in flight and the pipe register | H | [Compiler](../internals/compiler/vertex.md#vertex-ir-local-memory) |
 | <a id="hw-shader-h003"></a>HW-SHADER-H003 | An absolute `stad.skipinv.bpcache` in uniform flow from every pixel instance on both pipes to one dword stores without a fault or hang, and the CPU reads the value through a snooped write-back page after the job's fence | H | [Compiler](../internals/compiler/index.md#truncation-reports) |
+| <a id="hw-shader-h004"></a>HW-SHADER-H004 | A texture read takes its coordinates, LOD and gradients at issue | H | [Compiler](../internals/compiler/fragment.md#fmad-fusion-and-reads) |
 | <a id="hw-raster-006--the-draw-mask-across-a-partial-render"></a>HW-RASTER-006 | Draw mask across a partial render | T | [Native 3D](../hardware/3d.md#stencil-and-the-draw-mask) |
 | <a id="hw-raster-002--vendor-target-state"></a>HW-RASTER-002 | Matched Windows target-state coupling | B | [Native 3D](../hardware/3d.md#geometry-and-raster-conventions) |
 | <a id="hw-raster-003--clipping-and-culling"></a>HW-RASTER-003 | Clipping and culling | T | [Native 3D](../hardware/3d.md#geometry-and-raster-conventions) |
@@ -130,6 +131,7 @@ and device.
 | <a id="hw-tex-h001"></a>HW-TEX-H001 | Padded level and temporary sampler-state behavior | T | [Shaders](../hardware/shaders.md#cube-and-volume-layout) |
 | <a id="hw-tex-007--linear-sub-texel-step"></a>HW-TEX-007 | LINEAR sub-texel step | T | [Shaders](../hardware/shaders.md#linear-sampling-precision) |
 | <a id="hw-tex-h002"></a>HW-TEX-H002 | Fixed-point truncation and coordinate delivery | T | [Shaders](../hardware/shaders.md#linear-sampling-precision) |
+| <a id="hw-tex-h003"></a>HW-TEX-H003 | Precision of the coordinates and gradients that the pixel PDS issues | T | [Resources](../internals/mesa/resources.md#npot-chain-within-one-period) |
 | <a id="hw-depth-h001"></a>HW-DEPTH-H001 | Lossless delivery of native window depth before D24 conversion | T | [Depth evidence](findings/depth-contract.md#selecting-a-pre-d24-observation) |
 | <a id="hw-raster-h002"></a>HW-RASTER-H002 | Iterator precision and PACK rounding | T | [Shaders](../hardware/shaders.md#iterators-and-texture-issues) |
 | <a id="hw-raster-h003"></a>HW-RASTER-H003 | A flat colour-class iteration (DOUTI FLATSHADE vertex 2, USECOLFLOAT) is exact in an MTE Gouraud-shade draw | H | [Draw state](../internals/mesa/draw-state.md#constants-flat-shading-and-ownership) |

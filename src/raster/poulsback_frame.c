@@ -963,8 +963,16 @@ int poulsback_frame_prepare(struct poulsback_frame_writer *w, const struct pouls
     if (!w->open || !in || !count || in != s->items || count != s->item_count ||
         count != s->objects || count > POULSBACK_FRAME_MAX_DRAWS)
         return -EINVAL;
-    if (!poulsback_frame_space_plan(w, s, &planned))
-        return POULSBACK_PREPARE_NO_FIT;
+    uint32_t stream_bytes, gpu_pds_bytes;
+    const bool quick = poulsback_frame_space_quick(w, s, &stream_bytes, &gpu_pds_bytes);
+    if (!quick || POULSBACK_SELFCHECK) {
+        const bool fits = poulsback_frame_space_plan(w, s, &planned);
+        if (POULSBACK_SELFCHECK && quick &&
+            !(fits && poulsback_frame_quick_agrees(w, &planned, stream_bytes, gpu_pds_bytes)))
+            return POULSBACK_REFUSED(-EPROTO);
+        if (!fits)
+            return POULSBACK_PREPARE_NO_FIT;
+    }
     if (w->fs && state_is(w->fs, in[0].shape)) {
         fs = w->fs;
     } else {
@@ -1009,7 +1017,7 @@ int poulsback_frame_prepare(struct poulsback_frame_writer *w, const struct pouls
             i = UINT32_MAX;
         }
     }
-    if (!e)
+    if (!e && !quick)
         e = poulsback_frame_programs_prepare(w, &planned);
     if (!e) {
         w->fs = fs, w->prepared = true, w->prepared_f32 = f32;

@@ -118,6 +118,7 @@ Rasterizer flags:
 | Primitive restart | Not advertised by the screen (`primitive_restart` 0), so no draw carries it. |
 | Line stipple | A line draw with line stipple on has no path: it is skipped as "line stipple", never drawn plain; triangle, quad and polygon draws ignore the flag. |
 | Smooth lines, points, polygons | Drawn aliased. Their smooth flags do not change the emitted state. |
+| Wide lines and points with multisampling on, over a target of one declared sample | Drawn as without multisampling. GL wants rectangular lines and round points there. |
 | Line width | An aliased line is 1 to 16 pixels wide (the screen advertises that range): `gpu_fragment_bind` rounds the rasterizer's `line_width` to the nearest pixel, clamps it, and ISPA 31:28 holds the width minus one; points and triangles keep the field clear. |
 | `GL_POLYGON_STIPPLE` | The opposite of line stipple: polygons only, served by a [program variant](#polygon-stipple), with the depth test on or off. |
 
@@ -148,7 +149,12 @@ Strides and spans:
 
 Compatible adjacent PA slots read directly from the same source BO through
 1–16-word PRIMARY spans, with at most eight descriptors and four moving strides.
-Other wide layouts use 16-byte raw slots in the existing uploader.
+Other wide layouts use 16-byte raw slots in an uploader of the driver's own. Mesa
+holds no reference to a buffer it took from `stream_uploader` until a later hook
+binds it, and a hook before that one may draw the [open calls](#open-calls),
+whose rows must not make that uploader let go of its buffer. The rows' uploader
+holds one 1 MiB buffer from the first upload to the context's end; rows larger
+than that go to a buffer of the draw's own, which is released with the draw.
 
 The driver converts no input values on the CPU. Its canonical PIPE_BUFFER owns up
 to 32MiB for a complete 16-bit input window and is unmapped before GPU use. Every
@@ -189,7 +195,10 @@ Index storage:
 - Ordinary U16/U32 index BOs remain direct when no normalization is required.
 - U8/client indices and converted lists use the frame stream.
 
-The index range a draw is checked by is read when the draw is made. A direct
+The index range a draw is checked by is read when the draw is made. The range an
+application states with `glDrawRangeElements`, which Mesa passes on as valid, is
+not used: it may be wrong. So Mesa's own scan for the same range is left out
+([`index-bounds.patch`](../../development/building.md#mesa)). A direct
 index BO is read by the GPU when the frame renders. The draw marks the bytes it
 reads as written, so a later write of them takes other storage or waits. Only a
 write through an unsynchronised map, the application's own promise, reaches the
@@ -225,11 +234,13 @@ A run is one operation: a refusal refuses all of it. So a vertex fetch past its
 buffer skips the sub-draws of the run before the bad one too, which drawn alone
 would have been drawn. A run with no room after one reclaim, or refused with
 `E2BIG` (no reclaim cures that), goes as its sub-draws, each with its own split.
+A run of [open calls](#open-calls) that holds unindexed lists goes first as those
+lists and the runs between them.
 
 A run charges the TA window one GPU draw and the stream its indices. A frame
 holding runs takes at most 1,086 sub-draws (`POULSBACK_FRAME_WINDOW_DRAWS`, what
-the window bounds a frame without runs to), and the operation that would pass
-that ends the batch first.
+the window takes when each draw has the largest entry), and the operation that
+would pass that ends the batch first.
 
 ### Open calls
 
@@ -260,10 +271,22 @@ A call opens or joins only when all of these hold:
 At most 128 sub-draws wait, and a call that does not fit or join draws the open
 calls first.
 
-In the open calls, a sub-draw that the shared index sequence takes when drawn
-alone is drawn alone, so no sub-draw's index list grows beyond its own. A refused
-sub-draw of the open calls is skipped and counted by its own name; the others are
-drawn. An error that stops the context ends them.
+An unindexed list (`GL_POINTS`, `GL_LINES`, `GL_TRIANGLES`) drawn alone reads the
+shared index sequence and puts no index into the stream. In the open calls such a
+sub-draw joins a run as the others do when it has at most 512 indices
+(`POULSBACK_OPEN_SEQUENCE`), as the copy of a short list is expected to cost less
+than one more hardware draw. Mesa sends a `glBegin` strip or fan of three
+vertices as `GL_TRIANGLES`, so a model of short strips mixes them with real
+strips. A longer list goes alone, with the sequence, and so does every list whose
+fragment code counts toward its job ([splitting a frame into
+jobs](../compiler/index.md#splitting-a-frame-into-jobs)).
+
+A frame with runs holds at most 1,086 sub-draws, one without runs what the TA
+window takes ([writer limits](frames.md#writer-limits)). So a frame of some 1,087
+to 1,480 short lists needs a second batch only when they join.
+
+A refused sub-draw of the open calls is skipped and counted by its own name; the
+others are drawn. An error that stops the context ends them.
 
 With `POULSBACK_SELFCHECK`, a call that joins and the drawing of the open calls
 compare a digest of the bound state with the one taken when they opened and abort
@@ -304,6 +327,14 @@ Such open calls take every vertex-buffer call of the same count of user pointers
 (a game draws each object from its own arrays with the same state). They are
 drawn at the hook as one indexed call from the copies, with bias 0, in the runs
 above. The opening binding stays bound while they are open and the latest after.
+
+The copy takes the low 16 bits of each index and the call's lowest and highest
+index from one reading, so the two agree whatever another thread of the
+application writes meanwhile. A list with an index past 16 bits is read a second
+time, and then all of it comes from that reading. The open calls keep the range
+per sub-draw for the drawing, which reads the copied indices again only when a
+tail makes no whole primitive. With `POULSBACK_SELFCHECK` it always reads them
+and aborts on a difference.
 
 Limits:
 
@@ -402,18 +433,45 @@ colour gives every corner the provoking vertex's colour inputs instead:
     word changes.
 
 - A colour input with stride 0 or a divisor, or bytes equal at every corner of
-  every primitive (a CPU scan of the canonical list), keeps the draw as it was
-  prepared, merged runs included.
+  every primitive, keeps the draw as it was prepared, merged runs included.
+  A sub-draw of at most 64 rows, and no more rows than corners, compares its rows
+  directly, in every draw: where all are equal (one glColor for a polygon) it
+  needs no list and no entry in the flat cache. Else the CPU scans the corners of
+  the canonical list.
+- A sub-draw that the clipper leaves whole is drawn as it was prepared too: no
+  vertex is generated, and FLATSHADE gives each triangle its provoking vertex's
+  colours. The driver finds out from the shape's second draw on, when it is in the
+  flat cache: a streamed shape is gathered, which costs less than bounds that serve
+  one draw. So is one whose rows, from the lowest to the highest, outnumber its
+  corners.
+
+    The CPU knows it for triangles without user clip planes whose position is a
+    matrix of constants times one float input (Mesa's fixed function,
+    `ftransform()`, `gl_ModelViewProjectionMatrix * gl_Vertex`;
+    `sgx535_vertex_nir_position_matrix`): it bounds the rows' positions by a box
+    and by a ball about its centre (a turned wheel's box is far wider than the
+    wheel), keeps both with the shape, and takes their least distance from each of
+    the six planes. The distance is affine in the position, so it is least at a
+    corner of the box and at one point of the ball.
+
+    Each must exceed 1/1024 of the sum of the terms' sizes, far more than the
+    rounding of F32 and of the clipper. The bounds are wider than the shape, so a
+    shape near a plane can be gathered without need, never the other way round.
+
+    A shape that the clipper may cut pays for this and gains nothing: for the test in
+    every draw, and for bounds that are lost with the next write. One that is drawn
+    only a few times from the same bytes costs the CPU about a fifth to a quarter
+    more. To make the bounds later would only move that to a later draw.
 - Points, polygon mode LINE or POINT, and programs whose colours share an input
   with another output (a positional light, a local viewer, a branch on the
   position) keep their own corners: their clipped primitives' colours are
   interpolated (a known failure).
 - The scan, the canonical list and the gathered rows depend only on the draw's
   shape and the bytes of its buffers, so the context keeps them per shape (the
-  flat cache): a display list or a static buffer object is scanned once, and
-  from the shape's second draw on its canonical list and gathered rows are kept
-  (at most 4 MiB of lists and 8 MiB of rows per context, the rows in a buffer of
-  their own).
+  flat cache): a display list's or a static buffer object's corners are scanned
+  once, and from the shape's second draw on its canonical list and gathered rows
+  are kept (at most 4 MiB of lists and 8 MiB of rows per context, the rows in a
+  buffer of their own).
 
     An entry stays valid while every buffer it reads keeps its CPU write count
     (the GPU only reads buffers); a buffer that is mapped, user memory and a
@@ -664,7 +722,9 @@ Linked output variants supply blending, colour masks, logic operations, alpha
 tests, discard and depth feedback within the
 [compiler's limits](../compiler/fragment.md#fragment-backend).
 
-Dual-source and advanced blending and multisampling refuse.
+Dual-source and advanced blending, alpha to coverage and alpha to one refuse.
+Multisampling over a target of one declared sample draws as without it; over any
+other target it refuses.
 
 Each pass binds one colour target. GL_FRONT_AND_BACK replays the draw once per
 target and uses blend state slot zero for each pass:

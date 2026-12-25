@@ -553,7 +553,8 @@ Two different records have different purposes:
 | Build receipt | The CPU builder records the selected target (`id`, the i686 `cpu_flags` and `scope`), the compiler and host identity, actual commands and outputs; the kernel builder records the source, recipe and toolchain identities, actual commands and outputs. Dirty source files must be identified by their actual bytes; HEAD alone is insufficient. |
 
 The [build_targets.py](../../tools/build_targets.py) helper holds the one i686 CPU
-baseline (`cpu-flags` and `libdir` print it for shell scripts), the ELF/ABI checks
+baseline (`cpu-flags` and `libdir` print it for shell scripts), the loop flags of
+the [Mesa build](#mesa) (`mesa-loop-flags`), the ELF/ABI checks
 and the compiler guard (`check-c` and `check-c++` for shell scripts). There is no
 manifest, ID registry, fallback target or inheritance. Package dependencies and
 install hooks stay in the packaging recipes.
@@ -1289,6 +1290,10 @@ Each patch starts with a `Description` line and a `Forwarded` line:
 | `backbuffer-size-limit.patch` | lets a window's back buffer past DRI image creation's 2048 texture limit | not-needed |
 | `glsl-cache-compile-key.patch` | keys the on-disk cache's "this source compiled" record by stage, API, versions and options too, and fails the link when a compile it skipped fails there | no |
 | `disk-cache-damaged-entry.patch` | removes a damaged entry of the on-disk cache, so that it is written again | no |
+| `index-bounds.patch` | leaves out the index scan of a draw from client vertex arrays for a driver that does not read its result | no |
+| `ff-program-draw-buffers.patch` | makes the fixed-function fragment program again after a change of the draw buffers that `glClear` sees first | no |
+| `ff-program-lighting-pop.patch` | makes the fixed-function fragment program again after `glPopAttrib(GL_LIGHTING_BIT)` | no |
+| `two-sided-program.patch` | lets the fragment shader follow every change of two-sided colour | no |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1423,6 +1428,31 @@ that is a failed link with a message; upstream links the missing shader and cras
 checksum or compressed data is wrong. Upstream ignores such a file and never writes over an existing
 one, so that program missed the cache in every later run.
 
+`index-bounds.patch` (`p_defines.h`, `st_draw.c`) adds the capability `ignores_index_bounds`. For a
+draw with client vertex arrays Mesa scans the indices for the vertices they name, which a driver may
+read as `min_index` and `max_index`. Poulsback scans them itself, because Mesa passes a wrong range of
+`glDrawRangeElements` on in the same members, so it sets the capability and Mesa's scan is left out.
+Feedback and selection, which Mesa draws on the CPU, still scan. So does Mesa's `u_vbuf` for client
+arrays of a vertex format that the driver lacks (half-float, double): it converts the vertices of one
+sub-draw at a time and scans each for its range.
+
+`ff-program-draw-buffers.patch` (`src/mesa/main/state.c`). The generated fragment program depends on
+the number of draw buffers, which only `_NEW_BUFFERS` announces, and `glClear` consumes that flag.
+Upstream therefore draws with a program that writes no colour after a draw without colour buffers,
+another framebuffer or draw buffer and a clear, until something else, such as a texture change, asks
+for the program.
+
+`ff-program-lighting-pop.patch` (`src/mesa/main/attrib.c`). `glPopAttrib(GL_LIGHTING_BIT)` restores
+`GL_LIGHT_MODEL_COLOR_CONTROL`, which the generated fragment program depends on, but upstream asks for
+the vertex program alone. Behind a vertex shader the secondary colour then stays on or off.
+
+`two-sided-program.patch` (`src/mesa/main/enable.c`, `src/mesa/state_tracker/st_context.c`). The
+driver leaves the choice between front and back colour to Mesa (`caps.two_sided_color` is false), which
+puts it into the fragment shader. Upstream keeps the shader of the draw before in three cases:
+`glPopAttrib(GL_LIGHTING_BIT)` restores `GL_LIGHT_MODEL_TWO_SIDE`; a vertex shader and fixed-function
+lighting, which have an enable each, follow one another in front of the same fragment program; and
+`GL_VERTEX_PROGRAM_TWO_SIDE` changes. A texture change in between repairs none of them.
+
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line
 (`poulsback: no GPU screen on this device; no software fallback`). libgbm then falls back to its own
@@ -1443,6 +1473,13 @@ vendors have distinct IDs. So:
 
 `__GLVND_DISALLOW_PATCHING=1` turns patching off for a process (each call then goes through
 libglvnd's stub and then Mesa's).
+
+Both setups build Mesa with `-Doptimization=2 -ftree-vectorize -funswitch-loops` in place of the
+release build's `-O3`. The code a draw runs is then smaller, by a quarter as estimated from its
+source lines, for the Atom's 32 KiB code cache. `-O2` alone is not enough: with it GCC 12 vectorises
+no loop whose length it does not know, such as the scans of a draw's indices and the conversion of
+pixels. A loop that tests the size of its elements in every pass can only be vectorised once
+`-funswitch-loops` has taken the test out.
 
 Both setups build Mesa with `-Dlegacy-wayland=bind-wayland-display`: the compositor's EGL display
 then offers `EGL_WL_bind_wayland_display`, so Weston creates the `wl_drm` global through which a

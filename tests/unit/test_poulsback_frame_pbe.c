@@ -8,9 +8,9 @@
  * writer's GPU-free edges run: a template reset waits for the GPU before it drops anything, a CPU draw refuses
  * a closed frame or a mesh it cannot write, and abort closes the open frame; the prepared groups are taken
  * through their cursor, a refused CPU draw takes back its ISP record, and a prepare past GROUPS new groups
- * keeps the ones it resolved. The three functions of poulsback_frame_gpu.c that the writer links against are
- * stand-ins: the room plan admits everything, the ISP record takes STATE_STREAM and STATE_PDS bytes, and the
- * program preparation must not run. The suite also ties the builders' copies of the kernel's VA layout and
+ * keeps the ones it resolved. The functions of poulsback_frame_gpu.c that the writer links against are
+ * stand-ins: every draw needs the room plan, which admits everything, the ISP record takes STATE_STREAM and
+ * STATE_PDS bytes, and the program preparation must not run. The suite also ties the builders' copies of the kernel's VA layout and
  * of SUBMIT_2D's surface limits to their owners.
  * The templates are the window seed's: COUNT 128 and LINESTRIDE (align128(4 w) / 4 - 1) / 2, the 128-byte
  * pitch of a linear window. A twiddled pitch is the width in pixels, (w - 1) >> 1, so only 16 wide differs. */
@@ -41,6 +41,15 @@ bool poulsback_frame_space_plan(const struct poulsback_frame_writer *w,
     (void)w;
     *out = *in;
     return true;
+}
+bool poulsback_frame_space_quick(const struct poulsback_frame_writer *w,
+                                 const struct poulsback_frame_space *in, uint32_t *stream_bytes,
+                                 uint32_t *gpu_pds_bytes)
+{
+    (void)w;
+    (void)in;
+    *stream_bytes = *gpu_pds_bytes = 0;
+    return false;
 }
 int poulsback_frame_programs_prepare(struct poulsback_frame_writer *w,
                                      const struct poulsback_frame_space *space)

@@ -3089,8 +3089,10 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
         }
         uint32_t dirty = r->shadow_dirty_mask;
         const uint64_t clock = apron && dirty ? poulsback_ws_completed_seen(d->ws) : 0u;
-        if (apron && dirty && r->apron_built && clock - r->apron_clock <= APRON_HOT_JOBS &&
-            ++r->apron_strikes >= APRON_STRIKES) {
+        /* counted once it is made: a refused allocation asks again */
+        const bool strike =
+            apron && dirty && r->apron_built && clock - r->apron_clock <= APRON_HOT_JOBS;
+        if (strike && r->apron_strikes + 1u >= APRON_STRIKES) {
             r->shadow_disqualified = true;
             ret = drop_shadow_storage(r);
             if (ret)
@@ -3260,7 +3262,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 }
                 if (ret == -EOPNOTSUPP || ret == -E2BIG || ret == -ENOSPC || ret == -ENOMEM) {
                     pthread_mutex_unlock(&d->lock);
-                    return -EOPNOTSUPP;
+                    return ret == -ENOSPC || ret == -ENOMEM ? -EAGAIN : -EOPNOTSUPP;
                 }
                 goto fail;
             }
@@ -3273,6 +3275,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 d->pot_rebuilds++;
             else if (r->apron_built)
                 d->apron_rebuilds++;
+            r->apron_strikes += strike;
             r->apron_built |= apron;
             r->apron_clock = clock;
         }

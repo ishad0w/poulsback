@@ -1,0 +1,16 @@
+Description: Upstream candidate (driver-agnostic): glClear consumes the change of the draw buffers, on which the fixed-function fragment program depends; ask for the program again there.
+Forwarded: no
+--- a/src/mesa/main/state.c
++++ b/src/mesa/main/state.c
+@@ -676,6 +676,11 @@
+ 
+       st_invalidate_buffers(st_context(ctx));
+       ctx->NewState &= ~_NEW_BUFFERS;
++
++      /* The fixed-function fragment program depends on the number of draw
++       * buffers, and the next draw doesn't see _NEW_BUFFERS anymore.
++       */
++      ctx->NewState |= _NEW_FF_FRAG_PROGRAM;
+    }
+ }
+ 

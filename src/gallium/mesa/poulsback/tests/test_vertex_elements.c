@@ -257,7 +257,7 @@ static void one(unsigned count, unsigned vertices, bool constant, bool old_direc
     unsigned previous_uploads = uploads, previous_direct = direct, previous_borrows = borrows;
     c.bound[ELEMENTS] = &ve;
     c.vb_count = count;
-    c.base.stream_uploader = &uploader;
+    c.row_uploader = &uploader;
     sequence++;
     for (unsigned i = 0; i < count; i++) {
         unsigned stride = constant ? 0 : old_direct ? 16 : 16u + (count == 5 ? 4u : 3u) * i;
@@ -472,7 +472,7 @@ static void fetch_ranges(void)
     struct poulsback_vertex_plan plan;
     c.bound[ELEMENTS] = &ve;
     c.vb_count = 2;
-    c.base.stream_uploader = &uploader;
+    c.row_uploader = &uploader;
     ve.u.ve.element[0] = (struct pipe_vertex_element){
         .src_format = PIPE_FORMAT_R32G32B32_FLOAT, .src_stride = 16, .vertex_buffer_index = 0};
     ve.u.ve.element[1] = (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R8G8B8_USCALED,
@@ -541,7 +541,7 @@ static void no_inputs(bool gather)
     c.bound[ELEMENTS] = &ve;
     c.vb[0] = (struct pipe_vertex_buffer){.buffer.resource = &stale.base};
     c.vb_count = 1;
-    c.base.stream_uploader = &uploader;
+    c.row_uploader = &uploader;
     memcpy(&before, &c, sizeof(c));
     /* the same draw with that element bound: R32G32B32A32 at stride 0 over zeros */
     one_ve.u.ve.element[0] =
@@ -549,7 +549,7 @@ static void no_inputs(bool gather)
     listed.bound[ELEMENTS] = &one_ve;
     listed.vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = zero};
     listed.vb_count = 1;
-    listed.base.stream_uploader = &uploader;
+    listed.row_uploader = &uploader;
 
     /* the slot's components the program is linked with (gpu_draw's default) */
     CHECK(poulsback_vertex_element(PIPE_FORMAT_R32G32B32A32_FLOAT) == 4);
@@ -800,7 +800,7 @@ static void gathered_indices(void)
     c.bound[ELEMENTS] = &ve;
     c.vb_count = 1;
     c.vb[0].buffer.resource = &resource.base;
-    c.base.stream_uploader = &uploader;
+    c.row_uploader = &uploader;
     ve.u.ve.element[0] = (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
                                                       .src_stride = 16};
     CHECK(!poulsback_vertex_indices_prepare(&c, &info, &interval, &whole));

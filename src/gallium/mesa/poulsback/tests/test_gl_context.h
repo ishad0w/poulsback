@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+
+/* A GL context of the locked Mesa without a window, for the fixtures that drive the driver through
+ * GL (test_disk_cache.c and test_row_uploads.c). The includer defines CHECK first. */
+#ifndef POULSBACK_TEST_GL_CONTEXT_H
+#define POULSBACK_TEST_GL_CONTEXT_H
+#include "frontend/api.h"
+#define GL_GLEXT_PROTOTYPES
+#include "util/glheader.h"
+#include "glapi/glapi/glapi.h"
+#include "state_tracker/st_context.h"
+#include <stddef.h>
+
+#define GL(name) ((__typeof__(&gl##name))_mesa_glapi_get_proc_address("gl" #name))
+
+/* A context made current, in the share group of SHARE. */
+static struct st_context *gl_context_current(struct pipe_frontend_screen *frontend, gl_api api,
+                                             struct st_context *share)
+{
+    const struct st_context_attribs attribs = {.profile = api};
+    enum st_context_error error;
+    struct st_context *st = st_api_create_context(frontend, &attribs, &error, share);
+    CHECK(st && st_api_make_current(st, NULL, NULL));
+    return st;
+}
+/* A SIZE x SIZE texture framebuffer, bound, with its viewport; no texture stays bound. */
+static void gl_target(GLsizei size)
+{
+    GLuint texture, framebuffer;
+    GL(GenTextures)(1, &texture);
+    GL(BindTexture)(GL_TEXTURE_2D, texture);
+    GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    GL(TexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    GL(GenFramebuffers)(1, &framebuffer);
+    GL(BindFramebuffer)(GL_FRAMEBUFFER, framebuffer);
+    GL(FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    CHECK(GL(CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    GL(BindTexture)(GL_TEXTURE_2D, 0);
+    GL(Viewport)(0, 0, size, size);
+}
+
+#endif

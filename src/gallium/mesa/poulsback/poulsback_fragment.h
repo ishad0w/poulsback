@@ -10,6 +10,7 @@
 #include "sgx535_isp_words.h"
 #include "sgx535_vertex_nir.h"
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* Fragment programs of GPU-shaded draws (docs/internals/compiler/fragment.md#window-integration):
@@ -103,10 +104,6 @@ bool poulsback_fragment_slot_scale(const struct poulsback_fragment *f, uint32_t 
 struct poulsback_fragment_texture {
     struct sgx535_fs_sampler form;
     uint32_t words[3];
-    uint32_t level_words[SGX535_FS_MAX_STRIDE_LEVELS][4][3]; /* form.stride_levels' */
-    /* a padded cube's levels: F32 logical size, F32 2 / stored size */
-    uint32_t cube_scale[SGX535_FS_MAX_CUBE_LEVELS][2];
-    uint32_t level_size[SGX535_FS_MAX_STRIDE_LEVELS][2];
     uint32_t depth_lod[4]; /* F32: LOD bias, MIN_LOD, MAX_LOD, bias limit */
     uint32_t color_lod[4], lod_words[3];
     uint32_t plane_bytes; /* a float texture's step from plane to plane, else 0 */
@@ -122,7 +119,21 @@ struct poulsback_fragment_texture {
     /* a vertex unit whose levels USE decodes and filters (sgx535_vertex_sampler.levels), each
      * through its own nearest words; the mip filter: 1 NEAREST, 2 LINEAR, 0 none */
     uint8_t vertex_levels, vertex_mip, vertex_min_linear, vertex_mag_linear;
+    /* From here on a form with levels of its own alone has contents
+     * (poulsback_fragment_texture_bytes): each level's words, a stride one's by plane, and size */
+    uint32_t level_words[SGX535_FS_MAX_STRIDE_LEVELS][4][3];
+    uint32_t level_size[SGX535_FS_MAX_STRIDE_LEVELS][2];
+    /* a padded cube's levels: F32 logical size, F32 2 / stored size */
+    uint32_t cube_scale[SGX535_FS_MAX_CUBE_LEVELS][2];
 };
+/* The bytes of T that have contents: what a copy takes and a compare may look at. */
+static inline size_t poulsback_fragment_texture_bytes(const struct poulsback_fragment_texture *t)
+{
+    const struct sgx535_fs_sampler *f = &t->form;
+    return f->stride_levels | f->volume_levels | f->depth_levels | f->padded_levels
+               ? sizeof(*t)
+               : offsetof(struct poulsback_fragment_texture, level_words);
+}
 struct poulsback_fragment_state {
     bool flat;
     bool clamped; /* the vertex colour lies in [0, 1] (clamp_vertex_color) */
@@ -160,6 +171,11 @@ struct pipe_blend_state;
 struct pipe_blend_color;
 struct pipe_stencil_ref;
 struct pipe_framebuffer_state;
+/* Whether RS asks for multisampling that FB does not have. GL has it on by default, but Mesa hands
+ * it on for a target that declares samples only; over one declared sample a draw goes out as
+ * without it. */
+bool poulsback_fragment_multisample(const struct pipe_rasterizer_state *rs,
+                                    const struct pipe_framebuffer_state *fb);
 /* False: a dual-source blend factor. The caller sets the constant buffer. */
 bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                               const struct pipe_depth_stencil_alpha_state *z,

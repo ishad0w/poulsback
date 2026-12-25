@@ -10,7 +10,8 @@
  * poulsback_context_state.c: before a write into storage the open frame samples, the
  * storage is renamed or the frame submitted); the resource layer's current image and
  * rename are wrapped by a storage model; the variants are compiled by the real fragment
- * backend. No GPU, GL or device.
+ * backend. Also the unit projector mask that is kept between binds, against every state it is made
+ * from (unproj_kept). No GPU, GL or device.
  *
  * usage: poulsback-polygon-stipple */
 #include "poulsback_context.c"
@@ -1005,6 +1006,82 @@ static void unproj_texcoords(void)
     ralloc_free(proj);
 }
 
+/* A state of its own kind as the driver keeps it, for poulsback_context_bind_state. */
+static void own_state(struct poulsback_context *c, struct state *s, enum state_kind kind)
+{
+    s->owner = c, s->kind = kind, s->caller = true, s->refs = 1;
+    list_addtail(&s->link, &c->states);
+}
+/* POSITION and TEX0 from inputs 0 and 1, or TEX0.w from input 0's. */
+static struct poulsback_vertex_shader *texcoord_program(bool own_w)
+{
+    static const nir_shader_compiler_options options = {.lower_fdiv = true};
+    const char *refusal = NULL;
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "texcoord");
+    nir_variable *in[2], *out[2];
+    for (unsigned i = 0; i < 2; i++) {
+        in[i] = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in");
+        out[i] = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "out");
+        in[i]->data.location = VERT_ATTRIB_GENERIC0 + (int)i;
+        in[i]->data.driver_location = i;
+    }
+    out[0]->data.location = VARYING_SLOT_POS, out[1]->data.location = VARYING_SLOT_TEX0;
+    nir_def *position = nir_load_var(&b, in[0]), *tc = nir_load_var(&b, in[1]);
+    nir_store_var(&b, out[0], position, 0xf);
+    nir_store_var(&b, out[1],
+                  own_w ? nir_vector_insert_imm(&b, tc, nir_channel(&b, position, 3), 3) : tc, 0xf);
+    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+    CHECK(vs && !refusal);
+    ralloc_free(b.shader);
+    return vs;
+}
+/* The kept mask follows every state it is made from: a draw after a bind of the vertex program,
+ * the fragment program or the vertex elements asks again, a bind of another state does not, and a
+ * second context has its own. */
+static void unproj_kept(void)
+{
+    static struct state vs[2], fs[2], ve[2], blend;
+    struct poulsback_context *c = calloc(1, sizeof(*c)), *other = calloc(1, sizeof(*other));
+    CHECK(c && other);
+    glsl_type_singleton_init_or_ref();
+    list_inithead(&c->states);
+    for (unsigned i = 0; i < 2; i++) {
+        own_state(c, &vs[i], VS), own_state(c, &fs[i], FS), own_state(c, &ve[i], ELEMENTS);
+        vs[i].u.vs.gpu = texcoord_program(i);
+        fs[i].u.fs.proj_mask = i ? 0 : 1u;
+        ve[i].u.ve.count = 2;
+        ve[i].u.ve.components[0] = 4;
+        ve[i].u.ve.components[1] = i ? 4 : 2; /* two components: w is one */
+    }
+    own_state(c, &blend, BLEND);
+    CHECK(!unproj_mask(c)); /* nothing bound */
+    poulsback_context_bind_state(c, &vs[0], VS);
+    poulsback_context_bind_state(c, &fs[0], FS);
+    poulsback_context_bind_state(c, &ve[0], ELEMENTS);
+    CHECK(!c->unproj_known && unproj_mask(c) == 1u && c->unproj_known && unproj_mask(c) == 1u);
+    poulsback_context_bind_state(c, &blend, BLEND);
+    CHECK(c->unproj_known && !other->unproj_known && !unproj_mask(other));
+    poulsback_context_bind_state(c, &ve[1], ELEMENTS);
+    CHECK(!unproj_mask(c));
+    poulsback_context_bind_state(c, &ve[0], ELEMENTS);
+    CHECK(unproj_mask(c) == 1u);
+    poulsback_context_bind_state(c, &vs[1], VS);
+    CHECK(!unproj_mask(c));
+    poulsback_context_bind_state(c, &vs[0], VS);
+    CHECK(unproj_mask(c) == 1u);
+    poulsback_context_bind_state(c, &fs[1], FS);
+    CHECK(!unproj_mask(c));
+    poulsback_context_bind_state(c, &fs[0], FS);
+    CHECK(unproj_mask(c) == 1u);
+    poulsback_context_bind_state(c, NULL, VS);
+    CHECK(!unproj_mask(c));
+    poulsback_vertex_shader_destroy(vs[0].u.vs.gpu);
+    poulsback_vertex_shader_destroy(vs[1].u.vs.gpu);
+    glsl_type_singleton_decref();
+    free(other);
+    free(c);
+}
+
 int main(void)
 {
     unit_choice();
@@ -1017,6 +1094,7 @@ int main(void)
     with_depth();
     orientation();
     unproj_texcoords();
+    unproj_kept();
     printf("poulsback-polygon-stipple: %u checks\n", checks);
     return 0;
 }

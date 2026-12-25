@@ -10,7 +10,7 @@ import sys
 
 # The one definition of the i686 build baseline: CPU flags (no -march=native) and
 # the multiarch library directory. Shell and Python users read it from here;
-# `build_targets.py cpu-flags|libdir` prints it for scripts, and every product build
+# `build_targets.py cpu-flags|mesa-loop-flags|libdir` prints it for scripts, and every product build
 # passes its compiler command through check_compiler (`check-c`, `check-c++`).
 # -mstackrealign: the DDX and the VA driver run on callers' stacks (the X server, any
 # VA-API player) that need not keep the 16-byte alignment SSE code may assume.
@@ -26,6 +26,11 @@ I686_CPU_FLAGS = (
     "-mmemcpy-strategy=unrolled_loop:64:align,libcall:-1:noalign",
 )
 I686_LIBDIR = "lib/i386-linux-gnu"
+# Mesa is built with -O2: a quarter less code for a draw than -O3, on an Atom with 32 KiB of code
+# cache. But at -O2 GCC 12 vectorises no loop of unknown length (index scans, pixel and vertex
+# copies). The first flag brings them back; the second takes a loop's test of the element size out
+# of the loop, without which the driver's own index scans stay scalar.
+MESA_LOOP_FLAGS = ("-ftree-vectorize", "-funswitch-loops")
 
 
 def compiler_source(cxx=False):
@@ -87,7 +92,11 @@ def check_compiler(command, cxx=False):
 
 
 if __name__ == "__main__":
-    values = {"cpu-flags": " ".join(I686_CPU_FLAGS), "libdir": I686_LIBDIR}
+    values = {
+        "cpu-flags": " ".join(I686_CPU_FLAGS),
+        "mesa-loop-flags": " ".join(MESA_LOOP_FLAGS),
+        "libdir": I686_LIBDIR,
+    }
     name = sys.argv[1] if len(sys.argv) > 1 else ""
     if name in ("check-c", "check-c++") and len(sys.argv) > 2:
         try:
@@ -97,4 +106,6 @@ if __name__ == "__main__":
     elif len(sys.argv) == 2 and name in values:
         print(values[name])
     else:
-        raise SystemExit("usage: build_targets.py cpu-flags|libdir|check-c[++] COMPILER [FLAG...]")
+        raise SystemExit(
+            "usage: build_targets.py cpu-flags|mesa-loop-flags|libdir|check-c[++] COMPILER [FLAG...]"
+        )

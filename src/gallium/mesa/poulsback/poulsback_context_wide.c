@@ -350,13 +350,14 @@ void poulsback_context_wide_trim(struct poulsback_context *c)
         poulsback_context_wide_release(c);
 }
 
-/* Selects the plane of the stage's origin, made or replaced when none stands there. */
-static int plane_select(struct poulsback_context *c)
+/* Selects the plane of the stage's origin, made or replaced when none stands there, and puts it into
+ * FB unless that is NULL. Refused, it changes nothing. */
+static int plane_select(struct poulsback_context *c, struct pipe_framebuffer_state *fb)
 {
     struct poulsback_wide *w = &c->wide;
     const unsigned slot = poulsback_wide_plane_slot(w, w->view.x, w->view.y);
     struct poulsback_wide_plane *p = &w->planes[slot];
-    bool fresh = false;
+    struct pipe_resource *fresh = NULL;
     if (!p->plane) {
         const struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
                                         .format = w->depth->format,
@@ -365,11 +366,21 @@ static int plane_select(struct poulsback_context *c)
                                         .depth0 = 1,
                                         .array_size = 1,
                                         .bind = PIPE_BIND_DEPTH_STENCIL};
-        p->plane = c->base.screen->resource_create(c->base.screen, &t);
-        if (!p->plane)
+        fresh = c->base.screen->resource_create(c->base.screen, &t);
+        if (!fresh)
             return -ENOMEM;
-        fresh = true;
     }
+    if (fb) {
+        struct pipe_framebuffer_state next = *fb;
+        next.zsbuf.texture = fresh ? fresh : p->plane;
+        const int e = poulsback_surface_framebuffer_set(c->base.screen, fb, &next);
+        if (e) {
+            pipe_resource_reference(&fresh, NULL);
+            return e;
+        }
+    }
+    if (fresh)
+        p->plane = fresh;
     if (fresh || p->x != w->view.x || p->y != w->view.y)
         poulsback_wide_plane_take(w, slot, has_stencil(w->depth));
     w->plane = slot;
@@ -439,7 +450,7 @@ int poulsback_context_wide_bind(struct poulsback_context *c,
         poulsback_wide_depth_sync(w, p_atomic_read(poulsback_resource_wide_depth_writes(z)));
     }
     if (z) {
-        const int e = plane_select(c);
+        const int e = plane_select(c, NULL);
         if (e)
             return e;
     }
@@ -525,17 +536,12 @@ static int move(struct poulsback_context *c, const struct sgx535_rect *r,
         e = poulsback_context_wide_store(c);
     if (e)
         return e;
+    const struct poulsback_wide_view from = w->view;
     poulsback_wide_place(&w->view, r, reach);
     w->loaded = false;
-    if (w->depth_bound) {
-        e = plane_select(c);
-        if (e)
-            return e;
-        struct pipe_framebuffer_state next = c->fb;
-        next.zsbuf.texture = w->planes[w->plane].plane;
-        e = poulsback_surface_framebuffer_set(c->base.screen, &c->fb, &next);
-        if (e)
-            return e;
+    if (w->depth_bound && (e = plane_select(c, &c->fb))) {
+        w->view = from; /* where the bound plane, the viewport and the scissor have it */
+        return e;
     }
     POULSBACK_TRACE("wide: stage %ux%u at %u,%u of %ux%u\n", w->view.stage_width,
                     w->view.stage_height, w->view.x, w->view.y, w->view.width, w->view.height);

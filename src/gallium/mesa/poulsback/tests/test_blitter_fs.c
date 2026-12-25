@@ -848,6 +848,37 @@ static void dither_alpha_dead(void)
            count[1], pixel[0] & 0xffffffu);
 }
 
+/* A texel x a uniform colour drawn in four colours in turn on an RGB8 target, one without a +0.0
+ * channel and three with one: four bodies (sgx535_fs_key zero_uniforms), as many as the cache holds.
+ * All are compiled in the first frame and none after it: the form without the alpha that each was
+ * compared with pushes none of them out. */
+static void uniform_colour_turns(void)
+{
+    struct poulsback_fragment *f = cache_program(CACHE_UNIFORM);
+    uint64_t start[2], first[2], last[2];
+    compile_counts(start);
+    for (unsigned frame = 0; frame < 5; frame++) {
+        for (unsigned colour = 0; colour < 4; colour++) {
+            float cb[8];
+            struct poulsback_fragment_texture t;
+            struct poulsback_fragment_state s;
+            const char *why = NULL;
+            cache_state(CHANGES, cb, &t, &s);
+            s.key.target = SGX535_FS_TARGET_RGB8;
+            if (colour)
+                cb[3u + colour] = 0.0f;
+            const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &s, &why);
+            CHECK(bound && !why && bound->instruction_count == 1u);
+        }
+        compile_counts(frame ? last : first);
+    }
+    compile_counts_end();
+    poulsback_fragment_destroy(f);
+    CHECK(first[0] > start[0] && last[0] == first[0]);
+    printf("uniform colour in turns: %u compiles for four bodies, none after the first frame\n",
+           (unsigned)(first[0] - start[0]));
+}
+
 static void fragment_cache_one_change(void)
 {
     unsigned checked = 0;
@@ -1895,6 +1926,13 @@ static void volume_texsize(void)
     }
     for (unsigned j = 0; bound && j < bound->constant_count; j++)
         CHECK(bound->constants[j] != expected[2]); /* (N - 0.5) / P of S: no map constant */
+    /* one word of the last level alone is another: the next draw has it in its constants */
+    const uint32_t last_word = t.level_words[2][0][1] ^= 0x1000u;
+    bool renewed = false;
+    bound = poulsback_fragment_draw(f, &state, &why);
+    for (unsigned j = 0; bound && j < bound->constant_count; j++)
+        renewed |= bound->constants[j] == last_word;
+    CHECK(renewed);
     t.form.volume_levels = SGX535_FS_MAX_VOLUME_LEVELS + 1u;
     CHECK(!poulsback_fragment_draw(f, &state, &why));
     t.form.volume_levels = 0;
@@ -7717,6 +7755,33 @@ static void vertex_texel_bias(void)
         }
         CHECK(seen == 2);
     }
+    /* a coordinate scaled in place, as a container's within one period: one program whichever of its
+     * words are zero, and the instructions of both words */
+    {
+        struct poulsback_vertex_bias words = {.scaled = 1u};
+        const float factor[2] = {0.78125f, 0.875f};
+        const struct poulsback_frame_gpu_program *all = NULL;
+        memcpy(words.scale[0], factor, 8);
+        for (unsigned k = 0; k < 4u; k++) {
+            const float own[2] = {k & 1u ? 0.0f : 0.25f, k & 2u ? 0.0f : 0.125f};
+            uint32_t mask_slot = 0;
+            memcpy(words.word[0], own, 8);
+            const struct poulsback_frame_gpu_program *mapped =
+                poulsback_vertex_shader_program_biased(vs, components, tc, 2, 0, NULL, &words);
+            CHECK(mapped && (!k || mapped == all));
+            all = mapped;
+            CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) ==
+                  constants + 4u);
+            struct vertex_run r = {.attribute = {1, 2, 3, 1, 1, 2, 3, 1}, .sa = out};
+            r.attribute[4 * input] = 0.75f, r.attribute[4 * input + 1] = 0.5f;
+            float position[4];
+            vertex_run(program_ir(vs), &r, position, varying);
+            for (uint32_t o = 0; o < program_ir(vs)->output_count; o++)
+                if (program_ir(vs)->output[o].location == VARYING_SLOT_TEX0)
+                    CHECK(varying[o][0] == 0.75f * factor[0] + own[0] &&
+                          varying[o][1] == 0.5f * factor[1] + own[1]);
+        }
+    }
     /* coordinates of their own (docs/internals/mesa/resources.md#coordinates-of-their-own): TEX0
      * at two slots, the first biased in place, the second (SGX535_VERTEX_TWIN) on its own copy
      * of the output as the program made it, scaled and biased by its own words: s * 0.5 + b,
@@ -9948,6 +10013,7 @@ int main(void)
     zero_uniform_draws();
     color_matrix_draws();
     dither_alpha_dead();
+    uniform_colour_turns();
     rg8_swap();
     packed_col0_draws();
     combine_scale_draws();

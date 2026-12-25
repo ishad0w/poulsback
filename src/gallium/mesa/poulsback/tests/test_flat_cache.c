@@ -7,16 +7,20 @@
  * one call (prepare, flat, slice, elements prepare, indices emit, elements emit, release) with fake
  * buffers whose write counts and maps a case sets. The oracle is the draw without the cache: a
  * cached draw's plan and the bytes of its rows equal those of the same draw over the same data
- * with no write count (nothing kept), and the counts show what it did again: the scans of colour
+ * with no write count (nothing kept), and the counts show what it did again: the reads of colour
  * rows, the stream uploads and the kept row buffers made. Checked: an indexed gathered draw (lit
- * glxgears' outward quad strip, normals differ within each quad) and an equal one (a face, one
- * normal) drawn four times: scanned once, the gathered rows uploaded once to the stream and then
+ * glxgears' outward quad strip, normals differ within each quad) and equal ones (a face, one
+ * normal, of few and of many rows) drawn four times: the corners scanned once, or never and without
+ * an entry where few rows are all equal, the gathered rows uploaded once to the stream and then
  * kept in a buffer of their own from the second draw on; a write of the vertex or the index buffer
  * (the entry it makes stale given up), an open map of either and a user vertex pointer; each key
  * field changed alone on a cached shape (start, bias, convention, buffer offset, element layout,
- * restart, colour inputs): computed again; a split plan's partial slices stream their rows; the
- * oldest entry given up at POULSBACK_FLAT_ENTRIES shapes; no reference held on the app's buffers
- * and every row buffer the cache made released.
+ * restart, colour inputs): computed again; colours of each size that differ in their last byte
+ * alone, the second of two alone, and rows that cannot be read; from its second draw on a shape
+ * inside the view volume, drawn as it was prepared, and past each of its planes; shapes past row
+ * 65,535; a split plan's partial slices stream their rows; the oldest entry given up at
+ * POULSBACK_FLAT_ENTRIES shapes; no reference held on the app's buffers and every row buffer the
+ * cache made released.
  *
  * usage: poulsback-flat-cache */
 #include "poulsback_vertex.c"
@@ -45,6 +49,7 @@ static struct pipe_screen screen;
 static uint32_t next_handle = 300;
 static uint64_t serials;
 static unsigned uploads, rows_made, scans, live;
+static unsigned unreadable; /* 1: the CPU reads no row, 2: no position */
 
 static struct buffer *buffer_new(size_t bytes)
 {
@@ -113,8 +118,10 @@ int poulsback_resource_buffer_fetch(struct pipe_resource *r, uint64_t seq, uint6
 int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *r, uint64_t first, uint64_t end,
                                            const void **out, size_t *bytes)
 {
-    (void)first, (void)end;
     scans++;
+    if (unreadable && (unreadable == 1 || first % 24u < 12u))
+        return -EIO;
+    (void)end;
     return poulsback_resource_buffer_borrow(r, out, bytes);
 }
 int poulsback_resource_buffer_read(struct pipe_resource *r, uint64_t seq, size_t offset,
@@ -203,7 +210,8 @@ void poulsback_ws_render_sequence(struct poulsback_ws_render *r, uint64_t *addre
 }
 
 /* ---- the scene: one interleaved VBO (position, normal; stride 24) and a 32-bit index buffer ---- */
-#define VERTS 64u
+#define STRIP 64u /* the rows whose normals and indices the cases change */
+#define VERTS (STRIP + POULSBACK_FLAT_SCAN + 64u)
 static struct buffer *vbo, *ibo;
 static struct state raster = {.kind = RASTER}, elements = {.kind = ELEMENTS};
 static float user_rows[VERTS][6];
@@ -216,9 +224,11 @@ static void scene(struct poulsback_context *c)
     uint32_t *ix = (uint32_t *)ibo->storage.cpu;
     for (uint32_t i = 0; i < VERTS; i++) {
         v[6 * i] = (float)i, v[6 * i + 1] = (float)(i * 3u), v[6 * i + 2] = 0.5f;
-        /* vertices 0-31: one normal (a face); 32-63: a new normal every vertex pair */
-        v[6 * i + 3] = i < 32 ? 0.0f : (float)(i / 2u);
-        v[6 * i + 4] = i < 32 ? 0.0f : 1.0f;
+        /* vertices 0-31: one normal (a face); 32-63: a new normal every vertex pair; the rest: a
+         * face with more rows than every draw compares */
+        const bool face = i < 32u || i >= STRIP;
+        v[6 * i + 3] = face ? 0.0f : (float)(i / 2u);
+        v[6 * i + 4] = face ? 0.0f : 1.0f;
         v[6 * i + 5] = 1.0f;
         ix[i] = i;
     }
@@ -234,7 +244,7 @@ static void scene(struct poulsback_context *c)
     }
     c->bound[RASTER] = &raster;
     c->bound[ELEMENTS] = &elements;
-    c->base.stream_uploader = (struct u_upload_mgr *)&screen;
+    c->row_uploader = (struct u_upload_mgr *)&screen;
     c->base.screen = &screen;
     c->vb[0] = (struct pipe_vertex_buffer){.buffer.resource = &vbo->base};
     c->vb_count = 1;
@@ -339,20 +349,42 @@ static void release_cache(struct poulsback_context *c)
 
 static struct outcome want, got;
 
-/* A shape drawn four times: scanned once, its gathered rows streamed once, then kept. */
+/* The times one draw reads the colour rows: up to POULSBACK_FLAT_SCAN rows it compares them all,
+ * and when they differ it reads them again corner by corner, unless the shape's verdict is kept. */
+static unsigned reads(uint32_t count, bool gathered, bool kept)
+{
+    return (count <= POULSBACK_FLAT_SCAN) + ((gathered || count > POULSBACK_FLAT_SCAN) && !kept);
+}
+static uint32_t entries(const struct poulsback_context *c)
+{
+    return c->flat ? c->flat->count : 0;
+}
+static unsigned kept_lists(const struct poulsback_context *c)
+{
+    unsigned n = 0;
+    for (uint32_t i = 0; i < entries(c); i++)
+        n += c->flat->entry[i].canonical != NULL;
+    return n;
+}
+
+/* A shape drawn four times: its corners scanned once, its gathered rows streamed once, then kept. A
+ * face of few rows makes no entry. */
 static void repeated(struct poulsback_context *c, uint32_t start, uint32_t count, bool gathered,
                      bool arrays)
 {
     reference(c, MESA_PRIM_QUAD_STRIP, start, count, 0, arrays, &want);
     CHECK(!want.result && (want.provoking != 0) == gathered);
-    const unsigned scans0 = scans, uploads0 = uploads, made0 = rows_made;
+    const unsigned scans0 = scans, uploads0 = uploads, made0 = rows_made, entries0 = entries(c);
+    const unsigned lists0 = kept_lists(c);
     for (unsigned k = 0; k < 4; k++) {
         draw(c, MESA_PRIM_QUAD_STRIP, start, count, 0, arrays, &got);
         CHECK(same(&got, &want));
     }
-    CHECK(scans - scans0 == 1u);
+    CHECK(scans - scans0 == reads(count, gathered, false) + 3u * reads(count, gathered, true));
+    CHECK(entries(c) - entries0 == (gathered || count > POULSBACK_FLAT_SCAN ? 1u : 0u));
     CHECK(uploads - uploads0 == (gathered ? 1u : 0u));
     CHECK(rows_made - made0 == (gathered ? 1u : 0u));
+    CHECK(kept_lists(c) - lists0 == (gathered ? 1u : 0u));
 }
 /* After CHANGE, the shape is computed again from the new bytes: it equals the oracle. */
 static void changed(struct poulsback_context *c, uint32_t start, uint32_t count, int32_t bias)
@@ -361,16 +393,17 @@ static void changed(struct poulsback_context *c, uint32_t start, uint32_t count,
     reference(c, MESA_PRIM_QUAD_STRIP, start, count, bias, false, &want);
     draw(c, MESA_PRIM_QUAD_STRIP, start, count, bias, false, &got);
     CHECK(same(&got, &want));
-    CHECK(scans - scans0 == 2u); /* the oracle's and the draw's own */
+    /* the oracle's and the draw's own */
+    CHECK(scans - scans0 == 2u * reads(count, want.provoking != 0, false));
 }
 
-/* The same shape again: from the cache, no scan, equal to the oracle drawn last. */
+/* The same gathered shape again: its corners from the cache, equal to the oracle drawn last. */
 static void hit(struct poulsback_context *c, uint32_t start, uint32_t count, int32_t bias)
 {
     const unsigned scans0 = scans;
     draw(c, MESA_PRIM_QUAD_STRIP, start, count, bias, false, &got);
     CHECK(same(&got, &want));
-    CHECK(scans == scans0);
+    CHECK(scans - scans0 == reads(count, true, true));
 }
 /* No entry names the vertex or index buffer at an older write count (flat_insert gave them up). */
 static void none_stale(struct poulsback_context *c)
@@ -386,6 +419,379 @@ static void none_stale(struct poulsback_context *c)
     (void)c;
 #endif
 }
+/* Colours of 4 to 16 bytes that end at a row's last byte: a face of few rows and one of many, all
+ * equal and then with that byte of one row changed. */
+static void last_byte(struct poulsback_context *c)
+{
+    static const struct {
+        enum pipe_format format;
+        uint8_t bytes;
+    } colour[] = {{PIPE_FORMAT_R8G8B8A8_UNORM, 4},
+                  {PIPE_FORMAT_R16G16B16A16_UNORM, 8},
+                  {PIPE_FORMAT_R32G32B32_FLOAT, 12},
+                  {PIPE_FORMAT_R32G32B32A32_FLOAT, 16}};
+    static const uint32_t start[2] = {0, STRIP}, count[2] = {32, POULSBACK_FLAT_SCAN + 64u};
+    const struct pipe_vertex_element element = elements.u.ve.element[1];
+    const uint8_t bytes = elements.u.ve.bytes[1];
+    for (unsigned k = 0; k < 8; k++) {
+        const unsigned size = colour[k / 2].bytes, many = k & 1u;
+        uint8_t *last = (uint8_t *)vbo->storage.cpu + (start[many] + 9u) * 24u + 23u;
+        elements.u.ve.element[1].src_format = colour[k / 2].format;
+        elements.u.ve.element[1].src_offset = 24u - size;
+        elements.u.ve.bytes[1] = (uint8_t)size;
+        for (unsigned differ = 0; differ < 2; differ++) {
+            *last ^= differ;
+            vbo->writes++;
+            draw(c, MESA_PRIM_QUAD_STRIP, start[many], count[many], 0, false, &got);
+            CHECK(!got.result && got.provoking == (differ ? 2u : 0u));
+            *last ^= differ;
+        }
+    }
+    vbo->writes++;
+    elements.u.ve.element[1] = element;
+    elements.u.ve.bytes[1] = bytes;
+}
+
+/* Two colour inputs, the normal's first float and its other two: the last one alone differs. */
+static void second_colour(struct poulsback_context *c)
+{
+    const struct state old = elements;
+    float *v = (float *)vbo->storage.cpu;
+    elements.u.ve.count = 3;
+    elements.u.ve.element[1].src_format = PIPE_FORMAT_R32_FLOAT;
+    elements.u.ve.element[2] = elements.u.ve.element[1];
+    elements.u.ve.element[2].src_format = PIPE_FORMAT_R32G32_FLOAT;
+    elements.u.ve.element[2].src_offset = 16;
+    elements.u.ve.components[2] = 4;
+    elements.u.ve.bytes[1] = 4, elements.u.ve.bytes[2] = 8;
+    flat_inputs = 6u;
+    for (unsigned many = 0; many < 2; many++)
+        for (unsigned differ = 0; differ < 2; differ++) {
+            const uint32_t start = many ? STRIP : 0, count = many ? POULSBACK_FLAT_SCAN + 64u : 32u;
+            v[6 * (start + 9u) + 5] = differ ? 2.0f : 1.0f;
+            vbo->writes++;
+            draw(c, MESA_PRIM_QUAD_STRIP, start, count, 0, true, &got);
+            CHECK(!got.result && got.provoking == (differ ? 6u : 0u));
+            v[6 * (start + 9u) + 5] = 1.0f;
+        }
+    vbo->writes++;
+    flat_inputs = 2u;
+    elements = old;
+}
+
+/* The 65th row leaves the verdict to the cache, and rows that the CPU cannot read are not equal. */
+static void few_rows(struct poulsback_context *c)
+{
+    release_cache(c);
+    draw(c, MESA_PRIM_TRIANGLE_STRIP, STRIP, POULSBACK_FLAT_SCAN, 0, true, &got);
+    CHECK(!got.provoking && !entries(c));
+    draw(c, MESA_PRIM_TRIANGLE_STRIP, STRIP, POULSBACK_FLAT_SCAN + 1u, 0, true, &got);
+    CHECK(!got.provoking && entries(c) == 1u);
+    /* a list of fewer corners than there are rows between them reads less than they do */
+    struct poulsback_index_plan sparse = {.count = 9, .high = 8};
+    CHECK(rows_equal(c, &sparse, 2u, 0));
+    sparse.count = 8;
+    CHECK(!rows_equal(c, &sparse, 2u, 0));
+    /* the first gathered draw keeps no list yet */
+    draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, true, &got);
+    CHECK(got.provoking && entries(c) == 2u && !c->flat->entry[1].canonical);
+    release_cache(c);
+    unreadable = 1;
+    struct poulsback_index_plan plan = {0};
+    const struct pipe_draw_info info = {.mode = MESA_PRIM_QUAD_STRIP, .instance_count = 1};
+    const struct pipe_draw_start_count_bias d = {0, 32, 0};
+    CHECK(!poulsback_vertex_indices_prepare(c, &info, &d, &plan) &&
+          !poulsback_vertex_indices_flat(c, &info, &d, &plan, 2u) && plan.provoking);
+    poulsback_vertex_indices_release(&plan);
+    unreadable = 0;
+    release_cache(c);
+}
+
+/* A triangle that the clipper leaves whole takes FLATSHADE's colour: from its second draw on a shape
+ * inside every plane of the view volume is drawn as without colour inputs, one that touches a plane
+ * as the oracle, which knows no matrix; so are a first draw and one with nothing kept. */
+static struct state vertex = {.kind = VS};
+static float matrix[16]; /* CB0: rows of four */
+static void view(struct poulsback_context *c, bool known)
+{
+    static struct poulsback_vertex_shader vs;
+    vs.position_input = known ? 0 : -1;
+    for (uint32_t k = 0; k < 20; k++)
+        vs.position_matrix[k / 5][k % 5] =
+            k % 5 < 4 ? (struct sgx535_vertex_constant){SGX535_VERTEX_WORD, k / 5 * 4 + k % 5}
+                      : (struct sgx535_vertex_constant){SGX535_VERTEX_LITERAL, 0};
+    vertex.u.vs.gpu = &vs;
+    c->bound[VS] = &vertex;
+    c->constant[0].data = (void *)matrix;
+    c->constant[0].bytes = sizeof(matrix);
+}
+static void placed(struct poulsback_context *c, enum mesa_prim mode, bool inside, const char *what)
+{
+    static struct outcome gathered, cold, first;
+    view(c, false);
+    reference(c, mode, 32, 32, 0, false, &gathered);
+    if (inside)
+        flat_inputs = 0;
+    reference(c, mode, 32, 32, 0, false, &want);
+    flat_inputs = 2u;
+    view(c, true);
+    reference(c, mode, 32, 32, 0, false, &cold);
+    ibo->writes++; /* the shape's entry goes */
+    draw(c, mode, 32, 32, 0, false, &first);
+    draw(c, mode, 32, 32, 0, false, &got);
+    if (want.result || (want.provoking != 0) == inside || !gathered.provoking ||
+        !same(&cold, &gathered) || !same(&first, &gathered) || !same(&got, &want)) {
+        failures++;
+        fprintf(stderr, "a shape %s\n", what);
+    }
+    checks++;
+}
+static void clipped(struct poulsback_context *c)
+{
+    static const float inside[16] = {1.0f / 256, 0, 0, 0, 0, 1.0f / 256, 0, 0,
+                                     0,          0, 1, 0, 0, 0,          0, 1};
+    float *v = (float *)vbo->storage.cpu;
+    release_cache(c);
+    memcpy(matrix, inside, sizeof(matrix));
+    placed(c, MESA_PRIM_QUAD_STRIP, true, "inside the volume");
+    CHECK(entries(c) == 1u && c->flat->entry[0].provoking && !c->flat->entry[0].canonical);
+    /* its bounds are kept: the draw compares the colours and reads no position */
+    const unsigned scans0 = scans, uploads0 = uploads;
+    draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, false, &got);
+    CHECK(same(&got, &want) && scans - scans0 == 1u && uploads == uploads0);
+    /* the same rows under another matrix, past each plane in turn and exactly on one */
+    static const float past[6] = {-1.2f, 0.99f, -1.5f, 0.99f, -1.6f, 0.6f};
+    for (unsigned plane = 0; plane < 6; plane++) {
+        matrix[plane / 2u * 4u + 3u] = past[plane];
+        placed(c, MESA_PRIM_QUAD_STRIP, false, "past a plane");
+        memcpy(matrix, inside, sizeof(matrix));
+        placed(c, MESA_PRIM_QUAD_STRIP, true, "back inside");
+    }
+    matrix[11] = 0.5f; /* z = w */
+    placed(c, MESA_PRIM_QUAD_STRIP, false, "on the far plane");
+    memcpy(matrix, inside, sizeof(matrix));
+    matrix[15] = -1.0f;
+    placed(c, MESA_PRIM_QUAD_STRIP, false, "behind the eye");
+    matrix[15] = NAN;
+    placed(c, MESA_PRIM_QUAD_STRIP, false, "nowhere");
+    memcpy(matrix, inside, sizeof(matrix));
+    placed(c, MESA_PRIM_LINE_STRIP, false, "of lines");
+    raster.u.raster.clip_plane_enable = 1;
+    placed(c, MESA_PRIM_QUAD_STRIP, false, "a user plane may cut");
+    raster.u.raster.clip_plane_enable = 0;
+    view(c, true);
+    c->constant[0].bytes = 60;
+    for (unsigned k = 0; k < 2; k++)
+        draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, false, &got);
+    CHECK(!got.result && got.provoking); /* a matrix past the bound constants */
+    /* a written position moves the bounds */
+    const float x = v[6 * 40];
+    v[6 * 40] = 300.0f;
+    vbo->writes++;
+    placed(c, MESA_PRIM_QUAD_STRIP, false, "with one row moved out");
+    v[6 * 40] = NAN;
+    vbo->writes++;
+    placed(c, MESA_PRIM_QUAD_STRIP, false, "with a NaN");
+    v[6 * 40] = x;
+    vbo->writes++;
+    placed(c, MESA_PRIM_QUAD_STRIP, true, "with the row back");
+    elements.u.ve.element[0].src_format = PIPE_FORMAT_R16G16B16A16_SNORM;
+    placed(c, MESA_PRIM_QUAD_STRIP, false, "of positions the CPU does not read");
+    elements.u.ve.element[0].src_format = PIPE_FORMAT_R32G32B32_FLOAT;
+    c->bound[VS] = NULL;
+    release_cache(c);
+}
+
+/* Positions that the CPU cannot read are not inside; bounds belong to one position input; a shape
+ * whose rows outnumber its corners has none. */
+static void unknown(struct poulsback_context *c)
+{
+    release_cache(c);
+    memset(matrix, 0, sizeof(matrix));
+    matrix[0] = matrix[5] = 1.0f / 256, matrix[10] = matrix[15] = 1.0f;
+    view(c, true);
+    unreadable = 2;
+    placed(c, MESA_PRIM_QUAD_STRIP, false, "whose positions cannot be read");
+    unreadable = 0;
+    placed(c, MESA_PRIM_QUAD_STRIP, true, "whose positions can");
+
+    /* the same entry under a program that takes its position from the normals, all outside */
+    struct poulsback_vertex_shader *vs = vertex.u.vs.gpu;
+    vs->position_input = 1;
+    draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, false, &got);
+    CHECK(!got.result && got.provoking);
+    vs->position_input = 0;
+    draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, false, &got);
+    CHECK(!got.result && !got.provoking);
+
+    /* two triangles over 32 rows, then over 6 */
+    uint32_t *ix = (uint32_t *)ibo->storage.cpu, kept[6];
+    memcpy(kept, ix, sizeof(kept));
+    for (unsigned dense = 0; dense < 2; dense++) {
+        for (uint32_t k = 0; k < 6; k++)
+            ix[k] = 32u + (dense ? k : k * 6u);
+        ibo->writes++;
+        for (unsigned k = 0; k < 2; k++)
+            draw(c, MESA_PRIM_TRIANGLES, 0, 6, 0, false, &got);
+        CHECK(!got.result && (got.provoking == 0) == dense);
+    }
+    memcpy(ix, kept, sizeof(kept));
+    ibo->writes++;
+
+    c->bound[VS] = NULL;
+    release_cache(c);
+}
+
+/* Shapes past row 65,535, by an array's start or an index bias: every row that is read is the
+ * shape's own. The other rows contradict it: outside, and of other colours than it has. */
+static void far_rows(struct poulsback_context *c)
+{
+    enum { FAR = 65600u, ROWS = FAR + 32u };
+    struct buffer *b = buffer_new(ROWS * 24u);
+    float *v = (float *)b->storage.cpu;
+    uint32_t *ix = (uint32_t *)ibo->storage.cpu, old[32];
+    memcpy(old, ix, sizeof(old));
+    for (uint32_t k = 0; k < 32; k++)
+        ix[k] = k;
+    c->vb[0].buffer.resource = &b->base;
+    memset(matrix, 0, sizeof(matrix));
+    matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
+    view(c, true);
+    /* of one colour; inside; its last row outside; its first */
+    for (unsigned shape = 0; shape < 4; shape++)
+        for (unsigned biased = 0; biased < 2; biased++) {
+            for (uint32_t i = 0; i < ROWS; i++) {
+                const bool own = i >= FAR;
+                const bool out =
+                    own ? (shape == 2 && i == ROWS - 1u) || (shape == 3 && i == FAR) : shape < 2;
+                v[6 * i] = out ? 1.5f : 0.5f, v[6 * i + 1] = 0.25f, v[6 * i + 2] = 0.0f;
+                v[6 * i + 3] = (own ? shape != 0 : shape < 2) ? (float)(i % 5u) : 0.0f;
+                v[6 * i + 4] = 0.0f, v[6 * i + 5] = 1.0f;
+            }
+            b->writes++, ibo->writes++;
+            for (unsigned k = 0; k < 2; k++) {
+                draw(c, MESA_PRIM_QUAD_STRIP, biased ? 0 : FAR, 32, biased ? (int32_t)FAR : 0,
+                     !biased, &got);
+                CHECK(!got.result && (got.provoking != 0) == (shape > 1 || (shape && !k)));
+            }
+        }
+    c->bound[VS] = NULL;
+    c->vb[0].buffer.resource = &vbo->base;
+    memcpy(ix, old, sizeof(old));
+    ibo->writes++;
+    release_cache(c);
+    screen_destroy(&screen, &b->base);
+}
+
+/* bounds_inside where one of its parts alone decides. */
+static void limits(struct poulsback_context *c)
+{
+    static float rows[4][4];
+    const struct pipe_vertex_element xy = {.src_format = PIPE_FORMAT_R32G32_FLOAT,
+                                           .src_stride = 16};
+    struct poulsback_flat_bounds b;
+    float m[4][5] = {{0}};
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = rows};
+    /* the margin: 1 / 64 from the plane, then 1 / 4096, whose sum of sizes is 2 */
+    rows[0][0] = 1.0f, rows[1][0] = -1.0f, rows[2][1] = 1.0f, rows[3][1] = -1.0f;
+    CHECK(rows_bounds(c, &xy, 0, 3, &b) && b.radius == 1.0f);
+    m[3][4] = 1.0f, m[0][0] = 1.0f - 1.0f / 64;
+    CHECK(bounds_inside(m, &b));
+    m[0][0] = 1.0f - 1.0f / 4096;
+    CHECK(!bounds_inside(m, &b));
+    /* a turned square: the box's corners are out; the constant w adds nothing to the ball */
+    m[0][0] = m[0][1] = m[1][0] = 0.6f, m[1][1] = -0.6f;
+    m[3][4] = 0.0f, m[3][3] = 1.0f;
+    CHECK(bounds_inside(m, &b));
+    m[0][0] = m[0][1] = 0.75f;
+    CHECK(!bounds_inside(m, &b));
+    /* rows so near each other that their squares are lost: the ball holds nothing, the box them */
+    for (unsigned k = 0; k < 4; k++)
+        rows[k][0] *= 1e-24f, rows[k][1] *= 1e-24f;
+    CHECK(rows_bounds(c, &xy, 0, 3, &b) && b.radius == INFINITY);
+    m[0][0] = m[0][1] = m[1][0] = 1e24f, m[1][1] = -1e24f;
+    CHECK(!bounds_inside(m, &b));
+    m[0][0] = m[0][1] = m[1][0] = 0.4e24f, m[1][1] = -0.4e24f;
+    CHECK(bounds_inside(m, &b));
+    memset(rows, 0, sizeof(rows));
+    CHECK(rows_bounds(c, &xy, 0, 3, &b) && b.radius == 0.0f);
+    /* overflow: an infinite term, and rows whose sum is infinite */
+    m[0][0] = INFINITY;
+    CHECK(!bounds_inside(m, &b));
+    for (unsigned k = 0; k < 4; k++)
+        rows[k][0] = 3e38f;
+    CHECK(rows_bounds(c, &xy, 0, 3, &b));
+    memset(m, 0, sizeof(m));
+    m[3][4] = 1.0f, m[0][0] = 1e-38f; /* x = 3 */
+    CHECK(!bounds_inside(m, &b));
+    memset(m, 0, sizeof(m));
+    m[3][4] = -4.0f, m[3][0] = 1e-38f; /* w = -1, but for an infinite sum of the box's sides */
+    CHECK(!bounds_inside(m, &b));
+    /* each component counts, in the box and in the ball; one that the format lacks does not */
+    static const enum pipe_format format[] = {PIPE_FORMAT_R32G32_FLOAT, PIPE_FORMAT_R32G32B32_FLOAT,
+                                              PIPE_FORMAT_R32G32B32A32_FLOAT};
+    for (unsigned k = 0; k < 12; k++) {
+        const struct pipe_vertex_element some = {.src_format = format[k / 4], .src_stride = 16};
+        const bool has = k % 4 < k / 4 + 2;
+        const float lacking = k % 4 == 3 ? 1.0f : 0.0f;
+        memset(rows, 0, sizeof(rows));
+        rows[1][k % 4] = 3.0f, rows[3][k % 4] = -1.0f;
+        CHECK(rows_bounds(c, &some, 0, 3, &b) && b.radius == (has ? 2.0f : 0.0f) &&
+              b.low[k % 4] == (has ? -1.0f : lacking) && b.high[k % 4] == (has ? 3.0f : lacking));
+    }
+    c->vb[0] = (struct pipe_vertex_buffer){.buffer.resource = &vbo->base};
+}
+
+/* The bounds of random rows (few, so that both the box and the ball decide) against the rows
+ * themselves in double: never inside with a row on or past a plane, and inside when the whole box
+ * is. */
+static void bounds(struct poulsback_context *c)
+{
+    uint32_t seed = 1;
+#define RANDOM(scale)                                                                              \
+    ((float)((int32_t)(seed = seed * 1664525u + 1013904223u) >> 8) * (1.0f / 8388608.0f) * (scale))
+    static float rows[8][4];
+    const struct pipe_vertex_element element = {.src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                                                .src_stride = 16};
+    unsigned in = 0, ball = 0;
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = rows};
+    for (unsigned n = 0; n < 200000; n++) {
+        float m[4][5];
+        struct poulsback_flat_bounds b;
+        for (unsigned k = 0; k < 20; k++)
+            m[k / 5][k % 5] = RANDOM(k < 15 ? 1.0f : 0.5f);
+        m[3][4] = 2.0f + RANDOM(2.0f);
+        /* rows on a ring in x and y, z and w small or 0 */
+        for (unsigned k = 0; k < 8; k++) {
+            const float angle = RANDOM(3.2f), r = RANDOM(0.2f);
+            rows[k][0] = cosf(angle) + r, rows[k][1] = sinf(angle), rows[k][2] = r;
+            rows[k][3] = n & 1u ? 1.0f : r;
+        }
+        CHECK(rows_bounds(c, &element, 0, 7, &b));
+        double least = INFINITY, corners = INFINITY;
+        for (unsigned v = 0; v < 24; v++) {
+            double clip[4];
+            for (unsigned r = 0; r < 4; r++) {
+                clip[r] = m[r][4];
+                for (unsigned k = 0; k < 4; k++)
+                    clip[r] += (double)m[r][k] * (v < 8                ? rows[v][k]
+                                                  : (v - 8u) >> k & 1u ? b.high[k]
+                                                                       : b.low[k]);
+            }
+            double *to = v < 8 ? &least : &corners;
+            for (unsigned a = 0; a < 3; a++)
+                *to = MIN2(*to, clip[3] - fabs(clip[a]));
+        }
+        const bool inside = bounds_inside(m, &b);
+        in += inside, ball += inside && corners < 0.0;
+        if (inside ? least <= 0.0 : corners > 0.05)
+            CHECK(!"the bounds agree with the rows");
+    }
+    CHECK(in > 1000u && in < 199000u && ball > 100u);
+    c->vb[0] = (struct pipe_vertex_buffer){.buffer.resource = &vbo->base};
+#undef RANDOM
+}
+
 int main(void)
 {
     struct poulsback_context *c = calloc(1, sizeof(*c));
@@ -397,27 +803,30 @@ int main(void)
     /* indexed: a gathered quad strip (normals differ within each quad) and an equal one */
     repeated(c, 32, 32, true, false);
     repeated(c, 0, 32, false, false);
+    repeated(c, STRIP, POULSBACK_FLAT_SCAN + 64u, false, false);
     /* arrays: the same shapes without indices */
     repeated(c, 32, 32, true, true);
     repeated(c, 0, 32, false, true);
+    repeated(c, STRIP, POULSBACK_FLAT_SCAN + 64u, false, true);
 
     /* a write of the vertex buffer: new bytes, computed again (now a face: equal) */
     float *v = (float *)vbo->storage.cpu;
-    for (uint32_t i = 32; i < VERTS; i++)
+    for (uint32_t i = 32; i < STRIP; i++)
         v[6 * i + 3] = 0.0f, v[6 * i + 4] = 0.0f;
     vbo->writes++;
     changed(c, 32, 32, 0);
     CHECK(want.provoking == 0);
+    changed(c, STRIP, POULSBACK_FLAT_SCAN + 64u, 0); /* a miss gives up the stale entries */
     none_stale(c);
-    for (uint32_t i = 32; i < VERTS; i++)
+    for (uint32_t i = 32; i < STRIP; i++)
         v[6 * i + 3] = (float)(i / 2u), v[6 * i + 4] = 1.0f;
     vbo->writes++;
     changed(c, 32, 32, 0);
     CHECK(want.provoking != 0);
     /* a write of the index buffer: the strip runs backwards */
     uint32_t *ix = (uint32_t *)ibo->storage.cpu;
-    for (uint32_t i = 32; i < VERTS; i++)
-        ix[i] = 32u + (VERTS - 1u - i);
+    for (uint32_t i = 32; i < STRIP; i++)
+        ix[i] = 32u + (STRIP - 1u - i);
     ibo->writes++;
     changed(c, 32, 32, 0);
     none_stale(c);
@@ -465,13 +874,13 @@ int main(void)
         draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, false, &got);
         CHECK(!got.result && got.provoking);
     }
-    CHECK(scans - scans0 == 3u && uploads - uploads0 == 3u);
+    CHECK(scans - scans0 == 3u * reads(32, true, false) && uploads - uploads0 == 3u);
     vbo->mapped = false;
     ibo->mapped = true;
     scans0 = scans;
     for (unsigned k = 0; k < 3; k++)
         draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, false, &got);
-    CHECK(scans - scans0 == 3u);
+    CHECK(scans - scans0 == 3u * reads(32, true, false));
     ibo->mapped = false;
 
     /* a user vertex pointer keeps no write count: drawn as without the cache, nothing kept */
@@ -491,19 +900,28 @@ int main(void)
 #endif
     c->vb[0] = (struct pipe_vertex_buffer){.buffer.resource = &vbo->base};
 
+    last_byte(c);
+    second_colour(c);
+    few_rows(c);
+    clipped(c);
+    unknown(c);
+    far_rows(c);
+    limits(c);
+    bounds(c);
+
 #ifdef POULSBACK_FLAT_ENTRIES
     /* the oldest shape goes when a new one finds the cache full */
     release_cache(c);
-    /* shape K: start K % 32, 4 + 2 * (K / 32) indices, all inside the buffers */
+    /* shape K: start 32 + K % 16, 4 + 2 * (K / 16) indices, all inside the strip */
     for (uint32_t k = 0; k <= POULSBACK_FLAT_ENTRIES; k++)
-        draw(c, MESA_PRIM_QUAD_STRIP, k % 32u, 4u + 2u * (k / 32u), 0, false, &got);
+        draw(c, MESA_PRIM_QUAD_STRIP, 32u + k % 16u, 4u + 2u * (k / 16u), 0, false, &got);
     CHECK(c->flat && c->flat->count == POULSBACK_FLAT_ENTRIES);
     scans0 = scans;
-    draw(c, MESA_PRIM_QUAD_STRIP, 0, 4, 0, false, &got); /* shape 0: the oldest, given up */
-    CHECK(scans - scans0 == 1u);
+    draw(c, MESA_PRIM_QUAD_STRIP, 32, 4, 0, false, &got); /* shape 0: the oldest, given up */
+    CHECK(scans - scans0 == reads(4, true, false));
     scans0 = scans;
-    draw(c, MESA_PRIM_QUAD_STRIP, 0, 8, 0, false, &got); /* the newest is kept */
-    CHECK(scans == scans0);
+    draw(c, MESA_PRIM_QUAD_STRIP, 32, 12, 0, false, &got); /* the newest is kept */
+    CHECK(scans - scans0 == reads(12, true, true));
 #endif
     /* the cache holds no reference on the app's buffers (a deleted one's storage goes at once),
      * and its release lets go of every row buffer it made */
