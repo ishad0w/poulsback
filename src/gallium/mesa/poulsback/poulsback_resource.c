@@ -184,6 +184,7 @@ struct poulsback_resource_domain {
     pthread_mutex_t lock;
     pthread_cond_t unmapped; /* a transfer left TRANSFERS; its timed waits are CLOCK_MONOTONIC */
     int error, cleanup_error;
+    bool kms_refusal_said;
     /* The context that wrote buffer bytes, and whether it is not the only one so far: storage used
      * before may then hold another's. */
     const struct pipe_context *writer;
@@ -1034,11 +1035,20 @@ static bool export_resource(struct pipe_screen *screen, struct pipe_context *ctx
     }
     /* GBM asks for every buffer's KMS handle, imports too, so a refusal is no news for a
      * non-scanout image or for a video plane off a KMS fd. It is for a window image made here for
-     * scanout: GBM keeps handle 0, and the compositor's ADDFB2 fails with ENOENT. */
-    if (ret && !(ret == -EOPNOTSUPP && handle->type == WINSYS_HANDLE_TYPE_KMS &&
-                 (plane || (!r->texture && !(r->scanout_bound && poulsback_ws_has_kms(d->ws))))))
+     * scanout: GBM keeps handle 0, and the compositor's ADDFB2 fails with ENOENT. Said once, then
+     * traced: KWin asks four times for each cursor image. */
+    const bool no_kms = ret == -EOPNOTSUPP && handle->type == WINSYS_HANDLE_TYPE_KMS;
+    const bool news =
+        ret &&
+        !(no_kms && (plane || (!r->texture && !(r->scanout_bound && poulsback_ws_has_kms(d->ws)))));
+    if (news && no_kms && d->kms_refusal_said) {
+        POULSBACK_TRACE("no KMS handle for image %ux%u, bound for scanout\n", r->base.width0,
+                        r->base.height0);
+    } else if (news) {
         fprintf(stderr, "poulsback: resource export (type %u usage 0x%x) refused (%d)\n",
                 handle->type, usage, ret);
+        d->kms_refusal_said |= no_kms;
+    }
     error(d, ret);
     pthread_mutex_unlock(&d->lock);
     return !ret;

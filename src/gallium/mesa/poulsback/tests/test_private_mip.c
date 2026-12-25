@@ -14693,8 +14693,8 @@ static void scanout_kms_fixture(int fd)
               kms_create_count == made + 7);
         /* write-back: SHARED alone (not bound for scanout: its KMS probe is answered quietly), and
          * bound for scanout at a size no connector lists (the listed mode's width, another
-         * height), or with that connector disconnected (its stale modes do not count); each KMS
-         * refusal one stderr line: GBM would hand out handle 0 */
+         * height), or with that connector disconnected (its stale modes do not count); the first
+         * KMS refusal of a screen is one stderr line: GBM would hand out handle 0 */
         for (int c = 0; c < 3; c++) {
             struct pipe_resource w = p;
             uint32_t bytes = 16384;
@@ -14714,7 +14714,7 @@ static void scanout_kms_fixture(int fd)
             err_begin();
             CHECK(!ls.resource_get_handle(&ls, NULL, wb, &ph, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE));
             err_end(said, sizeof(said));
-            if (c == 0)
+            if (c != 1)
                 CHECK(!said[0]);
             else
                 CHECK(!strncmp(said, "poulsback: resource export (type 1 ", 35) &&

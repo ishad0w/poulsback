@@ -51,9 +51,10 @@ Write-back images do not return KMS handles, and nothing does off a primary node
 on a non-texture image or on a video plane off a primary node is refused without a stderr line (GBM
 and wlroots ask for every buffer, imports included).
 
-The exception is a window image created on a primary node bound for scanout. Its refusal prints
-`poulsback: resource export (type 1 ...) refused (-95)`, since GBM would hand the compositor
-handle 0 and its ADDFB2 would fail with ENOENT.
+The exception is a window image created on a primary node bound for scanout. The first such refusal
+of a screen prints `poulsback: resource export (type 1 ...) refused (-95)`, since GBM would hand the
+compositor handle 0 and its ADDFB2 would fail with ENOENT. `POULSBACK_TRACE` names each later one
+with its size.
 
 Lifetime and refusal rules for handles and FDs:
 
