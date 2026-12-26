@@ -93,31 +93,6 @@ class KernelSource(unittest.TestCase):
 
 
 class KernelBuild(unittest.TestCase):
-    def test_every_work_and_timer_callback_is_a_stack_root(self):
-        """A work or timer callback starts on a stack of its own: build-kernel.py bounds it only
-        as a STACK_ROOTS entry, so each one the module defines (its own sources and the lines
-        the gma500 patch adds) is there."""
-        source = ast.parse((ROOT / "tools/build-kernel.py").read_text())
-        roots = next(
-            ast.literal_eval(node.value)
-            for node in source.body
-            if isinstance(node, ast.Assign) and node.targets[0].id == "STACK_ROOTS"
-        )
-        callback = re.compile(
-            r"^(\+?)(?:static\s+)?void\s+(\w+)\s*\(\s*struct\s+(?:work_struct|timer_list)"
-            r"\s*\*\s*\w*\s*\)\s*$",
-            re.M,
-        )
-        found = set()
-        for path in sorted((ROOT / "kernel").rglob("*")):
-            if path.suffix in (".c", ".patch"):
-                for match in callback.finditer(path.read_text()):
-                    if path.suffix == ".c" or match.group(1):
-                        found.add(match.group(2))
-        self.assertIn("engine_start_work", found)
-        self.assertIn("psb_intel_commit_work", found)
-        self.assertEqual(sorted(found - set(roots)), [])
-
     def test_nested_gcc_clones_match_the_stack_usage_name(self):
         symbol = runpy.run_path(str(ROOT / "tools/build-kernel.py"))["kernel_stack_symbol"]
         stack_name = "llist_add.constprop.isra"
@@ -125,42 +100,79 @@ class KernelBuild(unittest.TestCase):
         self.assertEqual(symbol(stack_name), stack_name)
         self.assertNotEqual(symbol("llist_add.isra.0.constprop.0"), stack_name)
 
-    def test_stack_roots_replace_the_default_entry_points(self):
-        # Object parsing is stubbed: two leaf functions in one object, one given as the root.
+    def test_the_stack_bound_covers_functions_that_nothing_calls(self):
+        # Object parsing is stubbed: a callback that only a pointer names, over a helper, and
+        # module_init's alias; a trampoline has no frame of its own, and a cold part's jump back
+        # is no call.
         spec = importlib.util.spec_from_file_location(
-            "build_kernel_roots", ROOT / "tools/build-kernel.py"
+            "build_kernel_stack", ROOT / "tools/build-kernel.py"
         )
         tool = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(tool)
-        with tempfile.TemporaryDirectory() as work:
-            stage = Path(work)
-            (stage / "a.c").write_text("")
-            (stage / "a.o").write_bytes(b"object")
-            graph = {"entry_one": {"edges": []}, "entry_two": {"edges": []}}
-            receipt = {"object": "a.o", **tool.identity(stage / "a.o")}
-            symbols = [{"name": name, "binding": 1} for name in graph]
+        policy = {"architecture": "x86_32", "thread_size_bytes": 8192}
+        call = {"target": "helper", "relocation": False}
+        graph = {
+            "callback": {"edges": [call]},
+            "helper": {"edges": []},
+            "helper.cold": {
+                "edges": [{"target": "helper", "instruction": "jmp", "relocation": False}]
+            },
+            "init_module": {"edges": []},
+            "__SCT__tp_func_event": {"edges": []},
+        }
+        symbols = [
+            {"name": name, "binding": binding, "address": (1, address)}
+            for name, binding, address in (
+                ("callback", 0, 0),
+                ("helper", 0, 16),
+                ("psb_init", 0, 32),
+                ("init_module", 1, 32),
+                ("__SCT__tp_func_event", 1, 48),
+            )
+        ]
+
+        def bound(**sizes):
             frames = [
                 {
                     "report": "a.su",
-                    "location": f"a.c:1:{name}",
+                    "location": f"a.c:1:1:{name}",
                     "qualifier": "static",
                     "bytes": size,
                 }
-                for name, size in (("entry_one", 96), ("entry_two", 160))
+                for name, size in sizes.items()
             ]
-            policy = {"architecture": "x86_32", "thread_size_bytes": 8192}
-            with (
-                mock.patch.object(tool, "kernel_stack_calls", return_value=(graph, receipt)),
-                mock.patch.object(tool, "kernel_object_function_symbols", return_value=symbols),
-            ):
-                given = tool.kernel_module_stack_usage(
-                    stage, policy, frames, roots=[("a", "entry_two")]
-                )
-                default = tool.kernel_module_stack_usage(stage, policy, frames)
-        self.assertEqual(given["errors"], [])
-        self.assertEqual([path["name"] for path in given["paths"]], ["a:entry_two"])
-        self.assertEqual(given["max_conservative_su_bytes"], 160)
-        self.assertIn("Missing or ambiguous emitted function", default["errors"][0])
+            with tempfile.TemporaryDirectory() as work:
+                stage = Path(work)
+                (stage / "a.c").write_text("")
+                (stage / "a.o").write_bytes(b"object")
+                receipt = {"object": "a.o", **tool.identity(stage / "a.o")}
+                with (
+                    mock.patch.object(tool, "kernel_stack_calls", return_value=(graph, receipt)),
+                    mock.patch.object(tool, "kernel_object_function_symbols", return_value=symbols),
+                ):
+                    return tool.kernel_module_stack_usage(stage, policy, frames)
+
+        result = bound(callback=3000, helper=3144, psb_init=100)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual((result["functions"], result["max_conservative_su_bytes"]), (3, 6144))
+        for sizes, path in (
+            ({"callback": 3001, "helper": 3144, "psb_init": 100}, "callback > helper"),
+            ({"callback": 100, "helper": 100, "psb_init": 6145}, "init_module"),
+        ):
+            result = bound(**sizes)
+            self.assertEqual(result["status"], "FAIL")
+            self.assertIn(f"exceeds reserved budget: 6145 > 6144 in {path}", result["errors"][0])
+        self.assertIn("Missing", bound(callback=100, helper=100)["errors"][0])
+
+        # A self-call: refused, unless the table bounds it; then each of its frames counts.
+        graph["helper"]["edges"].append(
+            {"target": "helper", "instruction": "call", "relocation": False}
+        )
+        sizes = {"callback": 1000, "helper": 1000, "psb_init": 100}
+        self.assertIn("Recursive module call path: a:helper", bound(**sizes)["errors"][0])
+        with mock.patch.dict(tool.STACK_RECURSION, {"helper": 2}):
+            result = bound(**sizes)
+        self.assertEqual((result["errors"], result["max_conservative_su_bytes"]), ([], 4000))
 
     def test_module_selfcheck_is_opt_in(self):
         # Only the argument asks for it; the environment never does.

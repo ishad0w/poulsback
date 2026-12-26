@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 """The coverage gate, per function: every live product function is executed by a host
-suite (gcov), or it is a debt with a step, or a named exclusion (COVERAGE_EXCLUSIONS, each with its reason). An exclusion
+suite or a Gallium fixture (gcov), or it is a debt with a step, or a named exclusion (COVERAGE_EXCLUSIONS, each with its reason). An exclusion
 that is no longer live, that a suite executes or that is also listed as a debt is itself
 an error, so the table cannot rot. Line coverage is reported, never ratcheted. The run also checks the reach
 gates (tools/quality.py reach), whose builds it shares. docs/development/tests.md#quality-gates
@@ -11,12 +11,15 @@ owns the rules.
 
 usage: coverage.py check [--inputs DIR] [--linux-source DIR] [--report FILE] [--hits]
 
-A live function is one a product link keeps and the LTO link does not drop
-(the `dead` and `never-runs` gates of docs/development/tests.md#quality-gates).
+A live function is one that a product link keeps or the VA driver uses, and that the LTO link does
+not drop (the `dead` and `never-runs` gates of docs/development/tests.md#quality-gates).
+
+The Gallium fixtures (tools/quality.py gallium) are built once more, with gcov and without inlining,
+in a Mesa tree of their own. Their executed functions count, their lines are not reported.
 
 --linux-source DIR (`make coverage LINUX_SOURCE=DIR`, the locked Linux source) also runs
 the display fixtures (tools/check-display-modeset.py, whose log must match the golden file,
-and tools/check-display-gtt.py) under gcov. They compile extracted bodies, so their executed
+and tools/check-display-gtt.py) under gcov. They compile staged copies, so their executed
 functions count by name: a project file's for that file, the patched gma500 files' for
 kernel/linux/6.1/gma500.patch; their lines are not reported. Without it they do not count,
 so the list's entries assume a checkpoint that passes LINUX_SOURCE.
@@ -29,6 +32,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -36,7 +40,6 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCT = ("kernel", "src", "include")
 PATCH = "kernel/linux/6.1/gma500.patch"
 # The strict host flags (tools/build-userspace.py) at -O0, so every line maps to code.
 FLAGS = ["-std=c11", "-O0", "-g", "--coverage", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow"]
@@ -53,20 +56,18 @@ EXCLUDED = {
         "kernel/compat/poulsback_compat.h": "poulsback_set_pages poulsback_shrinker shrinker_free",
     },
     "a few calls or one choice between constants: a test would only repeat the text": {
-        "kernel/compat/poulsback_compat.h": "bus_get_dev_root vm_flags_set",
+        "kernel/compat/poulsback_compat.h": "bus_get_dev_root poulsback_plane_blend_modes vm_flags_set",
         "kernel/debug/poulsback_metrics.c": "metrics_open poulsback_engine_hang_open",
-        "kernel/display/poulsback_display_psb_source.c": "poulsback_display_psb_plane_init",
         "kernel/display/poulsback_hdmi.c": "hdmi_connector_destroy hdmi_ddc_functionality",
         "kernel/display/poulsback_overlay.c": "ovl_debugfs_open",
+        "kernel/integration/poulsback_sleep.c": "gma_pm_notifier_register gma_pm_notifier_unregister",
         "kernel/video/poulsback_video.c": "video_fence_driver",
-        PATCH: """
-            gma_connector_destroy_state gma_connector_duplicate_state
-            gma_connector_reset gma_pm_notifier_register gma_pm_notifier_unregister
-            psb_chip_sgx_power psb_fbdev_clear psb_master_drop psb_master_set
-            psb_msvdx_power psb_sgx_has_island psb_sgx_island""",
+        "kernel/integration/poulsback_engine_power.c": "psb_msvdx_power psb_sgx_has_island psb_sgx_island",
+        PATCH: "psb_chip_sgx_power psb_fbdev_clear psb_master_drop psb_master_set",
     },
     "an order, two register words and a branch, held by review: a test would repeat the text": {
-        PATCH: "psb_intel_sdvo_get_modes_body psb_postclose psb_sgx_bases",
+        "kernel/integration/poulsback_engine_power.c": "psb_sgx_bases",
+        PATCH: "psb_intel_sdvo_get_modes_body psb_postclose",
     },
 }
 COVERAGE_EXCLUSIONS = {
@@ -88,8 +89,23 @@ def quality(root):
     return tool(root, "poulsback_quality", "tools/quality.py")
 
 
-def suite_run(root, lists, name, directory):
-    """Build one host suite with gcov in its own directory and run it."""
+def counted_exit(directory):
+    """The link options that make a program write its counts before _exit(), by which the child
+    processes of many cases leave: gcov writes them at exit() only."""
+    source, obj = directory / "counted_exit.c", directory / "counted_exit.o"
+    source.write_text(
+        "void __gcov_dump(void);\n"
+        "void __real__exit(int) __attribute__((noreturn));\n"
+        "void __wrap__exit(int);\n"
+        "void __wrap__exit(int status)\n{\n    __gcov_dump();\n    __real__exit(status);\n}\n"
+    )
+    subprocess.run(["cc", "-O2", "-fPIC", "-c", str(source), "-o", str(obj)],
+                   check=True, capture_output=True)  # fmt: skip
+    return ("-Wl,--wrap=_exit", str(obj))
+
+
+def suite_run(root, lists, name, directory, link=()):
+    """Build one host suite with gcov and the LINK options in its own directory and run it."""
     relatives, options = lists.components[name]
     include = [f"-I{root}/src/{d}" for d in ("compiler", "raster", "video")]
     include += [
@@ -104,12 +120,8 @@ def suite_run(root, lists, name, directory):
         objects.append((relative, obj))
     binary = directory / name
     subprocess.run(["cc", *FLAGS, *(str(o) for _, o in objects), *lists.userspace.component_link_options(name),
-                    "-o", str(binary)], check=True, capture_output=True)  # fmt: skip
-    argv = [str(binary)]
-    if name == "depth-cube-mesh":
-        (directory / "cases").mkdir()
-        argv.append(str(directory / "cases"))
-    done = subprocess.run(argv, cwd=root, capture_output=True, timeout=TIMEOUT)
+                    *link, "-o", str(binary)], check=True, capture_output=True)  # fmt: skip
+    done = subprocess.run([str(binary)], cwd=root, capture_output=True, timeout=TIMEOUT)
     if done.returncode:
         raise RuntimeError(f"host suite {name} failed under gcov:\n{done.stderr.decode()[-2000:]}")
     return objects
@@ -146,7 +158,7 @@ def gcov(root, objects):
 
 
 def extracted(directory):
-    """{(file name, function)} the fixtures run in DIRECTORY executed in bodies they extracted."""
+    """{(file name, function)} the fixtures run in DIRECTORY executed in the copies they compiled."""
     return {
         (Path(entry["file"]).name, function["name"])
         for data in directory.glob("*.gcda")
@@ -159,8 +171,8 @@ def extracted(directory):
 
 def modeset_run(root, source, directory):
     """{(path, function)} the display modeset fixture executes on the locked Linux source.
-    It stages, patches and extracts the sources as tools/check-display-modeset.py does, so
-    gcov names each body's <file>.current.inc."""
+    It stages, patches and copies the sources as tools/check-display-modeset.py does, so
+    gcov names each function's <file>.current.inc."""
     check = tool(root, "poulsback_display_modeset", "tools/check-display-modeset.py")
     directory.mkdir()
     source = source.resolve(strict=True)
@@ -185,9 +197,7 @@ def modeset_run(root, source, directory):
         )
     paths = dict.fromkeys(check.ITEMS, PATCH)
     paths.update((name, name) for name in check.PROJECT_ITEMS)
-    paths = {
-        Path(name).name.replace(".", "-") + ".current.inc": path for name, path in paths.items()
-    }
+    paths = {check.include_name(name): path for name, path in paths.items()}
     if len(paths) != len(check.ITEMS) + len(check.PROJECT_ITEMS):
         raise ValueError("display modeset fixture: two extracted items share a file name")
     return {(paths[name], function) for name, function in extracted(directory) if name in paths}
@@ -198,15 +208,57 @@ def gtt_run(root, source, directory):
     source. At -O0: gcov does not list a function the compiler inlined away."""
     check = tool(root, "poulsback_display_gtt", "tools/check-display-gtt.py")
     check.run(source, directory, flavors={"gcov": ["-O0", "--coverage"]})
-    paths = dict.fromkeys(check.DISPLAY_BODIES, str(check.DISPLAY_SOURCE.relative_to(check.ROOT)))
-    return {(paths.get(name, PATCH), function) for name, function in extracted(directory)}
+    paths = {
+        name: str(source.relative_to(check.ROOT))
+        for source in check.PROJECT_SOURCES
+        for name in re.findall(r"(?m)^\w[^\n(;=]*?(\w+)\([^;{}]*\)\n\{", source.read_text())
+    }
+    return {(paths.get(function, PATCH), function) for _, function in extracted(directory)}
 
 
-UNEXECUTED = "no host suite executes it"
+OVERLAY = "src/gallium/drivers/poulsback/"
+# Where packaging/tools/mesa.py overlay() takes a file of OVERLAY from: the first prefix that fits.
+OVERLAID = (
+    ("compiler/", "src/compiler/"),
+    ("raster/", "src/raster/"),
+    ("uapi/", "include/uapi/poulsback/"),
+    ("", "src/gallium/mesa/poulsback/"),
+)
+
+
+def overlaid(path):
+    """The repository path of a source file of the staged Mesa tree; None outside our driver."""
+    _, ours, relative = path.partition(OVERLAY)
+    if not ours:
+        return None
+    staged, origin = next(pair for pair in OVERLAID if relative.startswith(pair[0]))
+    return origin + relative[len(staged) :]
+
+
+def gallium_run(root, tools, directory, build_dir, jobs):
+    """{(path, function)} the Gallium fixtures execute. Without inlining: gcov does not list a
+    function that the compiler inlined away. (-O0 does not link: Mesa's headers name functions that
+    only an optimised build drops.)"""
+    build, _, tests = tools.gallium_fixtures(
+        root, directory, build_dir, jobs, ("--coverage", "-fno-inline"), counted_exit(build_dir)
+    )
+    if tests.returncode:
+        raise RuntimeError(f"Gallium fixtures failed under gcov:\n{tests.stdout[-4000:]}")
+    return {
+        (overlaid(entry["file"]), function["name"])
+        for data in (build / OVERLAY).rglob("*.gcda")
+        for entry in gcov_files(data)
+        if overlaid(entry["file"])
+        for function in entry["functions"]
+        if function["execution_count"]
+    }
+
+
+UNEXECUTED = "no host suite or fixture executes it"
 
 
 def debts(live, hosted, exclusions=COVERAGE_EXCLUSIONS):
-    """Live product functions no host suite executes, except the named exclusions; an
+    """Live product functions no host suite or fixture executes, except the named exclusions; an
     exclusion that is not live or is executed is a hit."""
     hits = {}
     for relative, function in live:
@@ -292,20 +344,24 @@ def main(argv=None):
                         pool.submit(run, root, args.linux_source, scratch / run.__name__)
                         for run in (modeset_run, gtt_run)
                     ]
+                    link = counted_exit(scratch)
                     futures = [
-                        pool.submit(suite_run, root, lists, n, scratch / n)
+                        pool.submit(suite_run, root, lists, n, scratch / n, link)
                         for n in lists.components
                     ]
                     objects = [item for future in futures for item in future.result()]
                     executed = {f for run in fixtures or () for f in run.result()}
                 merged = gcov(root, objects)
                 hits, state = product.result()
+            fixed = gallium_run(
+                root, tools, directory, (root / args.build_dir).resolve(), args.jobs
+            )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         live = sorted(key for key, kept in state.items() if kept)
         hosted = {
             (r, f) for r, d in merged.items() for f, c in d["functions"].items() if c
-        } | executed
+        } | executed | fixed  # fmt: skip
         hits["coverage"] = debts(live, hosted)
         gates = [*tools.REACH_GATES, "coverage"]
         listed, closed = tools.load_debts(root)
@@ -324,6 +380,7 @@ def main(argv=None):
         summary = (f"live product functions {len(live)}, {len(unexecuted)} unexecuted; host lines {hit}/{total} "
                    "(reported, not ratcheted); "
                    + ", ".join(f"{g} {len(hits[g])}" for g in tools.REACH_GATES)
+                   + f"; Gallium fixtures {len(fixed)} functions"
                    + (f"; display fixtures {len(executed)} functions" if args.linux_source else "")
                    + f"; {time.monotonic() - begin:.0f} s")  # fmt: skip
         if errors:

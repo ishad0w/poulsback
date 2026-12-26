@@ -6,7 +6,6 @@
 ROW = 8  # dwords per data-store row; DS0 and DS1 rows alternate
 TEMPSTART = 48
 
-GROUP = ("mov", "arith", "flow", "logic")
 CC = ("p0 ", "p1 ", "p2 ", "if0 ", "if1 ", "aluz ", "alun ", "")
 REG = ("ir0", "ir1", "tim")
 MOVS_DEST = {
@@ -20,7 +19,6 @@ MOVS_DEST = {
     7: "tim",
 }
 
-SWZ = ("s1l", "s1h", "s2l", "s2h")
 MOV_TYPE = {0: "movs", 1: "mov16", 2: "mov32", 3: "mov64", 4: "mov128", 5: "movsa"}
 ARITH_TYPE = {0: "add", 1: "sub", 2: "adc", 3: "sbc", 4: "mul", 5: "abs"}
 FLOW_TYPE = ("tstz", "tstn", "bra", "call", "rtn", "halt", "nop", "alum")
@@ -231,16 +229,6 @@ def data_slot(i):
 
 def slot_index(bank, k):
     return (2 * (k // ROW) + bank) * ROW + k % ROW
-
-
-def doutu0_text(v):
-    """DOUTU word 0 on SGX535 (limited phases): CBASE 3:0, COFF 7:4, EXE 18:8 (16-byte units),
-    dependencies 19-21. The code offset from the USE code heap base is (CBASE - 15) & 15 : COFF : EXE
-    ."""
-    cb, coff, exe = v & 15, (v >> 4) & 15, (v >> 8) & 0x7FF
-    off = ((cb - 15) & 15) << 19 | coff << 15 | exe << 4
-    deps = "".join(n for b, n in ((19, " iter"), (20, " tex"), (21, " pdsdma")) if v >> b & 1)
-    return "code+0x%x%s" % (off, deps)
 
 
 # --- route tracer -----------------------------------------------------------------------------------
