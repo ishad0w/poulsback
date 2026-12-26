@@ -295,6 +295,8 @@ def write_tunnel_creek_fixture(stage, output):
         "tnc_sdvo_find_pll",
         "tnc_wait_pipe_b",
         "tnc_pipe_b_pair",
+        "tnc_link_reset",
+        "tnc_link_setup",
         "tnc_sdvo_mode_set",
         "tnc_plane_b",
         "tnc_sdvo_dpms",

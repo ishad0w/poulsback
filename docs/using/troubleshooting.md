@@ -45,9 +45,10 @@ The desktop then shows a notification at login that says so.
     xrandr
     ```
 
-    A Tunnel Creek machine that was started without a monitor, or with one switched off, may have no
-    HDMI output at all: its firmware then leaves the port unset. Connect the monitor, switch it on and
-    restart the machine.
+    A Tunnel Creek machine that was started without a monitor may have a dark HDMI port: its
+    firmware then leaves the port unset, and the driver sets it up, which is not yet tried on a board.
+    If it stays dark for more than 10 seconds after you connect the monitor, restart the machine with
+    the monitor connected, and report it.
 
 - **A game left the panel in a small mode:** a killed SDL 1.2 or Quake-engine game cannot switch
   back itself. This restores the preferred mode:
@@ -223,7 +224,8 @@ Most of these lines appear in healthy systems and need no action; where one does
 | --- | --- | --- |
 | `Xorg.0.log` | `(EE) Failed to load module "psb"`, `"psbdrv"` or `"fbdev"` | X's autoconfiguration also tries older drivers for this GPU (`psb`, `psbdrv`) and the generic `fbdev`; they are not installed. |
 | Kernel log | `HDMI function unavailable (N)` | The board has no usable HDMI function (GMA 600); the panel runs without it. Only a problem if the board has an HDMI port you expected to work. |
-| Kernel log | `Tunnel Creek: SDVO link not set up` | The firmware did not set up the port, so there is no HDMI output. Connect the monitor and switch it on, then restart the machine: the firmware may set up the port only when it finds one. |
+| Kernel log | `Tunnel Creek: SDVO link set up` | The firmware left the HDMI port's link unset, as it may when it finds no monitor, and the driver set it up. |
+| Kernel log | `Tunnel Creek: SDVO link in an unknown state (…)`, `SDVO link does not take its set-up (…)` | HDMI stays dark. Restart the machine with the monitor connected, and report it with the whole log. |
 | Kernel log | `Tunnel Creek: … no HDMI`, `no GMBUS` | The driver found no second display function, its control bus failed, or the HDMI chip did not start. Only a problem if it has an HDMI port you expected to work; then please report it with the whole log. |
 | Kernel log | `Tunnel Creek: pipe B's PLL does not lock` | This mode cannot be shown over HDMI; choose another one and report it. |
 | Kernel log | `GTT owned by the driver at …` | A Tunnel Creek firmware without a GTT of its own: there is no text console, use ssh. |

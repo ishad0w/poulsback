@@ -12,12 +12,11 @@ which outputs have been exercised. Compare your board with [Devices](../devices/
 
 Tunnel Creek is experimental: one board with Linux 6.1 has run the driver. It has no system sleep or
 hibernation, backlight control, overlay plane or plane rotation: X's turn by 180 degrees goes
-through a copy, which was not tried on this board. HDMI works through an SDVO receiver if the
-firmware has set up its link. On that board it had not when nothing was connected or the display was
-off, so connect the monitor and switch it on before you start the machine. After that, one that
-comes or goes is noticed within 10 seconds; one exchanged for another faster than that, only when a
-program asks (`xrandr`). Without an EDID X offers at most 1024x768. 1080p video on a full 1920x1080
-screen plays below 30 fps, because the 3D engine draws it
+through a copy, which was not tried on this board. HDMI works through an SDVO receiver. A
+monitor that comes or goes is noticed within 10 seconds, and without an EDID X offers at most 1024x768.
+Not yet tried on a board: a start with nothing connected, where the driver has to set up the
+receiver's link itself. 1080p video on a full
+1920x1080 screen plays below 30 fps, because the 3D engine draws it
 ([details](../hardware/platforms.md#tunnel-creek)).
 
 Mesa exposes OpenGL 2.1 compatibility and OpenGL ES 2.0 contexts, with OpenGL ES-CM 1.1

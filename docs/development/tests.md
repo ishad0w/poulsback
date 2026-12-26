@@ -325,7 +325,7 @@ Tunnel Creek's own display code runs in a fixture of its own
 ([`test_tunnel_creek.c`](../../tests/kernel/test_tunnel_creek.c)) against the registers of its two
 display functions: the FIFO setup by the pipes that run, the LVDS port word from the panel's
 polarities and depth, the outputs a load makes and the line for each it cannot make, and pipe B's mode
-set and DPMS, with a PLL that locks late or never.
+set and DPMS, with a PLL that locks late or never and an SDVO link that the firmware left unset.
 
 The same fixture extracts the production typed geometry check and exercises 1024×600, 1360×768,
 1366×768 and 1600×768 modes, including different valid padded pitches and the 128-byte-aligned row

@@ -79,7 +79,7 @@ static u32 regs[2][0x72000 / 4];
 static struct {
     int kind, function;
     u32 reg, value;
-} events[64];
+} events[200];
 static unsigned int event_count;
 static struct drm_psb_private owner;
 #define REG(function, reg) regs[function][(reg) / 4]
@@ -116,6 +116,8 @@ static int lock_after, lock_reads;
 /* Status reads until pipe B follows its enable, on the graphics function alone; stuck: never. */
 static unsigned int pipe_steps;
 static bool pipe_stuck;
+/* The SDVO link stays unset, whatever is written. */
+static bool link_stuck;
 static u32 reg_read(int function, u32 reg)
 {
     /* Both pipes are read under the FIFO's lock. */
@@ -146,6 +148,8 @@ static void reg_write(int function, u32 reg, u32 value)
         pipe_steps = pipe_stuck ? 0 : 3;
         value = (value & ~(u32)PIPECONF_ACTIVE) | (REG(GFX, PIPEBCONF) & PIPECONF_ACTIVE);
     }
+    if (function == AUX && reg == 0x7000 && link_stuck)
+        value = 0x60;
     REG(function, reg) = value;
 }
 #define REG_READ(reg) ((void)dev, reg_read(GFX, (reg)))
@@ -327,6 +331,8 @@ static void reset(void)
     lock_after = lock_reads = fitter_pipe = 0;
     pipe_steps = warns = infos = errors = sdvo_inits = 0;
     sdvo_starts = true;
+    link_stuck = false;
+    REG(AUX, 0x7000) = 0x50;
 }
 
 /* HW-TNC-007: the whole FIFO to the one pipe that runs, an even split for two; the priority bits
@@ -396,9 +402,9 @@ static void hooks(void)
     assert(tnc_chip_ops.sdvo_mask == 2 && tnc_chip_ops.chip_teardown == tnc_chip_teardown);
 }
 
-/* The LVDS always. The SDVO port only with the second function, its GMBUS and the link the firmware
- * has set up; each way to no HDMI but the GMBUS's, which the chip setup names, has its line, and
- * none writes a register. */
+/* The LVDS always. The SDVO port only with the second function and its GMBUS, whether or not the
+ * firmware has set up the link, but not with a link in any other state; each way to no HDMI but the GMBUS's, which the chip setup names, has
+ * its line, and none writes a register. */
 static void outputs(void)
 {
     static const struct {
@@ -407,7 +413,8 @@ static void outputs(void)
         unsigned int inits, warns, infos;
     } rows[] = {
         {true, true, true, 0x50, 1, 0, 0},  {true, true, false, 0x50, 1, 1, 0},
-        {true, true, true, 0x60, 0, 0, 1},  {true, true, true, 0, 0, 0, 1},
+        {true, true, true, 0x60, 1, 0, 0},  {true, true, true, 0, 0, 1, 0},
+        {true, true, true, 0x40, 0, 1, 0},  {true, true, true, 0xffffffffU, 0, 1, 0},
         {true, false, true, 0x50, 0, 0, 0}, {false, false, true, 0x50, 0, 1, 0},
     };
 
@@ -519,6 +526,102 @@ static void mode_set(void)
     base_error = 0;
 }
 
+/* HW-TNC-014: the whole set-up, write for write. {0, 0} ends a table. */
+struct link_write {
+    u32 reg, value;
+};
+static const struct link_write link_begin[] = {{SDVOB, 0},     {0x6102c, 0},   {0x61170, 0},
+                                               {0x6102c, 0xf}, {0x7000, 0x40}, {0, 0}};
+static const struct link_write link_round[] = {{0x7000, 0x51},
+                                               {0x7000, 0x50},
+                                               {0x7014, 0x4800},
+                                               {0x700c, 0xbb4ff},
+                                               {0x61170, 0x20022160},
+                                               {0x7010, 0x06000200},
+                                               {0, 0}};
+static const struct link_write link_pulse[] = {
+    {0x700c, 0x08000}, {0x700c, 0x8b400}, {0x700c, 0x8b4ff}, {0, 0}};
+static const struct link_write link_end[] = {
+    {0x7000, 0x51},        {0x7000, 0x50},        {0x7010, 0x02000200},
+    {0x7014, 0x4000},      {0x61170, 0x20022160}, {0x7010, 0x02000200},
+    {0x7014, 0x0800},      {0x7014, 0x4800},      {0x7014, 0},
+    {0x7000, 0x40},        {0x7000, 0x50},        {0x7014, 0x4000},
+    {0x61170, 0x20022160}, {SDVOB, 0x60000080},   {0, 0}};
+
+static bool link_register(u32 reg)
+{
+    return (reg >= 0x7000 && reg < 0x7100) || reg == 0x6102c || reg == 0x61170 || reg == SDVOB;
+}
+/* The writes of a table follow each other from the event AT on; the place after them. */
+static unsigned int follow(unsigned int at, const struct link_write *writes)
+{
+    for (; writes->reg; writes++, at++) {
+        assert(at < event_count && events[at].kind == WRITE && events[at].function == AUX);
+        assert(events[at].reg == writes->reg && events[at].value == writes->value);
+    }
+    return at;
+}
+/* No write to the link or its port, on either function. */
+static bool link_untouched(void)
+{
+    for (unsigned int i = 0; i < event_count; i++)
+        if (events[i].kind == WRITE && link_register(events[i].reg))
+            return false;
+    return true;
+}
+
+/* A link that the firmware left unset is set up after the PLL's lock and before the timings, on the
+ * second function alone. One that is set up, or in a state nobody has seen, or whose pipe still runs,
+ * gets no write at all. One that does not take it: an error and no picture. */
+static void link_setup(void)
+{
+    static const u32 running[] = {PIPECONF_ACTIVE, PIPEACONF_ENABLE};
+    unsigned int at, first = 0;
+
+    hd.clock = 148500;
+    divisors = (struct gma_clock_t){.n = 6, .m = 93, .p1 = 1, .p = 10};
+    reset();
+    REG(AUX, 0x7000) = 0x60;
+    /* The encoder's mode set comes first: its port word is back at the end, without its enable. */
+    REG(AUX, SDVOB) = 0x60000080U | SDVO_ENABLE;
+    assert(!set_mode() && infos == 1 && !errors);
+    while (!(events[first].kind == WRITE && link_register(events[first].reg)))
+        assert(++first < event_count);
+    assert((int)first > happened(SETTLE));
+    at = follow(first, link_begin);
+    for (int round = 0; round < 2; round++) {
+        at = follow(at, link_round);
+        for (int pulse = 0; pulse < 6; pulse++)
+            at = follow(at, link_pulse);
+    }
+    at = follow(at, link_end);
+    assert(at - first == 67 && written(AUX, HTOTAL_B, 0) > (int)at - 1);
+    for (; at < event_count; at++)
+        assert(events[at].kind != WRITE || !link_register(events[at].reg));
+    /* The next mode finds it. */
+    event_count = 0;
+    assert(!set_mode() && link_untouched() && happened(BASE) >= 0 && infos == 1);
+
+    for (u32 strange = 0; strange <= 0x100; strange++) {
+        if (strange == 0x50 || strange == 0x60)
+            continue;
+        reset();
+        REG(AUX, 0x7000) = strange == 0x100 ? 0xffffffffU : strange;
+        assert(set_mode() == -EIO && link_untouched() && errors == 1 && happened(BASE) < 0);
+    }
+    for (unsigned int i = 0; i < ARRAY_SIZE(running); i++) {
+        reset();
+        REG(AUX, 0x7000) = 0x60;
+        REG(GFX, PIPEBCONF) = running[i];
+        assert(set_mode() == -EBUSY && link_untouched() && happened(BASE) < 0);
+    }
+    reset();
+    link_stuck = true;
+    REG(AUX, 0x7000) = 0x60;
+    assert(set_mode() == -EIO && happened(BASE) < 0 && written(AUX, HTOTAL_B, 0) < 0);
+    assert(errors == 1 && !infos);
+}
+
 /* Pipe B on: the pipe on both functions, active, then the FIFO, the plane if it shows something
  * and, after the bit that makes it safe, the palette. */
 static void pipe_on(void)
@@ -590,6 +693,7 @@ int main(void)
     hooks();
     outputs();
     mode_set();
+    link_setup();
     pipe_on();
     pipe_off();
     pipe_stands();
