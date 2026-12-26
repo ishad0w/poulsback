@@ -6,20 +6,14 @@
  * attributes, references, memcgs and clock. Every page has one owner: the page
  * allocator, the colour cache, a test BO, the WC pool, or HOLD after a failed
  * WB restore. After every step the WC pool's pages are exactly the WC pages no
- * one else owns, within the bound. CPU evidence only. */
-#include <assert.h>
-#include <errno.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+ * one else owns, within the bound. The arrays, the locks and the clock are the
+ * kernel model's, which aborts on a sleep under a spinlock. CPU evidence only. */
+#define kern_now_ns colour_now_ns /* both files have one */
+#include "colour_pool.h"
+#undef kern_now_ns
+#include "../../kernel/memory/poulsback_wcpool.c"
 
-#include "poulsback_wcpool.h"
-
-#define GFP_ACCOUNT 0x2000U /* poulsback_colour.c's host __GFP_ACCOUNT */
 #define NPAGES 4096U
-#define SEC 1000000000ULL
 
 enum owner { BUDDY, COLOUR, TAKEN, BO, HELD };
 
@@ -35,8 +29,7 @@ static struct mpage mp[NPAGES];
 static u32 free_stack[NPAGES], free_top;
 static int memcg_a, memcg_b;
 static const void *cur_memcg;
-static u64 clock_ns;
-static u32 wc_fail_in, wb_fail_in, colour_fail_in; /* fail the Nth next call */
+static u32 colour_fail_in; /* as the model's wc_fail_in and wb_fail_in */
 static u64 wc_calls, wb_calls, zeroed;
 static u32 module_holds;
 static struct poulsback_wcpool *the_pool;
@@ -50,11 +43,6 @@ static u32 idx(const void *page)
     return i;
 }
 
-static bool fail_now(u32 *in)
-{
-    return *in && --*in == 0;
-}
-
 /* --- The colour pool's page source --- */
 
 static void *src_alloc_block(void *ctx, unsigned int order, gfp_t gfp, bool *prezeroed)
@@ -62,6 +50,7 @@ static void *src_alloc_block(void *ctx, unsigned int order, gfp_t gfp, bool *pre
     struct mpage *p;
 
     (void)ctx;
+    sleeps();
     *prezeroed = false;
     if (order || !free_top)
         return NULL;
@@ -69,7 +58,7 @@ static void *src_alloc_block(void *ctx, unsigned int order, gfp_t gfp, bool *pre
     assert(p->owner == BUDDY && !p->wc);
     p->owner = TAKEN;
     p->refs = 1;
-    p->memcg = (gfp & GFP_ACCOUNT) ? cur_memcg : NULL;
+    p->memcg = (gfp & __GFP_ACCOUNT) ? cur_memcg : NULL;
     return p;
 }
 
@@ -156,6 +145,7 @@ static int wc_set_wc(void *ctx, void **pages, u32 count)
     u32 i;
 
     (void)ctx;
+    sleeps();
     wc_calls++;
     for (i = 0; i < count; i++) {
         struct mpage *p = pages[i];
@@ -163,16 +153,17 @@ static int wc_set_wc(void *ctx, void **pages, u32 count)
         assert(p->owner == TAKEN && !p->wc);
         p->wc = true;
     }
-    return fail_now(&wc_fail_in) ? -12 : 0;
+    return ends(&wc_fail_in) ? -12 : 0;
 }
 
 /* A failed restore leaves the pages WC: they are held for good. */
 static int wc_set_wb(void *ctx, void **pages, u32 count)
 {
-    bool fail = fail_now(&wb_fail_in);
+    bool fail = ends(&wb_fail_in);
     u32 i;
 
     (void)ctx;
+    sleeps();
     wb_calls++;
     for (i = 0; i < count; i++) {
         struct mpage *p = pages[i];
@@ -216,7 +207,7 @@ static const void *wc_caller_memcg(void *ctx)
 }
 
 /* Clock reads only see time pass when a test moves it. */
-static u64 wc_now(void *ctx)
+static u64 wc_clock(void *ctx)
 {
     (void)ctx;
     return clock_ns;
@@ -234,9 +225,9 @@ static void **wc_colour_alloc(void *ctx, enum poulsback_colour_class cls, u32 co
         colour_alloc_hook = NULL;
         hook(the_pool);
     }
-    if (fail_now(&colour_fail_in))
+    if (ends(&colour_fail_in))
         return NULL;
-    pages = poulsback_colour_pool_alloc_host(colour, cls, count, gfp);
+    pages = pool_alloc_pages(colour, cls, count, gfp);
     for (i = 0; pages && i < count; i++) {
         struct mpage *p = pages[i];
 
@@ -258,7 +249,7 @@ static void wc_colour_put(void *ctx, void **pages, u32 count)
         assert(!p->wc && p->owner != BUDDY && p->owner != COLOUR && p->owner != HELD);
         p->owner = COLOUR;
     }
-    poulsback_colour_pool_put_host(colour, pages, count);
+    pool_put_pages(colour, pages, count);
 }
 
 /* Shrinker batches go to the page allocator, after their WB restore. */
@@ -283,12 +274,68 @@ static const struct poulsback_wcpool_ops wc_ops = {
     .sole_ref = wc_sole_ref,
     .page_memcg = wc_page_memcg,
     .caller_memcg = wc_caller_memcg,
-    .now_ns = wc_now,
+    .now_ns = wc_clock,
     .colour_alloc = wc_colour_alloc,
     .colour_put = wc_colour_put,
     .free_pages = wc_free_pages,
     .hold_module = wc_hold_module,
 };
+
+/* --- A pool of the test's own, used as the module uses its one --- */
+
+static void wc_age(struct poulsback_wcpool *pool)
+{
+    release_oldest(pool, U32_MAX, true, &pool->st.rel_age, false);
+}
+
+static void wc_age_due(struct work_struct *work)
+{
+    wc_age(container_of(work, struct poulsback_wcpool, age_work.work));
+}
+
+static struct poulsback_wcpool *wc_create(u64 lowmem_pages, bool coloured)
+{
+    struct poulsback_wcpool *pool = calloc(1, sizeof(*pool));
+    const u32 bound = pool_bound(lowmem_pages);
+
+    assert(pool);
+    pool->ops = &wc_ops;
+    pool->age_work.work.func = wc_age_due;
+    spin_lock_init(&pool->lock);
+    pool_setup(pool, kvmalloc_array(bound, sizeof(*pool->ring), GFP_KERNEL),
+               kvmalloc_array(bound, sizeof(*pool->scratch), GFP_KERNEL), bound, coloured);
+    return pool;
+}
+
+static u32 wc_shrink(struct poulsback_wcpool *pool, u32 nr_pages)
+{
+    return release_oldest(pool, nr_pages, false, &pool->st.rel_shrink, true);
+}
+
+static void wc_teardown(struct poulsback_wcpool *pool)
+{
+    pool->ready = false;
+    cancel_delayed_work_sync(&pool->age_work);
+    release_oldest(pool, U32_MAX, false, &pool->st.rel_teardown, false);
+}
+
+static void wc_destroy(struct poulsback_wcpool *pool)
+{
+    wc_teardown(pool);
+    kvfree(pool->ring);
+    kvfree(pool->scratch);
+    free(pool);
+}
+
+/* Oldest first. */
+static u32 wc_pages_of(struct poulsback_wcpool *pool, void **out)
+{
+    u32 i;
+
+    for (i = 0; i < pool->st.pages; i++)
+        out[i] = ring_at(pool, i)->page;
+    return pool->st.pages;
+}
 
 /* --- Test BOs and the invariant --- */
 
@@ -310,9 +357,8 @@ static struct poulsback_wcpool *setup(u32 bound, bool coloured)
     colour_alloc_hook = NULL;
     poulsback_colour_resolve(0x8086, 0x8100, 2048ULL << 20, 880ULL << 20, false, &pol);
     assert(pol.enabled && pol.primary_bit == 28);
-    colour = poulsback_colour_pool_create_host(&pol, &src_ops, NULL, NPAGES);
-    pool = poulsback_wcpool_create_host(&wc_ops, NULL, (u64)bound * POULSBACK_WCPOOL_LOWMEM_DIV,
-                                        coloured);
+    colour = colour_create(&pol, &src_ops, NULL, NPAGES);
+    pool = wc_create((u64)bound * POULSBACK_WCPOOL_LOWMEM_DIV, coloured);
     assert(colour && pool);
     the_pool = pool;
     return pool;
@@ -320,10 +366,7 @@ static struct poulsback_wcpool *setup(u32 bound, bool coloured)
 
 static struct poulsback_wcpool_stats stats(const struct poulsback_wcpool *pool)
 {
-    struct poulsback_wcpool_stats st;
-
-    poulsback_wcpool_stats_host(pool, &st);
-    return st;
+    return pool->st;
 }
 
 /* The pool's pages are the WC pages no BO holds and no failed restore held,
@@ -334,7 +377,7 @@ static void check(struct poulsback_wcpool *pool)
     struct poulsback_wcpool_stats st = stats(pool);
     static void *ring[NPAGES];
     static bool seen[NPAGES];
-    u32 i, pooled = 0, n = poulsback_wcpool_pages_host(pool, ring);
+    u32 i, pooled = 0, n = wc_pages_of(pool, ring);
 
     memset(seen, 0, sizeof(seen));
     assert(n == st.pages);
@@ -362,7 +405,7 @@ static void **create(struct poulsback_wcpool *pool, enum poulsback_colour_class 
     void **pages = NULL;
     u32 i;
 
-    if (poulsback_wcpool_alloc_host(pool, cls, count, gfp, &pages))
+    if (pool_alloc(pool, cls, count, gfp, &pages))
         return NULL;
     for (i = 0; i < count; i++) {
         struct mpage *p = pages[i];
@@ -384,11 +427,11 @@ static int destroy(struct poulsback_wcpool *pool, enum poulsback_colour_class cl
 
     for (i = 0; i < count; i++)
         ((struct mpage *)pages[i])->owner = TAKEN;
-    ret = poulsback_wcpool_free_host(pool, cls, pages, count);
+    ret = pool_free(pool, cls, pages, count);
     if (ret) {
         for (i = 0; i < count; i++)
             assert(((struct mpage *)pages[i])->owner == HELD);
-        free(pages);
+        kvfree(pages);
     }
     check(pool);
     return ret;
@@ -398,8 +441,8 @@ static void finish(struct poulsback_wcpool *pool)
 {
     u32 i;
 
-    poulsback_wcpool_destroy_host(pool);
-    poulsback_colour_pool_destroy_host(colour);
+    wc_destroy(pool);
+    colour_destroy(colour);
     for (i = 0; i < NPAGES; i++)
         assert(mp[i].owner == BUDDY || mp[i].owner == HELD);
 }
@@ -422,11 +465,11 @@ static void test_bound(void)
 
     /* 860 MiB lowmem: 4096 pages (16 MiB); 100 MiB: lowmem / 48. */
     assert(stats(pool).bound == 64);
-    poulsback_wcpool_destroy_host(pool);
-    pool = poulsback_wcpool_create_host(&wc_ops, NULL, 860ULL << 8, true);
+    wc_destroy(pool);
+    pool = wc_create(860ULL << 8, true);
     assert(stats(pool).bound == 4096);
-    poulsback_wcpool_destroy_host(pool);
-    pool = poulsback_wcpool_create_host(&wc_ops, NULL, 100ULL << 8, true);
+    wc_destroy(pool);
+    pool = wc_create(100ULL << 8, true);
     assert(stats(pool).bound == (100U << 8) / 48);
     finish(pool);
 }
@@ -437,7 +480,7 @@ static void test_reuse(void)
 {
     struct poulsback_wcpool *pool = setup(64, true);
     struct poulsback_wcpool_stats st;
-    void **bo = create(pool, POULSBACK_COLOUR_GPU, 16, GFP_ACCOUNT);
+    void **bo = create(pool, POULSBACK_COLOUR_GPU, 16, __GFP_ACCOUNT);
     u32 ids[16], i;
 
     st = stats(pool);
@@ -448,14 +491,14 @@ static void test_reuse(void)
     st = stats(pool);
     assert(st.pages == 16 && st.adds == 16 && st.wb_pages == 0 && wb_calls == 0);
 
-    bo = create(pool, POULSBACK_COLOUR_GPU, 16, GFP_ACCOUNT);
+    bo = create(pool, POULSBACK_COLOUR_GPU, 16, __GFP_ACCOUNT);
     st = stats(pool);
     assert(st.hit_pages == 16 && st.miss_pages == 16 && st.wc_pages == 16 && wc_calls == 1);
     assert(same_pages(bo, ids, 16) && zeroed == 16 && st.pages == 0);
 
     /* Part hit, part miss: only the missing pages get set_pages_array_wc. */
     assert(destroy(pool, POULSBACK_COLOUR_GPU, bo, 16) == 0);
-    bo = create(pool, POULSBACK_COLOUR_GPU, 20, GFP_ACCOUNT);
+    bo = create(pool, POULSBACK_COLOUR_GPU, 20, __GFP_ACCOUNT);
     st = stats(pool);
     assert(st.hit_pages == 32 && st.miss_pages == 20 && st.wc_pages == 20 && wc_calls == 2);
     assert(destroy(pool, POULSBACK_COLOUR_GPU, bo, 20) == 0);
@@ -496,16 +539,16 @@ static void test_memcg(void)
     u32 i;
 
     cur_memcg = &memcg_a;
-    bo = create(pool, POULSBACK_COLOUR_GPU, 8, GFP_ACCOUNT);
+    bo = create(pool, POULSBACK_COLOUR_GPU, 8, __GFP_ACCOUNT);
     assert(destroy(pool, POULSBACK_COLOUR_GPU, bo, 8) == 0);
     cur_memcg = &memcg_b;
-    other = create(pool, POULSBACK_COLOUR_GPU, 8, GFP_ACCOUNT);
+    other = create(pool, POULSBACK_COLOUR_GPU, 8, __GFP_ACCOUNT);
     st = stats(pool);
     assert(st.hit_pages == 0 && st.memcg_skip_pages == 8 && st.pages == 8);
     for (i = 0; i < 8; i++)
         assert(((struct mpage *)other[i])->memcg == &memcg_b);
     cur_memcg = &memcg_a;
-    bo = create(pool, POULSBACK_COLOUR_GPU, 8, GFP_ACCOUNT);
+    bo = create(pool, POULSBACK_COLOUR_GPU, 8, __GFP_ACCOUNT);
     assert(stats(pool).hit_pages == 8);
     for (i = 0; i < 8; i++)
         assert(((struct mpage *)bo[i])->memcg == &memcg_a);
@@ -518,7 +561,7 @@ static void test_memcg(void)
     assert(destroy(pool, POULSBACK_COLOUR_GPU, bo, 4) == 0);
     cur_memcg = &memcg_b;
     st = stats(pool);
-    bo = create(pool, POULSBACK_COLOUR_GPU, 4, GFP_ACCOUNT);
+    bo = create(pool, POULSBACK_COLOUR_GPU, 4, __GFP_ACCOUNT);
     assert(stats(pool).hit_pages == st.hit_pages + 4);
     assert(destroy(pool, POULSBACK_COLOUR_GPU, bo, 4) == 0);
     finish(pool);
@@ -574,17 +617,17 @@ static void test_take_order(void)
     assert(destroy(pool, POULSBACK_COLOUR_GPU, gpu, 4) == 0);
     assert(destroy(pool, POULSBACK_COLOUR_DISPLAY, disp, 4) == 0);
     assert(destroy(pool, POULSBACK_COLOUR_GPU, gpu2, 4) == 0);
-    assert(poulsback_wcpool_pages_host(pool, ring) == 12);
+    assert(wc_pages_of(pool, ring) == 12);
     for (i = 0; i < 12; i++)
         r[i] = idx(ring[i]);
 
     gpu = create(pool, POULSBACK_COLOUR_GPU, 2, 0);
     assert(same_pages(gpu, r, 2));
-    assert(poulsback_wcpool_pages_host(pool, left) == 10 && same_pages(left, r + 2, 10));
+    assert(wc_pages_of(pool, left) == 10 && same_pages(left, r + 2, 10));
 
     gpu2 = create(pool, POULSBACK_COLOUR_GPU, 4, 0);
     assert(same_pages(gpu2, r + 2, 2) && same_pages(gpu2 + 2, r + 8, 2));
-    assert(poulsback_wcpool_pages_host(pool, left) == 6 && same_pages(left, r + 4, 4) &&
+    assert(wc_pages_of(pool, left) == 6 && same_pages(left, r + 4, 4) &&
            same_pages(left + 4, r + 10, 2));
     assert(destroy(pool, POULSBACK_COLOUR_GPU, gpu, 2) == 0);
     assert(destroy(pool, POULSBACK_COLOUR_GPU, gpu2, 4) == 0);
@@ -603,26 +646,26 @@ static void test_age_and_shrinker(void)
     clock_ns += SEC;
     b = create(pool, POULSBACK_COLOUR_DISPLAY, 6, 0);
     assert(destroy(pool, POULSBACK_COLOUR_DISPLAY, b, 6) == 0);
-    poulsback_wcpool_age_host(pool);
+    wc_age(pool);
     assert(stats(pool).pages == 16 && stats(pool).rel_age == 0);
     clock_ns += SEC;
-    poulsback_wcpool_age_host(pool);
+    wc_age(pool);
     check(pool);
     assert(stats(pool).pages == 6 && stats(pool).rel_age == 10 && wb_calls == 1);
     assert(mp[first].owner == COLOUR || mp[first].owner == BUDDY);
     clock_ns += SEC;
-    poulsback_wcpool_age_host(pool);
+    wc_age(pool);
     check(pool);
     assert(stats(pool).pages == 0 && stats(pool).rel_age == 16);
 
     a = create(pool, POULSBACK_COLOUR_GPU, 10, 0);
     first = idx(a[0]);
     assert(destroy(pool, POULSBACK_COLOUR_GPU, a, 10) == 0);
-    assert(poulsback_wcpool_shrink_host(pool, 3) == 3);
+    assert(wc_shrink(pool, 3) == 3);
     check(pool);
     assert(mp[first].owner == BUDDY && stats(pool).rel_shrink == 3);
-    assert(poulsback_wcpool_shrink_host(pool, 100) == 7);
-    assert(poulsback_wcpool_shrink_host(pool, 100) == 0);
+    assert(wc_shrink(pool, 100) == 7);
+    assert(wc_shrink(pool, 100) == 0);
     check(pool);
     assert(stats(pool).pages == 0 && stats(pool).rel_shrink == 10);
     finish(pool);
@@ -638,7 +681,7 @@ static void test_create_failures(void)
 
     assert(destroy(pool, POULSBACK_COLOUR_GPU, bo, 8) == 0);
     wc_fail_in = 1;
-    assert(poulsback_wcpool_alloc_host(pool, POULSBACK_COLOUR_GPU, 16, 0, &bo) == -ENOMEM);
+    assert(pool_alloc(pool, POULSBACK_COLOUR_GPU, 16, 0, &bo) == -ENOMEM);
     check(pool);
     assert(stats(pool).pages == 8 && stats(pool).wc_pages == 16 && stats(pool).wb_pages == 8);
     for (i = 0; i < NPAGES; i++)
@@ -661,7 +704,7 @@ static void test_create_failures(void)
      * after any failed restore, and the create says so (the BO keeps its
      * charge); the 8 taken from the pool go back through WB. */
     wc_fail_in = wb_fail_in = 1;
-    assert(poulsback_wcpool_alloc_host(pool, POULSBACK_COLOUR_GPU, 16, 0, &bo) == -EIO);
+    assert(pool_alloc(pool, POULSBACK_COLOUR_GPU, 16, 0, &bo) == -EIO);
     check(pool);
     assert(stats(pool).restore_fail == 8 && module_holds == 1 && stats(pool).pages == 0);
     for (i = 0, held = 0; i < NPAGES; i++)
@@ -680,7 +723,7 @@ static void test_restore_failure(void)
     assert(destroy(pool, POULSBACK_COLOUR_GPU, bo, 8) == 0);
     wb_fail_in = 1;
     clock_ns += 3 * SEC;
-    poulsback_wcpool_age_host(pool);
+    wc_age(pool);
     check(pool);
     assert(stats(pool).restore_fail == 8 && stats(pool).rel_age == 0 && module_holds == 1);
 
@@ -700,7 +743,7 @@ static void test_restore_failure(void)
     bo = create(pool, POULSBACK_COLOUR_GPU, 8, 0);
     assert(destroy(pool, POULSBACK_COLOUR_GPU, bo, 8) == 0);
     wb_fail_in = 1;
-    assert(poulsback_wcpool_shrink_host(pool, 100) == 0);
+    assert(wc_shrink(pool, 100) == 0);
     check(pool);
     assert(stats(pool).pages == 0 && stats(pool).restore_fail == 8 && stats(pool).rel_shrink == 0 &&
            module_holds == 1);
@@ -718,12 +761,12 @@ static int free_mid_create(struct poulsback_wcpool *pool, u32 count)
 
     for (i = 0; i < count; i++)
         ((struct mpage *)putback_live[i])->owner = TAKEN;
-    return poulsback_wcpool_free_host(pool, POULSBACK_COLOUR_GPU, putback_live, count);
+    return pool_free(pool, POULSBACK_COLOUR_GPU, putback_live, count);
 }
 
 static void hook_teardown(struct poulsback_wcpool *pool)
 {
-    poulsback_wcpool_teardown_host(pool);
+    wc_teardown(pool);
 }
 
 static void hook_free_live(struct poulsback_wcpool *pool)
@@ -736,7 +779,7 @@ static void hook_fail_restore(struct poulsback_wcpool *pool)
     ((struct mpage *)putback_live[0])->refs = 2;
     wb_fail_in = 1;
     assert(free_mid_create(pool, 4) == -12);
-    free(putback_live);
+    kvfree(putback_live);
 }
 
 static void hook_fail_restores(struct poulsback_wcpool *pool)
@@ -796,7 +839,7 @@ static void test_put_back(void)
     assert(destroy(pool, POULSBACK_COLOUR_GPU, bo, 8) == 0);
     colour_alloc_hook = hook_fail_restores;
     colour_fail_in = 1;
-    assert(poulsback_wcpool_alloc_host(pool, POULSBACK_COLOUR_GPU, 16, 0, &bo) == -EIO);
+    assert(pool_alloc(pool, POULSBACK_COLOUR_GPU, 16, 0, &bo) == -EIO);
     check(pool);
     assert(stats(pool).pages == 0 && stats(pool).restore_fail == 12 && module_holds == 1);
     finish(pool);
@@ -810,7 +853,7 @@ static void test_teardown(void)
     void **bo = create(pool, POULSBACK_COLOUR_GPU, 7, 0);
 
     assert(destroy(pool, POULSBACK_COLOUR_GPU, bo, 7) == 0);
-    poulsback_wcpool_teardown_host(pool);
+    wc_teardown(pool);
     check(pool);
     assert(stats(pool).pages == 0 && stats(pool).rel_teardown == 7);
     assert(destroy(pool, POULSBACK_COLOUR_GPU, live, 5) == 0);
@@ -842,10 +885,10 @@ static void test_random(void)
         switch ((r >> 6) % 8) {
         case 0:
             clock_ns += SEC / 2;
-            poulsback_wcpool_age_host(pool);
+            wc_age(pool);
             break;
         case 1:
-            poulsback_wcpool_shrink_host(pool, (r >> 9) % 40);
+            wc_shrink(pool, (r >> 9) % 40);
             break;
         default:
             if (live[slot].pages) {
@@ -859,8 +902,8 @@ static void test_random(void)
                 live[slot].count = 1 + (r >> 9) % 120;
                 live[slot].cls = (r >> 16) & 1 ? POULSBACK_COLOUR_GPU : POULSBACK_COLOUR_DISPLAY;
                 wc_fail_in = (r >> 17) % 50 == 0;
-                live[slot].pages =
-                    create(pool, live[slot].cls, live[slot].count, (r >> 18) & 1 ? GFP_ACCOUNT : 0);
+                live[slot].pages = create(pool, live[slot].cls, live[slot].count,
+                                          (r >> 18) & 1 ? __GFP_ACCOUNT : 0);
                 wc_fail_in = 0;
             }
         }
@@ -888,6 +931,7 @@ int main(void)
     test_put_back();
     test_teardown();
     test_random();
+    assert(!arrays);
     puts("test_poulsback_wcpool: OK");
     return 0;
 }

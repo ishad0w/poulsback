@@ -40,6 +40,7 @@
 #define POULSBACK_MK_CMD_CHAIN_TA3D 9U
 #define POULSBACK_MK_TWOD_MAX_WORDS 1024U
 #define POULSBACK_MK_ACT_MAX 256U
+/* The two phases of a TA -> 3D job. */
 #define POULSBACK_MK_JOB_MAX_QUADS 72U
 
 /* CHAIN_TA3D: at most DEPTH jobs wait in the MK behind the job on the GPU, at most SLOTS entries
@@ -318,8 +319,10 @@ static inline int poulsback_mk_packer_append(struct poulsback_mk_packer *p,
 	return 0;
 }
 
-/* The USE cache invalidate is the MK's own USE_INV packet: it needs other USSE work idle, so it is
- * never a host write while the MK may run. */
+/* The USE cache invalidate, just before the arm of TA finished and the kick, is the MK's own USE_INV
+ * packet. Once the MK runs, the host writes it only in what it programs itself: a TA, also one whose
+ * kick it leaves to the MK (engine_ta_program_setup: beside a raster with the USSE drained), a raster
+ * with no TA running (engine_raster_program) and a split scene's render whose steps it runs. */
 static inline int poulsback_mk_packer_ta_finish(struct poulsback_mk_packer *p,
 						const struct sgx535_engine121_action *ta_tail,
 						unsigned int tail_count)
@@ -356,42 +359,15 @@ static inline int poulsback_mk_packer_r3d_begin(struct poulsback_mk_packer *p,
 
 static inline int poulsback_mk_packer_r3d_finish(struct poulsback_mk_packer *p,
 						 const struct sgx535_engine121_action *raster_tail,
-						 unsigned int tail_count,
-						 poulsback_mk_u32 *out_host_en_word_idx)
+						 unsigned int tail_count)
 {
 	return (poulsback_mk_packer_append(p, raster_tail, tail_count) ||
 		poulsback_mk_packer_write(p, POULSBACK_MK_REG_EVENT_PDS_ENABLE,
 					  POULSBACK_MK_PDS_ENABLE_BASE, 0) ||
-		poulsback_mk_packer_write(p, REG_HOST_ENABLE, 0U, out_host_en_word_idx) ||
+		poulsback_mk_packer_write(p, REG_HOST_ENABLE, ENGINE_HOST_ENABLE_MK, 0) ||
 		poulsback_mk_packer_flush(p))
 		       ? -1
 		       : 0;
-}
-
-static inline int
-poulsback_mk_prebake_ta3d(struct poulsback_mk_quad *dst, poulsback_mk_u32 cap,
-			  const struct sgx535_engine121_action *ta, unsigned int ta_count,
-			  const struct sgx535_engine121_action *raster, unsigned int raster_count,
-			  poulsback_mk_u32 query_mask, poulsback_mk_u32 *out_ta_quads,
-			  poulsback_mk_u32 *out_r3d_quads, poulsback_mk_u32 *out_dpm_word_idx,
-			  poulsback_mk_u32 *out_host_en_word_idx)
-{
-	struct poulsback_mk_packer p;
-	poulsback_mk_u32 ta_quads;
-
-	if (!ta_count || !raster_count)
-		return -1;
-	poulsback_mk_packer_init(&p, dst, cap);
-	if (poulsback_mk_packer_ta_finish(&p, ta, ta_count))
-		return -1;
-	ta_quads = p.count;
-	if (poulsback_mk_packer_r3d_begin(&p, query_mask, out_dpm_word_idx) ||
-	    poulsback_mk_packer_r3d_finish(&p, raster, raster_count, out_host_en_word_idx))
-		return -1;
-
-	*out_ta_quads = ta_quads;
-	*out_r3d_quads = p.count - ta_quads;
-	return 0;
 }
 
 static inline void poulsback_mk_ctrl_init(struct poulsback_mk_ctrl_page *ctrl)

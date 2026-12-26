@@ -86,11 +86,6 @@ u32 poulsback_scene_state_table(const struct poulsback_scene *scene)
 #define SCENE_TILES_MAX (POULSBACK_SUBMIT_MAX_SIZE / 16U)
 #define SCENE_EMPTY_BYTES (SCENE_TILES_MAX * SCENE_TILES_MAX * SCENE_REGION_WORDS * 4U)
 
-u32 poulsback_scene_empty_regions(const struct poulsback_scene *scene)
-{
-	return (u32)(scene->node.start + scene->empty_offset);
-}
-
 /* A cache line; ISP_RGN_BASE takes any word. */
 #define SCENE_EMPTY_ALIGN 64U
 

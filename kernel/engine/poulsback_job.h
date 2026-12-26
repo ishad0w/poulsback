@@ -79,10 +79,9 @@ struct poulsback_job {
 	u64 submit_ns, ta_start_ns, run_start_ns;
 	/* Its key in the engine transition records. */
 	u32 serial;
-	/* In `programs`; NULL without the MK and for a raster-only job, and no quads when the
-	 * job did not fit. */
+	/* In `programs`; NULL without the MK and for a raster-only job. */
 	struct poulsback_mk_quad *mk_quads;
-	u32 mk_ta_quads, mk_r3d_quads, mk_dpm_word_idx, mk_host_en_word_idx;
+	u32 mk_ta_quads, mk_r3d_quads, mk_dpm_word_idx;
 	/* The MK job chain, under the engine IRQ lock: the entry's id while armed (0: not armed), the
 	 * r3d_done_seq the MK starts it at, the ta3d_jobs count at its hand-off and its TA's DPM context
 	 * selector. chain_dep: its push waited for another context's fence. */

@@ -109,10 +109,12 @@ The path accepts deep suspend (S3) and [hibernation](#hibernation) on:
 - every Oak Trail board whose PUnit ports were read and checked at load: through the Lincroft
   host bridge (`8086:4110`, any revision), both nonzero, distinct and in the I/O space, and
   both island status ports readable. The Q550/C (`8086:4102` rev 04, subsystem `10cf:16b5`)
-  must report its own ports, `0x1180`/`0x1100`.
+  must report its own ports, `0x1180`/`0x1100`. The board must also have the one memory layout
+  that suspend and resume check: 1 MiB of registers, a 256 MiB aperture with its 256 KiB GTT,
+  and 8 MiB of stolen memory, table included, at a multiple of 1 MiB.
 
 An Oak Trail board without the ports keeps its islands as the firmware left them and refuses
-system sleep; the load logs why.
+system sleep; one with another memory layout only refuses system sleep. The load logs why.
 
 On a board without an LVDS panel, the sleep skips the panel sequence and the backlight; a pipe A the
 firmware lit is stopped as on the Q550 and stays off after resume, which restores only the display
@@ -137,7 +139,7 @@ cases refuse is unchanged by the reporting.
 | Reason | Refused when | dmesg (`poulsback`) |
 | --- | --- | --- |
 | `s2idle`, `state` | The target is not deep suspend (`mem_sleep` selects s2idle, or another state) | `System sleep refused (s2idle): only deep sleep (S3, mem_sleep "deep") and hibernation are supported` |
-| `board` | An Oak Trail board whose power ports were not read at load | `System sleep refused (board): no Oak Trail power ports were read at load` |
+| `board` | An Oak Trail board whose power ports were not read at load, or with another memory layout | `System sleep refused (board): this Oak Trail board's power ports or memory layout do not allow it (see the load's log)` |
 | `held` | The SGX source is unbound or lost, GEM objects are retained after a HOLD (before or after the display park), or the park found a held display owner | `System sleep refused (held): the GPU was lost or keeps resources after an earlier error; a reboot restores sleep` |
 | `display` | A display power island is in an unknown state, before or after the park | `System sleep refused (display): ...` |
 | `engine` | The engine is down or in HOLD, or its [drain](engine.md#teardown) stopped making progress (which puts it in HOLD); healthy jobs still running at the drain's 10 s limit are transient (`System sleep refused (busy): the GPU still has jobs to finish`) | `System sleep refused (engine): ...` |
@@ -151,7 +153,8 @@ park's wait (`System sleep: display still in use ...`, [above](#prepare-and-disp
 ### Hibernation
 
 Hibernation runs suspend's and resume's bodies (`poulsback_sleep_enter` and
-`poulsback_sleep_leave` in `power.c`); everything this section says about them holds for it too.
+`poulsback_sleep_leave` in
+[poulsback_sleep.c](../../../kernel/integration/poulsback_sleep.c)); everything this section says about them holds for it too.
 
 | Callback | Runs | Differs from S3 |
 | --- | --- | --- |
@@ -246,8 +249,6 @@ while interrupts remain available, checking the slots and both scheduler in-flig
 parking; their watchdogs stay armed until the drain ends. [Quiesce](engine.md#teardown) gives the
 drain's limits, and what a hung job or a queue of slow ones does to the sleep.
 
-- An engine lost during incomplete bring-up refuses prepare without touching uninitialized
-  power work.
 - An SGX island already off stays off through prepare and reversible cancellation.
 - Complete reopens display admission after clean cancellation or restore. A failed or
   unfinished restore keeps display admission closed.
@@ -347,9 +348,12 @@ Resume:
 Resume also restores the timestamping constants from the active modes and restarts their
 vblank.
 
-The display save and restore also preserves each enabled CRTC’s cursor position, control and
-base; a new cursor image programs its position before control and base. Complete restarts other
-display callbacks.
+The display save and restore also preserves the cursor position, control and base of each CRTC
+whose pipe runs; a new cursor image programs its position before control and base. On Poulsbo a CRTC
+that has a mode but is off, such as a blanked text console's, is neither saved nor restored, because
+only `PIPECONF` may be read on a stopped pipe ([HW-DISP-001](../../re/register.md#hw-disp-001)). Its
+next DPMS on is a full mode set, which also writes the cursor again, shown or hidden. Complete
+restarts other display callbacks.
 
 ### Unknown results
 
@@ -376,8 +380,10 @@ Real S3 is qualified on:
 Every Q550/C resume logs the platform's IOCK NMI, which is not a driver fault; see
 [Oak Trail power and resume](../../hardware/platforms.md#oak-trail-power-and-resume).
 
-Enabled but not qualified: every other Oak Trail board. Its load logs the lines a tester report
-needs (see [troubleshooting](../../using/troubleshooting.md#system-sleep-on-oak-trail)).
+Enabled but not qualified: every other Oak Trail board whose power ports and memory layout are
+[accepted](#accepted-machines-and-states). On the rest sleep is off. The load of every Oak Trail
+board logs the lines a tester report needs (see
+[troubleshooting](../../using/troubleshooting.md#system-sleep-on-oak-trail)).
 
 Not qualified:
 
@@ -473,7 +479,9 @@ address-space retention is this driver's.
 - **Before the reset**: the parts of `run_job` that write registers and microkernel words outside
   the interrupt lock and started on a ready engine end, then the engine's work items are flushed.
   Each finds the engine recovering, or reports a loss that the pending recovery absorbs, so
-  nothing that saw the old core ready writes to the new one.
+  nothing that saw the old core ready writes to the new one. A work item that waits for a
+  [synchronous microkernel command](../../hardware/microkernel.md#waits-and-failures) behind an abort
+  sleeps out its 200 ms first, as nothing answers it: the reset comes that much later.
 - **The reset** (`engine_recover_work`, under `power_lock`), in this order:
 
     1. the registers are recorded;
@@ -688,6 +696,7 @@ fail.
 | --- | --- | --- | --- |
 | 0 | queued | yes | a supplied out-syncobj holds the job's fence |
 | `ENOSPC`, `ENOMEM` | capacity: the BO budget (after the kernel's reclaim wait) or all 64 scene slots; kernel memory | no | flush or split, then retry; never a stop |
+| `ENOSPC` | a job that may split and cuts the draw mask, but names no [mask scratch](engine.md#the-draw-mask-across-partial-renders) | no | submit it with a scratch; the same request fails again |
 | `EINTR`, `EAGAIN` | interrupted | no | repeat the same request |
 | `EINVAL`, `ENOENT` | invalid request, a [CODE BO](memory.md#checked-code) listed `WRITE` included, or handle | no | a client error; the context continues |
 | `EOPNOTSUPP` | `SUBMIT_2D` refusal | no | a CPU route may take it |

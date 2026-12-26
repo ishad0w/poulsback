@@ -97,36 +97,47 @@ static int inval_seen(struct poulsback_vm *vm)
     return inval.result;
 }
 
-/* An unmap withdraws the translation from the GPU before its pages or table
- * may go: the engine invalidates after the PTEs and the PDE are cleared and
- * before the table is freed, and a failed invalidation (HOLD) keeps the node,
- * the table and the pages. */
 /* PTEs go in runs: a fill flushes one cache line of PTEs at a time, a clear
  * one run per table, and a clear that empties several tables invalidates once
- * before freeing them all. */
+ * before freeing them all. The GPU reads the tables without snooping, so every
+ * word written is in a flush. */
 static void pte_runs(void)
 {
     static struct bo big;
+    u64 bytes = mock_flush_bytes;
     struct poulsback_vm *vm = poulsback_vm_create();
-    unsigned flushes, invals, base;
+    unsigned flushes, invals, video, base;
+    /* The directory, the 2D scratch page and its table, whose PDE and PTE are words of their own. */
+    CHECK(mock_flush_bytes - bytes == 3 * PAGE_SIZE + 2 * sizeof(u32));
     bo_init(&big, 1100); /* 1024 + 76 pages: two tables */
     base = mock_pages_live;
     flushes = mock_flushes;
+    bytes = mock_flush_bytes;
     CHECK(!poulsback_vm_map(vm, POULSBACK_VM_GENERAL, PAGE_SIZE, big.pages, big.count, true,
                             &big.node));
     CHECK(big.node.start == BO_VA && mapped(vm, &big, 1));
     /* 69 runs of up to 16 PTEs, plus a table page and its PDE per table. */
     CHECK(mock_flushes - flushes == 69 + 2 * 2 && mock_pages_live == base + 2);
+    CHECK(mock_flush_bytes - bytes == (1100 + 2) * sizeof(u32) + 2 * PAGE_SIZE);
     flushes = mock_flushes;
+    bytes = mock_flush_bytes;
     invals = mock_invalidations;
+    video = mock_video_unmaps;
     CHECK(poulsback_vm_unmap(vm, &big.node));
-    /* One clear run and one PDE per table; one invalidation; both tables go. */
-    CHECK(mock_flushes - flushes == 2 + 2 && mock_invalidations - invals == 1);
+    /* One clear run and one PDE per table; one invalidation, of which the video unit is told
+     * too; both tables go. */
+    CHECK(mock_flushes - flushes == 2 + 2 && mock_invalidations - invals == 1 &&
+          mock_video_unmaps - video == 1);
+    CHECK(mock_flush_bytes - bytes == (1100 + 2) * sizeof(u32));
     CHECK(mock_pages_live == base && !pde_of(vm, BO_VA) && !pde_of(vm, BO_VA + (4ULL << 20)));
     poulsback_vm_put(vm);
     bo_fini(&big);
 }
 
+/* An unmap withdraws the translation from the GPU before its pages or table
+ * may go: the engine invalidates after the PTEs and the PDE are cleared and
+ * before the table is freed, and a failed invalidation (HOLD) keeps the node,
+ * the table and the pages. */
 static void unmap_invalidates(void)
 {
     static struct bo first, second;

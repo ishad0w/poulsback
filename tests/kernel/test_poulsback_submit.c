@@ -136,10 +136,6 @@ u32 poulsback_scene_state_table(const struct poulsback_scene *s)
 {
     return (u32)(s->node.start + (u64)(s->count - 1) * PAGE_SIZE);
 }
-u32 poulsback_scene_empty_regions(const struct poulsback_scene *s)
-{
-    return (u32)(s->node.start + s->empty_offset);
-}
 
 /* holds: the submissions' (lookup to push); jobs: the pushed jobs' (push to
  * release), taken under the push lock. */
@@ -300,9 +296,12 @@ static bool pushed_nostore; /* and whether its own ZLSCTL stores nothing */
 static bool pushed_mask_cut, pushed_mask;
 static u32 pushed_mask_depth, pushed_mask_stencil;
 /* the last queued job's raster-only fields: the flag, its TA actions and MK
- * quads, its raster's DPM_3D_DEALLOCATE and ISP_RGN_BASE (0x63c, 0x408) */
+ * quads, its raster's DPM_3D_DEALLOCATE (0x63c) */
 static bool pushed_ro, pushed_samples;
-static u32 pushed_ta, pushed_quads, pushed_dealloc, pushed_rgn;
+static u32 pushed_ta, pushed_quads, pushed_dealloc;
+/* its explicit dependencies, and the last one's fence */
+static unsigned pushed_dependencies;
+static const struct dma_fence *pushed_dependency;
 static void free_pushed(void)
 {
     struct poulsback_job *job = container_of(mock_last_pushed, struct poulsback_job, base);
@@ -310,17 +309,16 @@ static void free_pushed(void)
     pushed_nostore = job->nostore;
     pushed_mask_cut = job->mask_cut, pushed_mask = job->mask;
     pushed_mask_depth = job->mask_depth, pushed_mask_stencil = job->mask_stencil;
+    pushed_dependencies = job->base.dependencies;
+    pushed_dependency = job->base.dependency;
     pushed_ro = job->raster_only;
     pushed_samples = job->ta_samples;
     pushed_ta = job->ta_count;
     pushed_quads = job->mk_ta_quads + job->mk_r3d_quads;
-    pushed_dealloc = pushed_rgn = ~0u;
-    for (u32 i = job->raster_client; i < job->raster_count; i++) {
+    pushed_dealloc = ~0u;
+    for (u32 i = job->raster_client; i < job->raster_count; i++)
         if (job->raster[i].offset == 0x63c)
             pushed_dealloc = job->raster[i].value;
-        if (job->raster[i].offset == 0x408)
-            pushed_rgn = job->raster[i].value;
-    }
     drm_sched_job_cleanup(&job->base);
     {
         /* a retention marks every BO and the scene, and drops nothing */
@@ -785,7 +783,8 @@ static const struct trow {
 };
 
 /* Device, engine, scene, copy, allocation, scheduler, dependency, lock and
- * reservation failures pass their errno through and unwind. */
+ * reservation failures pass their errno through and unwind. The nth call of a
+ * kind fails; a request that makes fewer succeeds. */
 static void faults(void)
 {
     struct mock_fault *f[] = {&mock_copy_fault,    &mock_kv_fault,   &mock_job_init_fault,
@@ -801,12 +800,12 @@ static void faults(void)
             sub_base(&s);
             s.a.in_syncobj = 1;
             ret = sub_call(&s);
-            CHECK(ret == 0 || ret == error[k]);
+            CHECK(ret == (f[k]->in ? 0 : error[k])); /* still set: no nth call */
             *f[k] = (struct mock_fault){n, error[k]};
             twod_base(&t);
             t.a.in_syncobj = 1;
             ret = twod_call(&t);
-            CHECK(ret == 0 || ret == error[k]);
+            CHECK(ret == (f[k]->in ? 0 : error[k])); /* still set: no nth call */
             *f[k] = (struct mock_fault){0, 0};
         }
     sub_base(&s);
@@ -1004,68 +1003,109 @@ static void zsync(void)
     dma_fence_put(sample);
 }
 
-/* Single-pass MK quad packing (with fused USE_INV) and mk=0 skip. */
-static bool prebake_want_mk, prebake_checked;
-static bool mk_prebake_hook(struct drm_sched_job *base)
+/* The job's packet list as the microkernel reads it: AT is the word where the next quad half starts. */
+struct quad_reader {
+    const u32 *words;
+    u32 at, end;
+};
+static void quad_ext(struct quad_reader *r, u32 op, u32 offset, u32 w1, u32 w2)
+{
+    if (r->at < r->end && (r->at & 2U) && r->words[r->at] == POULSBACK_MK_PKT_NOP)
+        r->at += 2U;
+    CHECK(r->at + 4U <= r->end && !(r->at & 3U) &&
+          r->words[r->at] == POULSBACK_MK_PKT_EXT(op, offset) && r->words[r->at + 1U] == w1 &&
+          r->words[r->at + 2U] == w2);
+    r->at += 4U;
+}
+/* Returns the index of the value's word. */
+static u32 quad_write(struct quad_reader *r, u32 offset, u32 value)
+{
+    CHECK(r->at + 2U <= r->end && r->words[r->at] == offset >> 2 && r->words[r->at + 1U] == value);
+    r->at += 2U;
+    return r->at - 1U;
+}
+static void quad_actions(struct quad_reader *r, const struct sgx535_engine121_action *a, u32 count)
+{
+    for (u32 i = 0; i < count; i++) {
+        if (a[i].kind == SGX535_ENGINE121_WRITE && a[i].offset == REG_USE_CACHE) {
+            CHECK(i + 1U < count && a[i + 1U].kind == SGX535_ENGINE121_READBACK &&
+                  a[i + 1U].offset == REG_USE_CACHE);
+            quad_ext(r, POULSBACK_MK_PKT_OP_USE_INV, REG_USE_CACHE, 1U, 0U);
+            i++;
+        } else if (a[i].kind == SGX535_ENGINE121_WRITE) {
+            quad_write(r, a[i].offset, a[i].value);
+        } else if (a[i].kind == SGX535_ENGINE121_READBACK) {
+            quad_ext(r, POULSBACK_MK_PKT_OP_READ, a[i].offset, 0U, 0U);
+        } else {
+            CHECK(a[i].kind == SGX535_ENGINE121_WAIT_SET ||
+                  a[i].kind == SGX535_ENGINE121_WAIT_CLEAR);
+            quad_ext(r, POULSBACK_MK_PKT_OP_WAIT_EQ, a[i].offset, a[i].mask,
+                     a[i].kind == SGX535_ENGINE121_WAIT_SET ? a[i].mask : 0U);
+        }
+    }
+}
+static void quad_end(struct quad_reader *r)
+{
+    if (r->at < r->end && r->words[r->at] == POULSBACK_MK_PKT_NOP)
+        r->at += 2U;
+    CHECK(r->at == r->end);
+}
+
+/* SUBMIT packs the whole TA and raster program for the microkernel, or nothing without it. */
+static bool mk_pack_wanted, mk_pack_checked;
+static bool mk_pack_hook(struct drm_sched_job *base)
 {
     const struct poulsback_job *j = container_of(base, struct poulsback_job, base);
-    if (prebake_want_mk) {
-        bool saw_use_inv = false;
-        CHECK(j->mk_quads != NULL && j->mk_ta_quads > 0U && j->mk_r3d_quads > 0U);
-        CHECK(j->mk_dpm_word_idx >= j->mk_ta_quads * 4U &&
-              j->mk_dpm_word_idx < (j->mk_ta_quads + j->mk_r3d_quads) * 4U);
-        CHECK(j->mk_host_en_word_idx >= j->mk_ta_quads * 4U &&
-              j->mk_host_en_word_idx < (j->mk_ta_quads + j->mk_r3d_quads) * 4U);
-        for (u32 i = j->mk_ta_quads; i < j->mk_ta_quads + j->mk_r3d_quads; i++)
-            if (j->mk_quads[i].w0 ==
-                POULSBACK_MK_PKT_EXT(POULSBACK_MK_PKT_OP_USE_INV, REG_USE_CACHE))
-                saw_use_inv = true;
-        CHECK(saw_use_inv);
-        /* The TA's own invalidate: one USE_INV, then only the TA_FINISHED arm and
-         * the kick (the last TA quad). */
-        {
-            u32 ta_inv = 0, at = 0;
-            for (u32 i = 0; i < j->mk_ta_quads; i++)
-                if (j->mk_quads[i].w0 ==
-                    POULSBACK_MK_PKT_EXT(POULSBACK_MK_PKT_OP_USE_INV, REG_USE_CACHE)) {
-                    ta_inv++;
-                    at = i;
-                }
-            CHECK(ta_inv == 1U && at + 2U == j->mk_ta_quads &&
-                  j->mk_quads[at + 1U].w0 == (POULSBACK_MK_REG_EVENT_PDS_ENABLE >> 2) &&
-                  j->mk_quads[at + 1U].w1 == POULSBACK_MK_PDS_ENABLE_TA3D);
-        }
+    if (mk_pack_wanted) {
+        struct quad_reader r = {.words = &j->mk_quads->w0, .end = j->mk_ta_quads * 4U};
+        CHECK(j->mk_quads != NULL && j->ta_count > ARRAY_SIZE(ta_offsets) &&
+              j->raster_count > ARRAY_SIZE(raster_offsets));
+        /* Phase 1: the TA program, with the invalidate and the TA_FINISHED arm before its kick. */
+        quad_actions(&r, j->ta, j->ta_count - 1U);
+        quad_ext(&r, POULSBACK_MK_PKT_OP_USE_INV, REG_USE_CACHE, 1U, 0U);
+        quad_write(&r, POULSBACK_MK_REG_EVENT_PDS_ENABLE, POULSBACK_MK_PDS_ENABLE_TA3D);
+        quad_actions(&r, &j->ta[j->ta_count - 1U], 1U);
+        quad_end(&r);
+        /* Phase 2: the TA's end, the raster program, the steady event routing. */
+        r.end += j->mk_r3d_quads * 4U;
+        quad_write(&r, REG_HOST_CLEAR, EV_TA_FINISHED);
+        quad_write(&r, REG_TE_TPCCONTROL, TPC_FLUSH);
+        quad_ext(&r, POULSBACK_MK_PKT_OP_WAIT_EQ, REG_EVENT_STATUS, EV_TPC_FLUSH, EV_TPC_FLUSH);
+        quad_write(&r, REG_HOST_CLEAR, EV_TPC_FLUSH);
+        CHECK(quad_write(&r, REG_DPM_CONTEXT_ID, 0U) == j->mk_dpm_word_idx);
+        quad_write(&r, REG_SOFT_RESET, SOFT_RESET_ISP_TSP);
+        quad_write(&r, REG_SOFT_RESET, 0U);
+        if (j->query)
+            quad_write(&r, REG_ISP_VISTEST_CTRL, 0xffU);
+        quad_actions(&r, j->raster, j->raster_count);
+        quad_write(&r, POULSBACK_MK_REG_EVENT_PDS_ENABLE, POULSBACK_MK_PDS_ENABLE_BASE);
+        quad_write(&r, REG_HOST_ENABLE, ENGINE_HOST_ENABLE_MK);
+        quad_end(&r);
     } else {
         CHECK(j->mk_quads == NULL && j->mk_ta_quads == 0U && j->mk_r3d_quads == 0U);
     }
-    prebake_checked = true;
+    mk_pack_checked = true;
     return job_holds_context(base);
 }
 
-static void mk_prebake(void)
+static void mk_pack(void)
 {
     struct sub s;
 
-    mock_push_ready = mk_prebake_hook;
-    mock_mk_enabled = true;
-    prebake_want_mk = true;
-    prebake_checked = false;
-    sub_base(&s);
-    CHECK(!sub_call(&s) && prebake_checked);
-
-    mock_mk_enabled = false;
-    prebake_want_mk = false;
-    prebake_checked = false;
-    sub_base(&s);
-    CHECK(!sub_call(&s) && prebake_checked);
-
+    mock_push_ready = mk_pack_hook;
+    /* with the microkernel, without a query and with one; then without the microkernel */
+    for (unsigned i = 0; i < 3; i++) {
+        mock_mk_enabled = mk_pack_wanted = i < 2;
+        mk_pack_checked = false;
+        sub_base(&s);
+        if (i == 1)
+            s_query_ok(&s);
+        CHECK(!sub_call(&s) && mk_pack_checked);
+    }
     mock_mk_enabled = true;
     mock_push_ready = job_holds_context;
 }
 
-/* A raster-only job: no TA program, no MK quads, a raster that frees no DPM
- * pages and reads the scene's raster-only region array; a TA -> 3D job frees
- * its pages and reads its scene's own array. */
 /* The job keeps DRAW_MASK_CUT and its scratch's two ZLS base values (low 28 address bits). */
 static void mask_scratch(void)
 {
@@ -1095,20 +1135,51 @@ static void mask_scratch(void)
     CHECK(sub_call(&s) == -ENOSPC);
 }
 
+/* A raster-only job: no TA program, no MK quads, a raster that frees no DPM pages. A TA -> 3D job
+ * has both and frees its pages; its TA samples textures unless SUBMIT says it does not. */
 static void raster_only(void)
 {
     struct sub s;
-    scene.empty_offset = 120u * PAGE_SIZE;
     sub_base(&s);
     s_ro_ok(&s);
     CHECK(!sub_call(&s) && pushed_ro && !pushed_samples && !pushed_ta && !pushed_quads &&
-          pushed_dealloc == 0 && pushed_rgn == POULSBACK_VM_SCENE_VA + 120u * PAGE_SIZE);
+          pushed_dealloc == 0);
     sub_base(&s);
-    CHECK(!sub_call(&s) && !pushed_ro && pushed_ta && pushed_dealloc == 3 &&
-          pushed_rgn != POULSBACK_VM_SCENE_VA + 120u * PAGE_SIZE && pushed_samples);
+    CHECK(!sub_call(&s) && !pushed_ro && pushed_ta && pushed_dealloc == 3 && pushed_samples);
     sub_base(&s);
     s_no_textures(&s);
     CHECK(!sub_call(&s) && !pushed_ro && !pushed_samples);
+}
+
+/* A job waits for its in-syncobj's fence and for no other explicit one; one without an in-syncobj
+ * for none. */
+static void explicit_dependency(void)
+{
+    struct sub s;
+    struct twod t;
+    for (unsigned in = 0; in < 2; in++) {
+        const struct dma_fence *want = in ? mock_syncobjs[1].fence : NULL;
+        pushed_dependencies = ~0U;
+        sub_base(&s);
+        s.a.in_syncobj = in;
+        CHECK(!sub_call(&s) && pushed_dependencies == in && pushed_dependency == want);
+        pushed_dependencies = ~0U;
+        twod_base(&t);
+        t.a.in_syncobj = in;
+        CHECK(!twod_call(&t) && pushed_dependencies == in && pushed_dependency == want);
+    }
+}
+
+/* A 2D job writes its operations' targets and reads their sources, whatever the request says. */
+static void twod_usage(void)
+{
+    struct twod t;
+    objs[4]._resv.last_usage = objs[5]._resv.last_usage = DMA_RESV_USAGE_KERNEL;
+    twod_base(&t);
+    t_copy_formats(&t);
+    t.surfaces[1].format = t.surfaces[0].format;
+    CHECK(!twod_call(&t) && objs[4]._resv.last_usage == DMA_RESV_USAGE_WRITE &&
+          objs[5]._resv.last_usage == DMA_RESV_USAGE_READ);
 }
 
 /* A request listing a BO twice is refused at the reservation lock, SUBMIT and SUBMIT_2D. */
@@ -1153,7 +1224,9 @@ int main(void)
     many_bos_writes();
     code_window_writes();
     zsync();
-    mk_prebake();
+    explicit_dependency();
+    twod_usage();
+    mk_pack();
     accounting();
     twice_at_lock();
     for (unsigned i = 0; i < ARRAY_SIZE(srows); i++) {
