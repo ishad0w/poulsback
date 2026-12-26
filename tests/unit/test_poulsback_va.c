@@ -6,6 +6,7 @@
 #include "../../include/poulsback/poulsback_pbs1.h"
 #include "msvdx_regs.h"
 #include "msvdx_validate.h"
+#include "msvdx_vlc_vc1.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_exec_uapi.h"
 #include "poulsback_va.h"
@@ -27,6 +28,11 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+/* VIDEO_INFO's stride_mask on GMA 500. */
+#define POULSBO_STRIDES                                                                            \
+    (POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 | POULSBACK_VIDEO_STRIDE_2048 |      \
+     POULSBACK_VIDEO_STRIDE_4096)
 
 static _Atomic unsigned checks;
 #define CHECK(x)                                                                                   \
@@ -112,6 +118,8 @@ static bool mock_probe(void *user, int drm_fd, struct pb_va_info *out)
     (void)drm_fd;
     ++hw->probe_calls;
     *out = hw->info;
+    out->max_msgs = POULSBACK_VIDEO_SUBMIT_MAX_MSGS_LARGE;
+    out->max_cmd_bytes = POULSBACK_VIDEO_SUBMIT_MAX_CMD_BYTES_LARGE;
     return true;
 }
 
@@ -486,21 +494,27 @@ static struct pb_va_ops make_ops(struct mock_hw *hw)
 static void test_stride_buckets(void)
 {
     uint8_t mode = 0;
-    CHECK(pb_va_pick_stride(320u, PB_VA_STRIDE_POULSBO_MASK, &mode) == 512u && mode == 4u);
-    CHECK(pb_va_pick_stride(720u, PB_VA_STRIDE_POULSBO_MASK, &mode) == 1024u && mode == 5u);
+    CHECK(pb_va_pick_stride(320u, POULSBO_STRIDES, &mode) == 512u && mode == 4u);
+    CHECK(pb_va_pick_stride(720u, POULSBO_STRIDES, &mode) == 1024u && mode == 5u);
     /* Poulsbo has no 1280 stride bucket: 720p uses 2048 (mode 6). */
-    CHECK(pb_va_pick_stride(1280u, PB_VA_STRIDE_POULSBO_MASK, &mode) == 2048u && mode == 6u);
-    CHECK(pb_va_pick_stride(1920u, PB_VA_STRIDE_POULSBO_MASK, &mode) == 2048u && mode == 6u);
-    CHECK(pb_va_pick_stride(2049u, PB_VA_STRIDE_POULSBO_MASK, &mode) == 4096u && mode == 7u);
-    CHECK(pb_va_pick_stride(4097u, PB_VA_STRIDE_POULSBO_MASK, &mode) == 0u);
+    CHECK(pb_va_pick_stride(1280u, POULSBO_STRIDES, &mode) == 2048u && mode == 6u);
+    CHECK(pb_va_pick_stride(1920u, POULSBO_STRIDES, &mode) == 2048u && mode == 6u);
+    CHECK(pb_va_pick_stride(2049u, POULSBO_STRIDES, &mode) == 4096u && mode == 7u);
+    CHECK(pb_va_pick_stride(4097u, POULSBO_STRIDES, &mode) == 0u);
     /* Lincroft offers the 1280 stride (mode 2), but MBAFF decodes wrongly at it (Q550,
      * h264-interlaced-720p): 720p takes 2048 there too, and widths up to 1024 keep 1024. */
-    CHECK(pb_va_pick_stride(1280u, PB_VA_STRIDE_POULSBO_MASK | POULSBACK_VIDEO_STRIDE_1280,
-                            &mode) == 2048u &&
+    CHECK(pb_va_pick_stride(1280u, POULSBO_STRIDES | POULSBACK_VIDEO_STRIDE_1280, &mode) == 2048u &&
           mode == 6u);
-    CHECK(pb_va_pick_stride(1024u, PB_VA_STRIDE_POULSBO_MASK | POULSBACK_VIDEO_STRIDE_1280,
-                            &mode) == 1024u &&
+    CHECK(pb_va_pick_stride(1024u, POULSBO_STRIDES | POULSBACK_VIDEO_STRIDE_1280, &mode) == 1024u &&
           mode == 5u);
+}
+
+static char g_va_error[256];
+
+static void keep_va_error(VADriverContextP ctx, const char *message)
+{
+    (void)ctx;
+    snprintf(g_va_error, sizeof(g_va_error), "%s", message);
 }
 
 static void test_fail_closed_init(void)
@@ -513,12 +527,15 @@ static void test_fail_closed_init(void)
     memset(&ctx, 0, sizeof(ctx));
     memset(&vt, 0, sizeof(vt));
     ctx.vtable = &vt;
+    ctx.error_callback = keep_va_error;
+    g_va_error[0] = '\0';
     hw.info.present = true;
     hw.info.fw_ready = false; /* firmware not ready */
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     ops = make_ops(&hw);
     CHECK(pb_va_init_with_ops(&ctx, 3, &ops) == VA_STATUS_ERROR_OPERATION_FAILED);
     CHECK(ctx.pDriverData == NULL);
+    CHECK(!strcmp(g_va_error, "poulsback: MSVDX device or firmware unavailable\n"));
 }
 
 static void test_full_va_lifecycle_and_100_cycles(void)
@@ -531,7 +548,7 @@ static void test_full_va_lifecycle_and_100_cycles(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_MPEG2;
     hw.next_va = UINT32_C(0x60000000);
     hw.export_fd = 42;
@@ -698,13 +715,123 @@ static bool has_bo_access(const struct mock_hw *hw, uint32_t handle, bool expect
     return false;
 }
 
-static bool cmdbuf_has_word(const struct mock_hw *hw, uint32_t nwords, uint32_t needle)
+/* The last value the submitted command stream writes to REG: a front-end register's offset from the
+ * MTX, or a RENDEC destination, whose chunk's later words follow. With MSVDX_CMD_SR_SETUP or
+ * MSVDX_CMD_SLLDMA the last such command instead. SLICE limits the search to one slice, ANY_SLICE
+ * does not. NULL without one. Walks the commands, so a value that looks like a register or an
+ * opcode is never taken for one, and checks that each message has its slice. */
+#define ANY_SLICE UINT32_MAX
+static const uint8_t *cmd_find_in(const struct mock_hw *hw, uint32_t reg, uint32_t slice)
 {
-    uint32_t i;
-    for (i = 0; i < nwords; ++i)
-        if (rd32(hw->last_cmdbuf + i * 4u) == needle)
-            return true;
-    return false;
+    const uint8_t *found = NULL, *p = hw->last_cmdbuf, *const end = p + hw->last_submit.msg_offset;
+    for (uint32_t slices = 0; slices < hw->last_submit.msg_count;) {
+        const uint32_t op = rd32(p) & MSVDX_CMD_OP_MASK, count = rd32(p) & 0xfffffu;
+        const bool wanted = slice == ANY_SLICE || slice == slices;
+        uint32_t words = 1u;
+        switch (op) {
+        case MSVDX_CMD_HEADER:
+            words = 4u;
+            break;
+        case MSVDX_CMD_HEADER_VC1:
+            words = 6u;
+            break;
+        case MSVDX_CMD_SR_SETUP:
+            words = 3u;
+            break;
+        case MSVDX_CMD_REGVALPAIR_WRITE:
+            words = 1u + 2u * count;
+            for (uint32_t i = 0; i < count; ++i)
+                if (wanted && rd32(p + 4u + 8u * i) == reg)
+                    found = p + 8u + 8u * i;
+            break;
+        case MSVDX_CMD_RENDEC_WRITE:
+            words = 1u + count;
+            CHECK(rd32(p + 4u * count) == MSVDX_RENDEC_SLICE_SEP);
+            for (uint32_t i = 3u, n; i < count; i += 1u + n) { /* after the two header words */
+                const uint32_t head = rd32(p + 4u * i), dest = ((head >> 4) & 0xfffu) << 2;
+                CHECK((head & 0xfu) == MSVDX_RENDEC_CHUNK_TYPE);
+                n = ((head >> 16) + 1u) / 2u;
+                CHECK(n && i + n < count);
+                if (wanted && reg >= dest && reg < dest + 4u * n)
+                    found = p + 4u * (i + 1u) + (reg - dest);
+            }
+            break;
+        case MSVDX_CMD_COMPLETION:
+            ++slices;
+            break;
+        default: /* one word; a conditional skip's commands follow it */
+            CHECK(op == MSVDX_CMD_CONDITIONAL_SKIP || op == MSVDX_CMD_LLDMA ||
+                  op == MSVDX_CMD_SLLDMA);
+        }
+        if (wanted && reg == op)
+            found = p;
+        p += 4u * words;
+        CHECK(p <= end);
+    }
+    return found;
+}
+
+static const uint8_t *cmd_find(const struct mock_hw *hw, uint32_t reg)
+{
+    return cmd_find_in(hw, reg, ANY_SLICE);
+}
+
+/* The value cmd_find finds. */
+static uint32_t cmd_reg(const struct mock_hw *hw, uint32_t reg)
+{
+    const uint8_t *value = cmd_find(hw, reg);
+    CHECK(value);
+    return rd32(value);
+}
+
+static const struct pb_va_context *pack_context(struct pb_va_driver *drv, VAContextID id)
+{
+    return (const struct pb_va_context *)PB_VA_LOOKUP(drv, contexts, PB_VA_ID_TAG_CONTEXT, id);
+}
+
+/* The DMA command at CMD copies UNITS units from SRC to the register DEST in one transfer. */
+static void check_dma(const struct mock_hw *hw, const uint8_t *cmd, uint32_t src, uint32_t dest,
+                      uint32_t units)
+{
+    const uint32_t at = ((rd32(cmd) & 0x0fffffffu) << 4) - hw->last_cmd_va;
+    CHECK(at <= hw->last_cmd_size - MSVDX_LLDMA_DESC_BYTES);
+    const uint8_t *desc = hw->last_cmdbuf + at;
+    CHECK(rd32(desc + 24u) == src && rd32(desc + 8u) == dest);
+    CHECK(rd32(desc + 4u) >> 31 && (rd32(desc + 4u) & 0xffffu) == units);
+}
+
+/* The address of the one BO of RING that the submission lists. */
+static uint32_t pack_ring_va(const struct mock_hw *hw,
+                             const struct pb_va_bo ring[PB_VA_CMDBUF_RING_LEN])
+{
+    uint32_t va = 0;
+    for (uint32_t i = 0; i < PB_VA_CMDBUF_RING_LEN; ++i)
+        if (ring[i].handle && has_bo_access(hw, ring[i].handle, false)) {
+            CHECK(!va);
+            va = ring[i].gpu_va;
+        }
+    CHECK(va);
+    return va;
+}
+
+/* The bitstream setup at SETUP starts BIT_OFF bits into the UNITS bytes at SRC. */
+static void check_bitstream(const struct mock_hw *hw, const uint8_t *setup, uint32_t src,
+                            uint32_t units, uint32_t bit_off)
+{
+    CHECK(setup && rd32(setup + 4u) == bit_off && rd32(setup + 8u) == units);
+    check_dma(hw, setup + 12u, src, 0x0820u, units);
+}
+
+/* The 16 reference bases name the COUNT surfaces of REFS in order, then TARGET. */
+static void check_ref_bases(const struct mock_hw *hw, struct pb_va_driver *drv,
+                            const VASurfaceID *refs, uint32_t count, VASurfaceID target)
+{
+    for (uint32_t i = 0; i < 16u; ++i) {
+        const struct pb_va_surface *s = pb_va_lookup_surface(drv, i < count ? refs[i] : target);
+        const uint32_t reg = MSVDX_BE_CMD_REG(MSVDX_CMDS_REF_PIC_BASES) + 8u * i;
+        CHECK(cmd_reg(hw, reg) == s->bo.gpu_va &&
+              cmd_reg(hw, reg + 4u) == s->bo.gpu_va + s->chroma_offset);
+    }
 }
 
 /* A 64x64 MPEG-2 decoder on the mock: config, three surfaces, one context. */
@@ -795,7 +922,7 @@ static void test_mpeg2_slice_offset_bound(void)
     uint8_t bs[128];
     VABufferID b4[4];
     struct pb_va_driver *drv =
-        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, surfs, &vactx);
+        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, POULSBO_STRIDES, surfs, &vactx);
     const uint32_t refused = drv->counters.refused_op;
     mpeg2_inputs(&pic, &iq, sps, bs);
     sps[2].macroblock_offset = 16u * 8u;
@@ -830,7 +957,7 @@ static void test_mpeg2_destroy_pending_surface(void)
     uint8_t bs[128];
     VABufferID b4[4];
     struct pb_va_driver *drv =
-        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, surfs, &vactx);
+        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, POULSBO_STRIDES, surfs, &vactx);
     struct pb_va_context *c =
         (struct pb_va_context *)PB_VA_LOOKUP(drv, contexts, PB_VA_ID_TAG_CONTEXT, vactx);
     static const uint8_t target[3] = {0u, 1u, 0u};
@@ -911,7 +1038,7 @@ static void test_mpeg2_destroy_after_render(void)
     uint32_t ref_size, base, i;
 
     /* Reference: every buffer kept until after vaEndPicture, one call. */
-    drv = mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, surfs, &vactx);
+    drv = mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, POULSBO_STRIDES, surfs, &vactx);
     mpeg2_inputs(&pic, &iq, sps, bs);
     {
         VABufferID b4[4];
@@ -934,7 +1061,7 @@ static void test_mpeg2_destroy_after_render(void)
     CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u);
 
     /* gst-vaapi order: render, destroy; per slice its own parameters and data. */
-    drv = mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, surfs, &vactx);
+    drv = mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, POULSBO_STRIDES, surfs, &vactx);
     base = live_buffers(drv);
     CHECK(vt.vaBeginPicture(&ctx, vactx, surfs[0]) == VA_STATUS_SUCCESS);
     CHECK(vt.vaCreateBuffer(&ctx, vactx, VAPictureParameterBufferType, sizeof(pic), 1, &pic,
@@ -1070,11 +1197,15 @@ static void run_mpeg2_e2e_for_chip(uint16_t chip_id, uint32_t stride_mask, uint8
         CHECK(rd32(hw.last_cmdbuf + vlc + 4u) == UINT32_C(0x048008ec));
         CHECK(rd32(hw.last_cmdbuf + vlc + 44u) == UINT32_C(0x0480093c));
     }
-    /* Zigzag->raster IQRAM non-intra first 4 bytes: zigzag_rank[0..3]={0,1,5,6} -> 16,17,21,22. */
-    CHECK(cmdbuf_has_word(&hw, 256u, UINT32_C(0x16151110)));
-    CHECK(cmdbuf_has_word(&hw, 256u, UINT32_C(0x04800e0c))); /* FE_PPS0 */
-    CHECK(cmdbuf_has_word(&hw, 256u, UINT32_C(0x0480080c))); /* ENTDEC_FE */
-    CHECK(cmdbuf_has_word(&hw, 256u, MSVDX_CMD_COMPLETION));
+    /* The matrices in raster order, the non-intra one (16 + zigzag index) first, then the intra one
+     * (8 + zigzag index): indices 0, 1, 5, 6 start the first row and 57, 58, 62, 63 end the last. */
+    CHECK(cmd_reg(&hw, MSVDX_VEC_IQRAM_OFF) == UINT32_C(0x16151110));
+    CHECK(cmd_reg(&hw, MSVDX_VEC_IQRAM_OFF + 60u) == UINT32_C(0x4f4e4a49));
+    CHECK(cmd_reg(&hw, MSVDX_VEC_IQRAM_OFF + 64u) == UINT32_C(0x0e0d0908));
+    CHECK(cmd_reg(&hw, MSVDX_VEC_IQRAM_OFF + 124u) == UINT32_C(0x47464241));
+    /* A frame picture (bits 2:1) with frame_pred_frame_dct (bit 3); Main profile, MPEG-2. */
+    CHECK(cmd_reg(&hw, MSVDX_FE_VEC_REG(MSVDX_VEC_MPEG2_FE_PPS0)) == 0x0eu);
+    CHECK(cmd_reg(&hw, MSVDX_FE_VEC_REG(MSVDX_VEC_ENTDEC_FE_CTRL)) == 0x0bu);
     CHECK(has_bo_access(&hw, pb_va_lookup_surface(drv, surfs[0])->bo.handle, true));
 
     /* P-picture (surfs[1] ref surfs[0]) + B-picture (surfs[2] ref surfs[0], surfs[1]). */
@@ -1126,10 +1257,10 @@ static void test_mpeg2_end_picture_e2e(void)
 
     /* One firmware: Poulsbo (0x8108) and Lincroft (0x4102) emit byte-identical
      * raw MPEG-2 command buffers and render messages (no CMD_HEADER 0x70000000). */
-    run_mpeg2_e2e_for_chip(0x8108u, PB_VA_STRIDE_POULSBO_MASK, plb_cmdbuf, &plb_size, &plb_va,
-                           &plb_msg_off, &plb_msg_bytes);
-    run_mpeg2_e2e_for_chip(0x4102u, PB_VA_STRIDE_POULSBO_MASK | POULSBACK_VIDEO_STRIDE_1280,
-                           lnc_cmdbuf, &lnc_size, &lnc_va, &lnc_msg_off, &lnc_msg_bytes);
+    run_mpeg2_e2e_for_chip(0x8108u, POULSBO_STRIDES, plb_cmdbuf, &plb_size, &plb_va, &plb_msg_off,
+                           &plb_msg_bytes);
+    run_mpeg2_e2e_for_chip(0x4102u, POULSBO_STRIDES | POULSBACK_VIDEO_STRIDE_1280, lnc_cmdbuf,
+                           &lnc_size, &lnc_va, &lnc_msg_off, &lnc_msg_bytes);
     CHECK(lnc_va == plb_va && lnc_size == plb_size && lnc_msg_off == plb_msg_off &&
           lnc_msg_bytes == plb_msg_bytes);
     CHECK(memcmp(lnc_cmdbuf, plb_cmdbuf, plb_size) == 0);
@@ -1161,7 +1292,7 @@ static void test_h264_end_picture_e2e(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_H264;
     hw.next_va = UINT32_C(0x60000000);
     ops = make_ops(&hw);
@@ -1287,11 +1418,12 @@ static void test_h264_end_picture_e2e(void)
     CHECK((rd32(hw.last_cmdbuf + 16u) & 0xf0000000u) == MSVDX_CMD_RENDEC_WRITE);
     CHECK((rd32(hw.last_cmdbuf + 20u + (rd32(hw.last_cmdbuf + 16u) & 0x000fffffu) * 4u) &
            0xfff00000u) == (MSVDX_CMD_CONDITIONAL_SKIP | (MSVDX_SKIP_SAME_CONTEXT << 20)));
-    CHECK(cmdbuf_has_word(&hw, 512u, MSVDX_CMD_SR_SETUP | MSVDX_SR_FLAG_RBDU_EXTRACT));
-    CHECK(cmdbuf_has_word(&hw, 512u, UINT32_C(0x04800a00))); /* FE_SPS0 */
-    CHECK(cmdbuf_has_word(&hw, 512u, MSVDX_H264_MC_CACHE_CFG));
-    CHECK(cmdbuf_has_word(&hw, 512u, MSVDX_CMD_COMPLETION));
-    CHECK(!cmdbuf_has_word(&hw, hw.last_cmd_size / 8u * 6u / 4u, UINT32_C(0xdeadbeef)));
+    CHECK(cmd_reg(&hw, MSVDX_CMD_SR_SETUP) == (MSVDX_CMD_SR_SETUP | MSVDX_SR_FLAG_RBDU_EXTRACT));
+    /* 120 macroblocks wide (less 1), 4:2:0 (bit 9), direct_8x8_inference (bit 10), High (3 in bits
+     * 13:12), the client's scaling lists (bit 18 clear). */
+    CHECK(cmd_reg(&hw, MSVDX_FE_VEC_REG(MSVDX_VEC_H264_FE_SPS0)) == 0x3677u);
+    CHECK(cmd_reg(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_MC_CACHE_CFG)) == MSVDX_H264_MC_CACHE_CFG);
+    check_ref_bases(&hw, drv, surfs, 2u, surfs[2]);
     /* Target & colocated ref got lazy colocated BOs and appear in submit BO list. */
     CHECK(pb_va_lookup_surface(drv, surfs[2])->colocated_bo.handle != 0u);
     CHECK(pb_va_lookup_surface(drv, surfs[1])->colocated_bo.handle != 0u);
@@ -1302,12 +1434,10 @@ static void test_h264_end_picture_e2e(void)
     CHECK(has_bo_access(&hw, pb_va_lookup_surface(drv, surfs[1])->colocated_bo.handle, false));
 
     /* Main profile with non-NULL IQ matrix must still set DEFAULT_MATRIX_FLAG (bit 18) and
-     * replace unused DPB slots with valid mapped surface VAs (never 0xdeadbeef). */
+     * replace unused DPB slots with valid mapped surface VAs (the target's). */
     {
         VAConfigID main_cfg = VA_INVALID_ID;
         VAContextID main_ctx = VA_INVALID_ID;
-        uint32_t sps0_val = 0u, w_idx;
-        bool saw_sps0 = false;
         CHECK(vt.vaCreateConfig(&ctx, VAProfileH264Main, VAEntrypointVLD, &cattr, 1, &main_cfg) ==
               VA_STATUS_SUCCESS);
         CHECK(vt.vaCreateContext(&ctx, main_cfg, 1920, 1080, VA_PROGRESSIVE, surfs, 3, &main_ctx) ==
@@ -1321,15 +1451,8 @@ static void test_h264_end_picture_e2e(void)
             CHECK(vt.vaRenderPicture(&ctx, main_ctx, bufs, 4) == VA_STATUS_SUCCESS);
         }
         CHECK(vt.vaEndPicture(&ctx, main_ctx) == VA_STATUS_SUCCESS);
-        for (w_idx = 0; w_idx + 1u < 512u; ++w_idx) {
-            if (rd32(hw.last_cmdbuf + w_idx * 4u) == UINT32_C(0x04800a00)) {
-                sps0_val = rd32(hw.last_cmdbuf + (w_idx + 1u) * 4u);
-                saw_sps0 = true;
-                break;
-            }
-        }
-        CHECK(saw_sps0 && (sps0_val & (UINT32_C(1) << 18)) != 0u);
-        CHECK(!cmdbuf_has_word(&hw, hw.last_cmd_size / 8u * 6u / 4u, UINT32_C(0xdeadbeef)));
+        CHECK(cmd_reg(&hw, MSVDX_FE_VEC_REG(MSVDX_VEC_H264_FE_SPS0)) & (UINT32_C(1) << 18));
+        check_ref_bases(&hw, drv, surfs, 2u, surfs[2]);
 
         /* Command-ring wrap waits on previous slot occupant before overwriting its cmd BO. */
         hw.wait_calls = 0u;
@@ -1374,7 +1497,7 @@ struct fake_drm_state {
     int eintr_left;
     bool fail_mmap;
     int wait_errno;
-    int sync_export_errno;
+    int sync_export_errno, sync_import_errno;
     int fence_status;
     uint32_t fence_count;    /* fences in the syncobj's sync file: 0 reads as 1 */
     int fence_member_status; /* the last one's status when there are several */
@@ -1383,24 +1506,20 @@ struct fake_drm_state {
     int bo_poll_rc, last_bo_poll_ms;
     uint32_t bo_poll_calls, bo_poll_advance_ms, bo_sync_exports, syncobj_imports;
     int last_import_fd;
+    uint32_t last_exported, last_imported; /* syncobj handles */
     uint32_t last_bo_sync_flags;
     uint32_t closed_handles;
     uint32_t munmap_calls;
     uint32_t closed_fds;
     int64_t last_wait_deadline;
-    /* BO_INFO and the display wait: an older kernel leaves features as the caller set them
-     * and does not know the wait (EINVAL from DRM's ioctl table). */
-    bool old_kernel;
-    uint32_t bo_features;
     int display_wait_errno;
     uint32_t info_reset_gen;
-    uint32_t info_max_msgs, info_max_cmd_bytes;
     uint32_t display_waits;
     int64_t last_display_wait_timeout;
     struct poulsback_video_submit last_submit;
     struct poulsback_video_bo last_submit_bos[4];
-    /* Staged reads: the view's and the stage's BO_CREATE, the 2D context and SUBMIT_2D. */
-    struct poulsback_bo_create last_view;
+    struct poulsback_bo_create last_create; /* as the driver sent it */
+    /* Staged reads: views and stages created, the 2D context and SUBMIT_2D. */
     uint32_t view_reply_size, views, stages, contexts, contexts_destroyed;
     int submit_2d_errno, context_errno;
     struct poulsback_submit_2d last_2d;
@@ -1411,6 +1530,15 @@ struct fake_drm_state {
 };
 
 static struct fake_drm_state *g_fake_drm;
+
+/* VIDEO_INFO's caps: what every kernel reports, and with its firmware ready. */
+#define INFO_CAPS                                                                                  \
+    (POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_RESET_GEN |                                 \
+     POULSBACK_VIDEO_CAP_SUBMIT_LIMITS)
+#define INFO_READY (INFO_CAPS | POULSBACK_VIDEO_CAP_FW_READY | POULSBACK_VIDEO_CAP_CODECS)
+#define INFO_ALL_CODECS                                                                            \
+    (POULSBACK_VIDEO_CAP_CODEC_MPEG2 | POULSBACK_VIDEO_CAP_CODEC_H264 |                            \
+     POULSBACK_VIDEO_CAP_CODEC_MPEG4 | POULSBACK_VIDEO_CAP_CODEC_VC1)
 
 static int fake_sys_ioctl(int fd, unsigned long req, void *arg)
 {
@@ -1434,17 +1562,17 @@ static int fake_sys_ioctl(int fd, unsigned long req, void *arg)
         info->chip_id = s->info_chip ? s->info_chip : 0x8108u;
         info->core_id = 0x04050002u;
         info->core_rev = 0x00010200u;
-        info->stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+        info->stride_mask = POULSBO_STRIDES;
         info->reset_gen = s->info_reset_gen;
-        info->max_msgs = s->info_max_msgs;
-        info->max_cmd_bytes = s->info_max_cmd_bytes;
+        info->max_msgs = POULSBACK_VIDEO_SUBMIT_MAX_MSGS_LARGE;
+        info->max_cmd_bytes = POULSBACK_VIDEO_SUBMIT_MAX_CMD_BYTES_LARGE;
         return 0;
     }
     if (req == DRM_IOCTL_PB_BO_CREATE) {
         struct poulsback_bo_create *c = (struct poulsback_bo_create *)arg;
+        s->last_create = *c;
         if (c->flags & POULSBACK_BO_VIEW_2D) {
             CHECK(c->abi == POULSBACK_BO_ABI && c->bo_class == POULSBACK_BO_CLASS_2D);
-            s->last_view = *c;
             ++s->views;
             c->handle = 66u;
             c->gpu_va = 0xd0001000u;
@@ -1453,7 +1581,7 @@ static int fake_sys_ioctl(int fd, unsigned long req, void *arg)
             return 0;
         }
         if (c->bo_class == POULSBACK_BO_CLASS_2D) {
-            CHECK(c->abi == POULSBACK_BO_ABI && !c->flags);
+            CHECK(c->abi == POULSBACK_BO_ABI);
             ++s->stages;
             c->handle = 77u;
             c->gpu_va = 0xd0400000u;
@@ -1513,7 +1641,9 @@ static int fake_sys_ioctl(int fd, unsigned long req, void *arg)
     }
     if (req == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) {
         struct drm_syncobj_handle *h = (struct drm_syncobj_handle *)arg;
-        CHECK(h->handle == 55u && h->flags == DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE);
+        CHECK((h->handle == 55u || h->handle == 56u) &&
+              h->flags == DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE);
+        s->last_exported = h->handle;
         if (s->sync_export_errno) {
             errno = s->sync_export_errno;
             return -1;
@@ -1523,10 +1653,16 @@ static int fake_sys_ioctl(int fd, unsigned long req, void *arg)
     }
     if (req == DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE) {
         struct drm_syncobj_handle *h = (struct drm_syncobj_handle *)arg;
-        CHECK(fd == 42 && h->handle == 55u && (h->fd == 101 || h->fd == 102) &&
+        CHECK(fd == 42 && (h->handle == 55u || h->handle == 56u) &&
+              (h->fd == 101 || h->fd == 102) &&
               h->flags == DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE);
         ++s->syncobj_imports;
         s->last_import_fd = h->fd;
+        s->last_imported = h->handle;
+        if (s->sync_import_errno) {
+            errno = s->sync_import_errno;
+            return -1;
+        }
         return 0;
     }
     if (req == SYNC_IOC_FILE_INFO) {
@@ -1548,22 +1684,14 @@ static int fake_sys_ioctl(int fd, unsigned long req, void *arg)
         fi->num_fences = count;
         return 0;
     }
-    if (req == DRM_IOCTL_PB_BO_INFO) {
-        struct poulsback_bo_info *bi = (struct poulsback_bo_info *)arg;
-        /* The caller zeroes the field: an older kernel leaves it so. */
-        CHECK(fd == 42 && bi->abi == POULSBACK_BO_ABI && bi->handle == 77u && !bi->features);
-        if (!s->old_kernel)
-            bi->features = s->bo_features;
-        return 0;
-    }
     if (req == DRM_IOCTL_PB_BO_DISPLAY_WAIT) {
         struct poulsback_bo_display_wait *w = (struct poulsback_bo_display_wait *)arg;
         CHECK(fd == 42 && w->abi == POULSBACK_BO_ABI && w->handle == 77u && !w->reserved[0] &&
               !w->reserved[1]);
         s->display_waits++;
         s->last_display_wait_timeout = w->timeout_ns;
-        if (s->old_kernel || s->display_wait_errno) {
-            errno = s->old_kernel ? EINVAL : s->display_wait_errno;
+        if (s->display_wait_errno) {
+            errno = s->display_wait_errno;
             if (errno == EINTR) { /* the time left written back; the retry waits for the rest */
                 w->timeout_ns /= 2;
                 s->display_wait_errno = 0;
@@ -1681,19 +1809,19 @@ static void test_drm_transport(void)
     g_fake_drm = &st;
 
     /* Probe info: EINTR retried, ready succeeds, missing FW or wedged refused. */
-    st.info_caps = POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_FW_READY;
+    st.info_caps = INFO_READY | INFO_ALL_CODECS;
     st.eintr_left = 1;
     CHECK(ops.probe_info(ops.user, 42, &info) && info.present && info.fw_ready);
     CHECK(info.chip_id == 0x8108u && info.core_id == 0x04050002u &&
-          info.stride_mask == PB_VA_STRIDE_POULSBO_MASK &&
-          info.codec_caps == (PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4 | PB_VA_CAP_VC1));
+          info.stride_mask == POULSBO_STRIDES &&
+          info.codec_caps == (PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4 | PB_VA_CAP_VC1) &&
+          info.max_msgs == 1024u && info.max_cmd_bytes == 524288u);
     st.info_chip = 0x4102u;
     CHECK(ops.probe_info(ops.user, 42, &info) && info.chip_id == 0x4102u &&
           info.codec_caps == (PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4 | PB_VA_CAP_VC1));
     st.info_chip = 0u;
-    /* CAP_CODECS: the booted firmware's codecs only (built-in firmware: MPEG-2). */
-    st.info_caps = POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_FW_READY |
-                   POULSBACK_VIDEO_CAP_CODECS | POULSBACK_VIDEO_CAP_CODEC_MPEG2;
+    /* Only the codecs that the kernel names. */
+    st.info_caps = INFO_READY | POULSBACK_VIDEO_CAP_CODEC_MPEG2;
     CHECK(ops.probe_info(ops.user, 42, &info) && info.codec_caps == PB_VA_CAP_MPEG2);
     memset(&ctx, 0, sizeof(ctx));
     memset(&vt, 0, sizeof(vt));
@@ -1719,47 +1847,41 @@ static void test_drm_transport(void)
               VA_STATUS_SUCCESS);
         CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
     }
-    st.info_caps = POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_FW_READY |
-                   POULSBACK_VIDEO_CAP_CODECS | POULSBACK_VIDEO_CAP_CODEC_MPEG2 |
-                   POULSBACK_VIDEO_CAP_CODEC_H264 | POULSBACK_VIDEO_CAP_CODEC_MPEG4 |
-                   POULSBACK_VIDEO_CAP_CODEC_VC1;
-    CHECK(ops.probe_info(ops.user, 42, &info) &&
-          info.codec_caps == (PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4 | PB_VA_CAP_VC1));
     CHECK(pb_va_codec_caps_from_info(POULSBACK_VIDEO_CAP_CODECS) == 0u);
-    st.info_caps = POULSBACK_VIDEO_CAP_PRESENT;
+    st.info_caps = INFO_CAPS;
     CHECK(!ops.probe_info(ops.user, 42, &info));
-    st.info_caps =
-        POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_FW_READY | POULSBACK_VIDEO_CAP_WEDGED;
+    st.info_caps = INFO_READY | INFO_ALL_CODECS | POULSBACK_VIDEO_CAP_WEDGED;
     CHECK(!ops.probe_info(ops.user, 42, &info));
-    /* The reset state reaches VA, also from a refused (HOLD or not ready) answer; a
-     * kernel without CAP_RESET_GEN reports none. */
+    /* The reset state reaches VA, also from a refused (HOLD or not ready) answer. */
     st.info_reset_gen = 9u;
-    st.info_caps = POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_FW_READY |
-                   POULSBACK_VIDEO_CAP_RESET_GEN | POULSBACK_VIDEO_CAP_RETAINED;
-    CHECK(ops.probe_info(ops.user, 42, &info) && info.reset_gen_valid && info.reset_pending &&
-          info.reset_gen == 9u && !info.wedged);
-    st.info_caps = POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_WEDGED |
-                   POULSBACK_VIDEO_CAP_RESET_GEN | POULSBACK_VIDEO_CAP_RETAINED;
+    st.info_caps = INFO_READY | POULSBACK_VIDEO_CAP_RETAINED;
+    CHECK(ops.probe_info(ops.user, 42, &info) && info.reset_pending && info.reset_gen == 9u &&
+          !info.wedged);
+    st.info_caps = INFO_CAPS | POULSBACK_VIDEO_CAP_WEDGED | POULSBACK_VIDEO_CAP_RETAINED;
     CHECK(!ops.probe_info(ops.user, 42, &info) && info.wedged && !info.fw_ready &&
           info.reset_pending && info.reset_gen == 9u);
-    st.info_caps = POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_RESET_GEN;
-    CHECK(!ops.probe_info(ops.user, 42, &info) && !info.wedged && !info.fw_ready &&
-          info.reset_gen_valid && !info.reset_pending);
-    st.info_caps =
-        POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_FW_READY | POULSBACK_VIDEO_CAP_RETAINED;
-    CHECK(ops.probe_info(ops.user, 42, &info) && !info.reset_gen_valid && !info.reset_pending &&
-          info.reset_gen == 0u);
+    st.info_caps = INFO_CAPS;
+    CHECK(!ops.probe_info(ops.user, 42, &info) && info.present && !info.wedged && !info.fw_ready &&
+          !info.reset_pending);
     st.info_reset_gen = 0u;
-    /* The submit limits come with CAP_SUBMIT_LIMITS only; without it VA keeps the floors. */
-    st.info_max_msgs = 1024u;
-    st.info_max_cmd_bytes = 524288u;
-    st.info_caps = POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_FW_READY;
-    CHECK(ops.probe_info(ops.user, 42, &info) && info.max_msgs == 0u && info.max_cmd_bytes == 0u);
-    st.info_caps |= POULSBACK_VIDEO_CAP_SUBMIT_LIMITS;
-    CHECK(ops.probe_info(ops.user, 42, &info) && info.max_msgs == 1024u &&
-          info.max_cmd_bytes == 524288u);
-    st.info_max_msgs = st.info_max_cmd_bytes = 0u;
-    st.info_caps = POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_FW_READY;
+    /* A kernel that does not report the reset state or the submit limits is refused. */
+    static const uint32_t needed[] = {POULSBACK_VIDEO_CAP_RESET_GEN,
+                                      POULSBACK_VIDEO_CAP_SUBMIT_LIMITS};
+    for (uint32_t i = 0; i < 2u; ++i) {
+        st.info_caps = (INFO_READY | INFO_ALL_CODECS) & ~needed[i];
+        memset(&info, 0, sizeof(info));
+        CHECK(!ops.probe_info(ops.user, 42, &info) && !info.present && info.old_kernel);
+        memset(&ctx, 0, sizeof(ctx));
+        memset(&vt, 0, sizeof(vt));
+        ctx.vtable = &vt;
+        ctx.error_callback = keep_va_error;
+        g_va_error[0] = '\0';
+        CHECK(pb_va_init_with_ops(&ctx, 42, &ops) == VA_STATUS_ERROR_OPERATION_FAILED);
+        CHECK(!ctx.pDriverData && !vt.vaQueryConfigProfiles);
+        CHECK(!strcmp(g_va_error,
+                      "poulsback: the kernel module is older than this driver; update it\n"));
+    }
+    st.info_caps = INFO_READY | INFO_ALL_CODECS;
     st.kernel_abi = 1u;
     CHECK(!ops.probe_info(ops.user, 42, &info));
     memset(&ctx, 0, sizeof(ctx));
@@ -1780,8 +1902,21 @@ static void test_drm_transport(void)
     CHECK(ops.bo_alloc(ops.user, 42, 4096u, true, &bo));
     CHECK(bo.handle == 77u && bo.gpu_va == 0x62000000u && bo.cpu == (void *)st.fake_page);
     CHECK(ops.bo_export_dmabuf(ops.user, 42, bo.handle) == 99);
+    CHECK(st.last_create.bo_class == POULSBACK_BO_CLASS_GENERAL &&
+          st.last_create.flags == POULSBACK_BO_CPU_WC && st.last_create.size == 4096u);
     ops.bo_free(ops.user, 42, &bo);
     CHECK(st.munmap_calls == 1u && st.closed_handles == 2u && bo.handle == 0u);
+    CHECK(ops.bo_alloc(ops.user, 42, 4096u, false, &bo));
+    CHECK(st.last_create.bo_class == POULSBACK_BO_CLASS_GENERAL && !st.last_create.flags);
+    ops.bo_free(ops.user, 42, &bo);
+    /* vaPutSurface targets: 2D class, unmapped, write-combining only for scan-out. */
+    for (uint32_t scanout = 0; scanout < 2u; ++scanout) {
+        CHECK(ops.bo_alloc_target(ops.user, 42, 4096u, scanout != 0u, &bo) && !bo.cpu);
+        CHECK(st.last_create.bo_class == POULSBACK_BO_CLASS_2D &&
+              st.last_create.flags == (scanout ? POULSBACK_BO_SCANOUT | POULSBACK_BO_CPU_WC : 0u));
+        ops.bo_free(ops.user, 42, &bo);
+    }
+    st.stages = 0u;
 
     /* Syncobj create, poll busy/ready + error propagation on timeout_ns=0, blocking wait + ENOENT. */
     CHECK(ops.syncobj_create(ops.user, 42, &sync_h) && sync_h == 55u);
@@ -1867,35 +2002,35 @@ static void test_drm_transport(void)
         st.bo_sync_export_errno = 0;
         CHECK(ops.bo_fence_to_syncobj(ops.user, 42, 77u, 55u) == 0);
         CHECK(st.bo_sync_exports == exports + 1u && st.last_bo_sync_flags == DMA_BUF_SYNC_READ &&
-              st.syncobj_imports == 1u && st.closed_fds == fds + 2u);
+              st.syncobj_imports == 1u && st.last_imported == 55u && st.closed_fds == fds + 2u);
         st.bo_sync_export_errno = EBUSY;
         CHECK(ops.bo_fence_to_syncobj(ops.user, 42, 77u, 55u) == -EBUSY);
         CHECK(st.syncobj_imports == 1u && st.closed_fds == fds + 3u);
         st.bo_sync_export_errno = 0;
+        st.sync_import_errno = ENOMEM; /* a failed import: both fds closed too */
+        CHECK(ops.bo_fence_to_syncobj(ops.user, 42, 77u, 55u) == -ENOMEM);
+        CHECK(st.syncobj_imports == 2u && st.closed_fds == fds + 5u);
+        st.sync_import_errno = 0;
     }
     /* A split picture's part fences: SRC's sync file imported into DST, its fd closed; a failed
-     * export imports nothing. */
+     * export imports nothing, a failed import is reported. */
     {
         const uint32_t fds = st.closed_fds, imports = st.syncobj_imports;
         st.sync_export_errno = 0;
-        CHECK(ops.syncobj_transfer(ops.user, 42, 55u, 55u) == 0);
+        CHECK(ops.syncobj_transfer(ops.user, 42, 55u, 56u) == 0);
         CHECK(st.syncobj_imports == imports + 1u && st.last_import_fd == 101 &&
               st.closed_fds == fds + 1u);
+        CHECK(st.last_exported == 56u && st.last_imported == 55u);
         st.sync_export_errno = EMFILE;
-        CHECK(ops.syncobj_transfer(ops.user, 42, 55u, 55u) == -EMFILE);
+        CHECK(ops.syncobj_transfer(ops.user, 42, 55u, 56u) == -EMFILE);
         CHECK(st.syncobj_imports == imports + 1u && st.closed_fds == fds + 1u);
         st.sync_export_errno = 0;
+        st.sync_import_errno = ENOMEM;
+        CHECK(ops.syncobj_transfer(ops.user, 42, 55u, 56u) == -ENOMEM);
+        CHECK(st.syncobj_imports == imports + 2u && st.closed_fds == fds + 2u);
+        st.sync_import_errno = 0;
     }
-    /* The overlay release: BO_INFO's display-wait feature, zeroed before the call so an older
-     * kernel (which leaves the field alone) reads as without it; the wait's answers. */
-    st.bo_features = POULSBACK_BO_FEATURE_DISPLAY_WAIT;
-    CHECK(ops.bo_display_wait_supported(ops.user, 42, 77u));
-    st.bo_features = 0u;
-    CHECK(!ops.bo_display_wait_supported(ops.user, 42, 77u));
-    st.old_kernel = true, st.bo_features = POULSBACK_BO_FEATURE_DISPLAY_WAIT;
-    CHECK(!ops.bo_display_wait_supported(ops.user, 42, 77u));
-    CHECK(ops.bo_display_wait(ops.user, 42, 77u, 0u) == -EINVAL);
-    st.old_kernel = false;
+    /* The overlay release: the display wait's answers. */
     CHECK(ops.bo_display_wait(ops.user, 42, 77u, 50000000u) == 0 &&
           st.last_display_wait_timeout == 50000000);
     st.display_wait_errno = ETIMEDOUT;
@@ -1907,28 +2042,23 @@ static void test_drm_transport(void)
     st.display_wait_errno = ENOENT;
     CHECK(ops.bo_display_wait(ops.user, 42, 77u, 0u) == -ENOENT);
     st.display_wait_errno = 0;
-    /* Staged reads. The view: BO_INFO's feature first (absent: EOPNOTSUPP, nothing created),
-     * then BO_CREATE VIEW_2D in the 2D class naming the parent; a reply of another size is
-     * closed (EIO). The stage: a mapped 2D-class BO without flags. */
+    /* Staged reads. The view: BO_CREATE VIEW_2D in the 2D class naming the parent; a reply of
+     * another size is closed (EIO). The stage: a mapped 2D-class BO without flags. */
     {
         struct pb_va_bo view = {0}, stage = {0};
         const uint32_t closes = st.closed_handles;
         uint32_t ctx_2d = 0;
-        st.bo_features = 0u;
-        CHECK(ops.bo_view_2d(ops.user, 42, 77u, 8192u, &view) == -EOPNOTSUPP && !st.views);
-        st.old_kernel = true, st.bo_features = POULSBACK_BO_FEATURE_2D_VIEW;
-        CHECK(ops.bo_view_2d(ops.user, 42, 77u, 8192u, &view) == -EOPNOTSUPP && !st.views);
-        st.old_kernel = false;
         CHECK(ops.bo_view_2d(ops.user, 42, 77u, 8192u, &view) == 0 && st.views == 1u);
-        CHECK(st.last_view.flags == POULSBACK_BO_VIEW_2D && st.last_view.parent == 77u &&
-              st.last_view.size == 8192u && !st.last_view.reserved[1] &&
-              !st.last_view.reserved[2] && !st.last_view.reserved[3]);
+        CHECK(st.last_create.flags == POULSBACK_BO_VIEW_2D && st.last_create.parent == 77u &&
+              st.last_create.size == 8192u && !st.last_create.reserved[1] &&
+              !st.last_create.reserved[2] && !st.last_create.reserved[3]);
         CHECK(view.handle == 66u && view.gpu_va == 0xd0001000u && view.size == 8192u && !view.cpu);
         st.view_reply_size = 4096u;
         CHECK(ops.bo_view_2d(ops.user, 42, 77u, 8192u, &view) == -EIO &&
               st.closed_handles == closes + 1u);
-        st.view_reply_size = 0u, st.bo_features = 0u;
+        st.view_reply_size = 0u;
         CHECK(ops.bo_alloc_stage(ops.user, 42, 4096u, &stage) && st.stages == 1u &&
+              st.last_create.bo_class == POULSBACK_BO_CLASS_2D && !st.last_create.flags &&
               stage.cpu == st.fake_page && stage.gpu_va == 0xd0400000u);
         st.context_errno = ENOSPC; /* a refused context reads as none */
         CHECK(ops.context_2d_create(ops.user, 42) == 0u && !st.contexts);
@@ -2001,7 +2131,6 @@ static void test_drm_transport(void)
     }
     uint64_t fake_now = 0;
     CHECK(fake_sys_clock_ns(&fake_now) == 0 && ops.clock_ns(ops.user) == fake_now);
-    ops.sleep_until_ns(ops.user, 0u); /* a deadline already past returns at once */
     g_fake_drm = NULL;
 }
 
@@ -2009,7 +2138,7 @@ static void test_drm_transport(void)
 static void test_chip_profiles(void)
 {
     struct fake_drm_state st = {
-        .info_caps = POULSBACK_VIDEO_CAP_PRESENT | POULSBACK_VIDEO_CAP_FW_READY,
+        .info_caps = INFO_READY | INFO_ALL_CODECS,
         .info_chip = 0x4102u,
     };
     struct pb_va_drm_syscalls sys = {
@@ -2082,7 +2211,7 @@ static void test_libva2_vtable_contract(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_MPEG2;
     hw.next_va = UINT32_C(0x60000000);
     ops = make_ops(&hw);
@@ -2248,7 +2377,7 @@ static void test_multithread_va_safety(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_H264;
     hw.next_va = UINT32_C(0x60000000);
     ops = make_ops(&hw);
@@ -2367,7 +2496,7 @@ static void test_copyback_threads(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u; /* GMA 500: read-only maps take a snapshot */
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_H264;
     ops = make_ops(&hw);
     CHECK(pb_va_init_with_ops(&ctx, 7, &ops) == VA_STATUS_SUCCESS);
@@ -2419,7 +2548,7 @@ static void test_zero_alloc_ring_staging(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_MPEG2;
     hw.next_va = UINT32_C(0x70000000);
     ops = make_ops(&hw);
@@ -2590,7 +2719,7 @@ static void h264_ref_case_open(struct mock_hw *hw, struct VADriverContext *ctx,
     hw->info.present = true;
     hw->info.fw_ready = true;
     hw->info.chip_id = 0x8108u;
-    hw->info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw->info.stride_mask = POULSBO_STRIDES;
     hw->info.codec_caps = PB_VA_CAP_H264;
     hw->next_va = UINT32_C(0x60000000);
     ops = make_ops(hw);
@@ -2754,32 +2883,6 @@ static void test_h264_unknown_reference(void)
     CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u);
 }
 
-/* The payload of the last RENDEC chunk to REG in the submitted command buffer. */
-static const uint8_t *cmdbuf_last_chunk(const struct mock_hw *hw, uint32_t reg)
-{
-    uint32_t want = ((reg >> 2) << 4) | MSVDX_RENDEC_CHUNK_TYPE;
-    const uint8_t *found = NULL;
-    for (uint32_t i = 0; i + 8u <= hw->last_cmd_size; i += 4u)
-        if ((rd32(hw->last_cmdbuf + i) & 0xffffu) == want)
-            found = hw->last_cmdbuf + i + 4u;
-    CHECK(found != NULL);
-    return found;
-}
-
-/* The value the last command buffer writes to the front-end register REG (its last write). */
-static uint32_t fe_reg_value(const struct mock_hw *hw, uint32_t reg)
-{
-    uint32_t i, value = 0u;
-    bool found = false;
-    for (i = 0; i + 8u <= hw->last_cmd_size; i += 4u)
-        if (rd32(hw->last_cmdbuf + i) == reg) {
-            value = rd32(hw->last_cmdbuf + i + 4u);
-            found = true;
-        }
-    CHECK(found);
-    return value;
-}
-
 /* The engine keeps the last scaling lists it was sent, so each picture sends its own: a High one the
  * client's, or flat ones where the client sends none, and a Main or Constrained Baseline one flat
  * ones whatever the client sends. */
@@ -2798,8 +2901,17 @@ static void test_h264_scaling_lists(void)
     uint8_t own[2u * 64u + 6u * 16u], flat[sizeof(own)];
     uint32_t p;
 
-    memset(&iq, 20, sizeof(iq));
-    memset(own, 20, sizeof(own));
+    /* The order in the matrix RAM: 8x8 inter and intra, then the 4x4 lists 0, 3, 4, 1, 5 and 2. */
+    static const uint8_t order[6] = {0u, 3u, 4u, 1u, 5u, 2u};
+    memset(&iq, 0, sizeof(iq));
+    for (uint32_t l = 0; l < 6u; ++l) {
+        memset(iq.ScalingList4x4[l], (int)(20u + l), 16u);
+        memset(own + 128u + 16u * l, 20 + order[l], 16u);
+    }
+    memset(iq.ScalingList8x8[0], 30, 64u);
+    memset(iq.ScalingList8x8[1], 31, 64u);
+    memset(own, 31, 64u);
+    memset(own + 64u, 30, 64u);
     memset(flat, 16, sizeof(flat));
     h264_ref_case_open(&hw, &ctx, &vt, &cfg);
     CHECK(vt.vaCreateSurfaces(&ctx, 1280, 720, VA_RT_FORMAT_YUV420, 2, s) == VA_STATUS_SUCCESS);
@@ -2812,11 +2924,10 @@ static void test_h264_scaling_lists(void)
         h264_ref_case_init(&k, s[1], s[0]);
         k.iq = &iq;
         CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
-        CHECK(memcmp(cmdbuf_last_chunk(&hw, MSVDX_VEC_IQRAM_OFF), p == 0u ? own : flat,
-                     sizeof(own)) == 0);
+        CHECK(memcmp(cmd_find(&hw, MSVDX_VEC_IQRAM_OFF), p == 0u ? own : flat, sizeof(own)) == 0);
         k.iq = NULL;
         CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
-        CHECK(memcmp(cmdbuf_last_chunk(&hw, MSVDX_VEC_IQRAM_OFF), flat, sizeof(flat)) == 0);
+        CHECK(memcmp(cmd_find(&hw, MSVDX_VEC_IQRAM_OFF), flat, sizeof(flat)) == 0);
         CHECK(vt.vaDestroyContext(&ctx, vactx) == VA_STATUS_SUCCESS);
     }
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
@@ -2880,7 +2991,7 @@ static void test_h264_stable_dpb_slots(void)
         const int32_t poc[1] = {0};
         h264_slot_pic(&k, s[1], 4, 0u, r, poc, 1u, s[0], VA_INVALID_SURFACE);
         CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
+        p = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
         CHECK((rd32(p) & 0xffu) == 0u);
     }
 
@@ -2892,18 +3003,18 @@ static void test_h264_stable_dpb_slots(void)
         h264_slot_pic(&k, s[2], 2, 1u, r, poc, 2u, s[0], s[1]);
         CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
         /* FOC: current, then one top/bottom pair per slot. */
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_FOC0));
+        p = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_FOC0));
         CHECK(rd32(p) == 2u && rd32(p + 4u) == 2u);
         CHECK(rd32(p + 8u) == 0u && rd32(p + 12u) == 0u);
         CHECK(rd32(p + 16u) == 4u && rd32(p + 20u) == 4u);
         /* Co-located picture, its store, the inverse table (slot -> list 0 index), list 1. */
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_COL_PIC0));
+        p = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_COL_PIC0));
         CHECK(rd32(p + 4u) == pb_va_lookup_surface(drv, s[1])->colocated_bo.gpu_va);
         CHECK(p[8] == 0u && p[9] == 0xffu);
         CHECK((rd32(p + 40u) & 0xffu) == 1u);
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
+        p = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
         CHECK((rd32(p) & 0xffu) == 0u);
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_REF_PIC_BASES));
+        p = cmd_find(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_REF_PIC_BASES));
         CHECK(rd32(p) == pb_va_lookup_surface(drv, s[0])->bo.gpu_va);
         CHECK(rd32(p + 8u) == pb_va_lookup_surface(drv, s[1])->bo.gpu_va);
     }
@@ -2914,7 +3025,7 @@ static void test_h264_stable_dpb_slots(void)
         const int32_t poc[1] = {4};
         h264_slot_pic(&k, s[3], 8, 0u, r, poc, 1u, s[1], VA_INVALID_SURFACE);
         CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
+        p = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
         CHECK((rd32(p) & 0xffu) == 1u);
     }
 
@@ -2926,16 +3037,16 @@ static void test_h264_stable_dpb_slots(void)
         k.sp.num_ref_idx_l0_active_minus1 = 1u;
         k.sp.RefPicList0[1] = k.pic.ReferenceFrames[1];
         CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
+        p = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
         CHECK((rd32(p) & 0xffffu) == 0x0100u);
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_REF_PIC_BASES));
+        p = cmd_find(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_REF_PIC_BASES));
         CHECK(rd32(p) == pb_va_lookup_surface(drv, s[3])->bo.gpu_va);
         CHECK(rd32(p + 8u) == pb_va_lookup_surface(drv, s[1])->bo.gpu_va);
         /* Long-term flags by slot: s1 long-term sets bit 1 (header word 6 after SPS0). */
         k.pic.ReferenceFrames[1].flags = VA_PICTURE_H264_LONG_TERM_REFERENCE;
         k.sp.RefPicList0[1] = k.pic.ReferenceFrames[1];
         CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_SPS0));
+        p = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_SPS0));
         CHECK(rd32(p + 24u) == 2u);
     }
 
@@ -2956,7 +3067,7 @@ static void test_h264_stable_dpb_slots(void)
         const int32_t poc[1] = {4};
         h264_slot_pic(&k, s[3], 16, 0u, r, poc, 1u, s[1], VA_INVALID_SURFACE);
         CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
+        p = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
         CHECK((rd32(p) & 0xffu) == 1u);
     }
 
@@ -2968,7 +3079,7 @@ static void test_h264_stable_dpb_slots(void)
         const int32_t poc[1] = {0};
         h264_slot_pic(&k, s[1], 4, 0u, r, poc, 1u, s[2], VA_INVALID_SURFACE);
         CHECK(h264_ref_case_decode(&ctx, &vt, vactx, &k) == VA_STATUS_SUCCESS);
-        p = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
+        p = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_H264_BE_LIST0));
         CHECK((rd32(p) & 0xffu) == 0u);
     }
 
@@ -3017,13 +3128,11 @@ static void test_h264_dynamic_pool(void)
     CHECK(has_bo_access(&hw, pb_va_lookup_surface(drv, late[1])->colocated_bo.handle, true));
     {
         const struct pb_va_surface *t = pb_va_lookup_surface(drv, late[1]);
-        const struct pb_va_surface *r = pb_va_lookup_surface(drv, late[0]);
-        const uint32_t words = hw.last_cmd_size / 8u * 6u / 4u;
         /* The DPB names the late reference, the reconstruction the late target. */
-        CHECK(cmdbuf_has_word(&hw, words, r->bo.gpu_va));
-        CHECK(cmdbuf_has_word(&hw, words, r->bo.gpu_va + r->chroma_offset));
-        CHECK(cmdbuf_has_word(&hw, words, t->bo.gpu_va));
-        CHECK(cmdbuf_has_word(&hw, words, t->colocated_bo.gpu_va));
+        check_ref_bases(&hw, drv, late, 1u, late[1]);
+        CHECK(cmd_reg(&hw, 0x100cu) == t->bo.gpu_va);
+        CHECK(cmd_reg(&hw, 0x1010u) == t->bo.gpu_va + t->chroma_offset);
+        CHECK(cmd_reg(&hw, 0x0aecu) == t->colocated_bo.gpu_va);
     }
     CHECK(drv->counters.refused_op == 0u && drv->counters.unknown_refs == 0u);
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
@@ -3056,7 +3165,7 @@ static void test_mpeg4_end_picture_e2e(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_MPEG4;
     hw.next_va = UINT32_C(0x50000000);
     ops = make_ops(&hw);
@@ -3143,25 +3252,14 @@ static void test_mpeg4_end_picture_e2e(void)
               (MSVDX_CMD_CONDITIONAL_SKIP | (MSVDX_SKIP_SAME_CONTEXT << 20)));
         CHECK((rd32(hw.last_cmdbuf + at + 4u) & 0xf0000000u) == MSVDX_CMD_REGVALPAIR_WRITE);
     }
-    CHECK(cmdbuf_has_word(&hw, 256u, MSVDX_CMD_SR_SETUP));
-    CHECK(cmdbuf_has_word(&hw, 256u, MSVDX_FE_VEC_REG(MSVDX_VEC_MPEG4_FE_SLICE0)));
-    CHECK(cmdbuf_has_word(&hw, 256u, MSVDX_CMD_COMPLETION));
+    check_dma(&hw, cmd_find(&hw, MSVDX_CMD_SLLDMA), pack_context(drv, vactx)->vlc_bo.gpu_va,
+              0x3000u, 439u); /* the VLC table, in 16-bit entries */
+    CHECK(cmd_reg(&hw, MSVDX_CMD_SR_SETUP) == MSVDX_CMD_SR_SETUP);
+    CHECK(cmd_reg(&hw, MSVDX_FE_VEC_REG(MSVDX_VEC_MPEG4_FE_SLICE0)) == 8u << 14); /* its qs */
     /* B-VOP REF_PIC_BASES puts backward ref [0..1] before forward ref [2..3] (DE2.0 order). */
     {
-        uint32_t ref_hdr = (7u << 16) | ((MSVDX_BE_CMD_REG(MSVDX_CMDS_REF_PIC_BASES) >> 2) << 4) |
-                           MSVDX_RENDEC_CHUNK_TYPE;
-        uint32_t w_i, found_ref = 0u;
-        for (w_i = 0; w_i < 250u; ++w_i) {
-            if (rd32(hw.last_cmdbuf + w_i * 4u) == ref_hdr) {
-                CHECK(rd32(hw.last_cmdbuf + (w_i + 1u) * 4u) ==
-                      pb_va_lookup_surface(drv, surfs[1])->bo.gpu_va);
-                CHECK(rd32(hw.last_cmdbuf + (w_i + 3u) * 4u) ==
-                      pb_va_lookup_surface(drv, surfs[0])->bo.gpu_va);
-                found_ref = 1u;
-                break;
-            }
-        }
-        CHECK(found_ref == 1u);
+        const VASurfaceID refs[2] = {surfs[1], surfs[0]};
+        check_ref_bases(&hw, drv, refs, 2u, surfs[2]);
     }
     /* B-VOP colocated BOs on target & backward ref (surfs[1]). */
     CHECK(pb_va_lookup_surface(drv, surfs[2])->colocated_bo.handle != 0u);
@@ -3229,7 +3327,13 @@ static void test_mpeg4_end_picture_e2e(void)
               (m0.payload.render.flags & MSVDX_RENDER_FLAG_NO_RESPONSE) != 0u);
         CHECK((m1.payload.render.flags & MSVDX_RENDER_FLAG_HOST_INT) != 0u);
         /* Slice 1 starts at mb_y=1, mb_x=0, qs=5 -> FE_SLICE0 = (5 << 14) | (1 << 7) = 0x14080. */
-        CHECK(cmdbuf_has_word(&hw, 512u, UINT32_C(0x00014080)));
+        CHECK(cmd_reg(&hw, MSVDX_FE_VEC_REG(MSVDX_VEC_MPEG4_FE_SLICE0)) == 0x14080u);
+        /* Slice 0 ends where the header starts. The header's 35 bits end 3 bits into byte 44, where
+         * slice 1 starts. */
+        const uint32_t bs_va = pack_ring_va(&hw, pack_context(drv, ctx_s)->bs_ring);
+        check_bitstream(&hw, cmd_find_in(&hw, MSVDX_CMD_SR_SETUP, 0u), bs_va, 40u, 12u);
+        check_bitstream(&hw, cmd_find_in(&hw, MSVDX_CMD_SR_SETUP, 1u), bs_va + 44u,
+                        sizeof(bs2) - 44u, 3u);
         /* The scan reads the slice's own bytes at its offset in the client buffer: the same VOP
          * after 128 bytes without a packet header still splits in two. */
         {
@@ -3277,9 +3381,9 @@ static void test_mpeg4_end_picture_e2e(void)
         CHECK(vt.vaDestroyConfig(&ctx, cfg_s) == VA_STATUS_SUCCESS);
     }
 
-    /* Guard: a B-VOP split into video packets panicked Intel's firmware (measured on one GMA 500
-     * machine), so it is refused before submission; the engine and the next picture are
-     * unaffected. */
+    /* Guard: a firmware the driver no longer loads panicked on a B-VOP split into video packets
+     * (measured on one GMA 500 machine), so it is refused before submission; the engine and the
+     * next picture are unaffected. */
     {
         uint8_t bs3[128];
         VABufferID sd3 = VA_INVALID_ID;
@@ -3338,12 +3442,30 @@ static void test_mpeg4_end_picture_e2e(void)
         CHECK(hw.submit_count == 4u && hw.last_submit.msg_count == 1u);
     }
 
+    /* A quant_precision out of its range 3 to 9 is 5 for the front end too (FE_VOP_SPS0). */
+    for (uint32_t precision = 5u; precision <= 12u; precision += 7u) {
+        const uint32_t want = MSVDX_FE_VEC_REG(MSVDX_VEC_MPEG4_FE_VOP_SPS0);
+        VAPictureParameterBufferMPEG4 pic_q = pic;
+        VABufferID bufs[4] = {VA_INVALID_ID, iq_b, sp_b, sd_b};
+        uint32_t w_i = 0u;
+        pic_q.quant_precision = (uint8_t)precision;
+        CHECK(vt.vaCreateBuffer(&ctx, vactx, VAPictureParameterBufferType, sizeof(pic_q), 1, &pic_q,
+                                &bufs[0]) == VA_STATUS_SUCCESS);
+        CHECK(vt.vaBeginPicture(&ctx, vactx, surfs[2]) == VA_STATUS_SUCCESS);
+        CHECK(vt.vaRenderPicture(&ctx, vactx, bufs, 4) == VA_STATUS_SUCCESS);
+        CHECK(vt.vaEndPicture(&ctx, vactx) == VA_STATUS_SUCCESS);
+        while (w_i < 255u && rd32(hw.last_cmdbuf + w_i * 4u) != want)
+            ++w_i;
+        CHECK(w_i < 255u && rd32(hw.last_cmdbuf + (w_i + 1u) * 4u) == ((44u << 9) | (5u << 5)));
+        CHECK(vt.vaDestroyBuffer(&ctx, bufs[0]) == VA_STATUS_SUCCESS);
+    }
+
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
     CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u);
 }
 
-/* Whether the driver's lock is free while a read of a surface runs: the surface's pages are
- * made inaccessible, and the fault the read takes asks the lock, then opens the pages again. */
+/* Whether the driver's lock is free while a copy from or into a surface runs: the surface's pages
+ * are made inaccessible, and the fault the copy takes asks the lock, then opens the pages again. */
 static pthread_mutex_t *g_probe_lock;
 static void *g_probe_page;
 static size_t g_probe_len;
@@ -3482,7 +3604,7 @@ static void test_surface_entry_guards(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4;
     ops = make_ops(&hw);
     memset(&ctx, 0, sizeof(ctx));
@@ -3915,7 +4037,7 @@ static void test_vc1_end_picture_e2e(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x4102u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK | POULSBACK_VIDEO_STRIDE_1280;
+    hw.info.stride_mask = POULSBO_STRIDES | POULSBACK_VIDEO_STRIDE_1280;
     hw.info.codec_caps = PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4 | PB_VA_CAP_VC1;
     hw.next_va = 0x60000000u;
     ops = make_ops(&hw);
@@ -4527,7 +4649,7 @@ static void test_vc1_intensity_comp(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_VC1;
     hw.next_va = 0x60000000u;
     struct pb_va_ops ops = make_ops(&hw);
@@ -4584,9 +4706,9 @@ static void test_vc1_intensity_comp(void)
             CHECK(vt.vaEndPicture(&ctx, vc) == VA_STATUS_SUCCESS);
             if (steps[i].ptype == 4u)
                 continue;
-            chunk = cmdbuf_last_chunk(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_MC_CACHE_CFG));
+            chunk = cmd_find(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_MC_CACHE_CFG));
             CHECK(rd32(chunk + 4u) == steps[i].want_ic);
-            chunk = cmdbuf_last_chunk(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_SLICE_PARAMS));
+            chunk = cmd_find(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_SLICE_PARAMS));
             mode_ic = (rd32(chunk) >> 17) & 3u;
             CHECK(mode_ic == (steps[i].want_ic ? 3u : 0u));
         }
@@ -4652,7 +4774,7 @@ static void test_vc1_field_b_ic(uint32_t bottom, uint8_t icf, bool one_pair)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_VC1;
     hw.next_va = 0x60000000u;
     struct pb_va_ops ops = make_ops(&hw);
@@ -4710,9 +4832,9 @@ static void test_vc1_field_b_ic(uint32_t bottom, uint8_t icf, bool one_pair)
             CHECK(vt.vaEndPicture(&ctx, vc) == VA_STATUS_SUCCESS);
             if (steps[i].fcm != 2u || steps[i].ptype != 4u)
                 continue;
-            chunk = cmdbuf_last_chunk(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_SLICE_PARAMS));
+            chunk = cmd_find(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_SLICE_PARAMS));
             slice_params = rd32(chunk);
-            chunk = cmdbuf_last_chunk(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_MC_CACHE_CFG));
+            chunk = cmd_find(&hw, MSVDX_BE_CMD_REG(MSVDX_CMDS_MC_CACHE_CFG));
             if (!steps[i].want_ic) {
                 CHECK(((slice_params >> 17) & 3u) == 0u && ((slice_params >> 24) & 15u) == 0u);
                 CHECK(rd32(chunk + 4u) == 0u);
@@ -4774,7 +4896,7 @@ static void test_vc1_condover(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_VC1;
     hw.next_va = 0x60000000u;
     struct pb_va_ops ops = make_ops(&hw);
@@ -4854,6 +4976,7 @@ struct mock_x11 {
     bool fail_present;
     uint32_t next_xid;
     uint32_t live_pixmaps, live_queues;
+    uint32_t pixmaps[16]; /* the live ones' ids, live_pixmaps of them */
     uint32_t presented[64];
     uint32_t present_count;
     uint32_t idle_queue[64]; /* pixmaps whose IdleNotify is pending */
@@ -4923,18 +5046,25 @@ static uint32_t mx_pixmap_from_fd(void *user, void *dpy, uint32_t window, int fd
         return 0;
     CHECK(w && h && pitch >= w * 4u && pitch % 128u == 0u);
     mx.last_pitch = pitch, mx.last_depth = depth, mx.last_w = w, mx.last_h = h;
-    mx.live_pixmaps++;
-    return 0x100u + ++mx.next_xid;
-}
-
-static void mx_free_pixmap(void *user, void *dpy, uint32_t pixmap)
-{
-    (void)user, (void)dpy;
-    CHECK(pixmap > 0x100u && mx.live_pixmaps > 0u);
-    mx.live_pixmaps--;
+    const uint32_t pixmap = 0x100u + ++mx.next_xid;
+    CHECK(mx.live_pixmaps < sizeof(mx.pixmaps) / sizeof(mx.pixmaps[0]));
+    mx.pixmaps[mx.live_pixmaps++] = pixmap;
+    return pixmap;
 }
 
 static bool mxv_shows(uint32_t window);
+static bool mxv_reads(uint32_t pixmap);
+
+static void mx_free_pixmap(void *user, void *dpy, uint32_t pixmap)
+{
+    uint32_t i = 0;
+    (void)user, (void)dpy;
+    CHECK(!mxv_reads(pixmap));
+    while (i < mx.live_pixmaps && mx.pixmaps[i] != pixmap)
+        ++i;
+    CHECK(i < mx.live_pixmaps); /* created and not freed yet */
+    mx.pixmaps[i] = mx.pixmaps[--mx.live_pixmaps];
+}
 
 static bool mx_present(void *user, void *dpy, uint32_t window, uint32_t pixmap, int16_t x,
                        int16_t y, uint32_t serial, const struct pb_va_rect *update,
@@ -5000,12 +5130,11 @@ struct mock_xv {
     struct poulsback_pbs1 last;
     uint32_t last_width, last_height, last_window;
     struct pb_va_rect last_src, last_dst;
-    bool supported; /* the kernel's display wait */
     uint32_t pinned[8], pinned_count;
     bool release_on_wait;
     int wait_error; /* nonzero: every display wait answers this (no answer about the pin) */
-    uint32_t checks, waits, sleeps;
-    uint64_t now, slept_until, last_timeout;
+    uint32_t checks, waits;
+    uint64_t now, last_timeout;
     uint32_t seq, wait_seq, submit_seq;
     pthread_mutex_t *lock;    /* the driver's: free during every blocking wait and put */
     void (*during_put)(void); /* another thread's calls while a put's round trip runs */
@@ -5047,6 +5176,11 @@ static int mxv_grab(void *user, void *dpy, uint32_t port, bool grab)
 static bool mxv_shows(uint32_t window)
 {
     return mxv.plane_on && mxv.plane_window == window;
+}
+
+static bool mxv_reads(uint32_t pixmap)
+{
+    return mxv.plane_on && mxv.last.pixmap == pixmap;
 }
 
 static bool mxv_viewable(void *user, void *dpy, uint32_t window)
@@ -5130,17 +5264,9 @@ static bool mxv_unpin(uint32_t handle)
     return false;
 }
 
-static bool mo_supported(void *user, int drm_fd, uint32_t handle)
-{
-    (void)user, (void)drm_fd;
-    CHECK(handle);
-    return mxv.supported;
-}
-
 static int mo_display_wait(void *user, int drm_fd, uint32_t handle, uint64_t timeout_ns)
 {
     (void)user, (void)drm_fd;
-    CHECK(mxv.supported);
     bool pinned = false;
     for (uint32_t i = 0; i < mxv.pinned_count; i++)
         pinned |= mxv.pinned[i] == handle;
@@ -5168,17 +5294,6 @@ static uint64_t mo_clock(void *user)
 {
     (void)user;
     return mxv.now;
-}
-
-static void mo_sleep(void *user, uint64_t deadline_ns)
-{
-    (void)user;
-    CHECK(deadline_ns > mxv.now);
-    CHECK(pthread_mutex_trylock(mxv.lock) == 0);
-    pthread_mutex_unlock(mxv.lock);
-    mxv.sleeps++;
-    mxv.slept_until = mxv.now = deadline_ns;
-    mxv.wait_seq = ++mxv.seq;
 }
 
 static const struct pb_va_x11_ops mock_x11_ops = {
@@ -5274,7 +5389,7 @@ static void test_x11_put_surface(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_MPEG2;
     hw.next_va = UINT32_C(0x60000000);
     hw.export_fd = 42;
@@ -5488,7 +5603,7 @@ static void test_x11_put_surface_field_bob(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_MPEG2;
     hw.next_va = UINT32_C(0x60000000);
     hw.export_fd = 42;
@@ -5772,7 +5887,7 @@ static void test_x11_put_surface_field_bob_edges(void)
     VASurfaceID s480_id = VA_INVALID_SURFACE, s576_id = VA_INVALID_SURFACE,
                 s1080_id = VA_INVALID_SURFACE;
     const uint32_t win = 0x400020u, win2 = 0x400021u;
-    struct pb_va_driver *drv = field_bob_driver(&hw, &ops, &ctx, &vt, PB_VA_STRIDE_POULSBO_MASK);
+    struct pb_va_driver *drv = field_bob_driver(&hw, &ops, &ctx, &vt, POULSBO_STRIDES);
     CHECK(vt.vaCreateSurfaces(&ctx, 720, 480, VA_RT_FORMAT_YUV420, 1, &s480_id) ==
           VA_STATUS_SUCCESS);
     CHECK(vt.vaCreateSurfaces(&ctx, 720, 576, VA_RT_FORMAT_YUV420, 1, &s576_id) ==
@@ -5830,7 +5945,7 @@ static void test_x11_put_surface_field_bob_edges(void)
     CHECK(mx.live_pixmaps == 0u && mx.live_queues == 0u && hw.live_bos == 0u);
 
     /* A surface stride over the bob limit (4096-only strides): refused before any ring opens. */
-    drv = field_bob_driver(&hw, &ops, &ctx, &vt, PB_VA_STRIDE_4096);
+    drv = field_bob_driver(&hw, &ops, &ctx, &vt, POULSBACK_VIDEO_STRIDE_4096);
     CHECK(vt.vaCreateSurfaces(&ctx, 320, 240, VA_RT_FORMAT_YUV420, 1, &s480_id) ==
           VA_STATUS_SUCCESS);
     CHECK(pb_va_lookup_surface(drv, s480_id)->stride > PB_VA_BOB_MAX_STRIDE);
@@ -5863,7 +5978,7 @@ static void test_vpp_bob(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_MPEG2;
     hw.next_va = UINT32_C(0x60000000);
     hw.export_fd = 42;
@@ -6091,13 +6206,13 @@ static void test_vpp_bob(void)
      * marked not submitted (a CPU writer then skips the wait); nothing else waits. */
     mv.rc = 0, mv.fence_rc = -ENOMEM;
     CHECK(vpp_call(&ctx, vc, s[1], &pipe, NULL) == VA_STATUS_ERROR_OPERATION_FAILED &&
-          out->last_failed && !out->submitted && mv.check_waits == 1u && !out->retained);
+          out->last_failed && !out->submitted && mv.check_waits == 1u && !out->shared_bo->retained);
     /* That wait failing (the passes may still run, the engine held): no writer touches the
      * output, as after a HOLD (cleared here by hand to go on). */
     mv.check_rc = 1;
     CHECK(vpp_call(&ctx, vc, s[1], &pipe, NULL) == VA_STATUS_ERROR_OPERATION_FAILED &&
-          out->retained && out->shared_bo->retained && mv.check_waits == 2u);
-    out->retained = false, out->shared_bo->retained = false;
+          out->shared_bo->retained && mv.check_waits == 2u);
+    out->shared_bo->retained = false;
     mv.fence_rc = 0, mv.check_rc = -EIO;
     CHECK(vpp_call(&ctx, vc, s[1], &pipe, NULL) == VA_STATUS_ERROR_OPERATION_FAILED &&
           out->last_failed && !out->submitted);
@@ -6150,16 +6265,13 @@ static struct pb_va_driver *overlay_driver(struct mock_hw *hw, struct pb_va_ops 
                                            struct VADriverContext *ctx, struct VADriverVTable *vt,
                                            VASurfaceID *surfs, VAContextID *vactx)
 {
-    struct pb_va_driver *drv =
-        mpeg2_open(hw, ops, ctx, vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, surfs, vactx);
+    struct pb_va_driver *drv = mpeg2_open(hw, ops, ctx, vt, 0x8108u, POULSBO_STRIDES, surfs, vactx);
     drv->ops.bo_alloc_target = md_alloc_target;
     drv->ops.draw_nv12 = md_draw;
     drv->ops.draw_release = md_release;
     drv->ops.submit = ov_submit;
-    drv->ops.bo_display_wait_supported = mo_supported;
     drv->ops.bo_display_wait = mo_display_wait;
     drv->ops.clock_ns = mo_clock;
-    drv->ops.sleep_until_ns = mo_sleep;
     hw->export_fd = 42;
     pb_va_x11_attach(drv, &mock_x11_ops, &mx);
     return drv;
@@ -6176,7 +6288,6 @@ static struct pb_va_driver *overlay_open(struct mock_hw *hw, struct pb_va_ops *o
     memset(&mxv, 0, sizeof(mxv));
     mx.width = 640, mx.height = 480, mx.depth = 24, mx.screen_width = 1024, mx.screen_height = 600;
     mx.auto_release = true; /* the 3D ring's buffers come back at each vblank */
-    mxv.supported = true;
     mxv.now = UINT64_C(1000000000);
     mxv.lock = &drv->lock;
     return drv;
@@ -6352,7 +6463,7 @@ static void test_x11_overlay_route(void)
           !mxv.last.reserved[2]);
     CHECK(mxv.last_width == 64u && mxv.last_height == 64u && mxv.last_window == win &&
           mxv.last_src.width == 64u && mxv.last_dst.width == 640u && mxv.last_dst.height == 480u);
-    CHECK(drv->overlay.release == 1 && s0->overlay_shown && drv->overlay.current == sf[0]);
+    CHECK(s0->overlay_shown && drv->overlay.current == sf[0]);
 
     /* Imported once per surface; BT.709 recorded in the payload. */
     CHECK(ov_put(&ctx, sf[0], win, VA_SRC_BT709) == VA_STATUS_SUCCESS);
@@ -6607,13 +6718,16 @@ static void test_x11_overlay_release(void)
           VA_STATUS_SUCCESS);
     CHECK(mxv.waits == 8u && !s2->overlay_shown && !mxv.pinned_count);
     CHECK(vt.vaDestroyImage(&ctx, image.image_id) == VA_STATUS_SUCCESS);
-    /* Orphaned non-current pixmap freed by vaTerminate with zero leaks. */
+    /* Two orphaned non-current pixmaps, each freed by vaTerminate with zero leaks. */
+    CHECK(ov_put(&ctx, sf[0], win, 0) == VA_STATUS_SUCCESS);
     CHECK(ov_put(&ctx, sf[2], win, 0) == VA_STATUS_SUCCESS);
     CHECK(ov_put(&ctx, sf[1], win, 0) == VA_STATUS_SUCCESS);
+    mxv_pin(s0->bo.handle);
     mxv_pin(s2->bo.handle);
     mxv.release_on_wait = false;
+    CHECK(ov_decode_status(&ctx, vactx, sf[0]) == VA_STATUS_SUCCESS);
     CHECK(ov_decode_status(&ctx, vactx, sf[2]) == VA_STATUS_SUCCESS);
-    CHECK(drv->overlay.orphan_pixmap_count == 1u);
+    CHECK(drv->overlay.orphan_pixmap_count == 2u);
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS && mx.live_pixmaps == 0u);
 
     /* A VPP job's output the plane read: the job is drawn only after the release. */
@@ -6649,48 +6763,6 @@ static void test_x11_overlay_release(void)
           !mxv.pinned_count);
     CHECK(vt.vaDestroyBuffer(&ctx, fbuf) == VA_STATUS_SUCCESS);
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
-
-    /* Without the kernel's wait (an older kernel): a replaced surface is written only after
-     * the replacing put's reply plus one 24 Hz refresh and 5 ms. */
-    drv = overlay_open(&hw, &ops, &ctx, &vt, sf, &vactx);
-    n = &drv->overlay.counters;
-    s0 = pb_va_lookup_surface(drv, sf[0]);
-    s1 = pb_va_lookup_surface(drv, sf[1]);
-    mxv.supported = false;
-    CHECK(ov_put(&ctx, sf[0], win, 0) == VA_STATUS_SUCCESS && drv->overlay.release == -1);
-    const uint64_t replaced = mxv.now;
-    CHECK(ov_put(&ctx, sf[1], win, 0) == VA_STATUS_SUCCESS);
-    CHECK(s0->overlay_release_ns == replaced + PB_VA_OVERLAY_TIMED_RELEASE_NS);
-    mxv.now += 10000000u;
-    ov_decode(&ctx, vactx, sf[0]);
-    CHECK(mxv.sleeps == 1u && mxv.slept_until == replaced + PB_VA_OVERLAY_TIMED_RELEASE_NS &&
-          mxv.wait_seq < mxv.submit_seq && !s0->overlay_shown && n->release_waits == 1u);
-    /* Past the bound: no sleep. The current image (nothing replaced it, no pin to ask about):
-     * a non-orphanable writer (vaPutImage) is refused, while an unshared decode orphans the BO
-     * immediately without sleeping and leaves the old pixmap deferred on the overlay. */
-    CHECK(ov_put(&ctx, sf[0], win, 0) == VA_STATUS_SUCCESS);
-    mxv.now += PB_VA_OVERLAY_TIMED_RELEASE_NS;
-    ov_decode(&ctx, vactx, sf[1]);
-    {
-        VAImageFormat nv12_t = {
-            .fourcc = VA_FOURCC_NV12, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12};
-        VAImage img_t;
-        CHECK(vt.vaCreateImage(&ctx, &nv12_t, 64, 64, &img_t) == VA_STATUS_SUCCESS);
-        CHECK(vt.vaPutImage(&ctx, sf[0], img_t.image_id, 0, 0, 64, 64, 0, 0, 64, 64) ==
-              VA_STATUS_ERROR_SURFACE_BUSY);
-        CHECK(vt.vaDestroyImage(&ctx, img_t.image_id) == VA_STATUS_SUCCESS);
-    }
-    CHECK(mxv.sleeps == 1u && !s1->overlay_shown && n->refused_while_shown == 1u &&
-          s0->overlay_shown);
-    const uint32_t timed_submits = hw.submit_count;
-    const uint32_t timed_old = s0->bo.handle;
-    CHECK(ov_decode_status(&ctx, vactx, sf[0]) == VA_STATUS_SUCCESS);
-    CHECK(mxv.sleeps == 1u && !s0->overlay_shown && s0->bo.handle != timed_old &&
-          hw.submit_count == timed_submits + 1u && n->refused_while_shown == 1u &&
-          n->orphans == 1u && drv->overlay.deferred_pixmap != 0u);
-    CHECK(ov_put(&ctx, sf[1], win, 0) == VA_STATUS_SUCCESS);
-    CHECK(!drv->overlay.deferred_pixmap);
-    CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS && mx.live_pixmaps == 0u);
 }
 
 static struct VADriverContext *g_ov_ctx;
@@ -7078,19 +7150,33 @@ static void test_x11_overlay_takeover(void)
     CHECK(mxv.waits == 1u && !s2->overlay_shown && !mxv.pinned_count);
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
 
+    /* A time falls in the first bin whose limit it does not pass, past 40 ms in the last. */
+    static struct pb_va_driver timed;
+    static const uint32_t limit_ms[PB_VA_TIME_BINS - 1u] = {1, 5, 10, 20, 40};
+    for (uint32_t i = 0; i < PB_VA_TIME_BINS - 1u; i++) {
+        pb_va_time_record(&timed, PB_VA_TIME_SYNC, limit_ms[i] * UINT64_C(1000000));
+        CHECK(timed.times[PB_VA_TIME_SYNC].bins[i] == (i ? 2u : 1u));
+        pb_va_time_record(&timed, PB_VA_TIME_SYNC, limit_ms[i] * UINT64_C(1000000) + 1u);
+        CHECK(timed.times[PB_VA_TIME_SYNC].bins[i + 1u] == 1u);
+    }
+
     /* POULSBACK_TRACE: every entry point timed, the waits inside apart. */
     setenv("POULSBACK_TRACE", "1", 1);
     drv = overlay_open(&hw, &ops, &ctx, &vt, sf, &vactx);
     unsetenv("POULSBACK_TRACE");
     CHECK(drv->trace);
     ov_decode(&ctx, vactx, sf[0]);
-    mx.geometry_ms = 20; /* the other X round trips: over 20 ms, the rest under it */
+    mx.geometry_ms = 20; /* one of the other X round trips */
     CHECK(ov_put(&ctx, sf[0], win, 0) == VA_STATUS_SUCCESS);
     mx.geometry_ms = 0;
     CHECK(vt.vaSyncSurface(&ctx, sf[0]) == VA_STATUS_SUCCESS);
     const struct pb_va_time_stat *t = drv->times;
-    CHECK(t[PB_VA_TIME_PUT_X].bins[4] == 1u && !t[PB_VA_TIME_PUT_REST].bins[4] &&
-          !t[PB_VA_TIME_PUT_REST].bins[5]);
+    /* That wait is in its own part and not in the rest again: the parts fit into the put. */
+    CHECK(t[PB_VA_TIME_PUT_X].max_ns >= UINT64_C(20000000));
+    uint64_t parts = 0;
+    for (uint32_t i = PB_VA_TIME_PUT_SYNC; i <= PB_VA_TIME_PUT_REST; i++)
+        parts += t[i].max_ns;
+    CHECK(parts <= t[PB_VA_TIME_PUT].max_ns);
     CHECK(t[PB_VA_TIME_BEGIN].count == 1u && t[PB_VA_TIME_RENDER].count == 4u &&
           t[PB_VA_TIME_END].count == 1u && t[PB_VA_TIME_SYNC].count == 1u &&
           t[PB_VA_TIME_PUT].count == 1u && t[PB_VA_TIME_PUT_SYNC].count == 1u &&
@@ -7115,7 +7201,30 @@ static void test_x11_overlay_takeover(void)
           t[PB_VA_TIME_PUT_REST].count == 2u && t[PB_VA_TIME_PUT_SYNC].count == 1u);
     ov_decode(&ctx, vactx, sf[0]);
     CHECK(t[PB_VA_TIME_END].count == 2u && t[PB_VA_TIME_END_DISPLAY].count == 1u);
-    CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
+    /* Each counter is printed under its own name. */
+    drv->counters = (struct pb_va_counters){.refused_profile = 11u,
+                                            .refused_dims = 12u,
+                                            .refused_format = 13u,
+                                            .refused_op = 14u,
+                                            .refused_mpeg4_packets = 15u,
+                                            .refused_mpeg4_gmc = 16u,
+                                            .cmdbuf_grows = 17u,
+                                            .picture_splits = 18u,
+                                            .vpp_jobs = 19u};
+    FILE *log = tmpfile();
+    CHECK(log && fflush(stderr) == 0);
+    const int saved = dup(STDERR_FILENO);
+    CHECK(saved >= 0 && dup2(fileno(log), STDERR_FILENO) == STDERR_FILENO);
+    const VAStatus ended = vt.vaTerminate(&ctx);
+    CHECK(dup2(saved, STDERR_FILENO) == STDERR_FILENO && close(saved) == 0);
+    CHECK(ended == VA_STATUS_SUCCESS);
+    char text[4096];
+    rewind(log);
+    text[fread(text, 1, sizeof(text) - 1u, log)] = '\0';
+    CHECK(fclose(log) == 0);
+    CHECK(strstr(text, "VA refusals: profile 11, size 12, format 13, operation 14, "
+                       "MPEG-4 packets 15, MPEG-4 GMC 16; command buffer grown 17, "
+                       "extra submissions 18, video processing jobs 19\n"));
     drv = overlay_open(&hw, &ops, &ctx, &vt, sf, &vactx); /* untraced: nothing timed */
     CHECK(ov_put(&ctx, sf[0], win, 0) == VA_STATUS_SUCCESS && !drv->trace &&
           !drv->times[PB_VA_TIME_PUT].count);
@@ -7124,7 +7233,7 @@ static void test_x11_overlay_takeover(void)
 
 /* MSVDX HOLD fails the active job's fence with -EIO (as a decode error does) once the
  * unit reads wedged, and the kernel retains that job's BOs because the engine's access is
- * unknown. A failure observed while the unit is not ready leaves the surface unwritable for
+ * unknown. A failure observed with the unit wedged, or without an answer, leaves it unwritable for
  * every writer, whether the writer itself or an earlier call observed the fence; a failure the
  * kernel retired (CMD_FAILED: the unit stays ready) and a successful decode stay writable. */
 static void test_va_writers_retained(void)
@@ -7141,7 +7250,7 @@ static void test_va_writers_retained(void)
     VADRMPRIMESurfaceDescriptor prime;
     uint8_t *m = NULL;
     struct pb_va_driver *drv =
-        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, sf, &vactx);
+        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, POULSBO_STRIDES, sf, &vactx);
     struct pb_va_surface *s0 = pb_va_lookup_surface(drv, sf[0]);
     struct pb_va_surface *s1 = pb_va_lookup_surface(drv, sf[1]);
     struct pb_va_surface *s2 = pb_va_lookup_surface(drv, sf[2]);
@@ -7159,17 +7268,16 @@ static void test_va_writers_retained(void)
     hw.wait_rc = -EIO;
     memset(bo0, 0x11, s0->bo.size);
     CHECK(vt.vaPutImage(&ctx, sf[0], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) == VA_STATUS_SUCCESS);
-    CHECK(!s0->retained && s0->last_failed && bo0[0] == 0xa5u && bo0[uv0] == 0xa5u);
+    CHECK(!s0->shared_bo->retained && s0->last_failed && bo0[0] == 0xa5u && bo0[uv0] == 0xa5u);
 
-    /* HOLD: the same fence error while VIDEO_INFO reads the unit not ready. The upload is the
+    /* HOLD: the same fence error while VIDEO_INFO reads the unit wedged. The upload is the
      * first observer: refused, nothing written. */
     ov_decode(&ctx, vactx, sf[0]);
-    hw.info.fw_ready = false;
+    hw.info.fw_ready = false, hw.info.wedged = true;
     memset(bo0, 0x11, s0->bo.size);
     CHECK(vt.vaPutImage(&ctx, sf[0], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) ==
           VA_STATUS_ERROR_SURFACE_BUSY);
-    CHECK(s0->retained && s0->shared_bo->retained && !s0->submitted && bo0[0] == 0x11u &&
-          bo0[uv0] == 0x11u);
+    CHECK(s0->shared_bo->retained && !s0->submitted && bo0[0] == 0x11u && bo0[uv0] == 0x11u);
     /* After the observation (submitted cleared): every writer is still refused; reads go on. */
     const uint32_t submits = hw.submit_count;
     CHECK(vt.vaPutImage(&ctx, sf[0], up.image_id, 1, 1, 2, 2, 1, 1, 2, 2) ==
@@ -7178,6 +7286,10 @@ static void test_va_writers_retained(void)
     CHECK(vt.vaDeriveImage(&ctx, sf[0], &der) == VA_STATUS_SUCCESS);
     m = NULL;
     CHECK(vt.vaMapBuffer(&ctx, der.buf, (void **)&m) == VA_STATUS_ERROR_SURFACE_BUSY && !m);
+    /* A read of another surface into the derived image writes this one. */
+    memset(s2->bo.cpu, 0x22, s2->bo.size);
+    CHECK(vt.vaGetImage(&ctx, sf[2], 0, 0, 64, 64, der.image_id) == VA_STATUS_ERROR_SURFACE_BUSY);
+    CHECK(bo0[0] == 0x11u && bo0[uv0] == 0x11u);
 #if VA_CHECK_VERSION(1, 21, 0)
     CHECK(vt.vaMapBuffer2(&ctx, der.buf, (void **)&m, VA_MAPBUFFER_FLAG_READ) ==
               VA_STATUS_SUCCESS &&
@@ -7194,34 +7306,36 @@ static void test_va_writers_retained(void)
     CHECK(hw.submit_count == submits && bo0[0] == 0x11u && bo0[uv0] == 0x11u);
     /* The retention lasts: a later ready answer does not release it, and a derived image that
      * outlives its surface keeps it. */
-    hw.info.fw_ready = true;
+    hw.info.fw_ready = true, hw.info.wedged = false;
     hw.wait_rc = 0;
     CHECK(vt.vaPutImage(&ctx, sf[0], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) ==
           VA_STATUS_ERROR_SURFACE_BUSY);
     CHECK(vt.vaDestroySurfaces(&ctx, &sf[0], 1) == VA_STATUS_SUCCESS);
     CHECK(vt.vaMapBuffer(&ctx, der.buf, (void **)&m) == VA_STATUS_ERROR_SURFACE_BUSY);
+    CHECK(vt.vaGetImage(&ctx, sf[2], 0, 0, 64, 64, der.image_id) == VA_STATUS_ERROR_SURFACE_BUSY);
     CHECK(vt.vaDestroyImage(&ctx, der.image_id) == VA_STATUS_SUCCESS);
 
-    /* Another call observes the HOLD's failure first (vaSyncSurface): the upload that follows
-     * finds nothing submitted and is refused all the same. */
+    /* Another call observes the failure first (vaSyncSurface), and VIDEO_INFO does not answer,
+     * which counts as a HOLD: the upload that follows finds nothing submitted and is refused all
+     * the same. */
     ov_decode(&ctx, vactx, sf[1]);
-    hw.info.fw_ready = false;
+    hw.info.fw_ready = hw.info.present = false;
     hw.wait_rc = -EIO;
     CHECK(vt.vaSyncSurface(&ctx, sf[1]) == VA_STATUS_ERROR_DECODING_ERROR);
-    CHECK(s1->retained && !s1->submitted);
+    CHECK(s1->shared_bo->retained && !s1->submitted);
     memset(s1->bo.cpu, 0x11, s1->bo.size);
     CHECK(vt.vaPutImage(&ctx, sf[1], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) ==
           VA_STATUS_ERROR_SURFACE_BUSY);
     CHECK(((uint8_t *)s1->bo.cpu)[0] == 0x11u);
 
     /* A retired surface (its decode succeeded) stays reusable: upload, then decode again. */
-    hw.info.fw_ready = true;
+    hw.info.fw_ready = hw.info.present = true;
     hw.wait_rc = 0;
     ov_decode(&ctx, vactx, sf[2]);
     CHECK(vt.vaPutImage(&ctx, sf[2], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) == VA_STATUS_SUCCESS);
-    CHECK(!s2->retained && ((uint8_t *)s2->bo.cpu)[0] == 0xa5u);
+    CHECK(!s2->shared_bo->retained && ((uint8_t *)s2->bo.cpu)[0] == 0xa5u);
     ov_decode(&ctx, vactx, sf[2]);
-    CHECK(vt.vaSyncSurface(&ctx, sf[2]) == VA_STATUS_SUCCESS && !s2->retained);
+    CHECK(vt.vaSyncSurface(&ctx, sf[2]) == VA_STATUS_SUCCESS && !s2->shared_bo->retained);
     CHECK(vt.vaDestroyImage(&ctx, up.image_id) == VA_STATUS_SUCCESS);
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
 }
@@ -7244,16 +7358,16 @@ static void test_va_writers_reset_wait(void)
         .fourcc = VA_FOURCC_NV12, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12};
     VAImage up, der;
     VADRMPRIMESurfaceDescriptor prime;
+    struct sigaction old;
     uint8_t *m = NULL;
     uint32_t probes;
     struct pb_va_driver *drv =
-        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, sf, &vactx);
+        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, POULSBO_STRIDES, sf, &vactx);
     struct pb_va_surface *s0 = pb_va_lookup_surface(drv, sf[0]);
     struct pb_va_surface *s1 = pb_va_lookup_surface(drv, sf[1]);
     struct pb_va_surface *s2 = pb_va_lookup_surface(drv, sf[2]);
     uint8_t *bo0 = (uint8_t *)s0->bo.cpu, *bo1 = (uint8_t *)s1->bo.cpu;
     hw.export_fd = 42;
-    hw.info.reset_gen_valid = true;
     hw.info.reset_gen = 0xfffffffeu; /* the comparison survives the wrap */
     CHECK(vt.vaCreateImage(&ctx, &fmt, 64, 64, &up) == VA_STATUS_SUCCESS);
     CHECK(vt.vaMapBuffer(&ctx, up.buf, (void **)&m) == VA_STATUS_SUCCESS && m);
@@ -7268,8 +7382,8 @@ static void test_va_writers_reset_wait(void)
     memset(bo0, 0x11, s0->bo.size);
     CHECK(vt.vaPutImage(&ctx, sf[0], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) ==
           VA_STATUS_ERROR_SURFACE_BUSY);
-    CHECK(s0->reset_wait && !s0->retained && s0->reset_gen == 0xfffffffeu && !s0->submitted &&
-          s0->shared_bo->reset_wait && bo0[0] == 0x11u);
+    CHECK(s0->shared_bo->reset_wait && !s0->shared_bo->retained &&
+          s0->shared_bo->reset_gen == 0xfffffffeu && !s0->submitted && bo0[0] == 0x11u);
     probes = hw.probe_calls;
     CHECK(vt.vaPutImage(&ctx, sf[0], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) ==
           VA_STATUS_ERROR_SURFACE_BUSY);
@@ -7284,25 +7398,35 @@ static void test_va_writers_reset_wait(void)
                                    VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS,
                                    &prime) == VA_STATUS_SUCCESS);
     CHECK(hw.probe_calls == probes + 3u && bo0[0] == 0x11u);
+    memset(s2->bo.cpu, 0x22, s2->bo.size);
+    CHECK(vt.vaGetImage(&ctx, sf[2], 0, 0, 64, 64, der.image_id) == VA_STATUS_ERROR_SURFACE_BUSY);
+    CHECK(hw.probe_calls == probes + 4u && bo0[0] == 0x11u);
     /* The reset releases the buffers: reset_gen moves (past the wrap) and the upload writes. */
     hw.info.reset_gen = 1u;
     hw.info.reset_pending = false;
     CHECK(vt.vaPutImage(&ctx, sf[0], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) == VA_STATUS_SUCCESS);
-    CHECK(!s0->reset_wait && !s0->shared_bo->reset_wait && bo0[0] == 0xa5u);
+    CHECK(!s0->shared_bo->reset_wait && bo0[0] == 0xa5u);
     CHECK(vt.vaMapBuffer(&ctx, der.buf, (void **)&m) == VA_STATUS_SUCCESS && m == bo0);
     CHECK(vt.vaUnmapBuffer(&ctx, der.buf) == VA_STATUS_SUCCESS);
+    /* The copy into the derived image keeps the lock that the check was made under. */
+    probe_arm(&drv->lock, bo0, s0->bo.size, &old);
+    CHECK(vt.vaGetImage(&ctx, sf[2], 0, 0, 64, 64, der.image_id) == VA_STATUS_SUCCESS);
+    CHECK(sigaction(SIGSEGV, &old, NULL) == 0);
+    CHECK(g_probe_free == 0 && bo0[0] == 0x22u && bo0[s0->chroma_offset] == 0x22u);
 
     /* A moved reset_gen clears the wait even while a later failure is retained. */
     ov_decode(&ctx, vactx, sf[0]);
     hw.info.reset_pending = true;
-    CHECK(vt.vaSyncSurface(&ctx, sf[0]) == VA_STATUS_ERROR_DECODING_ERROR && s0->reset_wait);
+    CHECK(vt.vaSyncSurface(&ctx, sf[0]) == VA_STATUS_ERROR_DECODING_ERROR &&
+          s0->shared_bo->reset_wait);
     hw.info.reset_gen = 2u;
     CHECK(vt.vaPutImage(&ctx, sf[0], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) == VA_STATUS_SUCCESS);
-    CHECK(!s0->reset_wait);
+    CHECK(!s0->shared_bo->reset_wait);
     /* A failure observed with nothing retained (its release is behind) never waits. */
     ov_decode(&ctx, vactx, sf[0]);
     hw.info.reset_pending = false;
-    CHECK(vt.vaSyncSurface(&ctx, sf[0]) == VA_STATUS_ERROR_DECODING_ERROR && !s0->reset_wait);
+    CHECK(vt.vaSyncSurface(&ctx, sf[0]) == VA_STATUS_ERROR_DECODING_ERROR &&
+          !s0->shared_bo->reset_wait);
 
     /* The late HOLD: the fence failed with the unit ready and retaining; the unit enters HOLD
      * before the writer comes. The writer's own question sees it: refused for good, even if a
@@ -7310,13 +7434,13 @@ static void test_va_writers_reset_wait(void)
     ov_decode(&ctx, vactx, sf[1]);
     hw.info.reset_pending = true;
     CHECK(vt.vaSyncSurface(&ctx, sf[1]) == VA_STATUS_ERROR_DECODING_ERROR);
-    CHECK(s1->reset_wait && !s1->retained);
+    CHECK(s1->shared_bo->reset_wait && !s1->shared_bo->retained);
     hw.info.wedged = true;
     hw.info.fw_ready = false;
     memset(bo1, 0x11, s1->bo.size);
     CHECK(vt.vaPutImage(&ctx, sf[1], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) ==
           VA_STATUS_ERROR_SURFACE_BUSY);
-    CHECK(s1->retained && s1->shared_bo->retained && bo1[0] == 0x11u);
+    CHECK(s1->shared_bo->retained && bo1[0] == 0x11u);
     hw.info.wedged = false;
     hw.info.fw_ready = true;
     hw.info.reset_gen = 3u;
@@ -7329,18 +7453,20 @@ static void test_va_writers_reset_wait(void)
      * clears the wait without asking. */
     ov_decode(&ctx, vactx, sf[2]);
     hw.info.reset_pending = true;
-    CHECK(vt.vaSyncSurface(&ctx, sf[2]) == VA_STATUS_ERROR_DECODING_ERROR && s2->reset_wait);
+    CHECK(vt.vaSyncSurface(&ctx, sf[2]) == VA_STATUS_ERROR_DECODING_ERROR &&
+          s2->shared_bo->reset_wait);
     const uint32_t submits = hw.submit_count;
     CHECK(ov_decode_status(&ctx, vactx, sf[2]) == VA_STATUS_SUCCESS &&
           hw.submit_count == submits + 1u);
     hw.wait_rc = 0;
     probes = hw.probe_calls;
-    CHECK(vt.vaSyncSurface(&ctx, sf[2]) == VA_STATUS_SUCCESS && !s2->reset_wait &&
-          !s2->shared_bo->reset_wait && hw.probe_calls == probes);
+    CHECK(vt.vaSyncSurface(&ctx, sf[2]) == VA_STATUS_SUCCESS && !s2->shared_bo->reset_wait &&
+          hw.probe_calls == probes);
     /* A derived image that outlives a waiting surface keeps the wait, asked again per map. */
     ov_decode(&ctx, vactx, sf[2]);
     hw.wait_rc = -EIO;
-    CHECK(vt.vaSyncSurface(&ctx, sf[2]) == VA_STATUS_ERROR_DECODING_ERROR && s2->reset_wait);
+    CHECK(vt.vaSyncSurface(&ctx, sf[2]) == VA_STATUS_ERROR_DECODING_ERROR &&
+          s2->shared_bo->reset_wait);
     CHECK(vt.vaDestroyImage(&ctx, der.image_id) == VA_STATUS_SUCCESS);
     CHECK(vt.vaDeriveImage(&ctx, sf[2], &der) == VA_STATUS_SUCCESS);
     CHECK(vt.vaDestroySurfaces(&ctx, &sf[2], 1) == VA_STATUS_SUCCESS);
@@ -7349,6 +7475,29 @@ static void test_va_writers_reset_wait(void)
     CHECK(vt.vaMapBuffer(&ctx, der.buf, (void **)&m) == VA_STATUS_SUCCESS && m);
     CHECK(vt.vaUnmapBuffer(&ctx, der.buf) == VA_STATUS_SUCCESS);
     CHECK(vt.vaDestroyImage(&ctx, der.image_id) == VA_STATUS_SUCCESS);
+
+    /* A failure seen while the unit is not ready, with nothing reported as retained, waits too. The
+     * writer goes on when reset_gen moves or when the unit is ready. */
+    for (uint32_t by_gen = 0; by_gen < 2u; ++by_gen) {
+        ov_decode(&ctx, vactx, sf[0]);
+        hw.info.fw_ready = false;
+        hw.info.reset_pending = false;
+        CHECK(vt.vaSyncSurface(&ctx, sf[0]) == VA_STATUS_ERROR_DECODING_ERROR);
+        CHECK(s0->shared_bo->reset_wait && !s0->shared_bo->retained &&
+              s0->shared_bo->reset_gen == hw.info.reset_gen);
+        memset(bo0, 0x11, s0->bo.size);
+        CHECK(vt.vaPutImage(&ctx, sf[0], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) ==
+              VA_STATUS_ERROR_SURFACE_BUSY);
+        CHECK(s0->shared_bo->reset_wait && bo0[0] == 0x11u);
+        if (by_gen)
+            ++hw.info.reset_gen;
+        else
+            hw.info.fw_ready = true;
+        CHECK(vt.vaPutImage(&ctx, sf[0], up.image_id, 0, 0, 64, 64, 0, 0, 64, 64) ==
+              VA_STATUS_SUCCESS);
+        CHECK(!s0->shared_bo->reset_wait && bo0[0] == 0xa5u);
+        hw.info.fw_ready = true;
+    }
     CHECK(vt.vaDestroyImage(&ctx, up.image_id) == VA_STATUS_SUCCESS);
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
 }
@@ -7377,7 +7526,7 @@ static void test_va_buffer_handle(void)
     VABufferInfo info;
     VABufferID slice;
     struct pb_va_driver *drv =
-        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, sf, &vactx);
+        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, POULSBO_STRIDES, sf, &vactx);
     struct pb_va_surface *s0 = pb_va_lookup_surface(drv, sf[0]);
     struct pb_va_surface *s1 = pb_va_lookup_surface(drv, sf[1]);
     int fd;
@@ -7385,7 +7534,7 @@ static void test_va_buffer_handle(void)
     /* flags 0: separate R8 + GR88 layers, one plane each, and no writer check (a retained
      * surface refuses only the WRITE export). Both layer flags stay a contradiction. */
     hw.export_fd = 42;
-    s0->retained = true;
+    s0->shared_bo->retained = true;
     CHECK(vt.vaExportSurfaceHandle(&ctx, sf[0], VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, 0u,
                                    &prime) == VA_STATUS_SUCCESS);
     CHECK(prime.num_objects == 1u && prime.objects[0].fd == 42 &&
@@ -7401,7 +7550,7 @@ static void test_va_buffer_handle(void)
                                    VA_EXPORT_SURFACE_SEPARATE_LAYERS |
                                        VA_EXPORT_SURFACE_COMPOSED_LAYERS,
                                    &prime) == VA_STATUS_ERROR_INVALID_PARAMETER);
-    s0->retained = false;
+    s0->shared_bo->retained = false;
 
     /* Derive + acquire: one fd of the whole BO; the image's pitches and offsets place the
      * planes. A second acquire (mem_type 0: DRM_PRIME) shares it; only the last release closes
@@ -7506,7 +7655,7 @@ static void test_nv12_chroma_endpoints(void)
     VAImage im;
     uint8_t *m = NULL;
     struct pb_va_driver *drv =
-        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, sf, &vactx);
+        mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, POULSBO_STRIDES, sf, &vactx);
     struct pb_va_surface *s = pb_va_lookup_surface(drv, sf[0]);
     uint8_t *y = (uint8_t *)s->bo.cpu, *uv = y + s->chroma_offset;
     const uint32_t ss = s->stride;
@@ -7633,21 +7782,21 @@ static void test_mpeg2_interlaced_rows(void)
     static const uint32_t beyond[4] = {0u, 1u, 2u, 4u};
     uint32_t submits, refused;
 
-    drv = mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, PB_VA_STRIDE_POULSBO_MASK, surfs, &vactx);
+    drv = mpeg2_open(&hw, &ops, &ctx, &vt, 0x8108u, POULSBO_STRIDES, surfs, &vactx);
     mpeg2_inputs(&pic, &iq, unused_sps, unused_bs);
     pic.vertical_size = 40;
 
     /* A progressive frame of a progressive sequence: 3 rows. */
     CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows3, 3u) == VA_STATUS_SUCCESS);
     CHECK(last_msg_last_mb(&hw) == 0x0203u);
-    CHECK(rd32(cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG2_BE_SPS0)) + 4u) == 2u);
+    CHECK(cmd_reg(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG2_BE_SPS0) + 4u) == 2u);
 
     /* An interlaced frame (progressive_frame 0): 4 rows, also in a VA_PROGRESSIVE context. */
     pic.picture_coding_extension.bits.progressive_frame = 0;
     pic.picture_coding_extension.bits.frame_pred_frame_dct = 0;
     CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows4, 4u) == VA_STATUS_SUCCESS);
     CHECK(last_msg_last_mb(&hw) == 0x0303u);
-    CHECK(rd32(cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG2_BE_SPS0)) + 4u) == 3u);
+    CHECK(cmd_reg(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG2_BE_SPS0) + 4u) == 3u);
 
     /* A progressive frame of an interlaced sequence (soft telecine): its slices reach row 3. */
     pic.picture_coding_extension.bits.progressive_frame = 1;
@@ -7657,7 +7806,7 @@ static void test_mpeg2_interlaced_rows(void)
     /* A field picture: the frame's interlaced rows. */
     pic.picture_coding_extension.bits.picture_structure = 1;
     CHECK(mpeg2_rows_decode(&ctx, vactx, surfs[0], &pic, rows3, 2u) == VA_STATUS_SUCCESS);
-    CHECK(rd32(cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG2_BE_SPS0)) + 4u) == 3u);
+    CHECK(cmd_reg(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG2_BE_SPS0) + 4u) == 3u);
 
     /* A stream's first frame as an I field and a P field: the P field has no earlier frame. A P
      * first field needs one. */
@@ -7724,8 +7873,8 @@ static void test_mpeg2_interlaced_rows(void)
 
 /* x264 slice-max-size streams carry up to 294 slices per 1080p picture. FFmpeg sends one
  * parameter and one data buffer per slice; a submission holds at most the kernel's max_msgs render
- * messages in a command BO of at most its max_cmd_bytes. Under the UAPI floors (128 messages and
- * 128 KiB, a kernel without CAP_SUBMIT_LIMITS) the picture goes in several submissions, split
+ * messages in a command BO of at most its max_cmd_bytes. Under limits of 128 messages and 128 KiB
+ * the picture goes in several submissions, split
  * between slices: FIRST_SLICE only on the first, the slice numbering and the bitstream offsets
  * continuing across them. A kernel that takes 1024 messages and 512 KiB gets the picture in one
  * submission (its command BO grows to 256 KiB). A max_cmd_bytes that is no power of two (200000)
@@ -7741,6 +7890,7 @@ static void test_h264_many_slices(uint32_t max_msgs, uint32_t max_cmd_bytes)
     VAContextID vactx = VA_INVALID_ID;
     struct h264_ref_case k;
     struct pb_va_driver *drv;
+    struct pb_va_context *c;
     static VABufferID bufs[1u + 2u * SLICES];
     uint8_t bs[64];
     uint32_t i, submits, msgs = 0u, splits;
@@ -7753,6 +7903,7 @@ static void test_h264_many_slices(uint32_t max_msgs, uint32_t max_cmd_bytes)
     CHECK(vt.vaCreateContext(&ctx, cfg, 1280, 720, VA_PROGRESSIVE, s, 2, &vactx) ==
           VA_STATUS_SUCCESS);
     h264_ref_case_init(&k, s[1], s[0]);
+    k.sp.num_ref_idx_l0_active_minus1 = 1u; /* the second entry names no picture */
     memset(bs, 0xaa, sizeof(bs));
     CHECK(vt.vaCreateBuffer(&ctx, vactx, VAPictureParameterBufferType, sizeof(k.pic), 1, &k.pic,
                             &bufs[0]) == VA_STATUS_SUCCESS);
@@ -7769,9 +7920,7 @@ static void test_h264_many_slices(uint32_t max_msgs, uint32_t max_cmd_bytes)
     CHECK(vt.vaBeginPicture(&ctx, vactx, s[1]) == VA_STATUS_SUCCESS);
     CHECK(vt.vaRenderPicture(&ctx, vactx, bufs, 1 + 2 * SLICES) == VA_STATUS_SUCCESS);
     CHECK(vt.vaEndPicture(&ctx, vactx) == VA_STATUS_SUCCESS);
-    CHECK(hw.last_cmd_size == (max_cmd_bytes >= 262144u ? 262144u
-                               : max_cmd_bytes          ? max_cmd_bytes & ~4095u
-                                                        : PB_VA_CMDBUF_MAX_BYTES_FLOOR));
+    CHECK(hw.last_cmd_size == (max_cmd_bytes >= 262144u ? 262144u : max_cmd_bytes & ~4095u));
     if (max_msgs >= SLICES && max_cmd_bytes >= 262144u)
         CHECK(hw.submit_count - submits == 1u);
     else
@@ -7780,7 +7929,7 @@ static void test_h264_many_slices(uint32_t max_msgs, uint32_t max_cmd_bytes)
     for (i = 0; i < hw.submit_count - submits; ++i) {
         const uint32_t n = hw.log_msgs[(submits + i) % 8u];
         const uint32_t mb = msgs * MBS_PER_SLICE;
-        CHECK(n > 0u && n <= (max_msgs ? max_msgs : PB_VA_SUBMIT_MSGS_FLOOR));
+        CHECK(n > 0u && n <= max_msgs);
         CHECK(((hw.log_first_flags[(submits + i) % 8u] & MSVDX_RENDER_FLAG_FIRST_SLICE) != 0u) ==
               (i == 0u));
         CHECK(hw.log_last_flags[(submits + i) % 8u] & MSVDX_RENDER_FLAG_HOST_INT);
@@ -7788,6 +7937,9 @@ static void test_h264_many_slices(uint32_t max_msgs, uint32_t max_cmd_bytes)
         msgs += n;
     }
     CHECK(msgs == SLICES);
+    /* Counted once per slice, however often the picture was built. */
+    c = (struct pb_va_context *)PB_VA_LOOKUP(drv, contexts, PB_VA_ID_TAG_CONTEXT, vactx);
+    CHECK(c && c->missing_refs == SLICES);
     /* The last submission's first slice keeps its picture slice number (FE_SLICE0 bits 13:0). */
     {
         const uint32_t first = SLICES - hw.last_submit.msg_count;
@@ -7920,7 +8072,7 @@ static void test_mpeg4_gmc(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_MPEG4;
     hw.next_va = UINT32_C(0x50000000);
     ops = make_ops(&hw);
@@ -8013,15 +8165,13 @@ static void test_mpeg4_gmc(void)
         }
         CHECK(st == VA_STATUS_SUCCESS && hw.submit_count == submits + 1u);
         if (pts == 4u) {
-            const uint8_t *gmc = cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG4_BE_GMC_X));
-            const uint8_t *vop =
-                cmdbuf_last_chunk(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG4_BE_VOP_SPS0));
+            const uint8_t *gmc = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG4_BE_GMC_X));
+            const uint8_t *vop = cmd_find(&hw, MSVDX_BE_VEC_REG(MSVDX_VEC_MPEG4_BE_VOP_SPS0));
             CHECK(rd32(gmc) == 11u && rd32(gmc + 4u) == (UINT32_C(0x3fff) & (uint32_t)-32));
             /* BE_VOP_SPS1: accuracy 5:4, one warping point (bit 3), GMC enable (bit 2). */
             CHECK(rd32(vop + 4u) == ((3u << 4) | (1u << 3) | (1u << 2)));
             /* FE_VOP_SPS0: one warping point (bit 4), GMC enable (bit 3). */
-            CHECK((fe_reg_value(&hw, MSVDX_FE_VEC_REG(MSVDX_VEC_MPEG4_FE_VOP_SPS0)) & 0x18u) ==
-                  0x18u);
+            CHECK((cmd_reg(&hw, MSVDX_FE_VEC_REG(MSVDX_VEC_MPEG4_FE_VOP_SPS0)) & 0x18u) == 0x18u);
         }
     }
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
@@ -8034,8 +8184,8 @@ static void test_mpeg4_gmc(void)
  * a derived read-only map through the stage (the map is the stage itself, kept for the next map
  * and parked as the spare at the buffer's end); a refusal before submission reads the WC pages and
  * keeps the stage, capacity keeps staged reads on, a lasting refusal or a failure after submission
- * turns them off (that stage is ended); a kernel without views; POULSBACK_VA_READBACK; GMA 600's
- * fallback is the direct map. */
+ * turns them off (that stage is ended); POULSBACK_VA_READBACK; GMA 600's fallback is the
+ * direct map. */
 static struct staged_mock {
     uint32_t views, view_parent[8], view_handle[8];
     int view_rc, ctx_rc, copy_rc; /* ctx_rc: the context is refused */
@@ -8130,7 +8280,7 @@ static void test_staged_reads(void)
     hw.info.present = true;
     hw.info.fw_ready = true;
     hw.info.chip_id = 0x8108u;
-    hw.info.stride_mask = PB_VA_STRIDE_POULSBO_MASK;
+    hw.info.stride_mask = POULSBO_STRIDES;
     hw.info.codec_caps = PB_VA_CAP_MPEG2;
     ops = make_ops(&hw);
     ops.bo_view_2d = sm_view;
@@ -8273,8 +8423,7 @@ static void test_staged_reads(void)
         CHECK(hw.live_bos == live - 1u && drv->spare_stage.bo.cpu != map);
     }
 
-    /* A lasting refusal before submission (EINVAL) turns them off too; so does a kernel
-     * without views. */
+    /* A lasting refusal before submission (EINVAL) turns them off too. */
     drv->read_2d = true;
     g_sm.copy_rc = -EINVAL;
     CHECK(vt.vaGetImage(&ctx, surf, 0, 0, 100u, 60u, img.image_id) == VA_STATUS_SUCCESS);
@@ -8332,6 +8481,1051 @@ static void test_staged_reads(void)
     CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u && g_sm.ctx_destroys == 1u);
 }
 
+/* The register words each codec packs from the picture and slice fields. The expected words are the
+ * layout the driver uses, put together field by field: they show a field that is dropped or
+ * shifted, not that the layout itself is right. */
+#define PACK_FE(off) (MSVDX_MTX_REG_BASE + (off))
+#define PACK_CMDS 0x1000u, 0x1004u, 0x1008u, 0x1400u /* picture sizes, mode, slice parameters */
+
+static void pack_check(const struct mock_hw *hw, const char *name, const uint32_t *regs,
+                       const uint32_t *want, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t got = cmd_reg(hw, regs[i]);
+        if (got != want[i])
+            fprintf(stderr, "%s: register %#x holds %#x, want %#x\n", name, regs[i], got, want[i]);
+        CHECK(got == want[i]);
+    }
+}
+
+/* A decoder of 64x64 surfaces for PROFILE. */
+static struct pb_va_driver *pack_open(struct mock_hw *hw, struct VADriverContext *ctx,
+                                      struct VADriverVTable *vt, VAProfile profile,
+                                      VASurfaceID surfs[3], VAContextID *vactx)
+{
+    struct pb_va_ops ops;
+    VAConfigID cfg = VA_INVALID_ID;
+    struct pb_va_driver *drv =
+        mpeg2_open(hw, &ops, ctx, vt, 0x8108u, POULSBO_STRIDES, surfs, vactx);
+    drv->info.codec_caps = PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4 | PB_VA_CAP_VC1;
+    CHECK(vt->vaDestroyContext(ctx, *vactx) == VA_STATUS_SUCCESS);
+    CHECK(vt->vaCreateConfig(ctx, profile, VAEntrypointVLD, NULL, 0, &cfg) == VA_STATUS_SUCCESS);
+    CHECK(vt->vaCreateContext(ctx, cfg, 64, 64, 0, surfs, 3, vactx) == VA_STATUS_SUCCESS);
+    return drv;
+}
+
+/* Decodes one picture into TARGET; each slice reads the same 64 bytes, its macroblocks from BIT_OFF
+ * on. EXTRA is the matrices' or the bitplane's buffer, none without a size. The last slice's
+ * bitstream setup must name that offset and its own copy of the bytes. */
+static void pack_decode(const struct mock_hw *hw, uint32_t bit_off, struct VADriverContext *ctx,
+                        VAContextID vactx, VASurfaceID target, const void *pic, size_t pic_size,
+                        const void *slices, size_t slice_size, uint32_t slice_count,
+                        VABufferType extra_type, const void *extra, size_t extra_size)
+{
+    struct VADriverVTable *vt = ctx->vtable;
+    uint8_t bs[64];
+    VABufferID bufs[4];
+    const int count = extra_size ? 4 : 3;
+    memset(bs, 0x55, sizeof(bs));
+    CHECK(vt->vaCreateBuffer(ctx, vactx, VAPictureParameterBufferType, (unsigned)pic_size, 1,
+                             (void *)pic, &bufs[0]) == VA_STATUS_SUCCESS);
+    CHECK(vt->vaCreateBuffer(ctx, vactx, VASliceParameterBufferType, (unsigned)slice_size,
+                             slice_count, (void *)slices, &bufs[1]) == VA_STATUS_SUCCESS);
+    CHECK(vt->vaCreateBuffer(ctx, vactx, VASliceDataBufferType, sizeof(bs), 1, bs, &bufs[2]) ==
+          VA_STATUS_SUCCESS);
+    if (extra_size)
+        CHECK(vt->vaCreateBuffer(ctx, vactx, extra_type, (unsigned)extra_size, 1, (void *)extra,
+                                 &bufs[3]) == VA_STATUS_SUCCESS);
+    CHECK(vt->vaBeginPicture(ctx, vactx, target) == VA_STATUS_SUCCESS);
+    CHECK(vt->vaRenderPicture(ctx, vactx, bufs, count) == VA_STATUS_SUCCESS);
+    CHECK(vt->vaEndPicture(ctx, vactx) == VA_STATUS_SUCCESS);
+    for (int i = 0; i < count; ++i)
+        CHECK(vt->vaDestroyBuffer(ctx, bufs[i]) == VA_STATUS_SUCCESS);
+    const struct pb_va_context *c = pack_context((struct pb_va_driver *)ctx->pDriverData, vactx);
+    check_bitstream(hw, cmd_find(hw, MSVDX_CMD_SR_SETUP),
+                    pack_ring_va(hw, c->bs_ring) + (slice_count - 1u) * 64u, sizeof(bs), bit_off);
+}
+
+static void pack_close(struct mock_hw *hw, struct VADriverContext *ctx)
+{
+    CHECK(ctx->vtable->vaTerminate(ctx) == VA_STATUS_SUCCESS);
+    CHECK(hw->live_bos == 0u && hw->live_syncobjs == 0u);
+}
+
+static void test_mpeg2_packing(void)
+{
+    static const uint32_t regs[] = {
+        PACK_FE(0x0e0cu), PACK_FE(0x0e10u), PACK_FE(0x0e14u), /* PPS0, PPS1, slice */
+        0x0e50u,          0x0e54u,          0x0e58u,
+        0x0e5cu,          0x0e60u,          0x0e64u, /* SPS0, 1, PPS0 to 2, slice */
+        PACK_CMDS,
+    };
+    enum { WORDS = sizeof(regs) / sizeof(regs[0]) };
+    /* The P picture has a second slice in the row of its first. The last two are one frame's
+     * fields: a P field after an I field. */
+    static const struct {
+        const char *name;
+        struct {
+            uint8_t target, fwd, bwd, refs[2]; /* 3: none */
+        } surface;
+        struct {
+            uint8_t type, structure, first_field, dc_precision;
+        } pic;
+        struct {
+            uint8_t tff, frame_dct, concealment, q_type, intra_vlc, alternate;
+        } flag;
+        uint16_t f_code;
+        struct {
+            uint8_t count, row, qscale;
+        } slice;
+        uint32_t want[WORDS];
+    } cases[] = {
+        {"MPEG-2 P frame",
+         {0, 1, 3, {1, 0}},
+         {2, 3, 1, 1},
+         {1, 0, 1, 0, 1, 0},
+         0x1234u,
+         {2, 2, 21},
+         {0x00000077u, 0x00021234u, 0x00550000u, 0x00000003u, 0x00000002u, 0x00000040u, 0x00001234u,
+          0x0000002fu, 0x00000055u, 0x0002f03fu, 0x0002f03fu, 0x04133000u, 0x00000009u}},
+        {"MPEG-2 B top field",
+         {0, 1, 2, {2, 1}},
+         {3, 1, 1, 2},
+         {0, 1, 1, 0, 0, 1},
+         0x5678u,
+         {1, 1, 10},
+         {0x0000029au, 0x00035678u, 0x102a0000u, 0x00000003u, 0x00000003u, 0x00000288u, 0x00005678u,
+          0x00000035u, 0x0000202au, 0x0003f03fu, 0x0003f03fu, 0x04133000u, 0x00000002u}},
+        {"MPEG-2 I top field",
+         {0, 3, 3, {0, 0}},
+         {1, 1, 1, 3},
+         {0, 0, 0, 1, 1, 1},
+         0x9abcu,
+         {1, 0, 30},
+         {0x000003c3u, 0x00019abcu, 0x101e0000u, 0x00000003u, 0x00000003u, 0x000001c8u, 0x00009abcu,
+          0x00000011u, 0x0000201eu, 0x0003f03fu, 0x0003f03fu, 0x04133000u, 0x00000000u}},
+        {"MPEG-2 P bottom field",
+         {0, 1, 3, {0, 1}},
+         {2, 2, 0, 0},
+         {1, 1, 0, 1, 0, 0},
+         0xdef1u,
+         {1, 1, 17},
+         {0x0000012cu, 0x0002def1u, 0x10310000u, 0x00000003u, 0x00000003u, 0x00000300u, 0x0000def1u,
+          0x0000002au, 0x0000e031u, 0x0003f03fu, 0x0003f03fu, 0x04133000u, 0x00000005u}},
+    };
+    struct mock_hw hw;
+    struct VADriverContext ctx;
+    struct VADriverVTable vt;
+    VASurfaceID s[4];
+    VAContextID vactx = VA_INVALID_ID;
+    struct pb_va_driver *drv = pack_open(&hw, &ctx, &vt, VAProfileMPEG2Main, s, &vactx);
+
+    s[3] = VA_INVALID_SURFACE;
+    for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        VAPictureParameterBufferMPEG2 pic = {
+            .horizontal_size = 64,
+            .vertical_size = 48,
+            .forward_reference_picture = s[cases[i].surface.fwd],
+            .backward_reference_picture = s[cases[i].surface.bwd],
+            .picture_coding_type = cases[i].pic.type,
+            .f_code = cases[i].f_code,
+        };
+        VASliceParameterBufferMPEG2 sp[2] = {{
+            .slice_data_size = 64u,
+            .slice_data_flag = VA_SLICE_DATA_FLAG_ALL,
+            .macroblock_offset = 38u,
+            .slice_vertical_position = cases[i].slice.row,
+            .quantiser_scale_code = cases[i].slice.qscale,
+        }};
+        const VASurfaceID refs[2] = {s[cases[i].surface.refs[0]], s[cases[i].surface.refs[1]]};
+        sp[1] = sp[0];
+        pic.picture_coding_extension.bits.intra_dc_precision = cases[i].pic.dc_precision & 3u;
+        pic.picture_coding_extension.bits.picture_structure = cases[i].pic.structure & 3u;
+        pic.picture_coding_extension.bits.top_field_first = cases[i].flag.tff & 1u;
+        pic.picture_coding_extension.bits.frame_pred_frame_dct = cases[i].flag.frame_dct & 1u;
+        pic.picture_coding_extension.bits.concealment_motion_vectors =
+            cases[i].flag.concealment & 1u;
+        pic.picture_coding_extension.bits.q_scale_type = cases[i].flag.q_type & 1u;
+        pic.picture_coding_extension.bits.intra_vlc_format = cases[i].flag.intra_vlc & 1u;
+        pic.picture_coding_extension.bits.alternate_scan = cases[i].flag.alternate & 1u;
+        pic.picture_coding_extension.bits.progressive_frame = cases[i].pic.structure == 3u;
+        pic.picture_coding_extension.bits.is_first_field = cases[i].pic.first_field & 1u;
+        pack_decode(&hw, 38u, &ctx, vactx, s[cases[i].surface.target], &pic, sizeof(pic), sp,
+                    sizeof(sp[0]), cases[i].slice.count, VAIQMatrixBufferType, NULL, 0u);
+        pack_check(&hw, cases[i].name, regs, cases[i].want, WORDS);
+        check_ref_bases(&hw, drv, refs, 2u, s[cases[i].surface.target]);
+    }
+    pack_close(&hw, &ctx);
+}
+
+static void test_mpeg4_packing(void)
+{
+    static const uint32_t regs[] = {
+        /* SPS0, VOP SPS0, VOP PPS0, slice */
+        PACK_FE(0x0e00u),
+        PACK_FE(0x0e04u),
+        PACK_FE(0x0e08u),
+        PACK_FE(0x0e10u),
+        /* SPS0, 1, VOP SPS0, 1, VOP PPS0 */
+        0x0e50u,
+        0x0e54u,
+        0x0e58u,
+        0x0e5cu,
+        0x0e60u,
+        /* slice, TRB, TRD */
+        0x0e70u,
+        0x0e74u,
+        0x0e78u,
+        PACK_CMDS,
+    };
+    enum { WORDS = sizeof(regs) / sizeof(regs[0]) };
+    static const uint32_t gmc_regs[2] = {0x0e68u, 0x0e6cu};
+    static const uint32_t short_regs[2] = {PACK_FE(0x0e0cu), 0x0e64u}; /* PICSH_PPS0 */
+    static const VAPictureParameterBufferMPEG4 base = {.vop_width = 64, .vop_height = 48};
+    static const struct {
+        const char *name;
+        uint32_t mb, quant;
+        const uint32_t *more_regs;
+        uint32_t more[2]; /* their words */
+        uint32_t want[WORDS];
+    } cases[] = {
+        {"MPEG-4 P-VOP",
+         6u,
+         0x55u,
+         NULL,
+         {0u},
+         {0x00000203u, 0x000004e0u, 0x0d790000u, 0x00154082u, 0x00000002u, 0x00000182u, 0x00000005u,
+          0x00000010u, 0x00000575u, 0x00000082u, 0x00001122u, 0x00003344u, 0x0002f03fu, 0x0002f03fu,
+          0x04243000u, 0x00430009u}},
+        {"MPEG-4 S-VOP",
+         9u,
+         0x1a3u,
+         gmc_regs,
+         {0x0123u, 0x3dccu},
+         {0x00000203u, 0x00000538u, 0x118f0000u, 0x0068c101u, 0x00000002u, 0x00000182u, 0x00000003u,
+          0x0000002cu, 0x0000018fu, 0x00000101u, 0x00000055u, 0x00000066u, 0x0002f03fu, 0x0002f03fu,
+          0x04243000u, 0x0045000bu}},
+        {"MPEG-4 B-VOP",
+         3u,
+         9u,
+         NULL,
+         {0u},
+         {0x00000203u, 0x00000481u, 0x1ad60000u, 0x00024003u, 0x00000002u, 0x00000182u, 0x00000000u,
+          0x00000031u, 0x000002dau, 0x00000003u, 0x00000708u, 0x0000090au, 0x0002f03fu, 0x0002f03fu,
+          0x04243800u, 0x0006000au}},
+        {"MPEG-4 short header, top field first",
+         0u,
+         12u,
+         short_regs,
+         {0x0107u, 0x0001u},
+         {0x00000603u, 0x000004a0u, 0x00210000u, 0x00030000u, 0x00000006u, 0x00000182u, 0x00000000u,
+          0x00000000u, 0x00000029u, 0x00000000u, 0x00000001u, 0x00000002u, 0x0002f03fu, 0x0002f03fu,
+          0x04243000u, 0x00000009u}},
+        {"MPEG-4 short header, alternate scan",
+         0u,
+         12u,
+         short_regs,
+         {0x0107u, 0x0001u},
+         {0x00000603u, 0x000004a0u, 0x00210000u, 0x00030000u, 0x00000006u, 0x00000182u, 0x00000000u,
+          0x00000000u, 0x00000031u, 0x00000000u, 0x00000001u, 0x00000002u, 0x0002f03fu, 0x0002f03fu,
+          0x04243000u, 0x00000009u}},
+    };
+    VAPictureParameterBufferMPEG4 pics[5] = {base, base, base, base, base};
+    struct mock_hw hw;
+    struct VADriverContext ctx;
+    struct VADriverVTable vt;
+    VASurfaceID s[3];
+    VAContextID vactx = VA_INVALID_ID;
+    struct pb_va_driver *drv = pack_open(&hw, &ctx, &vt, VAProfileMPEG4AdvancedSimple, s, &vactx);
+
+    pics[0].vol_fields.bits.quant_type = 1;
+    pics[0].vol_fields.bits.quarter_sample = 1;
+    pics[0].vol_fields.bits.sprite_warping_accuracy = 1;
+    pics[0].vop_fields.bits.vop_coding_type = 1;
+    pics[0].vop_fields.bits.backward_reference_vop_coding_type = 1;
+    pics[0].vop_fields.bits.vop_rounding_type = 1;
+    pics[0].vop_fields.bits.intra_dc_vlc_thr = 6;
+    pics[0].vop_fields.bits.alternate_vertical_scan_flag = 1;
+    pics[0].quant_precision = 7;
+    pics[0].vop_fcode_forward = 3;
+    pics[0].vop_fcode_backward = 5;
+    pics[0].TRB = 0x1122;
+    pics[0].TRD = 0x3344;
+
+    pics[1].vol_fields.bits.obmc_disable = 1;
+    pics[1].vol_fields.bits.quarter_sample = 1;
+    pics[1].vol_fields.bits.sprite_enable = 2;
+    pics[1].vol_fields.bits.sprite_warping_accuracy = 2;
+    pics[1].no_of_sprite_warping_points = 1;
+    pics[1].sprite_trajectory_du[0] = 0x123;
+    pics[1].sprite_trajectory_dv[0] = -0x234;
+    pics[1].vop_fields.bits.vop_coding_type = 3;
+    pics[1].vop_fields.bits.backward_reference_vop_coding_type = 2;
+    pics[1].vop_fields.bits.vop_rounding_type = 1;
+    pics[1].vop_fields.bits.intra_dc_vlc_thr = 3;
+    pics[1].vop_fields.bits.top_field_first = 1;
+    pics[1].quant_precision = 9;
+    pics[1].vop_fcode_forward = 4;
+    pics[1].vop_fcode_backward = 1;
+    pics[1].TRB = 0x55;
+    pics[1].TRD = 0x66;
+
+    pics[2].vol_fields.bits.interlaced = 1;
+    pics[2].vol_fields.bits.sprite_warping_accuracy = 3;
+    pics[2].vop_fields.bits.vop_coding_type = 2;
+    pics[2].vop_fields.bits.backward_reference_vop_coding_type = 3;
+    pics[2].vop_fields.bits.vop_rounding_type = 1; /* not a B-VOP's: packed as 0 */
+    pics[2].vop_fields.bits.intra_dc_vlc_thr = 5;
+    pics[2].vop_fields.bits.alternate_vertical_scan_flag = 1;
+    pics[2].vop_fields.bits.top_field_first = 1;
+    pics[2].quant_precision = 4;
+    pics[2].vop_fcode_forward = 6;
+    pics[2].vop_fcode_backward = 2;
+    pics[2].TRB = 0x0708;
+    pics[2].TRD = 0x090a;
+
+    pics[3].vol_fields.bits.short_video_header = 1;
+    pics[3].num_macroblocks_in_gob = 4;
+    pics[3].num_gobs_in_vop = 3;
+    pics[3].vop_fields.bits.vop_coding_type = 1;
+    pics[3].vop_fields.bits.top_field_first = 1;
+    pics[3].quant_precision = 5;
+    pics[3].vop_fcode_forward = 1;
+    pics[3].TRB = 1;
+    pics[3].TRD = 2;
+    pics[4] = pics[3];
+    pics[4].vop_fields.bits.top_field_first = 0;
+    pics[4].vop_fields.bits.alternate_vertical_scan_flag = 1;
+
+    for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const bool b_vop = pics[i].vop_fields.bits.vop_coding_type == 2u;
+        /* The one decoded last comes first: a B-VOP's backward reference. */
+        const VASurfaceID refs[2] = {b_vop ? s[2] : s[1], b_vop ? s[1] : s[0]};
+        const VASliceParameterBufferMPEG4 sp = {
+            .slice_data_size = 64u,
+            .slice_data_flag = VA_SLICE_DATA_FLAG_ALL,
+            .macroblock_offset = 12u,
+            .macroblock_number = cases[i].mb,
+            .quant_scale = (int32_t)cases[i].quant,
+        };
+        pics[i].vol_fields.bits.resync_marker_disable = 1;
+        pics[i].forward_reference_picture = s[1];
+        pics[i].backward_reference_picture = b_vop ? s[2] : VA_INVALID_SURFACE;
+        pack_decode(&hw, 12u, &ctx, vactx, s[0], &pics[i], sizeof(pics[i]), &sp, sizeof(sp), 1u,
+                    VAIQMatrixBufferType, NULL, 0u);
+        pack_check(&hw, cases[i].name, regs, cases[i].want, WORDS);
+        if (cases[i].more_regs)
+            pack_check(&hw, cases[i].name, cases[i].more_regs, cases[i].more, 2u);
+        check_ref_bases(&hw, drv, refs, 2u, s[0]);
+        CHECK(cmd_reg(&hw, 0x0eecu) == pb_va_lookup_surface(drv, s[0])->colocated_bo.gpu_va);
+        CHECK(cmd_reg(&hw, 0x0ef8u) == pb_va_lookup_surface(drv, refs[0])->colocated_bo.gpu_va);
+    }
+    pack_close(&hw, &ctx);
+}
+
+static void test_h264_packing(void)
+{
+    static const uint32_t regs[] = {
+        PACK_FE(0x0a00u), PACK_FE(0x0a04u), PACK_FE(0x0a08u), /* SPS0, PPS0, current picture */
+        PACK_FE(0x0a0cu), PACK_FE(0x0a10u), PACK_FE(0x0a18u), /* slice words 0 to 2 */
+        0x0af0u,          0x1024u,                            /* long-term flags, denominators */
+        0x1400u,          0x1000u,          0x1004u,
+        0x1008u,          /* slice parameters, sizes, mode */
+        PACK_FE(0x080cu), /* entropy decoder */
+    };
+    enum { WORDS = sizeof(regs) / sizeof(regs[0]) };
+    static const uint32_t be_regs[5] = {0x0ad8u, 0x0adcu, 0x0ae0u, 0x0ae4u, 0x0ae8u};
+    /* Entries 0 and 1 of the weights and, 32 words on, of the offsets: luma, then Cb and Cr. */
+    static const uint32_t weight_a[4] = {0x1200u, 0x1204u, 0x1280u, 0x1284u};
+    static const uint32_t weight_b[4] = {0x1300u, 0x1304u, 0x1380u, 0x1384u};
+    static const uint32_t want_a[4] = {0x000c040bu, 0x07f7fc15u, 0x00030201u, 0x00fafbfcu};
+    static const uint32_t want_b[4] = {0x0084401fu, 0x07d3ec29u, 0x00090807u, 0x00f4f5f6u};
+    static const VAProfile profiles[] = {VAProfileH264High, VAProfileH264Main, VAProfileH264High,
+                                         VAProfileH264ConstrainedBaseline};
+    static const char *const names[] = {"H.264 P frame", "H.264 B frame", "H.264 P bottom field",
+                                        "H.264 I MBAFF frame"};
+    static const uint32_t want[][WORDS] = {
+        {0x00003b03u, 0x071b0002u, 0x000b0208u, 0x9d598001u, 0x01025001u, 0x00060000u, 0x00000002u,
+         0x00000063u, 0x00821d59u, 0x0002f03fu, 0x0002f03fu, 0x04211000u, 0x00000011u},
+        {0x00041703u, 0x15090104u, 0x000b0200u, 0xa4aa4000u, 0x00019c20u, 0x00010000u, 0x00000001u,
+         0x00000025u, 0x000424aau, 0x0002f03fu, 0x0002f03fu, 0x04111000u, 0x00000009u},
+        {0x00003203u, 0x0c030207u, 0x0007010bu, 0x06150000u, 0x01035c00u, 0x00070000u, 0x00000000u,
+         0x00000041u, 0x00880615u, 0x0003f03fu, 0x0003f03fu, 0x04211000u, 0x00000011u},
+        {0x00040e03u, 0x021f0001u, 0x000f0304u, 0x2fecc000u, 0x02017c00u, 0x00050000u, 0x00000000u,
+         0x00000072u, 0x00002fecu, 0x0003f03fu, 0x0003f03fu, 0x04011000u, 0x00000001u},
+    };
+    struct mock_hw hw;
+    struct VADriverContext ctx;
+    struct VADriverVTable vt;
+    VAIQMatrixBufferH264 iq;
+
+    memset(&iq, 20, sizeof(iq));
+    for (uint32_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        VASurfaceID s[3];
+        VAContextID vactx = VA_INVALID_ID;
+        struct h264_ref_case k;
+        VASliceParameterBufferH264 sp[2];
+        VAPictureParameterBufferH264 *p = &k.pic;
+
+        struct pb_va_driver *drv = pack_open(&hw, &ctx, &vt, profiles[i], s, &vactx);
+        h264_ref_case_init(&k, s[0], s[1]);
+        p->picture_width_in_mbs_minus1 = 3;
+        p->picture_height_in_mbs_minus1 = i < 2u ? 2 : 3;
+        p->num_ref_frames = 2;
+        p->ReferenceFrames[1] = p->ReferenceFrames[0];
+        p->ReferenceFrames[1].picture_id = s[2];
+        p->seq_fields.bits.frame_mbs_only_flag = i < 2u;
+        p->pic_fields.bits.entropy_coding_mode_flag = i == 1u || i == 2u;
+        k.sp.RefPicList0[1] = p->ReferenceFrames[1];
+        for (uint32_t e = 0; e < 2u; ++e)
+            for (uint32_t c = 0; c < 2u; ++c) {
+                const int16_t sign = e ? -1 : 1;
+                k.sp.luma_weight_l0[e] = e ? 21 : 11;
+                k.sp.chroma_weight_l0[e][c] = (int16_t)(sign * (int16_t)(2u + c));
+                k.sp.luma_offset_l0[e] = e ? -4 : 1;
+                k.sp.chroma_offset_l0[e][c] = (int16_t)(e ? -5 - (int)c : 2 + (int)c);
+                k.sp.luma_weight_l1[e] = e ? 41 : 31;
+                k.sp.chroma_weight_l1[e][c] = (int16_t)(e ? -10 - 2 * (int)c : 32 + (int)c);
+                k.sp.luma_offset_l1[e] = e ? -10 : 7;
+                k.sp.chroma_offset_l1[e][c] = (int16_t)(e ? -11 - (int)c : 8 + (int)c);
+            }
+        switch (i) {
+        case 0: /* the second of two slices */
+            p->seq_fields.bits.MinLumaBiPredSize8x8 = 1;
+            p->pic_fields.bits.constrained_intra_pred_flag = 1;
+            p->pic_fields.bits.weighted_pred_flag = 1;
+            p->pic_init_qp_minus26 = 3;
+            p->chroma_qp_index_offset = -5;
+            p->second_chroma_qp_index_offset = 7;
+            p->ReferenceFrames[1].flags = VA_PICTURE_H264_LONG_TERM_REFERENCE;
+            k.sp.slice_qp_delta = -9;
+            k.sp.direct_spatial_mv_pred_flag = 1;
+            k.sp.disable_deblocking_filter_idc = 1;
+            k.sp.slice_alpha_c0_offset_div2 = -3;
+            k.sp.slice_beta_offset_div2 = 5;
+            k.sp.cabac_init_idc = 2;
+            k.sp.num_ref_idx_l0_active_minus1 = 1;
+            k.sp.first_mb_in_slice = 6;
+            k.sp.luma_log2_weight_denom = 3;
+            k.sp.chroma_log2_weight_denom = 6;
+            break;
+        case 1:
+            p->CurrPic.flags = 0;
+            p->seq_fields.bits.direct_8x8_inference_flag = 1;
+            p->pic_fields.bits.weighted_bipred_idc = 1;
+            p->pic_init_qp_minus26 = -7;
+            p->chroma_qp_index_offset = 9;
+            p->second_chroma_qp_index_offset = -11;
+            p->ReferenceFrames[0].flags = VA_PICTURE_H264_LONG_TERM_REFERENCE;
+            k.sp.slice_type = 1;
+            k.sp.slice_qp_delta = 20;
+            k.sp.direct_spatial_mv_pred_flag = 1;
+            k.sp.disable_deblocking_filter_idc = 2;
+            k.sp.slice_alpha_c0_offset_div2 = 4;
+            k.sp.slice_beta_offset_div2 = -6;
+            k.sp.cabac_init_idc = 1;
+            k.sp.num_ref_idx_l1_active_minus1 = 1;
+            k.sp.RefPicList1[0] = p->ReferenceFrames[1];
+            k.sp.RefPicList1[1] = p->ReferenceFrames[0];
+            k.sp.first_mb_in_slice = 1;
+            k.sp.luma_log2_weight_denom = 5;
+            k.sp.chroma_log2_weight_denom = 2;
+            break;
+        case 2:
+            p->CurrPic.flags |= VA_PICTURE_H264_BOTTOM_FIELD;
+            p->pic_fields.bits.field_pic_flag = 1;
+            p->pic_fields.bits.transform_8x8_mode_flag = 1;
+            p->pic_fields.bits.constrained_intra_pred_flag = 1;
+            p->pic_fields.bits.weighted_bipred_idc = 2;
+            p->pic_init_qp_minus26 = -1;
+            p->chroma_qp_index_offset = 3;
+            p->second_chroma_qp_index_offset = 12;
+            k.sp.slice_qp_delta = -2;
+            k.sp.slice_alpha_c0_offset_div2 = 6;
+            k.sp.slice_beta_offset_div2 = 1;
+            k.sp.first_mb_in_slice = 7;
+            k.sp.luma_log2_weight_denom = 1;
+            k.sp.chroma_log2_weight_denom = 4;
+            break;
+        default: /* the client's scaling lists do not count below High */
+            p->CurrPic.flags = 0;
+            p->seq_fields.bits.mb_adaptive_frame_field_flag = 1;
+            p->seq_fields.bits.MinLumaBiPredSize8x8 = 1;
+            p->seq_fields.bits.direct_8x8_inference_flag = 1;
+            p->pic_fields.bits.transform_8x8_mode_flag = 1;
+            p->pic_init_qp_minus26 = 2;
+            p->chroma_qp_index_offset = -1;
+            p->second_chroma_qp_index_offset = 2;
+            k.sp.slice_type = 2;
+            k.sp.slice_qp_delta = 3;
+            k.sp.disable_deblocking_filter_idc = 2;
+            k.sp.slice_alpha_c0_offset_div2 = -1;
+            k.sp.slice_beta_offset_div2 = -2;
+            k.sp.cabac_init_idc = 3;
+            k.sp.first_mb_in_slice = 5;
+            k.sp.luma_log2_weight_denom = 2;
+            k.sp.chroma_log2_weight_denom = 7;
+            break;
+        }
+        sp[0] = sp[1] = k.sp;
+        if (!i)
+            sp[0].first_mb_in_slice = 2;
+        pack_decode(&hw, 24u, &ctx, vactx, s[0], p, sizeof(*p), sp, sizeof(sp[0]), i ? 1u : 2u,
+                    VAIQMatrixBufferType, &iq, sizeof(iq));
+        pack_check(&hw, names[i], regs, want[i], WORDS);
+        pack_check(&hw, names[i], be_regs, want[i], 5u);
+        /* What a later B picture's co-located word takes from this one: field and MBAFF. */
+        CHECK(pb_va_lookup_surface(drv, s[0])->h264_col_pic_params == (i == 2u   ? 0x10u
+                                                                       : i == 3u ? 0x4u
+                                                                                 : 0u));
+        if (i < 2u)
+            pack_check(&hw, names[i], weight_a, want_a, i ? 1u : 4u);
+        if (i == 1u)
+            pack_check(&hw, names[i], weight_b, want_b, 4u);
+        pack_close(&hw, &ctx);
+    }
+}
+
+/* What only an H.264 B slice sends: the picture order counts, the co-located picture's word and
+ * base, both reference lists, list 0 by reference, and the weights, with implicit bi-prediction. */
+static void test_h264_b_packing(void)
+{
+    static const struct {
+        const char *name;
+        bool field;          /* a bottom field, else a frame */
+        bool col_bottom;     /* field: list 1's first entry is a bottom field */
+        int32_t cur_poc[2];  /* top and bottom */
+        int32_t ref1_poc[2]; /* the second reference's, list 1's first entry */
+        uint32_t col_pic0;
+        uint32_t list0, list1;        /* four entries each: the slot, 0x80 for a bottom field */
+        uint32_t by_slot0, by_slot16; /* the list 0 index of slots 0 to 3, and of their bottoms */
+    } cases[] = {
+        {"field, co-located bottom",
+         true,
+         true,
+         {10, 11},
+         {20, 23},
+         0x11u,
+         0xff000180u,
+         0xffff0081u,
+         0xffff0102u,
+         0xffffff00u},
+        {"field, co-located top",
+         true,
+         false,
+         {10, 11},
+         {20, 23},
+         0x10u,
+         0xff000180u,
+         0xffff8001u,
+         0xffff0102u,
+         0xffffff00u},
+        {"frame, bottom nearer",
+         false,
+         false,
+         {10, 11},
+         {20, 17},
+         0x11u,
+         0xffff0001u,
+         0xffff0001u,
+         0xffff0001u,
+         0xffffffffu},
+        {"frame, top nearer",
+         false,
+         false,
+         {10, 11},
+         {17, 20},
+         0x10u,
+         0xffff0001u,
+         0xffff0001u,
+         0xffff0001u,
+         0xffffffffu},
+        {"frame, between the reference's fields", /* the smaller current count decides */
+         false,
+         false,
+         {10, 20},
+         {12, 19},
+         0x10u,
+         0xffff0001u,
+         0xffff0001u,
+         0xffff0001u,
+         0xffffffffu},
+    };
+    for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const uint32_t bottom = cases[i].field ? VA_PICTURE_H264_BOTTOM_FIELD : 0u;
+        const uint32_t top = cases[i].field ? VA_PICTURE_H264_TOP_FIELD : 0u;
+        struct mock_hw hw;
+        struct VADriverContext ctx;
+        struct VADriverVTable vt;
+        VASurfaceID s[3];
+        VAContextID vactx = VA_INVALID_ID;
+        struct h264_ref_case k;
+        struct pb_va_driver *drv = pack_open(&hw, &ctx, &vt, VAProfileH264High, s, &vactx);
+        struct pb_va_surface *col = pb_va_lookup_surface(drv, s[2]);
+
+        h264_ref_case_init(&k, s[0], s[1]);
+        k.pic.picture_width_in_mbs_minus1 = 3;
+        k.pic.picture_height_in_mbs_minus1 = 3;
+        k.pic.num_ref_frames = 2;
+        k.pic.seq_fields.bits.frame_mbs_only_flag = 0;
+        k.pic.seq_fields.bits.direct_8x8_inference_flag = 1;
+        k.pic.pic_fields.bits.field_pic_flag = cases[i].field;
+        k.pic.pic_fields.bits.weighted_bipred_idc = 2;
+        k.pic.CurrPic.flags = bottom;
+        k.pic.CurrPic.TopFieldOrderCnt = cases[i].cur_poc[0];
+        k.pic.CurrPic.BottomFieldOrderCnt = cases[i].cur_poc[1];
+        k.pic.ReferenceFrames[0].TopFieldOrderCnt = -4;
+        k.pic.ReferenceFrames[0].BottomFieldOrderCnt = 5;
+        k.pic.ReferenceFrames[1] = k.pic.ReferenceFrames[0];
+        k.pic.ReferenceFrames[1].picture_id = s[2];
+        k.pic.ReferenceFrames[1].TopFieldOrderCnt = cases[i].ref1_poc[0];
+        k.pic.ReferenceFrames[1].BottomFieldOrderCnt = cases[i].ref1_poc[1];
+        col->h264_col_pic_params = 0x10u; /* decoded as fields */
+
+        k.sp.slice_type = 1;
+        for (uint32_t e = 0; e < 3u; ++e) {
+            k.sp.RefPicList0[e] = k.pic.ReferenceFrames[cases[i].field ? e & 1u : e ? 0u : 1u];
+            k.sp.RefPicList1[e] = k.pic.ReferenceFrames[e ? 0u : 1u];
+        }
+        if (cases[i].field) { /* the first reference's bottom, the second's top, the first's top */
+            k.sp.RefPicList0[0].flags |= bottom;
+            k.sp.RefPicList0[1].flags |= top;
+            k.sp.RefPicList0[2].flags |= top;
+            k.sp.RefPicList1[0].flags |= cases[i].col_bottom ? bottom : top;
+            k.sp.RefPicList1[1].flags |= cases[i].col_bottom ? top : bottom;
+        }
+        k.sp.num_ref_idx_l0_active_minus1 = cases[i].field ? 2 : 1;
+        k.sp.num_ref_idx_l1_active_minus1 = 1;
+        k.sp.luma_weight_l0[0] = 11;
+        k.sp.luma_weight_l1[0] = 31;
+        pack_decode(&hw, 24u, &ctx, vactx, s[0], &k.pic, sizeof(k.pic), &k.sp, sizeof(k.sp), 1u,
+                    VAIQMatrixBufferType, NULL, 0u);
+
+        const uint32_t regs[] = {
+            0x0a50u, 0x0a54u, 0x0a58u, 0x0a5cu, 0x0a60u, 0x0a64u, /* order counts */
+            0x0af4u, 0x0af8u,                                     /* co-located picture */
+            0x0afcu, 0x0b00u, 0x0b0cu,                            /* list 0 by reference */
+            0x0b1cu, 0x0b3cu,                                     /* list 1, list 0 */
+            0x1200u, 0x1300u,                                     /* weights */
+        };
+        const uint32_t want[] = {
+            (uint32_t)cases[i].cur_poc[0],
+            (uint32_t)cases[i].cur_poc[1],
+            0x1fffcu,
+            5u,
+            (uint32_t)cases[i].ref1_poc[0],
+            (uint32_t)cases[i].ref1_poc[1],
+            cases[i].col_pic0,
+            col->colocated_bo.gpu_va,
+            cases[i].by_slot0,
+            0xffffffffu,
+            cases[i].by_slot16,
+            cases[i].list1,
+            cases[i].list0,
+            11u,
+            31u,
+        };
+        CHECK(col->colocated_bo.gpu_va);
+        pack_check(&hw, cases[i].name, regs, want, sizeof(regs) / sizeof(regs[0]));
+        pack_close(&hw, &ctx);
+    }
+}
+
+static void test_vc1_packing(void)
+{
+    static const uint32_t regs[] = {
+        PACK_FE(0x0c00u), PACK_FE(0x0c04u), PACK_FE(0x0c08u), /* SPS0, PPS0, PPS1 */
+        PACK_FE(0x0c0cu), PACK_FE(0x0c10u), PACK_FE(0x0c14u), /* PPS2, MVD_LITE0, 1 */
+        0x0c50u,          0x0c54u,          0x0c58u,          /* SPS0 to 2 */
+        0x0c60u,          0x0c64u,          0x0c68u,          /* PPS2, PPS0, PPS1 */
+        0x0c6cu,          0x0c70u,          0x0c74u,
+        0x0c78u,          0x0c7cu,          0x0c80u, /* MVD0 to 5 */
+        0x1000u,          0x1004u,          0x1008u, /* picture sizes, mode */
+        0x1020u,          0x1030u,          0x1034u, /* intensity now and before, range map */
+        0x1400u,          PACK_FE(0x080cu),          /* slice parameters, entropy decoder */
+    };
+    enum { WORDS = sizeof(regs) / sizeof(regs[0]) };
+    /* In decode order: a picture's reference words hold its anchors' coding mode and field order.
+     * The B pictures' references are the last two anchors. */
+    static const struct {
+        const char *name;
+        uint8_t target, fwd, bwd; /* surfaces; 3: none */
+        uint8_t col_cur, col_ref; /* of the parameter bases */
+        uint32_t row;
+        VAPictureParameterBufferVC1 pic;
+        uint32_t want[WORDS];
+    } cases[] = {
+        {"VC-1 P frame",
+         0u,
+         1u,
+         3u,
+         0u,
+         1u,
+         2u,
+         {.sequence_fields.bits = {.profile = 3, .interlace = 1, .syncmarker = 1},
+          .entrypoint_fields.bits.loopfilter = 1,
+          .fast_uvmc_flag = 1,
+          .range_mapping_fields.bits = {.luma_flag = 1, .luma = 5, .chroma = 2},
+          .picture_fields.bits.picture_type = 1,
+          .raw_coding.flags.mv_type_mb = 1,
+          .bitplane_present.flags.bp_skip_mb = 1,
+          .reference_fields.bits.num_reference_pictures = 1,
+          .mv_fields.bits = {.mv_mode = VAMvMode1MvHalfPel,
+                             .mv_mode2 = VAMvModeMixedMv,
+                             .extended_mv_range = 3,
+                             .extended_dmv_flag = 1,
+                             .extended_dmv_range = 1},
+          .pic_quantizer_fields.bits = {.dquant = 1,
+                                        .quantizer = 1,
+                                        .half_qp = 1,
+                                        .pic_quantizer_scale = 7,
+                                        .pic_quantizer_type = 1,
+                                        .dq_profile = 1,
+                                        .dq_sb_edge = 1,
+                                        .dq_db_edge = 2,
+                                        .alt_pic_quantizer = 11},
+          .transform_fields.bits = {.frame_level_transform_type = 1,
+                                    .transform_ac_codingset_idx1 = 1,
+                                    .transform_ac_codingset_idx2 = 2}},
+         {0x00000005u, 0x00182044u, 0x080a6402u, 0x02678b44u, 0x40fc00bcu, 0x40238000u, 0x0000000bu,
+          0x00000002u, 0x00000003u, 0x00000000u, 0x00002500u, 0x0000e759u, 0x00000000u, 0x00000000u,
+          0x000000fcu, 0x000000bcu, 0x00000002u, 0x00001047u, 0x0002f03fu, 0x0002f03fu, 0x04221007u,
+          0x00000000u, 0x0000002du, 0x00000000u, 0x0001c009u, 0x00000012u}},
+        {"VC-1 P interlaced frame",
+         1u,
+         0u,
+         3u,
+         1u,
+         0u,
+         1u,
+         {.sequence_fields.bits = {.profile = 3, .interlace = 1, .overlap = 1},
+          .fast_uvmc_flag = 1,
+          .range_mapping_fields.bits = {.luma_flag = 1, .luma = 2, .chroma = 4},
+          .picture_fields.bits = {.picture_type = 1, .frame_coding_mode = 1},
+          .raw_coding.flags.skip_mb = 1,
+          .reference_fields.bits = {.reference_distance = 6, .reference_field_pic_indicator = 1},
+          .mv_fields.bits = {.four_mv_switch = 1,
+                             .extended_mv_flag = 1,
+                             .extended_mv_range = 2,
+                             .extended_dmv_range = 3},
+          .pic_quantizer_fields.bits = {.dquant = 2,
+                                        .quantizer = 1,
+                                        .pic_quantizer_scale = 19,
+                                        .pic_quantizer_type = 1,
+                                        .dq_frame = 1,
+                                        .dq_profile = 2,
+                                        .dq_sb_edge = 3,
+                                        .dq_db_edge = 1,
+                                        .alt_pic_quantizer = 21},
+          .transform_fields.bits = {.variable_sized_transform_flag = 1,
+                                    .frame_level_transform_type = 2,
+                                    .transform_ac_codingset_idx1 = 2}},
+         {0x00000003u, 0x00182026u, 0x00230808u, 0x03b37598u, 0x00fc00bcu, 0x40198000u, 0x00000007u,
+          0x00000002u, 0x00000003u, 0x00000000u, 0x00007c04u, 0x00007361u, 0x00000000u, 0x00000000u,
+          0x000000fcu, 0x000000bcu, 0x00000001u, 0x00003033u, 0x0002f03fu, 0x0002f03fu, 0x04221e13u,
+          0x00000000u, 0x0000004au, 0x00000000u, 0x00018009u, 0x00000012u}},
+        {"VC-1 B top field",
+         2u,
+         0u,
+         1u,
+         0u,
+         1u,
+         1u,
+         {.sequence_fields.bits = {.profile = 3, .overlap = 1},
+          .entrypoint_fields.bits.loopfilter = 1,
+          .range_mapping_fields.bits = {.luma_flag = 1, .luma = 7},
+          .b_picture_fraction = 10,
+          .rounding_control = 1,
+          .picture_fields.bits = {.picture_type = 4,
+                                  .frame_coding_mode = 2,
+                                  .top_field_first = 1,
+                                  .is_first_field = 1},
+          .raw_coding.flags.skip_mb = 1,
+          .bitplane_present.flags = {.bp_direct_mb = 1, .bp_forward_mb = 1},
+          .reference_fields.bits = {.reference_distance_flag = 1, .reference_distance = 9},
+          .mv_fields.bits = {.mv_mode = VAMvMode1MvHalfPelBilinear, .mv_mode2 = VAMvMode1MvHalfPel},
+          .pic_quantizer_fields.bits = {.dquant = 3,
+                                        .quantizer = 1,
+                                        .half_qp = 1,
+                                        .pic_quantizer_scale = 5,
+                                        .pic_quantizer_type = 1,
+                                        .dq_frame = 1,
+                                        .dq_sb_edge = 2,
+                                        .dq_db_edge = 3,
+                                        .alt_pic_quantizer = 6},
+          .transform_fields.bits = {.mb_level_transform_type_flag = 1,
+                                    .frame_level_transform_type = 3,
+                                    .transform_ac_codingset_idx1 = 1}},
+         {0x00000000u, 0x0018102bu, 0x14215d40u, 0x02e5e604u, 0x00fc00bcu, 0x42428000u, 0x00000000u,
+          0x00000001u, 0x00000003u, 0x00000020u, 0x00003d57u, 0x00006532u, 0x00000107u, 0x000000d7u,
+          0x000000fcu, 0x000000bcu, 0x00000001u, 0x00002485u, 0x0002f03fu, 0x0003f03fu, 0x04221c05u,
+          0x00000000u, 0x0000000fu, 0x00000000u, 0x00404002u, 0x00000012u}},
+        {"VC-1 P second field",
+         0u,
+         1u,
+         3u,
+         0u,
+         1u,
+         0u,
+         {.sequence_fields.bits = {.profile = 3, .overlap = 1},
+          .entrypoint_fields.bits.loopfilter = 1,
+          .fast_uvmc_flag = 1,
+          .range_mapping_fields.bits = {.luma_flag = 1, .luma = 1, .chroma = 6},
+          .rounding_control = 1,
+          .picture_fields.bits = {.picture_type = 3, .frame_coding_mode = 2},
+          .reference_fields.bits = {.reference_distance_flag = 1, .reference_distance = 3},
+          .mv_fields.bits = {.mv_mode = VAMvModeMixedMv,
+                             .mv_mode2 = VAMvMode1MvHalfPelBilinear,
+                             .extended_mv_flag = 1,
+                             .extended_mv_range = 1,
+                             .extended_dmv_flag = 1,
+                             .extended_dmv_range = 2},
+          .pic_quantizer_fields.bits = {.dquant = 1,
+                                        .quantizer = 1,
+                                        .pic_quantizer_scale = 3,
+                                        .dq_profile = 3,
+                                        .dq_sb_edge = 1,
+                                        .dq_db_edge = 2,
+                                        .dq_binary_level = 1,
+                                        .alt_pic_quantizer = 17},
+          .transform_fields.bits.frame_level_transform_type = 1},
+         {0x00000000u, 0x00181007u, 0x00032401u, 0x016311e0u, 0x40fc00bcu, 0x00c48000u, 0x0000000eu,
+          0x00000001u, 0x00000003u, 0x0000002bu, 0x00001a07u, 0x00014369u, 0x00000000u, 0x00000000u,
+          0x000000fcu, 0x000000bcu, 0x00000000u, 0x00002189u, 0x0002f03fu, 0x0003f03fu, 0x04221c03u,
+          0x00000000u, 0x00000069u, 0x00000000u, 0x0041c001u, 0x00000012u}},
+        {"VC-1 B frame",
+         2u,
+         0u,
+         1u,
+         0u,
+         1u,
+         1u,
+         {.sequence_fields.bits.profile = 3,
+          .range_mapping_fields.bits = {.chroma_flag = 1, .chroma = 3},
+          .b_picture_fraction = 17,
+          .picture_fields.bits.picture_type = 2,
+          .raw_coding.flags.forward_mb = 1,
+          .bitplane_present.flags.bp_direct_mb = 1,
+          .reference_fields.bits = {.num_reference_pictures = 1,
+                                    .reference_field_pic_indicator = 1},
+          .mv_fields.bits.mv_mode2 = VAMvMode1MvHalfPelBilinear,
+          .pic_quantizer_fields.bits = {.quantizer = 1, .pic_quantizer_scale = 12},
+          .transform_fields.bits = {.frame_level_transform_type = 2,
+                                    .transform_ac_codingset_idx1 = 2}},
+         {0x00000000u, 0x00182028u, 0x04802a20u, 0x000c0018u, 0x00fc00bcu, 0x40318000u, 0x00000000u,
+          0x00000002u, 0x00000003u, 0x0000002cu, 0x00001488u, 0x00004c0au, 0x00000000u, 0x00000020u,
+          0x000000fcu, 0x000000bcu, 0x00000001u, 0x00001063u, 0x0002f03fu, 0x0002f03fu, 0x0422100cu,
+          0x00000000u, 0x000000b0u, 0x00000000u, 0x0001000au, 0x00000012u}},
+        {"VC-1 I frame",
+         2u,
+         3u,
+         3u,
+         2u,
+         2u,
+         2u,
+         {.sequence_fields.bits = {.profile = 3, .overlap = 1},
+          .conditional_overlap_flag = 2,
+          .range_mapping_fields.bits = {.chroma_flag = 1, .chroma = 5},
+          .raw_coding.flags.field_tx = 1,
+          .bitplane_present.flags = {.bp_ac_pred = 1, .bp_overflags = 1},
+          .pic_quantizer_fields.bits = {.quantizer = 1, .pic_quantizer_scale = 6},
+          .transform_fields.bits = {.mb_level_transform_type_flag = 1,
+                                    .frame_level_transform_type = 3,
+                                    .transform_ac_codingset_idx1 = 1,
+                                    .transform_ac_codingset_idx2 = 2}},
+         {0x00000000u, 0x00182040u, 0x1840000cu, 0x00060006u, 0x00fc00bcu, 0x40018000u, 0x00000000u,
+          0x00000002u, 0x00000003u, 0x00000000u, 0x00004400u, 0x00004600u, 0x00000000u, 0x00000000u,
+          0x000000fcu, 0x000000bcu, 0x00000002u, 0x00004003u, 0x0002f03fu, 0x0002f03fu, 0x04221706u,
+          0x00000000u, 0x000000d0u, 0x00000000u, 0x00010008u, 0x00000012u}},
+        {"VC-1 P field, intensity",
+         1u,
+         0u,
+         3u,
+         1u,
+         0u,
+         0u,
+         {.sequence_fields.bits.profile = 3,
+          .luma_scale = 0x35,
+          .luma_shift = 0x0f,
+          .luma_scale2 = 0x1e,
+          .luma_shift2 = 0x2d,
+          .picture_fields.bits = {.picture_type = 3,
+                                  .frame_coding_mode = 2,
+                                  .top_field_first = 1,
+                                  .is_first_field = 1},
+          .reference_fields.bits = {.reference_distance_flag = 1, .reference_distance = 16},
+          .mv_fields.bits = {.mv_mode = VAMvModeIntensityCompensation,
+                             .mv_mode2 = VAMvMode1MvHalfPelBilinear},
+          .pic_quantizer_fields.bits = {.quantizer = 1, .pic_quantizer_scale = 9}},
+         {0x00000000u, 0x00181007u, 0x00042000u, 0x00090010u, 0x40fc00bcu, 0x44028000u, 0x00000000u,
+          0x00000001u, 0x00000003u, 0x0000003cu, 0x00000406u, 0x00004989u, 0x00000000u, 0x00000000u,
+          0x000000fcu, 0x000000bcu, 0x00000000u, 0x00002805u, 0x0002f03fu, 0x0003f03fu, 0x04221809u,
+          0x00b5e3f5u, 0x00000000u, 0x00000000u, 0x00060001u, 0x00000012u}},
+        {"VC-1 Main P frame",
+         2u,
+         0u,
+         3u,
+         2u,
+         0u,
+         1u,
+         {.sequence_fields.bits = {.profile = 1, .rangered = 1},
+          .entrypoint_fields.bits.loopfilter = 1,
+          .range_reduction_frame = 1,
+          .luma_scale = 0x2a,
+          .luma_shift = 0x11,
+          .picture_fields.bits.picture_type = 1,
+          .mv_fields.bits.mv_mode = VAMvModeIntensityCompensation,
+          .pic_quantizer_fields.bits = {.dquant = 1,
+                                        .quantizer = 1,
+                                        .pic_quantizer_scale = 31,
+                                        .dq_profile = 2,
+                                        .dq_sb_edge = 1,
+                                        .dq_db_edge = 2},
+          .transform_fields.bits = {.variable_sized_transform_flag = 1,
+                                    .mb_level_transform_type_flag = 1}},
+         {0x00000002u, 0x00182024u, 0x00041000u, 0x017f0090u, 0x40fc00bcu, 0x40010000u, 0x00000000u,
+          0x00000002u, 0x00000003u, 0x0000003cu, 0x00000400u, 0x00005f81u, 0x00000000u, 0x00000000u,
+          0x000000fcu, 0x000000bcu, 0x00000001u, 0x00000002u, 0x0002f03fu, 0x0002f03fu, 0x0412101fu,
+          0x0000046au, 0x00000000u, 0x00000000u, 0x000f4009u, 0x0000000au}},
+    };
+    struct mock_hw hw;
+    struct VADriverContext ctx;
+    struct VADriverVTable vt;
+    VASurfaceID s[4];
+    VAContextID vactx = VA_INVALID_ID;
+    struct pb_va_driver *drv = pack_open(&hw, &ctx, &vt, VAProfileVC1Advanced, s, &vactx);
+    const uint8_t planes[6] = {0};
+
+    s[3] = VA_INVALID_SURFACE;
+    for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        VAPictureParameterBufferVC1 pic = cases[i].pic;
+        const VASliceParameterBufferVC1 sp = {
+            .slice_data_size = 64u,
+            .slice_data_flag = VA_SLICE_DATA_FLAG_ALL,
+            .macroblock_offset = 16u,
+            .slice_vertical_position = cases[i].row,
+        };
+        const uint32_t target = cases[i].target;
+        const VASurfaceID refs[3] = {s[target], s[cases[i].fwd < 3u ? cases[i].fwd : target],
+                                     s[cases[i].bwd < 3u ? cases[i].bwd : target]};
+        /* A second field's parameters follow its 8 macroblocks' in the next page. */
+        const uint32_t second = pic.picture_fields.bits.frame_coding_mode == 2u &&
+                                        !pic.picture_fields.bits.is_first_field
+                                    ? 4096u
+                                    : 0u;
+        if (pic.sequence_fields.bits.profile == 1u) {
+            VAConfigID cfg = VA_INVALID_ID;
+            CHECK(vt.vaDestroyContext(&ctx, vactx) == VA_STATUS_SUCCESS);
+            CHECK(vt.vaCreateConfig(&ctx, VAProfileVC1Main, VAEntrypointVLD, NULL, 0, &cfg) ==
+                  VA_STATUS_SUCCESS);
+            CHECK(vt.vaCreateContext(&ctx, cfg, 64, 64, 0, s, 3, &vactx) == VA_STATUS_SUCCESS);
+        }
+        pic.coded_width = 64;
+        pic.coded_height = 48;
+        pic.forward_reference_picture = s[cases[i].fwd];
+        pic.backward_reference_picture = s[cases[i].bwd];
+        pic.inloop_decoded_picture = VA_INVALID_SURFACE;
+        pack_decode(&hw, 16u, &ctx, vactx, s[target], &pic, sizeof(pic), &sp, sizeof(sp), 1u,
+                    VABitPlaneBufferType, planes, pic.bitplane_present.value ? sizeof(planes) : 0u);
+        pack_check(&hw, cases[i].name, regs, cases[i].want, WORDS);
+        if (!pic.picture_fields.bits.picture_type) { /* the I frame's VLC tables, copy by copy */
+            const struct pb_va_context *c = pack_context(drv, vactx);
+            const struct msvdx_vc1_vlc_pic vlc = {.pquant = 6, .acfrm = 1, .acfrm2 = 2};
+            struct msvdx_vc1_vlc_plan plan;
+            uint8_t cb[MSVDX_VC1_VLC_SLOTS];
+            CHECK(msvdx_vlc_vc1_select(&vlc, cb) && msvdx_vlc_vc1_plan(c->vc1_vlc, cb, &plan));
+            const uint8_t *cmd = cmd_find(&hw, MSVDX_CMD_SLLDMA) - 4u * plan.copy_count;
+            for (uint32_t n = 0; n < plan.copy_count; ++n)
+                check_dma(&hw, cmd + 4u * (n + 1u), c->vlc_bo.gpu_va + plan.copy[n].src * 2u,
+                          0x3000u + plan.copy[n].ram * 4u, plan.copy[n].words);
+        }
+        CHECK(cmd_reg(&hw, PACK_FE(0x0c18u)) == /* the bitplanes */
+              pack_ring_va(&hw, pack_context(drv, vactx)->vc1_bp_ring));
+        check_ref_bases(&hw, drv, refs, 3u, s[target]);
+        CHECK(cmd_reg(&hw, 0x0cecu) ==
+              pb_va_lookup_surface(drv, s[cases[i].col_cur])->colocated_bo.gpu_va + second);
+        CHECK(cmd_reg(&hw, 0x0cf8u) ==
+              pb_va_lookup_surface(drv, s[cases[i].col_ref])->colocated_bo.gpu_va + second);
+    }
+    pack_close(&hw, &ctx);
+}
+
+/* What a VC-1 picture takes from an earlier one: the intensity compensation of its anchor's fields,
+ * and in Main profile a reference with the other range reduction. */
+static void test_vc1_reference_packing(void)
+{
+    static const struct {
+        VAProfile profile;
+        uint8_t type, fcm; /* VA-API's */
+        bool first, intensity, rangered;
+        uint8_t target, fwd, bwd; /* surfaces; 3: none */
+        uint32_t want_scale;      /* 0x1034 */
+        uint32_t want_fields;     /* 0x1400 bits 27:24 */
+        uint32_t want_mode;       /* 0x1400 bits 21:17 */
+    } steps[] = {
+        /* A top-field-first pair with both fields compensated, its second field, and the second
+         * field of a B pair after it. */
+        {VAProfileVC1Advanced, 3u, 2u, true, true, false, 1u, 0u, 3u, 0u, 0u, 3u},
+        {VAProfileVC1Advanced, 3u, 2u, false, false, false, 1u, 0u, 3u,
+         (0x2du << 18) | (0x1eu << 12), 2u << 2, 0u},
+        {VAProfileVC1Advanced, 4u, 2u, false, false, false, 2u, 0u, 1u, (0x0fu << 6) | 0x35u, 1u,
+         0u},
+        {VAProfileVC1Main, 0u, 0u, true, false, true, 0u, 3u, 3u, 0u, 0u, 0u},
+        {VAProfileVC1Main, 1u, 0u, true, false, false, 1u, 0u, 3u, 0u, 0u, 2u << 2},
+        {VAProfileVC1Main, 2u, 0u, true, false, false, 2u, 0u, 1u, 0u, 0u, 2u << 2},
+        {VAProfileVC1Main, 1u, 0u, true, false, true, 0u, 1u, 3u, 0u, 0u, 1u << 2},
+        {VAProfileVC1Main, 2u, 0u, true, false, false, 2u, 1u, 0u, 0u, 0u, 1u << 2},
+    };
+    struct mock_hw hw;
+    struct VADriverContext ctx;
+    struct VADriverVTable vt;
+    VASurfaceID s[4];
+    VAContextID vactx = VA_INVALID_ID;
+
+    for (uint32_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        const VASliceParameterBufferVC1 sp = {
+            .slice_data_size = 64u,
+            .slice_data_flag = VA_SLICE_DATA_FLAG_ALL,
+            .macroblock_offset = 16u,
+        };
+        if (!i || steps[i].profile != steps[i - 1u].profile) {
+            if (i)
+                pack_close(&hw, &ctx);
+            (void)pack_open(&hw, &ctx, &vt, steps[i].profile, s, &vactx);
+            s[3] = VA_INVALID_SURFACE;
+        }
+        VAPictureParameterBufferVC1 pic = {
+            .forward_reference_picture = s[steps[i].fwd],
+            .backward_reference_picture = s[steps[i].bwd],
+            .inloop_decoded_picture = VA_INVALID_SURFACE,
+            .coded_width = 64,
+            .coded_height = 64,
+            .b_picture_fraction = 1,
+            .range_reduction_frame = steps[i].rangered,
+            .luma_scale = 0x35,
+            .luma_shift = 0x0f,
+            .luma_scale2 = 0x1e,
+            .luma_shift2 = 0x2d,
+        };
+        pic.sequence_fields.bits.profile = steps[i].profile == VAProfileVC1Main ? 1u : 3u;
+        pic.sequence_fields.bits.rangered = steps[i].profile == VAProfileVC1Main;
+        pic.picture_fields.bits.picture_type = steps[i].type & 7u;
+        pic.picture_fields.bits.frame_coding_mode = steps[i].fcm & 7u;
+        pic.picture_fields.bits.top_field_first = 1u;
+        pic.picture_fields.bits.is_first_field = steps[i].first;
+        pic.mv_fields.bits.mv_mode =
+            steps[i].intensity ? VAMvModeIntensityCompensation : VAMvMode1Mv;
+        pic.mv_fields.bits.mv_mode2 = VAMvMode1Mv;
+        pic.pic_quantizer_fields.bits.pic_quantizer_scale = 4u;
+        pack_decode(&hw, 16u, &ctx, vactx, s[steps[i].target], &pic, sizeof(pic), &sp, sizeof(sp),
+                    1u, VABitPlaneBufferType, NULL, 0u);
+        CHECK(cmd_reg(&hw, 0x1034u) == steps[i].want_scale);
+        CHECK(((cmd_reg(&hw, 0x1400u) >> 24) & 15u) == steps[i].want_fields);
+        CHECK(((cmd_reg(&hw, 0x1400u) >> 17) & 31u) == steps[i].want_mode);
+    }
+    pack_close(&hw, &ctx);
+}
+
 int main(void)
 {
     test_stride_buckets();
@@ -8349,7 +9543,7 @@ int main(void)
     test_h264_scaling_lists();
     test_h264_stable_dpb_slots();
     test_h264_dynamic_pool();
-    test_h264_many_slices(0u, 0u);
+    test_h264_many_slices(POULSBACK_VIDEO_SUBMIT_MAX_MSGS, POULSBACK_VIDEO_SUBMIT_MAX_CMD_BYTES);
     test_h264_many_slices(1024u, PB_VA_CMDBUF_MAX_BYTES);
     test_h264_many_slices(1024u, 200000u);
     test_mpeg2_interlaced_rows();
@@ -8366,6 +9560,12 @@ int main(void)
     test_vc1_field_b_ic((25u << 6) | 20u, 2u, true);
     test_vc1_field_b_ic(0u, 2u, true);
     test_vc1_field_b_ic(32u, 2u, true);
+    test_mpeg2_packing();
+    test_mpeg4_packing();
+    test_h264_packing();
+    test_h264_b_packing();
+    test_vc1_packing();
+    test_vc1_reference_packing();
     test_zero_alloc_ring_staging();
     test_multithread_va_safety();
     test_copyback_threads();

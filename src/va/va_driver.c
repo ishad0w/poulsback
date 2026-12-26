@@ -5,7 +5,9 @@
 
 #include "msvdx_regs.h"
 #include "msvdx_vlc_vc1.h"
+#include "poulsback_refuse.h"
 #include "poulsback_va.h"
+#include "poulsback_video_uapi.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,10 +15,6 @@
 #include <time.h>
 #include <va/va_drmcommon.h>
 #include <va/va_version.h>
-
-/* secure_getenv: a setuid or setgid process takes none of the switches (glibc and musl declare it
- * only under _GNU_SOURCE). */
-char *secure_getenv(const char *name);
 
 #define PB_VA_INIT_SYM_RAW(maj, min) __vaDriverInit_##maj##_##min
 #define PB_VA_INIT_SYM(maj, min) PB_VA_INIT_SYM_RAW(maj, min)
@@ -32,10 +30,10 @@ struct stride_bucket {
 /* No 1280 bucket, although the GMA 600 kernel offers ROW_STRIDE mode 2: at that stride its decoder
  * predicts the last macroblock column of an MBAFF picture wrongly (HW-MSVDX-009). */
 static const struct stride_bucket stride_buckets[] = {
-    {512u, 4u, PB_VA_STRIDE_512},
-    {1024u, 5u, PB_VA_STRIDE_1024},
-    {2048u, 6u, PB_VA_STRIDE_2048},
-    {4096u, 7u, PB_VA_STRIDE_4096},
+    {512u, 4u, POULSBACK_VIDEO_STRIDE_512},
+    {1024u, 5u, POULSBACK_VIDEO_STRIDE_1024},
+    {2048u, 6u, POULSBACK_VIDEO_STRIDE_2048},
+    {4096u, 7u, POULSBACK_VIDEO_STRIDE_4096},
 };
 
 void *pb_va_table_lookup(void *base, size_t elem_size, uint32_t limit, uint32_t tag, uint32_t id)
@@ -844,7 +842,6 @@ static VAStatus measure_picture_bs(struct pb_va_driver *drv, const struct pb_va_
         struct pb_va_buffer *bp = pb_va_lookup_buffer(drv, c->bitplane_buf);
         if (!bp || bp->is_gpu_bo || !bp->cpu_data || !bp->alloc_bytes)
             return VA_STATUS_ERROR_INVALID_BUFFER;
-        need += ((uint64_t)bp->alloc_bytes + 63u) & ~UINT64_C(63);
     }
     for (p = 0; p < c->slice_pair_count; ++p) {
         struct pb_va_buffer *sp_buf = NULL, *sd_buf = NULL;
@@ -875,8 +872,8 @@ static void cmd_layout(uint32_t bytes, uint32_t max_msgs, struct msvdx_cmd_layou
     lay->msg_cap = eighth / MSVDX_RENDER_BYTES;
     if (lay->msg_cap > PB_VA_CMDBUF_MSG_CAP)
         lay->msg_cap = PB_VA_CMDBUF_MSG_CAP;
-    if (lay->msg_cap > (max_msgs ? max_msgs : PB_VA_SUBMIT_MSGS_FLOOR))
-        lay->msg_cap = max_msgs ? max_msgs : PB_VA_SUBMIT_MSGS_FLOOR;
+    if (lay->msg_cap > max_msgs)
+        lay->msg_cap = max_msgs;
 }
 
 /* The BO can be replaced at once: the kernel copied the last picture's commands inside its submit
@@ -891,14 +888,12 @@ static bool ensure_cmd_bo(struct pb_va_driver *drv, struct pb_va_context *c)
 }
 
 static bool init_pic_job(struct pb_va_driver *drv, struct pb_va_context *c,
-                         struct pb_va_surface *target, uint32_t bs_need, struct pb_va_pic_job *job,
-                         uint32_t *bs_off_out)
+                         struct pb_va_surface *target, uint32_t bs_need, struct pb_va_pic_job *job)
 {
     uint32_t slot = c->cmd_ring_idx % PB_VA_CMDBUF_RING_LEN;
     struct pb_va_bo *cmd_bo = &c->cmd_bo;
     struct pb_va_bo *bs_bo = &c->bs_ring[slot];
     struct msvdx_cmd_layout lay;
-    uint32_t bs_off = 0u;
     if (!ensure_cmd_bo(drv, c) || !cmd_bo->cpu)
         return false;
     if (!ensure_bs_ring_slot(drv, bs_bo, bs_need) || !bs_bo->cpu)
@@ -920,17 +915,8 @@ static bool init_pic_job(struct pb_va_driver *drv, struct pb_va_context *c,
         struct pb_va_buffer *bp = pb_va_lookup_buffer(drv, c->bitplane_buf);
         if (!bp || bp->is_gpu_bo || !bp->cpu_data || !bp->alloc_bytes)
             return false;
-        /* Another codec's bitplane goes into the bitstream ring, which each submission of a split
-         * picture stages alike; the VC-1 one is written by the first submission only
-         * (codec_vc1.c). */
-        if (profile_cap_bit(c->profile) == PB_VA_CAP_VC1) {
-            job->vc1_bp_data = bp->cpu_data;
-            job->vc1_bp_bytes = bp->alloc_bytes;
-        } else {
-            if (!stage_bs_bytes(bs_bo, &bs_off, bp->cpu_data, bp->alloc_bytes,
-                                &job->bitplane_gpu_va))
-                return false;
-        }
+        job->vc1_bp_data = bp->cpu_data;
+        job->vc1_bp_bytes = bp->alloc_bytes;
     }
     job->drv = drv;
     job->ctx = c;
@@ -938,7 +924,6 @@ static bool init_pic_job(struct pb_va_driver *drv, struct pb_va_context *c,
     job->cmd_bo = cmd_bo;
     job->bs_bo = bs_bo;
     job->ring_slot = slot;
-    *bs_off_out = bs_off;
     return true;
 }
 
@@ -1078,7 +1063,7 @@ static VAStatus build_codec_picture(struct pb_va_driver *drv, struct pb_va_conte
 
     memset(job, 0, sizeof(*job));
     *fit_out = 0u;
-    if (!init_pic_job(drv, c, target, bs_need, job, &bs_off)) {
+    if (!init_pic_job(drv, c, target, bs_need, job)) {
         ++drv->counters.refused_op;
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
     }
@@ -1181,13 +1166,11 @@ static VAStatus run_codec_picture(struct pb_va_driver *drv, struct pb_va_context
     struct pb_va_pic_job job;
     uint64_t state_buf[PB_VA_CODEC_STATE_BYTES / sizeof(uint64_t)];
     uint32_t msg_count = 0u, bs_need = 0u, first, limit, parts = 0u;
-    /* The kernel's max_cmd_bytes in whole pages, at most PB_VA_CMDBUF_MAX_BYTES. A kernel that
-     * reports none (0) or less gets the UAPI floor, which every kernel takes. */
+    /* The kernel's max_cmd_bytes in whole pages, at most PB_VA_CMDBUF_MAX_BYTES. */
     const uint32_t cmd_pages = drv->info.max_cmd_bytes & ~4095u;
-    const uint32_t cmd_max = cmd_pages > PB_VA_CMDBUF_MAX_BYTES ? PB_VA_CMDBUF_MAX_BYTES
-                             : cmd_pages < PB_VA_CMDBUF_MAX_BYTES_FLOOR
-                                 ? PB_VA_CMDBUF_MAX_BYTES_FLOOR
-                                 : cmd_pages;
+    const uint32_t cmd_max =
+        cmd_pages > PB_VA_CMDBUF_MAX_BYTES ? PB_VA_CMDBUF_MAX_BYTES : cmd_pages;
+    const uint32_t missing_refs = c->missing_refs;
     bool sent = false, checked = false;
     struct pb_va_submit req;
     VAStatus va_st;
@@ -1213,7 +1196,8 @@ static VAStatus run_codec_picture(struct pb_va_driver *drv, struct pb_va_context
      * once before the first is sent, so a refusal anywhere leaves the picture unsubmitted
      * (docs/internals/video/va-driver.md, "Submission and validation"). */
     for (first = 0u, limit = UINT32_MAX;;) {
-        uint32_t refused = drv->counters.refused_op, next = 0u, fit = 0u;
+        const uint32_t refused = drv->counters.refused_op, missing = c->missing_refs;
+        uint32_t next = 0u, fit = 0u;
         bool done = false;
         va_st = build_codec_picture(drv, c, target, codec, pic, iq, bs_need, first, limit, &job,
                                     state_buf, &msg_count, &next, &done, &fit);
@@ -1221,8 +1205,9 @@ static VAStatus run_codec_picture(struct pb_va_driver *drv, struct pb_va_context
             if (!job.w.full || (c->cmd_bytes >= cmd_max && !fit))
                 break;
             /* A layout that is too small is no refusal: double the command BO, and at its largest
-             * submit the slices that fit. */
+             * submit the slices that fit. The next build counts these slices again. */
             drv->counters.refused_op = refused;
+            c->missing_refs = missing;
             if (c->cmd_bytes < cmd_max) {
                 c->cmd_bytes = c->cmd_bytes < cmd_max / 2u ? c->cmd_bytes * 2u : cmd_max;
                 ++drv->counters.cmdbuf_grows;
@@ -1240,6 +1225,7 @@ static VAStatus run_codec_picture(struct pb_va_driver *drv, struct pb_va_context
             if (first) { /* built through: rebuild from the first slice, now sending */
                 first = 0u;
                 limit = UINT32_MAX;
+                c->missing_refs = missing_refs;
                 continue;
             }
         }
@@ -1440,7 +1426,7 @@ static int vc1_skip_copy_2d(struct pb_va_driver *drv, struct pb_va_surface *targ
     const struct pb_va_ops *ops = &drv->ops;
     struct pb_va_copy_2d copy;
     int rc;
-    if (drv->skip_2d_off || !target->shared_bo || !fwd->shared_bo)
+    if (drv->skip_2d_off)
         return 1;
     if (!ops->bo_view_2d || !ops->context_2d_create || !ops->copy_2d) {
         drv->skip_2d_off = true;
@@ -1532,9 +1518,9 @@ static VAStatus vc1_skip_copy_cpu(struct pb_va_driver *drv, struct pb_va_surface
     if (!drv->ops.probe_info(drv->ops.user, drv->drm_fd, &info) || !info.present || !info.fw_ready)
         return VA_STATUS_ERROR_DECODING_ERROR;
     /* Asked again after the waits: MSVDX may still write the target after its failed decode. */
-    if (target->reset_wait && !target->retained)
-        pb_va_surface_reset_probe(drv, target, false);
-    if (target->retained || target->reset_wait)
+    if (target->shared_bo->reset_wait && !target->shared_bo->retained)
+        pb_va_reset_probe(drv, target->shared_bo, false);
+    if (target->shared_bo->retained || target->shared_bo->reset_wait)
         return VA_STATUS_ERROR_SURFACE_BUSY;
     if (fwd->colocated_bo.handle)
         memcpy(col->cpu, fwd->colocated_bo.cpu, fwd->colocated_bo.size);
@@ -1565,9 +1551,9 @@ static VAStatus run_vc1_skip_picture(struct pb_va_driver *drv, struct pb_va_surf
         return VA_STATUS_ERROR_INVALID_SURFACE;
     }
     /* MSVDX may still write a target whose decode failed. */
-    if (target->reset_wait && !target->retained)
-        pb_va_surface_reset_probe(drv, target, false);
-    if (target->retained || target->reset_wait) {
+    if (target->shared_bo->reset_wait && !target->shared_bo->retained)
+        pb_va_reset_probe(drv, target->shared_bo, false);
+    if (target->shared_bo->retained || target->shared_bo->reset_wait) {
         status = VA_STATUS_ERROR_SURFACE_BUSY;
         goto refuse;
     }
@@ -1689,9 +1675,9 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID context_id)
             goto done;
         target = pb_va_lookup_surface(drv, c->target_surface);
     }
-    if (target &&
-        (target->overlay_shown || target->retained || drv->overlay.sending == c->target_surface ||
-         (c->vpp && (target->submitted || target->reset_wait)))) {
+    if (target && (target->overlay_shown || target->shared_bo->retained ||
+                   drv->overlay.sending == c->target_surface ||
+                   (c->vpp && (target->submitted || target->shared_bo->reset_wait)))) {
         const uint64_t waited = pb_va_time_start(drv);
         const VAStatus wst = pb_va_surface_writable_locked(
             drv, c->target_surface, c->vpp ? PB_VA_WRITER_GPU : PB_VA_WRITER_DECODE,
@@ -1889,6 +1875,16 @@ static VAStatus pb_terminate(VADriverContextP ctx)
                 "failed %u (%s); skipped VC-1 pictures copied by the 2D core %u, by the CPU %u\n",
                 drv->counters.read_2d, drv->counters.read_2d_refused, drv->counters.read_2d_failed,
                 drv->read_2d ? "on" : "off", drv->counters.vc1_skip_2d, drv->counters.vc1_skip_cpu);
+    if (drv->trace) {
+        const struct pb_va_counters *n = &drv->counters;
+        fprintf(stderr,
+                "poulsback trace: VA refusals: profile %u, size %u, format %u, operation %u, "
+                "MPEG-4 packets %u, MPEG-4 GMC %u; command buffer grown %u, extra submissions %u, "
+                "video processing jobs %u\n",
+                n->refused_profile, n->refused_dims, n->refused_format, n->refused_op,
+                n->refused_mpeg4_packets, n->refused_mpeg4_gmc, n->cmdbuf_grows, n->picture_splits,
+                n->vpp_jobs);
+    }
     pb_va_x11_release(drv);
     free(drv->spare_cpu);
     pb_va_stage_free(drv, &drv->spare_stage);
@@ -1933,7 +1929,10 @@ VAStatus pb_va_init_with_ops(VADriverContextP ctx, int drm_fd, const struct pb_v
     if (!ops->probe_info(ops->user, drm_fd, &info) || !info.present || !info.fw_ready ||
         !info.stride_mask) {
         if (ctx->error_callback)
-            ctx->error_callback(ctx, "poulsback: MSVDX device or firmware unavailable\n");
+            ctx->error_callback(
+                ctx, info.old_kernel
+                         ? "poulsback: the kernel module is older than this driver; update it\n"
+                         : "poulsback: MSVDX device or firmware unavailable\n");
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
     drv = (struct pb_va_driver *)calloc(1u, sizeof(*drv));
@@ -1955,8 +1954,8 @@ VAStatus pb_va_init_with_ops(VADriverContextP ctx, int drm_fd, const struct pb_v
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
     }
     drv->drm_fd = drm_fd;
-    const char *trace = secure_getenv("POULSBACK_TRACE");
-    drv->trace = trace && *trace && *trace != '0';
+    int trace = -1; /* read again for each display */
+    drv->trace = poulsback_env_on("POULSBACK_TRACE", &trace);
     drv->ops = *ops;
     drv->info = info;
     drv->read_2d = pb_va_read_2d_default(secure_getenv("POULSBACK_VA_READBACK"));
