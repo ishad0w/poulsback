@@ -58,7 +58,7 @@ MODULE_PARM_DESC(debug, "Debug categories, root-writable at runtime: 0x1 core (e
 			"dmesg (rate-limited), 0x40 run metrics (debugfs poulsback/metrics; "
 			"error-site counts stay on), 0x80 spm (each partial render's region "
 			"tails in dmesg)");
-/* The package build alone defines it, from its release id (docs/development/building.md). */
+/* Not every build gives a version: docs/development/building.md#module-version. */
 #ifdef POULSBACK_RELEASE
 MODULE_VERSION(POULSBACK_RELEASE);
 #endif

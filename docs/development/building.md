@@ -361,7 +361,15 @@ from the release id that every package's version carries in its own grammar, and
 `release` in its receipts. `modinfo -F version poulsback` and `/sys/module/poulsback/version` show
 it. The commit is in the packaged kernel's release (`uname -r`).
 
-A module from any other build has no version, so identical inputs give an identical module.
+`tools/build-kernel.py`, run by hand in a Git checkout, gives the module the version `git-<commit>`
+(the commit's first eight digits), for example `git-0123abcd`, so that a report about it names its
+source. `-changed` follows when a file that goes into the build differs from that commit: a module
+source, the series' patch or configuration, or the builder itself. The build report records it as
+`module_version`. `--no-module-version` leaves it out, to compare the modules of two commits.
+
+Any other module has no version: one built outside a Git checkout, as in the
+[reference container](#reference-kernel-container), or by a tool that loads the builder without
+naming one, as `make check` and `make check-kernel` do. The program says so when it finds no commit.
 
 This checks a candidate:
 
