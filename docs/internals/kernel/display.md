@@ -1234,7 +1234,9 @@ swap and stored by its tail, under every modeset lock.
 
 **Vblank count.** gma500's vblank counter counts vblank starts: the raw frame counter plus one
 from the start of line `vblank_start - 1` of one `FRAMEPIXEL` read
-(`poulsback_display_vblank.h`), so the vblank interrupt and every other reader see one count.
+(`poulsback_display_vblank.h`), so the vblank interrupt and every other reader see one count. On Tunnel
+Creek's pipe B the count goes on only past the pixel at which that counter waits for the vblank
+(HW-TNC-012).
 
 **The flip event.** The flip event is DRM's, for the count read right after the store and armed
 after the tail (`drm_crtc_arm_vblank_event`).

@@ -294,6 +294,17 @@ VC-1 give case by case the results of the other two chips, and H.264 at 1920x108
 frames per second when nothing is shown. Without an overlay plane (HW-TNC-004) the 3D engine draws the
 picture: about 38 ms for a window of 1920x1080, too long for 30 frames per second there.
 
+<a id="hw-tnc-012"></a>**HW-TNC-012, the pixel counter of pipe B.** On `4108` the count in pipe B's
+`FRAMEPIXEL` runs at 200 MHz, not at the mode's dot clock, in units of the pipe's `HTOTAL`. It is through
+the frame early (after 5.4 ms of 16.7 at 1024x768), stops at the hsync start of the line before the
+vblank, and goes on when the vblank starts. The driver's vblank count
+([HW-DISP-004](../re/register.md#hw-disp-004)) therefore advances there only past that pixel, not at the
+start of the line: otherwise a flip stored during the wait gets its event a frame late. The base latches no
+earlier than the counter goes on: of some 2,570 flips aimed at that moment, 256 were stored in the last 20
+microseconds before it, and no recorded picture shows a replaced buffer after its event. A time stamp
+that is read outside the interrupt can still be wrong, by calculation by up to about 11 ms at 1024x768,
+since the position does not run with the time. Measured on one board at 1024x768; the wait was read once at 1920x1080.
+
 Not yet known: whether a driver-owned GTT root sticks, how a panel takes the LVDS words, and a
 monitor's EDID through the receiver (the one capture device tried gave none). A panel without EDID, VBT
 or GCT mode needs an EDID file named on the kernel command line, and the LPC bridge's GPIO base set

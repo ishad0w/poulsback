@@ -8057,7 +8057,7 @@
  
  	reg_val = REG_READ(pipeconf_reg);
  
-@@ -488,16 +503,22 @@
+@@ -488,16 +503,24 @@
  	do {
  		high1 = ((REG_READ(high_frame) & PIPE_FRAME_HIGH_MASK) >>
  			 PIPE_FRAME_HIGH_SHIFT);
@@ -8070,10 +8070,12 @@
  
 -	count = (high1 << 8) | low;
 +	/* Count vblank starts, as the vblank interrupt sees them: the raw
-+	 * frame counter increments at the start of active (HW-DISP-004). */
++	 * frame counter increments at the start of active (HW-DISP-004); on
++	 * Tunnel Creek's pipe B from past the pixel it waits at (HW-TNC-012). */
 +	count = poulsback_display_vblank_count(
 +		(high1 << 8) | (low & PIPE_FRAME_LOW_MASK) >> PIPE_FRAME_LOW_SHIFT,
-+		low & PIPE_PIXEL_MASK, REG_READ(map->htotal), REG_READ(map->vblank));
++		low & PIPE_PIXEL_MASK, REG_READ(map->htotal), REG_READ(map->vblank),
++		IS_TNC(dev) && pipe ? (REG_READ(map->hsync) & 0x1fff) + 1 : 0);
 +	dev_priv->poulsback_vblank_count[pipe] = count;
  
  err_gma_power_end:

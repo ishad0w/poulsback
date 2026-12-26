@@ -37,7 +37,7 @@ typedef int64_t ktime_t;
 #define _PSB_VSYNC_PIPEB_FLAG (1U << 5)
 #define min(a, b) ((a) < (b) ? (a) : (b))
 struct psb_offset {
-    u32 htotal, vblank;
+    u32 htotal, vblank, hsync;
 };
 struct drm_device {
     void *dev;
@@ -61,8 +61,9 @@ struct drm_display_mode {
 static struct drm_psb_private owner;
 static u32 regs[64];
 static unsigned int reads, writes, refs;
-static bool seal_on_lock, reconcile, oaktrail;
+static bool seal_on_lock, reconcile, oaktrail, tunnel_creek;
 #define IS_MRST(dev) ((void)(dev), oaktrail)
+#define IS_TNC(dev) ((void)(dev), tunnel_creek)
 static struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 {
     assert(dev == &owner.dev);
@@ -148,7 +149,7 @@ int main(void)
     unsigned int before;
     u32 count;
     owner.dev.num_crtcs = 2;
-    owner.regmap[0] = (struct psb_offset){30, 31};
+    owner.regmap[0] = (struct psb_offset){30, 31, 34};
     regs[PIPEACONF] = PIPEACONF_ENABLE;
     regs[PIPEAFRAMEHIGH] = 1;
     /* 1024x600 in 1200x624: the count goes on one line before the vblank starts. */
@@ -184,7 +185,7 @@ int main(void)
     assert(gma_crtc_enable_vblank(&c) == 0 && !refs);
     /* Pipe B counts by its own registers: 1280x720 in 1650x750, one pixel before its count goes on
      * and past the pixel where pipe A's does. */
-    owner.regmap[1] = (struct psb_offset){32, 33};
+    owner.regmap[1] = (struct psb_offset){32, 33, 35};
     regs[owner.regmap[1].htotal] = (1650 - 1) << 16 | (1280 - 1);
     regs[owner.regmap[1].vblank] = (750 - 1) << 16 | (720 - 1);
     regs[PIPEBFRAMEHIGH] = 2;
@@ -193,6 +194,28 @@ int main(void)
     c.index = c.pipe = 1;
     regs[PIPEBCONF] = PIPEACONF_ENABLE;
     assert(gma_crtc_get_vblank_counter(&c) == 515 && !refs);
+    /* On every other chip the count goes on at the start of that line. */
+    regs[owner.regmap[0].hsync] = regs[owner.regmap[1].hsync] = 1429U << 16 | (1390 - 1);
+    regs[PIPEBFRAMEPIXEL]++;
+    assert(gma_crtc_get_vblank_counter(&c) == 516 && !refs);
+    /* HW-TNC-012: Tunnel Creek's pipe B waits for the vblank at the hsync start of that line, which
+     * is still the frame before for both readers; its pipe A has no such place. */
+    struct drm_display_mode hd = {1650, 750, 720, 750};
+    tunnel_creek = true;
+    regs[PIPEBFRAMEPIXEL] = 0x03000000 | (719 * 1650 + 1389);
+    assert(gma_crtc_get_vblank_counter(&c) == 515);
+    assert(psb_intel_crtc_get_scanout_position(&c, false, &v, &h, NULL, NULL, &hd) && v == 719);
+    regs[PIPEBFRAMEPIXEL]++;
+    assert(gma_crtc_get_vblank_counter(&c) == 516);
+    assert(psb_intel_crtc_get_scanout_position(&c, false, &v, &h, NULL, NULL, &hd) && v < 0);
+    struct drm_display_mode panel = {1200, 624, 600, 624};
+    c.index = c.pipe = 0;
+    assert(regs[PIPEAFRAMEPIXEL] == (0x02000000 | 599 * 1200));
+    assert(gma_crtc_get_vblank_counter(&c) == 259 && !refs);
+    assert(psb_intel_crtc_get_scanout_position(&c, false, &v, &h, NULL, NULL, &panel) && v < 0);
+    tunnel_creek = false;
+    assert(gma_crtc_get_vblank_counter(&c) == 259 && !refs);
+    c.index = c.pipe = 1;
     for (int chip = 0; chip < 2; chip++) {
         oaktrail = chip;
         assert(gma_crtc_enable_vblank(&c) == 0);

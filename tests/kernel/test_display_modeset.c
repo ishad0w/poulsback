@@ -8884,9 +8884,9 @@ static void scanout_at(const char *name, u32 conf, u32 pixel, bool clocks,
            : stime > 0 && etime == stime + 1000 ? "in order"
                                                 : "wrong");
     if (ok) {
-        u32 count = poulsback_display_vblank_count(5, pixel, ((width - 1) << 16) | (1280 - 1),
-                                                   ((mode->crtc_vblank_end - 1) << 16) |
-                                                       (mode->crtc_vblank_start - 1));
+        u32 count = poulsback_display_vblank_count(
+            5, pixel, ((width - 1) << 16) | (1280 - 1),
+            ((mode->crtc_vblank_end - 1) << 16) | (mode->crtc_vblank_start - 1), 0);
         bool in_vblank = vpos < 0 || hpos < 0;
         if ((count == 6) != (pixel >= (u32)(mode->crtc_vblank_start - 1) * width) ||
             (count == 6) != in_vblank)

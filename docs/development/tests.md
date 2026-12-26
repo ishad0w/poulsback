@@ -300,7 +300,8 @@ including live BAR faults, cached IRQ sealing and the cursor fast path.
 The source-bound vblank fixture covers:
 
 - a timer disable during the IRQ seal;
-- the count going on one line before the vblank starts, from the pipe's own HTOTAL and VBLANK;
+- the count going on one line before the vblank starts, from the pipe's own HTOTAL and VBLANK, and on
+  Tunnel Creek's pipe B alone past the pixel in that line at which its counter waits;
 - a nonzero cached counter;
 - replay only after live mapping validation;
 - retained IRQ ownership on inaccessible HOLD.
