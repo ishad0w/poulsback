@@ -21,25 +21,24 @@ extern "C" {
 #define POULSBACK_VIDEO_CAP_FW_READY (1U << 1)
 #define POULSBACK_VIDEO_CAP_WEDGED (1U << 2)
 #define POULSBACK_VIDEO_CAP_STRIDE_1280 (1U << 3)
-/* With FW_READY: the CODEC_* bits name the codecs the booted firmware decodes
- * (the built-in firmware: all four). A
- * kernel that does not set CAP_CODECS decodes all four. */
+/* Set with FW_READY: the CODEC_* bits name the codecs the booted firmware decodes
+ * (the built-in firmware: all four). */
 #define POULSBACK_VIDEO_CAP_CODECS (1U << 4)
-/* The kernel reports reset_gen and CAP_RETAINED (a kernel without this bit leaves both zero). */
+/* The kernel reports reset_gen and CAP_RETAINED. Always set. */
 #define POULSBACK_VIDEO_CAP_RESET_GEN (1U << 5)
 /* A failed picture's buffers are still owned by the decoder: MSVDX may still write them until
  * the next reset or suspend, which increments reset_gen (a HOLD keeps them for good). */
 #define POULSBACK_VIDEO_CAP_RETAINED (1U << 6)
 /* The kernel reports max_msgs and max_cmd_bytes, the most render messages and command BO bytes
- * one submit may carry; a kernel without this bit takes POULSBACK_VIDEO_SUBMIT_MAX_MSGS and
- * POULSBACK_VIDEO_SUBMIT_MAX_CMD_BYTES and leaves both zero. */
+ * one submit may carry. Always set. */
 #define POULSBACK_VIDEO_CAP_SUBMIT_LIMITS (1U << 7)
 #define POULSBACK_VIDEO_CAP_CODEC_MPEG2 (1U << 8)
 #define POULSBACK_VIDEO_CAP_CODEC_H264 (1U << 9)
 #define POULSBACK_VIDEO_CAP_CODEC_MPEG4 (1U << 10)
 #define POULSBACK_VIDEO_CAP_CODEC_VC1 (1U << 11)
 
-/* Supported linear NV12 stride buckets in poulsback_video_info.stride_mask. */
+/* Supported linear NV12 stride buckets in poulsback_video_info.stride_mask. At 1280, H.264
+ * MBAFF pictures decode with a wrong last macroblock column: give them another stride. */
 #define POULSBACK_VIDEO_STRIDE_512 (1U << 0)
 #define POULSBACK_VIDEO_STRIDE_1024 (1U << 1)
 #define POULSBACK_VIDEO_STRIDE_2048 (1U << 2)
@@ -48,7 +47,7 @@ extern "C" {
 
 /* Query MSVDX availability, hardware revision, supported stride buckets and
  * telemetry counters. Read-only; every field but abi must be zero on input.
- * reset_gen (with CAP_RESET_GEN): increments, wrapping, with every completed
+ * reset_gen: increments, wrapping, with every completed
  * reset, reload or suspend, which releases a failed picture's retained buffers;
  * a userspace that saw CAP_RETAINED may write those buffers again once
  * reset_gen differs from the value read then (never while CAP_WEDGED). */
@@ -57,7 +56,7 @@ struct poulsback_video_info {
     __u32 core_id, core_rev, stride_mask, failed_count;
     __u64 busy_ns;
     __u32 reset_gen;
-    __u32 max_msgs, max_cmd_bytes; /* with CAP_SUBMIT_LIMITS, else 0 */
+    __u32 max_msgs, max_cmd_bytes;
     __u32 reserved[1];
 };
 
@@ -72,10 +71,10 @@ struct poulsback_video_info {
  * reserved) in a kernel page. out_syncobj signals at hardware completion, with
  * an error when the job failed or the decoder entered HOLD. */
 #define POULSBACK_VIDEO_BO_WRITE 1U
-/* Every kernel takes POULSBACK_VIDEO_SUBMIT_MAX_MSGS render messages and a command BO of
- * POULSBACK_VIDEO_SUBMIT_MAX_CMD_BYTES in one submit; one that sets CAP_SUBMIT_LIMITS takes
- * VIDEO_INFO.max_msgs and max_cmd_bytes (the _LARGE values here), so that a picture of many
- * slices goes in one submission. msg_bytes is always msg_count render messages. */
+/* One submit takes VIDEO_INFO.max_msgs render messages and a command BO of max_cmd_bytes (the
+ * _LARGE values here), so that a picture of many slices goes in one submission; never less than
+ * POULSBACK_VIDEO_SUBMIT_MAX_MSGS and POULSBACK_VIDEO_SUBMIT_MAX_CMD_BYTES. msg_bytes is always
+ * msg_count render messages. */
 #define POULSBACK_VIDEO_SUBMIT_MAX_MSGS 128U
 /* msg_bytes of POULSBACK_VIDEO_SUBMIT_MAX_MSGS messages: the bound that clients built against
  * it use. */

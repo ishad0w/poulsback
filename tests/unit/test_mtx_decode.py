@@ -8,7 +8,6 @@ import contextlib
 import importlib.util
 import io
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
@@ -33,11 +32,6 @@ def _run_cli(argv):
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = mtx_dec.main(argv)
     return rc, out.getvalue(), err.getvalue()
-
-
-def _container_bytes(image):
-    words = check_fw.container_words(image)
-    return b"".join(w.to_bytes(4, "little") for w in words)
 
 
 class SharedTableTests(unittest.TestCase):
@@ -72,7 +66,7 @@ class BuiltVariantsTests(unittest.TestCase):
                 self.assertEqual(len(rows), len(img.insns))
                 self.assertTrue(all(form is not None for _, _, _, form, _ in rows))
 
-    def test_header_container_and_raw_give_same_listing(self):
+    def test_header_and_raw_give_same_listing(self):
         with tempfile.TemporaryDirectory(prefix="pb-mtx-dec.") as tmp:
             tmp_dir = Path(tmp)
             for name, img in self.images.items():
@@ -80,20 +74,15 @@ class BuiltVariantsTests(unittest.TestCase):
                     raw_path = tmp_dir / f"{name}.text.bin"
                     raw_bytes = b"".join(w.to_bytes(4, "little") for w in img.text_words())
                     raw_path.write_bytes(raw_bytes)
-                    cont_path = tmp_dir / f"{name}.container.bin"
-                    cont_path.write_bytes(_container_bytes(img))
                     doc = check_fw.manifest_doc(self.images, variant=name)
                     hdr_path = tmp_dir / f"{name}.h"
                     hdr_path.write_text(check_fw.render_image_header(img, doc))
 
                     rc_raw, out_raw, err_raw = _run_cli([str(raw_path)])
-                    rc_cont, out_cont, err_cont = _run_cli([str(cont_path)])
                     rc_hdr, out_hdr, err_hdr = _run_cli([str(hdr_path)])
 
                     self.assertEqual((rc_raw, err_raw), (0, ""))
-                    self.assertEqual((rc_cont, err_cont), (0, ""))
                     self.assertEqual((rc_hdr, err_hdr), (0, ""))
-                    self.assertEqual(out_raw, out_cont)
                     self.assertEqual(out_raw, out_hdr)
                     # Data words are not disassembled: line count matches text instructions only.
                     self.assertEqual(len(out_raw.splitlines()), len(mtx_dec.decode(raw_bytes)))
@@ -261,21 +250,13 @@ class UnknownAndMalformedInputTests(unittest.TestCase):
             bad_hdr.write_text("/* no array */\n")
             rc, _, err = _run_cli([str(bad_hdr)])
             self.assertEqual(rc, 2)
-            self.assertIn("no uint32_t", err)
+            self.assertIn("no firmware text array", err)
 
-            trunc_hdr = Path(tmp, "trunc.h")
-            trunc_hdr.write_text(
-                "static const uint32_t img[] = { 0x00005042, 0x00000004, 0x00000001, 0x82882c00, 0x93fe93fe };\n"
-            )
-            rc, _, err = _run_cli([str(trunc_hdr)])
-            self.assertEqual(rc, 2)
-            self.assertIn("length mismatch", err)
-
-            trunc_cont = Path(tmp, "trunc.container.bin")
-            trunc_cont.write_bytes(struct.pack("<5I", 0x5042, 4, 1, 0x82882C00, 0x93FE93FE))
-            rc, _, err = _run_cli([str(trunc_cont)])
-            self.assertEqual(rc, 2)
-            self.assertIn("length mismatch", err)
+            for word in ("0x1_g", "0x100000000"):
+                bad_hdr.write_text(f"static const u32 x_fw_text[] = {{ {word} }};\n")
+                rc, _, err = _run_cli([str(bad_hdr)])
+                self.assertEqual(rc, 2)
+                self.assertIn(word, err)
 
             bad_map = Path(tmp, "bad.map")
             bad_map.write_text("not a valid symbol line\n")

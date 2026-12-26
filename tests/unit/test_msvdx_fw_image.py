@@ -455,8 +455,8 @@ class Host:
         self.mtx.mmio[c["MSVDX_MMU_DIR_LIST_BASE0"]] = PD
         self.mtx.lists[DESC_VA] = list(HOST_STREAM)
         self.mtx.run(lambda m: m.mmio.get(c["COMMS_SIGNATURE"]) == c["MSVDX_FW_SIGNATURE"])
-        self.to_mtx_words = self.mtx.mmio[c["COMMS_TO_MTX_SIZE"]]
-        self.to_host_words = self.mtx.mmio[c["COMMS_TO_HOST_SIZE"]]
+        self.to_mtx_words = c["TO_MTX_WORDS"]
+        self.to_host_words = c["TO_HOST_WORDS"]
         self.to_mtx_off = c["COMMS_FW_STATUS"] - 4 * self.to_mtx_words
         self.to_host_off = self.to_mtx_off - 4 * self.to_host_words
         self.wr = 0
@@ -536,19 +536,19 @@ def render(fence, flags=VLD | HOST_INT, ptd=PD, ctrl_bytes=4 * len(HOST_STREAM),
 
 
 class BootTests(unittest.TestCase):
-    def test_boot_publishes_geometry_then_signature(self):
+    def test_boot_writes_its_own_words_then_the_signature(self):
         host = Host()
         c = host.c
         writes = [r for r, _ in host.mtx.writes]
         sig = writes.index(c["COMMS_SIGNATURE"])
-        self.assertLess(writes.index(c["COMMS_TO_HOST_SIZE"]), sig)
-        self.assertLess(writes.index(c["COMMS_TO_MTX_SIZE"]), sig)
+        # Only main_loop's idle bit follows the signature.
+        self.assertEqual(writes[sig + 1 :], [c["COMMS_FW_STATUS"]])
         self.assertEqual((host.to_mtx_words, host.to_host_words), (194, 97))
         self.assertEqual(host.to_mtx_off, 0x2FD0 - 4 * 194)
         # Boot writes only comms words the firmware owns, and clears every
         # interrupt status bit (measured on a device).
-        owned = {c[n] for n in ("COMMS_FW_STATUS", "COMMS_SIGNATURE", "COMMS_TO_HOST_SIZE",
-                                "COMMS_TO_HOST_WRT", "COMMS_TO_MTX_SIZE", "COMMS_TO_MTX_RD")}  # fmt: skip
+        owned = {c[n] for n in ("COMMS_FW_STATUS", "COMMS_SIGNATURE",
+                                "COMMS_TO_HOST_WRT", "COMMS_TO_MTX_RD")}  # fmt: skip
         owned.add(CLEAR)
         # The decoding variant also sets the VEC local-RAM layout once, in
         # Intel's order (spec A1): VDMC residual control, the circular
@@ -784,9 +784,9 @@ class KickTests(unittest.TestCase):
 class PageDirectoryTests(unittest.TestCase):
     """Spec A3: a render's page directory must be the one the host bound."""
 
-    def test_bound_directory_passes_with_or_without_the_invalidate_bit(self):
+    def test_bound_directory_passes(self):
         host = Host()
-        host.send(render(1, ptd=PD | 1))  # the first render of a job asks for an invalidate
+        host.send(render(1))
         host.send(render(2))
         flags = VLD | HOST_INT
         self.assertEqual(
@@ -858,6 +858,11 @@ class PageDirectoryTests(unittest.TestCase):
         mmu = range(0x0680, 0x06E0)
         self.assertFalse([r for r, _ in host.mtx.writes[before:] if r in mmu])
 
+    def test_low_bits_of_the_directory_word_are_compared_too(self):
+        host = Host()
+        host.send(render(3, ptd=PD | 1))
+        self.assertEqual(host.replies(), [[12 | FAILED << 8, 3, 0]])
+
 
 # Control-stream commands (src/video/msvdx_cmd.h).
 def regvalpair(*pairs, flags=0):
@@ -879,10 +884,10 @@ def skip(body, cond=1):
 HEADER = [0x7 << 28 | 0x42, 0xA1, 0x1000, 0x2000]
 HEADER_VC1 = [0x9 << 28 | 0x42, 0x5003, 0x6000, 0xB2, 0x1000, 0x2000]
 SR_SETUP = [0xB << 28 | 1, 0, 0x400, 0xA << 28 | 0x300]  # flags, bit offset, bytes, list
-LLDMA, SLLDMA, COMPLETION = 0xA << 28 | 0x100, 0xC << 28 | 0x200, 0x6 << 28
+SLLDMA, COMPLETION = 0xC << 28 | 0x200, 0x6 << 28
 OK, E_SIZE, E_BOUNDS, E_OPCODE, E_FIELD, E_RANGE, E_END, E_TIMEOUT, E_NO_SR = range(9)
 E_DECODE, E_TOKEN, E_ORDER, E_NO_HEADER, E_RESTORE = 9, 10, 11, 12, 13
-FIRST_SLICE, MBAFF, LAST_SLICE, VC1_BITPLANE = 0x1, 0x2, 0x4, 0x8000
+FIRST_SLICE, MBAFF, VC1_BITPLANE = 0x1, 0x2, 0x8000
 # Command registers (spec A4): offsets in the MSVDX register window.
 SLICE_PARAMS, LUMA_RANGE, CHROMA_RANGE, RANGE_FLAGS = 0x1400, 0x1028, 0x102C, 0x1030
 RENDEC_DATA = 0x0894  # MSVDX_RENDEC_WRITE_DATA
@@ -928,10 +933,10 @@ class ControlStreamTests(unittest.TestCase):
         self.host = Host()
         self.image = self.host.image
 
-    def stream_dma(self, va, group=1):
-        """A stream LLDMA's start on channel 0 (spec A5): DMAC_CH0_SELECT set."""
+    def stream_dma(self, va):
+        """An SLLDMA's start on channel 0 (spec A5): DMAC_CH0_SELECT set."""
         control = self.host.mtx.mmio.get(CONTROL, 0) | SELECT
-        return [(CONTROL, control), (0x0518, 7), (0x0500, va), (0x0508, group),
+        return [(CONTROL, control), (0x0518, 7), (0x0500, va), (0x0508, 0),
                 (0x0504, LIST_IRQ), (0x0504, LIST_START)]  # fmt: skip
 
     def sr_writes(self, flags, nbytes, list_word, first=True):
@@ -979,7 +984,7 @@ class ControlStreamTests(unittest.TestCase):
             (0x086C, r1 | 1 << 27), (0x0868, 0x20), (0x087C, a0), (0x0880, a1), (0x086C, r1),
         ]  # fmt: skip
 
-    def fetch_writes(self, size, flags=HOST_INT):
+    def fetch_writes(self, size):
         """The control fetch's register writes (spec A5): core DMA, the channel-0
         select cleared, the channel block, the list start, the FIN bit cleared."""
         c = self.image.constants
@@ -988,7 +993,7 @@ class ControlStreamTests(unittest.TestCase):
             (CDMAA, self.image.symbols["ctrl_buf"][1] - c["MSVDX_FW_DATA_BASE"]),
             (CDMAC, CDMAC_ENABLE | size // 4),
             (CONTROL, control),
-            (0x0518, 7), (0x0500, DESC_VA), (0x0508, 0 if flags & VLD else 1),
+            (0x0518, 7), (0x0500, DESC_VA), (0x0508, 0),
             (0x0504, LIST_IRQ), (0x0504, LIST_START),
             (0x050C, 0),
         ]  # fmt: skip
@@ -1000,14 +1005,13 @@ class ControlStreamTests(unittest.TestCase):
         ctrl_bytes=None,
         mode=MODE,
         setup=True,
-        flags=HOST_INT,
+        flags=VLD | HOST_INT,
         budget=600000,
         fence=9,
     ):  # the budget covers a full window's bounded wait
         """Returns (result, register writes) of one ctrl_run call. The stream
         reaches ctrl_buf through the control fetch; with setup, the fetch, the
-        interpreter-start tokens (spec A6) must come first and are left out. The default job is
-        not VLD, so COMPLETION only waits for a pending SLLDMA."""
+        interpreter-start tokens (spec A6) must come first and are left out."""
         m, sym = self.host.mtx, self.image.symbols
         size = 4 * len(stream) if ctrl_bytes is None else ctrl_bytes
         for i, w in enumerate(
@@ -1017,16 +1021,15 @@ class ControlStreamTests(unittest.TestCase):
         m.lists[DESC_VA] = list(stream)
         # Earlier jobs' tokens are gone: such a job either ran its slice
         # engine or failed fatally, and the host's reset emptied the RENDEC.
-        # (A non-VLD job's tokens are never taken back: a known gap, not run.)
         m.rendec_returned = len(m.rendec_written)
         m.fe_held = False
-        fetch = self.fetch_writes(size, flags)
+        fetch = self.fetch_writes(size)
         prev = m.load(sym["ctrl_prev_codec"][1])
         start = []
         if codec(mode) == 2 and m.load(sym["ctrl_prev_context"][1]) != 0x100 | context:
             start = self.vc1_reset_writes()
-        # A codec change pushes its token; its handler runs at a VLD job's
-        # COMPLETION (spec A6).
+        # A codec change pushes its token; its handler runs at COMPLETION
+        # (spec A6).
         start += [] if prev == 0x100 | codec(mode) else token(CODEC_CHANGE, fence)
         start += token(BE_START, fence) + (MPEG4_VLR if codec(mode) == 4 else [])
         before = len(m.writes)
@@ -1040,12 +1043,26 @@ class ControlStreamTests(unittest.TestCase):
             writes = writes[len(fetch) :]
             self.assertEqual(writes[: len(start)], start)
             writes = writes[len(start) :]
-        # A VLD job's slice events (from the slice engine's first write, the FE
+        # The slice events (from the slice engine's first write, the FE
         # watchdog timer reset) are kept apart in self.slice_writes.
         starts = [i for i, w in enumerate(writes) if w == (FE_WDTIMER, 0)]
         self.slice_writes = writes[starts[0] :] if starts else []
         if starts:
             writes = writes[: starts[0]]
+        return result, writes
+
+    def run_commands(self, commands, flags=VLD | HOST_INT | FIRST_SLICE, **kw):
+        """run_ctrl on commands with a slice after them (SR_SETUP, COMPLETION);
+        the register writes are those of the commands alone. The slice is its
+        picture's first, so it needs no restore in a sync mode."""
+        result, writes = self.run_ctrl(commands + SR_SETUP + [COMPLETION], flags=flags, **kw)
+        ends = [i for i, (r, _) in enumerate(writes) if r == SR_CONTROL]
+        if result == OK:
+            self.assertTrue(ends)
+        if ends:
+            writes = writes[: ends[0]]
+            if writes and writes[-1] == (DMAC[2] + 0xC, 0):  # an earlier job's list
+                writes = writes[:-1]
         return result, writes
 
     def test_producer_stream_runs_and_writes_its_pairs_in_order(self):
@@ -1055,24 +1072,24 @@ class ControlStreamTests(unittest.TestCase):
             + SR_SETUP
             + regvalpair(*pairs)
             + rendec(0x0001000B, 0, 7)
-            + [LLDMA, SLLDMA, COMPLETION]
+            + [SLLDMA, SLLDMA + 0x100, COMPLETION]
         )
         rendec_words = [(RENDEC_DATA, w) for w in (0x0001000B, 0, 7)]
         dma = (
-            self.stream_dma(0x1000, 0)
+            self.stream_dma(0x2000)
             + [(DMAC[0] + 0xC, 0)]
-            + self.stream_dma(0x2000, 0)
+            + self.stream_dma(0x3000)
             + [(DMAC[0] + 0xC, 0)]
         )
         sr = self.sr_writes(SR_SETUP[0], SR_SETUP[2], SR_SETUP[3])
-        result = self.run_ctrl(stream, flags=VLD | HOST_INT)
+        result = self.run_ctrl(stream)
         # The codec-change token came back while the job ran: its handler at
         # COMPLETION, before the front end starts (spec A6).
         control = self.host.mtx.mmio.get(CONTROL, 0)
         done = self.vld_completion(SR_SETUP[0], SR_SETUP[1], vec=0x100, codec_control=control)
         # HEADER writes nothing.
         self.assertEqual(result, (OK, sr + pairs + rendec_words + dma + done))
-        self.assertEqual(self.run_ctrl(HEADER_VC1 + regvalpair() + [COMPLETION]), (OK, []))
+        self.assertEqual(self.run_commands(HEADER_VC1 + regvalpair()), (OK, []))
 
     def test_interpreter_start_announces_the_codec_and_the_back_end(self):
         m, sym = self.host.mtx, self.image.symbols
@@ -1080,12 +1097,14 @@ class ControlStreamTests(unittest.TestCase):
         # (OPERATING_MODE bits 18:16) differs from the previous job's.
         for mode in (MODE, MODE, 1 << 16, 1 << 16, 4 << 16 | 0x6000, 4 << 16, 0, 7 << 16):
             with self.subTest(mode=hex(mode)):
-                self.assertEqual(self.run_ctrl([COMPLETION], mode=mode), (OK, []))
+                # An MPEG-4 slice saves its front-end state: it needs a HEADER.
+                commands = HEADER if codec(mode) == 4 else []
+                self.assertEqual(self.run_commands(commands, mode=mode), (OK, []))
                 self.assertEqual(m.load(sym["ctrl_prev_codec"][1]), 0x100 | codec(mode))
         # A failed job forgets the codec: the next one announces it again.
         self.assertEqual(self.run_ctrl([0xF << 28, COMPLETION], mode=0)[0], E_OPCODE)
         self.assertEqual(m.load(sym["ctrl_prev_codec"][1]), 0)
-        self.assertEqual(self.run_ctrl([COMPLETION], mode=0), (OK, []))
+        self.assertEqual(self.run_commands([], mode=0), (OK, []))
 
     def test_vld_completion_skips_the_offset_and_starts_the_front_end(self):
         m = self.host.mtx
@@ -1166,8 +1185,7 @@ class ControlStreamTests(unittest.TestCase):
         return arm + fe + back + done + ([(CLEAR, EV_PICTURE_DONE)] if picture_end else [])
 
     def run_vld(self, stream=None, **kw):
-        return self.run_ctrl(SR_SETUP + [COMPLETION] if stream is None else stream,
-                             flags=VLD | HOST_INT, **kw)  # fmt: skip
+        return self.run_ctrl(SR_SETUP + [COMPLETION] if stream is None else stream, **kw)
 
     def test_vld_job_replies_after_its_slice_events(self):
         m = self.host.mtx
@@ -1357,12 +1375,13 @@ class ControlStreamTests(unittest.TestCase):
         m.mmio.update({0x086C: 0x0905_0000, 0x087C: 0x1234_5670, 0x0880: 0x0ABC_DEF0})
         for context in (1, 1, 2):  # run_ctrl checks the reset writes on new contexts
             with self.subTest(context=context):
-                self.assertEqual(self.run_ctrl([COMPLETION], context=context, mode=2 << 16)[0], OK)
+                self.assertEqual(self.run_commands([], context=context, mode=2 << 16)[0], OK)
         self.assertEqual(m.mmio[0x086C], 0x0105_0000)  # bit 27 as read is left clear
         # Not VC-1 (CODEC_MODE 2): no reset in a new context, H.264 (1) included.
         for context, mode in ((3, 0), (4, 1 << 16), (5, 3 << 16)):
-            self.assertEqual(self.run_ctrl([COMPLETION], context=context, mode=mode)[0], OK)
-            self.assertNotIn((0x0868, 0x20), self.host.mtx.writes[-12:])
+            before = len(m.writes)
+            self.assertEqual(self.run_commands([], context=context, mode=mode)[0], OK)
+            self.assertNotIn((0x0868, 0x20), m.writes[before:])
 
     def test_seeded_fe_watchdog_is_armed_after_the_interpreter(self):
         m = self.host.mtx
@@ -1372,20 +1391,20 @@ class ControlStreamTests(unittest.TestCase):
         self.assertIn((0x0664, 0), self.slice_writes[2:])  # disarmed at FE end
 
     def test_mpeg4_jobs_set_the_vlr_bases(self):
-        result, _ = self.run_ctrl(HEADER + [COMPLETION], mode=4 << 16)  # run_ctrl checks the writes
+        result, _ = self.run_commands(HEADER, mode=4 << 16)  # run_ctrl checks the writes
         self.assertEqual(result, OK)
 
     def test_mpeg4_new_context_restores_its_front_end_at_header(self):
         # Spec A4: channel 0 from the HEADER's restore VA (descriptors to the
         # MSVDX registers: DMAC_CH0_SELECT set), MMU group 0, before the next word.
         m = self.host.mtx
-        result, _ = self.run_ctrl(HEADER + [COMPLETION], mode=4 << 16)
+        result, _ = self.run_commands(HEADER, mode=4 << 16)
         self.assertEqual(result, OK)
         self.assertIn((0, 7, 0x2000, 0, SELECT), m.dma_starts)
         # The same context again: no restore.
         m.dma_starts.clear()
-        self.assertEqual(self.run_ctrl(HEADER + [COMPLETION], mode=4 << 16)[0], OK)
-        self.assertNotIn((0, 7, 0x2000, 1, SELECT), m.dma_starts)
+        self.assertEqual(self.run_commands(HEADER, mode=4 << 16)[0], OK)
+        self.assertNotIn((0, 7, 0x2000, 0, SELECT), m.dma_starts)
 
     def test_mpeg4_new_context_without_header_fails(self):
         self.assertEqual(self.run_ctrl([COMPLETION], mode=4 << 16)[0], E_NO_HEADER)
@@ -1401,13 +1420,13 @@ class ControlStreamTests(unittest.TestCase):
             return [m.load(sym[n][1]) for n in names]
 
         for word in (0x7 << 28, 0x7FFFFFFF):
-            stream = [word, 0x12345678, 0xFFFFFFF0, 0x40] + [COMPLETION]
-            self.assertEqual(self.run_ctrl(stream), (OK, []))
+            stream = [word, 0x12345678, 0xFFFFFFF0, 0x40]
+            self.assertEqual(self.run_commands(stream), (OK, []))
             self.assertEqual(kept()[:4], [1, 0x12345678, 0xFFFFFFF0, 0x40])
-        self.assertEqual(self.run_ctrl(HEADER_VC1 + [COMPLETION]), (OK, []))
+        self.assertEqual(self.run_commands(HEADER_VC1), (OK, []))
         self.assertEqual(kept(), [1, 0xB2, 0x1000, 0x2000, 0x5003, 0x6000])
         # A job without a HEADER does not see the last one's.
-        self.assertEqual(self.run_ctrl([COMPLETION]), (OK, []))
+        self.assertEqual(self.run_commands([]), (OK, []))
         self.assertEqual(kept()[0], 0)
 
     def test_no_mode_or_macroblock_writes_on_the_normal_path(self):
@@ -1415,7 +1434,7 @@ class ControlStreamTests(unittest.TestCase):
         # MACROBLOCK_NUMBER come from the host's RENDEC data on a normal render.
         for mode in (0, 0x1, 0x2000, 0x4000, 0x6000, 0xFFFFFFFF):
             with self.subTest(mode=hex(mode)):
-                self.assertEqual(self.run_ctrl([COMPLETION], mode=mode), (OK, []))
+                self.assertEqual(self.run_commands([], mode=mode), (OK, []))
         cmds = [
             r for r, _ in self.host.mtx.writes if r in (OPERATING_MODE, END_SLICE_PICTURE, 0x1408)
         ]
@@ -1426,8 +1445,8 @@ class ControlStreamTests(unittest.TestCase):
     def test_command_writes_wait_for_room(self):
         m = self.host.mtx
         m.cmd_space_wait = 50
-        stream = regvalpair((0x1400, 0xA1)) + [COMPLETION]
-        self.assertEqual(self.run_ctrl(stream), (OK, [(SLICE_PARAMS, 0xA1)]))
+        stream = regvalpair((0x1400, 0xA1))
+        self.assertEqual(self.run_commands(stream), (OK, [(SLICE_PARAMS, 0xA1)]))
         self.assertEqual(m.cmd_space_wait, 0)
 
     def test_pairs_into_the_command_window_wait_for_room(self):
@@ -1443,24 +1462,24 @@ class ControlStreamTests(unittest.TestCase):
         m.load = counted
         pairs = [(0x0400, 1), (0x0FFC, 2), (0x1000, 3), (0x1FFC, 4)]
         m.cmd_space_wait = 5
-        self.assertEqual(self.run_ctrl(regvalpair(*pairs) + [COMPLETION]), (OK, pairs))
+        self.assertEqual(self.run_commands(regvalpair(*pairs)), (OK, pairs))
         # One check per command-window pair: 2 + 5 empty reads.
         self.assertEqual(len(reads), 2 + 5)
         m.cmd_room = 1  # the first window pair
-        result = self.run_ctrl(regvalpair(*pairs, (0x0404, 5)) + [COMPLETION])
+        result = self.run_commands(regvalpair(*pairs, (0x0404, 5)))
         self.assertEqual(result, (E_TIMEOUT, pairs[:3]))  # earlier pairs stay written
         m.cmd_room = None
 
     def test_full_command_window_fails_the_job_unwritten(self):
         m = self.host.mtx
-        stream = skip(regvalpair((0x0400, 7))) + [COMPLETION]
-        self.assertEqual(self.run_ctrl(stream, context=1), (OK, [(0x0400, 7)]))
+        stream = skip(regvalpair((0x0400, 7)))
+        self.assertEqual(self.run_commands(stream, context=1), (OK, [(0x0400, 7)]))
         m.cmd_room = 0  # full: the command-window pair fails the job, nothing written
-        result = self.run_ctrl(regvalpair((0x1400, 1), (0x0400, 1)) + [COMPLETION])
+        result = self.run_commands(regvalpair((0x1400, 1), (0x0400, 1)))
         self.assertEqual(result, (E_TIMEOUT, []))
         m.cmd_room = None
-        stream = skip(regvalpair((0x0400, 7))) + [COMPLETION]
-        self.assertEqual(self.run_ctrl(stream, context=1), (OK, [(0x0400, 7)]))  # reloads
+        stream = skip(regvalpair((0x0400, 7)))
+        self.assertEqual(self.run_commands(stream, context=1), (OK, [(0x0400, 7)]))  # reloads
 
     def test_s2_refuses_every_offset_outside_the_decode_windows(self):
         for off in (0x0000, 0x03FC, 0x0500, 0x05FC, 0x0608, 0x0680, 0x0694, 0x06FC, 0x2000, 0x2FEC,
@@ -1474,44 +1493,39 @@ class ControlStreamTests(unittest.TestCase):
         # Measured: the host emits each pair's register as its MTX bus
         # address (0x04800000 + offset; src/video/msvdx_validate.c checks it so),
         # and intel stores to it. A bare offset is outside the window: refused.
-        raw = [0x1 << 28 | 1, 0x08EC, 5, COMPLETION]  # VEC VLC_ADDR0 as a bare offset
-        self.assertEqual(self.run_ctrl(raw), (E_RANGE, []))
-        raw = [0x1 << 28 | 1, MTX_BUS + 0x08EC, 5, COMPLETION]  # what the host writes
-        self.assertEqual(self.run_ctrl(raw), (OK, [(0x08EC, 5)]))
-        raw = [0x1 << 28 | 1, 0x04900000 + 0x08EC, 5, COMPLETION]  # another bus block
-        self.assertEqual(self.run_ctrl(raw), (E_RANGE, []))
+        raw = [0x1 << 28 | 1, 0x08EC, 5]  # VEC VLC_ADDR0 as a bare offset
+        self.assertEqual(self.run_commands(raw), (E_RANGE, []))
+        raw = [0x1 << 28 | 1, MTX_BUS + 0x08EC, 5]  # what the host writes
+        self.assertEqual(self.run_commands(raw), (OK, [(0x08EC, 5)]))
+        raw = [0x1 << 28 | 1, 0x04900000 + 0x08EC, 5]  # another bus block
+        self.assertEqual(self.run_commands(raw), (E_RANGE, []))
 
     def test_rendec_words_go_to_the_write_port_in_order(self):
         m = self.host.mtx
         words = [0x0001000B, 0, 0x00230013, 0xFFFFFFFF, 7]
-        self.assertEqual(
-            self.run_ctrl(rendec(*words) + [COMPLETION]), (OK, [(RENDEC_DATA, w) for w in words])
-        )
-        self.assertEqual(self.run_ctrl(rendec() + [COMPLETION]), (OK, []))  # no words, no write
+        self.assertEqual(self.run_commands(rendec(*words)), (OK, [(RENDEC_DATA, w) for w in words]))
+        self.assertEqual(self.run_commands(rendec()), (OK, []))  # no words, no write
         # A word waits for room (bit 0); other set bits are not room.
         m.rendec_wait = 40
         self.assertEqual(
-            self.run_ctrl(rendec(5, 6) + [COMPLETION]), (OK, [(RENDEC_DATA, 5), (RENDEC_DATA, 6)])
+            self.run_commands(rendec(5, 6)), (OK, [(RENDEC_DATA, 5), (RENDEC_DATA, 6)])
         )
         self.assertEqual(m.rendec_wait, 0)
         m.rendec_room = 6  # the back-end-start token's five words and one more
-        self.assertEqual(
-            self.run_ctrl(rendec(5, 6) + [COMPLETION]), (E_TIMEOUT, [(RENDEC_DATA, 5)])
-        )
+        self.assertEqual(self.run_commands(rendec(5, 6)), (E_TIMEOUT, [(RENDEC_DATA, 5)]))
         m.rendec_room = None
 
     def test_control_fetch_brings_the_stream_through_channel_0(self):
         m = self.host.mtx
         m.mmio[CONTROL] = 0x0021_1F05  # other bits of MSVDX_CONTROL survive the select
-        stream = regvalpair((0x0400, 0xAB)) + [COMPLETION]
-        self.assertEqual(self.run_ctrl(stream), (OK, [(0x0400, 0xAB)]))
+        stream = regvalpair((0x0400, 0xAB))
+        self.assertEqual(self.run_commands(stream), (OK, [(0x0400, 0xAB)]))
         # One core-DMA start: PER_HOLD 7, the render's descriptor VA, MMU group
-        # 1 (not VLD), DMAC_CH0_SELECT clear; the stream reached ctrl_buf from it.
-        self.assertEqual(m.dma_starts, [(0, 7, DESC_VA, 1, 0)])
-        self.assertEqual(m.mmio[CONTROL], 0x0021_0F05)
-        # A VLD job fetches through MMU group 0.
-        result, _ = self.run_ctrl(SR_SETUP + [COMPLETION], flags=VLD | HOST_INT)
-        self.assertEqual((result, m.dma_starts[1]), (OK, (0, 7, DESC_VA, 0, 0)))
+        # 0, DMAC_CH0_SELECT clear; the stream reached ctrl_buf from it.
+        starts = [s for s in m.dma_starts if s[0] == 0]
+        self.assertEqual(starts, [(0, 7, DESC_VA, 0, 0)])
+        controls = [v for r, v in m.writes if r == CONTROL]
+        self.assertEqual(controls[0], 0x0021_0F05)
 
     def test_fetch_waits_for_list_fin_and_clears_it(self):
         m = self.host.mtx
@@ -1526,12 +1540,12 @@ class ControlStreamTests(unittest.TestCase):
             return load(addr)
 
         m.load = slow
-        self.assertEqual(self.run_ctrl([COMPLETION]), (OK, []))
+        self.assertEqual(self.run_commands([]), (OK, []))
         self.assertGreaterEqual(reads["n"], 30)
         # Other status bits are written back as read; only TRANSFER_FIN/LIST_FIN go.
         m.mmio[DMAC[0] + 0xC] = 0
         m.load = lambda addr: 0x0022_0003 if addr == 0x04800000 + DMAC[0] + 0xC else load(addr)
-        result, writes = self.run_ctrl([COMPLETION], setup=False)
+        result, writes = self.run_commands([], setup=False)
         self.assertEqual((result, writes[8]), (OK, (DMAC[0] + 0xC, 0x0000_0003)))
 
     def test_stuck_fetch_fails_the_job_within_its_bound(self):
@@ -1546,22 +1560,25 @@ class ControlStreamTests(unittest.TestCase):
             self.run_ctrl([COMPLETION], setup=False, budget=20_000_000), (E_TIMEOUT, [])
         )
 
-    def test_stream_lldma_starts_channel_0_and_slldma_is_waited_for(self):
+    def test_slldma_starts_channel_0_and_completion_waits_for_it(self):
         m = self.host.mtx
         va, ack = 0x0ABC_DEF0, [(DMAC[0] + 0xC, 0)]
-        lldma, slldma = 0xA << 28 | va >> 4, 0xC << 28 | va >> 4
-        # LLDMA: started, not waited for here; the next start waits for it.
-        self.assertEqual(self.run_ctrl([lldma, COMPLETION]), (OK, self.stream_dma(va)))
-        self.assertEqual(m.dma_starts[-1], (0, 7, va, 1, SELECT))
-        # The next job's fetch waits for that list first (its FIN is cleared).
-        result, writes = self.run_ctrl([COMPLETION], setup=False)
+        slldma = 0xC << 28 | va >> 4
+        self.assertEqual(self.run_commands([slldma]), (OK, self.stream_dma(va)))
+        self.assertIn((0, 7, va, 0, SELECT), m.dma_starts)
+        # Two in a row: the second waits for the first (its FIN is cleared).
+        self.assertEqual(self.run_commands([slldma, slldma]),
+                         (OK, self.stream_dma(va) + ack + self.stream_dma(va)))  # fmt: skip
+        # A job that is refused before its COMPLETION leaves its list running:
+        # the next job's fetch waits for that list first.
+        self.assertEqual(self.run_ctrl([slldma, 0xF << 28])[0], E_OPCODE)
+        result, writes = self.run_ctrl(SR_SETUP + [COMPLETION], setup=False)
         self.assertEqual((result, writes[:1]), (OK, ack))
-        # Two in a row: the second waits for the first; SLLDMA's wait is at COMPLETION.
-        self.assertEqual(self.run_ctrl([lldma, slldma, COMPLETION]),
-                         (OK, self.stream_dma(va) + ack + self.stream_dma(va) + ack))  # fmt: skip
-        # A VLD job streams through MMU group 0.
-        result, writes = self.run_ctrl(SR_SETUP + [slldma, COMPLETION], flags=VLD | HOST_INT)
-        self.assertEqual((result, m.dma_starts[-1]), (OK, (0, 7, va, 0, SELECT)))
+        # The last one's wait is at COMPLETION, before the front end's first step.
+        result, writes = self.run_ctrl(SR_SETUP + [slldma, COMPLETION])
+        done = self.vld_completion(SR_SETUP[0], SR_SETUP[1], vec=0x100)
+        dma = self.stream_dma(va) + ack + done
+        self.assertEqual((result, writes[-len(dma) :]), (OK, dma))
         # A stuck SLLDMA (the fetch works) fails the job at COMPLETION's wait.
         m.dma_hang = "stream"
         result = self.run_ctrl([slldma, COMPLETION], budget=20_000_000)
@@ -1574,7 +1591,9 @@ class ControlStreamTests(unittest.TestCase):
             with self.subTest(flags=flags):
                 stream = [0xB << 28 | flags, 3, 0x1ABCDEF, 0xA << 28 | 0x300, COMPLETION]
                 want = self.sr_writes(flags, 0x1ABCDEF, 0xA << 28 | 0x300, first=n == 0)
-                self.assertEqual(self.run_ctrl(stream), (OK, want))
+                result, writes = self.run_ctrl(stream)
+                self.assertEqual((result, writes[: len(want)]), (OK, want))
+                self.assertEqual(writes[len(want)][0], SR_CMD)  # COMPLETION's bit skip
                 self.assertEqual(m.copro_writes[-1], (0, 8))
                 self.assertEqual(m.dma_starts[-1], (2, 7, 0x3000, 0, SELECT))
         for name, stream in {
@@ -1593,7 +1612,8 @@ class ControlStreamTests(unittest.TestCase):
         m.copro_resp_wait = 25
         stream = SR_SETUP + regvalpair((0x0400, 9)) + [COMPLETION]
         result, writes = self.run_ctrl(stream)
-        self.assertEqual((result, writes[-1]), (OK, (0x0400, 9)))  # the stream went on
+        self.assertEqual(result, OK)
+        self.assertIn((0x0400, 9), writes)  # the stream went on
         self.assertEqual(m.copro_resp_wait, 0)
         m.copro_resp_hang = True
         result, writes = self.run_ctrl(SR_SETUP + [COMPLETION], budget=20_000_000)
@@ -1624,52 +1644,54 @@ class ControlStreamTests(unittest.TestCase):
             0x3,
             0x4,
             0x5,
+            0xA,
             0xD,
             0xE,
             0xF,
-        ):  # NEXT_SEG and unassigned: the validator refuses them
+        ):  # NEXT_SEG, an LLDMA of its own, unassigned: the validator refuses them
             with self.subTest(opcode=op):
                 self.assertEqual(self.run_ctrl([op << 28, COMPLETION]), (E_OPCODE, []))
 
     def test_nop_is_a_one_word_no_op(self):
         # The host validator accepts NOP with no operands; its low 28 bits are ignored.
-        stream = [0x0, 0x0FFFFFFF] + regvalpair((0x0400, 1)) + [0x0, COMPLETION]
-        self.assertEqual(self.run_ctrl(stream), (OK, [(0x0400, 1)]))
+        stream = [0x0, 0x0FFFFFFF] + regvalpair((0x0400, 1)) + [0x0]
+        self.assertEqual(self.run_commands(stream), (OK, [(0x0400, 1)]))
         self.assertEqual(self.run_ctrl([0x0]), (E_END, []))  # still needs its COMPLETION
 
     def test_reserved_fields_fail(self):
         for stream in (regvalpair((0x0400, 1), flags=1) + [COMPLETION],
                        [0x2 << 28 | 1 << 20 | 1, 0, COMPLETION],
-                       skip([LLDMA], cond=0) + [COMPLETION], skip([LLDMA], cond=2) + [COMPLETION],
-                       [0x8 << 28 | 1 << 24 | 1 << 20 | 1, LLDMA, COMPLETION],
+                       skip([SLLDMA], cond=0) + [COMPLETION],
+                       skip([SLLDMA], cond=2) + [COMPLETION],
+                       [0x8 << 28 | 1 << 24 | 1 << 20 | 1, SLLDMA, COMPLETION],
                        [0x8 << 28 | 1 << 20, COMPLETION]):  # fmt: skip
             with self.subTest(stream=[hex(w) for w in stream]):
                 self.assertEqual(self.run_ctrl(stream), (E_FIELD, []))
 
     def test_stream_ends_with_its_completion(self):
         self.assertEqual(self.run_ctrl(regvalpair((0x0400, 1))), (E_END, [(0x0400, 1)]))
-        self.assertEqual(self.run_ctrl([COMPLETION, LLDMA]), (E_END, []))
-        self.assertEqual(self.run_ctrl([COMPLETION]), (OK, []))
+        self.assertEqual(self.run_ctrl([COMPLETION, SLLDMA]), (E_END, []))
+        self.assertEqual(self.run_commands([]), (OK, []))
 
     def test_stream_size_is_checked(self):
         for size in (0, 2, 6, 2052, 4092):
             with self.subTest(size=size):
                 self.assertEqual(self.run_ctrl([COMPLETION], ctrl_bytes=size), (E_SIZE, []))
-        self.assertEqual(self.run_ctrl([0x0] * 511 + [COMPLETION]), (OK, []))  # 2048 B of NOPs
+        self.assertEqual(self.run_commands([0x0] * 507), (OK, []))  # 2048 B, most of them NOPs
 
     def test_skip_body_runs_unless_the_context_is_still_loaded(self):
-        stream = skip(regvalpair((0x0400, 7))) + regvalpair((0x0404, 8)) + [COMPLETION]
+        stream = skip(regvalpair((0x0400, 7))) + regvalpair((0x0404, 8))
         both, tail = [(0x0400, 7), (0x0404, 8)], [(0x0404, 8)]
-        self.assertEqual(self.run_ctrl(stream, context=3), (OK, both))  # no previous job
-        self.assertEqual(self.run_ctrl(stream, context=3), (OK, tail))  # same context
-        self.assertEqual(self.run_ctrl(stream, context=4), (OK, both))  # another context
-        self.assertEqual(self.run_ctrl(stream, context=4 | 0x100), (OK, tail))  # tag is 8 bits
+        self.assertEqual(self.run_commands(stream, context=3), (OK, both))  # no previous job
+        self.assertEqual(self.run_commands(stream, context=3), (OK, tail))  # same context
+        self.assertEqual(self.run_commands(stream, context=4), (OK, both))  # another context
+        self.assertEqual(self.run_commands(stream, context=4 | 0x100), (OK, tail))  # tag is 8 bits
         self.assertEqual(self.run_ctrl([0x3 << 28], context=4)[0], E_OPCODE)
-        self.assertEqual(self.run_ctrl(stream, context=4), (OK, both))  # a refused job reloads
+        self.assertEqual(self.run_commands(stream, context=4), (OK, both))  # a refused job reloads
 
     # Context save and restore (spec A4, context.s). A sync job (ASYNC_MODE 0)
     # saves at slice done unless its front end reached the picture's last
-    # macroblock or it is LAST_SLICE; the next sync later slice restores.
+    # macroblock; the next sync later slice restores.
     SYNC_H264, SYNC_VC1 = 1 << 16, 2 << 16
     SAVE_VA, RESTORE_VA = 0x1000, 0x2000  # HEADER's descriptor addresses
 
@@ -1891,15 +1913,15 @@ class ControlStreamTests(unittest.TestCase):
                 self.assertEqual((END_SLICE_PICTURE, 2) in self.slice_writes, saves)
                 self.assertEqual(m.load(self.image.symbols["tomtx_rd"][1]), 0)
 
-    def test_last_slice_async_or_picture_end_does_not_save(self):
-        for mode, flags in ((self.SYNC_H264, LAST_SLICE), (self.SYNC_H264 | 1 << 13, 0)):
-            with self.subTest(mode=hex(mode), flags=flags):
+    def test_async_or_picture_end_does_not_save(self):
+        # The front end stops at macroblock 5 or at the render's last one (0).
+        for mode, info in ((self.SYNC_H264 | 1 << 13, 5), (self.SYNC_H264, 0)):
+            with self.subTest(mode=hex(mode), info=info):
                 self.host = Host()
                 self.image = self.host.image
-                events = [EV_FE_END, "token", "token", EV_SLICE_DONE]
-                result, _ = self.sync_slice(HEADER + SR_SETUP + [COMPLETION], mode=mode,
-                                            flags=VLD | HOST_INT | FIRST_SLICE | flags,
-                                            events=events)  # fmt: skip
+                self.host.mtx.mmio[ENTDEC_INFO] = info << 16
+                result, _ = self.run_ctrl(HEADER + SR_SETUP + [COMPLETION], mode=mode,
+                                          flags=VLD | HOST_INT | FIRST_SLICE)  # fmt: skip
                 self.assertEqual(result, OK)
                 self.assertNotIn((END_SLICE_PICTURE, 2), self.slice_writes)
                 self.assertNotIn(self.SAVE_VA, self.host.mtx.lists)
@@ -2131,7 +2153,7 @@ class OverlapTests(unittest.TestCase):
     def test_each_condition_blocks_the_early_return(self):
         mpeg2_no_reply = (MPEG2, VLD | NO_RESPONSE)
         cases = {
-            "sync": (3 << 16, VLD | NO_RESPONSE | FIRST_SLICE | LAST_SLICE),
+            "sync": (3 << 16, VLD | NO_RESPONSE | FIRST_SLICE),
             "mpeg4": (4 << 16 | ASYNC1, VLD | NO_RESPONSE),
             "h264": (1 << 16 | ASYNC1, VLD | NO_RESPONSE),
             "vc1": (2 << 16 | ASYNC1, VLD | NO_RESPONSE),
@@ -2145,8 +2167,10 @@ class OverlapTests(unittest.TestCase):
                 m, sym = self.host.mtx, self.image.symbols
                 m.mmio[ENTDEC_INFO] = (0 if name == "picture end" else SHORT_MB) << 16
                 stream = SR_SETUP + [COMPLETION]
-                if name == "mpeg4":
+                if name in ("mpeg4", "sync"):  # both save a context
                     stream = HEADER + stream
+                if name == "sync":
+                    m.events = [EV_FE_END, "token", "token", EV_SLICE_DONE, EV_FLUSH_DONE]
                 if name == "pending":
                     # Condition 6, unreachable through events ((b) and (c)
                     # resolve first): a slice marked pending at the check.
@@ -2179,8 +2203,7 @@ class OverlapTests(unittest.TestCase):
             "context": dict(context=2),
             "fence": dict(fence=10),
             "codec": dict(mode=1 << 16 | ASYNC1),
-            "sync": dict(mode=3 << 16, flags=VLD | HOST_INT | FIRST_SLICE | LAST_SLICE),
-            "not vld": dict(flags=NO_RESPONSE),
+            "sync": dict(mode=3 << 16, flags=VLD | HOST_INT | FIRST_SLICE),
         }
         for name, kw in others.items():
             with self.subTest(name):
@@ -2189,7 +2212,9 @@ class OverlapTests(unittest.TestCase):
                 self.early()
                 before = len(m.writes)
                 kw = {"mode": MPEG2, "flags": VLD | NO_RESPONSE, **kw}
-                stream = SR_SETUP + [COMPLETION] if kw["flags"] & VLD else [COMPLETION]
+                if name == "sync":  # reaches the picture's end: no context to save
+                    m.mmio[ENTDEC_INFO] = 0
+                stream = SR_SETUP + [COMPLETION]
                 self.assertEqual(self.run_ctrl(stream, setup=False, **kw)[0], OK)
                 # The pending slice's done before the control fetch.
                 self.assertEqual(
@@ -2340,8 +2365,8 @@ class OverlapTests(unittest.TestCase):
                 self.assertEqual(self.polls, 1)
 
     def test_d_completed_resolves_first(self):
-        # Unreachable through events ((c) runs first in a replying VLD job; a
-        # non-VLD job resolves at (a)): a slice marked pending at the reply.
+        # Unreachable through events ((c) runs first in a replying job): a slice
+        # marked pending at the reply.
         m, sym = self.host.mtx, self.image.symbols
         at, step = sym["prev_resolve"][1], m.step
 

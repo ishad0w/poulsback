@@ -100,6 +100,9 @@
 #define MSVDX_DMAC_COUNT_LIST_EN 0x00040000U
 #define MSVDX_DMAC_COUNT_SRST 0x00080000U
 
+/* The bus ID of a region's first RAM bank, in MTX_RAM_CTRL. */
+#define MSVDX_MTX_RAM_CODE_BANK0 0x10U
+#define MSVDX_MTX_RAM_DATA_BANK0 0x18U
 #define MSVDX_MTX_RAM_BANK 0x06F0U
 #define MSVDX_MTX_RAM_BANK_SIZE_SHIFT 16U
 #define MSVDX_MTX_RAM_BANK_SIZE_MASK 0x0FU
@@ -131,19 +134,23 @@
 /* PTE of the per-job codec state page, right after the shadow command pages. */
 #define MSVDX_STATE_PT_INDEX (MSVDX_RENDEC_TOTAL_PAGES + MSVDX_SHADOW_CMD_PAGES)
 
-/* VEC local RAM comms area layout relative to unified comms_base (0x02FE0). */
-#define MSVDX_COMMS_FW_STATUS(base) ((base) - 0x10U)
-#define MSVDX_COMMS_WDT_TIMEOUT(base) ((base) - 0x0CU)
-#define MSVDX_COMMS_SCRATCH(base) ((base) - 0x08U)
-#define MSVDX_COMMS_MSG_COUNTER(base) ((base) - 0x04U)
-#define MSVDX_COMMS_SIGNATURE(base) ((base) + 0x00U)
-#define MSVDX_COMMS_TO_HOST_SIZE(base) ((base) + 0x04U)
-#define MSVDX_COMMS_TO_HOST_RD(base) ((base) + 0x08U)
-#define MSVDX_COMMS_TO_HOST_WRT(base) ((base) + 0x0CU)
-#define MSVDX_COMMS_TO_MTX_SIZE(base) ((base) + 0x10U)
-#define MSVDX_COMMS_TO_MTX_RD(base) ((base) + 0x14U)
-#define MSVDX_COMMS_OFFSET_FLAGS(base) ((base) + 0x18U)
-#define MSVDX_COMMS_TO_MTX_WRT(base) ((base) + 0x1CU)
+/* The comms words in the VEC local RAM, where the host and the firmware meet. */
+#define MSVDX_COMMS_BASE 0x2FE0U
+#define MSVDX_COMMS_FW_STATUS (MSVDX_COMMS_BASE - 0x10U)
+#define MSVDX_COMMS_SCRATCH (MSVDX_COMMS_BASE - 0x08U)
+#define MSVDX_COMMS_MSG_COUNTER (MSVDX_COMMS_BASE - 0x04U)
+#define MSVDX_COMMS_SIGNATURE (MSVDX_COMMS_BASE + 0x00U)
+#define MSVDX_COMMS_TO_HOST_RD (MSVDX_COMMS_BASE + 0x08U)
+#define MSVDX_COMMS_TO_HOST_WRT (MSVDX_COMMS_BASE + 0x0CU)
+#define MSVDX_COMMS_TO_MTX_RD (MSVDX_COMMS_BASE + 0x14U)
+#define MSVDX_COMMS_TO_MTX_WRT (MSVDX_COMMS_BASE + 0x1CU)
+
+/* The message rings, directly below MSVDX_COMMS_FW_STATUS: the to-MTX ring first, the to-host ring
+ * below it. */
+#define MSVDX_TO_MTX_WORDS 194U
+#define MSVDX_TO_HOST_WORDS 97U
+#define MSVDX_TO_MTX_RING (MSVDX_COMMS_FW_STATUS - 4U * MSVDX_TO_MTX_WORDS)
+#define MSVDX_TO_HOST_RING (MSVDX_TO_MTX_RING - 4U * MSVDX_TO_HOST_WORDS)
 
 #define MSVDX_FW_STATUS_HW_IDLE 0x00000001U
 

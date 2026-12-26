@@ -17,8 +17,8 @@
  *   9  : Table B-14 dct_dc_size_chrominance (0..12)
  *   10 : Table B-16 TCOEF Intra (102 signed entries + ESCAPE)
  *   11 : Table B-17 TCOEF Inter (102 signed entries + ESCAPE)
- *   12 : Table B-23 RVLC Intra (169 signed entries + ESCAPE)
- *   13 : Table B-24 RVLC Inter (169 signed entries + ESCAPE)
+ *   12 : reversible Intra TCOEF; the driver refuses such streams, so it repeats slot 10
+ *   13 : reversible Inter TCOEF; it repeats slot 11
  *   14 : Table B-3  DMV code (0..35, unary prefix + sign)
  *   15 : Table B-3  DMV code non-zero (2..35)
  *   16 : B-VOP dquant/mode helper (0->1, 10->2, 11->4) */
@@ -36,7 +36,7 @@ struct iso_mpeg4_bl {
     uint8_t len;
 };
 
-/* The VEC's 11-bit TCOEF and RVLC symbol. */
+/* The VEC's 11-bit TCOEF symbol. */
 static uint16_t mpeg4_tcoef_symbol(uint8_t last, uint8_t run, uint8_t level, uint8_t sign)
 {
     uint16_t hi = last ? 0x400u : 0u;
@@ -166,110 +166,6 @@ static const struct iso_mpeg4_tcoef iso_b17_inter[102] = {
     {0x5eu, 12, 1, 39, 1}, {0x5fu, 12, 1, 40, 1},
 };
 
-/* ISO/IEC 14496-2 Tables B-23 & B-24 shared last=1 RVLC entries (66 entries). */
-static const struct iso_mpeg4_tcoef iso_rvlc_last1[66] = {
-    {0xbu, 4, 1, 0, 1},      {0x78u, 8, 1, 0, 2},     {0x3f5u, 11, 1, 0, 3},
-    {0xfecu, 13, 1, 0, 4},   {0x1fecu, 14, 1, 0, 5},  {0x12u, 5, 1, 1, 1},
-    {0xedu, 9, 1, 1, 2},     {0x7dcu, 12, 1, 1, 3},   {0x1fedu, 14, 1, 1, 4},
-    {0x3bfdu, 15, 1, 1, 5},  {0x13u, 5, 1, 2, 1},     {0x3f8u, 11, 1, 2, 2},
-    {0x3dfcu, 15, 1, 2, 3},  {0x18u, 6, 1, 3, 1},     {0x7ddu, 12, 1, 3, 2},
-    {0x19u, 6, 1, 4, 1},     {0x7ecu, 12, 1, 4, 2},   {0x22u, 6, 1, 5, 1},
-    {0xfedu, 13, 1, 5, 2},   {0x23u, 6, 1, 6, 1},     {0xff4u, 13, 1, 6, 2},
-    {0x35u, 7, 1, 7, 1},     {0xff5u, 13, 1, 7, 2},   {0x38u, 7, 1, 8, 1},
-    {0xff8u, 13, 1, 8, 2},   {0x39u, 7, 1, 9, 1},     {0xff9u, 13, 1, 9, 2},
-    {0x42u, 7, 1, 10, 1},    {0x1ff4u, 14, 1, 10, 2}, {0x43u, 7, 1, 11, 1},
-    {0x1ff5u, 14, 1, 11, 2}, {0x79u, 8, 1, 12, 1},    {0x1ff8u, 14, 1, 12, 2},
-    {0x82u, 8, 1, 13, 1},    {0x3dfdu, 15, 1, 13, 2}, {0x83u, 8, 1, 14, 1},
-    {0xf4u, 9, 1, 15, 1},    {0xf5u, 9, 1, 16, 1},    {0xf8u, 9, 1, 17, 1},
-    {0xf9u, 9, 1, 18, 1},    {0x102u, 9, 1, 19, 1},   {0x103u, 9, 1, 20, 1},
-    {0x1f5u, 10, 1, 21, 1},  {0x1f8u, 10, 1, 22, 1},  {0x1f9u, 10, 1, 23, 1},
-    {0x202u, 10, 1, 24, 1},  {0x203u, 10, 1, 25, 1},  {0x3f9u, 11, 1, 26, 1},
-    {0x402u, 11, 1, 27, 1},  {0x403u, 11, 1, 28, 1},  {0x7edu, 12, 1, 29, 1},
-    {0x7f4u, 12, 1, 30, 1},  {0x7f5u, 12, 1, 31, 1},  {0x7f8u, 12, 1, 32, 1},
-    {0x7f9u, 12, 1, 33, 1},  {0x802u, 12, 1, 34, 1},  {0x803u, 12, 1, 35, 1},
-    {0x1002u, 13, 1, 36, 1}, {0x1003u, 13, 1, 37, 1}, {0x1ff9u, 14, 1, 38, 1},
-    {0x2002u, 14, 1, 39, 1}, {0x2003u, 14, 1, 40, 1}, {0x3efcu, 15, 1, 41, 1},
-    {0x3efdu, 15, 1, 42, 1}, {0x3f7cu, 15, 1, 43, 1}, {0x3f7du, 15, 1, 44, 1},
-};
-
-/* ISO/IEC 14496-2 Table B-23: Intra RVLC last=0 entries (103 entries). */
-static const struct iso_mpeg4_tcoef iso_b23_rvlc_intra0[103] = {
-    {0x6u, 3, 0, 0, 1},      {0x7u, 3, 0, 0, 2},      {0xau, 4, 0, 0, 3},
-    {0x9u, 5, 0, 0, 4},      {0x14u, 6, 0, 0, 5},     {0x15u, 6, 0, 0, 6},
-    {0x34u, 7, 0, 0, 7},     {0x74u, 8, 0, 0, 8},     {0x75u, 8, 0, 0, 9},
-    {0xddu, 9, 0, 0, 10},    {0xecu, 9, 0, 0, 11},    {0x1ecu, 10, 0, 0, 12},
-    {0x1edu, 10, 0, 0, 13},  {0x1f4u, 10, 0, 0, 14},  {0x3ecu, 11, 0, 0, 15},
-    {0x3edu, 11, 0, 0, 16},  {0x3f4u, 11, 0, 0, 17},  {0x77du, 12, 0, 0, 18},
-    {0x7bcu, 12, 0, 0, 19},  {0xfbdu, 13, 0, 0, 20},  {0xfdcu, 13, 0, 0, 21},
-    {0x7bdu, 12, 0, 0, 22},  {0xfddu, 13, 0, 0, 23},  {0x1fbdu, 14, 0, 0, 24},
-    {0x1fdcu, 14, 0, 0, 25}, {0x1fddu, 14, 0, 0, 26}, {0x1ffcu, 15, 0, 0, 27},
-    {0x1u, 4, 0, 1, 1},      {0x8u, 5, 0, 1, 2},      {0x2du, 7, 0, 1, 3},
-    {0x6cu, 8, 0, 1, 4},     {0x6du, 8, 0, 1, 5},     {0xdcu, 9, 0, 1, 6},
-    {0x1ddu, 10, 0, 1, 7},   {0x3dcu, 11, 0, 1, 8},   {0x3ddu, 11, 0, 1, 9},
-    {0x77cu, 12, 0, 1, 10},  {0xfbcu, 13, 0, 1, 11},  {0x1f7du, 14, 0, 1, 12},
-    {0x1fbcu, 14, 0, 1, 13}, {0x4u, 5, 0, 2, 1},      {0x2cu, 7, 0, 2, 2},
-    {0xbcu, 9, 0, 2, 3},     {0x1dcu, 10, 0, 2, 4},   {0x3bcu, 11, 0, 2, 5},
-    {0x3bdu, 11, 0, 2, 6},   {0xefdu, 13, 0, 2, 7},   {0xf7cu, 13, 0, 2, 8},
-    {0xf7du, 13, 0, 2, 9},   {0x1efdu, 14, 0, 2, 10}, {0x1f7cu, 14, 0, 2, 11},
-    {0x5u, 5, 0, 3, 1},      {0x5cu, 8, 0, 3, 2},     {0xbdu, 9, 0, 3, 3},
-    {0x37du, 11, 0, 3, 4},   {0x6fcu, 12, 0, 3, 5},   {0xefcu, 13, 0, 3, 6},
-    {0x1dfdu, 14, 0, 3, 7},  {0x1efcu, 14, 0, 3, 8},  {0x1ffdu, 15, 0, 3, 9},
-    {0xcu, 6, 0, 4, 1},      {0x5du, 8, 0, 4, 2},     {0x1bdu, 10, 0, 4, 3},
-    {0x3fdu, 12, 0, 4, 4},   {0x6fdu, 12, 0, 4, 5},   {0x1bfdu, 14, 0, 4, 6},
-    {0xdu, 6, 0, 5, 1},      {0x7du, 9, 0, 5, 2},     {0x2fcu, 11, 0, 5, 3},
-    {0x5fcu, 12, 0, 5, 4},   {0x1bfcu, 14, 0, 5, 5},  {0x1dfcu, 14, 0, 5, 6},
-    {0x1cu, 7, 0, 6, 1},     {0x17cu, 10, 0, 6, 2},   {0x2fdu, 11, 0, 6, 3},
-    {0x5fdu, 12, 0, 6, 4},   {0x2ffcu, 15, 0, 6, 5},  {0x1du, 7, 0, 7, 1},
-    {0x17du, 10, 0, 7, 2},   {0x37cu, 11, 0, 7, 3},   {0xdfdu, 13, 0, 7, 4},
-    {0x2ffdu, 15, 0, 7, 5},  {0x3cu, 8, 0, 8, 1},     {0x1bcu, 10, 0, 8, 2},
-    {0xbfdu, 13, 0, 8, 3},   {0x17fdu, 14, 0, 8, 4},  {0x3du, 8, 0, 9, 1},
-    {0x1fdu, 11, 0, 9, 2},   {0xdfcu, 13, 0, 9, 3},   {0x37fcu, 15, 0, 9, 4},
-    {0x7cu, 9, 0, 10, 1},    {0x3fcu, 12, 0, 10, 2},  {0xfcu, 10, 0, 11, 1},
-    {0xbfcu, 13, 0, 11, 2},  {0xfdu, 10, 0, 12, 1},   {0x37fdu, 15, 0, 12, 2},
-    {0x1fcu, 11, 0, 13, 1},  {0x7fcu, 13, 0, 14, 1},  {0x7fdu, 13, 0, 15, 1},
-    {0xffcu, 14, 0, 16, 1},  {0xffdu, 14, 0, 17, 1},  {0x17fcu, 14, 0, 18, 1},
-    {0x3bfcu, 15, 0, 19, 1},
-};
-
-/* ISO/IEC 14496-2 Table B-24: Inter RVLC last=0 entries (103 entries). */
-static const struct iso_mpeg4_tcoef iso_b24_rvlc_inter0[103] = {
-    {0x6u, 3, 0, 0, 1},      {0x1u, 4, 0, 0, 2},      {0x4u, 5, 0, 0, 3},
-    {0x1cu, 7, 0, 0, 4},     {0x3cu, 8, 0, 0, 5},     {0x3du, 8, 0, 0, 6},
-    {0x7cu, 9, 0, 0, 7},     {0xfcu, 10, 0, 0, 8},    {0xfdu, 10, 0, 0, 9},
-    {0x1fcu, 11, 0, 0, 10},  {0x1fdu, 11, 0, 0, 11},  {0x3fcu, 12, 0, 0, 12},
-    {0x7fcu, 13, 0, 0, 13},  {0x7fdu, 13, 0, 0, 14},  {0xbfcu, 13, 0, 0, 15},
-    {0xbfdu, 13, 0, 0, 16},  {0xffcu, 14, 0, 0, 17},  {0xffdu, 14, 0, 0, 18},
-    {0x1ffcu, 15, 0, 0, 19}, {0x7u, 3, 0, 1, 1},      {0xcu, 6, 0, 1, 2},
-    {0x5cu, 8, 0, 1, 3},     {0x7du, 9, 0, 1, 4},     {0x17cu, 10, 0, 1, 5},
-    {0x2fcu, 11, 0, 1, 6},   {0x3fdu, 12, 0, 1, 7},   {0xdfcu, 13, 0, 1, 8},
-    {0x17fcu, 14, 0, 1, 9},  {0x17fdu, 14, 0, 1, 10}, {0xau, 4, 0, 2, 1},
-    {0x1du, 7, 0, 2, 2},     {0xbcu, 9, 0, 2, 3},     {0x2fdu, 11, 0, 2, 4},
-    {0x5fcu, 12, 0, 2, 5},   {0x1bfcu, 14, 0, 2, 6},  {0x1bfdu, 14, 0, 2, 7},
-    {0x5u, 5, 0, 3, 1},      {0x5du, 8, 0, 3, 2},     {0x17du, 10, 0, 3, 3},
-    {0x5fdu, 12, 0, 3, 4},   {0xdfdu, 13, 0, 3, 5},   {0x1dfcu, 14, 0, 3, 6},
-    {0x1ffdu, 15, 0, 3, 7},  {0x8u, 5, 0, 4, 1},      {0x6cu, 8, 0, 4, 2},
-    {0x37cu, 11, 0, 4, 3},   {0xefcu, 13, 0, 4, 4},   {0x2ffcu, 15, 0, 4, 5},
-    {0x9u, 5, 0, 5, 1},      {0xbdu, 9, 0, 5, 2},     {0x37du, 11, 0, 5, 3},
-    {0xefdu, 13, 0, 5, 4},   {0xdu, 6, 0, 6, 1},      {0x1bcu, 10, 0, 6, 2},
-    {0x6fcu, 12, 0, 6, 3},   {0x1dfdu, 14, 0, 6, 4},  {0x14u, 6, 0, 7, 1},
-    {0x1bdu, 10, 0, 7, 2},   {0x6fdu, 12, 0, 7, 3},   {0x2ffdu, 15, 0, 7, 4},
-    {0x15u, 6, 0, 8, 1},     {0x1dcu, 10, 0, 8, 2},   {0xf7cu, 13, 0, 8, 3},
-    {0x2cu, 7, 0, 9, 1},     {0x1ddu, 10, 0, 9, 2},   {0x1efcu, 14, 0, 9, 3},
-    {0x2du, 7, 0, 10, 1},    {0x3bcu, 11, 0, 10, 2},  {0x34u, 7, 0, 11, 1},
-    {0x77cu, 12, 0, 11, 2},  {0x6du, 8, 0, 12, 1},    {0xf7du, 13, 0, 12, 2},
-    {0x74u, 8, 0, 13, 1},    {0x1efdu, 14, 0, 13, 2}, {0x75u, 8, 0, 14, 1},
-    {0x1f7cu, 14, 0, 14, 2}, {0xdcu, 9, 0, 15, 1},    {0x1f7du, 14, 0, 15, 2},
-    {0xddu, 9, 0, 16, 1},    {0x1fbcu, 14, 0, 16, 2}, {0xecu, 9, 0, 17, 1},
-    {0x37fcu, 15, 0, 17, 2}, {0x1ecu, 10, 0, 18, 1},  {0x1edu, 10, 0, 19, 1},
-    {0x1f4u, 10, 0, 20, 1},  {0x3bdu, 11, 0, 21, 1},  {0x3dcu, 11, 0, 22, 1},
-    {0x3ddu, 11, 0, 23, 1},  {0x3ecu, 11, 0, 24, 1},  {0x3edu, 11, 0, 25, 1},
-    {0x3f4u, 11, 0, 26, 1},  {0x77du, 12, 0, 27, 1},  {0x7bcu, 12, 0, 28, 1},
-    {0x7bdu, 12, 0, 29, 1},  {0xfbcu, 13, 0, 30, 1},  {0xfbdu, 13, 0, 31, 1},
-    {0xfdcu, 13, 0, 32, 1},  {0xfddu, 13, 0, 33, 1},  {0x1fbdu, 14, 0, 34, 1},
-    {0x1fdcu, 14, 0, 35, 1}, {0x1fddu, 14, 0, 36, 1}, {0x37fdu, 15, 0, 37, 1},
-    {0x3bfcu, 15, 0, 38, 1},
-};
-
 static void push_signed_pair(struct msvdx_vlc_code *dst, size_t *n, uint32_t prefix, uint8_t plen,
                              uint16_t sym_pos)
 {
@@ -279,29 +175,15 @@ static void push_signed_pair(struct msvdx_vlc_code *dst, size_t *n, uint32_t pre
                                               (uint16_t)(sym_pos | s)};
 }
 
-static void append_signed_tcoef(struct msvdx_vlc_code *dst, size_t *n,
-                                const struct iso_mpeg4_tcoef *src, size_t count)
+static bool build_tcoef_slot(struct msvdx_vlc_table_set *out, uint16_t *used, uint8_t slot_idx,
+                             const struct iso_mpeg4_tcoef src[102])
 {
-    size_t i;
-    for (i = 0; i < count; ++i)
-        push_signed_pair(dst, n, src[i].bits, src[i].len,
+    struct msvdx_vlc_code buf[205];
+    size_t i, n = 0;
+    for (i = 0; i < 102u; ++i)
+        push_signed_pair(buf, &n, src[i].bits, src[i].len,
                          mpeg4_tcoef_symbol(src[i].last, src[i].run, src[i].level, 0u));
-}
-
-static bool build_tcoef_or_rvlc_slot(struct msvdx_vlc_table_set *out, uint16_t *used,
-                                     uint8_t slot_idx, const struct iso_mpeg4_tcoef *src,
-                                     size_t count, bool is_rvlc)
-{
-    struct msvdx_vlc_code buf[344];
-    size_t n = 0;
-    append_signed_tcoef(buf, &n, src, count);
-    if (is_rvlc) {
-        append_signed_tcoef(buf, &n, iso_rvlc_last1,
-                            sizeof(iso_rvlc_last1) / sizeof(iso_rvlc_last1[0]));
-        push_signed_pair(buf, &n, 0x00u, 4u, 0x1feu); /* RVLC ESCAPE s=0/1 */
-    } else {
-        buf[n++] = (struct msvdx_vlc_code){0x03u, 7, 0x0ffu}; /* Table B-16/B-17 ESCAPE */
-    }
+    buf[n++] = (struct msvdx_vlc_code){0x03u, 7, 0x0ffu}; /* ESCAPE */
     return msvdx_vlc_compile_slot(out, used, slot_idx, buf, n);
 }
 
@@ -356,20 +238,6 @@ static const struct mpeg4_fixed_slot mpeg4_fixed_slots[9] = {
     {8u, 13u, iso_b13_dc_luma}, {9u, 13u, iso_b14_dc_chroma}, {16u, 3u, iso_slot16_codes},
 };
 
-struct mpeg4_tcoef_slot_spec {
-    uint8_t slot;
-    uint8_t count;
-    bool is_rvlc;
-    const struct iso_mpeg4_tcoef *src;
-};
-
-static const struct mpeg4_tcoef_slot_spec mpeg4_tcoef_specs[4] = {
-    {10u, 102u, false, iso_b16_intra},
-    {11u, 102u, false, iso_b17_inter},
-    {12u, 103u, true, iso_b23_rvlc_intra0},
-    {13u, 103u, true, iso_b24_rvlc_inter0},
-};
-
 static bool compile_fixed_slots(struct msvdx_vlc_table_set *out, uint16_t *used)
 {
     size_t i = 0;
@@ -384,19 +252,15 @@ static bool compile_fixed_slots(struct msvdx_vlc_table_set *out, uint16_t *used)
 bool msvdx_vlc_build_mpeg4(struct msvdx_vlc_table_set *out)
 {
     uint16_t used = 0;
-    size_t i;
     if (!out)
         return false;
     memset(out, 0, sizeof(*out));
     if (!compile_fixed_slots(out, &used) || !build_cbpy_inter_slot(out, &used, 3u) ||
-        !build_mvd_slot(out, &used, 7u))
+        !build_mvd_slot(out, &used, 7u) || !build_tcoef_slot(out, &used, 10u, iso_b16_intra) ||
+        !build_tcoef_slot(out, &used, 11u, iso_b17_inter) ||
+        !build_dmv_slot(out, &used, 14u, true) || !build_dmv_slot(out, &used, 15u, false))
         return false;
-    for (i = 0; i < 4u; ++i) {
-        const struct mpeg4_tcoef_slot_spec *ts = &mpeg4_tcoef_specs[i];
-        if (!build_tcoef_or_rvlc_slot(out, &used, ts->slot, ts->src, ts->count, ts->is_rvlc))
-            return false;
-    }
-    if (!build_dmv_slot(out, &used, 14u, true) || !build_dmv_slot(out, &used, 15u, false))
-        return false;
+    out->slots[12] = out->slots[10];
+    out->slots[13] = out->slots[11];
     return msvdx_vlc_finish_set(out, used, 17u);
 }

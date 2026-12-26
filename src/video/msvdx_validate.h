@@ -21,6 +21,14 @@
 #define MSVDX_VALIDATE_MAX_CMD_BYTES 524288u
 #define MSVDX_VALIDATE_MAX_LLDMA_CHAIN 256u
 
+/* The row strides of stride_mask, the bits of the video interface's POULSBACK_VIDEO_STRIDE_*
+ * (asserted in kernel/video/poulsback_video.c). */
+#define MSVDX_VALIDATE_STRIDE_512 (1u << 0)
+#define MSVDX_VALIDATE_STRIDE_1024 (1u << 1)
+#define MSVDX_VALIDATE_STRIDE_2048 (1u << 2)
+#define MSVDX_VALIDATE_STRIDE_4096 (1u << 3)
+#define MSVDX_VALIDATE_STRIDE_1280 (1u << 4)
+
 struct msvdx_validate_bo {
     uint32_t gpu_va;
     uint32_t size;

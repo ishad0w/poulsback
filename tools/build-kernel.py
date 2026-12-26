@@ -42,7 +42,7 @@ MODULE_OBJECTS = (
     "poulsback_gem_hold.o poulsback_gem_object.o poulsback_display_gate.o poulsback_atomic.o poulsback_connector.o poulsback_lvds.o poulsback_acpi_backlight.o poulsback_lid.o poulsback_irq.o poulsback_engine_power.o poulsback_chip_power.o poulsback_sleep.o sgx535_engine_irq.o sgx535_engine121.o sgx535_use_code_bank.o "
     "sgx535_spm.o "
     "poulsback_cpu_power_control.o "
-    "poulsback_msvdx_hw.o poulsback_msvdx_fw.o poulsback_video.o msvdx_firmware.o msvdx_proto.o msvdx_s3.o msvdx_validate.o"
+    "poulsback_msvdx_hw.o poulsback_msvdx_fw.o poulsback_video.o msvdx_proto.o msvdx_s3.o msvdx_validate.o"
 )
 # Indirect calls the aggregate follows: the IRQ route's executor handler.
 STACK_CALLBACKS = {"sgx535_engine_irq_route_locked": ("engine_irq",)}
@@ -660,7 +660,6 @@ def project_sources(*, root=ROOT):
         "raster/sgx535_2d_encoder",
         "compiler/sgx535_use_code_bank",
         "raster/sgx535_spm",
-        "video/msvdx_firmware",
         "video/msvdx_proto",
         "video/msvdx_s3",
         "video/msvdx_validate",
@@ -669,8 +668,10 @@ def project_sources(*, root=ROOT):
         yield root / "src" / (name + ".h")
     # sgx535_spm.c includes this header-only owner of the ZLS bits.
     yield root / "src/raster/sgx535_zls.h"
-    # msvdx_validate.c includes the command-stream opcodes and limits (header only).
+    # msvdx_validate.c includes the command-stream opcodes and limits and the firmware's memory
+    # map (header only).
     yield root / "src/video/msvdx_cmd.h"
+    yield root / "src/video/msvdx_firmware.h"
 
 
 def module_selfcheck(selfcheck=False):

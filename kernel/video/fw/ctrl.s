@@ -57,8 +57,7 @@
     BNE  \skip
 .endm
 ; OVL_SCOPE reg, skip: branch to skip unless the job is MPEG-2 with ASYNC_MODE
-; not 0, the slice overlap's scope (spec A6; VLD is the
-; caller's check).
+; not 0, the slice overlap's scope (spec A6).
 .macro OVL_SCOPE reg, skip
     JOB_CODEC_IS \reg, CODEC_MPEG2
     BNE  \skip
@@ -84,8 +83,6 @@
 .assert (CTRL_BUF_CDMAA & 3) == 0, "CDMAA is word-aligned"
 .assert CTRL_BUF_CDMAA >= DATA_ADDR - MSVDX_FW_DATA_BASE, "core-DMA target inside our data"
 .assert ctrl_buf + CTRL_BUF_BYTES <= DATA_LIMIT, "core-DMA target inside our data"
-.equ MSVDX_RENDER_FLAG_VLD_SHIFT, 11
-.assert (1 << MSVDX_RENDER_FLAG_VLD_SHIFT) == MSVDX_RENDER_FLAG_VLD, "VLD flag bit"
 
 ; ctrl_run results (D1Re0).
 .equ CTRL_OK, 0
@@ -96,7 +93,7 @@
 .equ CTRL_E_RANGE, 5            ; rule S2: a register write outside the decode windows
 .equ CTRL_E_END, 6              ; no COMPLETION, or words after it
 .equ CTRL_E_TIMEOUT, 7          ; a bounded hardware wait (command window, RENDEC, DMA) expired
-.equ CTRL_E_NO_SR, 8            ; a VLD job reached COMPLETION without SR_SETUP (spec A6)
+.equ CTRL_E_NO_SR, 8            ; COMPLETION without an SR_SETUP before it (spec A6)
 .equ CTRL_E_DECODE, 9           ; an error bit in INTERRUPT_STATUS during the slice (A8)
 .equ CTRL_E_TOKEN, 10           ; a RENDEC token that is not this job's (A6)
 .equ CTRL_E_ORDER, 11           ; a VDEB event before the steps it needs (intel traps)
@@ -191,23 +188,21 @@
     MOV  D1Ar1, #MSVDX_IRQ_VEC_ERROR_DETECTED_SR
     REGW MSVDX_INTERRUPT_CLEAR, D1Ar1
 .endm
-.macro HW_LLDMA sync            ; the stream descriptor list on channel 0 (A5)
+.macro HW_SLLDMA                ; a VLC table's descriptor list on channel 0 (A5)
     ; Bits 27:0 are the list's byte VA >> 4: the shift drops the opcode. Wait
-    ; for the channel, then start it with DMAC_CH0_SELECT set and the job's MMU
-    ; group. SLLDMA (sync = 1) leaves a wait for COMPLETION (spec A6).
+    ; for the channel, then start it with DMAC_CH0_SELECT set and MMU group 0,
+    ; and leave a wait for COMPLETION (spec A6).
     MOV  D0FrT, D0Ar2
     LSL  D0FrT, D0FrT, #4
     MOV  D0Ar2, #0
     DCALL dma_wait
     CMP  D1Re0, #DMA_OK
     BNE  ctrl_fail
-    GLD  D1Ar3, ctrl_mmu_group
+    MOV  D1Ar3, #0
     MOV  D1Re0, #1
     DCALL dma_start
-.if \sync
     MOV  D1Ar5, #1
     GST  ctrl_sync_pending, D1Ar5
-.endif
 .endm
 ; FE_ENABLE: VEC_CONTROL from its value now: bit 16 (BITPLANE_FETCH_ENABLE)
 ; from the VC1_BITPLANE flag, bit 0 (ENTDEC_ENABLE_FE) set, the rest as read.
@@ -240,12 +235,7 @@
     MOV  D1Ar5, #0
     GST  ctrl_sync_pending, D1Ar5
 .Lno_sync\@:
-    ; The rest is for a VLD job only, which must have had its SR_SETUP.
-    GLD  D1Ar1, msg_buf + RENDER_FLAGS
-    LSR  D1Ar1, D1Ar1, #MSVDX_RENDER_FLAG_VLD_SHIFT
-    AND  D1Ar1, D1Ar1, #1
-    CMP  D1Ar1, #0
-    BEQ  .Lvld_done\@
+    ; The slice's bitstream is set up: the job had its SR_SETUP.
     GLD  D1Ar1, ctrl_sr_seen
     MOV  D1Re0, #CTRL_E_NO_SR
     CMP  D1Ar1, #0
@@ -285,10 +275,10 @@
     ; any restore completes first, as in Intel's firmware (the back end
     ; reaches the token without front-end data; slice.s .Lrestore_done).
     SYNC_LATER D1Ar1, .Lfe_now\@
-    B    .Lvld_done\@
+    B    .Lstarted\@
 .Lfe_now\@:
     FE_ENABLE
-.Lvld_done\@:
+.Lstarted\@:
 .endm
 
 ; SPACE_WAIT count, reg, mask: wait until space register reg reads non-zero
@@ -472,16 +462,13 @@ ctrl_run:
     ; "Slice overlap" (b), (c)).
     GST  slice_state, D1Ar1
     ; Overlap resolve point (a) (spec A6): only an
-    ; MPEG-2 VLD async render of the pending slice's picture (its tag and
+    ; MPEG-2 async render of the pending slice's picture (its tag and
     ; fence) goes on with a slice pending; any other job resolves it first, so
     ; a codec change, the VC-1 reset, a restore or a new context meets an idle
     ; back end. A failed resolve is fatal.
     GLD  D1Ar1, prev_pending
     CMP  D1Ar1, #0
     BEQ  .Lbe_idle
-    GLD  D1Ar1, msg_buf + RENDER_FLAGS
-    TST  D1Ar1, #MSVDX_RENDER_FLAG_VLD
-    BEQ  .Lresolve
     OVL_SCOPE D1Ar1, .Lresolve
     JOB_TAG D1Ar1
     GLD  D1Ar3, prev_tag
@@ -511,9 +498,9 @@ ctrl_run:
     BHI  ctrl_fail
     ; Fetch the control allocation into ctrl_buf (spec A5): the MTX core DMA
     ; takes D0Re0 bytes into local RAM, then channel 0 runs the render's
-    ; descriptor list (MMU group 0 for a VLD job, else 1) and is waited for.
+    ; descriptor list (MMU group 0) and is waited for.
     MOV  D0Ar2, #0
-    DCALL dma_wait              ; idle first (a previous job's stream LLDMA)
+    DCALL dma_wait              ; idle first
     CMP  D1Re0, #DMA_OK
     BNE  ctrl_fail
     LI   D1Ar1, CTRL_BUF_CDMAA
@@ -523,15 +510,8 @@ ctrl_run:
     LI   D0FrT, CDMAC_ENABLE
     ADD  D0Ar2, D0Ar2, D0FrT
     REGW MTX_CDMAC, D0Ar2
-    GLD  D1Ar3, msg_buf + RENDER_FLAGS
-    MOV  D1Ar5, D1Ar3
-    LSR  D1Ar5, D1Ar5, #MSVDX_RENDER_FLAG_VLD_SHIFT
-    AND  D1Ar5, D1Ar5, #1
-    MOV  D1Ar3, #1
-    SUB  D1Ar3, D1Ar3, D1Ar5    ; MMU group: 0 with VLD, 1 without
-    GST  ctrl_mmu_group, D1Ar3  ; the stream LLDMA uses it too
-    MOV  D1Ar5, #0
-    GST  ctrl_sync_pending, D1Ar5
+    MOV  D1Ar3, #0              ; MMU group
+    GST  ctrl_sync_pending, D1Ar3
     GLD  D0FrT, msg_buf + RENDER_LLDMA
     MOV  D0Ar2, #0
     MOV  D1Re0, #0              ; core DMA
@@ -550,11 +530,8 @@ ctrl_run:
     GST  job_restore, D1Ar1
     GST  job_range_y, D1Ar1     ; nor an earlier VC-1 job's range map (a restore's flush writes them)
     GST  job_range_uv, D1Ar1
-    ; Restore needed at intake (spec A4): a sync VLD job, not its picture's
+    ; Restore needed at intake (spec A4): a sync job, not its picture's
     ; first slice, in a new context.
-    GLD  D1Ar3, msg_buf + RENDER_FLAGS
-    TST  D1Ar3, #MSVDX_RENDER_FLAG_VLD
-    BEQ  .Lno_restore
     SYNC_LATER D1Ar3, .Lno_restore
     JOB_TAG D1Ar3
     GLD  D1Ar5, ctrl_prev_context
@@ -633,7 +610,7 @@ ctrl_run:
     MOV  D1Ar1, #0x440
     REGW VEC_MPEG4_BE_DATAPARTITION0_BASE_ADDR, D1Ar1
 .Lnot_mpeg4:
-    ; No job setup in the command window: on a normal VLD render the operating
+    ; No job setup in the command window: on a normal render the operating
     ; mode, END_SLICE_PICTURE and MACROBLOCK_NUMBER come from the host's RENDEC
     ; data; poulsback writes them only in the restore replays (spec A4).
     ; RENDER +20 and +24/+26 feed the firmware's own logic only.
@@ -661,13 +638,11 @@ ctrl_next:
     BEQ  .Lheader_vc1
     CMP  D0Re0, #OP_SR_SETUP
     BEQ  .Lsr_setup
-    CMP  D0Re0, #OP_LLDMA
-    BEQ  .Llldma
     CMP  D0Re0, #OP_SLLDMA
     BEQ  .Lslldma
     CMP  D0Re0, #OP_COMPLETION
     BEQ  .Lcompletion
-    MOV  D1Re0, #CTRL_E_OPCODE  ; NEXT_SEG and the unassigned opcodes
+    MOV  D1Re0, #CTRL_E_OPCODE  ; NEXT_SEG, an LLDMA of its own, the unassigned opcodes
     B    ctrl_fail
 
 ; HEADER: the slice parameters, then the context's save and restore descriptor
@@ -727,11 +702,8 @@ ctrl_next:
     HW_SR_SETUP
     MOV  D0Ar6, D0Re0
     B    ctrl_next
-.Llldma:
-    HW_LLDMA 0
-    B    ctrl_next
 .Lslldma:
-    HW_LLDMA 1
+    HW_SLLDMA
     B    ctrl_next
 
 ; RENDEC_WRITE: bits 27:20 reserved, bits 19:0 = words that follow.
@@ -810,16 +782,7 @@ ctrl_next:
 .Lknown_context:
     GST  ctrl_new_context, D1Ar5
     GST  ctrl_prev_context, D1Ar1
-    ; A VLD job's slice runs in hardware now: its events decide the reply.
-    GLD  D1Ar1, msg_buf + RENDER_FLAGS
-    LSR  D1Ar1, D1Ar1, #MSVDX_RENDER_FLAG_VLD_SHIFT
-    AND  D1Ar1, D1Ar1, #1
-    CMP  D1Ar1, #0
-    BNE  slice_events
-    MOV  D1Ar1, #0
-    GST  ctx_prev_saved, D1Ar1
-    MOV  D1Re0, #CTRL_OK
-    RET
+    B    slice_events           ; the slice runs in hardware now: its events decide the reply
 
 ; ctrl_regvalpair: REGVALPAIR_WRITE: bits 27:20 reserved, bits 19:0 = pairs of
 ; (register address, value) that follow. The address is the MTX bus address

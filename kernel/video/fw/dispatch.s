@@ -29,8 +29,6 @@ on_render:
     ; The host binds the directory and invalidates before it feeds the job, so
     ; the firmware only checks it (it never writes an MMU register, rule S1).
     GLD  D0Ar2, msg_buf + RENDER_PTD
-    LSR  D0Ar2, D0Ar2, #1       ; drop the invalidate request, bit 0
-    LSL  D0Ar2, D0Ar2, #1
     REGR D0Re0, MSVDX_MMU_DIR_LIST_BASE0
     CMP  D0Ar2, D0Re0
     BNE  .Lfailed

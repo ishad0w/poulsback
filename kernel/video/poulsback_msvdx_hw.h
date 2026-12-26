@@ -18,9 +18,8 @@ struct poulsback_vm;
 struct poulsback_msvdx_hw {
 	void __iomem *regs;
 	enum msvdx_fw_chip chip;
-	u32 mmio_base, mmio_size, comms_base;
+	u32 mmio_base, mmio_size;
 	u32 chip_id, core_id, core_rev, stride_mask;
-	u32 to_host_off, to_host_words, to_mtx_off, to_mtx_words;
 	u32 ram_bank_bytes;
 	u8 pci_rev;
 	/* The bound directory set and the one the next job is prepared in: each a private
@@ -34,12 +33,6 @@ struct poulsback_msvdx_hw {
 	u8 bound;
 	struct page **rendec_pages;
 	u32 rendec_pde_index, msvdx_pd_phys;
-	/* The checked built-in container, kept for the reload of a resume or a reset. */
-	u8 *fw_blob;
-	size_t fw_blob_bytes;
-	/* Built after the reset, when the MTX RAM bank size is read; kept here so that an upload
-	 * allocates nothing on a unit it has already reset. */
-	struct msvdx_fw_plan fw_plan;
 	bool mapped, power_on, fw_ready;
 	/* The S3 re-read recoveries since the bind. */
 	struct msvdx_s3_history s3;
@@ -68,15 +61,12 @@ int poulsback_msvdx_hw_prepare_job(struct poulsback_msvdx_hw *hw, struct poulsba
 				   bool wipe_rendec, const struct msvdx_live_gate *gate);
 u32 poulsback_msvdx_hw_prepared_pd(const struct poulsback_msvdx_hw *hw);
 int poulsback_msvdx_hw_bind_prepared(struct poulsback_msvdx_hw *hw);
-int poulsback_msvdx_hw_load_fw(struct drm_device *dev, struct poulsback_msvdx_hw *hw,
-			       bool vdc_owned, bool *hw_touched);
 int poulsback_msvdx_hw_reload_fw(struct drm_device *dev, struct poulsback_msvdx_hw *hw,
 				 bool vdc_owned);
 int poulsback_msvdx_hw_reload_admitted(struct drm_device *dev, struct poulsback_msvdx_hw *hw,
 				       bool vdc_owned, const struct msvdx_live_gate *live,
 				       int (*admit)(void *ctx));
-int poulsback_msvdx_fw_upload(struct drm_device *dev, struct poulsback_msvdx_hw *hw,
-			      const struct msvdx_fw_profile *prof);
+int poulsback_msvdx_fw_upload(struct drm_device *dev, struct poulsback_msvdx_hw *hw);
 int poulsback_msvdx_hw_send_msg(struct poulsback_msvdx_hw *hw, const u8 *msg, size_t bytes);
 int poulsback_msvdx_hw_pop_reply(struct drm_device *dev, struct poulsback_msvdx_hw *hw,
 				 struct msvdx_reply *reply);
