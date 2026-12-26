@@ -598,17 +598,17 @@ static void joined_calls(void)
 static void *heavy(const struct scene *s, unsigned steps)
 {
     static char text[16384];
-    size_t n = (size_t)snprintf(text, sizeof(text),
-                                "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
-                                "DCL TEMP[0]\nMOV TEMP[0], IN[0]\n");
+    int n = snprintf(text, sizeof(text),
+                     "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
+                     "DCL TEMP[0]\nMOV TEMP[0], IN[0]\n");
     for (unsigned i = 0; i < steps; i++) {
-        CHECK(n < sizeof(text));
-        n += (size_t)snprintf(text + n, sizeof(text) - n,
-                              "MAD TEMP[0], TEMP[0], TEMP[0].yzwx, IN[0].wzyx\n");
+        CHECK(n > 0 && n < (int)sizeof(text));
+        n += snprintf(text + n, sizeof(text) - (size_t)n,
+                      "MAD TEMP[0], TEMP[0], TEMP[0].yzwx, IN[0].wzyx\n");
     }
-    CHECK(n < sizeof(text));
-    n += (size_t)snprintf(text + n, sizeof(text) - n, "MOV OUT[0], TEMP[0]\nEND\n");
-    CHECK(n < sizeof(text));
+    CHECK(n > 0 && n < (int)sizeof(text));
+    n += snprintf(text + n, sizeof(text) - (size_t)n, "MOV OUT[0], TEMP[0]\nEND\n");
+    CHECK(n > 0 && n < (int)sizeof(text));
     return program(s->p, false, text);
 }
 /* A context whose draws test and write DEPTH, its planes and its colour cleared. */
