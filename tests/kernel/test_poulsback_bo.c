@@ -1212,7 +1212,8 @@ static void test_display_wait(void)
     out = (struct poulsback_bo_info){.abi = POULSBACK_BO_ABI, .handle = h};
     CHECK(poulsback_bo_info_ioctl(&dev, &out, &files[0]) == 0 &&
           out.features == (POULSBACK_BO_FEATURE_DISPLAY_WAIT | POULSBACK_BO_FEATURE_NOSTORE_SPLIT |
-                           POULSBACK_BO_FEATURE_2D_VIEW | POULSBACK_BO_FEATURE_CODE_WRITE) &&
+                           POULSBACK_BO_FEATURE_2D_VIEW | POULSBACK_BO_FEATURE_CODE_WRITE |
+                           POULSBACK_BO_FEATURE_2D_TURN | POULSBACK_BO_FEATURE_2D_OVER) &&
           out.reserved[0] == out.features);
     /* Never shown: at once, whatever the limit. */
     t = 50000000;

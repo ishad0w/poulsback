@@ -281,7 +281,10 @@ static void forced(void)
                                        band_px(GROUP_ROWS), 7));
     CHECK(
         poulsback_route_gpu_promoted(POULSBACK_ROUTE_UNMEASURED, true, 3, band_px(GROUP_ROWS), 2));
-    for (int c = POULSBACK_ROUTE_FB; c < POULSBACK_ROUTE_CLASSES; c++)
+    CHECK(!poulsback_route_gpu_promoted(POULSBACK_ROUTE_OVER_2D, false, 16384, 0, 1) &&
+          poulsback_route_gpu_promoted(POULSBACK_ROUTE_OVER_2D, false, 16385, 0, 1) &&
+          poulsback_route_gpu_promoted(POULSBACK_ROUTE_OVER_2D, true, 3, 0, 1));
+    for (int c = POULSBACK_ROUTE_FB; c < POULSBACK_ROUTE_OVER_2D; c++)
         for (uint64_t px = 1; px <= (uint64_t)1 << 24; px *= 4)
             CHECK(poulsback_route_gpu_promoted((enum poulsback_route_class)c, false, px,
                                                band_px(FRONT_HEIGHT), 3) ==
@@ -348,6 +351,20 @@ static void data(void)
     CHECK(!poulsback_route_data_dependent(POULSBACK_ROUTE_FB));
     CHECK(!poulsback_route_data_dependent(POULSBACK_ROUTE_OVER_SOLID_A8));
     CHECK(!poulsback_route_data_dependent(POULSBACK_ROUTE_OVER_SOLID));
+}
+
+/* An Over on the 2D core: no key names it, small ones stay on fb, which a wait makes no dearer, the
+ * band never matters, and it wins from a smaller size than any class of the 3D core. */
+static void over_2d(void)
+{
+    const enum poulsback_route_class cls = POULSBACK_ROUTE_OVER_2D;
+    CHECK(!one_quad(cls, false, 2280, 0) && one_quad(cls, false, 2310, 0));
+    CHECK(poulsback_route_data_dependent(cls) && poulsback_route_inside(cls) == cls);
+    for (uint64_t px = 1; px <= (uint64_t)1 << 24; px *= 2) {
+        CHECK(!poulsback_route_gpu_data(cls, px, 0, 0)); /* a copy or a skip for fb */
+        CHECK(!one_quad(POULSBACK_ROUTE_OVER_ARGB_INSIDE, false, px, band_px(GROUP_ROWS)) ||
+              one_quad(cls, false, px, 0));
+    }
 }
 
 /* The sampling: every point inside its rectangle, a source with a period read at every phase
@@ -440,6 +457,7 @@ int main(void)
     classes();
     flips();
     data();
+    over_2d();
     sampling();
     groups();
     forced();

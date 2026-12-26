@@ -908,7 +908,8 @@ retirement checks.
 ### Accelerated desktop
 
 The `2d-x11` contract covers the DDX's EXA fills and copies, DRI3 and Present. Admitted EXA
-Composite operations use the 3D core. Other operations can use a CPU route.
+Composite operations use the 3D core, plain Overs and turned copies the 2D core. Other operations
+can use a CPU route.
 [EXA Render](../internals/mesa/x-rendering.md#exa-render) and [the DDX guide](../internals/xorg.md)
 explain the supported routes.
 

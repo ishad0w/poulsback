@@ -98,7 +98,7 @@ struct poulsback_submit {
     __u32 mask_bo, mask_stencil;
 };
 
-/* SUBMIT_2D: a list of fills and copies for the 2D core on a context, in
+/* SUBMIT_2D: a list of fills, copies and blends for the 2D core on a context, in
  * order. Surfaces are linear views of 2D-class BOs from the BO list (whose
  * `flags` are 0: the kernel derives reads and writes from the operations).
  * Each operation is clipped to its surfaces and, with POULSBACK_2D_CLIP, to
@@ -117,7 +117,12 @@ struct poulsback_submit {
 
 #define POULSBACK_2D_FILL 1U
 #define POULSBACK_2D_COPY 2U
+#define POULSBACK_2D_OVER 3U
 #define POULSBACK_2D_CLIP 1U
+/* A COPY turned by 180 degrees. */
+#define POULSBACK_2D_TURN_180 2U
+/* The pixels one OVER or turned COPY may write after clipping. */
+#define POULSBACK_2D_MAX_SLOW_PIXELS (1U << 16)
 
 /* `offset` into the BO is a multiple of 8, `stride` a multiple of
  * POULSBACK_2D_STRIDE_ALIGN up to POULSBACK_2D_MAX_STRIDE bytes and at least a
@@ -138,7 +143,11 @@ struct poulsback_2d_rect {
 /* `rop` is an X11 GX function (0-15) of the fill pixel or source and the
  * destination. FILL: `pixel` in the destination's format. COPY: from `src`
  * at (`src_x`, `src_y`), the same format as `dst`; one surface onto itself
- * copies as if through a temporary, two different views of one BO are refused. */
+ * copies as if through a temporary, two different views of one BO are refused.
+ * With TURN_180 the source rectangle there, of `rect`'s extents, is turned,
+ * `rop` is 3 (GXcopy) and the two BOs differ. OVER: ARGB8888 with
+ * premultiplied colours from `src` at (`src_x`, `src_y`) over an ARGB8888 or
+ * XRGB8888 `dst` in another BO; `rop` is 0. */
 struct poulsback_2d_op {
     __u32 kind, flags, rop, dst, src, pixel;
     struct poulsback_2d_rect rect;

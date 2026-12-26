@@ -91,9 +91,6 @@ static int contains(const struct sgx535_2d_raster_rect *r, int64_t x, int64_t y)
     return x >= r->x && y >= r->y && x < (int64_t)r->x + r->width && y < (int64_t)r->y + r->height;
 }
 
-/* Discover effective size by pixel membership, not production interval
- * clipping. */
-
 /* Decode the emitted truth table per bit, independently of production tables.
  */
 static uint32_t truth_table(uint32_t code, uint32_t s, uint32_t d, int fill)
@@ -313,10 +310,12 @@ static void memory_cases(void)
                     if (n != 0)
                         interpret(w, n, a + GUARD, self ? a + GUARD : b + GUARD, bpp);
                 }
-                /* The pixel query is the command's clipped size (its word before FLUSH). */
-                CHECK(sgx535_2d_raster_pixels(is_copy ? &s : NULL, is_copy ? &sr : NULL, &d, &dr,
-                                              &clip) ==
-                      (n ? (uint64_t)(w[n - 2] >> 12 & 4095u) * (w[n - 2] & 4095u) : 0u));
+                /* The clip query is the command's size word (before FLUSH), and nothing exactly
+                 * when it has no words. */
+                struct sgx535_2d_raster_rect drawn;
+                CHECK(sgx535_2d_raster_clipped(is_copy ? &s : NULL, &sr, 0, &d, &dr, &clip,
+                                               &drawn) == (n != 0));
+                CHECK(!n || w[n - 2] == (drawn.width << 12 | drawn.height));
                 for (index = 0; index < BYTES; ++index) {
                     unsigned char actual = (self ? a : b)[GUARD + index];
                     /* XRGB top bytes of touched pixels are unspecified. */
@@ -347,6 +346,129 @@ static void memory_cases(void)
             }
         }
     }
+}
+
+static uint32_t blend(uint32_t s, uint32_t d)
+{
+    uint32_t v = 0;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        uint32_t c = (s >> shift & 255u) + ((255u - (s >> 24)) * (d >> shift & 255u) + 127u) / 255u;
+        v |= (c > 255u ? 255u : c) << shift;
+    }
+    return v;
+}
+
+/* Turned copies and Over between two objects: the words' fields read back into pixels against an
+ * oracle that visits every destination pixel. */
+static void turns_and_over(void)
+{
+    static uint32_t src[24 * 32], dst[24 * 32], want[24 * 32];
+    static unsigned char seen[2];
+    const struct sgx535_2d_raster_surface s = base;
+    struct sgx535_2d_raster_surface d = base;
+    uint32_t w[WORDS];
+    d.storage_id = 2;
+    d.offset_bytes = 0x8000;
+    for (unsigned iteration = 0; iteration < 20000; ++iteration) {
+        const unsigned over = iteration & 1u;
+        const int32_t near = iteration < 64 ? 0 : 10;
+        const uint32_t extent = iteration < 64 ? 12 : 30;
+        struct sgx535_2d_raster_rect sr = {(int32_t)(random_word() % (extent + 10)) - near,
+                                           (int32_t)(random_word() % (extent + 10)) - near,
+                                           random_word() % extent, random_word() % extent};
+        struct sgx535_2d_raster_rect dr = {(int32_t)(random_word() % 45u) - 10,
+                                           (int32_t)(random_word() % 45u) - 10, sr.width,
+                                           sr.height};
+        struct sgx535_2d_raster_rect clip = {(int32_t)(random_word() % 35u) - 5,
+                                             (int32_t)(random_word() % 35u) - 5,
+                                             random_word() % 30u, random_word() % 30u};
+        const struct sgx535_2d_raster_rect *c = iteration & 8u ? &clip : NULL;
+        struct sgx535_2d_raster_rect drawn;
+        size_t n = 99;
+        d.format = iteration & 16u ? SGX535_2D_RASTER_ARGB8888 : SGX535_2D_RASTER_XRGB8888;
+        if (!over)
+            d.format = s.format;
+        for (unsigned i = 0; i < 24u * 32u; ++i) {
+            src[i] = random_word();
+            want[i] = dst[i] = random_word();
+        }
+        for (int32_t y = 0; y < 24; ++y)
+            for (int32_t x = 0; x < 24; ++x) {
+                int64_t sx = (int64_t)x - dr.x, sy = (int64_t)y - dr.y;
+                if (!contains(&dr, x, y) || (c && !contains(c, x, y)))
+                    continue;
+                if (!over) {
+                    sx = (int64_t)sr.width - 1 - sx;
+                    sy = (int64_t)sr.height - 1 - sy;
+                }
+                sx += sr.x;
+                sy += sr.y;
+                if (sx < 0 || sy < 0 || sx >= 24 || sy >= 24)
+                    continue;
+                want[y * 32 + x] =
+                    over ? blend(src[sy * 32 + sx], dst[y * 32 + x]) : src[sy * 32 + sx];
+                ++pixels;
+            }
+        CHECK((over ? sgx535_2d_raster_between(SGX535_2D_RASTER_OVER, &s, &sr, &d, &dr, c, w, WORDS,
+                                               &n)
+                    : sgx535_2d_raster_between(SGX535_2D_RASTER_TURN, &s, &sr, &d, &dr, c, w, WORDS,
+                                               &n)) == SGX535_2D_RASTER_OK);
+        CHECK(sgx535_2d_raster_clipped(&s, &sr, !over, &d, &dr, c, &drawn) == (n != 0));
+        if (n) {
+            const uint32_t at = w[n - 3], size = w[n - 2], start = w[over ? 8 : 5];
+            CHECK(n == (over ? 13u : 11u) && start >> 24 == 0x30 && !(at >> 24) && !(size >> 24));
+            CHECK(size == (drawn.width << 12 | drawn.height) &&
+                  at == ((uint32_t)drawn.x << 12 | (uint32_t)drawn.y));
+            CHECK(w[over ? 9 : 6] == (over ? 0x8003ccccu : 0x8400ccccu));
+            for (unsigned iy = 0; iy < (size & 4095u); ++iy)
+                for (unsigned ix = 0; ix < size >> 12; ++ix) {
+                    unsigned sx = (start >> 12 & 4095u) + ix, sy = (start & 4095u) + iy;
+                    uint32_t *to = &dst[((at & 4095u) + iy) * 32u + (at >> 12) + ix];
+                    if (!over) {
+                        sx = (start >> 12 & 4095u) - ix;
+                        sy = (start & 4095u) - iy;
+                    }
+                    CHECK(sx < 24 && sy < 24 && (at >> 12) + ix < 24 && (at & 4095u) + iy < 24);
+                    *to = over ? blend(src[sy * 32u + sx], *to) : src[sy * 32u + sx];
+                }
+            seen[over] = 1;
+        }
+        CHECK(!memcmp(dst, want, sizeof(dst)));
+        ++operations;
+    }
+    CHECK(seen[0] && seen[1]);
+}
+
+static void turn_and_over_literals(void)
+{
+    static const uint32_t over[] = {0x70000000, 0xa0060100, 0x9000,    0x20000004, 0x09000000,
+                                    0x09000000, 0x90060100, 0x1000,    0x30004006, 0x8003cccc,
+                                    0x2003,     0x7005,     0xf0000000};
+    /* A 7x5 rectangle at (4, 6): the start is its bottom right. */
+    static const uint32_t turned[] = {0x70000000, 0xa0060100, 0x9000,     0x90060100,
+                                      0x1000,     0x3000a00a, 0x8400cccc, 0xffffffff,
+                                      0x2003,     0x7005,     0xf0000000};
+    const struct sgx535_2d_raster_surface s = {
+        1, 0x1000, 8192, 64, 32, 256, SGX535_2D_RASTER_ARGB8888};
+    const struct sgx535_2d_raster_rect sr = {4, 6, 7, 5}, dr = {2, 3, 7, 5};
+    struct sgx535_2d_raster_surface d = s;
+    uint32_t w[WORDS];
+    size_t n = 0;
+    d.storage_id = 2;
+    d.offset_bytes = 0x9000;
+    CHECK(sgx535_2d_raster_between(SGX535_2D_RASTER_OVER, &s, &sr, &d, &dr, NULL, w, 13, &n) ==
+              SGX535_2D_RASTER_OK &&
+          n == 13);
+    words_equal(w, over, 13);
+    d.format = SGX535_2D_RASTER_XRGB8888; /* blended as ARGB */
+    CHECK(sgx535_2d_raster_between(SGX535_2D_RASTER_OVER, &s, &sr, &d, &dr, NULL, w, 13, &n) ==
+          SGX535_2D_RASTER_OK);
+    words_equal(w, over, 13);
+    d.format = s.format;
+    CHECK(sgx535_2d_raster_between(SGX535_2D_RASTER_TURN, &s, &sr, &d, &dr, NULL, w, 11, &n) ==
+              SGX535_2D_RASTER_OK &&
+          n == 11);
+    words_equal(w, turned, 11);
 }
 
 static void prime(uint32_t *w, size_t *n)
@@ -532,6 +654,53 @@ static void rejection_and_edges(void)
 #undef REJECT_COPY
 }
 
+static void turn_and_over_rejections(void)
+{
+    struct sgx535_2d_raster_surface s = base, d = base;
+    struct sgx535_2d_raster_rect r = {0, 0, 7, 5}, q = r;
+    uint32_t w[WORDS];
+    size_t n;
+#define REJECT(call, expected)                                                                     \
+    do {                                                                                           \
+        prime(w, &n);                                                                              \
+        CHECK((call) == (expected));                                                               \
+        unchanged(w, n);                                                                           \
+    } while (0)
+#define OVER(capacity)                                                                             \
+    sgx535_2d_raster_between(SGX535_2D_RASTER_OVER, &s, &r, &d, &q, NULL, w, capacity, &n)
+#define TURN(capacity)                                                                             \
+    sgx535_2d_raster_between(SGX535_2D_RASTER_TURN, &s, &r, &d, &q, NULL, w, capacity, &n)
+    /* One object, even one view of it, and overlapping objects. */
+    REJECT(OVER(WORDS), SGX535_2D_RASTER_UNPROVEN_ALIAS);
+    REJECT(TURN(WORDS), SGX535_2D_RASTER_UNPROVEN_ALIAS);
+    d.storage_id = 2;
+    REJECT(OVER(WORDS), SGX535_2D_RASTER_UNPROVEN_ALIAS);
+    d.offset_bytes = 0x8000;
+    REJECT(OVER(12), SGX535_2D_RASTER_NO_SPACE);
+    REJECT(TURN(10), SGX535_2D_RASTER_NO_SPACE);
+    d.format = SGX535_2D_RASTER_XRGB8888;
+    REJECT(TURN(WORDS), SGX535_2D_RASTER_UNSUPPORTED);
+    s.format = SGX535_2D_RASTER_XRGB8888;
+    REJECT(OVER(WORDS), SGX535_2D_RASTER_UNSUPPORTED);
+    s.format = SGX535_2D_RASTER_ARGB8888;
+    d.format = SGX535_2D_RASTER_RGB565;
+    REJECT(OVER(WORDS), SGX535_2D_RASTER_UNSUPPORTED);
+    d.format = SGX535_2D_RASTER_ARGB8888;
+    q.width = 6;
+    REJECT(OVER(WORDS), SGX535_2D_RASTER_UNSUPPORTED);
+    REJECT(TURN(WORDS), SGX535_2D_RASTER_UNSUPPORTED);
+    REJECT(sgx535_2d_raster_between(SGX535_2D_RASTER_OVER, NULL, &r, &d, &q, NULL, w, WORDS, &n),
+           SGX535_2D_RASTER_INVALID_ARGUMENT);
+    REJECT(
+        sgx535_2d_raster_between((enum sgx535_2d_raster_how)0, &s, &r, &d, &q, NULL, w, WORDS, &n),
+        SGX535_2D_RASTER_UNSUPPORTED);
+    REJECT(sgx535_2d_raster_between(SGX535_2D_RASTER_TURN, &s, NULL, &d, &q, NULL, w, WORDS, &n),
+           SGX535_2D_RASTER_INVALID_ARGUMENT);
+#undef REJECT
+#undef OVER
+#undef TURN
+}
+
 static void rgb565_roundtrip(void)
 {
     struct sgx535_2d_raster_surface s = base;
@@ -572,7 +741,6 @@ static void volume_mip_copies(void)
                                                 SGX535_2D_RASTER_COPY, words, WORDS,
                                                 &written) == SGX535_2D_RASTER_OK);
                     CHECK(written == SGX535_2D_RASTER_COPY_WORDS);
-                    CHECK(sgx535_2d_raster_pixels(&src, &rect, &dst, &rect, NULL) == count);
                     tested++;
                     tiny += count < 32u;
                     offset += count * 4u;
@@ -597,6 +765,9 @@ int main(void)
     rejection_and_edges();
     rgb565_roundtrip();
     memory_cases();
+    turn_and_over_literals();
+    turn_and_over_rejections();
+    turns_and_over();
     printf("PASS CPU_NATIVE2D_RASTER checks=%lu operations=%lu oracle_pixels=%lu\n", checks,
            operations, pixels);
     puts("No MMIO/submission/GPU access.");

@@ -72,7 +72,9 @@ _Static_assert(offsetof(struct poulsback_submit_2d, bos) == 24, "submit 2D point
 _Static_assert(_IOC_NR(DRM_IOCTL_PB_SUBMIT_2D) == 0x74, "submit 2D slot52");
 _Static_assert(POULSBACK_2D_ARGB8888 == 1 && POULSBACK_2D_XRGB8888 == 2 &&
                    POULSBACK_2D_RGB565 == 3 && POULSBACK_2D_FILL == 1 && POULSBACK_2D_COPY == 2 &&
-                   POULSBACK_2D_CLIP == 1,
+                   POULSBACK_2D_CLIP == 1 && POULSBACK_2D_OVER == 3 && POULSBACK_2D_TURN_180 == 2 &&
+                   POULSBACK_2D_MAX_SLOW_PIXELS == 65536 && POULSBACK_BO_FEATURE_2D_TURN == 16 &&
+                   POULSBACK_BO_FEATURE_2D_OVER == 32,
                "2D values ABI1");
 int main(void)
 {

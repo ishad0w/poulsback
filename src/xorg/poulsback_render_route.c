@@ -21,10 +21,17 @@
  * Not measured: a job of several rectangles. */
 #define ROUTE_FIXED_NS 80000u
 #define ROUTE_BAND_DNS 114u /* tenths of a nanosecond per band pixel */
+/* The 2D core's own fixed cost, for an Over that is waited for: one of 45 x 45 took 282 us alone in
+ * its job and one of 128 x 128 480 us, so about 250 us are fixed, less the 25 or so that an Over
+ * costs fb beside its pixels. Both take as long at about 2,300 pixels. In a queue the fixed cost is
+ * about 20 us, and one of 32 x 32 took 33 us instead of fb's 139; but the first Over of a queue
+ * looks like one that is waited for. */
+#define ROUTE_2D_FIXED_NS 225000u
 
 /* Nanoseconds per quad pixel. The crossovers of OVER_ARGB, OVER_SOLID_A8 and BLEND are measured
  * (about 85,000 to 117,000 pixels); those of the other rows follow from the formula only.
- * BLEND_INSIDE has the cost of the dearer of its two families. */
+ * BLEND_INSIDE has the cost of the dearer of its two families. OVER_2D's gpu_ns is that of
+ * queued Overs from 160 x 160 to the whole screen (13.9 to 15.4 ns). */
 struct route_cost {
     uint16_t fb_ns, gpu_ns;
 };
@@ -37,6 +44,7 @@ static const struct route_cost cost[POULSBACK_ROUTE_CLASSES] = {
     [POULSBACK_ROUTE_OVER_ARGB_INSIDE] = {113, 8},
     [POULSBACK_ROUTE_OVER_SOLID_A8_INSIDE] = {111, 15},
     [POULSBACK_ROUTE_BLEND_INSIDE] = {111, 10},
+    [POULSBACK_ROUTE_OVER_2D] = {113, 15},
 };
 
 /* fb's nanoseconds per quad pixel when no group of pixels blends: an opaque source is a copy, a
@@ -44,7 +52,7 @@ static const struct route_cost cost[POULSBACK_ROUTE_CLASSES] = {
 static const uint8_t plain_ns[POULSBACK_ROUTE_CLASSES] = {
     [POULSBACK_ROUTE_OVER_ARGB] = 8,    [POULSBACK_ROUTE_OVER_TILE] = 31,
     [POULSBACK_ROUTE_BLEND] = 8,        [POULSBACK_ROUTE_OVER_ARGB_INSIDE] = 8,
-    [POULSBACK_ROUTE_BLEND_INSIDE] = 8,
+    [POULSBACK_ROUTE_BLEND_INSIDE] = 8, [POULSBACK_ROUTE_OVER_2D] = 8,
 };
 
 /* The measured families onto the RGB24 front, none with a repeating mask. Any other is
@@ -99,10 +107,11 @@ static bool sized_gpu(enum poulsback_route_class cls, uint64_t fb_x100, uint64_t
                       uint64_t band_px)
 {
     const uint64_t gpu_x100 = (uint64_t)cost[cls].gpu_ns * 100u;
+    const uint64_t fixed_ns = cls == POULSBACK_ROUTE_OVER_2D ? ROUTE_2D_FIXED_NS : ROUTE_FIXED_NS;
     if (fb_x100 <= gpu_x100)
         return false;
     return (fb_x100 - gpu_x100) * px * 10u >
-           ((uint64_t)ROUTE_FIXED_NS * 10u + (uint64_t)ROUTE_BAND_DNS * band_px) * 100u;
+           (fixed_ns * 10u + (uint64_t)ROUTE_BAND_DNS * band_px) * 100u;
 }
 
 bool poulsback_route_gpu(enum poulsback_route_class cls, bool must_gpu, uint64_t px,
@@ -118,7 +127,7 @@ bool poulsback_route_gpu(enum poulsback_route_class cls, bool must_gpu, uint64_t
 bool poulsback_route_gpu_promoted(enum poulsback_route_class cls, bool must_gpu, uint64_t px,
                                   uint64_t band_px, uint32_t quads)
 {
-    if (cls == POULSBACK_ROUTE_UNMEASURED)
+    if (cls == POULSBACK_ROUTE_UNMEASURED || cls == POULSBACK_ROUTE_OVER_2D)
         return must_gpu || px > ROUTE_PROMOTED_FB_PX;
     return poulsback_route_gpu(cls, must_gpu, px, band_px, quads);
 }
@@ -143,7 +152,7 @@ bool poulsback_route_data_dependent(enum poulsback_route_class cls)
 {
     return cls == POULSBACK_ROUTE_OVER_ARGB || cls == POULSBACK_ROUTE_OVER_TILE ||
            cls == POULSBACK_ROUTE_BLEND || cls == POULSBACK_ROUTE_OVER_ARGB_INSIDE ||
-           cls == POULSBACK_ROUTE_BLEND_INSIDE;
+           cls == POULSBACK_ROUTE_BLEND_INSIDE || cls == POULSBACK_ROUTE_OVER_2D;
 }
 
 enum poulsback_route_class poulsback_route_inside(enum poulsback_route_class cls)

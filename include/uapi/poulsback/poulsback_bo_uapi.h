@@ -64,6 +64,10 @@ struct poulsback_bo_create {
 #define POULSBACK_BO_FEATURE_2D_VIEW 4U
 /* BO_CODE_WRITE exists, and is the CPU's only way to write a CODE BO. */
 #define POULSBACK_BO_FEATURE_CODE_WRITE 8U
+/* SUBMIT_2D takes POULSBACK_2D_TURN_180. */
+#define POULSBACK_BO_FEATURE_2D_TURN 16U
+/* SUBMIT_2D takes POULSBACK_2D_OVER. */
+#define POULSBACK_BO_FEATURE_2D_OVER 32U
 struct poulsback_bo_info {
     __u32 abi, handle, flags, bo_class;
     __u64 size, gpu_va, mmap_offset;

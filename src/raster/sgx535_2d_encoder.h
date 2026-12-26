@@ -13,10 +13,12 @@
 #include <stdint.h>
 #endif
 
-/* One fill or one copy as the SGX535 2D core's slave-port words. Every command is FENCE ... FLUSH
+/* One fill, copy or Over as the SGX535 2D core's slave-port words. Every command is FENCE ... FLUSH
  * and stands alone; its size word is the second-last word. */
 #define SGX535_2D_RASTER_FILL_WORDS 8u
 #define SGX535_2D_RASTER_COPY_WORDS 11u
+#define SGX535_2D_RASTER_OVER_WORDS 13u
+#define SGX535_2D_RASTER_MAX_WORDS SGX535_2D_RASTER_OVER_WORDS
 /* Offsets are relative to TWOD_REQ_BASE, inside this domain. */
 #define SGX535_2D_RASTER_ADDRESS_BYTES 0x10000000ull
 /* The core reads the 15-bit stride field as signed (HW-2D-002). */
@@ -64,6 +66,15 @@ enum sgx535_2d_raster_status {
     SGX535_2D_RASTER_NO_SPACE = 6
 };
 
+/* What sgx535_2d_raster_between draws. */
+enum sgx535_2d_raster_how {
+    /* The source turned by 180 degrees, in the same format. */
+    SGX535_2D_RASTER_TURN = 1,
+    /* An ARGB8888 source with premultiplied colours Over an ARGB8888 or XRGB8888 destination:
+     * source + (1 - its alpha) * destination in every channel. */
+    SGX535_2D_RASTER_OVER = 2
+};
+
 /* storage_id names the backing object (trusted caller; 0 is refused): equal
  * ids are one object, different ids never alias. offset_bytes is pixel
  * (0, 0) relative to TWOD_REQ_BASE; allocation_bytes are accessible from it. */
@@ -86,7 +97,7 @@ struct sgx535_2d_raster_rect {
 };
 
 /* clip may be NULL; it clips destination coordinates. On OK, *written is
- * SGX535_2D_RASTER_FILL_WORDS (or _COPY_WORDS) words at the start of out, or 0
+ * SGX535_2D_RASTER_FILL_WORDS (_COPY_WORDS, _OVER_WORDS) words at the start of out, or 0
  * with out untouched when nothing is left after clipping (any capacity). On
  * any error out and *written are unchanged. Inputs, out and written must not
  * overlap. */
@@ -105,12 +116,20 @@ enum sgx535_2d_raster_status sgx535_2d_raster_copy(const struct sgx535_2d_raster
                                                    enum sgx535_2d_raster_rop rop, uint32_t *out,
                                                    size_t capacity, size_t *written);
 
-/* The pixels the command of sgx535_2d_raster_copy, or of _fill with src and src_rect NULL, writes
- * for the same accepted arguments: 0 when clipping leaves nothing. */
-uint64_t sgx535_2d_raster_pixels(const struct sgx535_2d_raster_surface *src,
-                                 const struct sgx535_2d_raster_rect *src_rect,
-                                 const struct sgx535_2d_raster_surface *dst,
-                                 const struct sgx535_2d_raster_rect *dst_rect,
-                                 const struct sgx535_2d_raster_rect *clip);
+/* Draws src_rect into dst_rect, which has the same extents and is in another object. */
+enum sgx535_2d_raster_status sgx535_2d_raster_between(
+    enum sgx535_2d_raster_how how, const struct sgx535_2d_raster_surface *src,
+    const struct sgx535_2d_raster_rect *src_rect, const struct sgx535_2d_raster_surface *dst,
+    const struct sgx535_2d_raster_rect *dst_rect, const struct sgx535_2d_raster_rect *clip,
+    uint32_t *out, size_t capacity, size_t *written);
+
+/* The destination pixels the command for the same accepted arguments writes; src and src_rect are
+ * NULL for a fill, turned is 1 for a turned copy. 0, out untouched, when nothing is left. */
+int sgx535_2d_raster_clipped(const struct sgx535_2d_raster_surface *src,
+                             const struct sgx535_2d_raster_rect *src_rect, int turned,
+                             const struct sgx535_2d_raster_surface *dst,
+                             const struct sgx535_2d_raster_rect *dst_rect,
+                             const struct sgx535_2d_raster_rect *clip,
+                             struct sgx535_2d_raster_rect *out);
 
 #endif

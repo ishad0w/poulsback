@@ -32,6 +32,7 @@ enum poulsback_route_class {
     POULSBACK_ROUTE_OVER_ARGB_INSIDE,
     POULSBACK_ROUTE_OVER_SOLID_A8_INSIDE,
     POULSBACK_ROUTE_BLEND_INSIDE,
+    POULSBACK_ROUTE_OVER_2D, /* OVER_ARGB on the 2D core: no band, any target without alpha */
     POULSBACK_ROUTE_CLASSES
 };
 
@@ -51,7 +52,8 @@ bool poulsback_route_gpu(enum poulsback_route_class, bool must_gpu, uint64_t px,
                          uint32_t quads);
 
 /* The same for a pixmap promoted to scanout memory, whose flips wait for its GPU work: fb draws a
- * family without a row up to ROUTE_PROMOTED_FB_PX pixels, whatever its quad count. */
+ * family without a row, and an Over the 2D core would draw, up to ROUTE_PROMOTED_FB_PX pixels,
+ * whatever the quad count. */
 bool poulsback_route_gpu_promoted(enum poulsback_route_class, bool must_gpu, uint64_t px,
                                   uint64_t band_px, uint32_t quads);
 

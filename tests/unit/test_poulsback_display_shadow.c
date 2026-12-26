@@ -229,6 +229,7 @@ static Bool initial_clone_asked[4];
  * EXA's CopyArea was asked for, scratch GCs out, the damage and its boxes. */
 static PixmapRec screen_pixmap = {.drawable = {.depth = 24, .pScreen = &model_screen}};
 static int flushes, scratch_gcs, set_fronts;
+static Bool undrawn; /* a new rotation shadow's drawing lies in X's open 2D job */
 struct copy {
     PixmapPtr dst;
     int sx, sy, w, h, dx, dy;
@@ -824,7 +825,7 @@ int drmModeSetCrtc(int fd, uint32_t crtcId, uint32_t bufferId, uint32_t x, uint3
         p->owner = 0;
         return 0;
     }
-    CHECK(count > 0 && mode != NULL);
+    CHECK(count > 0 && mode != NULL && !undrawn);
     if (fail_set_crtc_count > 0) {
         fail_set_crtc_count--;
         errno = fail_set_crtc_errno;
@@ -911,6 +912,7 @@ void poulsback_exa_flush(struct poulsback *pb)
 {
     CHECK(pb == &model_pb);
     flushes++;
+    undrawn = FALSE;
 }
 void poulsback_exa_free_wrapped(struct poulsback_pixmap *priv)
 {
@@ -1071,6 +1073,7 @@ Bool xf86CrtcRotate(xf86CrtcPtr crtc)
         crtc->rotatedPixmap = crtc_shadow_create(crtc, data, width, height);
         if (!crtc->rotatedPixmap)
             return FALSE;
+        undrawn = TRUE;
     }
     return TRUE;
 }

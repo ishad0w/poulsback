@@ -117,6 +117,20 @@ void poulsback_copy_within(void *map, ptrdiff_t pitch, int sx, int sy, int dx, i
                 (size_t)width * sizeof(uint32_t));
 }
 
+bool poulsback_copy_turn(const int32_t m[3][3])
+{
+    const int32_t one = 1 << 16;
+    return m[0][0] == -one && !m[0][1] && !(m[0][2] % one) && !m[1][0] && m[1][1] == -one &&
+           !(m[1][2] % one) && !m[2][0] && !m[2][1] && m[2][2] == one;
+}
+
+void poulsback_copy_turned_from(const int32_t m[3][3], int width, int height, int *x, int *y)
+{
+    const int32_t one = 1 << 16;
+    *x = m[0][2] / one - (*x + width);
+    *y = m[1][2] / one - (*y + height);
+}
+
 bool poulsback_copy_flips(const int32_t m[3][3], int *rows)
 {
     const int32_t one = 1 << 16;

@@ -51,7 +51,7 @@ the writer checks and when the previous image can be released.
 
 The X server passes eligible pixmap operations to EXA. The display driver collects rectangles,
 surface descriptions and buffer handles into a typed 2D request. The kernel validates the request
-and encodes commands for the blitter.
+and encodes commands for the blitter. Plain Overs and turned copies take the same path.
 
 Before pushing the job to the scheduler, the kernel installs its fence in the buffer reservations
 to order later access. On the successful hardware path, the fence signals after execution

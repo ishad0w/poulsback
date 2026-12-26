@@ -109,8 +109,8 @@ EDIT(surface_format_over, j->surfaces[1].format = 4)
 EDIT(surface_reserved0, j->surfaces[1].reserved[0] = 1)
 EDIT(surface_reserved1, j->surfaces[1].reserved[1] = 1)
 EDIT(op_kind_zero, j->ops[0].kind = 0)
-EDIT(op_kind_over, j->ops[0].kind = 3)
-EDIT(op_flags, j->ops[0].flags = 2)
+EDIT(op_kind_over, j->ops[0].kind = 4)
+EDIT(op_flags, j->ops[1].flags = 4)
 EDIT(op_clip,
      (j->ops[0].flags = POULSBACK_2D_CLIP, j->ops[0].clip = (struct poulsback_2d_rect){0, 0, 5, 5}))
 EDIT(op_clip_unflagged, j->ops[0].clip.height = 1)
@@ -135,6 +135,39 @@ EDIT(copy_views, (j->surfaces[1] = j->surfaces[0], j->surfaces[1].offset = 1024,
                   j->surfaces[1].height = 64, j->ops[1].src = 1))
 EDIT(copy_same_view, (j->surfaces[1] = j->surfaces[0], j->ops[1].src = 1))
 EDIT(copy_other_bo, (j->surfaces[1] = j->surfaces[0], j->surfaces[1].bo = 1, j->ops[1].src = 1))
+EDIT(fill_turned, j->ops[0].flags = POULSBACK_2D_TURN_180)
+/* The base job's copy, turned or blended, into the like surface of the other BO. */
+EDIT(turned, (copy_other_bo(j), j->ops[1].flags = POULSBACK_2D_TURN_180))
+EDIT(turned_clip, (turned(j), j->ops[1].flags |= POULSBACK_2D_CLIP,
+                   j->ops[1].clip = (struct poulsback_2d_rect){55, 62, 5, 5}))
+EDIT(turned_rop, (turned(j), j->ops[1].rop = 6))
+EDIT(turned_pixel, (turned(j), j->ops[1].pixel = 1))
+EDIT(turned_same_bo, (turned(j), j->surfaces[1].bo = 0))
+EDIT(turned_formats, (turned(j), j->surfaces[1].format = POULSBACK_2D_XRGB8888))
+EDIT(over, (copy_other_bo(j), j->ops[1].kind = POULSBACK_2D_OVER, j->ops[1].rop = 0))
+EDIT(over_to_xrgb, (over(j), j->surfaces[0].format = POULSBACK_2D_XRGB8888))
+EDIT(over_from_xrgb, (over(j), j->surfaces[1].format = POULSBACK_2D_XRGB8888))
+EDIT(over_to_565, (over(j), j->surfaces[0].format = POULSBACK_2D_RGB565, j->ops[0].pixel = 0))
+EDIT(over_rop, (over(j), j->ops[1].rop = 3))
+EDIT(over_pixel, (over(j), j->ops[1].pixel = 1))
+EDIT(over_turned, (over(j), j->ops[1].flags = POULSBACK_2D_TURN_180))
+EDIT(over_src, (over(j), j->ops[1].src = 2))
+EDIT(over_same_bo, (over(j), j->surfaces[1].bo = 0))
+/* The most pixels one Over or turned copy may write, and one row more. */
+EDIT(over_slow_cap,
+     (over(j), j->bo_count = 4, j->bos[2] = (struct poulsback_bo_span){BASE + 0x1000000, 0x200000},
+      j->bos[3] = (struct poulsback_bo_span){BASE + 0x2000000, 0x200000},
+      j->surfaces[0] =
+          (struct poulsback_2d_surface){2, 0, 1024, 256, 400, POULSBACK_2D_ARGB8888, {0, 0}},
+      j->surfaces[1] = j->surfaces[0], j->surfaces[1].bo = 3, j->op_count = 1,
+      j->ops[0] = (struct poulsback_2d_op){
+          .kind = POULSBACK_2D_OVER, .src = 1, .rect = {0, 0, 256, 256}}))
+EDIT(over_slow_over, (over_slow_cap(j), j->ops[0].rect.height++))
+EDIT(over_slow_clipped, (over_slow_over(j), j->ops[0].rect.y = -1))
+EDIT(turned_slow_cap, (over_slow_cap(j), j->ops[0].kind = POULSBACK_2D_COPY, j->ops[0].rop = 3,
+                       j->ops[0].flags = POULSBACK_2D_TURN_180))
+EDIT(turned_slow_over, (turned_slow_cap(j), j->ops[0].rect.height++))
+EDIT(copy_slow_over, (turned_slow_over(j), j->ops[0].flags = 0))
 /* Two whole 4095x4095 fills stay under 2^25 pixels; a third goes over. */
 EDIT(pixels_at_cap,
      (j->bo_count = 3, j->bos[2] = (struct poulsback_bo_span){BASE + 0x1000000, 0x4000000},
@@ -147,6 +180,13 @@ EDIT(pixels_at_cap,
                                            .rect = {0, 0, 4095, 4095}},
       j->ops[1] = j->ops[0]))
 EDIT(pixels_over_cap, (pixels_at_cap(j), j->op_count = 3, j->ops[2] = j->ops[0]))
+/* An operation's own refusal comes before the job's limit. */
+EDIT(pixels_over_formats,
+     (pixels_over_cap(j), j->surface_count = 4, j->surfaces[3] = j->surfaces[2],
+      j->surfaces[3].bo = 0, j->bos[0].size = 0x2000000, j->surfaces[3].stride = 16256,
+      j->surfaces[3].width = 4064, j->surfaces[3].height = 2000,
+      j->surfaces[3].format = POULSBACK_2D_XRGB8888, j->ops[2].kind = POULSBACK_2D_COPY,
+      j->ops[2].src = 3))
 
 static const struct row {
     const char *name;
@@ -185,8 +225,8 @@ static const struct row {
     {"surface reserved[0]", surface_reserved0, INVALID},
     {"surface reserved[1]", surface_reserved1, INVALID},
     {"op kind 0", op_kind_zero, INVALID},
-    {"op kind 3", op_kind_over, INVALID},
-    {"op flags 2", op_flags, INVALID},
+    {"op kind 4", op_kind_over, INVALID},
+    {"op flags 4", op_flags, INVALID},
     {"op CLIP", op_clip, OK},
     {"op clip without CLIP", op_clip_unflagged, INVALID},
     {"op rop 15", op_rop_max, OK},
@@ -209,8 +249,31 @@ static const struct row {
     {"copy between views of a BO", copy_views, INVALID},
     {"copy between equal views", copy_same_view, OK},
     {"copy between BOs", copy_other_bo, OK},
+    {"fill turned", fill_turned, INVALID},
+    {"copy turned 180", turned, OK},
+    {"copy turned 180, clipped", turned_clip, OK},
+    {"copy turned, rop", turned_rop, INVALID},
+    {"copy turned, pixel", turned_pixel, INVALID},
+    {"copy turned inside a BO", turned_same_bo, INVALID},
+    {"copy turned between formats", turned_formats, UNSUPPORTED},
+    {"Over", over, OK},
+    {"Over to XRGB", over_to_xrgb, OK},
+    {"Over from XRGB", over_from_xrgb, UNSUPPORTED},
+    {"Over to RGB565", over_to_565, UNSUPPORTED},
+    {"Over rop", over_rop, INVALID},
+    {"Over pixel", over_pixel, INVALID},
+    {"Over turned", over_turned, INVALID},
+    {"Over src index", over_src, INVALID},
+    {"Over inside a BO", over_same_bo, INVALID},
+    {"Over 256 x 256", over_slow_cap, OK},
+    {"Over 256 x 257", over_slow_over, INVALID},
+    {"Over 256 x 257, clipped", over_slow_clipped, OK},
+    {"copy turned 256 x 256", turned_slow_cap, OK},
+    {"copy turned 256 x 257", turned_slow_over, INVALID},
+    {"copy 256 x 257", copy_slow_over, OK},
     {"pixels 2 x 4095^2", pixels_at_cap, OK},
     {"pixels 3 x 4095^2", pixels_over_cap, INVALID},
+    {"pixels over the limit, between formats", pixels_over_formats, UNSUPPORTED},
 };
 
 /* Literal words of the base job: FENCE, DST (ARGB, stride 1024, BO 0 at
@@ -292,14 +355,43 @@ static uint32_t bpp(uint32_t format)
     return format == POULSBACK_2D_RGB565 ? 2 : 4;
 }
 
-static void random_job(struct job *j)
+/* A turned copy or an Over reads another BO's surface in a format it takes. */
+static int reads_well(const struct job *j, const struct poulsback_2d_op *op)
+{
+    const struct poulsback_2d_surface *d = &j->surfaces[op->dst], *s = &j->surfaces[op->src];
+    if (op->dst >= j->surface_count || op->src >= j->surface_count)
+        return 0;
+    if (op->kind == POULSBACK_2D_OVER)
+        return s->bo != d->bo && s->format == POULSBACK_2D_ARGB8888 &&
+               d->format != POULSBACK_2D_RGB565;
+    return !(op->flags & POULSBACK_2D_TURN_180) || (s->bo != d->bo && s->format == d->format);
+}
+
+/* Mostly gives such an op a source that suits it, or makes it a fill when no surface does. */
+static void suit(const struct job *j, struct poulsback_2d_op *op)
+{
+    if (op->kind == POULSBACK_2D_FILL || op->kind > POULSBACK_2D_OVER || !rnd(20))
+        return;
+    for (uint32_t i = 0; i < 8 && !reads_well(j, op); i++)
+        op->src = rnd(j->surface_count);
+    if (reads_well(j, op))
+        return;
+    op->kind = POULSBACK_2D_FILL;
+    op->flags &= POULSBACK_2D_CLIP;
+    op->src = 0;
+    op->src_x = op->src_y = 0;
+}
+
+/* LARGE: surfaces up to the interface's largest instead of 320 x 240. */
+static void random_job(struct job *j, int large)
 {
     uint32_t i;
     memset(j, 0, sizeof(*j));
     j->bo_count = 1 + rnd(3);
     for (i = 0; i < j->bo_count; i++)
-        j->bos[i] = (struct poulsback_bo_span){BASE + i * 0x1000000ULL + rnd(4) * 0x1000ULL,
-                                               (1 + rnd(8)) * 0x80000ULL};
+        j->bos[i] = (struct poulsback_bo_span){BASE + i * (large ? 0x5000000ULL : 0x1000000ULL) +
+                                                   rnd(4) * 0x1000ULL,
+                                               large ? 0x4800000ULL : (1 + rnd(8)) * 0x80000ULL};
     if (!rnd(200))
         j->bos[rnd(j->bo_count)].va = 0xE0000000ULL - 0x1000;
     j->surface_count = 1 + rnd(4);
@@ -307,9 +399,9 @@ static void random_job(struct job *j)
         struct poulsback_2d_surface *s = &j->surfaces[i];
         s->bo = rnd(j->bo_count + !rnd(100));
         s->format = rnd(50) ? 1 + rnd(3) : rnd(5);
-        s->width = 1 + rnd(320);
-        s->height = 1 + rnd(240);
-        s->stride = (s->width * 4 + 127) / 128 * 128 + 128 * rnd(3);
+        s->width = large ? 900 + rnd(3165) : 1 + rnd(320);
+        s->height = large ? 900 + rnd(3196) : 1 + rnd(240);
+        s->stride = (s->width * 4 + 127) / 128 * 128 + (large ? 0 : 128 * rnd(3));
         s->offset = 8 * rnd(rnd(4) ? 1 : 8192);
         if (!rnd(50))
             s->stride += 64;
@@ -318,17 +410,22 @@ static void random_job(struct job *j)
         if (i && !rnd(4))
             *s = j->surfaces[rnd(i)];
     }
-    j->op_count = 1 + rnd(8);
+    j->op_count = 1 + rnd(large ? 24 : 8);
     for (i = 0; i < j->op_count; i++) {
         struct poulsback_2d_op *op = &j->ops[i];
-        op->kind = rnd(60) ? 1 + rnd(2) : rnd(4);
+        op->kind = rnd(60) ? 1 + rnd(2) + !rnd(4) : rnd(5);
         op->rop = rnd(60) ? rnd(16) : 16 + rnd(4);
+        if (op->kind == POULSBACK_2D_OVER && rnd(60))
+            op->rop = 0;
         const struct poulsback_2d_surface *d, *s;
         op->dst = rnd(j->surface_count + !rnd(100));
         d = &j->surfaces[op->dst];
         op->rect = (struct poulsback_2d_rect){coord(d->width), coord(d->height), size(d->width),
                                               size(d->height)};
-        if (rnd(3) == 0) {
+        /* A job's pixels hold few large ones. */
+        if (large && i > rnd(4))
+            op->rect.width = 1 + rnd(99), op->rect.height = 1 + rnd(99);
+        if (!rnd(3)) {
             op->flags = POULSBACK_2D_CLIP;
             op->clip = (struct poulsback_2d_rect){coord(d->width), coord(d->height),
                                                   rnd(d->width + 16), rnd(d->height + 16)};
@@ -343,7 +440,12 @@ static void random_job(struct job *j)
                 op->src == op->dst && rnd(2) ? op->rect.x + (int32_t)rnd(9) - 4 : coord(s->width);
             op->src_y =
                 op->src == op->dst && rnd(2) ? op->rect.y + (int32_t)rnd(9) - 4 : coord(s->height);
+            if (op->kind == POULSBACK_2D_COPY && !rnd(4)) {
+                op->flags |= POULSBACK_2D_TURN_180;
+                op->rop = 3;
+            }
         }
+        suit(j, op);
     }
 }
 
@@ -355,6 +457,18 @@ static void clip_axis(int64_t *lo, int64_t *hi, int64_t a, int64_t b)
         *hi = b;
 }
 
+/* The source pixel a turned or plain op gives destination pixel (x, y), by definition: inside the
+ * op's rectangle, the source rectangle, turned or not. */
+static void source_of(const struct poulsback_2d_op *op, int64_t x, int64_t y, int64_t *sx,
+                      int64_t *sy)
+{
+    const int64_t u = x - op->rect.x, v = y - op->rect.y;
+    const int64_t w = op->rect.width, h = op->rect.height;
+    const uint32_t turn = op->flags & POULSBACK_2D_TURN_180;
+    *sx = op->src_x + (turn ? w - 1 - u : u);
+    *sy = op->src_y + (turn ? h - 1 - v : v);
+}
+
 /* One encoded command of op that covers [x0, x1) x [y0, y1) of its destination
  * exactly, in the order a copy inside one surface needs; 1 when it does, with
  * its length in *used. */
@@ -362,25 +476,36 @@ static int command(const struct job *j, const struct poulsback_2d_op *op, const 
                    int64_t x0, int64_t y0, int64_t x1, int64_t y1, uint32_t *used)
 {
     const struct poulsback_2d_surface *d = &j->surfaces[op->dst], *s = &j->surfaces[op->src];
-    int copy = op->kind == POULSBACK_2D_COPY, rx = 0, ry = 0;
-    int64_t dx = copy ? (int64_t)op->src_x - op->rect.x : 0;
-    int64_t dy = copy ? (int64_t)op->src_y - op->rect.y : 0;
+    const int reads = op->kind != POULSBACK_2D_FILL, over = op->kind == POULSBACK_2D_OVER;
+    const uint32_t turn = op->flags & POULSBACK_2D_TURN_180;
+    const uint32_t fmt[] = {0, 0x60000, 0x58000, 0x50000};
     uint64_t daddr = j->bos[d->bo].va - BASE + d->offset, saddr;
-    uint32_t i = 0, blit, x, y, wd, ht, offset = 0, fmt[] = {0, 0x60000, 0x58000, 0x50000};
-    if (w[i++] != 0x70000000 || w[i++] != (0xa0000000 | fmt[d->format] | d->stride) ||
+    uint32_t i = 0, blit, x, y, wd, ht, offset = 0;
+    int64_t sx = 0, sy = 0, ex, ey;
+    int rx = 0, ry = 0;
+    if (w[i++] != 0x70000000 || w[i++] != (0xa0000000 | fmt[over ? 1 : d->format] | d->stride) ||
         w[i++] != daddr)
         return 0;
-    if (copy) {
+    if (over && (w[i++] != 0x20000004 || w[i++] != 0x09000000 || w[i++] != 0x09000000))
+        return 0;
+    if (reads) {
         saddr = j->bos[s->bo].va - BASE + s->offset;
         if (w[i++] != (0x90000000 | fmt[s->format] | s->stride) || w[i++] != saddr ||
             w[i] >> 28 != 3)
             return 0;
         offset = w[i++];
+        source_of(op, x0, y0, &sx, &sy);
     }
     blit = w[i++];
     if (blit >> 28 != 8 || (blit & 0xffff) >> 8 != (blit & 0xff))
         return 0;
-    if (copy) {
+    if (over) {
+        if (blit != 0x8003cccc)
+            return 0;
+    } else if (turn) {
+        if (blit != 0x8400cccc || w[i++] != 0xffffffff)
+            return 0;
+    } else if (reads) {
         int same = op->src == op->dst || !memcmp(s, d, sizeof(*s));
         uint32_t order = blit >> 23 & 3;
         if (blit & 0x0e7f0000 || w[i++] != 0xffffffff)
@@ -388,7 +513,7 @@ static int command(const struct job *j, const struct poulsback_2d_op *op, const 
         rx = order == 1 || order == 2;
         ry = order == 1 || order == 3;
         /* Reverse only inside one surface, and only toward the source. */
-        if (!same ? order != 0 : (rx != (dx < 0) || ry != (dy < 0)))
+        if (!same ? order != 0 : (rx != (sx < x0) || ry != (sy < y0)))
             return 0;
     } else if (blit & 0x0fff0000) {
         return 0;
@@ -407,56 +532,44 @@ static int command(const struct job *j, const struct poulsback_2d_op *op, const 
         y -= ht - 1;
     if (x != x0 || y != y0 || wd != x1 - x0 || ht != y1 - y0)
         return 0;
-    if (copy && offset != (0x30000000 | (uint32_t)(x0 + dx + (rx ? wd - 1 : 0)) << 12 |
-                           (uint32_t)(y0 + dy + (ry ? ht - 1 : 0))))
-        return 0;
-    /* Inside the BOs: the last pixel of the last row. */
+    /* Inside the BOs: the last pixel of the last row, and the source's two far corners. */
     if (d->offset + (uint64_t)(y0 + ht - 1) * d->stride + (uint64_t)(x0 + wd) * bpp(d->format) >
-            j->bos[d->bo].size ||
-        (copy && s->offset + (uint64_t)(y0 + dy + ht - 1) * s->stride +
-                         (uint64_t)(x0 + dx + wd) * bpp(s->format) >
-                     j->bos[s->bo].size))
+        j->bos[d->bo].size)
         return 0;
+    if (reads) {
+        if (offset != (0x30000000 | (uint32_t)(sx + (rx ? wd - 1 : 0)) << 12 |
+                       (uint32_t)(sy + (ry ? ht - 1 : 0))))
+            return 0;
+        source_of(op, x1 - 1, y1 - 1, &ex, &ey);
+        if (sx < 0 || sy < 0 || ex < 0 || ey < 0 || sx >= s->width || ex >= s->width ||
+            sy >= s->height || ey >= s->height ||
+            s->offset + (uint64_t)(sy > ey ? sy : ey) * s->stride +
+                    (uint64_t)((sx > ex ? sx : ex) + 1) * bpp(s->format) >
+                j->bos[s->bo].size)
+            return 0;
+    }
     *used = i;
     return 1;
 }
 
-/* The decoder's view of one encoded operation: nothing when it is clipped
- * away, else one command, or two when its destination starts off a 64-byte
- * boundary and it keeps at least 192 bytes of 8 rows (HW-2D-006): a head up to
+/* The commands of op's part [x0, x1) x [y0, y1): one, or two when it starts off a
+ * 64-byte boundary and keeps at least 192 bytes of 8 rows (HW-2D-006): a head up to
  * the boundary and the aligned body, the body first for a copy toward larger x
- * inside one surface. 1 when the words match op exactly; *split tells which. */
-static int decode(const struct job *j, const struct poulsback_2d_op *op, const uint32_t *w,
-                  uint32_t *used, int *split)
+ * inside one surface. *split tells which. */
+static int part(const struct job *j, const struct poulsback_2d_op *op, const uint32_t *w,
+                int64_t x0, int64_t y0, int64_t x1, int64_t y1, uint32_t *used, int *split)
 {
     const struct poulsback_2d_surface *d = &j->surfaces[op->dst], *s = &j->surfaces[op->src];
-    int copy = op->kind == POULSBACK_2D_COPY;
-    int64_t x0 = op->rect.x, y0 = op->rect.y, x1 = x0 + op->rect.width, y1 = y0 + op->rect.height;
-    int64_t dx = copy ? (int64_t)op->src_x - op->rect.x : 0;
-    int64_t dy = copy ? (int64_t)op->src_y - op->rect.y : 0;
-    uint64_t phase;
-    uint32_t head, first = 0, second = 0;
-    clip_axis(&x0, &x1, 0, d->width);
-    clip_axis(&y0, &y1, 0, d->height);
-    if (copy) {
-        clip_axis(&x0, &x1, -dx, (int64_t)s->width - dx);
-        clip_axis(&y0, &y1, -dy, (int64_t)s->height - dy);
-    }
-    if (op->flags) {
-        clip_axis(&x0, &x1, op->clip.x, (int64_t)op->clip.x + op->clip.width);
-        clip_axis(&y0, &y1, op->clip.y, (int64_t)op->clip.y + op->clip.height);
-    }
+    const uint64_t phase =
+        (j->bos[d->bo].va - BASE + d->offset + (uint64_t)x0 * bpp(d->format)) % 64;
+    const uint32_t head = phase ? (uint32_t)(64 - phase) / bpp(d->format) : 0;
+    uint32_t first = 0, second = 0;
     *split = 0;
-    if (x0 >= x1 || y0 >= y1) {
-        *used = 0;
-        return 1;
-    }
-    phase = (j->bos[d->bo].va - BASE + d->offset + (uint64_t)x0 * bpp(d->format)) % 64;
-    head = phase ? (uint32_t)(64 - phase) / bpp(d->format) : 0;
     if (!head || (x1 - x0) * bpp(d->format) < 192 || y1 - y0 < 8)
         return command(j, op, w, x0, y0, x1, y1, used);
     *split = 1;
-    if (copy && (op->src == op->dst || !memcmp(s, d, sizeof(*s))) && dx < 0) {
+    if (op->kind != POULSBACK_2D_FILL && (op->src == op->dst || !memcmp(s, d, sizeof(*s))) &&
+        op->src_x < op->rect.x) {
         *split = 2;
         if (!command(j, op, w, x0 + head, y0, x1, y1, &first) ||
             !command(j, op, w + first, x0, y0, x0 + head, y1, &second))
@@ -466,6 +579,97 @@ static int decode(const struct job *j, const struct poulsback_2d_op *op, const u
         return 0;
     }
     *used = first + second;
+    return 1;
+}
+
+/* The most pixels one command may write when it and what follows are over PORT words. */
+#define LIMIT 2097152
+#define PORT 128
+
+/* What op writes of its destination after clipping; 0 when that is nothing. */
+static int written(const struct job *j, const struct poulsback_2d_op *op, int64_t *x0, int64_t *y0,
+                   int64_t *x1, int64_t *y1)
+{
+    const struct poulsback_2d_surface *d = &j->surfaces[op->dst], *s = &j->surfaces[op->src];
+    const int reads = op->kind != POULSBACK_2D_FILL;
+    *x0 = op->rect.x, *y0 = op->rect.y;
+    *x1 = *x0 + op->rect.width, *y1 = *y0 + op->rect.height;
+    clip_axis(x0, x1, 0, d->width);
+    clip_axis(y0, y1, 0, d->height);
+    if (op->flags & POULSBACK_2D_CLIP) {
+        clip_axis(x0, x1, op->clip.x, (int64_t)op->clip.x + op->clip.width);
+        clip_axis(y0, y1, op->clip.y, (int64_t)op->clip.y + op->clip.height);
+    }
+    /* A turn keeps rows and columns: drop the edge ones whose source is outside. */
+    for (int axis = 0; reads && axis < 2; axis++) {
+        int64_t *lo = axis ? y0 : x0, *hi = axis ? y1 : x1;
+        for (int end = 0; end < 2; end++)
+            while (*lo < *hi) {
+                const int64_t at = end ? *hi - 1 : *lo;
+                int64_t sx, sy;
+                source_of(op, axis ? op->rect.x : at, axis ? at : op->rect.y, &sx, &sy);
+                if (axis ? sy >= 0 && sy < s->height : sx >= 0 && sx < s->width)
+                    break;
+                if (end)
+                    --*hi;
+                else
+                    ++*lo;
+            }
+    }
+    return *x0 < *x1 && *y0 < *y1;
+}
+
+/* Whether the words from operation i on, without strips and with the scratch fill's 8, are
+ * over PORT. */
+static int over_port(const struct job *j, uint32_t i)
+{
+    uint32_t total = 8;
+    for (; i < j->op_count; i++) {
+        const struct poulsback_2d_op *op = &j->ops[i];
+        const struct poulsback_2d_surface *d = &j->surfaces[op->dst];
+        const uint32_t one = op->kind == POULSBACK_2D_FILL   ? 8
+                             : op->kind == POULSBACK_2D_OVER ? 13
+                                                             : 11;
+        int64_t x0, y0, x1, y1;
+        if (!written(j, op, &x0, &y0, &x1, &y1))
+            continue;
+        total += (j->bos[d->bo].va + d->offset + (uint64_t)x0 * bpp(d->format)) % 64 &&
+                         (x1 - x0) * bpp(d->format) >= 192 && y1 - y0 >= 8
+                     ? 2 * one
+                     : one;
+    }
+    return total > PORT;
+}
+
+/* The decoder's view of one encoded operation: nothing when it is clipped away, one
+ * part up to LIMIT pixels or without CUT, else strips of as many whole rows as LIMIT
+ * holds, from the bottom for a copy toward larger y inside one surface. 1 when the
+ * words match op exactly; *commands counts them, *strips the parts. */
+static int decode(const struct job *j, const struct poulsback_2d_op *op, int cut, const uint32_t *w,
+                  uint32_t *used, int *split, uint32_t *commands, uint32_t *strips)
+{
+    const struct poulsback_2d_surface *d = &j->surfaces[op->dst], *s = &j->surfaces[op->src];
+    int64_t x0, y0, x1, y1, fit, done, n;
+    const int some = written(j, op, &x0, &y0, &x1, &y1);
+    int up;
+    *split = 0;
+    *used = *commands = *strips = 0;
+    if (!some)
+        return 1;
+    fit = cut && (x1 - x0) * (y1 - y0) > LIMIT ? LIMIT / (x1 - x0) : y1 - y0;
+    up = op->kind != POULSBACK_2D_FILL && (op->src == op->dst || !memcmp(s, d, sizeof(*s))) &&
+         op->src_y < op->rect.y;
+    for (done = 0; done < y1 - y0; done += n) {
+        uint32_t words_used = 0;
+        const int64_t left = y1 - y0 - done;
+        n = fit < left ? fit : left;
+        if (!part(j, op, w + *used, x0, up ? y1 - done - n : y0 + done, x1,
+                  up ? y1 - done : y0 + done + n, &words_used, split))
+            return 0;
+        *used += words_used;
+        *commands += *split ? 2u : 1u;
+        ++*strips;
+    }
     return 1;
 }
 
@@ -534,7 +738,7 @@ static void split_case(const char *name, struct poulsback_2d_op op, int64_t y0, 
 static void splits(void)
 {
     static const struct poulsback_2d_op big = {
-        .kind = POULSBACK_2D_COPY, .rop = 3, .dst = 0, .src = 1, .rect = {700, 100, 300, 300}};
+        .kind = POULSBACK_2D_OVER, .dst = 0, .src = 1, .rect = {700, 100, 200, 300}};
     struct poulsback_2d_op op;
     struct poulsback_twod_plan p;
     struct job j;
@@ -584,31 +788,140 @@ static void splits(void)
     CASE("source bottom", split_copy(0, 700, 100, 300, 300, 1, 0, 795), 100, 105, {700, 300});
     op.clip = (struct poulsback_2d_rect){0, 0, 747, 800};
     CASE("clipped to 47 wide", op, 100, 400, {700, 47});
+    /* Turns split the destination; Over takes the longest command. */
+    op = split_copy(0, 700, 100, 300, 200, 1, 40, 50);
+    op.flags = POULSBACK_2D_TURN_180;
+    CASE("turned 180", op, 100, 300, {700, 4}, {704, 296});
+    op = split_copy(0, 700, 100, 300, 200, 1, 40, 50);
+    op.kind = POULSBACK_2D_OVER;
+    op.rop = 0;
+    CASE("Over at 48", op, 100, 300, {700, 4}, {704, 296});
     split_job(&j, split_fill(0, 1280, 0, 300, 300));
     CHECK(plan(&j, &p) == POULSBACK_TWOD_OK && p.count == 0 && p.expected == 0); /* clipped away */
-    /* Capacity: 256 split copies and the scratch fill fill it exactly. */
+    /* 256 split Overs and the scratch fill. */
     split_job(&j, big);
     j.op_count = POULSBACK_2D_MAX_OPS;
     for (i = 0; i < j.op_count; i++)
         j.ops[i] = big;
-    CHECK(plan(&j, &p) == POULSBACK_TWOD_OK && p.count == POULSBACK_TWOD_MAX_WORDS &&
+    CHECK(plan(&j, &p) == POULSBACK_TWOD_OK && p.count == 6664 &&
           p.expected == 2 * (2 * POULSBACK_2D_MAX_OPS + 1));
     CHECK(poulsback_twod_plan(j.bos, j.bo_count, j.surfaces, j.surface_count, j.ops, j.op_count,
-                              words, POULSBACK_TWOD_MAX_WORDS - 1, &p) == POULSBACK_TWOD_INVALID);
+                              words, 6664 - 1, &p) == POULSBACK_TWOD_INVALID);
 #undef CASE
 }
 
-static void fuzz(unsigned jobs)
+/* The strips of COUNT equal operations between two surfaces of WIDTH x HEIGHT at
+ * STRIDE, or inside one, with COPIES of 8 x 8 (11 words each) and FILLS (8 each) behind them
+ * and BEFORE such copies ahead. */
+static uint32_t strips_after(uint32_t before, struct poulsback_2d_op op, uint32_t count,
+                             uint32_t copies, uint32_t fills, uint32_t width, uint32_t height,
+                             uint32_t stride)
+{
+    static struct job j;
+    struct poulsback_twod_plan p = {0};
+    uint32_t i, at = 0, total = 0, all = 0;
+    memset(&j, 0, sizeof(j));
+    j.bo_count = j.surface_count = 2;
+    for (i = 0; i < 2; i++) {
+        j.bos[i] = (struct poulsback_bo_span){BASE + 0x1000 + i * 0x7000000ULL, 0x5000000};
+        j.surfaces[i] = (struct poulsback_2d_surface){
+            i, 0, stride, width, height, POULSBACK_2D_ARGB8888, {0, 0}};
+    }
+    j.op_count = before + count + copies + fills;
+    for (i = 0; i < j.op_count; i++)
+        j.ops[i] = i >= before && i < before + count ? op
+                   : i < before + count + copies     ? split_copy(0, 64, 64, 8, 8, 1, 0, 0)
+                                                     : split_fill(0, 64, 64, 8, 8);
+    if (plan(&j, &p) != POULSBACK_TWOD_OK)
+        return 0;
+    for (i = 0; i < j.op_count; i++) {
+        uint32_t used, commands, strips;
+        int split;
+        if (!decode(&j, &j.ops[i], over_port(&j, i), words + at, &used, &split, &commands, &strips))
+            return 0;
+        at += used;
+        total += i >= before && i < before + count ? strips : 0;
+        all += commands;
+    }
+    return p.count == at + SGX535_2D_RASTER_FILL_WORDS && p.expected == 2 * all + 2 ? total : 0;
+}
+
+static uint32_t strips_of(struct poulsback_2d_op op, uint32_t count, uint32_t copies,
+                          uint32_t fills, uint32_t width, uint32_t height, uint32_t stride)
+{
+    return strips_after(0, op, count, copies, fills, width, height, stride);
+}
+
+/* With more words behind it than the 2D port holds, one command never runs for long: the
+ * microkernel gives the GPU up after about 151 ms without room there. */
+static void strips(void)
+{
+    static struct job j;
+    struct poulsback_twod_plan p;
+    struct poulsback_2d_op op;
+    const struct poulsback_2d_op largest = split_copy(0, 0, 0, 4064, 4095, 1, 0, 0);
+    uint32_t i;
+    /* A job that fits the port stays whole, whatever its size: 128 words, then 129 and 136. */
+    CHECK(strips_of(largest, 1, 0, 0, 4064, 4095, 16256) == 1);
+    CHECK(strips_of(split_copy(0, 1, 0, 4063, 4095, 1, 0, 0), 2, 0, 0, 4064, 4095, 16256) == 2);
+    CHECK(strips_of(largest, 1, 7, 4, 4064, 4095, 16256) == 1);
+    CHECK(strips_of(largest, 1, 10, 0, 4064, 4095, 16256) == 8);
+    CHECK(strips_of(largest, 1, 7, 5, 4064, 4095, 16256) == 8);
+    /* So does an operation that fits it with what follows, whatever was before. */
+    CHECK(strips_after(40, largest, 1, 0, 0, 4064, 4095, 16256) == 1);
+    CHECK(strips_after(40, largest, 1, 7, 4, 4064, 4095, 16256) == 1);
+    CHECK(strips_after(40, largest, 1, 10, 0, 4064, 4095, 16256) == 8);
+    /* 140 words with the first of two copies, 118 with the second. */
+    CHECK(strips_of(split_copy(0, 1, 0, 4063, 4095, 1, 0, 0), 2, 8, 0, 4064, 4095, 16256) == 9);
+    /* Between two surfaces from the top, whatever the direction. */
+    CHECK(strips_of(split_copy(0, 0, 5, 4064, 4090, 1, 0, 0), 1, 40, 0, 4064, 4095, 16256) == 8);
+    /* Screens up to 1920x1080 stay one command; one row more than the limit is two. */
+    CHECK(strips_of(split_copy(0, 0, 0, 1280, 800, 1, 0, 0), 1, 40, 0, 1280, 800, 5120) == 1);
+    CHECK(strips_of(split_copy(0, 0, 0, 1920, 1080, 1, 0, 0), 1, 40, 0, 1920, 1080, 7680) == 1);
+    CHECK(strips_of(split_copy(0, 0, 0, 2048, 1024, 1, 0, 0), 1, 40, 0, 2048, 1025, 8192) == 1);
+    CHECK(strips_of(split_copy(0, 0, 0, 2048, 1025, 1, 0, 0), 1, 40, 0, 2048, 1025, 8192) == 2);
+    /* The largest of each kind: 516 rows a strip. */
+    CHECK(strips_of(split_fill(0, 0, 0, 4064, 4095), 1, 40, 0, 4064, 4095, 16256) == 8);
+    /* Off the boundary each strip has its head and body. */
+    CHECK(strips_of(split_copy(0, 1, 0, 4063, 4095, 1, 0, 0), 2, 40, 0, 4064, 4095, 16256) == 16);
+    /* Inside one surface: down from the bottom, up from the top, sideways, each corner. */
+    for (i = 0; i < 9; i++) {
+        const int32_t dx = (int32_t)(i % 3) - 1, dy = (int32_t)(i / 3) - 1;
+        CHECK(strips_of(split_copy(0, 1 + dx, 1 + dy, 4000, 4000, 0, 1, 1), 1, 40, 0, 4064, 4095,
+                        16256) == 8);
+    }
+    /* The clip counts, not the rectangle. */
+    op = largest;
+    op.flags = POULSBACK_2D_CLIP;
+    op.clip = (struct poulsback_2d_rect){100, 100, 1280, 800};
+    CHECK(strips_of(op, 1, 40, 0, 4064, 4095, 16256) == 1);
+    /* The buffer: three copies in six strips each and five behind them, all of them split. */
+    memset(&j, 0, sizeof(j));
+    j.bo_count = j.surface_count = 1;
+    j.bos[0] = (struct poulsback_bo_span){BASE + 0x1000, 0x5000000};
+    j.surfaces[0] =
+        (struct poulsback_2d_surface){0, 0, 16256, 4064, 4095, POULSBACK_2D_ARGB8888, {0, 0}};
+    j.op_count = 8;
+    for (i = 0; i < 8; i++)
+        j.ops[i] = split_copy(0, 1, 1, i < 3 ? 4000 : 100, i < 3 ? 2628 : 9, 0, 0, 0);
+    CHECK(poulsback_twod_plan(j.bos, 1, j.surfaces, 1, j.ops, 8, words, POULSBACK_TWOD_WORDS(8),
+                              &p) == POULSBACK_TWOD_OK &&
+          p.count == (3 * 6 + 5) * 2 * 11 + 8);
+    /* Smaller ones need no more than their whole commands. */
+    CHECK(POULSBACK_TWOD_WORDS(1) == 34 && POULSBACK_TWOD_WORDS(4) == 112);
+}
+
+static void fuzz(unsigned jobs, int large)
 {
     unsigned accepted = 0, invalid = 0, unsupported = 0, empty = 0, ordered = 0, bad = 0;
-    unsigned splits = 0, body_first = 0;
+    unsigned splits = 0, body_first = 0, stripped = 0, overs = 0, turned_copies = 0;
     unsigned n;
     for (n = 0; n < jobs; n++) {
         struct poulsback_twod_plan p = {0};
         struct job j;
         uint32_t i, at = 0, writes = 0, commands = 0;
         enum poulsback_twod_status s;
-        random_job(&j);
+        random_job(&j, large);
         s = plan(&j, &p);
         if (s == POULSBACK_TWOD_INVALID) {
             invalid++;
@@ -620,20 +933,26 @@ static void fuzz(unsigned jobs)
         }
         accepted++;
         for (i = 0; i < j.op_count; i++) {
-            uint32_t used = 0;
-            int split;
-            if (!decode(&j, &j.ops[i], words + at, &used, &split)) {
+            uint32_t used = 0, encoded = 0, parts = 0;
+            int split = 0;
+            if (!decode(&j, &j.ops[i], over_port(&j, i), words + at, &used, &split, &encoded,
+                        &parts)) {
                 if (bad++ < 5)
                     fprintf(stderr, "twod fuzz job %u op %u: plan outside its op\n", n, i);
                 break;
             }
             if (!used)
                 empty++;
+            else if (j.ops[i].kind == POULSBACK_2D_OVER)
+                overs++;
+            else if (j.ops[i].flags & POULSBACK_2D_TURN_180)
+                turned_copies++;
             else if (words[at + (j.ops[i].kind == POULSBACK_2D_COPY ? 6 : 3)] >> 23 & 3)
                 ordered++;
             splits += split != 0;
             body_first += split == 2;
-            commands += used ? (split ? 2u : 1u) : 0u;
+            commands += encoded;
+            stripped += parts > 1;
             at += used;
             writes |= 1u << j.surfaces[j.ops[i].dst].bo;
         }
@@ -645,10 +964,12 @@ static void fuzz(unsigned jobs)
     CHECK(bad == 0);
     /* The generator reaches every outcome. */
     CHECK(accepted > jobs / 10 && invalid > jobs / 20 && unsupported > jobs / 100);
-    CHECK(empty > 0 && ordered > 0 && splits > 0 && body_first > 0);
-    printf("twod fuzz: %u jobs, %u accepted (%u empty ops, %u ordered copies, %u split, %u body "
-           "first), %u invalid, %u unsupported\n",
-           jobs, accepted, empty, ordered, splits, body_first, invalid, unsupported);
+    CHECK(empty > 0 && ordered > 0 && splits > 0 && body_first > 0 && !stripped == !large);
+    CHECK(overs > 0 && turned_copies > 0);
+    printf("twod fuzz: %u jobs, %u accepted (%u empty ops, %u ordered copies, %u turned, %u "
+           "Overs, %u split, %u body first, %u in strips), %u invalid, %u unsupported\n",
+           jobs, accepted, empty, ordered, turned_copies, overs, splits, body_first, stripped,
+           invalid, unsupported);
 }
 
 static void volume_copy_plans(void)
@@ -729,7 +1050,9 @@ int main(void)
     }
     base_words();
     splits();
-    fuzz(100000);
+    strips();
+    fuzz(100000, 0);
+    fuzz(100000, 1);
     printf("twod-plan: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

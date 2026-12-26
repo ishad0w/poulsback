@@ -30,8 +30,8 @@ The server's modesetting driver accelerates X only through glamor, which draws e
 with GL on the 3D core, and its one Xv adaptor is glamor's textured one (xorg-server 21.1.7
 `hw/xfree86/drivers/modesetting/driver.c`, `glamor_xv_init`). On this hardware that leaves out:
 
-- the GPU's separate [2D core](../hardware/2d.md), which EXA's fills and copies use through
-  `SUBMIT_2D` while the 3D core draws clients;
+- the GPU's separate [2D core](../hardware/2d.md), which EXA's fills and copies, plain Overs
+  and turned copies use through `SUBMIT_2D` while the 3D core draws clients;
 - the display's [overlay plane](mesa/x-rendering.md#overlay-adaptor), which scales video with no
   GPU job, and [PBS1](mesa/x-rendering.md#pbs1-va-surfaces-on-the-plane), which puts a decoded VA
   surface on it with no copy;
@@ -164,7 +164,8 @@ Any of these submits the batch:
 - the block handler;
 - `FlushCallback`.
 
-An operation of at least 65,536 pixels has its own job.
+A fill or a copy of at least 65,536 pixels has its own job; an Over or a turned copy that large goes
+[as strips](mesa/x-rendering.md#composites-on-the-2d-core) in the open one.
 [EXA implementation](../../src/xorg/poulsback_exa.c),
 [native 2D contract](../hardware/2d.md),
 [Render acceleration](mesa/x-rendering.md#exa-render),
@@ -417,7 +418,9 @@ There are two implementations:
 - **Shadow rotation.** Elsewhere (Poulsbo, pipe B, or a turn the kernel refuses) a 180-degree CRTC
   shows a shadow: a second SCANOUT front of the mode's size that the server redraws from the
   screen, rotated, after each damage. The redraw is xf86's rotation, a Render composite with a
-  transform that EXA leaves to fb on the CPU.
+  transform that the 2D core draws as
+  [turned copies](mesa/x-rendering.md#composites-on-the-2d-core); without them fb reads
+  the write-combined front on the CPU.
 
     Present does not flip on a shadow: a full-screen client's frames are copied and then redrawn
     into the shadow.
@@ -567,7 +570,7 @@ where no CRTC is set, resizes are taken.
 A screen wider or taller than 2048 is over the 3D core's render maximum
 ([advertised target size](mesa/index.md#advertised-target-size)):
 
-- Render composites ([EXA Render](mesa/x-rendering.md#exa-render)) and textured Xv
+- Render composites of the 3D core ([EXA Render](mesa/x-rendering.md#exa-render)) and textured Xv
   ([Xv](mesa/x-rendering.md#xv)) draw through a staging pixmap.
 - A GL window larger than 2048 (fullscreen across a 3200×1080 screen) draws through Mesa's
   [wide window stage](mesa/frames.md#wide-window-stage).
