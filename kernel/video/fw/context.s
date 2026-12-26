@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MIT
 ;
 ; Context save and restore (spec A4): the save
-; of a sync VLD job's state at slice done, the restore replays at its
+; of a sync job's state at slice done, the restore replays at its
 ; restore-point token, and the VDEB flush-and-reset. ctx_save and ctx_restore
 ; are continuations of the slice engine (reached by branch, back to slice_wait,
 ; a restore through slice_restored; a failure leaves through slice_fail,
@@ -190,13 +190,13 @@ vdeb_flush_reset:
     CMDW CMDS_VC1_CHROMA_RANGE_BASE, D1Ar1
     MOV  PC, DMA_LINK
 
-; ctx_save: slice done of a sync job that is not LAST_SLICE and whose front
+; ctx_save: slice done of a sync job whose front
 ; end has not reached the picture's last macroblock (slice.s step 7). The VDEB
 ; flush first, then the block, then its transfer to the save VA; the flush
 ; done (bit 19) then ends the job (slice.s step 8).
 ctx_save:
     ; The next job (spec A4): a RENDER of this context already
-    ; queued means no save; another context, a DEBLOCK or nothing queued saves.
+    ; queued means no save; another context or nothing queued saves.
     CALLR D1.7, ctx_next_same
     CMP  D1Ar1, #0
     BNE  slice_ok
@@ -472,7 +472,7 @@ ctx_dma:
 
 ; ctx_next_same (CALLR D1.7): D1Ar1 = 1 when the first unread message of the
 ; to-MTX ring is a RENDER with this job's context tag, else 0 (empty, another
-; context, a DEBLOCK or any other message). The message stays in the ring:
+; context or any other message). The message stays in the ring:
 ; this reads the ring, it never moves the read index. Uses D0Re0, D0Ar2,
 ; D0Ar4, D1Ar3, D1Ar5.
 ctx_next_same:
@@ -495,7 +495,7 @@ ctx_next_same:
 .Lnext_word:
     AND  D1Ar3, D1Ar3, #ENV_ID_MASK
     CMP  D1Ar3, #MSVDX_RENDER_ID << ENV_ID_SHIFT
-    BNE  .Lnext_done                ; a DEBLOCK or another message: save
+    BNE  .Lnext_done                ; another message: save
     GETD D1Ar3, [D0Re0+#RENDER_CONTEXT]
     AND  D1Ar3, D1Ar3, #RENDER_CONTEXT_MASK
     OR   D1Ar3, D1Ar3, #CTRL_CONTEXT_VALID

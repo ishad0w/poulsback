@@ -3,27 +3,28 @@
 # SPDX-License-Identifier: MIT
 
 # Build the pinned xlibre-xserver and xlibre-xf86-input-libinput (release.lock.json) in the
-# target SDK, for targets whose distro packages no XLibre (Alpine, Void). Installs into
-# <out-dir>/server and <out-dir>/input, which the target's package step signs into its
-# candidate, and stages the server's SDK, which the DDX compiles against, in <out-dir>/sdk.
-# <suid-wrapper> (true|false) follows the distro's own Xorg: Void ships Xorg.wrap, Alpine not.
-# Usage: build-xlibre.sh <sources-dir> <out-dir> <jobs> <suid-wrapper>
+# target SDK, for the targets that package the server themselves (Debian, Alpine, Void).
+# Installs into <out-dir>/server and <out-dir>/input, which the target's package step puts into
+# its packages, and stages the server's SDK, which the DDX compiles against, in <out-dir>/sdk.
+# The meson options are what follows the distro's own Xorg: --libexecdir, systemd_logind and
+# suid_wrapper at least.
+# Usage: build-xlibre.sh <sources-dir> <out-dir> <jobs> <server-meson-option>...
 set -eu
-test "$#" -eq 4
+test "$#" -ge 6
 sources=$1
 out=$2
 jobs=$3
-suid_wrapper=$4
+shift 3
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
 
-# The SDKs' xorgproto (Alpine 3.25, Void) is new enough for XLibre 25.2.
+# XLibre 25.2 needs presentproto and dri3proto 1.4: Alpine 3.25 and Void have them, and Debian's
+# build-xlibre.sh brings them where the suite does not.
 mkdir "$work/server" "$work/input"
 tar -xf "$sources/server.tar.gz" -C "$work/server" --strip-components=1
 meson setup "$work/xl-build" "$work/server" \
     --prefix=/usr \
     --libdir=lib \
-    --libexecdir=libexec \
     -Dmodule_dir=/usr/lib/xorg/modules \
     -Dxorg=true \
     -Dxvfb=false \
@@ -35,13 +36,12 @@ meson setup "$work/xl-build" "$work/server" \
     -Ddri3=true \
     -Dglx=true \
     -Dudev=true \
-    -Dsystemd_logind=false \
-    -Dsuid_wrapper="$suid_wrapper" \
     -Dlegacy_nvidia_padding=false \
     -Dxcsecurity=true \
     -Dsha1=libnettle \
     -Dxkb_dir=/usr/share/X11/xkb \
-    -Dxkb_output_dir=/var/lib/xkb
+    -Dxkb_output_dir=/var/lib/xkb \
+    "$@"
 ninja -C "$work/xl-build" -j "$jobs"
 DESTDIR="$out/server" ninja -C "$work/xl-build" install
 # The SDK of the server packaged here (headers and pkg-config files) for the DDX build.
@@ -67,8 +67,7 @@ PKG_CONFIG_PATH="$work/pc${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" meson setup "$wo
     -Dxorg-conf-dir=/usr/share/X11/xorg.conf.d
 DESTDIR="$out/input" ninja -C "$work/in-build" -j "$jobs" install
 
-# Each package's notices, as Debian's build-xlibre.sh combines them: the XLibre header and
-# the upstream COPYING it ships with.
+# Each package's notices: the XLibre header and the upstream COPYING it ships with.
 files=$(CDPATH='' cd -- "$(dirname -- "$0")/../files" && pwd)
 for part in server:xlibre-xserver input:xlibre-xf86-input-libinput; do
     tree=${part%%:*}

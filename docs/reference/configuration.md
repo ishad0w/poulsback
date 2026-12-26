@@ -13,12 +13,10 @@ the process or module that reads it.
 | `gpu_idle_off_ms` | `-1`, writable at runtime | On platforms with a switchable SGX power island, the default idle delay is 1000 ms. Zero keeps it powered. The parameter has no effect on Poulsbo; a positive value there is logged once per value. |
 | `gpu_recovery` | Enabled, selected at module load | A job timeout, a BIF fault or an out of memory the engine cannot split resets the SGX core ([SGX recovery](../architecture/lifetime.md#sgx-recovery)). Disabled, every such loss is a HOLD until reboot, a diagnostic switch. |
 | `mk` | Enabled, selected at module load | The resident SGX microkernel handles the device events. Disabling it selects the host-driven diagnostic path. |
-| `video_fw` | `poulsback`, read-only, applies at the first firmware load | `poulsback`, the built-in MTX firmware, is the only accepted value. Any other value is refused with one error line and leaves video disabled. Query the running decoder for its codec capabilities. See [video firmware](../hardware/video-firmware.md). |
 | `video_replay_every` | `0`, writable at runtime; probe modules only | Exists only in a self-check probe module (`tools/build-kernel.py --selfcheck`), never in the product module: every Nth completed picture that a [bit-26 resubmit](../internals/video/va-driver.md#completion-recovery-and-hold) could replay is reset (the decoder's firmware reloaded) and decoded again, so a probe can compare the two decodes. `0` turns it off. |
 
 The [engine](../../kernel/engine/poulsback_engine.c),
 [debug control](../../kernel/debug/sgx535_debug.c),
-[video firmware loader](../../kernel/video/poulsback_msvdx_fw.c),
 [video decoder](../../kernel/video/poulsback_video.c) and
 [CPU power control](../../kernel/cpu/poulsback_cpu_power_control.c) declare the accepted settings.
 

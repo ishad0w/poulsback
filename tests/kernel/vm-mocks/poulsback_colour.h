@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /* The `vm`/`scene` host suites' stand-in for poulsback_colour.h's kernel page allocator; the
- * classes come from the real header. */
+ * classes and declarations come from the real header. */
 #ifndef POULSBACK_COLOUR_MOCK_H
 #define POULSBACK_COLOUR_MOCK_H
 
@@ -14,8 +14,7 @@
 
 #include "../../../kernel/memory/poulsback_colour.h"
 
-static inline struct page **poulsback_colour_alloc_pages(enum poulsback_colour_class cls, u32 count,
-                                                         unsigned int gfp)
+struct page **poulsback_colour_alloc_pages(enum poulsback_colour_class cls, u32 count, gfp_t gfp)
 {
     struct page **pages;
     u32 i;
@@ -36,7 +35,7 @@ static inline struct page **poulsback_colour_alloc_pages(enum poulsback_colour_c
     return pages;
 }
 
-static inline void poulsback_colour_free_pages(struct page **pages, u32 count)
+void poulsback_colour_free_pages(struct page **pages, u32 count)
 {
     u32 i;
 

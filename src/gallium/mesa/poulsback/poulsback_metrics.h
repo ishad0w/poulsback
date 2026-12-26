@@ -15,6 +15,7 @@ enum poulsback_metrics_skip {
     POULSBACK_METRICS_DRAW,
     POULSBACK_METRICS_CLEAR,
     POULSBACK_METRICS_BLIT,
+    POULSBACK_METRICS_MAP, /* of a texture */
     POULSBACK_METRICS_PROGRAM,
     POULSBACK_METRICS_CONTEXT_STOP,
     POULSBACK_METRICS_SKIPS
@@ -72,7 +73,7 @@ void poulsback_metrics_sampled(uint32_t format, bool use_filter, uint32_t draws,
 enum poulsback_metrics_stage {
     POULSBACK_METRICS_NS_VERTEX_GPU,   /* a draw's preparation */
     POULSBACK_METRICS_NS_FRAME_WRITER, /* a frame's close and submission */
-    POULSBACK_METRICS_NS_UPLOAD,       /* buffer and texture subdata, and unmaps */
+    POULSBACK_METRICS_NS_UPLOAD,       /* buffer and texture subdata, and other unmaps */
     POULSBACK_METRICS_NS_FS_FOLD,      /* a uniform-value variant's compile */
     POULSBACK_METRICS_STAGES
 };
@@ -133,7 +134,6 @@ enum poulsback_metrics_open {
     POULSBACK_METRICS_OPEN_VB_SPAN,
     POULSBACK_METRICS_OPEN_MAP_KEPT,
     POULSBACK_METRICS_OPEN_MAP_USAGE,
-    POULSBACK_METRICS_OPEN_MAP_CONSTANT,
     POULSBACK_METRICS_OPEN_MAP_OVERLAP,
     POULSBACK_METRICS_OPEN_JOIN_TRANSFER,
     POULSBACK_METRICS_FETCH_BESIDE,
@@ -168,7 +168,7 @@ enum poulsback_metrics_compile {
 };
 void poulsback_metrics_compiled(enum poulsback_metrics_compile);
 /* A draw that runs its program because the uniform-value variant was over the compile budget or
- * refused. */
+ * refused, or because its value is new and not the program's first. */
 void poulsback_metrics_fold_generic(void);
 uint64_t poulsback_metrics_clock(void);
 void poulsback_metrics_elapsed(enum poulsback_metrics_stage, uint64_t start);

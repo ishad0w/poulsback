@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "poulsback_display_vblank.h"
 typedef uint32_t u32;
 typedef int64_t ktime_t;
 #define BIT(n) (1U << (n))
@@ -133,13 +134,6 @@ static void gma_disable_pipestat(struct drm_psb_private *p, unsigned int pipe, u
     p->pipestat[pipe] &= ~m;
     write_reg(p->pipestat[pipe], gma_pipestat(pipe));
 }
-static u32 poulsback_display_vblank_count(u32 frame, u32 pixel, u32 htotal, u32 vblank)
-{
-    (void)pixel;
-    (void)htotal;
-    (void)vblank;
-    return frame;
-}
 static ktime_t ktime_get(void)
 {
     assert(owner.irqmask_lock);
@@ -157,9 +151,15 @@ int main(void)
     owner.regmap[0] = (struct psb_offset){30, 31};
     regs[PIPEACONF] = PIPEACONF_ENABLE;
     regs[PIPEAFRAMEHIGH] = 1;
-    regs[PIPEAFRAMEPIXEL] = 0x02000001;
+    /* 1024x600 in 1200x624: the count goes on one line before the vblank starts. */
+    regs[owner.regmap[0].htotal] = (1200 - 1) << 16 | (1024 - 1);
+    regs[owner.regmap[0].vblank] = (624 - 1) << 16 | (600 - 1);
+    regs[PIPEAFRAMEPIXEL] = 0x02000000 | (599 * 1200 - 1);
     count = gma_crtc_get_vblank_counter(&c);
     assert(count == 258 && !refs);
+    regs[PIPEAFRAMEPIXEL]++;
+    count = gma_crtc_get_vblank_counter(&c);
+    assert(count == 259 && !refs);
     before = reads + writes;
     seal_on_lock = true;
     assert(gma_crtc_get_vblank_counter(&c) == count && reads + writes == before && !refs);
@@ -182,9 +182,17 @@ int main(void)
            !(regs[gma_pipestat(0)] & 0xffff));
     assert(!(owner.vdc_irq_mask & _PSB_VSYNC_PIPEA_FLAG));
     assert(gma_crtc_enable_vblank(&c) == 0 && !refs);
+    /* Pipe B counts by its own registers: 1280x720 in 1650x750, one pixel before its count goes on
+     * and past the pixel where pipe A's does. */
+    owner.regmap[1] = (struct psb_offset){32, 33};
+    regs[owner.regmap[1].htotal] = (1650 - 1) << 16 | (1280 - 1);
+    regs[owner.regmap[1].vblank] = (750 - 1) << 16 | (720 - 1);
+    regs[PIPEBFRAMEHIGH] = 2;
+    regs[PIPEBFRAMEPIXEL] = 0x03000000 | (719 * 1650 - 1);
     /* Pipe B: IIR bit 5 on Poulsbo, bit 4 on Oak Trail (HW-GMA600-013). */
     c.index = c.pipe = 1;
     regs[PIPEBCONF] = PIPEACONF_ENABLE;
+    assert(gma_crtc_get_vblank_counter(&c) == 515 && !refs);
     for (int chip = 0; chip < 2; chip++) {
         oaktrail = chip;
         assert(gma_crtc_enable_vblank(&c) == 0);

@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import unittest
 
+from test_packages import commands, script_under
+
 
 ROOT = Path(__file__).resolve().parents[2]
 ENV = ROOT / "packaging/files/env"
@@ -25,21 +27,24 @@ class Root:
         subprocess.run(["sh", str(ENV / "install.sh"), str(self.root), family], check=True)
         self.share = self.root / "usr/share/poulsback/env"
         self.etc = self.work / "etc/poulsback/env.d"
+        places = {
+            "share=/usr/share/poulsback/env\n": f"share={self.share}\n",
+            "etc=/etc/poulsback/env.d\n": f"etc={self.etc}\n",
+        }
         text = (self.root / "usr/bin/poulsback-env").read_text()
-        for real, fake in (
-            ("share=/usr/share/poulsback/env\n", f"share={self.share}\n"),
-            ("etc=/etc/poulsback/env.d\n", f"etc={self.etc}\n"),
-            ('test "$(id -u)" = 0', "true"),
-        ):
-            if real not in text:
-                raise AssertionError(f"{real!r} not in poulsback-env")
-            text = text.replace(real, fake)
-        self.tool = self.work / "poulsback-env"
-        self.tool.write_text(text)
-        self.tool.chmod(0o755)
+        self.tool = script_under(text, places, self.work / "poulsback-env")
+        (self.work / "bin").mkdir()
+        self.path = f"{self.work / 'bin'}:{os.environ['PATH']}"
+        self.user(0)
+
+    def user(self, uid):
+        """The user the tool sees: a stand-in `id`."""
+        script = self.work / "bin/id"
+        script.write_text(f'#!/bin/sh\ntest "$*" = -u && echo {uid}\n')
+        script.chmod(0o755)
 
     def run(self, *args, env=None, check=True):
-        base = {"PATH": os.environ["PATH"]}
+        base = {"PATH": self.path}
         base.update(env or {})
         return subprocess.run(
             [str(self.tool), *args], env=base, capture_output=True, text=True, check=check
@@ -48,7 +53,7 @@ class Root:
     def exported(self, env=None):
         """What a POSIX shell has after eval "$(poulsback-env export)"."""
         script = f'eval "$({self.tool} export)"; env'
-        base = {"PATH": os.environ["PATH"]}
+        base = {"PATH": self.path}
         base.update(env or {})
         out = subprocess.run(
             ["sh", "-c", script], env=base, capture_output=True, text=True, check=True
@@ -182,6 +187,17 @@ class TestPoulsbackEnv(unittest.TestCase):
         self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported())
         self.assertEqual(self.r.run("enable", "--user", "x", check=False).returncode, 1)
 
+    def test_only_root_changes_everyones_sets(self):
+        self.r.user(1000)
+        for verb, name in (("enable", "gtk3-gles"), ("disable", "gstreamer-va")):
+            done = self.r.run(verb, name, check=False)
+            self.assertEqual(done.returncode, 1, verb)
+            self.assertEqual(done.stderr, f"poulsback-env: {verb} needs root\n")
+        self.assertFalse(self.r.etc.exists())
+        home = {"HOME": str(Path(self.tmp.name) / "home")}
+        self.r.run("disable", "--user", "gstreamer-va", env=home)
+        self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported(home))
+
     def test_unknown_names_are_refused(self):
         self.assertEqual(self.r.run("enable", "nothing", check=False).returncode, 1)
         self.assertEqual(self.r.run("enable", "../x", check=False).returncode, 2)
@@ -227,17 +243,29 @@ class TestPoulsbackEnv(unittest.TestCase):
         )
 
     def test_every_family_installs_it(self):
-        targets = ROOT / "packaging/targets"
-        for script, family in (
-            ("debian/package-stack.py", '"debian"'),
-            ("void/package-stack.sh", "void"),
-            ("alpine/package-stack.sh", "alpine"),
-            ("gentoo/package-stack.sh", "gentoo"),
+        install = 'sh "$recipe/../../files/env/install.sh"'
+        script_key = "env/install.sh"
+        for script, key, line in (
+            (
+                "debian/package-stack.py",
+                script_key,
+                'ENV_INSTALL = Path(__file__).resolve().parents[2] / "files/env/install.sh"',
+            ),
+            (
+                "debian/package-stack.py",
+                "str(ENV_INSTALL)",
+                'subprocess.run(["sh", str(ENV_INSTALL), str(root), "debian"], check=True)',
+            ),
+            ("void/package-stack.sh", script_key, f'{install} "$stage/va" void'),
+            ("alpine/package-stack.sh", script_key, f'{install} "$output/payload/env" alpine'),
+            ("alpine/APKBUILD.in", "payload/env", 'cp -a "$startdir/payload/env/." "$subpkgdir/"'),
+            ("gentoo/package-stack.sh", script_key, f'{install} "$graphics/rootfs" gentoo'),
         ):
-            text = (targets / script).read_text()
-            self.assertEqual(text.count("files/env/install.sh"), 1, script)
-            self.assertIn(family, text, script)
-        self.assertIn("payload/env/.", (targets / "alpine/APKBUILD.in").read_text())
+            with self.subTest(script=script, line=line):
+                text = (ROOT / "packaging/targets" / script).read_text()
+                # The one call: a second with other arguments would install it elsewhere too.
+                calls = [command for command in commands(text) if key in command]
+                self.assertEqual(calls, [line])
 
     def test_gstreamer_set_follows_the_va_driver_vendor_string(self):
         """GStreamer's va plugin refuses the driver by its vendor string; the set names the

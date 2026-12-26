@@ -125,10 +125,8 @@ int poulsback_surface_framebuffer_set(struct pipe_screen *screen,
         struct pipe_resource *r = s->texture;
         struct poulsback_depth_capture_description depth;
         if (r == src->cbufs[0].texture || r->screen != screen || s->format != r->format ||
-            s->level || s->first_layer || s->last_layer || s->nr_samples > 1 ||
+            s->level || s->first_layer || s->last_layer || s->nr_samples ||
             poulsback_resource_depth_capture_description(r, &depth) ||
-            /* Mesa's surface may inherit the resource's sample count */
-            (s->nr_samples && s->nr_samples != depth.samples) ||
             ((depth.width != src->width || depth.height != src->height) && !mixed))
             return -EOPNOTSUPP;
     }

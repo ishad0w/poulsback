@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* CPU stand-ins for the kernel halves of poulsback_colour.c and poulsback_wcpool.c, which the
- * `page-pools` host suite links as two objects: what keeps state is declared here and defined
- * once, by the suite's model (test_poulsback_page_pools.c). */
+/* CPU stand-ins for the kernel calls of poulsback_colour.c and poulsback_wcpool.c in the `colour`,
+ * `wcpool` and `page-pools` host suites. The last links both files as objects of their own: what
+ * keeps state is declared here and defined once, by the model (pool_model.h). */
 #ifndef POOL_KERNEL_MOCKS_H
 #define POOL_KERNEL_MOCKS_H
 
@@ -19,6 +19,11 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef unsigned long long u64; /* the kernel's: printed as %llu */
 typedef unsigned int gfp_t;
+/* Not the pools': ARM64's <signal.h> takes them from <linux/types.h>, here a stand-in. */
+typedef uint8_t __u8;
+typedef uint16_t __u16;
+typedef uint32_t __u32;
+typedef unsigned long long __u64;
 typedef unsigned short umode_t;
 
 #define U32_MAX UINT32_MAX
@@ -51,10 +56,10 @@ void __module_get(struct module *module);
 
 /* Locks. */
 typedef struct {
-    bool held;
+    bool ready, held; /* ready: initialized */
 } spinlock_t;
-#define __SPIN_LOCK_UNLOCKED(name) {.held = false}
-#define spin_lock_init(lock) ((void)((lock)->held = false))
+#define __SPIN_LOCK_UNLOCKED(name) {.ready = true}
+#define spin_lock_init(lock) ((void)(*(lock) = (spinlock_t){.ready = true}))
 void spin_lock(spinlock_t *lock);
 void spin_unlock(spinlock_t *lock);
 struct mutex {

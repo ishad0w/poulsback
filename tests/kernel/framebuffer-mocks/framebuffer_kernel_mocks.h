@@ -227,7 +227,7 @@ static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 {
     return container_of(dev, struct drm_psb_private, dev);
 }
-/* gma500's power.c: the display user a pending retirement holds ends here. */
+/* poulsback_display_gate.c: the display user a pending retirement holds ends here. */
 static int mock_put_underflows;
 static inline void gma_display_put(struct drm_device *dev)
 {

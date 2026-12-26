@@ -62,36 +62,6 @@ encode id=0xc0 dir=bad cap=12 hdr=0x7cc6 fence=0xb97bf8b1 flags=0x0bdacb67 => st
 encode id=0xc0 dir=host cap=12 hdr=0x45bc fence=0x54f5d85c flags=0x103bdbc3 => status=direction
 encode id=0xc0 dir=mtx cap=12 hdr=0x45bc fence=0x54f5d85c flags=0x103bdbc3 => status=ok out=x:0cc0bc455cd8f554c3db3b10
 encode id=0xc0 dir=bad cap=12 hdr=0x45bc fence=0x54f5d85c flags=0x103bdbc3 => status=argument
-encode id=0xc2 dir=host cap=8 hdr=0x0000 ctx=0x00000000 => status=direction
-encode id=0xc2 dir=mtx cap=8 hdr=0x0000 ctx=0x00000000 => status=ok out=x:08c2000000000000
-encode id=0xc2 dir=mtx cap=7 hdr=0x0000 ctx=0x00000000 => status=length
-encode id=0xc2 dir=mtx cap=0 hdr=0x0000 ctx=0x00000000 => status=length
-encode id=0xc2 dir=mtx cap=2 hdr=0x0000 ctx=0x00000000 => status=length
-encode id=0xc2 dir=mtx cap=64 hdr=0x0000 ctx=0x00000000 => status=ok out=x:08c2000000000000
-encode id=0xc2 dir=bad cap=8 hdr=0x0000 ctx=0x00000000 => status=argument
-encode id=0xc2 dir=host cap=8 hdr=0xffff ctx=0xffffffff => status=direction
-encode id=0xc2 dir=mtx cap=8 hdr=0xffff ctx=0xffffffff => status=ok out=x:08c2ffffffffffff
-encode id=0xc2 dir=mtx cap=7 hdr=0xffff ctx=0xffffffff => status=length
-encode id=0xc2 dir=mtx cap=0 hdr=0xffff ctx=0xffffffff => status=length
-encode id=0xc2 dir=mtx cap=2 hdr=0xffff ctx=0xffffffff => status=length
-encode id=0xc2 dir=mtx cap=64 hdr=0xffff ctx=0xffffffff => status=ok out=x:08c2ffffffffffff
-encode id=0xc2 dir=bad cap=8 hdr=0xffff ctx=0xffffffff => status=argument
-encode id=0xc2 dir=host cap=8 hdr=0x4222 ctx=0x25b2d4b9 => status=direction
-encode id=0xc2 dir=mtx cap=8 hdr=0x4222 ctx=0x25b2d4b9 => status=ok out=x:08c22242b9d4b225
-encode id=0xc2 dir=mtx cap=7 hdr=0x4222 ctx=0x25b2d4b9 => status=length
-encode id=0xc2 dir=mtx cap=0 hdr=0x4222 ctx=0x25b2d4b9 => status=length
-encode id=0xc2 dir=mtx cap=2 hdr=0x4222 ctx=0x25b2d4b9 => status=length
-encode id=0xc2 dir=mtx cap=64 hdr=0x4222 ctx=0x25b2d4b9 => status=ok out=x:08c22242b9d4b225
-encode id=0xc2 dir=bad cap=8 hdr=0x4222 ctx=0x25b2d4b9 => status=argument
-encode id=0xc2 dir=host cap=8 hdr=0xae4b ctx=0xc4ece541 => status=direction
-encode id=0xc2 dir=mtx cap=8 hdr=0xae4b ctx=0xc4ece541 => status=ok out=x:08c24bae41e5ecc4
-encode id=0xc2 dir=bad cap=8 hdr=0xae4b ctx=0xc4ece541 => status=argument
-encode id=0xc2 dir=host cap=8 hdr=0xc503 ctx=0x674bb6df => status=direction
-encode id=0xc2 dir=mtx cap=8 hdr=0xc503 ctx=0x674bb6df => status=ok out=x:08c203c5dfb64b67
-encode id=0xc2 dir=bad cap=8 hdr=0xc503 ctx=0x674bb6df => status=argument
-encode id=0xc2 dir=host cap=8 hdr=0x9cf7 ctx=0x50afca55 => status=direction
-encode id=0xc2 dir=mtx cap=8 hdr=0x9cf7 ctx=0x50afca55 => status=ok out=x:08c2f79c55caaf50
-encode id=0xc2 dir=bad cap=8 hdr=0x9cf7 ctx=0x50afca55 => status=argument
 encode id=0xc5 dir=host cap=12 flags16=0x0000 fence=0x00000000 irq=0x00000000 => status=direction
 encode id=0xc5 dir=mtx cap=12 flags16=0x0000 fence=0x00000000 irq=0x00000000 => status=ok out=x:0cc500000000000000000000
 encode id=0xc5 dir=mtx cap=11 flags16=0x0000 fence=0x00000000 irq=0x00000000 => status=length
@@ -595,6 +565,8 @@ encode id=0xbf dir=host cap=32 => status=unsupported
 encode id=0xbf dir=mtx cap=32 => status=unsupported
 encode id=0xc1 dir=host cap=32 => status=unsupported
 encode id=0xc1 dir=mtx cap=32 => status=unsupported
+encode id=0xc2 dir=host cap=32 => status=unsupported
+encode id=0xc2 dir=mtx cap=32 => status=unsupported
 encode id=0xc3 dir=host cap=32 => status=unsupported
 encode id=0xc3 dir=mtx cap=32 => status=unsupported
 encode id=0xc4 dir=host cap=32 => status=unsupported
@@ -723,9 +695,6 @@ encode id=0x81 dir=bad cap=32 null=message null=output bsize=0x0000 bsize_hi=0x0
 encode id=0xc0 dir=mtx cap=32 null=message hdr=0x0000 fence=0x00000000 flags=0x00000000 => status=argument
 encode id=0xc0 dir=mtx cap=32 null=output hdr=0x0000 fence=0x00000000 flags=0x00000000 => status=argument
 encode id=0xc0 dir=bad cap=32 null=message null=output hdr=0x0000 fence=0x00000000 flags=0x00000000 => status=argument
-encode id=0xc2 dir=mtx cap=32 null=message hdr=0x0000 ctx=0x00000000 => status=argument
-encode id=0xc2 dir=mtx cap=32 null=output hdr=0x0000 ctx=0x00000000 => status=argument
-encode id=0xc2 dir=bad cap=32 null=message null=output hdr=0x0000 ctx=0x00000000 => status=argument
 encode id=0xc5 dir=mtx cap=32 null=message flags16=0x0000 fence=0x00000000 irq=0x00000000 => status=argument
 encode id=0xc5 dir=mtx cap=32 null=output flags16=0x0000 fence=0x00000000 irq=0x00000000 => status=argument
 encode id=0xc5 dir=bad cap=32 null=message null=output flags16=0x0000 fence=0x00000000 irq=0x00000000 => status=argument

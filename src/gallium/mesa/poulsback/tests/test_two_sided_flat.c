@@ -65,13 +65,13 @@ static struct poulsback_fragment *fragment(nir_shader **nir)
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "two-sided flat test program");
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     CHECK(f && !refusal);
     *nir = b.shader;
     return f;
 }
 
-static struct pipe_screen screen = {.caps.packed_uniforms = true};
+static struct pipe_screen screen;
 static struct state states[STATE_KINDS];
 static struct pipe_resource colour_image = {.format = PIPE_FORMAT_B8G8R8A8_UNORM};
 

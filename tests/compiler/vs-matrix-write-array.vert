@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 // vs-matrix-write-dynamic.vert on a vec4[4]: the program its mat4 temporary must compile to.
+// vertex-instructions-at-most 214
 uniform int count, i0, i1, i2, i3;
 attribute vec4 position, coords;
 varying vec4 color;

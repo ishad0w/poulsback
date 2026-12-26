@@ -85,10 +85,6 @@ void poulsback_wide_place(struct poulsback_wide_view *v, const struct sgx535_rec
     v->x = origin(r->x0, r->x1, reach->x0, reach->x1, v->stage_width, v->width);
     v->y = origin(r->y0, r->y1, reach->y0, reach->y1, v->stage_height, v->height);
 }
-void poulsback_wide_move(struct poulsback_wide_view *v, const struct sgx535_rect *r)
-{
-    poulsback_wide_place(v, r, r);
-}
 /* Whether some origin over R keeps REACH in the vertex range on both axes. AT_ORIGIN: the stage's
  * own does, or none. */
 static bool reach_axes(const struct poulsback_wide_view *v, const struct sgx535_rect *r,

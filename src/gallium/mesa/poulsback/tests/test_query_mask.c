@@ -91,14 +91,14 @@ static struct poulsback_fragment *fragment(bool empty)
 {
     const char *refusal = NULL;
     nir_shader *nir = program(empty);
-    struct poulsback_fragment *f = poulsback_fragment_create(nir, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(nir, &refusal);
     CHECK(f && !refusal);
     ralloc_free(nir);
     return f;
 }
 
 /* ---- the context: a colour attachment with a depth buffer, as a scene with a query draws ---- */
-static struct pipe_screen screen = {.caps.packed_uniforms = true};
+static struct pipe_screen screen;
 static struct state states[STATE_KINDS];
 static struct pipe_resource colour_image = {.format = PIPE_FORMAT_B8G8R8A8_UNORM},
                             depth_image = {.format = PIPE_FORMAT_Z24_UNORM_S8_UINT},
@@ -391,10 +391,11 @@ static void depth_and_stencil(void)
 }
 
 /* The depth-only sink tags through its own colour write: the key it is given has no
- * keep_tag, with a query or without, and its words are those of that route. */
-static void depth_sink(void)
+ * keep_tag, with a query or without, and its words are those of that route. An EMPTY program
+ * writes zero there, any other its own colour. */
+static void depth_sink(bool empty)
 {
-    struct poulsback_fragment *f = fragment(true);
+    struct poulsback_fragment *f = fragment(empty);
     struct poulsback_context *c = context(f);
     struct bound with, without;
     c->fb.nr_cbufs = 0;
@@ -408,7 +409,7 @@ static void depth_sink(void)
     c->query_active = (struct poulsback_query *)&fake_query;
     with = bind_draw(c);
     CHECK(with.sinks == 1 && !with.draws && !with.tag);
-    CHECK(with.instructions && !with.iterations && !(with.ispa & NO_TAG_WRITE));
+    CHECK(with.instructions && !with.iterations == empty && !(with.ispa & NO_TAG_WRITE));
     CHECK((with.ispb & 0xffu) == 0xf8u);
     free(c);
     poulsback_fragment_destroy(f);
@@ -449,7 +450,8 @@ int main(void)
 {
     masked_draws();
     depth_and_stencil();
-    depth_sink();
+    depth_sink(true);
+    depth_sink(false);
     alpha_test_query();
     printf("poulsback-query-mask: %u checks\n", checks);
     return 0;

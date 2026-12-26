@@ -1,17 +1,17 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* gma500 GEM owner retention (poulsback_gem_hold.inc) on CPU models: the first hold lists
+/* gma500 GEM owner retention (poulsback_gem_hold.c) on CPU models: the first hold lists
  * the object once, takes a device reference and a GEM reference only from a live object,
  * and moves the page array's module reference to the object, or takes a module reference
- * of its own (refused: -ENODEV); a later hold keeps the first; a refused reservation lock
- * holds without touching the page reference; every hold records a source fault; the
- * retained list answers per device. */
+ * of its own, which may be refused; a later hold keeps the first; every hold records a
+ * source fault; the retained list answers per device. */
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 
 static unsigned checks, failures;
 #define CHECK(x)                                                                                   \
@@ -24,6 +24,7 @@ static unsigned checks, failures;
     } while (0)
 
 typedef unsigned int u32;
+typedef unsigned long long u64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define THIS_MODULE NULL
@@ -74,7 +75,6 @@ struct kref {
 };
 struct dma_resv {
     bool held;
-    int lock_error;
 };
 struct drm_gem_object {
     struct drm_device *dev;
@@ -109,14 +109,10 @@ static bool kref_get_unless_zero(struct kref *k)
 {
     return k->count ? (k->count++, true) : false;
 }
-static int dma_resv_lock(struct dma_resv *resv, void *ctx)
+static void dma_resv_lock(struct dma_resv *resv, void *ctx)
 {
-    (void)ctx;
-    if (resv->lock_error)
-        return resv->lock_error;
-    CHECK(!resv->held);
+    CHECK(!resv->held && !ctx);
     resv->held = true;
-    return 0;
 }
 static void dma_resv_unlock(struct dma_resv *resv)
 {
@@ -124,13 +120,19 @@ static void dma_resv_unlock(struct dma_resv *resv)
     resv->held = false;
 }
 #define dma_resv_assert_held(resv) CHECK((resv)->held)
-static void dev_err(struct device *device, const char *format, ...)
+static char last_line[128];
+__attribute__((format(printf, 2, 3))) static void dev_err(struct device *device, const char *format,
+                                                          ...)
 {
-    (void)device, (void)format;
+    va_list arguments;
+    (void)device;
+    va_start(arguments, format);
+    (void)vsnprintf(last_line, sizeof(last_line), format, arguments);
+    va_end(arguments);
     logged++;
 }
-#define SGX535_EPOCH_FAULT 8
-static void sgx535_epoch_lost(struct drm_device *dev, u32 reason)
+#include "sgx535_source_epoch.h"
+void sgx535_epoch_lost(struct drm_device *dev, u32 reason)
 {
     /* The source's loss takes its own locks: never under the holds mutex. */
     CHECK(reason == SGX535_EPOCH_FAULT && !mutexes_held);
@@ -138,9 +140,11 @@ static void sgx535_epoch_lost(struct drm_device *dev, u32 reason)
     faults++;
 }
 
-/* As gma500's gem.h declares it. */
+/* As gma500's gem.h declares them. */
+void poulsback_gem_hold(struct psb_gem_object *pobj, int error);
+void poulsback_gem_hold_locked(struct psb_gem_object *pobj, int error);
 bool psb_gem_retained(struct drm_device *dev);
-#include "poulsback_gem_hold.inc"
+#include "poulsback_gem_hold.c"
 
 static struct drm_device dev_a, dev_b;
 
@@ -161,13 +165,15 @@ static void test_first_hold_transfers_pages_ref(void)
     object(&o, &dev_a, &resv, 1);
     o.poulsback_pages_module_ref = true;
     CHECK(!psb_gem_retained(&dev_a));
-    CHECK(poulsback_gem_hold(&o, -EIO) == 0 && locks_free(&resv));
+    poulsback_gem_hold(&o, -EIO);
+    CHECK(locks_free(&resv));
     CHECK(o.poulsback_held && o.poulsback_module_ref && !o.poulsback_pages_module_ref);
     CHECK(!module_refs && dev_a.refs == 1 && o.base.refcount.count == 2 && logged == 1);
     CHECK(faults == 1 && fault_dev == &dev_a);
     CHECK(psb_gem_retained(&dev_a) && !psb_gem_retained(&dev_b));
     /* A second hold keeps the first: one entry, one reference each, a fault per hold. */
-    CHECK(poulsback_gem_hold(&o, -EIO) == 0 && dev_a.refs == 1 && o.base.refcount.count == 2);
+    poulsback_gem_hold(&o, -EIO);
+    CHECK(dev_a.refs == 1 && o.base.refcount.count == 2);
     CHECK(logged == 1 && faults == 2 && o.poulsback_hold_link.next == &poulsback_gem_holds);
 }
 
@@ -178,46 +184,43 @@ static void test_module_reference(void)
     /* A page array to be put after free also hands its module reference over. */
     object(&freed_after, &dev_b, &resv, 1);
     freed_after.poulsback_put_after_free = true;
-    CHECK(poulsback_gem_hold(&freed_after, 0) == 0);
+    poulsback_gem_hold(&freed_after, 0);
     CHECK(freed_after.poulsback_module_ref && !freed_after.poulsback_put_after_free &&
           !module_refs);
     CHECK(psb_gem_retained(&dev_b));
     /* No page reference: the hold takes a module reference of its own. */
     object(&own, &dev_b, &resv, 1);
-    CHECK(poulsback_gem_hold(&own, 0) == 0 && own.poulsback_module_ref && module_refs == 1);
-    /* Refused: the object is held without one, and every later hold says so. */
+    poulsback_gem_hold(&own, 0);
+    CHECK(own.poulsback_module_ref && module_refs == 1 && strstr(last_line, " module=1 "));
+    /* Refused: the object is held without one, also after a later hold. */
     object(&refused, &dev_b, &resv, 1);
     module_refused = true;
-    CHECK(poulsback_gem_hold(&refused, 0) == -ENODEV && refused.poulsback_held);
-    CHECK(!refused.poulsback_module_ref && locks_free(&resv));
+    poulsback_gem_hold(&refused, 0);
+    CHECK(refused.poulsback_held && !refused.poulsback_module_ref && locks_free(&resv));
+    CHECK(strstr(last_line, " module=0 ")); /* the log says that nothing pins the module's text */
     module_refused = false;
-    CHECK(poulsback_gem_hold(&refused, 0) == -ENODEV && module_refs == 1);
+    poulsback_gem_hold(&refused, 0);
+    CHECK(!refused.poulsback_module_ref && module_refs == 1);
 }
 
-static void test_dead_object_and_lock_refusal(void)
+static void test_dead_object(void)
 {
-    static struct psb_gem_object dead, unlocked;
-    static struct dma_resv resv, broken = {.lock_error = -EDEADLK};
-    int refs = dev_a.refs, mods = module_refs;
+    static struct psb_gem_object dead;
+    static struct dma_resv resv;
+    int refs = dev_a.refs;
     /* A zero GEM reference is not brought back: the hold keeps the object listed only. */
     object(&dead, &dev_a, &resv, 0);
     dead.poulsback_pages_module_ref = true;
-    CHECK(poulsback_gem_hold(&dead, 0) == 0 && dead.base.refcount.count == 0);
+    poulsback_gem_hold(&dead, 0);
+    CHECK(dead.base.refcount.count == 0);
     CHECK(dead.poulsback_module_ref && dev_a.refs == refs + 1);
-    /* A refused reservation lock holds without reading the page reference: it stays with the
-     * page array, and the object takes a module reference of its own. */
-    object(&unlocked, &dev_a, &broken, 1);
-    unlocked.poulsback_pages_module_ref = true;
-    CHECK(poulsback_gem_hold(&unlocked, 0) == -EDEADLK && unlocked.poulsback_held);
-    CHECK(unlocked.poulsback_pages_module_ref && unlocked.poulsback_module_ref);
-    CHECK(module_refs == mods + 1 && !poulsback_gem_holds_lock.held);
 }
 
 int main(void)
 {
     test_first_hold_transfers_pages_ref();
     test_module_reference();
-    test_dead_object_and_lock_refusal();
+    test_dead_object();
     printf("gem-hold: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

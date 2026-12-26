@@ -164,7 +164,7 @@ static const uint32_t uniforms[4] = {0x3f800000u, 0, 0x3f000000u, 0x3f800000u};
 static inline poulsback_frame_shape shape(uint32_t interpolation)
 {
     poulsback_frame_shape r;
-    struct sgx535_window_mesh_request *m = &r.mesh.scene.foreground;
+    struct sgx535_window_mesh_request *m = &r.scene.foreground;
     bool uniform = interpolation == SGX535_WINDOW_MESH_NO_INPUT;
     memset(&r, 0, sizeof(r));
     *m = (struct sgx535_window_mesh_request){.version = SGX535_WINDOW_MESH_CLIP_VERSION,
@@ -177,19 +177,10 @@ static inline poulsback_frame_shape shape(uint32_t interpolation)
                                              .interpolation = interpolation,
                                              .uniforms = uniform ? uniforms : NULL,
                                              .uniform_word_count = uniform ? 4 : 0};
-    m->window.origin = 1;
-    m->window.sample_mask = 0xffffffffu;
-    m->window.half_pixel_center = m->window.bottom_edge_rule = 1;
-    m->window.viewport_scale_f32[0] = m->window.viewport_translate_f32[0] = 0x42000000u;
-    m->window.viewport_scale_f32[1] = 0xc2000000u;
-    m->window.viewport_translate_f32[1] = 0x42000000u;
-    m->window.viewport_scale_f32[2] = m->window.viewport_translate_f32[2] = 0x3f000000u;
-    r.mesh.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
-    r.mesh.format = SGX535_DEPTH_D24S8;
-    r.mesh.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
-    r.mesh.scene.packed_background_argb = 0xff102030u;
-    r.samples =
-        (struct sgx535_single_sample_source){.version = 1, .effective_framebuffer_samples = 1};
+    r.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
+    r.format = SGX535_DEPTH_D24S8;
+    r.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
+    r.scene.packed_background_argb = 0xff102030u;
     return r;
 }
 
@@ -214,5 +205,35 @@ static inline struct poulsback_frame_gpu_program program(bool color, uint64_t id
     CHECK(sgx535_vertex_encode(in, n, color ? 8 : 4, &code[color]) == SGX535_VERTEX_OK);
     return (struct poulsback_frame_gpu_program){id, code[color].words,
                                                 code[color].instruction_count, code[color].temps};
+}
+
+/* Prepares a draw of S and draws it, as the product does: a refused preparation, or its NO_FIT,
+ * is returned and nothing is drawn. */
+static inline int prepared(struct poulsback_frame_writer *w,
+                           const struct poulsback_frame_prepare *item)
+{
+    const struct poulsback_frame_space space = {.items = item, .item_count = 1, .objects = 1};
+    return poulsback_frame_prepare(w, &space, item, 1);
+}
+static inline int prepared_draw(struct poulsback_frame_writer *w, const poulsback_frame_shape *s,
+                                const struct poulsback_frame_vertices *in)
+{
+    const struct poulsback_frame_prepare item = {
+        .shape = s, .vertex_bytes = in->count * 16u, .isp_groups = in->isp_groups};
+    const int ret = prepared(w, &item);
+    return ret ? ret : poulsback_frame_draw(w, s, in);
+}
+static inline int prepare_gpu(struct poulsback_frame_writer *w, const poulsback_frame_shape *s,
+                              const struct poulsback_frame_gpu_draw *d)
+{
+    const struct poulsback_frame_prepare item = {.shape = s, .gpu = d};
+    return prepared(w, &item);
+}
+static inline int prepared_draw_gpu(struct poulsback_frame_writer *w,
+                                    const poulsback_frame_shape *s,
+                                    const struct poulsback_frame_gpu_draw *d)
+{
+    const int ret = prepare_gpu(w, s, d);
+    return ret ? ret : poulsback_frame_draw_gpu(w, s, d);
 }
 #endif

@@ -35,13 +35,6 @@
 #define PB_VA_BOB_MAX_WIDTH 720u
 #define PB_VA_BOB_MAX_HEIGHT 576u
 
-#define PB_VA_STRIDE_512 (1u << 0)
-#define PB_VA_STRIDE_1024 (1u << 1)
-#define PB_VA_STRIDE_2048 (1u << 2)
-#define PB_VA_STRIDE_4096 (1u << 3)
-#define PB_VA_STRIDE_POULSBO_MASK                                                                  \
-    (PB_VA_STRIDE_512 | PB_VA_STRIDE_1024 | PB_VA_STRIDE_2048 | PB_VA_STRIDE_4096)
-
 /* The codecs the booted firmware decodes (VIDEO_INFO caps). */
 #define PB_VA_CAP_MPEG2 (1u << 0)
 #define PB_VA_CAP_H264 (1u << 1)
@@ -56,10 +49,8 @@ uint32_t pb_va_codec_caps_from_info(uint32_t caps);
  * whole BO on every submit. */
 #define PB_VA_CMDBUF_MIN_BYTES 4096u
 #define PB_VA_CMDBUF_MAX_BYTES 524288u
-#define PB_VA_CMDBUF_MAX_BYTES_FLOOR 131072u /* POULSBACK_VIDEO_SUBMIT_MAX_CMD_BYTES */
 /* The most render messages of one submission: VIDEO_INFO max_msgs, at most this. */
 #define PB_VA_CMDBUF_MSG_CAP 1024u
-#define PB_VA_SUBMIT_MSGS_FLOOR 128u /* POULSBACK_VIDEO_SUBMIT_MAX_MSGS */
 #define PB_VA_BS_RING_INIT_BYTES 262144u
 #define PB_VA_BS_RING_MAX_BYTES (UINT32_C(16) << 20)
 #define PB_VA_MAX_SLICE_BUFS 1024u
@@ -84,14 +75,14 @@ struct pb_va_info {
     uint32_t core_rev;
     uint32_t stride_mask;
     uint32_t codec_caps;
-    /* VIDEO_INFO max_msgs and max_cmd_bytes; 0 for a kernel without them, which takes the UAPI
-     * floors. */
-    uint32_t max_msgs, max_cmd_bytes;
-    /* Filled whenever VIDEO_INFO answered, even when probe_info returns false. wedged: the unit is
-     * in HOLD. reset_pending: a failed picture's buffers are still owned, so MSVDX may write them.
+    uint32_t max_msgs, max_cmd_bytes; /* of one submission */
+    /* VIDEO_INFO answered without a capability the driver needs. probe_info returns false and fills
+     * nothing else. */
+    bool old_kernel;
+    /* Filled for every other answer, even when probe_info returns false. wedged: the unit is in
+     * HOLD. reset_pending: a failed picture's buffers are still owned, so MSVDX may write them.
      * reset_gen: how often a reset has released such buffers. */
     bool wedged;
-    bool reset_gen_valid;
     bool reset_pending;
     uint32_t reset_gen;
 };
@@ -190,14 +181,11 @@ struct pb_va_ops {
     int (*draw_bob_check)(void *user, void *state, bool wait);
     /* The overlay path (any NULL: no overlay). bo_display_wait waits until no display pin is left
      * on HANDLE: 0 none, 1 timed out, <0 error. Times are CLOCK_MONOTONIC. */
-    bool (*bo_display_wait_supported)(void *user, int drm_fd, uint32_t handle);
     int (*bo_display_wait)(void *user, int drm_fd, uint32_t handle, uint64_t timeout_ns);
     uint64_t (*clock_ns)(void *user);
-    void (*sleep_until_ns)(void *user, uint64_t deadline_ns);
     /* Staged reads (any NULL: CPU reads only). bo_view_2d: a 2D-class handle over the pages, never
-     * CPU-mapped; -EOPNOTSUPP on a kernel without views, else its errno. bo_alloc_stage: a
-     * write-back 2D-class BO mapped for the CPU. copy_2d: 0 queued, else the kernel's errno
-     * (pb_va_submit_not_queued). */
+     * CPU-mapped, or the kernel's errno. bo_alloc_stage: a write-back 2D-class BO mapped for the
+     * CPU. copy_2d: 0 queued, else the kernel's errno (pb_va_submit_not_queued). */
     int (*bo_view_2d)(void *user, int drm_fd, uint32_t parent, uint32_t size, struct pb_va_bo *out);
     bool (*bo_alloc_stage)(void *user, int drm_fd, uint32_t size, struct pb_va_bo *out);
     uint32_t (*context_2d_create)(void *user, int drm_fd); /* 0: none */
@@ -383,10 +371,6 @@ struct pb_va_present_counters {
 /* The longest wait before a surface that was shown is written. After it the writer is refused
  * (VA_STATUS_ERROR_SURFACE_BUSY), or a decode target whose BO nothing shares gets a new BO. */
 #define PB_VA_OVERLAY_RELEASE_WAIT_NS UINT64_C(50000000)
-/* Without the kernel's display wait: the plane reads a replaced image until the next vblank's load,
- * and the image is unmapped within 5 ms of it. One refresh takes at most 1/24 s, the slowest
- * mode's. */
-#define PB_VA_OVERLAY_TIMED_RELEASE_NS (UINT64_C(41666667) + UINT64_C(5000000))
 
 /* Why a frame went to the 3D path: the first that applies. */
 enum pb_va_overlay_reason {
@@ -415,7 +399,6 @@ struct pb_va_overlay_counters {
 
 struct pb_va_overlay {
     int8_t port_state; /* 0 not probed, 1 the adaptor's port found, -1 none (until retry_ns) */
-    int8_t release;    /* 0 not probed, 1 the kernel's display wait, -1 timed */
     uint32_t root, port, gc;
     uint64_t retry_ns;        /* no PBS1 adaptor: the next probe */
     uint64_t grab_retry_ns;   /* the port was another client's: the next GrabPort */
@@ -424,7 +407,8 @@ struct pb_va_overlay {
     uint32_t drawable;        /* the window of the port's latest image, 0 none */
     bool plane_on;            /* the plane shows it (no refusal or stop since) */
     VASurfaceID current;      /* the surface the plane shows (its latest image), 0 none */
-    uint32_t deferred_pixmap; /* the destroyed current surface's: freed once replaced */
+    uint32_t deferred_pixmap; /* the destroyed current surface's: freed once replaced;
+                               * 0 while CURRENT is set, as the plane shows one image */
     VASurfaceID sending;      /* the surface of the put on its way (the lock dropped), 0 none */
     uint32_t sending_pixmap;  /* its pixmap, when it was destroyed or orphaned meanwhile */
     uint32_t orphan_pixmaps[PB_VA_MAX_SURFACES]; /* non-current pixmaps queued for X11 free */
@@ -442,7 +426,15 @@ struct pb_va_shared_bo {
     /* For staged reads, made at the first one; handle 0: none. */
     struct pb_va_bo view;
     uint32_t refs;
-    bool retained; /* of the surface; a derived image may outlive it */
+    /* The state after a failed decode stays with the BO, as a derived image may outlive the
+     * surface. retained: the fence failed in a HOLD, so the engine may still access the job's BOs;
+     * the kernel keeps them and nobody writes this one until reboot. */
+    bool retained;
+    /* The fence failed while the kernel still owned a failed picture's buffers, outside a HOLD:
+     * MSVDX may write them until a reset. No CPU or SGX writer touches the BO until VIDEO_INFO,
+     * asked again at each writer, shows another reset_gen than the one recorded here, or a ready
+     * unit with nothing retained. A HOLD seen meanwhile sets `retained`. A decode need not wait:
+     * the kernel resets the unit before it feeds the next job. */
     bool reset_wait;
     uint32_t reset_gen;
 };
@@ -509,21 +501,9 @@ struct pb_va_surface {
     /* Only some of the last picture's submissions were sent: sync reports a decoding error even if
      * the fence succeeds. */
     bool picture_incomplete;
-    /* The fence failed in a HOLD: the engine may still access the job's BOs, so the kernel keeps
-     * them and nobody writes the BO until reboot. */
-    bool retained;
-    /* The fence failed while the kernel still owned a failed picture's buffers, outside a HOLD:
-     * MSVDX may write them until a reset. No CPU or SGX writer touches the BO until VIDEO_INFO,
-     * asked again at each writer, shows another reset_gen than the one recorded here, or a ready
-     * unit with nothing retained. A HOLD seen meanwhile sets `retained`. A decode need not wait:
-     * the kernel resets the unit before it feeds the next job. */
-    bool reset_wait;
-    uint32_t reset_gen;
-    /* The DRI3 pixmap over BO (0: none yet); whether a display plane may still read BO; with the
-     * timed release, when it stops at the latest (0: not replaced yet). */
+    /* The DRI3 pixmap over BO (0: none yet); whether a display plane may still read BO. */
     uint32_t overlay_pixmap;
     bool overlay_shown;
-    uint64_t overlay_release_ns;
 };
 
 struct pb_va_buffer {
@@ -803,8 +783,8 @@ int pb_va_surface_add_part(struct pb_va_driver *drv, struct pb_va_surface *s, ui
 VAStatus pb_va_sync_surface_locked(struct pb_va_driver *drv, VASurfaceID render_target,
                                    uint64_t timeout_ns);
 /* Who writes a surface's BO. The kernel orders a decode behind the surface's job, its reset and
- * every reader, a VPP target (SGX) behind readers only, and the CPU (vaPutImage, a writable map or
- * export) behind nothing. */
+ * every reader, a VPP target (SGX) behind readers only, and the CPU (vaPutImage, a derived image's
+ * writable map or a vaGetImage into it, a writable export) behind nothing. */
 enum pb_va_writer { PB_VA_WRITER_DECODE, PB_VA_WRITER_GPU, PB_VA_WRITER_CPU };
 /* Before WRITER writes surface ID's BO, under DRV's lock, which it may drop. Any but a decode first
  * reaps a submitted job (TIMEOUT_NS, 0 polls) and needs the reset after a failed one (reset_wait);
@@ -813,9 +793,9 @@ enum pb_va_writer { PB_VA_WRITER_DECODE, PB_VA_WRITER_GPU, PB_VA_WRITER_CPU };
  * or a display pin not known released. Else a wait's TIMEDOUT or OPERATION_FAILED. */
 VAStatus pb_va_surface_writable_locked(struct pb_va_driver *drv, VASurfaceID id,
                                        enum pb_va_writer writer, uint64_t timeout_ns);
-/* Under DRV's lock: asks VIDEO_INFO about S when its fence failed (FAILURE) or while it waits for a
- * reset, and sets or clears retained and reset_wait, also on its shared BO. */
-void pb_va_surface_reset_probe(struct pb_va_driver *drv, struct pb_va_surface *s, bool failure);
+/* Under DRV's lock: asks VIDEO_INFO about SB when a decode into it failed (FAILURE) or while it waits
+ * for a reset, and sets or clears retained and reset_wait. */
+void pb_va_reset_probe(struct pb_va_driver *drv, struct pb_va_shared_bo *sb, bool failure);
 VAStatus pb_va_refuse_unimpl(VADriverContextP ctx);
 void pb_va_fill_vtable(struct VADriverVTable *vt, const struct VADriverVTable *core);
 
@@ -844,8 +824,7 @@ struct pb_va_pic_job {
     struct pb_va_bo *cmd_bo;
     struct pb_va_bo *bs_bo;
     uint32_t ring_slot;
-    uint32_t bitplane_gpu_va;
-    const uint8_t *vc1_bp_data;
+    const uint8_t *vc1_bp_data; /* the client's bitplane buffer */
     uint32_t vc1_bp_bytes;
     struct msvdx_cmd_writer w;
     struct pb_va_submit_bo bos[PB_VA_SUBMIT_MAX_BOS];

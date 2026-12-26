@@ -43,12 +43,12 @@ class Tree(unittest.TestCase):
         )  # fmt: skip
         return obj
 
-    def facts(self, *pairs):
-        def path_of(file):
-            prefix = str(self.root) + "/"
-            return file[len(prefix) :] if file.startswith(prefix) else None
+    def path_of(self, file):
+        prefix = str(self.root) + "/"
+        return file[len(prefix) :] if file.startswith(prefix) else None
 
-        return QUALITY.facts_of([(obj, relative, path_of) for obj, relative in pairs])
+    def facts(self, *pairs):
+        return QUALITY.facts_of([(obj, relative, self.path_of) for obj, relative in pairs])
 
 
 LIBRARY = """\
@@ -96,6 +96,59 @@ class DeadAndStatic(Tree):
         self.assertIn("src/lib.c:planted_dead", hits)
         self.assertNotIn("src/helper.c:used", hits)
         self.assertNotIn("src/lib.c:api", hits)
+
+    def test_va_driver_keeps_only_what_it_uses_in_the_files_it_links(self):
+        self.write("src/va/va.h", "static inline int fits(int x) { return x < 9; }\n")
+        va = self.write(
+            "src/va/va.c",
+            """\
+            #include "va.h"
+            int engine_draw(int x);
+            int va_shared = 2;
+            int va_alone = 3;
+            /* copied by hand */
+            int flush(int x) { return fits(x) ? engine_draw(x) : va_alone; }
+            """,
+        )
+        user = self.write("src/va/user.c", "extern int va_shared;\nint *user = &va_shared;\n")
+        # The archive member that defines what the driver calls, and files it does not link.
+        self.write(
+            "src/engine.c",
+            "int copied(int x) { return x * 5; }\nint engine_draw(int x) { return x + 1; }\n",
+        )
+        self.write(
+            "src/other.c",
+            """\
+            __attribute__((used)) static int flush(int x) { return x * 3; }
+            __attribute__((used)) static int fits(int x) { return x * 4; }
+            """,
+        )
+        self.write("kernel/module.c", "int fits(int x) { return x + 2; }\n")
+        names = ("src/engine.c", "src/other.c", "kernel/module.c", "src/va/va.c")
+        facts = self.facts(*((self.compile(name), name) for name in names))
+        defined = {(path, name) for fact in facts for name, (_, path) in fact.functions.items()}
+        defined |= {(path, name) for fact in facts for name, path in fact.globals.items()}
+        defined.add(("src/va/va.h", "fits"))  # inlined: no symbol of its own
+        sources = {"src/va/va.c": va.read_text(), "src/va/user.c": user.read_text()}
+        used = QUALITY.va_uses(sources, {*sources, "src/va/va.h"}, facts[:2], defined)
+        self.assertEqual(
+            used,
+            {
+                ("src/engine.c", "engine_draw"),
+                ("src/va/va.h", "fits"),
+                ("src/va/va.c", "va_shared"),
+            },
+        )
+        dead, _ = QUALITY.classify_dropped({key: key in used for key in defined}, {}, {}, set())
+        self.assertIn("src/other.c:flush", dead)
+        self.assertIn("src/other.c:fits", dead)
+        self.assertIn("src/engine.c:copied", dead)
+        self.assertNotIn("src/engine.c:engine_draw", dead)
+        static = QUALITY.gate_static(facts, set(), used)
+        self.assertIn("src/va/va.c:va_alone", static)
+        self.assertIn("kernel/module.c:fits", static)
+        self.assertNotIn("src/va/va.c:va_shared", static)
+        self.assertNotIn("src/engine.c:engine_draw", static)
 
     def test_shared_archive_is_inside_ddx_and_keeps_real_reach(self):
         self.write(
@@ -205,9 +258,9 @@ class DeadAndStatic(Tree):
             ["cc", "-shared", "-Wl,--gc-sections", "-Wl,--print-gc-sections", f"-Wl,-Map={link_map}",
              "-o", str(self.root / "normal.so"), *map(str, objects)], check=True, capture_output=True, text=True,
         )  # fmt: skip
-        self.assertTrue(
-            QUALITY.link_dropped(facts, done.stderr, link_map.read_text())["src/flag.c", "capture"]
-        )
+        state = QUALITY.link_dropped(facts, done.stderr, link_map.read_text())
+        linked = {key for key, kept in state.items() if kept}
+        self.assertIn(("src/flag.c", "capture"), linked)
         lto = []
         for name in ("src/flag.c", "src/api.c"):
             lto.append(self.root / (name + ".lto.o"))
@@ -215,9 +268,22 @@ class DeadAndStatic(Tree):
                             "-o", str(lto[-1])], check=True, capture_output=True)  # fmt: skip
         subprocess.run(["cc", "-shared", "-fPIC", "-g", *QUALITY.LTO, "-o", str(self.root / "lto.so"), *map(str, lto)],
                        check=True, capture_output=True)  # fmt: skip
-        runnable = {QUALITY.base_name(f) for f in QUALITY.symbol_files(self.root / "lto.so")}
-        self.assertIn("api", runnable)
-        self.assertNotIn("capture", runnable)
+        # A test's function is no product; other is in the first library only, api in the second.
+        self.write("src/other.c", "int other(void);\nint other(void) { return 1; }\n")
+        subprocess.run(["cc", "-shared", "-fPIC", "-g", "-o", str(self.root / "other.so"),
+                        str(self.root / "src/other.c")], check=True, capture_output=True)  # fmt: skip
+        libraries = [self.root / "other.so", self.root / "lto.so"]
+        linked |= {("src/other.c", "other"), ("tests/unit/test_flag.c", "main")}
+        never = QUALITY.never_runs(linked, set(), libraries, self.path_of)
+        self.assertIn(("src/flag.c", "capture"), never)
+        self.assertNotIn(("src/other.c", "other"), never)
+        self.assertNotIn(("src/api.c", "api"), never)
+        self.assertNotIn(("tests/unit/test_flag.c", "main"), never)
+        in_module = {("src/flag.c", "capture")}
+        self.assertNotIn(
+            ("src/flag.c", "capture"),
+            QUALITY.never_runs(linked, in_module, libraries, self.path_of),
+        )
 
     def test_two_live_statics_of_one_name_both_stay_runnable(self):
         for name in ("a", "b"):
@@ -822,7 +888,7 @@ class SizeLiterals(Tree):
             QUALITY.load_debts(self.root)
 
     def test_original_comparison_keys_survive_line_moves_but_not_added_checks(self):
-        relative = "src/raster/sgx535_task_packet.c"
+        relative = "src/raster/sgx535_scene.c"
         text = "int construct_words(void) {\nif (width == 64u && height == 64u) return 1;\nreturn 0;\n}\n"
         hits = self.hits(text, relative)
         subject = relative + ":construct_words:width==64u,height==64u"
@@ -1154,10 +1220,17 @@ class DebtList(Tree):
         self.assertEqual(len(QUALITY.load_debts(self.root, merged=True)[0]), 1)
 
     def test_malformed_entries_are_refused(self):
-        for text in ("dead src/a.c:f\n", "nosuch src/a.c Q1 r\n", "clones src/a.c Q1 r\n",
-                     "dead src/a.c:f !bad r\n", "dead x Q1 r\ndead x Q1 r\n"):  # fmt: skip
-            with self.subTest(text=text), self.assertRaises(ValueError):
-                self.debts(text)
+        for text, message in (
+            ("dead src/a.c:f\n", "expected GATE SUBJECT ENDS REASON"),
+            ("nosuch src/a.c Q1 r\n", "unknown gate nosuch"),
+            ("dead src/a.c:f SAME-TEXT r\n", "SAME-TEXT waives clones only"),
+            ("clones src/a.c Q1 r\n", "clones needs SUBJECT=COUNT"),
+            ("clones src/a.c=0 Q1 r\n", "clones needs SUBJECT=COUNT"),
+            ("dead src/a.c:f !bad r\n", "ENDS must be an `open:` label: !bad"),
+            ("dead x Q1 r\ndead x Q1 r\n", "duplicate entry dead x"),
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, message):
+                self.debts("open: Q1 SAME-TEXT\n" + text)
 
 
 class Stale(Tree):
@@ -1202,6 +1275,23 @@ class Coverage(Tree):
         self.assertEqual(set(hits), {"src/a.c:planted", "kernel/k.c:next"})
         self.assertEqual(hits["src/a.c:planted"][1], coverage.UNEXECUTED)
 
+    def test_staged_mesa_sources_are_the_repository_s(self):
+        coverage = QUALITY.load_tool(ROOT, "coverage.py")
+        mesa_py = QUALITY.load_tool(ROOT, "../packaging/tools/mesa.py")
+        self.assertEqual(coverage.OVERLAY, mesa_py.OVERLAY + "/")
+        copied = []
+        with tempfile.TemporaryDirectory() as scratch:
+            target = Path(scratch) / mesa_py.OVERLAY
+            mesa_py.overlay(ROOT, target, lambda a, b: copied.append((a, b)))
+        shared = {Path(name).name for name in mesa_py.FIXTURE_SOURCES}
+        for origin, staged in copied:
+            if Path(staged).name not in shared:
+                self.assertEqual(
+                    coverage.overlaid("../" + str(staged)),
+                    Path(origin).relative_to(ROOT).as_posix(),
+                )
+        self.assertIsNone(coverage.overlaid("../mesa-source/src/util/ralloc.c"))
+
     def test_named_exclusions_are_not_hits_until_they_go_stale(self):
         spec = importlib.util.spec_from_file_location(
             "poulsback_coverage", ROOT / "tools/coverage.py"
@@ -1231,19 +1321,20 @@ class Coverage(Tree):
         # Every exclusion is named here again, so that none joins the table unseen.
         expected = {
             "kernel/compat/poulsback_compat.h": """
-                bus_get_dev_root poulsback_set_pages poulsback_shrinker shrinker_free
-                vm_flags_set""",
+                bus_get_dev_root poulsback_plane_blend_modes poulsback_set_pages poulsback_shrinker
+                shrinker_free vm_flags_set""",
             "kernel/debug/poulsback_metrics.c": "metrics_open poulsback_engine_hang_open",
             "kernel/debug/sgx535_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
             "kernel/debug/sgx535_trace.h": "trace_sgx535_cached_lifecycle",
-            "kernel/display/poulsback_display_psb_source.c": "poulsback_display_psb_plane_init",
             "kernel/display/poulsback_hdmi.c": "hdmi_connector_destroy hdmi_ddc_functionality",
             "kernel/display/poulsback_overlay.c": "ovl_debugfs_open",
+            "kernel/integration/poulsback_engine_power.c": """
+                psb_msvdx_power psb_sgx_bases psb_sgx_has_island psb_sgx_island""",
+            "kernel/integration/poulsback_sleep.c": """
+                gma_pm_notifier_register gma_pm_notifier_unregister""",
             "kernel/linux/6.1/gma500.patch": """
-                gma_connector_destroy_state gma_connector_duplicate_state gma_connector_reset
-                gma_pm_notifier_register gma_pm_notifier_unregister psb_chip_sgx_power
-                psb_fbdev_clear psb_intel_sdvo_get_modes_body psb_master_drop psb_master_set
-                psb_msvdx_power psb_postclose psb_sgx_bases psb_sgx_has_island psb_sgx_island""",
+                psb_chip_sgx_power psb_fbdev_clear psb_intel_sdvo_get_modes_body psb_master_drop psb_master_set
+                psb_postclose""",
             "kernel/video/poulsback_video.c": "video_fence_driver",
         }
         self.assertEqual(
@@ -1482,6 +1573,13 @@ class Tokens(unittest.TestCase):
             """
         )
         self.assertEqual(QUALITY.functions(QUALITY.c_tokens(text)), [("real", 3, 8)])
+
+
+class PrefixMap(unittest.TestCase):
+    def test_a_repeated_prefix_names_the_same_file(self):
+        for file in ("driver/src/a.c", "driver/driver/src/a.c", "driver/driver/driver/src/a.c"):
+            self.assertEqual(QUALITY.mapped_once(file), "driver/src/a.c")
+        self.assertEqual(QUALITY.mapped_once("/usr/include/stdio.h"), "/usr/include/stdio.h")
 
 
 class DdxLoad(unittest.TestCase):

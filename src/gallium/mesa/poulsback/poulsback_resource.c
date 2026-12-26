@@ -69,8 +69,8 @@ struct poulsback_resource {
     /* made here for scanout: a refused KMS handle on a KMS fd is reported */
     bool scanout_bound;
     /* An imported video plane: R8 or R8G8 bytes from PLANE_OFFSET in IMAGE, or another format of
-     * poulsback_resource_plane_import, at TEXTURE's explicit pitch. Sampled only: no CPU map, view
-     * or render, and no export but its KMS handle. */
+     * plane_import, at TEXTURE's explicit pitch. Sampled only: no CPU map, view or render, and no
+     * export but its KMS handle. */
     bool plane;
     uint32_t plane_offset;
     bool has_shadow;
@@ -100,11 +100,9 @@ struct poulsback_resource {
     uint8_t apron_strikes;
     uint64_t apron_clock;
     uint8_t zs_valid_mask;
-    /* A slice's writer, and the references kept until its resolve is queued. */
+    /* a slice's writer, until its resolve is queued */
     struct pipe_context *slice_owner;
-    struct pipe_resource *slice_hold, *slice_staging, *slice_scratch;
-    struct pipe_fence_handle *slice_fence, *slice_raw_fence;
-    bool slice_accepted, slice_published, slice_held;
+    bool slice_held;
     /* the context that renders one of the levels through a staging image, until stage_end */
     struct pipe_context *stage_owner;
     bool stage_held;
@@ -185,7 +183,7 @@ struct poulsback_resource_domain {
     struct poulsback_transfer *transfers;
     pthread_mutex_t lock;
     pthread_cond_t unmapped; /* a transfer left TRANSFERS; its timed waits are CLOCK_MONOTONIC */
-    int error, cleanup_error;
+    int error;
     bool kms_refusal_said;
     /* The context that wrote buffer bytes, and whether it is not the only one so far: storage used
      * before may then hold another's. */
@@ -207,6 +205,8 @@ static void *map_buffer(struct pipe_context *, struct pipe_resource *, unsigned,
 static void flush_buffer(struct pipe_context *, struct pipe_transfer *, const struct pipe_box *);
 static void copy_region(struct pipe_context *, struct pipe_resource *, unsigned, unsigned, unsigned,
                         unsigned, struct pipe_resource *, unsigned, const struct pipe_box *);
+static int buffer_cpu_locked(struct poulsback_resource_domain *, struct pipe_resource *,
+                             const uint64_t *, struct timespec *, struct poulsback_resource **);
 
 static struct poulsback_resource_domain *domain(struct pipe_screen *screen)
 {
@@ -280,7 +280,7 @@ int poulsback_resource_depth_capture_description(struct pipe_resource *base,
         return -EINVAL;
     pthread_mutex_lock(&d->lock);
     r = find_resource(d, base);
-    if (r && r->depth_capture.version == POULSBACK_DEPTH_CAPTURE_VERSION && !r->image && !r->cpu) {
+    if (r && r->depth_capture.format && !r->image && !r->cpu) {
         *out = r->depth_capture;
         ret = 0;
     }
@@ -305,7 +305,7 @@ static bool depth_tiling(struct pipe_resource *base, bool untile)
         return false;
     pthread_mutex_lock(&d->lock);
     r = find_resource(d, base);
-    if (r && !r->image && !r->cpu && r->depth_capture.version == POULSBACK_DEPTH_CAPTURE_VERSION) {
+    if (r && !r->image && !r->cpu && r->depth_capture.format) {
         r->depth_linear |= untile;
         tiled = r->native_depth ? poulsback_ws_depth_tiled(r->native_depth) : depth_tiles(r);
     }
@@ -338,20 +338,16 @@ int poulsback_resource_depth_acquire(struct pipe_resource *base, struct poulsbac
         goto done;
     }
     before = r->depth_capture;
-    if (before.version != POULSBACK_DEPTH_CAPTURE_VERSION || r->image || r->cpu)
+    if (!before.format || r->image || r->cpu)
         goto done;
     /* a wide window depth has no planes; the wide stage draws with its own */
-    if (before.samples || before.storage_samples || before.width > 2048 || before.height > 2048) {
+    if (before.width > 2048 || before.height > 2048) {
         ret = -EOPNOTSUPP;
         goto done;
     }
     ret = poulsback_ws_render_check_owner(render, d->ws);
     if (ret)
         goto done;
-    if (poulsback_ws_render_depth_scene_version(render) != POULSBACK_RENDER_DEPTH_SCENE_ABI) {
-        ret = -EOPNOTSUPP;
-        goto done;
-    }
     if (!r->native_depth) {
         ret = poulsback_ws_depth_create_tiled(render, before.width, before.height, depth_tiles(r),
                                               &r->native_depth);
@@ -512,11 +508,8 @@ static int drop_image_spare(struct poulsback_resource_domain *d, struct poulsbac
 /* Jobs and frames that still use a spare hold it themselves. */
 static void drop_image_spares(struct poulsback_resource_domain *d)
 {
-    for (struct poulsback_resource *r = d->resources; r && d->image_spare_bytes; r = r->next) {
-        const int ret = drop_image_spare(d, r);
-        if (ret && !d->cleanup_error)
-            d->cleanup_error = ret;
-    }
+    for (struct poulsback_resource *r = d->resources; r && d->image_spare_bytes; r = r->next)
+        (void)drop_image_spare(d, r);
 }
 void poulsback_resource_spares_drop(struct pipe_screen *screen)
 {
@@ -562,10 +555,8 @@ static void destroy_resource(struct pipe_screen *screen, struct pipe_resource *b
         ret = release_storage(d, r);
         if (!ret)
             unlink_resource(d, r);
-        else {
+        else
             error(d, ret);
-            d->cleanup_error = ret;
-        }
     }
     pthread_mutex_unlock(&d->lock);
 }
@@ -630,16 +621,14 @@ static void reclaim(struct poulsback_resource_domain *d)
 /* An imported video plane. Mesa lowers an 8-bit YUV dma-buf (EGL's NV12, I420, NV16, YUYV, ...)
  * into R8, R8G8 and, for packed YUYV, B8G8R8A8 planes, one resource each, linked by NEXT, the
  * handle naming the YUV format and the plane's buffer; a VA export's layers import alone as R8 or
- * GR88, and so does a dma-buf of EMGD's 16-bit forms (RGB565, ARGB1555, XRGB1555, ARGB4444), which
- * the screen samples and so EGL lists. */
-bool poulsback_resource_plane_import(const struct pipe_resource *t, const struct winsys_handle *h)
+ * GR88, and so does a dma-buf of EMGD's 16-bit forms (RGB565, ARGB1555, ARGB4444), which the screen
+ * samples and so EGL lists. */
+static bool plane_import(const struct pipe_resource *t, const struct winsys_handle *h)
 {
     const bool lowered = h && util_format_is_yuv(h->format) && h->format != t->format;
-    return h &&
-           (t->format == PIPE_FORMAT_R8_UNORM || t->format == PIPE_FORMAT_R8G8_UNORM ||
-            t->format == PIPE_FORMAT_B5G6R5_UNORM || t->format == PIPE_FORMAT_B5G5R5A1_UNORM ||
-            t->format == PIPE_FORMAT_B5G5R5X1_UNORM || t->format == PIPE_FORMAT_B4G4R4A4_UNORM ||
-            (lowered && t->format == PIPE_FORMAT_B8G8R8A8_UNORM));
+    return h && (t->format == PIPE_FORMAT_R8_UNORM || t->format == PIPE_FORMAT_R8G8_UNORM ||
+                 poulsback_texture_import_rgb16(t->format) ||
+                 (lowered && t->format == PIPE_FORMAT_B8G8R8A8_UNORM));
 }
 static int plane_layout(const struct pipe_resource *t, const struct winsys_handle *h,
                         unsigned usage, struct sgx535_texture_layout *out, uint64_t *bytes)
@@ -707,15 +696,11 @@ static struct pipe_resource *import_plane(struct pipe_screen *screen,
     if (!ret && h->size && h->size != r->storage_bytes)
         ret = -EPROTO;
     if (ret) {
-        int cleanup;
         r->base.next = NULL; /* a failed creation leaves NEXT with the caller */
         r->destroy_pending = true;
         error(d, ret);
-        cleanup = poulsback_ws_image_unref(r->image);
-        if (!cleanup)
+        if (!poulsback_ws_image_unref(r->image))
             unlink_resource(d, r);
-        else
-            d->cleanup_error = cleanup;
         return NULL;
     }
     return &r->base;
@@ -801,7 +786,7 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
         pthread_mutex_unlock(&d->lock);
         return &r->base;
     }
-    if (t && poulsback_resource_plane_import(t, handle)) {
+    if (t && plane_import(t, handle)) {
         struct pipe_resource *plane = import_plane(screen, d, t, handle, usage);
         pthread_mutex_unlock(&d->lock);
         return plane;
@@ -914,14 +899,10 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
     if (!ret && handle && handle->size && handle->size != r->storage_bytes)
         ret = -EPROTO;
     if (ret) {
-        int cleanup;
         r->destroy_pending = true;
         error(d, *failure = ret);
-        cleanup = poulsback_ws_image_unref(r->image);
-        if (!cleanup)
+        if (!poulsback_ws_image_unref(r->image))
             unlink_resource(d, r);
-        else
-            d->cleanup_error = cleanup;
         pthread_mutex_unlock(&d->lock);
         return NULL;
     }
@@ -958,7 +939,7 @@ static struct pipe_resource *created(struct pipe_screen *screen, const struct pi
     else if (!r)
         fprintf(stderr,
                 "poulsback: resource: create target %u %s %ux%u bind 0x%x usage %u flags 0x%x "
-                "failed; domain error %d (%d modifiers, first 0x%llx)\n",
+                "failed; error %d (%d modifiers, first 0x%llx)\n",
                 t->target, util_format_name(t->format), t->width0, t->height0, t->bind, t->usage,
                 t->flags, failure, modifiers, (unsigned long long)first);
     return r;
@@ -1090,12 +1071,8 @@ static bool export_resource(struct pipe_screen *screen, struct pipe_context *ctx
             /* The holder may write the storage unseen, which dirties no shadow, so the texture is
              * sampled from its own storage from here on. */
             r->shadow_disqualified = true;
-            int drop = drop_shadow_storage(r);
-            if (drop && !d->cleanup_error)
-                d->cleanup_error = drop;
-            drop = drop_image_spare(d, r); /* an external texture is not renamed */
-            if (drop && !d->cleanup_error)
-                d->cleanup_error = drop;
+            (void)drop_shadow_storage(r);
+            (void)drop_image_spare(d, r); /* an external texture is not renamed */
         }
     }
     /* GBM asks for every buffer's KMS handle, imports too, so a refusal is no news for a
@@ -1575,7 +1552,6 @@ static int unmap_texture_internal(struct pipe_context *ctx, struct pipe_transfer
             if (status)
                 status->held = true;
             error(d, end);
-            d->cleanup_error = end;
         } else {
             *p = t->next;
             t->owner->mapped--;
@@ -1725,8 +1701,37 @@ bool poulsback_resource_buffer_counts(struct pipe_screen *screen, struct poulsba
     pthread_mutex_unlock(&d->lock);
     return true;
 }
+/* The upload callbacks while metrics are on. The unmap inside a subdata belongs to it: a start of 0
+ * counts nothing. */
+static _Thread_local bool in_subdata;
+static void metered_buffer_subdata(struct pipe_context *ctx, struct pipe_resource *r,
+                                   unsigned usage, unsigned offset, unsigned size, const void *data)
+{
+    const uint64_t start = poulsback_metrics_clock();
+    in_subdata = true;
+    u_default_buffer_subdata(ctx, r, usage, offset, size, data);
+    in_subdata = false;
+    poulsback_metrics_elapsed(POULSBACK_METRICS_NS_UPLOAD, start);
+}
+static void metered_texture_subdata(struct pipe_context *ctx, struct pipe_resource *r,
+                                    unsigned level, unsigned usage, const struct pipe_box *box,
+                                    const void *data, unsigned stride, uintptr_t layer_stride)
+{
+    const uint64_t start = poulsback_metrics_clock();
+    in_subdata = true;
+    u_default_texture_subdata(ctx, r, level, usage, box, data, stride, layer_stride);
+    in_subdata = false;
+    poulsback_metrics_elapsed(POULSBACK_METRICS_NS_UPLOAD, start);
+}
+static void metered_unmap(struct pipe_context *ctx, struct pipe_transfer *transfer)
+{
+    const uint64_t start = in_subdata ? 0 : poulsback_metrics_clock();
+    unmap_texture(ctx, transfer);
+    poulsback_metrics_elapsed(POULSBACK_METRICS_NS_UPLOAD, start);
+}
 void poulsback_resource_context_init(struct pipe_context *ctx)
 {
+    const bool metered = poulsback_metrics_active();
     struct poulsback_resource_domain *d = domain(ctx->screen);
     if (d) {
         /* a new context at the address of the writer, which is gone */
@@ -1735,11 +1740,11 @@ void poulsback_resource_context_init(struct pipe_context *ctx)
         pthread_mutex_unlock(&d->lock);
     }
     ctx->texture_map = map_texture;
-    ctx->texture_unmap = unmap_texture;
-    ctx->texture_subdata = u_default_texture_subdata; /* through map_texture */
+    ctx->texture_unmap = metered ? metered_unmap : unmap_texture;
+    ctx->texture_subdata = metered ? metered_texture_subdata : u_default_texture_subdata;
     ctx->buffer_map = map_buffer;
-    ctx->buffer_unmap = unmap_texture;
-    ctx->buffer_subdata = u_default_buffer_subdata; /* through map_buffer */
+    ctx->buffer_unmap = metered ? metered_unmap : unmap_texture;
+    ctx->buffer_subdata = metered ? metered_buffer_subdata : u_default_buffer_subdata;
     ctx->clear_buffer = u_default_clear_buffer;
     ctx->resource_copy_region = copy_region;
     ctx->transfer_flush_region = flush_buffer;
@@ -1763,40 +1768,17 @@ static struct poulsback_resource *lock_image_resource(struct pipe_resource *base
 }
 /* The volume has no GPU writer until the resolve is queued, so the BO's fences do not show the
  * slice; this owner does. */
-int poulsback_resource_slice_begin(struct pipe_resource *base, struct pipe_context *owner,
-                                   struct pipe_resource *staging, struct pipe_resource *scratch)
+int poulsback_resource_slice_begin(struct pipe_resource *base, struct pipe_context *owner)
 {
     struct poulsback_resource_domain *d;
     struct poulsback_resource *r;
-    struct pipe_resource *hold = NULL, *stage = NULL, *raw = NULL;
-    int ret = 0;
-    if (!base || !owner || !staging || !scratch || base == staging || base == scratch ||
-        staging == scratch || owner->screen != base->screen || staging->screen != base->screen ||
-        scratch->screen != base->screen)
+    int ret;
+    if (!owner || owner->screen != base->screen || !(r = lock_image_resource(base, &d)))
         return -EINVAL;
-    pipe_resource_reference(&hold, base);
-    pipe_resource_reference(&stage, staging);
-    pipe_resource_reference(&raw, scratch);
-    r = lock_image_resource(base, &d);
-    if (!r)
-        ret = -EINVAL;
-    else {
-        if (r->slice_held)
-            ret = -EIO;
-        else if (r->slice_owner || r->stage_owner || r->mapped)
-            ret = -EBUSY;
-        else {
-            r->slice_owner = owner;
-            r->slice_hold = hold;
-            r->slice_staging = stage;
-            r->slice_scratch = raw;
-            hold = stage = raw = NULL;
-        }
-        pthread_mutex_unlock(&d->lock);
-    }
-    pipe_resource_reference(&raw, NULL);
-    pipe_resource_reference(&stage, NULL);
-    pipe_resource_reference(&hold, NULL);
+    ret = r->slice_held ? -EIO : r->slice_owner || r->stage_owner || r->mapped ? -EBUSY : 0;
+    if (!ret)
+        r->slice_owner = owner;
+    pthread_mutex_unlock(&d->lock);
     return ret;
 }
 int poulsback_resource_slice_access(struct pipe_resource *base, struct pipe_context *owner)
@@ -1909,110 +1891,26 @@ int poulsback_resource_stage_copy(struct pipe_context *owner, struct pipe_resour
         *held = status.held;
     return ret;
 }
-static int slice_mark(struct pipe_resource *base, struct pipe_context *owner, bool held)
+void poulsback_resource_slice_hold(struct pipe_resource *base, struct pipe_context *owner)
 {
     struct poulsback_resource_domain *d;
     struct poulsback_resource *r = lock_image_resource(base, &d);
     if (!r)
-        return -EINVAL;
-    int ret = !owner || r->slice_owner != owner ? -EINVAL : r->slice_held && !held ? -EIO : 0;
-    if (!ret) {
-        if (held)
-            r->slice_held = true;
-        else
-            r->slice_accepted = true;
-    }
+        return;
+    r->slice_held |= r->slice_owner == owner;
     pthread_mutex_unlock(&d->lock);
-    return ret;
 }
-int poulsback_resource_slice_accept(struct pipe_resource *base, struct pipe_context *owner)
-{
-    return slice_mark(base, owner, false);
-}
-int poulsback_resource_slice_hold(struct pipe_resource *base, struct pipe_context *owner)
-{
-    return slice_mark(base, owner, true);
-}
-static int slice_publish(struct pipe_resource *base, struct pipe_context *owner,
-                         struct pipe_fence_handle *fence, bool confirmed, bool raw)
-{
-    struct poulsback_resource_domain *d;
-    if (!confirmed || !fence || poulsback_fence_error(fence))
-        return -EINVAL;
-    struct poulsback_resource *r = lock_image_resource(base, &d);
-    if (!r)
-        return -EINVAL;
-    int ret = r->slice_held ? -EIO : !owner || r->slice_owner != owner ? -EINVAL : 0;
-    if (!ret && (raw ? !r->slice_published || r->slice_raw_fence == fence
-                     : !r->slice_accepted || r->slice_raw_fence))
-        ret = -EINVAL;
-    if (!ret && r->slice_fence == fence)
-        ret = -EINVAL;
-    if (!ret) {
-        poulsback_fence_reference(raw ? &r->slice_raw_fence : &r->slice_fence, fence);
-        if (!raw)
-            r->slice_published = true;
-    }
-    pthread_mutex_unlock(&d->lock);
-    return ret;
-}
-int poulsback_resource_slice_published(struct pipe_resource *base, struct pipe_context *owner,
-                                       struct pipe_fence_handle *fence, bool confirmed)
-{
-    return slice_publish(base, owner, fence, confirmed, false);
-}
-int poulsback_resource_slice_raw_published(struct pipe_resource *base, struct pipe_context *owner,
-                                           struct pipe_fence_handle *fence, bool confirmed)
-{
-    return slice_publish(base, owner, fence, confirmed, true);
-}
-static int slice_release(struct pipe_resource *base, struct pipe_context *owner, bool finished,
-                         struct pipe_fence_handle *resolve_fence)
+int poulsback_resource_slice_end(struct pipe_resource *base, struct pipe_context *owner)
 {
     struct poulsback_resource_domain *d;
     struct poulsback_resource *r = lock_image_resource(base, &d);
-    struct pipe_resource *hold = NULL, *stage = NULL, *raw = NULL;
-    struct pipe_fence_handle *staging_fence = NULL, *raw_fence = NULL;
-    int ret;
     if (!r)
         return -EINVAL;
-    ret = r->slice_held ? -EIO
-          : !owner || r->slice_owner != owner ||
-                  (finished &&
-                   (!r->slice_accepted || !r->slice_published || !r->slice_raw_fence ||
-                    r->slice_fence == resolve_fence || r->slice_raw_fence == resolve_fence))
-              ? -EINVAL
-          : !finished && r->slice_accepted && !r->slice_published ? -EBUSY
-                                                                  : 0;
-    if (!ret) {
-        hold = r->slice_hold;
-        stage = r->slice_staging;
-        raw = r->slice_scratch;
-        staging_fence = r->slice_fence;
-        raw_fence = r->slice_raw_fence;
-        r->slice_fence = r->slice_raw_fence = NULL;
+    const int ret = r->slice_held ? -EIO : r->slice_owner != owner ? -EINVAL : 0;
+    if (!ret)
         r->slice_owner = NULL;
-        r->slice_hold = r->slice_staging = r->slice_scratch = NULL;
-        r->slice_accepted = r->slice_published = false;
-    }
     pthread_mutex_unlock(&d->lock);
-    pipe_resource_reference(&raw, NULL);
-    pipe_resource_reference(&stage, NULL);
-    pipe_resource_reference(&hold, NULL);
-    poulsback_fence_reference(&staging_fence, NULL);
-    poulsback_fence_reference(&raw_fence, NULL);
     return ret;
-}
-int poulsback_resource_slice_cancel(struct pipe_resource *base, struct pipe_context *owner)
-{
-    return slice_release(base, owner, false, NULL);
-}
-int poulsback_resource_slice_finish(struct pipe_resource *base, struct pipe_context *owner,
-                                    struct pipe_fence_handle *fence, bool confirmed)
-{
-    if (!confirmed || !fence || poulsback_fence_error(fence))
-        return -EINVAL;
-    return slice_release(base, owner, true, fence);
 }
 
 int poulsback_resource_layout(struct pipe_resource *base, uint32_t *stride, uint64_t *size)
@@ -2293,8 +2191,16 @@ static void copy_region(struct pipe_context *ctx, struct pipe_resource *dst, uns
     if ((uint64_t)(unsigned)b.x + (unsigned)b.width > s->cpu_bytes ||
         (uint64_t)dstx + (unsigned)b.width > r->cpu_bytes)
         goto done;
-    if (s->mapped || r->mapped) {
-        ret = -EBUSY;
+    /* The wait for the source drops the lock: the destination may be mapped again meanwhile. One
+     * limit for all of it. */
+    struct timespec limit = {0};
+    do {
+        ret = buffer_cpu_locked(d, dst, NULL, &limit, &r);
+        if (!ret)
+            ret = buffer_cpu_locked(d, src, NULL, &limit, &s);
+    } while (!ret && r->mapped);
+    if (ret) {
+        fprintf(stderr, "poulsback: buffer copy skipped (%d): a buffer stays mapped\n", ret);
         goto done;
     }
     /* A busy destination is renamed first. A same-buffer source is then read from the old storage,
@@ -2357,12 +2263,13 @@ static bool transfers_spare(const struct poulsback_resource_domain *d,
 /* A buffer that may be read now: none mapped or, for a vertex fetch (FETCH), only transfers that
  * spare its bytes. Another thread's transfer (glBufferSubData in a shared context) is waited for,
  * the lock dropped: it ends with a copy and the unmap. The limit is for a map the application keeps
- * open, whose thread may wait for this one. -EBUSY: past the limit, or this thread's own transfer
- * or a held one. */
+ * open, whose thread may wait for this one: BUFFER_UNMAP_WAIT_S from the first wait, kept in LIMIT
+ * (zero before it), so that one caller's waits share it. -EBUSY: past the limit, or this thread's
+ * own transfer or a held one. */
 static int buffer_cpu_locked(struct poulsback_resource_domain *d, struct pipe_resource *base,
-                             const uint64_t *fetch, struct poulsback_resource **out)
+                             const uint64_t *fetch, struct timespec *limit,
+                             struct poulsback_resource **out)
 {
-    struct timespec limit = {0};
     for (;;) {
         struct poulsback_resource *r = find_resource(d, base);
         if (!r || !r->cpu)
@@ -2374,11 +2281,11 @@ static int buffer_cpu_locked(struct poulsback_resource_domain *d, struct pipe_re
         for (const struct poulsback_transfer *t = d->transfers; t; t = t->next)
             if (same_storage(t->owner, r) && (t->held || pthread_equal(t->thread, pthread_self())))
                 return -EBUSY;
-        if (!limit.tv_sec) {
-            clock_gettime(CLOCK_MONOTONIC, &limit);
-            limit.tv_sec += BUFFER_UNMAP_WAIT_S;
+        if (!limit->tv_sec) {
+            clock_gettime(CLOCK_MONOTONIC, limit);
+            limit->tv_sec += BUFFER_UNMAP_WAIT_S;
         }
-        if (pthread_cond_timedwait(&d->unmapped, &d->lock, &limit))
+        if (pthread_cond_timedwait(&d->unmapped, &d->lock, limit))
             return -EBUSY;
     }
 }
@@ -2390,7 +2297,7 @@ static int buffer_use(struct pipe_resource *base, uint64_t sequence, size_t offs
     int ret;
     if (!out || !(d = lock_domain(base)))
         return -EINVAL;
-    ret = buffer_cpu_locked(d, base, fetch, &r);
+    ret = buffer_cpu_locked(d, base, fetch, &(struct timespec){0}, &r);
     if (!ret && !r->storage)
         ret = -EINVAL;
     if (!ret && sequence)
@@ -2461,7 +2368,7 @@ static int buffer_borrow(struct pipe_resource *base, const uint64_t *fetch, cons
     int ret;
     if (!out || !bytes || !(d = lock_domain(base)))
         return -EINVAL;
-    ret = buffer_cpu_locked(d, base, fetch, &r);
+    ret = buffer_cpu_locked(d, base, fetch, &(struct timespec){0}, &r);
     if (!ret) {
         *out = r->cpu;
         *bytes = r->cpu_bytes;
@@ -2513,27 +2420,6 @@ int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *base, uint64_t 
 {
     const uint64_t fetch[2] = {first, end};
     return buffer_borrow(base, fetch, out, bytes);
-}
-int poulsback_resource_buffer_snapshot_range(struct pipe_resource *base, size_t offset,
-                                             size_t bytes, void **out)
-{
-    struct poulsback_resource_domain *d;
-    struct poulsback_resource *r;
-    void *copy = NULL;
-    int ret;
-    if (!out || !(d = lock_domain(base)))
-        return -EINVAL;
-    ret = buffer_cpu_locked(d, base, NULL, &r);
-    if (!ret && (offset > r->cpu_bytes || bytes > r->cpu_bytes - offset))
-        ret = -EINVAL;
-    if (!ret && !(copy = malloc(bytes ? bytes : 1)))
-        ret = -ENOMEM;
-    if (!ret) {
-        memcpy(copy, (const uint8_t *)r->cpu + offset, bytes);
-        *out = copy;
-    }
-    pthread_mutex_unlock(&d->lock);
-    return ret;
 }
 int poulsback_resource_image_acquire(struct pipe_resource *base, struct poulsback_ws_image **out)
 {
@@ -2714,7 +2600,7 @@ int poulsback_resource_texture_rename(struct pipe_resource *base, uint64_t budge
     void *map, *staged = NULL;
     uint64_t size, bytes;
     enum poulsback_metrics_rename outcome;
-    int ret, end;
+    int ret;
     if (!r) { /* depth planes */
         poulsback_metrics_rename(POULSBACK_METRICS_RENAME_OTHER, 0);
         return -EINVAL;
@@ -2779,22 +2665,19 @@ int poulsback_resource_texture_rename(struct pipe_resource *base, uint64_t budge
     if (!r->texture)
         r->info = info;
     *charged = r->storage_bytes;
-    end = drop_image_spare(d, r);
-    if (!end) {
+    if (!drop_image_spare(d, r)) {
         if (d->image_spare_bytes + r->storage_bytes > IMAGE_SPARE_MAX)
             drop_image_spares(d);
         r->image_spare = old;
         d->image_spare_bytes += r->storage_bytes;
-        end = drop_shadow_storage(r);
+        (void)drop_shadow_storage(r);
     } else {
         (void)poulsback_ws_image_unref(old);
     }
-    if (end && !d->cleanup_error)
-        d->cleanup_error = end;
 done:
     free(staged);
-    if (fresh && (end = poulsback_ws_image_unref(fresh)) && !d->cleanup_error)
-        d->cleanup_error = end;
+    if (fresh)
+        (void)poulsback_ws_image_unref(fresh);
     poulsback_metrics_rename(outcome, outcome == POULSBACK_METRICS_RENAMED ? r->storage_bytes : 0);
     pthread_mutex_unlock(&d->lock);
     return ret;
@@ -2827,9 +2710,7 @@ int poulsback_resource_shadow_retire(struct pipe_resource *base,
         ret = -EOPNOTSUPP;
     if (!ret) {
         /* The frame's own reference keeps the shadow its draws read. */
-        const int end = drop_shadow_storage(r);
-        if (end && !d->cleanup_error)
-            d->cleanup_error = end;
+        (void)drop_shadow_storage(r);
         *charged = r->shadow_alloc;
         poulsback_metrics_rename(POULSBACK_METRICS_SHADOW_RETIRED, 0);
     }
@@ -2898,7 +2779,7 @@ static int shadow_copy_forward(struct poulsback_resource_domain *d, struct pouls
     struct poulsback_ws_image *fresh = NULL;
     void *from = NULL, *to = NULL;
     uint64_t from_size = 0, to_size = 0;
-    int ret = shadow_spare_take(d, r, alloc, &fresh), end;
+    int ret = shadow_spare_take(d, r, alloc, &fresh);
     bool made = false;
     if (!ret && !fresh) {
         poulsback_ws_creation_nowait(d->ws, true);
@@ -2918,16 +2799,12 @@ static int shadow_copy_forward(struct poulsback_resource_domain *d, struct pouls
         poulsback_ws_image_cpu_end(r->shadow_image);
     }
     if (ret) {
-        if (fresh && (end = poulsback_ws_image_unref(fresh)) && !d->cleanup_error)
-            d->cleanup_error = end;
+        if (fresh)
+            (void)poulsback_ws_image_unref(fresh);
         return ret;
     }
-    if ((end = retire_shadow_image(r))) {
-        if (!d->cleanup_error)
-            d->cleanup_error = end;
-        if ((end = poulsback_ws_image_unref(r->shadow_image)) && !d->cleanup_error)
-            d->cleanup_error = end;
-    }
+    if (retire_shadow_image(r))
+        (void)poulsback_ws_image_unref(r->shadow_image);
     r->shadow_image = fresh;
     r->shadow_alloc = alloc;
     if (!++r->shadow_gen)
@@ -3188,9 +3065,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
             ret =
                 poulsback_ws_image_cpu_begin(r->image, POULSBACK_WS_CPU_READ, &src_map, &src_bytes);
             if (ret) {
-                const int drop = drop_shadow_storage(r);
-                if (drop && !d->cleanup_error)
-                    d->cleanup_error = drop;
+                (void)drop_shadow_storage(r);
                 goto fail;
             }
             if (apron) {
@@ -3317,8 +3192,6 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                     r->shadow_disqualified = true;
                 const int drop = drop_shadow_storage(r);
                 if (drop) {
-                    if (!d->cleanup_error)
-                        d->cleanup_error = drop;
                     ret = drop;
                     goto fail;
                 }

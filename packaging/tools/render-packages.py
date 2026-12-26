@@ -141,7 +141,6 @@ def render_deb(spec, *, version, kernel_release, kernel_version):
                 replaces=[other],
                 provides=[p["virtual"]],
             ),
-            "artifact": servers[p["server"]]["ddx_artifact"],
             "module_path": servers[p["server"]]["module_path"],
         }
 
@@ -319,11 +318,6 @@ def render_apk_vars(spec, *, version, kernel_release):
         "@DDX_XORG_REPLACES@": xl_srv["apk"]["ddx_name"],
         "@DDX_XLIBRE_DEPENDS@": " ".join(
             [
-                *(
-                    xl_srv["apk"]["server_depends"]
-                    if xl_srv["apk"].get("ddx_depends_server", True)
-                    else []
-                ),
                 *xl_srv["apk"]["server_conflicts"],
                 f"!{xorg_srv['apk']['ddx_name']}",
                 *ddx_xl["extra_depends"]["apk"],
@@ -535,16 +529,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_ver = sub.add_parser("versions")
-    p_ver.add_argument("--created-at", required=True)
-    p_ver.add_argument("--commit", required=True)
-    p_ver.add_argument("--kernel-base", required=True)
-
-    p_deb = sub.add_parser("deb-json")
-    p_deb.add_argument("--version", required=True)
-    p_deb.add_argument("--kernel-release", required=True)
-    p_deb.add_argument("--kernel-version", required=True)
-
     p_xbps = sub.add_parser("xbps-env")
     p_xbps.add_argument("--version", required=True)
     p_xbps.add_argument("--kernel-release", required=True)
@@ -588,17 +572,7 @@ def main():
     args = parser.parse_args()
     spec = load_spec()
 
-    if args.cmd == "versions":
-        print(json.dumps(versions(args.created_at, args.commit, args.kernel_base), indent=2))
-    elif args.cmd == "deb-json":
-        rendered = render_deb(
-            spec,
-            version=args.version,
-            kernel_release=args.kernel_release,
-            kernel_version=args.kernel_version,
-        )
-        print(json.dumps(rendered, indent=2))
-    elif args.cmd == "deb-kernel-breaks":
+    if args.cmd == "deb-kernel-breaks":
         print(deb_kernel_breaks(spec))
     elif args.cmd == "xbps-env":
         rendered = render_xbps_env(

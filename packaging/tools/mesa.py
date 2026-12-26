@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""Stage the pinned Mesa source input and record its private runtime outputs."""
+"""Stage the pinned Mesa source input and record the files of a graphics build."""
 
 import hashlib
 import json
@@ -84,27 +84,16 @@ def stage(output, archive, driver, protocols):
     )
 
 
-def write_receipt(output, release):
-    runtime = output / "mesa"
+def write_receipt(directory, commit, **inputs):
+    """DIRECTORY/files.json: the driver COMMIT, the INPUTS and each built file's size and digest,
+    which the Debian packager (targets/debian/package-stack.py verify_build) checks."""
     files = {
-        path.relative_to(runtime).as_posix(): {"bytes": path.stat().st_size, "sha256": digest(path)}
-        for path in sorted(runtime.rglob("*"))
+        path.relative_to(directory).as_posix(): {
+            "bytes": path.stat().st_size,
+            "sha256": digest(path),
+        }
+        for path in sorted(directory.rglob("*"))
         if path.is_file()
     }
-    record = {
-        "tool": "build-mesa-fast",
-        "driver": {"commit": release["driver_commit"], "undeclared": []},
-        "mesa_inputs": release["mesa"],
-        "files": files,
-        "meson_options": (output / "mesa-build/meson-private/cmd_line.txt").read_text(),
-    }
-    (runtime / "manifest.build-mesa-fast.json").write_text(json.dumps(record, indent=2) + "\n")
-
-
-def write_artifact_receipt(directory, commit, tool, name):
-    artifact = directory / name
-    receipt = {
-        "driver": {"commit": commit, "undeclared": []},
-        "files": {name: {"bytes": artifact.stat().st_size, "sha256": digest(artifact)}},
-    }
-    (directory / f"manifest.{tool}.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    receipt = {"commit": commit, **inputs, "files": files}
+    (directory / "files.json").write_text(json.dumps(receipt, indent=2) + "\n")

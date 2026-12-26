@@ -197,8 +197,9 @@ static int submit_mask(struct poulsback_job *job, const struct poulsback_submit 
 /* A raster-only job's raster (docs/internals/kernel/engine.md#raster-only-jobs): the client's
  * raster table, then the raster program of a TA -> 3D job with two differences, as a render
  * without geometry needs: the 3D frees no DPM pages (DPM_3D_DEALLOCATE 0) and the ISP reads
- * the scene's raster-only region array, whose regions are all empty. Only the background object and
- * the pixel program draw: ZLSCTL 0 and IPFMISC PROCESSEMPTY are required. */
+ * a table of empty regions, at which the engine points ISP_RGN_BASE before it starts the raster.
+ * Only the background object and the pixel program draw: ZLSCTL 0 and IPFMISC PROCESSEMPTY are
+ * required. */
 static int submit_raster_only(struct poulsback_job *job, const struct poulsback_submit *args,
 			      const struct poulsback_submit_bo *bos,
 			      const struct poulsback_bo_span *spans,
@@ -220,12 +221,9 @@ static int submit_raster_only(struct poulsback_job *job, const struct poulsback_
 	if (sgx535_engine121_raster_build(binding, job->raster + n,
 					  POULSBACK_JOB_RASTER_ACTIONS - n, &built))
 		return POULSBACK_REFUSE(-EINVAL);
-	for (i = n; i < n + built; i++) {
+	for (i = n; i < n + built; i++)
 		if (job->raster[i].offset == 0x63c)
 			job->raster[i].value = 0;
-		else if (job->raster[i].offset == 0x408)
-			job->raster[i].value = poulsback_scene_empty_regions(job->scene);
-	}
 	job->raster_client = n;
 	job->raster_count = n + built;
 	job->binding = *binding;
@@ -438,7 +436,7 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 	size_t built = 0;
 	u32 n = 0;
 	const bool raster_only = args->flags & POULSBACK_SUBMIT_RASTER_ONLY;
-	bool mk_ok;
+	bool pack;
 	int ret, idx;
 	if (args->abi != POULSBACK_EXEC_ABI ||
 	    (args->flags & ~(POULSBACK_SUBMIT_RASTER_ONLY | POULSBACK_SUBMIT_TA_NO_TEXTURES |
@@ -467,13 +465,13 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 		goto exit;
 	}
 	phase_ns[POULSBACK_SUBMIT_BEGIN] = submit_lap(&mark);
-	mk_ok = !raster_only && poulsback_engine_mk_enabled(engine);
+	pack = !raster_only && poulsback_engine_mk_enabled(engine);
 	job->ta = job->programs;
 	job->raster = job->programs + POULSBACK_JOB_TA_ACTIONS;
 	job->mk_quads =
-		mk_ok ? (struct poulsback_mk_quad *)(job->programs + POULSBACK_JOB_TA_ACTIONS +
-						     POULSBACK_JOB_RASTER_ACTIONS)
-		      : NULL;
+		pack ? (struct poulsback_mk_quad *)(job->programs + POULSBACK_JOB_TA_ACTIONS +
+						    POULSBACK_JOB_RASTER_ACTIONS)
+		     : NULL;
 
 	/* One block: the request's list, then the VA and size each BO resolved to. */
 	BUILD_BUG_ON(sizeof(*bos) % sizeof(u64));
@@ -526,27 +524,25 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 		ret = submit_raster_only(job, args, bos, spans, &binding);
 		goto push;
 	}
-	if (mk_ok)
+	/* A failure of the packer sticks; the last call reports it. */
+	if (pack)
 		poulsback_mk_packer_init(&packer, job->mk_quads, POULSBACK_MK_JOB_MAX_QUADS);
 	ret = submit_regs(POULSBACK_REG_TA, args, args->ta_regs, args->ta_reg_count, bos, spans,
-			  job->ta, &n, &zls, mk_ok ? &packer : NULL, &job->te_psg);
+			  job->ta, &n, &zls, pack ? &packer : NULL, &job->te_psg);
 	if (!ret &&
 	    sgx535_engine121_ta_build(&binding, job->ta + n, POULSBACK_JOB_TA_ACTIONS - n, &built))
 		ret = POULSBACK_REFUSE(-EINVAL);
 	job->ta_count = n + built;
-	if (!ret && mk_ok) {
-		if (poulsback_mk_packer_ta_finish(&packer, job->ta + n, built))
-			mk_ok = false;
-		else
-			job->mk_ta_quads = packer.count;
+	if (!ret && pack) {
+		(void)poulsback_mk_packer_ta_finish(&packer, job->ta + n, built);
+		job->mk_ta_quads = packer.count;
+		(void)poulsback_mk_packer_r3d_begin(&packer, job->query_mask,
+						    &job->mk_dpm_word_idx);
 	}
-	if (!ret && mk_ok &&
-	    poulsback_mk_packer_r3d_begin(&packer, job->query_mask, &job->mk_dpm_word_idx))
-		mk_ok = false;
 	if (!ret)
 		ret = submit_regs(POULSBACK_REG_RASTER, args, args->raster_regs,
 				  args->raster_reg_count, bos, spans, job->raster, &n, &zls,
-				  mk_ok ? &packer : NULL, NULL);
+				  pack ? &packer : NULL, NULL);
 	job->raster_client = n;
 	/* The TA's DPM context stays loaded for the 3D, which frees its pages. The full raster program
 	 * would load a state table this TA never stored, and the pages would leak. */
@@ -555,13 +551,10 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 		ret = POULSBACK_REFUSE(-EINVAL);
 	job->raster_count = n + built;
 	job->binding = binding;
-	if (!ret && mk_ok && !packer.failed &&
-	    !poulsback_mk_packer_r3d_finish(&packer, job->raster + n, built,
-					    &job->mk_host_en_word_idx)) {
+	if (!ret && pack) {
+		if (poulsback_mk_packer_r3d_finish(&packer, job->raster + n, built))
+			ret = POULSBACK_REFUSE(-EINVAL);
 		job->mk_r3d_quads = packer.count - job->mk_ta_quads;
-	} else {
-		job->mk_ta_quads = 0;
-		job->mk_r3d_quads = 0;
 	}
 	if (!ret)
 		ret = submit_split(job, args, spans, &zls);

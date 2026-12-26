@@ -609,11 +609,12 @@ static void run(struct draw_case *d)
         /* gpu_operation: a slice beyond sixteen bits is a capacity miss; single_draw gathers a
          * canonical slice whose rows' copy no frame holds once */
         for (bool gathered = false;; gathered = true) {
-            result = slice.high > 0xffffu ? -E2BIG
-                                          : poulsback_vertex_elements_prepare(
-                                                c, info.index_size ? draw.index_bias : 0, slice.low,
-                                                slice.high, slice.first_vertex, slice.gather,
-                                                slice.provoking, per, slice.flat, &inputs);
+            result = slice.high > 0xffffu
+                         ? -E2BIG
+                         : poulsback_vertex_elements_prepare(
+                               c, info.index_size ? draw.index_bias : 0, slice.low, slice.high,
+                               slice.first_vertex, slice.gather, slice.span, slice.provoking, per,
+                               slice.flat, &inputs);
             if (gathered || result != -E2BIG || !indices.canonical || slice.gather ||
                 poulsback_vertex_indices_gather(&slice))
                 break;
@@ -1451,7 +1452,7 @@ static void read_list(struct poulsback_context *c, const struct pipe_draw_info *
     stream_left = POULSBACK_FRAME_VERTEX_BYTES;
     CHECK(p->high <= 0xffffu && !p->first_vertex && !p->gather);
     CHECK(!poulsback_vertex_elements_prepare(c, info->index_size ? bias : 0, p->low, p->high, 0,
-                                             NULL, 0, 0, NULL, &inputs));
+                                             NULL, 0, 0, 0, NULL, &inputs));
     g.element_count = inputs.element_count;
     memcpy(g.element, inputs.element, g.element_count * sizeof(*g.element));
     if (p->direct) {
@@ -1815,7 +1816,7 @@ static void test_robust_indices(void)
             /* between the range check and the emit: a robust draw no longer reads the buffer */
             if (robust)
                 memset(index_bytes, 0xff, sizeof(index_bytes));
-            CHECK(!poulsback_vertex_elements_prepare(c, 0, p.low, p.high, 0, NULL, 0, 0, NULL,
+            CHECK(!poulsback_vertex_elements_prepare(c, 0, p.low, p.high, 0, NULL, 0, 0, 0, NULL,
                                                      &inputs));
             if (p.direct) { /* gpu_operation's address of a direct list */
                 g.index_handle = ibo.storage.handle;
@@ -1866,7 +1867,8 @@ static int bounded_draw(struct poulsback_context *c, const struct pipe_draw_info
         memset(&g, 0, sizeof(g));
         e = poulsback_vertex_elements_prepare(
             c, info->index_size ? draw->index_bias : 0, slice.low, slice.high, slice.first_vertex,
-            slice.gather, slice.provoking, mesa_vertices_per_prim(slice.list), slice.flat, &inputs);
+            slice.gather, slice.span, slice.provoking, mesa_vertices_per_prim(slice.list),
+            slice.flat, &inputs);
         if (e)
             break;
         poulsback_vertex_indices_list(&slice, &g);

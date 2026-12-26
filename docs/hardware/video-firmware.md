@@ -36,7 +36,7 @@ S1 to S4 are the rules under [failures and safety](#failures-and-safety).
 | --- | --- |
 | `kernel/video/fw/msvdx-fw.s` | Build entry: includes the layers in dependency order |
 | `kernel/video/fw/abi.s` | Host contract: address spaces, comms words, ring geometry, envelope layouts, the build switch, register roles |
-| `kernel/video/fw/macros.s` | `LI`, `REGR`/`REGW`, `GLD`/`GST`, `CALL`/`RET`, `HOST_IRQ`, the readiness marks |
+| `kernel/video/fw/macros.s` | `LI`, `REGR`/`REGW`, `GLD`/`GST`, `CALL`/`RET`, `HOST_IRQ` |
 | `kernel/video/fw/boot.s` | Reset entry and boot handshake |
 | `kernel/video/fw/dispatch.s` | Main loop, RENDER (page directory check) and UNSUPPORTED handlers |
 | `kernel/video/fw/dma.s` | DMA controller: channel start and completion wait (channels 0 and 2) |
@@ -47,12 +47,12 @@ S1 to S4 are the rules under [failures and safety](#failures-and-safety).
 | `kernel/video/fw/reply.s` | To-host ring: replies, the panic path |
 | `kernel/video/fw/data.s` | Data RAM: firmware-owned state, buffers, control RAM, stack |
 | `kernel/video/fw/manifest.json` | Byte lengths and SHA-256 of every source and both image variants |
-| `kernel/video/poulsback_msvdx_fw_image.h` | Generated: the shipped variant as a v2 container ([loading](#loading)) |
+| `kernel/video/poulsback_msvdx_fw_image.h` | Generated: the shipped variant, its text and its data ([loading](#loading)) |
 | `tools/mtx_assemble.py` | Assembler ([reference](video-firmware-isa.md)) |
-| `tools/mtx_decode.py` | Decoder: owns the encoding table (`FORMS`); lists an image, a container or the generated header ([tools](video-firmware-isa.md#tools)) |
+| `tools/mtx_decode.py` | Decoder: owns the encoding table (`FORMS`); lists an image or the generated header ([tools](video-firmware-isa.md#tools)) |
 | `tools/check-msvdx-fw.py` | Builds and checks the image ([workflow](#developer-workflow)) |
 
-Register offsets, message IDs, render flags, the signature and the ring limits
+Register offsets, message IDs, render flags, the signature and the ring geometry
 are not restated in the sources: `abi.s` imports them from
 `kernel/video/poulsback_msvdx_regs.h`, `src/video/msvdx_proto.h`,
 `src/video/msvdx_firmware.h` and `src/video/msvdx_cmd.h` with `.cdefs`. The firmware
@@ -95,8 +95,8 @@ directory bases, invalidate) and RENDEC, reset the MTX, cleared the twelve comms
 `0x2fd0..0x2ffc`, seeded the watchdog compare registers (`0x066c`, `0x0678`), uploaded
 text and data and set the PC to `0x80900000`.
 
-Each side writes only the comms words it owns. Of the comms words, `0x2fd4` (watchdog
-budget) and `0x2ff8` (offset flags) stay 0: this firmware does not use them.
+Each side writes only the comms words it owns. The words that the table leaves out
+(`0x2fd4`, `0x2fe4`, `0x2ff0`, `0x2ff8`) stay 0: this firmware does not use them.
 
 | Comms word | Owner | Firmware use |
 | --- | --- | --- |
@@ -104,15 +104,13 @@ budget) and `0x2ff8` (offset flags) stay 0: this firmware does not use them.
 | `0x2fd8` scratch | firmware | the early-return count `ovl_early`, rewritten after each early return ([slice overlap](#slice-overlap)); debugfs `fw_scratch` |
 | `0x2fdc` message counter | firmware | +1 per reply, after publishing the write index |
 | `0x2fe0` signature | firmware | `0xa5a5a5a5`, written last at boot |
-| `0x2fe4` to-host size | firmware | 97 words |
 | `0x2fe8` to-host read index | host | read before every reply |
 | `0x2fec` to-host write index | firmware | copy of `tohost_wr` |
-| `0x2ff0` to-MTX size | firmware | 194 words |
 | `0x2ff4` to-MTX read index | firmware | copy of `tomtx_rd` |
 | `0x2ffc` to-MTX write index | host | polled for new work |
 
-Both rings lie directly below `0x2fd0`, the to-MTX ring first (`0x2cc8`), the
-to-host ring below it (`0x2b44`), above the VLR floor `0x2440`. Indices count
+Both rings lie directly below `0x2fd0`, the to-MTX ring first (`0x2cc8`, 194 words), the
+to-host ring below it (`0x2b44`, 97 words), above the VLR floor `0x2440`. Indices count
 32-bit words; equal indices mean empty and one word stays free. The firmware's own
 indices live in data RAM (`tomtx_rd`, `tohost_wr`); the comms words are copies the
 host reads, so a stray host write there cannot move a firmware store.
@@ -128,7 +126,7 @@ included, is in [the VA driver](../internals/video/va-driver.md#hardware-decode-
 The firmware initializes its register roles and ring indices. The decoding image prepares the local
 VEC state used by its slice paths and clears stale interrupt status before accepting work.
 
-The firmware publishes the ring sizes, switches to interrupt level with `RTH`, verifies ISTAT and
+The firmware switches to interrupt level with `RTH`, verifies ISTAT and
 enables the kick trigger. It writes the signature last.
 
 A failed interrupt-level check halts before the signature, and the host's boot wait fails. There is
@@ -169,11 +167,10 @@ empty pass.
 | any other ID, or a RENDER of another size | UNSUPPORTED (`0xc6`, 4 bytes), the rejected ID in the header halfword, without the host interrupt (poulsback only; the host classifies it) |
 
 The page directory check: the host binds its directory into all four
-`MMU_DIR_LIST_BASE` registers and invalidates before it feeds a job, and stamps
-the same address into each RENDER at byte 4, the first one with bit 0 set as an
-invalidate request (`msvdx_proto_stamp_renders`, `poulsback_msvdx_hw_bind_pd`).
-The firmware clears bit 0 and compares the rest with `MMU_DIR_LIST_BASE0`, which
-it only reads; the invalidate itself is the host's.
+`MMU_DIR_LIST_BASE` registers and invalidates before it feeds a job
+(`poulsback_msvdx_hw_bind_prepared`), and stamps the same address into each RENDER at
+byte 4 (`msvdx_proto_stamp_renders`). The firmware compares that word with
+`MMU_DIR_LIST_BASE0`, which it only reads.
 
 The build assembles the image two ways (`RENDER_STUB_REPLY`):
 
@@ -226,7 +223,8 @@ at RENDER byte 8.
 
 A start (`dma_start`) marks the channel busy, sets `MSVDX_CONTROL` bit 12 (`DMAC_CH0_SELECT`) from
 its own read-back (clear for a core-DMA transfer), writes `PER_HOLD` 7, `SETUP` the list's byte VA,
-`PERIPH` the MMU group (0 for a VLD job), then `COUNT` the list interrupt and the list start.
+`PERIPH` the MMU group (0, or 1 for a context block that goes between MTX RAM and memory), then
+`COUNT` the list interrupt and the list start.
 
 `dma_wait` polls the busy channel's `IRQ_STAT` until `TRANSFER_FIN` or `LIST_FIN` and writes the
 value back without those two bits.
@@ -260,12 +258,12 @@ or a pending slice that fails to finish, is fatal too.
 | --- | --- | --- |
 | 1 | `CTRL_E_SIZE` | The size is not whole words, is 0 or is over 2 KiB |
 | 2 | `CTRL_E_BOUNDS` | A command's operands run past the stream |
-| 3 | `CTRL_E_OPCODE` | The host validator would not accept the opcode (NEXT_SEG and the unassigned ones) |
+| 3 | `CTRL_E_OPCODE` | The host validator would not accept the opcode (NEXT_SEG, an LLDMA outside SR_SETUP and the unassigned ones) |
 | 4 | `CTRL_E_FIELD` | A reserved bit is set, a skip has another condition than 1 or an empty body, or SR_SETUP's flags, byte count, bit offset or list form are wrong |
 | 5 | `CTRL_E_RANGE` | A register write lies outside the decode windows (rule S2 below) |
 | 6 | `CTRL_E_END` | The stream does not end with COMPLETION as its last word |
 | 7 | `CTRL_E_TIMEOUT` | A bounded wait expired ([wait sites](#slice-engine)) |
-| 8 | `CTRL_E_NO_SR` | A VLD job reached COMPLETION without SR_SETUP |
+| 8 | `CTRL_E_NO_SR` | COMPLETION came without an SR_SETUP before it |
 | 9 | `CTRL_E_DECODE` | An error bit rose in `MSVDX_INTERRUPT_STATUS` |
 | 10 | `CTRL_E_TOKEN` | A RENDEC token came back that is not this job's |
 | 11 | `CTRL_E_ORDER` | A VDEB event came before the steps it needs |
@@ -281,8 +279,8 @@ or a pending slice that fails to finish, is fatal too.
 | RENDEC_WRITE (`0x2`) | bits 19:0 | each word in order into the RENDEC write port `MSVDX_RENDEC_WRITE_DATA` (`0x0894`), once `MSVDX_RENDEC_SPACE` (`0x062c`) bit 0 shows room |
 | CONDITIONAL_SKIP (`0x8`) | bits 19:0 | skip the body when this job's context tag (RENDER byte 12, low 8 bits) is the last completed job's; otherwise run it |
 | SR_SETUP (`0xb`) | 3 | Checks flags, byte count, bit offset and list form before arranging the bitstream DMA. Waits for setup before handing the stream to the front end. |
-| LLDMA (`0xa`), SLLDMA (`0xc`) | 0 | bits 27:0 = the list's byte VA >> 4: wait for channel 0, then start it with `DMAC_CH0_SELECT` set and the job's MMU group; COMPLETION first waits for an SLLDMA's list. The host validator accepts a bitstream LLDMA only as SR_SETUP's list, and holds SR_SETUP's byte count to that list's total bytes |
-| COMPLETION (`0x6`) | 0 | Waits for pending list DMA. For VLD it consumes required context/codec state and aligns the bitstream before starting the front end; a synchronous slice that is not its picture's first leaves the front end to its restore point ([context save and restore](#context-save-and-restore)). |
+| SLLDMA (`0xc`) | 0 | bits 27:0 = the list's byte VA >> 4: wait for channel 0, then start it with `DMAC_CH0_SELECT` set and MMU group 0; COMPLETION first waits for that list. A bitstream LLDMA (`0xa`) is no command of its own: it stands only as SR_SETUP's list, and the host validator holds SR_SETUP's byte count to that list's total bytes |
+| COMPLETION (`0x6`) | 0 | Waits for pending list DMA, consumes required context/codec state and aligns the bitstream before starting the front end; a synchronous slice that is not its picture's first leaves the front end to its restore point ([context save and restore](#context-save-and-restore)). |
 
 The tokens are a codec-change token when the codec differs from the previous job's, then
 always a back-end-start token. COMPLETION waits for the codec-change token and pulses the
@@ -321,7 +319,7 @@ watchdogs provide additional error signals.
 | Bit 0, front-end end of slice | Front-end watchdog off, then any pending slice is resolved. At the render's last macroblock (picture end) five closing words go to the RENDEC. Then the RENDEC flush and shift-register command 4 with its response. MPEG-4 saves its front-end state here, at every front-end end |
 | Bit 6, a token came back | Its words must be this job's, else `CTRL_E_TOKEN`. Back-end start: resolves a pending slice, resets VDMC/VDEB for a new context and arms the back-end watchdog. Restore point: replays the context when the job needs a restore, then enables the front end. A codec-change token is an error here: COMPLETION has taken this job's |
 | Bit 18, VDEB slice done, with a slice pending (only before this job's back-end start) | It is that slice's: `prev_resolve` takes it ([slice overlap](#slice-overlap)) |
-| Bit 18, VDEB slice done, otherwise | Back-end watchdog off. Needs the front-end end and the back-end start first, else `CTRL_E_ORDER`. With a picture end it waits for picture done; otherwise a sync job that is not `LAST_SLICE` [saves its context](#context-save-and-restore) unless a RENDER of the same context is next in the ring, and waits for flush done after a save; any other job replies now |
+| Bit 18, VDEB slice done, otherwise | Back-end watchdog off. Needs the front-end end and the back-end start first, else `CTRL_E_ORDER`. With a picture end it waits for picture done; otherwise a sync job [saves its context](#context-save-and-restore) unless a RENDER of the same context is next in the ring, and waits for flush done after a save; any other job replies now |
 | Bit 17 or 19, picture or flush done | needs this job's slice done with its picture ended or its context saved, else `CTRL_E_ORDER`; the job replies |
 
 Every pass checks the error set first (`0x2f811f0e`). It covers VEC, RENDEC, MMU, VDMC and VDEB
@@ -407,8 +405,7 @@ The next render of a picture can start while the back end finishes the current s
 **Early return.** After its FE end and back-end start, whichever comes last,
 the slice engine returns without the slice done (`.Lovl_try`) when all hold:
 
-- the job is MPEG-2 (CODEC_MODE 3) with ASYNC_MODE not 0 (VLD: every slice
-  engine job is); MPEG-4, H.264 and VC-1 stay serial;
+- the job is MPEG-2 (CODEC_MODE 3) with ASYNC_MODE not 0; MPEG-4, H.264 and VC-1 stay serial;
 - `NO_RESPONSE` is set: no reply is due. The kernel clears it on every eighth render that is not
   the submission's last, and the validator requires the last one without it, so those stay serial;
 - no picture end;
@@ -433,7 +430,7 @@ runs at these points, so nothing else meets a busy back end:
 
 | Point | Where | When |
 | --- | --- | --- |
-| a | `ctrl_run` entry, before the fetch | unless the job is an MPEG-2 VLD async render with `prev_tag` and `prev_fence` (the same picture); so a codec change, the VC-1 reset, a restore or a new context always find the back end idle |
+| a | `ctrl_run` entry, before the fetch | unless the job is an MPEG-2 async render with `prev_tag` and `prev_fence` (the same picture); so a codec change, the VC-1 reset, a restore or a new context always find the back end idle |
 | b | the current job's back-end start | resolves pending slice before programming the back end |
 | c | the current job's FE end | after the FE watchdog is off |
 | d | before every reply: COMPLETED, CMD_FAILED off the fatal path (refusals before the first token), UNSUPPORTED | a failure makes the reply the fatal path (CMD_FAILED, then HW_PANIC); the fatal path itself does not wait |
@@ -453,8 +450,8 @@ job, so the host fails that one kernel job.
 **Counter** in data RAM: `ovl_early` counts early
 returns and is copied to the comms word `COMMS_SCRATCH` (`0x2fd8`) after each
 one. The debugfs file `poulsback_video` shows the
-scratch word as `fw_scratch: N` while the firmware runs (mapped, powered and
-ready), else `fw_scratch: -`; the job-timeout dump prints it as `scr=`.
+scratch word as `fw_scratch: N` while the firmware is ready, else
+`fw_scratch: -`; the job-timeout dump prints it as `scr=`.
 
 The comms words lie in VEC local RAM, and an idle Poulsbo unit has the VEC clocks off. The kernel
 takes the word with the last reply that leaves the unit idle, before it lowers the clocks, and the
@@ -462,7 +459,7 @@ debugfs read touches no register.
 
 ### Context save and restore
 
-A synchronous slice that is not `LAST_SLICE` and did not reach the picture's end needs its decoder
+A synchronous slice that did not reach the picture's end needs its decoder
 state later. After its slice done the firmware looks at the next queued message: a RENDER of the
 same context goes on with the resident state, anything else, an empty ring included, makes it save
 that state before it replies. It waits for the VDEB flush and the transfer.
@@ -727,7 +724,7 @@ Each item says what is not known and what would settle it.
     after a drain that read zero refutes it.
 
 - **A picture that ends without its last macroblock.** At a slice done without the picture's end, an
-  async job or a `LAST_SLICE` one replies at once.
+  async job replies at once.
 
     Two kinds of picture end so: a damaged one that never reaches its last macroblock, and an MPEG-2
     field picture, for which the VA driver names the frame's last macroblock row. The field's own row
@@ -777,19 +774,15 @@ Each item says what is not known and what would settle it.
 ## Loading
 
 The module carries the decoding image, generated into
-`poulsback_msvdx_fw_image.h`. The driver checks its structure and address windows
-and caches a byte copy, which resume and recovery load again; module data gets no
-hash check. The read-only module parameter
-`video_fw` names the image: `poulsback` is the only one, and any other value is refused with
-one error line and leaves video disabled. The
+`poulsback_msvdx_fw_image.h` as two word arrays and the address of the data. The first load,
+resume and recovery write them from there; module data gets no hash check. The
 [information ioctl](../internals/video/va-driver.md#hardware-decode-path) reports the
 firmware's codec mask.
 
-The loader checks the container version, bounds and destination banks
-before upload. It reads back the uploaded image, starts the MTX at the
-code base, waits up to 100 ms for the signature and resolves the rings against the
-chip profile. After the signature it binds all four MMU directory
-bases and invalidates the decoder's translations.
+The image checker keeps the text and the data inside their windows. Before the upload the loader
+checks that they fit the RAM banks of the chip. It reads back the uploaded image, starts the MTX at
+the code base and waits up to 100 ms for the signature. All four MMU directory bases are bound and
+invalidated before the upload; the firmware never writes them ([S1](#failures-and-safety)).
 
 ## Developer workflow
 
@@ -818,8 +811,7 @@ bases and invalidates the decoder's translations.
     - every instruction decodes and re-encodes to the same units;
     - the canonical text assembles back;
     - the windows;
-    - rule S1 (stores, the interrupt store's site and value, core-register writes);
-    - the readiness marks;
+    - rule S1 (stores, the interrupt store's one site and its value, core-register writes);
     - the digests and the header.
 
     `tests/unit/test_mtx_assemble.py` and `tests/unit/test_check_msvdx_fw.py` test the assembler and

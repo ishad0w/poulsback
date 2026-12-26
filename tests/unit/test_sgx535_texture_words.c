@@ -186,32 +186,6 @@ static const struct expected cases[] = {
      {0, 0, 0},
      {0x03fe0048, 0x0c050005},
      0},
-    /* GL_CLAMP under NEAREST: CLAMP_TO_EDGE's texels (GL 2.1 3.8.8), EMGD's
-     * CLAMP; beside a border axis CLAMPBDRMEM */
-    {"clamp",
-     T2D(R8G8B8A8_UNORM, 32, 32, 0),
-     S(W(CLAMP, CLAMP, REPEAT), N, N, MIP(NONE)),
-     {0, 0, 0},
-     {0x03fe0090, 0x0c050005},
-     0},
-    {"border-s-clamp-t",
-     T2D(R8G8B8A8_UNORM, 32, 32, 0),
-     S(W(CLAMP_TO_BORDER, CLAMP, REPEAT), N, N, MIP(NONE)),
-     {0, 0, 0},
-     {0x03fe0170, 0x0c050005},
-     0},
-    {"clamp-to-border",
-     T2D(R8G8B8A8_UNORM, 32, 32, 0),
-     S(W(CLAMP_TO_BORDER, CLAMP_TO_BORDER, REPEAT), N, N, MIP(NONE)),
-     {0, 0, 0},
-     {0x03fe0168, 0x0c050005},
-     0},
-    {"border-s-repeat-t",
-     T2D(R8G8B8A8_UNORM, 32, 32, 0),
-     S(W(CLAMP_TO_BORDER, REPEAT, REPEAT), N, N, MIP(NONE)),
-     {0, 0, 0},
-     {0x03fe0160, 0x0c050005},
-     0},
     {"repeat-s-edge-t",
      T2D(R8G8B8A8_UNORM, 32, 32, 0),
      S(W(REPEAT, CLAMP_TO_EDGE, REPEAT), N, N, MIP(NONE)),
@@ -278,22 +252,6 @@ static const struct expected cases[] = {
      0},
 };
 
-/* A border area (48 + 8N texels for a square N x N texture of one level and plane, twiddled)
- * moves the map and the size by it; refused: other textures. */
-static enum sgx535_texture_status border_layout(struct sgx535_texture_layout *layout)
-{
-    if (layout->target != SGX535_TEXTURE_2D || layout->type == SGX535_TEXTYPE_STRIDE ||
-        layout->width != layout->height || layout->levels != 1 || layout->planes != 1 ||
-        layout->block != 1 || layout->border_bytes)
-        return SGX535_TEXTURE_INVALID;
-    layout->border_bytes = (48u + 8u * layout->width) * layout->element_bytes;
-    layout->level_offset[0] += layout->border_bytes;
-    layout->face_bytes += layout->border_bytes;
-    layout->plane_bytes += layout->border_bytes;
-    layout->size += layout->border_bytes;
-    return SGX535_TEXTURE_OK;
-}
-
 static enum sgx535_texture_status words_of(const struct texture *t,
                                            const struct sgx535_texture_sampler *s,
                                            const struct sgx535_texture_view *v, uint32_t w[3])
@@ -302,12 +260,6 @@ static enum sgx535_texture_status words_of(const struct texture *t,
     CHECK(sgx535_texture_layout_init(&layout, (enum sgx535_texture_target)t->target,
                                      (enum sgx535_texel_format)t->format, t->width, t->height,
                                      t->depth, t->last, t->stride) == SGX535_TEXTURE_OK);
-    /* a border sampler's texture has the border area where it can */
-    for (unsigned a = 0; a < 3; a++)
-        if (s->wrap[a] == SGX535_WRAP_CLAMP_TO_BORDER) {
-            (void)border_layout(&layout);
-            break;
-        }
     return sgx535_texture_words(&layout, s, v, BASE, w);
 }
 
@@ -336,11 +288,7 @@ static void refusals(void)
         cube = {SGX535_TEXTURE_CUBE, SGX535_TEXEL_R8G8B8A8_UNORM, 16, 16, 1, 4, 0},
         planes = T2D(R16G16B16A16_FLOAT, 32, 32, 0);
     const struct sgx535_texture_sampler plain = S(EDGE, N, N, MIP(NONE)),
-                                        border =
-                                            S(W(CLAMP_TO_BORDER, REPEAT, REPEAT), N, N, MIP(NONE)),
-                                        mirror_border =
-                                            S(W(CLAMP_TO_BORDER, MIRRORED_REPEAT, REPEAT), N, N,
-                                              MIP(NONE)),
+                                        no_mode = {.wrap = {SGX535_WRAP_CLAMP_TO_EDGE + 1}},
                                         aniso = SX(EDGE, L, L, MIP(LINEAR), max_anisotropy, 32);
     struct sgx535_texture_layout layout;
     uint32_t w[3] = {1, 2, 3};
@@ -349,28 +297,10 @@ static void refusals(void)
           SGX535_TEXTURE_OK);
     CHECK(words_of(&cube, &plain, &(struct sgx535_texture_view){1, 4, 0}, w) != SGX535_TEXTURE_OK);
     CHECK(words_of(&npot, &plain, &(struct sgx535_texture_view){0, 6, 0}, w) != SGX535_TEXTURE_OK);
-    CHECK(words_of(&chain, &border, &(struct sgx535_texture_view){0, 6, 0}, w) !=
-          SGX535_TEXTURE_OK);
-    CHECK(words_of(&one, &mirror_border, &(struct sgx535_texture_view){0, 0, 0}, w) !=
-          SGX535_TEXTURE_OK);
     CHECK(words_of(&chain, &aniso, &(struct sgx535_texture_view){0, 6, 0}, w) != SGX535_TEXTURE_OK);
-    /* filtered GL_CLAMP (OGLCLAMP) reads the border area: refused without one
-     * (the unit reads in front of the map); with one, DOUTT2
-     * names it and the other axis is a border axis's neighbour */
-    {
-        const struct sgx535_texture_sampler clamp_linear =
-            S(W(CLAMP, REPEAT, REPEAT), L, N, MIP(NONE));
-        uint32_t base;
-        CHECK(words_of(&one, &clamp_linear, &(struct sgx535_texture_view){0, 0, 0}, w) ==
-              SGX535_TEXTURE_INVALID);
-        CHECK(sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D, SGX535_TEXEL_R8G8B8A8_UNORM,
-                                         32, 32, 1, 0, false) == SGX535_TEXTURE_OK);
-        base = BASE + sgx535_texture_offset(&layout, 0, 0, 0);
-        CHECK(border_layout(&layout) == SGX535_TEXTURE_OK && layout.border_bytes);
-        CHECK(sgx535_texture_words(&layout, &clamp_linear, &(struct sgx535_texture_view){0, 0, 0},
-                                   BASE, w) == SGX535_TEXTURE_OK &&
-              w[0] == 0x03fe05e0 && w[2] == base);
-    }
+    /* a wrap that has no address mode */
+    CHECK(words_of(&one, &no_mode, &(struct sgx535_texture_view){0, 0, 0}, w) ==
+          SGX535_TEXTURE_INVALID);
     /* one level of a stride chain is a surface */
     CHECK(words_of(&npot, &plain, &(struct sgx535_texture_view){2, 2, 0}, w) == SGX535_TEXTURE_OK &&
           w[0] == 0x03fe0090 && w[1] == (0x6c000000u | 24u << 12 | 14u));
@@ -918,12 +848,10 @@ static void explicit_pitch_words(void)
               (reference[0] & ~(0x1ffu | UINT32_C(7) << 18)));
     }
     /* refused: a pitch not a multiple of 4, shorter than a row, over 16 KiB; several planes or
-     * blocks; a border axis on an explicit pitch */
+     * blocks */
     {
         struct sgx535_texture_layout l;
         uint32_t words[3];
-        const struct sgx535_texture_sampler border = {
-            .wrap = W(CLAMP_TO_BORDER, CLAMP_TO_EDGE, REPEAT)};
         const struct sgx535_texture_view view0 = {0};
         CHECK(sgx535_texture_layout_pitched(&l, SGX535_TEXEL_U8, 1920, 16, 2050) ==
               SGX535_TEXTURE_INVALID);
@@ -941,16 +869,14 @@ static void explicit_pitch_words(void)
               SGX535_TEXTURE_INVALID);
         CHECK(sgx535_texture_layout_pitched(&l, SGX535_TEXEL_U8, 1920, 16, 2048) ==
               SGX535_TEXTURE_OK);
-        l.border_bytes = 64u;
-        CHECK(sgx535_texture_words(&l, &border, &view0, BASE, words) == SGX535_TEXTURE_INVALID);
-        /* repeat and mirrored repeat are refused, not dropped; GL_CLAMP under NEAREST is edge */
+        /* repeat and mirrored repeat are refused, not dropped */
         for (unsigned axis = 0; axis < 2; axis++) {
             struct sgx535_texture_sampler s = {.wrap = EDGE};
             s.wrap[axis] = SGX535_WRAP_REPEAT;
             CHECK(sgx535_texture_words(&l, &s, &view0, BASE, words) == SGX535_TEXTURE_INVALID);
             s.wrap[axis] = SGX535_WRAP_MIRRORED_REPEAT;
             CHECK(sgx535_texture_words(&l, &s, &view0, BASE, words) == SGX535_TEXTURE_INVALID);
-            s.wrap[axis] = SGX535_WRAP_CLAMP;
+            s.wrap[axis] = SGX535_WRAP_CLAMP_TO_EDGE;
             CHECK(sgx535_texture_words(&l, &s, &view0, BASE, words) == SGX535_TEXTURE_OK);
         }
     }

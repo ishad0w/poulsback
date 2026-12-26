@@ -58,10 +58,7 @@ static int rect_object(struct poulsback_context *c, const struct poulsback_rect_
     return poulsback_ws_render_draw(
         c->render, &o->shape,
         &(struct poulsback_frame_vertices){.count = 6,
-                                           .window = words[0],
-                                           .clip_w = &words[0][3],
-                                           .window_stride = 4,
-                                           .clip_stride = 4,
+                                           .clip = words[0],
                                            .isp_groups = o->isp_groups,
                                            .isp = o->isp,
                                            .cover = o->mask ? &none : r});
@@ -88,9 +85,7 @@ static int object_plan_rect(struct poulsback_context *c, struct poulsback_object
     *o = (struct poulsback_rect_object){
         .rect = *r, .z = z, .isp_groups = groups, .isp = {isp->ispa, isp->ispb, isp->ispc}};
     memcpy(o->colour, colour ? colour : poulsback_template_uniforms, sizeof(o->colour));
-    int e = poulsback_context_frame_shape(c, true, false, o->colour, 4, true, &o->shape);
-    o->shape.mesh.scene.foreground.cull = 0;
-    return e;
+    return poulsback_context_frame_shape(c, true, false, o->colour, 4, true, &o->shape);
 }
 static int object_plan_mask(struct poulsback_context *c, struct poulsback_object_plan *p,
                             const struct sgx535_rect *to)
@@ -474,10 +469,12 @@ int poulsback_context_load_prepare(struct poulsback_context *c,
     struct poulsback_fragment *load_fragment = c->load_fragment;
     int e = load_program(c);
     if (!e) {
-        e = poulsback_context_slice_load(c, &texture, capture, &load_fragment);
+        e = poulsback_context_slice_load(c, &texture, capture, &load_fragment, &refusal);
         if (e == 1)
             e = poulsback_context_target_texture_capture(c, &texture, &refusal, capture);
     }
+    if (e == -EOPNOTSUPP)
+        c->refusal = refusal;
     if (e)
         return e;
     memcpy(p->vertices, vertices, sizeof(vertices));
@@ -491,8 +488,10 @@ int poulsback_context_load_prepare(struct poulsback_context *c,
     }
     const struct poulsback_frame_fragment *fragment =
         poulsback_fragment_draw(load_fragment, &state, &refusal);
-    if (!fragment)
+    if (!fragment) {
+        c->refusal = refusal;
         return -EOPNOTSUPP;
+    }
     p->gpu = (struct poulsback_frame_gpu_draw){.program = &c->load_program,
                                                .fragment = fragment,
                                                .constants = constants,
@@ -529,7 +528,7 @@ int poulsback_context_load_commit(struct poulsback_context *c, const struct poul
         e = poulsback_ws_render_load(c->render, p->sampled);
     if (e)
         return refuse(c, e);
-    c->frame_cleared = c->scene_depth_ready = c->stencil_ready = true;
+    c->frame_cleared = c->frame_loaded = c->scene_depth_ready = c->stencil_ready = true;
     c->stencil_dirty |= poulsback_surface_mixed(&c->fb) != POULSBACK_MIXED_NONE;
     c->mask_cut = false;
     if (p->covered)

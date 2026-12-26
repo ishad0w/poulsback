@@ -147,12 +147,23 @@ struct sgx535_vertex_code {
 /* CHANNEL and SAMPLE_COMPARE (sgx535_vertex_nir.h) included; the sources past these are zero. */
 unsigned sgx535_vertex_source_count(unsigned opcode);
 /* Encodes COUNT instructions, then the emit. Every output register below OUTPUTS is written exactly
- * once, and values are used after their definition. Refusal leaves OUT unchanged. */
-enum sgx535_vertex_status sgx535_vertex_encode(const struct sgx535_vertex_instruction *,
-                                               uint32_t count, uint32_t outputs,
-                                               struct sgx535_vertex_code *out);
+ * once, and values are used after their definition. A program with more than TEMP_LIMIT temporaries
+ * is RANGE; PRESSURE (or NULL) tells whether temporaries were what it ran out of. Refusal leaves
+ * OUT unchanged. */
+enum sgx535_vertex_status sgx535_vertex_encode_within(const struct sgx535_vertex_instruction *,
+                                                      uint32_t count, uint32_t outputs,
+                                                      uint32_t temp_limit, bool *pressure,
+                                                      struct sgx535_vertex_code *out);
+/* With all of them. */
+static inline enum sgx535_vertex_status
+sgx535_vertex_encode(const struct sgx535_vertex_instruction *in, uint32_t count, uint32_t outputs,
+                     struct sgx535_vertex_code *out)
+{
+    return sgx535_vertex_encode_within(in, count, outputs, SGX535_VERTEX_TEMPS, NULL, out);
+}
 
-/* Consecutive PA words to consecutive outputs, unchanged. */
+/* Consecutive PA words to consecutive outputs, unchanged, 16 an instruction
+ * (sgx535_vertex_use_project). */
 enum sgx535_vertex_status sgx535_vertex_passthrough(uint32_t outputs,
                                                     struct sgx535_vertex_code *out);
 

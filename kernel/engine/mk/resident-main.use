@@ -44,7 +44,7 @@
 ;      the 2D events; an abort does not advance the ring.
 ; "Phase 1" of a TA -> 3D job is its TA part (TA program, USE cache invalidate,
 ; TA finished armed in 0xa58, TA kick); "Phase 2" is its raster part (TPC flush,
-; DPM context, ISP reset, raster program, 0xa58 and HOST_ENABLE restored, 3D kick),
+; DPM context, ISP reset, raster program, 3D kick, 0xa58 and HOST_ENABLE restored),
 ; kept at ta_pending_va/ta_pending_count until TA finished.
 ;
 ; Scratch page words ([r12, #n], struct poulsback_mk_scratch_page):
@@ -75,6 +75,13 @@ mov.wm1 r11, sa2
 mov.wm1 r12, sa3
 limm r13, #0
 limm r14, #1
+
+; After an abort no task touches the GPU again: a kick latched before it still starts
+; one. The re-arm clears act_abort.
+ldad.bpcache r4, [r12, #10], drc0
+wdf drc0
+or.tnz p0, r4, r4
+p0 br done
 
 mov.wm1 r21, pa0
 mov.wm1 r23, pa1
@@ -372,17 +379,18 @@ ldr r6, #902[0x0e18], drc0
 wdf drc0
 and.tzero r6, p0, r6, r4
 !p0 br twod_refill_ok
-; Budget 0x40000 iterations (~151 ms, see the header).
+; Budget 0x40000 iterations (~151 ms, see the header). SOCIF never had room: abort; r22 = 0
+; advances the ring, r22 = 1 does not.
 limm r0, #0x40000
 xor.tzero p0, r17, r0
-p0 br twod_refill_timeout
+p0 br act_abort_timeout
 imae.u r17, r14.lo, #1.lo, r17, u32
 br twod_refill
-; SOCIF never had room: abort (r22 = 0 advances the ring, else r22 = 4).
-twod_refill_timeout:
-or.tnz p0, r22, r22
-p0 br twod_busy_timeout
-br act_abort_timeout
+; Never run: three instructions that keep the branches behind in pairs of their own and the
+; USE_CACHE triple in one 128-byte cache line.
+nop
+nop
+nop
 twod_refill_ok:
 limm r17, #0
 twod_burst4:
@@ -584,8 +592,8 @@ imae.u r7, r14.lo, #1.lo, r7, u32
 br pkt_loop
 
 ; Abort: stop routing events to the MK (0xa58 = 0), publish act_abort = 0xdead0001
-; (the host reads any non-zero value as a timeout and stops the engine: HOLD) and
-; raise SW_EVENT.
+; (the host reads any non-zero value as a loss of the GPU and resets the core; a HOLD
+; only with recovery off or refused) and raise SW_EVENT.
 act_abort_timeout:
 limm r4, #0
 str #662[0x0a58], r4

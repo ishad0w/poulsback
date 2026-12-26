@@ -10,14 +10,6 @@ Forwarded: not-needed
  with_gallium_zink = gallium_drivers.contains('zink')
  with_gallium_d3d12 = gallium_drivers.contains('d3d12')
  with_gallium_asahi = gallium_drivers.contains('asahi')
-@@ -261,6 +262,7 @@
-   with_gallium_etnaviv,
-   with_gallium_freedreno,
-   with_gallium_lima,
-+  with_gallium_poulsback,
-   with_gallium_panfrost,
-   with_gallium_v3d,
-   with_gallium_vc4,
 --- a/meson.options
 +++ b/meson.options
 @@ -87,7 +87,7 @@
@@ -148,24 +140,19 @@ Forwarded: not-needed
  nouveau_zink_predicate(int fd, const char *driver)
 --- a/src/loader/pci_id_driver_map.h
 +++ b/src/loader/pci_id_driver_map.h
-@@ -44,6 +44,12 @@
+@@ -44,6 +44,7 @@
  #undef CHIPSET
  };
  
-+/* Every id the poulsback screen names (GMA 500, GMA 600): with the poulsback kernel driver
-+ * bound they select it here, so no screen creation logs a PCI id without a driver. */
-+static const int poulsback_chip_ids[] = { 0x8108, 0x8109, 0x4100, 0x4101, 0x4102,
-+                                          0x4103, 0x4104, 0x4105, 0x4106, 0x4107 };
-+
 +bool poulsback_predicate(int fd, const char *driver);
  bool amd_predicate(int fd, const char *driver);
  bool iris_predicate(int fd, const char *driver);
  bool nouveau_zink_predicate(int fd, const char *driver);
-@@ -55,6 +61,7 @@
+@@ -55,6 +56,7 @@
     int num_chips_ids;
     bool (*predicate)(int fd, const char *driver);
  } driver_map[] = {
-+   { 0x8086, "poulsback", poulsback_chip_ids, ARRAY_SIZE(poulsback_chip_ids), poulsback_predicate },
++   { 0x8086, "poulsback", NULL, -1, poulsback_predicate },
     { 0x8086, "i915", i915_chip_ids, ARRAY_SIZE(i915_chip_ids) },
     { 0x8086, "crocus", crocus_chip_ids, ARRAY_SIZE(crocus_chip_ids) },
     { 0x8086, "iris", NULL, -1, iris_predicate },

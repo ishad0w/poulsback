@@ -13,6 +13,10 @@ failure), installs the recommended selection, runs the cases of
 packaging/tests/formats/<format>.sh, and the check requires exit code 0, the kernel image, module,
 DRI, DDX and VA driver in place, and an install log without the format's error and warning lines,
 except the exact lines of packaging/tests/formats/<format>.allow.
+
+With --relations, two more fresh containers check the servers and the DDX packages of a Debian or
+Void candidate (packaging/tests/formats/relations.sh): Xorg to XLibre and back, the other server's
+DDX refused, a headless load of each DDX, and neither server nor DDX with poulsback-wayland.
 """
 
 import argparse
@@ -203,6 +207,36 @@ def install(form, cell, image, manifest, suite, output):
         docker("rm", "--force", name, check=False, stdout=subprocess.DEVNULL)
 
 
+def relations(form, cell, image, suite, output):
+    """Problems of the server and DDX relations; each case starts from a clean system."""
+    problems = []
+    for case in ("switch", "wayland"):
+        result = docker(
+            "run",
+            "--rm",
+            "--platform",
+            "linux/386",
+            "--user",
+            "0:0",
+            "-v",
+            f"{cell / 'candidate'}:/candidate:ro",
+            "-v",
+            f"{FORMATS}:/check:ro",
+            "-e",
+            f"SUITE={suite}",
+            image,
+            "sh",
+            f"/check/{form}-relations.sh",
+            case,
+            check=False,
+            capture_output=True,
+        )
+        (output / f"relations-{case}.log").write_text(result.stdout + result.stderr)
+        if result.returncode:
+            problems.append(f"relations {case} failed (relations-{case}.log)")
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cell", type=Path, help="Matrix target output (manifest.json, candidate/)")
@@ -211,11 +245,16 @@ def main():
     parser.add_argument(
         "--upstream-kernel", type=Path, help="The locked Linux archive (check-candidate.py)"
     )
+    parser.add_argument(
+        "--relations", action="store_true", help="Also check the Xorg, XLibre and Wayland relations"
+    )
     options = parser.parse_args()
     cell = options.cell.resolve()
     manifest = json.loads((cell / "manifest.json").read_text())
     target = json.loads(LOCK.read_text())["targets"][manifest["target"]]
     form = target["format"]
+    if options.relations and not (FORMATS / f"{form}-relations.sh").is_file():
+        parser.error(f"--relations has no check for {form}")
     output = options.output.resolve()
     output.mkdir(parents=True)
     # The Gentoo overlay lints in its build image, which holds gemato and the Gentoo repository.
@@ -224,17 +263,19 @@ def main():
     if options.upstream_kernel:
         verified = candidate_check(form, cell, options.upstream_kernel.resolve(), output)
     linted = lint(form, cell, lint_image, output)
-    problems = install(form, cell, options.test_image, manifest, target.get("suite", ""), output)
+    suite = target.get("suite", "")
+    problems = install(form, cell, options.test_image, manifest, suite, output)
+    if options.relations:
+        problems += relations(form, cell, options.test_image, suite, output)
     if not linted:
         problems.insert(0, f"{form} lint failed ({output})")
     if not verified:
         problems.insert(0, f"check-candidate.py failed ({output / 'check-candidate.log'})")
-    (output / "result.txt").write_text("".join(f"{p}\n" for p in problems) or "PASS\n")
+    checked = "lint, install, relations" if options.relations else "lint, install"
+    (output / "result.txt").write_text("".join(f"{p}\n" for p in problems) or f"PASS ({checked})\n")
     for problem in problems:
         print(f"{manifest['target']}: {problem}")
-    print(
-        f"{manifest['target']}: {'FAIL' if problems else 'PASS'} (lint, install; logs in {output})"
-    )
+    print(f"{manifest['target']}: {'FAIL' if problems else 'PASS'} ({checked}; logs in {output})")
     raise SystemExit(1 if problems else 0)
 
 

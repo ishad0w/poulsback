@@ -90,9 +90,10 @@ static inline bool constant_array(nir_function_impl *impl, const nir_variable *v
     return indirect;
 }
 
-/* Moves such arrays to MEMORY, *COUNT words so far of CAPACITY; one that does not fit stays. */
+/* Moves such arrays of at least FEWEST words to MEMORY, *COUNT words so far of CAPACITY; one that
+ * does not fit stays, and with WANTED one whose driver_location is not in that set. */
 static inline bool arrays_to_memory(nir_shader *s, uint32_t *memory, uint32_t *count,
-                                    unsigned capacity)
+                                    unsigned capacity, unsigned fewest, const BITSET_WORD *wanted)
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(s);
     bool progress = false;
@@ -103,7 +104,10 @@ static inline bool arrays_to_memory(nir_shader *s, uint32_t *memory, uint32_t *c
         if (!glsl_type_is_array(var->type) || !only_f32(var->type))
             continue;
         dword_size_align(var->type, &words, &align);
-        if (words > capacity - first || !constant_array(impl, var, memory + first, words))
+        if (wanted && !BITSET_TEST(wanted, var->data.driver_location))
+            continue;
+        if (words < fewest || words > capacity - first ||
+            !constant_array(impl, var, memory + first, words))
             continue;
         nir_builder b = nir_builder_create(impl);
         nir_foreach_block(block, impl) nir_foreach_instr_safe(instr, block)

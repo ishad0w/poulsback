@@ -7,12 +7,13 @@
  * poulsback_sched_compat.h only: the sources use the newest series' interfaces, and these headers
  * give them to the older ones. A version compared with is the first series that has the interface
  * (docs/development/building.md#kernel-series). Only drm_atomic_state keeps its older name, as the
- * newer one is a function's too. gma500's own files need them only for 6.18's poulsback_set_pages
- * (gem.c): every series has its own patch. */
+ * newer one is a function's too. gma500's own files do not call them: every series has its
+ * own patch. */
 
 #include <asm/msr.h>
 #include <asm/set_memory.h>
 #include <drm/drm_atomic.h>
+#include <drm/drm_blend.h>
 #include <linux/device.h>
 #include <linux/dma-fence-array.h>
 #include <linux/mm.h>
@@ -38,6 +39,9 @@ static inline struct device *bus_get_dev_root(const struct bus_type *bus)
 {
 	return get_device(bus->dev_root);
 }
+
+/* 6.1's cleanup also ends what a commit prepared and did not swap in. */
+#define drm_atomic_helper_unprepare_planes drm_atomic_helper_cleanup_planes
 
 #define INTEL_ATOM_BONNELL VFM_MAKE(X86_VENDOR_INTEL, 6, INTEL_FAM6_ATOM_BONNELL)
 #define INTEL_ATOM_BONNELL_MID VFM_MAKE(X86_VENDOR_INTEL, 6, INTEL_FAM6_ATOM_BONNELL_MID)
@@ -104,7 +108,29 @@ static inline void shrinker_free(struct shrinker *s)
 #define drm_atomic_state drm_atomic_commit
 #define drm_atomic_state_alloc drm_atomic_commit_alloc
 #define drm_atomic_state_clear drm_atomic_commit_clear
+#define drm_atomic_state_get drm_atomic_commit_get
 #define drm_atomic_state_put drm_atomic_commit_put
+#endif
+
+/* The blend modes of a plane with an alpha format, which 7.3's core wants declared. Before, a plane
+ * without the property is pre-multiplied to every client. */
+static inline int poulsback_plane_blend_modes(struct drm_plane *plane, unsigned int modes)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	return drm_plane_create_blend_mode_property(plane, modes);
+#else
+	return 0;
+#endif
+}
+
+/* Whether a plane's atomic_async_check is asked for a page flip off the vblank: an argument of
+ * 6.18's hook, which the earlier series never call for one. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#define POULSBACK_ASYNC_CHECK_FLIP , bool flip
+#define poulsback_async_check_flip(flip) (flip)
+#else
+#define POULSBACK_ASYNC_CHECK_FLIP
+#define poulsback_async_check_flip(flip) false
 #endif
 
 /* SET is set_pages_array_wc or set_pages_array_wb. 6.18's flush the TLB for one range from the

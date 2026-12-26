@@ -72,7 +72,7 @@ void __real_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const ch
 void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const char *why);
 void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const char *why)
 {
-    static const char *const kinds[] = {"draw", "clear", "blit", "program", "context-stop"};
+    static const char *const kinds[] = {"draw", "clear", "blit", "map", "program", "context-stop"};
     if (!seen.skips++)
         snprintf(seen.why, sizeof(seen.why), "%s: %s", kinds[what], why ? why : "no reason");
     if (what == POULSBACK_METRICS_CONTEXT_STOP)
@@ -1888,6 +1888,11 @@ static void rasterizer_states(void)
                              culls[cull])) {
                     rs = plain_raster(), rs.fill_front = fills[front], rs.fill_back = fills[back];
                     rs.cull_face = cull_faces[cull];
+                    /* st_update_rasterizer gives a culled face the other face's mode */
+                    if (rs.cull_face == PIPE_FACE_FRONT)
+                        rs.fill_front = rs.fill_back;
+                    else if (rs.cull_face == PIPE_FACE_BACK)
+                        rs.fill_back = rs.fill_front;
                     primitive(MESA_PRIM_TRIANGLES, 12, &rs, vs_plain, fs_colour);
                 }
     for (unsigned smooth_lines = 0; smooth_lines < 2; smooth_lines++) {

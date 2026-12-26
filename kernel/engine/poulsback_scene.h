@@ -20,7 +20,7 @@ struct poulsback_vm;
 enum poulsback_scene_root {
 	POULSBACK_SCENE_ROOT_NEW,
 	POULSBACK_SCENE_ROOT_ZERO,
-	POULSBACK_SCENE_ROOT_PARTIAL, /* its last TA ran a partial render or split */
+	POULSBACK_SCENE_ROOT_PARTIAL, /* its last TA was split */
 	POULSBACK_SCENE_ROOT_OOM,     /* its last TA ran out of memory */
 	POULSBACK_SCENE_ROOT_TA,      /* a TA started and did not end ordinarily */
 };
@@ -64,9 +64,6 @@ void poulsback_scene_put_context(struct poulsback_scene *scene);
 void poulsback_scene_retain(struct poulsback_scene *scene);
 /* GPU address. */
 u32 poulsback_scene_state_table(const struct poulsback_scene *scene);
-/* The raster-only region area's GPU address, a raster-only job's ISP_RGN_BASE until the engine's
- * raster start points it at the table of the job's tile box. */
-u32 poulsback_scene_empty_regions(const struct poulsback_scene *scene);
 /* The table for a WIDTH x HEIGHT render (1..2048 each): its tile BOX, its byte *OFFSET in the
  * scene, and the n scene pages from *FIRST to write; n 0 when a complete table of that box is
  * resident. poulsback_scene_empty_page writes page PAGE's share and returns the page for the

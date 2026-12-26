@@ -115,7 +115,8 @@ static void vertex_elements(void)
 
 /* Either stage binds constant buffer 0 up to POULSBACK_VERTEX_UNIFORM_BYTES: st binds a fragment
  * program's whole parameter list, its state variables too, which can pass the 16 KiB the screen
- * reports. A larger buffer, or bytes that are no whole dwords, stop the context. */
+ * reports. A larger buffer, bytes that are no whole dwords, or a buffer object, which the screen
+ * never asks for, stop the context. */
 static void constant_buffers(void)
 {
     static uint32_t data[POULSBACK_VERTEX_UNIFORM_BYTES / 4u + 1u];
@@ -158,6 +159,11 @@ static void constant_buffers(void)
     CHECK(!c.error && c.constant[1].bytes == 32u);
     b.buffer_size = 34u;
     constants(&c.base, MESA_SHADER_FRAGMENT, 0, &b);
+    CHECK(c.error == -EOPNOTSUPP && c.constant[1].bytes == 32u);
+    c.error = 0;
+    struct pipe_resource object = {.target = PIPE_BUFFER, .width0 = 32};
+    constants(&c.base, MESA_SHADER_FRAGMENT, 0,
+              &(struct pipe_constant_buffer){.buffer = &object, .buffer_size = 32u});
     CHECK(c.error == -EOPNOTSUPP && c.constant[1].bytes == 32u);
     c.error = 0;
     constants(&c.base, MESA_SHADER_FRAGMENT, 0, NULL);
@@ -249,7 +255,7 @@ void fake_blitter_blit(struct blitter_context *b, const struct pipe_blit_info *i
     CHECK(passes.blits < 4u);
     passes.src[passes.blits] = info->src.resource, passes.dst[passes.blits] = info->dst.resource;
     if (++passes.blits == passes.skip_at)
-        poulsback_context_outcome(passes.c, -ENOMEM, "blit");
+        poulsback_context_outcome(passes.c, -ENOMEM, POULSBACK_METRICS_BLIT);
 }
 void fake_render_utility(struct poulsback_ws_render *r, bool utility)
 {

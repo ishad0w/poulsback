@@ -7,8 +7,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* VC-1 VLC tables (docs/internals/video/va-driver.md). Every codebook is compiled once into a
- * library; each picture's 12, one per hardware slot, are copied into VLC RAM. */
+/* VC-1 VLC tables (docs/internals/video/va-driver.md#vlc-tables). Every codebook is compiled once
+ * into a library; each picture's 12, one per hardware slot, are copied into VLC RAM. */
 
 #define MSVDX_VC1_VLC_SLOTS 12u
 #define MSVDX_VC1_VLC_LIB_WORDS 8192u

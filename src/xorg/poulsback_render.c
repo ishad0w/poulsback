@@ -24,6 +24,7 @@
 #include "sgx535_pixel_pds.h"
 #include "sgx535_background_object.h"
 #include "sgx535_texture_words.h"
+#include "dix.h"
 #include "picturestr.h"
 #include "fb.h"
 #include "fbpict.h"
@@ -927,7 +928,7 @@ static Bool stage_of(struct poulsback_render *r, PixmapPtr target, int width, in
         height = max(height, stage->drawable.height);
     }
     if (stage)
-        screen->DestroyPixmap(stage);
+        dixDestroyPixmap(stage, 0);
     width = min((width + 63) & ~63, POULSBACK_VIDEO_TARGET_MAX);
     height = min((height + 63) & ~63, POULSBACK_VIDEO_TARGET_MAX);
     r->stage = screen->CreatePixmap(screen, width, height, target->drawable.depth, 0);
@@ -935,7 +936,7 @@ static Bool stage_of(struct poulsback_render *r, PixmapPtr target, int width, in
     if (r->stage_priv && target_fits(r->stage, r->stage_priv) && poulsback_exa_copies(r->stage))
         return TRUE;
     if (r->stage)
-        screen->DestroyPixmap(r->stage);
+        dixDestroyPixmap(r->stage, 0);
     r->stage = NULL;
     r->stage_priv = NULL;
     return FALSE;

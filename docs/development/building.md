@@ -140,8 +140,9 @@ verify all three XLibre inputs, including on targets that only stage an XLibre S
 The targets share a Mesa source pin, Poulsback checkout, and Linux source and patch set.
 Each uses its own userspace SDK. The candidate signing keys are for local validation.
 
-Shared build helpers live in `packaging/tools/`, Mesa patches in
-`packaging/patches/`, and shared install files in `packaging/files/`.
+Shared build helpers live in `packaging/tools/`, the application patches in
+`packaging/patches/`, the Mesa patches in `src/gallium/mesa/patches/`, and shared install files in
+`packaging/files/`.
 `packaging/targets/` holds native package recipes, repository indexes and
 distro-specific install hooks. Guest fixtures live in `packaging/tests/`.
 
@@ -271,8 +272,9 @@ The artifacts keep the `--matrix` layout, one per target, plus the release index
 the corresponding sources, and are kept for 90 days.
 
 The index covers every target that built, also when another target failed; the run's summary gives
-each planned target's verdict, and a target that did not build or failed its checks makes the run
-fail.
+each planned target's verdict. A target that did not build or failed its checks makes the run fail,
+and so does a built target whose kernel or graphics sources, or the sources of the applications it
+built, are not named in its manifest or not among the run's archives.
 
 Nothing is published. The candidates are signed with throwaway keys made by the run; the release
 keys sign only at publication.
@@ -485,8 +487,10 @@ with the purge that [Remove Poulsback](../using/install.md#remove-poulsback) des
 
 Only the test guest runs `grub-reboot`.
 
-`xlibre-debian.py` and `xlibre-void.py` check the server and DDX relations of a matrix candidate in
-containers; `release-path.py` walks the Xorg/XLibre switch on every target except Gentoo, where it
+`package-check.py --relations` checks the server and DDX relations of a Debian or Void matrix
+candidate in containers. The packages run on GitHub does not ask for it, because the check has not
+yet run on real packages; its last line and `result.txt` name the relations only when they were
+checked. `release-path.py` walks the Xorg/XLibre switch on every target except Gentoo, where it
 turns the `xorg` USE flag off and on again and does not test XLibre.
 
 Hardware graphics qualification uses the target GPU.
@@ -1196,9 +1200,11 @@ module, its mandatory gate checks every ordinary C object. These refuse publicat
 Empty records are accepted only for objects whose ELF symbols prove they contain no functions. The
 kernel's 1024-byte warning threshold stays enabled.
 
-The module also has a cumulative gate. For every module entry point it sums the GCC frames along the
-deepest chain of emitted direct calls inside the module, plus the IRQ route's executor callback;
-inlined wrappers require a verified direct call and missing records never imply zero use.
+The module also has a cumulative gate. For every function the compiler emitted, called or only named
+by a pointer, it sums the GCC frames along the deepest chain of direct calls inside the module, plus
+the IRQ route's executor callback; a missing record never implies zero use. Recursion is refused,
+except a self-call that `STACK_RECURSION` in the tool bounds: its frame counts for each call.
+`kernel-stack.json` lists the deepest chains.
 
 The limit is 6144 bytes: the qualified 8192-byte i386 stack less an explicit 2048-byte kernel
 reserve policy for indirect calls and kernel frames, which is not a measurement.
@@ -1224,8 +1230,7 @@ module or experiment profiles. The only compile-time selector is `POULSBACK_SELF
 The sources under `kernel/` are the same for every series and use the newest series' interfaces.
 Two headers give those to the older series: `kernel/compat/poulsback_compat.h` and, for the GPU
 scheduler, `kernel/compat/poulsback_sched_compat.h`. Only these headers compare kernel versions.
-gma500's own files take only `poulsback_set_pages` from them, in 6.18's `gem.c`, because each
-series has its own patch.
+gma500's own files do not call them, because each series has its own patch.
 
 What the driver does differently where the kernel does:
 
@@ -1341,7 +1346,10 @@ Staging refuses a patch the series does not list and a listed patch that is miss
 Each patch starts with a `Description` line and a `Forwarded` line:
 
 - `no` marks a driver-agnostic fix that is a candidate for upstream Mesa;
-- `not-needed` marks a change only this driver or its libglvnd vendor build needs.
+- `not-needed` marks a change only this driver or its libglvnd vendor build needs, or a backport.
+
+A backport also names its author (`From`) and the Mesa commit it comes from (`Origin`). It goes when
+the pinned Mesa contains that commit.
 
 | Patch | Change | Forwarded |
 | --- | --- | --- |
@@ -1370,6 +1378,8 @@ Each patch starts with a `Description` line and a `Forwarded` line:
 | `bitmap-hold.patch` | `glBitmap` draws the bitmaps it holds back before a change of what they are drawn with, and before one too large to hold | no |
 | `bitmap-no-memory.patch` | `glBitmap` without memory raises `GL_OUT_OF_MEMORY` | no |
 | `generic0-client-array.patch` | a draw without a program takes generic attribute 0 from the client's memory | no |
+| `hud-no-uniforms.patch` | `GALLIUM_HUD` starts in a build with assertions | no |
+| `arb-program-reload.patch` | an ARB vertex program object can be loaded more than once; a backport | not-needed |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1415,7 +1425,7 @@ QEMU. That behaviour is:
 - GBM's backend is named `drm` and falls back to software;
 - GLX keeps its software and indirect screens.
 
-The loader and vbo patches below apply to both builds.
+The patches below apply to both builds, except `glvnd-entrypoint-patching.patch`.
 
 `loader-render-fd.patch` changes `src/loader/loader.c`. Mesa 26.3's `loader_get_user_preferred_fd`
 always opens the render node itself. When that open fails, it returns with the display fd left at -1
@@ -1560,6 +1570,17 @@ position. For a draw without a program, upstream filters the generic attributes 
 that one to the position, so an array in the client's memory was taken for one in a buffer. The draw
 crashed when it read no other array from the client's memory. A program that did not link leads
 there when no other was in use. The patch maps first.
+
+`hud-no-uniforms.patch` (`hud_context.c`). The driver takes a fragment shader's uniforms packed and
+not lowered to a UBO, which upstream's `GALLIUM_HUD` asserts away for each of its shaders: a client
+with the overlay aborted in a build with assertions. The overlay's fragment shaders read no uniform,
+so the patch asserts it only of shaders that do. A build without assertions is the same. Fixture
+`poulsback-hud`.
+
+`arb-program-reload.patch` (`src/mesa/state_tracker/st_program.c`). A second `glProgramStringARB` on
+a vertex program object freed Mesa's copy of the old program and kept the pointer: the next load, the
+object's deletion or the context's end freed it again, and `glRasterPos` read it. The patch clears
+the pointer. Fixture `poulsback-program-reload`.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line
@@ -1795,8 +1816,8 @@ Formatting is a review aid, separate from compiler warnings and correctness test
 Python imports, names and common errors.
 
 Use four spaces in Python and userspace C/C++, and kernel-style tabs with width eight under
-`kernel/`, including C fragments in `.inc` files. `.editorconfig`, the root and kernel
-`.clang-format` files, and `ruff.toml` define those defaults.
+`kernel/`. `.editorconfig`, the root and kernel `.clang-format` files, and `ruff.toml` define those
+defaults. C fragments in `.inc` files follow the directory that they are in.
 
 `make check-format`, part of `make check`, checks the format of every C, C++ and Python source of
 ours in the tree, changed or not, and the Ruff lint rules on Python (`style.py format-check --all`,
@@ -1831,13 +1852,6 @@ The format of a C or C++ file:
 
 ```sh
 clang-format --dry-run --Werror src/compiler/use_encode.c
-```
-
-An included C fragment must be treated as C when it is checked directly:
-
-```sh
-clang-format --assume-filename=kernel/fragment.c --dry-run --Werror \
-  kernel/integration/poulsback_gem_hold.inc
 ```
 
 To apply formatting to an agreed file set, use one of these, then inspect the diff. For Python:

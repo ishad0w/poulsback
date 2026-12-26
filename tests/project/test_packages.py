@@ -25,6 +25,26 @@ import unittest.mock
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def commands(text):
+    """The command lines of a recipe: comment lines dropped, backslash continuations joined,
+    indentation removed. A test compares whole lines, so a line commented out is missing."""
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    return [line.strip() for line in re.sub(r"\s*\\\n\s*", " ", code).splitlines()]
+
+
+def script_under(text, places, target):
+    """Write TEXT, a script, to TARGET as a program with every path of PLACES (real: stand-in)
+    replaced. A path that the script no longer names is an error: the script would then work on
+    the machine that runs the test."""
+    for real, fake in places.items():
+        if real not in text:
+            raise AssertionError(f"{real!r} is not in the script {target.name} is made of")
+        text = text.replace(real, str(fake))
+    target.write_text(text)
+    target.chmod(0o755)
+    return target
+
+
 def load_renderer():
     path = ROOT / "packaging/tools/render-packages.py"
     spec = importlib.util.spec_from_file_location("poulsback_render_packages", path)
@@ -555,11 +575,12 @@ class TestApkCandidate(unittest.TestCase):
         spec.loader.exec_module(self.check)
         self.work = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.work)
-        subprocess.run(
-            ["openssl", "genrsa", "-out", self.work / "private.pem", "2048"],
-            check=True,
-            capture_output=True,
-        )
+        for name in ("private.pem", "stranger.pem"):
+            subprocess.run(
+                ["openssl", "genrsa", "-out", self.work / name, "2048"],
+                check=True,
+                capture_output=True,
+            )
         self.key = self.work / self.KEY
         subprocess.run(
             ["openssl", "rsa", "-in", self.work / "private.pem", "-pubout", "-out", self.key],
@@ -579,28 +600,29 @@ class TestApkCandidate(unittest.TestCase):
         # A tar stream ends in zero blocks that apk omits from non-final streams; gzip as is.
         return gzip.compress(buffer.getvalue(), mtime=0)
 
-    def sign(self, stream, name=None):
+    def sign(self, stream, key=None, private="private.pem"):
+        """STREAM's signature stream: made with PRIVATE, filed under the public key's name KEY."""
         done = subprocess.run(
-            ["openssl", "dgst", "-sha1", "-sign", self.work / "private.pem"],
+            ["openssl", "dgst", "-sha1", "-sign", self.work / private],
             input=stream,
             capture_output=True,
             check=True,
         )
-        return self.gz_tar({f".SIGN.RSA.{name or self.KEY}": done.stdout})
+        return self.gz_tar({f".SIGN.RSA.{key or self.KEY}": done.stdout})
 
-    def package(self, name, version="1-r0", pkgname=None, key_name=None):
+    def package(self, name, version="1-r0", pkgname=None, **signature):
         info = f"pkgname = {pkgname or name}\npkgver = {version}\narch = x86\n".encode()
         control = self.gz_tar({".PKGINFO": info})
         data = self.gz_tar({"usr/lib/x.so": b"x"})
         (self.repo / f"{name}-{version}.apk").write_bytes(
-            self.sign(control, key_name) + control + data
+            self.sign(control, **signature) + control + data
         )
         checksum = base64.b64encode(hashlib.sha1(control).digest()).decode()
         return f"C:Q1{checksum}\nP:{name}\nV:{version}\nA:x86\n"
 
-    def index(self, stanzas, key_name=None):
+    def index(self, stanzas, **signature):
         control = self.gz_tar({"APKINDEX": "\n".join(stanzas).encode()})
-        (self.repo / "APKINDEX.tar.gz").write_bytes(self.sign(control, key_name) + control)
+        (self.repo / "APKINDEX.tar.gz").write_bytes(self.sign(control, **signature) + control)
 
     def packages(self):
         return self.check.apk_packages(self.work, self.key)
@@ -626,11 +648,19 @@ class TestApkCandidate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside the signed index"):
             self.packages()
         (self.repo / "extra-1-r0.apk").unlink()
-        self.index([self.package("a", key_name="other.rsa.pub")])  # package signed by another key
+        self.index([self.package("a", key="other.rsa.pub")])  # package filed under another key
         with self.assertRaisesRegex(ValueError, "pinned key"):
             self.packages()
-        self.index([self.package("a")], key_name="other.rsa.pub")  # index signed by another key
+        self.index([self.package("a")], key="other.rsa.pub")  # index filed under another key
         with self.assertRaisesRegex(ValueError, "pinned key"):
+            self.packages()
+
+    def test_a_signature_of_a_stranger_under_the_pinned_name_fails(self):
+        self.index([self.package("a", private="stranger.pem")])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.packages()
+        self.index([self.package("a")], private="stranger.pem")
+        with self.assertRaises(subprocess.CalledProcessError):
             self.packages()
 
     def test_versions_follow_the_release_identity(self):
@@ -822,6 +852,9 @@ class TestDebianCpuCheck(unittest.TestCase):
             self.staged_preinst([("a.so", shared)], {"preinst": own}),
             self.stack.CPU_PREINST + "dpkg-divert --add /usr/bin/a\n",
         )
+        # One that starts otherwise would lose its first lines.
+        with self.assertRaisesRegex(ValueError, "preinst of t does not start with"):
+            self.staged_preinst([("a.so", shared)], {"preinst": "#!/bin/bash\ntrue\n"})
 
 
 @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is not installed")
@@ -878,11 +911,12 @@ class TestDebianKernelCpuCheck(unittest.TestCase):
             cpuinfo = scratch / "cpuinfo"
             if flags is not None:
                 cpuinfo.write_text(f"processor\t: 0\nflags\t\t: {flags}\n\n")
-            script = scratch / "preinst"
-            text = self.preinst.replace("cpuinfo=/proc/cpuinfo\n", f"cpuinfo={cpuinfo}\n")
-            text = text.replace("/lib/modules/", f"{scratch}/modules/")
-            script.write_text(text.replace("/etc/kernel/", f"{scratch}/hooks/"))
-            script.chmod(0o755)
+            places = {
+                "cpuinfo=/proc/cpuinfo\n": f"cpuinfo={cpuinfo}\n",
+                "/lib/modules/": f"{scratch}/modules/",
+                "/etc/kernel/": f"{scratch}/hooks/",
+            }
+            script = script_under(self.preinst, places, scratch / "preinst")
             done = subprocess.run([script, action], capture_output=True, text=True)
             mark = scratch / "modules" / self.RELEASE / ".fresh-install"
             return done.returncode, done.stderr, mark.exists()
@@ -1070,7 +1104,7 @@ class TestAlpineXlibre(unittest.TestCase):
         for name, wrapper in (("alpine-x86", "false"), ("void-i686", "true")):
             calls = []
             build.container = lambda output, image, jobs, workdir, command, log, **_: calls.append(
-                (image, command[1], command[-1])
+                (image, command)
             )
             target = self.lock["targets"][name]
             with tempfile.TemporaryDirectory() as work:
@@ -1080,9 +1114,25 @@ class TestAlpineXlibre(unittest.TestCase):
                 receipt = {"created_at": "2026-12-13T00:00:00+00:00"}
                 build.build_xlibre(options, target, self.lock, Path(work), receipt)
             # One server build, which also stages the SDK the DDX compiles against.
-            server = "/out/driver/packaging/tools/build-xlibre.sh"
+            command = [
+                "sh", "/out/driver/packaging/tools/build-xlibre.sh", "/out/xlibre-sources",
+                "/out/xlibre", "1", "--libexecdir=libexec", "-Dsystemd_logind=false",
+                f"-Dsuid_wrapper={wrapper}",
+            ]  # fmt: skip
             with self.subTest(target=name):
-                self.assertEqual(calls, [(target["image"], server, wrapper)])
+                self.assertEqual(calls, [(target["image"], command)])
+
+    def test_debian_builds_the_server_with_its_own_options(self):
+        text = (ROOT / "packaging/targets/debian/build-xlibre.sh").read_text()
+        fonts = "/usr/share/fonts/X11"
+        command = (
+            'sh "$recipe/../../tools/build-xlibre.sh" "$sources" "$build" "$jobs"'
+            " --libexecdir=lib/xorg -Dsystemd_logind=true -Dsuid_wrapper=false"
+            f' -Ddefault_font_path="{fonts}/misc,{fonts}/100dpi/:unscaled,{fonts}/75dpi/:unscaled,'
+            f'{fonts}/Type1,{fonts}/100dpi,{fonts}/75dpi,built-ins"'
+        )
+        calls = [line for line in commands(text) if "tools/build-xlibre.sh" in line]
+        self.assertEqual(calls, [command])
 
     def test_package_version_is_the_locked_one(self):
         text = (ROOT / "packaging/targets/alpine/xlibre.APKBUILD").read_text()
@@ -1155,16 +1205,17 @@ class TestReplacementApps(unittest.TestCase):
                         text = (ROOT / "packaging" / patch).read_text()
                         # Upstream-ready: author, subject and an English rationale before the diff.
                         header = text.split("\n--- a/", 1)[0]
-                        # A backport names its upstream author and commit.
+                        self.assertRegex(header, r"^From: .+ <\S+@\S+>\nSubject: \S")
+                        # A backport names its upstream commit, that commit's author and, as
+                        # another person, who brought it here.
                         if "\nOrigin: backport, " in header:
                             self.assertRegex(
                                 header, r"\nOrigin: backport, \S+/commit/[0-9a-f]{40}\n"
                             )
-                            self.assertNotIn("Alex", header.splitlines()[0])
-                            self.assertIn("backported by Alex <alex@kmn.io>", header)
-                        else:
-                            self.assertTrue(header.startswith("From: Alex <alex@kmn.io>\n"))
-                        self.assertIn("\nSubject: ", header)
+                            brought = re.search(r"backported by [^<\n]+ <(\S+@\S+)>", header)
+                            self.assertIsNotNone(brought)
+                            author = re.match(r"From: .+ <(\S+)>\n", header)
+                            self.assertNotEqual(author.group(1), brought.group(1))
                         self.assertGreater(len(header.split()), 60)
         # Debian 12 keeps its own mpv 0.35; mpv 0.42 has the ES 2.0 RG rows;
         # mpv 0.41 and later need the window geometry back (0.40 still sets it).
@@ -1358,7 +1409,8 @@ class TestReplacementApps(unittest.TestCase):
         """The Mesa patches are one mandatory series: packaging/tools/mesa.py applies exactly the
         patches src/gallium/mesa/patches/series lists, in its order, and refuses an unlisted or
         missing one. Each starts with a Description and a Forwarded line; "Forwarded: no" marks a
-        driver-agnostic upstream candidate (building.md#mesa)."""
+        driver-agnostic upstream candidate, and a backport also names its author and its Mesa
+        commit (building.md#mesa)."""
         spec = importlib.util.spec_from_file_location(
             "poulsback_mesa_series", ROOT / "packaging/tools/mesa.py"
         )
@@ -1370,6 +1422,16 @@ class TestReplacementApps(unittest.TestCase):
             description, forwarded, diff = patch.read_text().split("\n", 2)
             self.assertTrue(description.startswith("Description: "), patch.name)
             self.assertIn(forwarded, ("Forwarded: no", "Forwarded: not-needed"), patch.name)
+            if description.startswith("Description: Backport "):
+                author, origin, diff = diff.split("\n", 2)
+                self.assertEqual(forwarded, "Forwarded: not-needed", patch.name)
+                self.assertRegex(author, r"^From: \S", patch.name)
+                self.assertRegex(
+                    origin,
+                    r"^Origin: backport, https://gitlab\.freedesktop\.org/mesa/mesa/-/commit/"
+                    r"[0-9a-f]{40}$",
+                    patch.name,
+                )
             self.assertTrue(diff.startswith("--- "), patch.name)
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work) / "src/gallium/mesa/patches"

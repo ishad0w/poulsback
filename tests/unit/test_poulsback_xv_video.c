@@ -41,7 +41,9 @@ struct mock_pixmap {
     PixmapRec pixmap;
     struct poulsback_pixmap priv;
 };
-static int created, destroyed;
+static int created, released, destroyed;
+/* The next pixmaps get no BO. */
+static Bool no_bo;
 static PixmapPtr create_pixmap(ScreenPtr screen, int width, int height, int depth, unsigned hint)
 {
     struct mock_pixmap *m = calloc(1, sizeof(*m));
@@ -53,19 +55,25 @@ static PixmapPtr create_pixmap(ScreenPtr screen, int width, int height, int dept
                                        .width = (unsigned short)width,
                                        .height = (unsigned short)height,
                                        .pScreen = screen};
+    m->pixmap.refcnt = 1;
     m->pixmap.devKind = ((width + 31) & ~31) * bpp / 8;
     m->priv.size = (size_t)m->pixmap.devKind * (size_t)height;
-    m->priv.map = calloc(1, m->priv.size);
+    m->priv.map = no_bo ? NULL : calloc(1, m->priv.size);
     m->priv.fd = -1;
     m->pixmap.exa_driver_priv = &m->priv;
     created++;
     return &m->pixmap;
 }
+void exa_pixmap_destroyed(PixmapPtr pixmap)
+{
+    free(((struct poulsback_pixmap *)pixmap->exa_driver_priv)->map);
+    pixmap->exa_driver_priv = NULL;
+    released++;
+}
 static Bool destroy_pixmap(PixmapPtr pixmap)
 {
-    struct mock_pixmap *m = (struct mock_pixmap *)pixmap;
-    free(m->priv.map);
-    free(m);
+    CHECK(pixmap->refcnt == 1 && !pixmap->exa_driver_priv);
+    free(pixmap);
     destroyed++;
     return TRUE;
 }
@@ -406,6 +414,34 @@ static void test_tile_failure_before_drawable_publication(void)
     CHECK(calls[3].target->drawable.width == 952 && calls[3].target->drawable.height == 952);
 }
 
+/* A video's new size, a staging pixmap's new size and a pixmap without a BO: every pixmap the port
+ * gives up releases its buffer. */
+static void test_replaced_pixmaps_release_buffers(void)
+{
+    StopVideo(&model_scrn, ports[0].ptr, TRUE);
+    CHECK(released == destroyed);
+    const int kept = created - released;
+    screen_of(3200, 1080);
+    CHECK(put_on(ports[0].ptr, FOURCC_I420, 640, 360, 960, 100, 640, 360, FALSE) == Success);
+    CHECK(created - released == kept + 4); /* three planes and the staging pixmap */
+    int before = released;
+    screen_of(3200, 1080);
+    CHECK(put_on(ports[0].ptr, FOURCC_I420, 640, 360, 960, 100, 320, 180, FALSE) == Success);
+    CHECK(released == before + 1 && created - released == kept + 4);
+    before = released;
+    screen_of(3200, 1080);
+    CHECK(put_on(ports[0].ptr, FOURCC_I420, 320, 180, 960, 100, 320, 180, FALSE) == Success);
+    CHECK(released == before + 4 && created - released == kept + 4);
+    no_bo = TRUE;
+    screen_of(3200, 1080);
+    CHECK(put_on(ports[0].ptr, FOURCC_I420, 320, 180, 960, 100, 640, 360, FALSE) == BadAlloc);
+    CHECK(created - released == kept + 3); /* the old staging pixmap and the new one went */
+    screen_of(3200, 1080);
+    CHECK(put_on(ports[0].ptr, FOURCC_I420, 640, 360, 960, 100, 640, 360, FALSE) == BadAlloc);
+    CHECK(created - released == kept && released == destroyed);
+    no_bo = FALSE;
+}
+
 /* The GPU refuses: BadAlloc and counted, directly or staged; the staged copy is not made. */
 static void test_refused(void)
 {
@@ -417,7 +453,8 @@ static void test_refused(void)
     CHECK(call_count == 1 && !copy_count && !damaged && !gcs);
     gpu_refuses = FALSE;
     poulsback_video_close(&model_pb);
-    CHECK(strstr(logged, ", 4 refused") != NULL && !model_pb.video); /* two refused tile frames */
+    /* Two here, two refused tile frames and two frames without a BO. */
+    CHECK(strstr(logged, ", 6 refused") != NULL && !model_pb.video);
 }
 
 int main(void)
@@ -430,6 +467,7 @@ int main(void)
     test_tile_failure_before_drawable_publication();
     test_nv12();
     test_bt709_fallback();
+    test_replaced_pixmaps_release_buffers();
     test_refused();
     printf("PASS: DDX textured Xv direct, staged past the 3D target limit, tiles and NV12 (%lu "
            "checks)\n",

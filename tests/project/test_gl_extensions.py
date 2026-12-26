@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: MIT
 # ruff: noqa: E402
 
-"""The advertised GL extension set is pinned to its evidence file."""
+"""gl-extensions.json: its hidden names are the driver's, and each name has a class. Which names a
+context lists is checked by the Gallium fixture poulsback-extensions."""
 
+from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -11,7 +13,28 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / "src/gallium/mesa/poulsback"
-EVIDENCE = json.loads((DRIVER / "gl-extensions.json").read_text())
+POLICY = json.loads((DRIVER / "gl-extensions.json").read_text())
+
+# The names of the reference list that Mesa has: visible, whatever the file says.
+REFERENCE = """
+    ARB_depth_texture ARB_draw_buffers ARB_fragment_program ARB_fragment_shader
+    ARB_half_float_pixel ARB_multisample ARB_multitexture ARB_occlusion_query
+    ARB_pixel_buffer_object ARB_point_parameters ARB_point_sprite ARB_shader_objects
+    ARB_shading_language_100 ARB_shadow ARB_texture_border_clamp ARB_texture_compression
+    ARB_texture_cube_map ARB_texture_env_add ARB_texture_env_combine ARB_texture_env_crossbar
+    ARB_texture_env_dot3 ARB_texture_float ARB_texture_mirrored_repeat
+    ARB_texture_non_power_of_two ARB_texture_rectangle ARB_transpose_matrix
+    ARB_vertex_buffer_object ARB_vertex_program ARB_vertex_shader ARB_window_pos EXT_abgr
+    EXT_bgra EXT_blend_color EXT_blend_equation_separate EXT_blend_func_separate
+    EXT_blend_minmax EXT_blend_subtract EXT_compiled_vertex_array EXT_draw_range_elements
+    EXT_fog_coord EXT_framebuffer_blit EXT_framebuffer_object EXT_multi_draw_arrays
+    EXT_packed_pixels EXT_rescale_normal EXT_secondary_color EXT_separate_specular_color
+    EXT_shadow_funcs EXT_stencil_two_side EXT_stencil_wrap EXT_texture3D
+    EXT_texture_compression_s3tc EXT_texture_cube_map EXT_texture_edge_clamp
+    EXT_texture_env_add EXT_texture_env_combine EXT_texture_env_dot3 EXT_texture_lod_bias
+    EXT_texture_object EXT_vertex_array NV_blend_square NV_texgen_reflection
+    NV_texture_rectangle S3_s3tc SGIS_generate_mipmap
+""".split()
 
 
 def hidden_in_source():
@@ -28,33 +51,16 @@ class GlExtensions(unittest.TestCase):
         self.assertTrue(all(token.startswith("-GL_") for token in tokens), tokens)
         names = [token[len("-GL_") :] for token in tokens]
         self.assertEqual(names, sorted(set(names)))
-        hidden = sorted(n for n, e in EVIDENCE["extensions"].items() if e["state"] == "hidden")
-        self.assertEqual(names, hidden)
+        self.assertEqual(names, [n for n, c in POLICY["extensions"].items() if c == "hidden"])
 
-    def test_advertised_set_is_the_measured_set_without_the_hidden_names(self):
-        measured = set(EVIDENCE["measured"]["names"])
-        self.assertEqual(set(EVIDENCE["extensions"]), measured)
-        advertised = {n for n, e in EVIDENCE["extensions"].items() if e["state"] == "advertised"}
-        self.assertEqual(advertised, measured - set(n[4:] for n in hidden_in_source()))
-        self.assertEqual(len(advertised), 139)
-
-    def test_reference_names_stay_unless_excluded_or_separate(self):
-        reference = set(EVIDENCE["reference"])
-        excluded, separate = set(EVIDENCE["excluded"]), set(EVIDENCE["separate"])
-        self.assertLessEqual(excluded | separate, reference)
-        for name in reference - excluded - separate:
-            self.assertEqual(EVIDENCE["extensions"][name]["state"], "advertised", name)
-        for name in excluded | separate:
-            self.assertNotIn(name, EVIDENCE["extensions"], name)
-
-    def test_classes_and_counts(self):
-        classes = {}
-        for name, entry in EVIDENCE["extensions"].items():
-            self.assertIn(entry["class"], EVIDENCE["classes"], name)
-            self.assertEqual(entry["state"] == "hidden", entry["class"] == "hidden", name)
-            classes.setdefault(entry["class"], set()).add(name)
+    def test_every_name_has_a_known_class_and_every_note_a_name(self):
+        names = POLICY["extensions"]
+        self.assertEqual(list(names), sorted(names))
+        self.assertEqual(set(names.values()), set(POLICY["classes"]))
+        self.assertEqual([n for n, c in names.items() if c == "reference"], REFERENCE)
+        # A name of another class that moves changes these.
         self.assertEqual(
-            {k: len(v) for k, v in classes.items()},
+            Counter(names.values()),
             {
                 "reference": 65,
                 "mesa-always-on": 48,
@@ -66,44 +72,29 @@ class GlExtensions(unittest.TestCase):
                 "hidden": 20,
             },
         )
-        self.assertFalse(classes["reference"] - set(EVIDENCE["reference"]))
-        # always-on names are visible without evidence, never counted as evidence-backed
-        for name in (
-            classes["mesa-always-on"]
-            | classes["alias"]
-            | classes["window-system"]
-            | classes["robust-context"]
-            | classes["egl-image"]
-        ):
-            self.assertNotIn(name, EVIDENCE["reference"], name)
-        for name in classes["evidence"]:
-            entry = EVIDENCE["extensions"][name]
-            piglit = entry["piglit"]
-            self.assertGreater(piglit.get("pass", 0), 0, name)
-            self.assertLessEqual(set(piglit), {"pass", "skip", "fail"}, name)
-            # a failure is advertised only as a recorded known failure with a stated decision and reason
-            known = entry.get("known_failure")
-            self.assertEqual(piglit.get("fail", 0), len(known["tests"]) if known else 0, name)
-            if known:
-                decision = known["decision"]
-                self.assertTrue(known["why"], name)
-                self.assertTrue(decision.startswith("advertise with the gap recorded"), name)
+        self.assertLessEqual(set(POLICY["notes"]), set(names))
+        self.assertFalse(set(POLICY["absent"]) & set(names))
+        for reason in (*POLICY["notes"].values(), *POLICY["absent"].values()):
+            self.assertTrue(reason)
 
-    def test_extra_names_have_a_reason_and_hidden_names_no_passing_evidence(self):
-        reference = set(EVIDENCE["reference"])
-        for name, entry in EVIDENCE["extensions"].items():
-            self.assertTrue(entry["reason"], name)
-            if name in reference:
-                continue
-            piglit = entry.get("piglit", {})
-            if entry["state"] == "hidden":
-                self.assertFalse(piglit and set(piglit) <= {"pass", "skip"}, name)
+    def test_every_known_failure_is_of_a_visible_name_and_says_what_fails(self):
+        named, unnamed = (POLICY["known_failures"][key] for key in ("named", "unnamed"))
+        # A failure that is gone leaves the file and these counts in one change.
+        self.assertEqual((sum(map(len, named.values())), len(unnamed)), (3, 10))
+        for name in (*named, *unnamed):
+            self.assertNotEqual(POLICY["extensions"][name], "hidden", name)
+        for name in named:
+            self.assertTrue(named[name] and all(named[name].values()), name)
+        self.assertTrue(all(unnamed.values()))
+        # A name visible for its passing tests has every failure named.
+        for name in unnamed:
+            self.assertEqual(POLICY["extensions"][name], "mesa-always-on", name)
 
     def test_egl_mesa_always_on_names(self):
         """The EGL names Mesa sets for every driver with no override: recorded, sorted, under the mesa-always-on
         class, the same rule as the GL always-on names (no driver code, no conformance evidence)."""
-        egl = EVIDENCE["egl"]
-        self.assertIn(egl["class"], EVIDENCE["classes"])
+        egl = POLICY["egl"]
+        self.assertIn(egl["class"], POLICY["classes"])
         self.assertEqual(egl["class"], "mesa-always-on")
         self.assertTrue(egl["rule"])
         names = egl["names"]
@@ -123,9 +114,9 @@ class GlExtensions(unittest.TestCase):
                 "EGL_NOK_texture_from_pixmap",
             },
         )
-        # EGL names are their own set: the GL ledger's names carry no API prefix, so an EGL_ one there is
+        # EGL names are their own set: the GL names carry no API prefix, so an EGL_ one there is
         # an EGL name mixed into it
-        self.assertFalse([name for name in EVIDENCE["extensions"] if name.startswith("EGL_")])
+        self.assertFalse([name for name in POLICY["extensions"] if name.startswith("EGL_")])
 
 
 if __name__ == "__main__":

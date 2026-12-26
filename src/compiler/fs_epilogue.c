@@ -42,9 +42,11 @@ int sgx535_fs_constant(struct sgx535_fs_constant *table, uint32_t *count, uint32
 }
 struct sgx535_fs_iteration sgx535_fs_use_issue(uint32_t issue, uint32_t components, uint32_t pa)
 {
-    return (struct sgx535_fs_iteration){0xfu | issue << 12 | (components - 1u) << 22 |
-                                            UINT32_C(1) << 24 | 3u << 26,
-                                        0, 0, (uint8_t)pa, (uint8_t)components};
+    return (struct sgx535_fs_iteration){.douti = 0xfu | issue << 12 | (components - 1u) << 22 |
+                                                 UINT32_C(1) << 24 | 3u << 26,
+                                        .pa = (uint8_t)pa,
+                                        .dwords = (uint8_t)components,
+                                        .varying = SGX535_FS_NO_VARYING};
 }
 
 #define NO_REG 0xffu

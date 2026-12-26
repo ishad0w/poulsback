@@ -92,10 +92,12 @@ registers, including `INTERRUPT_STATUS`, have no memory port.
 
 ### What the firmware and kernel report
 
-**Source.** The firmware tests the error set at its waits: the slice engine's event poll, the
-codec-change poll, the pending slice's resolve and the front end's RENDEC flush wait. It does not
-test it while the control stream writes registers. The bit stays set until cleared, so it shows at
-the next wait after it rose.
+**Source.** The firmware tests the error set at five waits: the slice engine's event poll, the
+codec-change poll, the pending slice's resolve, and the RENDEC flush after a token push and at the
+front end's end of slice. An error ends a flush wait early, and the next of the three polls ends the
+job. It tests it in no other wait (DMA, the shift register, a port's room or data, a RENDEC ready to
+flush, the flush of a context restore), nor while the control stream writes registers. The bit stays
+set until cleared, so it shows at the next of the five after it rose.
 
 **Source.** On the fatal path the firmware sends CMD_FAILED with the status masked to the error set,
 then HW_PANIC with reason 9 (`CTRL_E_DECODE`), info 0 and the same status, and parks.
@@ -110,8 +112,8 @@ MSVDX firmware panic reason=9 info=0x000000 status=0x04000000 ...
 | Field | Meaning |
 | --- | --- |
 | `fence` | The job's fence; one job is one picture. |
-| `irq` | The status word of the reply, masked to the error set, as the firmware saw it at its first check. It is not a fresh register read. `0x04000000` is bit 26 alone. |
-| `msg=a/b` | The kernel's feed cursor and the picture's envelope count. The kernel keeps at most 16 envelopes queued (8 when the to-MTX ring has no room for two bursts), so `a` only bounds the failing envelope: 16 means one of the first 16. |
+| `irq` | The status word of the reply. After an error of the set: that word masked to the set, as the poll that ended the job saw it, not a fresh register read. After any other failure: the whole register, read for the reply. `0x04000000` is bit 26 alone. |
+| `msg=a/b` | The kernel's feed cursor and the picture's envelope count. The kernel keeps at most 16 envelopes queued (8 in the example), so `a` only bounds the failing envelope: 16 means one of the first 16. |
 | `mtx=rd/wr` | The to-MTX ring's read and write word indices. The firmware moves `rd` when it takes an envelope, before decoding it. An MPEG-2 render envelope is 8 words. |
 | `host=rd/wr` | The to-host ring after the CMD_FAILED was read; 3 unread words are the HW_PANIC behind it. |
 

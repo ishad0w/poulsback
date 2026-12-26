@@ -56,7 +56,7 @@ struct poulsback_xv_overlay {
     uint32_t encoding_prop;
     uint64_t bt601, bt709, encoding;
     /* COLOR_RANGE (0: none), its limited-range value and the one the plane has. The kernel refuses
-     * a frame shown in full range. */
+     * a YUV frame shown in full range. */
     uint32_t range_prop;
     uint64_t limited, range;
     Bool has_bt709, last_bt709;
@@ -339,7 +339,7 @@ static int show(struct poulsback_xv_overlay *ov, const struct poulsback_overlay_
                 uint32_t crtc_id, RegionPtr clip, DrawablePtr draw, uint32_t fb, Bool pbs1,
                 Bool bt709)
 {
-    /* Limited range first: while the plane holds a frame in full range the kernel refuses every
+    /* Limited range first: while the plane holds a YUV frame in full range the kernel refuses every
      * property write, the key's included. */
     set_property(ov, ov->range_prop, &ov->range, ov->limited);
     if (!set_key(ov)) {

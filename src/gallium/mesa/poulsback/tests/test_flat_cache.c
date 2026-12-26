@@ -15,7 +15,7 @@
  * kept in a buffer of their own from the second draw on; a write of the vertex or the index buffer
  * (the entry it makes stale given up), an open map of either and a user vertex pointer; each key
  * field changed alone on a cached shape (start, bias, convention, buffer offset, element layout,
- * restart, colour inputs): computed again; colours of each size that differ in their last byte
+ * colour inputs): computed again; colours of each size that differ in their last byte
  * alone, the second of two alone, and rows that cannot be read; from its second draw on a shape
  * inside the view volume, drawn as it was prepared, and past each of its planes; shapes past row
  * 65,535; a split plan's partial slices stream their rows; the oldest entry given up at
@@ -259,8 +259,8 @@ struct outcome {
     uint32_t row_bytes;
 };
 
-/* the draws' primitive restart, colour inputs and whether a draw's plan is split (a capacity miss) */
-static bool restart, split;
+/* the draws' colour inputs and whether a draw's plan is split (a capacity miss) */
+static bool split;
 static uint32_t flat_inputs = 2u;
 
 /* One draw of START, COUNT indices (BIAS) of MODE as gpu_draw takes it; ARRAYS draws without
@@ -271,8 +271,6 @@ static void draw(struct poulsback_context *c, enum mesa_prim mode, uint32_t star
     const struct pipe_draw_info info = {.mode = mode,
                                         .index_size = arrays ? 0 : 4,
                                         .instance_count = 1,
-                                        .primitive_restart = restart,
-                                        .restart_index = restart ? 0xffffffffu : 0,
                                         .index.resource = arrays ? NULL : &ibo->base};
     const struct pipe_draw_start_count_bias d = {start, count, bias};
     const unsigned per = mesa_vertices_per_prim(u_reduced_prim(mode));
@@ -293,7 +291,7 @@ static void draw(struct poulsback_context *c, enum mesa_prim mode, uint32_t star
         struct poulsback_frame_gpu_draw g;
         memset(&g, 0, sizeof(g));
         result = poulsback_vertex_elements_prepare(c, arrays ? 0 : bias, slice.low, slice.high,
-                                                   slice.first_vertex, slice.gather,
+                                                   slice.first_vertex, slice.gather, slice.span,
                                                    slice.provoking, per,
 #ifdef POULSBACK_FLAT_ENTRIES
                                                    slice.flat,
@@ -846,9 +844,6 @@ int main(void)
         0; /* element layout: the colour input reads the position */
     changed(c, 32, 28, 0);
     elements.u.ve.element[1].src_offset = 12;
-    restart = true; /* primitive restart (no index is the restart index) */
-    changed(c, 32, 28, 0);
-    restart = false;
     flat_inputs = 3u; /* colour inputs: the position too */
     changed(c, 32, 28, 0);
     flat_inputs = 2u;

@@ -37,7 +37,7 @@ python3 -I -B tools/render-logo.py --output-dir build/logo --with-png
 ```
 
 Use integer display scales for crisp pixel edges. The geometry checks live
-with the [cube reference](../../tests/project/depth_cube_reference.py)
+with the [cube reference](cube_reference.py)
 and generator. The root [license](../../LICENSE) covers these project assets.
 The [name and logo policy](../../TRADEMARK.md) explains how to identify upstream
 and independent derivatives without implying endorsement; it preserves that

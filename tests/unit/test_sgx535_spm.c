@@ -3,7 +3,7 @@
 
 /* Partial-render register programs (docs/re/findings/partial-render.md): exact action lists for a
  * 300x300 scene
- * with depth and stencil, depth only and no planes, first and later partial
+ * with depth and stencil and with depth only, first and later partial
  * renders, DPM contexts 0 and 1, and the refusals. CPU construction only. */
 #include "sgx535_spm.h"
 #include "sgx535_zls.h"
@@ -51,12 +51,6 @@ static const struct sgx535_engine121_action client[] = {
 #define CLIENT_COUNT (sizeof(client) / sizeof(client[0]))
 #define CONTINUATION UINT32_C(0x08045670)
 
-/* The dummy stencil pair 1 MiB in: two 256 KiB buffers. */
-#define DUMMY_BASE UINT32_C(0x00f00000)
-static const struct sgx535_spm_dummy dummy = {DUMMY_BASE, DUMMY_BASE + 0x40000,
-                                              DUMMY_BASE + 0x80000};
-#define DUMMY_PAIR W(0xcb0, DUMMY_BASE), W(0x48c, 0x80040000), W(0x490, 0x80080000), W(0x480, 0x82)
-
 /* engine121's raster tail for the scene; a partial or whole-scene render has
  * it without the 0x65c and 0x658 writes. */
 #define CACHES                                                                                     \
@@ -94,8 +88,7 @@ static struct sgx535_spm_program program;
 static void te_step_and_abort(void)
 {
     static const struct sgx535_engine121_action t[] = {
-        PAUSE,  W(0x24c, 1), ACK(0x00100000), W(0x624, 7716), SET(0x218, 0x00400000),
-        RELOAD, W(0x69c, 1),
+        PAUSE, W(0x24c, 1), ACK(0x00100000), W(0x624, 7716), SET(0x218, 0x00400000), RELOAD,
     };
     static const struct sgx535_engine121_action a[] = {
         W(0x24c, 1),
@@ -144,8 +137,8 @@ static void handoff(void)
 
 static struct sgx535_spm_render render(uint32_t kind, uint32_t planes, uint32_t done)
 {
-    struct sgx535_spm_render r = {kind, client,       CLIENT_COUNT, &scene, planes,
-                                  done, CONTINUATION, dummy,        {0}};
+    struct sgx535_spm_render r = {kind,   client, CLIENT_COUNT, &scene,
+                                  planes, done,   CONTINUATION, {0}};
     return r;
 }
 
@@ -167,10 +160,6 @@ static void partial(void)
                                                              SET(0x414, 0x100), TAIL_SPM};
     static const struct sgx535_engine121_action d_later[] = {
         CLIENT, SET(0x480, 0x00600054), SET(0x414, 0x100), W(0x4c4, CONTINUATION), TAIL_SPM};
-    static const struct sgx535_engine121_action none_first[] = {CLIENT, DUMMY_PAIR,
-                                                                SET(0x414, 0x100), TAIL_SPM};
-    static const struct sgx535_engine121_action none_later[] = {
-        CLIENT, DUMMY_PAIR, SET(0x414, 0x100), W(0x4c4, CONTINUATION), TAIL_SPM};
     static const struct sgx535_engine121_action stencil[] = {CLIENT, SET(0x480, 0x82),
                                                              SET(0x414, 0x100), TAIL_SPM};
     const uint32_t ds = SGX535_SPM_DEPTH | SGX535_SPM_STENCIL;
@@ -184,10 +173,6 @@ static void partial(void)
     SAME(&program, d_first);
     build(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_DEPTH, 1);
     SAME(&program, d_later);
-    build(SGX535_SPM_RENDER_PARTIAL, 0, 0);
-    SAME(&program, none_first);
-    build(SGX535_SPM_RENDER_PARTIAL, 0, 2);
-    SAME(&program, none_later);
     build(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_STENCIL, 0);
     SAME(&program, stencil);
     /* Route E's render changes the planes as a partial render does. */
@@ -204,8 +189,6 @@ static void final(void)
         CLIENT, SET(0x480, 0x00200006), SET(0x414, 0x100), W(0x4c4, CONTINUATION), TAIL_FULL};
     static const struct sgx535_engine121_action d[] = {
         CLIENT, SET(0x480, 0x00200004), SET(0x414, 0x100), W(0x4c4, CONTINUATION), TAIL_FULL};
-    static const struct sgx535_engine121_action none[] = {CLIENT, DUMMY_PAIR, SET(0x414, 0x100),
-                                                          W(0x4c4, CONTINUATION), TAIL_FULL};
     static const struct sgx535_engine121_action own_background[] = {CLIENT, SET(0x480, 0x00200004),
                                                                     SET(0x414, 0x100), TAIL_FULL};
     struct sgx535_spm_render r = render(SGX535_SPM_RENDER_FINAL, SGX535_SPM_DEPTH, 1);
@@ -213,8 +196,6 @@ static void final(void)
     SAME(&program, ds);
     build(SGX535_SPM_RENDER_FINAL, SGX535_SPM_DEPTH, 4);
     SAME(&program, d);
-    build(SGX535_SPM_RENDER_FINAL, 0, 1);
-    SAME(&program, none);
     r.continuation = 0;
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
     SAME(&program, own_background);
@@ -314,7 +295,6 @@ static void reload(void)
                                   SGX535_SPM_DEPTH | SGX535_SPM_STENCIL,
                                   0,
                                   CONTINUATION,
-                                  dummy,
                                   {0}};
     /* The job's first partial render loads as the job asked. */
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
@@ -354,28 +334,15 @@ static void reload(void)
     SAME(&program, later);
     r.kind = SGX535_SPM_RENDER_PARTIAL;
     /* A store format 3 would become a load format 3, which is refused on the client's words: a
-     * reload of it is refused, the job's first render and the dummy pair are not. */
+     * reload of it is refused, the job's first render is not. */
     struct sgx535_engine121_action dpm_store[sizeof(mixed) / sizeof(mixed[0])];
     memcpy(dpm_store, mixed, sizeof(dpm_store));
     dpm_store[0].value = 0x004c0fd0; /* load F32Z, store format 3 */
     r.client = dpm_store;
     r.done = 1;
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_UNSUPPORTED);
-    r.planes = 0;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
-    r.planes = SGX535_SPM_DEPTH | SGX535_SPM_STENCIL;
     r.done = 0;
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
-    r.done = 2;
-    r.client = mixed;
-    /* The dummy pair (no planes) is not a reload. */
-    r.client = mixed;
-    r.client_count = sizeof(mixed) / sizeof(mixed[0]);
-    r.planes = 0;
-    r.done = 2;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
-    CHECK(program.actions[0].value == 0x00410fd0u && program.actions[1].value == A_BO &&
-          program.actions[3].value == A_BO);
 #undef MIXED
 #undef A_BO
 #undef S_BO
@@ -474,35 +441,15 @@ static void refusals(void)
         many[i] = client[1];
     r = render(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_DEPTH, 0);
     r.client = many;
-    r.client_count = SGX535_SPM_ACTIONS - 6u - SGX535_ENGINE121_RASTER_ACTIONS;
+    r.client_count = SGX535_SPM_ACTIONS - 3u - SGX535_ENGINE121_RASTER_ACTIONS;
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK &&
-          program.count == SGX535_SPM_ACTIONS - 6u);
+          program.count == SGX535_SPM_ACTIONS - 3u);
     r.client_count++;
     REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_NO_SPACE);
-    /* The dummy pair: base 1 MiB aligned, 16-byte offsets above it, inside the
-     * 28-bit window, the two buffers apart. */
+    /* A job without planes cannot be split. */
     r = render(SGX535_SPM_RENDER_PARTIAL, 0, 0);
-    r.dummy.base += 0x1000u;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_RANGE);
-    r = render(SGX535_SPM_RENDER_PARTIAL, 0, 0);
-    r.dummy.load = DUMMY_BASE - 0x40000u;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_RANGE);
-    r = render(SGX535_SPM_RENDER_PARTIAL, 0, 0);
-    r.dummy.store += 8u;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_RANGE);
-    r = render(SGX535_SPM_RENDER_PARTIAL, 0, 0);
-    r.dummy.store = r.dummy.load + 0x3fff0u;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_RANGE);
-    r = render(SGX535_SPM_RENDER_PARTIAL, 0, 0);
-    r.dummy.store = DUMMY_BASE + 0x0ffc0000u + 0x10u;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_RANGE);
-    r.dummy.store = DUMMY_BASE + 0x0ffc0000u; /* the last that fits */
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK &&
-          program.actions[CLIENT_COUNT + 2].value == 0x8ffc0000u);
-    /* With planes the pair is not looked at. */
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_INVALID);
     r = render(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_DEPTH, 0);
-    r.dummy.base = 1;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
     /* engine121's own refusal of the scene passes through. */
     small.allocation_bytes = 0x1000;
     r.scene = &small;
@@ -655,7 +602,7 @@ static void mask_scratch(void)
 {
 #define M UINT32_C(0x02200000)
 #define MS UINT32_C(0x02290000)
-#define MSE (MS | SGX535_SPM_DUMMY_ENABLE)
+#define MSE (MS | SGX535_SPM_STENCIL_BASE_ENABLE)
     static const struct sgx535_engine121_action first[] = {
         W(0x480, 0x004113d0), W(0x484, DEPTH_BO),
         W(0x488, M),          W(0x48c, DEPTH_BO),
@@ -725,7 +672,6 @@ static void mask_scratch(void)
                                   SGX535_SPM_DEPTH | SGX535_SPM_STENCIL,
                                   0,
                                   CONTINUATION,
-                                  dummy,
                                   {1, M, MS}};
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
     SAME(&program, first);
@@ -766,25 +712,20 @@ static void mask_scratch(void)
     r.mask.on = 0, r.mask.depth = r.mask.stencil = 0;
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
     CHECK(program.actions[0].value == 0x004a13d0u && program.actions[1].value == DEPTH_BO);
-    /* The dummy pair (no planes) never takes the scratch. */
     r = (struct sgx535_spm_render){SGX535_SPM_RENDER_PARTIAL,
                                    client,
                                    CLIENT_COUNT,
                                    &scene,
-                                   0,
+                                   SGX535_SPM_DEPTH | SGX535_SPM_STENCIL,
                                    1,
                                    CONTINUATION,
-                                   dummy,
                                    {1, M, MS}};
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
-    CHECK(program.actions[0].value == 0x004513d0u && program.actions[2].value == DEPTH_BO);
     /* Refused: a base outside the 256 MiB window or unaligned, bases without ON, ON above 1. */
-    r.planes = SGX535_SPM_DEPTH | SGX535_SPM_STENCIL;
     r.mask.depth = UINT32_C(0x10000000);
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_RANGE);
     r.mask.depth = M + 8u;
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_RANGE);
-    r.mask.depth = M, r.mask.stencil = MS | SGX535_SPM_DUMMY_ENABLE;
+    r.mask.depth = M, r.mask.stencil = MS | SGX535_SPM_STENCIL_BASE_ENABLE;
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_RANGE);
     r.mask.stencil = MS, r.mask.on = 0;
     CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_INVALID);
@@ -819,7 +760,6 @@ static void tiled_bits(void)
                     SGX535_SPM_DEPTH | SGX535_SPM_STENCIL,
                     done,
                     CONTINUATION,
-                    dummy,
                     {mask, mask ? UINT32_C(0x02200000) : 0, mask ? UINT32_C(0x02290000) : 0}};
                 if (kinds[k] == SGX535_SPM_RENDER_FINAL && !done)
                     continue; /* a final render follows a partial one */

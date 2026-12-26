@@ -14,8 +14,9 @@ struct layout {
     enum msvdx_direction direction;
 };
 static const struct layout layouts[] = {
-    {MSVDX_RENDER_ID, 32, MSVDX_HOST_TO_MTX},          {MSVDX_COMPLETED_ID, 12, MSVDX_MTX_TO_HOST},
-    {MSVDX_DEBLOCK_REQUIRED_ID, 8, MSVDX_MTX_TO_HOST}, {MSVDX_FAILED_ID, 12, MSVDX_MTX_TO_HOST},
+    {MSVDX_RENDER_ID, 32, MSVDX_HOST_TO_MTX},
+    {MSVDX_COMPLETED_ID, 12, MSVDX_MTX_TO_HOST},
+    {MSVDX_FAILED_ID, 12, MSVDX_MTX_TO_HOST},
     {MSVDX_PANIC_ID, 12, MSVDX_MTX_TO_HOST},
 };
 
@@ -75,21 +76,18 @@ enum msvdx_status msvdx_message_encode(const struct msvdx_message *message,
             r->buffer_size_high & MSVDX_BUFFER_SIZE_MASK)
             return MSVDX_RANGE;
         put16(e + 2, (uint32_t)r->buffer_size | r->buffer_size_high);
-        put32(e + 4, r->mmu_ptd);
+        put32(e + MSVDX_RENDER_OFFSET_PTD, r->mmu_ptd);
         put32(e + 8, r->lldma_address);
-        put32(e + 12, r->context);
-        put32(e + 16, r->fence_value);
+        put32(e + MSVDX_RENDER_OFFSET_CONTEXT, r->context);
+        put32(e + MSVDX_RENDER_OFFSET_FENCE, r->fence_value);
         put32(e + 20, r->operating_mode);
         put16(e + 24, r->first_mb);
         put16(e + 26, r->last_mb);
-        put32(e + 28, r->flags);
+        put32(e + MSVDX_RENDER_OFFSET_FLAGS, r->flags);
     } else if (l->id == MSVDX_COMPLETED_ID) {
         put16(e + 2, message->payload.completed.header);
         put32(e + 4, message->payload.completed.fence_value);
         put32(e + 8, message->payload.completed.flags);
-    } else if (l->id == MSVDX_DEBLOCK_REQUIRED_ID) {
-        put16(e + 2, message->payload.deblock.header);
-        put32(e + 4, message->payload.deblock.context);
     } else {
         put16(e + 2, message->payload.failed.flags);
         put32(e + 4, message->payload.failed.fence_value);
@@ -123,21 +121,18 @@ enum msvdx_status msvdx_message_decode(const uint8_t *input, size_t bytes,
         uint16_t size = le16(input + 2);
         r->buffer_size = size & MSVDX_BUFFER_SIZE_MASK;
         r->buffer_size_high = size & ~MSVDX_BUFFER_SIZE_MASK & 0xffffu;
-        r->mmu_ptd = le32(input + 4);
+        r->mmu_ptd = le32(input + MSVDX_RENDER_OFFSET_PTD);
         r->lldma_address = le32(input + 8);
-        r->context = le32(input + 12);
-        r->fence_value = le32(input + 16);
+        r->context = le32(input + MSVDX_RENDER_OFFSET_CONTEXT);
+        r->fence_value = le32(input + MSVDX_RENDER_OFFSET_FENCE);
         r->operating_mode = le32(input + 20);
         r->first_mb = le16(input + 24);
         r->last_mb = le16(input + 26);
-        r->flags = le32(input + 28);
+        r->flags = le32(input + MSVDX_RENDER_OFFSET_FLAGS);
     } else if (l->id == MSVDX_COMPLETED_ID) {
         m.payload.completed.header = le16(input + 2);
         m.payload.completed.fence_value = le32(input + 4);
         m.payload.completed.flags = le32(input + 8);
-    } else if (l->id == MSVDX_DEBLOCK_REQUIRED_ID) {
-        m.payload.deblock.header = le16(input + 2);
-        m.payload.deblock.context = le32(input + 4);
     } else {
         m.payload.failed.flags = le16(input + 2);
         m.payload.failed.fence_value = le32(input + 4);
@@ -147,14 +142,15 @@ enum msvdx_status msvdx_message_decode(const uint8_t *input, size_t bytes,
     return MSVDX_OK;
 }
 
-void msvdx_proto_stamp_renders(uint8_t *renders, uint32_t count, uint32_t ptd, uint32_t fence,
-                               bool invalidate_first)
+void msvdx_proto_stamp_renders(uint8_t *renders, uint32_t count, uint32_t ptd, uint32_t context,
+                               uint32_t fence)
 {
     uint32_t i;
     for (i = 0; i < count; ++i) {
         uint8_t *r = renders + (size_t)i * MSVDX_RENDER_BYTES;
-        put32(r + 4, i == 0 && invalidate_first ? ptd | MSVDX_PTD_INVALIDATE : ptd);
-        put32(r + 16, fence);
+        put32(r + MSVDX_RENDER_OFFSET_PTD, ptd);
+        put32(r + MSVDX_RENDER_OFFSET_CONTEXT, context);
+        put32(r + MSVDX_RENDER_OFFSET_FENCE, fence);
     }
 }
 
@@ -206,8 +202,7 @@ enum msvdx_status msvdx_proto_classify_reply(const uint8_t *input, size_t bytes,
     id = input[1];
     r.message_id = id;
     r.size_bytes = (uint8_t)bytes;
-    if (id == MSVDX_COMPLETED_ID || id == MSVDX_DEBLOCK_REQUIRED_ID || id == MSVDX_FAILED_ID ||
-        id == MSVDX_PANIC_ID) {
+    if (id == MSVDX_COMPLETED_ID || id == MSVDX_FAILED_ID || id == MSVDX_PANIC_ID) {
         s = msvdx_message_decode(input, bytes, MSVDX_MTX_TO_HOST, &m);
         if (s != MSVDX_OK)
             return s;
@@ -216,24 +211,12 @@ enum msvdx_status msvdx_proto_classify_reply(const uint8_t *input, size_t bytes,
             r.header = m.payload.completed.header;
             r.fence_value = m.payload.completed.fence_value;
             r.status_flags = m.payload.completed.flags;
-        } else if (id == MSVDX_DEBLOCK_REQUIRED_ID) {
-            r.kind = MSVDX_REPLY_DEBLOCK_REQUIRED;
-            r.header = m.payload.deblock.header;
-            r.status_flags = m.payload.deblock.context;
         } else {
             r.kind = id == MSVDX_FAILED_ID ? MSVDX_REPLY_FAILED : MSVDX_REPLY_PANIC;
             r.header = m.payload.failed.flags;
             r.fence_value = m.payload.failed.fence_value;
             r.status_flags = m.payload.failed.irq_status;
         }
-    } else if (id == MSVDX_TEST_RESPONSE_ID || id == MSVDX_TEST1_ID || id == MSVDX_TEST2_ID) {
-        r.kind = MSVDX_REPLY_TEST;
-        r.header = le16(input + 2);
-        if (bytes >= 8u)
-            r.status_flags = le32(input + 4);
-    } else if (id == MSVDX_ACK_ID) {
-        r.kind = MSVDX_REPLY_ACK;
-        r.header = le16(input + 2);
     } else if (id == MSVDX_UNSUPPORTED_ID) {
         r.kind = MSVDX_REPLY_UNSUPPORTED;
         r.header = le16(input + 2);

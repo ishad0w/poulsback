@@ -51,7 +51,7 @@ static inline void *kvmalloc_array(size_t n, size_t size, unsigned gfp)
 {
     if (mock_fail(&mock_kv_fault))
         return NULL;
-    return kvcalloc(n, size, gfp);
+    return mock_fill(kvcalloc(n, size, gfp), n * size, gfp);
 }
 
 static int atomic_inc_return(atomic_t *v)
@@ -126,7 +126,7 @@ static struct dma_fence *mock_fence(void)
 /* Reservations: one fence slot reserved per BO and lock, then the job's.
  * `held` are fences another engine left on the BO (the test's, never put by
  * the mocks), which the implicit dependencies below wait for. */
-enum dma_resv_usage { DMA_RESV_USAGE_WRITE, DMA_RESV_USAGE_READ };
+enum dma_resv_usage { DMA_RESV_USAGE_KERNEL, DMA_RESV_USAGE_WRITE, DMA_RESV_USAGE_READ };
 struct dma_resv {
     bool locked;
     unsigned reserved, fences;
@@ -206,6 +206,7 @@ struct drm_sched_job {
     struct drm_sched_entity *entity;
     struct drm_sched_fence *s_fence;
     unsigned dependencies;
+    struct dma_fence *dependency; /* the last one: compared, never followed */
     bool armed;
 };
 static unsigned mock_jobs_inited, mock_jobs_pushed;
@@ -238,8 +239,10 @@ static int drm_sched_job_add_dependency(struct drm_sched_job *job, struct dma_fe
 {
     int ret = mock_fail(&mock_dep_fault);
     dma_fence_put(f); /* consumed on success and failure */
-    if (!ret)
+    if (!ret) {
         job->dependencies++;
+        job->dependency = f;
+    }
     return ret;
 }
 /* The fences the last calls made jobs wait for, in order; the test resets it.
@@ -303,7 +306,7 @@ static int drm_syncobj_find_fence(struct drm_file *file, u32 handle, u64 point, 
         return -ENOENT;
     if (!mock_syncobjs[handle].fence)
         return -EINVAL;
-    *fence = dma_fence_get(mock_syncobjs[1].fence);
+    *fence = dma_fence_get(mock_syncobjs[handle].fence);
     return 0;
 }
 static void drm_syncobj_replace_fence(struct drm_syncobj *s, struct dma_fence *f)

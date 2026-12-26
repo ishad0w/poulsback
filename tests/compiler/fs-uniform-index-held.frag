@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-// 42 values held across a loop that reads an array of 26 vec4, in a quad program. With selects over
-// the array the registers do not fit without a spill; the fetches fit, and are taken before a spill
-// is searched for.
+// 42 values held across a loop that reads an array of 26 vec4, in a quad program: fetches,
+// which leave the registers that the array itself would take.
 // instructions-at-most 158
 uniform sampler2D s;
 uniform int count;

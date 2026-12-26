@@ -13,6 +13,7 @@
 #include "poulsback_render.h"
 #include "../../include/uapi/poulsback/poulsback_bo_uapi.h"
 #include "../../include/uapi/poulsback/poulsback_exec_uapi.h"
+#include "dix.h"
 #include "exa.h"
 #include "fb.h"
 #include "fbrop.h"
@@ -389,9 +390,9 @@ Bool poulsback_exa_queued(const struct poulsback_pixmap *priv)
 }
 
 /* The dma-buf is X's only way to wait for a BO's jobs (the UAPI has no wait by handle), so a BO has
- * one before a job that names it is submitted. X's own BO gives it back once found idle.
- * Nothing looks for idle BOs, so a drawn pixmap keeps its fd until X next touches or frees it. On an error (EMFILE) the job must not reach the GPU: the
- * caller draws it on the CPU. */
+ * one before a job that names it is submitted. X's own BO gives it back once found idle. Nothing
+ * looks for idle BOs, so a drawn pixmap keeps its fd until X next touches or frees it. On an error
+ * (EMFILE) the job must not reach the GPU: the caller draws it on the CPU. */
 int poulsback_exa_export(struct poulsback *pb, struct poulsback_pixmap *priv)
 {
     if (priv->fd >= 0 ||
@@ -1017,7 +1018,7 @@ Bool poulsback_exa_demote_scanout(struct poulsback *pb, PixmapPtr pixmap, uint32
         w->fd = -1;
     if (!w || !w->map || w->flags || w->fd < 0 || wb->devKind != pixmap->devKind || !twod(wb)) {
         if (wb)
-            screen->DestroyPixmap(wb);
+            dixDestroyPixmap(wb, 0);
         return FALSE;
     }
     copy_job(pb, pixmap, wb, 0, 0, pixmap->drawable.width, pixmap->drawable.height);
@@ -1029,7 +1030,7 @@ Bool poulsback_exa_demote_scanout(struct poulsback *pb, PixmapPtr pixmap, uint32
     w->map = NULL; /* its BO is the pixmap's now */
     w->fd = -1;
     w->pending = FALSE;
-    screen->DestroyPixmap(wb);
+    dixDestroyPixmap(wb, 0);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const uint64_t us =
         (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000u + (uint64_t)((t1.tv_nsec - t0.tv_nsec) / 1000);
@@ -1075,7 +1076,7 @@ static Bool DownloadFromScreen(PixmapPtr pixmap, int x, int y, int w, int h, cha
                         staging->drawable.depth != pixmap->drawable.depth)) {
             int width = max(staging->drawable.width, w);
             int height = max(staging->drawable.height, rows);
-            screen->DestroyPixmap(staging);
+            dixDestroyPixmap(staging, 0);
             staging_priv = NULL; /* freed with the pixmap */
             staging = screen->CreatePixmap(screen, width, height, pixmap->drawable.depth, 0);
         } else if (!staging) {
@@ -1084,7 +1085,7 @@ static Bool DownloadFromScreen(PixmapPtr pixmap, int x, int y, int w, int h, cha
         staged = NULL;
         if (staging && !twod(staging)) {
             /* No 2D BO this time: the next request tries again. */
-            screen->DestroyPixmap(staging);
+            dixDestroyPixmap(staging, 0);
             staging = NULL;
         }
         if (!staging)
@@ -1445,18 +1446,14 @@ Bool poulsback_exa_wrap_front(ScreenPtr screen, PixmapPtr pixmap,
     return TRUE;
 }
 
-/* For a front's pixmap that X frees without EXA's DestroyPixmap (the screen's and a rotation's
- * shadow at CloseScreen). The dma-buf its jobs gave it would keep the front's BO alive past
- * poulsback_front_release. No open job may name it: call after poulsback_exa_close_screen. PRIV may
- * be NULL. */
-void poulsback_exa_free_wrapped(struct poulsback_pixmap *priv)
+/* The record of a front's pixmap once X has freed EXA's privates, so that no EXA call can find it
+ * (the screen's and the shadows' as the screen closes). It goes as in EXA's own DestroyPixmap: the
+ * open job that names it is sent first, and the dma-buf its jobs gave it goes too, which would keep
+ * the front's BO alive past poulsback_front_release. The BO stays the front's. PRIV may be NULL. */
+void poulsback_exa_free_wrapped(ScreenPtr screen, struct poulsback_pixmap *priv)
 {
-    if (!priv)
-        return;
-    if (priv->fd >= 0)
-        close(priv->fd);
-    free(priv->sys);
-    free(priv);
+    if (priv)
+        DestroyPixmap(screen, priv);
 }
 
 /* The replaced BO's dma-buf and handle reference stay with that BO. */
@@ -1553,7 +1550,7 @@ void poulsback_exa_close_screen(ScreenPtr screen, struct poulsback *pb)
     staging = NULL;
     staging_priv = NULL;
     staged = NULL;
-    poulsback_exa_free_wrapped(front_priv);
+    poulsback_exa_free_wrapped(screen, front_priv);
     front_priv = NULL;
     DeleteCallback(&FlushCallback, flush_callback, pb);
     screen->BlockHandler = pb->block_handler;

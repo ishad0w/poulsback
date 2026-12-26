@@ -156,7 +156,7 @@ Vertex input DMA counts the words in a burst, while DMS and attribute
 allocation cover the reserved PRIMARY extent. The current multi-input
 path coalesces contiguous input slots when the packed layout allows it (S).
 [HW-PDS-002](../register.md#hw-pds-002--vertex-dma) and
-[vertex packet fixture](../../../tests/unit/test_sgx535_window_mesh.c)
+[vertex PDS fixture](../../../tests/unit/test_sgx535_vertex_pds.c)
 
 ## How we know this
 

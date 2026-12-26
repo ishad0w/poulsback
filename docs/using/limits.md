@@ -82,6 +82,18 @@ the log, so that an application which ends on a failed link (glamor) keeps runni
 `GL_DEBUG_OUTPUT` on, the application gets the reason as a
 [debug message](../development/diagnostics.md) too.
 
+Some state of OpenGL 2.1 has no GPU path either. Its draws are skipped and named in the same way,
+never drawn differently. The table has the common cases; the guide lists every refusal of
+[polygon modes](../internals/mesa/draw-state.md#refusals) and describes those of
+[vertex texture reads](../internals/mesa/resources.md#vertex-texture-reads):
+
+| State | Draws that are skipped |
+| --- | --- |
+| `GL_LINE_STIPPLE` | Every line, and polygons in polygon mode `GL_LINE`. |
+| Polygon mode `GL_LINE` or `GL_POINT` | With polygon stipple or user clip planes. `GL_LINE` also with edge flags given per vertex on strips and fans. `GL_POINT` also with edge flags given per vertex, with a point size written by the program, with point sprite coordinates, and on `GL_POLYGON` primitives. |
+| Different polygon modes for front and back faces, neither culled | With a stencil test, with `glFrontFace(GL_CW)`, into a framebuffer object, or with edge flags given per vertex. `GL_FILL` beside `GL_LINE` also with polygon offset on for both modes (it draws with the offset on for one of them), and on `GL_POLYGON` primitives unless the offset is on for exactly one. `GL_POINT` beside another mode also with polygon offset on for either mode or for `GL_FILL`, with a point size or line width other than 1, and on strips, fans and `GL_POLYGON` primitives. |
+| Textures in a vertex shader | Every read of a rectangle texture, except at a constant coordinate of zero; sRGB cube maps and 3D textures under a linear filter; sRGB 1D and 2D textures with seven or more mipmap levels (a side of 64 or more; fewer in a longer program) under `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR`; mipmapped 1D and 2D textures with a side that is not a power of two, under most mipmap filters other than `GL_NEAREST_MIPMAP_NEAREST`; and most reads that [a fragment shader is refused](#texture-forms-not-supported-yet). |
+
 A program that takes derivatives (`dFdx`, `dFdy`, `fwidth`) draws filled triangles, also with
 blending, a depth test or a stencil test that writes nothing. Its draws are skipped and named for
 points, lines and polygon mode `GL_LINE` or `GL_POINT`, with an alpha test, a logic op, a partial
@@ -96,6 +108,15 @@ condition).
 The same happens to a fragment program that indexes an array of samplers with a uniform: its draws
 are skipped and named (`texture source`). A constant index draws.
 
+An application that links a GLSL program after `glTransformFeedbackVaryings`, although the driver
+does not offer transform feedback, loses its GL context for good: the link succeeds, but nothing is
+drawn from then on, and the next read answers `GL_OUT_OF_MEMORY`.
+
+An image of an imported R8, RG8 or 16-bit RGB dma-buf is sampled only: draws into it and clears of
+it are skipped. The same holds for a 32-bit RGB one of up to 2048 pixels a side whose rows are
+longer than its width needs (padded to 32 pixels)
+([plain 2D images](../internals/mesa/resources.md#plain-2d-images)).
+
 KDE Plasma's pie charts (KQuickCharts) take a derivative inside a loop, which the GPU path does not
 run: the ring that counts down at a notification's close button and the pies of the system monitor
 are not drawn (`derivatives`). The rest of the desktop is.
@@ -106,13 +127,16 @@ draw over a whole 1024 x 600 screen takes about 0.3 s of the GPU's time (compute
 measured), one over 300 x 200 pixels about 0.03 s; each further box adds as much. The program itself
 draws where no variant does: eight boxes or more, six or seven with a texture that the shader
 filters or whose coordinate it maps (and from then on that number with any texture), more than four
-different numbers at once, or a number's first frame. It runs about 294 instructions a pixel for
-each box, and a draw over a large area can pass its [loop cap](#loop-caps): with eight boxes from
-about 150,000 pixels on. The boxes left over then do not clip.
+different numbers at once, or the first frame of any number but the program's first. It runs about
+294 instructions a pixel for each box, and a draw over a large area can pass its
+[loop cap](#loop-caps): with eight boxes from about 150,000 pixels on. The boxes left over then do
+not clip.
 
 A draw from a buffer that another thread of the program has mapped waits for the unmap, up to 2 s.
 If the buffer is still mapped then, or the drawing thread itself has it mapped, the program can lose
-its GL context for good: its later drawing fails until it is started again.
+its GL context for good: its later drawing fails until it is started again. A buffer copy
+(`glCopyBufferSubData`) waits in the same way; if the buffer stays mapped, the copy is skipped with a
+line on stderr and the context goes on.
 
 A fragment program with more than 64 live scalar temporaries (16 vec4 values) runs only through
 a spill to memory. A texture read the shader core finishes itself cannot take that spill (for
@@ -232,7 +256,7 @@ The driver supports suspend to RAM (S3) and hibernation (suspend to disk) on the
 [machines](../internals/kernel/execution.md#accepted-machines-and-states).
 
 On Oak Trail both are enabled on every board whose power ports the driver could read and check at
-load, and suspend is qualified only on the
+load and whose graphics memory is laid out as on the Q550, and suspend is qualified only on the
 [Fujitsu STYLISTIC Q550](../devices/tablets/fujitsu-stylistic-q550.md#sleep-and-power)
 ([what to report](troubleshooting.md#system-sleep-on-oak-trail)).
 
@@ -304,7 +328,7 @@ the display when sleep began, and the next attempt usually works.
 | --- | --- | --- |
 | `held`, `engine`, `video`, `display` | An earlier GPU, video or display error in this boot left the hardware held: its state is unknown, so the driver keeps its memory and will not power it down ([HOLD](../architecture/lifetime.md)). | A reboot. Save the first error for a report ([troubleshooting](troubleshooting.md#collect-logs-for-a-report)). |
 | `s2idle`, `state` | The system selected suspend-to-idle (s2idle) or another sleep state than deep suspend (S3). The driver supports only S3 and hibernation. | [Select deep suspend](#select-deep-suspend). |
-| `board` | An Oak Trail board whose power ports the driver could not read at load. | Nothing on this board yet; please [report it](troubleshooting.md#system-sleep-on-oak-trail). |
+| `board` | An Oak Trail board whose power ports the driver could not read at load, or whose graphics memory is laid out in a way the driver cannot suspend. | Nothing on this board yet; please [report it](troubleshooting.md#system-sleep-on-oak-trail). |
 | `busy` | A client's image was still on a display plane, or the GPU had more than 10 seconds of work queued, when sleep began. | Usually the next attempt; it is not kept. If it repeats, close the program that keeps the GPU busy. If every attempt is refused and the text consoles stay blank, the session most likely started over a graphical boot splash: remove `splash` from the [kernel command line](install.md#boot-and-check-the-stack) and reboot. |
 | `hdmi` | The HDMI output is lit on Oak Trail. | Turn it off first; the next attempt then suspends. |
 
@@ -394,7 +418,7 @@ How each kind is read:
 | RGBA16F or RGBA32F as a colour attachment | The framebuffer: `GL_FRAMEBUFFER_UNSUPPORTED`, since the pixel back end has no float output mode | `GL_RGBA8` as the colour attachment |
 | RGBA32F | Reads with a linear or mipmap filter, or from a base level above 0. OpenGL ES and WebGL do not advertise `OES_texture_float_linear`: there a linear filter makes the texture incomplete, as the specification requires | `GL_NEAREST` for both filters; on a 1D, 2D or rectangle texture also `GL_LINEAR` for both (desktop OpenGL) |
 | sRGB | Reads with different filters or a mipmap filter, or from a base level above 0; cube maps and 3D textures also with any linear filter; every 3D texture with a side that is not a power of two | `GL_NEAREST` for both filters, except on that 3D texture; on a 1D, 2D or rectangle texture also `GL_LINEAR` for both |
-| Depth | Reads with different filters, `GL_CLAMP` or `GL_CLAMP_TO_BORDER`; a linear filter on a 1D texture; some reads of a mipmapped texture | Equal filters with `GL_CLAMP_TO_EDGE`, on a 2D or rectangle texture with one level |
+| Depth | Reads with different filters, with `GL_CLAMP` and a linear filter, or with `GL_CLAMP_TO_BORDER`; a linear filter on a 1D texture; some reads of a mipmapped texture | Equal filters with `GL_CLAMP_TO_EDGE`, on a 2D or rectangle texture with one level |
 | Cube map, power-of-two side | Reads from a base level above 0, or with a minimum LOD of 1 or more | Every filter |
 | Cube map, other side | Reads with different filters or a mipmap filter, or from a base level above 0 | Equal filters |
 | 3D, a side not a power of two | Reads with different filters or a mipmap filter, or with a LOD or bias argument | Equal filters |
@@ -412,6 +436,7 @@ How each kind is read:
 | Can several looped draws in one large depth+stencil frame pass the GPU's 2 s job limit? | No: they split into jobs. Frames up to about 1620 x 1620 (the 20 MiB split scratch) keep exact depth; larger ones round their depth to 24 bits at each split ([splits and depth precision](../internals/compiler/index.md#splits-and-depth-precision)). |
 | Which output is connected on this board? | [Devices](../devices/index.md) and [display hardware](../hardware/display.md). |
 | Can X11 turn an output by 90 or 270 degrees, mirror it or scale it (`xrandr --rotate left`, `--reflect`, `--scale`)? | No: RandR offers 0 degrees, and 180 for an output that shows the whole desktop, and refuses a transform, because neither the display plane nor the DDX's shadow framebuffer does more ([rotation](../internals/xorg.md#rotation)). |
+| Can another program change the screen's mode while X or a compositor sleeps on another terminal? | Not always: the sleeping server's images can still be mapped, and the driver then refuses (`EBUSY`) a program that shows a plain (dumb) framebuffer or sets another mode with one. End the sleeping server first ([finish before a legacy change](../internals/kernel/display.md#static-source-and-cache-custody)). |
 | Does the driver decode this profile? | [Reported codecs and observed output](../internals/video/va-driver.md#reported-codecs-and-observed-output). |
 | Why does a video show a brief wrong block, or play in software? | [Known decode limits](playback.md#what-plays-in-hardware-and-known-limits). |
 | Why do GStreamer players decode in hardware, and how do I turn that off? | The `gstreamer-va` [environment set](environment.md) (on by default) lets GStreamer's `va` plugin use the driver; `poulsback-env disable --user gstreamer-va` turns it off for you. On X11 GStreamer copies the decoded frames and stays below 30 fps at 1080p; Weston with `waylandsink` plays at full rate ([GStreamer](playback.md#gstreamer-with-the-va-plugin)). |

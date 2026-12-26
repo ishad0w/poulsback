@@ -16,6 +16,10 @@
  * - check_flip refuses when any enabled CRTC is rotated by a shadow or extended (off position 0, in
  *   another size than the screen, or showing its own shadow), each counted under its reason in the
  *   exit line; a DPMS-off CRTC is flipped too.
+ * - References: the driver holds one on the pixmap of Present's flip in flight and of the last one
+ *   done, takes none for a refused flip and drops each once, at the event that replaces the pixmap.
+ *   When the server ends with that event unread, Present's drop at CloseScreen is not the last one:
+ *   EXA's privates are gone by then, and the server aborts in the last drop.
  * - Re-entry: a notification the server answers with an unflip (whose mode set settles, reading
  *   the fd inside the handler) or a flip, while the outer read still has an event to dispatch.
  * - One CRTC: as before (one flip, one event, one notification).
@@ -78,9 +82,11 @@ static xf86CrtcFuncsRec crtc_funcs;
 struct mock_pixmap {
     PixmapRec pixmap;
     uint32_t fb[POULSBACK_PIPES];
-    int base, destroys;
+    int base, destroys, released, freed;
 };
-static struct mock_pixmap client;
+static struct mock_pixmap client, second;
+/* X has freed EXA's privates (dixFreeScreenSpecificPrivates). */
+static Bool privates_gone;
 static int refuse_scanout_pipe = -1, flushes, set_modes, polls;
 /* poll latches every pending flip (a pipe in stuck never sends its event), or one per call. */
 static Bool poll_latches_one;
@@ -92,6 +98,14 @@ static uint64_t notified_id, notified_ust, notified_msc;
 /* What the server does inside present_event_notify, as Present's flip_notify (an unflip) or
  * flip_try_ready (the next flip) do; reset after one call. */
 static void (*on_notify)(uint64_t event_id);
+
+/* Present's own references and events, for the tests that flip through it (present_*): the pixmap
+ * on the screen, the one of the flip in flight, and whether that flip is aborted. */
+static struct {
+    struct mock_pixmap *shown, *pending;
+    uint64_t next_id, flip_id, unflip_id;
+    Bool abort;
+} server;
 
 /* Vblank events the driver queued: their pipe and signal, latched when due. */
 struct mock_vblank {
@@ -120,6 +134,9 @@ static void reset_model(int ncrtc)
     memset(private_crtc, 0, sizeof(private_crtc));
     memset(model_crtc, 0, sizeof(model_crtc));
     memset(&client, 0, sizeof(client));
+    memset(&second, 0, sizeof(second));
+    memset(&server, 0, sizeof(server));
+    privates_gone = FALSE;
     xorg_list_init(&model_pb.vblanks);
     model_pb.accel = TRUE;
     model_pb.width = 1024;
@@ -150,6 +167,8 @@ static void reset_model(int ncrtc)
     client.pixmap.drawable.pScreen = &model_screen;
     client.pixmap.refcnt = 1;
     client.base = 100;
+    second = client;
+    second.base = 200;
     memset(vblanks, 0, sizeof(vblanks));
     refuse_scanout_pipe = stuck = -1;
     flushes = set_modes = polls = notifies = 0;
@@ -275,7 +294,7 @@ uint32_t poulsback_pixmap_scanout(void *crtc, PixmapPtr pixmap)
 {
     struct mock_pixmap *m = (struct mock_pixmap *)pixmap;
     const int pipe = pipe_index(crtc);
-    CHECK(m == &client);
+    CHECK(m == &client || m == &second);
     if (pipe == refuse_scanout_pipe)
         return 0;
     if (!m->fb[pipe])
@@ -311,27 +330,83 @@ static Bool mock_set_mode_major(xf86CrtcPtr crtc, DisplayModePtr mode, Rotation 
 }
 static xf86CrtcFuncsRec crtc_funcs = {.set_mode_major = mock_set_mode_major};
 
+/* The server or its client drops the reference, not the driver. */
+static Bool server_drops;
+/* The driver's is the only reference left: the orphan of a client that is gone. */
+static Bool driver_drops_last;
+
+void exa_pixmap_destroyed(PixmapPtr pixmap)
+{
+    ((struct mock_pixmap *)pixmap)->released++;
+}
+
 static Bool mock_destroy_pixmap(PixmapPtr pixmap)
 {
     struct mock_pixmap *m = (struct mock_pixmap *)pixmap;
-    CHECK(m == &client && pixmap->refcnt > 0);
-    pixmap->refcnt--;
+    CHECK((m == &client || m == &second) && pixmap->refcnt > 0);
+    /* The driver's references go before Present's, which frees the pixmap. */
+    CHECK(pixmap->refcnt > 1 || server_drops || driver_drops_last);
+    /* The last drop looks up EXA's private of the pixmap. */
+    CHECK(pixmap->refcnt > 1 || !privates_gone);
+    m->freed += !--pixmap->refcnt;
+    CHECK(m->released == m->freed);
     m->destroys++;
     return TRUE;
 }
 static ScreenRec model_screen = {.DestroyPixmap = mock_destroy_pixmap};
 static ScrnInfoRec model_scrn = {.driverPrivate = &model_pb, .pScreen = &model_screen};
 
+static void server_drop(struct mock_pixmap *m)
+{
+    server_drops = TRUE;
+    dixDestroyPixmap(&m->pixmap, 0);
+    server_drops = FALSE;
+}
+
+static void present_unflip(void)
+{
+    CHECK(!server.pending && !server.unflip_id);
+    server.unflip_id = ++server.next_id;
+    unflip(&model_screen, server.unflip_id);
+}
+
+/* The pixmap on the screen is idle: Present's reference goes. */
+static void present_idle(void)
+{
+    if (server.shown)
+        server_drop(server.shown);
+    server.shown = NULL;
+}
+
+static void present_done(uint64_t event_id)
+{
+    if (event_id == server.unflip_id) {
+        server.unflip_id = 0;
+        present_idle();
+        return;
+    }
+    CHECK(server.pending && event_id == server.flip_id);
+    present_idle();
+    server.shown = server.pending;
+    server.pending = NULL;
+    if (server.abort) {
+        server.abort = FALSE;
+        present_unflip();
+    }
+}
+
 void present_event_notify(uint64_t event_id, uint64_t ust, uint64_t msc)
 {
-    void (*server)(uint64_t) = on_notify;
+    void (*answer)(uint64_t) = on_notify;
     notifies++;
     notified_id = event_id;
     notified_ust = ust;
     notified_msc = msc;
     on_notify = NULL;
-    if (server)
-        server(event_id);
+    if (server.next_id)
+        present_done(event_id);
+    if (answer)
+        answer(event_id);
 }
 
 xf86CrtcConfigPtr XF86_CRTC_CONFIG_PTR(ScrnInfoPtr s)
@@ -406,7 +481,7 @@ static void test_clone_flip(void)
         CHECK(notifies == 1 && notified_id == 7 && !model_pb.flip.pending);
         /* The reference CRTC's (pipe A's) time and msc, not the last event's. */
         CHECK(notified_msc == 101 && notified_ust == 7000000u + 101);
-        CHECK(shows(0, 101) && shows(1, 102) && client.pixmap.refcnt == 1);
+        CHECK(shows(0, 101) && shows(1, 102) && client.pixmap.refcnt == 2);
     }
     /* Present's reference CRTC may be pipe B's. */
     reset_model(2);
@@ -448,6 +523,17 @@ static void test_partial_refusal(void)
         event_on(1);
         CHECK(notifies == with_unflip + 1 && notified_id == 9);
     }
+    /* The client frees its pixmap while A still shows it: the driver's drop releases the buffer. */
+    reset_model(2);
+    pipes[1].refuse = EINVAL;
+    CHECK(!flip(&rr_crtc[0], 7, 0, &client.pixmap, TRUE));
+    server_drop(&client);
+    event_on(0);
+    CHECK(shows(0, 101) && model_pb.flip.orphan == &client.pixmap && !client.released);
+    driver_drops_last = TRUE;
+    event_on(0);
+    driver_drops_last = FALSE;
+    CHECK(!model_pb.flip.orphan && client.released == 1 && client.freed == 1);
     /* A refusal before any pipe flipped (pipe B's id): no orphan, nothing in flight. */
     reset_model(2);
     refuse_scanout_pipe = 1;
@@ -717,6 +803,191 @@ static void test_reentry(void)
     }
 }
 
+/* A request Present flips: FALSE when the driver refuses it, and Present copies. */
+static Bool present_flip(struct mock_pixmap *m)
+{
+    CHECK(!server.pending && !server.unflip_id);
+    server.flip_id = ++server.next_id;
+    if (!flip(&rr_crtc[0], server.flip_id, 0, &m->pixmap, TRUE))
+        return FALSE;
+    m->pixmap.refcnt++;
+    server.pending = m;
+    return TRUE;
+}
+
+static void both_events(void)
+{
+    event_on(0);
+    event_on(1);
+}
+
+/* The server's end up to CloseScreen: the client goes with its window and its references, Present
+ * unflips a flip done or aborts one in flight, and no event is read any more. */
+static void clients_end(void)
+{
+    if (server.pending)
+        server.abort = TRUE;
+    else if (server.shown && !server.unflip_id)
+        present_unflip();
+    server_drop(&client);
+    server_drop(&second);
+    privates_gone = TRUE;
+}
+
+static void flip_second_inside(uint64_t event_id)
+{
+    (void)event_id;
+    CHECK(present_flip(&second));
+}
+
+/* The driver's references beside Present's and the client's own: two while a pixmap is Present's,
+ * each dropped once at the event that replaces the pixmap, none left once nothing flips. */
+static void test_references(void)
+{
+    reset_model(2);
+    CHECK(present_flip(&client) && client.pixmap.refcnt == 3);
+    both_events();
+    CHECK(server.shown == &client && client.pixmap.refcnt == 3 && !client.destroys);
+    /* The next flip: the first pixmap stays held until both pipes show the second. */
+    CHECK(present_flip(&second) && second.pixmap.refcnt == 3);
+    event_on(0);
+    CHECK(client.pixmap.refcnt == 3 && !client.destroys);
+    event_on(1);
+    CHECK(client.pixmap.refcnt == 1 && client.destroys == 2 && second.pixmap.refcnt == 3);
+    /* The same pixmap again. */
+    CHECK(present_flip(&second) && second.pixmap.refcnt == 5);
+    both_events();
+    CHECK(second.pixmap.refcnt == 3 && second.destroys == 2);
+    /* The unflip's event leaves nothing held. */
+    present_unflip();
+    CHECK(second.pixmap.refcnt == 3);
+    both_events();
+    CHECK(second.pixmap.refcnt == 1 && second.destroys == 4 && client.destroys == 2);
+    CHECK(!model_pb.flip.next && !model_pb.flip.held && !server.shown);
+    /* The pixmap's last reference is Present's, whose drop frees it. */
+    reset_model(2);
+    CHECK(present_flip(&client));
+    server_drop(&client);
+    both_events();
+    present_unflip();
+    event_on(0);
+    CHECK(!client.freed);
+    event_on(1);
+    CHECK(client.freed == 1 && client.destroys == 3);
+    /* An unflip that waits for a mode set holds the pixmap a CRTC still shows. */
+    reset_model(2);
+    CHECK(present_flip(&client));
+    both_events();
+    pipes[1].refuse = EINVAL;
+    refuse_mode_set = TRUE;
+    present_unflip();
+    CHECK(shows(1, 102) && client.pixmap.refcnt == 3 && server.unflip_id);
+    refuse_mode_set = FALSE;
+    pipes[1].refuse = 0;
+    mode_set_home(1);
+    CHECK(client.pixmap.refcnt == 1 && client.destroys == 2 && !server.unflip_id);
+    /* Off the VT an unflip completes at once. */
+    reset_model(2);
+    CHECK(present_flip(&client));
+    CHECK(poulsback_present_settle(&model_pb));
+    model_scrn.vtSema = FALSE;
+    present_unflip();
+    CHECK(client.pixmap.refcnt == 1 && client.destroys == 2 && !model_pb.flip.held);
+    model_scrn.vtSema = TRUE;
+}
+
+/* A flip refused before or after the first pipe took it, or while another is in flight, takes no
+ * reference but an orphan's, and leaves the shown pixmap's alone. */
+static void test_refused_flip_references(void)
+{
+    reset_model(2);
+    CHECK(present_flip(&client));
+    CHECK(!flip(&rr_crtc[0], 90, 0, &second.pixmap, TRUE) && second.pixmap.refcnt == 1);
+    both_events();
+    pipes[0].refuse = pipes[1].refuse = EINVAL;
+    CHECK(!present_flip(&second) && second.pixmap.refcnt == 1);
+    pipes[0].refuse = pipes[1].refuse = 0;
+    refuse_scanout_pipe = 1;
+    CHECK(!present_flip(&second) && second.pixmap.refcnt == 1);
+    refuse_scanout_pipe = -1;
+    CHECK(client.pixmap.refcnt == 3 && !model_pb.flip.next);
+    /* The orphan's own reference. */
+    pipes[1].refuse = EINVAL;
+    CHECK(!present_flip(&second) && second.pixmap.refcnt == 2);
+    CHECK(model_pb.flip.orphan == &second.pixmap && !model_pb.flip.next);
+    pipes[1].refuse = 0;
+    present_unflip();
+    CHECK(client.pixmap.refcnt == 3);
+    event_on(0);
+    event_on(0);
+    event_on(1);
+    CHECK(client.pixmap.refcnt == 1 && client.destroys == 2);
+    CHECK(second.pixmap.refcnt == 1 && second.destroys == 1);
+}
+
+/* Present unflips an aborted flip and tries the next one inside the notification. */
+static void test_references_inside_notification(void)
+{
+    reset_model(2);
+    CHECK(present_flip(&client));
+    both_events();
+    CHECK(present_flip(&second));
+    server.abort = TRUE;
+    both_events();
+    CHECK(server.unflip_id && client.pixmap.refcnt == 1 && client.destroys == 2);
+    CHECK(second.pixmap.refcnt == 3 && model_pb.flip.held == &second.pixmap);
+    both_events();
+    CHECK(second.pixmap.refcnt == 1 && second.destroys == 2 && !model_pb.flip.held);
+    /* The unflip completes inside the notification too (both flips home are refused). */
+    reset_model(2);
+    CHECK(present_flip(&client));
+    server.abort = TRUE;
+    event_on(0);
+    pipes[0].refuse = pipes[1].refuse = EINVAL;
+    event_on(1);
+    CHECK(set_modes == 2 && !server.unflip_id && !server.shown);
+    CHECK(client.pixmap.refcnt == 1 && client.destroys == 2 && !model_pb.flip.held);
+    /* The unflip's notification flips the next request. */
+    reset_model(2);
+    CHECK(present_flip(&client));
+    both_events();
+    present_unflip();
+    event_on(0);
+    on_notify = flip_second_inside;
+    event_on(1);
+    CHECK(client.pixmap.refcnt == 1 && second.pixmap.refcnt == 3);
+    CHECK(model_pb.flip.next == &second.pixmap && !model_pb.flip.held);
+    both_events();
+    CHECK(second.pixmap.refcnt == 3 && model_pb.flip.held == &second.pixmap);
+}
+
+/* The server ends with an event unread: an unflip's, a flip's over a shown pixmap, or the first
+ * flip's. Present's CloseScreen, before the driver's or after it, drops its reference on the shown
+ * pixmap, never the last one, and nothing is destroyed. The next generation starts empty. */
+static void test_server_end_references(void)
+{
+    for (int when = 0; when < 3; when++)
+        for (int driver_first = 0; driver_first < 2; driver_first++) {
+            struct mock_pixmap *shown = when < 2 ? &client : NULL;
+            reset_model(2);
+            CHECK(present_flip(&client));
+            if (shown)
+                both_events();
+            if (when == 1)
+                CHECK(present_flip(&second));
+            clients_end();
+            CHECK(!shown || shown->pixmap.refcnt == 2);
+            if (driver_first)
+                poulsback_present_close_screen(&model_pb);
+            present_idle();
+            if (!driver_first)
+                poulsback_present_close_screen(&model_pb);
+            CHECK(!shown || shown->pixmap.refcnt == 1);
+            CHECK(!client.freed && second.freed == (when != 1));
+            CHECK(!model_pb.flip.next && !model_pb.flip.held && !model_pb.flip.pending);
+        }
+}
+
 /* check_flip asks every enabled CRTC; a DPMS-off one is flipped too. */
 static void test_check_flip(void)
 {
@@ -802,6 +1073,10 @@ int main(void)
     test_unflip_retains_pixmap_until_home();
     test_check_flip();
     test_reentry();
+    test_references();
+    test_refused_flip_references();
+    test_references_inside_notification();
+    test_server_end_references();
     test_single_crtc();
     printf("PASS: DDX Present flips on every CRTC (%lu checks)\n", checks);
     return 0;

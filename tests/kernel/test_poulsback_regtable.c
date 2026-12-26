@@ -237,7 +237,7 @@ int main(void)
           POULSBACK_REG_BAD_ADDRESS);
 
     /* Planes from ZLSCTL's store format, with or without its store bits: Mesa's D24S8
-     * store (sgx535_depth_state.c), its D16 store, with the load added, a job that stores
+     * store (sgx535_scene_zlsctl), a D16 store, with the load added, a job that stores
      * nothing (its partial renders still store), and what has no plane to split with. */
     CHECK(poulsback_reg_planes(0x00450fd0, 0) ==
           (POULSBACK_REG_PLANE_DEPTH | POULSBACK_REG_PLANE_STENCIL));

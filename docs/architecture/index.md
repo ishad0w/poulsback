@@ -135,6 +135,7 @@ modeset and continuous presentation are separate observations. The
 | `kernel/gem/`, `kernel/memory/` | [Buffer objects, PRIME and graphics mappings](../internals/kernel/memory.md) |
 | `kernel/display/` | [KMS framebuffers, the display GTT and scanout lifetime](../internals/kernel/display.md); [overlay plane](../internals/kernel/overlay.md) |
 | `kernel/source/`, `kernel/integration/` | [Source epoch, writer admission, ownership and loss](../internals/kernel/memory.md#physical-source-transaction-boundary) |
+| `kernel/cpu/` | [CPU power controls](../hardware/cpu-power.md) |
 | `kernel/debug/` | [Error sites, tracepoints and debugfs records](../internals/kernel/diagnostics.md) |
 | `kernel/compat/` | [The interfaces that differ between kernel series](../development/building.md#kernel-series) |
 | `kernel/engine/mk/` | [Resident SGX microkernel](../hardware/microkernel.md) |
@@ -156,9 +157,7 @@ kernel components added to it. The [kernel builder](../../tools/build-kernel.py)
    `drivers/gpu/drm/gma500/poulsback.ko` ([kernel
    packages](../development/building.md#upstream-linux-kernel-packages)).
 
-The project components are separate objects linked beside the patched gma500 files; integration code
-that needs file-local gma500 state is an `.inc` file included by the gma500 file that owns that
-state.
+The project components are separate objects linked beside the patched gma500 files.
 
 The quality gates build the same staged directory as an external module (`make M=`) only to check it
 ([module gate](../development/tests.md#module-gate)).
@@ -200,8 +199,10 @@ Two KMS limits follow:
 
 - One typed framebuffer cannot be shown on two CRTCs at once (`-EXDEV`; the X driver gives each pipe
   its own framebuffer id).
-- A page flip between a legacy and a typed framebuffer is refused (`EOPNOTSUPP`; it goes through
-  `SetCrtc`).
+- A page flip between a typed framebuffer and the console's of the same format runs as a blocking
+  switch. A change between a typed framebuffer and any other legacy one is refused (`EOPNOTSUPP`)
+  while the pipe's owner has a console, a flip and a `SetCrtc` alike: the console's framebuffer has
+  to come back first ([page flips](../internals/kernel/display.md#page-flips)).
 
 ## Repository layout
 
@@ -223,7 +224,7 @@ Two KMS limits follow:
 
 The kernel module also compiles some `src/` files. `sgx535_engine121` and
 `sgx535_use_code_bank` are shared with the Mesa driver, `msvdx_proto` with the VA driver. The
-sources `sgx535_2d_encoder.c`, `sgx535_spm.c`, `msvdx_firmware.c`, `msvdx_s3.c` and
+sources `sgx535_2d_encoder.c`, `sgx535_spm.c`, `msvdx_s3.c` and
 `msvdx_validate.c` are kernel-only in the product, compiled in userspace only by their host tests,
 but some headers are shared: Mesa includes `sgx535_zls.h` (and through it `sgx535_spm.h`), and the
 VA driver includes `msvdx_cmd.h` and `msvdx_validate.h`.

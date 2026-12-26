@@ -62,7 +62,7 @@ readiness before interrupt removal and mailbox drain.
 Before the probe's reset, every load programs the SGX clocks, whatever the BIOS or an
 earlier unload left:
 
-1. `CLKGATECTLOVR` ← 0;
+1. `CLKGATECTLOVR` ← 0, on Poulsbo only; on Oak Trail it keeps the firmware's value;
 2. `CLKGATECTL` ← `0x00111111` (every unit's clock on).
 
 ### Idle power-down
@@ -352,8 +352,9 @@ used, without a state-table store/load.
 
 Each execution context lazily allocates its scene buffer on its first 3D submit:
 
-- sized for 2048 × 2048 with two region-header arrays, then one page whose start is
-  the DPM state table a partial render stores and loads;
+- sized for 2048 × 2048 with two region-header arrays, the [raster-only
+  area](#raster-only-jobs), then one page whose start is the DPM state table a partial
+  render stores and loads;
 - placed in the lowest free 1 MiB slot of `[0x4C000000, 0x50000000)`
   (`kernel/engine/poulsback_scene.c`, host suite `scene`), so a recreated context
   whose old scene still retires takes the next one;
@@ -667,8 +668,8 @@ then always has four credits (1 under `mk=0`).
 With the microkernel ready, `run_job` starts these itself, in the scheduler's own thread (from
 Linux 6.12 on, a work queue of high priority):
 
-- a TA that may start while no raster is queued, starting or running, unless a scene is split, the
-  job had a partial render or ZLS is still raised after an out of memory;
+- a TA that may start while no raster is queued, starting or running, unless ZLS is still raised
+  after an out of memory;
 - a 2D job of a size the microkernel takes that may start, or that can follow the running 2D job.
 
 The microkernel starts the raster of a TA it runs, and a chained TA
@@ -850,7 +851,9 @@ base, ZLS goes back to its base after TE steps, a control clear follows and the 
 restarts.
 
 The scene's own raster after partial renders loads the planes and uses the
-continuation; its fence is the job's one fence.
+continuation; its fence is the job's one fence. The host writes its registers, as for every raster
+`raster_work` starts: a 2D job may run beside it, and [the microkernel may be busy feeding
+one](../../hardware/microkernel.md#flows).
 
 **Reloading planes.** The renders after the job's first (the later partial renders, and the
 whole-scene render and the final raster after a partial render) load what it stored, so their
@@ -891,7 +894,8 @@ times out.
 
 A job timeout during a split, or with TE steps outstanding, first reads, without writing
 anything, the event, ISP, DPM, DMS and TE registers of the split and the first words of the
-region-header array the ISP reads. dmesg and debugfs show them as `split-snapshot`.
+region-header array the ISP reads. dmesg shows them for each such timeout as `split-snapshot`,
+debugfs those of the last one. A job that completed meanwhile is no loss and leaves them alone.
 
 ### CPU latency limit
 
@@ -1021,8 +1025,9 @@ events disjointly. The microkernel:
 - feeds and chains up to four 2D jobs of at most 1024 words.
 
 The host keeps out of memory, faults and every decision. A 2D job over that size and a
-partial render hand the events back to the host for their duration; a partial render's
-register steps still run in the microkernel.
+partial render hand the events back to the host for their duration; the register steps of a
+partial render and of a whole-scene render still run in the microkernel, those of the scene's
+own raster after partial renders on the host.
 
 Each microkernel register poll gives up after about 151 ms, below the host's 200 ms
 synchronous wait and 2 s job timeout. The abort is a loss, which

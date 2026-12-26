@@ -57,10 +57,7 @@ void pb_va_destroy_surface_slot(struct pb_va_driver *drv, struct pb_va_surface *
     free(s->part_syncobjs);
     pb_va_bo_free(drv, &s->colocated_view);
     pb_va_bo_free(drv, &s->colocated_bo);
-    if (s->shared_bo)
-        pb_va_shared_bo_put(drv, &s->shared_bo);
-    else
-        pb_va_bo_free(drv, &s->bo);
+    pb_va_shared_bo_put(drv, &s->shared_bo);
     memset(s, 0, sizeof(*s));
 }
 
@@ -268,7 +265,6 @@ static VAStatus surface_orphan_bo_locked(struct pb_va_driver *drv, struct pb_va_
     old_sb = s->shared_bo;
     s->shared_bo = sb;
     s->bo = sb->bo;
-    s->reset_wait = false;
     pb_va_shared_bo_put(drv, &old_sb);
     drv->overlay.counters.orphans++;
     return VA_STATUS_SUCCESS;
@@ -452,9 +448,7 @@ void pb_va_relock_after_wait(struct pb_va_driver *drv)
         pthread_cond_broadcast(&drv->term_cond);
 }
 
-/* Asks VIDEO_INFO about a BO whose decode failed (FAILURE) or that waits for a reset (*WAIT). */
-static void reset_state_probe(struct pb_va_driver *drv, bool *retained, bool *wait, uint32_t *gen,
-                              bool failure)
+void pb_va_reset_probe(struct pb_va_driver *drv, struct pb_va_shared_bo *sb, bool failure)
 {
     struct pb_va_info info;
     bool ready;
@@ -462,45 +456,24 @@ static void reset_state_probe(struct pb_va_driver *drv, bool *retained, bool *wa
     ready = drv->ops.probe_info(drv->ops.user, drv->drm_fd, &info) && info.present &&
             info.fw_ready && !info.wedged;
     if (info.wedged) {
-        *retained = true;
-        *wait = false;
+        sb->retained = true;
+        sb->reset_wait = false;
         return;
     }
-    if (!info.reset_gen_valid) {
-        /* No answer, or a kernel without reset_gen: HOLD, seen as a unit not ready at the failure,
-         * is the only retention it reports. */
-        if (failure && !ready)
-            *retained = true;
+    if (!info.present) { /* no answer: a failure may be a HOLD's */
+        sb->retained |= failure;
         return;
     }
     if (failure) {
         /* Ready with nothing retained: the reset is over already. */
         if (!ready || info.reset_pending) {
-            *wait = true;
-            *gen = info.reset_gen;
+            sb->reset_wait = true;
+            sb->reset_gen = info.reset_gen;
         }
         return;
     }
-    if (*wait && (info.reset_gen != *gen || (ready && !info.reset_pending)))
-        *wait = false;
-}
-
-/* A derived image may outlive the surface, so the shared BO carries the reset state too. */
-static void surface_reset_mirror(struct pb_va_surface *s, bool wait)
-{
-    s->reset_wait = wait;
-    if (s->shared_bo) {
-        s->shared_bo->retained = s->shared_bo->retained || s->retained;
-        s->shared_bo->reset_wait = s->reset_wait;
-        s->shared_bo->reset_gen = s->reset_gen;
-    }
-}
-
-void pb_va_surface_reset_probe(struct pb_va_driver *drv, struct pb_va_surface *s, bool failure)
-{
-    bool wait = s->reset_wait;
-    reset_state_probe(drv, &s->retained, &wait, &s->reset_gen, failure);
-    surface_reset_mirror(s, wait);
+    if (sb->reset_wait && (info.reset_gen != sb->reset_gen || (ready && !info.reset_pending)))
+        sb->reset_wait = false;
 }
 
 int pb_va_surface_add_part(struct pb_va_driver *drv, struct pb_va_surface *s, uint32_t src)
@@ -592,10 +565,10 @@ VAStatus pb_va_sync_surface_locked(struct pb_va_driver *drv, VASurfaceID render_
          * failure seen while the unit is not ready may be the HOLD's, and the engine may still
          * access the BOs. After a CMD_FAILED the job's buffers stay owned until the next reset; a
          * later job that succeeded ran after that reset. */
-        if (rc < 0 && !s->retained)
-            pb_va_surface_reset_probe(drv, s, true);
-        else if (rc == 0 && s->reset_wait)
-            surface_reset_mirror(s, false);
+        if (rc < 0 && !s->shared_bo->retained)
+            pb_va_reset_probe(drv, s->shared_bo, true);
+        else if (rc == 0)
+            s->shared_bo->reset_wait = false;
     } else {
         /* The surface is gone or holds a later picture, and this one's result went with its parts:
          * the fence waited for here vouches only for a picture of one submission. */
@@ -631,13 +604,13 @@ VAStatus pb_va_surface_writable_locked(struct pb_va_driver *drv, VASurfaceID id,
         if (!(s = pb_va_lookup_surface(drv, id)))
             return VA_STATUS_ERROR_INVALID_SURFACE;
     }
-    if (!s->retained && (s->overlay_shown || drv->overlay.sending == id)) {
-        const bool can_orphan = !sync && s->shared_bo && s->shared_bo->refs == 1u;
+    if (!s->shared_bo->retained && (s->overlay_shown || drv->overlay.sending == id)) {
+        const bool can_orphan = !sync && s->shared_bo->refs == 1u;
         st = pb_va_overlay_release_locked(drv, id, can_orphan);
         if (!(s = pb_va_lookup_surface(drv, id))) /* the wait dropped the lock */
             return VA_STATUS_ERROR_INVALID_SURFACE;
-        if (st == VA_STATUS_ERROR_SURFACE_BUSY && !sync && !s->retained) {
-            if (s->shared_bo && s->shared_bo->refs == 1u) {
+        if (st == VA_STATUS_ERROR_SURFACE_BUSY && !sync && !s->shared_bo->retained) {
+            if (s->shared_bo->refs == 1u) {
                 st = surface_orphan_bo_locked(drv, s);
                 if (st != VA_STATUS_SUCCESS) {
                     ++drv->counters.refused_op;
@@ -656,9 +629,9 @@ VAStatus pb_va_surface_writable_locked(struct pb_va_driver *drv, VASurfaceID id,
     }
     /* Asked again at every writer, under the lock the write then keeps. A decode needs no wait: the
      * kernel resets the unit before it feeds the next job. */
-    if (sync && s->reset_wait && !s->retained)
-        pb_va_surface_reset_probe(drv, s, false);
-    if (s->retained || (sync && s->reset_wait)) {
+    if (sync && s->shared_bo->reset_wait && !s->shared_bo->retained)
+        pb_va_reset_probe(drv, s->shared_bo, false);
+    if (s->shared_bo->retained || (sync && s->shared_bo->reset_wait)) {
         ++drv->counters.refused_op;
         return VA_STATUS_ERROR_SURFACE_BUSY;
     }
@@ -1010,9 +983,40 @@ static VAStatus map_snapshot_locked(struct pb_va_driver *drv, VABufferID buf_id,
     return VA_STATUS_SUCCESS;
 }
 
-/* WRITE: a derived image's mapping is the surface's BO, so it is not handed out for writes while a
- * display plane may read that BO or MSVDX retains it. vaMapBuffer has no access mode: only a
- * vaMapBuffer2 for reading skips the check. */
+/* Before the CPU writes buffer BUF_ID: a derived image's buffer is the surface's BO, which a display
+ * plane may read or MSVDX retain. Any other buffer passes. May drop the lock, so the caller looks
+ * its objects up again. */
+static VAStatus derived_writable_locked(struct pb_va_driver *drv, VABufferID buf_id)
+{
+    struct pb_va_buffer *b = pb_va_lookup_buffer(drv, buf_id);
+    VAStatus st;
+    if (!b)
+        return VA_STATUS_ERROR_INVALID_BUFFER;
+    if (!b->derived_surface)
+        return VA_STATUS_SUCCESS;
+    /* A destroyed surface's BO keeps its retention in the shared BO and its GPU readers in the
+     * reservation. */
+    if (pb_va_lookup_surface(drv, b->derived_surface)) {
+        st = pb_va_surface_writable_locked(drv, b->derived_surface, PB_VA_WRITER_CPU, 0);
+    } else {
+        st = cpu_write_wait_locked(drv, b->bo.handle);
+    }
+    b = pb_va_lookup_buffer(drv, buf_id); /* the wait dropped the lock */
+    if (!b)
+        return VA_STATUS_ERROR_INVALID_BUFFER;
+    if (st == VA_STATUS_SUCCESS && b->shared_bo && b->shared_bo->reset_wait &&
+        !b->shared_bo->retained)
+        pb_va_reset_probe(drv, b->shared_bo, false);
+    if (st == VA_STATUS_SUCCESS && b->shared_bo &&
+        (b->shared_bo->retained || b->shared_bo->reset_wait)) {
+        ++drv->counters.refused_op;
+        st = VA_STATUS_ERROR_SURFACE_BUSY;
+    }
+    return st;
+}
+
+/* WRITE: vaMapBuffer has no access mode, so only a vaMapBuffer2 for reading skips the check of a
+ * derived image. */
 static VAStatus map_buffer(VADriverContextP ctx, VABufferID buf_id, void **pbuf, bool write)
 {
     struct pb_va_driver *drv;
@@ -1020,32 +1024,13 @@ static VAStatus map_buffer(VADriverContextP ctx, VABufferID buf_id, void **pbuf,
     VAStatus st = VA_STATUS_SUCCESS;
     if (!b)
         return VA_STATUS_ERROR_INVALID_BUFFER;
-    if (write && b->derived_surface) {
-        /* A destroyed surface's BO keeps its retention in the shared BO and its GPU readers in the
-         * reservation. */
-        if (pb_va_lookup_surface(drv, b->derived_surface)) {
-            st = pb_va_surface_writable_locked(drv, b->derived_surface, PB_VA_WRITER_CPU, 0);
-        } else {
-            st = cpu_write_wait_locked(drv, b->bo.handle);
-        }
-        b = pb_va_lookup_buffer(drv, buf_id); /* the wait dropped the lock */
-        if (!b) {
-            pb_va_unlock(drv);
-            return VA_STATUS_ERROR_INVALID_BUFFER;
-        }
-        if (st == VA_STATUS_SUCCESS && b->shared_bo && b->shared_bo->reset_wait &&
-            !b->shared_bo->retained)
-            reset_state_probe(drv, &b->shared_bo->retained, &b->shared_bo->reset_wait,
-                              &b->shared_bo->reset_gen, false);
-        if (st == VA_STATUS_SUCCESS && b->shared_bo &&
-            (b->shared_bo->retained || b->shared_bo->reset_wait)) {
-            ++drv->counters.refused_op;
-            st = VA_STATUS_ERROR_SURFACE_BUSY;
-        }
+    if (write) {
+        st = derived_writable_locked(drv, buf_id);
         if (st != VA_STATUS_SUCCESS) {
             pb_va_unlock(drv);
             return st;
         }
+        b = pb_va_lookup_buffer(drv, buf_id);
     }
     if (!pbuf) {
         st = VA_STATUS_ERROR_INVALID_PARAMETER;
@@ -1239,12 +1224,10 @@ static VAStatus pb_derive_image(VADriverContextP ctx, VASurfaceID surface, VAIma
     b->alloc_bytes = s->bo.size;
     b->is_gpu_bo = true;
     b->bo = s->bo;
+    b->shared_bo = s->shared_bo;
+    ++b->shared_bo->refs;
     b->derived_surface = surface;
     b->derived_image = img_id;
-    if (s->shared_bo) {
-        ++s->shared_bo->refs;
-        b->shared_bo = s->shared_bo;
-    }
 
     im->width = s->width;
     im->height = s->height;
@@ -1273,8 +1256,8 @@ static uint32_t chroma_span(uint32_t s, uint32_t d, uint32_t n)
     return src < dst ? src : dst;
 }
 
-/* Copies a box between a surface and an image. A read out of the surface drops the lock for the
- * copy. */
+/* Copies a box between a surface and an image, whose writer the caller has checked. A read out of
+ * the surface drops the lock for the copy, unless the image is a surface's BO. */
 static VAStatus transfer_nv12_locked(struct pb_va_driver *drv, VASurfaceID surface, VAImageID image,
                                      bool to_surface, int sx, int sy, int dx, int dy,
                                      unsigned int w, unsigned int h,
@@ -1338,9 +1321,9 @@ static VAStatus transfer_nv12_locked(struct pb_va_driver *drv, VASurfaceID surfa
      * written. */
     uv_h = w ? chroma_span(sy_u, dy_u, h) : 0u;
     uv_pairs = chroma_span(sx_u, dx_u, w);
-    /* The copy runs without the lock: the reference keeps the surface's BO, cpu_readers the image's
-     * buffer. */
-    pin = to_surface ? NULL : s->shared_bo;
+    /* With PIN the copy runs without the lock: the reference keeps the surface's BO, cpu_readers the
+     * image's buffer. */
+    pin = to_surface || b->derived_surface ? NULL : s->shared_bo;
     if (pin) {
         ++pin->refs;
         ++b->cpu_readers;
@@ -1373,13 +1356,17 @@ static VAStatus pb_get_image(VADriverContextP ctx, VASurfaceID surface, int x, i
     st = sync_surface_for_read_locked(drv, surface, &s);
     if (st == VA_STATUS_SUCCESS) {
         struct pb_va_stage stage = {0};
-        const bool staged = drv->read_2d && s->shared_bo && x >= 0 && y >= 0 && width <= s->width &&
+        const bool staged = drv->read_2d && x >= 0 && y >= 0 && width <= s->width &&
                             (unsigned int)x <= s->width - width && height <= s->height &&
                             (unsigned int)y <= s->height - height &&
                             stage_rows_locked(drv, s->shared_bo, s->stride, s->chroma_offset,
                                               (uint32_t)x, (uint32_t)y, width, height, &stage);
-        st = transfer_nv12_locked(drv, surface, image, false, x, y, 0, 0, width, height,
-                                  staged ? &stage : NULL);
+        const struct pb_va_image *im = lookup_image(drv, image);
+        /* last, as the staged read drops the lock */
+        st = im ? derived_writable_locked(drv, im->buf_id) : VA_STATUS_ERROR_INVALID_IMAGE;
+        if (st == VA_STATUS_SUCCESS)
+            st = transfer_nv12_locked(drv, surface, image, false, x, y, 0, 0, width, height,
+                                      staged ? &stage : NULL);
         park_stage(drv, &stage);
     }
     (void)pb_va_time_locked(drv, PB_VA_TIME_GET_IMAGE, start);

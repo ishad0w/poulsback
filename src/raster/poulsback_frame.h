@@ -4,17 +4,17 @@
 /* The frame writer (docs/internals/mesa/frames.md#frame-writer): a frame's GPU words written per
  * draw from state built once.
  *
- * - Frame state, per (size, depth or none): clear and terminate programs, pixel event, the TA
- * stream's header and trailer and the register tables. Each frame binds its own background object.
- * - A draw template, per draw state and frame family, with every address but the per-draw ones
+ * - Frame state, per (size, depth or none): clear and terminate programs, pixel event and the TA
+ * stream's header and trailer. Each frame binds its own background object.
+ * - A draw template, per draw state, with every address but the per-draw ones
  * resolved.
  * - Per draw: the post-VS vertices, the draw half of the vertex PDS and a 28-byte TA entry.
  * - Per GPU-shaded draw: its vertex and SECONDARY PDS programs, its constant block in the
  * stream and a 44-byte TA entry; vertex and index buffers are read in place.
  *
- * The words equal the ordered constructor's (sgx535_depth_window_mesh_ordered_create and _bind) for
- * the same draws, after relocation. The writer issues no ioctl: buffers come from the caller's ops,
- * and a frame ends in a SUBMIT description. Single-threaded, like the context that owns it. */
+ * The constant words are the scene constructor's (sgx535_scene.h). The writer issues no ioctl:
+ * buffers come from the caller's ops, and a frame ends in a SUBMIT description. Single-threaded,
+ * like the context that owns it. */
 #ifndef POULSBACK_FRAME_H
 #define POULSBACK_FRAME_H
 #include <stdbool.h>
@@ -68,17 +68,14 @@ struct poulsback_frame_bo_ops {
     int (*idle)(void *data);
 };
 
-/* A draw's state: a window-mesh request without vertices, indices or counts.
- * Its uniform array is read during poulsback_frame_draw only. */
-typedef struct sgx535_depth_window_mesh_single_sample_request poulsback_frame_shape;
+/* A draw's state: a window-mesh request. Its uniform array is read during preparation only. */
+typedef struct sgx535_depth_window_mesh_request poulsback_frame_shape;
 
-/* A draw's post-VS vertices, strides in words: the position (window XYZ and
- * 1/W, or clip XYZW for SGX535_WINDOW_MESH_CLIP_VERSION; 4 words), clip W (one
- * word: the frame family) and, for a shape with inputs, RGBA. */
+/* The vertices of a draw without inputs that the CPU placed: COUNT clip positions, X, Y, Z and W
+ * each. POULSBACK_SELFCHECK refuses one that is not finite. */
 struct poulsback_frame_vertices {
     uint32_t count;
-    const uint32_t *window, *clip_w, *rgba;
-    uint32_t window_stride, clip_stride, rgba_stride;
+    const uint32_t *clip;
     /* ISP words of the draw's own (a clear object), as
      * poulsback_frame_fragment's; 0: the group's */
     uint32_t isp_groups;
@@ -199,12 +196,12 @@ void poulsback_frame_begin(struct poulsback_frame_writer *, const struct poulsba
                            const struct poulsback_frame_bo *background_code,
                            const struct poulsback_frame_bo *background_object);
 bool poulsback_frame_open(const struct poulsback_frame_writer *);
-/* One draw of the open frame: finds or makes its group and writes its vertices. A refusal leaves
- * the frame as it was. */
+/* One draw of the open frame: an item of its last preparation (poulsback_frame_prepare) that no
+ * draw took yet; any other is refused. A refused draw has used its item and changes nothing else of
+ * the frame. */
 int poulsback_frame_draw(struct poulsback_frame_writer *, const poulsback_frame_shape *,
                          const struct poulsback_frame_vertices *);
-/* Bytes of a 32-bit depth buffer: sgx535_depth_prepare's allocation, both
- * axes padded to 32. */
+/* Bytes of a 32-bit depth buffer, both axes padded to 32. */
 uint64_t poulsback_frame_depth_bytes(uint32_t width, uint32_t height);
 /* Bytes of a split chain's scratch for a depth attachment with PITCH_PIXELS per row (at
  * least the frame width) and HEIGHT rows: the depth plane, whose size is also the
@@ -218,7 +215,7 @@ static inline uint64_t poulsback_frame_scratch_bytes(uint32_t pitch_pixels, uint
 /* The open frame's size and depth storage, once it has a draw. */
 int poulsback_frame_extent(const struct poulsback_frame_writer *, uint32_t *width, uint32_t *height,
                            uint64_t *depth_bytes);
-/* An ended job's ZLS pitch in pixels: its width, or its ZLSCTL extent's (zls_bind) when wider. */
+/* An ended job's ZLS pitch in pixels: its width, or its ZLSCTL extent's when wider. */
 uint32_t poulsback_frame_job_zls_pitch(const struct poulsback_frame_job *);
 /* Writes the frame's TA stream and per-frame words and describes its SUBMIT
  * into TARGET with DEPTH. The frame is closed either way. */
@@ -239,26 +236,20 @@ struct poulsback_frame_gpu_program {
     uint32_t samplers; /* the units it samples (bit u): its draw lists their BOs */
     bool uniform;      /* a draw's constants are its own literals and the bound uniforms alone */
 };
-/* Conservative space for one atomic context operation. STREAM/PDS include every alignment gap. BO
- * names are deduplicated against the open batch; anonymous BOs reserve distinct, not-yet-allocated
- * uploader owners. Of a program only the id and instruction count are read, in placement order,
- * helper, nop and emit programs included. */
-#define POULSBACK_FRAME_SPACE_PROGRAMS 8u
+/* What one atomic context operation asks of the frame: its draws, the stream bytes the caller takes
+ * beside them, every alignment gap included, and places for BOs not yet allocated. The writer adds
+ * what the draws themselves need. */
 struct poulsback_frame_prepare;
 struct poulsback_frame_gpu_draw;
 struct poulsback_frame_space {
     const struct poulsback_frame_prepare *items;
     uint32_t item_count;
-    uint32_t objects, stream_bytes, gpu_pds_bytes;
-    uint32_t bo_count, anonymous_bos, program_count;
-    uint32_t bo[POULSBACK_FRAME_EXTRA_BOS];
-    struct poulsback_frame_gpu_program program[POULSBACK_FRAME_SPACE_PROGRAMS];
+    uint32_t objects, stream_bytes, anonymous_bos;
 };
 struct poulsback_frame_prepare {
     const poulsback_frame_shape *shape;
     const struct poulsback_frame_gpu_draw *gpu; /* NULL: CPU vertices */
     uint32_t vertex_bytes, isp_groups;          /* CPU payload and optional own ISP record */
-    bool gpu_flat, f32;
 };
 /* The one non-error result of a preparation: only this allows a batch boundary, never a negative
  * errno. */
@@ -284,8 +275,8 @@ struct poulsback_frame_gpu_element {
     uint32_t dwords, stride;
 };
 /* A GPU draw's fragment program from the backend: its USE words, linked for the draw's state; its
- * iterations as DOUTI words in PA order (the writer marks the last issue; a colour from TC0, F32: a
- * frame with such a draw is F32); PRIMARY iterated dwords; the pixel SECONDARY block, sa0 first.
+ * iterations as DOUTI words in PA order (the writer marks the last issue; a colour from TC0, F32);
+ * PRIMARY iterated dwords; the pixel SECONDARY block, sa0 first.
  * The writer sends the draw's pixel state in a TA state record after the group's, so the uniforms
  * are the draw's data, not its group's. */
 #define POULSBACK_FRAME_FRAGMENT_ITERATIONS SGX535_PIXEL_PDS_MAX_ITERATIONS
@@ -342,7 +333,8 @@ struct poulsback_frame_sample {
 };
 struct poulsback_frame_gpu_draw {
     const struct poulsback_frame_gpu_program *program;
-    const struct poulsback_frame_fragment *fragment; /* NULL: the group's program */
+    /* NULL: the group's program, which interpolates its colour, a flat draw's too */
+    const struct poulsback_frame_fragment *fragment;
     uint32_t element_count;
     struct poulsback_frame_gpu_element element[POULSBACK_FRAME_GPU_ELEMENTS];
     const uint32_t *constants; /* the SA block, sa0 first */

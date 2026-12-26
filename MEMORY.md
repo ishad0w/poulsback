@@ -56,8 +56,8 @@ What the driver does today, and where each limit is explained.
   No retry, reset or release follows.
 - Module unload, suspend and the idle power-down run the engine teardown
   ([execution](docs/internals/kernel/execution.md)); system sleep is admitted on
-  Poulsbo and on every Oak Trail board whose power ports pass the check at load, of which only the
-  Q550/C is qualified ([accepted
+  Poulsbo and on every Oak Trail board whose power ports and memory layout pass the check at load,
+  of which only the Q550/C is qualified ([accepted
   machines](docs/internals/kernel/execution.md#accepted-machines-and-states)). Unload/reload memory
   bounds remain unqualified. A lost engine stays pinned and cannot use the unload or idle power-down
   route.

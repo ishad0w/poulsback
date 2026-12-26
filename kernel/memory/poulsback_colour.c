@@ -4,7 +4,6 @@
 #include "poulsback_colour.h"
 #include "poulsback_wcpool.h"
 
-#ifdef __KERNEL__
 #include "poulsback_compat.h"
 #include <drm/drm_debugfs.h>
 #include <drm/drm_device.h>
@@ -26,21 +25,6 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
-#else
-#include <stdlib.h>
-#include <string.h>
-#ifndef ARRAY_SIZE
-#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#endif
-#ifndef min
-#define min(a, b) ((a) < (b) ? (a) : (b))
-#endif
-#define __GFP_DIRECT_RECLAIM 0x400U
-#define __GFP_KSWAPD_RECLAIM 0x800U
-#define __GFP_NOWARN 0x200U
-#define __GFP_NORETRY 0x1000U
-#define __GFP_ACCOUNT 0x2000U
-#endif
 
 #define PCI_VENDOR_INTEL 0x8086U
 #define PCI_DEVICE_SCH_US15W 0x8100U
@@ -56,9 +40,10 @@ static bool is_sch(u16 vendor, u16 device)
 	return vendor == PCI_VENDOR_INTEL && device == PCI_DEVICE_SCH_US15W;
 }
 
-void poulsback_colour_resolve(u16 bridge_vendor, u16 bridge_device, u64 tom_bytes,
-			      u64 lowmem_end_bytes, bool measured_1g_placement,
-			      struct poulsback_colour_policy *out)
+/* measured_1g_placement: a board with measured preferences; it counts only at 1 GiB. */
+static void poulsback_colour_resolve(u16 bridge_vendor, u16 bridge_device, u64 tom_bytes,
+				     u64 lowmem_end_bytes, bool measured_1g_placement,
+				     struct poulsback_colour_policy *out)
 {
 	u64 pmask;
 
@@ -90,7 +75,9 @@ void poulsback_colour_resolve(u16 bridge_vendor, u16 bridge_device, u64 tom_byte
 	}
 }
 
-u64 poulsback_colour_derive_tom(u32 bsm, u32 gms_bytes, u64 total_ram_bytes)
+/* The installed memory from the graphics device's BSM (0x5c) and stolen size (0x52), checked
+ * against the usable RAM; 0 on a mismatch or an unsupported size. */
+static u64 poulsback_colour_derive_tom(u32 bsm, u32 gms_bytes, u64 total_ram_bytes)
 {
 	static const u64 valid_toms[] = {TOM_512M, TOM_1G, TOM_2G};
 	u64 top = (u64)(bsm & ~0xFFFFFU) + (u64)gms_bytes;
@@ -112,7 +99,7 @@ u64 poulsback_colour_derive_tom(u32 bsm, u32 gms_bytes, u64 total_ram_bytes)
 	return 0;
 }
 
-/* --- Shared pool / cache / graded-fallback core (kernel + host tests) --- */
+/* --- The pool: cache and graded fallback --- */
 
 struct cached_block {
 	void *blk;
@@ -139,9 +126,7 @@ struct poulsback_colour_pool {
 	struct poulsback_page_ops ops;
 	void *ctx;
 	u32 max_cache_pages;
-#ifdef __KERNEL__
 	spinlock_t lock;
-#endif
 	struct colour_bucket buckets[2];
 	u64 bucket_pages[2];
 	struct poulsback_colour_cache_snapshot cache;
@@ -152,38 +137,22 @@ struct poulsback_colour_pool {
 
 static inline void pool_lock(struct poulsback_colour_pool *pool)
 {
-#ifdef __KERNEL__
 	spin_lock(&pool->lock);
-#else
-	(void)pool;
-#endif
 }
 
 static inline void pool_unlock(struct poulsback_colour_pool *pool)
 {
-#ifdef __KERNEL__
 	spin_unlock(&pool->lock);
-#else
-	(void)pool;
-#endif
 }
 
 static void *pool_alloc_array(size_t n, size_t elem_size)
 {
-#ifdef __KERNEL__
 	return kvmalloc_array(n, elem_size, GFP_KERNEL);
-#else
-	return calloc(n, elem_size);
-#endif
 }
 
 static void pool_free_array(void *ptr)
 {
-#ifdef __KERNEL__
 	kvfree(ptr);
-#else
-	free(ptr);
-#endif
 }
 
 static unsigned int primary_bucket_for_pfn(const struct poulsback_colour_policy *pol, u64 pfn)
@@ -747,12 +716,8 @@ static void pool_init(struct poulsback_colour_pool *pool, const struct poulsback
 	pool->ops = *ops;
 	pool->ctx = ctx;
 	pool->max_cache_pages = max_cache_pages;
-#ifdef __KERNEL__
 	spin_lock_init(&pool->lock);
-#endif
 }
-
-#ifdef __KERNEL__
 
 static void *kern_alloc_block(void *ctx, unsigned int order, gfp_t gfp, bool *prezeroed)
 {
@@ -1105,71 +1070,3 @@ void poulsback_colour_debugfs_init(struct drm_device *dev)
 	debugfs_create_file("poulsback_placement", 0444, dev->primary->debugfs_root, NULL,
 			    &colour_debugfs_fops);
 }
-
-#else
-
-struct poulsback_colour_pool *
-poulsback_colour_pool_create_host(const struct poulsback_colour_policy *pol,
-				  const struct poulsback_page_ops *ops, void *ctx,
-				  u32 max_cache_pages)
-{
-	struct poulsback_colour_pool *pool = calloc(1, sizeof(*pool));
-
-	if (!pool)
-		return NULL;
-	pool_init(pool, pol, ops, ctx, max_cache_pages);
-	return pool;
-}
-
-void poulsback_colour_pool_destroy_host(struct poulsback_colour_pool *pool)
-{
-	if (!pool)
-		return;
-	pool_shrink_pages(pool, ~0U, false);
-	free(pool);
-}
-
-void **poulsback_colour_pool_alloc_host(struct poulsback_colour_pool *pool,
-					enum poulsback_colour_class cls, u32 count, gfp_t gfp)
-{
-	return pool_alloc_pages(pool, cls, count, gfp);
-}
-
-void poulsback_colour_pool_free_host(struct poulsback_colour_pool *pool, void **pages, u32 count)
-{
-	if (!pages)
-		return;
-	pool_put_pages(pool, pages, count);
-	free(pages);
-}
-
-void poulsback_colour_pool_put_host(struct poulsback_colour_pool *pool, void **pages, u32 count)
-{
-	pool_put_pages(pool, pages, count);
-}
-
-u32 poulsback_colour_pool_shrink_host(struct poulsback_colour_pool *pool, u32 nr_pages)
-{
-	return pool_shrink_pages(pool, nr_pages, true);
-}
-
-void poulsback_colour_pool_stats_host(const struct poulsback_colour_pool *pool,
-				      enum poulsback_colour_class cls,
-				      struct poulsback_colour_stats_snapshot *out)
-{
-	memset(out, 0, sizeof(*out));
-	if (!pool || cls >= POULSBACK_COLOUR_CLASSES)
-		return;
-	*out = pool->stats[cls];
-}
-
-void poulsback_colour_pool_cache_host(const struct poulsback_colour_pool *pool,
-				      struct poulsback_colour_cache_snapshot *out)
-{
-	memset(out, 0, sizeof(*out));
-	if (!pool)
-		return;
-	*out = pool->cache;
-}
-
-#endif

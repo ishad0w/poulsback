@@ -13,9 +13,9 @@
  * overlay plane with the Xv private image PBS1 (include/poulsback/poulsback_pbs1.h, which also
  * gives the meaning of each refusal). A refused frame is drawn on the 3D path; a frame drawn into
  * the plane's window stops the plane first. A surface the plane showed is written again only after
- * the plane stopped reading it: the kernel's display wait, or a time bound after the image was
- * replaced. A writer whose wait ends without that gets VA_STATUS_ERROR_SURFACE_BUSY; a decode
- * target whose BO nothing shares gets a new BO instead. */
+ * the plane stopped reading it (the kernel's display wait). A writer whose wait ends without that
+ * gets VA_STATUS_ERROR_SURFACE_BUSY; a decode target whose BO nothing shares gets a new BO
+ * instead. */
 
 #include "../../include/poulsback/poulsback_pbs1.h"
 #include "poulsback_va.h"
@@ -60,8 +60,7 @@ static bool overlay_transport(const struct pb_va_driver *drv)
     const struct pb_va_x11_ops *x = drv->x11;
     const struct pb_va_ops *o = &drv->ops;
     return x->xv_open && x->xv_grab && x->xv_put && x->xv_stop && x->xv_close && x->opaque &&
-           x->viewable && o->bo_display_wait_supported && o->bo_display_wait && o->clock_ns &&
-           o->sleep_until_ns;
+           x->viewable && o->bo_display_wait && o->clock_ns;
 }
 
 /* The overlay ports the process holds. Two VA displays on one X Display are one X client, so the
@@ -239,14 +238,10 @@ static bool overlay_refused_now(struct pb_va_driver *drv, uint32_t window)
     return other;
 }
 
-/* The plane reads the replaced image until the next vblank's load at the latest. A destroyed
- * surface's pixmap goes now. */
+/* The plane shows another image or none. A destroyed surface's pixmap goes now. */
 static void overlay_replaced(struct pb_va_driver *drv)
 {
     struct pb_va_overlay *o = &drv->overlay;
-    struct pb_va_surface *s = o->current ? pb_va_lookup_surface(drv, o->current) : NULL;
-    if (s && s->overlay_shown)
-        s->overlay_release_ns = drv->ops.clock_ns(drv->ops.user) + PB_VA_OVERLAY_TIMED_RELEASE_NS;
     o->current = 0;
     if (o->deferred_pixmap)
         drv->x11->free_pixmap(drv->x11->user, drv->x11_dpy, o->deferred_pixmap);
@@ -685,11 +680,6 @@ static int overlay_put(struct pb_va_driver *drv, struct pb_va_present_ring **rin
     if (drv->terminating || !surface || !ring)
         return -1; /* a surface destroyed meanwhile stays on the plane (its pixmap deferred) */
     if (err == POULSBACK_PBS1_SHOWN) {
-        if (!o->release)
-            o->release =
-                drv->ops.bo_display_wait_supported(drv->ops.user, drv->drm_fd, surface->bo.handle)
-                    ? 1
-                    : -1;
         if (!detached) {
             if (o->current != id)
                 overlay_replaced(drv);
@@ -697,7 +687,6 @@ static int overlay_put(struct pb_va_driver *drv, struct pb_va_present_ring **rin
             o->drawable = window;
             o->plane_on = true;
             surface->overlay_shown = true;
-            surface->overlay_release_ns = 0;
         }
         retire(drv, ring); /* the 3D buffers go as they become idle */
         n->shown++;
@@ -726,45 +715,27 @@ VAStatus pb_va_overlay_release_locked(struct pb_va_driver *drv, VASurfaceID id, 
     if (!s || (!s->overlay_shown && o->sending != id))
         return VA_STATUS_SUCCESS;
     const bool still_current = o->current == id || o->sending == id;
-    uint64_t deadline = 0;
     const uint32_t handle = s->bo.handle;
     if (o->sending == id) {
         if (!can_orphan)
             n->refused_while_shown++;
         return VA_STATUS_ERROR_SURFACE_BUSY;
     }
-    if (o->release < 0) {
-        if (!s->overlay_release_ns) { /* still the plane's image: no time bound yet */
-            if (!can_orphan)
-                n->refused_while_shown++;
-            return VA_STATUS_ERROR_SURFACE_BUSY;
-        }
-        deadline = s->overlay_release_ns;
+    /* 0: no pin left. After an error the pin may remain. */
+    int rc = drv->ops.bo_display_wait(drv->ops.user, drv->drm_fd, handle, 0);
+    if (rc == 0) {
         s->overlay_shown = false;
-        s->overlay_release_ns = 0;
-        if (drv->ops.clock_ns(drv->ops.user) >= deadline)
-            return VA_STATUS_SUCCESS;
-    } else {
-        /* 0: no pin left. After an error the pin may remain. */
-        const int rc = drv->ops.bo_display_wait(drv->ops.user, drv->drm_fd, handle, 0);
-        if (rc == 0) {
-            s->overlay_shown = false;
-            return VA_STATUS_SUCCESS;
-        }
-        if (rc < 0 || (can_orphan && still_current)) {
-            if (!can_orphan)
-                n->refused_while_shown++;
-            return VA_STATUS_ERROR_SURFACE_BUSY;
-        }
+        return VA_STATUS_SUCCESS;
+    }
+    if (rc < 0 || (can_orphan && still_current)) {
+        if (!can_orphan)
+            n->refused_while_shown++;
+        return VA_STATUS_ERROR_SURFACE_BUSY;
     }
     const uint64_t start = drv->ops.clock_ns(drv->ops.user);
-    int rc = 0;
     pb_va_unlock_for_wait(drv);
-    if (deadline)
-        drv->ops.sleep_until_ns(drv->ops.user, deadline);
-    else
-        rc = drv->ops.bo_display_wait(drv->ops.user, drv->drm_fd, handle,
-                                      PB_VA_OVERLAY_RELEASE_WAIT_NS);
+    rc =
+        drv->ops.bo_display_wait(drv->ops.user, drv->drm_fd, handle, PB_VA_OVERLAY_RELEASE_WAIT_NS);
     pb_va_relock_after_wait(drv);
     const uint64_t waited = drv->ops.clock_ns(drv->ops.user) - start;
     n->release_waits++;
@@ -787,7 +758,6 @@ void pb_va_overlay_detach_pixmap(struct pb_va_driver *drv, struct pb_va_surface 
     const uint32_t pixmap = s->overlay_pixmap;
     s->overlay_pixmap = 0;
     s->overlay_shown = false;
-    s->overlay_release_ns = 0;
     if (!pixmap)
         return;
     if (o->sending == s->hdr.id) {
@@ -798,7 +768,6 @@ void pb_va_overlay_detach_pixmap(struct pb_va_driver *drv, struct pb_va_surface 
         return;
     }
     if (o->current == s->hdr.id) {
-        overlay_queue_orphan_pixmap(o, o->deferred_pixmap);
         o->deferred_pixmap = pixmap;
         o->current = 0;
         return;
@@ -822,8 +791,6 @@ void pb_va_overlay_forget(struct pb_va_driver *drv, struct pb_va_surface *s)
         return;
     }
     /* The plane shows it: its framebuffer stays until the plane shows another image. */
-    if (o->deferred_pixmap)
-        drv->x11->free_pixmap(drv->x11->user, drv->x11_dpy, o->deferred_pixmap);
     o->deferred_pixmap = s->overlay_pixmap;
     o->current = 0;
 }
@@ -1089,13 +1056,9 @@ void pb_va_x11_release(struct pb_va_driver *drv)
         for (uint32_t i = 0; i < PB_VA_OVERLAY_REASONS; i++)
             fprintf(stderr, "%s%s %u", i ? ", " : "", why[i], n->sgx[i]);
         fprintf(stderr,
-                "), imports %u, release %s: waits %u, max %llu us, refused while shown %u, "
+                "), imports %u, release waits %u, max %llu us, refused while shown %u, "
                 "orphans %u; refused %u, rings %u, resizes %u, slot waits %u\n",
-                n->imports,
-                drv->overlay.release > 0   ? "exact"
-                : drv->overlay.release < 0 ? "timed"
-                                           : "unused",
-                n->release_waits, (unsigned long long)(n->release_wait_max_ns / 1000u),
+                n->imports, n->release_waits, (unsigned long long)(n->release_wait_max_ns / 1000u),
                 n->refused_while_shown, n->orphans, drv->present.refused, drv->present.rings,
                 drv->present.resizes, drv->present.waits);
         trace_times(drv);

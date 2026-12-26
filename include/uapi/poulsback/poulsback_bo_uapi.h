@@ -16,8 +16,9 @@ extern "C" {
  * CPU_WC. */
 #define POULSBACK_BO_CPU_WC 1U
 /* Scanout: a KMS framebuffer may be made of it (ADDFB2). Only with CPU_WC, in
- * the GENERAL or 2D class, at most 16 MiB. */
+ * the GENERAL or 2D class, at most POULSBACK_BO_SCANOUT_MAX_BYTES. */
 #define POULSBACK_BO_SCANOUT 2U
+#define POULSBACK_BO_SCANOUT_MAX_BYTES (16U << 20)
 /* No wait: a creation over the budget fails with -ENOSPC at once instead of
  * waiting for storage that only unreleased jobs hold. Not kept in the BO. */
 #define POULSBACK_BO_NO_WAIT 4U
@@ -36,6 +37,7 @@ extern "C" {
 #define POULSBACK_BO_CLASS_PDS 1U
 #define POULSBACK_BO_CLASS_CODE 2U
 #define POULSBACK_BO_CLASS_DEPTH 3U
+#define POULSBACK_BO_DEPTH_MAX_BYTES (20U << 20) /* a larger DEPTH BO fails with -E2BIG */
 #define POULSBACK_BO_CLASS_2D 4U
 /* Background objects: addressed relative to the 3D request base 0x30000000. */
 #define POULSBACK_BO_CLASS_PARAMETER 5U

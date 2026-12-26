@@ -20,7 +20,7 @@ record=/run/poulsback-sleep
 why_sleep() {
     case "$1" in
         s2idle | state) echo "sleep refused: the Poulsback driver supports only deep sleep (S3) and hibernation; select deep in /sys/power/mem_sleep or boot with mem_sleep_default=deep" ;;
-        board) echo "sleep unavailable: the driver found no power ports on this Oak Trail board" ;;
+        board) echo "sleep unavailable: this Oak Trail board's power ports or memory layout do not allow it" ;;
         hdmi) echo "sleep refused: turn the HDMI output off first" ;;
         held | engine | video | display) echo "sleep unavailable: the GPU is held after an error; a reboot restores it" ;;
         *) return 1 ;;

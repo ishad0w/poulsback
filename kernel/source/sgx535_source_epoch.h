@@ -25,14 +25,11 @@ bool sgx535_epoch_pci_bound(struct pci_dev *);
  * keeps the engine on HOLD). Nothing to do for a device the epoch was never bound to (a probe that
  * failed before the bind). */
 int sgx535_epoch_close(struct drm_device *);
-/* Around a complete external MMU, GTT or GEM write operation, not a per-PTE check: begin holds the
- * common admission until the same task's end. Lock order: admission, the caller's reservation or
- * MMU semaphore, source and PTE spinlocks. Allowed before epoch_bind; never clears a loss. */
+/* Around a complete display GTT, GEM or plane operation, not a per-PTE check: begin holds the
+ * common admission until the same task's end. Lock order: admission, the caller's reservation,
+ * source and PTE spinlocks. Allowed before epoch_bind; never clears a loss. */
 int sgx535_epoch_external_begin(struct drm_device *);
 int sgx535_epoch_external_end(struct drm_device *);
-/* Whether this task is inside such an operation: an internal MMU writer may join it. It admits
- * nothing; the outer caller owns begin and end. */
-bool sgx535_epoch_external_active(struct drm_device *);
 /* The engine's claim: refused (-EBUSY) while claimed and after PM or removal closed the source. It
  * stays until the engine gives it back, after a refused allocation or at a successful unload. */
 int sgx535_epoch_executor_claim(struct drm_device *);

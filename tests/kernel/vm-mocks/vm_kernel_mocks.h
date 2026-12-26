@@ -17,10 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
+typedef unsigned int gfp_t;
 /* Normal VM/scene suites use the product's default disabled diagnostics
  * (mock_debug_mask 0); a suite sets a category to reach its prints. Actual
  * enabled release arguments/order have a separate source-body fixture. */
@@ -46,9 +48,11 @@ int poulsback_engine_vm_unmapped(struct poulsback_vm *vm)
 }
 #ifndef MOCK_VIDEO_SUITE /* the video suite builds the real one */
 int poulsback_video_vm_unmapped(struct poulsback_vm *vm);
+static unsigned mock_video_unmaps; /* the calls */
 int poulsback_video_vm_unmapped(struct poulsback_vm *vm)
 {
     (void)vm;
+    mock_video_unmaps++;
     return 0;
 }
 #endif
@@ -128,6 +132,12 @@ static void (*mock_page_address_hook)(const struct page *page);
 static void (*mock_flush_hook)(void *address);
 static unsigned mock_pages_live, mock_page_serial, mock_page_fail_in;
 
+/* P as an allocator gives it: old memory unless the caller asks for a clear one. */
+static inline void *mock_fill(void *p, size_t size, unsigned gfp)
+{
+    return p ? memset(p, gfp & __GFP_ZERO ? 0 : 0xa5, size) : NULL;
+}
+
 static struct page *alloc_page(unsigned gfp)
 {
     struct page *page;
@@ -141,7 +151,7 @@ static struct page *alloc_page(unsigned gfp)
     page->data = aligned_alloc(PAGE_SIZE, PAGE_SIZE);
     if (!page->data)
         abort();
-    memset(page->data, 0, PAGE_SIZE);
+    mock_fill(page->data, PAGE_SIZE, gfp);
     page->phys = 0x10000000ULL + (u64)++mock_page_serial * PAGE_SIZE;
     page->gfp = gfp;
     mock_pages_live++;
@@ -170,6 +180,7 @@ static u64 page_to_phys(const struct page *page)
 }
 
 static unsigned mock_flushes;
+static u64 mock_flush_bytes;
 static void clflush_cache_range(void *address, unsigned int size)
 {
     /* Multi-line/page flushes stay outside raw_spinlock and IRQ lock; a single
@@ -177,6 +188,7 @@ static void clflush_cache_range(void *address, unsigned int size)
     if (mock_raw_depth || (mock_in_irq && size > 64U))
         abort();
     mock_flushes++;
+    mock_flush_bytes += size;
     if (mock_flush_hook)
         mock_flush_hook(address);
 }
@@ -193,7 +205,7 @@ static void *kzalloc(size_t size, unsigned gfp)
 
 static inline void *kmalloc(size_t size, unsigned gfp)
 {
-    return kzalloc(size, gfp);
+    return mock_fill(malloc(size), size, gfp);
 }
 
 static void kfree(const void *p)

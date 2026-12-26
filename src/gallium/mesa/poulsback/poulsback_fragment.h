@@ -22,19 +22,18 @@ struct poulsback_fragment;
 
 /* NULL with *REFUSAL set. */
 struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *nir,
-                                                     bool packed_uniforms, const char **refusal);
+                                                     const char **refusal);
 /* The load draw's program: unit 0 at TC0 is the colour. NULL without memory. */
 struct poulsback_fragment *poulsback_fragment_create_load(void);
 /* Reads one logical slice of a physical volume into its 2D staging image. */
 struct poulsback_fragment *poulsback_fragment_create_slice_load(uint32_t px, uint32_t py,
                                                                 uint32_t pz, uint32_t width,
                                                                 uint32_t height, uint32_t slice);
-/* A raw-volume pass, preserving the mip or replacing the selected slice, for the band of raw rows
- * that ends at END_ROW. */
+/* A raw-volume pass, preserving the mip or replacing the selected slice. The state's height is that
+ * of the raw rows from the drawn band's first to the mip's last. */
 struct poulsback_fragment *poulsback_fragment_create_slice(uint32_t px, uint32_t py, uint32_t pz,
                                                            uint32_t width, uint32_t height,
-                                                           uint32_t slice, bool preserve,
-                                                           uint32_t end_row);
+                                                           uint32_t slice, bool preserve);
 void poulsback_fragment_destroy(struct poulsback_fragment *f);
 bool poulsback_fragment_reads_color(const struct poulsback_fragment *f);
 /* gl_PointCoord is always TC0, two components. */
@@ -45,6 +44,9 @@ uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f
  * bound is unknown. *NAME is the program's. */
 bool poulsback_fragment_loop_truncated(const struct poulsback_fragment *f, uint32_t cap,
                                        const void *cb, uint32_t bytes, const char **name);
+/* Whether every loop ends by itself within CAP rounds; false when a bound is unknown. */
+bool poulsback_fragment_loop_finishes(const struct poulsback_fragment *f, uint32_t cap,
+                                      const void *cb, uint32_t bytes);
 /* Whether its loops were unrolled to their static bound: the whole code runs per pixel, without a
  * cap. */
 bool poulsback_fragment_unrolled(const struct poulsback_fragment *f);
@@ -104,8 +106,8 @@ bool poulsback_fragment_slot_scale(const struct poulsback_fragment *f, uint32_t 
 struct poulsback_fragment_texture {
     struct sgx535_fs_sampler form;
     uint32_t words[3];
-    uint32_t depth_lod[4]; /* F32: LOD bias, MIN_LOD, MAX_LOD, bias limit */
-    uint32_t color_lod[4], lod_words[3];
+    uint32_t lod[4]; /* F32: LOD bias, MIN_LOD, MAX_LOD, bias limit */
+    uint32_t lod_words[3];
     uint32_t plane_bytes; /* a float texture's step from plane to plane, else 0 */
     uint32_t border[4];   /* the border colour per GL component, F32 */
     uint32_t width, height, depth;

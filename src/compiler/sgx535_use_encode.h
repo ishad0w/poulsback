@@ -129,14 +129,12 @@ enum sgx535_use_status sgx535_use_encode(const struct sgx535_use_instruction *, 
 /* Five instructions at WORDS that read four dwords into temporaries from DST: the F32 index
  * (register INDEX of source bank INDEX_BANK) becomes a dword index in temporary ADDR, masked by SA
  * word MASK, and is added to sa0. LDAD starts one dword past the address, so sa0 points one dword
- * before the data. All but the wait carry .skipinv. */
-enum sgx535_use_status sgx535_use_fetch4(uint32_t *words, uint32_t dst, uint32_t addr,
-                                         uint32_t index_bank, uint32_t index, uint32_t mask);
-
-/* COUNT instructions at WORDS without .skipinv, so that they run in a quad's invalid instances too,
- * as an instruction whose result reaches a gradient has to; flow controls keep their words
+ * before the data. All but the wait carry .skipinv if SKIPINV: an instruction whose result reaches a
+ * gradient has to run in the quad's invalid instances too
  * (docs/internals/compiler/fragment.md#invalid-instances). */
-void sgx535_use_run_invalid(uint32_t *words, uint32_t count);
+enum sgx535_use_status sgx535_use_fetch4(uint32_t *words, uint32_t dst, uint32_t addr,
+                                         uint32_t index_bank, uint32_t index, uint32_t mask,
+                                         bool skipinv);
 
 /* The end of the branchless COUNT instructions at WORDS, past the last sample or gradient, with
  * .skipinv: nothing there needs a quad's invalid instances. Flow controls and limm keep their
@@ -146,7 +144,7 @@ void sgx535_use_skip_tail(uint32_t *words, uint32_t count);
 /* fetch4's first two instructions: the index as an unsigned integer in the low half of temporary
  * ADDR, masked by SA word MASK. */
 enum sgx535_use_status sgx535_use_index(uint32_t *words, uint32_t addr, uint32_t index_bank,
-                                        uint32_t index, uint32_t mask);
+                                        uint32_t index, uint32_t mask, bool skipinv);
 
 /* One dword of the instance's local area: the address is the base plus (the offset register's high
  * half) x the instance number plus its low half. The offset must be a register, and the access is

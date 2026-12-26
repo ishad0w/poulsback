@@ -121,14 +121,14 @@ static struct poulsback_fragment *fragment(unsigned varyings, unsigned textures,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "stencil scissor test program");
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     CHECK(f && !refusal);
     ralloc_free(b.shader);
     return f;
 }
 
 /* ---- the context: a 64x64 colour attachment with a depth and stencil buffer ---- */
-static struct pipe_screen screen = {.caps.packed_uniforms = true};
+static struct pipe_screen screen;
 static struct state states[STATE_KINDS];
 static struct pipe_resource colour_image = {.format = PIPE_FORMAT_B8G8R8A8_UNORM},
                             depth_image = {.format = PIPE_FORMAT_Z24_UNORM_S8_UINT};

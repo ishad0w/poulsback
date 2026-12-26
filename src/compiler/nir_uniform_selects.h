@@ -115,15 +115,15 @@ static inline unsigned integer_dwords(const struct glsl_type *type, unsigned wor
     return size;
 }
 
-/* The indexed reads that become selects, beside the integer ones, which always do: none, those a
- * branch condition is computed from, or all. */
-enum indexed_reads { READS_INTEGER, READS_CONDITION, READS_ALL };
+/* The indexed reads that become selects, beside the integer ones, which always do: none, those of
+ * one of two dwords in the uniform space, those a branch condition is computed from, or all. */
+enum indexed_reads { READS_INTEGER, READS_PAIRS, READS_CONDITION, READS_ALL };
 /* integer (by def index): loads whose words the upload converts; chosen: those READS_CONDITION
  * takes. strided: a loop's stride leaves some read fewer elements, which strides makes the selects;
  * without it they are those the index's own arithmetic leaves. */
 struct selects {
     BITSET_WORD *integer, *chosen;
-    bool all, strides, strided;
+    bool all, pairs, strides, strided;
     unsigned variables;
     struct {
         uint32_t base, words;
@@ -239,7 +239,8 @@ static inline bool uniform_selects_load(nir_builder *b, nir_intrinsic_instr *x, 
                              .origin = ubo ? 0 : nir_intrinsic_base(x),
                              .components = x->def.num_components,
                              .integer = BITSET_TEST(context->integer, x->def.index)};
-    if (!context->all && !r.integer && !BITSET_TEST(context->chosen, x->def.index))
+    const bool pair = context->pairs && !ubo && r.components == 1 && nir_intrinsic_range(x) == 2;
+    if (!context->all && !pair && !r.integer && !BITSET_TEST(context->chosen, x->def.index))
         return false;
     const int64_t size = r.unit * (int64_t)r.components;
     r.high = r.low + (int64_t)nir_intrinsic_range(x) - size;
@@ -307,7 +308,8 @@ static inline bool uniform_selects(nir_shader *s, enum indexed_reads reads, bool
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(s);
     BITSET_WORD *real = NULL;
-    struct selects context = {.all = reads == READS_ALL, .strides = strides};
+    struct selects context = {
+        .all = reads == READS_ALL, .pairs = reads == READS_PAIRS, .strides = strides};
     bool progress = false;
     nir_index_ssa_defs(impl);
     real = BITSET_CALLOC(impl->ssa_alloc);
