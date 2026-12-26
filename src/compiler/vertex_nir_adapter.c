@@ -18,6 +18,34 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Vertex programs take two sets of NIR options, one in the state tracker and one here, and they are
+ * not to be joined: with the adapter's lowerings in the first set too, Mesa's passes run on lowered
+ * forms and other code comes out, longer where flrp is lowered early
+ * (tests/compiler/vs-blend-written-out.vert: 23 instructions for 21).
+ *
+ * Both hold these fields. Unrolling is budgeted for four scalar lanes: Mesa's cost limit is 26 times
+ * max_unroll_iterations. The others keep Mesa from forming byte, word, carry and saturating integer
+ * operations, which the adapter refuses, and make a dot product one that fills every lane. */
+#define SHARED_OPTIONS                                                                             \
+    .max_unroll_iterations = 3, .fdot_replicates = true, .lower_extract_byte = true,               \
+    .lower_extract_word = true, .lower_insert_byte = true, .lower_insert_word = true,              \
+    .lower_uadd_carry = true, .lower_usub_borrow = true, .lower_uadd_sat = true,                   \
+    .lower_usub_sat = true
+
+/* The state tracker's set. Of the adapter's lowerings it has three. Uniforms are reads of UBO 0,
+ * whose offsets are bytes in every program: the offset of a plain uniform counts dwords in a GL
+ * program (packed_uniforms), but vec4s in one from TGSI or of Mesa's HUD. */
+const nir_shader_compiler_options sgx535_vertex_frontend_options = {
+    SHARED_OPTIONS, .lower_fdph = true, .lower_fmod = true, .lower_bitops = true,
+    .lower_uniforms_to_ubo = true};
+
+/* The adapter's set: the lowerings both stages take from NIR; this stage has its own floor, ceil,
+ * fract, sign and trunc. */
+#define LOWERED(field) .field = true,
+static const nir_shader_compiler_options adapter_options = {SGX535_NIR_LOWERING(LOWERED)
+                                                                SHARED_OPTIONS};
+#undef LOWERED
+
 /* A loop being read: where its rounds start, and its exits to place. */
 struct loop {
     uint32_t top, exit_count;
@@ -1883,13 +1911,7 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     s = nir_shader_clone(NULL, source);
     if (!s)
         return SGX535_VERTEX_INVALID;
-    /* The lowerings both stages take from NIR; this stage has its own floor, ceil, fract, sign and
-     * trunc. */
-    nir_shader_compiler_options options = *s->options;
-#define LOWERED(field) options.field = true;
-    SGX535_NIR_LOWERING(LOWERED)
-#undef LOWERED
-    s->options = &options;
+    s->options = &adapter_options;
     /* The outputs are written once, at the end, so that no output store is inside a branch. */
     NIR_PASS(_, s, nir_lower_returns);
     NIR_PASS(_, s, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(s),
@@ -1899,7 +1921,7 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     /* The copy holds raw bits, so indexed uniforms read as integers become selects. */
     if (attempt.arrays < ARRAYS_TABLES)
         NIR_PASS(_, s, arrays_to_memory, out->memory, &out->memory_words,
-                 SGX535_VERTEX_MAX_MEMORY_WORDS);
+                 SGX535_VERTEX_MAX_MEMORY_WORDS, 1, NULL);
     bool trees = false;
     NIR_PASS(trees, s, uniform_selects,
              attempt.arrays == ARRAYS_SELECTS ? READS_ALL : READS_INTEGER, attempt.strides,
@@ -1931,8 +1953,6 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     const nir_lower_tex_options tex = {
         .lower_txp = ~0u, .lower_rect = true, .lower_1d = true, .lower_invalid_implicit_lod = true};
     NIR_PASS(_, s, nir_lower_tex, &tex);
-    /* st/mesa has lowered flrp for its own options; the clone's need it for 32 bits too */
-    s->info.flrp_lowered = false;
     NIR_PASS(_, s, nir_lower_flrp, 32, false);
     NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
     optimize(s);
@@ -2103,9 +2123,10 @@ enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *source,
     return status;
 }
 
-/* Whether P links with every output it writes, up to the coordinates a link takes, for the elements
- * that cost most: signed halves, unpacked and clamped. A texture read is the unit's own. */
-static bool links_all(const struct sgx535_vertex_nir_program *p)
+/* Whether P links, by the link's last step only with LAST, with every output it writes, up to the
+ * coordinates a link takes, for the elements that cost most: signed halves, unpacked and clamped. A
+ * texture read is the unit's own. */
+static bool links_all(const struct sgx535_vertex_nir_program *p, bool last)
 {
     static const struct sgx535_vertex_sampler unit[SGX535_VERTEX_SAMPLERS];
     uint8_t components[SGX535_VERTEX_INPUTS];
@@ -2118,15 +2139,18 @@ static bool links_all(const struct sgx535_vertex_nir_program *p)
         tc[n++] = (struct sgx535_vertex_tc){
             .location = p->output[o].location,
             .components = p->output[o].location == SGX535_VERTEX_POINT_SIZE ? 1u : 4u};
-    const bool fits = code && sgx535_vertex_nir_link_forms(p, components, tc, n, 0, unit, code) !=
-                                  SGX535_VERTEX_RANGE;
+    bool fits = code && sgx535_vertex_nir_link_step(p, components, tc, n, 0, unit, false, code) !=
+                            SGX535_VERTEX_RANGE;
+    if (code && last && !fits)
+        fits = sgx535_vertex_nir_link_step(p, components, tc, n, 0, unit, true, code) !=
+               SGX535_VERTEX_RANGE;
     free(code);
     return fits;
 }
 
 enum sgx535_vertex_status
 sgx535_nir_vertex_ir_shorter(const struct nir_shader *source,
-                             const struct sgx535_vertex_nir_program *first, bool scratch,
+                             const struct sgx535_vertex_nir_program *first, bool scratch, bool last,
                              struct sgx535_vertex_nir_program *out)
 {
     struct attempt attempt = {first->all_selects ? ARRAYS_CONDITIONS : ARRAYS_FETCHED, true,
@@ -2136,10 +2160,13 @@ sgx535_nir_vertex_ir_shorter(const struct nir_shader *source,
         return SGX535_VERTEX_UNSUPPORTED;
     status = retry_registers(vertex_spill(source, out, false, attempt), source, out, attempt);
     /* A condition may read a constant table, and one that is fetched may not fit. */
-    if (first->all_selects && out->memory_words &&
-        (status == SGX535_VERTEX_UNSUPPORTED || (status == SGX535_VERTEX_OK && !links_all(out)))) {
+    const bool unlinked = first->all_selects && out->memory_words && status == SGX535_VERTEX_OK &&
+                          !links_all(out, last);
+    if (unlinked ||
+        (first->all_selects && out->memory_words && status == SGX535_VERTEX_UNSUPPORTED)) {
         attempt.arrays = ARRAYS_TABLES;
         status = retry_registers(vertex_spill(source, out, false, attempt), source, out, attempt);
+        out->tables_unlinked = unlinked;
     }
     return status;
 }

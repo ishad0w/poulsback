@@ -22,6 +22,10 @@
  *
  * usage: poulsback-code-ledger */
 #include "poulsback_engine.c"
+/* the writer's header has an align() of its own */
+#define align poulsback_frame_align
+#include "poulsback_frame_private.h"
+#undef align
 #include <linux/sync_file.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -37,9 +41,6 @@ static unsigned checks;
         checks++;                                                                                  \
     } while (0)
 
-/* poulsback_frame_private.h: the writer's program places and the CODE range's start */
-int poulsback_frame_programs_prepare(struct poulsback_frame_writer *,
-                                     const struct poulsback_frame_space *);
 #define CODE_START 0x40000000u
 #define RANGE_PAGES 768u /* 3 MiB of 4 KiB pages */
 #define FAKE_BOS 4096u
@@ -173,14 +174,14 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 static uint32_t words[2u * 4096u];
 static int heavy_frame(struct poulsback_engine *e, uint64_t id)
 {
-    struct poulsback_frame_space space = {.program_count = HEAVY};
+    struct poulsback_frame_plan plan = {.program_count = HEAVY};
     for (uint32_t i = 0; i < HEAVY; i++)
-        space.program[i] = (struct poulsback_frame_gpu_program){
+        plan.program[i] = (struct poulsback_frame_gpu_program){
             .id = id + i, .words = words, .instruction_count = 4096u};
     engine_enter(e);
     int ret = frame_open(e, false);
     if (!ret)
-        ret = poulsback_frame_programs_prepare(e->writer, &space);
+        ret = poulsback_frame_programs_prepare(e->writer, &plan);
     discard_owned(e);
     poulsback_frame_abort(e->writer);
     engine_leave(e);
@@ -241,17 +242,17 @@ static void test_held(int fd)
     struct poulsback_engine *e[HELD_MAX];
     uint32_t programs_from[HELD_MAX], programs_to[HELD_MAX]; /* each held engine's program BOs */
     unsigned made = 0;
-    struct poulsback_frame_space space = {.program_count = HEAVY};
+    struct poulsback_frame_plan plan = {.program_count = HEAVY};
     for (; made < HELD_MAX; made++) {
         if (poulsback_engine_create(fd, &e[made]))
             break;
         for (uint32_t i = 0; i < HEAVY; i++)
-            space.program[i] = (struct poulsback_frame_gpu_program){
+            plan.program[i] = (struct poulsback_frame_gpu_program){
                 .id = 50000u + 10u * made + i, .words = words, .instruction_count = 4096u};
         engine_enter(e[made]); /* held: its frame stays open */
         programs_from[made] = next_handle;
         const bool placed = !frame_open(e[made], false) &&
-                            !poulsback_frame_programs_prepare(e[made]->writer, &space);
+                            !poulsback_frame_programs_prepare(e[made]->writer, &plan);
         programs_to[made] = next_handle;
         if (!placed) {
             made++;
@@ -347,7 +348,7 @@ static void test_witness_trim(int fd)
     struct slot *s = &a->slots[SLOTS];
     CHECK(!poulsback_bo_create(fd, POULSBACK_BO_CLASS_GENERAL, POULSBACK_BO_NO_WAIT,
                                POULSBACK_ENGINE_WITNESSES * 4u, PROT_READ | PROT_WRITE,
-                               &s->witness_bo, NULL));
+                               &s->witness_bo));
     snprintf(s->witness[0], sizeof(s->witness[0]), "%s", "utility-loop");
     s->witnesses = 1;
     ((uint32_t *)s->witness_bo.map)[0] = 25u; /* the rounds its loop ran past the cap */

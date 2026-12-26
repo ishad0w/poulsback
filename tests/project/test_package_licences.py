@@ -15,6 +15,8 @@ import tarfile
 import tempfile
 import unittest
 
+from test_packages import commands
+
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGING = ROOT / "packaging"
@@ -26,11 +28,6 @@ APPS = {key: spec for key, spec in SPEC["packages"].items() if "app" in spec}
 DEBIAN_GPL = "/usr/share/common-licenses/GPL-2"
 NOTICE = re.compile(r"(?:Copyright (?:©|\([Cc]\))|SPDX-FileCopyrightText:)\s+(.+?)\s*$")
 PERMISSION = re.compile(r"Permission is hereby granted.*?IN THE\s+SOFTWARE\.", re.S)
-
-
-def logical_lines(text):
-    """Shell lines with their backslash continuations joined."""
-    return re.sub(r"\\\n\s*", " ", text).splitlines()
 
 
 def function_body(text, name):
@@ -50,8 +47,8 @@ def gpl_copyrights():
 def installs(text):
     """(source, destination) of every `install` in a shell recipe, outer quotes removed."""
     found = []
-    for line in logical_lines(text):
-        match = re.match(r'\s*install(?: -m ?\d+| -[A-Za-z0-9]+)* (.+) ("[^"]+"|\S+)$', line)
+    for line in commands(text):
+        match = re.match(r'install(?: -m \d+| -[A-Za-z0-9]+)* (.+) ("[^"]+"|\S+)$', line)
         if match:
             sources = match.group(1).strip().strip('"').split('" "')
             found.extend((source, match.group(2).strip('"')) for source in sources)
@@ -185,7 +182,7 @@ class TestRecipesInstallLicences(unittest.TestCase):
     def check_app_loop(self, text, root):
         """A recipe's application packages copy the app build's root whole."""
         self.assertIn("/apps/*; do", text)
-        self.assertIn(root, "\n".join(logical_lines(text)))
+        self.assertIn(root, "\n".join(commands(text)))
 
     def test_void(self):
         stack = (TARGETS / "void/package-stack.sh").read_text()
@@ -196,7 +193,7 @@ class TestRecipesInstallLicences(unittest.TestCase):
         # Each create_package's notices: the XLibre ones its build combined, ours otherwise.
         copyright = None
         names = []
-        for line in logical_lines(stack):
+        for line in commands(stack):
             if line.startswith("copyright="):
                 copyright = line.removeprefix("copyright=")
             elif line.startswith("create_package "):
@@ -216,7 +213,7 @@ class TestRecipesInstallLicences(unittest.TestCase):
 
         kernel = (TARGETS / "void/package-kernel.sh").read_text()
         done = installs(kernel)
-        created = [line for line in logical_lines(kernel) if line.startswith("xbps-create ")]
+        created = [line for line in commands(kernel) if line.startswith("xbps-create ")]
         self.assertEqual(len(created), 3)
         gpl = gpl_copyrights()
         for line in created:
@@ -258,7 +255,7 @@ class TestRecipesInstallLicences(unittest.TestCase):
         stack = (TARGETS / "alpine/package-stack.sh").read_text()
         self.assertIn(
             'install -m644 "$recipe/../../../LICENSES/GPL-2.0-only.txt" "$output/payload/GPL-2"',
-            logical_lines(stack),
+            commands(stack),
         )
         self.check_app_loop(stack, 'cp -a "$built/root/." "\\$pkgdir/"')
 
@@ -272,14 +269,23 @@ class TestRecipesInstallLicences(unittest.TestCase):
                 self.assertIn(f"{directory}/usr/share/licenses/{name}/copyright", destinations)
 
     def test_xlibre_build_combines_the_notices(self):
-        """build-xlibre.sh (Alpine, Void) writes copyright-xlibre plus the upstream COPYING for
-        both packages, the way Debian's build-xlibre.sh does."""
+        """build-xlibre.sh writes copyright-xlibre plus the upstream COPYING for both packages;
+        Debian's packages take these files."""
         text = (PACKAGING / "tools/build-xlibre.sh").read_text()
         combine = "{ cat \"$files/copyright-xlibre\"; sed 's/^/ /; s/^ $/ ./'"
         self.assertIn(combine, text)
-        self.assertIn(combine, (TARGETS / "debian/build-xlibre.sh").read_text())
         for part in ("server:xlibre-xserver", "input:xlibre-xf86-input-libinput"):
             self.assertIn(part, text)
+        debian = commands((TARGETS / "debian/build-xlibre.sh").read_text())
+        licences = "usr/share/licenses"
+        for line in (
+            f"server_notices=$dest/{licences}/xlibre-xserver/copyright",
+            f"input_notices=$build/input/{licences}/xlibre-xf86-input-libinput/copyright",
+            '$debpkg "$root" "$out/debs" --copyright "$server_notices"',
+            '$debpkg "$droot" "$out/debs" --copyright "$server_notices"',
+            '$debpkg "$iroot" "$out/debs" --copyright "$input_notices"',
+        ):
+            self.assertIn(line, debian)
 
     def test_gentoo(self):
         stack = (TARGETS / "gentoo/package-stack.sh").read_text()

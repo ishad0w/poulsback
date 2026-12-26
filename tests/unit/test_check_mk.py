@@ -43,6 +43,47 @@ class CheckMkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_mk.check(manifest_path=bad)
 
+    def test_scratch_words_must_be_the_struct(self):
+        source = (check_mk.MK_DIR / "resident-main.use").read_text()
+        header = check_mk.RING_HEADER.read_text()
+        check_mk.check_scratch_words(source, header)
+        for text, old, new in (
+            ("source", "#9 ta3d_jobs", "#10 ta3d_jobs"),
+            ("source", "#50..#65 chain_q", "#50..#64 chain_q"),
+            ("source", "#77 chain_run_flags", ""),
+            ("header", "poulsback_mk_u32 twod_q[16];", "poulsback_mk_u32 twod_q[12];"),
+            ("header", "poulsback_mk_u32 chain_late;", "poulsback_mk_u32 chain_later;"),
+        ):
+            texts = {"source": source, "header": header}
+            texts[text] = texts[text].replace(old, new, 1)
+            self.assertNotEqual(texts, {"source": source, "header": header})
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "scratch page words"):
+                check_mk.check_scratch_words(**texts)
+        last = header.index("};", header.index("struct poulsback_mk_scratch_page {"))
+        for field in (
+            "u32 other;",
+            "poulsback_mk_u64 wide;",
+            "poulsback_mk_u32 a, b;",
+            "poulsback_mk_u32 more[POULSBACK_MK_BUF_SLOTS];",
+        ):
+            changed = f"{header[:last]}\t{field}\n{header[last:]}"
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "not a u32"):
+                check_mk.check_scratch_words(source, changed)
+
+    def test_two_branches_in_an_instruction_pair_are_refused(self):
+        apart = "br end\nnop\n!p0 br end\nnop\nnop\nbr end\nbr end\nnop\nend:\nnop.end\n"
+        check_mk.check_branch_pairs(check_mk.assemble_use(apart))
+        for pair in (
+            "p0 br end\nbr end\n",
+            "br end\n!p0 br end\n",
+            "pn br end\nbr end\n",
+            "br end\npn br end\n",
+            "ba #4\np0 br end\n",
+        ):
+            source = f"nop\nnop\n{pair}end:\nnop.end\n"
+            with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, "pair at 0x10"):
+                check_mk.check_branch_pairs(check_mk.assemble_use(source))
+
     def test_use_window_two_pages(self):
         # The resident USE code runs on into code page 2 (PTE 1): 8 KiB, never more.
         page = bytearray()

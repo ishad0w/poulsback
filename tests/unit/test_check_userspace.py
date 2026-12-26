@@ -3,6 +3,7 @@
 # ruff: noqa: E402
 
 
+import contextlib
 import importlib.util
 import os
 from pathlib import Path
@@ -183,38 +184,57 @@ sys.exit(gate.run([[sys.executable, '-c', 'pass'],
         self.assertFalse(any(handle == 30 for handle, _signum in sent))
         self.assertEqual(sorted(call.args[0] for call in close.call_args_list), [10, 20, 30, 30])
 
+    @staticmethod
+    def alive(groups):
+        """The stat fields of each process that is in GROUPS or in a process group of theirs.
+        Zombies awaiting init reaping are dead and cannot execute."""
+        found = {}
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                fields = stat.read_text().rsplit(") ", 1)[1].split()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            pid = int(stat.parent.name)
+            if (pid in groups or int(fields[2]) in groups) and fields[0] != "Z":
+                found[pid] = fields
+        return found
+
     def test_term_cleans_both_owned_process_trees(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            child = "import os,pathlib,subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'], start_new_session=True); pathlib.Path(sys.argv[1]).write_text(str(os.getpid()) + ' ' + str(p.pid)); time.sleep(60)"
+            child = "import os,pathlib,subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'], start_new_session=True); new=pathlib.Path(sys.argv[1] + '.new'); new.write_text(str(os.getpid()) + ' ' + str(p.pid)); new.rename(sys.argv[1]); time.sleep(60)"
             harness = "import importlib.util,sys; s=importlib.util.spec_from_file_location('gate',sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); sys.exit(m.run([[sys.executable,'-c',sys.argv[2],sys.argv[3]],[sys.executable,'-c',sys.argv[2],sys.argv[4]]]))"
             markers = [root / "a", root / "b"]
             process = subprocess.Popen(
                 [sys.executable, "-c", harness, str(SCRIPT), child, *map(str, markers)]
             )
+            groups, handles = [], []
             try:
                 end = time.monotonic() + 5
                 while not all(path.exists() for path in markers) and time.monotonic() < end:
                     time.sleep(0.01)
                 self.assertTrue(all(path.exists() for path in markers))
                 groups = [int(pid) for path in markers for pid in path.read_text().split()]
+                for pid in groups:
+                    handles.append(os.pidfd_open(pid))
                 process.send_signal(signal.SIGTERM)
                 self.assertEqual(process.wait(timeout=5), 128 + signal.SIGTERM)
-                # Zombies awaiting init reaping are dead and cannot execute.
-                for stat in Path('/proc').glob('[0-9]*/stat'):
-                    try:
-                        fields = stat.read_text().rsplit(") ", 1)[1].split()
-                        self.assertFalse(
-                            (int(stat.parent.name) in groups or int(fields[2]) in groups)
-                            and fields[0] != 'Z',
-                            fields,
-                        )
-                    except FileNotFoundError:
-                        pass
+                # The gate waits for its builders only: their descendants have their SIGKILL
+                # when it ends, but may still be on their way out.
+                end = time.monotonic() + 5
+                while (alive := self.alive(groups)) and time.monotonic() < end:
+                    time.sleep(0.01)
+                self.assertEqual(alive, {})
             finally:
                 if process.poll() is None:
                     process.kill()
                     process.wait()
+                # A survivor stays frozen and would hold the output of this test open. Its number
+                # may have a new owner by now, its handle not.
+                for handle in handles:
+                    with contextlib.suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(handle, signal.SIGKILL)
+                    os.close(handle)
 
 
 if __name__ == "__main__":

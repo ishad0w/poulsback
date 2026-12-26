@@ -6,13 +6,10 @@
  * ([msvdx-mocks](msvdx-mocks/msvdx_kernel_mocks.h) over vm-mocks): the real
  * map, reset, MMU set-up, upload, reload and suspend against a register model
  * with the MTX RAM window, the core register port and a boot that answers with
- * the signature and the ring sizes; no firmware runs. The vendor image's
- * boot, before its signature, stores 0 to MMU_DIR_LIST_BASE2/3 and sets its
- * MMU_BANK_INDEX fields (seen on device: an unload before the first job
- * read BASE2 = 0 and held the unit). After a reload of either image every
- * register S3 compares reads what the host programmed, an unload compares
- * equal and powers off, and a register lost after the boot is still caught:
- * the unload refuses (-EIO), keeps the unit powered and names the register. */
+ * the signature; no firmware runs. After a load every register S3 compares
+ * reads what the host programmed, an unload compares equal and powers off, and
+ * a register lost after the boot is caught: the unload refuses (-EIO), keeps
+ * the unit powered and names the register. */
 #include "msvdx_kernel_mocks.h"
 
 #include "../../kernel/video/poulsback_msvdx_hw.c"
@@ -65,28 +62,23 @@ static unsigned memreq_bias;
 /* The MTX: its RAM by region (code, data) and word, through the RAM window at
  * the bank and address MTX_RAM_CTRL selects; its PC, through the core register
  * port; and its start, which boots only from the image's first instruction. */
-enum image { IMAGE_OURS, IMAGE_VENDOR };
-static enum image booting;
 static unsigned boots, boot_write;
-/* The model's own bank routing word: any value the host never writes. */
-#define MODEL_BANK_ROUTING 0x00005a00U
-#define MODEL_BANK_EXP 10U
-#define MODEL_BANK_BYTES (4U << MODEL_BANK_EXP)
-#define MODEL_TO_MTX_WORDS 194U
-#define MODEL_TO_HOST_WORDS 97U
-static u32 mtx_ram[2][MSVDX_FW_MAX_REGION_BYTES / 4U], mtx_pc;
+#define MODEL_REGION_BYTES 32768U
+static unsigned model_bank_exp = 10;
+#define MODEL_BANK_BYTES (4U << model_bank_exp)
+static u32 mtx_ram[2][MODEL_REGION_BYTES / 4U], mtx_pc;
 /* Words moved through the window, and those at an address outside their bank or
  * against the window's direction. */
 static unsigned ram_writes, ram_reads, ram_misrouted;
 /* Faults, 0 for none: the RAM window stays busy from the ram_busy_at-th word on
  * (1: before the first), the ram_corrupt_at-th word written is stored with one
- * bit changed, the core register port never answers, the boot writes this
- * signature (NO_SIGNATURE: none) or reports this TO_MTX ring size. */
+ * bit changed, the core register port never answers, or the boot writes this
+ * signature (NO_SIGNATURE: none). */
 #define NO_SIGNATURE 1U
 static struct {
     unsigned ram_busy_at, ram_corrupt_at;
     bool core_reg_stuck;
-    u32 signature, to_mtx_words;
+    u32 signature;
 } fault;
 
 static u32 *mtx_ram_word(bool read)
@@ -98,7 +90,7 @@ static u32 *mtx_ram_word(bool read)
 
     if (ctrl & MSVDX_MTX_RAM_CTRL_AUTOINC)
         REG(MSVDX_MTX_RAM_CTRL) += 4U;
-    if (at >= MSVDX_FW_MAX_REGION_BYTES || id != (data ? 0x18U : 0x10U) + at / MODEL_BANK_BYTES ||
+    if (at >= MODEL_REGION_BYTES || id != (data ? 0x18U : 0x10U) + at / MODEL_BANK_BYTES ||
         read != !!(ctrl & MSVDX_MTX_RAM_CTRL_READ)) {
         ram_misrouted++;
         return &nowhere;
@@ -108,22 +100,12 @@ static u32 *mtx_ram_word(bool read)
 
 static void mtx_start(void)
 {
-    const u32 comms = msvdx_fw_profile(MSVDX_FW_CHIP_POULSBO)->comms_area_addr;
-
     boot_write = writes;
     if (mtx_pc != MSVDX_FW_CODE_BASE)
         return;
     boots++;
-    if (booting == IMAGE_VENDOR) {
-        REG(MSVDX_MMU_DIR_LIST_BASE2) = 0;
-        REG(MSVDX_MMU_DIR_LIST_BASE3) = 0;
-        REG(MSVDX_MMU_BANK_INDEX) = MODEL_BANK_ROUTING;
-    }
-    REG(MSVDX_COMMS_TO_MTX_SIZE(comms)) =
-        fault.to_mtx_words ? fault.to_mtx_words : MODEL_TO_MTX_WORDS;
-    REG(MSVDX_COMMS_TO_HOST_SIZE(comms)) = MODEL_TO_HOST_WORDS;
     if (fault.signature != NO_SIGNATURE)
-        REG(MSVDX_COMMS_SIGNATURE(comms)) = fault.signature ? fault.signature : MSVDX_FW_SIGNATURE;
+        REG(MSVDX_COMMS_SIGNATURE) = fault.signature ? fault.signature : MSVDX_FW_SIGNATURE;
 }
 
 static u32 mock_mmio_read(u32 offset)
@@ -210,35 +192,43 @@ static void map(struct poulsback_msvdx_hw *hw)
     memset(regs, 0, sizeof(regs));
     memset(hw, 0, sizeof(*hw));
     writes = 0;
-    REG(MSVDX_MTX_RAM_BANK) = MODEL_BANK_EXP << MSVDX_MTX_RAM_BANK_SIZE_SHIFT;
+    REG(MSVDX_MTX_RAM_BANK) = model_bank_exp << MSVDX_MTX_RAM_BANK_SIZE_SHIFT;
     REG(MSVDX_CORE_ID) = 0x0303807fU;
     REG(MSVDX_CORE_REV) = 0x00010009U;
     CHECK(poulsback_msvdx_hw_map(&drm, hw) == 0);
 }
 
-static void reload(struct poulsback_msvdx_hw *hw, enum image image)
+static void reload(struct poulsback_msvdx_hw *hw)
 {
-    booting = image;
-    CHECK(poulsback_msvdx_hw_load_fw(&drm, hw, true, NULL) == 0);
+    CHECK(poulsback_msvdx_hw_reload_fw(&drm, hw, true) == 0);
     CHECK(hw->fw_ready);
 }
 
-/* The host's directory is in all four bases after the boot, invalidated after
- * the boot's last register store, and the image's bank routing is kept. */
-static void check_bound_after_boot(const struct poulsback_msvdx_hw *hw, u32 bank_index)
+/* The host's directory is in all four bases, invalidated once between the last of them and the boot;
+ * the load writes no MMU register after it. */
+static void check_bound_at_boot(const struct poulsback_msvdx_hw *hw)
 {
     const u32 bases[] = {MSVDX_MMU_DIR_LIST_BASE0, MSVDX_MMU_DIR_LIST_BASE1,
                          MSVDX_MMU_DIR_LIST_BASE2, MSVDX_MMU_DIR_LIST_BASE3};
-    unsigned i, invalidated = 0;
+    unsigned i, j, invalidated = 0;
 
+    CHECK(writes <= MAX_LOG);
     for (i = 0; i < ARRAY_SIZE(bases); i++)
         CHECK(REG(bases[i]) == hw->msvdx_pd_phys);
-    CHECK(REG(MSVDX_MMU_BANK_INDEX) == bank_index);
-    for (i = boot_write; i < writes && i < MAX_LOG; i++)
-        if (log_[i].offset == MSVDX_MMU_CONTROL0 && (log_[i].value & MSVDX_MMU_CTRL0_INVALDC))
-            invalidated++;
+    CHECK(REG(MSVDX_MMU_BANK_INDEX) == 0 && REG(MSVDX_MMU_CONTROL0) == 0);
+    for (i = 0; i < writes; i++) {
+        for (j = 0; j < ARRAY_SIZE(bases); j++) {
+            if (log_[i].offset != bases[j])
+                continue;
+            CHECK(i < boot_write);
+            invalidated = 0;
+        }
+        if (log_[i].offset == MSVDX_MMU_CONTROL0) {
+            CHECK(i < boot_write);
+            invalidated += !!(log_[i].value & MSVDX_MMU_CTRL0_INVALDC);
+        }
+    }
     CHECK(invalidated == 1);
-    CHECK((REG(MSVDX_MMU_CONTROL0) & 0x0fU) == 0);
 }
 
 static void unload_clean(struct poulsback_msvdx_hw *hw)
@@ -247,7 +237,7 @@ static void unload_clean(struct poulsback_msvdx_hw *hw)
     poulsback_msvdx_hw_unmap(&drm, hw, false);
     CHECK(mock_drm_errors == errors);
     CHECK(mock_power_offs == offs + 1);
-    CHECK(!hw->mapped && !hw->power_on && !hw->fw_ready && !hw->fw_blob);
+    CHECK(!hw->mapped && !hw->power_on && !hw->fw_ready);
 }
 
 /* An unload (suspend) with one register changed refuses: the error names the
@@ -275,43 +265,44 @@ static void check_unload_refused(struct poulsback_msvdx_hw *hw, u32 reg, u32 got
 
 /* The loader puts every word of the shipped image at its place in the MTX RAM
  * and nothing else there, reads each back, leaves the RAM window as it found
- * it, starts the MTX once at the code base and takes the rings the boot
- * reports. Its cached copy loads the same way again. */
-static void test_upload(void)
+ * it and starts the MTX once at the code base, twice on one unit. BANK_EXP: the RAM bank size,
+ * 4 << BANK_EXP bytes, at which the upload changes banks. */
+static void test_upload(unsigned bank_exp)
 {
-    const u32 *image = poulsback_msvdx_fw_image;
-    const u32 text = image[1], data = image[2], at = (image[3] - MSVDX_FW_DATA_BASE) / 4U;
+    const u32 text = ARRAY_SIZE(poulsback_msvdx_fw_text),
+              data = ARRAY_SIZE(poulsback_msvdx_fw_data);
+    const u32 at = (POULSBACK_MSVDX_FW_DATA_ADDR - MSVDX_FW_DATA_BASE) / 4U;
+    const unsigned usual = model_bank_exp;
     struct poulsback_msvdx_hw hw;
     unsigned load, i, wrong;
-    bool touched = false;
+
+    model_bank_exp = bank_exp;
 
     map(&hw);
-    booting = IMAGE_OURS;
     for (load = 0; load < 2; load++) {
         const unsigned before = boots;
 
         memset(mtx_ram, 0xee, sizeof(mtx_ram));
         ram_writes = ram_reads = ram_misrouted = 0;
         REG(MSVDX_MTX_RAM_CTRL) = 0x01200344U;
-        REG(MSVDX_COMMS_MSG_COUNTER(hw.comms_base)) = 7;
-        CHECK(poulsback_msvdx_hw_load_fw(&drm, &hw, true, &touched) == 0);
-        CHECK(touched && hw.fw_ready && boots == before + 1 && mtx_pc == MSVDX_FW_CODE_BASE);
+        REG(MSVDX_COMMS_MSG_COUNTER) = 7;
+        CHECK(poulsback_msvdx_hw_reload_fw(&drm, &hw, true) == 0);
+        CHECK(hw.fw_ready && boots == before + 1 && mtx_pc == MSVDX_FW_CODE_BASE);
         CHECK(ram_writes == text + data && ram_reads == text + data && !ram_misrouted);
         for (i = wrong = 0; i < ARRAY_SIZE(mtx_ram[0]); i++) {
-            wrong += mtx_ram[0][i] != (i < text ? image[4 + i] : 0xeeeeeeeeU);
+            wrong += mtx_ram[0][i] != (i < text ? poulsback_msvdx_fw_text[i] : 0xeeeeeeeeU);
             wrong += mtx_ram[1][i] !=
-                     (i >= at && i - at < data ? image[4 + text + i - at] : 0xeeeeeeeeU);
+                     (i >= at && i - at < data ? poulsback_msvdx_fw_data[i - at] : 0xeeeeeeeeU);
         }
         CHECK(!wrong);
         CHECK(REG(MSVDX_MTX_RAM_CTRL) == 0x01200344U);
-        CHECK(REG(MSVDX_COMMS_MSG_COUNTER(hw.comms_base)) == 0);
+        CHECK(REG(MSVDX_COMMS_MSG_COUNTER) == 0);
         CHECK(REG(MSVDX_FE_WDT_CM0) == MSVDX_FE_WDT_CM0_INIT &&
               REG(MSVDX_BE_WDT_CM0) == MSVDX_BE_WDT_CM0_INIT);
         CHECK(hw.ram_bank_bytes == MODEL_BANK_BYTES);
-        CHECK(hw.to_mtx_words == MODEL_TO_MTX_WORDS && hw.to_mtx_off == 0x2cc8U);
-        CHECK(hw.to_host_words == MODEL_TO_HOST_WORDS && hw.to_host_off == 0x2b44U);
     }
     unload_clean(&hw);
+    model_bank_exp = usual;
 }
 
 /* One load with the faults set: it returns ERROR and does not mark the unit
@@ -320,10 +311,9 @@ static void upload_refused(struct poulsback_msvdx_hw *hw, int error, bool starte
 {
     const unsigned before = boots;
 
-    booting = IMAGE_OURS;
     ram_writes = ram_reads = 0;
     hw->fw_ready = false;
-    CHECK(poulsback_msvdx_hw_load_fw(&drm, hw, true, NULL) == error);
+    CHECK(poulsback_msvdx_hw_reload_fw(&drm, hw, true) == error);
     CHECK(!hw->fw_ready && boots == before + started);
     CHECK(REG(MSVDX_HOST_INTERRUPT_ENABLE) == 0);
     CHECK(started || !(REG(MSVDX_MTX_ENABLE) & MSVDX_MTX_ENABLE_BIT));
@@ -334,20 +324,14 @@ static void upload_refused(struct poulsback_msvdx_hw *hw, int error, bool starte
  * taken for the new boot's. */
 static void test_upload_faults(void)
 {
-    const unsigned words = ARRAY_SIZE(poulsback_msvdx_fw_image) - 4U;
-    const unsigned text = poulsback_msvdx_fw_image[1];
+    const unsigned text = ARRAY_SIZE(poulsback_msvdx_fw_text);
+    const unsigned words = text + ARRAY_SIZE(poulsback_msvdx_fw_data);
     const unsigned word[] = {1, 2, MODEL_BANK_BYTES / 4U + 1U, text, text + 1U, words};
     struct poulsback_msvdx_hw hw;
-    bool touched = true;
     unsigned i;
 
     map(&hw);
-    video_fw = "other";
-    i = writes;
-    CHECK(poulsback_msvdx_hw_load_fw(&drm, &hw, true, &touched) == -EINVAL);
-    CHECK(!touched && !hw.fw_blob && writes == i);
-    video_fw = "poulsback";
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
 
     /* A word that reads back wrong, in every chunk. */
     for (i = 0; i < ARRAY_SIZE(word); i++) {
@@ -365,29 +349,26 @@ static void test_upload_faults(void)
     fault.core_reg_stuck = true;
     upload_refused(&hw, -ETIMEDOUT, false);
     CHECK(ram_reads == words);
-    /* The boot: no signature, another one, a ring size out of range. */
+    /* The boot: no signature, or another one. */
     fault.signature = NO_SIGNATURE;
     upload_refused(&hw, -ETIMEDOUT, true);
     fault.signature = MSVDX_FW_SIGNATURE ^ 1U;
     upload_refused(&hw, -ETIMEDOUT, true);
-    fault.to_mtx_words = MSVDX_FW_RING_MAX_WORDS + 1U;
-    upload_refused(&hw, -EIO, true);
-    /* Banks the image does not fit or the loader does not know, and a cached
-     * image with another version word: no word is moved. */
+    /* Banks the image does not fit, by one size too, or the loader does not know: no word is
+     * moved. */
     for (i = 0; i < 3; i++) {
-        const u32 exp[] = {4, 14, MODEL_BANK_EXP};
+        const u32 exp[] = {4, 8, 14};
 
         REG(MSVDX_MTX_RAM_BANK) = exp[i] << MSVDX_MTX_RAM_BANK_SIZE_SHIFT;
-        hw.fw_blob[0] ^= i == 2;
-        upload_refused(&hw, i == 1 ? -EIO : -EINVAL, false);
+        upload_refused(&hw, i == 2 ? -EIO : -EINVAL, false);
         CHECK(!ram_writes && !ram_reads);
     }
-    hw.fw_blob[0] ^= 1;
-    reload(&hw, IMAGE_OURS);
+    REG(MSVDX_MTX_RAM_BANK) = model_bank_exp << MSVDX_MTX_RAM_BANK_SIZE_SHIFT;
+    reload(&hw);
     unload_clean(&hw);
 }
 
-/* The rings the boot reported. A message that does not fit before the end is
+/* The rings. A message that does not fit before the end is
  * padded and wraps; its words are stored first, then the write index, then the
  * kick. A full ring or a bad index stores nothing. A reply is taken only when
  * all its words are published, and a malformed one is refused; both leave the
@@ -399,91 +380,69 @@ static void test_rings(void)
     struct poulsback_msvdx_hw hw;
     struct msvdx_reply got = {0};
     unsigned w, i;
-    u32 cb;
 
     map(&hw);
-    reload(&hw, IMAGE_OURS);
-    cb = hw.comms_base;
-    REG(MSVDX_COMMS_TO_MTX_RD(cb)) = REG(MSVDX_COMMS_TO_MTX_WRT(cb)) = MODEL_TO_MTX_WORDS - 3U;
+    reload(&hw);
+    REG(MSVDX_COMMS_TO_MTX_RD) = REG(MSVDX_COMMS_TO_MTX_WRT) = MSVDX_TO_MTX_WORDS - 3U;
     w = writes;
     CHECK(poulsback_msvdx_hw_send_msg(&hw, msg, sizeof(msg)) == 0);
     CHECK(writes == w + 14U && log_[w].offset == MSVDX_MAN_CLK_ENABLE);
     for (i = 0; i < 11; i++)
         CHECK(log_[w + 1U + i].offset ==
-              hw.to_mtx_off + (MODEL_TO_MTX_WORDS - 3U + i) % MODEL_TO_MTX_WORDS * 4U);
-    CHECK(log_[w + 1U].value == 12U && REG(hw.to_mtx_off) == get_unaligned_le32(msg));
-    CHECK(log_[w + 12U].offset == MSVDX_COMMS_TO_MTX_WRT(cb) && log_[w + 12U].value == 8U);
+              MSVDX_TO_MTX_RING + (MSVDX_TO_MTX_WORDS - 3U + i) % MSVDX_TO_MTX_WORDS * 4U);
+    CHECK(log_[w + 1U].value == 12U && REG(MSVDX_TO_MTX_RING) == get_unaligned_le32(msg));
+    CHECK(log_[w + 12U].offset == MSVDX_COMMS_TO_MTX_WRT && log_[w + 12U].value == 8U);
     CHECK(log_[w + 13U].offset == MSVDX_MTX_KICKI && log_[w + 13U].value == 1U);
     for (i = 0; i < 2; i++) {
-        REG(MSVDX_COMMS_TO_MTX_RD(cb)) = i ? MODEL_TO_MTX_WORDS : 9U;
+        REG(MSVDX_COMMS_TO_MTX_RD) = i ? MSVDX_TO_MTX_WORDS : 9U;
         w = writes;
         CHECK(poulsback_msvdx_hw_send_msg(&hw, msg, sizeof(msg)) == (i ? -EIO : -EAGAIN));
         CHECK(writes == w + 1U && log_[w].offset == MSVDX_MAN_CLK_ENABLE);
     }
 
     CHECK(poulsback_msvdx_hw_pop_reply(&drm, &hw, &got) == 0);
-    REG(hw.to_host_off + (MODEL_TO_HOST_WORDS - 1U) * 4U) = 12U | MSVDX_COMPLETED_ID << 8;
-    REG(hw.to_host_off) = 0x1234U;
-    REG(hw.to_host_off + 4U) = MSVDX_RENDER_FLAG_HOST_INT;
-    REG(MSVDX_COMMS_TO_HOST_RD(cb)) = MODEL_TO_HOST_WORDS - 1U;
-    REG(MSVDX_COMMS_TO_HOST_WRT(cb)) = 1;
+    REG(MSVDX_TO_HOST_RING + (MSVDX_TO_HOST_WORDS - 1U) * 4U) = 12U | MSVDX_COMPLETED_ID << 8;
+    REG(MSVDX_TO_HOST_RING) = 0x1234U;
+    REG(MSVDX_TO_HOST_RING + 4U) = MSVDX_RENDER_FLAG_HOST_INT;
+    REG(MSVDX_COMMS_TO_HOST_RD) = MSVDX_TO_HOST_WORDS - 1U;
+    REG(MSVDX_COMMS_TO_HOST_WRT) = 1;
     CHECK(poulsback_msvdx_hw_pop_reply(&drm, &hw, &got) == 0);
-    CHECK(REG(MSVDX_COMMS_TO_HOST_RD(cb)) == MODEL_TO_HOST_WORDS - 1U);
-    REG(MSVDX_COMMS_TO_HOST_WRT(cb)) = 2;
+    CHECK(REG(MSVDX_COMMS_TO_HOST_RD) == MSVDX_TO_HOST_WORDS - 1U);
+    REG(MSVDX_COMMS_TO_HOST_WRT) = 2;
     CHECK(poulsback_msvdx_hw_pop_reply(&drm, &hw, &got) == 1);
     CHECK(got.kind == MSVDX_REPLY_COMPLETED && got.fence_value == 0x1234U &&
           got.status_flags == MSVDX_RENDER_FLAG_HOST_INT);
-    CHECK(REG(MSVDX_COMMS_TO_HOST_RD(cb)) == 2U);
+    CHECK(REG(MSVDX_COMMS_TO_HOST_RD) == 2U);
     for (i = 0; i < ARRAY_SIZE(bad); i++) {
-        REG(hw.to_host_off + 8U) = bad[i];
-        REG(MSVDX_COMMS_TO_HOST_WRT(cb)) = 5;
+        REG(MSVDX_TO_HOST_RING + 8U) = bad[i];
+        REG(MSVDX_COMMS_TO_HOST_WRT) = 5;
         CHECK(poulsback_msvdx_hw_pop_reply(&drm, &hw, &got) == -EIO);
-        CHECK(REG(MSVDX_COMMS_TO_HOST_RD(cb)) == 2U);
+        CHECK(REG(MSVDX_COMMS_TO_HOST_RD) == 2U);
     }
     unload_clean(&hw);
 }
 
-static void test_vendor_boot_then_unload(void)
+/* The first load and a reset's reload. */
+static void test_boot_then_unload(void)
 {
     struct poulsback_msvdx_hw hw;
     struct msvdx_s3_diff diff = {0};
+    unsigned i, before = boots;
 
     map(&hw);
-    reload(&hw, IMAGE_VENDOR);
-    check_bound_after_boot(&hw, MODEL_BANK_ROUTING);
-    CHECK(poulsback_msvdx_hw_check_state(&hw, &diff, MSVDX_S3_NO_REFERENCE, false) ==
-          MSVDX_S3_MATCH);
-    unload_clean(&hw);
-}
-
-static void test_ours_boot_then_unload(void)
-{
-    struct poulsback_msvdx_hw hw;
-
-    map(&hw);
-    reload(&hw, IMAGE_OURS);
-    check_bound_after_boot(&hw, 0);
-    unload_clean(&hw);
-}
-
-/* A reset's reload (the cached image again) binds after each boot too. */
-static void test_vendor_reload_twice(void)
-{
-    struct poulsback_msvdx_hw hw;
-    unsigned before;
-
-    map(&hw);
-    before = boots;
-    reload(&hw, IMAGE_VENDOR);
-    reload(&hw, IMAGE_VENDOR);
+    for (i = 0; i < 2; i++) {
+        reload(&hw);
+        check_bound_at_boot(&hw);
+        CHECK(poulsback_msvdx_hw_check_state(&hw, &diff, MSVDX_S3_NO_REFERENCE, false) ==
+              MSVDX_S3_MATCH);
+    }
     CHECK(boots == before + 2);
-    check_bound_after_boot(&hw, MODEL_BANK_ROUTING);
     unload_clean(&hw);
 }
 
 /* Every register S3 compares, changed after the boot, is caught; the bits the
- * comparison leaves out (directory page offset incl. the invalidate request,
- * BANK_INDEX, MMU_CONTROL0's FLUSH, INVALDC and PAUSE) are not. */
+ * comparison leaves out (the directory bases' page offset, BANK_INDEX,
+ * MMU_CONTROL0's FLUSH, INVALDC and PAUSE) are not. */
 static void test_lost_register_caught(void)
 {
     const u32 compared[] = {MSVDX_MMU_DIR_LIST_BASE0, MSVDX_MMU_DIR_LIST_BASE1,
@@ -497,7 +456,7 @@ static void test_lost_register_caught(void)
     for (i = 0; i < ARRAY_SIZE(compared); i++) {
         u32 want;
         map(&hw);
-        reload(&hw, IMAGE_VENDOR);
+        reload(&hw);
         want = REG(compared[i]);
         REG(compared[i]) = 0;
         check_unload_refused(&hw, compared[i], 0, want);
@@ -508,7 +467,7 @@ static void test_lost_register_caught(void)
     }
 
     map(&hw);
-    reload(&hw, IMAGE_VENDOR);
+    reload(&hw);
     REG(MSVDX_MMU_CONTROL0) = 0x10U;
     check_unload_refused(&hw, MSVDX_MMU_CONTROL0, 0x10U, 0);
     REG(MSVDX_MMU_CONTROL0) = 0;
@@ -536,7 +495,7 @@ static void test_rendec_read_recovered(void)
     u64 before;
 
     map(&hw);
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     REG(MSVDX_INTERRUPT_STATUS) = 0x04504021U;
     rendec_zero_reads = 2;
     w = writes;
@@ -599,7 +558,7 @@ static void test_reload_already_held(void)
     unsigned w, before;
 
     map(&hw);
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     memset(&admit_rec, 0, sizeof(admit_rec));
     live_held = true;
     w = writes;
@@ -619,7 +578,7 @@ static void test_reload_hold_wins(void)
     unsigned w, before;
 
     map(&hw);
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     CHECK(REG(MSVDX_HOST_INTERRUPT_ENABLE) == MSVDX_IRQ_ENABLE_MASK);
     memset(&admit_rec, 0, sizeof(admit_rec));
     admit_rec.verdict = -EIO;
@@ -643,11 +602,10 @@ static void test_reload_admitted(void)
     unsigned w, before, i, soft_reset = 0;
 
     map(&hw);
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     memset(&admit_rec, 0, sizeof(admit_rec));
     w = writes;
     before = boots;
-    booting = IMAGE_OURS;
     CHECK(poulsback_msvdx_hw_reload_admitted(&drm, &hw, true, &live, admit_probe) == 0);
     CHECK(admit_rec.calls == 1 && admit_rec.enable_seen == 0 && admit_rec.at_write == w + 1);
     for (i = admit_rec.at_write; i < writes && i < MAX_LOG; i++)
@@ -694,7 +652,7 @@ static void unread_case(int which)
     int ret;
 
     map(&hw);
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     admit_hw = &hw;
     rendec_zero_reads = 1;
     rendec_n = 2;
@@ -705,7 +663,6 @@ static void unread_case(int which)
     }
     w = writes;
     errors = mock_drm_errors;
-    booting = IMAGE_OURS;
     ret = poulsback_msvdx_hw_reload_admitted(&drm, &hw, true, &live, admit_s3);
     CHECK(admit_verdict == MSVDX_S3_UNREAD && rendec_pos == 2 && !hw.s3_unread_reg);
     for (i = w; i < writes && i < MAX_LOG; i++) {
@@ -747,10 +704,10 @@ static void test_reset_held_reads(void)
     unsigned w, i, resumed = 0, sw_reset = 0;
 
     map(&hw);
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     held_reads = 2;
     w = writes;
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     for (i = w; i < writes && i < MAX_LOG; i++) {
         if (log_[i].offset == MSVDX_CONTROL && (log_[i].value & MSVDX_CONTROL_SW_RESET_ALL) &&
             !sw_reset)
@@ -778,12 +735,12 @@ static void test_reset_drains_before_stop(unsigned requester, unsigned late)
     unsigned w, i, pause = 0, srst = 0, last_srst = 0, sw_reset = 0, pause_after = 0;
 
     map(&hw);
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     requester_reads = requester;
     late_read = late;
     orphaned_reads = 0;
     w = writes;
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     for (i = w; i < writes && i < MAX_LOG && !sw_reset; i++) {
         bool is_pause =
             log_[i].offset == MSVDX_MMU_CONTROL0 && (log_[i].value & MSVDX_MMU_CTRL0_PAUSE);
@@ -819,14 +776,14 @@ static void test_reset_drains_end_at_bound(void)
     u64 t0, plain;
 
     map(&hw);
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     t0 = mock_now_ns;
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     plain = mock_now_ns - t0;
     CHECK(hw.drain_left == 0 && hw.reset_memreq_left == 0);
     held_reads = 2;
     t0 = mock_now_ns;
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     CHECK(hw.fw_ready && hw.drain_left == 2 && hw.reset_memreq_left == 1);
     /* Both drains wait out their bound (with the plain reload's own steps
      * taken out, about 2 ms) and none runs past it by more than a poll step. */
@@ -834,7 +791,7 @@ static void test_reset_drains_end_at_bound(void)
           mock_now_ns - t0 - plain <= 2U * (MSVDX_DRAIN_TIMEOUT_US + 20U) * 1000U);
     held_reads = 0;
     memreq_bias = 0xf3U;
-    reload(&hw, IMAGE_OURS);
+    reload(&hw);
     CHECK(hw.fw_ready && hw.drain_left == 4 && hw.reset_memreq_left == 2);
     memreq_bias = 0;
     unload_clean(&hw);
@@ -883,8 +840,7 @@ static unsigned lincroft_gating(bool owned, u32 pm_sss, u32 apm_sts, u32 before)
     mock_apm_sts = apm_sts;
     mock_vdc_clockgating = before;
     w = mock_vdc_writes;
-    booting = IMAGE_OURS;
-    CHECK(poulsback_msvdx_hw_load_fw(&drm, &hw, owned, NULL) == 0 && hw.fw_ready);
+    CHECK(poulsback_msvdx_hw_reload_fw(&drm, &hw, owned) == 0 && hw.fw_ready);
     w = mock_vdc_writes - w;
     CHECK(mock_vdc_clockgating == (w ? before | MSVDX_VDC_CLOCKGATING_DISABLE : before));
     unload_clean(&hw);
@@ -906,12 +862,11 @@ static void test_lincroft_clock_gating(void)
 
 int main(void)
 {
-    test_upload();
+    for (unsigned i = 9; i <= 13; i++)
+        test_upload(i);
     test_upload_faults();
     test_rings();
-    test_vendor_boot_then_unload();
-    test_ours_boot_then_unload();
-    test_vendor_reload_twice();
+    test_boot_then_unload();
     test_lost_register_caught();
     test_rendec_read_recovered();
     for (int i = 0; i < 4; i++)

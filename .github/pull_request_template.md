@@ -28,6 +28,6 @@ verified the result. Omit this explanation if it is not relevant to the change. 
 Tick what applies; the rest can be finished during review.
 
 - [ ] The title looks like `fix(video): short summary` (not sure? we'll help)
-- [ ] The docs page for this area is updated, or behaviour didn't change
+- [ ] The docs page for this area and the comments around the change are still true, or updated
 
 We run the hardware tests before merging, so you don't need a device.

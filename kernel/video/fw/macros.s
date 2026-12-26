@@ -66,13 +66,7 @@
 ; (spec A9; never a read-modify-write). The host clears it through
 ; MSVDX_INTERRUPT_CLEAR. reply_send is its only user, after the write index;
 ; tools/check-msvdx-fw.py allows this register for that one site and value.
-.equ HOST_IRQ_READY, 1
 .macro HOST_IRQ
     MOV  D1Re0, #MSVDX_IRQ_MTX
     REGW MSVDX_INTERRUPT_STATUS, D1Re0
 .endm
-
-; KICK_READY: ring_wait sleeps on the host's kick (spec A9; boot.s,
-; ring.s). With HOST_IRQ_READY it makes the image device-ready (the manifest's
-; device_ready).
-.equ KICK_READY, 1

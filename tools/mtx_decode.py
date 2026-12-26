@@ -4,10 +4,8 @@
 
 """META MiniM instruction decoder for the MSVDX MTX firmware.
 
-Decodes a raw MiniM text image (mtx_assemble.py --text output), a v2 firmware
-container, or the generated C header (kernel/video/poulsback_msvdx_fw_image.h).
-For containers and headers, text and data are split by the container header
-and data words are not disassembled.
+Decodes a raw MiniM text image (mtx_assemble.py --text output) or the text array
+of the generated C header (kernel/video/poulsback_msvdx_fw_image.h).
 
 Usage:
   mtx_decode.py FILE [--base ADDR] [--map MAP.txt] [--around ADDR[:N]] [--stats]
@@ -24,16 +22,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import signal
-import struct
 import sys
 
 TEXT_BASE = 0x80900000
 NOP_UNIT = 0x93FE
 # Local labels (.Lname) are stored as <enclosing label><LOCAL_MARK>name.
 LOCAL_MARK = "__L_"
-DATA_WINDOW_BASE = 0x82880000
-MAX_REGION_BYTES = 32768
-OURS_FW_VER = 0x5042
 
 CONDITIONS = (
     "A", "EQ", "NE", "CS", "CC", "MI", "PL", "VS",
@@ -353,44 +347,16 @@ def decode_tolerant(text, base=TEXT_BASE):
 
 
 # ---------------------------------------------------------------------------
-# Input loading (raw text, v2 container, generated C header) and map files
+# Input loading (raw text, generated C header) and map files
 # ---------------------------------------------------------------------------
-
-
-def _v2_header_valid(ver, text_words, data_words, data_addr):
-    return (
-        0 < ver <= 0xFFFF
-        and text_words > 0
-        and 4 * text_words <= MAX_REGION_BYTES
-        and 4 * data_words <= MAX_REGION_BYTES
-        and DATA_WINDOW_BASE <= data_addr < DATA_WINDOW_BASE + MAX_REGION_BYTES
-        and data_addr % 4 == 0
-    )
-
-
-def _extract_container_text(words, label):
-    if len(words) < 4:
-        raise DecodeError(f"{label}: v2 container shorter than 4-word header")
-    ver, text_words, data_words, data_addr = words[:4]
-    if not _v2_header_valid(ver, text_words, data_words, data_addr):
-        raise DecodeError(
-            f"{label}: invalid v2 container header "
-            f"(ver={ver:#x}, text={text_words}, data={data_words}, data_addr={data_addr:#x})"
-        )
-    need = 4 + text_words + data_words
-    if len(words) != need:
-        raise DecodeError(
-            f"{label}: v2 container length mismatch (header expects {need} words, got {len(words)})"
-        )
-    return b"".join(w.to_bytes(4, "little") for w in words[4 : 4 + text_words])
 
 
 def _extract_header_text(source, label):
     stripped = re.sub(r"/\*.*?\*/", " ", source, flags=re.S)
     stripped = re.sub(r"//[^\n]*", "", stripped)
-    m = re.search(r"\buint32_t\s+[A-Za-z_]\w*\s*\[\s*\]\s*=\s*\{([^}]*)\}", stripped, re.S)
+    m = re.search(r"\bu32\s+\w+_fw_text\s*\[\s*\]\s*=\s*\{([^}]*)\}", stripped, re.S)
     if not m:
-        raise DecodeError(f"{label}: no uint32_t firmware image array found")
+        raise DecodeError(f"{label}: no firmware text array (u32 ..._fw_text[]) found")
     words = []
     for raw in m.group(1).split(","):
         tok = raw.strip()
@@ -403,33 +369,22 @@ def _extract_header_text(source, label):
         if not 0 <= value <= 0xFFFFFFFF:
             raise DecodeError(f"{label}: word {tok!r} outside 32-bit unsigned range")
         words.append(value)
-    return _extract_container_text(words, label)
+    return b"".join(w.to_bytes(4, "little") for w in words)
 
 
 def load_text_bytes(path):
-    """Load MiniM text bytes from a raw text file, v2 container, or C header."""
+    """Load MiniM text bytes from a raw text file or C header."""
     path = Path(path)
     try:
         blob = path.read_bytes()
     except OSError as exc:
         raise DecodeError(f"{path}: {exc.strerror or exc}") from exc
-    if path.suffix == ".h" or (b"uint32_t" in blob and b"{" in blob and b"}" in blob):
+    if path.suffix == ".h" or b"_fw_text[]" in blob:
         try:
             source = blob.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise DecodeError(f"{path}: header is not valid UTF-8") from exc
         return _extract_header_text(source, path)
-    if len(blob) >= 16:
-        ver, text_words, data_words, data_addr = struct.unpack_from("<4I", blob, 0)
-        if _v2_header_valid(ver, text_words, data_words, data_addr):
-            need = 16 + 4 * (text_words + data_words)
-            if len(blob) == need:
-                return blob[16 : 16 + 4 * text_words]
-            if ver == OURS_FW_VER:
-                raise DecodeError(
-                    f"{path}: v2 container length mismatch "
-                    f"(header expects {need} B, got {len(blob)} B)"
-                )
     if len(blob) % 2:
         raise DecodeError(f"{path}: odd length ({len(blob)} bytes; MiniM code is 16-bit units)")
     return blob
@@ -605,7 +560,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "file",
-        help="raw MiniM text image, v2 firmware container, or poulsback_msvdx_fw_image.h",
+        help="raw MiniM text image or poulsback_msvdx_fw_image.h",
     )
     parser.add_argument(
         "--base",

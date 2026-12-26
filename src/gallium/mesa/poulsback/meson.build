@@ -12,7 +12,6 @@ endif
 inc_poulsback = include_directories('.', 'compiler', 'raster', 'uapi')
 libpoulsback = static_library(
   'poulsback', ['poulsback_winsys.c', 'poulsback_screen.c', 'poulsback_image.c',
-               'poulsback_scene_samples.c',
                'poulsback_engine.c',
                'raster/poulsback_frame.c',
                'poulsback_context.c', 'poulsback_context_state.c',
@@ -30,7 +29,6 @@ libpoulsback = static_library(
                'poulsback_texture.c',
                'compiler/vertex.c', 'compiler/vertex_nir_adapter.c',
                'compiler/vertex_texture.c',
-               'raster/sgx535_task_packet.c',
                'raster/sgx535_draw_mask.c',
                'raster/sgx535_background_object.c',
                'raster/sgx535_engine121.c',
@@ -41,11 +39,8 @@ libpoulsback = static_library(
                'compiler/sgx535_vertex_use.c',
                'compiler/sgx535_pds_use_link.c',
                'compiler/sgx535_use_code_bank.c',
-               'raster/sgx535_varying_packet.c',
                'raster/sgx535_window_programs.c',
-               'raster/sgx535_normalized_color0_task.c',
-               'raster/sgx535_mesh.c',
-               'raster/sgx535_depth_state.c', 'raster/sgx535_depth_clear.c',
+               'raster/sgx535_scene.c',
                'raster/sgx535_isp_words.c',
                'raster/sgx535_texture_layout.c',
                'compiler/use_encode.c', 'compiler/fs_emit.c', 'compiler/fs_epilogue.c',

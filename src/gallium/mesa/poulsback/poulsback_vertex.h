@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 /* GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS. Eight reads of RGBA8, LINEAR, CLAMP_TO_BORDER, made in USE,
- * fit a program's 1023 instructions and 128 SA constants; 15 do not. Heavier forms can still be
+ * fit a program's 1023 instructions and 128 SA constants; twelve do not. Heavier forms can still be
  * refused at the link. */
 #define POULSBACK_VERTEX_TEXTURE_UNITS 8u
 _Static_assert(POULSBACK_VERTEX_TEXTURE_UNITS <= SGX535_VERTEX_SAMPLERS,

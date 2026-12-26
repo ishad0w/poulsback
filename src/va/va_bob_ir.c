@@ -31,6 +31,14 @@ static uint16_t mean(struct sgx535_render_ir *ir, uint16_t a, uint16_t b, const 
     return append(ir, (struct sgx535_fs_instruction){.op = SGX535_FS_MUL, .src = {k, c[2]}});
 }
 
+const struct sgx535_fs_epilogue_key pb_va_epilogue = {.target = SGX535_FS_TARGET_RGB8,
+                                                      .colormask = 15,
+                                                      .rounding = SGX535_FS_ROUND_TERMS,
+                                                      .rgb_src = SGX535_FS_ONE,
+                                                      .alpha_src = SGX535_FS_ONE,
+                                                      .rgb_dst = SGX535_FS_ZERO,
+                                                      .alpha_dst = SGX535_FS_ZERO};
+
 int pb_va_bob_ir(bool chroma, struct sgx535_render_ir *out)
 {
     struct sgx535_render_ir ir;
@@ -69,13 +77,6 @@ int pb_va_bob_ir(bool chroma, struct sgx535_render_ir *out)
     for (unsigned c = 0; c < 4; c++)
         append(&ir, (struct sgx535_fs_instruction){
                         .op = SGX535_FS_OUTPUT, .index = (uint16_t)c, .src = {value[c]}});
-    ir.epilogue = (struct sgx535_fs_epilogue_key){.target = SGX535_FS_TARGET_RGB8,
-                                                  .colormask = 15,
-                                                  .rounding = SGX535_FS_ROUND_TERMS,
-                                                  .rgb_src = SGX535_FS_ONE,
-                                                  .alpha_src = SGX535_FS_ONE,
-                                                  .rgb_dst = SGX535_FS_ZERO,
-                                                  .alpha_dst = SGX535_FS_ZERO};
     *out = ir;
     return SGX535_FS_OK;
 }

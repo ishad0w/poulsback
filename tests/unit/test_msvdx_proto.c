@@ -48,6 +48,9 @@ static uint8_t vector_id(const struct vector_line *l)
     return (uint8_t)id;
 }
 
+/* The ring of the vector files. */
+#define VECTOR_RING_WORDS 100u
+
 /* Fields outside the ID's layout hold garbage the codec must ignore. */
 static void message_fields(const struct vector_line *l, struct msvdx_message *m)
 {
@@ -69,9 +72,6 @@ static void message_fields(const struct vector_line *l, struct msvdx_message *m)
         m->payload.completed.header = vector_u16(l, "hdr");
         m->payload.completed.fence_value = vector_u32(l, "fence");
         m->payload.completed.flags = vector_u32(l, "flags");
-    } else if (m->message_id == MSVDX_DEBLOCK_REQUIRED_ID) {
-        m->payload.deblock.header = vector_u16(l, "hdr");
-        m->payload.deblock.context = vector_u32(l, "ctx");
     } else if (m->message_id == MSVDX_FAILED_ID || m->message_id == MSVDX_PANIC_ID) {
         m->payload.failed.flags = vector_u16(l, "flags16");
         m->payload.failed.fence_value = vector_u32(l, "fence");
@@ -93,9 +93,6 @@ static void emit_message(struct vector_out *o, const struct msvdx_message *m)
     } else if (m->message_id == MSVDX_COMPLETED_ID) {
         emit(o, " hdr=0x%04x fence=0x%08x flags=0x%08x", (unsigned)m->payload.completed.header,
              (unsigned)m->payload.completed.fence_value, (unsigned)m->payload.completed.flags);
-    } else if (m->message_id == MSVDX_DEBLOCK_REQUIRED_ID) {
-        emit(o, " hdr=0x%04x ctx=0x%08x", (unsigned)m->payload.deblock.header,
-             (unsigned)m->payload.deblock.context);
     } else {
         emit(o, " flags16=0x%04x fence=0x%08x irq=0x%08x", (unsigned)m->payload.failed.flags,
              (unsigned)m->payload.failed.fence_value, (unsigned)m->payload.failed.irq_status);
@@ -216,14 +213,13 @@ static void patch_vector(struct vector_file *f, const struct vector_line *l)
 {
     static uint8_t storage[1 + VECTOR_MAX_BYTES + 16], before[sizeof(storage)];
     size_t bytes = vector_bytes(l, "in", storage + 1, VECTOR_MAX_BYTES);
-    uint32_t invalidate = vector_u32(l, "invalidate");
     struct vector_out o;
-    VECTOR_REQUIRE(invalidate <= 1 && bytes % MSVDX_RENDER_BYTES == 0);
+    VECTOR_REQUIRE(bytes % MSVDX_RENDER_BYTES == 0);
     storage[0] = 0x77;
     memset(storage + 1 + bytes, 0x77, sizeof(storage) - 1 - bytes);
     memcpy(before, storage, sizeof(storage));
     msvdx_proto_stamp_renders(storage + 1, (uint32_t)(bytes / MSVDX_RENDER_BYTES),
-                              vector_u32(l, "ptd"), vector_u32(l, "fence"), invalidate != 0);
+                              vector_u32(l, "ptd"), vector_u32(l, "ctx"), vector_u32(l, "fence"));
     vector_reset(&o);
     emit_bytes(&o, "out", storage + 1, bytes);
     memmove(o.text, o.text + 1, o.used--); /* the only field: no separator */
@@ -244,8 +240,7 @@ static enum msvdx_ring_status plan_render_vector(const uint8_t *packet, size_t b
     if (packet && (msvdx_message_decode(packet, bytes, MSVDX_HOST_TO_MTX, &m) != MSVDX_OK ||
                    m.message_id != MSVDX_RENDER_ID))
         bytes = 0;
-    return msvdx_ring_plan_words(packet, bytes, MSVDX_HOST_RING_WORDS, read_index, write_index,
-                                 plan);
+    return msvdx_ring_plan_words(packet, bytes, VECTOR_RING_WORDS, read_index, write_index, plan);
 }
 
 static void grid_vector(struct vector_file *f, const struct vector_line *l, const uint8_t *packet,
@@ -303,7 +298,7 @@ static void plan_vector(struct vector_file *f, const struct vector_line *l)
 
 struct ring_state {
     char sequence[64];
-    uint32_t next, words[MSVDX_HOST_RING_WORDS];
+    uint32_t next, words[VECTOR_RING_WORDS];
 };
 /* Applies each accepted plan to a model ring that starts as 0xeeeeeeee. */
 static void step_vector(struct vector_file *f, const struct vector_line *l, struct ring_state *ring)
@@ -319,7 +314,7 @@ static void step_vector(struct vector_file *f, const struct vector_line *l, stru
         VECTOR_REQUIRE(strlen(sequence) < sizeof(ring->sequence));
         strcpy(ring->sequence, sequence);
         ring->next = 0;
-        for (i = 0; i < MSVDX_HOST_RING_WORDS; ++i)
+        for (i = 0; i < VECTOR_RING_WORDS; ++i)
             ring->words[i] = UINT32_C(0xeeeeeeee);
     }
     VECTOR_REQUIRE(vector_u32(l, "n") == ring->next++);
@@ -329,10 +324,10 @@ static void step_vector(struct vector_file *f, const struct vector_line *l, stru
     if (s == MSVDX_RING_OK) {
         emit_plan(&o, &p);
         for (i = 0; i < p.word_count; ++i)
-            ring->words[(p.initial_write + i) % MSVDX_HOST_RING_WORDS] = p.words[i];
+            ring->words[(p.initial_write + i) % VECTOR_RING_WORDS] = p.words[i];
     }
     emit(&o, " ring=");
-    for (i = 0; i < MSVDX_HOST_RING_WORDS; ++i)
+    for (i = 0; i < VECTOR_RING_WORDS; ++i)
         emit(&o, "%s%08x", i ? "," : "", (unsigned)ring->words[i]);
     vector_expect(f, l, &o);
 }
@@ -384,8 +379,8 @@ static void check_ext(int ok, const char *what)
 
 static void test_extended_proto(void)
 {
-    static const uint8_t init_msg[8] = {8, MSVDX_INIT_ID, 0, 0, 0, 0x30, 0x12, 0};
-    static const uint8_t test_msg[4] = {4, MSVDX_TEST2_ID, 0x42, 0};
+    static const uint8_t init_msg[8] = {8, 0x80, 0, 0, 0, 0x30, 0x12, 0};
+    static const uint8_t test_msg[4] = {4, 0x85, 0x42, 0};
     struct msvdx_reply rep, rep_saved;
     struct msvdx_ring_plan plan, plan_saved;
     union {
@@ -403,15 +398,16 @@ static void test_extended_proto(void)
                                             0x00, 0x00, 0xef, 0xbe, 0xad, 0xde};
         static const uint8_t ok_panic[12] = {12,   0xc7, 0x01, 0x00, 0x0a, 0x00,
                                              0x00, 0x00, 0x01, 0x02, 0x03, 0x04};
-        static const uint8_t ok_deb[8] = {8, 0xc2, 0x11, 0x22, 0x44, 0x33, 0x22, 0x11};
-        static const uint8_t ok_ack[4] = {4, 0xc4, 0xaa, 0x55};
-        static const uint8_t ok_test[8] = {8, 0xc3, 0x07, 0x00, 0xde, 0xc0, 0xad, 0x0b};
+        static const uint8_t bad_id[8] = {8, 0xc2, 0x11, 0x22, 0x44, 0x33, 0x22, 0x11};
         static const uint8_t ok_unsup[4] = {4, 0xc6, 0x01, 0x00};
         static const uint8_t bad_pad[4] = {4, 0x00, 0x00, 0x00};
         check_ext(msvdx_proto_classify_reply(bad_pad, sizeof(bad_pad), &rep) == MSVDX_UNSUPPORTED &&
                       !memcmp(&rep, &rep_saved, sizeof(rep)),
                   "reply pad refused");
-        check_ext(msvdx_proto_classify_reply(ok_ack, 3, &rep) == MSVDX_LENGTH &&
+        check_ext(msvdx_proto_classify_reply(bad_id, sizeof(bad_id), &rep) == MSVDX_UNSUPPORTED &&
+                      !memcmp(&rep, &rep_saved, sizeof(rep)),
+                  "reply unknown ID refused");
+        check_ext(msvdx_proto_classify_reply(ok_unsup, 3, &rep) == MSVDX_LENGTH &&
                       !memcmp(&rep, &rep_saved, sizeof(rep)),
                   "reply short refused");
         check_ext(msvdx_proto_classify_reply(ok_comp, sizeof(ok_comp), &rep) == MSVDX_OK &&
@@ -454,15 +450,6 @@ static void test_extended_proto(void)
                       msvdx_panic_wait_site(0x00b54cu) == 11u &&
                       msvdx_panic_wait_reg(0x00b54cu) == 0x54cu,
                   "panic word wait site and slice state");
-        check_ext(msvdx_proto_classify_reply(ok_deb, sizeof(ok_deb), &rep) == MSVDX_OK &&
-                      rep.kind == MSVDX_REPLY_DEBLOCK_REQUIRED && rep.status_flags == 0x11223344u,
-                  "reply deblock");
-        check_ext(msvdx_proto_classify_reply(ok_ack, sizeof(ok_ack), &rep) == MSVDX_OK &&
-                      rep.kind == MSVDX_REPLY_ACK && rep.header == 0x55aau,
-                  "reply ack");
-        check_ext(msvdx_proto_classify_reply(ok_test, sizeof(ok_test), &rep) == MSVDX_OK &&
-                      rep.kind == MSVDX_REPLY_TEST && rep.status_flags == 0x0badc0deu,
-                  "reply test");
         check_ext(msvdx_proto_classify_reply(ok_unsup, sizeof(ok_unsup), &rep) == MSVDX_OK &&
                       rep.kind == MSVDX_REPLY_UNSUPPORTED,
                   "reply unsup");
@@ -510,9 +497,9 @@ int main(int argc, char **argv)
 {
     const char *directory = argc > 1 ? argv[1] : VECTOR_DIRECTORY;
     run(directory, "message-size.txt", 256);
-    run(directory, "message-encode.txt", 727);
-    run(directory, "message-decode.txt", 1013);
-    run(directory, "stream-patch.txt", 53);
+    run(directory, "message-encode.txt", 696);
+    run(directory, "message-decode.txt", 925);
+    run(directory, "stream-patch.txt", 26);
     run(directory, "ring-grid.txt", 10000);
     run(directory, "ring-plan.txt", 512);
     run(directory, "ring-sequence.txt", 92);

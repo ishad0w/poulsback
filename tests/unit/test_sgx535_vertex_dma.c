@@ -39,7 +39,8 @@ int main(void)
     guarded.before = 0x13792648u;
     guarded.after = 0x98765432u;
     for (i = 0; i < sizeof(literals) / sizeof(literals[0]); i++) {
-        CHECK(sgx535_vertex_dma_build(literals[i].count, &guarded.plan) == SGX535_VERTEX_DMA_OK);
+        CHECK(sgx535_vertex_dma_build(literals[i].count, SGX535_VERTEX_DMA_PACKET, &guarded.plan) ==
+              SGX535_VERTEX_DMA_OK);
         CHECK(guarded.plan.transfer_count == literals[i].transfers);
         CHECK(guarded.plan.transfers[0].descriptor_word == literals[i].first);
         CHECK(guarded.plan.transfers[1].descriptor_word == literals[i].second);
@@ -47,7 +48,8 @@ int main(void)
     }
     for (n = 1; n <= SGX535_VERTEX_DMA_MAX_WORDS; n++) {
         uint32_t total = 0;
-        CHECK(sgx535_vertex_dma_build(n, &guarded.plan) == SGX535_VERTEX_DMA_OK);
+        CHECK(sgx535_vertex_dma_build(n, SGX535_VERTEX_DMA_PACKET, &guarded.plan) ==
+              SGX535_VERTEX_DMA_OK);
         CHECK(guarded.plan.input_words == n);
         CHECK(guarded.plan.transfer_count == 1u || guarded.plan.transfer_count == 2u);
         for (i = 0; i < guarded.plan.transfer_count; i++) {
@@ -75,13 +77,16 @@ int main(void)
     }
     memset(&sentinel, 0xa5, sizeof(sentinel));
     saved = sentinel;
-    CHECK(sgx535_vertex_dma_build(0, &sentinel) == SGX535_VERTEX_DMA_RANGE);
+    CHECK(sgx535_vertex_dma_build(0, SGX535_VERTEX_DMA_PACKET, &sentinel) ==
+          SGX535_VERTEX_DMA_RANGE);
     CHECK(!memcmp(&sentinel, &saved, sizeof(saved)));
-    CHECK(sgx535_vertex_dma_build(257, &sentinel) == SGX535_VERTEX_DMA_RANGE);
+    CHECK(sgx535_vertex_dma_build(257, SGX535_VERTEX_DMA_PACKET, &sentinel) ==
+          SGX535_VERTEX_DMA_RANGE);
     CHECK(!memcmp(&sentinel, &saved, sizeof(saved)));
-    CHECK(sgx535_vertex_dma_build(UINT32_MAX, &sentinel) == SGX535_VERTEX_DMA_RANGE);
+    CHECK(sgx535_vertex_dma_build(UINT32_MAX, SGX535_VERTEX_DMA_PACKET, &sentinel) ==
+          SGX535_VERTEX_DMA_RANGE);
     CHECK(!memcmp(&sentinel, &saved, sizeof(saved)));
-    CHECK(sgx535_vertex_dma_build(4, NULL) == SGX535_VERTEX_DMA_INVALID);
+    CHECK(sgx535_vertex_dma_build(4, SGX535_VERTEX_DMA_PACKET, NULL) == SGX535_VERTEX_DMA_INVALID);
     printf("PASS %u static vertex DMA checks; no GPU execution\n", checks);
     return 0;
 }

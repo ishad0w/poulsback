@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /* The `overlay` host suite's CPU stand-ins for the kernel and DRM calls of
- * poulsback_overlay.c. The display registers are a model of the overlay's
+ * poulsback_overlay.c and poulsback_island.c. The display registers are a model of the overlay's
  * OVADD/DOVSTA pair: an OVADD write starts a load that completes after
  * mock_load_reads more DOVSTA reads (never with mock_load_stuck), and the
  * completed load copies the register page into mock_loaded (what the engine
@@ -90,7 +90,6 @@ static bool mock_module_going;
 #define try_module_get(module) ((void)(module), !mock_module_going && ++mock_module_refs)
 #define module_put(module) ((void)(module), mock_module_refs--)
 #define __module_get(module) ((void)(module), mock_module_refs++)
-#define module_is_live(module) ((void)(module), !mock_module_going)
 
 /* A lock taken twice by one thread is a deadlock in the kernel: counted. */
 struct mutex {
@@ -706,10 +705,11 @@ static inline void __drm_atomic_helper_plane_destroy_state(struct drm_plane_stat
     (void)ps;
 }
 
-/* One commit: the overlay plane's new state and the two CRTCs' old and new states. */
+/* The modeset locks taken through it and not yet dropped. */
 struct drm_modeset_acquire_ctx {
     int locks;
 };
+/* One commit: the overlay plane's new state and the two CRTCs' old and new states. */
 /* The overlay plane, and per pipe the primary plane in the commit (the scaled primary's
  * borrowed image), as old and new states. */
 struct drm_atomic_state {
@@ -799,6 +799,7 @@ static inline void drm_atomic_state_put(struct drm_atomic_state *s)
 }
 static inline int drm_atomic_commit(struct drm_atomic_state *s)
 {
+    s->acquire_ctx->locks++;
     if (mock_deadlk_once) {
         mock_deadlk_once = 0;
         return -EDEADLK;
@@ -823,7 +824,7 @@ static inline void drm_modeset_acquire_init(struct drm_modeset_acquire_ctx *ctx,
 }
 static inline void drm_modeset_backoff(struct drm_modeset_acquire_ctx *ctx)
 {
-    (void)ctx;
+    ctx->locks = 1; /* all dropped, then the contended one taken */
     mock_backoffs++;
 }
 static inline void drm_modeset_drop_locks(struct drm_modeset_acquire_ctx *ctx)
@@ -832,18 +833,19 @@ static inline void drm_modeset_drop_locks(struct drm_modeset_acquire_ctx *ctx)
 }
 static inline void drm_modeset_acquire_fini(struct drm_modeset_acquire_ctx *ctx)
 {
-    (void)ctx;
+    mock_unbalanced += ctx->locks != 0; /* the display stays locked */
     mock_acquire_open--;
 }
 static int mock_crtc_locks, mock_crtc_lock_deadlk;
 static inline int drm_modeset_lock(struct drm_modeset_lock *lock,
                                    struct drm_modeset_acquire_ctx *ctx)
 {
-    (void)ctx;
     if (mock_crtc_lock_deadlk) {
         mock_crtc_lock_deadlk = 0;
         return -EDEADLK;
     }
+    if (ctx) /* none in the suite's own commits */
+        ctx->locks++;
     lock->held = 1;
     mock_crtc_locks++;
     return 0;
@@ -1029,7 +1031,7 @@ static inline int drm_plane_create_color_properties(struct drm_plane *plane, u32
 struct gma_crtc {
     struct drm_crtc base;
     int pipe;
-    bool programmed;
+    bool programmed, mode_failed;
 };
 static inline struct gma_crtc *to_gma_crtc(struct drm_crtc *crtc)
 {
@@ -1067,8 +1069,8 @@ static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 #define IS_PSB(dev) ((dev)->psb)
 #define IS_MRST(dev) ((dev)->mrst)
 
-/* Display users and power references are counted; each can be refused. The gate is power.c's
- * gma_display_get (a patched gma500 file the host suites cannot compile): closed for system sleep
+/* Display users and power references are counted; each can be refused. The gate is poulsback_display_gate.c's
+ * gma_display_get, a file that no host suite compiles whole: closed for system sleep
  * and during a display cycle. */
 static int mock_display_users, mock_power_refs, mock_display_get_err;
 static bool mock_power_off;
@@ -1162,7 +1164,7 @@ static void mock_cycle_note(char c)
 static inline int drm_atomic_helper_disable_all(struct drm_device *dev,
                                                 struct drm_modeset_acquire_ctx *ctx)
 {
-    (void)ctx;
+    ctx->locks++;
     if (mock_disable_deadlk) {
         mock_disable_deadlk--;
         return -EDEADLK;
@@ -1175,13 +1177,20 @@ static inline bool oaktrail_sleep_supported(struct drm_device *dev)
     return mock_q550;
 }
 #define PSB_RVDC32(off) ((u32 *)dev_priv->vdc_reg)[(off) / 4]
-#define PSB_WVDC32(v, off) (((u32 *)dev_priv->vdc_reg)[(off) / 4] = (v))
 #define PAGE_MASK (~(PAGE_SIZE - 1))
 #define U16_MAX 0xffff
 #define _PSB_IRQ_SGX_FLAG (1u << 18)
 #define _PSB_IRQ_MSVDX_FLAG (1u << 19)
 #define PSB_INT_ENABLE_R 0x20a0
 #define PSB_INT_MASK_R 0x20a8
+/* The interrupt mask is written before the enables, as their inverse. */
+static inline void mock_vdc_write(u32 *regs, u32 value, u32 off)
+{
+    if (off == PSB_INT_ENABLE_R)
+        assert(regs[PSB_INT_MASK_R / 4] == ~value);
+    regs[off / 4] = value;
+}
+#define PSB_WVDC32(v, off) mock_vdc_write(dev_priv->vdc_reg, v, off)
 #define PSB_INT_IDENTITY_R 0x20a4
 #define PSB_PGETBL_CTL 0x2020
 #define _PSB_PGETBL_ENABLED 1u

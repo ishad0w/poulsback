@@ -45,10 +45,12 @@ struct poulsback_engine_buffer {
 };
 
 /* A BO of at least BYTES, mapped with PROT unless that is PROT_NONE (out->map is then NULL). A kernel
- * with BO_CODE_WRITE refuses the map of a CODE BO. A failure closes the handle; a close that fails is
- * stored in *cleanup when given. */
+ * with BO_CODE_WRITE refuses the map of a CODE BO. A failure closes the handle. */
 int poulsback_bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, int prot,
-                        struct poulsback_frame_bo *out, int *cleanup);
+                        struct poulsback_frame_bo *out);
+/* GEM_CLOSE. A failure is reported here (POULSBACK_REFUSED), so a caller with an error of its own
+ * drops it. */
+int poulsback_bo_close(int fd, uint32_t handle);
 /* fd is borrowed and outlives the engine. */
 int poulsback_engine_create(int fd, struct poulsback_engine **out);
 /* Frees the engine only when it returns 0 with *status 1. Any other status (0 pending, negative

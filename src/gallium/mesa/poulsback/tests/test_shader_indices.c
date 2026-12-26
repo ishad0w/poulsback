@@ -375,7 +375,7 @@ static void fragment_selects(void)
     } cases[] = {{BIAS, 0xffu}, {WRAP_3, 0x92u}, {STRUCT_C, 0x4210u}, {IVEC3, 0xfffu}};
     for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
         nir_shader *shader = index_shader(cases[c].form, false);
-        CHECK(sgx535_fs_from_nir(shader, SGX535_FS_UNIFORMS_DWORDS, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir(shader, &ir) == SGX535_FS_OK);
         CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
         for (uint32_t w = 0; w < table_words(cases[c].form); w++) {
             bool found = false;
@@ -469,11 +469,11 @@ static void texture_size_queries(void)
 
     /* PAIRED: units 0 and 2 drawn, unit 2's size (not unit 0's, the sampler field's) */
     shader = query_shader(PAIRED);
-    CHECK(sgx535_fs_from_nir(shader, SGX535_FS_UNIFORMS_DWORDS, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir(shader, &ir) == SGX535_FS_OK);
     CHECK(ir.sampler_mask == 5u);
     for (uint32_t k = 0; k < ir.count; k++)
         CHECK(ir.ir[k].op != SGX535_FS_TEXSIZE || ir.ir[k].index == 2u);
-    f = poulsback_fragment_create(shader, true, &why);
+    f = poulsback_fragment_create(shader, &why);
     CHECK(f && !why && poulsback_fragment_samplers(f) == 5u);
     state.texture[0] = &unit0, state.texture[2] = &unit2;
     draw = poulsback_fragment_draw(f, &state, &why);
@@ -489,10 +489,10 @@ static void texture_size_queries(void)
 
     /* QUERY_ONLY: unit 1 alone, captured for its size although nothing samples it */
     shader = query_shader(QUERY_ONLY);
-    CHECK(sgx535_fs_from_nir(shader, SGX535_FS_UNIFORMS_DWORDS, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir(shader, &ir) == SGX535_FS_OK);
     CHECK(ir.sampler_mask == 2u);
     why = NULL;
-    f = poulsback_fragment_create(shader, true, &why);
+    f = poulsback_fragment_create(shader, &why);
     CHECK(f && !why && poulsback_fragment_samplers(f) == 2u);
     memset(state.texture, 0, sizeof(state.texture));
     state.texture[1] = &unit1;
@@ -504,10 +504,10 @@ static void texture_size_queries(void)
 
     /* DYNAMIC: refused by name */
     shader = query_shader(DYNAMIC);
-    CHECK(sgx535_fs_from_nir(shader, SGX535_FS_UNIFORMS_DWORDS, &ir) != SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir(shader, &ir) != SGX535_FS_OK);
     CHECK(strstr(ir.reason, "dynamic texture size query"));
     why = NULL;
-    CHECK(!poulsback_fragment_create(shader, true, &why) && why);
+    CHECK(!poulsback_fragment_create(shader, &why) && why);
     ralloc_free(shader);
 }
 

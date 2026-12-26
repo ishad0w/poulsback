@@ -30,7 +30,7 @@ static void put(uint8_t *p, uint32_t w)
 }
 static struct sgx535_background_request request(unsigned side, uint32_t color)
 {
-    struct sgx535_background_request r = {SGX535_BACKGROUND_VERSION,
+    struct sgx535_background_request r = {SGX535_BACKGROUND_WINDOW_MESH_VERSION,
                                           SGX535_ENGINE121_CORE_ID,
                                           SGX535_ENGINE121_REVISION,
                                           side,
@@ -104,26 +104,25 @@ static void image_metadata(const struct sgx535_background_image *x)
 static struct sgx535_background_request window_request(void)
 {
     struct sgx535_background_request r = request(64, 0xff37a9d5);
-    r.version = SGX535_BACKGROUND_WINDOW_MESH_VERSION;
     return r;
 }
 
+/* The constant object at its default places; the binding fills only the words that hold places. */
 static void window_default_bytes(void)
 {
     struct sgx535_background_request r = window_request();
     const struct sgx535_background_placement place = {1536, 768, 0};
-    struct sgx535_background_image image, expected, scratch;
+    struct sgx535_background_image expected;
     struct sgx535_background_binding b = binding();
-    struct sgx535_background_bound bound, layout;
+    struct sgx535_background_bound bound;
     uint8_t literal[SGX535_BACKGROUND_BYTES];
     literal_image(&r, 0x0017a9d5, 0xfca7f191, literal);
-    CHECK(sgx535_background_window_mesh_placed_seed(&r, &place, &image) == SGX535_TASK_OK);
-    CHECK(!memcmp(image.bytes, literal, sizeof(literal)));
-    CHECK(image.version == SGX535_BACKGROUND_WINDOW_MESH_VERSION && image.core_id == r.core_id &&
-          image.revision == r.revision && image.width == 64 && image.height == 64 &&
-          image.packed_argb == r.packed_argb);
-    /* The default placement moves only the USE section and its three references. */
-    expected = image;
+    CHECK(sgx535_background_window_mesh_bind_placed(&r, &place, &b, &bound) == SGX535_TASK_OK);
+    expected = bound.image;
+    CHECK(expected.version == SGX535_BACKGROUND_WINDOW_MESH_VERSION &&
+          expected.core_id == r.core_id && expected.revision == r.revision &&
+          expected.width == 64 && expected.height == 64 && expected.packed_argb == r.packed_argb);
+    /* The placement moves only the USE section and its three references. */
     CHECK(expected.sections[0].resource_offset == 1536);
     expected.sections[0].resource_offset = 64;
     for (unsigned i = 0; i < 3; i++) {
@@ -131,17 +130,10 @@ static void window_default_bytes(void)
         expected.relocations[i].resource_offset = 64;
     }
     image_metadata(&expected);
-    CHECK(sgx535_background_window_mesh_layout_seed(&r, 1536, &scratch) == SGX535_TASK_OK);
-    CHECK(!memcmp(&image, &scratch, sizeof(image)));
-    CHECK(sgx535_background_window_mesh_bind_placed_seed(&r, &image, &b, &place, &bound) ==
-          SGX535_TASK_OK);
     put(literal + 32, 0x00016004);
     put(literal + 112, 0x34);
     put(literal + 120, 0x0c000030);
     CHECK(!memcmp(bound.image.bytes, literal, sizeof(literal)));
-    CHECK(sgx535_background_window_mesh_bind_layout_seed(&r, &image, &b, 1536, &layout) ==
-          SGX535_TASK_OK);
-    CHECK(!memcmp(&bound, &layout, sizeof(bound)));
 }
 
 static void window_placed_bytes(void)
@@ -150,37 +142,31 @@ static void window_placed_bytes(void)
     struct sgx535_background_request r = window_request();
     struct sgx535_background_binding b = binding();
     const struct sgx535_background_placement p = {1568, 33024, 64}, defaults = {1568, 768, 0};
-    struct sgx535_background_image image, reference;
-    struct sgx535_background_bound bound, direct;
+    struct sgx535_background_bound bound;
     b.resources[1].allocation_bytes = 65536;
     for (unsigned c = 0; c < sizeof(colors) / sizeof(colors[0]); c++) {
+        const struct sgx535_background_image *image = &bound.image;
+        uint8_t literal[SGX535_BACKGROUND_BYTES];
         r.packed_argb = colors[c];
-        CHECK(sgx535_background_window_mesh_placed_seed(&r, &p, &image) == SGX535_TASK_OK);
-        CHECK(sgx535_background_window_mesh_placed_seed(&r, &defaults, &reference) ==
-              SGX535_TASK_OK);
-        CHECK(!memcmp(image.bytes, reference.bytes, sizeof(image.bytes)));
-        uint32_t low = get(image.bytes), high = get(image.bytes + 4);
+        CHECK(sgx535_background_window_mesh_bind_placed(&r, &p, &b, &bound) == SGX535_TASK_OK);
+        uint32_t low = get(image->bytes), high = get(image->bytes + 4);
         CHECK((low & 0xffe00000u) == 0 && (high & ~0x0003f1f0u) == 0xfca40001u);
         CHECK((low | ((high >> 4 & 31u) << 21) | ((high >> 12 & 63u) << 26)) == colors[c]);
-        CHECK(image.sections[0].resource_offset == 1568 &&
-              image.sections[1].resource_offset == 33024 &&
-              image.sections[2].resource_offset == 33088 &&
-              image.sections[3].resource_offset == 64);
-        CHECK(sgx535_background_window_mesh_bind_placed_seed(&r, &image, &b, &p, &bound) ==
-              SGX535_TASK_OK);
-        CHECK(sgx535_background_window_mesh_bind_placed(&r, &p, &b, &direct) == SGX535_TASK_OK);
-        CHECK(!memcmp(&bound, &direct, sizeof(bound)));
-        CHECK(get(bound.image.bytes + 32) == 0x00016204u);
-        CHECK(get(bound.image.bytes + 112) == 0x814u);
-        CHECK(get(bound.image.bytes + 120) == 0x0c000810u);
+        CHECK(image->sections[0].resource_offset == 1568 &&
+              image->sections[1].resource_offset == 33024 &&
+              image->sections[2].resource_offset == 33088 &&
+              image->sections[3].resource_offset == 64);
+        literal_image(&r, low, high, literal);
+        put(literal + 32, 0x00016204u);
+        put(literal + 112, 0x814u);
+        put(literal + 120, 0x0c000810u);
+        CHECK(!memcmp(image->bytes, literal, sizeof(literal)));
         CHECK(bound.bgobjtag_word == 0x02200004u && bound.bgobj_word == 0x200 &&
               bound.bgdepth_word == 0x3f800000);
         CHECK(bound.resolved_relocations == 5);
-        CHECK(!memcmp(bound.image.bytes, image.bytes, 32));
-        CHECK(!memcmp(bound.image.bytes + 124, image.bytes + 124, 56));
     }
     /* Owners are whole pages: each of the three refuses an allocation that is smaller than a page
-     * or not a page multiple (both entries, the default placement), and binds whole pages. */
+     * or not a page multiple (the default placement), and binds whole pages. */
     {
         static const uint32_t refused[] = {0, 2048, 4095, 4097, 65536 + 16};
         static const uint32_t accepted[] = {4096, 8192, 65536};
@@ -190,8 +176,6 @@ static void window_placed_bytes(void)
                 whole = binding();
                 whole.resources[owner].allocation_bytes = refused[i];
                 CHECK(sgx535_background_window_mesh_bind_placed(&r, &defaults, &whole, &bound) < 0);
-                CHECK(sgx535_background_window_mesh_bind_placed_seed(&r, &reference, &whole,
-                                                                     &defaults, &bound) < 0);
             }
             for (unsigned i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++) {
                 if (owner == 0 && accepted[i] > 28672)
@@ -200,8 +184,6 @@ static void window_placed_bytes(void)
                 whole.resources[owner].allocation_bytes = accepted[i];
                 CHECK(sgx535_background_window_mesh_bind_placed(&r, &defaults, &whole, &bound) ==
                       SGX535_TASK_OK);
-                CHECK(sgx535_background_window_mesh_bind_placed_seed(
-                          &r, &reference, &whole, &defaults, &bound) == SGX535_TASK_OK);
             }
         }
         /* The code owner's whole allocation is the code extent and stays in one
@@ -210,12 +192,8 @@ static void window_placed_bytes(void)
         whole.resources[0].allocation_bytes = 28672;
         CHECK(sgx535_background_window_mesh_bind_placed(&r, &defaults, &whole, &bound) ==
               SGX535_TASK_OK);
-        CHECK(sgx535_background_window_mesh_bind_placed_seed(&r, &reference, &whole, &defaults,
-                                                             &bound) == SGX535_TASK_OK);
         whole.resources[0].allocation_bytes = 32768;
         CHECK(sgx535_background_window_mesh_bind_placed(&r, &defaults, &whole, &bound) < 0);
-        CHECK(sgx535_background_window_mesh_bind_placed_seed(&r, &reference, &whole, &defaults,
-                                                             &bound) < 0);
         whole.resources[0].allocation_bytes = 65536;
         CHECK(sgx535_background_window_mesh_bind_placed(&r, &defaults, &whole, &bound) < 0);
         whole = binding();
@@ -231,12 +209,8 @@ static void window_placed_limits(void)
     struct sgx535_background_request r = window_request();
     struct sgx535_background_binding b = binding();
     struct sgx535_background_placement p = {4064, 65440, 4016};
-    struct sgx535_background_image image, saved;
     struct sgx535_background_bound bound;
     b.resources[1].allocation_bytes = 65536;
-    CHECK(sgx535_background_window_mesh_placed_seed(&r, &p, &image) == SGX535_TASK_OK);
-    CHECK(sgx535_background_window_mesh_bind_placed_seed(&r, &image, &b, &p, &bound) ==
-          SGX535_TASK_OK);
     CHECK(sgx535_background_window_mesh_bind_placed(&r, &p, &b, &bound) == SGX535_TASK_OK);
     for (unsigned which = 0; which < 3; which++) {
         struct sgx535_background_placement bad = p;
@@ -246,33 +220,20 @@ static void window_placed_limits(void)
             bad.pds_offset += 32;
         else
             bad.object_offset += 16;
-        CHECK(sgx535_background_window_mesh_placed_seed(&r, &bad, &image) == SGX535_TASK_OK);
-        CHECK(sgx535_background_window_mesh_bind_placed_seed(&r, &image, &b, &bad, &bound) < 0);
         CHECK(sgx535_background_window_mesh_bind_placed(&r, &bad, &b, &bound) < 0);
     }
     static const struct sgx535_background_placement bad[] = {
         {1504, 768, 0},         {1537, 768, 0},           {1536, 769, 0},       {1536, 768, 1},
         {1536, 0xffffffe0u, 0}, {1536, 768, 0xfffffff0u}, {0xffffffffu, 768, 0}};
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        memset(&image, 0x5a, sizeof(image));
-        saved = image;
-        CHECK(sgx535_background_window_mesh_placed_seed(&r, &bad[i], &image) < 0);
-        CHECK(!memcmp(&image, &saved, sizeof(image)));
         CHECK(sgx535_background_window_mesh_bind_placed(&r, &bad[i], &b, &bound) < 0);
     }
     p = (struct sgx535_background_placement){1536, 32768, 0};
-    CHECK(sgx535_background_window_mesh_placed_seed(&r, &p, &image) == SGX535_TASK_OK);
     CHECK(sgx535_background_window_mesh_bind_placed(&r, &p, &b, &bound) == SGX535_TASK_OK);
     CHECK(!bound.image.sections[3].resource_offset &&
           bound.image.sections[1].resource_offset == 32768 &&
           bound.image.sections[0].resource_offset == 1536);
-    saved = image;
-    image.relocations[4].resource_offset += 32;
-    CHECK(sgx535_background_window_mesh_bind_placed_seed(&r, &image, &b, &p, &bound) ==
-          SGX535_TASK_INVALID);
     b.resources[1].storage_id = b.resources[0].storage_id;
-    CHECK(sgx535_background_window_mesh_bind_placed_seed(&r, &saved, &b, &p, &bound) ==
-          SGX535_TASK_INVALID);
     CHECK(sgx535_background_window_mesh_bind_placed(&r, &p, &b, &bound) == SGX535_TASK_INVALID);
     CHECK(sgx535_background_window_mesh_bind_placed(NULL, &p, &b, &bound) == SGX535_TASK_INVALID);
     CHECK(sgx535_background_window_mesh_bind_placed(&r, NULL, &b, &bound) == SGX535_TASK_INVALID);
@@ -281,7 +242,7 @@ static void window_placed_limits(void)
 }
 /* The render maximum is 2048 per axis (the sampled background's vertex coordinates are the extent
  * plus 1024, shifted left 4 in 16-bit halves: 0xC00 << 4 at 2048, inside the 16 bits). 2049 is
- * refused, the image untouched, by the window-mesh policy and by the stride-load pitch. */
+ * refused by the constant object and by the stride-load pitch. */
 static void extent_limit(void)
 {
     static const struct {
@@ -291,15 +252,17 @@ static void extent_limit(void)
                {2048, 16, 0xc0004000u, 0x40004100u},
                {16, 2048, 0x41004000u, 0x4000c000u}};
     const struct sgx535_background_placement p = {1536, 768, 0};
-    struct sgx535_background_image image, saved;
+    const struct sgx535_background_binding b = binding();
+    struct sgx535_background_bound bound;
+    const struct sgx535_background_image *image = &bound.image;
     for (unsigned i = 0; i < sizeof(fit) / sizeof(fit[0]); i++) {
         struct sgx535_background_request r = window_request();
         r.width = fit[i].w;
         r.height = fit[i].h;
-        CHECK(sgx535_background_window_mesh_placed_seed(&r, &p, &image) == SGX535_TASK_OK);
-        CHECK(image.width == fit[i].w && image.height == fit[i].h);
-        CHECK(get(image.bytes + 112 + 0x34) == fit[i].x_word);
-        CHECK(get(image.bytes + 112 + 0x3c) == fit[i].y_word);
+        CHECK(sgx535_background_window_mesh_bind_placed(&r, &p, &b, &bound) == SGX535_TASK_OK);
+        CHECK(image->width == fit[i].w && image->height == fit[i].h);
+        CHECK(get(image->bytes + 112 + 0x34) == fit[i].x_word);
+        CHECK(get(image->bytes + 112 + 0x3c) == fit[i].y_word);
         CHECK(sgx535_background_stride_load_pitch(fit[i].w, fit[i].h) ==
               ((fit[i].w + 31u) & ~31u) * 4u);
     }
@@ -309,10 +272,8 @@ static void extent_limit(void)
             r.height = 2049;
         else
             r.width = 2049;
-        memset(&image, 0x5a, sizeof(image));
-        saved = image;
-        CHECK(sgx535_background_window_mesh_placed_seed(&r, &p, &image) == SGX535_TASK_UNSUPPORTED);
-        CHECK(!memcmp(&image, &saved, sizeof(image)));
+        CHECK(sgx535_background_window_mesh_bind_placed(&r, &p, &b, &bound) ==
+              SGX535_TASK_UNSUPPORTED);
     }
     CHECK(sgx535_background_stride_load_pitch(2048, 2048) == 8192u);
     CHECK(sgx535_background_stride_load_pitch(2049, 16) == 0 &&
@@ -524,6 +485,6 @@ int main(void)
     sampled_stride(256, 256, 640, 2560, 0x6c27f0ffu, 0x3ecccccdu, 0x50004000u, 0x40005000u,
                    2560u * 256u);
     sampled_texture();
-    printf("background object/program + actual packet8 scene: %u checks PASS (CPU only)\n", checks);
+    printf("background object: %u checks PASS (CPU only)\n", checks);
     return 0;
 }

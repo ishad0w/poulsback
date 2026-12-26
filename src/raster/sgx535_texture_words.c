@@ -4,15 +4,7 @@
 #include "sgx535_texture_words.h"
 
 /* DOUTT0 address modes (U 8:6, V 5:3, S 2:0). */
-enum {
-    MODE_REPEAT = 0,
-    MODE_FLIP = 1,
-    MODE_CLAMP = 2,
-    MODE_REPEAT_BDRMEM = 4, /* repeat beside a border axis */
-    MODE_CLAMP_BDR = 5,
-    MODE_CLAMP_BDRMEM = 6, /* clamp to edge beside a border axis */
-    MODE_OGLCLAMP = 7
-};
+enum { MODE_REPEAT = 0, MODE_FLIP = 1, MODE_CLAMP = 2 };
 
 static uint32_t log2_of(uint32_t v)
 {
@@ -30,20 +22,16 @@ static uint32_t level_size(uint32_t size, uint32_t level)
     return size ? size : 1u;
 }
 
-/* One axis's mode; BORDER: another axis clamps to the border. -1: no form. */
-static int address_mode(uint8_t wrap, bool border)
+/* One axis's mode; -1: no such wrap. */
+static int address_mode(uint8_t wrap)
 {
     switch (wrap) {
     case SGX535_WRAP_REPEAT:
-        return border ? MODE_REPEAT_BDRMEM : MODE_REPEAT;
+        return MODE_REPEAT;
     case SGX535_WRAP_MIRRORED_REPEAT:
-        return border ? -1 : MODE_FLIP;
+        return MODE_FLIP;
     case SGX535_WRAP_CLAMP_TO_EDGE:
-        return border ? MODE_CLAMP_BDRMEM : MODE_CLAMP;
-    case SGX535_WRAP_CLAMP:
-        return MODE_OGLCLAMP;
-    case SGX535_WRAP_CLAMP_TO_BORDER:
-        return MODE_CLAMP_BDR;
+        return MODE_CLAMP;
     default:
         return -1;
     }
@@ -70,8 +58,7 @@ enum sgx535_texture_status sgx535_texture_words(const struct sgx535_texture_layo
                                                 uint32_t address, uint32_t words[3])
 {
     uint32_t first, last, w, h, d, adjust, aniso = 0, modes = 0, size_bits, rebase, off;
-    uint8_t wrap[3];
-    bool border, three_d;
+    bool three_d;
     float eighths;
     int bias;
     if (!layout || !sampler || !view || !words || (address & 3u))
@@ -96,20 +83,8 @@ enum sgx535_texture_status sgx535_texture_words(const struct sgx535_texture_layo
     if ((layout->target == SGX535_TEXTURE_CUBE && first) ||
         (layout->type == SGX535_TEXTYPE_STRIDE && last != first && layout->levels > 1u))
         return SGX535_TEXTURE_INVALID;
-    /* GL_CLAMP under NEAREST takes CLAMP_TO_EDGE's texels (GL 2.1 3.8.8), EMGD's
-     * CLAMP; filtered, OGLCLAMP reads the border area like CLAMP_TO_BORDER */
-    for (unsigned axis = 0; axis < 3; axis++)
-        wrap[axis] =
-            sampler->wrap[axis] == SGX535_WRAP_CLAMP && !sampler->min_filter && !sampler->mag_filter
-                ? SGX535_WRAP_CLAMP_TO_EDGE
-                : sampler->wrap[axis];
-    border = false;
-    for (unsigned axis = 0; axis < (three_d ? 3u : 2u); axis++)
-        border |= wrap[axis] == SGX535_WRAP_CLAMP_TO_BORDER || wrap[axis] == SGX535_WRAP_CLAMP;
-    if (border && !layout->border_bytes)
-        return SGX535_TEXTURE_INVALID;
     for (unsigned axis = 0; axis < 3; axis++) {
-        int mode = axis < 2 || three_d ? address_mode(wrap[axis], border) : MODE_REPEAT;
+        int mode = axis < 2 || three_d ? address_mode(sampler->wrap[axis]) : MODE_REPEAT;
         if (mode < 0)
             return SGX535_TEXTURE_INVALID;
         modes |= (uint32_t)mode << (6u - 3u * axis);
@@ -145,14 +120,14 @@ enum sgx535_texture_status sgx535_texture_words(const struct sgx535_texture_layo
     if (layout->explicit_pitch) {
         const uint32_t units = layout->level_pitch[0] / 4u - 1u;
         if (layout->type != SGX535_TEXTYPE_STRIDE || layout->levels != 1u ||
-            wrap[0] != SGX535_WRAP_CLAMP_TO_EDGE || wrap[1] != SGX535_WRAP_CLAMP_TO_EDGE ||
-            (layout->level_pitch[0] & 3u) || units > 0xfffu)
+            sampler->wrap[0] != SGX535_WRAP_CLAMP_TO_EDGE ||
+            sampler->wrap[1] != SGX535_WRAP_CLAMP_TO_EDGE || (layout->level_pitch[0] & 3u) ||
+            units > 0xfffu)
             return SGX535_TEXTURE_INVALID;
         words[0] = (words[0] & ~(UINT32_C(0x1ff) | UINT32_C(7) << 18)) | UINT32_C(1) << 31 |
                    (units & 0x1ffu) | (units >> 9) << 18;
     }
-    off =
-        sgx535_texture_offset(layout, view->plane, 0, first) - (border ? layout->border_bytes : 0u);
+    off = sgx535_texture_offset(layout, view->plane, 0, first);
     /* DOUTT2 starts at bit 2 (TEXADDR 31:2) and SGX535 has no minimum-LOD field in bits 1:0, so a
      * level two bytes past a boundary cannot be named; only a U8 chain's last level is there. It is
      * named as a 1x1 B8G8R8A8 texture at the boundary below (one level, no channel replication),

@@ -21,7 +21,7 @@
 #define VAL_VC1_BASE_ALIGN 4096u
 
 #define VAL_RENDER_ALLOWED_FLAGS                                                                   \
-    (MSVDX_RENDER_FLAG_FIRST_SLICE | MSVDX_RENDER_FLAG_H264_MBAFF | MSVDX_RENDER_FLAG_LAST_SLICE | \
+    (MSVDX_RENDER_FLAG_FIRST_SLICE | MSVDX_RENDER_FLAG_H264_MBAFF |                                \
      MSVDX_RENDER_FLAG_DEBLOCK_ENABLE | MSVDX_RENDER_FLAG_VLD | MSVDX_RENDER_FLAG_NO_RESPONSE |    \
      MSVDX_RENDER_FLAG_HOST_INT | MSVDX_RENDER_FLAG_VC1_BITPLANE)
 #define VAL_OPMODE_ALLOWED_MASK 0x07377f1fu
@@ -249,15 +249,15 @@ static uint32_t decode_stride(uint32_t op_mode, uint32_t stride_mask)
     uint32_t mode = (op_mode >> 24) & 7u;
     switch (mode) {
     case 4u:
-        return (stride_mask & (1u << 0)) ? 512u : 0u;
+        return (stride_mask & MSVDX_VALIDATE_STRIDE_512) ? 512u : 0u;
     case 5u:
-        return (stride_mask & (1u << 1)) ? 1024u : 0u;
+        return (stride_mask & MSVDX_VALIDATE_STRIDE_1024) ? 1024u : 0u;
     case 6u:
-        return (stride_mask & (1u << 2)) ? 2048u : 0u;
+        return (stride_mask & MSVDX_VALIDATE_STRIDE_2048) ? 2048u : 0u;
     case 7u:
-        return (stride_mask & (1u << 3)) ? 4096u : 0u;
+        return (stride_mask & MSVDX_VALIDATE_STRIDE_4096) ? 4096u : 0u;
     case 2u:
-        return (stride_mask & (1u << 4)) ? 1280u : 0u;
+        return (stride_mask & MSVDX_VALIDATE_STRIDE_1280) ? 1280u : 0u;
     default:
         return 0u;
     }

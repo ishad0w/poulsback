@@ -46,10 +46,12 @@ static struct {
     const void *rows;
 } skipped[4];
 static unsigned skips;
+static unsigned counted[POULSBACK_METRICS_SKIPS]; /* every skip, by its kind */
 
 void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const char *why);
 void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const char *why)
 {
+    counted[what]++;
     if (!drawing)
         return; /* not a draw of fanout_draw */
     assert(what == POULSBACK_METRICS_DRAW && skips < 4);
@@ -303,26 +305,15 @@ static struct pipe_resource *sized(struct pipe_screen *screen, const struct pipe
     pipe_reference_init(&r->reference, 1);
     return r;
 }
-/* A wide drawable. util_blitter saves the drawable's own framebuffer, not its stage, and a
- * source over 2048 is the CPU's copy, never util_blitter's. GL_FRONT_AND_BACK binds each target
- * alone through the stage, the first included: both draws reach the bound state, the first counts
- * for the query. */
+/* A wide drawable. A source over 2048 is the CPU's copy, never util_blitter's. GL_FRONT_AND_BACK
+ * binds each target alone through the stage, the first included: both draws reach the bound state,
+ * the first counts for the query. The framebuffer util_blitter saves is the one given, both
+ * targets of it. */
 static void wide_targets(struct pipe_screen *screen)
 {
-    struct pipe_resource window = {.width0 = 2944, .height0 = 1080}, stage = {.width0 = 2048};
+    struct pipe_resource window = {.width0 = 2944, .height0 = 1080};
     struct poulsback_context *c = calloc(1, sizeof(*c));
     assert(c);
-    c->wide.active = true;
-    c->bound_fb = (struct pipe_framebuffer_state){
-        .width = 2944, .height = 1080, .nr_cbufs = 1, .cbufs = {{.texture = &window}}};
-    c->fb = (struct pipe_framebuffer_state){
-        .width = 2048, .height = 1080, .nr_cbufs = 1, .cbufs = {{.texture = &stage}}};
-    struct pipe_framebuffer_state saved;
-    saved_framebuffer(c, &saved);
-    assert(saved.width == 2944 && saved.cbufs[0].texture == &window);
-    c->wide.active = false;
-    saved_framebuffer(c, &saved);
-    assert(saved.width == 2048 && saved.cbufs[0].texture == &stage);
     struct pipe_resource small = {.width0 = 256, .height0 = 256, .bind = PIPE_BIND_RENDER_TARGET};
     const struct pipe_blit_info read_back = {
         .dst = {.resource = &small, .format = PIPE_FORMAT_B8G8R8A8_UNORM},
@@ -349,7 +340,8 @@ static void wide_targets(struct pipe_screen *screen)
     assert(c->base.stream_uploader && !poulsback_sampler_bank_create(&c->base, &c->samplers));
     c->base.set_framebuffer_state = framebuffer;
     framebuffer(&c->base, &input);
-    assert(!c->error && c->fanout.nr_cbufs == 2);
+    assert(!c->error && c->fanout.nr_cbufs == 2 &&
+           util_framebuffer_state_equal(&c->bound_fb, &input));
     const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
     const struct pipe_draw_start_count_bias one = {.count = 3};
     skips = 0;
@@ -389,7 +381,8 @@ static void wide_replays(struct pipe_screen *screen)
     assert(c->base.stream_uploader && !poulsback_sampler_bank_create(&c->base, &c->samplers));
     c->base.set_framebuffer_state = framebuffer;
     framebuffer(&c->base, &input);
-    assert(!c->error && c->wide.active);
+    assert(!c->error && c->wide.active && c->fb.width == 2048 &&
+           util_framebuffer_state_equal(&c->bound_fb, &input));
     static float quad[4][8] = {{-1, -1, 0, 1, 0, 0, 0, 1},
                                {1, -1, 0, 1, 1, 0, 0, 1},
                                {1, 1, 0, 1, 1, 1, 0, 1},
@@ -746,6 +739,26 @@ static void wide_dispatch(struct pipe_screen *screen)
     destroy(&c->base);
     pipe_resource_reference(&resized, NULL);
 }
+
+/* Each operation that a refusal skips counts as its own kind, for either sort of refusal. */
+static void skipped_kinds(void)
+{
+    static const enum poulsback_metrics_skip kinds[] = {
+        POULSBACK_METRICS_DRAW, POULSBACK_METRICS_CLEAR, POULSBACK_METRICS_BLIT,
+        POULSBACK_METRICS_MAP};
+    struct poulsback_context *c = calloc(1, sizeof(*c));
+    assert(c);
+    for (unsigned i = 0; i < ARRAY_SIZE(kinds); i++) {
+        memset(counted, 0, sizeof(counted));
+        poulsback_context_outcome(c, -EOPNOTSUPP, kinds[i]);
+        poulsback_context_outcome(c, -ENOMEM, kinds[i]);
+        for (unsigned k = 0; k < POULSBACK_METRICS_SKIPS; k++)
+            assert(counted[k] == (k == (unsigned)kinds[i] ? 2u : 0u));
+    }
+    assert(!c->error && c->skipped == 2u * ARRAY_SIZE(kinds));
+    free(c);
+}
+
 int main(void)
 {
     struct pipe_screen screen = {
@@ -801,6 +814,7 @@ int main(void)
     read_only_stencil(c, front, back);
     replay_blend();
     allocation_failures(c);
+    skipped_kinds();
 
     /* Teardown failure retains the whole graph, including both framebuffer
      * bindings. Successful teardown drops every binding's resource reference. */

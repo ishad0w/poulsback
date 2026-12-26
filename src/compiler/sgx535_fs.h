@@ -79,6 +79,8 @@ enum sgx535_fs_op {
     SGX535_FS_ENDLOOP,
     SGX535_FS_TEXSIZE, /* index: sampler, comp: 0 width, 1 height, 2 depth (texels, F32) */
     SGX535_FS_FETCH,   /* src0: F32 dword index into the program's constant memory; four lanes.
+                        * comp 0: index 1 for a constant table's word whose index is a fold candidate
+                        * also without a quad (sgx535_fs_fold_candidates).
                         * comp 1: no source, index the dword index (a uniform vec4 read from the
                         * constant buffer behind the memory words). imm 1: a branch condition may
                         * read it, so the program runs in the quad's invalid pixels (no .skipinv) */
@@ -297,7 +299,7 @@ enum sgx535_fs_apron {
     /* An NPOT chain read through its container: each level of N texels unscaled in the corner of a
      * POT level of P, its edge repeated. Each coordinate is wrapped, where N is not P (the unit
      * wraps an axis of N = P), then scaled by N/P. USE
-     * computes GL's lambda from the unwrapped coordinates (SGX535_FS_CONSTANT_STRIDE_LOD) except
+     * computes GL's lambda from the unwrapped coordinates (SGX535_FS_CONSTANT_LOD) except
      * where container_unit_lod allows the unit's LOD or gradients; the unit's LOD is GL's at N to
      * 1/64. Exact at every level whose size is N/2^k. */
     SGX535_FS_APRON_CONTAINER,
@@ -318,14 +320,15 @@ enum { SGX535_FS_PACKED_V0 = 10, SGX535_FS_PACKED_V1 = 11 };
 struct sgx535_fs_key {
     struct sgx535_fs_varying varying[SGX535_FS_MAX_VARYINGS];
     struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS];
-    /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, a product or a blend
-     * within one step of the F32 one before the epilogue, a chain of two within two: a clamped GL
-     * colour, whose precision is the framebuffer's (GL 2.1 2.14.9), or an attribute of four
-     * normalized bytes that the vertex program passes unchanged. */
+    /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, within two steps of
+     * 255 of the exact value before the epilogue and fog
+     * (docs/internals/compiler/fragment.md#rounding): a clamped GL colour, whose precision is the
+     * framebuffer's (GL 2.1 2.14.9), or an attribute of four normalized bytes that the vertex
+     * program passes unchanged. */
     uint16_t unorm;
     /* 1 + the first of four constant-buffer dwords (sgx535_fs_color_uniform), else 0. The draw
      * holds the values of unorm_channels in [0, 1], so they may feed COLOR0 as bytes
-     * (SGX535_FS_CONSTANT_UNIFORM_U8X4), within one step of the F32 product. */
+     * (SGX535_FS_CONSTANT_UNIFORM_U8X4), within the same two steps. */
     uint16_t unorm_uniform;
     /* the channels the draw checked: bit k, or SGX535_FS_UNIFORM_SCALAR; a byte source of another
      * channel compiles F32 */
@@ -351,6 +354,9 @@ struct sgx535_fs_key {
     uint8_t frag_origin;
     /* 1: the body leaves an issue free for the link's ZABS. A body that discards does so itself. */
     uint8_t zabs;
+    /* 1: COLOR0's R and B outputs trade places, at no instruction, for a target whose tile holds
+     * them exchanged. A fogged colour then takes the F32 fog. */
+    uint8_t swap_rb;
 };
 /* Whether the pixel PDS takes ISSUES iterations, READS of them its own texture reads. */
 static inline bool sgx535_fs_issues_fit(uint32_t issues, uint32_t reads)
@@ -423,12 +429,9 @@ enum sgx535_fs_constant_kind {
     /* value: the stride in bytes of the program's local area, whose address the word holds. One at
      * most. */
     SGX535_FS_CONSTANT_LOCAL,
-    SGX535_FS_CONSTANT_DEPTH_LEVEL_SIZE,  /* sampler << 8 | level << 1 | axis */
-    SGX535_FS_CONSTANT_STRIDE_LEVEL_SIZE, /* sampler << 8 | level << 1 | axis */
-    SGX535_FS_CONSTANT_DEPTH_LOD,         /* sampler << 2 | bias, MIN_LOD, MAX_LOD, bias limit */
-    SGX535_FS_CONSTANT_STRIDE_LOD,        /* as DEPTH_LOD */
-    SGX535_FS_CONSTANT_COLOR_LOD,         /* as DEPTH_LOD; fractional_lod_clamp: MIN_LOD, MAX_LOD */
-    SGX535_FS_CONSTANT_TEXTURE_LOD,       /* sampler << 4 | word, full-view descriptor */
+    SGX535_FS_CONSTANT_LEVEL_SIZE,  /* sampler << 8 | level << 1 | axis */
+    SGX535_FS_CONSTANT_LOD,         /* sampler << 2 | bias, MIN_LOD, MAX_LOD, bias limit (F32) */
+    SGX535_FS_CONSTANT_TEXTURE_LOD, /* sampler << 4 | word, full-view descriptor */
     /* sampler << 4 | axis << 2 | part: a padded volume's map of logical into stored centres, N / P,
      * 0.5 / P, (N - 0.5) / P and 1 / P (F32; N the logical size, P the stored one) */
     SGX535_FS_CONSTANT_VOLUME_SCALE,
@@ -465,13 +468,15 @@ struct sgx535_fs_constant {
     uint32_t kind, value;
 };
 
+enum { SGX535_FS_NO_VARYING = 0xff }; /* a texture read, the position or the depth */
 /* One pixel PDS issue: a varying iterated for the USE, or a non-dependent texture read. DOUTI
  * fields: docs/re/findings/interpolation-pack-contract.md. */
 struct sgx535_fs_iteration {
-    uint32_t douti;  /* without USELASTISSUE/TEXLASTISSUE; the PDS builder adds them */
-    uint8_t sampler; /* the texture read's sampler */
-    uint8_t texture;
+    uint32_t douti;      /* without USELASTISSUE/TEXLASTISSUE; the PDS builder adds them */
+    uint8_t sampler : 7; /* the texture read's sampler */
+    uint8_t texture : 1;
     uint8_t pa, dwords; /* where the result lands */
+    uint8_t varying;    /* the varying iterated for the USE, or SGX535_FS_NO_VARYING */
 };
 
 enum sgx535_fs_status {
@@ -628,10 +633,12 @@ struct sgx535_fs_fold {
     uint16_t dword;
     uint8_t kind;
 };
-/* Set by host tests: no spilling to the local area (fs_emit.c compile_spilling). */
+/* Set by host tests: no spilling to the local area (fs_emit.c compile_spilling). Only a
+ * POULSBACK_SELFCHECK build reads it. */
 extern bool sgx535_fs_no_spill;
-/* At most SGX535_FS_FOLDS dwords that discards, selects, branches and EXP2s are computed from;
- * returns their count. This only chooses them: a fold is exact for any dword. */
+/* At most SGX535_FS_FOLDS dwords that discards, then selects, branches and EXP2s, then the indexes
+ * of some fetches (docs/internals/compiler/fragment.md#fold-candidates) are computed from; returns
+ * their count. This only chooses them: a fold is exact for any dword. */
 uint32_t sgx535_fs_fold_candidates(const struct sgx535_fs_instruction *, uint32_t count,
                                    struct sgx535_fs_fold out[SGX535_FS_FOLDS]);
 /* The body, without END; the epilogue follows it (sgx535_fs_link). Sources name earlier
@@ -747,7 +754,13 @@ enum sgx535_fs_epilogue_word {
     SGX535_FS_FEEDBACK1,
     SGX535_FS_FEEDBACK2, /* the other face's words, for two_face */
     SGX535_FS_FEEDBACK3,
+    SGX535_FS_EPILOGUE_WORDS
 };
+/* What costs a program more constants or instructions (the loops' witness, the fractional LOD clamp,
+ * a cube chain's read in USE) is dropped above this count: with the words an epilogue adds, the
+ * secondary attributes stay within 64. The link itself takes SGX535_FS_MAX_CONSTANTS; a higher
+ * limit here would give larger programs the longer cube read. */
+#define SGX535_FS_OPTIONAL_CONSTANTS (64u - SGX535_FS_EPILOGUE_WORDS)
 #define SGX535_FS_MAX_EPILOGUE 32u
 struct sgx535_fs_variant {
     uint32_t words[SGX535_FS_MAX_WORDS + 2u * SGX535_FS_MAX_EPILOGUE];

@@ -30,11 +30,10 @@ static bool same_stencil(const struct sgx535_isp_stencil *a, const struct sgx535
 }
 
 /* The window's y flip turns GL's front faces into the hardware's back faces: ISPA takes GL's
- * back state there, BF-ISPA its front (EMGD, CCW front faces); CW front faces swap them, and so
- * does bottom_up (never with a front_ccw that already carries the FBO flip, as st's does). */
+ * back state there, BF-ISPA its front (EMGD, CCW front faces); CW front faces swap them. */
 const struct sgx535_isp_stencil *sgx535_isp_main_face(const struct sgx535_isp_state *state)
 {
-    return (state->bottom_up != 0) == (state->front_ccw != 0) ? &state->front : &state->back;
+    return state->front_ccw ? &state->back : &state->front;
 }
 
 bool sgx535_isp_words(const struct sgx535_isp_state *state, struct sgx535_isp_words *words)
@@ -43,7 +42,7 @@ bool sgx535_isp_words(const struct sgx535_isp_state *state, struct sgx535_isp_wo
     struct sgx535_isp_words w = {0};
     uint32_t common, ispb;
     if (!state || !words || state->depth_func > 7u || state->pass_type > 7u ||
-        state->vistest > 8u || state->cull > SGX535_CULL_BOTH || state->cull == SGX535_CULL_BOTH ||
+        state->vistest > 8u ||
         (state->stencil_test && (!stencil_ok(&state->front) || !stencil_ok(&state->back))) ||
         (state->offset && (isnan(state->offset_factor) || isnan(state->offset_units))))
         return false;
@@ -98,17 +97,6 @@ bool sgx535_isp_words(const struct sgx535_isp_state *state, struct sgx535_isp_wo
         w.bf_ispb = w.has_ispc && (state->colormask & 15u) == 15u ? ispb & ~UINT32_C(0xf0) : ispb;
         w.bf_ispc = w.has_ispc ? ispc(other_face) : 7u << 25; /* mode alone: ALWAYS, masks 0 */
     }
-    /* MTE cull (1:0): GL's back with CCW front faces is 1 in the window, its
-     * front 2; a CW front or bottom_up reverses them (one flip, see the struct). */
-    if (state->cull != SGX535_CULL_NONE)
-        w.cull = ((state->cull == SGX535_CULL_BACK) == (state->front_ccw != 0)) !=
-                         (state->bottom_up != 0)
-                     ? 1u
-                     : 2u;
-    /* Points have no faces; EMGD's carry CCW all the same (copied for _SPRITES; the two sprite
-     * types that fill TC0 are not dropped by it, device-measured). */
-    if (state->object >= SGX535_ISP_SPRITE10UV && state->object <= SGX535_ISP_SPRITE01UV)
-        w.cull = 2u;
     *words = w;
     return true;
 }

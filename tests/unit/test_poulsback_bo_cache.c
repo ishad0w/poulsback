@@ -159,6 +159,11 @@ static void big(void)
     CHECK(cache.small.count == 10 && cache.big.count == 1 &&
           cache.big.bytes == POULSBACK_BO_CACHE_BIG_MIN);
     CHECK(poulsback_bo_cache_take(&cache, POULSBACK_BO_CACHE_BIG_MIN, 0, &out) && out.handle == 21);
+    /* a request that ends in the big pool's first page finds the BO that was made for it */
+    b = bo(22, POULSBACK_BO_CACHE_BIG_MIN);
+    CHECK(poulsback_bo_cache_put(&cache, &b, 0, 0));
+    CHECK(poulsback_bo_cache_take(&cache, POULSBACK_BO_CACHE_BIG_MIN - 256, 0, &out) &&
+          out.handle == 22);
     /* Four screen-sized BOs: three slots, the oldest goes; the small ones stay. */
     for (uint32_t h = 31; h <= 34; h++) {
         b = bo(h, screen);

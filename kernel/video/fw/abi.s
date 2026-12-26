@@ -5,9 +5,9 @@
 ; flags and window limits are imported from the driver's own headers, so the
 ; firmware and the driver share one table of names.
 
-.cdefs "../poulsback_msvdx_regs.h"          ; MSVDX_* registers, MSVDX_COMMS_*(base)
+.cdefs "../poulsback_msvdx_regs.h"          ; MSVDX_* registers, comms words, rings
 .cdefs "../../../src/video/msvdx_proto.h"   ; message IDs and sizes, render flags
-.cdefs "../../../src/video/msvdx_firmware.h" ; code/data bases, signature, ring limits
+.cdefs "../../../src/video/msvdx_firmware.h" ; code/data bases, signature
 .cdefs "../../../src/video/msvdx_cmd.h"     ; control-stream opcodes, segment limit
 
 ; --- MTX address spaces -------------------------------------------------------
@@ -23,29 +23,25 @@
 .data_base DATA_ADDR
 
 ; --- Comms words (host MMIO offsets) --------------------------------------------
-; COMMS_BASE is the signature word; the driver's MSVDX_COMMS_*() place the rest.
-.equ COMMS_BASE, 0x2fe0
-.equ COMMS_FW_STATUS, MSVDX_COMMS_FW_STATUS(COMMS_BASE)      ; poulsback: bit 0 idle
-.equ COMMS_MSG_COUNTER, MSVDX_COMMS_MSG_COUNTER(COMMS_BASE)  ; poulsback: replies written
-.equ COMMS_SCRATCH, MSVDX_COMMS_SCRATCH(COMMS_BASE)          ; poulsback: ovl_early's copy (A6 overlap)
-.equ COMMS_SIGNATURE, MSVDX_COMMS_SIGNATURE(COMMS_BASE)      ; poulsback: written last at boot
-.equ COMMS_TO_HOST_SIZE, MSVDX_COMMS_TO_HOST_SIZE(COMMS_BASE) ; poulsback: to-host ring words
-.equ COMMS_TO_HOST_RD, MSVDX_COMMS_TO_HOST_RD(COMMS_BASE)    ; host's
-.equ COMMS_TO_HOST_WRT, MSVDX_COMMS_TO_HOST_WRT(COMMS_BASE)  ; poulsback
-.equ COMMS_TO_MTX_SIZE, MSVDX_COMMS_TO_MTX_SIZE(COMMS_BASE)  ; poulsback: to-MTX ring words
-.equ COMMS_TO_MTX_RD, MSVDX_COMMS_TO_MTX_RD(COMMS_BASE)      ; poulsback
-.equ COMMS_TO_MTX_WRT, MSVDX_COMMS_TO_MTX_WRT(COMMS_BASE)    ; host's
+; MSVDX_COMMS_BASE is the signature word; the rest lie around it.
+.equ COMMS_FW_STATUS, MSVDX_COMMS_FW_STATUS      ; poulsback: bit 0 idle
+.equ COMMS_MSG_COUNTER, MSVDX_COMMS_MSG_COUNTER  ; poulsback: replies written
+.equ COMMS_SCRATCH, MSVDX_COMMS_SCRATCH          ; poulsback: ovl_early's copy (A6 overlap)
+.equ COMMS_SIGNATURE, MSVDX_COMMS_SIGNATURE      ; poulsback: written last at boot
+.equ COMMS_TO_HOST_RD, MSVDX_COMMS_TO_HOST_RD    ; host's
+.equ COMMS_TO_HOST_WRT, MSVDX_COMMS_TO_HOST_WRT  ; poulsback
+.equ COMMS_TO_MTX_RD, MSVDX_COMMS_TO_MTX_RD      ; poulsback
+.equ COMMS_TO_MTX_WRT, MSVDX_COMMS_TO_MTX_WRT    ; host's
 
 ; --- Rings ------------------------------------------------------------------------
-; The sizes the host qualified with. Both rings sit directly below the FW status
-; word: the to-MTX ring first, the to-host ring below it (msvdx_fw_resolve_rings).
-.equ TO_MTX_WORDS, 194
-.equ TO_HOST_WORDS, 97
-.equ TO_MTX_RING, COMMS_FW_STATUS - 4 * TO_MTX_WORDS
-.equ TO_HOST_RING, TO_MTX_RING - 4 * TO_HOST_WORDS
+; Both rings sit directly below the FW status word: the to-MTX ring first, the
+; to-host ring below it.
+.equ TO_MTX_WORDS, MSVDX_TO_MTX_WORDS
+.equ TO_HOST_WORDS, MSVDX_TO_HOST_WORDS
+.equ TO_MTX_RING, MSVDX_TO_MTX_RING
+.equ TO_HOST_RING, MSVDX_TO_HOST_RING
 .assert TO_HOST_RING >= MSVDX_FW_VLR_RING_FLOOR, "rings overlap the VLR area"
-.assert TO_MTX_WORDS >= MSVDX_FW_RING_MIN_WORDS && TO_MTX_WORDS <= MSVDX_FW_RING_MAX_WORDS, "to-MTX ring size"
-.assert TO_HOST_WORDS >= MSVDX_FW_RING_MIN_WORDS && TO_HOST_WORDS <= MSVDX_FW_RING_MAX_WORDS, "to-host ring size"
+.assert TO_MTX_WORDS <= MSVDX_RING_MAX_WORDS, "to-MTX ring size"
 
 ; --- Envelopes (docs/internals/video/protocol.md) ---------------------------------------------
 ; Word 0: byte 0 = envelope bytes, byte 1 = message ID, bytes 2-3 = header halfword.
@@ -56,17 +52,16 @@
 .equ ENV_MIN_BYTES, 4
 .equ ENV_MAX_WORDS, MSVDX_MAX_ENVELOPE_BYTES / 4
 ; RENDER: the header halfword holds the control-stream bytes (low 12 bits); the
-; page directory at byte 4 (bit 0 = invalidate request), the context tag at byte
-; 12 (low 8 bits), the fence at byte 16, the operating mode at byte 20, the flags
-; word at byte 28.
+; page directory at byte 4, the context tag at byte 12 (low 8 bits), the fence at
+; byte 16, the operating mode at byte 20, the flags word at byte 28.
 .equ RENDER_CTRL_BYTES_BITS, 12
-.equ RENDER_PTD, 4
+.equ RENDER_PTD, MSVDX_RENDER_OFFSET_PTD
 .equ RENDER_LLDMA, 8           ; byte VA of the control-allocation descriptor
-.equ RENDER_CONTEXT, 12
+.equ RENDER_CONTEXT, MSVDX_RENDER_OFFSET_CONTEXT
 .equ RENDER_CONTEXT_MASK, 0xff
-.equ RENDER_FENCE, 16
+.equ RENDER_FENCE, MSVDX_RENDER_OFFSET_FENCE
 .equ RENDER_MODE, 20
-.equ RENDER_FLAGS, 28
+.equ RENDER_FLAGS, MSVDX_RENDER_OFFSET_FLAGS
 .equ RENDER_LAST_MB, 26        ; halfword: the slice's last macroblock (A4)
 ; COMPLETED, CMD_FAILED and HW_PANIC replies: 12 bytes, the fence at byte 4 and
 ; a status word at byte 8 (COMPLETED flags, or an interrupt status snapshot).

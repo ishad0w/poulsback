@@ -62,14 +62,14 @@ static struct poulsback_fragment *fragment(unsigned location, nir_shader **nir)
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "point sprite test program");
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     CHECK(f && !refusal);
     *nir = b.shader;
     return f;
 }
 
 /* ---- the context: a colour attachment, one fragment program, a rasterizer ---- */
-static struct pipe_screen screen = {.caps.packed_uniforms = true};
+static struct pipe_screen screen;
 static struct state states[STATE_KINDS];
 static struct pipe_resource colour_image = {.format = PIPE_FORMAT_B8G8R8A8_UNORM};
 
@@ -273,7 +273,7 @@ static nir_shader *program(enum form form, unsigned units)
 static struct poulsback_fragment *backend_of(const nir_shader *nir)
 {
     const char *why = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(nir, true, &why);
+    struct poulsback_fragment *f = poulsback_fragment_create(nir, &why);
     CHECK(f && !why);
     return f;
 }
@@ -640,7 +640,7 @@ static void layout(void)
     static uint8_t cb0[64];
     const struct pipe_draw_info info = {.mode = MESA_PRIM_POINTS};
     const struct pipe_draw_start_count_bias none = {.count = 0};
-    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS + 1], other[SGX535_VERTEX_TCS + 1];
+    struct sgx535_vertex_tc tc[SGX535_VERTEX_LINK_TCS], other[SGX535_VERTEX_LINK_TCS];
     uint8_t components[SGX535_VERTEX_INPUTS];
     memset(components, 4, sizeof(components));
     bind_program(nir, plain);

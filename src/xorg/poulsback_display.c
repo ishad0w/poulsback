@@ -36,9 +36,11 @@
  * (crtc_home, set_mode). */
 #include "poulsback_display.h"
 #include "poulsback_video.h"
+#include "../../include/uapi/poulsback/poulsback_bo_uapi.h"
 #include "../../include/uapi/poulsback/poulsback_exec_uapi.h"
 #include "cursorstr.h"
 #include "damage.h"
+#include "dix.h"
 #include "exa.h"
 #include "gcstruct.h"
 #include "inputstr.h"
@@ -61,14 +63,12 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-/* The kernel's cap on a SCANOUT BO. */
-#define FRONT_MAX_BYTES (16u << 20)
-
 /* Whether a front (the screen's, or a CRTC's shadow) can be a 2D surface in one SCANOUT BO. */
 static Bool front_fits(int width, int height)
 {
     return width <= (int)POULSBACK_2D_MAX_WIDTH_32BPP && height <= (int)POULSBACK_2D_MAX_DIM &&
-           (uint64_t)poulsback_front_pitch(width) * (uint32_t)height <= FRONT_MAX_BYTES;
+           (uint64_t)poulsback_front_pitch(width) * (uint32_t)height <=
+               POULSBACK_BO_SCANOUT_MAX_BYTES;
 }
 
 struct output_private {
@@ -273,7 +273,8 @@ static void alias_release(struct poulsback *pb, struct poulsback_front *alias)
 
 /* Removes every framebuffer X made for PIPE: the pipe's owner finishes, as a legacy mode change
  * needs, only with no typed image mapped (docs/internals/kernel/display.md). The other pipe's stay,
- * so its CRTC keeps its image. The next mode set and flip make them again. */
+ * so its CRTC keeps its image. The next mode set and flip make them again. A pixmap still listed at
+ * CloseScreen stays listed for the release of its BO. */
 static void drop_scanouts(ScrnInfoPtr scrn, uint32_t pipe)
 {
     xf86CrtcConfigPtr config = XF86_CRTC_CONFIG_PTR(scrn);
@@ -282,7 +283,7 @@ static void drop_scanouts(ScrnInfoPtr scrn, uint32_t pipe)
     xorg_list_for_each_entry_safe(priv, next, &pb->scanouts, scanout)
     {
         remove_fb(pb, &priv->fb[pipe]);
-        if (!poulsback_fb_any(priv->fb))
+        if (!pb->closing && !poulsback_fb_any(priv->fb))
             xorg_list_del(&priv->scanout);
     }
     remove_fb(pb, &pb->front.fb[pipe]);
@@ -359,10 +360,10 @@ static Bool crtc_home(ScrnInfoPtr scrn, const struct poulsback_crtc *c, const dr
 /* C in mode K. A typed framebuffer keeps the pipe's mode, so a new mode goes back to the old legacy
  * framebuffer in the old mode, drops X's typed framebuffers of this pipe, then shows the new legacy
  * one in K. The legacy framebuffer is set again even when it is shown already: on a pipe the
- * console blanked, a typed show fails with EAGAIN, which libdrm retries forever. *console: the
- * legacy framebuffer is on C now. After the GPU loss a new mode is refused (EBUSY), since the
- * kernel would map no image of X's again. FALSE with errno; a refused K leaves the legacy
- * framebuffer shown. */
+ * console blanked the kernel refuses a first typed show (EOPNOTSUPP,
+ * docs/internals/kernel/display.md#refused-transitions). *console: the legacy framebuffer is on C
+ * now. After the GPU loss a new mode is refused (EBUSY), since the kernel would map no image of X's
+ * again. FALSE with errno; a refused K leaves the legacy framebuffer shown. */
 static Bool set_mode(ScrnInfoPtr scrn, struct poulsback_crtc *c, uint32_t *connectors, int n,
                      drmModeModeInfo *k, Bool *console)
 {
@@ -795,8 +796,10 @@ static PixmapPtr crtc_shadow_create(xf86CrtcPtr crtc, void *data, int width, int
 
 /* The kernel refuses to turn a CRTC off under a typed framebuffer, which RmFB of the shown shadow
  * would ask, so a CRTC that shows it goes to the front first. If that fails, the shadow stays until
- * a mode set or CloseScreen no longer shows it. At CloseScreen X has freed EXA's privates: the
- * driver's record is freed, the pixmap's header stays. */
+ * a mode set or CloseScreen no longer shows it. RandR also calls this as the screen closes, on XLibre
+ * before the driver's CloseScreen: X has then freed EXA's privates, so the driver's record is freed
+ * without EXA and the pixmap's header stays. The root window tells: X makes this pixmap only while
+ * there is one, and destroys the root before it closes a screen. */
 static void crtc_shadow_destroy(xf86CrtcPtr crtc, PixmapPtr pixmap, void *data)
 {
     ScrnInfoPtr scrn = crtc->scrn;
@@ -806,10 +809,10 @@ static void crtc_shadow_destroy(xf86CrtcPtr crtc, PixmapPtr pixmap, void *data)
     drmModeCrtcPtr now =
         (data || pixmap) && c->rotated.fb[pipe] ? drmModeGetCrtc(pb->fd, c->id) : NULL;
     Bool released = TRUE;
-    if (pixmap && !pb->closing)
-        pixmap->drawable.pScreen->DestroyPixmap(pixmap);
+    if (pixmap && pixmap->drawable.pScreen->root)
+        dixDestroyPixmap(pixmap, 0);
     else if (pixmap)
-        poulsback_exa_free_wrapped(c->shadow);
+        poulsback_exa_free_wrapped(pixmap->drawable.pScreen, c->shadow);
     c->shadow = NULL;
     if (now && now->buffer_id == c->rotated.fb[pipe]) {
         uint32_t connectors[8];
@@ -1566,7 +1569,7 @@ void poulsback_display_close_screen(ScreenPtr screen, struct poulsback *pb)
         /* The next generation makes another pixmap over the shadow. */
         if (pb->keep_front) {
             if (c->ext.pixmap)
-                poulsback_exa_free_wrapped(c->ext.priv);
+                poulsback_exa_free_wrapped(screen, c->ext.priv);
             c->ext.pixmap = NULL;
             c->ext.priv = NULL;
             continue;

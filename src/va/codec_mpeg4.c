@@ -200,7 +200,7 @@ static void pack_mpeg4_regs(const struct pb_va_context *c, const struct pb_va_su
     st->fe_hdr[0] = (short_hdr << 10) | ((hw_prof & 7u) << 8) | ((mb_w - 1u) & 0x7fu);
     {
         const uint32_t v[] = {mb_h - 1u,
-                              pic->quant_precision,
+                              st->quant_prec,
                               gmc_pts,
                               gmc_en,
                               pic->vol_fields.bits.reversible_vlc,
@@ -467,11 +467,11 @@ static bool emit_mpeg4_packet(struct pb_va_pic_job *job, const struct mpeg4_pic_
            emit_mpeg4_slice_tail(job, st, mb_num, qs);
 }
 
-/* Guard: Intel's MSVDX firmware panicked without CMD_FAILED on a B-VOP split into video packets
- * (measured on one GMA 500 machine; not measured with the built-in firmware), a wedge until
- * reboot, while Simple-profile I/P packets decode. A VOP with video packets is refused before its
- * submission when it is a B-VOP or the context is not Simple, so a packetized Advanced Simple
- * stream fails at its first such VOP instead of losing only its B-VOPs. */
+/* Guard: a firmware the driver no longer loads panicked without CMD_FAILED on a B-VOP split into
+ * video packets (measured on one GMA 500 machine), a wedge until reboot, while Simple-profile I/P
+ * packets decode. Not measured with the built-in firmware. A VOP with video packets is refused
+ * before its submission when it is a B-VOP or the context is not Simple, so a packetized Advanced
+ * Simple stream fails at its first such VOP instead of losing only its B-VOPs. */
 static int refuse_mpeg4_packets(struct pb_va_pic_job *job)
 {
     ++job->drv->counters.refused_mpeg4_packets;

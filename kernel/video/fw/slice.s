@@ -1,7 +1,7 @@
 ; SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 ; SPDX-License-Identifier: MIT
 ;
-; Slice engine: the per-slice events of a VLD job after COMPLETION (spec A6,
+; Slice engine: the per-slice events of a job after COMPLETION (spec A6,
 ; A8), which started its front end or left that to the restore-point token's
 ; end (.Lrestore_done). Intel takes these as interrupts; poulsback polls (A6):
 ; it reads MSVDX_INTERRUPT_STATUS until one of the awaited bits is set, writes
@@ -361,7 +361,7 @@ slice_events:
 .Lbe_wdt:
     REGW BE_MSVDX_WDT_CONTROL, D1Ar1
     MOV  D1Ar1, #0
-    REGW VDMC_RESIDUAL_DIRECT_INSERT_CONTROL, D1Ar1   ; every job here is VLD
+    REGW VDMC_RESIDUAL_DIRECT_INSERT_CONTROL, D1Ar1
     RENDEC_POP D1Ar1            ; the token's last word, unchecked (as intel)
     GLD  D1Ar5, slice_state
     OR   D1Ar5, D1Ar5, #ST_BE_START
@@ -420,7 +420,7 @@ slice_events:
     B    .Lev_wait
 
 ; Step 7: VDEB slice done. With the picture ended the reply waits for picture
-; done (A8 case c). Otherwise a sync job that is not LAST_SLICE saves its
+; done (A8 case c). Otherwise a sync job saves its
 ; context and waits for the flush done (case a, context.s) unless a RENDER of
 ; the same context is already queued (ctx_next_same, spec A4).
 ; Any other job replies now (b).
@@ -448,9 +448,6 @@ slice_events:
     GST  slice_state, D1Ar5
     TST  D1Ar5, #ST_PICTURE_END
     BNE  .Lev_wait
-    GLD  D1Ar1, msg_buf + RENDER_FLAGS
-    TST  D1Ar1, #MSVDX_RENDER_FLAG_LAST_SLICE
-    BNE  .Lslice_ok
     GLD  D1Ar1, msg_buf + RENDER_MODE
     LSR  D1Ar1, D1Ar1, #MODE_ASYNC_SHIFT
     AND  D1Ar1, D1Ar1, #3

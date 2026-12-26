@@ -20,12 +20,15 @@
 # current hits in this format.
 #
 # Labels a debt may end at:
+#   ddx-tests              functions of the X driver and its video drawing that no test calls yet
+#   gallium-tests          Gallium, compiler and raster functions that no test calls yet
 #   ddx-clones             regions the DDX shares with the Gallium driver or the raster code
-#   mesh-span-clones       the mesh builders' overlap and span helpers, copied there and in src/video
+#   mesh-span-clones       overlap and span helpers and packet words, copied in src/raster
 #   packet-emitter-clones  packet emitters and resource helpers copied across raster and Gallium
+#   selfcheck-only         checks the product build compiles out (POULSBACK_SELFCHECK is 0 there)
 #   unused-tools           tools nothing runs: wire into a make target or delete
 #   SAME-TEXT              equal text with a different meaning (clones only)
-open: ddx-clones mesh-span-clones packet-emitter-clones unused-tools SAME-TEXT
+open: ddx-tests gallium-tests ddx-clones mesh-span-clones packet-emitter-clones selfcheck-only unused-tools SAME-TEXT
 
 # test-only: product files only test builds compile
 
@@ -37,21 +40,18 @@ tools tools/render-logo.py unused-tools nothing runs it, or it serves only unuse
 # warning: warnings per file and flag
 
 # clones: cloned regions per file
+clones kernel/display/poulsback_atomic.c=1 SAME-TEXT a plane state's fields copied one by one, which the DDX's mode only resembles
+clones kernel/integration/poulsback_chip_power.c=2 SAME-TEXT the panel sequencer's status read over MMIO and a PUnit island's over an I/O port, each with its own state, bound and message
 clones src/gallium/mesa/poulsback/poulsback_context_state.c=1 packet-emitter-clones cloned with itself
 clones src/gallium/mesa/poulsback/poulsback_engine.h=1 packet-emitter-clones cloned with src/gallium/mesa/poulsback/poulsback_image.h
-clones src/gallium/mesa/poulsback/poulsback_image.c=3 packet-emitter-clones cloned with itself
+clones src/gallium/mesa/poulsback/poulsback_image.c=2 packet-emitter-clones cloned with itself
 clones src/gallium/mesa/poulsback/poulsback_image.h=1 packet-emitter-clones cloned with src/gallium/mesa/poulsback/poulsback_engine.h
-clones src/gallium/mesa/poulsback/poulsback_resource.c=4 packet-emitter-clones cloned with itself, src/xorg/poulsback_exa.c
-clones src/raster/sgx535_background_object.c=1 mesh-span-clones cloned with src/raster/sgx535_mesh.c, src/xorg/poulsback_display.c
+clones src/gallium/mesa/poulsback/poulsback_resource.c=3 packet-emitter-clones cloned with itself, src/xorg/poulsback_exa.c
+clones src/raster/sgx535_background_object.c=1 mesh-span-clones cloned with src/xorg/poulsback_display.c
 clones src/raster/sgx535_engine121.c=2 mesh-span-clones cloned with itself
-clones src/raster/sgx535_mesh.c=5 mesh-span-clones cloned with src/raster/poulsback_frame.c, src/raster/sgx535_background_object.c, src/raster/sgx535_depth_clear.c, src/raster/sgx535_normalized_color0_mask.inc, src/raster/sgx535_normalized_color0_task.c, src/raster/sgx535_task_packet.c, src/raster/sgx535_texture_layout.h, src/xorg/poulsback_display.c
-clones src/raster/sgx535_normalized_color0_mask.inc=4 packet-emitter-clones cloned with src/raster/sgx535_depth_clear.c, src/raster/sgx535_mesh.c, src/raster/sgx535_normalized_color0_task.c
-clones src/raster/sgx535_task_launch_prefix_internal.h=1 packet-emitter-clones cloned with itself
-clones src/raster/sgx535_task_packet.c=2 packet-emitter-clones cloned with src/raster/sgx535_depth_clear.c, src/raster/sgx535_mesh.c, src/raster/sgx535_normalized_color0_mask.inc
+clones src/raster/sgx535_scene.c=1 SAME-TEXT each row of the section table names another section's words, buffer and place
 clones src/raster/sgx535_texture_layout.c=2 packet-emitter-clones cloned with itself
-clones src/video/msvdx_firmware.c=1 mesh-span-clones cloned with src/raster/sgx535_background_object.c, src/raster/sgx535_clip_viewport_mesh.c, src/raster/sgx535_mesh.c
-clones src/video/msvdx_proto.c=3 mesh-span-clones cloned with src/raster/sgx535_background_object.c, src/raster/sgx535_clip_viewport_mesh.c, src/raster/sgx535_mesh.c
-clones src/xorg/poulsback_display.c=2 ddx-clones cloned with src/raster/sgx535_background_object.c, src/raster/sgx535_mesh.c
+clones src/xorg/poulsback_display.c=2 ddx-clones cloned with itself, src/raster/sgx535_background_object.c
 clones src/xorg/poulsback_exa.c=1 ddx-clones cloned with src/gallium/mesa/poulsback/poulsback_resource.c
 
 # stale: names nothing defines
@@ -59,6 +59,115 @@ clones src/xorg/poulsback_exa.c=1 ddx-clones cloned with src/gallium/mesa/poulsb
 # dead: functions the product links drop (make check-reach)
 
 # test-reach: functions only tests reach (make check-reach)
+test-reach src/raster/poulsback_frame_gpu.c:poulsback_frame_quick_agrees selfcheck-only its one product call is under POULSBACK_SELFCHECK
 
-# coverage: live functions no host suite executes (make coverage)
+# coverage: live functions no host suite and no Gallium fixture executes (make coverage)
+coverage src/raster/poulsback_video_draw.c:draws ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/raster/poulsback_video_draw.c:poulsback_video_draw_init ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/raster/poulsback_video_draw.c:poulsback_video_draws ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/raster/poulsback_video_draw.c:poulsback_video_draws_covered ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/raster/poulsback_video_draw.c:poulsback_video_fragment ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/raster/poulsback_video_draw.c:poulsback_video_prepare ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:crtc_destroy ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:cursor_create ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:edid_blob ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:output_get_modes ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:poulsback_display_screen_init ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:sprite_device_cursor_cleanup ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:sprite_device_cursor_initialize ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:sprite_move_cursor ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:sprite_of ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:sprite_realize_cursor ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:sprite_set_cursor ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:sprite_unrealize_cursor ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_display.c:sprite_update ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:AvailableOptions ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:DriverFunc ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:EnterVT ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:Identify ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:LeaveVT ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:Setup ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:dri3_fd_from_pixmap ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:dri3_get_drawable_modifiers ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:dri3_get_formats ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:dri3_get_modifiers ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:dri3_open_client ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:dri3_pixmap_from_fd ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:free_kept_bo ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:linear_only ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:poulsback_front_add_fb ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:poulsback_front_create ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:poulsback_front_pitch ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_drv.c:poulsback_pixmap_scanout ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:CopyArea ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:CopyPlane ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:CreatePixmap2 ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:CreateScreenResources ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:MarkSync ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:ModifyPixmapHeader ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:PixmapIsOffscreen ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:PolyPoint ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:PolySegment ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:Polylines ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:ScreenBlockHandler ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:ScreenCreateGC ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:WaitMarker ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:flush_callback ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:gx ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:poulsback_exa_copies ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:poulsback_exa_cpu_access ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:poulsback_exa_set_front ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:poulsback_exa_wrap_front ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:repaint ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:shared_pixmap ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_exa.c:stipple_fill ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_present.c:abort_vblank ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_present.c:flush ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_present.c:get_crtc ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_present.c:poulsback_present_screen_init ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_present.c:refused ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:ShapeTrapezoids ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:Trapezoids ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:Triangles ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:band_of ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:band_vertices ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:batch ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:draw_runs ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:fill_region ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:flush_gpu ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:fragment ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:gpu_wins ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:inside ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:inside_of ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:job_target ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:opaque_texels ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:poulsback_render_capture_fb ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:poulsback_render_close ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:poulsback_render_init ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:poulsback_render_screen_init ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:poulsback_render_video ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:render_constant ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:shape_unbounded ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:split_trapezoids ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:staged_copy ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:staged_draw ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:staged_fallback ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:staged_held ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:staged_stage ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:texture ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:twin_operands ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:vertices ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_render.c:video_texel ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_video.c:GetPortAttribute ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_video.c:QueryImageAttributes ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_video.c:SetPortAttribute ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_video.c:poulsback_video_display_change ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_video.c:poulsback_video_enter_vt ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_video.c:poulsback_video_forget ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/poulsback_video.c:poulsback_video_query_best_size ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/server/compat_common.h:poulsback_server_check_family ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/server/xorg/compat.c:poulsback_server_can_window_flip ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/server/xorg/compat.c:poulsback_server_check_runtime ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage src/xorg/server/xorg/compat.c:poulsback_server_is_regenerating ddx-tests needs a test that calls it, over stand-ins for the X server
+
 # never-runs: linked functions an LTO link drops (make check-reach)

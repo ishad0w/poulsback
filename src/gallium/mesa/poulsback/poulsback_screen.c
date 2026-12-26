@@ -21,9 +21,9 @@
 #include "util/u_screen.h"
 #include "util/format/u_format.h"
 #include "sgx535_fs.h"
-#include "sgx535_linear.h"
 #include "sgx535_vertex.h"
 #include "poulsback_refuse.h"
+#include <errno.h>
 #include <stdio.h>
 #include <xf86drm.h>
 /* What glGetProgramivARB reports and Mesa's parser enforces (arb-instruction-limit.patch), in vec4
@@ -32,8 +32,7 @@
  * that take more. The extensions' minimums are 128 vertex and 72 fragment instructions. */
 #define ARB_VERTEX_INSTRUCTIONS ((SGX535_VERTEX_MAX_INSTRUCTIONS + 1u) / 4u - 64u)
 #define ARB_FRAGMENT_INSTRUCTIONS (SGX535_FS_MAX_INSTRUCTIONS / 4u - 128u)
-_Static_assert(ARB_VERTEX_INSTRUCTIONS >= 128u && ARB_FRAGMENT_INSTRUCTIONS >= 72u &&
-                   ARB_FRAGMENT_INSTRUCTIONS <= SGX535_NIR_MAX_INSTRUCTIONS,
+_Static_assert(ARB_VERTEX_INSTRUCTIONS >= 128u && ARB_FRAGMENT_INSTRUCTIONS >= 72u,
                "the ARB limits keep their minimums");
 #include <stdlib.h>
 #include <string.h>
@@ -355,8 +354,10 @@ static struct pipe_context *published_context_create(struct pipe_screen *base, v
                            PIPE_CONTEXT_NO_LOD_BIAS;
     struct pipe_context *c = poulsback_context_create(base, priv, flags & ~hints);
     if (!c)
-        fprintf(stderr, "poulsback: context: create with flags 0x%x failed; domain error %d\n",
-                flags,
+        fprintf(stderr,
+                "poulsback: context: create with flags 0x%x failed; error %d (the screen's first "
+                "resource error %d)\n",
+                flags, -errno,
                 poulsback_resource_domain_error(((struct poulsback_screen *)base)->resources));
     return c;
 }

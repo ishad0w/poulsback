@@ -23,6 +23,8 @@ struct poulsback_lost_view {
 };
 /* Losses so far do not count for the view. */
 void poulsback_lost_view_init(struct poulsback_lost_view *);
+/* Whether a loss has been counted since the view's creation, reported or not. */
+bool poulsback_lost(const struct poulsback_lost_view *);
 /* PIPE_UNKNOWN_CONTEXT_RESET once after a loss: the kernel names no guilty context. */
 enum pipe_reset_status poulsback_lost_status(struct poulsback_lost_view *);
 /* Copies cb; NULL clears it. */

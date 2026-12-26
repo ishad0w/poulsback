@@ -1361,6 +1361,24 @@ def kernel_reach(facts, edges=None):
     return closure(edges, roots)
 
 
+def va_uses(sources, included, archive, defined):
+    """The (path, name)s of DEFINED that the VA driver uses. SOURCES: its C files' text by path;
+    INCLUDED: these and every file they include; ARCHIVE: the facts of the Mesa archive's members.
+    The driver links its own files and the members that define a global it names, no other file. A
+    name in its own source file alone is no use: the definition is there."""
+    users = collections.defaultdict(set)
+    for path, text in sources.items():
+        for value, kind, _ in c_tokens(text, keep_directives=True):
+            if kind == "id":
+                users[value].add(path)
+    members = {(path, name) for fact in archive for name, path in fact.globals.items()}
+    return {
+        (path, name)
+        for path, name in defined
+        if (path in included or (path, name) in members) and users[name] - {path}
+    }
+
+
 def classify_dropped(state, nodes, graphs, test_names):
     """dead and test-reach hits of the functions the product links drop. A dropped function
     is test-reached when a test names it, or when a test-named dropped function reaches it
@@ -1397,6 +1415,17 @@ def classify_dropped(state, nodes, graphs, test_names):
         else:
             dead[subject] = (1, "nothing reaches it; the product link drops it")
     return dead, test_reach
+
+
+def never_runs(linked, in_module, libraries, path_of):
+    """The product functions the plain links keep (`linked`) that neither an LTO link
+    (`libraries`) nor the kernel module holds, sorted."""
+    runnable = {
+        (path_of(file), base_name(function))
+        for library in libraries
+        for function, file in symbol_pairs(library)
+    }
+    return sorted(key for key in linked - runnable - in_module if is_product(key[0]))
 
 
 # ---------------------------------------------------------------- builds
@@ -1451,18 +1480,25 @@ def overlay_sync(overlay, target):
             path.rmdir()
 
 
-def mesa_tree(root, inputs, cache, env):
+def mesa_tree(root, inputs, cache, env, extra=(), link=()):
     """The locked Mesa with this tree's Gallium overlay, configured with the product's options and
     Mesa's build-tests (the overlay's tests/ fixtures), in CACHE/gallium/KEY: KEY digests the locked
-    archives, the patch series and the options. A tree of the same KEY is reused with the overlay's
-    changed files copied in (packaging/tools/mesa.py overlay) and the files it no longer has
-    removed, so a build rebuilds what changed. (Mesa build directory, its environment)."""
+    archives, the patch series and the options, with the compiler's EXTRA and the linker's LINK
+    ones. A tree of the same KEY is reused with the overlay's changed files copied in
+    (packaging/tools/mesa.py overlay) and the files it no longer has removed, so a build rebuilds
+    what changed. (Mesa build directory, its environment)."""
     mesa_py = load_tool(root, "../packaging/tools/mesa.py")
     targets = load_tool(root, "build_targets.py")
     mesa_flags = " ".join(  # as build-mesa.sh, so that the fixtures run the loops of the product
-        ["-m32", *targets.I686_CPU_FLAGS, *targets.MESA_LOOP_FLAGS, "-D_FILE_OFFSET_BITS=64"]
+        [
+            "-m32",
+            *targets.I686_CPU_FLAGS,
+            *targets.MESA_LOOP_FLAGS,
+            "-D_FILE_OFFSET_BITS=64",
+            *extra,
+        ]
     )
-    link_flags = "-Wl,-Bsymbolic-functions"  # as build-mesa.sh links libgallium
+    link_flags = " ".join(["-Wl,-Bsymbolic-functions", *link])  # as build-mesa.sh links libgallium
     key = hashlib.sha256(
         json.dumps(
             [inputs["mesa"].name, inputs["wayland"].name, MESA_OPTIONS, mesa_flags, link_flags,
@@ -1947,9 +1983,9 @@ def gate_warning(texts_by_build, path_of):
     return {f"{r}:{flag}": (count, f"{count} {flag} warnings") for (r, flag), count in hits.items()}
 
 
-def gate_static(facts, roots):
-    """Globals no other translation unit references (the static gate).
-    Names starting with `__` come from macros (tracepoints, device tables)."""
+def gate_static(facts, roots, va=frozenset()):
+    """Globals no other translation unit references (the static gate); VA: the (path, name)s
+    of va_uses. Names starting with `__` come from macros (tracepoints, device tables)."""
     references = collections.Counter()
     for fact in facts:
         references.update(fact.undefined)
@@ -1957,6 +1993,8 @@ def gate_static(facts, roots):
     for fact in facts:
         for name, location in fact.globals.items():
             if name.startswith("__") or name in roots or references[name]:
+                continue
+            if (location, name) in va:
                 continue
             if location and is_product(location):
                 hits[f"{location}:{name}"] = (
@@ -2018,6 +2056,14 @@ def build_gates(
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def mapped_once(file):
+    """-fdebug-prefix-map names the tree "driver", and nm puts the unit's directory, also
+    "driver", before the relative name."""
+    while file.startswith("driver/driver/"):
+        file = file[len("driver/") :]
+    return file
+
+
 def analyse(root, lists, scratch, built, host_units, host_stderr, linux, jobs):
     staged = built["kernel"]["staged"] if built["kernel"] else {}
     kernel_dir = scratch / "kernel/physical"
@@ -2025,7 +2071,7 @@ def analyse(root, lists, scratch, built, host_units, host_stderr, linux, jobs):
 
     def path_of(file):
         """Repository path of a diagnostic or DWARF file name; None outside the driver."""
-        file = file.strip()
+        file = mapped_once(file.strip())
         for prefix in (
             "/poulsback-kernel/",
             "drivers/gpu/drm/gma500/",
@@ -2093,13 +2139,26 @@ def analyse(root, lists, scratch, built, host_units, host_stderr, linux, jobs):
             if kept:
                 in_module.add((location, base))
 
-    test_tokens = set()
-    for path in [
-        *(root / "tests").rglob("*"),
-        *(root / OVERLAY / "tests").rglob("*"),
-    ]:
-        if path.is_file() and path.suffix in SUFFIXES:
-            test_tokens.update(re.findall(r"\w+", path.read_text(errors="replace")))
+    def words(paths):
+        return {
+            word
+            for path in paths
+            if path.is_file() and path.suffix in SUFFIXES
+            for word in re.findall(r"\w+", path.read_text(errors="replace"))
+        }
+
+    # These links hold neither the VA driver nor the Gallium fixtures. A function the VA driver
+    # uses is a product's; a global that a fixture names keeps its linkage.
+    objects = [*mesa, *ddx_objects, *kernel, *host]
+    va = va_uses(
+        {name: (root / name).read_text(encoding="utf-8", errors="replace") for name in lists.va},
+        lists.closure(lists.va),
+        mesa,
+        {*state, *((path, name) for fact in objects for name, path in fact.globals.items())},
+    )
+    fixture_names = words((root / OVERLAY / "tests").rglob("*"))
+    state.update({key: True for key in state if key in va})
+    test_tokens = words((root / "tests").rglob("*")) | fixture_names
     graphs = {"mesa": section_edges(mesa), "ddx": section_edges(ddx), "kernel": kernel_edges}
     dead, test_reach = classify_dropped(state, nodes, graphs, test_tokens)
 
@@ -2114,7 +2173,7 @@ def analyse(root, lists, scratch, built, host_units, host_stderr, linux, jobs):
         ddx_map, ("/ddx/", "libpoulsback.a(")
     )
     roots = exported | outside | {"init_module", "cleanup_module", "__this_module"}
-    static = gate_static([*mesa, *ddx_objects, *kernel, *host], roots)
+    static = gate_static(objects, roots | fixture_names, va)
     stderrs = [host_stderr]
     if built["kernel"]:
         stderrs.append((scratch / "kernel/kernel-build.log").read_text(errors="replace"))
@@ -2128,13 +2187,8 @@ def analyse(root, lists, scratch, built, host_units, host_stderr, linux, jobs):
         "warning": gate_warning(stderrs, path_of),
     }
     if (scratch / "mesa-lto/lto.so").is_file():
-        runnable = set()
-        for name in ("mesa-lto", "ddx-lto"):
-            for function, file in symbol_pairs(scratch / name / "lto.so"):
-                location = path_of(file)
-                if location and is_product(location):
-                    runnable.add((location, base_name(function)))
-        never = sorted(key for key in linked - runnable - in_module if is_product(key[0]))
+        libraries = [scratch / name / "lto.so" for name in ("mesa-lto", "ddx-lto")]
+        never = never_runs(linked, in_module, libraries, path_of)
         hits["never-runs"] = {
             f"{r}:{f}": (1, "linked, but the LTO link from the roots drops it: it can never run")
             for r, f in never
@@ -2417,14 +2471,12 @@ def reconcile(args):
     return 0
 
 
-def gallium(args):
+def gallium_fixtures(root, directory, build_dir, jobs, extra=(), link=()):
     """The Gallium driver's host fixtures (meson suite poulsback) and the capability table (suite
-    captable), built and run in the shared Mesa tree (mesa_tree) of BUILD_DIR."""
-    root = args.root.resolve()
+    captable), built with the EXTRA compiler and LINK linker options and run in the Mesa tree of
+    those options (mesa_tree) in BUILD_DIR: (the build directory, how many programs, meson test's result)."""
     if not re.fullmatch(r"i[3-6]86(?:-[-\w]+)?-linux-gnu", run(["gcc", "-dumpmachine"]).strip()):
         raise ValueError("The Gallium fixtures require a native 32-bit x86 GNU toolchain")
-    build_dir = (root / args.build_dir).resolve()
-    directory = input_directory(root, args.inputs)
     helper = load_tool(root, "check-inputs.py")
     entries = helper.inputs_for(root)
     inputs = {
@@ -2438,8 +2490,7 @@ def gallium(args):
         PYTHONNOUSERSITE="1",
         PATH=f"{build_dir / 'check-tools/bin'}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
     )
-    begin = time.monotonic()
-    build, env = mesa_tree(root, inputs, build_dir, env)
+    build, env = mesa_tree(root, inputs, build_dir, env, extra, link)
     log = build.parent / "gallium.log"
     log.write_text("")
     logged(["ninja", "-C", str(build), "build.ninja"], log, env=env)  # reconfigure on a new overlay
@@ -2449,17 +2500,29 @@ def gallium(args):
         if t["type"] == "executable"
         and PurePosixPath(t["defined_in"]).parent.as_posix().endswith("drivers/poulsback/tests")
     ]
-    logged(["ninja", "-j", str(args.jobs), "-C", str(build), *targets], log, env=env)
+    logged(["ninja", "-j", str(jobs), "-C", str(build), *targets], log, env=env)
+    for counts in build.rglob("*.gcda"):  # of an earlier run
+        counts.unlink()
     scale = int(os.environ.get("POULSBACK_CPU_TIME_SCALE", "1"))
     tests = subprocess.run(
         ["meson", "test", "-C", str(build), "--no-rebuild", "--print-errorlogs",
-         "--num-processes", str(args.jobs), "--timeout-multiplier", str(scale),
+         "--num-processes", str(jobs), "--timeout-multiplier", str(scale),
          "--suite", "poulsback", "--suite", "captable"],
         env=env, capture_output=True, text=True,
     )  # fmt: skip
+    return build, len(targets), tests
+
+
+def gallium(args):
+    """make check-gallium: the fixtures as gallium_fixtures runs them."""
+    root = args.root.resolve()
+    begin = time.monotonic()
+    _, built, tests = gallium_fixtures(
+        root, input_directory(root, args.inputs), (root / args.build_dir).resolve(), args.jobs
+    )
     print(tests.stdout[-12000:], end="")
     print(tests.stderr[-4000:], end="", file=sys.stderr)
-    print(f"gallium fixtures: {len(targets)} built, {time.monotonic() - begin:.0f} s")
+    print(f"gallium fixtures: {built} built, {time.monotonic() - begin:.0f} s")
     return tests.returncode
 
 

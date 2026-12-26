@@ -279,8 +279,7 @@ static void depth_templates(void)
                 for (unsigned bind = 0; bind < sizeof(binds) / sizeof(*binds); bind++) {
                     t.bind = binds[bind];
                     CHECK(poulsback_texture_depth_capture(&t, &d));
-                    CHECK(d.version == POULSBACK_DEPTH_CAPTURE_VERSION && d.width == t.width0 &&
-                          d.height == t.height0 && !d.samples && !d.storage_samples &&
+                    CHECK(d.width == t.width0 && d.height == t.height0 &&
                           d.format == (f == 0   ? POULSBACK_DEPTH_CAPTURE_D16
                                        : f == 1 ? POULSBACK_DEPTH_CAPTURE_D24S8
                                                 : POULSBACK_DEPTH_CAPTURE_D24X8));

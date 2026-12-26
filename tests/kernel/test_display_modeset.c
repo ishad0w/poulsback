@@ -27,8 +27,8 @@
  * mode set, DPMS, restore and connector check run over a recording model of
  * the SDVO device's commands (sdvo_checks).
  *
- * The typed source path's hooks are kernel/display's own bodies (the tool
- * copies them from the tree with gma500's GTT helpers): the legacy scenarios
+ * The typed source path is kernel/display's own files, whole but for their
+ * #include lines, over gma500's GTT helpers: the legacy scenarios
  * pass through them unchanged, and after both panels' legacy scenarios each
  * panel's typed scenarios show two typed framebuffers on the console's pipe,
  * return the console, then show one over a legacy framebuffer wider than the
@@ -57,9 +57,13 @@ typedef unsigned long long u64; /* int-ll64.h, as the kernel on both arches */
 
 typedef int32_t s32;
 typedef int64_t s64;
-typedef s64 ktime_t; /* ktime.h */
+typedef s64 ktime_t;    /* ktime.h */
+typedef u32 sgx535_u32; /* sgx535_types.h */
+typedef u64 sgx535_u64;
 typedef unsigned long long __u64;
 typedef u32 __u32;
+typedef s32 __s32;
+typedef s64 __s64;
 typedef uint64_t resource_size_t;
 
 #define U32_MAX 0xffffffffU
@@ -83,13 +87,20 @@ typedef uint64_t resource_size_t;
 #include "oaktrail_crtc-c-defines.current.inc"
 #include "gma_display-c-defines.current.inc"
 #include "psb_drv-h-defines.current.inc"
-#include "poulsback_errsite-h-defines.current.inc"
 #include "sgx535_debug-h-defines.current.inc"
-#include "poulsback_vm_layout-h-defines.current.inc"
-#include "poulsback_exec_uapi-h-defines.current.inc"
-#include "poulsback_bo_uapi-h-defines.current.inc"
-#include "poulsback_display-h-defines.current.inc"
 #include "poulsback_display_psb_source-c-defines.current.inc"
+/* Our own files, whole. */
+#include "poulsback_errsite-h.current.inc"
+/* Counted, as outside a module both only give the error. */
+static unsigned int driver_faults, client_refusals;
+#undef POULSBACK_ERRSITE
+#define POULSBACK_ERRSITE(err) (driver_faults++, (err))
+#undef POULSBACK_REFUSE
+#define POULSBACK_REFUSE(err) (client_refusals++, (err))
+#include "poulsback_bo_uapi-h.current.inc"
+#include "poulsback_exec_uapi-h.current.inc"
+#include "poulsback_vm_layout-h.current.inc"
+#include "poulsback_display_vblank-h.current.inc"
 
 /* --- The log ------------------------------------------------------------- */
 
@@ -231,9 +242,10 @@ struct drm_display_mode {
     int clock, hdisplay, hsync_start, hsync_end, htotal, hskew;
     int vdisplay, vsync_start, vsync_end, vtotal, vscan;
     unsigned int flags, type;
-    int crtc_clock, crtc_hdisplay, crtc_hblank_start, crtc_hblank_end, crtc_hsync_start;
-    int crtc_hsync_end, crtc_htotal, crtc_hskew, crtc_vdisplay, crtc_vblank_start;
-    int crtc_vblank_end, crtc_vsync_start, crtc_vsync_end, crtc_vtotal;
+    int crtc_clock;
+    u16 crtc_hdisplay, crtc_hblank_start, crtc_hblank_end, crtc_hsync_start, crtc_hsync_end;
+    u16 crtc_htotal, crtc_hskew, crtc_vdisplay, crtc_vblank_start, crtc_vblank_end;
+    u16 crtc_vsync_start, crtc_vsync_end, crtc_vtotal;
 };
 struct drm_format_info {
     u8 depth;
@@ -313,8 +325,7 @@ struct drm_plane_state {
 /* drm_mode.h's rotations; the fixture's Poulsbo planes have no rotation property. */
 #define DRM_MODE_ROTATE_0 (1 << 0)
 #define DRM_MODE_ROTATE_180 (1 << 2)
-#define DRM_PLANE_TYPE_PRIMARY 1
-#define DRM_PLANE_TYPE_CURSOR 2
+enum drm_plane_type { DRM_PLANE_TYPE_OVERLAY, DRM_PLANE_TYPE_PRIMARY, DRM_PLANE_TYPE_CURSOR };
 struct drm_plane {
     struct drm_device *dev;
     int type;
@@ -372,8 +383,6 @@ struct drm_crtc_helper_funcs {
     void (*dpms)(struct drm_crtc *crtc, int mode);
     void (*prepare)(struct drm_crtc *crtc);
     void (*commit)(struct drm_crtc *crtc);
-    bool (*mode_fixup)(struct drm_crtc *crtc, const struct drm_display_mode *mode,
-                       struct drm_display_mode *adjusted_mode);
     int (*mode_set)(struct drm_crtc *crtc, struct drm_display_mode *mode,
                     struct drm_display_mode *adjusted_mode, int x, int y,
                     struct drm_framebuffer *old_fb);
@@ -506,7 +515,8 @@ struct drm_connector_list_iter {
     int index;
 };
 
-#include "gma_display-h.current.inc"   /* the gma_* clock and limit structures */
+#include "gma_display-h.current.inc" /* the gma_* clock and limit structures */
+#include "poulsback_connector-h.current.inc"
 #include "psb_drv-h.current.inc"       /* struct psb_offset */
 #include "psb_intel_drv-h.current.inc" /* saved CRTC registers */
 
@@ -516,7 +526,7 @@ struct gma_crtc {
     int pipe, plane;
     bool active;
     int panel_dpms;
-    bool programmed, typed_admitted;
+    bool programmed, cursor_lost, mode_failed;
     u32 primary_swaps;
     const struct gma_clock_funcs *clock_funcs;
     struct psb_gem_object *cursor_pobj;
@@ -539,22 +549,15 @@ struct psb_ops {
     int lvds_mask;
     int hdmi_mask;
     int cursor_needs_phys;
-    void (*disable_sr)(struct drm_device *dev);
-    void (*update_wm)(struct drm_device *dev, struct drm_crtc *crtc);
 };
 struct workqueue_struct;
 struct work_struct {
     void (*func)(struct work_struct *);
 };
 
-#include "sgx535_source_epoch-h.current.inc" /* the loss bits, struct sgx535_epoch_snapshot */
-typedef u32 sgx535_u32;                      /* sgx535_types.h */
-#include "poulsback_display_vblank-h.current.inc"
-typedef u64 sgx535_u64;
-#include "poulsback_vm_layout-h.current.inc"          /* enum poulsback_vm_status */
-#include "poulsback_display-h.current.inc"            /* a window and its images */
-#include "poulsback_display_psb_source-h.current.inc" /* the flip records */
-#include "poulsback_bo_uapi-h.current.inc"            /* struct poulsback_display_info */
+#include "sgx535_source_epoch-h.current.inc"
+#include "poulsback_display-h.current.inc"
+#include "poulsback_display_psb_source-h.current.inc"
 
 struct poulsback_display_owner;
 struct poulsback_hdmi; /* opaque: the fixture only tests whether it is bound */
@@ -562,6 +565,8 @@ struct drm_psb_private {
     struct drm_device dev;
     struct poulsback_hdmi *hdmi;
     bool poulsback_sleep_prepared, poulsback_sleeping, poulsback_display_cycling;
+    int poulsback_i2c_users;
+    void *poulsback_pm_i2c_owner;
     bool poulsback_display_island_unknown, poulsback_display_priority_set;
     struct mutex poulsback_island_lock;
     unsigned int irqmask_lock, poulsback_fifo_lock;
@@ -605,7 +610,6 @@ struct drm_psb_private {
 #define to_drm_psb_private(d) container_of((d), struct drm_psb_private, dev)
 #define to_gma_crtc(c) container_of((c), struct gma_crtc, base)
 #define to_gma_connector(c) (&(c)->gma)
-#define to_gma_connector_state(x) container_of(x, struct gma_connector_state, base)
 #define for_each_set_bit(bit, addr, size)                                                          \
     for (BITMAP_BOUND(addr, size), (bit) = 0; (bit) < (size); (bit)++)                             \
     for_each_if(test_bit((bit), (addr)))
@@ -614,7 +618,6 @@ struct drm_psb_private {
 static bool model_mrst;
 #define IS_PSB(d) ((void)(d), !model_mrst)
 #define IS_MRST(d) ((void)(d), model_mrst)
-#define IS_CDV(d) 0
 #define DRM_MODE_DPMS_ON 0
 #define DRM_MODE_DPMS_STANDBY 1
 #define DRM_MODE_DPMS_SUSPEND 2
@@ -970,9 +973,10 @@ static void gma_power_end(struct drm_device *dev)
 
 static int pin_error, pin_calls, fail_pin_after, unpin_calls;
 static bool use_real_gem;
-static int psb_gem_pin_for(struct psb_gem_object *, bool);
-static void psb_gem_unpin_for(struct psb_gem_object *, bool);
-static int psb_gem_pin(struct psb_gem_object *pobj)
+/* The driver's code takes the stand-ins by these names; gem_checks calls the real functions. */
+int psb_gem_pin(struct psb_gem_object *);
+void psb_gem_unpin(struct psb_gem_object *);
+static int psb_gem_pin_stub(struct psb_gem_object *pobj)
 {
     event_hex("pin", pobj->offset);
     ++pin_calls;
@@ -980,17 +984,19 @@ static int psb_gem_pin(struct psb_gem_object *pobj)
         return -ENOMEM;
     if (pin_error)
         return pin_error;
-    return use_real_gem ? psb_gem_pin_for(pobj, false) : 0;
+    return use_real_gem ? psb_gem_pin(pobj) : 0;
 }
-static void psb_gem_unpin(struct psb_gem_object *pobj)
+static void psb_gem_unpin_stub(struct psb_gem_object *pobj)
 {
     event_hex("unpin", pobj->offset);
     ++unpin_calls;
     if (use_real_gem)
-        psb_gem_unpin_for(pobj, false);
+        psb_gem_unpin(pobj);
 }
-/* The display flows' stand-ins for gem.c's pin and unpin for a display owner, whose count
- * moves with the pin; gem.c's own bodies run in gem_checks under their real names. */
+#define psb_gem_pin psb_gem_pin_stub
+#define psb_gem_unpin psb_gem_unpin_stub
+/* The display flows' stand-ins for the pin and unpin of a display owner, whose count
+ * moves with the pin; the bodies of poulsback_gem_object.c run in gem_checks under their real names. */
 static int psb_gem_pin_for_stub(struct psb_gem_object *pobj, bool display)
 {
     pobj->poulsback_display_pins += display;
@@ -1088,17 +1094,6 @@ static bool poulsback_framebuffer_scanout(const struct drm_framebuffer *fb)
 {
     return poulsback_framebuffer_is_object(fb) && !fb->overlay_only;
 }
-/* legacy_check_fail: the call that many from now fails (-EIO), as a gma500
- * store that finds its framebuffer refused. */
-static int legacy_check_fail;
-static int poulsback_framebuffer_legacy_check(const struct drm_framebuffer *next,
-                                              const struct drm_framebuffer *previous)
-{
-    if (legacy_check_fail && !--legacy_check_fail)
-        return -EIO;
-    return poulsback_framebuffer_is_object(next) || poulsback_framebuffer_is_object(previous) ? -95
-                                                                                              : 0;
-}
 /* The one GEM object a scenario calls a poulsback BO (the scanout's guard), else none. */
 static const struct drm_gem_object *bo_object_model;
 static bool poulsback_bo_is_object(const struct drm_gem_object *obj)
@@ -1112,9 +1107,17 @@ static int poulsback_overlay_atomic_check(struct drm_atomic_state *state)
     (void)state;
     return 0;
 }
-static void poulsback_overlay_commit_off(struct drm_atomic_state *state)
+/* The overlay's off result on pipe overlay_off_pipe: 0, or the failure
+ * poulsback_overlay_commit_off returns. */
+static int overlay_off_error;
+static unsigned int overlay_off_pipe;
+static struct drm_crtc *crtc_at(unsigned int index);
+static int poulsback_overlay_commit_off(struct drm_atomic_state *state, struct drm_crtc **crtc)
 {
     (void)state;
+    if (overlay_off_error)
+        *crtc = crtc_at(overlay_off_pipe);
+    return overlay_off_error;
 }
 /* An overlay load's wait in the tail that a pipe's vblank passes:
  * the pipe whose vblank comes there, or -1. */
@@ -1124,7 +1127,6 @@ static void pipe_vblank(unsigned int pipe);
  * failure poulsback_overlay_commit_on returns. */
 static int overlay_on_error;
 static unsigned int overlay_on_pipe;
-static struct drm_crtc *crtc_at(unsigned int index);
 /* DSPBCNTR as the overlay's commit found it (the scaled primary: still on as the image loads). */
 static u32 overlay_on_cntr_b;
 static int poulsback_overlay_commit_on(struct drm_atomic_state *state, struct drm_crtc **crtc)
@@ -1328,10 +1330,6 @@ static int drm_atomic_helper_check_modeset(struct drm_device *drm, struct drm_at
                                       !f->mode_fixup(cs->best_encoder, &n->mode, &n->adjusted_mode))
                 return -EINVAL;
         }
-        /* The core skips a CRTC without the hook (Oak Trail's table has none). */
-        if (crtc->helper_private->mode_fixup &&
-            !crtc->helper_private->mode_fixup(crtc, &n->mode, &n->adjusted_mode))
-            return -EINVAL;
     }
     return 0;
 }
@@ -1341,12 +1339,16 @@ static int drm_atomic_helper_check_modeset(struct drm_device *drm, struct drm_at
 static int psb_intel_cursor_atomic_check(struct drm_plane *plane, struct drm_atomic_state *s);
 static int psb_intel_cursor_prepare_fb(struct drm_plane *plane, struct drm_plane_state *ps);
 static void psb_intel_cursor_cleanup_fb(struct drm_plane *plane, struct drm_plane_state *ps);
+/* As kernel/compat/poulsback_compat.h has them. */
 #if LINUX_SERIES >= 618
-static int psb_intel_cursor_async_check(struct drm_plane *plane, struct drm_atomic_state *s,
-                                        bool flip);
+#define POULSBACK_ASYNC_CHECK_FLIP , bool flip
+#define poulsback_async_check_flip(flip) (flip)
 #else
-static int psb_intel_cursor_async_check(struct drm_plane *plane, struct drm_atomic_state *s);
+#define POULSBACK_ASYNC_CHECK_FLIP
+#define poulsback_async_check_flip(flip) false
 #endif
+static int psb_intel_cursor_async_check(struct drm_plane *plane,
+                                        struct drm_atomic_state *s POULSBACK_ASYNC_CHECK_FLIP);
 static void psb_intel_cursor_async_update(struct drm_plane *plane, struct drm_atomic_state *s);
 int poulsback_display_psb_prepare_fb(struct drm_plane *plane, struct drm_plane_state *ps);
 static int drm_atomic_helper_check_planes(struct drm_device *drm, struct drm_atomic_state *s)
@@ -1393,15 +1395,19 @@ static void drm_atomic_helper_async_commit(struct drm_device *drm, struct drm_at
  * (a page flip brings its own; drm_atomic_helper.c:2304-2322); the tail must
  * send each one. */
 static struct drm_pending_vblank_event commit_events[2];
+/* Each CRTC's event of the commit, setup_commit's or a client's: commit_flags checks its end. */
+static struct drm_pending_vblank_event *used_events[2];
 static int drm_atomic_helper_setup_commit(struct drm_atomic_state *s, bool nonblock)
 {
     unsigned int i;
-    for (i = 0; i < 2; i++)
+    for (i = 0; i < 2; i++) {
         if (s->crtcs[i].ptr && !s->crtcs[i].new_state->event &&
             (s->crtcs[i].old_state->active || s->crtcs[i].new_state->active)) {
             commit_events[i].sent = false;
             s->crtcs[i].new_state->event = &commit_events[i];
         }
+        used_events[i] = s->crtcs[i].ptr ? s->crtcs[i].new_state->event : NULL;
+    }
     return 0;
 }
 /* Each new plane state's fence, waited for and dropped (drm_atomic_helper.c
@@ -1516,6 +1522,9 @@ static void dma_fence_signal(struct dma_fence *fence);
 static u64 drm_crtc_vblank_count(struct drm_crtc *crtc);
 static void drm_crtc_send_vblank_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *e)
 {
+    /* The kernel frees an event as it sends it. */
+    if (e->sent)
+        fail("an event sent twice");
     e->sent = true;
     e->sent_count = drm_crtc_vblank_count(crtc);
     e->sent_cleanups = cleanup_done_calls;
@@ -1570,6 +1579,7 @@ static bool kzalloc_fail;
 static bool defer_work;
 static struct work_struct *deferred_work;
 #define kzalloc(size, flags) (kzalloc_fail ? NULL : calloc(1, (size)))
+#define kzalloc_obj(object) kzalloc(sizeof(object), GFP_KERNEL)
 #define kfree(p) free(p)
 #define INIT_WORK(w, f) ((w)->func = (f))
 typedef struct {
@@ -1664,8 +1674,11 @@ static bool module_get_refused;
 /* drm_fourcc.h */
 #define fourcc_code(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
 #define DRM_FORMAT_XRGB8888 fourcc_code('X', 'R', '2', '4')
+#define DRM_FORMAT_XBGR8888 fourcc_code('X', 'B', '2', '4')
 #define DRM_FORMAT_ARGB8888 fourcc_code('A', 'R', '2', '4')
 #define DRM_FORMAT_RGB565 fourcc_code('R', 'G', '1', '6')
+#define DRM_FORMAT_XRGB1555 fourcc_code('X', 'R', '1', '5')
+#define DRM_FORMAT_C8 fourcc_code('C', '8', ' ', ' ')
 #define DRM_FORMAT_MOD_LINEAR 0
 /* dma-resv.h's usages: prepare_fb takes a typed BO's WRITE fences. */
 enum dma_resv_usage { DMA_RESV_USAGE_KERNEL, DMA_RESV_USAGE_WRITE };
@@ -1739,15 +1752,14 @@ static void mutex_unlock(struct mutex *lock)
 
 /* The SGX source is bound with its first epoch and nothing lost. */
 #define MODEL_EPOCH 1
-static void sgx535_epoch_snapshot(struct sgx535_epoch_snapshot *out)
+void sgx535_epoch_snapshot(struct sgx535_epoch_snapshot *out)
 {
     *out = (struct sgx535_epoch_snapshot){.epoch = MODEL_EPOCH, .bound = true};
 }
 /* A store group's gate: the groups admitted before a loss commits (-1: no
  * loss); a typed store needs the model's epoch. */
 static int store_groups_left = -1;
-static bool sgx535_epoch_store_begin(struct drm_device *dev, u64 want, u32 tolerated,
-                                     unsigned long *flags)
+bool sgx535_epoch_store_begin(struct drm_device *dev, u64 want, u32 tolerated, unsigned long *flags)
 {
     (void)dev, (void)tolerated;
     *flags = 0;
@@ -1758,7 +1770,7 @@ static bool sgx535_epoch_store_begin(struct drm_device *dev, u64 want, u32 toler
     store_gate_open++;
     return true;
 }
-static void sgx535_epoch_store_end(unsigned long flags)
+void sgx535_epoch_store_end(unsigned long flags)
 {
     (void)flags;
     if (!store_gate_open--)
@@ -1766,7 +1778,7 @@ static void sgx535_epoch_store_end(unsigned long flags)
 }
 static int admission_refused;   /* the next admission's answer (0: admitted) */
 static unsigned int admissions; /* every admission granted */
-static int sgx535_epoch_external_begin(struct drm_device *dev)
+int sgx535_epoch_external_begin(struct drm_device *dev)
 {
     int ret = admission_refused;
     admissions += !ret;
@@ -1775,7 +1787,7 @@ static int sgx535_epoch_external_begin(struct drm_device *dev)
         admitted++;
     return ret;
 }
-static int sgx535_epoch_external_end(struct drm_device *dev)
+int sgx535_epoch_external_end(struct drm_device *dev)
 {
     if (admitted-- <= 0)
         fail("an admission ended twice");
@@ -2092,11 +2104,11 @@ static void poulsback_bo_display_unpin(struct drm_gem_object *obj);
 #include "gtt-c.current.inc"
 int poulsback_display_gtt_store(struct drm_device *dev, u64 epoch, u32 tolerated,
                                 const struct resource *res, struct page **pages, u32 *stored);
-/* gem.c's real pin and unpin (the hold, the admission, the reservation, the pages
+/* The real pin and unpin of poulsback_gem_object.c (the hold, the admission, the reservation, the pages
  * and the GTT) run in the gem scenarios at the end of main; the display flows keep
  * the logging stand-ins above, under the real names' macros while they are included. */
 struct dma_buf;
-/* A VMA as gem.c's mmap sees it; protections are flag bits here. */
+/* A VMA as the object's mmap sees it; protections are flag bits here. */
 typedef unsigned long pgprot_t;
 struct vm_area_struct {
     unsigned long vm_flags, vm_pgoff, vm_start;
@@ -2112,13 +2124,16 @@ typedef unsigned long pgoff_t;
 struct vm_fault {
     struct vm_area_struct *vma;
     unsigned long address;
+    pgoff_t pgoff;
 };
 static vm_fault_t vmf_error(int err)
 {
     return err == -ENOMEM ? VM_FAULT_OOM : VM_FAULT_SIGBUS;
 }
+static unsigned long inserted_pfn; /* the last one */
 static vm_fault_t vmf_insert_pfn(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn)
 {
+    inserted_pfn = pfn;
     (void)vma;
     (void)addr;
     event_hex("insert pfn", (u32)pfn);
@@ -2139,15 +2154,6 @@ static inline void vm_flags_set(struct vm_area_struct *vma, unsigned long flags)
 static inline bool vma_is_cow_mapping(const struct vm_area_struct *vma)
 {
     return (vma->vm_flags & (VM_SHARED | VM_MAYWRITE)) == VM_MAYWRITE;
-}
-static inline unsigned long linear_page_delta(const struct vm_area_struct *vma,
-                                              unsigned long address)
-{
-    return (address - vma->vm_start) >> PAGE_SHIFT;
-}
-static inline bool is_cow_mapping(unsigned long flags)
-{
-    return (flags & (VM_SHARED | VM_MAYWRITE)) == VM_MAYWRITE;
 }
 static pgprot_t vm_get_page_prot(unsigned long flags)
 {
@@ -2228,11 +2234,10 @@ static inline int poulsback_set_pages(struct page **pages, int count,
 {
     return set(pages, count);
 }
-static int poulsback_gem_hold_locked(struct psb_gem_object *pobj, int error)
+static void poulsback_gem_hold_locked(struct psb_gem_object *pobj, int error)
 {
     event("gem hold (locked)", error);
     pobj->poulsback_held = error;
-    return error;
 }
 static void poulsback_gem_hold(struct psb_gem_object *pobj, int error)
 {
@@ -2248,8 +2253,6 @@ static int cycle_wait(void *var)
 {
     if (var != &owner.poulsback_display_cycling)
         fail("the fault waited on something other than the display cycle");
-    if (!owner.poulsback_display_cycling || owner.poulsback_display_island_unknown)
-        return 0; /* the condition already true: no sleep */
     mark("wait for the display cycle");
     if (cycle_wait_signal)
         return -ERESTARTSYS;
@@ -2259,12 +2262,34 @@ static int cycle_wait(void *var)
         owner.poulsback_display_cycling = false;
     return 0;
 }
-#define wait_var_event_interruptible(var, condition) cycle_wait(var)
-#include "power-c.current.inc"
+#define wait_var_event_interruptible(var, condition)                                               \
+    ({                                                                                             \
+        int wait_ret_ = (condition) ? 0 : cycle_wait(var);                                         \
+        if (!wait_ret_ && !(condition))                                                            \
+            fail("the wait for the display cycle ended without its condition");                    \
+        wait_ret_;                                                                                 \
+    })
+/* The I2C buses' side of the gate: no scenario here starts a transfer. */
+#define current ((void *)&owner)
+#define INT_MIN (-0x7fffffff - 1)
+#define atomic_inc_unless_negative(a) (*(a) < 0 ? false : (++*(a), true))
+#define atomic_dec_return(a) (--*(a))
+#define atomic_or(value, a) (*(a) |= (value))
+#define atomic_read_acquire(a) (*(a))
+#define wake_up_var(var) ((void)(var))
+#define wait_var_event(var, condition) ((condition) ? (void)0 : fail("a wait for I2C transfers"))
+#include "poulsback_display_gate-h.current.inc"
+#include "poulsback_display_gate-c.current.inc"
+#undef current
+#include "poulsback_gem_object-h.current.inc"
+#undef psb_gem_pin
+#undef psb_gem_unpin
+#include "poulsback_gem_object-c.current.inc"
+#define psb_gem_pin psb_gem_pin_stub
+#define psb_gem_unpin psb_gem_unpin_stub
 #include "gem-c.current.inc"
 #include "poulsback_vm_layout-c.current.inc" /* poulsback_vm_pte, ADDFB2's view rule */
 #include "poulsback_display-c.current.inc"
-void poulsback_display_psb_commit_free(struct poulsback_display_psb_commit *c);
 
 /* --- Debugfs and DISPLAY_INFO's kernel services ---------------------------- */
 
@@ -2292,22 +2317,30 @@ static void seq_printf(struct seq_file *f, const char *format, ...)
     }
 }
 #define seq_puts(f, text) seq_printf((f), "%s", (text))
-/* debugfs.h, and the file operations DEFINE_SHOW_ATTRIBUTE makes (seq_file.h) as far
- * as the fixture reads a file: its show, with the file's data as private. */
+/* debugfs.h and fs.h's file operations; show is the fixture's own way to a seq_file's text, with
+ * the file's data as private. The scanout files have none. */
 struct dentry {
     int unused;
 };
+struct inode {
+    void *i_private;
+};
+struct file {
+    void *private_data;
+};
 struct file_operations {
+    struct module *owner;
+    int (*open)(struct inode *inode, struct file *file);
+    ssize_t (*read)(struct file *file, char *to, size_t count, loff_t *ppos);
+    int (*release)(struct inode *inode, struct file *file);
+    loff_t (*llseek)(struct file *file, loff_t offset, int whence);
     int (*show)(struct seq_file *f, void *unused);
 };
-static int psb_display_show(struct seq_file *f, void *unused);
-static int psb_position_show(struct seq_file *f, void *unused);
-static int psb_flips_show(struct seq_file *f, void *unused);
-static const struct file_operations psb_display_fops = {psb_display_show};
-static const struct file_operations psb_position_fops = {psb_position_show};
-static const struct file_operations psb_flips_fops = {psb_flips_show};
-/* The scanout files have no show: the fixture calls psb_scanout_take. */
-static const struct file_operations psb_scanout_fops = {NULL};
+static loff_t default_llseek(struct file *file, loff_t offset, int whence)
+{
+    fail("a debugfs file was seeked");
+    return -EINVAL;
+}
 static struct debugfs_file {
     const char *name;
     void *data;
@@ -2426,6 +2459,95 @@ static void drm_crtc_wait_one_vblank(struct drm_crtc *crtc)
     puts("drain wait vblank");
 }
 
+/* drm_plane.c's planes, live from their init to their cleanup, and drm_blend.c's properties; a
+ * property answers plane_property_error, and the call that plane_refusal counts down to is refused.
+ */
+struct drm_plane_funcs {
+    int (*update_plane)(struct drm_plane *plane, struct drm_crtc *crtc, struct drm_framebuffer *fb,
+                        int crtc_x, int crtc_y, unsigned int crtc_w, unsigned int crtc_h,
+                        uint32_t src_x, uint32_t src_y, uint32_t src_w, uint32_t src_h,
+                        struct drm_modeset_acquire_ctx *ctx);
+    int (*disable_plane)(struct drm_plane *plane, struct drm_modeset_acquire_ctx *ctx);
+    void (*destroy)(struct drm_plane *plane);
+    void (*reset)(struct drm_plane *plane);
+    struct drm_plane_state *(*atomic_duplicate_state)(struct drm_plane *plane);
+    void (*atomic_destroy_state)(struct drm_plane *plane, struct drm_plane_state *state);
+};
+struct drm_plane_helper_funcs {
+    int (*prepare_fb)(struct drm_plane *plane, struct drm_plane_state *state);
+    void (*cleanup_fb)(struct drm_plane *plane, struct drm_plane_state *state);
+    int (*atomic_check)(struct drm_plane *plane, struct drm_atomic_state *state);
+    int (*atomic_async_check)(struct drm_plane *plane,
+                              struct drm_atomic_state *state POULSBACK_ASYNC_CHECK_FLIP);
+    void (*atomic_async_update)(struct drm_plane *plane, struct drm_atomic_state *state);
+};
+/* The core's own table entries; no scenario calls one through a table. */
+#define drm_atomic_helper_disable_plane NULL
+#define drm_plane_helper_destroy NULL
+#define drm_atomic_helper_plane_reset NULL
+#define drm_atomic_helper_plane_duplicate_state NULL
+#define drm_atomic_helper_plane_destroy_state NULL
+static unsigned int planes_live, plane_refusal;
+static int plane_property_error;
+static int plane_call(void)
+{
+    return plane_refusal && !--plane_refusal ? -ENOMEM : plane_property_error;
+}
+static struct plane_properties {
+    unsigned int zpos_calls, zpos, rotation_calls, rotation, supported;
+} plane_properties;
+static int drm_plane_create_zpos_immutable_property(struct drm_plane *plane, unsigned int zpos)
+{
+    (void)plane;
+    plane_properties.zpos_calls++;
+    plane_properties.zpos = zpos;
+    return plane_call();
+}
+static int drm_plane_create_rotation_property(struct drm_plane *plane, unsigned int rotation,
+                                              unsigned int supported)
+{
+    (void)plane;
+    plane_properties.rotation_calls++;
+    plane_properties.rotation = rotation;
+    plane_properties.supported = supported;
+    return plane_call();
+}
+#define DRM_MODE_BLEND_PREMULTI 0
+#define DRM_MODE_BLEND_PIXEL_NONE 2
+static int poulsback_plane_blend_modes(struct drm_plane *plane, unsigned int modes)
+{
+    if (modes != (plane->type == DRM_PLANE_TYPE_CURSOR
+                      ? BIT(DRM_MODE_BLEND_PREMULTI)
+                      : BIT(DRM_MODE_BLEND_PREMULTI) | BIT(DRM_MODE_BLEND_PIXEL_NONE)))
+        fail("a plane's blend modes");
+    return plane_call();
+}
+static int drm_universal_plane_init(struct drm_device *dev, struct drm_plane *plane, u32 crtcs,
+                                    const struct drm_plane_funcs *funcs, const u32 *formats,
+                                    unsigned int count, const u64 *modifiers,
+                                    enum drm_plane_type type, const char *name)
+{
+    if (crtcs || !funcs || !formats || !count || modifiers || name)
+        fail("a plane's description");
+    if (plane_call())
+        return -ENOMEM;
+    plane->dev = dev;
+    plane->type = type;
+    planes_live++;
+    return 0;
+}
+static void drm_plane_helper_add(struct drm_plane *plane, const struct drm_plane_helper_funcs *f)
+{
+    if (!f->prepare_fb || !f->atomic_check ||
+        !f->cleanup_fb != (plane->type == DRM_PLANE_TYPE_PRIMARY))
+        fail("a plane's helpers");
+}
+static void drm_plane_cleanup(struct drm_plane *plane)
+{
+    (void)plane;
+    planes_live--;
+}
+
 /* poulsback_framebuffer.c's counters (its own suite checks them): distinct values,
  * so the debugfs line shows their order. */
 static void poulsback_framebuffer_counts(u32 counts[5])
@@ -2439,13 +2561,7 @@ static void poulsback_framebuffer_counts(u32 counts[5])
  * compares gma_crtc's int pipe with a u32. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsign-compare"
-/* debugfs: the file operations DEFINE_SHOW_ATTRIBUTE makes, logged by name. */
-struct inode {
-    void *i_private;
-};
-struct file {
-    void *private_data;
-};
+/* seq_file.h's DEFINE_SHOW_ATTRIBUTE; an open is logged by name. */
 static int single_open(struct file *file, const char *name, void *data)
 {
     file->private_data = data;
@@ -2456,13 +2572,13 @@ static int single_open(struct file *file, const char *name, void *data)
     static int name##_open(struct inode *inode, struct file *file)                                 \
     {                                                                                              \
         return single_open(file, #name, inode->i_private);                                         \
-    }
+    }                                                                                              \
+    static const struct file_operations name##_fops = {.open = name##_open, .show = name##_show}
 /* The display flows pin and unpin through the logging stand-ins. */
 #define psb_gem_display_pin psb_gem_display_pin_stub
 #define psb_gem_display_unpin psb_gem_display_unpin_stub
-int gma_pipe_set_base_prepared(struct drm_crtc *, int, int);
-struct drm_framebuffer *gma_crtc_scanout_swap(struct drm_crtc *, struct drm_framebuffer *);
-void gma_crtc_scanout_release(struct drm_framebuffer *);
+void gma_pipe_set_base_prepared(struct drm_crtc *, int, int);
+#include "poulsback_atomic-h.current.inc"
 /* The scanout readback's copies (psb_scanout_take): a typed buffer's pages and stolen memory;
  * its buffer allocation may fail. */
 static int poulsback_bo_read(struct drm_gem_object *obj, u64 offset, void *dst, size_t len);
@@ -2562,13 +2678,15 @@ static int drm_add_modes_noedid(struct drm_connector *connector, int max_width, 
 static struct psb_gem_object *psb_gem_create(struct drm_device *dev, u64 size, const char *name,
                                              bool stolen, u32 align);
 
+/* The clock oaktrail_crtc_mode_set last asked its SDVO PLL for. */
+static int mrst_sdvo_target;
 static bool mrst_sdvo_find_best_pll(const struct gma_limit_t *limit, struct drm_crtc *crtc,
                                     int target, int refclk, struct gma_clock_t *best_clock)
 {
     (void)limit;
     (void)crtc;
-    (void)target;
     (void)refclk;
+    mrst_sdvo_target = target;
     memset(best_clock, 0, sizeof(*best_clock));
     best_clock->m = 80;
     best_clock->n = 1;
@@ -2577,8 +2695,31 @@ static bool mrst_sdvo_find_best_pll(const struct gma_limit_t *limit, struct drm_
     return true;
 }
 
+/* drm_atomic_state_helper.c's connector helpers, for a state that holds no reference. */
+static void __drm_atomic_helper_connector_reset(struct drm_connector *connector,
+                                                struct drm_connector_state *state)
+{
+    if (state)
+        state->connector = connector;
+    connector->state = state;
+}
+static void __drm_atomic_helper_connector_duplicate_state(struct drm_connector *connector,
+                                                          struct drm_connector_state *state)
+{
+    *state = *connector->state;
+}
+static struct drm_connector_state *connector_state_destroyed;
+static void __drm_atomic_helper_connector_destroy_state(struct drm_connector_state *state)
+{
+    connector_state_destroyed = state;
+}
+
 #include "gma_display-c.current.inc"
+#include "poulsback_connector-c.current.inc"
+#include "poulsback_lvds-h.current.inc"
+#include "poulsback_lvds-c.current.inc"
 #include "psb_intel_lvds-c.current.inc"
+#include "poulsback_atomic-c.current.inc"
 #include "psb_intel_display-c.current.inc"
 /* Oak Trail's FIFO split and watermarks: the two pipes' (HW-GMA600-013) and the panel
  * pipe's alone (HW-GMA600-015), as oaktrail_crtc_dpms writes them. Both write all seven
@@ -2597,10 +2738,9 @@ static bool fifo_panel_alone(void)
 }
 
 /* poulsback_hdmi.c's pipe B entry points, which oaktrail_crtc.c hands an HDMI pipe to: a
- * model of their pipe and plane steps, in their order (poulsback_hdmi.c
- * poulsback_hdmi_crtc_mode_set and poulsback_hdmi_crtc_dpms). The unit's reset, its PLL, the
- * transcoder, the timings, InfoFrames and audio are left out (test_hdmi_mode.c and the
- * devices). The mode set programs PIPEBSRC and DSPBPOS, then gma500's base (a typed one is
+ * stand-in for their pipe and plane writes, by which this fixture follows gma500's own part.
+ * test_hdmi.c runs the bodies of poulsback_hdmi.c and checks the order of their writes. The mode
+ * set programs PIPEBSRC and DSPBPOS, then gma500's base (a typed one is
  * poulsback_display_psb_mode_base), then DSPBCNTR's gamma and pipe B select. DPMS on starts
  * the pipe, waits a vblank and turns the plane on only while it shows a framebuffer, DSPBSURF
  * written after; off turns the plane off (DSPBSURF after it) and then the pipe. Only the HDMI
@@ -2775,6 +2915,7 @@ static void drm_handle_vblank(struct drm_device *dev, unsigned int pipe)
         fail("a vblank handled under irqmask_lock");
     event("drm_handle_vblank", (long)pipe);
 }
+#include "poulsback_irq-h.current.inc"
 #include "psb_irq-c.current.inc"
 
 /* --- The device ----------------------------------------------------------- */
@@ -3194,12 +3335,9 @@ static void reset_device(const struct panel *panel)
     connectors[0] = &lvds_connector;
     connectors[1] = &vga_connector;
     /* drm_mode_config_reset: every state off and empty. */
-    lvds_connector.state = calloc(1, sizeof(struct gma_connector_state));
-    vga_connector.state = calloc(1, sizeof(struct gma_connector_state));
-    if (lvds_connector.state && vga_connector.state) {
-        lvds_connector.state->connector = &lvds_connector;
-        vga_connector.state->connector = &vga_connector;
-    }
+    lvds_connector.state = vga_connector.state = NULL;
+    gma_connector_reset(&lvds_connector);
+    gma_connector_reset(&vga_connector);
     owner.dev.mode_config.scaling_mode_property = &psb_scaling;
     psb_lvds_props = (struct drm_object_properties){1, {&psb_scaling}, {DRM_MODE_SCALE_FULLSCREEN}};
     lvds_connector.base.properties = &psb_lvds_props;
@@ -3275,13 +3413,15 @@ static void add_connector(struct drm_atomic_state *s, unsigned int index)
         return;
     s->connectors[index].ptr = connector;
     s->connectors[index].old_state = connector->state;
-    /* gma_connector_duplicate_state: a duplicate sets no property. */
-    s->connectors[index].new_state = copy(connector->state, sizeof(struct gma_connector_state));
-    bitmap_zero(to_gma_connector_state(s->connectors[index].new_state)->set,
-                DRM_OBJECT_MAX_PROPERTY);
+    s->connectors[index].new_state = gma_connector_duplicate_state(connector);
+    if (!s->connectors[index].new_state) {
+        fprintf(stderr, "out of memory\n");
+        exit(2);
+    }
 }
 /* drm_atomic_commit: the driver's check, then its commit; the states that
- * lose are dropped, and every event the commit set up must have been sent.
+ * lose are dropped, and every event the commit used must have been sent or
+ * armed for a vblank.
  * TEST_ONLY (drm_mode_atomic_ioctl, drm_atomic_uapi.c:1434 in linux
  * 6.1) is the check alone; nonblock is
  * drm_atomic_nonblocking_commit's. */
@@ -3323,11 +3463,15 @@ static int commit_flags(struct drm_atomic_state *s, bool test_only, bool nonbloc
         if (s->planes[i].ptr)
             free(swapped ? s->planes[i].old_state : s->planes[i].new_state);
         if (i < 2 && s->connectors[i].ptr)
-            free(swapped ? s->connectors[i].old_state : s->connectors[i].new_state);
+            gma_connector_destroy_state(s->connectors[i].ptr, swapped ? s->connectors[i].old_state
+                                                                      : s->connectors[i].new_state);
     }
-    for (i = 0; i < 2; i++)
-        if (commit_events[i].sent)
-            commit_events[i].sent = false;
+    for (i = 0; i < 2; i++) {
+        if (swapped && used_events[i] && !used_events[i]->sent &&
+            vblanks[i].armed != used_events[i])
+            fail("a commit's event was neither sent nor armed");
+        used_events[i] = NULL;
+    }
     return ret;
 }
 static int commit(struct drm_atomic_state *s)
@@ -3409,8 +3553,7 @@ static int cursor_ioctl(unsigned int pipe, struct drm_framebuffer *fb, int x, in
     return fb ? cursor_update(pipe, fb, x, y, fb->width, fb->height, 0, 0, false)
               : cursor_commit(pipe, NULL, x, y);
 }
-/* A gma500 BO's cursor is read packed from its first byte
- * (physical copy of its pages from 0, or its GTT offset as CURBASE), so the
+/* A gma500 BO's cursor is copied packed from its first byte, so the
  * legacy cursor plane refuses a padded pitch or a nonzero plane offset, which
  * ADDFB2 accepts, before any pin or cursor register write; the shown image
  * stays. A packed one at offset 0 still shows (cursor_fb, above). */
@@ -4264,6 +4407,8 @@ static void typed_console16(const struct panel *panel, struct buffer *front);
 static char *disable_lines(struct buffer *front, bool test_only, int *ret);
 static void atomic_primary(struct drm_atomic_state *s, unsigned int pipe, struct buffer *fb);
 static void atomic_console(const struct panel *panel, struct buffer *console);
+static void cursor_memory_fill(unsigned int pipe, u8 byte);
+static bool cursor_memory_filled(unsigned int pipe, u8 byte);
 static void atomic_finish(struct buffer *console, struct buffer *front);
 /* The scaled image's primary plane state on pipe B: fb scaled over the whole 1280x800 pipe. */
 static void borrow_state(struct drm_atomic_state *s, struct buffer *fb)
@@ -5594,8 +5739,7 @@ static void atomic_late_shows(const struct panel *panel)
 static void atomic_late_two_pipes(const struct panel *panel)
 {
     struct buffer console, other, front_a, front_b;
-    u32 pins;
-    int refs, power;
+    int pins, refs, power;
     unsigned int users;
     struct dma_fence failed = {.signaled = true, .error = -EINVAL};
     struct drm_atomic_state s;
@@ -5609,7 +5753,7 @@ static void atomic_late_two_pipes(const struct panel *panel)
     typed_init(&front_b, &xrgb8888, 1280, 800, 1);
     if (set_config_vga(&console) || !(*slot(PIPEACONF) & PIPEACONF_ENABLE))
         fail("the console on pipe A's VGA output was refused");
-    pins = console.display_pins, refs = console.fb.refcount, power = power_refs;
+    pins = console.object.poulsback_display_pins, refs = console.fb.refcount, power = power_refs;
     users = owner.poulsback_display_users;
     for (k = 0; k < 2; k++) {
         s = (struct drm_atomic_state){.dev = &owner.dev};
@@ -5631,7 +5775,7 @@ static void atomic_late_two_pipes(const struct panel *panel)
                    *slot(PIPEBCONF) & PIPEACONF_ENABLE || *slot(DSPABASE) != MODEL_CONSOLE_OFFSET))
             fail("a failed writer on pipe A left pipe B's late owner or changed a pipe");
         if (!k && (owner.poulsback_display_owners[0] || front_a.image.window ||
-                   console.display_pins != pins || console.fb.refcount != refs ||
+                   console.object.poulsback_display_pins != pins || console.fb.refcount != refs ||
                    power_refs != power || owner.poulsback_display_users != users))
             fail("a failed first typed show kept its console owner, mapping, pin or power");
         if (!k) {
@@ -5643,7 +5787,9 @@ static void atomic_late_two_pipes(const struct panel *panel)
         }
     }
     if (ret || !owner.poulsback_display_owners[0] || !owner.poulsback_display_owners[1] ||
-        !owner.poulsback_display_owners[0]->legacy || owner.poulsback_display_owners[1]->legacy ||
+        !owner.poulsback_display_owners[0]->legacy ||
+        console.object.poulsback_display_pins != pins + 1 ||
+        owner.poulsback_display_owners[1]->legacy ||
         *slot(DSPABASE) != poulsback_display_offset(&front_a.image) ||
         *slot(DSPBBASE) != poulsback_display_offset(&front_b.image) ||
         !(*slot(PIPEBCONF) & PIPEACONF_ENABLE))
@@ -5657,6 +5803,8 @@ static void atomic_late_two_pipes(const struct panel *panel)
         poulsback_display_psb_retire(&front_b.image))
         fail("the two pipes' images did not retire");
     poulsback_display_psb_finish(&owner.dev);
+    if (console.object.poulsback_display_pins != pins)
+        fail("the console's owner went without giving its pin back");
     if (poulsback_display_psb_source_retained(&owner.dev) || owner.poulsback_display_users)
         fail("two pipes' owners left an owner or admission behind");
     typed_free(&front_a);
@@ -5853,10 +6001,11 @@ static void atomic_blocking_latch(const struct panel *panel)
 }
 
 /* An overlay load that failed (poulsback_overlay_commit_on's
- * result) reports on its CRTC's out-fence, signalled once with the error: an
- * overlay-only update's event, which the tail sends, and the event a
- * simultaneous typed primary flip's latch took, sent at that latch. A load
- * that completes keeps a successful fence. */
+ * result), or an off that did (poulsback_overlay_commit_off's), reports on its
+ * CRTC's out-fence, signalled once with the error: an overlay-only update's
+ * event, which the tail sends, and the event a simultaneous typed primary
+ * flip's latch took, sent at that latch. A load that completes keeps a
+ * successful fence. */
 static void atomic_overlay_out_fence_result(const struct panel *panel)
 {
     struct drm_atomic_state s;
@@ -5867,24 +6016,26 @@ static void atomic_overlay_out_fence_result(const struct panel *panel)
     unsigned int k;
     capture_begin(&c);
     atomic_console(panel, &console);
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < 3; k++) {
         out = (struct dma_fence){0};
         e = (struct drm_pending_vblank_event){.base = {.fence = &out}};
         s = (struct drm_atomic_state){.dev = &owner.dev};
         add_crtc(&s, 1);
         s.crtcs[1].new_state->event = &e;
-        overlay_on_error = k ? 0 : -EIO;
-        overlay_on_pipe = 1;
+        overlay_on_error = k == 0 ? -EIO : 0;
+        overlay_off_error = k == 2 ? -EIO : 0;
+        overlay_on_pipe = overlay_off_pipe = 1;
         if (commit_flags(&s, false, false))
             fail("an overlay-only update was refused");
-        overlay_on_error = 0;
+        overlay_on_error = overlay_off_error = 0;
         /* A client's event on an active CRTC waits for the next vblank. */
         if (e.sent || out.signaled || vblanks[1].refs != 1)
             fail("an overlay-only update's event went before the next vblank");
         pipe_vblank(1);
-        if (!e.sent || out.signals != 1 || out.error != (k ? 0 : -EIO))
-            fail(k ? "a loaded overlay's out-fence did not signal success once"
-                   : "a failed overlay load signalled its out-fence as a success");
+        if (!e.sent || out.signals != 1 || out.error != (k == 1 ? 0 : -EIO))
+            fail(k == 0   ? "a failed overlay load signalled its out-fence as a success"
+                 : k == 1 ? "a loaded overlay's out-fence did not signal success once"
+                          : "a failed overlay off signalled its out-fence as a success");
     }
     typed_init(&front[0], &xrgb8888, 1280, 800, 0);
     typed_init(&front[1], &xrgb8888, 1280, 800, 1);
@@ -6366,25 +6517,18 @@ static void atomic_dpms_idle(const struct panel *panel)
 
 /* Weston's first commit sets MODE_ID: a first typed show in a mode set
  * over the console on a running pipe takes the console as its owner's legacy framebuffer, as
- * an owner's remode does, and shows its image in the new mode; a mode the console does not
- * cover is refused (EINVAL) with no owner left. fbdev's restore at a switch to a text VT shows
- * the console in its own mode while the compositor runs, the
- * compositor relights, a primary disable brings the console back in the new mode, and fbdev's
- * restore sets the console's mode. */
+ * an owner's remode does, and shows its image in the new mode. fbdev's restore at a switch to a
+ * text VT shows the console in its own mode while the compositor runs, the compositor relights, a
+ * primary disable brings the console back in the new mode, and fbdev's restore sets the console's
+ * mode. */
 static void atomic_first_show_remode(const struct panel *panel)
 {
     struct drm_atomic_state s;
-    struct buffer console, small, big;
-    struct drm_display_mode small_mode = user_mode(1024, 600), big_mode = user_mode(1600, 900);
+    struct buffer console, small;
+    struct drm_display_mode small_mode = user_mode(1024, 600);
     int ret;
     atomic_console(panel, &console);
     typed_init(&small, &xrgb8888, 1024, 600, 0);
-    typed_init(&big, &xrgb8888, 1600, 900, 1);
-    scenario(panel, "first show remode: 1600x900, beyond the console (refused)");
-    ret = set_config(1, &big, &big_mode, 0, 0);
-    event("set_config", ret);
-    if (ret != -EINVAL || owner.poulsback_display_owners[1] || planes[1].state->fb != &console.fb)
-        fail("a first typed show in a mode set the console does not cover was admitted");
     scenario(panel, "first show remode: 1024x600 over the console");
     ret = set_config(1, &small, &small_mode, 0, 0);
     event("set_config", ret);
@@ -6393,24 +6537,20 @@ static void atomic_first_show_remode(const struct panel *panel)
         *slot(DSPBBASE) != poulsback_display_offset(&small.image) ||
         *slot(PIPEBSRC) != (1023U << 16 | 599U) || !(*slot(PIPEBCONF) & PIPEACONF_ENABLE))
         fail("a first typed show in a mode set over the console did not show it in the new mode");
-    /* The console's return refused in a mode it does not
-     * cover (EINVAL) and in one that stops the pipe (EOPNOTSUPP), nothing written. */
+    /* The console's return in a mode set that stops the pipe is refused, nothing written. */
     {
         struct capture c;
         char *log, *hw;
         int stop;
-        scenario(panel, "first show remode: the console back at 1600x900 (refused)");
+        scenario(panel, "first show remode: the console back in a stop (refused)");
         capture_begin(&c);
-        ret = set_config(1, &console, &big_mode, 0, 0);
         stop = set_config_active(1, &console, &panel_mode, 0, 0, false, "atomic_active");
         log = capture_end(&c);
         hw = hardware_lines(log);
-        event("set_config", ret);
         event("atomic_active", stop);
-        if (ret != -EINVAL || stop != -EOPNOTSUPP || *hw || planes[1].state->fb != &small.fb ||
+        if (stop != -EOPNOTSUPP || *hw || planes[1].state->fb != &small.fb ||
             *slot(DSPBBASE) != poulsback_display_offset(&small.image))
-            fail("the console's return in a mode set it does not cover or that stops the pipe "
-                 "was admitted or wrote");
+            fail("the console's return in a mode set that stops the pipe was admitted or wrote");
         free(log);
         free(hw);
     }
@@ -6444,6 +6584,62 @@ static void atomic_first_show_remode(const struct panel *panel)
         fail("fbdev's restore after the compositor's exit did not set the console's mode");
     atomic_finish(&console, &small);
     typed_free(&small);
+}
+
+/* A console that must cover each mode set of its pipe (psb_fb_covers): one of 1280x600 in a
+ * 1024x600 mode. The panel's own 1280x800 is then refused (EINVAL), with nothing written, for the
+ * first typed show, for a typed show under the owner that took the console, and for the console's
+ * return. The core itself refuses a framebuffer smaller than its source rectangle, so the console
+ * returns as the driver brings it back: the primary plane goes off in the commit that sets the
+ * mode. Only the console's height refuses: the panel and the pitch take the mode. */
+static void atomic_uncovered_remode(const struct panel *panel)
+{
+    struct buffer console, small, big;
+    struct drm_display_mode small_mode = user_mode(1024, 600);
+    unsigned int step;
+    reset_device(panel);
+    buffer_init(&console, &xrgb8888, 1280, 600, MODEL_CONSOLE_OFFSET, false);
+    typed_init(&small, &xrgb8888, 1024, 600, 0);
+    typed_init(&big, &xrgb8888, 1280, 800, 1);
+    if (set_config(1, &console, &small_mode, 0, 0))
+        fail("a 1280x600 console in a 1024x600 mode was refused");
+    set_frame(1, MODEL_FIRST_FRAME);
+    for (step = 0; step < 3; step++) {
+        static const char *const names[] = {"the first typed show", "the owner's typed show",
+                                            "the console's return"};
+        struct buffer *shown = step ? &small : &console;
+        struct capture c;
+        char title[96], *log, *hw;
+        int ret;
+        if (step == 1 &&
+            (set_config(1, &small, &small_mode, 0, 0) || !owner.poulsback_display_owners[1] ||
+             owner.poulsback_display_owners[1]->legacy != &console.fb))
+            fail("a typed show in the console's mode did not take the console");
+        snprintf(title, sizeof(title), "uncovered remode: %s at 1280x800 (refused)", names[step]);
+        scenario(panel, title);
+        capture_begin(&c);
+        if (step == 2) {
+            struct drm_atomic_state s;
+            atomic_primary(&s, 1, NULL);
+            s.crtcs[1].new_state->mode = panel_mode;
+            s.allow_modeset = true;
+            ret = commit(&s);
+        } else {
+            ret = set_config(1, &big, &panel_mode, 0, 0);
+        }
+        log = capture_end(&c);
+        hw = hardware_lines(log);
+        event(step == 2 ? "atomic_commit" : "set_config", ret);
+        if (ret != -EINVAL || *hw || !owner.poulsback_display_owners[1] != !step ||
+            planes[1].state->fb != &shown->fb || *slot(PIPEBSRC) != (1023U << 16 | 599U))
+            fail("a mode set the console does not cover was admitted or wrote");
+        free(log);
+        free(hw);
+    }
+    if (set_config(1, &console, &small_mode, 0, 0))
+        fail("the console's return in its own mode was refused");
+    atomic_finish(&console, &small);
+    typed_free(&small);
     typed_free(&big);
 }
 
@@ -6469,16 +6665,36 @@ static void foreign_plane(void)
 static void atomic_foreign_plane(const struct panel *panel)
 {
     struct drm_atomic_state s;
-    struct buffer console, front;
+    struct buffer console, wide, front;
     struct capture c;
     char *log, *hw;
     int ret;
     atomic_console(panel, &console);
     typed_init(&front, &xrgb8888, 1280, 800, 0);
+    buffer_init(&wide, &xrgb8888, 1344, 832, MODEL_CONSOLE_OFFSET, false);
+    scenario(panel, "foreign plane: the audit of a panned framebuffer marks nothing");
+    ret = set_config(1, &wide, &panel_mode, 64, 32);
+    poulsback_display_psb_plane_audit(&owner.dev);
+    if (ret || owner.poulsback_display_plane_lost[1])
+        fail("the audit marked a pipe that shows a framebuffer from its pan");
+    if (set_config(1, &console, &panel_mode, 0, 0))
+        fail("the console did not replace the panned framebuffer");
     scenario(panel, "foreign plane: the audit of the driver's console marks nothing");
     poulsback_display_psb_plane_audit(&owner.dev);
     if (owner.poulsback_display_plane_lost[0] || owner.poulsback_display_plane_lost[1])
         fail("the audit marked a pipe that shows the driver's console");
+    scenario(panel, "foreign plane: another base alone is marked, and no owner records it");
+    *slot(DSPBBASE) = MODEL_CONSOLE_OFFSET + 0x100000;
+    poulsback_display_psb_plane_audit(&owner.dev);
+    if (!owner.poulsback_display_plane_lost[1] || owner.poulsback_display_plane_lost[0])
+        fail("the audit did not mark a pipe that shows another base");
+    owner.poulsback_display_plane_lost[1] = false;
+    atomic_primary(&s, 1, &front);
+    ret = commit_flags(&s, false, false);
+    event("typed show", ret);
+    if (ret != -ESTALE || owner.poulsback_display_owners[1])
+        fail("a typed show took over a plane that shows another base");
+    *slot(DSPBBASE) = MODEL_CONSOLE_OFFSET;
     scenario(panel, "foreign plane: the VGA BIOS's text mode is marked");
     foreign_plane();
     poulsback_display_psb_plane_audit(&owner.dev);
@@ -6801,15 +7017,15 @@ static void atomic_unstopped_tail_writes(const struct panel *panel)
         if (!k) {
             /* Later cursor requests on the held pipe: X's legacy move (the
              * fast path), a new image (the async update) and a hide. None
-             * writes the cursor, and no gma500 image the pipe may still
-             * fetch loses its pin. */
+             * writes the cursor or its memory, which the pipe may still
+             * fetch; the images themselves keep no pin. */
             struct psb_gem_object c2_bo = cursor_bo;
             struct drm_framebuffer c2 = cursor_fb;
             const struct psb_ops *ops = owner.ops;
             c2_bo.offset = 0x00500000U;
             c2.obj[0] = &c2_bo.base;
-            /* Oak Trail's CURBASE names the image itself (no copy). */
             owner.ops = &oaktrail_cursor_ops;
+            cursor_memory_fill(1, 0x3c);
             capture_begin(&inner);
             cursor_ioctl(1, &cursor_fb, 20, 20);
             cursor_ioctl(1, &c2, 24, 24);
@@ -6818,8 +7034,10 @@ static void atomic_unstopped_tail_writes(const struct panel *panel)
             owner.ops = ops;
             if (strstr(log, "W CURBCNTR") || strstr(log, "W CURBBASE") || strstr(log, "W CURBPOS"))
                 fail("a later cursor request wrote a held owner's pipe");
-            if (pin_balance(log, 0x00400000U) < 0 || pin_balance(log, 0x00500000U) < 0)
-                fail("a cursor image a held owner's pipe may fetch lost its pin");
+            if (!cursor_memory_filled(1, 0x3c))
+                fail("a later cursor request wrote the memory a held owner's pipe may fetch");
+            if (pin_balance(log, 0x00400000U) != -1 || pin_balance(log, 0x00500000U))
+                fail("a cursor image that a held owner's pipe does not fetch kept its pin");
             free(log);
         }
         {
@@ -6833,7 +7051,7 @@ static void atomic_unstopped_tail_writes(const struct panel *panel)
             ret = commit(&s);
             log = capture_end(&inner);
             if (ret != -EBUSY || strstr(log, "W PP_CONTROL") || strstr(log, "W LVDS") ||
-                strstr(log, "W PIPEBCONF") || !crtcs[1].base.state->active)
+                strstr(log, "W B.conf") || !crtcs[1].base.state->active)
                 fail("a CRTC-only DPMS change reached a held owner's pipe");
             free(log);
         }
@@ -6862,7 +7080,7 @@ static void atomic_unstopped_tail_writes(const struct panel *panel)
     lost_write_at = 0;
     if (!owner.poulsback_display_owners[1] || !owner.poulsback_display_owners[1]->held)
         fail("a missed store in a DPMS off did not hold the owner");
-    else if (strstr(log, "W PP_CONTROL") || strstr(log, "W LVDS") || strstr(log, "W PIPEBCONF"))
+    else if (strstr(log, "W PP_CONTROL") || strstr(log, "W LVDS") || strstr(log, "W B.conf"))
         fail("a DPMS off reached the pipe its own failed store held");
     free(log);
     free(capture_end(&c));
@@ -6953,6 +7171,62 @@ static void atomic_unstopped_mode_set(const struct panel *panel)
         /* k == 2: the owner stays held for the boot, as in
          * atomic_pipe_state_witness. */
         model_pipe_state = 0;
+    }
+    free(capture_end(&c));
+}
+
+/* A mode whose clock is too low for any PLL setting, on a pipe that shows the console (k 0) or a
+ * typed front (k 1): the pipe, its PLL and the panel stay off instead of running on the mode before, the
+ * plane-lost mark stays, the commit's event is sent, and a typed owner is not held. A commit of
+ * the CRTC alone lights nothing. The next commit with the plane, in the same mode once its clock
+ * is in range, is a full mode set that shows it. */
+static void atomic_refused_pll(const struct panel *panel)
+{
+    struct drm_display_mode slow = panel_mode, other = user_mode(1024, 600);
+    struct buffer console, front[2];
+    struct drm_atomic_state s;
+    struct capture c;
+    unsigned int k;
+    int ret;
+    slow.clock = 4000;
+    capture_begin(&c);
+    for (k = 0; k < 2; k++) {
+        atomic_console(panel, &console);
+        typed_init(&front[0], &xrgb8888, 1280, 800, 0);
+        typed_init(&front[1], &xrgb8888, 1024, 600, 1);
+        if (k)
+            set_config(1, &front[0], &panel_mode, 0, 0);
+        owner.poulsback_display_plane_lost[1] = true;
+        owner.mode_dev.panel_fixed_mode = &slow;
+        ret = set_config(1, k ? &front[1] : &console, &other, 0, 0);
+        if (ret || !crtcs[1].base.state->active)
+            fail("a mode set without a PLL setting did not complete");
+        if (*slot(PIPEBCONF) & PIPEACONF_ENABLE || *slot(DPLL_B) & DPLL_VCO_ENABLE ||
+            *slot(PP_CONTROL) & POWER_TARGET_ON || crtcs[1].panel_dpms != DRM_MODE_DPMS_OFF)
+            fail("a mode without a PLL setting ran the pipe or its panel on the old one");
+        if (crtcs[1].programmed || !owner.poulsback_display_plane_lost[1] ||
+            poulsback_display_psb_pipe_held(&crtcs[1].base))
+            fail("a refused mode counted as programmed, or held the typed owner");
+        s = (struct drm_atomic_state){.dev = &owner.dev, .allow_modeset = true};
+        add_crtc(&s, 1);
+        if (commit(&s) || *slot(PIPEBCONF) & PIPEACONF_ENABLE ||
+            *slot(PP_CONTROL) & POWER_TARGET_ON)
+            fail("a commit of the CRTC alone lit a pipe or panel that a refused mode left off");
+        owner.mode_dev.panel_fixed_mode = &panel_mode;
+        owner.poulsback_display_plane_lost[1] = false;
+        ret = set_config(1, k ? &front[1] : &console, &other, 0, 0);
+        if (ret || !(*slot(PIPEBCONF) & PIPEACONF_ENABLE) || !(*slot(DPLL_B) & DPLL_VCO_ENABLE) ||
+            !(*slot(PP_CONTROL) & POWER_TARGET_ON) || !crtcs[1].programmed ||
+            *slot(PIPEBSRC) != (1023U << 16 | 599U))
+            fail("the commit after a refused mode was not a full mode set");
+        set_config(1, &console, &panel_mode, 0, 0);
+        pipe_vblank(1);
+        pipe_vblank(1);
+        poulsback_display_psb_retire(&front[0].image);
+        poulsback_display_psb_retire(&front[1].image);
+        poulsback_display_psb_finish(&owner.dev);
+        typed_free(&front[0]);
+        typed_free(&front[1]);
     }
     free(capture_end(&c));
 }
@@ -7964,31 +8238,89 @@ static void atomic_close_after_mode(const struct panel *panel)
     free(capture_end(&c));
 }
 
-/* A gma500 flip whose store fails in the tail: its client's out-fence
- * signals -EIO at the event (the mutation that dropped it passed before). */
-static void atomic_flip_store_failed(const struct panel *panel)
+/* The same rule on Oak Trail, whose DSPBSURF names the framebuffer and whose DSPBLINOFF holds the
+ * pan: a panned framebuffer passes, and either register moved alone marks the pipe and refuses the
+ * first typed show. */
+static void atomic_foreign_plane_oaktrail(const struct panel *panel)
 {
+    static const u32 pan = 32 * 1344 * 4 + 64 * 4;
+    static const struct {
+        u32 surf, linoff;
+        bool lost;
+    } rows[] = {{0, 0, false}, {pan, 0, true}, {0x100000, 0, true}, {0, 0x1000, true}};
+    struct buffer console, wide, front;
     struct drm_atomic_state s;
-    struct buffer console, other;
-    struct dma_fence out = {0};
-    struct drm_pending_vblank_event e = {.base = {.fence = &out}};
     struct capture c;
+    unsigned int i;
     capture_begin(&c);
     atomic_console(panel, &console);
-    buffer_init(&other, &xrgb8888, 1280, 800, 0x04000000U, false);
-    atomic_primary(&s, 1, &other);
-    s.crtcs[1].new_state->event = &e;
-    legacy_check_fail = 2; /* prepare's check passes, the store's fails */
-    if (commit_flags(&s, false, true))
-        fail("a gma500 flip was refused");
-    legacy_check_fail = 0;
-    pipe_vblank(1);
-    pipe_vblank(1);
-    if (!e.sent || !out.signaled || out.error != -EIO)
-        fail("a failed gma500 flip store's out-fence did not signal -EIO");
-    set_config(1, &console, &panel_mode, 0, 0);
-    pipe_vblank(1);
-    pipe_vblank(1);
+    typed_init(&front, &xrgb8888, 1280, 800, 0);
+    buffer_init(&wide, &xrgb8888, 1344, 832, MODEL_CONSOLE_OFFSET, false);
+    model_mrst = true;
+    owner.regmap = oaktrail_regmap;
+    if (set_config(1, &wide, &panel_mode, 64, 32) || *slot(DSPBSURF) != MODEL_CONSOLE_OFFSET ||
+        *slot(DSPBLINOFF) != pan)
+        fail("oaktrail: a panned framebuffer's surface and offset");
+    for (i = 0; i < ARRAY_SIZE(rows); i++) {
+        *slot(DSPBSURF) = MODEL_CONSOLE_OFFSET + rows[i].surf;
+        *slot(DSPBLINOFF) = pan + rows[i].linoff;
+        poulsback_display_psb_plane_audit(&owner.dev);
+        if (owner.poulsback_display_plane_lost[1] != rows[i].lost)
+            fail(rows[i].lost ? "oaktrail: the audit did not mark a plane moved by one register"
+                              : "oaktrail: the audit marked a panned framebuffer");
+        owner.poulsback_display_plane_lost[1] = false;
+    }
+    *slot(DSPBSURF) = MODEL_CONSOLE_OFFSET;
+    *slot(DSPBLINOFF) = pan;
+    if (set_config(1, &console, &panel_mode, 0, 0) || *slot(DSPBLINOFF))
+        fail("oaktrail: the console did not replace the panned framebuffer");
+    for (i = 1; i < ARRAY_SIZE(rows); i++) {
+        *slot(DSPBSURF) = MODEL_CONSOLE_OFFSET + rows[i].surf;
+        *slot(DSPBLINOFF) = rows[i].linoff;
+        atomic_primary(&s, 1, &front);
+        if (commit_flags(&s, false, false) != -ESTALE || owner.poulsback_display_owners[1])
+            fail("oaktrail: a typed show took over a plane moved by one register");
+    }
+    typed_free(&front);
+    reset_device(panel);
+    free(capture_end(&c));
+}
+
+/* A client left a legacy framebuffer shown from another line or column on: the first typed show
+ * over it is refused as a client's request, not logged as a driver fault, and nothing changes. At
+ * position 0 the same show passes. */
+static void atomic_first_show_over_panned(const struct panel *panel)
+{
+    static const int at[][2] = {{0, 32}, {64, 0}};
+    struct buffer console, wide, front;
+    struct drm_atomic_state s;
+    struct capture c;
+    unsigned int i, faults, refusals;
+    u32 base;
+    capture_begin(&c);
+    atomic_console(panel, &console);
+    typed_init(&front, &xrgb8888, 1280, 800, 0);
+    buffer_init(&wide, &xrgb8888, 1344, 832, MODEL_CONSOLE_OFFSET, false);
+    for (i = 0; i < ARRAY_SIZE(at); i++) {
+        if (set_config(1, &wide, &panel_mode, at[i][0], at[i][1]))
+            fail("a legacy client's panned framebuffer was refused");
+        base = *slot(DSPBBASE);
+        faults = driver_faults;
+        refusals = client_refusals;
+        atomic_primary(&s, 1, &front);
+        if (commit_flags(&s, false, false) != -EOPNOTSUPP || owner.poulsback_display_owners[1] ||
+            *slot(DSPBBASE) != base || planes[1].state->fb != &wide.fb)
+            fail("a first typed show over a panned framebuffer was not refused unchanged");
+        if (driver_faults != faults || client_refusals == refusals)
+            fail("a first typed show over a panned framebuffer was logged as a driver fault");
+    }
+    if (set_config(1, &console, &panel_mode, 0, 0))
+        fail("the console did not replace the panned framebuffer");
+    atomic_primary(&s, 1, &front);
+    if (commit_flags(&s, false, false) || planes[1].state->fb != &front.fb)
+        fail("the first typed show over the console at position 0 was refused");
+    atomic_finish(&console, &front);
+    typed_free(&front);
     free(capture_end(&c));
 }
 
@@ -7998,6 +8330,7 @@ static void atomic_checks(void)
     for (i = 0; i < ARRAY_SIZE(panels); i++) {
         atomic_test_only(&panels[i]);
         atomic_first_show(&panels[i]);
+        atomic_first_show_over_panned(&panels[i]);
         atomic_late_pipe(&panels[i]);
         atomic_late_vt(&panels[i]);
         atomic_late_regmap(&panels[i]);
@@ -8019,10 +8352,13 @@ static void atomic_checks(void)
         atomic_dpms_idle(&panels[i]);
         atomic_dpms_wake(&panels[i]);
         atomic_first_show_remode(&panels[i]);
+        atomic_uncovered_remode(&panels[i]);
         atomic_foreign_plane(&panels[i]);
+        atomic_foreign_plane_oaktrail(&panels[i]);
         atomic_pipe_off_lines(&panels[i]);
         atomic_pipe_state_witness(&panels[i]);
         atomic_unstopped_mode_set(&panels[i]);
+        atomic_refused_pll(&panels[i]);
         atomic_unstopped_enable_store(&panels[i]);
         atomic_unstopped_tail_writes(&panels[i]);
         atomic_map_source_loss(&panels[i]);
@@ -8044,7 +8380,6 @@ static void atomic_checks(void)
         atomic_close_after_mode(&panels[i]);
         atomic_mode_base_order(&panels[i]);
         atomic_witness_scanned(&panels[i]);
-        atomic_flip_store_failed(&panels[i]);
     }
 }
 
@@ -8061,7 +8396,10 @@ static const struct drm_format_info *drm_get_format_info(struct drm_device *dev,
                                                          const struct drm_mode_fb_cmd2 *cmd)
 {
     (void)dev;
-    return cmd->pixel_format == DRM_FORMAT_XRGB8888 ? &xrgb8888 : NULL;
+    static const struct drm_format_info xbgr8888 = {24, {4}, DRM_FORMAT_XBGR8888, 1};
+    return cmd->pixel_format == DRM_FORMAT_XRGB8888   ? &xrgb8888
+           : cmd->pixel_format == DRM_FORMAT_XBGR8888 ? &xbgr8888
+                                                      : NULL;
 }
 static void drm_helper_mode_fill_fb_struct(struct drm_device *dev, struct drm_framebuffer *fb,
 #if LINUX_SERIES >= 618
@@ -8077,12 +8415,19 @@ static void drm_helper_mode_fill_fb_struct(struct drm_device *dev, struct drm_fr
     memcpy(fb->offsets, cmd->offsets, sizeof(fb->offsets));
     fb->modifier = cmd->modifier[0];
 }
+/* From here on any commit can name the framebuffer. */
+static struct drm_gem_object *addfb_object;
+static int addfb_refs, addfb_init_ret;
 static int drm_framebuffer_init(struct drm_device *dev, struct drm_framebuffer *fb,
                                 const struct drm_framebuffer_funcs *funcs)
 {
-    (void)dev, (void)fb;
+    (void)dev;
     if (funcs != &psb_fb_funcs)
         fail("a legacy framebuffer without psb_fb_funcs");
+    if (fb->obj[0] != addfb_object || addfb_refs < 1)
+        fail("a legacy framebuffer findable over an object that was not checked or referenced");
+    if (addfb_init_ret)
+        return addfb_init_ret;
     return 0;
 }
 /* drm_property.c and drm_connector.c: the "scaling mode" property
@@ -8107,22 +8452,38 @@ static struct drm_property *drm_property_create_enum(struct drm_device *dev, u32
     return &created_scaling;
 }
 #if LINUX_SERIES >= 703
-/* The object of the client's handle, the core's framebuffer after gma500's checks. */
-static struct drm_gem_object *addfb_object;
-static struct drm_framebuffer *addfb_framebuffer;
+/* The object of the client's handle, which names it for one lookup only: another thread's
+ * GEM_CLOSE can give the handle to another object at once. */
 static struct drm_gem_object *drm_gem_object_lookup(struct drm_file *file, u32 handle)
 {
+    static struct drm_gem_object other;
     (void)file, (void)handle;
+    if (addfb_refs)
+        return &other;
+    addfb_refs = 1;
     return addfb_object;
+}
+static void drm_gem_object_get(struct drm_gem_object *obj)
+{
+    if (obj != addfb_object || !addfb_refs)
+        fail("another object's reference taken");
+    addfb_refs++;
 }
 static void drm_gem_object_put(struct drm_gem_object *obj)
 {
-    if (obj != addfb_object)
+    if (obj != addfb_object || !addfb_refs)
         fail("another object's reference put");
+    addfb_refs--;
 }
 static bool poulsback_framebuffer_yuv(u32 format)
 {
-    return format != DRM_FORMAT_XRGB8888;
+    return format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_XBGR8888;
+}
+/* The planes' lists: XRGB8888 stands for the primary's, which has no XBGR8888. */
+static bool drm_any_plane_has_format(struct drm_device *dev, u32 format, u64 modifier)
+{
+    (void)dev;
+    return format == DRM_FORMAT_XRGB8888 && modifier == DRM_FORMAT_MOD_LINEAR;
 }
 static struct drm_framebuffer *poulsback_framebuffer_create(struct drm_device *dev,
                                                             struct drm_gem_object *obj,
@@ -8132,17 +8493,6 @@ static struct drm_framebuffer *poulsback_framebuffer_create(struct drm_device *d
     fail("a legacy framebuffer made a typed one");
     return NULL;
 }
-static struct drm_framebuffer *
-drm_gem_fb_create_with_funcs(struct drm_device *dev, struct drm_file *file,
-                             const struct drm_format_info *info, const struct drm_mode_fb_cmd2 *cmd,
-                             const struct drm_framebuffer_funcs *funcs)
-{
-    (void)file;
-    drm_helper_mode_fill_fb_struct(dev, addfb_framebuffer, info, cmd);
-    addfb_framebuffer->obj[0] = addfb_object;
-    return drm_framebuffer_init(dev, addfb_framebuffer, funcs) ? ERR_PTR(-EINVAL)
-                                                               : addfb_framebuffer;
-}
 #endif
 #include "framebuffer-c.current.inc"
 
@@ -8150,15 +8500,25 @@ drm_gem_fb_create_with_funcs(struct drm_device *dev, struct drm_file *file,
 static int addfb(struct drm_framebuffer *fb, const struct drm_mode_fb_cmd2 *cmd,
                  struct drm_gem_object *object)
 {
-#if LINUX_SERIES >= 703
     addfb_object = object;
-    addfb_framebuffer = fb;
+#if LINUX_SERIES >= 703
+    int ret;
+    addfb_refs = 0;
     struct drm_framebuffer *made =
         psb_user_framebuffer_create(&owner.dev, NULL, drm_get_format_info(&owner.dev, cmd), cmd);
-    return IS_ERR(made) ? (int)PTR_ERR(made) : 0;
+    ret = IS_ERR(made) ? (int)PTR_ERR(made) : 0;
+    if (addfb_refs != !ret)
+        fail("ADDFB2 left the object without the framebuffer's reference, or with one too many");
+    if (!ret) {
+        *fb = *made;
+        kfree(made);
+    }
+    return ret;
 #elif LINUX_SERIES >= 618
+    addfb_refs = 1;
     return psb_framebuffer_init(&owner.dev, fb, drm_get_format_info(&owner.dev, cmd), cmd, object);
 #else
+    addfb_refs = 1;
     return psb_framebuffer_init(&owner.dev, fb, cmd, object);
 #endif
 }
@@ -8218,6 +8578,21 @@ static void legacy_checks(void)
     legacy_addfb("offset-4-pixel", 768, 4096, 4, 0, 0, 4096 * 768 + 4);
     legacy_addfb("offset-2-mid-pixel", 768, 4096, 2, 0, 0, 4096 * 768 + 64);
     legacy_addfb("offset-8190-mid-pixel", 768, 4096, 8190, 0, 0, 4096 * 768 + 8192);
+#if LINUX_SERIES >= 703
+    {
+        /* A format that no plane shows. The other series leave it to the commit's check. */
+        struct drm_gem_object object = {.size = 4096 * 768, .dev = &owner.dev};
+        struct drm_mode_fb_cmd2 cmd = {
+            .width = 1024, .height = 768, .pixel_format = DRM_FORMAT_XBGR8888, .pitches = {4096}};
+        struct drm_framebuffer fb = {0};
+        if (addfb(&fb, &cmd, &object) != -EINVAL)
+            fail("ADDFB2 took a format that no plane shows");
+    }
+#endif
+    /* An init that fails gives the reference and the framebuffer back. */
+    addfb_init_ret = -ENOMEM;
+    legacy_addfb("init-refused", 768, 4096, 0, 0, 0, 4096 * 768);
+    addfb_init_ret = 0;
     printf("=== legacy primary plane offset (Poulsbo)\n");
     legacy_plane_offset("offset-0", 0, 0, 0);
     legacy_plane_offset("offset-8192", 8192, 0, 0);
@@ -8258,23 +8633,25 @@ static void legacy_checks(void)
     }
 }
 
-/* mmu.c:94-113, 204-236, 386-469: RAM registers and owned allocations. */
-typedef int atomic_t;
-typedef int spinlock_t;
+/* mmu.c on RAM registers and owned allocations. */
 struct rw_semaphore {
     int initialized, held;
 };
 #include "mmu-h.current.inc"
 #include "psb_reg-h-defines.current.inc"
-static int mmu_cpu_clflush, mmu_fail_pd;
-static void *mmu_owned[16];
+static unsigned int mmu_refuse; /* this allocation, from 1, fails */
+static void *mmu_owned[4];
 static unsigned int mmu_allocations, mmu_frees;
 static u32 mmu_regs[0x1000 / 4];
 static void *mmu_alloc(size_t size)
 {
-    void *p = calloc(1, size);
-    if (!p || mmu_allocations == 16)
+    void *p;
+    if (mmu_refuse && !--mmu_refuse)
+        return NULL;
+    p = malloc(size);
+    if (!p || mmu_allocations == ARRAY_SIZE(mmu_owned))
         exit(2);
+    memset(p, 0xa5, size);
     mmu_owned[mmu_allocations++] = p;
     return p;
 }
@@ -8308,18 +8685,8 @@ static void up_write(struct rw_semaphore *sem)
         fail("MMU semaphore release");
     sem->held = 0;
 }
-#define spin_lock_init(lock) (*(lock) = 1)
-#define atomic_read(a) (*(a))
-#define atomic_set(a, value) (*(a) = (value))
-#define boot_cpu_has(feature) (mmu_cpu_clflush)
-#define X86_FEATURE_CLFLUSH 0
-static void cpuid(u32 leaf, u32 *tfms, u32 *misc, u32 *cap0, u32 *cap4)
-{
-    if (leaf != 1)
-        fail("MMU CPUID leaf");
-    *tfms = *cap0 = *cap4 = 0;
-    *misc = 8U << 8; /* 64-byte cache line. */
-}
+#define down_read down_write
+#define up_read up_write
 static u32 mmu_read(u32 offset)
 {
     printf("MMU R %04x %08x\n", offset, mmu_regs[offset / 4]);
@@ -8332,41 +8699,41 @@ static void mmu_write(u32 value, u32 offset)
 }
 #define PSB_RSGX32(offset) ((void)dev_priv, mmu_read(offset))
 #define PSB_WSGX32(value, offset) ((void)dev_priv, mmu_write((value), (offset)))
-/* mmu.c:138-199: allocation boundary; directory contents are outside these bodies. */
-static struct psb_mmu_pd *psb_mmu_alloc_pd(struct psb_mmu_driver *driver, int trap, int type)
+/* The directory's page: its bytes reach memory by the flush alone. */
+static u8 mmu_memory[PAGE_SIZE];
+#define GFP_DMA32 0
+static struct page *alloc_page(int flags)
 {
-    struct psb_mmu_pd *pd;
-    if (trap != 1 || type != 3 || driver->dev != &owner.dev)
-        fail("MMU directory allocation arguments");
-    if (mmu_fail_pd)
-        return NULL;
-    pd = mmu_alloc(sizeof(*pd));
-    pd->driver = driver;
-    pd->hw_context = -1;
-    pd->tables = mmu_alloc(1024 * sizeof(*pd->tables));
-    pd->p = mmu_alloc(sizeof(*pd->p));
-    pd->p->pfn = 0x34567;
-    pd->dummy_pt = mmu_alloc(sizeof(*pd->dummy_pt));
-    pd->dummy_page = mmu_alloc(sizeof(*pd->dummy_page));
-    return pd;
+    struct page *page = mmu_alloc(sizeof(*page));
+    if (page)
+        page->pfn = 0x34567;
+    return page;
 }
-static void psb_mmu_free_pagedir(struct psb_mmu_pd *pd);
+static void *kmap_local_page(struct page *page)
+{
+    return page->bytes;
+}
+static void kunmap_local(void *p)
+{
+    (void)p;
+}
+static void clear_page(void *p)
+{
+    memset(p, 0, PAGE_SIZE);
+}
+static void clflush_cache_range(void *p, unsigned int size)
+{
+    memcpy(mmu_memory, p, size);
+}
 #undef kfree
 #define kfree(p) mmu_free(p)
-#define kmalloc(size, flags)                                                                       \
-    (kmalloc_fails ? (kmalloc_fails = false, (void *)NULL) : mmu_alloc(size))
-#define vfree(p) mmu_free(p)
+#define kmalloc(size, flags) mmu_alloc(size)
 #define __free_page(p) mmu_free(p)
 #define kmalloc_obj(object) kmalloc(sizeof(object), GFP_KERNEL)
 #include "mmu-c.current.inc"
 #undef kmalloc
 #undef kfree
 #define kfree(p) free(p)
-static void psb_mmu_free_pagedir(struct psb_mmu_pd *pd)
-{
-    puts("MMU free default directory");
-    psb_mmu_free_pagedir_unguarded(pd);
-}
 static void mmu_begin(const char *name)
 {
     puts(name);
@@ -8380,8 +8747,8 @@ static void run_mmu(void)
 {
     struct psb_mmu_driver *driver;
     struct psb_mmu_pd *pd;
-    atomic_t invaldc = 0;
-    int cpu;
+    unsigned int i;
+    int used;
     struct drm_framebuffer fb = {.funcs = &psb_fb_funcs};
     puts("framebuffer identity: null, legacy, typed, foreign, no funcs");
     if (psb_framebuffer_is_legacy(NULL) || !psb_framebuffer_is_legacy(&fb))
@@ -8398,45 +8765,30 @@ static void run_mmu(void)
     fb.funcs = NULL;
     if (psb_framebuffer_is_legacy(&fb))
         fail("missing framebuffer funcs");
-    mmu_begin("MMU driver allocation refused");
-    kmalloc_fails = true;
-    if (psb_mmu_driver_init_unguarded(&owner.dev, 1, 3, &invaldc))
-        fail("MMU driver allocation refusal");
-    mmu_begin("MMU directory allocation refused");
-    mmu_fail_pd = 1;
-    if (psb_mmu_driver_init_unguarded(&owner.dev, 1, 3, &invaldc))
-        fail("MMU directory allocation refusal");
-    mmu_fail_pd = 0;
-    for (cpu = 0; cpu < 2; cpu++) {
-        mmu_begin(cpu ? "MMU with clflush" : "MMU without clflush");
-        mmu_cpu_clflush = cpu;
-        driver = psb_mmu_driver_init_unguarded(&owner.dev, 1, 3, cpu ? &invaldc : NULL);
+    for (i = 1; i <= 3; i++) {
+        mmu_begin("MMU driver, directory or page allocation refused");
+        mmu_refuse = i;
+        if (psb_mmu_driver_init(&owner.dev) || mmu_refuse)
+            fail("MMU allocation refusal");
+    }
+    for (used = 0; used < 2; used++) {
+        mmu_begin(used ? "MMU with a context set" : "MMU without a context set");
+        memset(mmu_memory, 0xa5, sizeof(mmu_memory));
+        driver = psb_mmu_driver_init(&owner.dev);
         if (!driver)
             exit(2);
-        if (driver->dev != &owner.dev || !driver->lock || driver->sem.held ||
-            driver->needs_tlbflush != 1 || driver->has_clflush != cpu ||
-            driver->msvdx_mmu_invaldc != (cpu ? &invaldc : NULL) ||
-            driver->bif_ctrl != 0x12340020 ||
-            (cpu && (driver->clflush_add != 65536 || driver->clflush_mask != ~65535UL)))
+        if (driver->dev != &owner.dev || driver->sem.held || driver->bif_ctrl != 0x12340020)
             fail("MMU initialized state");
-        pd = driver->default_pd;
-        if (cpu) {
-            unsigned int i;
-            /* mmu.c:219-223: sparse entries include both ends of the directory. */
-            for (i = 0; i < 1024; i += (i == 0 ? 511 : 512)) {
-                pd->tables[i] = mmu_alloc(sizeof(*pd->tables[i]));
-                pd->tables[i]->p = mmu_alloc(sizeof(struct page));
-            }
-            psb_mmu_set_pd_context_unguarded(pd, 0);
-            if (pd->hw_context != 0 || mmu_regs[0xc84 / 4] != 0x34567000 ||
-                driver->needs_tlbflush || invaldc != 1 || driver->sem.held)
+        for (i = 0; i < PAGE_SIZE; i++)
+            if (mmu_memory[i])
+                fail("MMU directory entry in memory not invalid");
+        pd = psb_mmu_get_default_pd(driver);
+        if (used) {
+            psb_mmu_set_pd_context(pd, 0);
+            if (pd->hw_context != 0 || mmu_regs[0xc84 / 4] != 0x34567000 || driver->sem.held)
                 fail("MMU context zero");
-            invaldc = 0;
-            psb_mmu_set_pd_context_unguarded(pd, 2);
-            if (pd->hw_context != 2 || mmu_regs[0xc40 / 4] != 0x34567000 || invaldc != 1)
-                fail("MMU context two");
         }
-        psb_mmu_driver_takedown_unguarded(driver);
+        psb_mmu_driver_takedown(driver);
     }
     mmu_begin("MMU allocations released");
 }
@@ -8526,7 +8878,7 @@ static void drain_release(struct work_struct *work)
     puts("drain release");
 }
 
-/* --- gem.c, the connector properties, the encoder and pipe helpers, lastclose --- */
+/* --- GEM objects, the connector properties, the encoder and pipe helpers, lastclose --- */
 
 static struct page gem_page_model[2] = {{.pfn = 0x1234}, {.pfn = 0x1235}};
 static struct page *gem_page_list[2] = {&gem_page_model[0], &gem_page_model[1]};
@@ -8572,7 +8924,7 @@ static void gem_show(const char *what, int ret, const struct psb_gem_object *o)
         gem_show("unpin", 0, &gem);                                                                \
     } while (0)
 
-/* gem.c's mmap: a shared map at the object's fake offset only (the dumb map
+/* The object's mmap: a shared map at the object's fake offset only (the dumb map
  * offset, or a dma-buf map at offset 0); copy-on-write and shifted maps refused. */
 static void gem_mmap_checks(struct psb_gem_object *gem)
 {
@@ -8604,7 +8956,7 @@ static void gem_mmap_checks(struct psb_gem_object *gem)
 static void gem_fault_show(struct psb_gem_object *gem)
 {
     struct vm_area_struct vma = {.vm_start = 0x40000000UL, .vm_private_data = &gem->base};
-    struct vm_fault vmf = {.vma = &vma, .address = 0x40001000UL};
+    struct vm_fault vmf = {.vma = &vma, .address = 0x40001000UL, .pgoff = 1};
     vm_fault_t ret = psb_gem_fault(&vmf);
     printf("fault: %#x mmapping %d in_gart %d users %u\n", ret, gem->mmapping, gem->in_gart,
            owner.poulsback_display_users);
@@ -8656,6 +9008,161 @@ static void gem_fault_checks(struct psb_gem_object *gem)
     use_real_gem = false;
 }
 
+/* Each fault inserts the page of the object that its address maps, of its stolen pages (the
+ * console's framebuffer) as of its own; also in what a client left of a map whose first page it
+ * unmapped, where the VMA starts at page 1. */
+static void gem_fault_pages(struct psb_gem_object *gem)
+{
+    const u32 stolen_base = owner.stolen_base;
+    struct capture c;
+    use_real_gem = true;
+    owner.stolen_base = MODEL_STOLEN_BASE;
+    capture_begin(&c);
+    for (unsigned int k = 0; k < 6; k++) {
+        const unsigned int page = k % 3 > 0, cut = k % 3 == 2, stolen = k / 3;
+        struct vm_area_struct vma = {.vm_start = 0x40000000UL + cut * PAGE_SIZE,
+                                     .vm_pgoff = 0x100 + cut,
+                                     .vm_private_data = &gem->base};
+        struct vm_fault vmf = {
+            .vma = &vma, .address = 0x40000000UL + page * PAGE_SIZE, .pgoff = 0x100 + page};
+        gem_reset(gem, 1, !stolen);
+        gem->base.vma_node.start = 0x100;
+        gem->stolen = stolen;
+        gem->mmapping = 1;
+        gem->offset = 3 * PAGE_SIZE;
+        if (psb_gem_fault(&vmf) != VM_FAULT_NOPAGE ||
+            inserted_pfn !=
+                (stolen ? MODEL_STOLEN_BASE / PAGE_SIZE + 3 + page : gem_page_model[page].pfn))
+            fail(stolen ? "a fault mapped another page of a stolen object"
+                        : "a fault mapped another page of an object");
+    }
+    free(capture_end(&c));
+    owner.stolen_base = stolen_base;
+    use_real_gem = false;
+}
+
+#undef psb_gem_pin
+#undef psb_gem_unpin
+/* psb_gem_pin and psb_gem_unpin over an object's whole life. Only the first pin maps the pages and
+ * only the last unpin takes them back: out of the GTT first, then their caching, then the pages,
+ * and the module reference last. A display owner's pin counts apart, so a plain unpin never takes
+ * it. */
+static void gem_pin_life(struct psb_gem_object *gem)
+{
+    static const char *const again = "resv lock\nresv unlock\n";
+    const u32 scratch = 0x10000009U, at = 0x100;
+    struct capture c;
+    char *log;
+    int i;
+    capture_begin(&c);
+    gem_reset(gem, 0, false);
+    if (psb_gem_pin(gem) || gem->in_gart != 1 || gem->poulsback_display_pins ||
+        gem->pages != gem_page_list || !gem->poulsback_pages_module_ref ||
+        gtt_table[at] != 0x01234009U || gtt_table[at + 1] != 0x01235009U ||
+        owner.poulsback_display_bindings != 1 || owner.poulsback_display_users != 1)
+        fail("the first pin did not map the object and count itself once");
+    free(capture_end(&c));
+    capture_begin(&c);
+    if (psb_gem_pin(gem) || gem->in_gart != 2 || psb_gem_display_pin(gem) || gem->in_gart != 3 ||
+        gem->poulsback_display_pins != 1)
+        fail("a further pin was refused or miscounted");
+    for (i = 2; i > 0; i--) {
+        psb_gem_unpin(gem);
+        if (gem->in_gart != i || gem->poulsback_display_pins != 1 || gem->poulsback_held)
+            fail("an unpin with pins left miscounted");
+    }
+    log = capture_end(&c);
+    for (i = 0; !strncmp(log + i * strlen(again), again, strlen(again)); i++)
+        ;
+    if (i != 4 || log[i * strlen(again)] || gtt_table[at] != 0x01234009U ||
+        owner.poulsback_display_bindings != 1 || owner.poulsback_display_users != 1)
+        fail("a pin or unpin between the first and the last touched the mapping");
+    free(log);
+    capture_begin(&c);
+    psb_gem_display_unpin(gem);
+    log = capture_end(&c);
+    if (strcmp(log, "resv lock\n"
+                    "W gtt[0x00100..0x00101] 0x10000009..0x10000009 step 0x0\n"
+                    "R gtt[0x00101] = 0x10000009\n"
+                    "set wb 2\nput pages\nresv unlock\nmodule_put\n"))
+        fail("the last unpin took the pages back in another order");
+    free(log);
+    if (gem->in_gart || gem->poulsback_display_pins || gem->pages || gem->poulsback_held ||
+        gem->poulsback_pages_module_ref || gtt_table[at] != scratch ||
+        gtt_table[at + 1] != scratch || owner.poulsback_display_bindings ||
+        owner.poulsback_display_users)
+        fail("the last unpin left a mapping, page or count behind");
+    /* The plain last unpin, and one that would take a display owner's pin. */
+    capture_begin(&c);
+    if (psb_gem_pin(gem) || gem->in_gart != 1)
+        fail("an object was not pinned again after its last unpin");
+    gem->in_gart = INT_MAX;
+    if (psb_gem_pin(gem) != -EOVERFLOW || gem->in_gart != INT_MAX || gem->poulsback_held ||
+        owner.poulsback_display_bindings != 1 || owner.poulsback_display_users != 1)
+        fail("a pin past the last count was taken or left something behind");
+    gem->in_gart = 1;
+    psb_gem_unpin(gem);
+    if (gem->in_gart || gem->pages || gem->poulsback_held || gtt_table[at] != scratch ||
+        owner.poulsback_display_bindings || owner.poulsback_display_users)
+        fail("the plain last unpin left a mapping, page or count behind");
+    if (psb_gem_display_pin(gem))
+        fail("a display pin was refused");
+    psb_gem_unpin(gem);
+    if (gem->in_gart != 1 || gem->poulsback_display_pins != 1 || gem->poulsback_held != -EBUSY ||
+        gtt_table[at] != 0x01234009U)
+        fail("a plain unpin took a display owner's pin");
+    if (psb_gem_pin(gem) != -EBUSY || gem->in_gart != 1)
+        fail("a held object was pinned");
+    /* Refused before it has the pages: nothing is left. After that: the pages stay, and with them
+     * the hold. */
+    gem_reset(gem, 0, false);
+    gtt_table[at] = gtt_table[at + 1] = scratch;
+    module_get_refused = true;
+    if (psb_gem_pin(gem) != -ENODEV || gem->in_gart || gem->pages || gem->poulsback_held ||
+        gem->poulsback_pages_module_ref || owner.poulsback_display_bindings ||
+        owner.poulsback_display_users || gtt_table[at] != scratch)
+        fail("a pin without the module reference left something behind");
+    gem_reset(gem, 0, false);
+    gem_pages_result = ERR_PTR(-ENOMEM);
+    if (psb_gem_pin(gem) != -ENOMEM || gem->in_gart || gem->pages || gem->poulsback_held ||
+        gem->poulsback_pages_module_ref || owner.poulsback_display_bindings ||
+        owner.poulsback_display_users || gtt_table[at] != scratch)
+        fail("a pin without pages left something behind");
+    gem_reset(gem, 0, false);
+    pages_wc_error = -EINVAL;
+    if (psb_gem_pin(gem) != -EINVAL || gem->in_gart || gem->pages != gem_page_list ||
+        gem->poulsback_held != -EINVAL || !gem->poulsback_pages_module_ref ||
+        owner.poulsback_display_bindings || owner.poulsback_display_users ||
+        gtt_table[at] != scratch)
+        fail("a pin that failed half-way gave its pages back or counted");
+    gem_reset(gem, 0, false);
+    store_groups_left = 0;
+    if (psb_gem_pin(gem) != -ESTALE || gem->in_gart || gem->pages != gem_page_list ||
+        gem->poulsback_held != -ESTALE || !gem->poulsback_pages_module_ref ||
+        owner.poulsback_display_bindings || owner.poulsback_display_users ||
+        gtt_table[at] != scratch)
+        fail("a pin whose GTT store was refused gave its pages back or counted");
+    store_groups_left = -1;
+    /* The GTT still maps the pages of an unpin whose store was refused: none may be freed. */
+    gem_reset(gem, 0, false);
+    if (psb_gem_pin(gem))
+        fail("a pin was refused");
+    free(capture_end(&c));
+    capture_begin(&c);
+    store_groups_left = 0;
+    psb_gem_unpin(gem);
+    store_groups_left = -1;
+    log = capture_end(&c);
+    if (strcmp(log, "resv lock\ngem hold (locked) -116\nresv unlock\n") ||
+        gem->pages != gem_page_list || gem->poulsback_held != -ESTALE ||
+        !gem->poulsback_pages_module_ref || owner.poulsback_display_bindings != 1 ||
+        owner.poulsback_display_users != 1 || gtt_table[at] != 0x01234009U)
+        fail("an unpin whose GTT store was refused gave mapped pages back");
+    free(log);
+    gtt_table[at] = gtt_table[at + 1] = scratch;
+    gem_reset(gem, 0, false);
+}
+
 static void gem_checks(void)
 {
     static struct psb_gem_object gem;
@@ -8671,6 +9178,7 @@ static void gem_checks(void)
     printf("export: %d legacy %d\n", IS_ERR(buffer) ? (int)PTR_ERR(buffer) : 0, legacy_exports);
     gem_mmap_checks(&gem);
     gem_fault_checks(&gem);
+    gem_fault_pages(&gem);
 
     GEM_PIN("held", (gem_reset(&gem, 0, false), gem.poulsback_held = -EIO), false);
     GEM_PIN("admission refused", (gem_reset(&gem, 0, false), admission_refused = -ENODEV), false);
@@ -8722,6 +9230,7 @@ static void gem_checks(void)
     gem_show("display pin", psb_gem_display_pin(&gem), &gem);
     psb_gem_display_unpin(&gem);
     gem_show("display unpin", 0, &gem);
+    gem_pin_life(&gem);
     entered = 0;
 }
 
@@ -8883,24 +9392,40 @@ static void connector_checks(void)
     }
     /* A commit applies the slots it set and no other, those past an i386 word's bits included. */
     {
-        static struct drm_property last = {.name = "last"};
+        static struct drm_property first = {.name = "first"}, last = {.name = "last"};
         static struct drm_object_properties many = {.count = DRM_OBJECT_MAX_PROPERTY};
         struct gma_connector_state vga_state = {0};
         struct drm_atomic_state commit = {.dev = &owner.dev};
+        many.properties[0] = &first;
         many.properties[DRM_OBJECT_MAX_PROPERTY - 1] = &last;
+        many.values[0] = 3;
         vga_connector.base.properties = &many;
         commit.connectors[1].ptr = &vga_connector;
         commit.connectors[1].new_state = &vga_state.base;
         sdvo_set_property_seen = NULL;
         if (gma_connector_apply(&commit) || sdvo_set_property_seen)
             fail("a commit that sets no connector property applied one");
-        if (gma_connector_atomic_set_value(&vga_connector, &vga_state.base, &last, 9) ||
+        if (gma_connector_atomic_set_value(&vga_connector, &vga_state.base, &first, 8) ||
+            gma_connector_atomic_set_value(&vga_connector, &vga_state.base, &last, 9) ||
             gma_connector_apply(&commit) || sdvo_set_property_seen != &last ||
-            many.values[DRM_OBJECT_MAX_PROPERTY - 1] != 9)
-            fail("the last property slot was not applied");
+            many.values[0] != 8 || many.values[DRM_OBJECT_MAX_PROPERTY - 1] != 9)
+            fail("the first or the last property slot was not applied");
         gma_connector_unapply(&commit);
-        if (many.values[DRM_OBJECT_MAX_PROPERTY - 1])
-            fail("the last property slot was not put back");
+        if (many.values[0] != 3 || many.values[DRM_OBJECT_MAX_PROPERTY - 1])
+            fail("the first or the last property slot was not put back");
+        sdvo_set_property_seen = NULL;
+        gma_connector_unapply(&commit);
+        if (sdvo_set_property_seen)
+            fail("a second roll-back sent a property again");
+    }
+    /* A reset frees the state it replaces. */
+    {
+        struct drm_connector_state *old = vga_connector.state;
+        connector_state_destroyed = NULL;
+        gma_connector_reset(&vga_connector);
+        if (!old || connector_state_destroyed != old || !vga_connector.state ||
+            vga_connector.state->connector != &vga_connector)
+            fail("a connector's reset");
     }
     vga_connector.base.properties = NULL;
     sdvo_property_checks();
@@ -9102,7 +9627,6 @@ static void oaktrail_checks(void)
     };
     static const struct drm_crtc_helper_funcs oaktrail_crtc_funcs = {
         .dpms = gma_crtc_dpms,
-        .mode_fixup = psb_intel_crtc_mode_fixup,
         .mode_set = oaktrail_crtc_mode_set,
         .mode_set_base = gma_pipe_set_base,
         .prepare = gma_crtc_prepare,
@@ -9217,6 +9741,28 @@ static void oaktrail_checks(void)
                 fail("oaktrail SDVO mode set did not follow the connector's scaling mode");
         }
         vga_connector.base.properties = &sdvo_props;
+    }
+
+    /* As on Poulsbo, the PLL runs at the dot clock times the link's pixel multiplier, which its
+     * multiplier field and the encoder's clock rate name too. */
+    {
+        static const struct {
+            int clock, mult;
+        } rows[] = {{25175, 4}, {65000, 2}, {108000, 1}};
+        struct drm_display_mode m = panel_mode;
+        struct capture c;
+        capture_begin(&c);
+        for (size_t r = 0; r < ARRAY_SIZE(rows); r++) {
+            u32 dpll;
+            m.clock = rows[r].clock;
+            oaktrail_crtc_mode_set(&crtcs[0].base, &m, &m, 0, 0, NULL);
+            dpll = *slot(owner.regmap[0].dpll);
+            if (gma_sdvo_pixel_multiplier(m.clock) != rows[r].mult ||
+                mrst_sdvo_target != rows[r].clock * rows[r].mult || !(dpll & DPLL_DVO_HIGH_SPEED) ||
+                ((dpll >> SDVO_MULTIPLIER_SHIFT_HIRES) & 0xf) != (u32)(rows[r].mult - 1))
+                fail("oaktrail SDVO PLL does not carry the pixel multiplier");
+        }
+        free(capture_end(&c));
     }
 
     /* A cold boot through gma500's own Oak Trail table and register map: the
@@ -9580,9 +10126,8 @@ static void oaktrail_checks(void)
 
     /* sway's path, a late pipe B on Oak Trail's HDMI
      * output (the encoder modelled above). The first typed show's mode set writes LINOFF 0 and
-     * the surface in gma500's base, before the pipe B select; DPMS on turns the plane on
-     * after the pipe; the store follows on the running pipe. fbdev's restore puts its console
-     * there in a mode set, its exit stops the pipe, and nothing is left. */
+     * then the surface in gma500's base; the store follows on the running pipe. fbdev's restore
+     * puts its console there in a mode set, its exit stops the pipe, and nothing is left. */
     {
         static const struct psb_ops hdmi_ops = {.lvds_mask = 1 << 0, .hdmi_mask = 1 << 1};
         static const struct drm_encoder_helper_funcs hdmi_encoder_funcs = {0};
@@ -9590,7 +10135,7 @@ static void oaktrail_checks(void)
         struct buffer console, front;
         struct capture c, inner;
         char *log;
-        const char *linoff, *surf, *select, *on, *plane;
+        const char *linoff;
         int ret;
         capture_begin(&c);
         reset_device(&panels[0]);
@@ -9626,10 +10171,6 @@ static void oaktrail_checks(void)
         log = capture_end(&inner);
         /* The log names Oak Trail's DSPBLINOFF B.base (Poulsbo's base register). */
         linoff = strstr(log, "W B.base 0x00000000\n");
-        surf = linoff ? strstr(linoff, "W B.surf ") : NULL;
-        select = surf ? strstr(surf, "W B.cntr 0x5") : NULL;
-        on = select ? strstr(select, "W B.conf 0x8") : NULL;
-        plane = on ? strstr(on, "W B.cntr 0xd") : NULL;
         if (ret || !(*slot(PIPEBCONF) & PIPEACONF_ENABLE) ||
             !(*slot(DSPBCNTR) & DISPLAY_PLANE_ENABLE) ||
             (*slot(DSPBCNTR) & DISPPLANE_SEL_PIPE_MASK) != DISPPLANE_SEL_PIPE_B ||
@@ -9638,9 +10179,8 @@ static void oaktrail_checks(void)
             *slot(DSPBSTRIDE) != front.fb.pitches[0] || !owner.poulsback_display_owners[1] ||
             owner.poulsback_display_owners[1]->legacy)
             fail("oaktrail late HDMI pipe B's first typed show did not light the plane");
-        if (!plane)
-            fail(
-                "oaktrail late HDMI pipe B: not LINOFF, the surface, the select, the pipe, the plane");
+        if (!linoff || !strstr(linoff, "W B.surf "))
+            fail("oaktrail late HDMI pipe B: the surface not written after LINOFF");
         free(log);
         /* While pipe B runs, the two-pipe FIFO set
          * (HW-GMA600-013), also after the panel pipe's DPMS off and on; pipe B's off below
@@ -10017,6 +10557,8 @@ static void cursor_typed_sequence(const struct panel *panel, const struct psb_op
                                   const char *chip)
 {
     struct buffer console, cur[2];
+    unsigned int p;
+    bool other = false;
     int pins, unpins;
     char name[96];
     u8 saved;
@@ -10063,8 +10605,11 @@ static void cursor_typed_sequence(const struct panel *panel, const struct psb_op
     event("cursor_set", cursor_ioctl(1, &cursor_fb, 1, 2));
     if (pin_calls != pins + 2 || unpin_calls != unpins + 1)
         fail("typed to dumb: the typed image was unpinned or the dumb one not pinned");
-    if (!ops->cursor_needs_phys && *slot(CURBBASE) != cursor_bo.offset)
-        fail("an Oak Trail dumb cursor after a typed one is not read in place");
+    for (p = 0; p < 4; p++)
+        other |= memcmp(&vram[cursor_memories[1].offset + p * PAGE_SIZE],
+                        cursor_page_list[p]->bytes, PAGE_SIZE) != 0;
+    if (*slot(CURBBASE) != cursor_base(1) || other)
+        fail("a dumb cursor after a typed one is not shown from the cursor memory");
     event("cursor_set", cursor_ioctl(1, NULL, 0, 0));
     if (pin_calls != unpin_calls - unpins + pins)
         fail("dumb and typed cursors left a pin behind");
@@ -10110,6 +10655,70 @@ static void cursor_typed_pipe_a(void)
         typed_free(&cur);
     }
     owner.ops = &chip_ops;
+}
+
+/* A gma500 object longer than the cursor's four pages: pipe A gets the first four,
+ * and pipe B's memory behind them keeps its image. */
+static void cursor_long_object(void)
+{
+    static struct page pages[5];
+    struct page *list[5];
+    struct psb_gem_object object = {.base = {.size = 5 * PAGE_SIZE}, .pages = list};
+    struct drm_framebuffer image = cursor_fb;
+    unsigned int i;
+    cursor_memories_init(&chip_ops);
+    for (i = 0; i < 5; i++) {
+        list[i] = &pages[i];
+        memset(pages[i].bytes, (int)i + 1, PAGE_SIZE);
+    }
+    image.obj[0] = &object.base;
+    cursor_memory_fill(1, 0x5a);
+    gma_cursor_load(&crtcs[0].base, &image);
+    for (i = 0; i < 4; i++)
+        if (memcmp(&vram[cursor_memories[0].offset + i * PAGE_SIZE], pages[i].bytes, PAGE_SIZE))
+            fail("a long cursor object: not its first four pages");
+    if (!cursor_memory_filled(1, 0x5a))
+        fail("a long cursor object wrote pipe B's cursor memory");
+}
+
+/* The console's object lies in stolen memory and has no pages: as a cursor image it is refused
+ * before anything is prepared, whichever way it comes: an atomic commit and its TEST_ONLY, the
+ * legacy ioctl for a hidden and for a shown cursor, and either while the pipe is off. */
+static void cursor_stolen_image(const struct panel *panel)
+{
+    const struct psb_ops *ops[] = {&chip_ops, &oaktrail_cursor_ops};
+    struct psb_gem_object stolen = {
+        .base = {.size = 4 * PAGE_SIZE}, .offset = MODEL_CONSOLE_OFFSET, .stolen = true};
+    struct drm_framebuffer image = cursor_fb;
+    struct buffer console;
+    struct capture c;
+    unsigned int k, off;
+    image.obj[0] = &stolen.base;
+    capture_begin(&c);
+    for (k = 0; k < 2; k++)
+        for (off = 0; off < 2; off++) {
+            struct drm_atomic_state s;
+            atomic_console(panel, &console);
+            cursor_memories_init(ops[k]);
+            if (off && set_config_active(1, &console, &panel_mode, 0, 0, false, "atomic_active"))
+                fail("the pipe did not go off before a stolen cursor image");
+            atomic_cursor(&s, 1, &image, 1, 2);
+            if (commit_flags(&s, true, false) != -EINVAL)
+                fail("TEST_ONLY of a stolen cursor image passed");
+            atomic_cursor(&s, 1, &image, 1, 2);
+            if (commit_flags(&s, false, false) != -EINVAL ||
+                cursor_ioctl(1, &image, 1, 2) != -EINVAL)
+                fail("a stolen cursor image was not refused");
+            if (cursor_ioctl(1, &cursor_fb, 1, 2) || cursor_ioctl(1, &image, 1, 2) != -EINVAL ||
+                cursors[1].state->fb != &cursor_fb)
+                fail("a stolen image for a shown cursor was not refused, or the shown one left");
+            cursor_ioctl(1, NULL, 0, 0);
+            if (off && set_config(1, &console, &panel_mode, 0, 0))
+                fail("the pipe did not come on after a stolen cursor image");
+            poulsback_display_psb_finish(&owner.dev);
+        }
+    owner.ops = &chip_ops;
+    free(capture_end(&c));
 }
 
 /* Writers: a new image for a shown typed cursor whose writer still runs takes
@@ -10173,6 +10782,11 @@ static void cursor_typed_writers(const struct panel *panel)
         commit_flags(&s, true, false) != -ENOMEM)
         fail("a failed cursor memory allocation was not loud, or its typed cursor not refused");
     free(log);
+    owner.ops = &oaktrail_cursor_ops;
+    atomic_cursor(&s, 1, &cursor_fb, 1, 1);
+    if (commit_flags(&s, true, false) != -ENOMEM)
+        fail("a dumb cursor without cursor memory to copy it into was not refused");
+    owner.ops = &chip_ops;
     crtcs[1].cursor_pobj = &cursor_memories[1];
     /* A nonblocking typed flip carrying the unchanged cursor, its BO's writer
      * still running: the flip's work waits only for the client's fence. */
@@ -10233,8 +10847,7 @@ static void cursor_typed_writers(const struct panel *panel)
  * that the core lets onto the cursor plane (its one format, ARGB8888) passes
  * the cursor check at the cursor's 64x64 and is copied row by row, whatever
  * its pitch (a row may cross a page); any other size is refused. The
- * hardware hash is the copy's, on both chips, and 0 for an Oak Trail dumb
- * cursor read in place. */
+ * hardware hash is the copy's, on both chips, a dumb image's too. */
 static void cursor_typed_matrix(const struct panel *panel)
 {
     static const u32 sides[] = {1, 63, 64, 65, 128};
@@ -10293,8 +10906,8 @@ static void cursor_typed_matrix(const struct panel *panel)
         if (cursor_ioctl(1, &cursor_fb, 0, 0))
             fail("a dumb cursor after a typed one was refused");
         regs[1] = *slot(CURBBASE);
-        if ((psb_display_cursor_hash(&owner.dev, 1, regs) != 0) != !k)
-            fail("the dumb cursor's hash: Poulsbo's copy, Oak Trail's 0");
+        if (psb_display_cursor_hash(&owner.dev, 1, regs) != cursor_memory_hash(1))
+            fail("the cursor hash is not the dumb cursor's copy");
         cursor_ioctl(1, NULL, 0, 0);
         typed_free(&cur);
     }
@@ -10363,15 +10976,379 @@ static void cursor_typed_dpms(const struct panel *panel, const struct psb_ops *o
     typed_free(&cur);
 }
 
+/* A cursor on a pipe that slept while off, its registers lost: DPMS on after the sleep, a full
+ * mode set, writes the plane's unchanged image, position, control and base again, once. */
+static void cursor_after_sleep(const struct panel *panel, const struct psb_ops *ops)
+{
+    static const u32 lost[] = {CURBCNTR, CURBBASE, CURBPOS};
+    struct drm_atomic_state s;
+    struct buffer console, cur;
+    struct drm_framebuffer *fb;
+    struct capture c;
+    char *log;
+    unsigned int k, i;
+    capture_begin(&c);
+    reset_device(panel);
+    cursor_memories_init(ops);
+    buffer_init(&console, &xrgb8888, 1280, 800, MODEL_CONSOLE_OFFSET, false);
+    set_config(1, &console, &panel_mode, 0, 0);
+    cursor_typed_init(&cur, 256, 4);
+    for (k = 0; k < 2; k++) {
+        fb = k ? &cursor_fb : &cur.fb;
+        cursor_ioctl(1, fb, 7, 8);
+        atomic_cursor(&s, 1, fb, 7, 8);
+        s.crtcs[1].new_state->active = false;
+        if (commit_flags(&s, false, false))
+            fail("ACTIVE 0 with a cursor was refused");
+        /* What poulsback_sleep_leave marks and the power cut clears. */
+        crtcs[1].programmed = false;
+        crtcs[1].cursor_lost = true;
+        for (i = 0; i < ARRAY_SIZE(lost); i++)
+            *slot(lost[i]) = 0;
+        cursor_memory_fill(1, 0);
+        atomic_cursor(&s, 1, fb, 7, 8);
+        s.crtcs[1].new_state->active = true;
+        if (commit_flags(&s, false, false) || !crtcs[1].base.state->active)
+            fail("ACTIVE 1 after a sleep was refused");
+        if (*slot(CURBCNTR) != ((1U << 28) | CURSOR_MODE_64_ARGB_AX | MCURSOR_GAMMA_ENABLE) ||
+            *slot(CURBBASE) != crtcs[1].cursor_addr || *slot(CURBPOS) != (8U << 16 | 7) ||
+            (!k && !cursor_memory_holds(1, &cur)))
+            fail("a cursor did not come back with its pipe after a sleep");
+        free(capture_end(&c));
+        capture_begin(&c);
+        atomic_cursor(&s, 1, fb, 7, 8);
+        if (commit_flags(&s, false, false))
+            fail("an unchanged cursor was refused");
+        log = capture_end(&c);
+        if (strstr(log, "W CURB"))
+            fail("an unchanged cursor was written again");
+        free(log);
+        capture_begin(&c);
+    }
+    cursor_ioctl(1, NULL, 0, 0);
+    typed_free(&cur);
+    free(capture_end(&c));
+}
+
+/* Whether every start of PIPE in LOG finds its cursor off. RUNNING and SHOWN: the pipe's and the
+ * cursor's state before the log. */
+static bool cursor_off_at_starts(const char *log, unsigned int pipe, bool running, bool shown)
+{
+    const char *conf = pipe ? "W B.conf 0x" : "W A.conf 0x";
+    const char *control = pipe ? "W CURBCNTR 0x" : "W CURACNTR 0x";
+    const char *line;
+    for (line = log; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
+        if (!strncmp(line, control, strlen(control))) {
+            shown = strtoul(line + strlen(control), NULL, 16) != 0;
+        } else if (!strncmp(line, conf, strlen(conf))) {
+            const bool on = strtoul(line + strlen(conf), NULL, 16) >> 31;
+            if (on && !running && shown)
+                return false;
+            running = on;
+        }
+    }
+    return true;
+}
+
+/* A cursor on a pipe that a refused mode left off: nothing changed there, by the refused commit
+ * itself (a new image, or registers lost before) or after it (a move, a new image, a hide), is
+ * written while the pipe is off. The next good mode set writes what the plane then has,
+ * a hide too, once. */
+static void cursor_after_refused_mode(const struct panel *panel, const struct psb_ops *ops)
+{
+    enum { MOVE, IMAGE, HIDE, UNCHANGED, WITH_REFUSED, LOST_BEFORE, CASES };
+    struct drm_display_mode slow = panel_mode, other = user_mode(1024, 600);
+    struct buffer console, cur;
+    struct drm_framebuffer *shown;
+    struct capture c, inner;
+    unsigned int k;
+    char *log;
+    slow.clock = 4000;
+    capture_begin(&c);
+    for (k = 0; k < CASES; k++) {
+        reset_device(panel);
+        cursor_memories_init(ops);
+        buffer_init(&console, &xrgb8888, 1280, 800, MODEL_CONSOLE_OFFSET, false);
+        set_config(1, &console, &panel_mode, 0, 0);
+        cursor_typed_init(&cur, 256, 4);
+        cursor_ioctl(1, &cursor_fb, 7, 8);
+        crtcs[1].cursor_lost = k == LOST_BEFORE;
+        owner.mode_dev.panel_fixed_mode = &slow;
+        set_config_cursor = k == WITH_REFUSED ? &cur.fb : NULL;
+        capture_begin(&inner);
+        if (set_config(1, &console, &other, 0, 0) || !crtcs[1].mode_failed)
+            fail("the mode was not refused");
+        set_config_cursor = NULL;
+        free(capture_end(&inner));
+        if (*slot(CURBCNTR) || *slot(CURBBASE))
+            fail("a refused mode left its stopped pipe's cursor shown");
+        capture_begin(&inner);
+        if (k == MOVE && cursor_ioctl(1, &cursor_fb, 20, 30))
+            fail("a move on a pipe that a refused mode left off was refused");
+        if (k == IMAGE && cursor_ioctl(1, &cur.fb, 7, 8))
+            fail("an image on a pipe that a refused mode left off was refused");
+        if (k == HIDE && cursor_ioctl(1, NULL, 0, 0))
+            fail("a hide on a pipe that a refused mode left off was refused");
+        log = capture_end(&inner);
+        if (strstr(log, "W CURB") || !crtcs[1].cursor_lost)
+            fail("a cursor was written on a pipe that a refused mode left off");
+        free(log);
+        shown = cursors[1].state->fb;
+        owner.mode_dev.panel_fixed_mode = &panel_mode;
+        capture_begin(&inner);
+        if (set_config(1, &console, &other, 0, 0) || crtcs[1].mode_failed || crtcs[1].cursor_lost)
+            fail("the mode set after a refused mode failed or left the cursor unwritten");
+        log = capture_end(&inner);
+        if (!strstr(log, "W B.conf 0x8") || !strstr(log, "W CURBCNTR") ||
+            strstr(log, "W CURBCNTR") < strstr(log, "W B.conf 0x8"))
+            fail("the cursor was not written after its pipe went on");
+        free(log);
+        if (shown != (k == HIDE ? NULL : k == IMAGE || k == WITH_REFUSED ? &cur.fb : &cursor_fb))
+            fail("the cursor plane does not hold the client's last image");
+        if (!shown
+                ? *slot(CURBCNTR) != CURSOR_MODE_DISABLE || *slot(CURBBASE)
+                : *slot(CURBCNTR) != ((1U << 28) | CURSOR_MODE_64_ARGB_AX | MCURSOR_GAMMA_ENABLE) ||
+                      *slot(CURBBASE) != crtcs[1].cursor_addr ||
+                      *slot(CURBPOS) !=
+                          ((u32)cursors[1].state->crtc_y << 16 | (u32)cursors[1].state->crtc_x) ||
+                      (shown == &cur.fb && !cursor_memory_holds(1, &cur)))
+            fail("the mode set after a refused mode did not write the cursor the plane has");
+        capture_begin(&inner);
+        set_config(1, &console, &panel_mode, 0, 0);
+        log = capture_end(&inner);
+        if (!cursor_off_at_starts(log, 1, true, shown))
+            fail("a mode set started its pipe with the cursor shown");
+        if (shown ? *slot(CURBCNTR) != ((1U << 28) | CURSOR_MODE_64_ARGB_AX | MCURSOR_GAMMA_ENABLE)
+                  : strstr(log, "W CURB") != NULL)
+            fail("a mode set did not bring the cursor back, or wrote a hidden one");
+        free(log);
+        cursor_ioctl(1, NULL, 0, 0);
+        typed_free(&cur);
+    }
+    free(capture_end(&c));
+}
+
+/* A cursor and its pipe's stop and start: hidden, moved, given a new image, left alone or shown, in
+ * the commit that stops the pipe or while it is off, there by an atomic commit and by the legacy
+ * request. The stop turns the cursor off, a stopped pipe is written nothing, and the commit that
+ * turns the pipe on, with the plane or without it, writes what the plane then has, once; so it does
+ * after a TEST_ONLY commit and after a sleep in between. The sleep is simulated: its mark is set and
+ * the registers cleared, the resume code does not run. */
+static void cursor_over_stop(const struct panel *panel, const struct psb_ops *ops,
+                             unsigned int pipe)
+{
+    enum { HIDE, MOVE, IMAGE, NONE, SHOW, CHANGES };
+    enum { IN_STOP, ATOMIC, LEGACY, WAYS };
+    enum { NOTHING, TEST_ONLY, SLEEP, MEANWHILES };
+    const u32 control = pipe ? CURBCNTR : CURACNTR, base = pipe ? CURBBASE : CURABASE;
+    const u32 pos = pipe ? CURBPOS : CURAPOS, conf = pipe ? PIPEBCONF : PIPEACONF;
+    const u32 enabled = pipe << 28 | CURSOR_MODE_64_ARGB_AX | MCURSOR_GAMMA_ENABLE;
+    struct gma_crtc *crtc = &crtcs[pipe];
+    struct drm_atomic_state s;
+    struct buffer console, cur;
+    struct drm_framebuffer *fb, *before;
+    struct capture c, inner;
+    unsigned int k, x, y;
+    char *log, *hw;
+    int ret;
+    capture_begin(&c);
+    for (k = 0; k < CHANGES * WAYS * MEANWHILES * 2; k++) {
+        const unsigned int change = k % CHANGES, way = k / CHANGES % WAYS;
+        const unsigned int meanwhile = k / (CHANGES * WAYS) % MEANWHILES;
+        const bool with_plane = k / (CHANGES * WAYS * MEANWHILES);
+        reset_device(panel);
+        cursor_memories_init(ops);
+        buffer_init(&console, &xrgb8888, 1280, 800, MODEL_CONSOLE_OFFSET, false);
+        if (pipe ? set_config(1, &console, &panel_mode, 0, 0) : set_config_vga(&console))
+            fail("the pipe did not come on");
+        cursor_typed_init(&cur, 256, 4);
+        cursor_ioctl(pipe, &cursor_fb, 7, 8);
+        if (*slot(control) != enabled || !(*slot(conf) >> 31))
+            fail("the cursor is not shown on a running pipe");
+        before = change == SHOW ? NULL : &cursor_fb;
+        if (!before)
+            cursor_ioctl(pipe, NULL, 0, 0);
+        fb = change == HIDE ? NULL : change == IMAGE ? &cur.fb : &cursor_fb;
+        x = change == MOVE ? 20 : 7;
+        y = change == MOVE ? 30 : 8;
+
+        capture_begin(&inner);
+        atomic_cursor(&s, pipe, way == IN_STOP ? fb : before, way == IN_STOP ? (int)x : 7,
+                      way == IN_STOP ? (int)y : 8);
+        s.crtcs[pipe].new_state->active = false;
+        ret = commit_flags(&s, false, false);
+        log = capture_end(&inner);
+        hw = strstr(log, pipe ? "W CURBCNTR 0x00000000" : "W CURACNTR 0x00000000");
+        if (ret || *slot(conf) >> 31 || *slot(control) || *slot(base) ||
+            (before && (!hw || strstr(log, pipe ? "W B.conf 0x0" : "W A.conf 0x0") < hw)))
+            fail("a pipe stopped with its cursor shown");
+        free(log);
+
+        cursor_memory_fill(pipe, 0x5a);
+        capture_begin(&inner);
+        ret = 0;
+        if (way == LEGACY) {
+            ret = cursor_ioctl(pipe, fb, (int)x, (int)y);
+        } else if (way == ATOMIC) {
+            atomic_cursor(&s, pipe, fb, (int)x, (int)y);
+            ret = commit_flags(&s, false, false);
+        }
+        if (meanwhile == TEST_ONLY) {
+            atomic_cursor(&s, pipe, change == HIDE ? &cur.fb : NULL, 1, 2);
+            s.crtcs[pipe].new_state->active = true;
+            ret |= commit_flags(&s, true, false);
+        }
+        log = capture_end(&inner);
+        hw = hardware_lines(log);
+        if (ret || *hw || strstr(log, "typed-cursor-copy") || !cursor_memory_filled(pipe, 0x5a))
+            fail("a cursor changed while its pipe is off was refused or reached the hardware");
+        free(hw);
+        free(log);
+        if (meanwhile == SLEEP) {
+            /* What poulsback_sleep_leave marks and the power cut clears. */
+            crtc->programmed = false;
+            crtc->cursor_lost = true;
+            *slot(control) = *slot(base) = *slot(pos) = 0;
+        }
+
+        s = (struct drm_atomic_state){.dev = &owner.dev};
+        add_crtc(&s, pipe);
+        if (with_plane)
+            add_cursor(&s, pipe, fb, (int)x, (int)y);
+        s.crtcs[pipe].new_state->active = true;
+        capture_begin(&inner);
+        ret = commit_flags(&s, false, false);
+        log = capture_end(&inner);
+        if (ret || !(*slot(conf) >> 31) || crtc->cursor_lost)
+            fail("ACTIVE 1 was refused or left the cursor unwritten");
+        if (!cursor_off_at_starts(log, pipe, false, false))
+            fail("a pipe came on with a cursor shown");
+        free(log);
+        if (!fb ? *slot(control) || *slot(base)
+                : *slot(control) != enabled || *slot(base) != crtc->cursor_addr ||
+                      *slot(pos) != (y << 16 | x) ||
+                      (fb == &cur.fb && !cursor_memory_holds(pipe, &cur)))
+            fail("the pipe came on without the cursor the plane has");
+        capture_begin(&inner);
+        atomic_cursor(&s, pipe, fb, (int)x, (int)y);
+        if (commit_flags(&s, false, false))
+            fail("an unchanged cursor was refused");
+        log = capture_end(&inner);
+        if (strstr(log, pipe ? "W CURB" : "W CURA"))
+            fail("an unchanged cursor was written again");
+        free(log);
+        cursor_ioctl(pipe, NULL, 0, 0);
+        typed_free(&cur);
+    }
+    free(capture_end(&c));
+}
+
+static bool cursor_shown(unsigned int pipe)
+{
+    return *slot(pipe ? CURBCNTR : CURACNTR) &&
+           *slot(pipe ? CURBBASE : CURABASE) == crtcs[pipe].cursor_addr;
+}
+static bool cursor_hidden(unsigned int pipe)
+{
+    return !*slot(pipe ? CURBCNTR : CURACNTR) && !*slot(pipe ? CURBBASE : CURABASE);
+}
+
+/* The CRTCs in PIPES (a bit each) to ACTIVE as in ON, in one commit without their planes. */
+static void crtcs_active(unsigned int pipes, unsigned int on)
+{
+    struct drm_atomic_state s = {.dev = &owner.dev};
+    unsigned int pipe;
+    for (pipe = 0; pipe < 2; pipe++)
+        if (pipes >> pipe & 1) {
+            add_crtc(&s, pipe);
+            s.crtcs[pipe].new_state->active = on >> pipe & 1;
+        }
+    if (commit_flags(&s, false, false))
+        fail("ACTIVE on one or both CRTCs was refused");
+}
+
+/* A disable turns a shown cursor off before the pipe, and the next mode set shows it again. Two pipes
+ * keep their cursors apart: both off in one commit, then one on alone, one off as the other comes on,
+ * and a mode set of one. */
+static void cursor_disable_and_two_pipes(const struct panel *panel, const struct psb_ops *ops)
+{
+    struct drm_atomic_state s;
+    struct buffer console, vga;
+    struct capture c, inner;
+    const char *off;
+    char *log;
+    capture_begin(&c);
+    reset_device(panel);
+    cursor_memories_init(ops);
+    buffer_init(&console, &xrgb8888, 1280, 800, MODEL_CONSOLE_OFFSET, false);
+    buffer_init(&vga, &xrgb8888, 1280, 800, MODEL_CONSOLE_OFFSET, false);
+    set_config(1, &console, &panel_mode, 0, 0);
+    cursor_ioctl(1, &cursor_fb, 7, 8);
+    capture_begin(&inner);
+    set_config(1, NULL, NULL, 0, 0);
+    log = capture_end(&inner);
+    off = strstr(log, "W CURBCNTR 0x00000000");
+    if (!cursor_hidden(1) || *slot(PIPEBCONF) >> 31 || !off || strstr(log, "W B.conf 0x0") < off)
+        fail("a disable stopped the pipe with its cursor shown");
+    free(log);
+    capture_begin(&inner);
+    set_config(1, &console, &panel_mode, 0, 0);
+    log = capture_end(&inner);
+    if (!cursor_off_at_starts(log, 1, false, false) || !cursors[1].state->fb || !cursor_shown(1))
+        fail("the mode set after a disable did not show the plane's cursor");
+    free(log);
+
+    if (set_config_vga(&vga) || cursor_ioctl(0, &cursor_fb, 9, 9) || !cursor_shown(0) ||
+        !cursor_shown(1))
+        fail("two pipes do not show their cursors");
+    crtcs_active(3, 0);
+    if (!cursor_hidden(0) || !cursor_hidden(1) || *slot(PIPEACONF) >> 31 || *slot(PIPEBCONF) >> 31)
+        fail("two pipes stopped with a cursor shown");
+    crtcs_active(1, 1);
+    if (!cursor_shown(0) || crtcs[0].cursor_lost || !cursor_hidden(1) || !crtcs[1].cursor_lost)
+        fail("pipe A alone on: its cursor is not back, or pipe B's was written");
+    crtcs_active(3, 2);
+    if (!cursor_hidden(0) || !crtcs[0].cursor_lost || !cursor_shown(1) || crtcs[1].cursor_lost)
+        fail("pipe A off as pipe B comes on: a cursor is wrong");
+    crtcs_active(1, 1);
+    s = (struct drm_atomic_state){.dev = &owner.dev};
+    add_crtc(&s, 1);
+    s.crtcs[1].new_state->mode_changed = true;
+    s.allow_modeset = true;
+    capture_begin(&inner);
+    if (commit_flags(&s, false, false))
+        fail("a mode set of pipe B was refused");
+    log = capture_end(&inner);
+    if (strstr(log, "W CURA") || !cursor_shown(0) || !cursor_shown(1) ||
+        !cursor_off_at_starts(log, 1, true, true))
+        fail("a mode set of pipe B wrote pipe A's cursor or started with its own shown");
+    free(log);
+    cursor_ioctl(0, NULL, 0, 0);
+    cursor_ioctl(1, NULL, 0, 0);
+    free(capture_end(&c));
+}
+
 static void cursor_typed_checks(void)
 {
-    unsigned int i;
+    unsigned int i, pipe;
     for (i = 0; i < ARRAY_SIZE(panels); i++) {
         cursor_typed_sequence(&panels[i], &chip_ops, "Poulsbo");
         cursor_typed_sequence(&panels[i], &oaktrail_cursor_ops, "Oak Trail");
         cursor_typed_dpms(&panels[i], &chip_ops, "Poulsbo");
         cursor_typed_dpms(&panels[i], &oaktrail_cursor_ops, "Oak Trail");
+        cursor_after_sleep(&panels[i], &chip_ops);
+        cursor_after_sleep(&panels[i], &oaktrail_cursor_ops);
+        cursor_after_refused_mode(&panels[i], &chip_ops);
+        cursor_after_refused_mode(&panels[i], &oaktrail_cursor_ops);
+        for (pipe = 0; pipe < 2; pipe++) {
+            cursor_over_stop(&panels[i], &chip_ops, pipe);
+            cursor_over_stop(&panels[i], &oaktrail_cursor_ops, pipe);
+        }
+        cursor_disable_and_two_pipes(&panels[i], &chip_ops);
+        cursor_disable_and_two_pipes(&panels[i], &oaktrail_cursor_ops);
         cursor_typed_pipe_a();
+        cursor_long_object();
+        cursor_stolen_image(&panels[i]);
         cursor_typed_writers(&panels[i]);
         cursor_typed_matrix(&panels[i]);
     }
@@ -10382,7 +11359,7 @@ static void cursor_typed_checks(void)
  * clock and the link's clock rate multiplier (4x below 50 MHz, 2x below
  * 100 MHz, else 1x); restore on a running pipe writes the saved port word,
  * then the encoder's mode set and DPMS on for the pipe's mode, and nothing
- * more on a pipe that is off or with no sink; the connector check makes the
+ * more on a pipe that is off, by its state or a refused mode, or with no sink; the connector check makes the
  * commit a mode set of its pipe only for a property set to another value. */
 static void sdvo_mode(struct drm_display_mode *m, int clock, int h, int hs, int he, int ht, int v,
                       int vs, int ve, int vt, unsigned int flags)
@@ -10411,6 +11388,7 @@ static void sdvo_checks(void)
         .dev = &owner.dev, .name = "VGA-1", .status = connector_status_connected};
     struct gma_connector_state *gs;
     struct drm_atomic_state s;
+    struct capture c;
     const unsigned int last = DRM_OBJECT_MAX_PROPERTY - 1;
     unsigned int i, before;
     int ret;
@@ -10448,8 +11426,15 @@ static void sdvo_checks(void)
     crtcs[0].base.state->active = false;
     before = sdvo_commands;
     psb_intel_sdvo_restore(&connector);
+    /* A pipe that a refused mode left off under an active state. */
+    crtcs[0].base.state->active = crtcs[0].mode_failed = true;
+    capture_begin(&c);
+    psb_intel_sdvo_restore(&connector);
+    free(capture_end(&c));
+    if (sdvo_commands != before)
+        fail("SDVO restore lit the port of a pipe that a refused mode left off");
+    crtcs[0].mode_failed = false;
     connector.status = connector_status_disconnected;
-    crtcs[0].base.state->active = true;
     puts("sdvo restore no sink");
     psb_intel_sdvo_restore(&connector);
     if (sdvo_commands != before || *slot(SDVOB) != port.saveSDVO)
@@ -10530,6 +11515,61 @@ static void underrun_checks(void)
     model_mrst = false;
 }
 
+/* A primary plane is the lowest one, and only Oak Trail's pipe A turns: 0 or 180 degrees. */
+static void plane_property_checks(void)
+{
+    static const struct {
+        bool mrst;
+        int pipe;
+        unsigned int turns;
+    } rows[] = {{false, 0, 0}, {false, 1, 0}, {true, 0, 1}, {true, 1, 0}};
+    struct drm_plane plane = {.dev = &owner.dev};
+    for (size_t i = 0; i < ARRAY_SIZE(rows); i++) {
+        const struct plane_properties *got = &plane_properties;
+        model_mrst = rows[i].mrst;
+        plane_properties = (struct plane_properties){.zpos = 9};
+        if (poulsback_display_psb_plane_init(&plane, rows[i].pipe) || got->zpos_calls != 1 ||
+            got->zpos || got->rotation_calls != rows[i].turns)
+            fail("a primary plane's properties");
+        if (rows[i].turns && (got->rotation != DRM_MODE_ROTATE_0 ||
+                              got->supported != (DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_180)))
+            fail("Oak Trail's pipe A turns otherwise than 0 or 180 degrees");
+        plane_property_error = -ENOMEM;
+        if (poulsback_display_psb_plane_init(&plane, rows[i].pipe) != -ENOMEM)
+            fail("a primary plane without its properties");
+        plane_property_error = 0;
+    }
+    model_mrst = false;
+}
+
+/* A pipe's primary and cursor plane, the cursor topmost; whichever of the calls is refused, none
+ * is left. */
+static void plane_creation_checks(void)
+{
+    struct drm_plane *primary = NULL, *cursor = NULL;
+    unsigned int refused, calls = 6;
+    for (refused = 1; refused <= calls; refused++) {
+        plane_refusal = refused;
+        if (psb_intel_planes_create(&owner.dev, 0, &primary, &cursor) != -ENOMEM || plane_refusal ||
+            planes_live || primary || cursor)
+            fail("a pipe's planes after a refusal");
+    }
+    kzalloc_fail = true;
+    if (psb_intel_planes_create(&owner.dev, 0, &primary, &cursor) != -ENOMEM || planes_live)
+        fail("a pipe's planes without memory");
+    kzalloc_fail = false;
+    plane_refusal = calls + 1;
+    if (psb_intel_planes_create(&owner.dev, 0, &primary, &cursor) || plane_refusal != 1 ||
+        planes_live != 2 || primary->type != DRM_PLANE_TYPE_PRIMARY ||
+        cursor->type != DRM_PLANE_TYPE_CURSOR || plane_properties.zpos != 2)
+        fail("a pipe's planes");
+    plane_refusal = 0;
+    psb_intel_plane_free(cursor);
+    psb_intel_plane_free(primary);
+    if (planes_live)
+        fail("a freed plane is live");
+}
+
 /* HW-OVL-007: the unload clears G_DEBUG bit 11 only where this driver found it
  * clear and set it; a bit already set (an earlier module that kept it) stays. */
 static void priority_checks(void)
@@ -10571,6 +11611,8 @@ static void lvds_connector_checks(void)
         {"full aspect, disabled crtc", 640, 480, true, false, 0, DRM_MODE_SCALE_ASPECT, false},
         {"full aspect, no crtc", 640, 480, false, true, 0, DRM_MODE_SCALE_ASPECT, false},
         {"backlight, scaled", 640, 480, true, true, 1, 50, false},
+        {"full aspect, the panel's width", 1280, 720, true, true, 0, DRM_MODE_SCALE_ASPECT, true},
+        {"full aspect, no panel mode", 640, 480, true, true, 0, DRM_MODE_SCALE_ASPECT, false},
     };
     struct drm_object_properties *saved;
     unsigned int i;
@@ -10593,6 +11635,8 @@ static void lvds_connector_checks(void)
         gs = to_gma_connector_state(s.connectors[0].new_state);
         __set_bit(cases[i].slot, gs->set);
         gs->values[cases[i].slot] = cases[i].value;
+        /* The last case's panel mode is not known. */
+        owner.mode_dev.panel_fixed_mode = i + 1 == ARRAY_SIZE(cases) ? NULL : &panel_mode;
         ret = psb_intel_lvds_connector_atomic_check(&lvds_connector, &s);
         cs = s.crtcs[1].ptr ? s.crtcs[1].new_state : NULL;
         printf("lvds connector check %s: %d, mode set %d\n", cases[i].label, ret,
@@ -10602,6 +11646,7 @@ static void lvds_connector_checks(void)
     }
     crtcs[1].base.state->enable = false;
     lvds_connector.base.properties = saved;
+    owner.mode_dev.panel_fixed_mode = &panel_mode;
     owner.backlight_property = NULL;
 }
 
@@ -10644,9 +11689,9 @@ static void scaling_property_checks(void)
     reset_device(&panels[0]);
 }
 
-/* Full aspect on Poulsbo's panel: a mode narrower than the panel's aspect gets
- * centred horizontal timings (psb_intel_lvds_pillarbox), a wider one centred
- * vertical timings (psb_intel_lvds_letterbox), both with the LVDS border bit
+/* Full aspect on Poulsbo's panel (psb_intel_lvds_keep_aspect): a mode narrower
+ * than the panel's aspect gets centred horizontal timings (pillarbox), a wider
+ * one centred vertical timings (letterbox), both with the LVDS border bit
  * and the auto-scaling PFIT word; the native mode keeps Full's registers; Full
  * again clears the border. */
 static void aspect_checks(void)
@@ -10705,7 +11750,7 @@ static void aspect_checks(void)
             struct drm_display_mode req =
                 user_mode(panel_mode.hdisplay - (int)i, panel_mode.vdisplay);
             struct drm_display_mode adj = panel_mode;
-            psb_intel_lvds_pillarbox(&req, &adj);
+            psb_intel_lvds_keep_aspect(&req, &adj);
             printf("full aspect %dx%d: active %d blank %d-%d total %d\n", req.hdisplay,
                    req.vdisplay, adj.crtc_hdisplay, adj.crtc_hblank_start, adj.crtc_hblank_end,
                    adj.crtc_htotal);
@@ -10719,7 +11764,7 @@ static void aspect_checks(void)
             struct drm_display_mode req =
                 user_mode(panel_mode.hdisplay, panel_mode.vdisplay - (int)i);
             struct drm_display_mode adj = panel_mode;
-            psb_intel_lvds_letterbox(&req, &adj);
+            psb_intel_lvds_keep_aspect(&req, &adj);
             printf("full aspect %dx%d: active %d blank %d-%d total %d\n", req.hdisplay,
                    req.vdisplay, adj.crtc_vdisplay, adj.crtc_vblank_start, adj.crtc_vblank_end,
                    adj.crtc_vtotal);
@@ -11093,8 +12138,6 @@ int main(void)
         printf("flip result %d\n", psb_commit_flip(&crtcs[0].base, NULL, &typed, &entry));
         puts("=== flip missing new framebuffer");
         printf("flip result %d\n", psb_commit_flip(&crtcs[0].base, &typed, NULL, &entry));
-        puts("=== flip typed refusal");
-        printf("flip result %d\n", psb_commit_flip(&crtcs[0].base, &typed, &typed, &entry));
         crtcs[0].base.state = saved_state;
         crtcs[0].base.helper_private = saved_helpers;
     }
@@ -11145,6 +12188,8 @@ int main(void)
     scaling_property_checks();
     aspect_checks();
     priority_checks();
+    plane_property_checks();
+    plane_creation_checks();
     if (failures) {
         fprintf(stderr, "%u failures\n", failures);
         return 1;

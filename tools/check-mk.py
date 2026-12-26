@@ -32,7 +32,7 @@ import usse535_decode as use_isa  # noqa: E402
 MK_DIR = ROOT / "kernel" / "engine" / "mk"
 MANIFEST = MK_DIR / "manifest.json"
 IMAGE_HEADER = ROOT / "kernel" / "engine" / "poulsback_mk_image.h"
-USE_VA = 0xE0000000
+RING_HEADER = ROOT / "kernel" / "engine" / "poulsback_mk_ring.h"
 PDS_VA = 0xE0008000
 PAGE_SIZE = 4096
 # The resident USE code spans the two USE code pages (PTE 0 and PTE 1).
@@ -52,6 +52,12 @@ RESIDENT_USE_EVENT_OFF = 0x100
 WAIT_NS_PER_ITERATION = 576.5
 WAIT_BUDGET_MS = (100.0, 200.0)
 WAIT_LOOPS = 3
+BRANCH = re.compile(r"(?:!?p[\dn] )?b[ra]\b")
+# The scratch page's words: the table in resident-main.use and the driver's struct.
+SCRATCH_TABLE = re.compile(r"^; Scratch page words .*\n((?:;   .*\n)+)", re.M)
+SCRATCH_WORDS = re.compile(r"#(\d+)(?:\.\.#(\d+))? (\w+)")
+SCRATCH_STRUCT = re.compile(r"^struct poulsback_mk_scratch_page \{\n(.*?)^\};", re.M | re.S)
+SCRATCH_FIELD = re.compile(r"poulsback_mk_u32 (\w+)(?:\[(\d+)\])?;")
 WAIT_BUDGET = re.compile(
     r"^limm (r\d+), #(0x[0-9a-f]+)\nxor\.tzero p0, r\d+, \1\np0 br \w*timeout$", re.M
 )
@@ -67,6 +73,50 @@ def check_wait_budgets(source):
             raise ValueError(
                 f"MK wait budget {n:#x} iterations is {ms:.0f} ms, outside "
                 f"{WAIT_BUDGET_MS[0]:.0f}..{WAIT_BUDGET_MS[1]:.0f} ms"
+            )
+
+
+def check_scratch_words(source, header):
+    """The word numbers resident-main.use documents are the offsets of the driver's struct."""
+    table, struct = SCRATCH_TABLE.search(source), SCRATCH_STRUCT.search(header)
+    if not table or not struct:
+        raise ValueError(
+            "no scratch page table in resident-main.use or no struct in the ring header"
+        )
+    fields, word = [], 0
+    for line in re.sub(r"/\*.*?\*/", "", struct.group(1), flags=re.S).splitlines():
+        if not line.strip():
+            continue
+        field = SCRATCH_FIELD.fullmatch(line.strip())
+        if not field:
+            raise ValueError(f"scratch page words: not a u32 or a counted array: {line.strip()}")
+        name, count = field.groups()
+        last = word + int(count or 1) - 1
+        fields.append((word, last, name))
+        word = last + 1
+    words = [
+        (int(first), int(last or first), name)
+        for first, last, name in SCRATCH_WORDS.findall(table.group(1))
+    ]
+    if words != fields:
+        wrong = sorted(set(words) ^ set(fields)) or "the order"
+        raise ValueError(
+            f"scratch page words (first, last, name) differ between resident-main.use and "
+            f"struct poulsback_mk_scratch_page: {wrong}"
+        )
+
+
+def check_branch_pairs(blob):
+    """No two branches share an instruction pair (an even index and the next).
+
+    Hypothesis: such a pair misbehaves, whatever the predicates. The fragment compiler pads its
+    branches for the same reason (docs/internals/compiler/fragment.md#branch-padding-and-comparisons).
+    """
+    text = [use_isa.decode(low, high, pc)[1] for pc, (low, high) in enumerate(use_isa.words(blob))]
+    for pc in range(0, len(text) - 1, 2):
+        if BRANCH.match(text[pc]) and BRANCH.match(text[pc + 1]):
+            raise ValueError(
+                f"two branches share the instruction pair at {pc * 8:#x}: {text[pc]} | {text[pc + 1]}"
             )
 
 
@@ -137,9 +187,9 @@ def assemble_pds(source_text, *, target_offset, secondary=False, event=False):
     return pds_asm.binary(data, code)
 
 
-def build_all(mk_dir=MK_DIR):
+def build_all():
     def src(name):
-        return (mk_dir / name).read_text()
+        return (MK_DIR / name).read_text()
 
     # Digests of the sources the image is built from, then of the two resident
     # pages the kernel image holds (resident.use, resident.pds).
@@ -153,6 +203,7 @@ def build_all(mk_dir=MK_DIR):
     built["resident-init2.use"] = assemble_use(src("resident-init2.use"))
     built["resident-main.use"] = assemble_use(src("resident-main.use"))
     check_wait_budgets(src("resident-main.use"))
+    check_scratch_words(src("resident-main.use"), RING_HEADER.read_text())
     # Verify that every USE_CACHE write (str #642) in resident-main.use is part
     # of the single str/ldr/wdf invalidation triple inside one 128-byte aligned
     # USE instruction-cache line.
@@ -188,6 +239,7 @@ def build_all(mk_dir=MK_DIR):
     append_region(res_use, RESIDENT_USE_SECONDARY_OFF, res_secondary)
     append_region(res_use, RESIDENT_USE_PRIMARY2_OFF, built["resident-init2.use"])
     append_region(res_use, RESIDENT_USE_EVENT_OFF, built["resident-main.use"], USE_WINDOW)
+    check_branch_pairs(res_use)
     append_region(
         res_pds,
         RESIDENT_PDS_SECONDARY_OFF,
@@ -250,9 +302,9 @@ def render_image_header(built):
     )
 
 
-def check(manifest_path=MANIFEST, mk_dir=MK_DIR, header_path=IMAGE_HEADER):
+def check(manifest_path=MANIFEST, header_path=IMAGE_HEADER):
     expected = json.loads(manifest_path.read_text())
-    built = build_all(mk_dir)
+    built = build_all()
     if set(built) != set(expected["artifacts"]):
         raise ValueError(
             f"manifest artifact set mismatch: built={sorted(built)} expected={sorted(expected['artifacts'])}"
@@ -264,18 +316,17 @@ def check(manifest_path=MANIFEST, mk_dir=MK_DIR, header_path=IMAGE_HEADER):
             raise ValueError(
                 f"{name}: expected {rec['bytes']} B ({rec['sha256']}), got {len(blob)} B ({digest})"
             )
-    if header_path is not None:
-        expected_hdr = render_image_header(built)
-        actual_hdr = header_path.read_text() if header_path.exists() else ""
-        if actual_hdr != expected_hdr:
-            raise ValueError(
-                f"{header_path}: out of sync with kernel/engine/mk/ (run tools/check-mk.py --write-manifest)"
-            )
+    expected_hdr = render_image_header(built)
+    actual_hdr = header_path.read_text() if header_path.exists() else ""
+    if actual_hdr != expected_hdr:
+        raise ValueError(
+            f"{header_path}: out of sync with kernel/engine/mk/ (run tools/check-mk.py --write-manifest)"
+        )
     return len(built)
 
 
-def write_manifest(manifest_path=MANIFEST, mk_dir=MK_DIR, header_path=IMAGE_HEADER):
-    built = build_all(mk_dir)
+def write_manifest():
+    built = build_all()
     doc = {
         "schema": "poulsback-mk-manifest-v1",
         "artifacts": {
@@ -283,9 +334,8 @@ def write_manifest(manifest_path=MANIFEST, mk_dir=MK_DIR, header_path=IMAGE_HEAD
             for name, blob in sorted(built.items())
         },
     }
-    manifest_path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
-    if header_path is not None:
-        header_path.write_text(render_image_header(built))
+    MANIFEST.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    IMAGE_HEADER.write_text(render_image_header(built))
     return len(built)
 
 

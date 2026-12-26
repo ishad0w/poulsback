@@ -26,8 +26,8 @@ The adapter's arithmetic includes:
   interpolation, sin and cos as both stages lower them (`nir_lowering.h`);
 - float less-than/greater-or-equal and equality/inequality, Boolean-to-float,
   Boolean NOT/AND/OR and `bcsel`/`fcsel`;
-- integer add, subtract, multiply, negate, absolute value, min/max, compares and
-  division as F32 values (exact below 2^24; `nir_lower_int_to_float`); see
+- integer add, subtract, multiply, negate, absolute value, sign, min/max, compares
+  and division as F32 values (exact below 2^24; `nir_lower_int_to_float`); see
   [integer division](#integer-division);
 - direct attributes and F32 uniform loads from CB0, including indexed dwords.
 
@@ -106,7 +106,8 @@ Other indexed temporaries become if-else trees of direct accesses, then selects.
 
 The trees are refused when they pass the IR or temporary limits (a nest of two
 loops over a vec4[11] is), or take the IR but not the link (the outputs' emits
-and moves pass the IR limit).
+and moves pass the IR limit, or their values the temporaries that the steps of
+the [link](#linking-and-scheduling) before the last may take).
 
 ### Scratch arrays
 
@@ -154,7 +155,13 @@ array (passed on, copied whole), or an index that is not 32 bits.
 Order of attempts. The trees come first, so a program they take keeps its words.
 `sgx535_nir_vertex_ir` tries scratch only after they are refused. `poulsback_vertex.c` also keeps
 the scratch program of a shader the trees took, and links it for each layout the trees' program
-does not link.
+does not link before the [last step](#linking-and-scheduling). A layout neither links so tries both
+again with that step.
+
+The order matters for speed. `vs-matrix-write-dynamic.vert` is 214 instructions with 16 loads in
+scratch and 361 without loads as the trees' program. A frame of a test of its shape kept the GPU
+busy for 33.5 ms as the first and 124.2 ms as the second on a GMA 500, for 17.3 ms and 62.1 ms on a
+GMA 600.
 
 Each variant is one or the other; the layouts the trees link keep their words, and the draw's
 constants, area and memory are those of the program returned last.
@@ -255,7 +262,9 @@ register. So an indexed array a branch condition is computed from is read as sel
 reads of its elements, which are SA registers or literals (at most 192 elements, the last the
 default; `nir_uniform_selects.h`, which the fragment backend shares).
 
-A shader has up to three programs, and each draw layout takes the first that links for it:
+A shader has up to three programs, and each draw layout takes the first that links for it. When none
+does, all three are tried again in the same order with the link's
+[last step](#linking-and-scheduling):
 
 1. the shorter program (`sgx535_nir_vertex_ir_shorter`), if there is one: only the uniforms the
    conditions read are selects, found after the optimizer, so an if that became selects does not
@@ -271,8 +280,11 @@ layout they link is linked whatever becomes of the shorter program.
 
 When the first program is refused, the shorter one takes its place, but only if it links with the
 varyings its fragment shader reads, in the shortest form a draw may have (colours not clamped, any
-element width). Otherwise every draw would be skipped, so the first refusal stands and
-`glLinkProgram` can fail with it. The varyings are known only for a shader linked together with its
+element width). Without and with scratch it is first tried without the link's last step, then
+with it; with it the constant tables also stay fetched when only that step links them. Otherwise
+the first refusal stands and `glLinkProgram` can fail with it. That also refuses a shader whose
+tables, fetched, would link for a few layouts only: its other draws would be skipped without an
+error of GL. The varyings are known only for a shader linked together with its
 fragment shader, whose link leaves the components it reads. The program of any other shader (linked
 alone, or before fixed-function fragments), or of one that samples a texture, is taken unchecked.
 
@@ -280,8 +292,9 @@ The shorter program is kept only when it has fewer IR instructions than the firs
 more, and it reads the same inputs and units. An array of a few elements often gives none: its fetch
 takes more instructions than its selects. It costs more compiles, for these shaders alone: one, or
 two when the constant tables are tried as trees; up to four when the first program is refused or uses
-scratch, as the shorter one is then tried in scratch too. Each is repeated when it runs out of
-registers or constants.
+scratch, as the shorter one is then tried in scratch too. A refused one whose tables do not link
+fetched is compiled again for the last step, up to eight in all. Each is repeated when it runs out
+of registers or constants.
 
 An index outside its array is undefined in GLSL. It may read another element than the first program
 would: selects give the last element, a fetch the nearest.
@@ -291,7 +304,7 @@ index into a phi of its own, and without the stride every dword in reach is an e
 whose first program lacks such a stride gets a shorter program for that too. The fragment backend
 does not use these strides.
 
-How to check: `vertex_shorter_link` and `vertex_replacement_link` in `test_blitter_fs.c`,
+How to check: `vertex_shorter_link`, `vertex_replacement_link` and `vertex_last_step` in `test_blitter_fs.c`,
 `loop_selects` and `bounded_phi_selects` in `test_shader_indices.c`, and the `vs-lights*.vert`,
 `vs-skin*.vert` and `vs-index-bounded.vert` programs of `tests/compiler` in the
 [fs-pins gate](../../development/tests.md#fs-pins-gate).
@@ -327,11 +340,12 @@ Any other refusal (a texel in a branch condition, a vertex texture form) links,
 and its draws are skipped and named, as in the [fragment
 stage](fragment.md#draw-compilation).
 
-The compile also links the least every draw contains (no texture coordinates,
-clip planes or point size) with F32 elements of four, three, two and one
-components, the same width for every element, and refuses a program only when
-none of them fits (`SGX535_VERTEX_RANGE` from the program and its scratch form):
-a size, so that refusal fails the link.
+For a program without texture reads, the compile also links the least every draw
+contains (no texture coordinates, clip planes or point size) with F32 elements of
+four, three, two and one components, the same width for every element, and refuses
+the program only when
+none of them fits (`SGX535_VERTEX_RANGE` from each of the shader's programs, also with
+[the link's last step](#linking-and-scheduling)): a size, so that refusal fails the link.
 
 A narrower element matters: its missing components read GL's defaults (0, 0, 0,
 1), and the link joins a multiply-add by 1.0 with the product it adds, whose own
@@ -417,6 +431,9 @@ The second iterates the location's z and w (`sgx535_fs_nir.varying_component`,
 
 ### Output size limit
 
+A draw of points links its size as one more dword after the coordinates, so a fragment program may
+use all ten slots there too.
+
 A vertex holds at most 44 output dwords. A program with ten such slots of three or
 four components plus a point size or a clip plane exceeds them. That draw is
 refused by name when it is drawn (the GLSL link succeeds).
@@ -445,9 +462,19 @@ uniform reaches the adapter as an indexed load, never as st's if-else trees.
 
 ## Linking and scheduling
 
-Linking tries both instruction orders with the eleven-temporary scheduling bound.
-Only when both return a range refusal does output scheduling retry within the
-same 48-temporary capacity. A successful earlier encoding keeps priority.
+A link has two forms of the program: as the adapter gave it, and with the snapshots of registers
+read from the register itself, where it is not written before the reader. One that runs out of
+temporaries can be encoded again with each output's values computed just before the output, but not
+a program with branches, registers, scratch accesses or loads of four dwords.
+
+The first of these that encodes is taken:
+
+1. The first form within the 48 temporaries, or reordered within eleven.
+2. The second form within eleven temporaries, also reordered.
+3. The first form reordered within 48, then the second.
+4. The last step: the second form in its own order within 48. `poulsback_vertex.c` takes it only for
+   a layout that no program of the shader links by steps 1 to 3, so that arrays in scratch come
+   before if-else trees that need it ([order of attempts](#scratch-arrays)).
 
 Failed attempts leave the caller's output untouched.
 
@@ -458,6 +485,10 @@ the code; index × stride is computed from the low 16 index bits. SECONDARY PDS
 transfers the constant block in bounded lines and starts `nop.end`. The task
 waits for the PDS DMA and ends with `emitvtx.end.freep`.
 
+`sgx535_vertex_dma.c` encodes the DMA descriptors of both programs and of the self-contained
+packets in `src/raster`. The two users have different words for the same transfer, and
+`enum sgx535_vertex_dma_form` in its header names the form and its differences.
+
 [The recovered vertex contract](../../re/findings/vertex-fetch-and-output.md)
 owns the field meanings;
 [GPU vertex shading](../mesa/draw-state.md#gpu-vertex-shading) owns draw
@@ -465,6 +496,11 @@ eligibility and BO lifetime.
 
 The vertex encoder emits its instructions through `use_encode.c`, as the fragment
 backend does; only the terminal `emitvtx.end.freep` is its own word.
+
+A draw of the driver's own that passes its inputs through (the load draw, a volume slice, the X
+driver's Render draws and the video draw) takes `sgx535_vertex_passthrough`: one repeated move for
+each sixteen dwords, then that terminal word. The packets in `src/raster` use the same generator
+(`sgx535_vertex_use.c`).
 
 ## Local memory encoding
 
@@ -533,7 +569,7 @@ load never writes an output or a register directly: the link moves its value.
 
 ## Vertex texture reads
 
-Vertex shaders can read 1D, 2D, rectangle, cube and 3D textures. This section covers the IR
+Vertex shaders can read 1D, 2D, cube and 3D textures. This section covers the IR
 operations, the adapter that produces them, the reads USE makes itself and the LOD cutoff
 for one filter pair.
 
@@ -581,8 +617,10 @@ take CDIM 2 as the fragment stage's volume reads do.
 
 Each has a `CHANNEL` placeholder for each component of the result the program reads.
 
-A read without a LOD is read at LOD 0, and a projective, 1D or rectangle read is
-made a 2D one (`nir_lower_tex`).
+A read without a LOD is read at LOD 0, and a projective or 1D read is made a 2D one
+(`nir_lower_tex`). Mesa makes a rectangle read a 2D one too, but divides its coordinate by the
+texture's size, and that size query is refused below. Only a constant coordinate of zero needs no
+size: such a read is left as a plain 2D one and draws.
 
 A sampler array's element (GLSL 1.20 indexes one by a constant or a loop index; st passes the
 array's first unit and the index as a texture and sampler offset) is one unit's read:
@@ -605,7 +643,7 @@ Refused by name:
 
 - gradients, fetches, size and level queries, gathers, and the shadow compare of a cube
   or a volume;
-- other dimensions (1D, rectangle and external reads are 2D ones above, an RGB
+- other dimensions (1D and external reads are 2D ones above, an RGB
   EGLImage being a 2D texture);
 - array (cube arrays too) and integer samplers;
 - offsets;
@@ -629,8 +667,8 @@ them (`poulsback_vertex_shader_program_biased`). The screen reports
 (16).
 
 Eight, because a program reading every published unit with each read expanded must still link:
-eight reads of an RGBA8 2D level with LINEAR and CLAMP_TO_BORDER take 745 instructions and 111
-SA constants of 1023 and 128, fifteen do not fit. Heavier forms stay bounded by the program's
+eight reads of an RGBA8 2D level with LINEAR and CLAMP_TO_BORDER take 713 IR instructions and 87
+SA constants of 1023 and 128, twelve do not fit. Heavier forms stay bounded by the program's
 limits at any unit count.
 
 ### Expanded reads
@@ -643,7 +681,7 @@ arithmetic is the fragment stage's for the same form (`fs_emit.c`), so both
 stages read the same values from the same words:
 
 - GL's lambda: the program's LOD plus the sampler's bias within its limit,
-  clamped to MIN_LOD and MAX_LOD (`COLOR_LOD`: bias, MIN_LOD, MAX_LOD, the bias
+  clamped to MIN_LOD and MAX_LOD (`LOD`: bias, MIN_LOD, MAX_LOD, the bias
   limit); then the cutoff above. The words carry no bias.
 - REPEAT, MIRRORED_REPEAT and GL_CLAMP made on the coordinate, through words
   that clamp to the edge; a border axis selects the border colour (`BORDER`)
@@ -676,7 +714,7 @@ stages read the same values from the same words:
 
 - GL's level (`levels`, `mip`, `min_linear`, `mag_linear`): each level of a
   stride, depth or volume chain read through its own words and sizes
-  (`TEXTURE_STRIDE_LEVEL`, `STRIDE_LEVEL_SIZE`, `DEPTH_LEVEL_SIZE`), nearest or
+  (`TEXTURE_STRIDE_LEVEL`, `LEVEL_SIZE`), nearest or
   bilinear by GL's min or mag filter.
 
     Under `NEAREST_MIPMAP_*` (`mip` 1) the level with lambda above k - 1/2 is
@@ -705,7 +743,9 @@ does not.
 
 The new reads name `SGX535_VERTEX_STATE` constants (the fragment stage's
 constant kind and value), which the draw fills as the fragment stage fills that
-constant from the same capture. A sampler without `expand` keeps the read above.
+constant from the same capture. The first state words that the reads of a unit name take the place
+of the unit's `SGX535_VERTEX_TEXTURE` constants, which no read uses any more. A sampler without
+`expand` keeps the read above.
 
 ### LOD cutoff for NEAREST_MIPMAP with LINEAR magnification
 

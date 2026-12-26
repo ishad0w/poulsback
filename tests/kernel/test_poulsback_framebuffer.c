@@ -472,30 +472,12 @@ static void test_retire(void)
     CHECK(bo.refs == 1 && !mock_allocs);
 }
 
-static void test_legacy_check(void)
+static void test_foreign_framebuffer(void)
 {
     static const struct drm_framebuffer_funcs other_funcs;
-    struct drm_gem_object foreign_bo = {.size = 4096, .refs = 1};
-    struct drm_framebuffer foreign = {.funcs = &other_funcs, .obj = {&foreign_bo}};
-    struct drm_framebuffer empty = {.funcs = &other_funcs};
-    struct drm_framebuffer ours_bo = {.funcs = &other_funcs, .obj = {&bo}};
-    struct drm_mode_fb_cmd2 c = command();
-    struct drm_framebuffer *typed = poulsback_framebuffer_create(dev, &bo, &c);
+    struct drm_framebuffer foreign = {.funcs = &other_funcs, .obj = {&bo}};
     CHECK(!poulsback_framebuffer_is_object(NULL) && !poulsback_framebuffer_is_object(&foreign));
     CHECK(!poulsback_framebuffer_image(&foreign));
-    CHECK(poulsback_framebuffer_legacy_check(NULL, NULL) == 0);
-    CHECK(poulsback_framebuffer_legacy_check(&foreign, NULL) == 0);
-    CHECK(poulsback_framebuffer_legacy_check(&foreign, &foreign) == 0);
-    /* Either side refuses: typed, without a GEM object, or a poulsback BO's. */
-    CHECK(poulsback_framebuffer_legacy_check(typed, &foreign) == -EOPNOTSUPP);
-    CHECK(poulsback_framebuffer_legacy_check(&foreign, typed) == -EOPNOTSUPP);
-    CHECK(poulsback_framebuffer_legacy_check(&empty, NULL) == -EINVAL);
-    CHECK(poulsback_framebuffer_legacy_check(NULL, &empty) == -EINVAL);
-    CHECK(poulsback_framebuffer_legacy_check(&ours_bo, &foreign) == -EOPNOTSUPP);
-    CHECK(poulsback_framebuffer_legacy_check(&foreign, &ours_bo) == -EOPNOTSUPP);
-    if (!IS_ERR(typed))
-        typed->funcs->destroy(typed);
-    CHECK(bo.refs == 1 && !mock_allocs);
 }
 
 /* A 64x64 ARGB cursor at pitch 384 (rows 64 bytes apart beyond the packed 256): each row is
@@ -577,7 +559,7 @@ int main(void)
     test_command_rules();
     test_create_and_free();
     test_retire();
-    test_legacy_check();
+    test_foreign_framebuffer();
     test_cursor_copy();
     test_yuv_rules();
     test_gem_yuv();

@@ -321,7 +321,7 @@ struct poulsback_engine {
 	 * release before its RCU free, so a reader under RCU may try to get it. */
 	struct dma_fence *last2d;
 	bool zls_raised, mte_both, spm_idle, mte_find;
-	/* A split scene (partial renders, below). spm_snapped: spm_snap holds its registers at a timeout;
+	/* A split scene (partial renders, below). spm_snapped: spm_snap holds the last timeout's;
 	 * spm_whole: route E's whole-scene render runs. */
 	u8 spm, spm_snapped, spm_whole;
 	/* mte_page, mte_rgn: the page the MTE held when both requesters were denied (mte_both) and its
@@ -460,7 +460,7 @@ static inline void engine_metrics_ta(struct poulsback_engine *e, struct poulsbac
 static void engine_root_ta_end_locked(struct poulsback_engine *e, struct poulsback_job *job)
 {
 	struct poulsback_scene *scene = job->scene;
-	if (job->partials || job->ta_split) {
+	if (job->ta_split) {
 		scene->root = POULSBACK_SCENE_ROOT_PARTIAL;
 	} else if (job->ta_oom || job->oom_resumed) {
 		scene->root = POULSBACK_SCENE_ROOT_OOM;
@@ -1966,7 +1966,8 @@ static int engine_spm_render_build(struct poulsback_engine *e, struct poulsback_
 }
 
 /* One host write action of a program, under engine_dpm_write's rule. A loss can follow
- * engine_spm_run's own check, and a stale mk.ready read can send an action here. */
+ * engine_spm_run_on's own check. The final raster's actions always come here, the other programs'
+ * without the MK or after a stale mk.ready read. */
 static int engine_spm_write(struct poulsback_engine *e, const struct sgx535_engine121_action *a)
 {
 	void __iomem *reg = e->regs + a->offset;
@@ -1984,9 +1985,10 @@ static int engine_spm_write(struct poulsback_engine *e, const struct sgx535_engi
 	return ready ? 0 : POULSBACK_ERRSITE(-EIO);
 }
 
-/* Without the MK, or for a PAUSE or RELOAD, the host runs the step; the other steps go to the MK in
- * segments. */
-static int engine_spm_run(struct poulsback_engine *e)
+/* Without ON_MK or the MK, or for a PAUSE or RELOAD, the host runs the step; the other steps go to
+ * the MK in segments. The host waits for each segment, so ON_MK only while the overlap keeps 2D jobs
+ * off the GPU (a TA runs): the feed of a long one holds the MK for longer than that wait. */
+static int engine_spm_run_on(struct poulsback_engine *e, bool on_mk)
 {
 	const struct sgx535_spm_program *p = &e->spm_program;
 	void __iomem *regs = e->regs;
@@ -1996,7 +1998,8 @@ static int engine_spm_run(struct poulsback_engine *e)
 		const struct sgx535_engine121_action *a = &p->actions[i];
 		if (READ_ONCE(e->state) != ENGINE_READY)
 			return -EIO;
-		if (e->mk.ready && a->kind != SGX535_SPM_PAUSE && a->kind != SGX535_SPM_RELOAD) {
+		if (on_mk && e->mk.ready && a->kind != SGX535_SPM_PAUSE &&
+		    a->kind != SGX535_SPM_RELOAD) {
 			u32 end = i + 1U;
 			while (end < p->count && end - i < POULSBACK_MK_ACT_MAX &&
 			       p->actions[end].kind != SGX535_SPM_PAUSE &&
@@ -2025,6 +2028,11 @@ static int engine_spm_run(struct poulsback_engine *e)
 		i++;
 	}
 	return ret;
+}
+
+static int engine_spm_run(struct poulsback_engine *e)
+{
+	return engine_spm_run_on(e, true);
 }
 
 /* Moves to the phase the program's events expect; false after a loss or a phase change. */
@@ -2519,9 +2527,6 @@ static int engine_spm_te_step(struct poulsback_engine *e, struct poulsback_job *
 	}
 	if (sgx535_spm_te_step_build(zls, ENGINE_ZLS_TE_CEILING, p))
 		return POULSBACK_ERRSITE(-ENOSPC);
-	ret = engine_spm_drop_restart(p);
-	if (ret)
-		return ret;
 	if (!engine_spm_enter(e, SPM_SETTLE, SPM_STEP))
 		return 0;
 	ret = engine_spm_run(e);
@@ -2766,7 +2771,7 @@ static bool engine_spm_work(struct poulsback_engine *e)
 static int engine_spm_final(struct poulsback_engine *e, struct poulsback_job *job)
 {
 	int ret = engine_spm_render_build(e, job, SGX535_SPM_RENDER_FINAL);
-	return ret ? ret : engine_spm_run(e);
+	return ret ? ret : engine_spm_run_on(e, false);
 }
 
 /* Read at a job timeout while a scene is split or has TE steps outstanding, before the loss, and
@@ -2784,25 +2789,31 @@ static const u16 engine_spm_snap_regs[ENGINE_SPM_SNAP_REGS] = {
 	0x4e0, 0x4e4, 0x700, 0x480, 0x414, 0xa74, 0x724, 0x218, 0x224, 0x734,
 };
 
-static void engine_spm_snap_text(const struct poulsback_engine *e, char *text, size_t len)
+#define ENGINE_SPM_SNAP_ALL (ENGINE_SPM_SNAP_REGS + ENGINE_SPM_SNAP_WORDS)
+#define ENGINE_SPM_SNAP_TEXT (ENGINE_SPM_SNAP_ALL * 9 + 1)
+
+/* SNAP: a copy of spm_snap made under the IRQ lock, under which a later timeout replaces it. */
+static void engine_spm_snap_text(const u32 snap[ENGINE_SPM_SNAP_ALL],
+				 char text[ENGINE_SPM_SNAP_TEXT])
 {
 	size_t at = 0, i;
 	text[0] = 0;
-	for (i = 0; i < ARRAY_SIZE(e->spm_snap) && at < len; i++)
-		at += scnprintf(text + at, len - at, " %08x", e->spm_snap[i]);
+	for (i = 0; i < ENGINE_SPM_SNAP_ALL; i++)
+		at += scnprintf(text + at, ENGINE_SPM_SNAP_TEXT - at, " %08x", snap[i]);
 }
 
-static void engine_spm_snapshot(struct poulsback_engine *e)
+/* Under the IRQ lock. False, and spm_snap as it was, when there is no split. */
+static bool engine_spm_snapshot_locked(struct poulsback_engine *e)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
 	struct poulsback_job *job = e->ta_job;
 	/* TE steps outstanding: phase none, the vertex data master paused until a render or the TA's
 	 * end */
 	bool split = e->state == ENGINE_READY && (e->spm != SPM_NONE || e->spm_steps) && job &&
-		     job->scene && !e->spm_snapped;
+		     job->scene;
 	u32 *snap = e->spm_snap, i, base;
 	u64 off;
 	if (split) {
+		memset(e->spm_snap, 0, sizeof(e->spm_snap));
 		for (i = 0; i < ENGINE_SPM_SNAP_REGS; i++)
 			snap[i] = readl(e->regs + engine_spm_snap_regs[i]);
 		base = snap[3] & ~3U;
@@ -2821,12 +2832,7 @@ static void engine_spm_snapshot(struct poulsback_engine *e)
 		}
 		e->spm_snapped = 1;
 	}
-	sgx535_engine_irq_unlock(irq);
-	if (split) {
-		char text[ARRAY_SIZE(e->spm_snap) * 9 + 1];
-		engine_spm_snap_text(e, text, sizeof(text));
-		drm_err(e->dev, "split-snapshot spm %u steps %u%s\n", e->spm, e->spm_steps, text);
-	}
+	return split;
 }
 
 static void engine_mk_complete_locked(struct poulsback_engine *e);
@@ -2845,20 +2851,29 @@ static bool engine_job_known(struct poulsback_engine *e, struct poulsback_job *j
 /* JOB's timeout: the loss, unless JOB completed meanwhile (then false). */
 static bool engine_spm_timeout(struct poulsback_engine *e, struct poulsback_job *job)
 {
-	unsigned long irq;
-	bool known;
-	engine_spm_snapshot(e);
-	irq = sgx535_engine_irq_lock();
-	known = engine_job_known(e, job);
-	if (!known)
+	unsigned long irq = sgx535_engine_irq_lock();
+	bool known = engine_job_known(e, job), split = false;
+	u32 snap[ENGINE_SPM_SNAP_ALL], spm = e->spm, steps = e->spm_steps;
+	if (!known) {
+		split = engine_spm_snapshot_locked(e);
+		memcpy(snap, e->spm_snap, sizeof(snap));
 		engine_lose_locked(e, -ETIMEDOUT);
+	}
 	sgx535_engine_irq_unlock(irq);
+	if (split) {
+		char text[ENGINE_SPM_SNAP_TEXT];
+		engine_spm_snap_text(snap, text);
+		drm_err(e->dev, "split-snapshot spm %u steps %u%s\n", spm, steps, text);
+	}
 	return !known;
 }
 
 static void engine_spm_show(struct seq_file *m, const struct poulsback_engine *e)
 {
-	char text[ARRAY_SIZE(e->spm_snap) * 9 + 1];
+	char text[ENGINE_SPM_SNAP_TEXT];
+	u32 snap[ENGINE_SPM_SNAP_ALL];
+	unsigned long irq;
+	bool snapped;
 	seq_printf(
 		m,
 		"partials %u spm %u requesting %08x pages %u te_steps %u both %u moves %u wholes %u"
@@ -2867,9 +2882,13 @@ static void engine_spm_show(struct seq_file *m, const struct poulsback_engine *e
 		e->moves, e->wholes, e->idles, e->finds, e->reissues);
 	seq_printf(m, " mask_partials %u mask_noscratch %u nostore_partials %u\n", e->mask_partials,
 		   e->mask_noscratch, e->nostore_partials);
-	if (!e->spm_snapped)
+	irq = sgx535_engine_irq_lock();
+	snapped = e->spm_snapped;
+	memcpy(snap, e->spm_snap, sizeof(snap));
+	sgx535_engine_irq_unlock(irq);
+	if (!snapped)
 		return;
-	engine_spm_snap_text(e, text, sizeof(text));
+	engine_spm_snap_text(snap, text);
 	seq_printf(m, "split-snapshot%s\n", text);
 }
 
@@ -3601,7 +3620,7 @@ static int engine_chain_refusal_locked(const struct poulsback_engine *e,
 	/* ov.run2d and ov.wait2d cover a 2D job no slot names yet */
 	if (e->job2d || e->start2d || e->wait2d[0] || e->chain2d[0] || e->ov.run2d || e->ov.wait2d)
 		return POULSBACK_MK_CHAIN_NO_2D;
-	if (e->spm || job->partials || k->partials || k->ta_split)
+	if (e->spm || k->ta_split)
 		return POULSBACK_MK_CHAIN_NO_SPLIT;
 	if (e->zls_raised || e->oom_deferred || e->oom_drain || k->ta_oom || k->oom_resumed)
 		return POULSBACK_MK_CHAIN_NO_OOM;
@@ -3611,8 +3630,6 @@ static int engine_chain_refusal_locked(const struct poulsback_engine *e,
 	/* JOINS: a TA that samples textures waits for the rasters ahead */
 	if (job->chain_dep || job->ta_samples)
 		return POULSBACK_MK_CHAIN_NO_DEP;
-	if (!job->mk_quads || !job->mk_ta_quads || !job->mk_r3d_quads)
-		return POULSBACK_MK_CHAIN_NO_BIG;
 	/* No CPU clear before a chained TA: its root must be zero already. A job before it on the same
 	 * scene leaves [0, its end) zero at an ordinary TA end; running out of memory cancels the
 	 * chain. */
@@ -3710,16 +3727,14 @@ static void engine_chain_arm(struct poulsback_engine *e)
 			return;
 		/* chain_inflight keeps JOB in the engine until its entry is decided. */
 		ret = poulsback_mk_enqueue_chain_ta3d(&e->mk, READ_ONCE(e->state) == ENGINE_READY,
-						      job, head, raster_dpm_id,
-						      ENGINE_HOST_ENABLE_MK, wait, id);
+						      job, head, raster_dpm_id, wait, id);
 		irq = sgx535_engine_irq_lock();
 		e->chain_inflight = NULL;
 		if (ret) {
 			/* Never sent: the job waits as before, with the hand-off doorbell back for it. */
 			poulsback_mk_chain_void_locked(&e->mk, id);
-			e->mk.chain_no[ret == -EBUSY	? POULSBACK_MK_CHAIN_NO_FULL
-				       : ret == -EINVAL ? POULSBACK_MK_CHAIN_NO_SIZE
-							: POULSBACK_MK_CHAIN_NO_SEND]++;
+			e->mk.chain_no[ret == -EBUSY ? POULSBACK_MK_CHAIN_NO_FULL
+						     : POULSBACK_MK_CHAIN_NO_SEND]++;
 			if (job->chain_id == id)
 				job->chain_id = 0;
 			wake_up_all(&e->mk.wait);
@@ -3857,8 +3872,10 @@ static struct poulsback_job *engine_chain_settle_locked(struct poulsback_engine 
 }
 
 /* start_work's side of an undecided chained job. The MK decides it in the ring pass its command
- * reaches; no decision within 200 ms is an unknown GPU state (HOLD). Returns a dropped job for the
- * caller to start. */
+ * reaches; no decision within 200 ms is an unknown GPU state (HOLD). The feed of a long 2D job holds
+ * the MK for longer than that, so none may be ahead of the command: no job is armed while a 2D job
+ * runs or waits (engine_chain_refusal_locked), and none starts while one is armed (run_job,
+ * engine_twod_arrive_locked). Returns a dropped job for the caller to start. */
 static struct poulsback_job *engine_chain_settle(struct poulsback_engine *e,
 						 struct poulsback_job *job, u32 id)
 {
@@ -3979,7 +3996,8 @@ static void engine_ta_defer_locked(struct poulsback_engine *e, struct poulsback_
 	engine_apply_locked(e, fits, &st);
 }
 
-/* No 2D job runs; a raster may. */
+/* The overlap rules start a TA only with the TA slot free and no 2D job starting or running, so no
+ * scene is split here and JOB had no partial render; a raster may run. */
 static void engine_start_ta(struct poulsback_engine *e, struct poulsback_job *job)
 {
 	void __iomem *regs = e->regs;
@@ -4038,11 +4056,9 @@ static void engine_start_ta(struct poulsback_engine *e, struct poulsback_job *jo
 	writel(e->dpm_id, regs + REG_DPM_CONTEXT_ID);
 	e->ta_job = job;
 	engine_route_locked(e);
-	mk_standalone =
-		!holder && e->mk.ready && !job->partials && !e->spm && !e->job2d && !e->start2d;
+	mk_standalone = !holder && e->mk.ready;
 	mk_pipe = holder && holder == e->raster_job && !e->start_raster && !e->ready3d[0] &&
-		  !holder->query_mask && e->mk.ready && !job->partials && !e->spm && !e->job2d &&
-		  !e->start2d && job->mk_quads && job->mk_r3d_quads;
+		  !holder->query_mask && e->mk.ready;
 	if (mk_standalone || mk_pipe) {
 		u32 raster_dpm_id, ta3d_expect, expect_r3d_seq = e->mk.r3d_seen_seq + 1U;
 		bool notify_waiter;
@@ -4060,11 +4076,10 @@ static void engine_start_ta(struct poulsback_engine *e, struct poulsback_job *jo
 			}
 			if (!(mk_pipe ? poulsback_mk_enqueue_pipe_ta3d(
 						&e->mk, READ_ONCE(e->state) == ENGINE_READY, job,
-						raster_dpm_id, ENGINE_HOST_ENABLE_MK,
-						expect_r3d_seq)
+						raster_dpm_id, expect_r3d_seq)
 				      : poulsback_mk_enqueue_ta3d(
 						&e->mk, READ_ONCE(e->state) == ENGINE_READY, job,
-						raster_dpm_id, ENGINE_HOST_ENABLE_MK))) {
+						raster_dpm_id))) {
 				poulsback_transition(POULSBACK_TRANSITION_TA_START, serial,
 						     mk_pipe ? POULSBACK_TRANSITION_MK_PIPE
 							     : POULSBACK_TRANSITION_MK);
@@ -4291,8 +4306,7 @@ static struct dma_fence *engine_run_job(struct drm_sched_job *sched_job)
 								 e->ov.ready + e->ov.raster));
 		}
 		if (fits && st.ta && e->mk.ready && e->wait3d[0] == job && !e->raster_job &&
-		    !e->ready3d[0] && !e->start_raster && !e->zls_raised && !job->partials &&
-		    !e->spm) {
+		    !e->ready3d[0] && !e->start_raster && !e->zls_raised) {
 			direct_ta = engine_pop_job_locked(e->wait3d, POULSBACK_OVERLAP_JOBS_3D);
 		} else {
 			engine_apply_locked(e, fits, &st);
@@ -4359,11 +4373,11 @@ static struct dma_fence *engine_run_job(struct drm_sched_job *sched_job)
 	return dma_fence_get(done);
 }
 
-/* Three timeouts are spurious: a job whose fence signalled, also during the snapshot; a 2D job that
- * is not yet the running one (it waits behind a TA pass, which its own timeout covers); a job
- * run_job has not brought into the engine yet (a wake or a recovery runs). Such a job goes back to
- * the head of the pending list, which the scheduler's timeout work took it from, and the timer runs
- * again or cleanup frees it. Any other timeout is a loss. */
+/* Three timeouts are spurious: a job whose fence signalled, also between the two looks at it; a 2D
+ * job that is not yet the running one (it waits behind a TA pass, which its own timeout covers); a
+ * job run_job has not brought into the engine yet (a wake or a recovery runs). Such a job goes back
+ * to the head of the pending list, which the scheduler's timeout work took it from, and the timer
+ * runs again or cleanup frees it. Any other timeout is a loss. */
 static enum drm_gpu_sched_stat engine_timedout_job(struct drm_sched_job *sched_job)
 {
 	struct poulsback_job *job = container_of(sched_job, struct poulsback_job, base);
@@ -5253,27 +5267,23 @@ unlock:
 	return ret;
 }
 
-/* The first claim. *UNTOUCHED: a claim refused as busy or closed, or a refused allocation: no
- * register touched, nothing published, the claim given back. Any other claim error publishes a lost
- * engine. Published only after the allocation, so that no lockless reader
+/* The first claim. *UNTOUCHED: a refused claim or allocation: no register touched, nothing
+ * published, the claim given back. Published only after the allocation, so that no lockless reader
  * (poulsback_engine_vm_unmapped) sees an engine an unwind frees; the IRQ route bound in
  * engine_program reads it. */
 static int engine_bringup(struct poulsback_engine *e, bool *untouched)
 {
 	int ret = sgx535_epoch_executor_claim(e->dev);
-	*untouched = ret == -EBUSY;
 	if (!ret) {
 		ret = engine_alloc(e);
-		*untouched = ret != 0;
 		if (ret)
 			sgx535_epoch_executor_release(e->dev);
 	}
-	if (*untouched)
+	*untouched = ret != 0;
+	if (ret)
 		return ret;
 	WRITE_ONCE(engine, e);
-	if (!ret)
-		ret = engine_program(e);
-	return ret;
+	return engine_program(e);
 }
 
 static u32 engine_count_slots(struct poulsback_job *const *q, u32 n)
@@ -5473,7 +5483,7 @@ void poulsback_engine_sleep_complete(struct drm_device *dev)
 
 	mutex_lock(&engine_lock);
 	e = engine;
-	if (e && e->dev == dev && e->sched2d.ready) {
+	if (e && e->dev == dev) {
 		mutex_lock(&e->power_lock);
 		if (e->state != ENGINE_WEDGED) { /* a recovery under way ends ready */
 			e->power_closed = false;

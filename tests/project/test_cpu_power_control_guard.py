@@ -4,7 +4,7 @@
 directory: without the user's configuration it does nothing; after a clean shutdown it writes
 each setting to its control and marks the boot running before the first write; after an unclean
 end (the mark still there) it keeps the BIOS values and says why until a clean shutdown clears
-the mark; an unknown or refused setting is reported and the service still stays up; the settings
+the mark; a voltage waits for the CPU's P-states; an unknown or refused setting is reported and the service still stays up; the settings
 it accepts are the writable controls the kernel makes; the unit is opt-in and every family
 installs both files; the module parameter is off by default, and with it off the script says so
 at once instead of waiting for the controls."""
@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+
+from test_packages import commands, script_under
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,18 +46,13 @@ class Sandbox:
         self.mark = self.work / "var/lib/poulsback/cpu-power-control-running"
         self.param = self.work / "sys/module/poulsback/parameters/cpu_power_control"
         text = (CPU_POWER / "cpu-power-control").read_text()
-        for real, fake in (
-            ("/etc/poulsback/cpu-power-control.conf", self.conf),
-            ("/sys/devices/system/cpu/poulsback_cpu_power_control", self.controls),
-            ("/var/lib/poulsback/cpu-power-control-running", self.mark),
-            ("/sys/module/poulsback/parameters/cpu_power_control", self.param),
-        ):
-            if real not in text:
-                raise AssertionError(f"{real} not in the cpu_power_control script")
-            text = text.replace(real, str(fake))
-        self.script = self.work / "cpu_power_control"
-        self.script.write_text(text)
-        self.script.chmod(0o755)
+        places = {
+            "/etc/poulsback/cpu-power-control.conf": self.conf,
+            "/sys/devices/system/cpu/poulsback_cpu_power_control": self.controls,
+            "/var/lib/poulsback/cpu-power-control-running": self.mark,
+            "/sys/module/poulsback/parameters/cpu_power_control": self.param,
+        }
+        self.script = script_under(text, places, self.work / "cpu_power_control")
 
     def tool(self, name, body):
         path = self.bin / name
@@ -222,6 +219,43 @@ class TestCpuPowerGuard(unittest.TestCase):
         self.assertIn("after 60 s", log)
         self.assertNotIn("the default", log)
 
+    def late_pstates(self, seconds):
+        """The controls are there; pstates fills after so many sleeps (acpi-cpufreq comes late)."""
+        self.box.driver()
+        pstates, count = self.box.controls / "pstates", self.box.work / "slept"
+        pstates.write_text("")
+        self.box.tool(
+            "sleep",
+            f'echo x >> {count}\nn=0\nwhile read -r _; do n=$((n + 1)); done < {count}\n'
+            f'[ "$n" -lt {seconds} ] || echo "800000 850.0 850.0" > {pstates}\n'
+            f'test -s {self.box.controls / "voltage_max_mV"} && echo early >> {self.box.writes}',
+        )
+        return lambda: len(count.read_text().split()) if count.exists() else 0
+
+    def test_a_voltage_setting_waits_for_the_pstates(self):
+        slept = self.late_pstates(3)
+        self.box.conf.write_text("external_prochot 0\nvoltage_max_mV 950")
+        self.assertEqual(self.box.run("boot").returncode, 0)
+        self.assertEqual(slept(), 3)
+        self.assertNotIn("early", self.box.writes.read_text())
+        self.assertEqual(self.box.value("voltage_max_mV"), "950\n")
+        self.assertIn("applied", self.box.log.read_text())
+
+    def test_settings_without_a_voltage_do_not_wait_for_the_pstates(self):
+        slept = self.late_pstates(3)
+        self.box.conf.write_text("# voltage_max_mV 950\nexternal_prochot 0\n")
+        self.assertEqual(self.box.run("apply").returncode, 0)
+        self.assertEqual(slept(), 0)
+        self.assertEqual(self.box.value("external_prochot"), "0\n")
+
+    def test_a_board_without_pstates_still_gets_the_other_settings(self):
+        slept = self.late_pstates(1000)
+        self.box.conf.write_text("pstate_mV 800000 850\nexternal_prochot 0\n")
+        self.box.run("apply")
+        self.assertEqual(slept(), 60)
+        self.assertEqual(self.box.value("external_prochot"), "0\n")
+        self.assertIn("no P-states after 60 s", self.box.log.read_text())
+
     def test_kernel_default_is_off(self):
         kernel = KERNEL.read_text()
         default = re.search(r"^static bool cpu_power_control_enabled( = (\w+))?;$", kernel, re.M)
@@ -249,14 +283,23 @@ class TestCpuPowerGuard(unittest.TestCase):
         self.assertIn("ExecStop=/usr/libexec/poulsback/cpu-power-control shutdown", unit)
         self.assertIn("RemainAfterExit=yes", unit)
         self.assertIn("poulsback.cpu_power_control=1", unit)
-        for recipe in (
-            "debian/package-kernel.sh",
-            "void/package-kernel.sh",
-            "gentoo/package-stack.sh",
-            "alpine/package-stack.sh",
+        install = 'sh "$recipe/../../files/cpu-power-control/install.sh"'
+        # Alpine's shares the notices' tree (test_notice.py checks that the package takes it).
+        for script, line in (
+            ("debian/package-kernel.sh", 'sh "$files/cpu-power-control/install.sh" "$early"'),
+            ("void/package-kernel.sh", f'{install} "$early"'),
+            ("gentoo/package-stack.sh", f'{install} "$graphics/rootfs"'),
+            ("alpine/package-stack.sh", f'{install} "$output/payload/notice"'),
         ):
-            text = (ROOT / "packaging/targets" / recipe).read_text()
-            self.assertIn("files/cpu-power-control/install.sh", text, recipe)
+            with self.subTest(script=script):
+                text = (ROOT / "packaging/targets" / script).read_text()
+                # The one call: a second with other arguments would install it elsewhere too.
+                calls = [
+                    command
+                    for command in commands(text)
+                    if "cpu-power-control/install.sh" in command
+                ]
+                self.assertEqual(calls, [line])
         with tempfile.TemporaryDirectory() as root:
             subprocess.run(["sh", str(CPU_POWER / "install.sh"), root], check=True)
             installed = sorted(

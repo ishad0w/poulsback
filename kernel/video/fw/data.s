@@ -16,8 +16,7 @@ ctrl_prev_context: .word 0
 ; DMA channels 0 and 2 busy (1) or idle (0) (dma.s).
 dma_busy0:  .word 0
 dma_busy2:  .word 0
-; The job's MMU group for its stream DMA, and an SLLDMA COMPLETION must wait for.
-ctrl_mmu_group: .word 0
+; An SLLDMA that COMPLETION must wait for (1).
 ctrl_sync_pending: .word 0
 ; SR_SETUP state: seen in this job, the bit offset, the shift-register control
 ; value, and the stream pointer kept across the co-processor read.

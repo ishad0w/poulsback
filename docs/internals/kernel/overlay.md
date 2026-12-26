@@ -96,8 +96,7 @@ goes off behind it:
     - a client's own state on the overlay while it shows a borrowed image.
 
     So is any borrowed primary when the overlay plane failed its setup: the compositor then scales
-    the image itself. The borrowed state keeps the overlay's `COLOR_RANGE`, so a full range a client
-    left on the overlay refuses a borrowed primary too.
+    the image itself.
 
     A client turning the overlay off changes nothing. `GETPLANE` shows the image on both planes.
 
@@ -137,17 +136,18 @@ the display debugfs file shows `DSPCNTR` bit 31 clear on its pipe.
 | `SATURATION` | 0..0x3FF | raw register field; 0x80 is 1.0 |
 | `zpos` | immutable 1 | the primary planes have 0 and the cursors 2: the core wants a zpos on every plane or none |
 | `COLOR_ENCODING` | BT.601 by default, or BT.709 | BT.709 sets OCONFIG bit 5 for a YUV source (HW-OVL-005) |
-| `COLOR_RANGE` | limited range by default, or full range | full range is refused on a shown image (HW-OVL-005) |
+| `COLOR_RANGE` | limited range by default, or full range | full range is refused on a shown YUV image (HW-OVL-005) |
 
 The colour controls' defaults are the chip's midpoints: Poulsbo -5/0x43/0x91 as EMGD, Oak Trail
 0/0x40/0x80 as psb_video. There is no hue control, since neither programs one.
 
 Both colour enums come from the core's helper, with its names and plane state fields.
 
-The converter takes limited range only, so a commit that shows an image in full range is refused
+The converter takes limited range only, so a commit that shows a YUV image in full range is refused
 (`-EINVAL`, a KMS debug line): a compositor tests the plane and composites that surface itself,
-as libliftoff and Weston do. A plane state that shows nothing takes either range, and the
-register image of an accepted state never depends on it.
+as libliftoff and Weston do. XRGB8888, a borrowed primary's image included, does not pass the
+converter and takes either range, as does a plane state that shows nothing. The register image of an
+accepted state never depends on the range.
 
 Full range is still listed, since a one-value enum a client may set is not a valid property (IGT
 `kms_properties`) and an immutable one fails the commit of a client that sets it (libliftoff). IGT
@@ -190,8 +190,8 @@ does not wait: the next update waits for this load instead.
 
 A plane state the client did not change (its properties included), which the driver takes into a
 commit for its pipe's mode set or DPMS change, is hidden rather than refused when the new mode no
-longer admits it, it holds full range (taken while it showed nothing) or the overlay is held. That
-commit therefore never fails for the overlay.
+longer admits it, it is a YUV image in full range (taken while it showed nothing) or the overlay is
+held. That commit therefore never fails for the overlay.
 
 ### Turning off, unload and plane destruction
 
@@ -208,8 +208,8 @@ owner does: GTT, MMIO, power and the workqueue stay.
 
 Module references:
 
-- A session holds a module reference, as a display owner does, so `rmmod` is refused while one
-  exists.
+- A session holds a module reference, as a display owner does, so `rmmod` without force is refused
+  while one exists.
 - A held overlay keeps its session, and so the module, until an island cycle ends it or for the
   boot ([held overlay](#held-overlay)): no new load programs an engine whose state it cannot know.
 - A session that cannot take the reference (an unload already under way) does not start.
@@ -335,9 +335,9 @@ it goes off after the primary's store, so no dark frame shows.
 
 On Oak Trail the master's drop (a server's exit or its VT switch, `drm_driver.master_drop` with
 `master_mutex` held) power-cycles the display island when a load was written since the last cycle,
-or a hold or the stuck state is pending. It runs on every Oak Trail board whose island ports were
-read and checked at load ([accepted machines](execution.md#accepted-machines-and-states)); the
-Q550/C is the qualified board.
+or a hold or the stuck state is pending (`poulsback_island.c`). It runs on every Oak Trail board
+whose island ports were read and checked at load
+([accepted machines](execution.md#accepted-machines-and-states)); the Q550/C is the qualified board.
 
 Why: on the [Q550/C](../../devices/tablets/fujitsu-stylistic-q550.md#display) the overlay engine,
 bound to
@@ -418,13 +418,8 @@ After a successful cycle, a held overlay's images are unmapped and its session e
 one can be shown again. Without overlay use, a drop changes nothing. Poulsbo, and an Oak Trail board
 whose island ports were not read and checked, never cycle.
 
-Related cases:
-
-- During an unload a session end whose GTT removal is refused is an error line, and the session
-  ends: nothing holds there. The register page the GTT then still maps is kept for the boot, not
-  freed.
-- System sleep stops pipe A outside a commit and relies on the display island's power cycle that
-  follows.
+System sleep stops pipe A outside a commit and relies on the display island's power cycle that
+follows.
 
 ### Showing after a mode set and update ordering
 
@@ -461,6 +456,14 @@ register page and images stay for the boot.
 While held, nothing is written or unmapped again. Any later commit that shows an image on it (a new
 framebuffer, the same one again or a property alone) is refused with `-EIO`; one that turns it off
 is accepted and writes nothing.
+
+The commit in which the overlay becomes held completes, but its event does not report success: the
+out-fence of the CRTC the overlay was on carries the error of a failed off, and that of the new
+image's CRTC the error of a failed show, also when the show found the overlay held by the off
+before it. A primary plane whose scaled image was not shown stays lit.
+
+A show on a pipe that a [refused mode](display.md#a-mode-refused-in-the-mode-set) left off reports
+`-EIO` the same way, but writes nothing and does not hold the overlay.
 
 ### debugfs and the stuck state
 

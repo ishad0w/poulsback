@@ -633,6 +633,21 @@ static struct poulsback_job *job_common(struct file_parts *f, size_t bytes, u32 
     return job;
 }
 
+/* JOB's programs as the microkernel's quads, as SUBMIT packs them: again after a change to them or
+ * to the query. */
+static void pack(struct poulsback_job *job)
+{
+    struct poulsback_mk_packer p;
+    job->mk_quads = (struct poulsback_mk_quad *)(job->programs + POULSBACK_JOB_TA_ACTIONS +
+                                                 POULSBACK_JOB_RASTER_ACTIONS);
+    poulsback_mk_packer_init(&p, job->mk_quads, POULSBACK_MK_JOB_MAX_QUADS);
+    CHECK(!poulsback_mk_packer_ta_finish(&p, job->ta, job->ta_count));
+    job->mk_ta_quads = p.count;
+    CHECK(!poulsback_mk_packer_r3d_begin(&p, job->query_mask, &job->mk_dpm_word_idx));
+    CHECK(!poulsback_mk_packer_r3d_finish(&p, job->raster, job->raster_count));
+    job->mk_r3d_quads = p.count - job->mk_ta_quads;
+}
+
 /* A 64 x 64 job on the file's scene with the kernel's TA and raster programs. */
 static struct poulsback_job *job3d(struct file_parts *f, u32 bos)
 {
@@ -650,8 +665,10 @@ static struct poulsback_job *job3d(struct file_parts *f, u32 bos)
         .layout_height = POULSBACK_SUBMIT_MAX_SIZE,
     };
     job = job_common(f,
-                     sizeof(*job) + (POULSBACK_JOB_TA_ACTIONS + POULSBACK_JOB_RASTER_ACTIONS) *
-                                        sizeof(job->programs[0]),
+                     sizeof(*job) +
+                         (POULSBACK_JOB_TA_ACTIONS + POULSBACK_JOB_RASTER_ACTIONS) *
+                             sizeof(job->programs[0]) +
+                         POULSBACK_MK_JOB_MAX_QUADS * sizeof(struct poulsback_mk_quad),
                      bos, &f->entity);
     kref_get(&f->scene->ref);
     job->scene = f->scene;
@@ -667,6 +684,8 @@ static struct poulsback_job *job3d(struct file_parts *f, u32 bos)
     CHECK(!sgx535_engine121_scene_build(64, 64, &sizes));
     job->clear_start = sizes.clear_page_start;
     job->clear_count = sizes.clear_page_count;
+    if (mk)
+        pack(job);
     return job;
 }
 
@@ -688,7 +707,8 @@ static void mk_mock_r3d_event(struct poulsback_engine *e, u32 ir1_bits);
 static void mk_mock_twod_complete_event(struct poulsback_engine *e);
 
 /* The SGX raises STATUS1's events: those EVENT_PDS_ENABLE routes start the
- * microkernel (its mock), the rest reach the engine through the route. */
+ * microkernel (its mock), the rest reach the engine through the route. A ready
+ * engine must have enabled them there: the SGX raises no others. */
 static void raise(u32 status1)
 {
     struct poulsback_engine *e = READ_ONCE(engine);
@@ -703,8 +723,10 @@ static void raise(u32 status1)
                                  (mk_owned & EV_DPM_3D_MEM_FREE ? 0x400000U : 0U));
     if (mk_owned & EV_TWOD_COMPLETE)
         mk_mock_twod_complete_event(e);
-    if (status1 & ~mk_owned)
+    if (status1 & ~mk_owned) {
+        CHECK(!e || e->state != ENGINE_READY || !(status1 & ~mk_owned & ~REG(REG_HOST_ENABLE)));
         CHECK(engine_interrupt(status1 & ~mk_owned, 0));
+    }
 }
 
 /* The SGX completes the 3D job in its TA pass: TA end, its raster, the end. */
@@ -1370,6 +1392,16 @@ static void ta_to_host(struct poulsback_engine *e)
     sgx535_engine_irq_unlock(irq);
 }
 
+/* A partial render of the TA job has ended with no page left in use, as engine_spm_irq_locked sees
+ * its last event. */
+static void spm_to_end(struct poulsback_engine *e)
+{
+    unsigned long irq = sgx535_engine_irq_lock();
+    e->spm_pages = 0;
+    engine_spm_set_locked(e, SPM_END);
+    sgx535_engine_irq_unlock(irq);
+}
+
 static void test_kill(void)
 {
     unsigned pages = mock_pages_live, heap = heap_live, released, from, sched_fences;
@@ -1615,18 +1647,37 @@ static void test_start_lost_slot(void)
 }
 
 /* The split snapshot drops stale CPU lines before it reads the region headers the GPU
- * wrote: one flush of the words it reads, at their address. */
+ * wrote: one flush of the words it reads, at their address. A later timeout's replaces it whole:
+ * a header base outside the scene leaves none of the earlier header words. */
 static void *spm_flush_at;
 static void spm_flush_hook(void *address)
 {
     spm_flush_at = address;
 }
 
+/* A job that completes as its timeout is handled leaves the snapshot of the last loss alone, and a
+ * snapshot replaced while debugfs prints is printed whole: both hooks run as the lock is taken. */
+static struct poulsback_engine *spm_hook_engine;
+static void spm_job_completes(void)
+{
+    dma_fence_signal(spm_hook_engine->ta_job->done);
+}
+static void spm_snap_replaced(void)
+{
+    unsigned i;
+    for (i = 0; i < ARRAY_SIZE(spm_hook_engine->spm_snap); i++)
+        spm_hook_engine->spm_snap[i] = 0x33U;
+}
+
 static void test_spm_snapshot_flush(void)
 {
+    static struct seq_file seq;
     struct poulsback_engine *e = boot();
     struct poulsback_job *a;
     struct file_parts f;
+    unsigned long irq;
+    const char *at;
+    unsigned n = 0;
     u32 *want;
     CHECK(e != NULL);
     if (!e)
@@ -1637,13 +1688,40 @@ static void test_spm_snapshot_flush(void)
     CHECK(engine_run_work(NULL) == 1 && e->ta_job == a && a->scene);
     e->spm_steps = 1;
     REG(engine_spm_snap_regs[3]) = (u32)a->scene->node.start + 64U;
+    REG(engine_spm_snap_regs[0]) = 0x11U;
     want = (u32 *)kmap_local_page(a->scene->pages[0]) + 16;
+    want[0] = 0x5eedU;
     kunmap_local(want);
     spm_flush_at = NULL;
     mock_flush_hook = spm_flush_hook;
-    engine_spm_snapshot(e);
+    irq = sgx535_engine_irq_lock();
+    CHECK(engine_spm_snapshot_locked(e));
+    sgx535_engine_irq_unlock(irq);
     mock_flush_hook = NULL;
     CHECK(e->spm_snapped && spm_flush_at == (void *)want);
+    CHECK(e->spm_snap[0] == 0x11U && e->spm_snap[ENGINE_SPM_SNAP_REGS] == 0x5eedU);
+    REG(engine_spm_snap_regs[0]) = 0x22U;
+    REG(engine_spm_snap_regs[3]) = 0;
+    irq = sgx535_engine_irq_lock();
+    CHECK(engine_spm_snapshot_locked(e));
+    sgx535_engine_irq_unlock(irq);
+    CHECK(e->spm_snap[0] == 0x22U && !e->spm_snap[ENGINE_SPM_SNAP_REGS]);
+    spm_hook_engine = e;
+    memset(&seq, 0, sizeof(seq));
+    mock_irq_lock_hook = spm_snap_replaced;
+    mock_irq_lock_hook_at = 1;
+    engine_spm_show(&seq, e);
+    CHECK(!mock_irq_lock_hook);
+    mock_irq_lock_hook = NULL;
+    for (at = seq.buf; (at = strstr(at, " 00000033")); at++)
+        n++;
+    CHECK(n == ARRAY_SIZE(e->spm_snap));
+    REG(engine_spm_snap_regs[0]) = 0x44U;
+    err_log[0] = 0;
+    mock_irq_lock_hook = spm_job_completes;
+    mock_irq_lock_hook_at = 1;
+    CHECK(!engine_spm_timeout(e, a) && !mock_irq_lock_hook && e->state == ENGINE_READY);
+    CHECK(e->spm_snap[0] == 0x33U && !strstr(err_log, "split-snapshot"));
     e->spm_steps = 0;
     engine_wedge(e, -EIO);
     (void)engine_sched_done(&e->sched);
@@ -1724,8 +1802,8 @@ static void test_timeout_hold(void)
     reboot(e);
 }
 
-/* The job completes while its timeout gathers diagnostics (an
- * interrupt just before the snapshot's lock). Its outcome is known: it goes back
+/* The job completes while its timeout is handled (an interrupt just before the second
+ * look at the job). Its outcome is known: it goes back
  * to the scheduler's pending list for cleanup, and the engine stays ready. */
 static void complete_raster_now(void)
 {
@@ -2220,6 +2298,8 @@ static struct poulsback_job *job_split(struct file_parts *f, u32 bos)
     job->continuation = SPLIT_CONTINUATION;
     job->state_table = poulsback_scene_state_table(job->scene);
     job->query_mask = 5U;
+    if (mk)
+        pack(job);
     return job;
 }
 
@@ -2406,7 +2486,7 @@ static void test_split_whole(void)
  * the control and RESTARTs the TA, gives the job another 2 s and signals nothing. The scene then
  * ends in its own raster (pass 0) or, after a TE step, in the whole-scene render (pass 1, with a
  * draw-mask scratch): either reloads the planes, uses the continuation and carries the job's one
- * fence. */
+ * fence. The microkernel, where there is one, runs every program but the job's own raster. */
 static void test_split_partial(void)
 {
     static const u32 abort_all[][2] = {{0x24c, 1}, {REG_DPM_OUTOFMEM, DPM_OOM_ABORTALL}};
@@ -2424,6 +2504,7 @@ static void test_split_partial(void)
     };
     for (unsigned pass = 0; pass < 2; pass++) {
         unsigned pages = mock_pages_live, heap = heap_live, from, signals, queries;
+        u32 runs;
         struct poulsback_engine *e = boot();
         struct poulsback_job *a;
         struct file_parts f;
@@ -2444,19 +2525,25 @@ static void test_split_partial(void)
         queries = query_writes;
         for (u32 render = 0; render < 2; render++) {
             from = mmio_n;
+            runs = e->mk.spm_runs;
             split_oom(e, 2);
+            CHECK(!mk || e->mk.spm_runs > runs);
+            runs = e->mk.spm_runs;
             CHECK(writes_in_order((int)from, abort_all, ARRAY_SIZE(abort_all)) >= 0 &&
                   (REG(REG_DMS_CTRL) & REG_DMS_VERTEX) && writes_to(from, 0x694) == 0);
             from = mmio_n;
             raise(EV_TA_TERMINATE);
             engine_run_work(NULL);
             check_split_render(from, a, 0, !render, 0x102041U);
+            CHECK(!mk || e->mk.spm_runs > runs);
+            runs = e->mk.spm_runs;
             CHECK(find_write((int)from, REG_PARTIAL_RENDER, 1) < find_write((int)from, 0x694, 1) &&
                   REG(REG_PARTIAL_RENDER) == 1);
             REG(REG_DPM_PAGE_STATUS) = (ENGINE_ZLS_BASE - 1U) << 16;
             e->sched.resumed = 0;
             from = mmio_n;
             split_render_end();
+            CHECK(!mk || e->mk.spm_runs > runs);
             CHECK(writes_in_order((int)from, restart, ARRAY_SIZE(restart)) >= 0 &&
                   !(REG(REG_DMS_CTRL) & REG_DMS_VERTEX) && writes_to(from, 0x428) == 0);
             CHECK(e->ta_job == a && a->partials == render + 1U && e->state == ENGINE_READY &&
@@ -2465,8 +2552,10 @@ static void test_split_partial(void)
         if (pass)
             split_oom(e, 1);
         from = mmio_n;
+        runs = e->mk.spm_runs;
         raise(EV_TA_FINISHED);
         engine_run_work(NULL);
+        CHECK((e->mk.spm_runs > runs) == (mk && pass));
         if (pass) {
             check_split_render(from, a, 0, false, 0x102041U);
             CHECK(writes_to(from, REG_PARTIAL_RENDER) == 0);
@@ -3538,7 +3627,7 @@ static void test_cpu_hold(void)
     cpuhp_tasks_frozen = false;
 
     /* SMT off, then system sleep with the engine on: the engine powers down, the sleep entry
-     * keeps the island on (power.c) and hands it over; resume programs the engine on that
+     * keeps the island on (poulsback_sleep.c) and hands it over; resume programs the engine on that
      * island, and the CPU back later leaves it on and arms the power-down. */
     idle_3d(e, &f);
     CHECK(!e->off && sgx_ons == 2);
@@ -3820,7 +3909,8 @@ static void test_root_clear(void)
     CHECK(strstr(show(e), "root skips 6 clears first_use 1 partial 1 oom_abort 1 recovery 1 "
                           "other 2 violations 2\n"));
 
-    /* a partial render (D: engine_spm_end counts it on the job): the next TA clears */
+    /* a split whose partial render ended (engine_spm_end counts it on the job) before the TA goes
+     * on to its ordinary end: the next TA clears */
     job = root_start(e, &f, 0);
     /* route F's inputs: the state table and a stored plane */
     job->state_table = poulsback_scene_state_table(job->scene);
@@ -3830,16 +3920,14 @@ static void test_root_clear(void)
     job->mask_cut = true;
     job->nostore = true;
     ta_to_host(e);
-    e->spm = SPM_END;
-    e->spm_pages = 0;
-    CHECK(engine_spm_end(e, job) == 0 && job->partials == 1 && !job->ta_split &&
+    spm_to_end(e);
+    CHECK(engine_spm_end(e, job) == 0 && job->partials == 1 && job->ta_split &&
           e->spm == SPM_NONE && e->state == ENGINE_READY);
     CHECK(e->mask_partials == 1 && e->mask_noscratch == 1 && e->nostore_partials == 1 &&
           strstr(show(e), " mask_partials 1 mask_noscratch 1 nostore_partials 1\n"));
     /* its next partial render, of a job whose ZLSCTL stores: not a nostore partial */
     job->nostore = false;
-    e->spm = SPM_END;
-    e->spm_pages = 0;
+    spm_to_end(e);
     CHECK(engine_spm_end(e, job) == 0 && job->partials == 2 && e->nostore_partials == 1 &&
           strstr(show(e), " mask_partials 2 mask_noscratch 2 nostore_partials 1\n"));
     raise(EV_TA_FINISHED);
@@ -3959,6 +4047,34 @@ static void mk_mock_run_quads(const struct poulsback_mk_quad *quads, u32 count)
     }
 }
 
+/* Phase 2 (COUNT quads) loads the DPM context of its own TA: one write of WANT. */
+static void mk_mock_check_dpm(const struct poulsback_mk_quad *quads, u32 count, u32 want)
+{
+    unsigned loads = 0;
+    for (u32 i = 0; i < count; i++) {
+        const u32 *w = &quads[i].w0;
+        for (u32 at = 0; at < 4U && !(w[0] & POULSBACK_MK_PKT_EXT_BIT); at += 2U) {
+            if (w[at] != REG_DPM_CONTEXT_ID >> 2)
+                continue;
+            loads++;
+            CHECK(w[at + 1U] == want);
+        }
+    }
+    CHECK(loads == 1U);
+}
+
+/* The DPM context of a chained command's job: it waits, or its start is pending (a late command). */
+static u32 mk_mock_chain_dpm(const struct poulsback_engine *e, u32 flags)
+{
+    for (u32 i = 0; i <= ARRAY_SIZE(e->wait3d); i++) {
+        const struct poulsback_job *job = i < ARRAY_SIZE(e->wait3d) ? e->wait3d[i] : e->start_ta;
+        if (job && job->chain_id && (job->chain_id & 0xffffU) == flags >> 16)
+            return DPM_CONTEXT_ALLOC_LS(job->dpm) | DPM_CONTEXT_DALLOC(job->dpm);
+    }
+    CHECK(!"a chained command of no waiting job");
+    return ~0U;
+}
+
 static void mk_mock_launch_pending(struct poulsback_engine *e, bool from_r3d)
 {
     struct poulsback_mk_ctrl_page *ctrl = page_address(e->mk.pages[5]);
@@ -3986,6 +4102,8 @@ static void mk_mock_ta_finished_event(struct poulsback_engine *e)
     struct poulsback_mk_scratch_page *scratch = page_address(e->mk.pages[6]);
     u32 pds_en = REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE);
 
+    if (scratch->act_abort)
+        return;
     scratch->last_ir0 = 0U;
     scratch->last_ir1 = 0x200U;
     scratch->ta_irqs++;
@@ -4123,6 +4241,8 @@ static void mk_mock_r3d_event(struct poulsback_engine *e, u32 ir1_bits)
     CHECK((REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) & POULSBACK_MK_PDS_ENABLE_3D) ==
           POULSBACK_MK_PDS_ENABLE_3D);
     CHECK((REG(REG_HOST_ENABLE) & EV_DONE) == 0U);
+    if (scratch->act_abort)
+        return;
     scratch->last_ir0 = 0U;
     scratch->last_ir1 = ir1_bits;
     if (ir1_bits & 0x10U)
@@ -4171,6 +4291,8 @@ static void mk_mock_twod_complete_event(struct poulsback_engine *e)
 
     CHECK((REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) & EV_TWOD_COMPLETE) != 0U);
     CHECK((REG(REG_HOST_ENABLE) & EV_TWOD_COMPLETE) == 0U);
+    if (scratch->act_abort)
+        return;
     scratch->last_ir0 = 0x4000U;
     scratch->last_ir1 = 0U;
     engine_model_write(REG_HOST_CLEAR, EV_TWOD_COMPLETE);
@@ -4206,6 +4328,9 @@ static void mk_mock_twod_complete_event(struct poulsback_engine *e)
 }
 
 static bool mk_mock_stall, mk_mock_kick_quiet;
+/* A poll of the next EXEC_ACTIONS times out. The mock leaves 0xa58 alone: its event functions check
+ * that their event is routed. */
+static bool mk_mock_abort_command;
 static void mk_mock_kick(void)
 {
     struct poulsback_engine *e = READ_ONCE(engine);
@@ -4225,6 +4350,9 @@ static void mk_mock_kick(void)
         CHECK(engine_interrupt(EV_SW_EVENT, 0));
         return;
     }
+    scratch->kicks_served++;
+    if (scratch->act_abort)
+        return;
     scratch->last_ir0 = 0U;
     scratch->last_ir1 = 0x100U;
     while (ctrl->ring.read_idx != ctrl->ring.write_idx) {
@@ -4258,6 +4386,11 @@ static void mk_mock_kick(void)
             scratch->completed_cmds++;
         } else if (s->opcode == POULSBACK_MK_CMD_EXEC_ACTIONS &&
                    e->mk.pages[POULSBACK_MK_ACT_PAGE_BASE + slot]) {
+            if (mk_mock_abort_command) {
+                scratch->act_abort = 0xdead0001U;
+                ctrl->ring.read_idx++;
+                break;
+            }
             mk_mock_run_quads(page_address(e->mk.pages[POULSBACK_MK_ACT_PAGE_BASE + slot]),
                               s->arg1);
             scratch->ta3d_jobs++;
@@ -4269,6 +4402,8 @@ static void mk_mock_kick(void)
                                      s->arg0 * (u32)sizeof(struct poulsback_mk_quad);
             scratch->pipe_wait_r3d_seq = 0U;
             scratch->pipe_ta_ready = 0U;
+            mk_mock_check_dpm(mk_mock_chain_quads(e, scratch->ta_pending_va), s->arg1,
+                              e->mk.ta3d_dpm_id);
             mk_mock_run_quads(page_address(e->mk.pages[POULSBACK_MK_ACT_PAGE_BASE + slot]),
                               s->arg0);
             scratch->completed_cmds++;
@@ -4279,11 +4414,16 @@ static void mk_mock_kick(void)
                 POULSBACK_MK_ACT_BUF_VA + (slot << 12) + (u32)sizeof(struct poulsback_mk_quad);
             scratch->pipe_wait_r3d_seq = s->arg1;
             scratch->pipe_ta_ready = 0U;
+            mk_mock_check_dpm(mk_mock_chain_quads(e, scratch->ta_pending_va), s->arg0,
+                              e->mk.ta3d_dpm_id);
             mk_mock_run_quads(page_address(e->mk.pages[POULSBACK_MK_ACT_PAGE_BASE + slot]), 1U);
             scratch->completed_cmds++;
         } else if (s->opcode == POULSBACK_MK_CMD_CHAIN_TA3D &&
                    e->mk.pages[POULSBACK_MK_ACT_PAGE_BASE + slot]) {
             u32 va = POULSBACK_MK_ACT_BUF_VA | (s->flags & 0x3000U);
+            if (((s->flags >> 4) & 0xffU) == ctrl->chain_gen)
+                mk_mock_check_dpm(mk_mock_chain_quads(e, va) + (s->arg0 & 0xffffU), s->arg0 >> 16,
+                                  mk_mock_chain_dpm(e, s->flags));
             if (((s->flags >> 4) & 0xffU) != ctrl->chain_gen) {
                 mk_mock_chain_result(scratch, s->flags, POULSBACK_MK_CHAIN_DROPPED);
                 scratch->chain_decl_cancel++;
@@ -4314,7 +4454,6 @@ static void mk_mock_kick(void)
         scratch->last_seq = s->arg0;
         ctrl->ring.read_idx++;
     }
-    scratch->kicks_served++;
     if (need_irq && !mk_mock_kick_quiet) {
         REG(REG_EVENT_STATUS) |= EV_SW_EVENT;
         CHECK(engine_interrupt(EV_SW_EVENT, 0));
@@ -4508,7 +4647,8 @@ static void test_mk_resident(void)
             CHECK(dma_fence_is_signaled(j3->done) && engine_sched_done(&e->sched) == 1);
         }
 
-        /* Zero-IRQ ta_beside_3d overlap: joining 3D (other region array) runs beside 3D. */
+        /* A TA beside the MK's raster of a job with a query is the host's, not the pipe's: that
+         * raster still completes by the MK, the TA's end and its raster's start are the host's. */
         {
             struct poulsback_job *j3a = job3d(&f, 1), *j3b;
             u32 ta_ov_before = e->ta_in_raster;
@@ -4518,10 +4658,12 @@ static void test_mk_resident(void)
             mk_mock_ta_finished_event(e);
             j3b = job3d(&f, 1);
             j3b->region_array = 1;
+            j3a->query_mask = 1U;
             CHECK(engine_sched_run(&e->sched) == 1);
             CHECK(!e->mk.ta3d_active && e->raster_job == j3a && e->start_ta == j3b);
-            CHECK(engine_run_work(e->wq) == 1 && e->ta_job == j3b &&
+            CHECK(engine_run_work(e->wq) == 1 && e->ta_job == j3b && !e->mk.ta3d_active &&
                   e->ta_in_raster == ta_ov_before + 1U);
+            j3a->query_mask = 0U;
             /* Complete j3a raster while j3b TA runs, then complete j3b via coalesced MK 3D. */
             mk_mock_r3d_event(e, 0x400010U);
             CHECK(dma_fence_is_signaled(j3a->done));
@@ -4559,7 +4701,6 @@ static void test_mk_resident(void)
          * both Order 2 (TA finishes first -> deferred to r3d_both_done -> 1 coalesced SW_EVENT)
          * and Order 3 (3D finishes first -> TA launches 3D(N+1) directly with 0 IRQ). */
         {
-            struct poulsback_mk_quad qbuf[POULSBACK_MK_JOB_MAX_QUADS];
             struct poulsback_job *j3a = job3d(&f, 1), *j3b;
             const struct sgx535_engine121_action *kick = &j3a->ta[j3a->ta_count - 1U];
             u32 sw_before, ta_before, w = ctrl->ring.write_idx;
@@ -4583,11 +4724,6 @@ static void test_mk_resident(void)
             mk_mock_ta_finished_event(e);
             j3b = job3d(&f, 1);
             j3b->region_array = 1;
-            j3b->mk_quads = qbuf;
-            CHECK(!poulsback_mk_prebake_ta3d(qbuf, POULSBACK_MK_JOB_MAX_QUADS, j3b->ta,
-                                             j3b->ta_count, j3b->raster, j3b->raster_count, 0U,
-                                             &j3b->mk_ta_quads, &j3b->mk_r3d_quads,
-                                             &j3b->mk_dpm_word_idx, &j3b->mk_host_en_word_idx));
             CHECK(engine_sched_run(&e->sched) == 1);
             CHECK(engine_run_work(e->wq) == 1 && e->raster_job == j3a && e->ta_job == j3b &&
                   e->mk.ta3d_active && scratch->pipe_wait_r3d_seq == e->mk.r3d_seen_seq + 1U);
@@ -4607,11 +4743,6 @@ static void test_mk_resident(void)
             {
                 struct poulsback_job *j3c = job3d(&f, 1);
                 j3c->region_array = 0;
-                j3c->mk_quads = qbuf;
-                CHECK(!poulsback_mk_prebake_ta3d(qbuf, POULSBACK_MK_JOB_MAX_QUADS, j3c->ta,
-                                                 j3c->ta_count, j3c->raster, j3c->raster_count, 0U,
-                                                 &j3c->mk_ta_quads, &j3c->mk_r3d_quads,
-                                                 &j3c->mk_dpm_word_idx, &j3c->mk_host_en_word_idx));
                 CHECK(engine_sched_run(&e->sched) == 1);
                 CHECK(engine_run_work(e->wq) == 1 && e->raster_job == j3b && e->ta_job == j3c &&
                       e->mk.ta3d_active);
@@ -4732,10 +4863,8 @@ static void test_mk_resident(void)
                 CHECK(poulsback_mk_enqueue_twod(&e->mk, true, words, 4U, 1U) == 0);
             CHECK(poulsback_mk_enqueue_twod(&e->mk, true, words, 4U, 1U) == -EBUSY);
             for (i = 0; i < POULSBACK_MK_BUF_SLOTS; i++)
-                CHECK(poulsback_mk_enqueue_ta3d(&e->mk, true, j3_bp, 0U, ENGINE_HOST_ENABLE_MK) ==
-                      0);
-            CHECK(poulsback_mk_enqueue_ta3d(&e->mk, true, j3_bp, 0U, ENGINE_HOST_ENABLE_MK) ==
-                  -EBUSY);
+                CHECK(poulsback_mk_enqueue_ta3d(&e->mk, true, j3_bp, 0U) == 0);
+            CHECK(poulsback_mk_enqueue_ta3d(&e->mk, true, j3_bp, 0U) == -EBUSY);
             mk_mock_stall = false;
             /* Clean up queued test job and re-arm MK cleanly. */
             CHECK(poulsback_mk_rearm(&e->mk) == 0);
@@ -4847,17 +4976,10 @@ static void test_mk_resident(void)
             /* 2D chain serialization: while twod_chain_ready==false (c1 started by wq2d, not yet
              * fed), c2 must queue in wait2d[0] (not chain2d[0]); drain moves c2 in order, then c3
              * chains directly into chain2d[1]. Also verify expect_r3d_seq==0 fallback (-EINVAL)
-             * on a pre-baked job so the !expect_r3d_seq guard itself is exercised. */
-            struct poulsback_mk_quad sqbuf[POULSBACK_MK_JOB_MAX_QUADS];
+             * on a packed job so the !expect_r3d_seq guard itself is exercised. */
             struct poulsback_job *j3_s = job3d(&f, 1);
             struct poulsback_job *c1, *c2, *c3;
-            j3_s->mk_quads = sqbuf;
-            CHECK(!poulsback_mk_prebake_ta3d(sqbuf, POULSBACK_MK_JOB_MAX_QUADS, j3_s->ta,
-                                             j3_s->ta_count, j3_s->raster, j3_s->raster_count, 0U,
-                                             &j3_s->mk_ta_quads, &j3_s->mk_r3d_quads,
-                                             &j3_s->mk_dpm_word_idx, &j3_s->mk_host_en_word_idx));
-            CHECK(poulsback_mk_enqueue_pipe_ta3d(&e->mk, true, j3_s, 0U, ENGINE_HOST_ENABLE_MK,
-                                                 0U) == -EINVAL);
+            CHECK(poulsback_mk_enqueue_pipe_ta3d(&e->mk, true, j3_s, 0U, 0U) == -EINVAL);
             CHECK(engine_sched_run(&e->sched) == 1);
             c1 = job2d(&f, 4, 2);
             CHECK(engine_sched_run(&e->sched2d) == 1 && e->wait2d[0] == c1);
@@ -4924,13 +5046,26 @@ static void test_mk_resident(void)
     e = boot();
     CHECK(e != NULL && e->mk.ready);
     if (e) {
-        struct poulsback_mk_scratch_page *ab_scratch = page_address(e->mk.pages[6]);
+        struct poulsback_mk_scratch_page *ab_scratch = page_address(e->mk.pages[6]), counted;
+        const struct poulsback_mk_ctrl_page *ab_ctrl = page_address(e->mk.pages[5]);
         struct sgx535_engine121_action act = {SGX535_ENGINE121_WRITE, REG_SOFT_RESET, 0U, 0U};
         unsigned writes_before;
-        ab_scratch->act_abort = 0xdead0001U;
+        /* the segment's own poll times out: its command is retired, yet it failed */
+        mk_mock_abort_command = mk_mock_kick_quiet = true;
         CHECK(poulsback_mk_exec_spm_segment(&e->mk, true, &act, 1U) == -ETIMEDOUT);
-        CHECK(e->mk.spm_runs == 0U);
+        mk_mock_abort_command = mk_mock_kick_quiet = false;
+        CHECK(ab_scratch->act_abort == 0xdead0001U && e->mk.spm_runs == 0U &&
+              ab_ctrl->ring.read_idx == ab_ctrl->ring.write_idx);
+        /* the next one stays in the ring: its wait runs out */
+        CHECK(poulsback_mk_exec_spm_segment(&e->mk, true, &act, 1U) == -ETIMEDOUT);
+        CHECK(e->mk.spm_runs == 0U && ab_ctrl->ring.read_idx + 1U == ab_ctrl->ring.write_idx);
+        /* no event acts either */
         writes_before = mmio_writes;
+        counted = *ab_scratch;
+        mk_mock_ta_finished_event(e);
+        mk_mock_r3d_event(e, 0x400010U);
+        mk_mock_twod_complete_event(e);
+        CHECK(mmio_writes == writes_before && !memcmp(&counted, ab_scratch, sizeof(counted)));
         REG(REG_EVENT_STATUS) |= EV_SW_EVENT;
         CHECK(engine_interrupt(EV_SW_EVENT, 0));
         CHECK(e->state == ENGINE_WEDGED && e->error == -ETIMEDOUT &&
@@ -4947,7 +5082,6 @@ static void test_mk_resident(void)
         CHECK(e != NULL && e->mk.ready);
         if (e) {
             static const u32 words[4] = {1U, 2U, 3U, 4U};
-            struct poulsback_mk_quad qbuf[POULSBACK_MK_JOB_MAX_QUADS];
             struct file_parts f;
             struct poulsback_job *j3a, *j3b;
             open_file(e, &f);
@@ -4958,13 +5092,8 @@ static void test_mk_resident(void)
             mk_mock_ta_finished_event(e);
             j3b = job3d(&f, 1);
             j3b->region_array = 1;
-            if (pass == 0U) {
-                j3b->mk_quads = qbuf;
-                CHECK(!poulsback_mk_prebake_ta3d(qbuf, POULSBACK_MK_JOB_MAX_QUADS, j3b->ta,
-                                                 j3b->ta_count, j3b->raster, j3b->raster_count, 0U,
-                                                 &j3b->mk_ta_quads, &j3b->mk_r3d_quads,
-                                                 &j3b->mk_dpm_word_idx, &j3b->mk_host_en_word_idx));
-            }
+            if (pass)
+                j3a->query_mask = 1U; /* no pipe behind a raster with a query */
             usse_busy_reads = 2;
             hold_at_usse_read = true;
             CHECK(engine_sched_run(&e->sched) == 1);
@@ -4995,7 +5124,6 @@ static void test_mk_resident(void)
     e = boot();
     CHECK(e != NULL && e->mk.ready);
     if (e) {
-        struct poulsback_mk_quad qbuf[POULSBACK_MK_JOB_MAX_QUADS];
         struct poulsback_mk_ctrl_page *dc = page_address(e->mk.pages[5]);
         struct poulsback_mk_scratch_page *ds = page_address(e->mk.pages[6]);
         struct file_parts f;
@@ -5011,11 +5139,6 @@ static void test_mk_resident(void)
         mk_mock_ta_finished_event(e);
         j3b = job3d(&f, 1);
         j3b->region_array = 1;
-        j3b->mk_quads = qbuf;
-        CHECK(!poulsback_mk_prebake_ta3d(qbuf, POULSBACK_MK_JOB_MAX_QUADS, j3b->ta, j3b->ta_count,
-                                         j3b->raster, j3b->raster_count, 0U, &j3b->mk_ta_quads,
-                                         &j3b->mk_r3d_quads, &j3b->mk_dpm_word_idx,
-                                         &j3b->mk_host_en_word_idx));
         w = dc->ring.write_idx;
         usse_busy_reads = ~0U;
         CHECK(engine_sched_run(&e->sched) == 1);
@@ -5136,7 +5259,6 @@ static void test_mk_resident(void)
     e = boot();
     CHECK(e != NULL && e->mk.ready);
     if (e) {
-        struct poulsback_mk_quad qbuf[POULSBACK_MK_JOB_MAX_QUADS];
         struct poulsback_mk_ctrl_page *wc = page_address(e->mk.pages[5]);
         struct poulsback_mk_scratch_page *ws = page_address(e->mk.pages[6]);
         const struct sgx535_engine121_action *kick;
@@ -5154,11 +5276,6 @@ static void test_mk_resident(void)
         mk_mock_ta_finished_event(e);
         j3b = job3d(&f, 1);
         j3b->region_array = 1;
-        j3b->mk_quads = qbuf;
-        CHECK(!poulsback_mk_prebake_ta3d(qbuf, POULSBACK_MK_JOB_MAX_QUADS, j3b->ta, j3b->ta_count,
-                                         j3b->raster, j3b->raster_count, 0U, &j3b->mk_ta_quads,
-                                         &j3b->mk_r3d_quads, &j3b->mk_dpm_word_idx,
-                                         &j3b->mk_host_en_word_idx));
         kick = &j3b->ta[j3b->ta_count - 1U];
         act = e->mk.act_submitted;
         w = wc->ring.write_idx;
@@ -5235,20 +5352,7 @@ static void mk_fault_at_init_kick(void)
 }
 
 /* MK bring-up, wake and teardown failures under mk=1 (the shipped default). */
-/* The job chain (CHAIN_TA3D): MK-packed 3D jobs, each with its own quads. */
-static struct poulsback_mk_quad chain_qbuf[8][POULSBACK_MK_JOB_MAX_QUADS];
-static unsigned chain_qnext;
-static struct poulsback_job *chain_job(struct file_parts *f)
-{
-    struct poulsback_job *j = job3d(f, 1);
-    struct poulsback_mk_quad *q = chain_qbuf[chain_qnext++ & 7U];
-    j->mk_quads = q;
-    CHECK(!poulsback_mk_prebake_ta3d(q, POULSBACK_MK_JOB_MAX_QUADS, j->ta, j->ta_count, j->raster,
-                                     j->raster_count, 0U, &j->mk_ta_quads, &j->mk_r3d_quads,
-                                     &j->mk_dpm_word_idx, &j->mk_host_en_word_idx));
-    return j;
-}
-
+/* The job chain (CHAIN_TA3D). */
 static struct poulsback_engine *chain_boot(void)
 {
     struct poulsback_engine *e;
@@ -5322,13 +5426,13 @@ static void chain_pair(struct poulsback_engine *e, struct file_parts *f, struct 
                        struct poulsback_job **j2)
 {
     u32 armed = e->mk.chain_armed;
-    *j1 = chain_job(f);
+    *j1 = job3d(f, 1);
     CHECK(engine_sched_run(&e->sched) == 1);
     /* After an OOM resume the TA starts in start_work (ZLS back first). */
     if (e->start_ta == *j1)
         CHECK(engine_run_work(e->wq) == 1);
     CHECK(e->ta_job == *j1 && e->mk.ta3d_active);
-    *j2 = chain_job(f);
+    *j2 = job3d(f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && e->wait3d[0] == *j2 && (*j2)->chain_id &&
           e->mk.chain_armed == armed + 1U);
 }
@@ -5358,13 +5462,13 @@ static void test_mk_chain_run(void)
     open_file(e, &f);
     chain_pair(e, &f, &j1, &j2);
     /* run_job arms up to the depth: id order, the completion each starts at. */
-    j3 = chain_job(&f);
+    j3 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && j2->chain_id == 1U && j3->chain_id == 2U &&
           j2->chain_wait == 1U && j3->chain_wait == 2U && e->mk.chain_armed == 2U &&
           scratch->chain_q_tail == 2U && scratch->chain_q_head == 0U && j2->dpm != j1->dpm &&
           j3->dpm == j1->dpm);
     /* The chain's depth: the fourth job waits in the engine, not armed. */
-    j4 = chain_job(&f);
+    j4 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && e->wait3d[2] == j4 && !j4->chain_id &&
           e->mk.chain_armed == 2U);
     serials[0] = j1->serial;
@@ -5467,11 +5571,11 @@ static void test_mk_chain_refusals(void)
     }
     open_file(e, &f);
     open_file(e, &g);
-    for (int why = 0; why <= (int)POULSBACK_MK_CHAIN_NO_SIZE; why++) {
+    for (int why = 0; why <= (int)POULSBACK_MK_CHAIN_NO_FULL; why++) {
         struct poulsback_scene *other = NULL;
         struct poulsback_job *c = NULL;
         memcpy(no, e->mk.chain_no, sizeof(no));
-        j1 = chain_job(&f);
+        j1 = job3d(&f, 1);
         CHECK(engine_sched_run(&e->sched) == 1 && e->ta_job == j1);
         if (why == POULSBACK_MK_CHAIN_NO_SPLIT)
             j1->ta_split = true;
@@ -5482,25 +5586,21 @@ static void test_mk_chain_refusals(void)
         if (why == POULSBACK_MK_CHAIN_NO_FULL)
             e->mk.act_submitted += 3U;
         if (why == POULSBACK_MK_CHAIN_NO_VM) {
-            j2 = chain_job(&g);
-        } else if (why == POULSBACK_MK_CHAIN_NO_BIG) {
-            j2 = job3d(&f, 1);
+            j2 = job3d(&g, 1);
         } else if (why == POULSBACK_MK_CHAIN_NO_ROOT) {
             other = poulsback_scene_create(f.vm);
             CHECK(!IS_ERR(other));
             kref_put(&f.scene->ref, NULL);
-            j2 = chain_job(&f);
+            j2 = job3d(&f, 1);
             kref_put(&j2->scene->ref, NULL);
             kref_get(&other->ref);
             j2->scene = other;
             kref_get(&f.scene->ref);
         } else {
-            j2 = chain_job(&f);
+            j2 = job3d(&f, 1);
         }
         if (why == POULSBACK_MK_CHAIN_NO_DEP)
             j2->chain_dep = true;
-        if (why == POULSBACK_MK_CHAIN_NO_SIZE)
-            j2->mk_ta_quads += POULSBACK_MK_ACT_MAX;
         if (why == POULSBACK_MK_CHAIN_NO_2D) {
             c = release_watch = job2d(&f, 16, 2);
             release_watch_signaled = false;
@@ -5509,8 +5609,6 @@ static void test_mk_chain_refusals(void)
         CHECK(engine_sched_run(&e->sched) == 1);
         if (why == POULSBACK_MK_CHAIN_NO_FULL)
             e->mk.act_submitted -= 3U;
-        if (why == POULSBACK_MK_CHAIN_NO_SIZE)
-            j2->mk_ta_quads -= POULSBACK_MK_ACT_MAX;
         CHECK(!j2->chain_id && e->wait3d[0] == j2 && e->mk.chain_no[why] == no[why] + 1U);
         for (int o = 0; o < (int)POULSBACK_MK_CHAIN_NO_REASONS; o++)
             CHECK(o == why || e->mk.chain_no[o] == no[o]);
@@ -5550,7 +5648,7 @@ static void test_mk_chain_declines(void)
         u32 canceled = e->mk.act_canceled, dropped = scratch->chain_dropped;
         u32 started = scratch->chain_started, armed;
         chain_pair(e, &f, &j1, &j2);
-        j3 = chain_job(&f);
+        j3 = job3d(&f, 1);
         CHECK(engine_sched_run(&e->sched) == 1 && j3->chain_id);
         chain_ta_end(e);
         if (state)
@@ -5600,7 +5698,7 @@ static void test_mk_chain_oom(void)
     /* OOM on k: j2's entry in the FIFO, j3's command not yet run by the MK. */
     chain_pair(e, &f, &j1, &j2);
     mk_mock_stall = true;
-    j3 = chain_job(&f);
+    j3 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && j3->chain_id == 2U && scratch->chain_q_tail == 1U);
     CHECK(engine_interrupt(EV_OOM_MT, 0));
     CHECK(!j2->chain_id && !j3->chain_id && e->mk.chain_cancels == 1U && ctrl->chain_gen == 1U &&
@@ -5624,7 +5722,7 @@ static void test_mk_chain_oom(void)
     CHECK(scratch->chain_started == 1U && !e->zls_raised);
     /* OOM on k + 1: j2 chained and running its TA, j3 armed behind it. */
     chain_pair(e, &f, &j1, &j2);
-    j3 = chain_job(&f);
+    j3 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && j3->chain_id);
     chain_ta_end(e);
     mk_mock_r3d_event(e, 0x400010U);
@@ -5667,13 +5765,13 @@ static void test_mk_chain_late(void)
     for (int mode = 0; mode < 5; mode++) {
         u32 sw, late = scratch->chain_late, started = scratch->chain_started;
         u32 gpu = e->mk.chain_no[POULSBACK_MK_CHAIN_NO_GPU];
-        j1 = chain_job(&f);
+        j1 = job3d(&f, 1);
         CHECK(engine_sched_run(&e->sched) == 1);
         if (e->start_ta == j1)
             CHECK(engine_run_work(e->wq) == 1);
         CHECK(e->ta_job == j1);
         mk_mock_stall = true;
-        j2 = chain_job(&f);
+        j2 = job3d(&f, 1);
         CHECK(engine_sched_run(&e->sched) == 1 && j2->chain_id && e->mk.chain_armed);
         chain_ta_end(e);
         mk_mock_r3d_event(e, 0x400010U);
@@ -5687,7 +5785,7 @@ static void test_mk_chain_late(void)
                   e->state == ENGINE_READY);
         }
         /* A job arriving now finds no single job on the GPU: counted. */
-        j3 = chain_job(&f);
+        j3 = job3d(&f, 1);
         CHECK(engine_sched_run(&e->sched) == 1 && !j3->chain_id &&
               e->mk.chain_no[POULSBACK_MK_CHAIN_NO_GPU] == gpu + 1U);
         if (mode == 4) {
@@ -5801,13 +5899,13 @@ static void test_mk_chain_late_retired(void)
     }
     scratch = page_address(e->mk.pages[6]);
     open_file(e, &f);
-    j1 = chain_job(&f);
+    j1 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1);
     if (e->start_ta == j1)
         CHECK(engine_run_work(e->wq) == 1);
     CHECK(e->ta_job == j1);
     mk_mock_stall = true;
-    j2 = chain_job(&f);
+    j2 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && j2->chain_id && e->mk.chain_armed);
     chain_ta_end(e);
     mk_mock_r3d_event(e, 0x400010U);
@@ -5843,11 +5941,11 @@ static void test_mk_chain_full(void)
     }
     scratch = page_address(e->mk.pages[6]);
     open_file(e, &f);
-    j1 = chain_job(&f);
+    j1 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && e->ta_job == j1);
     mk_mock_stall = true;
-    j2 = chain_job(&f);
-    j3 = chain_job(&f);
+    j2 = job3d(&f, 1);
+    j3 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 2 && j2->chain_id == 1U && j3->chain_id == 2U);
     /* j1's hand-off frees its action slot: four for the chain. */
     chain_ta_end(e);
@@ -6022,7 +6120,7 @@ static void test_mk_chain_2d(void)
     z = job2d(&f, 0, 0);
     CHECK(engine_sched_run(&e->sched2d) == 1 && !dma_fence_is_signaled(z->done) &&
           e->wait2d[0] == c && !e->wait2d[1]);
-    j3 = chain_job(&f);
+    j3 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && !j3->chain_id &&
           e->mk.chain_no[POULSBACK_MK_CHAIN_NO_2D] == 1U);
     chain_ta_end(e);
@@ -6071,7 +6169,7 @@ static struct file_parts *chain_window_f;
 static struct poulsback_job *chain_window_j2;
 static void chain_window_3d_thread(void)
 {
-    chain_window_j2 = chain_job(chain_window_f);
+    chain_window_j2 = job3d(chain_window_f, 1);
     CHECK(engine_sched_run(&chain_window_e->sched) == 1);
     /* k's raster ends before the 2D job reaches the MK */
     mk_mock_r3d_event(chain_window_e, 0x400010U);
@@ -6092,7 +6190,7 @@ static void test_mk_chain_2d_window(void)
     }
     scratch = page_address(e->mk.pages[6]);
     open_file(e, &f);
-    j1 = chain_job(&f);
+    j1 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && e->ta_job == j1);
     chain_ta_end(e); /* j1's raster runs */
     no2d = e->mk.chain_no[POULSBACK_MK_CHAIN_NO_2D];
@@ -6132,7 +6230,7 @@ static void chain_gap_3d_thread(void *address)
     if (!chain_gap_ta || address != page_address(chain_gap_ta->scene->pages[0]))
         return;
     chain_gap_ta = NULL;
-    chain_window_j2 = chain_job(chain_window_f);
+    chain_window_j2 = job3d(chain_window_f, 1);
     CHECK(engine_sched_run(&chain_window_e->sched) == 1 && !chain_window_j2->chain_id);
     mk_mock_r3d_event(chain_window_e, 0x400010U);
 }
@@ -6153,13 +6251,13 @@ static void test_mk_chain_ta_gap(void)
     }
     scratch = page_address(e->mk.pages[6]);
     open_file(e, &f);
-    j1 = chain_job(&f);
+    j1 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && e->ta_job == j1);
     /* j2 on a scene of unknown root: refused (root), its TA the host's */
     other = poulsback_scene_create(f.vm);
     CHECK(!IS_ERR(other));
     kref_put(&f.scene->ref, NULL);
-    j2 = chain_job(&f);
+    j2 = job3d(&f, 1);
     kref_put(&j2->scene->ref, NULL);
     kref_get(&other->ref);
     j2->scene = other;
@@ -6225,7 +6323,7 @@ static void chain_busy_3d_thread(struct mutex *m)
         return;
     chain_busy_x = NULL;
     chain_busy_fill_slots(e); /* one action slot left */
-    chain_window_j2 = chain_job(chain_window_f);
+    chain_window_j2 = job3d(chain_window_f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && !chain_window_j2->chain_id);
 }
 
@@ -6246,7 +6344,7 @@ static void test_mk_chain_enqueue_busy(void)
     chain_window_f = &f;
     chain_window_j2 = NULL;
     gpu = e->mk.chain_no[POULSBACK_MK_CHAIN_NO_GPU];
-    x = chain_busy_x = chain_job(&f);
+    x = chain_busy_x = job3d(&f, 1);
     mock_mutex_hook = chain_busy_3d_thread;
     CHECK(engine_sched_run(&e->sched) == 1);
     mock_mutex_hook = NULL;
@@ -6287,7 +6385,7 @@ static struct {
 
 static struct poulsback_job *sweep_job(int which)
 {
-    struct poulsback_job *j = chain_job(sweep.f);
+    struct poulsback_job *j = job3d(sweep.f, 1);
     if (which == sweep.other_on) {
         kref_put(&j->scene->ref, NULL);
         kref_get(&sweep.other->ref);
@@ -6390,7 +6488,7 @@ static void sweep_one(void)
     mmio_n = 0; /* the log holds one run */
     memset(sweep.j3d, 0, sizeof(sweep.j3d));
     release_watch_signaled = false;
-    k = sweep.j3d[0] = chain_job(sweep.f);
+    k = sweep.j3d[0] = job3d(sweep.f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && e->ta_job == k);
     chain_ta_end(e); /* k's raster runs */
     resume_timeout_hook = sweep.gap == 1 || sweep.gap == 3 ? sweep_gap2d : NULL;
@@ -6646,18 +6744,15 @@ static bool scene_holds(const struct poulsback_scene *scene, u32 box)
 }
 
 /* A raster-only job as SUBMIT builds it from job3d's programs: no TA, a
- * raster that frees no DPM pages and reads the scene's raster-only array. */
+ * raster that frees no DPM pages. */
 static struct poulsback_job *job_ro(struct file_parts *f)
 {
     struct poulsback_job *job = job3d(f, 1);
     job->raster_only = true;
     job->ta_count = job->clear_count = 0;
-    for (u32 i = 0; i < job->raster_count; i++) {
+    for (u32 i = 0; i < job->raster_count; i++)
         if (job->raster[i].offset == 0x63c)
             job->raster[i].value = 0;
-        if (job->raster[i].offset == 0x408)
-            job->raster[i].value = poulsback_scene_empty_regions(f->scene);
-    }
     return job;
 }
 
@@ -6690,7 +6785,7 @@ static void test_raster_only(void)
     CHECK(find_write((int)from, REG_BIF_BASE0, poulsback_vm_directory(f.vm)) >= 0 &&
           writes_to(from, REG_DPM_CONTEXT_ID) == 0 && find_write((int)from, 0x63c, 0) >= 0 &&
           find_write((int)from, 0x63c, 3) < 0 &&
-          find_write((int)from, 0x408, poulsback_scene_empty_regions(f.scene)) >= 0 &&
+          find_write((int)from, 0x408, (u32)f.scene->node.start + f.scene->empty_offset) >= 0 &&
           mmio_log[last_write()].offset == 0x428 && REG(REG_BIF_BANK0) == 0xf0f0fU);
     /* 64 x 64: 4 x 4 tiles in rows, the last LASTREGION */
     CHECK(rgn[0] == 0x08000000u && rgn[3] == 0x08020000u && rgn[12] == 0x08000002u &&
@@ -6934,9 +7029,9 @@ static void test_raster_queue(void)
 }
 
 /* The raster queue's other paths (poulsback_overlap.h), with mk on or off:
- * - a TA job queued behind a raster-only raster keeps the next TA waiting, so
- *   its raster (DALLOC, the ISP reset) starts with no TA running; a TA that
- *   samples textures waits for every raster ahead;
+ * - a TA job behind a raster-only raster (queued by the host, or its Phase 2 waiting in the
+ *   MK) keeps the next TA waiting, so its raster (DALLOC, the ISP reset) starts with no TA
+ *   running; a TA that samples textures waits for every raster ahead;
  * - a TA out of memory beside a TA job's raster with raster-only jobs queued
  *   behind it restarts at that raster's end only; its second out of memory,
  *   with only raster-only rasters left, drains them, then resumes;
@@ -6964,13 +7059,16 @@ static void test_raster_queue_paths(void)
     CHECK(e->raster_job == r1 && e->ta_job == t1);
     raise(EV_TA_FINISHED);
     engine_run_work(NULL);
-    CHECK(e->ready3d[0] == t1 && !e->ta_job && e->raster_job == r1);
+    CHECK((mk ? e->ta_job == t1 && e->mk.ta3d_active && !e->ready3d[0]
+              : e->ready3d[0] == t1 && !e->ta_job) &&
+          e->raster_job == r1);
     t2 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && e->wait3d[0] == t2 && !e->start_ta);
     /* R1 ends: T1's raster (its DALLOC and ISP reset, no TA running), then T2's TA */
     from = mmio_n;
     raise(EV_PIXELBE_END);
-    CHECK(e->start_raster == t1 && e->start_ta == t2);
+    CHECK((mk ? e->raster_job == t1 && !e->start_raster : e->start_raster == t1) &&
+          e->start_ta == t2);
     engine_run_work(NULL);
     CHECK(e->raster_job == t1 && e->ta_job == t2 && !e->ro_beside_ta);
     CHECK(find_write((int)from, REG_DPM_CONTEXT_ID,
@@ -6985,7 +7083,7 @@ static void test_raster_queue_paths(void)
      * deferred to T1's end (not R2's or R3's) */
     raise(EV_TA_FINISHED);
     engine_run_work(NULL);
-    CHECK(e->ready3d[0] == t2);
+    CHECK(mk ? e->ta_job == t2 && e->mk.ta3d_active : e->ready3d[0] == t2);
     raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
     engine_run_work(NULL);
     CHECK(e->raster_job == t2 && !e->ta_job);
@@ -7121,7 +7219,7 @@ static void test_mk_chain_raster_only(void)
         return;
     }
     open_file(e, &f);
-    j1 = chain_job(&f);
+    j1 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && e->ta_job == j1 && e->mk.ta3d_active);
     for (unsigned i = 0; i < POULSBACK_MK_CHAIN_NO_REASONS; i++)
         refused += e->mk.chain_no[i];
@@ -7144,6 +7242,70 @@ static void with_mk(void (*scenario)(void))
     scenario();
     mk = false;
     mk_kick_hook = NULL;
+}
+
+/* A split scene's own raster beside a 2D job that holds the microkernel (its feed waits for room at
+ * the 2D port and serves no kick meanwhile, for longer than any wait of the host): the raster starts
+ * all the same and both jobs end. The 2D job waited for the TA's end (pass 0) or arrived between
+ * that and the raster's start (pass 1). In pass 2 the raster is first, while the 2D job is due but
+ * not started: it could still get into the ring ahead, so the microkernel is not asked either. */
+static void test_split_final_beside_2d(void)
+{
+    for (unsigned pass = 0; pass < 3; pass++) {
+        unsigned pages = mock_pages_live, heap = heap_live, from, timeouts;
+        u32 runs;
+        struct poulsback_engine *e = boot();
+        struct poulsback_mk_scratch_page *scratch;
+        struct poulsback_job *a, *b;
+        struct file_parts f;
+        CHECK(e != NULL && e->mk.ready);
+        if (!e)
+            return;
+        scratch = page_address(e->mk.pages[6]);
+        open_file(e, &f);
+        a = job_split(&f, 1);
+        b = job2d(&f, POULSBACK_MK_TWOD_MAX_WORDS, 2);
+        engine_sched_run(&e->sched);
+        engine_run_work(NULL);
+        split_oom(e, 2);
+        raise(EV_TA_TERMINATE);
+        engine_run_work(NULL);
+        REG(REG_DPM_PAGE_STATUS) = (ENGINE_ZLS_BASE - 1U) << 16;
+        split_render_end();
+        CHECK(e->ta_job == a && a->partials == 1 && e->state == ENGINE_READY);
+        if (pass != 1)
+            CHECK(engine_sched_run(&e->sched2d) == 1 && e->wait2d[0] == b);
+        raise(EV_TA_FINISHED);
+        CHECK(flush_work(&e->ta_end_work) && e->start_raster == a);
+        if (pass == 1)
+            CHECK(engine_sched_run(&e->sched2d) == 1);
+        if (pass != 2) {
+            engine_run_work(e->wq2d);
+            CHECK(e->job2d == b && e->mk.twod_active && scratch->twod_jobs == 1U);
+            mk_mock_stall = true;
+        }
+        runs = e->mk.spm_runs;
+        timeouts = mock_wait_timeouts;
+        from = mmio_n;
+        CHECK(pass != 2 || (e->start2d == b && !e->job2d));
+        engine_run_work(e->wq);
+        CHECK(mock_wait_timeouts == timeouts && e->state == ENGINE_READY && e->raster_job == a &&
+              runs && e->mk.spm_runs == runs);
+        CHECK(writes_to(from, 0x428) == 1 && REG(REG_PARTIAL_RENDER) == 0 &&
+              REG(0x484) == SPLIT_STORE && REG(0x4c4) == SPLIT_CONTINUATION);
+        mk_mock_stall = false;
+        if (pass == 2)
+            engine_run_work(e->wq2d);
+
+        split_render_end();
+        CHECK(dma_fence_is_signaled(a->done) && !a->done->error && e->job2d == b);
+        REG(REG_TWOD_BLIT_STATUS) = scratch->twod_target;
+        raise(EV_TWOD_COMPLETE);
+        CHECK(dma_fence_is_signaled(b->done) && !b->done->error && !e->job2d);
+        CHECK(engine_sched_done(&e->sched) == 1 && engine_sched_done(&e->sched2d) == 1);
+        close_file(&f);
+        unload_clean(pages, heap);
+    }
 }
 
 /* A program's host write actions (SET_BITS, CLEAR_BITS, an
@@ -7799,28 +7961,6 @@ static void test_spm_links_after_hold(void)
         close_file(&f);
         reboot(NULL);
     }
-}
-
-/* A bring-up lost before its work items exist (the claim refused other than
- * by a closed source) sleeps without cancelling them. */
-static void test_sleep_early_bringup_failure(void)
-{
-    unsigned pages = mock_pages_live, cancels = engine_uninitialized_cancels;
-    struct poulsback_engine *e;
-    engine_claim_error = -ENODEV;
-    CHECK(!boot());
-    engine_claim_error = 0;
-    e = engine;
-    CHECK(e && e->state == ENGINE_WEDGED);
-    CHECK(poulsback_engine_sleep_prepare(dev) == -EBUSY);
-    poulsback_engine_sleep_complete(dev);
-    CHECK(engine_uninitialized_cancels == cancels);
-    engine = NULL;
-    engine_free_memory(e);
-    kfree(e);
-    vm_frozen = false;
-    gem_module.refs = 0;
-    CHECK(mock_pages_live == pages);
 }
 
 static struct poulsback_engine *park_race_engine;
@@ -8579,28 +8719,44 @@ out:
 }
 
 /* A quiesce at its limit puts a loss in HOLD before the queued recovery runs: the recovery does
- * nothing, without a warning. */
-static void test_recover_after_hold(void)
+ * nothing, without a warning, and wakes a job that waits for it (pass 1), which is refused. */
+static void hold_instead(void)
 {
-    struct poulsback_engine *e = recover_boot();
-    struct file_parts f;
-    unsigned warnings = mock_warnings;
-    unsigned long irq;
-    CHECK(e != NULL);
-    if (!e)
-        goto out;
-    open_file(e, &f);
-    recover_lose(e, &f);
-    CHECK(e->state == ENGINE_RECOVERING);
-    irq = sgx535_engine_irq_lock();
+    struct poulsback_engine *e = READ_ONCE(engine);
+    unsigned long irq = sgx535_engine_irq_lock();
     engine_hold_all_locked(e, -ETIMEDOUT);
     sgx535_engine_irq_unlock(irq);
-    engine_run_work(NULL);
-    CHECK(e->state == ENGINE_WEDGED && !e->recoveries && mock_warnings == warnings);
-    done_both(e);
-    close_file(&f);
-out:
-    recover_done();
+}
+static void test_recover_after_hold(void)
+{
+    for (unsigned pass = 0; pass < 2; pass++) {
+        struct poulsback_engine *e = recover_boot();
+        struct poulsback_job *waits = NULL;
+        struct file_parts f, g;
+        unsigned warnings = mock_warnings;
+        CHECK(e != NULL);
+        if (!e)
+            goto out;
+        open_file(e, &f);
+        open_file(e, &g);
+        recover_lose(e, &f);
+        CHECK(e->state == ENGINE_RECOVERING);
+        if (pass) {
+            waits = job3d(&g, 1);
+            mock_wait_hook = hold_instead;
+            engine_sched_run(&e->sched);
+            CHECK(!mock_wait_hook && !engine_queued(system_dfl_wq) && !waits->done);
+        } else {
+            hold_instead();
+        }
+        engine_run_work(NULL);
+        CHECK(e->state == ENGINE_WEDGED && !e->recoveries && mock_warnings == warnings);
+        done_both(e);
+        close_file(&g);
+        close_file(&f);
+    out:
+        recover_done();
+    }
 }
 
 /* A job of a held address space takes no slot and has no completion: its arrival cancelled the
@@ -8926,8 +9082,10 @@ static bool recover_blocks(struct poulsback_engine *e)
 }
 
 /* A loss while run_job's tail (registers and MK words outside the lock, on an engine it
- * saw ready) runs: the recovery waits for the tail before its reset. */
+ * saw ready) runs: the recovery waits for the tail before its reset, and the tail's end wakes
+ * it. */
 static bool tail_blocked;
+static unsigned tail_wakes;
 static void tail_loss(void)
 {
     struct poulsback_engine *e = READ_ONCE(engine);
@@ -8939,6 +9097,7 @@ static void tail_loss(void)
     model_bif_hold();
     CHECK(e->state == ENGINE_RECOVERING && e->tails == 1);
     tail_blocked = recover_blocks(e);
+    tail_wakes = e->recover_wait.wakes;
 }
 static void test_recover_waits_tail(void)
 {
@@ -8955,6 +9114,7 @@ static void test_recover_waits_tail(void)
     CHECK(engine_sched_run(&e->sched2d) == 1);
     mock_irq_lock_hook = NULL;
     CHECK(tail_blocked && !e->tails && e->state == ENGINE_RECOVERING);
+    CHECK(e->recover_wait.wakes == tail_wakes + 1);
     engine_run_work(NULL);
     CHECK(e->state == ENGINE_READY && e->recoveries == 1);
     done_both(e);
@@ -9391,7 +9551,7 @@ static u64 drain_start(struct poulsback_engine *e, struct file_parts *f, const u
 {
     for (unsigned i = 0; i < n; i++) {
         bool twod = ms[i] & DRAIN_TWOD;
-        jobs[i] = twod ? job2d(f, 8, 1) : mk ? chain_job(f) : job3d(f, 1);
+        jobs[i] = twod ? job2d(f, 8, 1) : job3d(f, 1);
         CHECK(engine_sched_run(twod ? &e->sched2d : &e->sched) == 1);
         engine_run_work(NULL);
         drain_ms[i] = ms[i];
@@ -10437,6 +10597,7 @@ int main(void)
     with_mk(test_find_reissue);
     with_mk(test_split_whole);
     with_mk(test_split_partial);
+    with_mk(test_split_final_beside_2d);
     with_mk(test_split_mte_page);
     with_mk(test_split_whole_loss);
     with_mk(test_oom_work_after_hold);
@@ -10447,7 +10608,6 @@ int main(void)
     test_pds_one_writer();
     with_mk(test_pds_one_writer);
     with_mk(test_root_clear);
-    test_sleep_early_bringup_failure();
     test_sleep_park_race();
     test_sleep_slotless_dispatch();
     test_system_sleep();

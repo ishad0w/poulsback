@@ -57,7 +57,7 @@ static uint32_t fake_read(void *ctx, uint32_t reg)
         }
     for (i = 0; i < NREGS; ++i)
         if (table[i].reg == reg)
-            return table[i].want | (reg == 0x0694u ? 1u : 0u); /* invalidate bit: masked */
+            return table[i].want | (reg == 0x0694u ? 1u : 0u); /* page offset: masked */
     assert(0);
     return 0;
 }

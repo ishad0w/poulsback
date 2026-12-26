@@ -1,9 +1,8 @@
 # msvdx-video black-box vectors
 
-Data only. Each vector records one call's inputs and the observable result of the
-project's earlier implementation, since replaced: the status class and the output bytes
-or fields. An implementation passes when it gives the same result for every line. The
-rules behind the vectors are the local [video protocol contract](../../../docs/internals/video/protocol.md).
+Data only. Each vector records one call's inputs and its observable result: the status
+class and the output bytes or fields. An implementation passes when it gives the same
+result for every line. The rules behind the vectors are the local [video protocol contract](../../../docs/internals/video/protocol.md).
 
 `MANIFEST.sha256` pins the versioned reference files. The CPU checks read these
 files directly; neither checking nor consuming them requires a generator.
@@ -13,13 +12,13 @@ files directly; neither checking nor consuming them requires a generator.
 | File | Vectors | Operation |
 | --- | ---: | --- |
 | `message-size.txt` | 256 | envelope size for every ID |
-| `message-encode.txt` | 727 | fields → envelope bytes |
-| `message-decode.txt` | 1,013 | envelope bytes → fields |
-| `stream-patch.txt` | 53 | write PTD and fence into whole render envelopes |
+| `message-encode.txt` | 696 | fields → envelope bytes |
+| `message-decode.txt` | 925 | envelope bytes → fields |
+| `stream-patch.txt` | 26 | write PTD, context and fence into whole render envelopes |
 | `ring-grid.txt` | 10,000 | one render envelope at every read/write index pair |
 | `ring-plan.txt` | 512 | complete ring plans and every ring refusal |
 | `ring-sequence.txt` | 92 | chained submissions with the ring contents after each |
-| **total** | **12,653** | |
+| **total** | **12,507** | |
 
 ## Line grammar
 
@@ -62,12 +61,11 @@ bytes after it are untouched. Field keys by ID:
 | --- | --- |
 | `0x81` render | `bsize` (low 12 bits of the halfword at byte 2), `bsize_hi` (bits 15:12 of it, kept in place), `ptd`, `lldma`, `ctx`, `fence`, `mode`, `mb_first`, `mb_last`, `flags` |
 | `0xc0` completed | `hdr` (halfword at byte 2), `fence`, `flags` |
-| `0xc2` deblock required | `hdr`, `ctx` |
 | `0xc5` failed, `0xc7` panic | `flags16`, `fence`, `irq` |
 
 `decode dir [null] in` → `status [id <fields>]`.
 
-`patch ptd fence invalidate in` → `out`; `in` is whole render envelopes (the
+`patch ptd ctx fence in` → `out`; `in` is whole render envelopes (the
 validator's output), so there is no refusal.
 
 `grid r w` (with the preceding `@packet`) → `status [pad count final]`.

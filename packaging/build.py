@@ -215,7 +215,9 @@ def build_xlibre(options, target, lock, output, receipt):
             "/out/xlibre-sources",
             "/out/xlibre",
             str(options.jobs),
-            XLIBRE_SUID_WRAPPER[target["format"]],
+            "--libexecdir=libexec",
+            "-Dsystemd_logind=false",
+            f"-Dsuid_wrapper={XLIBRE_SUID_WRAPPER[target['format']]}",
         ]
     else:
         image = target["image"]
@@ -291,24 +293,16 @@ def build_graphics(options, target, pin, driver, output, receipt):
         "graphics-build.log",
         env=("XLIBRE_PKG_CONFIG_PATH=/out/xlibre/sdk/usr/lib/pkgconfig",),
     )
-    mesh = {
-        "driver_commit": receipt["commit"],
-        "mesa": {
-            **pin,
-            "source": mesa_archive,
-            "version": mesa_version,
-            "graphics_image": target.get("graphics_image", target["image"]),
-            "layout": target.get("mesa_layout", "glvnd"),
-        },
+    mesa_inputs = {
+        **pin,
+        "source": mesa_archive,
+        "version": mesa_version,
+        "graphics_image": target.get("graphics_image", target["image"]),
+        "layout": target.get("mesa_layout", "glvnd"),
     }
-    mesa.write_receipt(graphics, mesh)
-    artifact_receipts = [
-        ("ddx", "build-ddx", "poulsback_drv.so"),
-        ("ddx-xlibre", "build-ddx-xlibre", "poulsback_drv.so"),
-        ("va", "build-va-package", "poulsback_drv_video.so"),
-    ]
-    for directory, tool, name in artifact_receipts:
-        mesa.write_artifact_receipt(graphics / directory, receipt["commit"], tool, name)
+    mesa.write_receipt(graphics / "mesa", receipt["commit"], mesa_inputs=mesa_inputs)
+    for directory in ("ddx", "ddx-xlibre", "va"):
+        mesa.write_receipt(graphics / directory, receipt["commit"])
     with tarfile.open(output / "graphics-corresponding-source.tar", "x") as bundle:
         bundle.add(protocols, arcname=protocols.name, filter=unowned)
         bundle.add(source, arcname=source.name, filter=unowned)

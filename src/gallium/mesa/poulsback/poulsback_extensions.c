@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* gl-extensions.json has the evidence, and tests/project/test_gl_extensions.py compares the two. An
+/* gl-extensions.json says why; tests/test_extensions.c compares it with what a context lists. An
  * override cannot hide a name that Mesa enables for every driver; a name that shares its enable
  * with an advertised one is kept. */
 static const char poulsback_hidden_gl_extensions[] =

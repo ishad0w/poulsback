@@ -1,0 +1,15 @@
+Description: Backport by Alex <alex@kmn.io>: loading an ARB vertex program object again forgets the copy of the old program it frees, so that the new one is stored and nothing is freed twice.
+Forwarded: not-needed
+From: Jon Koops <jonkoops@gmail.com>
+Origin: backport, https://gitlab.freedesktop.org/mesa/mesa/-/commit/a2bb9fb2b3e2ded61623912bd0f4e36f92e677d1
+--- a/src/mesa/state_tracker/st_program.c
++++ b/src/mesa/state_tracker/st_program.c
+@@ -618,6 +618,8 @@
+       prog->serialized_nir = NULL;
+    }
+    free(prog->base_serialized_nir);
++   prog->base_serialized_nir = NULL;
++   prog->base_serialized_nir_size = 0;
+ 
+    prog->state.type = PIPE_SHADER_IR_NIR;
+    if (prog->arb.Instructions)

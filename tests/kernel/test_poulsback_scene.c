@@ -203,8 +203,7 @@ int main(void)
                                         {0x08020002u, 0, 0}, {0x88040002u, 0, 0}};
         const u32 *words = (const u32 *)page_address(scene->pages[empty / PAGE_SIZE]);
         CHECK(scene->empty_offset == empty && scene->empty_end == empty &&
-              !empty_holds(scene, 0x10001u) &&
-              poulsback_scene_empty_regions(scene) == scene->node.start + empty);
+              !empty_holds(scene, 0x10001u));
         CHECK(empty_write(scene, 40, 20) == empty); /* 3 x 2 tiles */
         CHECK(!memcmp(words, small, sizeof(small)) && !words[18]);
         ((u32 *)words)[1] = 0xdeadbeefu;

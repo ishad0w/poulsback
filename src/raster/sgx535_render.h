@@ -50,10 +50,10 @@ struct sgx535_render_ir {
     struct sgx535_fs_instruction instruction[SGX535_RENDER_MAX_IR];
     uint32_t count;
     struct sgx535_fs_key key;
-    struct sgx535_fs_epilogue_key epilogue;
 };
 
-/* Refuses an unsupported key with SGX535_FS_ERR_ARGUMENT and leaves the output unchanged. */
+/* The body of KEY's program: composition and target format are the epilogue the caller links to it.
+ * Refuses an unsupported key with SGX535_FS_ERR_ARGUMENT and leaves the output unchanged. */
 int sgx535_render_ir(const struct sgx535_render_key *, struct sgx535_render_ir *);
 
 /* Whether a WIDTH x HEIGHT footprint read untransformed at texel (X, Y) stays inside the operand.

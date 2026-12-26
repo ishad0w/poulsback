@@ -9,16 +9,12 @@
 /* The three texture words (DOUTT0-2) a pixel PDS issue or a dependent smp's SA triple carries, for
  * a texture stored as sgx535_texture_layout says and a sampler
  * (docs/hardware/3d.md#texture-memory). The words follow EMGD's where EMGD follows GL; where it
- * departs, GL: filtered GL_CLAMP is OGLCLAMP, and the LOD clamp counts from the first level
- * sampled. */
+ * departs, GL: the LOD clamp counts from the first level sampled. */
 
 enum sgx535_texture_wrap {
     SGX535_WRAP_REPEAT,
     SGX535_WRAP_MIRRORED_REPEAT,
-    SGX535_WRAP_CLAMP_TO_EDGE,
-    SGX535_WRAP_CLAMP, /* GL_CLAMP: CLAMP_TO_EDGE under NEAREST; filtered, the
-                        * border colour blends in at the edge (a border axis) */
-    SGX535_WRAP_CLAMP_TO_BORDER
+    SGX535_WRAP_CLAMP_TO_EDGE
 };
 enum sgx535_texture_filter { SGX535_FILTER_NEAREST, SGX535_FILTER_LINEAR };
 enum sgx535_texture_mip_filter { SGX535_MIP_NONE, SGX535_MIP_NEAREST, SGX535_MIP_LINEAR };
@@ -46,18 +42,16 @@ static inline uint32_t sgx535_texture_word0_level0(uint32_t word0)
     return word0 & ~(UINT32_C(1) << 27 | UINT32_C(0xf) << 17 | UINT32_C(0x1f) << 9);
 }
 
-/* DOUTT0-2 for a texture whose storage starts at ADDRESS (its GPU byte address, 4-byte aligned);
- * with a border axis (CLAMP_TO_BORDER, filtered GL_CLAMP), DOUTT2 names the border area's start.
+/* DOUTT0-2 for a texture whose storage starts at ADDRESS (its GPU byte address, 4-byte aligned).
  * The 1x1 last level of a U8 chain whose largest side is its own (2D: not square) has the words of
  * a 1x1 B8G8R8A8 texture whose R byte is the texel (docs/hardware/3d.md#texture-memory); word 1
  * names that format.
  *
  * Refused: a level or plane the layout lacks, a cube from a level above 0, a stride texture over
- * several levels (a stride surface is one level; USE picks it), a border axis on a layout without a
- * border area (border_bytes 0), MIRRORED_REPEAT beside a border axis, anisotropy above 16, an sRGB
- * view of that last level (SL8: not covered). An explicit-pitch layout
- * (sgx535_texture_layout_pitched) carries its pitch in DOUTT0 in place of the address modes;
- * refused there: any wrap but CLAMP_TO_EDGE on s or t (GL_CLAMP under NEAREST counts as it). */
+ * several levels (a stride surface is one level; USE picks it), anisotropy above 16, an sRGB view
+ * of that last level (SL8: not covered). An explicit-pitch layout (sgx535_texture_layout_pitched)
+ * carries its pitch in DOUTT0 in place of the address modes; refused there: any wrap but
+ * CLAMP_TO_EDGE on s or t. */
 enum sgx535_texture_status sgx535_texture_words(const struct sgx535_texture_layout *layout,
                                                 const struct sgx535_texture_sampler *sampler,
                                                 const struct sgx535_texture_view *view,

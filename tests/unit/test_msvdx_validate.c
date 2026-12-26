@@ -968,6 +968,13 @@ static void test_bo_host_int_and_lldma_attacks(void)
                 MSVDX_RENDER_FLAG_HOST_INT);
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) != MSVDX_OK);
 
+    /* A render flag outside the known set is rejected; without it the job passes. */
+    fixture_init(&f);
+    cnt = build_mpeg2_valid(&f, 1u);
+    CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) == MSVDX_OK);
+    store32(f.cmd + MSG_OFF + 28u, load32(f.cmd + MSG_OFF + 28u) | 0x00000004u);
+    CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) != MSVDX_OK);
+
     /* Read-only surface BO used as recon target is rejected. */
     fixture_init(&f);
     cnt = build_mpeg2_valid(&f, 1u);

@@ -208,7 +208,8 @@ systemd-inhibit --list
 
 [When suspend is refused](limits.md#when-suspend-is-refused) explains each reason. After a GPU
 or video error a reboot restores suspend. On Oak Trail boards other than the Fujitsu Q550/C
-suspend is unqualified: [report how it goes](#system-sleep-on-oak-trail).
+suspend is unqualified, and off where the driver does not support the board's power ports or memory
+layout: [report how it goes](#system-sleep-on-oak-trail).
 
 ## Harmless warnings
 
@@ -322,20 +323,23 @@ Take the link out of `/var/service` to keep it off until fixed.
 Suspend to RAM is qualified on the
 [Fujitsu STYLISTIC Q550](../devices/tablets/fujitsu-stylistic-q550.md#sleep-and-power). Every other
 Oak Trail board (GMA 600, `8086:4100` to `8086:4107`) has it enabled but unqualified: please report
-how it goes. At load, the driver logs the host bridge and the power ports it found:
+how it goes, unless its load says that sleep is off. The driver logs the host bridge, the power
+ports it found and whether the board can sleep:
 
 ```text
 Oak Trail host bridge 8086:4110 rev 04
-Oak Trail ports APM 0x1180 OSPM 0x1100; system sleep qualified (Q550/C)
+Oak Trail ports APM 0x1180 OSPM 0x1100
+System sleep qualified (Q550/C)
 ```
 
-On another board the second line ends `enabled, unqualified on this board`. A board whose ports
-cannot be used says `islands and sleep off` with the reason, and suspend is refused there.
+On another board the last line is `System sleep enabled, unqualified on this board`. A board whose
+ports cannot be used says `islands and sleep off` with the reason, one with another memory layout
+`System sleep off` with its sizes, and suspend is refused there.
 
 For a report, send:
 
 - the board's name;
-- those two lines from the log;
+- those lines from the log;
 - the output of this command:
 
     ```sh

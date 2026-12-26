@@ -14,31 +14,29 @@ bool poulsback_video_program(const struct sgx535_render_key *key,
                              struct sgx535_fs_variant *out)
 {
     struct sgx535_render_ir ir;
-    if (sgx535_render_ir(key, &ir) != SGX535_FS_OK)
-        return false;
-    ir.epilogue = *epilogue;
-    return poulsback_video_program_ir(&ir, out);
+    return sgx535_render_ir(key, &ir) == SGX535_FS_OK &&
+           poulsback_video_program_ir(&ir, epilogue, out);
 }
 
-bool poulsback_video_program_ir(const struct sgx535_render_ir *ir, struct sgx535_fs_variant *out)
+bool poulsback_video_program_ir(const struct sgx535_render_ir *ir,
+                                const struct sgx535_fs_epilogue_key *epilogue,
+                                struct sgx535_fs_variant *out)
 {
     struct sgx535_fs_program body;
     return sgx535_fs_compile(ir->instruction, ir->count, &ir->key, &body) == SGX535_FS_OK &&
-           sgx535_fs_link(&body, &ir->epilogue, out) == SGX535_FS_OK &&
+           sgx535_fs_link(&body, epilogue, out) == SGX535_FS_OK &&
            out->constant_count <= SGX535_FS_MAX_CONSTANTS && !out->phase2 && !out->no_color;
 }
 
 void poulsback_video_shape(uint32_t width, uint32_t height, poulsback_frame_shape *s)
 {
     static const uint32_t black[4] = {0, 0, 0, 0x3f800000};
-    const float scale[3] = {(float)width * .5f, (float)height * -.5f, .5f};
-    const float translate[3] = {(float)width * .5f, (float)height * .5f, .5f};
     memset(s, 0, sizeof(*s));
-    s->mesh.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
-    s->mesh.format = SGX535_DEPTH_D24S8;
-    s->mesh.no_depth = true;
-    s->mesh.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
-    s->mesh.scene.foreground =
+    s->version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
+    s->format = SGX535_DEPTH_D24S8;
+    s->no_depth = true;
+    s->scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
+    s->scene.foreground =
         (struct sgx535_window_mesh_request){.version = SGX535_WINDOW_MESH_CLIP_VERSION,
                                             .profile = SGX535_WINDOW_MESH_PROFILE,
                                             .core_id = SGX535_ENGINE121_CORE_ID,
@@ -47,16 +45,8 @@ void poulsback_video_shape(uint32_t width, uint32_t height, poulsback_frame_shap
                                             .height = height,
                                             .order = SGX535_WINDOW_MESH_DEINDEXED,
                                             .interpolation = SGX535_WINDOW_MESH_NO_INPUT,
-                                            .window = {.origin = 1,
-                                                       .half_pixel_center = 1,
-                                                       .bottom_edge_rule = 1,
-                                                       .sample_mask = UINT32_MAX},
                                             .uniforms = black,
                                             .uniform_word_count = 4};
-    memcpy(s->mesh.scene.foreground.window.viewport_scale_f32, scale, sizeof(scale));
-    memcpy(s->mesh.scene.foreground.window.viewport_translate_f32, translate, sizeof(translate));
-    s->samples = (struct sgx535_single_sample_source){
-        .version = SGX535_SINGLE_SAMPLE_SOURCE_VERSION, .effective_framebuffer_samples = 1};
 }
 
 bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, uint32_t generation,

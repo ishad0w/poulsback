@@ -170,7 +170,7 @@ struct poulsback_submit_2d {
  * nothing of the request. The errno names the class:
  *   capacity, retry after waiting, flushing or splitting:
  *     ENOSPC (BO budget, after its reclaim wait; all scene slots), ENOMEM
- *     (kernel memory);
+ *     (kernel memory); a DRAW_MASK_CUT job that can split without `mask_bo` gets ENOSPC each time;
  *   interrupted, repeat the request: EINTR, EAGAIN;
  *   invalid, a client error: EINVAL, ENOENT;
  *   refused, a CPU route may take it: EOPNOTSUPP (SUBMIT_2D);

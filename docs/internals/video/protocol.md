@@ -23,7 +23,6 @@ The message codec recognizes the layouts below.
 | --- | --- | ---: | --- |
 | `0x81` render | host → MTX | 32 | 2: u16 buffer-size fields; 4: u32 PTD; 8: u32 LLDMA address; 12: u32 context; 16: u32 fence; 20: u32 operating mode; 24: u16 first macroblock; 26: u16 last macroblock; 28: u32 flags |
 | `0xc0` completed | MTX → host | 12 | 2: uninterpreted u16 header; 4: u32 fence; 8: u32 flags |
-| `0xc2` deblock required | MTX → host | 8 | 2: uninterpreted u16 header; 4: u32 context |
 | `0xc5` failed | MTX → host | 12 | 2: u16 flags; 4: u32 fence; 8: u32 interrupt status |
 | `0xc7` panic | MTX → host | 12 | 2: u16 header; 4: u32 panic detail; 8: u32 interrupt status |
 
@@ -32,8 +31,8 @@ bits 15:12, `buffer_size_high`, kept in place rather than shifted. The codec
 does not infer a storage allocation or hardware size unit from this field.
 
 Operating mode, addresses, context and flags are serialized values, not proof
-that a device may use them. PTD bit 0 denotes an MMU-invalidate request, which the built-in
-firmware ignores: the host binds the directory and invalidates before it feeds a job.
+that a device may use them. The host binds the directory and invalidates the MMU before it feeds
+a job; the firmware only compares the render's PTD with the bound one.
 Page-directory ownership and physical-address validity belong to the provider.
 
 The built-in firmware's `HW_PANIC` word at byte 4 carries the reason and associated
@@ -61,16 +60,15 @@ by the envelope codec.
 ## Patching
 
 `msvdx_proto_stamp_renders` patches the validator's output, a count of whole render
-envelopes back to back: every render gets the supplied PTD at byte 4 and the same
-fence at byte 16. `invalidate_first` ORs bit 0 into the first render's PTD; the
-others receive the PTD exactly as supplied, including any bit 0 already set. No
-other bytes change. This transaction does not prove that the firmware accepts the
+envelopes back to back: every render gets the supplied PTD at byte 4, the same context
+at byte 12 and the same fence at byte 16, each exactly as supplied. No other bytes
+change. This transaction does not prove that the firmware accepts the
 batch or that its fence represents final use.
 
 ## Host-ring plan
 
 `msvdx_ring_plan_words` plans an insertion of one word-aligned 4–32 byte envelope. Both Poulsbo and
-Lincroft use firmware-reported ring sizes ([ring
+Lincroft use the ring sizes that the driver and its firmware share ([ring
 geometry](../../hardware/video-firmware.md#contract-with-the-host)). Indices count 32-bit words.
 Equal read/write indices mean empty; one word is reserved so full cannot look empty.
 
@@ -129,10 +127,8 @@ and release of the state page.
 
 ## Firmware and ring identities
 
-The four-word container format used by the open PSB loader declares the version, MTX
-text and data lengths in u32 words, and the MTX data destination in bytes. Apply the
-container contract to the matched loader and image. Poulsback's built-in firmware has
-its own profile and [loading contract](../../hardware/video-firmware.md#loading).
+The module carries its firmware and loads no other image
+([loading](../../hardware/video-firmware.md#loading)).
 
 On the wire, a render uses the declared envelope span. Trailing storage does not extend it.
 The word-indexed ring keeps a free slot and publishes the new index after its payload and
@@ -147,11 +143,10 @@ A panic carries a reason instead and is classified by the
 [Comparison profiles](../../re/sources.md#psb-source-and-runtime-profiles).
 
 The hardware reader uses `msvdx_proto_classify_reply` alongside the strict envelope
-codec described above. It also recognizes framed test replies, ACK and UNSUPPORTED.
-Those replies and malformed replies enter HOLD in the hardware service.
+codec described above. It also recognizes UNSUPPORTED. That reply, a reply of any other ID and a
+malformed one enter HOLD in the hardware service.
 
-An incomplete, plausibly framed reply leaves the read index in place. A deblock request
-causes a RENDEC read and never completes a picture.
+An incomplete, plausibly framed reply leaves the read index in place.
 
 While a picture is active, CMD_FAILED with a mismatched fence enters HOLD. A mismatched
 COMPLETED leaves the picture active.

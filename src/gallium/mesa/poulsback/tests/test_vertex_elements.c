@@ -126,6 +126,16 @@ int poulsback_resource_buffer_read(struct pipe_resource *r, uint64_t seq, size_t
     (void)offset, (void)bytes;
     return poulsback_resource_buffer_get(r, seq, out);
 }
+/* The highest of GATHER's COUNT rows, counted from FIRST_VERTEX. */
+static uint32_t gather_span(const uint32_t *gather, uint32_t count, uint32_t first_vertex)
+{
+    uint32_t span = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        CHECK(gather[i] >= first_vertex);
+        span = MAX2(span, gather[i] - first_vertex);
+    }
+    return span;
+}
 /* poulsback_vertex_elements_prepare with the bound elements' byte sizes as the element state's
  * create hook derives them (the cases build their states in place). */
 static int prepare(struct poulsback_context *c, int32_t bias, uint32_t low, uint32_t high,
@@ -134,8 +144,9 @@ static int prepare(struct poulsback_context *c, int32_t bias, uint32_t low, uint
     struct state *ve = c->bound[ELEMENTS];
     for (uint32_t i = 0; ve && i < ve->u.ve.count; i++)
         ve->u.ve.bytes[i] = (uint8_t)util_format_get_blocksize(ve->u.ve.element[i].src_format);
-    return poulsback_vertex_elements_prepare(c, bias, low, high, first_vertex, gather, 0, 0, NULL,
-                                             p);
+    return poulsback_vertex_elements_prepare(
+        c, bias, low, high, first_vertex, gather,
+        gather ? gather_span(gather, high - low + 1u, first_vertex) : 0, 0, 0, NULL, p);
 }
 /* The resource layer's scanned index ranges: kept only while a case asks. */
 static bool range_cache;
@@ -806,6 +817,7 @@ static void gathered_indices(void)
     CHECK(!poulsback_vertex_indices_prepare(&c, &info, &interval, &whole));
     CHECK(whole.canonical && !memcmp(whole.canonical, indices, sizeof(indices)));
     CHECK(!poulsback_vertex_indices_slice(&whole, 0, &slice));
+    CHECK(slice.span == gather_span(slice.gather, slice.count, slice.first_vertex));
     CHECK(slice.gather == whole.canonical && slice.sequence && !slice.first_vertex &&
           slice.count == 6 && slice.high == 5 && !slice.canonical);
     CHECK(!prepare(&c, 0, slice.low, slice.high, slice.first_vertex, slice.gather, &inputs));
@@ -866,7 +878,9 @@ static void canonical_chunks(enum mesa_prim mode)
         CHECK(g.points == points);
         if (slice.gather) {
             ++gathered;
-            CHECK(!g.index32 && slice.gather == whole.canonical + offset);
+            CHECK(!g.index32 && slice.gather == whole.canonical + offset && !slice.low &&
+                  slice.high == slice.count - 1u &&
+                  slice.span == gather_span(slice.gather, slice.count, slice.first_vertex));
         } else {
             CHECK(g.index32);
             for (uint32_t i = 0; i < slice.count; ++i)

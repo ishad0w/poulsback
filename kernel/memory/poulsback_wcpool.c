@@ -4,7 +4,6 @@
 #include "poulsback_wcpool.h"
 #include "poulsback_errsite.h"
 
-#ifdef __KERNEL__
 #include "poulsback_compat.h"
 #include <asm/set_memory.h>
 #include <linux/memcontrol.h>
@@ -19,14 +18,6 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
-#else
-#include <errno.h>
-#include <stdlib.h>
-#include <string.h>
-#define wmb() ((void)0)
-#endif
-
-/* --- Shared pool core (kernel + host tests) --- */
 
 struct wc_entry {
 	void *page;
@@ -48,34 +39,21 @@ struct poulsback_wcpool {
 	/* Pages an age, shrink or teardown release detached; owned under release_lock. */
 	void **scratch;
 	struct poulsback_wcpool_stats st;
-#ifdef __KERNEL__
 	spinlock_t lock;
 	struct mutex release_lock;
 	struct delayed_work age_work;
-#endif
 };
 
-#ifdef __KERNEL__
 #define wc_lock(pool) spin_lock(&(pool)->lock)
 #define wc_unlock(pool) spin_unlock(&(pool)->lock)
 #define wc_alloc_array(n, size) kvmalloc_array(n, size, GFP_KERNEL)
 #define wc_free_array(ptr) kvfree(ptr)
-#else
-#define wc_lock(pool) ((void)(pool))
-#define wc_unlock(pool) ((void)(pool))
-#define wc_alloc_array(n, size) calloc(n, size)
-#define wc_free_array(ptr) free(ptr)
-#endif
 
 /* Caller holds the lock. */
 static void arm_age_locked(struct poulsback_wcpool *pool)
 {
-#ifdef __KERNEL__
 	if (pool->ready && pool->st.pages)
 		schedule_delayed_work(&pool->age_work, HZ);
-#else
-	(void)pool;
-#endif
 }
 
 static void pool_setup(struct poulsback_wcpool *pool, struct wc_entry *ring, void **scratch,
@@ -222,9 +200,7 @@ static int release_batch(struct poulsback_wcpool *pool, void **pages, u32 count,
 		wc_unlock(pool);
 		if (first)
 			pool->ops->hold_module(pool->ctx);
-#ifdef __KERNEL__
 		pr_err("poulsback: %u WC pool pages held, set_pages_array_wb %d\n", count, ret);
-#endif
 		return ret;
 	}
 	if (released) {
@@ -293,14 +269,10 @@ static int pool_alloc(struct poulsback_wcpool *pool, enum poulsback_colour_class
 	if (!pages)
 		return -ENOMEM;
 	wc_lock(pool);
-#ifdef __KERNEL__
 	rcu_read_lock();
-#endif
 	if (pool->ready)
 		got = ring_take_locked(pool, class_key(pool, cls), pages, count);
-#ifdef __KERNEL__
 	rcu_read_unlock();
-#endif
 	wc_unlock(pool);
 
 	if (got < count) {
@@ -362,8 +334,6 @@ static int pool_free(struct poulsback_wcpool *pool, enum poulsback_colour_class 
 	wc_free_array(pages);
 	return 0;
 }
-
-#ifdef __KERNEL__
 
 static int kern_set_wc(void *ctx, void **pages, u32 count)
 {
@@ -559,80 +529,3 @@ void poulsback_wcpool_stats(struct poulsback_wcpool_stats *out)
 	*out = wc_pool.st;
 	spin_unlock(&wc_pool.lock);
 }
-
-#else
-
-struct poulsback_wcpool *poulsback_wcpool_create_host(const struct poulsback_wcpool_ops *ops,
-						      void *ctx, u64 lowmem_pages, bool coloured)
-{
-	struct poulsback_wcpool *pool = calloc(1, sizeof(*pool));
-	u32 bound = pool_bound(lowmem_pages);
-
-	if (!pool)
-		return NULL;
-	pool->ops = ops;
-	pool->ctx = ctx;
-	pool_setup(pool, calloc(bound, sizeof(*pool->ring)), calloc(bound, sizeof(void *)), bound,
-		   coloured);
-	if (!pool->ring || !pool->scratch) {
-		poulsback_wcpool_destroy_host(pool);
-		return NULL;
-	}
-	return pool;
-}
-
-void poulsback_wcpool_destroy_host(struct poulsback_wcpool *pool)
-{
-	if (!pool)
-		return;
-	poulsback_wcpool_teardown_host(pool);
-	free(pool->ring);
-	free(pool->scratch);
-	free(pool);
-}
-
-int poulsback_wcpool_alloc_host(struct poulsback_wcpool *pool, enum poulsback_colour_class cls,
-				u32 count, gfp_t gfp, void ***out)
-{
-	return pool_alloc(pool, cls, count, gfp, out);
-}
-
-int poulsback_wcpool_free_host(struct poulsback_wcpool *pool, enum poulsback_colour_class cls,
-			       void **pages, u32 count)
-{
-	return pool_free(pool, cls, pages, count);
-}
-
-void poulsback_wcpool_age_host(struct poulsback_wcpool *pool)
-{
-	release_oldest(pool, ~0U, true, &pool->st.rel_age, false);
-}
-
-u32 poulsback_wcpool_shrink_host(struct poulsback_wcpool *pool, u32 nr_pages)
-{
-	return release_oldest(pool, nr_pages, false, &pool->st.rel_shrink, true);
-}
-
-void poulsback_wcpool_teardown_host(struct poulsback_wcpool *pool)
-{
-	pool->ready = false;
-	if (pool->ring && pool->scratch)
-		release_oldest(pool, ~0U, false, &pool->st.rel_teardown, false);
-}
-
-u32 poulsback_wcpool_pages_host(struct poulsback_wcpool *pool, void **out)
-{
-	u32 i;
-
-	for (i = 0; i < pool->st.pages; i++)
-		out[i] = ring_at(pool, i)->page;
-	return pool->st.pages;
-}
-
-void poulsback_wcpool_stats_host(const struct poulsback_wcpool *pool,
-				 struct poulsback_wcpool_stats *out)
-{
-	*out = pool->st;
-}
-
-#endif

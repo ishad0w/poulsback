@@ -122,13 +122,24 @@ The DDX tracks a GEM handle once a client can refer to it through import or expo
 pixmap releases the handle, the DDX closes it. The handle table is checked again at server
 regeneration.
 
+The DDX drops its own pixmaps with the server's `dixDestroyPixmap`, not the screen's
+`DestroyPixmap`. On XLibre EXA releases the DDX's record and BO in a hook that only
+`dixDestroyPixmap` runs; the screen's `DestroyPixmap` alone frees the pixmap's header and would
+leave both. On Xorg the two do the same.
+
+The DDX drops no pixmap once the screen closes: X has then freed EXA's private data, and a last drop
+would abort X. It releases the BOs itself; the pixmaps' headers, and for some their small records,
+stay until the process ends. The rotation shadow goes this way as soon as X has destroyed the root
+window, because XLibre ends RandR, which gives the shadow back, before it calls the DDX's
+CloseScreen.
+
 ### BO cache
 
 Two page-count caches can reuse idle, private pixmap BOs:
 
 | Cache | Entries | Total size | Lifetime |
 | --- | --- | --- | --- |
-| Buffers below 1 MiB | up to 32 | 4 MiB | one second |
+| Buffers below 1 MiB in whole pages | up to 32 | 4 MiB | one second |
 | Larger buffers | up to three | 16 MiB | five seconds |
 
 The caches exclude imported, exported, scanout and still-busy buffers. A reused buffer has
@@ -317,6 +328,15 @@ vblank.
 The final event of a multi-CRTC flip group completes the Present request. If a later CRTC in the
 group refuses, the DDX returns any successful CRTC to the front and holds the client pixmap until
 the return is safe.
+
+The DDX also holds each flipped pixmap beside Present: from its flip until the event of the flip or
+unflip that replaces it. X can end or regenerate with that event unread, since it destroys the
+clients' windows, which unflips, and reads no more events. In CloseScreen, after X has freed EXA's
+private data, Present then drops its reference to the shown pixmap, and the last drop there would
+abort X; its reference to the pixmap of a flip still in flight is never dropped. The DDX drops
+neither of its own there: CloseScreen releases the pixmaps' framebuffers and BOs once the console is
+back, and only their small records stay until the process ends. A regeneration that keeps the front
+after a GPU loss keeps these buffers too, until X ends.
 
 A flip the kernel accepted but could not program (the pipe was found off, the display owner is
 held, or the base update failed) still ends with its event, which carries no status. The DDX uses
@@ -586,6 +606,11 @@ memory at 32 (for example with a 1080p monitor beside the panel).
 Before X leaves the VT or exits, each CRTC gets the console's framebuffer and mode back (one the
 console left unlit goes off). After a GPU loss X's framebuffers stay when it leaves the VT and
 across a server regeneration, since the kernel would map no image of X's again.
+
+When every lit CRTC ran in the console's mode over the console's own framebuffer, X keeps its
+framebuffers, and their images stay mapped while it sleeps. The kernel then refuses (`EBUSY`)
+another program's change to a legacy (dumb) framebuffer, or to another mode with one
+([finish before a legacy change](kernel/display.md#static-source-and-cache-custody)).
 
 ## XVideo
 

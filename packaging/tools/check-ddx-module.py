@@ -146,21 +146,10 @@ def main():
     parser.add_argument("module", type=Path, help="Path to poulsback_drv.so")
     parser.add_argument("--server", required=True, choices=("xorg", "xlibre"))
     parser.add_argument(
-        "--server-binary",
-        action="append",
-        default=[],
+        "--sdk-dir",
+        required=True,
         type=Path,
-        help="Server ELF binary or module (Xorg, libfb.so, libexa.so) providing exported symbols",
-    )
-    parser.add_argument(
-        "--sdk-dir", type=Path, help="Server SDK header dir (fallback _X_EXPORT scan)"
-    )
-    parser.add_argument(
-        "--lib-dir",
-        action="append",
-        default=[],
-        type=Path,
-        help="Directories to resolve NEEDED shared libraries",
+        help="Server SDK header directory, whose _X_EXPORT declarations are the server's symbols",
     )
     args = parser.parse_args()
 
@@ -185,41 +174,33 @@ def main():
                 f"XLibre ABI mismatch: got {info['abi_major']}.{info['abi_minor']}, expected 28.0"
             )
 
-    if args.server_binary or args.sdk_dir:
-        provided = set()
-        for bin_path in args.server_binary:
-            provided.update(defined_dyn_syms(bin_path))
-        if args.sdk_dir:
-            provided.update(sdk_exported_syms(args.sdk_dir))
-        search_dirs = [
-            *args.lib_dir,
-            Path("/lib/i386-linux-gnu"),
-            Path("/usr/lib/i386-linux-gnu"),
-            Path("/lib"),
-            Path("/usr/lib"),
-        ]
-        libs_to_check = list(needed_libs(args.module))
-        if args.sdk_dir:
-            libs_to_check.append("libpixman-1.so.0")
-        for bin_path in args.server_binary:
-            libs_to_check.extend(needed_libs(bin_path))
-        for lib in dict.fromkeys(libs_to_check):
-            for d in search_dirs:
-                cand = d / lib
-                if cand.is_file():
-                    provided.update(defined_dyn_syms(cand))
-                    break
-        undef = undefined_dyn_syms(args.module)
-        # Compiler/CRT runtime weak symbols
-        ignore = {
-            "__cxa_finalize",
-            "__gmon_start__",
-            "_ITM_deregisterTMCloneTable",
-            "_ITM_registerTMCloneTable",
-        }
-        missing = sorted(s for s in undef - provided - ignore if not s.startswith("__stack_chk"))
-        if missing:
-            errors.append(f"Unresolved symbols against {args.server}: {', '.join(missing)}")
+    provided = sdk_exported_syms(args.sdk_dir)
+    search_dirs = [
+        Path("/lib/i386-linux-gnu"),
+        Path("/usr/lib/i386-linux-gnu"),
+        Path("/lib"),
+        Path("/usr/lib"),
+    ]
+    for lib in dict.fromkeys([*needed_libs(args.module), "libpixman-1.so.0"]):
+        for d in search_dirs:
+            cand = d / lib
+            if cand.is_file():
+                provided.update(defined_dyn_syms(cand))
+                break
+    # Compiler/CRT runtime weak symbols
+    ignore = {
+        "__cxa_finalize",
+        "__gmon_start__",
+        "_ITM_deregisterTMCloneTable",
+        "_ITM_registerTMCloneTable",
+    }
+    missing = sorted(
+        s
+        for s in undefined_dyn_syms(args.module) - provided - ignore
+        if not s.startswith("__stack_chk")
+    )
+    if missing:
+        errors.append(f"Unresolved symbols against {args.server}: {', '.join(missing)}")
 
     if errors:
         for err in errors:

@@ -510,15 +510,15 @@ static void test_split_chain(void)
     /* the limit, the kernel DEPTH class's 20 MiB: 8 bytes a pixel stop just under 1620 x 1620,
      * so a 1536 x 1536 or 1920 x 1200 depth+stencil frame splits and a 2048 x 2048 one
      * does not */
-    CHECK(CHAIN_SCRATCH_LIMIT == UINT64_C(20) << 20);
-    CHECK(chain_bytes(1600, 1600, 0, true) <= CHAIN_SCRATCH_LIMIT);
-    CHECK(chain_bytes(1920, 1200, 0, true) <= CHAIN_SCRATCH_LIMIT);
+    CHECK(POULSBACK_BO_DEPTH_MAX_BYTES == 20u << 20);
+    CHECK(chain_bytes(1600, 1600, 0, true) <= POULSBACK_BO_DEPTH_MAX_BYTES);
+    CHECK(chain_bytes(1920, 1200, 0, true) <= POULSBACK_BO_DEPTH_MAX_BYTES);
     CHECK(chain_ready(&r, 1536, 1536, 0, true) != -E2BIG);
     r.depth.size = 4u << 20;
     CHECK(chain_ready(&r, 1632, 1632, 0, true) == -E2BIG && r.depth.size == (4u << 20));
     CHECK(chain_ready(&r, 2048, 2048, 0, true) == -E2BIG && r.depth.size == (4u << 20));
     /* exactly the BO is allowed (the kernel refuses only a size over it); one row more is not */
-    CHECK(chain_bytes(1280, 2048, 0, true) == CHAIN_SCRATCH_LIMIT);
+    CHECK(chain_bytes(1280, 2048, 0, true) == POULSBACK_BO_DEPTH_MAX_BYTES);
     CHECK(chain_ready(&r, 1280, 2048, 0, true) != -E2BIG);
     r.depth.size = 4u << 20;
     CHECK(chain_ready(&r, 1280, 2049, 0, true) == -E2BIG && r.depth.size == (4u << 20));
@@ -689,7 +689,7 @@ static void test_zfree_scratch(void)
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
     struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
     poulsback_frame_shape shape = {0};
-    shape.mesh.scene.foreground.width = 1280, shape.mesh.scene.foreground.height = 800;
+    shape.scene.foreground.width = 1280, shape.scene.foreground.height = 800;
     CHECK(!poulsback_frame_writer_create(&ops, &r.writer));
     created_bytes = 0;
     /* a frame with a depth attachment grows it only to a size a Z-free part missed */
@@ -702,16 +702,16 @@ static void test_zfree_scratch(void)
     CHECK(r.zfree_failed == 4096000u);
     created_bytes = 0;
     CHECK(!scratch_depth(&r, &shape) && !created_bytes);
-    shape.mesh.no_depth = true;
+    shape.no_depth = true;
     CHECK(scratch_depth(&r, &shape) < 0 && created_bytes == 4096000u);
     /* a refused optional growth keeps the scratch it had; a refused required one, which cannot use
      * the smaller scratch, gives it back before the context reclaims and asks again */
     r.depth = (struct poulsback_frame_bo){.handle = 21, .gpu_va = 0x50000000u, .size = 1u << 20};
     r.zfree_failed = 0;
-    shape.mesh.no_depth = false;
+    shape.no_depth = false;
     CHECK(!scratch_depth(&r, &shape) && created_bytes == 4096000u && r.depth.handle == 21 &&
           r.depth.size == 1u << 20 && r.zfree_failed == 4096000u);
-    shape.mesh.no_depth = true;
+    shape.no_depth = true;
     CHECK(scratch_depth(&r, &shape) < 0 && !r.depth.handle && !r.depth.size);
     poulsback_frame_writer_destroy(r.writer);
 }
@@ -1305,8 +1305,18 @@ static void test_utility_ring(void)
     poulsback_engine_discard(&e);
     CHECK(poulsback_frame_open(e.writer));
     poulsback_frame_abort(e.writer);
-    space.stream_bytes = 64;
-    space.gpu_pds_bytes = UTILITY_PDS_BYTES;
+    /* so many draws that their PDS programs pass the utility slot's area, their stream does not */
+    static const struct poulsback_frame_gpu_program program = {.id = 77, .instruction_count = 1};
+    const struct poulsback_frame_gpu_draw draw = {
+        .program = &program, .constant_count = 1, .element_count = 1};
+    const poulsback_frame_shape shape = {0};
+    struct poulsback_frame_prepare items[200];
+    for (unsigned i = 0; i < 200; i++)
+        items[i] = (struct poulsback_frame_prepare){.shape = &shape, .gpu = &draw};
+    space = (struct poulsback_frame_space){.items = items, .item_count = 1, .objects = 1};
+    CHECK(poulsback_engine_prepare(&e, &space, NULL, 0) == -EINVAL && e.open >= SLOTS);
+    poulsback_frame_abort(e.writer);
+    space.item_count = space.objects = 200;
     CHECK(poulsback_engine_prepare(&e, &space, NULL, 0) == -EINVAL && e.open < SLOTS);
     poulsback_frame_abort(e.writer);
     poulsback_engine_utility(&e, false);

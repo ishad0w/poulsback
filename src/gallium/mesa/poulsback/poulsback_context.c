@@ -15,8 +15,14 @@
 #include "util/u_prim.h"
 #include "util/u_pstipple.h"
 #include <math.h>
-#include <pthread.h>
 
+void poulsback_context_loss_noted(struct poulsback_context *c)
+{
+    if (!poulsback_lost(&c->lost))
+        return;
+    poulsback_ws_render_loss_noted(c->render);
+    poulsback_context_slice_loss_noted(c);
+}
 /* The first error stops the context. After the GPU's loss a robust context's reset callback fires
  * once. */
 void poulsback_context_fail_at(struct poulsback_context *c, int e, const char *function, int line)
@@ -27,6 +33,7 @@ void poulsback_context_fail_at(struct poulsback_context *c, int e, const char *f
         fprintf(stderr, "poulsback: context stopped (%d) in %s:%d%s%s; no software fallback\n", e,
                 function, line, c->refusal ? ", refused: " : "", c->refusal ? c->refusal : "");
     }
+    poulsback_context_loss_noted(c);
     poulsback_context_chain_given_up(c); /* a stopped context completes no chain */
     poulsback_lost_fire(&c->lost);
 }
@@ -73,18 +80,26 @@ void poulsback_context_debug_skip(struct poulsback_context *c, const char *what,
     /* no GL error: servers and tools that listen for type ERROR must not log a skip as one */
     util_debug_message(&c->base.debug, CONFORMANCE, "%s", text);
 }
-/* Skips a draw or clear, with one line per fragment CSO and reason (REFUSAL compared by
- * pointer). */
-static void skip(struct poulsback_context *c, const char *what)
+/* The reason of a draw that the frame writer refuses after its preparation. */
+static const char writer_refusal[] = "the frame writer's refusal";
+/* Skips a draw, clear, blit or map, counted as its kind, with one line per fragment CSO and reason
+ * (REFUSAL compared by pointer); a frame writer's refusal has one line per context, whatever
+ * programs meet it. */
+static void skip(struct poulsback_context *c, enum poulsback_metrics_skip kind)
 {
+    static const char *const words[] = {[POULSBACK_METRICS_DRAW] = "draw",
+                                        [POULSBACK_METRICS_CLEAR] = "clear",
+                                        [POULSBACK_METRICS_BLIT] = "blit",
+                                        [POULSBACK_METRICS_MAP] = "map"};
+    const char *const what = words[kind];
     struct state *fs = c->bound[FS];
     const char *why = c->refusal ? c->refusal : "no reason given";
     c->skipped++;
-    poulsback_metrics_skipped(
-        strcmp(what, "clear") ? POULSBACK_METRICS_DRAW : POULSBACK_METRICS_CLEAR, why);
+    poulsback_metrics_skipped(kind, why);
     poulsback_context_debug_skip(c, what, why);
-    if (fs && fs->u.fs.skipped == why)
+    if ((fs && fs->u.fs.skipped == why) || (why == writer_refusal && c->writer_named))
         return;
+    c->writer_named |= why == writer_refusal;
     if (fs)
         fs->u.fs.skipped = why;
     fprintf(stderr, "poulsback: %s skipped: %s\n", what, why);
@@ -97,13 +112,13 @@ static bool no_framebuffer(struct poulsback_context *c)
         return false;
     if (c->target_refused && !c->error) {
         refused(c, "a colour target without a form");
-        skip(c, "draw");
+        skip(c, POULSBACK_METRICS_DRAW);
     }
     return true;
 }
 /* A capacity refusal and a refused state skip the operation, counted; any other error stops the
  * context. */
-void poulsback_context_outcome(struct poulsback_context *c, int e, const char *what)
+void poulsback_context_outcome(struct poulsback_context *c, int e, enum poulsback_metrics_skip what)
 {
     if (c->error)
         return;
@@ -125,30 +140,6 @@ static bool blend_unsupported(const struct pipe_depth_stencil_alpha_state *z,
     return z->depth_bounds_test || b->alpha_to_coverage || b->alpha_to_one ||
            b->advanced_blend_func;
 }
-static bool framebuffer_supported(struct poulsback_context *c)
-{
-    const struct pipe_surface *s = &c->fb.cbufs[0];
-    const bool depth_only = poulsback_context_depth_only(c);
-    if (!c->fb.width || !c->fb.height || (!depth_only && c->fb.nr_cbufs != 1) ||
-        c->fb.samples > 1 || c->fb.viewmask || c->fb.pls_enabled || c->fb.resolve) {
-        fprintf(stderr,
-                "poulsback: framebuffer %ux%u cbufs %u samples %u viewmask %u pls %d "
-                "resolve %d\n",
-                c->fb.width, c->fb.height, c->fb.nr_cbufs, c->fb.samples, c->fb.viewmask,
-                (int)c->fb.pls_enabled, c->fb.resolve != NULL);
-        return refused(c, "an unsupported framebuffer");
-    }
-    if (!depth_only && (!s->texture || !poulsback_surface_format(s) || s->nr_samples > 1 ||
-                        poulsback_context_target_place(c, &(struct poulsback_ws_target){0}))) {
-        fprintf(stderr, "poulsback: colour surface %s on %s %ux%u, fb %ux%u cbufs %u\n",
-                util_format_name(s->format),
-                s->texture ? util_format_name(s->texture->format) : "(none)",
-                s->texture ? s->texture->width0 : 0, s->texture ? s->texture->height0 : 0,
-                c->fb.width, c->fb.height, c->fb.nr_cbufs);
-        return refused(c, "an unsupported colour buffer");
-    }
-    return true;
-}
 static bool bound_state_supported(struct poulsback_context *c)
 {
     const struct pipe_rasterizer_state *r;
@@ -165,9 +156,6 @@ static bool bound_state_supported(struct poulsback_context *c)
         return refused(c, "a program or state object is missing");
     if (c->bound[FS]->u.fs.refused)
         return refused(c, c->bound[FS]->u.fs.refusal);
-    /* the open frame's target passed poulsback_context_target_supported */
-    if (!c->frame && !framebuffer_supported(c))
-        return false;
     r = &c->bound[RASTER]->u.raster;
     z = &c->bound[DEPTH]->u.depth;
     b = &c->bound[BLEND]->u.blend;
@@ -199,8 +187,9 @@ static bool bound_state_supported(struct poulsback_context *c)
            poulsback_context_viewport_reaches(c) ||
            refused(c, "a viewport outside the framebuffer");
 }
-/* The bound state is checked once per state_serial; the depth target's readiness and the depth-only
- * sink can change without one. */
+/* Of a draw in the open frame, whose target passed poulsback_context_target_supported. The bound
+ * state is checked once per state_serial; the depth target's readiness and the depth-only sink can
+ * change without one. */
 static bool state_supported(struct poulsback_context *c, bool load_planned)
 {
     struct poulsback_supported *m = &c->supported;
@@ -217,8 +206,7 @@ static bool state_supported(struct poulsback_context *c, bool load_planned)
     if (poulsback_context_depth_only(c) &&
         poulsback_context_target_place(c, &(struct poulsback_ws_target){0}))
         return refused(c, "an unsupported colour buffer");
-    if (c->fb.zsbuf.texture && ((!c->scene_depth_ready && !load_planned) ||
-                                (!c->frame && !poulsback_context_target_supported(c))))
+    if (c->fb.zsbuf.texture && !c->scene_depth_ready && !load_planned)
         return refused(c, "an unsupported depth buffer");
     return true;
 }
@@ -351,7 +339,6 @@ static void polygon_pair_isp(const struct pipe_rasterizer_state *r, unsigned fac
     const unsigned mode = face == PIPE_FACE_FRONT ? r->fill_front : r->fill_back;
     isp->object = polygon_object(r, mode, &isp->width);
     isp->back_own = isp->back_object = isp->back_width = 0;
-    isp->cull = face == PIPE_FACE_FRONT ? SGX535_CULL_BACK : SGX535_CULL_FRONT;
     isp->offset = polygon_face_offset(r, mode);
     isp->offset_units = r->offset_units;
 }
@@ -392,13 +379,13 @@ static bool stippled(const struct poulsback_context *c, enum mesa_prim mode)
 }
 /* Consumes NIR. NULL: REFUSAL holds "WHAT: reason", which later draws name without compiling
  * again. */
-static struct poulsback_fragment *variant_create(struct poulsback_context *c, nir_shader *nir,
-                                                 const char *what, char refusal[64])
+static struct poulsback_fragment *variant_create(nir_shader *nir, const char *what,
+                                                 char refusal[64])
 {
     const char *why = "memory";
     struct poulsback_fragment *f = NULL;
     if (nir) {
-        f = poulsback_fragment_create(nir, c->base.screen->caps.packed_uniforms, &why);
+        f = poulsback_fragment_create(nir, &why);
         ralloc_free(nir);
     }
     if (!f)
@@ -469,7 +456,7 @@ static void unproj_prepare(struct poulsback_context *c, enum mesa_prim mode)
     fs->u.fs.unproj[slot].mask = mask;
     fs->u.fs.unproj[slot].tried = true;
     fs->u.fs.unproj[slot].fragment =
-        variant_create(c, poulsback_nir_drop_unit_projector_fragment(fs->u.fs.nir, mask),
+        variant_create(poulsback_nir_drop_unit_projector_fragment(fs->u.fs.nir, mask),
                        "unit projector", unused_refusal);
     fs->u.fs.unproj_next = (uint8_t)((slot + 1u) & 3u);
 }
@@ -493,7 +480,7 @@ static struct poulsback_fragment *draw_fragment(struct poulsback_context *c, enu
            : fs->u.fs.twin_current ? fs->u.fs.twin_current
                                    : fs->u.fs.backend;
 }
-/* Compile budget of the uniform-value variants
+/* Compile budget of a program's uniform-value and twin variants
  * (docs/internals/mesa/draw-state.md#uniform-value-variants): FOLD_TOKENS compiles, at most one a
  * frame; FOLD_REFILL frames return one. */
 #define FOLD_TOKENS 16u
@@ -516,10 +503,10 @@ static bool fold_key(const struct state *fs, const uint8_t *cb, uint32_t bytes,
     }
     return folds;
 }
-static bool fold_admit(struct state *fs, uint64_t frame)
+/* Whether the budget has a compile in FRAME: the context's count of frames, at least 1 at a draw,
+ * which never falls. */
+static bool fold_budget(struct state *fs, uint64_t frame)
 {
-    if (fs->u.fs.fold_frame == frame + 1u)
-        return false;
     const uint64_t refills = (frame - fs->u.fs.fold_refill) / FOLD_REFILL;
     if (refills >= fs->u.fs.fold_spent) {
         fs->u.fs.fold_spent = 0;
@@ -528,15 +515,45 @@ static bool fold_admit(struct state *fs, uint64_t frame)
         fs->u.fs.fold_spent = (uint8_t)(fs->u.fs.fold_spent - refills);
         fs->u.fs.fold_refill += refills * FOLD_REFILL;
     }
-    if (fs->u.fs.fold_spent >= FOLD_TOKENS)
+    return fs->u.fs.fold_frame != frame && fs->u.fs.fold_spent < FOLD_TOKENS;
+}
+static bool fold_admit(struct state *fs, uint64_t frame)
+{
+    if (!fold_budget(fs, frame))
         return false;
     fs->u.fs.fold_spent++;
-    fs->u.fs.fold_frame = frame + 1u;
+    fs->u.fs.fold_frame = frame;
     return true;
 }
-/* NULL: the program itself draws. */
+/* Whether KEY missed in an earlier frame; notes it. A new key takes an empty note or the one not
+ * seen for longest. Where this frame or the last saw them all it takes one whose place differs
+ * from frame to frame, so that no two keys keep replacing each other. A note only tells when to
+ * compile: one of an equal hash or a deleted program does no harm. */
+static bool fold_seen(struct poulsback_context *c, const struct state *fs,
+                      const uint32_t key[SGX535_FS_FOLDS])
+{
+    const uint32_t frame = (uint32_t)c->frames,
+                   hash = _mesa_hash_data_with_seed(key, SGX535_FS_FOLDS * sizeof(key[0]),
+                                                    _mesa_hash_pointer(fs));
+    struct poulsback_fold_note *room = &c->fold_note[0];
+    for (unsigned k = 0; k < POULSBACK_FOLD_NOTES; k++) {
+        struct poulsback_fold_note *note = &c->fold_note[k];
+        if (note->last && note->hash == hash) {
+            note->last = frame;
+            return note->first != frame;
+        }
+        if (room->last && (!note->last || frame - note->last > frame - room->last))
+            room = note;
+    }
+    if (room->last && frame - room->last <= 1u)
+        room = &c->fold_note[(hash * (2u * frame + 1u) >> 16) % POULSBACK_FOLD_NOTES];
+    *room = (struct poulsback_fold_note){.hash = hash, .first = frame, .last = frame};
+    return false;
+}
+/* NULL: the program itself draws; with fold_waits, as KEY is new and the budget is left alone. KEY
+ * compiles at its first sight when it is the program's first, or NOW: the program cannot draw. */
 static struct poulsback_fragment *fold_variant(struct poulsback_context *c, struct state *fs,
-                                               const uint32_t key[SGX535_FS_FOLDS], uint64_t frame)
+                                               const uint32_t key[SGX535_FS_FOLDS], bool now)
 {
     unsigned at = fs->u.fs.fold_last, victim = 0;
     for (unsigned n = 0; n < POULSBACK_FOLD_SLOTS; n++, at = (at + 1u) % POULSBACK_FOLD_SLOTS) {
@@ -549,17 +566,18 @@ static struct poulsback_fragment *fold_variant(struct poulsback_context *c, stru
         if (fs->u.fs.fold_slot[at].used < fs->u.fs.fold_slot[victim].used)
             victim = at;
     }
-    if (!fold_admit(fs, frame))
+    if (!now && !fold_seen(c, fs, key) && fs->u.fs.fold_uses) {
+        c->fold_waits = fold_budget(fs, c->frames);
+        return NULL;
+    }
+    if (!fold_admit(fs, c->frames))
         return NULL;
     const uint64_t start = poulsback_metrics_clock();
     nir_shader *nir = nir_shader_clone(NULL, fs->u.fs.nir);
     if (nir)
-        sgx535_fs_nir_fold(nir,
-                           c->base.screen->caps.packed_uniforms ? SGX535_FS_UNIFORMS_DWORDS
-                                                                : SGX535_FS_UNIFORMS_VEC4,
-                           fs->u.fs.fold, key, fs->u.fs.folds);
+        sgx535_fs_nir_fold(nir, fs->u.fs.fold, key, fs->u.fs.folds);
     char refusal[64];
-    struct poulsback_fragment *f = variant_create(c, nir, "uniform fold", refusal);
+    struct poulsback_fragment *f = variant_create(nir, "uniform fold", refusal);
     poulsback_metrics_compiled(POULSBACK_METRICS_FS_FOLD);
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_FS_FOLD, start);
     /* traced only: the draw runs the program, and is skipped where the backend refused that too */
@@ -572,17 +590,23 @@ static struct poulsback_fragment *fold_variant(struct poulsback_context *c, stru
     fs->u.fs.fold_last = (uint8_t)victim;
     return f;
 }
-/* After refresh_constants, whose bytes the key reads. */
-static void fold_prepare(struct poulsback_context *c, enum mesa_prim mode)
+static void fold_choose(struct poulsback_context *c, bool now)
 {
     struct state *fs = c->bound[FS];
     uint32_t key[SGX535_FS_FOLDS];
-    if (!fs->u.fs.folds || draw_fragment(c, mode) != fs->u.fs.backend ||
-        !fold_key(fs, c->constant[1].data, c->constant[1].bytes, key))
+    c->fold_waits = false;
+    if (!fold_key(fs, c->constant[1].data, c->constant[1].bytes, key))
         return;
-    fs->u.fs.fold_current = fold_variant(c, fs, key, poulsback_ws_render_open_frame(c->render));
-    if (!fs->u.fs.fold_current)
+    fs->u.fs.fold_current = fold_variant(c, fs, key, now);
+    c->folded = fs->u.fs.fold_current != NULL;
+    if (!c->folded && !c->fold_waits)
         poulsback_metrics_fold_generic();
+}
+static void fold_prepare(struct poulsback_context *c, enum mesa_prim mode)
+{
+    const struct state *fs = c->bound[FS];
+    if (fs->u.fs.folds && draw_fragment(c, mode) == fs->u.fs.backend)
+        fold_choose(c, false);
 }
 /* A variant the backend refuses stays refused for its unit mask. */
 static bool sprite_prepare(struct poulsback_context *c, enum mesa_prim mode)
@@ -594,7 +618,7 @@ static bool sprite_prepare(struct poulsback_context *c, enum mesa_prim mode)
     if (mask != fs->u.fs.sprite_mask) {
         poulsback_fragment_destroy(fs->u.fs.sprite);
         fs->u.fs.sprite_mask = (uint8_t)mask;
-        fs->u.fs.sprite = variant_create(c, poulsback_nir_sprite_fragment(fs->u.fs.nir, mask),
+        fs->u.fs.sprite = variant_create(poulsback_nir_sprite_fragment(fs->u.fs.nir, mask),
                                          "point sprite coordinates", fs->u.fs.sprite_refusal);
     }
     return fs->u.fs.sprite || refused(c, fs->u.fs.sprite_refusal);
@@ -620,7 +644,7 @@ static bool stipple_prepare(struct poulsback_context *c, enum mesa_prim mode)
             snprintf(fs->u.fs.stipple_refusal, sizeof(fs->u.fs.stipple_refusal),
                      "polygon stipple sampler");
         else
-            fs->u.fs.stipple = variant_create(c, poulsback_nir_stipple_fragment(fs->u.fs.nir, unit),
+            fs->u.fs.stipple = variant_create(poulsback_nir_stipple_fragment(fs->u.fs.nir, unit),
                                               "polygon stipple", fs->u.fs.stipple_refusal);
     }
     if (!fs->u.fs.stipple)
@@ -645,61 +669,20 @@ static bool stipple_prepare(struct poulsback_context *c, enum mesa_prim mode)
     c->stipple.current = true;
     return true;
 }
-/* Gallium's 0 and 1 are the same one sample; GL takes a renderbuffer of one declared sample. */
-static unsigned declared_samples(unsigned samples)
-{
-    return samples > 1 ? samples : 0;
-}
-static int scene_sample_snapshot_of(const struct pipe_framebuffer_state *fb,
-                                    const struct pipe_rasterizer_state *raster,
-                                    unsigned min_samples, uint32_t sample_mask,
-                                    struct poulsback_scene_sample_input *out)
-{
-    const struct pipe_surface *color = &fb->cbufs[0], *depth = &fb->zsbuf;
-    struct poulsback_scene_sample_input r;
-    static const struct pipe_rasterizer_state unbound; /* before a draw: no multisampling */
-    if (!raster)
-        raster = &unbound;
-    r = (struct poulsback_scene_sample_input){
-        .version = POULSBACK_SCENE_SAMPLE_INPUT_VERSION,
-        .framebuffer_samples = declared_samples(fb->samples),
-        .effective_framebuffer_samples = util_framebuffer_get_num_samples(fb),
-        .min_samples = min_samples,
-        .sample_mask = sample_mask,
-        .color_resource_samples = declared_samples(color->texture ? color->texture->nr_samples : 0),
-        .color_storage_samples =
-            declared_samples(color->texture ? color->texture->nr_storage_samples : 0),
-        .color_surface_samples = declared_samples(color->nr_samples),
-        .depth_resource_samples = depth->texture ? depth->texture->nr_samples : 0,
-        .depth_storage_samples = depth->texture ? depth->texture->nr_storage_samples : 0,
-        .depth_surface_samples = depth->texture ? depth->nr_samples : 0,
-        .multisample = poulsback_fragment_multisample(raster, fb),
-        .force_persample_interp = raster->force_persample_interp,
-        .no_ms_sample_mask_out = raster->no_ms_sample_mask_out};
-    memcpy(out, &r, sizeof(r));
-    return 0;
-}
-static int scene_sample_snapshot(const struct poulsback_context *c,
-                                 struct poulsback_scene_sample_input *out)
-{
-    return scene_sample_snapshot_of(&c->fb, c->bound[RASTER] ? &c->bound[RASTER]->u.raster : NULL,
-                                    c->min_samples, c->sample_mask, out);
-}
 static uint32_t scene_color_snapshot(const struct poulsback_context *c)
 {
     return poulsback_scene_color_format(poulsback_context_depth_only(c) ? c->scene_target->format
                                                                         : c->fb.cbufs[0].format);
 }
-/* The MTE's cull mode for the bound rasterizer, in the window's orientation
+/* The MTE's cull mode for a rasterizer's CULL_FACE and FRONT_CCW, in the window's orientation
  * (viewport y scale negative: a CCW front face is CW there). */
-static uint32_t mte_cull(const struct pipe_rasterizer_state *r)
+static uint32_t mte_cull(unsigned cull_face, bool front_ccw)
 {
-    if (r->cull_face != PIPE_FACE_BACK && r->cull_face != PIPE_FACE_FRONT)
+    if (cull_face != PIPE_FACE_BACK && cull_face != PIPE_FACE_FRONT)
         return SGX535_WINDOW_MESH_CULL_NONE;
-    return (r->cull_face == PIPE_FACE_BACK) == !!r->front_ccw ? SGX535_WINDOW_MESH_CULL_CW
-                                                              : SGX535_WINDOW_MESH_CULL_CCW;
+    return (cull_face == PIPE_FACE_BACK) == front_ccw ? SGX535_WINDOW_MESH_CULL_CW
+                                                      : SGX535_WINDOW_MESH_CULL_CCW;
 }
-#define WINDOW_ORIGIN_UPPER_LEFT 1u
 /* FB's frame shape. OBJECT: a frame object drawn from the window's own state, none of the bound
  * one. RAW: FB alone, no clear and no depth target. UNIFORMS are borrowed. */
 static int shape_of(struct poulsback_context *c, const struct pipe_framebuffer_state *fb, bool raw,
@@ -710,26 +693,15 @@ static int shape_of(struct poulsback_context *c, const struct pipe_framebuffer_s
                                                         .bottom_edge_rule = 1};
     const struct pipe_rasterizer_state *rs = object ? &window : &c->bound[RASTER]->u.raster;
     const struct pipe_depth_stencil_alpha_state *z = object ? NULL : &c->bound[DEPTH]->u.depth;
-    const float scale[3] = {(float)fb->width * .5f, (float)fb->height * -.5f, .5f};
-    const float translate[3] = {(float)fb->width * .5f, (float)fb->height * .5f, .5f};
-    /* Of a target's one sample: bound_state_supported has refused a draw whose mask lacks it, the
-     * other bits have no effect, and a frame object is drawn whatever the application has set. */
-    const uint32_t sample_mask = UINT_MAX;
-    const unsigned min_samples = object ? 0 : c->min_samples;
     const bool depth = !raw && c->scene_depth_target;
-    struct sgx535_window_mesh_request *m = &shape->mesh.scene.foreground;
-    struct poulsback_scene_sample_input samples = c->scene_samples;
+    struct sgx535_window_mesh_request *m = &shape->scene.foreground;
     uint32_t colour = c->scene_color_format;
     memset(shape, 0, sizeof(*shape));
     if (object) {
         const bool depth_only = !fb->nr_cbufs && fb->zsbuf.texture;
-        if (scene_sample_snapshot_of(fb, NULL, min_samples, sample_mask, &samples))
-            return -EOPNOTSUPP;
         colour = poulsback_scene_color_format(depth_only ? PIPE_FORMAT_B8G8R8A8_UNORM
                                                          : fb->cbufs[0].format);
     }
-    if (poulsback_scene_sample_source(&samples, object ? NULL : c->scene_fragment, &shape->samples))
-        return -EINVAL;
     if (colour != PIPE_FORMAT_B8G8R8A8_UNORM)
         return shape_refused(c, "the frame's colour target");
     if (!object && !depth && (z->depth_enabled || z->depth_writemask))
@@ -741,13 +713,13 @@ static int shape_of(struct poulsback_context *c, const struct pipe_framebuffer_s
     /* a draw sends its own viewport words (draw_viewport) */
     if (!object && !poulsback_context_viewport_reaches(c))
         return shape_refused(c, "the frame's viewport");
-    shape->mesh.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
-    shape->mesh.format = SGX535_DEPTH_D24S8;
-    shape->mesh.no_depth = !depth;
-    shape->mesh.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
-    shape->mesh.scene.packed_background_argb = raw ? 0 : c->frame_clear;
+    shape->version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
+    shape->format = SGX535_DEPTH_D24S8;
+    shape->no_depth = !depth;
+    shape->scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
+    shape->scene.packed_background_argb = raw ? 0 : c->frame_clear;
     m->version = SGX535_WINDOW_MESH_CLIP_VERSION;
-    m->cull = mte_cull(rs);
+    m->cull = mte_cull(rs->cull_face, rs->front_ccw);
     m->profile = SGX535_WINDOW_MESH_PROFILE;
     m->core_id = SGX535_ENGINE121_CORE_ID;
     m->revision = SGX535_ENGINE121_REVISION;
@@ -757,13 +729,6 @@ static int shape_of(struct poulsback_context *c, const struct pipe_framebuffer_s
     m->interpolation = solid  ? SGX535_WINDOW_MESH_NO_INPUT
                        : flat ? SGX535_VARYING_FLAT_REPLICATED
                               : SGX535_VARYING_SMOOTH;
-    m->window = (struct sgx535_window_mesh_window){.origin = WINDOW_ORIGIN_UPPER_LEFT,
-                                                   .half_pixel_center = rs->half_pixel_center,
-                                                   .bottom_edge_rule = 1,
-                                                   .sample_mask = sample_mask,
-                                                   .min_samples = min_samples};
-    memcpy(m->window.viewport_scale_f32, scale, 12);
-    memcpy(m->window.viewport_translate_f32, translate, 12);
     m->uniforms = uniform_count ? uniforms : NULL;
     m->uniform_word_count = uniform_count;
     return 0;
@@ -825,10 +790,7 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
     /* ISPA 31:28 holds the width - 1. */
     if (prim == MESA_PRIM_LINES)
         state.isp.width = (uint8_t)(width_pixels(rs->line_width) - 1u);
-    /* Points and lines are not faces. */
-    if (prim != MESA_PRIM_TRIANGLES)
-        state.isp.cull = SGX535_CULL_NONE;
-    else
+    if (prim == MESA_PRIM_TRIANGLES)
         polygon_mode_isp(rs, &state.isp);
     polygon_offset_isp(rs, prim, &state.isp);
     if (face)
@@ -1003,8 +965,7 @@ static bool first_draw_covers(struct poulsback_context *c, const struct gpu_call
     const unsigned count = mode == MESA_PRIM_TRIANGLES ? 6u : 4u;
     if ((mode != MESA_PRIM_TRIANGLES && mode != MESA_PRIM_TRIANGLE_STRIP &&
          mode != MESA_PRIM_TRIANGLE_FAN) ||
-        d->count != count || (info->index_size && info->primitive_restart) || call->pair ||
-        call->depth_copy || c->fb.nr_cbufs != 1 || !s->texture ||
+        d->count != count || call->pair || call->depth_copy || c->fb.nr_cbufs != 1 || !s->texture ||
         /* a depth or stencil attachment the draw neither tests nor writes keeps its own load */
         (c->fb.zsbuf.texture && (z->depth_enabled || z->depth_writemask || z->stencil[0].enabled ||
                                  z->stencil[1].enabled)) ||
@@ -1068,7 +1029,7 @@ static bool run_has_list(const struct poulsback_index_plan *run)
 }
 /* One GPU draw of the index list INDICES. WHOLE: they are all of DRAW's, or a run from DRAW; a
  * covering first draw needs that. 1 drew it. -ERANGE: draw it in bands of band_rows rows. -E2BIG
- * with vertex_sliced: draw smaller slices. A capacity error or -EOPNOTSUPP appended nothing; any
+ * with vertex_sliced: draw smaller slices. A capacity error or -EOPNOTSUPP appended no draw; any
  * other error stops the context. */
 static int gpu_operation(struct poulsback_context *c, const struct gpu_call *call,
                          const struct pipe_draw_start_count_bias *draw,
@@ -1191,6 +1152,15 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         const uint64_t straight =
             pixels * (straight_code(g.fragment->instruction_count, loop_k) +
                       (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u));
+        if (c->fold_waits && loop_k && !c->call_drawn &&
+            !poulsback_fragment_loop_finishes(fragment,
+                                              sgx535_loop_cap(pixels * (pair ? 2u : 1u), loop_k),
+                                              c->constant[1].data, c->constant[1].bytes)) {
+            refusal = "a loop that the budget may cut";
+            declined = true;
+            e = -EOPNOTSUPP;
+            break;
+        }
         const uint64_t capped = loop_k ? sgx535_loop_cost(pixels * (pair ? 2u : 1u), loop_k) : 0;
         const uint32_t vertex_k = poulsback_vertex_shader_loop_instructions(vs);
         const uint32_t vertex_program = call->prototype->program->instruction_count;
@@ -1272,7 +1242,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         if (!e) {
             e = poulsback_vertex_elements_prepare(
                 c, info->index_size ? draw->index_bias : 0, indices->low, indices->high,
-                indices->first_vertex, indices->gather, indices->provoking,
+                indices->first_vertex, indices->gather, indices->span, indices->provoking,
                 mesa_vertices_per_prim(indices->list), indices->flat, &inputs);
             if (e == -EOPNOTSUPP) { /* a fetch beyond its buffer: skipped, not fatal */
                 refusal = "a vertex fetch beyond its buffer";
@@ -1330,23 +1300,18 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         }
         poulsback_frame_shape face_shapes[2];
         const poulsback_frame_shape *shapes[2] = {shape, shape};
-        struct poulsback_frame_prepare foreground[2] = {
-            {.shape = shape, .gpu = &g, .gpu_flat = g.flat, .f32 = g.color}, {0}};
+        struct poulsback_frame_prepare foreground[2] = {{.shape = shape, .gpu = &g}, {0}};
         if (pair) {
             mate = g;
-            const struct pipe_rasterizer_state *rs = &c->bound[RASTER]->u.raster;
-            struct pipe_rasterizer_state face_raster = *rs;
+            const bool ccw = c->bound[RASTER]->u.raster.front_ccw;
             face_shapes[0] = face_shapes[1] = *shape;
-            face_raster.cull_face = PIPE_FACE_BACK;
-            face_shapes[0].mesh.scene.foreground.cull = mte_cull(&face_raster);
-            face_raster.cull_face = PIPE_FACE_FRONT;
-            face_shapes[1].mesh.scene.foreground.cull = mte_cull(&face_raster);
+            face_shapes[0].scene.foreground.cull = mte_cull(PIPE_FACE_BACK, ccw);
+            face_shapes[1].scene.foreground.cull = mte_cull(PIPE_FACE_FRONT, ccw);
             shapes[0] = &face_shapes[0];
             shapes[1] = &face_shapes[1];
             mate.fragment = &faces[1];
             foreground[0].shape = shapes[0];
-            foreground[1] = (struct poulsback_frame_prepare){
-                .shape = shapes[1], .gpu = &mate, .gpu_flat = mate.flat, .f32 = mate.color};
+            foreground[1] = (struct poulsback_frame_prepare){.shape = shapes[1], .gpu = &mate};
         }
         /* The TA window bounds a frame's draws; a merged run's entry holds several sub-draws, so
          * they are counted apart. */
@@ -1405,21 +1370,43 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         if (!e)
             e = poulsback_vertex_elements_emit(c, &inputs, sequence, &g);
         if (!e)
-            e = poulsback_context_operation_commit(c, &capture, &load, &objects);
+            /* A load draw samples through the capture; without one only a draw that the frame has
+             * makes it hold the textures. */
+            e = poulsback_context_operation_commit(
+                c, load.needed && !load.sampled && !load.no_color_load ? &capture : NULL, &load,
+                &objects);
         if (!e) {
-            /* A pair has no query side effect until both faces are appended. */
             if (pair) {
                 mate = g;
                 mate.fragment = &faces[1];
                 const struct poulsback_frame_gpu_draw draws[2] = {g, mate};
                 e = poulsback_ws_render_draw_gpu_pair(c->render, shapes, draws);
+            } else {
+                e = poulsback_ws_render_draw_gpu(c->render, shape, &g);
+                if (e == -EOPNOTSUPP) {
+                    /* The writer left the frame as it was before the draw: the draw is skipped, and
+                     * the frame goes on with its clear, load and helper objects
+                     * (docs/internals/mesa/draw-state.md#a-draw-the-frame-writer-refuses). */
+                    refusal = writer_refusal;
+                    declined = true;
+                    if (load.covered) {
+                        /* The target's colour was not loaded, as this draw was to cover it: the
+                         * frame, which has nothing else, is dropped and the next one loads. */
+                        c->frame_cleared = false;
+                        const int dropped = poulsback_context_flush_frame(c);
+                        if (dropped)
+                            e = dropped, fatal = true;
+                    }
+                    break;
+                }
             }
+            if (!e)
+                e = poulsback_context_texture_capture_adopt(c, &capture);
+            /* No query side effect until the draw, or both faces of a pair, are appended. */
             if (!e) {
                 uint8_t committed = poulsback_context_query_counter(c);
                 assert(committed == counter);
                 (void)committed;
-                if (!pair)
-                    e = poulsback_ws_render_draw_gpu(c->render, shape, &g);
             }
         }
         if (e)
@@ -1461,8 +1448,10 @@ done:
     }
     if (fatal && e)
         return refuse(c, e);
-    if (declined && !c->error)
+    if (declined && !c->error) {
+        c->fold_declined |= c->fold_waits && !c->call_drawn;
         return gpu_refused(c, refusal);
+    }
     c->call_drawn |= !e;
     return e ? e : 1;
 }
@@ -1514,7 +1503,7 @@ static bool sub_draw_passed(struct poulsback_context *c, const struct gpu_call *
 {
     if (result == 1 || !call->open)
         return result == 1;
-    poulsback_context_outcome(c, result, "draw");
+    poulsback_context_outcome(c, result, POULSBACK_METRICS_DRAW);
     c->refusal = NULL;
     return !c->error;
 }
@@ -1969,7 +1958,8 @@ static void twin_prepare(struct poulsback_context *c, enum mesa_prim mode)
            !(fs->u.fs.twin[k].used && !memcmp(fs->u.fs.twin[k].group, group, sizeof(group))))
         k++;
     if (k == 2u) {
-        if (!fold_admit(fs, poulsback_ws_render_open_frame(c->render)))
+        /* a value that waits may need the frame's compile (call_redrawn) */
+        if (c->fold_waits || !fold_admit(fs, c->frames))
             return;
         k = fs->u.fs.twin_next;
         fs->u.fs.twin_next = (uint8_t)(k ^ 1u);
@@ -2005,8 +1995,9 @@ static void twin_refuse(struct poulsback_context *c, bool vertex)
 }
 /* Whether the backend refused the call's fragment program before an operation of the call drew: the
  * caller then draws the call again, with USE's reads of the containers or, where none was read
- * without, with the bound program for its twin or uniform-value variant. Once something is drawn, a
- * slice, a band or a part of a run too, the refusal is the call's. */
+ * without, with the bound program for its twin or uniform-value variant, or with a variant for the
+ * program whose new value waits (that program's loops may also be too long). Once something is
+ * drawn, a slice, a band or a part of a run too, the refusal is the call's. */
 static bool call_redrawn(struct poulsback_context *c)
 {
     const bool period = c->period_declined, twin = c->twin_declined, fold = c->fold_declined;
@@ -2018,6 +2009,8 @@ static bool call_redrawn(struct poulsback_context *c)
         c->period_off = true;
     else if (twin)
         twin_refuse(c, false);
+    else if (c->fold_waits)
+        fold_choose(c, true);
     else {
         /* state_draw drops the variant once the program has drawn */
         c->bound[FS]->u.fs.fold_current = NULL;
@@ -2108,7 +2101,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         if (!components[i] || a->vertex_buffer_index >= c->vb_count)
             return gpu_refused(c, "element format");
     }
-    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS + 1];
+    struct sgx535_vertex_tc tc[SGX535_VERTEX_LINK_TCS];
     uint32_t tc_count = poulsback_fragment_tcs(fragment, tc);
     for (uint32_t t = 0; t < tc_count; ++t)
         tc[t].unclamped = !rs->clamp_vertex_color;
@@ -2187,6 +2180,10 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
     if (!vertex)
         vertex = poulsback_vertex_shader_program_biased(
             vs->u.vs.gpu, components, tc, tcs, clip_planes, forms, scale.scaled ? &scale : NULL);
+    if (!vertex && c->fold_waits) { /* a variant may read fewer coordinates */
+        fold_choose(c, true);
+        return gpu_draw(c, info, open, draws, n, depth_copy);
+    }
     if (!vertex)
         return gpu_refused(c, poulsback_vertex_forms_expand(forms)
                                   ? "a vertex texture read past the program's limits"
@@ -2298,16 +2295,6 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         return gpu_draw(c, info, open, draws, n, depth_copy);
     return sub_draw_passed(c, &call, drawn) ? 1 : drawn;
 }
-/* Taken for the draw and dropped in draw_end; scene_fragment is borrowed from the bound CSO. */
-static int scene_snapshots(struct poulsback_context *c)
-{
-    c->scene_fragment = c->bound[FS]->u.fs.nir;
-    int e = scene_sample_snapshot(c, &c->scene_samples);
-    if (e)
-        return e;
-    c->scene_color_format = scene_color_snapshot(c);
-    return 0;
-}
 static int unbacked_draw(struct poulsback_context *c)
 {
     const struct state *vs = c->bound[VS], *fs = c->bound[FS];
@@ -2331,22 +2318,19 @@ static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *
         return e;
     if (!state_supported(c, !c->frame_cleared) || !primitive_state_supported(c, info->mode))
         return -EOPNOTSUPP;
-    e = poulsback_context_refresh_constants(c);
-    if (!e)
-        e = scene_snapshots(c);
-    if (e)
-        return e;
+    c->scene_color_format = scene_color_snapshot(c);
     fold_prepare(c, info->mode);
     twin_prepare(c, info->mode);
     const uint64_t prepared = poulsback_metrics_clock();
     struct state *fs = c->bound[FS];
-    const bool folded = fs->u.fs.fold_current != NULL;
     const int drawn = gpu_draw(c, info, open, draws, n, depth_copy);
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_VERTEX_GPU, prepared);
+    if (c->fold_waits)
+        poulsback_metrics_fold_generic();
     /* The backend refused the variant (fold_last, the call's) and the program drew: the slot keeps
      * its key and leaves the next draws to the program at once. Where the program is refused too, a
      * later state may draw the variant again. */
-    if (folded && !fs->u.fs.fold_current && c->call_drawn) {
+    if (c->folded && !fs->u.fs.fold_current && c->call_drawn) {
         struct poulsback_fragment **refused_variant =
             &fs->u.fs.fold_slot[fs->u.fs.fold_last].fragment;
         poulsback_fragment_destroy(*refused_variant);
@@ -2362,13 +2346,12 @@ static void draw_end(struct poulsback_context *c, int e)
 {
     if (c->bound[FS])
         c->bound[FS]->u.fs.fold_current = c->bound[FS]->u.fs.twin_current = NULL;
+    c->fold_waits = c->folded = false;
     c->period_off = false;
-    c->scene_fragment = NULL;
-    memset(&c->scene_samples, 0, sizeof(c->scene_samples));
     c->scene_color_format = 0;
     if (c->mipmap_pass)
         c->mipmap_pass->draw_error = e;
-    poulsback_context_outcome(c, e, "draw");
+    poulsback_context_outcome(c, e, POULSBACK_METRICS_DRAW);
 }
 /* POULSBACK_SELFCHECK: a digest of the state a draw reads, which nothing may change while a draw is
  * open: a hook goes through ctx, which draws it first. */
@@ -2386,7 +2369,6 @@ static uint64_t open_key(const struct poulsback_context *c)
     KEY(&c->query_active, sizeof(c->query_active));
     KEY(&c->query_paused, sizeof(c->query_paused));
     for (unsigned k = 0; k < 2; k++) {
-        KEY(&c->constant[k].resource, sizeof(c->constant[k].resource));
         KEY(&c->constant[k].bytes, sizeof(c->constant[k].bytes));
         KEY(c->constant[k].data, c->constant[k].data ? c->constant[k].bytes : 0u);
     }
@@ -2525,8 +2507,7 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
     struct poulsback_open_draw *o = &c->open;
     const struct pipe_vertex_buffer *vb = o->latest;
     uint32_t stride[PB_VERTEX_BUFFERS], lo[PB_VERTEX_BUFFERS], hi[PB_VERTEX_BUFFERS];
-    if (info->primitive_restart ||
-        (info->index_size && (!info->has_user_indices || !info->index.user)) ||
+    if ((info->index_size && (!info->has_user_indices || !info->index.user)) ||
         !user_rows(c, vb, stride, lo, hi))
         return false;
     unsigned k = 0;
@@ -2611,7 +2592,6 @@ static int user_draw(struct poulsback_context *c, const struct poulsback_open_dr
 {
     struct pipe_draw_info info = open->info;
     info.index_size = 2, info.has_user_indices = true, info.index.user = open->index;
-    info.primitive_restart = false;
     for (unsigned i = 0; i < c->vb_count; i++)
         c->vb[i] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = open->row[i]};
     return state_draw(c, &info, open, open->draw, open->count, false);
@@ -2795,7 +2775,7 @@ static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsi
     c->refusal = NULL;
     e = poulsback_context_framebuffer_ready(c);
     if (e) {
-        poulsback_context_outcome(c, e, "draw");
+        poulsback_context_outcome(c, e, POULSBACK_METRICS_DRAW);
         return;
     }
     if (no_framebuffer(c))
@@ -2811,7 +2791,7 @@ static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsi
         if (z && ((z->depth_enabled && z->depth_writemask) || stencil_writes(&z->stencil[0]) ||
                   stencil_writes(&z->stencil[1]))) {
             refused(c, "a depth or stencil write into two colour targets");
-            skip(c, "draw");
+            skip(c, POULSBACK_METRICS_DRAW);
             return;
         }
         struct pipe_framebuffer_state all = c->fanout, one;
@@ -2835,7 +2815,7 @@ static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsi
     }
     if (arguments == CALL_INDIRECT) {
         refused(c, "an indirect draw");
-        skip(c, "draw");
+        skip(c, POULSBACK_METRICS_DRAW);
         return;
     }
     const bool depth_copy = poulsback_context_depth_copy_draw(c, info, draws, n);
@@ -2847,7 +2827,7 @@ static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsi
         return;
     if (arguments == CALL_SHAPE) {
         refused(c, "instancing, or a primitive other than points, lines or triangles");
-        skip(c, "draw");
+        skip(c, POULSBACK_METRICS_DRAW);
         return;
     }
     if (arguments == CALL_SPAN) {
@@ -2859,7 +2839,7 @@ static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsi
         if (e == POULSBACK_WIDE_REPLAY)
             wide_replay(c);
         else
-            poulsback_context_outcome(c, e, "draw");
+            poulsback_context_outcome(c, e, POULSBACK_METRICS_DRAW);
         return;
     }
     if (!c->bound[VS] || !c->bound[VS]->u.vs.gpu || !c->bound[FS] || !c->bound[FS]->u.fs.backend) {
@@ -2926,60 +2906,6 @@ static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned
     }
     if ((flags & PIPE_FLUSH_END_OF_FRAME) && poulsback_metrics_on())
         poulsback_metrics_swap(p->screen);
-}
-/* The upload callbacks, the same in every context, wrapped only while metrics are active. */
-static struct {
-    void (*buffer_subdata)(struct pipe_context *, struct pipe_resource *, unsigned, unsigned,
-                           unsigned, const void *);
-    void (*texture_subdata)(struct pipe_context *, struct pipe_resource *, unsigned, unsigned,
-                            const struct pipe_box *, const void *, unsigned, uintptr_t);
-    void (*buffer_unmap)(struct pipe_context *, struct pipe_transfer *);
-    void (*texture_unmap)(struct pipe_context *, struct pipe_transfer *);
-} upload;
-static void metered_buffer_subdata(struct pipe_context *p, struct pipe_resource *r, unsigned usage,
-                                   unsigned offset, unsigned size, const void *data)
-{
-    const uint64_t start = poulsback_metrics_clock();
-    upload.buffer_subdata(p, r, usage, offset, size, data);
-    poulsback_metrics_elapsed(POULSBACK_METRICS_NS_UPLOAD, start);
-}
-static void metered_texture_subdata(struct pipe_context *p, struct pipe_resource *r, unsigned level,
-                                    unsigned usage, const struct pipe_box *box, const void *data,
-                                    unsigned stride, uintptr_t layer_stride)
-{
-    const uint64_t start = poulsback_metrics_clock();
-    upload.texture_subdata(p, r, level, usage, box, data, stride, layer_stride);
-    poulsback_metrics_elapsed(POULSBACK_METRICS_NS_UPLOAD, start);
-}
-static void metered_buffer_unmap(struct pipe_context *p, struct pipe_transfer *t)
-{
-    const uint64_t start = poulsback_metrics_clock();
-    upload.buffer_unmap(p, t);
-    poulsback_metrics_elapsed(POULSBACK_METRICS_NS_UPLOAD, start);
-}
-static void metered_texture_unmap(struct pipe_context *p, struct pipe_transfer *t)
-{
-    const uint64_t start = poulsback_metrics_clock();
-    upload.texture_unmap(p, t);
-    poulsback_metrics_elapsed(POULSBACK_METRICS_NS_UPLOAD, start);
-}
-static void meter_uploads(struct pipe_context *p)
-{
-    static pthread_mutex_t once = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&once);
-    if (!upload.buffer_subdata) {
-        upload.buffer_subdata = p->buffer_subdata, upload.texture_subdata = p->texture_subdata;
-        upload.buffer_unmap = p->buffer_unmap, upload.texture_unmap = p->texture_unmap;
-    }
-    pthread_mutex_unlock(&once);
-    if (p->buffer_subdata == upload.buffer_subdata)
-        p->buffer_subdata = metered_buffer_subdata;
-    if (p->texture_subdata == upload.texture_subdata)
-        p->texture_subdata = metered_texture_subdata;
-    if (p->buffer_unmap == upload.buffer_unmap)
-        p->buffer_unmap = metered_buffer_unmap;
-    if (p->texture_unmap == upload.texture_unmap)
-        p->texture_unmap = metered_texture_unmap;
 }
 static void destroy(struct pipe_context *p)
 {
@@ -3127,75 +3053,66 @@ static void destroy(struct pipe_context *p)
     for (i = 0; i < c->vb_count; i++)
         if (!c->vb[i].is_user_buffer)
             pipe_resource_reference(&c->vb[i].buffer.resource, NULL);
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 2; i++)
         free(c->constant[i].data);
-        pipe_resource_reference(&c->constant[i].resource, NULL);
-    }
     p->screen->fence_reference(p->screen, &c->last_fence, NULL);
     free_context(c);
+}
+/* A context that was not made, and why, for the screen's message. */
+static struct pipe_context *not_created(struct poulsback_context *c, int e)
+{
+    if (c) {
+        if (c->render)
+            poulsback_ws_render_destroy(c->render);
+        if (c->base.stream_uploader)
+            u_upload_destroy(c->base.stream_uploader);
+        free_context(c);
+    }
+    errno = -e;
+    return NULL;
 }
 struct pipe_context *poulsback_context_create(struct pipe_screen *s, void *priv, unsigned flags)
 {
     struct poulsback_context *c;
     int e;
     /* Robust access: a draw reads a buffer inside its bytes or is skipped by name, its indices are
-     * a copy made before their range is read, its constants a range-checked snapshot. Losing the
-     * context on a reset is st/mesa's part, through the reset hooks. */
-    if (!s || !s->fence_reference ||
+     * a copy made before their range is read, its constants a copy made at the binding. Losing
+     * the context on a reset is st/mesa's part, through the reset hooks. */
+    if (!s || !s->fence_reference || !s->fence_finish ||
         (flags & ~(unsigned)(PIPE_CONTEXT_DEBUG | PIPE_CONTEXT_LOSE_CONTEXT_ON_RESET |
                              PIPE_CONTEXT_ROBUST_BUFFER_ACCESS)))
-        return NULL;
+        return not_created(NULL, -EINVAL);
     c = calloc(1, sizeof(*c));
     if (!c)
-        return NULL;
+        return not_created(NULL, -ENOMEM);
     list_inithead(&c->states);
     poulsback_lost_view_init(&c->lost);
     c->base.screen = s;
     c->base.priv = priv;
     c->failed_fence = poulsback_fence_create_failed(-EIO);
     c->signalled_fence = poulsback_fence_create_signalled();
-    if (!c->failed_fence || !c->signalled_fence) {
-        free_context(c);
-        return NULL;
-    }
+    if (!c->failed_fence || !c->signalled_fence)
+        return not_created(c, -ENOMEM);
     c->sample_mask = UINT_MAX;
     c->robust_access = flags & PIPE_CONTEXT_ROBUST_BUFFER_ACCESS;
     c->base.stream_uploader = u_upload_create_default(&c->base);
-    if (!c->base.stream_uploader) {
-        free_context(c);
-        return NULL;
-    }
+    if (!c->base.stream_uploader)
+        return not_created(c, -ENOMEM);
     c->base.const_uploader = c->base.stream_uploader;
     c->row_uploader = u_upload_create(&c->base, POULSBACK_ROW_UPLOADER_BYTES,
                                       PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_STREAM, 0);
     e = c->row_uploader ? poulsback_resource_render_create(s, &c->render) : -ENOMEM;
-    if (e) {
-        u_upload_destroy(c->base.stream_uploader);
-        free_context(c);
-        return NULL;
-    }
-    if (poulsback_ws_render_depth_scene_version(c->render) != POULSBACK_RENDER_DEPTH_SCENE_ABI ||
-        !s->fence_finish) {
-        poulsback_ws_render_destroy(c->render);
-        u_upload_destroy(c->base.stream_uploader);
-        free_context(c);
-        return NULL;
-    }
+    if (e)
+        return not_created(c, e);
     u_index_init();
     e = poulsback_sampler_bank_create(&c->base, &c->samplers);
-    if (e) {
-        poulsback_ws_render_destroy(c->render);
-        u_upload_destroy(c->base.stream_uploader);
-        free_context(c);
-        return NULL;
-    }
+    if (e)
+        return not_created(c, e);
     poulsback_metrics_bind(c->base.screen, true);
     c->base.destroy = destroy;
     c->base.draw_vbo = draw;
     c->base.flush = flush;
     poulsback_context_frame_init(c);
     poulsback_context_state_init(c);
-    if (poulsback_metrics_active())
-        meter_uploads(&c->base);
     return &c->base;
 }

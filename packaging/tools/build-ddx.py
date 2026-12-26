@@ -93,14 +93,9 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument(
         "--server",
-        choices=("auto", "xorg", "xlibre"),
-        default="auto",
+        required=True,
+        choices=("xorg", "xlibre"),
         help="Expected server family (verified by feature probes)",
-    )
-    parser.add_argument(
-        "--pc-name",
-        default="",
-        help="Explicit pkg-config package name (defaults to xlibre-server for xlibre, xorg-server for xorg)",
     )
     parser.add_argument("--pkg-config-path", default="", help="Prepend to PKG_CONFIG_PATH")
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
@@ -117,25 +112,14 @@ def main():
         old = env.get("PKG_CONFIG_PATH", "")
         env["PKG_CONFIG_PATH"] = f"{args.pkg_config_path}:{old}" if old else args.pkg_config_path
 
-    pc_name = args.pc_name
-    if not pc_name:
-        if args.server == "xlibre":
-            pc_name = "xlibre-server"
-        elif args.server == "xorg":
-            pc_name = "xorg-server"
-        else:
-            has_xlibre = (
-                subprocess.run(["pkg-config", "--exists", "xlibre-server"], env=env).returncode == 0
-            )
-            pc_name = "xlibre-server" if has_xlibre else "xorg-server"
-
+    pc_name = f"{args.server}-server"
     sdk_cflags = pkg_config(pc_name, "--cflags", env)
     pixman_cflags = pkg_config("pixman-1", "--cflags", env)
     drm_cflags = pkg_config("libdrm", "--cflags", env)
     drm_libs = pkg_config("libdrm", "--libs", env)
 
     backend = detect_server_backend(args.cc, [*sdk_cflags, *pixman_cflags], env)
-    if args.server != "auto" and backend != args.server:
+    if backend != args.server:
         raise RuntimeError(
             f"Configured for {args.server} ({pc_name}), but feature probes detected {backend}"
         )

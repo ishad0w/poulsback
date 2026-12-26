@@ -4,7 +4,7 @@
 /* The ISP words (src/raster/sgx535_isp_words.c) against EMGD-form vectors
  * (docs/re/findings/fragment-state-and-textures.md#isp-state-and-epilogues; the two-sided
  * partial-mask rows and the punch-through rows are uncaptured, see their comments),
- * bottom-up orientation, and the refusals. CPU only. */
+ * both front-face windings, and the refusals. CPU only. */
 #include "sgx535_isp_words.h"
 #include <math.h>
 #include <stdio.h>
@@ -105,15 +105,6 @@ static const struct expected cases[] = {
       .bf_ispc = 0x0e02ff0f,
       .has_ispc = 1,
       .two_sided = 1}},
-    {"cull back",
-     {DEPTH(LESS, 1), .cull = SGX535_CULL_BACK, .front_ccw = 1, .colormask = 15},
-     {.ispa = 0x00400200, .ispb = 0xf0, .cull = 1}},
-    {"cull front",
-     {DEPTH(LESS, 1), .cull = SGX535_CULL_FRONT, .front_ccw = 1, .colormask = 15},
-     {.ispa = 0x00400200, .ispb = 0xf0, .cull = 2}},
-    {"cull back cw front",
-     {DEPTH(LESS, 1), .cull = SGX535_CULL_BACK, .colormask = 15},
-     {.ispa = 0x00400200, .ispb = 0xf0, .cull = 2}},
     /* pass types and UPASSCTL */
     {"blend",
      {.depth_func = LESS, .depth_write = 1, .pass_type = 1, .colormask = 15},
@@ -277,8 +268,7 @@ static bool same(const struct sgx535_isp_words *a, const struct sgx535_isp_words
     return a->ispa == b->ispa && a->ispb == b->ispb && a->has_ispc == b->has_ispc &&
            (!a->has_ispc || a->ispc == b->ispc) && a->two_sided == b->two_sided &&
            (!a->two_sided ||
-            (a->bf_ispa == b->bf_ispa && a->bf_ispb == b->bf_ispb && a->bf_ispc == b->bf_ispc)) &&
-           a->cull == b->cull;
+            (a->bf_ispa == b->bf_ispa && a->bf_ispb == b->bf_ispb && a->bf_ispc == b->bf_ispc));
 }
 
 static void emgd_words(void)
@@ -287,29 +277,21 @@ static void emgd_words(void)
         struct sgx535_isp_words w;
         CHECK(sgx535_isp_words(&cases[i].state, &w));
         if (!same(&w, &cases[i].words))
-            fprintf(stderr, "%s: %08x %08x %08x %08x %08x %08x cull %u\n", cases[i].name, w.ispa,
-                    w.ispb, w.ispc, w.bf_ispa, w.bf_ispb, w.bf_ispc, w.cull);
+            fprintf(stderr, "%s: %08x %08x %08x %08x %08x %08x\n", cases[i].name, w.ispa, w.ispb,
+                    w.ispc, w.bf_ispa, w.bf_ispb, w.bf_ispc);
         CHECK(same(&w, &cases[i].words));
     }
 }
 
-/* A bottom-up FBO undoes the window's swap: GL's front in ISPA, the cull
- * values reversed (docs/hardware/3d.md#pixel-pds-and-isp-words; no capture). CW front faces swap the faces
- * again, in either orientation. */
-static void bottom_up(void)
+/* CW front faces swap the faces: GL's front in ISPA, its back in BF-ISPA
+ * (docs/hardware/3d.md#pixel-pds-and-isp-words). */
+static void winding(void)
 {
     struct sgx535_isp_state s = cases[9].state;
     struct sgx535_isp_words w;
-    s.bottom_up = 1;
-    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00400b11 && w.bf_ispa == 0x00400b22);
-    s.front_ccw = 0;
     CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00400b22 && w.bf_ispa == 0x00400b11);
-    s.bottom_up = 0;
+    s.front_ccw = 0;
     CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00400b11 && w.bf_ispa == 0x00400b22);
-    s = cases[12].state, s.bottom_up = 1;
-    CHECK(sgx535_isp_words(&s, &w) && w.cull == 2);
-    s = cases[13].state, s.bottom_up = 1;
-    CHECK(sgx535_isp_words(&s, &w) && w.cull == 1);
 }
 
 /* Every pass type is ISPA 27:25 and BF-ISPA 27:25 alone: on a two-sided stencil state the other
@@ -329,17 +311,17 @@ static void pass_types(void)
     }
 }
 
-/* The main face is the one ISPA's reference belongs to: GL's front when the FBO's orientation
- * and the front face's winding agree, GL's back otherwise (the shared choice of the words and of
- * the stencil state a visibility test feeds back). */
+/* The main face is the one ISPA's reference belongs to: GL's back with CCW front
+ * faces, its front with CW ones (the shared choice of the words and of the stencil state a
+ * visibility test feeds back). */
 static void main_face(void)
 {
     struct sgx535_isp_state s = {.stencil_test = 1};
     s.front.ref = 0x11, s.back.ref = 0x22;
-    for (unsigned flags = 0; flags < 4; flags++) {
+    for (unsigned ccw = 0; ccw < 2; ccw++) {
         struct sgx535_isp_words w;
-        s.bottom_up = flags & 1u, s.front_ccw = flags >> 1 & 1u;
-        CHECK(sgx535_isp_main_face(&s) == (s.bottom_up == s.front_ccw ? &s.front : &s.back));
+        s.front_ccw = (uint8_t)ccw;
+        CHECK(sgx535_isp_main_face(&s) == (ccw ? &s.back : &s.front));
         CHECK(sgx535_isp_words(&s, &w) && (w.ispa & 0xffu) == sgx535_isp_main_face(&s)->ref);
         CHECK(!w.two_sided || (w.bf_ispa & 0xffu) != (w.ispa & 0xffu));
     }
@@ -368,32 +350,22 @@ static void vistest(void)
 }
 
 /* EMGD's lines and points scenes: the triangle words with the object type in
- * ISPA 18:15 (0x01d08200 lines, 0x01d18200 points), and points cull CCW
- * though the scene culls nothing (vertex-fetch-and-output.md). The two
- * sprite types that fill the coordinate TC0 are the field's values 2 and 4
- * (EMGD's SPRITE10UV and SPRITE01UV), their cull the points'. */
+ * ISPA 18:15 (0x01d08200 lines, 0x01d18200 points). The two sprite types that
+ * fill the coordinate TC0 are the field's values 2 and 4 (EMGD's SPRITE10UV and SPRITE01UV). */
 static void objects(void)
 {
     struct sgx535_isp_state s = cases[3].state; /* depth test off */
     struct sgx535_isp_words w;
-    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d00200 && w.cull == 0);
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d00200);
     s.object = SGX535_ISP_LINES;
-    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d08200 && w.cull == 0);
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d08200);
     s.object = SGX535_ISP_SPRITES;
-    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d18200 && w.cull == 2);
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d18200);
     CHECK(SGX535_ISP_SPRITE10UV == 2 && SGX535_ISP_SPRITE01UV == 4);
     s.object = SGX535_ISP_SPRITE10UV;
-    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d10200 && w.cull == 2);
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d10200);
     s.object = SGX535_ISP_SPRITE01UV;
-    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d20200 && w.cull == 2);
-    /* the other face-less object, lines, and the triangles keep the faces' cull */
-    s.cull = SGX535_CULL_BACK, s.front_ccw = 1;
-    s.object = SGX535_ISP_TRIANGLES;
-    CHECK(sgx535_isp_words(&s, &w) && w.cull == 1);
-    s.object = SGX535_ISP_LINES;
-    CHECK(sgx535_isp_words(&s, &w) && w.cull == 1);
-    s.object = SGX535_ISP_SPRITE01UV;
-    CHECK(sgx535_isp_words(&s, &w) && w.cull == 2);
+    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x01d20200);
 }
 
 /* A line or point width (ISPA 31:28, width - 1: the capture's width 1 is 0x01d08200, width 3 is
@@ -409,29 +381,24 @@ static void outlines(void)
     for (unsigned width = 0; width < 16; width++) {
         s.width = (uint8_t)width;
         CHECK(sgx535_isp_words(&s, &w) && w.ispa == (0x01d08200u | width << 28) && !w.two_sided &&
-              w.ispb == 0xf0 && w.cull == 0);
+              w.ispb == 0xf0);
     }
     s.width = 2;
     CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x21d08200u);
     s.width = 16;
     CHECK(!sgx535_isp_words(&s, &w));
     s.width = 0;
-    /* the two outline objects keep the faces' cull (only the sprites are copied CCW) */
     CHECK(SGX535_ISP_LINETRI == 5 && SGX535_ISP_POINTTRI == 6);
     s = cases[2].state; /* depth less, mask off: 0x00500200 */
     s.object = SGX535_ISP_LINETRI;
     CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00528200u && !w.two_sided && !w.has_ispc);
     s.object = SGX535_ISP_POINTTRI, s.width = 4;
     CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x40530200u && !w.two_sided);
-    s.cull = SGX535_CULL_BACK, s.front_ccw = 1;
-    CHECK(sgx535_isp_words(&s, &w) && w.cull == 1);
-    s.object = SGX535_ISP_LINETRI;
-    CHECK(sgx535_isp_words(&s, &w) && w.cull == 1);
 
     /* Front LINE, back FILL, no stencil: two-sided by the mode alone (bit 11; EMGD's captured words:
      * ISPA without C, BF-ISPA with C, BF-ISPB = ISPB, BF-ISPC 0e000000 = ALWAYS, KEEP, masks 0).
-     * The window (y flipped, CCW front) puts GL's back in ISPA and its front in BF-ISPA; a
-     * bottom-up FBO and CW front faces each swap them. */
+     * The window (y flipped, CCW front) puts GL's back in ISPA and its front in BF-ISPA; CW
+     * front faces swap them. */
     s = cases[0].state; /* depth never: 0x00000200 */
     s.depth_func = LESS, s.front_ccw = 1;
     s.object = SGX535_ISP_LINETRI, s.width = 0;
@@ -442,19 +409,15 @@ static void outlines(void)
     CHECK(sgx535_isp_words(&s, &w) && w.two_sided && !w.has_ispc && w.ispa == 0x00400a00u &&
           w.bf_ispa == 0x00428b00u && w.bf_ispb == 0xf0 && w.bf_ispc == 0x0e000000u &&
           w.ispb == 0xf0);
-    s.bottom_up = 1;
+    s.front_ccw = 0;
     CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00428a00u && w.bf_ispa == 0x00400b00u);
-    s.bottom_up = 0, s.front_ccw = 0;
-    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00428a00u && w.bf_ispa == 0x00400b00u);
-    s.bottom_up = 1;
-    CHECK(sgx535_isp_words(&s, &w) && w.ispa == 0x00400a00u && w.bf_ispa == 0x00428b00u);
     /* the capture's own state: depth off (ALWAYS, no depth write) */
     f = s;
-    f.bottom_up = 0, f.front_ccw = 1, f.depth_test = 0;
+    f.front_ccw = 1, f.depth_test = 0;
     CHECK(sgx535_isp_words(&f, &w) && w.ispa == 0x01d00a00u && w.bf_ispa == 0x01d28b00u &&
           w.ispb == 0xf0 && w.bf_ispb == 0xf0 && w.bf_ispc == 0x0e000000u);
     /* both faces drawn, each with its own outline and width */
-    s.bottom_up = 0, s.front_ccw = 1;
+    s.front_ccw = 1;
     s.object = SGX535_ISP_LINETRI, s.width = 2;
     s.back_object = SGX535_ISP_POINTTRI, s.back_width = 4;
     CHECK(sgx535_isp_words(&s, &w) && w.two_sided && w.ispa == 0x40430a00u &&
@@ -527,9 +490,7 @@ static void refusals(void)
         CHECK(!sgx535_isp_words(&s, &w));
         s.offset_units = 0;
     }
-    s.offset = 0, s.cull = SGX535_CULL_BOTH;
-    CHECK(!sgx535_isp_words(&s, &w));
-    s.cull = 0, s.depth_func = 8;
+    s.offset = 0, s.depth_func = 8;
     CHECK(!sgx535_isp_words(&s, &w));
     s.depth_func = LESS, s.stencil_test = 1, s.back.zpass = 8;
     CHECK(!sgx535_isp_words(&s, &w));
@@ -642,7 +603,7 @@ static void zs_write(void)
 int main(void)
 {
     emgd_words();
-    bottom_up();
+    winding();
     pass_types();
     main_face();
     vistest();

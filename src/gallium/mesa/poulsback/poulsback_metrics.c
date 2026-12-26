@@ -42,7 +42,8 @@ void poulsback_metrics_refused(int e)
         atexit(refusals_at_exit);
 }
 static const char *const skip_names[POULSBACK_METRICS_SKIPS] = {
-    "skipped_draws", "skipped_clears", "skipped_blits", "programs_refused", "context_stops"};
+    "skipped_draws", "skipped_clears",   "skipped_blits",
+    "skipped_maps",  "programs_refused", "context_stops"};
 /* The first SKIP_REASONS distinct pairs; later ones count only in their kind's total. The reason's
  * text is copied, since some lie in a refused program's own buffer. */
 #define SKIP_REASONS 32u
@@ -446,7 +447,6 @@ static void append_routes(char *line, size_t *used)
                                                               "open_vb_closed_span",
                                                               "open_map_kept",
                                                               "open_map_closed_usage",
-                                                              "open_map_closed_constant",
                                                               "open_map_closed_overlap",
                                                               "open_join_closed_transfer",
                                                               "fetch_beside_map",

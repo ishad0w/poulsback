@@ -1652,6 +1652,8 @@ static bool epilogue_run(const float src[4], uint32_t target, uint32_t blend_col
     for (unsigned c = 0; c < 4; c++)
         if (!((uint32_t)variant.colormask >> c & 1u)) {
             const uint32_t mask = 0xffu << (8u * (unsigned)"\2\1\0\3"[c]);
+            /* a program that writes some channels alone keeps the others itself */
+            CHECK(!variant.colormask || sim.pixel[0].discarded || !((*out ^ target) & mask));
             *out = (*out & ~mask) | (target & mask);
         }
     *discarded = sim.pixel[0].discarded;
@@ -3255,6 +3257,43 @@ static void normalized_shadow_programs(unsigned *seed)
     free(b);
 }
 
+/* A plain sampler's read of a depth texture whose state compares returns the depth: the program of
+ * the same state without a compare, for a direct, a computed, a bilinear (bordered too) and a depth
+ * chain's read. */
+static void plain_reads_of_compare_state(void)
+{
+    static struct sgx535_fs_program plain, state;
+    struct builder *b = calloc(1, sizeof(*b));
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    for (unsigned form = 0; form < 5; form++)
+        for (unsigned function = 0; function < 8; function++) {
+            struct sgx535_fs_key key = key4();
+            struct sgx535_fs_sampler *s = &key.sampler[2];
+            s->result = SGX535_FS_RESULT_D24S8;
+            s->linear = form >= 2;
+            s->wrap[0] = s->wrap[1] = form == 3 ? SGX535_FS_WRAP_BORDER : SGX535_FS_WRAP_HW;
+            s->depth_levels = form == 4 ? 4 : 0;
+            b->n = 0;
+            uint16_t u = add(b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 0));
+            const uint16_t v = add(b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 1));
+            if (form == 1)
+                u = add(b, I(.op = SGX535_FS_FRACT, .src = {u}));
+            texel_outputs(b, add(b, I(.op = SGX535_FS_TEX, .index = 2, .dim = 2, .src = {u, v})));
+            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &plain) == SGX535_FS_OK);
+            CHECK((plain.iteration[plain.iteration_count - 1u].texture != 0) == (form == 0));
+            s->compare = (uint8_t)(function + 1u);
+            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &state) == SGX535_FS_OK);
+            CHECK(state.instruction_count == plain.instruction_count &&
+                  state.constant_count == plain.constant_count &&
+                  !memcmp(state.words, plain.words, plain.instruction_count * 8u) &&
+                  !memcmp(state.constant, plain.constant,
+                          plain.constant_count * sizeof(plain.constant[0])));
+        }
+    free(b);
+}
+
 /* A bilinear shadow read of a D24S8 texture (GL 2.1 3.8.14): the interpreter's sum of each
  * tap's weight times its pass of the clamped reference, for GL's eight functions, clamped to the
  * edge, CLAMP_TO_BORDER and GL_CLAMP (an outside tap's share the border depth's pass), REPEAT and
@@ -3457,6 +3496,7 @@ static void texture_programs(unsigned *seed)
             }
     normalized_shadow_programs(seed);
     linear_shadow_programs(seed);
+    plain_reads_of_compare_state();
     /* NPOT REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER and GL_CLAMP in USE, both
      * axes, coordinates past [0, 1] */
     for (unsigned s = 0; s <= SGX535_FS_WRAP_CLAMP; s++)
@@ -3600,7 +3640,7 @@ static void loop_registers(unsigned *seed)
 }
 
 /* The truncation witness (key witness) never costs a body its compile: in uniform flow a body
- * takes it when its first form fits with the witness's words (at most 59 constants), and
+ * takes it when its first form fits with the witness's words (SGX535_FS_OPTIONAL_CONSTANTS), and
  * otherwise compiles exactly as without it, unwitnessed; a per-pixel body never takes it
  * (docs/internals/compiler/index.md#truncation-reports). A loop to a uniform bound, then more and
  * more literal constants, across the limit. */
@@ -3657,7 +3697,7 @@ static void witness_fallbacks(void)
                               with.constant_count * sizeof(with.constant[0])));
                 dropped |= !varying, varied |= !!varying;
             } else {
-                CHECK(with.constant_count <= 59u);
+                CHECK(with.constant_count <= SGX535_FS_OPTIONAL_CONSTANTS);
                 took = true;
             }
         }
@@ -3870,6 +3910,19 @@ static void constant_liveness(unsigned *seed)
     outputs(b, u, u, u, u);
     CHECK(run("dead address literals", b->ir, b->n, &key, 16, seed));
     CHECK(body.constant_count == 2 && body.constant[1].kind == SGX535_FS_CONSTANT_UNIFORM);
+
+    /* unread uniforms of each kind and texture sizes, more than SA holds */
+    b->n = 0;
+    for (uint32_t i = 1; i <= SGX535_FS_MAX_CONSTANTS; i++)
+        add(b,
+            I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(i % 64u), .comp = (uint8_t)(i / 64u)));
+    for (uint32_t i = 0; i < 2u; i++)
+        add(b, I(.op = SGX535_FS_TEXSIZE, .comp = (uint8_t)i));
+    u = add(b, I(.op = SGX535_FS_UNIFORM, .index = 0));
+    outputs(b, u, u, u, u);
+    CHECK(run("dead uniforms and texture sizes", b->ir, b->n, &key, 16, seed));
+    CHECK(body.constant_count == 2 && body.constant[1].kind == SGX535_FS_CONSTANT_UNIFORM &&
+          body.constant[1].value == 0);
 
     b->n = 0;
     uint16_t live = constf(b, 0.375f);
@@ -4289,6 +4342,20 @@ static float render_mask_alpha(unsigned mask, const float *at)
     return value[3];
 }
 
+/* KEY's composition as Src or premultiplied Over: the epilogue of its target. */
+static struct sgx535_fs_epilogue_key render_epilogue(const struct sgx535_render_key *key)
+{
+    const bool over = key->op == SGX535_RENDER_OVER;
+    return (struct sgx535_fs_epilogue_key){.target = key->target_opaque ? SGX535_FS_TARGET_RGB8
+                                                                        : SGX535_FS_TARGET_B8G8R8A8,
+                                           .colormask = 15,
+                                           .blend = over,
+                                           .rgb_src = over ? SGX535_FS_ONE : 0,
+                                           .alpha_src = over ? SGX535_FS_ONE : 0,
+                                           .rgb_dst = over ? SGX535_FS_ONE_MINUS_SRC_ALPHA : 0,
+                                           .alpha_dst = over ? SGX535_FS_ONE_MINUS_SRC_ALPHA : 0};
+}
+
 static void render_family(unsigned *seed)
 {
     static const float coordinate[] = {-1.25f, -0.001f, 0, .375f, .999f, 1, 2.25f};
@@ -4331,7 +4398,8 @@ static void render_family(unsigned *seed)
                             texture_key = &ir.key;
                             CHECK(sgx535_fs_compile(ir.instruction, ir.count, &ir.key, &body) ==
                                   SGX535_FS_OK);
-                            CHECK(sgx535_fs_link(&body, &ir.epilogue, &variant) == SGX535_FS_OK);
+                            const struct sgx535_fs_epilogue_key epilogue = render_epilogue(&key);
+                            CHECK(sgx535_fs_link(&body, &epilogue, &variant) == SGX535_FS_OK);
                             programs++;
                             words_total += variant.instruction_count;
                             for (unsigned r = 0; r < sizeof(coordinate) / sizeof(coordinate[0]);
@@ -4424,14 +4492,15 @@ static void render_family(unsigned *seed)
 
 /* The DDX's inside twin: for footprints inside their operands, None read as Pad writes the
  * coverage program's exact bytes with fewer instructions; any other footprint keeps the key. */
-static uint32_t render_run_ir(const struct sgx535_render_ir *ir_in, const struct inputs *in,
+static uint32_t render_run_ir(const struct sgx535_render_ir *ir,
+                              const struct sgx535_render_key *key, const struct inputs *in,
                               const uint32_t target[4], uint32_t out[4])
 {
-    const struct sgx535_render_ir *ir = ir_in;
+    const struct sgx535_fs_epilogue_key epilogue = render_epilogue(key);
     struct sgx535_sim sim;
     texture_key = &ir->key;
     CHECK(sgx535_fs_compile(ir->instruction, ir->count, &ir->key, &body) == SGX535_FS_OK);
-    CHECK(sgx535_fs_link(&body, &ir->epilogue, &variant) == SGX535_FS_OK);
+    CHECK(sgx535_fs_link(&body, &epilogue, &variant) == SGX535_FS_OK);
     load(&sim, &ir->key, in);
     for (unsigned p = 0; p < 4; p++)
         sim.pixel[p].o[0] = target[p];
@@ -4447,7 +4516,7 @@ static uint32_t render_run(const struct sgx535_render_key *key, const struct inp
 {
     struct sgx535_render_ir ir;
     CHECK(sgx535_render_ir(key, &ir) == SGX535_FS_OK);
-    return render_run_ir(&ir, in, target, out);
+    return render_run_ir(&ir, key, in, target, out);
 }
 
 /* The family's F32 channel path with its products by 1 unfolded: each output multiplied
@@ -4514,8 +4583,10 @@ static void render_bytes(unsigned *seed)
                                         in.varying[p][t][1] = coordinate[(r + 2 * p + 3 * t) % 8];
                                     }
                                 }
-                                const uint32_t long_count = render_run_ir(&f32, &in, target, want);
-                                const uint32_t short_count = render_run_ir(&ir, &in, target, got);
+                                const uint32_t long_count =
+                                    render_run_ir(&f32, &key, &in, target, want);
+                                const uint32_t short_count =
+                                    render_run_ir(&ir, &key, &in, target, got);
                                 CHECK(short_count <= long_count);
                                 if (op == SGX535_RENDER_OVER && source == SGX535_RENDER_ARGB &&
                                     !mask && repeat == SGX535_RENDER_PAD)
@@ -4705,7 +4776,7 @@ static void bob_mean_words(void)
             fs_ops += ir.instruction[i].op == SGX535_FS_TEX;
         CHECK(fs_ops == 2u);
         CHECK(sgx535_fs_compile(ir.instruction, ir.count, &ir.key, &body) == SGX535_FS_OK);
-        CHECK(sgx535_fs_link(&body, &ir.epilogue, &variant) == SGX535_FS_OK);
+        CHECK(sgx535_fs_link(&body, &pb_va_epilogue, &variant) == SGX535_FS_OK);
         CHECK(!variant.phase2 && !variant.no_color);
         instructions[chroma] = variant.instruction_count;
         image = (struct video_image){.planar = true, .nv12 = chroma != 0};
@@ -5014,7 +5085,8 @@ static void video_family(unsigned *seed)
                           ir.key.sampler[1].result == SGX535_FS_RESULT_U88);
                 }
                 CHECK(sgx535_fs_compile(ir.instruction, ir.count, &ir.key, &body) == SGX535_FS_OK);
-                CHECK(sgx535_fs_link(&body, &ir.epilogue, &variant) == SGX535_FS_OK);
+                const struct sgx535_fs_epilogue_key epilogue = render_epilogue(&key);
+                CHECK(sgx535_fs_link(&body, &epilogue, &variant) == SGX535_FS_OK);
                 programs++;
                 words_total += variant.instruction_count;
                 /* The Render program's limits: one phase, a colour write, the frame's 12 pixel
@@ -5103,8 +5175,8 @@ static void constant_memory(void)
             CHECK(sim.pixel[p].r[body.color[c].number] ==
                   sgx535_sim_bits((float)(expect[p] + 3u - c) + 0.5f));
 
-    /* a quad program and an isolated varying loop keep arrays as selects (the adapter's
-     * choice); a fetch the backend is given in a quad program runs in its invalid pixels too */
+    /* an isolated varying loop keeps arrays as selects (the adapter's choice); a fetch in a quad
+     * program runs in its invalid pixels too */
     b->n = 0;
     in = add(b, I(.op = SGX535_FS_INPUT));
     fetch = add(b, I(.op = SGX535_FS_FETCH, .src = {in}));
@@ -5989,8 +6061,7 @@ static void container_in_use(void)
                     sim.sa[c] =
                         k->kind == SGX535_FS_CONSTANT_TEXTURE   ? 0x7e000000u | (k->value >> 2) << 2
                         : k->kind == SGX535_FS_CONSTANT_TEXSIZE ? sgx535_sim_bits(n[k->value & 1u])
-                        : k->kind == SGX535_FS_CONSTANT_STRIDE_LOD
-                            ? sgx535_sim_bits(lod_k[k->value & 3u])
+                        : k->kind == SGX535_FS_CONSTANT_LOD ? sgx535_sim_bits(lod_k[k->value & 3u])
                         : k->kind == SGX535_FS_CONSTANT_APRON
                             ? sgx535_sim_bits(
                                   k->value & 1u
@@ -6131,7 +6202,7 @@ static void stride_linear_mip_in_use(void)
                         ? 0x7e000000u | (k->value >> 4 & 15u) << 4
                     : k->kind == SGX535_FS_CONSTANT_TEXSIZE
                         ? sgx535_sim_bits(k->value & 3u ? 277.0f : 257.0f)
-                    : k->kind == SGX535_FS_CONSTANT_STRIDE_LOD
+                    : k->kind == SGX535_FS_CONSTANT_LOD
                         ? sgx535_sim_bits((k->value & 3u) == 0u   ? (bounded ? .5f : 0.0f)
                                           : (k->value & 3u) == 1u ? (bounded ? 1.25f : 0.0f)
                                           : (k->value & 3u) == 2u ? (bounded ? 6.5f : 1000.0f)
@@ -6251,13 +6322,13 @@ static void stride_trilinear_in_use(void)
                 const struct sgx535_fs_constant *c = &p.constant[k];
                 if (c->kind == SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL)
                     sim.sa[k] = 0x7e000000u | (c->value >> 4 & 15u) << 4;
-                else if (c->kind == SGX535_FS_CONSTANT_STRIDE_LEVEL_SIZE) {
+                else if (c->kind == SGX535_FS_CONSTANT_LEVEL_SIZE) {
                     const unsigned level = c->value >> 1 & 127u;
                     unsigned extent = (c->value & 1u ? 17u : 33u) >> level;
                     sim.sa[k] = sgx535_sim_bits((float)(extent ? extent : 1u));
                 } else if (c->kind == SGX535_FS_CONSTANT_UNIFORM)
                     sim.sa[k] = sgx535_sim_bits(lods[n]);
-                else if (c->kind == SGX535_FS_CONSTANT_STRIDE_LOD)
+                else if (c->kind == SGX535_FS_CONSTANT_LOD)
                     sim.sa[k] = sgx535_sim_bits((c->value & 3u) == 2   ? 1000.0f
                                                 : (c->value & 3u) == 3 ? 15.0f
                                                                        : 0.0f);
@@ -7494,11 +7565,10 @@ static void cube_quad(const struct sgx535_fs_program *p, const uint32_t *code,
         const unsigned level = c->value >> 1 & 15u;
         CHECK(c->kind == SGX535_FS_CONSTANT_TEXTURE || c->kind == SGX535_FS_CONSTANT_CUBE_SCALE ||
               c->kind == SGX535_FS_CONSTANT_LITERAL ||
-              (c->kind == SGX535_FS_CONSTANT_COLOR_LOD && cc->form >= SGX535_FS_PADDED_POT_CHAIN));
+              (c->kind == SGX535_FS_CONSTANT_LOD && cc->form >= SGX535_FS_PADDED_POT_CHAIN));
         CHECK(c->kind != SGX535_FS_CONSTANT_CUBE_SCALE || level < cc->levels || !cc->levels);
         sim.sa[k] = c->kind == SGX535_FS_CONSTANT_TEXTURE ? 0x7e000000u
-                    : c->kind == SGX535_FS_CONSTANT_COLOR_LOD
-                        ? sgx535_sim_bits(cc->lod[c->value & 3u])
+                    : c->kind == SGX535_FS_CONSTANT_LOD   ? sgx535_sim_bits(cc->lod[c->value & 3u])
                     : c->kind == SGX535_FS_CONSTANT_CUBE_SCALE
                         ? sgx535_sim_bits(c->value & 1u ? 2.0f / (float)(cc->p >> level)
                                                         : (float)cube_side(cc->n, level))
@@ -8415,12 +8485,12 @@ static void depth_chain_constants(struct sgx535_sim *sim, const struct sgx535_fs
         case SGX535_FS_CONSTANT_TEXSIZE:
             sim->sa[k] = sgx535_sim_bits((float)size[cst->value & 1u]);
             break;
-        case SGX535_FS_CONSTANT_DEPTH_LEVEL_SIZE: {
+        case SGX535_FS_CONSTANT_LEVEL_SIZE: {
             const unsigned n = size[cst->value & 1u] >> (cst->value >> 1 & 127u);
             sim->sa[k] = sgx535_sim_bits((float)(n ? n : 1u));
             break;
         }
-        case SGX535_FS_CONSTANT_DEPTH_LOD:
+        case SGX535_FS_CONSTANT_LOD:
             sim->sa[k] = sgx535_sim_bits(lod[cst->value & 3u]);
             break;
         case SGX535_FS_CONSTANT_BORDER:
@@ -8813,8 +8883,8 @@ static void color_fractional_lod(void)
                 sim.sa[k] = sgx535_sim_bits(n == 7 ? 16.0f : 32.0f);
             else if (z->kind == SGX535_FS_CONSTANT_UNIFORM)
                 sim.sa[k] = sgx535_sim_bits(cases[n].explicit_lod);
-            else if (z->kind == SGX535_FS_CONSTANT_COLOR_LOD)
-                sim.sa[k] = sgx535_sim_bits((z->value & 3u) ? cases[n].max : cases[n].min);
+            else if (z->kind == SGX535_FS_CONSTANT_LOD)
+                sim.sa[k] = sgx535_sim_bits((z->value & 3u) == 2u ? cases[n].max : cases[n].min);
             else if (z->kind == SGX535_FS_CONSTANT_TEXTURE_LOD)
                 sim.sa[k] = 0x7e000000u;
             else
@@ -9878,7 +9948,7 @@ static bool vmip_quad(const struct sgx535_fs_key *key, float coord[4][3], float 
             CHECK((k->value & 3u) == 3u);
             sim.sa[c] = sgx535_sim_bits(1.0f / (float)vmip.p[k->value >> 2 & 3u]);
             break;
-        case SGX535_FS_CONSTANT_STRIDE_LOD:
+        case SGX535_FS_CONSTANT_LOD:
             sim.sa[c] = sgx535_sim_bits(lod[k->value & 3u]);
             break;
         case SGX535_FS_CONSTANT_TEXTURE:
@@ -11044,16 +11114,18 @@ static uint32_t texenv_program(struct builder *b, unsigned env, bool colour_firs
     outputs(b, out[0], out[1], out[2], out[3]);
     return b->n;
 }
-/* the colour: an F32 varying (unclamped or clamped), a packed one, or a vec4 uniform in [0, 1]
- * (Mesa's current-attribute colour: a glColor before glBegin, no colour array) */
-enum { COLOUR_F32, COLOUR_UNORM, COLOUR_PACKED, COLOUR_UNIFORM };
+/* the colour: an F32 varying (unclamped or clamped), a packed one, a vec4 uniform in [0, 1]
+ * (Mesa's current-attribute colour: a glColor before glBegin, no colour array), or a packed flat
+ * one, whose bytes count as exact */
+enum { COLOUR_F32, COLOUR_UNORM, COLOUR_PACKED, COLOUR_UNIFORM, COLOUR_FLAT };
 static struct sgx535_fs_key texenv_key(unsigned colour)
 {
     struct sgx535_fs_key k;
     memset(&k, 0, sizeof(k));
     if (colour != COLOUR_UNIFORM)
         k.varying[0] =
-            (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 4, colour == COLOUR_PACKED ? 10 : 0};
+            (struct sgx535_fs_varying){colour == COLOUR_FLAT ? SGX535_FS_FLAT : SGX535_FS_SMOOTH, 4,
+                                       colour == COLOUR_PACKED || colour == COLOUR_FLAT ? 10 : 0};
     k.varying[1] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
     k.varying[2] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
     k.unorm = (uint16_t)(colour == COLOUR_UNORM);
@@ -11127,7 +11199,7 @@ static uint32_t container_constant(const struct sgx535_fs_constant *k)
     const unsigned axis = k->value >> 1 & 1u;
     return k->kind == SGX535_FS_CONSTANT_TEXTURE   ? 0x7e000000u | (k->value >> 2) << 2
            : k->kind == SGX535_FS_CONSTANT_TEXSIZE ? sgx535_sim_bits(n[k->value & 1u])
-           : k->kind == SGX535_FS_CONSTANT_STRIDE_LOD
+           : k->kind == SGX535_FS_CONSTANT_LOD
                ? sgx535_sim_bits(lod[k->value & 3u])
                : sgx535_sim_bits(k->value & 1u ? 0.0f : n[axis] / 128.0f); /* the map */
 }
@@ -11367,7 +11439,9 @@ static unsigned combine_exact(unsigned env, unsigned k, unsigned c, unsigned t, 
  * temporary: within one step where both round. A scale of 8 doubles the first's result once
  * between them (two sources) or twice (a third source added in or alone in the alpha: QuakeSpasm's
  * wide-lightmap world, its four words pinned): within two steps, the first's rounding doubled
- * twice. A third source alone in the alpha beside a sum needs no doubling: two SOP2s, exact. */
+ * twice. A third source alone in the alpha beside a sum needs no doubling: two SOP2s, exact. The
+ * byte of a uniform or a smooth COL0 is itself rounded, which a scale of 4 after a texel makes too
+ * much: F32 (color_word_rounded). */
 static void color_word_combine(void)
 {
     static const struct {
@@ -11377,20 +11451,21 @@ static void color_word_combine(void)
         {ENV_COMBINE2, COLOUR_PACKED, 1, SGX535_FS_COLOR_WORD, 0, "texel x COL0 x 2"},
         {ENV_COMBINE2, COLOUR_UNIFORM, 1, SGX535_FS_COLOR_WORD, 0, "texel x uniform x 2"},
         {ENV_COMBINE2, COLOUR_UNORM, 3, SGX535_FS_COLOR_PACKED_WORD, 0, "texel x F32 COL0 x 2"},
-        {ENV_COMBINE4, COLOUR_PACKED, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "texel x COL0 x 4"},
-        {ENV_COMBINE4, COLOUR_UNIFORM, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "texel x uniform x 4"},
+        {ENV_COMBINE4, COLOUR_FLAT, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "texel x flat COL0 x 4"},
+        {ENV_COMBINE4, COLOUR_PACKED, 26, SGX535_FS_COLOR_FLOAT, 0, "texel x COL0 x 4"},
+        {ENV_COMBINE4, COLOUR_UNIFORM, 22, SGX535_FS_COLOR_FLOAT, 0, "texel x uniform x 4"},
         {ENV_LIGHTMAP, COLOUR_UNIFORM, 2, SGX535_FS_COLOR_CHAINED_WORD, 0, "lightmap x 2"},
         {ENV_LIGHTMAP, COLOUR_PACKED, 2, SGX535_FS_COLOR_CHAINED_WORD, 0, "lightmap x 2, COL0"},
         {ENV_THREE, COLOUR_PACKED, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "texel x COL0 x texel"},
         {ENV_THREE, COLOUR_UNIFORM, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "texel x uniform x texel"},
         {ENV_ASCALE2, COLOUR_PACKED, 1, SGX535_FS_COLOR_WORD, 0, "alpha scale 2"},
-        {ENV_ASCALE4, COLOUR_PACKED, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "alpha scale 4"},
+        {ENV_ASCALE4, COLOUR_FLAT, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "alpha scale 4"},
         {ENV_SQUARE2, COLOUR_PACKED, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "texel alpha squared x 2"},
         {ENV_VMODEL, COLOUR_PACKED, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "Quake view model"},
         {ENV_VMODEL, COLOUR_UNIFORM, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "view model, uniform"},
         {ENV_COMBINE2_RGB, COLOUR_PACKED, 1, SGX535_FS_COLOR_WORD, 0, "RGB texel x COL0 x 2"},
         {ENV_VMODEL_RGB, COLOUR_PACKED, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "view model, RGB"},
-        {ENV_COMBINE8, COLOUR_PACKED, 3, SGX535_FS_COLOR_CHAINED_WORD, 2, "texel x COL0 x 8"},
+        {ENV_COMBINE8, COLOUR_FLAT, 3, SGX535_FS_COLOR_CHAINED_WORD, 2, "texel x flat COL0 x 8"},
         {ENV_WIDE, COLOUR_UNIFORM, 4, SGX535_FS_COLOR_CHAINED_WORD, 2, "wide lightmap x 8"},
         {ENV_WIDE, COLOUR_PACKED, 4, SGX535_FS_COLOR_CHAINED_WORD, 2, "wide lightmap, COL0"},
         {ENV_WIDE_ADD, COLOUR_PACKED, 4, SGX535_FS_COLOR_CHAINED_WORD, 2, "wide lightmap + COL0"},
@@ -11760,6 +11835,201 @@ static void color_word_random(void)
                worst[0], taken[1], worst[1]);
 }
 
+/* The byte forms of values that are no whole bytes: U the uniform colour, V an F32 COL0, T and L
+ * the texels. The form rounds U and V to bytes, and a scale multiplies that. */
+struct rounded {
+    char product[4]; /* the factors, or X, Y and W of a blend */
+    uint8_t scale;   /* 0: X W + Y (1 - W), W the alpha */
+    char plus;       /* a source added to the product, or 0 */
+    uint8_t alpha;   /* the alpha's scale where it is not SCALE, or 0 */
+};
+static unsigned rounded_scale(const struct rounded *r, unsigned k)
+{
+    return k == 3 && r->alpha ? r->alpha : r->scale;
+}
+static uint32_t rounded_program(struct builder *b, const struct rounded *r, bool fog)
+{
+    uint16_t v[4][4], out[4];
+    const uint16_t zero = constf(b, 0.0f), one = constf(b, 1.0f);
+    for (unsigned unit = 0; unit < 2; unit++) {
+        const uint16_t in = (uint16_t)(1u + unit),
+                       tex = add(
+                           b, I(.op = SGX535_FS_TEX, .dim = 2, .index = (uint8_t)unit,
+                                .src = {add(b, I(.op = SGX535_FS_INPUT, .index = in)),
+                                        add(b, I(.op = SGX535_FS_INPUT, .index = in, .comp = 1))}));
+        for (unsigned k = 0; k < 4; k++)
+            v[unit][k] = add(b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)k, .src = {tex}));
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        v[2][k] = add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(UNIFORM_BASE + k)));
+        v[3][k] = add(b, I(.op = SGX535_FS_INPUT, .comp = (uint8_t)k));
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        const uint16_t *s[3] = {0};
+        for (unsigned i = 0; r->product[i]; i++)
+            s[i] = v[strchr("TLUV", r->product[i]) - "TLUV"];
+        if (r->scale) {
+            const unsigned scale = rounded_scale(r, k);
+            out[k] = s[0][k];
+            if (scale > 1)
+                out[k] = op2(b, SGX535_FS_MUL, out[k], constf(b, (float)scale));
+            for (unsigned i = 1; r->product[i]; i++)
+                out[k] = op2(b, SGX535_FS_MUL, out[k], s[i][k]);
+            if (r->plus)
+                out[k] = op2(b, SGX535_FS_ADD, out[k], v[strchr("TLUV", r->plus) - "TLUV"][k]);
+        } else {
+            const uint16_t rest =
+                add(b, I(.op = SGX535_FS_ADD, .src = {one, s[2][3]}, .mod = {0, SGX535_USE_NEG}));
+            out[k] = op2(b, SGX535_FS_ADD, op2(b, SGX535_FS_MUL, s[0][k], s[2][3]),
+                         op2(b, SGX535_FS_MUL, s[1][k], rest));
+        }
+        out[k] = op2(b, SGX535_FS_MIN, op2(b, SGX535_FS_MAX, out[k], zero), one);
+    }
+    if (fog)
+        fog_after(b, out, FOG_LINEAR);
+    outputs(b, out[0], out[1], out[2], out[3]);
+    return b->n;
+}
+/* R's value of the sources V[source][channel]. */
+static double rounded_value(const struct rounded *r, double v[4][4], unsigned k)
+{
+    const double *s[3] = {0};
+    double x = rounded_scale(r, k);
+    for (unsigned i = 0; r->product[i]; i++)
+        s[i] = v[strchr("TLUV", r->product[i]) - "TLUV"];
+    if (!r->scale)
+        x = s[0][k] * s[2][3] + s[1][k] * (1.0 - s[2][3]);
+    for (unsigned i = 0; r->scale && r->product[i]; i++)
+        x *= s[i][k];
+    if (r->plus)
+        x += v[strchr("TLUV", r->plus) - "TLUV"][k];
+    return x > 1.0 ? 1.0 : x;
+}
+/* A value in [0, 1] that is no whole byte: anywhere, or near the middle of two bytes. */
+static float between_bytes(unsigned *seed)
+{
+    return (rnd32(seed) & 1u)
+               ? (float)(rnd32(seed) % 1000003u) / 1000003.0f
+               : ((float)(rnd32(seed) % 255u) + 0.5f + ((rnd32(seed) & 1u) ? 0.01f : -0.01f)) /
+                     255.0f;
+}
+/* The largest error of V, R's program, over random sources: steps of 255 to R's value. */
+static unsigned rounded_error(const struct sgx535_fs_variant *v, const struct rounded *r, bool fog,
+                              unsigned quads, unsigned *seed)
+{
+    unsigned worst = 0;
+    for (unsigned i = 0; i < quads; i++) {
+        struct texenv_quad q = {.blend_color = 0};
+        float cf[16], cb[16] = {0}, fogc[4];
+        uint32_t got[4];
+        for (unsigned p = 0; p < 4; p++) { /* half the texels light: they hide the least */
+            q.t[p] = rnd32(seed) | ((i & 1u) ? 0xf0f0f0f0u : 0u);
+            q.t1[p] = rnd32(seed) | ((i & 2u) ? 0xf0f0f0f0u : 0u);
+            fogc[p] = (i & 4u) ? 0.1f : (float)(rnd32(seed) % 97u) / 64.0f - 0.2f;
+        }
+        for (unsigned k = 0; k < 16; k++)
+            cf[k] = between_bytes(seed);
+        for (unsigned k = 0; k < 4; k++) {
+            q.u[k] = cb[UNIFORM_BASE + k] = between_bytes(seed);
+            cb[FOG_COLOUR + k] = between_bytes(seed);
+        }
+        cb[FOG_PARAMS] = -1.25f, cb[FOG_PARAMS + 1u] = 1.125f;
+        q.cf = cf, q.cb = cb, q.fogc = fog ? fogc : NULL;
+        if (!texenv_run(v, &q, got, NULL)) {
+            CHECK(false);
+            return 255;
+        }
+        for (unsigned p = 0; p < 4; p++) {
+            const double g = (double)fogc[p] * -1.25 + 1.125, f = g < 0 ? 0 : g > 1 ? 1 : g;
+            double source[4][4];
+            for (unsigned k = 0; k < 4; k++) {
+                source[0][k] = byte_at(q.t[p], k) / 255.0;
+                source[1][k] = byte_at(q.t1[p], k) / 255.0;
+                source[2][k] = (double)q.u[k], source[3][k] = (double)cf[4u * p + k];
+            }
+            for (unsigned k = 0; k < 4; k++) {
+                double x = rounded_value(r, source, k);
+                if (fog && k < 3)
+                    x = x * f + (double)cb[FOG_COLOUR + k] * (1.0 - f);
+                worst = umax(worst, (unsigned)abs((int)byte_at(got[p], k) - (int)lrint(x * 255.0)));
+            }
+        }
+    }
+    return worst;
+}
+/* A scale multiplies what the byte of a uniform or an F32 COL0 loses, so a form that could end more
+ * than two steps of 255 off stays F32: red 0.1 x 8 is 204, and 208 from the byte 26. NAMED has the
+ * forms on both sides of that bound; then every product of up to three sources by 1, 2, 4 and 8,
+ * alone and plus a source, and every blend of two sources by a third: none in bytes is further
+ * off, and under fog, whose own bytes add to it, none by more than three. */
+static void color_word_rounded(void)
+{
+    static const struct {
+        struct rounded r;
+        uint8_t instructions; /* 0: F32 */
+    } named[] = {
+        /* the alpha has a scale, and so a bound, of its own */
+        {{"TU", 1, 0, 2}, 1},   {{"TU", 1, 0, 4}, 0},   {{"U", 1, 0, 0}, 1},
+        {{"U", 2, 0, 0}, 1},    {{"U", 4, 0, 0}, 2},    {{"U", 8, 0, 0}, 0},
+        {{"TU", 1, 0, 0}, 1},   {{"TU", 2, 0, 0}, 1},   {{"TU", 4, 0, 0}, 0},
+        {{"TU", 8, 0, 0}, 0},   {{"UU", 2, 0, 0}, 1},   {{"UU", 4, 0, 0}, 0},
+        {{"TU", 2, 'L', 0}, 2}, {{"TU", 4, 'L', 0}, 0}, {{"TLU", 1, 0, 0}, 2},
+        {{"TLU", 2, 0, 0}, 2},  {{"TUV", 1, 0, 0}, 4},  {{"TUV", 2, 0, 0}, 0},
+        {{"TV", 2, 0, 0}, 3},   {{"TV", 4, 0, 0}, 0},   {{"TLV", 2, 0, 0}, 4},
+        {{"TL", 2, 'U', 0}, 2}, {{"TL", 8, 0, 0}, 3},   {{"TL", 8, 'U', 0}, 4},
+        {{"TUT", 0, 0, 0}, 1},  {{"VTT", 0, 0, 0}, 3},
+    };
+    unsigned seed = 1, taken = 0, worst[2] = {0, 0};
+    struct sgx535_fs_key key = texenv_key(COLOUR_UNIFORM);
+    key.varying[0] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 4, 0}, key.unorm = 1;
+    for (unsigned i = 0; i < sizeof(named) / sizeof(named[0]); i++) {
+        static struct sgx535_fs_variant v;
+        const struct rounded *r = &named[i].r;
+        struct builder b = {.n = 0};
+        const uint32_t n = rounded_program(&b, r, false);
+        CHECK(texenv_link(b.ir, n, &key, NULL, &v) == SGX535_FS_OK &&
+              (body.color_form == SGX535_FS_COLOR_FLOAT) == !named[i].instructions &&
+              (!named[i].instructions || v.instruction_count == named[i].instructions));
+        const unsigned error = rounded_error(&v, r, false, 4000, &seed);
+        CHECK(error <= 2);
+        if (!r->plus && strchr(r->product, 'U') && (r->scale == 8 || r->alpha == 4)) {
+            /* 0.1 x 8, and an alpha of 0.1 x 4 beside 0.1: 102, not the byte 26's 104 */
+            struct texenv_quad q = {.t = {~0u, ~0u, ~0u, ~0u}, .u = {0.1f, 0.1f, 0.1f, 0.1f}};
+            uint32_t got[4];
+            CHECK(texenv_run(&v, &q, got, NULL) &&
+                  (r->alpha ? got[0] >> 24 == 102u : got[0] == 0xccccccccu));
+        }
+        if (dump)
+            printf("%s%s x %u%s%c: %s, %u instructions, max error %u\n", r->scale ? "" : "blend ",
+                   r->product, r->scale, r->plus ? " + " : "", r->plus ? r->plus : ' ',
+                   named[i].instructions ? "bytes" : "F32", v.instruction_count, error);
+    }
+    for (unsigned i = 0; i < 2u * 125u * 5u * 5u; i++) {
+        static const uint8_t scales[5] = {0, 1, 2, 4, 8};
+        static struct sgx535_fs_variant v;
+        const bool fog = i & 1u;
+        const unsigned s[3] = {i / 2u % 5u, i / 10u % 5u, i / 50u % 5u}; /* 0: none */
+        struct rounded r = {.scale = scales[i / 250u % 5u], .plus = "\0TLUV"[i / 1250u]};
+        struct builder b = {.n = 0};
+        if (!s[0] || (!s[1] && s[2]) || (!r.scale && (!s[2] || r.plus)))
+            continue;
+        for (unsigned k = 0; k < 3 && s[k]; k++)
+            r.product[k] = "TLUV"[s[k] - 1u];
+        key.varying[3] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, fog, 0};
+        key.unorm_fog = fog ? FOG_COLOUR + 1u : 0u;
+        const uint32_t n = rounded_program(&b, &r, fog);
+        CHECK(texenv_link(b.ir, n, &key, NULL, &v) == SGX535_FS_OK);
+        if (body.color_form == SGX535_FS_COLOR_FLOAT)
+            continue;
+        taken++;
+        worst[fog] = umax(worst[fog], rounded_error(&v, &r, fog, 500, &seed));
+    }
+    CHECK(taken > 300 && worst[0] <= 2 && worst[1] <= 3);
+    if (dump)
+        printf("%u byte forms of rounded sources: max error %u, under fog %u\n", taken, worst[0],
+               worst[1]);
+}
+
 /* GL's fog after a colour of bytes (fs_emit.c fog_body): each colour form (bytes, an F32 COL0
  * packed, a chain, a uniform) under each fog mode, and an f whose product another statement reads
  * too (no FMAD of it), compiles to the form without fog plus f's statements, the pair and the
@@ -11782,9 +12052,9 @@ static void color_word_fog(unsigned blend)
         {ENV_COMBINE2, COLOUR_UNORM, SGX535_FS_COLOR_PACKED_WORD, "texel x F32 COL0 x 2"},
         {ENV_MODULATE, COLOUR_UNORM, SGX535_FS_COLOR_PACKED_WORD, "texel x F32 COL0"},
         {ENV_COLOUR, COLOUR_UNORM, SGX535_FS_COLOR_PACKED_WORD, "F32 COL0"},
-        {ENV_COMBINE4, COLOUR_PACKED, SGX535_FS_COLOR_CHAINED_WORD, "texel x COL0 x 4"},
+        {ENV_COMBINE4, COLOUR_FLAT, SGX535_FS_COLOR_CHAINED_WORD, "texel x flat COL0 x 4"},
         {ENV_MODULATE, COLOUR_UNIFORM, SGX535_FS_COLOR_WORD, "texel x uniform"},
-        {ENV_COMBINE8, COLOUR_PACKED, SGX535_FS_COLOR_CHAINED_WORD, "texel x COL0 x 8"},
+        {ENV_COMBINE8, COLOUR_FLAT, SGX535_FS_COLOR_CHAINED_WORD, "texel x flat COL0 x 8"},
         {ENV_WIDE, COLOUR_UNIFORM, SGX535_FS_COLOR_CHAINED_WORD, "wide lightmap x 8"},
     };
     static const char *const modes[] = {"LINEAR", "EXP", "EXP2", "shared product"};
@@ -12016,8 +12286,8 @@ static void color_word_fog_unclamped(unsigned blend)
          "texel x F32 COL0 x 2, EXP2"},
         {ENV_COMBINE2, COLOUR_UNIFORM, SGX535_FS_COLOR_WORD, FOG_LINEAR, false,
          "texel x uniform x 2"},
-        {ENV_COMBINE4, COLOUR_PACKED, SGX535_FS_COLOR_CHAINED_WORD, FOG_LINEAR, false,
-         "texel x COL0 x 4"},
+        {ENV_COMBINE4, COLOUR_FLAT, SGX535_FS_COLOR_CHAINED_WORD, FOG_LINEAR, false,
+         "texel x flat COL0 x 4"},
         {ENV_TEXEL2, COLOUR_PACKED, SGX535_FS_COLOR_WORD, FOG_LINEAR, false, "texel x 2"},
         {ENV_ADD, COLOUR_PACKED, SGX535_FS_COLOR_WORD, FOG_LINEAR, false, "texel + COL0"},
         {ENV_VMODEL, COLOUR_PACKED, SGX535_FS_COLOR_CHAINED_WORD, FOG_LINEAR, false,
@@ -12348,8 +12618,8 @@ static void color_word_container(void)
         {ENV_MODULATE, COLOUR_UNIFORM, 1, 0},  {ENV_REPLACE, COLOUR_UNORM, 1, 0},
         {ENV_REPLACE_RGB, COLOUR_UNORM, 1, 0}, {ENV_ADD, COLOUR_UNORM, 1, 0},
         {ENV_TEXEL2, COLOUR_UNORM, 1, 0},      {ENV_SQUARE_ALPHA, COLOUR_UNORM, 1, 0},
-        {ENV_COMBINE2, COLOUR_UNORM, 1, 0},    {ENV_COMBINE4, COLOUR_PACKED, 1, 1},
-        {ENV_COMBINE8, COLOUR_PACKED, 1, 2},   {ENV_LIGHTMAP, COLOUR_UNIFORM, 1, 1},
+        {ENV_COMBINE2, COLOUR_UNORM, 1, 0},    {ENV_COMBINE4, COLOUR_FLAT, 1, 1},
+        {ENV_COMBINE8, COLOUR_FLAT, 1, 2},     {ENV_LIGHTMAP, COLOUR_UNIFORM, 1, 1},
         {ENV_LIGHTMAP, COLOUR_UNIFORM, 2, 1},  {ENV_LIGHTMAP, COLOUR_UNIFORM, 3, 1},
         {ENV_THREE, COLOUR_PACKED, 1, 1},      {ENV_THREE, COLOUR_PACKED, 3, 1},
         {ENV_VMODEL, COLOUR_PACKED, 2, 1},     {ENV_VMODEL, COLOUR_PACKED, 3, 1},
@@ -12841,6 +13111,78 @@ static void fold_candidates(void)
           f[6].dword == 13);
     CHECK(sgx535_fs_fold_candidates(b.ir, 0, f) == 0u &&
           sgx535_fs_fold_candidates(NULL, b.n, f) == 0u);
+}
+
+/* The candidates an indexed read's fetch adds: the integer its index is computed from, where the
+ * program takes a quad's derivatives or the fetch is LOOPED, a table's beside a loop (FETCH index 1),
+ * whether or not that still stands; also where the index is rounded (LEAF FRACT) or doubled twelve
+ * times (ADD). None for an index that a varying or a float is part of. GUARDS selects on bools come
+ * before it. */
+static uint32_t fetch_folds(uint32_t beside, bool looped, uint32_t leaf, unsigned guards,
+                            struct sgx535_fs_fold f[SGX535_FS_FOLDS])
+{
+    struct builder b = {.n = 0};
+    const uint16_t v = add(&b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 0));
+    uint16_t at = add(&b, I(.op = SGX535_FS_UNIFORM, .index = 20, .comp = 1)), x = v;
+    if (leaf == SGX535_FS_INPUT)
+        at = op2(&b, SGX535_FS_ADD, at, v);
+    else if (leaf == SGX535_FS_UNIFORM)
+        at = op2(&b, SGX535_FS_ADD, at, add(&b, I(.op = SGX535_FS_UNIFORM, .index = 21)));
+    else if (leaf == SGX535_FS_FRACT)
+        at = op2(&b, SGX535_FS_ADD, at, op1(&b, SGX535_FS_FRACT, at));
+    for (unsigned k = 0; leaf == SGX535_FS_ADD && k < 12u; k++)
+        at = op2(&b, SGX535_FS_ADD, at, at);
+    at = op2(&b, SGX535_FS_MAX, op2(&b, SGX535_FS_MIN, at, constf(&b, 7.0f)), constf(&b, 0.0f));
+    at = add(&b, I(.op = SGX535_FS_FETCH, .index = looped, .src = {at}));
+    x = op2(&b, SGX535_FS_MUL, x, add(&b, I(.op = SGX535_FS_FETCHC, .src = {at})));
+    if (beside == SGX535_FS_LOOP) {
+        add(&b, I(.op = SGX535_FS_LOOP));
+        add(&b, I(.op = SGX535_FS_BREAK));
+        add(&b, I(.op = SGX535_FS_ENDLOOP));
+    } else if (beside == SGX535_FS_DDX) {
+        x = op2(&b, SGX535_FS_ADD, x, op1(&b, SGX535_FS_DDX, v));
+    } else if (beside) { /* TEX, of the LOD form BESIDE >> 8 */
+        const uint16_t t = add(
+            &b, I(.op = SGX535_FS_TEX, .dim = 2, .comp = (uint8_t)(beside >> 8), .src = {v, v, v}));
+        x = op2(&b, SGX535_FS_ADD, x, add(&b, I(.op = SGX535_FS_TEXC, .src = {t})));
+    }
+    for (unsigned k = 0; k < guards; k++)
+        x = add(&b, I(.op = SGX535_FS_SEL,
+                      .src = {add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)k, .comp = 2)),
+                              x, v}));
+    outputs(&b, x, x, x, x);
+    return sgx535_fs_fold_candidates(b.ir, b.n, f);
+}
+static void fold_fetches(void)
+{
+    enum {
+        IMPLICIT = SGX535_FS_TEX | SGX535_FS_TEX_IMPLICIT << 8,
+        BIAS = SGX535_FS_TEX | SGX535_FS_TEX_BIAS << 8,
+        LOD = SGX535_FS_TEX | SGX535_FS_TEX_LOD << 8
+    };
+    static const struct {
+        uint32_t beside;
+        bool quad;
+    } cases[] = {{0, false},       {LOD, false}, {SGX535_FS_LOOP, false},
+                 {IMPLICIT, true}, {BIAS, true}, {SGX535_FS_DDX, true}};
+    struct sgx535_fs_fold f[SGX535_FS_FOLDS];
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
+        for (unsigned looped = 0; looped < 2u; looped++) {
+            const uint32_t n = fetch_folds(cases[c].beside, looped, 0, 0, f);
+            CHECK(n == (looped || cases[c].quad));
+            CHECK(!n || (f[0].dword == 20 && f[0].kind == 1));
+            CHECK(fetch_folds(cases[c].beside, looped, SGX535_FS_FRACT, 0, f) == n);
+            CHECK(fetch_folds(cases[c].beside, looped, SGX535_FS_ADD, 0, f) == n);
+            CHECK(!fetch_folds(cases[c].beside, looped, SGX535_FS_INPUT, 0, f));
+            CHECK(!fetch_folds(cases[c].beside, looped, SGX535_FS_UNIFORM, 0, f));
+        }
+    /* the selects keep their places, the last one too */
+    for (unsigned guards = 7; guards <= 8u; guards++) {
+        CHECK(fetch_folds(SGX535_FS_DDX, true, 0, guards, f) == 8u);
+        for (unsigned k = 0; k < guards; k++)
+            CHECK(f[k].dword == k && f[k].kind == 2);
+        CHECK(guards == 8u || (f[7].dword == 20 && f[7].kind == 1));
+    }
 }
 
 /* COLOR0's alpha provably 1.0 (sgx535_fs_alpha_one, the alpha test the draw drops): which programs
@@ -14221,6 +14563,54 @@ static uint32_t f16_matrix_ir(struct builder *b, const float m[3][4], const uint
     outputs(b, rgb[0], rgb[1], rgb[2], constf(b, 1.0f));
     return b->n;
 }
+/* A program's colour form and length do not depend on where in the IR it stands: behind so many
+ * unread constants that each of its instructions once is the 255th or the 256th. */
+static void color_forms_anywhere(void)
+{
+    static const float m[3][4] = {{1.1643836f, 0.0512f, 1.7927411f, -0.9973f},
+                                  {1.1643836f, -0.2132486f, -0.5329093f, 0.3014827f},
+                                  {1.1643836f, 2.1124018f, -0.0731f, -1.1001f}};
+    enum { MATRIX = 1 + BLENDS };
+    for (unsigned form = 0; form <= MATRIX; form++) {
+        static struct builder b;
+        uint32_t uniform[64], n;
+        struct sgx535_fs_key key = texenv_key(COLOUR_PACKED);
+        b.n = 0;
+        if (form == MATRIX) {
+            n = f16_matrix_ir(&b, m, NULL, uniform);
+            memset(&key, 0, sizeof(key));
+            key.varying[0] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
+            key.sampler[0].result = SGX535_FS_RESULT_U8;
+            key.sampler[1].result = SGX535_FS_RESULT_U88;
+            key.color_matrix_f16 = f16_key(b.ir, n, uniform);
+            CHECK(key.color_matrix_f16);
+        } else {
+            texenv_fog = form ? FOG_LINEAR : -1, texenv_fog_blend = form ? form - 1u : BLEND_SUM;
+            n = texenv_program(&b, ENV_MODULATE, false, !texenv_fog_blend, false, false);
+            texenv_fog = -1, texenv_fog_blend = BLEND_SUM;
+            if (form) {
+                key.varying[3] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 1, 0};
+                key.unorm_fog = FOG_COLOUR + 1u;
+            }
+        }
+        CHECK(sgx535_fs_compile(b.ir, n, &key, &body) == SGX535_FS_OK &&
+              body.color_form != SGX535_FS_COLOR_FLOAT);
+        const uint8_t color_form = body.color_form;
+        const uint32_t instructions = body.instruction_count;
+        for (uint32_t before = 256u - n; before <= 256u; before++) {
+            static struct sgx535_fs_instruction ir[SGX535_FS_MAX_INSTRUCTIONS];
+            for (uint32_t i = 0; i < before; i++)
+                ir[i] = I(.op = SGX535_FS_CONST, .imm = i);
+            for (uint32_t i = 0; i < n; i++) {
+                ir[before + i] = b.ir[i];
+                for (unsigned j = 0; j < sgx535_fs_sources(&b.ir[i]); j++)
+                    ir[before + i].src[j] = (uint16_t)(b.ir[i].src[j] + before);
+            }
+            CHECK(sgx535_fs_compile(ir, before + n, &key, &body) == SGX535_FS_OK &&
+                  body.color_form == color_form && body.instruction_count == instructions);
+        }
+    }
+}
 static void color_matrix_f16(void)
 {
     static struct sgx535_render_ir ir;
@@ -14241,7 +14631,8 @@ static void color_matrix_f16(void)
             snprintf(name, sizeof(name), "render NV12 %s %s", matrix ? "BT.709" : "BT.601",
                      opaque ? "RGB8" : "ARGB");
             CHECK(sgx535_render_ir(&key, &ir) == SGX535_FS_OK);
-            f16_against_f32(name, ir.instruction, ir.count, ir.key, &ir.epilogue, NULL, true,
+            const struct sgx535_fs_epilogue_key epilogue = render_epilogue(&key);
+            f16_against_f32(name, ir.instruction, ir.count, ir.key, &epilogue, NULL, true,
                             opaque   ? 17u
                             : matrix ? 5u
                                      : 1u,
@@ -14259,6 +14650,7 @@ static void color_matrix_f16(void)
                                            .source_repeat = SGX535_RENDER_PAD,
                                            .matrix = 1};
     CHECK(sgx535_render_ir(&nv12, &ir) == SGX535_FS_OK);
+    const struct sgx535_fs_epilogue_key argb = render_epilogue(&nv12);
     static const float dense[3][4] = {{1.1643836f, 0.0512f, 1.7927411f, -0.9973f},
                                       {1.1643836f, -0.2132486f, -0.5329093f, 0.3014827f},
                                       {1.1643836f, 2.1124018f, -0.0731f, -1.1001f}};
@@ -14281,7 +14673,7 @@ static void color_matrix_f16(void)
     for (unsigned f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
         uint32_t uniform[64] = {0};
         const uint32_t n = f16_matrix_ir(&b, forms[f].m, forms[f].at, uniform);
-        f16_against_f32(forms[f].name, b.ir, n, ir.key, &ir.epilogue, uniform, true, 17u, 0u,
+        f16_against_f32(forms[f].name, b.ir, n, ir.key, &argb, uniform, true, 17u, 0u,
                         forms[f].want16);
     }
     for (unsigned packed = 0; packed < 3; packed++) {
@@ -14315,7 +14707,7 @@ static void color_matrix_f16(void)
         f16_against_f32(packed == 2 ? "mpv NV12 pass, swizzled U8X4 reads"
                         : packed    ? "mpv NV12 pass, U8X4 reads"
                                     : "mpv NV12 pass",
-                        b.ir, b.n, k, &ir.epilogue, uniform, !packed, packed ? 17u : 9u, 12u, 10u);
+                        b.ir, b.n, k, &argb, uniform, !packed, packed ? 17u : 9u, 12u, 10u);
         if (packed == 2) {
             /* a ONE swizzle on a matrix channel is no texel byte: the key's program stays F32 */
             k.color_matrix_f16 = f16_key(b.ir, b.n, uniform);
@@ -14424,6 +14816,23 @@ static void temps_spill(unsigned *seed)
         CHECK(run("temps spill", b->ir, b->n, &key, 8, seed));
         CHECK(printed(&body, "stld", &first, &last) > 0 && printed(&body, "ldld", &first, &last));
     }
+    /* A MAD of three uniforms wants a scratch register beside its result: with one register free it
+     * is short of temporaries, not of code. */
+    for (unsigned live = 60; live <= 66; live++) {
+        b->n = 0;
+        x = add(b, I(.op = SGX535_FS_INPUT, .index = 1));
+        for (unsigned k = 0; k < live; k++)
+            v[k] = op2(b, SGX535_FS_ADD, x,
+                       add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(k & 7u))));
+        sum =
+            add(b, I(.op = SGX535_FS_MAD, .src = {add(b, I(.op = SGX535_FS_UNIFORM, .index = 0)),
+                                                  add(b, I(.op = SGX535_FS_UNIFORM, .index = 1)),
+                                                  add(b, I(.op = SGX535_FS_UNIFORM, .index = 2))}));
+        for (unsigned k = 0; k < live; k++)
+            sum = op2(b, SGX535_FS_ADD, sum, v[k]);
+        outputs(b, sum, sum, sum, sum);
+        CHECK(run("temps spill at a scratch register", b->ir, b->n, &key, 4, seed));
+    }
     free(b);
 }
 
@@ -14510,6 +14919,7 @@ int main(int argc, char **argv)
     color_word_combine();
     color_word_shapes();
     color_word_random();
+    color_word_rounded();
     for (unsigned blend = 0; blend < BLENDS; blend++)
         color_word_fog(blend);
     for (unsigned blend = 0; blend < BLENDS; blend++)
@@ -14524,6 +14934,7 @@ int main(int argc, char **argv)
     color_word_uniform();
     color_word_scalar_uniform();
     fold_candidates();
+    fold_fetches();
     color_word_ff_programs();
     packed_colour_issues();
     pa_layouts();
@@ -14546,6 +14957,7 @@ int main(int argc, char **argv)
     texwrap_volume_rows(&seed);
     zero_uniform_products();
     zero_uniform_fallback();
+    color_forms_anywhere();
     color_matrix_f16();
     if (!dump) {
         rounded_blend_terms();

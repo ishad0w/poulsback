@@ -53,15 +53,6 @@ int sgx535_epoch_external_begin(struct drm_device *dev)
 		mutex_unlock(&admission);
 	return ret;
 }
-bool sgx535_epoch_external_active(struct drm_device *dev)
-{
-	unsigned long flags;
-	bool result;
-	spin_lock_irqsave(&source_lock, flags);
-	result = dev && external_device == dev && external_task == current;
-	spin_unlock_irqrestore(&source_lock, flags);
-	return result;
-}
 int sgx535_epoch_external_end(struct drm_device *dev)
 {
 	unsigned long flags;

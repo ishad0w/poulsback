@@ -164,7 +164,9 @@ in source and was not exercised through stock suspend or hibernation.
 
 Poulsback reads both ports at load through the Lincroft host bridge (`8086:4110`) on every Oak Trail
 board and uses them only when they pass its checks; the Q550/C must report its own. System sleep is
-admitted wherever they did. A powered-island read of all ones leaves state unknown.
+admitted wherever they did and the memory layout is the one suspend checks
+([accepted machines](../internals/kernel/execution.md#accepted-machines-and-states)). A
+powered-island read of all ones leaves state unknown.
 
 On the Q550/C, console and X S3 cycles resumed display, GLX, 3D and 2D in the same boot; it is the
 qualified board, and other boards are enabled without that evidence.

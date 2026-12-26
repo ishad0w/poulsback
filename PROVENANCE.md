@@ -35,9 +35,19 @@ own the details and win on any difference.
 | Kernel components, Gallium driver, compiler, raster and video libraries, Xorg DDX | Project-authored source with SPDX headers; the kernel files NOTICES lists are GPL-2.0-only, the other kernel components MIT | [MAP](MAP.md), [Notices](NOTICES.md#source-and-build-boundaries) |
 | Linux kernel and its gma500 display driver | Upstream Linux, fetched as the signed upstream archive and modified by the project's integration patch for its series (`gma500.patch` in [`kernel/linux/`](kernel/linux/)); the module inherits gma500's pipes, planes and connectors | [Building](docs/development/building.md#kernel-dependencies), [kernel display](docs/internals/kernel/display.md) |
 | Kernel configuration | Debian's `linux` 686-pae configuration, unchanged, and each kernel series' resolved configuration, derived from it with the project's fragments | [Notices](NOTICES.md#source-and-build-boundaries) |
-| Mesa | The locked Mesa release; the project's driver is an overlay that builds inside that tree, with the Mesa patches in `src/gallium/mesa/patches/` (a series; driver-agnostic fixes marked as upstream candidates) | [Building](docs/development/building.md#mesa) |
+| Mesa | The locked Mesa release; the project's driver is an overlay that builds inside that tree, with the Mesa patches in `src/gallium/mesa/patches/` (a series; driver-agnostic fixes marked as upstream candidates, a backport with its author and commit) | [Building](docs/development/building.md#mesa) |
 | X server pieces | `src/xorg/poulsback_display.c` follows parts of xf86-video-modesetting's `drmmode_display.c` and keeps its Red Hat and NVIDIA notice | [Notices](NOTICES.md#source-and-build-boundaries) |
 | Oak Trail HDMI | `kernel/display/poulsback_hdmi.c` follows parts of Linux gma500's `oaktrail_hdmi.c` (pipe B's HDMI power sequence and SCU IPC writes) and keeps its Intel notice | [Notices](NOTICES.md#source-and-build-boundaries) |
+| Display gate and system sleep | `kernel/display/poulsback_display_gate.c` and `kernel/integration/poulsback_sleep.c` follow Linux gma500's `power.c` and keep its Intel notice | [Notices](NOTICES.md#source-and-build-boundaries) |
+| Atomic commit and planes | `kernel/display/poulsback_atomic.c` and its header follow Linux gma500's `psb_intel_display.c` and `gma_display.c` and keep their Intel notice and GPL-2.0-only | [Notices](NOTICES.md#source-and-build-boundaries) |
+| Panel power, scaling and properties | `kernel/display/poulsback_lvds.c` and its header follow Linux gma500's `psb_intel_lvds.c` and keep its Intel notice and GPL-2.0-only | [Notices](NOTICES.md#source-and-build-boundaries) |
+| ACPI backlight | `kernel/display/poulsback_acpi_backlight.c` and its header follow Linux gma500's `backlight.c` and keep its Intel notice and GPL-2.0-only | [Notices](NOTICES.md#source-and-build-boundaries) |
+| Lid | `kernel/display/poulsback_lid.c` and its header follow Linux gma500's `psb_lid.c` and keep its Intel notice and GPL-2.0-only | [Notices](NOTICES.md#source-and-build-boundaries) |
+| Connector state and properties | `kernel/display/poulsback_connector.c` and its header follow Linux gma500's `gma_display.c` and keep its Intel notice and GPL-2.0-only | [Notices](NOTICES.md#source-and-build-boundaries) |
+| Interrupt route across sleep | `kernel/integration/poulsback_irq.c` and its header follow Linux gma500's `psb_irq.c` and keep its Intel notice and GPL-2.0-only | [Notices](NOTICES.md#source-and-build-boundaries) |
+| GEM object pins, export and map | `kernel/gem/poulsback_gem_object.c` and its header follow Linux gma500's `gem.c` and keep its Intel notice and GPL-2.0-only | [Notices](NOTICES.md#source-and-build-boundaries) |
+| Engine reset, interrupt route and power | `kernel/integration/poulsback_engine_power.c` and its header follow Linux gma500's `psb_drv.c` and keep its Intel notice and GPL-2.0-only | [Notices](NOTICES.md#source-and-build-boundaries) |
+| Chip power steps: Oak Trail's islands, the stop of a lit display | `kernel/integration/poulsback_chip_power.c` and its header follow Linux gma500's `oaktrail_device.c` and keep its Intel notice and GPL-2.0-only | [Notices](NOTICES.md#source-and-build-boundaries) |
 | VA-API codecs | `src/va/codec_*.c` follow the register packing and command order of AOSP `psb_video`'s decoders, and `src/video/msvdx_cmd.c` its DMA profile table; they keep its Intel and Imagination Technologies notice | [Notices](NOTICES.md#source-and-build-boundaries) |
 | SGX microkernel | Project USSE and PDS assembly in `kernel/engine/mk/`, MIT licensed, assembled by project tools into a generated header | [Microkernel](docs/hardware/microkernel.md#sources) |
 | MSVDX firmware | Project MiniM assembly in `kernel/video/fw/`, MIT licensed, assembled by the project's assembler into a generated header | [Video firmware](docs/hardware/video-firmware.md#sources) |
@@ -140,11 +150,23 @@ state:
   hardware sequences that the hardware or a firmware interface dictates are
   necessarily the same as in other drivers. Some files follow parts of open
   MIT-licensed code and keep its notice: `src/xorg/poulsback_display.c`
-  (xf86-video-modesetting), `kernel/display/poulsback_hdmi.c` (Linux gma500),
-  and the VA-API driver's `src/va/codec_*.c` and `src/video/msvdx_cmd.c` (AOSP
-  `psb_video`), as [NOTICES](NOTICES.md#source-and-build-boundaries) lists. The
-  kernel integration patch and the changes to Mesa and other upstream programs
-  stay under the licences of the files they change.
+  (xf86-video-modesetting), `kernel/display/poulsback_hdmi.c`,
+  `kernel/display/poulsback_display_gate.c` and
+  `kernel/integration/poulsback_sleep.c` (Linux gma500), and the VA-API
+  driver's `src/va/codec_*.c` and `src/video/msvdx_cmd.c` (AOSP `psb_video`), as [NOTICES](NOTICES.md#source-and-build-boundaries) lists.
+  `kernel/display/poulsback_atomic.c` (`psb_intel_display.c`, `gma_display.c`),
+  `kernel/display/poulsback_lvds.c` (`psb_intel_lvds.c`),
+  `kernel/display/poulsback_acpi_backlight.c` (`backlight.c`),
+  `kernel/display/poulsback_lid.c` (`psb_lid.c`),
+  `kernel/display/poulsback_connector.c` (`gma_display.c`),
+  `kernel/integration/poulsback_irq.c` (`psb_irq.c`),
+  `kernel/gem/poulsback_gem_object.c` (`gem.c`),
+  `kernel/integration/poulsback_engine_power.c` (`psb_drv.c`) and
+  `kernel/integration/poulsback_chip_power.c` (`oaktrail_device.c`), each with
+  its header, follow the Linux gma500 files named beside them, keep their
+  notices and stay GPL-2.0-only. The kernel integration patch and the changes
+  to Mesa and other upstream programs stay under the licences of the files they
+  change.
 - Closed comparison material stays outside the build and the public tree, and
   no Poulsback package contains any of it. Normal builds and tests never run vendor binaries
   ([boundaries](AGENTS.md#boundaries)), and ordinary CPU builds need no vendor
@@ -227,11 +249,12 @@ Original device captures and analysis databases are held separately
 | Material | Terms |
 | --- | --- |
 | Project-owned material, including documentation, JSON/JSONL data, test shaders, build and configuration files | Root [MIT licence](LICENSE), unless a file says otherwise |
-| Kernel implementation files and two CPU fixtures listed in NOTICES | `GPL-2.0-only`, as each file declares |
+| Kernel implementation files and three CPU test files listed in NOTICES | `GPL-2.0-only`, as each file declares |
 | UAPI headers under `include/uapi/poulsback/` | `MIT OR GPL-2.0-only`, recipient's choice |
 | Linux, Mesa and other external sources | Their own per-file licences and notices |
 | `src/xorg/poulsback_display.c` | MIT, keeping the retained xf86-video-modesetting notice |
 | `kernel/display/poulsback_hdmi.c` | MIT, keeping the retained Linux gma500 `oaktrail_hdmi.c` notice |
+| `kernel/display/poulsback_display_gate.c`, `kernel/integration/poulsback_sleep.c` | MIT, keeping the retained Linux gma500 `power.c` notice |
 | `src/va/codec_*.c`, `src/video/msvdx_cmd.c` | MIT, keeping the retained AOSP `psb_video` notice |
 | Debian kernel configuration | GPL-2.0, the terms of Debian's `debian/` files |
 | Benchmark third-party sources | Their original terms (GPL-3.0-or-later for glmark2, X11-style, MIT and GPL-2.0-or-later contributions, GLAD and Khronos terms) |

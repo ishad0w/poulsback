@@ -45,11 +45,6 @@ reset:
     ; Nothing is queued and no job runs.
     MOV  D0Re0, #MSVDX_FW_STATUS_HW_IDLE
     REGW COMMS_FW_STATUS, D0Re0
-    ; Ring geometry in words; the host reads it only once the signature is there.
-    MOV  D0Re0, #TO_HOST_WORDS
-    REGW COMMS_TO_HOST_SIZE, D0Re0
-    MOV  D0Re0, #TO_MTX_WORDS
-    REGW COMMS_TO_MTX_SIZE, D0Re0
     ; Run at interrupt level from here on, where the kick count can be waited
     ; for (TXSTATI and TXMASKI are interrupt-level registers). RTH only toggles
     ; the level flag; the MTX leaves our host's reset at background level

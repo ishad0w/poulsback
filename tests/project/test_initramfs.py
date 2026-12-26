@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import unittest
 
+from test_packages import commands, script_under
+
 
 ROOT = Path(__file__).resolve().parents[2]
 FILES = ROOT / "packaging/files/initramfs"
@@ -71,12 +73,8 @@ class TestInitramfsToolsHook(unittest.TestCase):
             f'manual_add_modules() {{ echo "manual_add_modules $*" >> {self.box.log}; }}\n'
         )
         hook = (FILES / "initramfs-tools-hook").read_text()
-        self.assertEqual(hook.count("/usr/share/initramfs-tools/hook-functions"), 1)
-        self.hook = self.box.work / "hook"
-        self.hook.write_text(
-            hook.replace("/usr/share/initramfs-tools/hook-functions", str(functions))
-        )
-        self.hook.chmod(0o755)
+        places = {"/usr/share/initramfs-tools/hook-functions": functions}
+        self.hook = script_under(hook, places, self.box.work / "hook")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -102,12 +100,7 @@ class TestInitramfsToolsHook(unittest.TestCase):
         for name in ("initramfs-tools-hook", "dracut-module-setup.sh"):
             text = (FILES / name).read_text()
             for forced in ("force_drivers", "add_drivers", "modprobe", "force_load"):
-                self.assertNotIn(forced, _code(text), name)
-
-
-def _code(text):
-    """The text without its comment lines."""
-    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+                self.assertNotIn(forced, "\n".join(commands(text)), name)
 
 
 class TestDracutModule(unittest.TestCase):
@@ -150,13 +143,9 @@ class TestRefresh(unittest.TestCase):
         for release in (*OURS, STOCK):
             (self.root / "lib/modules" / release).mkdir(parents=True)
         (self.root / "boot").mkdir()
-        text = (FILES / "refresh.sh").read_text()
-        for path in ("/lib/modules/", "/boot/"):
-            self.assertIn(path, text)
-            text = text.replace(path, f"{self.root}{path}")
-        self.script = self.box.work / "refresh"
-        self.script.write_text("#!/bin/sh\nset -e\n" + text)
-        self.script.chmod(0o755)
+        text = "#!/bin/sh\nset -e\n" + (FILES / "refresh.sh").read_text()
+        places = {path: f"{self.root}{path}" for path in ("/lib/modules/", "/boot/")}
+        self.script = script_under(text, places, self.box.work / "refresh")
         # A listing stand-in prints the image's own text, one path per line.
         for lister in ("lsinitramfs", "lsinitrd"):
             self.box.tool(lister, 'cat "$1"\n')
@@ -225,13 +214,10 @@ class TestDrop(unittest.TestCase):
         for release in (*OURS, STOCK):
             (self.root / "lib/modules" / release).mkdir(parents=True)
         (self.root / "boot").mkdir()
-        text = (FILES / "drop.sh").read_text()
-        for path in ("/lib/modules/", "/boot/", "/usr/share/initramfs-tools/", "/usr/lib/dracut/"):
-            self.assertIn(path, text)
-            text = text.replace(path, f"{self.root}{path}")
-        self.script = self.box.work / "drop"
-        self.script.write_text("#!/bin/sh\nset -e\n" + text)
-        self.script.chmod(0o755)
+        text = "#!/bin/sh\nset -e\n" + (FILES / "drop.sh").read_text()
+        paths = ("/lib/modules/", "/boot/", "/usr/share/initramfs-tools/", "/usr/lib/dracut/")
+        places = {path: f"{self.root}{path}" for path in paths}
+        self.script = script_under(text, places, self.box.work / "drop")
         # A listing stand-in prints the image's own text; lsinitrd -m prints its dracut modules,
         # here the lines of the image that start with "module:".
         self.box.tool("lsinitramfs", 'cat "$1"\n')
@@ -326,19 +312,31 @@ class TestFamilies(unittest.TestCase):
         debian = (ROOT / "packaging/targets/debian/package-kernel.sh").read_text()
         # One line: lintian refuses a folded Depends in a binary package (multiline-field).
         self.assertRegex(debian, r"\nDepends: kmod, linux-base [^\n]*, poulsback-initramfs\n")
-        self.assertIn('"$early/usr/share/initramfs-tools/hooks/poulsback"', debian)
-        self.assertIn('"$early/usr/lib/dracut/modules.d/90poulsback/module-setup.sh"', debian)
-        self.assertIn('cat "$files/initramfs/refresh.sh"', debian)
+        dracut = '"$early/usr/lib/dracut/modules.d/90poulsback/module-setup.sh"'
+        lines = commands(debian)
+        self.assertIn(
+            'install -Dm755 "$files/initramfs/initramfs-tools-hook"'
+            ' "$early/usr/share/initramfs-tools/hooks/poulsback"',
+            lines,
+        )
+        self.assertIn(f'install -Dm755 "$files/initramfs/dracut-module-setup.sh" {dracut}', lines)
+        self.assertIn('cat "$files/initramfs/refresh.sh"', lines)
         void = (ROOT / "packaging/targets/void/package-kernel.sh").read_text()
-        self.assertIn('-D "poulsback-initramfs>=0"', void)
-        self.assertIn('"$early/usr/lib/dracut/modules.d/90poulsback/module-setup.sh"', void)
-        self.assertIn('cat "$recipe/../../files/initramfs/refresh.sh"', void)
+        void_lines = commands(void)
+        kernel = 'xbps-create -A i686 -n "linux-poulsback-$version" '
+        (create,) = (line for line in void_lines if line.startswith(kernel))
+        self.assertIn(' -D "poulsback-initramfs>=0" ', create)
+        self.assertIn(
+            f'install -Dm755 "$recipe/../../files/initramfs/dracut-module-setup.sh" {dracut}',
+            void_lines,
+        )
+        self.assertIn('cat "$recipe/../../files/initramfs/refresh.sh"', void_lines)
         # The removal: Debian's postrm on remove and purge only, Void's REMOVE after the files.
         self.assertIn('case "$1" in remove | purge) ;; *) exit 0 ;; esac', debian)
-        self.assertIn('cat "$files/initramfs/drop.sh"', debian)
-        self.assertIn('> "$early/DEBIAN/postrm"', debian)
-        self.assertIn('cat "$recipe/../../files/initramfs/drop.sh"', void)
-        self.assertIn('> "$early/REMOVE"', void)
+        self.assertIn('cat "$files/initramfs/drop.sh"', lines)
+        self.assertIn('} > "$early/DEBIAN/postrm"', lines)
+        self.assertIn('cat "$recipe/../../files/initramfs/drop.sh"', void_lines)
+        self.assertIn('} > "$early/REMOVE"', void_lines)
         # Neither ships modules-load.d (the initramfs loads it) nor a gma500 blacklist.
         for text in (debian, void):
             self.assertNotIn("modules-load.d", text)
@@ -347,7 +345,9 @@ class TestFamilies(unittest.TestCase):
     def test_gentoo_ships_the_dracut_module_and_refreshes_in_postinst(self):
         stack = (ROOT / "packaging/targets/gentoo/package-stack.sh").read_text()
         self.assertIn(
-            '"$graphics/rootfs/usr/lib/dracut/modules.d/90poulsback/module-setup.sh"', stack
+            'install -Dm755 "$recipe/../../files/initramfs/dracut-module-setup.sh"'
+            ' "$graphics/rootfs/usr/lib/dracut/modules.d/90poulsback/module-setup.sh"',
+            commands(stack),
         )
         spec = json.loads((ROOT / "packaging/packages.json").read_text())
         render = _renderer()
@@ -378,7 +378,11 @@ class TestFamilies(unittest.TestCase):
     def test_alpine_loads_it_from_modules_load_d_in_the_unversioned_boot_package(self):
         template = (ROOT / "packaging/targets/alpine/APKBUILD.in").read_text()
         boot = template.split("_boot() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn('"$subpkgdir/usr/lib/modules-load.d/poulsback.conf"', boot)
+        self.assertIn(
+            'install -Dm644 "$startdir/payload/modules-load.conf"'
+            ' "$subpkgdir/usr/lib/modules-load.d/poulsback.conf"',
+            commands(boot),
+        )
         lines = [
             line
             for line in (FILES / "modules-load.conf").read_text().splitlines()
@@ -386,7 +390,7 @@ class TestFamilies(unittest.TestCase):
         ]
         self.assertEqual(lines, ["poulsback"])
         # The user's mkinitfs.conf is never edited.
-        self.assertNotIn("mkinitfs.conf", _code(template))
+        self.assertNotIn("mkinitfs.conf", "\n".join(commands(template)))
 
 
 def _renderer():

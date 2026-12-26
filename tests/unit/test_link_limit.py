@@ -14,18 +14,24 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
+# A call of refuse() and its reason; a bracket in a string does not end it.
+REFUSE = re.compile(r'\brefuse\(\s*&?\w+\s*,\s*((?:"(?:[^"\\]|\\.)*"|[^()"])*)\)')
 
 # Every creation reason that is not a resource limit: the program links, its draws are skipped.
 CONSTRUCTS = {
     "fragment": {
         "an input other than the colour and generic varyings",
-        "constant buffer word in a branch condition", "constant size", "continue construct",
+        "constant array in a branch condition", "constant buffer word in a branch condition",
+        "constant size", "continue construct",
         "control flow", "derivative size", "derivatives", "dynamic texture size query",
         "flat and smooth reads of one varying", "indexed uniform in a branch condition",
-        "indexed uniform in a per-pixel loop", "indexed uniform in a quad program",
+        "indexed uniform in a per-pixel loop",
         "indexed uniform range", "indexed uniform: integer", "input form", "instruction type",
-        "integer %s", "interpolation qualifier", "no array for scratch", "noperspective",
-        "not 32-bit", "output form", "output other than COLOR0 and depth", "return",
+        "integer %s", "interpolation qualifier",
+        "loop with a per-pixel exit (not yet qualified on the device)",
+        "no array for scratch", "noperspective",
+        "not 32-bit", "output form", "output other than COLOR0 and depth",
+        "per-pixel branch (not yet qualified on the device)", "return",
         "sampler dimension", "scratch access", "scratch stride", "shadow texture form",
         "texture LOD", "texture form", "texture op", "texture size query", "texture source",
         "no reason from the compiler", "value not translated", "vector ALU",
@@ -73,7 +79,7 @@ def reasons(text, names, assigned):
     """The literals (or named constants) given to refuse(), assigned to ASSIGNED, or formatted
     into the reason by snprintf(name, size, ...)."""
     found = set()
-    for match in re.finditer(r"\brefuse\(\s*&?\w+\s*,\s*([^()]*?)\)", text):
+    for match in REFUSE.finditer(text):
         found |= values(match.group(1), names)
     for match in re.finditer(r"(?:" + assigned + r")\s*=\s*([^;=]*);", text):
         found |= values(match.group(1), names)
@@ -148,15 +154,21 @@ class LinkLimitTests(unittest.TestCase):
             "its instructions or temporaries do not fit one link", found["vertex"] & limit
         )
 
+    def test_the_scan_reads_every_refusal(self):
+        for path in ("src/compiler/fs_nir.c", "src/compiler/vertex_nir_adapter.c"):
+            text = read(path)
+            calls = len(re.findall(r"(?<!bool )\brefuse\(", text))
+            self.assertEqual(len(REFUSE.findall(text)), calls, path)
+
     def test_the_scan_finds_each_form(self):
         sample = (
             'static const char named[] = "named reason";\n'
-            'refuse(a, "plain");\nrefuse(&w,\n    named);\nout->refusal = x ? "one" : "two";\n'
+            'refuse(a, "plain");\nrefuse(&w,\n    named);\nrefuse(a, "a (b) c");\nout->refusal = x ? "one" : "two";\n'
             'snprintf(name, size, "integer %s", op);\nsnprintf(r, n, "%s", what);\n'
         )
         self.assertEqual(
             reasons(sample, statics(sample), r"out->refusal"),
-            {"named reason", "plain", "one", "two", "integer %s"},
+            {"named reason", "plain", "a (b) c", "one", "two", "integer %s"},
         )
 
 

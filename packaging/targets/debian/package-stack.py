@@ -27,6 +27,8 @@ APP_COPYRIGHT = Path(__file__).resolve().parents[2] / "files"
 DRIVER_ROOT = Path(__file__).resolve().parents[3]
 LIBDIR = f"usr/{I686_LIBDIR}"
 
+# How each maintainer script here starts; the CPU check goes between these lines and a preinst's body.
+SCRIPT_HEAD = "#!/bin/sh\nset -e\n"
 DIVERT_PREINST = """#!/bin/sh
 set -e
 if [ "$1" = install ] || [ "$1" = upgrade ]; then
@@ -55,8 +57,7 @@ fi
 # Every package that ships our machine code (built for tools/build_targets.py's Bonnell
 # baseline) refuses to install on a CPU below it; the kernel image package runs the same check.
 CPU_PREINST = (
-    "#!/bin/sh\nset -e\n"
-    + (Path(__file__).resolve().parents[2] / "files/cpu-preinst.sh").read_text()
+    SCRIPT_HEAD + (Path(__file__).resolve().parents[2] / "files/cpu-preinst.sh").read_text()
 )
 
 
@@ -93,10 +94,11 @@ def verify_elf(path):
         raise ValueError(f"Not an i386 ELF artifact: {path}")
 
 
-def verify_build(directory, tool, names, driver):
-    receipt = json.loads((directory / f"manifest.{tool}.json").read_text())
-    if receipt["driver"]["commit"] != driver or receipt["driver"]["undeclared"]:
-        raise ValueError(f"Unexpected driver source in {tool}")
+def verify_build(directory, names, driver):
+    """The build's files still are those of its receipt (tools/mesa.py write_receipt)."""
+    receipt = json.loads((directory / "files.json").read_text())
+    if receipt["commit"] != driver:
+        raise ValueError(f"{directory} was built from {receipt['commit']}, not {driver}")
     for name in names:
         contents = (directory / name).read_bytes()
         expected = receipt["files"][name]
@@ -123,11 +125,6 @@ def package(
         root = Path(stage)
         if stage_from is not None:
             stage_from(root)
-        (root / "DEBIAN").mkdir(exist_ok=True)
-        for control_name, text in (control or {}).items():
-            (root / "DEBIAN" / control_name).write_text(text)
-            if text.startswith("#!"):
-                (root / "DEBIAN" / control_name).chmod(0o755)
         if overrides:
             path = root / "usr/share/lintian/overrides" / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,12 +137,13 @@ def package(
             target = root / destination
             target.parent.mkdir(parents=True, exist_ok=True)
             target.symlink_to(link)
+        control = dict(control or {})
         if any(debpkg.is_elf_object(path) for path in debpkg.payload(root)):
             # The CPU check runs first; a package's own preinst body follows it.
-            preinst = root / "DEBIAN/preinst"
-            own = preinst.read_text().split("\n", 2)[2] if preinst.exists() else ""
-            preinst.write_text(CPU_PREINST + own)
-            preinst.chmod(0o755)
+            own = control.get("preinst", SCRIPT_HEAD)
+            if not own.startswith(SCRIPT_HEAD):
+                raise ValueError(f"The preinst of {name} does not start with {SCRIPT_HEAD!r}")
+            control["preinst"] = CPU_PREINST + own.removeprefix(SCRIPT_HEAD)
         fields = [
             f"Package: {name}",
             f"Version: {version}",
@@ -161,8 +159,10 @@ def package(
         fields.extend(
             ["Homepage: https://poulsback.in/", f"Description: {meta['description']}{extended}"]
         )
-        (root / "DEBIAN").mkdir(exist_ok=True)
-        (root / "DEBIAN/control").write_text("\n".join(fields) + "\n")
+        control["control"] = "\n".join(fields) + "\n"
+        (root / "DEBIAN").mkdir()
+        for control_name, text in control.items():
+            (root / "DEBIAN" / control_name).write_text(text)
         debpkg.build(root, output, copyright_file=copyright_file, private_libdirs=private_libdirs)
 
 
@@ -220,9 +220,7 @@ def package_desktop(output, meta, version):
         version,
         [],
         section="oldlibs",
-        control={
-            script: f"#!/bin/sh\nset -e\n{helper}" for script in ("preinst", "postinst", "postrm")
-        },
+        control={script: f"{SCRIPT_HEAD}{helper}" for script in ("preinst", "postinst", "postrm")},
         # Packages are built without debhelper; these are the calls dh_installdeb's
         # maintscript support writes.
         overrides=["maintainer-script-should-not-use-dpkg-maintscript-helper *"],
@@ -261,14 +259,14 @@ def main():
     ddx = args.stack / "ddx"
     ddx_xlibre = args.stack / "ddx-xlibre"
     va = args.stack / "va"
-    receipt = json.loads((mesa / "manifest.build-mesa-fast.json").read_text())
+    receipt = json.loads((mesa / "files.json").read_text())
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", receipt["mesa_inputs"]["version"]):
         raise ValueError("Invalid Mesa release version")
     mesa_files = sorted(receipt["files"])
-    verify_build(mesa, "build-mesa-fast", mesa_files, args.driver)
-    verify_build(ddx, "build-ddx", ("poulsback_drv.so",), args.driver)
-    verify_build(ddx_xlibre, "build-ddx-xlibre", ("poulsback_drv.so",), args.driver)
-    verify_build(va, "build-va-package", ("poulsback_drv_video.so",), args.driver)
+    verify_build(mesa, mesa_files, args.driver)
+    verify_build(ddx, ("poulsback_drv.so",), args.driver)
+    verify_build(ddx_xlibre, ("poulsback_drv.so",), args.driver)
+    verify_build(va, ("poulsback_drv_video.so",), args.driver)
     elfs = [
         *(mesa / name for name in mesa_files if name.endswith((".so", ".so.0"))),
         ddx / "poulsback_drv.so",

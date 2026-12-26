@@ -31,7 +31,7 @@ struct poulsback_wcpool_stats {
 	u64 wb_pages;
 };
 
-/* The pool's page backend, shared by the kernel and host tests. */
+/* The pool's page backend: the kernel's, or a host test's. */
 struct poulsback_wcpool_ops {
 	int (*set_wc)(void *ctx, void **pages, u32 count);
 	int (*set_wb)(void *ctx, void **pages, u32 count);
@@ -51,8 +51,6 @@ struct poulsback_wcpool_ops {
 	void (*hold_module)(void *ctx);
 };
 
-#ifdef __KERNEL__
-
 struct page;
 
 void poulsback_wcpool_init(u64 lowmem_pages, bool coloured);
@@ -65,26 +63,5 @@ int poulsback_wcpool_alloc(enum poulsback_colour_class cls, u32 count, gfp_t gfp
  * (HOLD). */
 int poulsback_wcpool_free(enum poulsback_colour_class cls, struct page **pages, u32 count);
 void poulsback_wcpool_stats(struct poulsback_wcpool_stats *out);
-
-#else
-
-struct poulsback_wcpool;
-
-struct poulsback_wcpool *poulsback_wcpool_create_host(const struct poulsback_wcpool_ops *ops,
-						      void *ctx, u64 lowmem_pages, bool coloured);
-void poulsback_wcpool_destroy_host(struct poulsback_wcpool *pool);
-int poulsback_wcpool_alloc_host(struct poulsback_wcpool *pool, enum poulsback_colour_class cls,
-				u32 count, gfp_t gfp, void ***out);
-int poulsback_wcpool_free_host(struct poulsback_wcpool *pool, enum poulsback_colour_class cls,
-			       void **pages, u32 count);
-void poulsback_wcpool_age_host(struct poulsback_wcpool *pool);
-u32 poulsback_wcpool_shrink_host(struct poulsback_wcpool *pool, u32 nr_pages);
-void poulsback_wcpool_teardown_host(struct poulsback_wcpool *pool);
-/* Oldest first. */
-u32 poulsback_wcpool_pages_host(struct poulsback_wcpool *pool, void **out);
-void poulsback_wcpool_stats_host(const struct poulsback_wcpool *pool,
-				 struct poulsback_wcpool_stats *out);
-
-#endif
 
 #endif

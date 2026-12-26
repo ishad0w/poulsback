@@ -20,15 +20,13 @@ struct poulsback_job;
 /* Why the host did not arm a waiting job in the chain (counted per attempt). */
 enum poulsback_mk_chain_refusal {
 	POULSBACK_MK_CHAIN_NO_OOM, /* an out-of-memory resume or deferral, or the job before ran out */
-	POULSBACK_MK_CHAIN_NO_SPLIT, /* a partial render (either job) or a split scene */
+	POULSBACK_MK_CHAIN_NO_SPLIT, /* a split is on, or the job on the GPU was split */
 	POULSBACK_MK_CHAIN_NO_QUERY, /* the job before has an occlusion query */
 	POULSBACK_MK_CHAIN_NO_2D,    /* a 2D job in the engine */
 	POULSBACK_MK_CHAIN_NO_DEP,   /* waited for another context's fence, or its TA samples */
-	POULSBACK_MK_CHAIN_NO_BIG,   /* not packed at SUBMIT */
 	POULSBACK_MK_CHAIN_NO_ROOT,  /* its scene root needs the CPU clear */
 	POULSBACK_MK_CHAIN_NO_VM,    /* another address space than the job before */
 	POULSBACK_MK_CHAIN_NO_FULL,  /* undecided entries, the ring or the action slots full */
-	POULSBACK_MK_CHAIN_NO_SIZE,  /* head and quads over one action slot (-EINVAL) */
 	POULSBACK_MK_CHAIN_NO_SEND,  /* the ring refused (engine or MK not ready, lost) */
 	POULSBACK_MK_CHAIN_NO_GPU, /* no single 3D job on the GPU: a pipe pair or a start pending */
 	POULSBACK_MK_CHAIN_NO_BUSY, /* the MK not ready, or a command being sent */
@@ -39,7 +37,7 @@ struct poulsback_mk {
 	void __iomem *regs;
 	struct page *directory;
 	struct page *pages[POULSBACK_MK_PAGES];
-	u32 kicker, sw_irqs, cmds, ta3d_dpm_id, spm_runs;
+	u32 kicker, sw_irqs, ta3d_dpm_id, spm_runs;
 	u32 twod_submitted, act_submitted, act_canceled;
 	u32 ta3d_expect, r3d_seen_seq, twod_seen_seq;
 	/* The job chain, under the engine IRQ lock. chain_seq: the last id issued; chain_retired: the last
@@ -101,11 +99,10 @@ bool poulsback_mk_poll_twod_done(struct poulsback_mk *state);
 int poulsback_mk_enqueue_twod(struct poulsback_mk *state, bool engine_ready, const u32 *words,
 			      u32 count, u32 ops);
 int poulsback_mk_enqueue_ta3d(struct poulsback_mk *state, bool engine_ready,
-			      const struct poulsback_job *job, u32 raster_dpm_id,
-			      u32 host_enable_restore);
+			      const struct poulsback_job *job, u32 raster_dpm_id);
 int poulsback_mk_enqueue_pipe_ta3d(struct poulsback_mk *state, bool engine_ready,
 				   const struct poulsback_job *job, u32 raster_dpm_id,
-				   u32 host_enable_restore, u32 expect_r3d_seq);
+				   u32 expect_r3d_seq);
 /* The job chain (docs/hardware/microkernel.md "Job chain"); the _locked ones under the engine IRQ
  * lock. void: the id's command was never sent; result: 1 started, -1 dropped, 0 not yet decided;
  * retire: drops decided entries in id order (a dropped entry's action slot counts as done); cancel:
@@ -116,13 +113,12 @@ int poulsback_mk_chain_result(const struct poulsback_mk *state, u32 id);
 void poulsback_mk_chain_retire_locked(struct poulsback_mk *state);
 bool poulsback_mk_chain_full(const struct poulsback_mk *state);
 void poulsback_mk_chain_cancel_locked(struct poulsback_mk *state);
-/* Entry ID for JOB: HEAD, then its packed Phase 1 and Phase 2 with RASTER_DPM_ID and
- * HOST_ENABLE_RESTORE patched in; the MK starts it at the 3D completion that makes r3d_done_seq
- * WAIT_R3D_SEQ. */
+/* Entry ID for JOB: HEAD, then its packed Phase 1 and Phase 2 with RASTER_DPM_ID patched in; the MK
+ * starts it at the 3D completion that makes r3d_done_seq WAIT_R3D_SEQ. */
 int poulsback_mk_enqueue_chain_ta3d(struct poulsback_mk *state, bool engine_ready,
 				    const struct poulsback_job *job,
 				    const struct poulsback_mk_quad *head, u32 raster_dpm_id,
-				    u32 host_enable_restore, u32 wait_r3d_seq, u32 id);
+				    u32 wait_r3d_seq, u32 id);
 int poulsback_mk_exec_spm_segment(struct poulsback_mk *state, bool engine_ready,
 				  const struct sgx535_engine121_action *src, u32 count);
 void poulsback_mk_show(struct seq_file *m, struct poulsback_mk *state);

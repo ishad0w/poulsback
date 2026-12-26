@@ -1082,6 +1082,52 @@ static void tail_refusals(struct pipe_screen *screen, struct pipe_context *p)
     pipe_resource_reference(&r, NULL);
 }
 
+/* ---- Test 5: a refused target through the driver's own draws ----
+ * An FBO whose colour attachment has no render-target form binds nothing; its clears are skipped
+ * and counted. util_blitter's restore (a flipped copy, a mipmap chain with its tail) puts that
+ * framebuffer back, not the empty one that stands for it, so they still are. */
+static void refused_target_kept(struct pipe_screen *screen, struct pipe_context *p)
+{
+    static const struct pipe_framebuffer_state none;
+    const unsigned binds = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+    const union pipe_color_union black = {0};
+    struct poulsback_context *c = ctx(p);
+    struct pipe_resource *from = make_tex(screen, PIPE_FORMAT_B8G8R8A8_UNORM, 512, 512, 0, binds);
+    struct pipe_resource *to = make_tex(screen, PIPE_FORMAT_B8G8R8A8_UNORM, 512, 512, 9, binds);
+    struct pipe_resource *sample_only =
+        make_tex(screen, PIPE_FORMAT_B8G8R8A8_UNORM, 64, 64, 0, PIPE_BIND_SAMPLER_VIEW);
+    struct pipe_framebuffer_state fb = {.width = 64, .height = 64, .nr_cbufs = 1};
+    fb.cbufs[0] = (struct pipe_surface){.texture = sample_only, .format = sample_only->format};
+    const struct pipe_blit_info flip = {
+        .dst = {.resource = to,
+                .format = to->format,
+                .box = {.width = 512, .height = 512, .depth = 1}},
+        .src = {.resource = from,
+                .format = from->format,
+                .box = {.y = 512, .width = 512, .height = -512, .depth = 1}},
+        .mask = PIPE_MASK_RGBA,
+        .filter = PIPE_TEX_FILTER_NEAREST};
+    p->set_framebuffer_state(p, &fb);
+    CHECK(c->target_refused && !c->fb.nr_cbufs);
+    for (unsigned k = 0; k < 2u; k++) {
+        const unsigned jobs = frame_submits;
+        if (k)
+            CHECK(p->generate_mipmap(p, to, to->format, 0, 9, 0, 0));
+        else
+            p->blit(p, &flip);
+        p->flush(p, NULL, 0);
+        CHECK(!c->error && frame_submits > jobs);
+        CHECK(c->target_refused && util_framebuffer_state_equal(&c->bound_fb, &fb));
+        const uint64_t skipped = c->skipped;
+        p->clear(p, PIPE_CLEAR_COLOR0, PIPE_MASK_RGBA, 0, NULL, &black, 1.0, 0);
+        CHECK(!c->error && !c->frame && c->skipped == skipped + 1u);
+    }
+    p->set_framebuffer_state(p, &none);
+    pipe_resource_reference(&sample_only, NULL);
+    pipe_resource_reference(&to, NULL);
+    pipe_resource_reference(&from, NULL);
+}
+
 int main(void)
 {
     mem_fd = memfd_create("poulsback-mipmap-tail", MFD_CLOEXEC);
@@ -1108,6 +1154,7 @@ int main(void)
     pot_sizes_jobs(&screen, p);
     edge_cases(&screen, p);
     tail_refusals(&screen, p);
+    refused_target_kept(&screen, p);
 
     p->destroy(p);
 

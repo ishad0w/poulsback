@@ -299,6 +299,12 @@ static DisplayModeRec make_mode(const char *name, int width, int height)
     return m;
 }
 
+/* The screen's root window, the driver's records that live, and whether X has freed EXA's privates
+ * (dixFreeScreenSpecificPrivates), after which EXA can release no pixmap. */
+static WindowRec root;
+static int records;
+static Bool privates_gone;
+
 static PixmapPtr mock_create_pixmap(ScreenPtr screen, int width, int height, int depth,
                                     unsigned usage)
 {
@@ -306,18 +312,27 @@ static PixmapPtr mock_create_pixmap(ScreenPtr screen, int width, int height, int
     (void)usage;
     CHECK(p != NULL);
     p->drawable.pScreen = screen;
+    p->refcnt = 1;
     p->drawable.width = (unsigned short)width;
     p->drawable.height = (unsigned short)height;
     p->drawable.depth = (unsigned char)depth;
     p->exa_driver_priv = calloc(1, sizeof(struct poulsback_pixmap));
     CHECK(p->exa_driver_priv != NULL);
+    records++;
     return p;
 }
 
 static int destroyed_pixmaps;
+void exa_pixmap_destroyed(PixmapPtr pixmap)
+{
+    CHECK(!privates_gone);
+    free(pixmap->exa_driver_priv);
+    pixmap->exa_driver_priv = NULL;
+    records--;
+}
 static Bool mock_destroy_pixmap(PixmapPtr pixmap)
 {
-    free(pixmap->exa_driver_priv);
+    CHECK(pixmap->refcnt == 1 && !pixmap->exa_driver_priv);
     free(pixmap);
     destroyed_pixmaps++;
     return TRUE;
@@ -359,6 +374,9 @@ static void reset_model(int width, int height)
     hw_plane_rotation = DRM_MODE_ROTATE_0;
     xorg_list_init(&model_pb.scanouts);
     model_pb.accel = TRUE;
+    model_screen.root = &root;
+    privates_gone = FALSE;
+    records = 0;
     model_screen.CreatePixmap = mock_create_pixmap;
     model_screen.DestroyPixmap = mock_destroy_pixmap;
     model_screen.GetScreenPixmap = mock_get_screen_pixmap;
@@ -906,6 +924,7 @@ int drmSetClientCap(int fd, uint64_t capability, uint64_t value)
 }
 void *exaGetPixmapDriverPrivate(PixmapPtr pixmap)
 {
+    CHECK(!privates_gone);
     return pixmap->exa_driver_priv;
 }
 void poulsback_exa_flush(struct poulsback *pb)
@@ -914,10 +933,14 @@ void poulsback_exa_flush(struct poulsback *pb)
     flushes++;
     undrawn = FALSE;
 }
-void poulsback_exa_free_wrapped(struct poulsback_pixmap *priv)
+/* The BOs released before it: its flush may still draw into the front's. */
+static uint32_t released_before_record;
+void poulsback_exa_free_wrapped(ScreenPtr screen, struct poulsback_pixmap *priv)
 {
-    CHECK(priv != NULL);
+    CHECK(screen == &model_screen && priv != NULL);
+    released_before_record = released;
     free(priv);
+    records--;
     freed_wrapped++;
 }
 static int fail_set_front; /* the call that fails, counted in set_fronts; 0 none */
@@ -1002,6 +1025,7 @@ void DamageEmpty(DamagePtr damage)
     damage_box_count = 0;
     the_damage.empty = TRUE;
 }
+static Bool refuse_wrap;
 Bool poulsback_exa_wrap_front(ScreenPtr screen, PixmapPtr pixmap,
                               const struct poulsback_front *front, int width, int height)
 {
@@ -1009,7 +1033,7 @@ Bool poulsback_exa_wrap_front(ScreenPtr screen, PixmapPtr pixmap,
     CHECK(pixmap != NULL && front != NULL && front->handle != 0);
     pixmap->drawable.width = (unsigned short)width;
     pixmap->drawable.height = (unsigned short)height;
-    return TRUE;
+    return !refuse_wrap;
 }
 static int settles;
 Bool poulsback_present_settle(struct poulsback *pb)
@@ -1524,6 +1548,7 @@ static void test_guards_keep_shown_or_wrapped_shadow(void)
      * pixmap and releases c->rotated (via pixmap != NULL). */
     CHECK(crtc_set_mode_major(&model_crtc, &m1024, RR_Rotate_0, 0, 0));
     CHECK(model_crtc.rotatedPixmap == NULL && private_crtc.rotated.handle == 0 && released == 2);
+    CHECK(!freed_wrapped && !records); /* X still has the pixmap's record: it goes through EXA */
 
     /* CloseScreen hand-off when rotatedPixmap != NULL && rotatedData == NULL (at initial_mode,
      * without drop_scanouts): poulsback_display_close_screen restores initial_fb and leaves
@@ -1535,6 +1560,8 @@ static void test_guards_keep_shown_or_wrapped_shadow(void)
     shadow_fb = private_crtc.rotated.fb[0];
     model_crtc.rotatedData = NULL;
     CHECK(model_crtc.rotatedPixmap != NULL);
+    model_screen.root = NULL;
+    privates_gone = TRUE;
     model_pb.closing = TRUE;
     poulsback_display_close_screen(&model_screen, &model_pb);
     CHECK(hw_fb == INITIAL_FB && private_crtc.rotated.handle == shadow_handle &&
@@ -1543,7 +1570,7 @@ static void test_guards_keep_shown_or_wrapped_shadow(void)
     crtc_shadow_destroy(&model_crtc, pixmap, NULL);
     model_crtc.rotatedPixmap = NULL;
     free(pixmap);
-    CHECK(freed_wrapped == 1 && private_crtc.rotated.handle == 0 &&
+    CHECK(freed_wrapped == 1 && !records && private_crtc.rotated.handle == 0 &&
           private_crtc.rotated.fb[0] == 0 && !fb_alive(shadow_fb) && released == 1);
 
     /* rotatedData != NULL && rotatedPixmap == NULL (ScreenInit pre-root state): both drop_scanouts
@@ -1552,7 +1579,7 @@ static void test_guards_keep_shown_or_wrapped_shadow(void)
     CHECK(crtc_set_mode_major(&model_crtc, &m1280, RR_Rotate_180, 0, 0));
     shadow_handle = private_crtc.rotated.handle;
     shadow_fb = private_crtc.rotated.fb[0];
-    mock_destroy_pixmap(model_crtc.rotatedPixmap);
+    dixDestroyPixmap(model_crtc.rotatedPixmap, 0);
     model_crtc.rotatedPixmap = NULL;
     private_crtc.shadow = NULL;
     CHECK(model_crtc.rotatedData == &private_crtc.rotated);
@@ -1565,6 +1592,45 @@ static void test_guards_keep_shown_or_wrapped_shadow(void)
     crtc_shadow_destroy(&model_crtc, NULL, model_crtc.rotatedData);
     model_crtc.rotatedData = NULL;
     CHECK(private_crtc.rotated.handle == 0 && released == 1);
+}
+
+/* XLibre's order at the end: X frees EXA's privates, RandR's close hook gives the shadow back while
+ * the CRTC shows it, and only then the driver's CloseScreen runs. EXA is not asked for the pixmap;
+ * the CRTC goes to the front, the shadow's record, framebuffer and BO go, and the console returns. */
+static void test_shadow_destroyed_before_close_screen(void)
+{
+    DisplayModeRec m1280 = make_mode("1280x800", 1280, 800);
+    reset_model(1280, 800);
+    CHECK(crtc_set_mode_major(&model_crtc, &m1280, RR_Rotate_180, 0, 0));
+    const uint32_t shadow_fb = private_crtc.rotated.fb[0];
+    PixmapPtr pixmap = model_crtc.rotatedPixmap;
+    CHECK(pixmap && model_crtc.rotatedData && hw_fb == shadow_fb && records == 1);
+    model_screen.root = NULL;
+    privates_gone = TRUE;
+    CHECK(!model_pb.closing);
+    crtc_shadow_destroy(&model_crtc, pixmap, model_crtc.rotatedData);
+    model_crtc.rotatedPixmap = NULL;
+    model_crtc.rotatedData = NULL;
+    CHECK(!destroyed_pixmaps && freed_wrapped == 1 && !records && !private_crtc.shadow);
+    CHECK(!released_before_record);
+    CHECK(hw_fb == model_pb.front.fb[0] && !fb_alive(shadow_fb) && released == 1);
+    CHECK(!private_crtc.rotated.handle && !private_crtc.rotated.fb[0] && !errors);
+    free(pixmap);
+    model_pb.closing = TRUE;
+    poulsback_display_close_screen(&model_screen, &model_pb);
+    CHECK(hw_fb == INITIAL_FB && released == 1 && freed_wrapped == 1);
+}
+
+/* A shadow's pixmap that cannot take its BO goes again with its record, and the BO stays. */
+static void test_refused_shadow_pixmap(void)
+{
+    const struct poulsback_front front = {.handle = 7};
+    struct poulsback_pixmap *priv = NULL;
+    reset_model(1280, 800);
+    refuse_wrap = TRUE;
+    CHECK(!poulsback_shadow_pixmap(&model_crtc, &front, 1280, 800, &priv) && !priv);
+    refuse_wrap = FALSE;
+    CHECK(destroyed_pixmaps == 1 && !released);
 }
 
 /* CloseScreen: a kept shadow is released when !pb->keep_front (at initial_mode too, where
@@ -1903,12 +1969,13 @@ void RRTellChanged(ScreenPtr screen)
     CHECK(screen == &model_screen && got_info == told + 1);
     told++;
 }
-#define UEVENT(text) {text, sizeof(text) - 1, 0}
+#define UEVENT_FROM(pid, text) {text, sizeof(text) - 1, pid}
+#define UEVENT(text) UEVENT_FROM(0, text)
 
 /* A disconnected connector still has its output at PreInit, which the initial configuration
  * leaves unlit. A hotplug uevent of this card probes the outputs again and tells RandR; the
- * monitor is not lit (the desktop decides). Other uevents are ignored: another action, no
- * HOTPLUG, another minor (the render node), another subsystem, or a sender that is not the
+ * monitor is not lit (the desktop decides). Other uevents are ignored: another header, action
+ * or subsystem, no HOTPLUG, another major or minor (the render node), or a sender that is not the
  * kernel. The socket goes at CloseScreen. */
 static void test_hotplug(xf86OutputPtr *made)
 {
@@ -1918,27 +1985,27 @@ static void test_hotplug(xf86OutputPtr *made)
     CHECK(!made[1]->crtc && made[0]->crtc);
     poulsback_hotplug_start(&model_scrn, &model_pb);
     CHECK(sockets == 1 && notify_fds == 1 && model_pb.uevents && uevent_notify);
-    /* Ignored. */
+    /* Ignored: each has one fault. */
+#define CARD0 "@/devices/pci0000:00/0000:00:02.0/drm/card0\0"
     static const struct uevent ignored[] = {
-        UEVENT("add@/devices/pci0000:00/0000:00:02.0/drm/card0\0ACTION=add\0SUBSYSTEM=drm\0"
-               "HOTPLUG=1\0MAJOR=226\0MINOR=0"),
-        UEVENT("change@/devices/pci0000:00/0000:00:02.0/drm/card0\0ACTION=change\0"
-               "SUBSYSTEM=drm\0MAJOR=226\0MINOR=0"),
-        UEVENT("change@/devices/pci0000:00/0000:00:02.0/drm/renderD128\0ACTION=change\0"
-               "SUBSYSTEM=drm\0HOTPLUG=1\0MAJOR=226\0MINOR=128"),
-        UEVENT("change@/devices/platform/x\0ACTION=change\0SUBSYSTEM=power_supply\0"
-               "HOTPLUG=1\0MAJOR=226\0MINOR=0"),
-        {"change@/devices/pci0000:00/0000:00:02.0/drm/card0\0ACTION=change\0SUBSYSTEM=drm\0"
-         "HOTPLUG=1\0MAJOR=226\0MINOR=0",
-         96, 4242},
+        UEVENT("add" CARD0 "ACTION=change\0SUBSYSTEM=drm\0HOTPLUG=1\0MAJOR=226\0MINOR=0"),
+        UEVENT("change@/devices/platform/x\0ACTION=change\0SUBSYSTEM=drm\0HOTPLUG=1\0"
+               "MAJOR=226\0MINOR=0"),
+        UEVENT("change" CARD0 "ACTION=add\0SUBSYSTEM=drm\0HOTPLUG=1\0MAJOR=226\0MINOR=0"),
+        UEVENT("change" CARD0 "ACTION=change\0SUBSYSTEM=power_supply\0HOTPLUG=1\0MAJOR=226\0"
+               "MINOR=0"),
+        UEVENT("change" CARD0 "ACTION=change\0SUBSYSTEM=drm\0MAJOR=226\0MINOR=0"),
+        UEVENT("change" CARD0 "ACTION=change\0SUBSYSTEM=drm\0HOTPLUG=1\0MAJOR=29\0MINOR=0"),
+        UEVENT("change" CARD0 "ACTION=change\0SUBSYSTEM=drm\0HOTPLUG=1\0MAJOR=226\0MINOR=128"),
+        UEVENT_FROM(4242, "change" CARD0 "ACTION=change\0SUBSYSTEM=drm\0HOTPLUG=1\0MAJOR=226\0"
+                          "MINOR=0"),
     };
-    for (unsigned i = 0; i < 4; i++)
+#undef CARD0
+    for (unsigned i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) {
         uevents[uevent_count++] = ignored[i];
-    uevent_notify(UEVENT_FD, X_NOTIFY_READ, &model_scrn);
-    CHECK(!uevent_count && !got_info && !told && !model_pb.hotplugs);
-    uevents[uevent_count++] = ignored[4];
-    uevent_notify(UEVENT_FD, X_NOTIFY_READ, &model_scrn);
-    CHECK(!got_info && !told);
+        uevent_notify(UEVENT_FD, X_NOTIFY_READ, &model_scrn);
+        CHECK(!uevent_count && !got_info && !told && !model_pb.hotplugs);
+    }
     /* The monitor comes: one probe and one notice for two events in one read. */
     connector_off[1] = FALSE;
     uevents[uevent_count++] = (struct uevent)UEVENT(
@@ -2513,6 +2580,37 @@ static void test_extended_close(void)
     CHECK(!rmfb_shown && !errors);
 }
 
+/* X leaving a mode that is not the console's removes every typed framebuffer. A pixmap without one
+ * leaves the list at a VT switch, since its next flip lists it again, and stays listed at
+ * CloseScreen, which still releases its BO. */
+static void test_console_back_lists_pixmaps(void)
+{
+    DisplayModeRec m1024 = make_mode("1024x768", 1024, 768);
+    for (int closing = 0; closing < 2; closing++) {
+        struct poulsback_pixmap pixmap = {.fd = -1};
+        uint32_t a, b;
+        both_show_front(&m1024);
+        a = pixmap.fb[0] = next_id++;
+        b = pixmap.fb[1] = next_id++;
+        register_fb(a, 1024, 768, TRUE);
+        register_fb(b, 1024, 768, TRUE);
+        find_fb(a)->pipe = 0;
+        find_fb(b)->pipe = 1;
+        xorg_list_add(&pixmap.scanout, &model_pb.scanouts);
+        model_pb.closing = closing;
+        if (closing)
+            poulsback_display_close_screen(&model_screen, &model_pb);
+        else
+            poulsback_display_leave_vt(&model_scrn);
+        CHECK(pipes[0].fb == INITIAL_FB && pipes[1].fb == INITIAL_FB2);
+        CHECK(!pixmap.fb[0] && !pixmap.fb[1] && !fb_alive(a) && !fb_alive(b));
+        CHECK(model_pb.scanouts.next == (closing ? &pixmap.scanout : &model_pb.scanouts));
+        CHECK(!rmfb_shown && !errors);
+        model_pb.closing = FALSE;
+        xorg_list_init(&model_pb.scanouts);
+    }
+}
+
 /* A cursor image of colour V, as xf86 hands each CRTC its own turned one. */
 static CARD32 *cursor_of(CARD32 v)
 {
@@ -2808,6 +2906,8 @@ int main(void)
     test_active_shadow_survives_mode_change();
     test_plane_turn_and_fallback();
     test_guards_keep_shown_or_wrapped_shadow();
+    test_shadow_destroyed_before_close_screen();
+    test_refused_shadow_pixmap();
     test_close_screen_kept_shadow();
     test_carrier_under_16bit_console();
     test_unlit_crtc_goes_off();
@@ -2830,6 +2930,7 @@ int main(void)
     test_resize_undo_keeps_new_front();
     test_off_crtc_after_vt_switch();
     test_extended_close();
+    test_console_back_lists_pixmaps();
     CHECK(!rmfb_shown);
     test_deferred_cursor_uses_pipe_image();
     test_extended_modeset_refusal_preserves_scanout();

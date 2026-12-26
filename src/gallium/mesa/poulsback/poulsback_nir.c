@@ -3,15 +3,13 @@
 
 #include "poulsback_nir.h"
 #include "nir_lowering.h"
-#include "sgx535_vertex.h"
+#include "sgx535_vertex_nir.h"
 #include "pipe/p_screen.h"
 #include "nir/nir_draw_helpers.h"
-#include "nir/nir_to_tgsi.h"
 #include "nir/tgsi_to_nir.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include <errno.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,11 +35,6 @@ void poulsback_nir_finalize_fragment(nir_shader *nir)
                               NULL);
 }
 
-/* Unrolling is budgeted for four scalar lanes: Mesa's cost limit is 26 times max_unroll_iterations.
- * Written once per process, as contexts compile through it while another screen is made. */
-static nir_shader_compiler_options vertex_options;
-static pthread_once_t vertex_options_once = PTHREAD_ONCE_INIT;
-
 static void finalize(struct pipe_screen *screen, nir_shader *nir, bool optimize)
 {
     (void)screen;
@@ -49,18 +42,9 @@ static void finalize(struct pipe_screen *screen, nir_shader *nir, bool optimize)
     poulsback_nir_finalize_fragment(nir);
 }
 
-static void vertex_options_init(void)
-{
-    vertex_options = nir_to_tgsi_compiler_options;
-    /* apart from the program's size cap: raising the cap changes no loop's code */
-    vertex_options.max_unroll_iterations = 3u;
-    vertex_options.lower_bitops = true;
-}
-
 void poulsback_nir_screen_init(struct pipe_screen *screen)
 {
-    pthread_once(&vertex_options_once, vertex_options_init);
-    screen->nir_options[MESA_SHADER_VERTEX] = &vertex_options;
+    screen->nir_options[MESA_SHADER_VERTEX] = &sgx535_vertex_frontend_options;
     screen->nir_options[MESA_SHADER_FRAGMENT] = &fragment_options;
     screen->finalize_nir = finalize;
 }

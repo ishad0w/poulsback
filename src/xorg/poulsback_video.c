@@ -10,6 +10,7 @@
 #include "poulsback_xv_overlay.h"
 #include "../../include/uapi/poulsback/poulsback_exec_uapi.h"
 #include "damage.h"
+#include "dix.h"
 #include "exa.h"
 #include "fourcc.h"
 #include "gcstruct.h"
@@ -65,25 +66,25 @@ static enum poulsback_video_format format_of(int fourcc)
     }
 }
 
-static void free_stage(ScreenPtr screen, struct video_port *port, unsigned t)
+static void free_stage(struct video_port *port, unsigned t)
 {
     if (port->stage[t])
-        screen->DestroyPixmap(port->stage[t]);
+        dixDestroyPixmap(port->stage[t], 0);
     port->stage[t] = NULL;
     port->stage_priv[t] = NULL;
 }
 
-static void free_planes(ScreenPtr screen, struct video_port *port)
+static void free_planes(struct video_port *port)
 {
     for (unsigned k = 0; k < POULSBACK_VIDEO_PLANES; k++) {
         if (port->pixmap[k])
-            screen->DestroyPixmap(port->pixmap[k]);
+            dixDestroyPixmap(port->pixmap[k], 0);
         port->pixmap[k] = NULL;
         port->priv[k] = NULL;
     }
     memset(&port->planes, 0, sizeof(port->planes));
     for (unsigned t = 0; t < VIDEO_TILES; t++)
-        free_stage(screen, port, t);
+        free_stage(port, t);
 }
 
 /* The port's pixmaps for a frame of this geometry, made anew when it changes. One without a BO
@@ -93,13 +94,13 @@ static Bool port_planes(ScreenPtr screen, struct video_port *port,
 {
     if (!memcmp(&port->planes, want, sizeof(*want)))
         return TRUE;
-    free_planes(screen, port);
+    free_planes(port);
     for (unsigned k = 0; k < want->count; k++) {
         port->pixmap[k] = screen->CreatePixmap(screen, (int)want->width[k], (int)want->height[k],
                                                (int)want->depth, 0);
         port->priv[k] = port->pixmap[k] ? exaGetPixmapDriverPrivate(port->pixmap[k]) : NULL;
         if (!port->priv[k] || !port->priv[k]->map) {
-            free_planes(screen, port);
+            free_planes(port);
             return FALSE;
         }
     }
@@ -163,11 +164,11 @@ static PixmapPtr stage_of(ScreenPtr screen, struct video_port *port, unsigned t,
     if (stage && stage->drawable.width == width && stage->drawable.height == height &&
         stage->drawable.depth == depth)
         return stage;
-    free_stage(screen, port, t);
+    free_stage(port, t);
     stage = screen->CreatePixmap(screen, width, height, depth, 0);
     struct poulsback_pixmap *priv = stage ? exaGetPixmapDriverPrivate(stage) : NULL;
     if (stage && (!priv || !priv->map)) {
-        screen->DestroyPixmap(stage);
+        dixDestroyPixmap(stage, 0);
         stage = NULL;
     }
     port->stage[t] = stage;
@@ -314,7 +315,7 @@ int poulsback_video_fallback_put(ScrnInfoPtr scrn, const struct poulsback_video_
 static void StopVideo(ScrnInfoPtr scrn, void *data, Bool Exit)
 {
     if (Exit)
-        free_planes(scrn->pScreen, data);
+        free_planes(data);
 }
 
 static int SetPortAttribute(ScrnInfoPtr scrn, Atom attribute, INT32 value, void *data)

@@ -39,7 +39,7 @@ python3 -I -B tools/mtx_decode.py kernel/video/poulsback_msvdx_fw_image.h
 | `--stats` | Prints coverage only (instruction count, known/unknown units, and per-form counts); not together with `--around` |
 | `--base ADDR` | Sets the execution address of the first unit (default `0x80900000`) |
 
-A raw text file or a container works like the header.
+A raw text file works like the header.
 
 Each listing line shows the 8-digit hex execution address, the one or two little-endian 16-bit units
 in hex, and the canonical instruction text. Units that do not frame or are outside `FORMS` print

@@ -98,8 +98,10 @@ static u32 mask, enables, identity, panel_control, lid_state, sgx[1024], pipe_st
 static unsigned int pipe_reads, pipe_writes;
 static unsigned int reads, writes, sgx_reads, sgx_writes, resets, bases, frees, requests;
 static unsigned int panel_writes, panel_waits, brightness, asle_updates, delivered, sealed_syncs;
+static unsigned int syncs;
 static unsigned int saved_brightness = 100;
 static bool msi, modeset_locked, ignore_irq_disable, ignore_irq_enable, power_off;
+static bool ignore_irq_unmask;
 /* The panel's DPMS as its encoder's CRTC records it (gma_crtc->panel_dpms). */
 static bool panel_dpms_on = true;
 static unsigned int lock_alls;
@@ -204,11 +206,15 @@ static void irq_write(u32 value, u32 register_offset)
         break;
     }
     case PSB_INT_MASK_R:
-        mask = value;
+        if (value == UINT32_MAX || !ignore_irq_unmask)
+            mask = value;
         break;
     case PSB_INT_ENABLE_R:
-        if (value)
+        if (value) {
             assert(handler && owner.irqmask_lock);
+            /* the sources are unmasked before they are enabled */
+            assert(ignore_irq_unmask || !(mask & value));
+        }
         if ((value && !ignore_irq_enable) || (!value && !ignore_irq_disable))
             enables = value;
         break;
@@ -267,6 +273,7 @@ static void free_irq(int irq, void *arg)
 static void synchronize_irq(int irq)
 {
     assert(irq == device.irq && !owner.poulsback_island_lock.held);
+    syncs++;
     if (owner.poulsback_sleeping && handler) {
         unsigned int before = reads + writes + sgx_reads + sgx_writes;
         assert(handler(irq, &owner.dev) == IRQ_NONE);
@@ -425,7 +432,8 @@ static void cancel_work_sync(struct work_struct *work)
 }
 #define INIT_DELAYED_WORK(delayed, callback) ((delayed)->work.func = (callback))
 #define to_delayed_work(work) container_of(work, struct delayed_work, work)
-#define schedule_delayed_work(delayed, delay) (assert((delay) > 0), schedule_work(&(delayed)->work))
+#define schedule_delayed_work(delayed, delay)                                                      \
+    (assert((delay) == HZ / 10), schedule_work(&(delayed)->work))
 #define cancel_delayed_work_sync(delayed) cancel_work_sync(&(delayed)->work)
 
 /* The MSVDX output (MTX raised, not cleared): INT_IDENTITY_R sees only a rising
@@ -479,6 +487,11 @@ static void test_irq_routes(void)
     assert(gma_irq_publish(&owner.dev) == -EIO);
     assert(owner.poulsback_sleeping);
     ignore_irq_enable = false;
+    assert(!gma_irq_mask(&owner.dev));
+    ignore_irq_unmask = true;
+    assert(gma_irq_publish(&owner.dev) == -EIO && owner.poulsback_sleeping);
+    ignore_irq_unmask = false;
+    assert(!gma_irq_mask(&owner.dev));
     pipe_reads = pipe_writes = 0;
     assert(!gma_irq_publish(&owner.dev));
     assert(pipe_status[0] == (PIPE_LEGACY_BLC_EVENT_ENABLE | 0x80020041U));
@@ -552,6 +565,13 @@ static void test_irq_routes(void)
     assert(!psb_sgx_power(&owner.dev, false) && !(enables & _PSB_IRQ_SGX_FLAG));
     assert(!psb_sgx_power(&owner.dev, true) && (enables & _PSB_IRQ_SGX_FLAG));
     assert(requests == 6 && resets == 2 && bases == 2);
+    /* The SGX's route changes in the registers of a sealed device too. */
+    gma_irq_seal(&owner.dev);
+    psb_sgx_irq(&owner, false);
+    assert(!(enables & _PSB_IRQ_SGX_FLAG) && (mask & _PSB_IRQ_SGX_FLAG));
+    psb_sgx_irq(&owner, true);
+    assert((enables & _PSB_IRQ_SGX_FLAG) && !(mask & _PSB_IRQ_SGX_FLAG));
+    assert(gma_irq_unseal(&owner.dev, true));
     gma_irq_uninstall(&owner.dev);
 
     /* Deferred vblank reconciliation may not publish a failed route. */
@@ -564,6 +584,12 @@ static void test_irq_routes(void)
     assert(!gma_irq_unseal(&owner.dev, true));
     assert(owner.poulsback_sleeping);
     ignore_irq_enable = false;
+    assert(!gma_irq_mask(&owner.dev));
+    owner.poulsback_vblank_disable_pending = 1;
+    ignore_irq_unmask = true;
+    assert(!gma_irq_unseal(&owner.dev, true) && owner.poulsback_sleeping);
+    ignore_irq_unmask = false;
+    assert(!gma_irq_mask(&owner.dev));
     assert(!gma_irq_publish(&owner.dev));
     gma_irq_uninstall(&owner.dev);
 
@@ -578,10 +604,23 @@ static void test_irq_routes(void)
     assert(!owner.poulsback_sleeping && owner.irq_enabled && handler);
     gma_irq_seal(&owner.dev);
     assert(sealed_syncs == 2);
-    gma_irq_seal(&owner.dev); /* a HOLD exit (gma_irq_hold) */
-    assert(owner.poulsback_sleeping && owner.irq_enabled && handler && msi);
-    assert(handler(device.irq, &owner.dev) == IRQ_NONE);
+    assert(gma_irq_unseal(&owner.dev, true));
+    /* A HOLD exit from an open route, an event pending: a handler in flight is waited for, later
+     * ones leave the event and every register alone, and the route and the MSI stay. */
+    identity = _PSB_IRQ_ASLE;
+    assert(identity & enables & ~mask);
+    const u32 held_mask = mask, held_enables = enables;
+    gma_irq_hold(&owner.dev);
+    assert(owner.poulsback_sleeping && sealed_syncs == 3);
+    assert(owner.irq_enabled && handler && msi);
+    assert(handler(device.irq, &owner.dev) == IRQ_NONE && identity == _PSB_IRQ_ASLE);
+    assert(mask == held_mask && enables == held_enables);
+    /* Most HOLD exits come after the seal: the route stays sealed. */
+    gma_irq_hold(&owner.dev);
+    assert(owner.poulsback_sleeping && sealed_syncs == 4);
+    assert(handler(device.irq, &owner.dev) == IRQ_NONE && identity == _PSB_IRQ_ASLE);
     assert(reads + writes + sgx_reads + sgx_writes == before);
+    identity = 0;
     /* HOLD retains MSI until reboot; reset only this host model. */
     msi = false;
 }
@@ -711,7 +750,8 @@ static void test_msvdx_late_event(void)
 
 /* The SGX and MSVDX routes change under the island lock, taken before the mask lock
  * (psb_sgx_power's off and on, psb_msvdx_irq awake and sealed); the SGX power-off
- * waits out a handler with neither held. */
+ * waits out a handler with neither held. A route that closes leaves no latched bit
+ * behind, one that opens keeps it. */
 static void test_routes_under_island_lock(void)
 {
     irqreturn_t (*held)(int, void *) = handler;
@@ -723,11 +763,15 @@ static void test_routes_under_island_lock(void)
     owner.use_msi = false;
     assert(!gma_irq_install(&owner.dev));
     island_checked = true;
+    identity = _PSB_IRQ_SGX_FLAG | _PSB_IRQ_MSVDX_FLAG;
+    before = syncs;
     assert(!psb_sgx_power(&owner.dev, false) && !(enables & _PSB_IRQ_SGX_FLAG));
+    assert(syncs == before + 1 && identity == _PSB_IRQ_MSVDX_FLAG);
     assert(!psb_sgx_power(&owner.dev, true) && (enables & _PSB_IRQ_SGX_FLAG));
     psb_msvdx_irq(&owner, true);
-    assert(enables & ~mask & _PSB_IRQ_MSVDX_FLAG);
+    assert((enables & ~mask & _PSB_IRQ_MSVDX_FLAG) && identity == _PSB_IRQ_MSVDX_FLAG);
     psb_msvdx_irq(&owner, false);
+    assert(!identity);
     assert(!(enables & _PSB_IRQ_MSVDX_FLAG) && (mask & _PSB_IRQ_MSVDX_FLAG));
     owner.poulsback_sleeping = true;
     before = reads + writes;

@@ -23,9 +23,6 @@ bool poulsback_framebuffer_yuv(u32 format);
 /* The GTT offset of a typed framebuffer over a gma500 object, bound while the framebuffer lives;
  * -ENOENT for any other framebuffer. */
 int poulsback_framebuffer_gem_offset(const struct drm_framebuffer *, u32 *offset);
-/* 0 when neither framebuffer is typed or over a poulsback BO. */
-int poulsback_framebuffer_legacy_check(const struct drm_framebuffer *,
-				       const struct drm_framebuffer *);
 /* The framebuffer's image, mapped (image->window set) from its first show until its retirement;
  * NULL for an untyped framebuffer. */
 struct poulsback_display_image *poulsback_framebuffer_image(struct drm_framebuffer *);

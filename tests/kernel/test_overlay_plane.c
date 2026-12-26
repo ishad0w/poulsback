@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "../../kernel/display/poulsback_overlay.c"
+#include "../../kernel/display/poulsback_island.c"
 
 static unsigned checks, failures;
 #define CHECK(x)                                                                                   \
@@ -38,9 +39,6 @@ static unsigned checks, failures;
  * request, counts accesses outside a powered session and takes the
  * admission (a second entry would deadlock); exit releases it. */
 static int windows, mapped, map_err, unmap_err, enter_err, outside_session;
-/* The case's register page is kept at the plane's end (a refused GTT
- * removal during an unload). */
-static bool expect_kept_page;
 /* Entries admitted before enter starts to refuse (-1: never). */
 static int enter_fail_after = -1;
 /* One BO a display wait waits on: its display pins, the wake at the last
@@ -238,6 +236,8 @@ static int ops_save(struct drm_device *d)
     (void)d;
     mock_cycle_note('s');
     island_wait_check();
+    if (psb.poulsback_pm_i2c_owner != current)
+        mock_window_bad++;
     route_change('s');
     return 0;
 }
@@ -246,6 +246,8 @@ static int oaktrail_sleep_blank(struct drm_device *d)
     (void)d;
     mock_cycle_note('b');
     island_wait_check();
+    if (psb.poulsback_pm_i2c_owner)
+        mock_window_bad++;
     if (mock_blank_delay)
         mock_regs[PP_STATUS / 4] |= PP_CYCLE_DELAY_ACTIVE;
     return mock_blank_err;
@@ -287,7 +289,8 @@ static int ops_restore(struct drm_device *d)
     (void)d;
     mock_cycle_note('r');
     island_wait_check();
-    if (mock_regs[PSB_PGETBL_CTL / 4] != (0x3f800000u | 1) || !(mock_gmch & _PSB_GMCH_ENABLED) ||
+    if (psb.poulsback_pm_i2c_owner != current ||
+        mock_regs[PSB_PGETBL_CTL / 4] != (0x3f800000u | 1) || !(mock_gmch & _PSB_GMCH_ENABLED) ||
         mock_regs[0x2064 / 4] != 0x000103ff ||
         mock_regs[PSB_INT_ENABLE_R / 4] != (psb.vdc_irq_mask & ~display_irqs) ||
         mock_regs[PSB_INT_MASK_R / 4] != ~(psb.vdc_irq_mask & ~display_irqs))
@@ -388,6 +391,7 @@ static void teardown(bool held)
 {
     CHECK(mock_deadlocks == 0 && mock_unbalanced == 0);
     CHECK(mock_warnings == 0 && mock_window_bad == 0 && mock_cycle_running == 0);
+    CHECK(!psb.poulsback_pm_i2c_owner);
     /* No panel wait or register restore under the islands' lock; the SGX
      * serviced only under it. */
     CHECK(mock_island_waits == 0 && mock_service_unlocked == 0);
@@ -403,12 +407,7 @@ static void teardown(bool held)
     if (plane)
         plane->funcs->destroy(plane);
     CHECK(mock_warnings == 0 && mock_deadlocks == 0 && mock_unbalanced == 0);
-    CHECK(mock_pages == (held || expect_kept_page ? 1 : 0));
-    if (expect_kept_page && !held) {
-        /* Still uncached, as the engine may read it: the suite frees it. */
-        CHECK(mock_page->uc);
-        __free_page(mock_page);
-    }
+    CHECK(mock_pages == (held ? 1 : 0));
     CHECK(!held || (ovl->held && mock_page->uc && dev->nplanes == 0));
     CHECK(mock_module_refs == (held ? 1 : 0));
     if (!held) {
@@ -421,7 +420,6 @@ static void teardown(bool held)
     mock_allocs = mapped = windows = mock_display_users = mock_power_refs = 0;
     mock_gtt_inserted = mock_gtt_slots = 0;
     mock_pages = mock_module_refs = 0;
-    expect_kept_page = false;
     plane = NULL;
     ovl = NULL;
 }
@@ -458,9 +456,9 @@ static bool typed_takes_events;
 static bool defer_old;
 static struct drm_plane_state *deferred[8];
 static unsigned ndeferred;
-/* The last commit_on's result and the CRTC it names. */
-static int last_on_result;
-static struct drm_crtc *last_on_crtc;
+/* The last commit_off's and commit_on's results and the CRTCs they name. */
+static int last_off_result, last_on_result;
+static struct drm_crtc *last_off_crtc, *last_on_crtc;
 /* Scaled primary: the primary planes the next commit carries (old and new states, cleared
  * after it), and whether the overlay was on between the tail's two steps. */
 static struct drm_plane primaries[2] = {{.type = DRM_PLANE_TYPE_PRIMARY},
@@ -515,7 +513,8 @@ static int commit_full(struct drm_plane_state *ps, struct drm_crtc_state *new_cr
             drop(st.new_plane);
         return ret;
     }
-    poulsback_overlay_commit_off(&st);
+    last_off_crtc = NULL;
+    last_off_result = poulsback_overlay_commit_off(&st, &last_off_crtc);
     on_between = ovl->on;
     /* The tail's pipes stop and start between the overlay's two steps. */
     for (int i = 0; i < 2; i++)
@@ -573,6 +572,12 @@ static u32 loaded(u32 offset)
     u32 v;
     memcpy(&v, mock_loaded + offset, 4);
     return v;
+}
+
+/* The engine loaded both horizontal filter tables. */
+static bool tables_loaded(void)
+{
+    return loaded(POULSBACK_OVL_Y_HCOEFS) && loaded(POULSBACK_OVL_UV_HCOEFS);
 }
 
 static struct drm_property *property(const char *name, u64 *value)
@@ -662,6 +667,7 @@ static void test_init(void)
 
 static void test_show(void)
 {
+    u16 y_table[17 * 5];
     setup(true);
     CHECK(commit(next_state(&fbs[0], 0, 100, 50, 640, 360)) == 0);
     /* Session, one image, the park load then the frame. */
@@ -679,6 +685,7 @@ static void test_show(void)
     CHECK(loaded(POULSBACK_OVL_OCLRC0) == 0x010c00fb && loaded(POULSBACK_OVL_OCLRC1) == 0x91);
     CHECK(loaded(POULSBACK_OVL_DCLRKM) == 0x80ffffff);
     CHECK(ovl->on && ovl->pipe == 0 && !ovl->held && ovl->early == 0);
+    CHECK(tables_loaded());
 
     /* The debugfs file. */
     struct seq_file f = {.private = ovl};
@@ -709,6 +716,18 @@ static void test_show(void)
     CHECK(!ovl->on && mock_history[mock_loads - 1][0] == 0);
     CHECK(run_work() >= 1 && mapped == 0 && windows == 0);
     CHECK(mock_display_users == 0 && mock_power_refs == 0);
+    /* The disabled image that a new show loads first has no tables: they are built again, for the
+     * same size too, and for another one. */
+    CHECK(commit(next_state(&fbs[1], 0, 200, 100, 1000, 600)) == 0);
+    mock_vblank();
+    CHECK(tables_loaded());
+    memcpy(y_table, mock_loaded + POULSBACK_OVL_Y_HCOEFS, sizeof(y_table));
+    CHECK(commit(next_state(&fbs[1], 0, 200, 100, 400, 224)) == 0);
+    mock_vblank();
+    CHECK(tables_loaded() &&
+          memcmp(y_table, mock_loaded + POULSBACK_OVL_Y_HCOEFS, sizeof(y_table)));
+    CHECK(commit(next_state(NULL, -1, 0, 0, 0, 0)) == 0);
+    run_work();
     CHECK(mock_errors == 0);
     teardown(false);
 }
@@ -1500,31 +1519,17 @@ static void test_park_after_bound_pipe_stopped(void)
     teardown(false);
 }
 
-/* Oak Trail, a session's end refused (its GTT removal) during an unload: an
- * error line, the session released, nothing held; the register page the GTT
- * may still map is kept, not freed. Outside an unload it holds. */
+/* Oak Trail, a session's end refused (its GTT removal): the overlay holds with
+ * its session, whose register page the GTT may still map. */
 static int all_off(struct drm_device *d);
-static void test_unload_session_end(void)
+static void test_session_end_refused(void)
 {
     setup(false);
     CHECK(commit(next_state(&fbs[0], 0, 0, 0, 640, 360)) == 0);
-    mock_module_going = true;
     CHECK(commit(next_state(NULL, -1, 0, 0, 0, 0)) == 0);
     enter_fail_after = 0;
     run_work();
-    CHECK(!ovl->held && !ovl->active && mock_errors == 1 && mock_module_refs == 0);
-    CHECK(mock_display_users == 0 && mock_power_refs == 0 && ovl->page_kept);
-    enter_fail_after = -1;
-    expect_kept_page = true;
-    mock_module_going = false;
-    teardown(false);
-
-    setup(false);
-    CHECK(commit(next_state(&fbs[0], 0, 0, 0, 640, 360)) == 0);
-    CHECK(commit(next_state(NULL, -1, 0, 0, 0, 0)) == 0);
-    enter_fail_after = 0;
-    run_work();
-    CHECK(ovl->held && ovl->active && !ovl->page_kept && mock_module_refs == 1);
+    CHECK(ovl->held && ovl->active && mock_module_refs == 1);
     enter_fail_after = -1;
     /* The next master drop's island cycle ends it. */
     mock_disable_all = all_off;
@@ -1918,6 +1923,8 @@ static void test_island_cycle(void)
     pipes_back();
     CHECK(commit(next_state(&fbs[1], 0, 0, 0, 640, 360)) == 0);
     CHECK(ovl->on && !ovl->held && ovl->pipe == 0);
+    mock_vblank();
+    CHECK(tables_loaded());
     CHECK(commit(next_state(NULL, -1, 0, 0, 0, 0)) == 0);
     run_work();
     teardown(false);
@@ -2172,6 +2179,7 @@ static void test_overlay_out_fence_result(void)
 static void test_overlay_held_pipe(void)
 {
     int warns, errors;
+    unsigned writes;
     setup(false);
     mock_regs[PIPEBCONF / 4] = PIPEACONF_ENABLE;
     mock_pipe_held[1] = true;
@@ -2179,6 +2187,22 @@ static void test_overlay_held_pipe(void)
     CHECK(last_on_result == -EIO && last_on_crtc == &crtcs[1].base);
     CHECK(!ovl->on && !ovl->held);
     mock_pipe_held[1] = false;
+    CHECK(commit(next_state(&fbs[1], 1, 0, 0, 640, 360)) == 0);
+    CHECK(last_on_result == 0 && ovl->on && !ovl->held);
+    run_work();
+    commit(next_state(NULL, -1, 0, 0, 0, 0));
+    run_work();
+    teardown(false);
+    /* A pipe that a refused mode left off is no pipe to load on either: nothing is written, the
+     * show is refused, and the overlay is not held for the boot. */
+    setup(false);
+    crtcs[1].mode_failed = true;
+    writes = mock_ovadd_writes;
+    CHECK(commit(next_state(&fbs[0], 1, 0, 0, 640, 360)) == 0);
+    CHECK(last_on_result == -EIO && last_on_crtc == &crtcs[1].base);
+    CHECK(!ovl->on && !ovl->held && mock_ovadd_writes == writes);
+    crtcs[1].mode_failed = false;
+    mock_regs[PIPEBCONF / 4] = PIPEACONF_ENABLE;
     CHECK(commit(next_state(&fbs[1], 1, 0, 0, 640, 360)) == 0);
     CHECK(last_on_result == 0 && ovl->on && !ovl->held);
     run_work();
@@ -2211,20 +2235,63 @@ static void test_overlay_held_pipe(void)
     mock_pipe_held[1] = true;
     commit(next_state(NULL, -1, 0, 0, 0, 0));
     CHECK(ovl->held && ovl->on);
+    CHECK(last_off_result == -EIO && last_off_crtc == &crtcs[1].base && last_on_result == 0);
     mock_pipe_held[1] = false;
     teardown(true);
+}
+
+/* An off whose load never comes holds the overlay and is reported for the CRTC it was on, once: a
+ * later off writes and reports nothing. The show of the same commit, a mode set's or one on the
+ * other pipe, finds the overlay held and is reported for its own CRTC. */
+static void test_off_failure(void)
+{
+    enum { OFF, MODE_SET, OTHER_PIPE, CASES };
+    struct drm_crtc_state modeset;
+    unsigned writes;
+
+    for (int k = 0; k < CASES; k++) {
+        setup(true);
+        CHECK(commit(next_state(&fbs[0], 0, 0, 0, 640, 360)) == 0);
+        CHECK(last_off_result == 0 && last_on_result == 0 && ovl->on);
+        run_work();
+        mock_vblank();
+        /* The off's load and its rewrite. */
+        mock_lost_writes = 2;
+        modeset = current_crtc[0];
+        modeset.mode_changed = true;
+        CHECK(commit_full(k == OFF ? next_state(NULL, -1, 0, 0, 0, 0)
+                                   : next_state(&fbs[1], k == OTHER_PIPE, 0, 0, 640, 360),
+                          k == MODE_SET ? (struct drm_crtc_state *[2]){&modeset, NULL} : NULL) ==
+              0);
+        CHECK(ovl->held && last_off_result < 0 && last_off_crtc == &crtcs[0].base);
+        if (k == OFF)
+            CHECK(last_on_result == 0);
+        else
+            CHECK(last_on_result == -EIO && last_on_crtc == &crtcs[k == OTHER_PIPE].base);
+        writes = mock_ovadd_writes;
+        CHECK(commit(next_state(NULL, -1, 0, 0, 0, 0)) == 0);
+        CHECK(last_off_result == 0 && last_on_result == 0 && mock_ovadd_writes == writes);
+        teardown(true);
+    }
 }
 
 /* COLOR_RANGE (HW-OVL-005), on both chips: full range is refused on a shown
  * image (the shown frame kept, nothing loaded), also when the client changes
  * only the range in its pipe's mode set; limited range shows the same register
- * image as before. A state that shows nothing takes full range (a pipe in DPMS
+ * image as before. XRGB8888 does not pass the converter: either range loads the
+ * same register image. A state that shows nothing takes full range (a pipe in DPMS
  * off, whose DPMS on or mode set then hides the overlay, no framebuffer), and
  * the last master's close returns it to limited. */
 static void test_color_range(void)
 {
     struct drm_file last = {.was_master = true};
     unsigned char image[sizeof(mock_loaded)];
+    struct drm_framebuffer rgb = {.format = &xrgb,
+                                  .width = 640,
+                                  .height = 360,
+                                  .pitches = {2560},
+                                  .obj = {&bos[1]},
+                                  .poulsback = true};
     struct drm_crtc_state modeset;
     struct drm_plane_state *ps;
     unsigned writes;
@@ -2253,6 +2320,20 @@ static void test_color_range(void)
             mock_vblank();
         }
         CHECK(mock_ovadd_writes > writes && !memcmp(image, mock_loaded, sizeof(image)));
+        /* Beside pipe B Oak Trail's panel takes no RGB. Two loads apart, the same buffer. */
+        current_crtc[1].active = false;
+        for (int load = 0; load < 3; load++) {
+            ps = next_state(&rgb, 0, 0, 0, 640, 360);
+            ps->color_range = load ? DRM_COLOR_YCBCR_FULL_RANGE : DRM_COLOR_YCBCR_LIMITED_RANGE;
+            CHECK(commit(ps) == 0);
+            mock_vblank();
+            if (!load)
+                memcpy(image, mock_loaded, sizeof(image));
+        }
+        CHECK(plane->state->fb == &rgb && plane->state->color_range == DRM_COLOR_YCBCR_FULL_RANGE &&
+              !memcmp(image, mock_loaded, sizeof(image)));
+        /* The YUV image after it is refused in the range that stayed. */
+        CHECK(commit(next_state(&fbs[0], 0, 0, 0, 640, 360)) == -EINVAL);
         /* Full range on a pipe in DPMS off shows nothing and is taken; the pipe's DPMS on and a
          * mode set then hide the overlay instead of failing, and load nothing. */
         modeset = current_crtc[0];
@@ -2473,8 +2554,10 @@ static void test_borrow(void)
         CHECK(poulsback_overlay_atomic_check(&st) == 0);
         dev->nplanes = planes;
     }
-    /* A client's key, set before: the scaled image turns it off. */
+    /* A client's key, set before: the scaled image turns it off. A range it left on the plane
+     * means nothing for the image. */
     ps = plane->funcs->atomic_duplicate_state(plane);
+    ps->color_range = DRM_COLOR_YCBCR_FULL_RANGE;
     CHECK(plane->funcs->atomic_set_property(plane, ps, property("COLORKEY", NULL), BIT(24)) == 0);
     CHECK(commit(ps) == 0 && to_ovl_state(plane->state)->colorkey == BIT(24));
 
@@ -2533,7 +2616,9 @@ static void test_borrow(void)
     CHECK(mapped == 0 && mock_display_users == 0);
 
     /* A video holds the overlay: no scaled primary. */
-    CHECK(commit(next_state(&fbs[0], 1, 0, 0, 640, 360)) == 0);
+    ps = next_state(&fbs[0], 1, 0, 0, 640, 360);
+    ps->color_range = DRM_COLOR_YCBCR_LIMITED_RANGE;
+    CHECK(commit(ps) == 0);
     unsigned writes = mock_ovadd_writes;
     CHECK(primary_commit(1, &t, &b[0], &same) == -EINVAL);
     CHECK(plane->state->fb == &fbs[0] && mock_ovadd_writes == writes);
@@ -2631,13 +2716,14 @@ int main(void)
     test_deferred_release();
     test_park_after_bound_pipe_stopped();
     test_ocbuf_mismatch();
-    test_unload_session_end();
+    test_session_end_refused();
     test_island_cycle();
     test_island_window();
     test_island_route_changes();
     test_missed_load();
     test_overlay_out_fence_result();
     test_overlay_held_pipe();
+    test_off_failure();
     test_held_commits();
     test_color_range();
     test_unload();

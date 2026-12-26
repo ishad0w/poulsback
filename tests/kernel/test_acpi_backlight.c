@@ -1,18 +1,22 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-/* Executes the ACPI panel backlight's setup and power switch from a series'
- * gma500.patch (backlight.c): only an LCD child with _BCM and _BCL is the
+/* Executes the ACPI panel backlight's setup and power switch
+ * (poulsback_acpi_backlight.c): only an LCD child with _BCM and _BCL is the
  * panel; the levels after the table's two defaults are the range; the first
  * brightness is _BQC's level, or the highest when _BQC fails or names none; a
  * table without a range or a refused registration registers nothing and frees
- * all; another backlight is left alone. The power switch succeeds only when
- * the firmware has the method and returns 0. */
+ * all; another backlight is left alone. The exit unregisters the device, then
+ * frees all. The power switch succeeds only when
+ * the firmware has the method and returns 0. A set level goes to _BCM, after
+ * the switch on a lit panel; a blank uses the switch alone where there is one,
+ * and a read without _BQC's level gives the last set one. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define EIO 5
 #define ENODEV 19
 #define ERR_PTR(e) ((void *)(long)(e))
 #define IS_ERR(p) ((unsigned long)(p) >= (unsigned long)-4095)
@@ -71,6 +75,16 @@ static int acpi_dev_for_each_child(struct acpi_device *d, int (*fn)(struct acpi_
         ret = fn(&children[i], data);
     return ret;
 }
+static int bcm_level, bcm_calls;
+static bool bcm_fails;
+static acpi_status acpi_execute_simple_method(acpi_handle h, const char *name,
+                                              unsigned long long level)
+{
+    assert(h == &children[1] && !strcmp(name, "_BCM"));
+    bcm_level = (int)level;
+    bcm_calls++;
+    return bcm_fails;
+}
 struct acpi_video_device_brightness {
     int count, *levels;
 };
@@ -103,6 +117,7 @@ union acpi_object {
 };
 static bool dsm, dsm_fails;
 static unsigned long long dsm_asked;
+static int dsm_calls;
 static union acpi_object dsm_reply;
 static int objects;
 static bool acpi_check_dsm(acpi_handle h, const guid_t *guid, int rev, unsigned long functions)
@@ -116,6 +131,7 @@ static union acpi_object *acpi_evaluate_dsm(acpi_handle h, const guid_t *guid, i
     assert(dsm && h == &gpu_node && guid == &gma_fujitsu_bl_dsm_guid && rev == 1 && fn == 1);
     assert(arg->integer.type == ACPI_TYPE_INTEGER);
     dsm_asked = arg->integer.value;
+    dsm_calls++;
     if (dsm_fails)
         return NULL;
     objects++;
@@ -143,10 +159,12 @@ struct backlight_device {
     struct backlight_properties props;
     void *data;
     int updates;
+    bool blank;
 };
 struct drm_psb_private {
     struct drm_device dev;
     struct backlight_device *backlight_device, *acpi_backlight;
+    bool is_lvds_on;
 };
 #define to_drm_psb_private(d) ((struct drm_psb_private *)(d))
 static int backlight_type;
@@ -172,6 +190,33 @@ static struct backlight_device *backlight_device_register(const char *name, stru
     panel_bd = (struct backlight_device){.props = *props, .data = data};
     return &panel_bd;
 }
+static bool unregistered;
+static void backlight_device_unregister(struct backlight_device *bd)
+{
+    assert(bd == &panel_bd && allocs && !unregistered);
+    unregistered = true;
+}
+#define bl_get_data(bd) ((bd)->data)
+static bool backlight_is_blank(struct backlight_device *bd)
+{
+    return bd->blank;
+}
+static int backlight_get_brightness(struct backlight_device *bd)
+{
+    return bd->blank ? 0 : bd->props.brightness;
+}
+static int users;
+static int gma_display_get(struct drm_device *dev)
+{
+    (void)dev;
+    users++;
+    return 0;
+}
+static void gma_display_put(struct drm_device *dev)
+{
+    (void)dev;
+    users--;
+}
 static void backlight_update_status(struct backlight_device *bd)
 {
     bd->updates++;
@@ -183,13 +228,13 @@ static void backlight_update_status(struct backlight_device *bd)
 static struct device pci = {&gpu_node};
 static struct drm_psb_private priv = {.dev = {&pci}};
 
-/* One LCD with its methods behind a CRT, five levels, _BQC at the third. */
+/* One LCD with its methods behind an external display, five levels, _BQC at the third. */
 static void firmware(void)
 {
     gpu_node.handle = &gpu_node;
     for (int i = 0; i < 3; i++)
         children[i] = (struct acpi_device){.handle = &children[i], .bcm = true, .bcl = true};
-    children[0].adr = 0x0100;
+    children[0].adr = 0x0300;     /* an external digital display */
     children[1].adr = 0x80000410; /* the scheme's flag, LCD type 4, port 1 */
     children[1].bqc = 30;
     children[2].adr = 0x0400;
@@ -205,18 +250,56 @@ static void firmware(void)
 /* The setup's result: the registered device, its memory freed again, or nothing kept. */
 static struct backlight_device *setup(void)
 {
+    struct backlight_device *bd;
+
     priv.acpi_backlight = NULL;
+    unregistered = false;
     gma_acpi_backlight_init(&priv.dev);
-    if (priv.acpi_backlight)
-        gma_acpi_backlight_free(priv.acpi_backlight->data);
-    assert(!allocs);
-    return priv.acpi_backlight;
+    bd = priv.acpi_backlight;
+    gma_acpi_backlight_exit(&priv.dev);
+    assert(!allocs && !priv.acpi_backlight && unregistered == !!bd);
+    return bd;
+}
+
+/* An update of the panel's device: the calls of _BCM, with its last level, and of the switch. */
+static void update(int ret, int levels, int level, int switches, unsigned long long on)
+{
+    bcm_calls = dsm_calls = 0;
+    assert(gma_acpi_backlight_update(&panel_bd) == ret && !users);
+    assert(bcm_calls == levels && (!levels || bcm_level == level));
+    assert(dsm_calls == switches && (!switches || dsm_asked == on));
+}
+
+static void levels(void)
+{
+    firmware();
+    gma_acpi_backlight_init(&priv.dev);
+    panel_bd.props.brightness = 3;
+    assert(gma_acpi_backlight_get(&panel_bd) == 2);
+    children[1].no_bqc = true;
+    assert(gma_acpi_backlight_get(&panel_bd) == 3 && !users);
+    dsm = true;
+    dsm_reply.integer.type = ACPI_TYPE_INTEGER;
+    update(0, 1, 40, 0, 0);
+    priv.is_lvds_on = true;
+    update(0, 1, 40, 1, 1);
+    bcm_fails = true;
+    update(-EIO, 1, 40, 1, 1);
+    bcm_fails = false;
+    panel_bd.blank = true;
+    update(0, 0, 0, 1, 0);
+    dsm = false;
+    update(0, 1, 10, 0, 0);
+    gma_acpi_backlight_exit(&priv.dev);
+    assert(!allocs && !objects);
 }
 
 int main(void)
 {
+    levels();
     firmware();
     assert(setup() == &panel_bd);
+    priv.acpi_backlight = &panel_bd;
     assert(panel_bd.props.max_brightness == 4 && panel_bd.props.brightness == 2);
     gma_acpi_backlight_restore(&priv.dev);
     assert(panel_bd.updates == 1);
@@ -227,7 +310,7 @@ int main(void)
     assert(setup() && panel_bd.props.brightness == 4);
 
     firmware();
-    child_count = 1; /* the CRT alone */
+    child_count = 1; /* the external display alone */
     assert(!setup());
     gma_acpi_backlight_restore(&priv.dev);
     child_count = 2;

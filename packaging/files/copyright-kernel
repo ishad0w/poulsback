@@ -35,12 +35,314 @@ License: GPL-2.0-only
  version 2 can be found in /usr/share/common-licenses/GPL-2.
  On other systems, it is in the file GPL-2 beside this copyright file.
 
+Files: kernel/display/poulsback_acpi_backlight.c
+Copyright: 2009-2011, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's backlight.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/display/poulsback_acpi_backlight.h
+Copyright: 2009-2011, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's backlight.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/display/poulsback_atomic.c
+Copyright: 2006-2011 Intel Corporation
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_intel_display.c and
+ gma_display.c and keeps their notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/display/poulsback_atomic.h
+Copyright: 2006-2011 Intel Corporation
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_intel_display.c and
+ gma_display.c and keeps their notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/display/poulsback_connector.c
+Copyright: 2006-2011 Intel Corporation
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's gma_display.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/display/poulsback_connector.h
+Copyright: 2006-2011 Intel Corporation
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's gma_display.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
 Files: kernel/display/poulsback_hdmi.c
 Copyright: 2010 Intel Corporation
            2026 ishad0w and the poulsback contributors
 Comment: Parts follow the upstream gma500 driver's oaktrail_hdmi.c. Its notice is
  the X11-style MIT wording that also names the next paragraph; SPDX identifies it
  as MIT.
+License: MIT-next-paragraph
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of this software and associated documentation files (the "Software"),
+ to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to whom the
+ Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice (including the next
+ paragraph) shall be included in all copies or substantial portions of the
+ Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
+Files: kernel/display/poulsback_display_gate.c
+Copyright: 2009-2011, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: The code follows the upstream gma500 driver's power.c and keeps its notice.
+License: MIT-next-paragraph
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of this software and associated documentation files (the "Software"),
+ to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to whom the
+ Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice (including the next
+ paragraph) shall be included in all copies or substantial portions of the
+ Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
+Files: kernel/display/poulsback_lid.c
+Copyright: 2007, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_lid.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/display/poulsback_lid.h
+Copyright: 2007, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_lid.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/display/poulsback_lvds.c
+Copyright: 2006-2007 Intel Corporation
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_intel_lvds.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/display/poulsback_lvds.h
+Copyright: 2006-2007 Intel Corporation
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_intel_lvds.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/gem/poulsback_gem_object.c
+Copyright: 2011, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's gem.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/gem/poulsback_gem_object.h
+Copyright: 2011, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's gem.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/integration/poulsback_chip_power.c
+Copyright: 2011, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's oaktrail_device.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/integration/poulsback_chip_power.h
+Copyright: 2011, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's oaktrail_device.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/integration/poulsback_engine_power.c
+Copyright: 2007-2011, Intel Corporation.
+           2008, Tungsten Graphics, Inc. Cedar Park, TX., USA.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_drv.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/integration/poulsback_engine_power.h
+Copyright: 2007-2011, Intel Corporation.
+           2008, Tungsten Graphics, Inc. Cedar Park, TX., USA.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_drv.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/integration/poulsback_irq.c
+Copyright: 2007, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_irq.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/integration/poulsback_irq.h
+Copyright: 2007, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_irq.c and keeps its
+ notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/integration/poulsback_sleep.c
+Copyright: 2009-2011, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: The code follows the upstream gma500 driver's power.c and keeps its notice.
 License: MIT-next-paragraph
  Permission is hereby granted, free of charge, to any person obtaining a
  copy of this software and associated documentation files (the "Software"),

@@ -91,12 +91,9 @@ static int drm_ioctl_retry(const struct pb_va_drm_syscalls *sys, int fd, unsigne
     return ret == 0 ? 0 : (errno ? -errno : -EIO);
 }
 
-/* A kernel without CAP_CODECS decodes all four. */
 uint32_t pb_va_codec_caps_from_info(uint32_t caps)
 {
     uint32_t out = 0u;
-    if (!(caps & POULSBACK_VIDEO_CAP_CODECS))
-        return PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4 | PB_VA_CAP_VC1;
     if (caps & POULSBACK_VIDEO_CAP_CODEC_MPEG2)
         out |= PB_VA_CAP_MPEG2;
     if (caps & POULSBACK_VIDEO_CAP_CODEC_H264)
@@ -112,21 +109,23 @@ static bool drm_probe_info(void *user, int drm_fd, struct pb_va_info *out)
 {
     const struct pb_va_drm_syscalls *sys = sys_of(user);
     struct poulsback_video_info info = {.abi = POULSBACK_VIDEO_ABI};
-    bool gen;
+    const uint32_t needed = POULSBACK_VIDEO_CAP_RESET_GEN | POULSBACK_VIDEO_CAP_SUBMIT_LIMITS;
     if (drm_fd < 0 || !out)
         return false;
     if (drm_ioctl_retry(sys, drm_fd, DRM_IOCTL_PB_VIDEO_INFO, &info) != 0)
         return false;
     if (info.abi != POULSBACK_VIDEO_ABI)
         return false;
-    /* Filled also when the unit is not usable (pb_va_surface_reset_probe). */
-    gen = (info.caps & POULSBACK_VIDEO_CAP_RESET_GEN) != 0u;
+    if ((info.caps & needed) != needed) {
+        *out = (struct pb_va_info){.old_kernel = true};
+        return false;
+    }
+    /* Filled also when the unit is not usable (pb_va_reset_probe). */
     *out = (struct pb_va_info){
         .present = (info.caps & POULSBACK_VIDEO_CAP_PRESENT) != 0u,
         .wedged = (info.caps & POULSBACK_VIDEO_CAP_WEDGED) != 0u,
-        .reset_gen_valid = gen,
-        .reset_pending = gen && (info.caps & POULSBACK_VIDEO_CAP_RETAINED) != 0u,
-        .reset_gen = gen ? info.reset_gen : 0u,
+        .reset_pending = (info.caps & POULSBACK_VIDEO_CAP_RETAINED) != 0u,
+        .reset_gen = info.reset_gen,
     };
     if (out->wedged || !out->present || (info.caps & POULSBACK_VIDEO_CAP_FW_READY) == 0u)
         return false;
@@ -136,10 +135,8 @@ static bool drm_probe_info(void *user, int drm_fd, struct pb_va_info *out)
     out->core_rev = info.core_rev;
     out->stride_mask = info.stride_mask;
     out->codec_caps = pb_va_codec_caps_from_info(info.caps);
-    if (info.caps & POULSBACK_VIDEO_CAP_SUBMIT_LIMITS) {
-        out->max_msgs = info.max_msgs;
-        out->max_cmd_bytes = info.max_cmd_bytes;
-    }
+    out->max_msgs = info.max_msgs;
+    out->max_cmd_bytes = info.max_cmd_bytes;
     return true;
 }
 
@@ -397,6 +394,9 @@ static int drm_syncobj_transfer(void *user, int drm_fd, uint32_t dst, uint32_t s
     return rc;
 }
 
+_Static_assert(PB_VA_SUBMIT_MAX_BOS == POULSBACK_VIDEO_SUBMIT_MAX_BOS,
+               "a submission's BO list has the UAPI's size");
+
 static int drm_submit(void *user, int drm_fd, const struct pb_va_submit *req)
 {
     const struct pb_va_drm_syscalls *sys = sys_of(user);
@@ -447,14 +447,6 @@ static int drm_bo_fence_to_syncobj(void *user, int drm_fd, uint32_t handle, uint
     return rc;
 }
 
-/* A kernel without the display wait leaves the feature bit zero. */
-static bool drm_bo_display_wait_supported(void *user, int drm_fd, uint32_t handle)
-{
-    struct poulsback_bo_info info = {.abi = POULSBACK_BO_ABI, .handle = handle};
-    return !drm_ioctl_retry(sys_of(user), drm_fd, DRM_IOCTL_PB_BO_INFO, &info) &&
-           (info.features & POULSBACK_BO_FEATURE_DISPLAY_WAIT);
-}
-
 static int drm_bo_display_wait(void *user, int drm_fd, uint32_t handle, uint64_t timeout_ns)
 {
     /* A signal writes the time left back, so the retry keeps the limit. */
@@ -465,12 +457,11 @@ static int drm_bo_display_wait(void *user, int drm_fd, uint32_t handle, uint64_t
 }
 
 /* A 2D-class handle over PARENT's pages, never CPU-mapped (docs/internals/kernel/memory.md, 2D
- * views). -EOPNOTSUPP from a kernel without views, else the kernel's errno. */
+ * views). */
 static int drm_bo_view_2d(void *user, int drm_fd, uint32_t parent, uint32_t size,
                           struct pb_va_bo *out)
 {
     const struct pb_va_drm_syscalls *sys = sys_of(user);
-    struct poulsback_bo_info info = {.abi = POULSBACK_BO_ABI, .handle = parent};
     struct poulsback_bo_create req = {.abi = POULSBACK_BO_ABI,
                                       .flags = POULSBACK_BO_VIEW_2D,
                                       .bo_class = POULSBACK_BO_CLASS_2D,
@@ -479,11 +470,6 @@ static int drm_bo_view_2d(void *user, int drm_fd, uint32_t parent, uint32_t size
     int rc;
     if (drm_fd < 0 || !parent || !size || !out)
         return -EINVAL;
-    rc = drm_ioctl_retry(sys, drm_fd, DRM_IOCTL_PB_BO_INFO, &info);
-    if (rc)
-        return rc;
-    if (!(info.features & POULSBACK_BO_FEATURE_2D_VIEW))
-        return -EOPNOTSUPP;
     req.parent = parent;
     rc = drm_ioctl_retry(sys, drm_fd, DRM_IOCTL_PB_BO_CREATE, &req);
     if (rc)
@@ -603,15 +589,6 @@ static uint64_t drm_clock_ns(void *user)
     return now;
 }
 
-static void drm_sleep_until_ns(void *user, uint64_t deadline_ns)
-{
-    const struct timespec t = {.tv_sec = (time_t)(deadline_ns / 1000000000u),
-                               .tv_nsec = (long)(deadline_ns % 1000000000u)};
-    (void)user;
-    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL) == EINTR) {
-    }
-}
-
 static const struct pb_va_ops default_drm_ops = {
     NULL,
     drm_probe_info,
@@ -630,10 +607,8 @@ static const struct pb_va_ops default_drm_ops = {
     pb_va_draw_bob,
     drm_bo_fence_to_syncobj,
     pb_va_draw_bob_check,
-    drm_bo_display_wait_supported,
     drm_bo_display_wait,
     drm_clock_ns,
-    drm_sleep_until_ns,
     drm_bo_view_2d,
     drm_bo_alloc_stage,
     drm_context_2d_create,

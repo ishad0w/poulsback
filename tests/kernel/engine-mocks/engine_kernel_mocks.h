@@ -75,11 +75,16 @@ typedef int64_t ktime_t;
 #define mb() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define wmb() mb()
 #define rmb() mb()
-typedef struct wait_queue_head wait_queue_head_t;
-#define init_waitqueue_head(wq) ((void)(wq))
-/* One condition check. A suite may run mock_wait_hook once just before it (an
- * interrupt on another CPU while the waiter sleeps); a false condition is a
- * timeout, counted. */
+/* A wait queue counts its wake-ups (in place of the GEM suite's common count). */
+typedef struct {
+    unsigned wakes;
+} wait_queue_head_t;
+#define init_waitqueue_head(wq) ((void)((wq)->wakes = 0))
+#undef wake_up_all
+#define wake_up_all(wq) ((void)(wq)->wakes++)
+/* A wait with a timeout: one condition check. A suite may run mock_wait_hook once just
+ * before it (an interrupt on another CPU while the waiter sleeps); a false condition is
+ * a timeout, counted. */
 static void (*mock_wait_hook)(void);
 static unsigned mock_wait_timeouts;
 static void mock_wait_hook_run(void)
@@ -91,9 +96,10 @@ static void mock_wait_hook_run(void)
 }
 #define wait_event_timeout(wq, cond, timeout)                                                      \
     ((void)(wq), (void)(timeout), mock_wait_hook_run(), (cond) ? 1L : (mock_wait_timeouts++, 0L))
-/* A wait the kernel would block in (an unbounded wait whose condition stays false, a flush
- * of a queue whose item runs): counted; with mock_block_jmp set, the suite's caller gets
- * control back there, as when that thread sleeps. */
+/* A wait the kernel would block in (an unbounded wait whose condition stays false or whose queue
+ * nobody wakes, a flush of a queue whose item runs): the suite's caller, which set
+ * mock_block_jmp, gets control back there, as when that thread sleeps. Without one nothing would
+ * ever end the wait. */
 static jmp_buf *mock_block_jmp;
 static unsigned mock_blocks;
 static void mock_block(void)
@@ -103,15 +109,19 @@ static void mock_block(void)
     mock_block_jmp = NULL;
     if (jmp)
         longjmp(*jmp, 1);
+    fprintf(stderr, "engine: a wait or a flush that nothing ends\n");
+    abort();
 }
-/* An unbounded wait: the work another CPU runs meanwhile (system_dfl_wq) runs first. */
+/* An unbounded wait. With its condition false it sleeps: mock_wait_hook, then the work another CPU
+ * runs meanwhile (system_dfl_wq). Only a wake-up of its queue makes it look again. */
 #define wait_event(wq, cond)                                                                       \
     do {                                                                                           \
-        (void)(wq);                                                                                \
+        const unsigned wakes_ = (wq).wakes;                                                        \
+        if (cond)                                                                                  \
+            break;                                                                                 \
         mock_wait_hook_run();                                                                      \
-        if (!(cond))                                                                               \
-            engine_run_work(system_dfl_wq);                                                        \
-        if (!(cond))                                                                               \
+        engine_run_work(system_dfl_wq);                                                            \
+        if ((wq).wakes == wakes_ || !(cond))                                                       \
             mock_block();                                                                          \
     } while (0)
 #define __user
@@ -313,8 +323,8 @@ static struct dentry *debugfs_create_file(const char *name, unsigned mode, struc
 #define module_param(name, type, perm) extern int engine_mock_param_##name
 #define MODULE_PARM_DESC(name, desc) extern int engine_mock_desc_##name
 
-/* psb_drv.c's SGX power for the idle power-down: the suite's hook plays the
- * island and the probe state; whether the chip cuts an island. */
+/* The SGX's idle power-down (poulsback_engine_power.c): the suite's hook plays
+ * the island and the probe state; whether the chip cuts an island. */
 static int (*engine_sgx_power_hook)(bool on);
 static bool engine_sgx_island;
 static int psb_sgx_power(struct drm_device *dev, bool on)
@@ -661,7 +671,6 @@ static bool cancel_delayed_work(struct delayed_work *d)
     d->armed = false;
     return was;
 }
-static unsigned engine_uninitialized_cancels;
 /* The work of WAITED running on another CPU: a cancel that waits for it lets it end. */
 static struct delayed_work *cancel_sync_waited;
 static void (*cancel_sync_hook)(void);
@@ -672,9 +681,7 @@ static bool cancel_delayed_work_sync(struct delayed_work *d)
         cancel_sync_hook = NULL;
         hook();
     }
-    if (!d->work.func)
-        engine_uninitialized_cancels++;
-    if (mock_in_irq)
+    if (!d->work.func || mock_in_irq)
         abort();
     return cancel_delayed_work(d);
 }
@@ -794,6 +801,12 @@ static void mock_sched_wake(struct drm_gpu_scheduler *s)
     engine_sched_wakes++;
 }
 static unsigned engine_sched_fences_live, engine_sched_fail, engine_fini_left;
+/* The suite times a job out through the ops, never through this work item. */
+static void mock_sched_tdr_run(struct work_struct *work)
+{
+    (void)work;
+    abort();
+}
 static int drm_sched_init(struct drm_gpu_scheduler *s, const struct drm_sched_init_args *args)
 {
     if (engine_sched_fail && !--engine_sched_fail)
@@ -802,6 +815,7 @@ static int drm_sched_init(struct drm_gpu_scheduler *s, const struct drm_sched_in
     s->timeout = args->timeout;
     s->name = args->name;
     INIT_LIST_HEAD(&s->queue);
+    INIT_DELAYED_WORK(&s->work_tdr, mock_sched_tdr_run);
     s->ready = true;
     return 0;
 }

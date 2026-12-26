@@ -14,6 +14,84 @@ static unsigned checks;
         ++checks;                                                                                  \
     } while (0)
 
+/* A host model of the VEC's decode. bits_msb holds the first bit at bit 31. */
+static bool sim_decode(const uint16_t *ram, uint16_t ram_words, const struct msvdx_vlc_slot *slot,
+                       uint32_t bits_msb, uint8_t avail_bits, uint16_t *symbol_out,
+                       uint8_t *consumed_out)
+{
+    uint32_t addr, op, w, consumed = 0, guard;
+    if (!ram || !slot || !symbol_out || !consumed_out || avail_bits > 32u || slot->init_op > 2u ||
+        slot->init_width > 7u)
+        return false;
+    addr = slot->addr;
+    op = slot->init_op;
+    w = slot->init_width;
+    for (guard = 0; guard < 32u; ++guard) {
+        uint32_t idx = 0, step_bits = 0, entry_addr, entry, eop, ew, eval;
+        if (op == MSVDX_VLC_OP_DIRECT) {
+            uint32_t n = w + 1u;
+            uint32_t shift_rem = avail_bits > consumed ? avail_bits - consumed : 0u;
+            if (!shift_rem)
+                return false;
+            step_bits = n;
+            idx = (bits_msb << consumed) >> (32u - n);
+        } else {
+            uint32_t lead = (op == MSVDX_VLC_OP_CL1) ? 1u : 0u;
+            uint32_t k;
+            for (k = 0; k <= w; ++k) {
+                uint32_t bit;
+                if (consumed + k >= avail_bits)
+                    return false;
+                bit = (bits_msb >> (31u - (consumed + k))) & 1u;
+                if (bit != lead)
+                    break;
+            }
+            idx = k;
+            step_bits = (k <= w) ? (k + 1u) : (w + 1u);
+        }
+        entry_addr = addr + idx;
+        if (entry_addr >= ram_words)
+            return false;
+        entry = ram[entry_addr];
+        eop = (entry >> 12) & 7u;
+        ew = (entry >> 9) & 7u;
+        eval = entry & 0x1ffu;
+        if (eop <= MSVDX_VLC_OP_CL0) {
+            if (consumed + step_bits > avail_bits)
+                return false;
+            consumed += step_bits;
+            addr = entry_addr + eval;
+            op = eop;
+            w = ew;
+        } else if (eop == MSVDX_VLC_OP_SYMBOL) {
+            uint32_t used = ew + 1u;
+            if (consumed + used > avail_bits)
+                return false;
+            *symbol_out = (uint16_t)eval;
+            *consumed_out = (uint8_t)(consumed + used);
+            return true;
+        } else if (eop == MSVDX_VLC_OP_PACK_EVEN || eop == MSVDX_VLC_OP_PACK_ODD ||
+                   eop == MSVDX_VLC_OP_PACK_EVEN_HI) {
+            uint32_t extra = ew + 1u, suffix, base;
+            if (consumed + step_bits + extra > avail_bits)
+                return false;
+            consumed += step_bits;
+            suffix = (bits_msb << consumed) >> (32u - extra);
+            consumed += extra;
+            if (eop == MSVDX_VLC_OP_PACK_EVEN_HI)
+                base = 0x400u + (eval << 1);
+            else
+                base = (eval << 1) + (eop == MSVDX_VLC_OP_PACK_ODD ? 1u : 0u);
+            *symbol_out = (uint16_t)(base + suffix);
+            *consumed_out = (uint8_t)consumed;
+            return true;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
 static void verify_hw_limits(const struct msvdx_vlc_table_set *ts)
 {
     uint16_t i;
@@ -49,11 +127,9 @@ static void verify_code(const struct msvdx_vlc_table_set *ts, uint8_t slot_idx, 
     /* Left-justify codeword into MSB of a 32-bit word with trailing 1/0 guards. */
     uint32_t msb0 = code << (32u - len);
     uint32_t msb1 = msb0 | ((len < 32u) ? ((UINT32_C(1) << (32u - len)) - 1u) : 0u);
-    CHECK(msvdx_vlc_sim_decode(ts->ram, ts->word_count, &ts->slots[slot_idx], msb0, 32u, &sym,
-                               &consumed));
+    CHECK(sim_decode(ts->ram, ts->word_count, &ts->slots[slot_idx], msb0, 32u, &sym, &consumed));
     CHECK(sym == expected_sym && consumed == len);
-    CHECK(msvdx_vlc_sim_decode(ts->ram, ts->word_count, &ts->slots[slot_idx], msb1, 32u, &sym,
-                               &consumed));
+    CHECK(sim_decode(ts->ram, ts->word_count, &ts->slots[slot_idx], msb1, 32u, &sym, &consumed));
     CHECK(sym == expected_sym && consumed == len);
 }
 
@@ -93,7 +169,7 @@ static void test_compiler_refusals(void)
             uint16_t sym = 0;
             uint8_t len = 0;
             uint32_t msb = good_small[i].bits << (32u - good_small[i].len);
-            CHECK(msvdx_vlc_sim_decode(ram, used, &slot, msb, 32u, &sym, &len));
+            CHECK(sim_decode(ram, used, &slot, msb, 32u, &sym, &len));
             CHECK(sym == good_small[i].symbol && len == good_small[i].len);
         }
     }
@@ -154,16 +230,16 @@ static void test_mpeg2_full_roundtrip(void)
     verify_code(&ts, 4, 0x003eu, 17, 0x388u); /* 00000000000111110 -> r=27,l=+1 */
     verify_code(&ts, 4, 0x003fu, 17, 0x389u); /* 00000000000111111 -> r=27,l=-1 */
     /* 0000 0001 0100 is no B.15 code; r=7,l=3 has no code in B.14 or B.15. */
-    CHECK(!msvdx_vlc_sim_decode(ts.ram, ts.word_count, &ts.slots[4], UINT32_C(0x0028) << 19, 32u,
-                                &sym, &consumed));
-    CHECK(!msvdx_vlc_sim_decode(ts.ram, ts.word_count, &ts.slots[4],
-                                (UINT32_C(0x0029) << 19) | 0x7ffffu, 32u, &sym, &consumed));
+    CHECK(!sim_decode(ts.ram, ts.word_count, &ts.slots[4], UINT32_C(0x0028) << 19, 32u, &sym,
+                      &consumed));
+    CHECK(!sim_decode(ts.ram, ts.word_count, &ts.slots[4], (UINT32_C(0x0029) << 19) | 0x7ffffu, 32u,
+                      &sym, &consumed));
 
     /* Slot 5: Table B.1 MBAI (1..33 + escape 0xE2 + invalid prefix rejection). */
     verify_code(&ts, 5, 0x1u, 1, 30u);
     verify_code(&ts, 5, 0x18u, 11, 62u);
     verify_code(&ts, 5, 0x08u, 11, 0x0e2u); /* escape */
-    CHECK(!msvdx_vlc_sim_decode(ts.ram, ts.word_count, &ts.slots[5], 0u, 32u, &sym, &consumed));
+    CHECK(!sim_decode(ts.ram, ts.word_count, &ts.slots[5], 0u, 32u, &sym, &consumed));
 
     /* Slot 6: Table B.10 Motion Code (0, +-1..+-16). */
     verify_code(&ts, 6, 0x1u, 1, 62u);
@@ -201,8 +277,7 @@ static void test_h264_full_roundtrip(void)
     verify_code(&ts, 3, 0x0u, 6, 4u);   /* (1,0) */
     verify_code(&ts, 3, 0x3fu, 6, 67u); /* (16,3) */
     /* Unused fixed-length 6-bit code 000010 must fail decode. */
-    CHECK(!msvdx_vlc_sim_decode(ts.ram, ts.word_count, &ts.slots[3], 0x2u << 26, 32u, &sym,
-                                &consumed));
+    CHECK(!sim_decode(ts.ram, ts.word_count, &ts.slots[3], 0x2u << 26, 32u, &sym, &consumed));
 
     /* Slots 4..5: Table 9-5 Chroma DC 2x2 and 2x4. */
     verify_code(&ts, 4, 0x1u, 2, 0u);
@@ -246,7 +321,7 @@ static void test_mpeg4_full_roundtrip(void)
 
     CHECK(msvdx_vlc_build_mpeg4(&ts));
     verify_hw_limits(&ts);
-    CHECK(ts.slot_count == 17u && ts.word_count <= MSVDX_VLC_RAM_MAX_WORDS);
+    CHECK(ts.slot_count == 17u && ts.word_count == 439u);
     CHECK(ts.regs.addr_count == 9u && ts.regs.width_count == 2u && ts.regs.opcode_count == 2u);
 
     /* Slots 0..1: MCBPC I-VOP & P-VOP (Tables B-6, B-7). */
@@ -288,11 +363,11 @@ static void test_mpeg4_full_roundtrip(void)
     verify_code(&ts, 11, 0xbeu, 13, 0x72eu); /* last=1, run=40, level=1, sign=0 */
     verify_code(&ts, 11, 0x3u, 7, 0x0ffu);
 
-    /* Slots 12..13: RVLC Intra & Inter (Tables B-23, B-24) incl. run=8/level=4 (0x3ee/0x3ef). */
-    verify_code(&ts, 12, 0x0u, 5, 0x1feu);
-    verify_code(&ts, 12, 0x1u, 5, 0x1ffu);
-    verify_code(&ts, 12, 0x2ffbu, 15, 0x3efu);
-    verify_code(&ts, 13, 0x7efau, 16, 0x726u); /* last=1, run=44, level=1, sign=0 */
+    /* Slots 12..13: a refused stream's reversible tables repeat slots 10 and 11. */
+    for (uint32_t i = 12u; i < 14u; ++i)
+        CHECK(ts.slots[i].addr == ts.slots[i - 2u].addr &&
+              ts.slots[i].init_op == ts.slots[i - 2u].init_op &&
+              ts.slots[i].init_width == ts.slots[i - 2u].init_width);
 
     /* Slots 14..16: DMV unary & helper codes. */
     verify_code(&ts, 14, 0x0u, 1, 0u);
@@ -300,7 +375,7 @@ static void test_mpeg4_full_roundtrip(void)
     verify_code(&ts, 15, 0x0u, 2, 2u);
     verify_code(&ts, 15, 0x1ffffu, 17, 35u);
     verify_code(&ts, 16, 0x3u, 2, 4u);
-    CHECK(!msvdx_vlc_sim_decode(ts.ram, ts.word_count, &ts.slots[0], 0u, 32u, &sym, &consumed));
+    CHECK(!sim_decode(ts.ram, ts.word_count, &ts.slots[0], 0u, 32u, &sym, &consumed));
 }
 
 /* VC-1: every codeword of every codebook decodes from its library copy, the

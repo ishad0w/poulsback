@@ -17,10 +17,12 @@ void poulsback_overlay_init(struct drm_device *);
  * overlay's pipe takes the overlay plane in. */
 int poulsback_overlay_atomic_check(struct drm_atomic_state *);
 /* Before any pipe, plane or port of the commit stops: the overlay goes off on its still running
- * pipe. */
-void poulsback_overlay_commit_off(struct drm_atomic_state *);
-/* After every pipe's mode set and DPMS on. A failed show or load holds the overlay and sets *crtc
- * to the plane's CRTC, whose event must not report success. */
+ * pipe. A failure holds the overlay and sets *crtc to the CRTC it was on, whose event must not
+ * report success. */
+int poulsback_overlay_commit_off(struct drm_atomic_state *, struct drm_crtc **crtc);
+/* After every pipe's mode set and DPMS on. A failed show or load holds the overlay; it, a show on an
+ * overlay already held (by commit_off too) and a show on a pipe that a refused mode left off (which
+ * writes nothing) set *crtc to the plane's CRTC, whose event must not report success. */
 int poulsback_overlay_commit_on(struct drm_atomic_state *, struct drm_crtc **crtc);
 /* postclose of a file that was a master: with no master left, the plane goes off and its properties
  * return to their load values. */

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /* The SGX source epoch and the engine IRQ route on CPU stand-ins (epoch-mocks): bind and
- * close, the external writer boundary per task, the executor's once-per-boot claim,
+ * close, the external writer boundary per task, the executor's single claim,
  * losses that close admission, PM and quiesce refusals while claimed, and the IRQ
  * executor's binding, routing and fault capture. Every call leaves both locks free. */
 #include <stdio.h>
@@ -130,22 +130,19 @@ static void test_external_writer(void)
 {
     boot();
     CHECK(sgx535_epoch_external_begin(NULL) == -EINVAL);
-    CHECK(!sgx535_epoch_external_active(NULL));
     /* Before the bind, ordinary initialization may write. */
     CHECK(sgx535_epoch_external_begin(&dev) == 0 && admission.held && !source_lock.held);
-    CHECK(sgx535_epoch_external_active(&dev) && !sgx535_epoch_external_active(&other));
     /* The same task again is a deadlock it is told about, not one it enters. */
     CHECK(sgx535_epoch_external_begin(&dev) == -EDEADLK && admission.held);
     CHECK(sgx535_epoch_external_end(&other) == -EPERM && admission.held);
     current = &mock_tasks[1];
-    CHECK(!sgx535_epoch_external_active(&dev) && sgx535_epoch_external_end(&dev) == -EPERM);
+    CHECK(sgx535_epoch_external_end(&dev) == -EPERM);
     current = &mock_tasks[0];
     CHECK(sgx535_epoch_external_end(&dev) == 0 && locks_free());
-    CHECK(!sgx535_epoch_external_active(&dev) && sgx535_epoch_external_end(&dev) == -EPERM);
+    CHECK(sgx535_epoch_external_end(&dev) == -EPERM);
     /* Bound to one device, the other device's writer is refused and holds nothing. */
     CHECK(sgx535_epoch_bind(&dev) == 0);
     CHECK(sgx535_epoch_external_begin(&other) == -ENODEV && locks_free());
-    CHECK(!sgx535_epoch_external_active(&other));
     CHECK(sgx535_epoch_external_begin(&dev) == 0 && sgx535_epoch_external_end(&dev) == 0);
 }
 

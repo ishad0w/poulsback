@@ -163,8 +163,8 @@ check-project-tests: check-format-tools
 check-tool-tests: check-format-tools
 	$(PYTHON) -I -B -m unittest discover -s tests/unit -p 'test_*.py'
 
-# Host gcov and, with LINUX_SOURCE, the display fixtures; the reach gates run in
-# the same build.
+# The host suites and the Gallium fixtures under gcov and, with LINUX_SOURCE, the display
+# fixtures; the reach gates run in the same build.
 coverage: check-format-tools
 	$(PYTHON) -I -B tools/coverage.py check $(CHECK_INPUTS) --jobs $(JOBS) $(if $(LINUX_SOURCE),--linux-source $(LINUX_SOURCE))
 

@@ -210,7 +210,7 @@ static VAStatus pipeline_job(struct pb_va_driver *drv, const struct pb_va_contex
     *out = pb_va_lookup_surface(drv, c->target_surface);
     if (!*in || !*out)
         return VA_STATUS_ERROR_INVALID_SURFACE;
-    if ((*in)->bo.handle == (*out)->bo.handle || !(*in)->shared_bo || !(*out)->shared_bo)
+    if ((*in)->shared_bo == (*out)->shared_bo)
         return VA_STATUS_ERROR_INVALID_SURFACE;
     if (p->surface_color_standard != p->output_color_standard || p->rotation_state ||
         p->mirror_state || p->blend_state || p->num_additional_outputs)
@@ -284,11 +284,8 @@ VAStatus pb_va_vpp_run_locked(struct pb_va_driver *drv, struct pb_va_context *c)
     st = !out              ? VA_STATUS_ERROR_INVALID_SURFACE
          : !fenced || done ? VA_STATUS_ERROR_OPERATION_FAILED
                            : VA_STATUS_SUCCESS;
-    if (out && done > 0) { /* the passes may still write it, and no fence tells: as after a HOLD */
-        out->retained = true;
-        if (out->shared_bo) /* a derived image outlives the surface */
-            out->shared_bo->retained = true;
-    }
+    if (out && done > 0) /* the passes may still write it, and no fence tells: as after a HOLD */
+        out->shared_bo->retained = true;
     if (out) {
         out->part_count = 0u;
         /* Sync reports the failure. A held engine stays held until vaDestroyContext. */

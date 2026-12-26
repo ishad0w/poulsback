@@ -21,29 +21,20 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-COLOR0_PACKET_SOURCES = [
-    "raster/sgx535_varying_packet.c",
-    "compiler/use_encode.c",
+# The scene constructor (raster/sgx535_scene.c) and the generators it takes its words from.
+SCENE_SOURCES = [
+    "raster/sgx535_scene.c",
     "raster/sgx535_window_programs.c",
-    "raster/sgx535_normalized_color0_task.c",
-]
-EXECUTOR_SOURCES = [
-    "raster/sgx535_background_object.c",
-    "raster/sgx535_task_packet.c",
     "raster/sgx535_mte_state.c",
-    "raster/sgx535_engine121.c",
+    "raster/sgx535_pbe_state.c",
+    "raster/sgx535_pixel_event.c",
+    "raster/sgx535_pixel_pds.c",
+    "compiler/use_encode.c",
     "compiler/sgx535_vertex_dma.c",
     "compiler/sgx535_vertex_use.c",
     "compiler/sgx535_vertex_pds.c",
-    "raster/sgx535_pbe_state.c",
-    "raster/sgx535_pixel_event.c",
     "compiler/sgx535_use_code_bank.c",
     "compiler/sgx535_pds_use_link.c",
-] + COLOR0_PACKET_SOURCES
-WINDOW_MESH_SOURCES = [
-    "raster/sgx535_mesh.c",
-    "raster/sgx535_depth_state.c",
-    "raster/sgx535_depth_clear.c",
 ]
 COMPONENTS = {
     "vm-layout": (
@@ -55,11 +46,8 @@ COMPONENTS = {
         "kernel/test_poulsback_code_check.c",
     ),
     "vm": (["kernel/memory/poulsback_vm_layout.c"], "kernel/test_poulsback_vm.c"),
-    "colour": (["kernel/memory/poulsback_colour.c"], "kernel/test_poulsback_colour.c"),
-    "wcpool": (
-        ["kernel/memory/poulsback_colour.c", "kernel/memory/poulsback_wcpool.c"],
-        "kernel/test_poulsback_wcpool.c",
-    ),
+    "colour": (["kernel/memory/poulsback_wcpool.c"], "kernel/test_poulsback_colour.c"),
+    "wcpool": ([], "kernel/test_poulsback_wcpool.c"),
     "page-pools": (
         ["kernel/memory/poulsback_colour.c", "kernel/memory/poulsback_wcpool.c"],
         "kernel/test_poulsback_page_pools.c",
@@ -69,7 +57,6 @@ COMPONENTS = {
         "kernel/test_poulsback_scene.c",
     ),
     "uapi": ([], "kernel/test_uapi.c"),
-    "foreign-mmu": ([], "kernel/test_foreign_mmu.c"),
     "debug": ([], "kernel/test_debug.c"),
     "epoch": ([], "kernel/test_sgx535_epoch.c"),
     "file": ([], "kernel/test_poulsback_file.c"),
@@ -93,7 +80,6 @@ COMPONENTS = {
     "msvdx-hw": (
         [
             "kernel/memory/poulsback_vm_layout.c",
-            "video/msvdx_firmware.c",
             "video/msvdx_proto.c",
             "video/msvdx_s3.c",
         ],
@@ -103,7 +89,6 @@ COMPONENTS = {
         [
             "kernel/memory/poulsback_vm_layout.c",
             "video/msvdx_cmd.c",
-            "video/msvdx_firmware.c",
             "video/msvdx_proto.c",
             "video/msvdx_s3.c",
             "video/msvdx_validate.c",
@@ -159,66 +144,17 @@ COMPONENTS = {
         "test_2d_encoder_vectors.c",
     ),
     "engine121": (["raster/sgx535_engine121.c"], "test_sgx535_engine121.c"),
-    "normalized-color0-task": (
-        EXECUTOR_SOURCES,
-        "test_sgx535_normalized_color0_task.c",
-    ),
-    "window-mesh": (
-        [*EXECUTOR_SOURCES, *WINDOW_MESH_SOURCES],
-        "test_sgx535_window_mesh.c",
-    ),
-    "depth-window-mesh": (
-        [
-            *EXECUTOR_SOURCES,
-            *WINDOW_MESH_SOURCES,
-        ],
-        "test_sgx535_depth_window_mesh.c",
-    ),
     "window-programs": (
-        [
-            *EXECUTOR_SOURCES,
-            *WINDOW_MESH_SOURCES,
-        ],
+        ["raster/sgx535_window_programs.c", "compiler/use_encode.c"],
         "test_sgx535_window_programs.c",
     ),
-    "depth-cube-mesh": (
-        [
-            *EXECUTOR_SOURCES,
-            *WINDOW_MESH_SOURCES,
-        ],
-        "test_sgx535_depth_cube_mesh.c",
-    ),
-    "depth-state": (["raster/sgx535_depth_state.c"], "test_sgx535_depth_state.c"),
-    "depth-clear": (
-        [
-            "raster/sgx535_depth_clear.c",
-            "raster/sgx535_depth_state.c",
-            "compiler/sgx535_vertex_dma.c",
-            "compiler/sgx535_vertex_use.c",
-            "compiler/sgx535_vertex_pds.c",
-            "raster/sgx535_task_packet.c",
-            "raster/sgx535_mte_state.c",
-            "raster/sgx535_engine121.c",
-            "raster/sgx535_pbe_state.c",
-            "raster/sgx535_pixel_event.c",
-        ],
-        "test_sgx535_depth_clear.c",
-    ),
+    "raster-scene": (SCENE_SOURCES, "test_sgx535_scene.c"),
     "draw-mask": (["raster/sgx535_draw_mask.c"], "test_sgx535_draw_mask.c"),
-    "task-pair-mask-set": (EXECUTOR_SOURCES, "test_sgx535_task_pair_mask_set.c"),
     "background-object": (
         [
             "raster/sgx535_background_object.c",
             "compiler/sgx535_use_code_bank.c",
             "compiler/sgx535_pds_use_link.c",
-            "raster/sgx535_task_packet.c",
-            "raster/sgx535_mte_state.c",
-            "raster/sgx535_engine121.c",
-            "compiler/sgx535_vertex_dma.c",
-            "compiler/sgx535_vertex_use.c",
-            "compiler/sgx535_vertex_pds.c",
-            "raster/sgx535_pbe_state.c",
-            "raster/sgx535_pixel_event.c",
         ],
         "test_sgx535_background_object.c",
     ),
@@ -236,7 +172,13 @@ COMPONENTS = {
         "test_sgx535_vertex_pds.c",
     ),
     "vertex": (
-        ["compiler/vertex.c", "compiler/vertex_texture.c", "compiler/use_encode.c"],
+        [
+            "compiler/vertex.c",
+            "compiler/vertex_texture.c",
+            "compiler/use_encode.c",
+            "compiler/sgx535_vertex_dma.c",
+            "compiler/sgx535_vertex_use.c",
+        ],
         "test_sgx535_vertex.c",
     ),
     "pbe-state": (
@@ -247,8 +189,9 @@ COMPONENTS = {
     # The test includes poulsback_frame.c (Mesa-only otherwise); the other sources define its externals.
     "frame-pbe": (
         [
-            *EXECUTOR_SOURCES,
-            *WINDOW_MESH_SOURCES,
+            *SCENE_SOURCES,
+            "raster/sgx535_background_object.c",
+            "raster/sgx535_engine121.c",
             "raster/sgx535_isp_words.c",
             "raster/sgx535_texture_layout.c",
             "raster/sgx535_texture_words.c",
@@ -260,35 +203,6 @@ COMPONENTS = {
         ["raster/sgx535_mte_state.c", "compiler/sgx535_vertex_use.c"],
         "test_sgx535_mte_state.c",
     ),
-    "task-packet": (
-        [
-            "raster/sgx535_task_packet.c",
-            "raster/sgx535_mte_state.c",
-            "raster/sgx535_engine121.c",
-            "compiler/sgx535_vertex_dma.c",
-            "compiler/sgx535_vertex_use.c",
-            "compiler/sgx535_vertex_pds.c",
-            "raster/sgx535_pbe_state.c",
-            "raster/sgx535_pixel_event.c",
-        ],
-        "test_sgx535_task_packet.c",
-    ),
-    "varying-packet": (
-        [
-            "raster/sgx535_varying_packet.c",
-            "raster/sgx535_task_packet.c",
-            "raster/sgx535_mte_state.c",
-            "raster/sgx535_engine121.c",
-            "raster/sgx535_pbe_state.c",
-            "raster/sgx535_pixel_event.c",
-            "compiler/sgx535_vertex_dma.c",
-            "compiler/sgx535_vertex_use.c",
-            "compiler/sgx535_vertex_pds.c",
-            "compiler/use_encode.c",
-            "raster/sgx535_window_programs.c",
-        ],
-        "test_sgx535_varying_packet.c",
-    ),
     "vertex-use": (
         [
             "compiler/sgx535_vertex_use.c",
@@ -296,7 +210,6 @@ COMPONENTS = {
         ],
         "test_sgx535_vertex_use.c",
     ),
-    "msvdx-firmware": (["video/msvdx_firmware.c"], "test_msvdx_firmware.c"),
     "msvdx-s3": (["video/msvdx_s3.c"], "test_msvdx_s3.c"),
     "msvdx-proto": (["video/msvdx_proto.c"], "test_msvdx_proto.c"),
     "msvdx-cmd": (["video/msvdx_proto.c", "video/msvdx_cmd.c"], "test_msvdx_cmd.c"),
@@ -371,6 +284,12 @@ COMPONENTS = {
     ),
     "xorg-render-request": (
         [
+            *SCENE_SOURCES,
+            "compiler/fs_emit.c",
+            "compiler/fs_epilogue.c",
+            "compiler/fs_flow.c",
+            "raster/poulsback_video_draw.c",
+            "raster/sgx535_render.c",
             "xorg/poulsback_copy.c",
             "xorg/poulsback_render_route.c",
             "xorg/poulsback_render_tile.c",
@@ -495,6 +414,8 @@ def component_options(name, libva_include=None):
             "-Wno-sign-compare",
             "-Wno-missing-field-initializers",
             "-ffunction-sections",
+            # sgx535_bytes.h has a finite() of its own, which gnu11 takes for the C library's
+            "-fno-builtin-finite",
             # ahead of the kernel's header of the same name
             "-iquote",
             str(ROOT / "src/gallium/mesa/poulsback"),
@@ -539,9 +460,12 @@ def component_options(name, libva_include=None):
             "-I" + str(ROOT / "kernel/gem"),
         ]
     if name == "gem-hold":
-        # The test defines its GEM models, then includes poulsback_gem_hold.inc, whose DRM
-        # header resolves to an empty stand-in.
-        return ["-I" + str(ROOT / "tests/kernel/gem-hold-mocks")]
+        # The test defines its GEM models, then includes poulsback_gem_hold.c, whose headers
+        # resolve to empty stand-ins.
+        return [
+            "-I" + str(ROOT / "tests/kernel/gem-hold-mocks"),
+            "-I" + str(ROOT / "kernel/gem"),
+        ]
     if name == "framebuffer":
         # The test includes poulsback_framebuffer.c; its kernel and DRM headers resolve to CPU
         # stand-ins, and poulsback_bo.h sits with the GEM sources. The kernel file builds under
@@ -553,9 +477,9 @@ def component_options(name, libva_include=None):
             "-I" + str(ROOT / "kernel/gem"),
         ]
     if name == "overlay-plane":
-        # The test includes poulsback_overlay.c; its kernel and DRM headers resolve to CPU
-        # stand-ins. The kernel file builds under Kbuild's dialect and warnings: empty
-        # initializers, arithmetic on void __iomem pointers, callback parameters it does not
+        # The test includes poulsback_overlay.c and poulsback_island.c; their kernel and DRM
+        # headers resolve to CPU stand-ins. They build under Kbuild's dialect and warnings: empty
+        # initializers, arithmetic on void __iomem pointers, callback parameters they do not
         # use, u64 property values stored in narrower fields.
         return [
             "-std=gnu11",
@@ -595,19 +519,15 @@ def component_options(name, libva_include=None):
             "-I" + str(ROOT / "tests/kernel/cpu-mocks"),
             "-I" + str(ROOT / "tests/kernel/compat-mocks"),
         ]
-    if name == "page-pools":
-        # The kernel halves of both files, built as Kbuild builds them; their kernel headers
-        # resolve to CPU stand-ins, which the test defines once for both. Kbuild's dialect and
-        # warnings: empty initializers, callback parameters they do not use, narrowing arithmetic,
-        # a 64-bit bound on i386's unsigned long.
+    if name in ("colour", "wcpool", "page-pools"):
+        # Both page pools; their kernel headers resolve to CPU stand-ins over one model of the
+        # kernel. page-pools links the two files; colour's test includes the first and wcpool's
+        # both, for the static core. Kbuild's dialect and warnings: an empty initializer and
+        # callback parameters they do not use.
         return [
             "-std=gnu11",
-            "-D__KERNEL__",
             "-Wno-pedantic",
             "-Wno-unused-parameter",
-            "-Wno-conversion",
-            "-Wno-sign-conversion",
-            "-Wno-type-limits",
             "-I" + str(ROOT / "tests/kernel/pool-mocks"),
             "-I" + str(ROOT / "tests/kernel/compat-mocks"),
         ]
@@ -620,8 +540,6 @@ def component_options(name, libva_include=None):
     if name == "vm":
         # The test includes poulsback_vm.c; its kernel headers resolve to CPU stand-ins.
         return ["-pthread", "-I" + str(ROOT / "tests/kernel/vm-mocks")]
-    if name == "colour":
-        return ["-I" + str(ROOT / "kernel/memory")]
     if name == "context":
         # As scene, with the context suite's stand-ins (device, file, ids,
         # scheduler entities) ahead of the vm suite's. The kernel file builds
@@ -744,17 +662,8 @@ def component_options(name, libva_include=None):
 
 def component_link_options(name):
     return [
-        *(
-            ["-Wl,--wrap=calloc"]
-            if name
-            in (
-                "depth-window-mesh",
-                "depth-cube-mesh",
-            )
-            else []
-        ),
-        # The golden test's encoder refusals (tests/unit/test_sgx535_window_programs.c).
-        *(["-Wl,--wrap=sgx535_use_append"] if name == "window-programs" else []),
+        # The encoder refusals of tests/unit/test_sgx535_window_programs.c and test_sgx535_scene.c.
+        *(["-Wl,--wrap=sgx535_use_append"] if name in ("raster-scene", "window-programs") else []),
         *(
             ["-lm"]
             if name in ("fs-backend", "overlay-plane", "overlay-regs", "use-encode", "vertex")
@@ -1301,8 +1210,6 @@ def build(args, output, compiler):
         )
     source_inputs.update((ROOT / "tests/unit").glob("test_*.c"))
     # Data and references the suites read when they run.
-    if "depth-cube-mesh" in selected:
-        source_inputs.add(ROOT / "tests/project/depth_cube_reference.py")
     if "msvdx-proto" in selected:
         # The suites read the vectors relative to ROOT, the runner's directory.
         source_inputs.update((ROOT / "tests/vectors/msvdx-video").glob("*.txt"))
@@ -1464,26 +1371,7 @@ def build(args, output, compiler):
                     {"component": name, "flavor": flavor, **abi}
                 )
                 pending_binary.replace(binary)
-                if name == "depth-cube-mesh":
-                    corpus = run_dir / f"{name}-{flavor}-cases"
-                    corpus.mkdir()
-                    run([str(binary), str(corpus)], f"{name}-{flavor}-test", "test")
-                    run(
-                        [
-                            sys.executable,
-                            "-I",
-                            "-B",
-                            str(ROOT / "tests/project/depth_cube_reference.py"),
-                            "--corpus",
-                            str(corpus),
-                            "--output",
-                            str(run_dir / f"{name}-{flavor}-oracle"),
-                        ],
-                        f"{name}-{flavor}-oracle",
-                        "oracle",
-                    )
-                else:
-                    run([str(binary)], f"{name}-{flavor}-test", "test")
+                run([str(binary)], f"{name}-{flavor}-test", "test")
         if graph is not None:
             graph.verify_inputs()
         report["object_compiles"] = sum(not row["reused"] for row in report["objects"])

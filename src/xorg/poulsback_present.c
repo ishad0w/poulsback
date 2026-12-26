@@ -5,6 +5,7 @@
  * (docs/internals/xorg.md#present-and-display-release). A vblank record is found by the serial its
  * event carries, so an event of an aborted record or a closed screen finds none. */
 #include "poulsback_drv.h"
+#include "dix.h"
 #include "present.h"
 #include "xf86Crtc.h"
 #include <X11/extensions/dpmsconst.h>
@@ -199,7 +200,7 @@ static void orphan_drop(struct poulsback *pb)
     if (pb->flip.orphan && !orphan_shown(pb)) {
         PixmapPtr orphan = pb->flip.orphan;
         pb->flip.orphan = NULL;
-        orphan->drawable.pScreen->DestroyPixmap(orphan);
+        dixDestroyPixmap(orphan, 0);
     }
 }
 
@@ -213,6 +214,19 @@ static Bool all_home(struct poulsback *pb)
             return FALSE;
     }
     return TRUE;
+}
+
+/* Present's flip or unflip EVENT_ID is done, and the pixmap it replaced loses the driver's
+ * reference before Present drops its own in the notification, so the last drop stays the server's.
+ * The notification can flip or unflip again. */
+static void flip_done(struct poulsback *pb, uint64_t event_id, uint64_t ust, uint64_t msc)
+{
+    PixmapPtr replaced = pb->flip.held;
+    pb->flip.held = pb->flip.next;
+    pb->flip.next = NULL;
+    if (replaced)
+        dixDestroyPixmap(replaced, 0);
+    present_event_notify(event_id, ust, msc);
 }
 
 /* No pipe of the group is pending. An unflip's event waits while a CRTC still shows the client's
@@ -229,7 +243,7 @@ static void group_end(struct poulsback *pb)
             ust = msc = 0;
             get_ust_msc(ref->randr_crtc, &ust, &msc);
         }
-        present_event_notify(pb->flip.event_id, ust, msc);
+        flip_done(pb, pb->flip.event_id, ust, msc);
     }
 }
 
@@ -339,6 +353,8 @@ static Bool flip(RRCrtcPtr rrcrtc, uint64_t event_id, uint64_t target_msc, Pixma
     if (!pb->flip.pending)
         return FALSE;
     pb->flip.notify = TRUE;
+    pb->flip.next = pixmap;
+    pixmap->refcnt++;
     pb->flips++;
     return TRUE;
 }
@@ -415,7 +431,7 @@ static void unflip(ScreenPtr screen, uint64_t event_id)
             ref = config->crtc[i];
     if (ref)
         get_ust_msc(ref->randr_crtc, &ust, &msc);
-    present_event_notify(event_id, ust, msc);
+    flip_done(pb, event_id, ust, msc);
 }
 
 static present_screen_info_rec present_info = {
@@ -535,12 +551,12 @@ void poulsback_present_close_screen(struct poulsback *pb)
             "rejected:%s\n",
             POULSBACK_NAME, pb->flips, pb->unflips, pb->flips_refused, pb->flip_checks, rejected);
     RemoveNotifyFd(pb->fd);
-    /* No group outlives its generation, or a later one's mode set would wait for it. An orphan's
-     * pixmap cannot be destroyed here, since X has freed EXA's privates; its handle is closed with
-     * the generation's. */
+    /* No group outlives its generation, or a later one's mode set would wait for it. Its pixmaps
+     * cannot be destroyed here, since X has freed EXA's privates: CloseScreen releases their
+     * BOs. */
     pb->flip.pending = pb->flip.back = 0;
     pb->flip.notify = pb->flip.unflip = FALSE;
-    pb->flip.orphan = NULL;
+    pb->flip.orphan = pb->flip.next = pb->flip.held = NULL;
     xorg_list_for_each_entry_safe(v, next, &pb->vblanks, link)
     {
         xorg_list_del(&v->link);

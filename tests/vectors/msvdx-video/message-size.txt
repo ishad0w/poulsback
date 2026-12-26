@@ -196,7 +196,7 @@ size id=0xbe => bytes=0
 size id=0xbf => bytes=0
 size id=0xc0 => bytes=12
 size id=0xc1 => bytes=0
-size id=0xc2 => bytes=8
+size id=0xc2 => bytes=0
 size id=0xc3 => bytes=0
 size id=0xc4 => bytes=0
 size id=0xc5 => bytes=12

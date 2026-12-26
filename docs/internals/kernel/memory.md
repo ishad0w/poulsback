@@ -546,11 +546,15 @@ Limits:
 - Its pages exist only while pinned, so every device attach is refused (`-EOPNOTSUPP`)
   and it has no kernel `vmap`.
 - Both its dumb map offset and its dma-buf map go through gma500's own GEM `mmap`, which
-  takes only a shared map of the whole object. A dma-buf map works at page offset 0
-  only, with or without a dumb map offset. A copy-on-write map or a dma-buf map at
+  takes only a shared map from the object's first page. A dma-buf map works at page offset 0
+  only, with or without a `MAP_DUMB` call before it. A copy-on-write map or a dma-buf map at
   another offset is refused with `-EINVAL` (counted).
+- A client may unmap or reprotect a part of its map: each address keeps its page, because the
+  fault counts pages from the object's fake offset. The export makes that offset, so it never
+  changes under a dma-buf map.
 - A stolen-backed gma500 object (the console's) refuses export before any dma-buf or fd
-  exists.
+  exists. The display's master can still map the console through its handle (`GETFB`, then
+  `MAP_DUMB`).
 
 The dma-buf holds a GEM reference, a device reference and a module reference until its
 release; display pins and HOLD stay with the object. Existing Linux VMAs are not revoked
@@ -633,7 +637,7 @@ is chosen:
 - glReadPixels of depth or stencil reads the WC depth plane per pixel and is never staged; the
   first CPU map of a tiled depth plane detiles the whole plane.
 - The kernel copies a cursor image (16 KiB) out of its WC BO with `rep movsl` on each cursor
-  change, about 0.5 to 0.7 ms on the Z5xx ([display](display.md)).
+  change, mode set and ACTIVE 1, about 0.5 to 0.7 ms on the Z5xx ([display](display.md)).
 - 180-degree rotation through the shadow front (Poulsbo, or pipe B) where the 2D core does not turn
   it (an older module, a refused job), the Xv read-back after a paused overlay moves, fb's drawing
   of a refused 2D job, the scanout debugfs dumps and `/dev/fb0` (mapped uncached by gma500) read
@@ -650,16 +654,16 @@ off, so the console redraws text when it scrolls.
 
 ### gma500's default directory
 
-SGX context 0 (gma500's default directory) stays empty: gma500 allocates it zero-filled
-and the patch leaves it no writer. The patch flushes the page from the CPU cache once after
+SGX context 0 (gma500's default directory) stays empty: gma500 allocates one zero-filled
+page for it and nothing writes it later. The page is flushed from the CPU cache once after
 the fill, as the BIF reads directories without snooping. Before installing it, boot reads the raw
 core and revision and leaves the display unbound on any other SGX.
 
-The patch deletes gma500's default-directory insert and remove functions, so display
-objects and stolen memory are reachable only through the display GTT. It also deletes
-gma500's unused MMU flush entry. The remaining gma500 MMU entry points (context switch,
-directory free, driver init and takedown) run inside the epoch's foreign transaction
-([wrappers](../../../kernel/integration/poulsback_foreign_mmu.inc)).
+gma500's default directory has no insert or remove function, so display objects and stolen
+memory are reachable only through the display GTT. gma500's MMU code writes two SGX registers:
+context 0's directory base and `BIF_CTRL`. It does so at load, after an SGX power-up or reset
+(`psb_sgx_bases`) and at unload, outside the epoch's foreign transactions, which cover the
+display's registers and the GTT.
 
 ### The source epoch
 
@@ -679,7 +683,7 @@ Each display GTT store group checks the source binding and loss under the source
 So after a failed system sleep the display goes on only with framebuffers already pinned
 or in stolen memory. [Display lifetime](display.md#typed-display-lifetime-foundation).
 
-A foreign MMU transaction has no generic finalization check. Client BO mappings use the
+A foreign transaction has no generic finalization check. Client BO mappings use the
 per-file VM above.
 
 ### Engine claim admission

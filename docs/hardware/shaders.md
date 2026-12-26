@@ -314,7 +314,7 @@ A texture request reaches the USE in one of two ways:
   and uses a separate wait.
 
 [Pixel PDS construction](../../src/raster/sgx535_pixel_pds.c),
-[varying packet fixture](../../tests/unit/test_sgx535_varying_packet.c) and
+[scene fixture](../../tests/unit/test_sgx535_scene.c) and
 [interpolation boundary](../re/findings/interpolation-pack-contract.md)
 
 ### Coordinate sizes

@@ -31,6 +31,8 @@ _Static_assert(offsetof(struct poulsback_mk_scratch_page, chain_q_head) == 48U *
 		       offsetof(struct poulsback_mk_scratch_page, chain_result) == 66U * 4U &&
 		       offsetof(struct poulsback_mk_scratch_page, chain_run_flags) == 77U * 4U,
 	       "mk chain scratch words as resident-main.use");
+_Static_assert(POULSBACK_MK_CHAIN_HEAD_QUADS + POULSBACK_MK_JOB_MAX_QUADS <= POULSBACK_MK_ACT_MAX,
+	       "a chained job fits one action slot");
 /* The image's PDS addresses (tools/check-mk.py) are in the page the layout maps there. */
 _Static_assert(POULSBACK_MK_PDS_SECONDARY_VA == POULSBACK_MK_PDS_VA,
 	       "MK image PDS base differs from the layout's PDS page");
@@ -438,10 +440,8 @@ int poulsback_mk_enqueue_twod(struct poulsback_mk *state, bool engine_ready, con
 		clflush_cache_range(buf, count * sizeof(u32));
 		ret = mk_ring_kick_locked(state, ctrl, POULSBACK_MK_CMD_TWOD_STREAM,
 					  POULSBACK_MK_FLAG_SLOT(slot), ops, count, false, NULL);
-		if (!ret) {
+		if (!ret)
 			state->twod_submitted++;
-			state->cmds++;
-		}
 	}
 	mutex_unlock(&state->lock);
 	return ret;
@@ -479,48 +479,28 @@ static int mk_act_commit_locked(struct poulsback_mk *state, struct poulsback_mk_
 	clflush_cache_range(quads, total_q * sizeof(*quads));
 	ret = mk_ring_kick_locked(state, ctrl, opcode, POULSBACK_MK_FLAG_SLOT(slot), arg0, arg1,
 				  true, NULL);
-	if (!ret) {
+	if (!ret)
 		state->act_submitted++;
-		state->cmds++;
-	}
 	return ret;
 }
 
 int poulsback_mk_enqueue_ta3d(struct poulsback_mk *state, bool engine_ready,
-			      const struct poulsback_job *job, u32 raster_dpm_id,
-			      u32 host_enable_restore)
+			      const struct poulsback_job *job, u32 raster_dpm_id)
 {
 	struct poulsback_mk_ctrl_page *ctrl;
 	struct poulsback_mk_quad *quads;
-	u32 slot = 0, ta_q = 0, r3d_q = 0, dpm_idx = 0, host_idx = 0, total_q;
+	const u32 total_q = job->mk_ta_quads + job->mk_r3d_quads;
+	u32 slot = 0;
 	int ret;
 
-	if (!job->ta_count || !job->raster_count)
-		return -EINVAL;
 	mutex_lock(&state->lock);
 	ret = mk_act_begin_locked(state, engine_ready, &ctrl, &slot, &quads);
 	if (ret)
 		goto unlock;
-	if (job->mk_quads && job->mk_ta_quads && job->mk_r3d_quads) {
-		ta_q = job->mk_ta_quads;
-		r3d_q = job->mk_r3d_quads;
-		dpm_idx = job->mk_dpm_word_idx;
-		host_idx = job->mk_host_en_word_idx;
-		total_q = ta_q + r3d_q;
-		memcpy(quads, job->mk_quads, total_q * sizeof(*quads));
-	} else {
-		if (poulsback_mk_prebake_ta3d(quads, POULSBACK_MK_ACT_MAX, job->ta, job->ta_count,
-					      job->raster, job->raster_count, job->query_mask,
-					      &ta_q, &r3d_q, &dpm_idx, &host_idx)) {
-			ret = -EINVAL;
-			goto unlock;
-		}
-		total_q = ta_q + r3d_q;
-	}
-	((u32 *)quads)[dpm_idx] = raster_dpm_id;
-	((u32 *)quads)[host_idx] = host_enable_restore;
+	memcpy(quads, job->mk_quads, total_q * sizeof(*quads));
+	((u32 *)quads)[job->mk_dpm_word_idx] = raster_dpm_id;
 	ret = mk_act_commit_locked(state, ctrl, quads, total_q, POULSBACK_MK_CMD_EXEC_TA3D, slot,
-				   ta_q, r3d_q);
+				   job->mk_ta_quads, job->mk_r3d_quads);
 unlock:
 	mutex_unlock(&state->lock);
 	return ret;
@@ -528,42 +508,25 @@ unlock:
 
 int poulsback_mk_enqueue_pipe_ta3d(struct poulsback_mk *state, bool engine_ready,
 				   const struct poulsback_job *job, u32 raster_dpm_id,
-				   u32 host_enable_restore, u32 expect_r3d_seq)
+				   u32 expect_r3d_seq)
 {
 	struct poulsback_mk_ctrl_page *ctrl;
 	struct poulsback_mk_quad *quads;
-	const struct sgx535_engine121_action *kick;
-	u32 slot = 0, ta_q, r3d_q, dpm_off, host_off;
+	/* The last quad of Phase 1 arms TA finished and kicks the TA: all of it that is not the host's. */
+	const u32 first = job->mk_ta_quads - 1U, count = 1U + job->mk_r3d_quads;
+	u32 slot = 0;
 	int ret;
 
-	if (!expect_r3d_seq || !job->ta_count || !job->mk_quads || !job->mk_ta_quads ||
-	    !job->mk_r3d_quads)
+	if (!expect_r3d_seq)
 		return -EINVAL;
-	kick = &job->ta[job->ta_count - 1U];
-	if (kick->kind != SGX535_ENGINE121_WRITE || (kick->offset & 3U))
-		return -EINVAL;
-	ta_q = job->mk_ta_quads;
-	r3d_q = job->mk_r3d_quads;
-	if (1U + r3d_q > POULSBACK_MK_ACT_MAX || job->mk_dpm_word_idx < ta_q * 4U ||
-	    job->mk_host_en_word_idx < ta_q * 4U)
-		return -EINVAL;
-	dpm_off = job->mk_dpm_word_idx - ta_q * 4U;
-	host_off = job->mk_host_en_word_idx - ta_q * 4U;
 	mutex_lock(&state->lock);
 	ret = mk_act_begin_locked(state, engine_ready, &ctrl, &slot, &quads);
 	if (ret)
 		goto unlock;
-	quads[0] = (struct poulsback_mk_quad){
-		(POULSBACK_MK_REG_EVENT_PDS_ENABLE >> 2) & 0x3fffU,
-		POULSBACK_MK_PDS_ENABLE_TA3D,
-		(kick->offset >> 2) & 0x3fffU,
-		kick->value,
-	};
-	memcpy(&quads[1], &job->mk_quads[ta_q], r3d_q * sizeof(*quads));
-	((u32 *)&quads[1])[dpm_off] = raster_dpm_id;
-	((u32 *)&quads[1])[host_off] = host_enable_restore;
-	ret = mk_act_commit_locked(state, ctrl, quads, 1U + r3d_q, POULSBACK_MK_CMD_ARM_NEXT_3D,
-				   slot, r3d_q, expect_r3d_seq);
+	memcpy(quads, &job->mk_quads[first], count * sizeof(*quads));
+	((u32 *)quads)[job->mk_dpm_word_idx - first * 4U] = raster_dpm_id;
+	ret = mk_act_commit_locked(state, ctrl, quads, count, POULSBACK_MK_CMD_ARM_NEXT_3D, slot,
+				   job->mk_r3d_quads, expect_r3d_seq);
 unlock:
 	mutex_unlock(&state->lock);
 	return ret;
@@ -639,7 +602,7 @@ void poulsback_mk_chain_cancel_locked(struct poulsback_mk *state)
 int poulsback_mk_enqueue_chain_ta3d(struct poulsback_mk *state, bool engine_ready,
 				    const struct poulsback_job *job,
 				    const struct poulsback_mk_quad *head, u32 raster_dpm_id,
-				    u32 host_enable_restore, u32 wait_r3d_seq, u32 id)
+				    u32 wait_r3d_seq, u32 id)
 {
 	const u32 h = POULSBACK_MK_CHAIN_HEAD_QUADS;
 	struct poulsback_mk_ctrl_page *ctrl;
@@ -647,8 +610,6 @@ int poulsback_mk_enqueue_chain_ta3d(struct poulsback_mk *state, bool engine_read
 	u32 slot = 0, ta_q = job->mk_ta_quads, r3d_q = job->mk_r3d_quads, flags;
 	int ret;
 
-	if (!job->mk_quads || !ta_q || !r3d_q || h + ta_q + r3d_q > POULSBACK_MK_ACT_MAX)
-		return -EINVAL;
 	mutex_lock(&state->lock);
 	ret = mk_act_begin_locked(state, engine_ready, &ctrl, &slot, &quads);
 	if (ret)
@@ -659,14 +620,11 @@ int poulsback_mk_enqueue_chain_ta3d(struct poulsback_mk *state, bool engine_read
 	memcpy(quads, head, h * sizeof(*quads));
 	memcpy(&quads[h], job->mk_quads, (ta_q + r3d_q) * sizeof(*quads));
 	((u32 *)&quads[h])[job->mk_dpm_word_idx] = raster_dpm_id;
-	((u32 *)&quads[h])[job->mk_host_en_word_idx] = host_enable_restore;
 	clflush_cache_range(quads, (h + ta_q + r3d_q) * sizeof(*quads));
 	ret = mk_ring_kick_locked(state, ctrl, POULSBACK_MK_CMD_CHAIN_TA3D, flags,
 				  (h + ta_q) | r3d_q << 16, wait_r3d_seq, false, NULL);
-	if (!ret) {
+	if (!ret)
 		state->act_submitted++;
-		state->cmds++;
-	}
 unlock:
 	mutex_unlock(&state->lock);
 	return ret;
@@ -694,11 +652,10 @@ int poulsback_mk_exec_spm_segment(struct poulsback_mk *state, bool engine_ready,
 
 		clflush_cache_range(quads, p.count * sizeof(*quads));
 		ret = mk_ring_kick_locked(state, ctrl, POULSBACK_MK_CMD_EXEC_ACTIONS,
-					  POULSBACK_MK_FLAG_IRQ | POULSBACK_MK_FLAG_SLOT(slot),
-					  state->cmds + 1U, p.count, false, &target);
+					  POULSBACK_MK_FLAG_IRQ | POULSBACK_MK_FLAG_SLOT(slot), 0U,
+					  p.count, false, &target);
 		if (!ret) {
 			state->act_submitted++;
-			state->cmds++;
 			if (!wait_event_timeout(state->wait,
 						READ_ONCE(ctrl->ring.read_idx) == target,
 						msecs_to_jiffies(POULSBACK_MK_TIMEOUT_MS))) {
@@ -733,8 +690,8 @@ void poulsback_mk_show(struct seq_file *m, struct poulsback_mk *state)
 		"chain_started %u chain_late %u chain_decl_busy %u chain_decl_state %u "
 		"chain_decl_cancel %u chain_dropped %u chain_irq_skipped %u chain_run %08x "
 		"chain_armed %u chain_cancels %u chain_no_oom %u chain_no_split %u chain_no_query %u "
-		"chain_no_2d %u chain_no_dep %u chain_no_big %u chain_no_root %u chain_no_vm %u "
-		"chain_no_full %u chain_no_size %u chain_no_send %u chain_no_gpu %u chain_no_busy %u "
+		"chain_no_2d %u chain_no_dep %u chain_no_root %u chain_no_vm %u "
+		"chain_no_full %u chain_no_send %u chain_no_gpu %u chain_no_busy %u "
 		"chain_fence_late %u chain_fence_late_max %u\n",
 		(u32)state->enabled, (u32)state->ready, state->kicker,
 		ctrl ? READ_ONCE(ctrl->ring.write_idx) : 0U,
@@ -749,11 +706,9 @@ void poulsback_mk_show(struct seq_file *m, struct poulsback_mk *state)
 		state->chain_no[POULSBACK_MK_CHAIN_NO_QUERY],
 		state->chain_no[POULSBACK_MK_CHAIN_NO_2D],
 		state->chain_no[POULSBACK_MK_CHAIN_NO_DEP],
-		state->chain_no[POULSBACK_MK_CHAIN_NO_BIG],
 		state->chain_no[POULSBACK_MK_CHAIN_NO_ROOT],
 		state->chain_no[POULSBACK_MK_CHAIN_NO_VM],
 		state->chain_no[POULSBACK_MK_CHAIN_NO_FULL],
-		state->chain_no[POULSBACK_MK_CHAIN_NO_SIZE],
 		state->chain_no[POULSBACK_MK_CHAIN_NO_SEND],
 		state->chain_no[POULSBACK_MK_CHAIN_NO_GPU],
 		state->chain_no[POULSBACK_MK_CHAIN_NO_BUSY], state->chain_fence_late,

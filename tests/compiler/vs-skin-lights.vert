@@ -4,7 +4,7 @@
 
 // vs-skin.vert and vs-lights.vert in one program: a large matrix array no branch reads beside the
 // small one that ends the loop.
-// vertex-instructions-at-most 565
+// vertex-instructions-at-most 552
 uniform mat4 bone[48];
 uniform vec4 light_kind[8]; // x: which light, or the list's end; y: its reach; z: its cone
 uniform vec4 light_place[8];

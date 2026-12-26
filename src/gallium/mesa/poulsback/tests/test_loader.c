@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <xf86drm.h>
 
 static drmVersion fixture;
@@ -55,7 +56,7 @@ int poulsback_resource_domain_create(struct pipe_screen *screen, int fd,
 int poulsback_resource_domain_error(struct poulsback_resource_domain *domain)
 {
     (void)domain;
-    return 0;
+    return -EBUSY;
 }
 
 int poulsback_resource_domain_destroy(struct poulsback_resource_domain *domain)
@@ -78,6 +79,7 @@ bool poulsback_resource_buffer_counts(struct pipe_screen *screen, struct poulsba
 /* The flags the published screen's context_create passes on, once main allows a call: the
  * loader's construction itself creates no context. */
 static bool context_allowed;
+static int context_error;
 static unsigned context_flags;
 struct pipe_context *poulsback_context_create(struct pipe_screen *screen, void *private,
                                               unsigned flags)
@@ -86,6 +88,10 @@ struct pipe_context *poulsback_context_create(struct pipe_screen *screen, void *
     (void)private;
     assert(context_allowed && "loader construction must not create a context");
     context_flags = flags;
+    if (context_error) {
+        errno = context_error;
+        return NULL;
+    }
     return (struct pipe_context *)&context_flags;
 }
 
@@ -662,6 +668,24 @@ int main(void)
                (struct pipe_context *)&context_flags &&
            context_flags ==
                (PIPE_CONTEXT_ROBUST_BUFFER_ACCESS | PIPE_CONTEXT_LOSE_CONTEXT_ON_RESET));
+    /* a refused one is reported with its own error, the screen's first resource error beside it */
+    {
+        char said[256] = "";
+        FILE *file = tmpfile();
+        fflush(stderr);
+        const int saved = dup(STDERR_FILENO);
+        assert(file && saved >= 0 && dup2(fileno(file), STDERR_FILENO) >= 0);
+        context_error = ENOSPC;
+        const bool made = screen->context_create(screen, NULL, 0) != NULL;
+        context_error = 0;
+        fflush(stderr);
+        dup2(saved, STDERR_FILENO);
+        close(saved);
+        rewind(file);
+        assert(!made && fgets(said, sizeof(said), file) && strstr(said, "failed; error -28 (") &&
+               strstr(said, "resource error -16)"));
+        fclose(file);
+    }
     context_allowed = false;
     /* st lowers two-sided colour into the fragment program */
     assert(!screen->caps.two_sided_color);

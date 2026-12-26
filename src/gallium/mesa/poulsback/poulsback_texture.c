@@ -99,12 +99,7 @@ bool poulsback_texture_depth_capture(const struct pipe_resource *t,
         format = POULSBACK_DEPTH_CAPTURE_D24X8;
     else
         return false;
-    *out = (struct poulsback_depth_capture_description){POULSBACK_DEPTH_CAPTURE_VERSION,
-                                                        format,
-                                                        t->width0,
-                                                        t->height0,
-                                                        t->nr_samples,
-                                                        t->nr_storage_samples};
+    *out = (struct poulsback_depth_capture_description){format, t->width0, t->height0};
     return true;
 }
 bool poulsback_texture_one_level(const struct pipe_resource *t)
@@ -160,6 +155,13 @@ void poulsback_texture_query_modifiers(struct pipe_screen *screen, enum pipe_for
             external_only[0] = yuv;
     }
 }
+bool poulsback_texture_import_rgb16(enum pipe_format format)
+{
+    return format == PIPE_FORMAT_B5G6R5_UNORM || format == PIPE_FORMAT_B5G5R5A1_UNORM ||
+           format == PIPE_FORMAT_B4G4R4A4_UNORM;
+}
+/* Mesa asks this before it imports a dma-buf, so it takes more than the list above: a 16-bit form
+ * named there would make a window of it one with modifiers. */
 bool poulsback_texture_modifier_supported(struct pipe_screen *screen, uint64_t modifier,
                                           enum pipe_format format, bool *external_only)
 {
@@ -169,7 +171,8 @@ bool poulsback_texture_modifier_supported(struct pipe_screen *screen, uint64_t m
     poulsback_texture_query_modifiers(screen, format, 1, &linear, &external, &count);
     if (external_only)
         *external_only = count && external;
-    return count && modifier == linear;
+    return modifier == POULSBACK_IMAGE_MOD_LINEAR &&
+           (count || poulsback_texture_import_rgb16(format));
 }
 int poulsback_texture_view(const struct sgx535_texture_layout *texture,
                            const struct poulsback_image_info *linear, enum pipe_format format,
@@ -739,7 +742,8 @@ int poulsback_texture_pot_level(const struct sgx535_texture_layout *src_layout,
     const uint32_t dh = minify(dst_layout->height, dst_level);
 
     const struct pipe_box src_box = {.width = (int)sw, .height = (int)sh, .depth = 1};
-    unsigned src_stride = 0, src_layer = 0;
+    unsigned src_stride = 0;
+    uintptr_t src_layer = 0;
     uint8_t *src = poulsback_texture_staging(src_layout, src_storage, src_level, &src_box, true,
                                              &src_stride, &src_layer, NULL, 0);
     if (!src)

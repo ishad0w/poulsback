@@ -8,6 +8,7 @@
 #include "../../include/uapi/poulsback/poulsback_bo_uapi.h"
 #include "xf86_OSproc.h"
 #include "xf86platformBus.h"
+#include "dix.h"
 #include "dri2.h"
 #include "xf86Crtc.h"
 #include "xf86Modes.h"
@@ -366,7 +367,7 @@ static PixmapPtr dri3_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds, const int
     priv = pixmap ? exaGetPixmapDriverPrivate(pixmap) : NULL;
     if (!priv) {
         if (pixmap)
-            screen->DestroyPixmap(pixmap);
+            dixDestroyPixmap(pixmap, 0);
         munmap(map, (size_t)size);
         poulsback_handles_release(&pb->handles, handle);
         return NULL;
@@ -386,7 +387,7 @@ static PixmapPtr dri3_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds, const int
                 strerror(errno));
     if (priv->fd < 0 ||
         !screen->ModifyPixmapHeader(pixmap, width, height, depth, bpp, (int)strides[0], NULL)) {
-        screen->DestroyPixmap(pixmap);
+        dixDestroyPixmap(pixmap, 0);
         return NULL;
     }
     return pixmap;
@@ -580,6 +581,7 @@ static Bool CloseScreen(ScreenPtr screen)
 {
     ScrnInfoPtr scrn = xf86ScreenToScrn(screen);
     struct poulsback *pb = pb_of(scrn);
+    struct poulsback_pixmap *priv, *next;
     char line[320];
     Bool ret;
     pb->closing = TRUE;
@@ -594,6 +596,9 @@ static Bool CloseScreen(ScreenPtr screen)
         xf86Msg(X_INFO, "%s: the regeneration after the GPU loss keeps the front\n",
                 POULSBACK_NAME);
     } else {
+        /* Only pixmaps of flips whose last event X did not read are left. */
+        xorg_list_for_each_entry_safe(priv, next, &pb->scanouts, scanout)
+            poulsback_pixmap_release_bo(pb, priv);
         poulsback_front_release(pb, &pb->front);
         poulsback_front_release(pb, &pb->kept);
     }

@@ -14,11 +14,10 @@ jobs=$3
 ver=$4
 in_ver=$5
 recipe=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-files=$recipe/../../files
 debpkg="python3 -I -B $recipe/../../tools/debpkg.py"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
-mkdir -p "$out/debs" "$out/sdk/usr"
+mkdir -p "$out/debs"
 
 # XLibre needs presentproto and dri3proto 1.4; Debian 12's x11proto-dev has 1.2.
 # Only then, build against the pinned xorgproto, used at build time only.
@@ -32,59 +31,15 @@ if ! pkg-config --atleast-version=1.4 presentproto dri3proto; then
     own_protocols=yes
 fi
 
-mkdir "$work/server" "$work/input"
-tar -xf "$sources/server.tar.gz" -C "$work/server" --strip-components=1
-meson setup "$work/xl-build" "$work/server" \
-    --prefix=/usr \
-    --libdir=lib \
-    --libexecdir=lib/xorg \
-    -Dmodule_dir=/usr/lib/xorg/modules \
-    -Dxorg=true \
-    -Dxvfb=false \
-    -Dxnest=false \
-    -Dxephyr=false \
-    -Dxfbdev=false \
-    -Dglamor=true \
-    -Ddri2=true \
-    -Ddri3=true \
-    -Dglx=true \
-    -Dudev=true \
-    -Dsystemd_logind=true \
-    -Dsuid_wrapper=false \
-    -Dlegacy_nvidia_padding=false \
-    -Dxcsecurity=true \
-    -Dsha1=libnettle \
-    -Dxkb_dir=/usr/share/X11/xkb \
-    -Dxkb_output_dir=/var/lib/xkb \
+build=$work/build
+sh "$recipe/../../tools/build-xlibre.sh" "$sources" "$build" "$jobs" \
+    --libexecdir=lib/xorg -Dsystemd_logind=true -Dsuid_wrapper=false \
     -Ddefault_font_path="/usr/share/fonts/X11/misc,/usr/share/fonts/X11/100dpi/:unscaled,/usr/share/fonts/X11/75dpi/:unscaled,/usr/share/fonts/X11/Type1,/usr/share/fonts/X11/100dpi,/usr/share/fonts/X11/75dpi,built-ins"
-ninja -C "$work/xl-build" -j "$jobs"
-dest=$work/xl-dest
-DESTDIR="$dest" ninja -C "$work/xl-build" install
-sh "$recipe/../../tools/check-xlibre-abi.sh" "$dest/usr/include/xorg"
-
-# The SDK for the DDX build: headers and relocatable pkg-config files.
-cp -a "$dest/usr/include" "$dest/usr/lib" "$out/sdk/usr/"
-find "$out/sdk/usr/lib" -mindepth 1 -maxdepth 1 ! -name pkgconfig -exec rm -rf {} +
-# pkg-config expands ${pcfiledir}, not this shell.
-# shellcheck disable=SC2016
-sed -i 's|^prefix=/usr$|prefix=${pcfiledir}/../..|' "$out/sdk/usr/lib/pkgconfig/"*.pc
-
-tar -xf "$sources/input_libinput.tar.gz" -C "$work/input" --strip-components=1
-mkdir -p "$work/pc"
-for pc in xlibre-server.pc xorg-server.pc; do
-    sed "s|^prefix=/usr$|prefix=$dest/usr|" "$dest/usr/lib/pkgconfig/$pc" > "$work/pc/$pc"
-done
-PKG_CONFIG_PATH="$work/pc${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" meson setup "$work/in-build" \
-    "$work/input" \
-    --prefix=/usr --libdir=lib \
-    -Dsdkdir=/usr/include/xorg \
-    -Dxorg-module-dir=/usr/lib/xorg/modules/xlibre-25/input \
-    -Dxorg-conf-dir=/usr/share/X11/xorg.conf.d
-DESTDIR="$work/in-dest" ninja -C "$work/in-build" -j "$jobs" install
-
-copyright() {
-    { cat "$files/copyright-xlibre"; sed 's/^/ /; s/^ $/ ./' "$1"; } > "$work/copyright"
-}
+mv "$build/sdk" "$out/sdk"
+dest=$build/server
+# Each package's notices, as the build combined them; debpkg.py puts them in Debian's place.
+server_notices=$dest/usr/share/licenses/xlibre-xserver/copyright
+input_notices=$build/input/usr/share/licenses/xlibre-xf86-input-libinput/copyright
 maintainer="Maintainer: Poulsback <repo@poulsback.in>"
 
 # xserver-xlibre-core: the server and its bundled modules. It provides only the
@@ -120,8 +75,7 @@ Description: XLibre X server - core server
  The XLibre X server (video driver ABI 28, input ABI 26) with its built-in
  modesetting driver. Drivers built for Xorg's ABI 25 do not load into it.
 EOF
-copyright "$work/server/COPYING"
-$debpkg "$root" "$out/debs" --copyright "$work/copyright"
+$debpkg "$root" "$out/debs" --copyright "$server_notices"
 
 # xserver-xlibre-dev needs presentproto/dri3proto 1.4 from the system; Debian 12
 # does not ship them, so the development package exists only where it installs.
@@ -150,13 +104,13 @@ Description: XLibre X server - development files
  Headers and pkg-config files for building drivers against the XLibre
  server's module ABI.
 EOF
-    $debpkg "$droot" "$out/debs" --copyright "$work/copyright"
+    $debpkg "$droot" "$out/debs" --copyright "$server_notices"
 fi
 
 iroot=$work/pkg-input
 mkdir -p "$iroot/DEBIAN" "$iroot/usr"
-cp -a "$work/in-dest/usr/lib" "$work/in-dest/usr/share" "$iroot/usr/"
-rm -rf "$iroot/usr/lib/pkgconfig"
+cp -a "$build/input/usr/lib" "$build/input/usr/share" "$iroot/usr/"
+rm -rf "$iroot/usr/lib/pkgconfig" "$iroot/usr/share/licenses"
 find "$iroot" -name '*.la' -delete
 cat > "$iroot/DEBIAN/control" <<EOF
 Package: xserver-xlibre-input-libinput
@@ -173,5 +127,4 @@ Homepage: https://x11libre.net/
 Description: XLibre X server - libinput input driver
  The libinput input driver built for the XLibre server's input ABI 26.
 EOF
-copyright "$work/input/COPYING"
-$debpkg "$iroot" "$out/debs" --copyright "$work/copyright"
+$debpkg "$iroot" "$out/debs" --copyright "$input_notices"

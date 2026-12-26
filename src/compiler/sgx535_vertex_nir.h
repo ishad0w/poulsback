@@ -15,6 +15,9 @@
 #include "sgx535_loop_budget.h"
 #include <stdbool.h>
 
+/* What the state tracker compiles vertex shaders with before sgx535_nir_vertex_ir takes them. */
+extern const struct nir_shader_compiler_options sgx535_vertex_frontend_options;
+
 #define SGX535_VERTEX_INPUTS 32u
 enum sgx535_vertex_constant_kind {
     SGX535_VERTEX_RESERVED, /* sa0: byte VA of the CB0 copy for memory reads, else zero */
@@ -85,6 +88,9 @@ struct sgx535_vertex_nir_program {
     /* What sgx535_nir_vertex_ir_shorter can improve, set for a refused program too: every indexed
      * uniform became selects as a branch condition reads one; selects took no loop's stride. */
     bool all_selects, unused_strides;
+    /* sgx535_nir_vertex_ir_shorter made the constant tables if-else trees because they do not link
+     * fetched: with LAST it may keep the fetches. Without this flag LAST changes nothing. */
+    bool tables_unlinked;
 };
 struct nir_shader;
 enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *,
@@ -94,12 +100,12 @@ enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *,
 enum sgx535_vertex_status sgx535_nir_vertex_ir_scratch(const struct nir_shader *,
                                                        struct sgx535_vertex_nir_program *out);
 /* The program with selects only where FIRST, which sgx535_nir_vertex_ir made of the same shader,
- * needs them, and with its loops' strides; SCRATCH: its arrays in the scratch area. UNSUPPORTED
- * also when FIRST has nothing to improve. It can be the longer one, and only FIRST is known to link
- * where it does. */
+ * needs them, and with its loops' strides; SCRATCH: its arrays in the scratch area. LAST: constant
+ * tables stay fetched also when only the link's last step takes them so. UNSUPPORTED also when FIRST
+ * has nothing to improve. It can be the longer one, and only FIRST is known to link where it does. */
 enum sgx535_vertex_status
 sgx535_nir_vertex_ir_shorter(const struct nir_shader *,
-                             const struct sgx535_vertex_nir_program *first, bool scratch,
+                             const struct sgx535_vertex_nir_program *first, bool scratch, bool last,
                              struct sgx535_vertex_nir_program *out);
 /* COMPONENTS[i], input I's element: its component count (1..4), F32 dwords from PA 4I unless
  * PACKED. Packed integers are bytes in one dword (BGRA: blue first) or, with SHORT, halves, two to
@@ -130,6 +136,7 @@ sgx535_nir_vertex_ir_shorter(const struct nir_shader *,
 #define SGX535_VERTEX_TWIN 0x2000u
 #define SGX535_VERTEX_CLIP_DIST0 17u /* VARYING_SLOT_CLIP_DIST0; CLIP_DIST1 follows */
 #define SGX535_VERTEX_TCS 10u
+#define SGX535_VERTEX_LINK_TCS (SGX535_VERTEX_TCS + 1u) /* and a draw of points' size, the last */
 struct sgx535_vertex_tc {
     uint16_t location;
     uint8_t components;
@@ -207,15 +214,31 @@ struct sgx535_vertex_sampler {
  * p % 4 of the output CLIP_DIST0 + p / 4; one the program does not write is INVALID. More than
  * SGX535_VERTEX_OUTPUTS dwords in all is UNSUPPORTED. SAMPLERS: the forms by unit; without them a
  * program that reads a texture is UNSUPPORTED. The forms are the driver's own, so only
- * POULSBACK_SELFCHECK finds one out of range. A failed link leaves OUT intact. */
-enum sgx535_vertex_status sgx535_vertex_nir_link_forms(
+ * POULSBACK_SELFCHECK finds one out of range. A failed link leaves OUT intact. LAST: only the
+ * form that reads registers in place, with all temporaries and its order kept, for a draw that no
+ * program of the shader links without LAST (docs/internals/compiler/vertex.md#linking-and-scheduling). */
+enum sgx535_vertex_status sgx535_vertex_nir_link_step(
     const struct sgx535_vertex_nir_program *, const uint8_t components[SGX535_VERTEX_INPUTS],
     const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
-    const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
+    const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS], bool last,
     struct sgx535_vertex_code *out);
+/* Both steps, for a program that has no other. */
+static inline enum sgx535_vertex_status sgx535_vertex_nir_link_forms(
+    const struct sgx535_vertex_nir_program *p, const uint8_t components[SGX535_VERTEX_INPUTS],
+    const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
+    const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
+    struct sgx535_vertex_code *out)
+{
+    const enum sgx535_vertex_status status =
+        sgx535_vertex_nir_link_step(p, components, tc, tc_count, clip_planes, samplers, false, out);
+    return status == SGX535_VERTEX_RANGE
+               ? sgx535_vertex_nir_link_step(p, components, tc, tc_count, clip_planes, samplers,
+                                             true, out)
+               : status;
+}
 /* P's texture reads whose sampler form has EXPAND rewritten into OUT, which links with the same
- * forms. UNSUPPORTED when the program passes SGX535_VERTEX_MAX_INSTRUCTIONS or
- * SGX535_VERTEX_CONSTANTS; OUT is then undefined. */
+ * forms. OUT has no TEXTURE constants of such a sampler. UNSUPPORTED when the program passes
+ * SGX535_VERTEX_MAX_INSTRUCTIONS or SGX535_VERTEX_CONSTANTS; OUT is then undefined. */
 enum sgx535_vertex_status
 sgx535_vertex_nir_texture(const struct sgx535_vertex_nir_program *p,
                           const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],

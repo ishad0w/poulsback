@@ -5,9 +5,10 @@
  * the function's setup and teardown; the hotplug on the GPU's IIR bit 17 before
  * the connector exists, or after its init failed, acknowledged and never
  * probed, and after it queued; pipe B's mode set and
- * DPMS with the output word, the vblank on once the frame counter runs again
- * and audio with the probed sink's ELD; the ELD the codec gets is the one the
- * last probe copied, not connector->eld as a later GETCONNECTOR rewrites it;
+ * DPMS with the order of its pipe, transcoder and plane writes, the output word, the vblank on
+ * once the frame counter runs again and audio with the probed sink's ELD; the ELD
+ * the codec gets is the one the last probe copied, not connector->eld as a later
+ * GETCONNECTOR rewrites it;
  * a sink swapped behind one hotplug edge gets its own ELD, a replug of the same
  * sink rewrites nothing; a mode set whose reset release never
  * went out holds the unit: DPMS on then starts neither the pipe, its plane, its
@@ -71,8 +72,29 @@ u32 mock_reg_read(u32 reg)
         return (f & 0xff) << PIPE_FRAME_LOW_SHIFT;
     return gpu[reg / 4];
 }
+/* The writes to pipe B's, its transcoder's and its plane's registers and the waits for a vblank, in
+ * order. */
+#define VBLANK_WAIT 0xffffffffu
+struct pipe_write {
+    u32 reg, value;
+};
+static struct pipe_write pipe_writes[32];
+static unsigned int pipe_write_count;
+static void pipe_write_add(u32 reg, u32 value)
+{
+    if (pipe_write_count < ARRAY_SIZE(pipe_writes))
+        pipe_writes[pipe_write_count] = (struct pipe_write){reg, value};
+    pipe_write_count++;
+}
+void mock_vblank_wait(void)
+{
+    pipe_write_add(VBLANK_WAIT, 0);
+}
 void mock_reg_write(u32 reg, u32 value)
 {
+    if (reg == PIPEBCONF || reg == PIPEBSRC || reg == DSPBPOS || reg == DSPBCNTR ||
+        reg == DSPBSURF || reg == PCH_PIPEBCONF)
+        pipe_write_add(reg, value);
     if (reg == PIPEBCONF)
         value =
             value & PIPEACONF_ENABLE ? value | PIPEACONF_PIPE_STATE : value & ~PIPEACONF_PIPE_STATE;
@@ -190,10 +212,15 @@ static bool codec_has(const u8 *eld)
 static struct drm_psb_private priv;
 static struct gma_crtc crtc = {.pipe = 1};
 static int bases;
+/* gma500's base: the plane's format, on no pipe yet, and its surface. */
+#define MODEL_FORMAT 0x18000000u
+#define MODEL_SURFACE 0x00780000u
 static int mode_set_base(struct drm_crtc *c, int x, int y, struct drm_framebuffer *old_fb)
 {
     (void)c, (void)x, (void)y, (void)old_fb;
     bases++;
+    mock_reg_write(DSPBCNTR, MODEL_FORMAT);
+    mock_reg_write(DSPBSURF, MODEL_SURFACE);
     return 0;
 }
 static const struct drm_crtc_helper_funcs crtc_funcs = {.mode_set_base = mode_set_base};
@@ -279,7 +306,8 @@ static void probe(struct poulsback_hdmi *hdmi)
     mutex_unlock(&priv.dev.mode_config.mutex);
 }
 
-/* psb_intel_crtc_set_mode's calls on pipe B, then the encoder's DPMS on. */
+/* psb_intel_crtc_set_mode's calls on pipe B, then the encoder's DPMS on. The pipe's DPMS on follows
+ * a refused mode set too, which the commit leaves out: it must light nothing either way. */
 static int mode_set(struct poulsback_hdmi *hdmi)
 {
     struct drm_display_mode mode = mode_720p;
@@ -338,6 +366,59 @@ static void mode_set_under_audio_lock(void)
     hdmi_encoder_mode_set(&hdmi->encoder.base, &mode, &mode);
     CHECK(hdmi->audio_lock.takes == takes + 1 && !hdmi->audio_lock.held);
     CHECK(hdmi->mode.clock == mode.clock && hdmi->video & POULSBACK_HDMI_VIDEO_HSYNC_HIGH);
+    teardown(hdmi);
+}
+
+static bool wrote(const struct pipe_write *want, unsigned int count)
+{
+    bool same = pipe_write_count == count && !memcmp(pipe_writes, want, count * sizeof(*want));
+
+    for (unsigned int i = 0; !same && i < pipe_write_count && i < ARRAY_SIZE(pipe_writes); i++)
+        fprintf(stderr, "pipe write %u: 0x%05x 0x%08x\n", i, pipe_writes[i].reg,
+                pipe_writes[i].value);
+    pipe_write_count = 0;
+    return same;
+}
+/* The mode set gives the plane its base before it binds the plane to pipe B and enables nothing.
+ * DPMS on starts the pipe and its transcoder and waits for a vblank before the plane, off stops the
+ * plane before both; the plane's enable latches with the surface written after it. A pipe without
+ * a framebuffer runs alone. */
+static void pipe_and_plane_order(void)
+{
+    static const u32 bound = MODEL_FORMAT | DISPPLANE_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B;
+    static const struct pipe_write set[] = {{PIPEBSRC, 1279u << 16 | 719u},
+                                            {DSPBPOS, 0},
+                                            {DSPBCNTR, MODEL_FORMAT},
+                                            {DSPBSURF, MODEL_SURFACE},
+                                            {DSPBCNTR, bound}},
+                                   on[] = {{PIPEBCONF, PIPEACONF_ENABLE},
+                                           {PCH_PIPEBCONF, PIPEACONF_ENABLE},
+                                           {VBLANK_WAIT, 0},
+                                           {DSPBCNTR, bound | DISPLAY_PLANE_ENABLE},
+                                           {DSPBSURF, MODEL_SURFACE}},
+                                   off[] = {{DSPBCNTR, bound},
+                                            {DSPBSURF, MODEL_SURFACE},
+                                            {PIPEBCONF, PIPEACONF_PIPE_STATE},
+                                            {PCH_PIPEBCONF, 0}},
+                                   bare_off[] = {{PIPEBCONF, PIPEACONF_PIPE_STATE},
+                                                 {PCH_PIPEBCONF, 0}};
+    struct poulsback_hdmi *hdmi = setup(true);
+    struct drm_display_mode mode = mode_720p;
+
+    pipe_write_count = 0;
+    CHECK(!poulsback_hdmi_crtc_mode_set(&crtc.base, &mode, &mode, 0, 0, NULL));
+    CHECK(wrote(set, ARRAY_SIZE(set)));
+    poulsback_hdmi_crtc_dpms(&crtc.base, DRM_MODE_DPMS_ON);
+    CHECK(wrote(on, ARRAY_SIZE(on)));
+    poulsback_hdmi_crtc_dpms(&crtc.base, DRM_MODE_DPMS_OFF);
+    CHECK(wrote(off, ARRAY_SIZE(off)));
+    mock_plane_shown = false;
+    poulsback_hdmi_crtc_dpms(&crtc.base, DRM_MODE_DPMS_ON);
+    CHECK(wrote(on, 3));
+    poulsback_hdmi_crtc_dpms(&crtc.base, DRM_MODE_DPMS_OFF);
+    CHECK(wrote(bare_off, 2));
+    mock_plane_shown = true;
+    bases = 0;
     teardown(hdmi);
 }
 
@@ -744,6 +825,7 @@ int main(void)
 {
     sink_edid.bytes[0] = 0;
     hotplug_before_output();
+    pipe_and_plane_order();
     mode_set_audio();
     mode_set_under_audio_lock();
     held_unit(1);

@@ -43,7 +43,6 @@ enum sgx535_engine121_status sgx535_spm_te_step_build(uint32_t zls, uint32_t cei
     add(out, SGX535_ENGINE121_WRITE, 0x624, zls + 1u);
     add(out, SGX535_SPM_SET_BITS, 0x218, UINT32_C(0x00400000)); /* complete on terminate */
     add(out, SGX535_SPM_RELOAD, 0x684, 1);
-    add(out, SGX535_ENGINE121_WRITE, 0x69c, 1);
     return SGX535_ENGINE121_OK;
 }
 
@@ -164,17 +163,6 @@ void sgx535_spm_mte_unlink(struct sgx535_spm_mte_unlink *u)
         u->rgn[1] = (u->rgn[1] & UINT32_C(0xffff0000)) | prev;
 }
 
-static int dummy_valid(const struct sgx535_spm_dummy *d)
-{
-    uint32_t load = d->load - d->base, store = d->store - d->base;
-    if ((d->base & 0xfffffu) || d->load < d->base || d->store < d->base || ((load | store) & 15u))
-        return 0;
-    if (load > ADDRESS_LIMIT - SGX535_SPM_DUMMY_BYTES ||
-        store > ADDRESS_LIMIT - SGX535_SPM_DUMMY_BYTES)
-        return 0;
-    return load >= store + SGX535_SPM_DUMMY_BYTES || store >= load + SGX535_SPM_DUMMY_BYTES;
-}
-
 static int kept(uint32_t kind, const struct sgx535_engine121_action *a)
 {
     return kind == SGX535_SPM_RENDER_FINAL || a->kind != SGX535_ENGINE121_WRITE ||
@@ -225,7 +213,7 @@ static void through_mask(struct sgx535_engine121_action *a, size_t n,
         if ((a[i].offset == 0x484 && load) || (a[i].offset == 0x488 && store)) {
             a[i].value = r->mask.depth;
         } else if (stencil && ((a[i].offset == 0x48c && load) || (a[i].offset == 0x490 && store))) {
-            a[i].value = r->mask.stencil | SGX535_SPM_DUMMY_ENABLE;
+            a[i].value = r->mask.stencil | SGX535_SPM_STENCIL_BASE_ENABLE;
         } else if (a[i].offset == 0x480) {
             if (!stencil)
                 v &= ~((load ? SGX535_ZLS_STENCIL_LOAD : 0u) |
@@ -243,17 +231,17 @@ enum sgx535_engine121_status sgx535_spm_render_build(const struct sgx535_spm_ren
     struct sgx535_engine121_action tail[SGX535_ENGINE121_RASTER_ACTIONS];
     enum sgx535_engine121_status status;
     size_t tail_count, i;
-    uint32_t bits = 0, dropped = 0;
+    uint32_t dropped = 0;
     int final;
-    if (!out || !r || (r->client_count && !r->client) || r->planes > 3u)
+    if (!out || !r || (r->client_count && !r->client) || !r->planes || r->planes > 3u)
         return SGX535_ENGINE121_INVALID;
     if (r->kind < SGX535_SPM_RENDER_PARTIAL || r->kind > SGX535_SPM_RENDER_FINAL)
         return SGX535_ENGINE121_INVALID;
     final = r->kind == SGX535_SPM_RENDER_FINAL;
     if (final && !r->done)
         return SGX535_ENGINE121_INVALID;
-    /* At most six writes of ours between the job's writes and the tail. */
-    if (r->client_count > SGX535_SPM_ACTIONS - 6u - SGX535_ENGINE121_RASTER_ACTIONS)
+    /* At most three writes of ours between the job's writes and the tail. */
+    if (r->client_count > SGX535_SPM_ACTIONS - 3u - SGX535_ENGINE121_RASTER_ACTIONS)
         return SGX535_ENGINE121_NO_SPACE;
     for (i = 0; i < r->client_count; i++) {
         if (r->client[i].kind != SGX535_ENGINE121_WRITE)
@@ -261,12 +249,10 @@ enum sgx535_engine121_status sgx535_spm_render_build(const struct sgx535_spm_ren
         if (r->client[i].offset == 0x480 && (r->client[i].value & ZLS_FORMAT) == ZLS_FORMAT_DPM)
             return SGX535_ENGINE121_UNSUPPORTED;
         /* the reload would turn a store format 3 into a load format 3 */
-        if (r->client[i].offset == 0x480 && r->planes && r->done &&
+        if (r->client[i].offset == 0x480 && r->done &&
             (r->client[i].value >> 2 & ZLS_FORMAT) == ZLS_FORMAT_DPM)
             return SGX535_ENGINE121_UNSUPPORTED;
     }
-    if (!r->planes && !dummy_valid(&r->dummy))
-        return SGX535_ENGINE121_RANGE;
     if ((r->mask.depth | r->mask.stencil) & (~(ADDRESS_LIMIT - 1u) | 15u))
         return SGX535_ENGINE121_RANGE;
     if (r->mask.on > 1u || (!r->mask.on && (r->mask.depth | r->mask.stencil)))
@@ -285,22 +271,13 @@ enum sgx535_engine121_status sgx535_spm_render_build(const struct sgx535_spm_ren
     out->count = 0;
     for (i = 0; i < r->client_count; i++)
         out->actions[out->count++] = r->client[i];
-    if (r->planes && r->mask.on)
+    if (r->mask.on)
         through_mask(out->actions, r->client_count, r);
-    else if (r->planes && r->done)
+    else if (r->done)
         reload_from_store(out->actions, r->client_count);
-    if (!r->planes) {
-        add(out, SGX535_ENGINE121_WRITE, 0xcb0, r->dummy.base);
-        add(out, SGX535_ENGINE121_WRITE, 0x48c,
-            (r->dummy.load - r->dummy.base) | SGX535_SPM_DUMMY_ENABLE);
-        add(out, SGX535_ENGINE121_WRITE, 0x490,
-            (r->dummy.store - r->dummy.base) | SGX535_SPM_DUMMY_ENABLE);
-        add(out, SGX535_ENGINE121_WRITE, 0x480, SGX535_ZLS_STENCIL_STORE | SGX535_ZLS_STENCIL_LOAD);
-    } else {
-        /* Render number done of a chain: one more follows it unless it is the final raster. */
-        bits = sgx535_zls_render_bits(r->planes, r->done, r->done + (final ? 1u : 2u), 0);
-        add(out, SGX535_SPM_SET_BITS, 0x480, bits);
-    }
+    /* Render number done of a chain: one more follows it unless it is the final raster. */
+    add(out, SGX535_SPM_SET_BITS, 0x480,
+        sgx535_zls_render_bits(r->planes, r->done, r->done + (final ? 1u : 2u), 0));
     add(out, SGX535_SPM_SET_BITS, 0x414, 0x100); /* PROCESSEMPTY */
     if (r->continuation && r->done)
         add(out, SGX535_ENGINE121_WRITE, 0x4c4, r->continuation);

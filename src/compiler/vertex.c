@@ -3,7 +3,9 @@
 
 /* Vertex program, vertex PDS and SECONDARY PDS words (docs/internals/compiler/vertex.md). */
 #include "poulsback_selfcheck.h"
+#include "sgx535_vertex_dma.h"
 #include "sgx535_vertex_nir.h"
+#include "sgx535_vertex_use.h"
 #include "sgx535_use_encode.h"
 #include <stdbool.h>
 #include <stdlib.h>
@@ -18,7 +20,6 @@ static const struct {
     [SGX535_VERTEX_RSQ] = {SGX535_USE_FRSQ, 1}, [SGX535_VERTEX_LOG] = {SGX535_USE_FLOG, 1},
     [SGX535_VERTEX_EXP] = {SGX535_USE_FEXP, 1}, [SGX535_VERTEX_MOV] = {SGX535_USE_MOV, 1},
     [SGX535_VERTEX_FRC] = {SGX535_USE_FFRC, 2}};
-#define SKIPINV (UINT32_C(1) << 23) /* every instruction's, but a uniform one's */
 static bool unpack_op(unsigned op)
 {
     return op >= SGX535_VERTEX_UNPACK && op < SGX535_VERTEX_SELECT;
@@ -87,7 +88,7 @@ struct encoder {
     uint16_t at[SGX535_VERTEX_MAX_INSTRUCTIONS + 1]; /* each one's first word, then the end */
     bool busy[SGX535_VERTEX_TEMPS];
     bool temp_pressure;
-    const uint8_t *scratch;
+    bool skipinv; /* the current instruction's words carry .skipinv */
     bool target[SGX535_VERTEX_MAX_INSTRUCTIONS + 1]; /* a branch continues here */
     bool any_store, pending; /* local stores: some; possibly unfenced where encoding is */
     uint32_t sampling;       /* 1 + the SAMPLE whose texel has not been waited for, else 0 */
@@ -157,12 +158,11 @@ static struct sgx535_use_operand use_register(unsigned bank, unsigned number)
 {
     return (struct sgx535_use_operand){use_bank[bank], (uint8_t)number, 0};
 }
-/* use_encode.c writes every instruction but the emit. A uniform instruction's words lose .skipinv
- * later. */
+/* use_encode.c writes every instruction but the emit. */
 static bool use(struct encoder *e, struct sgx535_use_instruction in)
 {
     uint32_t w[2];
-    in.skipinv = 1;
+    in.skipinv = e->skipinv;
     return sgx535_use_encode(&in, w) == SGX535_USE_OK && put(e, w[0], w[1]);
 }
 /* S's modifiers are left to its reader. */
@@ -303,12 +303,12 @@ static bool unpack_dword(struct encoder *e, unsigned dst_bank, unsigned dst, str
     if (factor < 0)
         return false;
     struct sgx535_use_instruction immediate = {.opcode = SGX535_USE_LIMM,
-                                               .skipinv = 1,
+                                               .skipinv = e->skipinv,
                                                .dst = {SGX535_USE_R, (uint8_t)factor, 0},
                                                .immediate = UINT32_C(0x47800000)};
     struct sgx535_use_instruction mad = {
         .opcode = SGX535_USE_FMAD,
-        .skipinv = 1,
+        .skipinv = e->skipinv,
         .dst = {normalized ? SGX535_USE_R : use_bank[dst_bank],
                 (uint8_t)(normalized ? (unsigned)low : dst), 0},
         .src = {{SGX535_USE_R, (uint8_t)(fixed ? low : high), 0},
@@ -355,8 +355,8 @@ static bool load4(struct encoder *e, unsigned dst, const struct operand *s)
         return false;
     unsigned addr = (unsigned)scratch;
     uint32_t words[10];
-    bool ok =
-        sgx535_use_fetch4(words, dst, addr, s[0].bank, s[0].number, s[1].number) == SGX535_USE_OK;
+    bool ok = sgx535_use_fetch4(words, dst, addr, s[0].bank, s[0].number, s[1].number,
+                                e->skipinv) == SGX535_USE_OK;
     for (unsigned k = 0; ok && k < 5; k++)
         ok = put(e, words[2u * k], words[2u * k + 1u]);
     e->busy[addr] = false;
@@ -408,7 +408,7 @@ static bool local_prologue(struct encoder *e, unsigned base, unsigned stride)
 static bool local_index(struct encoder *e, unsigned dst, const struct operand *s)
 {
     uint32_t w[4];
-    return sgx535_use_index(w, dst, use_bank[s[0].bank], s[0].number, s[1].number) ==
+    return sgx535_use_index(w, dst, use_bank[s[0].bank], s[0].number, s[1].number, e->skipinv) ==
                SGX535_USE_OK &&
            put_pair(e, w, 2);
 }
@@ -738,6 +738,9 @@ static enum sgx535_vertex_status encode(struct encoder *e,
             !wait_loads(e))
             return SGX535_VERTEX_RANGE;
         e->at[i] = (uint16_t)e->code.instruction_count;
+        /* a uniform instruction's words and its extra moves' run in invalid instances too */
+        e->skipinv = !x->uniform || x->opcode == SGX535_VERTEX_LOCAL_INDEX ||
+                     local_access(x->opcode) || sample_op(x->opcode);
         if (e->target[i]) /* a store may arrive by any edge, a back edge included */
             e->pending = e->any_store;
         if (x->opcode == SGX535_VERTEX_LOCAL_AREA)
@@ -760,12 +763,9 @@ static enum sgx535_vertex_status encode(struct encoder *e,
                 s[0] = s[1];
                 s[1] = t;
             } else {
-                scratch = e->scratch ? e->scratch[i] : temp_get(e);
-                if (scratch < 0 || scratch >= (int)SGX535_VERTEX_TEMPS ||
-                    !mov(e, TEMP, (unsigned)scratch, s[0]))
+                scratch = temp_get(e);
+                if (scratch < 0 || !mov(e, TEMP, (unsigned)scratch, s[0]))
                     return SGX535_VERTEX_RANGE;
-                if (e->code.temps <= (unsigned)scratch)
-                    e->code.temps = (unsigned)scratch + 1u;
                 s[0].bank = TEMP;
                 s[0].number = (unsigned)scratch;
             }
@@ -796,7 +796,7 @@ static enum sgx535_vertex_status encode(struct encoder *e,
         const bool reads_late = x->opcode == SGX535_VERTEX_SELECT || sample_op(x->opcode);
         if (!reads_late)
             release_sources(e, in, i);
-        if (scratch >= 0 && !e->scratch)
+        if (scratch >= 0)
             e->busy[scratch] = false;
         if (x->output >= 0)
             dst = (unsigned)x->output;
@@ -861,10 +861,6 @@ static enum sgx535_vertex_status encode(struct encoder *e,
             release_sources(e, in, i);
         if (defines_value(x) && e->last[i] == i)
             value_release(e, i, x->opcode);
-        if (x->uniform && x->opcode != SGX535_VERTEX_LOCAL_INDEX && !local_access(x->opcode) &&
-            !sample_op(x->opcode)) /* the instruction's extra moves too */
-            for (uint32_t j = e->at[i]; j < e->code.instruction_count; j++)
-                e->code.words[2u * j + 1u] &= ~SKIPINV;
     }
     if (e->sampling && !wait_loads(e))
         return SGX535_VERTEX_RANGE;
@@ -893,19 +889,16 @@ static enum sgx535_vertex_status encode(struct encoder *e,
         return SGX535_VERTEX_RANGE;
     return SGX535_VERTEX_OK;
 }
-static enum sgx535_vertex_status encode_vertex(const struct sgx535_vertex_instruction *in,
-                                               uint32_t count, uint32_t outputs,
-                                               uint32_t temp_limit, bool *pressure,
-                                               struct sgx535_vertex_code *out,
-                                               const uint8_t *scratch)
+enum sgx535_vertex_status sgx535_vertex_encode_within(const struct sgx535_vertex_instruction *in,
+                                                      uint32_t count, uint32_t outputs,
+                                                      uint32_t temp_limit, bool *pressure,
+                                                      struct sgx535_vertex_code *out)
 {
     struct encoder *e;
     enum sgx535_vertex_status status;
     if (!out)
         return SGX535_VERTEX_INVALID;
     e = calloc(1, sizeof(*e)); /* the call's own: contexts may link on several threads */
-    if (e)
-        e->scratch = scratch;
     status = e ? encode(e, in, count, outputs) : SGX535_VERTEX_RANGE;
     bool over_limit = status == SGX535_VERTEX_OK && e->code.temps > temp_limit;
     if (status == SGX535_VERTEX_OK) {
@@ -919,25 +912,17 @@ static enum sgx535_vertex_status encode_vertex(const struct sgx535_vertex_instru
     free(e);
     return status;
 }
-enum sgx535_vertex_status sgx535_vertex_encode(const struct sgx535_vertex_instruction *in,
-                                               uint32_t count, uint32_t outputs,
-                                               struct sgx535_vertex_code *out)
-{
-    return encode_vertex(in, count, outputs, SGX535_VERTEX_TEMPS, NULL, out, NULL);
-}
 
 enum sgx535_vertex_status sgx535_vertex_passthrough(uint32_t outputs,
                                                     struct sgx535_vertex_code *out)
 {
-    struct sgx535_vertex_instruction in[SGX535_VERTEX_OUTPUTS];
-    if (!out || !outputs || outputs > SGX535_VERTEX_OUTPUTS)
+    struct sgx535_vertex_use_projection copy;
+    if (!out || outputs > SGX535_VERTEX_OUTPUTS ||
+        sgx535_vertex_use_project(outputs, &copy) != SGX535_VERTEX_USE_OK)
         return SGX535_VERTEX_INVALID;
-    for (uint32_t i = 0; i < outputs; i++)
-        in[i] = (struct sgx535_vertex_instruction){
-            .opcode = SGX535_VERTEX_MOV,
-            .output = (int8_t)i,
-            .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)i}}};
-    return sgx535_vertex_encode(in, outputs, outputs, out);
+    *out = (struct sgx535_vertex_code){.instruction_count = copy.instruction_count};
+    memcpy(out->words, copy.words, 8u * copy.instruction_count);
+    return SGX535_VERTEX_OK;
 }
 
 void sgx535_vertex_task(uint32_t link, uint32_t temps, bool per_instance, uint32_t task[3])
@@ -962,16 +947,6 @@ static uint32_t movs_doutd(uint32_t pair)
 {
     return UINT32_C(0x07030223) | pair << 18;
 }
-/* A DMA descriptor: DWORDS into registers from FIRST, in lines of at most
- * sixteen (one line: no line fields, as EMGD writes it). */
-static uint32_t descriptor(uint32_t first, uint32_t lines, uint32_t columns)
-{
-    uint32_t d = first << 8 | (columns - 1u);
-    if (lines > 1u)
-        d |= (columns - 1u) << 21 | (lines - 1u) << 4;
-    return d;
-}
-
 enum sgx535_vertex_status sgx535_vertex_pds_build(const struct sgx535_vertex_pds_layout *in,
                                                   struct sgx535_vertex_pds *out)
 {
@@ -1005,7 +980,8 @@ enum sgx535_vertex_status sgx535_vertex_pds_build(const struct sgx535_vertex_pds
      * DOUTU2. */
     for (e = 0; e < n; e++) {
         p.source_word[e] = ds0(2u * e);
-        p.words[ds0(2u * e + 1u)] = descriptor(in->element[e].primary, 1, in->element[e].dwords);
+        p.words[ds0(2u * e + 1u)] = sgx535_vertex_dma_descriptor(
+            in->element[e].primary, 1, in->element[e].dwords, SGX535_VERTEX_DMA_DRAW);
     }
     p.words[ds0(2u * n)] = in->task[0];
     p.words[ds0(2u * n + 1u)] = in->task[1];
@@ -1039,25 +1015,16 @@ enum sgx535_vertex_status sgx535_vertex_secondary_build(uint32_t dwords, const u
                                                         struct sgx535_vertex_secondary *out)
 {
     struct sgx535_vertex_secondary p;
-    uint32_t columns, code;
-    if (!task || !out || !dwords || dwords > SGX535_VERTEX_CONSTANTS)
+    struct sgx535_vertex_dma_plan dma;
+    uint32_t code;
+    if (!task || !out || dwords > SGX535_VERTEX_CONSTANTS ||
+        sgx535_vertex_dma_build(dwords, SGX535_VERTEX_DMA_DRAW, &dma) != SGX535_VERTEX_DMA_OK)
         return SGX535_VERTEX_INVALID;
     memset(&p, 0, sizeof(p));
-    /* Lines of at most sixteen: the largest such divisor with at most sixteen
-     * lines (EMGD: 24 as 2 x 12, 96 as 6 x 16); else whole lines of sixteen
-     * and a second transfer for the rest. */
-    for (columns = dwords < 16u ? dwords : 16u; columns > 1u; columns--)
-        if (!(dwords % columns) && dwords / columns <= 16u)
-            break;
-    if (dwords <= 16u || (columns > 1u && !(dwords % columns))) {
-        p.transfer_count = 1;
-        p.words[ds0(1)] = descriptor(0, dwords / columns, columns);
-    } else {
-        uint32_t lines = dwords / 16u, rest = dwords % 16u;
-        p.transfer_count = 2;
-        p.words[ds0(1)] = descriptor(0, lines, 16);
-        p.words[ds0(3)] = descriptor(lines * 16u, 1, rest);
-        p.source_offset[1] = lines * 64u;
+    p.transfer_count = dma.transfer_count;
+    for (uint32_t t = 0; t < dma.transfer_count; t++) {
+        p.words[ds0(2u * t + 1u)] = dma.transfers[t].descriptor_word;
+        p.source_offset[t] = dma.transfers[t].source_byte_offset;
     }
     p.source_word[0] = ds0(0);
     p.source_word[1] = ds0(2);
@@ -1159,8 +1126,8 @@ struct link_work {
     uint32_t map[SGX535_VERTEX_MAX_INSTRUCTIONS], uses[SGX535_VERTEX_MAX_INSTRUCTIONS];
     bool live[SGX535_VERTEX_MAX_INSTRUCTIONS];
     uint16_t unpacked[SGX535_VERTEX_INPUTS][4];
-    /* The first encode's answer by order (forward) depends on neither the scheduled temporaries'
-     * limit nor the round, so a later round takes it from here. */
+    /* The first encode's answer by order (forward, capped with it) depends on neither the scheduled
+     * temporaries' limit nor the round, so a later round takes it from here. */
     struct link_unscheduled {
         bool done, pressure;
         enum sgx535_vertex_status status;
@@ -1360,13 +1327,13 @@ static enum sgx535_vertex_status encode_linked(struct link_work *w, uint32_t cou
     const uint32_t observed_temps = 11u;
     struct link_unscheduled *u = &w->unscheduled[capped];
     if (!u->done) {
-        u->status =
-            encode_vertex(w->in, count, outputs, capped ? observed_temps : SGX535_VERTEX_TEMPS,
-                          &u->pressure, out, NULL);
+        u->status = sgx535_vertex_encode_within(w->in, count, outputs,
+                                                capped ? observed_temps : SGX535_VERTEX_TEMPS,
+                                                &u->pressure, out);
         u->done = true;
     }
     if (u->pressure && schedule_outputs(w, count))
-        return encode_vertex(w->work, count, outputs, scheduled_temps, NULL, out, NULL);
+        return sgx535_vertex_encode_within(w->work, count, outputs, scheduled_temps, NULL, out);
     return u->status;
 }
 
@@ -1437,7 +1404,7 @@ static enum sgx535_vertex_status
 link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
              const uint8_t components[SGX535_VERTEX_INPUTS], const struct sgx535_vertex_tc *tc,
              uint32_t tc_count, uint8_t clip_planes, const struct sgx535_vertex_sampler *samplers,
-             struct sgx535_vertex_code *out, bool forward, uint32_t scheduled_temps)
+             struct sgx535_vertex_code *out, bool forward, bool capped, uint32_t scheduled_temps)
 {
     struct sgx535_vertex_instruction *in = w->in, *work = w->work;
     uint32_t *map = w->map, *uses = w->uses;
@@ -1447,7 +1414,7 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
     bool clamp[SGX535_VERTEX_OUTPUTS] = {false}, branches = false;
     uint8_t clip[SGX535_VERTEX_OUTPUTS] = {0}; /* 1 + the packed plane of a clip dword */
     uint32_t outputs = 4, n = 0, k = 0, total;
-    if (!p || !components || !out || (tc_count && !tc) || tc_count > SGX535_VERTEX_TCS ||
+    if (!p || !components || !out || (tc_count && !tc) || tc_count > SGX535_VERTEX_LINK_TCS ||
         p->count > SGX535_VERTEX_MAX_INSTRUCTIONS || p->zero >= SGX535_VERTEX_CONSTANTS ||
         p->one >= SGX535_VERTEX_CONSTANTS || p->output_count > SGX535_VERTEX_NIR_OUTPUTS)
         return SGX535_VERTEX_INVALID;
@@ -1670,7 +1637,7 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
             in[n++] = (struct sgx535_vertex_instruction){
                 .opcode = SGX535_VERTEX_MAX, .output = (int8_t)o, .source = {s, s}};
     }
-    return encode_linked(w, n, outputs, forward, scheduled_temps, out);
+    return encode_linked(w, n, outputs, capped, scheduled_temps, out);
 }
 static enum sgx535_vertex_status
 link_attempts(struct link_work *w, const struct sgx535_vertex_nir_program *p,
@@ -1679,17 +1646,17 @@ link_attempts(struct link_work *w, const struct sgx535_vertex_nir_program *p,
               uint32_t scheduled_temps, struct sgx535_vertex_code *out)
 {
     enum sgx535_vertex_status status = link_program(w, p, components, tc, tc_count, clip_planes,
-                                                    samplers, out, false, scheduled_temps);
+                                                    samplers, out, false, false, scheduled_temps);
     if (status == SGX535_VERTEX_RANGE)
         status = link_program(w, p, components, tc, tc_count, clip_planes, samplers, out, true,
-                              scheduled_temps);
+                              true, scheduled_temps);
     return status;
 }
 
-enum sgx535_vertex_status sgx535_vertex_nir_link_forms(
+enum sgx535_vertex_status sgx535_vertex_nir_link_step(
     const struct sgx535_vertex_nir_program *p, const uint8_t components[SGX535_VERTEX_INPUTS],
     const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
-    const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
+    const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS], bool last,
     struct sgx535_vertex_code *out)
 {
     const uint32_t observed_temps = 11u;
@@ -1698,6 +1665,12 @@ enum sgx535_vertex_status sgx535_vertex_nir_link_forms(
 
     if (!w)
         return status;
+    if (last) {
+        status = link_program(w, p, components, tc, tc_count, clip_planes, samplers, out, true,
+                              false, SGX535_VERTEX_TEMPS);
+        free(w);
+        return status;
+    }
     status =
         link_attempts(w, p, components, tc, tc_count, clip_planes, samplers, observed_temps, out);
     /* More scheduled temporaries only after a refusal, so that a program that links keeps its

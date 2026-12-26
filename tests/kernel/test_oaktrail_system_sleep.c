@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* tools/check-display-gtt.py compiles the installed oaktrail_device.c power
- * bodies with PCI, port, MMIO and panel models. */
+/* tools/check-display-gtt.py compiles the power bodies of
+ * poulsback_chip_power.c and the patched oaktrail_device.c with PCI, port,
+ * MMIO and panel models. */
 #include <assert.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -16,6 +17,7 @@
 #include "oaktrail-bases.current.inc"
 #include "poulsback_teardown.h"
 
+typedef uint64_t u64;
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
@@ -24,6 +26,15 @@ typedef uint8_t u8;
 
 #define U32_MAX UINT32_MAX
 #define U16_MAX UINT16_MAX
+#define PAGE_SIZE 4096UL
+#define SZ_256K 0x40000
+#define SZ_1M 0x100000
+#define SZ_8M 0x800000
+#define SZ_256M 0x10000000
+#define PSB_MMIO_RESOURCE 0
+#define PSB_GATT_RESOURCE 2
+#define PSB_GTT_RESOURCE 3
+#define pci_resource_len(pci, bar) ((pci)->bar_bytes[bar])
 #define PCI_VENDOR_ID_INTEL 0x8086
 #define PCI_DEVFN(slot, function) (((slot) << 3) | (function))
 #define POULSBACK_ERRSITE(error) (error)
@@ -46,6 +57,7 @@ struct pci_dev {
     u8 revision;
     struct pci_bus *bus;
     struct device dev;
+    unsigned long bar_bytes[4];
 };
 struct drm_device {
     struct device *dev;
@@ -60,6 +72,8 @@ struct drm_psb_private {
     struct psb_save_area regs;
     u32 apm_reg, ospm_base, apm_sts_load;
     u16 apm_base;
+    u32 stolen_base;
+    unsigned long vram_stolen_size;
     void *backlight_device;
     bool iLVDS_enable, is_lvds_on;
     struct mutex poulsback_island_lock;
@@ -217,8 +231,11 @@ static void outl(u32 value, u16 port)
                   !(FIELD(MRST_DPLL_A) & DPLL_VCO_ENABLE) &&
                   !(FIELD(DSPACNTR) & DISPLAY_PLANE_ENABLE));
         model.ospm_cmd = value;
-        if (!model.stall_port)
+        if (!model.stall_port) {
             model.ospm_status = value & PSB_PWRGT_DISPLAY_MASK;
+            if (model.ospm_status)
+                memset(mmio, 0, sizeof(mmio)); /* the island's registers lose their values */
+        }
     } else {
         CHECK(port == model.apm_port + PSB_APM_CMD);
         model.apm_cmd = value;
@@ -392,12 +409,15 @@ static void reset(bool panel)
         .revision = 4,
         .bus = &bus,
         .dev = {.pci = &gfx},
+        .bar_bytes = {SZ_1M, 8, SZ_256M, SZ_256K},
     };
     host_bridge = (struct pci_dev){.vendor = 0x8086, .device = 0x4110, .revision = 4};
     owner = (struct drm_psb_private){
         .dev = {.dev = &gfx.dev},
         .iLVDS_enable = true,
         .is_lvds_on = panel,
+        .stolen_base = 0x7f800000,
+        .vram_stolen_size = SZ_8M - SZ_256K - PAGE_SIZE,
     };
     memset(mmio, 0, sizeof(mmio));
     model.apm_base = model.apm_port = 0x1180;
@@ -467,6 +487,56 @@ static void refused(const char *reason)
     model.warns = 0;
 }
 
+/* The load's line on system sleep, once stolen memory is mapped. */
+static void noted(bool admitted, const char *line)
+{
+    model.infos = model.warns = 0;
+    model.line[0] = 0;
+    oaktrail_sleep_note(&owner.dev);
+    CHECK(oaktrail_sleep_admitted(&owner.dev) == admitted);
+    CHECK(model.infos == admitted && model.warns == !admitted && strstr(model.line, line));
+}
+
+/* Suspend accepts one memory layout only: a board with another says so at load
+ * and is not admitted, while its islands can still be switched. */
+static void memory_layout(void)
+{
+    static const struct {
+        unsigned long registers, aperture, table, stolen;
+        u32 base;
+        const char *line;
+    } other[] = {
+        {SZ_1M / 2, SZ_256M, SZ_256K, SZ_8M - SZ_256K - PAGE_SIZE, 0x7f800000, "registers 512 KiB"},
+        {SZ_1M, SZ_256M / 2, SZ_256K, SZ_8M - SZ_256K - PAGE_SIZE, 0x7f800000,
+         "aperture 131072 KiB"},
+        {SZ_1M, SZ_256M, SZ_256K / 2, SZ_8M - SZ_256K - PAGE_SIZE, 0x7f800000, "GTT 128 KiB"},
+        {SZ_1M, SZ_256M, SZ_256K, SZ_8M / 2 - SZ_256K - PAGE_SIZE, 0x7fc00000,
+         "stolen memory 3836 KiB"},
+        {SZ_1M, SZ_256M, SZ_256K, SZ_8M - SZ_256K - PAGE_SIZE, 0x7f810000, "at 0x7f810000"},
+    };
+
+    for (unsigned int i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
+        reset(true);
+        other_board(true, false);
+        load();
+        noted(true, "System sleep enabled, unqualified on this board");
+        gfx.bar_bytes[PSB_MMIO_RESOURCE] = other[i].registers;
+        gfx.bar_bytes[PSB_GATT_RESOURCE] = other[i].aperture;
+        gfx.bar_bytes[PSB_GTT_RESOURCE] = other[i].table;
+        owner.vram_stolen_size = other[i].stolen;
+        owner.stolen_base = other[i].base;
+        noted(false, "System sleep off: memory layout not supported");
+        CHECK(strstr(model.line, other[i].line) && oaktrail_sleep_supported(&owner.dev));
+    }
+    /* Without the ports their own warning was the last word. */
+    reset(true);
+    host_bridge.device = 0x4115;
+    refused("no Oak Trail message port");
+    model.infos = 0;
+    oaktrail_sleep_note(&owner.dev);
+    CHECK(!oaktrail_sleep_admitted(&owner.dev) && !model.infos && !model.warns);
+}
+
 /* Admission: any Oak Trail board whose ports were read through the Lincroft
  * host bridge and checked at load; the Q550/C must report its own ports. */
 static void admission(void)
@@ -476,8 +546,9 @@ static void admission(void)
     oaktrail_power_bases(&owner.dev);
     CHECK(owner.apm_base == Q550_APM_BASE && owner.ospm_base == Q550_OSPM_BASE);
     CHECK(model.config_ops == 4 && model.port_reads == 2 && !model.port_writes && !model.warns);
-    CHECK(model.infos == 2 && strstr(model.line, "qualified (Q550/C)"));
+    CHECK(model.infos == 2 && strstr(model.line, "APM 0x1180 OSPM 0x1100"));
     CHECK(oaktrail_sleep_supported(&owner.dev));
+    noted(true, "System sleep qualified (Q550/C)");
     /* The gate is the ports, not the identity or the panel. */
     gfx.subsystem_device++;
     owner.iLVDS_enable = false;
@@ -488,7 +559,7 @@ static void admission(void)
         other_board(lvds, false);
         oaktrail_power_bases(&owner.dev);
         CHECK(owner.apm_base == 0x1080 && owner.ospm_base == 0x1000 && !model.warns);
-        CHECK(strstr(model.line, "APM 0x1080 OSPM 0x1000; system sleep enabled, unqualified"));
+        CHECK(strstr(model.line, "APM 0x1080 OSPM 0x1000"));
         CHECK(oaktrail_sleep_supported(&owner.dev));
     }
     /* The Lincroft host bridge at any revision, logged. */
@@ -600,10 +671,83 @@ static void ports_after_resume(void)
     CHECK(model.port_reads && model.infos == 5 && model.port_writes == writes);
 }
 
+/* What a system sleep has to bring back for pipe A and its panel, besides the palette. */
+static const u32 kept_registers[] = {
+    DSPARB,          DSPFW1,           DSPFW2,      DSPFW3,       DSPFW4,         DSPFW5,
+    DSPFW6,          DSPCHICKENBIT,    PIPEACONF,   PIPEASRC,     MRST_FPA0,      MRST_FPA1,
+    MRST_DPLL_A,     HTOTAL_A,         HBLANK_A,    HSYNC_A,      VTOTAL_A,       VBLANK_A,
+    VSYNC_A,         BCLRPAT_A,        DSPACNTR,    DSPASTRIDE,   DSPASURF,       DSPALINOFF,
+    DSPATILEOFF,     CURACNTR,         CURABASE,    CURAPOS,      MRST_PERF_MODE, PP_CONTROL,
+    PFIT_PGM_RATIOS, PFIT_AUTO_RATIOS, BLC_PWM_CTL, BLC_PWM_CTL2, LVDS,           PFIT_CONTROL,
+    LVDSPP_ON,       LVDSPP_OFF,       PP_CYCLE,
+};
+#define KEPT (sizeof(kept_registers) / sizeof(kept_registers[0]))
+static u32 kept[KEPT];
+
+static u32 palette_entry(unsigned int i)
+{
+    return 0x01000000U + i * 0x010101U;
+}
+
+/* Every register its own value, on top of the state reset() gave it. */
+static void registers_fill(void)
+{
+    for (unsigned int i = 0; i < KEPT; i++) {
+        FIELD(kept_registers[i]) |= (i + 1) << 20;
+        kept[i] = FIELD(kept_registers[i]);
+        for (unsigned int j = 0; j < i; j++)
+            CHECK(kept[j] != kept[i]);
+    }
+    for (unsigned int i = 0; i < 256; i++)
+        FIELD(PALETTE_A + i * 4) = palette_entry(i);
+}
+
+static void registers_restored(void)
+{
+    for (unsigned int i = 0; i < KEPT; i++)
+        CHECK(FIELD(kept_registers[i]) == kept[i]);
+    for (unsigned int i = 0; i < 256; i++)
+        CHECK(FIELD(PALETTE_A + i * 4) == palette_entry(i));
+    CHECK(FIELD(VGACNTRL) == 0x80000000U);
+}
+
+/* The step after START that wrote REG, its only one. */
+static unsigned int write_step(unsigned int start, u32 reg)
+{
+    unsigned int found = steps;
+
+    for (unsigned int i = start; i < steps; i++)
+        if (order[i] == reg) {
+            CHECK(found == steps);
+            found = i;
+        }
+    CHECK(found < steps);
+    return found;
+}
+
+/* The pipe starts on its running PLL with its mode set, the plane on the running pipe, and the
+ * surface, which latches the plane's registers, goes out last. */
+static void restore_order(unsigned int start)
+{
+    static const u32 before_pipe[] = {HTOTAL_A, HBLANK_A, HSYNC_A, VTOTAL_A,
+                                      VBLANK_A, VSYNC_A,  PIPEASRC};
+    static const u32 before_plane[] = {DSPALINOFF, DSPASTRIDE, DSPATILEOFF};
+    const unsigned int pll = write_step(start, MRST_DPLL_A), pipe = write_step(start, PIPEACONF),
+                       plane = write_step(start, DSPACNTR);
+
+    CHECK(write_step(start, MRST_FPA0) < pll && write_step(start, MRST_FPA1) < pll);
+    for (unsigned int i = 0; i < sizeof(before_pipe) / sizeof(before_pipe[0]); i++)
+        CHECK(pll < write_step(start, before_pipe[i]) && write_step(start, before_pipe[i]) < pipe);
+    for (unsigned int i = 0; i < sizeof(before_plane) / sizeof(before_plane[0]); i++)
+        CHECK(write_step(start, before_plane[i]) < plane);
+    CHECK(pipe < plane && plane < write_step(start, DSPASURF));
+}
+
 static void panel_cycle(bool on)
 {
     bool unknown = false;
     reset(on);
+    registers_fill();
     oaktrail_power_bases(&owner.dev);
     model.apm_status = VIDEO;
     CHECK(!oaktrail_sleep_ports(&owner.dev, false, &unknown));
@@ -640,8 +784,11 @@ static void panel_cycle(bool on)
         CHECK(!oaktrail_sleep_blank(&owner.dev) && steps == firmware + 6);
         CHECK(order[firmware] == BACKLIGHT_OFF_EVENT && !FIELD(DSPASURF));
     }
+    const unsigned int restore = steps;
     CHECK(!oaktrail_restore_display_registers(&owner.dev));
-    CHECK(owner.is_lvds_on == on && FIELD(DSPASURF) == 0x10000 && FIELD(DSPALINOFF) == 0x200);
+    CHECK(owner.is_lvds_on == on);
+    restore_order(restore);
+    registers_restored();
     CHECK(model.backlight_lit == on);
     CHECK(order[steps - 1] == (on ? BACKLIGHT_ON_EVENT : PP_CONTROL));
     /* Off and on for sleep, off and on alone. */
@@ -925,6 +1072,7 @@ static void lvds_set_power(void)
 int main(void)
 {
     admission();
+    memory_layout();
     ports_before_sleep();
     ports_after_resume();
     pipe_b_left_lit(true);

@@ -411,6 +411,44 @@ static void table(uint32_t taps, uint32_t cutoff_q16, uint32_t bits, uint32_t ce
               2 * step(c[16 * taps + t], bits));
 }
 
+/* The image's table at OFFSET is the filter of this cut-off (16.16). */
+static bool table_is(const struct poulsback_overlay_image *im, uint32_t offset, uint32_t taps,
+                     uint32_t cutoff, uint32_t bits, uint32_t centre_bits)
+{
+    uint16_t want[17 * 5];
+
+    return poulsback_overlay_coefficients(want, taps, cutoff, bits, centre_bits) &&
+           !memcmp(&im->word[offset / 4], want, 17 * taps * sizeof(want[0]));
+}
+
+/* The cut-off follows the downscale, chroma's by its half-width samples: on Poulsbo the rest over
+ * the integer step, on Oak Trail the register's whole ratio up to 3.0. */
+static void cutoffs(void)
+{
+    struct poulsback_overlay_image im;
+    struct poulsback_overlay_source s = nv12(1920, 1080, 2048, 1088);
+    struct poulsback_overlay_dest d = dest(512, 288, 1);
+
+    /* 3.75 is 3 * 1.25; chroma's 1.875 has step 1. */
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_POULSBO, &s, &d));
+    CHECK(table_is(&im, POULSBACK_OVL_Y_HCOEFS, 5, 0x14000, 7, 9));
+    CHECK(table_is(&im, POULSBACK_OVL_UV_HCOEFS, 3, 0x1e000, 7, 9));
+    /* (1920 - 1) / 512 is over the limit; chroma is half of it in 12 fraction bits. */
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
+    CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d));
+    CHECK(table_is(&im, POULSBACK_OVL_Y_HCOEFS, 5, 0x30000, 7, 9));
+    CHECK(table_is(&im, POULSBACK_OVL_UV_HCOEFS, 3, 0x1dfc0, 7, 9));
+    /* The same ratios down the lines, with three line buffers. */
+    s = nv12(1024, 600, 1024, 608);
+    d = dest(1024, 160, 1);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_POULSBO, &s, &d));
+    CHECK(table_is(&im, POULSBACK_OVL_Y_VCOEFS, 3, 0x14000, 6, 8));
+    CHECK(table_is(&im, POULSBACK_OVL_UV_VCOEFS, 3, 0x1e000, 6, 6));
+    CHECK(table_is(&im, POULSBACK_OVL_Y_HCOEFS, 5, 0x10000, 7, 9));
+}
+
 static void coefficients(void)
 {
     struct poulsback_overlay_image im;
@@ -459,6 +497,7 @@ int main(void)
     limits();
     off_image();
     coefficients();
+    cutoffs();
     printf("overlay-regs: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

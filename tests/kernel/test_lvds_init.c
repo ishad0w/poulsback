@@ -130,7 +130,7 @@ struct drm_psb_private {
     struct drm_property *backlight_property;
     struct gma_i2c_chan *lvds_i2c_bus;
     struct drm_display_mode *lfp_lvds_vbt_mode, *sdvo_lvds_vbt_mode;
-    void *lvds_bl, *child_dev;
+    void *lvds_bl;
     const struct psb_ops *ops;
     bool is_lvds_on, has_gct, lvds_dither;
     struct {
@@ -398,7 +398,6 @@ static void drm_connector_cleanup(struct drm_connector *c)
  * encoders' destroy before the connectors'. */
 static void teardown(struct drm_device *dev, bool panel)
 {
-    psb.child_dev = kzalloc(1, GFP_KERNEL);
     psb_intel_destroy_bios(dev);
     kfree(managed);
     managed = NULL;

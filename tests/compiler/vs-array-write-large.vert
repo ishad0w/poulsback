@@ -4,6 +4,7 @@
 
 // A vec4[65] written in a loop and read at an index: 1040 bytes of area, past the 1020 the
 // instance stride allows, so scratch is refused too and the shader keeps the trees' refusal.
+// refused-as registers
 uniform int count, index;
 uniform vec4 red;
 attribute vec4 position;

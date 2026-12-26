@@ -148,7 +148,8 @@ copy, on the CPU.
 - `clear_buffer` repeats an owned 1–16 byte pattern, including a partial tail.
 - `resource_copy_region` between buffers supports same-domain 1D byte ranges only. Between textures
   the context's own hook copies on the CPU ([CPU routes](index.md#cpu-routes)).
-- A buffer copy refuses while either buffer has an open transfer.
+- A buffer copy waits for another thread's open transfer of either buffer and is skipped when it
+  [stays open](draw-state.md#maps-beside-open-calls).
 - `clear_buffer` and a second map refuse only a range overlapping an open transfer, unless both
   only read: feedback and selection map an interleaved buffer once for each array. A write map with
   DISCARD_WHOLE_RESOURCE overlaps every open transfer.
@@ -415,8 +416,12 @@ The current resource path accepts single-level 2D B8G8R8A8/B8G8R8X8 images, with
 padded to 32 texels, normalized coordinates and component swizzles.
 
 A linear RGB dma-buf with a different pitch can be sampled through a copy at the
-texture's natural pitch. The copy is kept for the open frame. Client memory, export
-and render target bindings retain the original layout.
+texture's natural pitch. The copy is kept for the open frame. Client memory and export
+retain the original layout. As a render target it is refused: the frame writer ends a linear
+frame only at the pitch of its width (padded to 32 texels). Its draws and clears are skipped
+with that reason, a blit that would draw into it goes through the CPU, and the context goes on.
+A target over 2048 a side is drawn through its [stage](frames.md#wide-window-stage), so its rows may
+be wider.
 
 A rectangle texture is one of these: Mesa exposes rectangle textures to every driver,
 and the screen's `texrect` cap is off, so st normalizes their coordinates.
@@ -718,6 +723,8 @@ relative to BASE_LEVEL.
   results by the image and mip filters, any of them. Such a chain alone takes
   CLAMP_TO_BORDER (the border depth's comparison outside) and, under linear
   minification and magnification, GL_CLAMP; an uncompared chain takes neither.
+  Under nearest minification and magnification GL_CLAMP is CLAMP_TO_EDGE, which
+  every chain takes.
 - The CPU mip callback averages complete depth values through the existing
   mapped-image path and preserves each Z24S8 destination level's stencil byte.
 - Chains use private native staging for depth attachment access.
@@ -754,18 +761,21 @@ not used).
 
 A vertex texture read takes the fragment stage's capture of the same view and state:
 
-- a 1D (a 2D texture of height 1), 2D or rectangle (a 2D texture of one level) texture,
-  twiddled or a stride surface. A power-of-two one under REPEAT or MIRRORED_REPEAT is
-  read from its twiddled POT shadow, as the fragment stage reads it;
+- a 1D (a 2D texture of height 1) or 2D texture, twiddled or a stride surface. A
+  power-of-two one under REPEAT or MIRRORED_REPEAT is read from its twiddled POT shadow, as
+  the fragment stage reads it;
 - a cube map, stored as a cube or padded (an edge that is not a power of two), and a
   power-of-two cube viewed from a level above 0;
 - a 3D texture, read through its CDIM 2 words, or padded (sides that are not powers of
   two) with its levels under a mip filter;
-- a chain of stride levels (a side that is not a power of two) under GL's mip filters,
-  and a depth texture's chain;
+- a chain of stride levels (a side that is not a power of two) under the mip filters that the
+  refusals below leave, and a depth texture's chain;
 - every texel class the fragment stage samples: a packed dword of 8-bit channels,
   RGBA16F (two F1616 planes), RGBA32F (four F32 planes, under every filter and mip filter
   of a 2D texture), an sRGB texture's storage, and a depth texture's depth, compared or not.
+
+A rectangle texture (a 2D texture of one level) is read only at a constant coordinate of zero, the
+one that leaves no size query in the program ([adapter](../compiler/vertex.md#adapter)).
 
 What the texture unit does not do alone from vertex state words is made in USE
 ([expanded reads](../compiler/vertex.md#expanded-reads)):
@@ -796,16 +806,32 @@ Refused by name ("a vertex texture read that needs USE: ..."):
 
 - the depth compare of a cube (no GLSL 1.20 shader or ARB program makes one);
 - an sRGB view the unit would filter encoded that the per-level form does not take (a cube, a
-  volume, a compressed texture, more than 12 levels, anisotropy);
+  volume, a compressed texture, more than 12 levels, anisotropy, a chain of stride levels under
+  linear filters, a NEAREST mip filter and a wrap other than CLAMP_TO_EDGE);
 - the fragment-only level choices (a fractional LOD clamp's words, a power-of-two cube chain rebased
   by MIN_LOD);
 - a texture copy with an apron.
+
+A vertex read of a colour chain of stride levels has no power-of-two copy, which the fragment stage
+makes for most mip filters. Outside the per-level form it is refused as "a texture's image or words"
+
+- under a LINEAR mip filter, except equal filters on a 2D BGRA8 texture;
+- under a NEAREST mip filter with CLAMP_TO_EDGE, except GL_NEAREST for both filters.
+
+Different minification and magnification filters under any other wrap are refused in every form, with
+a mip filter or without, as "a sampler without a form on a mipmapped, cube or 3D texture (...)".
+
+A read of a rectangle texture at any other coordinate is refused with its program, as "vertex texture
+query": Mesa makes the coordinate a normalized one with a size query, which the vertex stage does not
+have.
 
 An array texture is refused as "a vertex texture other than a 1D, 2D, rectangle, cube or 3D one
 (an array)".
 
 A program whose expanded reads do not fit the program's limits is refused as "a vertex texture read
-past the program's limits".
+past the program's limits". The per-level form adds code for each level: an sRGB chain of seven
+levels (a side of 64) under GL_LINEAR_MIPMAP_NEAREST or GL_LINEAR_MIPMAP_LINEAR does not fit even a
+program that only reads it.
 
 #### Program variants and state
 
@@ -929,7 +955,8 @@ apply. Not measured: this path on a device.
 
 An sRGB texture renders through its UNORM twin's view, raw bytes without encoding (the
 driver exposes no framebuffer sRGB). A colour target without a form leaves no
-framebuffer; draws and clears into it are skipped and named in the log.
+framebuffer; draws and clears into it are skipped and named in the log, also after a blit or a
+mipmap generation that the driver drew in between.
 
 ### Render targets
 
@@ -998,9 +1025,8 @@ stencil clear uses its four-vertex fan and native clear shaders.
 
 - Absent stencil is ignored on Z24X8; a stencil-only clear does not consume an
   unselected depth value.
-- For a query on a draw with an empty fragment shader, the pixel program writes zero
-  into the private image so the ISP counts its tagged samples.
-- A queried depth-only draw with fragment instructions is outside this route.
+- For a draw under a query the pixel program writes its colour into the private image,
+  zero for an empty fragment shader, so the ISP counts its tagged samples.
 
 #### Depth and stencil blits
 
@@ -1155,18 +1181,20 @@ The driver corrects an NPOT axis on a texture the unit filters itself at level 0
       RGBA8 or RGBX8 (a chain st allocates while a mipmapped minification filter other
       than its default is set, or for glGenerateMipmap); R8 or R8G8 (any NPOT 2D RED or
       RG texture, which is stride, and an imported video plane, such as NV12's Y and UV
-      or a lone GR88 layer);
+      or a lone GR88 layer); L8, A8, I8 or L8A8, which have the layout and texel words of
+      R8 and R8G8;
 - with at least one axis that is not a power of two.
 
-R8 and R8G8 planes read 1/64 texel low without the bias like the 8-bit BGRA channels; the POT vertex
-route below stays BGRA8 and BGRX8 only.
+R8, R8G8, L8, A8, I8 and L8A8 read 1/64 texel low without the bias like the 8-bit BGRA channels.
+The POT vertex route below stays BGRA8 and BGRX8 only.
 
 A RECT view of a one-level RECT image qualifies the same way. The shader lowers its unnormalized
 coordinate to the normalized one (coordinate times 1/size), the program-computed kind the bias
 exists for. So a GL_TEXTURE_RECTANGLE source and a 2D source of the same bytes read closer.
 
 (piglit fbo-attachments-blit-scaled-linear compares the two; 8 of its 25 scales still differ by
-3-4/255 at one pixel, cause unknown, a named known failure in gl-extensions.json.)
+3-4/255 at one pixel, cause unknown, a named known failure in
+[gl-extensions.json](../../../src/gallium/mesa/poulsback/gl-extensions.json).)
 
 Its reads use the texture's own words; only the coordinate moves, and only on its
 NPOT axes.
@@ -1280,7 +1308,10 @@ The per-unit coordinates and the candidate units are found once per program
 (`poulsback_fragment_twin_candidates`): a program without candidates costs one mask test per
 draw. The last two groupings are cached per program. A new variant costs one IR copy, its first
 draw's backend body compile (as any program's) and the uniform-value variants' compile token
-(`fold_admit`: one a frame per program, else the program draws).
+(`fold_admit`: one a frame per program, else the program draws;
+[what a frame is](draw-state.md#cache-and-compile-budget)). It is made at the grouping's first
+draw, but not while a new uniform value waits in the same draw: that value may need the frame's
+compile.
 
 #### Measuring the constant
 

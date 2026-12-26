@@ -347,6 +347,19 @@ HCR read `0x427` before the audio packets were turned on (bit 6, which makes it 
 A 1 kHz tone reached both channels on the
 HDMI capture sink and an external display at 1080p60.
 
+With audio on, the driver also sets HCR bits 10:8 by mode. The observation above covers `0x400`, for
+1280×720 at 60 Hz alone, and every mode outside this table gets that value too. The table's values
+are inferred: nothing recorded here shows that a mode needs its value, and the tone at 1080p60 does
+not show that another one would fail.
+
+| HCR bits 10:8 | Progressive modes |
+| --- | --- |
+| `0x000` | 640×480, 720×400, 720×480, 720×576 |
+| `0x100` | 800×600 |
+| `0x200` | 1440×480 at 60 Hz, 1920×1080 at 30 and 60 Hz |
+| `0x300` | 1024×768 |
+| `0x600` | 1280×720 at 50 Hz, 1280×960, 1360×768, 1440×900 and 1680×1050 at 60 Hz, 1920×1080 at 24 and 25 Hz |
+
 Replug with
 the PLL running restored sound after re-enable. After DPMS cycled
 the PLL, sound returned only once AVI and SPD were written again,

@@ -120,6 +120,34 @@ When code or a contract changes, update its owner page in the same commit.
 The owner page tells readers how the changed behaviour works, its limits and
 how to check it. Link to that page when another component depends on the contract.
 
+**Text lives and dies with its code.** Documents and comments are part of a change, from the
+first line of a feature to its removal. In the same commit:
+
+- **Added:** the owner page says what a user or a developer needs of it: what it does, its
+  limits, how to check it. A comment states the invariant that the code cannot show. A new
+  component gets its row in MAP.
+- **Changed:** every sentence about the old behaviour is corrected, also in files the change
+  does not touch.
+- **Removed:** its comments, its paragraph, table rows, options, examples, links to it and
+  its row in MAP go too. No text remains that explains what is no longer there.
+- **Moved or renamed:** the text moves to the new owner page, and links and paths follow.
+
+To find these places, `git grep` the old names, numbers and messages in documents, comments,
+tests, help texts and packaging. Then read the owner page's sections about the behaviour and
+the pages that link to them, because many describe it without naming a function, and the
+comments of the changed functions, of their declarations and of their callers.
+
+**Review covers the text.** Somebody who did not write the change asks three questions:
+
+1. Where was it described? Each of these places is corrected or gone.
+2. Where should it be described? The owner page and the comment that a reader would look for
+   exist; what the code already says plainly needs none.
+3. Is the text true? Each statement in the touched sections, comments and commit message is
+   compared with the code.
+
+A wrong, missing or left-over text is reported like a wrong line of code. The `stale` gate finds
+only names that are gone; whether a sentence is still true, only a reader can tell.
+
 Keep each hardware fact on the page linked by its [claim ID](docs/re/register.md).
 Identify its [source class](docs/re/methods.md) and follow the
 [publication rules](docs/re/publication.md). For build and test procedures, give commands

@@ -12,8 +12,9 @@
  * subsection, so it refuses a screen without them, and only xf86SetDepthBpp sets the Display (a
  * default one when the section has none). The device is the server's fd unless a case opens its
  * own node (/dev/null), and the KMS display pre-init is a seam. Also a destroyed pixmap's BO recycle (poulsback_pixmap_recycle_bo)
- * on a pipe standing in for its dma-buf, DRI3's size checks before an import, and the steps of a
- * ScreenInit that nothing refuses. CPU only. */
+ * on a pipe standing in for its dma-buf, DRI3's size checks before an import, the steps of a
+ * ScreenInit that nothing refuses, and CloseScreen's release of the pixmaps that flips left. CPU
+ * only. */
 #include "poulsback_drv.c"
 #include "poulsback_dri2.c"
 #include <stdarg.h>
@@ -34,6 +35,9 @@ static unsigned long checks;
 #define UNREACHED() (fprintf(stderr, "FAIL: %s called\n", __func__), exit(1))
 static Bool starting;
 #define SCREEN_INIT() (starting ? (void)0 : UNREACHED())
+/* One that CloseScreen alone calls, noted in its order. */
+static char *ended;
+#define SCREEN_END(step) (ended ? (void)(*ended++ = (step)) : UNREACHED())
 
 /* An option list as the server keeps it: name, value, next. */
 struct _XF86OptionRec {
@@ -296,7 +300,8 @@ int drmModeAddFB2(int fd, uint32_t width, uint32_t height, uint32_t format,
 }
 int drmModeRmFB(int fd, uint32_t id)
 {
-    UNREACHED();
+    SCREEN_END((char)id);
+    return 0;
 }
 /* DRI3's import reaches the buffer's handle only after its size checks: counted, refused. */
 static unsigned imports;
@@ -304,7 +309,7 @@ static int import_errno = EBADF;
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 {
     imports++;
-    *handle = 0;
+    *handle = 0xdeadu; /* a failed import's handle is not one to use */
     errno = import_errno;
     return -1;
 }
@@ -329,27 +334,38 @@ ScrnInfoPtr xf86ScreenToScrn(ScreenPtr screen)
 /* The one pixmap an import makes (dri3_import_lost), its devKind the client's stride. */
 static struct _Pixmap dri3_pixmap;
 static struct poulsback_pixmap dri3_priv;
-static unsigned pixmaps_destroyed;
+static unsigned records_released, pixmaps_destroyed;
+/* EXA gives the pixmap no record; its header refuses the client's size. */
+static Bool dri3_no_record, dri3_refuse_header;
 void *exaGetPixmapDriverPrivate(PixmapPtr pixmap)
 {
     CHECK(pixmap == &dri3_pixmap);
-    return &dri3_priv;
+    return dri3_no_record ? NULL : &dri3_priv;
 }
 static PixmapPtr dri3_create_pixmap(ScreenPtr s, int width, int height, int depth, unsigned hint)
 {
     dri3_priv = (struct poulsback_pixmap){.fd = -1};
+    dri3_pixmap.refcnt = 1;
+    dri3_pixmap.drawable.pScreen = s;
     return &dri3_pixmap;
+}
+void exa_pixmap_destroyed(PixmapPtr pixmap)
+{
+    CHECK(pixmap == &dri3_pixmap);
+    if (!dri3_no_record)
+        poulsback_pixmap_recycle_bo(dri3_scrn.driverPrivate, &dri3_priv);
+    records_released++;
 }
 static Bool dri3_destroy_pixmap(PixmapPtr pixmap)
 {
-    pixmaps_destroyed++;
+    CHECK(pixmap->refcnt == 1 && records_released == ++pixmaps_destroyed);
     return TRUE;
 }
 static Bool dri3_modify_pixmap(PixmapPtr pixmap, int width, int height, int depth, int bpp,
                                int pitch, void *data)
 {
     pixmap->devKind = pitch;
-    return TRUE;
+    return !dri3_refuse_header;
 }
 xf86CrtcConfigPtr XF86_CRTC_CONFIG_PTR(ScrnInfoPtr s)
 {
@@ -448,7 +464,7 @@ Bool DRI2ScreenInit(ScreenPtr screen, DRI2InfoPtr info)
 }
 void DRI2CloseScreen(ScreenPtr screen)
 {
-    UNREACHED();
+    SCREEN_END('2');
 }
 Bool poulsback_server_check_runtime(int *errmaj)
 {
@@ -458,9 +474,11 @@ Bool poulsback_server_can_window_flip(WindowPtr win)
 {
     UNREACHED();
 }
+static Bool regenerating;
 Bool poulsback_server_is_regenerating(void)
 {
-    UNREACHED();
+    CHECK(ended);
+    return regenerating;
 }
 Bool poulsback_display_screen_init(ScreenPtr screen, struct poulsback *pb)
 {
@@ -469,7 +487,8 @@ Bool poulsback_display_screen_init(ScreenPtr screen, struct poulsback *pb)
 }
 void poulsback_display_close_screen(ScreenPtr screen, struct poulsback *pb)
 {
-    UNREACHED();
+    CHECK(pb->closing); /* pixmaps stay listed for CloseScreen, and none is destroyed */
+    SCREEN_END('d');
 }
 void poulsback_display_restore_console_gamma(ScrnInfoPtr s)
 {
@@ -498,11 +517,11 @@ Bool poulsback_exa_demote_scanout(struct poulsback *pb, PixmapPtr pixmap, uint32
 }
 void poulsback_exa_close_screen(ScreenPtr screen, struct poulsback *pb)
 {
-    UNREACHED();
+    SCREEN_END('e');
 }
 void poulsback_exa_free(struct poulsback *pb)
 {
-    UNREACHED();
+    SCREEN_END('f');
 }
 /* Whether one of X's 2D jobs failed (a held job): set by a case. */
 static Bool jobs_failed;
@@ -537,7 +556,7 @@ void poulsback_video_screen_init(ScreenPtr screen, struct poulsback *pb)
 }
 void poulsback_video_close(struct poulsback *pb)
 {
-    UNREACHED();
+    SCREEN_END('v');
 }
 void poulsback_video_forget(struct poulsback *pb, struct poulsback_pixmap *priv)
 {
@@ -570,7 +589,7 @@ Bool poulsback_present_screen_init(ScreenPtr screen, struct poulsback *pb)
 }
 void poulsback_present_close_screen(struct poulsback *pb)
 {
-    UNREACHED();
+    SCREEN_END('p');
 }
 
 /* A screen as the server's platform probe and autoconfig leave it before PreInit: one entity, the
@@ -843,6 +862,17 @@ static void dri3_import_lost(void)
         poulsback_pixmap_recycle_bo(&pb, &dri3_priv);
         CHECK(!dri3_priv.map && dri3_priv.fd == -1);
     }
+    /* a pixmap that cannot be completed goes again, with the client's buffer */
+    dri3_no_record = TRUE;
+    CHECK(
+        !dri3_pixmap_from_fds(&s, 1, &fd, 16, 64, stride, offsets, 24, 32, DRM_FORMAT_MOD_LINEAR));
+    dri3_no_record = FALSE;
+    CHECK(records_released == 1 && pixmaps_destroyed == 1);
+    dri3_refuse_header = TRUE;
+    CHECK(
+        !dri3_pixmap_from_fds(&s, 1, &fd, 16, 64, stride, offsets, 24, 32, DRM_FORMAT_MOD_LINEAR));
+    dri3_refuse_header = FALSE;
+    CHECK(records_released == 2 && pixmaps_destroyed == 2 && !dri3_priv.map && dri3_priv.fd == -1);
     /* any other refusal is the client's */
     import_errno = EBADF;
     CHECK(
@@ -890,6 +920,55 @@ static void screen_init(void)
           visual.redMask == 0xff0000);
 }
 
+static Bool server_close_screen(ScreenPtr closing)
+{
+    (void)closing;
+    SCREEN_END('s');
+    return TRUE;
+}
+
+/* The pixmaps still listed at CloseScreen are those of flips whose event X did not read: one with
+ * framebuffers, and one whose framebuffers went when the console came back. After that both lose
+ * their buffer, once, and no handle is left. A regeneration that keeps the front after the GPU's
+ * loss may still show one, so it keeps them; their handles go with the generation's. */
+static void close_screen(void)
+{
+    for (int keep = 0; keep < 2; keep++) {
+        static struct poulsback pb;
+        char steps[32] = "";
+        ScreenRec started = {.CloseScreen = CloseScreen};
+        struct poulsback_pixmap with = {.fd = -1, .handle = 41, .listed = TRUE, .fb = {'A', 'B'}};
+        struct poulsback_pixmap without = {.fd = -1, .handle = 42, .listed = TRUE};
+        const unsigned closes = gem_closes;
+        pb = (struct poulsback){
+            .server_fd = TRUE, .lost = keep, .close_screen = server_close_screen};
+        dri3_scrn = (ScrnInfoRec){.driverPrivate = &pb, .vtSema = TRUE};
+        poulsback_handles_init(&pb.handles, gem_close, &pb);
+        poulsback_bo_cache_init(&pb.bo_cache, free_kept_bo, &pb);
+        xorg_list_init(&pb.scanouts);
+        for (int i = 0; i < 2; i++) {
+            struct poulsback_pixmap *priv = i ? &without : &with;
+            priv->size = 4096;
+            priv->map =
+                mmap(NULL, priv->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            CHECK(priv->map != MAP_FAILED && poulsback_handles_ref(&pb.handles, priv->handle));
+            xorg_list_add(&priv->scanout, &pb.scanouts);
+        }
+        regenerating = keep;
+        ended = steps;
+        CHECK(CloseScreen(&started));
+        ended = NULL;
+        CHECK(!strcmp(steps, keep ? "2evpdsf" : "2evpdABsf") && !dri3_scrn.vtSema);
+        CHECK(gem_closes == closes + 2 && !pb.handles.list);
+        CHECK(!with.map == !keep && !without.map == !keep && with.listed == keep);
+        if (keep) {
+            munmap(with.map, with.size);
+            munmap(without.map, without.size);
+        }
+    }
+    dri3_scrn.driverPrivate = NULL;
+}
+
 int main(void)
 {
     server_node = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -904,6 +983,7 @@ int main(void)
     dri3_import();
     dri3_import_lost();
     screen_init();
+    close_screen();
     printf(
         "PASS: DDX PlatformProbe refusals and PreInit on an autoconfigured screen (%lu checks)\n",
         checks);

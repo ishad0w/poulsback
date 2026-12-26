@@ -11,7 +11,8 @@ enum sgx535_vertex_dma_status sgx535_vertex_pds_project(uint32_t input_words, ui
     if (!out)
         return SGX535_VERTEX_DMA_INVALID;
     if (stride_words != input_words ||
-        sgx535_vertex_dma_build(input_words, &dma) != SGX535_VERTEX_DMA_OK)
+        sgx535_vertex_dma_build(input_words, SGX535_VERTEX_DMA_PACKET, &dma) !=
+            SGX535_VERTEX_DMA_OK)
         return SGX535_VERTEX_DMA_RANGE;
     p.data_words = 12;
     p.dma_count = dma.transfer_count;

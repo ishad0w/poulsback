@@ -42,14 +42,17 @@ Within one ABI version a client learns what the kernel offers from these bits:
 | `POULSBACK_VIDEO_CAP_FW_READY` | `VIDEO_INFO` `caps` | Its firmware is loaded and ready for pictures. |
 | `POULSBACK_VIDEO_CAP_WEDGED` | `VIDEO_INFO` `caps` | The decoder is in HOLD until reboot. |
 | `POULSBACK_VIDEO_CAP_STRIDE_1280` | `VIDEO_INFO` `caps` | The 1280-byte NV12 stride is supported (Oak Trail). |
-| `POULSBACK_VIDEO_CAP_CODECS` | `VIDEO_INFO` `caps` | With `FW_READY`, the `CODEC_*` bits name the codecs the firmware decodes; without it, all four. |
+| `POULSBACK_VIDEO_CAP_CODECS` | `VIDEO_INFO` `caps` | Set with `FW_READY`: the `CODEC_*` bits name the codecs the firmware decodes. |
 | `POULSBACK_VIDEO_CAP_CODEC_MPEG2`, `_H264`, `_MPEG4`, `_VC1` | `VIDEO_INFO` `caps` | The firmware decodes that codec. |
 | `POULSBACK_VIDEO_CAP_RESET_GEN` | `VIDEO_INFO` `caps` | `reset_gen` and `CAP_RETAINED` are reported. |
 | `POULSBACK_VIDEO_CAP_RETAINED` | `VIDEO_INFO` `caps` | A failed picture's buffers are still owned by the decoder until `reset_gen` changes. |
-| `POULSBACK_VIDEO_CAP_SUBMIT_LIMITS` | `VIDEO_INFO` `caps` | `max_msgs` and `max_cmd_bytes` give the submit limits; without it the header's base limits apply. |
+| `POULSBACK_VIDEO_CAP_SUBMIT_LIMITS` | `VIDEO_INFO` `caps` | `max_msgs` and `max_cmd_bytes` give the submit limits. |
 
 `BO_INFO` needs the handle of a buffer the client made; the current kernel sets all six of its
 bits. `VIDEO_INFO` always sets `RESET_GEN` and `SUBMIT_LIMITS`, and `CODECS` with `FW_READY`.
+
+`VIDEO_SUBMIT` accepts the 1280-byte stride for every codec, but an H.264 MBAFF picture decodes wrongly at
+it ([HW-MSVDX-009](../re/register.md#hw-msvdx-009)): a client gives such a picture another stride.
 
 ## Buffer and display requests
 
@@ -60,8 +63,8 @@ for mapping through the DRM file serve different purposes.
 
 | Request | Input | What the client receives |
 | --- | --- | --- |
-| `BO_CREATE` | Size, address class and allocation flags | A handle, GPU address and mapping offset. For a typed XRGB8888 or ARGB8888 primary or cursor framebuffer, use SCANOUT with CPU_WC in a permitted class. A CODE buffer needs CPU_WC. YUV overlay framebuffers instead accept page-backed CPU_WC BOs or eligible non-stolen gma500 objects; their layout has separate limits. With `VIEW_2D`, a [2D view](#bo_create-with-view_2d). |
-| `BO_INFO` | Handle, with output fields zero on entry | Size, class, flags, GPU address and mapping offset, plus the kernel's feature bits. Check those bits before relying on a newer behaviour within ABI 1: `POULSBACK_BO_FEATURE_DISPLAY_WAIT` (the `BO_DISPLAY_WAIT` request), `POULSBACK_BO_FEATURE_NOSTORE_SPLIT` (`SUBMIT` splits a job whose depth store is off; on a kernel without it keep the store bits), `POULSBACK_BO_FEATURE_2D_VIEW` (`BO_CREATE` takes `VIEW_2D`), `POULSBACK_BO_FEATURE_CODE_WRITE` (the `BO_CODE_WRITE` request), `POULSBACK_BO_FEATURE_2D_TURN` and `POULSBACK_BO_FEATURE_2D_OVER` (`SUBMIT_2D` takes turned copies and Overs). |
+| `BO_CREATE` | Size, address class and allocation flags | A handle, GPU address and mapping offset. For a typed XRGB8888 or ARGB8888 primary or cursor framebuffer, use SCANOUT with CPU_WC in a permitted class. A CODE buffer needs CPU_WC. A SCANOUT buffer over `POULSBACK_BO_SCANOUT_MAX_BYTES` (16 MiB) is refused with `-EINVAL`, a DEPTH buffer over `POULSBACK_BO_DEPTH_MAX_BYTES` (20 MiB) with `-E2BIG`. A size over its address class's limit gets `-E2BIG` first. YUV overlay framebuffers instead accept page-backed CPU_WC BOs or eligible non-stolen gma500 objects; their layout has separate limits. With `VIEW_2D`, a [2D view](#bo_create-with-view_2d). |
+| `BO_INFO` | Handle, with output fields zero on entry | Size, class, flags, GPU address and mapping offset, plus the kernel's [feature bits](#versions-and-feature-bits). Check those bits before relying on a newer behaviour within ABI 1. |
 | `BO_CODE_WRITE` | Handle of a CODE buffer, offset, size and user pointer; offset and size are multiples of 8, the output fields zero | The instructions stored, each [checked](../internals/kernel/memory.md#checked-code) first. [A refused instruction](#bo_code_write) is reported by its offset and high word. |
 | `DISPLAY_INFO` | ABI version; all output and reserved fields zero on input | Mode width and height, the actual pitch and the format (always XRGB8888) of an eligible current primary on an enabled CRTC. All four fields are zero if none qualifies. The [answer is advisory](#display_info). |
 | `BO_DISPLAY_WAIT` | Handle and relative timeout in nanoseconds | Available when BO_INFO reports `POULSBACK_BO_FEATURE_DISPLAY_WAIT`; waits for the last display pin to retire. A zero timeout polls; a negative timeout waits without a deadline. A finite timeout returns `-ETIMEDOUT` if the pin remains. A held display unit may never retire it, so use a finite limit. A signal interrupts the wait; the returned remaining time can be used on retry. |

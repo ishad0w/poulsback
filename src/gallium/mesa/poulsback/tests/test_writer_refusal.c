@@ -1,0 +1,1058 @@
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+// SPDX-License-Identifier: MIT
+
+/* What a refusal of the frame writer does to a context, on contexts of the published screen over
+ * the capability table's kernel (test_captable_kernel.c). A single draw that the writer refuses
+ * after its preparation is skipped, whether the group reserved for it was taken or its pixel task
+ * has no encoding, which the writer finds after it listed the draw's buffers: the frame keeps its
+ * clear or load, its helper objects and its other draws, its job lists none of the draw's buffers
+ * and textures, and an occlusion query takes no counter for it. The same refusal of a load, a
+ * clear's object, a pair of faces or a whole frame stops the context, and so does any other error
+ * of the draw. A draw in bands ends at the band refused and keeps those before it, and a draw
+ * refused after it split the frame leaves the next job its loads and the depth chain. After a
+ * refused mipmap pass the CPU makes the levels, and a target drawn through a copy keeps its bytes.
+ * More buffers than a frame lists end the frame, and every draw is made. A program whose new uniform
+ * value waits is refused to its variant, which draws the call.
+ *
+ * usage: poulsback-writer-refusal */
+#include "poulsback_context_private.h"
+#include "poulsback_public.h"
+#include "sgx535_zls.h"
+#include "test_captable.h"
+#include "compiler/glsl_types.h"
+#include "tgsi/tgsi_text.h"
+#include "util/u_inlines.h"
+#include "util/u_sampler.h"
+#include <unistd.h>
+
+static unsigned checks;
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #x);                  \
+            exit(1);                                                                               \
+        }                                                                                          \
+        checks++;                                                                                  \
+    } while (0)
+
+#define SIDE 64u
+/* past a slab's chunk (POULSBACK_SLAB_BYTES): a buffer has a BO of its own */
+#define OWN_BO ((1u << 20) + 4096u)
+
+/* ---- the writer's calls ---- */
+struct group;
+struct group *poulsback_frame_resolved(struct poulsback_frame_writer *,
+                                       const poulsback_frame_shape *);
+
+/* The call with number AT from now on (0: none) fails: a GPU draw with ERROR, or by its reservation
+ * (LATE: by its pixel task) where ERROR is 0, and AGAIN more GPU draws after it; the others with
+ * -EOPNOTSUPP. */
+static struct {
+    unsigned draw, again, object, pair, prepare, end;
+    int error;
+    bool late;
+} at;
+static uint32_t refused_texture; /* the first texture BO of the last draw refused */
+/* The GPU draws asked for, the jobs submitted before each, the rows its mask leaves, and the number
+ * of those made. */
+#define ASKED 64u
+static struct {
+    unsigned count, made, submits[ASKED];
+    struct rows {
+        int32_t from, to;
+    } rows[ASKED];
+} asked;
+static bool hit(unsigned *n)
+{
+    return *n && !--*n;
+}
+/* What the frames that ended held. */
+static struct {
+    unsigned frames, draws;
+    bool color_load;
+    struct poulsback_frame_job job;
+} ended;
+static const struct poulsback_context *watched;
+
+int __real_poulsback_frame_draw_gpu(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+                                    const struct poulsback_frame_gpu_draw *);
+int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+                                    const struct poulsback_frame_gpu_draw *);
+int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *w,
+                                    const poulsback_frame_shape *shape,
+                                    const struct poulsback_frame_gpu_draw *draw)
+{
+    if (asked.count < ASKED) {
+        asked.rows[asked.count] = watched->mask_cut
+                                      ? (struct rows){watched->mask.y0, watched->mask.y1}
+                                      : (struct rows){0, (int32_t)watched->fb.height};
+        asked.submits[asked.count++] = captable_kernel.submits;
+    }
+    if (hit(&at.draw)) {
+        if (at.again)
+            at.again--, at.draw = 1;
+        if (at.error)
+            return at.error;
+        struct poulsback_frame_fragment fragment = *draw->fragment;
+        struct poulsback_frame_gpu_draw unencodable = *draw;
+        refused_texture = fragment.texture_bo_count ? fragment.texture_bo[0] : 0;
+        if (at.late)
+            fragment.temps = UINT_MAX, unencodable.fragment = &fragment;
+        else
+            CHECK(poulsback_frame_resolved(w, shape));
+        const unsigned before = poulsback_frame_draws(w);
+        const int e = __real_poulsback_frame_draw_gpu(w, shape, &unencodable);
+        CHECK(e == -EOPNOTSUPP && poulsback_frame_draws(w) == before);
+        return e;
+    }
+    const int e = __real_poulsback_frame_draw_gpu(w, shape, draw);
+    asked.made += !e;
+    return e;
+}
+int __real_poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *,
+                                         const poulsback_frame_shape *const[2],
+                                         const struct poulsback_frame_gpu_draw[2]);
+int __wrap_poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *,
+                                         const poulsback_frame_shape *const[2],
+                                         const struct poulsback_frame_gpu_draw[2]);
+int __wrap_poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *w,
+                                         const poulsback_frame_shape *const shape[2],
+                                         const struct poulsback_frame_gpu_draw draw[2])
+{
+    return hit(&at.pair) ? -EOPNOTSUPP : __real_poulsback_frame_draw_gpu_pair(w, shape, draw);
+}
+int __real_poulsback_frame_draw(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+                                const struct poulsback_frame_vertices *);
+int __wrap_poulsback_frame_draw(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+                                const struct poulsback_frame_vertices *);
+int __wrap_poulsback_frame_draw(struct poulsback_frame_writer *w,
+                                const poulsback_frame_shape *shape,
+                                const struct poulsback_frame_vertices *vertices)
+{
+    return hit(&at.object) ? -EOPNOTSUPP : __real_poulsback_frame_draw(w, shape, vertices);
+}
+int __real_poulsback_frame_prepare(struct poulsback_frame_writer *,
+                                   const struct poulsback_frame_space *,
+                                   const struct poulsback_frame_prepare *, uint32_t);
+int __wrap_poulsback_frame_prepare(struct poulsback_frame_writer *,
+                                   const struct poulsback_frame_space *,
+                                   const struct poulsback_frame_prepare *, uint32_t);
+int __wrap_poulsback_frame_prepare(struct poulsback_frame_writer *w,
+                                   const struct poulsback_frame_space *space,
+                                   const struct poulsback_frame_prepare *in, uint32_t count)
+{
+    return hit(&at.prepare) ? -EOPNOTSUPP : __real_poulsback_frame_prepare(w, space, in, count);
+}
+int __real_poulsback_frame_end(struct poulsback_frame_writer *,
+                               const struct poulsback_frame_buffer *,
+                               const struct poulsback_frame_buffer *, struct poulsback_frame_job *);
+int __wrap_poulsback_frame_end(struct poulsback_frame_writer *,
+                               const struct poulsback_frame_buffer *,
+                               const struct poulsback_frame_buffer *, struct poulsback_frame_job *);
+int __wrap_poulsback_frame_end(struct poulsback_frame_writer *w,
+                               const struct poulsback_frame_buffer *target,
+                               const struct poulsback_frame_buffer *depth,
+                               struct poulsback_frame_job *job)
+{
+    if (hit(&at.end))
+        return -EOPNOTSUPP;
+    ended.frames++;
+    ended.draws += poulsback_frame_draws(w);
+    ended.color_load = watched->color_load;
+    const int e = __real_poulsback_frame_end(w, target, depth, job);
+    ended.job = *job;
+    return e;
+}
+
+/* ---- a context and its draws ---- */
+struct scene {
+    struct pipe_screen *screen;
+    struct pipe_context *p;
+    const struct poulsback_context *c;
+    struct pipe_resource *color, *zs;
+    void *plain, *textured;
+};
+static void *program(struct pipe_context *p, bool vertex, const char *text)
+{
+    struct tgsi_token tokens[4096];
+    CHECK(tgsi_text_translate(text, tokens, ARRAY_SIZE(tokens)));
+    const struct pipe_shader_state s = {.type = PIPE_SHADER_IR_TGSI, .tokens = tokens};
+    void *made = vertex ? p->create_vs_state(p, &s) : p->create_fs_state(p, &s);
+    CHECK(made);
+    return made;
+}
+static struct pipe_resource *image_of(struct pipe_screen *screen, enum pipe_format format,
+                                      unsigned side)
+{
+    struct pipe_resource *r = screen->resource_create(
+        screen,
+        &(struct pipe_resource){.target = PIPE_TEXTURE_2D,
+                                .format = format,
+                                .width0 = side,
+                                .height0 = side,
+                                .depth0 = 1,
+                                .array_size = 1,
+                                .bind = format == PIPE_FORMAT_Z24_UNORM_S8_UINT
+                                            ? PIPE_BIND_DEPTH_STENCIL
+                                            : PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW});
+    CHECK(r);
+    return r;
+}
+static struct pipe_resource *image(struct pipe_screen *screen, enum pipe_format format)
+{
+    return image_of(screen, format, SIDE);
+}
+static void rasterizer_with(struct pipe_context *p, bool pair, bool scissor)
+{
+    const struct pipe_rasterizer_state r = {.half_pixel_center = 1,
+                                            .bottom_edge_rule = 1,
+                                            .depth_clip_near = 1,
+                                            .depth_clip_far = 1,
+                                            .line_width = 1,
+                                            .point_size = 1,
+                                            .front_ccw = 1,
+                                            .scissor = scissor,
+                                            .offset_tri = pair,
+                                            .offset_units = pair ? 1.0f : 0.0f,
+                                            .fill_back = pair ? PIPE_POLYGON_MODE_LINE
+                                                              : PIPE_POLYGON_MODE_FILL};
+    p->bind_rasterizer_state(p, p->create_rasterizer_state(p, &r));
+}
+static void rasterizer(struct pipe_context *p, bool pair)
+{
+    rasterizer_with(p, pair, false);
+}
+/* The draws' buffers live until the scene is closed or the next begins, so that no later BO takes a
+ * handle. */
+static struct pipe_resource *kept[256];
+static unsigned kept_count;
+static void let_go(void)
+{
+    while (kept_count)
+        pipe_resource_reference(&kept[--kept_count], NULL);
+}
+static unsigned held; /* the kernel's BOs before the scene */
+static struct scene scene_of(enum pipe_format format, bool depth, unsigned side)
+{
+    let_go();
+    held = captable_held();
+    struct scene s = {.screen = poulsback_drm_screen_create(captable_device(), NULL)};
+    struct pipe_context *p = s.p = s.screen ? s.screen->context_create(s.screen, NULL, 0) : NULL;
+    s.c = watched = (const struct poulsback_context *)p;
+    CHECK(p);
+    memset(&at, 0, sizeof(at));
+    memset(&ended, 0, sizeof(ended));
+    memset(&asked, 0, sizeof(asked));
+    captable_kernel.submits = 0;
+    const struct pipe_blend_state b = {.rt[0].colormask = PIPE_MASK_RGBA};
+    const struct pipe_depth_stencil_alpha_state z = {0};
+    const struct pipe_vertex_element e[2] = {
+        {.src_format = PIPE_FORMAT_R32G32_FLOAT, .src_stride = 24},
+        {.src_format = PIPE_FORMAT_R32G32B32A32_FLOAT, .src_stride = 24, .src_offset = 8}};
+    struct pipe_framebuffer_state fb = {.width = side, .height = side, .nr_cbufs = 1};
+    fb.cbufs[0].texture = s.color = image_of(s.screen, format, side);
+    fb.cbufs[0].format = format;
+    if (depth) {
+        fb.zsbuf.texture = s.zs = image_of(s.screen, PIPE_FORMAT_Z24_UNORM_S8_UINT, side);
+        fb.zsbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+    }
+    rasterizer(p, false);
+    p->bind_blend_state(p, p->create_blend_state(p, &b));
+    p->bind_depth_stencil_alpha_state(p, p->create_depth_stencil_alpha_state(p, &z));
+    p->bind_vertex_elements_state(p, p->create_vertex_elements_state(p, 2, e));
+    p->bind_vs_state(p, program(p, true,
+                                "VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\n"
+                                "DCL OUT[1], GENERIC[0]\nIMM[0] FLT32 {0.0, 1.0, 0.0, 0.0}\n"
+                                "MOV OUT[0].xy, IN[0].xyyy\nMOV OUT[0].zw, IMM[0].xxxy\n"
+                                "MOV OUT[1], IN[1]\nEND\n"));
+    s.plain = program(p, false,
+                      "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
+                      "MOV OUT[0], IN[0]\nEND\n");
+    s.textured = program(p, false,
+                         "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
+                         "DCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nDCL TEMP[0]\n"
+                         "TEX TEMP[0], IN[0], SAMP[0], 2D\nMOV OUT[0], TEMP[0]\nEND\n");
+    p->bind_fs_state(p, s.plain);
+    p->set_framebuffer_state(p, &fb);
+    p->set_viewport_states(
+        p, 0, 1,
+        &(struct pipe_viewport_state){.scale = {(float)side / 2, -(float)side / 2, 0.5f},
+                                      .translate = {(float)side / 2, (float)side / 2, 0.5f},
+                                      .swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y,
+                                      .swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z,
+                                      .swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W});
+    p->set_sample_mask(p, UINT_MAX);
+    p->set_min_samples(p, 1);
+    return s;
+}
+static struct scene scene_with(enum pipe_format format, bool depth)
+{
+    return scene_of(format, depth, SIDE);
+}
+static struct scene scene(enum pipe_format format)
+{
+    return scene_with(format, false);
+}
+static void clear(const struct scene *s, const struct pipe_scissor_state *part)
+{
+    s->p->clear(s->p, PIPE_CLEAR_COLOR0, PIPE_MASK_RGBA, 0, part,
+                &(union pipe_color_union){.f = {0.5f, 0, 1, 1}}, 1.0, 0);
+}
+/* The corners of a rectangle of half-extent H; the first three are a triangle. */
+static const float (*vertices(float h))[6]
+{
+    static float v[4][6];
+    for (unsigned i = 0; i < 4; i++) {
+        v[i][0] = i & 1u ? h : -h;
+        v[i][1] = i & 2u ? h : -h;
+        v[i][2] = v[i][5] = 1.0f;
+    }
+    return (const float (*)[6])v;
+}
+static struct pipe_resource *buffer(const struct scene *s, float h)
+{
+    struct pipe_resource *b = s->screen->resource_create(
+        s->screen, &(struct pipe_resource){.target = PIPE_BUFFER,
+                                           .format = PIPE_FORMAT_R8_UNORM,
+                                           .width0 = OWN_BO,
+                                           .height0 = 1,
+                                           .depth0 = 1,
+                                           .array_size = 1,
+                                           .bind = PIPE_BIND_VERTEX_BUFFER});
+    CHECK(b);
+    s->p->buffer_subdata(s->p, b, PIPE_MAP_WRITE, 0, 4u * 24u, vertices(h));
+    return b;
+}
+static void draw_from(const struct scene *s, struct pipe_resource *b, unsigned count)
+{
+    s->p->set_vertex_buffers(s->p, 1, &(struct pipe_vertex_buffer){.buffer.resource = b});
+    s->p->draw_vbo(s->p,
+                   &(struct pipe_draw_info){.mode = count == 3u ? MESA_PRIM_TRIANGLES
+                                                                : MESA_PRIM_TRIANGLE_STRIP,
+                                            .instance_count = 1,
+                                            .max_index = count - 1u},
+                   0, NULL, &(struct pipe_draw_start_count_bias){.count = count}, 1);
+}
+/* Draws the open calls. */
+static void draw_now(const struct scene *s)
+{
+    poulsback_context_draw_close((struct poulsback_context *)s->p);
+}
+/* A small triangle from a buffer of its own, whose BO's handle it returns. */
+static uint32_t draw(const struct scene *s)
+{
+    struct pipe_resource *b = buffer(s, 0.5f);
+    struct poulsback_resource_gpu gpu;
+    draw_from(s, b, 3);
+    draw_now(s);
+    CHECK(!poulsback_resource_buffer_peek(b, &gpu) && gpu.handle);
+    if (kept_count < ARRAY_SIZE(kept))
+        kept[kept_count++] = b;
+    return gpu.handle;
+}
+static uint32_t refused_draw(const struct scene *s)
+{
+    at.draw = 1;
+    const uint32_t handle = draw(s);
+    CHECK(!at.draw);
+    return handle;
+}
+static void flush(const struct scene *s)
+{
+    s->p->flush(s->p, NULL, 0);
+}
+static bool listed(uint32_t handle)
+{
+    for (uint32_t i = 0; i < ended.job.bo_count; i++)
+        if (ended.job.bos[i].handle == handle)
+            return true;
+    return false;
+}
+
+/* A few open scenes of large targets would fill a class of the kernel's addresses. */
+static void closed(struct scene *s)
+{
+    s->p->destroy(s->p);
+    watched = NULL;
+    pipe_resource_reference(&s->color, NULL);
+    pipe_resource_reference(&s->zs, NULL);
+    let_go();
+    s->screen->destroy(s->screen);
+    CHECK(captable_held() == held);
+}
+
+/* ---- skipped draws ---- */
+static void between_draws(bool late)
+{
+    const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    struct pipe_resource *t = image(s.screen, PIPE_FORMAT_B8G8R8A8_UNORM);
+    struct pipe_sampler_view template;
+    u_sampler_view_default_template(&template, t, t->format);
+    struct pipe_sampler_view *view = s.p->create_sampler_view(s.p, t, &template);
+    void *sampler = s.p->create_sampler_state(s.p, &(struct pipe_sampler_state){0});
+    CHECK(view && sampler);
+    s.p->bind_sampler_states(s.p, MESA_SHADER_FRAGMENT, 0, 1, &sampler);
+    s.p->set_sampler_views(s.p, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+    at.late = late;
+    clear(&s, NULL);
+    const uint32_t first = draw(&s);
+    s.p->bind_fs_state(s.p, s.textured);
+    const uint32_t skipped = refused_draw(&s);
+    CHECK(!s.c->error && s.c->skipped == 1 && !s.c->frame_texture_count);
+    const uint32_t texture = refused_texture;
+    CHECK(texture);
+    s.p->bind_fs_state(s.p, s.plain);
+    const uint32_t last = draw(&s);
+    flush(&s);
+    CHECK(!s.c->error && s.c->skipped == 1 && captable_kernel.submits == 1);
+    CHECK(ended.frames == 1 && ended.draws == 2 && !ended.color_load);
+    CHECK(listed(first) && listed(last) && !listed(skipped) && !listed(texture));
+    /* the same draw again is made and holds its texture */
+    clear(&s, NULL);
+    s.p->bind_fs_state(s.p, s.textured);
+    const uint32_t made = draw(&s);
+    CHECK(s.c->frame_texture_count == 1);
+    flush(&s);
+    CHECK(!s.c->error && s.c->skipped == 1 && ended.frames == 2 && listed(made) && listed(texture));
+}
+/* A draw that tests and writes depth and stencil in a scissor makes helper objects. Skipped, it
+ * leaves them, and the same draw after it makes none again: the frame has what it has without the
+ * refusal. */
+static void helpers(void)
+{
+    for (unsigned cleared = 0; cleared < 2; cleared++) {
+        unsigned draws[3];
+        for (unsigned refusal = 0; refusal < 3; refusal++) {
+            const struct scene s = scene_with(PIPE_FORMAT_B8G8R8A8_UNORM, true);
+            const struct pipe_stencil_state stencil = {.enabled = 1,
+                                                       .func = PIPE_FUNC_ALWAYS,
+                                                       .zpass_op = PIPE_STENCIL_OP_INCR,
+                                                       .valuemask = 0xff,
+                                                       .writemask = 0xff};
+            const struct pipe_depth_stencil_alpha_state z = {.depth_enabled = 1,
+                                                             .depth_writemask = 1,
+                                                             .depth_func = PIPE_FUNC_LEQUAL,
+                                                             .stencil[0] = stencil};
+            s.p->clear(s.p, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTHSTENCIL, PIPE_MASK_RGBA, 0xff, NULL,
+                       &(union pipe_color_union){.f = {0}}, 1.0, 0);
+            if (!cleared) {
+                flush(&s);
+                ended.draws = 0;
+            }
+            s.p->bind_depth_stencil_alpha_state(s.p,
+                                                s.p->create_depth_stencil_alpha_state(s.p, &z));
+            rasterizer_with(s.p, false, true);
+            s.p->set_scissor_states(
+                s.p, 0, 1,
+                &(struct pipe_scissor_state){.minx = 8, .miny = 8, .maxx = 40, .maxy = 40});
+            if (refusal) {
+                at.late = refusal == 2;
+                refused_draw(&s);
+                CHECK(!s.c->stencil_dirty || !cleared);
+            }
+            draw(&s);
+            flush(&s);
+            CHECK(!s.c->error && s.c->skipped == (refusal != 0));
+            CHECK(captable_kernel.submits == 2u - cleared);
+            draws[refusal] = ended.draws;
+        }
+        CHECK(draws[0] > 1 && draws[1] == draws[0] && draws[2] == draws[0]);
+    }
+}
+/* A frame whose only draw was skipped has its clear, or loads the target: by the background object
+ * or, for a format that has none, by a draw. */
+static void alone(void)
+{
+    struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    clear(&s, NULL);
+    refused_draw(&s);
+    flush(&s);
+    CHECK(!s.c->error && s.c->skipped == 1 && captable_kernel.submits == 1 && !ended.color_load);
+    static const enum pipe_format formats[] = {PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R8G8_UNORM};
+    for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
+        s = scene(formats[i]);
+        clear(&s, NULL);
+        flush(&s);
+        at.draw = 1u + i; /* past the load's own draw */
+        const uint32_t skipped = draw(&s);
+        CHECK(!at.draw && !s.c->error && s.c->skipped == 1);
+        flush(&s);
+        CHECK(!s.c->error && captable_kernel.submits == 2 && ended.color_load && !listed(skipped));
+    }
+}
+/* A first draw over the whole target spares its load. Skipped, it leaves no frame, and the next
+ * draw's loads. */
+static void covering(bool depth)
+{
+    struct scene s = scene_with(PIPE_FORMAT_B8G8R8A8_UNORM, depth);
+    const struct pipe_resource *planes = s.c->fb.zsbuf.texture;
+    if (depth) {
+        s.p->clear(s.p, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTHSTENCIL, PIPE_MASK_RGBA, 0xff, NULL,
+                   &(union pipe_color_union){.f = {0}}, 1.0, 0);
+        flush(&s);
+        captable_kernel.submits = 0;
+    }
+    draw_from(&s, buffer(&s, 1.0f), 4);
+    draw_now(&s);
+    flush(&s);
+    CHECK(!s.c->error && captable_kernel.submits == 1 && !ended.color_load);
+    const uint8_t valid = planes ? poulsback_resource_zs_valid_mask(planes) : 0;
+    CHECK(!depth || valid);
+    at.draw = 1;
+    draw_from(&s, buffer(&s, 1.0f), 4);
+    draw_now(&s);
+    CHECK(!at.draw && !s.c->error && s.c->skipped == 1 && !s.c->frame && !s.c->frame_texture_count);
+    flush(&s);
+    CHECK(captable_kernel.submits == 1);
+    CHECK(!planes || poulsback_resource_zs_valid_mask(planes) == valid);
+    draw(&s);
+    flush(&s);
+    CHECK(!s.c->error && s.c->skipped == 1 && captable_kernel.submits == 2 && ended.color_load);
+}
+/* The same draw by a program whose uniform value is new, not its first (9), and waits: the writer
+ * refuses the program, and the value's variant draws the call at once. It comes in a frame of its
+ * own, as the first one was dropped, and that frame loads the target, by a draw where FORMAT has no
+ * background object. Refused as well, the call is skipped after two attempts, and the frame keeps
+ * its load. */
+static void covering_waits(enum pipe_format format, bool late)
+{
+    const bool load_draw = format != PIPE_FORMAT_B8G8R8A8_UNORM;
+    const struct scene s = scene(format);
+    s.p->bind_fs_state(s.p, program(s.p, false,
+                                    "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
+                                    "DCL CONST[0][0]\nDCL TEMP[0]\nIMM[0] INT32 {3, 0, 0, 0}\n"
+                                    "USEQ TEMP[0].x, CONST[0][0].xxxx, IMM[0].xxxx\n"
+                                    "UCMP OUT[0], TEMP[0].xxxx, IN[0], IN[0].wzyx\nEND\n"));
+    const struct state *fs = s.c->bound[FS];
+    CHECK(fs->u.fs.folds == 1);
+    for (int value = 9; value < 15 - load_draw; value++) {
+        const bool refused = value > 10, always = value == 14;
+        const unsigned loads = refused && load_draw, skipped = s.c->skipped,
+                       submits = captable_kernel.submits;
+        const uint64_t compiled = fs->u.fs.fold_frame;
+        const int constants[4] = {value};
+        s.p->set_constant_buffer(s.p, MESA_SHADER_FRAGMENT, 0,
+                                 &(struct pipe_constant_buffer){.buffer_size = sizeof(constants),
+                                                                .user_buffer = constants});
+        asked.count = asked.made = ended.draws = 0;
+        at.draw = refused, at.again = always ? 8 : 0, at.late = late;
+        draw_from(&s, buffer(&s, 1.0f), 4);
+        draw_now(&s);
+        CHECK(!s.c->error && asked.count == 1u + refused + loads);
+        CHECK(asked.made == (always ? 0u : 1u + loads));
+        CHECK(s.c->skipped == skipped + always && s.c->frame);
+        CHECK((fs->u.fs.fold_frame != compiled) == (refused || value == 9));
+        CHECK(at.again == (always ? 6u : 0u));
+        memset(&at, 0, sizeof(at));
+        flush(&s);
+        CHECK(!s.c->error && captable_kernel.submits == submits + 1u);
+        /* a job without a draw has an empty object */
+        CHECK(ended.draws == 1u + loads && ended.color_load == refused);
+    }
+    s.p->bind_fs_state(s.p, s.plain);
+    draw(&s);
+    flush(&s);
+    CHECK(!s.c->error && s.c->skipped == !load_draw && ended.color_load);
+}
+static void queries(void)
+{
+    for (unsigned beside = 0; beside < 2; beside++) {
+        const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+        struct pipe_query *q = s.p->create_query(s.p, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+        union pipe_query_result result = {.u64 = 7};
+        clear(&s, NULL);
+        CHECK(q && s.p->begin_query(s.p, q));
+        refused_draw(&s);
+        CHECK(!s.c->frame_query_mask && !s.c->query_vistest);
+        if (beside)
+            draw(&s);
+        CHECK(s.c->frame_query_mask == beside);
+        CHECK(s.p->end_query(s.p, q));
+        CHECK(s.p->get_query_result(s.p, q, true, &result) && !result.u64);
+        flush(&s);
+        CHECK(!s.c->error && s.c->skipped == 1 && captable_kernel.submits == 1);
+        s.p->destroy_query(s.p, q);
+    }
+}
+/* Calls drawn as one: refused as one they are drawn apart, and one refused again is skipped alone.
+ */
+static void joined_calls(void)
+{
+    for (unsigned again = 0; again < 2; again++) {
+        const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+        struct pipe_resource *b = buffer(&s, 0.5f);
+        clear(&s, NULL);
+        draw_from(&s, b, 3);
+        draw_from(&s, b, 3);
+        CHECK(!s.c->t_draws && s.c->open.count == 2);
+        at.draw = 1, at.again = again;
+        flush(&s);
+        CHECK(!at.draw && !s.c->error && s.c->skipped == again);
+        CHECK(captable_kernel.submits == 1 && ended.draws == 2u - again);
+    }
+}
+
+/* ---- draws of much code: bands and split frames ---- */
+#define WIDE 1024u
+/* A fragment program of STEPS multiply-adds of four components, each needing the one before. */
+static void *heavy(const struct scene *s, unsigned steps)
+{
+    static char text[16384];
+    int n = snprintf(text, sizeof(text),
+                     "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
+                     "DCL TEMP[0]\nMOV TEMP[0], IN[0]\n");
+    for (unsigned i = 0; i < steps; i++) {
+        CHECK(n > 0 && n < (int)sizeof(text));
+        n += snprintf(text + n, sizeof(text) - (size_t)n,
+                      "MAD TEMP[0], TEMP[0], TEMP[0].yzwx, IN[0].wzyx\n");
+    }
+    CHECK(n > 0 && n < (int)sizeof(text));
+    n += snprintf(text + n, sizeof(text) - (size_t)n, "MOV OUT[0], TEMP[0]\nEND\n");
+    CHECK(n > 0 && n < (int)sizeof(text));
+    return program(s->p, false, text);
+}
+/* A context whose draws test and write DEPTH, its planes and its colour cleared. */
+static struct scene wide(bool depth)
+{
+    const struct scene s = scene_of(PIPE_FORMAT_B8G8R8A8_UNORM, depth, WIDE);
+    const struct pipe_depth_stencil_alpha_state z = {
+        .depth_enabled = depth, .depth_writemask = depth, .depth_func = PIPE_FUNC_LEQUAL};
+    s.p->bind_depth_stencil_alpha_state(s.p, s.p->create_depth_stencil_alpha_state(s.p, &z));
+    s.p->clear(s.p, PIPE_CLEAR_COLOR0 | (depth ? PIPE_CLEAR_DEPTHSTENCIL : 0u), PIPE_MASK_RGBA,
+               0xff, NULL, &(union pipe_color_union){.f = {0}}, 1.0, 0);
+    return s;
+}
+static uint8_t planes(const struct scene *s)
+{
+    const struct pipe_resource *zs = s->c->fb.zsbuf.texture;
+    return zs ? poulsback_resource_zs_valid_mask(zs) : 0;
+}
+static struct poulsback_submit_reg raster(uint32_t offset)
+{
+    for (uint32_t i = 0; i < ended.job.raster_count; i++)
+        if (ended.job.raster[i].offset == offset)
+            return ended.job.raster[i];
+    CHECK(!"a raster register");
+    return (struct poulsback_submit_reg){0};
+}
+static uint32_t zls(void)
+{
+    return raster(0x480).value;
+}
+/* The last job loads the depth from the scratch, 32-bit floats, and stores the attachment's
+ * 24 bits. */
+static void chain_ended(void)
+{
+    const uint32_t word = zls();
+    CHECK((word & SGX535_ZLS_FORMATS) == sgx535_zls_formats(SGX535_ZLS_F32Z, SGX535_ZLS_I24ZI8S));
+    CHECK((word & SGX535_ZLS_DEPTH_LOAD) == SGX535_ZLS_DEPTH_LOAD);
+    CHECK((word & SGX535_ZLS_DEPTH_STORE & ~SGX535_ZLS_FORCE_STORE) ==
+          (SGX535_ZLS_DEPTH_STORE & ~SGX535_ZLS_FORCE_STORE));
+    /* the load base; the store base and the attachment's top address bits */
+    const uint32_t from = raster(0x484).bo, to = raster(0x488).bo;
+    CHECK(from && to && from != to && raster(0xcb0).bo == to);
+    CHECK(!(ended.job.bos[from - 1u].flags & POULSBACK_SUBMIT_BO_WRITE));
+    CHECK(ended.job.bos[to - 1u].flags & POULSBACK_SUBMIT_BO_WRITE);
+}
+/* The asked draws from FIRST are the bands of the whole target, one below the other. */
+static void whole(unsigned first, unsigned count)
+{
+    CHECK(!asked.rows[first].from && asked.rows[first + count - 1u].to == (int32_t)WIDE);
+    for (unsigned i = first; i < first + count; i++) {
+        CHECK(asked.rows[i].from < asked.rows[i].to);
+        CHECK(i == first || asked.rows[i].from == asked.rows[i - 1u].to);
+    }
+}
+/* The draw ends at the band refused: the bands before it stay, and nothing of the banding is left
+ * for the next draw, which has its own bands or none. The draw is long enough to split the frame
+ * between two of its bands, so that a refused band can also be a new job's first. */
+static void bands(bool depth, bool late)
+{
+    enum { STEPS = 160 };
+    struct scene s = wide(depth);
+    s.p->bind_fs_state(s.p, heavy(&s, STEPS));
+    draw(&s);
+    const unsigned count = asked.count;
+    CHECK(count >= 6 && count < ASKED / 2u && !s.c->error && !s.c->skipped);
+    unsigned before[ASKED];
+    memcpy(before, asked.submits, sizeof(before));
+    CHECK(!before[0] && before[count - 1u] == 1);
+    whole(0, count);
+    s.p->bind_fs_state(s.p, s.plain);
+    draw(&s);
+    flush(&s);
+    CHECK(captable_kernel.submits == 2 && asked.made == count + 1u && !s.c->chain_depth);
+    const uint8_t valid = planes(&s);
+    const uint32_t control = zls();
+    CHECK(!depth || valid);
+    if (depth)
+        chain_ended();
+    closed(&s);
+    for (unsigned k = 0; k < count; k++) {
+        s = wide(depth);
+        void *long_program = heavy(&s, STEPS);
+        s.p->bind_fs_state(s.p, long_program);
+        at.draw = k + 1u, at.late = late;
+        const uint32_t refused = draw(&s);
+        CHECK(!at.draw && !s.c->error && s.c->skipped == 1 && s.c->frame && asked.count == k + 1u);
+        CHECK(!s.c->banded && !s.c->band_rows && captable_kernel.submits == before[k]);
+        CHECK((s.c->chain_depth != NULL) == (depth && before[k]));
+        /* a draw of one operation: over the whole target, in no band */
+        s.p->bind_fs_state(s.p, s.plain);
+        draw(&s);
+        CHECK(asked.count == k + 2u);
+        whole(k + 1u, 1);
+        flush(&s);
+        CHECK(!s.c->error && s.c->skipped == 1 && !s.c->chain_depth);
+        CHECK(captable_kernel.submits == before[k] + 1u && asked.made == k + 1u);
+        CHECK(ended.color_load == (before[k] != 0) && planes(&s) == valid);
+        CHECK(!before[k] || zls() == control);
+        if (depth && before[k])
+            chain_ended();
+        /* the bands made in this job keep the draw's buffer in its list */
+        CHECK(listed(refused) == (k && before[k] == before[k - 1u]));
+        /* the same draw again has every band */
+        s.p->bind_fs_state(s.p, long_program);
+        draw(&s);
+        whole(k + 2u, count);
+        flush(&s);
+        CHECK(!s.c->error && s.c->skipped == 1 && asked.made == k + 1u + count);
+        CHECK(!s.c->chain_depth && planes(&s) == valid);
+        closed(&s);
+    }
+}
+/* The first and the second band refused under an occlusion query, whose counter the first band made
+ * takes, and of the first of two joined calls: the second has all its bands. */
+static void bands_of_others(void)
+{
+    enum { STEPS = 60 };
+    unsigned count = 0;
+    for (unsigned k = 0; k < 3; k++) { /* no refusal, the first band, the second */
+        struct scene s = wide(false);
+        struct pipe_query *q = s.p->create_query(s.p, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+        CHECK(q && s.p->begin_query(s.p, q));
+        s.p->bind_fs_state(s.p, heavy(&s, STEPS));
+        at.draw = k;
+        draw(&s);
+        CHECK(!at.draw && !s.c->error && s.c->skipped == (k != 0));
+        CHECK(!s.c->frame_query_mask == (k == 1));
+        if (!k)
+            count = asked.count;
+        CHECK(count > 2);
+        CHECK(s.p->end_query(s.p, q));
+        flush(&s);
+        CHECK(!s.c->error && captable_kernel.submits == 1 && asked.made == (k ? k - 1u : count));
+        s.p->destroy_query(s.p, q);
+        closed(&s);
+
+        s = wide(false);
+        struct pipe_resource *b = buffer(&s, 0.5f);
+        s.p->bind_fs_state(s.p, heavy(&s, STEPS));
+        draw_from(&s, b, 3);
+        draw_from(&s, b, 3);
+        CHECK(!s.c->t_draws && s.c->open.count == 2);
+        at.draw = k;
+        flush(&s);
+        CHECK(!at.draw && !s.c->error && s.c->skipped == (k != 0));
+        CHECK(asked.made == count + (k ? k - 1u : count));
+        pipe_resource_reference(&b, NULL);
+        closed(&s);
+    }
+}
+/* A draw that passes the job's budget splits the frame before it is made. Refused then, it leaves
+ * the next job its loads and, over an attachment, the depth chain, which that job stores into the
+ * attachment whether or not it gets a draw. SPLITS: at the chain's first split or its second. */
+static void split_frames(bool depth, bool late, unsigned splits)
+{
+    enum { STEPS = 16 };
+    struct scene s = wide(depth);
+    s.p->bind_fs_state(s.p, heavy(&s, STEPS));
+    unsigned count = 0;
+    while (captable_kernel.submits < splits) {
+        draw(&s);
+        count++;
+        CHECK(!s.c->error && asked.count == count && count < ASKED);
+    }
+    CHECK(count > 2u * splits && (s.c->chain_depth != NULL) == depth);
+    flush(&s);
+    CHECK(captable_kernel.submits == splits + 1u && asked.made == count && !s.c->chain_depth);
+    const uint8_t valid = planes(&s);
+    const uint32_t control = zls();
+    CHECK(!depth || valid);
+    if (depth)
+        chain_ended();
+    closed(&s);
+    for (unsigned after = 0; after < 2; after++) {
+        s = wide(depth);
+        s.p->bind_fs_state(s.p, heavy(&s, STEPS));
+        for (unsigned i = 1; i < count; i++)
+            draw(&s);
+        CHECK(captable_kernel.submits == splits - 1u);
+        at.late = late;
+        const uint32_t skipped = refused_draw(&s);
+        CHECK(!s.c->error && s.c->skipped == 1 && s.c->frame && !s.c->loop_job);
+        CHECK(captable_kernel.submits == splits && (s.c->chain_depth != NULL) == depth);
+        if (after)
+            draw(&s);
+        CHECK(captable_kernel.submits == splits);
+        flush(&s);
+        CHECK(!s.c->error && s.c->skipped == 1 && !s.c->chain_depth && ended.color_load);
+        CHECK(captable_kernel.submits == splits + 1u && asked.made == count - 1u + after);
+        CHECK(planes(&s) == valid && zls() == control && !listed(skipped));
+        if (depth)
+            chain_ended();
+        closed(&s);
+    }
+}
+
+/* ---- mipmap passes and copied targets ---- */
+#define TEXEL 0xff4080c0u
+/* An image with LEVELS levels, the first full of TEXEL; the others too when ALL. */
+static struct pipe_resource *chain(const struct scene *s, unsigned height, unsigned levels,
+                                   bool all)
+{
+    static uint32_t texels[SIDE * SIDE];
+    for (unsigned i = 0; i < ARRAY_SIZE(texels); i++)
+        texels[i] = TEXEL;
+    struct pipe_resource *r = s->screen->resource_create(
+        s->screen,
+        &(struct pipe_resource){.target = PIPE_TEXTURE_2D,
+                                .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                .width0 = SIDE,
+                                .height0 = height,
+                                .depth0 = 1,
+                                .array_size = 1,
+                                .last_level = levels - 1u,
+                                .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW});
+    CHECK(r);
+    for (unsigned level = 0; level < (all ? levels : 1u); level++) {
+        const struct pipe_box box = {
+            .width = (int)(SIDE >> level), .height = (int)(height >> level), .depth = 1};
+        s->p->texture_subdata(s->p, r, level, PIPE_MAP_WRITE, &box, texels, SIDE * 4u, 0);
+    }
+    return r;
+}
+/* Every texel of LEVEL of R, through the CPU, is TEXEL. */
+static void untouched(const struct scene *s, struct pipe_resource *r, unsigned level)
+{
+    const struct pipe_box box = {
+        .width = (int)(r->width0 >> level), .height = (int)(r->height0 >> level), .depth = 1};
+    struct pipe_transfer *t;
+    const uint8_t *map = s->p->texture_map(s->p, r, level, PIPE_MAP_READ, &box, &t);
+    CHECK(map);
+    unsigned other = 0;
+    for (int y = 0; y < box.height; y++)
+        for (int x = 0; x < box.width; x++)
+            other += ((const uint32_t *)(map + (size_t)y * t->stride))[x] != TEXEL;
+    s->p->texture_unmap(s->p, t);
+    CHECK(!other);
+}
+/* A mipmap pass whose draw is refused queues nothing, and the CPU makes all levels; the next chain
+ * has every pass. */
+static void mipmaps(bool late)
+{
+    enum { LEVELS = 7 };
+    unsigned count = 0;
+    for (unsigned k = 0; k <= count; k++) { /* no refusal, then each draw */
+        struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+        struct pipe_resource *r = chain(&s, SIDE, LEVELS, false);
+        at.draw = k, at.late = late;
+        CHECK(s.p->generate_mipmap(s.p, r, r->format, 0, LEVELS - 1, 0, 0));
+        CHECK(!at.draw && !s.c->error && s.c->skipped == (k != 0));
+        CHECK(!s.c->mipmap_pass && !s.c->frame);
+        /* the first level's job, and the tail's with the other draws */
+        CHECK(captable_kernel.submits == (k ? k > 1 : 2u));
+        if (!k)
+            count = asked.count;
+        CHECK(count > 1 && asked.count == (k ? k : count) && asked.made == (k ? k - 1u : count));
+        for (unsigned level = 1; k && level < LEVELS; level++)
+            untouched(&s, r, level);
+        const unsigned made = asked.made;
+        CHECK(s.p->generate_mipmap(s.p, r, r->format, 0, LEVELS - 1, 0, 0));
+        CHECK(!s.c->error && asked.made == made + count);
+        /* the context's own target is bound again */
+        CHECK(s.c->fb.cbufs[0].texture == s.color);
+        const unsigned submits = captable_kernel.submits;
+        clear(&s, NULL);
+        draw(&s);
+        flush(&s);
+        CHECK(!s.c->error && captable_kernel.submits == submits + 1u && !ended.color_load);
+        pipe_resource_reference(&r, NULL);
+        closed(&s);
+    }
+}
+/* A level without target words is drawn through a copy. A refused draw that was to cover it leaves
+ * the level's bytes; the next draw has them loaded and is stored. */
+static void copied_target(bool late)
+{
+    struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    struct pipe_resource *r = chain(&s, SIDE / 2u, 3, true);
+    struct pipe_framebuffer_state fb = {.width = SIDE / 2u, .height = SIDE / 4u, .nr_cbufs = 1};
+    fb.cbufs[0] = (struct pipe_surface){.texture = r, .format = r->format, .level = 1};
+    s.p->set_framebuffer_state(s.p, &fb);
+    CHECK(!s.c->error && s.c->colour_copy.image);
+    CHECK(s.c->fb.cbufs[0].texture == s.c->colour_copy.image);
+    struct pipe_resource *b = buffer(&s, 4.0f);
+    at.draw = 1, at.late = late;
+    draw_from(&s, b, 4);
+    draw_now(&s);
+    CHECK(!at.draw && !s.c->error && s.c->skipped == 1 && !s.c->frame);
+    CHECK(!s.c->colour_copy.written && !s.c->colour_copy.error && !s.c->colour_copy.held);
+    flush(&s);
+    CHECK(!captable_kernel.submits);
+    untouched(&s, r, 1);
+    draw(&s);
+    flush(&s);
+    CHECK(!s.c->error && s.c->skipped == 1 && captable_kernel.submits == 1 && ended.color_load);
+    CHECK(!s.c->colour_copy.written && !s.c->colour_copy.error && !s.c->colour_copy.held);
+    for (unsigned level = 0; level < 3; level++)
+        untouched(&s, r, level);
+    pipe_resource_reference(&b, NULL);
+    pipe_resource_reference(&r, NULL);
+    closed(&s);
+}
+
+/* ---- the line ---- */
+static unsigned lines(FILE *f, const char *what)
+{
+    char line[512];
+    unsigned n = 0;
+    rewind(f);
+    while (fgets(line, sizeof(line), f))
+        n += strstr(line, what) != NULL;
+    return n;
+}
+static void one_line(void)
+{
+    FILE *f = tmpfile();
+    const int stderr_was = dup(STDERR_FILENO);
+    CHECK(f && stderr_was >= 0 && dup2(fileno(f), STDERR_FILENO) >= 0);
+    unsigned skipped = 0;
+    for (unsigned k = 0; k < 2; k++) {
+        const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+        void *other = program(s.p, false,
+                              "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
+                              "MOV OUT[0], IN[0].yxzw\nEND\n");
+        clear(&s, NULL);
+        for (unsigned i = 0; i < 4; i++) {
+            s.p->bind_fs_state(s.p, i & 1u ? other : s.plain);
+            refused_draw(&s);
+        }
+        flush(&s);
+        skipped += s.c->skipped;
+    }
+    fflush(stderr);
+    CHECK(dup2(stderr_was, STDERR_FILENO) >= 0);
+    CHECK(skipped == 8 && lines(f, "draw skipped: ") == 2);
+    close(stderr_was);
+    fclose(f);
+}
+
+/* ---- what still stops ---- */
+static void stopped(const struct scene *s, int error)
+{
+    const unsigned submits = captable_kernel.submits;
+    CHECK(s->c->error == error && !s->c->skipped);
+    draw(s);
+    flush(s);
+    CHECK(captable_kernel.submits == submits && s->c->error == error);
+}
+static void stops(void)
+{
+    static const int errors[] = {-EIO, -EINVAL, -ENOMEM, -EPROTO, -EBUSY};
+    struct scene s;
+    for (unsigned i = 0; i < ARRAY_SIZE(errors); i++) {
+        s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+        clear(&s, NULL);
+        at.draw = 1, at.error = errors[i];
+        draw(&s);
+        CHECK(!at.draw);
+        stopped(&s, errors[i]);
+    }
+    /* the load's draw */
+    s = scene(PIPE_FORMAT_R8G8_UNORM);
+    at.draw = 1;
+    draw(&s);
+    CHECK(!at.draw);
+    stopped(&s, -EOPNOTSUPP);
+    /* the object of a clear of a part */
+    s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    clear(&s, NULL);
+    at.object = 1;
+    clear(&s, &(struct pipe_scissor_state){.minx = 8, .miny = 8, .maxx = 24, .maxy = 24});
+    CHECK(!at.object);
+    stopped(&s, -EOPNOTSUPP);
+    /* the two faces */
+    s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    clear(&s, NULL);
+    rasterizer(s.p, true);
+    at.pair = 1;
+    draw(&s);
+    CHECK(!at.pair);
+    stopped(&s, -EOPNOTSUPP);
+    /* a preparation, and the whole frame */
+    s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    clear(&s, NULL);
+    at.prepare = 1;
+    draw(&s);
+    CHECK(!at.prepare);
+    stopped(&s, -EOPNOTSUPP);
+    s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    clear(&s, NULL);
+    draw(&s);
+    at.end = 1;
+    flush(&s);
+    CHECK(!at.end && !captable_kernel.submits);
+    stopped(&s, -EOPNOTSUPP);
+}
+
+/* ---- more buffers than a frame lists ---- */
+static void full_list(void)
+{
+    enum { DRAWS = 2 * POULSBACK_FRAME_EXTRA_BOS + 8 };
+    const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    clear(&s, NULL);
+    for (unsigned i = 0; i < DRAWS; i++) {
+        draw(&s);
+        CHECK(!s.c->error && !s.c->skipped);
+    }
+    flush(&s);
+    CHECK(!s.c->error && !s.c->skipped && captable_kernel.submits == ended.frames);
+    /* the plan ended the frames, no failed draw */
+    CHECK(!s.c->capacity[CAPACITY_RECLAIM] && !s.c->capacity[CAPACITY_SPLIT]);
+    CHECK(ended.frames >= 3 && ended.color_load && ended.draws >= DRAWS);
+    CHECK(s.c->t_draws == 0);
+}
+
+int main(void)
+{
+    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+    glsl_type_singleton_init_or_ref();
+    between_draws(false);
+    between_draws(true);
+    helpers();
+    alone();
+    covering(false);
+    covering(true); /* with an attachment the draw does not use */
+    for (unsigned late = 0; late < 2; late++) {
+        covering_waits(PIPE_FORMAT_B8G8R8A8_UNORM, late);
+        covering_waits(PIPE_FORMAT_R8G8_UNORM, late);
+    }
+    queries();
+    joined_calls();
+    for (unsigned k = 0; k < 4; k++) {
+        bands(k & 1u, k & 2u);
+        split_frames(k & 1u, k & 2u, 1);
+        split_frames(k & 1u, k & 2u, 2);
+    }
+    bands_of_others();
+    mipmaps(false);
+    mipmaps(true);
+    copied_target(false);
+    copied_target(true);
+    one_line();
+    stops();
+    full_list();
+    printf("poulsback-writer-refusal: %u checks\n", checks);
+    return 0;
+}

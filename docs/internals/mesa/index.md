@@ -29,7 +29,8 @@ flowchart LR
 - Vertex shaders execute on the USSE.
 - A vertex program the backend refuses is refused at create or at the draw. Every draw that uses it
   is skipped, named and counted (`skipped_draws`); no draw reaches a CPU vertex route (see
-  [CPU routes](#cpu-routes)).
+  [CPU routes](#cpu-routes)). A linked GLSL program past one of the
+  [limits checked at the link](../compiler/vertex.md#refusals-at-creation) fails its link instead.
 - MTE performs viewport, clipping and culling.
 - Fragment/raster/depth work executes on the GPU. The fragment backend supplies per-draw
   [ISP](../../reference/glossary.md#other-terms) state and linked output epilogues.
@@ -56,12 +57,11 @@ order of its `series` file; each patch says what it changes in its `Description`
 [Building](../../development/building.md#mesa) lists the patches.
 
 `poulsback-driver.patch` registers the ordinary DRM descriptor, pipe loader, Gallium target and DRIL
-entrypoints. Poulsback integration must not enable unrelated KMSRO targets or install unrelated DRI
-aliases.
+entrypoints. The driver stays out of Mesa's `with_gallium_drm` list, which would build the KMSRO
+winsys and install the DRI names of unrelated display drivers.
 
-The loader's PCI map selects `poulsback` for every device id the screen names (GMA 500 0x8108 and
-0x8109, GMA 600 0x4100 to 0x4107), only while the `poulsback` kernel driver is bound; a device
-without a map entry would log a warning at every screen creation.
+The loader's PCI map selects `poulsback` for every device the `poulsback` kernel driver is bound to;
+a device without a map entry would log a warning at every screen creation.
 
 ## Real glamor startup requirements
 
@@ -78,7 +78,8 @@ rules between screens, contexts and resources.
 
 The published `poulsback_drm_screen_create` accepts an identified poulsback DRM FD and creates the
 resource domain, fence callbacks and ordinary pipe screen. Contexts require the engine ABI and
-native fences.
+native fences. A context that cannot be made leaves a `poulsback: context: create with flags`
+line with its own error and the screen's first resource error.
 
 What the screen runs and exposes is under [admission](#screen-admission).
 
@@ -99,10 +100,6 @@ What the screen runs and exposes is under [admission](#screen-admission).
 
 Screen and context lifetimes must outlive their resources, transfers and retained cleanup owners.
 A failed final domain destroy keeps its owner rather than freeing live state.
-
-The vertex compiler options are one set per process, written once under `pthread_once` by the
-first screen. Screens created on other threads (GLX beside EGL, two displays) therefore never
-rewrite them under a compiling context.
 
 ### Program cache
 
@@ -179,7 +176,8 @@ how video planes and one- and two-channel formats are handled.
 
 - LINEAR XRGB8888/ARGB8888;
 - zero offset;
-- pitch divisible by 128;
+- pitch divisible by 128 (an import up to 2048 a side with wider rows than its width needs
+  [is no render target](resources.md#plain-2d-images));
 - a page-rounded extent.
 
 Images use the 2D BO class; imports accept 2D or GENERAL BOs. Self-imports share one reference
@@ -334,7 +332,7 @@ It samples them as an external image (`samplerExternalOES`).
 
 A VA export's separate layers import as R8 and GR88 images of their own.
 
-A 16-bit RGB dma-buf (RGB565, ARGB1555, XRGB1555, ARGB4444), which EGL lists as a sampled format,
+A 16-bit RGB dma-buf (RGB565, ARGB1555, ARGB4444), which EGL lists as a sampled format,
 imports the same way as one plane of its own format.
 
 RGBA16F (two planes in our layout) is neither listed nor imported: the driver refuses a dma-buf of
@@ -356,16 +354,20 @@ Planes are sampled only:
   refused map or export writes a line.
 - The one handle a plane gives is its BO's KMS handle on a primary node, for a compositor's
   framebuffer of it ([Wayland desktop](wayland.md#wayland-desktop)).
-- Since R8 and R8G8 render, Mesa's dma-buf import asks for a render target with framebuffer-write
-  usage; the plane takes the request and keeps the sampler bind alone.
-- A framebuffer on such a plane is still complete to GL (the format renders), but its draws are
-  skipped, with no GL error (the surface refuses the plane).
+- Since R8, R8G8 and the 16-bit RGB forms render, Mesa's dma-buf import asks for a render target
+  with framebuffer-write usage; the plane takes the request and keeps the sampler bind alone.
+- This holds for every import of this section, a single R8, GR88 or 16-bit RGB image too. Mesa
+  judges a framebuffer by its format, so one on such an image is still complete to GL, but its
+  draws and clears are skipped and named in the log, with no GL error (the surface refuses the
+  plane).
 
 The sampled BO enters the job's list as a read, so the kernel's implicit fences order the read
 after the decoder's write.
 
-LINEAR is the modifier named for R8, R8G8 and every YUV format (external only). Mesa offers a YUV
-format only when its planes' formats are claimed (UYVY and AYUV need ABGR8888, which is not).
+LINEAR is the modifier named for R8, R8G8 and every YUV format (external only). The 16-bit RGB
+formats name none, since a window of such a format would then be one with modifiers; an import of
+one may still say LINEAR. Mesa offers a YUV format only when its planes' formats are claimed (UYVY
+and AYUV need ABGR8888, which is not).
 
 ### R8 and R8G8 textures and targets
 
@@ -378,7 +380,8 @@ ARB_texture_rg):
 - A one-level texture or renderbuffer is a stride level, which the PBE packs as MONO8 and MONO16
   with the final emit's SRCSEL 1 (src/raster/poulsback_frame.h).
 - MONO16 SRCSEL 1 stores the tile word's bits 7:0 then 15:8, so an R8G8 target's draws, loads,
-  clears, blend colour and colour mask carry R and B exchanged (poulsback_scene_color_swap_rb).
+  clears, blend colour and colour mask carry R and B exchanged (poulsback_scene_color_swap_rb;
+  the draws' programs through the fragment key's `swap_rb`).
 - Its raster-only covering copies take the TA path.
 - A mip chain stays twiddled so that it samples across levels. A level has no twiddled target
   words (the PBE packs no MONO8 or MONO16 twiddled level), so a draw into it is drawn into a
@@ -474,9 +477,11 @@ Some names stay visible regardless:
 Mesa's EGL frontend sets its platform and client extension names itself. One of them,
 `EGL_ANDROID_blob_cache`, follows from the driver's [program cache](#program-cache).
 
-[gl-extensions.json](../../../src/gallium/mesa/poulsback/gl-extensions.json) records each name's
-state and evidence (its `egl` list the always-on EGL names), and
-`tests/project/test_gl_extensions.py` pins it.
+[gl-extensions.json](../../../src/gallium/mesa/poulsback/gl-extensions.json) gives each GL
+name a class, with a note where the class does not say why, and lists the known piglit failures of
+visible names and the always-on EGL names. The `poulsback-extensions` fixture compares its GL names
+with what a compatibility context lists, with the driver's override and without;
+`tests/project/test_gl_extensions.py` checks the file itself.
 
 ### Robustness and device loss
 
@@ -488,12 +493,22 @@ context's reset callback and status report `GL_UNKNOWN_CONTEXT_RESET` once.
 A recovery fails the jobs waiting in the engine too, so every context with work there stops;
 contexts idle at the loss go on.
 
-The losses are a count per process (`poulsback_lost.c`; a failed job counts once however often
-its fence is read, `poulsback_fence_lost`). A context records the count at creation and reports
-only a later loss, so a robust client that recreates its context after a recovery goes on.
+The losses are a count per process (`poulsback_lost.c`; a failed job counts once however often its
+fence is read, `poulsback_fence_lost`). A context's waits and queries count it, and so do a CPU
+map's wait, which stops no context, the reap that frees finished jobs' storage and the check before
+a KMS handle is given.
+
+A context's other failed jobs count no more once a reap or that check has counted one of them, or
+once the context, with a loss counted since its creation, has stopped or reported the reset: a
+context created after that does not report them. A context's destroy first finishes an open frame or
+slice, which counts as any flush does; the release of its jobs after that does not. A context
+records the count at creation and reports only a later loss, so a robust client that recreates its
+context after a recovery goes on.
 
 A loss an older context first reads after a new context was created counts for the new one too
-(one report; a count per device file is not implemented).
+(one report; a count per device file is not implemented). So does another failed job of an older
+context whose CPU map has read the loss, when the new context is created before the older one has
+reported the reset.
 
 Robust buffer access is taken ([index copies](draw-state.md#gpu-vertex-shading)) and reported
 through `robust_buffer_access_behavior`.
@@ -532,7 +547,7 @@ without libglvnd retain Mesa's software and indirect screen paths.
 ### Advertised target size
 
 A frame's extent is 1…2048 pixels per axis, the SGX535's render-size maximum. `target_refusal`
-skips a draw or clear into a target outside it as `the frame's size or samples`, and a depth-only
+skips a draw or clear into a target outside it as `the frame's size`, and a depth-only
 frame has the same bound.
 
 The locked Mesa 26.3.3 state tracker derives the renderbuffer and viewport limits from its
@@ -546,7 +561,7 @@ the 2D core copies it to and from the window.
 Its draws use the advertised 2048 viewport: a fullscreen application wider than 2048 draws its scene
 into 2048 columns and only clears the rest.
 
-A larger drawable is still skipped as `the frame's size or samples`, and one the stage cannot bind
+A larger drawable is still skipped as `the frame's size`, and one the stage cannot bind
 (an import past the 2D core's rows) as `a drawable over 2048 pixels`, both counted.
 
 A window within 2048 on such a screen, such as fullscreen on one of its monitors, draws as on any
@@ -647,10 +662,10 @@ describes the route table that applies them.
 | GL texture copy (`cpu_copy`) | Same format, unscaled: through `pipe->blit` with a texture in EMGD's layouts on either side; through `resource_copy_region` (`copy_region`) between any two textures | H for the 2D core with EMGD's layouts: no copy into them; O for `resource_copy_region` between two one-level BGRA8 or BGRX8 images, which the 2D core could copy; against util_blitter's 3D draw O (measurement) | O |
 | GL buffer copy and clear (`resource_copy_region`, `clear_buffer`) | Every one ([buffer callbacks](resources.md#buffer-callbacks)) | O: neither a 2D-core route nor a measurement | O |
 | GL depth mip attachment transfer | Equal-format whole-level import and resolve between a packed Z16/Z24X8/Z24S8 mip and its private native depth attachment | H for the 2D core: no copy into EMGD's layouts; exact native-depth-to-packed-level GPU resolve O | O |
-| GL flipped or converting blit (`cpu_copy`) | Unscaled, unclipped and unblended, into a destination util_blitter's draw cannot reach (`blitter_reaches`): a colour level or slice with no PBE target words (below), a texture with no render-target bind, a surface without a render form (`poulsback_surface_form`: a laid-out rectangle, a view in a format other than the resource's or its linear twin), a stencil in the mask; or from a source its draw cannot sample: a side over 2048 (a wide window read back) or an R8 or R8G8 view of texels stored otherwise (st's glGetTexImage of L8 and I8). The frame's size limit is not repeated there: it is the texture limit (2048), so no level is larger than a frame. The box may run the other way up (a negative height or width). The destination is read as the resource's own format or the one st reads it as (its linear form, L8 and I8 as R8, L8A8 as R8A8); any other format of its size is refused. Colour formats of single pixels are converted by `util_format_translate` (not between sRGB and linear, nor integer and normalized; every channel of the destination in the mask); equal formats copy their words (the Z24S8 planes, both in the mask). `resource_copy_region` is a raw copy and takes equal formats only. A blit util_blitter itself refuses (`util_blitter_is_blit_supported`, no blitter) goes to the CPU too. A pair it does not do, a destination box its level lacks or a map that fails, is skipped, named | H: the PBE targets of the next row and no shader stencil export; the rows are the same oracle as util_blitter's draw | `skipped_blits` for the skip; the copies O |
+| GL flipped or converting blit (`cpu_copy`) | Unscaled, unclipped and unblended, into a destination util_blitter's draw cannot reach (`blitter_reaches`): a colour level or slice with no PBE target words (below), a texture with no render-target bind, an import up to 2048 a side with wider rows than its width needs, a surface without a render form (`poulsback_surface_form`: a laid-out rectangle, a view in a format other than the resource's or its linear twin), a stencil in the mask; or from a source its draw cannot sample: a side over 2048 (a wide window read back) or an R8 or R8G8 view of texels stored otherwise (st's glGetTexImage of L8 and I8). The frame's size limit is not repeated there: it is the texture limit (2048), so no level is larger than a frame. The box may run the other way up (a negative height or width). The destination is read as the resource's own format or the one st reads it as (its linear form, L8 and I8 as R8, L8A8 as R8A8); any other format of its size is refused. Colour formats of single pixels are converted by `util_format_translate` (not between sRGB and linear, nor integer and normalized; every channel of the destination in the mask); equal formats copy their words (the Z24S8 planes, both in the mask). `resource_copy_region` is a raw copy and takes equal formats only. A blit util_blitter itself refuses (`util_blitter_is_blit_supported`, no blitter) goes to the CPU too. A pair it does not do, a destination box its level lacks or a map that fails, is skipped, named | H: the PBE targets of the next row and no shader stencil export; the rows are the same oracle as util_blitter's draw | `skipped_blits` for the skip; the copies O |
 | GL stencil blit (`stencil_copy`) | Equal, positive rectangles between Z24S8 attachments, depth kept | H: no shader stencil export, so no utility draw writes stencil; hardware cite O | O |
 | GL NPOT DXT texture | A DXT texture with a side not a power of two | H: no witnessed stored form; EMGD twiddles blocks on power-of-two sides | O |
-| GL sampling of linear RGB imports with a foreign pitch (`poulsback_resource_copy_acquire`) | A sampled one-level BGRA8/BGRX8 2D import (not a video plane), up to 2048 per side, whose stride differs from the width rounded to 32 texels. At the first sampling draw of each frame, wait for the jobs on the import's BO (any process's) and copy its rows on the CPU into a naturally pitched image | O: the only words that take another pitch, explicit-pitch mode, admit clamp-to-edge alone and are programmed only for video planes ([texture memory](../../hardware/3d.md#texture-memory)); a GPU route (those words for clamped reads, a 2D-core copy otherwise) is owed. The sampler uses the copy. Export, CPU mapping and render-target access keep the original image and pitch. Imported video planes have their own sampling route | O (no dedicated count) |
+| GL sampling of linear RGB imports with a foreign pitch (`poulsback_resource_copy_acquire`) | A sampled one-level BGRA8/BGRX8 2D import (not a video plane), up to 2048 per side, whose stride differs from the width rounded to 32 texels. At the first sampling draw of each frame, wait for the jobs on the import's BO (any process's) and copy its rows on the CPU into a naturally pitched image | O: the only words that take another pitch, explicit-pitch mode, admit clamp-to-edge alone and are programmed only for video planes and imported 16-bit RGB images ([texture memory](../../hardware/3d.md#texture-memory)); a GPU route (those words for clamped reads, a 2D-core copy otherwise) is owed. The sampler uses the copy. Export and CPU mapping keep the original image and pitch; as a direct render target the import [is refused](resources.md#plain-2d-images). Imported video planes have their own sampling route | O (no dedicated count) |
 | GL upload into a volume (`cpu_copy`, `volume_upload`) | st's TexSubImage blit into a 3D texture from a `PIPE_USAGE_STAGING` source the CPU has just written, converted as a flipped or converting blit is; any other blit into a volume keeps the GPU slice route | M: the slice route rewrites the whole physical mip per layer (a 64-layer upload into a 128^3 volume is 64 staging, 1,024 raw and 64 GXcopy jobs) | O |
 | GL blit into a texture level | The flipped or converting row above, into a level with no source-backed PBE target form: non-square, A8, R8 or R8G8 twiddled, a format the PBE does not pack (L8, LA8, DXT), a volume format other than BGRA8 (`poulsback_context_level_target`, the rules of `poulsback_context_target_place`) | H: PBE targets are witnessed only for square twiddled levels from 16, BGRA8/BGRX8 up to 8 and one-row BGRA8; BGRA8 volume slices use the GPU staging/scratch/copy path (an upload the CPU's, row above), square levels from 16 and cube faces stay on util_blitter, non-square from 16 needs a prediction for its GPU route | O |
 | GL draw into a texture level without target words (`poulsback_context_copied_target`) | A level or face of a 2D or cube texture in EMGD's twiddled layouts, in a format the PBE packs (BGRA8, BGRX8, RGB565, RGB5A1, RGBA4, A8, R8, R8G8), that `poulsback_context_target_place` refuses (non-square, A8, R8 or R8G8, small): its frames draw into a one-level stride image of its format and the level's size (a mixed framebuffer's into the top-left part of it); the level is copied into it (`poulsback_resource_stage_copy`) before the first frame after a bind or a CPU access, and back after the frames that drew there, at the next flush, CPU access to the texture, framebuffer change or context end. Formats the PBE does not pack keep the "colour surface" refusal | H: the blit row above (no witnessed PBE target for these levels; no 2D-core copy into EMGD's layouts); the equal-format copy is exact. A GPU route for non-square levels from 16 needs a prediction | `target_copies`, `target_copy_bytes` (POULSBACK_METRICS); one "drawn through a stride copy" line per context |
@@ -664,5 +679,5 @@ describes the route table that applies them.
 | GL flat colours (`poulsback_vertex_indices_flat`) | Every flat draw whose fragment program reads a colour is scanned, and gathered where a colour input differs within a primitive and the clipper may cut one; the result is kept per shape ([flat shading](draw-state.md#constants-flat-shading-and-ownership)) | H: SGX535 has no per-varying flat mode for a vertex the clip generates | O |
 | GL covering first draw (`first_draw_covers`) | The first draw of a frame part that no clear began, under every condition of the [covering first draw](frames.md#covering-first-draw): the CPU reads its 4 or 6 position vertices (`poulsback_vertex_input_xy`) to see whether their rectangle contains the target | H: whether a draw covers its target is a property of its vertex data, which no GPU stage reports before the 3D phase; a covering draw replaces the part's colour load (a load draw or the sampled background) | `colour_loads_covered` (POULSBACK_METRICS) |
 | GL half-float and double vertex arrays (u_vbuf) | `R16*_FLOAT` and `R64*_FLOAT` elements, which `is_format_supported` refuses for vertex buffers | O: a USSE unpack of F16 elements owed | O |
-| GL vertex shading | A vertex program or draw the USSE backend refuses (control flow, jumps, loop exits, more than 16 outputs, registers, constant size) | O: refused at create or at the draw, so the draw is skipped, named and counted in `skipped_draws`; a CPU vertex route is owed only beyond a cited hardware limit | `skipped_draws` |
+| GL vertex shading | A vertex program or draw the USSE backend refuses (an operation or a texture read without a form, more than 32 exits of a loop, a texel in a branch condition, more than 16 outputs, instructions, registers, constant size; [what fails the link](../compiler/vertex.md#refusals-at-creation)) | O: refused at create or at the draw, so the draw is skipped, named and counted in `skipped_draws`; a CPU vertex route is owed only beyond a cited hardware limit | `skipped_draws` |
 | GL selection, feedback, accumulation | Mesa core | S: shared by every Gallium driver | Coverage ledger |

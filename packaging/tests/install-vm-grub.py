@@ -17,16 +17,9 @@ def main():
     parser.add_argument("--kernel", required=True)
     parser.add_argument("--initrd", required=True)
     parser.add_argument("--kvm", action="store_true")
-    parser.add_argument("--disk-bus", choices=("ide", "virtio"), default="ide")
-    parser.add_argument(
-        "--stock-apk-repo",
-        type=Path,
-        help="Signed Alpine repository to repair GRUB after image provisioning",
-    )
     options = parser.parse_args()
     base = options.guest.resolve()
     disk = base / "disk.img"
-    device = "/dev/vda" if options.disk_bus == "virtio" else "/dev/sda"
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -73,13 +66,13 @@ def main():
         "-serial",
         f"file:{base / 'bootstrap-serial.log'}",
         "-drive",
-        f"file={disk},if={options.disk_bus},format=raw",
+        f"file={disk},if=ide,format=raw",
         "-kernel",
         str(base / options.kernel),
         "-initrd",
         str(base / options.initrd),
         "-append",
-        f"root={device}1 rootfstype=ext4 rw console=ttyS0 net.ifnames=0",
+        "root=/dev/sda1 rootfstype=ext4 rw console=ttyS0 net.ifnames=0",
         "-nic",
         f"user,model=e1000,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:22",
     ]
@@ -101,33 +94,12 @@ def main():
                 time.sleep(2)
             else:
                 raise RuntimeError(f"Guest did not accept SSH: {base / 'bootstrap-serial.log'}")
-            if options.stock_apk_repo:
-                with subprocess.Popen(
-                    ["tar", "-C", str(options.stock_apk_repo.resolve()), "-cf", "-", "."],
-                    stdout=subprocess.PIPE,
-                ) as stock:
-                    subprocess.run(
-                        [
-                            *ssh,
-                            "set -eu; mkdir -p /var/tmp/stock-repo; "
-                            "tar -xf - -C /var/tmp/stock-repo; "
-                            "echo /var/tmp/stock-repo >/var/tmp/stock.repositories; "
-                            "apk --repositories-file /var/tmp/stock.repositories fix grub; "
-                            "rm -rf /var/tmp/stock-repo /var/tmp/stock.repositories",
-                        ],
-                        stdin=stock.stdout,
-                        check=True,
-                        timeout=120,
-                    )
-                    stock.stdout.close()
-                    if stock.wait():
-                        raise RuntimeError("Failed to transfer the Alpine stock repository")
             subprocess.run(
                 [
                     *ssh,
                     "set -eu; mkdir -p /boot/grub; "
                     "printf '%s\n' 'GRUB_CMDLINE_LINUX=\"console=ttyS0 net.ifnames=0 rootfstype=ext4\"' >> /etc/default/grub; "
-                    f"grub-install --target=i386-pc {device}; grub-mkconfig -o /boot/grub/grub.cfg; "
+                    "grub-install --target=i386-pc /dev/sda; grub-mkconfig -o /boot/grub/grub.cfg; "
                     "sync; nohup sh -c 'sleep 2; poweroff' </dev/null >/dev/null 2>&1 &",
                 ],
                 check=True,

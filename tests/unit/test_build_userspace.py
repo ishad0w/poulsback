@@ -225,23 +225,22 @@ class BuildGraphTests(unittest.TestCase):
 
     def test_wrapper_link_options_remain_effective(self):
         self.fixture.write_text(
-            "#include <assert.h>\n#include <stdlib.h>\n#include <stdio.h>\n"
-            "void *__real_calloc(size_t,size_t);\n"
-            "static unsigned allocations;\n"
-            "void *__wrap_calloc(size_t n,size_t b){allocations++;return __real_calloc(n,b);}\n"
-            "int main(void){void *(*volatile alloc)(size_t,size_t)=calloc;"
-            "void *p=alloc(1,4);assert(p);free(p);"
-            'assert(allocations==1);puts("WRAPPERS=1");return 0;}\n'
+            "#include <assert.h>\n#include <stdio.h>\n"
+            "int sgx535_use_append(void);\nint __real_sgx535_use_append(void);\n"
+            "static unsigned calls;\n"
+            "int __wrap_sgx535_use_append(void){calls++;return __real_sgx535_use_append();}\n"
+            "int main(void){assert(sgx535_use_append()==5);"
+            'assert(calls==1);puts("WRAPPERS=1");return 0;}\n'
         )
-        (self.root / "tests/unit/test_sgx535_window_mesh.c").write_text(
-            "/* Included source record. */\n"
+        (self.root / "src/compiler/append.c").write_text(
+            "int sgx535_use_append(void);\nint sgx535_use_append(void){return 5;}\n"
         )
-        self.builder.COMPONENTS = {"depth-window-mesh": (["compiler/value.c"], "test_value.c")}
+        self.builder.COMPONENTS = {"window-programs": (["compiler/append.c"], "test_value.c")}
         rc, report = self.run_builder()
         self.assertEqual(rc, 0)
         self.assertEqual(self.values(report), ["WRAPPERS=1\n"] * 2)
         links = [r["argv"] for r in report["commands"] if r["phase"] == "link"]
-        self.assertTrue(all("-Wl,--wrap=calloc" in a for a in links))
+        self.assertTrue(all("-Wl,--wrap=sgx535_use_append" in a for a in links))
 
     def test_no_cached_pass_when_fixture_runtime_fails(self):
         marker = self.root / "refuse"

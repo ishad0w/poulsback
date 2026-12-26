@@ -8,7 +8,7 @@
  *   microkernel's ring, then EMGD's deinit, eight registers written 0, the host enables before the
  *   clock gating.
  * - Clock gating, at every load before the probe's reset: EMGD's power-on values, whatever an
- *   unload or the BIOS left. */
+ *   unload or the BIOS left. Oak Trail gets the second word only. */
 #ifndef POULSBACK_TEARDOWN_H
 #define POULSBACK_TEARDOWN_H
 

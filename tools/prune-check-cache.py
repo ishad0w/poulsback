@@ -6,11 +6,11 @@
 
 See docs/development/tests.md#pre-commit-hook.
 
-Run by tools/pre-commit under its lock, before `make check`: removes the build runs older than
-MINUTES except the newest, and the objects older than MINUTES that no kept run's report names
+Run by tools/pre-commit under its lock, before `make check`: removes the build runs older than an
+hour except the newest, and the objects older than an hour that no kept run's report names
 (an object's .o and .json share its key).
 
-usage: prune-check-cache.py CACHE [--minutes 60]
+usage: prune-check-cache.py CACHE
 """
 
 import argparse
@@ -19,6 +19,9 @@ from pathlib import Path
 import shutil
 import sys
 import time
+
+
+MINUTES = 60
 
 
 def prune(cache, minutes, now=None):
@@ -54,13 +57,10 @@ def main(argv=None):
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("cache", type=Path)
-    parser.add_argument("--minutes", type=float, default=60.0)
     args = parser.parse_args(argv)
-    runs, objects = prune(args.cache, args.minutes)
+    runs, objects = prune(args.cache, MINUTES)
     if runs or objects:
-        print(
-            f"pre-commit: pruned {runs} runs, {objects} object files over {args.minutes:g} min old"
-        )
+        print(f"pre-commit: pruned {runs} runs, {objects} object files over {MINUTES} min old")
     return 0
 
 

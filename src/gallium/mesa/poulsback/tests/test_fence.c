@@ -9,6 +9,7 @@
 #include "poulsback_lost.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
+#include "util/u_debug_describe.h"
 #include "drm-uapi/drm.h"
 #include <assert.h>
 #include <errno.h>
@@ -21,6 +22,14 @@
 #include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Mesa's reference counting names it for its log, which is off. The optimiser drops the name; a build
+ * without inlining (make coverage) links it. */
+void debug_describe_reference(char *buf, const struct pipe_reference *reference)
+{
+    (void)buf, (void)reference;
+    assert(!"a reference is logged");
+}
 
 static int status, query_error, query_eintr, poll_error;
 static int poll_eintr, readable_pending, revents_override;

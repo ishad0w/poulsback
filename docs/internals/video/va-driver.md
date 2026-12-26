@@ -15,9 +15,10 @@ Poulsbo (8086:8108) and Lincroft (8086:4102), the built-in firmware exposes MPEG
 Simple/Main, H.264 Constrained Baseline/Main/High, MPEG-4 Part 2 Simple/Advanced Simple and
 VC-1 Simple/Main/Advanced through VA-API VLD.
 
-The backend filters profile enumeration against the reported bits (a kernel that reports no
-codec bits, `CAP_CODECS` clear, is taken to decode all four), and the kernel refuses an
-unsupported codec.
+The backend filters profile enumeration against the reported bits, and the kernel refuses an
+unsupported codec. A kernel whose `VIDEO_INFO` lacks `CAP_RESET_GEN` or `CAP_SUBMIT_LIMITS`, which
+every release with the decoder sets, is refused: `vaInitialize` fails and reports that the
+kernel module is older than the driver.
 
 Profile enumeration, the decoded planes and the presented image require independent checks.
 
@@ -75,16 +76,13 @@ class establishes.
 
 - `msvdx_proto` encodes or decodes one envelope, classifies one reply, and plans one
   host-ring insertion, including any wrap padding. Its stamping helper walks the
-  already validated render envelopes and updates their page-directory and fence fields.
+  already validated render envelopes and updates their page-directory, context and fence fields.
   Whole-picture validation and bounds belong to `msvdx_validate`.
   The [envelope and descriptor contract](protocol.md) and
   [reference vectors](../../../tests/vectors/msvdx-video/README.md) cover the CPU helpers.
-- `msvdx_firmware` parses the four-DWORD little-endian container and plans code/data uploads split
-  at RAM-bank boundaries. The built-in image gets structural and window checks; the chip profile
-  gives the comms area for ring resolution. See [firmware
-  loading](../../hardware/video-firmware.md#loading). Counts are DWORDs; locations and source
-  offsets are bytes. Bank-selector and word-address fields remain separate. This parser does not
-  interpret the different EMGD seven-field allocation descriptor or AOSP firmware formats.
+- `msvdx_firmware.h` has the addresses of the firmware's memory that the kernel, the validator and
+  the firmware's sources share. See [firmware
+  loading](../../hardware/video-firmware.md#loading).
 - `msvdx_s3` is the safety rule S3 compare over a register reader, built into both the module
   and the host tests, with its RENDEC re-read exception
   ([firmware safety rules](../../hardware/video-firmware.md#failures-and-safety)).
@@ -259,9 +257,9 @@ The presentation paths use the decoded surface as follows.
     plane shows another image or stops; `vaTerminate` stops the plane.
 
     Before a surface the plane showed is written again (its decode or VPP pass at `vaEndPicture`,
-    `vaPutImage`, a writable map of a derived image, or a writable export), the backend waits
-    with its lock released for the display pin. `DRM_IOCTL_PB_BO_DISPLAY_WAIT` has a 50 ms wait
-    limit here.
+    `vaPutImage`, a writable map of a derived image or a `vaGetImage` into one, or a writable
+    export), the backend waits with its lock released for the display pin.
+    `DRM_IOCTL_PB_BO_DISPLAY_WAIT` has a 50 ms wait limit here.
 
     For a decode target (`vaEndPicture`, non-VPP) whose BO is unshared (no derived image aliases
     it) and not retained in HOLD, a still-pinned BO is orphaned instead of failing the picture:
@@ -274,19 +272,15 @@ The presentation paths use the decoded surface as follows.
     When that decode target is still the plane's current or in-flight image, only a non-blocking
     pin check runs before orphaning so decode pacing does not stall 50 ms.
 
-    All other writers (`vaPutImage`, a writable map of a derived image, a writable export, a VPP
-    target, a retained surface, or a decode target whose BO is shared with a derived image) are
-    refused with `VA_STATUS_ERROR_SURFACE_BUSY` on a timeout or ambiguous result.
+    All other writers (`vaPutImage`, a writable map of a derived image or a `vaGetImage` into one, a
+    writable export, a VPP target, a retained surface, or a decode target whose BO is shared with a
+    derived image) are refused with `VA_STATUS_ERROR_SURFACE_BUSY` on a timeout or ambiguous result.
 
-    A kernel without this wait uses the replacement deadline (one 24 Hz refresh plus 5 ms after
-    the replacing put's reply), with the same orphan-on-decode rule when the frame is still
-    current.
-
-    The CPU writers (`vaPutImage`, a writable map of a derived image, also after its surface is
-    destroyed, a writable export) then wait, with the lock held, for every GPU job still reading
-    or writing the surface's BO (its `vaPutSurface` draw, a VPP pass reading it, an importer's
-    job), up to 2 s. A timeout returns `VA_STATUS_ERROR_TIMEDOUT`, and a failed wait or a job
-    that ended with a fence error `VA_STATUS_ERROR_OPERATION_FAILED`.
+    The CPU writers (`vaPutImage`, a writable map of a derived image or a `vaGetImage` into one,
+    also after its surface is destroyed, a writable export) then wait, with the lock held, for
+    every GPU job still reading or writing the surface's BO (its `vaPutSurface` draw, a VPP pass
+    reading it, an importer's job), up to 2 s. A timeout returns `VA_STATUS_ERROR_TIMEDOUT`, and a
+    failed wait or a job that ended with a fence error `VA_STATUS_ERROR_OPERATION_FAILED`.
 
     Decode and VPP targets need no such wait: the kernel orders a GPU writer behind the BO's
     readers.
@@ -320,8 +314,7 @@ bound-setting register keeps one value per picture, and RENDEC writes stay outsi
 skips.
 
 A submission that finds no working decoder fails before that: `ENODEV` when the device is removed,
-`EIO` for a unit without a core ID or in HOLD, `ENOENT` when no firmware loaded (the next video
-ioctl tries the load again).
+`EIO` for a unit without a core ID or in HOLD, which a failed firmware load enters too.
 
 Each slice's `SR_SETUP` byte count must equal the total bytes of its bitstream LLDMA chain
 exactly and be below 2^24, and its bit offset must lie inside those bytes and below 2^17, which
@@ -355,11 +348,14 @@ validator requires its per-picture fields regardless of that hypothesis. It refu
 data-partitioning and reversible-VLC enables whose corresponding bases are outside this contract.
 
 For MPEG-4 Part 2, data partitioning and reversible VLC return
-`VA_STATUS_ERROR_UNSUPPORTED_PROFILE` (counted in `refused_op`).
+`VA_STATUS_ERROR_UNSUPPORTED_PROFILE` (counted in `refused_op`). A `quant_precision` outside 3 to 9
+is taken as 5, both in the front end's registers and where the backend reads a video packet header.
 
 The backend refuses packetized B-VOPs and packetized VOPs outside Simple profile before
 submission, returning `VA_STATUS_ERROR_DECODING_ERROR` and incrementing `refused_mpeg4_packets`.
 Several slice elements count as a packetized VOP. Simple-profile I/P packets stay on hardware.
+
+The reason is in [MPEG-4 Part 2: video packets](#mpeg-4-part-2-video-packets).
 
 The packet scan reads one slice element's bytes, so a VOP of a stream with resync markers sent in
 fragments (`VA_SLICE_DATA_FLAG_BEGIN` and later parts) returns `VA_STATUS_ERROR_INVALID_PARAMETER`
@@ -407,8 +403,7 @@ alone. Any other MPEG-2 picture without a reference it needs is refused.
 
 One submission holds at most `VIDEO_INFO.max_msgs` render messages (one per slice or MPEG-4 video
 packet) and a command BO of `max_cmd_bytes`, of which the control words take 3/4. This kernel
-reports 1024 messages and 512 KiB (`POULSBACK_VIDEO_CAP_SUBMIT_LIMITS`); a kernel without that bit
-takes 128 messages and 128 KiB, the UAPI floor, and the driver keeps to it.
+reports 1024 messages and 512 KiB.
 
 A 1080p picture of 300 slices (about 640 bytes of commands each) goes in one submission. The
 kernel's 16-envelope feed window normally keeps its next slices queued, so the firmware does not
@@ -479,7 +474,7 @@ MSVDX would otherwise predict from an unset DPB entry. The refusal is counted in
 the context's `unknown_refs`.
 
 An active entry that names no picture (FFmpeg's missing reference) is decoded with the entry unset
-and counted in `missing_refs`.
+and counted in `missing_refs`, once per slice and entry however often the picture is built.
 
 Either case writes one `poulsback: va:` line to stderr per context, at most every 10 s.
 
@@ -602,9 +597,9 @@ only complete reply envelopes within the sampled write index. A partially publis
 the read index and fence unchanged.
 
 The host asks for an intermediate COMPLETED at every eighth render envelope that is not the last,
-and keeps at most 16 envelopes queued past the last acknowledged one (eight when the ring is too
-small for two such bursts). A matching intermediate reply lets it feed more. The final matching
-reply and successful programmed-state check (S3) allow the host to signal success.
+and keeps at most 16 envelopes queued past the last acknowledged one. A matching intermediate reply
+lets it feed more. The final matching reply and successful programmed-state check (S3) allow the
+host to signal success.
 
 On a matching CMD_FAILED, the host runs S3 first. If it succeeds, the kernel marks the decoder
 for reset and transfers the picture's BOs, VM and state-page references to the decoder before
@@ -773,7 +768,9 @@ the 2D core for a [staged read](#staged-reads-through-the-2d-core). Its CPU rout
 These reads run with the driver's lock dropped, so another thread's decode or presentation does not
 wait for them. The read holds a reference on the surface's BO, and the image's buffer stays until
 the read ends: a `vaDestroyImage` meanwhile frees it then, and a read-only map whose image is
-destroyed meanwhile fails.
+destroyed meanwhile fails. A `vaGetImage` into a derived image writes a surface: its staged read
+drops the lock too, but the check of that surface and the CPU's copy into it run under one hold of
+the lock.
 
 One snapshot of a buffer is taken at a time; two `vaGetImage` calls into one image are the client's
 race.
@@ -896,7 +893,9 @@ exit and a second line:
 
 With the same variable each display also prints a `poulsback trace: VA pictures` line at
 `vaTerminate`. It holds the pictures submitted and the H.264 reference counts of its contexts,
-refused pictures and list entries without a picture.
+refused pictures and list entries without a picture. A `poulsback trace: VA refusals` line counts
+the refused requests by reason, the command buffer's growths, the submissions after a picture's
+first and the video processing jobs.
 
 ### Zero-copy playback on Wayland
 
@@ -1126,6 +1125,30 @@ mpv falls back after three failed frames in a row, at the start of the stream. W
 *What you can do.* Use a player with a fallback, or decode in software. `ffmpeg -hwaccel vaapi`
 has no fallback: it drops every refused frame, so leave `-hwaccel` out for these files.
 
+#### MPEG-4 Part 2: video packets
+
+*What you see.* The stream plays in software, not in hardware. A player without a software
+fallback loses frames.
+
+*When it happens.* MPEG-4 Advanced Simple streams whose pictures are split into video packets by
+resync markers. Such a Simple-profile stream decodes in hardware, unless it breaks its profile with a
+packetized B-VOP, which is refused as well.
+
+*Why.* A B-VOP split into video packets once stopped the decoder. Advanced Simple streams can hold
+B-VOPs, so the driver refuses one at its first packetized VOP.
+
+*How we know.* One observation on a GMA 500 machine, with a firmware the driver no longer loads: the
+decoder stopped without an error report, and only a reboot brought it back. No packetized B-VOP
+has been tried with the built-in firmware, which may decode it.
+
+*What the driver does.* It refuses the picture before submission with
+`VA_STATUS_ERROR_DECODING_ERROR` ([submission](#submission-and-validation)).
+
+*What would settle it.* An Advanced Simple clip with B-VOPs and resync markers, decoded on a board
+with the refusal taken out.
+
+*What you can do.* Use a player with a fallback, or decode in software.
+
 #### H.264 without chroma
 
 *What you see.* Not measured. A monochrome (4:0:0) H.264 stream may play with wrong colours: green, or
@@ -1159,8 +1182,7 @@ to software or drops that picture.
 *When it happens.* One submission holds up to 1024 slices or video packets and 512 KiB of
 commands, about 600 slices of a 1080p picture at about 640 bytes of commands each. Streams cut into
 small slices for network
-transport, such as x264 `slice-max-size=1200` at 1080p (about 300 slices), fit in one. A kernel
-without `POULSBACK_VIDEO_CAP_SUBMIT_LIMITS` takes 128 slices and 128 KiB per submission.
+transport, such as x264 `slice-max-size=1200` at 1080p (about 300 slices), fit in one.
 
 *Why.* The kernel copies and checks every command before the decoder reads it, into a
 fixed kernel-only window; the limit is that window's size.
@@ -1352,6 +1374,46 @@ uncompensated reference, and the brightness of the parts they predict from it ca
 How the fields' two pairs apply to a frame picture, and a frame's one pair to the second B field, is not
 established: a stream with such a mix, compared with a software decoder, would show it.
 
+#### VLC tables
+
+The driver compiles each codebook into 16-bit VLC RAM entries, `op << 12 | width << 9 | value`. A
+table's slot registers give its address and its first `op` and `width`.
+
+| `op` | Name in `msvdx_vlc.h` | Meaning |
+| --- | --- | --- |
+| 0 | `DIRECT` | The next `width + 1` bits index a table `value` entries after this one. |
+| 1, 2 | `CL1`, `CL0` | A run of up to `width + 1` ones (`CL1`) or zeros (`CL0`) indexes that table. |
+| 3 | `INVALID` | No codeword starts this way. |
+| 4 | `SYMBOL` | The symbol is `value`; the codeword used `width + 1` bits of this step. |
+| 5, 6, 7 | `PACK_EVEN`, `PACK_ODD`, `PACK_EVEN_HI` | `width + 1` more bits are added to `2 * value`, plus 0, 1 or 0x400. |
+
+A VC-1 picture loads 12 slots. A slot its syntax never reads repeats the CBPCY table.
+
+| Slot | Codebook | Symbol |
+| --- | --- | --- |
+| 0 | CBPCY | The standard's index |
+| 1, 2 | 4MVBP, 2MVBP | The block pattern |
+| 3 | Motion vectors | The standard's index |
+| 4 | Macroblock mode | Bits 1:0 vector type (0 1MV, 1 2MV field, 2 4MV, 3 4MV field), bit 2 intra, bit 3 CBP present, bit 4 field transform, bit 5 vector data present |
+| 5 | TTMB | Transform type `<< 3`, macroblock level `<< 2`, sub-blocks in bits 1:0 |
+| 6 | TTBLK | Transform type `<< 2`, sub-blocks in bits 1:0 |
+| 7 | SUBBLKPAT | The standard's index |
+| 8, 9 | AC, intra and inter | Twice the run/level index plus the sign; 508 is the escape |
+| 10, 11 | DC, luma and chroma | The standard's index; 254 is the escape |
+
+The transform types are 0 for 8x8, 1 for 8x4, 2 for 4x8 and 3 for 4x4. Sub-block bit 1 is the top or
+left one, bit 0 the bottom or right one.
+
+Three bits of the macroblock mode depend on more than their name says:
+
+- Bit 5 is set only for 1MV. The 2MV and 4MV types always have it 0.
+- An intra macroblock of a frame picture is bit 2 alone, so its bit 3 does not tell whether a CBP is
+  present. In a field picture bit 3 tells it.
+- In a frame picture, a field vector type without a CBP also has bit 4 set.
+
+This describes what the driver's tables contain. Host test `test_msvdx_vlc.c` decodes them with a
+software model of the same format, so it does not show how the decoder itself reads an entry.
+
 #### VC-1 skipped pictures
 
 A skipped picture repeats its forward picture, co-located parameters included. Later B pictures'
@@ -1392,18 +1454,18 @@ surfaces before resubmitting them to VA-API. Host test `test_vc1_end_picture_e2e
 
 An error fence wakes a client but can leave the decoder holding a failed picture. `VIDEO_INFO`
 can report both `CAP_RETAINED` and `CAP_WEDGED` if HOLD follows retention. With `CAP_RETAINED`
-alone, a later checked reset or suspension can release the owners. When `CAP_RESET_GEN` is
-present, a changed `reset_gen` can witness that release.
+alone, a later checked reset or suspension can release the owners; a changed `reset_gen` witnesses
+that release.
 
-At a failed fence the VA backend asks `VIDEO_INFO`: `CAP_WEDGED` keeps the surface busy for good;
-with `CAP_RESET_GEN`, a unit that is not ready or reports `CAP_RETAINED` makes the surface wait
-for a reset, recording `reset_gen` (without `CAP_RESET_GEN`, only a failure seen while the unit
-is not ready keeps it).
+At a failed fence the VA backend asks `VIDEO_INFO`: `CAP_WEDGED`, or no answer, keeps the surface
+busy for good; a unit that is not ready or reports `CAP_RETAINED` makes the surface wait for a
+reset, recording `reset_gen`.
 
-Every writer of the surface except a decode (`vaPutImage`, a writable map, including a derived image
-that outlives its surface, a writable export, a VPP target and the VC-1 skipped-picture copy) asks
-again under the backend lock it keeps for the write: a changed `reset_gen`, or a ready unit with
-nothing retained, ends the wait; until then the writer gets `VA_STATUS_ERROR_SURFACE_BUSY`.
+Every writer of the surface except a decode (`vaPutImage`, a writable map or a `vaGetImage` into a
+derived image, including one that outlives its surface, a writable export, a VPP target and the VC-1
+skipped-picture copy) asks again under the backend lock it keeps for the write: a changed
+`reset_gen`, or a ready unit with nothing retained, ends the wait; until then the writer gets
+`VA_STATUS_ERROR_SURFACE_BUSY`.
 
 A decode into the surface is not refused, because the kernel resets the decoder before feeding
 it, and a successful job on the surface ends the wait. A waiting surface that gets no further

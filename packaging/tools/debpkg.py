@@ -230,18 +230,8 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--copyright", required=True, type=Path)
-    parser.add_argument(
-        "--private-libdir", action="append", default=[], help="Package-relative private lib dir"
-    )
     options = parser.parse_args()
-    print(
-        build(
-            options.root,
-            options.output,
-            copyright_file=options.copyright,
-            private_libdirs=options.private_libdir,
-        )
-    )
+    print(build(options.root, options.output, copyright_file=options.copyright))
 
 
 if __name__ == "__main__":

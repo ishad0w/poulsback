@@ -97,14 +97,13 @@ uint32_t fake_vs_constants(const struct poulsback_vertex_shader *, const void *,
 bool fake_vs_local(const struct poulsback_vertex_shader *, struct poulsback_local_area *);
 uint32_t fake_vs_memory(const struct poulsback_vertex_shader *, uint32_t);
 int fake_elements_prepare(struct poulsback_context *, int32_t, uint32_t, uint32_t, uint32_t,
-                          const uint32_t *, uint32_t, uint32_t, struct poulsback_flat_entry *,
-                          struct poulsback_vertex_plan *);
+                          const uint32_t *, uint32_t, uint32_t, uint32_t,
+                          struct poulsback_flat_entry *, struct poulsback_vertex_plan *);
 int fake_elements_emit(struct poulsback_context *, const struct poulsback_vertex_plan *, uint64_t,
                        struct poulsback_frame_gpu_draw *);
 void fake_elements_release(struct poulsback_vertex_plan *);
 int fake_framebuffer_ready(struct poulsback_context *);
 int fake_ensure_frame(struct poulsback_context *);
-int fake_refresh_constants(struct poulsback_context *);
 int fake_render_create(struct pipe_screen *, struct poulsback_ws_render **);
 int fake_vs_tc_input(const struct poulsback_vertex_shader *, uint16_t);
 uint64_t fake_vs_invariant(const struct poulsback_vertex_shader *);
@@ -174,7 +173,6 @@ void fake_loop_truncated(const char *program);
 #define poulsback_vertex_elements_release fake_elements_release
 #define poulsback_context_framebuffer_ready fake_framebuffer_ready
 #define poulsback_context_ensure_frame fake_ensure_frame
-#define poulsback_context_refresh_constants fake_refresh_constants
 #define poulsback_resource_render_create fake_render_create
 #include "poulsback_context.c"
 /* the real map_buffer, invalidate_resource and flush_resource hooks; the fakes end here */
@@ -211,7 +209,6 @@ void fake_loop_truncated(const char *program);
 #undef poulsback_vertex_elements_release
 #undef poulsback_context_framebuffer_ready
 #undef poulsback_context_ensure_frame
-#undef poulsback_context_refresh_constants
 #undef poulsback_resource_render_create
 #undef poulsback_fragment_draw
 #undef poulsback_fragment_witness
@@ -459,11 +456,11 @@ uint32_t fake_draws(struct poulsback_ws_render *r)
     return frame_draws;
 }
 int fake_elements_prepare(struct poulsback_context *c, int32_t bias, uint32_t low, uint32_t high,
-                          uint32_t first_vertex, const uint32_t *gather, uint32_t provoking,
-                          uint32_t per, struct poulsback_flat_entry *flat,
+                          uint32_t first_vertex, const uint32_t *gather, uint32_t span,
+                          uint32_t provoking, uint32_t per, struct poulsback_flat_entry *flat,
                           struct poulsback_vertex_plan *p)
 {
-    (void)provoking, (void)per, (void)flat;
+    (void)span, (void)provoking, (void)per, (void)flat;
     element_low = low, element_high = high;
     memset(p, 0, sizeof(*p));
     /* the bytes element 0 fetches from its buffer: none an open transfer maps */
@@ -532,6 +529,7 @@ void fake_metrics_box(enum poulsback_metrics_box k, uint32_t units, uint32_t ver
 }
 /* the unbiased program's USE instructions (straight_line_split) */
 static uint32_t plain_instructions;
+static unsigned links_refused; /* the next vertex links that are refused */
 const struct poulsback_frame_gpu_program *
 fake_vs_program_biased(struct poulsback_vertex_shader *vs,
                        const uint8_t components[SGX535_VERTEX_INPUTS],
@@ -543,6 +541,10 @@ fake_vs_program_biased(struct poulsback_vertex_shader *vs,
     static const struct poulsback_frame_gpu_program program = {.id = 2};
     (void)vs, (void)components, (void)tc, (void)tc_count, (void)clip_planes, (void)forms;
     plain.instruction_count = plain_instructions;
+    if (!bias && links_refused) {
+        links_refused--;
+        return NULL;
+    }
     if (!bias)
         return &plain;
     box.biased_calls++;
@@ -675,11 +677,11 @@ uint64_t fake_frame_sequence(struct poulsback_ws_render *r)
     (void)r;
     return 1;
 }
-static uint64_t open_frame; /* the open frame's number */
+/* as before a frame's first GPU draw: no program here has a memory copy to find again */
 uint64_t fake_open_frame(const struct poulsback_ws_render *r)
 {
     (void)r;
-    return open_frame;
+    return 0;
 }
 int fake_commit(struct poulsback_context *c, struct poulsback_texture_capture *t,
                 const struct poulsback_load_plan *load, const struct poulsback_object_plan *o)
@@ -754,11 +756,6 @@ int fake_ensure_frame(struct poulsback_context *c)
     c->frame = true;
     return 0;
 }
-int fake_refresh_constants(struct poulsback_context *c)
-{
-    (void)c;
-    return 0;
-}
 /* a context's creation ends here, after its flags were taken (context_flags) */
 static unsigned render_creates;
 int fake_render_create(struct pipe_screen *s, struct poulsback_ws_render **render)
@@ -769,7 +766,7 @@ int fake_render_create(struct pipe_screen *s, struct poulsback_ws_render **rende
 }
 
 /* ---- a context with a real constant-colour fragment program ---- */
-static struct pipe_screen screen = {.caps.packed_uniforms = true};
+static struct pipe_screen screen;
 static struct state states[STATE_KINDS];
 /* The bound elements of normalized bytes, as a bind of such elements leaves the context. */
 static void byte_elements(struct poulsback_context *c, uint32_t unorm8)
@@ -788,7 +785,7 @@ static struct poulsback_context *context(nir_shader **nir)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     CHECK(f && !refusal);
     *nir = b.shader;
     struct poulsback_context *c = calloc(1, sizeof(*c));
@@ -1274,8 +1271,7 @@ static void open_rebinds(struct poulsback_context *c)
  * user-pointer call of each state rebinding joins the open draw; it is drawn at the hook as one
  * indexed call from the copies, whose rows are the rows the calls read. The opening binding stays
  * bound while it is open, the latest one after. Rows past the u16 indices' reach, a buffer binding
- * or another primitive class draw the open calls first; primitive restart and a robust context
- * draw at once. */
+ * or another primitive class draw the open calls first; a robust context draws at once. */
 static void user_vb(struct poulsback_context *c, const void *rows)
 {
     const struct pipe_vertex_buffer v = {.is_user_buffer = true, .buffer.user = rows};
@@ -1523,18 +1519,7 @@ static void open_user(struct poulsback_context *c)
         hook(c);
     }
 
-    /* drawn at once: primitive restart, a robust context */
-    const struct pipe_draw_info restart = {.mode = MESA_PRIM_TRIANGLES,
-                                           .instance_count = 1,
-                                           .index_size = 2,
-                                           .has_user_indices = true,
-                                           .primitive_restart = true,
-                                           .restart_index = 0xffff,
-                                           .index.user = quad};
-    const struct pipe_draw_start_count_bias six = {0, 6, 0};
-    reset(c);
-    draw(&c->base, &restart, 0, NULL, &six, 1);
-    CHECK(!c->open.count && !c->open.user);
+    /* drawn at once: a robust context */
     c->robust_access = true;
     reset(c);
     user_call(c, 2, quad, 0, 6, 0);
@@ -2104,7 +2089,7 @@ static void debug_messages(struct poulsback_context *c)
         char why[16];
         snprintf(why, sizeof(why), "reason %u", k % 20);
         c->refusal = why;
-        poulsback_context_outcome(c, -EOPNOTSUPP, "draw");
+        poulsback_context_outcome(c, -EOPNOTSUPP, POULSBACK_METRICS_DRAW);
     }
     CHECK(message.count == 16 && !strcmp(message.text, "draw skipped: reason 12") && !c->error);
     c->base.set_debug_callback(&c->base, NULL);
@@ -2122,7 +2107,7 @@ static void context_flags(void)
     struct pipe_screen s = {0};
     CHECK(!poulsback_fence_screen_init(&s));
     render_creates = 0;
-    CHECK(!poulsback_context_create(&s, NULL, 0) && render_creates == 1);
+    CHECK(!poulsback_context_create(&s, NULL, 0) && errno == ENOMEM && render_creates == 1);
     CHECK(!poulsback_context_create(&s, NULL, PIPE_CONTEXT_ROBUST_BUFFER_ACCESS) &&
           render_creates == 2);
     CHECK(!poulsback_context_create(&s, NULL,
@@ -2132,7 +2117,7 @@ static void context_flags(void)
     CHECK(!poulsback_context_create(&s, NULL, PIPE_CONTEXT_COMPUTE_ONLY) &&
           !poulsback_context_create(&s, NULL,
                                     PIPE_CONTEXT_ROBUST_BUFFER_ACCESS | PIPE_CONTEXT_PROTECTED) &&
-          !poulsback_context_create(&s, NULL, 1u << 31) && render_creates == 3);
+          !poulsback_context_create(&s, NULL, 1u << 31) && errno == EINVAL && render_creates == 3);
 }
 
 /* the buffer the hooks below map: a fake storage map */
@@ -2225,7 +2210,7 @@ static void close_points(struct poulsback_context *c)
  * stay open (open_map_kept), are drawn beside that map (no byte they fetch is in it) and take the
  * calls of the vertices written there once it is unmapped. A call whose vertices reach into a map
  * still open does not join; a map that meets the bytes they fetch, may read, waits for the GPU
- * (synchronized), discards the whole buffer or maps a constant buffer of theirs ends them. The
+ * (synchronized) or discards the whole buffer ends them. The
  * bytes are fetched as the vertex elements do (16 per vertex, stride 16). */
 static void open_maps(struct poulsback_context *c)
 {
@@ -2313,7 +2298,7 @@ static void open_maps(struct poulsback_context *c)
     }
 
     /* each of these ends them first: a box meeting [0, 64) (one byte), a map that may read, a
-     * synchronized one, a whole discard, a constant buffer of theirs; then a map of the same box
+     * synchronized one, a whole discard; then a map of the same box
      * after an unmap is checked again */
     static const struct {
         unsigned usage;
@@ -2328,12 +2313,6 @@ static void open_maps(struct poulsback_context *c)
         MAP(&vbo[0], ends[k].usage, ends[k].x, 64);
         ENDED(c);
     }
-    transfers = 0;
-    c->constant[1].resource = &vbo[0]; /* bound before they open: their state */
-    opened(c);
-    MAP(&vbo[0], tail, 64, 64);
-    ENDED(c);
-    c->constant[1].resource = NULL;
     transfers = 0;
     opened(c);
     MAP(&vbo[0], tail, 64, 64);
@@ -2363,7 +2342,7 @@ static struct poulsback_fragment *colour_fragment(void)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal && poulsback_fragment_reads_color(f));
     return f;
@@ -3083,7 +3062,7 @@ static struct poulsback_fragment *box_fragment(bool shared, bool packed)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -3106,7 +3085,7 @@ static struct poulsback_fragment *crowded_fragment(unsigned units, unsigned vary
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -3140,7 +3119,7 @@ static struct poulsback_fragment *npot_fragment(bool twice)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -3480,8 +3459,6 @@ static void period_level(struct poulsback_context *c, float (*st)[2])
                                                .index_size = 2,
                                                .has_user_indices = true,
                                                .index.user = backwards};
-        struct pipe_draw_info restart = indexed;
-        restart.primitive_restart = true, restart.restart_index = 0xffff;
         for (uint32_t mask = 0; mask < 256u; mask++) {
             const unsigned axis = mask & 1u;
             const bool want = level_corners((enum mesa_prim)mode, 8, mask);
@@ -3495,8 +3472,6 @@ static void period_level(struct poulsback_context *c, float (*st)[2])
             CHECK(poulsback_vertex_input_level(c, &indexed, NULL, &moved, 1, 1, axis, 3.0f) ==
                   want);
             CHECK(poulsback_vertex_input_level(c, &first, modes, two, 2, 1, axis, 3.0f) == want);
-            CHECK(poulsback_vertex_input_level(c, &restart, NULL, &moved, 1, 1, axis, 3.0f) ==
-                  (mask != 0));
             level += want, calls++;
         }
     }
@@ -3526,7 +3501,7 @@ static struct poulsback_fragment *meeting_fragment(enum meeting kind)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -4141,7 +4116,7 @@ static struct poulsback_fragment *scaled_fragment(bool boxed) /* BOXED: times un
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -4164,14 +4139,14 @@ static struct poulsback_fragment *pair_fragment(unsigned location, bool wide)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
 }
 /* The bound program's twin variants gone, the next frame open (a new variant spends fold_admit's
  * token, one a frame). */
-static void twin_reset(void)
+static void twin_reset(struct poulsback_context *c)
 {
     for (unsigned k = 0; k < 2u; k++) {
         poulsback_fragment_destroy(states[FS].u.fs.twin[k].fragment);
@@ -4180,7 +4155,7 @@ static void twin_reset(void)
         states[FS].u.fs.twin[k].used = false;
     }
     states[FS].u.fs.twin_next = 0;
-    open_frame++;
+    c->frames++;
 }
 static uint32_t twin_call(struct poulsback_context *c)
 {
@@ -4224,7 +4199,7 @@ static void twin_draws(struct poulsback_context *c)
                                 box_word(14.0f / (1024.0f * 540.0f))};
     struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
 
-    twin_reset();
+    twin_reset(c);
     /* the external read: the program alone keeps both maps, the variant takes both PDS reads */
     states[FS].u.fs.backend = shared;
     reset(c);
@@ -4254,7 +4229,7 @@ static void twin_draws(struct poulsback_context *c)
     reset(c);
     twin_prepare(c, MESA_PRIM_TRIANGLES);
     CHECK(!states[FS].u.fs.twin_current && !states[FS].u.fs.twin[1].used);
-    open_frame++;
+    c->frames++;
     reset(c);
     CHECK(gpu_draw(c, &(struct pipe_draw_info){.mode = MESA_PRIM_TRIANGLES, .instance_count = 1},
                    NULL, &(struct pipe_draw_start_count_bias){0, 6, 0}, 1, false) == 1);
@@ -4299,7 +4274,7 @@ static void twin_draws(struct poulsback_context *c)
         for (unsigned v = 0; v < 6; v++)
             centre[v][0] = (v % 2 ? 295.5f : 0.5f) / 296.0f,
             centre[v][1] = (v % 3 ? 193.5f : 0.5f) / 194.0f;
-        twin_reset();
+        twin_reset(c);
         states[FS].u.fs.backend = f;
         states[ELEMENTS].u.ve.count = 3;
         states[ELEMENTS].u.ve.components[2] = 4;
@@ -4327,13 +4302,13 @@ static void twin_draws(struct poulsback_context *c)
         }
         box.size[2][0] = box.size[2][1] = 0;
         c->vb_count = 2, states[ELEMENTS].u.ve.count = 2;
-        twin_reset();
+        twin_reset(c);
         states[FS].u.fs.backend = convert;
         poulsback_fragment_destroy(f);
     }
 
     /* POT stride images (256 x 256 and 128 x 128): the scaled reads move, 1/128 texel each */
-    twin_reset();
+    twin_reset(c);
     memset(box.npot, 0, sizeof(box.npot));
     box.stride[0][0] = box.stride[0][1] = 256;
     box.stride[1][0] = box.stride[1][1] = 128;
@@ -4346,7 +4321,7 @@ static void twin_draws(struct poulsback_context *c)
 
     /* the fragment backend refuses the variant: the program draws (nothing skipped), and the
      * grouping stays refused */
-    twin_reset();
+    twin_reset(c);
     states[FS].u.fs.backend = shared;
     twin_bind_fails = true;
     CHECK(twin_call(c) == 0u && got.draws == 1 && !states[FS].u.fs.twin[0].fragment &&
@@ -4369,7 +4344,7 @@ static void twin_draws(struct poulsback_context *c)
         const struct pipe_viewport_state viewport_was = c->viewport;
         c->viewport =
             (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
-        twin_reset();
+        twin_reset(c);
         reset(c);
         twin_prepare(c, MESA_PRIM_TRIANGLES);
         CHECK(states[FS].u.fs.twin_current);
@@ -4394,7 +4369,7 @@ static void twin_draws(struct poulsback_context *c)
     /* open calls whose run is split (split_run) */
     for (unsigned list_first = 0; list_first < 2u; list_first++)
         for (uint32_t refused = 0; refused < (list_first ? 3u : 4u); refused++) {
-            twin_reset();
+            twin_reset(c);
             reset(c);
             twin_prepare(c, MESA_PRIM_TRIANGLES);
             CHECK(states[FS].u.fs.twin_current);
@@ -4413,7 +4388,7 @@ static void twin_draws(struct poulsback_context *c)
         struct poulsback_fragment *f =
             pair_fragment(k ? VARYING_SLOT_COL0 : VARYING_SLOT_PNTC, false);
         CHECK(f && !poulsback_fragment_twin_candidates(f));
-        twin_reset();
+        twin_reset(c);
         states[FS].u.fs.backend = f;
         reset(c);
         twin_prepare(c, MESA_PRIM_POINTS);
@@ -4423,20 +4398,20 @@ static void twin_draws(struct poulsback_context *c)
     /* no TC slot left (TEX0 and VAR0..VAR8): no variant, the program draws */
     {
         struct poulsback_fragment *f = pair_fragment(VARYING_SLOT_TEX0, true);
-        twin_reset();
+        twin_reset(c);
         states[FS].u.fs.backend = f;
         CHECK(f && poulsback_fragment_tcs(f, tc) == 10u &&
               poulsback_fragment_twin_candidates(f) == 3u);
         CHECK(twin_call(c) == 0u && states[FS].u.fs.twin[0].used &&
               !states[FS].u.fs.twin[0].fragment);
-        twin_reset();
+        twin_reset(c);
         states[FS].u.fs.backend = f32;
         poulsback_fragment_destroy(f);
     }
 
     c->constant[1].data = NULL, c->constant[1].bytes = 0;
     memset(box.npot, 0, sizeof(box.npot));
-    twin_reset();
+    twin_reset(c);
     states[FS].u.fs.backend = f32;
     states[ELEMENTS] = elements_was;
     c->vb_count = vb_count;
@@ -4491,18 +4466,19 @@ static bool fold_draw(struct poulsback_context *c, uint64_t frame, uint32_t bool
     const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
     const struct pipe_draw_start_count_bias d = {0, 3, 0};
     const uint64_t compiled = states[FS].u.fs.fold_frame;
-    open_frame = frame;
+    c->frames = frame;
     fold_cb[0] = bool_word, fold_cb[1] = int_word;
     draw(&c->base, &info, 0, NULL, &d, 1);
     CHECK(!c->error && !states[FS].u.fs.fold_current);
     return states[FS].u.fs.fold_frame != compiled;
 }
-/* A program whose guards test a bool and an int: the draws alternate variants with and without
- * the discard (pass types 0 and 4) and every draw is drawn; a folded int is no SA word; ~0 and 1
- * are one key; a key that changes on every draw compiles once a frame at most, 16 times from a
- * full budget and then runs the program, and one compile per 64 frames after that; ten map
- * changes (two keys each, twenty in all) each end on variants; a dword past the constant buffer
- * leaves the draw to the program, refused as without folds. */
+/* A program whose guards test a bool and an int: the draws alternate variants with and without the
+ * discard (pass types 0 and 4) and every draw is drawn; a folded int is no SA word; ~0 and 1 are
+ * one key; the program's first key compiles at once, a later one in its second frame; six keys in
+ * turn compile once a frame at most, 16 times from a full budget, then two of the six run the
+ * program, and one compile per 64 frames after that; ten map changes (two keys each, twenty in all)
+ * each end on variants; a dword past the constant buffer leaves the draw to the program, refused as
+ * without folds. */
 static void fold_draws(struct poulsback_context *c)
 {
     nir_shader *nir = fold_program();
@@ -4511,7 +4487,7 @@ static void fold_draws(struct poulsback_context *c)
     struct state *fs = &states[FS];
     memset(&fs->u.fs, 0, sizeof(fs->u.fs));
     fs->u.fs.nir = nir;
-    fs->u.fs.backend = poulsback_fragment_create(nir, true, &refusal);
+    fs->u.fs.backend = poulsback_fragment_create(nir, &refusal);
     CHECK(fs->u.fs.backend && !refusal);
     fs->u.fs.folds = (uint8_t)poulsback_fragment_folds(fs->u.fs.backend, fs->u.fs.fold);
     CHECK(fs->u.fs.folds == 2 && fs->u.fs.fold[0].dword == 0 && fs->u.fs.fold[0].kind == 2 &&
@@ -4522,31 +4498,41 @@ static void fold_draws(struct poulsback_context *c)
     c->vb[0].is_user_buffer = true;
     c->constant[1].data = (uint8_t *)fold_cb, c->constant[1].bytes = sizeof(fold_cb);
 
+    /* the first key: its variant at once */
+    reset(c);
+    CHECK(fold_draw(c, 1, 0, 9) && got.draws == 1 && got.pass[0] == 0);
+    /* two new keys, each twice: the program */
+    reset(c);
+    CHECK(!fold_draw(c, 1, 0, 3) && !fold_draw(c, 1, ~0u, 3));
+    CHECK(!fold_draw(c, 1, 0, 3) && !fold_draw(c, 1, 1, 3) && got.draws == 4);
+    for (unsigned k = 0; k < 4; k++)
+        CHECK(got.pass[k] == 4 && got.fragment[k] == got.fragment[0]);
     /* the guard off, on (~0), off, on (1): two compiles in two frames, then hits in one */
     reset(c);
-    CHECK(fold_draw(c, 1, 0, 3) && fold_draw(c, 2, ~0u, 3));
-    CHECK(!fold_draw(c, 2, 0, 3) && !fold_draw(c, 2, 1, 3) && !fold_draw(c, 2, 0, 7));
+    CHECK(fold_draw(c, 2, 0, 3) && fold_draw(c, 3, ~0u, 3));
+    CHECK(!fold_draw(c, 3, 0, 3) && !fold_draw(c, 3, 1, 3) && !fold_draw(c, 3, 0, 7));
     CHECK(got.draws == 5 && got.pass[0] == 0 && got.pass[1] == 4 && got.pass[2] == 0 &&
           got.pass[3] == 4 && got.fragment[0] == got.fragment[2] &&
           got.fragment[1] == got.fragment[3] && got.fragment[0] != got.fragment[1]);
-    /* the fifth draw's key could not compile in frame 2: the program; then in frame 3 it does,
+    /* the fifth draw's key is new in frame 3: the program; then in frame 4 it compiles,
      * and the other two keys still hit */
     CHECK(got.pass[4] == 4 && got.fragment[4] != got.fragment[1]);
     const uint64_t off = got.fragment[0], on = got.fragment[1], program = got.fragment[4];
     reset(c);
-    CHECK(!fold_draw(c, 2, 0, 3) && fold_draw(c, 3, 0, 7) && !fold_draw(c, 3, 1, 3));
+    CHECK(!fold_draw(c, 3, 0, 3) && fold_draw(c, 4, 0, 7) && !fold_draw(c, 4, 1, 3));
     CHECK(got.draws == 3 && got.fragment[0] == off && got.fragment[2] == on && got.pass[1] == 0 &&
           got.fragment[1] != program && got.fragment[1] != off);
     /* the folded int is no SA word; the program uploads it (3.0) */
     CHECK(!got.three[0] && !got.three[2]);
     reset(c);
     fs->u.fs.folds = 0;
-    fold_draw(c, 3, 0, 3);
+    fold_draw(c, 4, 0, 3);
     fs->u.fs.folds = 2;
     CHECK(got.draws == 1 && got.fragment[0] == program && got.three[0]);
 
-    /* an int that changes on every draw (six values, four slots): at most one compile a frame,
-     * sixteen from the full budget, then the program; one per 64 frames after */
+    /* an int that changes on every draw (six values, four slots): at most one compile a frame, the
+     * first for the program's first key, sixteen from the full budget, then the program; one per
+     * 64 frames after */
     fold_slots_free(fs);
     unsigned compiles = 0;
     for (uint64_t frame = 100; frame < 120; frame++) {
@@ -4653,7 +4639,7 @@ static void fold_refused_draws(struct poulsback_context *c)
     struct state *fs = &states[FS];
     memset(&fs->u.fs, 0, sizeof(fs->u.fs));
     fs->u.fs.nir = nir;
-    fs->u.fs.backend = poulsback_fragment_create(nir, true, &refusal);
+    fs->u.fs.backend = poulsback_fragment_create(nir, &refusal);
     CHECK(fs->u.fs.backend && !refusal);
     fs->u.fs.folds = (uint8_t)poulsback_fragment_folds(fs->u.fs.backend, fs->u.fs.fold);
     CHECK(fs->u.fs.folds == 1 && fs->u.fs.fold[0].dword == 0 && fs->u.fs.fold[0].kind == 1);
@@ -4680,22 +4666,22 @@ static void fold_refused_draws(struct poulsback_context *c)
     reset(c);
     c->refusal = NULL;
     fs->u.fs.folds = 0;
-    cb[0] = 12, open_frame = 1;
+    cb[0] = 12, c->frames = 1;
     draw(&c->base, &info, 0, NULL, three, 1);
     CHECK(!c->error && !c->refusal && got.draws == 1);
     const uint64_t program = got.fragment[0];
     fs->u.fs.folds = 1;
 
-    /* 2 rounds: its variant */
+    /* 2 rounds: the variant at once, as the program's first value */
     reset(c);
-    cb[0] = 2, open_frame = 2;
+    cb[0] = 2, c->frames = 3;
     draw(&c->base, &info, 0, NULL, three, 1);
     CHECK(!c->error && !c->refusal && got.draws == 1 && got.fragment[0] != program);
     const uint64_t variant = got.fragment[0];
 
-    /* 12 rounds, the program refused too */
+    /* 12 rounds, the program refused too: compiled at once */
     reset(c);
-    cb[0] = 12, open_frame = 3;
+    cb[0] = 12, c->frames = 4;
     program_bind_fails = true;
     draw(&c->base, &info, 0, NULL, three, 1);
     program_bind_fails = false;
@@ -4717,13 +4703,48 @@ static void fold_refused_draws(struct poulsback_context *c)
     reset(c);
     binds = 0;
     for (unsigned k = 0; k < 8; k++) {
-        cb[0] = k & 1 ? 2 : 12, open_frame = 4 + k;
+        cb[0] = k & 1 ? 2 : 12, c->frames = 5 + k;
         draw(&c->base, &info, 0, NULL, three, 1);
     }
     CHECK(!c->error && !c->refusal && got.draws == 8 && binds == 8);
     CHECK(fs->u.fs.fold_frame == compiled);
     for (unsigned k = 0; k < 8; k++)
         CHECK(got.fragment[k] == (k & 1 ? variant : program));
+
+    /* 1 round as a later new value, a loop that ends within the budget: the program */
+    reset(c);
+    cb[0] = 1, c->frames = 19;
+    draw(&c->base, &info, 0, NULL, three, 1);
+    CHECK(!c->error && !c->refusal && got.draws == 1 && got.fragment[0] == program);
+    CHECK(fs->u.fs.fold_frame == compiled);
+
+    /* 13 rounds as a later new value, which the loop budget may cut on the whole target: the
+     * variant at once instead of the program, refused at its draw, so the program after all, once
+     */
+    const uint32_t loop_k = poulsback_fragment_loop_instructions(fs->u.fs.backend);
+    CHECK(sgx535_loop_cap(800u * 600u, loop_k) < 12u);
+    const struct pipe_framebuffer_state fb = c->fb;
+    const struct pipe_viewport_state viewport = c->viewport;
+    c->fb.width = 800, c->fb.height = 600;
+    c->viewport = (struct pipe_viewport_state){.scale = {400, 300, 1}, .translate = {400, 300, 0}};
+    reset(c);
+    cb[0] = 13, c->frames = 20, c->loop_job = 0;
+    draw(&c->base, &info, 0, NULL, three, 1); /* one: a second one would end the job */
+    c->fb = fb, c->viewport = viewport, c->loop_job = 0;
+    CHECK(!c->error && !c->refusal && got.draws == 1 && fs->u.fs.fold_frame == 20);
+    CHECK(got.fragment[0] == program && got.count[0] == 3);
+    CHECK(fs->u.fs.fold_slot[fs->u.fs.fold_last].used &&
+          !fs->u.fs.fold_slot[fs->u.fs.fold_last].fragment);
+    CHECK(truncated_reports == 1); /* the program's own draw, at the end */
+    truncated_reports = 0;
+
+    /* 3 rounds as a later new value, the program without a vertex link: the variant at once */
+    reset(c);
+    cb[0] = 3, c->frames = 30;
+    links_refused = 1;
+    draw(&c->base, &info, 0, NULL, three, 1);
+    CHECK(!c->error && !c->refusal && got.draws == 1 && got.fragment[0] != program);
+    CHECK(!links_refused && fs->u.fs.fold_slot[fs->u.fs.fold_last].fragment);
 
     c->constant[1].data = NULL, c->constant[1].bytes = 0;
     c->vb[0].is_user_buffer = false;
@@ -4801,9 +4822,9 @@ static nir_shader *fold_world_program(void)
 }
 /* A world frame's key mix (alpha test and fullbright on and off; lightmap, overbright and fog
  * fixed), eight draws a frame: its four keys compile in its first four frames, one a frame, and
- * then fit the four variants: no compile, no draw of the program and no variant replaced over
- * the next 200 frames; each draw is opaque unless its alpha test is on. All six dwords are
- * candidates. */
+ * then fit the four variants: no compile, no draw of the program and no variant replaced over the
+ * next 200 frames; each draw is opaque unless its alpha test is on. All six dwords are candidates.
+ */
 static void fold_world_draws(struct poulsback_context *c)
 {
     nir_shader *nir = fold_world_program();
@@ -4815,7 +4836,7 @@ static void fold_world_draws(struct poulsback_context *c)
                                       {1, 1}, {0, 0}, {0, 1}, {1, 0}};
     memset(&fs->u.fs, 0, sizeof(fs->u.fs));
     fs->u.fs.nir = nir;
-    fs->u.fs.backend = poulsback_fragment_create(nir, true, &refusal);
+    fs->u.fs.backend = poulsback_fragment_create(nir, &refusal);
     CHECK(fs->u.fs.backend && !refusal);
     fs->u.fs.folds = (uint8_t)poulsback_fragment_folds(fs->u.fs.backend, fs->u.fs.fold);
     CHECK(fs->u.fs.folds == 6 && fs->u.fs.fold[0].dword == FW_TEST);
@@ -4833,7 +4854,7 @@ static void fold_world_draws(struct poulsback_context *c)
     for (uint64_t frame = 200; frame < 404; frame++) {
         unsigned in_frame = 0;
         reset(c);
-        open_frame = frame;
+        c->frames = frame;
         for (unsigned k = 0; k < 8; k++) {
             const uint64_t compiled = fs->u.fs.fold_frame;
             cb[FW_TEST] = mix[k][0], cb[FW_FULL] = mix[k][1] ? ~0u : 0u;
@@ -4931,7 +4952,7 @@ static void unrolled_charge(struct poulsback_context *c)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     CHECK(f && !refusal && poulsback_fragment_unrolled(f));
     struct poulsback_fragment *saved = states[FS].u.fs.backend;
     states[FS].u.fs.backend = f;
@@ -5024,7 +5045,7 @@ static struct poulsback_fragment *budget_program(unsigned rounds, unsigned loop,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     CHECK(f && !refusal && !poulsback_fragment_unrolled(f));
     *out = b.shader;
     return f;

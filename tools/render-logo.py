@@ -30,8 +30,8 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, __version__ as PILLOW
 
 ROOT = Path(__file__).resolve().parents[1]
 DESIGN = ROOT / "assets/logo"
-REFERENCE = ROOT / "tests/project/depth_cube_reference.py"
-CUBE_HEADER = ROOT / "tests/unit/depth_cube_reference.h"
+REFERENCE = DESIGN / "cube_reference.py"
+CUBE_HEADER = DESIGN / "depth_cube_reference.h"
 TYPE = json.loads((DESIGN / "lettering.json").read_text(encoding="utf-8"))
 LAYOUT = json.loads((DESIGN / "layout.json").read_text(encoding="utf-8"))
 THEMES = ("dark", "light")
@@ -268,11 +268,9 @@ def make_icon_scene(outline: str = "black") -> Scene:
     return Scene(size, size, rects, theme, "icon", (cube_x, cube_y), cell, outline)
 
 
-def make_scene(theme: str, kind: str = "logo", outline: str | None = None) -> Scene:
-    if theme not in THEMES or kind not in ("logo", "icon"):
-        raise ValueError("Unknown theme or kind")
-    if kind == "icon":
-        return make_icon_scene(outline or ("white" if theme == "dark" else "black"))
+def make_scene(theme: str) -> Scene:
+    if theme not in THEMES:
+        raise ValueError("Unknown theme")
     colors = LAYOUT["themes"][theme]
     rects: list[Rect] = []
 
@@ -337,7 +335,7 @@ def make_scene(theme: str, kind: str = "logo", outline: str | None = None) -> Sc
     if shift:
         rects = [Rect(r.x + shift, r.y, r.w, r.h, r.color, r.group) for r in rects]
         cube_x += shift
-    return Scene(width, height, rects, theme, kind, (cube_x, cube_y), cell)
+    return Scene(width, height, rects, theme, "logo", (cube_x, cube_y), cell)
 
 
 def mask_for(scene: Scene, group: str) -> Image.Image:
@@ -427,9 +425,9 @@ def path_d(rects: Iterable[tuple[int, int, int, int]]) -> str:
     return " ".join(f"M{x} {y}h{w}v{h}h{-w}Z" for x, y, w, h in rects)
 
 
-def svg_text(scene: Scene, finish: str = "crisp", display_scale: int = 2) -> str:
-    if finish not in FINISHES or not isinstance(display_scale, int) or display_scale < 1:
-        raise ValueError("Unknown finish or invalid integer scale")
+def svg_text(scene: Scene, finish: str = "crisp") -> str:
+    if finish not in FINISHES:
+        raise ValueError("Unknown finish")
     if scene.kind == "icon" and finish != "crisp":
         raise ValueError("Cube icons use the crisp finish")
     width, height = scene.width, scene.height
@@ -446,7 +444,7 @@ def svg_text(scene: Scene, finish: str = "crisp", display_scale: int = 2) -> str
     )
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width * display_scale}" height="{height * display_scale}" viewBox="0 0 {width} {height}" role="img" aria-labelledby="title desc" shape-rendering="crispEdges">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width * 2}" height="{height * 2}" viewBox="0 0 {width} {height}" role="img" aria-labelledby="title desc" shape-rendering="crispEdges">',
         f'  <title id="title">{html.escape(title)}</title>',
         f'  <desc id="desc">{description}</desc>',
     ]
@@ -498,25 +496,9 @@ def main() -> None:
     parser.add_argument(
         "--with-png", action="store_true", help="Also export PNGs at integer scales 1, 2 and 4"
     )
-    parser.add_argument("--theme", choices=THEMES, default="dark")
-    parser.add_argument("--finish", choices=FINISHES, default="crisp")
-    parser.add_argument("--kind", choices=("logo", "icon"), default="logo")
-    parser.add_argument("--outline", choices=OUTLINES)
-    parser.add_argument("--scale", type=int, default=2)
-    parser.add_argument(
-        "--output", type=Path, help="Render one .svg or .png instead of the complete set"
-    )
     args = parser.parse_args()
-    if args.scale < 1:
-        parser.error("--scale must be a positive integer")
-    if args.check and (args.output or args.with_png):
+    if args.check and args.with_png:
         parser.error("--check does not write assets")
-    if args.output and args.kind == "icon" and args.finish != "crisp":
-        parser.error("Cube icons use --finish crisp")
-    if args.output and args.kind == "logo" and args.outline:
-        parser.error("--outline applies to --kind icon")
-    if args.output and args.output.suffix.lower() not in (".svg", ".png"):
-        parser.error("--output must end in .svg or .png")
     proof = verify_cube_math()
     if args.check:
         expected = {
@@ -529,16 +511,6 @@ def main() -> None:
             if (args.output_dir / name).read_bytes() != data:
                 raise ValueError("Stale logo asset: " + name)
         print(json.dumps(dict(status="PASS_LOGO_CPU_REFERENCE", svg_files=6, **proof), indent=2))
-    elif args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        scene = make_scene(args.theme, args.kind, args.outline)
-        if args.output.suffix.lower() == ".svg":
-            args.output.write_text(svg_text(scene, args.finish, args.scale), encoding="utf-8")
-        else:
-            render_png(scene, args.finish, args.scale).save(
-                args.output, optimize=False, compress_level=9
-            )
-        print(args.output)
     else:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         for stem, scene, finish in svg_assets():

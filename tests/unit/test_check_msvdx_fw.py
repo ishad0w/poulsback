@@ -89,46 +89,22 @@ class CheckTests(unittest.TestCase):
 
         self.tampered(edit)
 
-    def test_device_ready_needs_every_readiness_mark(self):
-        class Fake:
-            constants = {"HOST_IRQ_READY": 1, "KICK_READY": 1}
-
-        self.assertTrue(check_fw.device_ready(Fake))
-        for mark in check_fw.READY_MARKS:
-            with self.subTest(mark=mark):
-                Fake.constants = {**dict.fromkeys(check_fw.READY_MARKS, 1), mark: 0}
-                self.assertFalse(check_fw.device_ready(Fake))
-
-    def test_device_ready_mark_drift_refused(self):
-        def edit(doc):
-            doc["device_ready"] = False
-
-        self.assertIn("device_ready", self.tampered(edit))
-
     def test_shipped_header_is_the_decoding_variant(self):
         # The product guard: only the fault-injection test variant flips this to MSVDX_FAILED_ID.
         text = check_fw.IMAGE_HEADER.read_text()
-        self.assertIn("#define POULSBACK_MSVDX_FW_DEVICE_READY 1\n", text)
         self.assertIn("RENDER_STUB_REPLY = MSVDX_COMPLETED_ID", text)
 
-    def test_container_layout(self):
-        # The loader's v2 layout: version, text words, data words, data address, then the words.
-        images = check_fw.build_all()
-        for name, img in images.items():
-            with self.subTest(variant=name):
-                words = check_fw.container_words(img)
-                text, data = img.text_words(), img.data_words()
-                self.assertEqual(words[:4], [0x5042, len(text), len(data), img.data_base])
-                self.assertEqual(words[4:], text + data)
-
-    def test_header_carries_the_container(self):
+    def test_header_carries_the_image(self):
         # Follows the manifest, so the fault-injection test variant (--variant failed) passes it too.
         variant = json.loads(check_fw.MANIFEST.read_text())["shipped_variant"]
         img = check_fw.build_all()[variant]
-        words = [
-            int(w, 16) for w in re.findall(r"0x[0-9a-f]{8}", check_fw.IMAGE_HEADER.read_text())
-        ]
-        self.assertEqual(words, check_fw.container_words(img))
+        text = check_fw.IMAGE_HEADER.read_text()
+        self.assertIn(f"#define POULSBACK_MSVDX_FW_DATA_ADDR {img.data_base:#010x}U\n", text)
+        for name, words in (("text", img.text_words()), ("data", img.data_words())):
+            body = re.search(
+                rf"static const u32 poulsback_msvdx_fw_{name}\[\] = {{([^}}]*)}};", text
+            )
+            self.assertEqual([int(w, 16) for w in body[1].split(",") if w.strip()], words)
 
     def test_failed_variant_written_on_request(self):
         # The fault-injection test variant: --write --variant failed; check() then follows the manifest.
@@ -207,9 +183,7 @@ class SafetyRuleTests(unittest.TestCase):
     def test_allowed_stores_pass(self):
         _, computed = tiny(
             "    REGW COMMS_SCRATCH_TEST, D0Re0\n    REGW MSVDX_INTERRUPT_CLEAR, D0Re0\n"
-            "    GST stack_base, D0Re0".replace(
-                "COMMS_SCRATCH_TEST", "MSVDX_COMMS_SCRATCH(COMMS_BASE)"
-            )
+            "    GST stack_base, D0Re0".replace("COMMS_SCRATCH_TEST", "MSVDX_COMMS_SCRATCH")
         )
         self.assertEqual(computed, [])
 

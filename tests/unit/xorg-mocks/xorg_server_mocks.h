@@ -162,6 +162,7 @@ typedef Bool (*CreateGCProcPtr)(GCPtr);
 typedef void (*CopyWindowProcPtr)(WindowPtr, DDXPointRec, RegionPtr);
 
 typedef struct _Screen {
+    WindowPtr root;
     PixmapPtr (*GetWindowPixmap)(WindowPtr);
     PixmapPtr (*GetScreenPixmap)(ScreenPtr);
     PixmapPtr (*CreatePixmap)(ScreenPtr, int, int, int, unsigned);

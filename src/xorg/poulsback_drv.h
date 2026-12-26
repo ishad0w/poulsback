@@ -122,7 +122,8 @@ struct poulsback {
     struct poulsback_front front, kept;
     struct poulsback_handles handles;
     struct poulsback_bo_cache bo_cache;
-    /* Pixmaps with a KMS framebuffer. */
+    /* Pixmaps with a KMS framebuffer. Those left at CloseScreen stay in it without one too, until
+     * their BOs go there. */
     struct xorg_list scanouts;
     /* The screen's, while a CRTC is extended. */
     struct _damage *damage;
@@ -142,7 +143,9 @@ struct poulsback {
      * (docs/internals/xorg.md#flip-sequence). pending and back have one bit per pipe; a pipe in
      * back flips to its home framebuffer at its event. The events carry serial << 1 | pipe. orphan:
      * a client's pixmap that a partly refused flip left on a pipe, referenced until no CRTC of the
-     * group shows one of orphan_fb. */
+     * group shows one of orphan_fb. next, held: the pixmaps of Present's flip in flight and of its
+     * last one done, referenced beside Present, which drops its own at CloseScreen when the event
+     * that replaces the pixmap was never read. */
     struct xorg_list vblanks;
     uint32_t vblank_serial;
     struct {
@@ -151,7 +154,7 @@ struct poulsback {
         uint32_t serial, fb[POULSBACK_PIPES], orphan_fb[POULSBACK_PIPES];
         unsigned int pending, back;
         Bool notify, ref_done, unflip;
-        PixmapPtr orphan;
+        PixmapPtr orphan, next, held;
     } flip;
     unsigned long flips, unflips, flips_refused;
     /* check_flip calls, and the first failing reason of each */
@@ -310,7 +313,7 @@ Bool poulsback_exa_set_front(ScreenPtr screen, struct poulsback *pb);
 /* A pixmap over a front's BO, which stays the front's. */
 Bool poulsback_exa_wrap_front(ScreenPtr screen, PixmapPtr pixmap,
                               const struct poulsback_front *front, int width, int height);
-void poulsback_exa_free_wrapped(struct poulsback_pixmap *priv);
+void poulsback_exa_free_wrapped(ScreenPtr screen, struct poulsback_pixmap *priv);
 void poulsback_exa_close_screen(ScreenPtr screen, struct poulsback *pb);
 void poulsback_exa_free(struct poulsback *pb);
 /* CPU access for one fb call inside a GPU operation. The caller restores the returned hidden

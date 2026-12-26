@@ -37,8 +37,8 @@ Operators:
 - The DDX links the ordinary Porter-Duff operators Clear through Add with Mesa's blend
   epilogues. It includes the operator and rounding policy in its cached program identity.
 - On the 3D core Render requests per-term UNORM8 product rounding to match its integer pixel
-  equations; the default GL blend policy remains unchanged. The 2D core [rounds an Over's
-  products](../../hardware/2d.md#measured-overs) to the nearest value too.
+  equations; the default GL blend policy remains unchanged. An Over on the 2D core [gives pixman's
+  bytes](../../hardware/2d.md#measured-overs) too.
 - Dst is an identity and creates no owners or GPU work.
 - Saturate and the disjoint and conjoint ratio families use the X server's software path.
 - Other operators, formats, component alpha, transforms, convolution filters, window source views and
@@ -140,8 +140,9 @@ with different BOs in the 2D class:
 The kernel takes at most `POULSBACK_2D_MAX_SLOW_PIXELS` pixels a command, so a larger rectangle goes
 as strips of whole rows in one job.
 
-A job that is known not to be queued is drawn on the CPU by pixman with the same operations. The 2D
-core [rounds an Over's products](../../hardware/2d.md#measured-overs) as pixman does.
+A job that is known not to be queued is drawn on the CPU by pixman with the same operations. An
+Over's pixels are the [same bytes](../../hardware/2d.md#measured-overs) on both, onto a target with
+or without alpha.
 
 ### Targets over 2048
 
@@ -408,8 +409,8 @@ The colour encoding, the range and the key are separate property commits before 
 shows the frame, written only when they change.
 
 The range is always limited (`COLOR_RANGE`, where the kernel lists it): the kernel refuses a shown
-frame in full range, and every property write while the plane holds a framebuffer in full range, so
-the range is written first, before the key: a full range another client left would otherwise send
+YUV frame in full range, and every property write while the plane holds one in full range, so the
+range is written first, before the key: a full range another client left would otherwise send
 every frame to the textured adaptor.
 
 The previous image may show with the new one for up to a refresh.

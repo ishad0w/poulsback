@@ -179,46 +179,22 @@ static unsigned first_of(unsigned w, u32 offset)
     return ~0U;
 }
 
-/* The firmware: boot writes the signature; the rings sit below FW_STATUS. */
-#define TO_HOST_WORDS 32U
-#define TO_MTX_WORDS 64U
+/* The firmware: boot writes the signature. */
 static unsigned boots;
 static int boot_error; /* the upload's, on a unit already reset */
-int poulsback_msvdx_fw_upload(struct drm_device *dev, struct poulsback_msvdx_hw *hw,
-                              const struct msvdx_fw_profile *prof)
+int poulsback_msvdx_fw_upload(struct drm_device *dev, struct poulsback_msvdx_hw *hw)
 {
     (void)dev;
-    (void)prof;
+    (void)hw;
     if (boot_error)
         return boot_error;
     boots++;
-    hw->to_host_words = TO_HOST_WORDS;
-    hw->to_host_off = MSVDX_COMMS_FW_STATUS(hw->comms_base) - 4U * TO_HOST_WORDS;
-    hw->to_mtx_words = TO_MTX_WORDS;
-    hw->to_mtx_off = hw->to_host_off - 4U * TO_MTX_WORDS;
-    REG(MSVDX_COMMS_SIGNATURE(hw->comms_base)) = MSVDX_FW_SIGNATURE;
-    REG(MSVDX_COMMS_TO_HOST_RD(hw->comms_base)) = 0;
-    REG(MSVDX_COMMS_TO_HOST_WRT(hw->comms_base)) = 0;
-    REG(MSVDX_COMMS_TO_MTX_RD(hw->comms_base)) = 0;
-    REG(MSVDX_COMMS_TO_MTX_WRT(hw->comms_base)) = 0;
+    REG(MSVDX_COMMS_SIGNATURE) = MSVDX_FW_SIGNATURE;
+    REG(MSVDX_COMMS_TO_HOST_RD) = 0;
+    REG(MSVDX_COMMS_TO_HOST_WRT) = 0;
+    REG(MSVDX_COMMS_TO_MTX_RD) = 0;
+    REG(MSVDX_COMMS_TO_MTX_WRT) = 0;
     return 0;
-}
-
-/* poulsback_msvdx_fw.c: our built-in image, cached, booted by the real reload;
- * load_error: refused before the unit is touched. */
-static int load_error;
-int poulsback_msvdx_hw_load_fw(struct drm_device *dev, struct poulsback_msvdx_hw *hw,
-                               bool vdc_owned, bool *hw_touched)
-{
-    if (load_error)
-        return load_error;
-    if (hw_touched)
-        *hw_touched = true;
-    if (!hw->fw_blob) {
-        hw->fw_blob = kmalloc(4, GFP_KERNEL);
-        hw->fw_blob_bytes = 4;
-    }
-    return poulsback_msvdx_hw_reload_fw(dev, hw, vdc_owned);
 }
 
 /* Address spaces: references counted; a hold adds one for good. */
@@ -337,7 +313,7 @@ static struct poulsback_video *bring_up(void)
     REG(MSVDX_CORE_ID) = 0x0303807fU;
     REG(MSVDX_CORE_REV) = 0x00010009U;
     v = video_ensure_init(&drm, false, false);
-    CHECK(!IS_ERR(v) && v->state == VIDEO_READY && v->hw.fw_ready);
+    CHECK(!IS_ERR(v) && v->state == VIDEO_READY && v->hw.fw_ready && mock_route_open);
     CHECK(mock_sched_bound(&v->sched) == 1);
     return v;
 }
@@ -351,7 +327,6 @@ static void reboot(void)
     if (!v)
         return;
     hw_free_rendec(&v->hw);
-    kfree(v->hw.fw_blob);
     v->pd_vm = NULL; /* a job's of the case that ended */
     video_free_device(v);
     video = NULL;
@@ -366,7 +341,7 @@ struct test_job {
     struct drm_sched_fence s_fence;
 };
 
-static void make_job(struct test_job *t, u32 file_id)
+static void make_job(struct test_job *t, u64 file_id)
 {
     struct poulsback_video_job *job = kzalloc(sizeof(*job), GFP_KERNEL);
     unsigned i;
@@ -430,14 +405,14 @@ static void run(struct test_job *t)
 /* One reply in the to-host ring, then the MTX interrupt (raised, or only latched). */
 static void reply(struct poulsback_video *v, u32 id, u32 word, u32 status, bool interrupt)
 {
-    u32 cb = v->hw.comms_base, wr = REG(MSVDX_COMMS_TO_HOST_WRT(cb)), i;
+    u32 wr = REG(MSVDX_COMMS_TO_HOST_WRT), i;
     const u32 words[3] = {12U | id << 8, word, status};
 
     for (i = 0; i < 3; i++) {
-        REG(v->hw.to_host_off + wr * 4U) = words[i];
-        wr = (wr + 1U) % TO_HOST_WORDS;
+        REG(MSVDX_TO_HOST_RING + wr * 4U) = words[i];
+        wr = (wr + 1U) % MSVDX_TO_HOST_WORDS;
     }
-    REG(MSVDX_COMMS_TO_HOST_WRT(cb)) = wr;
+    REG(MSVDX_COMMS_TO_HOST_WRT) = wr;
     REG(MSVDX_INTERRUPT_STATUS) |= MSVDX_IRQ_MTX;
     if (interrupt)
         poulsback_video_irq(&drm);
@@ -557,6 +532,8 @@ static void test_hold_keeps_failed_job(void)
     poulsback_video_irq(&drm);
     CHECK(v->state == VIDEO_WEDGED && poulsback_video_held(&drm));
     CHECK(job_resources_owned(&a));
+    /* The space the directory names is held, the unit's interrupt off. */
+    CHECK(a.vm.holds == 1 && !REG(MSVDX_HOST_INTERRUPT_ENABLE));
 
     make_job(&b, 1);
     w = writes;
@@ -613,7 +590,7 @@ static void admission_case(int which)
     route = first_of(w, MOCK_ORDER_ROUTE_OFF);
     drain = first_of(w, MOCK_ORDER_SYNC_IRQ);
     CHECK(mask != ~0U && log_[mask].value == 0);
-    CHECK(mask < route && route < drain && !mock_route_open);
+    CHECK(drain != ~0U && mask < route && route < drain && !mock_route_open);
     /* Nothing of the reload: no writer stop, soft reset, MMU set-up or upload. */
     CHECK(writes_of(w, MSVDX_CONTROL, false, MSVDX_CONTROL_SW_RESET_ALL) == 0);
     CHECK(writes_of(w, MSVDX_MMU_CONTROL0, false, 0) == 0);
@@ -1043,7 +1020,7 @@ static void route_open_case(int which)
         clear = first_of(route, MSVDX_INTERRUPT_CLEAR);
         CHECK(route != ~0U && clear != ~0U && log_[clear].value == MSVDX_IRQ_MMU_FAULT);
         CHECK(v->state == VIDEO_WEDGED && v->error == -EIO && v->reset_count == 1);
-        CHECK(!REG(MSVDX_COMMS_TO_MTX_WRT(v->hw.comms_base))); /* the reload's ring, unfed */
+        CHECK(!REG(MSVDX_COMMS_TO_MTX_WRT)); /* the reload's ring, unfed */
         CHECK(job_resources_owned(&a));
         drop_job(&b);
         CHECK(!unit_unload() && poulsback_video_held(&drm));
@@ -1105,7 +1082,6 @@ static void test_failed_retain_stops_service(void)
     static struct poulsback_vm stale_vm = {.refs = 1};
     struct poulsback_video *v = bring_up();
     struct test_job a;
-    u32 cb = v->hw.comms_base;
 
     make_job(&a, 1);
     run(&a);
@@ -1114,7 +1090,7 @@ static void test_failed_retain_stops_service(void)
     reply(v, MSVDX_PANIC_ID, MSVDX_PANIC_REASON_DECODE, 0, false);
     poulsback_video_irq(&drm);
     CHECK(v->state == VIDEO_WEDGED && a.job->done->error == -EIO);
-    CHECK(REG(MSVDX_COMMS_TO_HOST_RD(cb)) == 3U && REG(MSVDX_COMMS_TO_HOST_WRT(cb)) == 6U);
+    CHECK(REG(MSVDX_COMMS_TO_HOST_RD) == 3U && REG(MSVDX_COMMS_TO_HOST_WRT) == 6U);
     drop_job(&a);
     CHECK(!unit_unload() && poulsback_video_held(&drm));
 }
@@ -1224,8 +1200,7 @@ static void fault_case(int which)
             if (i == VIDEO_FAULT_REARM_JOBS)
                 break;
             /* The firmware took the envelope (the model's MTX reads nothing). */
-            REG(MSVDX_COMMS_TO_MTX_RD(v->hw.comms_base)) =
-                REG(MSVDX_COMMS_TO_MTX_WRT(v->hw.comms_base));
+            REG(MSVDX_COMMS_TO_MTX_RD) = REG(MSVDX_COMMS_TO_MTX_WRT);
             reply(v, MSVDX_COMPLETED_ID, b.job->fence_val, 0, true);
             drop_job(&b);
         }
@@ -1259,7 +1234,7 @@ static void bit26_pair(struct poulsback_video *v, struct test_job *t, u32 panic_
 /* The firmware took every envelope fed (the model's MTX reads nothing). */
 static void mtx_took_all(struct poulsback_video *v)
 {
-    REG(MSVDX_COMMS_TO_MTX_RD(v->hw.comms_base)) = REG(MSVDX_COMMS_TO_MTX_WRT(v->hw.comms_base));
+    REG(MSVDX_COMMS_TO_MTX_RD) = REG(MSVDX_COMMS_TO_MTX_WRT);
 }
 
 static void complete(struct poulsback_video *v, struct test_job *t)
@@ -1277,7 +1252,7 @@ static void test_retry_bit26_succeeds(bool together)
     struct poulsback_video *v = bring_up();
     struct test_job a, b;
     unsigned boots_before, w;
-    u32 old_fence, cb = v->hw.comms_base;
+    u32 old_fence;
 
     make_job(&a, 1);
     run(&a);
@@ -1301,7 +1276,7 @@ static void test_retry_bit26_succeeds(bool together)
     CHECK(v->active_job == a.job && !v->retry_job && v->state == VIDEO_READY);
     CHECK(a.job->fence_val != old_fence && a.job->msg_cursor == a.job->msg_count);
     CHECK(get_unaligned_le32(a.job->msgs + 16U) == a.job->fence_val);
-    CHECK(REG(MSVDX_COMMS_TO_MTX_WRT(cb)) == MSVDX_RENDER_BYTES / 4U);
+    CHECK(REG(MSVDX_COMMS_TO_MTX_WRT) == MSVDX_RENDER_BYTES / 4U);
     CHECK(!a.job->done->signaled && a.job->refed_ns > a.job->failed_ns);
 
     complete(v, &a);
@@ -1327,21 +1302,17 @@ static void test_retry_bit26_succeeds(bool together)
     CHECK(unit_unload());
 }
 
-/* A 20-envelope picture. With a to-MTX ring of WORDS words: 194 (ours) keeps
- * 16 envelopes queued, so the next burst is in the ring before the firmware
- * ends the current one; 100 (room for one burst and its wrap pad) keeps one
- * burst of 8. Every 8th envelope but the
- * last asks for an interim reply (HOST_INT, NO_RESPONSE clear); the interim
+/* A 20-envelope picture: 16 envelopes stay queued, so the next burst is in the
+ * ring before the firmware ends the current one. Every 8th envelope but the last
+ * asks for an interim reply (HOST_INT, NO_RESPONSE clear); the interim
  * replies feed and never complete the job; the last envelope's reply does. */
-static void feed_window_case(u32 words)
+static void test_feed_window(void)
 {
     struct poulsback_video *v = bring_up();
     struct test_job a;
-    const u32 n = 20, window = words == 194U ? 16U : 8U;
+    const u32 n = 20, window = 16U;
     u32 i;
 
-    v->hw.to_mtx_words = words;
-    v->hw.to_mtx_off = v->hw.to_host_off - 4U * words;
     make_job(&a, 1);
     kvfree(a.job->msgs);
     a.job->msgs = kvmalloc((size_t)n * MSVDX_RENDER_BYTES, GFP_KERNEL);
@@ -1357,10 +1328,12 @@ static void feed_window_case(u32 words)
     /* The envelopes as fed are the job's own, the flags aside. */
     CHECK(get_unaligned_le32(a.job->msgs + 7U * MSVDX_RENDER_BYTES + 28U) ==
           MSVDX_RENDER_FLAG_NO_RESPONSE);
+    /* The eighth one in the ring asks for the interim reply. */
+    CHECK(REG(MSVDX_TO_MTX_RING + 4U * (7U * 8U + 7U)) == MSVDX_RENDER_FLAG_HOST_INT);
     mtx_took_all(v);
     reply(v, MSVDX_COMPLETED_ID, a.job->fence_val, 0, true);
     CHECK(v->active_job == a.job && !a.job->done->signaled);
-    CHECK(a.job->acked == 8U && a.job->msg_cursor == (window == 16U ? n : 16U));
+    CHECK(a.job->acked == 8U && a.job->msg_cursor == n);
     CHECK(a.job->irq_pending == 1U);
     mtx_took_all(v);
     reply(v, MSVDX_COMPLETED_ID, a.job->fence_val, 0, true);
@@ -1752,7 +1725,7 @@ static void missed_fault(struct poulsback_video *v, struct test_job *t, u32 page
  *    cancels the item still queued.
  * 2: nothing pending: the watch polls again.
  * 3: a job no reset preceded is not watched.
- * 4: a reply that does not end the job (DEBLOCK_REQUIRED) ends the watch.
+ * 4: a reply that does not end the job (COMPLETED of another fence) ends the watch.
  * 5: nothing ever pending: VIDEO_WATCH_POLLS polls, then it stops.
  * 6: the watch services the fault; the interrupt that comes late finds nothing.
  * 7: the job timeout services the fault first; the watch then does nothing.
@@ -1791,19 +1764,11 @@ static void watch_case(int which)
         CHECK(flush_work(&v->watch_work.work) && v->watch_work.work.pending);
         CHECK(v->watch_left == VIDEO_WATCH_POLLS - 1U && v->active_job == a.job);
         break;
-    case 4: {
-        u32 cb = v->hw.comms_base, wr = REG(MSVDX_COMMS_TO_HOST_WRT(cb));
-
-        /* DEBLOCK_REQUIRED is two words: its header and a context. */
-        REG(v->hw.to_host_off + wr * 4U) = 8U | MSVDX_DEBLOCK_REQUIRED_ID << 8;
-        REG(v->hw.to_host_off + ((wr + 1U) % TO_HOST_WORDS) * 4U) = 0;
-        REG(MSVDX_COMMS_TO_HOST_WRT(cb)) = (wr + 2U) % TO_HOST_WORDS;
-        REG(MSVDX_INTERRUPT_STATUS) |= MSVDX_IRQ_MTX;
-        poulsback_video_irq(&drm);
+    case 4:
+        reply(v, MSVDX_COMPLETED_ID, a.job->fence_val - 1U, 0, true);
         CHECK(v->active_job == a.job && v->watch_left == 0 && v->state == VIDEO_READY);
         CHECK(flush_work(&v->watch_work.work) && !v->watch_work.work.pending);
         break;
-    }
     case 5:
         while (v->watch_work.work.pending && polls < 2U * VIDEO_WATCH_POLLS) {
             CHECK(flush_work(&v->watch_work.work));
@@ -2519,12 +2484,12 @@ static void test_submit_accepted(void)
     poulsback_video_file_close(&c.file);
     CHECK(!memcmp(page_address(v->hw.cmd_set[v->hw.bound][0]), copy, sizeof(copy)));
     for (i = 0; i < MSVDX_RENDER_BYTES; i += 4)
-        put_unaligned_le32(REG(v->hw.to_mtx_off + i), fed + i);
+        put_unaligned_le32(REG(MSVDX_TO_MTX_RING + i), fed + i);
     CHECK(msvdx_message_decode(fed, sizeof(fed), MSVDX_HOST_TO_MTX, &m) == MSVDX_OK &&
           m.message_id == MSVDX_RENDER_ID);
     CHECK(m.payload.render.lldma_address - POULSBACK_VM_MSVDX_CMD_VA < t.job->cmd_len);
     CHECK(m.payload.render.fence_value == t.job->fence_val &&
-          (m.payload.render.mmu_ptd & PAGE_MASK) == v->hw.msvdx_pd_phys);
+          m.payload.render.mmu_ptd == v->hw.msvdx_pd_phys);
 
     end_queued(v, &t);
     CHECK(out->signaled && !out->error); /* the syncobj keeps it past the job */
@@ -2649,8 +2614,28 @@ static void submit_fault_case(unsigned *fail_in, int err)
     CHECK(unit_unload());
 }
 
-/* What a legal submit is refused for: a removed device, a unit that does not answer, no firmware
- * (the next submit probes and loads again), a signal or a HOLD while the file's queue is full, a
+/* The first load fails after the unit's reset: HOLD at once, no route opened, and the next use boots
+ * nothing. */
+static void test_first_load_fails(void)
+{
+    struct poulsback_video *v;
+    unsigned w, booted = boots;
+
+    memset(regs, 0, sizeof(regs));
+    REG(MSVDX_CORE_ID) = 0x0303807fU;
+    mock_route_open = false;
+    boot_error = -ETIMEDOUT;
+    v = video_ensure_init(&drm, false, false);
+    boot_error = 0;
+    CHECK(!IS_ERR(v) && v->state == VIDEO_WEDGED && !v->hw.fw_ready && !mock_route_open);
+    w = writes;
+    CHECK(video_ensure_init(&drm, false, false) == v && v->state == VIDEO_WEDGED);
+    CHECK(writes == w && boots == booted && poulsback_video_held(&drm));
+    CHECK(!unit_unload());
+}
+
+/* What a legal submit is refused for: a removed device, a unit that does not answer
+ * (the next submit probes again), a signal or a HOLD while the file's queue is full, a
  * file without a space, and the HOLD from then on, for a new file too. */
 static void test_submit_unavailable(void)
 {
@@ -2667,13 +2652,12 @@ static void test_submit_unavailable(void)
     refused(&c, -EIO, "unit without a core ID");
     CHECK(!rcu_dereference(video));
     REG(MSVDX_CORE_ID) = 0x0303807fU;
-    load_error = -EINVAL; /* a bad video_fw */
-    CHECK(submit(&c) == -ENOENT);
-    refused(&c, -ENOENT, "no firmware");
-    load_error = 0;
     CHECK(submit(&c) == 0);
     t = queued_job();
     vf = t.job->file;
+    rcu_dereference(video)->hw.fw_ready = false;
+    refused(&c, -EIO, "firmware not ready");
+    rcu_dereference(video)->hw.fw_ready = true;
 
     more = VIDEO_FILE_QUEUE_BYTES - vf->queued;
     vf->queued += more; /* as of more queued jobs */
@@ -2744,6 +2728,53 @@ static void test_submit_state_page(void)
     poulsback_video_file_close(&a.file);
     poulsback_video_file_close(&b.file);
     CHECK(mock_pages_live == pages);
+    file_vm = NULL;
+    CHECK(unit_unload());
+}
+
+/* C's next submit through the unit: the context tag it was stamped with, its file's number in ID. */
+static u8 run_submit(struct poulsback_video *v, struct client *c, u64 *id)
+{
+    struct test_job t;
+    u8 tag;
+
+    file_vm = &c->vm;
+    CHECK(submit(c) == 0);
+    t = queued_job();
+    *id = t.job->file_id;
+    run(&t);
+    tag = stamped_tag(&t);
+    end_queued(v, &t);
+    return tag;
+}
+
+/* Two open files decode with the same context ID. A file's next job goes on with the unit's state;
+ * the other file's first job gets zeroed RENDEC pages, programmed once, and a new tag. */
+static void test_change_of_file(void)
+{
+    struct poulsback_video *v = bring_up();
+    static struct client a, b;
+    u8 *first = page_address(v->hw.rendec_pages[0]);
+    u8 *last = page_address(v->hw.rendec_pages[MSVDX_RENDEC_TOTAL_PAGES - 1]);
+    u64 id_a, id;
+    unsigned w;
+    u8 tag;
+
+    client_open(&a);
+    client_open(&b);
+    tag = run_submit(v, &a, &id_a);
+    *first = *last = 0xa5;
+    w = writes;
+    CHECK(run_submit(v, &a, &id) == tag && id == id_a);
+    CHECK(*first == 0xa5 && *last == 0xa5);
+    CHECK(writes_of(w, MSVDX_RENDEC_CONTROL0, false, 1U) == 0);
+    w = writes;
+    CHECK(run_submit(v, &b, &id) != tag);
+    CHECK(id != id_a);
+    CHECK(!*first && !*last);
+    CHECK(writes_of(w, MSVDX_RENDEC_CONTROL0, false, 1U) == 1U);
+    poulsback_video_file_close(&a.file);
+    poulsback_video_file_close(&b.file);
     file_vm = NULL;
     CHECK(unit_unload());
 }
@@ -3002,7 +3033,6 @@ static void oaktrail_note_case(int which)
 static void test_debugfs_without_mmio(void)
 {
     struct poulsback_video *v = bring_up();
-    const u32 base = v->hw.comms_base;
     struct video_stats_snap snap;
     struct seq_file m = {0};
     struct test_job t;
@@ -3010,9 +3040,9 @@ static void test_debugfs_without_mmio(void)
 
     make_job(&t, 1);
     run(&t);
-    REG(MSVDX_COMMS_SCRATCH(base)) = 59U;
-    REG(MSVDX_COMMS_TO_MTX_RD(base)) = REG(MSVDX_COMMS_TO_MTX_WRT(base));
-    REG(MSVDX_COMMS_FW_STATUS(base)) = MSVDX_FW_STATUS_HW_IDLE;
+    REG(MSVDX_COMMS_SCRATCH) = 59U;
+    REG(MSVDX_COMMS_TO_MTX_RD) = REG(MSVDX_COMMS_TO_MTX_WRT);
+    REG(MSVDX_COMMS_FW_STATUS) = MSVDX_FW_STATUS_HW_IDLE;
     reply(v, MSVDX_COMPLETED_ID, t.job->fence_val, 0, true);
     drop_job(&t);
     CHECK(REG(MSVDX_MAN_CLK_ENABLE) == MSVDX_CLK_MINIMAL);
@@ -3134,9 +3164,7 @@ int main(void)
         fault_case(i);
     }
     reboot();
-    feed_window_case(194U);
-    reboot();
-    feed_window_case(100U);
+    test_feed_window();
     reboot();
     test_submit_limits();
     reboot();
@@ -3200,9 +3228,12 @@ int main(void)
     test_submit_refused();
     submit_fault_case(&alloc_fail_in, -ENOMEM);
     submit_fault_case(&mock_step_fail_in, -EINTR);
+    test_first_load_fails();
+    reboot();
     test_submit_unavailable();
     reboot();
     test_submit_state_page();
+    test_change_of_file();
     test_vm_unmapped();
     reboot();
     test_route_opened_after_resume();

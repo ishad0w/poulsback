@@ -1,11 +1,8 @@
 {
-  "schema": "poulsback-packages-v2",
   "kernel_uapi": 1,
   "kernel_uapi_since": "20261222.1833",
   "servers": {
     "xorg": {
-      "abi_major": 25,
-      "ddx_artifact": "ddx/poulsback_drv.so",
       "module_path": "usr/lib/xorg/modules/drivers/poulsback_drv.so",
       "deb": {
         "ddx_name": "xserver-xorg-video-poulsback",
@@ -35,9 +32,6 @@
       }
     },
     "xlibre": {
-      "abi_major": 28,
-      "abi_minor": 0,
-      "ddx_artifact": "ddx-xlibre/poulsback_drv.so",
       "module_path": "usr/lib/xorg/modules/xlibre-25/drivers/poulsback_drv.so",
       "deb": {
         "ddx_name": "xserver-xlibre-video-poulsback",
@@ -53,7 +47,6 @@
       },
       "apk": {
         "ddx_name": "poulsback-ddx-xlibre",
-        "ddx_depends_server": false,
         "server_depends": ["xlibre-xserver>=25.0"],
         "server_conflicts": ["!xorg-server>0"],
         "input_depends": ["xlibre-xf86-input-libinput"]
@@ -124,7 +117,6 @@
         "apk": ["libdrm"]
       },
       "conflicts_ddx": "xlibre",
-      "replaces_ddx": "xlibre",
       "files": [["src/xorg/10-poulsback.conf", "usr/share/X11/xorg.conf.d/10-poulsback.conf"]]
     },
     "poulsback-ddx-xlibre": {
@@ -137,7 +129,6 @@
         "apk": ["libdrm"]
       },
       "conflicts_ddx": "xorg",
-      "replaces_ddx": "xorg",
       "files": [["src/xorg/10-poulsback.conf", "usr/share/X11/xorg.conf.d/10-poulsback.conf"]]
     },
     "poulsback": {

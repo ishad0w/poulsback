@@ -11,7 +11,7 @@ ConditionPathExists=/etc/poulsback/cpu-power-control.conf
 After=local-fs.target systemd-modules-load.service
 
 [Service]
-# exec, not oneshot: the boot waits up to 60 s for the module's directory, and
+# exec, not oneshot: the boot waits up to 60 s for the module's controls, and
 # multi-user.target must not wait with it when the module is absent.
 Type=exec
 RemainAfterExit=yes

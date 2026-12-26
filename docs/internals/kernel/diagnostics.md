@@ -202,10 +202,10 @@ The lines are:
 | `nostore_partials` | The partial renders of jobs whose own `ZLSCTL` has no store bit, which store their planes only for the split |
 
 With the microkernel, `spm_runs` in `poulsback_mk` counts the register segments it ran for partial
-renders.
+and whole-scene renders; the raster that ends a split scene adds none.
 
 After a job timeout during a split, or with TE steps outstanding, the file also has a
-`split-snapshot` line with the registers read at the timeout ([failures](engine.md#failures)).
+`split-snapshot` line with the registers read at the last such timeout ([failures](engine.md#failures)).
 
 ### The `polls` line
 

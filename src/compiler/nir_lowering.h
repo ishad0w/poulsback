@@ -17,6 +17,7 @@
     X(lower_fmod)                                                                                  \
     X(lower_fround_even)                                                                           \
     X(lower_fdph)                                                                                  \
+    X(lower_isign)                                                                                 \
     X(lower_bitops)
 
 /* The vertex adapter has its own forms of the added four, from FRC and clamps. The state tracker's fragment options

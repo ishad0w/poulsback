@@ -8,7 +8,8 @@
 
 #include "sgx535_types.h"
 
-/* Same values as the POULSBACK_BO_CLASS_* UAPI constants. */
+/* Same values as the POULSBACK_BO_CLASS_* UAPI constants; poulsback_bo.c compares them, and the
+ * two size limits below, when it is built. */
 enum poulsback_vm_class {
 	POULSBACK_VM_GENERAL = 0,
 	POULSBACK_VM_PDS,
@@ -70,6 +71,10 @@ enum poulsback_vm_status {
 /* [start, end) of a class's range. */
 enum poulsback_vm_status poulsback_vm_class_range(sgx535_u32 vm_class, sgx535_u64 *start,
 						  sgx535_u64 *end);
+
+/* Our own limit (the ZLS constraint is the 256 MiB window), which holds the largest draw-mask
+ * scratch: 2048 x 2048 pixels at 5 bytes (F32Z, then stencil). */
+#define POULSBACK_VM_DEPTH_MAX_BYTES (20U << 20)
 
 /* Rounds a BO's size to pages, within the class limit, and gives the alignment that keeps a code BO
  * inside one 512 KiB bank. */

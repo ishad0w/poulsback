@@ -20,9 +20,7 @@ static const struct {
 			       POULSBACK_VM_CODE_VA +
 				       POULSBACK_VM_CODE_WINDOWS * POULSBACK_VM_CODE_BANK,
 			       POULSBACK_VM_CODE_BANK},
-	/* 20 MiB is our own limit (the ZLS constraint is the 256 MiB window) and holds the largest
-	 * draw-mask scratch: 2048 x 2048 pixels at 5 bytes (F32Z, then stencil). */
-	[POULSBACK_VM_DEPTH] = {0x50000000ULL, 0x60000000ULL - GUARD, 20ULL << 20},
+	[POULSBACK_VM_DEPTH] = {0x50000000ULL, 0x60000000ULL - GUARD, POULSBACK_VM_DEPTH_MAX_BYTES},
 	[POULSBACK_VM_2D] = {0xD0001000ULL, 0xE0000000ULL - GUARD, 64ULL << 20},
 	[POULSBACK_VM_PARAMETER] = {0x34000000ULL, 0x40000000ULL - GUARD, 1ULL << 20},
 };

@@ -25,6 +25,8 @@
 #define SGX535_ZLS_FORCE_LOAD UINT32_C(0x00000020)
 #define SGX535_ZLS_STENCIL_LOAD SGX535_ZLS_SLOADEN
 #define SGX535_ZLS_FORMATS UINT32_C(0x000f0000)
+/* ZLSEXTENT, the plane's width in 16-pixel units less one. */
+#define SGX535_ZLS_EXTENT_MASK UINT32_C(0x0000ff00)
 /* LOADTILED 0 and STORETILED 3: the planes are loaded and stored in 32x32-pixel tiles
  * (sgx535_zls_tiles.h) instead of rows. */
 #define SGX535_ZLS_TILED UINT32_C(0x00000009)

@@ -53,10 +53,10 @@ PDEs `0x380` and `0x381` (valid, `| 1`). Code entries use flags
 | 6 | `0xe0401000` | Scratch page (`struct poulsback_mk_scratch_page`) |
 | 7–10 | `0xe0404000`–`0xe0407000` | 2D payload slots 0–3, up to 1024 words each |
 | 11–14 | `0xe0408000`–`0xe040b000` | Action payload slots 0–3, up to 256 quads each |
-| 15 | `0xe0001000` (code PTE 1) | Continuation of the resident USE image. Uses 1496 of 4096 bytes. |
+| 15 | `0xe0001000` (code PTE 1) | Continuation of the resident USE image. Uses 1528 of 4096 bytes. |
 
-The [manifest](../../kernel/engine/mk/manifest.json) gives 5592 bytes
-of resident USE code, including 5336 bytes for `resident-main.use`.
+The [manifest](../../kernel/engine/mk/manifest.json) gives 5624 bytes
+of resident USE code, including 5368 bytes for `resident-main.use`.
 The chain path lies past the first 4 KiB, on the continuation page.
 
 The control page:
@@ -74,7 +74,8 @@ The control page:
 The scratch page holds the MK's state and counters. The MK writes it; the host
 reads it, clears it at every re-arm and writes one word, `r3d_events`, before a
 [raster-only job's kick](#event-ownership). `resident-main.use` lists its word
-indices beside the field names of `struct poulsback_mk_scratch_page`.
+indices beside the field names of `struct poulsback_mk_scratch_page`; `tools/check-mk.py` refuses a
+difference.
 
 ## Start-up
 
@@ -136,7 +137,7 @@ bits at `0xca8` count reads. Write retirement needs its own observation.
 `EVENT_PDS_ENABLE` (`0xa58`) selects those that start an MK task. The two masks
 never enable the same event: whether the hardware delivers an event enabled in
 both is not established. A host kick reaches the MK with `EVENT_PDS_ENABLE` = 0
-(the init kick and every partial-render step run that way).
+(the init kick and the partial-render steps the MK runs go that way).
 
 | State | `HOST_ENABLE` | `EVENT_PDS_ENABLE` | MK owns |
 | --- | --- | --- | --- |
@@ -185,7 +186,7 @@ plus the host's cancelled count did.
 | 2 | `CORE_ID` | nothing | | | `CORE_ID` and `CORE_REVISION` stored in scratch |
 | 3 | `PING` | nothing | value | value | `arg0 ^ 0x5a5a0000`, `arg1` stored |
 | 4 | `TWOD_STREAM` | `poulsback_mk_enqueue_twod` | the job's `BLIT_STATUS` count advance | word count (≤ 1024) | `twod_done_seq` + 1 and `SW_EVENT` |
-| 5 | `EXEC_ACTIONS` | `poulsback_mk_exec_spm_segment` | sequence | quad count (≤ 256) | retired (`read_idx`), flag bit 0 set |
+| 5 | `EXEC_ACTIONS` | `poulsback_mk_exec_spm_segment` | 0 | quad count (≤ 256) | retired (`read_idx`), flag bit 0 set |
 | 6 | `HWR_SAMPLE` | nothing | | | TA, 3D and 2D progress words stored |
 | 7 | `EXEC_TA3D` | `poulsback_mk_enqueue_ta3d` | Phase 1 quads | Phase 2 quads | `ta3d_jobs` (hand-off), then `r3d_done_seq` |
 | 8 | `ARM_NEXT_3D` | `poulsback_mk_enqueue_pipe_ta3d` | Phase 2 quads | `r3d_done_seq` of the 3D pass to wait for | as 7 |
@@ -209,8 +210,9 @@ Other extended operations are skipped. `struct poulsback_mk_packer` turns engine
 into quads: writes pair up, readbacks become `READ`, waits `WAIT_EQ`, a `USE_CACHE` write followed
 by its readback becomes `USE_INV`.
 
-`SUBMIT` packs a 3D job's two phases once, at most 72 quads (`POULSBACK_MK_JOB_MAX_QUADS`); a job
-that does not fit is packed at start time into its 256-quad slot, and cannot be pipelined.
+`SUBMIT` packs a TA → 3D job's two phases once, into at most 72 quads
+(`POULSBACK_MK_JOB_MAX_QUADS`): its register tables and programs have a fixed length that fits, and
+a failure of the packer would refuse the request. A start copies the quads into a 256-quad slot.
 
 A TA → 3D job's **Phase 1** is its TA part: the TA program, a `USE_INV`, `EVENT_PDS_ENABLE` ←
 `0x08042001` (TA finished to the MK) and the TA kick.
@@ -225,13 +227,13 @@ A TA → 3D job's **Phase 1** is its TA part: the TA program, a `USE_INV`, `EVEN
 6. the raster program ending in the 3D kick;
 7. `EVENT_PDS_ENABLE` ← `0x08040001` and `HOST_ENABLE` ← `0x1200700e`.
 
-The host patches the DPM context and the `HOST_ENABLE` word into Phase 2 at start time.
+The host patches the DPM context into Phase 2 at start time.
 
 ## Flows
 
 **Standalone TA → 3D** (`engine_start_ta`: the MK ready, no raster running, starting or queued, a
-raster-only one included, no 2D job running or starting, no split and no partial render of this
-job).
+raster-only one included). No TA starts beside a 2D job or a split scene, so neither needs a rule
+here.
 
 1. The host marks the job as the MK's (`ta3d_active`, expected `ta3d_jobs`), drops TA finished from
    `HOST_ENABLE` and sends `EXEC_TA3D`.
@@ -245,8 +247,8 @@ job).
    `r3d_done_seq` and raises one `SW_EVENT`; the host completes the job
    (`poulsback_mk_poll_r3d_done`).
 
-**Pipelined TA(N+1) beside 3D(N)** (one raster runs, none is starting or queued, it has no query,
-and the job was packed at `SUBMIT`; the 2D, split and partial-render rules are the standalone ones).
+**Pipelined TA(N+1) beside 3D(N)** (one raster runs, none is starting or queued, and it has no
+query).
 
 The host programs the TA itself, with the event, vertex and pixel data masters held and the USSE
 drained for its cache invalidate, and sends `ARM_NEXT_3D`: Phase 1 is a single quad
@@ -295,6 +297,11 @@ actions; its DPM pause and free-list reload steps run on the host. Each segment
 is synchronous: the host waits up to 200 ms for `read_idx`, then checks
 `act_abort`.
 
+The scene's own raster after them is the host's: its TA has ended, so a 2D job may
+run beside it. The MK runs one task at a time and stays in the feed of a 2D job until
+its last word has room at the port, by calculation over 400 ms for the largest; a
+segment behind it would run out of its 200 ms, which is a HOLD.
+
 ### Job chain
 
 A 3D job that waits behind the only 3D job on the GPU (an MK TA or
@@ -311,14 +318,12 @@ are armed (`POULSBACK_MK_CHAIN_DEPTH`), the second behind the first.
     | --- | --- |
     | `vm` | The job is in another address space than the one before it, or a job of another space may have written the DPM tables since their load |
     | `2d` | A 2D job runs or waits, including one the overlap admitted that `engine_start2d` has not yet handed to the MK |
-    | `split` | A split is on, or either job had a partial render |
+    | `split` | A split is on, or the job on the GPU was split |
     | `oom` | An out-of-memory event, ZLS raised, a resumed TA, a deferral or a raster-queue drain before it |
     | `query` | The job before it has an occlusion query |
     | `dep` | The job had an unsignalled fence of another context at push (`poulsback_engine_prepare_push3d`), or its TA samples textures |
-    | `big` | The job was not packed at `SUBMIT` |
     | `root` | The scene root is not known zero: the job before on the same scene, still in its TA, must cover the job's clear range; any other scene must be a root skip |
     | `full` | Four undecided entries, no free action slot or no free ring slot |
-    | `size` | Head and quads do not fit one slot |
     | `send` | The ring refused: engine or MK not ready, or lost |
     | `gpu` | No single 3D job is ahead of it on the GPU (a pipe pair or a start pending) |
     | `busy` | The MK is not ready or a command is being sent |
@@ -436,21 +441,27 @@ about 151 ms at 576.5 ns per iteration (idle USSE, measured on the
 metrics](../development/device-metrics.md)). Not measured on GMA 600.
 
 The budget is per loop; `tools/check-mk.py` holds the three loops to 100–200 ms at that rate. The
-host's register, synchronous MK and job limits are 100 ms, 200 ms and 2 s.
+host's register, synchronous MK and job limits are 100 ms, 200 ms and 2 s. The 2D port's (`SOCIF`)
+time-out is not reached in a normal run; that path has been run on the host model only
+(`tests/unit/test_mk_program.py`).
 
 A timed-out poll aborts: the MK sets `EVENT_PDS_ENABLE` = 0, writes `act_abort` =
 `0xdead0001`, advances `read_idx` if the abort happened inside a ring command
-(after a fence) and raises `SW_EVENT`. The host treats a non-zero `act_abort` as
+(after a fence) and raises `SW_EVENT`. A kick latched before that still starts a task; every
+task reads `act_abort` first and leaves at once when it is set, writing no register and retiring no
+command, until the re-arm clears it. The host treats a non-zero `act_abort` as
 an unknown GPU outcome:
 
 - The interrupt handler, after any BIF fault, reports a loss with `-ETIMEDOUT`.
   [Recovery](../internals/kernel/execution.md#recovery) covers it: it resets the core and
   re-arms the MK, which clears `act_abort`. With `gpu_recovery` off, or when recovery
   refuses, the loss is a HOLD.
-- A synchronous `EXEC_ACTIONS` returns `-ETIMEDOUT`.
+- A synchronous `EXEC_ACTIONS` returns `-ETIMEDOUT`: at once if it aborted itself, at its 200 ms
+  limit if the abort came before it, as its command then stays in the ring.
 
-From the loss on the MK is not ready and lost, and no command is sent. Work it already
-holds may still run until the core is reset. After a HOLD it is never re-armed.
+From the loss on the MK is not ready and lost, and no command is sent. After a loss that was not the
+MK's own abort, work it already holds may still run until the core is reset. After a HOLD it is
+never re-armed.
 
 The pages are allocated first in `poulsback_engine_get`, before the claim, any MMIO or the
 IRQ route. If one allocation fails, `CONTEXT_CREATE` fails with `-ENOMEM`, nothing
@@ -536,7 +547,7 @@ scratch page, without MMIO:
 | `chain_dropped`, `chain_irq_skipped` | Entries dropped by a decline; chained starts that raised no `SW_EVENT` (always 0: every completion raises one) |
 | `chain_run` | Flags of the last chained job started (id, generation, slot) |
 | `chain_armed`, `chain_cancels` | Commands sent; generation bumps |
-| `chain_no_oom` … `chain_no_busy` | Host refusals by reason (`oom split query 2d dep big root vm full size send gpu busy`, [job chain](#job-chain)) |
+| `chain_no_oom` … `chain_no_busy` | Host refusals by reason (`oom split query 2d dep root vm full send gpu busy`, [job chain](#job-chain)) |
 | `chain_fence_late`, `chain_fence_late_max` | 3D completions the host took behind the MK's count; the most completions behind |
 
 The engine file's `partials` counts partial renders; its `spm` is the split's
@@ -567,14 +578,19 @@ spm 0`, while `spm_runs` here counts that render's segments.
       otherwise; event: IR0 and IR1 to `pa0`/`pa1`, then the task);
     - the three wait budgets;
     - a single `USE_CACHE` invalidate within one 128-byte line;
+    - no two branches in one instruction pair ([constraints](microkernel-isa.md#resident-constraints));
     - regions that neither overlap nor leave their window (8 KiB for `resident-main.use`, 4 KiB for
       the others);
+    - the table of scratch words in `resident-main.use` against
+      `struct poulsback_mk_scratch_page`;
     - the digests and the header.
 
     `tests/unit/test_check_mk.py` tests the checker.
 
 4. The host suite (`tests/kernel/test_poulsback_engine.c`) plays the MK with a C
    model (`mk_mock_*`) of `resident-main.use`'s scratch updates; keep it in step.
+   `tests/unit/test_mk_program.py` runs `resident-main.use` itself, one task at a time, on a model
+   of memory and registers without timing.
 5. A change to the image programs the hardware: it follows the procedure for
    hardware-programming changes in [AGENTS](../../AGENTS.md#boundaries) before it
    runs on a device.
@@ -588,8 +604,8 @@ spm 0`, while `spm_runs` here counts that render's segments.
 2. `resident-main.use`: a `check_…` test in the dispatch chain (each test's `!p0 br` goes to the
    next one; the last goes to `cmd_unknown`).
 
-    End with `br cmd_ok` to retire it, or set `r16`, `r17`, `r5` and `r22` and enter `pkt_loop`.
-    Write results with `stad.bpcache` and fence before `cmd_ok`.
+    End with `br cmd_ok` to retire it, or set `r16`, `r17`, `r5`, `r22` and `r7` = 0 (the quads done)
+    and enter `pkt_loop`. Write results with `stad.bpcache` and fence before `cmd_ok`.
 
     A register poll takes the budget pattern (`limm rN, #0x40000`, `xor.tzero p0, rX, rN`,
     `p0 br …timeout`) and raises `WAIT_LOOPS` in `tools/check-mk.py`; leave the `USE_INV` triple

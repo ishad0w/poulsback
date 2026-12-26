@@ -211,13 +211,15 @@ static bool drm_is_current_master(struct drm_file *file)
     return owner == owner->dev->master;
 }
 static bool gem_unplugged;
+static unsigned gem_dev_entered; /* drm_dev_enter sections still open */
 static bool drm_dev_enter(struct drm_device *dev, int *idx)
 {
     (void)dev;
     *idx = 0;
+    gem_dev_entered += !gem_unplugged;
     return !gem_unplugged;
 }
-#define drm_dev_exit(idx) ((void)(idx))
+#define drm_dev_exit(idx) ((void)(idx), gem_dev_entered--)
 
 struct vm_area_struct;
 struct vm_fault;
@@ -258,12 +260,11 @@ struct drm_gem_object {
     struct drm_vma_offset_node vma_node;
     struct file *filp;
     struct dma_resv *resv, _resv;
-    bool released;
 };
 static struct address_space gem_mapping;
 static struct file gem_filp = {.f_mapping = &gem_mapping};
 #define mapping_set_gfp_mask(m, gfp) ((void)(m))
-static unsigned gem_objects_live;
+static unsigned gem_objects_live; /* initialised and not yet released */
 static void drm_gem_private_object_init(struct drm_device *dev, struct drm_gem_object *obj,
                                         size_t size)
 {
@@ -288,12 +289,12 @@ static int drm_gem_object_init(struct drm_device *dev, struct drm_gem_object *ob
 }
 static void drm_gem_object_release(struct drm_gem_object *obj)
 {
-    obj->released = true;
+    (void)obj;
+    gem_objects_live--;
 }
 static void gem_free(struct kref *ref)
 {
     struct drm_gem_object *obj = container_of(ref, struct drm_gem_object, refcount);
-    gem_objects_live--;
     obj->funcs->free(obj);
 }
 static void drm_gem_object_get(struct drm_gem_object *obj)
@@ -338,7 +339,8 @@ static u64 gem_next_offset = 0x100000;
 static int drm_gem_create_mmap_offset(struct drm_gem_object *obj)
 {
     int ret = gem_fail(&gem_offset_fault);
-    if (!ret) {
+    /* An object that has one keeps it. */
+    if (!ret && !obj->vma_node.start) {
         obj->vma_node.start = gem_next_offset;
         gem_next_offset += obj->size >> PAGE_SHIFT;
     }

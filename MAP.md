@@ -25,7 +25,7 @@ owns that contract, and you update it in the same commit.
 
 | Source or subject | Owner |
 | --- | --- |
-| Engine scheduling, jobs and `kernel/engine/` | [GPU engine](docs/internals/kernel/engine.md), [execution, sleep, loss and UAPI](docs/internals/kernel/execution.md) |
+| Engine scheduling, jobs and `kernel/engine/`, system sleep (`kernel/integration/poulsback_sleep.c`) | [GPU engine](docs/internals/kernel/engine.md), [execution, sleep, loss and UAPI](docs/internals/kernel/execution.md) |
 | `kernel/gem/`, `kernel/memory/` and `kernel/source/` | [Buffer ownership, translation and source epochs](docs/internals/kernel/memory.md) |
 | `kernel/display/`, integration and scanout lifetime | [Kernel display](docs/internals/kernel/display.md), [overlay plane](docs/internals/kernel/overlay.md) |
 | `kernel/linux/`, `kernel/compat/` and the kernel series | [Kernel series](docs/development/building.md#kernel-series) |

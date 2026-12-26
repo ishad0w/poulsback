@@ -48,8 +48,8 @@ sgx535_u32 poulsback_reg_planes(sgx535_u32 zlsctl, sgx535_u32 stencil_store);
 /* The bytes a BO-bound ZLS base (0x484-0x490) must have behind it for a frame of WIDTH x HEIGHT
  * under ZLSCTL: rows of ZLSEXTENT + 1 tiles of 16 pixels (at least the frame width rounded to 32),
  * the height rounded to 32, 2 bytes per element for 16-bit depth (both formats 2) and 4 otherwise.
- * It is the backing the user driver allocates for each base (sgx535_depth_prepare), as the vendor
- * stack's surface rounds both axes to 32 at 4 bytes
+ * It is the backing the user driver allocates for each base, as the vendor stack's surface rounds
+ * both axes to 32 at 4 bytes
  * (docs/internals/kernel/engine.md#submit-limits-and-zls-bases). Holds for one sample per pixel,
  * the only mode SUBMIT admits: 4x doubles the grid in both axes. */
 sgx535_u64 poulsback_reg_zls_bytes(sgx535_u32 zlsctl, sgx535_u32 width, sgx535_u32 height);

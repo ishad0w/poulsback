@@ -9,9 +9,12 @@
  * a window its position off unless the driver refuses the copies, which a copy must not lose. It
  * would also copy a window's rectangle from outside its pixmap. The driver's own CheckComposite
  * takes for the 3D core a picture whose filter samples texel centres.
+ * Then each operator's blend factors.
+ * Then the window state of a draw and the fragment programs, compiled as the driver does.
  * Then the composites of the 2D core, from CheckComposite to what it is told to draw: which plain
  * Overs and turned copies it gets, which stay with fb, and none on a kernel without the feature. */
 #include "poulsback_render.c"
+#include "sgx535_scene.h"
 
 static unsigned long checks;
 #define CHECK(x)                                                                                   \
@@ -65,35 +68,44 @@ void *poulsback_exa_cpu_access(PixmapPtr pixmap, Bool write)
     s->written |= write;
     return hidden;
 }
-/* The 3D core's side of the driver, which no composite here may reach. */
+/* What no composite here may reach: the 3D core's side of the driver, and regions. */
 static __attribute__((used)) void unreached(void)
 {
-    fprintf(stderr, "FAIL: a call for the 3D core\n");
+    fprintf(stderr, "FAIL: a call that no case here may make\n");
     exit(1);
 }
 #define UNREACHED(name) __asm__(".globl " #name "\n.set " #name ", unreached")
+/* For the composite hook's copy of an opaque picture: poulsback_exa_opaque() below says that none is.
+ * An optimised build folds that branch away, a coverage build keeps its calls. */
+UNREACHED(RegionInit);
+UNREACHED(RegionIntersect);
+UNREACHED(RegionUninit);
 UNREACHED(poulsback_engine_abort);
 UNREACHED(poulsback_engine_create);
+UNREACHED(poulsback_engine_draw_gpu);
 UNREACHED(poulsback_engine_idle);
+UNREACHED(poulsback_engine_load);
+UNREACHED(poulsback_engine_prepare);
+UNREACHED(poulsback_engine_sequence);
+UNREACHED(poulsback_engine_stream);
 UNREACHED(poulsback_engine_submit);
 UNREACHED(poulsback_exa_copy);
 UNREACHED(poulsback_exa_export);
 UNREACHED(poulsback_exa_flush);
 UNREACHED(poulsback_exa_lost);
 UNREACHED(poulsback_fence_reference);
-UNREACHED(poulsback_video_draw_init);
-UNREACHED(poulsback_video_draws);
-UNREACHED(poulsback_video_fragment);
-UNREACHED(poulsback_video_prepare);
-UNREACHED(poulsback_video_program);
-UNREACHED(poulsback_video_shape);
-UNREACHED(sgx535_background_stride_load_pitch);
-UNREACHED(sgx535_render_footprint_inside);
-UNREACHED(sgx535_render_key_inside);
+UNREACHED(poulsback_frame_fragment_init);
+UNREACHED(sgx535_isp_words);
 UNREACHED(sgx535_texture_layout_init);
 UNREACHED(sgx535_texture_layout_pitched);
 UNREACHED(sgx535_texture_words);
 
+/* The pitch of a pixmap that create_pixmap() makes. */
+uint32_t sgx535_background_stride_load_pitch(uint32_t width, uint32_t height)
+{
+    (void)height;
+    return width * 4;
+}
 void *poulsback_exa_expose(PixmapPtr pixmap)
 {
     void *hidden = pixmap->devPrivate.ptr;
@@ -120,10 +132,11 @@ Bool poulsback_exa_queued(const struct poulsback_pixmap *priv)
 {
     return priv->queued;
 }
+static Bool copies;
 Bool poulsback_exa_copies(PixmapPtr pixmap)
 {
     (void)pixmap;
-    return FALSE;
+    return copies;
 }
 Bool poulsback_exa_transfers(const struct poulsback *ddx, PixmapPtr src, PixmapPtr dst)
 {
@@ -333,6 +346,51 @@ static void checks_window_source(void)
     }
 }
 
+/* Render's factors by operator: Fa of the source and Fb of the destination, each times its picture.
+ * An operator without a pair of its own is fb's. */
+static void checks_operators(void)
+{
+    enum {
+        ZERO = SGX535_FS_ZERO,
+        ONE = SGX535_FS_ONE,
+        AS = SGX535_FS_SRC_ALPHA,
+        AD = SGX535_FS_DST_ALPHA,
+        NOT_AS = SGX535_FS_ONE_MINUS_SRC_ALPHA,
+        NOT_AD = SGX535_FS_ONE_MINUS_DST_ALPHA
+    };
+    static const struct {
+        int op;
+        uint8_t fa, fb;
+    } table[] = {
+        {PictOpClear, ZERO, ZERO},
+        {PictOpSrc, ONE, ZERO},
+        {PictOpDst, ZERO, ONE},
+        {PictOpOver, ONE, NOT_AS},
+        {PictOpOverReverse, NOT_AD, ONE},
+        {PictOpIn, AD, ZERO},
+        {PictOpInReverse, ZERO, AS},
+        {PictOpOut, NOT_AD, ZERO},
+        {PictOpOutReverse, ZERO, NOT_AS},
+        {PictOpAtop, AD, NOT_AS},
+        {PictOpAtopReverse, NOT_AD, AS},
+        {PictOpXor, NOT_AD, NOT_AS},
+        {PictOpAdd, ONE, ONE},
+    };
+    for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++)
+        for (int opaque = 0; opaque < 2; opaque++) {
+            struct sgx535_fs_epilogue_key key;
+            CHECK(blend(table[i].op, opaque, &key));
+            CHECK(key.rgb_src == table[i].fa && key.alpha_src == table[i].fa);
+            CHECK(key.rgb_dst == table[i].fb && key.alpha_dst == table[i].fb);
+            CHECK(key.blend == (table[i].op != PictOpSrc) && key.rgb_eq == SGX535_FS_EQ_ADD &&
+                  key.alpha_eq == SGX535_FS_EQ_ADD);
+            CHECK(key.rounding == SGX535_FS_ROUND_TERMS && key.colormask == 15);
+            CHECK(key.target == (opaque ? SGX535_FS_TARGET_RGB8 : SGX535_FS_TARGET_B8G8R8A8));
+        }
+    struct sgx535_fs_epilogue_key key;
+    CHECK(!blend(PictOpSaturate, FALSE, &key) && !blend(PictOpSaturate, TRUE, &key));
+}
+
 static void checks_filters(void)
 {
     static const int filters[] = {PictFilterNearest, PictFilterFast, PictFilterBilinear,
@@ -522,6 +580,134 @@ static void checks_overs(void)
     pb.accel = pb.twod_over = TRUE;
 }
 
+/* The stage of a target over the 3D core's size: one that grows and one the 2D core cannot copy go
+ * with their buffers. */
+static int stages, buffers_released, stages_freed;
+static PixmapPtr create_pixmap(ScreenPtr s, int width, int height, int depth, unsigned hint)
+{
+    struct surface *made = calloc(1, sizeof(*made));
+    CHECK(made && s == &screen && !hint);
+    made->priv = (struct poulsback_pixmap){.map = made->bits, .gpu_va = 0x1000, .fd = -1};
+    made->pixmap = (PixmapRec){.drawable = {.type = DRAWABLE_PIXMAP,
+                                            .depth = (unsigned char)depth,
+                                            .bitsPerPixel = 32,
+                                            .width = (unsigned short)width,
+                                            .height = (unsigned short)height,
+                                            .pScreen = s},
+                               .refcnt = 1,
+                               .devKind = width * 4,
+                               .exa_driver_priv = &made->priv};
+    stages++;
+    return &made->pixmap;
+}
+void exa_pixmap_destroyed(PixmapPtr pixmap)
+{
+    pixmap->exa_driver_priv = NULL;
+    buffers_released++;
+}
+static Bool destroy_pixmap(PixmapPtr pixmap)
+{
+    CHECK(pixmap->refcnt == 1 && !pixmap->exa_driver_priv);
+    free(pixmap);
+    stages_freed++;
+    return TRUE;
+}
+static void checks_stage(void)
+{
+    PixmapPtr on = &surface(&target, PICT_a8r8g8b8, SIZE, SIZE)->pixmap;
+    screen.CreatePixmap = create_pixmap;
+    screen.DestroyPixmap = destroy_pixmap;
+    copies = TRUE;
+    CHECK(stage_of(&render, on, 100, 50) && stages == 1);
+    CHECK(render.stage->drawable.width == 128 && render.stage->drawable.height == 64);
+    CHECK(stage_of(&render, on, 128, 64) && stages == 1 && !buffers_released);
+    CHECK(stage_of(&render, on, 200, 50) && stages == 2 && buffers_released == 1);
+    CHECK(render.stage->drawable.width == 256 && render.stage->drawable.height == 64);
+    copies = FALSE;
+    CHECK(!stage_of(&render, on, 300, 50) && stages == 3 && buffers_released == 3);
+    CHECK(!render.stage && !render.stage_priv && stages_freed == 3);
+}
+
+/* The window state of a target is one the scene builder takes, at the target's own size, without
+ * depth and with an opaque black solid. */
+static void checks_shape(void)
+{
+    static const uint32_t sizes[][2] = {{1, 1}, {640, 360}, {2048, 1024}};
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        struct sgx535_scene scene;
+        poulsback_frame_shape s;
+        memset(&s, 0xa5, sizeof(s));
+        shape(sizes[i][0], sizes[i][1], &s);
+        CHECK(sgx535_scene_build(&s, &scene));
+        CHECK(s.no_depth && !s.scene.packed_background_argb && !s.scene.foreground.cull);
+        CHECK(s.scene.foreground.width == sizes[i][0] && s.scene.foreground.height == sizes[i][1]);
+        float black[4];
+        memcpy(black, s.scene.foreground.uniforms, sizeof(black));
+        CHECK(!black[0] && !black[1] && !black[2] && black[3] == 1.0f);
+    }
+}
+
+/* VARIANT holds what the compiler makes of KEY with EPILOGUE. */
+static void same_program(const struct sgx535_fs_variant *variant,
+                         const struct sgx535_render_key *key,
+                         const struct sgx535_fs_epilogue_key *epilogue)
+{
+    static struct sgx535_render_ir ir;
+    static struct sgx535_fs_program body;
+    static struct sgx535_fs_variant want;
+    CHECK(sgx535_render_ir(key, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_compile(ir.instruction, ir.count, &ir.key, &body) == SGX535_FS_OK);
+    CHECK(sgx535_fs_link(&body, epilogue, &want) == SGX535_FS_OK);
+    CHECK(want.instruction_count && variant->instruction_count == want.instruction_count);
+    CHECK(!memcmp(variant->words, want.words, want.instruction_count * 2 * sizeof(want.words[0])));
+    CHECK(variant->constant_count == want.constant_count);
+}
+
+/* A key's program carries the epilogue it is asked for: Render's by the operator, made once for
+ * each, and a video's own. One the frame writer cannot draw (a second phase, no colour) and a key
+ * the family has not are refused. */
+static void checks_programs(void)
+{
+    static struct sgx535_fs_variant variant;
+    static struct sgx535_render_ir ir;
+    static struct poulsback_render own;
+    const struct sgx535_render_key argb = {.op = SGX535_RENDER_OVER,
+                                           .source_repeat = SGX535_RENDER_PAD};
+    const struct sgx535_render_key nv12 = {.source = SGX535_RENDER_YUV_NV12,
+                                           .source_repeat = SGX535_RENDER_PAD,
+                                           .target_opaque = 1,
+                                           .matrix = SGX535_RENDER_BT709};
+    struct sgx535_render_key none = argb;
+    struct sgx535_fs_epilogue_key over, add, copy;
+    CHECK(blend(PictOpOver, FALSE, &over) && blend(PictOpAdd, FALSE, &add) &&
+          blend(PictOpSrc, TRUE, &copy));
+    struct render_program *composed = program(&own, PictOpOver, &argb);
+    CHECK(composed);
+    same_program(&composed->variant, &argb, &over);
+    struct render_program *sum = program(&own, PictOpAdd, &argb);
+    CHECK(sum && sum != composed);
+    same_program(&sum->variant, &argb, &add);
+    CHECK(program(&own, PictOpOver, &argb) == composed && program(&own, PictOpAdd, &argb) == sum);
+    CHECK(poulsback_video_program(&nv12, &copy, &variant));
+    same_program(&variant, &nv12, &copy);
+    CHECK(sgx535_render_ir(&nv12, &ir) == SGX535_FS_OK);
+    memset(&variant, 0, sizeof(variant));
+    CHECK(poulsback_video_program_ir(&ir, &copy, &variant));
+    same_program(&variant, &nv12, &copy);
+
+    none.source = SGX535_RENDER_YUV_NV12 + 1;
+    CHECK(!poulsback_video_program(&none, &over, &variant) && !program(&own, PictOpOver, &none));
+    CHECK(own.programs == sum && sum->next == composed && !composed->next);
+    struct sgx535_fs_epilogue_key refused = copy;
+    refused.alpha_test = 1;
+    CHECK(!poulsback_video_program(&argb, &refused, &variant) && variant.phase2);
+    refused = copy;
+    refused.colormask = 0;
+    CHECK(!poulsback_video_program(&argb, &refused, &variant) && variant.no_color);
+    free(composed);
+    free(sum);
+}
+
 int main(void)
 {
     static const int filters[] = {PictFilterNearest, PictFilterBilinear, PictFilterFast,
@@ -562,6 +748,10 @@ int main(void)
     CHECK(!alpha.pixmap.devPrivate.ptr);
     checks_window_source();
     checks_filters();
+    checks_operators();
+    checks_shape();
+    checks_programs();
+    checks_stage();
     render.rect = render.rects;
     counting = pb.accel = pb.twod_turn = pb.twod_over = TRUE;
     checks_turned_copies();

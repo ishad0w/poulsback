@@ -158,7 +158,7 @@ static void sgx535_epoch_lost(struct drm_device *d, unsigned int reason)
     assert(reason == SGX535_EPOCH_FAULT);
     model.losses++;
 }
-static int poulsback_gem_hold(struct psb_gem_object *, int);
+void poulsback_gem_hold(struct psb_gem_object *, int);
 void psb_gem_unpin(struct psb_gem_object *);
 static int sgx535_epoch_external_begin(struct drm_device *d)
 {
@@ -170,7 +170,7 @@ static int sgx535_epoch_external_begin(struct drm_device *d)
     model.external = true;
     if (model.race_hold) {
         model.race_hold = false;
-        (void)poulsback_gem_hold(model.owner, -ECANCELED);
+        poulsback_gem_hold(model.owner, -ECANCELED);
     }
     return 0;
 }
@@ -194,8 +194,11 @@ static int dma_resv_lock(void *r, void *context)
         psb_gem_unpin(model.owner); /* Another valid pin retires before HOLD. */
         model.begin_error = error;
     }
-    if (model.resv_error)
-        return model.resv_error;
+    if (model.resv_error) {
+        int error = model.resv_error;
+        model.resv_error = 0;
+        return error;
+    }
     model.resv_locked = true;
     return 0;
 }
@@ -245,6 +248,10 @@ static int set_pages_array_wb(struct page **p, unsigned int n)
     model.wb++;
     return model.wb_error;
 }
+static int poulsback_set_pages(struct page **p, int n, int (*set)(struct page **, unsigned int))
+{
+    return set(p, (unsigned int)n);
+}
 /* poulsback_display_gtt_store: a first pin's words need a loss-free source
  * at any epoch, a final unpin's tolerate a drained REMOVE alone;
  * store_error refuses before the first word. */
@@ -285,7 +292,8 @@ static void mock_kfree(struct psb_gem_object *p)
     free(p);
 }
 #define kfree(p) mock_kfree(p)
-#include "poulsback_gem_hold.inc"
+/* kernel/gem/poulsback_gem_hold.c without its includes. */
+#include "poulsback_gem_hold.current.inc"
 #include "gem-entrypoints.inc"
 
 static struct drm_psb_private private;
@@ -420,10 +428,10 @@ int main(void)
     model.resv_error = -EDEADLK;
     psb_gem_unpin(p);
     /* Explicit unexpected-lock-error model, not a reachable NULL-context
-     * ww-mutex failure claim: retain both the untouched page ref and a new
-     * independent full-object ref, with no cache/PTE cleanup. */
-    CHECK(p->poulsback_held && p->poulsback_module_ref && p->poulsback_pages_module_ref);
-    CHECK(model.refs == 3 && model.gets == 2 && !model.gtt_remove && !model.wb && !model.external);
+     * ww-mutex failure claim: the object is retained with its pages, without
+     * any cache or PTE cleanup. */
+    check_held(p);
+    CHECK(model.gets == 1 && !model.gtt_remove && !model.wb && !model.external);
     final_free(p);
     CHECK(!model.frees && !model.pages_put && p->resource.live);
     discard_cpu_hold(p);

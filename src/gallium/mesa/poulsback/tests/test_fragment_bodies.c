@@ -7,7 +7,8 @@
  * states, more of them than there are body slots. Each draw's linked program must be the one the
  * rule of docs/internals/compiler/fragment.md#dead-alpha gives, worked out here from scratch: both
  * bodies compiled and compared for every state. Includes poulsback_fragment.c to count the
- * searches (its use counter) and the compiles, and to refuse a body, a link or an allocation.
+ * searches (its use counter) and the compiles, and to refuse a body, a link or an allocation, and
+ * fs_nir.c to refuse the adapter's memory.
  *
  * usage: poulsback-fragment-bodies */
 #include "sgx535_fs.h"
@@ -32,7 +33,19 @@ static void fixture_free(void *p);
 #undef sgx535_fs_link
 #undef malloc
 #undef free
+/* the adapter too, to refuse its allocations; two of its names are taken here */
 #include "nir_builder.h"
+static nir_shader *fixture_clone(void *memory, const nir_shader *shader);
+static void *fixture_calloc(size_t count, size_t size);
+#define nir_shader_clone fixture_clone
+#define calloc fixture_calloc
+#define constant(a, f) adapter_constant(a, f)
+#define compiles(ir, spilled) adapter_compiles(ir, spilled)
+#include "fs_nir.c"
+#undef nir_shader_clone
+#undef calloc
+#undef constant
+#undef compiles
 
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -111,6 +124,17 @@ static void destroy(struct poulsback_fragment *f)
     CHECK(!form_count);
 }
 
+static unsigned refused_clone; /* the adapter's clone that fails, counted from 1; 0: none */
+static bool refuse_values;
+static nir_shader *fixture_clone(void *memory, const nir_shader *shader)
+{
+    return refused_clone && !--refused_clone ? NULL : nir_shader_clone(memory, shader);
+}
+static void *fixture_calloc(size_t count, size_t size)
+{
+    return refuse_values && size == sizeof(struct ref) ? NULL : calloc(count, size);
+}
+
 enum program {
     REPLACE,    /* a texel */
     MODULATE,   /* a texel x a uniform colour: in range a byte form, no shorter without its alpha */
@@ -124,7 +148,8 @@ enum program {
     BYTES,      /* a texel x VAR0: bytes while the attribute behind VAR0 is bytes */
     BYTES_LIT,  /* LIT of VAR0 */
     WEIGHTED,   /* a texel x VAR0's red in every channel: no byte form */
-    PROGRAMS
+    PROGRAMS,
+    TABLE /* a texel x an element of a constant array at a uniform index */
 };
 static nir_def *texel(nir_builder *b, nir_def *uv, unsigned unit)
 {
@@ -146,7 +171,8 @@ static nir_def *varying(nir_builder *b, unsigned components, unsigned location)
                                        .dest_type = nir_type_float32,
                                        .io_semantics = {.location = location, .num_slots = 1});
 }
-static struct poulsback_fragment *create(enum program program)
+/* PROGRAM, or NULL and the refusal in WHY. */
+static struct poulsback_fragment *try_create(enum program program, const char **why)
 {
     static const nir_shader_compiler_options options = {0};
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "bodies");
@@ -194,6 +220,16 @@ static struct poulsback_fragment *create(enum program program)
     case WEIGHTED:
         out = nir_fmul(&b, t0, nir_replicate(&b, nir_channel(&b, colour, 0), 4));
         break;
+    case TABLE: {
+        nir_variable *t =
+            nir_local_variable_create(b.impl, glsl_array_type(glsl_float_type(), 4, 0), "t");
+        for (unsigned k = 0; k < 4; k++)
+            nir_store_array_var_imm(&b, t, k, nir_imm_float(&b, 0.25f * (float)k), 1);
+        nir_def *at =
+            nir_load_uniform(&b, 1, 32, zero, .base = 0, .range = 1, .dest_type = nir_type_int32);
+        out = nir_fmul(&b, t0, nir_replicate(&b, nir_load_array_var(&b, t, at), 4));
+        break;
+    }
     default:
         if (program == KILL)
             nir_terminate_if(&b, nir_flt_imm(&b, nir_channel(&b, t0, 3), 0.5));
@@ -204,9 +240,14 @@ static struct poulsback_fragment *create(enum program program)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "bodies");
-    const char *why = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &why);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, why);
     ralloc_free(b.shader);
+    return f;
+}
+static struct poulsback_fragment *create(enum program program)
+{
+    const char *why = NULL;
+    struct poulsback_fragment *f = try_create(program, &why);
     CHECK(f && !why);
     return f;
 }
@@ -649,6 +690,22 @@ static void flat_bodies(void)
     destroy(f);
 }
 
+/* A program whose adapter gets no memory is refused by that name: for its values, its copy of the
+ * shader, or the copy that tells which constant arrays go to memory. */
+static void adapter_without_memory(void)
+{
+    glsl_type_singleton_init_or_ref();
+    for (unsigned clone = 0; clone < 3; clone++) {
+        const char *why = NULL;
+        refused_clone = clone, refuse_values = !clone;
+        CHECK(!try_create(TABLE, &why) && why && !strcmp(why, "memory"));
+        CHECK(!refused_clone);
+        refuse_values = false;
+    }
+    destroy(create(TABLE));
+    glsl_type_singleton_decref();
+}
+
 int main(void)
 {
     shuffled_draws();
@@ -660,5 +717,6 @@ int main(void)
     refused_body();
     evicted_form();
     oldest_slot();
+    adapter_without_memory();
     return 0;
 }

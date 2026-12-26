@@ -24,10 +24,12 @@
  * --require-admitted. A comment `alpha-dead-saves-at-least N` also compiles the body under key
  * alpha_dead (a target that stores no alpha): it has at least N instructions fewer, an F32 colour
  * like the body's, and its R, G and B equal the body's bit for bit in every round.
- * Exit 0: agreed or refused (named site);
- * 1: a difference, a word the model cannot decode, other compare counts than stated, a body
- * outside its stated bounds, a body or linked variant with two branches or two pcoeff in one
- * instruction pair, or a refusal under --require-admitted.
+ * Exit 0: agreed (the line says OK), refused (named site), or GLSL that does not compile, link or
+ * lower here;
+ * 1: a difference, no value compared, more than half of the lanes with a NaN in NIR, a word the
+ * model cannot decode, other compare counts than stated, a body outside its stated bounds, a body
+ * or linked variant with two branches or two pcoeff in one instruction pair, or a refusal or such
+ * GLSL under --require-admitted.
  * --vertex does the same for the pair's vertex stage (vertex_words below): its linked words against
  * NIR, every output NIR stores, with all instances valid and with some of them invalid. It
  * prints one VERTEX line; a comment `vertex-instructions-at-most N` in VERT bounds the linked
@@ -764,7 +766,8 @@ static bool close_enough(float got, float want, float *error)
     if (std::isnan(want) || std::isnan(got))
         return std::isnan(want) && std::isnan(got);
     if (std::isinf(want) || std::isinf(got))
-        return got == want || std::fabs(want) > 1e30f || std::fabs(got) > 1e30f;
+        return got == want || (std::fabs(want) > 1e30f && std::fabs(got) > 1e30f &&
+                               std::signbit(want) == std::signbit(got));
     d = std::fabs(got - want) / std::fmax(1.0f, std::fabs(want));
     if (d > *error)
         *error = d;
@@ -886,6 +889,7 @@ static bool want_vertex;
 /* --vertex: compile the vertex stage for the screen's options, not the frontend's */
 static bool screen_vertex_options;
 static nir_shader *vertex_stage;
+static Textures vertex_textures;
 static nir_shader *fragment_nir(gl_context *context, unsigned glsl_version, char *const files[2],
                                 Textures &textures, std::string &why)
 {
@@ -912,11 +916,17 @@ static nir_shader *fragment_nir(gl_context *context, unsigned glsl_version, char
     context->Const.Program[MESA_SHADER_FRAGMENT].MaxCombinedUniformComponents = fragment_uniforms;
     context->Const.Program[MESA_SHADER_VERTEX].MaxUniformComponents = vertex_uniforms;
     context->Const.Program[MESA_SHADER_VERTEX].MaxCombinedUniformComponents = vertex_uniforms;
+    /* GL_MAX_VERTEX_ATTRIBS, not the frontend's 8 */
+    context->Const.Program[MESA_SHADER_VERTEX].MaxAttribs = 16;
     /* and its fragment samplers (poulsback_screen.c: max_texture_samplers is
      * POULSBACK_FRAME_FRAGMENT_TEXTURES, 8), not the frontend's two; the combined count of this
      * fragment-only fixture is the same 8 (the screen's adds the vertex stage's) */
     context->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 8;
     context->Const.MaxCombinedTextureImageUnits = 8;
+    if (screen_vertex_options)
+        context->Const.Program[MESA_SHADER_VERTEX].MaxTextureImageUnits =
+            POULSBACK_VERTEX_TEXTURE_UNITS,
+        context->Const.MaxCombinedTextureImageUnits = 8 + POULSBACK_VERTEX_TEXTURE_UNITS;
     if (screen_varying_limits)
         /* varying packing off (8 texture indirections, no transform feedback: st_extensions.c),
          * 8 varyings (u_screen's default), the vertex stage's 32 outputs and the fragment
@@ -942,17 +952,18 @@ static nir_shader *fragment_nir(gl_context *context, unsigned glsl_version, char
     gl_nir_link_glsl(context, program);
     gl_linked_shader *fs = program->_LinkedShaders[MESA_SHADER_FRAGMENT];
     gl_linked_shader *vs = program->_LinkedShaders[MESA_SHADER_VERTEX];
-    if (want_vertex) {
-        Textures vertex_textures;
-        vertex_stage =
-            vs && vs->Program && vs->Program->nir && lower_io(vs->Program->nir, vertex_textures)
-                ? vs->Program->nir
-                : nullptr;
-    }
+    /* before any lowering: an unlinked stage holds variables that Mesa's passes do not take */
     if (program->data->LinkStatus != LINKING_SUCCESS || !fs || !fs->Program || !fs->Program->nir) {
         why = std::string("GLSL link failed: ") +
               (program->data->InfoLog ? program->data->InfoLog : "");
         return nullptr;
+    }
+    if (want_vertex) {
+        vertex_textures.clear();
+        vertex_stage =
+            vs && vs->Program && vs->Program->nir && lower_io(vs->Program->nir, vertex_textures)
+                ? vs->Program->nir
+                : nullptr;
     }
     if (!lower_io(fs->Program->nir, textures)) {
         why = "fixture lowering refused (indexed sampler)";
@@ -984,7 +995,7 @@ static void compile_pair(const char *directory, unsigned glsl_version, const cha
     if (!nir)
         std::fprintf(stderr, "%s: %s\n", fragment, why.c_str());
     assert(nir);
-    enum sgx535_fs_status status = sgx535_fs_from_nir(nir, SGX535_FS_UNIFORMS_DWORDS, &ir);
+    enum sgx535_fs_status status = sgx535_fs_from_nir(nir, &ir);
     if (status != SGX535_FS_OK)
         std::fprintf(stderr, "%s: the backend refused: %s\n", fragment, ir.reason);
     assert(status == SGX535_FS_OK);
@@ -1733,7 +1744,7 @@ static void check_spill_plan()
         if (vertex_case)
             vs_status = sgx535_nir_vertex_ir(vertex_stage, &vp);
         else
-            fs_status = sgx535_fs_from_nir(nir, SGX535_FS_UNIFORMS_DWORDS, &ir);
+            fs_status = sgx535_fs_from_nir(nir, &ir);
     };
     auto chain = [](const char *v, unsigned n) {
         std::string body;
@@ -1985,7 +1996,7 @@ static int link_verdict(const char *name, nir_shader *fragment, nir_shader *vert
     bool failed = false;
     std::string line = std::string("LINK ") + name + ": fragment ";
     poulsback_nir_finalize_fragment(fragment);
-    struct poulsback_fragment *f = poulsback_fragment_create(fragment, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(fragment, &refusal);
     if (f) {
         line += "runs";
         poulsback_fragment_destroy(f);
@@ -2082,14 +2093,20 @@ static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_sh
     std::memcpy(copy + 1, p.memory, p.memory_words * 4u);
     std::memcpy(copy + 1 + p.memory_words, in.uniform, sizeof(in.uniform));
     sim->memory = copy, sim->memory_base = 0x10000u, sim->memory_words = extent + 4u;
+    /* an entry of an array the shader reads unwritten is 0 in NIR's evaluation */
+    std::memset(local_mem, 0, sizeof(local_mem));
     sim->local = local_mem, sim->local_base = local_va;
     sim->local_words = (uint32_t)(sizeof(local_mem) / sizeof(local_mem[0]));
     std::memcpy(sim->instance, local_instance, sizeof(local_instance));
+    sim->sample = texel, sim->sample_data = in.textures;
     sim->max_steps = 1000000u;
     if (!poulsback_vertex_shader_constants(vs, in.uniform, sizeof(in.uniform), 4, sim->sa,
                                            &mask_slot) ||
         !poulsback_vertex_shader_local_area(vs, &local))
         return false;
+    for (uint32_t k = 0; k < p.constant_count; k++)
+        if (p.constant[k].kind == SGX535_VERTEX_TEXTURE)
+            sim->sa[k] = 0x7e000000u | (p.constant[k].value >> 2) << 4;
     if (mask_slot)
         sim->sa[0] = sim->memory_base, sim->sa[mask_slot] = extent - 1u;
     if (local.slot)
@@ -2150,6 +2167,8 @@ static std::vector<unsigned> stored_outputs(nir_shader *nir)
     }
     return stored;
 }
+/* Every vertex texture is RGBA8, read by the unit alone. */
+static const struct sgx535_vertex_sampler vertex_forms[SGX535_VERTEX_SAMPLERS] = {};
 /* The program that VS links for a draw of vec4 attributes and TC, as its own compile of TAKEN gives
  * it: into P, and its link into CODE. False: the draw has none. */
 static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader *vs,
@@ -2160,22 +2179,22 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
     uint8_t components[SGX535_VERTEX_INPUTS];
     std::memset(components, 4, sizeof(components));
     const struct poulsback_frame_gpu_program *own = poulsback_vertex_shader_program_biased(
-        vs, components, tc.data(), tc.size(), 0, nullptr, nullptr);
+        vs, components, tc.data(), tc.size(), 0, vertex_forms, nullptr);
     if (!own)
         return false;
     const uint32_t memory_words = poulsback_vertex_shader_memory_bytes(vs, 0) / 4u;
     const enum sgx535_vertex_status made = sgx535_nir_vertex_ir(taken, &first);
-    for (unsigned k = 0; k < 4; k++) {
+    for (unsigned k = 0; k < 6; k++) {
         enum sgx535_vertex_status status = made;
-        if (k < 2)
-            status = sgx535_nir_vertex_ir_shorter(taken, &first, k, p);
-        else if (k == 2)
+        if (k < 4)
+            status = sgx535_nir_vertex_ir_shorter(taken, &first, k & 1u, k >> 1, p);
+        else if (k == 4)
             *p = first;
         else
             status = sgx535_nir_vertex_ir_scratch(taken, p);
         if (status == SGX535_VERTEX_OK && p->memory_words == memory_words &&
-            sgx535_vertex_nir_link_forms(p, components, tc.data(), tc.size(), 0, nullptr, code) ==
-                SGX535_VERTEX_OK &&
+            sgx535_vertex_nir_link_forms(p, components, tc.data(), tc.size(), 0, vertex_forms,
+                                         code) == SGX535_VERTEX_OK &&
             own->instruction_count == code->instruction_count && own->temps == code->temps &&
             !std::memcmp(own->words, code->words, 8u * own->instruction_count))
             return true;
@@ -2191,7 +2210,8 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
  * fetch leaves as they were. The valid instances' outputs must be NIR's. A program that runs per
  * instance has no invalid ones in it; each vertex runs alone. A vertex in which NIR computes a NaN
  * is not compared, and more than half of them is a failure. Not covered: packed attributes, clamped
- * colours, clip planes, texture reads, and whether a program had to run per instance. */
+ * colours, clip planes, a texture read's LOD and any texture but RGBA8 read by the unit alone, and
+ * whether a program had to run per instance. */
 static int vertex_words(const char *name, nir_shader *nir, long most, unsigned rounds, bool print)
 {
     static struct sgx535_vertex_nir_program p;
@@ -2269,6 +2289,7 @@ static int vertex_words(const char *name, nir_shader *nir, long most, unsigned r
         for (unsigned r = 0; r < rounds; r++) {
             static Inputs in;
             std::memset(&in, 0, sizeof(in));
+            in.textures = &vertex_textures;
             for (unsigned lane = 0; lane < 4; lane++) {
                 for (unsigned a = 0; a < VERT_ATTRIB_MAX; a++)
                     for (unsigned c = 0; c < 4; c++)
@@ -2410,7 +2431,7 @@ int main(int argc, char **argv)
         nir_print_shader(nir, stderr);
     static struct sgx535_fs_nir ir;
     static struct sgx535_fs_program body;
-    enum sgx535_fs_status status = sgx535_fs_from_nir(nir, SGX535_FS_UNIFORMS_DWORDS, &ir);
+    enum sgx535_fs_status status = sgx535_fs_from_nir(nir, &ir);
     if (status != SGX535_FS_OK) {
         std::printf("SHADER %s: REFUSED adapter: %s\n", name, ir.reason);
         return require_admitted ? 1 : 0;
@@ -2518,7 +2539,7 @@ int main(int argc, char **argv)
     nir_shader *ref = interpretable(nir);
     integer_uniforms(nir);
     float worst = 0.0f;
-    unsigned compared = 0, undefined = 0, endless = 0;
+    unsigned lanes = 0, compared = 0, undefined = 0, endless = 0;
     for (unsigned r = 0; r < rounds; r++) {
         static Inputs in;
         std::memset(&in, 0, sizeof(in));
@@ -2622,6 +2643,7 @@ int main(int argc, char **argv)
                     }
         }
         for (unsigned lane = 0; lane < 4; lane++) {
+            lanes++;
             if (interp.undefined[lane]) {
                 undefined++;
                 continue;
@@ -2667,14 +2689,15 @@ int main(int argc, char **argv)
             }
         }
     }
-    std::printf("SHADER %s: OK ir %u, instructions %u, temps %u, pa %u, sa %u, %u values, "
+    const bool few = !compared || 2u * undefined > lanes;
+    std::printf("SHADER %s: %s ir %u, instructions %u, temps %u, pa %u, sa %u, %u values, "
                 "worst relative error %.2e",
-                name, ir.count, body.instruction_count, body.temps, body.primary,
-                body.constant_count, compared, (double)worst);
+                name, few ? "DIFF too few lanes compared," : "OK", ir.count, body.instruction_count,
+                body.temps, body.primary, body.constant_count, compared, (double)worst);
     if (undefined)
-        std::printf(", %u lanes undefined (a NaN in NIR)", undefined);
+        std::printf(", %u of %u lanes undefined (a NaN in NIR)", undefined, lanes);
     if (endless)
         std::printf(", %u rounds without an end (not run)", endless);
     std::printf("\n");
-    return 0;
+    return few;
 }

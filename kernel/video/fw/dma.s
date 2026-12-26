@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MIT
 ;
 ; DMA controller: channel start and completion (spec A5).
-; Channel 0 carries the control-allocation fetch and the stream LLDMA, channel 2
+; Channel 0 carries the control-allocation fetch and the VLC tables' SLLDMA, channel 2
 ; the bitstream into the VEC shift register; channels 1 and 3 are never started.
 ; Both routines return through DMA_LINK, so ctrl_run (entered through LINK) can
 ; call them. The image runs at interrupt level for good after its one boot RTH

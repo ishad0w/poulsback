@@ -47,25 +47,22 @@ install -Dm644 "$gpl" "$image/usr/share/licenses/linux-poulsback/GPL-2"
 # Like Void's own kernels, the package carries its module index (dracut needs it).
 depmod -b "$image/usr" -F "$boot/System.map" "$release"
 test -s "$image/usr/lib/modules/$release/modules.dep"
-for hook in INSTALL REMOVE; do
-    action=$(printf '%s' "$hook" | tr '[:upper:]' '[:lower:]')
-    sed -e "s/@ACTION@/$action/g" -e "s/@RELEASE@/$release/g" "$recipe/kernel-hook.sh" \
-        > "$image/$hook"
-    chmod 0755 "$image/$hook"
-done
+# kernel_hook ACTION: the kernel-hooks trigger script for install or remove.
+kernel_hook() {
+    sed -e "s/@ACTION@/$1/g" -e "s/@RELEASE@/$release/g" "$recipe/kernel-hook.sh"
+}
+kernel_hook remove > "$image/REMOVE"
 # The shared minimum CPU check runs before the files are unpacked (INSTALL pre), as Debian's preinst;
 # the files that an upgrade keeps get their owner corrected after it (INSTALL post).
 {
-    head -n 1 "$image/INSTALL"
-    printf 'if [ "$1" = pre ]; then (\nset -- install\n'
+    printf '#!/bin/sh\nif [ "$1" = pre ]; then (\nset -- install\n'
     cat "$recipe/../../files/cpu-preinst.sh"
     printf ') || exit 1\nfi\nif [ "$1" = post ]; then\n'
     cat "$recipe/../../files/kept-files.sh"
     printf 'fi\n'
-    tail -n +2 "$image/INSTALL"
-} > "$image/INSTALL.new"
-mv "$image/INSTALL.new" "$image/INSTALL"
-chmod 0755 "$image/INSTALL"
+    kernel_hook install | tail -n +2
+} > "$image/INSTALL"
+chmod 0755 "$image/INSTALL" "$image/REMOVE"
 # xbps shows INSTALL.msg after installation. Booting this kernel is the user's choice.
 cat > "$image/INSTALL.msg" <<EOF
 GRUB keeps booting Void's own kernel (it sorts first). To boot Poulsback, choose

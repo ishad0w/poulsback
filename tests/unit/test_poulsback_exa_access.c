@@ -9,7 +9,27 @@
  * moves to scanout memory for a flip. A fill of a whole pixmap is drawn only when something needs
  * its pixels, and copies between X's own idle WB pixmaps are the CPU's, in the hooks EXA calls for
  * the 2D core. CPU only. */
+#include <stdlib.h>
+#include <string.h>
+/* The driver's free of this one record only overwrites it: a job that names it later has nothing
+ * left to go by. */
+static struct {
+    void *at;
+    size_t bytes;
+    int frees;
+} watched;
+static void watched_free(void *memory)
+{
+    if (memory && memory == watched.at) {
+        memset(memory, 0xa5, watched.bytes);
+        watched.frees++;
+    } else {
+        free(memory);
+    }
+}
+#define free watched_free
 #include "poulsback_exa.c"
+#undef free
 #include "../../src/raster/sgx535_2d_encoder.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -67,8 +87,11 @@ xf86CrtcConfigPtr XF86_CRTC_CONFIG_PTR(ScrnInfoPtr s)
     return &crtc_config;
 }
 
+/* X has freed EXA's privates (dixFreeScreenSpecificPrivates). */
+static Bool privates_gone;
 void *exaGetPixmapDriverPrivate(PixmapPtr p)
 {
+    CHECK(!privates_gone);
     return p->exa_driver_priv;
 }
 
@@ -140,12 +163,13 @@ static uint64_t bo_features;
 static int solids, context_creates, submits_2d, context_errno, submit_errno, submit_errno_once;
 /* The status of X's context's job snapshot (CONTEXT_FENCE): 1 done, 0 running, <0 failed. */
 static int snapshot_status = 1;
+static FbBits *solid_row; /* the last fill's first row */
 
 void fbSolid(FbBits *dst, FbStride dstStride, int dstX, int bpp, int width, int height, FbBits and,
              FbBits xor)
 {
     solids++;
-    (void)dst;
+    solid_row = dst;
     (void)dstStride;
     (void)dstX;
     (void)bpp;
@@ -332,6 +356,7 @@ static void *bo_create_map;
 static int bo_errno = EINVAL;
 static uint32_t bo_flags;
 static struct poulsback_pixmap *recycled;
+static int recycles;
 
 Bool poulsback_pixmap_create_bo(struct poulsback *pb, struct poulsback_pixmap *p, size_t size,
                                 uint32_t flags)
@@ -360,6 +385,7 @@ void poulsback_pixmap_recycle_bo(struct poulsback *pb, struct poulsback_pixmap *
 {
     (void)pb;
     recycled = p;
+    recycles++;
     p->map = NULL;
 }
 
@@ -574,6 +600,109 @@ static void check_staged_destroy(void)
     CHECK(!staged);
 }
 
+/* GetImage's staging pixmap: one too small for the next request, and a new one without a 2D BO, go
+ * with their buffers. */
+static uint32_t staging_pixels[512 * 64];
+static int stagings, stagings_freed;
+static uint32_t staging_class;
+
+static PixmapPtr create_staging(ScreenPtr s, int width, int height, int depth, unsigned hint)
+{
+    PixmapPtr p = calloc(1, sizeof(*p));
+    struct poulsback_pixmap *record = calloc(1, sizeof(*record));
+    (void)hint;
+    CHECK(p && record && (size_t)width * (size_t)height * 4 <= sizeof(staging_pixels));
+    *record = (struct poulsback_pixmap){
+        .map = staging_pixels, .fd = -1, .handle = 90, .bo_class = staging_class};
+    p->drawable = (DrawableRec){.type = DRAWABLE_PIXMAP,
+                                .depth = (unsigned char)depth,
+                                .bitsPerPixel = 32,
+                                .width = (unsigned short)width,
+                                .height = (unsigned short)height,
+                                .pScreen = s};
+    p->refcnt = 1;
+    p->devKind = width * 4;
+    p->exa_driver_priv = record;
+    stagings++;
+    return p;
+}
+
+static Bool destroy_staging(PixmapPtr p)
+{
+    CHECK(p->refcnt == 1 && !p->exa_driver_priv);
+    free(p);
+    stagings_freed++;
+    return TRUE;
+}
+
+static void check_staging_replaced(void)
+{
+    static uint32_t wc_pixels[512 * 64], image[512 * 32];
+    struct poulsback_pixmap own = {.map = wc_pixels,
+                                   .fd = -1,
+                                   .handle = 91,
+                                   .flags = POULSBACK_BO_CPU_WC,
+                                   .bo_class = POULSBACK_BO_CLASS_2D};
+    PixmapRec p = pixmap;
+    p.drawable.width = 512;
+    p.drawable.height = 64;
+    p.devKind = 2048;
+    p.exa_driver_priv = &own;
+    screen.CreatePixmap = create_staging;
+    screen.DestroyPixmap = destroy_staging;
+    staging_class = POULSBACK_BO_CLASS_2D;
+    const int before = recycles;
+    CHECK(driver->DownloadFromScreen(&p, 0, 0, 128, 32, (char *)image, 512));
+    CHECK(stagings == 1 && recycles == before);
+    CHECK(driver->DownloadFromScreen(&p, 0, 0, 256, 32, (char *)image, 1024));
+    CHECK(stagings == 2 && stagings_freed == 1 && recycles == before + 1);
+    staging_class = 0;
+    CHECK(!driver->DownloadFromScreen(&p, 0, 0, 512, 32, (char *)image, 2048));
+    CHECK(stagings == 3 && stagings_freed == 3 && recycles == before + 3 && !staging);
+    screen.CreatePixmap = NULL;
+    screen.DestroyPixmap = NULL;
+}
+
+/* A front's record freed after X's EXA privates, before the driver's CloseScreen: the open job that
+ * names it is sent while the record lives, the job's dma-buf closes, and the BO stays the front's.
+ * A job that the kernel refuses, or that finds the GPU lost, is drawn by fb into the front's memory
+ * first, and nothing names the record after it. */
+static void check_free_wrapped(struct poulsback *pb)
+{
+    static uint32_t store[64];
+    static const struct {
+        int submit_errno;
+        Bool drawn, lost;
+    } cases[] = {{0, FALSE, FALSE}, {ENOENT, TRUE, FALSE}, {EBUSY, TRUE, TRUE}};
+    for (unsigned k = 0; k < ARRAY_SIZE(cases); k++) {
+        struct poulsback_pixmap *record = calloc(1, sizeof(*record));
+        CHECK(record);
+        *record = (struct poulsback_pixmap){.map = store, .fd = -1, .handle = 92, .front = TRUE};
+        const int submits = submits_2d, before = recycles, drawn = solids,
+                  fence = open("/dev/null", O_RDWR | O_CLOEXEC);
+        CHECK(fence >= 0);
+        prime_next = fence;
+        submit_errno = cases[k].submit_errno;
+        solid_row = NULL;
+        watched.at = record, watched.bytes = sizeof(*record), watched.frees = 0;
+        open_fill_job(record, record->handle);
+        privates_gone = TRUE;
+        poulsback_exa_free_wrapped(&screen, record);
+        privates_gone = FALSE;
+        submit_errno = 0;
+        watched.at = NULL;
+        CHECK(watched.frees == 1);
+        free(record);
+        CHECK(submits_2d == submits + 1 && !job.op_count && !job.surface_count);
+        CHECK(solids == drawn + cases[k].drawn && solid_row == (cases[k].drawn ? store : NULL));
+        CHECK(pb->accel == !cases[k].lost && pb->lost == cases[k].lost);
+        CHECK(fcntl(fence, F_GETFD) == -1 && errno == EBADF && recycles == before);
+        pb->accel = TRUE;
+        pb->lost = FALSE;
+    }
+    poulsback_exa_free_wrapped(&screen, NULL);
+}
+
 /* A finished job's fence says nothing of its success: X's context snapshot does. Done or
  * running is no failure; an error is the GPU's loss. */
 static void check_jobs_failed(struct poulsback *pb)
@@ -764,10 +893,12 @@ static void check_promote(struct poulsback *pb)
     CHECK(recycled == &own && !memcmp(new_pixels, old_pixels, sizeof(new_pixels)));
     /* scanout already, or a client's buffer: nothing moves */
     recycled = NULL;
-    CHECK(!poulsback_exa_promote_scanout(pb, &p) && !recycled);
+    bo_create_map = new_pixels; /* a BO is to be had, and not asked for */
+    CHECK(!poulsback_exa_promote_scanout(pb, &p) && !recycled && bo_create_map);
     own.flags = 0;
     own.shared = TRUE;
-    CHECK(!poulsback_exa_promote_scanout(pb, &p) && !recycled);
+    CHECK(!poulsback_exa_promote_scanout(pb, &p) && !recycled && bo_create_map);
+    bo_create_map = NULL;
 }
 
 /* A client's buffer marks what it is copied or composited into, and so does a pixmap marked within
@@ -819,7 +950,7 @@ static void check_client_pixels(void)
 static uint32_t wb_pixels[64];
 static struct poulsback_pixmap wb_priv;
 static PixmapRec wb_pixmap;
-static int wb_creates, wb_destroys;
+static int wb_creates, wb_releases, wb_destroys;
 
 static PixmapPtr create_wb(ScreenPtr s, int width, int height, int depth, unsigned hint)
 {
@@ -833,15 +964,26 @@ static PixmapPtr create_wb(ScreenPtr s, int width, int height, int depth, unsign
                                         .size = sizeof(wb_pixels),
                                         .handle = 78,
                                         .bo_class = POULSBACK_BO_CLASS_2D};
+    wb_pixmap.exa_driver_priv = &wb_priv;
+    wb_pixmap.refcnt = 1;
     wb_pixmap.drawable.width = (unsigned short)width;
     wb_pixmap.drawable.height = (unsigned short)height;
     wb_pixmap.drawable.depth = (unsigned char)depth;
     return &wb_pixmap;
 }
 
+void exa_pixmap_destroyed(PixmapPtr p)
+{
+    if (p == &wb_pixmap)
+        wb_releases++;
+    else
+        driver->DestroyPixmap(&screen, p->exa_driver_priv);
+    p->exa_driver_priv = NULL;
+}
+
 static Bool destroy_wb(PixmapPtr p)
 {
-    CHECK(p == &wb_pixmap);
+    CHECK(p == &wb_pixmap && p->refcnt == 1 && !p->exa_driver_priv);
     wb_destroys++;
     return TRUE;
 }
@@ -910,7 +1052,8 @@ static void check_demote(struct poulsback *pb)
     CHECK(!poulsback_exa_demote_scanout(pb, &p, stale) && wb_creates == 1 && !recycled);
     wb_pixmap.drawable.pScreen = &screen;
     /* no dma-buf for the copy's fence: nothing moves */
-    CHECK(!poulsback_exa_demote_scanout(pb, &p, stale) && wb_destroys == 1 && !recycled);
+    CHECK(!poulsback_exa_demote_scanout(pb, &p, stale) && wb_destroys == 1 && wb_releases == 1 &&
+          !recycled);
     int fence[2];
     CHECK(pipe(fence) == 0);
     close(fence[1]);
@@ -921,8 +1064,8 @@ static void check_demote(struct poulsback *pb)
     const int submits = submits_2d;
     CHECK(poulsback_exa_demote_scanout(pb, &p, stale));
     close(source_fence);
-    CHECK(submits_2d == submits + 1 && wb_creates == 3 && wb_destroys == 2 && own.fd == fence[0] &&
-          !wb_priv.map && wb_priv.fd == -1);
+    CHECK(submits_2d == submits + 1 && wb_creates == 3 && wb_destroys == 2 && wb_releases == 2 &&
+          own.fd == fence[0] && !wb_priv.map && wb_priv.fd == -1);
     CHECK(recycled == &own && own.map == wb_pixels && own.handle == 78 && !own.flags &&
           !own.promoted && !poulsback_fb_any(own.fb) && own.pending && !own.queued);
     CHECK(!poulsback_exa_demote_scanout(pb, &p, stale)); /* WB already */
@@ -1386,6 +1529,8 @@ int main(void)
     check_depth_copies(&pb);
 
     check_demote(&pb);
+    check_staging_replaced();
+    check_free_wrapped(&pb);
     check_jobs_failed(&pb);
     check_staged_destroy();
     poulsback_exa_close_screen(&screen, &pb);

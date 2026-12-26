@@ -276,7 +276,6 @@ int main(void)
         struct sgx535_isp_state front = {0}, back = {0};
         polygon_pair_isp(r, PIPE_FACE_FRONT, &front);
         polygon_pair_isp(r, PIPE_FACE_BACK, &back);
-        CHECK(front.cull == SGX535_CULL_BACK && back.cull == SGX535_CULL_FRONT);
         CHECK(front.offset && !back.offset && !front.back_own && !back.back_own);
         CHECK(front.object == (kind ? SGX535_ISP_POINTTRI : SGX535_ISP_LINETRI));
         CHECK(back.object == SGX535_ISP_TRIANGLES);
@@ -458,16 +457,13 @@ int main(void)
                           (want ? !strcmp(c->refusal, want) : !c->refusal));
                     if (want)
                         continue;
-                    struct sgx535_isp_state isp = {.cull =
-                                                       side ? SGX535_CULL_BACK : SGX535_CULL_FRONT,
-                                                   .front_ccw = !cw,
-                                                   .colormask = 15};
+                    struct sgx535_isp_state isp = {.front_ccw = !cw, .colormask = 15};
                     struct sgx535_isp_words words;
                     polygon_mode_isp(r, &isp);
                     CHECK(sgx535_isp_words(&isp, &words));
                     CHECK(words.ispa == (point ? 0x31d30200u : 0x01d28200u));
-                    CHECK(words.cull == (side != cw ? 1u : 2u) && !words.two_sided);
-                    CHECK(mte_cull(r) ==
+                    CHECK(!words.two_sided);
+                    CHECK(mte_cull(r->cull_face, r->front_ccw) ==
                           (side != cw ? SGX535_WINDOW_MESH_CULL_CW : SGX535_WINDOW_MESH_CULL_CCW));
                     /* The window, then a bottom-up FBO, where st inverts GL's front_ccw: the
                      * word is that of the window's other front face. Each without stencil,
@@ -480,8 +476,9 @@ int main(void)
                         const uint32_t cull = side == ccw ? 1u : 2u;
                         r->front_ccw = ccw;
                         c->viewport.scale[1] = fbo ? 32 : -32;
-                        CHECK(mte_cull(r) == (cull == 1u ? SGX535_WINDOW_MESH_CULL_CW
-                                                         : SGX535_WINDOW_MESH_CULL_CCW));
+                        CHECK(mte_cull(r->cull_face, r->front_ccw) ==
+                              (cull == 1u ? SGX535_WINDOW_MESH_CULL_CW
+                                          : SGX535_WINDOW_MESH_CULL_CCW));
                         for (unsigned sides = 0; sides <= 2; ++sides) {
                             struct pipe_depth_stencil_alpha_state *z = &states[DEPTH].u.depth;
                             memset(z->stencil, 0, sizeof(z->stencil));
@@ -501,8 +498,7 @@ int main(void)
                             struct sgx535_isp_words zw;
                             polygon_mode_isp(r, &zs);
                             CHECK(sgx535_isp_words(&zs, &zw));
-                            CHECK(zw.cull == cull && zw.has_ispc == (sides > 0) &&
-                                  zw.two_sided == (sides == 2));
+                            CHECK(zw.has_ispc == (sides > 0) && zw.two_sided == (sides == 2));
                             CHECK((zw.ispa & 0xf0078000u) == (words.ispa & 0xf0078000u));
                             if (sides == 2) {
                                 const uint32_t kept = cull == 1u ? zw.bf_ispa : zw.ispa;
@@ -600,7 +596,7 @@ int main(void)
                 struct sgx535_isp_state isp = {.front_ccw = true, .colormask = 15};
                 struct sgx535_isp_words words;
                 polygon_mode_isp(r, &isp);
-                CHECK(sgx535_isp_words(&isp, &words) && words.two_sided && !words.cull);
+                CHECK(sgx535_isp_words(&isp, &words) && words.two_sided);
                 CHECK(words.ispa == mixes[i].ispa && words.bf_ispa == mixes[i].bf_ispa &&
                       words.ispb == 0xf0u && words.bf_ispb == 0xf0u &&
                       words.bf_ispc == 0x0e000000u);
@@ -745,7 +741,7 @@ int main(void)
         CHECK(sgx535_isp_words(&isp, &words));
         CHECK(words.ispa == 0x01d28a00u && words.bf_ispa == 0x01d00b00u);
         CHECK(words.ispb == 0xf0u && words.bf_ispb == 0xf0u && words.bf_ispc == 0x0e000000u &&
-              words.two_sided && !words.cull);
+              words.two_sided);
         r->line_width = 3;
     }
     check_objects(r, FILL, FILL, SGX535_ISP_TRIANGLES, 0, 0, 0);
@@ -770,10 +766,10 @@ int main(void)
                         (a == 0 && b == 0) || (d == 1 && b == 0) || (d == 2 && a == 0);
                     CHECK(poulsback_polygon_fill_only(r) == fill_only);
                     if (fill_only) {
-                        struct sgx535_isp_state isp = {.cull = SGX535_CULL_FRONT};
+                        struct sgx535_isp_state isp = {0};
                         polygon_mode_isp(r, &isp);
                         CHECK(isp.object == SGX535_ISP_TRIANGLES && !isp.width && !isp.back_own &&
-                              !isp.back_object && !isp.back_width && isp.cull == SGX535_CULL_FRONT);
+                              !isp.back_object && !isp.back_width);
                         c->refusal = NULL;
                         CHECK(draw_supported(c, MESA_PRIM_TRIANGLES) && !c->refusal);
                     }
@@ -838,6 +834,21 @@ int main(void)
             c->refusal = NULL;
             CHECK(!bound_state_supported(c) && c->refusal && !strcmp(c->refusal, refusals[i]));
         }
+        /* With a depth buffer a draw needs its contents: there, or loaded by the frame's plan. */
+        static struct pipe_resource depth = {.target = PIPE_TEXTURE_2D,
+                                             .format = PIPE_FORMAT_Z24_UNORM_S8_UINT,
+                                             .width0 = 64,
+                                             .height0 = 64,
+                                             .depth0 = 1};
+        memset(z, 0, sizeof(*z));
+        c->fb.zsbuf = (struct pipe_surface){.texture = &depth, .format = depth.format};
+        c->supported.valid = c->scene_depth_ready = false;
+        c->refusal = NULL;
+        CHECK(!state_supported(c, false) && c->refusal &&
+              !strcmp(c->refusal, "an unsupported depth buffer"));
+        CHECK(state_supported(c, true));
+        c->scene_depth_ready = true;
+        CHECK(state_supported(c, false));
     }
     free(c);
     printf("poulsback-raster-state: %u checks\n", checks);

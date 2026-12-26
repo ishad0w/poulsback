@@ -137,10 +137,11 @@ unchanged, or leaves a register out.
 | MPEG-4 | Both ends name W, H, the interlacing of `OPERATING_MODE`, one start macroblock inside the picture and one short-header enable. With short headers, the macroblocks per group times the groups fit W × H. |
 | VC-1 | Both ends name W, the field's or frame's rows, the frame/field mode of `OPERATING_MODE`, one first row inside the picture and the pullback limits of the display size. |
 
-The render message names the last macroblock of the picture (of the field for H.264 and VC-1; of the
-frame or of the field for MPEG-2, where [the right one is
-open](../../hardware/video-firmware.md#open-items)) and, for H.264, the slice's first; MPEG-2 and
-MPEG-4 pass 0 there. Its MBAFF flag is the current picture's.
+The render message names the last macroblock of the picture (of the field for H.264; of the frame or
+of the field for MPEG-2, where [the right one is open](../../hardware/video-firmware.md#open-items))
+and, for H.264, the slice's first; MPEG-2 and MPEG-4 pass 0 there. For VC-1 both macroblocks only
+have to lie inside the frame or field, the first not behind the last. The message's MBAFF flag is
+the current picture's.
 
 ## How we know this
 

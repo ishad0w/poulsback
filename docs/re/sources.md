@@ -51,7 +51,7 @@ matching Poulsbo captures.
 
 | Source | Licence | Use |
 | --- | --- | --- |
-| Linux gma500 (the pinned kernel release) | GPL-2.0-only; some files MIT-style | Platform, display, GTT and interrupt code; the base of the integration patch; `poulsback_hdmi.c` follows parts of `oaktrail_hdmi.c` ([notices](../../NOTICES.md#source-and-build-boundaries)) |
+| Linux gma500 (the pinned kernel release) | GPL-2.0-only; some files MIT-style | Platform, display, GTT and interrupt code; the base of the integration patch; `poulsback_hdmi.c` follows parts of `oaktrail_hdmi.c`, `poulsback_display_gate.c` and `poulsback_sleep.c` follow `power.c`, `poulsback_atomic.c` follows `psb_intel_display.c` and `gma_display.c`, `poulsback_lvds.c` follows `psb_intel_lvds.c`, `poulsback_acpi_backlight.c` follows `backlight.c`, `poulsback_lid.c` follows `psb_lid.c`, `poulsback_connector.c` follows `gma_display.c`, `poulsback_irq.c` follows `psb_irq.c`, `poulsback_gem_object.c` follows `gem.c`, `poulsback_engine_power.c` follows `psb_drv.c` and `poulsback_chip_power.c` follows `oaktrail_device.c` ([notices](../../NOTICES.md#source-and-build-boundaries)) |
 | Mesa (the pinned release) | MIT, with per-file notices | Gallium state and state-tracker transforms; the host tree of the driver overlay |
 | X.Org server and xf86-video-modesetting, XLibre, Xwayland | MIT and X11-style | DDX interfaces, DRI3 and Present behaviour; `poulsback_display.c` follows parts of `drmmode_display.c` ([notices](../../NOTICES.md#source-and-build-boundaries)) |
 | libva and GStreamer's VA-API elements | MIT (libva); LGPL-2.1-or-later (GStreamer) | The VA-API interface and how applications call it |
@@ -304,9 +304,19 @@ behavior, and expresses that behavior in its own code and structure. Values, lay
 that the hardware dictates are necessarily the same.
 
 Some files follow parts of open MIT-licensed code and keep its notice:
-`src/xorg/poulsback_display.c` (xf86-video-modesetting), `kernel/display/poulsback_hdmi.c`
+`src/xorg/poulsback_display.c` (xf86-video-modesetting), `kernel/display/poulsback_hdmi.c`,
+`kernel/display/poulsback_display_gate.c` and `kernel/integration/poulsback_sleep.c`
 (Linux gma500), and the VA-API driver's `src/va/codec_*.c` and `src/video/msvdx_cmd.c`
 (AOSP `psb_video`).
+
+`kernel/display/poulsback_atomic.c` (`psb_intel_display.c`, `gma_display.c`),
+`kernel/display/poulsback_lvds.c` (`psb_intel_lvds.c`), `kernel/display/poulsback_acpi_backlight.c`
+(`backlight.c`), `kernel/display/poulsback_lid.c` (`psb_lid.c`),
+`kernel/display/poulsback_connector.c` (`gma_display.c`), `kernel/integration/poulsback_irq.c`
+(`psb_irq.c`), `kernel/gem/poulsback_gem_object.c` (`gem.c`),
+`kernel/integration/poulsback_engine_power.c` (`psb_drv.c`) and
+`kernel/integration/poulsback_chip_power.c` (`oaktrail_device.c`), each with its header, follow the
+Linux gma500 files named beside them, keep their notices and stay GPL-2.0-only.
 
 Source attribution and applicable notices remain with their materials. See
 [licensing and source notices](../../NOTICES.md#authorship-and-redistribution).

@@ -73,11 +73,6 @@ bool msvdx_vlc_finish_set(struct msvdx_vlc_table_set *out, uint16_t used, uint8_
 bool msvdx_vlc_pack_regs(const struct msvdx_vlc_slot *slots, uint8_t slot_count,
                          struct msvdx_vlc_regs *out);
 
-/* The tests' host model of the VEC's decode. bits_msb holds the first bit at bit 31. */
-bool msvdx_vlc_sim_decode(const uint16_t *ram, uint16_t ram_words,
-                          const struct msvdx_vlc_slot *slot, uint32_t bits_msb, uint8_t avail_bits,
-                          uint16_t *symbol_out, uint8_t *consumed_out);
-
 bool msvdx_vlc_build_mpeg2(struct msvdx_vlc_table_set *out);
 
 bool msvdx_vlc_build_h264(struct msvdx_vlc_table_set *out);

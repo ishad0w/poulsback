@@ -325,6 +325,9 @@ It acknowledges the events it owns in `HOST_CLEAR` (`0x134`):
 - The other USE data masters must be idle during a code-cache invalidate.
 - The invalidate's store, readback and wait must lie within one 128-byte instruction-cache line;
   `tools/check-mk.py` requires it.
+- No two branches share an instruction pair (16 bytes from an even index); `tools/check-mk.py`
+  refuses it. Hypothesis: such a pair misbehaves. It is a precaution, as in the
+  [fragment compiler](../internals/compiler/fragment.md#branch-padding-and-comparisons).
 - The driver's `DMS_CTRL` sets 24 event task slots: with 32 or more, frames on Poulsbo page-faulted
   ([bootstrap](../../src/raster/sgx535_engine121.c)).
 

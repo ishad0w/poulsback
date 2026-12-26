@@ -5,6 +5,7 @@
  * before X sleeps. */
 #include "poulsback_display.h"
 #include "damage.h"
+#include "dix.h"
 #include "exa.h"
 #include "gcstruct.h"
 #include <errno.h>
@@ -14,9 +15,9 @@ void poulsback_shadow_release(ScrnInfoPtr scrn, struct poulsback_shadow *s)
 {
     struct poulsback *pb = pb_of(scrn);
     if (s->pixmap && !pb->closing)
-        s->pixmap->drawable.pScreen->DestroyPixmap(s->pixmap);
+        dixDestroyPixmap(s->pixmap, 0);
     else if (s->pixmap)
-        poulsback_exa_free_wrapped(s->priv);
+        poulsback_exa_free_wrapped(scrn->pScreen, s->priv);
     poulsback_front_release(pb, &s->front);
     *s = (struct poulsback_shadow){0};
 }
@@ -27,7 +28,7 @@ PixmapPtr poulsback_shadow_pixmap(xf86CrtcPtr crtc, const struct poulsback_front
     ScreenPtr screen = crtc->scrn->pScreen;
     PixmapPtr pixmap = screen->CreatePixmap(screen, 0, 0, crtc->scrn->depth, 0);
     if (pixmap && !poulsback_exa_wrap_front(screen, pixmap, front, width, height)) {
-        screen->DestroyPixmap(pixmap);
+        dixDestroyPixmap(pixmap, 0);
         pixmap = NULL;
     }
     *priv = pixmap ? exaGetPixmapDriverPrivate(pixmap) : NULL;

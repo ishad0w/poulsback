@@ -24,8 +24,10 @@ bool poulsback_video_program(const struct sgx535_render_key *key,
                              const struct sgx535_fs_epilogue_key *epilogue,
                              struct sgx535_fs_variant *out);
 
-/* The same for a program built as IR (its key and epilogue in IR). */
-bool poulsback_video_program_ir(const struct sgx535_render_ir *ir, struct sgx535_fs_variant *out);
+/* The same for a program built as IR (its key in IR). */
+bool poulsback_video_program_ir(const struct sgx535_render_ir *ir,
+                                const struct sgx535_fs_epilogue_key *epilogue,
+                                struct sgx535_fs_variant *out);
 
 /* The window state of a WIDTH x HEIGHT target without depth. */
 void poulsback_video_shape(uint32_t width, uint32_t height, poulsback_frame_shape *);

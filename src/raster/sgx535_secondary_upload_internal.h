@@ -57,7 +57,7 @@ static inline int sgx535_ordinary_secondary_plan(uint32_t words, struct sgx535_v
 {
     /* A reserved SA0 alone has no upload. */
     return words >= 2u && words <= 128u &&
-           sgx535_vertex_dma_build(words, dma) == SGX535_VERTEX_DMA_OK;
+           sgx535_vertex_dma_build(words, SGX535_VERTEX_DMA_PACKET, dma) == SGX535_VERTEX_DMA_OK;
 }
 
 static inline int sgx535_ordinary_secondary_emit(uint32_t words, const uint32_t *uniforms,
