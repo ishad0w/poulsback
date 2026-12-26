@@ -167,7 +167,7 @@ clear value, extent and format with the bound ZLS surface before interpreting
 the storage. To distinguish depth rounding, compare the active depth plane
 against independently chosen inputs, and check stencil and padding separately.
 
-[Depth clear fixture](../../../tests/unit/test_sgx535_depth_clear.c).
+[Scene fixture](../../../tests/unit/test_sgx535_scene.c).
 
 The raw raster request and effective sample count also have separate owners.
 For example, a raw minimum-sample or attachment count of zero can accompany an

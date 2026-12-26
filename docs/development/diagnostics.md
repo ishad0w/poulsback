@@ -99,8 +99,11 @@ Refusals also report their origin, in every build and with no variable:
 - the same line with `, N calls here` at each power of ten;
 - at exit one `poulsback: refused N times with errno E in this client` per errno that repeated.
 
-A skipped draw or clear names its reason once per fragment CSO (`poulsback: draw skipped: REASON`),
-a skipped blit when the reason differs from the context's previous one.
+A skipped draw, clear or texture map names its reason once per fragment CSO
+(`poulsback: draw skipped: REASON`), as does a blit skipped because the frame or the framebuffer
+around it was refused. A draw skipped for `the frame writer's refusal` is named once per context.
+A blit or texture copy that no route takes names its reason when it differs
+from the context's previous one of this kind.
 
 An application that turns on `GL_DEBUG_OUTPUT` (`GL_KHR_debug`) gets the same text as a debug
 message of source API, type OTHER and severity NOTIFICATION: in its callback, or in the message log
@@ -128,9 +131,10 @@ The line also lists why the overlay did not take frames (`no port`, `ineligible`
 `grabbed`, `other window`, `backoff`, `BadAlloc`, `BadMatch`, `BadValue`, `failed`). It also
 records:
 
-- imports, and the release mode (`exact`, `timed`, `unused`);
+- imports;
 - release waits and their maximum in microseconds;
-- writers refused while a surface was shown;
+- writers refused while a surface was shown, and decode targets given a fresh buffer (`orphans`)
+  because theirs was shown;
 - then the refused `vaPutSurface` calls;
 - the windows' present rings opened, their buffer resizes and the waits for a free buffer.
 
@@ -153,7 +157,11 @@ another put, 3D ring slot waits, other X round trips and the remaining work.
 A `poulsback trace: VA pictures` line counts the
 [pictures submitted and the H.264 reference losses](../internals/video/va-driver.md).
 
-A third line, `poulsback trace: VA reads through the 2D core (...)`, counts the reads staged
+A `poulsback trace: VA refusals: ...` line counts the refused requests by reason (`profile`,
+`size`, `format`, `operation`, `MPEG-4 packets`, `MPEG-4 GMC`), and then the growths of the command
+buffer, the extra submissions of split pictures and the video processing jobs.
+
+Another line, `poulsback trace: VA reads through the 2D core (...)`, counts the reads staged
 through the 2D core, refused before the copy and failed, and the skipped VC-1 pictures copied by
 the 2D core and by the CPU (a [CPU route](../internals/mesa/index.md#va-api)).
 
@@ -209,11 +217,11 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
 | `upload_bytes` | Bytes written into buffers through explicit flushes and mapped writes |
 | `ws_completed_seq`, `slab_completed_seq` | Job completion the last reap recorded, and the slab's last report |
 | `refused_eN`, `refused_total` | `POULSBACK_REFUSED` calls by errno N, present when nonzero; `refused_e0` holds a value that is no errno |
-| `skipped_draws`, `skipped_clears`, `skipped_blits`, `programs_refused`, `context_stops` | Work with no path, counted per call |
+| `skipped_draws`, `skipped_clears`, `skipped_blits`, `skipped_maps`, `programs_refused`, `context_stops` | Work with no path, counted per call. A blit may be a draw of Mesa's blitter: when that draw is refused, it counts in `skipped_draws` |
 | `frame_worst_gap_us`, `frame_stalls` | Largest gap between swaps, and gaps of 100 ms or more, since the start |
 | `frame_window_worst_us`, `frame_gap_p99_us` | Largest and 99th-percentile (nearest rank) gap since the previous sample |
 | `draws_gpu`, `vertices_gpu` | The vertex route: the USSE ([GPU vertex shading](../internals/mesa/draw-state.md#gpu-vertex-shading)) counts each accepted subdraw and its vertices. There is no CPU vertex route; a refused vertex program's draws are `skipped_draws` |
-| `cpu_ns_vertex_gpu`, `cpu_ns_frame_writer`, `cpu_ns_upload`, `cpu_ns_fs_fold` and `cpu_calls_*` | Monotonic ns and calls: a draw's GPU-route preparation; the frame's close and submission at each flush; buffer/texture subdata and every unmap; a uniform-value variant's compile, before that preparation |
+| `cpu_ns_vertex_gpu`, `cpu_ns_frame_writer`, `cpu_ns_upload`, `cpu_ns_fs_fold` and `cpu_calls_*` | Monotonic ns and calls: a draw's GPU-route preparation; the frame's close and submission at each flush; buffer/texture subdata, each with the unmap inside it, and every other unmap; a uniform-value variant's compile, before that preparation |
 | `box_taken` | Fragment units whose NPOT texture could be read [inside the texel-centre box](../internals/mesa/resources.md#npot-repeat-inside-the-box), or whose container [within one period](../internals/mesa/resources.md#npot-chain-within-one-period): read so |
 | `box_program` | Such units that keep the wrap in USE because a read, the varying or the vertex program is no copy |
 | `box_data` | The wrap in USE kept: the element or buffer is not one the scan reads |
@@ -234,10 +242,10 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
 | `fog_byte_draws` | of those, draws whose program blends the fog in bytes (fog colour in [0, 1]; [compiler](../internals/compiler/index.md)) |
 | `open_joins`, `open_kept`, `open_vb_absorbed` | [Calls of one state](../internals/mesa/draw-state.md#open-calls): calls that joined the open calls; state calls that left the bound state as it was and returned before ending them; vertex-buffer calls taken into them (every buffer moved by the same whole number of vertices, or user pointers into open calls of user pointers) |
 | `open_vb_closed_buffers`, `open_vb_closed_stride`, `open_vb_closed_back`, `open_vb_closed_span` | vertex-buffer calls that ended the open calls instead: another count, buffer or a user pointer; an offset that is no whole number of the same vertices; offsets moved back; and a vertex-buffer call or a join the summed shift would take past 32 bits |
-| `open_map_kept`, `open_map_closed_usage`, `open_map_closed_constant`, `open_map_closed_overlap`, `open_join_closed_transfer` | [Buffer maps beside the open calls](../internals/mesa/draw-state.md#maps-beside-open-calls): maps of a buffer they read that kept them; maps that ended them because the map may read, waits or discards the whole buffer, maps a constant buffer of theirs, or meets the bytes they fetch; and calls that did not join because the bytes they add meet an open transfer |
+| `open_map_kept`, `open_map_closed_usage`, `open_map_closed_overlap`, `open_join_closed_transfer` | [Buffer maps beside the open calls](../internals/mesa/draw-state.md#maps-beside-open-calls): maps of a buffer they read that kept them; maps that ended them because the map may read, waits or discards the whole buffer, or meets the bytes they fetch; and calls that did not join because the bytes they add meet an open transfer |
 | `fetch_beside_map`, `fetch_refused_usage`, `fetch_refused_overlap` | Vertex fetches of a buffer with transfers open, the joins' checks among them (a refused join also counts here): served (every transfer an unsynchronized write-only map disjoint from the fetch), not served for a transfer of another kind, not served for one whose box meets the fetch. The last two count looks, not refusals: a fetch that waits for another thread's unmap looks again after each unmap, so one that is served in the end counts in them too |
 | `fs_body_compiles`, `vs_links` | Backend compiles the draw path ran: fragment bodies (a body that also tries its packed COL0 form counts two) and vertex program links for a layout (each attempt). A client whose states the body and variant caches hold adds none after warm-up; a steady rate is a cache that thrashes |
-| `fs_fold_compiles`, `cpu_ns_fs_fold`, `cpu_calls_fs_fold`, `fs_fold_generic` | [Uniform-value variants](../internals/mesa/draw-state.md#uniform-value-variants): compiles (their bodies count in `fs_body_compiles` too) and their CPU time; draws whose key folds uniforms that ran the program instead (the compile budget spent, or the variant refused) |
+| `fs_fold_compiles`, `cpu_ns_fs_fold`, `cpu_calls_fs_fold`, `fs_fold_generic` | [Uniform-value variants](../internals/mesa/draw-state.md#uniform-value-variants): compiles (their bodies count in `fs_body_compiles` too) and their CPU time; draws whose key folds uniforms that ran the program instead (the first frame of a value that is not the program's first, the compile budget spent, or the variant refused) |
 | `texture_renames`, `texture_renamed_bytes` | A write into a texture whose current storage the open frame samples: renamed ([texture rename](../internals/mesa/index.md#cpu-routes)) and the storage bytes taken |
 | `shadow_retires` | Such a write: the texture's shadow given up when the frame samples only the shadow (the write in place; its bytes count against the frame budget but reach no byte counter) |
 | `rename_flush_busy` | Such a write, the frame flushed instead: a queued job or slice owns the texture |

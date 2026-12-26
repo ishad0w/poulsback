@@ -28,7 +28,7 @@ the arithmetic between them.
 The selected Linux EMGD captures show particular emitted profiles (B).
 The [matched source](../sources.md#linux-emgd-18) and
 [fragment-state observations](fragment-state-and-textures.md) identify their
-scope. The project's [varying packet fixture](../../../tests/unit/test_sgx535_varying_packet.c)
+scope. The project's [scene fixture](../../../tests/unit/test_sgx535_scene.c)
 checks its own encoder (S).
 
 ## Linux: compiled inputs reach the fragment PDS program
@@ -36,12 +36,12 @@ checks its own encoder (S).
 A varying's vertex output dimensions and iterator format must agree with its primary-attribute
 allocation. In the project, the PDS setup locates the fragment program and couples the input shape
 with the state and program that consume it. The fixture checks the USE task and iterator words, the
-MTE state words, the section extents and the raw F32 input words.
+MTE state words and the section extents.
 
 The selected Linux capture shows generic coordinates and primary colour following different paths
 (B).
 
-[Project mesh interface](../../../src/raster/sgx535_mesh.h) and
+[Project scene interface](../../../src/raster/sgx535_scene.h) and
 [bounded varying transport](../../internals/compiler/index.md#bounded-fragment-transport)
 
 ## Five different numerical responsibilities
@@ -115,8 +115,8 @@ upward ties. [Literal tie proof](#literal-pack-discriminator)
 The selected Linux source links coordinate dimensionality, format and vertex
 output size (B). It can emit an explicit zero TEXFLOAT value. A coordinate
 format selects a different input from the primary-color iterator's mode.
-The [varying packet fixture](../../../tests/unit/test_sgx535_varying_packet.c)
-checks the driver's linked state, input words, PDS and extents on the host (S).
+The [scene fixture](../../../tests/unit/test_sgx535_scene.c)
+checks the driver's linked state, PDS and extents on the host (S).
 
 Exact scale by 255 followed by nearest-even agrees with exact scale by 255 followed by
 nearest-ties-up for finite binary32 literals in [0, 1]. The tie threshold is `(2*k + 1) / 510` for
