@@ -228,7 +228,9 @@ Most of these lines appear in healthy systems and need no action; where one does
 | Kernel log | `Tunnel Creek: pipe B's PLL does not lock` | This mode cannot be shown over HDMI; choose another one and report it. |
 | Kernel log | `GTT owned by the driver at …` | A Tunnel Creek firmware without a GTT of its own: there is no text console, use ssh. |
 | Kernel log | `Unknown revision of GCT!`, `Unable to read GCT!` | The firmware's display table has a revision the driver does not read; it uses the other firmware tables and the panel's own data. |
-| Kernel log | `VBT signature missing` | The firmware carries no video BIOS table; the driver uses the panel's own data. |
+| Kernel log | `VBT signature missing` | The firmware carries no video BIOS table; the driver uses the panel's own data. Expected on a Tunnel Creek board without a panel. |
+| Kernel log | `No ddc adapter available!` | The panel gave no EDID; the driver uses the firmware's data. Normal on the Q550/C and on a Tunnel Creek board without a panel. |
+| Kernel log | `Found no modes on the lvds, ignoring the LVDS` | No panel was found. Expected on a Tunnel Creek board without one; on a device with a panel, please report it. |
 | Kernel log | `System sleep refused (busy): …` | A client's image was on a display plane at suspend, or the GPU had more than 10 seconds of work queued; the next attempt usually works. |
 
 A line that is not here and starts with `(EE)` or comes with a call trace is worth a report.

@@ -1955,7 +1955,18 @@
  
  	/* XXX Should this validation be moved to intel_opregion.c? */
  	if (dev_priv->opregion.vbt) {
-@@ -560,14 +357,10 @@
+@@ -552,7 +349,9 @@
+ 		}
+ 
+ 		if (!vbt) {
+-			dev_err(dev->dev, "VBT signature missing\n");
++			/* A Tunnel Creek board without a panel has none. */
++			dev_printk(IS_TNC(dev) ? KERN_INFO : KERN_ERR, dev->dev,
++				   "VBT signature missing\n");
+ 			pci_unmap_rom(pdev, bios);
+ 			return -1;
+ 		}
+@@ -560,14 +359,10 @@
  	}
  
  	/* Grab useful general dxefinitions */
@@ -4093,7 +4104,25 @@
  	connector->ddc = i2c_adap;
  
  	/*
-@@ -417,6 +454,9 @@
+@@ -398,7 +435,8 @@
+ 			}
+ 		}
+ 	} else
+-		dev_err(dev->dev, "No ddc adapter available!\n");
++		dev_printk(IS_TNC(dev) ? KERN_INFO : KERN_ERR, dev->dev,
++			   "No ddc adapter available!\n");
+ 	/*
+ 	 * If we didn't get EDID, try geting panel timing
+ 	 * from configuration data
+@@ -412,11 +450,16 @@
+ 
+ 	/* If we still don't have a mode after all that, give up. */
+ 	if (!mode_dev->panel_fixed_mode) {
+-		dev_err(dev->dev, "Found no modes on the lvds, ignoring the LVDS\n");
++		/* As on a Tunnel Creek board without a panel. */
++		dev_printk(IS_TNC(dev) ? KERN_INFO : KERN_ERR, dev->dev,
++			   "Found no modes on the lvds, ignoring the LVDS\n");
+ 		goto err_unlock;
  	}
  
  out:

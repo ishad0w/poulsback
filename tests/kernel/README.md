@@ -77,7 +77,8 @@ These need a staged kernel build or the locked Linux source:
   and without a panel mode, its LVDSBLC_B backlight bus deleted on the error path
   with no pointer left for the unload's delete, and what either chip's init and the VBT parse
   allocated freed once by the unload and the encoder's and the connector's destroy.
-  Tunnel Creek's takes the EDID from the GPIO bus alone (HW-TNC-002).
+  Tunnel Creek's takes the EDID from the GPIO bus alone (HW-TNC-002), and a missing VBT, EDID
+  or panel mode is an error in the log on every other chip and information there.
   [test_sdvo_init.c](test_sdvo_init.c) fails each step of the SDVO encoder's init in turn on a
   device with every output: no connector of the freed encoder, allocation or DDC adapter stays,
   and another encoder's connector does. Its HDMI detection, polled on Tunnel Creek alone,

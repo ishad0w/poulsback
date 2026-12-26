@@ -951,6 +951,7 @@ def run(linux_source, output, i386=False, flavors=FLAVORS):
         "\n".join(
             (
                 lvds_init_priv.group(0),
+                function((stage / "intel_bios.c").read_text(), "psb_intel_init_bios"),
                 function((stage / "intel_bios.c").read_text(), "psb_intel_destroy_bios"),
                 function(gma_display_source, "gma_encoder_destroy"),
                 item(gma_display_source, "const struct drm_encoder_funcs ", "gma_encoder_funcs"),
