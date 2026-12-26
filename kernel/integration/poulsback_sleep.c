@@ -215,8 +215,8 @@ static int poulsback_sleep_refuse_source(struct drm_device *dev, int ret)
 	if (ret == -EOPNOTSUPP)
 		return poulsback_sleep_refuse(
 			dev, ret, "board",
-			"this Oak Trail board's power ports or memory layout do not "
-			"allow it (see the load's log)");
+			"the driver does not support it on this board (on Oak "
+			"Trail the load's log says why)");
 	return poulsback_sleep_refuse(dev, ret, "held",
 				      "the GPU was lost or keeps resources after an earlier error; "
 				      "a reboot restores sleep");
@@ -277,13 +277,16 @@ int gma_system_prepare(struct device *device)
 	bool island_unknown;
 	int ret;
 
+	/* The board first: where no state is supported, another one is no advice. */
+	ret = poulsback_sleep_source(dev);
+	if (ret == -EOPNOTSUPP)
+		return poulsback_sleep_refuse_source(dev, ret);
 	/* Hibernation's prepare runs with no suspend target (PM_SUSPEND_ON). */
 	if (pm_suspend_target_state != PM_SUSPEND_MEM && pm_suspend_target_state != PM_SUSPEND_ON)
 		return poulsback_sleep_refuse(
 			dev, -EOPNOTSUPP,
 			pm_suspend_target_state == PM_SUSPEND_TO_IDLE ? "s2idle" : "state",
 			"only deep sleep (S3, mem_sleep \"deep\") and hibernation are supported");
-	ret = poulsback_sleep_source(dev);
 	if (ret)
 		return poulsback_sleep_refuse_source(dev, ret);
 	gma_quiesce_display(dev);

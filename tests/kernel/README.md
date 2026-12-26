@@ -77,6 +77,7 @@ These need a staged kernel build or the locked Linux source:
   and without a panel mode, its LVDSBLC_B backlight bus deleted on the error path
   with no pointer left for the unload's delete, and what either chip's init and the VBT parse
   allocated freed once by the unload and the encoder's and the connector's destroy.
+  Tunnel Creek's takes the EDID from the GPIO bus alone (HW-TNC-002).
   [test_sdvo_init.c](test_sdvo_init.c) fails each step of the SDVO encoder's init in turn on a
   device with every output: no connector of the freed encoder, allocation or DDC adapter stays,
   and another encoder's connector does. On 6.1 its VGA detection reads no EDID in a poll that
@@ -97,10 +98,13 @@ These need a staged kernel build or the locked Linux source:
   chip), display access
   ([test_sleep_display_access.c](test_sleep_display_access.c)), unload and shutdown
   ([test_sleep_unwind.c](test_sleep_unwind.c)), opregion
-  ([test_sleep_opregion.c](test_sleep_opregion.c)), Oak Trail power and sleep
+  ([test_sleep_opregion.c](test_sleep_opregion.c); on Tunnel Creek ASLE stays off), Oak Trail power and sleep
   ([test_oaktrail_system_sleep.c](test_oaktrail_system_sleep.c): also the islands from load to
   unload and the panel's backlight switch), lit-pipe
-  ([test_psb_sleep_blank.c](test_psb_sleep_blank.c)), GMBUS ([test_gmbus.c](test_gmbus.c):
+  ([test_psb_sleep_blank.c](test_psb_sleep_blank.c)),
+  Tunnel Creek's own display code ([test_tunnel_creek.c](test_tunnel_creek.c): the FIFO setup, the
+  LVDS port word, the table of hooks),
+  GMBUS ([test_gmbus.c](test_gmbus.c):
   messages of any length, zero included, and the adapters' teardown), ACPI backlight
   ([test_acpi_backlight.c](test_acpi_backlight.c): the panel's choice, its range and first level,
   the device's end, its level read and set, the firmware's power switch) and Poulsbo backlight

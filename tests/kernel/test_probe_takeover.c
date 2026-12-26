@@ -28,6 +28,7 @@ typedef unsigned long kernel_ulong_t;
 typedef uint64_t resource_size_t;
 #define __iomem
 #define __maybe_unused __attribute__((unused))
+#define PCI_VENDOR_ID_INTEL 0x8086
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define ENODEV 19
 #define ENOENT 2
@@ -103,6 +104,7 @@ enum event {
     E_ACPI_REGISTER_BL,
     E_ACPI_BL_INIT,
     E_WARN,
+    E_ERR,
     E_INFO,
     E_ASLE,
     E_DEVM_ACTION,
@@ -247,6 +249,7 @@ struct drm_psb_private {
     bool backlight_enabled, backlight_uncontrolled, taken_over, modeset;
     int backlight_level;
     struct drm_fb_helper *fb_helper;
+    struct page *tnc_gtt_table;
 };
 static struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 {
@@ -558,6 +561,12 @@ static inline void drm_framebuffer_put(struct drm_framebuffer *fb)
     assert(fb == &fx_fb && fb->live && !fb->id);
     fb->live = false;
 }
+__attribute__((format(printf, 2, 3))) static void drm_err(struct drm_device *dev, const char *fmt,
+                                                          ...)
+{
+    assert(dev == &fx_priv.dev && fmt);
+    fx_hit(E_ERR, 0);
+}
 #if LINUX_SERIES >= 606
 /* The DRM client core and fb helper around fbdev.c's client: one client, listed from
  * its registration to its unregistering, one framebuffer device, whose last user's
@@ -623,11 +632,6 @@ static void kfree(const void *ptr)
     assert(ptr == &fx_fb_helper && fx_helper_live && !fx_priv.dev.fb_helper);
     assert(!fx_helper_prepared && !fx_client_live && !fx_client && !fx_fb.live);
     fx_helper_live = false;
-}
-__attribute__((format(printf, 2, 3))) static void drm_err(struct drm_device *dev, const char *fmt,
-                                                          ...)
-{
-    assert(dev == &fx_priv.dev && fmt);
 }
 static void drm_fb_helper_prepare(struct drm_device *dev, struct drm_fb_helper *helper, int bpp,
                                   const struct drm_fb_helper_funcs *funcs)
@@ -1174,6 +1178,7 @@ static void identity_gate_refusals(void)
     fx_core_revision = 0x00010205U;
     assert(fx_probe() == -EOPNOTSUPP);
     assert(fx_count(E_READ_CORE_ID) == 1 && fx_count(E_READ_CORE_REVISION) == 1);
+    assert(!fx_count(E_ERR));
     fx_assert_kept_console();
 }
 

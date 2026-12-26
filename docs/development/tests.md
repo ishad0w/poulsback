@@ -270,7 +270,10 @@ Run this in an i386 build environment. Strict and UBSAN cases check:
 - unchanged unused capacity;
 - scratch/stolen separation;
 - overflow and undersized mappings;
-- PCI/map failures.
+- PCI/map failures;
+- Tunnel Creek's driver-owned table for a zero root (HW-TNC-005): the fill before the root,
+  refusals before any write, a root that does not stick, no stolen memory, the firmware's words
+  restored before the free, and other IDs unchanged.
 
 The system-sleep cases cover:
 
@@ -311,7 +314,10 @@ The Oak Trail fixture runs the sleep bodies of `poulsback_chip_power.c` and the 
 - every register of pipe A, its panel and its palette back after the island lost them all, in the
   order PLL, mode, pipe, plane, surface;
 - the bounded island and panel waits;
-- all-ones status as unknown and no second graphics cut.
+- all-ones status as unknown and no second graphics cut;
+- Tunnel Creek's fuse clock (HW-TNC-003), LVDS port word over firmware words, sync polarities and
+  panel depths, the unlock and power-down writes around each panel power target (HW-TNC-006), its
+  arbitration (HW-TNC-007).
 
 The same fixture extracts the production typed geometry check and exercises 1024×600, 1360×768,
 1366×768 and 1600×768 modes, including different valid padded pitches and the 128-byte-aligned row
@@ -347,7 +353,8 @@ The same command also runs:
   holds the device;
 - ASLE publication, teardown and backlight requests;
 - the stop of pipes that a power cut left lit;
-- Poulsbo's LVDS init with and without a panel mode, and Oak Trail's over its DDC buses;
+- Poulsbo's LVDS init with and without a panel mode, Oak Trail's over its DDC buses
+  and Tunnel Creek's over the GPIO bus alone;
 - the SDVO encoder's init with each of its steps failing in turn, and its VGA detection;
 - the takeover of the firmware framebuffer, only after the SGX identity gate.
 
@@ -451,7 +458,8 @@ two lines shorter centres within the total.
 
 Strict and UBSAN logs must be byte-identical to
 [`display-modeset.golden`](../../tests/kernel/display-modeset.golden); `--update-golden` rewrites
-it, and a changed golden is a reviewed hardware change with its prediction.
+it, and a changed golden is a reviewed hardware change with its prediction. Tunnel Creek's
+(`4108`) branches never run in the recorded sequences: `IS_TNC` is 0 and their helpers fail if reached, so the golden stays the other IDs' sequence.
 
 Both fixtures take the locked source of any [kernel series](building.md#kernel-series) as
 `--linux-source`. The golden is one for all series:

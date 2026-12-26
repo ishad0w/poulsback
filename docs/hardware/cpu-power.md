@@ -535,6 +535,6 @@ lowest frequency (319535, 325310).
 
 ### Atom E6xx (Tunnel Creek)
 
-This section is inference. These CPUs share the model number `26H`. We have no E6xx datasheet and no
-E6xx board. The same table checks apply, so the voltage controls work only where the BIOS table and
-factory values agree as above.
+This section is inference: the voltage controls have not been tested on an E6xx. These CPUs share the
+model number `26H`, and we have no E6xx datasheet. The same table checks apply, so the voltage
+controls work only where the BIOS table and factory values agree as above.

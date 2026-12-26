@@ -29,6 +29,7 @@ PROBE_TAKEOVER_FIXTURE = ROOT / "tests/kernel/test_probe_takeover.c"
 GMBUS_FIXTURE = ROOT / "tests/kernel/test_gmbus.c"
 ACPI_BACKLIGHT_FIXTURE = ROOT / "tests/kernel/test_acpi_backlight.c"
 VBT_BACKLIGHT_FIXTURE = ROOT / "tests/kernel/test_vbt_backlight.c"
+TUNNEL_CREEK_FIXTURE = ROOT / "tests/kernel/test_tunnel_creek.c"
 DISPLAY_SOURCE = ROOT / "kernel/display/poulsback_display_psb_source.c"
 GATE_SOURCE = ROOT / "kernel/display/poulsback_display_gate.c"
 SLEEP_SOURCE = ROOT / "kernel/integration/poulsback_sleep.c"
@@ -40,6 +41,7 @@ IRQ_SOURCE = ROOT / "kernel/integration/poulsback_irq.c"
 IRQ_HEADER = ROOT / "kernel/integration/poulsback_irq.h"
 ENGINE_POWER_SOURCE = ROOT / "kernel/integration/poulsback_engine_power.c"
 CHIP_POWER_SOURCE = ROOT / "kernel/integration/poulsback_chip_power.c"
+TUNNEL_CREEK_SOURCE = ROOT / "kernel/integration/poulsback_tunnel_creek.c"
 # The project files whose functions the fixtures extract; every other function is the patched gma500's.
 PROJECT_SOURCES = (
     DISPLAY_SOURCE,
@@ -53,6 +55,8 @@ PROJECT_SOURCES = (
     IRQ_HEADER,
     ENGINE_POWER_SOURCE,
     CHIP_POWER_SOURCE,
+    TUNNEL_CREEK_SOURCE,
+    TUNNEL_CREEK_SOURCE.with_suffix(".h"),
 )
 # Each fixture is built and run once with each flavor's flags.
 FLAVORS = {"strict": [], "ubsan": ["-fsanitize=undefined", "-fno-sanitize-recover=all"]}
@@ -74,7 +78,7 @@ def function(text, name):
     """The one complete definition of function NAME in the pinned C source profile."""
     return item(
         text,
-        r"(?:static )?(?:inline )?(?:(?:void|int|uint32_t|u32|bool|irqreturn_t|enum drm_connector_status)\s+|struct \w+ \*)"
+        r"(?:static )?(?:inline )?(?:(?:void|int|unsigned int|uint32_t|u32|bool|irqreturn_t|enum drm_connector_status)\s+|struct \w+ \*)"
         + name
         + r"\([^;]*?\)\n\{",
         "function " + name,
@@ -254,7 +258,21 @@ def write_oaktrail_pm_fixture(stage, output):
         )
     )
     (output / "oaktrail-lvds-power.current.inc").write_text(
-        function((stage / "oaktrail_lvds.c").read_text(), "oaktrail_lvds_set_power")
+        "\n".join(
+            function((stage / "oaktrail_lvds.c").read_text(), name)
+            for name in ("oaktrail_panel_target", "oaktrail_lvds_set_power")
+        )
+    )
+    tunnel_creek = TUNNEL_CREEK_SOURCE.read_text()
+    unlock = re.findall(
+        r"(?m)^#define TNC_PANEL_UNLOCK[^\n]+", TUNNEL_CREEK_SOURCE.with_suffix(".h").read_text()
+    )
+    if len(unlock) != 1:
+        raise ValueError("Missing the panel's unlock word")
+    (output / "tnc-chip.current.inc").write_text(
+        "\n".join(
+            unlock + [function(tunnel_creek, name) for name in ("tnc_chip_setup", "tnc_lvds_port")]
+        )
     )
     bases = re.findall(r"(?m)^#define Q550_(?:APM|OSPM)_BASE[^\n]+", chip_power)
     if len(bases) != 2:
@@ -262,6 +280,33 @@ def write_oaktrail_pm_fixture(stage, output):
     (output / "oaktrail-bases.current.inc").write_text("\n".join(bases) + "\n")
     shutil.copyfile(stage / "psb_intel_reg.h", output / "psb_intel_reg.h")
     shutil.copyfile(OAKTRAIL_PM_FIXTURE, output / "test-oaktrail-pm.c")
+
+
+def write_tunnel_creek_fixture(stage, output):
+    """Tunnel Creek's own display bodies and its table of hooks, for test_tunnel_creek.c."""
+    source = TUNNEL_CREEK_SOURCE.read_text()
+    texts = (TUNNEL_CREEK_SOURCE.with_suffix(".h").read_text(), source)
+    offsets = re.findall(r"(?m)^#define MRST_SGX_OFFSET[^\n]+", (stage / "psb_drv.h").read_text())
+    if len(offsets) != 1:
+        raise ValueError("Missing Oak Trail's SGX offset")
+    bodies = (
+        "tnc_dsparb",
+        "tnc_fifo",
+        "tnc_lvds_port",
+        "tnc_lvds_bpc",
+        "tnc_lvds_prepare",
+        "tnc_output_init",
+    )
+    (output / "tunnel-creek.current.inc").write_text(
+        "\n".join(
+            offsets
+            + [line for text in texts for line in re.findall(r"(?m)^#define TNC_[^\n]+", text)]
+        )
+        + "\n"
+        + "\n".join(function(source, name) for name in bodies)
+        + item(source, r"const struct psb_ops tnc_chip_ops = ", TUNNEL_CREEK_SOURCE.name)
+    )
+    (output / "test-tunnel-creek.c").write_bytes(TUNNEL_CREEK_FIXTURE.read_bytes())
 
 
 def write_psb_blank_fixture(stage, output):
@@ -334,6 +379,7 @@ def write_probe_takeover_fixture(stage, output, own_console):
             "psb_drv.h",
             (
                 "IS_MRST",
+                "IS_TNC",
                 "PSB_VDC_OFFSET",
                 "PSB_VDC_SIZE",
                 "PSB_SGX_SIZE",
@@ -469,6 +515,7 @@ def run(linux_source, output, i386=False, flavors=FLAVORS):
         GMBUS_FIXTURE,
         ACPI_BACKLIGHT_FIXTURE,
         VBT_BACKLIGHT_FIXTURE,
+        TUNNEL_CREEK_FIXTURE,
         *PROJECT_SOURCES,
         display_header,
         ROOT / "kernel/display/poulsback_display_psb_source.h",
@@ -497,6 +544,28 @@ def run(linux_source, output, i386=False, flavors=FLAVORS):
     # are replaced by the fixture's explicit RAM/PCI/I/O boundary.
     (output / "gtt.current.inc").write_text(without_includes(gtt))
     (output / "gtt-struct.current.inc").write_text(structure.group(0) + "\n")
+    tnc = re.findall(r"(?m)^#define IS_TNC\(drm\)[^\n]+", (stage / "psb_drv.h").read_text())
+    if len(tnc) != 1:
+        raise ValueError("Missing Tunnel Creek identity")
+    (output / "chip-tnc.current.inc").write_text(tnc[0] + "\n")
+    tunnel_creek = TUNNEL_CREEK_SOURCE.read_text()
+    limit = re.findall(r"(?m)^#define TNC_GTT_MAX_PAGES[^\n]+", tunnel_creek)
+    if len(limit) != 1:
+        raise ValueError("Missing the owned table's limit")
+    (output / "tnc-gtt.current.inc").write_text(
+        "\n".join(
+            limit
+            + [
+                function(tunnel_creek, name)
+                for name in (
+                    "tnc_gtt_firmware_root",
+                    "tnc_gtt_free",
+                    "tnc_gtt_own",
+                    "tnc_gtt_disown",
+                )
+            ]
+        )
+    )
     (output / "gem-stolen.current.inc").write_text(function(gem, "psb_gem_mm_populate_stolen"))
     (output / "gem-init.current.inc").write_text(function(gem, "psb_gem_mm_init"))
     (output / "sleep-pci-defines.current.inc").write_text(
@@ -885,6 +954,7 @@ def run(linux_source, output, i386=False, flavors=FLAVORS):
     write_sdvo_init_fixture(stage, output)
     write_oaktrail_pm_fixture(stage, output)
     write_psb_blank_fixture(stage, output)
+    write_tunnel_creek_fixture(stage, output)
     write_probe_takeover_fixture(stage, output, own_console)
     gmbus_source = (stage / "intel_gmbus.c").read_text()
     (output / "gmbus-registers.current.inc").write_text(
@@ -1095,6 +1165,7 @@ def run(linux_source, output, i386=False, flavors=FLAVORS):
             "gmbus",
             "acpi-backlight",
             "vbt-backlight",
+            "tunnel-creek",
         ):
             fixture_binary = output / f"sleep-{fixture}-{flavor}"
             children.append(

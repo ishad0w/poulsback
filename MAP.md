@@ -54,7 +54,7 @@ owns that contract, and you update it in the same commit.
 | Memory bandwidth sharing, video decode under load (MSVDX bit 26) | [Shared memory bus](docs/hardware/memory-bus.md) |
 | Scanout, planes, timing and power | [Display hardware](docs/hardware/display.md) |
 | CPU power controls: external PROCHOT# and P-state voltages, `kernel/cpu/`, `packaging/files/cpu-power-control/` | [CPU power controls](docs/hardware/cpu-power.md) |
-| Platform scope and chipset profiles | [Poulsbo and Oak Trail](docs/hardware/platforms.md), [devices](docs/devices/index.md) |
+| Platform scope and chipset profiles | [Platforms](docs/hardware/platforms.md), [devices](docs/devices/index.md) |
 
 ## Hardware evidence
 

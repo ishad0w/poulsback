@@ -803,14 +803,15 @@ __attribute__((target("sse2"))) static void *read_wc(void *dst, const void *src,
 }
 
 /* The Atom Z5xx beside GMA 500 reads WC memory slowly with the `rep movs` that consumers copy with,
- * so a read-only map of a derived image takes a snapshot there. The CPUs beside GMA 600 read it as
- * fast as read_wc does, and a snapshot would only add a pass. */
+ * so a read-only map of a derived image takes a snapshot there. The Atom Z670 beside GMA 600
+ * reads it as fast as read_wc does, and a snapshot would only add a pass; the Atom E6xx is taken to do
+ * the same. */
 static bool gma500(const struct pb_va_driver *drv)
 {
     return drv->info.chip_id == 0x8108u || drv->info.chip_id == 0x8109u;
 }
 
-/* A staged read's copy is itself the snapshot, on both chips. */
+/* A staged read's copy is itself the snapshot, on every chip. */
 static bool snapshot_reads(const struct pb_va_driver *drv)
 {
     return gma500(drv) || drv->read_2d;

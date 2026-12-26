@@ -25,7 +25,7 @@ int psb_intel_atomic_check(struct drm_device *dev, struct drm_atomic_state *stat
 int psb_intel_atomic_commit(struct drm_device *dev, struct drm_atomic_state *state, bool nonblock);
 /* At load: the pipes that no output uses go off. */
 void psb_intel_disable_unused(struct drm_device *dev);
-/* Of both chips' pipes: Oak Trail's have the same pixel counter. */
+/* Of every chip's pipes: Oak Trail's and Tunnel Creek's have Poulsbo's pixel counter. */
 bool psb_intel_crtc_get_scanout_position(struct drm_crtc *crtc, bool in_vblank_irq, int *vpos,
 					 int *hpos, ktime_t *stime, ktime_t *etime,
 					 const struct drm_display_mode *mode);

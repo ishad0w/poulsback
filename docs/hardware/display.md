@@ -188,10 +188,10 @@ The colour controls and the selected defaults, with hue zero:
 | OCLRC0 | Signed brightness 7:0; contrast 26:18 (unity `0x40`, max `0x1ff`) | `0x010c00fb` | `0x01000000` |
 | OCLRC1 | Saturation 9:0 (unity `0x80`, max `0x3ff`) | `0x91` | `0x80` |
 
-For XRGB8888, on both chips, the [project encoder](../../kernel/display/poulsback_overlay_regs.c)
-uses OCMD format `0x400`, bypasses colour conversion and uses neutral colour
-controls. It uses equal luma and chroma sizes and a four-byte fetch count
-per pixel.
+For XRGB8888, on Poulsbo and Oak Trail, the [project
+encoder](../../kernel/display/poulsback_overlay_regs.c) uses OCMD format `0x400`, bypasses colour
+conversion and uses neutral colour controls. It uses equal luma and chroma sizes and a four-byte
+fetch count per pixel.
 
 XRGB8888 showed the expected colours on Poulsbo VGA.
 

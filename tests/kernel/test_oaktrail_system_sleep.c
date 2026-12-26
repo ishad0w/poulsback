@@ -38,10 +38,12 @@ typedef uint8_t u8;
 #define PCI_VENDOR_ID_INTEL 0x8086
 #define PCI_DEVFN(slot, function) (((slot) << 3) | (function))
 #define POULSBACK_ERRSITE(error) (error)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define FIELD(reg) mmio[(reg) / sizeof(u32)]
 #define BACKLIGHT_ON_EVENT 0xffff0000U
 #define BACKLIGHT_OFF_EVENT 0xffff0004U
 #define IS_MRST(dev) ((void)(dev), true)
+#define IS_TNC(dev) ((void)(dev), gfx.device == 0x4108)
 #define VIDEO (PSB_PWRGT_VID_DEC_MASK | PSB_PWRGT_VID_ENC_MASK)
 #define APM_ISLANDS (PSB_PWRGT_GFX_MASK | VIDEO)
 
@@ -78,6 +80,8 @@ struct drm_psb_private {
     bool iLVDS_enable, is_lvds_on;
     struct mutex poulsback_island_lock;
     const struct psb_ops *ops;
+    unsigned int core_freq;
+    const void *regmap;
 };
 
 static struct drm_psb_private owner;
@@ -101,7 +105,8 @@ static u32 mmio[0x80000 / sizeof(u32)], order[512];
 static unsigned int steps;
 static bool model_unknown;
 static struct {
-    u32 apm_base, ospm_base, selector;
+    u32 apm_base, ospm_base, selector, fuse;
+    unsigned int bios_calls;
     u32 apm_cmd, apm_status, ospm_cmd, ospm_status;
     unsigned int config_ops, port_reads, port_writes, clock_writes, panel_steps, infos, warns;
     /* the SGX registers the island power-up writes and its posted read */
@@ -194,6 +199,9 @@ static int pci_read_config_dword(struct pci_dev *pci, unsigned int offset, u32 *
         break;
     case 0xd0047800U:
         *value = model.ospm_base;
+        break;
+    case 0xd08109f0U:
+        *value = model.fuse;
         break;
     default:
         CHECK(false);
@@ -352,6 +360,19 @@ static void poulsback_hdmi_pipe_stop(struct drm_device *dev)
         FIELD(PIPEBCONF) &= ~PIPEBCONF_ENABLE;
 }
 
+/* Tunnel Creek's setup: its regmap's identity and the BIOS readers, counted. */
+static const int oaktrail_regmap[1];
+static void psb_intel_opregion_init(struct drm_device *dev)
+{
+    CHECK(dev == &owner.dev);
+    model.bios_calls++;
+}
+static void psb_intel_init_bios(struct drm_device *dev)
+{
+    CHECK(dev == &owner.dev);
+    model.bios_calls++;
+}
+
 #define PSB_RVDC32(reg) vdc_read(dev_priv, (reg))
 #define PSB_WVDC32(value, reg) vdc_write(dev_priv, (value), (reg))
 #define PSB_RSGX32(reg) sgx_read(dev_priv, (reg))
@@ -375,6 +396,14 @@ static void poulsback_hdmi_teardown(struct drm_device *dev)
 #define gma_intel_teardown_gmbus poulsback_hdmi_teardown
 #define dev_warn(device, ...) drm_warn(&owner.dev, __VA_ARGS__)
 #include "oaktrail-pm.current.inc"
+#define DRM_MODE_FLAG_PHSYNC (1U << 0)
+#define DRM_MODE_FLAG_NHSYNC (1U << 1)
+#define DRM_MODE_FLAG_PVSYNC (1U << 2)
+#define DRM_MODE_FLAG_NVSYNC (1U << 3)
+/* Upstream's (1 << 31) shifts into the sign bit, which UBSAN flags on the host. */
+#undef LVDS_PORT_EN
+#define LVDS_PORT_EN (1U << 31)
+#include "tnc-chip.current.inc"
 
 /* oaktrail_lvds.c's DPMS power step over the same panel model. */
 struct gma_encoder;
@@ -391,8 +420,8 @@ static void gma_power_end(struct drm_device *dev)
 {
     CHECK(dev == &owner.dev);
 }
-#define REG_READ(reg) PSB_RVDC32(reg)
-#define REG_WRITE(reg, value) PSB_WVDC32((value), (reg))
+#define REG_READ(reg) vdc_read(to_drm_psb_private(dev), (reg))
+#define REG_WRITE(reg, value) vdc_write(to_drm_psb_private(dev), (value), (reg))
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter" /* the encoder, as in Linux */
 #include "oaktrail-lvds-power.current.inc"
@@ -1066,11 +1095,102 @@ static void lvds_set_power(void)
     oaktrail_lvds_set_power(&owner.dev, NULL, false);
     CHECK(!owner.is_lvds_on && !model.backlight_lit);
     model.stall_panel = false;
+    /* HW-TNC-006: on 4108 each power-target write comes after the unlock word
+     * and before power down on reset, three PP_CONTROL writes in a row. */
+    for (int on = 1; on >= 0; on--) {
+        reset(false);
+        gfx.device = 0x4108;
+        owner.ops = &lvds_ops;
+        oaktrail_lvds_set_power(&owner.dev, NULL, on);
+        CHECK(owner.is_lvds_on == on && model.backlight_lit == on);
+        unsigned int first = on ? 0 : 1; /* off: the backlight goes off first */
+        CHECK(order[first] == PP_CONTROL && order[first + 1] == PP_CONTROL &&
+              order[first + 2] == PP_CONTROL);
+        CHECK(FIELD(PP_CONTROL) ==
+              (TNC_PANEL_UNLOCK | (on ? POWER_TARGET_ON : 0) | POWER_DOWN_ON_RESET));
+    }
     owner.ops = NULL;
+}
+
+/* HW-TNC-003: Tunnel Creek's core clock comes from the fuse word's SKU, read
+ * over the host bridge's message port alone (unit 0x81, register 9, all byte
+ * lanes); an unsourced SKU or a config error refuses before any other setup. */
+static void tnc_fuse_core_clock(void)
+{
+    static const struct {
+        u32 fuse;
+        int ret;
+        unsigned int mhz;
+    } cases[] = {
+        {0x00300000U, 0, 200},     {0x00001000U, 0, 100},     {0x00702000U, 0, 166},
+        {0x00003000U, -ENODEV, 0}, {0x00004000U, -ENODEV, 0}, {0x00777000U, -ENODEV, 0},
+    };
+    unsigned int i;
+    for (i = 0; i <= ARRAY_SIZE(cases); i++) {
+        reset(false);
+        gfx.device = 0x4108;
+        host_bridge.device = 0x4114;
+        model.fuse = i < ARRAY_SIZE(cases) ? cases[i].fuse : 0;
+        model.config_error = i == ARRAY_SIZE(cases);
+        model.bios_calls = 0;
+        CHECK(tnc_chip_setup(&owner.dev) == (i < ARRAY_SIZE(cases) ? cases[i].ret : -EIO));
+        CHECK(model.selector == 0xd08109f0U && !model.cfg_locked);
+        CHECK(model.config_ops == (i < ARRAY_SIZE(cases) ? 2U : 1U));
+        CHECK(!steps && !model.port_reads && !model.port_writes && !model.clock_writes);
+        if (i < ARRAY_SIZE(cases) && !cases[i].ret) {
+            CHECK(owner.core_freq == cases[i].mhz);
+            CHECK(owner.regmap == oaktrail_regmap && model.bios_calls == 2 && model.infos == 1);
+        } else {
+            CHECK(!owner.core_freq && !owner.regmap && !model.bios_calls && !model.infos);
+        }
+    }
+    /* Only on a Tunnel Creek host bridge (4114, the ULP parts' 4115): any other refuses
+     * before the message port is written. */
+    static const struct {
+        u16 vendor, device;
+        int ret;
+    } bridges[] = {{0x8086, 0x4115, 0}, {0x8086, 0x4110, -ENODEV}, {0x1022, 0x4114, -ENODEV}};
+    for (i = 0; i < ARRAY_SIZE(bridges); i++) {
+        reset(false);
+        gfx.device = 0x4108;
+        host_bridge.vendor = bridges[i].vendor;
+        host_bridge.device = bridges[i].device;
+        model.fuse = 0x00300000U;
+        model.bios_calls = 0;
+        CHECK(tnc_chip_setup(&owner.dev) == bridges[i].ret);
+        CHECK(model.config_ops == (bridges[i].ret ? 0U : 2U) && !model.cfg_locked);
+    }
+}
+
+/* HW-TNC-006: the port word: the firmware's bits in
+ * 0x3e007803 (pipe B select dropped), port, A pairs, SPWG order, a
+ * polarity bit per active-low sync, no border bit, 18 bits dithered unless the
+ * panel reports 8 bits per colour (A3 pair; the firmware's dither bit kept). */
+static void tnc_lvds_port_word(void)
+{
+    static const struct {
+        u32 firmware, flags;
+        unsigned int bpc;
+        u32 port;
+    } cases[] = {
+        {0, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC, 0, 0x83300300U},
+        {0, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC, 6, 0x83300300U},
+        {0xffffffffU, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC, 0, 0xbf307b03U},
+        {LVDS_PIPEB_SELECT, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC, 0, 0x83000300U},
+        {0, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC, 8, 0x812003c0U},
+        {MRST_PANEL_8TO6_DITHER_ENABLE, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC, 8,
+         0x833003c0U},
+        {0, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_PVSYNC, 0, 0x83100300U},
+    };
+    unsigned int i;
+    for (i = 0; i < ARRAY_SIZE(cases); i++)
+        CHECK(tnc_lvds_port(cases[i].firmware, cases[i].flags, cases[i].bpc) == cases[i].port);
 }
 
 int main(void)
 {
+    tnc_fuse_core_clock();
+    tnc_lvds_port_word();
     admission();
     memory_layout();
     ports_before_sleep();

@@ -189,8 +189,9 @@ mode set:
 - on Oak Trail's HDMI pipe, a unit [held](#unit-held-after-a-failed-reset) in that mode set's reset.
   Its clocks are refused at the check ([mode limits](#mode-limits)).
 
-On Oak Trail's other outputs a PLL miss is only logged (`Failed to find proper PLL settings`) and the
-mode set goes on.
+On Oak Trail's other outputs and Tunnel Creek's pipe A a clock that the PLL's divisors only come near is logged
+(`Failed to find proper PLL settings`) and shown with the nearest ones; without any divisors the mode
+set fails and the pipe stays off.
 
 The commit completes and `ACTIVE` reads 1, but the pipe and its panel stay off. Until a mode set
 succeeds:
@@ -249,7 +250,9 @@ Refusals:
 
 ### Cursor memory
 
-Each CRTC owns 4 stolen pages of cursor memory, allocated at load on both chips.
+Each CRTC owns 4 stolen pages of cursor memory, allocated at load. With Tunnel Creek's
+driver-owned GTT there is no stolen memory, so no cursor memory either, and every cursor image is
+refused (`ENOMEM`; clients draw the cursor themselves) ([HW-TNC-005](../../hardware/platforms.md#hw-tnc-005)).
 
 - The console's stolen backing follows them (at 32 KiB with two CRTCs, on Oak Trail as on
   Poulsbo). A console that fits stolen memory but not beside them gets no buffer; from Linux 7.3
@@ -390,7 +393,8 @@ CRTC callback runs. A pipe qualifies when some output's encoder can drive it (it
 
 - the panel's pipe, B on Poulsbo and A on Oak Trail;
 - Poulsbo's pipe A through the SDVO VGA encoder;
-- Oak Trail's pipe B while the HDMI function is bound.
+- Oak Trail's pipe B while the HDMI function is bound;
+- Tunnel Creek's pipe A through its LVDS port.
 
 The check also:
 
@@ -1285,9 +1289,10 @@ such a pipe for every caller.
 they are:
 
 - `DSPARB`, `DSPFW1`-`DSPFW6` and `DSPCHICKENBIT` (gma500's `psb_intel_reg.h`, saved and restored
-  on both chips). At the end of `gma_crtc_dpms` (Poulsbo), `poulsback_display_psb_fifo` writes
+  on Poulsbo and Oak Trail). At the end of `gma_crtc_dpms` (Poulsbo), `poulsback_display_psb_fifo` writes
   EMGD's `DSPARB` `0x1D9C` ([HW-OVL-007](../../re/register.md#display-overlay)). On Oak Trail
-  `oaktrail_crtc_dpms` writes the split and watermarks.
+  `oaktrail_crtc_dpms` writes the split and watermarks. Tunnel Creek gets words of its own
+  ([HW-TNC-007](../../hardware/platforms.md#hw-tnc-007)).
 - Then Poulsbo's 945-class arbitration words:
 
     | Register | Offset |
@@ -1320,11 +1325,11 @@ current users (this read not counted), GEM bindings and owners.
 - The interrupt code's write-backs leave that bit alone (it raises no interrupt).
 - On an unheld pipe a set bit records an underrun since the last clearing read or pipe enable; on
   a held pipe it may predate the last read.
-- On both chips the DPMS on of a stopped pipe clears it (`gma_crtc_dpms` on Poulsbo,
-  `oaktrail_crtc_dpms` under the same lock on Oak Trail).
+- On every chip the DPMS on of a stopped pipe clears it (`gma_crtc_dpms` on Poulsbo,
+  `oaktrail_crtc_dpms` under the same lock on Oak Trail and Tunnel Creek).
 
-On Oak Trail the file also prints `DSPSIZE`, `DSPLINOFF` and whether the plane is turned
-(`rotate180`).
+On Oak Trail and Tunnel Creek the file also prints `DSPSIZE`, `DSPLINOFF` and whether the plane is
+turned (`rotate180`).
 
 ### Pipe timing files
 
@@ -1412,7 +1417,8 @@ How the copy stays safe:
 ### Plane rotation
 
 Pipe A's primary plane on Oak Trail has the standard `rotation` property with `rotate-0` and
-`rotate-180`; Poulsbo's planes and pipe B have none (EMGD's Poulsbo path never sets the bit). The
+`rotate-180`; Poulsbo's planes and pipe B have none (EMGD's Poulsbo path never sets the bit), nor
+have Tunnel Creek's. The
 atomic check admits 180 degrees only for a typed framebuffer.
 
 - A store that turns the plane writes `DSPLINOFF` at the last visible pixel, `DSPSURF` at the
@@ -1442,7 +1448,9 @@ messages and an initramfs passphrase prompt. Nothing before the takeover writes 
 plane.
 
 The GTT's own takeover points every entry at the scratch page and then maps stolen memory
-again from entry 0, and an unwind restores the GTT control words. An unwind before the takeover
+again from entry 0, and an unwind restores the GTT control words. A table that the driver owns on
+Tunnel Creek has no stolen memory to map, and when its root does not stick the words and the table stay
+([HW-TNC-005](../../hardware/platforms.md#hw-tnc-005)). An unwind before the takeover
 keeps the scratch page for the boot, since the firmware's console may still write through entries
 that name it.
 
@@ -1458,7 +1466,7 @@ The firmware's image survives only where the firmware mapped stolen memory from 
 
 The LVDS panel's power sequencer keeps the firmware's delays (`PP_ON`, `PP_OFF`, `PP_CYCLE`; the
 driver has none of its own and only writes the saved ones back at resume), and the driver polls
-`PP_STATUS` after each `PP_CONTROL` change, on both chips.
+`PP_STATUS` after each `PP_CONTROL` change, on every chip.
 
 - The longest sequence in the known VBTs is about 3 s (power-cycle field 0x1e on the LOOX U/C50N).
 - A sequencer that has not settled after at least 5 s of 1 ms sleeps is logged and the call
@@ -1481,7 +1489,8 @@ an internal panel (`_ADR` display type 4) with `_BCL` and `_BCM`, the driver reg
 ([HW-GMA600-005](../../re/register.md#gma-600-reference-fujitsu-q550c)).
 
 So `/sys/class/backlight` holds one entry for the panel: `psb-bl` (Poulsbo) or `oaktrail-bl`
-(Oak Trail) when native, `acpi_video0` under ACPI video, or `poulsback-acpi`. A desktop picks
+(Oak Trail) when native, `acpi_video0` under ACPI video, or `poulsback-acpi`. On Tunnel Creek the driver registers
+none. A desktop picks
 whichever is there, and a second interface for the same panel does not exist to disagree with
 it.
 
@@ -1519,6 +1528,15 @@ Physical display setup uses gma500's OpRegion/VBT parsing and KMS mode selection
 - Firmware can modify panel selection, detailed timings and checksums during POST.
 - Keep the raw update data, runtime VBT and cached connector EDID as separate inputs.
 - Do not replace the selected mode with a timing from an offline ROM template.
+
+A panel with no EDID, VBT or GCT mode (as a Tunnel Creek board can have) gets one only when the kernel
+command line names an EDID file; there is no driver option for it: `video=LVDS-1:e` forces the connector on, so `drm_get_edid` skips the DDC presence
+probe, and `drm.edid_firmware=LVDS-1:edid/<panel>.bin` returns the blob from `/lib/firmware/edid/`
+before any bus read (`CONFIG_DRM_LOAD_EDID_FIRMWARE`, enabled in the kernel configuration). The
+LVDS setup takes the blob's preferred detailed timing as the panel's fixed mode, at the clock the
+PLL reaches (HW-GMA600-010). When the module loads from the initramfs, the blob must be there too.
+On Tunnel Creek the LVDS EDID is read only on the LPC GPIO bus (HW-TNC-002), so the loader's blob
+is used only when that bus exists (the LPC bridge's GPIO base is set).
 
 ### GTT and stolen memory
 

@@ -435,12 +435,12 @@ There are two implementations:
   180-degree value (Oak Trail's pipe A,
   [HW-GMA600-009](../re/register.md#gma-600-reference-fujitsu-q550c)), the plane turns. The CRTC
   shows the front and Present flips directly.
-- **Shadow rotation.** Elsewhere (Poulsbo, pipe B, or a turn the kernel refuses) a 180-degree CRTC
-  shows a shadow: a second SCANOUT front of the mode's size that the server redraws from the
-  screen, rotated, after each damage. The redraw is xf86's rotation, a Render composite with a
-  transform that the 2D core draws as
-  [turned copies](mesa/x-rendering.md#composites-on-the-2d-core); without them fb reads
-  the write-combined front on the CPU.
+- **Shadow rotation.** Elsewhere (Poulsbo, Tunnel Creek, pipe B, or a turn the kernel refuses) a
+  180-degree CRTC shows a shadow: a second SCANOUT front of the mode's size that the server redraws
+  from the screen, rotated, after each damage. The redraw is xf86's rotation, a Render composite
+  with a transform that the 2D core draws as [turned
+  copies](mesa/x-rendering.md#composites-on-the-2d-core); without them fb reads the write-combined
+  front on the CPU.
 
     Present does not flip on a shadow: a full-screen client's frames are copied and then redrawn
     into the shadow.
@@ -464,7 +464,7 @@ mode.
 
 Where the outputs' modes differ in size:
 
-- X takes the first connected one in the kernel's connector order (the panel on both chips) that
+- X takes the first connected one in the kernel's connector order (the panel, where there is one) that
   has a mode X can show.
 - The others keep the console's picture.
 - They are probed again after it, so RandR's first answers show them connected.

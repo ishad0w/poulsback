@@ -578,8 +578,9 @@ struct drm_psb_private {
     bool poulsback_display_unturn[2];
     struct poulsback_display_flips poulsback_display_flips;
     struct drm_crtc *plane_to_crtc_mapping[2], *pipe_to_crtc_mapping[2];
-    /* The GTT as psb_gtt_init leaves it (gtt.h's struct psb_gtt: stolen_size). */
+    /* The GTT as psb_gtt_init leaves it (gtt.h's struct psb_gtt). */
     struct {
+        u32 gtt_phys_start;
         unsigned long stolen_size;
     } gtt;
     struct resource *gtt_mem;
@@ -599,6 +600,7 @@ struct drm_psb_private {
     int core_freq;
     u8 *vram_addr;
     u32 stolen_base;
+    void *tnc_gtt_table; /* never set here: IS_TNC is 0 */
     struct {
         u32 saveBLC_PWM_CTL;
         struct {
@@ -618,6 +620,10 @@ struct drm_psb_private {
 static bool model_mrst;
 #define IS_PSB(d) ((void)(d), !model_mrst)
 #define IS_MRST(d) ((void)(d), model_mrst)
+/* Tunnel Creek (4108) never takes these paths here, and the golden log stays the other IDs'.
+ * test_oaktrail_system_sleep.c runs its setup and panel power, test_tunnel_creek.c its own display
+ * code. */
+#define IS_TNC(d) ((void)(d), 0)
 #define DRM_MODE_DPMS_ON 0
 #define DRM_MODE_DPMS_STANDBY 1
 #define DRM_MODE_DPMS_SUSPEND 2
@@ -2680,6 +2686,7 @@ static struct psb_gem_object *psb_gem_create(struct drm_device *dev, u64 size, c
 
 /* The clock oaktrail_crtc_mode_set last asked its SDVO PLL for. */
 static int mrst_sdvo_target;
+static bool mrst_sdvo_miss, mrst_sdvo_inexact;
 static bool mrst_sdvo_find_best_pll(const struct gma_limit_t *limit, struct drm_crtc *crtc,
                                     int target, int refclk, struct gma_clock_t *best_clock)
 {
@@ -2692,7 +2699,9 @@ static bool mrst_sdvo_find_best_pll(const struct gma_limit_t *limit, struct drm_
     best_clock->n = 1;
     best_clock->p1 = 2;
     best_clock->p2 = 10;
-    return true;
+    if (mrst_sdvo_miss)
+        memset(best_clock, 0, sizeof(*best_clock));
+    return !mrst_sdvo_miss && !mrst_sdvo_inexact;
 }
 
 /* drm_atomic_state_helper.c's connector helpers, for a state that holds no reference. */
@@ -2802,7 +2811,19 @@ static void poulsback_hdmi_crtc_dpms(struct drm_crtc *crtc, int mode)
     }
     drm_crtc_vblank_on(crtc);
 }
+static void tnc_fifo(struct drm_device *dev)
+{
+    (void)dev;
+    fail("tnc_fifo outside 4108");
+}
 #include "oaktrail_crtc-c.current.inc"
+static u32 tnc_lvds_prepare(struct drm_encoder *encoder, const struct drm_display_mode *mode)
+{
+    (void)encoder;
+    (void)mode;
+    fail("tnc_lvds_prepare outside 4108");
+    return 0;
+}
 #include "oaktrail_lvds-c.current.inc"
 /* The SDVO device on its I2C bus (psb_intel_sdvo_write_cmd and
  * psb_intel_sdvo_read_response; the bus is not modelled): each command prints
@@ -3309,6 +3330,7 @@ static void reset_device(const struct panel *panel)
                           .name = "gtt"};
     owner.gtt_mem = &gtt_aperture;
     owner.pge_ctl = table | _PSB_PGETBL_ENABLED;
+    owner.gtt.gtt_phys_start = table;
     *slot(PSB_PGETBL_CTL) = owner.pge_ctl | _PSB_PGETBL_ENABLED;
     owner.gtt.stolen_size = table - MODEL_STOLEN_BASE - PAGE_SIZE;
     owner.scratch_page = &scratch_page_model;
@@ -9761,6 +9783,36 @@ static void oaktrail_checks(void)
                 mrst_sdvo_target != rows[r].clock * rows[r].mult || !(dpll & DPLL_DVO_HIGH_SPEED) ||
                 ((dpll >> SDVO_MULTIPLIER_SHIFT_HIRES) & 0xf) != (u32)(rows[r].mult - 1))
                 fail("oaktrail SDVO PLL does not carry the pixel multiplier");
+        }
+        /* Divisors near the clock, not on it (the search says no to both that and none at all): they
+         * are programmed. None at all: an error, and neither they nor the PLL's word are written. */
+        {
+            int power = power_refs;
+            u32 dpll = *slot(owner.regmap[0].dpll), fp = *slot(owner.regmap[0].fp0);
+            *slot(owner.regmap[0].dpll) = *slot(owner.regmap[0].fp0) = 0x5a5a5a5aU;
+            mrst_sdvo_inexact = true;
+            if (oaktrail_crtc_mode_set(&crtcs[0].base, &m, &m, 0, 0, NULL) ||
+                *slot(owner.regmap[0].dpll) != dpll || *slot(owner.regmap[0].fp0) != fp)
+                fail("oaktrail mode set refused a clock near its divisors");
+            mrst_sdvo_inexact = false;
+            *slot(owner.regmap[0].dpll) = *slot(owner.regmap[0].fp0) = 0x5a5a5a5aU;
+            mrst_sdvo_miss = true;
+            if (oaktrail_crtc_mode_set(&crtcs[0].base, &m, &m, 0, 0, NULL) != -EINVAL ||
+                *slot(owner.regmap[0].dpll) != 0x5a5a5a5aU ||
+                *slot(owner.regmap[0].fp0) != 0x5a5a5a5aU || power_refs != power)
+                fail("oaktrail mode set went on without divisors");
+            mrst_sdvo_miss = false;
+            /* The panel's search finds none for a clock no divisor comes near. */
+            vga_connector.encoder = NULL;
+            lvds_connector.encoder = &lvds.base;
+            lvds.base.crtc = &crtcs[0].base;
+            m.clock = 1;
+            if (oaktrail_crtc_mode_set(&crtcs[0].base, &m, &m, 0, 0, NULL) != -EINVAL ||
+                *slot(owner.regmap[0].dpll) != 0x5a5a5a5aU || power_refs != power)
+                fail("oaktrail panel mode set went on without divisors");
+            lvds_connector.encoder = NULL;
+            lvds.base.crtc = NULL;
+            vga_connector.encoder = &vga_encoder.base;
         }
         free(capture_end(&c));
     }

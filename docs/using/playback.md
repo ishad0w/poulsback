@@ -246,7 +246,7 @@ lists the conditions and the available alternatives.
 
 Use the VA sink in the compositor session. The compositor owns plane assignment even when
 decode is accelerated. Weston 10's DRM backend showed eligible VA dma-bufs on the overlay
-on both chip families.
+on Poulsbo and Oak Trail; Tunnel Creek has no overlay.
 
 Start Weston, and run the `vaapisink` example [above](#gstreamer-vaapi-on-x11) in that session:
 

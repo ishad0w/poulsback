@@ -117,6 +117,8 @@ file, and
 - `kernel/integration/poulsback_engine_power.h`
 - `kernel/integration/poulsback_irq.c`
 - `kernel/integration/poulsback_irq.h`
+- `kernel/integration/poulsback_tunnel_creek.c`
+- `kernel/integration/poulsback_tunnel_creek.h`
 - `kernel/memory/poulsback_colour.c`
 - `kernel/memory/poulsback_colour.h`
 - `kernel/memory/poulsback_vm.c`

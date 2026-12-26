@@ -1509,7 +1509,7 @@ static void ovl_properties(struct poulsback_overlay *o)
 
 void poulsback_overlay_init(struct drm_device *dev)
 {
-	/* XRGB8888 on both chips: programmed as EMGD does, measured on Poulsbo and on an Oak Trail
+	/* XRGB8888: programmed as EMGD does, measured on Poulsbo and on an Oak Trail
 	 * panel (HW-OVL-006). */
 	static const u32 formats[] = {DRM_FORMAT_NV12,	 DRM_FORMAT_YUYV,   DRM_FORMAT_UYVY,
 				      DRM_FORMAT_YUV420, DRM_FORMAT_YVU420, DRM_FORMAT_XRGB8888};
@@ -1517,7 +1517,8 @@ void poulsback_overlay_init(struct drm_device *dev)
 	struct poulsback_overlay *o;
 	int ret = -ENOMEM;
 
-	if (!IS_PSB(dev) && !IS_MRST(dev))
+	/* Tunnel Creek's overlay words are not qualified (HW-TNC-004): no plane. */
+	if ((!IS_PSB(dev) && !IS_MRST(dev)) || IS_TNC(dev))
 		return;
 	o = kzalloc(sizeof(*o), GFP_KERNEL);
 	if (!o)

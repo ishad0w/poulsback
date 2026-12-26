@@ -759,11 +759,12 @@ the 2D core for a [staged read](#staged-reads-through-the-2d-core). Its CPU rout
   map (the bytes past the image's width are undefined). A consumer's own copy out of WC memory
   often uses `rep movs`, which is slow on the Atom Z5xx.
 
-    On GMA 600 the map returns the surface's own pages, as that CPU's `rep movs` reads them as
-    fast as 16-byte loads do ([measured](../kernel/memory.md#reading-gpu-memory-on-atom)).
+    On GMA 600 the map returns the surface's own pages, as the Atom Z670's `rep movs` reads them as
+    fast as 16-byte loads do ([measured](../kernel/memory.md#reading-gpu-memory-on-atom)). The Atom E6xx
+    is treated alike, without a measurement of its own.
 
 - **Every other map of a derived image** (`vaMapBuffer`, or `vaMapBuffer2` with `WRITE`) and every
-  export gives the surface's own pages on both chips.
+  export gives the surface's own pages on every chip.
 
 These reads run with the driver's lock dropped, so another thread's decode or presentation does not
 wait for them. The read holds a reference on the surface's BO, and the image's buffer stays until
@@ -794,7 +795,7 @@ map (read-only and direct).
     as ARGB8888 pixels, the box's x and width rounded out to 4 bytes; the read waits on its
     out-syncobj with the driver's lock dropped.
 
-    A read-only derived map returns the stage itself on both chips; `vaGetImage` copies its box
+    A read-only derived map returns the stage itself on every chip; `vaGetImage` copies its box
     out of the stage. A buffer keeps its stage across maps, and a destroyed buffer parks it as the
     driver's one spare.
 
@@ -814,7 +815,7 @@ map (read-only and direct).
     `POULSBACK_VA_READBACK=cpu` turns staging off. `POULSBACK_TRACE` counts staged reads,
     refusals and failures and reports the copy's time ("2D read copy").
 
-- **What it gains.** Measured on both chips with GStreamer, FFmpeg and mpv: less CPU time at 720p
+- **What it gains.** Measured on Poulsbo and Oak Trail with GStreamer, FFmpeg and mpv: less CPU time at 720p
   (level in one GStreamer setup), and more frames or a shorter run at 1080p. The exception is 720p
   playback on GMA 500, where GStreamer shows up to 3 % fewer frames (cause not measured).
 - **What it costs.** One stage, a surface's size of write-back memory, per buffer with a read-only

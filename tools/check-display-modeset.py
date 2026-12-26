@@ -50,7 +50,7 @@ ITEMS = {
         r"static inline int gma_sdvo_pixel_multiplier\(",
     ),
     "psb_device.c": (r"static const struct psb_offset psb_regmap\[2\] =",),
-    "oaktrail_device.c": (r"static const struct psb_offset oaktrail_regmap\[2\] =",),
+    "oaktrail_device.c": (r"const struct psb_offset oaktrail_regmap\[2\] =",),
     "gma_display.c": (
         r"bool gma_pipe_has_type\(",
         r"void gma_wait_for_vblank\(",
