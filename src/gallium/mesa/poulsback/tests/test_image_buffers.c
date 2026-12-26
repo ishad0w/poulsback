@@ -1,13 +1,23 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* Exercise the winsys buffer callbacks and their separate cleanup errors, and the pages a
+/* Exercise the winsys buffer callbacks and their reported cleanup errors, and the pages a
  * window-system image's placement asks for, with modelled BO ioctls. No DRM node or GPU is
  * used. */
 #include "poulsback_image.c"
 
 static unsigned checks, creates, closes;
 static int close_error;
+/* the errors reported (POULSBACK_REFUSED), in order */
+static int reported[4];
+static unsigned reports;
+void __wrap_poulsback_metrics_refused(int e);
+void __wrap_poulsback_metrics_refused(int e)
+{
+    if (reports < ARRAY_SIZE(reported))
+        reported[reports] = e;
+    reports++;
+}
 static uint32_t image_flags; /* the last 2D-class BO_CREATE's flags */
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -106,37 +116,36 @@ int main(void)
     poulsback_ws_buffer_ops(&ws, &ops);
     CHECK(ops.data == &ws && ops.alloc && ops.free);
 
-    /* /dev/null refuses mmap; the allocation error stays primary, while
-     * a failed handle close is retained separately for diagnosis. */
+    /* /dev/null refuses mmap; the allocation error stays primary, while a failed handle close is
+     * reported on its own. */
     ws.fd = open("/dev/null", O_RDWR | O_CLOEXEC);
     CHECK(ws.fd >= 0);
     close_error = EIO;
     int ret = ops.alloc(ops.data, 4096, &bo);
     CHECK(ret < 0 && ret != -EIO);
-    CHECK(ws.cleanup_error == -EIO && creates == 1 && closes == 1);
+    CHECK(reports == 2 && reported[0] == -EIO && reported[1] == ret);
+    CHECK(creates == 1 && closes == 1);
     close(ws.fd);
 
     /* A successful mapping is freed even when GEM close fails. */
     ws.fd = open("/dev/zero", O_RDWR | O_CLOEXEC);
     CHECK(ws.fd >= 0);
     close_error = 0;
-    ws.cleanup_error = 0;
+    reports = 0;
     CHECK(!ops.alloc(ops.data, 4096, &bo));
     CHECK(bo.handle == 17 && bo.gpu_va == 0x10000 && bo.map && bo.size == 4096);
     close_error = EBADF;
     ops.free(ops.data, &bo);
-    CHECK(ws.cleanup_error == -EBADF && creates == 2 && closes == 2);
+    CHECK(reports == 1 && reported[0] == -EBADF && creates == 2 && closes == 2);
     close(ws.fd);
 
-    /* A render's tiled pin given up on a held depth: the reference it cannot drop is reported. */
+    /* A render's tiled pin given up on a held depth, which keeps the reference. */
     {
         struct poulsback_ws_depth held = {
             .ws = &ws, .refs = 1, .pins = 1, .held = true, .error = -EIO};
         struct poulsback_ws_render r = {.ws = &ws, .tiled_pin = &held};
-        ws.cleanup_error = 0;
         render_pin(&r, NULL);
-        CHECK(!r.tiled_pin && !held.pins && held.refs == 1 && ws.cleanup_error == -EIO);
-        ws.cleanup_error = 0;
+        CHECK(!r.tiled_pin && !held.pins && held.refs == 1);
     }
     CHECK(!pthread_mutex_destroy(&ws.lock));
     printf("poulsback-image-buffers: %u checks\n", checks);

@@ -1,4 +1,12 @@
-# vertex-texture-reads: The screen advertises 8 vertex sampler units and RGBA16F/RGBA32F (ARB_texture_float).
+# vertex-texture-reads: The screen advertises 8 vertex samplers, but a vertex program's read of these
+# textures is refused and the draw skipped:
+# - every rectangle ("vertex texture query": Mesa normalizes the coordinate with a size query);
+# - 1D and 2D chains with a side that is not a power of two, under linear or mixed filters and
+#   some wraps ("a texture's image or words");
+# - sRGB 1D and 2D chains under a mipmap filter that is linear within a level: with power-of-two
+#   sides "a vertex texture read past the program's limits", with others "a vertex texture read that
+#   needs USE: an sRGB view filtered by the unit outside the per-level form";
+# - sRGB cubes and 3D textures under any linear filter (that last reason).
 case V1-1d/1d/a8_unorm/size=63,levels=chain,min=LML,mag=*,wrap=CLAMP_TO_EDGE,lod=*
 case V1-1d/1d/a8_unorm/size=63,levels=chain,min=LML,mag=L,wrap=MIRRORED_REPEAT,lod=*
 case V1-1d/1d/a8_unorm/size=63,levels=chain,min=LML,mag=L,wrap=REPEAT,lod=*

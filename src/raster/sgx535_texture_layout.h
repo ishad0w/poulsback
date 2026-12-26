@@ -97,11 +97,10 @@ struct sgx535_texture_layout {
     uint32_t level_offset[SGX535_TEXTURE_MAX_LEVELS]; /* within a face */
     uint32_t level_bytes[SGX535_TEXTURE_MAX_LEVELS];
     uint32_t level_pitch[SGX535_TEXTURE_MAX_LEVELS]; /* stride row bytes, 0 when twiddled */
-    uint32_t face_bytes;   /* the cube face step: a face's levels (2048-byte aligned
-                            * for a mipmapped cube above 8x8, above 16x16 at 1 byte) */
-    uint32_t plane_bytes;  /* the plane step */
-    uint32_t border_bytes; /* the border area in front of the map, 0 without one */
-    uint32_t size;         /* bytes of storage */
+    uint32_t face_bytes;  /* the cube face step: a face's levels (2048-byte aligned
+                           * for a mipmapped cube above 8x8, above 16x16 at 1 byte) */
+    uint32_t plane_bytes; /* the plane step */
+    uint32_t size;        /* bytes of storage */
     /* An encoded texture: FORMAT's levels hold these DXT blocks decoded, the blocks kept after them
      * for CPU reads and partial writes. */
     enum sgx535_texel_format encoded; /* SGX535_TEXEL_NONE otherwise */

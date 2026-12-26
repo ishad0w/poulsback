@@ -212,14 +212,6 @@ int sgx535_render_ir(const struct sgx535_render_key *key, struct sgx535_render_i
         append(&ir, (struct sgx535_fs_instruction){
                         .op = SGX535_FS_OUTPUT, .index = (uint16_t)c, .src = {value}});
     }
-    ir.epilogue = (struct sgx535_fs_epilogue_key){
-        .target = key->target_opaque ? SGX535_FS_TARGET_RGB8 : SGX535_FS_TARGET_B8G8R8A8,
-        .colormask = 15};
-    if (key->op == SGX535_RENDER_OVER) {
-        ir.epilogue.blend = 1;
-        ir.epilogue.rgb_src = ir.epilogue.alpha_src = SGX535_FS_ONE;
-        ir.epilogue.rgb_dst = ir.epilogue.alpha_dst = SGX535_FS_ONE_MINUS_SRC_ALPHA;
-    }
     *out = ir;
     return SGX535_FS_OK;
 }

@@ -61,6 +61,8 @@ bool poulsback_texture_linear_layout(const struct pipe_resource *t, uint32_t str
 struct pipe_screen;
 void poulsback_texture_query_modifiers(struct pipe_screen *, enum pipe_format, int max, uint64_t *,
                                        unsigned int *, int *);
+/* The 16-bit RGB forms whose dma-buf imports as a sampled texture. */
+bool poulsback_texture_import_rgb16(enum pipe_format);
 bool poulsback_texture_modifier_supported(struct pipe_screen *, uint64_t, enum pipe_format, bool *);
 int poulsback_texture_view(const struct sgx535_texture_layout *texture,
                            const struct poulsback_image_info *linear, enum pipe_format format,

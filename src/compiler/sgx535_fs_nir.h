@@ -9,12 +9,6 @@
 
 struct nir_shader;
 
-/* The unit of st's uniform addresses (packed_uniforms: dwords). */
-enum sgx535_fs_uniforms {
-    SGX535_FS_UNIFORMS_DWORDS,
-    SGX535_FS_UNIFORMS_VEC4,
-};
-
 /* A one-component varying a TC slot iterates in a dword (component 2 or 3; 0: none) that the slot's
  * own varying does not read, for a program that needs more than SGX535_FS_MAX_VARYINGS slots. */
 struct sgx535_fs_guest {
@@ -49,12 +43,13 @@ struct sgx535_fs_nir {
     char reason[64];
 };
 
-enum sgx535_fs_status sgx535_fs_from_nir(const struct nir_shader *, enum sgx535_fs_uniforms,
-                                         struct sgx535_fs_nir *);
-/* Replaces the reads, at constant offsets in the layout UNIFORMS, of the dwords FOLD names by what
- * VALUE keys: a bool (kind 2) true or false by VALUE being nonzero, an int (1) VALUE's bits, a
- * float (0) +0.0 when VALUE is 1 and no change when it is 0. Exact only for a draw whose constant
- * buffer holds those keys. */
-void sgx535_fs_nir_fold(struct nir_shader *, enum sgx535_fs_uniforms, const struct sgx535_fs_fold *,
-                        const uint32_t *value, uint32_t count);
+/* A load_uniform's base, offset and range are dwords, as the screen's packed_uniforms has st lay
+ * them out. */
+enum sgx535_fs_status sgx535_fs_from_nir(const struct nir_shader *, struct sgx535_fs_nir *);
+/* Replaces the reads, at constant offsets, of the dwords FOLD names by what VALUE keys: a
+ * bool (kind 2) true or false by VALUE being nonzero, an int (1) VALUE's bits, a float (0) +0.0
+ * when VALUE is 1 and no change when it is 0. Exact only for a draw whose constant buffer holds
+ * those keys. */
+void sgx535_fs_nir_fold(struct nir_shader *, const struct sgx535_fs_fold *, const uint32_t *value,
+                        uint32_t count);
 #endif

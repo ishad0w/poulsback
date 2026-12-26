@@ -1,0 +1,14 @@
+Description: Upstream candidate (driver-agnostic): the HUD's shaders without uniforms need neither uniforms lowered to a UBO nor unpacked ones.
+Forwarded: no
+--- a/src/gallium/auxiliary/hud/hud_context.c
++++ b/src/gallium/auxiliary/hud/hud_context.c
+@@ -1769,7 +1769,8 @@
+       NIR_PASS(_, nir, nir_lower_uniforms_to_ubo, false,
+                !screen->shader_caps[nir->info.stage].integers);
+    } else {
+-      assert(!screen->caps.packed_uniforms);
++      /* poulsback: only a shader that loads uniforms depends on their unit */
++      assert(!screen->caps.packed_uniforms || !nir->num_uniforms);
+    }
+ 
+    if (!screen->caps.nir_samplers_as_deref)

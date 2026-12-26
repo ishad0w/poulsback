@@ -3,19 +3,22 @@
 
 #ifndef POULSBACK_SGX535_BACKGROUND_OBJECT_H
 #define POULSBACK_SGX535_BACKGROUND_OBJECT_H
-#include "sgx535_task_image.h"
-#include "sgx535_task_packet.h"
 #include "sgx535_engine121.h"
 #include "sgx535_use_code_bank.h"
 
-#define SGX535_BACKGROUND_VERSION 1u
 #define SGX535_BACKGROUND_BYTES 192u
 #define SGX535_BACKGROUND_SECTIONS 4u
 #define SGX535_BACKGROUND_RELOCS 5u
 #define SGX535_BACKGROUND_MAX_RELOCS 6u
 #define SGX535_BACKGROUND_ROLES 3u
 
-enum sgx535_background_task_policy { SGX535_BACKGROUND_TASK_OWN_CONSTANT };
+enum sgx535_task_status {
+    SGX535_TASK_OK = 1,
+    SGX535_TASK_INVALID = -1,
+    SGX535_TASK_UNSUPPORTED = -2
+};
+#define SGX535_TASK_ACCESS_READ 1u
+#define SGX535_TASK_ACCESS_WRITE 2u
 
 enum sgx535_background_role {
     SGX535_BACKGROUND_USE = 1,

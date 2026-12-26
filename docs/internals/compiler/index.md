@@ -90,7 +90,7 @@ integrated today.
 | --- | --- | --- |
 | Vertex backend | Float ALU, reciprocal/root/log/exp, comparisons, Boolean logic and selects; loops, indexed arrays, scratch memory and texture reads; direct attributes and CB0 constants | GPU execution for accepted triangle, line and point draws; a named refusal skips the draw. |
 | Fragment backend | Float ALU, comparisons/selects, derivatives, uniform flow and isolated varying loops, texture operations, colour/depth/discard outputs and epilogues | GPU draws admit the backend's programs with the bounded samplers, varyings and output state in [Graphics](../mesa/draw-state.md#fragment-state-and-blits). Library features beyond those are not screen capabilities. |
-| Fixed window programs | Four fixed sequences: a solid fill and three colour forms (below) | Built by the raster for its window meshes; no NIR reaches them. |
+| Fixed window programs | Two fixed sequences: a solid fill and a colour form (below) | Built by the raster for its scenes; no NIR reaches them. |
 | Instruction/PDS codecs | Typed fields, checked register/code spans and deterministic word emission | Codecs neither allocate resources nor submit GPU work. |
 
 Some published screen capabilities name operations that still refuse at draw
@@ -102,34 +102,25 @@ precision modes or instruction combinations.
 
 ## Fixed window programs
 
-The raster builds its window-mesh fragment programs without a compiler.
-`src/raster/sgx535_window_programs.c` encodes four fixed instruction sequences
+The raster builds its scenes' fragment programs without a compiler.
+`src/raster/sgx535_window_programs.c` encodes two fixed instruction sequences
 with `sgx535_use_encode`. Their C structures are internal interfaces; the kernel
 receives BOs and register entries.
 
 | Program | Contract |
 | --- | --- |
 | Solid | Four uniform words in SA 1..4 (SA0 reserved), which its callers keep in [0, 1] (the GL clears clamp on the CPU), packed by two two-byte packs without a clamp; no INPUT. |
-| Colour, primary family | COLOR0 in PRIMARY 2/1/0/3, clamped and packed. |
-| Colour, F32 family | COLOR0 in PRIMARY 0/1/2/3, clamped and packed. |
-| Varying packet | PRIMARY 2/1/0/3 packed without a clamp. |
+| Colour | The colour, TC0's four F32 components, in PRIMARY 0/1/2/3, clamped and packed. |
 | Code-bank/PDS link | Full code extent inside a 512-KiB bank; code start, task entry and last byte lie in one 32-KiB block, with the entry 16-byte aligned. |
 
-The request carries no program. The mesh's no-input interpolation selects
-the solid program; otherwise the io family the mesh is built for (primary
-colour or generic F32) selects the colour program (`sgx535_mesh.h`).
+The request carries no program. Its no-input interpolation selects the solid
+program, any other the colour program (`sgx535_mesh.h`).
 
-`tests/unit/test_sgx535_window_programs.c` pins the words, register counts and
-uniform bitmap of every program as literals. It also pins the ordered objects
-built around them.
+`tests/unit/test_sgx535_window_programs.c` pins the words of both as literals.
 
 ### Bounded fragment transport
 
-`sgx535_fragment_instruction` (`src/compiler/sgx535_fragment.h`) is a scalar
-node record whose sources refer to earlier nodes; unused fields are zero.
-Nothing builds, reads or compiles it: the driver uses only the header's limits.
-
-The colour programs clamp each channel with MAX(+0) and MIN(+1) and pack scaled
+The colour program clamps each channel with MAX(+0) and MIN(+1) and packs scaled
 bytes 2/1/0/3 of output 0. The numerical conversion, rounding, nonfinite
 behaviour and PBE delivery stay unqualified.
 
@@ -141,7 +132,7 @@ into bytes 0, 3), two instructions per pixel.
 
 These rules govern how NIR adapters address uniforms:
 
-- NIR adapters take explicit DWORD or vec4-slot units.
+- Uniform addresses are dwords (`packed_uniforms`).
 - Constant offsets are checked for overflow and against the original declared
   uniform extent.
 - Signed and Boolean metadata must survive lowering until their matching upload
@@ -306,9 +297,9 @@ programs stay silent (below).
     That the store works is a hypothesis ([HW-SHADER-H003](../../re/register.md#hw-shader-h003)).
 
 - An unknown fragment bound in per-pixel flow stays silent, as does a program the witness's
-  temporary, SA word and six words would push past a compiler limit (it compiles as it would
-  without the witness). The store and its fence in per-pixel flow, where instances branch apart,
-  are not measured. Both count in `loop_unwitnessed`.
+  temporary, SA word and six words would push past a compiler limit, or past 59 SA words
+  (`SGX535_FS_OPTIONAL_CONSTANTS`). It compiles as it would without the witness.
+  The store and its fence in per-pixel flow, where instances branch apart, are not measured. Both count in `loop_unwitnessed`.
 - A draw whose frame could not make its witness BO (asked once a frame, without the kernel's
   reclaim wait) stores to a sink dword past the query slots that nothing reads; the frame's jobs
   list the query BO as written. The draw goes on, unreported, and counts in `loop_unwitnessed`.

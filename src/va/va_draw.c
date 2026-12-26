@@ -48,16 +48,8 @@ static const struct sgx535_fs_variant *program(struct pb_va_draw_state *st, bool
                                           .target_opaque = 1,
                                           .matrix =
                                               bt709 ? SGX535_RENDER_BT709 : SGX535_RENDER_BT601};
-    /* Src into an opaque target: no blending. */
-    const struct sgx535_fs_epilogue_key epilogue = {.target = SGX535_FS_TARGET_RGB8,
-                                                    .colormask = 15,
-                                                    .rounding = SGX535_FS_ROUND_TERMS,
-                                                    .rgb_src = SGX535_FS_ONE,
-                                                    .alpha_src = SGX535_FS_ONE,
-                                                    .rgb_dst = SGX535_FS_ZERO,
-                                                    .alpha_dst = SGX535_FS_ZERO};
     if (!p->ready)
-        p->ready = poulsback_video_program(&key, &epilogue, &p->variant);
+        p->ready = poulsback_video_program(&key, &pb_va_epilogue, &p->variant);
     return p->ready ? &p->variant : NULL;
 }
 
@@ -252,7 +244,7 @@ static const struct sgx535_fs_variant *bob_program(struct pb_va_draw_state *st, 
     if (!p->ready) {
         struct sgx535_render_ir ir;
         p->ready = pb_va_bob_ir(chroma, &ir) == SGX535_FS_OK &&
-                   poulsback_video_program_ir(&ir, &p->variant);
+                   poulsback_video_program_ir(&ir, &pb_va_epilogue, &p->variant);
     }
     return p->ready ? &p->variant : NULL;
 }

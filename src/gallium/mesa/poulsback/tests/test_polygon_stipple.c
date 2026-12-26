@@ -213,7 +213,7 @@ static unsigned intrinsics_of(const nir_shader *nir, nir_intrinsic_op op)
 static void backend_of(const nir_shader *nir, unsigned *reads, unsigned *kills, uint32_t *units)
 {
     struct sgx535_fs_nir *ir = calloc(1, sizeof(*ir));
-    CHECK(ir && sgx535_fs_from_nir(nir, SGX535_FS_UNIFORMS_DWORDS, ir) == SGX535_FS_OK);
+    CHECK(ir && sgx535_fs_from_nir(nir, ir) == SGX535_FS_OK);
     *reads = *kills = 0;
     for (uint32_t i = 0; i < ir->count; i++) {
         *reads += ir->ir[i].op == SGX535_FS_TEX;
@@ -261,8 +261,8 @@ static unsigned draw_cost(struct poulsback_fragment *f, uint32_t units, unsigned
 }
 
 /* ---- the context ---- */
-static struct pipe_screen screen = {
-    .caps.packed_uniforms = true, .resource_create = fake_create, .resource_destroy = fake_destroy};
+static struct pipe_screen screen = {.resource_create = fake_create,
+                                    .resource_destroy = fake_destroy};
 static struct state states[STATE_KINDS];
 
 static struct poulsback_context *context(void)
@@ -398,8 +398,8 @@ static void costs(void)
         nir_shader *nir = program(read[i], false);
         const unsigned unit = poulsback_nir_stipple_unit(nir, 8);
         nir_shader *lowered = poulsback_nir_stipple_fragment(nir, unit);
-        struct poulsback_fragment *base = poulsback_fragment_create(nir, true, &why);
-        struct poulsback_fragment *stippled = poulsback_fragment_create(lowered, true, &why);
+        struct poulsback_fragment *base = poulsback_fragment_create(nir, &why);
+        struct poulsback_fragment *stippled = poulsback_fragment_create(lowered, &why);
         unsigned base_temps, stipple_temps;
         CHECK(base && stippled);
         const unsigned base_words = draw_cost(base, read[i], &base_temps);
@@ -988,8 +988,8 @@ static void unproj_texcoords(void)
     CHECK(poulsback_nir_proj_tex_mask(unproj) == 0u);
 
     const char *why = NULL;
-    struct poulsback_fragment *f_proj = poulsback_fragment_create(kept, true, &why);
-    struct poulsback_fragment *f_unproj = poulsback_fragment_create(unproj, true, &why);
+    struct poulsback_fragment *f_proj = poulsback_fragment_create(kept, &why);
+    struct poulsback_fragment *f_unproj = poulsback_fragment_create(unproj, &why);
     CHECK(f_proj && f_unproj && !why);
 
     unsigned proj_temps = 0, unproj_temps = 0;

@@ -68,7 +68,11 @@ bool pb_va_bob_plane(const struct pb_va_bob_job *job, bool chroma, struct pb_va_
 /* Position xyzw, TC0 st, TC1 st. */
 void pb_va_bob_vertices(const struct pb_va_bob_plane *plane, uint32_t quad, float out[6][8]);
 
+struct sgx535_fs_epilogue_key;
 struct sgx535_render_ir;
+
+/* The epilogue of every VA program: Src into an opaque target, no blending. */
+extern const struct sgx535_fs_epilogue_key pb_va_epilogue;
 
 /* Samplers 0 and 1 read the same view (U8 luma, U8U8 chroma) at TC0 and TC1. Each channel is
  * exactly (a + b + 1) >> 1 of the two bytes; luma goes to R, U to B and V to G (MONO8 SRCSEL 1

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 // A clip to up to ten boxes with elliptic corners, each with a matrix of its own, tested in a loop
-// that discards. The texture read makes it a quad program, and the backend refuses the selects over
-// both arrays (temporaries): the arrays are fetched in the invalid pixels too.
+// that discards. The texture read makes it a quad program: both arrays are fetched in the invalid
+// pixels too.
 // instructions-at-most 297
 uniform sampler2D s;
 uniform int count;

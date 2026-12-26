@@ -42,7 +42,6 @@ struct poulsback_ws {
     int fd, kms_fd;
     /* 0 x 0 unless kms_fd is an empty lease */
     uint32_t lease_cursor_width, lease_cursor_height;
-    int cleanup_error;
     /* set under the resource domain's lock (poulsback_ws_creation_nowait) */
     bool creation_nowait;
     /* The last job number (poulsback_slab.h), one sequence for all renders. A render's open frame
@@ -82,17 +81,11 @@ static int checked_layout(const struct poulsback_ws_layout *layout)
     return extent <= POULSBACK_IMAGE_MAX_BYTES ? 0 : -E2BIG;
 }
 
-static int close_handle(struct poulsback_ws *ws, uint32_t handle)
-{
-    struct drm_gem_close request = {.handle = handle};
-    return drmIoctl(ws->fd, DRM_IOCTL_GEM_CLOSE, &request) ? -errno : 0;
-}
-
 static int close_image_handles(struct poulsback_ws_image *image)
 {
     int ret;
     if (image->storage.handle) {
-        ret = close_handle(image->ws, image->storage.handle);
+        ret = poulsback_bo_close(image->ws->fd, image->storage.handle);
         if (ret)
             return ret;
         if (image->own)
@@ -100,9 +93,9 @@ static int close_image_handles(struct poulsback_ws_image *image)
         image->storage.handle = 0;
     }
     if (image->kms_handle) {
-        struct drm_gem_close request = {.handle = image->kms_handle};
-        if (drmIoctl(image->ws->kms_fd, DRM_IOCTL_GEM_CLOSE, &request))
-            return -errno;
+        ret = poulsback_bo_close(image->ws->kms_fd, image->kms_handle);
+        if (ret)
+            return ret;
         image->kms_handle = 0;
     }
     return 0;
@@ -397,12 +390,10 @@ static int publish_image(struct poulsback_ws *ws, uint32_t handle,
     /* An image whose handle cannot be closed stays listed without a reference: importing the handle
      * is refused with -EBUSY, and poulsback_ws_destroy closes it again. */
     if (ret) {
-        int cleanup = close_image_handles(image);
-        if (!cleanup) {
+        if (!close_image_handles(image)) {
             free(image);
             return ret;
         }
-        ws->cleanup_error = cleanup;
         image->refs = 0;
     } else {
         image->refs = 1;
@@ -429,7 +420,7 @@ static int create_image(struct poulsback_ws *ws, const struct poulsback_ws_layou
     pthread_mutex_lock(&ws->lock);
     ret = poulsback_bo_create(ws->fd, POULSBACK_BO_CLASS_2D,
                               flags | (ws->creation_nowait ? POULSBACK_BO_NO_WAIT : 0u), bytes,
-                              PROT_NONE, &bo, &ws->cleanup_error);
+                              PROT_NONE, &bo);
     if (!ret)
         ret = publish_image(ws, bo.handle, layout, required, image, out);
     else
@@ -461,7 +452,7 @@ static int create_scanout_image(struct poulsback_ws *ws, const struct poulsback_
     struct poulsback_bo_create bo = {
         .abi = POULSBACK_BO_ABI, .bo_class = POULSBACK_BO_CLASS_2D, .size = bytes};
     uint32_t handle = 0;
-    int fd = -1, ret, cleanup;
+    int fd = -1, ret;
     if (!image)
         return -ENOMEM;
     image->ws = ws;
@@ -494,9 +485,7 @@ static int create_scanout_image(struct poulsback_ws *ws, const struct poulsback_
         ret = publish_image(ws, handle, layout, required, image, out);
         goto done;
     }
-    cleanup = close_image_handles(image);
-    if (cleanup) {
-        ws->cleanup_error = cleanup;
+    if (close_image_handles(image)) {
         image->next = ws->images;
         ws->images = image;
     } else {
@@ -748,7 +737,7 @@ static int image_cpu_release(struct poulsback_ws_image *image)
     if (!image->mapping)
         return 0;
     if (munmap(image->mapping, (size_t)image->storage.bytes))
-        return -errno;
+        return POULSBACK_REFUSED(-errno);
     image->mapping = NULL;
     return 0;
 }
@@ -806,23 +795,14 @@ void poulsback_ws_image_cpu_end(struct poulsback_ws_image *image)
     pthread_mutex_unlock(&image->ws->lock);
 }
 
-static void buffer_cleanup_error(struct poulsback_ws *ws, int ret)
-{
-    pthread_mutex_lock(&ws->lock);
-    ws->cleanup_error = ret;
-    pthread_mutex_unlock(&ws->lock);
-}
 static int buffer_alloc(void *data, uint64_t bytes, struct poulsback_slab_bo *out)
 {
     struct poulsback_ws *ws = data;
     struct poulsback_frame_bo bo;
-    int cleanup = 0;
     /* write-back pages, snooped GPU access (HW-CACHE-002) */
     int ret = poulsback_bo_create(ws->fd, POULSBACK_BO_CLASS_GENERAL,
                                   ws->creation_nowait ? POULSBACK_BO_NO_WAIT : 0u, bytes,
-                                  PROT_READ | PROT_WRITE, &bo, &cleanup);
-    if (cleanup)
-        buffer_cleanup_error(ws, cleanup);
+                                  PROT_READ | PROT_WRITE, &bo);
     if (ret)
         return POULSBACK_REFUSED(ret);
     *out = (struct poulsback_slab_bo){bo.handle, bo.gpu_va, bo.size, bo.map};
@@ -831,10 +811,9 @@ static int buffer_alloc(void *data, uint64_t bytes, struct poulsback_slab_bo *ou
 static void buffer_free(void *data, struct poulsback_slab_bo *bo)
 {
     struct poulsback_ws *ws = data;
-    int ret = munmap(bo->map, (size_t)bo->size) ? -errno : 0,
-        cleanup = close_handle(ws, bo->handle);
-    if (ret || cleanup)
-        buffer_cleanup_error(ws, ret ? ret : cleanup);
+    if (munmap(bo->map, (size_t)bo->size))
+        (void)POULSBACK_REFUSED(-errno);
+    (void)poulsback_bo_close(ws->fd, bo->handle);
 }
 void poulsback_ws_buffer_ops(struct poulsback_ws *ws, struct poulsback_slab_ops *out)
 {
@@ -873,6 +852,7 @@ struct poulsback_ws_render {
     unsigned prepared_count;
     int error;
     bool held;
+    bool loss_noted; /* its context has noted a GPU loss: its other failed jobs count no more */
     struct poulsback_engine *engine;
     uint64_t engine_jobs, open_sequence;
     /* the depth that its kept job or open chain names (render_pin) */
@@ -890,6 +870,24 @@ static int render_hold(struct poulsback_ws_render *r, int error)
                 job->depth->error = error;
         }
     return error;
+}
+
+/* A failed job of R's context, read by whichever context asks: its loss counts unless that context
+ * has noted one, which would reach a context created since. */
+static int job_lost_locked(struct poulsback_ws_render *r, const struct render_job *job, int error)
+{
+    if (r->loss_noted)
+        return error;
+    r->loss_noted = error == -EIO;
+    return poulsback_fence_lost(job->fence, error);
+}
+void poulsback_ws_render_loss_noted(struct poulsback_ws_render *r)
+{
+    if (!r)
+        return;
+    pthread_mutex_lock(&r->ws->lock);
+    r->loss_noted = true;
+    pthread_mutex_unlock(&r->ws->lock);
 }
 
 /* Whether a running job of the image has failed. A pending one is no obstacle: the KMS commit waits
@@ -911,7 +909,7 @@ static int kms_jobs_locked(struct poulsback_ws_image *image)
             if (ret == -EINTR)
                 return ret;
             if (ret || status < 0)
-                return render_hold(r, ret ? ret : status);
+                return render_hold(r, job_lost_locked(r, job, ret ? ret : status));
         }
     }
     return found == image->gpu_refs ? 0 : -EIO;
@@ -1048,8 +1046,7 @@ int poulsback_ws_depth_create_tiled(struct poulsback_ws_render *r, uint32_t widt
     /* Write-combined: the CPU touches depth rarely. */
     struct poulsback_frame_bo bo;
     ret = poulsback_bo_create(r->ws->fd, POULSBACK_BO_CLASS_DEPTH, POULSBACK_BO_CPU_WC,
-                              poulsback_frame_depth_bytes(width, height), PROT_NONE, &bo,
-                              &r->ws->cleanup_error);
+                              poulsback_frame_depth_bytes(width, height), PROT_NONE, &bo);
     /* A refused BO_CREATE made no handle. After -EFAULT (DRM's copy-out) there may be one, and -EIO
      * is the loss. */
     if (ret && ret != -EFAULT && ret != -EIO) {
@@ -1092,7 +1089,6 @@ int poulsback_ws_depth_ref(struct poulsback_ws_depth *d)
 }
 static int depth_unref_locked(struct poulsback_ws_depth *d)
 {
-    struct drm_gem_close close_request = {.handle = d->handle};
     struct poulsback_ws_depth **link;
     int ret;
     if (d->refs > 1) {
@@ -1101,7 +1097,7 @@ static int depth_unref_locked(struct poulsback_ws_depth *d)
     }
     if (!d->refs || d->gpu_refs || d->held || d->mapping)
         return d->error ? d->error : -EBUSY;
-    ret = drmIoctl(d->ws->fd, DRM_IOCTL_GEM_CLOSE, &close_request) ? -errno : 0;
+    ret = poulsback_bo_close(d->ws->fd, d->handle);
     if (ret) {
         d->held = true;
         d->error = ret;
@@ -1128,13 +1124,6 @@ int poulsback_ws_depth_unref(struct poulsback_ws_depth *d)
 bool poulsback_ws_depth_gpu_busy(struct poulsback_ws_depth *d)
 {
     return d && gpu_busy(d->ws, &d->gpu_refs);
-}
-int poulsback_ws_depth_cpu_begin(struct poulsback_ws_depth *d, void **address, uint32_t *stride)
-{
-    return d ? poulsback_ws_depth_cpu_access(
-                   d, true, &(const struct poulsback_ws_box){0, 0, d->width, d->height}, address,
-                   stride)
-             : -EINVAL;
 }
 /* Makes D's planes, of PITCH words by ROWS at MAPPING, linear for good. FALSE without memory. No
  * job may hold them, nor a pin. */
@@ -1179,7 +1168,7 @@ int poulsback_ws_depth_cpu_access(struct poulsback_ws_depth *d, bool write,
     mapping = depth_map_locked(d, &ret);
     if (mapping) {
         const uint32_t pitch = (d->width + 31u) & ~31u, rows = (d->height + 31u) & ~31u;
-        /* A pin's map gets a linear copy instead (poulsback_ws_depth_cpu_access). */
+        /* a pin needs the planes to stay tiled: the map gets a linear copy */
         uint32_t *copy = d->tiled && d->pins ? malloc((size_t)pitch * rows * 4u) : NULL;
         if (copy) {
             sgx535_zls_relayout(copy, mapping, pitch, rows, 0);
@@ -1189,7 +1178,8 @@ int poulsback_ws_depth_cpu_access(struct poulsback_ws_depth *d, bool write,
         }
         if ((d->tiled && d->pins && !copy) ||
             (d->tiled && !d->pins && !detile(d, mapping, pitch, rows))) {
-            munmap(mapping, (size_t)d->size);
+            if (munmap(mapping, (size_t)d->size))
+                (void)POULSBACK_REFUSED(-errno);
             ret = -ENOMEM;
         } else {
             d->mapping = mapping;
@@ -1212,7 +1202,8 @@ int poulsback_ws_depth_untile(struct poulsback_ws_depth *d)
     else if (d->tiled && (mapping = depth_map_locked(d, &ret))) {
         if (!detile(d, mapping, (d->width + 31u) & ~31u, (d->height + 31u) & ~31u))
             ret = -ENOMEM;
-        munmap(mapping, (size_t)d->size);
+        if (munmap(mapping, (size_t)d->size))
+            (void)POULSBACK_REFUSED(-errno);
     }
     pthread_mutex_unlock(&d->ws->lock);
     return ret;
@@ -1236,26 +1227,17 @@ int poulsback_ws_depth_cpu_end(struct poulsback_ws_depth *d)
         free(d->staging);
         d->staging = NULL;
     }
-    ret = !d->mapping ? -EINVAL : munmap(d->mapping, (size_t)d->size) ? -errno : 0;
+    ret = !d->mapping                           ? -EINVAL
+          : munmap(d->mapping, (size_t)d->size) ? POULSBACK_REFUSED(-errno)
+                                                : 0;
     if (!ret)
         d->mapping = NULL;
     pthread_mutex_unlock(&d->ws->lock);
     return ret;
 }
-uint32_t poulsback_ws_render_depth_scene_version(struct poulsback_ws_render *r)
-{
-    uint32_t version = 0;
-    if (!r)
-        return 0;
-    pthread_mutex_lock(&r->ws->lock);
-    if (!r->held && !r->error)
-        version = POULSBACK_RENDER_DEPTH_SCENE_ABI;
-    pthread_mutex_unlock(&r->ws->lock);
-    return version;
-}
 /* Drops a completed job's reference. A failed cleanup keeps the slot and the count, for the next
  * reap. */
-static int release_job_image(struct poulsback_ws *ws, struct poulsback_ws_image **slot)
+static int release_job_image(struct poulsback_ws_image **slot)
 {
     struct poulsback_ws_image *image = *slot;
     int ret;
@@ -1264,14 +1246,15 @@ static int release_job_image(struct poulsback_ws *ws, struct poulsback_ws_image 
     --image->gpu_refs;
     if ((ret = image_unref_locked(image))) {
         ++image->gpu_refs;
-        ws->cleanup_error = ret;
         return ret;
     }
     *slot = NULL;
     return 0;
 }
-/* One poll finds which jobs still run, so a reap costs one system call while they do. */
-static int reap_locked(struct poulsback_ws_render *r)
+/* One poll finds which jobs still run, so a reap costs one system call while they do. COUNT: a
+ * job's -EIO is noted as a loss (job_lost_locked), for the reset status; the render's destroy does
+ * not count, as the engine's waits there do not (syncobj_wait in poulsback_engine.c). */
+static int reap_locked(struct poulsback_ws_render *r, bool count)
 {
     struct pipe_fence_handle *fences[POULSBACK_FENCE_POLL_MAX];
     bool ready[POULSBACK_FENCE_POLL_MAX];
@@ -1290,27 +1273,25 @@ static int reap_locked(struct poulsback_ws_render *r)
             const bool pending = next < polled && !ready[next++];
             int status = 0;
             ret = pending ? 0 : poulsback_fence_completion(job->fence, &status);
-            if (ret && ret != -EINTR)
-                return render_hold(r, ret);
+            if ((ret && ret != -EINTR) || status < 0) {
+                ret = ret ? ret : status;
+                return render_hold(r, count ? job_lost_locked(r, job, ret) : ret);
+            }
             if (ret == -EINTR || !status) {
                 first = -EBUSY;
                 link = &job->next;
                 continue;
             }
-            if (status < 0)
-                return render_hold(r, status);
             poulsback_fence_reference(&job->fence, NULL);
             job->retired = true;
         }
-        if ((ret = release_job_image(r->ws, &job->target)) ||
-            (ret = release_job_image(r->ws, &job->source)))
+        if ((ret = release_job_image(&job->target)) || (ret = release_job_image(&job->source)))
             return ret;
         if (job->depth) {
             --job->depth->gpu_refs;
             ret = depth_unref_locked(job->depth);
             if (ret) {
                 ++job->depth->gpu_refs;
-                r->ws->cleanup_error = ret;
                 return ret;
             }
             job->depth = NULL;
@@ -1333,7 +1314,7 @@ int poulsback_ws_render_reap(struct poulsback_ws_render *r)
     if (!r)
         return -EINVAL;
     pthread_mutex_lock(&r->ws->lock);
-    ret = reap_locked(r);
+    ret = reap_locked(r, true);
     pthread_mutex_unlock(&r->ws->lock);
     return ret;
 }
@@ -1343,14 +1324,14 @@ int poulsback_ws_render_reap(struct poulsback_ws_render *r)
 int poulsback_ws_render_draw(struct poulsback_ws_render *r, const poulsback_frame_shape *shape,
                              const struct poulsback_frame_vertices *vertices)
 {
-    if (!r || !r->engine || !shape || !vertices)
+    if (!r || !r->engine)
         return -EINVAL;
     return poulsback_engine_draw(r->engine, shape, vertices);
 }
 int poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r, const poulsback_frame_shape *shape,
                                  const struct poulsback_frame_gpu_draw *draw)
 {
-    if (!r || !r->engine || !shape || !draw)
+    if (!r || !r->engine)
         return -EINVAL;
     return poulsback_engine_draw_gpu(r->engine, shape, draw);
 }
@@ -1358,14 +1339,14 @@ int poulsback_ws_render_draw_gpu_pair(struct poulsback_ws_render *r,
                                       const poulsback_frame_shape *const shape[2],
                                       const struct poulsback_frame_gpu_draw draw[2])
 {
-    if (!r || !r->engine || !shape || !draw)
+    if (!r || !r->engine)
         return -EINVAL;
     return poulsback_engine_draw_gpu_pair(r->engine, shape, draw);
 }
 int poulsback_ws_render_stream(struct poulsback_ws_render *r, uint32_t bytes, uint32_t alignment,
                                void **cpu, uint64_t *address, uint32_t *handle)
 {
-    if (!r || !r->engine || !cpu || !address || !handle)
+    if (!r || !r->engine)
         return -EINVAL;
     return poulsback_engine_stream(r->engine, bytes, alignment, cpu, address, handle);
 }
@@ -1379,13 +1360,13 @@ bool poulsback_ws_render_local_fits(struct poulsback_ws_render *r, uint32_t vert
 int poulsback_ws_render_local(struct poulsback_ws_render *r, enum poulsback_local_stage stage,
                               uint32_t stride, uint32_t bytes, uint64_t *address)
 {
-    if (!r || !r->engine || !stride || !bytes || !address)
+    if (!r || !r->engine)
         return -EINVAL;
     return poulsback_engine_local(r->engine, stage, stride, bytes, address);
 }
 int poulsback_ws_render_witness(struct poulsback_ws_render *r, const char *name, uint32_t *address)
 {
-    if (!r || !r->engine || !name || !address)
+    if (!r || !r->engine)
         return -EINVAL;
     return poulsback_engine_witness(r->engine, name, address);
 }
@@ -1398,7 +1379,7 @@ int poulsback_ws_render_prepare(struct poulsback_ws_render *r,
                                 const struct poulsback_frame_space *space,
                                 const struct poulsback_frame_prepare *items, uint32_t count)
 {
-    if (!r || !r->engine || !space || (count && !items))
+    if (!r || !r->engine)
         return -EINVAL;
     return poulsback_engine_prepare(r->engine, space, items, count);
 }
@@ -1444,7 +1425,7 @@ bool poulsback_ws_frame_open(struct poulsback_ws *ws, uint64_t sequence)
 static void reap_all_locked(struct poulsback_ws *ws)
 {
     for (struct poulsback_ws_render *r = ws->renders; r; r = r->next)
-        (void)reap_locked(r);
+        (void)reap_locked(r, true);
 }
 /* Whether IMAGE is an own one that no submitted job uses, as of the last reap. */
 static bool own_idle(const struct poulsback_ws_image *image)
@@ -1607,9 +1588,10 @@ int poulsback_ws_render_query(struct poulsback_ws_render *r, uint8_t mask, uint3
 void poulsback_ws_render_query_counts(struct poulsback_ws_render *r, uint32_t slot,
                                       uint32_t counts[8])
 {
-    memset(counts, 0, 8 * sizeof(*counts));
     if (r && r->engine)
         poulsback_engine_query_counts(r->engine, slot, counts);
+    else
+        memset(counts, 0, 8 * sizeof(*counts));
 }
 uint32_t poulsback_ws_render_draws(struct poulsback_ws_render *r)
 {
@@ -1662,11 +1644,9 @@ static void render_pin(struct poulsback_ws_render *r, struct poulsback_ws_depth 
     if (keep)
         ++depth->refs, ++depth->pins;
     if (old) {
-        int ret;
         --old->pins;
         /* a held, failed or mapped depth keeps the pin's reference */
-        if ((ret = depth_unref_locked(old)))
-            r->ws->cleanup_error = ret;
+        (void)depth_unref_locked(old);
     }
 }
 static int record_job(struct poulsback_ws_render *r, struct render_job *job,
@@ -1700,7 +1680,7 @@ static void cancel_job(struct poulsback_ws_render *r, struct render_job *job)
 {
     job->retired = true;
     job->sequence = 0;
-    (void)reap_locked(r);
+    (void)reap_locked(r, true);
 }
 /* In bytes; 0: the frame's width. */
 static uint32_t depth_stride(const struct poulsback_ws_depth *depth,
@@ -2013,7 +1993,7 @@ int poulsback_ws_render_destroy(struct poulsback_ws_render *r)
         (void)poulsback_engine_idle(r->engine);
     pthread_mutex_lock(&ws->lock);
     /* A failed job keeps the engine and its buffers. */
-    ret = reap_locked(r);
+    ret = reap_locked(r, false);
     if (ret && ret != -EBUSY)
         goto done;
     ret = poulsback_engine_destroy(r->engine, &status);
@@ -2026,7 +2006,7 @@ int poulsback_ws_render_destroy(struct poulsback_ws_render *r)
     }
     r->engine = NULL;
     render_pin(r, NULL);
-    ret = reap_locked(r);
+    ret = reap_locked(r, false);
     if (!ret) {
         for (link = &ws->renders; *link != r; link = &(*link)->next) {
         }

@@ -9,12 +9,8 @@
 #include <string.h>
 #include "sgx535_bytes.h"
 
-#define BACKGROUND_NORMALIZED_TILE16_POLICY 2u
-#define BACKGROUND_WINDOW_MESH_POLICY 3u
-
 static void image_layout(struct sgx535_background_image *out, uint32_t use_offset,
-                         uint32_t entry_offset, uint32_t pds_offset, uint32_t pds_bytes,
-                         uint32_t object_offset)
+                         uint32_t pds_offset, uint32_t pds_bytes, uint32_t object_offset)
 {
     static const uint32_t use_masks[] = {0xf, 0xf0, 0x7ff00};
     out->byte_count = 180;
@@ -36,7 +32,7 @@ static void image_layout(struct sgx535_background_image *out, uint32_t use_offse
                                                                1,
                                                                0,
                                                                SGX535_BACKGROUND_USE,
-                                                               entry_offset,
+                                                               use_offset,
                                                                8,
                                                                32,
                                                                use_masks[i],
@@ -71,45 +67,20 @@ static void image_geometry(struct sgx535_background_image *out)
         st32(out->bytes + 112 + i, 0x3f800000);
 }
 
-static enum sgx535_task_status construct(const struct sgx535_background_request *r, uint32_t policy,
+static enum sgx535_task_status construct(const struct sgx535_background_request *r,
                                          const struct sgx535_background_placement *placement,
                                          struct sgx535_background_image *out)
 {
-    uint32_t use[2], entry_offset, use_offset = 64, pds_offset = 768, object_offset = 0;
-    switch (policy) {
-    case SGX535_BACKGROUND_TASK_OWN_CONSTANT:
-        entry_offset = 64;
-        break;
-    case BACKGROUND_NORMALIZED_TILE16_POLICY:
-        if (r->width != 16 || r->height != 16)
-            return SGX535_TASK_UNSUPPORTED;
-        entry_offset = use_offset = SGX535_BACKGROUND_NORMALIZED_USE_OFFSET;
-        break;
-    case BACKGROUND_WINDOW_MESH_POLICY:
-        if (!placement)
-            return SGX535_TASK_INVALID;
-        if (!r->width || !r->height || r->width > 2048 || r->height > 2048 ||
-            placement->use_offset < SGX535_BACKGROUND_NORMALIZED_USE_OFFSET ||
-            (placement->use_offset & 31u) || placement->use_offset > 0xffffffffu - 8u ||
-            (placement->pds_offset & 31u) || placement->pds_offset > 0xffffffffu - 68u ||
-            (placement->object_offset & 15u) || placement->object_offset > 0xffffffffu - 68u)
-            return SGX535_TASK_UNSUPPORTED;
-        entry_offset = use_offset = placement->use_offset;
-        pds_offset = placement->pds_offset;
-        object_offset = placement->object_offset;
-        break;
-    default:
-        return SGX535_TASK_INVALID;
-    }
-    if (r->version != (policy == BACKGROUND_WINDOW_MESH_POLICY
-                           ? SGX535_BACKGROUND_WINDOW_MESH_VERSION
-                       : policy == BACKGROUND_NORMALIZED_TILE16_POLICY
-                           ? SGX535_BACKGROUND_NORMALIZED_TILE16_VERSION
-                           : SGX535_BACKGROUND_VERSION) ||
+    uint32_t use[2];
+    if (!r->width || !r->height || r->width > 2048 || r->height > 2048 ||
+        placement->use_offset < SGX535_BACKGROUND_NORMALIZED_USE_OFFSET ||
+        (placement->use_offset & 31u) || placement->use_offset > 0xffffffffu - 8u ||
+        (placement->pds_offset & 31u) || placement->pds_offset > 0xffffffffu - 68u ||
+        (placement->object_offset & 15u) || placement->object_offset > 0xffffffffu - 68u)
+        return SGX535_TASK_UNSUPPORTED;
+    if (r->version != SGX535_BACKGROUND_WINDOW_MESH_VERSION ||
         r->core_id != SGX535_ENGINE121_CORE_ID || r->revision != SGX535_ENGINE121_REVISION ||
-        r->reserved[0] || r->reserved[1] ||
-        (policy != BACKGROUND_WINDOW_MESH_POLICY &&
-         (r->width != r->height || (r->width != 16 && r->width != 64))))
+        r->reserved[0] || r->reserved[1])
         return SGX535_TASK_UNSUPPORTED;
     memset(out, 0, sizeof(*out));
     out->version = r->version;
@@ -118,7 +89,7 @@ static enum sgx535_task_status construct(const struct sgx535_background_request 
     out->width = r->width;
     out->height = r->height;
     out->packed_argb = r->packed_argb;
-    image_layout(out, use_offset, entry_offset, pds_offset, 56, object_offset);
+    image_layout(out, placement->use_offset, placement->pds_offset, 56, placement->object_offset);
     sgx535_limm_compose(1, 0, r->packed_argb, 1, use);
     st32(out->bytes, use[0]);
     st32(out->bytes + 4, use[1]);
@@ -134,22 +105,6 @@ static enum sgx535_task_status construct(const struct sgx535_background_request 
     return SGX535_TASK_OK;
 }
 
-enum sgx535_task_status
-sgx535_background_window_mesh_placed_seed(const struct sgx535_background_request *r,
-                                          const struct sgx535_background_placement *placement,
-                                          struct sgx535_background_image *out)
-{
-    if (!r || !placement || !out)
-        return SGX535_TASK_INVALID;
-    return construct(r, BACKGROUND_WINDOW_MESH_POLICY, placement, out);
-}
-enum sgx535_task_status
-sgx535_background_window_mesh_layout_seed(const struct sgx535_background_request *r,
-                                          uint32_t use_offset, struct sgx535_background_image *out)
-{
-    const struct sgx535_background_placement placement = {use_offset, 768u, 0};
-    return sgx535_background_window_mesh_placed_seed(r, &placement, out);
-}
 static int binding_valid(const struct sgx535_background_binding *b)
 {
     uint32_t i, j;
@@ -246,38 +201,17 @@ static enum sgx535_task_status bind_image(const struct sgx535_background_binding
     return SGX535_TASK_OK;
 }
 
-static enum sgx535_task_status bind_construct(const struct sgx535_background_request *r,
-                                              const struct sgx535_background_image *image,
-                                              const struct sgx535_background_binding *b,
-                                              uint32_t policy,
-                                              const struct sgx535_background_placement *placement,
-                                              struct sgx535_background_bound *work)
-{
-    enum sgx535_task_status status = construct(r, policy, placement, &work->image);
-    if (status != SGX535_TASK_OK)
-        return status;
-    if (POULSBACK_SELFCHECK && image && memcmp(image, &work->image, sizeof(*image)))
-        return SGX535_TASK_INVALID;
-    return bind_image(b, NULL, work);
-}
-
 static int bind_ranges_disjoint(const void *r, unsigned long bytes,
                                 const struct sgx535_background_binding *b,
                                 const struct sgx535_background_bound *out,
-                                const struct sgx535_background_bound *work,
-                                const struct sgx535_background_image *image)
+                                const struct sgx535_background_bound *work)
 {
     const struct {
         const void *address;
         unsigned long size;
-    } range[] = {{r, bytes},
-                 {b, sizeof(*b)},
-                 {out, sizeof(*out)},
-                 {work, sizeof(*work)},
-                 {image, sizeof(*image)}};
-    const unsigned count = image ? 5u : 4u;
+    } range[] = {{r, bytes}, {b, sizeof(*b)}, {out, sizeof(*out)}, {work, sizeof(*work)}};
 
-    for (unsigned i = 0; i < count; i++) {
+    for (unsigned i = 0; i < sizeof(range) / sizeof(range[0]); i++) {
         if (!range[i].address)
             return 0;
         for (unsigned j = 0; POULSBACK_SELFCHECK && j < i; j++)
@@ -314,7 +248,7 @@ static void sampled_image(struct sgx535_background_image *image, uint32_t versio
     image->revision = SGX535_ENGINE121_REVISION;
     image->width = width;
     image->height = height;
-    image_layout(image, use_offset, use_offset, pds_offset, 64, object_offset);
+    image_layout(image, use_offset, pds_offset, 64, object_offset);
     /* Copy the packed sample in pa0 to the pixel output and end. */
     st32(image->bytes, 0xa0000000);
     st32(image->bytes + 4, 0x28a50001);
@@ -347,8 +281,7 @@ static enum sgx535_task_status sampled_bind(
     const struct sgx535_background_reloc *target_reloc, const struct sgx535_background_binding *b,
     struct sgx535_background_bound *out, struct sgx535_background_bound *work)
 {
-    if (!bind_ranges_disjoint(request, bytes, b, out, work, NULL) ||
-        r->pds_offset > 0xffffffffu - 68u)
+    if (!bind_ranges_disjoint(request, bytes, b, out, work) || r->pds_offset > 0xffffffffu - 68u)
         return SGX535_TASK_INVALID;
     memset(work, 0, sizeof(*work));
     sampled_image(&work->image, version, r->width, r->height, r->use_offset, r->pds_offset,
@@ -417,23 +350,6 @@ enum sgx535_task_status sgx535_background_window_mesh_bind_placed(
     if (!r || !placement || !b || !work)
         return SGX535_TASK_INVALID;
     memset(work, 0, sizeof(*work));
-    return bind_construct(r, NULL, b, BACKGROUND_WINDOW_MESH_POLICY, placement, work);
-}
-enum sgx535_task_status sgx535_background_window_mesh_bind_placed_seed(
-    const struct sgx535_background_request *r, const struct sgx535_background_image *image,
-    const struct sgx535_background_binding *b, const struct sgx535_background_placement *placement,
-    struct sgx535_background_bound *work)
-{
-    if (!r || !image || !b || !placement || !work)
-        return SGX535_TASK_INVALID;
-    memset(work, 0, sizeof(*work));
-    return bind_construct(r, image, b, BACKGROUND_WINDOW_MESH_POLICY, placement, work);
-}
-enum sgx535_task_status sgx535_background_window_mesh_bind_layout_seed(
-    const struct sgx535_background_request *r, const struct sgx535_background_image *image,
-    const struct sgx535_background_binding *b, uint32_t use_offset,
-    struct sgx535_background_bound *work)
-{
-    const struct sgx535_background_placement placement = {use_offset, 768u, 0};
-    return sgx535_background_window_mesh_bind_placed_seed(r, image, b, &placement, work);
+    const enum sgx535_task_status status = construct(r, placement, &work->image);
+    return status == SGX535_TASK_OK ? bind_image(b, NULL, work) : status;
 }

@@ -66,8 +66,8 @@ a pass's job takes a utility slot.
 
 Both rings submit to the one engine context, so jobs complete in order. Idle,
 destroy, scratch-depth growth and unknown-owner checks cover every slot of both
-rings. The latter are written only after that slot is idle; they do not belong to the
-shared program/layout cache.
+rings. A slot's private CODE/background-object owners are written only while the slot is
+idle; they do not belong to the shared program/layout cache.
 
 #### Slot reuse
 
@@ -281,13 +281,14 @@ gives the slice up the same way. A slice whose outcome is unknown keeps its cont
 | An image acquire's `EBUSY` at the flush (`target mapped`) | the same as a client error: a CPU transfer of the target's storage this thread holds open, or one whose CPU access could not end (an acquire waits for another thread's open transfer, which only copies and unmaps) |
 | A capacity refusal of a framebuffer binding's own image (a stride staging image, a depth level's image) | the change waits, as a slice's does, and is made again before the next draw or clear, which is skipped and counted while it waits; the context goes on |
 | The same errno from a driver guard (the writer, the engine, an image acquire's other refusals) | a broken invariant: stops the context |
+| `EOPNOTSUPP` from the writer for a single prepared draw | the draw is [skipped and named](draw-state.md#a-draw-the-frame-writer-refuses), the context goes on; for anything else that was prepared it stops the context |
 | A draw's `EBUSY` for a buffer that the drawing thread itself has mapped, or that another thread keeps mapped for more than 2 s ([maps beside open calls](draw-state.md#maps-beside-open-calls)) | stops the context |
 | `EFAULT` and an errno outside the SUBMIT result contract ([submission results](../kernel/execution.md#submission-results)) | may follow a push: the job is never submitted twice |
 
 A mipmap pass's level dropped in any of these ways is made on the CPU instead
 ([GPU mipmap generation](resources.md#gpu-mipmap-generation)).
 
-Besides the rows marked so, only a device error, a failure after an append and any unknown
+Besides the rows marked so, only a device error, any other failure after an append and any unknown
 publication stop the context.
 
 At destroy a context that met capacity writes
@@ -333,8 +334,10 @@ and how clears and depth readback work.
 ### What the writer builds
 
 - **Frame state:** size and depth/no-depth select a persistent state.
-  The ordered mesh builders (`src/raster/sgx535_mesh.h`) create mask/clear,
-  terminate, event/PBE words and register templates once; the state has no
+  The scene constructor (`src/raster/sgx535_scene.h`) supplies its mask/clear and
+  terminate words, the pixel-event program and the launch registers once. The PBE
+  words name the target, so each frame writes its own (`pbe_words`), and a copy of
+  the event program that points to them. The state has no
   background object of its own (each job's background object below replaces
   BGOBJTAG). Clear colour is not part of frame-state or geometry-template
   identity.
@@ -364,8 +367,8 @@ and how clears and depth readback work.
 - **Split chain depth:** see [split chain depth](#split-chain-depth) below.
 - **Region frames:** see [region frame state](#region-frame-state) below, and
   [region frames](#region-frames) for when the context asks for one.
-- **COLOR0 draw template:** checked fragment/uniform/interpolation/window state
-  selects geometry/program sections in persistent arenas.
+- **COLOR0 draw template:** a draw's interpolation, uniforms and cull mode select
+  its program and state sections in persistent arenas.
 - **GPU draw:** vertex code is placed once per program identity. Attribute DMA
   names VBO spans in place; client arrays and converted indices go through the
   stream.
@@ -395,8 +398,9 @@ and how clears and depth readback work.
     discard.
 
 - **Per frame:** header, ordered draw entries, trailer, event and target PBE
-  fields. A smooth/backend colour draw selects the F32 family; COL0 iterates
-  through TC0, preserving the current vertex/PBE channel order.
+  fields. Each draw has one set of programs, whatever else its frame draws: a
+  colour input travels as the four F32 components of TC0, which keeps the
+  vertex/PBE channel order.
 
 ### Continuation witness
 
@@ -466,7 +470,7 @@ Such a frame has:
   frame makes no chain.
 
 The context's clip-space objects (W 1) move to the region's viewport and keep their
-pixels; a window-space CPU vertex must lie in the frame.
+pixels.
 
 The sampled background object (the load, or a clearing frame's continuation) samples
 the window's texture:
@@ -504,11 +508,14 @@ depth and it stores none (its scratch is bound for partial renders only).
 Up to 16 frame states and 256 COLOR0 draw groups per state are cached. PDS/code arenas use
 bounded chunks; recycling waits for successful GPU completion.
 
-A full state's groups are recycled only before a frame's first draw and, inside a preparation,
-only for its first item: an operation that needs more new groups than the state holds answers
+The writer draws only what a preparation reserved: each draw takes one item of the last one, and
+a draw without an item is refused, and what is left of that preparation is void.
+
+A full state's groups are recycled only in a frame's first preparation, before its items or for
+the first of them: an operation that needs more new groups than the state holds answers
 `POULSBACK_PREPARE_NO_FIT` with the groups it resolved kept.
 
-A refused draw leaves the frame as it was: a CPU draw takes back its own ISP record, and a GPU
+A refused draw uses its item and leaves the frame as it was: a CPU draw takes back its own ISP record, and a GPU
 draw marks the frame's TA as sampling textures only once it is written.
 
 One hardware batch holds what its slot buffers take, with no draw count of its own:
@@ -567,8 +574,7 @@ uncleared FBO or window, which st's `glInvalidate*` does not reach. Every condit
   [mixed framebuffer](resources.md#mixed-framebuffers); a depth or stencil attachment only when
   the draw neither tests nor writes it (no depth test, depth write or stencil test): the
   attachment keeps its own load;
-- no depth copy, no polygon-offset pair, no indexed draw with primitive restart, and not a draw
-  rendered in bands;
+- no depth copy, no polygon-offset pair, and not a draw rendered in bands;
 - no blend, logic op, alpha test, alpha to coverage or discard; the colour mask writes every
   channel the format stores (an X8 channel need not be written);
 - filled, unculled triangles without stipple or clip planes, the viewport and the scissor (when
@@ -584,8 +590,11 @@ uncleared FBO or window, which st's `glInvalidate*` does not reach. Every condit
   a slice of a capacity split, or a later part of a run drawn alone, keeps the load.
 
 Anything else keeps the load. The part's colour then starts undefined, as after a colour
-clear's DISCARD, and is the draw's. The `colour_loads_*` [metrics](../../development/diagnostics.md)
-count the parts by load kind; `poulsback-draw-runs` checks which first draws cover.
+clear's DISCARD, and is the draw's. If the
+[frame writer refuses the draw](draw-state.md#a-draw-the-frame-writer-refuses), the part is dropped
+and the next one loads (both are counted). The `colour_loads_*`
+[metrics](../../development/diagnostics.md) count the parts by load kind; `poulsback-draw-runs`
+checks which first draws cover.
 
 #### Pending clears
 
@@ -654,8 +663,10 @@ Capacity has a distinct preparation result.
 - Negative allocation/validation errors preserve their primary error and stop the
   operation.
 - A fresh oversized operation fails explicitly.
-- An unexpected emission failure stops the context without replay. What a refused
-  submission does is in [frames refused at submission](#frames-refused-at-submission) and
+- An unexpected emission failure stops the context without replay, except the frame writer's
+  [refusal of a single draw](draw-state.md#a-draw-the-frame-writer-refuses), which is skipped.
+  What a refused submission does is in
+  [frames refused at submission](#frames-refused-at-submission) and
   [client errors and context stops](#client-errors-and-context-stops).
 
 A batch of clears alone renders with an object that writes nothing. Logical attachment
@@ -664,7 +675,12 @@ lifetime, clears and submission are owned by `poulsback_context_frame.c`.
 ### Clears and depth readback
 
 A full colour/depth clear restarts the open frame at depth 1.0; a clear depth other
-than 1.0 is then written by a quad. A clear that does not start the frame over
+than 1.0 is then written by a quad. Such a clear without room for its quads is skipped
+whole: the draws before it stay dropped and the frame's state is put back. A frame that
+began with a load of its colour, also under a clear of depth or stencil alone, or with a
+draw over the whole target loads the target again before the next draw. A depth or stencil
+clear made earlier in such a frame is lost with the dropped draws: later draws test
+against undefined values. A clear that does not start the frame over
 (scissored, or of some buffers) is a quad after the frame's draws with its own ISP
 words. A frame that no full clear began loads its colour and depth
 ([target path](resources.md#surface-and-sampler-ownership)).
@@ -683,18 +699,21 @@ A stored 1.0 (0xFFFFFF) reads 0xFFFF and every 16-bit value survives a write and
 read. Rendering and blits keep the planes' 24 bits, so `GL_DEPTH_BITS` says 16 while
 ordering is decided at 24.
 
-Z24S8 stencil is initialized by a separate full-target ALWAYS/REPLACE object before
-its first stencil draw, with any full-mask clear value. Without a stencil clear, the
-previous clear value can be used only while no draw has written it.
+In a frame that a whole clear starts, a separate full-target ALWAYS/REPLACE object writes
+the Z24S8 stencil's clear value before the first stencil draw. A frame whose clear leaves
+the stencil out, or has a partial stencil write mask, loads the planes instead, unless they
+are a window's and hold nothing since its swap; a masked clear is then an object that writes
+under its mask.
 
 [Native state construction](../../hardware/3d.md#current-draw-state) owns the
 ISP/MTE/PDS word contracts.
 
 ### Tests
 
-`poulsback-frame-writer` compares COLOR0 template words after relocation;
-`poulsback-frame-gpu` follows state, programs and constants from register tables on
-fake BOs, including mixed GPU/CPU draws and memo reuse. These fixtures are CPU checks.
+`poulsback-frame-writer` compares the frame state's and the draw templates' words with
+recorded ones, wherever the writer placed them; `poulsback-frame-gpu` follows state,
+programs and constants from register tables on fake BOs, including mixed GPU/CPU draws
+and memo reuse. These fixtures are CPU checks.
 [Tests](../../development/tests.md#graphics-apis) owns how to run them.
 
 ## Region frames
@@ -800,8 +819,8 @@ tile. The ISP renders only the box's tiles.
 
 The frame copies the state's terminate record and its PDS program after its TA stream
 and links the copy from the stream's last state task. When the TA window leaves no
-room for the copy, or the state's terminate does not have the expected form, the frame
-renders every tile from the origin (a `POULSBACK_TRACE` line says so).
+room for the copy, the frame renders every tile from the origin (a `POULSBACK_TRACE`
+line says so).
 
 #### Macrotiles and parameter pages
 
@@ -822,8 +841,9 @@ ones would be skipped with PROCESSEMPTY clear, as the frame keeps it).
 
 #### Depth and whole-frame fallbacks
 
-- The ZLS store drops FORCEZSTORE.
-- A frame without depth stores no depth at all.
+- A job whose box starts at a later tile stores without FORCEZSTORE.
+- A frame without depth stores no depth at all, on a kernel that
+  [splits such a job](#kernel-support).
 - A frame with a depth attachment renders every tile from the origin.
 - The frame ends whole when the region's top-left pixel is not a whole tile, and when
   the sampled load's texture, the frame's height in whole pitch rows, would not have
@@ -961,7 +981,7 @@ in two cases:
   have replaced stays and still serves the frames it holds);
 - while a kept job waits for its resubmission.
 
-The first such case is logged once a process. A job holding draws ends before that first
+The first refused allocation is logged, once a process. A job holding draws ends before that first
 cut, once, as a batch that does not fit, so those draws still render.
 
 The kernel counts a partial render of a cut job without the scratch as
@@ -1075,15 +1095,20 @@ takes no DPM context or parameter pages.
 
 The context marks the draw (`poulsback_frame_gpu_draw.sample`) when all of these hold:
 
+- the frame is not the [tail job](resources.md#tail-job-for-the-smallest-levels), which draws
+  several levels;
 - its read is unit 0's alone, the PDS's own (`poulsback_fragment_unit_varying`), in a
   plain form: no USE filter, wrap, decode or component move. An X8 target may take the
   X8 view's forced 1.0 alpha, its X byte then the sampled texel's, which X8 sampling,
   scanout and readback ignore; a dma-buf exported as X8 and imported as ARGB would see
   it;
-- its result is written unchanged;
-- no query counts it;
-- util_blitter samples with normalized coordinates (a screen below GLSL 1.30, so no
-  TXF copy).
+- its result is written unchanged, and the target is not R8G8, whose tile holds R and B
+  exchanged;
+- no query counts it.
+
+util_blitter's coordinates are normalized here: it copies through TXF only from GLSL
+1.30 on
+([what that needs first](draw-state.md#constants-flat-shading-and-ownership)).
 
 The mark carries the read's texture words (DOUTT0-2, as the draw's fragment makes them)
 and the blitter's coordinates at the target's edges:

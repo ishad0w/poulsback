@@ -515,21 +515,21 @@ enum sgx535_use_status sgx535_use_append(uint32_t *words, uint32_t *count, uint3
     return status;
 }
 
-/* imae.skipinv.u rDST, rSRC0.low, #4.low or rSRC1.low, saSA, u32. */
+/* imae.u rDST, rSRC0.low, #4.low or rSRC1.low, saSA, u32. */
 static void imae(uint32_t *w, uint32_t dst, uint32_t src0, bool src1_imm4, uint32_t src1,
-                 uint32_t sa)
+                 uint32_t sa, bool skipinv)
 {
     w[0] = UINT32_C(0x30000000) | dst << 21 | src0 << 14 | sa |
            (src1_imm4 ? UINT32_C(0x80000200) : src1 << 7);
-    w[1] = src1_imm4 ? UINT32_C(0xa8820080) : UINT32_C(0xa8800080);
+    w[1] = (src1_imm4 ? UINT32_C(0xa8020080) : UINT32_C(0xa8000080)) | (uint32_t)skipinv << 23;
 }
 
 enum sgx535_use_status sgx535_use_index(uint32_t *words, uint32_t addr, uint32_t index_bank,
-                                        uint32_t index, uint32_t mask)
+                                        uint32_t index, uint32_t mask, bool skipinv)
 {
     const struct sgx535_use_instruction bound = {
         .opcode = SGX535_USE_AND,
-        .skipinv = 1,
+        .skipinv = skipinv,
         .dst = {SGX535_USE_R, (uint8_t)addr, 0},
         .src = {{0}, {SGX535_USE_R, (uint8_t)addr, 0}, {SGX535_USE_SA, (uint8_t)mask, 0}}};
     if (addr >= SGX535_USE_TEMPS || index_bank > SGX535_USE_SA ||
@@ -537,15 +537,8 @@ enum sgx535_use_status sgx535_use_index(uint32_t *words, uint32_t addr, uint32_t
         return SGX535_USE_ERR_RANGE;
     /* PCK U16 into the low half, the only one IMAE uses. */
     words[0] = UINT32_C(0x20000000) | addr << 21 | index << 7 | index_bank << 30;
-    words[1] = UINT32_C(0x40811ccc);
+    words[1] = UINT32_C(0x40011ccc) | (uint32_t)skipinv << 23;
     return sgx535_use_encode(&bound, words + 2);
-}
-
-void sgx535_use_run_invalid(uint32_t *words, uint32_t count)
-{
-    for (uint32_t i = 0; i < count; i++)
-        if (words[2u * i + 1u] >> 27 != 31u)
-            words[2u * i + 1u] &= ~(UINT32_C(1) << 23);
 }
 
 void sgx535_use_skip_tail(uint32_t *words, uint32_t count)
@@ -560,12 +553,14 @@ void sgx535_use_skip_tail(uint32_t *words, uint32_t count)
 }
 
 enum sgx535_use_status sgx535_use_fetch4(uint32_t *words, uint32_t dst, uint32_t addr,
-                                         uint32_t index_bank, uint32_t index, uint32_t mask)
+                                         uint32_t index_bank, uint32_t index, uint32_t mask,
+                                         bool skipinv)
 {
-    enum sgx535_use_status status = sgx535_use_index(words, addr, index_bank, index, mask);
+    enum sgx535_use_status status = sgx535_use_index(words, addr, index_bank, index, mask, skipinv);
     const struct sgx535_use_instruction wait = {.opcode = SGX535_USE_WDF};
-    imae(words + 4, addr, addr, true, 0, 0);
-    words[6] = UINT32_C(0xa0000000) | dst << 21 | addr << 14, words[7] = UINT32_C(0xe8833000);
+    imae(words + 4, addr, addr, true, 0, 0, skipinv);
+    words[6] = UINT32_C(0xa0000000) | dst << 21 | addr << 14,
+    words[7] = UINT32_C(0xe8033000) | (uint32_t)skipinv << 23;
     return status != SGX535_USE_OK ? status : sgx535_use_encode(&wait, words + 8);
 }
 
@@ -577,7 +572,7 @@ enum sgx535_use_status sgx535_use_local(uint32_t *words, const struct sgx535_use
         (x->base.bank != SGX535_USE_R && x->base.bank != SGX535_USE_SA) ||
         !source0(&x->base, &base, true))
         return SGX535_USE_ERR_RANGE;
-    imae(words, x->offset, x->index, true, 0, x->constant);
+    imae(words, x->offset, x->index, true, 0, x->constant, true);
     /* LDLD and STLD: AMODE local, MOEEXPAND, SKIPINV; BPCACHE on the load only. The load's S2 is
      * the captured #0 range form, the store's its data. */
     if (x->store) {
@@ -623,6 +618,6 @@ enum sgx535_use_status sgx535_use_pipe_base(uint32_t *words, uint32_t dst, uint3
     status = sgx535_use_encode(&scale_in, words);
     if (status == SGX535_USE_OK)
         status = sgx535_use_encode(&pipe_in, words + 2);
-    imae(words + 4, dst, scale_temp, false, pipe_temp, base);
+    imae(words + 4, dst, scale_temp, false, pipe_temp, base, true);
     return status;
 }

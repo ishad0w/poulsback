@@ -158,7 +158,7 @@ int main(void)
             {.mask = UINT_MAX, .declared = 1, .to_one = true, .skipped = true}};
         struct packed whole, one;
         drawn((struct samples){.mask = UINT_MAX}, clear, &whole);
-        CHECK(whole.shape.mesh.scene.foreground.width == 64 && whole.fragment.derivative_target);
+        CHECK(whole.shape.scene.foreground.width == 64 && whole.fragment.derivative_target);
         for (unsigned i = 0; i < ARRAY_SIZE(alike); i++) {
             drawn(alike[i], clear, &one);
             CHECK(!memcmp(&whole.shape, &one.shape, sizeof(one.shape)) &&

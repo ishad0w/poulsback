@@ -22,10 +22,8 @@ enum sgx535_spm_step {
 };
 
 #define SGX535_SPM_ACTIONS 64u
-/* The dummy pair: two buffers of this size; 0x48c and 0x490 take their offsets
- * from 0xcb0's base with this enable bit. */
-#define SGX535_SPM_DUMMY_BYTES UINT32_C(0x40000)
-#define SGX535_SPM_DUMMY_ENABLE UINT32_C(0x80000000)
+/* 0x48c and 0x490: the stencil plane lies at a base of its own. */
+#define SGX535_SPM_STENCIL_BASE_ENABLE UINT32_C(0x80000000)
 /* 0x630 as the handoff writes it before the store and after the load: ALLOC and LS on c,
  * DALLOC on !c. */
 #define SGX535_SPM_HANDOFF_DPM_ID(id, c) (((id) & ~UINT32_C(3)) | ((c) ^ 1u) << 1 | (c))
@@ -36,7 +34,8 @@ struct sgx535_spm_program {
 };
 
 /* T, one TE step: one more page for the TE with the vertex data master left
- * paused. zls is 0x624 now; the step writes zls + 1, never past ceiling. */
+ * paused. zls is 0x624 now; the step writes zls + 1, never past ceiling. The
+ * caller writes the DPM's RESTART (0x69c = 1) after it. */
 enum sgx535_engine121_status sgx535_spm_te_step_build(uint32_t zls, uint32_t ceiling,
                                                       struct sgx535_spm_program *out);
 
@@ -120,22 +119,16 @@ enum sgx535_spm_render_kind {
 #define SGX535_SPM_DEPTH 1u
 #define SGX535_SPM_STENCIL 2u
 
-struct sgx535_spm_dummy {
-    uint32_t base;        /* 0xcb0: 1 MiB aligned */
-    uint32_t load, store; /* the two buffers' GPU addresses above base */
-};
-
 struct sgx535_spm_render {
     uint32_t kind;
     /* SUBMIT's raster writes for the job, WRITEs only, ZLOADFORMAT not 3. */
     const struct sgx535_engine121_action *client;
     uint32_t client_count;
     const struct sgx535_engine121_scene_binding *scene;
-    uint32_t planes; /* SGX535_SPM_DEPTH | SGX535_SPM_STENCIL; none: the dummy pair */
+    uint32_t planes; /* SGX535_SPM_DEPTH | SGX535_SPM_STENCIL, at least one */
     uint32_t done;   /* partial renders before this one (FINAL: at least 1) */
     /* BGOBJTAG of the renders after the first; 0 keeps the job's own. */
     uint32_t continuation;
-    struct sgx535_spm_dummy dummy;
     /* The draw-mask scratch's ZLS base values (low 28 address bits; ON 0: none): with one,
      * the renders between the job's first load and its own store go through it as F32Z, its
      * stencil plane apart, so STOREMASK and LOADMASK carry the ISP draw mask in the sign bit

@@ -11,7 +11,6 @@
 #include "sgx535_vertex.h"
 #include "sgx535_fs.h"
 #include <errno.h>
-#include <stdlib.h>
 #include <string.h>
 
 void poulsback_frame_fragment_init(const struct sgx535_fs_variant *v, uint64_t id,
@@ -59,8 +58,8 @@ static const struct program_place *place_find(const struct poulsback_frame_write
     return NULL;
 }
 /* Whether the programs fit from the current placement cursors; placed code stays. An empty batch
- * may recycle after waiting, as programs() does. */
-static bool code_room(const struct poulsback_frame_writer *w, const struct poulsback_frame_space *s,
+ * may recycle after waiting (poulsback_frame_programs_prepare). */
+static bool code_room(const struct poulsback_frame_writer *w, const struct poulsback_frame_plan *s,
                       bool recycle)
 {
     uint32_t places = recycle ? 0 : w->places;
@@ -68,10 +67,7 @@ static bool code_room(const struct poulsback_frame_writer *w, const struct pouls
     uint32_t used = recycle ? 0 : w->program_used;
     for (uint32_t i = 0; i < s->program_count; ++i) {
         const struct poulsback_frame_gpu_program *p = &s->program[i];
-        bool found = !recycle && place_find(w, p->id);
-        for (uint32_t k = 0; k < i; ++k)
-            found |= s->program[k].id == p->id;
-        if (found)
+        if (!recycle && place_find(w, p->id))
             continue;
         if (!p->id || !p->instruction_count || p->instruction_count > PROGRAM_CHUNK / 8u ||
             places == PROGRAMS)
@@ -110,9 +106,9 @@ static struct frame_limits open_limits(const struct poulsback_frame_writer *w)
                    : frame_limits(POULSBACK_FRAME_PDS_BYTES, POULSBACK_FRAME_VERTEX_BYTES);
 }
 static bool space_room(const struct poulsback_frame_writer *w,
-                       const struct poulsback_frame_space *s, struct frame_limits limit)
+                       const struct poulsback_frame_space *s, const struct poulsback_frame_plan *p,
+                       struct frame_limits limit)
 {
-    uint32_t draws = w->open ? w->draw_count : 0;
     uint32_t stream = w->open ? w->vertex_bytes : 0;
     uint32_t pds = w->open ? w->gpu_pds_bytes : 0;
     uint32_t bos = w->open ? w->extra_count : 0;
@@ -120,93 +116,80 @@ static bool space_room(const struct poulsback_frame_writer *w,
     uint32_t window = (s->objects - s->item_count) * WINDOW_CPU_DRAW;
     for (uint32_t i = 0; i < s->item_count; ++i)
         window += s->items[i].gpu ? WINDOW_GPU_DRAW : WINDOW_CPU_DRAW;
-    if (!s->objects || s->objects > POULSBACK_FRAME_MAX_DRAWS ||
-        window > TA_WINDOW - (w->open ? w->window_bytes : 0) || stream > limit.stream ||
-        s->stream_bytes > limit.stream - stream || pds > limit.pds ||
-        s->gpu_pds_bytes > limit.pds - pds || s->bo_count > POULSBACK_FRAME_EXTRA_BOS ||
-        s->anonymous_bos > POULSBACK_FRAME_EXTRA_BOS ||
-        s->program_count > POULSBACK_FRAME_SPACE_PROGRAMS)
+    if (window > TA_WINDOW - (w->open ? w->window_bytes : 0) || stream > limit.stream ||
+        p->stream_bytes > limit.stream - stream || pds > limit.pds ||
+        p->gpu_pds_bytes > limit.pds - pds || s->anonymous_bos > POULSBACK_FRAME_EXTRA_BOS)
         return false;
-    for (uint32_t i = 0; i < s->bo_count; ++i) {
-        bool found = s->bo[i] == w->indices.handle ||
-                     (w->open && (s->bo[i] == w->pds.handle || s->bo[i] == w->vertices.handle));
-        if (!s->bo[i])
-            return false;
+    for (uint32_t i = 0; i < p->bo_count; ++i) {
+        bool found = p->bo[i] == w->indices.handle ||
+                     (w->open && (p->bo[i] == w->pds.handle || p->bo[i] == w->vertices.handle));
         for (uint32_t k = w->open ? w->extra_count : 0; !found && k--;)
-            if (s->bo[i] == w->extra[k]) {
-                found = true;
-                break;
-            }
-        for (uint32_t k = 0; !found && k < i; ++k)
-            if (s->bo[i] == s->bo[k]) {
-                found = true;
-                break;
-            }
+            found = p->bo[i] == w->extra[k];
         bos += !found;
     }
-    const bool prepared = w->open && w->prepared;
+    /* the frame's first operation may recycle the chunks */
+    const bool unprepared = !w->open || !w->prepared;
     bool recycle =
-        !draws && !prepared && w->places &&
+        unprepared && w->places &&
         (w->places > PROGRAMS - PROGRAM_RESERVE ||
          (w->program_current + 1u == PROGRAM_CHUNKS && w->program_used > PROGRAM_CHUNK / 2u));
     return bos + s->anonymous_bos <= POULSBACK_FRAME_EXTRA_BOS &&
-           (code_room(w, s, recycle) || (!draws && !prepared && code_room(w, s, true)));
+           (code_room(w, p, recycle) || (unprepared && code_room(w, p, true)));
 }
 bool poulsback_frame_room(const struct poulsback_frame_writer *w,
                           const struct poulsback_frame_space *s)
 {
-    struct poulsback_frame_space planned;
+    struct poulsback_frame_plan planned;
     return poulsback_frame_space_plan(w, s, &planned);
 }
-/* Program ID's DOUTU0 address fields, placing it first if needed. */
+/* Places program ID, which has no place yet. */
 static int program_place(struct poulsback_frame_writer *w, uint64_t id, const uint32_t *words,
-                         uint32_t instructions, uint32_t data_master, uint32_t *link, bool reserve)
+                         uint32_t instructions)
+{
+    uint32_t bytes = instructions * 8u, at = align(w->program_used, 16);
+    if (!instructions || bytes > PROGRAM_CHUNK)
+        return POULSBACK_REFUSED(-E2BIG);
+    if (w->places == PROGRAMS)
+        return -ENOSPC;
+    if (!w->program_chunks || at + bytes > code_chunk_bytes(w->program_current, PROGRAM_CHUNK)) {
+        uint32_t next = w->program_chunks ? w->program_current + 1u : 0;
+        while (next < PROGRAM_CHUNKS && bytes > code_chunk_bytes(next, PROGRAM_CHUNK))
+            next++;
+        if (next == PROGRAM_CHUNKS)
+            return -ENOSPC;
+        /* a chunk skipped as too small is made too */
+        while (w->program_chunks <= next) {
+            int ret = w->ops.alloc(w->ops.data, POULSBACK_BO_CLASS_CODE,
+                                   code_chunk_bytes(w->program_chunks, PROGRAM_CHUNK),
+                                   &w->program[w->program_chunks]);
+            if (ret)
+                return ret;
+            w->program_chunks++;
+        }
+        w->program_current = next;
+        at = 0;
+    }
+    poulsback_frame_put(&w->program[w->program_current], at, words, bytes);
+    uint32_t slot = place_slot(id);
+    w->place[w->places++] = (struct program_place){id, w->program_current, at};
+    while (w->place_hash[slot])
+        slot = (slot + 1u) & (PLACE_HASH - 1u);
+    w->place_hash[slot] = (uint16_t)w->places;
+    w->program_used = at + bytes;
+    return 0;
+}
+/* Program ID's DOUTU0 address fields; -ENOSPC when the draw's preparation did not place it. */
+static int program_link(const struct poulsback_frame_writer *w, uint64_t id, uint32_t data_master,
+                        uint32_t *link)
 {
     const struct program_place *p = place_find(w, id);
-    struct sgx535_use_code_bank_input code;
     struct sgx535_pds_use_link_projection l;
-    const struct poulsback_frame_bo *bo;
-    if (!p) {
-        if (w->prepared && !reserve)
-            return -ENOSPC;
-        uint32_t bytes = instructions * 8u, at = align(w->program_used, 16);
-        if (!instructions || bytes > PROGRAM_CHUNK)
-            return POULSBACK_REFUSED(-E2BIG);
-        if (w->places == PROGRAMS)
-            return -ENOSPC;
-        if (!w->program_chunks ||
-            at + bytes > code_chunk_bytes(w->program_current, PROGRAM_CHUNK)) {
-            uint32_t next = w->program_chunks ? w->program_current + 1u : 0;
-            while (next < PROGRAM_CHUNKS && bytes > code_chunk_bytes(next, PROGRAM_CHUNK))
-                next++;
-            if (next == PROGRAM_CHUNKS)
-                return -ENOSPC;
-            /* a chunk skipped as too small is made too */
-            while (w->program_chunks <= next) {
-                int ret = w->ops.alloc(w->ops.data, POULSBACK_BO_CLASS_CODE,
-                                       code_chunk_bytes(w->program_chunks, PROGRAM_CHUNK),
-                                       &w->program[w->program_chunks]);
-                if (ret)
-                    return ret;
-                w->program_chunks++;
-            }
-            w->program_current = next;
-            at = 0;
-        }
-        poulsback_frame_put(&w->program[w->program_current], at, words, bytes);
-        struct program_place *add = &w->place[w->places++];
-        uint32_t slot = place_slot(id);
-        *add = (struct program_place){id, w->program_current, at};
-        while (w->place_hash[slot])
-            slot = (slot + 1u) & (PLACE_HASH - 1u);
-        w->place_hash[slot] = (uint16_t)w->places;
-        p = add;
-        w->program_used = at + bytes;
-    }
-    bo = &w->program[p->chunk];
-    code = (struct sgx535_use_code_bank_input){(uint32_t)bo->gpu_va, (uint32_t)bo->size,
-                                               (uint32_t)(bo->gpu_va + p->offset),
-                                               code_bank(bo->gpu_va, data_master), data_master};
+    if (!p)
+        return -ENOSPC;
+    const struct poulsback_frame_bo *bo = &w->program[p->chunk];
+    const struct sgx535_use_code_bank_input code = {
+        (uint32_t)bo->gpu_va, (uint32_t)bo->size, (uint32_t)(bo->gpu_va + p->offset),
+        code_bank(bo->gpu_va, data_master), data_master};
     if (sgx535_pds_use_link_project(&code, &l) != SGX535_PDS_USE_LINK_OK)
         return POULSBACK_REFUSED(-EINVAL);
     *link = l.address_fields;
@@ -235,24 +218,17 @@ static int programs_recycle(struct poulsback_frame_writer *w)
     }
     return ret;
 }
-/* At a frame's first draw: room for each of its draws to place new vertex and pixel programs, which
- * would otherwise fill the places mid-frame, else the chunks emptied first. */
-static int programs_room(struct poulsback_frame_writer *w)
-{
-    bool low = w->places > PROGRAMS - PROGRAM_RESERVE ||
-               (w->program_current + 1u == PROGRAM_CHUNKS && w->program_used > PROGRAM_CHUNK / 2u);
-    return !w->prepared && !w->draw_count && w->places && low ? programs_recycle(w) : 0;
-}
+/* The plan's programs placed. Before a frame's first operation the chunks are emptied when its
+ * draws could otherwise fill the places mid-frame. */
 int poulsback_frame_programs_prepare(struct poulsback_frame_writer *w,
-                                     const struct poulsback_frame_space *s)
+                                     const struct poulsback_frame_plan *s)
 {
     const bool low =
         w->places > PROGRAMS - PROGRAM_RESERVE ||
         (w->program_current + 1u == PROGRAM_CHUNKS && w->program_used > PROGRAM_CHUNK / 2u);
-    int e = !w->draw_count && !w->prepared && (low || !code_room(w, s, false)) ? programs_recycle(w)
-                                                                               : 0;
+    int e = !w->prepared && (low || !code_room(w, s, false)) ? programs_recycle(w) : 0;
     for (uint32_t i = 0; !e && i < s->program_count; ++i) {
-        uint32_t unused, emit[4];
+        uint32_t emit[4];
         const struct poulsback_frame_gpu_program *p = &s->program[i];
         if (place_find(w, p->id))
             continue;
@@ -262,28 +238,9 @@ int poulsback_frame_programs_prepare(struct poulsback_frame_writer *w,
             words = emit;
         if (!words)
             return -EINVAL;
-        e = program_place(w, p->id, words, p->instruction_count, 0, &unused, true);
+        e = program_place(w, p->id, words, p->instruction_count);
     }
     return e;
-}
-/* The SECONDARY task's nop.end and PROGRAM; once per frame without draws, a
- * full set of chunks is emptied after the GPU is done with them. */
-static int programs(struct poulsback_frame_writer *w,
-                    const struct poulsback_frame_gpu_program *program, uint32_t *nop,
-                    uint32_t *link)
-{
-    static const uint32_t nop_end[2] = {SGX535_VERTEX_NOP_END_LOW, SGX535_VERTEX_NOP_END_HIGH};
-    int ret = programs_room(w);
-    for (int attempt = 0; !ret && attempt < 2; attempt++) {
-        ret = program_place(w, NOP_END_ID, nop_end, 1, 0, nop, false);
-        if (!ret)
-            ret = program_place(w, program->id, program->words, program->instruction_count, 0, link,
-                                false);
-        if (ret != -ENOSPC || attempt || w->draw_count || w->prepared)
-            break;
-        ret = programs_recycle(w);
-    }
-    return ret;
 }
 /* A PDS program starts on a 32-byte boundary, the PDS data cache line: each program EMGD runs
  * starts there (the TA's address fields count 16-byte units and would take 16).
@@ -393,14 +350,11 @@ int poulsback_frame_cpu_state(struct poulsback_frame_writer *w,
                               const struct poulsback_frame_vertices *in, struct draw *x)
 {
     struct sgx535_mte_state rec = {0};
-    uint32_t emit[4], emit_link;
+    uint32_t emit_link;
     int ret;
-    if (in->isp_groups > 0x3fu || !(in->isp_groups & 1u) || !in->isp ||
-        !sgx535_mte_emit_program(SGX535_MTE_EMIT_COUNT, emit))
+    if (in->isp_groups > 0x3fu || !(in->isp_groups & 1u) || !in->isp)
         return POULSBACK_REFUSED(-EINVAL);
-    ret = programs_room(w);
-    if (!ret)
-        ret = program_place(w, STATE_EMIT_ID, emit, 2, 0, &emit_link, false);
+    ret = program_link(w, STATE_EMIT_ID, 0, &emit_link);
     if (ret)
         return ret;
     isp_groups(&rec, in->isp_groups, in->isp);
@@ -441,18 +395,18 @@ static uint32_t memo_key(const struct poulsback_frame_fragment *f, const uint32_
     }
     return n;
 }
-static bool space_program(struct poulsback_frame_space *s, uint64_t id, const uint32_t *words,
-                          uint32_t count)
+static bool plan_program(struct poulsback_frame_plan *s, uint64_t id, const uint32_t *words,
+                         uint32_t count)
 {
     for (uint32_t i = 0; i < s->program_count; ++i)
         if (s->program[i].id == id)
             return true;
-    if (s->program_count == POULSBACK_FRAME_SPACE_PROGRAMS)
+    if (s->program_count == FRAME_PLAN_PROGRAMS)
         return false;
     s->program[s->program_count++] = (struct poulsback_frame_gpu_program){id, words, count, 0};
     return true;
 }
-static bool space_bo(struct poulsback_frame_space *s, uint32_t handle)
+static bool plan_bo(struct poulsback_frame_plan *s, uint32_t handle)
 {
     if (!handle) /* not-yet-bound slot stream storage is already in SUBMIT */
         return true;
@@ -534,29 +488,21 @@ static uint32_t primary_pds_bytes(const struct poulsback_frame_gpu_draw *d)
     return 4u * (data + strides + d->element_count + 2u);
 }
 static bool space_plan(const struct poulsback_frame_writer *w,
-                       const struct poulsback_frame_space *in, struct poulsback_frame_space *s,
+                       const struct poulsback_frame_space *in, struct poulsback_frame_plan *s,
                        struct frame_limits limit)
 {
     static const uint32_t nop[2] = {SGX535_VERTEX_NOP_END_LOW, SGX535_VERTEX_NOP_END_HIGH};
     if (!in->objects || in->objects > POULSBACK_FRAME_MAX_DRAWS ||
         (in->item_count && (in->item_count != in->objects || !in->items)) ||
-        in->stream_bytes > POULSBACK_FRAME_VERTEX_BYTES ||
-        in->gpu_pds_bytes > POULSBACK_FRAME_PDS_BYTES - POULSBACK_FRAME_GPU_PDS ||
-        in->program_count > POULSBACK_FRAME_SPACE_PROGRAMS ||
-        in->bo_count > POULSBACK_FRAME_EXTRA_BOS) {
-        *s = *in;
+        in->stream_bytes > POULSBACK_FRAME_VERTEX_BYTES)
         return false;
-    }
-    memcpy(s, in, offsetof(struct poulsback_frame_space, bo));
-    if (in->bo_count)
-        memcpy(s->bo, in->bo, in->bo_count * sizeof(*s->bo));
-    if (in->program_count)
-        memcpy(s->program, in->program, in->program_count * sizeof(*s->program));
+    s->stream_bytes = in->stream_bytes;
+    /* the first program's start may be off the line */
+    s->gpu_pds_bytes = in->item_count ? PDS_FIRST_START : 0u;
+    s->bo_count = s->program_count = 0;
     bool memo = true;
-    if (s->item_count)
-        s->gpu_pds_bytes += PDS_FIRST_START; /* the first program's start may be off the line */
-    for (uint32_t i = 0; i < s->item_count; ++i) {
-        const struct poulsback_frame_prepare *item = &s->items[i];
+    for (uint32_t i = 0; i < in->item_count; ++i) {
+        const struct poulsback_frame_prepare *item = &in->items[i];
         const struct poulsback_frame_gpu_draw *d = item->gpu;
         if (!item->shape)
             return false;
@@ -568,15 +514,15 @@ static bool space_plan(const struct poulsback_frame_writer *w,
             if (item->isp_groups) {
                 s->stream_bytes += 4u * (1u + (uint32_t)__builtin_popcount(item->isp_groups)) + 15u;
                 s->gpu_pds_bytes += pds_charge(SGX535_MTE_TASK_WORDS * 4u);
-                if (!space_program(s, STATE_EMIT_ID, NULL, 2))
+                if (!plan_program(s, STATE_EMIT_ID, NULL, 2))
                     return false;
             }
         } else {
             if (!d->program || !d->element_count ||
                 d->element_count > POULSBACK_FRAME_GPU_ELEMENTS || !d->constant_count ||
                 d->constant_count > SGX535_VERTEX_CONSTANTS ||
-                !space_program(s, NOP_END_ID, nop, 1) ||
-                !space_program(s, d->program->id, d->program->words, d->program->instruction_count))
+                !plan_program(s, NOP_END_ID, nop, 1) ||
+                !plan_program(s, d->program->id, d->program->words, d->program->instruction_count))
                 return false;
             uint32_t primary = primary_pds_bytes(d);
             if (!primary)
@@ -587,14 +533,14 @@ static bool space_plan(const struct poulsback_frame_writer *w,
                            4u) +
                 pds_charge(primary);
             for (uint32_t k = 0; k < d->element_count; ++k)
-                if (!space_bo(s, d->element[k].handle))
+                if (!plan_bo(s, d->element[k].handle))
                     return false;
-            if (!space_bo(s, d->index_handle))
+            if (!plan_bo(s, d->index_handle))
                 return false;
             if (d->texture_bo_count > POULSBACK_FRAME_VERTEX_TEXTURES)
                 return false;
             for (uint32_t k = 0; k < d->texture_bo_count; ++k)
-                if (!space_bo(s, d->texture_bo[k]))
+                if (!plan_bo(s, d->texture_bo[k]))
                     return false;
             const struct poulsback_frame_fragment *f = d->fragment;
             if (f) {
@@ -605,16 +551,16 @@ static bool space_plan(const struct poulsback_frame_writer *w,
                     f->texture_bo_count > POULSBACK_FRAME_FRAGMENT_TEXTURES)
                     return false;
                 for (uint32_t k = 0; k < f->texture_bo_count; ++k)
-                    if (!space_bo(s, f->texture_bo[k]))
+                    if (!plan_bo(s, f->texture_bo[k]))
                         return false;
                 /* an item repeating the previous item's draw takes its pixel state again */
-                bool cached = (i && s->items[i - 1u].gpu == d) || (memo && pixel_cached(w, d));
+                bool cached = (i && in->items[i - 1u].gpu == d) || (memo && pixel_cached(w, d));
                 if (!cached) {
                     memo = false;
-                    if (!space_program(s, f->instruction_count ? f->id : NOP_END_ID,
-                                       f->instruction_count ? f->words : nop,
-                                       f->instruction_count ? f->instruction_count : 1) ||
-                        !space_program(s, STATE_EMIT_ID, NULL, 2))
+                    if (!plan_program(s, f->instruction_count ? f->id : NOP_END_ID,
+                                      f->instruction_count ? f->words : nop,
+                                      f->instruction_count ? f->instruction_count : 1) ||
+                        !plan_program(s, STATE_EMIT_ID, NULL, 2))
                         return false;
                     const uint32_t records = record_split(f, own_outputs(d)) ? 2u : 1u;
                     s->stream_bytes += records * (SGX535_MTE_EMIT_COUNT * 4u + 15u);
@@ -631,11 +577,11 @@ static bool space_plan(const struct poulsback_frame_writer *w,
             s->gpu_pds_bytes > POULSBACK_FRAME_PDS_BYTES - POULSBACK_FRAME_GPU_PDS)
             return false;
     }
-    return space_room(w, s, limit);
+    return space_room(w, in, s, limit);
 }
 bool poulsback_frame_space_plan(const struct poulsback_frame_writer *w,
                                 const struct poulsback_frame_space *in,
-                                struct poulsback_frame_space *s)
+                                struct poulsback_frame_plan *s)
 {
     return space_plan(w, in, s, open_limits(w));
 }
@@ -644,7 +590,7 @@ bool poulsback_frame_space_quick(const struct poulsback_frame_writer *w,
                                  uint32_t *gpu_pds_bytes)
 {
     if (!w->open || !w->draw_count || in->objects != 1 || in->item_count != 1 || !in->items ||
-        !in->items->shape || !in->items->gpu || in->program_count || in->bo_count)
+        !in->items->shape || !in->items->gpu)
         return false;
     const struct poulsback_frame_gpu_draw *d = in->items->gpu;
     const struct poulsback_frame_fragment *f = d->fragment;
@@ -658,13 +604,12 @@ bool poulsback_frame_space_quick(const struct poulsback_frame_writer *w,
           f->constant_count > 128u || f->texture_bo_count > POULSBACK_FRAME_FRAGMENT_TEXTURES)))
         return false;
     const uint32_t primary = primary_pds_bytes(d);
-    if (!primary || in->stream_bytes > POULSBACK_FRAME_VERTEX_BYTES ||
-        in->gpu_pds_bytes > POULSBACK_FRAME_PDS_BYTES)
+    if (!primary || in->stream_bytes > POULSBACK_FRAME_VERTEX_BYTES)
         return false;
     /* space_plan's charges with a new pixel state of two records, every BO new to the frame */
     uint32_t stream = in->stream_bytes + d->constant_count * 4u + 15u;
-    uint32_t pds = in->gpu_pds_bytes + PDS_FIRST_START + pds_charge(primary) +
-                   pds_charge(SGX535_VERTEX_SECONDARY_MAX_WORDS * 4u);
+    uint32_t pds =
+        PDS_FIRST_START + pds_charge(primary) + pds_charge(SGX535_VERTEX_SECONDARY_MAX_WORDS * 4u);
     uint32_t bos = in->anonymous_bos + d->element_count + 1u + d->texture_bo_count;
     if (f) {
         stream += 2u * (SGX535_MTE_EMIT_COUNT * 4u + 15u) + f->constant_count * 4u + 15u;
@@ -683,8 +628,8 @@ bool poulsback_frame_space_quick(const struct poulsback_frame_writer *w,
             (place_find(w, STATE_EMIT_ID) && (!f->instruction_count || place_find(w, f->id))));
 }
 bool poulsback_frame_quick_agrees(const struct poulsback_frame_writer *w,
-                                  const struct poulsback_frame_space *planned,
-                                  uint32_t stream_bytes, uint32_t gpu_pds_bytes)
+                                  const struct poulsback_frame_plan *planned, uint32_t stream_bytes,
+                                  uint32_t gpu_pds_bytes)
 {
     for (uint32_t i = 0; i < planned->program_count; i++)
         if (!place_find(w, planned->program[i].id))
@@ -695,7 +640,7 @@ bool poulsback_frame_room_in(const struct poulsback_frame_writer *w,
                              const struct poulsback_frame_space *s, uint64_t pds_bytes,
                              uint64_t vertex_bytes)
 {
-    struct poulsback_frame_space planned;
+    struct poulsback_frame_plan planned;
     return !w->open && space_plan(w, s, &planned, frame_limits(pds_bytes, vertex_bytes));
 }
 static void remember(struct poulsback_frame_writer *w, const struct poulsback_frame_fragment *f,
@@ -717,11 +662,10 @@ static int pixel_state(struct poulsback_frame_writer *w, const struct poulsback_
                        const uint32_t outputs[2], struct draw *x)
 {
     static const uint32_t texfloat = 0;
-    static const uint32_t nop_end[2] = {SGX535_VERTEX_NOP_END_LOW, SGX535_VERTEX_NOP_END_HIGH};
     struct sgx535_pixel_pds_request r = {0};
     struct sgx535_pixel_pds pds;
     struct sgx535_mte_state rec = {0};
-    uint32_t link, emit_link, nop = 0, emit[4], group[3], sec_words, key[MEMO_KEY], words;
+    uint32_t link, emit_link, nop = 0, group[3], sec_words, key[MEMO_KEY], words;
     uint64_t pds_va, sec_va;
     int ret;
     if (!f->id || f->id >= STATE_EMIT_ID || f->per_instance > 1u ||
@@ -748,16 +692,12 @@ static int pixel_state(struct poulsback_frame_writer *w, const struct poulsback_
         remember(w, f, outputs, x);
         return 0;
     }
-    if (!sgx535_mte_emit_program(SGX535_MTE_EMIT_COUNT, emit))
-        return POULSBACK_REFUSED(-EINVAL);
     /* no pixel program: the PDS's DOUTU names nop.end */
-    ret = f->instruction_count
-              ? program_place(w, f->id, f->words, f->instruction_count, 1, &link, false)
-              : program_place(w, NOP_END_ID, nop_end, 1, 1, &link, false);
+    ret = program_link(w, f->instruction_count ? f->id : NOP_END_ID, 1, &link);
     if (!ret)
-        ret = program_place(w, STATE_EMIT_ID, emit, 2, 0, &emit_link, false);
+        ret = program_link(w, STATE_EMIT_ID, 0, &emit_link);
     if (!ret && f->constant_count)
-        ret = program_place(w, NOP_END_ID, nop_end, 1, 1, &nop, false);
+        ret = program_link(w, NOP_END_ID, 1, &nop);
     for (uint32_t i = 0; i < f->texture_bo_count && !ret; i++)
         ret = frame_bo(w, f->texture_bo[i]);
     if (ret)
@@ -833,12 +773,11 @@ static int draw_gpu(struct poulsback_frame_writer *w, const poulsback_frame_shap
      * UV 1, UVS 3, UVST 7 (EMGD's varyings are UVST); three components are
      * U, V and S, the third a cube's or volume's coordinate */
     static const uint8_t texsize[5] = {0, 0, 1, 3, 7};
-    const struct sgx535_window_mesh_request *m = &s->mesh.scene.foreground;
+    const struct sgx535_window_mesh_request *m = &s->scene.foreground;
     uint32_t outputs = d->color ? 8u : 4u, selects[2] = {0, 0}, size, part, instances;
     uint32_t primary_words = 0;
     struct sgx535_vertex_pds_layout layout = {d->element_count, {{0}}, {0}};
     struct sgx535_vertex_pds vpds;
-    struct state *fs;
     struct group *g;
     struct draw *x;
     uint32_t link, nop, sec_words, secondary_words;
@@ -902,13 +841,12 @@ static int draw_gpu(struct poulsback_frame_writer *w, const poulsback_frame_shap
         return POULSBACK_REFUSED(-EOPNOTSUPP);
     if (w->window_bytes > TA_WINDOW - WINDOW_GPU_DRAW)
         return -ENOSPC;
-    ret = poulsback_frame_group_for(w, s, d->flat, &fs, &g);
-    if (ret)
-        return ret;
-    if (w->prepared && (!g->t[w->prepared_f32].built ||
-                        (g->inputs && (!g->flat || d->fragment) && !w->prepared_f32)))
-        return -EINVAL;
-    ret = programs(w, d->program, &nop, &link);
+    g = poulsback_frame_resolved(w, s);
+    if (!g)
+        return POULSBACK_REFUSED(-EOPNOTSUPP);
+    ret = program_link(w, NOP_END_ID, 0, &nop); /* the SECONDARY task's */
+    if (!ret)
+        ret = program_link(w, d->program->id, 0, &link);
     if (ret)
         return ret;
     for (uint32_t e = 0; e < d->element_count; e++) {
@@ -986,15 +924,6 @@ static int draw_gpu(struct poulsback_frame_writer *w, const poulsback_frame_shap
     x->offset = x->count = 0;
     x->gpu = true;
     x->pixel = d->fragment != NULL;
-    w->fs = fs;
-    /* A backend program iterates the colour from its TC (TC0, or TC1 behind gl_PointCoord), which
-     * the F32 family's templates deliver (V0 exchanges R and B;
-     * docs/internals/compiler/fragment.md#window-integration). */
-    w->f32 |= g->inputs && (!g->flat || x->pixel);
-    if (!w->clear_captured) {
-        w->clear_argb = s->mesh.scene.packed_background_argb;
-        w->clear_captured = true;
-    }
     if (POULSBACK_SELFCHECK && !within_plan(w, 0))
         return POULSBACK_REFUSED(-EPROTO);
     w->secondary.program = d->program->id, w->secondary.serial = d->constants_serial;
@@ -1028,8 +957,8 @@ int poulsback_frame_draw_gpu(struct poulsback_frame_writer *w, const poulsback_f
     return ret == -ENOSPC ? POULSBACK_REFUSED(-EOPNOTSUPP) : ret;
 }
 
-/* Both draws are already prepared in one reservation. A later failure must leave no first face in
- * the unsubmitted frame. */
+/* Both draws are already prepared in one reservation. A failure may leave the first face in the
+ * frame: the caller stops the context, which submits no frame any more. */
 int poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *w,
                                   const poulsback_frame_shape *const shape[2],
                                   const struct poulsback_frame_gpu_draw draw[2])
@@ -1038,22 +967,13 @@ int poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *w,
         return POULSBACK_REFUSED(-EINVAL);
     unsigned matched = 0;
     for (uint32_t i = 0; i < w->resolved_count; ++i)
-        if (w->resolved[i].shape == shape[matched] &&
-            w->resolved[i].gpu_flat == draw[matched].flat && ++matched == 2)
+        if (w->resolved[i].shape == shape[matched] && ++matched == 2)
             break;
     if (matched != 2)
         return POULSBACK_REFUSED(-EINVAL);
-    struct poulsback_frame_writer *before = malloc(sizeof(*before));
-    if (!before)
-        return -ENOMEM;
-    memcpy(before, w, sizeof(*before));
     int e = draw_gpu(w, shape[0], &draw[0]);
     if (!e)
         e = draw_gpu(w, shape[1], &draw[1]);
-    if (e)
-        memcpy(w, before, sizeof(*w));
-    else
-        w->last_fragment = NULL; /* pair fragments are draw-owned snapshots */
-    free(before);
+    w->last_fragment = NULL; /* pair fragments are draw-owned snapshots */
     return e == -ENOSPC ? POULSBACK_REFUSED(-EOPNOTSUPP) : e;
 }

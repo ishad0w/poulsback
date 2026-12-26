@@ -19,7 +19,7 @@ void poulsback_lost_view_init(struct poulsback_lost_view *v)
     *v = (struct poulsback_lost_view){.seen = atomic_load(&losses)};
 }
 
-static bool poulsback_lost(const struct poulsback_lost_view *v)
+bool poulsback_lost(const struct poulsback_lost_view *v)
 {
     return atomic_load(&losses) != v->seen;
 }

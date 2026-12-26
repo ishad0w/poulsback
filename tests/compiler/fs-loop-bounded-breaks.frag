@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 // A per-pixel loop with a static bound (24), two per-pixel breaks and a continue, before a
-// discard that per-pixel flow refuses: unrolled where Mesa's unroller takes it, else refused.
+// discard that per-pixel flow refuses: Mesa's unroller takes it, or it would be refused.
 varying vec4 v;
 void main()
 {

@@ -13,8 +13,8 @@
 #define POULSBACK_LINE_WIDTH_MAX 16U
 struct pipe_screen;
 struct pipe_context;
-/* NULL when the render client lacks the kernel's scene ABI or fences, for other create flags, or
- * without memory. A frame waits for a free slot without a deadline of its own: the kernel's job
- * timeout ends a hung job. */
+/* NULL, with errno, for a screen without fences, for other create flags, or without memory or a
+ * render. A frame waits for a free slot without a deadline of its own: the kernel's job timeout ends
+ * a hung job. */
 struct pipe_context *poulsback_context_create(struct pipe_screen *, void *, unsigned);
 #endif

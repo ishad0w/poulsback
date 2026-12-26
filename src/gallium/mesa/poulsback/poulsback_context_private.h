@@ -13,17 +13,16 @@
 #include "poulsback_fragment.h"
 #include "poulsback_image.h"
 #include "poulsback_lost.h"
+#include "poulsback_metrics.h"
 #include "poulsback_nir.h"
 #include "poulsback_resource.h"
 #include "poulsback_sampler.h"
 #include "poulsback_scene_color.h"
-#include "poulsback_scene_samples.h"
 #include "util/u_math.h"
 #include "poulsback_selfcheck.h"
 #include "poulsback_surface.h"
 #include "poulsback_vertex.h"
 #include "indices/u_indices.h"
-#include "sgx535_fragment_linkage.h"
 #include "tgsi/tgsi_scan.h"
 #include "util/format/u_format.h"
 #include "util/u_framebuffer.h"
@@ -53,6 +52,7 @@ static inline bool poulsback_polygon_fill_only(const struct pipe_rasterizer_stat
 /* A CSO: one reference of its creator, one per binding or draw that uses it. */
 enum state_kind { RASTER, BLEND, DEPTH, ELEMENTS, VS, FS, STATE_KINDS };
 #define POULSBACK_FOLD_SLOTS 4u
+#define POULSBACK_FOLD_NOTES 128u
 struct state {
     struct list_head link; /* in the context's states */
     struct poulsback_context *owner;
@@ -107,8 +107,8 @@ struct state {
             /* Uniform-value variants (docs/internals/mesa/draw-state.md#uniform-value-variants):
              * the FOLDS dwords the guards test, the cached variants (USED 0: empty; FRAGMENT NULL:
              * not made, or refused at a draw that the program drew: the program draws), the compile
-             * budget (FOLD_FRAME: the last compile's frame + 1), and FOLD_CURRENT, set only while a
-             * draw is prepared. */
+             * budget (FOLD_FRAME: the context's FRAMES at the last compile, 0: none), and
+             * FOLD_CURRENT, set only while a draw is prepared. */
             struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
             uint8_t folds, fold_last, fold_spent;
             struct {
@@ -151,11 +151,12 @@ struct poulsback_texture_capture {
  * *HEIGHT. */
 bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                    uint32_t *height);
-/* The same image under CLAMP_TO_EDGE with an NPOT axis: the unit filters it LINEAR on the
- * coordinate as given (docs/internals/mesa/resources.md#linear-coordinate-bias). */
+/* That image, or a texture in the stride layout of an 8-bit format of
+ * docs/internals/mesa/resources.md#npot-textures-corrected, under CLAMP_TO_EDGE with an NPOT axis:
+ * the unit filters it LINEAR on the coordinate as given. */
 bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                     uint32_t *height);
-/* The same under CLAMP_TO_EDGE at any size, POT ones too. */
+/* The one-level BGRA8 or BGRX8 image under CLAMP_TO_EDGE at any size, POT ones too. */
 bool poulsback_context_stride_bias_texture(const struct poulsback_sampler_binding *b,
                                            uint32_t *width, uint32_t *height);
 /* The kept form of B's texture when it is a container whose axes each clamp, wrap in the unit or
@@ -168,7 +169,8 @@ poulsback_context_container_kept(const struct poulsback_context *,
  * container. */
 bool poulsback_context_container_direct(struct poulsback_fragment_texture *t);
 /* Appends the images of the units of MASK of STAGE to the capture, whose count the caller has set
- * to 0; the capture owns them until operation_commit adopts it whole or texture_capture_release.
+ * to 0; the capture owns them until it is adopted whole (operation_commit, texture_capture_adopt)
+ * or released.
  * BOX_UNITS: the fragment units read inside their texel-centre box. -EOPNOTSUPP sets the
  * refusal. */
 int poulsback_context_textures_capture(struct poulsback_context *, mesa_shader_stage stage,
@@ -299,6 +301,8 @@ void poulsback_context_frame_dropped(struct poulsback_context *, int e);
 /* Ends an open split chain without its last part: the attachment keeps the planes from before the
  * chain (chain_depth). */
 void poulsback_context_chain_given_up(struct poulsback_context *);
+/* Appends the load and the helper objects. The frame takes over the capture's textures; NULL: the
+ * caller lets it take them later. */
 int poulsback_context_operation_commit(struct poulsback_context *,
                                        struct poulsback_texture_capture *,
                                        const struct poulsback_load_plan *,
@@ -324,9 +328,9 @@ int poulsback_context_operation_prepare_pair(struct poulsback_context *,
 #define POULSBACK_FLAT_CANONICAL_BYTES (4u << 20)
 struct poulsback_flat_key {
     uint64_t hash;
-    uint32_t mode, index_size, start, count, restart_index, inputs, elements, buffers;
+    uint32_t mode, index_size, start, count, inputs, elements, buffers;
     int32_t bias;
-    bool restart, first;
+    bool first;
     uint64_t index_serial; /* 0: no index buffer */
     uint32_t index_writes;
     struct {
@@ -371,8 +375,9 @@ struct poulsback_index_plan {
     struct pipe_resource *resource;
     u_generate_func generate;
     u_translate_func translate;
-    uint32_t start, input_count, output_count, count, size, low, high, restart, stream_bytes;
+    uint32_t start, input_count, output_count, count, size, low, high, stream_bytes;
     uint32_t first_vertex;
+    uint32_t span;  /* GATHER's highest row, counted from first_vertex */
     uint32_t limit; /* a capacity split's vertices per slice; 0: the index range's */
     enum mesa_prim list;
     bool sequence, direct;
@@ -505,8 +510,6 @@ void poulsback_vertex_rect_rows(const struct poulsback_context *,
                                 const struct poulsback_vertex_rect *r,
                                 const struct pipe_viewport_state *vp, const float win[4],
                                 uint8_t rows[][POULSBACK_RECT_ROW_BYTES], uint32_t *used);
-float poulsback_vertex_rect_value(const struct poulsback_vertex_rect *r, unsigned e, unsigned k,
-                                  float x, float y);
 /* The range of INPUT's x and y over every vertex DRAWS can fetch (infinite for a NaN), the vertices
  * read into *SCANNED. -E2BIG past CAP vertices; -EOPNOTSUPP for an element other than
  * R32G32[B32[A32]]_FLOAT without a divisor, or data the CPU cannot read. */
@@ -583,13 +586,13 @@ int poulsback_vertex_indices_flat(struct poulsback_context *, const struct pipe_
                                   struct poulsback_index_plan *p, uint32_t inputs);
 void poulsback_vertex_indices_release(struct poulsback_index_plan *);
 /* Plans the fetches of rows LOW to HIGH, from the source buffers or a staged copy. FIRST_VERTEX is
- * what the emitted indices were rebased by. GATHER: a slice's row indices, borrowed; elements of
- * PROVOKING take the last row of each PER. Appends nothing and marks no use; -ENOMEM is a capacity
- * miss. The plan owns its upload until poulsback_vertex_elements_release; emit allocates only the
- * reserved frame stream. */
+ * what the emitted indices were rebased by. GATHER: a slice's row indices, borrowed, each from
+ * FIRST_VERTEX to FIRST_VERTEX + GATHER_SPAN, with LOW 0; elements of PROVOKING take the last row
+ * of each PER. Appends nothing and marks no use; -ENOMEM is a capacity miss. The plan owns its
+ * upload until poulsback_vertex_elements_release; emit allocates only the reserved frame stream. */
 int poulsback_vertex_elements_prepare(struct poulsback_context *, int32_t bias, uint32_t low,
                                       uint32_t high, uint32_t first_vertex, const uint32_t *gather,
-                                      uint32_t provoking, uint32_t per,
+                                      uint32_t gather_span, uint32_t provoking, uint32_t per,
                                       struct poulsback_flat_entry *flat,
                                       struct poulsback_vertex_plan *);
 int poulsback_vertex_elements_emit(struct poulsback_context *, const struct poulsback_vertex_plan *,
@@ -703,10 +706,8 @@ struct sgx535_rect poulsback_wide_mask(const struct poulsback_wide_view *,
                                        const struct pipe_scissor_state *scissor);
 bool poulsback_wide_inside(const struct poulsback_wide_view *, const struct sgx535_rect *r);
 /* Moves the stage over R, which is at most its size: the origin aligned down to 32 pixels (whole
- * tiles) where R still fits. */
-void poulsback_wide_move(struct poulsback_wide_view *, const struct sgx535_rect *r);
-/* Also keeps REACH, the pixels the draw's vertices may reach, inside the SGX535's vertex range of
- * -1024 to 2048 from the origin where an origin over R can. */
+ * tiles) where R still fits. Also keeps REACH, the pixels the draw's vertices may reach, inside the
+ * SGX535's vertex range of -1024 to 2048 from the origin where an origin over R can. */
 void poulsback_wide_place(struct poulsback_wide_view *, const struct sgx535_rect *r,
                           const struct sgx535_rect *reach);
 /* Whether some origin over R keeps REACH in the vertex range (R empty: true). */
@@ -805,13 +806,17 @@ struct poulsback_context {
     bool unproj_known;
     uint8_t unproj_mask;
     uint64_t vertex_unorm; /* poulsback_vertex_shader_passed of the bound VS and byte ELEMENTS */
-    nir_shader *scene_fragment;
-    struct poulsback_scene_sample_input scene_samples;
     uint32_t scene_color_format;
     struct pipe_resource *scene_target;
     struct pipe_resource *scene_depth_target;
     /* a frame is open: from its clear or first draw until its flush */
     bool frame, frame_cleared;
+    /* the frames opened, the open one included: known before the open one has its number
+     * (poulsback_ws_render_frame_sequence) */
+    uint64_t frames;
+    /* FRAME_CLEARED by a load of the target's contents or a first draw over all of them, not by a
+     * clear of its colour */
+    bool frame_loaded;
     /* the open frame began cleared for cover_copy and stores nothing until that copy's draw joins
      * it */
     bool frame_cover;
@@ -829,8 +834,18 @@ struct poulsback_context {
     /* the open frame's sub-draws beyond one per GPU draw, from merged runs */
     uint32_t run_extra;
     /* the backend refused the current call's fragment program, undrawn: its containers within one
-     * period read without USE, else the twin or the uniform-value variant */
+     * period read without USE, else the twin or the uniform-value variant, or the program for a
+     * value that waits */
     bool period_declined, twin_declined, fold_declined;
+    /* of the draw being prepared (docs/internals/mesa/draw-state.md#cache-and-compile-budget): the
+     * program draws a value that it has not seen in an earlier frame, unless it proves unable to;
+     * a uniform-value variant was chosen, whether or not the backend then refused it */
+    bool fold_waits, folded;
+    /* the values without a variant, of all programs, by their hash, with the first and the last
+     * frame that drew them; LAST 0: none */
+    struct poulsback_fold_note {
+        uint32_t hash, first, last;
+    } fold_note[POULSBACK_FOLD_NOTES];
     /* an operation of the current call drew */
     bool call_drawn;
     struct poulsback_open_draw open;
@@ -873,8 +888,7 @@ struct poulsback_context {
                           const struct pipe_box *);
     struct {
         uint8_t *data;
-        struct pipe_resource *resource;
-        unsigned bytes, offset;
+        unsigned bytes;
         uint32_t serial; /* of DATA, from 1 */
         bool lost;       /* the last update found no host memory: the stage's draws are refused */
     } constant[2];
@@ -946,7 +960,6 @@ struct poulsback_context {
         struct poulsback_packed_shape {
             bool valid, solid, flat, depth, unculled;
             uint32_t clear;
-            const nir_shader *fragment;
             int status;
             const char *refusal;
             poulsback_frame_shape shape;
@@ -956,8 +969,9 @@ struct poulsback_context {
     int error;
     /* outcomes by enum poulsback_capacity, printed at destroy */
     unsigned capacity[CAPACITY_KINDS];
-    /* draws, clears and blits skipped by name */
+    /* draws, clears, blits and maps skipped by name */
     unsigned skipped;
+    bool writer_named; /* a draw skipped for the frame writer's refusal had its line */
     /* hashes of the skip messages sent to GL's debug output, each once per context; full, the
      * context sends no more */
     uint32_t debug_sent[16];
@@ -1088,15 +1102,18 @@ struct pipe_resource *poulsback_context_create_target(struct pipe_screen *, unsi
 int poulsback_context_slice_prepare(struct poulsback_context *);
 struct pipe_resource *poulsback_context_slice_target(struct poulsback_context *);
 int poulsback_context_slice_load(struct poulsback_context *, struct poulsback_fragment_texture *,
-                                 struct poulsback_texture_capture *, struct poulsback_fragment **);
+                                 struct poulsback_texture_capture *, struct poulsback_fragment **,
+                                 const char **refusal);
 int poulsback_context_slice_submit(struct poulsback_context *, bool split,
                                    struct pipe_fence_handle *, enum poulsback_publication,
                                    int status);
 int poulsback_context_slice_resolve(struct poulsback_context *);
 int poulsback_context_slice_destroy(struct poulsback_context *);
+/* As poulsback_ws_render_loss_noted, for the open slice's own render. */
+void poulsback_context_slice_loss_noted(struct poulsback_context *);
 int poulsback_context_slice_texture(struct pipe_resource *, unsigned level,
                                     struct poulsback_fragment_texture *,
-                                    struct poulsback_texture_capture *);
+                                    struct poulsback_texture_capture *, const char **refusal);
 static inline bool poulsback_context_depth_only(const struct poulsback_context *c)
 {
     return !c->fb.nr_cbufs && c->fb.zsbuf.texture;
@@ -1138,6 +1155,10 @@ static inline struct poulsback_context *ctx(struct pipe_context *p)
         poulsback_context_draw_close(c);
     return c;
 }
+/* For a context that stops or reports a reset. When a loss has been counted since its creation, its
+ * other failed jobs count none. With none counted (an -EIO of storage that another context's
+ * teardown holds) they still do, or the context would report no reset. */
+void poulsback_context_loss_noted(struct poulsback_context *);
 /* The first error stops the context. */
 void poulsback_context_fail_at(struct poulsback_context *, int e, const char *function, int line);
 #define fail(c, e) poulsback_context_fail_at((c), (e), __func__, __LINE__)
@@ -1148,15 +1169,14 @@ int poulsback_context_framebuffer_ready(struct poulsback_context *);
 /* P NULL unbinds. */
 void poulsback_context_bind_state(struct poulsback_context *, void *p, enum state_kind k);
 void poulsback_context_release_state(struct poulsback_context *, struct state *);
-/* Refreshes the bound constant buffers' snapshots for this draw. */
-int poulsback_context_refresh_constants(struct poulsback_context *);
 void poulsback_context_frame_init(struct poulsback_context *);
 bool poulsback_context_stencil_target(const struct poulsback_context *);
 bool poulsback_context_target_supported(const struct poulsback_context *);
 int poulsback_context_kept_frame_submit(struct poulsback_context *);
 int poulsback_context_ensure_frame(struct poulsback_context *);
 int poulsback_context_frame_start(struct poulsback_context *);
-void poulsback_context_outcome(struct poulsback_context *, int error, const char *operation);
+void poulsback_context_outcome(struct poulsback_context *, int error,
+                               enum poulsback_metrics_skip operation);
 /* Tells GL's debug output, while the application has it on, that WHAT was skipped for WHY. */
 void poulsback_context_debug_skip(struct poulsback_context *, const char *what, const char *why);
 /* Submits the open frame, if any. */

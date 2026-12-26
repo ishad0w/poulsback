@@ -40,8 +40,8 @@ A client buffer reaches the plane only as a dma-buf of a CPU_WC poulsback BO wit
   [Mesa](index.md#wayland-egl-back-buffers)) qualifies: a fullscreen game that renders below the
   mode and asks `wp_viewport` to stretch it (SDL2's emulated fullscreen modes) is
   scaled by the overlay's scaler, with no composite pass.
-- So does an X11 game's DRI3 back buffer under Xwayland (XRGB8888, CPU_WC at any size but the
-  mode's, [Mesa](index.md#wayland-egl-back-buffers)): Xwayland's emulated fullscreen mode (an
+- So does an X11 game's DRI3 back buffer under Xwayland 23.1 or later (XRGB8888, CPU_WC at any size
+  but the mode's, [Mesa](index.md#wayland-egl-back-buffers)): Xwayland's emulated fullscreen mode (an
   SDL 1.2 or SDL2 X11 game at 640x480) hands the compositor that buffer with a viewport when its
   Present flips the window instead of copying it. The source is at most 960x1080 and a
   downscale stays below 4:1 ([overlay](../kernel/overlay.md#overlay-plane)).

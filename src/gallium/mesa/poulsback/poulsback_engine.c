@@ -139,22 +139,26 @@ static void code_free(struct poulsback_code *c)
         }
     free(c);
 }
+int poulsback_bo_close(int fd, uint32_t handle)
+{
+    struct drm_gem_close close_request = {.handle = handle};
+    return drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_request) ? POULSBACK_REFUSED(-errno) : 0;
+}
 static void bo_free(int fd, struct poulsback_frame_bo *bo)
 {
-    struct drm_gem_close close_request = {.handle = bo->handle};
     if (bo->code)
         code_free(bo->code);
-    else if (bo->map)
-        munmap(bo->map, (size_t)bo->size);
+    else if (bo->map && munmap(bo->map, (size_t)bo->size))
+        (void)POULSBACK_REFUSED(-errno);
     if (bo->handle)
-        drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_request);
+        (void)poulsback_bo_close(fd, bo->handle);
     memset(bo, 0, sizeof(*bo));
 }
 
 /* poulsback_bo_create, or with LIST a CODE BO that the kernel writes: not mapped, out->map is memory
  * of the process (struct poulsback_code) whose changes are noted on *LIST. */
 static int bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, int prot,
-                     struct poulsback_code **list, struct poulsback_frame_bo *out, int *cleanup)
+                     struct poulsback_code **list, struct poulsback_frame_bo *out)
 {
     struct poulsback_bo_create c = {
         .abi = POULSBACK_BO_ABI, .flags = flags, .bo_class = bo_class, .size = bytes};
@@ -177,18 +181,16 @@ static int bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, 
             ret = -errno;
     }
     if (ret) {
-        struct drm_gem_close close_request = {.handle = c.handle};
-        if (drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_request) && cleanup)
-            *cleanup = -errno;
+        (void)poulsback_bo_close(fd, c.handle);
         return ret;
     }
     *out = (struct poulsback_frame_bo){c.handle, c.gpu_va, c.size, map, code};
     return 0;
 }
 int poulsback_bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, int prot,
-                        struct poulsback_frame_bo *out, int *cleanup)
+                        struct poulsback_frame_bo *out)
 {
-    return bo_create(fd, bo_class, flags, bytes, prot, NULL, out, cleanup);
+    return bo_create(fd, bo_class, flags, bytes, prot, NULL, out);
 }
 
 /* A code BO takes the power of two that the kernel aligns its address to, so it fills that block;
@@ -208,7 +210,7 @@ static int bo_try(struct poulsback_engine *e, uint32_t bo_class, uint64_t bytes,
 {
     const bool listed = bo_class == POULSBACK_BO_CLASS_CODE && e->kernel_writes_code;
     return bo_create(e->fd, bo_class, POULSBACK_BO_CPU_WC | flags, bo_size(bo_class, bytes),
-                     PROT_WRITE, listed ? &e->code : NULL, bo, NULL);
+                     PROT_WRITE, listed ? &e->code : NULL, bo);
 }
 /* bo_try with its refusal counted, and a capacity refusal named once per class: -ENOSPC is either
  * the BO budget or a class's full address range, and only the class tells which. */
@@ -642,7 +644,7 @@ int poulsback_engine_create(int fd, struct poulsback_engine **out)
     reserve_take();
     /* the first BO, as its BO_INFO tells how the kernel takes the shader code of the others */
     ret = poulsback_bo_create(fd, POULSBACK_BO_CLASS_GENERAL, 0, WITNESS_SINK + 4u, PROT_READ,
-                              &e->query, NULL);
+                              &e->query);
     if (ret)
         goto fail;
     {
@@ -824,9 +826,6 @@ static int depth_bo_replace(struct poulsback_engine *e, struct poulsback_frame_b
     return 0;
 }
 
-/* The kernel's limit for a DEPTH BO (poulsback_vm_layout.c). */
-#define CHAIN_SCRATCH_LIMIT (UINT64_C(20) << 20)
-
 /* The mask scratch's planes for a ZLS PITCH in pixels and HEIGHT rows, both padded to 32 as the ZLS
  * stores them: F32Z depth, whose size is the stencil plane's offset, then 1-byte stencil. */
 static uint64_t mask_depth_bytes(uint32_t pitch, uint32_t height)
@@ -837,8 +836,6 @@ static uint64_t mask_bytes(uint32_t pitch, uint32_t height)
 {
     return mask_depth_bytes(pitch, height) / 4u * 5u;
 }
-/* The kernel's limit for a DEPTH BO, which is a 2048 x 2048 frame's scratch. */
-#define MASK_SCRATCH_LIMIT (UINT64_C(20) << 20)
 static int mask_ready_owned(struct poulsback_engine *e, uint32_t width, uint32_t height)
 {
     static bool noted;
@@ -850,7 +847,7 @@ static int mask_ready_owned(struct poulsback_engine *e, uint32_t width, uint32_t
         return 0;
     if (bytes <= e->mask_failed || e->pending_valid)
         return POULSBACK_ENGINE_MASK_NONE;
-    if (bytes <= MASK_SCRATCH_LIMIT) {
+    if (bytes <= POULSBACK_BO_DEPTH_MAX_BYTES) {
         const int wait = depth_bo_replace(e, &e->mask, bytes, &ret);
         if (wait || !ret)
             return wait;
@@ -890,8 +887,9 @@ static void mask_job(const struct poulsback_engine *e, struct poulsback_frame_jo
  * replaces it rarely. An OPTIONAL growth that fails is no error. */
 static int grow_depth(struct poulsback_engine *e, uint64_t bytes, bool optional)
 {
-    uint64_t grown =
-        2 * e->depth.size < CHAIN_SCRATCH_LIMIT ? 2 * e->depth.size : CHAIN_SCRATCH_LIMIT;
+    uint64_t grown = 2 * e->depth.size < POULSBACK_BO_DEPTH_MAX_BYTES
+                         ? 2 * e->depth.size
+                         : POULSBACK_BO_DEPTH_MAX_BYTES;
     int ret;
     if (e->depth.size >= bytes)
         return 0;
@@ -911,8 +909,8 @@ static int grow_depth(struct poulsback_engine *e, uint64_t bytes, bool optional)
  * the size a Z-free part last lacked. The latter never while a chain holds the scratch. */
 static int scratch_depth(struct poulsback_engine *e, const poulsback_frame_shape *shape)
 {
-    const struct sgx535_window_mesh_request *m = &shape->mesh.scene.foreground;
-    if (shape->mesh.no_depth)
+    const struct sgx535_window_mesh_request *m = &shape->scene.foreground;
+    if (shape->no_depth)
         return grow_depth(e, poulsback_frame_depth_bytes(m->width, m->height), false);
     if (e->depth_in_scratch || poulsback_frame_open(e->writer) || e->zfree_need <= e->depth.size ||
         e->zfree_need <= e->zfree_failed)
@@ -937,7 +935,7 @@ static int chain_ready(struct poulsback_engine *e, uint32_t width, uint32_t heig
     const uint32_t pitch = chain_pitch(width, depth_stride);
     const uint64_t bytes = chain_bytes(width, height, depth_stride, stencil);
     int ret;
-    if (bytes > CHAIN_SCRATCH_LIMIT)
+    if (bytes > POULSBACK_BO_DEPTH_MAX_BYTES)
         return -E2BIG;
     if (e->depth_in_scratch) /* it can neither grow nor change form */
         return stencil == e->chain_stencil && pitch == e->chain_pitch && height == e->chain_rows &&
@@ -1144,8 +1142,8 @@ static int witness_owned(struct poulsback_engine *e, const char *name, uint32_t 
     /* NO_WAIT: a draw does not wait for its witness */
     if (!s->witness_bo.handle && !s->witness_refused &&
         poulsback_bo_create(e->fd, POULSBACK_BO_CLASS_GENERAL, POULSBACK_BO_NO_WAIT,
-                            POULSBACK_ENGINE_WITNESSES * 4u, PROT_READ | PROT_WRITE, &s->witness_bo,
-                            NULL))
+                            POULSBACK_ENGINE_WITNESSES * 4u, PROT_READ | PROT_WRITE,
+                            &s->witness_bo))
         s->witness_refused = true;
     if (!s->witness_bo.handle) {
         if (e->query.gpu_va + WITNESS_SINK > UINT32_MAX - 3u)

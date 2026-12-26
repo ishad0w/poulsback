@@ -31,12 +31,8 @@ int poulsback_resource_depth_capture_description(struct pipe_resource *resource,
                                                             : 0;
     if (resource != images[1] || !format)
         return -EOPNOTSUPP;
-    *out = (struct poulsback_depth_capture_description){POULSBACK_DEPTH_CAPTURE_VERSION,
-                                                        format,
-                                                        resource->width0,
-                                                        resource->height0,
-                                                        resource->nr_samples,
-                                                        resource->nr_storage_samples};
+    *out =
+        (struct poulsback_depth_capture_description){format, resource->width0, resource->height0};
     return 0; /* Explicit canonical metadata boundary; no depth backing. */
 }
 static void destroy_resource(struct pipe_screen *s, struct pipe_resource *r)
@@ -205,6 +201,15 @@ static void attachment_extents(struct pipe_screen *screen)
         depth->nr_samples = 0;
         colour->target = PIPE_TEXTURE_2D;
     }
+    /* A surface that declares a sample count of its own: refused, also a count of one. */
+    for (unsigned samples = 1; samples <= 4; samples += 3) {
+        input.zsbuf.nr_samples = samples;
+        assert(poulsback_surface_framebuffer_set(screen, &fb, &input) == -EOPNOTSUPP);
+        assert(!fb.nr_cbufs && colour->reference.count == 1 && depth->reference.count == 1);
+    }
+    input.zsbuf.nr_samples = 0;
+    assert(!poulsback_surface_framebuffer_set(screen, &fb, &input) && fb.zsbuf.texture == depth);
+    util_unreference_framebuffer_state(&fb);
     /* A depth level: the binder refuses it (the context binds a staged level-0 image of a mip
      * level instead, poulsback_context_state's framebuffer). */
     input.zsbuf.level = 1;

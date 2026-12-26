@@ -31,7 +31,7 @@ static void capacity_shape(poulsback_frame_shape *out)
 {
     static const uint32_t constants[4] = {0, 0, 0, 0x3f800000};
     memset(out, 0, sizeof(*out));
-    struct sgx535_window_mesh_request *m = &out->mesh.scene.foreground;
+    struct sgx535_window_mesh_request *m = &out->scene.foreground;
     *m = (struct sgx535_window_mesh_request){.version = SGX535_WINDOW_MESH_CLIP_VERSION,
                                              .profile = SGX535_WINDOW_MESH_PROFILE,
                                              .core_id = SGX535_ENGINE121_CORE_ID,
@@ -42,17 +42,9 @@ static void capacity_shape(poulsback_frame_shape *out)
                                              .interpolation = SGX535_WINDOW_MESH_NO_INPUT,
                                              .uniforms = constants,
                                              .uniform_word_count = 4};
-    m->window.origin = m->window.half_pixel_center = m->window.bottom_edge_rule = 1;
-    m->window.sample_mask = UINT32_MAX;
-    m->window.viewport_scale_f32[0] = m->window.viewport_translate_f32[0] = 0x43000000;
-    m->window.viewport_scale_f32[1] = 0xc3000000;
-    m->window.viewport_translate_f32[1] = 0x43000000;
-    m->window.viewport_scale_f32[2] = m->window.viewport_translate_f32[2] = 0x3f000000;
-    out->mesh.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
-    out->mesh.format = SGX535_DEPTH_D24S8;
-    out->mesh.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
-    out->samples =
-        (struct sgx535_single_sample_source){.version = 1, .effective_framebuffer_samples = 1};
+    out->version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
+    out->format = SGX535_DEPTH_D24S8;
+    out->scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
 }
 
 static int mask_shape(struct poulsback_context *c, bool solid, bool flat, const uint32_t *uniforms,
@@ -73,14 +65,14 @@ static int mask_draw(struct poulsback_ws_render *render, const poulsback_frame_s
                      const struct poulsback_frame_vertices *v)
 {
     const struct poulsback_context *c = active;
-    CHECK(render == c->render && !shape->mesh.scene.foreground.cull && v->count == 6);
+    CHECK(render == c->render && !shape->scene.foreground.cull && v->count == 6);
     calls++;
     if (calls == fail_at)
         return fail_error;
     if (capacity_writer)
         return poulsback_frame_draw(capacity_writer, shape, v);
     float p[6][4];
-    memcpy(p, v->window, sizeof(p));
+    memcpy(p, v->clip, sizeof(p));
     float lo[2] = {p[0][0], p[0][1]}, hi[2] = {p[0][0], p[0][1]};
     for (unsigned i = 0; i < 6; i++) {
         CHECK(p[i][2] >= 0 && p[i][2] <= 1 && p[i][3] == 1);
@@ -142,6 +134,17 @@ static uint32_t mask_render_draws(struct poulsback_ws_render *render)
     (void)render;
     return render_draws;
 }
+/* The slot's load mark; a case without an engine (a NULL render) has none. */
+static int mask_render_load(struct poulsback_ws_render *render, bool sampled)
+{
+    return render ? poulsback_ws_render_load(render, sampled) : 0;
+}
+/* No case has a job that a capacity refusal left. */
+static bool mask_frame_kept(const struct poulsback_ws_render *render)
+{
+    (void)render;
+    return render_draws != 0;
+}
 
 /* The valid bits of one depth/stencil attachment (TRACKED_ZS, a resource of no domain): the
  * resource layer's, others go to it. */
@@ -199,6 +202,8 @@ int mask_operation_prepare_pair(struct poulsback_context *, const struct poulsba
 #define poulsback_ws_render_prepare mask_reserve
 #define poulsback_ws_render_mask_ready mask_scratch_ready
 #define poulsback_ws_render_draws mask_render_draws
+#define poulsback_ws_render_frame_kept mask_frame_kept
+#define poulsback_ws_render_load mask_render_load
 #define poulsback_context_fail_at mask_fail
 #define poulsback_context_stencil_target mask_stencil_target
 #define poulsback_context_target_supported mask_target_supported
@@ -520,8 +525,7 @@ static void stencil_capacity(bool compare)
  * frames target the wide stage, at most 2048 each way, which passes the check. */
 static void frame_extent(void)
 {
-    static const char size[] = "the frame's size or samples",
-                      wide[] = "a drawable over 2048 pixels";
+    static const char size[] = "the frame's size", wide[] = "a drawable over 2048 pixels";
     static const unsigned fit[] = {1, 2047, 2048}, over[] = {0, 2049, 4064, 4096};
     static const unsigned wide_sizes[][2] = {{2944, 1080}, {2049, 1}, {1, 2049}, {4064, 4095}};
     struct poulsback_context c;
@@ -937,7 +941,8 @@ static void wide_reach(void)
     poulsback_wide_place(&v, &mask, &viewport);
     CHECK(v.x == 1024 && poulsback_wide_inside(&v, &mask) &&
           poulsback_wide_settled(&v, &mask, &viewport));
-    poulsback_wide_move(&v, &mask); /* the mask alone: as far right as the drawable allows */
+    poulsback_wide_place(&v, &mask,
+                         &mask); /* the mask alone: as far right as the drawable allows */
     CHECK(v.x == 1792 && poulsback_wide_inside(&v, &mask) &&
           !poulsback_wide_settled(&v, &mask, &viewport));
     /* Mesa's whole-drawable viewport under a scissor at 100..200: no origin over the mask holds
@@ -969,18 +974,18 @@ static void wide_model(void)
     vp = gl_viewport(2500, 100, 400, 300, 1080);
     r = poulsback_wide_mask(&v, &vp, NULL);
     CHECK(rect_is(&r, 2500, 680, 2900, 980) && !poulsback_wide_inside(&v, &r));
-    poulsback_wide_move(&v, &r);
+    poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 896 && !v.y && poulsback_wide_inside(&v, &r)); /* clamped: 2944 - 2048 */
     r = (struct sgx535_rect){1000, 0, 1400, 10};
-    poulsback_wide_move(&v, &r);
+    poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 896 && !v.y); /* 992 would leave the drawable */
     /* on a wider drawable the corner aligns down to 32 pixels */
     CHECK(poulsback_wide_view_init(4000, 1080, &v));
-    poulsback_wide_move(&v, &r);
+    poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 992 && !v.y && poulsback_wide_inside(&v, &r));
     /* a mask exactly the stage's width keeps its own unaligned corner */
     r = (struct sgx535_rect){100, 0, 2148, 10};
-    poulsback_wide_move(&v, &r);
+    poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 100 && poulsback_wide_inside(&v, &r));
     CHECK(poulsback_wide_view_init(2944, 1080, &v));
     /* a scissor cuts the mask; an empty mask is inside any stage and moves nothing */
@@ -1956,6 +1961,52 @@ static void whole_clear_no_room(void)
     CHECK(poulsback_context_capacity(attachment_clear(&c, all, 0xff, &other, 0.5, 0x33)));
     CHECK(c.frame_clear == pending && c.frame_cleared && !c.scene_depth_ready && !c.color_load &&
           c.clear_only && !c.frame_stencil_cleared && c.stencil_value == 0x55 && !tracked_zs_valid);
+    /* a frame that began with the target's contents: the render dropped that load with the draws,
+     * so the frame loads again, colour, depth and stencil, instead of drawing over nothing */
+    c.frame_cleared = c.frame_loaded = c.scene_depth_ready = c.color_load = true;
+    c.frame_clear = 0, c.clear_only = c.no_depth_load = c.frame_stencil_cleared = false;
+    tracked_zs_valid = c.frame_zs_entry_valid =
+        POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL;
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        CHECK(poulsback_context_capacity(attachment_clear(&c, all, 0xff, &other, 0.5, 0x33)));
+        CHECK(!c.frame_cleared && c.color_load && !c.frame_clear && !c.scene_depth_ready &&
+              !c.no_depth_load && !c.clear_only && !c.frame_stencil_cleared && !c.error);
+        CHECK(tracked_zs_valid == (POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL) &&
+              c.frame_zs_entry_valid == tracked_zs_valid);
+    }
+    /* so does a frame that began with a draw over the whole target, whose commit turned the load
+     * off: an older clear's colour is no background of it */
+    const struct poulsback_load_plan covered = {
+        .needed = true, .no_color_load = true, .covered = true};
+    c.frame_clear = pending;
+    CHECK(!poulsback_context_load_commit(&c, &covered) && c.frame_cleared && !c.color_load);
+    CHECK(poulsback_context_capacity(attachment_clear(&c, all, 0xff, &other, 0.5, 0x33)));
+    CHECK(!c.frame_cleared && c.color_load && !c.scene_depth_ready && !c.error);
+    CHECK(tracked_zs_valid == (POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL) &&
+          c.frame_zs_entry_valid == tracked_zs_valid);
+    /* a split chain is given up by the clear, and with it the planes only the chain defined: the
+     * frame that follows loads none */
+    CHECK(!poulsback_context_load_commit(&c, &covered));
+    pipe_reference_init(&zs.reference, 1);
+    pipe_resource_reference(&c.chain_depth, &zs);
+    c.chain_zs_entry = 0;
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        CHECK(poulsback_context_capacity(attachment_clear(&c, all, 0xff, &other, 0.5, 0x33)));
+        CHECK(!c.chain_depth && !tracked_zs_valid && !c.frame_zs_entry_valid && c.no_depth_load &&
+              !c.frame_cleared && c.color_load);
+    }
+    tracked_zs_valid = c.frame_zs_entry_valid =
+        POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL;
+    c.no_depth_load = false, c.frame_clear = 0;
+    /* a new frame's clear of colour and depth that keeps the stencil, refused: nothing
+     * of it stays */
+    render_draws = 0;
+    CHECK(poulsback_context_capacity(
+        attachment_clear(&c, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, 0xff, &other, 0.5, 0)));
+    CHECK(!c.frame_cleared && c.color_load && !c.frame_clear && !c.scene_depth_ready &&
+          !c.no_depth_load && !c.clear_only && !c.frame_stencil_cleared && !c.error);
+    CHECK(tracked_zs_valid == (POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL) &&
+          c.frame_zs_entry_valid == tracked_zs_valid);
     prepare_no_fit = false;
     render_draws = 0;
     tracked_zs = NULL;

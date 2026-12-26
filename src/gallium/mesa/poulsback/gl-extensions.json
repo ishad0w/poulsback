@@ -1,1217 +1,229 @@
 {
- "schema": "poulsback-gl-extensions-v1",
- "rule": "Advertise the reference list (EMGD 1.8 on the reference devices) minus the exclusions below, plus names whose conformance evidence passes; hide the rest where Mesa allows it (mesa_extension_override, poulsback_extensions.c).",
- "reference": [
-  "ARB_depth_texture",
-  "ARB_draw_buffers",
-  "ARB_fragment_program",
-  "ARB_fragment_shader",
-  "ARB_half_float_pixel",
-  "ARB_matrix_palette",
-  "ARB_multisample",
-  "ARB_multitexture",
-  "ARB_occlusion_query",
-  "ARB_pixel_buffer_object",
-  "ARB_point_parameters",
-  "ARB_point_sprite",
-  "ARB_shader_objects",
-  "ARB_shading_language_100",
-  "ARB_shadow",
-  "ARB_shadow_ambient",
-  "ARB_texture_border_clamp",
-  "ARB_texture_compression",
-  "ARB_texture_cube_map",
-  "ARB_texture_env_add",
-  "ARB_texture_env_combine",
-  "ARB_texture_env_crossbar",
-  "ARB_texture_env_dot3",
-  "ARB_texture_float",
-  "ARB_texture_mirrored_repeat",
-  "ARB_texture_non_power_of_two",
-  "ARB_texture_rectangle",
-  "ARB_transpose_matrix",
-  "ARB_vertex_blend",
-  "ARB_vertex_buffer_object",
-  "ARB_vertex_program",
-  "ARB_vertex_shader",
-  "ARB_window_pos",
-  "EXT_abgr",
-  "EXT_bgra",
-  "EXT_blend_color",
-  "EXT_blend_equation_separate",
-  "EXT_blend_func_separate",
-  "EXT_blend_minmax",
-  "EXT_blend_subtract",
-  "EXT_compiled_vertex_array",
-  "EXT_draw_range_elements",
-  "EXT_fog_coord",
-  "EXT_framebuffer_blit",
-  "EXT_framebuffer_object",
-  "EXT_multi_draw_arrays",
-  "EXT_packed_pixels",
-  "EXT_rescale_normal",
-  "EXT_secondary_color",
-  "EXT_separate_specular_color",
-  "EXT_shadow_funcs",
-  "EXT_stencil_two_side",
-  "EXT_stencil_wrap",
-  "EXT_texture3D",
-  "EXT_texture_compression_s3tc",
-  "EXT_texture_cube_map",
-  "EXT_texture_edge_clamp",
-  "EXT_texture_env_add",
-  "EXT_texture_env_combine",
-  "EXT_texture_env_dot3",
-  "EXT_texture_filter_anisotropic",
-  "EXT_texture_lod_bias",
-  "EXT_texture_object",
-  "EXT_vertex_array",
-  "IMG_texture_compression_pvrtc",
-  "NV_blend_square",
-  "NV_texgen_reflection",
-  "NV_texture_rectangle",
-  "S3_s3tc",
-  "SGIS_generate_mipmap"
- ],
- "excluded": {
-  "ARB_matrix_palette": "not in Mesa 26.3.3",
-  "ARB_vertex_blend": "not in Mesa 26.3.3",
-  "IMG_texture_compression_pvrtc": "not in Mesa 26.3.3",
-  "ARB_shadow_ambient": "not in Mesa 26.3.3"
- },
- "separate": {
-  "EXT_texture_filter_anisotropic": "follows its own feature and evidence (caps anisotropic_filter, max_texture_anisotropy)"
- },
- "evidence": "piglit 9a0eab5e within-limits tests per name, Dell and Fujitsu",
- "measured": {
-  "source": "GL_EXTENSIONS of a compatibility context with nothing hidden (159 names). The 3 robust-context names were measured on the Dell. ARB_texture_rg is there because R8_UNORM and R8G8_UNORM are render targets (st_extensions.c rendertarget_mapping); ARB_texture_swizzle and EXT_texture_swizzle follow the texture_swizzle cap (st_extensions.c:1147; glamor sets GL_TEXTURE_SWIZZLE_A on its GL_R8 pixmaps with ARB_texture_rg), ARB_framebuffer_object the mixed_framebuffer_sizes cap (st_extensions.c:1073); all four are present on Dell, LOOX and Q550. ARB_vertex_type_2_10_10_10_rev and ARB_vertex_type_10f_11f_11f_rev are absent: st enables them only when every format of their vertex_mapping row is a vertex buffer format (st_extensions.c init_format_extensions, need_at_least_one unset), and poulsback_vertex_element accepts no 10-bit or 11/11/10 format",
-  "names": [
-   "AMD_shader_trinary_minmax",
-   "ANGLE_texture_compression_dxt3",
-   "ANGLE_texture_compression_dxt5",
-   "APPLE_packed_pixels",
-   "ARB_ES2_compatibility",
-   "ARB_clear_buffer_object",
-   "ARB_clear_texture",
-   "ARB_compressed_texture_pixel_storage",
-   "ARB_copy_buffer",
-   "ARB_debug_output",
-   "ARB_depth_texture",
-   "ARB_draw_buffers",
-   "ARB_draw_elements_base_vertex",
-   "ARB_explicit_attrib_location",
-   "ARB_explicit_uniform_location",
-   "ARB_fragment_coord_conventions",
-   "ARB_fragment_program",
-   "ARB_fragment_program_shadow",
-   "ARB_fragment_shader",
-   "ARB_framebuffer_object",
-   "ARB_get_program_binary",
-   "ARB_get_texture_sub_image",
-   "ARB_half_float_pixel",
-   "ARB_half_float_vertex",
-   "ARB_internalformat_query",
-   "ARB_internalformat_query2",
-   "ARB_invalidate_subdata",
-   "ARB_map_buffer_alignment",
-   "ARB_map_buffer_range",
-   "ARB_multi_bind",
-   "ARB_multisample",
-   "ARB_multitexture",
-   "ARB_occlusion_query",
-   "ARB_occlusion_query2",
-   "ARB_parallel_shader_compile",
-   "ARB_pixel_buffer_object",
-   "ARB_point_parameters",
-   "ARB_point_sprite",
-   "ARB_program_interface_query",
-   "ARB_provoking_vertex",
-   "ARB_robust_buffer_access_behavior",
-   "ARB_robustness",
-   "ARB_sampler_objects",
-   "ARB_separate_shader_objects",
-   "ARB_shader_objects",
-   "ARB_shading_language_100",
-   "ARB_shading_language_include",
-   "ARB_shadow",
-   "ARB_sync",
-   "ARB_texture_border_clamp",
-   "ARB_texture_compression",
-   "ARB_texture_cube_map",
-   "ARB_texture_env_add",
-   "ARB_texture_env_combine",
-   "ARB_texture_env_crossbar",
-   "ARB_texture_env_dot3",
-   "ARB_texture_float",
-   "ARB_texture_mirrored_repeat",
-   "ARB_texture_non_power_of_two",
-   "ARB_texture_rectangle",
-   "ARB_texture_rg",
-   "ARB_texture_storage",
-   "ARB_texture_swizzle",
-   "ARB_transpose_matrix",
-   "ARB_vertex_array_bgra",
-   "ARB_vertex_array_object",
-   "ARB_vertex_attrib_binding",
-   "ARB_vertex_buffer_object",
-   "ARB_vertex_program",
-   "ARB_vertex_shader",
-   "ARB_window_pos",
-   "ATI_blend_equation_separate",
-   "ATI_draw_buffers",
-   "ATI_fragment_shader",
-   "ATI_separate_stencil",
-   "ATI_texture_compression_3dc",
-   "ATI_texture_env_combine3",
-   "ATI_texture_float",
-   "EXT_EGL_image_storage",
-   "EXT_EGL_image_storage_compression",
-   "EXT_EGL_sync",
-   "EXT_abgr",
-   "EXT_bgra",
-   "EXT_blend_color",
-   "EXT_blend_equation_separate",
-   "EXT_blend_func_separate",
-   "EXT_blend_minmax",
-   "EXT_blend_subtract",
-   "EXT_compiled_vertex_array",
-   "EXT_copy_texture",
-   "EXT_debug_label",
-   "EXT_direct_state_access",
-   "EXT_draw_range_elements",
-   "EXT_fog_coord",
-   "EXT_framebuffer_blit",
-   "EXT_framebuffer_object",
-   "EXT_gpu_program_parameters",
-   "EXT_multi_draw_arrays",
-   "EXT_packed_depth_stencil",
-   "EXT_packed_pixels",
-   "EXT_pixel_buffer_object",
-   "EXT_point_parameters",
-   "EXT_provoking_vertex",
-   "EXT_rescale_normal",
-   "EXT_secondary_color",
-   "EXT_separate_specular_color",
-   "EXT_shader_integer_mix",
-   "EXT_shadow_funcs",
-   "EXT_stencil_two_side",
-   "EXT_stencil_wrap",
-   "EXT_subtexture",
-   "EXT_texture",
-   "EXT_texture3D",
-   "EXT_texture_compression_dxt1",
-   "EXT_texture_compression_s3tc",
-   "EXT_texture_cube_map",
-   "EXT_texture_edge_clamp",
-   "EXT_texture_env_add",
-   "EXT_texture_env_combine",
-   "EXT_texture_env_dot3",
-   "EXT_texture_lod_bias",
-   "EXT_texture_object",
-   "EXT_texture_rectangle",
-   "EXT_texture_sRGB",
-   "EXT_texture_sRGB_decode",
-   "EXT_texture_storage",
-   "EXT_texture_swizzle",
-   "EXT_vertex_array",
-   "EXT_vertex_array_bgra",
-   "IBM_multimode_draw_arrays",
-   "IBM_rasterpos_clip",
-   "IBM_texture_mirrored_repeat",
-   "INGR_blend_func_separate",
-   "KHR_context_flush_control",
-   "KHR_debug",
-   "KHR_no_error",
-   "KHR_parallel_shader_compile",
-   "KHR_robust_buffer_access_behavior",
-   "KHR_robustness",
-   "MESA_pack_invert",
-   "MESA_window_pos",
-   "NV_ES1_1_compatibility",
-   "NV_blend_square",
-   "NV_copy_image",
-   "NV_fog_distance",
-   "NV_half_float",
-   "NV_light_max_exponent",
-   "NV_packed_depth_stencil",
-   "NV_texgen_reflection",
-   "NV_texture_env_combine4",
-   "NV_texture_rectangle",
-   "OES_EGL_image",
-   "OES_read_format",
-   "S3_s3tc",
-   "SGIS_generate_mipmap",
-   "SGIS_texture_border_clamp",
-   "SGIS_texture_edge_clamp",
-   "SGIS_texture_lod",
-   "SUN_multi_draw_arrays"
-  ]
- },
- "extensions": {
-  "AMD_shader_trinary_minmax": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "pass": 53,
-    "skip": 4
-   }
-  },
-  "ANGLE_texture_compression_dxt3": {
-   "state": "advertised",
-   "class": "alias",
-   "reason": "shares its enable with a reference or GL 2.1 name"
-  },
-  "ANGLE_texture_compression_dxt5": {
-   "state": "advertised",
-   "class": "alias",
-   "reason": "shares its enable with a reference or GL 2.1 name"
-  },
-  "APPLE_packed_pixels": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "ARB_ES2_compatibility": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "every measured piglit test passes or skips",
-   "piglit": {
-    "pass": 14,
-    "skip": 8
-   }
-  },
-  "ARB_clear_buffer_object": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "crash": 11,
-    "pass": 1
-   }
-  },
-  "ARB_clear_texture": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "fail": 1,
-    "pass": 11,
-    "skip": 5
-   }
-  },
-  "ARB_compressed_texture_pixel_storage": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "ARB_copy_buffer": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "crash": 3,
-    "pass": 9
-   }
-  },
-  "ARB_debug_output": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "fail": 1
-   }
-  },
-  "ARB_depth_texture": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_draw_buffers": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_draw_elements_base_vertex": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence",
-   "piglit": {
-    "crash": 1,
-    "pass": 5,
-    "skip": 3
-   }
-  },
-  "ARB_explicit_attrib_location": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence",
-   "piglit": {
-    "crash": 2,
-    "pass": 93,
-    "skip": 4
-   }
-  },
-  "ARB_explicit_uniform_location": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence",
-   "piglit": {
-    "crash": 5,
-    "pass": 2,
-    "skip": 4
-   }
-  },
-  "ARB_fragment_coord_conventions": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "every measured piglit test passes or skips",
-   "piglit": {
-    "pass": 15,
-    "skip": 4
-   }
-  },
-  "ARB_fragment_program": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_fragment_program_shadow": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "every measured piglit test passes or skips",
-   "piglit": {
-    "pass": 8
-   }
-  },
-  "ARB_fragment_shader": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_framebuffer_object": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "mixed-size colour and depth attachments; a piglit selection of 50 tests on Q550, LOOX and Dell, the same on all three: 46 pass, 2 skip (fbo-blit-scaled-linear needs GLSL 1.30; fbo-luminance-alpha, a luminance-alpha target is legally incomplete), 2 known failures (see known_failure)",
-   "piglit": {
-    "pass": 46,
-    "fail": 2,
-    "skip": 2
-   },
-   "known_failure": {
-    "tests": [
-     "fbo-attachments-blit-scaled-linear",
-     "fbo-cubemap"
-    ],
-    "decision": "advertise with the gap recorded and bounded",
-    "why": "fbo-attachments-blit-scaled-linear: a GL_LINEAR scaled blit from a rectangle texture differs from the same blit from a 2D renderbuffer. 8 of 25 scales fail, each at one pixel by 3-4/255 (Dell). The cause is unknown: FRCP is exact (measured on the Dell, docs/internals/compiler/index.md), the bias is right (a constant shift of 2/4096 texel would fail 18-22 scales). Not a hardware limit. Bound: only the scales in bounds.failing_scales may fail, by at most bounds.max_error_255. fbo-cubemap: fails on the Dell with or without the extension (expected)",
-    "bounds": {
-     "fbo-attachments-blit-scaled-linear": {
-      "failing_scales": [
-       0.7,
-       1.3,
-       1.7,
-       1.8,
-       2.2,
-       2.3,
-       2.4,
-       2.5
-      ],
-      "max_error_255": 4
-     }
-    }
-   }
-  },
-  "ARB_get_program_binary": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "pass": 3,
-    "skip": 5
-   }
-  },
-  "ARB_get_texture_sub_image": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "fail": 1,
-    "pass": 3
-   }
-  },
-  "ARB_half_float_pixel": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_half_float_vertex": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence",
-   "piglit": {
-    "fail": 2
-   }
-  },
-  "ARB_internalformat_query": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence",
-   "piglit": {
-    "crash": 1,
-    "skip": 2
-   }
-  },
-  "ARB_internalformat_query2": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence",
-   "piglit": {
-    "crash": 3,
-    "pass": 7,
-    "skip": 3
-   }
-  },
-  "ARB_invalidate_subdata": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "crash": 1
-   }
-  },
-  "ARB_map_buffer_alignment": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "pass": 2
-   }
-  },
-  "ARB_map_buffer_range": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "every measured piglit test passes or skips",
-   "piglit": {
-    "pass": 11
-   }
-  },
-  "ARB_multi_bind": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "ARB_multisample": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_multitexture": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_occlusion_query": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_occlusion_query2": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "every measured piglit test passes or skips",
-   "piglit": {
-    "pass": 2
-   }
-  },
-  "ARB_parallel_shader_compile": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "ARB_pixel_buffer_object": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_point_parameters": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_point_sprite": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_program_interface_query": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "crash": 7
-   }
-  },
-  "ARB_provoking_vertex": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence",
-   "piglit": {
-    "crash": 4,
-    "pass": 2
-   }
-  },
-  "ARB_robust_buffer_access_behavior": {
-   "state": "advertised",
-   "class": "robust-context",
-   "reason": "enabled by the screen's robust_buffer_access_behavior (st_extensions.c:1067), the promise EGL robust contexts need (egl_dri2.c:696); measured on the Dell: the compat context lists exactly these 3 names more than without it, none fewer, GL 2.1 unchanged"
-  },
-  "ARB_robustness": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "fail": 1
-   }
-  },
-  "ARB_sampler_objects": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "crash": 1,
-    "fail": 1,
-    "pass": 2,
-    "skip": 1
-   }
-  },
-  "ARB_separate_shader_objects": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "crash": 17,
-    "fail": 2,
-    "pass": 10,
-    "skip": 6
-   }
-  },
-  "ARB_shader_objects": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_shading_language_100": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_shading_language_include": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it",
-   "piglit": {
-    "pass": 23
-   }
-  },
-  "ARB_shadow": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_sync": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "every measured piglit test passes or skips",
-   "piglit": {
-    "pass": 10,
-    "skip": 1
-   }
-  },
-  "ARB_texture_border_clamp": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_compression": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_cube_map": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_env_add": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_env_combine": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_env_crossbar": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_env_dot3": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_float": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_mirrored_repeat": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_non_power_of_two": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_rectangle": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_texture_rg": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "R8/RG8 render targets; arb_texture_rg piglit on Dell, LOOX and Q550 (texture swizzle on): 18 pass, 3 skip (GLSL 1.30, glBindRenderbuffer, texwrap offset), 1 known failure advertised with the gap recorded (see known_failure)",
-   "piglit": {
-    "pass": 18,
-    "fail": 1,
-    "skip": 3
-   },
-   "known_failure": {
-    "tests": [
-     "fbo-blending-formats"
-    ],
-    "decision": "advertise with the gap recorded",
-    "why": "GL_R16 and GL_RG16 subtests only: st stores them in B8G8R8A8 (no 16-bit render targets, no X8 format in st's fallback list) and forces destination alpha to one only for RGB, LUMINANCE and INTENSITY, so DST_ALPHA reads the stored fragment alpha (0.851 for 0.800); R8, RED, RG and RG8 pass"
-   }
-  },
-  "ARB_texture_storage": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "ARB_transpose_matrix": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_vertex_array_bgra": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "shares EXT_vertex_array_bgra's enable (extensions_table.h); piglit arb_vertex_array_bgra (api-errors, get) and ext_vertex_array_bgra (bgra-sec-color-pointer, bgra-vert-attrib-pointer): 4 pass on Dell, LOOX and Q550",
-   "piglit": {
-    "pass": 4
-   }
-  },
-  "ARB_vertex_array_object": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "ARB_vertex_attrib_binding": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "ARB_vertex_buffer_object": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_vertex_program": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_vertex_shader": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ARB_window_pos": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "ATI_blend_equation_separate": {
-   "state": "advertised",
-   "class": "alias",
-   "reason": "shares its enable with a reference or GL 2.1 name"
-  },
-  "ATI_draw_buffers": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "ATI_fragment_shader": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "ATI_separate_stencil": {
-   "state": "advertised",
-   "class": "alias",
-   "reason": "shares its enable with a reference or GL 2.1 name"
-  },
-  "ATI_texture_compression_3dc": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "ATI_texture_env_combine3": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "ATI_texture_float": {
-   "state": "advertised",
-   "class": "alias",
-   "reason": "shares its enable with a reference or GL 2.1 name"
-  },
-  "EXT_EGL_image_storage": {
-   "state": "advertised",
-   "class": "egl-image",
-   "reason": "glEGLImageTargetTexStorageEXT is OES_EGL_image's import made immutable: for GL_TEXTURE_2D both entry points reach st_bind_egl_image with the same arguments (main/teximage.c egl_image_target_texture), so the sampled resource, format and swizzle are the import's; core Mesa adds the immutable state (one level) and the spec's errors. mpv >= 0.40 takes VA zero-copy on desktop GL only with this name (dmabuf_interop_gl.c). Host: poulsback-extensions (the screen's override keeps the name), poulsback-private-mip egl_image_storage_planes (R8 and GR88 layers: one import, the base-swizzled sampler words, no allocation). piglit egl-ext_egl_image_storage asks for an ES 3.0 context and skips on ES 2.0; device proof is the mpv interop step (\"Using EGL dmabuf interop\")"
-  },
-  "EXT_EGL_image_storage_compression": {
-   "state": "advertised",
-   "class": "egl-image",
-   "reason": "shares EXT_EGL_image_storage's enable (extensions_table.h), so it cannot be hidden alone; no imported resource is fixed-rate compressed: Mesa's dma-buf import starts from a zeroed template (frontends/dri/dri2.c dri_create_image_from_winsys), so its compression_rate is FIXED_RATE_NONE, and the import (poulsback_resource.c construct) keeps the template; FIXED_RATE_DEFAULT only permits compression, so both SURFACE_COMPRESSION_EXT values import the image uncompressed and other attributes fail in core Mesa"
-  },
-  "EXT_EGL_sync": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_abgr": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_bgra": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_blend_color": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_blend_equation_separate": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_blend_func_separate": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_blend_minmax": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_blend_subtract": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_compiled_vertex_array": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_copy_texture": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_debug_label": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_direct_state_access": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_draw_range_elements": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_fog_coord": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_framebuffer_blit": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_framebuffer_object": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_gpu_program_parameters": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "EXT_multi_draw_arrays": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_packed_depth_stencil": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_packed_pixels": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_pixel_buffer_object": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_point_parameters": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_provoking_vertex": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "EXT_rescale_normal": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_secondary_color": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_separate_specular_color": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_shader_integer_mix": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "EXT_shadow_funcs": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_stencil_two_side": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_stencil_wrap": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_subtexture": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_texture": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_texture3D": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_texture_compression_dxt1": {
-   "state": "advertised",
-   "class": "alias",
-   "reason": "shares its enable with a reference or GL 2.1 name"
-  },
-  "EXT_texture_compression_s3tc": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_texture_cube_map": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_texture_edge_clamp": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_texture_env_add": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_texture_env_combine": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_texture_env_dot3": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_texture_lod_bias": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_texture_object": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_texture_rectangle": {
-   "state": "advertised",
-   "class": "alias",
-   "reason": "shares its enable with a reference or GL 2.1 name"
-  },
-  "EXT_texture_sRGB": {
-   "state": "advertised",
-   "class": "alias",
-   "reason": "shares its enable with a reference or GL 2.1 name"
-  },
-  "EXT_texture_sRGB_decode": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "EXT_texture_storage": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_vertex_array": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "EXT_vertex_array_bgra": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "st enables it from the B8G8R8A8_UNORM vertex-buffer claim (st_extensions.c vertex_mapping); poulsback_vertex_element takes the format as one packed dword the vertex program unpacks blue first; piglit arb_vertex_array_bgra (api-errors, get) and ext_vertex_array_bgra (bgra-sec-color-pointer, bgra-vert-attrib-pointer): 4 pass on Dell, LOOX and Q550",
-   "piglit": {
-    "pass": 4
-   }
-  },
-  "IBM_multimode_draw_arrays": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "IBM_rasterpos_clip": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "IBM_texture_mirrored_repeat": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "INGR_blend_func_separate": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "KHR_context_flush_control": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "KHR_debug": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "KHR_no_error": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "KHR_parallel_shader_compile": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "KHR_robust_buffer_access_behavior": {
-   "state": "advertised",
-   "class": "robust-context",
-   "reason": "shares ARB_robust_buffer_access_behavior's enable (extensions_table.h:389); on ES too; measured with it on the Dell"
-  },
-  "KHR_robustness": {
-   "state": "advertised",
-   "class": "robust-context",
-   "reason": "enabled with robust buffer access (st_extensions.c:1754); its ES name EXT_robustness shares the enable, which an EGL robust ES context must expose (EGL 1.5, dri_util.c:569-571); measured with it (on the Dell; an ES 2.0 context lists three more names with it: EXT_robustness, KHR_robustness, KHR_robust_buffer_access_behavior)"
-  },
-  "MESA_pack_invert": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "MESA_window_pos": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "NV_ES1_1_compatibility": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "NV_blend_square": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "NV_copy_image": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "NV_fog_distance": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "NV_half_float": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "NV_light_max_exponent": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "NV_packed_depth_stencil": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "NV_texgen_reflection": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "NV_texture_env_combine4": {
-   "state": "hidden",
-   "class": "hidden",
-   "reason": "no passing conformance evidence"
-  },
-  "NV_texture_rectangle": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "OES_EGL_image": {
-   "state": "advertised",
-   "class": "window-system",
-   "reason": "EGL dma-buf import of the window-system path (EGL on X11)"
-  },
-  "OES_read_format": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "S3_s3tc": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "SGIS_generate_mipmap": {
-   "state": "advertised",
-   "class": "reference",
-   "reason": "in the reference list"
-  },
-  "SGIS_texture_border_clamp": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "SGIS_texture_edge_clamp": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "SGIS_texture_lod": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "SUN_multi_draw_arrays": {
-   "state": "advertised",
-   "class": "mesa-always-on",
-   "reason": "Mesa enables it for every driver; kept visible without evidence: the driver does not patch Mesa to hide it"
-  },
-  "EXT_texture_swizzle": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "texture_swizzle cap (GL texture swizzle is the view swizzle, applied per component in USE with the border colour); piglit ext_texture_swizzle (api, swizzle, depth_texture_mode_and_swizzle) and texwrap bordercolor-swizzled (!opengl 1.1, arb_depth_texture): 5 pass on Dell, LOOX and Q550",
-   "piglit": {
-    "pass": 5
-   }
-  },
-  "ARB_texture_swizzle": {
-   "state": "advertised",
-   "class": "evidence",
-   "reason": "shares EXT_texture_swizzle's enable (extensions_table.h); texture_swizzle cap (GL texture swizzle is the view swizzle, applied per component in USE with the border colour); piglit ext_texture_swizzle (api, swizzle, depth_texture_mode_and_swizzle) and texwrap bordercolor-swizzled (!opengl 1.1, arb_depth_texture): 5 pass on Dell, LOOX and Q550",
-   "piglit": {
-    "pass": 5
-   }
-  }
- },
+ "rule": "Advertise the reference list (EMGD 1.8 on the reference devices) minus the names under absent, plus names whose conformance tests pass; hide the rest where Mesa allows it (mesa_extension_override, poulsback_extensions.c).",
  "classes": {
   "reference": "in the reference list",
-  "evidence": "extra name whose measured piglit tests pass",
+  "evidence": "extra name whose conformance tests pass, but for its known failures",
   "alias": "shares its enable with a reference or GL 2.1 name",
   "window-system": "needed by the EGL window-system path",
   "mesa-always-on": "Mesa enables it for every driver; visible without evidence, since the driver does not patch Mesa to hide extensions",
   "hidden": "no passing evidence; hidden",
   "robust-context": "enabled by the robust buffer access cap that EGL robust contexts need; visible on the driver's source proof of its bounds",
-  "egl-image": "the immutable (TexStorage) form of the OES_EGL_image import through the same state-tracker call; visible on the source proof and the host import fixture, device proof by the player's dma-buf interop"
+  "egl-image": "the immutable (TexStorage) form of the OES_EGL_image import through the same state-tracker call; visible on the source proof and the host import fixture"
+ },
+ "extensions": {
+  "AMD_shader_trinary_minmax": "mesa-always-on",
+  "ANGLE_texture_compression_dxt3": "alias",
+  "ANGLE_texture_compression_dxt5": "alias",
+  "APPLE_packed_pixels": "mesa-always-on",
+  "ARB_ES2_compatibility": "evidence",
+  "ARB_clear_buffer_object": "mesa-always-on",
+  "ARB_clear_texture": "mesa-always-on",
+  "ARB_compressed_texture_pixel_storage": "mesa-always-on",
+  "ARB_copy_buffer": "mesa-always-on",
+  "ARB_debug_output": "mesa-always-on",
+  "ARB_depth_texture": "reference",
+  "ARB_draw_buffers": "reference",
+  "ARB_draw_elements_base_vertex": "hidden",
+  "ARB_explicit_attrib_location": "hidden",
+  "ARB_explicit_uniform_location": "hidden",
+  "ARB_fragment_coord_conventions": "evidence",
+  "ARB_fragment_program": "reference",
+  "ARB_fragment_program_shadow": "evidence",
+  "ARB_fragment_shader": "reference",
+  "ARB_framebuffer_object": "evidence",
+  "ARB_get_program_binary": "mesa-always-on",
+  "ARB_get_texture_sub_image": "mesa-always-on",
+  "ARB_half_float_pixel": "reference",
+  "ARB_half_float_vertex": "hidden",
+  "ARB_internalformat_query": "hidden",
+  "ARB_internalformat_query2": "hidden",
+  "ARB_invalidate_subdata": "mesa-always-on",
+  "ARB_map_buffer_alignment": "mesa-always-on",
+  "ARB_map_buffer_range": "evidence",
+  "ARB_multi_bind": "mesa-always-on",
+  "ARB_multisample": "reference",
+  "ARB_multitexture": "reference",
+  "ARB_occlusion_query": "reference",
+  "ARB_occlusion_query2": "evidence",
+  "ARB_parallel_shader_compile": "mesa-always-on",
+  "ARB_pixel_buffer_object": "reference",
+  "ARB_point_parameters": "reference",
+  "ARB_point_sprite": "reference",
+  "ARB_program_interface_query": "mesa-always-on",
+  "ARB_provoking_vertex": "hidden",
+  "ARB_robust_buffer_access_behavior": "robust-context",
+  "ARB_robustness": "mesa-always-on",
+  "ARB_sampler_objects": "mesa-always-on",
+  "ARB_separate_shader_objects": "mesa-always-on",
+  "ARB_shader_objects": "reference",
+  "ARB_shading_language_100": "reference",
+  "ARB_shading_language_include": "mesa-always-on",
+  "ARB_shadow": "reference",
+  "ARB_sync": "evidence",
+  "ARB_texture_border_clamp": "reference",
+  "ARB_texture_compression": "reference",
+  "ARB_texture_cube_map": "reference",
+  "ARB_texture_env_add": "reference",
+  "ARB_texture_env_combine": "reference",
+  "ARB_texture_env_crossbar": "reference",
+  "ARB_texture_env_dot3": "reference",
+  "ARB_texture_float": "reference",
+  "ARB_texture_mirrored_repeat": "reference",
+  "ARB_texture_non_power_of_two": "reference",
+  "ARB_texture_rectangle": "reference",
+  "ARB_texture_rg": "evidence",
+  "ARB_texture_storage": "mesa-always-on",
+  "ARB_texture_swizzle": "evidence",
+  "ARB_transpose_matrix": "reference",
+  "ARB_vertex_array_bgra": "evidence",
+  "ARB_vertex_array_object": "mesa-always-on",
+  "ARB_vertex_attrib_binding": "mesa-always-on",
+  "ARB_vertex_buffer_object": "reference",
+  "ARB_vertex_program": "reference",
+  "ARB_vertex_shader": "reference",
+  "ARB_window_pos": "reference",
+  "ATI_blend_equation_separate": "alias",
+  "ATI_draw_buffers": "mesa-always-on",
+  "ATI_fragment_shader": "hidden",
+  "ATI_separate_stencil": "alias",
+  "ATI_texture_compression_3dc": "hidden",
+  "ATI_texture_env_combine3": "hidden",
+  "ATI_texture_float": "alias",
+  "EXT_EGL_image_storage": "egl-image",
+  "EXT_EGL_image_storage_compression": "egl-image",
+  "EXT_EGL_sync": "mesa-always-on",
+  "EXT_abgr": "reference",
+  "EXT_bgra": "reference",
+  "EXT_blend_color": "reference",
+  "EXT_blend_equation_separate": "reference",
+  "EXT_blend_func_separate": "reference",
+  "EXT_blend_minmax": "reference",
+  "EXT_blend_subtract": "reference",
+  "EXT_compiled_vertex_array": "reference",
+  "EXT_copy_texture": "mesa-always-on",
+  "EXT_debug_label": "mesa-always-on",
+  "EXT_direct_state_access": "mesa-always-on",
+  "EXT_draw_range_elements": "reference",
+  "EXT_fog_coord": "reference",
+  "EXT_framebuffer_blit": "reference",
+  "EXT_framebuffer_object": "reference",
+  "EXT_gpu_program_parameters": "hidden",
+  "EXT_multi_draw_arrays": "reference",
+  "EXT_packed_depth_stencil": "mesa-always-on",
+  "EXT_packed_pixels": "reference",
+  "EXT_pixel_buffer_object": "mesa-always-on",
+  "EXT_point_parameters": "mesa-always-on",
+  "EXT_provoking_vertex": "hidden",
+  "EXT_rescale_normal": "reference",
+  "EXT_secondary_color": "reference",
+  "EXT_separate_specular_color": "reference",
+  "EXT_shader_integer_mix": "hidden",
+  "EXT_shadow_funcs": "reference",
+  "EXT_stencil_two_side": "reference",
+  "EXT_stencil_wrap": "reference",
+  "EXT_subtexture": "mesa-always-on",
+  "EXT_texture": "mesa-always-on",
+  "EXT_texture3D": "reference",
+  "EXT_texture_compression_dxt1": "alias",
+  "EXT_texture_compression_s3tc": "reference",
+  "EXT_texture_cube_map": "reference",
+  "EXT_texture_edge_clamp": "reference",
+  "EXT_texture_env_add": "reference",
+  "EXT_texture_env_combine": "reference",
+  "EXT_texture_env_dot3": "reference",
+  "EXT_texture_lod_bias": "reference",
+  "EXT_texture_object": "reference",
+  "EXT_texture_rectangle": "alias",
+  "EXT_texture_sRGB": "alias",
+  "EXT_texture_sRGB_decode": "hidden",
+  "EXT_texture_storage": "mesa-always-on",
+  "EXT_texture_swizzle": "evidence",
+  "EXT_vertex_array": "reference",
+  "EXT_vertex_array_bgra": "evidence",
+  "IBM_multimode_draw_arrays": "mesa-always-on",
+  "IBM_rasterpos_clip": "mesa-always-on",
+  "IBM_texture_mirrored_repeat": "mesa-always-on",
+  "INGR_blend_func_separate": "mesa-always-on",
+  "KHR_context_flush_control": "mesa-always-on",
+  "KHR_debug": "mesa-always-on",
+  "KHR_no_error": "mesa-always-on",
+  "KHR_parallel_shader_compile": "mesa-always-on",
+  "KHR_robust_buffer_access_behavior": "robust-context",
+  "KHR_robustness": "robust-context",
+  "MESA_pack_invert": "hidden",
+  "MESA_window_pos": "hidden",
+  "NV_ES1_1_compatibility": "mesa-always-on",
+  "NV_blend_square": "reference",
+  "NV_copy_image": "hidden",
+  "NV_fog_distance": "hidden",
+  "NV_half_float": "hidden",
+  "NV_light_max_exponent": "mesa-always-on",
+  "NV_packed_depth_stencil": "mesa-always-on",
+  "NV_texgen_reflection": "reference",
+  "NV_texture_env_combine4": "hidden",
+  "NV_texture_rectangle": "reference",
+  "OES_EGL_image": "window-system",
+  "OES_read_format": "mesa-always-on",
+  "S3_s3tc": "reference",
+  "SGIS_generate_mipmap": "reference",
+  "SGIS_texture_border_clamp": "mesa-always-on",
+  "SGIS_texture_edge_clamp": "mesa-always-on",
+  "SGIS_texture_lod": "mesa-always-on",
+  "SUN_multi_draw_arrays": "mesa-always-on"
+ },
+ "notes": {
+  "ARB_draw_elements_base_vertex": "piglit: 1 crashed, 5 passed",
+  "ARB_explicit_attrib_location": "piglit: 2 crashed, 93 passed",
+  "ARB_explicit_uniform_location": "piglit: 5 crashed, 2 passed",
+  "ARB_framebuffer_object": "the mixed_framebuffer_sizes cap: colour and depth attachments of different sizes",
+  "ARB_half_float_vertex": "piglit: 2 failed",
+  "ARB_internalformat_query": "piglit: 1 crashed",
+  "ARB_internalformat_query2": "piglit: 3 crashed, 7 passed",
+  "ARB_provoking_vertex": "piglit: 4 crashed, 2 passed",
+  "ARB_robust_buffer_access_behavior": "the robust_buffer_access_behavior cap, the promise EGL robust contexts need (egl_dri2.c)",
+  "ARB_texture_rg": "R8 and RG8 are render targets",
+  "ARB_texture_swizzle": "the texture_swizzle cap: GL's texture swizzle is the view swizzle, applied per component in USE with the border colour",
+  "ARB_vertex_array_bgra": "shares EXT_vertex_array_bgra's enable (extensions_table.h)",
+  "EXT_EGL_image_storage": "OES_EGL_image's import made immutable; the player's VA-API interop on desktop GL asks for this name (docs/internals/mesa/index.md)",
+  "EXT_EGL_image_storage_compression": "shares EXT_EGL_image_storage's enable, so it cannot be hidden alone; no imported resource is fixed-rate compressed: Mesa's dma-buf import starts from a zeroed template, so its compression_rate is FIXED_RATE_NONE, and the import (poulsback_resource.c construct) keeps the template; FIXED_RATE_DEFAULT only permits compression, so both SURFACE_COMPRESSION_EXT values import the image uncompressed and other attributes fail in core Mesa",
+  "EXT_texture_swizzle": "the texture_swizzle cap: GL's texture swizzle is the view swizzle, applied per component in USE with the border colour",
+  "EXT_vertex_array_bgra": "Mesa enables it for the B8G8R8A8_UNORM vertex buffer format; poulsback_vertex_element takes the format as one packed dword that the vertex program unpacks blue first",
+  "KHR_robust_buffer_access_behavior": "shares ARB_robust_buffer_access_behavior's enable; on ES too",
+  "KHR_robustness": "enabled with robust buffer access; its ES name EXT_robustness shares the enable, and an EGL robust ES context must have it (EGL 1.5)",
+  "OES_EGL_image": "EGL dma-buf import of the window-system path (EGL on X11)"
+ },
+ "known_failures": {
+  "rule": "piglit tests of advertised names that failed. Under unnamed only the counts were kept, not the tests' names; the names there are all mesa-always-on.",
+  "named": {
+   "ARB_framebuffer_object": {
+    "fbo-attachments-blit-scaled-linear": "a linear scaled blit from a rectangle texture against the same blit from a 2D renderbuffer: 8 of 25 scales (0.7, 1.3, 1.7, 1.8, 2.2, 2.3, 2.4, 2.5) differ, each at one pixel by at most 4/255 (Dell). Cause unknown. Ruled out: FRCP, which is exact (measured on the Dell, docs/internals/compiler/index.md); the coordinate bias, since a constant shift of 2/4096 texel would fail 18 to 22 scales; a hardware limit",
+    "fbo-cubemap": "fails on the Dell with or without the extension"
+   },
+   "ARB_texture_rg": {
+    "fbo-blending-formats": "the GL_R16 and GL_RG16 subtests only: st stores both in B8G8R8A8 (no 16-bit render target), and DST_ALPHA read the stored fragment alpha there (0.851 for 0.800) when it was measured. fbo-force-alpha.patch now forces it to one for red and red-green colour; the test has not been run since"
+   }
+  },
+  "unnamed": {
+   "ARB_clear_buffer_object": "11 crashed",
+   "ARB_clear_texture": "1 failed",
+   "ARB_copy_buffer": "3 crashed",
+   "ARB_debug_output": "1 failed",
+   "ARB_get_texture_sub_image": "1 failed",
+   "ARB_invalidate_subdata": "1 crashed",
+   "ARB_program_interface_query": "7 crashed",
+   "ARB_robustness": "1 failed",
+   "ARB_sampler_objects": "1 crashed, 1 failed",
+   "ARB_separate_shader_objects": "17 crashed, 2 failed"
+  }
+ },
+ "absent": {
+  "ARB_matrix_palette": "not in Mesa",
+  "ARB_shadow_ambient": "not in Mesa",
+  "ARB_vertex_blend": "not in Mesa",
+  "ARB_vertex_type_10f_11f_11f_rev": "needs every format of its vertex_mapping row (st_extensions.c) as a vertex buffer format, and poulsback_vertex_element takes no 11/11/10 format",
+  "ARB_vertex_type_2_10_10_10_rev": "needs every format of its vertex_mapping row (st_extensions.c) as a vertex buffer format, and poulsback_vertex_element takes no 10-bit format",
+  "EXT_texture_filter_anisotropic": "the caps anisotropic_filter and max_texture_anisotropy are not set",
+  "IMG_texture_compression_pvrtc": "not in Mesa"
  },
  "egl": {
   "rule": "Mesa's EGL front end sets these names for every driver and offers no EGL extension override: EGL_EXT_config_select_group, EGL_KHR_cl_event2, EGL_KHR_context_flush_control and EGL_MESA_gl_interop on every display (egl_dri2.c), EGL_ANGLE_sync_control_rate and EGL_NOK_texture_from_pixmap on an X11 display (platform_x11.c; the latter outside swrast), EGL_EXT_explicit_device and EGL_EXT_platform_xcb as client extensions (eglglobals.c), so none can be hidden without patching Mesa. EGL_ANDROID_blob_cache (egl_dri2.c) comes with the screen's get_disk_shader_cache: hiding it would take the program cache away. Kept visible without evidence for the same reason as the GL mesa-always-on class: the driver's Mesa patches do not hide extensions. No driver code names them, and no conformance case reaches them. Host: poulsback-disk-cache runs Mesa's program cache through such functions.",

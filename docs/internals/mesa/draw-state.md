@@ -342,7 +342,7 @@ Limits:
   past them draws the open calls first.
 - A buffer's copied rows keep its stride, which GL does not bound: a call that
   would take them past 16 MiB is drawn at once.
-- Drawn at once, not copied: a call alone past them, a buffer binding, primitive restart,
+- Drawn at once, not copied: a call alone past them, a buffer binding,
   an index buffer and a robust context's calls (whose indexed sub-draws go
   alone).
 - A call is copied only when that is cheap: at most 4 rows per index plus 32 (a
@@ -374,8 +374,7 @@ A map keeps them open when it keeps the storage (unsynchronized, no whole
 discard) and either:
 
 - they read nothing of the buffer; or
-- it is write-only, the buffer is no constant buffer of theirs and its box is
-  disjoint from every hull on it.
+- it is write-only and its box is disjoint from every hull on it.
 
 Any other map draws them first. A call joins only if the bytes it adds meet no
 open transfer of the buffer; the opening call is checked at its fetch alone.
@@ -386,14 +385,15 @@ layer lists them per screen), is such a write-only unsynchronized map whose box 
 the bytes that draw fetches.
 
 For any other transfer or an overlap the fetch waits, and so does every other read of a mapped buffer
-for a draw (indices, constants, snapshots): another thread's transfer, such as a `glBufferSubData` in a
-shared context, only copies and unmaps. The read then uses the storage that the unmap left.
+for a draw (indices) and a buffer copy, for both of its buffers: another
+thread's transfer, such as a `glBufferSubData` in a shared context, only copies and unmaps. The read
+then uses the storage that the unmap left.
 
 The read is refused with `EBUSY` at once when the drawing thread itself has the transfer open, and after
-2 s when another thread's is still open (a `glMapBuffer` that the application keeps). A draw or a
-constant binding refused so stops its context
-([client errors and context stops](frames.md#client-errors-and-context-stops)). A buffer copy does not
-wait: it is dropped while either buffer is mapped, and the context goes on.
+2 s when another thread's is still open (a `glMapBuffer` that the application keeps). A draw refused
+so stops its context
+([client errors and context stops](frames.md#client-errors-and-context-stops)). A buffer copy
+refused so is skipped with a line on stderr, and the context goes on.
 
 So no byte an open or queued draw reads lies in an open transfer's box: checked
 at the map, at each join and at the fetch. An unmap ends a transfer's claim on its
@@ -546,7 +546,9 @@ OpenGL ES 2.0 have no `flat` qualifier and no integer varyings.
 
 Exposing GLSL 1.30 or OpenGL ES 3.0 first needs the provoking vertex of a user
 `flat` varying under the INDEXLIST's smooth flat field and its integer bit
-patterns proven on this word.
+patterns proven on this word. util_blitter then copies through TXF, in texels, and the
+raster-only copies ([frames.md](frames.md#raster-only-utility-frames)) take
+normalized coordinates alone.
 
 Owners:
 
@@ -669,8 +671,9 @@ triangle) keeps the same boundary edges as without culling.
   cull.
 
 For such a pair, both faces are reserved together, including preservation and
-helper work, before either is appended; a failed pair restores the frame writer.
-A polygon's entire fan and a quad's two triangles stay together.
+helper work, before either is appended. A pair that still fails stops the
+context, whose frame is never submitted. A polygon's entire fan and a quad's two
+triangles stay together.
 
 Not measured: the combined EDGETRIS and uniform FILL route. The single-face cull,
 mixed-object and equal-outline-offset cases cover its components only.
@@ -703,6 +706,32 @@ Refused by name (the draw is skipped):
   different-offset LINE/FILL;
 - mixed modes with stencil, a bottom-up FBO or CW front faces;
 - a slice whose vertices lie more than 16 bits apart.
+
+### A draw the frame writer refuses
+
+The preparation reserves the room a draw needs, so the frame writer is not expected to refuse the
+draw itself ([writer limits](frames.md#writer-limits)). If it still refuses a single draw
+(`-EOPNOTSUPP`), that draw is skipped like the ones above, as `the frame writer's refusal`. The
+causes: its reservation is missing; the TA window, the PDS area, the BO list or the code chunks are
+full; the shape is not the draw's; or a program's PDS program or task has no encoding.
+
+- The writer leaves the frame as it was before the draw. The frame keeps its other draws and its
+  clear or load, with the helper objects made for the draw; a frame that has nothing else still
+  ends with that clear or load.
+- The job does not list the draw's buffers and textures. The context holds the textures until the
+  frame ends only when the operation also began the frame with a load draw, which samples through
+  the same capture.
+- A [covering first draw](frames.md#covering-first-draw) spared the load. Without it the target's
+  old colour would be lost, so the frame, which holds nothing else, is dropped, and the next draw's
+  frame loads.
+- An active occlusion query takes no counter for the draw and counts nothing.
+- A draw made in slices or bands ends there: the parts before the refused one stay drawn.
+- The line on stderr comes once per context, whatever programs meet the refusal. The writer's own
+  `refused (ERRNO) in FUNCTION:LINE` names the place.
+
+Any other error of the draw stops the context, the GPU's loss (`-EIO`) included. So does the
+writer's refusal of a load, a clear's or mask's object, a face pair, a preparation or the whole
+frame: without it the frame would show something else than was asked.
 
 ## Fragment state and blits
 
@@ -962,7 +991,8 @@ in, and caches them per program.
 
 ### When a program folds
 
-A fragment program whose discard, selects, branches or fog test uniforms is drawn
+A fragment program whose discard, selects, branches or fog test uniforms, or whose
+[array reads](../compiler/fragment.md#fold-candidates) in some cases have a uniform index, is drawn
 through a variant compiled for the values the draw's constant buffer holds
 ([compiler](../compiler/fragment.md#library-contracts)). QuakeSpasm's world and
 alias programs are examples: `UseAlphaTest`, `UseOverbright`,
@@ -983,7 +1013,8 @@ that snapshot, the one the upload reads:
 
 The draw's every reader of its program (binding, texture capture, box and bias
 units, the vertex link's texture coordinates) sees the variant until `draw_end`, or until the call
-is drawn again with the program ([below](#cache-and-compile-budget)).
+is drawn again with the program, or with a variant instead of it
+([below](#cache-and-compile-budget)).
 
 Exceptions:
 
@@ -1000,11 +1031,54 @@ Each program keeps four variants (`POULSBACK_FOLD_SLOTS`), the last hit looked u
 first and the least recently used replaced.
 
 A miss compiles (a NIR clone, the fold, the adapter, the backend; off the per-draw path) only
-when the program's budget admits it: one compile per frame (the open frame's number), from a
-bucket of 16 tokens that regains one every 64 frames (`FOLD_TOKENS`, `FOLD_REFILL`).
+when the program's budget admits it: one compile per frame, from a bucket of 16 tokens that
+regains one every 64 frames (`FOLD_TOKENS`, `FOLD_REFILL`).
 
-Otherwise the draw runs the program, counted as `fs_fold_generic`. It is skipped only where the
-backend refuses the program too, with the program's reason.
+A program's first key compiles where it is first drawn: the program can be far longer than its
+variants (glamor's composite programs reach 287 instructions instead of 2), and a client may draw a
+picture once only. A later key that no earlier frame missed does not compile yet. The miss notes it
+(`fold_seen`), the program draws, and the key compiles when a later frame misses it again. So a
+value that never comes back costs no compile and no token, except as a program's first, and does not
+take the frame's one compile from a steady value drawn after it.
+
+Only the first, not one for each free slot: with a new value before the steady one in every frame,
+each free slot would go to such a value first, and the steady one would wait until the fifth frame
+instead of the second. Keys that a program meets together in its first frame, as QuakeSpasm's do,
+would gain nothing from one for each free slot either, as a frame has one compile. glamor's
+composite programs key the repeat modes of source and mask: each further mode that such a program
+meets has one long first frame.
+
+The program cannot always draw in place of the variant. A draw whose key waits, while the budget has
+a compile, is therefore only an attempt. Its call is drawn again with the variant, compiled at once
+(`call_redrawn`, or `gpu_draw` for the vertex link), when nothing of it is drawn yet and:
+
+- the program is refused, by the fragment backend, by an operation's limits or for the vertex
+  program's link; or
+- the program has a loop that its [budget](../compiler/index.md#loop-budget) would cut, which
+  gives a wrong picture. The bound of the rounds that the driver knows is never too low. Where it
+  knows none, the loop counts as cut (`poulsback_fragment_loop_finishes`).
+
+Without a compile left, the program's draw stands as it is, or is skipped. Known limit: another
+value of the program can take the frame's one compile from a new value that needs it at once, so a
+loop can be cut, or a draw skipped, for that frame. That other value is one in its second frame, or
+the program's first: a new program with a loop that draws the bound 2 and then 25 in its first frame
+has a variant for 2, and the budget may cut the loop for 25. From the second frame on, both have
+their variants.
+
+The context holds 128 notes (`POULSBACK_FOLD_NOTES`, 1.5 KB) for all its programs: a hash of the
+program and the key, and the first and the last frame that missed it. Only a miss searches them.
+A new key takes an empty note, or the one not seen for longest. When this and the last frame saw all
+of them, the new key replaces one at a place that changes with the frame. A steady key can then lose
+its note and wait some frames more, but no two keys keep replacing each other.
+
+A frame here is one that the context opens, from its clear or first draw until its flush; a
+framebuffer change or a split begins another, so one swap can hold several. The context counts them
+(`frames`). The number that names a frame's job cannot serve: the frame has none until its first
+draw is prepared, after the variant is chosen.
+
+A draw without a variant runs the program, counted as `fs_fold_generic`. Its loops are then under
+the loop budget, which a variant with the loop unrolled does not need. The draw is skipped only
+where the backend refuses the program too, with the program's reason.
 
 A variant can be refused (traced) at two points:
 
@@ -1020,8 +1094,20 @@ stays: another texture or blend may let it draw.
 
 Consequences:
 
-- A key that changes on every draw costs at most one compile a frame and
-  16 + W/64 over W frames.
+- A key that is new on every draw costs one compile, for the first, where the program can draw it:
+  the program's first frame is longer by that compile, also when the key never comes back. Where it
+  cannot, and for keys that come back but do not fit the slots, the cost is at most one compile a
+  frame and 16 + W/64 over W frames, for each program.
+- A steady key is on its variant from its second frame on, when the budget has a compile then, and a
+  program's first key from its first draw on. Two keys that take turns compile once each.
+- A later key's first frame is as long as the program is, however short its variant.
+- The budget is each program's own: programs that meet their first key in one frame, as at the start
+  of a client, all compile in it. The program's own body is then not compiled until the program
+  draws a key itself: one that waits, or one that finds the frame's compile spent.
+- A key that holds for a few frames compiles in its second one, for the few that are left, as long
+  as there are tokens.
+- A program whose keys all fold compiles its own body too when it draws a later key's first frame:
+  once for each form of the body, which the program keeps.
 - A program that the backend refuses can still have variants that draw. Its draws are skipped
   where no variant draws: refused too, not yet compiled, or more keys in use than slots.
 - A variant that draws with one texture form and is refused with another is given up for both. It is
@@ -1031,7 +1117,7 @@ Consequences:
   frames.
 - QuakeSpasm's world keys six dwords, and a frame's mix (alpha test and
   fullbright on and off, the lightmap, overbright and fog fixed) is four keys:
-  they compile over four frames and then fit the slots with no replacement.
+  they compile over the first four and then fit the slots with no replacement.
 
 ### What a variant owns
 

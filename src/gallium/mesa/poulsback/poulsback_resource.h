@@ -19,22 +19,13 @@ struct pipe_fence_handle;
 
 /* The one writer of a volume whose slice is rendered through staging images
  * (docs/internals/mesa/resources.md#rendering-into-volume-slices). access returns 0 without a
- * writer, 1 when the caller is the writer, -EBUSY for another one and -EIO for a held outcome.
- * cancel drops the writer without the copy into the volume, also after published parts, which write
- * only the staging and scratch images. It gives -EBUSY after an accepted slice of which nothing was
- * published. */
-int poulsback_resource_slice_begin(struct pipe_resource *, struct pipe_context *,
-                                   struct pipe_resource *staging, struct pipe_resource *scratch);
+ * writer, 1 when the caller is the writer, -EBUSY for another one and -EIO for a held outcome. end
+ * drops the writer, after the copy into the volume or without one: until that copy only the staging
+ * and scratch images are written. A held writer stays. */
+int poulsback_resource_slice_begin(struct pipe_resource *, struct pipe_context *);
 int poulsback_resource_slice_access(struct pipe_resource *, struct pipe_context *);
-int poulsback_resource_slice_accept(struct pipe_resource *, struct pipe_context *);
-int poulsback_resource_slice_cancel(struct pipe_resource *, struct pipe_context *);
-int poulsback_resource_slice_published(struct pipe_resource *, struct pipe_context *,
-                                       struct pipe_fence_handle *, bool confirmed);
-int poulsback_resource_slice_raw_published(struct pipe_resource *, struct pipe_context *,
-                                           struct pipe_fence_handle *, bool confirmed);
-int poulsback_resource_slice_hold(struct pipe_resource *, struct pipe_context *);
-int poulsback_resource_slice_finish(struct pipe_resource *, struct pipe_context *,
-                                    struct pipe_fence_handle *, bool confirmed);
+void poulsback_resource_slice_hold(struct pipe_resource *, struct pipe_context *);
+int poulsback_resource_slice_end(struct pipe_resource *, struct pipe_context *);
 
 struct poulsback_resource_domain;
 struct poulsback_ws_render;
@@ -43,13 +34,12 @@ struct poulsback_ws_depth;
 struct sgx535_texture_layout;
 
 /* What a depth resource is, apart from the storage of its planes. */
-#define POULSBACK_DEPTH_CAPTURE_VERSION 1u
 #define POULSBACK_DEPTH_CAPTURE_D16 1u
 #define POULSBACK_DEPTH_CAPTURE_D24S8 2u
 /* the upper 8 bits have no API value and are not preserved */
 #define POULSBACK_DEPTH_CAPTURE_D24X8 3u
 struct poulsback_depth_capture_description {
-    uint32_t version, format, width, height, samples, storage_samples;
+    uint32_t format, width, height; /* format 0: no depth resource */
 };
 /* -EINVAL for a resource that is no depth attachment. The caller holds a reference. */
 int poulsback_resource_depth_capture_description(struct pipe_resource *,
@@ -196,14 +186,9 @@ int poulsback_resource_buffer_fetch(struct pipe_resource *, uint64_t sequence, u
                                     uint64_t end, struct poulsback_resource_gpu *out);
 int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *, uint64_t first, uint64_t end,
                                            const void **out, size_t *bytes);
-int poulsback_resource_buffer_snapshot_range(struct pipe_resource *, size_t offset, size_t bytes,
-                                             void **out);
 /* A reference to the resource's image, which the caller drops with poulsback_ws_image_unref. It
  * waits for another thread's open transfer; -EBUSY when this thread has one open. */
 struct sgx535_texture_layout;
-struct winsys_handle;
-/* Whether an import of T through H is a video plane. */
-bool poulsback_resource_plane_import(const struct pipe_resource *t, const struct winsys_handle *h);
 int poulsback_resource_image_acquire(struct pipe_resource *, struct poulsback_ws_image **);
 /* OFFSET: where the resource's texels start in the image (an imported video plane's; else 0). */
 int poulsback_resource_image_acquire_at(struct pipe_resource *, struct poulsback_ws_image **,

@@ -20,6 +20,7 @@ struct expander {
     struct sgx535_vertex_source (*channel)[4]; /* an expanded read's GL R, G, B, A */
     uint16_t *start;                           /* each one's first new one, then the end */
     uint8_t uniform;                           /* the read being expanded */
+    uint16_t unit;                             /* its TEXTURE constants, the first */
     bool ok;
 };
 
@@ -95,7 +96,9 @@ static struct sgx535_vertex_source state(struct expander *x, uint32_t fs_kind, u
 {
     return constant(x, SGX535_VERTEX_STATE, fs_kind << 16 | v);
 }
-/* The first of three consecutive state words (FIRST | 0, 1, 2) of KIND. */
+/* The first of three consecutive state words (FIRST | 0, 1, 2) of KIND. The first three a unit's
+ * reads ask for take the place of its TEXTURE constants, which nothing reads any more: every read
+ * of the unit is expanded. */
 static uint16_t words(struct expander *x, uint32_t fs_kind, uint32_t first)
 {
     struct sgx535_vertex_nir_program *p = x->out;
@@ -107,15 +110,18 @@ static uint16_t words(struct expander *x, uint32_t fs_kind, uint32_t first)
             p->constant[k + 2u].kind == SGX535_VERTEX_STATE &&
             p->constant[k + 2u].value == (base | 2u))
             return (uint16_t)k;
-    if (p->constant_count + 3u > SGX535_VERTEX_CONSTANTS) {
-        x->ok = false;
-        return 1;
+    uint32_t at = x->unit;
+    if (p->constant[at].kind != SGX535_VERTEX_TEXTURE) {
+        at = p->constant_count;
+        if (at + 3u > SGX535_VERTEX_CONSTANTS) {
+            x->ok = false;
+            return 1;
+        }
+        p->constant_count += 3u;
     }
     for (uint32_t w = 0; w < 3u; w++)
-        p->constant[p->constant_count + w] =
-            (struct sgx535_vertex_constant){SGX535_VERTEX_STATE, base | w};
-    p->constant_count += 3u;
-    return (uint16_t)(p->constant_count - 3u);
+        p->constant[at + w] = (struct sgx535_vertex_constant){SGX535_VERTEX_STATE, base | w};
+    return (uint16_t)at;
 }
 
 static struct sgx535_vertex_source add(struct expander *x, struct sgx535_vertex_source a,
@@ -429,19 +435,17 @@ static void filtered(struct expander *x, uint32_t sampler, const struct sgx535_v
     memcpy(ch, stack[0], sizeof(stack[0]));
 }
 
-/* GL's lambda: LOD plus the bias within its limit, clamped to [MIN_LOD, MAX_LOD] (COLOR_LOD). */
+/* GL's lambda: LOD plus the bias within its limit, clamped to [MIN_LOD, MAX_LOD] (LOD). */
 static struct sgx535_vertex_source lambda_of(struct expander *x, uint32_t sampler,
                                              struct sgx535_vertex_source lod)
 {
-    const struct sgx535_vertex_source limit =
-        state(x, SGX535_FS_CONSTANT_COLOR_LOD, sampler << 2 | 3u);
-    struct sgx535_vertex_source bias = state(x, SGX535_FS_CONSTANT_COLOR_LOD, sampler << 2);
+    const struct sgx535_vertex_source limit = state(x, SGX535_FS_CONSTANT_LOD, sampler << 2 | 3u);
+    struct sgx535_vertex_source bias = state(x, SGX535_FS_CONSTANT_LOD, sampler << 2);
     bias = op3(x, SGX535_VERTEX_MIN, op3(x, SGX535_VERTEX_MAX, bias, negated(limit), none), limit,
                none);
     lod = add(x, lod, bias);
-    lod = op3(x, SGX535_VERTEX_MAX, lod, state(x, SGX535_FS_CONSTANT_COLOR_LOD, sampler << 2 | 1u),
-              none);
-    return op3(x, SGX535_VERTEX_MIN, lod, state(x, SGX535_FS_CONSTANT_COLOR_LOD, sampler << 2 | 2u),
+    lod = op3(x, SGX535_VERTEX_MAX, lod, state(x, SGX535_FS_CONSTANT_LOD, sampler << 2 | 1u), none);
+    return op3(x, SGX535_VERTEX_MIN, lod, state(x, SGX535_FS_CONSTANT_LOD, sampler << 2 | 2u),
                none);
 }
 
@@ -450,14 +454,12 @@ static struct sgx535_vertex_source lambda_of(struct expander *x, uint32_t sample
 static struct level chain_level(struct expander *x, uint32_t sampler,
                                 const struct sgx535_vertex_sampler *f, unsigned k)
 {
-    const bool depth = f->texel == SGX535_VERTEX_TEXEL_D24S8;
     struct level l = {.words = f->levels > 1u ? SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL
                                : f->decode    ? SGX535_FS_CONSTANT_TEXTURE_DECODE
                                               : SGX535_FS_CONSTANT_TEXTURE,
                       .word_base = f->levels > 1u ? sampler << 8 | k << 4 : sampler << 4,
                       .sizes = f->levels == 1u ? SGX535_FS_CONSTANT_TEXSIZE
-                               : depth         ? SGX535_FS_CONSTANT_DEPTH_LEVEL_SIZE
-                                               : SGX535_FS_CONSTANT_STRIDE_LEVEL_SIZE,
+                                               : SGX535_FS_CONSTANT_LEVEL_SIZE,
                       .size_base = f->levels > 1u ? sampler << 8 | k << 1 : sampler << 2};
     if (!f->volume)
         return l;
@@ -711,6 +713,7 @@ sgx535_vertex_nir_texture(const struct sgx535_vertex_nir_program *p,
         const int sampler = expanded_sampler(&x, &in);
         if (sampler >= 0) {
             x.uniform = in.uniform;
+            x.unit = in.target;
             expand_read(&x, i, &in, (uint32_t)sampler, &samplers[sampler]);
             x.map[i] = (struct sgx535_vertex_source){SGX535_VERTEX_VALUE, 0, 0, NONE};
             continue;

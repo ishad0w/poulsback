@@ -1,19 +1,11 @@
-# raster-state-refused: State legal for filled draws is refused under glPolygonMode LINE/POINT:
-# polygon stipple, user clip planes, polygon offset in LINE/POINT and edge flags (partly); the
-# draw is skipped.
-case R3/-/-/triangles,polygon-mode=FILL/LINE,cull=front
+# raster-state-refused: State legal for filled draws is refused under glPolygonMode LINE/POINT and
+# the draw is skipped: different modes for the two faces ("mixed polygon modes outside a CCW
+# window", as in a framebuffer object or with glFrontFace(GL_CW)), and polygon stipple.
 case R3/-/-/triangles,polygon-mode=FILL/LINE,cull=none
-case R3/-/-/triangles,polygon-mode=FILL/POINT,cull=front
 case R3/-/-/triangles,polygon-mode=FILL/POINT,cull=none
-case R3/-/-/triangles,polygon-mode=LINE/FILL,cull=back
 case R3/-/-/triangles,polygon-mode=LINE/FILL,cull=none
-case R3/-/-/triangles,polygon-mode=LINE/POINT,cull=back
-case R3/-/-/triangles,polygon-mode=LINE/POINT,cull=front
 case R3/-/-/triangles,polygon-mode=LINE/POINT,cull=none
-case R3/-/-/triangles,polygon-mode=POINT/FILL,cull=back
 case R3/-/-/triangles,polygon-mode=POINT/FILL,cull=none
-case R3/-/-/triangles,polygon-mode=POINT/LINE,cull=back
-case R3/-/-/triangles,polygon-mode=POINT/LINE,cull=front
 case R3/-/-/triangles,polygon-mode=POINT/LINE,cull=none
 case R3/-/-/triangles,polygon-stipple,polygon-mode=LINE
 case R3/-/-/triangles,polygon-stipple,polygon-mode=POINT

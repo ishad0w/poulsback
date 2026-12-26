@@ -11,7 +11,6 @@
 /* Scratch texels of one raw job, which shades each twice. A 128^3 mip in one job took 1.5 s where
  * it was measured, on a GMA 500, near the 2 s job timeout; a band this size about 0.1 s. */
 #define RAW_BAND_TEXELS (UINT32_C(1) << 17)
-#define RAW_BANDS 16u /* the largest volume, 128^3 texels */
 
 enum slice_phase { SLICE_STAGING, SLICE_RAW, SLICE_COPY, SLICE_HELD };
 struct poulsback_slice {
@@ -20,7 +19,7 @@ struct poulsback_slice {
     struct poulsback_ws_render *render;
     struct poulsback_texture_capture capture;
     struct poulsback_fragment_texture texture[2]; /* the canonical mip, the staging slice */
-    struct poulsback_fragment *load, *preserve[RAW_BANDS], *replace[RAW_BANDS];
+    struct poulsback_fragment *load, *preserve, *replace;
     struct sgx535_vertex_code vertex;
     struct poulsback_frame_gpu_program program;
     struct poulsback_ws_copy_view destination, source;
@@ -51,10 +50,8 @@ static int slice_release(struct poulsback_context *c)
         return e;
     s->scratch_image = NULL;
     poulsback_fragment_destroy(s->load);
-    for (unsigned b = 0; b < RAW_BANDS; b++) {
-        poulsback_fragment_destroy(s->preserve[b]);
-        poulsback_fragment_destroy(s->replace[b]);
-    }
+    poulsback_fragment_destroy(s->preserve);
+    poulsback_fragment_destroy(s->replace);
     pipe_resource_reference(&s->canonical, NULL);
     pipe_resource_reference(&s->staging, NULL);
     pipe_resource_reference(&s->scratch, NULL);
@@ -67,21 +64,21 @@ static unsigned rows_of(const struct poulsback_slice *s, unsigned b)
 {
     return MIN2(s->band_rows, s->source.height - b * s->band_rows);
 }
-/* Band B's preserve and replace draws. */
-static int band_draws(struct poulsback_slice *s, unsigned b,
+/* Band B's preserve and replace draws. A program finds its raw row from gl_FragCoord.y, which counts
+ * up from the last row of the scratch: the height is that of the rows from the band's first on. */
+static int band_draws(struct poulsback_context *c, struct poulsback_slice *s, unsigned b,
                       struct poulsback_frame_gpu_draw draw[2])
 {
     static const uint32_t constants[1];
-    const char *why = NULL;
     for (unsigned i = 0; i < 2; i++) {
         const struct poulsback_fragment_state state = {
-            .height = rows_of(s, b),
+            .height = s->source.height - b * s->band_rows,
             .key = {.target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15},
             .isp = {.front_ccw = 1, .colormask = 15},
             .feedback = {.depth_func = 7, .stencil_func = 7, .back_func = 7, .alpha_func = 7},
             .texture = {&s->texture[i]}};
         const struct poulsback_frame_fragment *fragment =
-            poulsback_fragment_draw(i ? s->replace[b] : s->preserve[b], &state, &why);
+            poulsback_fragment_draw(i ? s->replace : s->preserve, &state, &c->refusal);
         if (!fragment)
             return -EOPNOTSUPP;
         draw[i] = (struct poulsback_frame_gpu_draw){.program = &s->program,
@@ -109,7 +106,7 @@ static int raw_prepare(struct poulsback_context *c, struct poulsback_slice *s)
         .cbufs = {{.texture = s->scratch, .format = PIPE_FORMAT_B8G8R8A8_UNORM}}};
     int e = poulsback_context_raw_shape(c, &fb, poulsback_template_uniforms, 4, &shape);
     if (!e)
-        e = band_draws(s, s->band, draw);
+        e = band_draws(c, s, s->band, draw);
     for (unsigned i = 0; i < 2; i++)
         items[i] = (struct poulsback_frame_prepare){.shape = &shape, .gpu = &draw[i]};
     const struct poulsback_frame_space space = {
@@ -143,23 +140,19 @@ static int raw_prepare(struct poulsback_context *c, struct poulsback_slice *s)
 static int raw_programs(struct poulsback_context *c, struct poulsback_slice *s, unsigned px,
                         unsigned py, unsigned pz)
 {
-    struct poulsback_frame_gpu_draw draw[2];
-    int e = poulsback_context_slice_texture(s->canonical, s->level, &s->texture[0], &s->capture);
+    const char *refusal = NULL;
+    int e = poulsback_context_slice_texture(s->canonical, s->level, &s->texture[0], &s->capture,
+                                            &refusal);
     if (!e)
-        e = poulsback_context_slice_texture(s->staging, 0, &s->texture[1], &s->capture);
+        e = poulsback_context_slice_texture(s->staging, 0, &s->texture[1], &s->capture, &refusal);
+    if (e == -EOPNOTSUPP)
+        c->refusal = refusal;
     s->load = poulsback_fragment_create_slice_load(px, py, pz, c->fb.width, c->fb.height, s->layer);
-    for (unsigned b = 0; b < s->bands; b++) {
-        const unsigned end = b * s->band_rows + rows_of(s, b);
-        s->preserve[b] = poulsback_fragment_create_slice(px, py, pz, c->fb.width, c->fb.height,
-                                                         s->layer, true, end);
-        s->replace[b] = poulsback_fragment_create_slice(px, py, pz, c->fb.width, c->fb.height,
-                                                        s->layer, false, end);
-        if (!e && (!s->preserve[b] || !s->replace[b]))
-            e = -ENOMEM;
-        if (!e)
-            e = band_draws(s, b, draw);
-    }
-    if (!e && !s->load)
+    s->preserve =
+        poulsback_fragment_create_slice(px, py, pz, c->fb.width, c->fb.height, s->layer, true);
+    s->replace =
+        poulsback_fragment_create_slice(px, py, pz, c->fb.width, c->fb.height, s->layer, false);
+    if (!e && (!s->load || !s->preserve || !s->replace))
         e = -ENOMEM;
     if (!e && sgx535_vertex_passthrough(4, &s->vertex) != SGX535_VERTEX_OK)
         e = -EINVAL;
@@ -224,9 +217,6 @@ int poulsback_context_slice_prepare(struct poulsback_context *c)
         e = poulsback_resource_image_acquire(r, &s->canonical_image);
     if (!e)
         e = poulsback_resource_image_acquire(s->scratch, &s->scratch_image);
-    /* a layout past the 3D texture cap of 128 */
-    if (!e && s->bands > RAW_BANDS)
-        e = -EOPNOTSUPP;
     if (!e)
         e = raw_programs(c, s, px, py, pz);
     if (!e)
@@ -234,7 +224,7 @@ int poulsback_context_slice_prepare(struct poulsback_context *c)
     if (!e)
         e = poulsback_ws_render_publication_prepare(c->render, false);
     if (!e)
-        e = poulsback_resource_slice_begin(r, &c->base, s->staging, s->scratch);
+        e = poulsback_resource_slice_begin(r, &c->base);
     if (!e)
         s->owned = true;
     if (e) {
@@ -251,17 +241,23 @@ struct pipe_resource *poulsback_context_slice_target(struct poulsback_context *c
 
 int poulsback_context_slice_load(struct poulsback_context *c, struct poulsback_fragment_texture *t,
                                  struct poulsback_texture_capture *capture,
-                                 struct poulsback_fragment **fragment)
+                                 struct poulsback_fragment **fragment, const char **refusal)
 {
     struct poulsback_slice *s = c->slice;
     if (!s)
         return 1;
     if (!s->staging_published) {
         *fragment = s->load;
-        return poulsback_context_slice_texture(s->canonical, s->level, t, capture);
+        return poulsback_context_slice_texture(s->canonical, s->level, t, capture, refusal);
     }
     *fragment = c->load_fragment;
-    return poulsback_context_slice_texture(s->staging, 0, t, capture);
+    return poulsback_context_slice_texture(s->staging, 0, t, capture, refusal);
+}
+
+void poulsback_context_slice_loss_noted(struct poulsback_context *c)
+{
+    if (c->slice)
+        poulsback_ws_render_loss_noted(c->slice->render);
 }
 
 static int slice_hold(struct poulsback_context *c, int error)
@@ -277,8 +273,9 @@ static int slice_reclaim(struct poulsback_context *c, struct poulsback_slice *s)
     if (c->last_fence) {
         bool done =
             c->base.screen->fence_finish(c->base.screen, NULL, c->last_fence, OS_TIMEOUT_INFINITE);
-        if (!done || poulsback_fence_error(c->last_fence))
-            return slice_hold(c, poulsback_fence_error(c->last_fence));
+        const int error = poulsback_fence_error(c->last_fence);
+        if (error || !done)
+            return slice_hold(c, poulsback_fence_lost(c->last_fence, error ? error : -EIO));
     }
     int e = poulsback_ws_render_reap(c->render);
     if (!e)
@@ -330,6 +327,15 @@ static int band_prepare(struct poulsback_context *c, struct poulsback_slice *s)
     return e;
 }
 
+/* A published job's fence is the context's last one, unless its outcome is an error already. */
+static int slice_fence(struct poulsback_context *c, struct pipe_fence_handle *fence)
+{
+    if (!fence || poulsback_fence_error(fence))
+        return -EINVAL;
+    c->base.screen->fence_reference(c->base.screen, &c->last_fence, fence);
+    return 0;
+}
+
 int poulsback_context_slice_resolve(struct poulsback_context *c)
 {
     struct poulsback_slice *s = c->slice;
@@ -356,10 +362,8 @@ int poulsback_context_slice_resolve(struct poulsback_context *c)
             e = slice_publish(c, s, false, &fence);
         if (!e) {
             s->band_prepared = false;
-            e = poulsback_resource_slice_raw_published(s->canonical, &c->base, fence, true);
+            e = slice_fence(c, fence);
         }
-        if (!e)
-            c->base.screen->fence_reference(c->base.screen, &c->last_fence, fence);
         c->base.screen->fence_reference(c->base.screen, &fence, NULL);
         if (e)
             return e;
@@ -368,11 +372,11 @@ int poulsback_context_slice_resolve(struct poulsback_context *c)
     }
     e = slice_publish(c, s, true, &fence);
     if (!e)
-        e = poulsback_resource_slice_finish(s->canonical, &c->base, fence, true);
-    if (!e) {
+        e = slice_fence(c, fence);
+    if (!e)
+        e = poulsback_resource_slice_end(s->canonical, &c->base);
+    if (!e)
         s->owned = false;
-        c->base.screen->fence_reference(c->base.screen, &c->last_fence, fence);
-    }
     c->base.screen->fence_reference(c->base.screen, &fence, NULL);
     return e ? e : slice_release(c);
 }
@@ -388,16 +392,11 @@ int poulsback_context_slice_submit(struct poulsback_context *c, bool split,
         return slice_hold(c, status);
     if (status)
         return status;
-    int e = s->accepted ? 0 : poulsback_resource_slice_accept(s->canonical, &c->base);
-    if (!e) {
-        s->accepted = true;
-        e = poulsback_resource_slice_published(s->canonical, &c->base, fence, true);
-    }
-    if (!e)
-        s->staging_published = true;
+    s->accepted = true;
+    const int e = slice_fence(c, fence);
     if (e)
         return e;
-    c->base.screen->fence_reference(c->base.screen, &c->last_fence, fence);
+    s->staging_published = true;
     if (split)
         return poulsback_ws_render_publication_prepare(c->render, false);
     s->phase = SLICE_RAW;
@@ -411,7 +410,7 @@ int poulsback_context_slice_destroy(struct poulsback_context *c)
         return 0;
     if (s->owned) {
         /* Accepted without a recorded publication (a failed fence), or held: no known outcome, so
-         * the whole graph stays. With recorded parts the cancel gives their work up. */
+         * the whole graph stays. With recorded parts their work is given up. */
         if (s->accepted && !s->staging_published)
             return -EBUSY;
         if (s->phase == SLICE_HELD)
@@ -422,7 +421,7 @@ int poulsback_context_slice_destroy(struct poulsback_context *c)
         if (e)
             return e;
         s->render = NULL;
-        e = poulsback_resource_slice_cancel(s->canonical, &c->base);
+        e = poulsback_resource_slice_end(s->canonical, &c->base);
         if (e)
             return e;
         s->owned = false;

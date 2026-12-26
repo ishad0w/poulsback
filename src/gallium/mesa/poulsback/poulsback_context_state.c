@@ -268,8 +268,7 @@ static void *create_fs(struct pipe_context *p, const struct pipe_shader_state *v
     poulsback_nir_finalize_fragment(s->u.fs.nir);
     {
         const char *refusal;
-        s->u.fs.backend =
-            poulsback_fragment_create(s->u.fs.nir, p->screen->caps.packed_uniforms, &refusal);
+        s->u.fs.backend = poulsback_fragment_create(s->u.fs.nir, &refusal);
         if (!s->u.fs.backend && caller->report_compile_error && poulsback_link_limit(refusal) &&
             refuse_link(c, s, caller, "fragment", refusal)) /* frees the NIR */
             return NULL;
@@ -383,15 +382,6 @@ static void vertex_buffers(struct pipe_context *p, unsigned n, const struct pipe
     }
     c->vb_count = n;
 }
-static int constant_snapshot(struct pipe_resource *resource, unsigned offset, unsigned bytes,
-                             uint8_t **out)
-{
-    void *copy = NULL;
-    int e = poulsback_resource_buffer_snapshot_range(resource, offset, bytes, &copy);
-    if (!e)
-        *out = copy;
-    return e;
-}
 /* Read before ctx, so an unchanged call ends no open calls. */
 static bool constants_unchanged(const struct poulsback_context *c, mesa_shader_stage stage,
                                 uint index, const struct pipe_constant_buffer *b)
@@ -399,7 +389,7 @@ static bool constants_unchanged(const struct poulsback_context *c, mesa_shader_s
     const unsigned k = stage == MESA_SHADER_VERTEX ? 0 : 1, bytes = b ? b->buffer_size : 0;
     if ((stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT) || index ||
         bytes > POULSBACK_VERTEX_UNIFORM_BYTES || (bytes & 3u) || (b && b->buffer) ||
-        c->constant[k].resource || c->constant[k].lost || c->constant[k].bytes != bytes)
+        c->constant[k].lost || c->constant[k].bytes != bytes)
         return false;
     if (!bytes)
         return true;
@@ -421,6 +411,7 @@ static void kept(const struct poulsback_context *c)
     if (c->open.count)
         poulsback_metrics_open(POULSBACK_METRICS_OPEN_KEPT);
 }
+/* User memory alone: the screen reports no preference for buffers in slot 0, its only one. */
 static void constants(struct pipe_context *p, mesa_shader_stage stage, uint index,
                       const struct pipe_constant_buffer *b)
 {
@@ -430,43 +421,28 @@ static void constants(struct pipe_context *p, mesa_shader_stage stage, uint inde
     }
     struct poulsback_context *c = ctx(p);
     uint8_t *copy = NULL;
-    int e;
     unsigned k = stage == MESA_SHADER_VERTEX ? 0 : 1, bytes = b ? b->buffer_size : 0;
     if (!b && index) /* unbinding a slot this context never binds */
         return;
     if ((stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT) || index ||
-        bytes > POULSBACK_VERTEX_UNIFORM_BYTES || (bytes & 3u) ||
-        (b && b->buffer && b->user_buffer)) {
+        bytes > POULSBACK_VERTEX_UNIFORM_BYTES || (bytes & 3u) || (b && b->buffer)) {
         fail(c, -EOPNOTSUPP);
         return;
     }
-    if (bytes && ((!b->buffer && !b->user_buffer) ||
-                  (b->user_buffer &&
-                   ((uintptr_t)b->user_buffer > UINTPTR_MAX - b->buffer_offset ||
-                    (uintptr_t)b->user_buffer + b->buffer_offset > UINTPTR_MAX - (bytes - 1u))))) {
+    if (bytes && (!b->user_buffer || (uintptr_t)b->user_buffer > UINTPTR_MAX - b->buffer_offset ||
+                  (uintptr_t)b->user_buffer + b->buffer_offset > UINTPTR_MAX - (bytes - 1u))) {
         fail(c, -EINVAL);
         return;
     }
     if (bytes) {
-        if (b->buffer) {
-            e = constant_snapshot(b->buffer, b->buffer_offset, bytes, &copy);
-            if (e) {
-                if (e != -ENOMEM)
-                    fail(c, e);
-                else
-                    constants_lost(c, k);
-                return;
-            }
-        } else {
-            if (c->constant[k].bytes == bytes) { /* the replaced copy's memory again */
-                copy = c->constant[k].data;
-                c->constant[k].data = NULL;
-            } else if (!(copy = malloc(bytes))) {
-                constants_lost(c, k);
-                return;
-            }
-            memcpy(copy, (const void *)((uintptr_t)b->user_buffer + b->buffer_offset), bytes);
+        if (c->constant[k].bytes == bytes) { /* the replaced copy's memory again */
+            copy = c->constant[k].data;
+            c->constant[k].data = NULL;
+        } else if (!(copy = malloc(bytes))) {
+            constants_lost(c, k);
+            return;
         }
+        memcpy(copy, (const void *)((uintptr_t)b->user_buffer + b->buffer_offset), bytes);
     }
     free(c->constant[k].data);
     c->constant[k].data = copy;
@@ -474,34 +450,6 @@ static void constants(struct pipe_context *p, mesa_shader_stage stage, uint inde
     if (c->constant[k].lost)
         c->constant[k].lost = false, c->state_serial++;
     c->constant[k].bytes = bytes;
-    pipe_resource_reference(&c->constant[k].resource, bytes ? b->buffer : NULL);
-    c->constant[k].offset = bytes && b->buffer ? b->buffer_offset : 0;
-}
-int poulsback_context_refresh_constants(struct poulsback_context *c)
-{
-    uint8_t *next[2] = {0};
-    unsigned k;
-    int e = 0;
-    /* Bound buffers can change by subdata or a map, so both stages are read again before a draw:
-     * both replaced or neither. */
-    for (k = 0; k < 2; k++)
-        if (c->constant[k].resource) {
-            e = constant_snapshot(c->constant[k].resource, c->constant[k].offset,
-                                  c->constant[k].bytes, &next[k]);
-            if (e)
-                goto done;
-        }
-    for (k = 0; k < 2; k++)
-        if (c->constant[k].resource) {
-            free(c->constant[k].data);
-            c->constant[k].data = next[k];
-            c->constant[k].serial++;
-            next[k] = NULL;
-        }
-done:
-    for (k = 0; k < 2; k++)
-        free(next[k]);
-    return e;
 }
 int poulsback_context_depth_mip_prepare(struct poulsback_context *c)
 {
@@ -538,10 +486,14 @@ int poulsback_context_depth_mip_finish(struct poulsback_context *c, bool submitt
         return 0;
     c->depth_mip.resolving = true;
     if (submitted) {
-        if (!fence ||
-            !c->base.screen->fence_finish(c->base.screen, NULL, fence, OS_TIMEOUT_INFINITE) ||
-            poulsback_fence_error(fence))
+        const bool finished =
+            fence && c->base.screen->fence_finish(c->base.screen, NULL, fence, OS_TIMEOUT_INFINITE);
+        const int error = fence ? poulsback_fence_error(fence) : 0;
+        if (error || !finished) {
+            if (fence)
+                (void)poulsback_fence_lost(fence, error ? error : -EIO);
             e = -EIO;
+        }
         if (!e)
             e = poulsback_resource_stage_copy(&c->base, c->depth_mip.canonical, c->depth_mip.level,
                                               0, c->depth_mip.native, true, NULL);
@@ -776,10 +728,13 @@ static void framebuffer(struct pipe_context *p, const struct pipe_framebuffer_st
         pipe_resource_reference(&c->depth_mip.native, native);
     }
     /* A target without a form: nothing is bound, its draws and clears are skipped, the context goes
-     * on. */
-    c->target_refused = e == -EOPNOTSUPP && !pass && !c->colour_copy.written;
+     * on. So it is when a mipmap pass restores it, but not for the pass's own level. */
+    c->target_refused = e == -EOPNOTSUPP && !mip_target && !c->colour_copy.written;
     if (c->target_refused) {
         static const struct pipe_framebuffer_state none;
+        util_unreference_framebuffer_state(&c->pending_fb);
+        memset(&c->pending_fb, 0, sizeof(c->pending_fb));
+        c->framebuffer_pending = false;
         util_unreference_framebuffer_state(&c->fanout);
         c->wide.active = false;
         e = colour_copy_bind(c, &none, false, false);
@@ -1128,8 +1083,7 @@ static void sampled_write(struct poulsback_context *c, struct pipe_resource *r, 
     c->base.flush(&c->base, NULL, 0);
 }
 /* KEPT or OPENS (not a buffer of theirs): the calls stay open. Only an unsynchronised write-only
- * map outside the bytes they fetch (open.hull) leaves them open; a mapped constant buffer would
- * refuse their draw's copy. */
+ * map outside the bytes they fetch (open.hull) leaves them open. */
 static enum poulsback_metrics_open open_map(const struct poulsback_context *c,
                                             const struct pipe_resource *r, unsigned usage,
                                             const struct pipe_box *box)
@@ -1137,8 +1091,6 @@ static enum poulsback_metrics_open open_map(const struct poulsback_context *c,
     if ((usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE)) !=
         PIPE_MAP_UNSYNCHRONIZED)
         return POULSBACK_METRICS_OPEN_MAP_USAGE;
-    if (c->constant[0].resource == r || c->constant[1].resource == r)
-        return POULSBACK_METRICS_OPEN_MAP_CONSTANT;
     enum poulsback_metrics_open why = POULSBACK_METRICS_OPENS;
     for (unsigned i = 0; i < c->vb_count; i++) {
         const uint64_t *hull = c->open.hull[i];
@@ -1306,7 +1258,7 @@ static void *map_texture(struct pipe_context *p, struct pipe_resource *r, unsign
     /* a wide window's depth has no planes of its own: its values are the stage's planes' */
     if (r && poulsback_texture_wide_depth(r)) {
         c->refusal = "a map of a wide window's depth";
-        poulsback_context_outcome(c, -EOPNOTSUPP, "map");
+        poulsback_context_outcome(c, -EOPNOTSUPP, POULSBACK_METRICS_MAP);
         return NULL;
     }
     if (c->frame && r && !(usage & PIPE_MAP_READ) && !scene_writes(c, r) &&
@@ -1604,26 +1556,6 @@ static void copy_region(struct pipe_context *p, struct pipe_resource *dst, unsig
     else
         poulsback_resource_shadow_dirty(dst, dst_level, dst_level);
 }
-/* The caller's logical framebuffer (undoing fanout, colour-copy and staged depth-mip wrappers). */
-static void saved_framebuffer(const struct poulsback_context *c, struct pipe_framebuffer_state *out)
-{
-    if (c->fanout.nr_cbufs) {
-        *out = c->fanout;
-        return;
-    }
-    /* a wide drawable's own framebuffer, not its stage: util_blitter restores it */
-    if (c->wide.active) {
-        *out = c->bound_fb;
-        return;
-    }
-    *out = c->fb;
-    if (c->colour_copy.image && c->fb.cbufs[0].texture == c->colour_copy.image)
-        out->cbufs[0] = c->colour_copy.surface;
-    if (c->depth_mip.canonical) {
-        out->zsbuf.texture = c->depth_mip.canonical;
-        out->zsbuf.level = c->depth_mip.level;
-    }
-}
 static void blitter_save(struct poulsback_context *c)
 {
     void *states[PIPE_MAX_SAMPLERS];
@@ -1642,9 +1574,8 @@ static void blitter_save(struct poulsback_context *c)
     util_blitter_save_scissor(c->blitter, &c->wide.scissor);
     util_blitter_save_stencil_ref(c->blitter, &c->stencil_ref);
     util_blitter_save_sample_mask(c->blitter, c->sample_mask, c->min_samples);
-    struct pipe_framebuffer_state saved;
-    saved_framebuffer(c, &saved);
-    util_blitter_save_framebuffer(c->blitter, &saved);
+    /* as st gave it, not the images that stand for it: the restore binds it again */
+    util_blitter_save_framebuffer(c->blitter, &c->bound_fb);
     n = poulsback_sampler_fragment_bound(c->samplers, states, views);
     util_blitter_save_fragment_sampler_states(c->blitter, n, states);
     util_blitter_save_fragment_sampler_views(c->blitter, n, views);
@@ -1653,8 +1584,7 @@ static bool depth_copy_surface(struct pipe_resource *r, const struct pipe_screen
 {
     struct poulsback_depth_capture_description depth;
     return r && r->screen == screen && r->target == PIPE_TEXTURE_2D &&
-           !poulsback_resource_depth_capture_description(r, &depth) && !depth.samples &&
-           !depth.storage_samples;
+           !poulsback_resource_depth_capture_description(r, &depth);
 }
 
 /* The planes of Z16 and Z24X8 are the same and have no stencil: either is copied into
@@ -1726,7 +1656,7 @@ static bool plain_read(const struct sgx535_fs_sampler *form, bool alpha_free)
     return !memcmp(&rest, &none, sizeof(none));
 }
 /* NULL: the background object can sample unit 0 in place of util_blitter's rectangle; else why not.
- * util_blitter's coordinates are normalized unless the screen has GLSL 1.30 (TXF). */
+ * util_blitter's coordinates are normalized: it reads through TXF only from GLSL 1.30 on. */
 const char *poulsback_context_utility_sample(const struct poulsback_context *c,
                                              const struct poulsback_fragment *fragment,
                                              const struct poulsback_fragment_texture *unit0,
@@ -1742,8 +1672,6 @@ const char *poulsback_context_utility_sample(const struct poulsback_context *c,
     uint32_t readers;
     if (counter)
         return "a counted query";
-    if (c->base.screen->caps.glsl_feature_level >= 130)
-        return "a TXF screen";
     if (poulsback_fragment_samplers(fragment) != 1u)
         return "not unit 0 alone";
     if (poulsback_fragment_unit_varying(fragment, 0, &readers) < 0 || readers != 1u)
@@ -1791,7 +1719,7 @@ static void blitter_pass(struct poulsback_context *c, const struct pipe_blit_inf
     /* a cleared frame the copy's draw did not join ends here, dropped, before other work
      * could join it */
     if (c->frame_cover && !poulsback_ws_render_draws(c->render))
-        poulsback_context_outcome(c, poulsback_context_flush_frame(c), "blit");
+        poulsback_context_outcome(c, poulsback_context_flush_frame(c), POULSBACK_METRICS_BLIT);
     c->frame_cover = false;
 }
 
@@ -1818,12 +1746,12 @@ static bool depth_copy_within(struct poulsback_context *c, const struct pipe_bli
     /* the frame open before the blit is submitted first, so that a drop counted below is one of
      * the passes' own */
     if (!c->error && poulsback_ws_render_draws(c->render))
-        poulsback_context_outcome(c, poulsback_context_flush_frame(c), "blit");
+        poulsback_context_outcome(c, poulsback_context_flush_frame(c), POULSBACK_METRICS_BLIT);
     const unsigned skipped = c->skipped, dropped = c->capacity[CAPACITY_DROP];
     blitter_pass(c, &pass, true);
     /* A first pass skipped or dropped leaves the temporary unwritten: the second is skipped too. */
     if (!c->error && c->skipped == skipped && poulsback_ws_render_draws(c->render))
-        poulsback_context_outcome(c, poulsback_context_flush_frame(c), "blit");
+        poulsback_context_outcome(c, poulsback_context_flush_frame(c), POULSBACK_METRICS_BLIT);
     if (!c->error && c->skipped == skipped && c->capacity[CAPACITY_DROP] == dropped) {
         pass = *info;
         pass.src.resource = middle;
@@ -2105,7 +2033,7 @@ static unsigned mipmap_tail_pass(struct poulsback_context *c, struct pipe_resour
     static const unsigned sizes[5] = {16u, 8u, 4u, 2u, 1u};
     static const unsigned y_offs[5] = {0u, 16u, 24u, 28u, 30u};
     const bool query_paused = c->query_paused, have_viewport = c->have_viewport;
-    struct pipe_framebuffer_state raw_fb, caller_fb = {0};
+    struct pipe_framebuffer_state caller_fb = {0};
     struct pipe_surface dst;
     util_blitter_default_dst_texture(&dst, r, tail_base - 1u, 0);
     struct pipe_framebuffer_state tail_fb = {.width = 32u, .height = 32u, .nr_cbufs = 1u};
@@ -2117,8 +2045,7 @@ static unsigned mipmap_tail_pass(struct poulsback_context *c, struct pipe_resour
                                          .expected_draws = 5u};
     const struct pipe_box from = {.width = 32, .height = 32, .depth = 1};
 
-    saved_framebuffer(c, &raw_fb);
-    util_copy_framebuffer_state(&caller_fb, &raw_fb);
+    util_copy_framebuffer_state(&caller_fb, &c->bound_fb);
     c->mipmap_pass = &pass;
     framebuffer(&c->base, &tail_fb);
     if (!c->error) {
@@ -2333,7 +2260,7 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
         return;
     e = poulsback_context_framebuffer_ready(c);
     if (e) {
-        poulsback_context_outcome(c, e, "blit");
+        poulsback_context_outcome(c, e, POULSBACK_METRICS_BLIT);
         return;
     }
     if (info && info->mask == PIPE_MASK_S) {
@@ -2407,8 +2334,7 @@ static void sample_mask(struct pipe_context *p, unsigned mask)
     if (serial_state(c, c->sample_mask != mask))
         c->sample_mask = mask;
 }
-/* 0 and 1 both shade each pixel once (Mesa's clear quad sets 1); the
- * window's single-sample form takes 0. */
+/* 0 and 1 both shade each pixel once (Mesa's clear quad sets 1). */
 static void min_samples(struct pipe_context *p, unsigned count)
 {
     ctx(p)->min_samples = count > 1 ? count : 0;
@@ -2464,15 +2390,14 @@ int poulsback_context_draw_shape(struct poulsback_context *c, bool solid, bool f
     /* points and lines are not faces: the MTE culls none of them */
     const bool unculled = !faces && c->bound[RASTER]->u.raster.cull_face != PIPE_FACE_NONE;
     if (!k->valid || k->solid != solid || k->flat != flat || k->clear != c->frame_clear ||
-        k->depth != depth || k->fragment != c->scene_fragment || k->unculled != unculled) {
+        k->depth != depth || k->unculled != unculled) {
         k->valid = true, k->solid = solid, k->flat = flat;
-        k->clear = c->frame_clear, k->depth = depth, k->fragment = c->scene_fragment;
-        k->unculled = unculled;
+        k->clear = c->frame_clear, k->depth = depth, k->unculled = unculled;
         k->status = poulsback_context_frame_shape(c, solid, flat,
                                                   solid ? poulsback_template_uniforms : NULL,
                                                   solid ? 4u : 0, false, &k->shape);
         if (unculled)
-            k->shape.mesh.scene.foreground.cull = SGX535_WINDOW_MESH_CULL_NONE;
+            k->shape.scene.foreground.cull = SGX535_WINDOW_MESH_CULL_NONE;
         k->refusal = c->refusal;
     }
     if (k->status)
@@ -2491,7 +2416,11 @@ static void clip(struct pipe_context *p, const struct pipe_clip_state *s)
 }
 static enum pipe_reset_status reset_status(struct pipe_context *p)
 {
-    return poulsback_lost_status(&ctx(p)->lost);
+    const enum pipe_reset_status status = poulsback_lost_status(&ctx(p)->lost);
+    /* the loss may come from a CPU map's wait, which stops no context */
+    if (status != PIPE_NO_RESET)
+        poulsback_context_loss_noted(ctx(p));
+    return status;
 }
 static void reset_callback(struct pipe_context *p, const struct pipe_device_reset_callback *cb)
 {
