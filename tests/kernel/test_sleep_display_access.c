@@ -161,8 +161,26 @@ static int psb_intel_sdvo_set_property_body(struct drm_connector *c, struct drm_
     (void)v;
     return body();
 }
+/* HW-TNC-008: only Tunnel Creek's transfers take the controller's lock, for all of their body. */
+static bool gmbus_locked;
+static struct intel_gmbus {
+    bool hw_only;
+} port;
+#define to_intel_gmbus(a) ((void)(a), &port)
+static int tnc_gmbus_mutex;
+static void mutex_lock(int *m)
+{
+    assert(m == &tnc_gmbus_mutex && !gmbus_locked);
+    gmbus_locked = true;
+}
+static void mutex_unlock(int *m)
+{
+    assert(m == &tnc_gmbus_mutex && gmbus_locked);
+    gmbus_locked = false;
+}
 static int gmbus_xfer_body(struct i2c_adapter *a, struct i2c_msg *m, int n)
 {
+    assert(gmbus_locked == port.hw_only);
     (void)a;
     (void)m;
     (void)n;
@@ -266,6 +284,9 @@ int main(void)
     assert(!intel_gpio_pre_xfer(&gpio.adapter));
     intel_gpio_post_xfer(&gpio.adapter);
     assert(!gmbus_xfer(&a, NULL, 0));
+    port.hw_only = true;
+    assert(!gmbus_xfer(&a, NULL, 0) && !gmbus_locked);
+    port.hw_only = false;
     assert(!psb_intel_sdvo_ddc_proxy_xfer(&proxy, NULL, 0));
     assert(!gma_acpi_backlight_get(&bd));
     assert(!gma_acpi_backlight_update(&bd));

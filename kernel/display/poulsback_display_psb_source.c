@@ -299,6 +299,8 @@ static int psb_owner_words(struct poulsback_display_owner *o, bool remode)
 	const struct drm_display_mode *mode = &o->mode;
 	u32 *words = o->words;
 	bool psb = IS_PSB(dev);
+	/* The table in use: pge_ctl keeps the firmware's word (HW-TNC-005). */
+	u32 root = psb ? p->pge_ctl | _PSB_PGETBL_ENABLED : (u32)p->gtt.gtt_phys_start;
 	int ret, idx;
 	ret = poulsback_display_enter(&o->window, &idx);
 	if (ret)
@@ -317,17 +319,16 @@ static int psb_owner_words(struct poulsback_display_owner *o, bool remode)
 		psb_plane_read(dev, map, words);
 	}
 	o->conf_seen = words[6];
-	if ((psb ? words[0] != (p->pge_ctl | _PSB_PGETBL_ENABLED)
-		 : (words[0] & PAGE_MASK) != (p->pge_ctl & PAGE_MASK)) ||
+	if ((psb ? words[0] : words[0] & (u32)PAGE_MASK) != root ||
 	    (!remode &&
 	     !psb_words_show(dev, o->pipe, words, psb ? 0 : REGISTER_READ(dev, map->linoff),
 			     o->legacy, 0, mode))) {
 		drm_info(
 			dev,
 			"pipe %u plane refused: PGETBL_CTL 0x%08x (0x%08x) DSPCNTR 0x%08x DSPBASE 0x%08x DSPSTRIDE %u (%u) DSPSIZE 0x%08x PIPESRC 0x%08x PIPECONF 0x%08x mode %dx%d%s\n",
-			o->pipe, words[0], p->pge_ctl | _PSB_PGETBL_ENABLED, words[1], words[2],
-			words[3], o->legacy->pitches[0], words[4], words[5], words[6],
-			mode->hdisplay, mode->vdisplay,
+			o->pipe, words[0], root, words[1], words[2], words[3],
+			o->legacy->pitches[0], words[4], words[5], words[6], mode->hdisplay,
+			mode->vdisplay,
 			remode ? " (a mode set: plane words from the framebuffer, not read)" : "");
 		ret = POULSBACK_ERRSITE(-ESTALE);
 	}
@@ -1127,12 +1128,12 @@ void poulsback_display_psb_finish(struct drm_device *dev)
 }
 
 /* Only Oak Trail's pipe A turns 180 degrees (HW-GMA600-009): the vendor's Poulsbo code never sets
- * the bit, so its meaning there is not known. */
+ * the bit, so its meaning there is not known; on Tunnel Creek it is not tried (HW-TNC-004). */
 int poulsback_display_psb_plane_init(struct drm_plane *primary, int pipe)
 {
 	/* The overlay is 1 and the cursor 2: the core wants a zpos on every plane or on none. */
 	int ret = drm_plane_create_zpos_immutable_property(primary, 0);
-	if (ret || IS_PSB(primary->dev) || pipe)
+	if (ret || IS_PSB(primary->dev) || IS_TNC(primary->dev) || pipe)
 		return ret;
 	return drm_plane_create_rotation_property(primary, DRM_MODE_ROTATE_0,
 						  DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_180);

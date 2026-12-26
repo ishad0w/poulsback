@@ -39,7 +39,7 @@ MODULE_OBJECTS = (
     "poulsback_display.o poulsback_framebuffer.o poulsback_hdmi.o "
     "poulsback_overlay.o poulsback_overlay_regs.o poulsback_island.o "
     "poulsback_display_psb_source.o sgx535_debug.o poulsback_metrics.o sgx535_source_epoch.o "
-    "poulsback_gem_hold.o poulsback_gem_object.o poulsback_display_gate.o poulsback_atomic.o poulsback_connector.o poulsback_lvds.o poulsback_acpi_backlight.o poulsback_lid.o poulsback_irq.o poulsback_engine_power.o poulsback_chip_power.o poulsback_sleep.o sgx535_engine_irq.o sgx535_engine121.o sgx535_use_code_bank.o "
+    "poulsback_gem_hold.o poulsback_gem_object.o poulsback_display_gate.o poulsback_atomic.o poulsback_connector.o poulsback_lvds.o poulsback_acpi_backlight.o poulsback_lid.o poulsback_irq.o poulsback_engine_power.o poulsback_chip_power.o poulsback_tunnel_creek.o poulsback_sleep.o sgx535_engine_irq.o sgx535_engine121.o sgx535_use_code_bank.o "
     "sgx535_spm.o "
     "poulsback_cpu_power_control.o "
     "poulsback_msvdx_hw.o poulsback_msvdx_fw.o poulsback_video.o msvdx_proto.o msvdx_s3.o msvdx_validate.o"

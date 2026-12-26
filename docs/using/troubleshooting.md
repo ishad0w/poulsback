@@ -45,6 +45,9 @@ The desktop then shows a notification at login that says so.
     xrandr
     ```
 
+    A Tunnel Creek machine that was started without a monitor may have no HDMI output at all: its
+    firmware then leaves the port unset. Connect the monitor and restart the machine.
+
 - **A game left the panel in a small mode:** a killed SDL 1.2 or Quake-engine game cannot switch
   back itself. This restores the preferred mode:
 
@@ -213,12 +216,16 @@ layout: [report how it goes](#system-sleep-on-oak-trail).
 
 ## Harmless warnings
 
-These lines appear in healthy systems; they need no action:
+Most of these lines appear in healthy systems and need no action; where one does, its row says so:
 
 | Where | Line | Why |
 | --- | --- | --- |
 | `Xorg.0.log` | `(EE) Failed to load module "psb"`, `"psbdrv"` or `"fbdev"` | X's autoconfiguration also tries older drivers for this GPU (`psb`, `psbdrv`) and the generic `fbdev`; they are not installed. |
 | Kernel log | `HDMI function unavailable (N)` | The board has no usable HDMI function (GMA 600); the panel runs without it. Only a problem if the board has an HDMI port you expected to work. |
+| Kernel log | `Tunnel Creek: SDVO link not set up` | The firmware did not set up the port, so there is no HDMI output. Connect the monitor, then restart the machine: the firmware may set up the port only when it finds one. |
+| Kernel log | `Tunnel Creek: … no HDMI`, `no GMBUS` | The driver found no second display function, its control bus failed, or the HDMI chip did not start. Only a problem if it has an HDMI port you expected to work; then please report it with the whole log. |
+| Kernel log | `Tunnel Creek: pipe B's PLL does not lock` | This mode cannot be shown over HDMI; choose another one and report it. |
+| Kernel log | `GTT owned by the driver at …` | A Tunnel Creek firmware without a GTT of its own: there is no text console, use ssh. |
 | Kernel log | `Unknown revision of GCT!`, `Unable to read GCT!` | The firmware's display table has a revision the driver does not read; it uses the other firmware tables and the panel's own data. |
 | Kernel log | `VBT signature missing` | The firmware carries no video BIOS table; the driver uses the panel's own data. |
 | Kernel log | `System sleep refused (busy): …` | A client's image was on a display plane at suspend, or the GPU had more than 10 seconds of work queued; the next attempt usually works. |
@@ -290,6 +297,14 @@ On X11, `/var/log/Xorg.0.log` names the Poulsback DDX on the platform device. If
 the device, the log has a `poulsback: not driving /dev/dri/card0:` line. This happens when the
 kernel's buffer interface is not the DDX's or the device has no display. The server then
 tries the next driver (modesetting, fbdev, vesa) and does not stop with "no screens found".
+
+On a Tunnel Creek machine the driver refuses a board it does not know, and the kernel log says why:
+
+- `GTT root … is in system RAM`: another kernel ran the driver before this one without a restart in
+  between (`kexec`). Restart the machine.
+- `Tunnel Creek: host bridge …`, `fuse word …, unknown SKU`, `GTT root … did not stick` or
+  `SGX core … revision …: not qualified`: please [report it](#collect-logs-for-a-report) with the
+  whole log.
 
 Booted [without the driver](#black-screen), the Poulsback kernel has no KMS driver. Xorg then needs
 a generic one: `vesa`, which `poulsback-xorg` brings
@@ -399,7 +414,7 @@ with dynamic debug still needed for the `mmu` callsites.
 | Always: lifecycle errors | Any mask | Lifecycle records with an error or reason | None: tracepoint; `KERN_INFO` with `0x20` | `/proc/sgx535_cached_lifecycle` | None without a loss or reason | Only when hit |
 | Always: engine file | Any mask, after the first context | [Engine counters](../internals/kernel/diagnostics.md#engine-debugfs) | None: a file | Debugfs `dri/N/poulsback_engine` | `state ready` | Only when read |
 | Always: hang dump | Any mask, while loaded; root only (mode 0400) | What the GPU was doing at the first and at the latest loss ([records](../internals/kernel/diagnostics.md#hang-dump)) | None: a file | `/sys/kernel/debug/poulsback/hang` | Empty without a loss | Nothing before a loss |
-| Always: overlay file | Any mask, on both chips | The [overlay plane](../internals/kernel/overlay.md#overlay-plane)'s state (on, pipe, held, session, images, stuck, borrowed), its load counters `writes`, `loaded` and `early`, its registers while a session exists and the image's main words | None: a file | Debugfs `dri/N/poulsback_overlay` | `writes` and `loaded` rise by one per frame the plane shows, `early 0`, `held 0` | Only when read |
+| Always: overlay file | Any mask, on Poulsbo and Oak Trail (Tunnel Creek has no overlay plane) | The [overlay plane](../internals/kernel/overlay.md#overlay-plane)'s state (on, pipe, held, session, images, stuck, borrowed), its load counters `writes`, `loaded` and `early`, its registers while a session exists and the image's main words | None: a file | Debugfs `dri/N/poulsback_overlay` | `writes` and `loaded` rise by one per frame the plane shows, `early 0`, `held 0` | Only when read |
 | Always: video file | Any mask | The video decoder's state, picture, reset and [bit-26 resubmit](../internals/video/va-driver.md#completion-recovery-and-hold) counts ([fields](../internals/kernel/diagnostics.md#other-debugfs-files)) | None: a file | Debugfs `dri/N/poulsback_video` | `state: ready` once a player has used the decoder, `failed: 0` | Only when read |
 | Always: scanout readback | Any mask; root only (mode 0400) | What pipe A's or pipe B's primary plane scans out, copied once at open: a header line, then the visible rows ([scanout readback](../internals/kernel/display.md#scanout-readback-debugging)) | None: a file | Debugfs `dri/N/poulsback_scanout_a`, `dri/N/poulsback_scanout_b` | `note=ok`, `same_fb=1` | One copy of the scanned image per open |
 | Always: client refusals | No variable | First line per site and errno, repeats at powers of ten, totals at exit | None: stderr | Client stderr, `poulsback: refused …` | None without a refusal | Plain counts on refusal paths |

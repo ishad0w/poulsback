@@ -1225,7 +1225,7 @@ module or experiment profiles. The only compile-time selector is `POULSBACK_SELF
 | Series | State |
 | --- | --- |
 | 6.1 | The packaged series (`kernel_series` in the [package lock](../../packaging/release.lock.json)) and the default of every tool. Every device result in these documents is from it |
-| 6.6, 6.12, 6.18, 7.3 | Built and checked on a host, not packaged. The full test set has run with each of them on GMA 500 and GMA 600 boards and found no fault of the driver that 6.1 does not have. A frame costs more processor time than on 6.1: 1 to 14 % more for X11 windows, least on 6.6 and most on 7.3. A device result of 6.1 says nothing about them |
+| 6.6, 6.12, 6.18, 7.3 | Built and checked on a host, not packaged. The full test set has run with each of them on Poulsbo and Oak Trail boards (the Tunnel Creek board has run 6.1 only) and found no fault of the driver that 6.1 does not have. A frame costs more processor time than on 6.1: 1 to 14 % more for X11 windows, least on 6.6 and most on 7.3. A device result of 6.1 says nothing about them |
 
 The sources under `kernel/` are the same for every series and use the newest series' interfaces.
 Two headers give those to the older series: `kernel/compat/poulsback_compat.h` and, for the GPU

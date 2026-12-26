@@ -3024,8 +3024,37 @@ static void oaktrail_note_case(int which)
     mock_pm_sss = 0;
     CHECK(unit_unload());
     mock_dev_priv.vdc_reg = NULL;
+    mock_dev_priv.ospm_base = 0;
+    mock_dev_priv.apm_base = 0;
     mock_debug_mask = 0;
     mock_lincroft = false;
+}
+
+/* HW-TNC-011: Tunnel Creek without power ports: the decoder boots, INFO offers no 1280 stride and a
+ * job's timeout still reports the display controller's words. */
+static void test_tunnel_creek(void)
+{
+    struct poulsback_video_info info = {.abi = POULSBACK_VIDEO_ABI};
+    u32 cg = 0, lp = 0;
+
+    memset(regs, 0, sizeof(regs));
+    REG(MSVDX_CORE_ID) = 0x0303807fU;
+    mock_lincroft = mock_tnc = true;
+    mock_dev_priv.vdc_reg = &mock_dev_priv;
+    CHECK(!mock_dev_priv.ospm_base && !mock_dev_priv.apm_base);
+    mock_vdc_clockgating = 0;
+    CHECK(poulsback_video_info_ioctl(&drm, &info, NULL) == 0);
+    CHECK((info.caps & POULSBACK_VIDEO_CAP_FW_READY) &&
+          !(info.caps & POULSBACK_VIDEO_CAP_STRIDE_1280));
+    CHECK(info.stride_mask == (POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
+                               POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096));
+    CHECK(video_vdc_readable(rcu_dereference(video)));
+    CHECK(video_read_oaktrail_vdc(rcu_dereference(video), &cg, &lp));
+    CHECK(cg == MSVDX_VDC_CLOCKGATING_DISABLE);
+    CHECK(!mock_display_users && !mock_power_users);
+    CHECK(unit_unload());
+    mock_dev_priv.vdc_reg = NULL;
+    mock_lincroft = mock_tnc = false;
 }
 
 /* The debugfs file shows the scratch word the last reply took and touches no register: an idle unit
@@ -3247,6 +3276,7 @@ int main(void)
     reboot();
     for (int i = 0; i < 4; i++)
         oaktrail_note_case(i);
+    test_tunnel_creek();
     printf("video: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

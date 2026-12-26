@@ -69,7 +69,7 @@ one table of names.
 | `0x04800000 + R` | MSVDX register `R` (`MTX_REG_WINDOW`) |
 
 The data window `0x82882c00..0x82883c27` lies inside the data RAM the host loads on
-both chips. The build check refuses data outside the window, a text over the 32 KiB
+every chip. The build check refuses data outside the window, a text over the 32 KiB
 code region and a text that reaches the data image: code and data share the MTX's one
 local RAM at the same offsets.
 
@@ -130,7 +130,7 @@ The firmware switches to interrupt level with `RTH`, verifies ISTAT and
 enables the kick trigger. It writes the signature last.
 
 A failed interrupt-level check halts before the signature, and the host's boot wait fails. There is
-no boot reply. The MTX leaves the host's reset at background level on both chips, at first load and
+no boot reply. The MTX leaves the host's reset at background level on every chip, at first load and
 at every reload, so the check passes on every boot ([source](../../kernel/video/fw/boot.s)).
 
 ### Message intake

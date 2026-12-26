@@ -5,10 +5,19 @@ decoded surface and a displayed frame establish different things about the stack
 
 ## Hardware and API scope
 
-The kernel matches Intel GMA 500 (Poulsbo) and GMA 600 (Oak Trail) devices from the
-[platform profiles](../hardware/platforms.md#graphics-identity). A matching PCI ID is a starting
+The kernel matches Intel GMA 500 (Poulsbo) and GMA 600 (Oak Trail and Tunnel Creek)
+devices from the [platform profiles](../hardware/platforms.md#graphics-identity). A matching PCI ID is a starting
 point. The core revision, board wiring and boot configuration still govern admission and
 which outputs have been exercised. Compare your board with [Devices](../devices/index.md).
+
+Tunnel Creek is experimental: one board with Linux 6.1 has run the driver. It has no system sleep or
+hibernation, backlight control, overlay plane or plane rotation: X's turn by 180 degrees goes
+through a copy, which was not tried on this board. HDMI works through an SDVO receiver if the
+firmware has set up its link. On that board it had not in the one start with nothing connected, so
+connect the monitor before you start the machine. A later change of monitor is noticed only when a
+program asks (`xrandr`), and without an EDID X offers at most 1024x768. 1080p video on a full
+1920x1080 screen plays below 30 fps, because the 3D engine draws it
+([details](../hardware/platforms.md#tunnel-creek)).
 
 Mesa exposes OpenGL 2.1 compatibility and OpenGL ES 2.0 contexts, with OpenGL ES-CM 1.1
 through the fixed-function state tracker. OpenGL 3.0 and Vulkan are outside this driver.
@@ -328,7 +337,7 @@ the display when sleep began, and the next attempt usually works.
 | --- | --- | --- |
 | `held`, `engine`, `video`, `display` | An earlier GPU, video or display error in this boot left the hardware held: its state is unknown, so the driver keeps its memory and will not power it down ([HOLD](../architecture/lifetime.md)). | A reboot. Save the first error for a report ([troubleshooting](troubleshooting.md#collect-logs-for-a-report)). |
 | `s2idle`, `state` | The system selected suspend-to-idle (s2idle) or another sleep state than deep suspend (S3). The driver supports only S3 and hibernation. | [Select deep suspend](#select-deep-suspend). |
-| `board` | An Oak Trail board whose power ports the driver could not read at load, or whose graphics memory is laid out in a way the driver cannot suspend. | Nothing on this board yet; please [report it](troubleshooting.md#system-sleep-on-oak-trail). |
+| `board` | An Oak Trail board whose power ports the driver could not read at load, or whose graphics memory is laid out in a way the driver cannot suspend; or a Tunnel Creek board, where the driver does not support sleep. | Nothing on this board yet; on Oak Trail please [report it](troubleshooting.md#system-sleep-on-oak-trail). |
 | `busy` | A client's image was still on a display plane, or the GPU had more than 10 seconds of work queued, when sleep began. | Usually the next attempt; it is not kept. If it repeats, close the program that keeps the GPU busy. If every attempt is refused and the text consoles stay blank, the session most likely started over a graphical boot splash: remove `splash` from the [kernel command line](install.md#boot-and-check-the-stack) and reboot. |
 | `hdmi` | The HDMI output is lit on Oak Trail. | Turn it off first; the next attempt then suspends. |
 

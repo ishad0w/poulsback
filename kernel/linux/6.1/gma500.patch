@@ -16,7 +16,7 @@
  	# GMA500 depends on ACPI_VIDEO when ACPI is enabled, just like i915
  	select ACPI_VIDEO if ACPI
  	select BACKLIGHT_CLASS_DEVICE if ACPI
-@@ -10,6 +11,7 @@ config DRM_GMA500
+@@ -10,6 +11,8 @@
  	select X86_PLATFORM_DEVICES if ACPI
  	select ACPI_WMI if ACPI
  	help
@@ -24,7 +24,8 @@
 -	  Intel GMA500 (Poulsbo), Intel GMA600 (Moorestown/Oak Trail) and
 -	  Intel GMA3600/3650 (Cedar Trail).
 +	  Say yes for the Poulsback driver (poulsback.ko) for the Intel GMA500
-+	  (Poulsbo) and Intel GMA600 (Moorestown/Oak Trail): KMS with the SGX535
++	  (Poulsbo) and Intel GMA600 (Moorestown/Oak Trail and, experimentally,
++	  Tunnel Creek): KMS with the SGX535
 +	  3D and 2D cores and MSVDX video decode. The Intel GMA3600/3650
 +	  (Cedar Trail) is not supported here; it needs a stock kernel's gma500.
 --- a/Makefile
@@ -483,7 +484,7 @@
  /*
   * PSB GEM object
   */
--
+ 
 -int psb_gem_pin(struct psb_gem_object *pobj)
 -{
 -	struct drm_gem_object *obj = &pobj->base;
@@ -564,7 +565,7 @@
 -out:
 -	dma_resv_unlock(obj->resv);
 -}
- 
+-
  static vm_fault_t psb_gem_fault(struct vm_fault *vmf);
  
  static void psb_gem_free_object(struct drm_gem_object *obj)
@@ -647,7 +648,7 @@
  	else
  		pfn = page_to_pfn(pobj->pages[page_offset]);
  	ret = vmf_insert_pfn(vma, vmf->address, pfn);
-@@ -333,13 +279,30 @@
+@@ -333,13 +279,37 @@
  	struct pci_dev *pdev = to_pci_dev(dev->dev);
  	unsigned long stolen_size, vram_stolen_size;
  	struct psb_gtt *pg;
@@ -659,6 +660,13 @@
  	pg = &dev_priv->gtt;
  
 -	pci_read_config_dword(pdev, PSB_BSM, &dev_priv->stolen_base);
++	/* HW-TNC-005: a table the driver owns has no stolen memory behind it. */
++	if (dev_priv->tnc_gtt_table) {
++		pg->stolen_size = 0;
++		dev_priv->vram_stolen_size = 0;
++		return 0;
++	}
++
 +	/* Stolen memory runs from BSM to the page below the GTT root, and its
 +	 * PTEs fill the aperture from entry 0 (psb_gem_mm_populate_stolen). A
 +	 * failed read, a base that is zero or off a page, or a span that is
@@ -679,7 +687,7 @@
  	vram_stolen_size = pg->gtt_phys_start - dev_priv->stolen_base - PAGE_SIZE;
  
  	stolen_size = vram_stolen_size;
-@@ -374,58 +337,3 @@
+@@ -374,58 +344,3 @@
  
  	mutex_destroy(&dev_priv->mmap_mutex);
  }
@@ -1399,20 +1407,20 @@
  extern const struct gma_limit_t *gma_limit(struct drm_crtc *crtc, int refclk);
 --- a/gtt.c
 +++ b/gtt.c
-@@ -9,6 +9,7 @@
+@@ -8,7 +8,9 @@
+  */
  
  #include "gem.h" /* TODO: for struct psb_gem_object, see psb_gtt_restore() */
++#include "poulsback_tunnel_creek.h"
  #include "psb_drv.h"
 +#include <linux/limits.h>
  
  
  /*
-@@ -65,94 +66,36 @@
- 		mask |= PSB_PTE_WO;
- 
+@@ -67,92 +69,34 @@
  	return (pfn << PAGE_SHIFT) | mask;
--}
--
+ }
+ 
 -static u32 __iomem *psb_gtt_entry(struct drm_psb_private *pdev, const struct resource *res)
 -{
 -	unsigned long offset = res->start - pdev->gtt_mem->start;
@@ -1469,8 +1477,8 @@
 -	ioread32(gtt_slot - 1);
 -
 -	mutex_unlock(&pdev->gtt_mutex);
- }
- 
+-}
+-
 -static int psb_gtt_enable(struct drm_psb_private *dev_priv)
 +static int psb_gtt_enable(struct drm_psb_private *dev_priv, u16 *live_gmch, u32 *pge)
  {
@@ -1498,7 +1506,7 @@
  }
  
 -static void psb_gtt_disable(struct drm_psb_private *dev_priv)
-+static void psb_gtt_disable(struct drm_psb_private *dev_priv, u16 live_gmch, u32 pge)
++void psb_gtt_disable(struct drm_psb_private *dev_priv, u16 live_gmch, u32 pge)
  {
  	struct drm_device *dev = &dev_priv->dev;
  	struct pci_dev *pdev = to_pci_dev(dev->dev);
@@ -1510,9 +1518,16 @@
  
  	(void)PSB_RVDC32(PSB_PGETBL_CTL);
  }
-@@ -162,27 +105,34 @@
+@@ -161,28 +105,41 @@
+ {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
  
++	if (dev_priv->tnc_gtt_table) {
++		tnc_gtt_disown(dev_priv);
++		mutex_destroy(&dev_priv->gtt_mutex);
++		return;
++	}
++
  	iounmap(dev_priv->gtt_map);
 -	psb_gtt_disable(dev_priv);
 +	psb_gtt_disable(dev_priv, dev_priv->gmch_ctrl, dev_priv->pge_ctl);
@@ -1520,8 +1535,9 @@
  }
  
 -/* Clear GTT. Use a scratch page to avoid accidents or scribbles. */
+-static void psb_gtt_clear(struct drm_psb_private *pdev)
 +/* Initial takeover, before any GEM binding. */
- static void psb_gtt_clear(struct drm_psb_private *pdev)
++void psb_gtt_clear(struct drm_psb_private *pdev)
  {
  	resource_size_t pfn_base;
 -	unsigned long i;
@@ -1546,11 +1562,11 @@
  }
  
 -static void psb_gtt_init_ranges(struct drm_psb_private *dev_priv)
-+static int psb_gtt_init_ranges(struct drm_psb_private *dev_priv, u32 pge)
++int psb_gtt_init_ranges(struct drm_psb_private *dev_priv, u32 pge)
  {
  	struct drm_device *dev = &dev_priv->dev;
  	struct pci_dev *pdev = to_pci_dev(dev->dev);
-@@ -192,7 +142,7 @@
+@@ -192,7 +149,7 @@
  	struct resource *gtt_mem;
  
  	/* The root resource we allocate address space from */
@@ -1559,7 +1575,7 @@
  
  	/*
  	 * The video MMU has a HW bug when accessing 0x0d0000000. Make
-@@ -209,7 +159,7 @@
+@@ -209,7 +166,7 @@
  	if (!gtt_start || !gtt_pages) {
  		dev_dbg(dev->dev, "GTT PCI BAR not initialized.\n");
  		gtt_pages = 64;
@@ -1568,7 +1584,7 @@
  	}
  
  	gatt_start = pci_resource_start(pdev, PSB_GATT_RESOURCE);
-@@ -243,6 +193,15 @@
+@@ -243,6 +200,15 @@
  		gtt_mem = &pdev->resource[PSB_GATT_RESOURCE];
  	}
  
@@ -1584,7 +1600,7 @@
  	pg->gtt_phys_start = gtt_phys_start;
  	pg->mmu_gatt_start = mmu_gatt_start;
  	pg->gtt_start = gtt_start;
-@@ -250,6 +209,7 @@
+@@ -250,6 +216,7 @@
  	pg->gatt_start = gatt_start;
  	pg->gatt_pages = gatt_pages;
  	dev_priv->gtt_mem = gtt_mem;
@@ -1592,11 +1608,18 @@
  }
  
  int psb_gtt_init(struct drm_device *dev)
-@@ -260,13 +220,16 @@
+@@ -260,13 +227,23 @@
  
  	mutex_init(&dev_priv->gtt_mutex);
  
 -	ret = psb_gtt_enable(dev_priv);
++	if (IS_TNC(dev) && !tnc_gtt_firmware_root(dev_priv)) {
++		ret = tnc_gtt_own(dev_priv);
++		if (ret)
++			mutex_destroy(&dev_priv->gtt_mutex);
++		return ret;
++	}
++
 +	ret = psb_gtt_enable(dev_priv, &dev_priv->gmch_ctrl, &dev_priv->pge_ctl);
  	if (ret)
  		goto err_mutex_destroy;
@@ -1612,7 +1635,7 @@
  	if (!dev_priv->gtt_map) {
  		dev_err(dev->dev, "Failure to map gtt.\n");
  		ret = -ENOMEM;
-@@ -278,35 +241,8 @@
+@@ -278,35 +255,8 @@
  	return 0;
  
  err_psb_gtt_disable:
@@ -1651,11 +1674,14 @@
 -}
 --- a/gtt.h
 +++ b/gtt.h
-@@ -27,15 +27,11 @@
+@@ -27,15 +27,14 @@
  /* Exported functions */
  int psb_gtt_init(struct drm_device *dev);
  void psb_gtt_fini(struct drm_device *dev);
 -int psb_gtt_resume(struct drm_device *dev);
++int psb_gtt_init_ranges(struct drm_psb_private *dev_priv, u32 pge);
++void psb_gtt_clear(struct drm_psb_private *pdev);
++void psb_gtt_disable(struct drm_psb_private *dev_priv, u16 live_gmch, u32 pge);
  
  int psb_gtt_allocate_resource(struct drm_psb_private *pdev, struct resource *res,
  			      const char *name, resource_size_t size, resource_size_t align,
@@ -1946,7 +1972,15 @@
  		pci_unmap_rom(pdev, bios);
 --- a/intel_gmbus.c
 +++ b/intel_gmbus.c
-@@ -167,6 +167,20 @@
+@@ -31,6 +31,7 @@
+ #include <linux/i2c-algo-bit.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ 
+ #include "psb_drv.h"
+ #include "psb_intel_drv.h"
+@@ -167,6 +168,20 @@
  	GMBUS_REG_READ(gpio->reg);
  }
  
@@ -1967,7 +2001,7 @@
  static struct i2c_adapter *
  intel_gpio_create(struct drm_psb_private *dev_priv, u32 pin)
  {
-@@ -197,6 +211,8 @@
+@@ -197,6 +212,8 @@
  	gpio->adapter.owner = THIS_MODULE;
  	gpio->adapter.algo_data	= &gpio->algo;
  	gpio->adapter.dev.parent = dev_priv->dev.dev;
@@ -1976,16 +2010,57 @@
  	gpio->algo.setsda = set_data;
  	gpio->algo.setscl = set_clock;
  	gpio->algo.getsda = get_data;
-@@ -243,7 +259,7 @@
+@@ -242,8 +259,22 @@
+ 	return ret;
  }
  
++/* HW-TNC-010: let the pins go, or clear a NAK, only once the bus is idle; else the slave
++ * never sees the STOP.
++ */
++static bool gmbus_wait_idle(struct intel_gmbus *bus)
++{
++	struct drm_psb_private *dev_priv = bus->adapter.algo_data;
++
++	if (!bus->hw_only ||
++	    !wait_for(!(GMBUS_REG_READ(GMBUS2) & GMBUS_ACTIVE), 10))
++		return true;
++	DRM_DEBUG_KMS("GMBUS still active after a transfer\n");
++	return false;
++}
++
  static int
 -gmbus_xfer(struct i2c_adapter *adapter,
 +gmbus_xfer_body(struct i2c_adapter *adapter,
  	   struct i2c_msg *msgs,
  	   int num)
  {
-@@ -273,7 +289,7 @@
+@@ -262,18 +293,29 @@
+ 	GMBUS_REG_WRITE(GMBUS0 + reg_offset, bus->reg0);
+ 
+ 	for (i = 0; i < num; i++) {
+-		u16 len = msgs[i].len;
+-		u8 *buf = msgs[i].buf;
++		u32 index = 0;
++		u16 len;
++		u8 *buf;
++
++		/* HW-TNC-010: an offset byte and the read after it are one index cycle there. */
++		if (bus->hw_only && i + 1 < num && !(msgs[i].flags & I2C_M_RD) && msgs[i].len == 1 &&
++		    (msgs[i + 1].flags & I2C_M_RD) && msgs[i + 1].len &&
++		    msgs[i + 1].addr == msgs[i].addr) {
++			index = GMBUS_CYCLE_INDEX | (msgs[i].buf[0] << GMBUS_SLAVE_INDEX_SHIFT);
++			i++;
++		}
++		len = msgs[i].len;
++		buf = msgs[i].buf;
+ 
+ 		if (msgs[i].flags & I2C_M_RD) {
+ 			GMBUS_REG_WRITE(GMBUS1 + reg_offset,
+-					GMBUS_CYCLE_WAIT |
+-					(i + 1 == num ? GMBUS_CYCLE_STOP : 0) |
++					GMBUS_CYCLE_WAIT | index |
++					(i + 1 == num && !bus->hw_only ? GMBUS_CYCLE_STOP : 0) |
+ 					(len << GMBUS_BYTE_COUNT_SHIFT) |
  					(msgs[i].addr << GMBUS_SLAVE_ADDR_SHIFT) |
  					GMBUS_SLAVE_READ | GMBUS_SW_RDY);
  			GMBUS_REG_READ(GMBUS2+reg_offset);
@@ -1994,7 +2069,7 @@
  				u32 val, loop = 0;
  
  				if (wait_for(GMBUS_REG_READ(GMBUS2 + reg_offset) &
-@@ -287,14 +303,15 @@
+@@ -287,18 +329,19 @@
  					*buf++ = val & 0xff;
  					val >>= 8;
  				} while (--len && ++loop < 4);
@@ -2014,26 +2089,89 @@
  
  			GMBUS_REG_WRITE(GMBUS3 + reg_offset, val);
  			GMBUS_REG_WRITE(GMBUS1 + reg_offset,
-@@ -358,6 +375,18 @@
+-				   (i + 1 == num ? GMBUS_CYCLE_STOP : GMBUS_CYCLE_WAIT) |
++				   (i + 1 == num && !bus->hw_only ? GMBUS_CYCLE_STOP : GMBUS_CYCLE_WAIT) |
+ 				   (msgs[i].len << GMBUS_BYTE_COUNT_SHIFT) |
+ 				   (msgs[i].addr << GMBUS_SLAVE_ADDR_SHIFT) |
+ 				   GMBUS_SLAVE_WRITE | GMBUS_SW_RDY);
+@@ -322,15 +365,21 @@
+ 			}
+ 		}
+ 
+-		if (i + 1 < num && wait_for(GMBUS_REG_READ(GMBUS2 + reg_offset) & (GMBUS_SATOER | GMBUS_HW_WAIT_PHASE), 50))
++		if ((i + 1 < num || bus->hw_only) && wait_for(GMBUS_REG_READ(GMBUS2 + reg_offset) & (GMBUS_SATOER | GMBUS_HW_WAIT_PHASE), 50))
+ 			goto timeout;
+ 		if (GMBUS_REG_READ(GMBUS2 + reg_offset) & GMBUS_SATOER)
+ 			goto clear_err;
+ 	}
+ 
++	if (bus->hw_only && num) {
++		GMBUS_REG_WRITE(GMBUS1 + reg_offset, GMBUS_CYCLE_STOP | GMBUS_SW_RDY);
++		if (!gmbus_wait_idle(bus))
++			goto timeout;
++	}
+ 	goto done;
+ 
+ clear_err:
++	gmbus_wait_idle(bus);
+ 	/* Toggle the Software Clear Interrupt bit. This has the effect
+ 	 * of resetting the GMBUS controller and so clearing the
+ 	 * BUS_ERROR raised by the slave's NAK.
+@@ -346,6 +395,17 @@
+ 	return i;
+ 
+ timeout:
++	/* HW-TNC-008: Tunnel Creek's device 3 pins are never bit-banged. The controller ends
++	 * the transfer and is reset, so that the next one starts on an idle bus.
++	 */
++	if (bus->hw_only) {
++		GMBUS_REG_WRITE(GMBUS1 + reg_offset, GMBUS_CYCLE_STOP | GMBUS_SW_RDY);
++		gmbus_wait_idle(bus);
++		GMBUS_REG_WRITE(GMBUS1 + reg_offset, GMBUS_SW_CLR_INT);
++		GMBUS_REG_WRITE(GMBUS1 + reg_offset, 0);
++		GMBUS_REG_WRITE(GMBUS0 + reg_offset, 0);
++		return -ETIMEDOUT;
++	}
+ 	DRM_INFO("GMBUS timed out, falling back to bit banging on pin %d [%s]\n",
+ 		 bus->reg0 & 0xff, bus->adapter.name);
+ 	GMBUS_REG_WRITE(GMBUS0 + reg_offset, 0);
+@@ -358,6 +418,35 @@
  	return intel_i2c_quirk_xfer(dev_priv, bus->force_bit, msgs, num);
  }
  
++/* HW-TNC-008: Tunnel Creek's ports share the one controller, which no other chip uses: the I2C
++ * core's lock is each adapter's own.
++ */
++static DEFINE_MUTEX(tnc_gmbus_mutex);
++
 +static int gmbus_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int num)
 +{
++	struct intel_gmbus *bus = to_intel_gmbus(adapter);
 +	struct drm_psb_private *dev_priv = adapter->algo_data;
 +	int ret = gma_i2c_get(&dev_priv->dev);
 +
 +	if (ret)
 +		return ret;
++	if (bus->hw_only)
++		mutex_lock(&tnc_gmbus_mutex);
 +	ret = gmbus_xfer_body(adapter, msgs, num);
++	if (bus->hw_only)
++		mutex_unlock(&tnc_gmbus_mutex);
 +	gma_i2c_put(&dev_priv->dev);
 +	return ret;
 +}
 +
++/* HW-TNC-008: the most bytes of one message. The count has nine bits, and 512 would run into the
++ * command's; 256 keeps clear of that and is twice an EDID block, the longest read here. */
++static const struct i2c_adapter_quirks tnc_gmbus_quirks = {
++	.max_read_len = 256,
++	.max_write_len = 256,
++};
++
  static u32 gmbus_func(struct i2c_adapter *adapter)
  {
  	struct intel_gmbus *bus = container_of(adapter,
-@@ -378,6 +407,16 @@
+@@ -378,6 +467,16 @@
  	.functionality	= gmbus_func
  };
  
@@ -2050,7 +2188,40 @@
  /**
   * gma_intel_setup_gmbus() - instantiate all Intel i2c GMBuses
   * @dev: DRM device
-@@ -437,10 +476,8 @@
+@@ -410,8 +509,10 @@
+ 	for (i = 0; i < GMBUS_NUM_PORTS; i++) {
+ 		struct intel_gmbus *bus = &dev_priv->gmbus[i];
+ 
++		bus->hw_only = IS_TNC(dev);
+ 		bus->adapter.owner = THIS_MODULE;
+-		bus->adapter.class = I2C_CLASS_DDC;
++		/* HW-TNC-008: no client probing on Tunnel Creek's device 3 pins. */
++		bus->adapter.class = bus->hw_only ? 0 : I2C_CLASS_DDC;
+ 		snprintf(bus->adapter.name,
+ 			 sizeof(bus->adapter.name),
+ 			 "gma500 gmbus %s",
+@@ -421,6 +522,8 @@
+ 		bus->adapter.algo_data	= dev_priv;
+ 
+ 		bus->adapter.algo = &gmbus_algorithm;
++		if (bus->hw_only)
++			bus->adapter.quirks = &tnc_gmbus_quirks;
+ 		ret = i2c_add_adapter(&bus->adapter);
+ 		if (ret)
+ 			goto err;
+@@ -428,8 +531,9 @@
+ 		/* By default use a conservative clock rate */
+ 		bus->reg0 = i | GMBUS_RATE_100KHZ;
+ 
+-		/* XXX force bit banging until GMBUS is fully debugged */
+-		bus->force_bit = intel_gpio_create(dev_priv, i);
++		/* XXX force bit banging until GMBUS is fully debugged; Tunnel
++		 * Creek uses the hardware GMBUS alone (HW-TNC-008). */
++		bus->force_bit = bus->hw_only ? NULL : intel_gpio_create(dev_priv, i);
+ 	}
+ 
+ 	gma_intel_i2c_reset(&dev_priv->dev);
+@@ -437,10 +541,8 @@
  	return 0;
  
  err:
@@ -2063,7 +2234,7 @@
  	kfree(dev_priv->gmbus);
  	dev_priv->gmbus = NULL;
  	return ret;
-@@ -483,17 +520,11 @@
+@@ -483,17 +585,11 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
  	int i;
  
@@ -2963,7 +3134,7 @@
  #endif
 --- a/oaktrail_crtc.c
 +++ b/oaktrail_crtc.c
-@@ -9,11 +9,13 @@
+@@ -9,11 +9,15 @@
  
  #include <drm/drm_fourcc.h>
  #include <drm/drm_framebuffer.h>
@@ -2973,11 +3144,13 @@
  #include "gem.h"
  #include "gma_display.h"
  #include "power.h"
++#include "poulsback_errsite.h"
 +#include "poulsback_hdmi.h"
++#include "poulsback_tunnel_creek.h"
  #include "psb_drv.h"
  #include "psb_intel_drv.h"
  #include "psb_intel_reg.h"
-@@ -79,6 +81,20 @@
+@@ -79,6 +83,20 @@
  	0x12, 0x09, 0x24, 0x32, 0x39, 0x1c,
  };
  
@@ -2998,7 +3171,7 @@
  static const struct gma_limit_t *mrst_limit(struct drm_crtc *crtc,
  					    int refclk)
  {
-@@ -88,17 +104,7 @@
+@@ -88,17 +106,7 @@
  
  	if (gma_pipe_has_type(crtc, INTEL_OUTPUT_LVDS)
  	    || gma_pipe_has_type(crtc, INTEL_OUTPUT_MIPI)) {
@@ -3017,7 +3190,7 @@
  	} else if (gma_pipe_has_type(crtc, INTEL_OUTPUT_SDVO)) {
  		limit = &mrst_limits[MRST_LIMIT_SDVO];
  	} else {
-@@ -208,10 +214,28 @@
+@@ -208,10 +216,34 @@
  }
  
  /*
@@ -3038,6 +3211,12 @@
 +	return clock.dot;
 +}
 +
++/* The divisors nearest to TARGET (kHz) for an SDVO link's 96 MHz reference. */
++void oaktrail_sdvo_pll(struct drm_crtc *crtc, int target, struct gma_clock_t *best)
++{
++	mrst_sdvo_find_best_pll(&mrst_limits[MRST_LIMIT_SDVO], crtc, target, 96000, best);
++}
++
 +/*
   * Sets the power management mode of the pipe and plane.
   *
@@ -3048,7 +3227,7 @@
   */
  static void oaktrail_crtc_dpms(struct drm_crtc *crtc, int mode)
  {
-@@ -220,17 +244,20 @@
+@@ -220,17 +252,24 @@
  	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
  	int pipe = gma_crtc->pipe;
  	const struct psb_offset *map = &dev_priv->regmap[pipe];
@@ -3071,10 +3250,14 @@
 +		poulsback_hdmi_crtc_dpms(crtc, mode);
 +		goto fifo;
 +	}
++	if (IS_TNC(dev) && pipe == 1) {
++		tnc_sdvo_dpms(crtc, mode);
++		goto underrun;
++	}
  
  	/* XXX: When our outputs are all unaware of DPMS modes other than off
  	 * and on, we should map those modes to DRM_MODE_DPMS_OFF in the CRTC.
-@@ -266,9 +293,9 @@
+@@ -266,9 +305,9 @@
  						   temp | PIPEACONF_ENABLE, i);
  			}
  
@@ -3086,7 +3269,7 @@
  				REG_WRITE_WITH_AUX(map->cntr,
  						   temp | DISPLAY_PLANE_ENABLE,
  						   i);
-@@ -283,12 +310,17 @@
+@@ -283,12 +322,17 @@
  		/* Give the overlay scaler a chance to enable
  		   if it's on this pipe */
  		/* psb_intel_crtc_dpms_video(crtc, true); TODO */
@@ -3104,7 +3287,7 @@
  		for (i = 0; i <= need_aux; i++) {
  			/* Disable the VGA plane that we never use */
  			REG_WRITE_WITH_AUX(VGACNTRL, VGA_DISP_DISABLE, i);
-@@ -326,15 +358,39 @@
+@@ -326,15 +370,46 @@
  		break;
  	}
  
@@ -3113,6 +3296,12 @@
 -	REG_WRITE(DSPFW1, 0x3f8f0404);
 -	REG_WRITE(DSPFW2, 0x04040f04);
 +fifo:
++	if (IS_TNC(dev)) {
++		if (mode != DRM_MODE_DPMS_OFF)
++			tnc_fifo(dev);
++		goto underrun;
++	}
++
 +	/* FIFO split and watermarks, the Oak Trail vendor stack's: the panel's
 +	 * alone (HW-GMA600-015), or the two pipes' while pipe B runs HDMI
 +	 * (HW-GMA600-013). Two CRTCs' DPMS may run at once (a lease): under
@@ -3137,6 +3326,7 @@
  	REG_WRITE(DSPCHICKENBIT, REG_READ(DSPCHICKENBIT) | 0xc040);
 +	spin_unlock_irqrestore(&dev_priv->poulsback_fifo_lock, flags);
 +
++underrun:
 +	/* A pipe just enabled starts with FIFO underrun clear, as gma_crtc_dpms
 +	 * leaves it on Poulsbo: write 1 to bit 31 alone, the enables kept, under
 +	 * the interrupt code's lock (the display debugfs reports it since). */
@@ -3149,7 +3339,16 @@
  
  	gma_power_end(dev);
  }
-@@ -371,6 +427,7 @@
+@@ -343,7 +418,7 @@
+  * Return the pipe currently connected to the panel fitter,
+  * or -1 if the panel fitter is not present or not in use
+  */
+-static int oaktrail_panel_fitter_pipe(struct drm_device *dev)
++int oaktrail_panel_fitter_pipe(struct drm_device *dev)
+ {
+ 	u32 pfit_control;
+ 
+@@ -371,18 +446,20 @@
  	const struct gma_limit_t *limit;
  	u32 dpll = 0, fp = 0, dspcntr, pipeconf;
  	bool ok, is_sdvo = false;
@@ -3157,17 +3356,23 @@
  	bool is_lvds = false;
  	bool is_mipi = false;
  	struct gma_encoder *gma_encoder = NULL;
-@@ -381,8 +438,7 @@
+ 	uint64_t scalingType = DRM_MODE_SCALE_FULLSCREEN;
+ 	struct drm_connector_list_iter conn_iter;
+ 	struct drm_connector *connector;
+-	int i;
++	int i, ret = 0;
  	int need_aux = gma_pipe_has_type(crtc, INTEL_OUTPUT_SDVO) ? 1 : 0;
  
  	if (gma_pipe_has_type(crtc, INTEL_OUTPUT_HDMI))
 -		return oaktrail_crtc_hdmi_mode_set(crtc, mode, adjusted_mode, x, y, old_fb);
 -
 +		return poulsback_hdmi_crtc_mode_set(crtc, mode, adjusted_mode, x, y, old_fb);
++	if (IS_TNC(dev) && pipe == 1)
++		return tnc_sdvo_mode_set(crtc, mode, adjusted_mode, x, y, old_fb);
  	if (!gma_power_begin(dev, true))
  		return 0;
  
-@@ -411,9 +467,15 @@
+@@ -411,9 +488,15 @@
  		break;
  	}
  
@@ -3186,7 +3391,7 @@
  
  	drm_connector_list_iter_end(&conn_iter);
  
-@@ -422,7 +484,7 @@
+@@ -422,7 +505,7 @@
  		REG_WRITE_WITH_AUX(VGACNTRL, VGA_DISP_DISABLE, i);
  
  	/* Disable the panel fitter if it was on our pipe */
@@ -3195,7 +3400,7 @@
  		REG_WRITE(PFIT_CONTROL, 0);
  
  	for (i = 0; i <= need_aux; i++) {
-@@ -503,7 +565,10 @@
+@@ -503,8 +586,18 @@
  
  	refclk = is_sdvo ? 96000 : dev_priv->core_freq * 1000;
  	limit = mrst_limit(crtc, refclk);
@@ -3205,9 +3410,27 @@
 +	sdvo_mult = is_sdvo ? gma_sdvo_pixel_multiplier(adjusted_mode->clock) : 1;
 +	ok = limit->find_pll(limit, crtc, adjusted_mode->clock * sdvo_mult,
  			     refclk, &clock);
++	if (!ok)
++		DRM_ERROR("Failed to find proper PLL settings");
++	/* No divisors at all, not merely inexact ones: there is nothing to program. */
++	if (!clock.m) {
++		ret = POULSBACK_ERRSITE(-EINVAL);
++		goto oaktrail_crtc_mode_set_exit;
++	}
  
  	if (is_sdvo) {
-@@ -534,13 +599,8 @@
+ 		/* Convert calculated values to register values */
+@@ -513,9 +606,6 @@
+ 		clock.n = (1L << (clock.n - 1));
+ 	}
+ 
+-	if (!ok)
+-		DRM_ERROR("Failed to find proper PLL settings");
+-
+ 	mrst_print_pll(&clock);
+ 
+ 	if (is_sdvo)
+@@ -534,13 +624,8 @@
  		dpll |= DPLLB_MODE_DAC_SERIAL;
  
  	if (is_sdvo) {
@@ -3222,10 +3445,31 @@
  	}
  
  
-@@ -588,74 +648,16 @@
- 	return 0;
- }
+@@ -555,6 +640,8 @@
+ 	if (dpll & DPLL_VCO_ENABLE) {
+ 		for (i = 0; i <= need_aux; i++) {
+ 			REG_WRITE_WITH_AUX(map->fp0, fp, i);
++			if (IS_TNC(dev)) /* HW-TNC-007: FP1 mirrors FP0. */
++				REG_WRITE(map->fp1, fp);
+ 			REG_WRITE_WITH_AUX(map->dpll, dpll & ~DPLL_VCO_ENABLE, i);
+ 			REG_READ_WITH_AUX(map->dpll, i);
+ 			/* Check the DPLLA lock bit PIPEACONF[29] */
+@@ -564,6 +651,8 @@
  
+ 	for (i = 0; i <= need_aux; i++) {
+ 		REG_WRITE_WITH_AUX(map->fp0, fp, i);
++		if (IS_TNC(dev)) /* HW-TNC-007 */
++			REG_WRITE(map->fp1, fp);
+ 		REG_WRITE_WITH_AUX(map->dpll, dpll, i);
+ 		REG_READ_WITH_AUX(map->dpll, i);
+ 		/* Wait for the clocks to stabilize. */
+@@ -585,77 +674,20 @@
+ 
+ oaktrail_crtc_mode_set_exit:
+ 	gma_power_end(dev);
+-	return 0;
+-}
+-
 -static int oaktrail_pipe_set_base(struct drm_crtc *crtc,
 -			    int x, int y, struct drm_framebuffer *old_fb)
 -{
@@ -3285,10 +3529,11 @@
 -
 -pipe_set_base_exit:
 -	gma_power_end(dev);
--	return ret;
--}
--
+ 	return ret;
+ }
+ 
  const struct drm_crtc_helper_funcs oaktrail_helper_funcs = {
++	.mode_valid = tnc_crtc_mode_valid,
  	.dpms = oaktrail_crtc_dpms,
  	.mode_set = oaktrail_crtc_mode_set,
 -	.mode_set_base = oaktrail_pipe_set_base,
@@ -3358,7 +3603,7 @@
  	/* Save performance state */
  	regs->psb.savePERF_MODE = PSB_RVDC32(MRST_PERF_MODE);
  
-@@ -183,49 +187,12 @@
+@@ -183,46 +187,9 @@
  	regs->psb.savePP_OFF_DELAYS = PSB_RVDC32(LVDSPP_OFF);
  	regs->psb.savePP_DIVISOR = PSB_RVDC32(PP_CYCLE);
  
@@ -3377,12 +3622,7 @@
 -	regs->psb.saveHISTOGRAM_LOGIC_CONTROL_REG =
 -					PSB_RVDC32(HISTOGRAM_LOGIC_CONTROL);
 -	regs->psb.savePWM_CONTROL_LOGIC = PSB_RVDC32(PWM_CONTROL_LOGIC);
-+	if (p->conf == U32_MAX || p->cntr == U32_MAX || p->dpll == U32_MAX ||
-+	    p->surf == U32_MAX || regs->psb.savePP_CONTROL == U32_MAX)
-+		return POULSBACK_ERRSITE(-EIO);
-+	return 0;
-+}
- 
+-
 -	if (dev_priv->iLVDS_enable) {
 -		/* Shut down the panel */
 -		PSB_WVDC32(0, PP_CONTROL);
@@ -3407,12 +3647,12 @@
 -		/* Turn off PLLs */
 -		PSB_WVDC32(0, MRST_DPLL_A);
 -	}
--	return 0;
--}
--
- /**
-  *	oaktrail_restore_display_registers	-	restore lost register state
-  *	@dev: our DRM device
++	if (p->conf == U32_MAX || p->cntr == U32_MAX || p->dpll == U32_MAX ||
++	    p->surf == U32_MAX || regs->psb.savePP_CONTROL == U32_MAX)
++		return POULSBACK_ERRSITE(-EIO);
+ 	return 0;
+ }
+ 
 @@ -237,8 +204,8 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
  	struct psb_save_area *regs = &dev_priv->regs;
@@ -3448,7 +3688,7 @@
  
  	/* Set up the plane*/
  	PSB_WVDC32(p->linoff, DSPALINOFF);
-@@ -296,99 +269,43 @@
+@@ -296,103 +269,47 @@
  	for (i = 0; i < 256; i++)
  		PSB_WVDC32(p->palette[i], PALETTE_A + (i << 2));
  
@@ -3574,6 +3814,11 @@
  }
  
  /* Oaktrail */
+-static const struct psb_offset oaktrail_regmap[2] = {
++const struct psb_offset oaktrail_regmap[2] = {
+ 	{
+ 		.fp0 = MRST_FPA0,
+ 		.fp1 = MRST_FPA1,
 @@ -434,8 +351,8 @@
  		.size = DSPBSIZE,
  		.pos = DSPBPOS,
@@ -3665,7 +3910,7 @@
  	.restore_regs = oaktrail_restore_display_registers,
 --- a/oaktrail_lvds.c
 +++ b/oaktrail_lvds.c
-@@ -8,13 +8,14 @@
+@@ -8,16 +8,18 @@
   *	Jesse Barnes <jesse.barnes@intel.com>
   */
  
@@ -3681,7 +3926,30 @@
  
  #include "intel_bios.h"
  #include "power.h"
-@@ -37,29 +38,28 @@
++#include "poulsback_tunnel_creek.h"
+ #include "psb_drv.h"
+ #include "psb_intel_drv.h"
+ #include "psb_intel_reg.h"
+@@ -30,6 +32,18 @@
+ #define MRST_BLC_MAX_PWM_REG_FREQ	    0xFFFF
+ #define BRIGHTNESS_MAX_LEVEL 100
+ 
++/* The panel sequencer's power target. HW-TNC-006: Tunnel Creek takes it after the unlock word, and
++ * power down on reset after it. */
++static void oaktrail_panel_target(struct drm_device *dev, bool on)
++{
++	if (IS_TNC(dev))
++		REG_WRITE(PP_CONTROL, TNC_PANEL_UNLOCK);
++	REG_WRITE(PP_CONTROL, (REG_READ(PP_CONTROL) & ~POWER_TARGET_ON) |
++		  (on ? POWER_TARGET_ON : 0));
++	if (IS_TNC(dev))
++		REG_WRITE(PP_CONTROL, REG_READ(PP_CONTROL) | POWER_DOWN_ON_RESET);
++}
++
+ /*
+  * Sets the power state for the panel.
+  */
+@@ -37,29 +51,26 @@
  				struct gma_encoder *gma_encoder,
  				bool on)
  {
@@ -3695,14 +3963,15 @@
 +	 * record and the backlight off; the off path records off whatever
 +	 * the wait saw, since its backlight is already off. */
  	if (on) {
- 		REG_WRITE(PP_CONTROL, REG_READ(PP_CONTROL) |
- 			  POWER_TARGET_ON);
+-		REG_WRITE(PP_CONTROL, REG_READ(PP_CONTROL) |
+-			  POWER_TARGET_ON);
 -		do {
 -			pp_status = REG_READ(PP_STATUS);
 -		} while ((pp_status & (PP_ON | PP_READY)) == PP_READY);
 -		dev_priv->is_lvds_on = true;
 -		if (dev_priv->ops->lvds_bl_power)
 -			dev_priv->ops->lvds_bl_power(dev, true);
++		oaktrail_panel_target(dev, true);
 +		if (!oaktrail_wait_panel(dev, true)) {
 +			dev_priv->is_lvds_on = true;
 +			if (dev_priv->ops->lvds_bl_power)
@@ -3711,16 +3980,26 @@
  	} else {
  		if (dev_priv->ops->lvds_bl_power)
  			dev_priv->ops->lvds_bl_power(dev, false);
- 		REG_WRITE(PP_CONTROL, REG_READ(PP_CONTROL) &
- 			  ~POWER_TARGET_ON);
+-		REG_WRITE(PP_CONTROL, REG_READ(PP_CONTROL) &
+-			  ~POWER_TARGET_ON);
 -		do {
 -			pp_status = REG_READ(PP_STATUS);
 -		} while (pp_status & PP_ON);
++		oaktrail_panel_target(dev, false);
 +		oaktrail_wait_panel(dev, false);
  		dev_priv->is_lvds_on = false;
  	}
  	gma_power_end(dev);
-@@ -125,8 +125,7 @@
+@@ -109,6 +120,8 @@
+ 	if (mode_dev->panel_wants_dither || dev_priv->lvds_dither)
+ 		lvds_port |= MRST_PANEL_8TO6_DITHER_ENABLE;
+ 
++	if (IS_TNC(dev))
++		lvds_port = tnc_lvds_prepare(encoder, adjusted_mode);
+ 	REG_WRITE(LVDS, lvds_port);
+ 
+ 	/* Find the connector we're trying to set up */
+@@ -125,8 +138,7 @@
  		return;
  	}
  
@@ -3730,7 +4009,7 @@
  	drm_connector_list_iter_end(&conn_iter);
  
  	if (v == DRM_MODE_SCALE_NO_SCALE)
-@@ -205,6 +204,7 @@
+@@ -205,6 +217,7 @@
  static const struct drm_encoder_helper_funcs oaktrail_lvds_helper_funcs = {
  	.dpms = oaktrail_lvds_dpms,
  	.mode_fixup = psb_intel_lvds_mode_fixup,
@@ -3738,7 +4017,7 @@
  	.prepare = oaktrail_lvds_prepare,
  	.mode_set = oaktrail_lvds_mode_set,
  	.commit = oaktrail_lvds_commit,
-@@ -280,6 +280,18 @@
+@@ -280,6 +293,18 @@
  	drm_mode_set_crtcinfo(mode_dev->panel_fixed_mode, 0);
  }
  
@@ -3757,7 +4036,7 @@
  /**
   * oaktrail_lvds_init - setup LVDS connectors on this device
   * @dev: drm device
-@@ -319,11 +331,13 @@
+@@ -319,11 +344,13 @@
  	if (ret)
  		goto err_free_connector;
  
@@ -3772,7 +4051,18 @@
  	gma_encoder->type = INTEL_OUTPUT_LVDS;
  
  	drm_encoder_helper_add(encoder, &oaktrail_lvds_helper_funcs);
-@@ -375,10 +389,18 @@
+@@ -360,7 +387,9 @@
+ 	edid = NULL;
+ 	mutex_lock(&dev->mode_config.mutex);
+ 
+-	i2c_adap = i2c_get_adapter(dev_priv->ops->i2c_bus);
++	/* HW-TNC-002: Tunnel Creek's panel DDC is the LPC GPIO pair alone, never
++	 * the system's I2C adapter i2c_bus. */
++	i2c_adap = IS_TNC(dev) ? NULL : i2c_get_adapter(dev_priv->ops->i2c_bus);
+ 	if (i2c_adap)
+ 		edid = drm_get_edid(connector, i2c_adap);
+ 
+@@ -375,10 +404,18 @@
  	}
  
  	/*
@@ -3794,7 +4084,7 @@
  	connector->ddc = i2c_adap;
  
  	/*
-@@ -417,6 +439,9 @@
+@@ -417,6 +454,9 @@
  	}
  
  out:
@@ -3880,7 +4170,7 @@
  
  	asle->cblv = (bclp * 0x64) / 0xff | ASLE_CBLV_VALID;
  
-@@ -173,53 +182,80 @@
+@@ -173,53 +182,81 @@
  		container_of(work, struct psb_intel_opregion, asle_work);
  	struct drm_psb_private *dev_priv =
  		container_of(opregion, struct drm_psb_private, opregion);
@@ -3953,7 +4243,9 @@
  	struct opregion_asle *asle = dev_priv->opregion.asle;
 +	unsigned long flags;
  
- 	if (asle && system_opregion ) {
+-	if (asle && system_opregion ) {
++	/* HW-TNC-004: not on Tunnel Creek, where the driver has no backlight control. */
++	if (asle && system_opregion && !IS_TNC(dev)) {
  		/* Don't do this on Medfield or other non PC like devices, they
  		   use the bit for something different altogether */
 +		spin_lock_irqsave(&dev_priv->irqmask_lock, flags);
@@ -3969,7 +4261,7 @@
  	}
  }
  
-@@ -238,14 +274,20 @@
+@@ -238,14 +275,20 @@
  	   future, but right now we just indicate to the firmware that the
  	   request has been handled */
  
@@ -3996,7 +4288,7 @@
  	return NOTIFY_OK;
  }
  
-@@ -273,6 +315,32 @@
+@@ -273,6 +316,32 @@
  	}
  }
  
@@ -4029,7 +4321,7 @@
  void psb_intel_opregion_fini(struct drm_device *dev)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-@@ -281,6 +349,7 @@
+@@ -281,6 +350,7 @@
  	if (!opregion->header)
  		return;
  
@@ -4037,7 +4329,7 @@
  	if (opregion->acpi) {
  		opregion->acpi->drdy = 0;
  
-@@ -308,7 +377,9 @@
+@@ -308,7 +378,9 @@
  	void __iomem *base;
  	int err = 0;
  
@@ -4048,7 +4340,7 @@
  	if (opregion_phy == 0) {
  		DRM_DEBUG_DRIVER("ACPI Opregion not supported\n");
  		return -ENOTSUPP;
-@@ -328,6 +399,7 @@
+@@ -328,6 +400,7 @@
  	}
  
  	opregion->header = base;
@@ -4278,8 +4570,12 @@
  	return 0;
  }
  
-@@ -85,14 +87,25 @@
- static void psb_init_pm(struct drm_device *dev)
+@@ -82,17 +84,28 @@
+  *	for power management
+  */
+ 
+-static void psb_init_pm(struct drm_device *dev)
++void psb_init_pm(struct drm_device *dev)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
 +	u32 i;
@@ -4298,7 +4594,7 @@
  
 +/* Poulsbo has no graphics island to cut: off leaves the clocks stopped that
 + * the engine's power-down writes stopped, on restores the gating. */
-+static int psb_chip_sgx_power(struct drm_device *dev, bool on)
++int psb_chip_sgx_power(struct drm_device *dev, bool on)
 +{
 +	if (on)
 +		psb_init_pm(dev);
@@ -4399,12 +4695,13 @@
  #include <drm/drm_drv.h>
  #include <drm/drm_fb_helper.h>
  #include <drm/drm_file.h>
-@@ -30,9 +33,25 @@
+@@ -30,9 +33,26 @@
  #include "framebuffer.h"
  #include "gem.h"
  #include "intel_bios.h"
 -#include "mid_bios.h"
  #include "power.h"
++#include "poulsback_tunnel_creek.h"
  #include "psb_drv.h"
 +#include "sgx535_source_epoch.h"
 +#include "sgx535_debug.h"
@@ -4426,7 +4723,15 @@
  #include "psb_intel_reg.h"
  #include "psb_irq.h"
  #include "psb_reg.h"
-@@ -54,10 +73,12 @@
+@@ -48,16 +68,19 @@
+  *
+  * PowerVR SGX535    - Poulsbo    - Intel GMA 500, Intel Atom Z5xx
+  * PowerVR SGX535    - Moorestown - Intel GMA 600
+- * PowerVR SGX535    - Oaktrail   - Intel GMA 600, Intel Atom Z6xx, E6xx
++ * PowerVR SGX535    - Oaktrail   - Intel GMA 600, Intel Atom Z6xx
++ * PowerVR SGX535    - Tunnel Creek - Intel GMA 600, Intel Atom E6xx
+  * PowerVR SGX545    - Cedartrail - Intel GMA 3600, Intel Atom D2500, N2600
+  * PowerVR SGX545    - Cedartrail - Intel GMA 3650, Intel Atom D2550, D2700,
   *                                  N2800
   */
  static const struct pci_device_id pciidlist[] = {
@@ -4437,11 +4742,11 @@
  	{ 0x8086, 0x8109, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &psb_chip_ops },
 -	/* Oak Trail */
 +	/* Oak Trail (GMA 600): the IDs every vendor Moorestown/Oak Trail stack
-+	 * lists. 4108 is Tunnel Creek, another SoC. */
++	 * lists. */
  	{ 0x8086, 0x4100, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &oaktrail_chip_ops },
  	{ 0x8086, 0x4101, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &oaktrail_chip_ops },
  	{ 0x8086, 0x4102, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &oaktrail_chip_ops },
-@@ -66,24 +87,6 @@
+@@ -66,24 +89,8 @@
  	{ 0x8086, 0x4105, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &oaktrail_chip_ops },
  	{ 0x8086, 0x4106, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &oaktrail_chip_ops },
  	{ 0x8086, 0x4107, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &oaktrail_chip_ops },
@@ -4463,10 +4768,12 @@
 -	{ 0x8086, 0x0bed, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &cdv_chip_ops },
 -	{ 0x8086, 0x0bee, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &cdv_chip_ops },
 -	{ 0x8086, 0x0bef, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &cdv_chip_ops },
++	/* Tunnel Creek (Atom E6xx), another SoC with the same SGX535 (HW-TNC-002). */
++	{ 0x8086, 0x4108, PCI_ANY_ID, PCI_ANY_ID, 0, 0, (long) &tnc_chip_ops },
  	{ 0, }
  };
  MODULE_DEVICE_TABLE(pci, pciidlist);
-@@ -92,38 +95,20 @@
+@@ -92,38 +99,20 @@
   * Standard IOCTLs.
   */
  static const struct drm_ioctl_desc psb_ioctls[] = {
@@ -4517,7 +4824,7 @@
  static int psb_do_init(struct drm_device *dev)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-@@ -144,63 +129,134 @@
+@@ -144,63 +133,134 @@
  	    (stolen_gtt << PAGE_SHIFT) * 1024;
  
  	spin_lock_init(&dev_priv->irqmask_lock);
@@ -4688,7 +4995,7 @@
  	if (dev_priv->vdc_reg) {
  		iounmap(dev_priv->vdc_reg);
  		dev_priv->vdc_reg = NULL;
-@@ -209,10 +265,6 @@
+@@ -209,10 +269,6 @@
  		iounmap(dev_priv->sgx_reg);
  		dev_priv->sgx_reg = NULL;
  	}
@@ -4699,7 +5006,7 @@
  	pci_dev_put(dev_priv->aux_pdev);
  	pci_dev_put(dev_priv->lpc_pdev);
  
-@@ -220,6 +272,7 @@
+@@ -220,6 +276,7 @@
  	psb_intel_destroy_bios(dev);
  
  	gma_power_uninit(dev);
@@ -4707,7 +5014,7 @@
  }
  
  static void psb_device_release(void *data)
-@@ -229,6 +282,34 @@
+@@ -229,6 +286,34 @@
  	psb_driver_unload(dev);
  }
  
@@ -4742,7 +5049,7 @@
  static int psb_driver_load(struct drm_device *dev, unsigned long flags)
  {
  	struct pci_dev *pdev = to_pci_dev(dev->dev);
-@@ -238,20 +319,18 @@
+@@ -238,20 +323,18 @@
  	struct drm_connector_list_iter conn_iter;
  	struct drm_connector *connector;
  	struct gma_encoder *gma_encoder;
@@ -4764,7 +5071,24 @@
  
  	dev_priv->vdc_reg =
  	    ioremap(resource_start + PSB_VDC_OFFSET, PSB_VDC_SIZE);
-@@ -316,6 +395,7 @@
+@@ -269,6 +352,16 @@
+ 		dev_priv->aux_pdev =
+ 			pci_get_domain_bus_and_slot(domain, 0,
+ 						    PCI_DEVFN(3, 0));
++		/* HW-TNC-004: Tunnel Creek's second display function is device 3
++		 * only as 8086:8182 with its registers assigned. */
++		if (dev_priv->aux_pdev && IS_TNC(dev) &&
++		    (dev_priv->aux_pdev->vendor != PCI_VENDOR_ID_INTEL ||
++		     dev_priv->aux_pdev->device != 0x8182 ||
++		     !pci_resource_start(dev_priv->aux_pdev, PSB_AUX_RESOURCE) ||
++		     !pci_resource_len(dev_priv->aux_pdev, PSB_AUX_RESOURCE))) {
++			pci_dev_put(dev_priv->aux_pdev);
++			dev_priv->aux_pdev = NULL;
++		}
+ 
+ 		if (dev_priv->aux_pdev) {
+ 			resource_start = pci_resource_start(dev_priv->aux_pdev,
+@@ -316,6 +409,7 @@
  	ret = dev_priv->ops->chip_setup(dev);
  	if (ret)
  		goto out_err;
@@ -4772,7 +5096,7 @@
  
  	/* Init OSPM support */
  	gma_power_init(dev);
-@@ -331,35 +411,37 @@
+@@ -331,35 +425,40 @@
  	ret = psb_gtt_init(dev);
  	if (ret)
  		goto out_err;
@@ -4812,6 +5136,9 @@
 +	/* SGX identity gate: an unqualified core keeps its display unbound. */
 +	if (PSB_RSGX32(PSB_CR_CORE_ID) != 0x01130000U ||
 +	    PSB_RSGX32(PSB_CR_CORE_REVISION) != 0x00010201U) {
++		if (IS_TNC(dev)) /* HW-TNC-003: the words a Tunnel Creek core reads. */
++			drm_err(dev, "SGX core 0x%08x revision 0x%08x: not qualified\n",
++				PSB_RSGX32(PSB_CR_CORE_ID), PSB_RSGX32(PSB_CR_CORE_REVISION));
 +		ret = -EOPNOTSUPP;
 +		goto out_err;
 +	}
@@ -4826,7 +5153,7 @@
  
  	acpi_video_register();
  
-@@ -382,12 +464,26 @@
+@@ -382,12 +481,33 @@
  	PSB_WVDC32(0xFFFFFFFF, PSB_INT_MASK_R);
  	spin_unlock_irqrestore(&dev_priv->irqmask_lock, irqflags);
  
@@ -4849,16 +5176,29 @@
 +	ret = psb_modeset_init(dev);
 +	if (ret)
 +		goto out_err;
-+	/* Not fatal: the outputs work without a console. */
-+	ret = psb_fbdev_init(dev);
-+	if (ret)
-+		drm_warn(dev, "no fbdev console (%d)\n", ret);
++	/* Not fatal: the outputs work without a console. HW-TNC-005: fbdev
++	 * scans out of stolen memory, which an owned table lacks; what the
++	 * firmware left lit is turned off as fbdev's setup does, so nothing
++	 * fetches through the table outside the KMS state. */
++	if (!dev_priv->tnc_gtt_table) {
++		ret = psb_fbdev_init(dev);
++		if (ret)
++			drm_warn(dev, "no fbdev console (%d)\n", ret);
++	} else {
++		psb_intel_disable_unused(dev);
++	}
  	drm_kms_helper_poll_init(dev);
  
  	/* Only add backlight support if we have LVDS or MIPI output */
-@@ -398,18 +494,24 @@
- 		if (gma_encoder->type == INTEL_OUTPUT_LVDS ||
- 		    gma_encoder->type == INTEL_OUTPUT_MIPI) {
+@@ -395,21 +515,28 @@
+ 	drm_for_each_connector_iter(connector, &conn_iter) {
+ 		gma_encoder = gma_attached_encoder(connector);
+ 
+-		if (gma_encoder->type == INTEL_OUTPUT_LVDS ||
+-		    gma_encoder->type == INTEL_OUTPUT_MIPI) {
++		/* Tunnel Creek has no backlight hooks (HW-TNC-003). */
++		if ((gma_encoder->type == INTEL_OUTPUT_LVDS ||
++		     gma_encoder->type == INTEL_OUTPUT_MIPI) && dev_priv->ops->backlight_init) {
  			ret = gma_backlight_init(dev);
 -			if (ret == 0)
 +			if (ret == 0) {
@@ -4885,7 +5225,7 @@
  
  out_err:
  	psb_driver_unload(dev);
-@@ -422,22 +524,20 @@
+@@ -422,22 +549,20 @@
  	struct drm_device *dev;
  	int ret;
  
@@ -4921,7 +5261,7 @@
  	ret = pcim_enable_device(pdev);
  	if (ret)
  		return ret;
-@@ -454,20 +554,90 @@
+@@ -454,20 +579,90 @@
  		return ret;
  
  	ret = drm_dev_register(dev, ent->driver_data);
@@ -5015,7 +5355,7 @@
  
  static const struct file_operations psb_gem_fops = {
  	.owner = THIS_MODULE,
-@@ -480,9 +650,58 @@
+@@ -480,9 +675,58 @@
  	.read = drm_read,
  };
  
@@ -5076,7 +5416,7 @@
  
  	.num_ioctls = ARRAY_SIZE(psb_ioctls),
  
-@@ -502,20 +721,49 @@
+@@ -502,20 +746,49 @@
  	.id_table = pciidlist,
  	.probe = psb_pci_probe,
  	.remove = psb_pci_remove,
@@ -5153,15 +5493,17 @@
  
  #define DRIVER_MAJOR 1
  #define DRIVER_MINOR 0
-@@ -37,7 +42,6 @@
+@@ -37,7 +42,8 @@
  
  #define IS_PSB(drm) ((to_pci_dev((drm)->dev)->device & 0xfffe) == 0x8108)
  #define IS_MRST(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x4100)
 -#define IS_CDV(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x0be0)
++/* Tunnel Creek (Atom E6xx, HW-TNC-001 to HW-TNC-011): IS_MRST matches it too. */
++#define IS_TNC(drm) (to_pci_dev((drm)->dev)->device == 0x4108)
  
  /* Hardware offsets */
  #define PSB_VDC_OFFSET		 0x00000000
-@@ -56,6 +60,7 @@
+@@ -56,6 +62,7 @@
  /* PCI configuration */
  #define PSB_GMCH_CTRL		 0x52
  #define PSB_BSM			 0x5C
@@ -5169,7 +5511,7 @@
  #define _PSB_GMCH_ENABLED	 0x4
  #define PSB_PGETBL_CTL		 0x2020
  #define _PSB_PGETBL_ENABLED	 0x00000001
-@@ -193,7 +198,9 @@
+@@ -193,7 +200,9 @@
  #define KSEL_BYPASS_25 6
  #define KSEL_BYPASS_83_100 7
  
@@ -5179,7 +5521,7 @@
  
  struct opregion_header;
  struct opregion_acpi;
-@@ -202,12 +209,14 @@
+@@ -202,12 +211,14 @@
  
  struct psb_intel_opregion {
  	struct opregion_header *header;
@@ -5194,7 +5536,15 @@
  };
  
  struct sdvo_device_mapping {
-@@ -391,9 +400,6 @@
+@@ -223,6 +234,7 @@
+ struct intel_gmbus {
+ 	struct i2c_adapter adapter;
+ 	struct i2c_adapter *force_bit;
++	bool hw_only; /* never bit-banged, the STOP a cycle of its own (HW-TNC-008, -010) */
+ 	u32 reg0;
+ };
+ 
+@@ -391,9 +403,6 @@
  	const struct psb_ops *ops;
  	const struct psb_offset *regmap;
  
@@ -5204,7 +5554,7 @@
  	struct psb_gtt gtt;
  
  	/* GTT Memory manager */
-@@ -412,9 +418,9 @@
+@@ -412,9 +421,9 @@
  	struct mutex mmap_mutex;
  
  	struct psb_mmu_driver *mmu;
@@ -5215,7 +5565,7 @@
  	uint8_t __iomem *sgx_reg;
  	uint8_t __iomem *vdc_reg;
  	uint8_t __iomem *aux_reg; /* Auxillary vdc pipe regs */
-@@ -424,18 +430,73 @@
+@@ -424,18 +433,73 @@
  	/* Fencing / irq */
  	uint32_t vdc_irq_mask;
  	uint32_t pipestat[PSB_NUM_PIPE];
@@ -5289,7 +5639,7 @@
  	struct drm_crtc *pipe_to_crtc_mapping[PSB_NUM_PIPE];
  	uint32_t num_pipe;
  
-@@ -453,8 +514,6 @@
+@@ -453,8 +517,6 @@
  	struct intel_gmbus *gmbus;
  	uint8_t __iomem *gmbus_reg;
  
@@ -5298,7 +5648,7 @@
  	/* FIXME: The mappings should be parsed from bios but for now we can
  		  pretend there are no mappings available */
  	struct sdvo_device_mapping sdvo_mappings[2];
-@@ -473,15 +532,10 @@
+@@ -473,15 +535,10 @@
  	struct gma_i2c_chan *lvds_i2c_bus; /* FIXME: Remove this? */
  
  	/* Feature bits from the VBIOS */
@@ -5314,7 +5664,7 @@
  	u32 mipi_ctrl_display;
  
  	unsigned int core_freq;
-@@ -493,7 +547,7 @@
+@@ -493,7 +550,7 @@
  	struct oaktrail_gct_data gct_data;
  
  	/* Oaktrail HDMI state */
@@ -5323,7 +5673,7 @@
  
  	/* Register state */
  	struct psb_save_area regs;
-@@ -502,14 +556,19 @@
+@@ -502,14 +559,19 @@
  	struct work_struct hotplug_work;
  
  	/* LID-Switch */
@@ -5345,7 +5695,7 @@
  
  	/*
  	 * Used for modifying backlight from
-@@ -517,9 +576,15 @@
+@@ -517,9 +579,15 @@
  	 */
  	struct intel_scu_ipc_dev *scu;
  	struct backlight_device *backlight_device;
@@ -5361,11 +5711,10 @@
  	uint32_t blc_adj1;
  	uint32_t blc_adj2;
  
-@@ -534,21 +599,6 @@
- 
+@@ -535,20 +603,10 @@
  	u32 pipeconf[3];
  	u32 dspcntr[3];
--
+ 
 -	bool dplla_96mhz;	/* DPLL data from the VBT */
 -
 -	struct {
@@ -5380,10 +5729,14 @@
 -		struct edp_power_seq pps;
 -	} edp;
 -	uint8_t panel_type;
++	/* HW-TNC-005: the GTT table the driver owns, NULL while the firmware's
++	 * table is in use. */
++	struct page *tnc_gtt_table;
++	unsigned int tnc_gtt_order;
  };
  
  static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
-@@ -574,8 +624,6 @@
+@@ -574,8 +632,6 @@
  	/* Setup hooks */
  	int (*chip_setup)(struct drm_device *dev);
  	void (*chip_teardown)(struct drm_device *dev);
@@ -5392,7 +5745,7 @@
  
  	/* Display management hooks */
  	int (*output_init)(struct drm_device *dev);
-@@ -583,14 +631,17 @@
+@@ -583,14 +639,17 @@
  	void (*hotplug_enable)(struct drm_device *dev, bool on);
  	/* Power management hooks */
  	void (*init_pm)(struct drm_device *dev);
@@ -5412,7 +5765,7 @@
  
  	void (*lvds_bl_power)(struct drm_device *dev, bool on);
  
-@@ -603,14 +654,11 @@
+@@ -603,14 +662,11 @@
  	int i2c_bus;		/* I2C bus identifier for Moorestown */
  };
  
@@ -5429,15 +5782,30 @@
  
  /* backlight.c */
  int gma_backlight_init(struct drm_device *dev);
-@@ -621,6 +669,7 @@
+@@ -621,6 +677,9 @@
  
  /* oaktrail_crtc.c */
  extern const struct drm_crtc_helper_funcs oaktrail_helper_funcs;
 +int oaktrail_lvds_pll_clock(struct drm_device *dev, int target);
++void oaktrail_sdvo_pll(struct drm_crtc *crtc, int target, struct gma_clock_t *best);
++int oaktrail_panel_fitter_pipe(struct drm_device *dev);
  
  /* oaktrail_lvds.c */
  extern void oaktrail_lvds_init(struct drm_device *dev,
-@@ -734,4 +783,7 @@
+@@ -640,9 +699,12 @@
+ 
+ /* psb_device.c */
+ extern const struct psb_ops psb_chip_ops;
++void psb_init_pm(struct drm_device *dev);
++int psb_chip_sgx_power(struct drm_device *dev, bool on);
+ 
+ /* oaktrail_device.c */
+ extern const struct psb_ops oaktrail_chip_ops;
++extern const struct psb_offset oaktrail_regmap[2];
+ 
+ /* cdv_device.c */
+ extern const struct psb_ops cdv_chip_ops;
+@@ -734,4 +796,7 @@
  #define PSB_WMSVDX32(_val, _offs)	iowrite32(_val, dev_priv->msvdx_reg + (_offs))
  #define PSB_RMSVDX32(_offs)		ioread32(dev_priv->msvdx_reg + (_offs))
  
@@ -5465,20 +5833,24 @@
  #include "psb_intel_reg.h"
  
  #define INTEL_LIMIT_I9XX_SDVO_DAC   0
-@@ -86,71 +90,36 @@
- 	/* Must be on PIPE 1 for PSB */
+@@ -87,70 +91,35 @@
  	return 1;
  }
--
+ 
 -static int psb_intel_crtc_mode_set(struct drm_crtc *crtc,
 -			       struct drm_display_mode *mode,
 -			       struct drm_display_mode *adjusted_mode,
 -			       int x, int y,
 -			       struct drm_framebuffer *old_fb)
--{
++/* The PLL settings for ADJUSTED_MODE's clock times MULT (an SDVO link's pixel
++ * multiplier, else 1) within the pipe's limits. */
++static bool psb_intel_crtc_pll(struct drm_crtc *crtc,
++			       const struct drm_display_mode *adjusted_mode, int mult,
++			       struct gma_clock_t *clock)
+ {
 -	struct drm_device *dev = crtc->dev;
 -	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
--	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
+ 	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
 -	const struct drm_crtc_helper_funcs *crtc_funcs = crtc->helper_private;
 -	int pipe = gma_crtc->pipe;
 -	const struct psb_offset *map = &dev_priv->regmap[pipe];
@@ -5496,7 +5868,9 @@
 -		crtc_funcs->mode_set_base(crtc, x, y, old_fb);
 -		return 0;
 -	}
--
++	const int refclk = 96000;
++	const struct gma_limit_t *limit = gma_crtc->clock_funcs->limit(crtc, refclk);
+ 
 -	drm_connector_list_iter_begin(dev, &conn_iter);
 -	drm_for_each_connector_iter(connector, &conn_iter) {
 -		struct gma_encoder *gma_encoder = gma_attached_encoder(connector);
@@ -5520,18 +5894,9 @@
 -		break;
 -	}
 -	drm_connector_list_iter_end(&conn_iter);
- 
+-
 -	refclk = 96000;
-+/* The PLL settings for ADJUSTED_MODE's clock times MULT (an SDVO link's pixel
-+ * multiplier, else 1) within the pipe's limits. */
-+static bool psb_intel_crtc_pll(struct drm_crtc *crtc,
-+			       const struct drm_display_mode *adjusted_mode, int mult,
-+			       struct gma_clock_t *clock)
-+{
-+	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
-+	const int refclk = 96000;
-+	const struct gma_limit_t *limit = gma_crtc->clock_funcs->limit(crtc, refclk);
- 
+-
 -	limit = gma_crtc->clock_funcs->limit(crtc, refclk);
 +	return limit->find_pll(limit, crtc, adjusted_mode->clock * mult, refclk, clock);
 +}
@@ -5704,20 +6069,19 @@
  };
  
  const struct gma_clock_funcs psb_clock_funcs = {
-@@ -436,7 +474,11 @@
+@@ -436,6 +474,11 @@
  };
  
  /*
-- * Set the default value of cursor control and base register
 + * The CRTC's cursor memory: 4 stolen pages, the 64x64 ARGB image that
 + * gma_cursor_update copies each cursor image into.
 + * Poulsbo reads it at its physical address, Oak Trail at its GTT offset (stolen
 + * is mapped from load and resume). Without it no cursor shows: a loud
-+ * load-time error. Set the default value of cursor control and base register
++ * load-time error, except with a driver-owned GTT, which has no stolen memory.
+  * Set the default value of cursor control and base register
   * to zero. This is a workaround for h/w defect on Oaktrail
   */
- static void psb_intel_cursor_init(struct drm_device *dev,
-@@ -447,32 +489,29 @@
+@@ -447,32 +490,31 @@
  	u32 base[3] = { CURABASE, CURBBASE, CURCBASE };
  	struct psb_gem_object *cursor_pobj;
  
@@ -5738,8 +6102,10 @@
 +	cursor_pobj = psb_gem_create(dev, 4 * PAGE_SIZE, "cursor", true, PAGE_SIZE);
 +	if (IS_ERR(cursor_pobj)) {
  		gma_crtc->cursor_pobj = NULL;
-+		drm_err(dev, "pipe %d: no cursor memory (%d)\n", gma_crtc->pipe,
-+			POULSBACK_ERRSITE((int)PTR_ERR(cursor_pobj)));
++		/* HW-TNC-005: a driver-owned GTT has no stolen memory for it. */
++		if (!dev_priv->tnc_gtt_table)
++			drm_err(dev, "pipe %d: no cursor memory (%d)\n", gma_crtc->pipe,
++				POULSBACK_ERRSITE((int)PTR_ERR(cursor_pobj)));
 +	} else {
 +		gma_crtc->cursor_pobj = cursor_pobj;
 +		gma_crtc->cursor_addr = cursor_pobj->offset;
@@ -5758,12 +6124,12 @@
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
  	struct gma_crtc *gma_crtc;
-+	struct drm_plane *primary, *cursor;
 -	int i;
++	struct drm_plane *primary, *cursor;
  
  	/* We allocate a extra array of drm_connector pointers
  	 * for fbdev after the crtc */
-@@ -480,28 +519,33 @@
+@@ -480,28 +522,33 @@
  			(INTELFB_CONN_LIMIT * sizeof(struct drm_connector *)),
  			GFP_KERNEL);
  	if (gma_crtc == NULL)
@@ -5803,7 +6169,7 @@
  	gma_crtc->mode_dev = mode_dev;
  	gma_crtc->cursor_addr = 0;
  
-@@ -520,6 +564,13 @@
+@@ -520,6 +567,13 @@
  
  	/* Set to true so that the pipe is forced off on initial config. */
  	gma_crtc->active = true;
@@ -6662,7 +7028,29 @@
  
  	/* Input timings for adjusted_mode */
  	struct psb_intel_sdvo_dtd input_dtd;
-@@ -564,15 +565,7 @@
+@@ -233,6 +234,12 @@
+ 	int i, j;
+ 	int need_aux = IS_MRST(dev) ? 1 : 0;
+ 
++	/* HW-TNC-009: one port, on the second display function alone. */
++	if (IS_TNC(dev)) {
++		REG_WRITE_AUX(SDVOB, val);
++		REG_READ_AUX(SDVOB);
++		return;
++	}
+ 	for (j = 0; j <= need_aux; j++) {
+ 		if (psb_intel_sdvo->sdvo_reg == SDVOB)
+ 			cval = REG_READ_WITH_AUX(SDVOC, j);
+@@ -497,6 +504,8 @@
+ 		DRM_DEBUG_KMS("I2c transfer returned %d/%d\n", ret, i+3);
+ 		return false;
+ 	}
++	if (cmd == SDVO_CMD_SET_CONTROL_BUS_SWITCH) /* its caller reads no answer */
++		DRM_DEBUG_KMS("%s: bus switch status %u\n", SDVO_NAME(psb_intel_sdvo), status);
+ 
+ 	return true;
+ }
+@@ -564,15 +573,7 @@
  	return false;
  }
  
@@ -6679,7 +7067,7 @@
  
  static bool psb_intel_sdvo_set_control_bus_switch(struct psb_intel_sdvo *psb_intel_sdvo,
  					      u8 ddc_bus)
-@@ -973,13 +966,10 @@
+@@ -973,13 +974,10 @@
  							     adjusted_mode);
  	}
  
@@ -6697,7 +7085,7 @@
  	return true;
  }
  
-@@ -1051,7 +1041,7 @@
+@@ -1051,7 +1049,7 @@
  
  	(void) psb_intel_sdvo_set_input_timing(psb_intel_sdvo, &input_dtd);
  
@@ -6706,7 +7094,18 @@
  	default:
  	case 1: rate = SDVO_CLOCK_RATE_MULT_1X; break;
  	case 2: rate = SDVO_CLOCK_RATE_MULT_2X; break;
-@@ -1233,16 +1223,6 @@
+@@ -1087,6 +1085,10 @@
+ 
+ 	if (input_dtd.part2.sdvo_flags & SDVO_NEED_TO_STALL)
+ 		sdvox |= SDVO_STALL_SELECT;
++	/* HW-TNC-009: the port word this chip's firmware runs the link with;
++	 * the link's stall count is set up with its analog part. */
++	if (IS_TNC(dev))
++		sdvox = SDVO_PIPE_B_SELECT | SDVO_STALL_SELECT | SDVO_BORDER_ENABLE;
+ 	psb_intel_sdvo_write_sdvox(psb_intel_sdvo, sdvox);
+ }
+ 
+@@ -1233,16 +1235,6 @@
  	return drm_get_edid(connector, &sdvo->ddc);
  }
  
@@ -6723,7 +7122,7 @@
  static enum drm_connector_status
  psb_intel_sdvo_hdmi_sink_detect(struct drm_connector *connector)
  {
-@@ -1273,13 +1253,6 @@
+@@ -1273,13 +1265,6 @@
  			psb_intel_sdvo->ddc_bus = saved_ddc;
  	}
  
@@ -6737,7 +7136,7 @@
  	status = connector_status_unknown;
  	if (edid != NULL) {
  		/* DDC bus is shared, match EDID to connector type */
-@@ -1304,7 +1277,7 @@
+@@ -1304,7 +1289,7 @@
  }
  
  static enum drm_connector_status
@@ -6746,7 +7145,7 @@
  {
  	uint16_t response;
  	struct psb_intel_sdvo *psb_intel_sdvo = intel_attached_sdvo(connector);
-@@ -1315,10 +1288,11 @@
+@@ -1315,10 +1300,11 @@
  				  SDVO_CMD_GET_ATTACHED_DISPLAYS, NULL, 0))
  		return connector_status_unknown;
  
@@ -6760,7 +7159,7 @@
  
  	if (!psb_intel_sdvo_read_response(psb_intel_sdvo, &response, 2))
  		return connector_status_unknown;
-@@ -1339,13 +1313,16 @@
+@@ -1339,13 +1325,16 @@
  		ret = connector_status_disconnected;
  	else if (IS_TMDS(psb_intel_sdvo_connector))
  		ret = psb_intel_sdvo_hdmi_sink_detect(connector);
@@ -6779,7 +7178,7 @@
  		if (edid != NULL) {
  			if (edid->input & DRM_EDID_INPUT_DIGITAL)
  				ret = connector_status_disconnected;
-@@ -1379,16 +1356,6 @@
+@@ -1379,16 +1368,6 @@
  
  	/* set the bus switch and get the modes */
  	edid = psb_intel_sdvo_get_edid(connector);
@@ -6796,7 +7195,7 @@
  	if (edid != NULL) {
  		struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
  		bool monitor_is_digital = !!(edid->input & DRM_EDID_INPUT_DIGITAL);
-@@ -1546,7 +1513,19 @@
+@@ -1546,7 +1525,19 @@
  
  }
  
@@ -6817,7 +7216,7 @@
  {
  	struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
  
-@@ -1560,6 +1539,17 @@
+@@ -1560,6 +1551,17 @@
  	return !list_empty(&connector->probed_modes);
  }
  
@@ -6835,7 +7234,7 @@
  static void psb_intel_sdvo_destroy(struct drm_connector *connector)
  {
  	struct gma_connector *gma_connector = to_gma_connector(connector);
-@@ -1585,7 +1575,7 @@
+@@ -1585,7 +1587,7 @@
  }
  
  static int
@@ -6844,7 +7243,7 @@
  			struct drm_property *property,
  			uint64_t val)
  {
-@@ -1594,11 +1584,13 @@
+@@ -1594,11 +1596,13 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(connector->dev);
  	uint16_t temp_value;
  	uint8_t cmd;
@@ -6862,7 +7261,7 @@
  
  	if (property == dev_priv->force_audio_property) {
  		int i = val;
-@@ -1634,7 +1626,7 @@
+@@ -1634,7 +1638,7 @@
  		if (psb_intel_sdvo_connector->cur_##name == temp_value) return 0; \
  		if (psb_intel_sdvo_connector->max_##name < temp_value) return -EINVAL; \
  		cmd = SDVO_CMD_SET_##NAME; \
@@ -6871,7 +7270,7 @@
  		goto set_value; \
  	}
  
-@@ -1651,51 +1643,43 @@
+@@ -1651,51 +1655,43 @@
  	} else if (IS_TV_OR_LVDS(psb_intel_sdvo_connector)) {
  		temp_value = val;
  		if (psb_intel_sdvo_connector->left == property) {
@@ -6939,7 +7338,7 @@
  			cmd = SDVO_CMD_SET_OVERSCAN_V;
  			goto set_value;
  		}
-@@ -1719,19 +1703,36 @@
+@@ -1719,19 +1715,36 @@
  set_value:
  	if (!psb_intel_sdvo_set_value(psb_intel_sdvo, cmd, &temp_value, 2))
  		return -EIO;
@@ -6982,7 +7381,7 @@
  static void psb_intel_sdvo_save(struct drm_connector *connector)
  {
  	struct drm_device *dev = connector->dev;
-@@ -1741,7 +1742,7 @@
+@@ -1741,7 +1754,7 @@
  	sdvo->saveSDVO = REG_READ(sdvo->sdvo_reg);
  }
  
@@ -6991,7 +7390,7 @@
  {
  	struct drm_device *dev = connector->dev;
  	struct drm_encoder *encoder = &gma_attached_encoder(connector)->base;
-@@ -1750,11 +1751,16 @@
+@@ -1750,11 +1763,16 @@
  
  	REG_WRITE(sdvo->sdvo_reg, sdvo->saveSDVO);
  
@@ -7013,7 +7412,7 @@
  }
  
  static const struct drm_encoder_helper_funcs psb_intel_sdvo_helper_funcs = {
-@@ -1765,18 +1771,61 @@
+@@ -1765,18 +1783,61 @@
  	.commit = gma_encoder_commit,
  };
  
@@ -7076,7 +7475,19 @@
  };
  
  static void psb_intel_sdvo_enc_destroy(struct drm_encoder *encoder)
-@@ -1951,6 +2000,7 @@
+@@ -1882,6 +1943,11 @@
+ 		speed = mapping->i2c_speed;
+ 	}
+ 
++	/* HW-TNC-008: the hardware GMBUS at its default rate, never the pins. */
++	if (IS_TNC(&dev_priv->dev)) {
++		sdvo->i2c = &dev_priv->gmbus[GMBUS_PORT_DPB].adapter;
++		return;
++	}
+ 	if (pin < GMBUS_NUM_PORTS) {
+ 		sdvo->i2c = &dev_priv->gmbus[pin].adapter;
+ 		gma_intel_gmbus_set_speed(sdvo->i2c, speed);
+@@ -1951,6 +2017,7 @@
  
  	connector->base.save = psb_intel_sdvo_save;
  	connector->base.restore = psb_intel_sdvo_restore;
@@ -7084,7 +7495,7 @@
  
  	gma_connector_attach_encoder(&connector->base, &encoder->base);
  }
-@@ -2059,7 +2109,9 @@
+@@ -2059,7 +2126,9 @@
  
  	intel_connector = &psb_intel_sdvo_connector->base;
  	connector = &intel_connector->base;
@@ -7095,7 +7506,7 @@
  	encoder->encoder_type = DRM_MODE_ENCODER_DAC;
  	connector->connector_type = DRM_MODE_CONNECTOR_VGA;
  
-@@ -2402,16 +2454,23 @@
+@@ -2402,16 +2471,23 @@
  {
  	struct psb_intel_sdvo *sdvo = adapter->algo_data;
  
@@ -7124,7 +7535,16 @@
  }
  
  static const struct i2c_algorithm psb_intel_sdvo_ddc_proxy = {
-@@ -2436,6 +2495,7 @@
+@@ -2428,6 +2504,8 @@
+ 	snprintf(sdvo->ddc.name, I2C_NAME_SIZE, "SDVO DDC proxy");
+ 	sdvo->ddc.dev.parent = dev->dev;
+ 	sdvo->ddc.algo_data = sdvo;
++	/* The proxy hands its messages to the port past the I2C core's check of the port's limits. */
++	sdvo->ddc.quirks = sdvo->i2c->quirks;
+ 	sdvo->ddc.algo = &psb_intel_sdvo_ddc_proxy;
+ 
+ 	return i2c_add_adapter(&sdvo->ddc) == 0;
+@@ -2436,6 +2514,7 @@
  bool psb_intel_sdvo_init(struct drm_device *dev, int sdvo_reg)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
@@ -7132,7 +7552,7 @@
  	struct gma_encoder *gma_encoder;
  	struct psb_intel_sdvo *psb_intel_sdvo;
  	int i;
-@@ -2447,16 +2507,19 @@
+@@ -2447,16 +2526,19 @@
  	psb_intel_sdvo->sdvo_reg = sdvo_reg;
  	psb_intel_sdvo->slave_addr = psb_intel_sdvo_get_slave_addr(dev, sdvo_reg) >> 1;
  	psb_intel_sdvo_select_i2c_bus(dev_priv, psb_intel_sdvo, sdvo_reg);
@@ -7158,7 +7578,7 @@
  
  	/* Read the regs to test if we can talk to the device */
  	for (i = 0; i < 0x40; i++) {
-@@ -2517,9 +2580,12 @@
+@@ -2517,9 +2599,12 @@
  	return true;
  
  err:

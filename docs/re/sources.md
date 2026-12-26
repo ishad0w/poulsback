@@ -51,7 +51,7 @@ matching Poulsbo captures.
 
 | Source | Licence | Use |
 | --- | --- | --- |
-| Linux gma500 (the pinned kernel release) | GPL-2.0-only; some files MIT-style | Platform, display, GTT and interrupt code; the base of the integration patch; `poulsback_hdmi.c` follows parts of `oaktrail_hdmi.c`, `poulsback_display_gate.c` and `poulsback_sleep.c` follow `power.c`, `poulsback_atomic.c` follows `psb_intel_display.c` and `gma_display.c`, `poulsback_lvds.c` follows `psb_intel_lvds.c`, `poulsback_acpi_backlight.c` follows `backlight.c`, `poulsback_lid.c` follows `psb_lid.c`, `poulsback_connector.c` follows `gma_display.c`, `poulsback_irq.c` follows `psb_irq.c`, `poulsback_gem_object.c` follows `gem.c`, `poulsback_engine_power.c` follows `psb_drv.c` and `poulsback_chip_power.c` follows `oaktrail_device.c` ([notices](../../NOTICES.md#source-and-build-boundaries)) |
+| Linux gma500 (the pinned kernel release) | GPL-2.0-only; some files MIT-style | Platform, display, GTT and interrupt code; the base of the integration patch; `poulsback_hdmi.c` follows parts of `oaktrail_hdmi.c`, `poulsback_display_gate.c` and `poulsback_sleep.c` follow `power.c`, `poulsback_atomic.c` follows `psb_intel_display.c` and `gma_display.c`, `poulsback_lvds.c` follows `psb_intel_lvds.c`, `poulsback_acpi_backlight.c` follows `backlight.c`, `poulsback_lid.c` follows `psb_lid.c`, `poulsback_connector.c` follows `gma_display.c`, `poulsback_irq.c` follows `psb_irq.c`, `poulsback_gem_object.c` follows `gem.c`, `poulsback_engine_power.c` follows `psb_drv.c`, `poulsback_chip_power.c` follows `oaktrail_device.c` and `poulsback_tunnel_creek.c` follows `oaktrail_crtc.c`, `oaktrail_device.c` and `gtt.c` ([notices](../../NOTICES.md#source-and-build-boundaries)) |
 | Mesa (the pinned release) | MIT, with per-file notices | Gallium state and state-tracker transforms; the host tree of the driver overlay |
 | X.Org server and xf86-video-modesetting, XLibre, Xwayland | MIT and X11-style | DDX interfaces, DRI3 and Present behaviour; `poulsback_display.c` follows parts of `drmmode_display.c` ([notices](../../NOTICES.md#source-and-build-boundaries)) |
 | libva and GStreamer's VA-API elements | MIT (libva); LGPL-2.1-or-later (GStreamer) | The VA-API interface and how applications call it |
@@ -83,7 +83,7 @@ Versions this reference cites, their form and how they were used:
 | --- | --- | --- |
 | [Linux EMGD 1.8](#linux-emgd-18) Build 2032 | Ubuntu 11.04 packages: the `emgd-dkms` kernel source (MIT, some files dual MIT/GPL) and the `xorg-emgd` userspace binaries (proprietary, Intel licence) | Source reading of the kernel module; reverse engineering of the userspace binaries; runtime traces of the installed stack on the project's Poulsbo boards (the captured observations the findings cite) |
 | EMGD 1.13 (build 3320) | Kernel DRM source tree, MIT | Source reading: the overlay's register words for Poulsbo and Tunnel Creek ([HW-OVL-002](register.md#hw-ovl-002), [HW-OVL-003](register.md#hw-ovl-003)) and the display FIFO split and arbitration settings |
-| EMGD 1.18 (3398) | Kernel source and headers, as preserved from Intel's release (MIT, some files dual MIT/GPL) | Source reading: MSVDX command registers ([findings](findings/msvdx-command-registers.md)) and device-memory mapping |
+| EMGD 1.18 (3398) | Kernel source and headers, as preserved from Intel's release (MIT, some files dual MIT/GPL) | Source reading: MSVDX command registers ([findings](findings/msvdx-command-registers.md)), device-memory mapping and Tunnel Creek's chip setup ([HW-TNC-001](register.md#hw-tnc-001) to [HW-TNC-009](register.md#hw-tnc-009)) and its decoder ([HW-TNC-011](register.md#hw-tnc-011)) |
 | [Windows EMGD 3398](#windows-emgd-3398), `8.14.1100.2208` and XP `1.14.0.2443` | Closed driver packages (proprietary, Intel licence) | Static analysis and comparison; we did not run the drivers. The MSVDX firmware embedded in the 3398 and 2208 kernel components was analysed and ran under Poulsback for comparison ([vendor MSVDX firmware](#vendor-msvdx-firmware)) |
 
 Facts from every version are expressed in the project's own code and text and attributed; to our
@@ -314,9 +314,10 @@ Some files follow parts of open MIT-licensed code and keep its notice:
 (`backlight.c`), `kernel/display/poulsback_lid.c` (`psb_lid.c`),
 `kernel/display/poulsback_connector.c` (`gma_display.c`), `kernel/integration/poulsback_irq.c`
 (`psb_irq.c`), `kernel/gem/poulsback_gem_object.c` (`gem.c`),
-`kernel/integration/poulsback_engine_power.c` (`psb_drv.c`) and
-`kernel/integration/poulsback_chip_power.c` (`oaktrail_device.c`), each with its header, follow the
-Linux gma500 files named beside them, keep their notices and stay GPL-2.0-only.
+`kernel/integration/poulsback_engine_power.c` (`psb_drv.c`),
+`kernel/integration/poulsback_chip_power.c` (`oaktrail_device.c`) and
+`kernel/integration/poulsback_tunnel_creek.c` (`oaktrail_crtc.c`, `oaktrail_device.c`, `gtt.c`), each
+with its header, follow the Linux gma500 files named beside them, keep their notices and stay GPL-2.0-only.
 
 Source attribution and applicable notices remain with their materials. See
 [licensing and source notices](../../NOTICES.md#authorship-and-redistribution).

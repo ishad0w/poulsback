@@ -25,9 +25,9 @@ static inline u32 gma_pipestat(int pipe)
 	BUG();
 }
 
-/* The IIR bit that carries a pipe's vblank. Oak Trail routes pipe B's
- * PIPEBSTAT through the pipe event bit 4; the VSYNC bit 5 does not rise with
- * its HDMI output on (HW-GMA600-013). */
+/* The IIR bit that carries a pipe's vblank. Oak Trail and Tunnel Creek route
+ * pipe B's PIPEBSTAT through the pipe event bit 4; the VSYNC bit 5 does not
+ * rise with its output on (HW-GMA600-013, HW-TNC-009). */
 static inline u32 gma_vblank_flag(struct drm_device *dev, unsigned int pipe)
 {
 	if (pipe == 0)

@@ -479,7 +479,7 @@ job) and is idempotent. It runs under the engine IRQ lock, inside
 `engine_deinit_writes` before the writes that turn `EVENT_PDS_ENABLE`, the event PDS
 registers and `USE_CODE_BASE15` off, and in a recovery.
 
-- **Idle power-down** (GMA 600; [engine](../internals/kernel/engine.md#idle-power-down)):
+- **Idle power-down** (Oak Trail; [engine](../internals/kernel/engine.md#idle-power-down)):
   `engine_power_work` takes the idle readout and the deinit writes in one IRQ-lock
   section and refuses while a USSE task slot is busy or a ring command is pending.
   The wake powers the island on and runs `engine_program`, which restores

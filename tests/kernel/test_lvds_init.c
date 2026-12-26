@@ -12,7 +12,9 @@
  * destroy deletes and frees as a gma_i2c_chan; only the GPIO DDC bus the init
  * created does; every panel mode it finds is rounded to the PLL's clock.
  * After either init the unload's psb_intel_destroy_bios and the destroys of the
- * encoder and the connector free everything allocated, once. */
+ * encoder and the connector free everything allocated, once.
+ * On Tunnel Creek (HW-TNC-002) the init never looks adapter 1 up: the panel's
+ * EDID comes from the GPIO bus alone. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -37,6 +39,8 @@ typedef unsigned int u32;
 #define INTEL_OUTPUT_LVDS 4
 #define SubPixelHorizontalRGB 1
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+static bool model_tnc;
+#define IS_TNC(d) ((void)(d), model_tnc)
 #define dev_err(d, ...) ((void)(d))
 #define dev_printk(l, d, ...) ((void)(d))
 #define DRM_DEBUG_KMS(...) ((void)0)
@@ -260,10 +264,11 @@ static const int oaktrail_lvds_helper_funcs;
  * each lookup) and the panel's EDID on it or on the GPIO bus. */
 static struct i2c_adapter foreign;
 static bool foreign_present, edid_on_foreign, edid_on_gpio, gpio_bus_fails, config_mode;
-static int foreign_refs;
+static int foreign_refs, foreign_lookups;
 static struct i2c_adapter *i2c_get_adapter(int nr)
 {
     assert(nr == 1);
+    foreign_lookups++;
     if (!foreign_present)
         return NULL;
     foreign_refs++;
@@ -474,6 +479,25 @@ int main(void)
         assert(clocked_mode == mode_dev->panel_fixed_mode);
         assert(last_connector->ddc == (cases[i].ddc_gpio ? &chans[0].base : NULL));
         /* The connector's destroy deletes only the init's own GPIO bus. */
+        teardown(&dev, true);
+        assert(foreign_refs == 0);
+    }
+    /* Tunnel Creek: adapter 1 present with an EDID, never looked up; the GPIO bus's EDID. */
+    {
+        memset(chans, 0, sizeof(chans));
+        chan_count = live_chans = foreign_refs = foreign_lookups = 0;
+        mode_dev->panel_fixed_mode = NULL;
+        last_connector = NULL;
+        clocked_mode = NULL;
+        model_tnc = true;
+        psb.lpc_gpio_base = 0x1000;
+        foreign_present = edid_on_foreign = edid_on_gpio = true;
+        gpio_bus_fails = config_mode = false;
+        oaktrail_lvds_init(&dev, mode_dev);
+        model_tnc = false;
+        assert(!dev.mode_config.mutex.locked && !foreign_lookups && !foreign_refs);
+        assert(mode_dev->panel_fixed_mode && last_connector &&
+               last_connector->ddc == &chans[0].base);
         teardown(&dev, true);
         assert(foreign_refs == 0);
     }

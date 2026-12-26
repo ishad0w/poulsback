@@ -362,3 +362,31 @@ License: MIT-next-paragraph
  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
+
+Files: kernel/integration/poulsback_tunnel_creek.c
+Copyright: 2007-2011, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's oaktrail_crtc.c,
+ oaktrail_device.c and gtt.c and keeps their notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/integration/poulsback_tunnel_creek.h
+Copyright: 2007-2011, Intel Corporation.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's oaktrail_crtc.c,
+ oaktrail_device.c and gtt.c and keeps their notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.

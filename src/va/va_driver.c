@@ -27,7 +27,7 @@ struct stride_bucket {
     uint32_t bit;
 };
 
-/* No 1280 bucket, although the GMA 600 kernel offers ROW_STRIDE mode 2: at that stride its decoder
+/* No 1280 bucket, although Oak Trail's kernel offers ROW_STRIDE mode 2: at that stride its decoder
  * predicts the last macroblock column of an MBAFF picture wrongly (HW-MSVDX-009). */
 static const struct stride_bucket stride_buckets[] = {
     {512u, 4u, POULSBACK_VIDEO_STRIDE_512},

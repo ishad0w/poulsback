@@ -114,7 +114,8 @@ The path accepts deep suspend (S3) and [hibernation](#hibernation) on:
   and 8 MiB of stolen memory, table included, at a multiple of 1 MiB.
 
 An Oak Trail board without the ports keeps its islands as the firmware left them and refuses
-system sleep; one with another memory layout only refuses system sleep. The load logs why.
+system sleep; one with another memory layout only refuses system sleep. The load logs why. Tunnel Creek
+(`8086:4108`) always refuses it.
 
 On a board without an LVDS panel, the sleep skips the panel sequence and the backlight; a pipe A the
 firmware lit is stopped as on the Q550 and stays off after resume, which restores only the display
@@ -139,7 +140,7 @@ cases refuse is unchanged by the reporting.
 | Reason | Refused when | dmesg (`poulsback`) |
 | --- | --- | --- |
 | `s2idle`, `state` | The target is not deep suspend (`mem_sleep` selects s2idle, or another state) | `System sleep refused (s2idle): only deep sleep (S3, mem_sleep "deep") and hibernation are supported` |
-| `board` | An Oak Trail board whose power ports were not read at load, or with another memory layout | `System sleep refused (board): this Oak Trail board's power ports or memory layout do not allow it (see the load's log)` |
+| `board` | An Oak Trail board whose power ports were not read at load, or with another memory layout, or a Tunnel Creek board | `System sleep refused (board): the driver does not support it on this board (on Oak Trail the load's log says why)` |
 | `held` | The SGX source is unbound or lost, GEM objects are retained after a HOLD (before or after the display park), or the park found a held display owner | `System sleep refused (held): the GPU was lost or keeps resources after an earlier error; a reboot restores sleep` |
 | `display` | A display power island is in an unknown state, before or after the park | `System sleep refused (display): ...` |
 | `engine` | The engine is down or in HOLD, or its [drain](engine.md#teardown) stopped making progress (which puts it in HOLD); healthy jobs still running at the drain's 10 s limit are transient (`System sleep refused (busy): the GPU still has jobs to finish`) | `System sleep refused (engine): ...` |

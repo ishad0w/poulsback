@@ -298,7 +298,7 @@ without a held owner; it preserves the bit on a held pipe. See [the display debu
 
 The video decoder (MSVDX) logs these notes:
 
-- With the `0x20` debug bit set, a successful Lincroft VDC clock-gating change can log
+- With the `0x20` debug bit set, a successful Lincroft or Tunnel Creek VDC clock-gating change can log
   `MSVDX VDC clock gating`. Warnings with that prefix for skipped, unreadable or
   unlatched access are emitted regardless of the bit.
 - With the `0x20` debug bit set, on the

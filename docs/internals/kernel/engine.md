@@ -62,7 +62,7 @@ readiness before interrupt removal and mailbox drain.
 Before the probe's reset, every load programs the SGX clocks, whatever the BIOS or an
 earlier unload left:
 
-1. `CLKGATECTLOVR` ← 0, on Poulsbo only; on Oak Trail it keeps the firmware's value;
+1. `CLKGATECTLOVR` ← 0, on Poulsbo and Tunnel Creek; on Oak Trail it keeps the firmware's value;
 2. `CLKGATECTL` ← `0x00111111` (every unit's clock on).
 
 ### Idle power-down
@@ -73,7 +73,7 @@ The module parameter `gpu_idle_off_ms` sets the delay after the last job:
 
 | Value | Effect |
 | --- | --- |
-| -1 (default) | 1000 ms on Oak Trail, where the island can be cut; never on Poulsbo, which has no island the driver can cut; stopping only the clocks there is not measured (a delay set there does nothing, and the kernel log says so once per value) |
+| -1 (default) | 1000 ms on Oak Trail, where the island can be cut; never on Poulsbo and Tunnel Creek, which have no island the driver can cut; stopping only the clocks there is not measured (a delay set there does nothing, and the kernel log says so once per value) |
 | 0 | Never powers the SGX down, for the most performance |
 | Above 0 | On Oak Trail the delay in ms; a value below 100 acts as 100 |
 

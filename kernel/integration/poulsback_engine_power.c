@@ -162,8 +162,8 @@ int psb_sgx_restore(struct drm_device *dev)
 /* The engine's idle power-down (docs/internals/kernel/engine.md), after its
  * power-down writes or before it programs again. Off masks the SGX
  * interrupt, waits out a handler in flight, then lets the chip cut the
- * graphics island (Oak Trail with its APM port; Poulsbo has none, and its
- * idle power-down never runs). On restores the
+ * graphics island (Oak Trail with its APM port; Poulsbo and
+ * Tunnel Creek have none, and their idle power-down never runs). On restores the
  * island, the clock gating and the state probe established (BIF, reset,
  * requester bases, context 0) and unmasks the interrupt. */
 int psb_sgx_power(struct drm_device *dev, bool on)

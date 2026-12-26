@@ -94,7 +94,7 @@ executor's directory-cache invalidation. The
 
 The project sets PTE bit 4 for Event data master (EDM) protection on
 the microkernel's snooped data pages; its code pages carry no protection.
-The program runs so on both chips. On one Poulsbo machine, a 2D write to
+The program runs so on every chip. On one Poulsbo machine, a 2D write to
 the protected scratch page reported BIF interrupt status `0x4` and the page
 address, and left the word unchanged. The next reset recovered.
 Other requesters need their own evidence.

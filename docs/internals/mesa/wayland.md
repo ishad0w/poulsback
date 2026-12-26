@@ -62,7 +62,7 @@ TEST_ONLY commits check the plane without mapping anything.
 Compositors differ in whether they use the plane:
 
 - wlroots 0.15 (Debian 12's sway and labwc) ignores overlay planes.
-- Weston 10 offloads dma-buf views to them. VA video under Weston shows there on both chips
+- Weston 10 offloads dma-buf views to them. VA video under Weston shows there on Poulsbo and Oak Trail
   ([zero-copy on Wayland](../video/va-driver.md#zero-copy-playback-on-wayland)).
 - Weston 16 can also show a scaled fullscreen EGL window through the overlay on Poulsbo: on the
   primary plane scaled, which the overlay shows ([a primary plane's scaled

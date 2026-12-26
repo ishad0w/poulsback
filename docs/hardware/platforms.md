@@ -8,14 +8,14 @@ The [SGX535 platforms](#sgx535-platforms) table lists the PCI identities, and
 
 ## SGX535 platforms
 
-Every listed platform carries an SGX535 core. The driver binds the first two;
-the others have no PCI match in it.
+Every listed platform carries an SGX535 core. The driver binds the first three, Tunnel Creek with
+its own setup ([Tunnel Creek](#tunnel-creek)); the CE4100 has no PCI match in it.
 
 | Platform | Graphics | GPU PCI identity | Status |
 | --- | --- | --- | --- |
 | Poulsbo SCH (US15W/US15X, US15L/UL11L) with Atom Z5xx | GMA 500 | `8086:8108`, `8086:8109` | Supported; `8109` has no project device result |
 | Moorestown and Oak Trail, Atom Z6xx | GMA 600 | `8086:4100`–`4107` | Supported; device results on `4102` |
-| Tunnel Creek, Atom E6xx | GMA 600 | `8086:4108` | Not supported yet |
+| Tunnel Creek, Atom E6xx | GMA 600 | `8086:4108` | Experimental: device results on one board, with Linux 6.1 |
 | Atom CE4100 | GMA 500 | `8086:2e5b` | Not supported |
 
 Cedar Trail (Atom N2000/D2000, GMA 3600/3650) has a PowerVR SGX545, not an SGX535; the stock
@@ -23,7 +23,8 @@ gma500 driver handles its display, and Poulsback does not support it.
 
 ## Graphics identity
 
-The table below gives the chipset-level identities for Poulsbo and Oak Trail. Board subsystem IDs,
+The table below gives the chipset-level identities for Poulsbo and Oak Trail; Tunnel Creek's are
+[in its own section](#tunnel-creek). Board subsystem IDs,
 firmware versions and fuse words live on each machine's page in [Devices](../devices/index.md).
 
 | Field | Poulsbo (GMA 500) | Oak Trail (GMA 600) |
@@ -183,6 +184,121 @@ follows unbind's custody rules and returns the video islands powered, unless the
 had both off at load. See
 [HDMI and panel behavior](display.md).
 
+## Tunnel Creek
+
+Tunnel Creek (Atom E6xx, GPU `8086:4108`) pairs the SGX535 with Oak Trail's display block, but its
+GTT, clocks, power and second display function differ. The driver binds `4108` with its own chip
+setup (`kernel/integration/poulsback_tunnel_creek.c`; [sources](../re/sources.md)). What it writes on
+a shared path is gated on `4108`; Poulsbo and Oak Trail keep their register sequences.
+
+The driver has run on one Tunnel Creek board, with Linux 6.1, an SDVO-to-HDMI receiver and no LVDS
+panel: the SGX, the HDMI output and the video decoder work there. The driver-owned GTT (HW-TNC-005)
+and the LVDS port (HW-TNC-006) are checked on host models only: that board's firmware sets a GTT of
+its own.
+
+<a id="hw-tnc-001"></a>**HW-TNC-001, unset GTT.** Tunnel Creek firmware may leave the GTT unset:
+`PGETBL_CTL` reads 0, so the table root would be physical address 0. The driver never enables or
+writes a table rooted there, which would be low RAM; it builds its own (HW-TNC-005).
+
+<a id="hw-tnc-002"></a>**HW-TNC-002, two display functions.** `4108` holds both pipes, their planes
+and palettes, the integrated LVDS port and VGA. The second function, `8086:8182` (PCI device 3),
+holds the SDVO port, pipe B's PLL, a second copy of pipe B's timings and pipe word, and the GMBUS. The
+LVDS panel's DDC is not on the GMBUS but on the LPC bridge's GPIO pair (GPIOSUS 3 clock, 4 data), as on
+Oak Trail. The driver reads the LVDS EDID there alone, never on the system's I²C adapter `i2c_bus`. It
+drives the SGX, both pipes, the LVDS and SDVO ports and the MSVDX decoder; it leaves the Topaz encoder
+alone.
+
+<a id="hw-tnc-003"></a>**HW-TNC-003, clock and power.** The core clock, the LVDS PLL's reference,
+comes from a fuse word read over the host bridge's message port (unit 0x81, register 9, all byte
+lanes): bits 14:12 with the values 0, 1 and 2 mean 200, 100 and 166 MHz. The driver refuses any other
+value, and reads the word only through a Tunnel Creek host bridge (`8086:4114`, or `4115` on the ULP
+parts). The SGX sits at MMIO offset `0x80000`, as on Oak Trail, and is powered as Poulsbo's: clock
+gating, no power island and no PUnit port. The identity gate is the same as on the other IDs and, on
+`4108`, logs the words it read when it refuses. There is no backlight control, and system sleep is
+refused. As on the other IDs the device is never runtime-suspended.
+
+<a id="hw-tnc-004"></a>**HW-TNC-004, device 3, ASLE, rotation and overlay.** The driver takes PCI
+device 3 as the second display function only when it is `8086:8182` with its register BAR assigned;
+otherwise it has no second function. It never arms the OpRegion's ASLE interface on `4108`, which
+carries the firmware's backlight requests. The plane's 180-degree bit is measured on Oak Trail only
+(HW-GMA600-009), so `4108`'s planes have no rotation property. The overlay is qualified under
+Poulsbo's and Oak Trail's FIFO settings ([HW-OVL-006](../re/register.md#hw-ovl-006)), not under these
+(HW-TNC-007), so `4108` has no overlay plane.
+
+<a id="hw-tnc-005"></a>**HW-TNC-005, a driver-owned GTT.** When the firmware leaves the GTT root 0, the
+driver allocates the table itself, sized by the table BAR (256 KiB for a 256 MiB aperture): zeroed
+contiguous pages below 4 GiB, uncached, with every aperture entry on the scratch page before the
+table's address is written to `PGETBL_CTL`. Then it reads the root back; a root that does not stick
+refuses the probe with no further write. It owns a table only with both the table and the aperture BAR
+assigned. A root that is set is the firmware's table only when it lies outside system RAM. In RAM it is
+the table of a driver that an earlier kernel ran, whose pages belong to others by now: the driver refuses
+the probe before any write (`GTT root … is in system RAM`), and the machine needs a restart.
+
+Such a table has no stolen memory behind it. The fbdev console, which scans out of stolen memory, is
+not set up: there is no text console at all, and as the driver turns off what the firmware left lit, the
+screen stays dark until a display server starts. The cursor's image buffer lives in stolen memory too, so every cursor image is refused
+and clients draw the cursor themselves. Unload writes the firmware's `GMCH_CTRL` and `PGETBL_CTL` back
+before it frees the table. A firmware that sets the root keeps the ordinary path, stolen memory
+included.
+
+<a id="hw-tnc-006"></a>**HW-TNC-006, the LVDS port word and panel power.** The driver builds the LVDS
+port word itself: the firmware's bits in `0x3e007803`, the port on with the A pairs powered (bits 9:8)
+and SPWG data order (bit 24), and bit 20 or 21 for an active-low hsync or vsync. A panel whose EDID
+gives 8 bits per colour gets the A3 pair (bits 7:6), any other the 8-to-6 dither bit 25; a dither bit
+the firmware set stays. The polarities are those of the panel's own mode: a smaller mode is scaled onto
+the panel's timings and keeps flags of its own. The border bit (15) stays off. The driver writes the unlock word `0xabcd0000`
+to `PP_CONTROL` before the port word and before each panel power change; after each power change it
+also sets bit 1 there (power down on reset). Panel power delays keep the firmware's values.
+
+<a id="hw-tnc-007"></a>**HW-TNC-007, display FIFO.** When a pipe comes on, the driver writes the
+arbitration from the state of both: `DSPARB = 0x3232` while both run, otherwise `0x3fff` for pipe A
+alone or `0x3f80` for pipe B alone. It sets bits 9:4 of the display priority register `0x20f8` and
+writes the watermarks (`DSPFW1 0x3f8f0404`, `DSPFW2 0x04040f04`, `DSPFW3 0`, `DSPFW4` and `DSPFW5
+0x04040404`, `DSPFW6 0x78`). It writes none of them when a pipe goes off. FPA1 takes FPA0's value. Oak
+Trail's split and watermarks ([HW-GMA600-015](../re/register.md#hw-gma600-015)) do not apply.
+
+<a id="hw-tnc-008"></a>**HW-TNC-008, the SDVO control bus.** The driver sets up device 3's GMBUS (pin
+pair 5, 100 kHz) without GPIO adapters, bit-bang fallback or client probing; the ports share
+the one controller, so one transfer runs at a time, and a message has at most 256 bytes. The SDVO
+output (HW-TNC-009) takes the receiver's address from the VBT's entry for this port. Without one it
+takes `0x70`, or `0x72` when the VBT gives `0x70` to the other port. When no receiver answers there, the
+driver logs that the output did not start.
+
+<a id="hw-tnc-009"></a>**HW-TNC-009, the SDVO output.** Pipe B feeds the SDVO port. Its PLL, port word
+and link control exist on PCI device 3 alone, its plane and palette on device 2 alone, and its timings
+and pipe word on both. Its vblank arrives on device 2's interrupt as the pipe event, bit 4, as on Oak
+Trail ([HW-GMA600-013](../re/register.md#hw-gma600-013)); bit 5 never rises. The driver creates the
+output when device 3 and its GMBUS are there and the firmware has set up the link's analog part
+(`0x7000` reads `0x50`), waits for the PLL's lock and drives the port with the stall bit. Before it
+loads pipe B's palette it sets bit 6 of `DSPCHICKENBIT` (`0x70400`): without it a write to that palette
+can hang. The PLL keeps running when the output goes off. Measured on one board (receiver `04:ae`, 25
+to 165 MHz): 1024x768 and 1920x1080 at 60 Hz and 1280x1024 at 75 Hz, 32 bit, shown, and 36 changes
+between them without an error. The driver takes a clock that the PLL reaches within 0.46%; the largest
+difference measured is 0.44%, at 1280x1024. That board's firmware left the link unset (`0x7000`
+read `0x60`) in the one start with nothing connected to the HDMI port, and set it up in the starts
+with a capture device there. The driver does not set it up itself.
+
+<a id="hw-tnc-010"></a>**HW-TNC-010, the end of a GMBUS transfer.** On `4108` the driver sends each
+message as a wait cycle (a one-byte offset and the read after it as one index cycle), then the STOP as
+a cycle of its own. It waits up to 10 ms for an idle bus before it lets the pins go or clears a NAK.
+After a timeout it ends the transfer and resets the controller.
+
+<a id="hw-tnc-011"></a>**HW-TNC-011, the video decoder.** `4108`'s MSVDX sits at Oak Trail's offset,
+`0x90000`, and is the same core as on Poulsbo and Oak Trail: `CORE_ID` `0x0303807f`, `CORE_REV`
+`0x00010009`. It has no power island and answers as the firmware leaves it. The driver turns its
+automatic clock gating off (`0x2064`, bits 0 to 8 and 16, which read 0 before) ahead of the first
+register access, keeps the unit's own clocks on after the firmware's boot and reads the interrupt
+status after each kick, as on Oak Trail. It loads the same firmware and offers the strides 512, 1024,
+2048 and 4096, not Oak Trail's 1280. Measured on one board: test clips of H.264, MPEG-2, MPEG-4 and
+VC-1 give case by case the results of the other two chips, and H.264 at 1920x1080 decodes at 64 to 81
+frames per second when nothing is shown. Without an overlay plane (HW-TNC-004) the 3D engine draws the
+picture: about 38 ms for a window of 1920x1080, too long for 30 frames per second there.
+
+Not yet known: whether a driver-owned GTT root sticks, how a panel takes the LVDS words, and a
+monitor's EDID through the receiver (the one capture device tried gave none). A panel without EDID, VBT
+or GCT mode needs an EDID file named on the kernel command line, and the LPC bridge's GPIO base set
+([panel description](../internals/kernel/display.md#panel-description-and-mode)).
+
 ## Limits
 
 A shared core identification does not transfer Dell display, power or
@@ -192,5 +308,6 @@ and admission.
 ## How we know this
 
 [Engine identity](../re/register.md#hw-boot-001--engine-identity),
-[clock and ACPI observations](../re/register.md#clocks-acpi-and-firmware-integrity) and
-[Q550/C platform claims](../re/register.md#gma-600-reference-fujitsu-q550c).
+[clock and ACPI observations](../re/register.md#clocks-acpi-and-firmware-integrity),
+[Q550/C platform claims](../re/register.md#gma-600-reference-fujitsu-q550c) and
+[Tunnel Creek claims](../re/register.md#tunnel-creek-gma-600-80864108).

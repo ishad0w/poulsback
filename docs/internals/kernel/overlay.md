@@ -23,7 +23,7 @@ Two registers recur below:
 ### Formats
 
 Poulsbo and Oak Trail expose one `DRM_PLANE_TYPE_OVERLAY` plane named `overlay`
-whose `possible_crtcs` names every CRTC (`poulsback_overlay.c`, HW-OVL-001..005).
+whose `possible_crtcs` names every CRTC (`poulsback_overlay.c`, HW-OVL-001..005). Tunnel Creek has none (HW-TNC-004).
 
 - Formats: NV12, YUYV, UYVY, YUV420 (I420) and YVU420 (YV12), LINEAR only.
 - Scaling: any upscale, and a downscale below 4.0 per axis.
@@ -33,7 +33,7 @@ whose `possible_crtcs` names every CRTC (`poulsback_overlay.c`, HW-OVL-001..005)
   refused, not rounded.
 - Dot clock: below 340 MHz ([overlay image](../../hardware/display.md#overlay-image)).
 
-The plane also lists XRGB8888, on both chips:
+The plane also lists XRGB8888, on Poulsbo and Oak Trail:
 
 - Its words follow EMGD's Poulsbo code (whose admission list is YUV only) and EMGD 1.13's Tunnel
   Creek code (HW-OVL-003); the Oak Trail words are this project's measurement (HW-OVL-006).

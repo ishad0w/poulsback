@@ -374,6 +374,7 @@ enum drm_mode_status {
     MODE_OK = 0,
     MODE_NO_INTERLACE = 7,
     MODE_NO_DBLESCAN = 8,
+    MODE_NOCLOCK = 14,
     MODE_CLOCK_HIGH = 15,
     MODE_PANEL = 29,
     MODE_BAD = -2,
@@ -578,8 +579,9 @@ struct drm_psb_private {
     bool poulsback_display_unturn[2];
     struct poulsback_display_flips poulsback_display_flips;
     struct drm_crtc *plane_to_crtc_mapping[2], *pipe_to_crtc_mapping[2];
-    /* The GTT as psb_gtt_init leaves it (gtt.h's struct psb_gtt: stolen_size). */
+    /* The GTT as psb_gtt_init leaves it (gtt.h's struct psb_gtt). */
     struct {
+        u32 gtt_phys_start;
         unsigned long stolen_size;
     } gtt;
     struct resource *gtt_mem;
@@ -599,6 +601,7 @@ struct drm_psb_private {
     int core_freq;
     u8 *vram_addr;
     u32 stolen_base;
+    void *tnc_gtt_table; /* never set here */
     struct {
         u32 saveBLC_PWM_CTL;
         struct {
@@ -618,6 +621,12 @@ struct drm_psb_private {
 static bool model_mrst;
 #define IS_PSB(d) ((void)(d), !model_mrst)
 #define IS_MRST(d) ((void)(d), model_mrst)
+/* Tunnel Creek (4108) never takes these paths here, and the golden log stays the other IDs'.
+ * test_oaktrail_system_sleep.c runs its setup and panel power, test_tunnel_creek.c its own display
+ * code; only tnc_sdvo_divisors and tnc_sdvo_port set model_tnc, for pipe B's clocks and
+ * the SDVO port's word. */
+static bool model_tnc;
+#define IS_TNC(d) ((void)(d), model_tnc)
 #define DRM_MODE_DPMS_ON 0
 #define DRM_MODE_DPMS_STANDBY 1
 #define DRM_MODE_DPMS_SUSPEND 2
@@ -2678,21 +2687,29 @@ static int drm_add_modes_noedid(struct drm_connector *connector, int max_width, 
 static struct psb_gem_object *psb_gem_create(struct drm_device *dev, u64 size, const char *name,
                                              bool stolen, u32 align);
 
-/* The clock oaktrail_crtc_mode_set last asked its SDVO PLL for. */
+/* The clock oaktrail_crtc_mode_set last asked its SDVO PLL for. The driver's own search runs
+ * only for tnc_sdvo_divisors; the recorded sequences keep fixed divisors. */
 static int mrst_sdvo_target;
+static bool mrst_sdvo_search, mrst_sdvo_miss, mrst_sdvo_inexact;
+/* The kernel builds without -Wsign-compare. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#include "mrst-sdvo-pll.current.inc"
+#pragma GCC diagnostic pop
 static bool mrst_sdvo_find_best_pll(const struct gma_limit_t *limit, struct drm_crtc *crtc,
                                     int target, int refclk, struct gma_clock_t *best_clock)
 {
-    (void)limit;
-    (void)crtc;
-    (void)refclk;
+    if (mrst_sdvo_search)
+        return driver_mrst_sdvo_find_best_pll(limit, crtc, target, refclk, best_clock);
     mrst_sdvo_target = target;
     memset(best_clock, 0, sizeof(*best_clock));
     best_clock->m = 80;
     best_clock->n = 1;
     best_clock->p1 = 2;
     best_clock->p2 = 10;
-    return true;
+    if (mrst_sdvo_miss)
+        memset(best_clock, 0, sizeof(*best_clock));
+    return !mrst_sdvo_miss && !mrst_sdvo_inexact;
 }
 
 /* drm_atomic_state_helper.c's connector helpers, for a state that holds no reference. */
@@ -2802,7 +2819,40 @@ static void poulsback_hdmi_crtc_dpms(struct drm_crtc *crtc, int mode)
     }
     drm_crtc_vblank_on(crtc);
 }
+static void tnc_fifo(struct drm_device *dev)
+{
+    (void)dev;
+    fail("tnc_fifo outside 4108");
+}
+static void tnc_sdvo_dpms(struct drm_crtc *crtc, int mode)
+{
+    (void)crtc;
+    (void)mode;
+    fail("tnc_sdvo_dpms outside 4108");
+}
+static int tnc_sdvo_mode_set(struct drm_crtc *crtc, struct drm_display_mode *mode,
+                             struct drm_display_mode *adjusted_mode, int x, int y,
+                             struct drm_framebuffer *old_fb)
+{
+    (void)crtc;
+    (void)mode;
+    (void)adjusted_mode;
+    (void)x;
+    (void)y;
+    (void)old_fb;
+    fail("tnc_sdvo_mode_set outside 4108");
+    return 0;
+}
+static void oaktrail_sdvo_pll(struct drm_crtc *crtc, int target, struct gma_clock_t *best);
+#include "tnc-crtc.current.inc"
 #include "oaktrail_crtc-c.current.inc"
+static u32 tnc_lvds_prepare(struct drm_encoder *encoder, const struct drm_display_mode *mode)
+{
+    (void)encoder;
+    (void)mode;
+    fail("tnc_lvds_prepare outside 4108");
+    return 0;
+}
 #include "oaktrail_lvds-c.current.inc"
 /* The SDVO device on its I2C bus (psb_intel_sdvo_write_cmd and
  * psb_intel_sdvo_read_response; the bus is not modelled): each command prints
@@ -2814,6 +2864,19 @@ struct i2c_adapter {
     int unused;
 };
 #define REG_READ_AUX(where) reg_read(dev, (where))
+/* Tunnel Creek's SDVO port is on the second display function alone: its writes are kept apart. */
+static u32 tnc_port;
+static unsigned int tnc_port_writes;
+static void reg_write_aux(struct drm_device *dev, u32 where, u32 value)
+{
+    if (model_tnc && where == SDVOB) {
+        tnc_port = value;
+        tnc_port_writes++;
+        return;
+    }
+    reg_write(dev, where, value);
+}
+#define REG_WRITE_AUX(where, value) reg_write_aux(dev, (where), (value))
 #define BUILD_BUG_ON(condition) _Static_assert(!(condition), #condition)
 #define DRM_DEBUG(...) ((void)0)
 #define DRM_DEBUG_KMS(...) ((void)0)
@@ -3309,6 +3372,7 @@ static void reset_device(const struct panel *panel)
                           .name = "gtt"};
     owner.gtt_mem = &gtt_aperture;
     owner.pge_ctl = table | _PSB_PGETBL_ENABLED;
+    owner.gtt.gtt_phys_start = table;
     *slot(PSB_PGETBL_CTL) = owner.pge_ctl | _PSB_PGETBL_ENABLED;
     owner.gtt.stolen_size = table - MODEL_STOLEN_BASE - PAGE_SIZE;
     owner.scratch_page = &scratch_page_model;
@@ -9762,6 +9826,57 @@ static void oaktrail_checks(void)
                 ((dpll >> SDVO_MULTIPLIER_SHIFT_HIRES) & 0xf) != (u32)(rows[r].mult - 1))
                 fail("oaktrail SDVO PLL does not carry the pixel multiplier");
         }
+        /* The driver's own search: common clocks that no divisors meet exactly. */
+        {
+            static const struct {
+                int clock;
+                u32 fp, dpll;
+            } words[] = {{65000, 0x0004004fU, 0xd4020010U},
+                         {74250, 0x0020005bU, 0xd4010010U},
+                         {148500, 0x0020005bU, 0xd4010000U},
+                         {108000, 0x00080058U, 0xd4020000U}};
+            mrst_sdvo_search = true;
+            for (size_t r = 0; r < ARRAY_SIZE(words); r++) {
+                m.clock = words[r].clock;
+                if (oaktrail_crtc_mode_set(&crtcs[0].base, &m, &m, 0, 0, NULL) ||
+                    *slot(owner.regmap[0].fp0) != words[r].fp ||
+                    *slot(owner.regmap[0].dpll) != words[r].dpll)
+                    fail("oaktrail SDVO PLL words of a common clock");
+            }
+            mrst_sdvo_search = false;
+            m.clock = 108000;
+            oaktrail_crtc_mode_set(&crtcs[0].base, &m, &m, 0, 0, NULL);
+        }
+        /* Divisors near the clock, not on it (the search says no to both that and none at all): they
+         * are programmed. None at all: an error, and neither they nor the PLL's word are written. */
+        {
+            int power = power_refs;
+            u32 dpll = *slot(owner.regmap[0].dpll), fp = *slot(owner.regmap[0].fp0);
+            *slot(owner.regmap[0].dpll) = *slot(owner.regmap[0].fp0) = 0x5a5a5a5aU;
+            mrst_sdvo_inexact = true;
+            if (oaktrail_crtc_mode_set(&crtcs[0].base, &m, &m, 0, 0, NULL) ||
+                *slot(owner.regmap[0].dpll) != dpll || *slot(owner.regmap[0].fp0) != fp)
+                fail("oaktrail mode set refused a clock near its divisors");
+            mrst_sdvo_inexact = false;
+            *slot(owner.regmap[0].dpll) = *slot(owner.regmap[0].fp0) = 0x5a5a5a5aU;
+            mrst_sdvo_miss = true;
+            if (oaktrail_crtc_mode_set(&crtcs[0].base, &m, &m, 0, 0, NULL) != -EINVAL ||
+                *slot(owner.regmap[0].dpll) != 0x5a5a5a5aU ||
+                *slot(owner.regmap[0].fp0) != 0x5a5a5a5aU || power_refs != power)
+                fail("oaktrail mode set went on without divisors");
+            mrst_sdvo_miss = false;
+            /* The panel's search finds none for a clock no divisor comes near. */
+            vga_connector.encoder = NULL;
+            lvds_connector.encoder = &lvds.base;
+            lvds.base.crtc = &crtcs[0].base;
+            m.clock = 1;
+            if (oaktrail_crtc_mode_set(&crtcs[0].base, &m, &m, 0, 0, NULL) != -EINVAL ||
+                *slot(owner.regmap[0].dpll) != 0x5a5a5a5aU || power_refs != power)
+                fail("oaktrail panel mode set went on without divisors");
+            lvds_connector.encoder = NULL;
+            lvds.base.crtc = NULL;
+            vga_connector.encoder = &vga_encoder.base;
+        }
         free(capture_end(&c));
     }
 
@@ -11783,8 +11898,79 @@ static void aspect_checks(void)
     }
 }
 
+/* HW-TNC-009: the divisors of Tunnel Creek's pipe B. 1080p60 gets the ones the
+ * firmware runs it with; a clock over the PLL range is refused. */
+static void tnc_sdvo_divisors(void)
+{
+    static const struct {
+        int clock, m, n, p1;
+    } known[] = {
+        {148500, 93, 6, 1},
+    };
+    /* 1280x1024 at 75 Hz (135000), 1280x720 at 50 and 1366x768 among them. */
+    static const int modes[] = {25175,  40000,  65000,  67500,  69300,  74250, 85500,
+                                108000, 133800, 135000, 138600, 148500, 154000};
+    static const struct {
+        int pipe, clock;
+        bool tnc, taken;
+    } rows[] = {{1, 135000, true, true},  {1, 200000, true, true}, {1, 200001, true, false},
+                {1, 300000, true, false}, {0, 300000, true, true}, {1, 300000, false, true}};
+    unsigned int i;
+    struct gma_clock_t clock;
+
+    mrst_sdvo_search = true;
+    for (i = 0; i < ARRAY_SIZE(known); i++)
+        if (!tnc_sdvo_find_pll(NULL, known[i].clock, &clock) || clock.m != known[i].m ||
+            clock.n != known[i].n || clock.p1 != known[i].p1)
+            fail("tnc_sdvo_find_pll: the firmware's divisors");
+    for (i = 0; i < ARRAY_SIZE(modes); i++)
+        if (!tnc_sdvo_find_pll(NULL, modes[i], &clock))
+            fail("tnc_sdvo_find_pll: a common mode");
+    if (tnc_sdvo_find_pll(NULL, 300000, &clock))
+        fail("tnc_sdvo_find_pll: over the PLL's range");
+    /* The CRTCs' mode_valid, which the other chips share: pipe B of 4108 alone refuses clocks. */
+    for (i = 0; i < ARRAY_SIZE(rows); i++) {
+        struct gma_crtc crtc = {.base.dev = &owner.dev, .pipe = rows[i].pipe};
+        const struct drm_display_mode mode = {.clock = rows[i].clock};
+
+        model_tnc = rows[i].tnc;
+        if ((tnc_crtc_mode_valid(&crtc.base, &mode) == MODE_OK) != rows[i].taken)
+            fail("tnc_crtc_mode_valid: pipe B's clocks");
+    }
+    model_tnc = false;
+    mrst_sdvo_search = false;
+}
+
+/* HW-TNC-009: a mode set writes Tunnel Creek's port word once: pipe B, stall and border, nothing kept
+ * of the word before, and nothing to the graphics function. */
+static void tnc_sdvo_port(void)
+{
+    struct psb_intel_sdvo port = {.sdvo_reg = SDVOB, .attached_output = SDVO_OUTPUT_TMDS0};
+    struct drm_display_mode mode;
+    struct capture c;
+
+    reset_device(&panels[0]);
+    sdvo_mode(&mode, 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0);
+    port.base.type = INTEL_OUTPUT_SDVO;
+    port.base.base = (struct drm_encoder){&owner.dev, &crtcs[1].base, NULL, {NULL, NULL}, 1U << 1};
+    *slot(SDVOB) = 0xffffffffU;
+    model_tnc = true;
+    tnc_port_writes = 0;
+    capture_begin(&c);
+    psb_intel_sdvo_mode_set(&port.base.base, &mode, &mode);
+    free(capture_end(&c));
+    model_tnc = false;
+    if (tnc_port_writes != 1 || tnc_port != 0x60000080U)
+        fail("tnc_sdvo_port: the port's word on the second function");
+    if (*slot(SDVOB) != 0xffffffffU)
+        fail("tnc_sdvo_port: the graphics function's port written");
+    if (sdvo_rate != SDVO_CLOCK_RATE_MULT_2X)
+        fail("tnc_sdvo_port: the link's clock rate");
+}
+
 int main(void)
 {
+    tnc_sdvo_divisors();
     unsigned int i;
     for (i = 0; i < sizeof(panels) / sizeof(panels[0]); i++)
         run_panel(&panels[i]);
@@ -12183,6 +12369,7 @@ int main(void)
     oaktrail_checks();
     cursor_typed_checks();
     sdvo_checks();
+    tnc_sdvo_port();
     underrun_checks();
     lvds_connector_checks();
     scaling_property_checks();

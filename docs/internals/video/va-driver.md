@@ -11,7 +11,7 @@ The CPU planners and the firmware loader have separate host checks.
 ### Reported codecs and observed output
 
 The kernel reports the active firmware's codec bits through `DRM_IOCTL_PB_VIDEO_INFO`. On
-Poulsbo (8086:8108) and Lincroft (8086:4102), the built-in firmware exposes MPEG-2
+Poulsbo (8086:8108), Lincroft (8086:4102) and Tunnel Creek (8086:4108), the built-in firmware exposes MPEG-2
 Simple/Main, H.264 Constrained Baseline/Main/High, MPEG-4 Part 2 Simple/Advanced Simple and
 VC-1 Simple/Main/Advanced through VA-API VLD.
 
@@ -236,7 +236,7 @@ The presentation paths use the decoded surface as follows.
     meanwhile waits for its answer.
 
     A `VA_SRC_BT709` frame carries the `PBS1` BT.709 flag and the plane converts it with the
-    BT.709 matrix, which the overlay plane's `COLOR_ENCODING` offers on both chips
+    BT.709 matrix, which the overlay plane's `COLOR_ENCODING` offers on Poulsbo and Oak Trail
     ([HW-OVL-005](../../re/register.md#display-overlay)); under a kernel without it the frame
     shows through BT.601 with slightly shifted colours, counted in the Xorg log.
 
@@ -543,11 +543,11 @@ code. The chroma plane starts after the 32-aligned rows, so an interlaced or MBA
 last macroblock pair fits (720 lines take 736). Surfaces, `vaCreateImage` images and exported
 planes share that layout.
 
-The GMA 600 kernel also offers a 1280-byte stride (`ROW_STRIDE` mode 2,
+On Oak Trail the kernel also offers a 1280-byte stride (`ROW_STRIDE` mode 2,
 `POULSBACK_VIDEO_CAP_STRIDE_1280`), and the validator accepts it. VA does not use it. At that
 stride the GMA 600 decoder predicts the last macroblock column of an H.264 MBAFF picture
 wrongly ([HW-MSVDX-009](../../re/register.md#hw-msvdx-009)); a 1280-wide surface therefore takes
-2048 bytes per row on both chips.
+2048 bytes per row on every chip.
 
 - **What goes wrong at 1280.** The right-hand macroblock column of an MBAFF picture (and the one
   before it in P pictures) gets wrong chroma blocks and wrong luma lines, and every picture that
@@ -759,11 +759,12 @@ the 2D core for a [staged read](#staged-reads-through-the-2d-core). Its CPU rout
   map (the bytes past the image's width are undefined). A consumer's own copy out of WC memory
   often uses `rep movs`, which is slow on the Atom Z5xx.
 
-    On GMA 600 the map returns the surface's own pages, as that CPU's `rep movs` reads them as
-    fast as 16-byte loads do ([measured](../kernel/memory.md#reading-gpu-memory-on-atom)).
+    On GMA 600 the map returns the surface's own pages, as the Atom Z670's `rep movs` reads them as
+    fast as 16-byte loads do ([measured](../kernel/memory.md#reading-gpu-memory-on-atom)). The Atom E6xx
+    is treated alike, without a measurement of its own.
 
 - **Every other map of a derived image** (`vaMapBuffer`, or `vaMapBuffer2` with `WRITE`) and every
-  export gives the surface's own pages on both chips.
+  export gives the surface's own pages on every chip.
 
 These reads run with the driver's lock dropped, so another thread's decode or presentation does not
 wait for them. The read holds a reference on the surface's BO, and the image's buffer stays until
@@ -794,7 +795,7 @@ map (read-only and direct).
     as ARGB8888 pixels, the box's x and width rounded out to 4 bytes; the read waits on its
     out-syncobj with the driver's lock dropped.
 
-    A read-only derived map returns the stage itself on both chips; `vaGetImage` copies its box
+    A read-only derived map returns the stage itself on every chip; `vaGetImage` copies its box
     out of the stage. A buffer keeps its stage across maps, and a destroyed buffer parks it as the
     driver's one spare.
 
@@ -814,7 +815,7 @@ map (read-only and direct).
     `POULSBACK_VA_READBACK=cpu` turns staging off. `POULSBACK_TRACE` counts staged reads,
     refusals and failures and reports the copy's time ("2D read copy").
 
-- **What it gains.** Measured on both chips with GStreamer, FFmpeg and mpv: less CPU time at 720p
+- **What it gains.** Measured on Poulsbo and Oak Trail with GStreamer, FFmpeg and mpv: less CPU time at 720p
   (level in one GStreamer setup), and more frames or a shorter run at 1080p. The exception is 720p
   playback on GMA 500, where GStreamer shows up to 3 % fewer frames (cause not measured).
 - **What it costs.** One stage, a surface's size of write-back memory, per buffer with a read-only
@@ -878,7 +879,7 @@ blends or scales the window (opacity, dimming, previews, zoom) shows key-coloure
 instead.
 
 A BT.709 source (most HD video) is converted as BT.709 on both paths: by the plane, whose
-`COLOR_ENCODING` offers BT.709 on both chips ([HW-OVL-005](../../re/register.md#display-overlay);
+`COLOR_ENCODING` offers BT.709 on Poulsbo and Oak Trail ([HW-OVL-005](../../re/register.md#display-overlay);
 under a kernel without it the plane shows the frame as BT.601, with a slight colour shift,
 counted in the Xorg log), and by the 3D draw.
 
@@ -900,7 +901,7 @@ first and the video processing jobs.
 ### Zero-copy playback on Wayland
 
 Weston 10's DRM backend can put an eligible fullscreen client's dma-buf on the overlay plane on
-either chip, subject to buffer and plane requirements ([Wayland
+Poulsbo and Oak Trail, subject to buffer and plane requirements ([Wayland
 desktop](../mesa/wayland.md#wayland-desktop)). When it takes this path, `vaapisink` shows VA
 surfaces with no copy or 3D draw.
 

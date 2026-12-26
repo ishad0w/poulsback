@@ -17,7 +17,7 @@
 ; memory instruction (-0x2000..+0x1ffc) reach every register 0x0000..0x3ffc.
 .equ REG_BIAS, 0x2000
 ; Our data image and stack stay inside the data RAM window the host already
-; loads on both chips (until per-chip bank sizes are recorded).
+; loads on every chip (until per-chip bank sizes are recorded).
 .equ DATA_ADDR, MSVDX_FW_DATA_BASE + 0x2c00
 .equ DATA_LIMIT, MSVDX_FW_DATA_BASE + 0x3c28
 .data_base DATA_ADDR
