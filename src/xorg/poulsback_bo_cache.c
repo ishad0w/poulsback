@@ -33,7 +33,8 @@ static const struct bounds small_bounds = {POULSBACK_BO_CACHE_SLOTS, POULSBACK_B
 static struct poulsback_bo_pool *pool_of(struct poulsback_bo_cache *cache, size_t size,
                                          const struct bounds **bounds)
 {
-    const bool big = size >= POULSBACK_BO_CACHE_BIG_MIN;
+    /* by pages, as take() compares: put() gets the page-rounded size, take() the request's */
+    const bool big = pages(size) >= pages(POULSBACK_BO_CACHE_BIG_MIN);
     *bounds = big ? &big_bounds : &small_bounds;
     return big ? &cache->big : &cache->small;
 }

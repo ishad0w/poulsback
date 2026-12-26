@@ -31,6 +31,7 @@ typedef uint16_t CARD16;
 #define PictOpAtopReverse 10
 #define PictOpXor 11
 #define PictOpAdd 12
+#define PictOpSaturate 13
 #define PictOpDisjointMinimum 0x10
 #define PictOpDisjointMaximum 0x1b
 #define PictOpConjointMinimum 0x20
