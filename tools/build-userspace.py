@@ -471,8 +471,10 @@ def component_options(name, libva_include=None):
     ):
         # The test includes poulsback_exa.c, poulsback_dri2.c, poulsback_drv.c, poulsback_display.c
         # or poulsback_present.c; its X server headers resolve to CPU stand-ins, and it builds under
-        # the DDX's warnings (no conversion or unused-parameter checks).
-        libdrm = subprocess.check_output(["pkg-config", "--cflags", "libdrm"], text=True)
+        # the DDX's warnings (no conversion or unused-parameter checks). poulsback_exa.c draws a
+        # refused Over with pixman itself.
+        packages = ["libdrm", *(["pixman-1"] if name == "xorg-exa-access" else [])]
+        libdrm = subprocess.check_output(["pkg-config", "--cflags", *packages], text=True)
         return [
             "-std=gnu11",
             "-Wno-conversion",
@@ -758,7 +760,7 @@ def component_link_options(name):
             if name in ("fs-backend", "overlay-plane", "overlay-regs", "use-encode", "vertex")
             else []
         ),
-        *(["-lpixman-1"] if name == "render-trap" else []),
+        *(["-lpixman-1"] if name in ("render-trap", "xorg-exa-access") else []),
         # poulsback_render.c's engine side, which no request to EXA or fb reaches.
         *(["-Wl,--gc-sections"] if name == "xorg-render-request" else []),
     ]

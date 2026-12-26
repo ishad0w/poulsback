@@ -8,6 +8,9 @@ these files. They are data, under the root MIT licence (`LICENSE`). `MANIFEST.js
 each file's vector count and SHA-256 hash.
 Replaying the checked-in data does not require its generator.
 
+The vectors cover fills and plain copies.
+[test_sgx535_2d_raster.c](../../unit/test_sgx535_2d_raster.c) checks turned copies and Overs.
+
 A new encoder is equivalent when it returns the same status, count and words for every line,
 and the same colour words as `rgb565-fill-colour.bin`.
 

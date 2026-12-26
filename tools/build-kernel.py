@@ -791,8 +791,8 @@ def stage_module(
     selfcheck=False,
     release=None,
 ):
-    """Stage the project sources beside gma500. RELEASE is the module's version, which
-    only the package build gives."""
+    """Stage the project sources beside gma500. RELEASE is the module's version: the packages'
+    or checkout_version's, none unless the caller gives one."""
     selfcheck = module_selfcheck(selfcheck)
     for path in sources:
         with (stage / path.name).open("xb") as stream:
@@ -807,7 +807,7 @@ def stage_module(
             "-ffile-prefix-map=$(abspath $(src))=/poulsback-kernel\n"
         )
         if release is not None:
-            if not re.fullmatch(r"0\.[0-9]{8}\.[0-9]{1,5}", release):
+            if not re.fullmatch(r"0\.[0-9]{8}\.[0-9]{1,5}|git-[0-9a-f]{8}(-changed)?", release):
                 raise ValueError("Invalid release: " + release)
             stream.write(f"ccflags-y += -DPOULSBACK_RELEASE='\"{release}\"'\n")
         if extra_flags:
@@ -886,8 +886,63 @@ def build_command(driver, series, release, jobs, payload, timestamp):
     ]
 
 
+def recipe_paths(source_dir, lock):
+    """The files besides project_sources that decide what the kernel build makes."""
+    return (
+        *((source_dir / lock[key]).resolve() for key in kernel_source.CONFIG_INPUTS),
+        ROOT / "tools/kernel_config.py",
+        source_dir / "gma500.patch",
+        source_dir / "sources.lock.json",
+        Path(kernel_source.__file__),
+        Path(__file__),
+        ROOT / "packaging/tools/build-kernel.sh",
+        (source_dir / lock["signature"]["key"]).resolve(),
+        *((source_dir / patch["file"]).resolve() for patch in lock["patches"]),
+    )
+
+
+def checkout_version(paths, *, root=ROOT):
+    """git-<commit> for a module built by hand, so that a report names its source, with -changed
+    when one of PATHS differs from that commit; None when root is not the top of a Git checkout."""
+
+    # An inherited GIT_DIR would name another repository.
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+
+    def git(*arguments):
+        # Root in a container does not own the mounted checkout, whose code this build runs anyway:
+        # safe.directory. No optional locks: other git commands in the checkout go on undisturbed.
+        command = ["git", "-c", f"safe.directory={root}", "--no-optional-locks"]
+        output = subprocess.run(
+            [*command, "--literal-pathspecs", "-C", str(root), *arguments],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            env=env,
+        ).stdout
+        return os.fsdecode(output)  # a path may have any bytes
+
+    try:
+        # An unpacked archive inside somebody's other repository has no commit of ours.
+        if Path(git("rev-parse", "--show-toplevel").rstrip("\n")).resolve() != root.resolve():
+            return None
+        commit = git("rev-parse", "--verify", "HEAD^{commit}")[:8]
+        names = sorted({path.relative_to(root).as_posix() for path in paths})
+        # The build takes every source it finds, so a file that Git ignores counts too.
+        changed = git("status", "--porcelain", "--untracked-files=all", "--ignored", "--", *names)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return f"git-{commit}" + ("-changed" if changed else "")
+
+
 def build_kernel(
-    inputs, output, jobs, *, series=kernel_source.SERIES, extra_flags=(), selfcheck=False
+    inputs,
+    output,
+    jobs,
+    *,
+    series=kernel_source.SERIES,
+    extra_flags=(),
+    selfcheck=False,
+    module_version=None,
 ):
     inputs = inputs.resolve(strict=True)
     output = Path(os.path.abspath(output))
@@ -904,18 +959,7 @@ def build_kernel(
     integration_patch = source_dir / "gma500.patch"
     source_files = {path.relative_to(ROOT).as_posix(): identity(path) for path in project_sources()}
     recipe_files = {
-        path.relative_to(ROOT).as_posix(): identity(path)
-        for path in (
-            *((source_dir / lock[key]).resolve() for key in kernel_source.CONFIG_INPUTS),
-            ROOT / "tools/kernel_config.py",
-            integration_patch,
-            source_dir / "sources.lock.json",
-            Path(kernel_source.__file__),
-            Path(__file__),
-            ROOT / "packaging/tools/build-kernel.sh",
-            (source_dir / lock["signature"]["key"]).resolve(),
-            *((source_dir / patch["file"]).resolve() for patch in lock["patches"]),
-        )
+        path.relative_to(ROOT).as_posix(): identity(path) for path in recipe_paths(source_dir, lock)
     }
     notices = license_bytes()
     release = lock["version"] + "-poulsback"
@@ -925,6 +969,7 @@ def build_kernel(
         "status": "FAIL",
         "selfcheck": module_selfcheck(selfcheck),
         "kernel_release": release,
+        "module_version": module_version,
         "inputs": [{"source": name, **pin} for name, pin in source_files.items()],
         "recipe_inputs": recipe_files,
         "commands": [],
@@ -952,6 +997,7 @@ def build_kernel(
             series=series,
             extra_flags=extra_flags,
             selfcheck=report["selfcheck"],
+            release=module_version,
         )
         report["upstream_inputs"] = {path.name: identity(path) for path in (archive, signature)}
         payload = output / "payload"
@@ -1041,12 +1087,32 @@ def main():
         action="store_true",
         help="probe module: keep POULSBACK_SELFCHECK (never a product build)",
     )
+    parser.add_argument(
+        "--no-module-version",
+        action="store_true",
+        help="leave the commit out of the module, to compare the modules of two commits",
+    )
     args = parser.parse_args()
     if args.output.resolve().is_relative_to(ROOT):
         parser.error("Use a new output directory outside the checkout")
     try:
+        version = None
+        if not args.no_module_version:
+            source_dir = kernel_source.series_directory(args.series)
+            lock = kernel_source.load_lock(source_dir)
+            version = checkout_version((*project_sources(), *recipe_paths(source_dir, lock)))
+            if version is None:
+                print(
+                    "No commit found (not a Git checkout?): the module has no version",
+                    file=sys.stderr,
+                )
         report = build_kernel(
-            args.inputs, args.output, args.jobs, series=args.series, selfcheck=args.selfcheck
+            args.inputs,
+            args.output,
+            args.jobs,
+            series=args.series,
+            selfcheck=args.selfcheck,
+            module_version=version,
         )
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
@@ -1055,6 +1121,7 @@ def main():
             {
                 "status": report["status"],
                 "kernel_release": report["kernel_release"],
+                "module_version": report["module_version"],
                 "modules": report["modules"],
                 "selfcheck": report["selfcheck"],
             },

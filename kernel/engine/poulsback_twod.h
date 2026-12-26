@@ -10,15 +10,28 @@
 #include "sgx535_2d_encoder.h"
 #include "sgx535_types.h"
 
-/* Every operation a copy split in two (HW-2D-006), then the scratch fill. */
+/* The words the 2D port holds. */
+#define POULSBACK_TWOD_PORT_WORDS 128U
+/* The most pixels one command writes while words behind it wait for room in the port; a larger
+ * operation is encoded as strips of whole rows then. The microkernel gives the GPU up after about
+ * 151 ms without room, which one running command can cause: 72 ns a pixel, over four times the
+ * slowest measured large copy (16 ns, GMA 500). */
+#define POULSBACK_TWOD_MAX_COMMAND_PIXELS (1U << 21)
+/* The strips a job's pixel limit allows beyond one an operation. */
+#define POULSBACK_TWOD_MORE_STRIPS (POULSBACK_2D_MAX_PIXELS / POULSBACK_TWOD_MAX_COMMAND_PIXELS)
+/* Every part of N the longest command, split in two (HW-2D-006), then the scratch fill. */
+#define POULSBACK_TWOD_PART_WORDS(n)                                                               \
+	((n) * 2 * SGX535_2D_RASTER_MAX_WORDS + SGX535_2D_RASTER_FILL_WORDS)
 #define POULSBACK_TWOD_WORDS(n)                                                                    \
-	((n) * 2 * SGX535_2D_RASTER_COPY_WORDS + SGX535_2D_RASTER_FILL_WORDS)
+	(POULSBACK_TWOD_PART_WORDS(n) <= POULSBACK_TWOD_PORT_WORDS                                 \
+		 ? POULSBACK_TWOD_PART_WORDS(n)                                                    \
+		 : POULSBACK_TWOD_PART_WORDS((n) + POULSBACK_TWOD_MORE_STRIPS))
 #define POULSBACK_TWOD_MAX_WORDS POULSBACK_TWOD_WORDS(POULSBACK_2D_MAX_OPS)
 /* An operation whose destination starts off a 64-byte boundary is split when it keeps at least this
  * much of each row and this many rows after clipping (HW-2D-006). */
 #define POULSBACK_TWOD_SPLIT_BYTES 192
 #define POULSBACK_TWOD_SPLIT_ROWS 8
-/* BLIT_STATUS's completed count per encoded operation (FENCE ... FLUSH). */
+/* BLIT_STATUS's completed count per command (FENCE ... FLUSH). */
 #define POULSBACK_TWOD_COUNT_PER_OP 2U
 
 enum poulsback_twod_status {

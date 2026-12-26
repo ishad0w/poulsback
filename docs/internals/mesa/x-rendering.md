@@ -2,8 +2,9 @@
 
 The X server's display driver (the [DDX](../../reference/glossary.md#other-terms), described in the
 [Xorg and XLibre internals](../xorg.md)) draws EXA Render composites and textured Xv on the SGX535
-3D core through the same compiler and job path as Mesa. This page also covers the overlay Xv
-adaptor, which uses no GPU job.
+3D core through the same compiler and job path as Mesa; plain Overs and turned copies go to the
+[2D core](#composites-on-the-2d-core). This page also covers the overlay Xv adaptor, which uses no
+GPU job.
 
 Where this page says *fb*, it means the X server's software framebuffer implementation, which
 draws on the CPU.
@@ -35,13 +36,15 @@ Operators:
 
 - The DDX links the ordinary Porter-Duff operators Clear through Add with Mesa's blend
   epilogues. It includes the operator and rounding policy in its cached program identity.
-- Render requests per-term UNORM8 product rounding to match its integer pixel equations; the
-  default GL blend policy remains unchanged.
+- On the 3D core Render requests per-term UNORM8 product rounding to match its integer pixel
+  equations; the default GL blend policy remains unchanged. The 2D core [rounds an Over's
+  products](../../hardware/2d.md#measured-overs) to the nearest value too.
 - Dst is an identity and creates no owners or GPU work.
 - Saturate and the disjoint and conjoint ratio families use the X server's software path.
 - Other operators, formats, component alpha, transforms, convolution filters, window source views and
-  alpha maps retain fb fallback, but for one transform: a large opaque picture whose rows are only
-  reversed is [copied row by row](../xorg.md#copies-between-xs-own-pixmaps).
+  alpha maps retain fb fallback, but for two transforms: a large opaque picture whose rows are only
+  reversed is [copied row by row](../xorg.md#copies-between-xs-own-pixmaps), and a picture turned by
+  180 degrees can be a [2D copy](#composites-on-the-2d-core).
 
 A request whose source or mask has a convolution filter goes to fb before EXA sees it. EXA does not
 look at the filter: it would copy such a source, tile with it or fill with its one texel. The log's
@@ -111,11 +114,40 @@ The rule sums the pixels of a call's rectangles. A call split at the batch limit
 chunk to the GPU and a later one to fb, which then waits for the earlier job. Not measured: a call
 with many rectangles, whose batches each pay the fixed cost when the engine splits it.
 
+### Composites on the 2D core
+
+Two composites need no program, vertex or tile, so the 2D core draws them in X's open 2D job, in
+order with X's fills and copies ([HW-2D-007](../../re/register.md#hw-2d-007--premultiplied-over),
+[HW-2D-008](../../re/register.md#hw-2d-008--turned-copies)). Each needs a kernel that reports its
+feature, `POULSBACK_BO_FEATURE_2D_OVER` or `POULSBACK_BO_FEATURE_2D_TURN`, and two 32-bit pixmaps
+with different BOs in the 2D class:
+
+- **Over** of an ARGB pixmap without a mask, a repeat or a transform, onto an x8r8g8b8 picture. A
+  target with alpha stays with the 3D core and fb: the 2D core [keeps an alpha of
+  255](../../hardware/2d.md#measured-overs) too, but the costs behind its row in the table were
+  measured onto the front only. Outside its source it draws nothing, as None repeat asks, and a
+  target over 2048 needs no stage. The rules above decide between the GPU and fb; onto the front the
+  table has a row of its own, without a band. That row starts at about 2,300 pixels, where one that
+  is waited for breaks even with fb on a GMA 500; onto a promoted root buffer it starts over 16,384,
+  as an unmeasured family's does.
+- **A turned copy:** Src between two pictures of one format, through a nearest-filtered transform
+  that is a turn by 180 degrees and a move by whole pixels. The source is a pixmap or a
+  window that is the whole of its pixmap, such as the root that RandR's
+  [shadow rotation](../xorg.md#rotation) reads. The 2D core draws it when the source is
+  write-combined or busy; an idle write-back source stays on fb. fb also draws a rectangle that
+  reads past the source's edge, where None repeat writes zeros.
+
+The kernel takes at most `POULSBACK_2D_MAX_SLOW_PIXELS` pixels a command, so a larger rectangle goes
+as strips of whole rows in one job.
+
+A job that is known not to be queued is drawn on the CPU by pixman with the same operations. The 2D
+core [rounds an Over's products](../../hardware/2d.md#measured-overs) as pixman does.
+
 ### Targets over 2048
 
 A target over the 3D core's 2048 each way (an extended screen's front, up to 4064 wide) takes the
-same table, its band priced at the rectangles' width. The GPU draws it through a stage, a pixmap of
-at most 2048 × 2048 kept by the driver:
+same table, its band priced at the rectangles' width. The 3D core draws it through a stage, a pixmap
+of at most 2048 × 2048 kept by the driver:
 
 1. The rectangles' extent is cut into tiles of at most 2048 each way.
 2. The 2D core copies a tile's touched box from the target into the stage (the job loads what it
@@ -170,7 +202,7 @@ window's place in its pixmap, mi and EXA at the window's origin.
 ### Targets and source storage
 
 - Texture rows must match the canonical sampler layout exactly.
-- Targets are BGRA8 within 1..2048 each way; a larger one goes through the
+- The 3D core's targets are BGRA8 within 1..2048 each way; a larger one goes through the
   [stage](#targets-over-2048). The job keeps the target's pixels by a sampled background.
 - Source or mask aliases of the target refuse before preparation.
 - A8 and small 32-bit sources have BOs too, because EXA checks offscreen storage before
@@ -180,13 +212,15 @@ window's place in its pixmap, mi and EXA at the window's origin.
 
 - Prepare/Done keeps the Pictures alive while collecting rectangles (EXA calls nothing else of the
   driver between them).
-- Prepare submits X's open 2D job first only when it names an operand; Done never leaves the batch
-  open: it submits it, or draws it by fb where the size gate says so.
+- For the 3D core, Prepare submits X's open 2D job first only when it names an operand; Done never
+  leaves the batch open: it submits it, or draws it by fb where the size gate says so.
+- A composite of the 2D core joins X's open 2D job, which Done leaves open, or is drawn by fb where
+  the size gate says so.
 - Each bounded batch reserves all draws, programs and stream bytes before upload; positive capacity
   misses split only before append.
-- Done submits through the shared native engine and does not wait. Like a 2D job's, the source,
-  mask and target BOs become pending, so a CPU access waits on their dma-buf fences and later jobs
-  are ordered by the BOs' reservations.
+- Done submits a 3D batch through the shared native engine and does not wait. Like a 2D job's, the
+  source, mask and target BOs become pending, so a CPU access waits on their dma-buf fences and
+  later jobs are ordered by the BOs' reservations.
 
 ### Failures
 
@@ -202,7 +236,7 @@ The kernel holds every BO a job names, and a held job's for good.
 
 At exit Xorg logs prepared, submitted and completed batches (completed means accepted by the kernel,
 not finished by the GPU) and GPU quads, with separate counts for Src, Over and A8 masks, the
-requests drawn in parts and the staged tiles.
+requests drawn in parts, the staged tiles, and the Overs and turned copies that the 2D core drew.
 
 ## Xv
 

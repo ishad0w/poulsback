@@ -147,12 +147,40 @@ static void flips(void)
     }
 }
 
+/* The turn: the source rectangle's corner gives every pixel of the turned one the pixel the matrix
+ * does at the pixels' centres, and no other matrix is a turn. */
+static void turns(void)
+{
+    enum { ONE = 1 << 16 };
+    static const int32_t m[3][3] = {{-ONE, 0, 90 * ONE}, {0, -ONE, -7 * ONE}, {0, 0, ONE}},
+                         same[3][3] = {{ONE, 0, 0}, {0, ONE, 0}, {0, 0, ONE}},
+                         quarter[3][3] = {{0, ONE, 0}, {-ONE, 0, 9 * ONE}, {0, 0, ONE}};
+    const int width = 5, height = 3, x0 = 11, y0 = -4;
+    int left = x0, top = y0;
+    CHECK(poulsback_copy_turn(m) && !poulsback_copy_turn(same) && !poulsback_copy_turn(quarter));
+    for (unsigned i = 0; i < 9; i++) {
+        int32_t other[3][3];
+        memcpy(other, m, sizeof(other));
+        other[i / 3][i % 3] += i % 3 == 2 && i < 8 ? ONE / 2 : ONE;
+        CHECK(!poulsback_copy_turn((const int32_t (*)[3])other));
+    }
+    poulsback_copy_turned_from(m, width, height, &left, &top);
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++) {
+            /* Twice the centre, then back to the pixel that holds it. */
+            const int sx = (2 * 90 - (2 * (x0 + x) + 1) - 1) / 2;
+            const int sy = (2 * -7 - (2 * (y0 + y) + 1) - 1) / 2;
+            CHECK(sx == left + width - 1 - x && sy == top + height - 1 - y);
+        }
+}
+
 int main(void)
 {
     copies();
     fills();
     moves();
     flips();
+    turns();
     printf("PASS: DDX CPU copies (%lu checks)\n", checks);
     return 0;
 }

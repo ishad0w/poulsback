@@ -62,6 +62,8 @@ and device.
 | <a id="hw-2d-004--the-scratch-tail"></a>HW-2D-004 | Scratch tail | T | [Native 2D](../hardware/2d.md#command-visibility-and-completion) |
 | <a id="hw-2d-005--shared-throughput"></a>HW-2D-005 | Shared throughput | T | [Native 2D](../hardware/2d.md#rectangle-execution) |
 | <a id="hw-2d-006--destination-alignment"></a>HW-2D-006 | Destination alignment | T | [Native 2D](../hardware/2d.md#rectangle-execution) |
+| <a id="hw-2d-007--premultiplied-over"></a>HW-2D-007 | Premultiplied Over, its products rounded to the nearest value | T | [Native 2D](../hardware/2d.md#measured-overs) |
+| <a id="hw-2d-008--turned-copies"></a>HW-2D-008 | Copies turned by 180 degrees | T | [Native 2D](../hardware/2d.md#measured-turned-copies) |
 | <a id="hw-bus-001--one-in-order-memory-controller"></a>HW-BUS-001 | One in-order memory controller, no graphics or video priority class (Poulsbo; Oak Trail assumed) | S | [Shared memory bus](../hardware/memory-bus.md#one-memory-controller-in-arrival-order) |
 | <a id="hw-bus-002--decode-slows-and-fails-under-composited-load"></a>HW-BUS-002 | Decode slows and fails under composited SGX load (the vendor-firmware comparison is B) | T | [Shared memory bus](../hardware/memory-bus.md#observations) |
 

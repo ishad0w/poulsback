@@ -942,7 +942,8 @@ int poulsback_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file 
 		args->bo_class = bo->vm_class;
 		args->features = POULSBACK_BO_FEATURE_DISPLAY_WAIT |
 				 POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW |
-				 POULSBACK_BO_FEATURE_CODE_WRITE;
+				 POULSBACK_BO_FEATURE_CODE_WRITE | POULSBACK_BO_FEATURE_2D_TURN |
+				 POULSBACK_BO_FEATURE_2D_OVER;
 	}
 put:
 	if (obj)

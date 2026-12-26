@@ -17,6 +17,9 @@ What the driver does today, and where each limit is explained.
 - The [GPU engine](docs/internals/kernel/engine.md#p3-engine) is the only GPU path:
   GEM BOs in per-file SGX address spaces, `CONTEXT_CREATE`, `SUBMIT` for TA/3D
   and `SUBMIT_2D` for the 2D core.
+- X's plain Overs and turned copies run on the 2D core
+  ([Overs](docs/hardware/2d.md#measured-overs),
+  [turned copies](docs/hardware/2d.md#measured-turned-copies)).
 - [Support limits](docs/using/limits.md) route current capabilities to their owners.
   [Result scopes](docs/architecture/index.md#result-scopes) define what a test qualifies.
 

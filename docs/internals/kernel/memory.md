@@ -634,9 +634,10 @@ is chosen:
   first CPU map of a tiled depth plane detiles the whole plane.
 - The kernel copies a cursor image (16 KiB) out of its WC BO with `rep movsl` on each cursor
   change, about 0.5 to 0.7 ms on the Z5xx ([display](display.md)).
-- 180-degree rotation through the shadow front (Poulsbo, or pipe B), the Xv read-back after a
-  paused overlay moves, fb's drawing of a refused 2D job, the scanout debugfs dumps and `/dev/fb0`
-  (mapped uncached by gma500) read with 4-byte loads or `rep movsl`.
+- 180-degree rotation through the shadow front (Poulsbo, or pipe B) where the 2D core does not turn
+  it (an older module, a refused job), the Xv read-back after a paused overlay moves, fb's drawing
+  of a refused 2D job, the scanout debugfs dumps and `/dev/fb0` (mapped uncached by gma500) read
+  with 4-byte loads or `rep movsl`.
 
 Large buffers still allocated per operation: VA copies each client buffer, slice data included,
 into its own allocation; Mesa's CPU copies into unreachable levels, staged copies into twiddled

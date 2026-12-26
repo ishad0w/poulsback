@@ -135,6 +135,8 @@ Bool miModifyPixmapHeader(PixmapPtr p, int width, int height, int depth, int bpp
     return TRUE;
 }
 
+/* BO_INFO's feature bits: 0 is a kernel from before them. */
+static uint64_t bo_features;
 static int solids, context_creates, submits_2d, context_errno, submit_errno, submit_errno_once;
 /* The status of X's context's job snapshot (CONTEXT_FENCE): 1 done, 0 running, <0 failed. */
 static int snapshot_status = 1;
@@ -271,6 +273,8 @@ static void encode_2d(const struct poulsback_submit_2d *s)
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
     (void)fd;
+    if (request == DRM_IOCTL_PB_BO_INFO)
+        ((struct poulsback_bo_info *)arg)->features = bo_features;
     if (request == DRM_IOCTL_PB_CONTEXT_CREATE) {
         context_creates++;
         if (context_errno) {
@@ -589,6 +593,85 @@ static void check_jobs_failed(struct poulsback *pb)
     pb->lost = FALSE;
     pb->accel = TRUE;
     pb->context = 0;
+}
+
+/* An Over and the turned copies join X's open job as SUBMIT_2D's operations; refused, they are drawn
+ * by pixman with the pixels the 2D core gives them. */
+static void check_transfers(struct poulsback *pb)
+{
+    enum { W = 32, H = 16 };
+    static uint32_t from[W * H], to[W * H], want[W * H];
+    static struct poulsback_pixmap s = {.map = from, .fd = -1, .handle = 92},
+                                   d = {.map = to, .fd = -1, .handle = 93};
+    PixmapRec src = pixmap, dst = pixmap;
+    s.bo_class = d.bo_class = POULSBACK_BO_CLASS_2D;
+    src.exa_driver_priv = &s, dst.exa_driver_priv = &d;
+    src.drawable.depth = 32;
+    src.drawable.width = dst.drawable.width = W;
+    src.drawable.height = dst.drawable.height = H;
+    src.devKind = dst.devKind = W * 4;
+    CHECK(pb->twod_turn && pb->twod_over && poulsback_exa_transfers(pb, &src, &dst));
+    CHECK(!poulsback_exa_transfers(pb, &src, &src));
+    for (unsigned over = 0; over < 2; over++) {
+        /* A 5 x 9 rectangle at (3, 2) from (7, 4), turned or not; an Over also reads outside. */
+        const BoxRec box = {3, 2, 8, 11};
+        const int sx = over ? -2 : 7, sy = 4, submits = submits_2d;
+        for (int i = 0; i < W * H; i++) {
+            /* nothing, opaque, and every alpha between */
+            const uint32_t a = i % 5 ? (uint32_t)i * 29 & 255 : 255;
+            from[i] = !(i % 3) ? 0u
+                      : over   ? a << 24 | (a / 2) << 16 | (a / 3) << 8 | a
+                               : 0xff000000u | (uint32_t)i * 0x010305u;
+            to[i] = want[i] = 0xff000000u | (uint32_t)i * 0x050301u;
+        }
+        for (int y = 0; y < 9; y++)
+            for (int x = 0; x < 5; x++) {
+                const int u = sx + (over ? x : 4 - x), v = sy + (over ? y : 8 - y);
+                if (u < 0)
+                    continue;
+                const uint32_t s4 = from[v * W + u], rest = over ? 255 - (s4 >> 24) : 0;
+                uint32_t *const at = &want[(2 + y) * W + 3 + x], under = *at;
+                *at = s4;
+                for (int c = 0; c < 24; c += 8) { /* each product to the nearest, as pixman */
+                    const uint32_t t = (under >> c & 255) * rest + 128;
+                    *at += ((t + (t >> 8)) >> 8) << c;
+                }
+            }
+        src.drawable.depth = over ? 32 : 24;
+        poulsback_exa_transfer(pb, &src, &dst, over ? POULSBACK_2D_OVER : POULSBACK_2D_COPY,
+                               over ? 0 : POULSBACK_2D_TURN_180, &box, sx, sy);
+        CHECK(job.op_count == 1 && job.surface_count == 2 && s.queued && d.queued);
+        const struct poulsback_2d_op *o = &job.ops[0];
+        CHECK(o->kind == (over ? POULSBACK_2D_OVER : POULSBACK_2D_COPY) &&
+              o->flags == (over ? 0 : POULSBACK_2D_TURN_180) && o->rop == (over ? 0 : GXcopy) &&
+              !o->pixel);
+        CHECK(job.surfaces[o->src].format == POULSBACK_2D_ARGB8888 &&
+              job.surfaces[o->dst].format == POULSBACK_2D_ARGB8888);
+        poulsback_exa_flush(pb); /* no dma-buf: the job is not submitted */
+        CHECK(submits_2d == submits && !job.op_count && pb->accel);
+        for (int i = 0; i < W * H; i++)
+            CHECK(!((to[i] ^ want[i]) & 0xffffffu));
+    }
+    /* A large one goes in strips that the kernel takes and one job holds. */
+    static uint32_t large[2][512 * 300];
+    s.map = large[0], d.map = large[1];
+    src.drawable.width = dst.drawable.width = 512;
+    src.drawable.height = dst.drawable.height = 300;
+    src.devKind = dst.devKind = 512 * 4;
+    for (int i = 0; i < 512 * 300; i++)
+        large[0][i] = 0xff000000u | (uint32_t)i;
+    for (unsigned over = 0; over < 2; over++) {
+        const BoxRec all = {0, 0, 512, 300};
+        const int flushed = submits_2d;
+        poulsback_exa_transfer(pb, &src, &dst, over ? POULSBACK_2D_OVER : POULSBACK_2D_COPY,
+                               over ? 0 : POULSBACK_2D_TURN_180, &all, 0, 0);
+        CHECK(job.op_count == 3 && submits_2d == flushed);
+        for (uint32_t i = 0; i < job.op_count; i++)
+            CHECK(job.ops[i].rect.width * job.ops[i].rect.height <= POULSBACK_2D_MAX_SLOW_PIXELS);
+        poulsback_exa_flush(pb);
+        for (int i = 0; i < 512 * 300; i++)
+            CHECK(!((large[1][i] ^ large[0][over ? i : 512 * 300 - 1 - i]) & 0xffffffu));
+    }
 }
 
 /* SUBMIT_2D's results as the UAPI classes them: invalid (ENOENT) is drawn by fb once,
@@ -1258,7 +1341,17 @@ int main(void)
     scrn.driverPrivate = &pb;
     screen.GetWindowPixmap = window_pixmap;
     screen.CopyWindow = exa_copy_window;
-    CHECK(poulsback_exa_init(&screen, &pb));
+    const ScreenRec fresh = screen;
+    /* Each feature by its own bit; a kernel from before them has neither. */
+    static const uint64_t features[] = {
+        0, POULSBACK_BO_FEATURE_2D_TURN, POULSBACK_BO_FEATURE_2D_OVER,
+        POULSBACK_BO_FEATURE_2D_TURN | POULSBACK_BO_FEATURE_2D_OVER};
+    for (int i = 0; i < 4; i++) {
+        screen = fresh;
+        bo_features = features[i];
+        CHECK(poulsback_exa_init(&screen, &pb));
+        CHECK(pb.twod_turn == (i & 1) && pb.twod_over == i >> 1);
+    }
     CHECK(driver && driver->PrepareAccess);
 
     check_client_pixels();
@@ -1284,6 +1377,7 @@ int main(void)
     check_job_fences(&pb);
     check_submit_classes(&pb);
     check_sync_fences(&pb);
+    check_transfers(&pb);
     check_promote(&pb);
     check_fills();
     check_cpu_copies(&pb);

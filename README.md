@@ -21,7 +21,7 @@ the graphics APIs are built on those layers.
 
 | Layer | What it provides | Documentation |
 | --- | --- | --- |
-| 2D hardware | Blitter fills and copies for X11 acceleration | [Native 2D](docs/hardware/2d.md) |
+| 2D hardware | Fills, copies, turns by 180 degrees and blends for X11 acceleration | [Native 2D](docs/hardware/2d.md) |
 | 3D hardware | SGX535 geometry, rasterization and partial renders, driven by our own resident microkernel | [Native 3D](docs/hardware/3d.md), [microkernel](docs/hardware/microkernel.md) |
 | Kernel / display | DRM/KMS, panel scanout, VGA (GMA 500) and HDMI (GMA 600) outputs, overlay plane | [Kernel display](docs/internals/kernel/display.md), [display hardware](docs/hardware/display.md) |
 | Mesa / Gallium | Gallium driver with its own USE shader compiler | [Graphics](docs/internals/mesa/index.md), [compiler](docs/internals/compiler/index.md) |

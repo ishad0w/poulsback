@@ -486,6 +486,17 @@ static Bool show_front(ScrnInfoPtr scrn, struct poulsback_crtc *c, struct poulsb
     return ok && !set_crtc(pb, c, front->fb[c->index], connectors, n, k);
 }
 
+/* xf86CrtcRotate, which draws a new shadow. The drawing can lie in X's open 2D job, and the CRTC shows
+ * the shadow next. */
+static Bool rotate(struct poulsback *pb, xf86CrtcPtr crtc)
+{
+    if (!xf86CrtcRotate(crtc))
+        return FALSE;
+    if (crtc->rotatedData)
+        poulsback_exa_flush(pb);
+    return TRUE;
+}
+
 uint32_t poulsback_display_home_fb(void *crtc)
 {
     xf86CrtcPtr x = crtc;
@@ -552,7 +563,7 @@ static Bool crtc_set_mode_major(xf86CrtcPtr crtc, DisplayModePtr mode, Rotation 
         shadow = poulsback_shadow_for(crtc, &next);
     }
     ok = n && (!extended || aliased || shadow) && (turn || plane_turn(pb, c, FALSE)) &&
-         xf86CrtcRotate(crtc) &&
+         rotate(pb, crtc) &&
          show_front(scrn, c,
                     shadow              ? &shadow->front
                     : aliased           ? &alias
@@ -565,7 +576,7 @@ static Bool crtc_set_mode_major(xf86CrtcPtr crtc, DisplayModePtr mode, Rotation 
                    strerror(errno));
         c->rotation_prop = 0;
         crtc->driverIsPerformingTransform = XF86DriverTransformNone;
-        ok = xf86CrtcRotate(crtc) && show_front(scrn, c, &c->rotated, connectors, n, &k);
+        ok = rotate(pb, crtc) && show_front(scrn, c, &c->rotated, connectors, n, &k);
     }
     if (!ok) {
         pb->mode_error = n ? errno : ENODEV;

@@ -500,7 +500,7 @@ def build_kernel(options):
     versions = renderer.versions(timestamp, revision, source["version"])
     builder = kernel_builder(driver)
     # the release module never keeps POULSBACK_SELFCHECK, whatever the builder's environment;
-    # only this build gives the module a version
+    # the module's version is the packages' release
     archive, signature = builder.prepare_sources(
         inputs,
         output,

@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 /* EXA Composite on the 3D core, through the compiler, writer and engine Mesa uses
- * (docs/internals/mesa/x-rendering.md#exa-render). Prepare keeps the Pictures and Done draws the
- * collected rectangles; X does not wait for the jobs. Only a batch that is known not to be
- * submitted may be drawn again by fb. After an unknown result the engine and its BOs stay held and
+ * (docs/internals/mesa/x-rendering.md#exa-render); a plain Over and a turned copy go to the 2D core
+ * instead, in X's open 2D job. Prepare keeps the Pictures and Done draws the collected rectangles; X
+ * does not wait for the jobs. Only a batch that is known not to be submitted may be drawn again by
+ * fb. After an unknown result the engine and its BOs stay held and
  * the GPU is lost. */
 #include "poulsback_render.h"
 #include "poulsback_copy.h"
@@ -16,6 +17,7 @@
 #include "poulsback_refuse.h"
 #include "poulsback_video_draw.h"
 #include "poulsback_bo_uapi.h"
+#include "poulsback_exec_uapi.h"
 #include "sgx535_render.h"
 #include "sgx535_vertex.h"
 #include "sgx535_isp_words.h"
@@ -75,15 +77,19 @@ struct poulsback_render {
     unsigned long prepared, submitted, completed, quads, masked, refused;
     /* Xv's jobs, outside the counters above. */
     unsigned long video_jobs;
+    /* The 2D core's operation for the composite being collected, SUBMIT_2D's kind (0: the 3D core
+     * draws) and flags. */
+    uint32_t twod, twod_flags;
+    unsigned long twod_quads[2]; /* turned copies and Overs drawn by the 2D core */
     /* The route of the composite being collected. */
     enum poulsback_route_class route;
     Bool must_gpu;
     unsigned long declined; /* Requests the table's measured-fb rule left to fb. */
-    unsigned long gated;    /* Quads its size gate drew on fb. */
-    unsigned long
-        promoted_fb; /* Jobs on a promoted root buffer that only its own rule left to fb. */
-    /* Jobs onto a promoted root buffer the GPU drew: [0] an operand needed it, [1] over the cap;
-     * the largest of [1] in pixels. */
+    unsigned long gated;    /* Quads its size gate, or a turned read past the source, left to fb. */
+    /* 3D-core jobs onto a promoted root buffer: those that only its own rule left to fb; */
+    unsigned long promoted_fb;
+    /* those the GPU drew: [0] an operand needed it, [1] over the cap; the largest of [1] in
+     * pixels. */
     unsigned long promoted_gpu[2];
     uint64_t promoted_gpu_px_max;
     unsigned long op_quads[2]; /* Src and Over */
@@ -240,6 +246,27 @@ static Bool composite_ok(int op, PicturePtr src, PicturePtr mask, PicturePtr dst
            picture_supported(src, TRUE, FALSE) && (!mask || picture_supported(mask, FALSE, TRUE));
 }
 
+/* Whether the composite is a copy, turned by 180 degrees, of the same format from a drawable that is
+ * the whole of its pixmap. */
+static Bool turned_copy(int op, PicturePtr src, PicturePtr mask, PicturePtr dst)
+{
+    const DrawablePtr s = src ? src->pDrawable : NULL;
+    if (op != PictOpSrc || mask || !s || !src->transform || src->alphaMap ||
+        src->filter != PictFilterNearest || src->format != dst->format ||
+        !picture_supported(dst, FALSE, FALSE) || s->x || s->y)
+        return 0;
+    if (s->type == DRAWABLE_WINDOW) {
+        const PixmapPtr pixmap = s->pScreen->GetWindowPixmap((WindowPtr)s);
+        if (pixmap->drawable.width != s->width || pixmap->drawable.height != s->height)
+            return 0;
+#ifdef COMPOSITE
+        if (pixmap->screen_x || pixmap->screen_y)
+            return 0;
+#endif
+    }
+    return poulsback_copy_turn((const int32_t (*)[3])src->transform->matrix);
+}
+
 static Bool CheckComposite(int op, PicturePtr src, PicturePtr mask, PicturePtr dst)
 {
     struct poulsback_render *r =
@@ -250,7 +277,7 @@ static Bool CheckComposite(int op, PicturePtr src, PicturePtr mask, PicturePtr d
         r->single_over++;
         return FALSE;
     }
-    return composite_ok(op, src, mask, dst);
+    return composite_ok(op, src, mask, dst) || turned_copy(op, src, mask, dst);
 }
 
 /* PIXMAP's texture words as FORMAT. U8U8 reads an 8-bit pixmap as byte pairs (NV12's interleaved
@@ -363,12 +390,41 @@ static Bool operand_busy(struct poulsback_pixmap *priv)
     return priv->pending;
 }
 
+/* Collects rectangles for the 2D core. */
+static void begin_twod(struct poulsback_render *r, PicturePtr src, PicturePtr dst,
+                       PixmapPtr src_pixmap, PixmapPtr dst_pixmap, Bool must_gpu, Bool turned)
+{
+    poulsback_exa_settle(src_pixmap); /* blend_pct reads it */
+    r->picture[0] = src, r->picture[1] = NULL, r->picture[2] = dst;
+    r->sampled[0] = src_pixmap, r->sampled[1] = NULL;
+    r->target = dst_pixmap;
+    r->twod = turned ? POULSBACK_2D_COPY : POULSBACK_2D_OVER;
+    r->twod_flags = turned ? POULSBACK_2D_TURN_180 : 0;
+    r->route = POULSBACK_ROUTE_OVER_2D;
+    r->must_gpu = must_gpu;
+    r->active = TRUE;
+}
+
 static Bool prepare_composite(int op, PicturePtr src, PicturePtr mask, PicturePtr dst,
                               PixmapPtr src_pixmap, PixmapPtr mask_pixmap, PixmapPtr dst_pixmap)
 {
     struct poulsback *pb = pb_of(xf86ScreenToScrn(dst_pixmap->drawable.pScreen));
     struct poulsback_render *r = pb->render;
-    if (!r || !pb->accel || r->held || !composite_ok(op, src, mask, dst))
+    if (!r || !pb->accel || r->held)
+        return FALSE;
+    if (turned_copy(op, src, mask, dst)) {
+        if (!pb->twod_turn)
+            return FALSE;
+        struct poulsback_pixmap *s = exaGetPixmapDriverPrivate(src_pixmap);
+        poulsback_exa_pass_client_pixels(src_pixmap, dst_pixmap, poulsback_exa_now_ms());
+        /* fb reads an idle WB source at cache speed. */
+        if (!poulsback_exa_transfers(pb, src_pixmap, dst_pixmap) ||
+            (!(s->flags & POULSBACK_BO_CPU_WC) && !operand_busy(s)))
+            return FALSE;
+        begin_twod(r, src, dst, src_pixmap, dst_pixmap, TRUE, TRUE);
+        return TRUE;
+    }
+    if (!composite_ok(op, src, mask, dst))
         return FALSE;
     if (op == PictOpDst) {
         /* Nothing to draw: Composite ignores the rectangles. */
@@ -389,6 +445,20 @@ static Bool prepare_composite(int op, PicturePtr src, PicturePtr mask, PicturePt
     const uint32_t now = poulsback_exa_now_ms();
     poulsback_exa_pass_client_pixels(src_pixmap, dst_pixmap, now);
     poulsback_exa_pass_client_pixels(mask_pixmap, dst_pixmap, now);
+    /* Repeat None is transparent outside the source, where an Over draws nothing: the 2D core clips
+     * to the source, and to a target of any size. A target with alpha stays with the 3D core and
+     * fb: the 2D core's route was measured onto the front, which has none. */
+    if (pb->twod_over && op == PictOpOver && !mask && key.source == SGX535_RENDER_ARGB &&
+        key.target_opaque && key.source_repeat == SGX535_RENDER_NONE && src_pixmap &&
+        poulsback_exa_transfers(pb, src_pixmap, dst_pixmap)) {
+        struct poulsback_pixmap *s = exaGetPixmapDriverPrivate(src_pixmap);
+        const Bool must_gpu = (operand_busy(d) && !d->promoted) ||
+                              (s->flags & POULSBACK_BO_CPU_WC) || operand_busy(s);
+        if (!must_gpu && !(d->flags & POULSBACK_BO_CPU_WC))
+            return FALSE;
+        begin_twod(r, src, dst, src_pixmap, dst_pixmap, must_gpu, FALSE);
+        return TRUE;
+    }
     const Bool staged = !target_fits(dst_pixmap, d) && target_stages(dst_pixmap, d);
     if ((!staged && !target_fits(dst_pixmap, d)) || (src->pDrawable && !src_pixmap) ||
         (mask && !mask_pixmap))
@@ -617,10 +687,12 @@ static void fallback(struct poulsback_render *r, uint32_t first, uint32_t count)
     }
     for (uint32_t i = first; i < first + count; i++) {
         const struct poulsback_render_rect *q = &r->rect[i];
-        fbComposite((CARD8)r->program->op, r->picture[0], r->picture[1], r->picture[2],
-                    q->sx - offset[0][0], q->sy - offset[0][1], q->mx - offset[1][0],
-                    q->my - offset[1][1], q->dx - offset[2][0], q->dy - offset[2][1], q->width,
-                    q->height);
+        fbComposite((CARD8)(r->twod == POULSBACK_2D_COPY   ? PictOpSrc
+                            : r->twod == POULSBACK_2D_OVER ? PictOpOver
+                                                           : r->program->op),
+                    r->picture[0], r->picture[1], r->picture[2], q->sx - offset[0][0],
+                    q->sy - offset[0][1], q->mx - offset[1][0], q->my - offset[1][1],
+                    q->dx - offset[2][0], q->dy - offset[2][1], q->width, q->height);
     }
     for (unsigned t = 0; t < 3; t++)
         if (pixmap[t] && (t != 1 || pixmap[1] != pixmap[0]))
@@ -919,6 +991,48 @@ static bool staged_held(void *user)
 static const struct poulsback_render_stage_ops staged_ops = {staged_stage, staged_copy, staged_draw,
                                                              staged_fallback, staged_held};
 
+/* Whether the 2D core draws the collected Overs faster than fb: its cost has no band. */
+static Bool twod_wins(const struct poulsback_render *r, uint32_t total)
+{
+    uint64_t px = 0;
+    for (uint32_t i = 0; i < total; i++)
+        px += (uint64_t)r->rect[i].width * (uint64_t)r->rect[i].height;
+    const struct poulsback_pixmap *t = exaGetPixmapDriverPrivate(r->target);
+    return (t->promoted ? poulsback_route_gpu_promoted : poulsback_route_gpu)(r->route, r->must_gpu,
+                                                                              px, 0, total) &&
+           (r->must_gpu || poulsback_route_gpu_data(r->route, px, 0, blend_pct(r, total)));
+}
+
+/* Adds the collected rectangles to X's open 2D job. A turned copy's Repeat None would write zeros
+ * where the rectangle reads outside the source; fb draws such a one. */
+static void draw_twod(struct poulsback *pb, uint32_t total)
+{
+    struct poulsback_render *r = pb->render;
+    const PixmapPtr source = r->sampled[0];
+    if (!r->must_gpu && !twod_wins(r, total)) {
+        fallback(r, 0, total);
+        r->gated += total;
+        return;
+    }
+    for (uint32_t i = 0; i < total; i++) {
+        const struct poulsback_render_rect *q = &r->rect[i];
+        const BoxRec box = {q->dx, q->dy, q->dx + q->width, q->dy + q->height};
+        int x = q->sx, y = q->sy;
+        if (r->twod_flags) {
+            poulsback_copy_turned_from((const int32_t (*)[3])r->picture[0]->transform->matrix,
+                                       q->width, q->height, &x, &y);
+            if (x < 0 || y < 0 || x + q->width > source->drawable.width ||
+                y + q->height > source->drawable.height) {
+                fallback(r, i, 1);
+                r->gated++;
+                continue;
+            }
+        }
+        poulsback_exa_transfer(pb, source, r->target, r->twod, r->twod_flags, &box, x, y);
+        r->twod_quads[r->twod == POULSBACK_2D_OVER]++;
+    }
+}
+
 static void poulsback_render_flush(struct poulsback *pb)
 {
     struct poulsback_render *r = pb->render;
@@ -926,6 +1040,10 @@ static void poulsback_render_flush(struct poulsback *pb)
         return;
     uint32_t total = r->count;
     r->count = 0;
+    if (r->twod) {
+        draw_twod(pb, total);
+        return;
+    }
     if (!gpu_wins(r, total)) {
         /* Nothing was submitted, and the engine holds nothing to abort. */
         fallback(r, 0, total);
@@ -979,6 +1097,7 @@ static void DoneComposite(PixmapPtr dst)
     struct poulsback *pb = pb_of(xf86ScreenToScrn(dst->drawable.pScreen));
     poulsback_render_flush(pb);
     pb->render->active = pb->render->staged = FALSE;
+    pb->render->twod = pb->render->twod_flags = 0;
     memset(pb->render->picture, 0, sizeof(pb->render->picture));
     memset(pb->render->sampled, 0, sizeof(pb->render->sampled));
     pb->render->target = NULL;
@@ -1490,6 +1609,8 @@ void poulsback_render_close(struct poulsback *pb)
             "%s: Render coverage: %lu GPU quads inside their operands without the test; "
             "%lu runs kept it (twin refused)\n",
             POULSBACK_NAME, r->inside_quads, r->inside_kept);
+    xf86Msg(X_INFO, "%s: Render on the 2D core: %lu Overs, %lu turned copies\n", POULSBACK_NAME,
+            r->twod_quads[1], r->twod_quads[0]);
     xf86Msg(X_INFO, "%s: Render runs: %lu more runs where a flush changed its inside reads\n",
             POULSBACK_NAME, r->runs);
     xf86Msg(X_INFO, "%s: Render stage: %lu tiles of targets over 2048, %lu GPU quads\n",

@@ -902,7 +902,7 @@ during engine work ([HW-IRQ-003](../../re/register.md)).
 
 ### 2D jobs
 
-**2D jobs.** `SUBMIT_2D` lists up to 256 fills and copies, with up to 16 surfaces and 16
+**2D jobs.** `SUBMIT_2D` lists up to 256 fills, copies and Overs, with up to 16 surfaces and 16
 BOs, for the 2D core on a context.
 
 #### Planning and encoding
@@ -914,9 +914,9 @@ The planner (`kernel/engine/poulsback_twod.c`, host-tested) checks them in the i
   rules;
 - every operation's fields.
 
-It encodes operations through the [2D encoder](../../../src/raster/sgx535_2d_encoder.h),
-using `sgx535_2d_raster_fill` and `sgx535_2d_raster_copy`. A rectangle is clipped to its
-surfaces and an optional clip, so a no-op encodes nothing.
+It encodes operations through the [2D encoder](../../../src/raster/sgx535_2d_encoder.h), one
+function a kind: `sgx535_2d_raster_fill`, `_copy` and `_between` for a turned copy and an Over. A
+rectangle is clipped to its surfaces and an optional clip, so a no-op encodes nothing.
 
 **Unaligned destinations.** The 2D core writes a destination that starts off a 64-byte boundary
 about half as fast ([HW-2D-006](../../re/register.md)). So an operation that does and keeps at
@@ -925,15 +925,32 @@ aligned body.
 
 Inside one surface a copy toward larger x runs the body first, so neither command overwrites what
 the other still reads. Smaller operations stay one command to avoid the second command's
-overhead.
+overhead. An Over and a turned copy split alike; each half reads its own part of the source.
+
+**Large operations.** The 2D port holds 128 words. When an operation and what follows it in the job,
+scratch tail included, are more, and it writes over 2²¹ pixels after clipping, it becomes strips of
+as many whole rows as that holds. Each is split at the boundary as above; a copy toward larger y
+inside one surface runs from the bottom. The largest operations, 4064 × 4095 at 32 bpp and
+4095 × 4095 in RGB565, are eight strips, and one up to 1920 × 1080 stays whole.
+
+The [microkernel](../../hardware/microkernel.md#waits-and-failures) gives the GPU up after about 151
+ms without room in the port, and one running command can keep it full. On a GMA 500 large copies
+take 9 to 16 ns a pixel, depending on the stride, the largest at 32 bpp 205 to 233 ms. With 40 small
+copies behind it and no strips, the GPU was given up under the job and reset; in strips the same job
+ends, and a strip takes up to about 34 ms. On a GMA 600 that copy takes 111 to 114 ms. An operation
+that fits the port with what follows needs no strips: no word waits behind it, and strips would only
+keep the microkernel feeding for longer. The strips limit one wait for room, not the time the
+microkernel feeds a long job.
 
 **Errors.**
 
 | Request | Result |
 | --- | --- |
-| A copy between formats | `-EOPNOTSUPP` |
+| A copy between formats, an Over whose source is not ARGB8888 or whose target is RGB565 | `-EOPNOTSUPP` |
+| An Over or a turned copy within one BO | `-EINVAL` |
 | A malformed request | `-EINVAL` |
-| A job that would write more than `POULSBACK_2D_MAX_PIXELS` (2²⁵) pixels after clipping (each command's count from `sgx535_2d_raster_pixels`) | `-EINVAL`; this is about half a second of the core, a quarter of the job timeout |
+| An Over or a turned copy that would write more than `POULSBACK_2D_MAX_SLOW_PIXELS` (2¹⁶) pixels after clipping | `-EINVAL`: a limit far below a strip's. At the [measured rates](../../hardware/2d.md#measured-turned-copies) a command takes about a millisecond, and the slowest of the [narrow and tall ones](../../hardware/2d.md#narrow-and-tall-commands) took 1.8; one would need 2,300 ns a pixel to reach the 151 ms |
+| A job that would write more than `POULSBACK_2D_MAX_PIXELS` (2²⁵) pixels after clipping (each command's count from `sgx535_2d_raster_clipped`) | `-EINVAL`; this is about half a second of the core, a quarter of the job timeout |
 
 #### Fences and the scratch page
 
@@ -951,7 +968,13 @@ that job's directory ([HW-2D-004](../../re/register.md)).
 - The X server's DDX submits the Present copy of each windowed GL frame as a 2D job on
   its own context ([graphics](../mesa/index.md)). Mesa's images are 2D-class BOs, so the
   copy reads the client's buffer in X's file.
-- Mesa's `pipe->blit` copies between its own images as 2D jobs on its engine context.
+- The DDX's own jobs are EXA's fills and copies, [plain Overs and turned
+  copies](../mesa/x-rendering.md#composites-on-the-2d-core), and the copies to and from its stages.
+- Mesa's 2D jobs on its engine context are `pipe->blit`'s copies between its own images, the copies
+  and clears of a [drawable over 2048](../mesa/frames.md#wide-window-stage), and [staged
+  reads](../mesa/index.md#staged-reads-of-write-combined-images).
+- The VA-API driver's are [staged reads](../video/va-driver.md#staged-reads-through-the-2d-core) and
+  the copy of a [skipped VC-1 picture](../video/va-driver.md#vc-1-skipped-pictures).
 
 #### Running a 2D job
 
@@ -976,7 +999,7 @@ The start:
 
 A work item then feeds the words to the slave port (`0x4000`), at most `0x60` per burst
 and no more than `SOCIF` has room for. Each bit-27 interrupt either requeues the feeding
-or completes the job: the count must have advanced by 2 per encoded operation and the
+or completes the job: the count must have advanced by 2 per command and the
 core must not be busy. A count past the plan wedges the engine.
 
 A job whose operations were all clipped away starts nothing: it signals when the 2D job run before

@@ -33,4 +33,12 @@ void poulsback_copy_within(void *map, ptrdiff_t pitch, int sx, int sy, int dx, i
  * y. */
 bool poulsback_copy_flips(const int32_t transform[3][3], int *rows);
 
+/* Whether a 16.16 picture TRANSFORM turns its source by 180 degrees and moves it by whole pixels. */
+bool poulsback_copy_turn(const int32_t transform[3][3]);
+
+/* The top left corner of the source rectangle that such a TRANSFORM turns into the WIDTH x HEIGHT
+ * one at (*X, *Y). */
+void poulsback_copy_turned_from(const int32_t transform[3][3], int width, int height, int *x,
+                                int *y);
+
 #endif

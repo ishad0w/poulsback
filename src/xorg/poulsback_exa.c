@@ -24,6 +24,7 @@
 #include <linux/sync_file.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pixman.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -409,8 +410,40 @@ static FbBits *row(uint32_t i, int y)
     return (FbBits *)(void *)((char *)job.privs[i]->map + (size_t)y * job.surfaces[i].stride);
 }
 
-/* A refused job's operations, by fb after the waits its own access would make. A copy within one
- * pixmap goes in the direction that reads each pixel before it is written. */
+static pixman_image_t *image(uint32_t i)
+{
+    const struct poulsback_2d_surface *s = &job.surfaces[i];
+    return pixman_image_create_bits_no_clear(
+        s->format == POULSBACK_2D_ARGB8888 ? PIXMAN_a8r8g8b8 : PIXMAN_x8r8g8b8, (int)s->width,
+        (int)s->height, job.privs[i]->map, (int)s->stride);
+}
+
+/* An Over or a turned copy by pixman. Without memory for its images nothing is drawn, as fb draws
+ * nothing then. */
+static void transfer_on_cpu(const struct poulsback_2d_op *o)
+{
+    const Bool over = o->kind == POULSBACK_2D_OVER;
+    const int w = (int)o->rect.width, h = (int)o->rect.height;
+    pixman_image_t *from = image(o->src), *to = image(o->dst);
+    pixman_transform_t t;
+    pixman_transform_init_identity(&t);
+    if (o->flags) { /* at (0, 0) of the turned rectangle, its source pixel */
+        t.matrix[0][0] = t.matrix[1][1] = -pixman_fixed_1;
+        t.matrix[0][2] = pixman_int_to_fixed(o->src_x + w);
+        t.matrix[1][2] = pixman_int_to_fixed(o->src_y + h);
+    }
+    if (from && to && pixman_image_set_transform(from, &t))
+        pixman_image_composite32(over ? PIXMAN_OP_OVER : PIXMAN_OP_SRC, from, NULL, to,
+                                 over ? o->src_x : 0, over ? o->src_y : 0, 0, 0, o->rect.x,
+                                 o->rect.y, w, h);
+    if (from)
+        pixman_image_unref(from);
+    if (to)
+        pixman_image_unref(to);
+}
+
+/* A refused job's operations, after the waits fb's access makes: by fb, Overs and turned copies by
+ * pixman. A copy within one pixmap goes in the direction that reads before it writes. */
 static void draw_on_cpu(void)
 {
     for (uint32_t i = 0; i < job.surface_count; i++) {
@@ -426,6 +459,8 @@ static void draw_on_cpu(void)
             fbSolid(row(o->dst, o->rect.y), stride, o->rect.x * 32, 32, (int)o->rect.width * 32,
                     (int)o->rect.height, fbAnd((int)o->rop, o->pixel, FB_ALLONES),
                     fbXor((int)o->rop, o->pixel, FB_ALLONES));
+        else if (o->kind == POULSBACK_2D_OVER || o->flags)
+            transfer_on_cpu(o);
         else
             fbBlt(row(o->src, o->src_y), (FbStride)(job.surfaces[o->src].stride / sizeof(FbBits)),
                   o->src_x * 32, row(o->dst, o->rect.y), stride, o->rect.x * 32,
@@ -595,6 +630,7 @@ static void begin(struct poulsback *pb, PixmapPtr src, PixmapPtr dst)
 /* From this many pixels on an operation is a job of its own: within one job each command's FENCE
  * waits for the previous command's writes to drain (HW-2D-003). */
 #define ALONE_PIXELS 65536
+_Static_assert(ALONE_PIXELS <= POULSBACK_2D_MAX_SLOW_PIXELS, "a strip of a turned copy or an Over");
 
 static void add(struct poulsback *pb, struct poulsback_2d_op o)
 {
@@ -895,6 +931,33 @@ Bool poulsback_exa_copies(PixmapPtr pixmap)
     return twod(pixmap);
 }
 
+Bool poulsback_exa_transfers(const struct poulsback *pb, PixmapPtr src, PixmapPtr dst)
+{
+    return pb->accel && twod(src) && twod(dst) &&
+           ((struct poulsback_pixmap *)exaGetPixmapDriverPrivate(src))->handle !=
+               ((struct poulsback_pixmap *)exaGetPixmapDriverPrivate(dst))->handle;
+}
+
+void poulsback_exa_transfer(struct poulsback *pb, PixmapPtr src, PixmapPtr dst, uint32_t kind,
+                            uint32_t flags, const BoxRec *box, int sx, int sy)
+{
+    const int w = box->x2 - box->x1, h = box->y2 - box->y1;
+    /* Under ALONE_PIXELS, so that the strips share a job. */
+    const int rows = kind == POULSBACK_2D_OVER || flags ? (ALONE_PIXELS - 1) / w : h;
+    begin(pb, src, dst);
+    for (int y = 0; y < h; y += rows) {
+        const int n = min(rows, h - y);
+        add(pb, (struct poulsback_2d_op){.kind = kind,
+                                         .flags = flags,
+                                         .rop = kind == POULSBACK_2D_COPY ? GXcopy : 0,
+                                         .rect = {box->x1, box->y1 + y, (uint32_t)w, (uint32_t)n},
+                                         .src_x = sx,
+                                         .src_y =
+                                             sy + (flags & POULSBACK_2D_TURN_180 ? h - y - n : y)});
+    }
+    op.src = op.dst = NULL;
+}
+
 Bool poulsback_exa_copy(struct poulsback *pb, PixmapPtr src, PixmapPtr dst, int sx, int sy, int dx,
                         int dy, int w, int h)
 {
@@ -902,13 +965,8 @@ Bool poulsback_exa_copy(struct poulsback *pb, PixmapPtr src, PixmapPtr dst, int 
         return FALSE;
     op.alu = GXcopy;
     op.masked = FALSE;
-    begin(pb, src, dst);
-    add(pb, (struct poulsback_2d_op){.kind = POULSBACK_2D_COPY,
-                                     .rop = GXcopy,
-                                     .rect = {dx, dy, (uint32_t)w, (uint32_t)h},
-                                     .src_x = sx,
-                                     .src_y = sy});
-    op.src = op.dst = NULL;
+    const BoxRec box = {dx, dy, dx + w, dy + h};
+    poulsback_exa_transfer(pb, src, dst, POULSBACK_2D_COPY, 0, &box, sx, sy);
     poulsback_exa_flush(pb);
     return TRUE;
 }
@@ -1458,8 +1516,13 @@ Bool poulsback_exa_init(ScreenPtr screen, struct poulsback *pb)
         free(exa);
         return FALSE;
     }
+    struct poulsback_bo_info info = {.abi = POULSBACK_BO_ABI, .handle = pb->front.handle};
     pb->exa = exa;
     pb->accel = !pb->lost;
+    if (drmIoctl(pb->fd, DRM_IOCTL_PB_BO_INFO, &info))
+        info.features = 0;
+    pb->twod_turn = (info.features & POULSBACK_BO_FEATURE_2D_TURN) != 0;
+    pb->twod_over = (info.features & POULSBACK_BO_FEATURE_2D_OVER) != 0;
     if (pb->lost)
         xf86Msg(X_INFO, "%s: EXA: the GPU was lost in an earlier generation: 2D stays off\n",
                 POULSBACK_NAME);
