@@ -13146,9 +13146,10 @@ static uint32_t fetch_folds(uint32_t beside, bool looped, uint32_t leaf, unsigne
             &b, I(.op = SGX535_FS_TEX, .dim = 2, .comp = (uint8_t)(beside >> 8), .src = {v, v, v}));
         x = op2(&b, SGX535_FS_ADD, x, add(&b, I(.op = SGX535_FS_TEXC, .src = {t})));
     }
-    for (uint16_t k = 0; k < guards; k++)
+    for (unsigned k = 0; k < guards; k++)
         x = add(&b, I(.op = SGX535_FS_SEL,
-                      .src = {add(&b, I(.op = SGX535_FS_UNIFORM, .index = k, .comp = 2)), x, v}));
+                      .src = {add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)k, .comp = 2)),
+                              x, v}));
     outputs(&b, x, x, x, x);
     return sgx535_fs_fold_candidates(b.ir, b.n, f);
 }

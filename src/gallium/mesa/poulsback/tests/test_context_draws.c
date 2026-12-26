@@ -340,9 +340,12 @@ static void array_program(char text[4096], const char *head, const char *body, c
     int n = snprintf(text, 4096,
                      "%sDCL TEMP[0..%u], ARRAY(1), LOCAL\nDCL ADDR[0]\n%sMOV TEMP[0](1), %s\n",
                      head, ARRAY - 1, body, in);
-    for (unsigned k = 1; k < ARRAY; k++)
+    for (unsigned k = 1; k < ARRAY; k++) {
+        CHECK(n > 0 && n < 4096);
         n += snprintf(text + n, 4096 - (size_t)n, "MAD TEMP[%u](1), TEMP[%u](1).yzwx, %s, %s\n", k,
                       k - 1, in, in);
+    }
+    CHECK(n > 0 && n < 4096);
     n += snprintf(text + n, 4096 - (size_t)n,
                   "ARL ADDR[0].x, %s.xxxx\nMOV %s, TEMP[ADDR[0].x](1)\nEND\n", in, out);
     CHECK(n < 4096);

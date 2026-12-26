@@ -48,7 +48,7 @@ def installs(text):
     """(source, destination) of every `install` in a shell recipe, outer quotes removed."""
     found = []
     for line in commands(text):
-        match = re.match(r'install(?: -m ?\d+| -[A-Za-z0-9]+)* (.+) ("[^"]+"|\S+)$', line)
+        match = re.match(r'install(?: -m \d+| -[A-Za-z0-9]+)* (.+) ("[^"]+"|\S+)$', line)
         if match:
             sources = match.group(1).strip().strip('"').split('" "')
             found.extend((source, match.group(2).strip('"')) for source in sources)
