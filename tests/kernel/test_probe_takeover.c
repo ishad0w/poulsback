@@ -527,12 +527,13 @@ static int psb_modeset_init(struct drm_device *dev)
     fx_priv.modeset = true;
     return 0;
 }
-/* drm_probe_helper.c: it queues the poll of a VGA connector unless poll_running is set, which the
- * console's probe does on 6.1: no poll runs from the load on there. */
+/* drm_probe_helper.c: it queues the poll unless poll_running is set, which the console's probe does
+ * on 6.1: no poll runs from the load on there, but on Tunnel Creek (HW-TNC-013). */
 static void drm_kms_helper_poll_init(struct drm_device *dev)
 {
     assert(dev == &fx_priv.dev);
-    assert(dev->mode_config.poll_running == (LINUX_SERIES < 606 && fx_count(E_FBDEV_INIT)));
+    assert(dev->mode_config.poll_running ==
+           (LINUX_SERIES < 606 && fx_count(E_FBDEV_INIT) && !IS_TNC(dev)));
     fx_hit(E_POLL_INIT, 0);
 }
 static void drm_kms_helper_poll_fini(struct drm_device *dev)
@@ -1523,6 +1524,9 @@ int main(void)
     failures_before_the_gate();
     takeover_after_the_checks(0x8108);
     takeover_after_the_checks(0x4100);
+    /* HW-TNC-013: Tunnel Creek with a console; drm_kms_helper_poll_init checks that the poll starts. */
+    fx_reset(0x4108);
+    assert(fx_probe() == 0 && fx_count(E_FBDEV_INIT) == 1 && fx_count(E_POLL_INIT) == 1);
     failed_removals();
     failures_after_the_console();
     backlight_cases();

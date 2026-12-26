@@ -138,13 +138,12 @@ static int psb_intel_lvds_get_modes_body(struct drm_connector *c)
     (void)c;
     return body();
 }
-#if LINUX_SERIES < 606
+/* A poll does not force: the body then reads no EDID of a display that stays. */
+static bool forced;
 static enum drm_connector_status psb_intel_sdvo_detect_body(struct drm_connector *c, bool force)
-#else
-static enum drm_connector_status psb_intel_sdvo_detect_body(struct drm_connector *c)
-#endif
 {
     (void)c;
+    forced = force;
     body();
     return connector_status_connected;
 }
@@ -275,7 +274,8 @@ int main(void)
     struct gma_acpi_backlight bl = {.dev = &owner.dev, .br = &levels};
     struct backlight_device bd = {.data = &bl};
     assert(!psb_intel_lvds_get_modes(&c));
-    assert(psb_intel_sdvo_detect(&c, false) == connector_status_connected);
+    assert(psb_intel_sdvo_detect(&c, true) == connector_status_connected && forced);
+    assert(psb_intel_sdvo_detect(&c, false) == connector_status_connected && !forced);
     assert(!psb_intel_sdvo_get_modes(&c));
     assert(!psb_intel_sdvo_set_property(&c, &p, 1));
     assert(!gma_i2c_pre_xfer(&a));

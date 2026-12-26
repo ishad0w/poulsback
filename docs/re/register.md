@@ -233,6 +233,7 @@ and device.
 | <a id="hw-tnc-010"></a>HW-TNC-010 | The GMBUS transfer ends with its own STOP and an idle bus | T | [Platforms](../hardware/platforms.md#hw-tnc-010) |
 | <a id="hw-tnc-011"></a>HW-TNC-011 | The MSVDX core, its window and clock gating | B, T | [Platforms](../hardware/platforms.md#hw-tnc-011) |
 | <a id="hw-tnc-012"></a>HW-TNC-012 | Pipe B's pixel counter waits inside the line before the vblank | T | [Platforms](../hardware/platforms.md#hw-tnc-012) |
+| <a id="hw-tnc-013"></a>HW-TNC-013 | A display is noticed by asking the receiver | T | [Platforms](../hardware/platforms.md#hw-tnc-013) |
 
 ## MSVDX boundary
 

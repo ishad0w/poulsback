@@ -558,17 +558,21 @@ adjusted mode and the encoder's timings keep the dot clock.
 
 ### SDVO detection
 
-Nothing polls the SDVO connector (Poulsbo's VGA, Tunnel Creek's HDMI) from the load on: a monitor is noticed when user space asks for
-a probe (`xrandr`). A poll holds the connector lock for some 45 ms, 30 ms of them a wait for an
-encoder with TV outputs, and a page flip that comes meanwhile waits for it. The DRM core would poll
-every 10 s:
+Nothing polls Poulsbo's VGA from the load on: a monitor is noticed when user space asks for a probe
+(`xrandr`). A poll holds the connector lock for some 45 ms there, 30 ms of them a wait for an
+encoder with TV outputs, and a page flip that comes meanwhile waits for it. Tunnel Creek's HDMI is
+polled ([HW-TNC-013](../../hardware/platforms.md#hw-tnc-013)): its bus runs in hardware, and the
+one receiver tried has no TV outputs. The DRM core would poll VGA too, every 10 s:
 
 - From 6.6 on it always starts the poll, after every sleep too. There the driver does not mark the
-  connector for polling.
-- On 6.1 the driver does not start the poll after its console's probe. It runs only once a probe that
-  user space asks for has found a change, and ends at the next sleep. If the console never probed
-  (fbdev emulation is off), the core starts it at the load. The connector is marked for plugging and
-  unplugging (stock gma500: plugging only), so a poll asks with a monitor connected too.
+  VGA connector for polling.
+- On 6.1 the core does not start the poll after the console's probe, and the driver starts it on
+  Tunnel Creek alone. For VGA it runs only once a probe that user space asks for has found a change,
+  and ends at the next sleep. If the console never probed (fbdev emulation is off), the core starts it
+  at the load. The VGA connector is marked for plugging and unplugging (stock gma500: plugging only),
+  so a poll asks with a monitor connected too. It stays marked on 6.1 alone because the poll is this
+  rare there. A VGA output of a Tunnel Creek's receiver
+  would be polled from the load on; no such board was tried.
 
 6.1's poll asks the encoder what it senses, and reads the EDID only when no monitor was connected
 before: on Poulsbo the driver makes the DDC bus's clock itself, so by calculation one 128-byte block keeps a CPU

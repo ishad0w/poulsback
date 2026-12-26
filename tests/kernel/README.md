@@ -80,8 +80,8 @@ These need a staged kernel build or the locked Linux source:
   Tunnel Creek's takes the EDID from the GPIO bus alone (HW-TNC-002).
   [test_sdvo_init.c](test_sdvo_init.c) fails each step of the SDVO encoder's init in turn on a
   device with every output: no connector of the freed encoder, allocation or DDC adapter stays,
-  and another encoder's connector does. On 6.1 its VGA detection reads no EDID in a poll that
-  finds a monitor connected already.
+  and another encoder's connector does. Its HDMI detection, polled on Tunnel Creek alone,
+  reads no EDID in a poll that finds a monitor connected already; nor, on 6.1, does its VGA detection.
   And [test_probe_takeover.c](test_probe_takeover.c): the module's load stops what it started when a
   later start fails, and its unload waits for the RCU callbacks before the page pools go; the probe
   and load remove the firmware framebuffer and vgacon only after the SGX identity gate passed (once
@@ -106,7 +106,7 @@ These need a staged kernel build or the locked Linux source:
   LVDS port word, the table of hooks, the outputs of a load, pipe B's mode set and DPMS),
   GMBUS ([test_gmbus.c](test_gmbus.c):
   messages of any length, zero included, with their whole command words, Tunnel Creek's STOP after the
-  wait phase, its index cycle and timeout, and the adapters' teardown), ACPI backlight
+  wait phase, its index cycle and timeout, the length of the driver's sleeps, and the adapters' teardown), ACPI backlight
   ([test_acpi_backlight.c](test_acpi_backlight.c): the panel's choice, its range and first level,
   the device's end, its level read and set, the firmware's power switch) and Poulsbo backlight
   ([test_vbt_backlight.c](test_vbt_backlight.c): tables with and without the panel's data)
