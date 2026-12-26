@@ -4,7 +4,10 @@
 """The packages workflow's host side: image recipes and tags, the run plan, the install-log check
 and packaging/build.py's CI stages."""
 
+import contextlib
+import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
@@ -181,6 +184,54 @@ class TestPackageCheck(unittest.TestCase):
             self.assertIn(form, self.check.UNCLEAN)
             self.assertTrue((ROOT / "packaging/tests/formats" / f"{form}.sh").is_file(), form)
 
+    def test_a_failed_relations_case_is_a_problem(self):
+        cases = []
+
+        def docker(*arguments, **kwargs):
+            cases.append(arguments[-2:])
+            status = int(arguments[-1] == "wayland")
+            return subprocess.CompletedProcess(arguments, status, "out\n", "FAIL x\n")
+
+        with (
+            tempfile.TemporaryDirectory() as work,
+            unittest.mock.patch.object(self.check, "docker", docker),
+        ):
+            problems = self.check.relations("deb", Path(work), "image", "trixie", Path(work))
+            self.assertEqual(Path(work, "relations-wayland.log").read_text(), "out\nFAIL x\n")
+        script = "/check/deb-relations.sh"
+        self.assertEqual(cases, [(script, "switch"), (script, "wayland")])
+        self.assertEqual(problems, ["relations wayland failed (relations-wayland.log)"])
+
+    def test_the_result_names_the_relations_only_when_they_were_checked(self):
+        for options, checked in (
+            ([], "lint, install"),
+            (["--relations"], "lint, install, relations"),
+        ):
+            with (
+                self.subTest(checked=checked),
+                tempfile.TemporaryDirectory() as work,
+                unittest.mock.patch.multiple(
+                    self.check,
+                    lint=lambda *_: True,
+                    install=lambda *_: [],
+                    relations=lambda *_: [],
+                ),
+                contextlib.redirect_stdout(io.StringIO()) as printed,
+            ):
+                Path(work, "manifest.json").write_text('{"target": "debian-13-i386"}')
+                output = Path(work, "checks").resolve()
+                arguments = ["package-check.py", work, str(output), "--test-image", "i", *options]
+                with (
+                    unittest.mock.patch.object(sys, "argv", arguments),
+                    self.assertRaises(SystemExit) as end,
+                ):
+                    self.check.main()
+                self.assertEqual(end.exception.code, 0)
+                self.assertEqual((output / "result.txt").read_text(), f"PASS ({checked})\n")
+                self.assertEqual(
+                    printed.getvalue(), f"debian-13-i386: PASS ({checked}; logs in {output})\n"
+                )
+
 
 class TestBuildStages(unittest.TestCase):
     def run_build(self, *arguments):
@@ -233,12 +284,30 @@ class TestBuildStages(unittest.TestCase):
 
 
 class TestRelease(unittest.TestCase):
-    def run_release(self, cells):
+    CELL = {"target": "void-i686", "series": "6.1"}
+
+    def run_release(self, cells, archives=None, result="PASS (lint, install)\n"):
+        """Close a run with CELLS planned; ARCHIVES builds CELL, whose manifest names one source
+        archive per key: its value is the file handed over, None for a lost one. RESULT is what
+        package-check.py wrote for it."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             out, sources = tmp / "out", tmp / "sources"
             out.mkdir()
             sources.mkdir()
+            if archives is not None:
+                cell = out / "void-i686-linux-6.1"
+                (cell / "checks").mkdir(parents=True)
+                if result is not None:
+                    (cell / "checks/result.txt").write_text(result)
+                manifest = dict.fromkeys(("release_id", "release", "commit", "kernel_release"), "r")
+                if "apps_source" in archives:
+                    manifest["apps"] = {"mpv": {}}
+                for key, name in archives.items():
+                    manifest[key] = hashlib.sha256(key.encode()).hexdigest()
+                    if name:
+                        (sources / name).write_text(key)
+                (cell / "manifest.json").write_text(json.dumps(manifest))
             return subprocess.run(
                 [
                     sys.executable,
@@ -248,9 +317,9 @@ class TestRelease(unittest.TestCase):
                     str(out),
                     str(sources),
                     "--series",
-                    "[]",
+                    json.dumps(["6.1"] if archives is not None else []),
                     "--build-epoch",
-                    "1",
+                    "1800000000",
                     "--release-dir",
                     str(tmp / "release"),
                     "--sources-dir",
@@ -263,9 +332,42 @@ class TestRelease(unittest.TestCase):
             )
 
     def test_a_planned_target_that_did_not_build_fails_the_release(self):
-        result = self.run_release([{"target": "void-i686", "series": "6.1"}])
+        result = self.run_release([self.CELL])
         self.assertEqual(result.returncode, 1)
         self.assertIn("| void-i686-linux-6.1 | not built | not checked | |", result.stdout)
+
+    def test_a_missing_source_archive_fails_the_release(self):
+        archives = {"corresponding_source": "k.tar", "graphics_source": "g.tar"}
+        apps = {**archives, "apps_source": "a.tar"}
+        for complete in (archives, apps):
+            result = self.run_release([self.CELL], complete)
+            self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
+        for key in apps:
+            with self.subTest(key):
+                result = self.run_release([self.CELL], {**apps, key: None})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"| void-i686-linux-6.1 | no archive for {key} | | |", result.stdout)
+        # A manifest that does not name the archive at all
+        result = self.run_release([self.CELL], {"corresponding_source": "k.tar"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("no archive for graphics_source", result.stdout)
+
+    def test_a_target_with_problems_fails_the_release(self):
+        archives = {"corresponding_source": "k.tar", "graphics_source": "g.tar"}
+        relations = "relations switch failed (relations-switch.log)"
+        for text, shown, status in (
+            ("PASS (lint, install, relations)\n", "PASS (lint, install, relations)", 0),
+            (relations + "\n", relations, 1),
+            ("PASS\n", "PASS", 1),
+            ("PASS (lint, install", "PASS (lint, install", 1),
+            ("PASS (lint, install)\nx failed\n", "PASS (lint, install)", 1),
+            ("", "not checked", 1),
+            (None, "not checked", 1),
+        ):
+            with self.subTest(text):
+                result = self.run_release([self.CELL], archives, text)
+                self.assertEqual((result.returncode, result.stderr), (status, ""), result.stdout)
+                self.assertIn(f" | {shown} | ", result.stdout)
 
     def test_nothing_planned_and_nothing_built_fails_the_release(self):
         result = self.run_release([])

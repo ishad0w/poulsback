@@ -4,7 +4,9 @@
 
 """Close a packages run (.github/workflows/packages.yml): write release-linux-<series>.json for the
 targets that built, SHA256SUMS over every file of the release, one copy of each corresponding-source
-archive, and a Markdown summary of the targets on stdout."""
+archive, and a Markdown summary of the targets on stdout. Exits 1 when a planned target did not build,
+a built one failed its checks, or a built target's kernel or graphics sources, or those of the
+applications it built, are not named in its manifest or not among the archives."""
 
 import argparse
 import hashlib
@@ -16,6 +18,8 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# What packaging/tests/package-check.py writes for a target without problems.
+PASSED = ("PASS (lint, install)", "PASS (lint, install, relations)")
 
 
 def digest(path):
@@ -38,7 +42,7 @@ def main():
     out = options.out.resolve()
     release = options.release_dir.resolve()
     release.mkdir(parents=True)
-    rows, built = [], {}
+    rows, built, named = [], {}, {}
     for series in json.loads(options.series):
         cells = sorted(p for p in out.glob(f"*-linux-{series}") if (p / "manifest.json").is_file())
         if cells:
@@ -66,7 +70,8 @@ def main():
         for cell in cells:
             manifest = json.loads((cell / "manifest.json").read_text())
             result = cell / "checks/result.txt"
-            verdict = result.read_text().strip() if result.is_file() else "not checked"
+            verdict = result.read_text().strip() if result.is_file() else ""
+            verdict = verdict or "not checked"
             packages = [p for p in (cell / "candidate").rglob("*") if p.is_file()]
             size = sum(p.stat().st_size for p in packages) / 2**20
             images = ", ".join(
@@ -76,6 +81,9 @@ def main():
                 f"| {cell.name} | {len(packages)} files, {size:.0f} MiB | {verdict.splitlines()[0]} | {images} |"
             )
             built[cell.name] = verdict
+            sources = ["corresponding_source", "graphics_source"]
+            sources += ["apps_source"] if manifest.get("apps") else []
+            named[cell.name] = {key: manifest.get(key) for key in sources}
     sums = []
     for path in sorted(out.rglob("*")):
         if path.is_file() and "checks" not in path.relative_to(out).parts:
@@ -98,8 +106,15 @@ def main():
     planned = [f"{c['target']}-linux-{c['series']}" for c in json.loads(options.cells)]
     missing = [name for name in planned if name not in built]
     rows += [f"| {name} | not built | not checked | |" for name in missing]
+    lost = [
+        f"| {name} | no archive for {key} | | |"
+        for name, archives in named.items()
+        for key, value in archives.items()
+        if value not in seen
+    ]
+    rows += lost
     print("\n".join(rows) or "| (no target built) | | | |")
-    if missing or not built or any(v != "PASS" for v in built.values()):
+    if missing or lost or not built or any(v not in PASSED for v in built.values()):
         raise SystemExit(1)
 
 

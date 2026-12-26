@@ -24,10 +24,27 @@ say() {
     printf 'poulsback cpu_power_control: %s\n' "$1" >&2
 }
 
+# Whether the configuration sets a voltage.
+sets_voltage() {
+    while read -r name _ || [ -n "$name" ]; do
+        case "$name" in voltage_max_mV | pstate_mV) return 0 ;; esac
+    done < "$conf"
+    return 1
+}
+
+# The controls are there and, for a voltage, the CPU's P-states: the driver refuses a voltage
+# until acpi-cpufreq has brought their table, which can be later than the controls.
+ready() {
+    [ -d "$controls" ] || return 1
+    [ -z "$voltage" ] || [ -n "$(cat "$controls/pstates" 2>/dev/null)" ]
+}
+
 # Each "NAME VALUE" line of the configuration into the control of that name.
 apply() {
+    voltage=
+    sets_voltage && voltage=1
     waited=0
-    while [ ! -d "$controls" ]; do
+    while ! ready; do
         # The module is loaded with the controls switched off: they never appear.
         case "$(cat "$param" 2>/dev/null)" in
             N | 0)
@@ -35,6 +52,10 @@ apply() {
                 return 1
                 ;;
         esac
+        if [ "$waited" -ge 60 ] && [ -d "$controls" ]; then
+            say "no P-states after 60 s (acpi-cpufreq not running, or its table not accepted): the voltages are refused"
+            break
+        fi
         if [ "$waited" -ge 60 ]; then
             say "no $controls after 60 s (driver not loaded, or not a supported CPU): nothing applied"
             return 1

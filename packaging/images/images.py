@@ -158,7 +158,7 @@ def copy(source, registry, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("refs", "missing", "build", "copy"):
+    for name in ("refs", "build", "copy"):
         command = sub.add_parser(name)
         command.add_argument("--registry", required=True, help="e.g. ghcr.io/OWNER")
         command.add_argument("--target", action="append", help="default: every enabled target")
@@ -175,13 +175,6 @@ def main():
     if options.command == "refs":
         json.dump({t: references(registry, t) for t in targets}, sys.stdout, indent=2)
         print()
-    elif options.command == "missing":
-        missing = [
-            t
-            for t in targets
-            if not all(exists(r) for r in references(registry, t)["roles"].values())
-        ]
-        print(json.dumps(missing))
     elif options.command == "copy":
         for target in targets:
             copy(options.source.rstrip("/").lower(), registry, target)

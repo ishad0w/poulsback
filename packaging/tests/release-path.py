@@ -120,10 +120,11 @@ class Distro:
 
 class Apt(Distro):
     # The guest's own apt runs (its daily timers) hold the dpkg lock for a while after boot.
-    run_apt = (
-        "DEBIAN_FRONTEND=noninteractive apt-get -y -q -o DPkg::Lock::Timeout=600 "
+    apt_options = (
+        "-y -q -o DPkg::Lock::Timeout=600 "
         "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
     )
+    run_apt = f"DEBIAN_FRONTEND=noninteractive apt-get {apt_options}"
     kernel_glob = "'linux-image-*poulsback*'"
     xorg_core, xlibre_core = "xserver-xorg-core", "xserver-xlibre-core"
     libdir, system_mesa = "/usr/lib/i386-linux-gnu", "libegl-mesa0"
@@ -162,7 +163,9 @@ class Apt(Distro):
 
     def upgrade(self):
         # apt (not apt-get) upgrade installs the new dependencies of upgraded metapackages.
-        self.guest.run(self.run_apt.replace("apt-get", "apt", 1) + " upgrade", timeout=1800)
+        self.guest.run(
+            f"DEBIAN_FRONTEND=noninteractive apt {self.apt_options} upgrade", timeout=1800
+        )
 
     def autoremove(self):
         self.guest.run(f"{self.run_apt} autoremove", timeout=1800)
@@ -434,10 +437,13 @@ class Portage(Distro):
         return self.guest.run(f"qfile -qC {path}", check=False)
 
     def prepare_apps(self, systems):
-        """The USE flags the overlay's application builds were made with (their apps image),
-        then the system packages, from the binary host or built: hours, not one install's hour."""
-        use = Path(__file__).resolve().parents[1] / "targets/gentoo/apps.package.use"
-        self.guest.run("cat > /etc/portage/package.use/zz-pb-apps", data=use.read_bytes())
+        """The USE flags the overlay's application builds were made with (their apps image, whose
+        zz-pb-glamor turns Mesa's vaapi off again: the last flag of a file wins), then the system
+        packages, from the binary host or built: hours, not one install's hour."""
+        image = Path(__file__).resolve().parents[1] / "images/gentoo-i686/package.use"
+        use = b"".join((image / name).read_bytes() for name in ("zz-pb-apps", "apps-autounmask"))
+        use += b"media-libs/mesa wayland -vaapi\n"
+        self.guest.run("cat > /etc/portage/package.use/zz-pb-apps", data=use)
         self.guest.run(f"{self.emerge} --noreplace {' '.join(systems)}", timeout=6 * 3600)
 
     def take_app(self, key, system):
