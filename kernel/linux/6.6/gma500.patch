@@ -5637,7 +5637,7 @@
  #define IS_PSB(drm) ((to_pci_dev((drm)->dev)->device & 0xfffe) == 0x8108)
  #define IS_MRST(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x4100)
 -#define IS_CDV(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x0be0)
-+/* Tunnel Creek (Atom E6xx, HW-TNC-001 to HW-TNC-010): IS_MRST matches it too. */
++/* Tunnel Creek (Atom E6xx, HW-TNC-001 to HW-TNC-011): IS_MRST matches it too. */
 +#define IS_TNC(drm) (to_pci_dev((drm)->dev)->device == 0x4108)
  
  /* Hardware offsets */

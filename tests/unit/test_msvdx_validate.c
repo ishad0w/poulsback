@@ -785,14 +785,15 @@ static void test_valid_and_rebasing(void)
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, &used) != MSVDX_OK);
     f.bos[8].size = 65536u;
 
-    /* Valid MPEG-4 uses VEC RAM [0x2000, 0x2440) on both chips;
+    /* Valid MPEG-4 uses VEC RAM [0x2000, 0x2440) on every chip;
      * legacy 0x2700 / 0x2B90 offsets, boundary violations and invalid chips are rejected. */
     fixture_init(&f);
     cnt = build_mpeg4_valid(&f);
     CHECK(cnt == 1u);
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, &used) == MSVDX_OK);
     CHECK(run_val(&f, MSVDX_FW_CHIP_LINCROFT, 0x1fu, cnt, &used) == MSVDX_OK);
-    CHECK(run_val(&f, (enum msvdx_fw_chip)2, 0x0fu, cnt, &used) == MSVDX_ARGUMENT);
+    CHECK(run_val(&f, MSVDX_FW_CHIP_TUNNEL_CREEK, 0x0fu, cnt, &used) == MSVDX_OK);
+    CHECK(run_val(&f, (enum msvdx_fw_chip)3, 0x0fu, cnt, &used) == MSVDX_ARGUMENT);
     /* Corrupt save descriptor destination from 0x2000 to legacy 0x2700 and 0x2B90. */
     store32(f.cmd + LLDMA_OFF + 8u, 0x2700u);
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, &used) != MSVDX_OK);

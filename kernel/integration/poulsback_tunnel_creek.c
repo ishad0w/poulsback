@@ -6,7 +6,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 
 /* Tunnel Creek (Atom E6xx, 8086:4108): what differs from Oak Trail's display block and Poulsbo's
- * power code (docs/hardware/platforms.md, HW-TNC-001 to HW-TNC-010). */
+ * power code (docs/hardware/platforms.md, HW-TNC-001 to HW-TNC-011). */
 #include "poulsback_tunnel_creek.h"
 
 #include <linux/delay.h>
@@ -471,7 +471,7 @@ static int tnc_output_init(struct drm_device *dev)
 /* Tunnel Creek (Atom E6xx, HW-TNC-002): pipe A and the integrated LVDS through Oak Trail's display
  * code, pipe B and the SDVO port (HW-TNC-009); the SGX at Oak Trail's offset, powered as Poulsbo's:
  * clock gating only, no island. No backlight or sleep hooks: the load skips the backlight without
- * them, and system sleep refuses 4108 first. */
+ * them, and system sleep refuses 4108 first. The video decoder has no power switch (HW-TNC-011). */
 const struct psb_ops tnc_chip_ops = {
 	.name = "Tunnel Creek",
 	.pipes = 2,

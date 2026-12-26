@@ -192,7 +192,7 @@ setup (`kernel/integration/poulsback_tunnel_creek.c`; [sources](../re/sources.md
 a shared path is gated on `4108`; Poulsbo and Oak Trail keep their register sequences.
 
 The driver has run on one Tunnel Creek board, with Linux 6.1, an SDVO-to-HDMI receiver and no LVDS
-panel: the SGX and the HDMI output work there. The driver-owned GTT (HW-TNC-005)
+panel: the SGX, the HDMI output and the video decoder work there. The driver-owned GTT (HW-TNC-005)
 and the LVDS port (HW-TNC-006) are checked on host models only: that board's firmware sets a GTT of
 its own.
 
@@ -205,7 +205,8 @@ and palettes, the integrated LVDS port and VGA. The second function, `8086:8182`
 holds the SDVO port, pipe B's PLL, a second copy of pipe B's timings and pipe word, and the GMBUS. The
 LVDS panel's DDC is not on the GMBUS but on the LPC bridge's GPIO pair (GPIOSUS 3 clock, 4 data), as on
 Oak Trail. The driver reads the LVDS EDID there alone, never on the system's I²C adapter `i2c_bus`. It
-drives the SGX, both pipes, the LVDS and SDVO ports.
+drives the SGX, both pipes, the LVDS and SDVO ports and the MSVDX decoder; it leaves the Topaz encoder
+alone.
 
 <a id="hw-tnc-003"></a>**HW-TNC-003, clock and power.** The core clock, the LVDS PLL's reference,
 comes from a fuse word read over the host bridge's message port (unit 0x81, register 9, all byte
@@ -281,6 +282,17 @@ with a capture device there. The driver does not set it up itself.
 message as a wait cycle (a one-byte offset and the read after it as one index cycle), then the STOP as
 a cycle of its own. It waits up to 10 ms for an idle bus before it lets the pins go or clears a NAK.
 After a timeout it ends the transfer and resets the controller.
+
+<a id="hw-tnc-011"></a>**HW-TNC-011, the video decoder.** `4108`'s MSVDX sits at Oak Trail's offset,
+`0x90000`, and is the same core as on Poulsbo and Oak Trail: `CORE_ID` `0x0303807f`, `CORE_REV`
+`0x00010009`. It has no power island and answers as the firmware leaves it. The driver turns its
+automatic clock gating off (`0x2064`, bits 0 to 8 and 16, which read 0 before) ahead of the first
+register access, keeps the unit's own clocks on after the firmware's boot and reads the interrupt
+status after each kick, as on Oak Trail. It loads the same firmware and offers the strides 512, 1024,
+2048 and 4096, not Oak Trail's 1280. Measured on one board: test clips of H.264, MPEG-2, MPEG-4 and
+VC-1 give case by case the results of the other two chips, and H.264 at 1920x1080 decodes at 64 to 81
+frames per second when nothing is shown. Without an overlay plane (HW-TNC-004) the 3D engine draws the
+picture: about 38 ms for a window of 1920x1080, too long for 30 frames per second there.
 
 Not yet known: whether a driver-owned GTT root sticks, how a panel takes the LVDS words, and a
 monitor's EDID through the receiver (the one capture device tried gave none). A panel without EDID, VBT

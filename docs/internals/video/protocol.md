@@ -67,8 +67,8 @@ batch or that its fence represents final use.
 
 ## Host-ring plan
 
-`msvdx_ring_plan_words` plans an insertion of one word-aligned 4–32 byte envelope. Both Poulsbo and
-Lincroft use the ring sizes that the driver and its firmware share ([ring
+`msvdx_ring_plan_words` plans an insertion of one word-aligned 4–32 byte envelope. Every chip uses
+the ring sizes that the driver and its firmware share ([ring
 geometry](../../hardware/video-firmware.md#contract-with-the-host)). Indices count 32-bit words.
 Equal read/write indices mean empty; one word is reserved so full cannot look empty.
 

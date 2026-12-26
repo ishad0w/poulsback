@@ -15,8 +15,9 @@ hibernation, backlight control, overlay plane or plane rotation: X's turn by 180
 through a copy, which was not tried on this board. HDMI works through an SDVO receiver if the
 firmware has set up its link. On that board it had not in the one start with nothing connected, so
 connect the monitor before you start the machine. A later change of monitor is noticed only when a
-program asks (`xrandr`), and without an EDID X offers at most 1024x768. Video is not decoded in
-hardware ([details](../hardware/platforms.md#tunnel-creek)).
+program asks (`xrandr`), and without an EDID X offers at most 1024x768. 1080p video on a full
+1920x1080 screen plays below 30 fps, because the 3D engine draws it
+([details](../hardware/platforms.md#tunnel-creek)).
 
 Mesa exposes OpenGL 2.1 compatibility and OpenGL ES 2.0 contexts, with OpenGL ES-CM 1.1
 through the fixed-function state tracker. OpenGL 3.0 and Vulkan are outside this driver.

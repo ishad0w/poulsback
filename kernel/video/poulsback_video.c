@@ -998,7 +998,7 @@ static bool video_read_oaktrail_vdc(const struct poulsback_video *v, u32 *cg, u3
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(v->dev);
 
-	if (v->hw.chip != MSVDX_FW_CHIP_LINCROFT || !video_vdc_readable(v))
+	if (v->hw.chip == MSVDX_FW_CHIP_POULSBO || !video_vdc_readable(v))
 		return false;
 	if (cg)
 		*cg = PSB_RVDC32(PSB_MSVDX_CLOCKGATING);

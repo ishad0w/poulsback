@@ -231,6 +231,7 @@ and device.
 | <a id="hw-tnc-008"></a>HW-TNC-008 | Device 3's GMBUS and the SDVO receiver's address | B, T | [Platforms](../hardware/platforms.md#hw-tnc-008) |
 | <a id="hw-tnc-009"></a>HW-TNC-009 | The SDVO output on pipe B, split over devices 2 and 3 | B, T | [Platforms](../hardware/platforms.md#hw-tnc-009) |
 | <a id="hw-tnc-010"></a>HW-TNC-010 | The GMBUS transfer ends with its own STOP and an idle bus | T | [Platforms](../hardware/platforms.md#hw-tnc-010) |
+| <a id="hw-tnc-011"></a>HW-TNC-011 | The MSVDX core, its window and clock gating | B, T | [Platforms](../hardware/platforms.md#hw-tnc-011) |
 
 ## MSVDX boundary
 

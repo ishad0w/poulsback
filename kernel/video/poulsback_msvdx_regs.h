@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 
-/* Poulsbo (GMA500) and Lincroft (GMA600) MSVDX register map. */
+/* Poulsbo (GMA500), Lincroft and Tunnel Creek (GMA600) MSVDX register map. */
 #ifndef POULSBACK_MSVDX_REGS_H
 #define POULSBACK_MSVDX_REGS_H
 
-/* MMIO apertures relative to PCI BAR0 (vdc_phys_start). */
+/* MMIO apertures relative to PCI BAR0 (vdc_phys_start). Tunnel Creek has Lincroft's. */
 #define MSVDX_PLB_MMIO_BASE 0x50000U
 #define MSVDX_PLB_MMIO_SIZE 0x8000U
 #define MSVDX_LNC_MMIO_BASE 0x90000U
@@ -107,7 +107,8 @@
 #define MSVDX_MTX_RAM_BANK_SIZE_SHIFT 16U
 #define MSVDX_MTX_RAM_BANK_SIZE_MASK 0x0FU
 
-/* Lincroft GVD/VDC VED auto-clock-gating disable mask (BAR0 + 0x2064, bits 0..8, 16). */
+/* Lincroft and Tunnel Creek: GVD/VDC VED auto-clock-gating disable mask (BAR0 + 0x2064, bits 0..8,
+ * 16). */
 #define MSVDX_VDC_CLOCKGATING_DISABLE 0x000101FFU
 
 /* VEC shift-register control (host/MTX master ownership). */

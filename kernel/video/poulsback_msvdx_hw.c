@@ -293,31 +293,11 @@ static int hw_setup_mmu_rendec(struct poulsback_msvdx_hw *hw)
 	return 0;
 }
 
-/* Disables the VED's hardware auto-clock-gating on Lincroft; otherwise a single-envelope KICKI can
- * lose the MTX clocks mid-dispatch. Only while the caller holds the display's power (VDC_OWNED) and
- * both islands report awake. */
-static void hw_disable_lincroft_clock_gating(struct drm_device *dev,
-					     const struct poulsback_msvdx_hw *hw, bool vdc_owned)
+static void hw_write_clock_gating_off(struct drm_device *dev)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-	u32 display, decoder, before, after;
+	u32 before, after;
 
-	if (hw->chip != MSVDX_FW_CHIP_LINCROFT)
-		return;
-	if (!vdc_owned || !dev_priv->vdc_reg || !hw->power_on || !dev_priv->ospm_base ||
-	    !dev_priv->apm_base) {
-		drm_warn(dev, "MSVDX VDC clock gating skipped (owned=%u power=%u)\n",
-			 (unsigned)vdc_owned, (unsigned)hw->power_on);
-		return;
-	}
-	display = inl(dev_priv->ospm_base + PSB_PM_SSS);
-	decoder = inl(dev_priv->apm_base + PSB_APM_STS);
-	if (display == U32_MAX || (display & PSB_PWRGT_DISPLAY_MASK) || decoder == U32_MAX ||
-	    (decoder & PSB_PWRGT_VID_DEC_MASK)) {
-		drm_warn(dev, "MSVDX VDC clock gating skipped (disp=0x%08x dec=0x%08x)\n", display,
-			 decoder);
-		return;
-	}
 	before = PSB_RVDC32(PSB_MSVDX_CLOCKGATING);
 	if (before == U32_MAX) {
 		drm_warn(dev, "MSVDX VDC clock gating unreadable\n");
@@ -332,6 +312,39 @@ static void hw_disable_lincroft_clock_gating(struct drm_device *dev,
 		else if (sgx535_debug_on(SGX535_DEBUG_DMESG))
 			drm_info(dev, "MSVDX VDC clock gating 0x%08x -> 0x%08x\n", before, after);
 	}
+}
+
+/* Disables the VED's hardware auto-clock-gating on Lincroft and Tunnel Creek; otherwise a
+ * single-envelope KICKI can lose the MTX clocks mid-dispatch. On Lincroft only while the caller
+ * holds the display's power (VDC_OWNED) and both islands report awake; Tunnel Creek has no power
+ * islands (HW-TNC-011). */
+static void hw_disable_clock_gating(struct drm_device *dev, const struct poulsback_msvdx_hw *hw,
+				    bool vdc_owned)
+{
+	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+	u32 display, decoder;
+
+	if (hw->chip == MSVDX_FW_CHIP_POULSBO)
+		return;
+	if (hw->chip == MSVDX_FW_CHIP_TUNNEL_CREEK) {
+		hw_write_clock_gating_off(dev);
+		return;
+	}
+	if (!vdc_owned || !dev_priv->vdc_reg || !hw->power_on || !dev_priv->ospm_base ||
+	    !dev_priv->apm_base) {
+		drm_warn(dev, "MSVDX VDC clock gating skipped (owned=%u power=%u)\n",
+			 (unsigned)vdc_owned, (unsigned)hw->power_on);
+		return;
+	}
+	display = inl(dev_priv->ospm_base + PSB_PM_SSS);
+	decoder = inl(dev_priv->apm_base + PSB_APM_STS);
+	if (display == U32_MAX || (display & PSB_PWRGT_DISPLAY_MASK) || decoder == U32_MAX ||
+	    (decoder & PSB_PWRGT_VID_DEC_MASK)) {
+		drm_warn(dev, "MSVDX VDC clock gating skipped (disp=0x%08x dec=0x%08x)\n", display,
+			 decoder);
+		return;
+	}
+	hw_write_clock_gating_off(dev);
 }
 
 /* Prepares a job in the unbound directory set, which the caller binds in its final admission
@@ -464,10 +477,14 @@ int poulsback_msvdx_hw_map(struct drm_device *dev, struct poulsback_msvdx_hw *hw
 	struct pci_dev *pdev = to_pci_dev(dev->dev);
 	int ret;
 
-	/* Tunnel Creek is an IS_MRST() chip too; its decoder is not driven. */
-	if (IS_TNC(dev))
-		return POULSBACK_REFUSE(-ENODEV);
-	if (IS_PSB(dev)) {
+	/* Tunnel Creek is an IS_MRST() chip too: first. */
+	if (IS_TNC(dev)) {
+		hw->chip = MSVDX_FW_CHIP_TUNNEL_CREEK;
+		hw->mmio_base = MSVDX_LNC_MMIO_BASE;
+		hw->mmio_size = MSVDX_LNC_MMIO_SIZE;
+		hw->stride_mask = POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
+				  POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096;
+	} else if (IS_PSB(dev)) {
 		hw->chip = MSVDX_FW_CHIP_POULSBO;
 		hw->mmio_base = MSVDX_PLB_MMIO_BASE;
 		hw->mmio_size = MSVDX_PLB_MMIO_SIZE;
@@ -497,6 +514,10 @@ int poulsback_msvdx_hw_map(struct drm_device *dev, struct poulsback_msvdx_hw *hw
 		hw->power_on = false;
 		return POULSBACK_ERRSITE(-ENOMEM);
 	}
+	/* HW-TNC-011: before the unit's first register access. Lincroft's follows with the firmware
+	 * load, whose caller holds the display's power. */
+	if (hw->chip == MSVDX_FW_CHIP_TUNNEL_CREEK)
+		hw_disable_clock_gating(dev, hw, false);
 	hw_wr(hw, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_ALL);
 	hw->core_id = hw_rd(hw, MSVDX_CORE_ID);
 	hw->core_rev = hw_rd(hw, MSVDX_CORE_REV);
@@ -541,14 +562,14 @@ int poulsback_msvdx_hw_reload_fw(struct drm_device *dev, struct poulsback_msvdx_
 	ret = hw_setup_mmu_rendec(hw);
 	if (ret)
 		return ret;
-	hw_disable_lincroft_clock_gating(dev, hw, vdc_owned);
+	hw_disable_clock_gating(dev, hw, vdc_owned);
 
 	ret = poulsback_msvdx_fw_upload(dev, hw);
 	if (ret)
 		return ret;
 	hw_wr(hw, MSVDX_INTERRUPT_CLEAR, 0xFFFFFFFFU);
 	hw_wr(hw, MSVDX_HOST_INTERRUPT_ENABLE, MSVDX_IRQ_ENABLE_MASK);
-	if (hw->chip != MSVDX_FW_CHIP_LINCROFT)
+	if (hw->chip == MSVDX_FW_CHIP_POULSBO)
 		hw_wr(hw, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_MINIMAL);
 	hw->fw_ready = true;
 	return 0;
@@ -619,7 +640,7 @@ int poulsback_msvdx_hw_send_msg(struct poulsback_msvdx_hw *hw, const u8 *msg, si
 	hw_wr(hw, MSVDX_COMMS_TO_MTX_WRT, plan.final_write);
 	wmb();
 	hw_wr(hw, MSVDX_MTX_KICKI, 1U);
-	if (hw->chip == MSVDX_FW_CHIP_LINCROFT)
+	if (hw->chip != MSVDX_FW_CHIP_POULSBO)
 		(void)hw_rd(hw, MSVDX_INTERRUPT_STATUS); /* Drain the posted KICKI. */
 	return 0;
 }
@@ -669,7 +690,7 @@ malformed:
 void poulsback_msvdx_hw_set_idle_clocks(struct poulsback_msvdx_hw *hw)
 {
 	u32 fw_stat, rd, wr;
-	if (!hw->mapped || !hw->fw_ready || hw->chip == MSVDX_FW_CHIP_LINCROFT)
+	if (!hw->mapped || !hw->fw_ready || hw->chip != MSVDX_FW_CHIP_POULSBO)
 		return;
 	hw_wr(hw, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_ALL);
 	fw_stat = hw_rd(hw, MSVDX_COMMS_FW_STATUS);

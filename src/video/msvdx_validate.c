@@ -1167,7 +1167,8 @@ enum msvdx_status msvdx_validate_submit(const struct msvdx_validate_in *in,
 
     if (!in || !out || !in->cmd_data || !out->shadow_buf || !out->msgs_out || !in->bos ||
         !in->bo_count || !in->msg_count || !in->msg_bytes ||
-        (in->chip != MSVDX_FW_CHIP_POULSBO && in->chip != MSVDX_FW_CHIP_LINCROFT))
+        (in->chip != MSVDX_FW_CHIP_POULSBO && in->chip != MSVDX_FW_CHIP_LINCROFT &&
+         in->chip != MSVDX_FW_CHIP_TUNNEL_CREEK))
         return MSVDX_ARGUMENT;
     if (in->cmd_size == 0u || in->cmd_size > MSVDX_VALIDATE_MAX_CMD_BYTES || in->shadow_cap == 0u ||
         in->shadow_cap > MSVDX_VALIDATE_MAX_CMD_BYTES || (in->shadow_va & 15u) ||

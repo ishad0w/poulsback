@@ -27,6 +27,10 @@ with `--hwdec-codecs=all` MPEG-2 clips, up to 1080p at 30 fps at full rate, full
 without a compositor; the slowest Atoms can drop an occasional frame at 1080p.
 
 mpv decodes MPEG-2 in software by default; add `--hwdec-codecs=all` to decode it in hardware.
+
+Tunnel Creek has no overlay plane: every route draws the picture with the 3D engine, and 1080p on a
+full 1920x1080 screen stays below 30 fps.
+
 MPEG-4 Part 2 has its own [limit under mpv](#mpeg-4-part-2-under-mpv).
 
 GStreamer players work as well, but on X11 the `va` plugin copies each frame and stays below 30 fps

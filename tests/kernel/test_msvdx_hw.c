@@ -108,8 +108,12 @@ static void mtx_start(void)
         REG(MSVDX_COMMS_SIGNATURE) = fault.signature ? fault.signature : MSVDX_FW_SIGNATURE;
 }
 
+/* Reads of INTERRUPT_STATUS since the last kick. */
+static unsigned status_reads;
+
 static u32 mock_mmio_read(u32 offset)
 {
+    status_reads += offset == MSVDX_INTERRUPT_STATUS;
     if (offset == MSVDX_MTX_RAM_STAT)
         return fault.ram_busy_at && ram_writes + ram_reads + 1U >= fault.ram_busy_at
                    ? 0
@@ -143,8 +147,13 @@ static u32 mock_mmio_read(u32 offset)
     return REG(offset);
 }
 
+/* The VDC clock-gating word at the first register write after map(). */
+static u32 gating_at_first_write;
+
 static void mock_mmio_write(u32 offset, u32 value)
 {
+    if (!writes)
+        gating_at_first_write = mock_vdc_clockgating;
     if (offset == MSVDX_MTX_RAM_DATA) {
         *mtx_ram_word(false) = value ^ (++ram_writes == fault.ram_corrupt_at ? 1U : 0U);
         return;
@@ -154,6 +163,8 @@ static void mock_mmio_write(u32 offset, u32 value)
         log_[writes].value = value;
     }
     writes++;
+    if (offset == MSVDX_MTX_KICKI)
+        status_reads = 0;
     if (offset == MSVDX_CONTROL)
         value &= ~MSVDX_CONTROL_SOFT_RESET;
     if (offset == MSVDX_INTERRUPT_CLEAR)
@@ -860,6 +871,60 @@ static void test_lincroft_clock_gating(void)
     CHECK(lincroft_gating(true, 0, U32_MAX, 0) == 0);
 }
 
+/* A message's kick is a posted write: Oak Trail and Tunnel Creek read a register back after it,
+ * Poulsbo does not. */
+static void test_kick_read_back(void)
+{
+    const u8 msg[MSVDX_RENDER_BYTES] = {MSVDX_RENDER_BYTES, MSVDX_RENDER_ID};
+    static int vdc;
+
+    for (int chip = 0; chip < 3; chip++) {
+        struct poulsback_msvdx_hw hw;
+
+        mock_lincroft = chip > 0;
+        mock_tnc = chip == 2;
+        mock_dev_priv = (struct drm_psb_private){.vdc_reg = chip ? &vdc : NULL};
+        map(&hw);
+        reload(&hw);
+        status_reads = 7;
+        CHECK(poulsback_msvdx_hw_send_msg(&hw, msg, sizeof(msg)) == 0);
+        CHECK(status_reads == (chip ? 1U : 0U));
+        unload_clean(&hw);
+    }
+    mock_lincroft = mock_tnc = false;
+    mock_dev_priv = (struct drm_psb_private){0};
+}
+
+/* HW-TNC-011: Tunnel Creek has Lincroft's window without its 1280 stride and without power ports.
+ * The clock gating is off before the unit's first register write, whoever holds the display's
+ * power; the clocks stay on after the boot; a second load writes no gating word again. */
+static void test_tunnel_creek(void)
+{
+    static int vdc;
+    struct poulsback_msvdx_hw hw;
+    unsigned w = mock_vdc_writes, load;
+
+    mock_lincroft = mock_tnc = true;
+    mock_dev_priv = (struct drm_psb_private){.vdc_reg = &vdc};
+    mock_vdc_clockgating = 0x00f00000U;
+    map(&hw);
+    CHECK(gating_at_first_write == (0x00f00000U | MSVDX_VDC_CLOCKGATING_DISABLE));
+    CHECK(hw.chip == MSVDX_FW_CHIP_TUNNEL_CREEK && hw.power_on);
+    CHECK(hw.mmio_base == MSVDX_LNC_MMIO_BASE && hw.mmio_size == MSVDX_LNC_MMIO_SIZE);
+    CHECK(hw.stride_mask == (POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
+                             POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096));
+    for (load = 0; load < 2; load++) {
+        CHECK(poulsback_msvdx_hw_reload_fw(&drm, &hw, false) == 0 && hw.fw_ready);
+        CHECK(REG(MSVDX_MAN_CLK_ENABLE) == MSVDX_CLK_ALL);
+        poulsback_msvdx_hw_set_idle_clocks(&hw);
+        CHECK(REG(MSVDX_MAN_CLK_ENABLE) == MSVDX_CLK_ALL);
+    }
+    CHECK(mock_vdc_writes == w + 1);
+    unload_clean(&hw);
+    mock_lincroft = mock_tnc = false;
+    mock_dev_priv = (struct drm_psb_private){0};
+}
+
 int main(void)
 {
     for (unsigned i = 9; i <= 13; i++)
@@ -880,6 +945,8 @@ int main(void)
     test_reset_drains_before_stop(0, 10);
     test_reset_drains_end_at_bound();
     test_lincroft_clock_gating();
+    test_kick_read_back();
+    test_tunnel_creek();
     CHECK(mock_pages_live == 0);
     printf("msvdx-hw: %u checks, %u failures\n", checks, failures);
     return failures != 0;

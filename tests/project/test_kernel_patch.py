@@ -157,10 +157,10 @@ class KernelPatch(unittest.TestCase):
         begin = text.index("\n" + start)
         return text[begin : text.index("\n}\n", begin)]
 
-    def test_tunnel_creek_reads_no_foreign_bus_and_has_no_video(self):
+    def test_tunnel_creek_reads_no_foreign_bus_and_has_its_own_video_setup(self):
         # HW-TNC-002: 4108's panel DDC is the LPC GPIO pair, never the system's
-        # I2C adapter i2c_bus. Its MSVDX is not driven, though IS_MRST()
-        # holds for 4108 too, so the refusal comes first.
+        # I2C adapter i2c_bus. HW-TNC-011: its MSVDX is no Oak Trail one, though
+        # IS_MRST() holds for 4108 too, so its branch comes first.
         for lvds in self.tunnel_creek("oaktrail_lvds.c"):
             self.assertIn(
                 "\ti2c_adap = IS_TNC(dev) ? NULL : i2c_get_adapter(dev_priv->ops->i2c_bus);", lvds
@@ -168,7 +168,7 @@ class KernelPatch(unittest.TestCase):
         video = (ROOT / "kernel/video/poulsback_msvdx_hw.c").read_text()
         start = video.index("int poulsback_msvdx_hw_map(struct drm_device *dev,")
         body = video[start : video.index("\n}\n", start)]
-        own = body.index("\tif (IS_TNC(dev))\n\t\treturn POULSBACK_REFUSE(-ENODEV);")
+        own = body.index("\tif (IS_TNC(dev)) {\n\t\thw->chip = MSVDX_FW_CHIP_TUNNEL_CREEK;")
         self.assertLess(own, body.index("IS_MRST(dev)"))
 
     def test_tunnel_creek_maps_only_its_display_function_without_asle_or_rotation(self):
