@@ -6,9 +6,10 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 
 /* Tunnel Creek (Atom E6xx, 8086:4108): what differs from Oak Trail's display block and Poulsbo's
- * power code (docs/hardware/platforms.md, HW-TNC-001 to HW-TNC-007). */
+ * power code (docs/hardware/platforms.md, HW-TNC-001 to HW-TNC-010). */
 #include "poulsback_tunnel_creek.h"
 
+#include <linux/delay.h>
 #include <linux/limits.h>
 #include <linux/mm.h>
 #include <linux/pci.h>
@@ -17,11 +18,13 @@
 
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_print.h>
+#include <drm/drm_vblank.h>
 
 #include "gma_display.h"
 #include "gtt.h"
 #include "intel_bios.h"
 #include "power.h"
+#include "poulsback_atomic.h"
 #include "poulsback_errsite.h"
 #include "psb_drv.h"
 #include "psb_intel_drv.h"
@@ -29,6 +32,11 @@
 
 /* The display priority register (HW-TNC-007) */
 #define TNC_DISPLAY_PRIORITY 0x020f8
+/* Tunnel Creek's second display function only (HW-TNC-009) */
+#define TNC_DPLL_B_LOCK (1 << 16) /* in DPLL_TEST */
+#define TNC_CDVO_CONTROL 0x07000
+#define TNC_CDVO_READY 0x50
+#define TNC_CHICKEN_PIPEB_PALETTE (1 << 6) /* in DSPCHICKENBIT */
 
 static void tnc_gtt_free(struct page *table, unsigned int order)
 {
@@ -143,7 +151,8 @@ static u32 tnc_dsparb(bool pipe_a, bool pipe_b)
 }
 
 /* HW-TNC-007: the FIFO setup once a pipe is on. By the pipes, not their planes, which come and go
- * without it; under the lock, so that of two CRTCs' DPMS the last sees both pipes. */
+ * without it; under the lock, so that of two CRTCs' DPMS the last sees both pipes. DSPCHICKENBIT is
+ * not written here: tnc_sdvo_dpms sets its bit for pipe B's palette. */
 void tnc_fifo(struct drm_device *dev)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
@@ -160,6 +169,179 @@ void tnc_fifo(struct drm_device *dev)
 	REG_WRITE(DSPFW5, 0x04040404);
 	REG_WRITE(DSPFW6, 0x78);
 	spin_unlock_irqrestore(&dev_priv->poulsback_fifo_lock, flags);
+}
+
+/*
+ * HW-TNC-009: Tunnel Creek's pipe B feeds the SDVO port. Its plane and palette
+ * are on the graphics function; its PLL and the port are on the second display
+ * function (aux) alone; both functions hold the pipe's timings and enable.
+ */
+
+/* The divisors for the dot clock CLOCK (kHz) times the link's multiplier:
+ * within 0.46 % of it. */
+static bool tnc_sdvo_find_pll(struct drm_crtc *crtc, int clock, struct gma_clock_t *best)
+{
+	int target = clock * gma_sdvo_pixel_multiplier(clock);
+	int dot;
+
+	oaktrail_sdvo_pll(crtc, target, best);
+	if (!best->n || !best->p)
+		return false;
+	dot = 96000 * best->m / (best->n * best->p);
+	return abs(dot - target) <= target * 46 / 10000;
+}
+
+/* Pipe B on the graphics function follows its enable; the other never shows it. */
+static void tnc_wait_pipe_b(struct drm_device *dev, bool on)
+{
+	int i;
+
+	for (i = 0; i < 50; i++) {
+		if (!(REG_READ(PIPEBCONF) & PIPECONF_ACTIVE) == !on)
+			return;
+		msleep(1);
+	}
+	drm_err(dev, "Tunnel Creek: pipe B did not go %s (0x%08x)\n", on ? "on" : "off",
+		REG_READ(PIPEBCONF));
+}
+
+/* A register of pipe B's timings, on both functions: two counts of pixels or lines, less one. */
+static void tnc_pipe_b_pair(struct drm_device *dev, u32 reg, int low, int high)
+{
+	u32 value = (low - 1) | (high - 1) << 16;
+
+	REG_WRITE(reg, value);
+	REG_WRITE_AUX(reg, value);
+}
+
+int tnc_sdvo_mode_set(struct drm_crtc *crtc, struct drm_display_mode *mode,
+		      struct drm_display_mode *adjusted_mode, int x, int y,
+		      struct drm_framebuffer *old_fb)
+{
+	const struct drm_crtc_helper_funcs *funcs = crtc->helper_private;
+	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
+	struct drm_device *dev = crtc->dev;
+	struct gma_clock_t clock;
+	u32 dpll, fp;
+	int i, ret;
+
+	if (!tnc_sdvo_find_pll(crtc, adjusted_mode->clock, &clock))
+		return POULSBACK_ERRSITE(-EINVAL);
+	if (!gma_power_begin(dev, true))
+		return 0;
+
+	drm_mode_copy(&gma_crtc->saved_mode, mode);
+	drm_mode_copy(&gma_crtc->saved_adjusted_mode, adjusted_mode);
+
+	REG_WRITE(VGACNTRL, VGA_DISP_DISABLE);
+	if (oaktrail_panel_fitter_pipe(dev) == 1)
+		REG_WRITE(PFIT_CONTROL, 0);
+
+	/* The low two bits stay as the firmware left them. */
+	dpll = (REG_READ_AUX(DPLL_B) & 3) | DPLL_VGA_MODE_DIS;
+	fp = 1 << (clock.n - 1) << 16 | (clock.m - 2);
+	REG_WRITE_AUX(DPLL_B, dpll | 2 << 16);
+	REG_READ_AUX(DPLL_B);
+	REG_WRITE_AUX(FPB0, fp);
+	dpll |= DPLL_VCO_ENABLE | DPLL_DVO_HIGH_SPEED | 1 << (clock.p1 - 1) << 16 |
+		(gma_sdvo_pixel_multiplier(adjusted_mode->clock) - 1)
+			<< SDVO_MULTIPLIER_SHIFT_HIRES;
+	/* Double buffered: written twice. */
+	REG_WRITE_AUX(DPLL_B, dpll);
+	REG_WRITE_AUX(DPLL_B, dpll);
+	REG_READ_AUX(DPLL_B);
+	/* The lock bit may still be the last mode's: let the PLL settle first. */
+	udelay(150);
+	for (i = 0; i < 50 && !(REG_READ_AUX(DPLL_TEST) & TNC_DPLL_B_LOCK); i++)
+		msleep(1);
+	drm_dbg_kms(dev, "pipe B: %d kHz, FPB0 0x%08x, DPLL_B 0x%08x, lock 0x%08x after %d ms\n",
+		    adjusted_mode->clock, fp, dpll, REG_READ_AUX(DPLL_TEST), i);
+	if (!(REG_READ_AUX(DPLL_TEST) & TNC_DPLL_B_LOCK)) {
+		drm_err(dev, "Tunnel Creek: pipe B's PLL does not lock\n");
+		ret = POULSBACK_ERRSITE(-EIO);
+		goto out;
+	}
+
+	tnc_pipe_b_pair(dev, PIPEBSRC, mode->crtc_vdisplay, mode->crtc_hdisplay);
+	tnc_pipe_b_pair(dev, HTOTAL_B, adjusted_mode->crtc_hdisplay, adjusted_mode->crtc_htotal);
+	tnc_pipe_b_pair(dev, HBLANK_B, adjusted_mode->crtc_hblank_start,
+			adjusted_mode->crtc_hblank_end);
+	tnc_pipe_b_pair(dev, HSYNC_B, adjusted_mode->crtc_hsync_start,
+			adjusted_mode->crtc_hsync_end);
+	tnc_pipe_b_pair(dev, VTOTAL_B, adjusted_mode->crtc_vdisplay, adjusted_mode->crtc_vtotal);
+	tnc_pipe_b_pair(dev, VBLANK_B, adjusted_mode->crtc_vblank_start,
+			adjusted_mode->crtc_vblank_end);
+	tnc_pipe_b_pair(dev, VSYNC_B, adjusted_mode->crtc_vsync_start,
+			adjusted_mode->crtc_vsync_end);
+	ret = funcs->mode_set_base(crtc, x, y, old_fb);
+	if (!ret)
+		REG_WRITE(DSPBCNTR,
+			  REG_READ(DSPBCNTR) | DISPPLANE_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B);
+out:
+	gma_power_end(dev);
+	return ret;
+}
+
+/* Pipe B's plane on or off, latched by its surface register; true if that changed it. */
+static bool tnc_plane_b(struct drm_device *dev, bool on)
+{
+	u32 control = REG_READ(DSPBCNTR);
+
+	if (!(control & DISPLAY_PLANE_ENABLE) == !on)
+		return false;
+	REG_WRITE(DSPBCNTR, control ^ DISPLAY_PLANE_ENABLE);
+	REG_WRITE(DSPBSURF, REG_READ(DSPBSURF));
+	return true;
+}
+
+void tnc_sdvo_dpms(struct drm_crtc *crtc, int mode)
+{
+	struct drm_device *dev = crtc->dev;
+	u32 temp;
+
+	if (mode != DRM_MODE_DPMS_OFF) {
+		temp = REG_READ(PIPEBCONF);
+		if (!(temp & PIPEACONF_ENABLE)) {
+			REG_WRITE(PIPEBCONF, temp | PIPEACONF_ENABLE);
+			REG_WRITE_AUX(PIPEBCONF, REG_READ_AUX(PIPEBCONF) | PIPEACONF_ENABLE);
+			tnc_wait_pipe_b(dev, true);
+		}
+		tnc_fifo(dev);
+		if (gma_crtc_plane_shown(crtc))
+			tnc_plane_b(dev, true);
+		/* Without this bit a write to pipe B's palette can hang. */
+		REG_WRITE(DSPCHICKENBIT, REG_READ(DSPCHICKENBIT) | TNC_CHICKEN_PIPEB_PALETTE);
+		REG_READ(DSPCHICKENBIT);
+		gma_crtc_load_lut(crtc);
+		drm_crtc_vblank_on(crtc);
+		return;
+	}
+
+	drm_crtc_vblank_off(crtc);
+	REG_WRITE(VGACNTRL, VGA_DISP_DISABLE);
+	if (tnc_plane_b(dev, false)) {
+		REG_READ(DSPBSURF);
+		gma_wait_for_vblank(dev);
+	}
+	temp = REG_READ(PIPEBCONF);
+	if (temp & PIPEACONF_ENABLE) {
+		REG_WRITE(PIPEBCONF, temp & ~PIPEACONF_ENABLE);
+		tnc_wait_pipe_b(dev, false);
+	}
+	/* The PLL keeps running. */
+	REG_WRITE_AUX(PIPEBCONF, REG_READ_AUX(PIPEBCONF) & ~PIPEACONF_ENABLE);
+}
+
+/* The mode_valid hook of the CRTCs, which Oak Trail shares: only Tunnel Creek's pipe B has clocks to
+ * refuse here. */
+enum drm_mode_status tnc_crtc_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
+{
+	struct gma_clock_t clock;
+
+	if (IS_TNC(crtc->dev) && to_gma_crtc(crtc)->pipe == 1 &&
+	    (mode->clock > 200000 || !tnc_sdvo_find_pll(crtc, mode->clock, &clock)))
+		return MODE_NOCLOCK;
+	return MODE_OK;
 }
 
 /* HW-TNC-006: Tunnel Creek's LVDS port word:
@@ -251,19 +433,43 @@ static int tnc_chip_setup(struct drm_device *dev)
 	psb_intel_init_bios(dev);
 	drm_info(dev, "Tunnel Creek: fuse word 0x%08x, core clock %u MHz\n", fuse,
 		 dev_priv->core_freq);
+	/* HW-TNC-008: device 3's GMBUS, for the SDVO output (tnc_output_init). */
+	if (dev_priv->aux_pdev) {
+		ret = gma_intel_setup_gmbus(dev);
+		if (ret)
+			drm_warn(dev, "Tunnel Creek: no GMBUS (%d)\n", ret);
+	}
 	return 0;
+}
+
+static void tnc_chip_teardown(struct drm_device *dev)
+{
+	gma_intel_teardown_gmbus(dev);
 }
 
 static int tnc_output_init(struct drm_device *dev)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+	u32 cdvo;
 
 	oaktrail_lvds_init(dev, &dev_priv->mode_dev);
+	if (!dev_priv->aux_pdev)
+		drm_warn(dev, "Tunnel Creek: no second display function (8086:8182), no HDMI\n");
+	/* Without the GMBUS the chip setup has said so. */
+	if (!dev_priv->aux_pdev || !dev_priv->gmbus)
+		return 0;
+	/* HW-TNC-009: the firmware may leave the SDVO link's analog part unset.
+	 * The driver does not set it up; it then leaves the port alone. */
+	cdvo = REG_READ_AUX(TNC_CDVO_CONTROL);
+	if (cdvo != TNC_CDVO_READY)
+		drm_info(dev, "Tunnel Creek: SDVO link not set up (0x%08x)\n", cdvo);
+	else if (!psb_intel_sdvo_init(dev, SDVOB))
+		drm_warn(dev, "Tunnel Creek: the SDVO output did not start, no HDMI\n");
 	return 0;
 }
 
 /* Tunnel Creek (Atom E6xx, HW-TNC-002): pipe A and the integrated LVDS through Oak Trail's display
- * code; the SGX at Oak Trail's offset, powered as Poulsbo's:
+ * code, pipe B and the SDVO port (HW-TNC-009); the SGX at Oak Trail's offset, powered as Poulsbo's:
  * clock gating only, no island. No backlight or sleep hooks: the load skips the backlight without
  * them, and system sleep refuses 4108 first. */
 const struct psb_ops tnc_chip_ops = {
@@ -271,9 +477,11 @@ const struct psb_ops tnc_chip_ops = {
 	.pipes = 2,
 	.crtcs = 2,
 	.lvds_mask = (1 << 0),
+	.sdvo_mask = (1 << 1),
 	.sgx_offset = MRST_SGX_OFFSET,
 
 	.chip_setup = tnc_chip_setup,
+	.chip_teardown = tnc_chip_teardown,
 	.init_pm = psb_init_pm,
 	.sgx_power = psb_chip_sgx_power,
 	.crtc_helper = &oaktrail_helper_funcs,

@@ -15,7 +15,7 @@ its own setup ([Tunnel Creek](#tunnel-creek)); the CE4100 has no PCI match in it
 | --- | --- | --- | --- |
 | Poulsbo SCH (US15W/US15X, US15L/UL11L) with Atom Z5xx | GMA 500 | `8086:8108`, `8086:8109` | Supported; `8109` has no project device result |
 | Moorestown and Oak Trail, Atom Z6xx | GMA 600 | `8086:4100`–`4107` | Supported; device results on `4102` |
-| Tunnel Creek, Atom E6xx | GMA 600 | `8086:4108` | Experimental |
+| Tunnel Creek, Atom E6xx | GMA 600 | `8086:4108` | Experimental: device results on one board, with Linux 6.1 |
 | Atom CE4100 | GMA 500 | `8086:2e5b` | Not supported |
 
 Cedar Trail (Atom N2000/D2000, GMA 3600/3650) has a PowerVR SGX545, not an SGX535; the stock
@@ -191,7 +191,10 @@ GTT, clocks, power and second display function differ. The driver binds `4108` w
 setup (`kernel/integration/poulsback_tunnel_creek.c`; [sources](../re/sources.md)). What it writes on
 a shared path is gated on `4108`; Poulsbo and Oak Trail keep their register sequences.
 
-The driver-owned GTT (HW-TNC-005) and the LVDS port (HW-TNC-006) are checked on host models only.
+The driver has run on one Tunnel Creek board, with Linux 6.1, an SDVO-to-HDMI receiver and no LVDS
+panel: the SGX and the HDMI output work there. The driver-owned GTT (HW-TNC-005)
+and the LVDS port (HW-TNC-006) are checked on host models only: that board's firmware sets a GTT of
+its own.
 
 <a id="hw-tnc-001"></a>**HW-TNC-001, unset GTT.** Tunnel Creek firmware may leave the GTT unset:
 `PGETBL_CTL` reads 0, so the table root would be physical address 0. The driver never enables or
@@ -202,7 +205,7 @@ and palettes, the integrated LVDS port and VGA. The second function, `8086:8182`
 holds the SDVO port, pipe B's PLL, a second copy of pipe B's timings and pipe word, and the GMBUS. The
 LVDS panel's DDC is not on the GMBUS but on the LPC bridge's GPIO pair (GPIOSUS 3 clock, 4 data), as on
 Oak Trail. The driver reads the LVDS EDID there alone, never on the system's I²C adapter `i2c_bus`. It
-drives the SGX, pipe A and the LVDS port.
+drives the SGX, both pipes, the LVDS and SDVO ports.
 
 <a id="hw-tnc-003"></a>**HW-TNC-003, clock and power.** The core clock, the LVDS PLL's reference,
 comes from a fuse word read over the host bridge's message port (unit 0x81, register 9, all byte
@@ -253,7 +256,34 @@ writes the watermarks (`DSPFW1 0x3f8f0404`, `DSPFW2 0x04040f04`, `DSPFW3 0`, `DS
 0x04040404`, `DSPFW6 0x78`). It writes none of them when a pipe goes off. FPA1 takes FPA0's value. Oak
 Trail's split and watermarks ([HW-GMA600-015](../re/register.md#hw-gma600-015)) do not apply.
 
-Not yet known: whether a driver-owned GTT root sticks and how a panel takes the LVDS words. A panel without EDID, VBT
+<a id="hw-tnc-008"></a>**HW-TNC-008, the SDVO control bus.** The driver sets up device 3's GMBUS (pin
+pair 5, 100 kHz) without GPIO adapters, bit-bang fallback or client probing; the ports share
+the one controller, so one transfer runs at a time, and a message has at most 256 bytes. The SDVO
+output (HW-TNC-009) takes the receiver's address from the VBT's entry for this port. Without one it
+takes `0x70`, or `0x72` when the VBT gives `0x70` to the other port. When no receiver answers there, the
+driver logs that the output did not start.
+
+<a id="hw-tnc-009"></a>**HW-TNC-009, the SDVO output.** Pipe B feeds the SDVO port. Its PLL, port word
+and link control exist on PCI device 3 alone, its plane and palette on device 2 alone, and its timings
+and pipe word on both. Its vblank arrives on device 2's interrupt as the pipe event, bit 4, as on Oak
+Trail ([HW-GMA600-013](../re/register.md#hw-gma600-013)); bit 5 never rises. The driver creates the
+output when device 3 and its GMBUS are there and the firmware has set up the link's analog part
+(`0x7000` reads `0x50`), waits for the PLL's lock and drives the port with the stall bit. Before it
+loads pipe B's palette it sets bit 6 of `DSPCHICKENBIT` (`0x70400`): without it a write to that palette
+can hang. The PLL keeps running when the output goes off. Measured on one board (receiver `04:ae`, 25
+to 165 MHz): 1024x768 and 1920x1080 at 60 Hz and 1280x1024 at 75 Hz, 32 bit, shown, and 36 changes
+between them without an error. The driver takes a clock that the PLL reaches within 0.46%; the largest
+difference measured is 0.44%, at 1280x1024. That board's firmware left the link unset (`0x7000`
+read `0x60`) in the one start with nothing connected to the HDMI port, and set it up in the starts
+with a capture device there. The driver does not set it up itself.
+
+<a id="hw-tnc-010"></a>**HW-TNC-010, the end of a GMBUS transfer.** On `4108` the driver sends each
+message as a wait cycle (a one-byte offset and the read after it as one index cycle), then the STOP as
+a cycle of its own. It waits up to 10 ms for an idle bus before it lets the pins go or clears a NAK.
+After a timeout it ends the transfer and resets the controller.
+
+Not yet known: whether a driver-owned GTT root sticks, how a panel takes the LVDS words, and a
+monitor's EDID through the receiver (the one capture device tried gave none). A panel without EDID, VBT
 or GCT mode needs an EDID file named on the kernel command line, and the LPC bridge's GPIO base set
 ([panel description](../internals/kernel/display.md#panel-description-and-mode)).
 

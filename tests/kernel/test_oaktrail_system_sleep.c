@@ -82,6 +82,7 @@ struct drm_psb_private {
     const struct psb_ops *ops;
     unsigned int core_freq;
     const void *regmap;
+    void *aux_pdev;
 };
 
 static struct drm_psb_private owner;
@@ -106,7 +107,8 @@ static unsigned int steps;
 static bool model_unknown;
 static struct {
     u32 apm_base, ospm_base, selector, fuse;
-    unsigned int bios_calls;
+    unsigned int bios_calls, gmbus_setups;
+    int gmbus_error;
     u32 apm_cmd, apm_status, ospm_cmd, ospm_status;
     unsigned int config_ops, port_reads, port_writes, clock_writes, panel_steps, infos, warns;
     /* the SGX registers the island power-up writes and its posted read */
@@ -371,6 +373,13 @@ static void psb_intel_init_bios(struct drm_device *dev)
 {
     CHECK(dev == &owner.dev);
     model.bios_calls++;
+}
+/* HW-TNC-008: device 3's GMBUS, counted. */
+static int gma_intel_setup_gmbus(struct drm_device *dev)
+{
+    CHECK(dev == &owner.dev && owner.aux_pdev && model.bios_calls == 2);
+    model.gmbus_setups++;
+    return model.gmbus_error;
 }
 
 #define PSB_RVDC32(reg) vdc_read(dev_priv, (reg))
@@ -1140,6 +1149,7 @@ static void tnc_fuse_core_clock(void)
         if (i < ARRAY_SIZE(cases) && !cases[i].ret) {
             CHECK(owner.core_freq == cases[i].mhz);
             CHECK(owner.regmap == oaktrail_regmap && model.bios_calls == 2 && model.infos == 1);
+            CHECK(!model.gmbus_setups && !model.warns); /* no device 3 */
         } else {
             CHECK(!owner.core_freq && !owner.regmap && !model.bios_calls && !model.infos);
         }
@@ -1187,9 +1197,32 @@ static void tnc_lvds_port_word(void)
         CHECK(tnc_lvds_port(cases[i].firmware, cases[i].flags, cases[i].bpc) == cases[i].port);
 }
 
+/* HW-TNC-008: with device 3 mapped, its GMBUS after the BIOS readers; a failure warns and still
+ * binds. */
+static void tnc_gmbus_setup(void)
+{
+    static int aux;
+    int error;
+    for (error = 0; error >= -12; error -= 12) {
+        reset(false);
+        gfx.device = 0x4108;
+        host_bridge.device = 0x4114;
+        owner.aux_pdev = &aux;
+        model.fuse = 0x00300000U;
+        model.bios_calls = model.gmbus_setups = model.warns = 0;
+        model.gmbus_error = error;
+        CHECK(tnc_chip_setup(&owner.dev) == 0 && owner.core_freq == 200);
+        CHECK(model.gmbus_setups == 1);
+        CHECK(model.warns == (error ? 1U : 0U));
+        owner.aux_pdev = NULL;
+        model.gmbus_error = 0;
+    }
+}
+
 int main(void)
 {
     tnc_fuse_core_clock();
+    tnc_gmbus_setup();
     tnc_lvds_port_word();
     admission();
     memory_layout();

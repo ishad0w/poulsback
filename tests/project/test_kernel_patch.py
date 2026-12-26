@@ -263,6 +263,34 @@ class KernelPatch(unittest.TestCase):
             self.assertEqual(crtc.count("\tif (IS_TNC(dev)) /* HW-TNC-007"), 2)
             self.assertEqual(crtc.count("\t\tREG_WRITE(map->fp1, fp);\n"), 2)
 
+    def test_tunnel_creek_gmbus_never_bit_bangs(self):
+        # HW-TNC-008: on 4108 the GMBUS has no GPIO adapter, no bit-bang fallback and no
+        # client probing.
+        for gmbus in self.tunnel_creek("intel_gmbus.c"):
+            self.assertIn("\t\tbus->hw_only = IS_TNC(dev);\n", gmbus)
+            self.assertIn(
+                "bus->force_bit = bus->hw_only ? NULL : intel_gpio_create(dev_priv, i);", gmbus
+            )
+            # Linux 6.12 and later have no I2C class for DDC.
+            if "adapter.class" in gmbus:
+                self.assertIn("bus->adapter.class = bus->hw_only ? 0 : I2C_CLASS_DDC;", gmbus)
+            # A longer message would run into the command's other bits.
+            self.assertIn("\t.max_read_len = 256,\n\t.max_write_len = 256,\n", gmbus)
+            self.assertLess(
+                gmbus.index(
+                    "\t\tif (bus->hw_only)\n\t\t\tbus->adapter.quirks = &tnc_gmbus_quirks;"
+                ),
+                gmbus.index("i2c_add_adapter(&bus->adapter)"),
+            )
+            fallback = gmbus.index("\tif (bus->hw_only) {")
+            self.assertIn("return -ETIMEDOUT;", gmbus[fallback : gmbus.index("\n\t}\n", fallback)])
+            self.assertLess(
+                fallback, gmbus.index('DRM_INFO("GMBUS timed out, falling back to bit banging')
+            )
+        for sdvo in self.tunnel_creek("psb_intel_sdvo.c"):
+            # The proxy calls the port's transfer itself, past the I2C core's check.
+            self.assertIn("\tsdvo->ddc.quirks = sdvo->i2c->quirks;\n", sdvo)
+
     def test_after_the_preamble_only_whole_file_sections_follow(self):
         # GNU patch ends a file's section at any line that is not in a hunk and skips that
         # file's later hunks without a message (--batch --fuzz=0, tools/build-kernel.py). A section is

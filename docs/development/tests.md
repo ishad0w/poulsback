@@ -317,7 +317,14 @@ The Oak Trail fixture runs the sleep bodies of `poulsback_chip_power.c` and the 
 - all-ones status as unknown and no second graphics cut;
 - Tunnel Creek's fuse clock (HW-TNC-003), LVDS port word over firmware words, sync polarities and
   panel depths, the unlock and power-down writes around each panel power target (HW-TNC-006), its
-  arbitration (HW-TNC-007).
+  arbitration (HW-TNC-007), and its setup with device 3 mapped: the GMBUS after the BIOS readers,
+  or a warning when it fails (HW-TNC-008).
+
+Tunnel Creek's own display code runs in a fixture of its own
+([`test_tunnel_creek.c`](../../tests/kernel/test_tunnel_creek.c)) against the registers of its two
+display functions: the FIFO setup by the pipes that run, the LVDS port word from the panel's
+polarities and depth, the outputs a load makes and the line for each it cannot make, and pipe B's mode
+set and DPMS, with a PLL that locks late or never.
 
 The same fixture extracts the production typed geometry check and exercises 1024×600, 1360×768,
 1366×768 and 1600×768 modes, including different valid padded pitches and the 128-byte-aligned row
@@ -458,8 +465,10 @@ two lines shorter centres within the total.
 
 Strict and UBSAN logs must be byte-identical to
 [`display-modeset.golden`](../../tests/kernel/display-modeset.golden); `--update-golden` rewrites
-it, and a changed golden is a reviewed hardware change with its prediction. Tunnel Creek's
-(`4108`) branches never run in the recorded sequences: `IS_TNC` is 0 and their helpers fail if reached, so the golden stays the other IDs' sequence.
+it, and a changed golden is a reviewed hardware change with its prediction. Of Tunnel Creek
+(`4108`) only the clocks of its pipe B are tested here, by the driver's own divisor search. Its other
+branches never run in the recorded sequences, and their helpers fail if reached, so the golden stays the
+other IDs' sequence.
 
 Both fixtures take the locked source of any [kernel series](building.md#kernel-series) as
 `--linux-source`. The golden is one for all series:

@@ -4,7 +4,8 @@
  * steps fails in turn, on a device with every output. A failed init leaves no connector that
  * names the freed encoder (psb_setup_outputs reads every connector's encoder), no allocation
  * and no DDC adapter, and keeps another encoder's connector. And its VGA detection: 6.1's poll
- * reads no EDID of a monitor that is connected already; from 6.6 on nothing polls. */
+ * reads no EDID of a monitor that is connected already; from 6.6 on nothing polls. And which GMBUS port
+ * the device is on. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -60,7 +61,7 @@ struct i2c_adapter {
     unsigned int class; /* to Linux 6.6 */
     char name[I2C_NAME_SIZE];
     bool added;
-    const int *algo;
+    const int *algo, *quirks;
     struct {
         void *parent;
     } dev;
@@ -115,15 +116,29 @@ struct gma_connector {
     int (*restore)(struct drm_connector *);
     int (*apply)(struct drm_connector *, struct drm_property *, uint64_t);
 };
+struct sdvo_device_mapping {
+    u8 initialized, i2c_pin, i2c_speed;
+};
+struct intel_gmbus {
+    struct i2c_adapter adapter;
+};
+#define GMBUS_PORT_DPB 5
+#define GMBUS_NUM_PORTS 8
+#define GMBUS_RATE_1MHZ (3 << 8)
 struct drm_psb_private {
+    struct drm_device dev;
     u32 hotplug_supported_mask;
+    struct sdvo_device_mapping sdvo_mappings[2];
+    struct intel_gmbus *gmbus;
 };
 #define to_gma_encoder(e) container_of(e, struct gma_encoder, base)
 #define to_gma_connector(c) container_of(c, struct gma_connector, base)
 #include "psb_intel_sdvo_regs.h"
 #include "sdvo-init-types.current.inc"
 
-static struct drm_psb_private psb;
+static const int limits;
+static struct intel_gmbus ports[GMBUS_NUM_PORTS];
+static struct drm_psb_private psb = {.gmbus = ports};
 static struct drm_device drm;
 static struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 {
@@ -166,6 +181,8 @@ static void kfree(void *p)
 }
 static int i2c_add_adapter(struct i2c_adapter *adapter)
 {
+    /* The port's message limits before a client can use the proxy. */
+    assert(adapter->quirks);
     /* A client that reads at once: the transfer's gate takes the encoder's device. */
     assert(((struct psb_intel_sdvo *)adapter->algo_data)->base.base.dev == &drm);
     if (!succeeds())
@@ -269,17 +286,25 @@ static u8 psb_intel_sdvo_get_target_addr(struct drm_device *dev, int sdvo_reg)
     (void)dev;
     return sdvo_reg == SDVOB ? 0x70 : 0x72;
 }
-static void psb_intel_sdvo_select_i2c_bus(struct drm_psb_private *dev_priv,
+static bool tunnel_creek;
+#define IS_TNC(dev) ((void)(dev), tunnel_creek)
+static int bit_banged, bus_speed;
+static void gma_intel_gmbus_set_speed(struct i2c_adapter *adapter, int speed)
+{
+    (void)adapter;
+    bus_speed = speed;
+}
+static void gma_intel_gmbus_force_bit(struct i2c_adapter *adapter, bool force)
+{
+    (void)adapter;
+    bit_banged += force;
+}
+static void psb_intel_sdvo_select_ddc_bus(struct drm_psb_private *dev_priv,
                                           struct psb_intel_sdvo *sdvo, u32 reg)
 {
     (void)dev_priv;
     (void)sdvo;
     (void)reg;
-}
-static void psb_intel_sdvo_select_ddc_bus(struct drm_psb_private *dev_priv,
-                                          struct psb_intel_sdvo *sdvo, u32 reg)
-{
-    psb_intel_sdvo_select_i2c_bus(dev_priv, sdvo, reg);
 }
 static bool psb_intel_sdvo_is_hdmi_connector(struct psb_intel_sdvo *sdvo, int device)
 {
@@ -428,12 +453,35 @@ static void assert_nothing_left(void)
     assert(!allocations && !adapters && !encoders);
 }
 
+/* HW-TNC-008: on Tunnel Creek port 5 in hardware, whatever pin the firmware's table names; elsewhere the
+ * table's pin and speed, bit-banged. */
+static void bus(void)
+{
+    struct psb_intel_sdvo sdvo = {0};
+
+    for (int row = 0; row < 4; row++) {
+        const bool table = row & 1;
+
+        tunnel_creek = row & 2;
+        psb.sdvo_mappings[0] = (struct sdvo_device_mapping){table, 2, 7};
+        bit_banged = bus_speed = 0;
+        psb_intel_sdvo_select_i2c_bus(&psb, &sdvo, SDVOB);
+        assert(sdvo.i2c == &ports[table && !tunnel_creek ? 2 : 5].adapter);
+        assert(bit_banged == !tunnel_creek && bus_speed == (tunnel_creek ? 0 : table ? 7 : 3));
+    }
+    tunnel_creek = false;
+    memset(psb.sdvo_mappings, 0, sizeof(psb.sdvo_mappings));
+}
+
 int main(void)
 {
     struct drm_connector *connector, *next;
     struct gma_encoder *encoder = NULL;
     int steps, connectors = 0, vga = 0;
 
+    for (int i = 0; i < GMBUS_NUM_PORTS; i++)
+        ports[i].adapter.quirks = &limits;
+    bus();
     /* No known output: a device that answers, and no connector to make. */
     device_outputs = SDVO_OUTPUT_YPRPB0;
     assert(!init(-1));

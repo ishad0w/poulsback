@@ -1,7 +1,7 @@
 # Xorg DDX
 
 The Poulsback [DDX](../reference/glossary.md#other-terms) is the X server's display driver for
-Poulsbo and Oak Trail. It draws X operations through EXA, shares client buffers with Mesa through
+Poulsbo, Oak Trail and Tunnel Creek. It draws X operations through EXA, shares client buffers with Mesa through
 DRI3, schedules display updates through Present and programs the outputs through
 DRM/[KMS](../reference/glossary.md#other-terms). The Xorg and XLibre packages use their respective
 server ABIs. [Desktop packages](../using/install.md).
@@ -494,9 +494,9 @@ The DDX watches the kernel's uevents from ScreenInit to CloseScreen. It reads th
 socket's group, which any user may read: no udev, no root, so a server under logind gets them too.
 
 A `change` of its card with `HOTPLUG=1` probes the outputs again and sends RandR's change events,
-so a desktop's display settings see the monitor come and go. HDMI's come from its hot-plug interrupt,
-VGA has none, and nothing polls it from the load on
-([why](kernel/display.md#sdvo-detection)): a VGA monitor is noticed when something probes the
+so a desktop's display settings see the monitor come and go. Oak Trail's HDMI has a hot-plug interrupt;
+VGA and Tunnel Creek's HDMI have none, and nothing polls them from the load on
+([why](kernel/display.md#sdvo-detection)): such a monitor is noticed when something probes the
 outputs, as `xrandr` does.
 
 - The DDX lights and turns off nothing on its own: the desktop, or `xrandr --auto`, decides.

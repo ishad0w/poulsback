@@ -2070,7 +2070,15 @@
  		pci_unmap_rom(pdev, bios);
 --- a/intel_gmbus.c
 +++ b/intel_gmbus.c
-@@ -167,6 +167,20 @@ static void set_data(void *data, int state_high)
+@@ -31,6 +31,7 @@
+ #include <linux/i2c-algo-bit.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ 
+ #include "psb_drv.h"
+ #include "psb_intel_drv.h"
+@@ -167,6 +168,20 @@
  	GMBUS_REG_READ(gpio->reg);
  }
  
@@ -2091,7 +2099,7 @@
  static struct i2c_adapter *
  intel_gpio_create(struct drm_psb_private *dev_priv, u32 pin)
  {
-@@ -197,6 +211,8 @@ intel_gpio_create(struct drm_psb_private *dev_priv, u32 pin)
+@@ -197,6 +212,8 @@
  	gpio->adapter.owner = THIS_MODULE;
  	gpio->adapter.algo_data	= &gpio->algo;
  	gpio->adapter.dev.parent = dev_priv->dev.dev;
@@ -2100,16 +2108,57 @@
  	gpio->algo.setsda = set_data;
  	gpio->algo.setscl = set_clock;
  	gpio->algo.getsda = get_data;
-@@ -243,7 +259,7 @@ intel_i2c_quirk_xfer(struct drm_psb_private *dev_priv,
+@@ -242,8 +259,22 @@
+ 	return ret;
  }
  
++/* HW-TNC-010: let the pins go, or clear a NAK, only once the bus is idle; else the slave
++ * never sees the STOP.
++ */
++static bool gmbus_wait_idle(struct intel_gmbus *bus)
++{
++	struct drm_psb_private *dev_priv = bus->adapter.algo_data;
++
++	if (!bus->hw_only ||
++	    !wait_for(!(GMBUS_REG_READ(GMBUS2) & GMBUS_ACTIVE), 10))
++		return true;
++	DRM_DEBUG_KMS("GMBUS still active after a transfer\n");
++	return false;
++}
++
  static int
 -gmbus_xfer(struct i2c_adapter *adapter,
 +gmbus_xfer_body(struct i2c_adapter *adapter,
  	   struct i2c_msg *msgs,
  	   int num)
  {
-@@ -273,7 +289,7 @@ gmbus_xfer(struct i2c_adapter *adapter,
+@@ -262,18 +293,29 @@
+ 	GMBUS_REG_WRITE(GMBUS0 + reg_offset, bus->reg0);
+ 
+ 	for (i = 0; i < num; i++) {
+-		u16 len = msgs[i].len;
+-		u8 *buf = msgs[i].buf;
++		u32 index = 0;
++		u16 len;
++		u8 *buf;
++
++		/* HW-TNC-010: an offset byte and the read after it are one index cycle there. */
++		if (bus->hw_only && i + 1 < num && !(msgs[i].flags & I2C_M_RD) && msgs[i].len == 1 &&
++		    (msgs[i + 1].flags & I2C_M_RD) && msgs[i + 1].len &&
++		    msgs[i + 1].addr == msgs[i].addr) {
++			index = GMBUS_CYCLE_INDEX | (msgs[i].buf[0] << GMBUS_SLAVE_INDEX_SHIFT);
++			i++;
++		}
++		len = msgs[i].len;
++		buf = msgs[i].buf;
+ 
+ 		if (msgs[i].flags & I2C_M_RD) {
+ 			GMBUS_REG_WRITE(GMBUS1 + reg_offset,
+-					GMBUS_CYCLE_WAIT |
+-					(i + 1 == num ? GMBUS_CYCLE_STOP : 0) |
++					GMBUS_CYCLE_WAIT | index |
++					(i + 1 == num && !bus->hw_only ? GMBUS_CYCLE_STOP : 0) |
+ 					(len << GMBUS_BYTE_COUNT_SHIFT) |
  					(msgs[i].addr << GMBUS_SLAVE_ADDR_SHIFT) |
  					GMBUS_SLAVE_READ | GMBUS_SW_RDY);
  			GMBUS_REG_READ(GMBUS2+reg_offset);
@@ -2118,7 +2167,7 @@
  				u32 val, loop = 0;
  
  				if (wait_for(GMBUS_REG_READ(GMBUS2 + reg_offset) &
-@@ -287,14 +303,15 @@ gmbus_xfer(struct i2c_adapter *adapter,
+@@ -287,18 +329,19 @@
  					*buf++ = val & 0xff;
  					val >>= 8;
  				} while (--len && ++loop < 4);
@@ -2138,26 +2187,89 @@
  
  			GMBUS_REG_WRITE(GMBUS3 + reg_offset, val);
  			GMBUS_REG_WRITE(GMBUS1 + reg_offset,
-@@ -358,6 +375,18 @@ timeout:
+-				   (i + 1 == num ? GMBUS_CYCLE_STOP : GMBUS_CYCLE_WAIT) |
++				   (i + 1 == num && !bus->hw_only ? GMBUS_CYCLE_STOP : GMBUS_CYCLE_WAIT) |
+ 				   (msgs[i].len << GMBUS_BYTE_COUNT_SHIFT) |
+ 				   (msgs[i].addr << GMBUS_SLAVE_ADDR_SHIFT) |
+ 				   GMBUS_SLAVE_WRITE | GMBUS_SW_RDY);
+@@ -322,15 +365,21 @@
+ 			}
+ 		}
+ 
+-		if (i + 1 < num && wait_for(GMBUS_REG_READ(GMBUS2 + reg_offset) & (GMBUS_SATOER | GMBUS_HW_WAIT_PHASE), 50))
++		if ((i + 1 < num || bus->hw_only) && wait_for(GMBUS_REG_READ(GMBUS2 + reg_offset) & (GMBUS_SATOER | GMBUS_HW_WAIT_PHASE), 50))
+ 			goto timeout;
+ 		if (GMBUS_REG_READ(GMBUS2 + reg_offset) & GMBUS_SATOER)
+ 			goto clear_err;
+ 	}
+ 
++	if (bus->hw_only && num) {
++		GMBUS_REG_WRITE(GMBUS1 + reg_offset, GMBUS_CYCLE_STOP | GMBUS_SW_RDY);
++		if (!gmbus_wait_idle(bus))
++			goto timeout;
++	}
+ 	goto done;
+ 
+ clear_err:
++	gmbus_wait_idle(bus);
+ 	/* Toggle the Software Clear Interrupt bit. This has the effect
+ 	 * of resetting the GMBUS controller and so clearing the
+ 	 * BUS_ERROR raised by the target's NAK.
+@@ -346,6 +395,17 @@
+ 	return i;
+ 
+ timeout:
++	/* HW-TNC-008: Tunnel Creek's device 3 pins are never bit-banged. The controller ends
++	 * the transfer and is reset, so that the next one starts on an idle bus.
++	 */
++	if (bus->hw_only) {
++		GMBUS_REG_WRITE(GMBUS1 + reg_offset, GMBUS_CYCLE_STOP | GMBUS_SW_RDY);
++		gmbus_wait_idle(bus);
++		GMBUS_REG_WRITE(GMBUS1 + reg_offset, GMBUS_SW_CLR_INT);
++		GMBUS_REG_WRITE(GMBUS1 + reg_offset, 0);
++		GMBUS_REG_WRITE(GMBUS0 + reg_offset, 0);
++		return -ETIMEDOUT;
++	}
+ 	DRM_INFO("GMBUS timed out, falling back to bit banging on pin %d [%s]\n",
+ 		 bus->reg0 & 0xff, bus->adapter.name);
+ 	GMBUS_REG_WRITE(GMBUS0 + reg_offset, 0);
+@@ -358,6 +418,35 @@
  	return intel_i2c_quirk_xfer(dev_priv, bus->force_bit, msgs, num);
  }
  
++/* HW-TNC-008: Tunnel Creek's ports share the one controller, which no other chip uses: the I2C
++ * core's lock is each adapter's own.
++ */
++static DEFINE_MUTEX(tnc_gmbus_mutex);
++
 +static int gmbus_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int num)
 +{
++	struct intel_gmbus *bus = to_intel_gmbus(adapter);
 +	struct drm_psb_private *dev_priv = adapter->algo_data;
 +	int ret = gma_i2c_get(&dev_priv->dev);
 +
 +	if (ret)
 +		return ret;
++	if (bus->hw_only)
++		mutex_lock(&tnc_gmbus_mutex);
 +	ret = gmbus_xfer_body(adapter, msgs, num);
++	if (bus->hw_only)
++		mutex_unlock(&tnc_gmbus_mutex);
 +	gma_i2c_put(&dev_priv->dev);
 +	return ret;
 +}
 +
++/* HW-TNC-008: the most bytes of one message. The count has nine bits, and 512 would run into the
++ * command's; 256 keeps clear of that and is twice an EDID block, the longest read here. */
++static const struct i2c_adapter_quirks tnc_gmbus_quirks = {
++	.max_read_len = 256,
++	.max_write_len = 256,
++};
++
  static u32 gmbus_func(struct i2c_adapter *adapter)
  {
  	struct intel_gmbus *bus = container_of(adapter,
-@@ -378,6 +407,16 @@ static const struct i2c_algorithm gmbus_algorithm = {
+@@ -378,6 +467,16 @@
  	.functionality	= gmbus_func
  };
  
@@ -2174,7 +2286,36 @@
  /**
   * gma_intel_setup_gmbus() - instantiate all Intel i2c GMBuses
   * @dev: DRM device
-@@ -436,10 +475,8 @@ int gma_intel_setup_gmbus(struct drm_device *dev)
+@@ -410,6 +509,7 @@
+ 	for (i = 0; i < GMBUS_NUM_PORTS; i++) {
+ 		struct intel_gmbus *bus = &dev_priv->gmbus[i];
+ 
++		bus->hw_only = IS_TNC(dev);
+ 		bus->adapter.owner = THIS_MODULE;
+ 		snprintf(bus->adapter.name,
+ 			 sizeof(bus->adapter.name),
+@@ -420,6 +520,8 @@
+ 		bus->adapter.algo_data	= dev_priv;
+ 
+ 		bus->adapter.algo = &gmbus_algorithm;
++		if (bus->hw_only)
++			bus->adapter.quirks = &tnc_gmbus_quirks;
+ 		ret = i2c_add_adapter(&bus->adapter);
+ 		if (ret)
+ 			goto err;
+@@ -427,8 +529,9 @@
+ 		/* By default use a conservative clock rate */
+ 		bus->reg0 = i | GMBUS_RATE_100KHZ;
+ 
+-		/* XXX force bit banging until GMBUS is fully debugged */
+-		bus->force_bit = intel_gpio_create(dev_priv, i);
++		/* XXX force bit banging until GMBUS is fully debugged; Tunnel
++		 * Creek uses the hardware GMBUS alone (HW-TNC-008). */
++		bus->force_bit = bus->hw_only ? NULL : intel_gpio_create(dev_priv, i);
+ 	}
+ 
+ 	gma_intel_i2c_reset(&dev_priv->dev);
+@@ -436,10 +539,8 @@
  	return 0;
  
  err:
@@ -2187,7 +2328,7 @@
  	kfree(dev_priv->gmbus);
  	dev_priv->gmbus = NULL;
  	return ret;
-@@ -482,17 +519,11 @@ void gma_intel_teardown_gmbus(struct drm_device *dev)
+@@ -482,17 +583,11 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
  	int i;
  
@@ -3108,7 +3249,7 @@
  	} else if (gma_pipe_has_type(crtc, INTEL_OUTPUT_SDVO)) {
  		limit = &mrst_limits[MRST_LIMIT_SDVO];
  	} else {
-@@ -208,11 +216,29 @@
+@@ -208,11 +216,35 @@
  	return err != target;
  }
  
@@ -3130,6 +3271,12 @@
 +	return clock.dot;
 +}
 +
++/* The divisors nearest to TARGET (kHz) for an SDVO link's 96 MHz reference. */
++void oaktrail_sdvo_pll(struct drm_crtc *crtc, int target, struct gma_clock_t *best)
++{
++	mrst_sdvo_find_best_pll(&mrst_limits[MRST_LIMIT_SDVO], crtc, target, 96000, best);
++}
++
  /*
   * Sets the power management mode of the pipe and plane.
   *
@@ -3140,7 +3287,7 @@
   */
  static void oaktrail_crtc_dpms(struct drm_crtc *crtc, int mode)
  {
-@@ -221,17 +247,20 @@
+@@ -221,17 +253,24 @@
  	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
  	int pipe = gma_crtc->pipe;
  	const struct psb_offset *map = &dev_priv->regmap[pipe];
@@ -3163,10 +3310,14 @@
 +		poulsback_hdmi_crtc_dpms(crtc, mode);
 +		goto fifo;
 +	}
++	if (IS_TNC(dev) && pipe == 1) {
++		tnc_sdvo_dpms(crtc, mode);
++		goto underrun;
++	}
  
  	/* XXX: When our outputs are all unaware of DPMS modes other than off
  	 * and on, we should map those modes to DRM_MODE_DPMS_OFF in the CRTC.
-@@ -267,9 +296,9 @@
+@@ -267,9 +306,9 @@
  						   temp | PIPEACONF_ENABLE, i);
  			}
  
@@ -3178,7 +3329,7 @@
  				REG_WRITE_WITH_AUX(map->cntr,
  						   temp | DISPLAY_PLANE_ENABLE,
  						   i);
-@@ -284,12 +313,17 @@
+@@ -284,12 +323,17 @@
  		/* Give the overlay scaler a chance to enable
  		   if it's on this pipe */
  		/* psb_intel_crtc_dpms_video(crtc, true); TODO */
@@ -3196,7 +3347,7 @@
  		for (i = 0; i <= need_aux; i++) {
  			/* Disable the VGA plane that we never use */
  			REG_WRITE_WITH_AUX(VGACNTRL, VGA_DISP_DISABLE, i);
-@@ -327,15 +361,46 @@
+@@ -327,15 +371,46 @@
  		break;
  	}
  
@@ -3248,7 +3399,16 @@
  
  	gma_power_end(dev);
  }
-@@ -372,18 +437,18 @@
+@@ -344,7 +419,7 @@
+  * Return the pipe currently connected to the panel fitter,
+  * or -1 if the panel fitter is not present or not in use
+  */
+-static int oaktrail_panel_fitter_pipe(struct drm_device *dev)
++int oaktrail_panel_fitter_pipe(struct drm_device *dev)
+ {
+ 	u32 pfit_control;
+ 
+@@ -372,18 +447,20 @@
  	const struct gma_limit_t *limit;
  	u32 dpll = 0, fp = 0, dspcntr, pipeconf;
  	bool ok, is_sdvo = false;
@@ -3267,10 +3427,12 @@
 -		return oaktrail_crtc_hdmi_mode_set(crtc, mode, adjusted_mode, x, y, old_fb);
 -
 +		return poulsback_hdmi_crtc_mode_set(crtc, mode, adjusted_mode, x, y, old_fb);
++	if (IS_TNC(dev) && pipe == 1)
++		return tnc_sdvo_mode_set(crtc, mode, adjusted_mode, x, y, old_fb);
  	if (!gma_power_begin(dev, true))
  		return 0;
  
-@@ -412,9 +477,15 @@
+@@ -412,9 +489,15 @@
  		break;
  	}
  
@@ -3289,7 +3451,7 @@
  
  	drm_connector_list_iter_end(&conn_iter);
  
-@@ -423,7 +494,7 @@
+@@ -423,7 +506,7 @@
  		REG_WRITE_WITH_AUX(VGACNTRL, VGA_DISP_DISABLE, i);
  
  	/* Disable the panel fitter if it was on our pipe */
@@ -3298,7 +3460,7 @@
  		REG_WRITE(PFIT_CONTROL, 0);
  
  	for (i = 0; i <= need_aux; i++) {
-@@ -504,8 +575,18 @@
+@@ -504,8 +587,18 @@
  
  	refclk = is_sdvo ? 96000 : dev_priv->core_freq * 1000;
  	limit = mrst_limit(crtc, refclk);
@@ -3318,7 +3480,7 @@
  
  	if (is_sdvo) {
  		/* Convert calculated values to register values */
-@@ -514,9 +595,6 @@
+@@ -514,9 +607,6 @@
  		clock.n = (1L << (clock.n - 1));
  	}
  
@@ -3328,7 +3490,7 @@
  	mrst_print_pll(&clock);
  
  	if (is_sdvo)
-@@ -535,13 +613,8 @@
+@@ -535,13 +625,8 @@
  		dpll |= DPLLB_MODE_DAC_SERIAL;
  
  	if (is_sdvo) {
@@ -3343,7 +3505,7 @@
  	}
  
  
-@@ -556,6 +629,8 @@
+@@ -556,6 +641,8 @@
  	if (dpll & DPLL_VCO_ENABLE) {
  		for (i = 0; i <= need_aux; i++) {
  			REG_WRITE_WITH_AUX(map->fp0, fp, i);
@@ -3352,7 +3514,7 @@
  			REG_WRITE_WITH_AUX(map->dpll, dpll & ~DPLL_VCO_ENABLE, i);
  			REG_READ_WITH_AUX(map->dpll, i);
  			/* Check the DPLLA lock bit PIPEACONF[29] */
-@@ -565,6 +640,8 @@
+@@ -565,6 +652,8 @@
  
  	for (i = 0; i <= need_aux; i++) {
  		REG_WRITE_WITH_AUX(map->fp0, fp, i);
@@ -3361,7 +3523,7 @@
  		REG_WRITE_WITH_AUX(map->dpll, dpll, i);
  		REG_READ_WITH_AUX(map->dpll, i);
  		/* Wait for the clocks to stabilize. */
-@@ -585,68 +662,6 @@
+@@ -585,76 +674,19 @@
  	}
  
  oaktrail_crtc_mode_set_exit:
@@ -3430,8 +3592,9 @@
  	gma_power_end(dev);
  	return ret;
  }
-@@ -654,7 +669,11 @@
+ 
  const struct drm_crtc_helper_funcs oaktrail_helper_funcs = {
++	.mode_valid = tnc_crtc_mode_valid,
  	.dpms = oaktrail_crtc_dpms,
  	.mode_set = oaktrail_crtc_mode_set,
 -	.mode_set_base = oaktrail_pipe_set_base,
@@ -5427,7 +5590,7 @@
  #define IS_PSB(drm) ((to_pci_dev((drm)->dev)->device & 0xfffe) == 0x8108)
  #define IS_MRST(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x4100)
 -#define IS_CDV(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x0be0)
-+/* Tunnel Creek (Atom E6xx, HW-TNC-001 to HW-TNC-007): IS_MRST matches it too. */
++/* Tunnel Creek (Atom E6xx, HW-TNC-001 to HW-TNC-010): IS_MRST matches it too. */
 +#define IS_TNC(drm) (to_pci_dev((drm)->dev)->device == 0x4108)
  
  /* Hardware offsets */
@@ -5466,7 +5629,15 @@
  };
  
  struct sdvo_device_mapping {
-@@ -382,9 +393,6 @@
+@@ -214,6 +225,7 @@
+ struct intel_gmbus {
+ 	struct i2c_adapter adapter;
+ 	struct i2c_adapter *force_bit;
++	bool hw_only; /* never bit-banged, the STOP a cycle of its own (HW-TNC-008, -010) */
+ 	u32 reg0;
+ };
+ 
+@@ -382,9 +394,6 @@
  	const struct psb_ops *ops;
  	const struct psb_offset *regmap;
  
@@ -5476,7 +5647,7 @@
  	struct psb_gtt gtt;
  
  	/* GTT Memory manager */
-@@ -403,9 +411,9 @@
+@@ -403,9 +412,9 @@
  	struct mutex mmap_mutex;
  
  	struct psb_mmu_driver *mmu;
@@ -5487,7 +5658,7 @@
  	uint8_t __iomem *sgx_reg;
  	uint8_t __iomem *vdc_reg;
  	uint8_t __iomem *aux_reg; /* Auxillary vdc pipe regs */
-@@ -415,18 +423,73 @@
+@@ -415,18 +424,73 @@
  	/* Fencing / irq */
  	uint32_t vdc_irq_mask;
  	uint32_t pipestat[PSB_NUM_PIPE];
@@ -5561,7 +5732,7 @@
  	struct drm_crtc *pipe_to_crtc_mapping[PSB_NUM_PIPE];
  	uint32_t num_pipe;
  
-@@ -444,8 +507,6 @@
+@@ -444,8 +508,6 @@
  	struct intel_gmbus *gmbus;
  	uint8_t __iomem *gmbus_reg;
  
@@ -5570,7 +5741,7 @@
  	/* FIXME: The mappings should be parsed from bios but for now we can
  		  pretend there are no mappings available */
  	struct sdvo_device_mapping sdvo_mappings[2];
-@@ -464,15 +525,10 @@
+@@ -464,15 +526,10 @@
  	struct gma_i2c_chan *lvds_i2c_bus; /* FIXME: Remove this? */
  
  	/* Feature bits from the VBIOS */
@@ -5586,7 +5757,7 @@
  	u32 mipi_ctrl_display;
  
  	unsigned int core_freq;
-@@ -484,7 +540,7 @@
+@@ -484,7 +541,7 @@
  	struct oaktrail_gct_data gct_data;
  
  	/* Oaktrail HDMI state */
@@ -5595,7 +5766,7 @@
  
  	/* Register state */
  	struct psb_save_area regs;
-@@ -492,11 +548,20 @@
+@@ -492,11 +549,20 @@
  	/* Hotplug handling */
  	struct work_struct hotplug_work;
  
@@ -5616,7 +5787,7 @@
  
  	/*
  	 * Used for modifying backlight from
-@@ -504,9 +569,15 @@
+@@ -504,9 +570,15 @@
  	 */
  	struct intel_scu_ipc_dev *scu;
  	struct backlight_device *backlight_device;
@@ -5632,7 +5803,7 @@
  	uint32_t blc_adj1;
  	uint32_t blc_adj2;
  
-@@ -520,20 +591,10 @@
+@@ -520,20 +592,10 @@
  	u32 pipeconf[3];
  	u32 dspcntr[3];
  
@@ -5657,7 +5828,7 @@
  };
  
  static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
-@@ -559,8 +620,6 @@
+@@ -559,8 +621,6 @@
  	/* Setup hooks */
  	int (*chip_setup)(struct drm_device *dev);
  	void (*chip_teardown)(struct drm_device *dev);
@@ -5666,7 +5837,7 @@
  
  	/* Display management hooks */
  	int (*output_init)(struct drm_device *dev);
-@@ -568,14 +627,17 @@
+@@ -568,14 +628,17 @@
  	void (*hotplug_enable)(struct drm_device *dev, bool on);
  	/* Power management hooks */
  	void (*init_pm)(struct drm_device *dev);
@@ -5686,7 +5857,7 @@
  
  	void (*lvds_bl_power)(struct drm_device *dev, bool on);
  
-@@ -589,7 +651,7 @@
+@@ -589,7 +652,7 @@
  };
  
  /* modesetting */
@@ -5695,7 +5866,7 @@
  extern void psb_modeset_cleanup(struct drm_device *dev);
  
  /* framebuffer */
-@@ -599,15 +661,10 @@
+@@ -599,15 +662,10 @@
  					       struct drm_gem_object *obj);
  
  /* fbdev */
@@ -5713,15 +5884,17 @@
  
  /* backlight.c */
  int gma_backlight_init(struct drm_device *dev);
-@@ -618,6 +675,7 @@
+@@ -618,6 +676,9 @@
  
  /* oaktrail_crtc.c */
  extern const struct drm_crtc_helper_funcs oaktrail_helper_funcs;
 +int oaktrail_lvds_pll_clock(struct drm_device *dev, int target);
++void oaktrail_sdvo_pll(struct drm_crtc *crtc, int target, struct gma_clock_t *best);
++int oaktrail_panel_fitter_pipe(struct drm_device *dev);
  
  /* oaktrail_lvds.c */
  extern void oaktrail_lvds_init(struct drm_device *dev,
-@@ -637,9 +695,12 @@
+@@ -637,9 +698,12 @@
  
  /* psb_device.c */
  extern const struct psb_ops psb_chip_ops;
@@ -5734,7 +5907,7 @@
  
  /* cdv_device.c */
  extern const struct psb_ops cdv_chip_ops;
-@@ -731,4 +792,7 @@
+@@ -731,4 +795,7 @@
  #define PSB_WMSVDX32(_val, _offs)	iowrite32(_val, dev_priv->msvdx_reg + (_offs))
  #define PSB_RMSVDX32(_offs)		ioread32(dev_priv->msvdx_reg + (_offs))
  
@@ -6948,7 +7121,7 @@
  #include <drm/drm_crtc.h>
  #include <drm/drm_crtc_helper.h>
  #include <drm/drm_edid.h>
-@@ -134,7 +136,6 @@ struct psb_intel_sdvo {
+@@ -134,7 +136,6 @@
  	/* DDC bus used by this SDVO encoder */
  	uint8_t ddc_bus;
  
@@ -6956,7 +7129,29 @@
  
  	/* Input timings for adjusted_mode */
  	struct psb_intel_sdvo_dtd input_dtd;
-@@ -566,15 +567,7 @@ log_fail:
+@@ -235,6 +236,12 @@
+ 	int i, j;
+ 	int need_aux = IS_MRST(dev) ? 1 : 0;
+ 
++	/* HW-TNC-009: one port, on the second display function alone. */
++	if (IS_TNC(dev)) {
++		REG_WRITE_AUX(SDVOB, val);
++		REG_READ_AUX(SDVOB);
++		return;
++	}
+ 	for (j = 0; j <= need_aux; j++) {
+ 		if (psb_intel_sdvo->sdvo_reg == SDVOB)
+ 			cval = REG_READ_WITH_AUX(SDVOC, j);
+@@ -499,6 +506,8 @@
+ 		DRM_DEBUG_KMS("I2c transfer returned %d/%d\n", ret, i+3);
+ 		return false;
+ 	}
++	if (cmd == SDVO_CMD_SET_CONTROL_BUS_SWITCH) /* its caller reads no answer */
++		DRM_DEBUG_KMS("%s: bus switch status %u\n", SDVO_NAME(psb_intel_sdvo), status);
+ 
+ 	return true;
+ }
+@@ -566,15 +575,7 @@
  	return false;
  }
  
@@ -6973,7 +7168,7 @@
  
  static bool psb_intel_sdvo_set_control_bus_switch(struct psb_intel_sdvo *psb_intel_sdvo,
  					      u8 ddc_bus)
-@@ -975,13 +968,10 @@ static bool psb_intel_sdvo_mode_fixup(struct drm_encoder *encoder,
+@@ -975,13 +976,10 @@
  							     adjusted_mode);
  	}
  
@@ -6991,7 +7186,7 @@
  	return true;
  }
  
-@@ -1053,7 +1043,7 @@ static void psb_intel_sdvo_mode_set(struct drm_encoder *encoder,
+@@ -1053,7 +1051,7 @@
  
  	(void) psb_intel_sdvo_set_input_timing(psb_intel_sdvo, &input_dtd);
  
@@ -7000,7 +7195,18 @@
  	default:
  	case 1: rate = SDVO_CLOCK_RATE_MULT_1X; break;
  	case 2: rate = SDVO_CLOCK_RATE_MULT_2X; break;
-@@ -1235,16 +1225,6 @@ psb_intel_sdvo_get_edid(struct drm_connector *connector)
+@@ -1089,6 +1087,10 @@
+ 
+ 	if (input_dtd.part2.sdvo_flags & SDVO_NEED_TO_STALL)
+ 		sdvox |= SDVO_STALL_SELECT;
++	/* HW-TNC-009: the port word this chip's firmware runs the link with;
++	 * the link's stall count is set up with its analog part. */
++	if (IS_TNC(dev))
++		sdvox = SDVO_PIPE_B_SELECT | SDVO_STALL_SELECT | SDVO_BORDER_ENABLE;
+ 	psb_intel_sdvo_write_sdvox(psb_intel_sdvo, sdvox);
+ }
+ 
+@@ -1235,16 +1237,6 @@
  	return drm_get_edid(connector, &sdvo->ddc);
  }
  
@@ -7017,7 +7223,7 @@
  static enum drm_connector_status
  psb_intel_sdvo_hdmi_sink_detect(struct drm_connector *connector)
  {
-@@ -1275,13 +1255,6 @@ psb_intel_sdvo_hdmi_sink_detect(struct drm_connector *connector)
+@@ -1275,13 +1267,6 @@
  			psb_intel_sdvo->ddc_bus = saved_ddc;
  	}
  
@@ -7031,7 +7237,7 @@
  	status = connector_status_unknown;
  	if (edid != NULL) {
  		/* DDC bus is shared, match EDID to connector type */
-@@ -1306,7 +1279,7 @@ psb_intel_sdvo_hdmi_sink_detect(struct drm_connector *connector)
+@@ -1306,7 +1291,7 @@
  }
  
  static enum drm_connector_status
@@ -7040,7 +7246,7 @@
  {
  	uint16_t response;
  	struct psb_intel_sdvo *psb_intel_sdvo = intel_attached_sdvo(connector);
-@@ -1317,10 +1290,11 @@ psb_intel_sdvo_detect(struct drm_connector *connector, bool force)
+@@ -1317,10 +1302,11 @@
  				  SDVO_CMD_GET_ATTACHED_DISPLAYS, NULL, 0))
  		return connector_status_unknown;
  
@@ -7054,7 +7260,7 @@
  
  	if (!psb_intel_sdvo_read_response(psb_intel_sdvo, &response, 2))
  		return connector_status_unknown;
-@@ -1346,8 +1320,6 @@ psb_intel_sdvo_detect(struct drm_connector *connector, bool force)
+@@ -1346,8 +1332,6 @@
  
  		/* if we have an edid check it matches the connection */
  		edid = psb_intel_sdvo_get_edid(connector);
@@ -7063,7 +7269,7 @@
  		if (edid != NULL) {
  			if (edid->input & DRM_EDID_INPUT_DIGITAL)
  				ret = connector_status_disconnected;
-@@ -1381,16 +1353,6 @@ static void psb_intel_sdvo_get_ddc_modes(struct drm_connector *connector)
+@@ -1381,16 +1365,6 @@
  
  	/* set the bus switch and get the modes */
  	edid = psb_intel_sdvo_get_edid(connector);
@@ -7080,7 +7286,7 @@
  	if (edid != NULL) {
  		struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
  		bool monitor_is_digital = !!(edid->input & DRM_EDID_INPUT_DIGITAL);
-@@ -1548,7 +1510,19 @@ end:
+@@ -1548,7 +1522,19 @@
  
  }
  
@@ -7101,7 +7307,7 @@
  {
  	struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
  
-@@ -1562,6 +1536,17 @@ static int psb_intel_sdvo_get_modes(struct drm_connector *connector)
+@@ -1562,6 +1548,17 @@
  	return !list_empty(&connector->probed_modes);
  }
  
@@ -7119,7 +7325,7 @@
  static void psb_intel_sdvo_destroy(struct drm_connector *connector)
  {
  	struct gma_connector *gma_connector = to_gma_connector(connector);
-@@ -1587,7 +1572,7 @@ static bool psb_intel_sdvo_detect_hdmi_audio(struct drm_connector *connector)
+@@ -1587,7 +1584,7 @@
  }
  
  static int
@@ -7128,7 +7334,7 @@
  			struct drm_property *property,
  			uint64_t val)
  {
-@@ -1596,11 +1581,13 @@ psb_intel_sdvo_set_property(struct drm_connector *connector,
+@@ -1596,11 +1593,13 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(connector->dev);
  	uint16_t temp_value;
  	uint8_t cmd;
@@ -7146,7 +7352,7 @@
  
  	if (property == dev_priv->force_audio_property) {
  		int i = val;
-@@ -1636,7 +1623,7 @@ psb_intel_sdvo_set_property(struct drm_connector *connector,
+@@ -1636,7 +1635,7 @@
  		if (psb_intel_sdvo_connector->cur_##name == temp_value) return 0; \
  		if (psb_intel_sdvo_connector->max_##name < temp_value) return -EINVAL; \
  		cmd = SDVO_CMD_SET_##NAME; \
@@ -7155,7 +7361,7 @@
  		goto set_value; \
  	}
  
-@@ -1653,51 +1640,43 @@ psb_intel_sdvo_set_property(struct drm_connector *connector,
+@@ -1653,51 +1652,43 @@
  	} else if (IS_TV_OR_LVDS(psb_intel_sdvo_connector)) {
  		temp_value = val;
  		if (psb_intel_sdvo_connector->left == property) {
@@ -7223,7 +7429,7 @@
  			cmd = SDVO_CMD_SET_OVERSCAN_V;
  			goto set_value;
  		}
-@@ -1721,19 +1700,36 @@ psb_intel_sdvo_set_property(struct drm_connector *connector,
+@@ -1721,19 +1712,36 @@
  set_value:
  	if (!psb_intel_sdvo_set_value(psb_intel_sdvo, cmd, &temp_value, 2))
  		return -EIO;
@@ -7266,7 +7472,7 @@
  static void psb_intel_sdvo_save(struct drm_connector *connector)
  {
  	struct drm_device *dev = connector->dev;
-@@ -1743,7 +1739,7 @@ static void psb_intel_sdvo_save(struct drm_connector *connector)
+@@ -1743,7 +1751,7 @@
  	sdvo->saveSDVO = REG_READ(sdvo->sdvo_reg);
  }
  
@@ -7275,7 +7481,7 @@
  {
  	struct drm_device *dev = connector->dev;
  	struct drm_encoder *encoder = &gma_attached_encoder(connector)->base;
-@@ -1752,11 +1748,16 @@ static void psb_intel_sdvo_restore(struct drm_connector *connector)
+@@ -1752,11 +1760,16 @@
  
  	REG_WRITE(sdvo->sdvo_reg, sdvo->saveSDVO);
  
@@ -7297,7 +7503,7 @@
  }
  
  static const struct drm_encoder_helper_funcs psb_intel_sdvo_helper_funcs = {
-@@ -1767,18 +1768,61 @@ static const struct drm_encoder_helper_funcs psb_intel_sdvo_helper_funcs = {
+@@ -1767,18 +1780,61 @@
  	.commit = gma_encoder_commit,
  };
  
@@ -7360,7 +7566,19 @@
  };
  
  static void psb_intel_sdvo_enc_destroy(struct drm_encoder *encoder)
-@@ -1953,6 +1997,7 @@ psb_intel_sdvo_connector_init(struct psb_intel_sdvo_connector *connector,
+@@ -1884,6 +1940,11 @@
+ 		speed = mapping->i2c_speed;
+ 	}
+ 
++	/* HW-TNC-008: the hardware GMBUS at its default rate, never the pins. */
++	if (IS_TNC(&dev_priv->dev)) {
++		sdvo->i2c = &dev_priv->gmbus[GMBUS_PORT_DPB].adapter;
++		return;
++	}
+ 	if (pin < GMBUS_NUM_PORTS) {
+ 		sdvo->i2c = &dev_priv->gmbus[pin].adapter;
+ 		gma_intel_gmbus_set_speed(sdvo->i2c, speed);
+@@ -1953,6 +2014,7 @@
  
  	connector->base.save = psb_intel_sdvo_save;
  	connector->base.restore = psb_intel_sdvo_restore;
@@ -7368,7 +7586,7 @@
  
  	gma_connector_attach_encoder(&connector->base, &encoder->base);
  }
-@@ -2061,7 +2106,8 @@ psb_intel_sdvo_analog_init(struct psb_intel_sdvo *psb_intel_sdvo, int device)
+@@ -2061,7 +2123,8 @@
  
  	intel_connector = &psb_intel_sdvo_connector->base;
  	connector = &intel_connector->base;
@@ -7378,7 +7596,7 @@
  	encoder->encoder_type = DRM_MODE_ENCODER_DAC;
  	connector->connector_type = DRM_MODE_CONNECTOR_VGA;
  
-@@ -2404,16 +2450,23 @@ static int psb_intel_sdvo_ddc_proxy_xfer(struct i2c_adapter *adapter,
+@@ -2404,16 +2467,23 @@
  {
  	struct psb_intel_sdvo *sdvo = adapter->algo_data;
  
@@ -7407,7 +7625,16 @@
  }
  
  static const struct i2c_algorithm psb_intel_sdvo_ddc_proxy = {
-@@ -2437,6 +2490,7 @@ psb_intel_sdvo_init_ddc_proxy(struct psb_intel_sdvo *sdvo,
+@@ -2429,6 +2499,8 @@
+ 	snprintf(sdvo->ddc.name, I2C_NAME_SIZE, "SDVO DDC proxy");
+ 	sdvo->ddc.dev.parent = dev->dev;
+ 	sdvo->ddc.algo_data = sdvo;
++	/* The proxy hands its messages to the port past the I2C core's check of the port's limits. */
++	sdvo->ddc.quirks = sdvo->i2c->quirks;
+ 	sdvo->ddc.algo = &psb_intel_sdvo_ddc_proxy;
+ 
+ 	return i2c_add_adapter(&sdvo->ddc) == 0;
+@@ -2437,6 +2509,7 @@
  bool psb_intel_sdvo_init(struct drm_device *dev, int sdvo_reg)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
@@ -7415,7 +7642,7 @@
  	struct gma_encoder *gma_encoder;
  	struct psb_intel_sdvo *psb_intel_sdvo;
  	int i;
-@@ -2448,16 +2502,19 @@ bool psb_intel_sdvo_init(struct drm_device *dev, int sdvo_reg)
+@@ -2448,16 +2521,19 @@
  	psb_intel_sdvo->sdvo_reg = sdvo_reg;
  	psb_intel_sdvo->target_addr = psb_intel_sdvo_get_target_addr(dev, sdvo_reg) >> 1;
  	psb_intel_sdvo_select_i2c_bus(dev_priv, psb_intel_sdvo, sdvo_reg);
@@ -7441,7 +7668,7 @@
  
  	/* Read the regs to test if we can talk to the device */
  	for (i = 0; i < 0x40; i++) {
-@@ -2518,9 +2575,12 @@ bool psb_intel_sdvo_init(struct drm_device *dev, int sdvo_reg)
+@@ -2518,9 +2594,12 @@
  	return true;
  
  err:

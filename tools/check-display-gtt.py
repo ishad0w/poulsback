@@ -292,6 +292,12 @@ def write_tunnel_creek_fixture(stage, output):
     bodies = (
         "tnc_dsparb",
         "tnc_fifo",
+        "tnc_sdvo_find_pll",
+        "tnc_wait_pipe_b",
+        "tnc_pipe_b_pair",
+        "tnc_sdvo_mode_set",
+        "tnc_plane_b",
+        "tnc_sdvo_dpms",
         "tnc_lvds_port",
         "tnc_lvds_bpc",
         "tnc_lvds_prepare",
@@ -303,6 +309,7 @@ def write_tunnel_creek_fixture(stage, output):
             + [line for text in texts for line in re.findall(r"(?m)^#define TNC_[^\n]+", text)]
         )
         + "\n"
+        + function((stage / "psb_intel_drv.h").read_text(), "gma_sdvo_pixel_multiplier")
         + "\n".join(function(source, name) for name in bodies)
         + item(source, r"const struct psb_ops tnc_chip_ops = ", TUNNEL_CREEK_SOURCE.name)
     )
@@ -354,6 +361,7 @@ def write_sdvo_init_fixture(stage, output):
         + "".join(
             function(sdvo, name)
             for name in (
+                "psb_intel_sdvo_select_i2c_bus",
                 "psb_intel_sdvo_connector_init",
                 "psb_intel_sdvo_dvi_init",
                 "psb_intel_sdvo_tv_init",
@@ -958,13 +966,16 @@ def run(linux_source, output, i386=False, flavors=FLAVORS):
     write_probe_takeover_fixture(stage, output, own_console)
     gmbus_source = (stage / "intel_gmbus.c").read_text()
     (output / "gmbus-registers.current.inc").write_text(
+        # The kernel builds with -fno-strict-overflow; here bit 31 must not shift a signed 1.
         "\n".join(
             re.findall(r"(?m)^#define\s+GMBUS\w+\s[^\n]*", (stage / "psb_intel_reg.h").read_text())
-        )
+        ).replace("(1<<31)", "(1u<<31)")
         + "\n"
     )
     (output / "gmbus.current.inc").write_text(
-        function(gmbus_source, "gmbus_xfer_body")
+        function(gmbus_source, "gmbus_wait_idle")
+        + "\n"
+        + function(gmbus_source, "gmbus_xfer_body")
         + "\n"
         + function(gmbus_source, "gma_intel_del_gmbus")
         + "\n"

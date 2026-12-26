@@ -5,8 +5,8 @@
  * SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
  */
 
-/* Tunnel Creek (Atom E6xx, 8086:4108): its chip setup, the GTT table the driver can own, and
- * the words of its display FIFO and LVDS port. */
+/* Tunnel Creek (Atom E6xx, 8086:4108): its chip setup, the GTT table the driver can own, the SDVO
+ * output on pipe B, and the words of its display FIFO and LVDS port. */
 #ifndef POULSBACK_TUNNEL_CREEK_H
 #define POULSBACK_TUNNEL_CREEK_H
 
@@ -14,8 +14,10 @@
 
 #include <drm/drm_modes.h>
 
+struct drm_crtc;
 struct drm_device;
 struct drm_encoder;
+struct drm_framebuffer;
 struct drm_psb_private;
 struct psb_ops;
 
@@ -29,6 +31,13 @@ int tnc_gtt_own(struct drm_psb_private *dev_priv);
 void tnc_gtt_disown(struct drm_psb_private *dev_priv);
 
 void tnc_fifo(struct drm_device *dev);
+/* Pipe B: the SDVO output. */
+void tnc_sdvo_dpms(struct drm_crtc *crtc, int mode);
+enum drm_mode_status tnc_crtc_mode_valid(struct drm_crtc *crtc,
+					 const struct drm_display_mode *mode);
+int tnc_sdvo_mode_set(struct drm_crtc *crtc, struct drm_display_mode *mode,
+		      struct drm_display_mode *adjusted_mode, int x, int y,
+		      struct drm_framebuffer *old_fb);
 u32 tnc_lvds_prepare(struct drm_encoder *encoder, const struct drm_display_mode *mode);
 
 #endif

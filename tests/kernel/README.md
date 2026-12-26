@@ -103,9 +103,10 @@ These need a staged kernel build or the locked Linux source:
   unload and the panel's backlight switch), lit-pipe
   ([test_psb_sleep_blank.c](test_psb_sleep_blank.c)),
   Tunnel Creek's own display code ([test_tunnel_creek.c](test_tunnel_creek.c): the FIFO setup, the
-  LVDS port word, the table of hooks),
+  LVDS port word, the table of hooks, the outputs of a load, pipe B's mode set and DPMS),
   GMBUS ([test_gmbus.c](test_gmbus.c):
-  messages of any length, zero included, and the adapters' teardown), ACPI backlight
+  messages of any length, zero included, with their whole command words, Tunnel Creek's STOP after the
+  wait phase, its index cycle and timeout, and the adapters' teardown), ACPI backlight
   ([test_acpi_backlight.c](test_acpi_backlight.c): the panel's choice, its range and first level,
   the device's end, its level read and set, the firmware's power switch) and Poulsbo backlight
   ([test_vbt_backlight.c](test_vbt_backlight.c): tables with and without the panel's data)
@@ -136,7 +137,8 @@ These need a staged kernel build or the locked Linux source:
   multiplier of a low, middle and high clock), restore on a running pipe and connector
   check over a recording model of the SDVO device's commands, then `PIPEBSTAT`'s FIFO underrun
   bit, which gma500's interrupt code (pipe event write-back, vblank on and off) leaves set and
-  the display debugfs reports once and clears, and Oak Trail's pipe enable clearing it. It runs in
+  the display debugfs reports once and clears, Oak Trail's pipe enable clearing it, its SDVO PLL words for clocks that no divisors meet exactly and the error
+  without any, and the clocks Tunnel Creek's pipe B takes. It runs in
   `make check` through the project tests, or
   alone as `make check-display-modeset LINUX_SOURCE=<locked source> OUTPUT=<new dir>`.
 

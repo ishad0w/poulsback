@@ -10,9 +10,13 @@ devices from the [platform profiles](../hardware/platforms.md#graphics-identity)
 point. The core revision, board wiring and boot configuration still govern admission and
 which outputs have been exercised. Compare your board with [Devices](../devices/index.md).
 
-Tunnel Creek is experimental. It has no HDMI output, video decoding, system sleep or hibernation,
-backlight control, overlay plane or plane rotation: X's turn by 180 degrees goes through a copy
-([details](../hardware/platforms.md#tunnel-creek)).
+Tunnel Creek is experimental: one board with Linux 6.1 has run the driver. It has no system sleep or
+hibernation, backlight control, overlay plane or plane rotation: X's turn by 180 degrees goes
+through a copy, which was not tried on this board. HDMI works through an SDVO receiver if the
+firmware has set up its link. On that board it had not in the one start with nothing connected, so
+connect the monitor before you start the machine. A later change of monitor is noticed only when a
+program asks (`xrandr`), and without an EDID X offers at most 1024x768. Video is not decoded in
+hardware ([details](../hardware/platforms.md#tunnel-creek)).
 
 Mesa exposes OpenGL 2.1 compatibility and OpenGL ES 2.0 contexts, with OpenGL ES-CM 1.1
 through the fixed-function state tracker. OpenGL 3.0 and Vulkan are outside this driver.

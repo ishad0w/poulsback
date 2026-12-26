@@ -2,13 +2,14 @@
 
 Each page in this section describes one hardware model or chassis generation: its hardware identity,
 boot configuration, subsystem support status, known quirks and latest measured numbers. Chipset-wide
-contracts for Poulsbo (GMA 500) and Oak Trail (GMA 600) live in
-[Poulsbo and Oak Trail](../hardware/platforms.md).
+contracts for Poulsbo (GMA 500), Oak Trail and Tunnel Creek (GMA 600) live in
+[Platforms](../hardware/platforms.md).
 
 ## Device catalog
 
 Each tested machine has its own row below; variants that share a chassis generation link to the
-same model page.
+same model page. The one Tunnel Creek board that ran the driver has no page yet; its results are in
+[Tunnel Creek](../hardware/platforms.md#tunnel-creek).
 
 | Device | Form factor | Also sold as | Platform | CPU | GPU | Tested by | Page |
 | --- | --- | --- | --- | --- | --- | --- | --- |

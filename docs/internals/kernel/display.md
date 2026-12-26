@@ -187,7 +187,9 @@ mode set:
   otherwise taken, is at least twice it (`Couldn't find PLL settings for mode!` in the kernel log).
   Clocks above 400 MHz are refused at the check;
 - on Oak Trail's HDMI pipe, a unit [held](#unit-held-after-a-failed-reset) in that mode set's reset.
-  Its clocks are refused at the check ([mode limits](#mode-limits)).
+  Its clocks are refused at the check ([mode limits](#mode-limits));
+- on Tunnel Creek's pipe B, a PLL that does not lock (`pipe B's PLL does not lock`). Clocks above
+  200 MHz, outside the receiver's range or out of reach of its divisors are refused at the check.
 
 On Oak Trail's other outputs and Tunnel Creek's pipe A a clock that the PLL's divisors only come near is logged
 (`Failed to find proper PLL settings`) and shown with the nearest ones; without any divisors the mode
@@ -394,7 +396,8 @@ CRTC callback runs. A pipe qualifies when some output's encoder can drive it (it
 - the panel's pipe, B on Poulsbo and A on Oak Trail;
 - Poulsbo's pipe A through the SDVO VGA encoder;
 - Oak Trail's pipe B while the HDMI function is bound;
-- Tunnel Creek's pipe A through its LVDS port.
+- Tunnel Creek's pipe A through its LVDS port, and its pipe B through the SDVO encoder, once that output
+  exists ([HW-TNC-009](../../hardware/platforms.md#hw-tnc-009)).
 
 The check also:
 
@@ -549,13 +552,13 @@ register sequences for both Poulsbo panels are in
 ### SDVO pixel multiplier
 
 An SDVO link runs at 100 MHz or more. For a mode with a lower dot clock the pipe's PLL runs at two
-times (from 50 MHz) or four times the dot clock, on Poulsbo and on Oak Trail. The PLL's multiplier
+times (from 50 MHz) or four times the dot clock, on every chip. The PLL's multiplier
 field and the encoder's clock rate name the same factor (`gma_sdvo_pixel_multiplier`), while the
 adjusted mode and the encoder's timings keep the dot clock.
 
 ### SDVO detection
 
-Nothing polls the SDVO VGA connector from the load on: a monitor is noticed when user space asks for
+Nothing polls the SDVO connector (Poulsbo's VGA, Tunnel Creek's HDMI) from the load on: a monitor is noticed when user space asks for
 a probe (`xrandr`). A poll holds the connector lock for some 45 ms, 30 ms of them a wait for an
 encoder with TV outputs, and a page flip that comes meanwhile waits for it. The DRM core would poll
 every 10 s:
@@ -568,7 +571,7 @@ every 10 s:
   unplugging (stock gma500: plugging only), so a poll asks with a monitor connected too.
 
 6.1's poll asks the encoder what it senses, and reads the EDID only when no monitor was connected
-before: the driver makes the DDC bus's clock itself, so by calculation one 128-byte block keeps a CPU
+before: on Poulsbo the driver makes the DDC bus's clock itself, so by calculation one 128-byte block keeps a CPU
 busy for some 50 ms. A monitor put in another's place between two polls, or during a sleep, is
 therefore noticed at the next probe that user space asks for; such a probe always reads the EDID.
 

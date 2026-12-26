@@ -228,6 +228,9 @@ and device.
 | <a id="hw-tnc-005"></a>HW-TNC-005 | A driver-owned GTT without stolen memory | B | [Platforms](../hardware/platforms.md#hw-tnc-005) |
 | <a id="hw-tnc-006"></a>HW-TNC-006 | LVDS port word, panel unlock and power down on reset | B | [Platforms](../hardware/platforms.md#hw-tnc-006) |
 | <a id="hw-tnc-007"></a>HW-TNC-007 | Display arbitration, priority and watermarks | B, T | [Platforms](../hardware/platforms.md#hw-tnc-007) |
+| <a id="hw-tnc-008"></a>HW-TNC-008 | Device 3's GMBUS and the SDVO receiver's address | B, T | [Platforms](../hardware/platforms.md#hw-tnc-008) |
+| <a id="hw-tnc-009"></a>HW-TNC-009 | The SDVO output on pipe B, split over devices 2 and 3 | B, T | [Platforms](../hardware/platforms.md#hw-tnc-009) |
+| <a id="hw-tnc-010"></a>HW-TNC-010 | The GMBUS transfer ends with its own STOP and an idle bus | T | [Platforms](../hardware/platforms.md#hw-tnc-010) |
 
 ## MSVDX boundary
 

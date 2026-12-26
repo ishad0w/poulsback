@@ -75,9 +75,9 @@ Short overview of the machine, including any regional model names and chassis ge
 | Vendor | Vendor name |
 | Model | Home-market model name |
 | Also sold as | Regional aliases, or — |
-| Platform | Poulsbo (GMA 500) or Oak Trail (GMA 600) |
-| CPU | Intel Atom Z5xx or Z6xx |
-| GPU PCI ID | `8086:8108` or `8086:4102` |
+| Platform | Poulsbo (GMA 500), Oak Trail or Tunnel Creek (GMA 600) |
+| CPU | Intel Atom Z5xx, Z6xx or E6xx |
+| GPU PCI ID | `8086:8108`, `8086:4102` or `8086:4108` |
 | Subsystem ID | `xxxx:xxxx` (from `lspci -nnk -s 00:02.0`) |
 | Memory | Size and DDR2 speed |
 | Panel and outputs | Native panel size/type and external connectors (VGA, HDMI) |

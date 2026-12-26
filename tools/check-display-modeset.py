@@ -31,6 +31,7 @@ from kernel_fixture import (  # noqa: E402
 )
 
 FIXTURE = ROOT / "tests/kernel/test_display_modeset.c"
+TUNNEL_CREEK = ROOT / "kernel/integration/poulsback_tunnel_creek.c"
 GOLDEN = ROOT / "tests/kernel/display-modeset.golden"
 
 # Complete items of the patched gma500 files, in the order the fixture compiles them.
@@ -166,7 +167,8 @@ ITEMS = {
         r"static const struct gma_limit_t \*mrst_limit\(",
         r"int oaktrail_lvds_pll_clock\(",
         r"static void mrst_print_pll\(",
-        r"static int oaktrail_panel_fitter_pipe\(",
+        r"int oaktrail_panel_fitter_pipe\(",
+        r"void oaktrail_sdvo_pll\(",
         r"static void oaktrail_crtc_dpms\(",
         r"static int oaktrail_crtc_mode_set\(",
         r"const struct drm_crtc_helper_funcs oaktrail_helper_funcs =",
@@ -275,6 +277,23 @@ def extract(stage, output, series):
     (output / "crtc-gamma-init.current.inc").write_text(
         "".join(re.findall(gamma, texts["psb_intel_display.c"]))
     )
+    # The driver's SDVO divisor search under a name of its own, beside the fixture's fixed one.
+    search = r"static bool mrst_sdvo_find_best_pll\([^;{]*\)\n\{"
+    (output / "mrst-sdvo-pll.current.inc").write_text(
+        item(texts["oaktrail_crtc.c"], search, "oaktrail_crtc.c").replace(
+            "mrst_sdvo_find_best_pll", "driver_mrst_sdvo_find_best_pll", 1
+        )
+    )
+    tunnel_creek = TUNNEL_CREEK.read_text()
+    (output / "tnc-crtc.current.inc").write_text(
+        "".join(
+            item(tunnel_creek, pattern, TUNNEL_CREEK.name)
+            for pattern in (
+                r"static bool tnc_sdvo_find_pll\(",
+                r"enum drm_mode_status tnc_crtc_mode_valid\(",
+            )
+        )
+    )
     texts = {name: (ROOT / name).read_text() for name in {*PROJECT_ITEMS, *PROJECT_DEFINES}}
     extract_defines(texts, PROJECT_DEFINES, output)
     for name in PROJECT_ITEMS:
@@ -302,6 +321,7 @@ def main():
     inputs = (
         *series_inputs(series),
         FIXTURE,
+        TUNNEL_CREEK,
         Path(__file__).resolve(),
         ROOT / "tools/kernel_fixture.py",
         *PROJECT,
