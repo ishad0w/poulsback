@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include "poulsback_bo_uapi.h"
 #include "poulsback_exec_uapi.h"
+#include "poulsback_video_uapi.h"
 _Static_assert(sizeof(struct poulsback_bo_create) == 56, "BO create ABI1");
 _Static_assert(sizeof(struct poulsback_bo_info) == 56, "BO info ABI1");
 _Static_assert(POULSBACK_BO_CPU_WC == 1 && POULSBACK_BO_SCANOUT == 2 && POULSBACK_BO_NO_WAIT == 4,
@@ -76,6 +77,47 @@ _Static_assert(POULSBACK_2D_ARGB8888 == 1 && POULSBACK_2D_XRGB8888 == 2 &&
                    POULSBACK_2D_MAX_SLOW_PIXELS == 65536 && POULSBACK_BO_FEATURE_2D_TURN == 16 &&
                    POULSBACK_BO_FEATURE_2D_OVER == 32,
                "2D values ABI1");
+_Static_assert(POULSBACK_BO_VIEW_2D == 8 && POULSBACK_BO_FEATURE_2D_VIEW == 4, "2D view ABI1");
+_Static_assert(POULSBACK_VIDEO_ABI == 2, "video ABI2");
+_Static_assert(sizeof(struct poulsback_video_info) == 56 &&
+                   offsetof(struct poulsback_video_info, stride_mask) == 24 &&
+                   offsetof(struct poulsback_video_info, busy_ns) == 32 &&
+                   offsetof(struct poulsback_video_info, reset_gen) == 40 &&
+                   offsetof(struct poulsback_video_info, max_msgs) == 44 &&
+                   offsetof(struct poulsback_video_info, max_cmd_bytes) == 48,
+               "video info ABI2");
+_Static_assert(sizeof(struct poulsback_video_bo) == 8, "video BO ABI2");
+_Static_assert(sizeof(struct poulsback_video_submit) == 64 &&
+                   offsetof(struct poulsback_video_submit, msg_offset) == 16 &&
+                   offsetof(struct poulsback_video_submit, bos) == 32 &&
+                   offsetof(struct poulsback_video_submit, out_syncobj) == 40 &&
+                   offsetof(struct poulsback_video_submit, msg_bytes) == 44,
+               "video submit ABI2");
+_Static_assert(_IOC_NR(DRM_IOCTL_PB_VIDEO_INFO) == 0x76 &&
+                   _IOC_DIR(DRM_IOCTL_PB_VIDEO_INFO) == (_IOC_READ | _IOC_WRITE),
+               "video info slot54");
+_Static_assert(_IOC_NR(DRM_IOCTL_PB_VIDEO_SUBMIT) == 0x77 &&
+                   _IOC_DIR(DRM_IOCTL_PB_VIDEO_SUBMIT) == _IOC_WRITE,
+               "video submit slot55");
+_Static_assert(POULSBACK_VIDEO_CAP_PRESENT == 1 && POULSBACK_VIDEO_CAP_FW_READY == 2 &&
+                   POULSBACK_VIDEO_CAP_WEDGED == 4 && POULSBACK_VIDEO_CAP_STRIDE_1280 == 8 &&
+                   POULSBACK_VIDEO_CAP_CODECS == 16 && POULSBACK_VIDEO_CAP_RESET_GEN == 32 &&
+                   POULSBACK_VIDEO_CAP_RETAINED == 64 && POULSBACK_VIDEO_CAP_SUBMIT_LIMITS == 128 &&
+                   POULSBACK_VIDEO_CAP_CODEC_MPEG2 == 256 &&
+                   POULSBACK_VIDEO_CAP_CODEC_H264 == 512 &&
+                   POULSBACK_VIDEO_CAP_CODEC_MPEG4 == 1024 && POULSBACK_VIDEO_CAP_CODEC_VC1 == 2048,
+               "video capability bits");
+_Static_assert(POULSBACK_VIDEO_STRIDE_512 == 1 && POULSBACK_VIDEO_STRIDE_1024 == 2 &&
+                   POULSBACK_VIDEO_STRIDE_2048 == 4 && POULSBACK_VIDEO_STRIDE_4096 == 8 &&
+                   POULSBACK_VIDEO_STRIDE_1280 == 16,
+               "video stride bits");
+_Static_assert(POULSBACK_VIDEO_BO_WRITE == 1 && POULSBACK_VIDEO_SUBMIT_MAX_MSGS == 128 &&
+                   POULSBACK_VIDEO_SUBMIT_MAX_BYTES == 4096 &&
+                   POULSBACK_VIDEO_SUBMIT_MAX_CMD_BYTES == 131072 &&
+                   POULSBACK_VIDEO_SUBMIT_MAX_MSGS_LARGE == 1024 &&
+                   POULSBACK_VIDEO_SUBMIT_MAX_CMD_BYTES_LARGE == 524288 &&
+                   POULSBACK_VIDEO_SUBMIT_MAX_BOS == 128,
+               "video submit limits");
 int main(void)
 {
     return 0;

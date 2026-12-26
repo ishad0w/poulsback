@@ -609,9 +609,11 @@ static inline void gma_i2c_put(struct drm_device *dev)
     (void)dev;
     mock_i2c_users--;
 }
+void mock_vblank_wait(void);
 static inline void gma_wait_for_vblank(struct drm_device *dev)
 {
     (void)dev;
+    mock_vblank_wait();
 }
 static inline bool gma_crtc_plane_shown(struct drm_crtc *crtc)
 {

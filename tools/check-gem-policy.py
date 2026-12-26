@@ -16,7 +16,17 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from build_targets import I686_CPU_FLAGS  # noqa: E402
-from kernel_fixture import item, pin  # noqa: E402
+from kernel_fixture import item, pin, without_includes  # noqa: E402
+
+# The project files whose bodies the test runs, by their name in the stage.
+PROJECT = {
+    path.name: path
+    for path in (
+        ROOT / 'kernel/gem/poulsback_gem_hold.c',
+        ROOT / 'kernel/gem/poulsback_gem_object.c',
+        ROOT / 'kernel/display/poulsback_display_gate.c',
+    )
+}
 
 
 def extract(raw, name):
@@ -48,33 +58,29 @@ def main():
     ):
         raise ValueError("fresh successful physical compilation required; never load module")
     stage = build / 'physical'
-    for name in ('gem.c', 'gem.h', 'power.c', 'poulsback_gem_hold.inc'):
+    for name in ('gem.c', 'gem.h', *PROJECT):
         if pin(stage / name) != report['staged_sources'][name]:
             raise ValueError("compiled stage differs: " + name)
-    if pin(ROOT / 'kernel/integration/poulsback_gem_hold.inc') != pin(
-        stage / 'poulsback_gem_hold.inc'
-    ):
-        raise ValueError("current HOLD policy differs from compiled stage")
+    for name, path in PROJECT.items():
+        if pin(path) != pin(stage / name):
+            raise ValueError("current source differs from compiled stage: " + name)
     if pin(ROOT / 'kernel/linux/6.1/gma500.patch') != report['integration_patch']:
         raise ValueError("current integration patch differs from compiled stage")
     output.mkdir()
     raw = (stage / 'gem.c').read_bytes()
     extracted = b'/* Exact compiled-stage production bodies; CPU mocks only. */\n'
-    power = (stage / 'power.c').read_bytes()
+    gate = (stage / 'poulsback_display_gate.c').read_bytes()
     for name in ('gma_display_get', 'gma_display_put', 'gma_display_bind', 'gma_display_unbind'):
-        extracted += extract(power, name)
-    for name in (
-        'psb_gem_pin_for',
-        'psb_gem_pin',
-        'psb_gem_unpin_for',
-        'psb_gem_unpin',
-        'psb_gem_free_object',
-    ):
-        extracted += extract(raw, name)
+        extracted += extract(gate, name)
+    pins = (stage / 'poulsback_gem_object.c').read_bytes()
+    for name in ('psb_gem_pin_for', 'psb_gem_pin', 'psb_gem_unpin_for', 'psb_gem_unpin'):
+        extracted += extract(pins, name)
+    extracted += extract(raw, 'psb_gem_free_object')
     (output / 'gem-entrypoints.inc').write_bytes(extracted)
-    (output / 'poulsback_gem_hold.inc').write_bytes((stage / 'poulsback_gem_hold.inc').read_bytes())
-    (output / 'drm').mkdir()
-    (output / 'drm/drm_drv.h').write_text('/* Explicit CPU policy mocks supply the types. */\n')
+    # The fixture's own models stand in for its headers.
+    (output / 'poulsback_gem_hold.current.inc').write_text(
+        without_includes((stage / 'poulsback_gem_hold.c').read_text())
+    )
     inputs = {
         str(path): pin(path)
         for path in (
@@ -82,12 +88,11 @@ def main():
             ROOT / 'tools/kernel_fixture.py',
             ROOT / 'tests/kernel/test_legacy_gem.c',
             ROOT / 'kernel/linux/6.1/gma500.patch',
-            ROOT / 'kernel/integration/poulsback_gem_hold.inc',
+            *PROJECT.values(),
             build / 'report.json',
             stage / 'gem.c',
             stage / 'gem.h',
-            stage / 'power.c',
-            stage / 'poulsback_gem_hold.inc',
+            *(stage / name for name in PROJECT),
         )
     }
     result = {

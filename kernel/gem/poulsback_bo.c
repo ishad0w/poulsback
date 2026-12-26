@@ -487,8 +487,13 @@ static struct dma_buf *bo_export(struct drm_gem_object *obj, int flags)
 	return export_with(obj, flags, &bo_dmabuf_ops);
 }
 
+/* psb_gem_fault counts a map's pages from the object's fake offset, so it exists before the first
+ * dma-buf map: a later MAP_DUMB would move it under that map. */
 struct dma_buf *poulsback_prime_export_legacy(struct drm_gem_object *obj, int flags)
 {
+	int ret = drm_gem_create_mmap_offset(obj);
+	if (ret)
+		return ERR_PTR(ret);
 	return export_with(obj, flags, &legacy_dmabuf_ops);
 }
 
@@ -628,6 +633,8 @@ int poulsback_bo_create_ioctl(struct drm_device *dev, void *data, struct drm_fil
 	bool display;
 	u32 handle;
 	int ret, idx;
+	BUILD_BUG_ON(POULSBACK_BO_DEPTH_MAX_BYTES != POULSBACK_VM_DEPTH_MAX_BYTES ||
+		     POULSBACK_BO_SCANOUT_MAX_BYTES != POULSBACK_VM_SCANOUT_MAX_BYTES);
 	BUILD_BUG_ON(POULSBACK_BO_CLASS_GENERAL != POULSBACK_VM_GENERAL ||
 		     POULSBACK_BO_CLASS_PDS != POULSBACK_VM_PDS ||
 		     POULSBACK_BO_CLASS_CODE != POULSBACK_VM_CODE ||

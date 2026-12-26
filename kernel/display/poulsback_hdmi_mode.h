@@ -128,8 +128,10 @@ static inline uint32_t poulsback_hdmi_audio_clock(uint32_t clock_khz)
 	return 1;
 }
 
-/* HCR[10:8] for audio by progressive mode (HW-GMA600-014, its stray low bits masked off); hz 0
- * matches any rate, and a mode not listed gets 0x400. */
+/* HCR[10:8] for audio by progressive mode; hz 0 matches any rate. A mode not listed gets 0x400,
+ * which the register held at 1280x720 at 60 Hz (HW-GMA600-014). All rows are inferred: no
+ * observation or source shows that a mode needs its value (docs/hardware/display.md, "Oak Trail
+ * HDMI audio"). */
 #define POULSBACK_HDMI_HCR_AUDIO_MASK 0x700u
 
 static inline uint32_t poulsback_hdmi_hcr_audio(uint32_t hdisplay, uint32_t vdisplay,
@@ -138,26 +140,13 @@ static inline uint32_t poulsback_hdmi_hcr_audio(uint32_t hdisplay, uint32_t vdis
 	static const struct {
 		uint16_t h, v, hz, hcr;
 	} table[] = {
-		{640, 480, 0, 0x000},	 /* HW-GMA600-014 */
-		{720, 400, 0, 0x000},	 /* HW-GMA600-014 */
-		{720, 480, 0, 0x000},	 /* HW-GMA600-014 */
-		{720, 576, 0, 0x000},	 /* HW-GMA600-014 */
-		{800, 600, 0, 0x100},	 /* HW-GMA600-014 */
-		{1440, 480, 60, 0x200},	 /* HW-GMA600-014 */
-		{1920, 1080, 30, 0x200}, /* HW-GMA600-014 */
-		{1920, 1080, 60, 0x200}, /* HW-GMA600-014 */
-		{1024, 768, 0, 0x300},	 /* HW-GMA600-014 */
-		{1280, 720, 60, 0x400},	 /* HW-GMA600-014 */
-		{1280, 1024, 60, 0x400}, /* HW-GMA600-014 */
-		{1280, 1080, 60, 0x400}, /* HW-GMA600-014 */
-		{1920, 1080, 50, 0x400}, /* HW-GMA600-014 */
-		{1280, 720, 50, 0x600},	 /* HW-GMA600-014 */
-		{1280, 960, 60, 0x600},	 /* HW-GMA600-014 */
-		{1360, 768, 60, 0x600},	 /* HW-GMA600-014 */
-		{1440, 900, 60, 0x600},	 /* HW-GMA600-014 */
-		{1680, 1050, 60, 0x600}, /* HW-GMA600-014 */
-		{1920, 1080, 24, 0x600}, /* HW-GMA600-014 */
-		{1920, 1080, 25, 0x600}, /* HW-GMA600-014 */
+		{640, 480, 0, 0x000},	 {720, 400, 0, 0x000},	  {720, 480, 0, 0x000},
+		{720, 576, 0, 0x000},	 {800, 600, 0, 0x100},	  {1440, 480, 60, 0x200},
+		{1920, 1080, 30, 0x200}, {1920, 1080, 60, 0x200}, {1024, 768, 0, 0x300},
+		{1280, 720, 50, 0x600}, /* inferred, see HW-GMA600-014 */
+		{1280, 960, 60, 0x600}, /* inferred, see HW-GMA600-014 */
+		{1360, 768, 60, 0x600},	 {1440, 900, 60, 0x600},  {1680, 1050, 60, 0x600},
+		{1920, 1080, 24, 0x600}, {1920, 1080, 25, 0x600},
 	};
 	uint32_t i;
 

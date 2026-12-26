@@ -218,18 +218,16 @@ static int psb_owner_legacy(struct drm_crtc *crtc, struct drm_framebuffer *fb)
 	struct drm_device *dev = crtc->dev;
 	struct gma_crtc *gma = to_gma_crtc(crtc);
 	u64 end;
-	int ret;
 	if (!fb || fb->dev != dev || !psb_framebuffer_is_legacy(fb))
 		return POULSBACK_ERRSITE(-EXDEV);
-	ret = poulsback_framebuffer_legacy_check(fb, NULL);
-	if (ret)
-		return ret;
 	if (gma->pipe < 0 || gma->pipe > 1 || gma->plane != gma->pipe ||
 	    to_drm_psb_private(dev)->plane_to_crtc_mapping[gma->pipe] != crtc ||
-	    psb_plane_crtc(crtc->primary) != crtc || !crtc->enabled || crtc->x || crtc->y ||
-	    !fb->obj[0] || fb->obj[0]->dev != dev || !psb_legacy_layout(fb) ||
-	    !psb_fb_covers(fb, &crtc->mode))
+	    psb_plane_crtc(crtc->primary) != crtc || !crtc->enabled || !fb->obj[0] ||
+	    fb->obj[0]->dev != dev || !psb_legacy_layout(fb) || !psb_fb_covers(fb, &crtc->mode))
 		return POULSBACK_ERRSITE(-EOPNOTSUPP);
+	/* A client may leave its legacy framebuffer panned: no driver fault. */
+	if (crtc->x || crtc->y)
+		return POULSBACK_REFUSE(-EOPNOTSUPP);
 	end = (u64)(crtc->mode.vdisplay - 1) * fb->pitches[0] +
 	      (u64)crtc->mode.hdisplay * fb->format->cpp[0];
 	return end <= fb->obj[0]->size ? 0 : POULSBACK_ERRSITE(-ERANGE);
@@ -270,13 +268,14 @@ static void psb_plane_read(struct drm_device *dev, const struct psb_offset *map,
 	words[6] = REGISTER_READ(dev, map->conf);
 }
 
-/* Whether words[1..6] show legacy in mode on pipe. Oak Trail's plane takes its size from PIPESRC,
- * so DSPxSIZE is not checked there, and DSPxLINOFF must add nothing to DSPxSURF (HW-GMA600-007). */
+/* Whether words[1..6] show legacy in mode on pipe, from pan bytes into it: Poulsbo's base includes
+ * them, Oak Trail's DSPxLINOFF adds them to DSPxSURF (HW-GMA600-007). Oak Trail's plane takes its
+ * size from PIPESRC, so DSPxSIZE is not checked there. */
 static bool psb_words_show(struct drm_device *dev, u32 pipe, const u32 *words, u32 linoff,
-			   const struct drm_framebuffer *legacy,
+			   const struct drm_framebuffer *legacy, u32 pan,
 			   const struct drm_display_mode *mode)
 {
-	u64 aperture = resource_size(to_drm_psb_private(dev)->gtt_mem);
+	u32 offset = to_psb_gem_object(legacy->obj[0])->offset;
 	bool psb = IS_PSB(dev);
 	return (words[1] & BIT(31)) && (words[6] & BIT(31)) &&
 	       (words[1] & DISPPLANE_SEL_PIPE_MASK) ==
@@ -286,11 +285,7 @@ static bool psb_words_show(struct drm_device *dev, u32 pipe, const u32 *words, u
 	       (!psb ||
 		words[4] == ((u32)(mode->vdisplay - 1) << 16 | (u32)(mode->hdisplay - 1))) &&
 	       words[5] == ((u32)(mode->hdisplay - 1) << 16 | (u32)(mode->vdisplay - 1)) &&
-	       (u64)words[2] < aperture &&
-	       (u64)(mode->vdisplay - 1) * words[3] +
-			       (u64)mode->hdisplay * legacy->format->cpp[0] <=
-		       aperture - words[2] &&
-	       (psb || !linoff);
+	       words[2] == (psb ? offset + pan : offset) && (psb || linoff == pan);
 }
 
 /* In a mode set (remode) the plane's present words may be another's, so the recorded ones are those
@@ -326,7 +321,7 @@ static int psb_owner_words(struct poulsback_display_owner *o, bool remode)
 		 : (words[0] & PAGE_MASK) != (p->pge_ctl & PAGE_MASK)) ||
 	    (!remode &&
 	     !psb_words_show(dev, o->pipe, words, psb ? 0 : REGISTER_READ(dev, map->linoff),
-			     o->legacy, mode))) {
+			     o->legacy, 0, mode))) {
 		drm_info(
 			dev,
 			"pipe %u plane refused: PGETBL_CTL 0x%08x (0x%08x) DSPCNTR 0x%08x DSPBASE 0x%08x DSPSTRIDE %u (%u) DSPSIZE 0x%08x PIPESRC 0x%08x PIPECONF 0x%08x mode %dx%d%s\n",
@@ -339,9 +334,9 @@ static int psb_owner_words(struct poulsback_display_owner *o, bool remode)
 	return poulsback_display_exit(&o->window, idx, ret);
 }
 
-/* Whether crtc's running pipe no longer shows its legacy framebuffer as ps has it; Oak Trail's
- * LINOFF then holds the state's pan. False for a stopped pipe, a suspended device, an owner or a
- * typed framebuffer. The CRTC's and its primary plane's locks are held. */
+/* Whether crtc's running pipe no longer shows its legacy framebuffer as ps has it. False for a
+ * stopped pipe, a suspended device, an owner or a typed framebuffer. The CRTC's and its primary
+ * plane's locks are held. */
 static bool psb_plane_lost(struct drm_crtc *crtc, const struct drm_plane_state *ps,
 			   const struct drm_display_mode *mode)
 {
@@ -361,9 +356,9 @@ static bool psb_plane_lost(struct drm_crtc *crtc, const struct drm_plane_state *
 			u32 pan = (ps->src_y >> 16) * fb->pitches[0] +
 				  (ps->src_x >> 16) * fb->format->cpp[0];
 			psb_plane_read(dev, map, words);
-			lost = !psb_words_show(
-				dev, pipe, words,
-				IS_PSB(dev) ? 0 : REGISTER_READ(dev, map->linoff) - pan, fb, mode);
+			lost = !psb_words_show(dev, pipe, words,
+					       IS_PSB(dev) ? 0 : REGISTER_READ(dev, map->linoff),
+					       fb, pan, mode);
 			if (lost)
 				drm_info(
 					dev,
@@ -705,8 +700,9 @@ static int psb_owner_store(struct poulsback_display_owner *o, struct drm_framebu
 		if (ioread32(p->vdc_reg + map->linoff))
 			ret = POULSBACK_ERRSITE(-EIO);
 	}
-	/* The old words go back, so that nothing pending latches against the shown base at its next
-	 * base write (gma500's DPMS rewrites it). */
+	/* The registers go back to what the plane shows. The base was not written, so nothing of this
+	 * store latches; the caller holds the owner, and no later commit, DPMS or sleep writes the
+	 * base of a held pipe. */
 	if (ret && light) {
 		iowrite32(saved[0], p->vdc_reg + map->stride);
 		iowrite32(saved[1], p->vdc_reg + map->cntr);
@@ -1051,19 +1047,18 @@ void poulsback_display_psb_drain(struct drm_device *dev)
 	flush_workqueue(p->poulsback_display_wq);
 }
 
-/* A nonstolen legacy object is fetched through its GTT binding, except a cursor image that was
- * copied into stolen cursor memory. Every modeset lock held. */
-static bool psb_plane_scans_binding(const struct drm_plane *plane, bool copied)
+/* A nonstolen legacy object is fetched through its GTT binding. Only a primary plane does: the
+ * cursor's fetches the copy in its stolen memory. Every modeset lock held. */
+static bool psb_plane_scans_binding(const struct drm_plane *plane)
 {
 	struct drm_framebuffer *fb = plane ? psb_plane_fb(plane) : NULL;
-	return fb && !copied && !poulsback_framebuffer_is_object(fb) && fb->obj[0] &&
+	return fb && !poulsback_framebuffer_is_object(fb) && fb->obj[0] &&
 	       !to_psb_gem_object(fb->obj[0])->stolen;
 }
 
 int poulsback_display_psb_sleep_park(struct drm_device *dev, struct poulsback_display_park *counts)
 {
 	struct drm_psb_private *p = to_drm_psb_private(dev);
-	bool copied = p->ops->cursor_needs_phys;
 	struct drm_modeset_acquire_ctx ctx;
 	struct poulsback_display_owner *o;
 	int ret = 0, locked;
@@ -1077,8 +1072,7 @@ int poulsback_display_psb_sleep_park(struct drm_device *dev, struct poulsback_di
 	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, locked);
 	for (pipe = 0; pipe < 2 && !ret; pipe++) {
 		struct drm_crtc *crtc = p->pipe_to_crtc_mapping[pipe];
-		if (crtc && (psb_plane_scans_binding(crtc->primary, false) ||
-			     psb_plane_scans_binding(crtc->cursor, copied)))
+		if (crtc && psb_plane_scans_binding(crtc->primary))
 			ret = POULSBACK_ERRSITE(-EBUSY);
 		o = READ_ONCE(p->poulsback_display_owners[pipe]);
 		if (ret || !o)
@@ -1342,9 +1336,7 @@ static int psb_check_switch(struct drm_atomic_state *state, struct drm_crtc *crt
 	/* psb_intel_atomic_check makes a legacy framebuffer over a late owner's typed one a mode
 	 * set: the image retires at its stop, before gma500's legacy base. */
 	if (!o->legacy)
-		return drm_atomic_crtc_needs_modeset(cs)
-			       ? poulsback_framebuffer_legacy_check(ps->fb, NULL)
-			       : POULSBACK_REFUSE(-EOPNOTSUPP);
+		return drm_atomic_crtc_needs_modeset(cs) ? 0 : POULSBACK_REFUSE(-EOPNOTSUPP);
 	/* From the states alone: o->shown changes only in the tail, so checking it here would
 	 * refuse the legacy back while a nonblocking flip is not yet stored. The commit checks it
 	 * after the dependency wait. */
@@ -1515,11 +1507,6 @@ static int psb_commit_flip(struct drm_crtc *crtc, struct drm_framebuffer *old,
 	/* A held owner's pipe is in an unknown state. */
 	if (o && o->held)
 		return POULSBACK_ERRSITE(-EBUSY);
-	/* A legacy framebuffer over a poulsback BO exists only until fb_create, whose handle was
-	 * exchanged under it, drops it, so atomic_check does not test for it. */
-	ret = poulsback_framebuffer_legacy_check(fb, old);
-	if (ret)
-		return ret;
 	/* The last flip's event may be sent with its release not queued yet. */
 	if (psb_flip_pending(crtc, to_gma_crtc(crtc)->pipe))
 		return -EBUSY;
@@ -1590,15 +1577,11 @@ static int psb_commit_legacy_pin(struct drm_atomic_state *state, struct drm_crtc
 	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
 	struct drm_plane_state *old_ps = drm_atomic_get_old_plane_state(state, crtc->primary);
 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, crtc->primary);
-	int ret;
 	if (!cs || !old_ps || !ps || !ps->fb || !cs->active)
 		return 0;
 	if (!drm_atomic_crtc_needs_modeset(cs) && ps->fb == old_ps->fb &&
 	    ps->src_x == old_ps->src_x && ps->src_y == old_ps->src_y)
 		return 0;
-	ret = poulsback_framebuffer_legacy_check(ps->fb, NULL);
-	if (ret)
-		return ret;
 	e->crtc = crtc;
 	return psb_commit_pin(e, ps->fb);
 }
@@ -1610,11 +1593,6 @@ static void psb_commit_pipe_release(struct psb_commit_pipe *e)
 		psb_gem_unpin(to_psb_gem_object(e->pinned->obj[0]));
 	if (e->powered)
 		gma_power_end(e->crtc->dev);
-	if (e->event) {
-		spin_lock_irq(&e->crtc->dev->event_lock);
-		drm_crtc_send_vblank_event(e->crtc, e->event);
-		spin_unlock_irq(&e->crtc->dev->event_lock);
-	}
 	for (; e->refs; e->refs--)
 		drm_crtc_vblank_put(e->crtc);
 	kfree(e->release);
@@ -1814,8 +1792,9 @@ static int psb_commit_store(struct psb_commit_pipe *e, struct drm_framebuffer **
 	}
 	ret = e->dark ? psb_owner_store_dark(o, &frame)
 		      : psb_owner_store(o, e->next, e->rotate, e->light, &frame);
-	/* The pipe stayed off in this commit's mode set (an HDMI unit held in its reset). The new
-	 * image is the front at the next pipe-on, a full mode set, and the owner is not held. */
+	/* The pipe stayed off in this commit's mode set (a refused mode, or an HDMI unit held in its
+	 * reset). The new image is the front at the next pipe-on, a full mode set, and the owner is
+	 * not held. */
 	if (ret == PSB_STORE_PIPE_OFF) {
 		m = poulsback_framebuffer_image(o->shown);
 		if (m) {
@@ -1886,8 +1865,8 @@ bool poulsback_display_psb_commit_plane(struct poulsback_display_psb_commit *c,
 	e->kind = PSB_COMMIT_NONE;
 	if (kind == PSB_COMMIT_OVERLAY)
 		return true;
-	/* gma500's mode set enabled the pipe, whatever the store does, so the prepared pin is now
-	 * the scanout pin; the CRTC was off, so the record was empty. */
+	/* gma500's mode set enabled the pipe, unless it refused the mode, whatever the store does, so
+	 * the prepared pin is now the scanout pin; the CRTC was off, so the record was empty. */
 	if (kind == PSB_COMMIT_SWITCH && e->pinned) {
 		gma_crtc_scanout_release(gma_crtc_scanout_swap(crtc, e->pinned));
 		e->pinned = NULL;
@@ -1895,12 +1874,7 @@ bool poulsback_display_psb_commit_plane(struct poulsback_display_psb_commit *c,
 	if (kind == PSB_COMMIT_FLIP) {
 		/* The recorded pin retires, not old_fb's: a CRTC-only commit can leave old_fb
 		 * unpinned on the plane. */
-		int ret = gma_pipe_set_base_prepared(crtc, crtc->x, crtc->y);
-		if (ret) {
-			drm_err(crtc->dev, "pipe %u flip store failed (%d)\n", pipe, ret);
-			psb_event_unknown(crtc_state, -EIO);
-			return true;
-		}
+		gma_pipe_set_base_prepared(crtc, crtc->x, crtc->y);
 		e->release->unpin = gma_crtc_scanout_swap(crtc, e->pinned);
 		e->pinned = NULL;
 		if (sgx535_debug_on(SGX535_DEBUG_DISPLAY) && gma_power_begin(crtc->dev, false)) {
@@ -2040,8 +2014,7 @@ void poulsback_display_psb_commit_free(struct poulsback_display_psb_commit *c)
 
 /* --- Debugfs, the vblank hook and DISPLAY_INFO --------------------------- */
 
-/* FNV-1a over the CRTC's stolen cursor memory while CURBASE names it, else 0: an Oak Trail dumb
- * cursor is read in place. */
+/* FNV-1a over the CRTC's stolen cursor memory while CURBASE names it, else 0. */
 static u32 psb_display_cursor_hash(struct drm_device *dev, u32 pipe, const u32 cursor[3])
 {
 	struct drm_psb_private *p = to_drm_psb_private(dev);

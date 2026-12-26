@@ -1080,6 +1080,8 @@ W CURBPOS 0x00280028
 W CURBBASE 0x7f008000
 unpin 0x00400000
 cursor_move 0
+W CURBCNTR 0x00000000
+W CURBBASE 0x00000000
 R PP_CONTROL = 0x00000001
 R BLC_PWM_CTL = 0x7a127a12
 R BLC_PWM_CTL = 0x7a127a12
@@ -1110,8 +1112,7 @@ W G_DEBUG 0x00000800
 timestamp-constants 1
 atomic-state 0
 pin 0x00400000
-W CURBPOS 0x00300030
-W CURBBASE 0x7f008000
+timestamp-constants 1
 unpin 0x00400000
 cursor_move 0
 pin 0x00000000
@@ -1147,6 +1148,13 @@ W PP_CONTROL 0x00000001
 R PP_STATUS = 0x80000000
 R BLC_PWM_CTL = 0x7a120000
 W BLC_PWM_CTL 0x7a127a12
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
+W CURBPOS 0x00300030
+W CURBCNTR 0x14000027
+W CURBBASE 0x7f008000
 unpin 0x00000000
 W CURBPOS 0x00380038
 W CURBBASE 0x7f008000
@@ -2434,6 +2442,8 @@ W CURBPOS 0x00280028
 W CURBBASE 0x7f008000
 unpin 0x00400000
 cursor_move 0
+W CURBCNTR 0x00000000
+W CURBBASE 0x00000000
 R PP_CONTROL = 0x00000001
 R BLC_PWM_CTL = 0x7a127a12
 R BLC_PWM_CTL = 0x7a127a12
@@ -2464,8 +2474,7 @@ W G_DEBUG 0x00000800
 timestamp-constants 1
 atomic-state 0
 pin 0x00400000
-W CURBPOS 0x00300030
-W CURBBASE 0x7f008000
+timestamp-constants 1
 unpin 0x00400000
 cursor_move 0
 pin 0x00000000
@@ -2501,6 +2510,13 @@ W PP_CONTROL 0x00000001
 R PP_STATUS = 0x80000000
 R BLC_PWM_CTL = 0x7a120000
 W BLC_PWM_CTL 0x7a127a12
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
+W CURBPOS 0x00300030
+W CURBCNTR 0x14000027
+W CURBBASE 0x7f008000
 unpin 0x00000000
 W CURBPOS 0x00380038
 W CURBBASE 0x7f008000
@@ -9465,9 +9481,6 @@ R BLC_PWM_CTL = 0x7a120000
 W BLC_PWM_CTL 0x7a127a12
 unpin 0x00020000
 set_config 0
-# dell first show remode: 1600x900, beyond the console (refused)
-set_config -22
-set_config -22
 # dell first show remode: 1024x600 over the console
 R PGETBL_CTL = 0x7f7c0001
 R B.conf = 0x80000000
@@ -9570,8 +9583,7 @@ R PIPEBCONF-8 = 0x00000000
 R PIPEBFRAMEHIGH = 0x00000001
 set_config 0
 set_config 0
-# dell first show remode: the console back at 1600x900 (refused)
-set_config -22
+# dell first show remode: the console back in a stop (refused)
 atomic_active -95
 # dell first show remode: fbdev's restore at a text VT, the console's mode
 timestamp-constants 1
@@ -9898,6 +9910,134 @@ W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000000
 W G_DEBUG 0x00000800
 timestamp-constants 1
+W PFIT_CONTROL 0x80000660
+R LVDS = 0x00000000
+R B.conf = 0x00000000
+W B.fp0 0x00031105
+W B.dpll 0x58020000
+R B.dpll = 0x58020000
+udelay 150
+R LVDS = 0x00000000
+W LVDS 0xc0000300
+R LVDS = 0xc0000300
+W B.fp0 0x00031105
+W B.dpll 0xd8020000
+R B.dpll = 0xd8020000
+udelay 150
+W B.dpll 0xd8020000
+R B.dpll = 0xd8020000
+udelay 150
+W B.htotal 0x058a04ff
+W B.hblank 0x058a04ff
+W B.hsync 0x054f052f
+W B.vtotal 0x0336031f
+W B.vblank 0x0336031f
+W B.vsync 0x03280322
+W B.size 0x025703ff
+W B.pos 0x00000000
+W B.src 0x03ff0257
+W B.conf 0x80000000
+R B.conf = 0x80000000
+mdelay 20
+W B.cntr 0xc1000000
+pin 0x00020000
+W B.stride 0x00001400
+R B.cntr = 0xc1000000
+R B.conf = 0x80000000
+W B.cntr 0xd9000000
+W B.base 0x00020000
+R B.base = 0x00020000
+mdelay 20
+R B.dpll = 0xd8020000
+udelay 150
+R B.conf = 0x80000000
+R B.cntr = 0xd9000000
+R B.status = 0x00000000
+W B.status 0x80000000
+R B.status = 0x00000000
+W B.palette[256] fnv=0x47b2336a78468225
+vblank-on 1
+W DSPARB 0x00001d9c
+R G_DEBUG = 0x00000800
+W G_DEBUG 0x00000800
+R BLC_PWM_CTL = 0x7a120000
+R PP_CONTROL = 0x00000000
+W PP_CONTROL 0x00000001
+R PP_STATUS = 0x80000000
+R BLC_PWM_CTL = 0x7a120000
+W BLC_PWM_CTL 0x7a127a12
+unpin 0x00020000
+set_config 0
+# dell uncovered remode: the first typed show at 1280x800 (refused)
+set_config -22
+R PGETBL_CTL = 0x7f7c0001
+R B.cntr = 0xd9000000
+R B.base = 0x00020000
+R B.stride = 0x00001400
+R B.size = 0x025703ff
+R B.src = 0x03ff0257
+R B.conf = 0x80000000
+pin 0x00020000
+bo-pin 0x20000000
+W gtt[0x007c0..0x00a17] 0x20000009..0x204ae009 step 0x2000
+R gtt[0x00a17] = 0x204ae009
+timestamp-constants 1
+R B.conf = 0x80000000
+wmb
+W B.stride 0x00001000
+R B.stride = 0x00001000
+W B.base 0x007c0000
+R B.base = 0x007c0000
+R B.conf = 0x80000000
+R PIPEBFRAMEHIGH = 0x00000001
+R PIPEBFRAMEPIXEL = 0xfe000000
+R PIPEBCONF-8 = 0x00000000
+R PIPEBFRAMEHIGH = 0x00000001
+set_config 0
+# dell uncovered remode: the owner's typed show at 1280x800 (refused)
+set_config -22
+# dell uncovered remode: the console's return at 1280x800 (refused)
+atomic_commit -22
+timestamp-constants 1
+R B.conf = 0x80000000
+wmb
+W B.stride 0x00001400
+R B.stride = 0x00001400
+W B.base 0x00020000
+R B.base = 0x00020000
+R B.conf = 0x80000000
+R PIPEBFRAMEHIGH = 0x00000001
+R PIPEBFRAMEPIXEL = 0xfe000000
+R PIPEBCONF-8 = 0x00000000
+R PIPEBFRAMEHIGH = 0x00000001
+set_config 0
+vblank 1
+vblank 2
+R B.conf = 0x80000000
+R PIPEBFRAMEHIGH = 0x00000002
+R PIPEBFRAMEPIXEL = 0x00000000
+R PIPEBCONF-8 = 0x00000000
+R PIPEBFRAMEHIGH = 0x00000002
+W gtt[0x007c0..0x00a17] 0x10000009..0x10000009 step 0x0
+R gtt[0x00a17] = 0x10000009
+bo-unpin 0x20000000
+unpin 0x00020000
+module_put
+message pipe 1 display finished (0)
+pin 0x00020000
+timestamp-constants 1
+R B.conf = 0x00000000
+R BLC_PWM_CTL = 0x7a120000
+R PP_CONTROL = 0x00000000
+R BLC_PWM_CTL = 0x7a120000
+W BLC_PWM_CTL 0x7a120000
+R PP_CONTROL = 0x00000000
+W PP_CONTROL 0x00000000
+R PP_STATUS = 0x00000000
+W DSPARB 0x00001d9c
+R G_DEBUG = 0x00000000
+W G_DEBUG 0x00000800
+timestamp-constants 1
 W PFIT_CONTROL 0x00000000
 R LVDS = 0x00000000
 R B.conf = 0x00000000
@@ -9956,6 +10096,42 @@ R BLC_PWM_CTL = 0x7a120000
 W BLC_PWM_CTL 0x7a127a12
 unpin 0x00020000
 set_config 0
+# dell foreign plane: the audit of a panned framebuffer marks nothing
+pin 0x00020000
+timestamp-constants 1
+pin 0x00020000
+W B.stride 0x00001500
+R B.cntr = 0xd9000000
+R B.conf = 0x80000000
+W B.cntr 0xd9000000
+W B.base 0x0004a100
+R B.base = 0x0004a100
+R B.conf = 0x80000000
+msleep 17
+unpin 0x00020000
+unpin 0x00020000
+set_config 0
+R B.conf = 0x80000000
+R B.cntr = 0xd9000000
+R B.base = 0x0004a100
+R B.stride = 0x00001500
+R B.size = 0x031f04ff
+R B.src = 0x04ff031f
+R B.conf = 0x80000000
+pin 0x00020000
+timestamp-constants 1
+pin 0x00020000
+W B.stride 0x00001400
+R B.cntr = 0xd9000000
+R B.conf = 0x80000000
+W B.cntr 0xd9000000
+W B.base 0x00020000
+R B.base = 0x00020000
+R B.conf = 0x80000000
+msleep 17
+unpin 0x00020000
+unpin 0x00020000
+set_config 0
 # dell foreign plane: the audit of the driver's console marks nothing
 R B.conf = 0x80000000
 R B.cntr = 0xd9000000
@@ -9964,6 +10140,24 @@ R B.stride = 0x00001400
 R B.size = 0x031f04ff
 R B.src = 0x04ff031f
 R B.conf = 0x80000000
+# dell foreign plane: another base alone is marked, and no owner records it
+R B.conf = 0x80000000
+R B.cntr = 0xd9000000
+R B.base = 0x00120000
+R B.stride = 0x00001400
+R B.size = 0x031f04ff
+R B.src = 0x04ff031f
+R B.conf = 0x80000000
+message pipe 1 plane not the driver's: DSPCNTR 0xd9000000 DSPBASE 0x00120000 DSPSTRIDE 5120 (5120) DSPSIZE 0x031f04ff PIPESRC 0x04ff031f mode 1280x800: the next commit is a full mode set
+R PGETBL_CTL = 0x7f7c0001
+R B.cntr = 0xd9000000
+R B.base = 0x00120000
+R B.stride = 0x00001400
+R B.size = 0x031f04ff
+R B.src = 0x04ff031f
+R B.conf = 0x80000000
+message pipe 1 plane refused: PGETBL_CTL 0x7f7c0001 (0x7f7c0001) DSPCNTR 0xd9000000 DSPBASE 0x00120000 DSPSTRIDE 5120 (5120) DSPSIZE 0x031f04ff PIPESRC 0x04ff031f PIPECONF 0x80000000 mode 1280x800
+typed show -116
 # dell foreign plane: the VGA BIOS's text mode is marked
 R B.conf = 0x80000000
 R B.cntr = 0x99000000
@@ -10995,9 +11189,6 @@ R BLC_PWM_CTL = 0x7a120000
 W BLC_PWM_CTL 0x7a127a12
 unpin 0x00020000
 set_config 0
-# loox first show remode: 1600x900, beyond the console (refused)
-set_config -22
-set_config -22
 # loox first show remode: 1024x600 over the console
 R PGETBL_CTL = 0x7f7c0001
 R B.conf = 0x80000000
@@ -11100,8 +11291,7 @@ R PIPEBCONF-8 = 0x00000000
 R PIPEBFRAMEHIGH = 0x00000001
 set_config 0
 set_config 0
-# loox first show remode: the console back at 1600x900 (refused)
-set_config -22
+# loox first show remode: the console back in a stop (refused)
 atomic_active -95
 # loox first show remode: fbdev's restore at a text VT, the console's mode
 timestamp-constants 1
@@ -11428,6 +11618,134 @@ W DSPARB 0x00001d9c
 R G_DEBUG = 0x00000000
 W G_DEBUG 0x00000800
 timestamp-constants 1
+W PFIT_CONTROL 0x80000660
+R LVDS = 0x00000000
+R B.conf = 0x00000000
+W B.fp0 0x00020d06
+W B.dpll 0x58020000
+R B.dpll = 0x58020000
+udelay 150
+R LVDS = 0x00000000
+W LVDS 0xc0000300
+R LVDS = 0xc0000300
+W B.fp0 0x00020d06
+W B.dpll 0xd8020000
+R B.dpll = 0xd8020000
+udelay 150
+W B.dpll 0xd8020000
+R B.dpll = 0xd8020000
+udelay 150
+W B.htotal 0x05b604ff
+W B.hblank 0x05b604ff
+W B.hsync 0x054f052f
+W B.vtotal 0x0329031f
+W B.vblank 0x0329031f
+W B.vsync 0x03280322
+W B.size 0x025703ff
+W B.pos 0x00000000
+W B.src 0x03ff0257
+W B.conf 0x80000000
+R B.conf = 0x80000000
+mdelay 20
+W B.cntr 0xc1000000
+pin 0x00020000
+W B.stride 0x00001400
+R B.cntr = 0xc1000000
+R B.conf = 0x80000000
+W B.cntr 0xd9000000
+W B.base 0x00020000
+R B.base = 0x00020000
+mdelay 20
+R B.dpll = 0xd8020000
+udelay 150
+R B.conf = 0x80000000
+R B.cntr = 0xd9000000
+R B.status = 0x00000000
+W B.status 0x80000000
+R B.status = 0x00000000
+W B.palette[256] fnv=0x47b2336a78468225
+vblank-on 1
+W DSPARB 0x00001d9c
+R G_DEBUG = 0x00000800
+W G_DEBUG 0x00000800
+R BLC_PWM_CTL = 0x7a120000
+R PP_CONTROL = 0x00000000
+W PP_CONTROL 0x00000001
+R PP_STATUS = 0x80000000
+R BLC_PWM_CTL = 0x7a120000
+W BLC_PWM_CTL 0x7a127a12
+unpin 0x00020000
+set_config 0
+# loox uncovered remode: the first typed show at 1280x800 (refused)
+set_config -22
+R PGETBL_CTL = 0x7f7c0001
+R B.cntr = 0xd9000000
+R B.base = 0x00020000
+R B.stride = 0x00001400
+R B.size = 0x025703ff
+R B.src = 0x03ff0257
+R B.conf = 0x80000000
+pin 0x00020000
+bo-pin 0x20000000
+W gtt[0x007c0..0x00a17] 0x20000009..0x204ae009 step 0x2000
+R gtt[0x00a17] = 0x204ae009
+timestamp-constants 1
+R B.conf = 0x80000000
+wmb
+W B.stride 0x00001000
+R B.stride = 0x00001000
+W B.base 0x007c0000
+R B.base = 0x007c0000
+R B.conf = 0x80000000
+R PIPEBFRAMEHIGH = 0x00000001
+R PIPEBFRAMEPIXEL = 0xfe000000
+R PIPEBCONF-8 = 0x00000000
+R PIPEBFRAMEHIGH = 0x00000001
+set_config 0
+# loox uncovered remode: the owner's typed show at 1280x800 (refused)
+set_config -22
+# loox uncovered remode: the console's return at 1280x800 (refused)
+atomic_commit -22
+timestamp-constants 1
+R B.conf = 0x80000000
+wmb
+W B.stride 0x00001400
+R B.stride = 0x00001400
+W B.base 0x00020000
+R B.base = 0x00020000
+R B.conf = 0x80000000
+R PIPEBFRAMEHIGH = 0x00000001
+R PIPEBFRAMEPIXEL = 0xfe000000
+R PIPEBCONF-8 = 0x00000000
+R PIPEBFRAMEHIGH = 0x00000001
+set_config 0
+vblank 1
+vblank 2
+R B.conf = 0x80000000
+R PIPEBFRAMEHIGH = 0x00000002
+R PIPEBFRAMEPIXEL = 0x00000000
+R PIPEBCONF-8 = 0x00000000
+R PIPEBFRAMEHIGH = 0x00000002
+W gtt[0x007c0..0x00a17] 0x10000009..0x10000009 step 0x0
+R gtt[0x00a17] = 0x10000009
+bo-unpin 0x20000000
+unpin 0x00020000
+module_put
+message pipe 1 display finished (0)
+pin 0x00020000
+timestamp-constants 1
+R B.conf = 0x00000000
+R BLC_PWM_CTL = 0x7a127a12
+R PP_CONTROL = 0x00000000
+R BLC_PWM_CTL = 0x7a127a12
+W BLC_PWM_CTL 0x7a120000
+R PP_CONTROL = 0x00000000
+W PP_CONTROL 0x00000000
+R PP_STATUS = 0x00000000
+W DSPARB 0x00001d9c
+R G_DEBUG = 0x00000000
+W G_DEBUG 0x00000800
+timestamp-constants 1
 W PFIT_CONTROL 0x00000000
 R LVDS = 0x00000000
 R B.conf = 0x00000000
@@ -11486,6 +11804,42 @@ R BLC_PWM_CTL = 0x7a120000
 W BLC_PWM_CTL 0x7a127a12
 unpin 0x00020000
 set_config 0
+# loox foreign plane: the audit of a panned framebuffer marks nothing
+pin 0x00020000
+timestamp-constants 1
+pin 0x00020000
+W B.stride 0x00001500
+R B.cntr = 0xd9000000
+R B.conf = 0x80000000
+W B.cntr 0xd9000000
+W B.base 0x0004a100
+R B.base = 0x0004a100
+R B.conf = 0x80000000
+msleep 17
+unpin 0x00020000
+unpin 0x00020000
+set_config 0
+R B.conf = 0x80000000
+R B.cntr = 0xd9000000
+R B.base = 0x0004a100
+R B.stride = 0x00001500
+R B.size = 0x031f04ff
+R B.src = 0x04ff031f
+R B.conf = 0x80000000
+pin 0x00020000
+timestamp-constants 1
+pin 0x00020000
+W B.stride 0x00001400
+R B.cntr = 0xd9000000
+R B.conf = 0x80000000
+W B.cntr 0xd9000000
+W B.base 0x00020000
+R B.base = 0x00020000
+R B.conf = 0x80000000
+msleep 17
+unpin 0x00020000
+unpin 0x00020000
+set_config 0
 # loox foreign plane: the audit of the driver's console marks nothing
 R B.conf = 0x80000000
 R B.cntr = 0xd9000000
@@ -11494,6 +11848,24 @@ R B.stride = 0x00001400
 R B.size = 0x031f04ff
 R B.src = 0x04ff031f
 R B.conf = 0x80000000
+# loox foreign plane: another base alone is marked, and no owner records it
+R B.conf = 0x80000000
+R B.cntr = 0xd9000000
+R B.base = 0x00120000
+R B.stride = 0x00001400
+R B.size = 0x031f04ff
+R B.src = 0x04ff031f
+R B.conf = 0x80000000
+message pipe 1 plane not the driver's: DSPCNTR 0xd9000000 DSPBASE 0x00120000 DSPSTRIDE 5120 (5120) DSPSIZE 0x031f04ff PIPESRC 0x04ff031f mode 1280x800: the next commit is a full mode set
+R PGETBL_CTL = 0x7f7c0001
+R B.cntr = 0xd9000000
+R B.base = 0x00120000
+R B.stride = 0x00001400
+R B.size = 0x031f04ff
+R B.src = 0x04ff031f
+R B.conf = 0x80000000
+message pipe 1 plane refused: PGETBL_CTL 0x7f7c0001 (0x7f7c0001) DSPCNTR 0xd9000000 DSPBASE 0x00120000 DSPSTRIDE 5120 (5120) DSPSIZE 0x031f04ff PIPESRC 0x04ff031f PIPECONF 0x80000000 mode 1280x800
+typed show -116
 # loox foreign plane: the VGA BIOS's text mode is marked
 R B.conf = 0x80000000
 R B.cntr = 0x99000000
@@ -12538,6 +12910,8 @@ addfb bad-modifier: -22
 addfb offset-4-pixel: 0
 addfb offset-2-mid-pixel: -22
 addfb offset-8190-mid-pixel: -22
+message framebuffer init failed: -12
+addfb init-refused: -12
 === legacy primary plane offset (Poulsbo)
 pin 0x00400000
 timestamp-constants 1
@@ -12817,22 +13191,21 @@ mdelay 20
 W A.cntr 0x40000000
 sdvo pipe A clock 108000: multiplier 1, PLL dot 108000, DPLL_A 0xd4020000
 framebuffer identity: null, legacy, typed, foreign, no funcs
-MMU driver allocation refused
-MMU directory allocation refused
+MMU driver, directory or page allocation refused
+MMU driver, directory or page allocation refused
 MMU free 0
-MMU without clflush
+MMU driver, directory or page allocation refused
+MMU free 1
+MMU free 0
+MMU without a context set
 MMU R 0c00 12340020
 MMU W 0c00 12340030
 MMU W 0c00 12340020
 MMU W 0c00 12340020
-MMU free default directory
 MMU free 2
-MMU free 5
-MMU free 4
-MMU free 3
 MMU free 1
 MMU free 0
-MMU with clflush
+MMU with a context set
 MMU R 0c00 12340020
 MMU W 0c00 12340030
 MMU W 0c00 12340020
@@ -12843,31 +13216,14 @@ MMU W 0c00 12340028
 wmb
 MMU W 0c00 12340020
 MMU R 0c00 12340020
-MMU W 0c40 34567000
-wmb
+MMU W 0c00 12340020
+MMU W 0c84 00000000
 MMU R 0c00 12340020
 MMU W 0c00 12340028
 wmb
 MMU W 0c00 12340020
 MMU R 0c00 12340020
-MMU W 0c00 12340020
-MMU free default directory
-MMU W 0c8c 00000000
-MMU R 0c00 12340020
-MMU W 0c00 12340028
-wmb
-MMU W 0c00 12340020
-MMU R 0c00 12340020
-MMU free 7
-MMU free 6
-MMU free 9
-MMU free 8
-MMU free 11
-MMU free 10
 MMU free 2
-MMU free 5
-MMU free 4
-MMU free 3
 MMU free 1
 MMU free 0
 MMU allocations released
@@ -13007,8 +13363,6 @@ flip result -22
 flip result -22
 === flip missing new framebuffer
 flip result -22
-=== flip typed refusal
-flip result -95
 === flip allocation refused
 flip result -12 refs 0 kind 0
 === flip pin refused
@@ -13323,8 +13677,10 @@ sdvo set_property value 9
 message connector VGA-1: other not applied (-5)
 backlight 40
 apply: ret -5 backlight stored 40 sdvo stored 5
+sdvo set_property value 8
 sdvo set_property value 9
 sdvo set_property value 0
+sdvo set_property value 3
 === sdvo margin taken
 sdvo cmd 0x63 16 00
 set left 10: ret 0 margins 10 10 right store 10
@@ -13511,19 +13867,19 @@ unpin 0x01000000
 R A.conf = 0x00000000
 R A.cntr = 0xd8000000
 W A.fp0 0x0001004e
-W A.dpll 0x54020000
-R A.dpll = 0x54020000
+W A.dpll 0x54020010
+R A.dpll = 0x54020010
 udelay 150
 W A.fp0 0x0001004e
-W A.dpll 0x54020000
-R A.dpll = 0x54020000
+W A.dpll 0x54020010
+R A.dpll = 0x54020010
 udelay 150
 W A.fp0 0x0001004e
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
 W A.conf 0x00000000
 R A.conf = 0x00000000
@@ -13531,11 +13887,11 @@ mdelay 20
 W A.cntr 0xd8000000
 mdelay 20
 W A.fp0 0x0001004e
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
 W A.conf 0x00000000
 R A.conf = 0x00000000
@@ -13573,19 +13929,19 @@ unpin 0x01000000
 R A.conf = 0x00000000
 R A.cntr = 0xd8000000
 W A.fp0 0x0001004e
-W A.dpll 0x54020000
-R A.dpll = 0x54020000
+W A.dpll 0x54020010
+R A.dpll = 0x54020010
 udelay 150
 W A.fp0 0x0001004e
-W A.dpll 0x54020000
-R A.dpll = 0x54020000
+W A.dpll 0x54020010
+R A.dpll = 0x54020010
 udelay 150
 W A.fp0 0x0001004e
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
 W A.conf 0x00000000
 R A.conf = 0x00000000
@@ -13593,11 +13949,11 @@ mdelay 20
 W A.cntr 0xd8000000
 mdelay 20
 W A.fp0 0x0001004e
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
 W A.conf 0x00000000
 R A.conf = 0x00000000
@@ -13634,19 +13990,19 @@ unpin 0x01000000
 R A.conf = 0x00000000
 R A.cntr = 0xd8000000
 W A.fp0 0x0001004e
-W A.dpll 0x54020000
-R A.dpll = 0x54020000
+W A.dpll 0x54020010
+R A.dpll = 0x54020010
 udelay 150
 W A.fp0 0x0001004e
-W A.dpll 0x54020000
-R A.dpll = 0x54020000
+W A.dpll 0x54020010
+R A.dpll = 0x54020010
 udelay 150
 W A.fp0 0x0001004e
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
 W A.conf 0x00000000
 R A.conf = 0x00000000
@@ -13654,11 +14010,11 @@ mdelay 20
 W A.cntr 0xd8000000
 mdelay 20
 W A.fp0 0x0001004e
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
 W A.conf 0x00000000
 R A.conf = 0x00000000
@@ -13695,19 +14051,19 @@ unpin 0x01000000
 R A.conf = 0x00000000
 R A.cntr = 0xd8000000
 W A.fp0 0x0001004e
-W A.dpll 0x54020000
-R A.dpll = 0x54020000
+W A.dpll 0x54020010
+R A.dpll = 0x54020010
 udelay 150
 W A.fp0 0x0001004e
-W A.dpll 0x54020000
-R A.dpll = 0x54020000
+W A.dpll 0x54020010
+R A.dpll = 0x54020010
 udelay 150
 W A.fp0 0x0001004e
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
 W A.conf 0x00000000
 R A.conf = 0x00000000
@@ -13715,11 +14071,11 @@ mdelay 20
 W A.cntr 0xd8000000
 mdelay 20
 W A.fp0 0x0001004e
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
 W A.conf 0x00000000
 R A.conf = 0x00000000
@@ -13756,19 +14112,19 @@ unpin 0x01000000
 R A.conf = 0x00000000
 R A.cntr = 0xd8000000
 W A.fp0 0x0001004e
-W A.dpll 0x54020000
-R A.dpll = 0x54020000
+W A.dpll 0x54020010
+R A.dpll = 0x54020010
 udelay 150
 W A.fp0 0x0001004e
-W A.dpll 0x54020000
-R A.dpll = 0x54020000
+W A.dpll 0x54020010
+R A.dpll = 0x54020010
 udelay 150
 W A.fp0 0x0001004e
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
 W A.conf 0x00000000
 R A.conf = 0x00000000
@@ -13776,11 +14132,11 @@ mdelay 20
 W A.cntr 0xd8000000
 mdelay 20
 W A.fp0 0x0001004e
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
-W A.dpll 0xd4020000
-R A.dpll = 0xd4020000
+W A.dpll 0xd4020010
+R A.dpll = 0xd4020010
 udelay 150
 W A.conf 0x00000000
 R A.conf = 0x00000000
@@ -14458,9 +14814,13 @@ cursor_set 0
 atomic-state 0
 pin 0x00400000
 timestamp-constants 1
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
 W CURBPOS 0x00020001
 W CURBCNTR 0x14000027
-W CURBBASE 0x00400000
+W CURBBASE 0x00004000
 cursor_set 0
 atomic-state 0
 typed-cursor-copy 16384
@@ -14471,9 +14831,13 @@ unpin 0x00400000
 cursor_set 0
 atomic-state 0
 pin 0x00400000
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
 W CURBPOS 0x00020001
 W CURBCNTR 0x14000027
-W CURBBASE 0x00400000
+W CURBBASE 0x00004000
 cursor_set 0
 W CURBCNTR 0x00000000
 W CURBBASE 0x00000000
@@ -14822,6 +15186,14 @@ W CURACNTR 0x04000027
 W CURABASE 0x00000000
 W CURACNTR 0x00000000
 W CURABASE 0x00000000
+W CURACNTR 0x00000000
+W CURABASE 0x00000000
+W CURBCNTR 0x00000000
+W CURBBASE 0x00000000
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
 # loox typed cursor (Poulsbo): set, moves, new image, redraw, hide
 W CURACNTR 0x00000000
 W CURABASE 0x00000000
@@ -15068,9 +15440,13 @@ cursor_set 0
 atomic-state 0
 pin 0x00400000
 timestamp-constants 1
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
 W CURBPOS 0x00020001
 W CURBCNTR 0x14000027
-W CURBBASE 0x00400000
+W CURBBASE 0x00004000
 cursor_set 0
 atomic-state 0
 typed-cursor-copy 16384
@@ -15081,9 +15457,13 @@ unpin 0x00400000
 cursor_set 0
 atomic-state 0
 pin 0x00400000
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
 W CURBPOS 0x00020001
 W CURBCNTR 0x14000027
-W CURBBASE 0x00400000
+W CURBBASE 0x00004000
 cursor_set 0
 W CURBCNTR 0x00000000
 W CURBBASE 0x00000000
@@ -15432,6 +15812,14 @@ W CURACNTR 0x04000027
 W CURABASE 0x00000000
 W CURACNTR 0x00000000
 W CURABASE 0x00000000
+W CURACNTR 0x00000000
+W CURABASE 0x00000000
+W CURBCNTR 0x00000000
+W CURBBASE 0x00000000
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
+cursor-copy 4096
 === sdvo encoder
 sdvo mode_set clock 25175
 sdvo cmd 0x07 02 00 00 00
@@ -15715,6 +16103,8 @@ lvds connector check full aspect, native: 0, mode set 0
 lvds connector check full aspect, disabled crtc: 0, mode set 0
 lvds connector check full aspect, no crtc: 0, mode set 0
 lvds connector check backlight, scaled: 0, mode set 0
+lvds connector check full aspect, the panel's width: 0, mode set 1
+lvds connector check full aspect, no panel mode: 0, mode set 0
 === scaling mode property
 poulsbo scaling mode 1 Full
 poulsbo scaling mode 3 Full aspect

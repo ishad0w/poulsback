@@ -240,25 +240,6 @@ bool poulsback_framebuffer_scanout(const struct drm_framebuffer *fb)
 	return poulsback_framebuffer_is_object(fb) && poulsback_bo_is_scanout(fb->obj[0]);
 }
 
-int poulsback_framebuffer_legacy_check(const struct drm_framebuffer *next,
-				       const struct drm_framebuffer *previous)
-{
-	const struct drm_framebuffer *frames[] = {next, previous};
-	u32 i;
-	for (i = 0; i < ARRAY_SIZE(frames); i++) {
-		const struct drm_framebuffer *fb = frames[i];
-		if (!fb)
-			continue;
-		if (poulsback_framebuffer_is_object(fb))
-			return POULSBACK_ERRSITE(-EOPNOTSUPP);
-		if (!fb->obj[0])
-			return POULSBACK_ERRSITE(-EINVAL);
-		if (poulsback_bo_is_object(fb->obj[0]))
-			return POULSBACK_ERRSITE(-EOPNOTSUPP);
-	}
-	return 0;
-}
-
 int poulsback_framebuffer_cursor_copy(struct drm_framebuffer *fb, void *dst)
 {
 	const u32 row = fb->width * 4;

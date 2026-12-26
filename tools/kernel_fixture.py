@@ -117,17 +117,19 @@ def stage_sources(source, output, series):
     return selected, stage, command([*patch, "-i", str(integration)], stage, "patch")
 
 
+def without_includes(text):
+    """A C source whose #include lines are empty, each other line at its number: a fixture's own
+    models stand in for the headers."""
+    return re.sub(r"(?m)^[ \t]*#[ \t]*include\b[^\n]*", "", text)
+
+
 def item(text, pattern, name):
     """The one item of TEXT whose first line matches PATTERN outside comments and strings,
-    through its balanced closing brace and an initializer's semicolon; a DEFINE_ macro line
-    (DEFINE_SHOW_ATTRIBUTE) defines its item without a body of its own."""
+    through its balanced closing brace and an initializer's semicolon."""
     code = UNCODE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text)
     starts = [m.start() for m in re.finditer(r"(?m)^" + pattern, code)]
     if len(starts) != 1:
         raise ValueError(f"Missing or ambiguous source item in {name}: {pattern}")
-    line = text[starts[0] : text.index("\n", starts[0])]
-    if re.fullmatch(r"DEFINE_\w+\(.*\);", line):
-        return line + "\n"
     start = code.index("{", starts[0])
     depth, end = 1, start + 1
     while depth:

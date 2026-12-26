@@ -5,7 +5,6 @@
  * pipe can take, loaded from a register image in memory at the bound pipe's vblank (HW-OVL-001). */
 #include <linux/debugfs.h>
 #include <linux/delay.h>
-#include <linux/interrupt.h>
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/mm.h>
@@ -34,10 +33,9 @@
 #include "poulsback_display.h"
 #include "poulsback_display_psb_source.h"
 #include "poulsback_framebuffer.h"
-#include "poulsback_hdmi.h"
+#include "poulsback_island.h"
 #include "poulsback_overlay.h"
 #include "poulsback_overlay_regs.h"
-#include "poulsback_video.h"
 #include "psb_intel_reg.h"
 #include "sgx535_source_epoch.h"
 
@@ -90,7 +88,7 @@ struct poulsback_overlay {
 	enum poulsback_overlay_chip chip;
 	struct page *page;
 	struct mutex lock;
-	bool active, on, held, buffer1, page_kept, stuck, borrowed;
+	bool active, on, held, buffer1, stuck, borrowed;
 	u32 pipe, ovadd, images, early;
 	struct list_head retiring;
 	/* Counts of OVADD writes: all, the last one DOVSTA showed loaded, and the last rewrite of a
@@ -517,7 +515,8 @@ put:
 	return ret;
 }
 
-/* Under lock: a session and its module reference, so no unload starts while it exists. */
+/* Under lock: a session and its module reference, so no unload starts while it exists,
+ * unless forced. */
 static int ovl_begin(struct poulsback_overlay *o)
 {
 	int ret;
@@ -545,16 +544,9 @@ static void ovl_end(struct poulsback_overlay *o)
 				&o->window, idx,
 				poulsback_display_gtt_store(dev, o->window.epoch, 0, &o->slot, NULL,
 							    NULL));
-		if (ret && module_is_live(THIS_MODULE)) {
+		if (ret) {
 			ovl_hold(o, ret);
 			return;
-		}
-		/* During an unload nothing holds. The GTT may still map the register page and a
-		 * load that never latched may read it, so the page is kept for the boot. */
-		if (ret) {
-			drm_err(dev, "overlay register page left in the GTT at unload (%d); kept\n",
-				ret);
-			o->page_kept = true;
 		}
 		release_resource(&o->slot);
 	}
@@ -857,218 +849,6 @@ unlock:
 	mutex_unlock(&dev->master_mutex);
 }
 
-/* The MSVDX clock-gating override and the auto-clock-gating disable bits the video sets before a
- * kick. A firmware load behind the cycle's closed gate skips that write, so the cycle sets them. */
-#define OVL_MSVDX_CLOCKGATING 0x2064
-#define OVL_MSVDX_CLOCKGATING_OFF 0x000101ffU
-
-/* For the first cycle's log line. */
-struct ovl_cycle_seen {
-	u32 gate, gate_up, enable_up, mask_up, identity_up;
-	bool unknown;
-};
-
-/* The panel sequencer's power-cycle delay must be over before the island goes down. */
-static int ovl_panel_rest(struct drm_device *dev)
-{
-	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-	unsigned int i;
-	u32 status;
-
-	for (i = 0; i < 5000; i++) {
-		status = PSB_RVDC32(PP_STATUS);
-		if (status == U32_MAX)
-			return POULSBACK_ERRSITE(-EIO);
-		if (!(status & PP_CYCLE_DELAY_ACTIVE))
-			return 0;
-		usleep_range(1000, 2000);
-	}
-	return POULSBACK_ERRSITE(-ETIMEDOUT);
-}
-
-/* Waits up to 100 ms for the short display users (backlight, lid, ASLE, a video reload) to finish.
- * base counts the caller's and the overlay session's; GEM bindings and display owners stay. A user
- * waiting for the caller's locks (a hotplug work) never leaves, and the cycle waits for the next
- * drop. */
-static int ovl_display_drain(struct drm_device *dev, unsigned int base)
-{
-	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-	unsigned int i, users, owners;
-	unsigned long flags;
-
-	for (i = 0;; i++) {
-		owners = !!READ_ONCE(dev_priv->poulsback_display_owners[0]) +
-			 !!READ_ONCE(dev_priv->poulsback_display_owners[1]);
-		spin_lock_irqsave(&dev->event_lock, flags);
-		users = dev_priv->poulsback_display_users - dev_priv->poulsback_display_bindings;
-		spin_unlock_irqrestore(&dev->event_lock, flags);
-		if (users <= base + owners)
-			return 0;
-		if (i == 100)
-			return POULSBACK_REFUSE(-EBUSY);
-		usleep_range(1000, 1100);
-	}
-}
-
-/* Power-cycles the display island, as the GMA600 vendor driver cycles it when its pipes go off; the
- * steps and their order are in docs/internals/kernel/overlay.md "Oak Trail island power cycle".
- * Every pipe is off, and master_mutex and the modeset locks are held. A failure after the
- * power-down request leaves the island unknown and the display gate closed until reboot. */
-static int ovl_display_cycle(struct drm_device *dev, unsigned int users,
-			     struct ovl_cycle_seen *seen, const char **reason)
-{
-	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-	struct pci_dev *pci = to_pci_dev(dev->dev);
-	const u32 engines = _PSB_IRQ_SGX_FLAG | _PSB_IRQ_MSVDX_FLAG;
-	const u32 root = dev_priv->gtt.gtt_phys_start & (u32)PAGE_MASK;
-	unsigned long flags;
-	u32 display, live, i;
-	u16 gmch = 0, posted = 0;
-	bool busy, sgx, msvdx;
-	int ret, cfg;
-
-	spin_lock_irqsave(&dev->event_lock, flags);
-	busy = dev_priv->poulsback_sleep_prepared;
-	if (!busy) {
-		dev_priv->poulsback_display_cycling = true;
-		/* Set as the gate closes: an MSVDX cold boot behind the closed gate skips its own
-		 * write, and no island is held through the drain and the panel waits below. */
-		seen->gate = PSB_RVDC32(OVL_MSVDX_CLOCKGATING);
-		PSB_WVDC32(seen->gate | OVL_MSVDX_CLOCKGATING_OFF, OVL_MSVDX_CLOCKGATING);
-	}
-	spin_unlock_irqrestore(&dev->event_lock, flags);
-	if (busy) {
-		*reason = "system-sleep";
-		return POULSBACK_REFUSE(-EBUSY);
-	}
-	ret = ovl_display_drain(dev, users);
-	if (ret) {
-		*reason = "display-users";
-		goto gate;
-	}
-	/* Pipe B's HDMI clock comes from the island. */
-	if (PSB_RVDC32(PIPEBCONF) & PIPEACONF_ENABLE) {
-		*reason = "pipe-b-on";
-		ret = POULSBACK_REFUSE(-EBUSY);
-		goto gate;
-	}
-	ret = poulsback_hdmi_cycle(dev, true);
-	if (ret) {
-		*reason = "hdmi-work";
-		goto gate;
-	}
-	live = PSB_RVDC32(PSB_PGETBL_CTL);
-	cfg = pci_read_config_word(pci, PSB_GMCH_CTRL, &gmch);
-	if (cfg || gmch == U16_MAX || live == U32_MAX || (live & (u32)PAGE_MASK) != root) {
-		ret = POULSBACK_ERRSITE(-EIO);
-		goto hdmi;
-	}
-	spin_lock_irqsave(&dev_priv->irqmask_lock, flags);
-	display = dev_priv->vdc_irq_mask & ~engines;
-	dev_priv->vdc_irq_mask &= engines;
-	PSB_WVDC32(~dev_priv->vdc_irq_mask, PSB_INT_MASK_R);
-	PSB_WVDC32(dev_priv->vdc_irq_mask, PSB_INT_ENABLE_R);
-	spin_unlock_irqrestore(&dev_priv->irqmask_lock, flags);
-	synchronize_irq(pci->irq);
-	WRITE_ONCE(dev_priv->poulsback_pm_i2c_owner, current);
-	ret = dev_priv->ops->save_regs(dev);
-	WRITE_ONCE(dev_priv->poulsback_pm_i2c_owner, NULL);
-	/* The panel off first, so its cycle delay is the one this off starts. */
-	if (!ret)
-		ret = oaktrail_sleep_blank(dev);
-	if (!ret)
-		ret = ovl_panel_rest(dev);
-	if (ret)
-		goto display;
-	/* Held only while the island is off and the engines are routed again, so an engine's power
-	 * or route change waits microseconds, never for a panel. */
-	mutex_lock(&dev_priv->poulsback_island_lock);
-	seen->unknown = true;
-	ret = oaktrail_display_island(dev, false);
-	if (!ret)
-		ret = oaktrail_display_island(dev, true);
-	if (!ret) {
-		seen->gate_up = PSB_RVDC32(OVL_MSVDX_CLOCKGATING);
-		seen->enable_up = PSB_RVDC32(PSB_INT_ENABLE_R);
-		seen->mask_up = PSB_RVDC32(PSB_INT_MASK_R);
-		seen->identity_up = PSB_RVDC32(PSB_INT_IDENTITY_R);
-		PSB_WVDC32(root | _PSB_PGETBL_ENABLED, PSB_PGETBL_CTL);
-		cfg = pci_write_config_word(pci, PSB_GMCH_CTRL, gmch | _PSB_GMCH_ENABLED);
-		if (!cfg)
-			cfg = pci_read_config_word(pci, PSB_GMCH_CTRL, &posted);
-		live = PSB_RVDC32(PSB_PGETBL_CTL);
-		/* Compared without the enable bits: PGETBL_CTL's may read 0 (HW-GMA600-008). */
-		if (cfg || posted == U16_MAX || ((posted ^ gmch) & ~_PSB_GMCH_ENABLED) ||
-		    live == U32_MAX || (live & (u32)PAGE_MASK) != root)
-			ret = POULSBACK_ERRSITE(-EIO);
-	}
-	if (!ret) {
-		PSB_WVDC32(seen->gate | OVL_MSVDX_CLOCKGATING_OFF, OVL_MSVDX_CLOCKGATING);
-		spin_lock_irqsave(&dev_priv->irqmask_lock, flags);
-		PSB_WVDC32(~dev_priv->vdc_irq_mask, PSB_INT_MASK_R);
-		PSB_WVDC32(dev_priv->vdc_irq_mask, PSB_INT_ENABLE_R);
-		sgx = dev_priv->vdc_irq_mask & _PSB_IRQ_SGX_FLAG;
-		msvdx = dev_priv->vdc_irq_mask & _PSB_IRQ_MSVDX_FLAG;
-		spin_unlock_irqrestore(&dev_priv->irqmask_lock, flags);
-		/* An SGX or MSVDX event raised while the island's reset route was closed may not
-		 * have latched. The graphics and video islands stay on while this lock is held. */
-		if (sgx)
-			gma_sgx_service(dev);
-		if (msvdx)
-			poulsback_video_route_opened(dev);
-	}
-	mutex_unlock(&dev_priv->poulsback_island_lock);
-	if (!ret) {
-		WRITE_ONCE(dev_priv->poulsback_pm_i2c_owner, current);
-		ret = dev_priv->ops->restore_regs(dev);
-		WRITE_ONCE(dev_priv->poulsback_pm_i2c_owner, NULL);
-	}
-	if (ret) {
-		/* Nothing is published into an island of unknown state: the gate stays closed and
-		 * the HDMI unit gated until reboot, and system sleep is refused. The engines keep
-		 * their routes. */
-		spin_lock_irqsave(&dev->event_lock, flags);
-		dev_priv->poulsback_display_island_unknown = true;
-		spin_unlock_irqrestore(&dev->event_lock, flags);
-		/* Orders the state before the waitqueue check; a GEM fault may wait for the cycle's
-		 * end (gma_display_cycle_wait). */
-		smp_mb();
-		wake_up_var(&dev_priv->poulsback_display_cycling);
-		drm_err(dev,
-			"display island state unknown after its cycle (%d): held until reboot\n",
-			ret);
-		return ret;
-	}
-	seen->unknown = false;
-display:
-	spin_lock_irqsave(&dev_priv->irqmask_lock, flags);
-	dev_priv->vdc_irq_mask |= display;
-	for (i = 0; i < 2; i++) {
-		const u32 reg = i ? PIPEBSTAT : PIPEASTAT;
-
-		if (!(dev_priv->pipestat[i] & PIPE_LEGACY_BLC_EVENT_ENABLE))
-			continue;
-		/* The lower status half is write-one-to-clear. */
-		PSB_WVDC32((PSB_RVDC32(reg) & 0x7fff0000U) | PIPE_LEGACY_BLC_EVENT_ENABLE, reg);
-	}
-	PSB_WVDC32(~dev_priv->vdc_irq_mask, PSB_INT_MASK_R);
-	PSB_WVDC32(dev_priv->vdc_irq_mask, PSB_INT_ENABLE_R);
-	spin_unlock_irqrestore(&dev_priv->irqmask_lock, flags);
-hdmi:
-	poulsback_hdmi_cycle(dev, false);
-gate:
-	spin_lock_irqsave(&dev->event_lock, flags);
-	dev_priv->poulsback_display_cycling = false;
-	spin_unlock_irqrestore(&dev->event_lock, flags);
-	smp_mb();
-	wake_up_var(&dev_priv->poulsback_display_cycling);
-	/* With the gate open: a firmware brightness request and a hotplug work run during the
-	 * cycle were refused. */
-	psb_intel_opregion_asle_resume(dev);
-	poulsback_hdmi_reprobe(dev);
-	return ret;
-}
-
 /* Under lock, after an island power cycle: the engine is reset (OVADD 0, nothing pending or shown),
  * so a hold ends here and the kept images are unmapped. */
 static void ovl_island_reset(struct poulsback_overlay *o)
@@ -1084,7 +864,6 @@ static void ovl_island_reset(struct poulsback_overlay *o)
 	o->current_image = NULL;
 	o->loaded = o->written;
 	o->rewritten = o->written;
-	memset(o->tables, 0, sizeof(o->tables));
 	/* One whose unmap fails again goes back to kept. */
 	list_splice_init(&o->kept, &kept);
 	list_for_each_entry_safe(m, next, &kept, retiring)
@@ -1124,7 +903,7 @@ static void ovl_cycle_refused_log(struct drm_device *dev, bool log, const char *
 void poulsback_overlay_master_drop(struct drm_device *dev)
 {
 	struct drm_modeset_acquire_ctx ctx;
-	struct ovl_cycle_seen seen = {};
+	struct poulsback_island_seen seen = {};
 	struct poulsback_overlay *o;
 	const char *reason = NULL;
 	struct drm_plane *plane;
@@ -1176,7 +955,7 @@ retry:
 	if (!ret && o->on && !o->held)
 		ret = POULSBACK_ERRSITE(-EINVAL);
 	if (!ret) {
-		ret = ovl_display_cycle(dev, 1 + o->active, &seen, &reason);
+		ret = poulsback_island_cycle(dev, 1 + o->active, &seen, &reason);
 		/* The next DPMS on must be a full mode set: the island lost what restore_regs does
 		 * not write (pipe B, the HDMI unit and its PLL). */
 		drm_for_each_crtc(crtc, dev) to_gma_crtc(crtc)->programmed = false;
@@ -1242,8 +1021,8 @@ bool poulsback_overlay_retained(struct drm_device *dev)
 /* Mode-config cleanup, after psb_driver_unload, which destroyed the display workqueue (NULL then)
  * unless it kept the device. An overlay still on, or a session still active after the state's image
  * is let go, is held: its register page, window, images and module reference stay for the boot and
- * only the plane goes. No module unload starts while a session exists, so that hold arises only at
- * an unbind. */
+ * only the plane goes. No module unload starts while a session exists, unless forced, so that hold
+ * arises only at an unbind. */
 static void ovl_destroy(struct drm_plane *plane)
 {
 	struct poulsback_overlay *o = to_ovl(plane);
@@ -1274,10 +1053,8 @@ static void ovl_destroy(struct drm_plane *plane)
 	drm_plane_cleanup(plane);
 	if (held)
 		return;
-	if (!o->page_kept) {
-		set_memory_wb((unsigned long)page_address(o->page), 1);
-		__free_page(o->page);
-	}
+	set_memory_wb((unsigned long)page_address(o->page), 1);
+	__free_page(o->page);
 	mutex_destroy(&o->lock);
 	kfree(o);
 }
@@ -1408,7 +1185,9 @@ static int ovl_atomic_check(struct drm_plane *plane, struct drm_atomic_state *st
 	};
 	refusal = poulsback_overlay_check(&s->src, &s->dst, cs->mode.hdisplay, cs->mode.vdisplay,
 					  cs->adjusted_mode.crtc_clock);
-	full = ps->color_range == DRM_COLOR_YCBCR_FULL_RANGE;
+	/* RGB does not pass the converter, so its range means nothing. */
+	full = ps->color_range == DRM_COLOR_YCBCR_FULL_RANGE &&
+	       !poulsback_overlay_rgb(s->src.format);
 	held = READ_ONCE(to_ovl(plane)->held) || READ_ONCE(to_ovl(plane)->stuck);
 	/* Beside pipe B (the two-pipe FIFO split) XRGB8888 on pipe A latched FIFO underruns, and no
 	 * RGB picture was seen there (HW-OVL-006). A pipe B lit later leaves the shown image to the
@@ -1598,35 +1377,39 @@ static bool ovl_pipe_held(struct poulsback_overlay *o, struct drm_device *dev)
 	return crtc && poulsback_display_psb_pipe_held(crtc);
 }
 
-void poulsback_overlay_commit_off(struct drm_atomic_state *state)
+int poulsback_overlay_commit_off(struct drm_atomic_state *state, struct drm_crtc **crtc)
 {
 	struct drm_plane_state *ps;
 	struct poulsback_overlay *o = ovl_in_state(state, &ps);
+	struct drm_plane_state *old;
 	struct drm_crtc_state *cs;
-	struct drm_crtc *crtc;
+	struct drm_crtc *on;
 	bool keep;
-	int ret;
+	int ret = 0;
 
 	if (!o)
-		return;
+		return 0;
 	mutex_lock(&o->lock);
 	if (o->on && !o->held) {
-		crtc = to_drm_psb_private(state->dev)->pipe_to_crtc_mapping[o->pipe];
-		cs = crtc ? drm_atomic_get_new_crtc_state(state, crtc) : NULL;
+		old = drm_atomic_get_old_plane_state(state, &o->plane);
+		on = to_drm_psb_private(state->dev)->pipe_to_crtc_mapping[o->pipe];
+		cs = on ? drm_atomic_get_new_crtc_state(state, on) : NULL;
 		/* A primary's image that leaves a pipe that keeps running goes off after the
 		 * primary's light store, in commit_on: no dark frame. */
-		keep = (ps->visible ||
-			to_ovl_state(drm_atomic_get_old_plane_state(state, &o->plane))->borrowed) &&
-		       (!ps->visible || ps->crtc == crtc) &&
+		keep = (ps->visible || to_ovl_state(old)->borrowed) &&
+		       (!ps->visible || ps->crtc == on) &&
 		       !(cs && (!cs->active || drm_atomic_crtc_needs_modeset(cs)));
 		if (ovl_pipe_held(o, state->dev))
 			ret = POULSBACK_ERRSITE(-EIO);
 		else
 			ret = keep ? 0 : ovl_off(o);
-		if (ret)
+		if (ret) {
 			ovl_hold(o, ret);
+			*crtc = old->crtc;
+		}
 	}
 	mutex_unlock(&o->lock);
+	return ret;
 }
 
 int poulsback_overlay_commit_on(struct drm_atomic_state *state, struct drm_crtc **crtc)
@@ -1666,8 +1449,15 @@ int poulsback_overlay_commit_on(struct drm_atomic_state *state, struct drm_crtc 
 		mutex_unlock(&o->lock);
 		return POULSBACK_ERRSITE(-EIO);
 	}
+	/* Nothing loads on a pipe that this mode set, or an earlier one, refused: it is off, and
+	 * commit_off took the overlay off before that mode set. */
+	if (cs && cs->active && to_gma_crtc(ps->crtc)->mode_failed)
+		return POULSBACK_ERRSITE(-EIO);
 	mutex_lock(&o->lock);
-	if (!o->held && cs && cs->active) {
+	if (o->held && cs && cs->active) {
+		/* Held after the check: by this commit's commit_off or an earlier load. */
+		ret = -EIO;
+	} else if (cs && cs->active) {
 		ret = ovl_show(o, to_ovl_state(ps), to_gma_crtc(ps->crtc)->pipe);
 		if (!ret)
 			o->borrowed = to_ovl_state(ps)->borrowed;
@@ -1709,7 +1499,7 @@ static void ovl_properties(struct poulsback_overlay *o)
 	if (o->saturation)
 		drm_object_attach_property(&o->plane.base, o->saturation, colour.saturation);
 	/* The converter takes limited range only (HW-OVL-005), and ovl_atomic_check refuses full
-	 * range on a shown image. Full range is listed because an enum of one value is no valid
+	 * range on a shown YUV image. Full range is listed because an enum of one value is no valid
 	 * property and an immutable one fails the commit of a client that sets it. */
 	drm_plane_create_color_properties(
 		&o->plane, BIT(DRM_COLOR_YCBCR_BT601) | BIT(DRM_COLOR_YCBCR_BT709),

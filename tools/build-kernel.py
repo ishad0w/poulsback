@@ -37,139 +37,21 @@ MODULE_OBJECTS = (
     "poulsback_regtable.o poulsback_twod.o sgx535_2d_encoder.o "
     "poulsback_file.o poulsback_bo.o poulsback_bo_use.o poulsback_colour.o poulsback_wcpool.o poulsback_vm.o poulsback_vm_layout.o poulsback_code_check.o "
     "poulsback_display.o poulsback_framebuffer.o poulsback_hdmi.o "
-    "poulsback_overlay.o poulsback_overlay_regs.o "
+    "poulsback_overlay.o poulsback_overlay_regs.o poulsback_island.o "
     "poulsback_display_psb_source.o sgx535_debug.o poulsback_metrics.o sgx535_source_epoch.o "
-    "sgx535_engine_irq.o sgx535_engine121.o sgx535_use_code_bank.o "
+    "poulsback_gem_hold.o poulsback_gem_object.o poulsback_display_gate.o poulsback_atomic.o poulsback_connector.o poulsback_lvds.o poulsback_acpi_backlight.o poulsback_lid.o poulsback_irq.o poulsback_engine_power.o poulsback_chip_power.o poulsback_sleep.o sgx535_engine_irq.o sgx535_engine121.o sgx535_use_code_bank.o "
     "sgx535_spm.o "
     "poulsback_cpu_power_control.o "
     "poulsback_msvdx_hw.o poulsback_msvdx_fw.o poulsback_video.o msvdx_firmware.o msvdx_proto.o msvdx_s3.o msvdx_validate.o"
 )
-# Entry points of the module's own work: file hooks and ioctls, the BO's GEM,
-# mmap and dma-buf callbacks, the engine's scheduler callbacks and work items
-# (job starts, raster, OOM, TA ends, idle, 2D feeding, recovery, QoS relax, power-down), the
-# video's retry and watch work, the write-combined pool's ageing, the lid poll, the IRQ handler, the atomic
-# check and commit (every mode set, page flip and DPMS) and a page flip's commit work, the
-# primary plane's prepare_fb, the cursor plane's callbacks, the overlay plane's
-# callbacks, debugfs file and retirement work, the HDMI DDC transfer,
-# hotplug and audio packet work, framebuffer callbacks and work items (retire, unpin), the debugfs
-# files and the diagnostics' work item
-# and proc file, and the CPU power controls' sysfs files, CPU-online and policy callbacks and
-# the functions they run on each CPU. A callback missing here is not bounded.
-STACK_ROOTS = (
-    "poulsback_file_open",
-    "poulsback_file_close",
-    "poulsback_bo_create_ioctl",
-    "poulsback_bo_info_ioctl",
-    "poulsback_bo_code_write_ioctl",
-    "poulsback_bo_display_wait_ioctl",
-    "poulsback_context_create_ioctl",
-    "poulsback_context_destroy_ioctl",
-    "poulsback_submit_ioctl",
-    "poulsback_submit_2d_ioctl",
-    "poulsback_video_info_ioctl",
-    "poulsback_video_submit_ioctl",
-    "poulsback_display_info_ioctl",
-    "poulsback_prime_import",
-    "colour_debugfs_open",
-    "colour_debugfs_show",
-    "colour_shrink_count",
-    "colour_shrink_scan",
-    "bo_open",
-    "bo_close",
-    "bo_free",
-    "bo_fault",
-    "bo_mmap",
-    "bo_export",
-    "bo_get_sg_table",
-    "engine_run_job",
-    "engine_free_job",
-    "engine_timedout_job",
-    "video_run_job",
-    "video_free_job",
-    "video_timedout_job",
-    "video_show",
-    "engine_start_work",
-    "engine_raster_work",
-    "engine_oom_work",
-    "engine_ta_end_work",
-    "engine_idle_work",
-    "engine_twod_work",
-    "engine_recover_work",
-    "engine_qos_relax",
-    "engine_power_work",
-    "video_retry_work",
-    "video_watch_work",
-    "wc_age_work",
-    "psb_lid_poll",
-    "gma_irq_handler",
-    "gma_system_prepare",
-    "gma_system_complete",
-    "gma_system_suspend",
-    "gma_system_resume",
-    "gma_system_freeze",
-    "gma_system_restore",
-    "psb_intel_atomic_check",
-    "psb_intel_atomic_commit",
-    "psb_intel_commit_work",
-    "poulsback_display_psb_prepare_fb",
-    "psb_intel_cursor_atomic_check",
-    "psb_intel_cursor_prepare_fb",
-    "psb_intel_cursor_cleanup_fb",
-    "psb_intel_cursor_async_update",
-    "ovl_atomic_check",
-    "ovl_prepare_fb",
-    "ovl_reset",
-    "ovl_duplicate_state",
-    "ovl_destroy_state",
-    "ovl_set_property",
-    "ovl_get_property",
-    "ovl_format_mod_supported",
-    "ovl_late_register",
-    "ovl_destroy",
-    "ovl_retire",
-    "ovl_debugfs_open",
-    "ovl_debugfs_show",
-    "psb_flip_release_work",
-    "poulsback_hdmi_xfer",
-    "hdmi_hotplug_work",
-    "hdmi_audio_packets",
-    "framebuffer_destroy",
-    "framebuffer_retire",
-    "framebuffer_unpin",
-    "poulsback_display_debugfs_init",
-    "psb_display_show",
-    "psb_position_show",
-    "psb_flips_show",
-    "engine_show",
-    "mk_show",
-    "metrics_show",
-    "transitions_show",  # seq_read through single_open_size
-    "emit",
-    "open_cache",
-    "close_cache",
-    "external_prochot_show",
-    "external_prochot_store",
-    "pstates_show",
-    "voltage_max_mV_show",
-    "voltage_max_mV_store",
-    "pstate_mV_store",
-    "cpu_power_online",
-    "cpu_power_offline",
-    "cpu_power_apply_work",
-    "cpu_power_policy_event",
-    "cpu_power_prochot_local",
-    "cpu_power_perf_ctl_local",
-)
-# Static callbacks whose names repeat in other objects, as (object stem, function): the diagnostic
-# file's seq_operations, entered by seq_read.
-STACK_STATIC_ROOTS = (
-    ("sgx535_debug", "first"),
-    ("sgx535_debug", "next"),
-    ("sgx535_debug", "stop"),
-    ("sgx535_debug", "show"),
-)
 # Indirect calls the aggregate follows: the IRQ route's executor handler.
 STACK_CALLBACKS = {"sgx535_engine_irq_route_locked": ("engine_irq",)}
+# Functions that call themselves, with how often at most: hdmi_cycle's refused begin ends the cycle.
+STACK_RECURSION = {"poulsback_hdmi_cycle": 1}
+# Retpoline thunks and static-call trampolines (tracepoints) jump through a pointer: indirect calls.
+STACK_TRAMPOLINES = ("__x86_indirect_thunk_", "__SCT__")
+# The deepest chains the stack report lists.
+STACK_PATHS = 40
 
 
 def identity(path):
@@ -364,7 +246,7 @@ def kernel_object_function_symbols(path):
             raise ValueError("ordinary ELF32 symbol string table required")
         names = raw[strings[4] : strings[4] + strings[5]]
         for position in range(start, start + size, stride):
-            name_offset, _value, _size, info, _other, defined = struct.unpack_from(
+            name_offset, value, _size, info, _other, defined = struct.unpack_from(
                 "<IIIBBH", raw, position
             )
             if info & 15 in (2, 10) and defined:  # STT_FUNC / STT_GNU_IFUNC
@@ -372,7 +254,11 @@ def kernel_object_function_symbols(path):
                 if name_offset >= len(names) or end < 0:
                     raise ValueError("bounded ELF32 function name required")
                 functions.append(
-                    {"name": names[name_offset:end].decode("ascii"), "binding": info >> 4}
+                    {
+                        "name": names[name_offset:end].decode("ascii"),
+                        "binding": info >> 4,
+                        "address": (defined, value),
+                    }
                 )
     if not found:
         raise ValueError("ELF32 symbol table required for empty stack report")
@@ -519,20 +405,19 @@ def license_bytes():
     return inputs
 
 
-def kernel_module_stack_usage(stage, policy, frames, env=None, roots=None):
-    """Conservative module-frame bound for every module entry point.
+def kernel_module_stack_usage(stage, policy, frames, env=None):
+    """Conservative module-frame bound for every function of the module.
 
-    Each root's deepest chain of emitted direct calls inside the module, plus
-    the IRQ route's executor callback, is summed from GCC .su frames. Other
-    indirect calls and kernel frames use the explicit reserve, not measured.
-    ROOTS, as (object stem or "", function) pairs, names the entry points of the
-    sources under check; by default STACK_ROOTS and STACK_STATIC_ROOTS, the
-    entry points of the sources beside this tool.
+    Each function's deepest chain of emitted direct calls inside the module,
+    plus the IRQ route's executor callback, is summed from GCC .su frames, so
+    no callback has to be named as an entry point. A recursion is refused, but a
+    self-call STACK_RECURSION bounds, whose frames all count. Other indirect calls and
+    kernel frames use the explicit reserve, not measured.
     """
     reserve = 2048
     result = {
         "status": "FAIL",
-        "scope": "module-entry-points",
+        "scope": "module-functions",
         "thread_size_bytes": policy["thread_size_bytes"],
         "kernel_reserve_bytes": reserve,
         "module_limit_bytes": policy["thread_size_bytes"] - reserve,
@@ -552,7 +437,7 @@ def kernel_module_stack_usage(stage, policy, frames, env=None, roots=None):
     try:
         if policy["architecture"] != "x86_32" or policy["thread_size_bytes"] != 8192:
             raise ValueError("No qualified module aggregate stack policy for this target")
-        graphs, definitions = {}, {}
+        graphs, definitions, functions = {}, {}, set()
         for obj in sorted(stage.glob("*.o")):
             if not obj.with_suffix(".c").is_file() or obj.name.endswith(".mod.o"):
                 continue
@@ -563,12 +448,28 @@ def kernel_module_stack_usage(stage, policy, frames, env=None, roots=None):
                 parent = kernel_stack_symbol(name.removesuffix(".cold"))
                 if parent not in graph:
                     raise ValueError("Cold part without its function: " + obj.name + ":" + name)
-                graph[parent]["edges"] += graph.pop(name)["edges"]
+                # Its jump back into the parent is no call.
+                graph[parent]["edges"] += [
+                    edge
+                    for edge in graph.pop(name)["edges"]
+                    if edge["target"] != parent or edge["instruction"] == "call"
+                ]
             graphs[obj.stem] = graph
+            at = {}
             for symbol in kernel_object_function_symbols(obj):
+                name = kernel_stack_symbol(symbol["name"])
+                at.setdefault(symbol["address"], []).append((obj.stem, name))
+                # Not an alias the disassembly leaves out, nor a trampoline, which has no frame.
+                if name in graph and not name.startswith(STACK_TRAMPOLINES):
+                    functions.add((obj.stem, name))
                 if symbol["binding"] in (1, 2):  # STB_GLOBAL / STB_WEAK
-                    name = kernel_stack_symbol(symbol["name"])
                     definitions.setdefault(name, []).append((obj.stem, name))
+            # module_init() makes init_module an alias: the disassembly has the alias, the frame
+            # its function's name.
+            for keys in at.values():
+                rows = [index[key] for key in keys if key in index]
+                for key in keys if len(rows) == 1 else ():
+                    index.setdefault(key, rows[0])
 
         def frame(key):
             rows = index.get(key, [])
@@ -576,8 +477,8 @@ def kernel_module_stack_usage(stage, policy, frames, env=None, roots=None):
                 raise ValueError("Missing, ambiguous or unbounded .su frame: " + ":".join(key))
             return rows[0]["bytes"]
 
-        def emitted(name, stem=""):
-            owners = [(o, name) for o in graphs if name in graphs[o] and stem in ("", o)]
+        def emitted(name):
+            owners = [(o, name) for o in graphs if name in graphs[o]]
             if len(owners) != 1:
                 raise ValueError("Missing or ambiguous emitted function: " + name)
             return owners[0]
@@ -592,11 +493,7 @@ def kernel_module_stack_usage(stage, policy, frames, env=None, roots=None):
             targets = set()
             for edge in graphs[node[0]][node[1]]["edges"]:
                 target = edge["target"]
-                # Retpoline thunks and static-call trampolines (tracepoints)
-                # jump through a pointer: indirect calls.
-                if target == "<unresolved-indirect>" or target.startswith(
-                    ("__x86_indirect_thunk_", "__SCT__")
-                ):
+                if target == "<unresolved-indirect>" or target.startswith(STACK_TRAMPOLINES):
                     row = ":".join(node)
                     if node[1] not in STACK_CALLBACKS and row not in result["indirect_calls"]:
                         result["indirect_calls"].append(row)
@@ -615,43 +512,45 @@ def kernel_module_stack_usage(stage, policy, frames, env=None, roots=None):
                     raise ValueError("Missing module call target: " + ":".join(node) + " " + target)
             for name in STACK_CALLBACKS.get(node[1], ()):
                 targets.add(emitted(name))
-            targets.discard(node)
-            best = (frame(node), [node])
+            own = [node]
+            if node in targets and node[1] in STACK_RECURSION:
+                targets.remove(node)
+                own *= 1 + STACK_RECURSION[node[1]]
+            best = (frame(node) * len(own), own)
             for child in sorted(targets):
                 size, path = deepest(child, (*active, node))
-                if frame(node) + size > best[0]:
-                    best = (frame(node) + size, [node] + path)
+                if frame(node) * len(own) + size > best[0]:
+                    best = (frame(node) * len(own) + size, own + path)
             cache[node] = best
             return best
 
-        if roots is None:
-            roots = [("", name) for name in STACK_ROOTS] + list(STACK_STATIC_ROOTS)
-        for stem, name in roots:
-            size, path = deepest(emitted(name, stem))
-            result["paths"].append(
-                {
-                    "name": f"{stem}:{name}" if stem else name,
-                    "conservative_su_bytes": size,
-                    "frames": [
-                        {"object": stem + ".o", "symbol": symbol, "bytes": frame((stem, symbol))}
-                        for stem, symbol in path
-                    ],
-                }
-            )
+        depths = [deepest(node) for node in sorted(functions)]
+        depths.sort(key=lambda depth: (-depth[0], depth[1]))
+        result["functions"] = len(depths)
+        result["paths"] = [
+            {
+                "conservative_su_bytes": size,
+                "frames": [
+                    {"object": stem + ".o", "symbol": symbol, "bytes": frame((stem, symbol))}
+                    for stem, symbol in path
+                ],
+            }
+            for size, path in depths[:STACK_PATHS]
+        ]
         for receipt in result["objects"]:
             if identity(stage / receipt["object"]) != {
                 key: receipt[key] for key in ("bytes", "sha256")
             }:
                 raise ValueError("Aggregate object changed after disassembly: " + receipt["object"])
-        result["max_conservative_su_bytes"] = max(
-            row["conservative_su_bytes"] for row in result["paths"]
-        )
+        result["max_conservative_su_bytes"] = depths[0][0]
         if result["max_conservative_su_bytes"] > result["module_limit_bytes"]:
             raise ValueError(
                 "Module aggregate stack exceeds reserved budget: "
                 + str(result["max_conservative_su_bytes"])
                 + " > "
                 + str(result["module_limit_bytes"])
+                + " in "
+                + " > ".join(symbol for _, symbol in depths[0][1])
             )
         result["status"] = "PASS_CONSERVATIVE_MODULE_BOUND"
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -659,7 +558,7 @@ def kernel_module_stack_usage(stage, policy, frames, env=None, roots=None):
     return result
 
 
-def kernel_stack_usage(stage, policy, stdout, stderr, *, env=None, roots=None):
+def kernel_stack_usage(stage, policy, stdout, stderr, *, env=None):
     """Retain all frame warnings and reject unsafe or incomplete GCC stack data."""
     result = {"status": "FAIL", "warnings": [], "reports": [], "above_warn": [], "errors": []}
     fatal = policy["fatal_frame_bytes"]
@@ -726,7 +625,7 @@ def kernel_stack_usage(stage, policy, stdout, stderr, *, env=None, roots=None):
         functions=len(frames),
         max_stack_usage_bytes=max((row["bytes"] for row in frames), default=0),
     )
-    aggregate = kernel_module_stack_usage(stage, policy, frames, env=env, roots=roots)
+    aggregate = kernel_module_stack_usage(stage, policy, frames, env=env)
     result["module_aggregate"] = aggregate
     result["errors"].extend(aggregate["errors"])
     for receipt in result["reports"]:
@@ -849,7 +748,7 @@ def prepare_sources(
     return archive, signature
 
 
-def verify_stack(stage, config, policy, build_log, *, roots=None):
+def verify_stack(stage, config, policy, build_log):
     if (
         f"CONFIG_FRAME_WARN={policy['config_frame_warn_bytes']}"
         not in config.read_text().splitlines()
@@ -867,7 +766,7 @@ def verify_stack(stage, config, policy, build_log, *, roots=None):
                 if path.is_symlink():
                     raise ValueError(f"Unexpected staged source symlink: {path}")
                 shutil.copyfile(path, scan / path.name)
-        result = kernel_stack_usage(scan, policy, build_log.read_bytes(), b"", roots=roots)
+        result = kernel_stack_usage(scan, policy, build_log.read_bytes(), b"")
     build_log.with_name("kernel-stack.json").write_text(json.dumps(result, indent=2) + "\n")
     if result["status"] != "PASS_PER_FUNCTION_LIMIT_ONLY":
         raise ValueError("Kernel module failed the stack check: " + "; ".join(result["errors"]))

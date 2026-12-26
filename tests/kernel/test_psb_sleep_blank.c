@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* tools/check-display-gtt.py compiles psb_device.c's stop of the pipes a power
- * cut left lit, and the panel wait it uses, over a model of both pipes, their
- * planes and PLLs and the panel sequencer. */
+/* tools/check-display-gtt.py compiles psb_sleep_blank, which stops the
+ * pipes a power cut left lit, and the panel wait it uses, over a model of both
+ * pipes, their planes and PLLs and the panel sequencer. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -141,8 +141,8 @@ static void usleep_range(unsigned long min, unsigned long max)
     model.sleeps++;
 }
 
-#define REG_READ(reg) reg_read(reg)
-#define REG_WRITE(reg, value) reg_write((reg), (value))
+#define REG_READ(reg) ((void)dev, reg_read(reg))
+#define REG_WRITE(reg, value) ((void)dev, reg_write((reg), (value)))
 #define drm_info(dev, ...) ((void)(dev), (void)sizeof(printf(__VA_ARGS__)), model.logs++)
 #define dev_err(dev, ...) ((void)(dev), (void)sizeof(printf(__VA_ARGS__)), model.errors++)
 #include "psb-blank.current.inc"

@@ -77,7 +77,7 @@ The same checks filter the probed list and, as the encoder's `mode_valid`, a mod
 which atomic check refuses (`EINVAL`) before any write:
 
 - 25 to 165 MHz;
-- progressive;
+- progressive, without doubled lines;
 - at most 2048 pixels wide and 2048 lines high;
 - the PLL;
 - that HTOTAL.
@@ -90,7 +90,8 @@ since a new load could not know its state.
 
 Its pipe stays off:
 
-- The DPMS on after that mode set starts neither the pipe, its plane, its vblank nor the output.
+- That mode set fails, so no DPMS on follows it, and a later DPMS on starts neither the pipe, its
+  plane, its vblank nor the output.
 - A typed store there finds the pipe off by `PIPECONF` alone, writes nothing and keeps the image
   as under DPMS off. The client's out-fence gets `-ENOLINK` (the new image is the front at the
   next pipe-on); the owner is not held, so its images
@@ -150,9 +151,16 @@ the backlight returns to.
   permits normal retirement and the out-fence gets `-ENOLINK`; an unwitnessed one holds the owner
   and the out-fence gets `-EIO` ([events](#events-and-out-fences)).
 - Only `PIPECONF` may be read on a disabled pipe (HW-DISP-001).
+- A mode that only the pipe's mode set refuses leaves the pipe and its panel off
+  ([refused in the mode set](#a-mode-refused-in-the-mode-set)).
 
-DPMS switches the panel through its encoder while the pipe keeps running (not on Oak Trail's HDMI
-pipe, above).
+The legacy DPMS off switches only the panel, through its encoder, and the pipe keeps running:
+
+- under a typed front;
+- under a legacy framebuffer while the pipe has a display owner.
+
+Otherwise, and always on Oak Trail's HDMI pipe (above), it stops the pipe too, as fbdev's blank and
+an atomic `ACTIVE` 0 do.
 
 On Oak Trail the backlight goes off and on with the panel through the firmware's switch (a `_DSM` of
 the GPU's ACPI node) where the board has one, otherwise through the PWM backlight if the driver
@@ -170,10 +178,34 @@ On Poulsbo the lid (the OpRegion's lid word, polled) takes the same step:
 - Opening powers it on only while the panel's DPMS is on, so a panel DPMS turned off stays dark
   and the level the user or ASLE set before closing returns.
 
+### A mode refused in the mode set
+
+Most modes that cannot be shown are refused at the check. These get past it and fail in the commit's
+mode set:
+
+- on Poulsbo, a clock so far below the PLL's 20 MHz minimum that even the nearest setting, which is
+  otherwise taken, is at least twice it (`Couldn't find PLL settings for mode!` in the kernel log).
+  Clocks above 400 MHz are refused at the check;
+- on Oak Trail's HDMI pipe, a unit [held](#unit-held-after-a-failed-reset) in that mode set's reset.
+  Its clocks are refused at the check ([mode limits](#mode-limits)).
+
+On Oak Trail's other outputs a PLL miss is only logged (`Failed to find proper PLL settings`) and the
+mode set goes on.
+
+The commit completes and `ACTIVE` reads 1, but the pipe and its panel stay off. Until a mode set
+succeeds:
+
+- a commit with the primary plane is a full mode set, so one without `ALLOW_MODESET` (a legacy flip)
+  gets `-EINVAL`;
+- the overlay does not go on there, and a system sleep neither saves nor restores the pipe or its SDVO
+  port's mode;
+- a cursor move, image or hide is taken but not written. The mode set that lights the pipe then writes
+  the cursor as the plane has it.
+
 ## Primary and cursor planes
 
 Each pipe has a primary plane and a cursor plane. This section lists what each accepts, where
-cursor images live, and when a typed cursor image is copied.
+cursor images live, and when a cursor image is copied.
 
 ### Primary plane formats
 
@@ -193,15 +225,17 @@ hardware cursor, below).
 The legacy cursor ioctls reach it through the core's universal path, which makes a framebuffer of
 the handle at every SetCursor.
 
-- A new image or a move on a shown cursor is an async update that writes the registers at once,
-  in gma500's order, without waiting for a pending flip:
-    - a new image: the image copied into the cursor's own memory (Oak Trail reads a gma500 BO's
-      image in place), then `CURxPOS`, `CURxCNTR` and `CURxBASE`;
+- On a running pipe, a new image or a move of a shown cursor is an async update that writes the
+  registers at once, in gma500's order, without waiting for a pending flip:
+    - a new image: the image copied into the cursor's own memory, then `CURxPOS`, `CURxCNTR` and
+      `CURxBASE`;
     - a move: `CURxPOS` and `CURxBASE`.
-- Showing a hidden cursor or hiding it is a blocking commit.
+- Showing a hidden cursor or hiding it is a blocking commit, and so is every change while the
+  [pipe is off](#the-cursor-when-its-pipe-stops).
 - A gma500 cursor image is pinned per plane state: each commit's `prepare_fb` pins it and the
   cleanup of that state unpins it, also when a flip's deferred cleanup runs after a later commit
-  brought the same image back.
+  brought the same image back. The replaced image goes at once, while the pipe may still draw its
+  last frame with it: the plane reads the [copy](#cursor-memory), never the image.
 
 Refusals:
 
@@ -211,6 +245,7 @@ Refusals:
 | A poulsback BO that is not `SCANOUT` | `EINVAL` from `fb_create` (ARGB8888) |
 | A gma500 BO under 16 KiB | `ENOMEM` |
 | A gma500 framebuffer with a padded pitch or a plane offset | `EINVAL` |
+| The console's object (`GETFB` gives the DRM master its handle): stolen memory, no pages to copy | `EINVAL` |
 
 ### Cursor memory
 
@@ -220,13 +255,28 @@ Each CRTC owns 4 stolen pages of cursor memory, allocated at load on both chips.
   Poulsbo). A console that fits stolen memory but not beside them gets no buffer; from Linux 7.3
   on it is made at 16 bpp instead.
 - A failed allocation is a load-time error (`no cursor memory`), after which that pipe refuses
-  typed cursors (`ENOMEM`).
+  every cursor image (`ENOMEM`).
 
-Where the cursor image is read from:
+Every image is copied there, a gma500 BO's as a typed one's. `CURxBASE` names that memory from load
+on: by its physical address on Poulsbo, by its GTT offset on Oak Trail.
 
-- Poulsbo copies every image there and points `CURxBASE` at its physical address.
-- Oak Trail reads a gma500 BO's image in place at its GTT offset, and points `CURxBASE` at the
-  cursor memory's GTT offset for a typed one (the address both start from at load).
+The copy is made when a framebuffer becomes the plane's image. A client that draws into the image
+already shown sees no change until it sets another framebuffer; the legacy SetCursor makes one each
+time.
+
+### The cursor when its pipe stops
+
+A commit that stops a pipe, for ACTIVE 0, a disable or a mode set, first turns a shown cursor off
+(`CURxCNTR` and `CURxBASE` 0) while the pipe still runs. So the pipe never starts on an image that the
+plane has left meanwhile and whose pin is gone.
+
+While the pipe is off, a cursor hidden, moved or given a new image, by an atomic commit or by the
+legacy ioctl, is taken into the plane's state. Nothing is written to the stopped pipe or copied into
+the cursor memory.
+
+The commit that turns the pipe on, or sets its mode, writes the cursor once the pipe runs, also when
+it leaves the plane alone: image, position, control and base as the plane then has them. A hide that
+the registers do not have yet is written there too.
 
 ### Typed cursor images
 
@@ -236,12 +286,10 @@ display pin) whenever it becomes the plane's image, outside the power gate.
 
 What is not copied:
 
-- Content rendered into the framebuffer already on the plane. A new image needs a new
-  framebuffer, as wlroots' cursor swapchain and the legacy ioctl give.
-- An image set while its CRTC is inactive (the commit skips that CRTC's cursor, as for a Poulsbo
-  dumb one). A later ACTIVE 1 that leaves the plane alone shows whatever the cursor memory last
-  held, until the next plane update copies it. wlroots turns the cursor off with its output and
-  sets it again on ACTIVE 1, which copies.
+- Content rendered into the framebuffer already on the plane, until the next mode set or ACTIVE 1
+  copies the image again. A new image needs a new framebuffer, as wlroots' cursor swapchain and the
+  legacy ioctl give.
+- An image set while its pipe is off, until [the pipe comes on](#the-cursor-when-its-pipe-stops).
 
 Writers:
 
@@ -252,7 +300,11 @@ Writers:
   update. That test is made at the check, not at the copy: a legacy client that queues a render
   into the new image in between gets it copied mid-render, shown until its next image.
 
-The image may tear for one frame on a change, as gma500's copies do.
+- The copy at a mode set or ACTIVE 1 waits for no writer when the cursor plane is not in that commit.
+  An image that its client is redrawing just then may be copied half drawn, and it stays so until the
+  next image, mode set or ACTIVE 1.
+
+On a change the image may tear for one frame, as gma500's copies do.
 
 ## Framebuffers and display GTT updates
 
@@ -296,8 +348,8 @@ a source loss): its pipe is in an unknown state until reboot.
 - A later mode set, DPMS change or disable of that pipe is refused (`-EBUSY`) at check time.
 - Later legacy cursor moves and SetCursor take the blocking commit, which writes no cursor register
   there.
-- On Oak Trail, whose cursor base may still name them, the pipe's gma500 cursor images keep their
-  pins for the boot.
+- A pipe that becomes held in the commit that was to stop it had its cursor turned off before; if it
+  runs on, it does so without a cursor.
 - Legacy DPMS off, which keeps the pipe, does not blank that panel.
 
 Other held states:
@@ -343,7 +395,8 @@ CRTC callback runs. A pipe qualifies when some output's encoder can drive it (it
 The check also:
 
 - makes a legacy framebuffer's format change a mode set;
-- keeps a typed front's pipe active through DPMS, so that only the panel switches.
+- keeps the pipe active through a legacy DPMS off under a typed front or a display owner, so that
+  only the panel switches ([DPMS](#off-pipes-dpms-and-backlight)).
 
 Both pipes may be lit at once: DPMS is admitted per pipe against that pipe's owner, and no commit
 takes a pipe exclusively.
@@ -489,6 +542,13 @@ scanout capture is taken before the fitter, so the bars show only on the panel i
 register sequences for both Poulsbo panels are in
 [`display-modeset.golden`](../../../tests/kernel/display-modeset.golden).
 
+### SDVO pixel multiplier
+
+An SDVO link runs at 100 MHz or more. For a mode with a lower dot clock the pipe's PLL runs at two
+times (from 50 MHz) or four times the dot clock, on Poulsbo and on Oak Trail. The PLL's multiplier
+field and the encoder's clock rate name the same factor (`gma_sdvo_pixel_multiplier`), while the
+adjusted mode and the encoder's timings keep the dot clock.
+
 ### SDVO detection
 
 Nothing polls the SDVO VGA connector from the load on: a monitor is noticed when user space asks for
@@ -564,8 +624,10 @@ The check refuses with `EOPNOTSUPP`:
   framebuffer on a CRTC with no mode);
 - a first typed show in a mode set over a console on a pipe that is off (a late pipe's is
   admitted, below);
+- a first typed show over a legacy framebuffer that a client left panned (not at position 0);
 - a return to the console's framebuffer in a mode set that stops the pipe;
-- a switch from a typed framebuffer to any legacy one but the console's.
+- a change between a typed framebuffer and any legacy one but the console's while the pipe's owner
+  has a console, by a flip and by `SetCrtc` alike: the console's framebuffer has to come back first.
 
 It refuses with `EINVAL` a return to the console's framebuffer in a mode set the console does not
 cover.
@@ -675,8 +737,8 @@ finds it idle.
 
 A typed front that enables the CRTC again (an output on again) takes the console's scanout pin
 before the swap, as gma500's typed base takes none, so the next disable returns a pin that exists.
-Under an owner, a typed show over a legacy framebuffer other than the console's (after a gma500
-flip) is refused (`EOPNOTSUPP`).
+Under an owner with a console, a typed show over another legacy framebuffer (after a gma500 flip)
+is refused (`EOPNOTSUPP`): the console's has to come back first.
 
 On Oak Trail a disable of a pipe already stopped runs gma500's DPMS off, which reads that pipe's
 plane and DPLL registers. The hang on such a read (HW-DISP-001) was observed on the disabled pipe A
@@ -754,8 +816,10 @@ The rules:
        HW-DISP-006). On Poulsbo the base is `DSPBASE`. On Oak Trail it is `DSPSURF`, and `LINOFF`,
        which still holds the last legacy pan, is written 0 before it (HW-GMA600-007).
 
-    If a readback misses, the pipe's earlier `DSPSTRIDE`, `DSPCNTR` and `LINOFF` go back, the plane
-    off, and the owner is held. The show's event comes with the latching vblank, as a flip's.
+    If a readback misses before the base is written, the pipe's earlier `DSPSTRIDE`, `DSPCNTR` and
+    `LINOFF` go back, the plane off. If one misses once the base is written (the base's own, or any
+    of a turned show's on Oak Trail), nothing goes back. The owner is held in both cases. The show's
+    event comes with the latching vblank, as a flip's.
 
 - **The mode set.** It writes the typed image's plane words where gma500 writes a legacy base, as
   an owner's re-enable does. On Oak Trail it also writes the plane's `LINOFF` as 0, a register
@@ -849,8 +913,11 @@ life, in the GENERAL or 2D class, at most 16 MiB.
   primary plane's check refuses a framebuffer whose BO is not `SCANOUT`, TEST_ONLY too);
 - a CPU_WC BO's or a dumb buffer's overlay YUV ([overlay plane](overlay.md#overlay-plane)).
 
-The cursor plane copies a typed framebuffer and refuses other BOs, and the legacy guards refuse BOs,
-so a BO never reaches gma500's `psb_gem_object` casts.
+A BO therefore stands only under a typed framebuffer, which the typed paths and the cursor's copy
+take, and never reaches gma500's `psb_gem_object` casts: no later step of a commit looks for one
+under a legacy framebuffer. For that, each framebuffer is made of the very object whose checks it
+passed: any thread can commit it by its ID as soon as it exists, and a second lookup of the
+client's handle could by then name another object.
 
 The ADDFB2 command is the layout:
 
@@ -970,7 +1037,7 @@ show on a pipe creates it, under every modeset lock; a pipe without a console ge
   `DSPSTRIDE`, `DSPSIZE`, `PIPESRC`, `PIPECONF`.
 
 The words must show the plane enabled on its pipe in the legacy framebuffer's format (32 bpp
-without alpha, or 16 bpp 5:6:5 for RGB565), at the legacy pitch and mode. Then the owner takes a
+without alpha, or 16 bpp 5:6:5 for RGB565), at its GTT offset, pitch and mode. Then the owner takes a
 reference and a gma500 display pin (`psb_gem_display_pin`) on the legacy framebuffer. Every
 refusal before that leaves nothing.
 
@@ -986,9 +1053,10 @@ state.
 `poulsback_display_psb_plane_audit` runs when a client becomes DRM master and at lastclose
 before fbdev's restore:
 
-- It compares the plane of each running pipe without an owner with the same rule (on Oak Trail
-  `LINOFF` against the state's pan) and marks a pipe that no longer shows its legacy framebuffer.
-  The kernel log names it with the plane's words (`pipe N plane not the driver's`).
+- It compares the plane of each running pipe without an owner with the same rule, the state's pan
+  included (in Poulsbo's `DSPBASE`, in Oak Trail's `LINOFF`), and marks a pipe that no longer shows
+  its legacy framebuffer. The kernel log names it with the plane's words
+  (`pipe N plane not the driver's`).
 - A CRTC whose last commit has not written its registers yet (the previous master's nonblocking flip
   or mode set) is skipped.
 - The audit takes every modeset lock and reads registers at each open of the primary node that makes
@@ -999,7 +1067,7 @@ before fbdev's restore:
 
 - Any commit with its primary plane (fbdev's restore, X's first typed show, another client's legacy
   framebuffer) becomes a full mode set. So does DPMS on after a DPMS off that kept the mark.
-- Only a mode set that ran clears the mark. Until then a commit without `ALLOW_MODESET` (a legacy
+- Only a mode set that succeeded clears the mark. Until then a commit without `ALLOW_MODESET` (a legacy
   flip) gets `-EINVAL`.
 
 So the first typed show does not fail with `-ESTALE` for that reason.
@@ -1054,7 +1122,6 @@ Store results:
   owner for the boot: `pipe N display store failed` in dmesg. Later typed commits, finish, power
   management and unload are refused.
 - A pipe found off is different: see [off pipes](#off-pipes-dpms-and-backlight).
-- A gma500 flip's failed store also reports `-EIO`.
 - A held owner's pipe takes no store: a mode set whose stop no witness confirmed writes none of
   the new image's plane registers, the shown image stays and the out-fence reports `-EIO`.
 - A replaced image stays mapped and may be shown again before it retires.
@@ -1118,8 +1185,8 @@ console switch), no typed image shown, not held.
 - X's EnterVT after resume shows its front through the normal store.
 
 A published nonstolen legacy GEM binding parks the same way when no plane fetches it: its pages
-stay pinned and its GTT words are snapshot and replayed. On Poulsbo the cursor plane never
-fetches one, as psb copies each cursor image into stolen cursor memory.
+stay pinned and its GTT words are snapshot and replayed. The cursor plane never fetches
+one, as each cursor image is copied into stolen cursor memory.
 
 Every binding holds one display user from its publication to its removal
 (`display users U bindings B owners O` in the display debugfs file, this reader excluded).
@@ -1129,8 +1196,15 @@ one a gma500 flip put there), a blocking legacy commit that changes the owner's 
 framebuffer or mode, pans, or turns the CRTC off first runs the same finish under the modeset
 locks; dmesg gets `pipe N display finished before a legacy change`.
 
-- Anything not idle, a held owner included, returns `-EBUSY` with nothing changed.
+- Anything not idle, a held owner included, returns `-EBUSY` with nothing changed. A
+  [late pipe's](#late-pipes) owner lets the change pass unless it is held.
 - fbdev's restore of the recorded framebuffer and mode is not a change and passes.
+- A display server that sleeps on another terminal keeps its framebuffers, and so its images mapped,
+  while the plane shows the console. The owner is then not idle: another program that shows a legacy
+  (dumb) framebuffer or sets another mode with one gets `-EBUSY` until the server drops them or
+  ends. X keeps its own if every lit CRTC ran in the console's mode over the console's own
+  framebuffer, and drops them otherwise, when it leaves the terminal
+  ([console handover](../xorg.md#console-framebuffer-handover)).
 - A typed image in this legacy/DDX sequence leaves before the mode change; the next typed
   `set_config` creates a fresh owner over the new mode.
 
@@ -1142,8 +1216,10 @@ A flip between two typed framebuffers is the same store, prepared before the ato
 swap and stored by its tail, under every modeset lock.
 
 - A flip between a typed framebuffer and the console's of the same format passes the check, but
-  runs as a blocking switch, not as a flip. One to another legacy framebuffer is refused
-  (`EOPNOTSUPP`), and the core refuses one of another format (`EINVAL`).
+  runs as a blocking switch, not as a flip. The core refuses one of another format (`EINVAL`).
+- A flip between a typed framebuffer and any other legacy one is
+  [refused](#refused-transitions) (`EOPNOTSUPP`), as by `SetCrtc`, while the pipe's owner has a
+  console.
 - A flip to the buffer already shown, turned as it is, stores nothing: its event and its commit's
   cleanup come at the next vblank, as DRM asks of a commit that keeps the plane's buffer
   (`drm_crtc_state.event`; an atomic client re-committing its buffer).
@@ -1191,7 +1267,7 @@ the store, and the replaced buffer's pin and reference kept until that vblank.
 - `PIPECONF`, `DSPCNTR`, `DSPSTRIDE`, `PIPESRC`, `DSPBASE`;
 - the cursor's `CURCNTR`, `CURBASE` and `CURPOS`;
 - a `cursor fnv` hash of the cursor memory's 64x64 words while `CURCNTR` has a mode and `CURBASE`
-  is that memory's own address (0 otherwise, as for Oak Trail's in-place gma500 image);
+  is that memory's own address (0 otherwise);
 - an FNV-1a hash of the 256 palette words with how many are the identity ramp;
 - for the panel pipe (B on Poulsbo, A on Oak Trail) `BLC_PWM_CTL`, `PFIT_CONTROL`, `PP_CONTROL`,
   `PP_STATUS`, `PFIT_PGM_RATIOS`, `PFIT_AUTO_RATIOS`, `LVDS`, the pipe's `BCLRPAT` and its

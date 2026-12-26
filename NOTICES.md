@@ -66,12 +66,13 @@ For missing credit or suspected notice removal, contact Alex at
 | [kernel.org release key](kernel/linux/6.1/kernel.org-release.asc) | The public OpenPGP key that checks the Linux archive; kernel.org's, not under the project licence. |
 | [`src/xorg/poulsback_display.c`](src/xorg/poulsback_display.c) | MIT; parts follow xf86-video-modesetting's `drmmode_display.c`, whose Red Hat and NVIDIA copyright and permission notice the file keeps. |
 | [`kernel/display/poulsback_hdmi.c`](kernel/display/poulsback_hdmi.c) | MIT; parts follow Linux gma500's `oaktrail_hdmi.c`, whose Intel copyright and permission notice the file keeps. |
+| [`kernel/display/poulsback_display_gate.c`](kernel/display/poulsback_display_gate.c), [`kernel/integration/poulsback_sleep.c`](kernel/integration/poulsback_sleep.c) | MIT; parts follow Linux gma500's `power.c`, whose Intel copyright and permission notice the files keep. |
 | [`src/va/codec_vc1.c`](src/va/codec_vc1.c), [`src/va/codec_h264.c`](src/va/codec_h264.c), [`src/va/codec_mpeg4.c`](src/va/codec_mpeg4.c), [`src/va/codec_mpeg2.c`](src/va/codec_mpeg2.c) | MIT; the register packing and command order, and in `codec_vc1.c` the intensity-compensation state, follow AOSP `psb_video`'s decoders of the same codecs (`src/mrst/psb_*.c`), whose Intel and Imagination Technologies copyright and permission notice the files keep. |
 | [`src/video/msvdx_cmd.c`](src/video/msvdx_cmd.c) | MIT; the DMA profile table follows AOSP `psb_video`'s `src/psb_cmdbuf.c`, whose Intel and Imagination Technologies copyright and permission notice the file keeps. |
 
 The following files declare `GPL-2.0-only`, the licence of the Linux kernel the kernel
 sources are built into (patches excepted, which the next paragraph and the patch table cover);
-the two test files are CPU fixtures of those sources. The declarations identify the licence for each
+the three test files are CPU fixtures of those sources. The declarations identify the licence for each
 file, and
 `tools/check-project.py` keeps this list equal to them.
 
@@ -82,6 +83,16 @@ file, and
 - `kernel/debug/poulsback_metrics.c`
 - `kernel/debug/poulsback_metrics.h`
 - `kernel/debug/poulsback_transition.h`
+- `kernel/display/poulsback_acpi_backlight.c`
+- `kernel/display/poulsback_acpi_backlight.h`
+- `kernel/display/poulsback_atomic.c`
+- `kernel/display/poulsback_atomic.h`
+- `kernel/display/poulsback_connector.c`
+- `kernel/display/poulsback_connector.h`
+- `kernel/display/poulsback_lid.c`
+- `kernel/display/poulsback_lid.h`
+- `kernel/display/poulsback_lvds.c`
+- `kernel/display/poulsback_lvds.h`
 - `kernel/engine/poulsback_context.c`
 - `kernel/engine/poulsback_engine.c`
 - `kernel/engine/poulsback_engine.h`
@@ -98,6 +109,14 @@ file, and
 - `kernel/engine/poulsback_submit.c`
 - `kernel/gem/poulsback_bo.c`
 - `kernel/gem/poulsback_bo.h`
+- `kernel/gem/poulsback_gem_object.c`
+- `kernel/gem/poulsback_gem_object.h`
+- `kernel/integration/poulsback_chip_power.c`
+- `kernel/integration/poulsback_chip_power.h`
+- `kernel/integration/poulsback_engine_power.c`
+- `kernel/integration/poulsback_engine_power.h`
+- `kernel/integration/poulsback_irq.c`
+- `kernel/integration/poulsback_irq.h`
 - `kernel/memory/poulsback_colour.c`
 - `kernel/memory/poulsback_colour.h`
 - `kernel/memory/poulsback_vm.c`
@@ -111,6 +130,7 @@ file, and
 - `kernel/video/poulsback_msvdx_regs.h`
 - `kernel/video/poulsback_video.c`
 - `kernel/video/poulsback_video.h`
+- `tests/kernel/pool-mocks/colour_pool.h`
 - `tests/kernel/test_poulsback_colour.c`
 - `tests/kernel/test_poulsback_wcpool.c`
 
@@ -144,7 +164,7 @@ where the file’s own declaration specifies it.
 ## Project compiler and raster code
 
 [Pixel-event construction](src/raster/sgx535_pixel_event.c), its
-[packet](src/raster/sgx535_task_packet.c) and
+[scene](src/raster/sgx535_scene.c) and
 [PBE surface](src/raster/sgx535_pbe_state.c) consumers and their project fixtures
 use the project MIT grant. This covers these implementations; third-party binaries
 and external source files retain their own terms.
@@ -159,7 +179,7 @@ package copyright files (`packaging/files/copyright-*`) keep the upstream notice
 
 | Patch | Upstream and licence |
 | --- | --- |
-| `src/gallium/mesa/patches/` | Changes to the [Mesa](https://www.mesa3d.org/) source, applied in the order of its `series` file: `poulsback-driver.patch` registers the `poulsback` Gallium driver in the build and loader; the libglvnd vendor patches adapt the EGL, GLX, GBM and DRI frontend code; the patches marked `Forwarded: no` are driver-agnostic Mesa fixes; `backbuffer-size-limit.patch`, `dril-accum-configs.patch` and `wayland-window-mark.patch` change the frontends for this driver. MIT, with each patched file's own Mesa licence and notice. The built libraries also contain Mesa files under SGI-B-2.0, BSD-3-Clause, BSD-2-Clause and X11-style (HPND, ICU) terms; [`packaging/files/copyright-poulsback`](packaging/files/copyright-poulsback) keeps their notices. The one file the patches add, `src/mesa/glapi/glvnd_patch.h`, is marked `MIT`. |
+| `src/gallium/mesa/patches/` | Changes to the [Mesa](https://www.mesa3d.org/) source, applied in the order of its `series` file: `poulsback-driver.patch` registers the `poulsback` Gallium driver in the build and loader; the libglvnd vendor patches adapt the EGL, GLX, GBM and DRI frontend code; the patches marked `Forwarded: no` are driver-agnostic Mesa fixes; `arb-program-reload.patch` is a backport of a Mesa commit by Jon Koops, named in its header; `backbuffer-size-limit.patch`, `dril-accum-configs.patch` and `wayland-window-mark.patch` change the frontends for this driver. MIT, with each patched file's own Mesa licence and notice. The built libraries also contain Mesa files under SGI-B-2.0, BSD-3-Clause, BSD-2-Clause and X11-style (HPND, ICU) terms; [`packaging/files/copyright-poulsback`](packaging/files/copyright-poulsback) keeps their notices. The one file the patches add, `src/mesa/glapi/glvnd_patch.h`, is marked `MIT`. |
 | `packaging/patches/mpv/` | Changes to [mpv](https://github.com/mpv-player/mpv): GPL-2.0-or-later, as the `poulsback-mpv` package declares. |
 | `packaging/patches/xfwm4/` | Changes to [xfwm4](https://gitlab.xfce.org/xfce/xfwm4): GPL-2.0-or-later, as the `poulsback-xfwm4` package declares. |
 | `packaging/patches/labwc/` | Change to [labwc](https://github.com/labwc/labwc): GPL-2.0-only, as the `poulsback-labwc` package declares. |
