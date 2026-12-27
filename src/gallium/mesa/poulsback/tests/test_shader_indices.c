@@ -11,8 +11,8 @@
  * constant evaluator, read the same element at each index; the element counts pin the cost.
  * Most cases are shaped as the product's fragment NIR, without uniform variables. Reads at an index
  * a loop counts keep its stride, and with READS_CONDITION only a branch condition's become selects.
- * An integer array of a struct in UBO 0 never selects the struct's floats, and stays a load where no
- * variable tells its layout.
+ * An integer array of a struct in UBO 0 never selects the struct's floats, and stays a load where
+ * no variable tells its layout.
  *
  * Texture size queries (fs_nir.c): a query names its texture by texture_index, not the sampler
  * field, which differs here; the units' textures differ in size. The queried unit must be among
@@ -278,11 +278,11 @@ static void uniform_selects_reach(void)
     }
 }
 
-/* struct { float a; sampler2D t; int n[N]; float b; } at UBO 0's dword 40, n read by the vertex stage: at k, at a
- * k of at most 6 (which is b), at 3k (which may wrap: every integer), and at 3k + 2 where the
- * integers are too many and the stride of three stays, which reaches a. The draw converts a dword
- * read as an integer for all its reads, so neither a nor b may be a select. The variable is the last
- * of 41. Without it the read stays a load, which the adapter refuses. */
+/* struct { float a; sampler2D t; int n[N]; float b; } at UBO 0's dword 40, n read by the vertex
+ * stage: at k, at a k of at most 6 (which is b), at 3k (which may wrap: every integer), and at 3k +
+ * 2 where the integers are too many and the stride of three stays, which reaches a. The draw
+ * converts a dword read as an integer for all its reads, so neither a nor b may be a select. The
+ * variable is the last of 41. Without it the read stays a load, which the adapter refuses. */
 static void struct_integer_selects(void)
 {
     static const struct {

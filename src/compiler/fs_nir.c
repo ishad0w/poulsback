@@ -971,7 +971,7 @@ static bool outside_uniform(nir_builder *b, nir_intrinsic_instr *in, void *data)
         in->def.bit_size != 32 || !nir_src_is_const(in->src[0]))
         return false;
     const int64_t offset = nir_src_as_int(in->src[0]);
-    const uint32_t range = nir_intrinsic_range(in); /* 0 and UINT32_MAX: not known */
+    const uint32_t range = nir_intrinsic_range(in); /* 0: not known; UINT32_MAX: its end is not */
     if (!offset || !range || (offset > 0 && offset + in->def.num_components <= range))
         return false;
     b->cursor = nir_after_instr(&in->instr);
@@ -1002,8 +1002,8 @@ static bool rectangle_gradients(const nir_shader *s)
     }
     return sized & gradients;
 }
-/* Gradients of zero make a level of log2(0). nir_lower_tex raises the level to this one, that of the
- * least rho of the levels made in USE. */
+/* Gradients of zero make a level of log2(0). nir_lower_tex raises the level to this one, that of
+ * the least rho of the levels made in USE. */
 static bool least_level(nir_builder *b, nir_tex_instr *t, void *data)
 {
     (void)data;
@@ -2516,7 +2516,8 @@ static enum sgx535_fs_status first_form(const nir_shader *source, bool arrays, b
         !strcmp(out->reason, "per-pixel branch (not yet qualified on the device)") &&
         retry(source, selects | OUTER_GUARD, RETRY_GUARD_TRIES, out, &status))
         selects |= OUTER_GUARD;
-    /* The unrolled form of a read takes every sampler's form, per-pixel flow the unit's own alone. */
+    /* The unrolled form of a read takes every sampler's form, per-pixel flow the unit's own
+     * alone. */
     if (status == SGX535_FS_OK ? per_pixel_flow(out) && (out->sampler_mask || flow_refused(out))
                                : strstr(out->reason, "per-pixel") != NULL)
         status = bounded_choice(source, &selects, out, status);

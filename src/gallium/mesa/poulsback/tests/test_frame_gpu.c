@@ -5179,7 +5179,8 @@ int main(void)
             &(struct poulsback_frame_buffer){depth.handle, 0, depth.gpu_va, depth.size}, &job));
         memcpy(entry, ta_stream(&job) + TA_HEADER, 44);
         check_indexlist(entry + 6, 3, d.index_address, 0, d.element, d.element_count, &live, 4);
-        /* more than 48 temporaries: three instances in 192, and no fourth vertex in the partition */
+        /* more than 48 temporaries: three instances in 192, and no fourth vertex in the
+         * partition */
         CHECK(high <= SGX535_VERTEX_USUAL_TEMPS || (entry[8] >> 28 == 2u && entry[9] >> 28 == 2u));
     }
     poulsback_frame_writer_destroy(w);

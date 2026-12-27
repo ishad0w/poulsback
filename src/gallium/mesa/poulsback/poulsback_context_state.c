@@ -914,8 +914,8 @@ bool poulsback_context_damage(const struct poulsback_context *c, struct pipe_sci
 }
 /* The move of window depth for the UNITS of glPolygonOffset that ISPB's field cuts off
  * (sgx535_isp_words). The field keeps all it reaches, 16 units of 256 depth steps: the viewport's
- * move is lost at the corners that the near plane makes, as the hardware cuts their depth to 0. Past
- * the field a unit is one step of the depth buffer. */
+ * move is lost at the corners that the near plane makes, as the hardware cuts their depth to 0.
+ * Past the field a unit is one step of the depth buffer. */
 #define OFFSET_STEP 0x1p-24f
 static float offset_rest(enum pipe_format depth, float units)
 {

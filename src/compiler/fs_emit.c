@@ -792,6 +792,8 @@ static bool branch(struct emitter *e, struct label *l, uint8_t pred, bool backwa
     if (!emit(e, (struct sgx535_use_instruction){
                      .opcode = SGX535_USE_BR, .pred = pred, .immediate = offset}))
         return false;
+    if (e->out->per_instance) /* no predicate lives across a branch (fs_flow.c) */
+        e->held = 0;
     if (!backward) {
         e->out->words[2u * at] = l->head;
         l->head = at + 1u;
@@ -1791,8 +1793,8 @@ static bool blend_values(struct emitter *e, uint32_t a, uint32_t b,
     return ok;
 }
 
-/* Whether a read of sampler S copies the texture words of the level it chooses to temporaries: every
- * read of a chain (chain_levels_texture()). */
+/* Whether a read of sampler S copies the texture words of the level it chooses to temporaries:
+ * every read of a chain (chain_levels_texture()). */
 static bool chain_levels(const struct sgx535_fs_sampler *s)
 {
     return s->depth_levels || s->stride_mip_linear;
@@ -2719,8 +2721,8 @@ static bool finite_constant(const struct emitter *e, uint16_t v)
            (e->ir[v].imm & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000);
 }
 
-/* V is neither NaN nor infinite where its read's coordinates are finite: a filter in USE makes a NaN
- * of others. */
+/* V is neither NaN nor infinite where its read's coordinates are finite: a filter in USE makes a
+ * NaN of others. */
 static bool finite_value(const struct emitter *e, uint16_t v)
 {
     const struct sgx535_fs_instruction *x = &e->ir[v];
@@ -5310,14 +5312,14 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
      * pixel PDS's (DOUTT, no USE gradient) and keeps it: without .skipinv a quad with one valid
      * pixel costs several times the ALU time (measured on GMA 500). */
     e->skipinv = true;
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < count && status == SGX535_FS_OK; i++) {
         if (ir[i].op == SGX535_FS_DDX || ir[i].op == SGX535_FS_DDY) {
             e->gradients = true;
             e->skipinv = false;
         } else if (ir[i].op == SGX535_FS_TEX &&
                    (ir[i].comp != SGX535_FS_TEX_LOD ||
                     chain_levels(&e->key->sampler[ir[i].index])) &&
-                   (status != SGX535_FS_OK || !sgx535_fs_direct(e->ir, e->key, e->decoded, &ir[i])))
+                   !sgx535_fs_direct(e->ir, e->key, e->decoded, &ir[i]))
             e->skipinv = false;
     }
     out->uses_derivatives = !e->skipinv;
@@ -5584,10 +5586,10 @@ static enum sgx535_fs_status compile_spilling(const struct sgx535_fs_instruction
     return status == SGX535_FS_OK ? status : sgx535_fs_compile_registers(ir, count, key, out);
 }
 
-/* The products' fold, made once on the program as written: the keys count that one's products, and a
- * spilled program has others. It is taken only where its program links no longer and no wider than
- * the unfolded one for a plain colour write: a fold can cost a byte colour form. Where the folded
- * compile fails, the unfolded one is taken. */
+/* The products' fold, made once on the program as written: the keys count that one's products, and
+ * a spilled program has others. It is taken only where its program links no longer and no wider
+ * than the unfolded one for a plain colour write: a fold can cost a byte colour form. Where the
+ * folded compile fails, the unfolded one is taken. */
 enum sgx535_fs_status sgx535_fs_compile(const struct sgx535_fs_instruction *ir, uint32_t count,
                                         const struct sgx535_fs_key *key,
                                         struct sgx535_fs_program *out)

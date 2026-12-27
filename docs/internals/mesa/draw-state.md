@@ -1089,7 +1089,8 @@ where the program is refused too, with the program's reason.
 
 A variant can be refused (traced) at two points:
 
-- When it is made. Its slot keeps the key without a variant.
+- When it is made. Its slot keeps the key without a variant. Only where the memory did not suffice
+  the key takes no slot: a later draw compiles again, as the budget allows.
 - At its draw, as the backend compiles the body only then. The body alone can be too long
   (`code size`), or it fits until the texture's form and the blend add words and instructions to it
   (`constants`, `code size`). When nothing of the call is drawn yet, the call is drawn again with
@@ -1163,8 +1164,8 @@ backend refuses them. The compiler still names their int and bool dwords
 - Polygon stipple and point sprite coordinates run unfolded. Such a draw is skipped with the reason
   of the program's refusal, and nothing is compiled for it.
 
-A key is a combination of values: a gradient's number of stops, direction and repeat, or a pie's
-number of segments and the form of its ends. So these programs keep eight variants
+A key is a combination of values, for example a gradient's number of stops, its direction and its
+repeat. So these programs keep eight variants
 (`POULSBACK_FOLD_SLOTS_REFUSED`), where a missing one is a missing picture and not a slower draw.
 More keys than that in every frame take each other's place at each compile. The budget is then spent
 within a few frames, and from there on eight of the keys draw and the others are skipped; each
@@ -1220,7 +1221,7 @@ A ninth query begun in one frame submits the frame first:
 ### Which draws count
 
 An object counts only if it keeps its ISP tag; ISPA NO_TAG_WRITE objects are not
-counted.
+counted. A pixel of an object that counts does so also when its program discards it.
 
 A draw that writes no colour and has no discard, alpha test or depth output (a
 zero colour mask, logic NOOP, blend ZERO and ONE) omits its pixel task with

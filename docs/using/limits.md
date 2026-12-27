@@ -80,6 +80,8 @@ the edge that should be hidden is drawn and its neighbour is not. Other planes a
 two edges cut were not measured. The clip happens on the GPU after the vertex program, so the driver
 cannot detect it.
 
+An occlusion query also counts the pixels that a fragment program discards.
+
 A GLSL program fails its link only for a resource limit: more instructions, uniform words, varyings
 or vertex outputs than the GPU has, more constants or temporaries in a vertex program, more values
 carried across branches and loops in a fragment program, or no memory. The other temporaries of a

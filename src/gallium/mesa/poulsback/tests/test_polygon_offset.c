@@ -3,10 +3,10 @@
 
 /* What gpu_fragment_bind sends for a polygon offset: factor and units in ISPB's two fields of 5
  * bits, and the units that the field cuts off as a move of the depth in the draw's six viewport
- * words. Units that fit send the words of a draw without viewport move; larger ones keep their order
- * to a million and past it. Both signs, fractions, tiny and huge units; the window, a depth range,
- * one turned round, a bottom-up target and a 16-bit depth buffer; points and lines, outlines and a
- * pair of faces; and the draws after one with an offset. No GPU, GL or device.
+ * words. Units that fit send the words of a draw without viewport move; larger ones keep their
+ * order to a million and past it. Both signs, fractions, tiny and huge units; the window, a depth
+ * range, one turned round, a bottom-up target and a 16-bit depth buffer; points and lines, outlines
+ * and a pair of faces; and the draws after one with an offset. No GPU, GL or device.
  *
  * usage: poulsback-polygon-offset */
 #include "poulsback_context.c"
@@ -164,8 +164,8 @@ static double whole(float units)
     send(MESA_PRIM_TRIANGLES, 0);
     return d.units / 65536.0 + (d.own ? (double)d.t - (double)c->viewport.translate[2] : 0);
 }
-/* By the words sent, more units never move a surface less, over the field's ends too, and whole units
- * past them always move it more. */
+/* By the words sent, more units never move a surface less, over the field's ends too, and whole
+ * units past them always move it more. */
 static void order(void)
 {
     static const enum pipe_format formats[] = {PIPE_FORMAT_Z24_UNORM_S8_UINT,

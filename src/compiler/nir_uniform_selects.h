@@ -201,8 +201,8 @@ static inline unsigned affine_offsets(const struct selects *context, struct inde
                   least = MIN2(a.mul * from, a.mul * to) + a.add,
                   most = MAX2(a.mul * from, a.mul * to) + a.add;
     unsigned count = SELECT_ELEMENTS + 1u;
-    /* The stride reaches every member of a struct, and a float dword among an integer read's selects
-     * would be converted as an integer for all its reads. */
+    /* The stride reaches every member of a struct, and a float dword among an integer read's
+     * selects would be converted as an integer for all its reads. */
     const BITSET_WORD *integers = r->integer ? read_integers(context, r) : NULL;
     if (r->integer && r->converted && !integers)
         return count;

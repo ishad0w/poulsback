@@ -1559,7 +1559,8 @@ static void test_link_pressure(void)
         CHECK(!memcmp(m.o, model.o, sizeof(m.o)));
     }
 
-    /* More live terms than the usual temporaries: the last step alone has room, and only reordered. */
+    /* More live terms than the usual temporaries: the last step alone has room, and only
+     * reordered. */
     p.count = primary_count;
     sum = first;
     for (unsigned i = 1; i < SGX535_VERTEX_USUAL_TEMPS + 4u; i++) {

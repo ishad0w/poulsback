@@ -730,7 +730,7 @@ static enum sgx535_fs_status visibility(struct linker *l, const struct sgx535_fs
         return SGX535_FS_ERR_LIMIT;
     if (p->writes_depth) {
         /* depthf.end DEPTH, STATE0, STATE1; DEPTH, cut to 0..1 by the body (fs_nir.c cut_depth), a
-         * temporary or PA (EMGD: mov r0, c15) */
+         * temporary or PA */
         struct sgx535_use_operand depth = p->depth;
         /* the packs write pa0 before DEPTHF reads it */
         if (depth.mod || (depth.bank != SGX535_USE_R && depth.bank != SGX535_USE_PA) ||

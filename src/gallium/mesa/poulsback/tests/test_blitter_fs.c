@@ -253,6 +253,11 @@ static void explicit_level_constants(void)
         if (bound->texture_mask)
             CHECK(bound->texture[__builtin_ctz(bound->texture_mask)][0] == t.words[0]);
     }
+    /* a word that no draw of these states supplies, whatever the levels */
+    t.lod_rebase = 0;
+    t.form.result = SGX535_FS_RESULT_F16X4;
+    CHECK(!poulsback_fragment_draw(f, &state, &why) &&
+          !strcmp(why, "a constant a draw cannot supply"));
     poulsback_fragment_destroy(f);
 }
 
@@ -941,10 +946,10 @@ static void uniform_colour_turns(void)
            (unsigned)(first[0] - start[0]));
 }
 
-/* A colour from a mipmapped texture whose level the program picks, copying its words to temporaries,
- * at an implicit or an explicit LOD, and an alpha of all four channels of a texel at coordinates of
- * the shader's own. An opaque target's program has no use for that texel: it must not land in what
- * the other read holds. */
+/* A colour from a mipmapped texture whose level the program picks, copying its words to
+ * temporaries, at an implicit or an explicit LOD, and an alpha of all four channels of a texel at
+ * coordinates of the shader's own. An opaque target's program has no use for that texel: it must
+ * not land in what the other read holds. */
 static uint32_t chain_sample(void *data, unsigned sampler, unsigned plane, const float c[3],
                              unsigned dim)
 {
@@ -3040,9 +3045,9 @@ static bool bound_same(const struct bound_copy *copy, const struct poulsback_fra
            !memcmp(a->isp, bound->isp, sizeof(a->isp));
 }
 
-/* Which colour targets take a derivative draw: the scene packs BGRA8, BGRX8, A8 and 565 from the same
- * four bytes, so they bind the same program, or those without an alpha (no epilogue reads it) a
- * shorter alpha-dead body; the other targets stay refused. */
+/* Which colour targets take a derivative draw: the scene packs BGRA8, BGRX8, A8 and 565 from the
+ * same four bytes, so they bind the same program, or those without an alpha (no epilogue reads it)
+ * a shorter alpha-dead body; the other targets stay refused. */
 static void derivative_targets(struct poulsback_fragment *f)
 {
     struct poulsback_fragment_state rgb5, rgb5a1;
@@ -3303,12 +3308,12 @@ static void derivative_expressions(void)
 }
 
 /* A derivative stays admitted when per-pixel conditionals around it flatten into selects, and in
- * flow that every pixel runs alike (the backend IR, not the NIR's block count, decides). Form 0: over gl_FragCoord, as in
- * fs-dfdx-accuracy, which only a window draw takes (its Y constants are the window's); 1: a
- * value merged from a branch, differentiated after the merge; 2: the derivative in the branch;
- * 3: a uniform branch the IR keeps (more instructions than the flatten limit); 4: a derivative of
- * what a loop sums and another in its body, two rounds that unroll; 5, refused: a derivative of 16
- * bits. */
+ * flow that every pixel runs alike (the backend IR, not the NIR's block count, decides). Form 0:
+ * over gl_FragCoord, as in fs-dfdx-accuracy, which only a window draw takes (its Y constants are
+ * the window's); 1: a value merged from a branch, differentiated after the merge; 2: the derivative
+ * in the branch; 3: a uniform branch the IR keeps (more instructions than the flatten limit); 4: a
+ * derivative of what a loop sums and another in its body, two rounds that unroll; 5, refused: a
+ * derivative of 16 bits. */
 static void derivative_flow(void)
 {
     static const nir_shader_compiler_options options = {0};
@@ -3545,8 +3550,8 @@ enum derivative_refusal {
     DERIVATIVE_REFUSALS
 };
 
-/* Reads unit UNIT of DIM at COORDS; EXTRA: a level, a bias or a reference of one half beside them, or
- * nir_tex_src_coord for none. */
+/* Reads unit UNIT of DIM at COORDS; EXTRA: a level, a bias or a reference of one half beside them,
+ * or nir_tex_src_coord for none. */
 static nir_def *derivative_read(nir_builder *b, unsigned unit, nir_def *coords,
                                 enum glsl_sampler_dim dim, nir_tex_src_type extra)
 {
@@ -4044,8 +4049,8 @@ static void derivative_shapes(void)
         CHECK(drawn[form]);
 }
 
-/* Two units read one varying: one of them moves to a coordinate of its own, unless the program takes a
- * gradient. */
+/* Two units read one varying: one of them moves to a coordinate of its own, unless the program
+ * takes a gradient. */
 static void derivative_twins(void)
 {
     static const nir_shader_compiler_options options = {0};
@@ -4867,9 +4872,9 @@ static void bounded_loop_fragment(int bound, bool kill)
     ralloc_free(b.shader);
 }
 
-/* A loop with an exit by pixel, with BOUND rounds at most (0: no static bound), and a read of unit 0 at
- * the loop's coordinate, in each round or BEHIND it: at the LOD one half (EXTRA nir_tex_src_lod), or
- * at the quad's own (nir_tex_src_coord). */
+/* A loop with an exit by pixel, with BOUND rounds at most (0: no static bound), and a read of unit
+ * 0 at the loop's coordinate, in each round or BEHIND it: at the LOD one half (EXTRA
+ * nir_tex_src_lod), or at the quad's own (nir_tex_src_coord). */
 static struct poulsback_fragment *loop_read_fragment(int bound, bool behind, nir_tex_src_type extra)
 {
     static const nir_shader_compiler_options options = {0};
@@ -4905,9 +4910,9 @@ static struct poulsback_fragment *loop_read_fragment(int bound, bool behind, nir
     ralloc_free(b.shader);
     return f;
 }
-/* Per-pixel flow takes a read at an explicit LOD in the unit's own form and refuses the other forms;
- * a loop that unrolls has no flow left and takes each of them. A read at the quad's LOD has it from pixels
- * that may have left the loop: only the unrolled program draws it. */
+/* Per-pixel flow takes a read at an explicit LOD in the unit's own form and refuses the other
+ * forms; a loop that unrolls has no flow left and takes each of them. A read at the quad's LOD has
+ * it from pixels that may have left the loop: only the unrolled program draws it. */
 static void loop_reads(void)
 {
     static const struct {
@@ -4947,9 +4952,9 @@ static void loop_reads(void)
             }
 }
 
-/* A read with gradients of its own is one at the LOD made of them, -30 at the least: gradients of zero
- * make no level of minus infinity. FORM 0: the gradients vary, 1: they are zero in the program, 2: a
- * rectangle texture's, whose coordinates come divided by its size, refused. */
+/* A read with gradients of its own is one at the LOD made of them, -30 at the least: gradients of
+ * zero make no level of minus infinity. FORM 0: the gradients vary, 1: they are zero in the
+ * program, 2: a rectangle texture's, whose coordinates come divided by its size, refused. */
 static void gradient_reads(void)
 {
     static const nir_shader_compiler_options options = {0};
@@ -10636,7 +10641,8 @@ static void local_constant_clamp(void)
     glsl_type_singleton_decref();
 }
 
-/* The first of the link's steps that takes P for COUNT coordinates of TC, or SGX535_VERTEX_STEPS. */
+/* The first of the link's steps that takes P for COUNT coordinates of TC, or
+ * SGX535_VERTEX_STEPS. */
 static unsigned first_step(const struct sgx535_vertex_nir_program *p,
                            const uint8_t components[SGX535_VERTEX_INPUTS],
                            const struct sgx535_vertex_tc *tc, uint32_t count,
@@ -11037,9 +11043,10 @@ static nir_shader *condition_shader(unsigned elements, unsigned read, unsigned l
 }
 /* The shorter program (poulsback_vertex.c): a draw's layout that it does not link gets the words
  * the shader's first program links to, as if there were no other, so nothing that links without it
- * is lost; the layouts it links by no later step than that one keep it, and the draw's constants are
- * those of the program returned last. The read of two elements takes four temporaries in a row as a fetch, fewer as
- * selects: with more and more live values the shorter program stops linking first. */
+ * is lost; the layouts it links by no later step than that one keep it, and the draw's constants
+ * are those of the program returned last. The read of two elements takes four temporaries in a row
+ * as a fetch, fewer as selects: with more and more live values the shorter program stops linking
+ * first. */
 static void vertex_shorter_link(void)
 {
     static const uint32_t cb0[1024];

@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-// Floats on both sides of an integer array of their struct, which is read at a uniform's index and at a
-// clamped one of the attribute: the floats keep their bits.
+// Floats on both sides of an integer array of their struct, which is read at a uniform's index and
+// at a clamped one of the attribute: the floats keep their bits.
 struct Level {
     float before;
     int step[6];

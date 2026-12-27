@@ -413,8 +413,8 @@ static void fractional_lod_caps(void)
 }
 
 /* The level (its fraction under LINEAR mip filtering) that the unit reads at LOD by words W of a
- * chain of LAST + 1 levels at BASE: it adds the bias, takes 0 for less and MIPMAPCLAMP for more, and
- * counts from the words' first level. */
+ * chain of LAST + 1 levels at BASE: it adds the bias, takes 0 for less and MIPMAPCLAMP for more,
+ * and counts from the words' first level. */
 static float unit_level(const struct sgx535_texture_layout *layout, const uint32_t w[3], float lod,
                         uint32_t last)
 {

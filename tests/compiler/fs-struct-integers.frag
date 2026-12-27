@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-// Floats beside an integer, an ivec2 and a Boolean array of their struct, all read at one index: the
-// integer selects reach the floats too, whose own reads stay floats.
+// Floats beside an integer, an ivec2 and a Boolean array of their struct, all read at one index:
+// the integer selects reach the floats too, whose own reads stay floats.
 struct Cell {
     float before;
     int step[4];

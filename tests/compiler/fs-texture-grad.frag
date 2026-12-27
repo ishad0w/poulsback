@@ -6,5 +6,6 @@ uniform sampler2D s;
 varying vec4 v;
 void main()
 {
-    gl_FragColor = texture2DGradARB(s, v.xy, v.zw, v.wz) + texture2DProjGradARB(s, v.xyw, v.zz, v.ww);
+    gl_FragColor = texture2DGradARB(s, v.xy, v.zw, v.wz) +
+                   texture2DProjGradARB(s, v.xyw, v.zz, v.ww);
 }

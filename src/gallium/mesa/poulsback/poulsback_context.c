@@ -487,8 +487,8 @@ static struct poulsback_fragment *draw_fragment(struct poulsback_context *c, enu
 /* Compile budget of a program's uniform-value and twin variants
  * (docs/internals/mesa/draw-state.md#uniform-value-variants): FOLD_TOKENS compiles, at most one a
  * frame where the program itself can draw; FOLD_REFILL frames return one. All programs that cannot
- * share FOLD_TOKENS compiles a frame, beside the first of each. One that ends in a refusal counts as
- * FOLD_FAILED of them: the compiler has then tried every form, and nothing is drawn by it. */
+ * share FOLD_TOKENS compiles a frame, beside the first of each. One that ends in a refusal counts
+ * as FOLD_FAILED of them: the compiler has then tried every form, and nothing is drawn by it. */
 #define FOLD_TOKENS 16u
 #define FOLD_FAILED 4u
 #define FOLD_REFILL 64u
@@ -600,6 +600,9 @@ static struct poulsback_fragment *fold_variant(struct poulsback_context *c, stru
             (c->refused_frame == c->frames ? c->refused_compiles : 0u) + (f ? 1u : FOLD_FAILED);
         c->refused_frame = c->frames;
     }
+    /* no property of KEY: a later draw tries it again, as often as the budget allows */
+    if (!f && !strcmp(refusal, "uniform fold: memory"))
+        return NULL;
     poulsback_fragment_destroy(fs->u.fs.fold_slot[victim].fragment);
     memcpy(fs->u.fs.fold_slot[victim].key, key, sizeof(fs->u.fs.fold_slot[victim].key));
     fs->u.fs.fold_slot[victim].fragment = f;
@@ -2876,8 +2879,8 @@ static ATTRIBUTE_NOINLINE void draw_apart(struct pipe_context *p, const struct p
 done:
     draw_end(c, e);
 }
-/* Not ctx(p): a call may join the open draw. draw_apart() is not inlined: each call that joins would
- * pay for its frame and registers. */
+/* Not ctx(p): a call may join the open draw. draw_apart() is not inlined: each call that joins
+ * would pay for its frame and registers. */
 static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsigned drawid,
                  const struct pipe_draw_indirect_info *indirect,
                  const struct pipe_draw_start_count_bias *draws, unsigned n)

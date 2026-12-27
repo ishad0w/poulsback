@@ -42,15 +42,15 @@ static inline uint32_t sgx535_texture_word0_level0(uint32_t word0)
     return word0 & ~(UINT32_C(1) << 27 | UINT32_C(0xf) << 17 | UINT32_C(0x1f) << 9);
 }
 
-/* The levels by which SAMPLER's MIN_LOD moves the first level of VIEW's words where more than one is
- * left, else 0: then every LOD reads the one. For a view that sgx535_texture_words takes. */
+/* The levels by which SAMPLER's MIN_LOD moves the first level of VIEW's words where more than one
+ * is left, else 0: then every LOD reads the one. For a view that sgx535_texture_words takes. */
 uint32_t sgx535_texture_rebase(const struct sgx535_texture_layout *layout,
                                const struct sgx535_texture_sampler *sampler,
                                const struct sgx535_texture_view *view);
 
 /* *WORD0 for a read at an explicit LOD of words moved by REBASE levels. The unit takes
- * max(LOD + bias, 0) from the words' first level. An implicit LOD is less by REBASE, as that level is
- * smaller, but an explicit one is not, so the bias is. False when the field has no such bias. */
+ * max(LOD + bias, 0) from the words' first level. An implicit LOD is less by REBASE, as that level
+ * is smaller, but an explicit one is not, so the bias is. False when the field has no such bias. */
 static inline bool sgx535_texture_word0_explicit(uint32_t *word0, uint32_t rebase)
 {
     if ((*word0 >> 21 & 63u) < 8u * rebase)

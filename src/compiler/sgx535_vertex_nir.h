@@ -89,7 +89,8 @@ struct sgx535_vertex_nir_program {
      * uniform became selects as a branch condition reads one; selects took no loop's stride. */
     bool all_selects, unused_strides;
     /* sgx535_nir_vertex_ir_shorter made the constant tables if-else trees because they do not link
-     * fetched: with a later STEP it may keep the fetches. Without this flag STEP changes nothing. */
+     * fetched: with a later STEP it may keep the fetches. Without this flag STEP changes
+     * nothing. */
     bool tables_unlinked;
 };
 /* The steps of a link, in their order; a later one is only for a draw that no program of the shader

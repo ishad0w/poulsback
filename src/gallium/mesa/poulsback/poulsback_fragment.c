@@ -1899,7 +1899,8 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     if (!draw_constants(f, v, out->constant_count, s, sa)) {
         *refusal = "a constant a draw cannot supply";
         for (uint32_t c = 0; c < out->constant_count; c++)
-            if (explicit_word0(&v->constant[c]) && !constant(&v->constant[c], s, &sa[c]))
+            if (explicit_word0(&v->constant[c]) && !constant(&v->constant[c], s, &sa[c]) &&
+                s->texture[v->constant[c].value >> 4 & 15u]->lod_rebase)
                 *refusal = "an explicit texture level under a minimum LOD that the texture unit's "
                            "bias cannot take off";
         return NULL;

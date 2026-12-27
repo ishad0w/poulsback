@@ -1676,8 +1676,8 @@ enum sgx535_vertex_status sgx535_vertex_nir_link_step(
     }
     status =
         link_attempts(w, p, components, tc, tc_count, clip_planes, samplers, OBSERVED_TEMPS, out);
-    /* More scheduled temporaries, and with a later STEP more of all, only after a refusal, so that a
-     * program that links keeps its encoding. */
+    /* More scheduled temporaries, and with a later STEP more of all, only after a refusal, so that
+     * a program that links keeps its encoding. */
     if (status == SGX535_VERTEX_RANGE)
         status = link_attempts(w, p, components, tc, tc_count, clip_planes, samplers,
                                SGX535_VERTEX_USUAL_TEMPS, out);

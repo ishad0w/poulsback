@@ -6,7 +6,8 @@
  * on the USSE model (sgx535_use_sim.c) and must give the bytes an IR
  * interpreter here gives, pixel for pixel of a quad; the epilogue variants
  * against GL's blend, mask, logic-op and alpha rules. --dump prints every
- * linked word with the model's text.
+ * linked word with the model's text, --part K/N runs one of N parts of the
+ * suite.
  * CPU only: no claim about the hardware's arithmetic. */
 #include "poulsback_selfcheck.h"
 #include "sgx535_loop_budget.h"
@@ -65,13 +66,33 @@ static bool sample_state_valid(const struct sgx535_fs_program *p)
     }
     return true;
 }
-/* Every program this file compiles is held to it. */
+static bool use_branch(const uint32_t *pair)
+{
+    return (pair[1] >> 27) == 31 && (pair[1] >> 20 & 3u) == 0 && (pair[1] >> 6 & 7u) == 1;
+}
+/* With per-pixel flow no word reads p0 behind a branch before the next TEST into it: whether an
+ * instance keeps it there is not known (fs_flow.c). */
+static bool predicates_beside_branches(const struct sgx535_fs_program *p)
+{
+    bool lost = false;
+    for (uint32_t k = 0; p->per_instance && k < p->instruction_count; k++) {
+        const uint32_t *w = &p->words[2u * k];
+        char text[160];
+        if (!sgx535_sim_text(w[0], w[1], text, sizeof(text)))
+            return false;
+        if (lost && (!strncmp(text, "p0 ", 3) || !strncmp(text, "!p0 ", 4)))
+            return false;
+        lost = (lost || use_branch(w)) && !sgx535_use_tests_p0(w);
+    }
+    return true;
+}
+/* Every program this file compiles is held to both. */
 static enum sgx535_fs_status compile_checked(const struct sgx535_fs_instruction *ir, uint32_t count,
                                              const struct sgx535_fs_key *key,
                                              struct sgx535_fs_program *out)
 {
     const enum sgx535_fs_status status = sgx535_fs_compile(ir, count, key, out);
-    CHECK(status != SGX535_FS_OK || sample_state_valid(out));
+    CHECK(status != SGX535_FS_OK || (sample_state_valid(out) && predicates_beside_branches(out)));
     return status;
 }
 #define sgx535_fs_compile compile_checked
@@ -1493,6 +1514,12 @@ static void fixed_programs(unsigned *seed)
     b->n = 0;
     add(b, I(.op = SGX535_FS_BREAK));
     CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_ARGUMENT);
+    /* a sampler that the key does not have */
+    b->n = 0;
+    x = add(b, I(.op = SGX535_FS_INPUT));
+    add(b, I(.op = SGX535_FS_TEX, .index = 60000, .dim = 2, .comp = SGX535_FS_TEX_LOD,
+             .src = {x, x, x}));
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) != SGX535_FS_OK);
     /* three coordinates, a LOD and a comparator: five sources of four */
     b->n = 0;
     add(b, I(.op = SGX535_FS_CONST));
@@ -3987,11 +4014,6 @@ static void constant_liveness(unsigned *seed)
     free(b);
 }
 
-static bool use_branch(const uint32_t *pair)
-{
-    return (pair[1] >> 27) == 31 && (pair[1] >> 20 & 3u) == 0 && (pair[1] >> 6 & 7u) == 1;
-}
-
 /* Two branches never share an instruction pair, in uniform and varying flow, at either parity
  * of the guard, and the program still computes. A discard links pcoeff before the body: where
  * two adjacent branches straddle a pair boundary in the body, the final words keep the body's
@@ -4154,8 +4176,9 @@ static void varying_nested_flow(unsigned *seed)
 
 /* Compares and a select after a nested varying loop and after an outer guard's ENDIF, on
  * varyings: the words up to the first post-loop TEST and the loop cap are the compare-free
- * twin's, no branch follows the last loop end, and every predicated move follows a TEST there
- * (one pixel's semantics; the host model runs the quad in lockstep). */
+ * twin's, no branch follows the last loop end, and every predicated move follows its TEST there
+ * within two words, the select's by the last compare within four, as that compare's own two moves
+ * come first (one pixel's semantics; the host model runs the quad in lockstep). */
 static void varying_post_loop_compare(unsigned *seed)
 {
     static struct sgx535_fs_program twin;
@@ -4227,7 +4250,7 @@ static void varying_post_loop_compare(unsigned *seed)
                     first = tests++ ? first : k;
                     tested = k;
                 } else if (!strncmp(text, "p0 ", 3))
-                    CHECK(tests && k - tested <= 4); /* a compare's two moves, then its select's */
+                    CHECK(tests && k - tested <= (tests == 4 ? 4u : 2u));
             }
             CHECK(end && tests == 4);
             CHECK(twin.instruction_count >= first &&
@@ -4278,9 +4301,9 @@ static void varying_outer_guard(unsigned *seed)
 }
 
 /* Blends and logic ops follow a loop with a per-pixel exit: the linked program writes what a
- * straight-line one writes that takes the loop's result from a varying, for any count of rounds (the
- * model takes per-pixel flow only where its four lanes agree: they hold one pixel). An alpha test,
- * a discard and a written depth refuse. */
+ * straight-line one writes that takes the loop's result from a varying, for any count of rounds
+ * (the model takes per-pixel flow only where its four lanes agree: they hold one pixel). An alpha
+ * test, a discard and a written depth refuse. */
 static void varying_epilogues(unsigned *seed)
 {
     struct builder *b = calloc(1, sizeof(*b));
@@ -5833,6 +5856,32 @@ static void held_condition(unsigned *seed)
     outputs(b, pick, add(b, I(.op = SGX535_FS_LOAD)), set, one);
     CHECK(run("held condition", b->ir, b->n, &key, 64, seed));
     CHECK(tests_of_p0() == 1);
+
+    /* an if's test serves a select in its arm, except with per-pixel flow */
+    unsigned tests = 0;
+    for (unsigned varying = 0; varying < 2; varying++) {
+        b->n = 0;
+        const uint16_t last = add(b, I(.op = SGX535_FS_UNIFORM, .index = 60)),
+                       half = constf(b, 0.5f), four = constf(b, 4.0f);
+        add(b, I(.op = SGX535_FS_STORE, .src = {constf(b, 0.0f)}));
+        add(b, I(.op = SGX535_FS_LOOP, .imm = varying));
+        const uint16_t i = add(b, I(.op = SGX535_FS_LOAD)), less = op2(b, SGX535_FS_SLT, i, last);
+        add(b, I(.op = SGX535_FS_IF, .src = {less}));
+        add(b, I(.op = SGX535_FS_STORE,
+                 .src = {add(b, I(.op = SGX535_FS_SEL,
+                                  .src = {less, op2(b, SGX535_FS_ADD, i, half), four}))}));
+        add(b, I(.op = SGX535_FS_ELSE));
+        add(b, I(.op = SGX535_FS_BREAK));
+        add(b, I(.op = SGX535_FS_ENDIF));
+        add(b, I(.op = SGX535_FS_ENDLOOP));
+        const uint16_t end = op2(b, SGX535_FS_MUL, add(b, I(.op = SGX535_FS_LOAD)), half);
+        outputs(b, end, end, end, end);
+        CHECK(run("held in an arm", b->ir, b->n, &key, 32, seed));
+        CHECK(body.per_instance == varying);
+        if (varying)
+            CHECK(tests_of_p0() == tests + 1u);
+        tests = tests_of_p0();
+    }
     free(b);
 }
 
@@ -6493,7 +6542,8 @@ static void local_refusals(void)
     outputs(b, x, x, x, x);
     CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED && body.reason &&
           !strcmp(body.reason, "local memory in a quad program"));
-    /* and a read at an explicit level whose texture words USE chooses, not one of a plain texture */
+    /* and a read at an explicit level whose texture words USE chooses, not one of a plain
+     * texture */
     for (unsigned chain = 0; chain < 2; chain++) {
         key.sampler[2] = (struct sgx535_fs_sampler){.linear = (uint8_t)chain,
                                                     .stride_mip_linear = (uint8_t)chain,
@@ -9147,7 +9197,8 @@ static void one_plane_linear_words(void)
     static const uint8_t results[] = {SGX535_FS_RESULT_U8X4, SGX535_FS_RESULT_U8,
                                       SGX535_FS_RESULT_U88,  SGX535_FS_RESULT_U16,
                                       SGX535_FS_RESULT_F32,  SGX535_FS_RESULT_D24S8};
-    /* per result class, the decoded form of U16X4's storage, the LOD-selecting form */
+    /* per result class, the decoded form of U16X4's storage, the LOD-selecting form; the last two
+     * decode sRGB in USE and end each channel in one predicated move */
     static const uint32_t golden[sizeof(results) + 2u] = {0x7a1a36eeu, 0x8e5a41ceu, 0xb31fe0eeu,
                                                           0xbbded1ceu, 0x8c7b0b6eu, 0x0788b3c1u,
                                                           0xe82f220cu, 0x6d8d8513u};
@@ -9701,8 +9752,8 @@ static void color_fractional_lod(void)
 }
 
 /* A read at an explicit LOD names its own state words (SGX535_FS_TEXTURE_EXPLICIT), one of the
- * quad's own level or with a bias the unit's: a program that reads a unit in all three ways has both
- * triples, each read its own. */
+ * quad's own level or with a bias the unit's: a program that reads a unit in all three ways has
+ * both triples, each read its own. */
 static void explicit_state_words(void)
 {
     static const uint8_t modes[] = {SGX535_FS_TEX_IMPLICIT, SGX535_FS_TEX_BIAS, SGX535_FS_TEX_LOD};
@@ -15922,8 +15973,8 @@ static void temps_spill(unsigned *seed)
 }
 
 /* A program that both spills and folds: R's product is made before 72 values that live at once and
- * read after them, so it moves to the local area, where no fold looks for it. Bit 1 of the key stays
- * G's uniform and does not become B's. */
+ * read after them, so it moves to the local area, where no fold looks for it. Bit 1 of the key
+ * stays G's uniform and does not become B's. */
 static void spill_beside_zero_uniform(unsigned *seed)
 {
     static const struct sgx535_fs_epilogue_key opaque = {.colormask = 15};
@@ -15986,142 +16037,163 @@ static void spill_beside_zero_uniform(unsigned *seed)
     free(b);
 }
 
+/* Several runs can share the suite: --part K/N is every Nth test from the Kth on, K from 0. A test
+ * has the same random numbers in each. */
+static unsigned part, parts = 1;
+static bool in_part(unsigned *seed)
+{
+    static unsigned at;
+    *seed = 1;
+    return at++ % parts == part;
+}
+#define RUN(test)                                                                                  \
+    do {                                                                                           \
+        if (in_part(&seed))                                                                        \
+            test;                                                                                  \
+    } while (0)
+
 int main(int argc, char **argv)
 {
-    long_fragment_branch();
-    witness_fallbacks();
-    alpha_one_leaves();
-    fbo3d_compile_sweep();
-    fbo3d_load_probe();
-    fbo3d_raw_load_probe();
-    fbo3d_compile_probe();
-    unsigned seed = 1;
+    unsigned seed;
     dump = argc == 2 && !strcmp(argv[1], "--dump");
-    fixed_programs(&seed);
-    random_programs(400, &seed);
-    texture_programs(&seed);
-    sample_lifetime(&seed);
-    iteration_limit(&seed);
-    loop_registers(&seed);
-    blend_color_high(&seed);
-    epilogue_tests(&seed);
-    keep_tag_masked_write();
-    fs_stencil_pt_off();
-    fs_stencil_pt_opaque(&seed);
-    fs_stencil_pt_blend(&seed);
-    fs_stencil_pt_logic(&seed);
-    fs_stencil_pt_quiet();
-    fs_stencil_pt_inert();
-    fs_stencil_pt_two_face();
-    unread_chains();
-    held_condition(&seed);
-    select_in_place(&seed);
-    coordinates_in_place(&seed);
-    constant_liveness(&seed);
-    constant_memory();
-    constant_memory_index();
-    unread_fetch();
-    local_memory_layout(&seed);
-    local_load_groups(&seed);
-    local_flow(&seed);
-    local_store_at_cap(&seed);
-    local_loop_cost(&seed);
-    local_after_sample(&seed);
-    local_unread();
-    local_refusals();
-    temps_spill(&seed);
-    spill_beside_zero_uniform(&seed);
-    srgb_in_use();
-    lod_select_in_use();
-    explicit_state_words();
-    stride_levels_in_use();
-    native_stride_single_level_in_flow();
-    stride_linear_mip_in_use();
-    container_in_use();
-    stride_trilinear_in_use();
-    dead_read_beside_chain();
-    depth_contract_cases();
-    color_fractional_lod();
-    color_lod_pressure();
-    color_lod_unaffected();
-    depth_levels_in_use();
-    depth_chain_shadow();
-    unpadded_reads_keep_words();
-    padded_cube_in_use();
-    padded_cube_base();
-    pot_chain_pressure();
-    pot_chain_unit_reads();
-    isolated_loop_program(&seed);
-    bounded_loops();
-    loop_budget();
-    nested_loop_cap();
-    render_family(&seed);
-    render_inside(&seed);
-    render_bytes(&seed);
-    bob_mean_words();
-    bob_band_taps();
-    bob_refusals();
-    video_family(&seed);
-    pack_reads_sources_first();
-    pack_keeps_pa0_sources();
-    sopwm_asat_alpha_one();
-    f32_edges();
-    pack_rounds_exact_product();
-    unpack_f16_nan_payload();
-    test_nan_unordered();
-    equality_of_infinities();
-    direct_read_keeps_skipinv();
-    quad_tail_skips_invalid();
-    color_word_rounding();
-    color_word_combine();
-    color_word_shapes();
-    color_word_random();
-    color_word_rounded();
+    if (argc > 1 && !dump &&
+        (argc != 3 || strcmp(argv[1], "--part") || sscanf(argv[2], "%u/%u", &part, &parts) != 2 ||
+         part >= parts)) {
+        fprintf(stderr, "usage: %s [--dump | --part K/N]\n", argv[0]);
+        return 2;
+    }
+    RUN(long_fragment_branch());
+    RUN(witness_fallbacks());
+    RUN(alpha_one_leaves());
+    RUN(fbo3d_compile_sweep());
+    RUN(fbo3d_load_probe());
+    RUN(fbo3d_raw_load_probe());
+    RUN(fbo3d_compile_probe());
+    RUN(fixed_programs(&seed));
+    RUN(random_programs(400, &seed));
+    RUN(texture_programs(&seed));
+    RUN(sample_lifetime(&seed));
+    RUN(iteration_limit(&seed));
+    RUN(loop_registers(&seed));
+    RUN(blend_color_high(&seed));
+    RUN(epilogue_tests(&seed));
+    RUN(keep_tag_masked_write());
+    RUN(fs_stencil_pt_off());
+    RUN(fs_stencil_pt_opaque(&seed));
+    RUN(fs_stencil_pt_blend(&seed));
+    RUN(fs_stencil_pt_logic(&seed));
+    RUN(fs_stencil_pt_quiet());
+    RUN(fs_stencil_pt_inert());
+    RUN(fs_stencil_pt_two_face());
+    RUN(unread_chains());
+    RUN(held_condition(&seed));
+    RUN(select_in_place(&seed));
+    RUN(coordinates_in_place(&seed));
+    RUN(constant_liveness(&seed));
+    RUN(constant_memory());
+    RUN(constant_memory_index());
+    RUN(unread_fetch());
+    RUN(local_memory_layout(&seed));
+    RUN(local_load_groups(&seed));
+    RUN(local_flow(&seed));
+    RUN(local_store_at_cap(&seed));
+    RUN(local_loop_cost(&seed));
+    RUN(local_after_sample(&seed));
+    RUN(local_unread());
+    RUN(local_refusals());
+    RUN(temps_spill(&seed));
+    RUN(spill_beside_zero_uniform(&seed));
+    RUN(srgb_in_use());
+    RUN(lod_select_in_use());
+    RUN(explicit_state_words());
+    RUN(stride_levels_in_use());
+    RUN(native_stride_single_level_in_flow());
+    RUN(stride_linear_mip_in_use());
+    RUN(container_in_use());
+    RUN(stride_trilinear_in_use());
+    RUN(dead_read_beside_chain());
+    RUN(depth_contract_cases());
+    RUN(color_fractional_lod());
+    RUN(color_lod_pressure());
+    RUN(color_lod_unaffected());
+    RUN(depth_levels_in_use());
+    RUN(depth_chain_shadow());
+    RUN(unpadded_reads_keep_words());
+    RUN(padded_cube_in_use());
+    RUN(padded_cube_base());
+    RUN(pot_chain_pressure());
+    RUN(pot_chain_unit_reads());
+    RUN(isolated_loop_program(&seed));
+    RUN(bounded_loops());
+    RUN(loop_budget());
+    RUN(nested_loop_cap());
+    RUN(render_family(&seed));
+    RUN(render_inside(&seed));
+    RUN(render_bytes(&seed));
+    RUN(bob_mean_words());
+    RUN(bob_band_taps());
+    RUN(bob_refusals());
+    RUN(video_family(&seed));
+    RUN(pack_reads_sources_first());
+    RUN(pack_keeps_pa0_sources());
+    RUN(sopwm_asat_alpha_one());
+    RUN(f32_edges());
+    RUN(pack_rounds_exact_product());
+    RUN(unpack_f16_nan_payload());
+    RUN(test_nan_unordered());
+    RUN(equality_of_infinities());
+    RUN(direct_read_keeps_skipinv());
+    RUN(quad_tail_skips_invalid());
+    RUN(color_word_rounding());
+    RUN(color_word_combine());
+    RUN(color_word_shapes());
+    RUN(color_word_random());
+    RUN(color_word_rounded());
     for (unsigned blend = 0; blend < BLENDS; blend++)
-        color_word_fog(blend);
+        RUN(color_word_fog(blend));
     for (unsigned blend = 0; blend < BLENDS; blend++)
-        color_word_fog_unclamped(blend);
-    color_word_f32_colour();
-    color_word_container();
-    color_word_statements();
-    color_word_alpha_test();
-    color_word_alpha_dead();
-    color_word_epilogues();
-    color_word_scene_load();
-    color_word_uniform();
-    color_word_scalar_uniform();
-    fold_candidates();
-    fold_fetches();
-    color_word_ff_programs();
-    packed_colour_issues();
-    pa_layouts();
-    flat_col0_f32();
-    color_word_refusals();
-    fdp_sums_the_repeat();
-    pack_four_bytes_alternate();
-    float_stride_levels();
-    float_stride_levels_bias();
-    float_linear_in_use();
-    one_plane_linear_words();
-    padded_volume_nearest(&seed);
-    padded_volume_linear(&seed);
-    padded_volume_mixed(&seed);
-    padded_volume_mip(&seed);
-    unit_filter_chain();
-    unit_clamp_bias();
-    volume_linear_in_use(&seed);
-    volume_linear_oracle(&seed);
-    texwrap_volume_rows(&seed);
-    zero_uniform_products();
-    random_products(&seed);
-    colour_matrix_of_0_and_1(&seed);
-    kernel_taps_of_0(&seed);
-    zero_uniform_fallback();
-    color_forms_anywhere();
-    color_matrix_f16();
+        RUN(color_word_fog_unclamped(blend));
+    RUN(color_word_f32_colour());
+    RUN(color_word_container());
+    RUN(color_word_statements());
+    RUN(color_word_alpha_test());
+    RUN(color_word_alpha_dead());
+    RUN(color_word_epilogues());
+    RUN(color_word_scene_load());
+    RUN(color_word_uniform());
+    RUN(color_word_scalar_uniform());
+    RUN(fold_candidates());
+    RUN(fold_fetches());
+    RUN(color_word_ff_programs());
+    RUN(packed_colour_issues());
+    RUN(pa_layouts());
+    RUN(flat_col0_f32());
+    RUN(color_word_refusals());
+    RUN(fdp_sums_the_repeat());
+    RUN(pack_four_bytes_alternate());
+    RUN(float_stride_levels());
+    RUN(float_stride_levels_bias());
+    RUN(float_linear_in_use());
+    RUN(one_plane_linear_words());
+    RUN(padded_volume_nearest(&seed));
+    RUN(padded_volume_linear(&seed));
+    RUN(padded_volume_mixed(&seed));
+    RUN(padded_volume_mip(&seed));
+    RUN(unit_filter_chain());
+    RUN(unit_clamp_bias());
+    RUN(volume_linear_in_use(&seed));
+    RUN(volume_linear_oracle(&seed));
+    RUN(texwrap_volume_rows(&seed));
+    RUN(zero_uniform_products());
+    RUN(random_products(&seed));
+    RUN(colour_matrix_of_0_and_1(&seed));
+    RUN(kernel_taps_of_0(&seed));
+    RUN(zero_uniform_fallback());
+    RUN(color_forms_anywhere());
+    RUN(color_matrix_f16());
     if (!dump) {
-        rounded_blend_terms();
-        blend_color_below_feedback();
+        RUN(rounded_blend_terms());
+        RUN(blend_color_below_feedback());
     }
     if (!dump)
         printf("fragment backend: %u programs (%u words), %u checks, %u failures\n", programs,

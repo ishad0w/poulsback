@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-// An index three times a uniform, whose arithmetic may wrap: the selects then reach every integer of
-// the struct, and the floats between them stay floats.
+// An index three times a uniform, whose arithmetic may wrap: the selects then reach every integer
+// of the struct, and the floats between them stay floats.
 struct Walk {
     int stride[16];
     float pace;

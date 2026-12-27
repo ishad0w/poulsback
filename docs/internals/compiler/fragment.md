@@ -383,7 +383,8 @@ A select, a discard and an `if` test their condition against zero into p0. A com
 leaves in p0 what its value would test as, so what reads that value next tests nothing: `held` in
 `struct emitter` names the value whose test p0 holds. Every word of the body goes through
 `emit_words`, which forgets it at each TEST into p0, whoever writes one (an sRGB decode, a border, a
-shadow compare, the loop cap), and `label_here` forgets it where another path joins.
+shadow compare, the loop cap), and `label_here` forgets it where another path joins. With per-pixel
+flow `branch` forgets it, too: whether each instance keeps p0 behind a branch is not known.
 
 A select whose one arm is a temporary that nothing reads later writes the other arm over it: one
 predicated move in place of two.

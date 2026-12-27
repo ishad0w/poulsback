@@ -1862,11 +1862,11 @@ static bool vertex_lod_cutoff(const struct pipe_sampler_state *s)
            s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
            s->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
 }
-/* Whether USE takes GL's lambda for a vertex read: under a bias, under a minimum LOD that leaves more
- * than one level or a fractional maximum inside the view, and for the cutoff pair under any clamp;
- * the words then have no bias or minimum LOD and name the whole view. A minimum LOD would move the
- * words' first level, from which the unit counts an explicit LOD. Not measured: whether a vertex
- * read's replace adds a word's bias. */
+/* Whether USE takes GL's lambda for a vertex read: under a bias, under a minimum LOD that leaves
+ * more than one level or a fractional maximum inside the view, and for the cutoff pair under any
+ * clamp; the words then have no bias or minimum LOD and name the whole view. A minimum LOD would
+ * move the words' first level, from which the unit counts an explicit LOD. Not measured: whether a
+ * vertex read's replace adds a word's bias. */
 static bool vertex_lod_use(const struct poulsback_sampler_binding *b)
 {
     const struct pipe_sampler_state *s = &b->sampler;

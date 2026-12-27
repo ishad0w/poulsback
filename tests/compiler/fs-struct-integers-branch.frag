@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-// The same with an indexed float array of the struct in a loop's condition, which makes every indexed
-// uniform selects.
+// The same with an indexed float array of the struct in a loop's condition, which makes every
+// indexed uniform selects.
 struct Cell {
     float before;
     int step[4];

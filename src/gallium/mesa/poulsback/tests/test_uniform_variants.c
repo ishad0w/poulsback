@@ -79,7 +79,7 @@ void __wrap_poulsback_metrics_loop_truncated(const char *name)
     __real_poulsback_metrics_loop_truncated(name);
 }
 /* the next program or variant is refused as it is made */
-static bool refuse;
+static const char *refuse;
 struct poulsback_fragment *__real_poulsback_fragment_create(const nir_shader *, const char **);
 struct poulsback_fragment *__wrap_poulsback_fragment_create(const nir_shader *, const char **);
 struct poulsback_fragment *__wrap_poulsback_fragment_create(const nir_shader *nir, const char **why)
@@ -87,8 +87,8 @@ struct poulsback_fragment *__wrap_poulsback_fragment_create(const nir_shader *ni
     count.made++;
     if (!refuse)
         return __real_poulsback_fragment_create(nir, why);
-    refuse = false;
-    *why = "the test";
+    *why = refuse;
+    refuse = NULL;
     return NULL;
 }
 struct poulsback_fragment *
@@ -494,7 +494,7 @@ static void first_value_refused(void)
         const GLuint name = program(chosen);
         GL(Finish)();
         count_reset();
-        refuse = true;
+        refuse = "the test";
         for (unsigned frame = 0; frame < 5; frame++) {
             frame_begin(place);
             if (frame)
@@ -515,6 +515,23 @@ static void first_value_refused(void)
         expect(place_name[place], 2, 0, 6, 0);
         end(st);
     }
+}
+/* A value whose variant fails for want of memory is tried again, and has it then: the refused
+ * program's value, which nothing else draws. */
+static void variant_without_memory(void)
+{
+    struct st_context *st = begin(NULL);
+    const GLuint name = program(slopes);
+    GL(Finish)();
+    count_reset();
+    refuse = "memory";
+    draw_value(name, 2);
+    CHECK(!refuse);
+    draw_value(name, 2);
+    draw_value(name, 2);
+    GL(Flush)();
+    expect("refused program", 2, 0, 1, 1);
+    end(st);
 }
 /* In each frame DECOYS values that never come again, each followed by the same steady one: the
  * program's first value gets a variant, and then only the steady one, in the second frame. With
@@ -751,9 +768,9 @@ static void one_value_more(void)
     expect("640 frames", 16 + (MORE_FRAMES - 1) / 64, 0, MORE_FRAMES - 2, MORE_FRAMES - 2);
     end(st);
 }
-/* The refused programs of a context share the compiles of a frame, beside the first of each: of 30 new
- * values in one frame 10 and 16 have their variants there and the others in the next, from which on
- * all draw. */
+/* The refused programs of a context share the compiles of a frame, beside the first of each: of 30
+ * new values in one frame 10 and 16 have their variants there and the others in the next, from
+ * which on all draw. */
 static void shared_frame(void)
 {
     enum { PROGRAMS = 10, VALUES = 3 };
@@ -777,8 +794,8 @@ static void shared_frame(void)
     end(st);
 }
 /* A program that no value saves: a value compiles once, however often it draws, and new ones as
- * the budget has it. Of many in one frame the first compiles and four more, as each of these counts as
- * four. Without a value to fold nothing compiles. */
+ * the budget has it. Of many in one frame the first compiles and four more, as each of these counts
+ * as four. Without a value to fold nothing compiles. */
 static const char no_value[] =
     "#version 120\n"
     "varying vec4 at;\n"
@@ -1056,6 +1073,8 @@ int main(void)
     loop_after_first_value();
     title = "a first value whose variant is refused";
     first_value_refused();
+    title = "a variant without memory";
+    variant_without_memory();
     title = "1000 frames";
     over_frames("a new value each", chosen, 1, 0, 1, false, 1, 1, 999, 0);
     over_frames("a new value each, every other time after another draw", chosen, 1, 0, 1, true, 1,

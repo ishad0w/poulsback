@@ -1265,6 +1265,10 @@ python3 -I -B tools/build-userspace.py --build-target host \
   --component vertex --component fs-backend --component use-encode
 ```
 
+`fs-backend` takes the longest. On a slow processor several runs can share it: `--part K/N` runs
+every Nth of its tests from the Kth on, K from 0, and the N runs together make the checks of a whole
+one.
+
 Their host results do not establish that an operation is connected to Mesa or
 has passed on the GPU. Use the [compiler](../internals/compiler/index.md) and
 [3D status](../hardware/3d.md#verification) boundaries when selecting device cases.

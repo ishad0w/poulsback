@@ -168,7 +168,8 @@ enum poulsback_metrics_compile {
 };
 void poulsback_metrics_compiled(enum poulsback_metrics_compile);
 /* A draw that runs its program because the uniform-value variant was over the compile budget or
- * refused, or because its value is new and not the program's first. */
+ * refused, or because its value is new and not the program's first. Where the program is refused,
+ * too, such a draw is skipped and counts as well. */
 void poulsback_metrics_fold_generic(void);
 uint64_t poulsback_metrics_clock(void);
 void poulsback_metrics_elapsed(enum poulsback_metrics_stage, uint64_t start);
