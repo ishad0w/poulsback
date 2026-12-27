@@ -619,7 +619,8 @@ Ordering and failure handling:
 - Resolve destruction waits for the final job, so this path currently serializes each
   completed slice batch.
 
-st's TexSubImage uploads into a volume take the CPU's copy instead
+`st`'s `TexSubImage` uploads take direct `texture_map` (`texture_transfer_modes = 0`), and direct
+`pipe->blit` uploads from a `PIPE_USAGE_STAGING` source into a volume take `cpu_copy` instead
 ([CPU routes](index.md#cpu-routes)).
 
 Other volume render formats, mipmapped volume borders, array layers and anisotropy

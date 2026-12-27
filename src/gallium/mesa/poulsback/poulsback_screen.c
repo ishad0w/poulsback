@@ -246,6 +246,11 @@ static void init_caps(struct pipe_screen *screen)
      * texture uploads, cutting frames that the context splits only at its own capacity limits. Not
      * measured with such a run. */
     c->max_texture_upload_memory_budget = 0;
+    /* UMA/TBDR: avoid st's blit-based TexSubImage/GetTexSubImage path, which allocates a staging
+     * BO and forces a full-target 3D util_blitter pass (with sampled background load) for every
+     * format-converting sub-rectangle upload (e.g. BGRA8 -> BGRX8 lightmap atlas updates). Direct
+     * texture_map writes in-place and uses staged_read() for large WC readbacks. */
+    c->texture_transfer_modes = 0;
     /* The loss reaches robust contexts as an unknown reset (poulsback_lost.h). The second cap
      * promises that a robust context's draws read inside their buffers or are skipped, and that
      * indexed reads are masked to their copies
