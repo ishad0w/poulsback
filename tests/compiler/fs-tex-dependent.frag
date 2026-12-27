@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
+
+// Two reads at computed coordinates, whose values stand side by side where they are made.
+// instructions-at-most 9
 uniform sampler2D s, t;
 varying vec4 v;
 void main()

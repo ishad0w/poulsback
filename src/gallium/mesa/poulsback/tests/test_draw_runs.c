@@ -4660,6 +4660,8 @@ static void fold_refused_draws(struct poulsback_context *c)
         (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
     c->vb[0].is_user_buffer = true;
     c->constant[1].data = (uint8_t *)cb, c->constant[1].bytes = sizeof(cb);
+    for (unsigned k = 4; k < 4 + 16 * 12; k++)
+        cb[k] = UINT32_C(0x3f000000); /* a factor of 0.0 would leave the texel unread */
 
     /* the program's own identity */
     reset(c);

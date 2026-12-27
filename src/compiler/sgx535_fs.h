@@ -340,9 +340,9 @@ struct sgx535_fs_key {
      * program drops the values only the alpha reads, and a colour with no byte form for its alpha
      * may take R's. */
     uint8_t alpha_dead;
-    /* Bit k: the k-th dword of sgx535_fs_zero_uniforms holds +0.0 in the draw's constant buffer, so
-     * its products may fold. */
-    uint16_t zero_uniforms;
+    /* Bit k: dword k of sgx535_fs_products holds +0.0, or 1.0, in the draw's constant buffer and
+     * the other factors are finite (sgx535_fs_product_bits), so its products may fold. */
+    uint32_t zero_uniforms, one_uniforms;
     /* 1: the draw's matrix passes sgx535_fs_color_matrix_f16, so COLOR0 may be computed in
      * F16x2. */
     uint8_t color_matrix_f16;
@@ -564,12 +564,29 @@ int32_t sgx535_fs_color_uniform(const struct sgx535_fs_instruction *, uint32_t c
 /* The varyings that COLOR0 reads through sums, products and clamps alone, each channel its own
  * component or the alpha: those whose bytes a byte form may take (key unorm). */
 uint16_t sgx535_fs_color_varyings(const struct sgx535_fs_instruction *, uint32_t count);
-/* The float uniform dwords whose +0.0 removes a product exactly, bit by bit those of key
- * zero_uniforms; returns their count
- * (docs/internals/compiler/fragment.md#zero-uniform-products). */
-#define SGX535_FS_ZERO_UNIFORMS 16u
-uint32_t sgx535_fs_zero_uniforms(const struct sgx535_fs_instruction *, uint32_t count,
-                                 uint16_t out[SGX535_FS_ZERO_UNIFORMS]);
+/* The float uniform dwords whose +0.0 or 1.0 removes a product or a sum: dword[k] is bit k of keys
+ * zero_uniforms and one_uniforms. That is exact where each BOUNDED dword is at most
+ * 2^SGX535_FS_BOUND_LOG2, each of UNITS reads a sgx535_fs_sampler_finite and the coordinates are
+ * finite (docs/internals/compiler/fragment.md#products-with-uniforms-of-0-and-1). */
+#define SGX535_FS_PRODUCT_UNIFORMS 32u
+#define SGX535_FS_BOUND_LOG2 16
+struct sgx535_fs_products {
+    uint16_t dword[SGX535_FS_PRODUCT_UNIFORMS], bounded[SGX535_FS_PRODUCT_UNIFORMS];
+    uint16_t units;
+    uint8_t count, bounded_count;
+};
+void sgx535_fs_products(const struct sgx535_fs_instruction *, uint32_t count,
+                        struct sgx535_fs_products *);
+/* The two keys for the DWORDS of CB0 (NULL: none); -0.0 and a dword past them do not count. */
+void sgx535_fs_product_bits(const struct sgx535_fs_products *, const void *cb0, uint32_t dwords,
+                            uint32_t *zero, uint32_t *one);
+/* Whether a read at finite coordinates gives finite values whatever the texels: integer storage
+ * without a border colour. At NaN or infinite ones, as behind a division by 0, a filter in USE
+ * gives NaN. */
+bool sgx535_fs_sampler_finite(const struct sgx535_fs_sampler *);
+/* OUT: the program under those keys, COUNT instructions as before. */
+void sgx535_fs_fold_products(const struct sgx535_fs_instruction *, uint32_t count, uint32_t zero,
+                             uint32_t one, struct sgx535_fs_instruction *out);
 /* COLOR0 as an affine map of at most three channels of 2D reads: rows 0-2 are R, G and B, row 3 a
  * constant alpha. term[r][k] multiplies channel k, or for k = 3 is the row's constant: a constant
  * buffer dword where bit 4 r + k of uniform is set, else F32 bits. False for any other form. */

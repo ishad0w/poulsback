@@ -1442,39 +1442,45 @@ static void check_capped_values()
 static void check_loop_trips()
 {
     static const char *const vertex = "void main() { gl_Position = gl_Vertex; }\n";
-    /* the bodies GLSL runs for the uniforms A and B, and the tops its loops pass */
+    /* the bodies GLSL runs for the uniforms A and B, the tops its loops pass, and how many of these
+     * come behind the last body */
     using Want = double (*)(double a, double b);
     static const struct {
         const char *fragment;
         bool known, integer;
         unsigned loops;
-        Want want, tops;
+        Want want, tops, idle;
     } cases[] = {
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) acc += 1.0; gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, true, 1, [](double a, double) { return a > 0 ? a : 0.0; },
-         [](double a, double) { return (a > 0 ? a : 0.0) + 1; }},
+         [](double a, double) { return (a > 0 ? a : 0.0) + 1; },
+         [](double, double) { return 1.0; }},
         {"uniform float u; uniform float v; void main() { float acc = 0.0; "
          "for (float i = 1.0; i < u; i += 2.0) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, false, 1, [](double a, double) { return a > 1.0 ? std::ceil((a - 1.0) / 2.0) : 0; },
-         [](double a, double) { return (a > 1.0 ? std::ceil((a - 1.0) / 2.0) : 0) + 1; }},
+         [](double a, double) { return (a > 1.0 ? std::ceil((a - 1.0) / 2.0) : 0) + 1; },
+         [](double, double) { return 1.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < 300; i++) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
-         true, true, 1, [](double, double) { return 300.0; }, [](double, double) { return 301.0; }},
+         true, true, 1, [](double, double) { return 300.0; }, [](double, double) { return 301.0; },
+         [](double, double) { return 1.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) { acc += 1000.0; for (int j = 0; j < v; j++) acc += 1.0; } "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, true, 2,
          [](double a, double b) { return a > 0 ? a * (1000.0 + (b > 0 ? b : 0.0)) : 0.0; },
-         [](double a, double b) { return a > 0 ? a + 1 + a * ((b > 0 ? b : 0.0) + 1) : 1.0; }},
+         [](double a, double b) { return a > 0 ? a + 1 + a * ((b > 0 ? b : 0.0) + 1) : 1.0; },
+         [](double a, double) { return a > 0 ? 2.0 : 1.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) acc += 1.0; for (int j = 10; j > v; j--) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, true, 2,
          [](double a, double b) { return (a > 0 ? a : 0.0) + (b < 10 ? 10 - b : 0.0); },
-         [](double a, double b) { return (a > 0 ? a : 0.0) + (b < 10 ? 10 - b : 0.0) + 2; }},
+         [](double a, double b) { return (a > 0 ? a : 0.0) + (b < 10 ? 10 - b : 0.0) + 2; },
+         [](double, double b) { return b < 10 ? 1.0 : 2.0; }},
         {"uniform float u; uniform float v; void main() { float acc = 0.0; float x = 1.0; "
          "while (x < u) { x *= 2.0; acc += 1.0; } gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          false, false, 1,
@@ -1489,7 +1495,8 @@ static void check_loop_trips()
              for (double x = 1.0; x < a; x *= 2.0)
                  n++;
              return n;
-         }},
+         },
+         [](double, double) { return 1.0; }},
     };
     static const uint64_t draws[] = {4u, 1024u * 600u, 1280u * 800u, 4096u * 4096u};
     static const int values[] = {0, 1, 2, 5, 13, 20, 21, 22, 23, 28, 29, 30, 31, 63, 64, 65, 120};
@@ -1527,13 +1534,15 @@ static void check_loop_trips()
                     const float got = loop_bodies(ir, body, textures, uniform, pixels);
                     const bool reported = sgx535_loop_truncated(&ir.trips, cap, uniform, 2);
                     /* The known bound reports before the draw, the witness after it: whenever the
-                     * cap ends a loop. At the last top that costs nothing here, where each loop's
-                     * first statement ends it; a cap of 0 (N' K past the budget) runs no body. */
+                     * cap ends a loop. Behind the last body that costs nothing here, where each
+                     * loop's first statement ends it; a cap of 0 (N' K past the budget) runs no
+                     * body. */
                     const double tops = k.tops(a, b);
                     const bool cut = tops > cap;
                     if (cut != (k.known ? reported : witness_word != 0) ||
                         (k.known && witness_word) ||
-                        (got == want) != (!want || tops <= cap + 1.0) || (!cap && got != 0.0f)) {
+                        (got == want) != (!want || tops <= cap + k.idle(a, b)) ||
+                        (!cap && got != 0.0f)) {
                         std::fprintf(stderr,
                                      "%s: u %d v %d, %llu pixels, K %u, cap %u: ran %g of %g, "
                                      "reported %d, witness %08x\n",

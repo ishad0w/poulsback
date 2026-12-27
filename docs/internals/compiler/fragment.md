@@ -59,8 +59,8 @@ Its epilogue may blend and take a logic op: these words follow the loops and use
 alpha test, a discard and a written depth, which hand a pixel's verdict back to the ISP, are
 refused, and so is a blend or a logic op in a draw that writes stencil.
 
-Compares and selects are admitted inside its loops and after them; each
-re-tests p0 directly before its predicated move. Hypothesis: a predicate after
+Compares and selects are admitted inside its loops and after them; p0 never
+holds a [test](#conditions) across a loop's end. Hypothesis: a predicate after
 a per-pixel loop behaves per pixel when the pixels of a quad leave the loop at
 different iterations; the host model proves one pixel's semantics only.
 
@@ -300,7 +300,13 @@ more form is tried:
   ([invalid instances](#invalid-instances));
 - a read in a per-pixel loop: the loop [unrolled](#unrolling-a-refused-per-pixel-loop).
 
-If that is refused too, the first reason stands.
+A read in a branch condition that is refused there too has a last form, with Mesa's global code
+motion. What several arms compute is then computed once, in front of them, so a loop whose every
+return repeats the same arithmetic can get short enough to unroll, and its indexes become constants
+([fs-uniform-index-stops.frag](../../../tests/compiler/fs-uniform-index-stops.frag)). Other programs
+do without it: it can make a loop longer, as it copies the values a loop ends with.
+
+If the last form is refused too, the first reason stands.
 
 Selects hold the whole array in registers. When the adapter takes them and the backend refuses the
 program (temporaries, code size), or a later step does, it is adapted again without them, and the
@@ -323,8 +329,20 @@ range; this is not general integer arithmetic.
 
 ### Emission
 
-This section describes register allocation, the loop count, comparison
+This section describes dead values, register allocation, the loop count, comparison
 forms, texture waits and derivatives in emitted code.
+
+#### Dead values
+
+A value that nothing reads, or that only such values read, becomes a constant before anything is
+decided about the program (`analyse` in `fs_emit.c`), texture reads and gradients included. It costs
+no instruction, temporary or SA word, its varying no iteration, and it keeps no program from
+`.skipinv`. Mesa removes dead code from the NIR, but the driver also changes the IR behind it: a
+coordinate that moves to the vertex stage leaves its product here, [key `alpha_dead`](#dead-alpha)
+the alpha's values, and a [product with a uniform of 0](#products-with-uniforms-of-0-and-1) its other
+factor, which may be a texture read.
+
+How to check: `unread_chains` in `test_sgx535_fs.c`.
 
 #### Registers and loops
 
@@ -359,10 +377,24 @@ These keep the plain difference:
   form.
 - `>=`: `inf >= inf` is false.
 
+#### Conditions
+
+A select, a discard and an `if` test their condition against zero into p0. A compare's own test
+leaves in p0 what its value would test as, so what reads that value next tests nothing: `held` in
+`struct emitter` names the value whose test p0 holds. Every word of the body goes through
+`emit_words`, which forgets it at each TEST into p0, whoever writes one (an sRGB decode, a border, a
+shadow compare, the loop cap), and `label_here` forgets it where another path joins.
+
+A select whose one arm is a temporary that nothing reads later writes the other arm over it: one
+predicated move in place of two.
+
+How to check: `held_condition` and `select_in_place` in `test_sgx535_fs.c`,
+[fs-select-held.frag](../../../tests/compiler/fs-select-held.frag).
+
 #### Texture reads and derivatives
 
 Texture reads issue `smp` and `wdf` before first use. A read without a
-lane, as under [key `alpha_dead`](#dead-alpha), is not issued: its result
+lane is a [dead value](#dead-values) and must not be issued: its result
 register would be free at once and nothing would wait for the texel,
 which could land in the register's next value.
 
@@ -376,6 +408,17 @@ to issue the USE makes some of these reads (`assign_reads` in `fs_emit.c`) until
 so no draw is refused for its iterations. First go reads of a varying that the USE reads
 already, then those of the varying with the most reads. Reads of an sRGB unit go last:
 the USE would have to decode them, or has no form for them and the draw would be skipped.
+
+The other reads take their coordinates from neighbouring registers. Where the shader computes the two
+of a 2D read that needs no wrap or container arithmetic, `pair_coordinates` makes the values side by
+side at once: the first of them keeps a temporary for the other (`value_temp`), and the read copies
+nothing. A value has one neighbour, its first read's, and the two may lie at most 24 IR instructions
+apart, since the kept temporary is unused between them. A program that runs out of temporaries is
+compiled again without such pairs before anything else is given up. Any other read copies its
+coordinates into temporaries of its own; REPEAT and MIRRORED in USE make theirs from the value itself.
+
+How to check: `coordinates_in_place` in `test_sgx535_fs.c`,
+[fs-tex-dependent.frag](../../../tests/compiler/fs-tex-dependent.frag).
 
 A visibility test's ZABS needs an iteration too. A program that discards keeps one free. For an
 alpha test on a program that fills all twelve, the driver takes a second
@@ -896,9 +939,8 @@ too where the body and its colour (`sgx535_fs_color_instructions`) have fewer
 instructions. For example, a texel x lightmap whose alpha is the current colour's takes one `sop2`
 in place of two.
 
-Under key `alpha_dead` the backend turns those values into dead constants and the alpha into 1.0
-before it analyses the program (`drop_alpha` in `fs_emit.c`): no code, temporary or constant for
-them.
+Under key `alpha_dead` the backend turns the alpha into 1.0 before it analyses the program
+(`drop_alpha` in `fs_emit.c`), which leaves those values [dead](#dead-values).
 
 An X8 target's X byte then holds that 1.0 or R's term, as it holds any value after a clear. No
 reader takes it for an alpha: the epilogue blends with a destination alpha of one
@@ -1300,35 +1342,64 @@ A density of +0.0 removes the fog, its `exp2` and its varying, as NIR's fast
 math makes `x * 0` zero. The draw's side is in
 [graphics](../mesa/draw-state.md#uniform-value-variants).
 
-### Zero-uniform products
+### Products with uniforms of 0 and 1
 
-Unlike those variants, this fold is exact.
+A uniform that holds +0.0 or 1.0 leaves arithmetic without effect: a colour matrix that is the
+identity, or exchanges red and blue. A draw finds it by itself, and the fold stores the same bytes
+as the whole program where the program's inputs are finite. At a coordinate that is NaN or infinite,
+as behind a division by 0, a filter in USE gives a NaN, whose product with 0 the whole program
+stores as 0 and the folded one leaves out.
 
-`sgx535_fs_zero_uniforms` names at most 16 float uniform dwords of a
-program without control flow that multiply, in a MUL or a MAD with an
-unmodified addend, a texel channel or a finite constant, where every use
-of the result reaches COLOR0 only through MOV, ADD, MUL, MAD, MIN, MAX
-and a SEL's values.
+`sgx535_fs_products` names at most 32 float uniform dwords of a program without control flow that
+multiply, in a MUL or a MAD, a finite factor, or that a sum adds to such a product. Every use of the
+result reaches COLOR0 only through MOV, ADD, MUL, MAD, MIN, MAX and a SEL's values. A finite factor
+is a constant, a texel channel, or products and sums of those with uniforms (`bound`). A dword that
+multiplies in several places counts where one of the products is a term of a sum, as a tap of a
+blur's kernel is. Else it is not named: that is an opacity or a brightness, which passes 0 and 1
+while it changes, and each time would ask for a program of its own.
 
-A draw sets key `zero_uniforms` bit k where dword k holds +0.0 (bits 0;
-not -0.0, not NaN), keyed in the body cache and the last-draw check
-beside `unorm_uniform`.
+A draw sets bit k of the key `zero_uniforms` where dword k holds +0.0 and of `one_uniforms` where it
+holds 1.0 (by its bits: not -0.0, not NaN). It sets none (`sgx535_fs_product_bits`,
+`sgx535_fs_sampler_finite`) where
 
-Under it `fold_zero_uniforms`, once and on the program as written (one
-that [spills](#temporaries-by-spill) has other products):
+- a uniform in a finite factor passes 2^16 or is NaN, or
+- a texture in one stores floats or is read with a border colour.
 
-- drops each such MAD for its addend;
-- makes each such MUL +0.0 when the texel channel is a U8X4, U8, U88,
-  U16 or U16X4 read without a border colour.
+Under the keys `sgx535_fs_fold_products`, once and on the program as written (one that
+[spills](#temporaries-by-spill) has other products), writes the constants in place of those reads and drops a
+product with 0, a factor of 1 in a product alone and a term of 0. A finite value times +0.0 is a
+zero, so the folded values differ at most in a zero's sign or a NaN's payload, which those uses pass
+on as such and COLOR0's byte pack removes (+-0.0 and every NaN pack to 0). A 1.0 before a sum stays
+in its MAD, which costs what the ADD would.
 
-A finite value times +0.0 is a zero, so the folded values differ at most
-in a zero's sign or a NaN's payload, which those uses pass on as such
-and COLOR0's byte pack removes (+-0.0 and every NaN pack to 0).
+`sgx535_fs_compile` keeps the folded program only when it links no longer and no wider than the
+unfolded one for a plain colour write.
 
-`sgx535_fs_compile` keeps the folded program only when it links no
-longer and no wider than the unfolded one for a plain colour write. A
-fold can cost a colour form: texel x a uniform colour is one byte
-instruction; with a +0.0 channel it would be F32 code and its pack, 4 to 8.
+#### Reductions
+
+Two of the draw's checks look at the program's shape: the [F16x2 matrix](#f16x2-colour-matrix) and an
+alpha that is 1.0, which needs no blend. Behind a matrix that a fold removes they find more, so
+`poulsback_fragment.c` keeps them for each form of the program (`struct reduction`): the whole one,
+and one for each pair of keys a draw asked for. A texel through an identity and an opacity is one
+instruction then, and two planes of video through their own matrix and an identity take the F16x2
+form.
+
+A program has at most three such pairs in its life, the first three its draws ask for, and the whole
+program as the fourth form (`REDUCTIONS`), as many as it keeps bodies. A draw with another pair takes
+the kept one that folds the most of what it may fold, else the whole program. So uniforms that change
+from draw to draw alone cost a program three compiles more, and then no more. Each pair needs a body
+for every other part of the body's key that changes, as a texture's form: where more than four bodies
+take turns, they replace each other and compile again.
+
+1.0 counts for less in two places, which saves a pair:
+
+- a uniform colour in [0, 1] that may enter in bytes takes one instruction whatever it holds, and
+  fades pass 1.0;
+- a matrix that the whole program computes in F16x2 needs its coefficients of 1.0.
+
+How to check: `zero_uniform_products`, `random_products`, `colour_matrix_of_0_and_1` and
+`kernel_taps_of_0` in `test_sgx535_fs.c`, `colour_matrix_turns` and `uniform_colour_turns` in
+`test_blitter_fs.c`.
 
 ### F16x2 colour matrix
 
@@ -1344,7 +1415,7 @@ coefficient and constant a float uniform or a finite literal.
 
 A draw sets key `color_matrix_f16` where `sgx535_fs_color_matrix_f16`
 accepts the matrix with its constant buffer, keyed in the body cache and
-the last-draw check beside `zero_uniforms`.
+the last-draw check.
 
 #### Error bound
 

@@ -911,9 +911,9 @@ static void dither_alpha_dead(void)
 }
 
 /* A texel x a uniform colour drawn in four colours in turn on an RGB8 target, one without a +0.0
- * channel and three with one: four bodies (sgx535_fs_key zero_uniforms), as many as the cache holds.
- * All are compiled in the first frame and none after it: the form without the alpha that each was
- * compared with pushes none of them out. */
+ * channel and three with one: four bodies (struct reduction), as many as the cache holds, and none
+ * for the red that is 1.0 in three of them. All are compiled in the first frame and none after it:
+ * the form without the alpha that each was compared with pushes none of them out. */
 static void uniform_colour_turns(void)
 {
     struct poulsback_fragment *f = cache_program(CACHE_UNIFORM);
@@ -1021,6 +1021,124 @@ static void dead_read_before_chain(void)
         }
         poulsback_fragment_destroy(f);
     }
+}
+
+/* A page's pass, a texel through a mat4 at dwords 4 to 19 and an opacity at 20, both uniform. */
+static struct poulsback_fragment *matrix_pass(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "matrix pass");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *uv = nir_load_interpolated_input(
+        &b, 2, 32, bary, zero, .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_TEX0, .num_slots = 1});
+    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+    tex->op = nir_texop_tex;
+    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    tex->coord_components = 2;
+    tex->dest_type = nir_type_float32;
+    tex->texture_index = tex->sampler_index = 0;
+    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+    nir_def_init(&tex->instr, &tex->def, 4, 32);
+    nir_builder_instr_insert(&b, &tex->instr);
+    nir_def *sum = NULL;
+    for (unsigned c = 0; c < 4; c++) {
+        nir_def *column = nir_load_uniform(&b, 4, 32, zero, .base = (int)(4u + 4u * c), .range = 4,
+                                           .dest_type = nir_type_float32);
+        nir_def *term = nir_fmul(&b, column, nir_channel(&b, &tex->def, c));
+        sum = c ? nir_fadd(&b, sum, term) : term;
+    }
+    nir_def *out = nir_fmul(
+        &b, sum,
+        nir_load_uniform(&b, 1, 32, zero, .base = 20, .range = 1, .dest_type = nir_type_float32));
+    nir_store_output(&b, out, zero, .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "matrix pass");
+    const char *why = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &why);
+    ralloc_free(b.shader);
+    CHECK(f && !why);
+    return f;
+}
+/* Draws F's pass with the 0s and 1s in ONES (bit 4 c + r: 1.0) but for one of 0.5 at HALF (16:
+ * none). Its instructions, and its pixel. */
+static uint32_t matrix_draw(struct poulsback_fragment *f, unsigned ones, unsigned half,
+                            float opacity, uint32_t *pixel)
+{
+    float cb[24] = {0}, unused[8];
+    struct poulsback_fragment_texture t;
+    struct poulsback_fragment_state s;
+    const char *why = NULL;
+    bool discarded = true;
+    cache_state(CHANGES, unused, &t, &s);
+    s.cb0 = cb, s.bytes = sizeof(cb);
+    for (unsigned k = 0; k < 16; k++)
+        cb[4u + k] = k == half ? 0.5f : (float)(ones >> k & 1u);
+    cb[20] = opacity;
+    const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &s, &why);
+    CHECK(bound && !why && swap_pixel(bound, pixel, &discarded) && !discarded);
+    return bound ? bound->instruction_count : 0;
+}
+/* The compiles that draws of many uniform values cost one program (struct reduction). Every pixel
+ * is within a step of the one a new program draws. */
+static void colour_matrix_turns(void)
+{
+    enum { IDENTITY = 0x8421, RED_BLUE = 0x8124, FADE = 65, OTHERS = 96 };
+    static uint32_t pixel[2][OTHERS];
+    uint64_t start[2], first[2], last[2];
+    uint32_t most[2] = {0}, fresh;
+    /* two layers of a page, each with its matrix, fade in and out: the opacity passes 0 and 1 */
+    struct poulsback_fragment *f = matrix_pass(), *n;
+    compile_counts(start);
+    for (unsigned k = 0; k < FADE; k++) {
+        for (unsigned m = 0; m < 2; m++) {
+            const uint32_t count = matrix_draw(f, m ? RED_BLUE : IDENTITY, 16,
+                                               (float)(k > 32 ? 64 - k : k) / 32.0f, &pixel[m][k]);
+            most[m] = count > most[m] ? count : most[m];
+        }
+        if (!k)
+            compile_counts(first);
+    }
+    compile_counts(last);
+    poulsback_fragment_destroy(f);
+    for (unsigned k = 0; k < 2 * FADE; k++) {
+        n = matrix_pass();
+        matrix_draw(n, k & 1u ? RED_BLUE : IDENTITY, 16,
+                    (float)(k / 2 > 32 ? 64 - k / 2 : k / 2) / 32.0f, &fresh);
+        poulsback_fragment_destroy(n);
+        CHECK(fresh == pixel[k & 1u][k / 2]);
+    }
+    CHECK(most[0] == 1u && most[1] <= 10u && first[0] > start[0] && last[0] == first[0]);
+    printf("colour matrix in turns: %u and %u instructions, %u compiles in the first frame of a "
+           "fade and %u after it\n",
+           most[0], most[1], (unsigned)(first[0] - start[0]), (unsigned)(last[0] - first[0]));
+
+    /* a matrix that is another one in every draw */
+    f = matrix_pass();
+    compile_counts(start);
+    for (unsigned round = 0; round < 2; round++) {
+        for (unsigned k = 0; k < OTHERS; k++)
+            matrix_draw(f, k * 40503u & 0xffffu, k % 17u, 0.75f, &pixel[round][k]);
+        compile_counts(round ? last : first);
+    }
+    compile_counts_end();
+    poulsback_fragment_destroy(f);
+    /* the whole program and three reductions */
+    CHECK(first[0] - start[0] <= 4u && last[0] == first[0]);
+    for (unsigned k = 0; k < OTHERS; k++) {
+        n = matrix_pass();
+        matrix_draw(n, k * 40503u & 0xffffu, k % 17u, 0.75f, &fresh);
+        poulsback_fragment_destroy(n);
+        for (unsigned c = 0; c < 32; c += 8) {
+            const int d = (int)(pixel[0][k] >> c & 0xffu) - (int)(fresh >> c & 0xffu);
+            CHECK(d >= -1 && d <= 1);
+        }
+        CHECK(pixel[0][k] == pixel[1][k]);
+    }
+    printf("colour matrix, new in every draw: %u compiles for %u draws, %u for them again\n",
+           (unsigned)(first[0] - start[0]), OTHERS, (unsigned)(last[0] - first[0]));
 }
 
 static void fragment_cache_one_change(void)
@@ -12329,6 +12447,7 @@ int main(void)
     dither_alpha_dead();
     uniform_colour_turns();
     dead_read_before_chain();
+    colour_matrix_turns();
     rg8_swap();
     packed_col0_draws();
     byte_attribute_draws();

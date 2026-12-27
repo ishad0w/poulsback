@@ -535,7 +535,12 @@ enum {
      * (docs/internals/compiler/fragment.md#invalid-instances). */
     FETCH_INVALID = 32,
     /* Not for a program: its IR only names the fold candidates (sgx535_fs_nir_fold_candidates). */
-    SURVEY = 64
+    SURVEY = 64,
+    /* Global code motion: what several arms compute is computed once, which can make a loop short
+     * enough to unroll and so the indexes in its conditions constant. It also copies the values a
+     * loop ends with, so only a program the other forms refuse takes it
+     * (docs/internals/compiler/fragment.md#indexed-uniform-reads). */
+    CODE_MOTION = 128
 };
 
 struct adapter {
@@ -552,6 +557,7 @@ struct adapter {
     } local_memo;
     bool fetch_invalid;
     bool survey; /* per-pixel flow is taken as uniform flow is */
+    bool code_motion;
     struct sgx535_fs_nir *out;
     struct ref *def; /* [index * 4 + component] */
     unsigned defs;
@@ -1064,6 +1070,10 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
     NIR_PASS(_, s, nir_lower_load_const_to_scalar);
     unroll_one_body_loops(s);
     optimize(s, preserve_loops);
+    if (a->code_motion) {
+        NIR_PASS(_, s, nir_opt_gcm, true);
+        optimize(s, preserve_loops);
+    }
     if (a->out->memory_words) {
         bool literals = false;
         NIR_PASS(literals, s, nir_shader_intrinsics_pass, memory_literal, nir_metadata_control_flow,
@@ -2166,6 +2176,7 @@ static enum sgx535_fs_status adapt(const nir_shader *source, struct sgx535_fs_ni
                         .bounded_loops = selects & BOUNDED_LOOPS,
                         .fetch_invalid = selects & (FETCH_INVALID | SURVEY),
                         .survey = selects & SURVEY,
+                        .code_motion = selects & CODE_MOTION,
                         .budget = budget};
     nir_shader *s;
     nir_function_impl *impl;
@@ -2493,6 +2504,10 @@ static enum sgx535_fs_status first_form(const nir_shader *source, bool arrays, b
     if (status == SGX535_FS_ERR_UNSUPPORTED && fetch_invalid_reason(out->reason) &&
         retry(source, FETCH_INVALID, RETRY_COMPILES, out, &status))
         selects = FETCH_INVALID;
+    if (status == SGX535_FS_ERR_UNSUPPORTED &&
+        !strcmp(out->reason, "indexed uniform in a branch condition") &&
+        retry(source, CODE_MOTION, RETRY_COMPILES, out, &status))
+        selects = CODE_MOTION;
     if (has_indirect_array(source) && arrays_exhausted(out, status) &&
         retry(source, selects | ARRAY_SELECTS, RETRY_ARRAYS_FIT, out, &status))
         selects |= ARRAY_SELECTS;
