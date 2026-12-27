@@ -1247,6 +1247,15 @@ a uniform bound the bound is a candidate, `k` is not, and the variant, unrolled,
 Any other indexed read names none: an index that changes with each object would only take variants
 from the discards and the fog, as every candidate is part of one key.
 
+A program that the adapter or the derivative check refuses has no IR to read them from.
+`sgx535_fs_nir_fold_candidates` makes one for this alone: the adapter runs once more, takes per-pixel
+branches and loops and the fetches in their conditions as if they had a form, and stops at the first
+construct that has none in this mode either. The candidates are the ints and bools among those of the
+IR up to there. A float is none here: a gradient's transform and stops fill all eight places before
+the loop's bound comes, and each pattern of zeros among them would need its own variant. None are
+found where the refusal comes before any IR, as for an integer operation without a form. An index
+into an array of samplers is no candidate itself; the bound of a loop that counts it is.
+
 A draw keys a variant on their values:
 
 | Type | Keyed on |
@@ -1614,7 +1623,9 @@ the narrower set of programs and state they accept.
 (`create_fs`) builds the backend program from the NIR.
 
 The backend is the only fragment compiler: a program it refuses is a refused
-shader object, and its draws are skipped with the refusal named and counted.
+shader object. Its draws run a
+[variant for their uniform values](../mesa/draw-state.md#programs-refused-at-their-creation) where
+these give one that compiles; the others are skipped with the refusal named and counted.
 
 A linked GLSL program's compile (st sets `report_compile_error`) gets no object
 instead when the refusal is a resource limit (`poulsback_link_limit`: the
@@ -1625,10 +1636,9 @@ reason) fails the link, and the context stays usable. GL 2.1 §2.15.2 and GLSL E
 
 Any other refusal, a construct or form the GPU path does not take (an indexed
 uniform in a branch condition, derivatives it cannot place, an unsupported input
-or operation), links: the program is a refused shader object whose draws are
-skipped and named, as without the flag. An application may treat a failed link
-as fatal (glamor's `glamor_link_glsl_prog` ends the X server): only the draws
-are lost.
+or operation), links: the program is a refused shader object, as without the
+flag. An application may treat a failed link as fatal (glamor's
+`glamor_link_glsl_prog` ends the X server): only the draws are lost.
 
 Without a message (no memory for it) the refused object is made as without the
 flag.

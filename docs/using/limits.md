@@ -110,12 +110,15 @@ colour mask or a stencil that writes, and on a target other than 32-bit BGRA or 
 [compiler's guide](../internals/compiler/fragment.md#native-derivatives) lists what the program
 itself may hold.
 
-Under glamor (Xorg's modesetting driver and Xwayland), gradients with more than six colour stops are
+Under glamor (Xorg's modesetting driver and Xwayland), gradients with more than 15 colour stops are
 not drawn: the program links, but its draws are skipped and named (indexed uniform in a branch
-condition).
+condition). Those with 7 to 15 draw by a
+[variant for their number of stops](../internals/mesa/draw-state.md#programs-refused-at-their-creation);
+more than eight different combinations of their number, direction and repeat that come back in turn
+leave some of them out, as described below for pies.
 
-The same happens to a fragment program that indexes an array of samplers with a uniform: its draws
-are skipped and named (`texture source`). A constant index draws.
+A fragment program that indexes an array of samplers with a uniform is skipped and named as well
+(`texture source`). A constant index draws, and so does the counter of a loop to a uniform bound.
 
 An application that links a GLSL program after `glTransformFeedbackVaryings`, although the driver
 does not offer transform feedback, loses its GL context for good: the link succeeds, but nothing is
@@ -126,9 +129,23 @@ it are skipped. The same holds for a 32-bit RGB one of up to 2048 pixels a side 
 longer than its width needs (padded to 32 pixels)
 ([plain 2D images](../internals/mesa/resources.md#plain-2d-images)).
 
-KDE Plasma's pie charts (KQuickCharts) take a derivative inside a loop, which the GPU path does not
-run: the ring that counts down at a notification's close button and the pies of the system monitor
-are not drawn (`derivatives`). The rest of the desktop is.
+KDE Plasma's pie charts (KQuickCharts) take a derivative inside a loop over their segments, which
+the GPU path runs only unrolled, in a variant for the number of segments: pies of up to 16 segments
+draw, those of more are skipped and named (`code size`, or `derivatives` where the loop does not
+unroll). A pie costs 103 instructions a pixel for each segment, 105 with rounded ends, and 120 to
+130 beside them.
+
+Such a variant is made when its combination of values is first drawn, within a
+[budget](../internals/mesa/draw-state.md#programs-refused-at-their-creation), and a draw that comes
+when the budget is spent is skipped. An application that draws every frame shows the picture later;
+one that draws it once only never does:
+
+- More than 16 new combinations in one frame, in all programs of this kind together and beside the
+  first of each: those after the 16th are missing in that frame. One that cannot be drawn at all
+  counts as four.
+- More than eight combinations of one program that come back in turn, in one frame or over several:
+  after 16 compiles the program has one more every 64 frames, and until then draws only the eight
+  that it keeps.
 
 A browser that clips a moving layer to boxes with round corners runs about 200 instructions a pixel
 for each box around the layer, in the variant made for that number of boxes. With one box such a

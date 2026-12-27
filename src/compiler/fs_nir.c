@@ -533,7 +533,9 @@ enum {
     /* Fetches where the quad's invalid pixels run. The backend then runs the whole program there,
      * without .skipinv, so only a program the other forms refuse takes it
      * (docs/internals/compiler/fragment.md#invalid-instances). */
-    FETCH_INVALID = 32
+    FETCH_INVALID = 32,
+    /* Not for a program: its IR only names the fold candidates (sgx535_fs_nir_fold_candidates). */
+    SURVEY = 64
 };
 
 struct adapter {
@@ -549,6 +551,7 @@ struct adapter {
         bool set;
     } local_memo;
     bool fetch_invalid;
+    bool survey; /* per-pixel flow is taken as uniform flow is */
     struct sgx535_fs_nir *out;
     struct ref *def; /* [index * 4 + component] */
     unsigned defs;
@@ -1976,7 +1979,7 @@ static bool cf_list(struct adapter *a, struct exec_list *list)
             nir_if *nif = nir_cf_node_as_if(node);
             struct ref cond;
             uint32_t mark;
-            if (nir_src_is_divergent(&nif->condition) &&
+            if (nir_src_is_divergent(&nif->condition) && !a->survey &&
                 !(a->varying_flow && (enclosing_loop(node) || nif == a->outer_guard)))
                 return refuse(a, "per-pixel branch (not yet qualified on the device)");
             cond = get(a, nif->condition.ssa, 0);
@@ -1997,7 +2000,7 @@ static bool cf_list(struct adapter *a, struct exec_list *list)
         }
         case nir_cf_node_loop: {
             nir_loop *loop = nir_cf_node_as_loop(node);
-            if (nir_loop_is_divergent(loop) && !varying_loop(a, loop))
+            if (nir_loop_is_divergent(loop) && !a->survey && !varying_loop(a, loop))
                 return refuse(a, "loop with a per-pixel exit (not yet qualified on the device)");
             if (nir_loop_has_continue_construct(loop))
                 return refuse(a, "continue construct");
@@ -2123,7 +2126,8 @@ static enum sgx535_fs_status adapt(const nir_shader *source, struct sgx535_fs_ni
                         .array_local = selects & ARRAY_LOCAL,
                         .outer_retry = selects & OUTER_GUARD,
                         .bounded_loops = selects & BOUNDED_LOOPS,
-                        .fetch_invalid = selects & FETCH_INVALID,
+                        .fetch_invalid = selects & (FETCH_INVALID | SURVEY),
+                        .survey = selects & SURVEY,
                         .budget = budget};
     nir_shader *s;
     nir_function_impl *impl;
@@ -2141,8 +2145,8 @@ static enum sgx535_fs_status adapt(const nir_shader *source, struct sgx535_fs_ni
     impl = nir_shader_get_entrypoint(s);
     {
         bool divergent_loop = false, any_loop = false;
-        a.varying_flow =
-            scan_flow(&impl->body, false, &divergent_loop, &any_loop) && divergent_loop;
+        a.varying_flow = !a.survey && scan_flow(&impl->body, false, &divergent_loop, &any_loop) &&
+                         divergent_loop;
         if (a.outer_retry && !a.varying_flow && (a.outer_guard = find_outer_guard(&impl->body))) {
             /* Coalesces the phi webs, so that they fit the VARs. */
             NIR_PASS(_, s, nir_convert_from_ssa, true, true);
@@ -2516,4 +2520,22 @@ enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, struct sgx535
     if (has_indirect_array(source) && array_written_in_loop(source))
         status = scratch_choice(source, selects, out, status);
     return status;
+}
+
+uint32_t sgx535_fs_nir_fold_candidates(const nir_shader *source,
+                                       struct sgx535_fs_fold fold[SGX535_FS_FOLDS])
+{
+    struct sgx535_fs_nir *ir = malloc(sizeof(*ir));
+    if (!ir)
+        return 0;
+    /* a refusal leaves the IR up to its place */
+    (void)adapt(source, ir, SURVEY, UINT32_MAX);
+    /* No floats, which stand as inputs here: their conditions would take the places of a loop's
+     * bound behind them, and every zero among them a variant of its own. */
+    for (uint32_t k = 0; k < ir->count; ++k)
+        if (ir->ir[k].op == SGX535_FS_UNIFORM && !ir->ir[k].comp)
+            ir->ir[k].op = SGX535_FS_INPUT;
+    const uint32_t count = sgx535_fs_fold_candidates(ir->ir, ir->count, fold);
+    free(ir);
+    return count;
 }

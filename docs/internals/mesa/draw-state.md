@@ -1000,7 +1000,8 @@ alias programs are examples: `UseAlphaTest`, `UseOverbright`,
 `UseFullbrightTex`, `gl_Fog.density`.
 
 At creation the program's IR names up to eight such dwords
-(`poulsback_fragment_folds`, `SGX535_FS_FOLDS`). A program without them, as every internal
+(`poulsback_fragment_folds`, `SGX535_FS_FOLDS`), also for a program that is
+[refused there](#programs-refused-at-their-creation). A program without them, as every internal
 program and the fixed-function ones without exponential fog, costs one compare per draw.
 
 ### The key
@@ -1022,18 +1023,24 @@ Exceptions:
 - Only a draw that would run the program itself folds: stippled, sprite and
   unprojected variants run unfolded.
 - A dword past the constant buffer, or a key that folds nothing, runs the
-  program.
+  program, or skips the draw where the program is refused.
 - The open draw's merge decision sees the program, before the constants: a
   variant only removes work, so that choice stays conservative.
 
 ### Cache and compile budget
 
-Each program keeps four variants (`POULSBACK_FOLD_SLOTS`), the last hit looked up
+Each program keeps four variants (`POULSBACK_FOLD_SLOTS`), one
+[refused at its creation](#programs-refused-at-their-creation) eight, the last hit looked up
 first and the least recently used replaced.
 
 A miss compiles (a NIR clone, the fold, the adapter, the backend; off the per-draw path) only
 when the program's budget admits it: one compile per frame, from a bucket of 16 tokens that
-regains one every 64 frames (`FOLD_TOKENS`, `FOLD_REFILL`).
+regains one every 64 frames (`FOLD_TOKENS`, `FOLD_REFILL`). A program refused at its creation may
+spend several tokens in one frame; all such programs of a context together have 16 compiles in it
+(`refused_compiles`), beside each one's first. A compile that ends in a refusal counts as four of
+the 16 (`FOLD_FAILED`): the compiler has tried every form by then, which takes about three times as
+long as the longest compile that succeeds, and nothing is drawn by it. A frame is the context's, as
+described below: one swap can hold several, each with its own 16.
 
 A program's first key compiles where it is first drawn: the program can be far longer than its
 variants (glamor's composite programs reach 287 instructions instead of 2), and a client may draw a
@@ -1079,7 +1086,7 @@ draw is prepared, after the variant is chosen.
 
 A draw without a variant runs the program, counted as `fs_fold_generic`. Its loops are then under
 the loop budget, which a variant with the loop unrolled does not need. The draw is skipped only
-where the backend refuses the program too, with the program's reason.
+where the program is refused too, with the program's reason.
 
 A variant can be refused (traced) at two points:
 
@@ -1087,7 +1094,9 @@ A variant can be refused (traced) at two points:
 - At its draw, as the backend compiles the body only then. The body alone can be too long
   (`code size`), or it fits until the texture's form and the blend add words and instructions to it
   (`constants`, `code size`). When nothing of the call is drawn yet, the call is drawn again with
-  the program (`call_redrawn`). Once the program has drawn, the slot gives up the variant.
+  the program (`call_redrawn`). Once the program has drawn, the slot gives up the variant. A program
+  refused at its creation has nothing to draw again with: the draw is skipped with the variant's
+  reason.
 
 In both cases later draws of that key run the program at once, with no compile and no second
 attempt, until the slot goes to another key. Where the program was refused as well, the variant
@@ -1097,8 +1106,10 @@ Consequences:
 
 - A key that is new on every draw costs one compile, for the first, where the program can draw it:
   the program's first frame is longer by that compile, also when the key never comes back. Where it
-  cannot, and for keys that come back but do not fit the slots, the cost is at most one compile a
-  frame and 16 + W/64 over W frames, for each program.
+  cannot, and for keys that come back but do not fit the slots, the cost is at most 16 + W/64
+  compiles over W frames for each program. In one frame of the context it is at most one for a
+  program that has a backend form, and 16 for all programs refused at their creation together, beside
+  the first of each. A swap that holds several such frames can have as many times that.
 - A steady key is on its variant from its second frame on, when the budget has a compile then, and a
   program's first key from its first draw on. Two keys that take turns compile once each.
 - A later key's first frame is as long as the program is, however short its variant.
@@ -1120,6 +1131,50 @@ Consequences:
   fullbright on and off, the lightmap, overbright and fog fixed) is four keys:
   they compile over the first four and then fit the slots with no replacement.
 
+### Programs refused at their creation
+
+Some programs have a form only once a value is known and a loop to a uniform bound unrolls: a
+derivative in a loop that each pixel leaves by itself; a search of a uniform array that a pixel
+leaves early; a sampler array read at a loop's counter. At creation no value is known and the
+backend refuses them. The compiler still names their int and bool dwords
+([fold candidates](../compiler/fragment.md#fold-candidates)), and the program is kept as refused
+(`refused`, no `backend`), with these dwords.
+
+- A draw goes by the values that its constant buffer holds then. No verdict of earlier values is
+  kept beside the variants: the check that is kept for a state (`state_supported`) does not ask for
+  the program, as a new uniform value does not renew it.
+- Every key compiles at its first sight, also several in one frame, since nothing else can draw it:
+  up to 16 in a frame for all these programs together, beside the first of each, so that many of them
+  at once make one frame long and not each its own 16. A frame is the context's: draws that fill a job
+  begin another one.
+- A key that finds the budget spent is skipped, and nothing draws it later by itself. Where the
+  frame's 16 are spent, it compiles when a later frame draws it again; what a client draws once
+  only is missing for good. Where the program's own 16 tokens are spent, the next one comes after up
+  to 64 frames, and another key can take it first: 14 keys in turn, one a frame, compile 17 times in
+  100 frames, and 36 of their draws are skipped.
+- A draw whose key has no variant is skipped with the reason of the program's own refusal: the
+  variant is refused too, the budget is spent, or a dword lies past the constant buffer.
+- A draw whose variant is refused by the draw's state, as a derivative is under the alpha test, is
+  skipped with the variant's reason. The variant stays for draws in another state.
+- A key whose variant is refused keeps its slot like any other, so it is not compiled again while it
+  stays there. New keys that no variant can draw cost what the budget has: 16 compiles, then one
+  every 64 frames.
+- Its calls are never held open to be merged ([open calls](#open-calls)), as that choice needs the
+  program.
+- Polygon stipple and point sprite coordinates run unfolded. Such a draw is skipped with the reason
+  of the program's refusal, and nothing is compiled for it.
+
+A key is a combination of values: a gradient's number of stops, direction and repeat, or a pie's
+number of segments and the form of its ends. So these programs keep eight variants
+(`POULSBACK_FOLD_SLOTS_REFUSED`), where a missing one is a missing picture and not a slower draw.
+More keys than that in every frame take each other's place at each compile. The budget is then spent
+within a few frames, and from there on eight of the keys draw and the others are skipped; each
+refilled compile gives a skipped key a place that another one loses.
+
+A program without such a dword is refused for good: its line in the log and its count come at
+creation, and its draws are skipped before a frame opens. A refusal that fails the link
+([draw compilation](../compiler/fragment.md#draw-compilation)) comes before all of this.
+
 ### What a variant owns
 
 A variant is its own program, with its own:
@@ -1132,8 +1187,11 @@ A variant is its own program, with its own:
 - texture-coordinate slots, so a variant that no longer reads a varying (the fog
   coordinate) is a vertex link key of its own.
 
-Each variant costs about 160–180 KB; `fs_fold_compiles` and `cpu_ns_fs_fold`
-count the compiles ([diagnostics](../../development/diagnostics.md)).
+A variant takes about 140 KB, and 18 KB more for each state that it is linked for (up to 16) and for
+each body that it also compiles without the alpha (up to four): 160–190 KB where it draws in one
+state, at most about 490 KB. The eight of a program refused at its creation take about 1.4 MB in one
+state, at most about 3.9 MB. `fs_fold_compiles` and `cpu_ns_fs_fold` count the compiles
+([diagnostics](../../development/diagnostics.md)).
 
 ## Occlusion queries
 

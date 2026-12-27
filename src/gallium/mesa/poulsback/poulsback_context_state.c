@@ -6,6 +6,7 @@
 #include "poulsback_context_private.h"
 #include "poulsback_metrics.h"
 #include "poulsback_texture.h"
+#include "sgx535_fs_nir.h"
 #include "sgx535_texture_layout.h"
 #include "sgx535_texture_words.h"
 #include "nir_builder.h"
@@ -60,7 +61,7 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
         poulsback_fragment_destroy(s->u.fs.sprite);
         for (unsigned i = 0; i < 4u; i++)
             poulsback_fragment_destroy(s->u.fs.unproj[i].fragment);
-        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS; i++)
+        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS_REFUSED; i++)
             poulsback_fragment_destroy(s->u.fs.fold_slot[i].fragment);
         for (unsigned i = 0; i < 2u; i++)
             poulsback_fragment_destroy(s->u.fs.twin[i].fragment);
@@ -274,9 +275,16 @@ static void *create_fs(struct pipe_context *p, const struct pipe_shader_state *v
             return NULL;
         if (!s->u.fs.backend) {
             s->u.fs.refused = true;
-            poulsback_metrics_skipped(POULSBACK_METRICS_PROGRAM, refusal);
             snprintf(s->u.fs.refusal, sizeof(s->u.fs.refusal), "%s", refusal);
-            fprintf(stderr, "poulsback: fragment program refused: %s\n", refusal);
+            /* with its uniforms' values it may draw (docs/internals/mesa/draw-state.md
+             * #programs-refused-at-their-creation) */
+            s->u.fs.folds = (uint8_t)sgx535_fs_nir_fold_candidates(s->u.fs.nir, s->u.fs.fold);
+            if (s->u.fs.folds)
+                POULSBACK_TRACE("fs: refused before its uniforms are known: %s\n", refusal);
+            else {
+                poulsback_metrics_skipped(POULSBACK_METRICS_PROGRAM, refusal);
+                fprintf(stderr, "poulsback: fragment program refused: %s\n", refusal);
+            }
         } else {
             s->u.fs.proj_mask = poulsback_nir_proj_tex_mask(s->u.fs.nir);
             s->u.fs.folds = (uint8_t)poulsback_fragment_folds(s->u.fs.backend, s->u.fs.fold);
