@@ -234,7 +234,8 @@ and device.
 | <a id="hw-tnc-011"></a>HW-TNC-011 | The MSVDX core, its window and clock gating | B, T | [Platforms](../hardware/platforms.md#hw-tnc-011) |
 | <a id="hw-tnc-012"></a>HW-TNC-012 | Pipe B's pixel counter waits inside the line before the vblank | T | [Platforms](../hardware/platforms.md#hw-tnc-012) |
 | <a id="hw-tnc-013"></a>HW-TNC-013 | A display is noticed by asking the receiver | T | [Platforms](../hardware/platforms.md#hw-tnc-013) |
-| <a id="hw-tnc-014"></a>HW-TNC-014 | Setting up the SDVO link's analog part | B | [Platforms](../hardware/platforms.md#hw-tnc-014) |
+| <a id="hw-tnc-014"></a>HW-TNC-014 | Setting up the SDVO link's analog part | B, T | [Platforms](../hardware/platforms.md#hw-tnc-014) |
+| <a id="hw-tnc-015"></a>HW-TNC-015 | The SDVO receiver takes an argument at its STOP, and has to be woken | T | [Platforms](../hardware/platforms.md#hw-tnc-015) |
 
 ## MSVDX boundary
 

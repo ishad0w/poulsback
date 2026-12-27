@@ -5,7 +5,8 @@
  * names the freed encoder (psb_setup_outputs reads every connector's encoder), no allocation
  * and no DDC adapter, and keeps another encoder's connector. And its VGA detection: 6.1's poll
  * reads no EDID of a monitor that is connected already; from 6.6 on nothing polls VGA. And its HDMI
- * detection, polled on Tunnel Creek alone, and which GMBUS port the device is on. */
+ * detection, polled on Tunnel Creek alone, and which GMBUS port the device is on. And how a
+ * command's messages go out: on Tunnel Creek each argument alone, on one hold of the bus. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -407,7 +408,84 @@ static struct edid *psb_intel_sdvo_get_edid(struct drm_connector *connector)
     *edid = monitor;
     return edid;
 }
+/* The bus: how many messages each transfer had, and the first one's register. */
+struct i2c_msg {
+    u8 *buf;
+};
+#define I2C_LOCK_SEGMENT 2
+static struct {
+    int held, transfers, count[12], first[12], fail_at, answer;
+} bus_seen;
+static int __i2c_transfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int count)
+{
+    int n = bus_seen.transfers++;
+
+    (void)adapter;
+    assert(bus_seen.held == 1 && n < 12);
+    bus_seen.count[n] = count;
+    bus_seen.first[n] = msgs->buf[0];
+    return n == bus_seen.fail_at ? bus_seen.answer : count;
+}
+static void i2c_lock_bus(struct i2c_adapter *adapter, unsigned int flags)
+{
+    (void)adapter;
+    assert(flags == I2C_LOCK_SEGMENT && !bus_seen.held++);
+}
+static void i2c_unlock_bus(struct i2c_adapter *adapter, unsigned int flags)
+{
+    (void)adapter;
+    assert(flags == I2C_LOCK_SEGMENT && !--bus_seen.held);
+}
+static int i2c_transfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int count)
+{
+    int ret;
+
+    i2c_lock_bus(adapter, I2C_LOCK_SEGMENT);
+    ret = __i2c_transfer(adapter, msgs, count);
+    i2c_unlock_bus(adapter, I2C_LOCK_SEGMENT);
+    return ret;
+}
 #include "sdvo-init.current.inc"
+
+/* HW-TNC-015: a command with ARGS arguments, whose transfer number FAIL gives ANSWER. */
+static int sends(int args, int fail, int answer)
+{
+    struct psb_intel_sdvo sdvo = {.base.base.dev = &drm, .i2c = &ports[5].adapter};
+    u8 registers[12];
+    struct i2c_msg msgs[12];
+    int ret;
+
+    for (int i = 0; i < 12; i++) {
+        registers[i] = (u8)(0x40 + i);
+        msgs[i].buf = &registers[i];
+    }
+    memset(&bus_seen, 0, sizeof(bus_seen));
+    bus_seen.fail_at = fail;
+    bus_seen.answer = answer;
+    ret = psb_intel_sdvo_send(&sdvo, msgs, args);
+    assert(!bus_seen.held);
+    return ret;
+}
+static void sending(void)
+{
+    for (int args = 0; args <= 8; args++) {
+        tunnel_creek = false;
+        assert(sends(args, -1, 0) == args + 3);
+        assert(bus_seen.transfers == 1 && bus_seen.count[0] == args + 3);
+
+        tunnel_creek = true;
+        assert(sends(args, -1, 0) == args + 3 && bus_seen.transfers == args + 1);
+        for (int i = 0; i <= args; i++)
+            assert(bus_seen.first[i] == 0x40 + i && bus_seen.count[i] == (i < args ? 1 : 3));
+        /* What fails ends the command: no opcode after a lost argument, and no success. */
+        for (int fail = 0; fail <= args; fail++) {
+            assert(sends(args, fail, -5) == -5 && bus_seen.transfers == fail + 1);
+            assert(sends(args, fail, 0) == 0 && bus_seen.transfers == fail + 1);
+        }
+        assert(sends(args, args, 2) != args + 3);
+    }
+    tunnel_creek = false;
+}
 
 static void detects(struct drm_connector *connector, bool force, enum drm_connector_status now,
                     int reads)
@@ -523,6 +601,7 @@ int main(void)
     for (int i = 0; i < GMBUS_NUM_PORTS; i++)
         ports[i].adapter.quirks = &limits;
     bus();
+    sending();
     /* No known output: a device that answers, and no connector to make. */
     device_outputs = SDVO_OUTPUT_YPRPB0;
     assert(!init(-1));

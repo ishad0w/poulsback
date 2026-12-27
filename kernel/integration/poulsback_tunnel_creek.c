@@ -6,7 +6,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 
 /* Tunnel Creek (Atom E6xx, 8086:4108): what differs from Oak Trail's display block and Poulsbo's
- * power code (docs/hardware/platforms.md, HW-TNC-001 to HW-TNC-014). */
+ * power code (docs/hardware/platforms.md, HW-TNC-001 to HW-TNC-015). */
 #include "poulsback_tunnel_creek.h"
 
 #include <linux/delay.h>

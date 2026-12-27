@@ -363,6 +363,7 @@ def write_sdvo_init_fixture(stage, output):
         + "".join(
             function(sdvo, name)
             for name in (
+                "psb_intel_sdvo_send",
                 "psb_intel_sdvo_select_i2c_bus",
                 "psb_intel_sdvo_connector_init",
                 "psb_intel_sdvo_dvi_init",

@@ -1661,6 +1661,8 @@ static bool warn_expected;
     } while (0)
 #define wmb() mark("wmb")
 #define msleep(ms) event("msleep", (ms))
+static unsigned int drm_warnings;
+#define drm_warn(drm, ...) ((void)(drm), (void)snprintf(NULL, 0, __VA_ARGS__), (void)drm_warnings++)
 #define spin_lock_irqsave(lock, flags) ((void)++*(lock), local_irq_save(flags))
 #define spin_unlock_irqrestore(lock, flags) ((void)--*(lock), local_irq_restore(flags))
 #define drm_info(drm, ...) message(__VA_ARGS__)
@@ -2857,7 +2859,7 @@ static u32 tnc_lvds_prepare(struct drm_encoder *encoder, const struct drm_displa
 /* The SDVO device on its I2C bus (psb_intel_sdvo_write_cmd and
  * psb_intel_sdvo_read_response; the bus is not modelled): each command prints
  * with its argument bytes, and each answer is success with zero bytes but
- * GET_TRAINED_INPUTS's (input 0 trained). The last clock rate and the input
+ * GET_TRAINED_INPUTS's (input 0 trained) and GET_POWER_STATE's. The last clock rate and the input
  * DTD's dot clock are kept for the checks. */
 #include "psb_intel_sdvo_regs.h"
 struct i2c_adapter {
@@ -2885,6 +2887,9 @@ struct psb_intel_sdvo;
 static u8 sdvo_last_cmd, sdvo_rate;
 static u16 sdvo_input_clock;
 static unsigned int sdvo_commands;
+/* The receiver's power: the display's half and the encoder's; stuck, it ignores what it is told. */
+static u8 sdvo_power = 0x11;
+static bool sdvo_power_stuck;
 static bool sdvo_refuse; /* the device does not take the next commands (I2C failure) */
 static bool psb_intel_sdvo_write_cmd(struct psb_intel_sdvo *psb_intel_sdvo, u8 cmd,
                                      const void *args, int args_len)
@@ -2902,6 +2907,10 @@ static bool psb_intel_sdvo_write_cmd(struct psb_intel_sdvo *psb_intel_sdvo, u8 c
         return false;
     if (cmd == SDVO_CMD_SET_CLOCK_RATE_MULT)
         sdvo_rate = bytes[0];
+    if (cmd == SDVO_CMD_SET_DISPLAY_POWER_STATE && !sdvo_power_stuck)
+        sdvo_power = (u8)((sdvo_power & 0x0f) | bytes[0] << 4);
+    if (cmd == SDVO_CMD_SET_ENCODER_POWER_STATE && !sdvo_power_stuck)
+        sdvo_power = (u8)((sdvo_power & 0xf0) | bytes[0]);
     if (cmd == SDVO_CMD_SET_INPUT_TIMINGS_PART1)
         sdvo_input_clock = (u16)(bytes[0] | bytes[1] << 8);
     return true;
@@ -2913,6 +2922,8 @@ static bool psb_intel_sdvo_read_response(struct psb_intel_sdvo *psb_intel_sdvo, 
         memset(response, 0, (size_t)response_len);
     if (response && sdvo_last_cmd == SDVO_CMD_GET_TRAINED_INPUTS)
         *(u8 *)response = 1;
+    if (response && sdvo_last_cmd == SDVO_CMD_GET_POWER_STATE)
+        *(u8 *)response = sdvo_power;
     return true;
 }
 /* The property body's helpers: no HDMI sink (force_audio is not set here),
@@ -11968,6 +11979,53 @@ static void tnc_sdvo_port(void)
         fail("tnc_sdvo_port: the link's clock rate");
 }
 
+/* HW-TNC-015: a mode set wakes Tunnel Creek's receiver before it tells it anything, and only one
+ * that sleeps; another chip's receiver is not even asked. */
+static void tnc_sdvo_wake(void)
+{
+    static const char wake[] = "sdvo cmd 0x7d 01\nsdvo cmd 0x2c 01\n";
+    static const struct {
+        u8 power;
+        bool tunnel_creek, stuck, sent;
+    } cases[] = {{0x88, true, false, true},  {0x18, true, false, true},
+                 {0x81, true, false, true},  {0x88, true, true, true},
+                 {0x11, true, false, false}, {0x88, false, false, false}};
+    struct drm_display_mode mode;
+
+    for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct psb_intel_sdvo port = {.sdvo_reg = SDVOB, .attached_output = SDVO_OUTPUT_TMDS0};
+        unsigned int warned = drm_warnings;
+        const char *sent, *map;
+        struct capture c;
+        char *text;
+
+        reset_device(&panels[0]);
+        sdvo_mode(&mode, 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0);
+        port.base.type = INTEL_OUTPUT_SDVO;
+        port.base.base =
+            (struct drm_encoder){&owner.dev, &crtcs[1].base, NULL, {NULL, NULL}, 1U << 1};
+        model_tnc = cases[i].tunnel_creek;
+        sdvo_power = cases[i].power;
+        sdvo_power_stuck = cases[i].stuck;
+        capture_begin(&c);
+        psb_intel_sdvo_mode_set(&port.base.base, &mode, &mode);
+        text = capture_end(&c);
+        model_tnc = sdvo_power_stuck = false;
+        sent = strstr(text, wake);
+        map = strstr(text, "sdvo cmd 0x07");
+        if (!map || !!sent != cases[i].sent || (sent && sent > map))
+            fail("tnc_sdvo_wake: when the receiver is told to wake");
+        if (!!strstr(text, "sdvo cmd 0x2b") != cases[i].tunnel_creek)
+            fail("tnc_sdvo_wake: who is asked for its power");
+        if (sdvo_power != (cases[i].stuck || !cases[i].tunnel_creek ? cases[i].power : 0x11))
+            fail("tnc_sdvo_wake: the receiver's power after it");
+        if (drm_warnings - warned != cases[i].stuck)
+            fail("tnc_sdvo_wake: the warning");
+        free(text);
+    }
+    sdvo_power = 0x11;
+}
+
 int main(void)
 {
     tnc_sdvo_divisors();
@@ -12370,6 +12428,7 @@ int main(void)
     cursor_typed_checks();
     sdvo_checks();
     tnc_sdvo_port();
+    tnc_sdvo_wake();
     underrun_checks();
     lvds_connector_checks();
     scaling_property_checks();
