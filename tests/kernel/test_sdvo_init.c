@@ -4,8 +4,8 @@
  * steps fails in turn, on a device with every output. A failed init leaves no connector that
  * names the freed encoder (psb_setup_outputs reads every connector's encoder), no allocation
  * and no DDC adapter, and keeps another encoder's connector. And its VGA detection: 6.1's poll
- * reads no EDID of a monitor that is connected already; from 6.6 on nothing polls. And which GMBUS port
- * the device is on. */
+ * reads no EDID of a monitor that is connected already; from 6.6 on nothing polls VGA. And its HDMI
+ * detection, polled on Tunnel Creek alone, and which GMBUS port the device is on. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -362,6 +362,17 @@ static bool psb_intel_sdvo_get_input_pixel_clock_range(struct psb_intel_sdvo *sd
 static u16 sensed;
 static int edid_reads;
 static struct edid monitor;
+static bool no_edid;
+static bool drm_detect_hdmi_monitor(const struct edid *edid)
+{
+    (void)edid;
+    return true;
+}
+static bool drm_detect_monitor_audio(const struct edid *edid)
+{
+    (void)edid;
+    return true;
+}
 static void msleep(unsigned int ms)
 {
     (void)ms;
@@ -388,14 +399,13 @@ static struct edid *psb_intel_sdvo_get_edid(struct drm_connector *connector)
 
     (void)connector;
     edid_reads++;
+    if (no_edid) {
+        free(edid);
+        return NULL;
+    }
     allocations++;
     *edid = monitor;
     return edid;
-}
-static enum drm_connector_status psb_intel_sdvo_hdmi_sink_detect(struct drm_connector *connector)
-{
-    (void)connector;
-    abort();
 }
 #include "sdvo-init.current.inc"
 
@@ -403,16 +413,12 @@ static void detects(struct drm_connector *connector, bool force, enum drm_connec
                     int reads)
 {
     edid_reads = 0;
-#if LINUX_SERIES < 606
     connector->status = psb_intel_sdvo_detect_body(connector, force);
-#else
-    (void)force;
-    connector->status = psb_intel_sdvo_detect_body(connector);
-#endif
     assert(connector->status == now && edid_reads == reads);
 }
 static void detect_vga(struct drm_connector *connector)
 {
+    monitor.input = 0;
     sensed = SDVO_OUTPUT_RGB0;
     connector->status = connector_status_unknown;
     detects(connector, false, connector_status_connected, 1);
@@ -429,6 +435,41 @@ static void detect_vga(struct drm_connector *connector)
     sensed = SDVO_OUTPUT_RGB0;
     monitor.input = DRM_EDID_INPUT_DIGITAL;
     detects(connector, false, connector_status_disconnected, 1);
+}
+/* HW-TNC-013: the digital output. A display that stays sensed keeps what its EDID said, unread, in the
+ * poll; one that gives no EDID is connected on Tunnel Creek, where "unknown" would hide it. */
+static void detect_digital(struct drm_connector *connector)
+{
+    struct psb_intel_sdvo *sdvo = intel_attached_sdvo(connector);
+    const u16 output = to_psb_intel_sdvo_connector(connector)->output_flag;
+
+    sdvo->is_hdmi = true;
+    sdvo->caps.output_flags = output;
+    monitor.input = DRM_EDID_INPUT_DIGITAL;
+    for (int chip = 0; chip < 2; chip++) {
+        tunnel_creek = chip;
+        no_edid = false;
+        sensed = 0;
+        detects(connector, true, connector_status_disconnected, 0);
+        sensed = output;
+        detects(connector, false, connector_status_connected, 1);
+        assert(sdvo->has_hdmi_monitor && sdvo->has_hdmi_audio);
+        detects(connector, false, connector_status_connected, 0);
+        assert(sdvo->has_hdmi_monitor && sdvo->has_hdmi_audio);
+        detects(connector, true, connector_status_connected, 1);
+        /* Another output's display is not this one's. */
+        sensed = SDVO_OUTPUT_RGB0;
+        detects(connector, false, connector_status_disconnected, 0);
+        sensed = output;
+        detects(connector, false, connector_status_connected, 1);
+        sensed = 0;
+        detects(connector, false, connector_status_disconnected, 0);
+        sensed = output;
+        no_edid = true;
+        detects(connector, false, chip ? connector_status_connected : connector_status_unknown, 1);
+        assert(!sdvo->has_hdmi_monitor);
+    }
+    tunnel_creek = no_edid = false;
 }
 
 /* Init with step FAIL failing (-1: none). The other encoder's connector stays listed. */
@@ -477,7 +518,7 @@ int main(void)
 {
     struct drm_connector *connector, *next;
     struct gma_encoder *encoder = NULL;
-    int steps, connectors = 0, vga = 0;
+    int steps, connectors, vga, hdmi;
 
     for (int i = 0; i < GMBUS_NUM_PORTS; i++)
         ports[i].adapter.quirks = &limits;
@@ -488,22 +529,30 @@ int main(void)
     assert_nothing_left();
 
     device_outputs = SDVO_OUTPUT_MASK;
-    assert(init(-1));
-    steps = step;
-    list_for_each_entry_safe(connector, next, &drm.mode_config.connector_list, head)
-    {
-        if (connector == &panel.base)
-            continue;
-        encoder = gma_attached_encoder(connector);
-        assert(encoder->type == INTEL_OUTPUT_SDVO);
-        if (connector->connector_type == DRM_MODE_CONNECTOR_VGA && !vga++)
-            detect_vga(connector);
-        psb_intel_sdvo_destroy(connector);
-        connectors++;
+    for (int creek = 1; creek >= 0; creek--) {
+        connectors = vga = hdmi = 0;
+        tunnel_creek = creek;
+        assert(init(-1));
+        steps = step;
+        list_for_each_entry_safe(connector, next, &drm.mode_config.connector_list, head)
+        {
+            if (connector == &panel.base)
+                continue;
+            encoder = gma_attached_encoder(connector);
+            assert(encoder->type == INTEL_OUTPUT_SDVO);
+            if (connector->connector_type == DRM_MODE_CONNECTOR_VGA && !vga++)
+                detect_vga(connector);
+            if (connector->connector_type == DRM_MODE_CONNECTOR_HDMIA && !hdmi++) {
+                assert(connector->polled == (creek ? 6 : 0));
+                detect_digital(connector);
+            }
+            psb_intel_sdvo_destroy(connector);
+            connectors++;
+        }
+        assert(connectors == 8 && encoders == 1 && adapters == 1);
+        psb_intel_sdvo_enc_destroy(&encoder->base);
+        assert_nothing_left();
     }
-    assert(connectors == 8 && encoders == 1 && adapters == 1);
-    psb_intel_sdvo_enc_destroy(&encoder->base);
-    assert_nothing_left();
 
     /* 3 for the encoder and its adapter, 64 register reads, the capabilities, 8 connectors, 2 TV
      * formats, 4 picture properties, the target input and the clock range. */

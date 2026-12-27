@@ -370,6 +370,8 @@ def write_sdvo_init_fixture(stage, output):
                 "psb_intel_sdvo_output_setup",
                 "psb_intel_sdvo_init_ddc_proxy",
                 "psb_intel_sdvo_init",
+                "psb_intel_sdvo_multifunc_encoder",
+                "psb_intel_sdvo_hdmi_sink_detect",
                 "psb_intel_sdvo_detect_body",
             )
         )
@@ -949,6 +951,7 @@ def run(linux_source, output, i386=False, flavors=FLAVORS):
         "\n".join(
             (
                 lvds_init_priv.group(0),
+                function((stage / "intel_bios.c").read_text(), "psb_intel_init_bios"),
                 function((stage / "intel_bios.c").read_text(), "psb_intel_destroy_bios"),
                 function(gma_display_source, "gma_encoder_destroy"),
                 item(gma_display_source, "const struct drm_encoder_funcs ", "gma_encoder_funcs"),
@@ -971,6 +974,9 @@ def run(linux_source, output, i386=False, flavors=FLAVORS):
             re.findall(r"(?m)^#define\s+GMBUS\w+\s[^\n]*", (stage / "psb_intel_reg.h").read_text())
         ).replace("(1<<31)", "(1u<<31)")
         + "\n"
+    )
+    (output / "gmbus-wait.current.inc").write_text(
+        re.search(r"(?ms)^#define _wait_for\(.*?^#define wait_for\([^\n]*\n", gmbus_source)[0]
     )
     (output / "gmbus.current.inc").write_text(
         function(gmbus_source, "gmbus_wait_idle")

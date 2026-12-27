@@ -118,14 +118,20 @@ static void gmbus_write(u32 reg, u32 value)
 }
 #define GMBUS_REG_READ(reg) ((void)dev_priv, gmbus_read(reg))
 #define GMBUS_REG_WRITE(reg, val) gmbus_write(reg, val)
-#define wait_for(COND, MS)                                                                         \
-    ({                                                                                             \
-        int left = (MS);                                                                           \
-        bool late;                                                                                 \
-        while ((late = !(COND)) && left--)                                                         \
-            ;                                                                                      \
-        late;                                                                                      \
-    })
+/* The driver's own wait, on a clock that only its sleeps move. msleep would hold a waiting page flip
+ * for a timer tick or more in each of a poll's transfers. */
+static unsigned long microseconds;
+#define jiffies (microseconds / 4000)
+#define msecs_to_jiffies(ms) ((unsigned long)(ms) / 4)
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+#define in_dbg_master() false
+static void usleep_range(unsigned long least, unsigned long most)
+{
+    assert(least && least <= most && most <= 100);
+    microseconds += most;
+}
+#define msleep(ms) assert(!"a wait on the control bus sleeps for whole timer ticks")
+#include "gmbus-wait.current.inc"
 static struct i2c_adapter *intel_gpio_create(struct drm_psb_private *p, u32 pin)
 {
     (void)p;

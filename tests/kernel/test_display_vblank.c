@@ -29,7 +29,7 @@ static unsigned checks, failures;
 static sgx535_u32 count_at(sgx535_u64 t)
 {
     return poulsback_display_vblank_count((sgx535_u32)(t / FRAME) & 0xffffff,
-                                          (sgx535_u32)(t % FRAME), HTOTAL, VBLANK);
+                                          (sgx535_u32)(t % FRAME), HTOTAL, VBLANK, 0);
 }
 
 /* Index of the vblank at which an interrupt delivers a flip stored at ts whose
@@ -45,6 +45,49 @@ static sgx535_u64 delivered(sgx535_u64 tr, sgx535_u32 latch, sgx535_u32 latency)
     }
 }
 
+/* HW-TNC-012: 1024x768 on Tunnel Creek's pipe B. The counter runs at 200 MHz, not at the 65 MHz of
+ * the mode, stops at the hsync start of the line before the vblank and goes on when the vblank
+ * starts. T counts 200 MHz clocks from a vblank's start; the interrupt runs 52 us after it. */
+#define B_HTOTAL 0x053f03ffu
+#define B_VBLANK 0x032502ffu
+#define B_HSYNC 0x049f0417u
+#define B_WIDTH 1344u
+#define B_LINES 806u
+#define B_FRAME 3343400u
+#define B_PARK (767u * B_WIDTH + 1047u)
+#define B_LATENCY 10400u
+static sgx535_u32 parked_count(sgx535_u64 t, sgx535_u32 past)
+{
+    sgx535_u32 vblank = (sgx535_u32)(t / B_FRAME), clock = (sgx535_u32)(t % B_FRAME);
+    sgx535_u32 pixel = B_PARK + 1 + clock, total = B_WIDTH * B_LINES;
+
+    if (pixel < total) /* the frame before's lines of vblank */
+        return poulsback_display_vblank_count(vblank, pixel, B_HTOTAL, B_VBLANK, past);
+    pixel = pixel - total < B_PARK ? pixel - total : B_PARK;
+    return poulsback_display_vblank_count(vblank + 1, pixel, B_HTOTAL, B_VBLANK, past);
+}
+/* A flip stored T clocks after vblank 5: the first interrupt whose count has reached the target. */
+static sgx535_u64 parked_delivery(sgx535_u64 t, sgx535_u32 past)
+{
+    sgx535_u32 target = parked_count(5ull * B_FRAME + t, past) + 1;
+
+    for (sgx535_u64 k = 5;; k++)
+        if ((k * B_FRAME + B_LATENCY > 5ull * B_FRAME + t) &&
+            parked_count(k * B_FRAME + B_LATENCY, past) >= target)
+            return k;
+}
+static void parked(void)
+{
+    sgx535_u32 past = (B_HSYNC & 0x1fff) + 1, late = 0;
+
+    for (sgx535_u32 t = 0; t < B_FRAME; t += 97) {
+        CHECK(parked_delivery(t, past) == 6);
+        late += parked_delivery(t, 0) != 6;
+    }
+    /* Without it the wait counts as the vblank: every store in it is a frame late. */
+    CHECK(late > B_FRAME / 97 / 2);
+}
+
 int main(void)
 {
     static const sgx535_u32 latches[] = {THRESHOLD, 799u * WIDTH + 1328u, 800u * WIDTH};
@@ -53,13 +96,14 @@ int main(void)
     static const sgx535_u64 starts[] = {5, 0xfffffe};
     unsigned exact = 0, late = 0;
 
-    CHECK(poulsback_display_vblank_count(10, 0, HTOTAL, VBLANK) == 10);
-    CHECK(poulsback_display_vblank_count(10, THRESHOLD - 1, HTOTAL, VBLANK) == 10);
-    CHECK(poulsback_display_vblank_count(10, THRESHOLD, HTOTAL, VBLANK) == 11);
-    CHECK(poulsback_display_vblank_count(10, FRAME - 1, HTOTAL, VBLANK) == 11);
-    CHECK(poulsback_display_vblank_count(0xffffff, 0, HTOTAL, VBLANK) == 0xffffff);
-    CHECK(poulsback_display_vblank_count(0xffffff, THRESHOLD, HTOTAL, VBLANK) == 0);
+    CHECK(poulsback_display_vblank_count(10, 0, HTOTAL, VBLANK, 0) == 10);
+    CHECK(poulsback_display_vblank_count(10, THRESHOLD - 1, HTOTAL, VBLANK, 0) == 10);
+    CHECK(poulsback_display_vblank_count(10, THRESHOLD, HTOTAL, VBLANK, 0) == 11);
+    CHECK(poulsback_display_vblank_count(10, FRAME - 1, HTOTAL, VBLANK, 0) == 11);
+    CHECK(poulsback_display_vblank_count(0xffffff, 0, HTOTAL, VBLANK, 0) == 0xffffff);
+    CHECK(poulsback_display_vblank_count(0xffffff, THRESHOLD, HTOTAL, VBLANK, 0) == 0);
 
+    parked();
     for (unsigned s = 0; s < sizeof(starts) / sizeof(starts[0]); s++)
         for (unsigned l = 0; l < sizeof(latches) / sizeof(latches[0]); l++)
             for (unsigned i = 0; i < sizeof(latencies) / sizeof(latencies[0]); i++)

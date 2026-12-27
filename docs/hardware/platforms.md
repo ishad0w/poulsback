@@ -275,8 +275,8 @@ can hang. The PLL keeps running when the output goes off. Measured on one board 
 to 165 MHz): 1024x768 and 1920x1080 at 60 Hz and 1280x1024 at 75 Hz, 32 bit, shown, and 36 changes
 between them without an error. The driver takes a clock that the PLL reaches within 0.46%; the largest
 difference measured is 0.44%, at 1280x1024. That board's firmware left the link unset (`0x7000`
-read `0x60`) in the one start with nothing connected to the HDMI port, and set it up in the starts
-with a capture device there. The driver does not set it up itself.
+read `0x60`) in the one start with nothing connected to the HDMI port and in both starts with a
+connected capture device switched off, and set it up in the starts with that device on. The driver does not set it up itself.
 
 <a id="hw-tnc-010"></a>**HW-TNC-010, the end of a GMBUS transfer.** On `4108` the driver sends each
 message as a wait cycle (a one-byte offset and the read after it as one index cycle), then the STOP as
@@ -293,6 +293,27 @@ status after each kick, as on Oak Trail. It loads the same firmware and offers t
 VC-1 give case by case the results of the other two chips, and H.264 at 1920x1080 decodes at 64 to 81
 frames per second when nothing is shown. Without an overlay plane (HW-TNC-004) the 3D engine draws the
 picture: about 38 ms for a window of 1920x1080, too long for 30 frames per second there.
+
+<a id="hw-tnc-012"></a>**HW-TNC-012, the pixel counter of pipe B.** On `4108` the count in pipe B's
+`FRAMEPIXEL` runs at 200 MHz, not at the mode's dot clock, in units of the pipe's `HTOTAL`. It is through
+the frame early (after 5.4 ms of 16.7 at 1024x768), stops at the hsync start of the line before the
+vblank, and goes on when the vblank starts. The driver's vblank count
+([HW-DISP-004](../re/register.md#hw-disp-004)) therefore advances there only past that pixel, not at the
+start of the line: otherwise a flip stored during the wait gets its event a frame late. The base latches no
+earlier than the counter goes on: of some 2,570 flips aimed at that moment, 256 were stored in the last 20
+microseconds before it, and no recorded picture shows a replaced buffer after its event. A time stamp
+that is read outside the interrupt can still be wrong, by calculation by up to about 11 ms at 1024x768,
+since the position does not run with the time. Measured on one board at 1024x768; the wait was read once at 1920x1080.
+
+<a id="hw-tnc-013"></a>**HW-TNC-013, a display that comes or goes.** The driver uses no hotplug
+interrupt of the SDVO port. From the load on it asks the receiver every 10 seconds whether it senses a
+display, on `4108` alone: four short transfers, together about 3.1 ms. A page flip that comes
+meanwhile can wait for them, and longer when a display appears and its EDID is read; the longest
+question measured took 26 ms. While a display stays, its EDID is not read again. A display that is sensed but gives no EDID counts as connected, with the kernel's
+modes up to 1024x768. It keeps them until a program asks for the outputs, even if its EDID would answer
+later; so does a monitor changed for another within those 10 seconds. Measured on one board, with a
+capture device that gives no EDID: its cable pulled and put back, and its power switched off and on, were
+each noticed with no program asking, and the console's picture came back.
 
 Not yet known: whether a driver-owned GTT root sticks, how a panel takes the LVDS words, and a
 monitor's EDID through the receiver (the one capture device tried gave none). A panel without EDID, VBT

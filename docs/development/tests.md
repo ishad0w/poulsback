@@ -300,7 +300,8 @@ including live BAR faults, cached IRQ sealing and the cursor fast path.
 The source-bound vblank fixture covers:
 
 - a timer disable during the IRQ seal;
-- the count going on one line before the vblank starts, from the pipe's own HTOTAL and VBLANK;
+- the count going on one line before the vblank starts, from the pipe's own HTOTAL and VBLANK, and on
+  Tunnel Creek's pipe B alone past the pixel in that line at which its counter waits;
 - a nonzero cached counter;
 - replay only after live mapping validation;
 - retained IRQ ownership on inaccessible HOLD.
@@ -362,7 +363,7 @@ The same command also runs:
 - the stop of pipes that a power cut left lit;
 - Poulsbo's LVDS init with and without a panel mode, Oak Trail's over its DDC buses
   and Tunnel Creek's over the GPIO bus alone;
-- the SDVO encoder's init with each of its steps failing in turn, and its VGA detection;
+- the SDVO encoder's init with each of its steps failing in turn, its VGA detection and its HDMI detection in and out of a poll;
 - the takeover of the firmware framebuffer, only after the SGX identity gate.
 
 All of these display cases are CPU contract checks, not qualification of those physical panels.

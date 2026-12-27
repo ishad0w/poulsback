@@ -2092,7 +2092,18 @@
  
  	/* XXX Should this validation be moved to intel_opregion.c? */
  	if (dev_priv->opregion.vbt) {
-@@ -560,14 +357,10 @@ int psb_intel_init_bios(struct drm_devic
+@@ -552,7 +349,9 @@ int psb_intel_init_bios(struct drm_devic
+ 		}
+ 
+ 		if (!vbt) {
+-			dev_err(dev->dev, "VBT signature missing\n");
++			/* A Tunnel Creek board without a panel has none. */
++			dev_printk(IS_TNC(dev) ? KERN_INFO : KERN_ERR, dev->dev,
++				   "VBT signature missing\n");
+ 			pci_unmap_rom(pdev, bios);
+ 			return -1;
+ 		}
+@@ -560,14 +359,10 @@ int psb_intel_init_bios(struct drm_devic
  	}
  
  	/* Grab useful general dxefinitions */
@@ -2117,6 +2128,15 @@
  
  #include <drm/drm_print.h>
  
+@@ -47,7 +48,7 @@
+ 			break;						\
+ 		}							\
+ 		if (W && !(in_dbg_master()))				\
+-			msleep(W);					\
++			usleep_range(50, 100);			\
+ 	}								\
+ 	ret__;								\
+ })
 @@ -169,6 +170,20 @@
  	GMBUS_REG_READ(gpio->reg);
  }
@@ -4194,7 +4214,25 @@
  	connector->ddc = i2c_adap;
  
  	/*
-@@ -422,6 +454,9 @@
+@@ -403,7 +435,8 @@
+ 			}
+ 		}
+ 	} else
+-		dev_err(dev->dev, "No ddc adapter available!\n");
++		dev_printk(IS_TNC(dev) ? KERN_INFO : KERN_ERR, dev->dev,
++			   "No ddc adapter available!\n");
+ 	/*
+ 	 * If we didn't get EDID, try geting panel timing
+ 	 * from configuration data
+@@ -417,11 +450,16 @@
+ 
+ 	/* If we still don't have a mode after all that, give up. */
+ 	if (!mode_dev->panel_fixed_mode) {
+-		dev_err(dev->dev, "Found no modes on the lvds, ignoring the LVDS\n");
++		/* As on a Tunnel Creek board without a panel. */
++		dev_printk(IS_TNC(dev) ? KERN_INFO : KERN_ERR, dev->dev,
++			   "Found no modes on the lvds, ignoring the LVDS\n");
+ 		goto err_unlock;
  	}
  
  out:
@@ -5647,7 +5685,7 @@
  #define IS_PSB(drm) ((to_pci_dev((drm)->dev)->device & 0xfffe) == 0x8108)
  #define IS_MRST(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x4100)
 -#define IS_CDV(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x0be0)
-+/* Tunnel Creek (Atom E6xx, HW-TNC-001 to HW-TNC-011): IS_MRST matches it too. */
++/* Tunnel Creek (Atom E6xx, HW-TNC-001 to HW-TNC-013): IS_MRST matches it too. */
 +#define IS_TNC(drm) (to_pci_dev((drm)->dev)->device == 0x4108)
  
  /* Hardware offsets */
@@ -7279,7 +7317,7 @@
  static enum drm_connector_status
  psb_intel_sdvo_hdmi_sink_detect(struct drm_connector *connector)
  {
-@@ -1276,13 +1268,6 @@
+@@ -1276,14 +1268,9 @@
  			psb_intel_sdvo->ddc_bus = saved_ddc;
  	}
  
@@ -7290,19 +7328,23 @@
 -	if (edid == NULL)
 -		edid = psb_intel_sdvo_get_analog_edid(connector);
 -
- 	status = connector_status_unknown;
+-	status = connector_status_unknown;
++	/* HW-TNC-013: a display sensed without an EDID is connected on Tunnel Creek.
++	 * The poll drops "unknown", and the screen would stay dark. */
++	status = IS_TNC(connector->dev) ? connector_status_connected : connector_status_unknown;
  	if (edid != NULL) {
  		/* DDC bus is shared, match EDID to connector type */
-@@ -1307,7 +1292,7 @@
+ 		if (edid->input & DRM_EDID_INPUT_DIGITAL) {
+@@ -1307,7 +1294,7 @@
  }
  
  static enum drm_connector_status
 -psb_intel_sdvo_detect(struct drm_connector *connector, bool force)
-+psb_intel_sdvo_detect_body(struct drm_connector *connector)
++psb_intel_sdvo_detect_body(struct drm_connector *connector, bool force)
  {
  	uint16_t response;
  	struct psb_intel_sdvo *psb_intel_sdvo = intel_attached_sdvo(connector);
-@@ -1318,10 +1303,11 @@
+@@ -1318,10 +1305,11 @@
  				  SDVO_CMD_GET_ATTACHED_DISPLAYS, NULL, 0))
  		return connector_status_unknown;
  
@@ -7316,7 +7358,20 @@
  
  	if (!psb_intel_sdvo_read_response(psb_intel_sdvo, &response, 2))
  		return connector_status_unknown;
-@@ -1347,8 +1333,6 @@
+@@ -1335,6 +1323,12 @@
+ 
+ 	psb_intel_sdvo->attached_output = response;
+ 
++	/* The poll, with a display still sensed: what its EDID said stays. */
++	if (!force && IS_TMDS(psb_intel_sdvo_connector) &&
++	    connector->status == connector_status_connected &&
++	    (psb_intel_sdvo_connector->output_flag & response))
++		return connector_status_connected;
++
+ 	psb_intel_sdvo->has_hdmi_monitor = false;
+ 	psb_intel_sdvo->has_hdmi_audio = false;
+ 
+@@ -1347,8 +1341,6 @@
  
  		/* if we have an edid check it matches the connection */
  		edid = psb_intel_sdvo_get_edid(connector);
@@ -7325,7 +7380,7 @@
  		if (edid != NULL) {
  			if (edid->input & DRM_EDID_INPUT_DIGITAL)
  				ret = connector_status_disconnected;
-@@ -1382,16 +1366,6 @@
+@@ -1382,16 +1374,6 @@
  
  	/* set the bus switch and get the modes */
  	edid = psb_intel_sdvo_get_edid(connector);
@@ -7342,7 +7397,7 @@
  	if (edid != NULL) {
  		struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
  		bool monitor_is_digital = !!(edid->input & DRM_EDID_INPUT_DIGITAL);
-@@ -1549,7 +1523,19 @@
+@@ -1549,7 +1531,19 @@
  
  }
  
@@ -7354,7 +7409,7 @@
 +
 +	if (gma_display_get(connector->dev))
 +		return connector_status_unknown;
-+	ret = psb_intel_sdvo_detect_body(connector);
++	ret = psb_intel_sdvo_detect_body(connector, force);
 +	gma_display_put(connector->dev);
 +	return ret;
 +}
@@ -7363,7 +7418,7 @@
  {
  	struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
  
-@@ -1563,6 +1549,17 @@
+@@ -1563,6 +1557,17 @@
  	return !list_empty(&connector->probed_modes);
  }
  
@@ -7381,7 +7436,7 @@
  static void psb_intel_sdvo_destroy(struct drm_connector *connector)
  {
  	struct gma_connector *gma_connector = to_gma_connector(connector);
-@@ -1588,7 +1585,7 @@
+@@ -1588,7 +1593,7 @@
  }
  
  static int
@@ -7390,7 +7445,7 @@
  			struct drm_property *property,
  			uint64_t val)
  {
-@@ -1597,11 +1594,13 @@
+@@ -1597,11 +1602,13 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(connector->dev);
  	uint16_t temp_value;
  	uint8_t cmd;
@@ -7408,7 +7463,7 @@
  
  	if (property == dev_priv->force_audio_property) {
  		int i = val;
-@@ -1637,7 +1636,7 @@
+@@ -1637,7 +1644,7 @@
  		if (psb_intel_sdvo_connector->cur_##name == temp_value) return 0; \
  		if (psb_intel_sdvo_connector->max_##name < temp_value) return -EINVAL; \
  		cmd = SDVO_CMD_SET_##NAME; \
@@ -7417,7 +7472,7 @@
  		goto set_value; \
  	}
  
-@@ -1654,51 +1653,43 @@
+@@ -1654,51 +1661,43 @@
  	} else if (IS_TV_OR_LVDS(psb_intel_sdvo_connector)) {
  		temp_value = val;
  		if (psb_intel_sdvo_connector->left == property) {
@@ -7485,7 +7540,7 @@
  			cmd = SDVO_CMD_SET_OVERSCAN_V;
  			goto set_value;
  		}
-@@ -1722,19 +1713,36 @@
+@@ -1722,19 +1721,36 @@
  set_value:
  	if (!psb_intel_sdvo_set_value(psb_intel_sdvo, cmd, &temp_value, 2))
  		return -EIO;
@@ -7528,7 +7583,7 @@
  static void psb_intel_sdvo_save(struct drm_connector *connector)
  {
  	struct drm_device *dev = connector->dev;
-@@ -1744,7 +1752,7 @@
+@@ -1744,7 +1760,7 @@
  	sdvo->saveSDVO = REG_READ(sdvo->sdvo_reg);
  }
  
@@ -7537,7 +7592,7 @@
  {
  	struct drm_device *dev = connector->dev;
  	struct drm_encoder *encoder = &gma_attached_encoder(connector)->base;
-@@ -1753,11 +1761,16 @@
+@@ -1753,11 +1769,16 @@
  
  	REG_WRITE(sdvo->sdvo_reg, sdvo->saveSDVO);
  
@@ -7559,7 +7614,7 @@
  }
  
  static const struct drm_encoder_helper_funcs psb_intel_sdvo_helper_funcs = {
-@@ -1768,18 +1781,61 @@
+@@ -1768,18 +1789,61 @@
  	.commit = gma_encoder_commit,
  };
  
@@ -7622,7 +7677,7 @@
  };
  
  static void psb_intel_sdvo_enc_destroy(struct drm_encoder *encoder)
-@@ -1885,6 +1941,11 @@
+@@ -1885,6 +1949,11 @@
  		speed = mapping->i2c_speed;
  	}
  
@@ -7634,7 +7689,7 @@
  	if (pin < GMBUS_NUM_PORTS) {
  		sdvo->i2c = &dev_priv->gmbus[pin].adapter;
  		gma_intel_gmbus_set_speed(sdvo->i2c, speed);
-@@ -1954,6 +2015,7 @@
+@@ -1954,6 +2023,7 @@
  
  	connector->base.save = psb_intel_sdvo_save;
  	connector->base.restore = psb_intel_sdvo_restore;
@@ -7642,7 +7697,18 @@
  
  	gma_connector_attach_encoder(&connector->base, &encoder->base);
  }
-@@ -2062,7 +2124,8 @@
+@@ -1991,7 +2061,9 @@
+ 
+ 	intel_connector = &psb_intel_sdvo_connector->base;
+ 	connector = &intel_connector->base;
+-	// connector->polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
++	/* HW-TNC-013: no hotplug interrupt; a poll is a few short transfers. */
++	if (IS_TNC(encoder->dev))
++		connector->polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
+ 	encoder->encoder_type = DRM_MODE_ENCODER_TMDS;
+ 	connector->connector_type = DRM_MODE_CONNECTOR_DVID;
+ 
+@@ -2062,7 +2134,8 @@
  
  	intel_connector = &psb_intel_sdvo_connector->base;
  	connector = &intel_connector->base;
@@ -7652,7 +7718,7 @@
  	encoder->encoder_type = DRM_MODE_ENCODER_DAC;
  	connector->connector_type = DRM_MODE_CONNECTOR_VGA;
  
-@@ -2405,16 +2468,23 @@
+@@ -2405,16 +2478,23 @@
  {
  	struct psb_intel_sdvo *sdvo = adapter->algo_data;
  
@@ -7681,7 +7747,7 @@
  }
  
  static const struct i2c_algorithm psb_intel_sdvo_ddc_proxy = {
-@@ -2430,6 +2500,8 @@
+@@ -2430,6 +2510,8 @@
  	snprintf(sdvo->ddc.name, I2C_NAME_SIZE, "SDVO DDC proxy");
  	sdvo->ddc.dev.parent = dev->dev;
  	sdvo->ddc.algo_data = sdvo;
@@ -7690,7 +7756,7 @@
  	sdvo->ddc.algo = &psb_intel_sdvo_ddc_proxy;
  
  	return i2c_add_adapter(&sdvo->ddc) == 0;
-@@ -2438,6 +2510,7 @@
+@@ -2438,6 +2520,7 @@
  bool psb_intel_sdvo_init(struct drm_device *dev, int sdvo_reg)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
@@ -7698,7 +7764,7 @@
  	struct gma_encoder *gma_encoder;
  	struct psb_intel_sdvo *psb_intel_sdvo;
  	int i;
-@@ -2449,16 +2522,19 @@
+@@ -2449,16 +2532,19 @@
  	psb_intel_sdvo->sdvo_reg = sdvo_reg;
  	psb_intel_sdvo->target_addr = psb_intel_sdvo_get_target_addr(dev, sdvo_reg) >> 1;
  	psb_intel_sdvo_select_i2c_bus(dev_priv, psb_intel_sdvo, sdvo_reg);
@@ -7724,7 +7790,7 @@
  
  	/* Read the regs to test if we can talk to the device */
  	for (i = 0; i < 0x40; i++) {
-@@ -2519,9 +2595,12 @@
+@@ -2519,9 +2605,12 @@
  	return true;
  
  err:
@@ -8192,7 +8258,7 @@
  
  	reg_val = REG_READ(pipeconf_reg);
  
-@@ -478,16 +504,22 @@ u32 gma_crtc_get_vblank_counter(struct drm_crtc *crtc)
+@@ -478,16 +504,24 @@ u32 gma_crtc_get_vblank_counter(struct drm_crtc *crtc)
  	do {
  		high1 = ((REG_READ(high_frame) & PIPE_FRAME_HIGH_MASK) >>
  			 PIPE_FRAME_HIGH_SHIFT);
@@ -8205,10 +8271,12 @@
  
 -	count = (high1 << 8) | low;
 +	/* Count vblank starts, as the vblank interrupt sees them: the raw
-+	 * frame counter increments at the start of active (HW-DISP-004). */
++	 * frame counter increments at the start of active (HW-DISP-004); on
++	 * Tunnel Creek's pipe B from past the pixel it waits at (HW-TNC-012). */
 +	count = poulsback_display_vblank_count(
 +		(high1 << 8) | (low & PIPE_FRAME_LOW_MASK) >> PIPE_FRAME_LOW_SHIFT,
-+		low & PIPE_PIXEL_MASK, REG_READ(map->htotal), REG_READ(map->vblank));
++		low & PIPE_PIXEL_MASK, REG_READ(map->htotal), REG_READ(map->vblank),
++		IS_TNC(dev) && pipe ? (REG_READ(map->hsync) & 0x1fff) + 1 : 0);
 +	dev_priv->poulsback_vblank_count[pipe] = count;
  
  err_gma_power_end:

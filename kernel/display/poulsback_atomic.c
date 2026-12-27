@@ -947,11 +947,12 @@ void psb_intel_disable_unused(struct drm_device *dev)
  * (drm_crtc_vblank_helper_get_vblank_timestamp): lines and pixels from the end
  * of vblank, negative inside it, from the pipe's pixel counter as i915 reads
  * this display generation (i915_get_crtc_scanoutpos). In vblank from the
- * start of line vblank_start - 1, where the vblank count
- * advances (poulsback_display_vblank_count), so a count and its timestamp name
- * the same vblank; i915 shifts by htotal - hsync_start for its own counter. Without
- * this query DRM stamps each vblank at interrupt time, and the interrupt's latency is
- * the stamp's jitter (IGT kms_flip calibrate_ts). A disabled pipe has only
+ * start of line vblank_start - 1 (HW-TNC-012: later in it on Tunnel Creek's
+ * pipe B), where the vblank count advances (poulsback_display_vblank_count), so
+ * a count and its timestamp name the same vblank; i915 shifts by
+ * htotal - hsync_start for its own counter. Without this query DRM stamps each
+ * vblank at interrupt time, and the interrupt's latency is the stamp's jitter
+ * (IGT kms_flip calibrate_ts). A disabled pipe has only
  * PIPECONF read (HW-DISP-001), as gma_crtc_get_vblank_counter does. */
 bool psb_intel_crtc_get_scanout_position(struct drm_crtc *crtc, bool in_vblank_irq, int *vpos,
 					 int *hpos, ktime_t *stime, ktime_t *etime,
@@ -966,7 +967,7 @@ bool psb_intel_crtc_get_scanout_position(struct drm_crtc *crtc, bool in_vblank_i
 	struct drm_psb_private *p = to_drm_psb_private(dev);
 	const struct psb_offset *map = &p->regmap[pipe];
 	bool enabled = false;
-	int width = 0;
+	int width = 0, past = 0;
 
 	if (!htotal || !gma_power_begin(dev, false))
 		return false;
@@ -981,6 +982,8 @@ bool psb_intel_crtc_get_scanout_position(struct drm_crtc *crtc, bool in_vblank_i
 		if (etime)
 			*etime = ktime_get();
 		width = ((REG_READ(map->htotal) >> 16) & 0x1fff) + 1;
+		if (IS_TNC(dev) && pipe) /* HW-TNC-012 */
+			past = (REG_READ(map->hsync) & 0x1fff) + 1;
 	}
 unlock:
 	spin_unlock_irqrestore(&p->irqmask_lock, flags);
@@ -991,7 +994,7 @@ unlock:
 	 * the mode's where the pipe's clock is not the pixel clock (Oak Trail
 	 * HDMI, HW-GMA600-013): lines in those units, hpos in the mode's. */
 	vtotal = mode->crtc_vtotal * width;
-	vbl_start = (mode->crtc_vblank_start - 1) * width;
+	vbl_start = (mode->crtc_vblank_start - 1) * width + past;
 	vbl_end = mode->crtc_vblank_end * width;
 	position = min(position, vtotal - 1);
 	if (position >= vbl_start)
