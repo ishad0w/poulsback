@@ -6,7 +6,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 
 /* Tunnel Creek (Atom E6xx, 8086:4108): what differs from Oak Trail's display block and Poulsbo's
- * power code (docs/hardware/platforms.md, HW-TNC-001 to HW-TNC-013). */
+ * power code (docs/hardware/platforms.md, HW-TNC-001 to HW-TNC-015). */
 #include "poulsback_tunnel_creek.h"
 
 #include <linux/delay.h>
@@ -35,7 +35,17 @@
 /* Tunnel Creek's second display function only (HW-TNC-009) */
 #define TNC_DPLL_B_LOCK (1 << 16) /* in DPLL_TEST */
 #define TNC_CDVO_CONTROL 0x07000
+#define TNC_CDVO_OFF 0x40
 #define TNC_CDVO_READY 0x50
+#define TNC_CDVO_UNSET 0x60 /* as a firmware leaves it that has not set up the link */
+#define TNC_CDVO_RESET 0x51
+/* The rest of the link's analog part (HW-TNC-014) */
+#define TNC_CDVO_STROBE 0x0700c
+#define TNC_CDVO_LEVELS 0x07010
+#define TNC_CDVO_TERMINATION 0x07014
+#define TNC_CDVO_STALL 0x6102c
+#define TNC_CDVO_LINK 0x61170
+#define TNC_CDVO_LINK_ON 0x20022160
 #define TNC_CHICKEN_PIPEB_PALETTE (1 << 6) /* in DSPCHICKENBIT */
 
 static void tnc_gtt_free(struct page *table, unsigned int order)
@@ -214,6 +224,70 @@ static void tnc_pipe_b_pair(struct drm_device *dev, u32 reg, int low, int high)
 	REG_WRITE_AUX(reg, value);
 }
 
+static void tnc_link_reset(struct drm_device *dev)
+{
+	REG_WRITE_AUX(TNC_CDVO_CONTROL, TNC_CDVO_RESET);
+	REG_WRITE_AUX(TNC_CDVO_CONTROL, TNC_CDVO_READY);
+}
+
+/* HW-TNC-014: the analog part of the SDVO link, after a start whose firmware left it unset; it then
+ * stays. Nothing is written in any other state. Pipe B and the port are off, its PLL runs. The
+ * encoder's mode set has written the port's word before this; it comes back at the end, still off.
+ * The strobe is trained twice, six pulses each, before the termination is calibrated. */
+static int tnc_link_setup(struct drm_device *dev)
+{
+	u32 before = REG_READ_AUX(TNC_CDVO_CONTROL), after, port;
+	int round, pulse;
+
+	if (before == TNC_CDVO_READY)
+		return 0;
+	if (before != TNC_CDVO_UNSET) {
+		drm_err(dev, "Tunnel Creek: SDVO link in an unknown state (0x%08x)\n", before);
+		return POULSBACK_ERRSITE(-EIO);
+	}
+	/* A pipe that did not stop (tnc_wait_pipe_b has said so) keeps the link as it is. */
+	if (REG_READ(PIPEBCONF) & (PIPEACONF_ENABLE | PIPECONF_ACTIVE))
+		return POULSBACK_ERRSITE(-EBUSY);
+	port = REG_READ_AUX(SDVOB) & ~SDVO_ENABLE;
+	REG_WRITE_AUX(SDVOB, 0);
+	REG_WRITE_AUX(TNC_CDVO_STALL, 0);
+	REG_WRITE_AUX(TNC_CDVO_LINK, 0);
+	REG_WRITE_AUX(TNC_CDVO_STALL, 0xf);
+	REG_WRITE_AUX(TNC_CDVO_CONTROL, TNC_CDVO_OFF);
+	for (round = 0; round < 2; round++) {
+		tnc_link_reset(dev);
+		REG_WRITE_AUX(TNC_CDVO_TERMINATION, 0x4800);
+		REG_WRITE_AUX(TNC_CDVO_STROBE, 0xbb4ff);
+		REG_WRITE_AUX(TNC_CDVO_LINK, TNC_CDVO_LINK_ON);
+		REG_WRITE_AUX(TNC_CDVO_LEVELS, 0x06000200);
+		for (pulse = 0; pulse < 6; pulse++) {
+			REG_WRITE_AUX(TNC_CDVO_STROBE, 0x08000);
+			REG_WRITE_AUX(TNC_CDVO_STROBE, 0x8b400);
+			REG_WRITE_AUX(TNC_CDVO_STROBE, 0x8b4ff);
+		}
+	}
+	tnc_link_reset(dev);
+	REG_WRITE_AUX(TNC_CDVO_LEVELS, 0x02000200);
+	REG_WRITE_AUX(TNC_CDVO_TERMINATION, 0x4000);
+	REG_WRITE_AUX(TNC_CDVO_LINK, TNC_CDVO_LINK_ON);
+	REG_WRITE_AUX(TNC_CDVO_LEVELS, 0x02000200);
+	REG_WRITE_AUX(TNC_CDVO_TERMINATION, 0x0800);
+	REG_WRITE_AUX(TNC_CDVO_TERMINATION, 0x4800);
+	REG_WRITE_AUX(TNC_CDVO_TERMINATION, 0);
+	REG_WRITE_AUX(TNC_CDVO_CONTROL, TNC_CDVO_OFF);
+	REG_WRITE_AUX(TNC_CDVO_CONTROL, TNC_CDVO_READY);
+	REG_WRITE_AUX(TNC_CDVO_TERMINATION, 0x4000);
+	REG_WRITE_AUX(TNC_CDVO_LINK, TNC_CDVO_LINK_ON);
+	REG_WRITE_AUX(SDVOB, port);
+	after = REG_READ_AUX(TNC_CDVO_CONTROL);
+	if (after != TNC_CDVO_READY) {
+		drm_err(dev, "Tunnel Creek: SDVO link does not take its set-up (0x%08x)\n", after);
+		return POULSBACK_ERRSITE(-EIO);
+	}
+	drm_info(dev, "Tunnel Creek: SDVO link set up\n");
+	return 0;
+}
+
 int tnc_sdvo_mode_set(struct drm_crtc *crtc, struct drm_display_mode *mode,
 		      struct drm_display_mode *adjusted_mode, int x, int y,
 		      struct drm_framebuffer *old_fb)
@@ -261,6 +335,9 @@ int tnc_sdvo_mode_set(struct drm_crtc *crtc, struct drm_display_mode *mode,
 		ret = POULSBACK_ERRSITE(-EIO);
 		goto out;
 	}
+	ret = tnc_link_setup(dev);
+	if (ret)
+		goto out;
 
 	tnc_pipe_b_pair(dev, PIPEBSRC, mode->crtc_vdisplay, mode->crtc_hdisplay);
 	tnc_pipe_b_pair(dev, HTOTAL_B, adjusted_mode->crtc_hdisplay, adjusted_mode->crtc_htotal);
@@ -450,7 +527,7 @@ static void tnc_chip_teardown(struct drm_device *dev)
 static int tnc_output_init(struct drm_device *dev)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-	u32 cdvo;
+	u32 link;
 
 	oaktrail_lvds_init(dev, &dev_priv->mode_dev);
 	if (!dev_priv->aux_pdev)
@@ -458,11 +535,11 @@ static int tnc_output_init(struct drm_device *dev)
 	/* Without the GMBUS the chip setup has said so. */
 	if (!dev_priv->aux_pdev || !dev_priv->gmbus)
 		return 0;
-	/* HW-TNC-009: the firmware may leave the SDVO link's analog part unset.
-	 * The driver does not set it up; it then leaves the port alone. */
-	cdvo = REG_READ_AUX(TNC_CDVO_CONTROL);
-	if (cdvo != TNC_CDVO_READY)
-		drm_info(dev, "Tunnel Creek: SDVO link not set up (0x%08x)\n", cdvo);
+	/* The receiver answers without the link, which the first mode sets up. */
+	link = REG_READ_AUX(TNC_CDVO_CONTROL);
+	if (link != TNC_CDVO_READY && link != TNC_CDVO_UNSET)
+		drm_warn(dev, "Tunnel Creek: SDVO link in an unknown state (0x%08x), no HDMI\n",
+			 link);
 	else if (!psb_intel_sdvo_init(dev, SDVOB))
 		drm_warn(dev, "Tunnel Creek: the SDVO output did not start, no HDMI\n");
 	return 0;

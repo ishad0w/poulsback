@@ -145,6 +145,7 @@ ITEMS = {
         r"static bool psb_intel_sdvo_set_colorimetry\(",
         r"static bool psb_intel_sdvo_set_avi_infoframe\(",
         r"static bool psb_intel_sdvo_set_tv_format\(",
+        r"static void psb_intel_sdvo_wake\(",
         r"static void psb_intel_sdvo_mode_set\(",
         r"static void psb_intel_sdvo_dpms\(",
         r"static int psb_intel_sdvo_restore\(",

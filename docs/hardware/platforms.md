@@ -268,15 +268,13 @@ driver logs that the output did not start.
 and link control exist on PCI device 3 alone, its plane and palette on device 2 alone, and its timings
 and pipe word on both. Its vblank arrives on device 2's interrupt as the pipe event, bit 4, as on Oak
 Trail ([HW-GMA600-013](../re/register.md#hw-gma600-013)); bit 5 never rises. The driver creates the
-output when device 3 and its GMBUS are there and the firmware has set up the link's analog part
-(`0x7000` reads `0x50`), waits for the PLL's lock and drives the port with the stall bit. Before it
-loads pipe B's palette it sets bit 6 of `DSPCHICKENBIT` (`0x70400`): without it a write to that palette
-can hang. The PLL keeps running when the output goes off. Measured on one board (receiver `04:ae`, 25
-to 165 MHz): 1024x768 and 1920x1080 at 60 Hz and 1280x1024 at 75 Hz, 32 bit, shown, and 36 changes
-between them without an error. The driver takes a clock that the PLL reaches within 0.46%; the largest
-difference measured is 0.44%, at 1280x1024. That board's firmware left the link unset (`0x7000`
-read `0x60`) in the one start with nothing connected to the HDMI port and in both starts with a
-connected capture device switched off, and set it up in the starts with that device on. The driver does not set it up itself.
+output when device 3 and its GMBUS are there, `0x7000` reads `0x50` or `0x60` and a receiver answers,
+waits for the PLL's lock, sets up the link's analog part if the firmware has not (HW-TNC-014) and drives
+the port with the stall bit. Before it loads pipe B's palette it sets bit 6 of `DSPCHICKENBIT`
+(`0x70400`): without it a write to that palette can hang. The PLL keeps running when the output goes
+off. Measured on one board (receiver `04:ae`, 25 to 165 MHz): 1024x768 and 1920x1080 at 60 Hz and
+1280x1024 at 75 Hz, 32 bit, shown, and 36 changes between them without an error. The driver takes a
+clock that the PLL reaches within 0.46%; the largest difference measured is 0.44%, at 1280x1024.
 
 <a id="hw-tnc-010"></a>**HW-TNC-010, the end of a GMBUS transfer.** On `4108` the driver sends each
 message as a wait cycle (a one-byte offset and the read after it as one index cycle), then the STOP as
@@ -307,18 +305,41 @@ since the position does not run with the time. Measured on one board at 1024x768
 
 <a id="hw-tnc-013"></a>**HW-TNC-013, a display that comes or goes.** The driver uses no hotplug
 interrupt of the SDVO port. From the load on it asks the receiver every 10 seconds whether it senses a
-display, on `4108` alone: four short transfers, together about 3.1 ms. A page flip that comes
-meanwhile can wait for them, and longer when a display appears and its EDID is read; the longest
-question measured took 26 ms. While a display stays, its EDID is not read again. A display that is sensed but gives no EDID counts as connected, with the kernel's
-modes up to 1024x768. It keeps them until a program asks for the outputs, even if its EDID would answer
-later; so does a monitor changed for another within those 10 seconds. Measured on one board, with a
-capture device that gives no EDID: its cable pulled and put back, and its power switched off and on, were
-each noticed with no program asking, and the console's picture came back.
+display, on `4108` alone: four short transfers, together about 3.1 ms. A page flip that comes meanwhile
+can wait for them, and longer when a display appears and its EDID is read; the longest question measured
+took 26 ms. While a display stays, its EDID is not read again. A display that is sensed but gives no
+EDID counts as connected, with the kernel's modes up to 1024x768. It keeps them until a program asks for
+the outputs, even if its EDID would answer later; so does a monitor changed for another within those 10
+seconds. Measured on one board, with a capture device whose EDID the driver could not read then
+(HW-TNC-015): its cable pulled and put back, and its power switched off and on, were each noticed with
+no program asking, and the console's picture came back.
 
-Not yet known: whether a driver-owned GTT root sticks, how a panel takes the LVDS words, and a
-monitor's EDID through the receiver (the one capture device tried gave none). A panel without EDID, VBT
-or GCT mode needs an EDID file named on the kernel command line, and the LPC bridge's GPIO base set
-([panel description](../internals/kernel/display.md#panel-description-and-mode)).
+<a id="hw-tnc-014"></a>**HW-TNC-014, the SDVO link's analog part.** `0x7000` on device 3 reads `0x50`
+when it is set up. One board's firmware left it unset (`0x60`) in the starts with nothing connected to
+the HDMI port and in both starts with a connected capture device switched off, and set it up in the
+starts with that device on. From `0x60` the driver sets it up in the first mode set after the PLL's
+lock, with pipe B and the port off: stall count, two rounds of strobe training, termination, and
+`0x7000` back to `0x50`. A link that does not take it refuses the mode (`EIO`), and the next mode set
+tries again only if the register reads `0x60` once more. With `0x50`, or with any other value, the
+driver writes none of these registers. It ends in the words that the firmware leaves: `0x700c`
+`0x8b4ff`, `0x7010` `0x02000200`, `0x7014` `0x4000`, `0x6102c` `0xf` and `0x61170` `0x20022160`.
+Measured on that board: started with nothing connected, it showed the console once the cable was put in,
+without a restart, and again after the cable was pulled and put back.
+
+<a id="hw-tnc-015"></a>**HW-TNC-015, what the SDVO receiver needs.** The receiver takes a command's
+argument only at the STOP after it. The driver therefore sends each argument as a transfer of its own
+and then the opcode with the status read, all on one hold of the bus; with everything in one transfer
+the receiver answered "success" and ignored the argument. Firmware that finds no display leaves the
+receiver asleep: it reports the power state `0x88`, and `0x11` when it is awake (the display's half,
+then the encoder's). Asleep it answers commands but takes no signal from the link. Each mode set asks
+for the state and, if it is not `0x11`, switches the display's half on (`0x7d`), then the encoder's
+(`0x2c`), and waits 20 ms. The driver never resets the receiver: after a reset, tried while arguments
+still went out in one transfer, it was unusable until the machine restarted. Measured on one board
+(receiver `04:ae`): put to sleep, it was awake after the next mode set, and 1920x1080 was shown.
+
+Not yet known: whether a driver-owned GTT root sticks and how a panel takes the LVDS words. A panel
+without EDID, VBT or GCT mode needs an EDID file named on the kernel command line, and the LPC bridge's
+GPIO base set ([panel description](../internals/kernel/display.md#panel-description-and-mode)).
 
 ## Limits
 
