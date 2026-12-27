@@ -3,7 +3,8 @@
 
 /* The display overlay's register image (docs/internals/kernel/overlay.md, HW-OVL-001..005): the
  * 0x700 bytes one update loads at the bound pipe's vblank. Poulsbo takes EMGD's PLB overlay values,
- * Oak Trail psb_video's. No device access. */
+ * Oak Trail psb_video's, Tunnel Creek Poulsbo's with its own picture addresses, fetch counts,
+ * key mask and vertical tables (HW-TNC-016). No device access. */
 #ifndef POULSBACK_OVERLAY_REGS_H
 #define POULSBACK_OVERLAY_REGS_H
 
@@ -54,6 +55,10 @@ typedef int64_t s64;
 #define POULSBACK_OVL_SCLRKM 0x60
 #define POULSBACK_OVL_OCONFIG 0x64
 #define POULSBACK_OVL_OCMD 0x68
+/* Tunnel Creek: each picture's page; OBUF_* then holds the bytes from there (HW-TNC-016). In the
+ * order of OBUF_0Y..1V. */
+#define POULSBACK_OVL_OSTART_0Y 0x70
+#define POULSBACK_OVL_OSTART_0U 0x78
 #define POULSBACK_OVL_UVSCALEV 0xa4
 #define POULSBACK_OVL_Y_VCOEFS 0x200
 #define POULSBACK_OVL_Y_HCOEFS 0x300
@@ -69,6 +74,7 @@ typedef int64_t s64;
 enum poulsback_overlay_chip {
 	POULSBACK_OVERLAY_POULSBO,
 	POULSBACK_OVERLAY_OAKTRAIL,
+	POULSBACK_OVERLAY_TUNNEL_CREEK,
 };
 
 /* Memory layouts: NV12's plane 1 interleaves CbCr; YUV420's planes 1 and 2 are Cb and Cr, YVU420's

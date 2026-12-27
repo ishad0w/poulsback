@@ -28,8 +28,8 @@ without a compositor; the slowest Atoms can drop an occasional frame at 1080p.
 
 mpv decodes MPEG-2 in software by default; add `--hwdec-codecs=all` to decode it in hardware.
 
-Tunnel Creek has no overlay plane: every route draws the picture with the 3D engine, and 1080p on a
-full 1920x1080 screen stays below 30 fps.
+On Tunnel Creek 1080p on a full 1920x1080 screen reaches 30 fps only through the overlay plane; drawn by
+the 3D engine it stays below.
 
 MPEG-4 Part 2 has its own [limit under mpv](#mpeg-4-part-2-under-mpv).
 
@@ -250,7 +250,7 @@ lists the conditions and the available alternatives.
 
 Use the VA sink in the compositor session. The compositor owns plane assignment even when
 decode is accelerated. Weston 10's DRM backend showed eligible VA dma-bufs on the overlay
-on Poulsbo and Oak Trail; Tunnel Creek has no overlay.
+on Poulsbo and Oak Trail; this was not tried on Tunnel Creek.
 
 Start Weston, and run the `vaapisink` example [above](#gstreamer-vaapi-on-x11) in that session:
 

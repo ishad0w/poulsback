@@ -3,10 +3,11 @@
 
 /* The overlay register image (poulsback_overlay_regs.c): golden words per chip
  * for the frames of docs/internals/kernel/display.md's overlay section (EMGD's PLB
- * arithmetic on Poulsbo, psb_video's on Oak Trail), the admission limits, the
- * fetch counts, the pipe bit, and every filter table: each phase sums to 1.0
- * exactly, fits its encoding and stays within its rounding budget of a
- * double-precision Hann-windowed sinc; the centred phase is symmetric. */
+ * arithmetic on Poulsbo, psb_video's on Oak Trail, Poulsbo's rules with its own
+ * addresses and counts on Tunnel Creek), the admission limits, the fetch counts,
+ * the pipe bit, and every filter table: each phase sums to 1.0 exactly, fits its
+ * encoding and stays within its rounding budget of a double-precision
+ * Hann-windowed sinc; the centred phase is symmetric. */
 #include "../../kernel/display/poulsback_overlay_regs.h"
 
 #include <math.h>
@@ -55,6 +56,24 @@ static int64_t decode(uint16_t c)
     uint32_t e = (c >> 12) & 3, mantissa = c & 0xfff;
     int64_t value = (int64_t)mantissa << (21 - e - 12);
     return c & 0x8000 ? -value : value;
+}
+
+/* A double-precision table of the same filter: the encoded coefficients
+ * against it, one mantissa step of the tap's exponent allowed. */
+static double reference(uint32_t taps, double cutoff, uint32_t p, uint32_t t)
+{
+    double sum = 0, value = 0;
+    uint32_t n = taps * 16, j;
+
+    for (j = 0; j < taps; j++) {
+        int at = (int)(p + 32 * j) - (int)n;
+        double x = OVL_TEST_PI * at / (32.0 * cutoff);
+        double h = (at ? sin(x) / x : 1.0) * (0.5 - 0.5 * cos(OVL_TEST_PI * (p + 32 * j) / n));
+        sum += h;
+        if (j == t)
+            value = h;
+    }
+    return value / sum;
 }
 
 static uint32_t sw(uint32_t offset, uint32_t bytes)
@@ -175,6 +194,81 @@ static void golden_oaktrail(void)
     poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
     CHECK(WORD(im, OCONFIG) == 0x08000008);
     CHECK(WORD(im, YRGBSCALE) == 0xbfa06640 && WORD(im, UVSCALE) == 0x5fd03320);
+}
+
+/* Tunnel Creek (HW-TNC-016): Poulsbo's rules, with each picture address split at a page, whole
+ * fetch counts and no key compare unless a key is set. */
+static void golden_tunnel_creek(void)
+{
+    struct poulsback_overlay_image im, psb;
+    struct poulsback_overlay_source s = nv12(1920, 1080, 2048, 1088);
+    struct poulsback_overlay_dest d = dest(1920, 1080, 1);
+    uint32_t i, differ = 0;
+
+    CHECK(poulsback_overlay_check(&s, &d, 1920, 1080, 148500) == POULSBACK_OVERLAY_OK);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, false, 0, false);
+    for (i = 0; i < 6; i++) {
+        CHECK(im.word[POULSBACK_OVL_OBUF_0Y / 4 + i] == 0);
+        CHECK(im.word[POULSBACK_OVL_OSTART_0Y / 4 + i] == (i < 2 ? BASE : BASE + 0x220000));
+    }
+    CHECK(WORD(im, OSTRIDE) == 0x08000800);
+    CHECK(WORD(im, YRGB_VPH) == 0x80008000 && WORD(im, UV_VPH) == 0xc0004000);
+    CHECK(WORD(im, HORZ_PH) == 0 && WORD(im, INIT_PHS) == 0x00010000);
+    CHECK(WORD(im, DWINPOS) == 0 && WORD(im, DWINSZ) == 0x04380780);
+    CHECK(WORD(im, SWIDTH) == 0x03c00780 && WORD(im, SWIDTHSW) == 0x007800f0);
+    CHECK(WORD(im, SHEIGHT) == 0x021c0438);
+    CHECK(WORD(im, YRGBSCALE) == 0x00010000 && WORD(im, UVSCALE) == 0x80004000);
+    CHECK(WORD(im, UVSCALEV) == 0x00010000);
+    CHECK(WORD(im, OCLRC0) == 0x010c00fb && WORD(im, OCLRC1) == 0x91);
+    CHECK(WORD(im, DCLRKV) == 0 && WORD(im, DCLRKM) == 0);
+    CHECK(WORD(im, OCONFIG) == 0x00040000 && WORD(im, OCMD) == 0x2c01);
+    /* The tile offsets stay zero. */
+    for (i = 0x88 / 4; i < 0xa0 / 4; i++)
+        CHECK(im.word[i] == 0);
+
+    /* Two line buffers: 2-tap vertical tables, the sinc one radian wide on each side, to the
+     * nearest 64th. */
+    CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d));
+    for (i = 0; i < 17; i++) {
+        const uint16_t *y = (const uint16_t *)&im.word[POULSBACK_OVL_Y_VCOEFS / 4] + 2 * i;
+        const uint16_t *uv = (const uint16_t *)&im.word[POULSBACK_OVL_UV_VCOEFS / 4] + 2 * i;
+        double weight = reference(2, OVL_TEST_PI, i, 0) * 1048576;
+
+        CHECK(decode(y[0]) + decode(y[1]) == 1 << 20 && decode(uv[0]) + decode(uv[1]) == 1 << 20);
+        CHECK(fabs((double)decode(y[0]) - weight) <= 1 << 13);
+        CHECK(fabs((double)decode(uv[0]) - weight) <= 1 << 13);
+    }
+
+    /* The key; the other buffer. */
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, true, 0x0101fe, true);
+    CHECK(WORD(im, DCLRKV) == 0x0101fe && WORD(im, DCLRKM) == 0x80000000);
+    CHECK(WORD(im, OCMD) == 0x2c05);
+
+    /* A crop: the row and column go into the page's remainder and, from there, into the start. */
+    s = nv12(640, 360, 1024, 368);
+    s.x = 6, s.y = 10;
+    d = dest(640, 360, 0);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, false, 0, false);
+    CHECK(WORD(im, OSTART_0Y) == BASE + 0x2000 && WORD(im, OBUF_0Y) == 0x806);
+    CHECK(WORD(im, OSTART_0U) == BASE + 1024 * 368 + 0x1000 && WORD(im, OBUF_0U) == 0x406);
+    CHECK(WORD(im, SWIDTHSW) == (6u * 8 << 16 | 11u * 8));
+
+    /* Three line buffers: every word but the addresses, the counts and the mask is Poulsbo's. */
+    s = nv12(1024, 600, 1024, 608);
+    d = dest(1920, 1080, 1);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, false, 0, false);
+    poulsback_overlay_build(&psb, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d));
+    CHECK(poulsback_overlay_build_coefficients(&psb, POULSBACK_OVERLAY_POULSBO, &s, &d));
+    CHECK(WORD(im, OCONFIG) == 0x00040001 && WORD(im, SWIDTHSW) == 0x00400080);
+    for (i = 0; i < POULSBACK_OVL_IMAGE_BYTES / 4; i++)
+        differ += im.word[i] != psb.word[i];
+    CHECK(differ == 6 + 6 + 1 + 1);
+
+    /* Off: the pipe bit alone. */
+    poulsback_overlay_build_off(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, 1);
+    CHECK(WORD(im, OCONFIG) == POULSBACK_OVL_OCONFIG_PIPE_B && WORD(im, OCMD) == 0);
+    CHECK(WORD(im, OSTART_0Y) == 0);
 }
 
 /* XRGB8888 (HW-OVL-006): one plane at four bytes a pixel, chroma fields at
@@ -328,24 +422,6 @@ static void off_image(void)
     CHECK(WORD(im, OCONFIG) == 0x08000008 && WORD(im, OCMD) == 0);
 }
 
-/* A double-precision table of the same filter: the encoded coefficients
- * against it, one mantissa step of the tap's exponent allowed. */
-static double reference(uint32_t taps, double cutoff, uint32_t p, uint32_t t)
-{
-    double sum = 0, value = 0;
-    uint32_t n = taps * 16, j;
-
-    for (j = 0; j < taps; j++) {
-        int at = (int)(p + 32 * j) - (int)n;
-        double x = OVL_TEST_PI * at / (32.0 * cutoff);
-        double h = (at ? sin(x) / x : 1.0) * (0.5 - 0.5 * cos(OVL_TEST_PI * (p + 32 * j) / n));
-        sum += h;
-        if (j == t)
-            value = h;
-    }
-    return value / sum;
-}
-
 /* One step of a coefficient's encoding, in units of 2^-20. */
 static int64_t step(uint16_t word, uint32_t bits)
 {
@@ -493,6 +569,7 @@ int main(void)
     rgb();
     golden_poulsbo();
     golden_oaktrail();
+    golden_tunnel_creek();
     planar_and_crop();
     limits();
     off_image();

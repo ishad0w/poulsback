@@ -10,7 +10,7 @@ struct drm_crtc;
 struct drm_device;
 struct drm_file;
 
-/* The display overlay plane of Poulsbo and Oak Trail (docs/internals/kernel/overlay.md). A failed
+/* The display overlay plane (docs/internals/kernel/overlay.md). A failed
  * init is logged and leaves the device without the plane. */
 void poulsback_overlay_init(struct drm_device *);
 /* After drm_atomic_helper_check_modeset: a commit that stops, starts or sets the mode of the

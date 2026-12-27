@@ -214,6 +214,8 @@ cursor images live, and when a cursor image is copied.
 
 Each pipe's primary is a universal plane listing the formats gma500's base programming shows:
 C8, XRGB1555, RGB565, XRGB8888 and ARGB8888 (alpha ignored). SETCRTC refuses any other format.
+Tunnel Creek's leaves out XRGB1555, over which its overlay stops
+([HW-TNC-016](../../hardware/platforms.md#hw-tnc-016)).
 
 The plane covers the whole pipe unscaled, except on Poulsbo for a typed XRGB8888 image scaled
 over the whole pipe, which the overlay shows while this plane is off

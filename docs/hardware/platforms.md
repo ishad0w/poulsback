@@ -217,13 +217,11 @@ gating, no power island and no PUnit port. The identity gate is the same as on t
 `4108`, logs the words it read when it refuses. There is no backlight control, and system sleep is
 refused. As on the other IDs the device is never runtime-suspended.
 
-<a id="hw-tnc-004"></a>**HW-TNC-004, device 3, ASLE, rotation and overlay.** The driver takes PCI
+<a id="hw-tnc-004"></a>**HW-TNC-004, device 3, ASLE and rotation.** The driver takes PCI
 device 3 as the second display function only when it is `8086:8182` with its register BAR assigned;
 otherwise it has no second function. It never arms the OpRegion's ASLE interface on `4108`, which
 carries the firmware's backlight requests. The plane's 180-degree bit is measured on Oak Trail only
-(HW-GMA600-009), so `4108`'s planes have no rotation property. The overlay is qualified under
-Poulsbo's and Oak Trail's FIFO settings ([HW-OVL-006](../re/register.md#hw-ovl-006)), not under these
-(HW-TNC-007), so `4108` has no overlay plane.
+(HW-GMA600-009), so `4108`'s planes have no rotation property.
 
 <a id="hw-tnc-005"></a>**HW-TNC-005, a driver-owned GTT.** When the firmware leaves the GTT root 0, the
 driver allocates the table itself, sized by the table BAR (256 KiB for a 256 MiB aperture): zeroed
@@ -289,8 +287,9 @@ register access, keeps the unit's own clocks on after the firmware's boot and re
 status after each kick, as on Oak Trail. It loads the same firmware and offers the strides 512, 1024,
 2048 and 4096, not Oak Trail's 1280. Measured on one board: test clips of H.264, MPEG-2, MPEG-4 and
 VC-1 give case by case the results of the other two chips, and H.264 at 1920x1080 decodes at 64 to 81
-frames per second when nothing is shown. Without an overlay plane (HW-TNC-004) the 3D engine draws the
-picture: about 38 ms for a window of 1920x1080, too long for 30 frames per second there.
+frames per second when nothing is shown. Shown by the overlay (HW-TNC-016), a 1920x1080 clip plays at 30
+frames per second. Drawn by the 3D engine instead, a window of that size takes about 38 ms, too long for
+that rate.
 
 <a id="hw-tnc-012"></a>**HW-TNC-012, the pixel counter of pipe B.** On `4108` the count in pipe B's
 `FRAMEPIXEL` runs at 200 MHz, not at the mode's dot clock, in units of the pipe's `HTOTAL`. It is through
@@ -336,6 +335,33 @@ for the state and, if it is not `0x11`, switches the display's half on (`0x7d`),
 (`0x2c`), and waits 20 ms. The driver never resets the receiver: after a reset, tried while arguments
 still went out in one transfer, it was unusable until the machine restarted. Measured on one board
 (receiver `04:ae`): put to sleep, it was awake after the next mode set, and 1920x1080 was shown.
+
+<a id="hw-tnc-016"></a>**HW-TNC-016, the overlay.** The overlay takes Poulsbo's register image (line
+buffers, scales, phases, filter tables and colour defaults) with these differences:
+
+- Each picture's address is split at a page: the page goes to the words from `0x70`, the bytes from there
+  to `OBUF_*`, which holds the whole address on the other chips.
+- `SWIDTHSW` holds twice the number of 64-byte units a line touches; the other chips take one less.
+- Without a colour key the key's mask word is 0.
+- With two line buffers it gets vertical filter tables too, of two taps.
+- The register page lies at a 64 KiB-aligned GTT offset, as on Oak Trail.
+
+It shows the YUV formats only. The display FIFO keeps the words of HW-TNC-007. No power cycle can reset the
+engine, so one that stops taking loads stays as it is, and is refused, until the machine restarts.
+
+Over a primary picture in XRGB1555 the engine stops: the overlay's picture loads, but no later load does.
+Why is not known. The primary plane therefore does not offer that format on `4108`. Over RGB565 and
+XRGB8888 the overlay goes on and off; over C8 it does by the driver's counters, the picture was not looked
+at.
+
+Measured on one board on pipe B at 1920x1080 with NV12, in captures of the HDMI output: 1:1, enlarged
+and reduced pictures have the right place, size and colours, 50 times off and on again included. 75 %
+colour bars in BT.601 and in BT.709 lie within 12 steps of 255 of the same bars on the primary plane.
+White is 10 steps darker in both matrices; the cause is not known. A 1920x1080 clip in BT.601 played at
+30 frames per second for 30 seconds without a picture left out, a missed load or a FIFO underrun. Beside
+a 3D program, which kept 48 of its 50 frames per second, it left out no picture either. Through Xv, a
+480p clip enlarged to 1908x1080 played without a picture left out, too. Not tried: pipe A and the colour
+controls.
 
 Not yet known: whether a driver-owned GTT root sticks and how a panel takes the LVDS words. A panel
 without EDID, VBT or GCT mode needs an EDID file named on the kernel command line, and the LPC bridge's

@@ -76,8 +76,8 @@ struct ovl_image {
  * wait for a load blocks another pipe's flips.
  *
  * A session (active) lasts while an image is mapped or the overlay is on. It owns the window, a
- * display user, a power reference and a module reference, and on Oak Trail the register page's GTT
- * slot.
+ * display user, a power reference and a module reference, and except on Poulsbo the register page's
+ * GTT slot.
  *
  * held: an outcome the driver cannot know (a load that never came, a refused store). Nothing is
  * written or unmapped until an island cycle; without one the page, window, images and session stay
@@ -253,7 +253,7 @@ static void ovl_check_buffer(struct poulsback_overlay *o, u32 dovsta)
 	/* In the stuck state the colour key never matches until an island cycle, but loads still
 	 * latch: the engine is turned off at the next show and visible states are refused, so
 	 * clients show their video another way. */
-	if (o->chip == POULSBACK_OVERLAY_OAKTRAIL) {
+	if (o->chip != POULSBACK_OVERLAY_POULSBO) {
 		if (o->ocbuf_run >= 2 && !o->stuck) {
 			drm_err(o->plane.dev,
 				"overlay buffer status stuck: DOVSTA 0x%08x OCMD 0x%08x, image pipe "
@@ -485,7 +485,7 @@ static int ovl_session(struct poulsback_overlay *o)
 		/* A physical address on Poulsbo. */
 		o->ovadd = (u32)page_to_phys(o->page);
 	} else {
-		/* A 64 KiB-aligned GTT offset on Oak Trail. */
+		/* A 64 KiB-aligned GTT offset on Oak Trail and Tunnel Creek. */
 		o->slot = (struct resource){};
 		ret = psb_gtt_allocate_resource(p, &o->slot, "poulsback-overlay-registers",
 						PAGE_SIZE, SZ_64K, false, &offset);
@@ -537,7 +537,7 @@ static void ovl_end(struct poulsback_overlay *o)
 	struct drm_device *dev = o->plane.dev;
 	int ret = 0, idx;
 
-	if (o->chip == POULSBACK_OVERLAY_OAKTRAIL) {
+	if (o->chip != POULSBACK_OVERLAY_POULSBO) {
 		ret = poulsback_display_enter(&o->window, &idx);
 		if (!ret)
 			ret = poulsback_display_exit(
@@ -747,21 +747,24 @@ static bool ovl_format_mod_supported(struct drm_plane *plane, u32 format, u64 mo
 
 static int ovl_debugfs_show(struct seq_file *f, void *unused)
 {
+	static const char *const chips[] = {[POULSBACK_OVERLAY_POULSBO] = "poulsbo",
+					    [POULSBACK_OVERLAY_OAKTRAIL] = "oaktrail",
+					    [POULSBACK_OVERLAY_TUNNEL_CREEK] = "tunnel-creek"};
 	static const u32 words[] = {
-		POULSBACK_OVL_OCMD,	 POULSBACK_OVL_OCONFIG, POULSBACK_OVL_OBUF_0Y,
-		POULSBACK_OVL_OBUF_0U,	 POULSBACK_OVL_OSTRIDE, POULSBACK_OVL_DWINPOS,
-		POULSBACK_OVL_DWINSZ,	 POULSBACK_OVL_SWIDTH,	POULSBACK_OVL_SHEIGHT,
-		POULSBACK_OVL_YRGBSCALE, POULSBACK_OVL_UVSCALE, POULSBACK_OVL_UVSCALEV,
-		POULSBACK_OVL_DCLRKM};
+		POULSBACK_OVL_OCMD,	 POULSBACK_OVL_OCONFIG,	  POULSBACK_OVL_OBUF_0Y,
+		POULSBACK_OVL_OBUF_0U,	 POULSBACK_OVL_OSTRIDE,	  POULSBACK_OVL_DWINPOS,
+		POULSBACK_OVL_DWINSZ,	 POULSBACK_OVL_SWIDTH,	  POULSBACK_OVL_SHEIGHT,
+		POULSBACK_OVL_YRGBSCALE, POULSBACK_OVL_UVSCALE,	  POULSBACK_OVL_UVSCALEV,
+		POULSBACK_OVL_DCLRKM,	 POULSBACK_OVL_OSTART_0Y, POULSBACK_OVL_OSTART_0U,
+		POULSBACK_OVL_SWIDTHSW};
 	struct poulsback_overlay *o = f->private;
 	int ret, idx;
 	u32 i;
 
 	mutex_lock(&o->lock);
 	seq_printf(f, "overlay %s %s pipe %u held %d session %d images %u stuck %d borrowed %d\n",
-		   o->chip == POULSBACK_OVERLAY_POULSBO ? "poulsbo" : "oaktrail",
-		   o->on ? "on" : "off", o->pipe, o->held, o->active, o->images, o->stuck,
-		   o->borrowed);
+		   chips[o->chip], o->on ? "on" : "off", o->pipe, o->held, o->active, o->images,
+		   o->stuck, o->borrowed);
 	seq_printf(f,
 		   "ovadd 0x%08x writes %llu loaded %llu early %u missed %u ocbuf %u cycle %d "
 		   "cycles %u refused %u%s%s\n",
@@ -1510,15 +1513,14 @@ static void ovl_properties(struct poulsback_overlay *o)
 void poulsback_overlay_init(struct drm_device *dev)
 {
 	/* XRGB8888: programmed as EMGD does, measured on Poulsbo and on an Oak Trail
-	 * panel (HW-OVL-006). */
+	 * panel (HW-OVL-006). Last, for Tunnel Creek's overlay takes YUV only (HW-TNC-016). */
 	static const u32 formats[] = {DRM_FORMAT_NV12,	 DRM_FORMAT_YUYV,   DRM_FORMAT_UYVY,
 				      DRM_FORMAT_YUV420, DRM_FORMAT_YVU420, DRM_FORMAT_XRGB8888};
 	static const u64 modifiers[] = {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID};
 	struct poulsback_overlay *o;
 	int ret = -ENOMEM;
 
-	/* Tunnel Creek's overlay words are not qualified (HW-TNC-004): no plane. */
-	if ((!IS_PSB(dev) && !IS_MRST(dev)) || IS_TNC(dev))
+	if (!IS_PSB(dev) && !IS_MRST(dev))
 		return;
 	o = kzalloc(sizeof(*o), GFP_KERNEL);
 	if (!o)
@@ -1528,13 +1530,16 @@ void poulsback_overlay_init(struct drm_device *dev)
 	if (!o->page || page_to_phys(o->page) > U32_MAX - PAGE_SIZE + 1 ||
 	    set_memory_uc((unsigned long)page_address(o->page), 1))
 		goto free;
-	o->chip = IS_PSB(dev) ? POULSBACK_OVERLAY_POULSBO : POULSBACK_OVERLAY_OAKTRAIL;
+	o->chip = IS_PSB(dev)	? POULSBACK_OVERLAY_POULSBO
+		  : IS_TNC(dev) ? POULSBACK_OVERLAY_TUNNEL_CREEK
+				: POULSBACK_OVERLAY_OAKTRAIL;
 	mutex_init(&o->lock);
 	INIT_LIST_HEAD(&o->retiring);
 	INIT_LIST_HEAD(&o->kept);
-	ret = drm_universal_plane_init(dev, &o->plane, GENMASK(dev->mode_config.num_crtc - 1, 0),
-				       &ovl_funcs, formats, ARRAY_SIZE(formats), modifiers,
-				       DRM_PLANE_TYPE_OVERLAY, "overlay");
+	ret = drm_universal_plane_init(
+		dev, &o->plane, GENMASK(dev->mode_config.num_crtc - 1, 0), &ovl_funcs, formats,
+		ARRAY_SIZE(formats) - (o->chip == POULSBACK_OVERLAY_TUNNEL_CREEK), modifiers,
+		DRM_PLANE_TYPE_OVERLAY, "overlay");
 	if (ret) {
 		set_memory_wb((unsigned long)page_address(o->page), 1);
 		goto free;

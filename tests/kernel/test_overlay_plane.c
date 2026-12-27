@@ -314,6 +314,9 @@ static void island_live(void)
     psb.gtt.gtt_phys_start = 0x3f800000u;
 }
 
+/* Set: setup(false) makes a Tunnel Creek, whose IS_MRST is true too. */
+static bool mock_tnc;
+
 static void setup(bool poulsbo)
 {
     memset(&psb, 0, sizeof(psb));
@@ -353,6 +356,7 @@ static void setup(bool poulsbo)
     island_live();
     dev->psb = poulsbo;
     dev->mrst = !poulsbo;
+    dev->tnc = mock_tnc;
     dev->mode_config.num_crtc = 2;
     dev->primary = &minor;
     for (int i = 0; i < 2; i++) {
@@ -651,15 +655,10 @@ static void test_init(void)
     check_listed_properties();
     teardown(false);
 
-    /* Neither chip, or Tunnel Creek (HW-TNC-004): no plane. A refused registration frees
-     * everything. */
+    /* Neither chip: no plane. A refused registration frees everything. */
     memset(&psb, 0, sizeof(psb));
     poulsback_overlay_init(dev);
     CHECK(!ovl_plane(dev) && mock_allocs == 0);
-    dev->mrst = dev->tnc = true;
-    poulsback_overlay_init(dev);
-    CHECK(!ovl_plane(dev) && mock_allocs == 0);
-    memset(&psb, 0, sizeof(psb));
     dev->psb = true;
     dev->plane_init_fail = true;
     dev->mode_config.num_crtc = 2;
@@ -667,6 +666,75 @@ static void test_init(void)
     poulsback_overlay_init(dev);
     CHECK(!ovl_plane(dev) && mock_allocs == 0 && mock_pages == 0 && mock_errors == 1);
     dev->plane_init_fail = false;
+}
+
+/* Tunnel Creek (HW-TNC-016): YUV formats only, Poulsbo's colours, the register page in the GTT and
+ * freed with the session, no island cycle at the master's drop, and a stuck overlay is refused for
+ * good. */
+static void test_tunnel_creek(void)
+{
+    u64 v = 0;
+
+    mock_tnc = true;
+    setup(false);
+    mock_tnc = false;
+    /* mock_q550 stays set: the chip alone must refuse the cycle. */
+    CHECK(ovl && ovl->chip == POULSBACK_OVERLAY_TUNNEL_CREEK && plane->format_count == 5);
+    for (unsigned i = 0; i < plane->format_count; i++)
+        CHECK(plane->formats[i] != DRM_FORMAT_XRGB8888);
+    CHECK(property("BRIGHTNESS", &v) && (s64)v == -5);
+    CHECK(commit(next_state(&fbs[0], 1, 100, 50, 640, 360)) == 0);
+    mock_vblank();
+    CHECK(mock_loads == 2 && !(ovl->ovadd & 0xffff) && mock_gtt_slots == 1);
+    CHECK(mock_history[0][0] == 0 && (mock_history[0][1] & POULSBACK_OVL_OCONFIG_PIPE_B));
+    CHECK(loaded(POULSBACK_OVL_OSTART_0U) == ((640u * 360) & ~0xfffu) &&
+          loaded(POULSBACK_OVL_OBUF_0U) == ((640u * 360) & 0xfff));
+    CHECK(loaded(POULSBACK_OVL_OSTART_0Y) + loaded(POULSBACK_OVL_OBUF_0Y) == 0);
+    CHECK(loaded(POULSBACK_OVL_DCLRKM) == 0);
+    struct seq_file f = {.private = ovl};
+    mock_seq_len = 0;
+    ovl_debugfs_fops.show(&f, NULL);
+    CHECK(strstr(mock_seq, "overlay tunnel-creek on pipe 1 held 0 session 1 images 1") != NULL);
+    CHECK(!ovl->cycle);
+    /* Even one marked due: this chip has no island control. */
+    ovl->cycle = true;
+    poulsback_overlay_master_drop(dev);
+    CHECK(mock_cycles == 0 && ovl->on);
+    ovl->cycle = false;
+    commit(next_state(NULL, -1, 0, 0, 0, 0));
+    run_work();
+    CHECK(!ovl->on && !ovl->active && mock_gtt_inserted == 0 && mock_released == 1);
+
+    /* Two buffer-1 loads that DOVSTA does not report: refused, and no cycle to end it. */
+    mock_ocbuf_stuck = true;
+    for (int i = 0; i < 8 && !ovl->stuck; i++) {
+        commit(next_state(&fbs[i & 1], 1, 100, 50, 640, 360));
+        mock_vblank();
+        run_work();
+    }
+    CHECK(ovl->stuck && !ovl->held && mock_errors == 1);
+    poulsback_overlay_master_drop(dev);
+    CHECK(mock_cycles == 0 && ovl->stuck);
+    CHECK(commit(next_state(&fbs[0], 1, 100, 50, 640, 360)) != 0);
+    commit(next_state(NULL, -1, 0, 0, 0, 0));
+    run_work();
+    CHECK(ovl->stuck && !ovl->on && !ovl->active);
+    teardown(false);
+
+    /* A load that never comes: written once more, then held for the boot with every image. */
+    mock_tnc = true;
+    setup(false);
+    mock_tnc = false;
+    commit(next_state(&fbs[0], 1, 0, 0, 640, 360));
+    mock_load_stuck = true;
+    commit(next_state(&fbs[1], 1, 0, 0, 640, 360));
+    CHECK(ovl->held && !ovl->cycle && ovl->missed == 1 && mapped == 2);
+    unsigned writes = mock_ovadd_writes;
+    poulsback_overlay_master_drop(dev);
+    CHECK(mock_cycles == 0 && ovl->held && poulsback_overlay_retained(dev));
+    CHECK(commit(next_state(NULL, -1, 0, 0, 0, 0)) == 0 && mock_ovadd_writes == writes);
+    CHECK(mapped == 2 && mock_gtt_inserted == 1 && mock_released == 0);
+    teardown(true);
 }
 
 static void test_show(void)
@@ -2701,6 +2769,7 @@ static void test_island_route_changes(void)
 int main(void)
 {
     test_init();
+    test_tunnel_creek();
     test_show();
     test_gem_source();
     test_key_and_colour();

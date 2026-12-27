@@ -24,8 +24,8 @@
 #define OCONFIG_THREE_LINES 0x1u
 #define OCONFIG_CSC_BYPASS 0x10u
 /* The converter's BT.709 matrix: Medfield's OVL_OCONFIG_CSC_MODE on the same register layout as Oak
- * Trail's, i915's OCONF_CSC_MODE_BT709 (set only on gen 4); measured on Poulsbo and Oak Trail
- * (HW-OVL-005). */
+ * Trail's, i915's OCONF_CSC_MODE_BT709 (set only on gen 4); measured on Poulsbo, Oak Trail
+ * (HW-OVL-005) and Tunnel Creek (HW-TNC-016). */
 #define OCONFIG_CSC_BT709 0x20u
 /* Unity contrast and saturation, no offset. */
 #define OCLRC0_RGB 0x01000000u
@@ -35,6 +35,8 @@
 /* Bit 31 enables the compare, set low bits are ignored. */
 #define DCLRKM_ENABLE 0x80000000u
 #define DCLRKM_ANY 0x00ffffffu
+/* Tunnel Creek's picture addresses are split at a page (HW-TNC-016). */
+#define OSTART_MASK 0xfffff000u
 
 static void put(struct poulsback_overlay_image *image, u32 offset, u32 value)
 {
@@ -68,15 +70,16 @@ static u32 chroma_shift_y(enum poulsback_overlay_format format)
 	return single(format) ? 0 : 1;
 }
 
-/* Poulsbo: three line buffers up to 1024 planar, 1280 packed or 640 RGB pixels wide and 1080 lines,
- * else two up to 1920x1088 (960x1080 RGB; EMGD's table). Oak Trail: always two. */
+/* Poulsbo and Tunnel Creek: three line buffers up to 1024 planar, 1280 packed or 640 RGB pixels
+ * wide and 1080 lines, else two up to 1920x1088 (960x1080 RGB; EMGD's table). Oak Trail: always
+ * two. */
 static bool three_lines(enum poulsback_overlay_chip chip, const struct poulsback_overlay_source *s)
 {
 	u32 max = packed(s->format) ? 1280u : 1024u; /* HW-OVL-002 */
 
 	if (poulsback_overlay_rgb(s->format))
 		max = 640u; /* HW-OVL-006 */
-	return chip == POULSBACK_OVERLAY_POULSBO && s->height <= 1080 && s->width <= max;
+	return chip != POULSBACK_OVERLAY_OAKTRAIL && s->height <= 1080 && s->width <= max;
 }
 
 enum poulsback_overlay_refusal poulsback_overlay_check(const struct poulsback_overlay_source *s,
@@ -106,10 +109,14 @@ enum poulsback_overlay_refusal poulsback_overlay_check(const struct poulsback_ov
 	return POULSBACK_OVERLAY_OK;
 }
 
-/* 64-byte units touched, as twice that less one, in the field's units of four (HW-OVL-002). */
-static u32 swords(u32 offset, u32 bytes)
+/* 64-byte units touched, as twice that less one, in the field's units of four (HW-OVL-002); Tunnel
+ * Creek takes twice that whole (HW-TNC-016). A line's last bytes count as a unit (720 bytes:
+ * 12 units). */
+static u32 swords(enum poulsback_overlay_chip chip, u32 offset, u32 bytes)
 {
-	return ((((offset + bytes + 63) >> 6) - (offset >> 6)) * 2 - 1) << 2;
+	u32 units = ((offset + bytes + 63) >> 6) - (offset >> 6);
+
+	return (units * 2 - (chip == POULSBACK_OVERLAY_TUNNEL_CREEK ? 0 : 1)) << 2;
 }
 
 struct scales {
@@ -125,7 +132,7 @@ static struct scales scales(enum poulsback_overlay_chip chip,
 	u32 shift_y = chroma_shift_y(s->format);
 	struct scales c;
 
-	if (chip == POULSBACK_OVERLAY_POULSBO) {
+	if (chip != POULSBACK_OVERLAY_OAKTRAIL) {
 		c.x = (s->width << 12) / d->width;
 		c.y = (s->height << 12) / d->height;
 	} else if (s->width == d->width && s->height == d->height) {
@@ -148,14 +155,14 @@ static u32 scale_word(u32 x, u32 y)
 	return (y & 0xfff) << 20 | ((x >> 12) & 0x3) << 16 | (x & 0xfff) << 3;
 }
 
-/* Poulsbo's initial phases for an even origin (EMGD): 4:2:0 chroma sits a
+/* Poulsbo's and Tunnel Creek's initial phases for an even origin (EMGD): 4:2:0 chroma sits a
  * quarter line off its luma; two line buffers start half a line in. Oak Trail
  * leaves them zero (psb_video). */
 static void phases(struct poulsback_overlay_image *image, enum poulsback_overlay_chip chip,
 		   const struct poulsback_overlay_source *s, bool three)
 {
 	/* RGB: EMGD's phase update has no RGB case; all zero. */
-	if (chip != POULSBACK_OVERLAY_POULSBO || poulsback_overlay_rgb(s->format))
+	if (chip == POULSBACK_OVERLAY_OAKTRAIL || poulsback_overlay_rgb(s->format))
 		return;
 	if (packed(s->format)) {
 		if (!three) {
@@ -195,7 +202,7 @@ void poulsback_overlay_build_off(struct poulsback_overlay_image *image,
 void poulsback_overlay_default_colour(enum poulsback_overlay_chip chip,
 				      struct poulsback_overlay_colour *colour)
 {
-	if (chip == POULSBACK_OVERLAY_POULSBO)
+	if (chip != POULSBACK_OVERLAY_OAKTRAIL)
 		/* EMGD's YUV midpoints: brightness -5, contrast 0x43, saturation 0x91 */
 		*colour = (struct poulsback_overlay_colour){-5, 0x43, 0x91};
 	else
@@ -258,8 +265,15 @@ void poulsback_overlay_build(struct poulsback_overlay_image *image,
 	}
 	clear_words(image, chip, d->pipe);
 	/* OBUF_0Y, 1Y, 0U, 0V, 1U, 1V. */
-	for (i = 0; i < 6; i++)
-		put(image, POULSBACK_OVL_OBUF_0Y + 4 * i, i < 2 ? y : (i % 2 ? v : u));
+	for (i = 0; i < 6; i++) {
+		u32 at = i < 2 ? y : (i % 2 ? v : u);
+
+		if (chip == POULSBACK_OVERLAY_TUNNEL_CREEK) {
+			put(image, POULSBACK_OVL_OSTART_0Y + 4 * i, at & OSTART_MASK);
+			at &= ~OSTART_MASK;
+		}
+		put(image, POULSBACK_OVL_OBUF_0Y + 4 * i, at);
+	}
 	put(image, POULSBACK_OVL_OSTRIDE, s->pitch[0] | (pack ? 0 : s->pitch[1] << 16));
 	phases(image, chip, s, three);
 	put(image, POULSBACK_OVL_DWINPOS, d->y << 16 | d->x);
@@ -269,7 +283,7 @@ void poulsback_overlay_build(struct poulsback_overlay_image *image,
 	 * line (EMGD, psb_video); packed pixels have two bytes each, RGB four
 	 * (EMGD counts both fields at the source's bytes per pixel). */
 	put(image, POULSBACK_OVL_SWIDTHSW,
-	    swords(u, uv_width * (pack ? bpp : 1)) << 16 | swords(y, s->width * bpp));
+	    swords(chip, u, uv_width * (pack ? bpp : 1)) << 16 | swords(chip, y, s->width * bpp));
 	put(image, POULSBACK_OVL_SHEIGHT, (s->height >> shift_y) << 16 | s->height);
 	put(image, POULSBACK_OVL_YRGBSCALE, scale_word(c.x, c.y));
 	put(image, POULSBACK_OVL_UVSCALE, scale_word(c.x_uv, c.y_uv));
@@ -283,7 +297,9 @@ void poulsback_overlay_build(struct poulsback_overlay_image *image,
 		poulsback_overlay_set_colour(image, &colour);
 	}
 	put(image, POULSBACK_OVL_DCLRKV, key_on ? key_rgb & 0xffffff : 0);
-	put(image, POULSBACK_OVL_DCLRKM, DCLRKM_ENABLE | (key_on ? 0 : DCLRKM_ANY));
+	/* Tunnel Creek: no compare at all without a key (HW-TNC-016). */
+	if (key_on || chip != POULSBACK_OVERLAY_TUNNEL_CREEK)
+		put(image, POULSBACK_OVL_DCLRKM, DCLRKM_ENABLE | (key_on ? 0 : DCLRKM_ANY));
 	config = poulsback_overlay_word(image, POULSBACK_OVL_OCONFIG);
 	if (three)
 		config |= OCONFIG_THREE_LINES;
@@ -300,6 +316,8 @@ void poulsback_overlay_build(struct poulsback_overlay_image *image,
 #define Q30 (1ll << 30)
 #define Q20 (1ll << 20)
 #define PI_Q30 3373259426ll
+/* Pi in 16.16: the sinc's angle is then one radian at the ends of a 2-tap table. */
+#define TWO_TAP_CUTOFF 0x3243fu
 
 static s64 mul30(s64 a, s64 b)
 {
@@ -455,14 +473,19 @@ bool poulsback_overlay_build_coefficients(struct poulsback_overlay_image *image,
 		       poulsback_overlay_coefficients(uv_h, 3, cut_uv, 7, 9);
 	}
 	/* EMGD: the ratio over its integer step (1.0 when upscaling), chroma's
-	 * by its subsampling; vertical tables only with three line buffers. */
+	 * by its subsampling; vertical tables only with three line buffers, on Tunnel Creek
+	 * also with two, then of two taps and a fixed cut-off (HW-TNC-016). */
 	ok = poulsback_overlay_coefficients(y_h, 5, cutoff(xi ? OVL_UDIV(ratio_x, xi) : 0), 7, 9) &&
 	     poulsback_overlay_coefficients(
 		     uv_h, 3,
 		     cutoff(xi_uv ? OVL_UDIV(ratio_x, xi_uv) >> chroma_shift_x(s->format) : 0), 7,
 		     9);
-	if (!ok || !(poulsback_overlay_word(image, POULSBACK_OVL_OCONFIG) & OCONFIG_THREE_LINES))
-		return ok;
+	if (!ok)
+		return false;
+	if (!(poulsback_overlay_word(image, POULSBACK_OVL_OCONFIG) & OCONFIG_THREE_LINES))
+		return chip != POULSBACK_OVERLAY_TUNNEL_CREEK ||
+		       (poulsback_overlay_coefficients(y_v, 2, TWO_TAP_CUTOFF, 6, 8) &&
+			poulsback_overlay_coefficients(uv_v, 2, TWO_TAP_CUTOFF, 6, 6));
 	cut_y = cutoff(yi ? OVL_UDIV(ratio_y, yi) : 0);
 	cut_uv = cutoff(yi_uv ? OVL_UDIV(ratio_y, yi_uv) >> chroma_shift_y(s->format) : 0);
 	return poulsback_overlay_coefficients(y_v, 3, cut_y, 6, 8) &&

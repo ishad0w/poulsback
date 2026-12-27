@@ -2,7 +2,8 @@
 
 A display pipe supplies timing; its planes fetch images for that timing.
 This chapter explains the Poulsbo and Oak Trail panel, scanout, overlay
-and external-output contracts. [Kernel display](../internals/kernel/display.md)
+and external-output contracts; where Tunnel Creek differs is under
+[Tunnel Creek](platforms.md#tunnel-creek). [Kernel display](../internals/kernel/display.md)
 owns the driver's commits, modeset admission and buffer custody.
 
 <a id="panel-descriptions"></a>
@@ -116,16 +117,17 @@ a 0x700-byte register image at the selected vblank. `DOVSTA` (`0x30008`)
 bit 31 acknowledges the load.
 
 - **Poulsbo:** consumes a physical address below 4 GiB for the uncacheable image page.
-- **Oak Trail:** consumes a 64-KiB-aligned display GTT offset.
+- **Oak Trail and Tunnel Creek:** consume a 64-KiB-aligned display GTT offset.
 
-Pixel addresses are display GTT offsets on both.
+Pixel addresses are display GTT offsets on all of them.
 Gamma registers OGAMC5 through OGAMC0 at `0x30010`–`0x30024`
 sit outside the loaded image.
 
 ## Overlay image
 
 The [encoder layout](../../kernel/display/poulsback_overlay_regs.h) defines
-the image independently of any vendor host structure.
+the image independently of any vendor host structure. Tunnel Creek takes Poulsbo's image with
+[differences of its own](platforms.md#hw-tnc-016).
 
 | Image fields | Byte offsets and units |
 | --- | --- |
@@ -183,7 +185,7 @@ were unchanged. Range stays limited.
 
 The colour controls and the selected defaults, with hue zero:
 
-| Register | Fields | Poulsbo default | Oak Trail default |
+| Register | Fields | Poulsbo and Tunnel Creek default | Oak Trail default |
 | --- | --- | --- | --- |
 | OCLRC0 | Signed brightness 7:0; contrast 26:18 (unity `0x40`, max `0x1ff`) | `0x010c00fb` | `0x01000000` |
 | OCLRC1 | Saturation 9:0 (unity `0x80`, max `0x3ff`) | `0x91` | `0x80` |

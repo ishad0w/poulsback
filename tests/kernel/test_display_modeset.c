@@ -621,10 +621,10 @@ struct drm_psb_private {
 static bool model_mrst;
 #define IS_PSB(d) ((void)(d), !model_mrst)
 #define IS_MRST(d) ((void)(d), model_mrst)
-/* Tunnel Creek (4108) never takes these paths here, and the golden log stays the other IDs'.
+/* Tunnel Creek (4108) never runs in the recorded sequences: the golden log stays the other IDs'.
  * test_oaktrail_system_sleep.c runs its setup and panel power, test_tunnel_creek.c its own display
- * code; only tnc_sdvo_divisors and tnc_sdvo_port set model_tnc, for pipe B's clocks and
- * the SDVO port's word. */
+ * code; here only the checks of pipe B's clocks, of the SDVO port's word and wake, and of the
+ * primary plane's formats set model_tnc. */
 static bool model_tnc;
 #define IS_TNC(d) ((void)(d), model_tnc)
 #define DRM_MODE_DPMS_ON 0
@@ -2533,6 +2533,9 @@ static int poulsback_plane_blend_modes(struct drm_plane *plane, unsigned int mod
         fail("a plane's blend modes");
     return plane_call();
 }
+static const u32 *primary_formats; /* of the last primary plane made */
+static unsigned int primary_format_count;
+
 static int drm_universal_plane_init(struct drm_device *dev, struct drm_plane *plane, u32 crtcs,
                                     const struct drm_plane_funcs *funcs, const u32 *formats,
                                     unsigned int count, const u64 *modifiers,
@@ -2544,6 +2547,10 @@ static int drm_universal_plane_init(struct drm_device *dev, struct drm_plane *pl
         return -ENOMEM;
     plane->dev = dev;
     plane->type = type;
+    if (type == DRM_PLANE_TYPE_PRIMARY) {
+        primary_formats = formats;
+        primary_format_count = count;
+    }
     planes_live++;
     return 0;
 }
@@ -11694,6 +11701,27 @@ static void plane_creation_checks(void)
     psb_intel_plane_free(primary);
     if (planes_live)
         fail("a freed plane is live");
+    /* HW-TNC-016: Tunnel Creek's primary offers no XRGB1555, and all that the others do beside it. */
+    for (int tnc = 0; tnc < 2; tnc++) {
+        unsigned int rest = 0, x1555 = 0;
+        model_tnc = tnc;
+        if (psb_intel_planes_create(&owner.dev, 1, &primary, &cursor)) {
+            fail("a pipe's planes");
+            continue;
+        }
+        for (unsigned int i = 0; i < primary_format_count; i++) {
+            x1555 += primary_formats[i] == DRM_FORMAT_XRGB1555;
+            rest += primary_formats[i] == DRM_FORMAT_C8 ||
+                    primary_formats[i] == DRM_FORMAT_RGB565 ||
+                    primary_formats[i] == DRM_FORMAT_XRGB8888 ||
+                    primary_formats[i] == DRM_FORMAT_ARGB8888;
+        }
+        if (x1555 != (tnc ? 0 : 1) || rest != 4 || primary_format_count != rest + x1555)
+            fail("the primary plane's formats");
+        psb_intel_plane_free(cursor);
+        psb_intel_plane_free(primary);
+    }
+    model_tnc = false;
 }
 
 /* HW-OVL-007: the unload clears G_DEBUG bit 11 only where this driver found it
