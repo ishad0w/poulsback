@@ -2784,17 +2784,16 @@ static void wide_replay(struct poulsback_context *c)
         memcpy(c->vb, bound, sizeof(bound));
     }
 }
-/* Not ctx(p): a call may join the open draw. */
-static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsigned drawid,
-                 const struct pipe_draw_indirect_info *indirect,
-                 const struct pipe_draw_start_count_bias *draws, unsigned n)
+/* A call that joins no open draw. */
+static ATTRIBUTE_NOINLINE void draw_apart(struct pipe_context *p, const struct pipe_draw_info *info,
+                                          unsigned drawid,
+                                          const struct pipe_draw_indirect_info *indirect,
+                                          const struct pipe_draw_start_count_bias *draws,
+                                          unsigned n, enum call_arguments arguments)
 {
     struct poulsback_context *c = (struct poulsback_context *)p;
     unsigned i;
     int e = 0;
-    const enum call_arguments arguments = call_arguments(info, indirect, draws, n);
-    if (c->open.count && arguments == CALL_TAKEN && joinable(c) && open_join(c, info, draws, n))
-        return;
     poulsback_context_draw_close(c);
     c->refusal = NULL;
     e = poulsback_context_framebuffer_ready(c);
@@ -2876,6 +2875,18 @@ static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsi
     e = state_draw(c, info, NULL, draws, n, depth_copy);
 done:
     draw_end(c, e);
+}
+/* Not ctx(p): a call may join the open draw. draw_apart() is not inlined: each call that joins would
+ * pay for its frame and registers. */
+static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsigned drawid,
+                 const struct pipe_draw_indirect_info *indirect,
+                 const struct pipe_draw_start_count_bias *draws, unsigned n)
+{
+    struct poulsback_context *c = (struct poulsback_context *)p;
+    const enum call_arguments arguments = call_arguments(info, indirect, draws, n);
+    if (c->open.count && arguments == CALL_TAKEN && joinable(c) && open_join(c, info, draws, n))
+        return;
+    draw_apart(p, info, drawid, indirect, draws, n, arguments);
 }
 static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned flags)
 {
