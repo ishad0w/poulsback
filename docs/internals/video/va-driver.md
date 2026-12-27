@@ -236,7 +236,7 @@ The presentation paths use the decoded surface as follows.
     meanwhile waits for its answer.
 
     A `VA_SRC_BT709` frame carries the `PBS1` BT.709 flag and the plane converts it with the
-    BT.709 matrix, which the overlay plane's `COLOR_ENCODING` offers on Poulsbo and Oak Trail
+    BT.709 matrix, which the overlay plane's `COLOR_ENCODING` offers
     ([HW-OVL-005](../../re/register.md#display-overlay)); under a kernel without it the frame
     shows through BT.601 with slightly shifted colours, counted in the Xorg log.
 
@@ -879,7 +879,7 @@ blends or scales the window (opacity, dimming, previews, zoom) shows key-coloure
 instead.
 
 A BT.709 source (most HD video) is converted as BT.709 on both paths: by the plane, whose
-`COLOR_ENCODING` offers BT.709 on Poulsbo and Oak Trail ([HW-OVL-005](../../re/register.md#display-overlay);
+`COLOR_ENCODING` offers BT.709 ([HW-OVL-005](../../re/register.md#display-overlay);
 under a kernel without it the plane shows the frame as BT.601, with a slight colour shift,
 counted in the Xorg log), and by the 3D draw.
 
@@ -1216,8 +1216,9 @@ chips.
   that missed the overlay.
 - On one GMA 600 machine, an overlay left bound to HDMI when its pipe stopped sometimes showed the
   key colour instead of video. After overlay use the driver can power-cycle the display island at
-  the master's drop, which briefly blanks the screen. If bad status persists, it turns off
-  the overlay and refuses it until the next drop, so playback can use the 3D path. If the
+  the master's drop, which briefly blanks the screen. If bad status persists, it stops using
+  the overlay and refuses it until the next drop (on Tunnel Creek, whose overlay nothing can reset,
+  until the machine restarts), so playback can use the 3D path. If the
   display-island transition becomes uncertain, the driver holds display admission closed and
   keeps its owners. See [overlay recovery](../../hardware/display.md#oak-trail-overlay-recovery).
 

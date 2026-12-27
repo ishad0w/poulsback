@@ -24,7 +24,7 @@ The overlay plane ([display](../kernel/overlay.md#overlay-plane)) is what a comp
 
 | Property | Value |
 | --- | --- |
-| `IN_FORMATS` | NV12, YUYV, UYVY, YUV420, YVU420 and XRGB8888 (from a SCANOUT or a CPU_WC buffer) |
+| `IN_FORMATS` | NV12, YUYV, UYVY, YUV420, YVU420 and, but for Tunnel Creek, XRGB8888 (from a SCANOUT or a CPU_WC buffer) |
 | Modifier | LINEAR only |
 | `zpos` | 1, immutable |
 | `COLORKEY` | 0 (the default): the plane shows over its whole destination, above the primary inside that rectangle |
@@ -33,7 +33,7 @@ The stacking with `COLORKEY` 0 is the one Weston's DRM backend assumes for overl
 
 A client buffer reaches the plane only as a dma-buf of a CPU_WC poulsback BO with 64-byte pitches
 (and, for YUV, 64-byte plane offsets), in one of the YUV formats or XRGB8888 at offset
-0:
+0. Tunnel Creek's plane takes YUV only, so there the RGB windows below are composited:
 
 - VA surfaces (NV12, CPU_WC, stride and chroma offset multiples of 64) qualify.
 - A Wayland EGL window's image without alpha (XRGB8888, CPU_WC at any size,
@@ -71,6 +71,7 @@ Compositors differ in whether they use the plane:
 
     On Oak Trail, which lends no primary, only the overlay plane applies (inferred, not
     measured): a window image at most 960x1080, on the panel's pipe A only while pipe B is off.
+    On Tunnel Creek neither applies, and Weston composites the window (inferred, too).
 
     Weston 16 scans out a mode-sized window image on the primary (on every board): it gets the
     KMS handle it asks for. Its scanout tranche makes the client reallocate with `SCANOUT`,

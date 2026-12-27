@@ -1012,9 +1012,11 @@ unlock:
  * palette, 15 and 16 bits, 32 bits with the alpha byte ignored), unscaled
  * over the whole pipe, with the atomic helpers' plane functions; on Poulsbo a
  * typed XRGB8888 image scaled over the whole pipe, which the overlay shows
- * (the scaled primary: any upscale, a downscale below 4.0, HW-OVL-003). */
+ * (the scaled primary: any upscale, a downscale below 4.0, HW-OVL-003). XRGB1555
+ * comes first, because Tunnel Creek leaves it out: over such a picture its
+ * overlay stops taking loads (HW-TNC-016). */
 static const u32 psb_intel_primary_formats[] = {
-	DRM_FORMAT_C8,	     DRM_FORMAT_XRGB1555, DRM_FORMAT_RGB565,
+	DRM_FORMAT_XRGB1555, DRM_FORMAT_C8,	  DRM_FORMAT_RGB565,
 	DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888,
 };
 
@@ -1267,11 +1269,13 @@ static struct drm_plane *psb_intel_plane_create(struct drm_device *dev, enum drm
 int psb_intel_planes_create(struct drm_device *dev, int pipe, struct drm_plane **primary_out,
 			    struct drm_plane **cursor_out)
 {
+	const unsigned int skip = IS_TNC(dev) ? 1 : 0;
 	struct drm_plane *primary, *cursor;
 
 	primary = psb_intel_plane_create(dev, DRM_PLANE_TYPE_PRIMARY, &psb_intel_plane_funcs,
-					 &psb_intel_primary_helper_funcs, psb_intel_primary_formats,
-					 ARRAY_SIZE(psb_intel_primary_formats));
+					 &psb_intel_primary_helper_funcs,
+					 psb_intel_primary_formats + skip,
+					 ARRAY_SIZE(psb_intel_primary_formats) - skip);
 	if (!primary)
 		return -ENOMEM;
 	/* The primary plane ignores ARGB8888's alpha. It is the lowest one, over

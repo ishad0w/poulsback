@@ -224,7 +224,7 @@ and device.
 | <a id="hw-tnc-001"></a>HW-TNC-001 | A GTT root of 0 left by firmware | B | [Platforms](../hardware/platforms.md#hw-tnc-001) |
 | <a id="hw-tnc-002"></a>HW-TNC-002 | Display split over two PCI functions; LVDS DDC on the LPC GPIO pair | B | [Platforms](../hardware/platforms.md#hw-tnc-002) |
 | <a id="hw-tnc-003"></a>HW-TNC-003 | Core clock from the fuse SKU; clock gating without a power island | B, T | [Platforms](../hardware/platforms.md#hw-tnc-003) |
-| <a id="hw-tnc-004"></a>HW-TNC-004 | Device 3 identity; no ASLE, plane rotation or overlay plane | B | [Platforms](../hardware/platforms.md#hw-tnc-004) |
+| <a id="hw-tnc-004"></a>HW-TNC-004 | Device 3 identity; no ASLE or plane rotation | B | [Platforms](../hardware/platforms.md#hw-tnc-004) |
 | <a id="hw-tnc-005"></a>HW-TNC-005 | A driver-owned GTT without stolen memory | B | [Platforms](../hardware/platforms.md#hw-tnc-005) |
 | <a id="hw-tnc-006"></a>HW-TNC-006 | LVDS port word, panel unlock and power down on reset | B | [Platforms](../hardware/platforms.md#hw-tnc-006) |
 | <a id="hw-tnc-007"></a>HW-TNC-007 | Display arbitration, priority and watermarks | B, T | [Platforms](../hardware/platforms.md#hw-tnc-007) |
@@ -236,6 +236,7 @@ and device.
 | <a id="hw-tnc-013"></a>HW-TNC-013 | A display is noticed by asking the receiver | T | [Platforms](../hardware/platforms.md#hw-tnc-013) |
 | <a id="hw-tnc-014"></a>HW-TNC-014 | Setting up the SDVO link's analog part | B, T | [Platforms](../hardware/platforms.md#hw-tnc-014) |
 | <a id="hw-tnc-015"></a>HW-TNC-015 | The SDVO receiver takes an argument at its STOP, and has to be woken | T | [Platforms](../hardware/platforms.md#hw-tnc-015) |
+| <a id="hw-tnc-016"></a>HW-TNC-016 | The overlay's register image: picture addresses split at a page, whole fetch counts | B, T | [Platforms](../hardware/platforms.md#hw-tnc-016) |
 
 ## MSVDX boundary
 

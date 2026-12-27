@@ -329,7 +329,7 @@ exit; Render's counters do not include them.
 
 ### Overlay adaptor
 
-On Poulsbo and Oak Trail the DDX registers a second adaptor ahead of the textured one, "Poulsback
+The DDX registers a second adaptor ahead of the textured one, "Poulsback
 Overlay Video", over the kernel's [overlay plane](../kernel/overlay.md#overlay-plane). The display
 scales the frame; there is no GPU job.
 

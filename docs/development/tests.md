@@ -467,9 +467,9 @@ two lines shorter centres within the total.
 Strict and UBSAN logs must be byte-identical to
 [`display-modeset.golden`](../../tests/kernel/display-modeset.golden); `--update-golden` rewrites
 it, and a changed golden is a reviewed hardware change with its prediction. Of Tunnel Creek
-(`4108`) only the clocks of its pipe B are tested here, by the driver's own divisor search. Its other
-branches never run in the recorded sequences, and their helpers fail if reached, so the golden stays the
-other IDs' sequence.
+(`4108`) the clocks of its pipe B, by the driver's own divisor search, the word and the wake of its
+SDVO port, and the formats of its primary plane are tested here. Its other branches never run in the
+recorded sequences, and their helpers fail if reached, so the golden stays the other IDs' sequence.
 
 Both fixtures take the locked source of any [kernel series](building.md#kernel-series) as
 `--linux-source`. The golden is one for all series:

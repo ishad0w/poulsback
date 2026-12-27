@@ -11,12 +11,12 @@ point. The core revision, board wiring and boot configuration still govern admis
 which outputs have been exercised. Compare your board with [Devices](../devices/index.md).
 
 Tunnel Creek is experimental: one board with Linux 6.1 has run the driver. It has no system sleep or
-hibernation, backlight control, overlay plane or plane rotation: X's turn by 180 degrees goes through a
+hibernation, backlight control or plane rotation: X's turn by 180 degrees goes through a
 copy, which was not tried on this board. HDMI works through an SDVO receiver. A monitor that comes or
 goes is noticed within 10 seconds; one exchanged for another faster than that, only when a program asks
 (`xrandr`). Without an EDID X offers at most 1024x768. The monitor may also be connected after the
-start; the text console then stays at 1024x768 until the next start with it. 1080p video on a full
-1920x1080 screen plays below 30 fps, because the 3D engine draws it
+start; the text console then stays at 1024x768 until the next start with it. 1080p video plays at 30 fps
+through the overlay plane; where the 3D engine draws it on a full 1920x1080 screen, it stays below that
 ([details](../hardware/platforms.md#tunnel-creek)).
 
 Mesa exposes OpenGL 2.1 compatibility and OpenGL ES 2.0 contexts, with OpenGL ES-CM 1.1
@@ -499,7 +499,7 @@ How each kind is read:
 | Why does mpv decode MPEG-4 Part 2 in software? | [MPEG-4 Part 2 under mpv](playback.md#mpeg-4-part-2-under-mpv). |
 | Why does a decoder reset appear in the log during video playback on a compositing desktop? | [MSVDX bit 26](../hardware/memory-bus.md#msvdx-bit-26-mtx-command-timeout): most likely memory contention with the 3D core (it is load-gated by compositing); the kernel resubmits the picture up to twice (for H.264, VC-1 and MPEG-4 only when the failed job starts its picture). A later part of a split picture, or a picture whose second resubmit fails too, fails with a decode error ([when the player copies](playback.md#when-the-player-copies)). |
 | Why is an RGB window composited on the [Q550](../devices/tablets/fujitsu-stylistic-q550.md#display) panel while HDMI is on? | The Oak Trail overlay shows XRGB8888 up to 960x1080, and on the panel only while HDMI is off ([overlay formats](../internals/kernel/overlay.md#formats)). |
-| Is a scaled fullscreen game shown without a composite pass? | On Poulsbo with Weston 16, wlroots 0.19 or later (labwc, sway) or mutter 46 or later, a game image of at most 960x1080: the overlay scales it ([a primary plane's scaled image](../internals/kernel/overlay.md#a-primary-planes-scaled-image)). Older wlroots composites it; Oak Trail has no scaled primary. |
+| Is a scaled fullscreen game shown without a composite pass? | On Poulsbo with Weston 16, wlroots 0.19 or later (labwc, sway) or mutter 46 or later, a game image of at most 960x1080: the overlay scales it ([a primary plane's scaled image](../internals/kernel/overlay.md#a-primary-planes-scaled-image)). Older wlroots composites it; Oak Trail and Tunnel Creek have no scaled primary. |
 | How many GL contexts can a process keep on one screen? | They share 3 MiB of shader code. A context between frames gives its cached code back when another needs room, and makes it again at its next frame. A new context is refused (`EGL_BAD_ALLOC`) only when the frames other contexts have open at that moment fill it; the kernel allows 64 contexts a file ([shader code shared between contexts](../internals/mesa/frames.md#shader-code-shared-between-contexts)). |
 | Does a fullscreen client learn when its page flip was not shown? | No. When the kernel cannot program a flip (the pipe was turned off, the display is held after an error, or the base update fails), the flip event still arrives: Present reports the frame as shown while the screen keeps the previous one ([flip sequence](../internals/xorg.md#flip-sequence)). |
 | Can a decoded picture be presented without another copy or draw? | [Video presentation limits](../internals/video/va-driver.md#known-presentation-limits). |
