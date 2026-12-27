@@ -37,6 +37,45 @@ static int rnd(unsigned *s)
     return (int)(*s >> 16 & 0x7fffu);
 }
 
+/* The unit samples in the quad's invalid pixels too, so the three words that name a read's texture
+ * have to be one texture's there as well. A temporary among them is only ever moved to: by moves
+ * without .skipinv, the first of them in every pixel, and the later ones of the three words under
+ * the same predicates, whatever those are in an invalid pixel. MOVES numbers a register's moves
+ * since that first one, 0 for a register without a valid word. */
+static bool sample_state_valid(const struct sgx535_fs_program *p)
+{
+    uint32_t moves[128] = {0}, tests = 0;
+    for (uint32_t k = 0; k < p->instruction_count; k++) {
+        const uint32_t w0 = p->words[2u * k], w1 = p->words[2u * k + 1u];
+        const uint32_t family = w1 >> 27, predicate = w1 >> 24 & 7u;
+        const struct operand from = src1(w0, w1), to = dst(w0, w1, true);
+        if (family == 28)
+            for (unsigned w = 0; from.kind == K_R && w < 3; w++)
+                if (!moves[from.number + w] || moves[from.number + w] != moves[from.number])
+                    return false;
+        tests += family == 9;
+        if (to.kind != K_R || family == 9 || family == 28 || family > 29)
+            continue;
+        if (family != 5 || w1 & SKIPINV || (from.kind == K_R && !moves[from.number]))
+            moves[to.number] = 0;
+        else if (!predicate)
+            moves[to.number] = from.kind == K_R ? moves[from.number] : 1;
+        else if (moves[to.number])
+            moves[to.number] = moves[to.number] * 31u + tests * 8u + predicate;
+    }
+    return true;
+}
+/* Every program this file compiles is held to it. */
+static enum sgx535_fs_status compile_checked(const struct sgx535_fs_instruction *ir, uint32_t count,
+                                             const struct sgx535_fs_key *key,
+                                             struct sgx535_fs_program *out)
+{
+    const enum sgx535_fs_status status = sgx535_fs_compile(ir, count, key, out);
+    CHECK(status != SGX535_FS_OK || sample_state_valid(out));
+    return status;
+}
+#define sgx535_fs_compile compile_checked
+
 /* ---- a deterministic texture -------------------------------------------------- */
 /* The variant's samplers (formats) that the model's reads and the interpreter
  * share. */
@@ -5805,6 +5844,24 @@ static void local_refusals(void)
     outputs(b, x, x, x, x);
     CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED && body.reason &&
           !strcmp(body.reason, "local memory in a quad program"));
+    /* and a read at an explicit level whose texture words USE chooses, not one of a plain texture */
+    for (unsigned chain = 0; chain < 2; chain++) {
+        key.sampler[2] = (struct sgx535_fs_sampler){.linear = (uint8_t)chain,
+                                                    .stride_mip_linear = (uint8_t)chain,
+                                                    .stride_levels = chain ? 3 : 0};
+        b->n = 0;
+        x = add(b, I(.op = SGX535_FS_INPUT));
+        idx = add(b, I(.op = SGX535_FS_LOCAL_INDEX, .src = {x}, .imm = 7u));
+        add(b, I(.op = SGX535_FS_LOCAL_STORE, .src = {idx, x}, .imm = LOCAL_STRIDE << 16));
+        x = add(b, I(.op = SGX535_FS_TEX, .comp = SGX535_FS_TEX_LOD, .index = 2, .dim = 2,
+                     .src = {x, x, x}));
+        x = add(b, I(.op = SGX535_FS_TEXC, .src = {x}));
+        outputs(b, x, x, x, x);
+        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) ==
+              (chain ? SGX535_FS_ERR_UNSUPPORTED : SGX535_FS_OK));
+        CHECK(!chain || (body.reason && !strcmp(body.reason, "local memory in a quad program")));
+    }
+    key.sampler[2] = (struct sgx535_fs_sampler){0};
     /* per-pixel flow (a marked loop) allows no ops past TEXSIZE, so none of the three */
     b->n = 0;
     x = add(b, I(.op = SGX535_FS_INPUT));
@@ -8610,6 +8667,14 @@ static void depth_contract_cases(void)
                             test, form, pixel, (double)got, (double)want);
                 CHECK(fabsf(got - want) < .00001f);
             }
+            /* a quad with one valid pixel, the others' registers stale: the same value */
+            const uint32_t whole = sim.pixel[0].r[p.color[0].number];
+            for (unsigned pixel = 0; pixel < 4; pixel++) {
+                sim.invalid[pixel] = pixel != 0;
+                memset(sim.pixel[pixel].r, 0xff, sizeof(sim.pixel[pixel].r));
+            }
+            CHECK(sgx535_sim_run(&sim, code, p.instruction_count + 1u));
+            CHECK(sim.pixel[0].r[p.color[0].number] == whole);
         }
     free(b);
 }
@@ -14836,6 +14901,67 @@ static void temps_spill(unsigned *seed)
     free(b);
 }
 
+/* A program that both spills and folds: R's product is made before 72 values that live at once and
+ * read after them, so it moves to the local area, where no fold looks for it. Bit 1 of the key stays
+ * G's uniform and does not become B's. */
+static void spill_beside_zero_uniform(unsigned *seed)
+{
+    static const struct sgx535_fs_epilogue_key opaque = {.colormask = 15};
+    struct builder *b = calloc(1, sizeof(*b));
+    struct sgx535_fs_key key = key4();
+    uint16_t v[72], t[3], o[3], x, tex, sum, dword[SGX535_FS_ZERO_UNIFORMS];
+    uint32_t first, last;
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    tex = add(b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 0));
+    tex = add(b, I(.op = SGX535_FS_TEX, .index = 0, .dim = 2,
+                   .src = {tex, add(b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 1))}));
+    for (unsigned c = 0; c < 3; c++)
+        t[c] = add(b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)c, .src = {tex}));
+    x = v[0] = add(b, I(.op = SGX535_FS_INPUT, .index = 1));
+    for (unsigned c = 0; c < 3; c++) {
+        o[c] =
+            op2(b, SGX535_FS_MUL, t[c], add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)c)));
+        for (unsigned k = 1; !c && k < 72; k++)
+            v[k] = op2(b, SGX535_FS_ADD, v[k - 1], x);
+    }
+    sum = v[71];
+    for (unsigned k = 71; k-- > 0;)
+        sum = op2(b, SGX535_FS_ADD, sum, v[k]);
+    sum = op2(b, SGX535_FS_MUL, sum, constf(b, 1.0f / 8192.0f));
+    for (unsigned c = 0; c < 3; c++)
+        o[c] = op2(b, SGX535_FS_ADD, o[c], sum);
+    outputs(b, o[0], o[1], o[2], sum);
+    CHECK(sgx535_fs_zero_uniforms(b->ir, b->n, dword) == 3u && dword[1] == 1u);
+    for (unsigned r = 0; r < 16; r++) {
+        struct inputs in;
+        uint32_t pixel[2][4] = {{0}};
+        memset(&in, 0, sizeof(in));
+        for (unsigned p = 0; p < 4; p++)
+            for (unsigned c = 0; c < 4; c++)
+                in.varying[p][0][c] = in.varying[p][1][c] = (float)(rnd(seed) % 1000) / 1000.0f;
+        in.uniform[0] = in.uniform[2] = sgx535_sim_bits(0.75f);
+        in.height = 64.0f, in.ysign = 1.0f;
+        for (unsigned zero = 0; zero < 2; zero++) {
+            struct sgx535_sim sim;
+            key.zero_uniforms = zero ? 2u : 0u, texture_key = &key;
+            for (unsigned p = 0; p < 4; p++)
+                local_instance[p] = p;
+            memset(local_mem, 0, sizeof(local_mem));
+            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK &&
+                  printed(&body, "stld", &first, &last) > 0 &&
+                  sgx535_fs_link(&body, &opaque, &variant) == SGX535_FS_OK);
+            load(&sim, &key, &in);
+            CHECK(run_variant(&sim));
+            for (unsigned p = 0; p < 4; p++)
+                pixel[zero][p] = sim.pixel[p].o[0];
+        }
+        CHECK(!memcmp(pixel[0], pixel[1], sizeof(pixel[0])));
+    }
+    free(b);
+}
+
 int main(int argc, char **argv)
 {
     long_fragment_branch();
@@ -14876,6 +15002,7 @@ int main(int argc, char **argv)
     local_unread();
     local_refusals();
     temps_spill(&seed);
+    spill_beside_zero_uniform(&seed);
     srgb_in_use();
     lod_select_in_use();
     stride_levels_in_use();

@@ -879,6 +879,88 @@ static void uniform_colour_turns(void)
            (unsigned)(first[0] - start[0]));
 }
 
+/* A colour from a mipmapped texture whose level the program picks, copying its words to temporaries,
+ * at an implicit or an explicit LOD, and an alpha of all four channels of a texel at coordinates of
+ * the shader's own. An opaque target's program has no use for that texel: it must not land in what
+ * the other read holds. */
+static uint32_t chain_sample(void *data, unsigned sampler, unsigned plane, const float c[3],
+                             unsigned dim)
+{
+    (void)data, (void)plane, (void)c, (void)dim;
+    return sampler ? UINT32_C(0x40306080) : UINT32_C(0x815a39c7);
+}
+static void dead_read_before_chain(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    for (unsigned lod = 0; lod < 2; lod++) {
+        nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "dead read");
+        nir_def *zero = nir_imm_int(&b, 0);
+        nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+        nir_def *uv = nir_load_interpolated_input(
+            &b, 2, 32, bary, zero, .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_TEX0, .num_slots = 1});
+        nir_def *scale =
+            nir_load_uniform(&b, 2, 32, zero, .base = 4, .range = 2, .dest_type = nir_type_float32);
+        nir_def *texel[2];
+        for (unsigned unit = 0; unit < 2; unit++) {
+            const bool level = unit && lod;
+            nir_tex_instr *tex = nir_tex_instr_create(b.shader, level ? 2 : 1);
+            tex->op = level ? nir_texop_txl : nir_texop_tex;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->coord_components = 2;
+            tex->dest_type = nir_type_float32;
+            tex->texture_index = tex->sampler_index = unit;
+            tex->src[0] =
+                nir_tex_src_for_ssa(nir_tex_src_coord, unit ? uv : nir_fmul(&b, uv, scale));
+            if (level)
+                tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, uv, 0));
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            texel[unit] = &tex->def;
+        }
+        nir_def *out = nir_vector_insert_imm(
+            &b, texel[1], nir_fdot4(&b, texel[0], nir_imm_vec4(&b, 0.25f, 0.125f, 0.5f, 0.0625f)),
+            3);
+        nir_store_output(&b, out, zero, .write_mask = 15, .src_type = nir_type_float32,
+                         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+        b.shader->info.io_lowered = true;
+        nir_validate_shader(b.shader, "dead read");
+        const char *why = NULL;
+        struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &why);
+        ralloc_free(b.shader);
+        CHECK(f && !why);
+        for (unsigned opaque = 0; opaque < 2; opaque++) {
+            float cb[8];
+            struct poulsback_fragment_texture t, chain;
+            struct poulsback_fragment_state s;
+            cache_state(CHANGES, cb, &t, &s);
+            for (uint32_t w = 0; w < 3; w++)
+                t.words[w] = 0x7e000000u | w;
+            chain = t;
+            chain.form.linear = chain.form.stride_mip_linear = 1;
+            chain.form.stride_levels = 5;
+            chain.lod[3] = 4.0f;
+            for (uint32_t k = 0; k < 5u; k++)
+                for (uint32_t w = 0; w < 3; w++)
+                    chain.level_words[k][0][w] = 0x7e000010u | w;
+            s.texture[1] = &chain;
+            s.key.target = opaque ? SGX535_FS_TARGET_RGB8 : SGX535_FS_TARGET_B8G8R8A8;
+            const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &s, &why);
+            CHECK(bound && !why && !bound->phase2);
+            struct sgx535_sim sim = {.sample = chain_sample};
+            memcpy(sim.sa, bound->constants, bound->constant_count * sizeof(uint32_t));
+            for (unsigned p = 0; p < 4; p++)
+                for (unsigned k = 0; k < 16; k++)
+                    sim.pixel[p].pa[k] =
+                        sgx535_sim_bits(0.3f + 0.04f * (float)k + 0.01f * (float)p);
+            CHECK(sgx535_sim_run(&sim, bound->words, bound->instruction_count));
+            for (unsigned p = 0; p < 4; p++)
+                CHECK((sim.pixel[p].o[0] & 0xffffffu) == 0x306080u);
+        }
+        poulsback_fragment_destroy(f);
+    }
+}
+
 static void fragment_cache_one_change(void)
 {
     unsigned checked = 0;
@@ -6083,6 +6165,94 @@ static unsigned fs_fetch_depth(const struct sgx535_fs_nir *ir)
     }
     return deepest;
 }
+/* A constant offset outside its variable, as an unrolled loop's round that no pixel reaches leaves
+ * for s[i + 1], reads 0 and asks nothing of the buffer, whatever uniform lies there; lanes inside
+ * keep their dwords. A dword inside the variable that the buffer does not hold skips the draw, as
+ * does a read whose variable has no known size. A read at offset 0 names its variable itself,
+ * whatever its range says. */
+static void fragment_uniform_outside(void)
+{
+    enum { DWORDS = 12, INT_READ = 1 };
+    static struct sgx535_fs_nir ir;
+    static const struct {
+        int offset;
+        unsigned base, range, components, kind;
+        unsigned inside; /* the lanes that read the buffer */
+        unsigned needs;  /* the dwords the buffer must hold */
+    } cases[] = {
+        {4, 0, 4, 1, 0, 0, 0},        {3, 0, 4, 1, 0, 1, 4},   {3, 4, 4, 1, 0, 1, 8},
+        {4, 4, 4, 1, 0, 0, 0},        {-1, 4, 4, 1, 0, 0, 0},  {4, 4, 4, 4, 0, 0, 0},
+        {2, 4, 4, 4, 0, 3, 8},        {-2, 4, 4, 4, 0, 12, 6}, {4, 4, 4, 1, INT_READ, 0, 0},
+        {1, 4, 4, 1, INT_READ, 1, 6}, {4, 4, 0, 1, 0, 1, 9},   {4, 4, ~0u, 1, 0, 1, 9},
+        {0, 4, 1, 4, 0, 15, 8},
+    };
+    static const nir_shader_compiler_options options = {0};
+    uint32_t cb[DWORDS];
+    glsl_type_singleton_init_or_ref();
+    for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+        nir_builder b =
+            nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "outside a uniform");
+        const bool integer = cases[c].kind == INT_READ;
+        nir_def *x = nir_load_uniform(&b, cases[c].components, 32, nir_imm_int(&b, cases[c].offset),
+                                      .base = (int)cases[c].base, .range = cases[c].range,
+                                      .dest_type = integer ? nir_type_int32 : nir_type_float32);
+        x = integer ? nir_i2f32(&b, x) : x;
+        nir_store_output(&b, cases[c].components == 4 ? x : nir_replicate(&b, x, 4),
+                         nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
+                         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+        b.shader->info.io_lowered = true;
+        nir_validate_shader(b.shader, "outside a uniform");
+        for (unsigned k = 0; k < DWORDS; ++k)
+            cb[k] = sgx535_sim_bits(1.0f + (float)k);
+        CHECK(sgx535_fs_from_nir(b.shader, &ir) == SGX535_FS_OK);
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            const unsigned at = cases[c].components == 4 ? lane : 0;
+            const int dword = (int)cases[c].base + cases[c].offset + (int)at;
+            const float want = cases[c].inside >> at & 1u ? 1.0f + (float)dword : 0.0f;
+            const float got =
+                fs_eval(&ir, cb, integer ? (uint32_t)dword : UINT32_MAX, 1 + dword, lane);
+            if (got != want)
+                printf("outside a uniform: case %u lane %u: %g, not %g\n", c, lane, got, want);
+            CHECK(got == want);
+        }
+        const char *why = NULL;
+        struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &why);
+        ralloc_free(b.shader);
+        CHECK(f && !why);
+        for (unsigned dwords = 0; f && dwords <= DWORDS; ++dwords) {
+            struct poulsback_fragment_state state = {.height = 64,
+                                                     .key = {.colormask = 15},
+                                                     .isp = {.colormask = 15},
+                                                     .cb0 = cb,
+                                                     .bytes = dwords * 4u};
+            why = NULL;
+            const bool drawn = poulsback_fragment_draw(f, &state, &why);
+            if (drawn != (dwords >= cases[c].needs))
+                printf("outside a uniform: case %u with %u dwords: %s\n", c, dwords,
+                       drawn ? "drawn" : why);
+            CHECK(drawn == (dwords >= cases[c].needs));
+            CHECK(drawn || !strcmp(why, "a constant a draw cannot supply"));
+        }
+        poulsback_fragment_destroy(f);
+    }
+    /* the same out of a loop, unrolled for five rounds over four elements */
+    nir_shader *shader = fs_index_shader(FI_LOOP, 4);
+    const struct sgx535_fs_fold bound = {.dword = 0, .kind = 1};
+    const uint32_t rounds = 5;
+    sgx535_fs_nir_fold(shader, &bound, &rounds, 1);
+    CHECK(sgx535_fs_from_nir(shader, &ir) == SGX535_FS_OK);
+    unsigned reads = 0;
+    for (uint32_t k = 0; k < ir.count; ++k) {
+        CHECK(ir.ir[k].op != SGX535_FS_LOOP && ir.ir[k].op != SGX535_FS_FETCH);
+        if (ir.ir[k].op == SGX535_FS_UNIFORM) {
+            CHECK(ir.ir[k].index >= 4u && ir.ir[k].index < 4u + 16u);
+            ++reads;
+        }
+    }
+    CHECK(reads >= 16u);
+    ralloc_free(shader);
+    glsl_type_singleton_decref();
+}
 /* An indexed float read is one FETCH of the draw's copy at the dword offset clamped to the
  * variable (an index out of range reads its first or last dwords) and moved behind the array
  * words, the buffer needed ending at the variable's last dword: here 127, 128, 1023 and 4095.
@@ -7096,8 +7266,9 @@ static nir_shader *uniform_index_shader(unsigned form, unsigned elements)
     pos->data.location = VARYING_SLOT_POS;
     /* forms 0, 1 and 4: float stops[18] at dword 1, the index the integer in dword 0 (form 4: and
      * float table[ELEMENTS] at dword 100, read at that index too); forms 2 and 3: struct { float
-     * a; vec3 b; int c; } s[3] at dword 0 (20 bytes each), the index the integer in dword 15 */
-    const bool structs = form == 2u || form == 3u, nested = form >= 5u;
+     * a; vec3 b; int c; } s[3] at dword 0 (20 bytes each), the index the integer in dword 15;
+     * form 7: form 2 without the variable, so of a layout nobody knows */
+    const bool structs = form == 2u || form == 3u || form == 7u, nested = form == 5u || form == 6u;
     nir_def *index = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0),
                                       .base = nested    ? 28
                                               : structs ? 15
@@ -7128,9 +7299,17 @@ static nir_shader *uniform_index_shader(unsigned form, unsigned elements)
             nir_iadd(&b, nir_iadd_imm(&b, nir_imul_imm(&b, index, 14), 4), nir_imul_imm(&b, j, 5));
         x = nir_i2f32(&b, uniform_index_load(&b, nir_imul_imm(&b, at, 4), 4, 0, 112));
     } else if (structs) {
+        if (form != 7u) {
+            const glsl_struct_field fields[] = {{.type = glsl_float_type(), .name = "a"},
+                                                {.type = glsl_vec_type(3), .name = "b"},
+                                                {.type = glsl_int_type(), .name = "c"}};
+            nir_variable_create(b.shader, nir_var_uniform,
+                                glsl_array_type(glsl_struct_type(fields, 3, "S", false), 3, 0), "s")
+                ->data.driver_location = 0;
+        }
         x = nir_i2f32(&b, uniform_index_load(&b, nir_iadd_imm(&b, nir_imul_imm(&b, index, 20), 16),
                                              4, 0, 60));
-        if (form == 2u) { /* beside the float member at the same index, and a direct read of b */
+        if (form != 3u) { /* beside the float member at the same index, and a direct read of b */
             x = nir_fadd(&b, x, uniform_index_load(&b, nir_imul_imm(&b, index, 20), 4, 0, 60));
             nir_def *pair = uniform_index_load(&b, nir_imm_int(&b, 4), 8, 0, 60);
             x = nir_fadd(&b, x, nir_channel(&b, pair, 1));
@@ -7165,7 +7344,7 @@ static void vertex_uniform_index(void)
 {
     static struct sgx535_vertex_nir_program p, shorter;
     glsl_type_singleton_init_or_ref();
-    for (unsigned form = 0; form < 7u; ++form) {
+    for (unsigned form = 0; form < 8u; ++form) {
         /* form 4: the other array has 192 elements (selects, which the program has no room
          * for: refused; the shorter program, whose conditions do not read it, loads it) or 193 (a
          * load in both) */
@@ -7184,7 +7363,7 @@ static void vertex_uniform_index(void)
                 ralloc_free(shader);
                 continue;
             }
-            if (form == 6u) {
+            if (form == 6u || form == 7u) { /* the selects could make a float an integer */
                 CHECK(status == SGX535_VERTEX_UNSUPPORTED && p.refusal &&
                       !strcmp(p.refusal, "indirect integer uniform"));
                 ralloc_free(shader);
@@ -11390,6 +11569,7 @@ int main(void)
     color_matrix_draws();
     dither_alpha_dead();
     uniform_colour_turns();
+    dead_read_before_chain();
     rg8_swap();
     packed_col0_draws();
     byte_attribute_draws();
@@ -11435,6 +11615,7 @@ int main(void)
     fragment_constant_copy();
     fragment_memory_alpha();
     fragment_constant_range();
+    fragment_uniform_outside();
     fragment_uniform_selects();
     fragment_uniform_selects_reverse();
     fragment_uniform_selects_stride();

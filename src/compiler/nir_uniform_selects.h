@@ -128,7 +128,7 @@ struct selects {
     struct {
         uint32_t base, words;
         BITSET_WORD *integer;
-    } variable[32];
+    } *variable;
 };
 static inline void choose_read(void *data, const nir_intrinsic_instr *x)
 {
@@ -172,11 +172,13 @@ static inline int64_t congruent(int64_t from, int64_t add, int64_t step)
 }
 /* An indexed read. Offsets are bytes from RANGE_BASE in UBO 0, dwords from BASE in the uniform
  * space: unit is a dword's offsets, origin the dword of offset 0. The range's offsets are low to
- * high, and those the index is known to reach first to last. */
+ * high, and those the index is known to reach first to last. converted: the draw converts a dword
+ * read as an integer for all its reads (the vertex stage), so the selects of an integer read need a
+ * known layout; the fragment stage keeps a constant for each kind of read. */
 struct indexed_read {
     int64_t unit, low, high, origin, first, last;
     unsigned components;
-    bool integer;
+    bool integer, converted;
 };
 static inline const BITSET_WORD *read_integers(const struct selects *context,
                                                const struct indexed_read *r)
@@ -199,25 +201,26 @@ static inline unsigned affine_offsets(const struct selects *context, struct inde
                   least = MIN2(a.mul * from, a.mul * to) + a.add,
                   most = MAX2(a.mul * from, a.mul * to) + a.add;
     unsigned count = SELECT_ELEMENTS + 1u;
-    const BITSET_WORD *integers = NULL;
+    /* The stride reaches every member of a struct, and a float dword among an integer read's selects
+     * would be converted as an integer for all its reads. */
+    const BITSET_WORD *integers = r->integer ? read_integers(context, r) : NULL;
+    if (r->integer && r->converted && !integers)
+        return count;
     if (least >= -half && most < half) {
         r->first = MAX2(r->first, least), r->last = MIN2(r->last, most);
         return select_offsets(congruent(r->first, a.add, stride), stride, r->last, r->low, r->unit,
-                              r->components, NULL, at);
+                              r->components, integers, at);
     }
-    /* A wrap takes 2^BITS away, which only the stride's power of two divides. An integer read may
-     * take that step only where the layout tells the integer dwords, since a float dword among the
-     * selects would become an integer. Otherwise the stride stays: a wrap needs an index outside
-     * its array, whose read GLSL and ARB programs leave undefined. */
+    /* A wrap takes 2^BITS away, which only the stride's power of two divides. An integer read takes
+     * that step only where the layout tells the integer dwords. Otherwise the stride stays: a wrap
+     * needs an index outside its array, whose read GLSL and ARB programs leave undefined. */
     const int64_t step = stride & -stride;
-    if (step != stride && r->integer)
-        integers = read_integers(context, r);
     if (step != stride && (!r->integer || integers))
         count = select_offsets(congruent(r->first, a.add, step), step, r->last, r->low, r->unit,
                                r->components, integers, at);
     if (count > SELECT_ELEMENTS)
         count = select_offsets(congruent(r->first, a.add, stride), stride, r->last, r->low, r->unit,
-                               r->components, NULL, at);
+                               r->components, integers, at);
     return count;
 }
 static inline bool uniform_selects_load(nir_builder *b, nir_intrinsic_instr *x, void *data)
@@ -238,7 +241,8 @@ static inline bool uniform_selects_load(nir_builder *b, nir_intrinsic_instr *x, 
                              .low = ubo ? nir_intrinsic_range_base(x) : 0,
                              .origin = ubo ? 0 : nir_intrinsic_base(x),
                              .components = x->def.num_components,
-                             .integer = BITSET_TEST(context->integer, x->def.index)};
+                             .integer = BITSET_TEST(context->integer, x->def.index),
+                             .converted = ubo};
     const bool pair = context->pairs && !ubo && r.components == 1 && nir_intrinsic_range(x) == 2;
     if (!context->all && !pair && !r.integer && !BITSET_TEST(context->chosen, x->def.index))
         return false;
@@ -315,11 +319,11 @@ static inline bool uniform_selects(nir_shader *s, enum indexed_reads reads, bool
     real = BITSET_CALLOC(impl->ssa_alloc);
     context.integer = BITSET_CALLOC(impl->ssa_alloc);
     context.chosen = BITSET_CALLOC(impl->ssa_alloc);
+    context.variable = calloc(exec_list_length(&s->variables) + 1u, sizeof(*context.variable));
     nir_foreach_variable_with_modes(var, s, nir_var_uniform)
     {
-        const unsigned words =
-            glsl_contains_opaque(var->type) ? 0 : integer_dwords(var->type, 0, NULL);
-        if (!words || context.variables == ARRAY_SIZE(context.variable))
+        const unsigned words = integer_dwords(var->type, 0, NULL); /* a sampler takes none */
+        if (!words || !context.variable)
             continue;
         context.variable[context.variables].base = var->data.driver_location;
         context.variable[context.variables].words = words;
@@ -339,6 +343,7 @@ static inline bool uniform_selects(nir_shader *s, enum indexed_reads reads, bool
         *strided |= context.strided;
     for (unsigned k = 0; k < context.variables; k++)
         free(context.variable[k].integer);
+    free(context.variable);
     free(real);
     free(context.chosen);
     free(context.integer);

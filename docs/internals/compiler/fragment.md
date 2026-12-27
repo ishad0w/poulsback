@@ -268,6 +268,10 @@ The first is selects among direct reads of its array from the start (the vertex
 stage's pass, `nir_uniform_selects.h`: at most 192 elements, the last the
 default, every element an SA register).
 
+This stage has no uniform variables, so an integer array in a struct selects among
+the struct's floats too, where its stride reaches them. That costs instructions and
+registers, not values: a dword has an SA register for each kind it is read as.
+
 When signed offset arithmetic can wrap, the selector considers all reachable
 in-range offsets if the layout and element limit permit it. An integer read
 without that layout keeps the array stride.
@@ -347,7 +351,10 @@ These keep the plain difference:
 
 #### Texture reads and derivatives
 
-Texture reads issue `smp` and `wdf` before first use.
+Texture reads issue `smp` and `wdf` before first use. A read without a
+lane, as under [key `alpha_dead`](#dead-alpha), is not issued: its result
+register would be free at once and nothing would wait for the texel,
+which could land in the register's next value.
 
 A direct read is the pixel PDS's own: a 2D read at the implicit LOD whose
 coordinates are the first two components of a smooth varying, in a form that needs
@@ -439,6 +446,20 @@ undefined). A range shorter than the load is refused (`indexed uniform
 range`). The buffer needed ends at the variable's last dword, up to the
 4,096 the adapter takes.
 
+#### Constant offsets outside a uniform
+
+A uniform read at a constant offset before or behind its variable is 0, lane by
+lane (`outside_uniform`). GLSL leaves the value undefined, but the program is
+legal where no pixel uses it: in the last round of a loop over all of `s` that
+reads `s[i + 1]` behind an exit every pixel takes before. Such a dword is no
+constant of the draw, so the buffer need not hold it, and the uniform that lies
+there is not read.
+
+This is told by the variable's size, before the offset joins its first dword.
+Any other uniform dword that a draw's buffer does not hold, of an array too,
+skips the draw (`a constant a draw cannot supply`), as does one of a read whose
+variable has no known size.
+
 #### Bodies with too many uniforms
 
 A fragment body with no room for its constants and the epilogue's three
@@ -474,7 +495,14 @@ temporaries. Integer and Boolean dwords stay SA registers (the copy holds raw bi
 
 A program keeps `.skipinv` on its words unless it needs the quad's invalid
 pixels: then no word carries it (derivatives, an implicit-LOD or biased read
-that is not direct, per-pixel flow).
+that is not direct, any read of a chain whose level is chosen in USE, per-pixel flow).
+
+The texture unit reads in the invalid pixels as well: an SMP never carries `.skipinv`. Its
+coordinates and LOD may be stale there, since nothing takes the result. Its three state words may
+not, because they hold the texture's address. In SA they are the same for every pixel. A chain's
+read (`chain_levels`) copies the chosen level's words to temporaries, so at an explicit LOD
+too the program computes them in every pixel. How to check: `sample_state_valid` in
+`test_sgx535_fs.c`, which every program of that test passes through.
 
 In a program without control flow, the words after the last derivative or such read feed
 none, so they carry `.skipinv` again, as the epilogue does. With control flow the whole program
@@ -560,14 +588,16 @@ emits nothing.
 
 The accesses keep `.skipinv`, so a program that runs its invalid pixels
 ([invalid instances](#invalid-instances): derivatives, an implicit-LOD or biased
-read that is not direct, or a branch on a fetched dword) is refused (`local
-memory in a quad program`; per-pixel flow is refused by its flow check first).
+read that is not direct, a chain's read at an explicit LOD, or a branch on a
+fetched dword) is refused (`local memory in a quad program`; per-pixel flow is
+refused by its flow check first).
 
 Without `.skipinv` the accesses are wrong on GMA 500: a quad program with a
 32-entry array in the local area read wrong values in valid pixels. So the
 adapter never takes the scratch form for a quad program (`quad_texture`, with
 the worst-case sampler form), even where its trees do not compile: the trees'
-reason stands.
+reason stands. A read at an explicit LOD does not count there: it makes a quad program only of
+a draw whose texture is such a chain, and only that draw is refused.
 
 #### Temporaries by spill
 
@@ -576,6 +606,7 @@ instances](#invalid-instances)), so such a body keeps its refusal for its tempor
 
 - one with a derivative, a biased read, or an implicit-LOD read that is not the pixel PDS's direct
   read;
+- one with a read of a chain whose level is chosen in USE, at an explicit LOD too;
 - one with a branch on a fetched dword;
 - per-pixel flow.
 
@@ -1264,7 +1295,8 @@ A draw sets key `zero_uniforms` bit k where dword k holds +0.0 (bits 0;
 not -0.0, not NaN), keyed in the body cache and the last-draw check
 beside `unorm_uniform`.
 
-Under it `fold_zero_uniforms`:
+Under it `fold_zero_uniforms`, once and on the program as written (one
+that [spills](#temporaries-by-spill) has other products):
 
 - drops each such MAD for its addend;
 - makes each such MUL +0.0 when the texel channel is a U8X4, U8, U88,

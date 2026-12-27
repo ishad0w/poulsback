@@ -1758,6 +1758,13 @@ static bool blend_values(struct emitter *e, uint32_t a, uint32_t b,
     return ok;
 }
 
+/* Whether a read of sampler S copies the texture words of the level it chooses to temporaries: every
+ * read of a chain (chain_levels_texture()). */
+static bool chain_levels(const struct sgx535_fs_sampler *s)
+{
+    return s->depth_levels || s->stride_mip_linear;
+}
+
 /* Selects a level's words, and with SIZES its dimensions, into temporaries. SCALE (two temporaries,
  * or -1) ends as 2^-d and 2^d of the selected level d. */
 static bool lod_level_state(struct emitter *e, const int *words, int sizes[][2], unsigned levels,
@@ -2425,6 +2432,9 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
     const unsigned plane_count = sgx535_fs_planes(s), result_words = sample_words(s);
     int sa, base, value, scratch = -1;
     bool iterated;
+    /* Without a lane nothing would wait for the texel, which lands in what took its register. */
+    if (e->last[i] == i)
+        return SGX535_FS_OK;
     if (POULSBACK_SELFCHECK &&
         (s->result > SGX535_FS_RESULT_U16X4 || s->compare > 8 ||
          s->wrap[0] > SGX535_FS_WRAP_CLAMP || s->wrap[1] > SGX535_FS_WRAP_CLAMP ||
@@ -2457,9 +2467,7 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
         e->value[i] = reg(SGX535_USE_PA, e->texture_pa[i]);
         return SGX535_FS_OK;
     }
-    if (s->depth_levels)
-        return chain_levels_texture(e, i, in, s);
-    if (s->stride_mip_linear)
+    if (chain_levels(s))
         return chain_levels_texture(e, i, in, s);
     if (s->stride_levels)
         return stride_levels_texture(e, i, in, s);
@@ -4803,35 +4811,33 @@ uint32_t sgx535_fs_zero_uniforms(const struct sgx535_fs_instruction *ir, uint32_
 }
 /* Walks the uses on the program as written: a fold replaces a value by one that differs only in a
  * zero's sign or a NaN's payload, which the uses pass on alike. analyse() drops the dead values. */
-static void fold_zero_uniforms(struct emitter *e)
+static void fold_zero_uniforms(const struct sgx535_fs_instruction *ir, uint32_t count,
+                               const struct sgx535_fs_key *key, struct sgx535_fs_instruction *out)
 {
     uint16_t dword[SGX535_FS_ZERO_UNIFORMS], alias[SGX535_FS_MAX_INSTRUCTIONS];
-    const uint32_t n = e->key->zero_uniforms ? sgx535_fs_zero_uniforms(e->ir, e->count, dword) : 0u;
-    if (!n)
-        return;
-    memcpy(e->folded, e->ir, e->count * sizeof(*e->folded));
-    for (uint32_t i = 0; i < e->count; i++) {
-        struct sgx535_fs_instruction *in = &e->folded[i];
-        const int32_t at = zero_product(e->ir, e->count, e->key, i);
+    const uint32_t n = sgx535_fs_zero_uniforms(ir, count, dword);
+    memcpy(out, ir, count * sizeof(*out));
+    for (uint32_t i = 0; i < count; i++) {
+        struct sgx535_fs_instruction *in = &out[i];
+        const int32_t at = zero_product(ir, count, key, i);
         bool zero = false;
         alias[i] = (uint16_t)i;
         for (unsigned s = 0, m = sgx535_fs_sources(in); s < m; s++)
             if (in->src[s] < i)
                 in->src[s] = alias[in->src[s]];
         for (uint32_t k = 0; at >= 0 && k < n; k++)
-            zero |= dword[k] == at && (e->key->zero_uniforms >> k & 1u);
+            zero |= dword[k] == at && (key->zero_uniforms >> k & 1u);
         if (!zero)
             continue;
         if (in->op == SGX535_FS_MAD)
             alias[i] = in->src[2];
         *in = (struct sgx535_fs_instruction){.op = SGX535_FS_CONST};
     }
-    e->ir = e->folded;
 }
 
 /* The values of straight-line IR that only COLOR0's alpha reads, marked in DROP. Returns how many
  * of them cost code; 0 for a program with control flow or VARs. A texture read whose lanes only the
- * alpha reads stays, its lanes go. */
+ * alpha reads stays without them, and texture() does not issue it. */
 static uint32_t alpha_values(const struct sgx535_fs_instruction *ir, uint32_t count, bool *drop)
 {
     /* bit 0: a value something other than the alpha needs; bit 1: one the alpha needs */
@@ -5066,7 +5072,6 @@ static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir
     out->depth = ZERO;
     out->kill = NO_REG;
     out->constant_count = 1;
-    fold_zero_uniforms(e);
     if (key->swap_rb)
         swap_outputs(e);
     if (key->alpha_dead)
@@ -5082,15 +5087,19 @@ static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir
         ir = e->ir;
     }
     /* Gradients and implicit-LOD or biased samples need the quad's invalid pixels computed, so
-     * nothing up to the last of them is .skipinv then. A direct read is the pixel PDS's (DOUTT, no
-     * USE gradient) and keeps it: without .skipinv a quad with one valid pixel costs several times
-     * the ALU time (measured on GMA 500). */
+     * nothing up to the last of them is .skipinv then. So does a read at an explicit level that
+     * chooses its texture words in USE: the unit reads in the invalid pixels too, and there it
+     * would take whatever their temporaries hold for a texture's address. A direct read is the
+     * pixel PDS's (DOUTT, no USE gradient) and keeps it: without .skipinv a quad with one valid
+     * pixel costs several times the ALU time (measured on GMA 500). */
     e->skipinv = true;
     for (uint32_t i = 0; i < count; i++) {
         if (ir[i].op == SGX535_FS_DDX || ir[i].op == SGX535_FS_DDY) {
             e->gradients = true;
             e->skipinv = false;
-        } else if (ir[i].op == SGX535_FS_TEX && ir[i].comp != SGX535_FS_TEX_LOD &&
+        } else if (ir[i].op == SGX535_FS_TEX &&
+                   (ir[i].comp != SGX535_FS_TEX_LOD ||
+                    chain_levels(&e->key->sampler[ir[i].index])) &&
                    (status != SGX535_FS_OK || !sgx535_fs_direct(e->ir, e->key, e->decoded, &ir[i])))
             e->skipinv = false;
     }
@@ -5348,19 +5357,26 @@ static enum sgx535_fs_status compile_spilling(const struct sgx535_fs_instruction
     return status == SGX535_FS_OK ? status : sgx535_fs_compile_registers(ir, count, key, out);
 }
 
-/* Takes the zero-uniform fold only where its program links no longer and no wider than the unfolded
- * one for a plain colour write: a fold can cost a byte colour form. Where the folded compile fails,
- * the unfolded one is taken. */
+/* The zero-uniform fold, made once on the program as written: the key counts that one's products, and
+ * a spilled program has others. It is taken only where its program links no longer and no wider than
+ * the unfolded one for a plain colour write: a fold can cost a byte colour form. Where the folded
+ * compile fails, the unfolded one is taken. */
 enum sgx535_fs_status sgx535_fs_compile(const struct sgx535_fs_instruction *ir, uint32_t count,
                                         const struct sgx535_fs_key *key,
                                         struct sgx535_fs_program *out)
 {
     static const struct sgx535_fs_epilogue_key write = {.colormask = 15};
-    const enum sgx535_fs_status status = compile_spilling(ir, count, key, out);
-    if (!key || !key->zero_uniforms)
-        return status;
+    if (!key || !key->zero_uniforms || !ir || count > SGX535_FS_MAX_INSTRUCTIONS)
+        return compile_spilling(ir, count, key, out);
     struct sgx535_fs_key unfolded = *key;
     unfolded.zero_uniforms = 0;
+    struct sgx535_fs_instruction *folded = malloc((count + 1u) * sizeof(*folded));
+    enum sgx535_fs_status status = SGX535_FS_ERR_LIMIT;
+    if (folded) {
+        fold_zero_uniforms(ir, count, key, folded);
+        status = compile_spilling(folded, count, &unfolded, out);
+    }
+    free(folded);
     if (status != SGX535_FS_OK)
         return compile_spilling(ir, count, &unfolded, out);
     struct sgx535_fs_program *p = malloc(sizeof(*p));

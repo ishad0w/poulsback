@@ -11,6 +11,8 @@
  * constant evaluator, read the same element at each index; the element counts pin the cost.
  * Most cases are shaped as the product's fragment NIR, without uniform variables. Reads at an index
  * a loop counts keep its stride, and with READS_CONDITION only a branch condition's become selects.
+ * An integer array of a struct in UBO 0 never selects the struct's floats, and stays a load where no
+ * variable tells its layout.
  *
  * Texture size queries (fs_nir.c): a query names its texture by texture_index, not the sampler
  * field, which differs here; the units' textures differ in size. The queried unit must be among
@@ -276,6 +278,67 @@ static void uniform_selects_reach(void)
     }
 }
 
+/* struct { float a; sampler2D t; int n[N]; float b; } at UBO 0's dword 40, n read by the vertex stage: at k, at a
+ * k of at most 6 (which is b), at 3k (which may wrap: every integer), and at 3k + 2 where the
+ * integers are too many and the stride of three stays, which reaches a. The draw converts a dword
+ * read as an integer for all its reads, so neither a nor b may be a select. The variable is the last
+ * of 41. Without it the read stays a load, which the adapter refuses. */
+static void struct_integer_selects(void)
+{
+    static const struct {
+        unsigned n, mul, add, most, elements;
+    } reads[] = {{6, 1, 0, 0, 6}, {6, 1, 0, 6, 6}, {6, 3, 0, 0, 6}, {300, 3, 2, 0, 100}};
+    for (unsigned form = 0; form < 2u * ARRAY_SIZE(reads); form++) {
+        const unsigned n = reads[form / 2u].n, first = 40u + 1u;
+        const bool layout = !(form & 1u);
+        const glsl_struct_field fields[] = {
+            {.type = glsl_float_type(), .name = "a"},
+            {.type = glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+             .name = "t"},
+            {.type = glsl_array_type(glsl_int_type(), n, 0), .name = "n"},
+            {.type = glsl_float_type(), .name = "b"}};
+        nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "struct");
+        nir_def *zero = nir_imm_int(&b, 0);
+        for (unsigned k = 0; k < 40u + layout; k++)
+            nir_variable_create(b.shader, nir_var_uniform,
+                                k < 40u ? glsl_int_type() : glsl_struct_type(fields, 4, "S", false),
+                                "u")
+                ->data.driver_location = k;
+        nir_def *k = nir_load_ubo(&b, 1, 32, zero, zero, .align_mul = 4, .align_offset = 0,
+                                  .range_base = 0, .range = 4);
+        if (reads[form / 2u].most)
+            k = nir_umin(&b, k, nir_imm_int(&b, (int)reads[form / 2u].most));
+        nir_def *offset = nir_iadd_imm(&b, nir_imul_imm(&b, k, 4 * (int)reads[form / 2u].mul),
+                                       4 * (first + reads[form / 2u].add));
+        nir_def *value = nir_load_ubo(&b, 1, 32, zero, offset, .align_mul = 4, .align_offset = 0,
+                                      .range_base = 160, .range = 4u * (n + 2u));
+        nir_store_output(&b, nir_i2f32(&b, value), zero, .write_mask = 1,
+                         .src_type = nir_type_float32,
+                         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+        b.shader->info.io_lowered = true;
+        CHECK(uniform_selects(b.shader, READS_INTEGER, false, NULL) == layout);
+        nir_validate_shader(b.shader, "after uniform_selects of a struct");
+        unsigned elements = 0;
+        nir_foreach_block(block, nir_shader_get_entrypoint(b.shader))
+        {
+            nir_foreach_instr(instr, block)
+            {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                const nir_intrinsic_instr *x = nir_instr_as_intrinsic(instr);
+                if (x->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(x->src[1]) ||
+                    !nir_src_as_uint(x->src[1]))
+                    continue;
+                const unsigned word = nir_src_as_uint(x->src[1]) / 4u;
+                CHECK(word >= first && word < first + n);
+                elements++;
+            }
+        }
+        CHECK(elements == (layout ? reads[form / 2u].elements : 0u));
+        ralloc_free(b.shader);
+    }
+}
+
 /* Reads in a loop, as Mesa leaves them: the index is no product but a phi of its own, byte 16
  * and 32 more each round (even forms), or 32 times the next round's number (odd ones). The selects
  * are the elements of that stride, not every dword, which they are when the strides are left
@@ -386,6 +449,74 @@ static void fragment_selects(void)
         }
         ralloc_free(shader);
     }
+}
+
+/* The fragment stage on struct { float a; int n[4]; float b; } at TABLE without its variable: n[k]
+ * selects among a and b too, but a constant is kept for each kind of read, so a and b stay floats
+ * beside their integer copies. The variant folded for a draw's values (sgx535_fs_nir_fold) computes
+ * what the program does, zeros of either sign and all. */
+static void struct_integer_folds(void)
+{
+    static struct sgx535_fs_nir ir;
+    static struct sgx535_fs_program p;
+    static const float floats[] = {0.0f, -0.0f, 1.5f, -3.0f};
+    struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "folds");
+    nir_def *zero = nir_imm_int(&b, 0), *one = nir_imm_float(&b, 1.0f);
+    nir_def *k =
+        nir_load_uniform(&b, 1, 32, zero, .base = 0, .range = 1, .dest_type = nir_type_int32);
+    nir_def *n = nir_load_uniform(&b, 1, 32, nir_iadd_imm(&b, k, 1), .base = TABLE, .range = 6,
+                                  .dest_type = nir_type_int32);
+    nir_def *before = nir_load_uniform(&b, 1, 32, zero, .base = TABLE, .range = 6,
+                                       .dest_type = nir_type_float32),
+            *after = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 5), .base = TABLE, .range = 6,
+                                      .dest_type = nir_type_float32);
+    nir_def *more = nir_ilt(&b, nir_imm_int(&b, 2), n);
+    nir_def *lit = nir_flt(&b, before, after);
+    nir_store_output(&b,
+                     nir_vec4(&b, nir_bcsel(&b, more, before, after),
+                              nir_bcsel(&b, lit, nir_i2f32(&b, n), one), nir_fadd(&b, before, one),
+                              nir_fadd(&b, after, one)),
+                     zero, .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "folds fixture");
+    CHECK(sgx535_fs_from_nir(b.shader, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
+    unsigned kinds = 0; /* bit 0: a as a float, 1: as an integer; 2 and 3 for b */
+    for (uint32_t c = 0; c < p.constant_count; c++)
+        for (unsigned side = 0; side < 2u; side++)
+            if (p.constant[c].value == TABLE + 5u * side)
+                kinds |= (p.constant[c].kind == SGX535_FS_CONSTANT_UNIFORM       ? 1u
+                          : p.constant[c].kind == SGX535_FS_CONSTANT_UNIFORM_INT ? 2u
+                                                                                 : 0u)
+                         << 2u * side;
+    CHECK(kinds == 15u);
+    const uint32_t folds = sgx535_fs_fold_candidates(ir.ir, ir.count, fold);
+    unsigned both = 0;
+    for (uint32_t i = 0; i < folds; i++)
+        both |= fold[i].dword == TABLE ? 1u << fold[i].kind : 0u;
+    CHECK(both);
+    for (unsigned c = 0; c < 4u * 16u; c++) {
+        uint32_t want[4], got[4], key[SGX535_FS_FOLDS];
+        uniforms[0] = c & 3u;
+        memcpy(&uniforms[TABLE], &floats[c >> 2 & 3u], 4);
+        memcpy(&uniforms[TABLE + 5u], &floats[c >> 4], 4);
+        for (unsigned w = 1; w < 5u; w++)
+            uniforms[TABLE + w] = w * (c & 1u ? 1u : 3u);
+        for (uint32_t i = 0; i < folds; i++) { /* as a draw's key has them */
+            const uint32_t u = uniforms[fold[i].dword];
+            key[i] = fold[i].kind == 1 ? u : fold[i].kind == 2 ? u != 0 : u == 0;
+        }
+        nir_shader *folded = nir_shader_clone(NULL, b.shader);
+        sgx535_fs_nir_fold(folded, fold, key, folds);
+        nir_validate_shader(folded, "folded");
+        run(b.shader, want);
+        run(folded, got);
+        CHECK(!memcmp(want, got, sizeof(want)));
+        ralloc_free(folded);
+    }
+    ralloc_free(b.shader);
 }
 
 enum query { PAIRED, QUERY_ONLY, DYNAMIC };
@@ -515,9 +646,11 @@ int main(void)
 {
     glsl_type_singleton_init_or_ref();
     uniform_selects_reach();
+    struct_integer_selects();
     loop_selects();
     bounded_phi_selects();
     fragment_selects();
+    struct_integer_folds();
     texture_size_queries();
     glsl_type_singleton_decref();
     printf("shader indices: %u checks\n", checks);

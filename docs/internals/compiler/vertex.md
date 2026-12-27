@@ -159,7 +159,7 @@ does not link before the [last step](#linking-and-scheduling). A layout neither 
 again with that step.
 
 The order matters for speed. `vs-matrix-write-dynamic.vert` is 214 instructions with 16 loads in
-scratch and 361 without loads as the trees' program. A frame of a test of its shape kept the GPU
+scratch and 360 without loads as the trees' program. A frame of a test of its shape kept the GPU
 busy for 33.5 ms as the first and 124.2 ms as the second on a GMA 500, for 17.3 ms and 62.1 ms on a
 GMA 600.
 
@@ -314,12 +314,17 @@ time. Not measured: a fetch without `.skipinv`, which could leave these arrays i
 
 ### Indexed integer and Boolean uniforms
 
-An indexed integer or Boolean uniform is always selects:
+An indexed integer or Boolean uniform is always selects among integer dwords of the
+uniform variable's type:
 
-- over the elements its offset's stride reaches (a member of a struct array: the
-  struct's size apart);
-- or, when several indexes make no one stride, over the integer dwords of the
-  uniform variable's type.
+- those its offset's stride reaches (a member of a struct array: the struct's
+  size apart);
+- or all, when several indexes make no one stride.
+
+The upload converts a dword that is read as an integer for all its reads. The
+stride of an integer array in a struct reaches the struct's floats too, and one of
+them among the selects would lose its value everywhere. So the layout comes from
+the shader's uniform variables, which the driver keeps for this stage.
 
 A layout the type does not give is refused (`indirect
 integer uniform`), and so is a read whose offset arithmetic may wrap when

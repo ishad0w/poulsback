@@ -684,9 +684,21 @@ static void error(struct sgx535_sim *sim, const char *format, ...)
     va_end(args);
 }
 
+/* Between a sample's issue and the wdf nothing else reads or writes its result: when the texel
+ * lands is not known. */
+static void not_landing(struct sgx535_sim *sim, unsigned pixel, struct operand o)
+{
+    for (unsigned k = 0; k < sim->samples; k++)
+        if (sim->landing[k].active[pixel] && o.kind == (sim->landing[k].pa ? K_PA : K_R) &&
+            o.number == sim->landing[k].reg)
+            error(sim, "%s%u is used while a sample lands in it", o.kind == K_PA ? "pa" : "r",
+                  o.number);
+}
+
 static uint32_t *location(struct sgx535_sim *sim, unsigned pixel, struct operand o)
 {
     struct sgx535_sim_pixel *p = &sim->pixel[pixel];
+    not_landing(sim, pixel, o);
     switch (o.kind) {
     case K_R:
         return o.number < 128 ? &p->r[o.number] : NULL;
@@ -991,13 +1003,14 @@ static void fetches_arrive(struct sgx535_sim *sim)
 /* wdf: the samples in flight have landed. */
 static void samples_arrive(struct sgx535_sim *sim)
 {
-    for (unsigned k = 0; k < sim->samples; k++)
+    const unsigned samples = sim->samples;
+    sim->reads = sim->samples = 0;
+    for (unsigned k = 0; k < samples; k++)
         for (unsigned pixel = 0; pixel < 4; pixel++)
             if (sim->landing[k].active[pixel])
                 write(sim, pixel,
                       (struct operand){sim->landing[k].pa ? K_PA : K_R, sim->landing[k].reg, 0},
                       sim->landing[k].value[pixel]);
-    sim->reads = sim->samples = 0;
 }
 
 static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *branch)
@@ -1022,7 +1035,9 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
         for (pixel = 0; pixel < 4; pixel++) {
             active[pixel] = predicate(sim, pixel, BITS(w1, 26, 24), false);
             for (unsigned k = 0; k < count; k++) {
-                float x = readf(sim, pixel, step(b, k)), y = readf(sim, pixel, step(c, k)), r;
+                const bool unary = op == 1 || op == 4; /* src2 is not read */
+                float x = readf(sim, pixel, step(b, k)),
+                      y = unary ? 0.0f : readf(sim, pixel, step(c, k)), r;
                 if (op == 0 && op2 == 0)
                     /* Round the product to binary32 before adding. */
                     r = (float)(readf(sim, pixel, step(a, k)) * x) + y;
@@ -1346,11 +1361,16 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 error(sim, "smp state is not a test texture");
                 return;
             }
+            for (unsigned k = 1; k < 3; k++)
+                not_landing(sim, pixel, step(state, k));
             sim->smp_pixel = pixel, sim->smp_lodm = BITS(w1, 9, 8);
             sim->smp_lod = sim->smp_lodm ? readf(sim, pixel, src2(w0, w1)) : 0.0f;
             for (unsigned k = 0; sim->smp_lodm == 3u && k < 4u; k++)
                 sim->smp_grad[k] = readf(sim, pixel, step(src2(w0, w1), k));
             for (unsigned k = 0; k <= (word >> 16 & 1u); k++) {
+                write(sim, pixel,
+                      (struct operand){w1 >> 7 & 1 ? K_PA : K_R, BITS(w0, 27, 21) + k, 0},
+                      SGX535_SIM_SAMPLE_MARKER);
                 sim->landing[first + k].reg = (uint8_t)(BITS(w0, 27, 21) + k);
                 sim->landing[first + k].pa = w1 >> 7 & 1;
                 sim->landing[first + k].active[pixel] = true;
@@ -1360,12 +1380,6 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                     sim->samples = first + k + 1u;
             }
         }
-        for (unsigned k = first; k < sim->samples; k++)
-            for (pixel = 0; pixel < 4; pixel++)
-                if (sim->landing[k].active[pixel])
-                    write(sim, pixel,
-                          (struct operand){sim->landing[k].pa ? K_PA : K_R, sim->landing[k].reg, 0},
-                          SGX535_SIM_SAMPLE_MARKER);
         return;
     }
     case 31: {

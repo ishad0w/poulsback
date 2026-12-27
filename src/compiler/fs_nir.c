@@ -950,6 +950,29 @@ static bool cut_depth(nir_builder *b, nir_intrinsic_instr *in, void *data)
     return cut;
 }
 
+/* The lanes of a uniform read at a constant offset outside its variable are 0. An unrolled loop has
+ * such reads in rounds that no pixel reaches: of s[i + 1] in the last one, for a loop over all of
+ * s. Before fold_uniform_offsets, as the variable is no longer known after it. A read at offset 0
+ * is the variable's own, so a uniform that a draw's buffer lacks is still refused at the draw. */
+static bool outside_uniform(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+    nir_def *lane[NIR_MAX_VEC_COMPONENTS];
+    (void)data;
+    if (in->intrinsic != nir_intrinsic_load_uniform || nir_intrinsic_base(in) >= (int)MEMORY_BASE ||
+        in->def.bit_size != 32 || !nir_src_is_const(in->src[0]))
+        return false;
+    const int64_t offset = nir_src_as_int(in->src[0]);
+    const uint32_t range = nir_intrinsic_range(in); /* 0 and UINT32_MAX: not known */
+    if (!offset || !range || (offset > 0 && offset + in->def.num_components <= range))
+        return false;
+    b->cursor = nir_after_instr(&in->instr);
+    for (unsigned c = 0; c < in->def.num_components; c++)
+        lane[c] =
+            offset + c < 0 || offset + c >= range ? nir_imm_int(b, 0) : nir_channel(b, &in->def, c);
+    nir_def_rewrite_uses_after(&in->def, nir_vec(b, lane, in->def.num_components));
+    return true;
+}
+
 static nir_shader *lowered(const nir_shader *source, struct adapter *a)
 {
     nir_shader *s = nir_shader_clone(NULL, source);
@@ -1007,6 +1030,12 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
         if (literals)
             optimize(s, preserve_loops);
     }
+    /* After optimize(), once the offsets of the unrolled loops have folded. */
+    bool outside = false;
+    NIR_PASS(outside, s, nir_shader_intrinsics_pass, outside_uniform, nir_metadata_control_flow,
+             NULL);
+    if (outside)
+        optimize(s, preserve_loops);
     /* Integer reads always become selects, as the copy holds raw bits. After optimize(), once the
      * constants of the unrolled loops have folded. The offsets are dwords. */
     if (has_indexed_uniform(s)) {
@@ -2344,8 +2373,9 @@ static bool compiled_cost(const struct sgx535_fs_nir *ir, uint32_t *loop)
 }
 
 /* Whether some draw may run IR as a quad program. An implicit-LOD or biased read keeps .skipinv
- * only where the sampler's form leaves it direct, which the adapter does not know. A quad program
- * takes no local access (docs/internals/compiler/fragment.md#local-memory). */
+ * only where the sampler's form leaves it direct, which the adapter does not know. One at an
+ * explicit LOD loses it only on a chain whose level USE chooses, and that draw is refused. A quad
+ * program takes no local access (docs/internals/compiler/fragment.md#local-memory). */
 static bool quad_texture(const struct sgx535_fs_nir *ir)
 {
     for (const struct sgx535_fs_instruction *in = ir->ir; in < ir->ir + ir->count; in++)

@@ -199,9 +199,18 @@ static bool lower_samplers(nir_shader *nir, Textures &textures)
     return true;
 }
 
+/* The uniform variables lower_io placed, of the fragment stage and of the vertex stage. */
+struct Uniform {
+    const glsl_type *type;
+    unsigned word;
+};
+static std::vector<Uniform> uniforms_of[2];
+
 static bool lower_io(nir_shader *nir, Textures &textures)
 {
+    std::vector<Uniform> &placed = uniforms_of[nir->info.stage == MESA_SHADER_VERTEX];
     unsigned uniforms = 0;
+    placed.clear();
     nir_lower_global_vars_to_local(nir);
     nir_lower_vars_to_ssa(nir);
     /* st_link_glsl_to_nir for poulsback_screen.c's fragment caps, with indirect constant
@@ -216,6 +225,7 @@ static bool lower_io(nir_shader *nir, Textures &textures)
         if (glsl_type_is_sampler(glsl_without_array(var->type)))
             continue;
         var->data.driver_location = uniforms;
+        placed.push_back({var->type, uniforms});
         uniforms += glsl_count_dword_slots(var->type, false);
     }
     nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out)
@@ -224,11 +234,14 @@ static bool lower_io(nir_shader *nir, Textures &textures)
                  nir_lower_io_use_interpolated_input_intrinsics);
     nir_lower_io(nir, nir_var_uniform, dwords, (nir_lower_io_options)0);
     nir_opt_dce(nir);
-    nir_remove_dead_variables(nir,
-                              (nir_variable_mode)(nir_var_shader_in | nir_var_shader_out |
-                                                  nir_var_uniform | nir_var_function_temp |
-                                                  nir_var_shader_temp),
-                              nullptr);
+    /* The vertex stage keeps its uniform variables, as the driver gets it: the compiler reads the
+     * dwords' types from them. poulsback_nir_finalize_fragment removes the fragment stage's. */
+    nir_remove_dead_variables(
+        nir,
+        (nir_variable_mode)(nir_var_shader_in | nir_var_shader_out | nir_var_function_temp |
+                            nir_var_shader_temp |
+                            (nir->info.stage == MESA_SHADER_VERTEX ? 0 : nir_var_uniform)),
+        nullptr);
     nir_opt_constant_folding(nir);
     nir_opt_dce(nir);
     nir_validate_shader(nir, "fs-nir fixture: st-like I/O");
@@ -2043,29 +2056,30 @@ static nir_shader *interpretable(const nir_shader *nir)
     nir_foreach_function_impl(impl, ref) nir_index_ssa_defs(impl);
     return ref;
 }
-/* The uniform dwords NIR reads as integers (1) or Booleans (2). */
+/* The uniform dwords that are integers (1) or Booleans (2), by the types of NIR's stage. */
 static uint8_t int_uniform[SGX535_FS_UNIFORM_DWORDS];
-static void integer_uniforms(nir_shader *nir)
+/* The same for TYPE at dword WORD; returns the dword behind it. */
+static unsigned typed_uniforms(const glsl_type *type, unsigned word)
 {
-    nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl)
-        nir_foreach_instr(instr, block)
-    {
-        if (instr->type != nir_instr_type_intrinsic)
-            continue;
-        nir_intrinsic_instr *u = nir_instr_as_intrinsic(instr);
-        if (u->intrinsic != nir_intrinsic_load_uniform)
-            continue;
-        nir_alu_type type = nir_alu_type_get_base_type(nir_intrinsic_dest_type(u));
-        if (type != nir_type_int && type != nir_type_uint && type != nir_type_bool)
-            continue;
-        /* an indexed load: the whole range */
-        unsigned first = nir_intrinsic_base(u) +
-                         (nir_src_is_const(u->src[0]) ? (unsigned)nir_src_as_uint(u->src[0]) : 0u),
-                 count =
-                     nir_src_is_const(u->src[0]) ? u->def.num_components : nir_intrinsic_range(u);
-        for (unsigned c = 0; c < count; c++)
-            int_uniform[first + c] = type == nir_type_bool ? 2 : 1;
+    if (glsl_type_is_array(type) || glsl_type_is_struct(type)) {
+        for (unsigned k = 0; k < glsl_get_length(type); k++)
+            word = typed_uniforms(glsl_type_is_array(type) ? glsl_get_array_element(type)
+                                                           : glsl_get_struct_field(type, k),
+                                  word);
+        return word;
     }
+    const unsigned end = word + glsl_count_dword_slots(type, false);
+    const glsl_base_type base = glsl_get_base_type(type);
+    for (; word < end; word++)
+        int_uniform[word] = base == GLSL_TYPE_BOOL                            ? 2
+                            : base == GLSL_TYPE_INT || base == GLSL_TYPE_UINT ? 1
+                                                                              : 0;
+    return end;
+}
+static void integer_uniforms(const nir_shader *nir)
+{
+    for (const Uniform &u : uniforms_of[nir->info.stage == MESA_SHADER_VERTEX])
+        typed_uniforms(u.type, u.word);
 }
 /* Integer uniforms get small values (loop counts), Boolean ones Mesa's 0 or ~0 (native
  * integers). */
