@@ -9,6 +9,16 @@
 #include "sgx535_fs.h"
 #include <stdbool.h>
 
+/* A 2D read at an explicit LOD takes no other pixel's coordinate. Its sampler's form is texture()'s
+ * matter in fs_emit.c. */
+static bool level_read(const struct sgx535_fs_instruction *ir,
+                       const struct sgx535_fs_instruction *in)
+{
+    if (in->op == SGX535_FS_TEXC)
+        in = &ir[in->src[0]];
+    return in->op == SGX535_FS_TEX && in->comp == SGX535_FS_TEX_LOD && in->dim == 2 && !in->imm;
+}
+
 static enum sgx535_fs_status fail(struct sgx535_fs_program *out, uint32_t at, const char *reason)
 {
     out->failed_at = at;
@@ -36,7 +46,7 @@ enum sgx535_fs_status sgx535_fs_varying_flow(const struct sgx535_fs_instruction 
         const struct sgx535_fs_instruction *in = &ir[i];
         if ((in->op == SGX535_FS_LOOP && !in->imm) || in->op == SGX535_FS_SYSTEM ||
             in->op >= SGX535_FS_TEXSIZE || (in->op >= SGX535_FS_DDX && in->op <= SGX535_FS_DDY) ||
-            (in->op >= SGX535_FS_TEX && in->op <= SGX535_FS_KILL))
+            (in->op >= SGX535_FS_TEX && in->op <= SGX535_FS_KILL && !level_read(ir, in)))
             return fail(out, i, "varying loop effect or flow");
         switch (in->op) {
         case SGX535_FS_LOOP:

@@ -24,7 +24,6 @@ _Static_assert(SGX535_FS_MAX_VARYINGS == SGX535_VERTEX_TCS &&
                    SGX535_VERTEX_TCS == POULSBACK_FRAME_TCS,
                "a varying per texture coordinate");
 #define USECOLFLOAT (UINT32_C(1) << 20)
-enum { DERIVATIVE_X = 1, DERIVATIVE_Y = 2, DERIVATIVE_POSITION = 4 };
 
 #define BODIES 4u
 struct body {
@@ -92,7 +91,7 @@ struct poulsback_fragment {
     uint16_t routable;
     uint64_t routable_locations; /* their locations */
     uint64_t unorm_locations;    /* of these, those of sgx535_fs_color_varyings */
-    uint8_t derivative_axes;
+    bool derivatives;
     /* COLOR0's alpha is 1.0 where the texel channels and uniforms in ALPHA are (sgx535_fs_alpha_one) */
     bool alpha_one;
     struct sgx535_fs_alpha_one alpha;
@@ -192,100 +191,76 @@ static const char *slots(struct poulsback_fragment *f)
     return NULL;
 }
 
-/* Read before the adapter scalarizes derivatives and drops their fine and coarse forms: 0 for one
- * of those, which the screen does not offer (fs_fine_derivative). Their size is the adapter's
- * matter, and where they stand the finished program's (window_derivative_ir). */
-static unsigned window_derivative_nir(const nir_shader *nir)
+/* Read before the adapter scalarizes derivatives and drops their fine and coarse forms, which the
+ * screen does not offer (fs_fine_derivative): whether NIR has none of those. Their size is the
+ * adapter's matter, and what stands beside them the finished program's (derivative_ir). */
+static bool derivative_nir(const nir_shader *nir)
 {
-    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-    unsigned axes = 0;
-    if (!impl || !impl->structured)
-        return 0;
-    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) nir_foreach_instr(instr, block)
     {
         if (instr->type != nir_instr_type_intrinsic)
             continue;
-        const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-        switch (in->intrinsic) {
+        switch (nir_instr_as_intrinsic(instr)->intrinsic) {
         case nir_intrinsic_ddx_fine:
         case nir_intrinsic_ddx_coarse:
         case nir_intrinsic_ddy_fine:
         case nir_intrinsic_ddy_coarse:
-            return 0;
-        case nir_intrinsic_ddx:
-        case nir_intrinsic_ddy:
-            axes |= in->intrinsic == nir_intrinsic_ddx ? DERIVATIVE_X : DERIVATIVE_Y;
-            break;
+            return false;
         default:
             break;
         }
     }
-    return axes;
+    return true;
 }
 
-/* Whether the IR has the derivative form: no control flow left, and no texture read beside
- * gl_FragCoord (*POSITION). */
-static bool window_derivative_ir(const struct sgx535_fs_nir *fs, bool *position)
+/* Whether a program with derivatives holds nothing that spoils them. The invalid pixels of a quad
+ * compute all that a gradient or an implicit read takes (fs_emit.c compile_once), so either may
+ * take any value, a texel or another gradient too, also in a loop or a branch that every pixel runs
+ * alike. */
+static bool derivative_ir(const struct sgx535_fs_nir *fs)
 {
-    *position = false;
-    /* No gradient of a texture's result and no derivative-driven implicit coordinate. */
-    unsigned output = 0;
-    bool sampled = false;
-    enum { SAMPLE = 1, GRADIENT = 2 };
-    uint8_t dependency[SGX535_FS_MAX_INSTRUCTIONS] = {0};
     for (uint32_t i = 0; i < fs->count; i++) {
         const struct sgx535_fs_instruction *in = &fs->ir[i];
-        unsigned sources;
-        if (in->op >= SGX535_FS_MOV && in->op <= SGX535_FS_SEL) {
-            sources =
-                in->op == SGX535_FS_MAD || in->op == SGX535_FS_SEL ? 3u
-                : in->op == SGX535_FS_MOV || (in->op >= SGX535_FS_RCP && in->op <= SGX535_FS_DDY)
-                    ? 1u
-                    : 2u;
-        } else
-            switch (in->op) {
-            case SGX535_FS_INPUT:
-                if (fs->key.varying[in->index].interp != SGX535_FS_SMOOTH ||
-                    fs->key.varying[in->index].packed ||
-                    fs->varying_location[in->index] < VARYING_SLOT_VAR0)
-                    return false;
-                continue;
-            case SGX535_FS_SYSTEM:
-                if (in->index > SGX535_FS_FRAG_W)
-                    return false;
-                *position = true;
-                continue;
-            case SGX535_FS_UNIFORM:
-            case SGX535_FS_CONST:
-                continue;
-            case SGX535_FS_TEX:
-                if (in->dim != 2 || in->comp != SGX535_FS_TEX_IMPLICIT || in->imm)
-                    return false;
-                sampled = true;
-                sources = 2;
-                break;
-            case SGX535_FS_TEXC:
-            case SGX535_FS_FETCH:
-            case SGX535_FS_FETCHC:
-                sources = sgx535_fs_sources(in);
-                break;
-            case SGX535_FS_OUTPUT:
-                if (in->index > SGX535_FS_COLOR_A)
-                    return false;
-                output |= 1u << in->index;
-                sources = 1;
-                break;
-            default:
+        if (in->op >= SGX535_FS_MOV && in->op <= SGX535_FS_SEL)
+            continue;
+        switch (in->op) {
+        case SGX535_FS_INPUT:
+            if (fs->key.varying[in->index].interp != SGX535_FS_SMOOTH)
                 return false;
-            }
-        for (unsigned c = 0; c < sources; c++)
-            dependency[i] |= dependency[in->src[c]];
-        const bool gradient = in->op == SGX535_FS_DDX || in->op == SGX535_FS_DDY;
-        if ((gradient && (dependency[i] & SAMPLE)) || (in->op == SGX535_FS_TEX && dependency[i]))
+            break;
+        case SGX535_FS_TEX:
+            if (in->dim != 2 || in->comp == SGX535_FS_TEX_BIAS || in->imm)
+                return false;
+            break;
+        case SGX535_FS_OUTPUT:
+            if (in->index > SGX535_FS_COLOR_A)
+                return false;
+            break;
+        case SGX535_FS_IF:
+        case SGX535_FS_LOOP:
+            if (in->imm) /* per pixel */
+                return false;
+            break;
+        case SGX535_FS_CONST:
+        case SGX535_FS_UNIFORM:
+        case SGX535_FS_SYSTEM:
+        case SGX535_FS_TEXC:
+        case SGX535_FS_TEXSIZE:
+        case SGX535_FS_FETCH:
+        case SGX535_FS_FETCHC:
+        case SGX535_FS_STORE:
+        case SGX535_FS_LOAD:
+        case SGX535_FS_ELSE:
+        case SGX535_FS_ENDIF:
+        case SGX535_FS_BREAK:
+        case SGX535_FS_CONTINUE:
+        case SGX535_FS_ENDLOOP:
+            break;
+        default:
             return false;
-        dependency[i] |= in->op == SGX535_FS_TEX ? SAMPLE : gradient ? GRADIENT : 0;
+        }
     }
-    return output == 15u && !(sampled && *position);
+    return true;
 }
 
 static void unit_coordinates(struct poulsback_fragment *f);
@@ -300,12 +275,8 @@ struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *ni
         *refusal = slots(f);
         for (uint32_t i = 0; !*refusal && i < f->ir.count; i++)
             if (f->ir.ir[i].op == SGX535_FS_DDX || f->ir.ir[i].op == SGX535_FS_DDY) {
-                const unsigned axes = window_derivative_nir(nir);
-                bool position;
-                if (axes && window_derivative_ir(&f->ir, &position))
-                    f->derivative_axes = (uint8_t)(axes | (position ? DERIVATIVE_POSITION : 0));
-                else
-                    *refusal = "derivatives";
+                f->derivatives = derivative_nir(nir) && derivative_ir(&f->ir);
+                *refusal = f->derivatives ? NULL : "derivatives";
                 break;
             }
     } else if (f) {
@@ -711,7 +682,7 @@ poulsback_fragment_create_twins(const struct poulsback_fragment *f,
     struct poulsback_fragment_coordinate at[SGX535_FS_MAX_SAMPLERS + 1u];
     uint32_t units[SGX535_FS_MAX_SAMPLERS + 1u] = {0}, groups = 0;
     uint8_t slot_of[SGX535_FS_MAX_SAMPLERS + 1u];
-    if (f->derivative_axes || f->twins || f->scaled)
+    if (f->derivatives || f->twins || f->scaled)
         return NULL;
     for (unsigned u = 0; u < SGX535_FS_MAX_SAMPLERS; u++) {
         struct poulsback_fragment_coordinate c;
@@ -1057,6 +1028,14 @@ bool poulsback_fragment_gamma_canonical(const struct poulsback_fragment_texture 
                 (t->width - 1u) << 12 | (t->height - 1u));
 }
 
+/* Whether K is word 0 of a unit's words for a read at an explicit LOD. */
+static bool explicit_word0(const struct sgx535_fs_constant *k)
+{
+    return (k->kind == SGX535_FS_CONSTANT_TEXTURE ||
+            k->kind == SGX535_FS_CONSTANT_TEXTURE_DECODE) &&
+           (k->value & SGX535_FS_TEXTURE_EXPLICIT) && !(k->value & 3u);
+}
+
 /* False when a draw cannot supply constant K. */
 static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_fragment_state *s,
                      uint32_t *word)
@@ -1156,7 +1135,7 @@ static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_
             return false;
         *word = t->words[k->value & 3u] &
                 ((k->value & 3u) ? UINT32_MAX : ~(UINT32_C(1) << 27 | UINT32_C(0xf) << 10));
-        return true;
+        return !explicit_word0(k) || sgx535_texture_word0_explicit(word, t->lod_rebase);
     case SGX535_FS_CONSTANT_TEXTURE_LEVEL0:
         t = s->texture[k->value >> 4 & 15u];
         if (!t || (k->value & 3u) > 2u)
@@ -1212,7 +1191,7 @@ static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_
         /* a plane's words: the first's, its address PLANE steps on */
         *word = t->words[k->value & 3u] +
                 ((k->value & 3u) == 2u ? (k->value >> 2 & 3u) * t->plane_bytes : 0u);
-        return true;
+        return !explicit_word0(k) || sgx535_texture_word0_explicit(word, t->lod_rebase);
     case SGX535_FS_CONSTANT_VOLUME_SCALE: {
         t = s->texture[k->value >> 4 & 15u];
         const unsigned axis = k->value >> 2 & 3u, part = k->value & 3u;
@@ -1346,10 +1325,11 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
         .clamped = rs->clamp_vertex_color,
         .derivative_target = fb->samples <= 1 && fb->nr_cbufs == 1 && target &&
                              (colour->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-                              colour->format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
+                              colour->format == PIPE_FORMAT_B8G8R8X8_UNORM ||
+                              colour->format == PIPE_FORMAT_B5G6R5_UNORM ||
+                              colour->format == PIPE_FORMAT_A8_UNORM) &&
                              colour->nr_samples <= 1 && target->nr_samples <= 1 &&
-                             !poulsback_fragment_multisample(rs, fb) && !b->logicop_enable &&
-                             rt->colormask == 15 && !z->alpha_enabled,
+                             !poulsback_fragment_multisample(rs, fb) && !z->alpha_enabled,
         .height = fb->height,
         .pixels = (uint64_t)fb->width * fb->height,
         .isp = {.depth_test = z->depth_enabled,
@@ -1728,7 +1708,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     const struct sgx535_fs_variant *v;
     struct variant *x;
     const struct body *b;
-    if (f->derivative_axes && !(s->derivative_target && s->isp.object == SGX535_ISP_TRIANGLES)) {
+    if (f->derivatives && !s->derivative_target) {
         *refusal = "derivatives require a supported target";
         return NULL;
     }
@@ -1739,8 +1719,10 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
                 return NULL;
             }
             const struct sgx535_fs_sampler *form = &s->texture[u]->form;
-            if (f->derivative_axes && (form->result != SGX535_FS_RESULT_U8X4 || form->compare ||
-                                       form->linear || form->wrap[0] || form->wrap[1])) {
+            if (f->derivatives &&
+                ((form->result != SGX535_FS_RESULT_U8X4 && form->result != SGX535_FS_RESULT_U8) ||
+                 form->compare || form->linear || form->wrap[0] > SGX535_FS_WRAP_REPEAT ||
+                 form->wrap[1] > SGX535_FS_WRAP_REPEAT)) {
                 *refusal = "mixed derivative sampling form";
                 return NULL;
             }
@@ -1756,7 +1738,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         const uint32_t k = (uint32_t)__builtin_ctz(m), location = f->ir.varying_location[k];
         if (location >= 64u)
             continue;
-        if (triangles && !f->derivative_axes && s->invariant >> location & 1u)
+        if (triangles && !f->derivatives && s->invariant >> location & 1u)
             routed |= (uint16_t)(1u << k);
     }
     /* a clamped colour has the target's 8-bit precision, a byte attribute lies in [0, 1] */
@@ -1802,6 +1784,10 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     if (!x || x->refusal)
         return NULL;
     v = &x->linked;
+    if (v->per_instance && v->pass_type && poulsback_fragment_writes_stencil(&s->isp)) {
+        *refusal = "a stencil write beside a blend behind a per-pixel loop";
+        return NULL;
+    }
     /* a visibility test feeds back one stencil reference and mask pair, two only for a variant
      * that tests the face */
     if (v->phase2 && s->isp.stencil_test && !v->two_face &&
@@ -1859,6 +1845,10 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
             f->memory_mask = c;
     if (!draw_constants(f, v, out->constant_count, s, sa)) {
         *refusal = "a constant a draw cannot supply";
+        for (uint32_t c = 0; c < out->constant_count; c++)
+            if (explicit_word0(&v->constant[c]) && !constant(&v->constant[c], s, &sa[c]))
+                *refusal = "an explicit texture level under a minimum LOD that the texture unit's "
+                           "bias cannot take off";
         return NULL;
     }
     if (!isp_groups(x, &s->isp, out)) {

@@ -43,12 +43,21 @@ flow programs (MODE1, `fs_flow.c`). Those programs admit:
 
 - loops with a per-pixel exit, nested or in sequence;
 - ifs, breaks and continues inside loops;
+- 2D texture reads at an explicit LOD, inside the loops and after them, since such a read takes no
+  other pixel's coordinate;
 - terminal colour output.
+
+The read is the unit's own alone, of a texel in one dword of four bytes or one: a sampler whose wrap,
+filter, level, sRGB decode or compare USE makes, or a wider texel, refuses the body as "varying loop
+read form".
 
 The adapter also admits one per-pixel outer guard around uniform loops
 and a terminal colour merge. Not measured: that form with mixed and helper lanes.
-Other per-pixel ifs outside loops, reads, quad effects and feedback
-epilogues remain refused for this family.
+Other per-pixel ifs outside loops, other reads and quad effects are refused for this family.
+
+Its epilogue may blend and take a logic op: these words follow the loops and use no predicate. An
+alpha test, a discard and a written depth, which hand a pixel's verdict back to the ISP, are
+refused, and so is a blend or a logic op in a draw that writes stencil.
 
 Compares and selects are admitted inside its loops and after them; each
 re-tests p0 directly before its predicated move. Hypothesis: a predicate after
@@ -158,9 +167,10 @@ accepts keeps it.
 #### Unrolling a refused per-pixel loop
 
 A program is adapted again with its innermost per-pixel loops unrolled
-when either:
+when one of these holds:
 
-- per-pixel flow's contract refuses it (`fs_flow.c`: a texture read or size query, a
+- it reads a texture, as the unrolled form takes every sampler form, or
+- per-pixel flow's contract refuses it (`fs_flow.c`: a size query, a
   derivative, a discard, a depth output, gl_FragCoord, gl_FrontFacing, a memory fetch, a scratch
   access or a uniform loop in the same program, or the loop inside a uniform if), or
 - the adapter refuses it for a per-pixel branch or exit, or for an indexed uniform in a
@@ -168,13 +178,13 @@ when either:
 
 Each unrolled loop has a static trip bound whose NIR cost times that
 bound stays within 2,048. Mesa's unroller keeps the per-pixel exit as
-ifs, which flatten. The result replaces the refused program only when no
+ifs, which flatten. The result replaces the program only when no
 per-pixel flow is left and its body compiles.
 
 Its loops then run to their bound with no loop cap. So a draw charges its whole program per
 pixel of its mask to the job's loop sum, and past a quarter of one draw's budget it is drawn in
-bands ([splitting a frame into jobs](index.md#splitting-a-frame-into-jobs)). A program
-per-pixel flow accepts keeps it, with its epilogue refusals.
+bands ([splitting a frame into jobs](index.md#splitting-a-frame-into-jobs)). Another program
+per-pixel flow accepts keeps it, also in a draw whose alpha test is refused then.
 
 #### Indexed temporaries
 
@@ -375,7 +385,7 @@ first. How to check: `iteration_limit` in `test_sgx535_fs.c` and
 
 Derivative, implicit-LOD and biased-read programs avoid `.skipinv` up to the last such read
 ([invalid instances](#invalid-instances)).
-Straight-line FDSX and FDSY use the hardware's native axes with
+FDSX and FDSY use the hardware's native axes with
 SYNCSTART clear. They are coarse (one value per quad: FDSX top right -
 top left, FDSY bottom left - top left), which GLSL's `dFdx`/`dFdy` allow
 and the host models follow.
@@ -1490,6 +1500,27 @@ Implicit derivatives or explicit LOD produce a view-relative lambda.
    bias limit before addition.
 2. Sampler MIN/MAX_LOD and view-extent clamps follow.
 
+The texture unit reads max(LOD + bias, 0) levels above the first level that
+its words name, and MIN_LOD's whole part m moves that first level. An implicit
+LOD is then less by m, since the first level is smaller. An explicit one is
+not: such a read has state words of its own (`SGX535_FS_TEXTURE_EXPLICIT`),
+whose bias the draw lowers by m, so that the level is
+max(LOD + bias, m). A unit read in both ways takes both triples. The words have
+no bias below -3.875: a draw that needs one is refused, unless m leaves one
+level, which every LOD reads. From a MIN_LOD of 1 on every read is a minified
+one, so the words name the minification filter for both.
+
+GLSL 1.20 fragment programs name a LOD only through `GL_ARB_shader_texture_lod` (the screen's
+`fragment_shader_texture_lod` cap). It is not offered, as a program with another way would lose
+draws: refused are a cube's and a shadow map's reads at a LOD beside derivatives, gradients of a
+rectangle texture, and the LOD of a cube whose side is no power of two.
+`MESA_EXTENSION_OVERRIDE=+GL_ARB_shader_texture_lod` turns it on for a test. Its reads with gradients
+of their own (`texture2DGradARB` and the like) become reads at the LOD that `nir_lower_tex` makes of
+the gradients and the texture's size, raised to −30 where it is less: gradients of zero would make
+it minus infinity. That costs one instruction for each read, and none where the gradients are the
+constant zero. A rectangle texture's are refused because the state tracker has divided its
+coordinates by the size, but not the gradients.
+
 An explicit LOD still takes object/unit bias. GL 2.1 magnification uses
 only the base level, with its 0.5 crossover for mag LINEAR and either
 `NEAREST_MIPMAP_*` min filter. Nearest mip selection keeps the lower
@@ -1662,35 +1693,50 @@ the colour then iterates from its own slot.
 
 ### Native derivatives
 
-Native derivatives take F32 `dFdx` and `dFdy` expressions over the inputs below in a
-program that compiles to straight-line code. Desktop GLSL has them, and OpenGL ES 2 contexts get
-them through `GL_OES_standard_derivatives` (the screen's
-`fragment_shader_derivatives` cap). The same backend checks apply to both. Inputs:
+Native derivatives take F32 `dFdx` and `dFdy` expressions. Desktop GLSL has them, and OpenGL ES 2
+contexts get them through `GL_OES_standard_derivatives` (the screen's `fragment_shader_derivatives`
+cap). The same backend checks apply to both.
 
-- smooth generic varyings;
+A gradient is the difference of two pixels of a quad, and a pixel outside the triangle is as good
+as one inside. So every word that computes a gradient's operand, a coordinate of a read with an
+implicit LOD or a branch's condition runs in the quad's
+[invalid pixels](#invalid-instances), too: without `.skipinv`. The fixture walks the words of each
+form below backwards from every gradient and read (`derivative_shapes` in `test_blitter_fs.c`).
+
+What the program may hold beside a derivative (`derivative_ir`):
+
+- smooth varyings of any kind, `gl_TexCoord`, `gl_Color`, `gl_SecondaryColor`, the fog coordinate
+  and `gl_PointCoord` as well as the program's own;
 - `gl_FragCoord` (the window's Y words, height and −1, on the window and
-  on an FBO alike, as every program reads it);
-- float, integer and boolean uniforms, also those and the read-only arrays that are read from
-  [memory](#constant-memory);
-- supported scalar ALU.
+  on an FBO alike, as every program reads it) and `gl_FrontFacing`;
+- uniforms, also those and the read-only arrays that are read from [memory](#constant-memory), and
+  constants;
+- scalar ALU, on vector components, swizzles, modifiers and other derivatives alike;
+- [2D texture reads](#derivatives-with-sampling) and size queries;
+- loops and branches that every pixel runs alike;
+- a colour with any of its channels written.
 
-Vector components, swizzles, modifiers and repeated derivatives use the
-same scalar backend. Where the source calls a derivative does not matter: the check is on the
-backend IR. Conditionals around it, its operands or its results are accepted once they flatten into
-selects, and loops once they unroll; any flow that IR keeps refuses. A derivative from a flattened
-branch or an unrolled loop is then computed in every pixel of the quad, like any other. The fine
-and coarse forms and operands that are not F32 refuse before that, as the IR no longer tells them
-apart.
+Where the source calls a derivative does not matter: the check is on the
+backend IR. Per-pixel conditionals around it, its operands or its results are accepted once they
+flatten into selects, and per-pixel loops once they unroll. A derivative from a flattened
+branch or an unrolled loop is then computed in every pixel of the quad, like any other. The program
+is refused as "derivatives" with:
 
-The draw takes triangles on a single-sample BGRA8 or BGRX8 colour
-surface with all four channels written, alpha test and logic op disabled and a
-stencil that cannot change: no test, no write mask, or KEEP for every operation. Blending, the
+- per-pixel flow that the IR keeps, a discard or a written depth;
+- a flat input;
+- a read other than those below, or scratch memory;
+- a fine or coarse form. An operand that is not F32 is refused before that, as "derivative size".
+
+The draw takes any primitive on a single-sample BGRA8, BGRX8, 565 or A8 colour
+surface, with the alpha test disabled and a
+stencil that cannot change: no test, no write mask, or KEEP for every operation. Blending, a logic
+op, a partial colour mask, the
 depth test and such a stencil test are free, and a window, an imported
 buffer and an FBO with or without a depth attachment are one path: a gradient
-comes from the quad's iterated values, and the epilogue, the tests and the
+comes from the quad's values, and the epilogue, the tests and the
 target only decide what becomes of the pixel. Every path uses the framebuffer's
 actual dimensions and the ordinary validated viewport; derivative instructions
-do not encode image sizes.
+do not encode image sizes. The derivative of a colour under flat shading is 0.
 
 Mesa lowers Y derivatives by multiplying the operand by the X component
 of its framebuffer-orientation uniform: −1 for a top-down window, +1 for
@@ -1701,26 +1747,24 @@ shape.
 
 ### Derivatives with sampling
 
-Straight-line derivatives can coexist with implicit 2D U8X4 sampling when:
-
-- derivative operands do not depend on texture results;
-- sample coordinates depend on neither texture nor derivative results.
+A program with derivatives reads 2D textures with an implicit or an explicit LOD, at any
+coordinate. The coordinate and the LOD may be another texel or hold a derivative, and a derivative
+may be a texel's. A read with gradients of its own is one at the level made of them, so those may be
+the coordinate's `dFdx` and `dFdy`. The draw
+takes textures whose texel is one dword of
+four bytes or, for L8, A8 and I8, one byte, and wraps that the unit makes or `GL_REPEAT` made in
+USE. For a size that is no power of two USE may also make the coordinate's scale or choose the level.
 
 The primaries of a smooth F32 varying that is dead before the first sample
 stage computed coordinates without increasing the primary budget; values kept
 for outputs or read later prevent that reuse, and the coordinates then take
-temporaries. Other live primary ranges are preserved.
+temporaries. So do reads inside loops and branches, wrapped coordinates and one-byte texels. Other
+live primary ranges are preserved.
 
-Other limits:
-
-- Manual filtering, software wrapping, compares and wide returns remain
-  outside this mixed family, and `gl_FragCoord` never shares a program with a texture
-  read.
-- The backend library has broader sampling forms; Mesa refuses compositions
-  outside this family.
-- Explicit fine/coarse derivatives, system values other than
-  `gl_FragCoord`, control flow that does not flatten, discard and depth
-  output in a derivative shader remain refused.
+Reads with a bias or a shadow compare, cube and volume reads refuse the program.
+Filters that USE makes of several reads (bilinear, or the blend of two levels), mirrored wraps,
+borders and `GL_CLAMP` made in USE and wider texels (sRGB, float, L8A8, depth) refuse the draw as
+"mixed derivative sampling form".
 
 ### Draw state
 

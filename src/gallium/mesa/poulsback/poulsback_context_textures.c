@@ -435,6 +435,7 @@ static int texture_words_image(struct poulsback_texture_capture *cap, struct pip
                sgx535_texture_words(layout, sampler, chain ? &first : view, (uint32_t)va,
                                     t->words) != SGX535_TEXTURE_OK))
         e = -EOPNOTSUPP;
+    t->lod_rebase = e || chain ? 0u : (uint8_t)sgx535_texture_rebase(layout, sampler, view);
     /* a volume's read decodes every level as its first level's format names it */
     for (uint32_t k = 1; !e && volume && k < t->form.volume_levels; k++)
         if ((t->level_words[k][0][1] ^ t->words[1]) >> 24 & 31u)
@@ -1861,20 +1862,21 @@ static bool vertex_lod_cutoff(const struct pipe_sampler_state *s)
            s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
            s->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
 }
-/* Whether USE takes GL's lambda for a vertex read: under a bias, under fractional clamps inside the
- * view, and for the cutoff pair under any clamp, which the words cannot carry; they then have no
- * bias or minimum LOD and name the whole view. Not measured: whether the unit's replace adds a
- * word's bias. */
+/* Whether USE takes GL's lambda for a vertex read: under a bias, under a minimum LOD that leaves more
+ * than one level or a fractional maximum inside the view, and for the cutoff pair under any clamp;
+ * the words then have no bias or minimum LOD and name the whole view. A minimum LOD would move the
+ * words' first level, from which the unit counts an explicit LOD. Not measured: whether a vertex
+ * read's replace adds a word's bias. */
 static bool vertex_lod_use(const struct poulsback_sampler_binding *b)
 {
     const struct pipe_sampler_state *s = &b->sampler;
     const float last = (float)(b->last_level - b->first_level);
-    const bool fractional =
-        (s->min_lod > 0.0f && s->min_lod < last && floorf(s->min_lod) != s->min_lod) ||
+    const bool clamped =
+        (s->min_lod > 0.0f && s->min_lod < last && s->min_lod < s->max_lod) ||
         (s->max_lod > 0.0f && s->max_lod < last && floorf(s->max_lod) != s->max_lod);
     return (s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
             s->min_img_filter != s->mag_img_filter) &&
-           (s->lod_bias != 0.0f || fractional ||
+           (s->lod_bias != 0.0f || clamped ||
             (vertex_lod_cutoff(s) && (s->min_lod > 0.0f || s->max_lod < last)));
 }
 int poulsback_context_textures_capture(struct poulsback_context *c, mesa_shader_stage stage,

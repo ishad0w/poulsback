@@ -103,19 +103,27 @@ never drawn differently. The table has the common cases; the guide lists every r
 | Different polygon modes for front and back faces, neither culled | With a stencil test, with `glFrontFace(GL_CW)`, into a framebuffer object, or with edge flags given per vertex. `GL_FILL` beside `GL_LINE` also on `GL_POLYGON` primitives unless polygon offset is on for either. `GL_POINT` beside another mode also with polygon offset on for either mode or for `GL_FILL`, with a point size or line width other than 1, and on strips, fans and `GL_POLYGON` primitives. |
 | Textures in a vertex shader | Every read of a rectangle texture, except at a constant coordinate of zero; sRGB cube maps and 3D textures under a linear filter; sRGB 1D and 2D textures with seven or more mipmap levels (a side of 64 or more; fewer in a longer program) under `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR`; mipmapped 1D and 2D textures with a side that is not a power of two, under most mipmap filters other than `GL_NEAREST_MIPMAP_NEAREST`; and most reads that [a fragment shader is refused](#texture-forms-not-supported-yet). |
 
-A program that takes derivatives (`dFdx`, `dFdy`, `fwidth`) draws filled triangles, also with
-blending, a depth test or a stencil test that writes nothing. Its draws are skipped and named for
-points, lines and polygon mode `GL_LINE` or `GL_POINT`, with an alpha test, a logic op, a partial
-colour mask or a stencil that writes, and on a target other than 32-bit BGRA or BGRX. The
+A program that takes derivatives (`dFdx`, `dFdy`, `fwidth`) is skipped and named with an alpha test
+or a stencil that writes, and on a target other than 32-bit BGRA or BGRX, 16-bit 565 and A8. The
 [compiler's guide](../internals/compiler/fragment.md#native-derivatives) lists what the program
 itself may hold.
 
 Under glamor (Xorg's modesetting driver and Xwayland), gradients with more than 15 colour stops are
 not drawn: the program links, but its draws are skipped and named (indexed uniform in a branch
-condition). Those with 7 to 15 draw by a
-[variant for their number of stops](../internals/mesa/draw-state.md#programs-refused-at-their-creation);
-more than eight different combinations of their number, direction and repeat that come back in turn
-leave some of them out, as described below for pies.
+condition). Those with 7 to 15 draw by a variant for their number of stops, their direction and
+their repeat.
+
+Such a variant is made when its combination of values is first drawn, within a
+[budget](../internals/mesa/draw-state.md#programs-refused-at-their-creation), and a draw that comes
+when the budget is spent is skipped. An application that draws every frame shows the picture later;
+one that draws it once only never does:
+
+- More than 16 new combinations in one frame, in all programs of this kind together and beside the
+  first of each: those after the 16th are missing in that frame. One that cannot be drawn at all
+  counts as four.
+- More than eight combinations of one program that come back in turn, in one frame or over several:
+  after 16 compiles the program has one more every 64 frames, and until then draws only the eight
+  that it keeps.
 
 A fragment program that indexes an array of samplers with a uniform is skipped and named as well
 (`texture source`). A constant index draws, and so does the counter of a loop to a uniform bound.
@@ -129,23 +137,10 @@ it are skipped. The same holds for a 32-bit RGB one of up to 2048 pixels a side 
 longer than its width needs (padded to 32 pixels)
 ([plain 2D images](../internals/mesa/resources.md#plain-2d-images)).
 
-KDE Plasma's pie charts (KQuickCharts) take a derivative inside a loop over their segments, which
-the GPU path runs only unrolled, in a variant for the number of segments: pies of up to 16 segments
-draw, those of more are skipped and named (`code size`, or `derivatives` where the loop does not
-unroll). A pie costs 103 instructions a pixel for each segment, 105 with rounded ends, and 120 to
-130 beside them.
-
-Such a variant is made when its combination of values is first drawn, within a
-[budget](../internals/mesa/draw-state.md#programs-refused-at-their-creation), and a draw that comes
-when the budget is spent is skipped. An application that draws every frame shows the picture later;
-one that draws it once only never does:
-
-- More than 16 new combinations in one frame, in all programs of this kind together and beside the
-  first of each: those after the 16th are missing in that frame. One that cannot be drawn at all
-  counts as four.
-- More than eight combinations of one program that come back in turn, in one frame or over several:
-  after 16 compiles the program has one more every 64 frames, and until then draws only the eight
-  that it keeps.
+KDE Plasma's pie charts (KQuickCharts) run a loop over their segments. With a viewport of 1024 x 600
+pixels, pies of up to 28 segments draw whole, and a smaller viewport allows more. A pie with more
+passes its [loop cap](#loop-caps): the segments left over are missing. A pie costs about 105
+instructions a pixel for each segment up to 16, about 153 beyond.
 
 A browser that clips a moving layer to boxes with round corners runs about 200 instructions a pixel
 for each box around the layer, in the variant made for that number of boxes. With one box such a
@@ -460,6 +455,8 @@ In this table the first row that fits a texture counts. "Equal filters" means `G
 `GL_LINEAR` for both minification and magnification, without a mipmap filter; "different filters"
 means that one of the two is linear and the other nearest. The last column is for fragment shaders
 that read without a LOD or bias argument, and for GL's default base level, LOD range and LOD bias.
+The largest LOD bias (`GL_MAX_TEXTURE_LOD_BIAS`) is 3.875 levels up or down; a larger one counts as
+that.
 How each kind is read:
 [wrap modes and filtering](../internals/mesa/resources.md#wrap-modes-and-filtering).
 

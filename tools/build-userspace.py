@@ -666,7 +666,15 @@ def component_link_options(name):
         *(["-Wl,--wrap=sgx535_use_append"] if name in ("raster-scene", "window-programs") else []),
         *(
             ["-lm"]
-            if name in ("fs-backend", "overlay-plane", "overlay-regs", "use-encode", "vertex")
+            if name
+            in (
+                "fs-backend",
+                "overlay-plane",
+                "overlay-regs",
+                "texture-words",
+                "use-encode",
+                "vertex",
+            )
             else []
         ),
         *(["-lpixman-1"] if name in ("render-trap", "xorg-exa-access") else []),

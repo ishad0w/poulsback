@@ -395,6 +395,10 @@ static inline unsigned sgx535_fs_planes(const struct sgx535_fs_sampler *s)
     return s->result == SGX535_FS_RESULT_F32X4 ? 4u : s->result == SGX535_FS_RESULT_F16X4 ? 2u : 1u;
 }
 
+/* In a TEXTURE or TEXTURE_DECODE constant's value: the words are an explicit LOD's read's, whose
+ * bias a MIN_LOD may lower (sgx535_texture_word0_explicit) */
+#define SGX535_FS_TEXTURE_EXPLICIT 0x100u
+
 /* An SA word the draw supplies; entry n is sa n, and sa0 is the constant memory's base. */
 enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_NONE,
@@ -402,11 +406,12 @@ enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_UNIFORM_INT, /* value: constant buffer dword holding an int, as F32 */
     SGX535_FS_CONSTANT_TEXSIZE,     /* value: sampler << 2 | dimension, the size as F32 */
     SGX535_FS_CONSTANT_LITERAL,     /* value: the bits */
-    SGX535_FS_CONSTANT_TEXTURE,     /* value: sampler << 4 | plane << 2 | word (DOUTT0-2) */
-    SGX535_FS_CONSTANT_FRAG_Y,      /* the target's height: y = height - y */
-    SGX535_FS_CONSTANT_FRAG_YSIGN,  /* -1.0 */
-    SGX535_FS_CONSTANT_FACING,      /* 1: counter-clockwise front faces (g16 bit 0: not CW) */
-    SGX535_FS_CONSTANT_EPILOGUE,    /* value: enum sgx535_fs_epilogue_word */
+    /* value: sampler << 4 | plane << 2 | word (DOUTT0-2), | SGX535_FS_TEXTURE_EXPLICIT */
+    SGX535_FS_CONSTANT_TEXTURE,
+    SGX535_FS_CONSTANT_FRAG_Y,     /* the target's height: y = height - y */
+    SGX535_FS_CONSTANT_FRAG_YSIGN, /* -1.0 */
+    SGX535_FS_CONSTANT_FACING,     /* 1: counter-clockwise front faces (g16 bit 0: not CW) */
+    SGX535_FS_CONSTANT_EPILOGUE,   /* value: enum sgx535_fs_epilogue_word */
     /* value: constant buffer dword holding a bool, any nonzero true, as F32 1.0 or 0.0 */
     SGX535_FS_CONSTANT_UNIFORM_BOOL,
     /* value: sampler << 2 | GL component, the border colour's as F32 (the view's swizzle

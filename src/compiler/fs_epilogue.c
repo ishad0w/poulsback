@@ -924,7 +924,7 @@ enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *body,
     out->stencil_pt = k.stencil_pt;
     out->two_face = k.two_face;
     visible = visible || k.stencil_pt;
-    if (body->per_instance && (visible || k.blend || k.logic)) {
+    if (body->per_instance && visible) {
         out->reason = "varying loop feedback or predicate reuse";
         return SGX535_FS_ERR_UNSUPPORTED;
     }

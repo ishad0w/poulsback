@@ -976,10 +976,43 @@ static bool outside_uniform(nir_builder *b, nir_intrinsic_instr *in, void *data)
     return true;
 }
 
+/* Whether S reads a rectangle texture with gradients of its own. The state tracker has divided the
+ * coordinates by the texture's size, which only a rectangle's read asks for, but not the gradients:
+ * the LOD made of them would take the minification filter for the magnification one. */
+static bool rectangle_gradients(const nir_shader *s)
+{
+    uint32_t sized = 0, gradients = 0;
+    nir_foreach_function_impl(impl, s) nir_foreach_block(block, impl)
+        nir_foreach_instr(instr, block)
+    {
+        if (instr->type != nir_instr_type_tex)
+            continue;
+        const nir_tex_instr *t = nir_instr_as_tex(instr);
+        const uint32_t unit = t->texture_index < 32u ? 1u << t->texture_index : 0;
+        if (t->op == nir_texop_txs)
+            sized |= unit;
+        else if (t->op == nir_texop_txd)
+            gradients |= unit;
+    }
+    return sized & gradients;
+}
+/* Gradients of zero make a level of log2(0). nir_lower_tex raises the level to this one, that of the
+ * least rho of the levels made in USE. */
+static bool least_level(nir_builder *b, nir_tex_instr *t, void *data)
+{
+    (void)data;
+    if (t->op != nir_texop_txd || nir_tex_instr_src_index(t, nir_tex_src_min_lod) >= 0)
+        return false;
+    b->cursor = nir_before_instr(&t->instr);
+    nir_tex_instr_add_src(t, nir_tex_src_min_lod, nir_imm_float(b, -30.0f));
+    return true;
+}
+
 static nir_shader *lowered(const nir_shader *source, struct adapter *a)
 {
     nir_shader *s = nir_shader_clone(NULL, source);
-    nir_lower_tex_options tex = {.lower_txp = ~0u, .lower_rect = true, .lower_1d = true};
+    nir_lower_tex_options tex = {
+        .lower_txp = ~0u, .lower_rect = true, .lower_1d = true, .lower_txd = true};
     if (!s)
         return NULL;
     s->options = &options;
@@ -1020,6 +1053,11 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
     NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
     NIR_PASS(_, s, nir_opt_dce);
     NIR_PASS(_, s, nir_lower_vars_to_ssa);
+    if (rectangle_gradients(s)) {
+        refuse(a, "gradients of a rectangle texture");
+        return s;
+    }
+    NIR_PASS(_, s, nir_shader_tex_pass, least_level, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_lower_tex, &tex);
     NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_sincos, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
@@ -2463,7 +2501,8 @@ static enum sgx535_fs_status first_form(const nir_shader *source, bool arrays, b
         !strcmp(out->reason, "per-pixel branch (not yet qualified on the device)") &&
         retry(source, selects | OUTER_GUARD, RETRY_GUARD_TRIES, out, &status))
         selects |= OUTER_GUARD;
-    if (status == SGX535_FS_OK ? per_pixel_flow(out) && flow_refused(out)
+    /* The unrolled form of a read takes every sampler's form, per-pixel flow the unit's own alone. */
+    if (status == SGX535_FS_OK ? per_pixel_flow(out) && (out->sampler_mask || flow_refused(out))
                                : strstr(out->reason, "per-pixel") != NULL)
         status = bounded_choice(source, &selects, out, status);
     if (status == SGX535_FS_OK && uniforms_fill(out)) {

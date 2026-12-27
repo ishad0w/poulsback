@@ -700,7 +700,7 @@ static void load(struct sgx535_sim *sim, const struct sgx535_fs_nir *ir,
             w = c->value;
             break;
         case SGX535_FS_CONSTANT_TEXTURE:
-            w = 0x7e000000u | (c->value >> 2) << 2;
+            w = 0x7e000000u | (c->value & ~(SGX535_FS_TEXTURE_EXPLICIT | 3u));
             break;
         case SGX535_FS_CONSTANT_TEXSIZE:
             w = bits(in.textures->at(c->value >> 2).size[c->value & 3u]);

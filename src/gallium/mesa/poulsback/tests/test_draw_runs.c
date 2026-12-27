@@ -3537,14 +3537,11 @@ static void period_meetings(struct poulsback_context *c, float (*st)[2])
 {
     static struct drawn_program want[4];
     for (enum meeting kind = COLOUR; kind < MEETINGS; kind++) {
-        /* a derivative program reads no container that USE wraps; one that only clamps it does */
         box.container[0] = container_of_size(128, 112);
-        if (kind == OWN)
-            box.container[0].form.wrap[1] = SGX535_FS_WRAP_HW;
         for (unsigned s = 0; s < 4u; s++) {
             struct poulsback_fragment *fresh = states[FS].u.fs.backend = meeting_fragment(kind);
             const bool within = s & 1u, bytes = s & 2u;
-            CHECK(meeting_call(c, st, within, bytes) == (kind != SLOPE || within));
+            CHECK(meeting_call(c, st, within, bytes));
             CHECK(box.biased_calls == (kind != OWN && within));
             want[s] = drawn;
             poulsback_fragment_destroy(fresh);

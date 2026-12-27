@@ -63,7 +63,6 @@ refused by name), and the vertex stage writes that slot as zeros.
 A point draw of such a program under `GL_POINT_SPRITE` (always on in ES 2) takes
 the ISPA sprite object of its coordinate origin, one table in
 `poulsback_context.c`. The other point draws, lines and triangles keep theirs.
-The derivatives of `gl_PointCoord` are refused by name.
 
 The screen keeps texture coordinates at their TEX slots (`tgsi_texcoord`), so
 st's own programs write them where the fixed-function fragment program reads
