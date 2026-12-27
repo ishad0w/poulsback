@@ -63,6 +63,19 @@ static uint32_t memory_staging(uint32_t bytes)
         words <<= 1;
     return bytes ? (words + 4u) * 4u + 15u : 0u;
 }
+/* Whether TEXT is new to R, which then has it. By its hash, not its address: a reason may lie in a
+ * variant's own buffer, which another variant's takes later. */
+static bool first_named(struct poulsback_reasons *r, const char *text)
+{
+    const uint32_t hash = _mesa_hash_string(text);
+    for (unsigned i = 0; i < r->count; i++)
+        if (r->hash[i] == hash)
+            return false;
+    if (r->count == ARRAY_SIZE(r->hash))
+        return false;
+    r->hash[r->count++] = hash;
+    return true;
+}
 void poulsback_context_debug_skip(struct poulsback_context *c, const char *what, const char *why)
 {
     char text[256];
@@ -70,20 +83,15 @@ void poulsback_context_debug_skip(struct poulsback_context *c, const char *what,
         return;
     /* the text: a reason may lie in a program's own buffer */
     snprintf(text, sizeof(text), "%s skipped: %s", what, why);
-    const uint32_t hash = _mesa_hash_string(text);
-    for (unsigned i = 0; i < c->debug_sents; i++)
-        if (c->debug_sent[i] == hash)
-            return;
-    if (c->debug_sents == ARRAY_SIZE(c->debug_sent))
+    if (!first_named(&c->debug_sent, text))
         return;
-    c->debug_sent[c->debug_sents++] = hash;
     /* no GL error: servers and tools that listen for type ERROR must not log a skip as one */
     util_debug_message(&c->base.debug, CONFORMANCE, "%s", text);
 }
 /* The reason of a draw that the frame writer refuses after its preparation. */
 static const char writer_refusal[] = "the frame writer's refusal";
-/* Skips a draw, clear, blit or map, counted as its kind, with one line per fragment CSO and reason
- * (REFUSAL compared by pointer); a frame writer's refusal has one line per context, whatever
+/* Skips a draw, clear, blit or map, counted as its kind, with one line per fragment CSO and reason,
+ * however the reasons take turns; a frame writer's refusal has one line per context, whatever
  * programs meet it. */
 static void skip(struct poulsback_context *c, enum poulsback_metrics_skip kind)
 {
@@ -97,11 +105,9 @@ static void skip(struct poulsback_context *c, enum poulsback_metrics_skip kind)
     c->skipped++;
     poulsback_metrics_skipped(kind, why);
     poulsback_context_debug_skip(c, what, why);
-    if ((fs && fs->u.fs.skipped == why) || (why == writer_refusal && c->writer_named))
+    if ((why == writer_refusal && c->writer_named) || (fs && !first_named(&fs->u.fs.skipped, why)))
         return;
     c->writer_named |= why == writer_refusal;
-    if (fs)
-        fs->u.fs.skipped = why;
     fprintf(stderr, "poulsback: %s skipped: %s\n", what, why);
 }
 /* Drawing into a 0x0 drawable is a GL no-op; without a form for the target the draw is lost,
@@ -154,8 +160,6 @@ static bool bound_state_supported(struct poulsback_context *c)
     if (!c->bound[RASTER] || !c->bound[BLEND] || !c->bound[DEPTH] || !c->bound[ELEMENTS] ||
         !c->bound[VS] || !c->bound[FS] || !c->have_viewport)
         return refused(c, "a program or state object is missing");
-    if (c->bound[FS]->u.fs.refused)
-        return refused(c, c->bound[FS]->u.fs.refusal);
     r = &c->bound[RASTER]->u.raster;
     z = &c->bound[DEPTH]->u.depth;
     b = &c->bound[BLEND]->u.blend;
@@ -167,7 +171,7 @@ static bool bound_state_supported(struct poulsback_context *c)
         return refused(c, "an unsupported blend or depth-bounds state");
     /* flatshade_first is taken by poulsback_vertex_indices_prepare, which rotates the indices so
      * that the provoking vertex is last; clamp_vertex_color is the vertex program's. */
-    if (!poulsback_fragment_offset_supported(r, true))
+    if (!poulsback_fragment_offset_supported(r))
         return refused(c, "polygon offset");
     if (r->offset_units_unscaled || r->clamp_fragment_color || r->rasterizer_discard ||
         poulsback_fragment_multisample(r, &c->fb) || r->no_ms_sample_mask_out ||
@@ -223,7 +227,7 @@ static bool polygon_offset_pair(const struct pipe_rasterizer_state *r)
     return r->cull_face == PIPE_FACE_NONE &&
            ((r->fill_front == PIPE_POLYGON_MODE_FILL && r->fill_back == PIPE_POLYGON_MODE_LINE) ||
             (r->fill_front == PIPE_POLYGON_MODE_LINE && r->fill_back == PIPE_POLYGON_MODE_FILL)) &&
-           polygon_face_offset(r, r->fill_front) != polygon_face_offset(r, r->fill_back);
+           (polygon_face_offset(r, r->fill_front) || polygon_face_offset(r, r->fill_back));
 }
 
 /* Polygon mode LINE or POINT (docs/internals/mesa/draw-state.md#polygon-mode): a triangle draw goes
@@ -482,8 +486,11 @@ static struct poulsback_fragment *draw_fragment(struct poulsback_context *c, enu
 }
 /* Compile budget of a program's uniform-value and twin variants
  * (docs/internals/mesa/draw-state.md#uniform-value-variants): FOLD_TOKENS compiles, at most one a
- * frame; FOLD_REFILL frames return one. */
+ * frame where the program itself can draw; FOLD_REFILL frames return one. All programs that cannot
+ * share FOLD_TOKENS compiles a frame, beside the first of each. One that ends in a refusal counts
+ * as FOLD_FAILED of them: the compiler has then tried every form, and nothing is drawn by it. */
 #define FOLD_TOKENS 16u
+#define FOLD_FAILED 4u
 #define FOLD_REFILL 64u
 /* False when it folds nothing, or a dword lies past the buffer (the program's own draw refuses
  * that). */
@@ -503,11 +510,11 @@ static bool fold_key(const struct state *fs, const uint8_t *cb, uint32_t bytes,
     }
     return folds;
 }
-/* Whether the budget has a compile in FRAME: the context's count of frames, at least 1 at a draw,
- * which never falls. */
-static bool fold_budget(struct state *fs, uint64_t frame)
+/* Whether the budget has a compile in this frame, by the context's count of frames: at least 1 at a
+ * draw, never falling. */
+static bool fold_budget(const struct poulsback_context *c, struct state *fs)
 {
-    const uint64_t refills = (frame - fs->u.fs.fold_refill) / FOLD_REFILL;
+    const uint64_t frame = c->frames, refills = (frame - fs->u.fs.fold_refill) / FOLD_REFILL;
     if (refills >= fs->u.fs.fold_spent) {
         fs->u.fs.fold_spent = 0;
         fs->u.fs.fold_refill = frame; /* a full bucket banks no time */
@@ -515,14 +522,18 @@ static bool fold_budget(struct state *fs, uint64_t frame)
         fs->u.fs.fold_spent = (uint8_t)(fs->u.fs.fold_spent - refills);
         fs->u.fs.fold_refill += refills * FOLD_REFILL;
     }
-    return fs->u.fs.fold_frame != frame && fs->u.fs.fold_spent < FOLD_TOKENS;
+    if (fs->u.fs.fold_spent >= FOLD_TOKENS)
+        return false;
+    if (!fs->u.fs.refused)
+        return fs->u.fs.fold_frame != frame;
+    return !fs->u.fs.fold_uses || c->refused_frame != frame || c->refused_compiles < FOLD_TOKENS;
 }
-static bool fold_admit(struct state *fs, uint64_t frame)
+static bool fold_admit(struct poulsback_context *c, struct state *fs)
 {
-    if (!fold_budget(fs, frame))
+    if (!fold_budget(c, fs))
         return false;
     fs->u.fs.fold_spent++;
-    fs->u.fs.fold_frame = frame;
+    fs->u.fs.fold_frame = c->frames;
     return true;
 }
 /* Whether KEY missed in an earlier frame; notes it. A new key takes an empty note or the one not
@@ -555,8 +566,9 @@ static bool fold_seen(struct poulsback_context *c, const struct state *fs,
 static struct poulsback_fragment *fold_variant(struct poulsback_context *c, struct state *fs,
                                                const uint32_t key[SGX535_FS_FOLDS], bool now)
 {
+    const unsigned slots = fs->u.fs.refused ? POULSBACK_FOLD_SLOTS_REFUSED : POULSBACK_FOLD_SLOTS;
     unsigned at = fs->u.fs.fold_last, victim = 0;
-    for (unsigned n = 0; n < POULSBACK_FOLD_SLOTS; n++, at = (at + 1u) % POULSBACK_FOLD_SLOTS) {
+    for (unsigned n = 0; n < slots; n++, at = (at + 1u) % slots) {
         if (fs->u.fs.fold_slot[at].used &&
             !memcmp(fs->u.fs.fold_slot[at].key, key, sizeof(fs->u.fs.fold_slot[at].key))) {
             fs->u.fs.fold_slot[at].used = ++fs->u.fs.fold_uses;
@@ -567,10 +579,10 @@ static struct poulsback_fragment *fold_variant(struct poulsback_context *c, stru
             victim = at;
     }
     if (!now && !fold_seen(c, fs, key) && fs->u.fs.fold_uses) {
-        c->fold_waits = fold_budget(fs, c->frames);
+        c->fold_waits = fold_budget(c, fs);
         return NULL;
     }
-    if (!fold_admit(fs, c->frames))
+    if (!fold_admit(c, fs))
         return NULL;
     const uint64_t start = poulsback_metrics_clock();
     nir_shader *nir = nir_shader_clone(NULL, fs->u.fs.nir);
@@ -580,9 +592,17 @@ static struct poulsback_fragment *fold_variant(struct poulsback_context *c, stru
     struct poulsback_fragment *f = variant_create(nir, "uniform fold", refusal);
     poulsback_metrics_compiled(POULSBACK_METRICS_FS_FOLD);
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_FS_FOLD, start);
-    /* traced only: the draw runs the program, and is skipped where the backend refused that too */
+    /* traced only: the draw runs the program, and is skipped where that is refused too */
     if (!f)
-        POULSBACK_TRACE("fs: a uniform-value variant refused, the program draws: %s\n", refusal);
+        POULSBACK_TRACE("fs: a uniform-value variant refused: %s\n", refusal);
+    if (fs->u.fs.refused && fs->u.fs.fold_uses) {
+        c->refused_compiles =
+            (c->refused_frame == c->frames ? c->refused_compiles : 0u) + (f ? 1u : FOLD_FAILED);
+        c->refused_frame = c->frames;
+    }
+    /* no property of KEY: a later draw tries it again, as often as the budget allows */
+    if (!f && !strcmp(refusal, "uniform fold: memory"))
+        return NULL;
     poulsback_fragment_destroy(fs->u.fs.fold_slot[victim].fragment);
     memcpy(fs->u.fs.fold_slot[victim].key, key, sizeof(fs->u.fs.fold_slot[victim].key));
     fs->u.fs.fold_slot[victim].fragment = f;
@@ -606,7 +626,7 @@ static void fold_prepare(struct poulsback_context *c, enum mesa_prim mode)
 {
     const struct state *fs = c->bound[FS];
     if (fs->u.fs.folds && draw_fragment(c, mode) == fs->u.fs.backend)
-        fold_choose(c, false);
+        fold_choose(c, fs->u.fs.refused);
 }
 /* A variant the backend refuses stays refused for its unit mask. */
 static bool sprite_prepare(struct poulsback_context *c, enum mesa_prim mode)
@@ -802,7 +822,8 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
     state.frame = poulsback_ws_render_open_frame(c->render);
     for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; ++u)
         state.texture[u] = samplers >> u & 1u ? &textures[u] : NULL;
-    state.viewport = poulsback_context_draw_viewport(c, viewport);
+    state.viewport = poulsback_context_draw_viewport(
+        c, state.isp.offset ? state.isp.offset_units : 0.0f, viewport);
     *stencil = state.isp.stencil_test;
     *dirty = poulsback_fragment_writes_stencil(&state.isp);
     /* The ISP's stencil-update erratum needs its punch-through variant when the draw mask is
@@ -1007,7 +1028,8 @@ static bool first_draw_covers(struct poulsback_context *c, const struct gpu_call
 }
 
 /* The backend refused FRAGMENT for an operation of CALL: what call_redrawn may draw it without.
- * Nothing once a part is drawn: the refusal is this operation's, not the later parts' (run_draw). */
+ * Nothing once a part is drawn: the refusal is this operation's, not the later parts' (run_draw).
+ * Nor without the uniform-value variant of a refused program, which nothing else draws. */
 static void fragment_declined(struct poulsback_context *c, const struct gpu_call *call,
                               const struct poulsback_fragment *fragment)
 {
@@ -1016,7 +1038,8 @@ static void fragment_declined(struct poulsback_context *c, const struct gpu_call
         poulsback_metrics_box(POULSBACK_METRICS_BOX_DECLINED, (uint32_t)util_bitcount(call->period),
                               0);
     c->twin_declined = fragment == c->bound[FS]->u.fs.twin_current && !c->call_drawn;
-    c->fold_declined = fragment == c->bound[FS]->u.fs.fold_current && !c->call_drawn;
+    c->fold_declined = fragment == c->bound[FS]->u.fs.fold_current && !c->call_drawn &&
+                       !c->bound[FS]->u.fs.refused;
 }
 
 /* Whether a sub-draw of RUN is an unindexed list, which the shared sequence takes alone. */
@@ -1959,7 +1982,7 @@ static void twin_prepare(struct poulsback_context *c, enum mesa_prim mode)
         k++;
     if (k == 2u) {
         /* a value that waits may need the frame's compile (call_redrawn) */
-        if (c->fold_waits || !fold_admit(fs, c->frames))
+        if (c->fold_waits || !fold_admit(c, fs))
             return;
         k = fs->u.fs.twin_next;
         fs->u.fs.twin_next = (uint8_t)(k ^ 1u);
@@ -2075,13 +2098,13 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
     if (!vs->u.vs.gpu)
         return gpu_refused(c, vs->u.vs.refusal[0] ? vs->u.vs.refusal
                                                   : "no vertex program for the GPU");
-    if (!fs->u.fs.backend)
-        return gpu_refused(c, "no fragment program for the GPU");
     if (rs->cull_face == PIPE_FACE_FRONT_AND_BACK &&
         u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES)
         return 1;
     unproj_prepare(c, info->mode);
     struct poulsback_fragment *fragment = draw_fragment(c, info->mode);
+    if (!fragment) /* refused at its creation, and no variant for the uniforms' values */
+        return gpu_refused(c, fs->u.fs.refusal);
     const bool solid = !poulsback_fragment_reads_color(fragment);
     const bool color_flat = rs->flatshade;
     /* GL 2.1 section 2.14.8: flat shading precedes clipping. The MTE makes a clipped vertex's
@@ -2295,20 +2318,24 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         return gpu_draw(c, info, open, draws, n, depth_copy);
     return sub_draw_passed(c, &call, drawn) ? 1 : drawn;
 }
+/* Of a program without a form for any state or uniform value. */
 static int unbacked_draw(struct poulsback_context *c)
 {
     const struct state *vs = c->bound[VS], *fs = c->bound[FS];
-    return gpu_refused(c, !vs || !fs         ? "a program or state object is missing"
-                          : fs->u.fs.refused ? fs->u.fs.refusal
-                          : !vs->u.vs.gpu    ? vs->u.vs.refusal[0] ? vs->u.vs.refusal
-                                                                   : "no vertex program for the GPU"
-                                             : "no fragment program for the GPU");
+    return gpu_refused(c, !vs || !fs ? "a program or state object is missing"
+                          : fs->u.fs.refused && !fs->u.fs.folds ? fs->u.fs.refusal
+                          : !vs->u.vs.gpu ? vs->u.vs.refusal[0] ? vs->u.vs.refusal
+                                                                : "no vertex program for the GPU"
+                                          : "no fragment program for the GPU");
 }
 /* draw() has admitted the call's arguments. */
 static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *info,
                       const struct poulsback_open_draw *open,
                       const struct pipe_draw_start_count_bias *draws, unsigned n, bool depth_copy)
 {
+    /* Neither form is folded, so a program that needs its uniforms' values has none of them. */
+    if (c->bound[FS]->u.fs.refused && (stippled(c, info->mode) || sprite_mask(c, info->mode)))
+        return gpu_refused(c, c->bound[FS]->u.fs.refusal);
     if (!stipple_prepare(c, info->mode) || !sprite_prepare(c, info->mode))
         return -EOPNOTSUPP;
     unproj_prepare(c, info->mode);
@@ -2328,8 +2355,8 @@ static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *
     if (c->fold_waits)
         poulsback_metrics_fold_generic();
     /* The backend refused the variant (fold_last, the call's) and the program drew: the slot keeps
-     * its key and leaves the next draws to the program at once. Where the program is refused too, a
-     * later state may draw the variant again. */
+     * its key and leaves the next draws to the program at once. Where the program is refused too,
+     * at its creation or by this state, a later state may draw the variant again. */
     if (c->folded && !fs->u.fs.fold_current && c->call_drawn) {
         struct poulsback_fragment **refused_variant =
             &fs->u.fs.fold_slot[fs->u.fs.fold_last].fragment;
@@ -2605,7 +2632,7 @@ static bool open_start(struct poulsback_context *c, const struct pipe_draw_info 
     const bool user = c->vb_count && c->vb[0].is_user_buffer;
     if ((info->index_size && !user) || depth_copy || c->mipmap_pass ||
         (c->blitter && c->blitter->running) || stippled(c, info->mode) ||
-        sprite_mask(c, info->mode) ||
+        sprite_mask(c, info->mode) || c->bound[FS]->u.fs.refused ||
         !runs_merge(&c->bound[RASTER]->u.raster, info->mode, draw_fragment(c, info->mode)) ||
         poulsback_vertex_shader_loop_instructions(c->bound[VS]->u.vs.gpu))
         return false;
@@ -2760,17 +2787,16 @@ static void wide_replay(struct poulsback_context *c)
         memcpy(c->vb, bound, sizeof(bound));
     }
 }
-/* Not ctx(p): a call may join the open draw. */
-static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsigned drawid,
-                 const struct pipe_draw_indirect_info *indirect,
-                 const struct pipe_draw_start_count_bias *draws, unsigned n)
+/* A call that joins no open draw. */
+static ATTRIBUTE_NOINLINE void draw_apart(struct pipe_context *p, const struct pipe_draw_info *info,
+                                          unsigned drawid,
+                                          const struct pipe_draw_indirect_info *indirect,
+                                          const struct pipe_draw_start_count_bias *draws,
+                                          unsigned n, enum call_arguments arguments)
 {
     struct poulsback_context *c = (struct poulsback_context *)p;
     unsigned i;
     int e = 0;
-    const enum call_arguments arguments = call_arguments(info, indirect, draws, n);
-    if (c->open.count && arguments == CALL_TAKEN && joinable(c) && open_join(c, info, draws, n))
-        return;
     poulsback_context_draw_close(c);
     c->refusal = NULL;
     e = poulsback_context_framebuffer_ready(c);
@@ -2842,7 +2868,8 @@ static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsi
             poulsback_context_outcome(c, e, POULSBACK_METRICS_DRAW);
         return;
     }
-    if (!c->bound[VS] || !c->bound[VS]->u.vs.gpu || !c->bound[FS] || !c->bound[FS]->u.fs.backend) {
+    if (!c->bound[VS] || !c->bound[VS]->u.vs.gpu || !c->bound[FS] ||
+        (!c->bound[FS]->u.fs.backend && !c->bound[FS]->u.fs.folds)) {
         e = unbacked_draw(c);
         goto done;
     }
@@ -2851,6 +2878,18 @@ static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsi
     e = state_draw(c, info, NULL, draws, n, depth_copy);
 done:
     draw_end(c, e);
+}
+/* Not ctx(p): a call may join the open draw. draw_apart() is not inlined: each call that joins
+ * would pay for its frame and registers. */
+static void draw(struct pipe_context *p, const struct pipe_draw_info *info, unsigned drawid,
+                 const struct pipe_draw_indirect_info *indirect,
+                 const struct pipe_draw_start_count_bias *draws, unsigned n)
+{
+    struct poulsback_context *c = (struct poulsback_context *)p;
+    const enum call_arguments arguments = call_arguments(info, indirect, draws, n);
+    if (c->open.count && arguments == CALL_TAKEN && joinable(c) && open_join(c, info, draws, n))
+        return;
+    draw_apart(p, info, drawid, indirect, draws, n, arguments);
 }
 static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned flags)
 {

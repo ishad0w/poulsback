@@ -2123,10 +2123,10 @@ enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *source,
     return status;
 }
 
-/* Whether P links, by the link's last step only with LAST, with every output it writes, up to the
- * coordinates a link takes, for the elements that cost most: signed halves, unpacked and clamped. A
+/* Whether P links by a step up to LAST with every output it writes, up to the coordinates a link
+ * takes, for the elements that cost most: signed halves, unpacked and clamped. A
  * texture read is the unit's own. */
-static bool links_all(const struct sgx535_vertex_nir_program *p, bool last)
+static bool links_all(const struct sgx535_vertex_nir_program *p, enum sgx535_vertex_step last)
 {
     static const struct sgx535_vertex_sampler unit[SGX535_VERTEX_SAMPLERS];
     uint8_t components[SGX535_VERTEX_INPUTS];
@@ -2139,19 +2139,19 @@ static bool links_all(const struct sgx535_vertex_nir_program *p, bool last)
         tc[n++] = (struct sgx535_vertex_tc){
             .location = p->output[o].location,
             .components = p->output[o].location == SGX535_VERTEX_POINT_SIZE ? 1u : 4u};
-    bool fits = code && sgx535_vertex_nir_link_step(p, components, tc, n, 0, unit, false, code) !=
-                            SGX535_VERTEX_RANGE;
-    if (code && last && !fits)
-        fits = sgx535_vertex_nir_link_step(p, components, tc, n, 0, unit, true, code) !=
-               SGX535_VERTEX_RANGE;
+    bool fits = false;
+    for (unsigned step = 0; code && !fits && step <= last; step++)
+        fits =
+            sgx535_vertex_nir_link_step(p, components, tc, n, 0, unit,
+                                        (enum sgx535_vertex_step)step, code) != SGX535_VERTEX_RANGE;
     free(code);
     return fits;
 }
 
 enum sgx535_vertex_status
 sgx535_nir_vertex_ir_shorter(const struct nir_shader *source,
-                             const struct sgx535_vertex_nir_program *first, bool scratch, bool last,
-                             struct sgx535_vertex_nir_program *out)
+                             const struct sgx535_vertex_nir_program *first, bool scratch,
+                             enum sgx535_vertex_step step, struct sgx535_vertex_nir_program *out)
 {
     struct attempt attempt = {first->all_selects ? ARRAYS_CONDITIONS : ARRAYS_FETCHED, true,
                               scratch};
@@ -2161,7 +2161,7 @@ sgx535_nir_vertex_ir_shorter(const struct nir_shader *source,
     status = retry_registers(vertex_spill(source, out, false, attempt), source, out, attempt);
     /* A condition may read a constant table, and one that is fetched may not fit. */
     const bool unlinked = first->all_selects && out->memory_words && status == SGX535_VERTEX_OK &&
-                          !links_all(out, last);
+                          !links_all(out, step);
     if (unlinked ||
         (first->all_selects && out->memory_words && status == SGX535_VERTEX_UNSUPPORTED)) {
         attempt.arrays = ARRAYS_TABLES;

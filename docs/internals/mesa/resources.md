@@ -849,15 +849,18 @@ These key the shader's program variant (`struct sgx535_vertex_sampler`):
 A sampler whose level or filter follows lambda takes GL's lambda from USE under what
 its words cannot carry:
 
-- a LOD bias (whether the texture unit's replace adds a word's bias is not measured);
-- a MIN_LOD or MAX_LOD that is not a whole level;
+- a LOD bias (whether a vertex read's replace adds a word's bias is not measured);
+- a MIN_LOD above 0 that leaves more than one level: it moves the words' first level, from
+  which the unit counts an explicit LOD;
+- a MAX_LOD that is not a whole level;
 - the cutoff pair above under a LOD clamp (the cutoff tests lambda).
 
 Lambda is the shader's LOD plus the bias within its limit, clamped to MIN_LOD and
 MAX_LOD, then the cutoff.
 
 The sampler's words then carry no bias or minimum LOD and name the whole view.
-Whole-level clamps keep the words as the fragment stage has them.
+A MAX_LOD of a whole level, and a MIN_LOD that leaves one level, keep the words as the
+fragment stage has them.
 
 The unit's three state words go into the draw's constant block at the shader's
 texture constants ([vertex programs](../compiler/vertex.md#vertex-programs)), and an

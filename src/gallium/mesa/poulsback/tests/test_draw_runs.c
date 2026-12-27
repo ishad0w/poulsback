@@ -768,6 +768,12 @@ int fake_render_create(struct pipe_screen *s, struct poulsback_ws_render **rende
 /* ---- a context with a real constant-colour fragment program ---- */
 static struct pipe_screen screen;
 static struct state states[STATE_KINDS];
+/* The program's skipped draws named WHY alone. */
+static bool skipped_for(const char *why)
+{
+    const struct poulsback_reasons *r = &states[FS].u.fs.skipped;
+    return r->count == 1u && r->hash[0] == _mesa_hash_string(why);
+}
 /* The bound elements of normalized bytes, as a bind of such elements leaves the context. */
 static void byte_elements(struct poulsback_context *c, uint32_t unorm8)
 {
@@ -1214,7 +1220,7 @@ static void open_rebinds(struct poulsback_context *c)
     /* the absorbed offsets are bound whatever becomes of the open calls: drawn with a refused
      * sub-draw (the shifted call fetches past the buffer), or dropped by an error */
     buffer_rows = 8;
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     reset(c);
     call(c, MESA_PRIM_POLYGON, 0, 4);
     bind_vb(c, 1, 0, 64, false);
@@ -1223,7 +1229,7 @@ static void open_rebinds(struct poulsback_context *c)
     call(c, MESA_PRIM_POLYGON, 0, 4); /* rows 8..11 of 8: skipped */
     hook(c);
     CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6 && !c->error && !c->refusal &&
-          states[FS].u.fs.skipped && c->vb[0].buffer_offset == 128 && !c->open.shift);
+          states[FS].u.fs.skipped.count && c->vb[0].buffer_offset == 128 && !c->open.shift);
     buffer_rows = UINT32_MAX;
     bind_vb(c, 1, 0, 0, false);
     reset(c);
@@ -1863,14 +1869,13 @@ static void open_refusals(struct poulsback_context *c)
     const struct pipe_draw_start_count_bias apart[3] = {{0, 4, 0}, {60, 8, 0}, {4, 4, 0}};
     buffer_rows = 64;
     reset(c);
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     for (unsigned i = 0; i < 3; i++)
         draw(&c->base, &polygon, 0, NULL, &apart[i], 1);
     CHECK(!got.draws && c->open.count == 3);
     hook(c);
     CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6);
-    CHECK(!c->error && !c->refusal && !c->open.count && states[FS].u.fs.skipped &&
-          !strcmp(states[FS].u.fs.skipped, fetch));
+    CHECK(!c->error && !c->refusal && !c->open.count && skipped_for(fetch));
     memcpy(values, got.value, 12 * sizeof(*values));
     reset(c);
     draw_call(c, &polygon, &apart[0], 1);
@@ -1884,15 +1889,14 @@ static void open_refusals(struct poulsback_context *c)
     const struct pipe_draw_start_count_bias dense[3] = {{0, 4, 0}, {4, 8, 0}, {0, 4, 0}};
     buffer_rows = 10;
     reset(c);
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     draw(&c->base, &polygon, 0, NULL, &dense[0], 1);
     draw(&c->base, &polygon, 0, NULL, &dense[1], 1);
     draw(&c->base, &fan, 0, NULL, &dense[2], 1);
     CHECK(!got.draws && c->open.count == 3);
     hook(c);
     CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6);
-    CHECK(!c->error && !c->refusal && states[FS].u.fs.skipped &&
-          !strcmp(states[FS].u.fs.skipped, fetch));
+    CHECK(!c->error && !c->refusal && skipped_for(fetch));
     memcpy(values, got.value, 12 * sizeof(*values));
     reset(c);
     draw_call(c, &polygon, &dense[0], 1);
@@ -1904,12 +1908,12 @@ static void open_refusals(struct poulsback_context *c)
     c->refusal = NULL;
     /* the same call through draw() opens: its sub-draws are three calls there (sub_draw_passed) */
     reset(c);
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     draw(&c->base, &polygon, 0, NULL, dense, 3);
     CHECK(!got.draws && c->open.count == 3);
     hook(c);
     CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6 && !c->error && !c->refusal &&
-          states[FS].u.fs.skipped && !strcmp(states[FS].u.fs.skipped, fetch));
+          skipped_for(fetch));
     buffer_rows = UINT32_MAX;
 
     /* a polygon whose single triangles find no stream room, between two calls of triangles that
@@ -1919,6 +1923,7 @@ static void open_refusals(struct poulsback_context *c)
     stream_cap = 4;
     over_error = -ENOSPC;
     reset(c);
+    states[FS].u.fs.skipped.count = 0;
     draw(&c->base, &triangles, 0, NULL, &room[0], 1);
     draw(&c->base, &polygon, 0, NULL, &room[1], 1);
     draw(&c->base, &triangles, 0, NULL, &room[2], 1);
@@ -1928,8 +1933,8 @@ static void open_refusals(struct poulsback_context *c)
     CHECK(got.draws == 2 && got.count[0] == 6 && got.count[1] == 6 && got.value[0] == 0 &&
           got.value[6] == 11);
     CHECK(!c->error && !c->refusal && c->capacity[CAPACITY_SKIP] == skips + 1u &&
-          !strcmp(states[FS].u.fs.skipped, "no room after reclaim and split"));
-    states[FS].u.fs.skipped = NULL;
+          skipped_for("no room after reclaim and split"));
+    states[FS].u.fs.skipped.count = 0;
 
     /* an error that stops the context is no refusal: the second call's fetch fails with -EIO,
      * the open draw ends there with the first call drawn and the third not */
@@ -1942,7 +1947,7 @@ static void open_refusals(struct poulsback_context *c)
     CHECK(got.draws == 1 && got.count[0] == 6);
     for (unsigned i = 0; i < 6; i++) /* the first call's rows */
         CHECK(got.value[i] < 4);
-    CHECK(c->error == -EIO && !c->open.count && !states[FS].u.fs.skipped);
+    CHECK(c->error == -EIO && !c->open.count && !states[FS].u.fs.skipped.count);
     lost_row = UINT32_MAX;
     c->error = 0;
     c->refusal = NULL;
@@ -1992,7 +1997,7 @@ static void argument_outcomes(struct poulsback_context *c)
     c->bound[RASTER]->u.raster.line_width = 1.0f;
     for (unsigned k = 0; k < 6; k++) {
         reset(c);
-        states[FS].u.fs.skipped = NULL;
+        states[FS].u.fs.skipped.count = 0;
         call(c, MESA_PRIM_POLYGON, 0, 4);
         CHECK(!got.draws && c->open.count == 1);
         if (k < 2)
@@ -2000,13 +2005,12 @@ static void argument_outcomes(struct poulsback_context *c)
         else
             draw(&c->base, &shapes[k - 2], 0, NULL, &d, 1);
         CHECK(got.draws == 1 && got.count[0] == 6 && !c->open.count && !c->error &&
-              states[FS].u.fs.skipped &&
-              !strcmp(states[FS].u.fs.skipped, k < 2 ? "an indirect draw" : shape));
+              skipped_for(k < 2 ? "an indirect draw" : shape));
     }
     /* no vertex: the open call stays open after plain arrays, and neither an instanced call
      * without vertices nor a call without instances is refused */
     reset(c);
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     call(c, MESA_PRIM_POLYGON, 0, 4);
     draw(&c->base, &polygon, 0, NULL, &none, 1);
     CHECK(!got.draws && c->open.count == 1);
@@ -2014,7 +2018,7 @@ static void argument_outcomes(struct poulsback_context *c)
     shapes[0].instance_count = 0;
     draw(&c->base, &shapes[0], 0, NULL, &d, 1);
     hook(c);
-    CHECK(got.draws == 1 && got.count[0] == 6 && !states[FS].u.fs.skipped && !c->refusal &&
+    CHECK(got.draws == 1 && got.count[0] == 6 && !states[FS].u.fs.skipped.count && !c->refusal &&
           !c->error);
     /* past 32 bits: the open call is drawn, then the context stops */
     reset(c);
@@ -2067,7 +2071,7 @@ static void debug_messages(struct poulsback_context *c)
     hook(c);
     CHECK(got.draws == 1 && !message.count);
     for (unsigned k = 0; k < 3; k++) {
-        states[FS].u.fs.skipped = NULL; /* another program */
+        states[FS].u.fs.skipped.count = 0; /* another program */
         draw(&c->base, &polygon, 0, &indirect, NULL, 1);
         CHECK(message.count == 1 && message.type == UTIL_DEBUG_TYPE_CONFORMANCE &&
               !strcmp(message.text, "draw skipped: an indirect draw"));
@@ -2094,7 +2098,7 @@ static void debug_messages(struct poulsback_context *c)
     CHECK(message.count == 16 && !strcmp(message.text, "draw skipped: reason 12") && !c->error);
     c->base.set_debug_callback(&c->base, NULL);
     c->refusal = NULL;
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     drawing = NULL;
 }
 
@@ -2497,9 +2501,8 @@ static void open_lists(struct poulsback_context *c)
     hook(c);
     buffer_rows = UINT32_MAX;
     CHECK(got.draws == 2 && got.value[0] == 3 && got.value[3] == 0 && !c->error &&
-          states[FS].u.fs.skipped &&
-          !strcmp(states[FS].u.fs.skipped, "a vertex fetch beyond its buffer"));
-    states[FS].u.fs.skipped = NULL;
+          skipped_for("a vertex fetch beyond its buffer"));
+    states[FS].u.fs.skipped.count = 0;
 
     /* a state change between two calls: two draws, each with the state its call had */
     reset(c);
@@ -2767,10 +2770,10 @@ static void cover_draws(struct poulsback_context *c, nir_shader *nir)
             c->frame_cleared = false, c->color_load = true, load_cover = -1;
             CHECK(gpu_draw(c, &(struct pipe_draw_info){.mode = T, .instance_count = 1}, &parts,
                            rows[i].part, rows[i].parts, false) == 1);
-            CHECK(got.draws == rows[i].draws && !c->error && states[FS].u.fs.skipped);
+            CHECK(got.draws == rows[i].draws && !c->error && states[FS].u.fs.skipped.count);
             for (unsigned k = 0; k < got.draws; k++)
                 CHECK(got.count[k] == rows[i].count[k] && got.cover[k] == rows[i].cover);
-            states[FS].u.fs.skipped = NULL;
+            states[FS].u.fs.skipped.count = 0;
         }
         buffer_rows = UINT32_MAX;
     }
@@ -2972,7 +2975,7 @@ static void split_run(struct poulsback_context *c, bool list_first, bool light, 
     fragment_instructions = light ? 0 : SGX535_LOOP_SUMMED / (64u * 64u) + 1u;
     reset(c);
     c->loop_job = 0;
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     box.captures = box.shared = box.biased_calls = 0;
     binds = 0, bind_fails_at = refused;
     CHECK(gpu_draw(c, &info, &open[list_first], around + (list_first ? 2 : 0), list_first ? 3 : 5,
@@ -2980,7 +2983,7 @@ static void split_run(struct poulsback_context *c, bool list_first, bool light, 
           !c->refusal && !c->error && !c->period_declined && !c->twin_declined &&
           !c->fold_declined);
     bind_fails_at = 0;
-    CHECK(got.draws == parts - skips && !states[FS].u.fs.skipped == !skips);
+    CHECK(got.draws == parts - skips && !states[FS].u.fs.skipped.count == !skips);
     for (uint32_t i = 0, part = 0; i < got.draws; i++, part++) {
         part += skips && part == refused - 2u;
         CHECK(got.count[i] == (light ? (list_first ? 18u : 30u) : count[list_first][part]));
@@ -2989,7 +2992,7 @@ static void split_run(struct poulsback_context *c, bool list_first, bool light, 
     /* the operations of one round: the run's, then each part's */
     const uint32_t round = light ? 1u : 1u + parts;
     CHECK(binds == round + (again ? refused : 0u));
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     fragment_instructions = 0;
     c->viewport = viewport_was;
     c->loop_job = 0;
@@ -3013,17 +3016,16 @@ static void split_after_refused(struct poulsback_context *c)
     stream_cap = 20, over_error = -E2BIG;
     reset(c);
     c->loop_job = 0;
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     /* the run, the first two strips' run and each of them, the list */
     binds = 0, bind_fails_at = 5;
     CHECK(gpu_draw(c, &info, &open, around, ARRAY_SIZE(around), false) == 1 && !c->refusal &&
           !c->error);
     bind_fails_at = 0;
-    CHECK(got.draws == 4 && binds == 8 && states[FS].u.fs.skipped &&
-          !strcmp(states[FS].u.fs.skipped, "a changed form (test)"));
+    CHECK(got.draws == 4 && binds == 8 && skipped_for("a changed form (test)"));
     for (uint32_t i = 0; i < got.draws; i++)
         CHECK(got.count[i] == 6u && got.program[i] == 2u);
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     fragment_instructions = 0;
     stream_cap = UINT32_MAX;
     c->viewport = viewport_was;
@@ -3518,11 +3520,11 @@ static bool meeting_call(struct poulsback_context *c, float (*st)[2], bool withi
     reset(c);
     drawn.count = 0; /* a draw that makes no program leaves none */
     box.biased_calls = 0;
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     const int ret = gpu_draw(c, &info, NULL, &d, 1, false);
     CHECK(ret == (drawn.count ? 1 : -EOPNOTSUPP) && !c->error);
     draw_end(c, 0);
-    states[FS].u.fs.skipped = NULL;
+    states[FS].u.fs.skipped.count = 0;
     c->refusal = NULL;
     byte_elements(c, 0);
     CHECK(got.draws == (drawn.count != 0));
@@ -3535,14 +3537,11 @@ static void period_meetings(struct poulsback_context *c, float (*st)[2])
 {
     static struct drawn_program want[4];
     for (enum meeting kind = COLOUR; kind < MEETINGS; kind++) {
-        /* a derivative program reads no container that USE wraps; one that only clamps it does */
         box.container[0] = container_of_size(128, 112);
-        if (kind == OWN)
-            box.container[0].form.wrap[1] = SGX535_FS_WRAP_HW;
         for (unsigned s = 0; s < 4u; s++) {
             struct poulsback_fragment *fresh = states[FS].u.fs.backend = meeting_fragment(kind);
             const bool within = s & 1u, bytes = s & 2u;
-            CHECK(meeting_call(c, st, within, bytes) == (kind != SLOPE || within));
+            CHECK(meeting_call(c, st, within, bytes));
             CHECK(box.biased_calls == (kind != OWN && within));
             want[s] = drawn;
             poulsback_fragment_destroy(fresh);
@@ -4661,6 +4660,8 @@ static void fold_refused_draws(struct poulsback_context *c)
         (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
     c->vb[0].is_user_buffer = true;
     c->constant[1].data = (uint8_t *)cb, c->constant[1].bytes = sizeof(cb);
+    for (unsigned k = 4; k < 4 + 16 * 12; k++)
+        cb[k] = UINT32_C(0x3f000000); /* a factor of 0.0 would leave the texel unread */
 
     /* the program's own identity */
     reset(c);

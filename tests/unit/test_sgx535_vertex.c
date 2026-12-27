@@ -769,7 +769,7 @@ static void test_programs(void)
             count++;
         }
         CHECK(sgx535_vertex_encode(in, count, outputs, &code) == SGX535_VERTEX_OK);
-        CHECK(code.temps <= SGX535_VERTEX_TEMPS);
+        CHECK(code.temps <= SGX535_VERTEX_USUAL_TEMPS);
         memset(&m, 0, sizeof(m));
         for (unsigned r = 0; r < 128; r++) {
             m.pa[r] = (float)((int)rnd(2001) - 1000) / 256.0f + 0.5f;
@@ -857,7 +857,7 @@ static void test_branches(void)
              .source = {{SGX535_VERTEX_REGISTER, 0, 0, SGX535_VERTEX_REGISTERS - 1u}}}};
         struct sgx535_vertex_code code;
         CHECK(sgx535_vertex_encode(edge, 2, 1, &code) == SGX535_VERTEX_OK &&
-              code.temps == SGX535_VERTEX_TEMPS);
+              code.temps == SGX535_VERTEX_REGISTERS);
         struct machine m = {0};
         m.pa[0] = .75f;
         run(&code, &m);
@@ -1121,6 +1121,9 @@ static void test_task_modes(void)
         CHECK(instance[0] == parallel[0] && instance[2] == parallel[2]);
         CHECK(instance[1] == (parallel[1] | 0x04000000u));
     }
+    /* DOUTU1 holds a count's low five bits and DOUTU2 the others: 64 is in the second word alone */
+    sgx535_vertex_task(0, SGX535_VERTEX_TEMPS, false, parallel);
+    CHECK(parallel[1] == 0 && parallel[2] == 2u);
     sgx535_vertex_task(0, 9, true, instance);
     CHECK(instance[0] == 0x00200000u && instance[1] == 0x4c000000u && !instance[2]);
     struct sgx535_vertex_pds_layout layout = {.element_count = 2,
@@ -1247,17 +1250,21 @@ static void test_words(void)
         CHECK(sgx535_vertex_encode(move, 1, 1, &c) == SGX535_VERTEX_RANGE);
         CHECK(!memcmp(&c, &before, sizeof(c)));
     }
-    /* More live values than temporaries. */
-    {
+    /* As many live values as a limit's temporaries, the last of them read and written, then one
+     * more, of which PRESSURE tells. */
+    for (unsigned form = 0; form < 4u; form++) {
         static struct sgx535_vertex_instruction in[2u * SGX535_VERTEX_TEMPS + 4u];
+        const uint32_t limit = form & 2u ? SGX535_VERTEX_TEMPS : SGX535_VERTEX_USUAL_TEMPS,
+                       live = limit + (form & 1u);
         uint32_t n = 0, previous = 0;
-        for (uint32_t i = 0; i <= SGX535_VERTEX_TEMPS; i++)
+        bool pressure = !(form & 1u);
+        for (uint32_t i = 0; i < live; i++)
             in[n++] = (struct sgx535_vertex_instruction){
                 .opcode = SGX535_VERTEX_MAX,
                 .output = -1,
                 .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)i},
                            {SGX535_VERTEX_CONSTANT, 0, 0, 1}}};
-        for (uint32_t i = 1; i <= SGX535_VERTEX_TEMPS; i++, n++) {
+        for (uint32_t i = 1; i < live; i++, n++) {
             in[n] = (struct sgx535_vertex_instruction){
                 .opcode = SGX535_VERTEX_MAD,
                 .output = -1,
@@ -1270,7 +1277,22 @@ static void test_words(void)
             .opcode = SGX535_VERTEX_MOV,
             .output = 0,
             .source = {{SGX535_VERTEX_VALUE, 0, 0, (uint16_t)previous}}};
-        CHECK(sgx535_vertex_encode(in, n, 1, &c) == SGX535_VERTEX_RANGE);
+        CHECK(sgx535_vertex_encode_within(in, n, 1, limit, &pressure, &c) ==
+                  (live > limit ? SGX535_VERTEX_RANGE : SGX535_VERTEX_OK) &&
+              pressure == (live > limit));
+        CHECK(sgx535_vertex_encode(in, n, 1, &c) ==
+              (live > SGX535_VERTEX_USUAL_TEMPS ? SGX535_VERTEX_RANGE : SGX535_VERTEX_OK));
+        if (live == limit) {
+            struct machine m = {.sa = {0.0f, 1.0f}}, model;
+            CHECK(sgx535_vertex_encode_within(in, n, 1, limit, NULL, &c) == SGX535_VERTEX_OK &&
+                  c.temps == limit);
+            for (uint32_t i = 0; i < live; i++)
+                m.pa[i] = (float)(i * i + 2u);
+            model = m;
+            evaluate(in, n, &model);
+            run(&c, &m);
+            CHECK(m.o[0] == model.o[0]);
+        }
         /* An empty program. */
         CHECK(sgx535_vertex_encode(in + 1, 0, 1, &c) == SGX535_VERTEX_INVALID);
     }
@@ -1524,7 +1546,36 @@ static void test_link_pressure(void)
     }
     p.position[1] = sum;
     CHECK(link(&p, layout, false, &c) == SGX535_VERTEX_OK);
-    CHECK(c.temps > 11u && c.temps <= SGX535_VERTEX_TEMPS);
+    CHECK(c.temps > 11u && c.temps <= SGX535_VERTEX_USUAL_TEMPS);
+    memcpy(reference, p.instruction, p.count * sizeof(*reference));
+    for (unsigned i = 0; i < 4u; i++)
+        reference[p.count + i] = (struct sgx535_vertex_instruction){
+            .opcode = SGX535_VERTEX_MOV, .output = (int8_t)i, .source = {p.position[i]}};
+    for (unsigned i = 0; i < 8u; i++) {
+        struct machine m = {.pa = {(float)i, 4.0f, -1.5f, 2.0f}, .sa = {0.0f, 0.0f, 1.0f, -0.5f}};
+        struct machine model = m;
+        evaluate(reference, p.count + 4u, &model);
+        run(&c, &m);
+        CHECK(!memcmp(m.o, model.o, sizeof(m.o)));
+    }
+
+    /* More live terms than the usual temporaries: the last step alone has room, and only
+     * reordered. */
+    p.count = primary_count;
+    sum = first;
+    for (unsigned i = 1; i < SGX535_VERTEX_USUAL_TEMPS + 4u; i++) {
+        p.instruction[p.count] = (struct sgx535_vertex_instruction){
+            .opcode = SGX535_VERTEX_MAD,
+            .output = -1,
+            .source = {{SGX535_VERTEX_VALUE, 0, 0, (uint16_t)i}, one, sum}};
+        sum.index = (uint16_t)p.count++;
+    }
+    p.position[1] = sum;
+    for (unsigned s = 0; s < SGX535_VERTEX_STEPS; s++)
+        CHECK(sgx535_vertex_nir_link_step(&p, layout, NULL, 0, 0, NULL, (enum sgx535_vertex_step)s,
+                                          &c) ==
+              (s == SGX535_VERTEX_STEP_ALL_TEMPS ? SGX535_VERTEX_OK : SGX535_VERTEX_RANGE));
+    CHECK(c.temps > SGX535_VERTEX_USUAL_TEMPS && c.temps <= SGX535_VERTEX_TEMPS);
     memcpy(reference, p.instruction, p.count * sizeof(*reference));
     for (unsigned i = 0; i < 4u; i++)
         reference[p.count + i] = (struct sgx535_vertex_instruction){
@@ -1539,7 +1590,7 @@ static void test_link_pressure(void)
 
     saved = c;
 
-    /* More than the existing hardware capacity stays a transactional refusal. */
+    /* More than all of them stays a transactional refusal. */
     p.count = primary_count;
     sum = first;
     for (unsigned i = 1; i < TERMS - 1u; i++) {
@@ -1557,10 +1608,10 @@ static void test_link_pressure(void)
 }
 
 /* A register's snapshot is a temporary of its own in the first order. The second reads the register
- * instead and may take all temporaries, as no output's order can be computed with registers. */
-static void test_link_register_pressure(void)
+ * instead, as no output's order can be computed with registers: LIVE registers and few values more,
+ * so that STEP is the first of the link's steps to have the temporaries. */
+static void register_pressure(unsigned live, enum sgx535_vertex_step step)
 {
-    enum { LIVE = 40 };
     static struct sgx535_vertex_nir_program p;
     static struct sgx535_vertex_instruction reference[SGX535_VERTEX_MAX_INSTRUCTIONS];
     static struct sgx535_vertex_code c;
@@ -1569,28 +1620,29 @@ static void test_link_register_pressure(void)
     const struct sgx535_vertex_source zero = {SGX535_VERTEX_CONSTANT, 0, 0, 1},
                                       one = {SGX535_VERTEX_CONSTANT, 0, 0, 2},
                                       offset = {SGX535_VERTEX_CONSTANT, 0, 0, 3};
-    struct sgx535_vertex_source sum = {SGX535_VERTEX_VALUE, 0, 0, LIVE};
+    struct sgx535_vertex_source sum = {SGX535_VERTEX_VALUE, 0, 0, (uint16_t)live};
     p.zero = zero.index;
     p.one = one.index;
     p.constant_count = 4;
     p.has_position = true;
-    for (unsigned i = 0; i < LIVE; i++)
+    p.count = 0;
+    for (unsigned i = 0; i < live; i++)
         p.instruction[p.count++] = (struct sgx535_vertex_instruction){
             .opcode = SGX535_VERTEX_MAD,
             .output = -1,
             .reg = (uint8_t)(i + 1u),
             .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)(i % 4u)}, offset, offset}};
-    for (unsigned i = 0; i < LIVE; i++)
+    for (unsigned i = 0; i < live; i++)
         p.instruction[p.count++] = (struct sgx535_vertex_instruction){
             .opcode = SGX535_VERTEX_MOV,
             .output = -1,
             .source = {{SGX535_VERTEX_REGISTER, 0, 0, (uint16_t)i}}};
-    for (unsigned i = 1; i < LIVE; i++) {
+    for (unsigned i = 1; i < live; i++) {
         p.instruction[p.count] = (struct sgx535_vertex_instruction){
             .opcode = SGX535_VERTEX_MAD,
             .output = -1,
             .source = {
-                {SGX535_VERTEX_VALUE, (uint8_t)(i & 1u), 0, (uint16_t)(LIVE + i)}, one, sum}};
+                {SGX535_VERTEX_VALUE, (uint8_t)(i & 1u), 0, (uint16_t)(live + i)}, one, sum}};
         sum.index = (uint16_t)p.count++;
     }
     p.position[0] = sum;
@@ -1601,13 +1653,17 @@ static void test_link_register_pressure(void)
         reference[p.count + i] = (struct sgx535_vertex_instruction){
             .opcode = SGX535_VERTEX_MOV, .output = (int8_t)i, .source = {p.position[i]}};
     CHECK(sgx535_vertex_encode(reference, p.count + 4u, 4, &c) == SGX535_VERTEX_RANGE);
-    /* only the last step links it, so that a driver can try another program first */
-    CHECK(sgx535_vertex_nir_link_step(&p, layout, NULL, 0, 0, NULL, false, &c) ==
-          SGX535_VERTEX_RANGE);
-    CHECK(sgx535_vertex_nir_link_step(&p, layout, NULL, 0, 0, NULL, true, &c) == SGX535_VERTEX_OK);
+    /* no earlier step links it, so that a driver can try another program first */
+    for (unsigned s = 0; s <= step; s++)
+        CHECK(sgx535_vertex_nir_link_step(&p, layout, NULL, 0, 0, NULL, (enum sgx535_vertex_step)s,
+                                          &c) ==
+              (s == step ? SGX535_VERTEX_OK : SGX535_VERTEX_RANGE));
     memset(&c, 0, sizeof(c));
     CHECK(link(&p, layout, false, &c) == SGX535_VERTEX_OK);
-    CHECK(c.temps > LIVE && c.temps <= SGX535_VERTEX_TEMPS);
+    CHECK(c.temps > live &&
+          (step == SGX535_VERTEX_STEP_ALL_TEMPS
+               ? c.temps > SGX535_VERTEX_USUAL_TEMPS && c.temps <= SGX535_VERTEX_TEMPS
+               : c.temps <= SGX535_VERTEX_USUAL_TEMPS));
     for (unsigned i = 0; i < 8u; i++) {
         struct machine m = {.pa = {(float)i, 4.0f, -1.5f, 2.0f}, .sa = {0.0f, 0.0f, 1.0f, -0.5f}};
         struct machine model = m;
@@ -1615,6 +1671,12 @@ static void test_link_register_pressure(void)
         run(&c, &m);
         CHECK(!memcmp(m.o, model.o, sizeof(m.o)));
     }
+}
+
+static void test_link_register_pressure(void)
+{
+    register_pressure(40, SGX535_VERTEX_STEP_OWN_ORDER);
+    register_pressure(SGX535_VERTEX_REGISTERS, SGX535_VERTEX_STEP_ALL_TEMPS);
 }
 
 /* P's output K at LOCATION, written and clamped as given; its sources kept. */

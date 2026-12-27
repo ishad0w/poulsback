@@ -166,9 +166,9 @@ static struct sgx535_vertex_nir_program *scratch_program(const struct nir_shader
  * for; of another shader (separable, or before fixed-function fragments) nothing is known. The
  * back colours are read in two-sided draws alone. Every form is the shortest a draw may have: no
  * colour clamped, any element width, and a program that samples is not tried, as in the trial. LAST:
- * the link's last step counts too. */
+ * the last of the link's steps that counts. */
 static bool links_varyings(const struct nir_shader *nir, const struct sgx535_vertex_nir_program *p,
-                           bool last)
+                           enum sgx535_vertex_step last)
 {
     struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
     uint8_t components[SGX535_VERTEX_INPUTS];
@@ -193,9 +193,10 @@ static bool links_varyings(const struct nir_shader *nir, const struct sgx535_ver
     code = malloc(sizeof(*code));
     for (uint8_t width = 4; code && range && width >= 1u; width--) {
         memset(components, width, sizeof(components));
-        range = (last ? sgx535_vertex_nir_link_forms(p, components, tc, n, 0, NULL, code)
-                      : sgx535_vertex_nir_link_step(p, components, tc, n, 0, NULL, false, code)) ==
-                SGX535_VERTEX_RANGE;
+        for (unsigned step = 0; range && step <= last; step++)
+            range = sgx535_vertex_nir_link_step(p, components, tc, n, 0, NULL,
+                                                (enum sgx535_vertex_step)step,
+                                                code) == SGX535_VERTEX_RANGE;
     }
     range = range && code;
     free(code);
@@ -211,20 +212,23 @@ static struct sgx535_vertex_nir_program *shorter_program(const struct nir_shader
     enum sgx535_vertex_status status[2];
     if (!ir->all_selects && !ir->unused_strides)
         return NULL;
-    /* without scratch, then with it; for a refused IR both again with the link's last step, which
-     * needs another compile only for tables that did not link fetched */
-    for (unsigned n = 0; !kept && n < (refused ? 4u : in_scratch(ir) ? 2u : 1u); n++) {
+    /* without scratch, then with it; for a refused IR both again with each later step of the link,
+     * which needs another compile only for tables that did not link fetched */
+    for (unsigned n = 0; !kept && n < (refused          ? 2u * SGX535_VERTEX_STEPS
+                                       : in_scratch(ir) ? 2u
+                                                        : 1u);
+         n++) {
         const unsigned scratch = n & 1u;
-        const bool last = n >= 2u;
+        const enum sgx535_vertex_step step = (enum sgx535_vertex_step)(n / 2u);
         struct sgx535_vertex_nir_program *p = made[scratch];
-        if (!last)
+        if (!step)
             p = made[scratch] = malloc(sizeof(*p));
         if (!p)
             continue;
-        if (!last || p->tables_unlinked)
-            status[scratch] = sgx535_nir_vertex_ir_shorter(nir, ir, scratch, last, p);
+        if (!step || p->tables_unlinked)
+            status[scratch] = sgx535_nir_vertex_ir_shorter(nir, ir, scratch, step, p);
         if (status[scratch] == SGX535_VERTEX_OK &&
-            (refused ? links_varyings(nir, p, last)
+            (refused ? links_varyings(nir, p, step)
                      : p->count < ir->count && facts_of(p).loop_cap <= facts_of(ir).loop_cap &&
                            same_reads(p, ir)))
             kept = p;
@@ -567,19 +571,20 @@ static enum sgx535_vertex_status
 layout_link(const struct sgx535_vertex_nir_program *p,
             const uint8_t components[SGX535_VERTEX_INPUTS], const struct sgx535_vertex_tc *tc,
             uint32_t tc_count, uint8_t clip_planes,
-            const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS], bool last,
-            struct sgx535_vertex_code *out)
+            const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
+            enum sgx535_vertex_step step, struct sgx535_vertex_code *out)
 {
     poulsback_metrics_compiled(POULSBACK_METRICS_VS_LINK);
-    return sgx535_vertex_nir_link_step(p, components, tc, tc_count, clip_planes, forms, last, out);
+    return sgx535_vertex_nir_link_step(p, components, tc, tc_count, clip_planes, forms, step, out);
 }
 /* Links P for L into OUT, with L's biases and the USE reads of FORMS in a copy of it, *DERIVED
- * (NULL without either). LAST as in sgx535_vertex_nir_link_step. RANGE comes from the
+ * (NULL without either). STEP as in sgx535_vertex_nir_link_step. RANGE comes from the
  * link alone: a copy that cannot be made is UNSUPPORTED. */
 static enum sgx535_vertex_status
 link_program(const struct sgx535_vertex_nir_program *p, const struct layout *l,
-             const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS], bool last,
-             struct sgx535_vertex_nir_program **derived, struct sgx535_vertex_code *out)
+             const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
+             enum sgx535_vertex_step step, struct sgx535_vertex_nir_program **derived,
+             struct sgx535_vertex_code *out)
 {
     struct sgx535_vertex_nir_program *biased = NULL;
     if (l->biased || l->scaled) {
@@ -596,7 +601,7 @@ link_program(const struct sgx535_vertex_nir_program *p, const struct layout *l,
     }
     const enum sgx535_vertex_status status =
         layout_link(*derived ? *derived : p, l->components, l->tc, l->tc_count, l->clip_planes,
-                    forms, last, out);
+                    forms, step, out);
     if (status != SGX535_VERTEX_OK) {
         free(*derived);
         *derived = NULL;
@@ -614,16 +619,16 @@ const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs)
     if (!code)
         return NULL;
     /* A narrower element reads constants the link folds, so it can link where vec4 does not: every
-     * width is tried, and the link's last step after them. Only RANGE under all of them is a
+     * width is tried, and each later step of the link after them. Only RANGE under all of them is a
      * verdict. */
     reason = "its instructions or temporaries do not fit one link";
-    for (unsigned n = 0; reason && n < 8u; n++) {
-        const bool last = n >= 4u;
+    for (unsigned n = 0; reason && n < 4u * SGX535_VERTEX_STEPS; n++) {
+        const enum sgx535_vertex_step step = (enum sgx535_vertex_step)(n / 4u);
         memset(components, 4 - (int)(n & 3u), sizeof(components));
-        if (layout_link(&vs->ir, components, NULL, 0, 0, NULL, last, code) != SGX535_VERTEX_RANGE ||
-            (vs->shorter && layout_link(vs->shorter, components, NULL, 0, 0, NULL, last, code) !=
+        if (layout_link(&vs->ir, components, NULL, 0, 0, NULL, step, code) != SGX535_VERTEX_RANGE ||
+            (vs->shorter && layout_link(vs->shorter, components, NULL, 0, 0, NULL, step, code) !=
                                 SGX535_VERTEX_RANGE) ||
-            (vs->scratch && layout_link(vs->scratch, components, NULL, 0, 0, NULL, last, code) !=
+            (vs->scratch && layout_link(vs->scratch, components, NULL, 0, 0, NULL, step, code) !=
                                 SGX535_VERTEX_RANGE))
             reason = NULL;
     }
@@ -640,8 +645,8 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     const struct sgx535_vertex_sampler *key = forms ? forms : no_forms;
     struct layout layout = {.used = true, .tc_count = tc_count, .clip_planes = clip_planes};
     /* Only a layout the ones before do not link takes the next: the others keep their words. The
-     * link's last step comes after all of them: it would take the trees' program before the scratch
-     * one (docs/internals/compiler/vertex.md#scratch-arrays). */
+     * link's later steps come after all of them: they would take the trees' program before the
+     * scratch one (docs/internals/compiler/vertex.md#scratch-arrays). */
     const struct sgx535_vertex_nir_program *const programs[] = {vs->shorter, &vs->ir, vs->scratch};
     struct sgx535_vertex_nir_program *biased = NULL;
     struct poulsback_vertex_bias aligned;
@@ -685,12 +690,12 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     v = &vs->variant[vs->next];
     enum sgx535_vertex_status status[ARRAY_SIZE(programs)];
     bool linked = false;
-    for (unsigned n = 0; !linked && n < 2u * ARRAY_SIZE(programs); n++) {
-        const bool last = n >= ARRAY_SIZE(programs);
+    for (unsigned n = 0; !linked && n < SGX535_VERTEX_STEPS * ARRAY_SIZE(programs); n++) {
+        const enum sgx535_vertex_step step = (enum sgx535_vertex_step)(n / ARRAY_SIZE(programs));
         from = n % ARRAY_SIZE(programs);
-        if (!programs[from] || (last && status[from] != SGX535_VERTEX_RANGE))
+        if (!programs[from] || (step && status[from] != SGX535_VERTEX_RANGE))
             continue;
-        status[from] = link_program(programs[from], &layout, forms, last, &biased, &v->code);
+        status[from] = link_program(programs[from], &layout, forms, step, &biased, &v->code);
         linked = status[from] == SGX535_VERTEX_OK;
     }
     if (!linked) {

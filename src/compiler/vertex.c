@@ -87,6 +87,7 @@ struct encoder {
     uint32_t last[SGX535_VERTEX_MAX_INSTRUCTIONS];
     uint16_t at[SGX535_VERTEX_MAX_INSTRUCTIONS + 1]; /* each one's first word, then the end */
     bool busy[SGX535_VERTEX_TEMPS];
+    unsigned limit; /* of them */
     bool temp_pressure;
     bool skipinv; /* the current instruction's words carry .skipinv */
     bool target[SGX535_VERTEX_MAX_INSTRUCTIONS + 1]; /* a branch continues here */
@@ -98,7 +99,7 @@ struct encoder {
 static int temp_get_span(struct encoder *e, unsigned count)
 {
     unsigned available = 0;
-    for (unsigned t = 0; t < SGX535_VERTEX_TEMPS; t++) {
+    for (unsigned t = 0; t < e->limit; t++) {
         available = e->busy[t] ? 0 : available + 1u;
         if (available < count)
             continue;
@@ -899,6 +900,8 @@ enum sgx535_vertex_status sgx535_vertex_encode_within(const struct sgx535_vertex
     if (!out)
         return SGX535_VERTEX_INVALID;
     e = calloc(1, sizeof(*e)); /* the call's own: contexts may link on several threads */
+    if (e) /* a lower limit is judged at the end: PRESSURE is then about a program that encodes */
+        e->limit = temp_limit > SGX535_VERTEX_USUAL_TEMPS ? temp_limit : SGX535_VERTEX_USUAL_TEMPS;
     status = e ? encode(e, in, count, outputs) : SGX535_VERTEX_RANGE;
     bool over_limit = status == SGX535_VERTEX_OK && e->code.temps > temp_limit;
     if (status == SGX535_VERTEX_OK) {
@@ -1126,8 +1129,8 @@ struct link_work {
     uint32_t map[SGX535_VERTEX_MAX_INSTRUCTIONS], uses[SGX535_VERTEX_MAX_INSTRUCTIONS];
     bool live[SGX535_VERTEX_MAX_INSTRUCTIONS];
     uint16_t unpacked[SGX535_VERTEX_INPUTS][4];
-    /* The first encode's answer by order (forward, capped with it) depends on neither the scheduled
-     * temporaries' limit nor the round, so a later round takes it from here. */
+    /* The first encode's answer by form (forward): one step gives each form one limit of its own
+     * order, whatever the round, so a later round takes it from here. */
     struct link_unscheduled {
         bool done, pressure;
         enum sgx535_vertex_status status;
@@ -1320,16 +1323,13 @@ static bool schedule_outputs(struct link_work *w, uint32_t count)
 }
 
 static enum sgx535_vertex_status encode_linked(struct link_work *w, uint32_t count,
-                                               uint32_t outputs, bool capped,
+                                               uint32_t outputs, bool forward, uint32_t temps,
                                                uint32_t scheduled_temps,
                                                struct sgx535_vertex_code *out)
 {
-    const uint32_t observed_temps = 11u;
-    struct link_unscheduled *u = &w->unscheduled[capped];
+    struct link_unscheduled *u = &w->unscheduled[forward];
     if (!u->done) {
-        u->status = sgx535_vertex_encode_within(w->in, count, outputs,
-                                                capped ? observed_temps : SGX535_VERTEX_TEMPS,
-                                                &u->pressure, out);
+        u->status = sgx535_vertex_encode_within(w->in, count, outputs, temps, &u->pressure, out);
         u->done = true;
     }
     if (u->pressure && schedule_outputs(w, count))
@@ -1404,7 +1404,7 @@ static enum sgx535_vertex_status
 link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
              const uint8_t components[SGX535_VERTEX_INPUTS], const struct sgx535_vertex_tc *tc,
              uint32_t tc_count, uint8_t clip_planes, const struct sgx535_vertex_sampler *samplers,
-             struct sgx535_vertex_code *out, bool forward, bool capped, uint32_t scheduled_temps)
+             struct sgx535_vertex_code *out, bool forward, uint32_t temps, uint32_t scheduled_temps)
 {
     struct sgx535_vertex_instruction *in = w->in, *work = w->work;
     uint32_t *map = w->map, *uses = w->uses;
@@ -1637,47 +1637,50 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
             in[n++] = (struct sgx535_vertex_instruction){
                 .opcode = SGX535_VERTEX_MAX, .output = (int8_t)o, .source = {s, s}};
     }
-    return encode_linked(w, n, outputs, capped, scheduled_temps, out);
+    return encode_linked(w, n, outputs, forward, temps, scheduled_temps, out);
 }
+#define OBSERVED_TEMPS 11u
 static enum sgx535_vertex_status
 link_attempts(struct link_work *w, const struct sgx535_vertex_nir_program *p,
               const uint8_t components[SGX535_VERTEX_INPUTS], const struct sgx535_vertex_tc *tc,
               uint32_t tc_count, uint8_t clip_planes, const struct sgx535_vertex_sampler *samplers,
               uint32_t scheduled_temps, struct sgx535_vertex_code *out)
 {
-    enum sgx535_vertex_status status = link_program(w, p, components, tc, tc_count, clip_planes,
-                                                    samplers, out, false, false, scheduled_temps);
+    enum sgx535_vertex_status status =
+        link_program(w, p, components, tc, tc_count, clip_planes, samplers, out, false,
+                     SGX535_VERTEX_USUAL_TEMPS, scheduled_temps);
     if (status == SGX535_VERTEX_RANGE)
         status = link_program(w, p, components, tc, tc_count, clip_planes, samplers, out, true,
-                              true, scheduled_temps);
+                              OBSERVED_TEMPS, scheduled_temps);
     return status;
 }
 
 enum sgx535_vertex_status sgx535_vertex_nir_link_step(
     const struct sgx535_vertex_nir_program *p, const uint8_t components[SGX535_VERTEX_INPUTS],
     const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
-    const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS], bool last,
-    struct sgx535_vertex_code *out)
+    const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
+    enum sgx535_vertex_step step, struct sgx535_vertex_code *out)
 {
-    const uint32_t observed_temps = 11u;
     struct link_work *w = calloc(1, sizeof(*w));
     enum sgx535_vertex_status status = SGX535_VERTEX_RANGE;
 
     if (!w)
         return status;
-    if (last) {
+    if (step != SGX535_VERTEX_STEP_ORDINARY) {
+        const uint32_t temps =
+            step == SGX535_VERTEX_STEP_ALL_TEMPS ? SGX535_VERTEX_TEMPS : SGX535_VERTEX_USUAL_TEMPS;
         status = link_program(w, p, components, tc, tc_count, clip_planes, samplers, out, true,
-                              false, SGX535_VERTEX_TEMPS);
+                              temps, temps);
         free(w);
         return status;
     }
     status =
-        link_attempts(w, p, components, tc, tc_count, clip_planes, samplers, observed_temps, out);
-    /* More scheduled temporaries only after a refusal, so that a program that links keeps its
-     * encoding. */
+        link_attempts(w, p, components, tc, tc_count, clip_planes, samplers, OBSERVED_TEMPS, out);
+    /* More scheduled temporaries, and with a later STEP more of all, only after a refusal, so that
+     * a program that links keeps its encoding. */
     if (status == SGX535_VERTEX_RANGE)
         status = link_attempts(w, p, components, tc, tc_count, clip_planes, samplers,
-                               SGX535_VERTEX_TEMPS, out);
+                               SGX535_VERTEX_USUAL_TEMPS, out);
     free(w);
     return status;
 }

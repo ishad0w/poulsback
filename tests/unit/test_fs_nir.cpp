@@ -199,9 +199,18 @@ static bool lower_samplers(nir_shader *nir, Textures &textures)
     return true;
 }
 
+/* The uniform variables lower_io placed, of the fragment stage and of the vertex stage. */
+struct Uniform {
+    const glsl_type *type;
+    unsigned word;
+};
+static std::vector<Uniform> uniforms_of[2];
+
 static bool lower_io(nir_shader *nir, Textures &textures)
 {
+    std::vector<Uniform> &placed = uniforms_of[nir->info.stage == MESA_SHADER_VERTEX];
     unsigned uniforms = 0;
+    placed.clear();
     nir_lower_global_vars_to_local(nir);
     nir_lower_vars_to_ssa(nir);
     /* st_link_glsl_to_nir for poulsback_screen.c's fragment caps, with indirect constant
@@ -216,6 +225,7 @@ static bool lower_io(nir_shader *nir, Textures &textures)
         if (glsl_type_is_sampler(glsl_without_array(var->type)))
             continue;
         var->data.driver_location = uniforms;
+        placed.push_back({var->type, uniforms});
         uniforms += glsl_count_dword_slots(var->type, false);
     }
     nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out)
@@ -224,11 +234,14 @@ static bool lower_io(nir_shader *nir, Textures &textures)
                  nir_lower_io_use_interpolated_input_intrinsics);
     nir_lower_io(nir, nir_var_uniform, dwords, (nir_lower_io_options)0);
     nir_opt_dce(nir);
-    nir_remove_dead_variables(nir,
-                              (nir_variable_mode)(nir_var_shader_in | nir_var_shader_out |
-                                                  nir_var_uniform | nir_var_function_temp |
-                                                  nir_var_shader_temp),
-                              nullptr);
+    /* The vertex stage keeps its uniform variables, as the driver gets it: the compiler reads the
+     * dwords' types from them. poulsback_nir_finalize_fragment removes the fragment stage's. */
+    nir_remove_dead_variables(
+        nir,
+        (nir_variable_mode)(nir_var_shader_in | nir_var_shader_out | nir_var_function_temp |
+                            nir_var_shader_temp |
+                            (nir->info.stage == MESA_SHADER_VERTEX ? 0 : nir_var_uniform)),
+        nullptr);
     nir_opt_constant_folding(nir);
     nir_opt_dce(nir);
     nir_validate_shader(nir, "fs-nir fixture: st-like I/O");
@@ -446,8 +459,9 @@ struct Interp {
                     if (vertex) {
                         out.output[lane][io.location][first + c] = f;
                         out.written[io.location] |= 1u << (first + c);
-                    } else if (io.location == FRAG_RESULT_DEPTH)
-                        out.depth[lane] = f, out.wrote_depth = true;
+                    } else if (io.location == FRAG_RESULT_DEPTH) /* GL cuts it to 0..1 */
+                        out.depth[lane] = std::fmin(std::fmax(f, 0.0f), 1.0f),
+                        out.wrote_depth = true;
                     else if (first + c < 4)
                         out.color[lane][first + c] = f;
                 }
@@ -686,7 +700,7 @@ static void load(struct sgx535_sim *sim, const struct sgx535_fs_nir *ir,
             w = c->value;
             break;
         case SGX535_FS_CONSTANT_TEXTURE:
-            w = 0x7e000000u | (c->value >> 2) << 2;
+            w = 0x7e000000u | (c->value & ~(SGX535_FS_TEXTURE_EXPLICIT | 3u));
             break;
         case SGX535_FS_CONSTANT_TEXSIZE:
             w = bits(in.textures->at(c->value >> 2).size[c->value & 3u]);
@@ -1428,39 +1442,45 @@ static void check_capped_values()
 static void check_loop_trips()
 {
     static const char *const vertex = "void main() { gl_Position = gl_Vertex; }\n";
-    /* the bodies GLSL runs for the uniforms A and B, and the tops its loops pass */
+    /* the bodies GLSL runs for the uniforms A and B, the tops its loops pass, and how many of these
+     * come behind the last body */
     using Want = double (*)(double a, double b);
     static const struct {
         const char *fragment;
         bool known, integer;
         unsigned loops;
-        Want want, tops;
+        Want want, tops, idle;
     } cases[] = {
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) acc += 1.0; gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, true, 1, [](double a, double) { return a > 0 ? a : 0.0; },
-         [](double a, double) { return (a > 0 ? a : 0.0) + 1; }},
+         [](double a, double) { return (a > 0 ? a : 0.0) + 1; },
+         [](double, double) { return 1.0; }},
         {"uniform float u; uniform float v; void main() { float acc = 0.0; "
          "for (float i = 1.0; i < u; i += 2.0) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, false, 1, [](double a, double) { return a > 1.0 ? std::ceil((a - 1.0) / 2.0) : 0; },
-         [](double a, double) { return (a > 1.0 ? std::ceil((a - 1.0) / 2.0) : 0) + 1; }},
+         [](double a, double) { return (a > 1.0 ? std::ceil((a - 1.0) / 2.0) : 0) + 1; },
+         [](double, double) { return 1.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < 300; i++) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
-         true, true, 1, [](double, double) { return 300.0; }, [](double, double) { return 301.0; }},
+         true, true, 1, [](double, double) { return 300.0; }, [](double, double) { return 301.0; },
+         [](double, double) { return 1.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) { acc += 1000.0; for (int j = 0; j < v; j++) acc += 1.0; } "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, true, 2,
          [](double a, double b) { return a > 0 ? a * (1000.0 + (b > 0 ? b : 0.0)) : 0.0; },
-         [](double a, double b) { return a > 0 ? a + 1 + a * ((b > 0 ? b : 0.0) + 1) : 1.0; }},
+         [](double a, double b) { return a > 0 ? a + 1 + a * ((b > 0 ? b : 0.0) + 1) : 1.0; },
+         [](double a, double) { return a > 0 ? 2.0 : 1.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) acc += 1.0; for (int j = 10; j > v; j--) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, true, 2,
          [](double a, double b) { return (a > 0 ? a : 0.0) + (b < 10 ? 10 - b : 0.0); },
-         [](double a, double b) { return (a > 0 ? a : 0.0) + (b < 10 ? 10 - b : 0.0) + 2; }},
+         [](double a, double b) { return (a > 0 ? a : 0.0) + (b < 10 ? 10 - b : 0.0) + 2; },
+         [](double, double b) { return b < 10 ? 1.0 : 2.0; }},
         {"uniform float u; uniform float v; void main() { float acc = 0.0; float x = 1.0; "
          "while (x < u) { x *= 2.0; acc += 1.0; } gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          false, false, 1,
@@ -1475,7 +1495,8 @@ static void check_loop_trips()
              for (double x = 1.0; x < a; x *= 2.0)
                  n++;
              return n;
-         }},
+         },
+         [](double, double) { return 1.0; }},
     };
     static const uint64_t draws[] = {4u, 1024u * 600u, 1280u * 800u, 4096u * 4096u};
     static const int values[] = {0, 1, 2, 5, 13, 20, 21, 22, 23, 28, 29, 30, 31, 63, 64, 65, 120};
@@ -1513,13 +1534,15 @@ static void check_loop_trips()
                     const float got = loop_bodies(ir, body, textures, uniform, pixels);
                     const bool reported = sgx535_loop_truncated(&ir.trips, cap, uniform, 2);
                     /* The known bound reports before the draw, the witness after it: whenever the
-                     * cap ends a loop. At the last top that costs nothing here, where each loop's
-                     * first statement ends it; a cap of 0 (N' K past the budget) runs no body. */
+                     * cap ends a loop. Behind the last body that costs nothing here, where each
+                     * loop's first statement ends it; a cap of 0 (N' K past the budget) runs no
+                     * body. */
                     const double tops = k.tops(a, b);
                     const bool cut = tops > cap;
                     if (cut != (k.known ? reported : witness_word != 0) ||
                         (k.known && witness_word) ||
-                        (got == want) != (!want || tops <= cap + 1.0) || (!cap && got != 0.0f)) {
+                        (got == want) != (!want || tops <= cap + k.idle(a, b)) ||
+                        (!cap && got != 0.0f)) {
                         std::fprintf(stderr,
                                      "%s: u %d v %d, %llu pixels, K %u, cap %u: ran %g of %g, "
                                      "reported %d, witness %08x\n",
@@ -2042,29 +2065,30 @@ static nir_shader *interpretable(const nir_shader *nir)
     nir_foreach_function_impl(impl, ref) nir_index_ssa_defs(impl);
     return ref;
 }
-/* The uniform dwords NIR reads as integers (1) or Booleans (2). */
+/* The uniform dwords that are integers (1) or Booleans (2), by the types of NIR's stage. */
 static uint8_t int_uniform[SGX535_FS_UNIFORM_DWORDS];
-static void integer_uniforms(nir_shader *nir)
+/* The same for TYPE at dword WORD; returns the dword behind it. */
+static unsigned typed_uniforms(const glsl_type *type, unsigned word)
 {
-    nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl)
-        nir_foreach_instr(instr, block)
-    {
-        if (instr->type != nir_instr_type_intrinsic)
-            continue;
-        nir_intrinsic_instr *u = nir_instr_as_intrinsic(instr);
-        if (u->intrinsic != nir_intrinsic_load_uniform)
-            continue;
-        nir_alu_type type = nir_alu_type_get_base_type(nir_intrinsic_dest_type(u));
-        if (type != nir_type_int && type != nir_type_uint && type != nir_type_bool)
-            continue;
-        /* an indexed load: the whole range */
-        unsigned first = nir_intrinsic_base(u) +
-                         (nir_src_is_const(u->src[0]) ? (unsigned)nir_src_as_uint(u->src[0]) : 0u),
-                 count =
-                     nir_src_is_const(u->src[0]) ? u->def.num_components : nir_intrinsic_range(u);
-        for (unsigned c = 0; c < count; c++)
-            int_uniform[first + c] = type == nir_type_bool ? 2 : 1;
+    if (glsl_type_is_array(type) || glsl_type_is_struct(type)) {
+        for (unsigned k = 0; k < glsl_get_length(type); k++)
+            word = typed_uniforms(glsl_type_is_array(type) ? glsl_get_array_element(type)
+                                                           : glsl_get_struct_field(type, k),
+                                  word);
+        return word;
     }
+    const unsigned end = word + glsl_count_dword_slots(type, false);
+    const glsl_base_type base = glsl_get_base_type(type);
+    for (; word < end; word++)
+        int_uniform[word] = base == GLSL_TYPE_BOOL                            ? 2
+                            : base == GLSL_TYPE_INT || base == GLSL_TYPE_UINT ? 1
+                                                                              : 0;
+    return end;
+}
+static void integer_uniforms(const nir_shader *nir)
+{
+    for (const Uniform &u : uniforms_of[nir->info.stage == MESA_SHADER_VERTEX])
+        typed_uniforms(u.type, u.word);
 }
 /* Integer uniforms get small values (loop counts), Boolean ones Mesa's 0 or ~0 (native
  * integers). */
@@ -2184,11 +2208,13 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
         return false;
     const uint32_t memory_words = poulsback_vertex_shader_memory_bytes(vs, 0) / 4u;
     const enum sgx535_vertex_status made = sgx535_nir_vertex_ir(taken, &first);
-    for (unsigned k = 0; k < 6; k++) {
+    const unsigned shorter = 2u * SGX535_VERTEX_STEPS;
+    for (unsigned k = 0; k < shorter + 2u; k++) {
         enum sgx535_vertex_status status = made;
-        if (k < 4)
-            status = sgx535_nir_vertex_ir_shorter(taken, &first, k & 1u, k >> 1, p);
-        else if (k == 4)
+        if (k < shorter)
+            status = sgx535_nir_vertex_ir_shorter(taken, &first, k & 1u,
+                                                  (enum sgx535_vertex_step)(k >> 1), p);
+        else if (k == shorter)
             *p = first;
         else
             status = sgx535_nir_vertex_ir_scratch(taken, p);
@@ -2551,7 +2577,7 @@ int main(int argc, char **argv)
                     in.varying[lane][l][c] = rndf(-1.0f, 1.5f);
             in.window[lane][0] = x0 + (float)(lane & 1u);
             in.window[lane][1] = 20.5f + (float)(lane >> 1);
-            in.window[lane][2] = rndf(0.0f, 1.0f);
+            in.window[lane][2] = rndf(-0.25f, 1.25f); /* a polygon offset may leave 0..1 */
             in.window[lane][3] = rndf(0.5f, 2.0f);
             in.back[lane] = rnd() & 1u;
         }

@@ -353,6 +353,18 @@ static const struct poulsback_fragment_state *state(struct draw *d, unsigned epi
     return s;
 }
 
+/* PROGRAM with the reductions that the first colours ask for, all it keeps: whatever is drawn first
+ * then, a state draws alike. */
+static struct poulsback_fragment *create_reduced(enum program program)
+{
+    struct poulsback_fragment *f = create(program);
+    struct draw d;
+    for (unsigned colour = 0; colour < REDUCTIONS; colour++)
+        reduction(f, state(&d, RGB8, colour));
+    CHECK(!f->products.count || f->reductions == REDUCTIONS);
+    return f;
+}
+
 struct want {
     bool drawn, dead, bytes, packed; /* DEAD: without the alpha, there in BYTES or COL0 PACKED */
     struct sgx535_fs_variant linked;
@@ -365,9 +377,10 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
                                                          .colormask = 15};
     static struct sgx535_fs_variant with, without;
     static struct body whole, dead;
-    struct poulsback_fragment *f = create(program);
+    struct poulsback_fragment *f = create_reduced(program);
     struct poulsback_fragment_state copy;
-    const struct poulsback_fragment_state *t = tested_state(f, s, &copy);
+    const struct poulsback_fragment_state *t =
+        tested_state(&f->reduction[reduction(f, s)], s, &copy);
     const struct sgx535_fs_epilogue_key *key = &t->key;
     const char *why = NULL;
     bool fit;
@@ -454,7 +467,7 @@ static void shuffled_draws(void)
     unsigned draws = 0, dead = 0, bytes = 0, packed = 0;
     CHECK(w);
     for (unsigned program = 0; program < PROGRAMS; program++) {
-        struct poulsback_fragment *f = create(program);
+        struct poulsback_fragment *f = create_reduced(program);
         struct draw d;
         unsigned taken = 0;
         for (unsigned n = 0; n < STATES; n++) {
@@ -622,7 +635,8 @@ static void oldest_slot(void)
         id[colour] = f->body[colour].id;
     }
     CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, 0), &why) && !why);
-    CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, BODIES), &why) && !why);
+    /* the last colour is out of range: a body of its own, whatever its uniforms fold */
+    CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, COLOURS - 1u), &why) && !why);
     for (unsigned i = 0; i < BODIES; i++)
         CHECK((f->body[i].id == id[i]) == (i != 1));
     destroy(f);
@@ -658,8 +672,9 @@ static void evicted_form(void)
     draw_check(f, state(&d, RGB8, 0), &w);
     CHECK(f->body[0].dead);
     const uint64_t whole = f->body[0].id, dead = f->body[0].dead->id;
-    for (unsigned colour = 1; colour <= BODIES; colour++)
-        CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, colour), &why) && !why);
+    for (unsigned n = 1; n <= BODIES; n++)
+        CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, n < BODIES ? n : COLOURS - 1u), &why) &&
+              !why);
     /* the slot's new body has not been asked for its form */
     CHECK(f->body[0].id != whole && !f->body[0].dead && !f->body[0].dead_tried);
     const unsigned before = compiles[1];

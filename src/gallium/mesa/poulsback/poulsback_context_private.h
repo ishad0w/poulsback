@@ -49,9 +49,15 @@ static inline bool poulsback_polygon_fill_only(const struct pipe_rasterizer_stat
 #include <string.h>
 
 #define PB_VERTEX_BUFFERS SGX535_VERTEX_INPUTS
+/* Texts by their hash, each named once; full, it takes and names no more. */
+struct poulsback_reasons {
+    uint32_t hash[16];
+    unsigned count;
+};
 /* A CSO: one reference of its creator, one per binding or draw that uses it. */
 enum state_kind { RASTER, BLEND, DEPTH, ELEMENTS, VS, FS, STATE_KINDS };
-#define POULSBACK_FOLD_SLOTS 4u
+#define POULSBACK_FOLD_SLOTS 4u         /* of a program that can draw itself */
+#define POULSBACK_FOLD_SLOTS_REFUSED 8u /* of one that only its variants draw */
 #define POULSBACK_FOLD_NOTES 128u
 struct state {
     struct list_head link; /* in the context's states */
@@ -79,11 +85,12 @@ struct state {
             bool solid;
             /* the program's backend form, or NULL */
             struct poulsback_fragment *backend;
-            /* REFUSED: no path draws the program (REFUSAL why). SKIPPED: the reason its last
-             * skipped draw's line named. */
+            /* REFUSED: at creation (REFUSAL why), without BACKEND; only variants for its uniforms'
+             * values draw, if it has FOLDS. SKIPPED: the reasons that a line on stderr named for
+             * its draws. */
             bool refused;
             char refusal[64];
-            const char *skipped;
+            struct poulsback_reasons skipped;
             /* the program with GL_POLYGON_STIPPLE's discard, made at the first stippled draw
              * (TRIED); NULL with STIPPLE_REFUSAL */
             struct poulsback_fragment *stipple;
@@ -106,16 +113,16 @@ struct state {
             uint8_t unproj_next;
             /* Uniform-value variants (docs/internals/mesa/draw-state.md#uniform-value-variants):
              * the FOLDS dwords the guards test, the cached variants (USED 0: empty; FRAGMENT NULL:
-             * not made, or refused at a draw that the program drew: the program draws), the compile
-             * budget (FOLD_FRAME: the context's FRAMES at the last compile, 0: none), and
-             * FOLD_CURRENT, set only while a draw is prepared. */
+             * not made, or refused at a draw that the program drew: the program draws, where it is
+             * not refused), the compile budget (FOLD_FRAME: the context's FRAMES at the last
+             * compile, 0: none), and FOLD_CURRENT, set only while a draw is prepared. */
             struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
             uint8_t folds, fold_last, fold_spent;
             struct {
                 uint32_t key[SGX535_FS_FOLDS];
                 struct poulsback_fragment *fragment;
                 uint64_t used;
-            } fold_slot[POULSBACK_FOLD_SLOTS];
+            } fold_slot[POULSBACK_FOLD_SLOTS_REFUSED];
             uint64_t fold_uses, fold_refill, fold_frame;
             struct poulsback_fragment *fold_current;
             /* Coordinates of their own (docs/internals/mesa/resources.md#coordinates-of-their-own):
@@ -448,8 +455,9 @@ struct poulsback_open_draw {
     struct pipe_draw_start_count_bias draw[POULSBACK_OPEN_DRAWS];
     /* per vertex buffer the bytes [hull[i][0], hull[i][1]) every sub-draw's fetch lies in (empty:
      * none). No open transfer's box may meet it: checked by map_buffer, by a joining call and by
-     * the draw. */
-    uint64_t hull[PB_VERTEX_BUFFERS][2];
+     * the draw. Aligned, as every joined call reads and writes them whole and i386 aligns a
+     * uint64_t to 4. */
+    _Alignas(16) uint64_t hull[PB_VERTEX_BUFFERS][2];
 };
 struct poulsback_element_source {
     uint64_t first, end;
@@ -846,6 +854,9 @@ struct poulsback_context {
     struct poulsback_fold_note {
         uint32_t hash, first, last;
     } fold_note[POULSBACK_FOLD_NOTES];
+    /* the compiles that refused programs took in frame REFUSED_FRAME (FRAMES), all together */
+    uint64_t refused_frame;
+    uint32_t refused_compiles;
     /* an operation of the current call drew */
     bool call_drawn;
     struct poulsback_open_draw open;
@@ -972,10 +983,7 @@ struct poulsback_context {
     /* draws, clears, blits and maps skipped by name */
     unsigned skipped;
     bool writer_named; /* a draw skipped for the frame writer's refusal had its line */
-    /* hashes of the skip messages sent to GL's debug output, each once per context; full, the
-     * context sends no more */
-    uint32_t debug_sent[16];
-    unsigned debug_sents;
+    struct poulsback_reasons debug_sent; /* the skip messages sent to GL's debug output */
     /* the GPU's loss as this context reports it */
     struct poulsback_lost_view lost;
     /* Occlusion queries: the active one, the open frame's counters (the query each counts for), the
@@ -1240,7 +1248,7 @@ void poulsback_context_frame_closed(struct poulsback_context *c);
 /* The bounds of EGL's partial-update damage on the bound window back buffer (top-down, half-open);
  * false: none (docs/internals/mesa/frames.md#region-frames). */
 bool poulsback_context_damage(const struct poulsback_context *c, struct pipe_scissor_state *out);
-const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *c,
+const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *c, float units,
                                                 uint32_t words[6]);
 int poulsback_context_target_place(const struct poulsback_context *c,
                                    struct poulsback_ws_target *out);

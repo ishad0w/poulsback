@@ -729,7 +729,8 @@ static enum sgx535_fs_status visibility(struct linker *l, const struct sgx535_fs
     if (f0 < 0 || f1 < 0 || f2 < 0 || f3 < 0)
         return SGX535_FS_ERR_LIMIT;
     if (p->writes_depth) {
-        /* depthf.end DEPTH, STATE0, STATE1; DEPTH a temporary or PA (EMGD: mov r0, c15) */
+        /* depthf.end DEPTH, STATE0, STATE1; DEPTH, cut to 0..1 by the body (fs_nir.c cut_depth), a
+         * temporary or PA */
         struct sgx535_use_operand depth = p->depth;
         /* the packs write pa0 before DEPTHF reads it */
         if (depth.mod || (depth.bank != SGX535_USE_R && depth.bank != SGX535_USE_PA) ||
@@ -923,7 +924,7 @@ enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *body,
     out->stencil_pt = k.stencil_pt;
     out->two_face = k.two_face;
     visible = visible || k.stencil_pt;
-    if (body->per_instance && (visible || k.blend || k.logic)) {
+    if (body->per_instance && visible) {
         out->reason = "varying loop feedback or predicate reuse";
         return SGX535_FS_ERR_UNSUPPORTED;
     }

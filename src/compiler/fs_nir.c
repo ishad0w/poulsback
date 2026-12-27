@@ -14,6 +14,7 @@
 #include "nir_constant_expressions.h"
 #include "nir_deref.h"
 #include "nir_loop_analyze.h"
+#include "nir_range_analysis.h"
 #include "util/u_math.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -532,7 +533,14 @@ enum {
     /* Fetches where the quad's invalid pixels run. The backend then runs the whole program there,
      * without .skipinv, so only a program the other forms refuse takes it
      * (docs/internals/compiler/fragment.md#invalid-instances). */
-    FETCH_INVALID = 32
+    FETCH_INVALID = 32,
+    /* Not for a program: its IR only names the fold candidates (sgx535_fs_nir_fold_candidates). */
+    SURVEY = 64,
+    /* Global code motion: what several arms compute is computed once, which can make a loop short
+     * enough to unroll and so the indexes in its conditions constant. It also copies the values a
+     * loop ends with, so only a program the other forms refuse takes it
+     * (docs/internals/compiler/fragment.md#indexed-uniform-reads). */
+    CODE_MOTION = 128
 };
 
 struct adapter {
@@ -548,6 +556,8 @@ struct adapter {
         bool set;
     } local_memo;
     bool fetch_invalid;
+    bool survey; /* per-pixel flow is taken as uniform flow is */
+    bool code_motion;
     struct sgx535_fs_nir *out;
     struct ref *def; /* [index * 4 + component] */
     unsigned defs;
@@ -928,10 +938,87 @@ static bool memory_literal(nir_builder *b, nir_intrinsic_instr *in, void *data)
     return true;
 }
 
+/* GL cuts a depth that the program writes to 0..1 before the depth test; the ISP compares what
+ * depthf gives it, a negative depth without its sign. A depth that Mesa's analysis finds in the
+ * range needs no cut, nor one of an internal program (util_blitter's and st's), which copies a
+ * texel of a depth texture. gl_FragCoord.z does, as a polygon offset can move it out. */
+static bool cut_depth(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+    const fp_class_mask outside = FP_CLASS_ANY_NEG | FP_CLASS_GT_POS_ONE | FP_CLASS_POS_INF;
+    (void)data;
+    if (in->intrinsic != nir_intrinsic_store_output || b->shader->info.internal ||
+        nir_intrinsic_io_semantics(in).location != FRAG_RESULT_DEPTH)
+        return false;
+    nir_fp_analysis_state state = nir_create_fp_analysis_state(b->impl);
+    const bool cut = nir_analyze_fp_class(&state, in->src[0].ssa) & outside;
+    nir_free_fp_analysis_state(&state);
+    if (cut) {
+        b->cursor = nir_before_instr(&in->instr);
+        nir_src_rewrite(&in->src[0], nir_fsat(b, in->src[0].ssa));
+    }
+    return cut;
+}
+
+/* The lanes of a uniform read at a constant offset outside its variable are 0. An unrolled loop has
+ * such reads in rounds that no pixel reaches: of s[i + 1] in the last one, for a loop over all of
+ * s. Before fold_uniform_offsets, as the variable is no longer known after it. A read at offset 0
+ * is the variable's own, so a uniform that a draw's buffer lacks is still refused at the draw. */
+static bool outside_uniform(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+    nir_def *lane[NIR_MAX_VEC_COMPONENTS];
+    (void)data;
+    if (in->intrinsic != nir_intrinsic_load_uniform || nir_intrinsic_base(in) >= (int)MEMORY_BASE ||
+        in->def.bit_size != 32 || !nir_src_is_const(in->src[0]))
+        return false;
+    const int64_t offset = nir_src_as_int(in->src[0]);
+    const uint32_t range = nir_intrinsic_range(in); /* 0: not known; UINT32_MAX: its end is not */
+    if (!offset || !range || (offset > 0 && offset + in->def.num_components <= range))
+        return false;
+    b->cursor = nir_after_instr(&in->instr);
+    for (unsigned c = 0; c < in->def.num_components; c++)
+        lane[c] =
+            offset + c < 0 || offset + c >= range ? nir_imm_int(b, 0) : nir_channel(b, &in->def, c);
+    nir_def_rewrite_uses_after(&in->def, nir_vec(b, lane, in->def.num_components));
+    return true;
+}
+
+/* Whether S reads a rectangle texture with gradients of its own. The state tracker has divided the
+ * coordinates by the texture's size, which only a rectangle's read asks for, but not the gradients:
+ * the LOD made of them would take the minification filter for the magnification one. */
+static bool rectangle_gradients(const nir_shader *s)
+{
+    uint32_t sized = 0, gradients = 0;
+    nir_foreach_function_impl(impl, s) nir_foreach_block(block, impl)
+        nir_foreach_instr(instr, block)
+    {
+        if (instr->type != nir_instr_type_tex)
+            continue;
+        const nir_tex_instr *t = nir_instr_as_tex(instr);
+        const uint32_t unit = t->texture_index < 32u ? 1u << t->texture_index : 0;
+        if (t->op == nir_texop_txs)
+            sized |= unit;
+        else if (t->op == nir_texop_txd)
+            gradients |= unit;
+    }
+    return sized & gradients;
+}
+/* Gradients of zero make a level of log2(0). nir_lower_tex raises the level to this one, that of
+ * the least rho of the levels made in USE. */
+static bool least_level(nir_builder *b, nir_tex_instr *t, void *data)
+{
+    (void)data;
+    if (t->op != nir_texop_txd || nir_tex_instr_src_index(t, nir_tex_src_min_lod) >= 0)
+        return false;
+    b->cursor = nir_before_instr(&t->instr);
+    nir_tex_instr_add_src(t, nir_tex_src_min_lod, nir_imm_float(b, -30.0f));
+    return true;
+}
+
 static nir_shader *lowered(const nir_shader *source, struct adapter *a)
 {
     nir_shader *s = nir_shader_clone(NULL, source);
-    nir_lower_tex_options tex = {.lower_txp = ~0u, .lower_rect = true, .lower_1d = true};
+    nir_lower_tex_options tex = {
+        .lower_txp = ~0u, .lower_rect = true, .lower_1d = true, .lower_txd = true};
     if (!s)
         return NULL;
     s->options = &options;
@@ -972,12 +1059,21 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
     NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
     NIR_PASS(_, s, nir_opt_dce);
     NIR_PASS(_, s, nir_lower_vars_to_ssa);
+    if (rectangle_gradients(s)) {
+        refuse(a, "gradients of a rectangle texture");
+        return s;
+    }
+    NIR_PASS(_, s, nir_shader_tex_pass, least_level, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_lower_tex, &tex);
     NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_sincos, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
     NIR_PASS(_, s, nir_lower_load_const_to_scalar);
     unroll_one_body_loops(s);
     optimize(s, preserve_loops);
+    if (a->code_motion) {
+        NIR_PASS(_, s, nir_opt_gcm, true);
+        optimize(s, preserve_loops);
+    }
     if (a->out->memory_words) {
         bool literals = false;
         NIR_PASS(literals, s, nir_shader_intrinsics_pass, memory_literal, nir_metadata_control_flow,
@@ -985,6 +1081,12 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
         if (literals)
             optimize(s, preserve_loops);
     }
+    /* After optimize(), once the offsets of the unrolled loops have folded. */
+    bool outside = false;
+    NIR_PASS(outside, s, nir_shader_intrinsics_pass, outside_uniform, nir_metadata_control_flow,
+             NULL);
+    if (outside)
+        optimize(s, preserve_loops);
     /* Integer reads always become selects, as the copy holds raw bits. After optimize(), once the
      * constants of the unrolled loops have folded. The offsets are dwords. */
     if (has_indexed_uniform(s)) {
@@ -1004,6 +1106,8 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
         a->failed = true;
         return s;
     }
+    /* after an optimize(), which shows the ranges, and before the one that lowers the cut */
+    NIR_PASS(_, s, nir_shader_intrinsics_pass, cut_depth, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_shader_alu_pass, mark_finite_compares, nir_metadata_all, NULL);
     NIR_PASS(_, s, nir_lower_int_to_float);
     optimize(s, preserve_loops);
@@ -1923,7 +2027,7 @@ static bool cf_list(struct adapter *a, struct exec_list *list)
             nir_if *nif = nir_cf_node_as_if(node);
             struct ref cond;
             uint32_t mark;
-            if (nir_src_is_divergent(&nif->condition) &&
+            if (nir_src_is_divergent(&nif->condition) && !a->survey &&
                 !(a->varying_flow && (enclosing_loop(node) || nif == a->outer_guard)))
                 return refuse(a, "per-pixel branch (not yet qualified on the device)");
             cond = get(a, nif->condition.ssa, 0);
@@ -1944,7 +2048,7 @@ static bool cf_list(struct adapter *a, struct exec_list *list)
         }
         case nir_cf_node_loop: {
             nir_loop *loop = nir_cf_node_as_loop(node);
-            if (nir_loop_is_divergent(loop) && !varying_loop(a, loop))
+            if (nir_loop_is_divergent(loop) && !a->survey && !varying_loop(a, loop))
                 return refuse(a, "loop with a per-pixel exit (not yet qualified on the device)");
             if (nir_loop_has_continue_construct(loop))
                 return refuse(a, "continue construct");
@@ -2070,7 +2174,9 @@ static enum sgx535_fs_status adapt(const nir_shader *source, struct sgx535_fs_ni
                         .array_local = selects & ARRAY_LOCAL,
                         .outer_retry = selects & OUTER_GUARD,
                         .bounded_loops = selects & BOUNDED_LOOPS,
-                        .fetch_invalid = selects & FETCH_INVALID,
+                        .fetch_invalid = selects & (FETCH_INVALID | SURVEY),
+                        .survey = selects & SURVEY,
+                        .code_motion = selects & CODE_MOTION,
                         .budget = budget};
     nir_shader *s;
     nir_function_impl *impl;
@@ -2088,8 +2194,8 @@ static enum sgx535_fs_status adapt(const nir_shader *source, struct sgx535_fs_ni
     impl = nir_shader_get_entrypoint(s);
     {
         bool divergent_loop = false, any_loop = false;
-        a.varying_flow =
-            scan_flow(&impl->body, false, &divergent_loop, &any_loop) && divergent_loop;
+        a.varying_flow = !a.survey && scan_flow(&impl->body, false, &divergent_loop, &any_loop) &&
+                         divergent_loop;
         if (a.outer_retry && !a.varying_flow && (a.outer_guard = find_outer_guard(&impl->body))) {
             /* Coalesces the phi webs, so that they fit the VARs. */
             NIR_PASS(_, s, nir_convert_from_ssa, true, true);
@@ -2320,8 +2426,9 @@ static bool compiled_cost(const struct sgx535_fs_nir *ir, uint32_t *loop)
 }
 
 /* Whether some draw may run IR as a quad program. An implicit-LOD or biased read keeps .skipinv
- * only where the sampler's form leaves it direct, which the adapter does not know. A quad program
- * takes no local access (docs/internals/compiler/fragment.md#local-memory). */
+ * only where the sampler's form leaves it direct, which the adapter does not know. One at an
+ * explicit LOD loses it only on a chain whose level USE chooses, and that draw is refused. A quad
+ * program takes no local access (docs/internals/compiler/fragment.md#local-memory). */
 static bool quad_texture(const struct sgx535_fs_nir *ir)
 {
     for (const struct sgx535_fs_instruction *in = ir->ir; in < ir->ir + ir->count; in++)
@@ -2397,6 +2504,10 @@ static enum sgx535_fs_status first_form(const nir_shader *source, bool arrays, b
     if (status == SGX535_FS_ERR_UNSUPPORTED && fetch_invalid_reason(out->reason) &&
         retry(source, FETCH_INVALID, RETRY_COMPILES, out, &status))
         selects = FETCH_INVALID;
+    if (status == SGX535_FS_ERR_UNSUPPORTED &&
+        !strcmp(out->reason, "indexed uniform in a branch condition") &&
+        retry(source, CODE_MOTION, RETRY_COMPILES, out, &status))
+        selects = CODE_MOTION;
     if (has_indirect_array(source) && arrays_exhausted(out, status) &&
         retry(source, selects | ARRAY_SELECTS, RETRY_ARRAYS_FIT, out, &status))
         selects |= ARRAY_SELECTS;
@@ -2405,7 +2516,9 @@ static enum sgx535_fs_status first_form(const nir_shader *source, bool arrays, b
         !strcmp(out->reason, "per-pixel branch (not yet qualified on the device)") &&
         retry(source, selects | OUTER_GUARD, RETRY_GUARD_TRIES, out, &status))
         selects |= OUTER_GUARD;
-    if (status == SGX535_FS_OK ? per_pixel_flow(out) && flow_refused(out)
+    /* The unrolled form of a read takes every sampler's form, per-pixel flow the unit's own
+     * alone. */
+    if (status == SGX535_FS_OK ? per_pixel_flow(out) && (out->sampler_mask || flow_refused(out))
                                : strstr(out->reason, "per-pixel") != NULL)
         status = bounded_choice(source, &selects, out, status);
     if (status == SGX535_FS_OK && uniforms_fill(out)) {
@@ -2462,4 +2575,22 @@ enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, struct sgx535
     if (has_indirect_array(source) && array_written_in_loop(source))
         status = scratch_choice(source, selects, out, status);
     return status;
+}
+
+uint32_t sgx535_fs_nir_fold_candidates(const nir_shader *source,
+                                       struct sgx535_fs_fold fold[SGX535_FS_FOLDS])
+{
+    struct sgx535_fs_nir *ir = malloc(sizeof(*ir));
+    if (!ir)
+        return 0;
+    /* a refusal leaves the IR up to its place */
+    (void)adapt(source, ir, SURVEY, UINT32_MAX);
+    /* No floats, which stand as inputs here: their conditions would take the places of a loop's
+     * bound behind them, and every zero among them a variant of its own. */
+    for (uint32_t k = 0; k < ir->count; ++k)
+        if (ir->ir[k].op == SGX535_FS_UNIFORM && !ir->ir[k].comp)
+            ir->ir[k].op = SGX535_FS_INPUT;
+    const uint32_t count = sgx535_fs_fold_candidates(ir->ir, ir->count, fold);
+    free(ir);
+    return count;
 }

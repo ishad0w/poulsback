@@ -2177,6 +2177,8 @@ static void color_lod_views(int fd)
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                   &capture));
         CHECK(capture.count == 1 && sample.form.fractional_lod_clamp == cases[k].enabled);
+        /* the whole levels that MIN_LOD moved the words by, which an explicit LOD needs */
+        CHECK(sample.lod_rebase == (cases[k].min >= 1.0f ? 1u : 0u));
         if (cases[k].enabled) {
             CHECK(sample.lod_words[2] == GPU_VA + layout.level_offset[cases[k].first]);
             CHECK((sample.lod_words[0] >> 9 & 1u) == 1u);
@@ -4557,6 +4559,15 @@ static void vertex_views(int fd)
         {PIPE_TEXTURE_2D, PIPE_FORMAT_B8G8R8A8_UNORM, 3, 0, PIPE_TEX_WRAP_CLAMP_TO_EDGE, NEAR,
          SGX535_FS_RESULT_U8X4, NULL, false, 0, CUT, .cutoff = true, .max_lod = 0.75f,
          .expand = true, .lod = true},
+        /* a whole MIN_LOD: words from a later level, from which an explicit LOD would count */
+        {PIPE_TEXTURE_2D, PIPE_FORMAT_B8G8R8A8_UNORM, 3, 0, PIPE_TEX_WRAP_CLAMP_TO_EDGE, NEAR,
+         SGX535_FS_RESULT_U8X4, .min_lod = 1.0f, .expand = true, .lod = true},
+        {PIPE_TEXTURE_2D, PIPE_FORMAT_B8G8R8A8_UNORM, 3, 0, PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         PIPE_TEX_MIPFILTER_LINEAR, SGX535_FS_RESULT_U8X4, .min_lod = 2.0f, .expand = true,
+         .lod = true},
+        /* one level is left, which every LOD reads */
+        {PIPE_TEXTURE_2D, PIPE_FORMAT_B8G8R8A8_UNORM, 3, 0, PIPE_TEX_WRAP_CLAMP_TO_EDGE, NEAR,
+         SGX535_FS_RESULT_U8X4, NULL, true, .min_lod = 3.0f},
         {PIPE_TEXTURE_2D, PIPE_FORMAT_B8G8R8A8_UNORM, 3, 0, PIPE_TEX_WRAP_CLAMP_TO_EDGE, NEAR,
          SGX535_FS_RESULT_U8X4, NULL, false, 0, .min_img = PIPE_TEX_FILTER_LINEAR,
          .mag_img = PIPE_TEX_FILTER_LINEAR, .bias = 0.5f, .min_lod = 0.25f, .max_lod = 0.25f,
@@ -4705,7 +4716,7 @@ static void vertex_views(int fd)
         screen.resource_destroy(&screen, r);
         CHECK(!live_bytes && !poulsback_resource_domain_destroy(domain));
     }
-    CHECK(taken == 46u && syncs == before_syncs && primes == before_primes);
+    CHECK(taken == 49u && syncs == before_syncs && primes == before_primes);
     printf("poulsback-private-mip: %u vertex unit captures as the fragment unit's, %zu refused\n",
            taken, ARRAY_SIZE(cases) - taken);
 }

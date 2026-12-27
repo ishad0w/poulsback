@@ -412,6 +412,70 @@ static void fractional_lod_caps(void)
     CHECK((w[0] >> 17 & 15u) == 1u && w[2] != BASE);
 }
 
+/* The level (its fraction under LINEAR mip filtering) that the unit reads at LOD by words W of a
+ * chain of LAST + 1 levels at BASE: it adds the bias, takes 0 for less and MIPMAPCLAMP for more,
+ * and counts from the words' first level. */
+static float unit_level(const struct sgx535_texture_layout *layout, const uint32_t w[3], float lod,
+                        uint32_t last)
+{
+    uint32_t first = 0;
+    while (first < last && BASE + sgx535_texture_offset(layout, 0, 0, first) != w[2])
+        first++;
+    float level = lod + ((float)(w[0] >> 21 & 63u) - 31.0f) / 8.0f;
+    level = fmaxf(level, 0.0f), level = fminf(level, (float)(w[0] >> 17 & 15u));
+    if (!(w[0] >> 9 & 1u))
+        level = level > 0.5f ? ceilf(level - 0.5f) : 0.0f;
+    return fminf((float)first + level, (float)last);
+}
+
+/* An explicit LOD reads GL's level (GL 2.1 3.8.8) under every whole LOD clamp, base and maximum
+ * level of a 32x32 chain, with biases past the field's ends: MIN_LOD's whole part moves the words'
+ * first level, so the word of such a read takes it off the bias, and is refused where the field has
+ * no such bias and more than one level is left. From MIN_LOD 1 on every read is a minified one. */
+static void explicit_words(void)
+{
+    static const struct texture chain = T2D(R8G8B8A8_UNORM, 32, 32, 5);
+    struct sgx535_texture_layout layout;
+    unsigned read = 0, refused = 0;
+    CHECK(sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D, chain.format, 32, 32, 1, 5,
+                                     false) == SGX535_TEXTURE_OK);
+    for (uint32_t base = 0; base < 6; base++)
+        for (uint32_t max_level = base; max_level < 6; max_level++)
+            for (uint32_t min = 0; min < 6; min++)
+                for (uint32_t max = min; max < 6; max++)
+                    for (int bias = -31; bias <= 31; bias++)
+                        for (unsigned linear = 0; linear < 2; linear++) {
+                            struct sgx535_texture_sampler s = S(EDGE, N, L, MIP(NEAREST));
+                            const struct sgx535_texture_view view = {
+                                base, base + max < max_level ? base + max : max_level, 0};
+                            const uint32_t left =
+                                base + min < view.last_level ? view.last_level - base - min : 0u;
+                            uint32_t w[3];
+                            s.min_lod = (float)min, s.lod_bias = (float)bias / 8.0f;
+                            s.mip_filter = linear ? SGX535_MIP_LINEAR : SGX535_MIP_NEAREST;
+                            CHECK(words_of(&chain, &s, &view, w) == SGX535_TEXTURE_OK);
+                            const uint32_t rebase = sgx535_texture_rebase(&layout, &s, &view);
+                            CHECK(rebase == (left ? min : 0u));
+                            const bool taken = sgx535_texture_word0_explicit(&w[0], rebase);
+                            CHECK(taken == (!left || bias - 8 * (int)min >= -31));
+                            CHECK((w[0] >> 10 & 3u) == 0u && (w[0] >> 12 & 3u) == (min ? 0u : 1u));
+                            refused += !taken;
+                            /* a quarter past the eighths, so that no level is a tie */
+                            for (int k = -12; taken && k <= 28; k++) {
+                                const float lod = (float)k / 4.0f + 1.0f / 32.0f;
+                                float want = fmaxf(lod + s.lod_bias, (float)min);
+                                want = fminf(want, (float)max);
+                                if (!linear)
+                                    want = want > 0.5f ? ceilf(want - 0.5f) : 0.0f;
+                                want = fminf((float)base + want, (float)max_level);
+                                CHECK(unit_level(&layout, w, lod, 5) == want);
+                                read++;
+                            }
+                        }
+    CHECK(read && refused);
+    printf("explicit words: %u reads, %u words refused\n", read, refused);
+}
+
 /* A 256x256 sRGB DXT1 chain under min NEAREST_MIPMAP_NEAREST, mag LINEAR
  * (the level chosen by the texture unit): level 0's magnifying words. */
 static void level0_words(void)
@@ -891,6 +955,7 @@ int main(void)
     padded_cube_words();
     lod_bounds();
     fractional_lod_caps();
+    explicit_words();
     level0_words();
     stride_level_words();
     check_vectors(u8_cases, sizeof(u8_cases) / sizeof(u8_cases[0]));

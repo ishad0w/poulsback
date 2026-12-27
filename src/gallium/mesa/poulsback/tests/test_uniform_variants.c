@@ -13,7 +13,8 @@
  * read that the backend takes only without the condition around it; a select. A program's first
  * value has its variant at first sight. A later one has it then for the first two programs, which
  * need it, and in its second frame for the select. Then what the budget allows over many frames,
- * and what counts as one frame.
+ * programs that are refused at their creation and draw by variants alone, and what counts as one
+ * frame.
  *
  * usage: poulsback-uniform-variants */
 #include "test_captable.h"
@@ -24,6 +25,7 @@
 #include "pipe/p_screen.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 static const char *title = "setup";
 #define CHECK(x)                                                                                   \
@@ -38,6 +40,9 @@ static const char *title = "setup";
 /* since the last count_reset */
 static struct {
     unsigned folds, twins, generic, skipped, cut;
+    unsigned refused; /* programs, for good */
+    unsigned made;    /* programs and variants tried */
+    const char *skip; /* why the last skipped draw was */
 } count;
 void __real_poulsback_metrics_compiled(enum poulsback_metrics_compile);
 void __wrap_poulsback_metrics_compiled(enum poulsback_metrics_compile);
@@ -57,7 +62,12 @@ void __real_poulsback_metrics_skipped(enum poulsback_metrics_skip, const char *)
 void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip, const char *);
 void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const char *why)
 {
-    count.skipped++;
+    if (what == POULSBACK_METRICS_PROGRAM)
+        count.refused++;
+    else {
+        count.skipped++;
+        count.skip = why;
+    }
     __real_poulsback_metrics_skipped(what, why);
 }
 /* a draw whose loop the budget cuts */
@@ -69,15 +79,16 @@ void __wrap_poulsback_metrics_loop_truncated(const char *name)
     __real_poulsback_metrics_loop_truncated(name);
 }
 /* the next program or variant is refused as it is made */
-static bool refuse;
+static const char *refuse;
 struct poulsback_fragment *__real_poulsback_fragment_create(const nir_shader *, const char **);
 struct poulsback_fragment *__wrap_poulsback_fragment_create(const nir_shader *, const char **);
 struct poulsback_fragment *__wrap_poulsback_fragment_create(const nir_shader *nir, const char **why)
 {
+    count.made++;
     if (!refuse)
         return __real_poulsback_fragment_create(nir, why);
-    refuse = false;
-    *why = "the test";
+    *why = refuse;
+    refuse = NULL;
     return NULL;
 }
 struct poulsback_fragment *
@@ -163,6 +174,56 @@ static const char reads_unless[] =
     "    gl_FragColor = c;\n"
     "}\n";
 
+/* Refused as they are created, as their values are not known then: a derivative in a loop that each
+ * pixel leaves by itself, which must unroll; a search of an array by pixel, behind a per-pixel
+ * condition; and one that no value saves. The first two stay loops for MANY_ROUNDS. */
+enum { MANY_ROUNDS = 100000 };
+#define SLOPES(rounds)                                                                             \
+    "void main() {\n"                                                                              \
+    "    float c = 0.0;\n"                                                                         \
+    "    for (int i = 0; i < " rounds "; i++) {\n"                                                 \
+    "        float t = at.x * float(i + 1) - 0.5;\n"                                               \
+    "        if (t > at.y + 8.0) break;\n"                                                         \
+    "        c += smoothstep(-fwidth(t), fwidth(t), t);\n"                                         \
+    "    }\n"                                                                                      \
+    "    gl_FragColor = vec4(c);\n"                                                                \
+    "}\n"
+static const char slopes[] = "#version 120\n"
+                             "uniform int value; varying vec4 at;\n" SLOPES("value");
+/* The rounds come of an int and a bool: with one of them alone no value is known. */
+static const char switched_slopes[] =
+    "#version 120\n"
+    "uniform int value; uniform bool more; varying vec4 at;\n" SLOPES("(more ? value + 4 : value)");
+static const char search[] =
+    "#version 120\n"
+    "uniform int value; uniform float stop[40]; varying vec4 at;\n"
+    "void main() {\n"
+    "    if (at.y < stop[0]) { gl_FragColor = vec4(stop[1]); return; }\n"
+    "    int i;\n"
+    "    for (i = 1; i < value; i++) if (at.x < stop[i]) break;\n"
+    "    gl_FragColor = vec4((at.x - stop[i - 1]) / (stop[i] - stop[i - 1]));\n"
+    "}\n";
+/* The same with a gradient's transform ahead of the search: more floats in conditions than a
+ * program has candidates. */
+static const char placed_search[] =
+    "#version 120\n"
+    "uniform int value; uniform float stop[40]; uniform mat3 place; uniform vec4 low;\n"
+    "varying vec4 at;\n"
+    "void main() {\n"
+    "    vec3 p = place * vec3(at.xy, 1.0);\n"
+    "    if (p.x < low.x || p.y < low.y || p.z < low.z) { gl_FragColor = low; return; }\n"
+    "    int i;\n"
+    "    for (i = 1; i < value; i++) if (p.x < stop[i]) break;\n"
+    "    gl_FragColor = vec4((p.x - stop[i - 1]) / (stop[i] - stop[i - 1]));\n"
+    "}\n";
+static const char cut_slopes[] = "#version 120\n"
+                                 "uniform int value; varying vec4 at;\n"
+                                 "void main() {\n"
+                                 "    if (at.x > 0.5) discard;\n"
+                                 "    vec4 c = dFdx(at);\n"
+                                 "    gl_FragColor = value == 3 ? c : c.wzyx;\n"
+                                 "}\n";
+
 static GLuint shader(GLenum stage, const char *text)
 {
     const GLuint name = GL(CreateShader)(stage);
@@ -173,16 +234,20 @@ static GLuint shader(GLenum stage, const char *text)
     CHECK(ok);
     return name;
 }
-static GLuint program(const char *fragment)
+static GLuint linked(const char *vertices, const char *fragment)
 {
     const GLuint name = GL(CreateProgram)();
     GLint ok = 0;
-    GL(AttachShader)(name, shader(GL_VERTEX_SHADER, vertex));
+    GL(AttachShader)(name, shader(GL_VERTEX_SHADER, vertices));
     GL(AttachShader)(name, shader(GL_FRAGMENT_SHADER, fragment));
     GL(LinkProgram)(name);
     GL(GetProgramiv)(name, GL_LINK_STATUS, &ok);
     CHECK(ok);
     return name;
+}
+static GLuint program(const char *fragment)
+{
+    return linked(vertex, fragment);
 }
 /* A WIDTH x HEIGHT image, new, bound to UNIT: with its levels and repeated, or linear and clamped. */
 static void image(GLenum unit, GLsizei width, GLsizei height, bool levels)
@@ -429,7 +494,7 @@ static void first_value_refused(void)
         const GLuint name = program(chosen);
         GL(Finish)();
         count_reset();
-        refuse = true;
+        refuse = "the test";
         for (unsigned frame = 0; frame < 5; frame++) {
             frame_begin(place);
             if (frame)
@@ -450,6 +515,23 @@ static void first_value_refused(void)
         expect(place_name[place], 2, 0, 6, 0);
         end(st);
     }
+}
+/* A value whose variant fails for want of memory is tried again, and has it then: the refused
+ * program's value, which nothing else draws. */
+static void variant_without_memory(void)
+{
+    struct st_context *st = begin(NULL);
+    const GLuint name = program(slopes);
+    GL(Finish)();
+    count_reset();
+    refuse = "memory";
+    draw_value(name, 2);
+    CHECK(!refuse);
+    draw_value(name, 2);
+    draw_value(name, 2);
+    GL(Flush)();
+    expect("refused program", 2, 0, 1, 1);
+    end(st);
 }
 /* In each frame DECOYS values that never come again, each followed by the same steady one: the
  * program's first value gets a variant, and then only the steady one, in the second frame. With
@@ -587,6 +669,319 @@ static void value_before_twin(void)
     expect("the first draw", 4, 0, 0, 0);
     end(st);
 }
+/* A program refused at its creation draws by its values' variants alone. All values of its first
+ * frame have theirs there, as nothing else draws them. Then only the uniform changes, no other
+ * state: a value that a variant draws and one that none can follow each other in both orders, and
+ * each draw goes by its own value. The refused one compiles once. */
+static void refused_program(const char *text)
+{
+    static const GLint order[2][6] = {{4, MANY_ROUNDS, 4, MANY_ROUNDS, MANY_ROUNDS, 4},
+                                      {MANY_ROUNDS, 4, MANY_ROUNDS, 4, 4, MANY_ROUNDS}};
+    for (enum place place = 0; place < PLACES; place++) {
+        struct st_context *st = begin(NULL);
+        const GLuint three = program(text);
+        GL(Finish)();
+        count_reset();
+        frame_begin(place);
+        for (GLint value = 3; value < 6; value++)
+            draw_value(three, value);
+        GL(Flush)();
+        expect(place_name[place], 3, 0, 0, 0);
+        for (unsigned way = 0; way < 2; way++)
+            for (unsigned flush = 0; flush < 2; flush++) {
+                const GLuint name = program(text);
+                GL(Finish)();
+                frame_begin(place);
+                GL(UseProgram)(name);
+                unsigned skips = 0;
+                count_reset();
+                for (unsigned k = 0; k < ARRAY_SIZE(order[0]); k++) {
+                    GL(Uniform1i)(GL(GetUniformLocation)(name, "value"), order[way][k]);
+                    draw();
+                    if (flush)
+                        GL(Flush)();
+                    skips += order[way][k] == MANY_ROUNDS;
+                    if (count.skipped != skips) {
+                        printf("FAILED: %s, %s: %u of %u draws skipped after value %d\n", title,
+                               place_name[place], count.skipped, skips, order[way][k]);
+                        failed++;
+                    }
+                }
+                GL(Flush)();
+                expect(way ? "refused, then drawn" : "drawn, then refused", 2, 0, 3, 3);
+            }
+        end(st);
+    }
+}
+/* The variants go by the int and the bool together: as many pairs as a refused program keeps
+ * variants all draw in every frame, and each compiles once. */
+static void value_pairs(void)
+{
+    for (enum place place = 0; place < PLACES; place++) {
+        struct st_context *st = begin(NULL);
+        const GLuint name = program(switched_slopes);
+        GL(Finish)();
+        count_reset();
+        for (unsigned frame = 0; frame < 4; frame++) {
+            frame_begin(place);
+            GL(UseProgram)(name);
+            for (unsigned k = 0; k < POULSBACK_FOLD_SLOTS_REFUSED; k++) {
+                GL(Uniform1i)(GL(GetUniformLocation)(name, "more"), k & 1u);
+                draw_value(name, 2 + (GLint)(k >> 1));
+            }
+            GL(Flush)();
+        }
+        expect(place_name[place], POULSBACK_FOLD_SLOTS_REFUSED, 0, 0, 0);
+        end(st);
+    }
+}
+/* Draws in a corner only: an unrolled loop over the whole target takes a job, and so a frame of the
+ * context, for a few draws. */
+static void small_draws(void)
+{
+    GL(Enable)(GL_SCISSOR_TEST);
+    GL(Scissor)(0, 0, 16, 16);
+}
+/* One value more than a refused program keeps variants, all in every frame: the budget is spent on
+ * them within the first two frames, and from then on one draw a frame is skipped. A refilled
+ * compile gives the skipped value a place, which the next one in the frame's order loses: only
+ * where that is the first one, which has drawn by then, is no draw of the frame skipped. */
+static void one_value_more(void)
+{
+    enum { VALUES = POULSBACK_FOLD_SLOTS_REFUSED + 1u, MORE_FRAMES = 640 };
+    struct st_context *st = begin(NULL);
+    const GLuint name = program(slopes);
+    small_draws();
+    GL(Finish)();
+    count_reset();
+    for (unsigned frame = 0; frame < MORE_FRAMES; frame++) {
+        const unsigned skipped = count.skipped;
+        for (unsigned k = 0; k < VALUES; k++)
+            draw_value(name, 2 + (GLint)k);
+        GL(Flush)();
+        if (count.skipped - skipped > 1u) {
+            printf("FAILED: %s: %u draws skipped in frame %u\n", title, count.skipped - skipped,
+                   frame + 1u);
+            failed++;
+        }
+    }
+    expect("640 frames", 16 + (MORE_FRAMES - 1) / 64, 0, MORE_FRAMES - 2, MORE_FRAMES - 2);
+    end(st);
+}
+/* The refused programs of a context share the compiles of a frame, beside the first of each: of 30
+ * new values in one frame 10 and 16 have their variants there and the others in the next, from
+ * which on all draw. */
+static void shared_frame(void)
+{
+    enum { PROGRAMS = 10, VALUES = 3 };
+    struct st_context *st = begin(NULL);
+    GLuint name[PROGRAMS];
+    for (unsigned k = 0; k < PROGRAMS; k++)
+        name[k] = program(slopes);
+    small_draws();
+    GL(Finish)();
+    for (unsigned frame = 0; frame < 3; frame++) {
+        static const unsigned compiles[3] = {26, 4, 0};
+        static const char *const what[3] = {"the first frame", "the second", "the third"};
+        count_reset();
+        for (unsigned k = 0; k < PROGRAMS; k++)
+            for (GLint value = 0; value < VALUES; value++)
+                draw_value(name[k], 2 + value);
+        GL(Flush)();
+        const unsigned skipped = frame ? 0 : PROGRAMS * VALUES - compiles[0];
+        expect(what[frame], compiles[frame], 0, skipped, skipped);
+    }
+    end(st);
+}
+/* A program that no value saves: a value compiles once, however often it draws, and new ones as
+ * the budget has it. Of many in one frame the first compiles and four more, as each of these counts
+ * as four. Without a value to fold nothing compiles. */
+static const char no_value[] =
+    "#version 120\n"
+    "varying vec4 at;\n"
+    "void main() { if (at.x > 0.5) discard; gl_FragColor = dFdx(at); }\n";
+static void refused_for_good(void)
+{
+    over_frames("one value", cut_slopes, 1, 1, 1, false, 1, 1, FRAMES, FRAMES);
+    over_frames("a new value each", cut_slopes, 1, 0, 1, false, 16, 31, FRAMES, FRAMES);
+    struct st_context *st = begin(NULL);
+    const GLuint name = program(cut_slopes), none = program(no_value);
+    GL(Finish)();
+    count_reset();
+    for (GLint value = 0; value < 100; value++)
+        draw_value(name, 10 + value);
+    GL(Flush)();
+    expect("100 values in one frame", 5, 0, 100, 100);
+    count_reset();
+    GL(UseProgram)(none);
+    for (unsigned k = 0; k < 100; k++)
+        draw();
+    GL(Flush)();
+    expect("no value", 0, 0, 0, 100);
+    end(st);
+}
+/* What the driver writes to stderr from log_begin() to log_end(). */
+static char log_text[16384];
+static FILE *log_file;
+static int log_console;
+static void log_begin(void)
+{
+    log_file = tmpfile();
+    log_console = dup(STDERR_FILENO);
+    CHECK(log_file && log_console >= 0 && dup2(fileno(log_file), STDERR_FILENO) >= 0);
+}
+static void log_end(void)
+{
+    CHECK(dup2(log_console, STDERR_FILENO) >= 0 && !close(log_console));
+    rewind(log_file);
+    log_text[fread(log_text, 1, sizeof(log_text) - 1u, log_file)] = 0;
+    fclose(log_file);
+}
+/* The programs refused for good that TEXT's link counts, and whether it writes the refusal's line
+ * to the log. */
+static unsigned link_refused(const char *text, bool *line)
+{
+    log_begin();
+    count_reset();
+    (void)program(text);
+    log_end();
+    *line = strstr(log_text, "poulsback: fragment program refused: derivatives\n") != NULL;
+    return count.refused;
+}
+/* A refusal is named and counted at the link where no value can change it, and only there. */
+static void refusal_named(void)
+{
+    struct st_context *st = begin(NULL);
+    bool line;
+    const unsigned none = link_refused(no_value, &line);
+    if (none != 1 || !line) {
+        printf("FAILED: %s: without a value %u refusals counted, %s line\n", title, none,
+               line ? "a" : "no");
+        failed++;
+    }
+    const unsigned some = link_refused(slopes, &line);
+    if (some || line) {
+        printf("FAILED: %s: with a value %u refusals counted, %s line\n", title, some,
+               line ? "a" : "no");
+        failed++;
+    }
+    end(st);
+}
+/* A state that the variant's own program refuses names that reason, not the one of the program's
+ * creation. The variant stays, and draws again without the state. */
+static void refused_by_state(void)
+{
+    struct st_context *st = begin(NULL);
+    const GLuint name = program(slopes);
+    GL(Finish)();
+    count_reset();
+    draw_value(name, 4);
+    GL(Enable)(GL_ALPHA_TEST);
+    GL(AlphaFunc)(GL_GREATER, 0.5f);
+    for (unsigned k = 0; k < 3; k++)
+        draw_value(name, 4);
+    if (!count.skip || strcmp(count.skip, "derivatives require a supported target")) {
+        printf("FAILED: %s: skipped for \"%s\"\n", title, count.skip ? count.skip : "nothing");
+        failed++;
+    }
+    GL(Disable)(GL_ALPHA_TEST);
+    draw_value(name, 4);
+    GL(Flush)();
+    expect("an alpha test", 1, 0, 0, 3);
+    end(st);
+}
+/* Two reasons in turn, the program's own for a value that nothing draws and a variant's under an
+ * alpha test: each has one line for each program, however many frames repeat them. */
+static void reasons_in_turn(void)
+{
+    enum { PROGRAMS = 2, ROUNDS = 50 };
+    static const char line[] = "poulsback: draw skipped: ";
+    struct st_context *st = begin(NULL);
+    const GLuint name[PROGRAMS] = {program(slopes), program(slopes)};
+    GL(Finish)();
+    GL(Enable)(GL_ALPHA_TEST);
+    GL(AlphaFunc)(GL_GREATER, 0.5f);
+    count_reset();
+    log_begin();
+    for (unsigned frame = 0; frame < ROUNDS; frame++) {
+        for (unsigned k = 0; k < PROGRAMS; k++) {
+            draw_value(name[k], 4);
+            draw_value(name[k], MANY_ROUNDS);
+        }
+        GL(Flush)();
+    }
+    log_end();
+    unsigned lines = 0;
+    for (const char *at = log_text; (at = strstr(at, line)); at += sizeof(line) - 1u)
+        lines++;
+    if (lines != 2u * PROGRAMS) {
+        printf("FAILED: %s: %u lines for %u reasons\n", title, lines, 2u * PROGRAMS);
+        failed++;
+    }
+    expect("50 frames", 2u * PROGRAMS, 0, ROUNDS * PROGRAMS, 2u * ROUNDS * PROGRAMS);
+    end(st);
+}
+static void none_made(const char *what)
+{
+    if (count.made) {
+        printf("FAILED: %s: %u programs made for %s\n", title, count.made, what);
+        failed++;
+    }
+}
+/* Under a polygon stipple, or as point sprites whatever the units, a refused program compiles
+ * nothing: neither form knows the values. */
+static void refused_unfolded(void)
+{
+    static const char units[] = "#version 120\n"
+                                "varying vec4 at;\n"
+                                "void main() {\n"
+                                "    gl_Position = gl_Vertex; at = gl_MultiTexCoord0;\n"
+                                "    gl_TexCoord[0] = at; gl_TexCoord[1] = at.wzyx;\n"
+                                "}\n",
+                      both[] = "#version 120\n"
+                               "uniform int value; uniform float stop[40]; varying vec4 at;\n"
+                               "void main() {\n"
+                               "    vec2 p = gl_TexCoord[0].xy + gl_TexCoord[1].yx;\n"
+                               "    if (at.y < stop[0]) { gl_FragColor = vec4(stop[1]); return; }\n"
+                               "    int i;\n"
+                               "    for (i = 1; i < value; i++) if (p.x < stop[i]) break;\n"
+                               "    gl_FragColor = vec4(p.y - stop[i - 1]);\n"
+                               "}\n";
+    GLubyte pattern[128];
+    memset(pattern, 0x55, sizeof(pattern));
+    struct st_context *st = begin(NULL);
+    const GLuint name = linked(units, both);
+    GL(Finish)();
+    count_reset();
+    draw_value(name, 4);
+    expect("a plain draw", 1, 0, 0, 0);
+    count_reset();
+    GL(PolygonStipple)(pattern);
+    GL(Enable)(GL_POLYGON_STIPPLE);
+    for (unsigned k = 0; k < 10; k++)
+        draw();
+    GL(Disable)(GL_POLYGON_STIPPLE);
+    expect("a polygon stipple", 0, 0, 0, 10);
+    none_made("the stipple");
+    count_reset();
+    GL(Enable)(GL_POINT_SPRITE);
+    for (unsigned k = 0; k < 10; k++) {
+        for (unsigned unit = 0; unit < 2; unit++) {
+            GL(ActiveTexture)(GL_TEXTURE0 + unit);
+            GL(TexEnvi)(GL_POINT_SPRITE, GL_COORD_REPLACE, unit == k % 2u);
+        }
+        GL(DrawArrays)(GL_POINTS, 0, 3);
+    }
+    GL(Disable)(GL_POINT_SPRITE);
+    expect("point sprites, two units in turn", 0, 0, 0, 10);
+    none_made("the sprites");
+    GL(ActiveTexture)(GL_TEXTURE0);
+    count_reset();
+    draw_value(name, 4);
+    GL(Flush)();
+    expect("a plain draw after them", 0, 0, 0, 0);
+    end(st);
+}
 /* What moves the context's count of frames: each frame it opens, once. */
 static void counted(void)
 {
@@ -678,6 +1073,8 @@ int main(void)
     loop_after_first_value();
     title = "a first value whose variant is refused";
     first_value_refused();
+    title = "a variant without memory";
+    variant_without_memory();
     title = "1000 frames";
     over_frames("a new value each", chosen, 1, 0, 1, false, 1, 1, 999, 0);
     over_frames("a new value each, every other time after another draw", chosen, 1, 0, 1, true, 1,
@@ -702,6 +1099,28 @@ int main(void)
     decoys("twice as many as notes", 2u * POULSBACK_FOLD_NOTES, true);
     among_decoys();
     among_many();
+    title = "a derivative in a loop, refused at its creation";
+    refused_program(slopes);
+    title = "a search by pixel, refused at its creation";
+    refused_program(search);
+    title = "a search behind many float conditions, refused at its creation";
+    refused_program(placed_search);
+    title = "a program that no value saves";
+    refused_for_good();
+    title = "an int and a bool, refused at its creation";
+    value_pairs();
+    title = "a program refused at its creation, one value more than it keeps";
+    one_value_more();
+    title = "ten programs refused at their creation, three values each";
+    shared_frame();
+    title = "the refusal of a program at its link";
+    refusal_named();
+    title = "a variant of a refused program in a state it does not draw";
+    refused_by_state();
+    title = "two reasons of a refused program in turn";
+    reasons_in_turn();
+    title = "a refused program in a form that is not folded";
+    refused_unfolded();
     title = "what counts as a frame";
     counted();
     title = "a second context of the share group";

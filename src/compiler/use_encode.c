@@ -501,6 +501,11 @@ enum sgx535_use_status sgx535_use_encode(const struct sgx535_use_instruction *in
     return status;
 }
 
+bool sgx535_use_tests_p0(const uint32_t w[2])
+{
+    return w[1] >> 27 == OP_TEST && !(w[1] >> 2 & 3u);
+}
+
 enum sgx535_use_status sgx535_use_append(uint32_t *words, uint32_t *count, uint32_t capacity,
                                          const struct sgx535_use_instruction *in)
 {

@@ -14,7 +14,7 @@ void poulsback_nir_screen_init(struct pipe_screen *);
  * fragment compiler decides that. Finalizing twice is harmless. */
 void poulsback_nir_finalize_fragment(struct nir_shader *);
 /* Gallium's utility shaders come as TGSI: their NIR as st leaves a GLSL shader's, noperspective as
- * smooth (w is 1), finalized. NULL without tokens or memory. */
+ * smooth (w is 1), finalized, marked internal. NULL without tokens or memory. */
 struct nir_shader *poulsback_nir_from_tgsi(const void *tokens, struct pipe_screen *);
 /* The lowest sampler unit below UNITS that the program does not read, for GL_POLYGON_STIPPLE's
  * pattern (docs/internals/mesa/draw-state.md#polygon-stipple); UNITS when it reads them all. */

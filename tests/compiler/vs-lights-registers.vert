@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 // Eight vectors computed before a loop and read after it, the loop's end and its term from two
-// uniform arrays at the counter: near the 48 temporaries a program has.
+// uniform arrays at the counter: near the 48 temporaries a link ordinarily takes.
 // vertex-instructions-at-most 252
 uniform vec4 light_kind[8];
 uniform vec4 light_color[8];

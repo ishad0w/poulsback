@@ -80,6 +80,8 @@ the edge that should be hidden is drawn and its neighbour is not. Other planes a
 two edges cut were not measured. The clip happens on the GPU after the vertex program, so the driver
 cannot detect it.
 
+An occlusion query also counts the pixels that a fragment program discards.
+
 A GLSL program fails its link only for a resource limit: more instructions, uniform words, varyings
 or vertex outputs than the GPU has, more constants or temporaries in a vertex program, more values
 carried across branches and loops in a fragment program, or no memory. The other temporaries of a
@@ -100,22 +102,33 @@ never drawn differently. The table has the common cases; the guide lists every r
 | --- | --- |
 | `GL_LINE_STIPPLE` | Every line, and polygons in polygon mode `GL_LINE`. |
 | Polygon mode `GL_LINE` or `GL_POINT` | With polygon stipple or user clip planes. `GL_LINE` also with edge flags given per vertex on strips and fans. `GL_POINT` also with edge flags given per vertex, with a point size written by the program, with point sprite coordinates, and on `GL_POLYGON` primitives. |
-| Different polygon modes for front and back faces, neither culled | With a stencil test, with `glFrontFace(GL_CW)`, into a framebuffer object, or with edge flags given per vertex. `GL_FILL` beside `GL_LINE` also with polygon offset on for both modes (it draws with the offset on for one of them), and on `GL_POLYGON` primitives unless the offset is on for exactly one. `GL_POINT` beside another mode also with polygon offset on for either mode or for `GL_FILL`, with a point size or line width other than 1, and on strips, fans and `GL_POLYGON` primitives. |
+| Different polygon modes for front and back faces, neither culled | With a stencil test, with `glFrontFace(GL_CW)`, into a framebuffer object, or with edge flags given per vertex. `GL_FILL` beside `GL_LINE` also on `GL_POLYGON` primitives unless polygon offset is on for either. `GL_POINT` beside another mode also with polygon offset on for either mode or for `GL_FILL`, with a point size or line width other than 1, and on strips, fans and `GL_POLYGON` primitives. |
 | Textures in a vertex shader | Every read of a rectangle texture, except at a constant coordinate of zero; sRGB cube maps and 3D textures under a linear filter; sRGB 1D and 2D textures with seven or more mipmap levels (a side of 64 or more; fewer in a longer program) under `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR`; mipmapped 1D and 2D textures with a side that is not a power of two, under most mipmap filters other than `GL_NEAREST_MIPMAP_NEAREST`; and most reads that [a fragment shader is refused](#texture-forms-not-supported-yet). |
 
-A program that takes derivatives (`dFdx`, `dFdy`, `fwidth`) draws filled triangles, also with
-blending, a depth test or a stencil test that writes nothing. Its draws are skipped and named for
-points, lines and polygon mode `GL_LINE` or `GL_POINT`, with an alpha test, a logic op, a partial
-colour mask or a stencil that writes, and on a target other than 32-bit BGRA or BGRX. The
+A program that takes derivatives (`dFdx`, `dFdy`, `fwidth`) is skipped and named with an alpha test
+or a stencil that writes, and on a target other than 32-bit BGRA or BGRX, 16-bit 565 and A8. The
 [compiler's guide](../internals/compiler/fragment.md#native-derivatives) lists what the program
 itself may hold.
 
-Under glamor (Xorg's modesetting driver and Xwayland), gradients with more than six colour stops are
+Under glamor (Xorg's modesetting driver and Xwayland), gradients with more than 15 colour stops are
 not drawn: the program links, but its draws are skipped and named (indexed uniform in a branch
-condition).
+condition). Those with 7 to 15 draw by a variant for their number of stops, their direction and
+their repeat.
 
-The same happens to a fragment program that indexes an array of samplers with a uniform: its draws
-are skipped and named (`texture source`). A constant index draws.
+Such a variant is made when its combination of values is first drawn, within a
+[budget](../internals/mesa/draw-state.md#programs-refused-at-their-creation), and a draw that comes
+when the budget is spent is skipped. An application that draws every frame shows the picture later;
+one that draws it once only never does:
+
+- More than 16 new combinations in one frame, in all programs of this kind together and beside the
+  first of each: those after the 16th are missing in that frame. One that cannot be drawn at all
+  counts as four.
+- More than eight combinations of one program that come back in turn, in one frame or over several:
+  after 16 compiles the program has one more every 64 frames, and until then draws only the eight
+  that it keeps.
+
+A fragment program that indexes an array of samplers with a uniform is skipped and named as well
+(`texture source`). A constant index draws, and so does the counter of a loop to a uniform bound.
 
 An application that links a GLSL program after `glTransformFeedbackVaryings`, although the driver
 does not offer transform feedback, loses its GL context for good: the link succeeds, but nothing is
@@ -126,9 +139,10 @@ it are skipped. The same holds for a 32-bit RGB one of up to 2048 pixels a side 
 longer than its width needs (padded to 32 pixels)
 ([plain 2D images](../internals/mesa/resources.md#plain-2d-images)).
 
-KDE Plasma's pie charts (KQuickCharts) take a derivative inside a loop, which the GPU path does not
-run: the ring that counts down at a notification's close button and the pies of the system monitor
-are not drawn (`derivatives`). The rest of the desktop is.
+KDE Plasma's pie charts (KQuickCharts) run a loop over their segments. With a viewport of 1024 x 600
+pixels, pies of up to 28 segments draw whole, and a smaller viewport allows more. A pie with more
+passes its [loop cap](#loop-caps): the segments left over are missing. A pie costs about 105
+instructions a pixel for each segment up to 16, about 153 beyond.
 
 A browser that clips a moving layer to boxes with round corners runs about 200 instructions a pixel
 for each box around the layer, in the variant made for that number of boxes. With one box such a
@@ -154,6 +168,12 @@ program links (or, as an ARB program, loads), and then:
 
 - its draws with such a texture are skipped for their temporaries;
 - its draws whose textures the unit reads directly run.
+
+A vertex program has no spill. With more than 64 live scalar temporaries (fewer in one with loops) it
+does not link. If it reads a texture, or if only the values of its varyings pass the limit, it links,
+but its draws are skipped, each named in the log. So are draws with fixed-function lighting of both
+sides by more lights than fit: how many do depends on the kinds of the lights, on the specular
+exponent and on `GL_COLOR_MATERIAL`.
 
 A fragment program with derivatives (`dFdx`, `dFdy`, `fwidth`), or with branches or loops on
 per-pixel values that the compiler does not turn into selects, never takes the spill: past the
@@ -192,6 +212,31 @@ one stderr line naming the program.
 - When the cap ends a vertex program's loop, a value read behind it can be undefined or of another
   round. Not repaired yet; a fragment program's loop leaves with the values of whole rounds, but for
   the gap named in [counting rounds](../internals/compiler/index.md#counting-rounds).
+
+## Polygon offset
+
+`glPolygonOffset` moves a surface in depth, so that decals and shadows show on the wall they lie on.
+The numbers do not count as OpenGL has them:
+
+- The factor is a whole number from −16 to 15; its fraction is dropped: 1.5 is 1, and 0.5 is 0.
+- Units from −16 to 15 also count without their fraction. On a surface with the same depth everywhere
+  each is 256 steps of a 24-bit depth buffer at depths from 0.5, and half as many each time the depth
+  halves below that.
+- A unit past that range is one step of the depth buffer more. On a slanted surface the units inside
+  the range do not move every pixel alike, so there a few pixels can move less with more units. With a
+  24-bit depth buffer two offsets past the range need about 10 units between them to be told apart in
+  every pixel of surfaces with the same corners. Measured on GMA 500 and GMA 600, where only a steep
+  surface needed as many; no calculation guarantees the number. One unit of a 16-bit depth buffer is
+  256 of those steps.
+- An offset reaches farther than its units say, so that a decal can show through an object close
+  before it: −600 moves a surface at depths from 0.5 by 4680 steps, not by 600.
+- Units without a factor do not hold in every pixel of a steep surface if what lies on it has corners
+  of its own, as a decal smaller than its wall. With a factor of 1 every pixel measured was right, on
+  the same two.
+- The near plane gives a surface that reaches through it new corners at depth 0. The hardware cuts
+  their moved depth to 0, so towards that cut an offset loses the units past −16.
+- A surface at depth 1 that an offset moves away is compared as lying past 1, where OpenGL cuts it to
+  1: against a depth of 1, `GL_LEQUAL` and `GL_EQUAL` do not draw it, and `GL_GREATER` does.
 
 ## Isolation between clients
 
@@ -418,6 +463,8 @@ In this table the first row that fits a texture counts. "Equal filters" means `G
 `GL_LINEAR` for both minification and magnification, without a mipmap filter; "different filters"
 means that one of the two is linear and the other nearest. The last column is for fragment shaders
 that read without a LOD or bias argument, and for GL's default base level, LOD range and LOD bias.
+The largest LOD bias (`GL_MAX_TEXTURE_LOD_BIAS`) is 3.875 levels up or down; a larger one counts as
+that.
 How each kind is read:
 [wrap modes and filtering](../internals/mesa/resources.md#wrap-modes-and-filtering).
 

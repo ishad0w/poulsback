@@ -52,24 +52,44 @@ static uint32_t lod_clamp(const struct sgx535_texture_layout *layout,
     return last == layout->levels - 1u ? layout->levels - first : last - first;
 }
 
+/* MIN_LOD's whole part, bounded before the conversion (a float past the integer's range is
+ * undefined) and before a sum can wrap */
+static uint32_t whole_min_lod(const struct sgx535_texture_sampler *sampler)
+{
+    return sampler->min_lod >= (float)SGX535_TEXTURE_MAX_LEVELS ? SGX535_TEXTURE_MAX_LEVELS
+           : sampler->min_lod > 0.0f                            ? (uint32_t)sampler->min_lod
+                                                                : 0u;
+}
+
+static uint32_t last_level(const struct sgx535_texture_layout *layout,
+                           const struct sgx535_texture_view *view)
+{
+    return view->last_level < layout->levels ? view->last_level : layout->levels - 1u;
+}
+
+uint32_t sgx535_texture_rebase(const struct sgx535_texture_layout *layout,
+                               const struct sgx535_texture_sampler *sampler,
+                               const struct sgx535_texture_view *view)
+{
+    const uint32_t rebase = whole_min_lod(sampler);
+    return view->first_level + rebase < last_level(layout, view) ? rebase : 0u;
+}
+
 enum sgx535_texture_status sgx535_texture_words(const struct sgx535_texture_layout *layout,
                                                 const struct sgx535_texture_sampler *sampler,
                                                 const struct sgx535_texture_view *view,
                                                 uint32_t address, uint32_t words[3])
 {
-    uint32_t first, last, w, h, d, adjust, aniso = 0, modes = 0, size_bits, rebase, off;
+    uint32_t first, last, w, h, d, adjust, aniso = 0, modes = 0, size_bits, rebase, off, mag_filter;
     bool three_d;
     float eighths;
     int bias;
     if (!layout || !sampler || !view || !words || (address & 3u))
         return SGX535_TEXTURE_INVALID;
     three_d = layout->target == SGX535_TEXTURE_3D;
-    last = view->last_level < layout->levels ? view->last_level : layout->levels - 1u;
-    /* MIN_LOD's whole part, bounded before the conversion (a float past the integer's range is
-     * undefined) and before the sum can wrap; past the levels, the last level is the first */
-    rebase = sampler->min_lod >= (float)SGX535_TEXTURE_MAX_LEVELS ? SGX535_TEXTURE_MAX_LEVELS
-             : sampler->min_lod > 0.0f                            ? (uint32_t)sampler->min_lod
-                                                                  : 0u;
+    last = last_level(layout, view);
+    /* past the levels, the last level is the first */
+    rebase = whole_min_lod(sampler);
     first = view->first_level < SGX535_TEXTURE_MAX_LEVELS ? view->first_level + rebase
                                                           : view->first_level;
     if (view->first_level > last || view->plane >= layout->planes ||
@@ -89,6 +109,8 @@ enum sgx535_texture_status sgx535_texture_words(const struct sgx535_texture_layo
             return SGX535_TEXTURE_INVALID;
         modes |= (uint32_t)mode << (6u - 3u * axis);
     }
+    /* GL picks the filter by the clamped LOD: from a MIN_LOD of 1 on it is the minification's */
+    mag_filter = rebase ? sampler->min_filter : sampler->mag_filter;
     /* the bias in eighths, clamped to the field before the conversion (NaN: none) */
     eighths = sampler->lod_bias * 8.0f;
     eighths = eighths > 32.0f      ? 32.0f
@@ -101,7 +123,7 @@ enum sgx535_texture_status sgx535_texture_words(const struct sgx535_texture_layo
         aniso = log2_of(sampler->max_anisotropy);
     words[0] = (uint32_t)layout->chan_replicate << 30 | (uint32_t)(sampler->srgb != 0) << 27 |
                adjust << 21 | lod_clamp(layout, sampler, first, last) << 17 | aniso << 14 |
-               (uint32_t)(aniso && sampler->mag_filter ? 2u : sampler->mag_filter) << 12 |
+               (uint32_t)(aniso && mag_filter ? 2u : mag_filter) << 12 |
                (uint32_t)(aniso && sampler->min_filter ? 2u : sampler->min_filter) << 10 |
                (uint32_t)(sampler->mip_filter == SGX535_MIP_LINEAR) << 9 | modes;
     w = level_size(layout->width, first);

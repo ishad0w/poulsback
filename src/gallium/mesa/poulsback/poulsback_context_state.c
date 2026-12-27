@@ -6,6 +6,7 @@
 #include "poulsback_context_private.h"
 #include "poulsback_metrics.h"
 #include "poulsback_texture.h"
+#include "sgx535_fs_nir.h"
 #include "sgx535_texture_layout.h"
 #include "sgx535_texture_words.h"
 #include "nir_builder.h"
@@ -60,7 +61,7 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
         poulsback_fragment_destroy(s->u.fs.sprite);
         for (unsigned i = 0; i < 4u; i++)
             poulsback_fragment_destroy(s->u.fs.unproj[i].fragment);
-        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS; i++)
+        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS_REFUSED; i++)
             poulsback_fragment_destroy(s->u.fs.fold_slot[i].fragment);
         for (unsigned i = 0; i < 2u; i++)
             poulsback_fragment_destroy(s->u.fs.twin[i].fragment);
@@ -274,9 +275,16 @@ static void *create_fs(struct pipe_context *p, const struct pipe_shader_state *v
             return NULL;
         if (!s->u.fs.backend) {
             s->u.fs.refused = true;
-            poulsback_metrics_skipped(POULSBACK_METRICS_PROGRAM, refusal);
             snprintf(s->u.fs.refusal, sizeof(s->u.fs.refusal), "%s", refusal);
-            fprintf(stderr, "poulsback: fragment program refused: %s\n", refusal);
+            /* with its uniforms' values it may draw (docs/internals/mesa/draw-state.md
+             * #programs-refused-at-their-creation) */
+            s->u.fs.folds = (uint8_t)sgx535_fs_nir_fold_candidates(s->u.fs.nir, s->u.fs.fold);
+            if (s->u.fs.folds)
+                POULSBACK_TRACE("fs: refused before its uniforms are known: %s\n", refusal);
+            else {
+                poulsback_metrics_skipped(POULSBACK_METRICS_PROGRAM, refusal);
+                fprintf(stderr, "poulsback: fragment program refused: %s\n", refusal);
+            }
         } else {
             s->u.fs.proj_mask = poulsback_nir_proj_tex_mask(s->u.fs.nir);
             s->u.fs.folds = (uint8_t)poulsback_fragment_folds(s->u.fs.backend, s->u.fs.fold);
@@ -904,13 +912,25 @@ bool poulsback_context_damage(const struct poulsback_context *c, struct pipe_sci
             (((uint32_t)out->maxy + 15u) & ~15u) < c->fb.height ||
             (!c->fb.zsbuf.texture && (out->minx >= 16u || out->miny >= 16u)));
 }
-/* The MTE's words (Tx, Sx, Ty, Sy, Tz, Sz); NULL: the whole window, top-down, depth 0 to 1. A back
- * buffer whose damage can make a region gets them too, to name the draw's cover. */
-const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *c,
+/* The move of window depth for the UNITS of glPolygonOffset that ISPB's field cuts off
+ * (sgx535_isp_words). The field keeps all it reaches, 16 units of 256 depth steps: the viewport's
+ * move is lost at the corners that the near plane makes, as the hardware cuts their depth to 0.
+ * Past the field a unit is one step of the depth buffer. */
+#define OFFSET_STEP 0x1p-24f
+static float offset_rest(enum pipe_format depth, float units)
+{
+    const float rest = units - CLAMP(units, -16.0f, 15.0f);
+    return CLAMP(rest * (depth == PIPE_FORMAT_Z16_UNORM ? 0x1p-16f : OFFSET_STEP), -1.0f, 1.0f);
+}
+/* The MTE's words (Tx, Sx, Ty, Sy, Tz, Sz) of a draw whose polygon offset has UNITS (0: none);
+ * NULL: the whole window, top-down, depth 0 to 1. A back buffer whose damage can make a region gets
+ * them too, to name the draw's cover. */
+const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *c, float units,
                                                 uint32_t words[6])
 {
     struct pipe_scissor_state damage;
-    if (!poulsback_context_damage(c, &damage) && c->viewport.scale[1] < 0 &&
+    const float rest = offset_rest(c->fb.zsbuf.format, units);
+    if (rest == 0 && !poulsback_context_damage(c, &damage) && c->viewport.scale[1] < 0 &&
         c->viewport.scale[2] == .5f && c->viewport.translate[2] == .5f &&
         c->viewport.scale[0] == (float)c->fb.width / 2.0f &&
         c->viewport.translate[0] == (float)c->fb.width / 2.0f &&
@@ -921,6 +941,8 @@ const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *
         memcpy(&words[2 * i], &c->viewport.translate[i], 4);
         memcpy(&words[2 * i + 1], &c->viewport.scale[i], 4);
     }
+    const float depth = c->viewport.translate[2] + rest;
+    memcpy(&words[4], &depth, 4);
     return words;
 }
 static void viewport(struct pipe_context *p, unsigned start, unsigned n,

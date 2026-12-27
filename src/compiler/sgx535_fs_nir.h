@@ -46,6 +46,11 @@ struct sgx535_fs_nir {
 /* A load_uniform's base, offset and range are dwords, as the screen's packed_uniforms has st lay
  * them out. */
 enum sgx535_fs_status sgx535_fs_from_nir(const struct nir_shader *, struct sgx535_fs_nir *);
+/* sgx535_fs_fold_candidates of a program that sgx535_fs_from_nir or its caller refuses: the int and
+ * bool dwords whose values may give a variant that is not refused. Read from the program's IR, made
+ * in spite of its per-pixel flow and fetches, up to the first construct without a form. */
+uint32_t sgx535_fs_nir_fold_candidates(const struct nir_shader *,
+                                       struct sgx535_fs_fold[SGX535_FS_FOLDS]);
 /* Replaces the reads, at constant offsets, of the dwords FOLD names by what VALUE keys: a
  * bool (kind 2) true or false by VALUE being nonzero, an int (1) VALUE's bits, a float (0) +0.0
  * when VALUE is 1 and no change when it is 0. Exact only for a draw whose constant buffer holds
