@@ -693,7 +693,13 @@ Measured on GMA 500 for an opaque object, then a discarding or alpha-tested
 depth writer over it in the same tile, with and without blend, and with a logic
 op or colour mask: killed pixels keep the earlier object's colour and depth.
 
-The link does not clamp written depth to [0,1] before `depthf`.
+GL cuts a written depth to 0..1 before the depth test, and the ISP does not cut what `depthf` gives
+it: a depth past 1 is compared as it is and stored as the farthest one, a negative one loses its
+sign. So the body cuts the value (`cut_depth` in `src/compiler/fs_nir.c`): two instructions, or one
+where Mesa knows that it is not negative. A value that Mesa's range analysis finds in 0..1 needs
+none: a constant, the program's own clamp, a choice between such values. Nor does Mesa's own program
+(`info.internal`), which copies a texel of a depth texture. `gl_FragCoord.z` is cut, because a
+polygon offset can move it out of the range.
 
 Not measured: that a back face takes its own operations under two-sided stencil.
 

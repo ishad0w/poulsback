@@ -1413,14 +1413,13 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
     return true;
 }
 
-/* ISPB holds any finite factor and units, truncated and clamped to -16..15 (sgx535_isp_words), but
- * no offset clamp. Without offset_tri the values do nothing. */
-bool poulsback_fragment_offset_supported(const struct pipe_rasterizer_state *r, bool backend)
+/* ISPB takes any finite factor and units, truncated and clamped to -16..15 (sgx535_isp_words), and
+ * the draw's viewport the units past that (poulsback_context_draw_viewport); neither has an offset
+ * clamp. Without offset_tri the values do nothing. */
+bool poulsback_fragment_offset_supported(const struct pipe_rasterizer_state *r)
 {
-    if (!r->offset_tri)
-        return backend || (r->offset_units == 0 && r->offset_scale == 0 && r->offset_clamp == 0);
-    return backend && isfinite(r->offset_scale) && isfinite(r->offset_units) &&
-           r->offset_clamp == 0;
+    return !r->offset_tri ||
+           (isfinite(r->offset_scale) && isfinite(r->offset_units) && r->offset_clamp == 0);
 }
 bool poulsback_fragment_writes_stencil(const struct sgx535_isp_state *s)
 {

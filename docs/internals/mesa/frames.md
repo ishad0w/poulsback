@@ -742,8 +742,8 @@ which the context names with each draw:
 The use is whole after any of these:
 
 - a draw that names no cover (the load draw);
-- a GPU draw with the window's default viewport (it has no MTE words of its own, and a
-  smaller frame state would apply its own default instead);
+- a GPU draw without MTE viewport words of its own, as most under the window's default
+  viewport (a smaller frame state would apply its own default instead);
 - a whole-view clear, which the context marks: the frame carries it without a draw.
 
 The context also starts the record over where its frame starts, since the writer opens
@@ -861,7 +861,8 @@ buffer keeps them, so a frame part into it changes none there: its box is the dr
 within the bounds.
 
 While the bounds round up to a region smaller than the target, its draws carry MTE
-viewport words even under the window's default viewport, so that each names its cover.
+viewport words even under the window's default viewport, so that each names its cover (as a draw
+whose polygon offset units pass ISPB's field always does).
 A draw without a cover (the load draw, a CPU draw) still keeps the use whole. The
 region is the tiles the box rounds out to, under the conditions above.
 

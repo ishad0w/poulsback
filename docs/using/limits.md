@@ -100,7 +100,7 @@ never drawn differently. The table has the common cases; the guide lists every r
 | --- | --- |
 | `GL_LINE_STIPPLE` | Every line, and polygons in polygon mode `GL_LINE`. |
 | Polygon mode `GL_LINE` or `GL_POINT` | With polygon stipple or user clip planes. `GL_LINE` also with edge flags given per vertex on strips and fans. `GL_POINT` also with edge flags given per vertex, with a point size written by the program, with point sprite coordinates, and on `GL_POLYGON` primitives. |
-| Different polygon modes for front and back faces, neither culled | With a stencil test, with `glFrontFace(GL_CW)`, into a framebuffer object, or with edge flags given per vertex. `GL_FILL` beside `GL_LINE` also with polygon offset on for both modes (it draws with the offset on for one of them), and on `GL_POLYGON` primitives unless the offset is on for exactly one. `GL_POINT` beside another mode also with polygon offset on for either mode or for `GL_FILL`, with a point size or line width other than 1, and on strips, fans and `GL_POLYGON` primitives. |
+| Different polygon modes for front and back faces, neither culled | With a stencil test, with `glFrontFace(GL_CW)`, into a framebuffer object, or with edge flags given per vertex. `GL_FILL` beside `GL_LINE` also on `GL_POLYGON` primitives unless polygon offset is on for either. `GL_POINT` beside another mode also with polygon offset on for either mode or for `GL_FILL`, with a point size or line width other than 1, and on strips, fans and `GL_POLYGON` primitives. |
 | Textures in a vertex shader | Every read of a rectangle texture, except at a constant coordinate of zero; sRGB cube maps and 3D textures under a linear filter; sRGB 1D and 2D textures with seven or more mipmap levels (a side of 64 or more; fewer in a longer program) under `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR`; mipmapped 1D and 2D textures with a side that is not a power of two, under most mipmap filters other than `GL_NEAREST_MIPMAP_NEAREST`; and most reads that [a fragment shader is refused](#texture-forms-not-supported-yet). |
 
 A program that takes derivatives (`dFdx`, `dFdy`, `fwidth`) draws filled triangles, also with
@@ -192,6 +192,31 @@ one stderr line naming the program.
 - When the cap ends a vertex program's loop, a value read behind it can be undefined or of another
   round. Not repaired yet; a fragment program's loop leaves with the values of whole rounds, but for
   the gap named in [counting rounds](../internals/compiler/index.md#counting-rounds).
+
+## Polygon offset
+
+`glPolygonOffset` moves a surface in depth, so that decals and shadows show on the wall they lie on.
+The numbers do not count as OpenGL has them:
+
+- The factor is a whole number from −16 to 15; its fraction is dropped: 1.5 is 1, and 0.5 is 0.
+- Units from −16 to 15 also count without their fraction. On a surface with the same depth everywhere
+  each is 256 steps of a 24-bit depth buffer at depths from 0.5, and half as many each time the depth
+  halves below that.
+- A unit past that range is one step of the depth buffer more. On a slanted surface the units inside
+  the range do not move every pixel alike, so there a few pixels can move less with more units. With a
+  24-bit depth buffer two offsets past the range need about 10 units between them to be told apart in
+  every pixel of surfaces with the same corners. Measured on GMA 500 and GMA 600, where only a steep
+  surface needed as many; no calculation guarantees the number. One unit of a 16-bit depth buffer is
+  256 of those steps.
+- An offset reaches farther than its units say, so that a decal can show through an object close
+  before it: −600 moves a surface at depths from 0.5 by 4680 steps, not by 600.
+- Units without a factor do not hold in every pixel of a steep surface if what lies on it has corners
+  of its own, as a decal smaller than its wall. With a factor of 1 every pixel measured was right, on
+  the same two.
+- The near plane gives a surface that reaches through it new corners at depth 0. The hardware cuts
+  their moved depth to 0, so towards that cut an offset loses the units past −16.
+- A surface at depth 1 that an offset moves away is compared as lying past 1, where OpenGL cuts it to
+  1: against a depth of 1, `GL_LEQUAL` and `GL_EQUAL` do not draw it, and `GL_GREATER` does.
 
 ## Isolation between clients
 

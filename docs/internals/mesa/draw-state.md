@@ -666,8 +666,8 @@ triangle) keeps the same boundary edges as without culling.
 - Equal LINE/LINE and POINT/POINT modes take their matching line or point polygon
   offset.
 - Independent points and lines do not take polygon offset.
-- Mixed LINE/FILL with different offset enables emits an ordered pair per
-  original primitive: each face uses its own object, offset and opposite-face
+- Mixed LINE/FILL with the offset on for either mode or both emits an ordered pair
+  per original primitive: each face uses its own object, offset and opposite-face
   cull.
 
 For such a pair, both faces are reserved together, including preservation and
@@ -694,8 +694,7 @@ Refused by name (the draw is skipped):
 
 - face pairs outside LINE/LINE, POINT/POINT, mixed LINE/FILL and the width-one
   POINT pairs described above;
-- POINT or mixed-mode polygons other than different-offset
-  LINE/FILL;
+- POINT or mixed-mode polygons other than LINE/FILL with an offset;
 - per-vertex edge flags outside LINE/LINE triangles, quads or polygons with a
   direct scalar vertex input in R8_UNORM, R8_USCALED or R32_FLOAT;
 - a POINT face with the program's point size or a sprite coordinate;
@@ -703,7 +702,7 @@ Refused by name (the draw is skipped):
 - user clip planes;
 - polygon stipple with LINE/POINT;
 - fill offset or matching line/point offset with mixed modes other than
-  different-offset LINE/FILL;
+  LINE/FILL;
 - mixed modes with stencil, a bottom-up FBO or CW front faces;
 - a slice whose vertices lie more than 16 bits apart.
 
@@ -748,7 +747,9 @@ connects:
 - Z24S8 stencil and two-sided stencil;
 - culling;
 - polygon offset: GL's factor and units, any finite values, each truncated toward
-  zero and clamped to −16…15 (a factor below 1 in size is 0); no offset clamp.
+  zero and clamped to −16…15 (a factor below 1 in size is 0); the units past that, with their
+  fraction, move the depth in the draw's viewport words
+  ([depth storage](../../hardware/3d.md#isp-and-depth-storage)); no offset clamp.
 
 Linked output variants supply blending, colour masks, logic operations, alpha
 tests, discard and depth feedback within the

@@ -64,6 +64,8 @@ static bool smooth_barycentric(nir_builder *b, nir_intrinsic_instr *in, void *da
 struct nir_shader *poulsback_nir_from_tgsi(const void *tokens, struct pipe_screen *screen)
 {
     nir_shader *nir = tokens ? tgsi_to_nir(tokens, screen, false) : NULL;
+    if (nir)
+        nir->info.internal = true;
     if (nir && nir->info.stage == MESA_SHADER_FRAGMENT) {
         nir_lower_io_passes(nir, false);
         NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_in | nir_var_shader_out);

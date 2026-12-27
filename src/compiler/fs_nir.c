@@ -14,6 +14,7 @@
 #include "nir_constant_expressions.h"
 #include "nir_deref.h"
 #include "nir_loop_analyze.h"
+#include "nir_range_analysis.h"
 #include "util/u_math.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -928,6 +929,27 @@ static bool memory_literal(nir_builder *b, nir_intrinsic_instr *in, void *data)
     return true;
 }
 
+/* GL cuts a depth that the program writes to 0..1 before the depth test; the ISP compares what
+ * depthf gives it, a negative depth without its sign. A depth that Mesa's analysis finds in the
+ * range needs no cut, nor one of an internal program (util_blitter's and st's), which copies a
+ * texel of a depth texture. gl_FragCoord.z does, as a polygon offset can move it out. */
+static bool cut_depth(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+    const fp_class_mask outside = FP_CLASS_ANY_NEG | FP_CLASS_GT_POS_ONE | FP_CLASS_POS_INF;
+    (void)data;
+    if (in->intrinsic != nir_intrinsic_store_output || b->shader->info.internal ||
+        nir_intrinsic_io_semantics(in).location != FRAG_RESULT_DEPTH)
+        return false;
+    nir_fp_analysis_state state = nir_create_fp_analysis_state(b->impl);
+    const bool cut = nir_analyze_fp_class(&state, in->src[0].ssa) & outside;
+    nir_free_fp_analysis_state(&state);
+    if (cut) {
+        b->cursor = nir_before_instr(&in->instr);
+        nir_src_rewrite(&in->src[0], nir_fsat(b, in->src[0].ssa));
+    }
+    return cut;
+}
+
 static nir_shader *lowered(const nir_shader *source, struct adapter *a)
 {
     nir_shader *s = nir_shader_clone(NULL, source);
@@ -1004,6 +1026,8 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
         a->failed = true;
         return s;
     }
+    /* after an optimize(), which shows the ranges, and before the one that lowers the cut */
+    NIR_PASS(_, s, nir_shader_intrinsics_pass, cut_depth, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_shader_alu_pass, mark_finite_compares, nir_metadata_all, NULL);
     NIR_PASS(_, s, nir_lower_int_to_float);
     optimize(s, preserve_loops);

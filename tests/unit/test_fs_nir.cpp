@@ -446,8 +446,9 @@ struct Interp {
                     if (vertex) {
                         out.output[lane][io.location][first + c] = f;
                         out.written[io.location] |= 1u << (first + c);
-                    } else if (io.location == FRAG_RESULT_DEPTH)
-                        out.depth[lane] = f, out.wrote_depth = true;
+                    } else if (io.location == FRAG_RESULT_DEPTH) /* GL cuts it to 0..1 */
+                        out.depth[lane] = std::fmin(std::fmax(f, 0.0f), 1.0f),
+                        out.wrote_depth = true;
                     else if (first + c < 4)
                         out.color[lane][first + c] = f;
                 }
@@ -2551,7 +2552,7 @@ int main(int argc, char **argv)
                     in.varying[lane][l][c] = rndf(-1.0f, 1.5f);
             in.window[lane][0] = x0 + (float)(lane & 1u);
             in.window[lane][1] = 20.5f + (float)(lane >> 1);
-            in.window[lane][2] = rndf(0.0f, 1.0f);
+            in.window[lane][2] = rndf(-0.25f, 1.25f); /* a polygon offset may leave 0..1 */
             in.window[lane][3] = rndf(0.5f, 2.0f);
             in.back[lane] = rnd() & 1u;
         }

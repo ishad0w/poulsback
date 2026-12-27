@@ -188,7 +188,7 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                               const struct pipe_stencil_ref *ref,
                               const struct pipe_framebuffer_state *fb, bool flat,
                               struct poulsback_fragment_state *s);
-bool poulsback_fragment_offset_supported(const struct pipe_rasterizer_state *r, bool backend);
+bool poulsback_fragment_offset_supported(const struct pipe_rasterizer_state *r);
 bool poulsback_fragment_writes_stencil(const struct sgx535_isp_state *s);
 /* Whether both faces take one stencil reference, value mask and write mask: the single set
  * a visibility test feeds back. */

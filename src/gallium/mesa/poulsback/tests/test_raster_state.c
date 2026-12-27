@@ -286,6 +286,24 @@ int main(void)
         polygon_pair_isp(r, PIPE_FACE_FRONT, &front);
         polygon_pair_isp(r, PIPE_FACE_BACK, &back);
         CHECK(!front.offset && back.offset);
+        /* the offset on for both faces: the same pair, each with it, of polygons too */
+        r->offset_tri = 1;
+        for (unsigned filled = 0; filled < 2; filled++) {
+            r->fill_front = filled ? FILL : LINE, r->fill_back = filled ? LINE : FILL;
+            c->refusal = NULL;
+            CHECK(polygon_offset_pair(r) && draw_supported(c, MESA_PRIM_TRIANGLES) &&
+                  draw_supported(c, MESA_PRIM_POLYGON) && !c->refusal);
+            polygon_pair_isp(r, PIPE_FACE_FRONT, &front);
+            polygon_pair_isp(r, PIPE_FACE_BACK, &back);
+            CHECK(front.offset && back.offset && !front.back_own && !back.back_own);
+            CHECK(front.object == (filled ? SGX535_ISP_TRIANGLES : SGX535_ISP_LINETRI) &&
+                  back.object == (filled ? SGX535_ISP_LINETRI : SGX535_ISP_TRIANGLES));
+        }
+        r->offset_clamp = 1;
+        c->refusal = NULL;
+        CHECK(!draw_supported(c, MESA_PRIM_TRIANGLES));
+        r->offset_clamp = 0;
+        r->offset_tri = 0;
         r->cull_face = PIPE_FACE_BACK;
         c->refusal = NULL;
         CHECK(!polygon_offset_pair(r));

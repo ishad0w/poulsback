@@ -1333,12 +1333,12 @@ static void gpu_draw(struct poulsback_context *c, bool scissor)
     struct poulsback_fragment_texture texture = {
         .words = {0x11u, 0x22u, 0x33u}, .width = 256, .height = 256, .handle = use_bo[4].handle};
     uint32_t words[6];
-    const struct poulsback_fragment_state state = {.height = c->fb.height,
-                                                   .isp = {.front_ccw = 1, .colormask = 15},
-                                                   .key = {.colormask = 15},
-                                                   .texture = {&texture},
-                                                   .viewport =
-                                                       poulsback_context_draw_viewport(c, words)};
+    const struct poulsback_fragment_state state = {
+        .height = c->fb.height,
+        .isp = {.front_ccw = 1, .colormask = 15},
+        .key = {.colormask = 15},
+        .texture = {&texture},
+        .viewport = poulsback_context_draw_viewport(c, 0, words)};
     const char *refusal = NULL;
     const struct poulsback_frame_fragment *fragment =
         poulsback_fragment_draw(use_fragment, &state, &refusal);
@@ -2235,7 +2235,7 @@ int main(void)
         uint32_t words[6];
         viewport(&c, 0, 0, 300, 300, way);
         CHECK(poulsback_context_viewport_reaches(&c));
-        CHECK(poulsback_context_draw_viewport(&c, words) == words);
+        CHECK(poulsback_context_draw_viewport(&c, 0, words) == words);
         CHECK(!memcmp(&words[0], &c.viewport.translate[0], 4) &&
               !memcmp(&words[1], &c.viewport.scale[0], 4));
         CHECK(!memcmp(&words[3], &c.viewport.scale[1], 4));

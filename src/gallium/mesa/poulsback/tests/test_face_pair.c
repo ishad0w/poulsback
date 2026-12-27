@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* A triangle draw whose faces have different polygon modes, one of them with an offset, goes to the
+/* A triangle draw whose faces have different polygon modes, one or both with an offset, goes to the
  * render as a pair: each face's draw with the other face culled. On a context of the published
  * screen over the capability table's kernel (test_captable_kernel.c), in the window's orientation,
  * the only one such a draw is taken in: each half of the pair must carry the cull word that an
@@ -64,8 +64,10 @@ static void *program(struct pipe_context *p, bool vertex, const char *text)
     CHECK(made);
     return made;
 }
-/* A triangle under CULL with the faces' polygon modes, fill offset on where they differ. */
-static void draw(struct pipe_context *p, unsigned cull, unsigned front, unsigned back)
+/* A triangle under CULL with the faces' polygon modes, fill offset on where they differ, and the
+ * outline's with OUTLINE. */
+static void draw_offset(struct pipe_context *p, unsigned cull, unsigned front, unsigned back,
+                        bool outline)
 {
     static const float v[3][4] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {0, 1, 0, 1}};
     const struct poulsback_context *c = (const struct poulsback_context *)p;
@@ -74,6 +76,7 @@ static void draw(struct pipe_context *p, unsigned cull, unsigned front, unsigned
                                             .fill_front = front,
                                             .fill_back = back,
                                             .offset_tri = front != back,
+                                            .offset_line = outline,
                                             .offset_units = 1,
                                             .offset_scale = 1,
                                             .half_pixel_center = 1,
@@ -92,6 +95,10 @@ static void draw(struct pipe_context *p, unsigned cull, unsigned front, unsigned
         0, NULL, &(struct pipe_draw_start_count_bias){.count = 3}, 1);
     p->flush(p, NULL, 0);
     CHECK(!c->error && !c->skipped);
+}
+static void draw(struct pipe_context *p, unsigned cull, unsigned front, unsigned back)
+{
+    draw_offset(p, cull, front, back, false);
 }
 
 /* A draw by a program whose loop has the new bound ROUNDS: whether its variant was compiled. */
@@ -183,6 +190,10 @@ int main(void)
     CHECK(pairs == 1 && pair[0] == front && pair[1] == back);
     draw(p, PIPE_FACE_NONE, FILL, LINE);
     CHECK(pairs == 1 && pair[0] == front && pair[1] == back);
+    draw_offset(p, PIPE_FACE_NONE, LINE, FILL, true);
+    CHECK(pairs == 1 && !singles && pair[0] == front && pair[1] == back);
+    draw_offset(p, PIPE_FACE_NONE, FILL, LINE, true);
+    CHECK(pairs == 1 && !singles && pair[0] == front && pair[1] == back);
     loop_of_a_pair(p);
     puts("face pair: each half culls the other face, as a draw of its face alone does");
     return 0;

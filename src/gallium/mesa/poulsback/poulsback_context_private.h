@@ -1240,7 +1240,7 @@ void poulsback_context_frame_closed(struct poulsback_context *c);
 /* The bounds of EGL's partial-update damage on the bound window back buffer (top-down, half-open);
  * false: none (docs/internals/mesa/frames.md#region-frames). */
 bool poulsback_context_damage(const struct poulsback_context *c, struct pipe_scissor_state *out);
-const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *c,
+const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *c, float units,
                                                 uint32_t words[6]);
 int poulsback_context_target_place(const struct poulsback_context *c,
                                    struct poulsback_ws_target *out);

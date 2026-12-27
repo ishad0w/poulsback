@@ -11040,6 +11040,17 @@ static void depth_blit_fragment(struct pipe_context *pipe)
     s.isp.vistest = 0;
     source.form.result = SGX535_FS_RESULT_U8X4;
     CHECK(!poulsback_fragment_draw_depth_sink(f, &s, &refusal, true));
+    source.form.result = SGX535_FS_RESULT_D24S8;
+    CHECK(poulsback_fragment_draw_depth_sink(f, &s, &refusal, true));
+    poulsback_fragment_destroy(f);
+    /* The same program as an application's: the screen's finalizing must not make it internal, and
+     * its depth is cut to 0..1, which the packed copy does not do. */
+    nir->info.internal = false;
+    pipe->screen->finalize_nir(pipe->screen, nir, true);
+    CHECK(!nir->info.internal);
+    f = poulsback_fragment_create(nir, &refusal);
+    CHECK(f && poulsback_fragment_draw_depth_sink(f, &s, &refusal, false));
+    CHECK(!poulsback_fragment_draw_depth_sink(f, &s, &refusal, true));
     poulsback_fragment_destroy(f);
     ralloc_free(nir);
     free(tokens);

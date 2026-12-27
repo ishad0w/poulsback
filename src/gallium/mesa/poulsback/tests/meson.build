@@ -372,6 +372,17 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-stencil-scissor', poulsback_stencil_scissor_test, suite : 'poulsback')
+  # Includes poulsback_context.c to reach gpu_fragment_bind: the viewport words and ISPB of a draw
+  # with a polygon offset; the open frame is wrapped.
+  poulsback_polygon_offset_test = executable(
+    'poulsback-polygon-offset', 'test_polygon_offset.c',
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_with : [libpoulsback, libgallium],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_open_frame'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-polygon-offset', poulsback_polygon_offset_test, suite : 'poulsback')
   # Includes poulsback_context_textures.c to reach the open frame's room for a new texture; the
   # frame's draws and the images' sizes are the fixture's.
   poulsback_frame_textures_test = executable(

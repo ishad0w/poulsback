@@ -4540,15 +4540,21 @@ int main(void)
             v.has_viewport = both.has_viewport = true;
             memcpy(v.viewport, range, sizeof(range));
             memcpy(both.viewport, range, sizeof(range));
+            /* the least change of the depth translation alone, as a polygon offset makes */
+            struct poulsback_frame_fragment deeper = v;
+            uint32_t fourth[13];
+            deeper.viewport[4]++;
             begin_slot(w, &pds, &stream);
             d.flat = false;
             d.fragment = &g;
             CHECK(!prepared_draw_gpu(w, &smooth, &d));
             d.fragment = &v;
             CHECK(!prepared_draw_gpu(w, &smooth, &d));
+            d.fragment = &deeper;
+            CHECK(!prepared_draw_gpu(w, &smooth, &d));
             d.fragment = &both;
             CHECK(!prepared_draw_gpu(w, &smooth, &d));
-            CHECK(poulsback_frame_draws(w) == 3);
+            CHECK(poulsback_frame_draws(w) == 4);
             CHECK(!poulsback_frame_end(
                 w, &(struct poulsback_frame_buffer){target.handle, 256, target.gpu_va, target.size},
                 &(struct poulsback_frame_buffer){depth.handle, 0, depth.gpu_va, depth.size}, &job));
@@ -4556,10 +4562,12 @@ int main(void)
             memcpy(first, ta, 52);
             memcpy(second, ta + 52, 52);
             memcpy(third, ta + 104, 52);
-            CHECK(memcmp(first + 2, second + 2, 8));
+            memcpy(fourth, ta + 156, 52);
+            CHECK(memcmp(first + 2, second + 2, 8) && memcmp(second + 2, third + 2, 8));
             check_pixel(first + 2, &g);
             check_pixel(second + 2, &v);
-            check_pixel(third + 2, &both);
+            check_pixel(third + 2, &deeper);
+            check_pixel(fourth + 2, &both);
             CHECK(!poulsback_frame_draws(w)); /* none open */
         }
         /* A frame the TA window fills at 52 bytes a draw: the next is refused (the

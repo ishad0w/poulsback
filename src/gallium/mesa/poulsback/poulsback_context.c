@@ -167,7 +167,7 @@ static bool bound_state_supported(struct poulsback_context *c)
         return refused(c, "an unsupported blend or depth-bounds state");
     /* flatshade_first is taken by poulsback_vertex_indices_prepare, which rotates the indices so
      * that the provoking vertex is last; clamp_vertex_color is the vertex program's. */
-    if (!poulsback_fragment_offset_supported(r, true))
+    if (!poulsback_fragment_offset_supported(r))
         return refused(c, "polygon offset");
     if (r->offset_units_unscaled || r->clamp_fragment_color || r->rasterizer_discard ||
         poulsback_fragment_multisample(r, &c->fb) || r->no_ms_sample_mask_out ||
@@ -223,7 +223,7 @@ static bool polygon_offset_pair(const struct pipe_rasterizer_state *r)
     return r->cull_face == PIPE_FACE_NONE &&
            ((r->fill_front == PIPE_POLYGON_MODE_FILL && r->fill_back == PIPE_POLYGON_MODE_LINE) ||
             (r->fill_front == PIPE_POLYGON_MODE_LINE && r->fill_back == PIPE_POLYGON_MODE_FILL)) &&
-           polygon_face_offset(r, r->fill_front) != polygon_face_offset(r, r->fill_back);
+           (polygon_face_offset(r, r->fill_front) || polygon_face_offset(r, r->fill_back));
 }
 
 /* Polygon mode LINE or POINT (docs/internals/mesa/draw-state.md#polygon-mode): a triangle draw goes
@@ -802,7 +802,8 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
     state.frame = poulsback_ws_render_open_frame(c->render);
     for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; ++u)
         state.texture[u] = samplers >> u & 1u ? &textures[u] : NULL;
-    state.viewport = poulsback_context_draw_viewport(c, viewport);
+    state.viewport = poulsback_context_draw_viewport(
+        c, state.isp.offset ? state.isp.offset_units : 0.0f, viewport);
     *stencil = state.isp.stencil_test;
     *dirty = poulsback_fragment_writes_stencil(&state.isp);
     /* The ISP's stencil-update erratum needs its punch-through variant when the draw mask is
