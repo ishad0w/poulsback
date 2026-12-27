@@ -319,7 +319,7 @@ ledger shader-cap vertex max_inputs 32
 ledger shader-cap vertex max_outputs 32
 ledger shader-cap vertex max_const_buffer0_size 65536
 ledger shader-cap vertex max_const_buffers 1
-ledger shader-cap vertex max_temps 48
+ledger shader-cap vertex max_temps 64
 ledger shader-cap vertex max_texture_samplers 8
 ledger shader-cap vertex max_sampler_views 8
 ledger shader-cap vertex max_shader_buffers 0

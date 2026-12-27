@@ -2199,11 +2199,13 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
         return false;
     const uint32_t memory_words = poulsback_vertex_shader_memory_bytes(vs, 0) / 4u;
     const enum sgx535_vertex_status made = sgx535_nir_vertex_ir(taken, &first);
-    for (unsigned k = 0; k < 6; k++) {
+    const unsigned shorter = 2u * SGX535_VERTEX_STEPS;
+    for (unsigned k = 0; k < shorter + 2u; k++) {
         enum sgx535_vertex_status status = made;
-        if (k < 4)
-            status = sgx535_nir_vertex_ir_shorter(taken, &first, k & 1u, k >> 1, p);
-        else if (k == 4)
+        if (k < shorter)
+            status = sgx535_nir_vertex_ir_shorter(taken, &first, k & 1u,
+                                                  (enum sgx535_vertex_step)(k >> 1), p);
+        else if (k == shorter)
             *p = first;
         else
             status = sgx535_nir_vertex_ir_scratch(taken, p);

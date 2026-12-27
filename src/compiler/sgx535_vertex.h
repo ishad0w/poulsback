@@ -23,13 +23,17 @@
 #define SGX535_VERTEX_MAX_CODE (2u * SGX535_VERTEX_MAX_INSTRUCTIONS + 2u) /* instructions */
 _Static_assert(SGX535_VERTEX_MAX_CODE <= 2048u,
                "a branch inside a program stays within -2048..2047");
-#define SGX535_VERTEX_TEMPS 48u
+#define SGX535_VERTEX_TEMPS 64u
+/* What a link takes before its last step. A task has room for four instances of so many, for three
+ * of SGX535_VERTEX_TEMPS (docs/hardware/shaders.md#vertex-task-instances). */
+#define SGX535_VERTEX_USUAL_TEMPS 48u
 #define SGX535_VERTEX_ATTRIBUTES 128u /* PA registers */
 #define SGX535_VERTEX_CONSTANTS 128u  /* SA registers; sa0 is reserved */
 #define SGX535_VERTEX_OUTPUTS 44u /* POSITION, then a draw's texture coordinates and clip dwords */
 /* bytes; the pipe prologue's limit */
 #define SGX535_VERTEX_LOCAL_MAX_STRIDE SGX535_USE_LOCAL_MAX_STRIDE
-#define SGX535_VERTEX_REGISTERS SGX535_VERTEX_TEMPS /* mutable values share the TEMP domain */
+/* mutable values share the TEMP domain and leave the last step's temporaries to the others */
+#define SGX535_VERTEX_REGISTERS SGX535_VERTEX_USUAL_TEMPS
 
 enum sgx535_vertex_status {
     SGX535_VERTEX_OK = 0,
@@ -154,12 +158,12 @@ enum sgx535_vertex_status sgx535_vertex_encode_within(const struct sgx535_vertex
                                                       uint32_t count, uint32_t outputs,
                                                       uint32_t temp_limit, bool *pressure,
                                                       struct sgx535_vertex_code *out);
-/* With all of them. */
+/* With the usual ones. */
 static inline enum sgx535_vertex_status
 sgx535_vertex_encode(const struct sgx535_vertex_instruction *in, uint32_t count, uint32_t outputs,
                      struct sgx535_vertex_code *out)
 {
-    return sgx535_vertex_encode_within(in, count, outputs, SGX535_VERTEX_TEMPS, NULL, out);
+    return sgx535_vertex_encode_within(in, count, outputs, SGX535_VERTEX_USUAL_TEMPS, NULL, out);
 }
 
 /* Consecutive PA words to consecutive outputs, unchanged, 16 an instruction

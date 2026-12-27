@@ -5,7 +5,7 @@
 // A mat4 temporary set one column at a time in a loop a uniform bounds, of at least four rounds as
 // GLSL leaves an unwritten column undefined, then four of its elements read at indices the uniforms
 // give. To the vertex adapter its columns are the entries of a vec4[4]: the if-else trees hold the
-// IR, but link only by the last step, as 360 instructions, so the matrix goes to the instance's
+// IR, but link only by a later step, as 360 instructions, so the matrix goes to the instance's
 // scratch area and the program is vs-matrix-write-array.vert's word for word.
 // vertex-instructions-at-most 214
 uniform int count, i0, i1, i2, i3;

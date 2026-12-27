@@ -8097,8 +8097,8 @@ static void vertex_uniform_index(void)
             unsigned loads = 0;
             if (form == 4u) {
                 CHECK(p.all_selects);
-                CHECK(sgx535_nir_vertex_ir_shorter(shader, &p, false, false, &shorter) ==
-                          SGX535_VERTEX_OK &&
+                CHECK(sgx535_nir_vertex_ir_shorter(shader, &p, false, SGX535_VERTEX_STEP_ORDINARY,
+                                                   &shorter) == SGX535_VERTEX_OK &&
                       quad_loads(&shorter) == 1u);
             }
             if (form == 4u && elements == 192u) {
@@ -10518,10 +10518,23 @@ static void local_constant_clamp(void)
     glsl_type_singleton_decref();
 }
 
+/* The first of the link's steps that takes P for COUNT coordinates of TC, or SGX535_VERTEX_STEPS. */
+static unsigned first_step(const struct sgx535_vertex_nir_program *p,
+                           const uint8_t components[SGX535_VERTEX_INPUTS],
+                           const struct sgx535_vertex_tc *tc, uint32_t count,
+                           const struct sgx535_vertex_sampler *forms)
+{
+    static struct sgx535_vertex_code code;
+    unsigned step = 0;
+    while (step < SGX535_VERTEX_STEPS &&
+           sgx535_vertex_nir_link_step(p, components, tc, count, 0, forms,
+                                       (enum sgx535_vertex_step)step, &code) == SGX535_VERTEX_RANGE)
+        step++;
+    return step;
+}
 static void vertex_array_scratch(void)
 {
     static struct sgx535_vertex_nir_program p, trees;
-    static struct sgx535_vertex_code code;
     static float memory[AREA_INSTANCES * 256u];
     uint8_t components[SGX535_VERTEX_INPUTS];
     static const struct {
@@ -10547,8 +10560,8 @@ static void vertex_array_scratch(void)
          * it, one for the loop's address (and one for the nest's read) */
         CHECK(vertex_ops(&p, SGX535_VERTEX_LOCAL_INDEX) == (shape[s].nested ? 4u : 3u));
         /* the ordinary entry: the nest does not fit the trees, scratch it is; the single loop
-         * does (350 instructions), and then only the link refuses it: the trees' program stays
-         * the entry's, the retry is the draw's (poulsback_vertex.c) */
+         * does (350 instructions), and then the link takes it by its last step only: the trees'
+         * program stays the entry's, the draw takes scratch before that (poulsback_vertex.c) */
         CHECK(sgx535_nir_vertex_ir(shader, &trees) == SGX535_VERTEX_OK);
         if (shape[s].nested) {
             CHECK(trees.count == p.count && trees.constant_count == p.constant_count &&
@@ -10557,7 +10570,7 @@ static void vertex_array_scratch(void)
                 CHECK(trees.instruction[k].opcode == p.instruction[k].opcode);
         } else {
             CHECK(!vertex_ops(&trees, SGX535_VERTEX_LOCAL_AREA));
-            CHECK(sgx535_vertex_nir_link(&trees, components, tc, 1, &code) == SGX535_VERTEX_RANGE);
+            CHECK(first_step(&trees, components, tc, 1, NULL) == SGX535_VERTEX_STEP_ALL_TEMPS);
         }
         ralloc_free(shader);
     }
@@ -10704,17 +10717,6 @@ static uint32_t loop_cost(const struct sgx535_vertex_nir_program *ir,
             cost = ir->constant[k].value;
     return cost && code->loop_instructions > cost ? code->loop_instructions : cost;
 }
-/* The trees' program P does not link for TC before the last step, and by that step when LINKS. */
-static void trees_only_last(const struct sgx535_vertex_nir_program *p,
-                            const uint8_t components[SGX535_VERTEX_INPUTS],
-                            const struct sgx535_vertex_tc *tc, bool links)
-{
-    static struct sgx535_vertex_code code;
-    CHECK(sgx535_vertex_nir_link_step(p, components, tc, 1, 0, NULL, false, &code) ==
-          SGX535_VERTEX_RANGE);
-    CHECK(sgx535_vertex_nir_link_step(p, components, tc, 1, 0, NULL, true, &code) ==
-          (links ? SGX535_VERTEX_OK : SGX535_VERTEX_RANGE));
-}
 /* The shader's link (poulsback_vertex.c): a layout the trees' program does not link is linked
  * from the scratch program, that layout alone; the layouts the trees' program links keep it, and
  * the draw's constants, area and memory are those of the program last returned. */
@@ -10754,24 +10756,24 @@ static void vertex_array_link(void)
     CHECK(both == poulsback_vertex_shader_program_biased(vs, components, tc, 1, 0, NULL, NULL));
     poulsback_vertex_shader_destroy(vs);
 
-    /* the trees' program links for a layout of no texture coordinate and not for one with, whose
-     * four values held across the loop pass the 48 temporaries in either form of a link: one
-     * layout takes the trees' words and the other the scratch ones, in either order of the draws,
-     * each in a variant of its own, and the draw's IR follows the program (the constants of the
-     * two differ) */
-    /* Without held values the trees link for both, for the textured one only by the link's last
-     * step: the scratch program still comes first. */
+    /* the trees' program links for a layout of no texture coordinate; for one with, whose four
+     * values held across the loop pass 48 temporaries in either form of a link, only by the last
+     * step, and without held values only in its own order. The scratch program comes before both:
+     * one layout takes the trees' words and the other the scratch ones, in either order of the
+     * draws, each in a variant of its own, and the draw's IR follows the program (the constants of
+     * the two differ). */
     for (unsigned at = 0; at < 4u; ++at) {
         const unsigned order = at & 1u;
-        const bool trees_last = at >> 1;
+        const bool own_order = at >> 1;
         const struct poulsback_frame_gpu_program *program[2] = {NULL, NULL}; /* bare, textured */
-        shader = array_shader_padded(false, 7, trees_last ? 341 : 330, trees_last ? 0 : 4, false);
+        shader = array_shader_padded(false, 7, own_order ? 341 : 330, own_order ? 0 : 4, false);
         vs = poulsback_vertex_shader_create(shader, &refusal);
         ralloc_free(shader);
         CHECK(vs && !refusal && vs->scratch);
         CHECK(sgx535_vertex_nir_link(&vs->ir, components, NULL, 0, &trees_bare) ==
               SGX535_VERTEX_OK);
-        trees_only_last(&vs->ir, components, tc, trees_last);
+        CHECK(first_step(&vs->ir, components, tc, 1, NULL) ==
+              (own_order ? SGX535_VERTEX_STEP_OWN_ORDER : SGX535_VERTEX_STEP_ALL_TEMPS));
         CHECK(sgx535_vertex_nir_link(vs->scratch, components, tc, 1, &scratch_textured) ==
               SGX535_VERTEX_OK);
         for (unsigned step = 0; step < 6u; ++step) {
@@ -10800,7 +10802,7 @@ static void vertex_array_link(void)
         poulsback_vertex_shader_destroy(vs);
     }
 
-    /* the trees' program that only the last step links, without a scratch one: it draws */
+    /* the trees' program that only its own order links, without a scratch one: it draws */
     shader = array_shader_padded(false, 7, 341, 0, false);
     vs = poulsback_vertex_shader_create(shader, &refusal);
     ralloc_free(shader);
@@ -10917,8 +10919,8 @@ static nir_shader *condition_shader(unsigned elements, unsigned read, unsigned l
 }
 /* The shorter program (poulsback_vertex.c): a draw's layout that it does not link gets the words
  * the shader's first program links to, as if there were no other, so nothing that links without it
- * is lost; the layouts it links keep it, and the draw's constants are those of the program returned
- * last. The read of two elements takes four temporaries in a row as a fetch, fewer as
+ * is lost; the layouts it links by no later step than that one keep it, and the draw's constants are
+ * those of the program returned last. The read of two elements takes four temporaries in a row as a fetch, fewer as
  * selects: with more and more live values the shorter program stops linking first. */
 static void vertex_shorter_link(void)
 {
@@ -10942,9 +10944,12 @@ static void vertex_shorter_link(void)
             CHECK(vs && vs->shorter && vs->shorter->count < vs->ir.count);
             CHECK(!quad_loads(&vs->ir) && quad_loads(vs->shorter) == 2u);
             const bool links = sgx535_vertex_nir_link_forms(&vs->ir, components, tc, 1, 0, forms,
-                                                            &first) == SGX535_VERTEX_OK,
-                       fits = sgx535_vertex_nir_link_forms(vs->shorter, components, tc, 1, 0, forms,
-                                                           &shorter) == SGX535_VERTEX_OK;
+                                                            &first) == SGX535_VERTEX_OK;
+            const unsigned step = first_step(vs->shorter, components, tc, 1, forms);
+            const bool fits =
+                step < SGX535_VERTEX_STEPS && step <= first_step(&vs->ir, components, tc, 1, forms);
+            CHECK(!fits || sgx535_vertex_nir_link_forms(vs->shorter, components, tc, 1, 0, forms,
+                                                        &shorter) == SGX535_VERTEX_OK);
             /* the varying's layout, one without it, whose program has little left, and again */
             for (unsigned draw = 0; draw < 3u && (links || fits); draw++) {
                 const struct poulsback_frame_gpu_program *got =
@@ -10970,7 +10975,8 @@ static void vertex_shorter_link(void)
         nir_shader *shader = condition_shader(4, 0, 0, CONDITION_PLAIN);
         struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(shader, &refusal);
         CHECK(vs && vs->ir.all_selects && !vs->shorter);
-        CHECK(sgx535_nir_vertex_ir_shorter(shader, &vs->ir, false, false, &p) == SGX535_VERTEX_OK &&
+        CHECK(sgx535_nir_vertex_ir_shorter(shader, &vs->ir, false, SGX535_VERTEX_STEP_ORDINARY,
+                                           &p) == SGX535_VERTEX_OK &&
               p.count >= vs->ir.count);
         poulsback_vertex_shader_destroy(vs);
         ralloc_free(shader);
@@ -10981,8 +10987,8 @@ static void vertex_shorter_link(void)
         nir_shader *shader = condition_shader(elements, 0, 0, CONDITION_PLAIN);
         CHECK(sgx535_nir_vertex_ir(shader, &refused) == SGX535_VERTEX_UNSUPPORTED &&
               refused.all_selects);
-        CHECK(sgx535_nir_vertex_ir_shorter(shader, &refused, false, false, &p) ==
-              SGX535_VERTEX_UNSUPPORTED);
+        CHECK(sgx535_nir_vertex_ir_shorter(shader, &refused, false, SGX535_VERTEX_STEP_ORDINARY,
+                                           &p) == SGX535_VERTEX_UNSUPPORTED);
         CHECK(!strcmp(p.refusal, "memory word in a branch condition") == (elements == 193u));
         CHECK(!poulsback_vertex_shader_create(shader, &refusal) && refusal);
         ralloc_free(shader);
@@ -10993,7 +10999,8 @@ static void vertex_shorter_link(void)
         nir_shader *shader = condition_shader(4, 16, 0, extra);
         struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(shader, &refusal);
         CHECK(vs && vs->ir.all_selects && !vs->shorter);
-        CHECK(sgx535_nir_vertex_ir_shorter(shader, &vs->ir, false, false, &p) == SGX535_VERTEX_OK &&
+        CHECK(sgx535_nir_vertex_ir_shorter(shader, &vs->ir, false, SGX535_VERTEX_STEP_ORDINARY,
+                                           &p) == SGX535_VERTEX_OK &&
               p.count < vs->ir.count);
         CHECK((facts_of(&p).loop_cap > vs->ir_facts.loop_cap) == (extra == CONDITION_LOOPED));
         CHECK(same_reads(&p, &vs->ir) == (extra == CONDITION_LOOPED));
@@ -11015,7 +11022,7 @@ static void vertex_replacement_link(void)
     uint8_t components[SGX535_VERTEX_INPUTS];
     glsl_type_singleton_init_or_ref();
     for (unsigned fits = 0; fits < 2u; fits++) {
-        nir_shader *shader = condition_shader(4, 180, fits ? 8 : 100, CONDITION_PLAIN);
+        nir_shader *shader = condition_shader(4, 180, fits ? 8 : 128, CONDITION_PLAIN);
         const char *refusal = NULL;
         CHECK(sgx535_nir_vertex_ir(shader, &p) == SGX535_VERTEX_UNSUPPORTED && p.refusal);
         const char *const first = p.refusal;
@@ -11101,10 +11108,10 @@ static nir_shader *rolling_shader(unsigned live, bool table)
     nir_validate_shader(b.shader, "rolling");
     return b.shader;
 }
-/* Shaders whose only program the link's last step alone takes: the driver keeps them (the trial
+/* Shaders whose only program a later step of the link alone takes: the driver keeps them (the trial
  * refuses none) and draws them. With the table the first program is refused, and the shorter one is
  * found only when that step may take the table's fetch (poulsback_vertex.c shorter_program). */
-static void vertex_last_step(void)
+static void vertex_later_steps(void)
 {
     static struct sgx535_vertex_nir_program first, p;
     static struct sgx535_vertex_code code;
@@ -11112,30 +11119,32 @@ static void vertex_last_step(void)
     memset(components, 4, sizeof(components));
     glsl_type_singleton_init_or_ref();
     for (unsigned table = 0; table < 2u; table++) {
-        unsigned found = 0;
-        for (unsigned live = 28; live <= 36u; live++) {
+        unsigned found[SGX535_VERTEX_STEPS] = {0};
+        for (unsigned live = 28; live <= 44u; live++) {
             nir_shader *shader = rolling_shader(live, table);
             const char *refusal = NULL;
-            bool only_last = true;
+            unsigned step = SGX535_VERTEX_STEPS;
             shader->info.next_stage = MESA_SHADER_FRAGMENT;
-            enum sgx535_vertex_status status = sgx535_nir_vertex_ir(shader, &first);
-            CHECK((status == SGX535_VERTEX_OK) == !table);
-            p = first;
-            if (table) {
-                status = sgx535_nir_vertex_ir_shorter(shader, &first, false, false, &p);
-                only_last = status != SGX535_VERTEX_OK && p.tables_unlinked;
-                status = sgx535_nir_vertex_ir_shorter(shader, &first, false, true, &p);
+            const bool made = sgx535_nir_vertex_ir(shader, &first) == SGX535_VERTEX_OK;
+            CHECK(made == !table);
+            if (made) {
+                p = first;
+                step = first_step(&p, components, NULL, 0, NULL);
             }
-            for (uint8_t width = 1; only_last && width <= 4u; width++) {
+            /* the program of the first step whose compile links by it */
+            for (unsigned s = 0; table && step == SGX535_VERTEX_STEPS && s < step; s++)
+                if (sgx535_nir_vertex_ir_shorter(shader, &first, false, (enum sgx535_vertex_step)s,
+                                                 &p) == SGX535_VERTEX_OK &&
+                    first_step(&p, components, NULL, 0, NULL) == s)
+                    step = s;
+            /* a layout of narrower elements links by no other step */
+            for (uint8_t width = 1; step < SGX535_VERTEX_STEPS && width < 4u; width++) {
                 uint8_t each[SGX535_VERTEX_INPUTS];
                 memset(each, width, sizeof(each));
-                only_last = status == SGX535_VERTEX_OK &&
-                            sgx535_vertex_nir_link_step(&p, each, NULL, 0, 0, NULL, false, &code) ==
-                                SGX535_VERTEX_RANGE &&
-                            sgx535_vertex_nir_link_step(&p, each, NULL, 0, 0, NULL, true, &code) ==
-                                SGX535_VERTEX_OK;
+                if (first_step(&p, each, NULL, 0, NULL) != step)
+                    step = SGX535_VERTEX_STEPS;
             }
-            if (only_last) {
+            if (step && step < SGX535_VERTEX_STEPS) {
                 struct poulsback_vertex_shader *vs =
                     poulsback_vertex_shader_create(shader, &refusal);
                 CHECK(vs && !refusal && !vs->shorter && !vs->scratch);
@@ -11145,23 +11154,28 @@ static void vertex_last_step(void)
                     vs ? poulsback_vertex_shader_program_biased(vs, components, NULL, 0, 0, NULL,
                                                                 NULL)
                        : NULL;
+                CHECK(sgx535_vertex_nir_link_step(&p, components, NULL, 0, 0, NULL,
+                                                  (enum sgx535_vertex_step)step,
+                                                  &code) == SGX535_VERTEX_OK);
                 CHECK(got && same_words(got, &code));
+                CHECK((code.temps > SGX535_VERTEX_USUAL_TEMPS) ==
+                      (step == SGX535_VERTEX_STEP_ALL_TEMPS));
                 poulsback_vertex_shader_destroy(vs);
-                found++;
+                found[step]++;
             }
             ralloc_free(shader);
         }
-        CHECK(found);
+        CHECK(found[SGX535_VERTEX_STEP_OWN_ORDER] && found[SGX535_VERTEX_STEP_ALL_TEMPS]);
     }
     glsl_type_singleton_decref();
 }
 
 /* The two ways a mat4 reaches scratch in a draw (vertex_array_link's cases on a vec4[4]): the
- * trees' program links for a layout of no texture coordinate and not for one with, whose 24 held
- * values pass the temporaries, and the shader keeps a scratch program the textured layout takes; 3
- * more padding words and the trees pass the IR cap, so scratch is the shader's program from the
- * start. The words are the vec4[4]'s in both. Without held values the last step links the trees for
- * the textured layout too, which still takes scratch. */
+ * trees' program links for a layout of no texture coordinate and for one with, whose 24 held values
+ * pass 48 temporaries, only by the last step, and the shader keeps a scratch program the textured
+ * layout takes; 3 more padding words and the trees pass the IR cap, so scratch is the shader's
+ * program from the start. The words are the vec4[4]'s in both. Without held values the trees link
+ * in their own order for the textured layout, which still takes scratch. */
 static void vertex_matrix_link(void)
 {
     static const struct sgx535_vertex_tc tc[1] = {{VARYING_SLOT_TEX0, 4, 0}};
@@ -11173,15 +11187,16 @@ static void vertex_matrix_link(void)
     glsl_type_singleton_init_or_ref();
     for (unsigned at = 0; at < 4u; ++at) {
         const unsigned matrix = at & 1u;
-        const bool trees_last = !(at >> 1);
+        const bool own_order = !(at >> 1);
         nir_shader *shader =
-            array_shader_padded(false, 4, trees_last ? 396 : 376, trees_last ? 0 : 24, matrix);
+            array_shader_padded(false, 4, own_order ? 396 : 376, own_order ? 0 : 24, matrix);
         struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(shader, &refusal);
         const struct poulsback_frame_gpu_program *got;
         ralloc_free(shader);
         CHECK(vs && !refusal && vs->scratch);
         CHECK(sgx535_vertex_nir_link(&vs->ir, components, NULL, 0, &bare) == SGX535_VERTEX_OK);
-        trees_only_last(&vs->ir, components, tc, trees_last);
+        CHECK(first_step(&vs->ir, components, tc, 1, NULL) ==
+              (own_order ? SGX535_VERTEX_STEP_OWN_ORDER : SGX535_VERTEX_STEP_ALL_TEMPS));
         CHECK(sgx535_vertex_nir_link(vs->scratch, components, tc, 1, &textured[matrix]) ==
               SGX535_VERTEX_OK);
         got = poulsback_vertex_shader_program_biased(vs, components, tc, 1, 0, NULL, NULL);
@@ -12395,7 +12410,7 @@ int main(void)
     vertex_array_link();
     vertex_shorter_link();
     vertex_replacement_link();
-    vertex_last_step();
+    vertex_later_steps();
     vertex_matrix_link();
     vertex_clip_link();
     vertex_texture();

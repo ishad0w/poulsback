@@ -106,8 +106,8 @@ Other indexed temporaries become if-else trees of direct accesses, then selects.
 
 The trees are refused when they pass the IR or temporary limits (a nest of two
 loops over a vec4[11] is), or take the IR but not the link (the outputs' emits
-and moves pass the IR limit, or their values the temporaries that the steps of
-the [link](#linking-and-scheduling) before the last may take).
+and moves pass the IR limit, or their values the temporaries that the first step of
+the [link](#linking-and-scheduling) may take).
 
 ### Scratch arrays
 
@@ -155,8 +155,8 @@ array (passed on, copied whole), or an index that is not 32 bits.
 Order of attempts. The trees come first, so a program they take keeps its words.
 `sgx535_nir_vertex_ir` tries scratch only after they are refused. `poulsback_vertex.c` also keeps
 the scratch program of a shader the trees took, and links it for each layout the trees' program
-does not link before the [last step](#linking-and-scheduling). A layout neither links so tries both
-again with that step.
+does not link by the [first step](#linking-and-scheduling). A layout neither links so tries both
+again with each later step.
 
 The order matters for speed. `vs-matrix-write-dynamic.vert` is 214 instructions with 16 loads in
 scratch and 360 without loads as the trees' program. A frame of a test of its shape kept the GPU
@@ -188,8 +188,8 @@ an API loop limit; other loops remain native TEST/BR control flow. Straight cond
 selects.
 
 Registers. Ordinary 16-slot allocation retains priority. A register refusal can
-then reuse mutable values by CFG liveness within the same 48 physical
-temporaries shared with SSA values. This retry sends only single-use comparisons
+then reuse mutable values by CFG liveness within the 48 physical
+temporaries that a link ordinarily has, shared with SSA values. This retry sends only single-use comparisons
 with unmodified operands and a finite constant directly to TEST, branching on the
 original predicate; other comparisons retain their arithmetic lowering.
 
@@ -263,8 +263,8 @@ reads of its elements, which are SA registers or literals (at most 192 elements,
 default; `nir_uniform_selects.h`, which the fragment backend shares).
 
 A shader has up to three programs, and each draw layout takes the first that links for it. When none
-does, all three are tried again in the same order with the link's
-[last step](#linking-and-scheduling):
+does, all three are tried again in the same order with each
+[later step](#linking-and-scheduling) of the link:
 
 1. the shorter program (`sgx535_nir_vertex_ir_shorter`), if there is one: only the uniforms the
    conditions read are selects, found after the optimizer, so an if that became selects does not
@@ -280,8 +280,8 @@ layout they link is linked whatever becomes of the shorter program.
 
 When the first program is refused, the shorter one takes its place, but only if it links with the
 varyings its fragment shader reads, in the shortest form a draw may have (colours not clamped, any
-element width). Without and with scratch it is first tried without the link's last step, then
-with it; with it the constant tables also stay fetched when only that step links them. Otherwise
+element width). Without and with scratch it is first tried with the link's first step, then with
+each later one, whose constant tables also stay fetched when no earlier step links them. Otherwise
 the first refusal stands and `glLinkProgram` can fail with it. That also refuses a shader whose
 tables, fetched, would link for a few layouts only: its other draws would be skipped without an
 error of GL. The varyings are known only for a shader linked together with its
@@ -293,7 +293,7 @@ more, and it reads the same inputs and units. An array of a few elements often g
 takes more instructions than its selects. It costs more compiles, for these shaders alone: one, or
 two when the constant tables are tried as trees; up to four when the first program is refused or uses
 scratch, as the shorter one is then tried in scratch too. A refused one whose tables do not link
-fetched is compiled again for the last step, up to eight in all. Each is repeated when it runs out
+fetched is compiled again for each later step, up to twelve in all. Each is repeated when it runs out
 of registers or constants.
 
 An index outside its array is undefined in GLSL. It may read another element than the first program
@@ -304,9 +304,9 @@ index into a phi of its own, and without the stride every dword in reach is an e
 whose first program lacks such a stride gets a shorter program for that too. The fragment backend
 does not use these strides.
 
-How to check: `vertex_shorter_link`, `vertex_replacement_link` and `vertex_last_step` in `test_blitter_fs.c`,
-`loop_selects` and `bounded_phi_selects` in `test_shader_indices.c`, and the `vs-lights*.vert`,
-`vs-skin*.vert` and `vs-index-bounded.vert` programs of `tests/compiler` in the
+How to check: `vertex_shorter_link`, `vertex_replacement_link` and `vertex_later_steps` in
+`test_blitter_fs.c`, `loop_selects` and `bounded_phi_selects` in `test_shader_indices.c`, and the
+`vs-lights*.vert`, `vs-skin*.vert` and `vs-index-bounded.vert` programs of `tests/compiler` in the
 [fs-pins gate](../../development/tests.md#fs-pins-gate).
 
 On a GMA 500 a scene of 20,000 vertices with one or eight lights takes 29 to 43 % of its earlier
@@ -349,8 +349,8 @@ For a program without texture reads, the compile also links the least every draw
 contains (no texture coordinates, clip planes or point size) with F32 elements of
 four, three, two and one components, the same width for every element, and refuses
 the program only when
-none of them fits (`SGX535_VERTEX_RANGE` from each of the shader's programs, also with
-[the link's last step](#linking-and-scheduling)): a size, so that refusal fails the link.
+none of them fits (`SGX535_VERTEX_RANGE` from each of the shader's programs by
+[every step of the link](#linking-and-scheduling)): a size, so that refusal fails the link.
 
 A narrower element matters: its missing components read GL's defaults (0, 0, 0,
 1), and the link joins a multiply-add by 1.0 with the product it adds, whose own
@@ -447,7 +447,7 @@ refused by name when it is drawn (the GLSL link succeeds).
 
 | Resource | Limit |
 | --- | --- |
-| Temporaries | 48 without spills (last-use allocation) |
+| Temporaries | 64 without spills (last-use allocation); more than 48 only by the [last step](#linking-and-scheduling) of a link |
 | IR instructions | 1023 |
 | Encoded USE instructions per link | at most 2048, half a 32 KiB code page: the USE program counter's 12 bits keep a program inside one page and a relative branch within -2048..2047 |
 | Inputs | 32 logical vec4 inputs (128 PA words) |
@@ -461,7 +461,7 @@ component/unpack semantics
 ([direct and staged inputs](../mesa/draw-state.md#direct-and-staged-inputs)).
 
 The screen reports 192 instructions for the vertex stage (what an ARB program may declare, in
-vec4 instructions, each about four of the backend's), its 48 temporaries, a
+vec4 instructions, each about four of the backend's), its 64 temporaries, a
 64 KiB constant buffer (16384 components) and `indirect_const_addr`: an indexed
 uniform reaches the adapter as an indexed load, never as st's if-else trees.
 
@@ -472,14 +472,26 @@ read from the register itself, where it is not written before the reader. One th
 temporaries can be encoded again with each output's values computed just before the output, but not
 a program with branches, registers, scratch accesses or loads of four dwords.
 
-The first of these that encodes is taken:
+A link has three steps (`enum sgx535_vertex_step`). `poulsback_vertex.c` takes a later one only for
+a layout that no program of the shader links by the ones before, so that arrays in scratch come
+before if-else trees that need it ([order of attempts](#scratch-arrays)):
 
-1. The first form within the 48 temporaries, or reordered within eleven.
-2. The second form within eleven temporaries, also reordered.
-3. The first form reordered within 48, then the second.
-4. The last step: the second form in its own order within 48. `poulsback_vertex.c` takes it only for
-   a layout that no program of the shader links by steps 1 to 3, so that arrays in scratch come
-   before if-else trees that need it ([order of attempts](#scratch-arrays)).
+1. The first of these that encodes: the first form within 48 temporaries, or reordered within
+   eleven; the second form within eleven, also reordered; the first form reordered within 48, then
+   the second.
+2. The second form in its own order within 48.
+3. The second form within all 64 temporaries, in its own order or reordered. Typical are skinning
+   that computes the whole position before the whole normal (`vs-skin-position-first.vert`) and
+   fixed-function lighting of both sides by many lights.
+
+A vertex task has [192 temporaries](../../hardware/shaders.md#vertex-task-instances) for its
+instances: four of 48 each, three of more than that. The words of a layout that links within 48 do
+not depend on the third step.
+
+A draw can still change its program by it. Where the context first asks for a layout with biased or
+scaled coordinates and takes the plain one only when that does not link, the asked layout may link by
+the third step alone. The draw then runs it with up to 64 temporaries, though the plain layout links
+within 48. Both draw the same; the biased one saves the fragment program's work on the coordinates.
 
 Failed attempts leave the caller's output untouched.
 

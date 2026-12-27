@@ -90,17 +90,17 @@ static uint64_t ds0_address(uint64_t pds, uint32_t word)
 {
     return pds + 4u * (word / 8u * 16u + word % 8u);
 }
-static struct sgx535_vertex_code many_temps(void)
+static struct sgx535_vertex_code many_temps(unsigned temps)
 {
-    struct sgx535_vertex_instruction ir[71] = {{0}};
+    struct sgx535_vertex_instruction ir[2u * SGX535_VERTEX_TEMPS + 3u] = {{0}};
     struct sgx535_vertex_code encoded;
-    unsigned count = 34, last = 0;
-    for (unsigned i = 0; i < 34; i++)
+    unsigned count = temps, last = 0;
+    for (unsigned i = 0; i < temps; i++)
         ir[i] = (struct sgx535_vertex_instruction){
             .opcode = SGX535_VERTEX_MOV,
             .output = -1,
             .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)(i % 32u)}}};
-    for (unsigned i = 1; i < 34; i++) {
+    for (unsigned i = 1; i < temps; i++) {
         ir[count] = (struct sgx535_vertex_instruction){
             .opcode = SGX535_VERTEX_MAD,
             .output = -1,
@@ -114,12 +114,14 @@ static struct sgx535_vertex_code many_temps(void)
             .opcode = SGX535_VERTEX_MOV,
             .output = (int8_t)c,
             .source = {{SGX535_VERTEX_VALUE, 0, 0, (uint16_t)last}}};
-    CHECK(sgx535_vertex_encode(ir, count, 4, &encoded) == SGX535_VERTEX_OK && encoded.temps == 34);
+    CHECK(sgx535_vertex_encode_within(ir, count, 4, SGX535_VERTEX_TEMPS, NULL, &encoded) ==
+              SGX535_VERTEX_OK &&
+          encoded.temps == temps);
     return encoded;
 }
 /* The INDEXLIST at ENTRY: COUNT indices at INDEX, word 2 W2 (32-bit indices,
  * FLATSHADE) with the input bound for N elements (low-temp: 16 up to 7, 14 at 8;
- * the 34-temp control: 5), the vertex PDS
+ * 34 temporaries: 5; 64: 3), the vertex PDS
  * with ELEMENTS and PROGRAM, output DWORDS. */
 static void check_indexlist(const uint32_t *entry, uint32_t count, uint64_t index, uint32_t w2,
                             const struct poulsback_frame_gpu_element *elements, uint32_t n,
@@ -156,8 +158,8 @@ static void check_indexlist(const uint32_t *entry, uint32_t count, uint64_t inde
     task = word_at(ds0_address(pds, 2u * n));
     CHECK(task & 0x00200000u);
     CHECK(word_at(ds0_address(pds, 2u * n + 1u)) == p->temps << 27);
-    if (n == 8u && p->temps == 34)
-        CHECK(word_at(pds + 36u) == 1u); /* high TRC bits, DS1[1] beside the stride */
+    /* the count's bits from 5 on, in DS1 behind the strides (one, or none for a constant input) */
+    CHECK(word_at(pds + 32u + (elements[0].stride ? 4u : 0u)) == p->temps >> 5);
     CHECK(!memcmp(fake_bytes(program_va(task), p->instruction_count * 8u), p->words,
                   p->instruction_count * 8u));
     if (elements[0].stride) {
@@ -5127,8 +5129,11 @@ int main(void)
     /* Eight live inputs and POSITION alone: the output partition must fit
      * the fourteen input instances, even though sixteen outputs fit storage. */
     const unsigned live_inputs[] = {8, 9, 16, 17, 29, 32};
-    for (unsigned form = 0; form < 12; form++) {
-        unsigned inputs = live_inputs[form / 2u], high = form % 2u;
+    const unsigned high_temps[] = {
+        0, 34, SGX535_VERTEX_USUAL_TEMPS, SGX535_VERTEX_USUAL_TEMPS + 1u, 63, SGX535_VERTEX_TEMPS};
+    for (unsigned form = 0; form < 6u * ARRAY_SIZE(high_temps); form++) {
+        unsigned inputs = live_inputs[form / ARRAY_SIZE(high_temps)],
+                 high = high_temps[form % ARRAY_SIZE(high_temps)];
         struct sgx535_vertex_instruction ir[128] = {{0}};
         struct sgx535_vertex_code encoded;
         for (unsigned c = 0; c < 4; c++)
@@ -5144,7 +5149,7 @@ int main(void)
             }
         CHECK(sgx535_vertex_encode(ir, 4u * inputs, 4, &encoded) == SGX535_VERTEX_OK);
         if (high)
-            encoded = many_temps();
+            encoded = many_temps(high);
         const struct poulsback_frame_gpu_program live = {1000u + form, encoded.words,
                                                          encoded.instruction_count, encoded.temps};
         d = (struct poulsback_frame_gpu_draw){.program = &live,
@@ -5174,6 +5179,8 @@ int main(void)
             &(struct poulsback_frame_buffer){depth.handle, 0, depth.gpu_va, depth.size}, &job));
         memcpy(entry, ta_stream(&job) + TA_HEADER, 44);
         check_indexlist(entry + 6, 3, d.index_address, 0, d.element, d.element_count, &live, 4);
+        /* more than 48 temporaries: three instances in 192, and no fourth vertex in the partition */
+        CHECK(high <= SGX535_VERTEX_USUAL_TEMPS || (entry[8] >> 28 == 2u && entry[9] >> 28 == 2u));
     }
     poulsback_frame_writer_destroy(w);
     prepared_mixed_frame();

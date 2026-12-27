@@ -167,6 +167,12 @@ program links (or, as an ARB program, loads), and then:
 - its draws with such a texture are skipped for their temporaries;
 - its draws whose textures the unit reads directly run.
 
+A vertex program has no spill. With more than 64 live scalar temporaries (fewer in one with loops) it
+does not link. If it reads a texture, or if only the values of its varyings pass the limit, it links,
+but its draws are skipped, each named in the log. So are draws with fixed-function lighting of both
+sides by more lights than fit: how many do depends on the kinds of the lights, on the specular
+exponent and on `GL_COLOR_MATERIAL`.
+
 A fragment program with derivatives (`dFdx`, `dFdy`, `fwidth`), or with branches or loops on
 per-pixel values that the compiler does not turn into selects, never takes the spill: past the
 register budget it still links or loads, but its draws are skipped, each named in the log.
