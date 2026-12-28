@@ -2314,16 +2314,21 @@
  		bus->adapter.owner = THIS_MODULE;
  		snprintf(bus->adapter.name,
  			 sizeof(bus->adapter.name),
-@@ -420,6 +520,8 @@
+@@ -420,15 +520,22 @@
  		bus->adapter.algo_data	= dev_priv;
  
  		bus->adapter.algo = &gmbus_algorithm;
-+		if (bus->hw_only)
+-		ret = i2c_add_adapter(&bus->adapter);
++		if (bus->hw_only) {
 +			bus->adapter.quirks = &tnc_gmbus_quirks;
- 		ret = i2c_add_adapter(&bus->adapter);
++			bus->adapter.nr = TNC_I2C_GMBUS + i;
++			ret = i2c_add_numbered_adapter(&bus->adapter);
++		} else {
++			ret = i2c_add_adapter(&bus->adapter);
++		}
  		if (ret)
  			goto err;
-@@ -427,8 +529,9 @@
+ 
  		/* By default use a conservative clock rate */
  		bus->reg0 = i | GMBUS_RATE_100KHZ;
  
@@ -2335,7 +2340,7 @@
  	}
  
  	gma_intel_i2c_reset(&dev_priv->dev);
-@@ -436,10 +539,8 @@
+@@ -436,10 +543,8 @@
  	return 0;
  
  err:
@@ -2348,7 +2353,7 @@
  	kfree(dev_priv->gmbus);
  	dev_priv->gmbus = NULL;
  	return ret;
-@@ -482,17 +583,11 @@
+@@ -482,17 +587,11 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
  	int i;
  
@@ -4193,6 +4198,22 @@
  	mutex_unlock(&dev->mode_config.mutex);
  
  	return;
+--- a/oaktrail_lvds_i2c.c
++++ b/oaktrail_lvds_i2c.c
+@@ -159,7 +159,12 @@
+ 	set_clock(chan, 1);
+ 	udelay(50);
+ 
+-	ret = i2c_bit_add_bus(&chan->base);
++	if (IS_TNC(dev)) {
++		chan->base.nr = TNC_I2C_LVDS_DDC;
++		ret = i2c_bit_add_numbered_bus(&chan->base);
++	} else {
++		ret = i2c_bit_add_bus(&chan->base);
++	}
+ 	if (ret < 0) {
+ 		kfree(chan);
+ 		return ERR_PTR(ret);
 --- a/opregion.c
 +++ b/opregion.c
 @@ -22,12 +22,12 @@
@@ -5623,17 +5644,23 @@
  
  #define DRIVER_MAJOR 1
  #define DRIVER_MINOR 0
-@@ -36,7 +41,8 @@
+@@ -36,7 +41,14 @@
  
  #define IS_PSB(drm) ((to_pci_dev((drm)->dev)->device & 0xfffe) == 0x8108)
  #define IS_MRST(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x4100)
 -#define IS_CDV(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x0be0)
 +/* Tunnel Creek (Atom E6xx, HW-TNC-001 to HW-TNC-016): IS_MRST matches it too. */
 +#define IS_TNC(drm) (to_pci_dev((drm)->dev)->device == 0x4108)
++
++/* HW-TNC-008: the numbers of Tunnel Creek's I2C buses. The driver of the companion chip's controller
++ * takes number 0 or fails, and loads later. */
++#define TNC_I2C_GMBUS 32 /* the first of GMBUS_NUM_PORTS */
++#define TNC_I2C_SDVO_DDC 40
++#define TNC_I2C_LVDS_DDC 41
  
  /* Hardware offsets */
  #define PSB_VDC_OFFSET		 0x00000000
-@@ -55,6 +61,7 @@
+@@ -55,6 +67,7 @@
  /* PCI configuration */
  #define PSB_GMCH_CTRL		 0x52
  #define PSB_BSM			 0x5C
@@ -5641,7 +5668,7 @@
  #define _PSB_GMCH_ENABLED	 0x4
  #define PSB_PGETBL_CTL		 0x2020
  #define _PSB_PGETBL_ENABLED	 0x00000001
-@@ -183,8 +190,10 @@
+@@ -183,8 +196,10 @@
  #define KSEL_BYPASS_25 6
  #define KSEL_BYPASS_83_100 7
  
@@ -5652,7 +5679,7 @@
  
  struct opregion_header;
  struct opregion_acpi;
-@@ -193,12 +202,14 @@
+@@ -193,12 +208,14 @@
  
  struct psb_intel_opregion {
  	struct opregion_header *header;
@@ -5667,7 +5694,7 @@
  };
  
  struct sdvo_device_mapping {
-@@ -214,6 +225,7 @@
+@@ -214,6 +231,7 @@
  struct intel_gmbus {
  	struct i2c_adapter adapter;
  	struct i2c_adapter *force_bit;
@@ -5675,7 +5702,7 @@
  	u32 reg0;
  };
  
-@@ -382,9 +394,6 @@
+@@ -382,9 +400,6 @@
  	const struct psb_ops *ops;
  	const struct psb_offset *regmap;
  
@@ -5685,7 +5712,7 @@
  	struct psb_gtt gtt;
  
  	/* GTT Memory manager */
-@@ -403,9 +412,9 @@
+@@ -403,9 +418,9 @@
  	struct mutex mmap_mutex;
  
  	struct psb_mmu_driver *mmu;
@@ -5696,7 +5723,7 @@
  	uint8_t __iomem *sgx_reg;
  	uint8_t __iomem *vdc_reg;
  	uint8_t __iomem *aux_reg; /* Auxillary vdc pipe regs */
-@@ -415,18 +424,73 @@
+@@ -415,18 +430,73 @@
  	/* Fencing / irq */
  	uint32_t vdc_irq_mask;
  	uint32_t pipestat[PSB_NUM_PIPE];
@@ -5770,7 +5797,7 @@
  	struct drm_crtc *pipe_to_crtc_mapping[PSB_NUM_PIPE];
  	uint32_t num_pipe;
  
-@@ -444,8 +508,6 @@
+@@ -444,8 +514,6 @@
  	struct intel_gmbus *gmbus;
  	uint8_t __iomem *gmbus_reg;
  
@@ -5779,7 +5806,7 @@
  	/* FIXME: The mappings should be parsed from bios but for now we can
  		  pretend there are no mappings available */
  	struct sdvo_device_mapping sdvo_mappings[2];
-@@ -464,15 +526,10 @@
+@@ -464,15 +532,10 @@
  	struct gma_i2c_chan *lvds_i2c_bus; /* FIXME: Remove this? */
  
  	/* Feature bits from the VBIOS */
@@ -5795,7 +5822,7 @@
  	u32 mipi_ctrl_display;
  
  	unsigned int core_freq;
-@@ -484,7 +541,7 @@
+@@ -484,7 +547,7 @@
  	struct oaktrail_gct_data gct_data;
  
  	/* Oaktrail HDMI state */
@@ -5804,7 +5831,7 @@
  
  	/* Register state */
  	struct psb_save_area regs;
-@@ -492,11 +549,20 @@
+@@ -492,11 +555,20 @@
  	/* Hotplug handling */
  	struct work_struct hotplug_work;
  
@@ -5825,7 +5852,7 @@
  
  	/*
  	 * Used for modifying backlight from
-@@ -504,9 +570,15 @@
+@@ -504,9 +576,15 @@
  	 */
  	struct intel_scu_ipc_dev *scu;
  	struct backlight_device *backlight_device;
@@ -5841,7 +5868,7 @@
  	uint32_t blc_adj1;
  	uint32_t blc_adj2;
  
-@@ -520,20 +592,10 @@
+@@ -520,20 +598,10 @@
  	u32 pipeconf[3];
  	u32 dspcntr[3];
  
@@ -5866,7 +5893,7 @@
  };
  
  static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
-@@ -559,8 +621,6 @@
+@@ -559,8 +627,6 @@
  	/* Setup hooks */
  	int (*chip_setup)(struct drm_device *dev);
  	void (*chip_teardown)(struct drm_device *dev);
@@ -5875,7 +5902,7 @@
  
  	/* Display management hooks */
  	int (*output_init)(struct drm_device *dev);
-@@ -568,14 +628,17 @@
+@@ -568,14 +634,17 @@
  	void (*hotplug_enable)(struct drm_device *dev, bool on);
  	/* Power management hooks */
  	void (*init_pm)(struct drm_device *dev);
@@ -5895,7 +5922,7 @@
  
  	void (*lvds_bl_power)(struct drm_device *dev, bool on);
  
-@@ -589,7 +652,7 @@
+@@ -589,7 +658,7 @@
  };
  
  /* modesetting */
@@ -5904,7 +5931,7 @@
  extern void psb_modeset_cleanup(struct drm_device *dev);
  
  /* framebuffer */
-@@ -599,15 +662,10 @@
+@@ -599,15 +668,10 @@
  					       struct drm_gem_object *obj);
  
  /* fbdev */
@@ -5922,7 +5949,7 @@
  
  /* backlight.c */
  int gma_backlight_init(struct drm_device *dev);
-@@ -618,6 +676,9 @@
+@@ -618,6 +682,9 @@
  
  /* oaktrail_crtc.c */
  extern const struct drm_crtc_helper_funcs oaktrail_helper_funcs;
@@ -5932,7 +5959,7 @@
  
  /* oaktrail_lvds.c */
  extern void oaktrail_lvds_init(struct drm_device *dev,
-@@ -637,9 +698,12 @@
+@@ -637,9 +704,12 @@
  
  /* psb_device.c */
  extern const struct psb_ops psb_chip_ops;
@@ -5945,7 +5972,7 @@
  
  /* cdv_device.c */
  extern const struct psb_ops cdv_chip_ops;
-@@ -731,4 +795,7 @@
+@@ -731,4 +801,7 @@
  #define PSB_WMSVDX32(_val, _offs)	iowrite32(_val, dev_priv->msvdx_reg + (_offs))
  #define PSB_RMSVDX32(_offs)		ioread32(dev_priv->msvdx_reg + (_offs))
  
@@ -7846,7 +7873,7 @@
  }
  
  static const struct i2c_algorithm psb_intel_sdvo_ddc_proxy = {
-@@ -2429,6 +2574,8 @@
+@@ -2429,14 +2574,21 @@
  	snprintf(sdvo->ddc.name, I2C_NAME_SIZE, "SDVO DDC proxy");
  	sdvo->ddc.dev.parent = dev->dev;
  	sdvo->ddc.algo_data = sdvo;
@@ -7854,8 +7881,13 @@
 +	sdvo->ddc.quirks = sdvo->i2c->quirks;
  	sdvo->ddc.algo = &psb_intel_sdvo_ddc_proxy;
  
++	if (IS_TNC(dev)) {
++		sdvo->ddc.nr = TNC_I2C_SDVO_DDC;
++		return i2c_add_numbered_adapter(&sdvo->ddc) == 0;
++	}
  	return i2c_add_adapter(&sdvo->ddc) == 0;
-@@ -2437,6 +2584,7 @@
+ }
+ 
  bool psb_intel_sdvo_init(struct drm_device *dev, int sdvo_reg)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
@@ -7863,7 +7895,7 @@
  	struct gma_encoder *gma_encoder;
  	struct psb_intel_sdvo *psb_intel_sdvo;
  	int i;
-@@ -2448,22 +2596,29 @@
+@@ -2448,22 +2600,29 @@
  	psb_intel_sdvo->sdvo_reg = sdvo_reg;
  	psb_intel_sdvo->target_addr = psb_intel_sdvo_get_target_addr(dev, sdvo_reg) >> 1;
  	psb_intel_sdvo_select_i2c_bus(dev_priv, psb_intel_sdvo, sdvo_reg);
@@ -7900,7 +7932,7 @@
  			DRM_DEBUG_KMS("No SDVO device found on SDVO%c\n",
  				      IS_SDVOB(sdvo_reg) ? 'B' : 'C');
  			goto err;
-@@ -2518,9 +2673,12 @@
+@@ -2518,9 +2677,12 @@
  	return true;
  
  err:

@@ -72,6 +72,7 @@ struct i2c_algorithm {
 };
 struct i2c_adapter {
     void *owner, *algo_data;
+    int nr;
     unsigned int class; /* to Linux 6.6 */
     char name[I2C_NAME_SIZE];
     bool added;
@@ -194,7 +195,7 @@ static void kfree(void *p)
     allocations--;
     free(p);
 }
-static int i2c_add_adapter(struct i2c_adapter *adapter)
+static int add_adapter(struct i2c_adapter *adapter)
 {
     /* The port's message limits before a client can use the proxy. */
     assert(adapter->quirks);
@@ -205,6 +206,19 @@ static int i2c_add_adapter(struct i2c_adapter *adapter)
     adapter->added = true;
     adapters++;
     return 0;
+}
+/* HW-TNC-008: on Tunnel Creek the proxy has a number of its own; elsewhere the I2C core chooses. */
+#define TNC_I2C_SDVO_DDC 40
+static bool tunnel_creek;
+static int i2c_add_adapter(struct i2c_adapter *adapter)
+{
+    assert(!tunnel_creek);
+    return add_adapter(adapter);
+}
+static int i2c_add_numbered_adapter(struct i2c_adapter *adapter)
+{
+    assert(tunnel_creek && adapter->nr == TNC_I2C_SDVO_DDC);
+    return add_adapter(adapter);
 }
 static void i2c_del_adapter(struct i2c_adapter *adapter)
 {
@@ -302,7 +316,6 @@ static u8 psb_intel_sdvo_get_target_addr(struct drm_device *dev, int sdvo_reg)
     (void)dev;
     return sdvo_reg == SDVOB ? 0x70 : 0x72;
 }
-static bool tunnel_creek;
 #define IS_TNC(dev) ((void)(dev), tunnel_creek)
 static int bit_banged, bus_speed;
 static void gma_intel_gmbus_set_speed(struct i2c_adapter *adapter, int speed)

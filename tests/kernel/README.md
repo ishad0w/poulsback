@@ -83,6 +83,7 @@ These need a staged kernel build or the locked Linux source:
   device with every output: no connector of the freed encoder, allocation or DDC adapter stays,
   and another encoder's connector does. Its HDMI detection, polled on Tunnel Creek alone,
   reads no EDID in a poll that finds a monitor connected already; nor, on 6.1, does its VGA detection.
+  On Tunnel Creek the DDC adapter has its fixed bus number (HW-TNC-008).
   Tunnel Creek's receiver gets each argument of a command alone, on one hold of the bus (HW-TNC-015).
   A DDC transfer sends its bus switch and the monitor's messages on one hold too, and touches no port
   behind a closed gate; and a command keeps its hold until its answer is read, whatever fails.

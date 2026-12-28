@@ -139,9 +139,10 @@ file, and
 The Linux integration patch of each kernel series (`gma500.patch` in
 [`kernel/linux/`](kernel/linux/)) and combined kernel modules retain the applicable GPL
 conditions. The gma500 files it changes keep their own notices: most are `GPL-2.0-only`, while
-`power.c`, `power.h`, `opregion.c`, `opregion.h`, `intel_gmbus.c` and `psb_intel_sdvo.c` carry
-MIT-style permission notices (Intel's, and also Dave Airlie's for `intel_gmbus.c` and
-`psb_intel_sdvo.c`), which their patched versions retain. Separable MIT files keep their grants.
+`power.c`, `power.h`, `opregion.c`, `opregion.h`, `intel_gmbus.c`, `oaktrail_lvds_i2c.c` and
+`psb_intel_sdvo.c` carry MIT-style permission notices (Intel's, and also Dave Airlie's for
+`intel_gmbus.c` and `psb_intel_sdvo.c`, and ATRON electronic's for `oaktrail_lvds_i2c.c`), which
+their patched versions retain. Separable MIT files keep their grants.
 `MODULE_LICENSE("GPL")` is kernel metadata, not a source licence. The [GPLv2
 text](LICENSES/GPL-2.0-only.txt) and [Linux syscall exception](LICENSES/Linux-syscall-note.txt)
 are included.

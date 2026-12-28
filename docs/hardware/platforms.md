@@ -257,7 +257,11 @@ Trail's split and watermarks ([HW-GMA600-015](../re/register.md#hw-gma600-015)) 
 
 <a id="hw-tnc-008"></a>**HW-TNC-008, the SDVO control bus.** The driver sets up device 3's GMBUS (pin
 pair 5, 100 kHz) without GPIO adapters, bit-bang fallback or client probing; the ports share
-the one controller, so one transfer runs at a time, and a message has at most 256 bytes. The SDVO
+the one controller, so one transfer runs at a time, and a message has at most 256 bytes. The eight
+ports are Linux's I2C buses 32 to 39, the DDC proxy of the SDVO output is bus 40 and the LVDS panel's DDC
+(HW-TNC-002) bus 41. The driver of the I2C controller in the EG20T companion chip (`i2c_eg20t`) takes bus
+0 or fails, and this driver loads before it, from the initramfs; so it leaves the low numbers free. On
+the other GPUs its buses take the first free numbers. The SDVO
 output (HW-TNC-009) takes the receiver's address from the VBT's entry for this port. Without one it
 takes `0x70`, or `0x72` when the VBT gives `0x70` to the other port. When no receiver answers there, the
 driver logs that the output did not start.
