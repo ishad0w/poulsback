@@ -772,7 +772,9 @@ lane (`outside_uniform`). GLSL leaves the value undefined, but the program is
 legal where no pixel uses it: in the last round of a loop over all of `s` that
 reads `s[i + 1]` behind an exit every pixel takes before. Such a dword is no
 constant of the draw, so the buffer need not hold it, and the uniform that lies
-there is not read.
+there is not read. The read keeps the lanes inside alone: before the first uniform there
+is no dword at all
+([fs-uniform-struct-below.frag](../../../tests/compiler/fs-uniform-struct-below.frag)).
 
 This is told by the variable's size, before the offset joins its first dword.
 A large nest of loops can fold an offset only after integers have become floats, as each

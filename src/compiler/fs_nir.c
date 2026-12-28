@@ -1151,7 +1151,8 @@ static bool cut_depth(nir_builder *b, nir_intrinsic_instr *in, void *data)
 
 /* The lanes of a uniform read at a constant offset outside its variable are 0. An unrolled loop has
  * such reads in rounds that no pixel reaches: of s[i + 1] in the last one, for a loop over all of
- * s. Before fold_uniform_offsets, as the variable is no longer known after it. A read at offset 0
+ * s. The read left has the lanes inside alone, as the constant buffer may begin with the variable.
+ * Before fold_uniform_offsets, as the variable is no longer known after it. A read at offset 0
  * is the variable's own, so a uniform that a draw's buffer lacks is still refused at the draw.
  * DATA: constant_offset()'s FLOATS. */
 static bool outside_uniform(nir_builder *b, nir_intrinsic_instr *in, void *data)
@@ -1160,14 +1161,24 @@ static bool outside_uniform(nir_builder *b, nir_intrinsic_instr *in, void *data)
     int64_t offset;
     if (in->def.bit_size != 32 || !constant_offset(in, *(const bool *)data, &offset))
         return false;
-    const uint32_t range = nir_intrinsic_range(in); /* 0: not known; UINT32_MAX: its end is not */
-    if (!offset || !range || (offset > 0 && offset + in->def.num_components <= range))
+    const int64_t range = nir_intrinsic_range(in); /* 0: not known; UINT32_MAX: its end is not */
+    const unsigned count = in->def.num_components;
+    if (!offset || !range || (offset > 0 && offset + count <= range))
         return false;
-    b->cursor = nir_after_instr(&in->instr);
-    for (unsigned c = 0; c < in->def.num_components; c++)
-        lane[c] =
-            offset + c < 0 || offset + c >= range ? nir_imm_int(b, 0) : nir_channel(b, &in->def, c);
-    nir_def_rewrite_uses_after(&in->def, nir_vec(b, lane, in->def.num_components));
+    const int64_t first = MAX2(offset, 0), end = MIN2(offset + count, range);
+    b->cursor = nir_before_instr(&in->instr);
+    nir_def *inside = first < end
+                          ? nir_load_uniform(b, (unsigned)(end - first), 32, nir_imm_int(b, 0),
+                                             .base = nir_intrinsic_base(in) + (int)first,
+                                             .range = (unsigned)(range - first),
+                                             .dest_type = nir_intrinsic_dest_type(in))
+                          : NULL;
+    for (unsigned c = 0; c < count; c++) {
+        const int64_t at = offset + c;
+        lane[c] = at < first || at >= end ? nir_imm_int(b, 0)
+                                          : nir_channel(b, inside, (unsigned)(at - first));
+    }
+    nir_def_replace(&in->def, nir_vec(b, lane, count));
     return true;
 }
 
