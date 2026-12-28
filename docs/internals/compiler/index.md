@@ -261,13 +261,17 @@ done. In a fragment program:
 - When an outer loop leaves by its own exit in the round in which the cap ended an inner one, the
   values its rounds hand on are those of that round's top.
 
-Two gaps remain:
+In a vertex program every value of a loop that the code behind it reads is copied on the way out,
+and the cap's way out has copies of its own (`cap_break`), with the same values: those of the loop's
+first exit as the top found them, or 0. What every round computes alike is computed ahead of the
+loop. The copies stand behind the loop, and only the cap's way passes them. A round itself has a
+move more only for a value that it computes anew and the code behind the loop reads: the new value
+and the one the top found then exist side by side. When an outer loop
+leaves by its own exit in the round in which the cap ended an inner one, its values are the exit's.
 
-- A fragment value that a round computes anew and does not hand on is undefined behind a loop that
-  was entered with the cap used up: by an earlier or an outer loop, or at a cap of 0 any loop.
-- A vertex program copies the values the code behind a loop reads on the way through the top or an
-  exit, and the cap's way out passes no such copy. When the cap ends its loop, a value read behind
-  it can be undefined or of another round, with one exit too.
+One gap remains: a fragment value that a round computes anew and does not hand on is undefined
+behind a loop that was entered with the cap used up: by an earlier or an outer loop, or at a cap of
+0 any loop.
 
 ### Known bounds
 

@@ -13,8 +13,8 @@
 #include <stdint.h>
 
 /* GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS. Eight reads of RGBA8, LINEAR, CLAMP_TO_BORDER, made in USE,
- * fit a program's 1023 instructions and 128 SA constants; twelve do not. Heavier forms can still be
- * refused at the link. */
+ * fit a program's 128 SA constants; twelve do not. Heavier forms can still be refused at the
+ * link. */
 #define POULSBACK_VERTEX_TEXTURE_UNITS 8u
 _Static_assert(POULSBACK_VERTEX_TEXTURE_UNITS <= SGX535_VERTEX_SAMPLERS,
                "the published vertex units are units of the program");
@@ -34,6 +34,9 @@ struct poulsback_fragment_texture;
 struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_shader *,
                                                                const char **refusal);
 void poulsback_vertex_shader_destroy(struct poulsback_vertex_shader *);
+/* No layout of more than OUTPUTS dwords a vertex links from here on (SGX535_VERTEX_OUTPUTS without
+ * this). */
+void poulsback_vertex_shader_limit_outputs(struct poulsback_vertex_shader *, uint32_t outputs);
 /* Why no draw of VS can link, or NULL. A program that samples is not tried: its words depend on the
  * draw's sampler forms. */
 const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs);

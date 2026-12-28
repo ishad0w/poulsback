@@ -859,11 +859,11 @@ int main(void)
     /* the vertex stage's limits are the backend's, and its shaders come as NIR */
     {
         const struct pipe_shader_caps *vs = &screen->shader_caps[MESA_SHADER_VERTEX];
-        /* The instruction limit counts ARB vec4 instructions, each up to four of the
-         * scalarizing backend's entries, with room for its fixed code; at least the 128 that
-         * ARB_vertex_program asks */
+        /* The instruction limit counts ARB vec4 instructions: at least the 128 that
+         * ARB_vertex_program asks, and so many of 16 entries each fit, with room for the
+         * program's fixed code */
         assert(vs->max_instructions >= 128u &&
-               vs->max_instructions * 4u + 128u <= SGX535_VERTEX_MAX_INSTRUCTIONS + 1u &&
+               vs->max_instructions * 16u + 128u <= SGX535_VERTEX_MAX_INSTRUCTIONS + 1u &&
                vs->max_alu_instructions == vs->max_instructions &&
                vs->max_temps == SGX535_VERTEX_TEMPS &&
                vs->supported_irs == 1u << PIPE_SHADER_IR_NIR);

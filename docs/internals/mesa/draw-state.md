@@ -590,8 +590,8 @@ Refusals:
 
 - A shader that does not write an enabled plane's distance has no program for the
   draw.
-- One of more than 44 vertex dwords has none either (skipped as "program for the
-  elements").
+- On GMA 600, one of more than 44 vertex dwords has none either (skipped as "program for
+  the elements").
 
 A draw without planes has none of these words.
 

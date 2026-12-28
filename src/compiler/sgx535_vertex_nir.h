@@ -62,7 +62,6 @@ struct sgx535_vertex_nir_output {
     uint8_t invariant;
 };
 struct sgx535_vertex_nir_program {
-    struct sgx535_vertex_instruction instruction[SGX535_VERTEX_MAX_INSTRUCTIONS];
     uint32_t count;
     struct sgx535_vertex_source position[4];
     bool has_position;
@@ -73,7 +72,9 @@ struct sgx535_vertex_nir_program {
     struct sgx535_vertex_constant constant[SGX535_VERTEX_CONSTANTS];
     uint32_t constant_count, zero, one; /* zero, one: SA of 0.0 and 1.0 */
     uint32_t snorm8, snorm16;           /* SA of 1/127 and 1/32767 */
-    /* Read-only F32 arrays a non-constant index reads; the draw's copy holds them before CB0. */
+    /* Read-only arrays a non-constant index reads, as F32, or in the last program as the integers
+     * they are, and behind them that program's literals that SA has no room for; the draw's copy
+     * holds them before CB0. */
     uint32_t memory_words;
     uint32_t memory[SGX535_VERTEX_MAX_MEMORY_WORDS];
     /* The program reads CB0 dwords below this one from the copy at known indices, so the draw's
@@ -92,30 +93,50 @@ struct sgx535_vertex_nir_program {
      * fetched: with a later STEP it may keep the fetches. Without this flag STEP changes
      * nothing. */
     bool tables_unlinked;
+    struct sgx535_vertex_instruction instruction[SGX535_VERTEX_MAX_INSTRUCTIONS]; /* COUNT set */
 };
+/* What P takes to copy or keep: it ends with its last instruction. */
+static inline size_t sgx535_vertex_nir_bytes(const struct sgx535_vertex_nir_program *p)
+{
+    return offsetof(struct sgx535_vertex_nir_program, instruction) +
+           p->count * sizeof(p->instruction[0]);
+}
 /* The steps of a link, in their order; a later one is only for a draw that no program of the shader
  * links by an earlier one (docs/internals/compiler/vertex.md#linking-and-scheduling). */
 enum sgx535_vertex_step {
     SGX535_VERTEX_STEP_ORDINARY,  /* both forms, also reordered, within SGX535_VERTEX_USUAL_TEMPS */
     SGX535_VERTEX_STEP_OWN_ORDER, /* the form that reads registers in place, as it stands */
     SGX535_VERTEX_STEP_ALL_TEMPS, /* that form, also reordered, within SGX535_VERTEX_TEMPS */
+    SGX535_VERTEX_STEP_LONG,      /* the same past the usual instructions, to the end of a page */
     SGX535_VERTEX_STEPS
 };
 struct nir_shader;
 enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *,
                                                struct sgx535_vertex_nir_program *out);
-/* The program with every F32 array a non-constant index reaches in the instance's scratch area;
- * UNSUPPORTED when there is no such array or its area is past SGX535_VERTEX_LOCAL_MAX_STRIDE. */
+/* The arrays a non-constant index reaches that lie in the instance's scratch area. */
+enum sgx535_vertex_scratch {
+    SGX535_VERTEX_SCRATCH_NONE,
+    SGX535_VERTEX_SCRATCH_F32, /* those of floats, and matrices */
+    SGX535_VERTEX_SCRATCH_ALL  /* also those of integers and Booleans, and those in a struct */
+};
+/* The program with those arrays in the scratch area; UNSUPPORTED when there is no array of the kind
+ * that SCRATCH adds or the area is past SGX535_VERTEX_LOCAL_MAX_STRIDE. */
 enum sgx535_vertex_status sgx535_nir_vertex_ir_scratch(const struct nir_shader *,
+                                                       enum sgx535_vertex_scratch scratch,
                                                        struct sgx535_vertex_nir_program *out);
 /* The program with selects only where FIRST, which sgx535_nir_vertex_ir made of the same shader,
- * needs them, and with its loops' strides; SCRATCH: its arrays in the scratch area. Constant tables
- * stay fetched when the link's steps up to STEP take them so. UNSUPPORTED also when FIRST has
- * nothing to improve. It can be the longer one, and only FIRST is known to link where it does. */
+ * needs them, and with its loops' strides; SCRATCH: its F32 arrays in the scratch area. Constant
+ * tables stay fetched when the link's steps up to STEP take them so. UNSUPPORTED also when nothing
+ * in FIRST can improve. It can be the longer one, and only FIRST is known to link where it does. */
 enum sgx535_vertex_status
 sgx535_nir_vertex_ir_shorter(const struct nir_shader *,
                              const struct sgx535_vertex_nir_program *first, bool scratch,
                              enum sgx535_vertex_step step, struct sgx535_vertex_nir_program *out);
+/* The program of a shader that the others refuse: it may have SGX535_VERTEX_MAX_INSTRUCTIONS, not
+ * the usual ones. */
+enum sgx535_vertex_status sgx535_nir_vertex_ir_last(const struct nir_shader *,
+                                                    enum sgx535_vertex_scratch scratch,
+                                                    struct sgx535_vertex_nir_program *out);
 /* COMPONENTS[i], input I's element: its component count (1..4), F32 dwords from PA 4I unless
  * PACKED. Packed integers are bytes in one dword (BGRA: blue first) or, with SHORT, halves, two to
  * a dword; unsigned they become c / (2^b - 1), SIGNED max(c / (2^(b-1) - 1), -1), and RAW converts

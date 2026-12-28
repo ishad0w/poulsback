@@ -114,8 +114,8 @@ static struct sgx535_vertex_code many_temps(unsigned temps)
             .opcode = SGX535_VERTEX_MOV,
             .output = (int8_t)c,
             .source = {{SGX535_VERTEX_VALUE, 0, 0, (uint16_t)last}}};
-    CHECK(sgx535_vertex_encode_within(ir, count, 4, SGX535_VERTEX_TEMPS, NULL, &encoded) ==
-              SGX535_VERTEX_OK &&
+    CHECK(sgx535_vertex_encode_within(ir, count, 4, SGX535_VERTEX_TEMPS, SGX535_VERTEX_USUAL_CODE,
+                                      NULL, &encoded) == SGX535_VERTEX_OK &&
           encoded.temps == temps);
     return encoded;
 }

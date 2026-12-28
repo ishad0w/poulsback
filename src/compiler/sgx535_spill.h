@@ -17,9 +17,10 @@ static inline bool sgx535_spill_ahead(const uint32_t *reads, const BITSET_WORD *
     return cx != cy ? cx : reads[x] > reads[y];
 }
 
-/* Which float constant-buffer dwords stay SA registers when SA lacks room for all; SPILL gets the
- * others, read from the draw's copy. READS[w] counts dword w's reads, 0 when it is no candidate
- * (the copy holds raw bits, so an integer must stay). The BUDGET first in rank stay: those of
+/* Which constant-buffer dwords stay SA registers when SA lacks room for all; SPILL gets the
+ * others, read from the draw's copy. READS[w] counts dword w's reads, 0 when it is no candidate, as
+ * its value in the copy would be another. The vertex stage's last
+ * program counts its literals behind the dwords. The BUDGET first in rank stay: those of
  * CONDITION (may be NULL), which branch conditions are computed from, since a fetch skips the
  * invalid pixels or instances whose values a task-uniform branch may take; then the most read; then
  * the lowest. False without memory. */

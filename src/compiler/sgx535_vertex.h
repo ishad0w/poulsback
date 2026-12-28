@@ -16,23 +16,29 @@
 #include "sgx535_use_encode.h"
 #include <stdbool.h>
 
-/* The IR a program may hold, and the USE instructions of its link, the emit included. The program
- * counter has 12 bits, so a program lies inside one 32 KiB page of 4096 instructions
- * (sgx535_use_code_bank.h), and a relative branch reaches -2048..2047 instructions. */
-#define SGX535_VERTEX_MAX_INSTRUCTIONS 1023u
-#define SGX535_VERTEX_MAX_CODE (2u * SGX535_VERTEX_MAX_INSTRUCTIONS + 2u) /* instructions */
-_Static_assert(SGX535_VERTEX_MAX_CODE <= 2048u,
-               "a branch inside a program stays within -2048..2047");
+/* The USE instructions of a program, its emit included: the program counter has 12 bits, so a
+ * program lies inside one 32 KiB page (sgx535_use_code_bank.h). A relative branch reaches
+ * -2048..2047 instructions, so a longer one is refused. */
+#define SGX535_VERTEX_MAX_CODE 4096u
+/* The IR a program may hold: an instruction is at least one of the link's, unless the link drops or
+ * fuses it. */
+#define SGX535_VERTEX_MAX_INSTRUCTIONS (SGX535_VERTEX_MAX_CODE - 1u)
+/* What a program has before its last attempts, which take the whole page: up to here the others are
+ * tried first (sgx535_vertex_nir.h). Inside so much code every branch reaches. */
+#define SGX535_VERTEX_USUAL_INSTRUCTIONS 1023u
+#define SGX535_VERTEX_USUAL_CODE 2048u
 #define SGX535_VERTEX_TEMPS 64u
-/* What a link takes before its last step. A task has room for four instances of so many, for three
- * of SGX535_VERTEX_TEMPS (docs/hardware/shaders.md#vertex-task-instances). */
+/* What a link takes before its last two steps. A task has room for four instances of so many, for
+ * three of SGX535_VERTEX_TEMPS (docs/hardware/shaders.md#vertex-task-instances). */
 #define SGX535_VERTEX_USUAL_TEMPS 48u
 #define SGX535_VERTEX_ATTRIBUTES 128u /* PA registers */
 #define SGX535_VERTEX_CONSTANTS 128u  /* SA registers; sa0 is reserved */
-#define SGX535_VERTEX_OUTPUTS 44u /* POSITION, then a draw's texture coordinates and clip dwords */
+/* The dwords of a vertex, all that a GL draw can ask for: POSITION, ten coordinate sets of four, a
+ * point size and six clip distances. The output partition has 64. */
+#define SGX535_VERTEX_OUTPUTS 51u
 /* bytes; the pipe prologue's limit */
 #define SGX535_VERTEX_LOCAL_MAX_STRIDE SGX535_USE_LOCAL_MAX_STRIDE
-/* mutable values share the TEMP domain and leave the last step's temporaries to the others */
+/* mutable values share the TEMP domain and leave the last two steps' temporaries to the others */
 #define SGX535_VERTEX_REGISTERS SGX535_VERTEX_USUAL_TEMPS
 
 enum sgx535_vertex_status {
@@ -65,7 +71,8 @@ enum sgx535_vertex_opcode {
     SGX535_VERTEX_BR,        /* continues at TARGET when CONDITION (sgx535_vertex_branch) holds */
     SGX535_VERTEX_LOAD4,     /* F32 dword index, SA mask; load four dwords from the CB0 at sa0 */
     SGX535_VERTEX_LOAD_LANE, /* CONDITION selects one lane of the LOAD4 value */
-    SGX535_VERTEX_UNPACK /* + 4 kind + lane: source 0 (a PA register or a texel) from byte LANE */
+    SGX535_VERTEX_UNPACK     /* + 4 kind + lane: source 0 (a PA register, a texel or a LOAD_LANE's
+                          * dword) from byte LANE */
 };
 /* TEST's conditions on the difference. */
 enum sgx535_vertex_test {
@@ -142,28 +149,38 @@ struct sgx535_vertex_instruction {
     uint16_t target; /* BR: where it continues (the count: the end); also see the opcodes */
 };
 struct sgx535_vertex_code {
-    uint32_t words[2u * SGX535_VERTEX_MAX_CODE];
     uint32_t instruction_count, temps;
     bool per_instance; /* a conditional branch may differ by vertex */
     /* those inside loops: the loop cap's cost per round (sgx535_loop_budget.h) */
     uint32_t loop_instructions;
+    /* what they take, in ordinary instructions (a memory access or a fence takes three): all of
+     * them once, and those inside loops */
+    uint32_t weight, loop_weight;
+    uint32_t words[2u * SGX535_VERTEX_MAX_CODE]; /* INSTRUCTION_COUNT pairs are set */
 };
+/* What CODE takes to keep: its words end with the last instruction's. */
+static inline size_t sgx535_vertex_code_bytes(const struct sgx535_vertex_code *code)
+{
+    return offsetof(struct sgx535_vertex_code, words) + 8u * (size_t)code->instruction_count;
+}
 /* CHANNEL and SAMPLE_COMPARE (sgx535_vertex_nir.h) included; the sources past these are zero. */
 unsigned sgx535_vertex_source_count(unsigned opcode);
 /* Encodes COUNT instructions, then the emit. Every output register below OUTPUTS is written exactly
  * once, and values are used after their definition. A program with more than TEMP_LIMIT temporaries
- * is RANGE; PRESSURE (or NULL) tells whether temporaries were what it ran out of. Refusal leaves
- * OUT unchanged. */
+ * or CODE_LIMIT instructions is RANGE; PRESSURE (or NULL) tells whether temporaries were what it
+ * ran out of. Refusal leaves OUT unchanged. */
 enum sgx535_vertex_status sgx535_vertex_encode_within(const struct sgx535_vertex_instruction *,
                                                       uint32_t count, uint32_t outputs,
-                                                      uint32_t temp_limit, bool *pressure,
+                                                      uint32_t temp_limit, uint32_t code_limit,
+                                                      bool *pressure,
                                                       struct sgx535_vertex_code *out);
 /* With the usual ones. */
 static inline enum sgx535_vertex_status
 sgx535_vertex_encode(const struct sgx535_vertex_instruction *in, uint32_t count, uint32_t outputs,
                      struct sgx535_vertex_code *out)
 {
-    return sgx535_vertex_encode_within(in, count, outputs, SGX535_VERTEX_USUAL_TEMPS, NULL, out);
+    return sgx535_vertex_encode_within(in, count, outputs, SGX535_VERTEX_USUAL_TEMPS,
+                                       SGX535_VERTEX_USUAL_CODE, NULL, out);
 }
 
 /* Consecutive PA words to consecutive outputs, unchanged, 16 an instruction

@@ -104,7 +104,8 @@ never drawn differently. The table has the common cases; the guide lists every r
 | Polygon mode `GL_LINE` or `GL_POINT` | With polygon stipple or user clip planes. `GL_LINE` also with edge flags given per vertex on strips and fans. `GL_POINT` also with edge flags given per vertex, with a point size written by the program, with point sprite coordinates, and on `GL_POLYGON` primitives. |
 | Different polygon modes for front and back faces, neither culled | With a stencil test, with `glFrontFace(GL_CW)`, into a framebuffer object, or with edge flags given per vertex. `GL_FILL` beside `GL_LINE` also on `GL_POLYGON` primitives unless polygon offset is on for either. `GL_POINT` beside another mode also with polygon offset on for either mode or for `GL_FILL`, with a point size or line width other than 1, and on strips, fans and `GL_POLYGON` primitives. |
 | A stencil write under a viewport or scissor smaller than the target | With a fragment program so long, or with so many constants or temporaries, that the driver's stencil workaround finds no room beside it. Point sprites also with a fragment program whose loops run only for some of the pixels. |
-| Textures in a vertex shader | Every read of a rectangle texture, except at a constant coordinate of zero; sRGB cube maps and 3D textures under a linear filter; sRGB 1D and 2D textures with seven or more mipmap levels (a side of 64 or more; fewer in a longer program) under `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR`; mipmapped 1D and 2D textures with a side that is not a power of two, under most mipmap filters other than `GL_NEAREST_MIPMAP_NEAREST`; and most reads that [a fragment shader is refused](#texture-forms-not-supported-yet). |
+| User clip planes, or a point size written by the program, on GMA 600 | When a vertex then takes more than 44 words: 4 for its position, 4 for each varying of three or four components, 1 for each plane and 1 for the point size. Ten such varyings alone take 44. |
+| Textures in a vertex shader | Every read of a rectangle texture, except at a constant coordinate of zero; sRGB cube maps and 3D textures under a linear filter; more than one read of an sRGB 1D or 2D texture with many mipmap levels under `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR` (one read of a texture with a side of 2048 fits); mipmapped 1D and 2D textures with a side that is not a power of two, under most mipmap filters other than `GL_NEAREST_MIPMAP_NEAREST`; and most reads that [a fragment shader is refused](#texture-forms-not-supported-yet). |
 
 A program that takes derivatives (`dFdx`, `dFdy`, `fwidth`) is skipped and named with an alpha test
 or a stencil that writes, and on a target other than 32-bit BGRA or BGRX, 16-bit 565 and A8. The
@@ -176,9 +177,11 @@ as one with eight. An ARB fragment program has eight.
 
 A vertex program has no spill. With more than 64 live scalar temporaries (fewer in one with loops) it
 does not link. If it reads a texture, or if only the values of its varyings pass the limit, it links,
-but its draws are skipped, each named in the log. So are draws with fixed-function lighting of both
-sides by more lights than fit: how many do depends on the kinds of the lights, on the specular
-exponent and on `GL_COLOR_MATERIAL`.
+but its draws are skipped, each named in the log. The same holds for an ARB vertex program near the
+192 instructions the driver reports, if most of them are `SLT` or `SGE` of two variables or read
+`c[a.x + n]`, or if they read dozens of parameters twice. So are draws with fixed-function lighting
+of both sides by more lights than fit: how many do depends on the kinds of the lights, on the
+specular exponent and on `GL_COLOR_MATERIAL`.
 
 A frame with more than about 2 s of GPU work on one render target, for example several dozen
 full-screen blended draws with long shaders, passes the job timeout.
@@ -222,14 +225,29 @@ When the driver can tell that it cut a loop, it says so: the `loop_truncated` co
 
 - A vertex program loop whose bound the driver cannot know runs at most the loop cap without a
   report.
-- When the cap ends a vertex program's loop, a value read behind it can be undefined or of another
-  round. Not repaired yet; a fragment program's loop leaves with the values of whole rounds, but for
-  the gap named in [counting rounds](../internals/compiler/index.md#counting-rounds).
+- A loop the cap ends leaves with the values of whole rounds, but for a gap in fragment programs
+  named in [counting rounds](../internals/compiler/index.md#counting-rounds).
 
 ## Integers in shaders
 
 A shader computes integers as floats, so they are exact up to 16,777,216 (2^24) and rounded past it.
 GLSL 1.20 and GLSL ES 1.00 ask for 16 bits. `glGetShaderPrecisionFormat` answers 24 24 0.
+
+## Comparisons with a NaN
+
+A shader's comparison with a NaN, such as 0.0 / 0.0, does not answer as IEEE 754 says, and the two
+kinds of shader differ. OpenGL 2.1 and GLSL 1.20 leave the answer open:
+
+| Comparison of a NaN | `<`, `>` | `<=`, `>=` | `==` | `!=` |
+| --- | --- | --- | --- | --- |
+| In a vertex shader | false | true | true | false |
+| In a fragment shader, with a variable | false | false | true | false |
+| In a fragment shader, with a constant | false | false | false | true |
+
+So `x != x` does not find a NaN. An `if` of a vertex shader may take `>=` with a constant as false,
+and the compiler may turn a comparison round and swap what depends on it: do not rely on any of
+these answers. Two equal infinities compare as equal numbers do, but for `<=` and `>=` in a fragment
+shader, which are false.
 
 ## Polygon offset
 

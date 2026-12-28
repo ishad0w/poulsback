@@ -241,6 +241,10 @@ static void *create_vs(struct pipe_context *p, const struct pipe_shader_state *v
                     s->u.vs.gpu = NULL;
                 }
             }
+            /* GMA 500 draws vertices of any size GL reaches; for GMA 600 only 44 dwords are known
+             * to be right. */
+            if (s->u.vs.gpu && !poulsback_gma500(p->screen))
+                poulsback_vertex_shader_limit_outputs(s->u.vs.gpu, 44);
             if (!s->u.vs.gpu && caller->report_compile_error && poulsback_link_limit(refusal) &&
                 refuse_link(ctx(p), s, caller, "vertex", refusal)) {
                 ralloc_free(v->ir.nir);

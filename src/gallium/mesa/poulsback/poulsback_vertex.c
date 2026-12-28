@@ -38,18 +38,18 @@ struct facts {
 struct variant {
     struct layout layout;
     struct poulsback_frame_gpu_program program;
-    struct sgx535_vertex_code code;
-    bool scratch, shorter; /* linked from that program of the shader, not from IR */
+    struct sgx535_vertex_code *code; /* owned, no longer than its words */
+    bool scratch, shorter;           /* linked from that program of the shader, not from IR */
     /* the program with the layout's biases or its forms' USE reads added; owned, or NULL */
     struct sgx535_vertex_nir_program *biased;
     struct facts biased_facts;
 };
 struct poulsback_vertex_shader {
-    struct sgx535_vertex_nir_program ir;
-    /* Kept while IR is the trees' program: a layout IR does not link is linked from this one, and
-     * only that layout. */
+    /* The program with arrays in the scratch area, or NULL: for a layout that the two below do not
+     * link, or that this one links to a faster program (faster). */
     struct sgx535_vertex_nir_program *scratch;
-    /* IR's shorter form or NULL, linked first. What it does not link IR does, as if there were
+    /* IR's shorter form, or the program with all arrays in the scratch area where SCRATCH has the
+     * F32 ones alone there, or NULL; linked first. What it does not link IR does, as if there were
      * none; a draw's questions about the shader before the link are answered from IR. */
     struct sgx535_vertex_nir_program *shorter;
     struct facts ir_facts, scratch_facts, shorter_facts;
@@ -61,6 +61,7 @@ struct poulsback_vertex_shader {
     /* the program last returned is from scratch or shorter: the draw's IR is that one */
     bool use_scratch, use_shorter;
     bool edge_flags;
+    uint8_t outputs;    /* the most dwords of a vertex (poulsback_vertex_shader_limit_outputs) */
     uint64_t invariant; /* poulsback_vertex_shader_invariant's */
     int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
     struct sgx535_vertex_constant position_matrix[4][5];
@@ -73,7 +74,22 @@ struct poulsback_vertex_shader {
     const struct facts *biased_facts;
     /* the words of the biased program last returned; no other program has constants that read them */
     struct poulsback_vertex_bias bias;
+    /* last: the shader is allocated to its last instruction */
+    struct sgx535_vertex_nir_program ir;
 };
+/* P, or its smaller copy, without the room its instructions leave. */
+static struct sgx535_vertex_nir_program *trimmed(struct sgx535_vertex_nir_program *p)
+{
+    struct sgx535_vertex_nir_program *small = realloc(p, sgx535_vertex_nir_bytes(p));
+    return small ? small : p;
+}
+
+static struct poulsback_vertex_shader *trimmed_shader(struct poulsback_vertex_shader *vs)
+{
+    struct poulsback_vertex_shader *small = realloc(
+        vs, offsetof(struct poulsback_vertex_shader, ir) + sgx535_vertex_nir_bytes(&vs->ir));
+    return small ? small : vs;
+}
 
 /* The draw's constants, scratch area and memory words are numbered per program. */
 static const struct sgx535_vertex_nir_program *program_ir(const struct poulsback_vertex_shader *vs)
@@ -146,27 +162,28 @@ static bool in_scratch(const struct sgx535_vertex_nir_program *p)
             return true;
     return false;
 }
-/* The scratch program of a shader whose IR is the trees'
+/* The program of NIR with ARRAYS in scratch for the draws of its program IR
  * (docs/internals/compiler/vertex.md#vertex-programs), or NULL. */
 static struct sgx535_vertex_nir_program *scratch_program(const struct nir_shader *nir,
+                                                         enum sgx535_vertex_scratch arrays,
                                                          const struct sgx535_vertex_nir_program *ir)
 {
-    struct sgx535_vertex_nir_program *scratch;
-    if (in_scratch(ir))
-        return NULL;
-    scratch = malloc(sizeof(*scratch));
-    if (scratch && sgx535_nir_vertex_ir_scratch(nir, scratch) == SGX535_VERTEX_OK &&
+    struct sgx535_vertex_nir_program *scratch = malloc(sizeof(*scratch));
+    if (scratch && sgx535_nir_vertex_ir_scratch(nir, arrays, scratch) == SGX535_VERTEX_OK &&
         same_reads(scratch, ir))
-        return scratch;
+        return trimmed(scratch);
     free(scratch);
     return NULL;
 }
+/* Every texture read by the unit alone, from RGBA8. */
+static const struct sgx535_vertex_sampler no_forms[SGX535_VERTEX_SAMPLERS];
+
 /* Whether P, the only program of NIR, links with the varyings of its draws. Mesa's link leaves a
  * shader followed by a fragment shader only the components that one reads, which its draws ask
  * for; of another shader (separable, or before fixed-function fragments) nothing is known. The
  * back colours are read in two-sided draws alone. Every form is the shortest a draw may have: no
- * colour clamped, any element width, and a program that samples is not tried, as in the trial. LAST:
- * the last of the link's steps that counts. */
+ * colour clamped, any element width, and texture reads by the unit alone (a draw whose sampler
+ * takes more code may still not link). LAST: the last of the link's steps that counts. */
 static bool links_varyings(const struct nir_shader *nir, const struct sgx535_vertex_nir_program *p,
                            enum sgx535_vertex_step last)
 {
@@ -175,7 +192,7 @@ static bool links_varyings(const struct nir_shader *nir, const struct sgx535_ver
     struct sgx535_vertex_code *code;
     uint32_t n = 0;
     bool range = true;
-    if (nir->info.next_stage != MESA_SHADER_FRAGMENT || samplers_of(p))
+    if (nir->info.next_stage != MESA_SHADER_FRAGMENT)
         return true;
     for (uint32_t i = 0; i < p->output_count && n < SGX535_VERTEX_TCS; i++) {
         const struct sgx535_vertex_nir_output *o = &p->output[i];
@@ -194,13 +211,19 @@ static bool links_varyings(const struct nir_shader *nir, const struct sgx535_ver
     for (uint8_t width = 4; code && range && width >= 1u; width--) {
         memset(components, width, sizeof(components));
         for (unsigned step = 0; range && step <= last; step++)
-            range = sgx535_vertex_nir_link_step(p, components, tc, n, 0, NULL,
+            range = sgx535_vertex_nir_link_step(p, components, tc, n, 0, no_forms,
                                                 (enum sgx535_vertex_step)step,
                                                 code) == SGX535_VERTEX_RANGE;
     }
     range = range && code;
     free(code);
     return !range;
+}
+/* Whether P is shorter than IR for the same draws, with a loop cap no lower. */
+static bool shorter(const struct sgx535_vertex_nir_program *p,
+                    const struct sgx535_vertex_nir_program *ir)
+{
+    return p->count < ir->count && facts_of(p).loop_cap <= facts_of(ir).loop_cap;
 }
 /* A shorter program than IR for the same draws, its loops' cap no lower, or when IR is REFUSED any
  * that links; NULL without one. */
@@ -228,15 +251,32 @@ static struct sgx535_vertex_nir_program *shorter_program(const struct nir_shader
         if (!step || p->tables_unlinked)
             status[scratch] = sgx535_nir_vertex_ir_shorter(nir, ir, scratch, step, p);
         if (status[scratch] == SGX535_VERTEX_OK &&
-            (refused ? links_varyings(nir, p, step)
-                     : p->count < ir->count && facts_of(p).loop_cap <= facts_of(ir).loop_cap &&
-                           same_reads(p, ir)))
+            (refused ? links_varyings(nir, p, step) : shorter(p, ir) && same_reads(p, ir)))
             kept = p;
     }
     for (unsigned n = 0; n < 2u; n++)
         if (made[n] != kept)
             free(made[n]);
-    return kept;
+    return kept ? trimmed(kept) : NULL;
+}
+static const char no_link[] = "its instructions or temporaries do not fit one link";
+
+/* The last program of NIR that a compile makes, into P, whose first program is refused: with all
+ * its arrays in the scratch area, the F32 ones, or none. False: none links, and *REFUSAL says why:
+ * its size when one of them compiles. */
+static bool last_program(const struct nir_shader *nir, struct sgx535_vertex_nir_program *p,
+                         const char **refusal)
+{
+    bool compiled = false;
+    for (unsigned scratch = SGX535_VERTEX_SCRATCH_ALL + 1u; scratch-- > 0;)
+        if (sgx535_nir_vertex_ir_last(nir, (enum sgx535_vertex_scratch)scratch, p) ==
+            SGX535_VERTEX_OK) {
+            if (links_varyings(nir, p, SGX535_VERTEX_STEP_LONG))
+                return true;
+            compiled = true;
+        }
+    *refusal = compiled || !p->refusal ? no_link : p->refusal;
+    return false;
 }
 
 void poulsback_program_name(char *name, size_t size, const char *stage,
@@ -258,22 +298,36 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
     }
     const bool refused = sgx535_nir_vertex_ir(nir, &vs->ir) != SGX535_VERTEX_OK;
     vs->shorter = shorter_program(nir, &vs->ir, refused);
-    if (refused && !vs->shorter) {
-        *refusal = vs->ir.refusal ? vs->ir.refusal : "shader";
+    if (refused && !vs->shorter && !last_program(nir, &vs->ir, refusal)) {
         free(vs);
         return NULL;
     }
-    if (refused) { /* its scratch program was refused too */
-        vs->ir = *vs->shorter;
+    if (!refused)
+        vs->scratch =
+            in_scratch(&vs->ir) ? NULL : scratch_program(nir, SGX535_VERTEX_SCRATCH_F32, &vs->ir);
+    else if (vs->shorter) { /* its scratch program was refused too */
+        memcpy(&vs->ir, vs->shorter, sgx535_vertex_nir_bytes(vs->shorter));
         free(vs->shorter);
         vs->shorter = NULL;
-    } else
-        vs->scratch = scratch_program(nir, &vs->ir);
+    }
+    /* All its arrays in scratch, beside the F32 ones' program only where it has fewer IR
+     * instructions than IR: it may not link what that one does. */
+    if (!vs->shorter || !vs->scratch) {
+        struct sgx535_vertex_nir_program *all =
+            scratch_program(nir, SGX535_VERTEX_SCRATCH_ALL, &vs->ir);
+        if (!vs->scratch)
+            vs->scratch = all;
+        else if (all && !vs->shorter && shorter(all, &vs->ir))
+            vs->shorter = all;
+        else
+            free(all);
+    }
     vs->ir_facts = facts_of(&vs->ir);
     if (vs->shorter)
         vs->shorter_facts = facts_of(vs->shorter);
     if (vs->scratch)
         vs->scratch_facts = facts_of(vs->scratch);
+    vs->outputs = SGX535_VERTEX_OUTPUTS;
     vs->edge_flags = !!(nir->info.inputs_read & VERT_BIT_EDGEFLAG);
     vs->position_input = sgx535_vertex_nir_position_matrix(&vs->ir, vs->position_matrix);
     for (uint32_t i = 0; i < vs->ir.output_count; i++) {
@@ -283,7 +337,13 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
         vs->passed[i] = (int8_t)sgx535_vertex_nir_vec4_input(&vs->ir, o->location);
     }
     poulsback_program_name(vs->name, sizeof(vs->name), "vertex", nir);
-    return vs;
+    return trimmed_shader(vs);
+}
+
+void poulsback_vertex_shader_limit_outputs(struct poulsback_vertex_shader *vs, uint32_t outputs)
+{
+    assert(outputs <= SGX535_VERTEX_OUTPUTS);
+    vs->outputs = (uint8_t)outputs;
 }
 
 bool poulsback_vertex_shader_edge_flags(const struct poulsback_vertex_shader *vs)
@@ -312,8 +372,10 @@ void poulsback_vertex_shader_destroy(struct poulsback_vertex_shader *vs)
     if (vs) {
         free(vs->scratch);
         free(vs->shorter);
-        for (unsigned i = 0; i < VARIANTS; i++)
+        for (unsigned i = 0; i < VARIANTS; i++) {
             free(vs->variant[i].biased);
+            free(vs->variant[i].code);
+        }
     }
     free(vs);
 }
@@ -399,7 +461,7 @@ static struct sgx535_vertex_nir_program *biased_ir(const struct sgx535_vertex_ni
     struct sgx535_vertex_nir_program *p = malloc(sizeof(*p));
     if (!p)
         return NULL;
-    *p = *ir;
+    memcpy(p, ir, sgx535_vertex_nir_bytes(ir));
     for (uint32_t t = 0; t < tc_count; t++) {
         const uint32_t words = (uint32_t)(mask >> 4u * t & 15u);
         if ((words || (scaled >> t & 1u) || (tc[t].location & SGX535_VERTEX_TWIN)) &&
@@ -448,8 +510,6 @@ uint8_t poulsback_vertex_shader_tex_w_one_mask(const struct poulsback_vertex_sha
                    "VARYING_SLOT_TEX0..TEX7 must be contiguous");
     return vs ? sgx535_vertex_nir_tex_w_one_mask(&vs->ir, components, VARYING_SLOT_TEX0) : 0;
 }
-
-static const struct sgx535_vertex_sampler no_forms[SGX535_VERTEX_SAMPLERS];
 
 static bool same_layout(const struct layout *l, const uint8_t components[SGX535_VERTEX_INPUTS],
                         const struct sgx535_vertex_tc *tc, uint32_t n, uint8_t clip_planes,
@@ -608,6 +668,35 @@ link_program(const struct sgx535_vertex_nir_program *p, const struct layout *l,
     }
     return status;
 }
+/* What CODE takes, in ordinary instructions. A loop left in it runs four rounds or more: shorter
+ * ones are unrolled. */
+static uint32_t duration(const struct sgx535_vertex_code *code)
+{
+    return code->weight + 3u * code->loop_weight;
+}
+/* P, linked for layout L over CODE, the first step's link of another program: true where it takes
+ * less time and a round of its loops no more. IR counts do not tell: an access to scratch memory is
+ * several instructions, which wait. */
+static bool faster(const struct sgx535_vertex_nir_program *p, const struct layout *l,
+                   const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
+                   struct sgx535_vertex_nir_program **derived, struct sgx535_vertex_code *code)
+{
+    struct sgx535_vertex_nir_program *other = NULL;
+    struct sgx535_vertex_code *made = malloc(sizeof(*made));
+    if (!made)
+        return false;
+    const bool taken =
+        link_program(p, l, forms, SGX535_VERTEX_STEP_ORDINARY, &other, made) == SGX535_VERTEX_OK &&
+        duration(made) < duration(code) && made->loop_weight <= code->loop_weight;
+    if (taken) {
+        memcpy(code, made, sgx535_vertex_code_bytes(made));
+        free(*derived);
+        *derived = other;
+    } else
+        free(other);
+    free(made);
+    return taken;
+}
 const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs)
 {
     uint8_t components[SGX535_VERTEX_INPUTS];
@@ -621,7 +710,7 @@ const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs)
     /* A narrower element reads constants the link folds, so it can link where vec4 does not: every
      * width is tried, and each later step of the link after them. Only RANGE under all of them is a
      * verdict. */
-    reason = "its instructions or temporaries do not fit one link";
+    reason = no_link;
     for (unsigned n = 0; reason && n < 4u * SGX535_VERTEX_STEPS; n++) {
         const enum sgx535_vertex_step step = (enum sgx535_vertex_step)(n / 4u);
         memset(components, 4 - (int)(n & 3u), sizeof(components));
@@ -644,9 +733,9 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     struct variant *v;
     const struct sgx535_vertex_sampler *key = forms ? forms : no_forms;
     struct layout layout = {.used = true, .tc_count = tc_count, .clip_planes = clip_planes};
-    /* Only a layout the ones before do not link takes the next: the others keep their words. The
-     * link's later steps come after all of them: they would take the trees' program before the
-     * scratch one (docs/internals/compiler/vertex.md#scratch-arrays). */
+    /* A layout the ones before do not link takes the next. The link's later steps come after all of
+     * them: they would take the trees' program before the scratch one
+     * (docs/internals/compiler/vertex.md#scratch-arrays). */
     const struct sgx535_vertex_nir_program *const programs[] = {vs->shorter, &vs->ir, vs->scratch};
     struct sgx535_vertex_nir_program *biased = NULL;
     struct poulsback_vertex_bias aligned;
@@ -684,28 +773,47 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     memcpy(layout.sampler, key, sizeof(layout.sampler));
     layout.biased = mask;
     layout.scaled = scaled;
-    if (tc_count)
-        memcpy(layout.tc, tc, tc_count * sizeof(*tc));
+    uint32_t outputs = 4u + (uint32_t)util_bitcount(clip_planes);
+    for (uint32_t t = 0; t < tc_count; t++) {
+        layout.tc[t] = tc[t];
+        outputs += tc[t].components;
+    }
     /* A failed link leaves the slot's variant as it was. */
     v = &vs->variant[vs->next];
+    struct sgx535_vertex_code *code = malloc(sizeof(*code));
+    if (!code)
+        return NULL;
     enum sgx535_vertex_status status[ARRAY_SIZE(programs)];
     bool linked = false;
-    for (unsigned n = 0; !linked && n < SGX535_VERTEX_STEPS * ARRAY_SIZE(programs); n++) {
+    for (unsigned n = 0;
+         !linked && outputs <= vs->outputs && n < SGX535_VERTEX_STEPS * ARRAY_SIZE(programs); n++) {
         const enum sgx535_vertex_step step = (enum sgx535_vertex_step)(n / ARRAY_SIZE(programs));
         from = n % ARRAY_SIZE(programs);
         if (!programs[from] || (step && status[from] != SGX535_VERTEX_RANGE))
             continue;
-        status[from] = link_program(programs[from], &layout, forms, step, &biased, &v->code);
+        status[from] = link_program(programs[from], &layout, forms, step, &biased, code);
         linked = status[from] == SGX535_VERTEX_OK;
+        /* two programs of which one has arrays in scratch: the faster one draws */
+        for (unsigned k = from + 1u; linked && !step && k < ARRAY_SIZE(programs); k++)
+            if (programs[k] && (in_scratch(programs[from]) || in_scratch(programs[k])) &&
+                faster(programs[k], &layout, forms, &biased, code))
+                from = k;
     }
     if (!linked) {
+        free(code);
         *(mask || scaled ? &vs->failed_biased : &vs->failed) = layout;
         return NULL;
     }
+    free(v->code);
+    v->code = realloc(code, sgx535_vertex_code_bytes(code));
+    if (!v->code)
+        v->code = code;
     free(v->biased);
-    v->biased = biased;
-    if (biased)
+    if (biased) {
+        biased = trimmed(biased);
         v->biased_facts = facts_of(biased);
+    }
+    v->biased = biased;
     vs->biased = biased;
     vs->biased_facts = &v->biased_facts;
     vs->last = vs->next;
@@ -716,10 +824,10 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     /* A replaced variant's program stays placed under its old identity; the
      * new one gets its own. */
     v->program = (struct poulsback_frame_gpu_program){next_id(),
-                                                      v->code.words,
-                                                      v->code.instruction_count,
-                                                      v->code.temps,
-                                                      v->code.per_instance,
+                                                      v->code->words,
+                                                      v->code->instruction_count,
+                                                      v->code->temps,
+                                                      v->code->per_instance,
                                                       vs->ir_facts.samplers,
                                                       uniform_constants(program_ir(vs))};
     v->layout = layout;
@@ -728,10 +836,10 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
         fprintf(stderr,
                 "poulsback trace: vs: program %llu: %u instructions, %u temporaries, "
                 "%u constants, %u texture coordinates:",
-                (unsigned long long)v->program.id, v->code.instruction_count, v->code.temps,
+                (unsigned long long)v->program.id, v->code->instruction_count, v->code->temps,
                 program_ir(vs)->constant_count, tc_count);
-        for (uint32_t i = 0; i < v->code.instruction_count; i++)
-            fprintf(stderr, " %08x:%08x", v->code.words[2u * i], v->code.words[2u * i + 1u]);
+        for (uint32_t i = 0; i < v->code->instruction_count; i++)
+            fprintf(stderr, " %08x:%08x", v->code->words[2u * i], v->code->words[2u * i + 1u]);
         fprintf(stderr, "\n");
     }
     return &v->program;
@@ -762,8 +870,8 @@ uint32_t poulsback_vertex_shader_loop_instructions(const struct poulsback_vertex
     for (unsigned v = 0; v < VARIANTS; v++)
         if (vs->variant[v].layout.used && vs->variant[v].scratch == vs->use_scratch &&
             vs->variant[v].shorter == vs->use_shorter &&
-            vs->variant[v].code.loop_instructions > cost)
-            cost = vs->variant[v].code.loop_instructions;
+            vs->variant[v].code->loop_instructions > cost)
+            cost = vs->variant[v].code->loop_instructions;
     return cost;
 }
 

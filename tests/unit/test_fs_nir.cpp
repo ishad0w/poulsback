@@ -1380,7 +1380,11 @@ static float loop_bodies(const struct sgx535_fs_nir &ir, const struct sgx535_fs_
 }
 /* A loop the cap ends leaves with whole rounds: its values are those of the rounds the cap let run,
  * at a cap of 0 those from before it, whatever the temporaries held. Each program is compared with
- * the same loops on the host, whose tops count as the cap does. */
+ * the same loops on the host, whose tops count as the cap does; as a vertex program
+ * (capped_vertex), then as a fragment program. */
+static bool capped_fragment;
+static void capped_vertex(const char *fragment, bool per_instance,
+                          void (*run)(int n, unsigned cap, float x, float y, float out[2]));
 static void check_capped_values()
 {
     static const char *const vertex =
@@ -1390,6 +1394,7 @@ static void check_capped_values()
         const char *fragment;
         bool per_instance;
         Run run;
+        bool vertex_only;
     } cases[] = {
         /* two values handed on, each to the other */
         {"uniform int n; void main() { float a = gl_TexCoord[0].x, b = gl_TexCoord[0].y; "
@@ -1404,15 +1409,15 @@ static void check_capped_values()
              }
              out[0] = a, out[1] = b;
          }},
-        /* the condition at the round's end: the value behind the loop is the round's own */
-        {"uniform int n; void main() { float a = gl_TexCoord[0].x; int i = 0; "
+        /* the condition at the round's end: the values behind the loop are the round's own */
+        {"uniform int n; void main() { vec2 a = gl_TexCoord[0].xy; int i = 0; "
          "do { a = a * 0.5 + 0.25; i++; } while (i < n); "
-         "gl_FragColor = vec4(a, gl_TexCoord[0].y, 0.0, 1.0); }\n",
+         "gl_FragColor = vec4(a, 0.0, 1.0); }\n",
          false,
          [](int n, unsigned cap, float a, float b, float out[2]) {
              unsigned top = 0;
              for (int i = 0; ++top <= cap && (i < n || !i); i++)
-                 a = a * 0.5f + 0.25f;
+                 a = a * 0.5f + 0.25f, b = b * 0.5f + 0.25f;
              out[0] = a, out[1] = b;
          }},
         /* a second exit, per pixel, with values of its own */
@@ -1435,7 +1440,7 @@ static void check_capped_values()
              out[0] = a, out[1] = h;
          }},
         /* two exits each: the outer round in which the cap ends the inner loop goes on, and when its
-         * own exit ends it, the values are those of that round's top */
+         * own exit ends it, a fragment program's values are those of that round's top */
         {"uniform int n; void main() { float a = gl_TexCoord[0].x, c = 0.0; "
          "for (int i = 0; i < n; i++) { float b = gl_TexCoord[0].y; "
          "for (int j = 0; j < n; j++) { b = b * 0.5 + 0.25; if (b > a) break; } "
@@ -1454,7 +1459,7 @@ static void check_capped_values()
                  }
                  a += b * 0.25f, c += 1.0f;
                  if (a > 1.0f) {
-                     if (top > cap)
+                     if (top > cap && capped_fragment)
                          a = a0, c = c0;
                      break;
                  }
@@ -1476,8 +1481,53 @@ static void check_capped_values()
                  }
              out[0] = a, out[1] = b;
          }},
+        /* a value each round computes anew, and one that every round computes alike */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, h = 0.0, u = 0.0; "
+         "for (int i = 0; i < n; i++) { h = a * 3.0; u = float(n) * 0.5; a = a * 0.5 + 0.25; } "
+         "gl_FragColor = vec4(h, u + a, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float, float out[2]) {
+             unsigned top = 0;
+             float h = 0.0f, u = 0.0f;
+             for (int i = 0; ++top <= cap && i < n; i++)
+                 h = a * 3.0f, u = (float)n * 0.5f, a = a * 0.5f + 0.25f;
+             out[0] = h, out[1] = u + a;
+         }},
+        /* a vector chosen in a round, whose components are read behind the loop */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x; "
+         "vec4 h = vec4(0.5, 0.75, 0.0, 1.0); int i = 0; "
+         "do { a = a * 0.5 + 0.25; if (a > gl_TexCoord[0].y) h = vec4(1.0, 0.25, 0.0, 1.0); i++; } "
+         "while (i < n); gl_FragColor = vec4(h.y, h.x + a, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float b, float out[2]) {
+             unsigned top = 0;
+             float x = 0.5f, y = 0.75f;
+             for (int i = 0; ++top <= cap && (i < n || !i); i++) {
+                 a = a * 0.5f + 0.25f;
+                 if (a > b)
+                     x = 1.0f, y = 0.25f;
+             }
+             out[0] = y, out[1] = x + a;
+         }},
+        /* what every round computes alike is read behind the loop too */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x; int i = 0; "
+         "do { a = a * 0.5 + float(n) * 0.25; i++; } while (i < n); "
+         "gl_FragColor = vec4(a, float(n) * 0.25, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float, float out[2]) {
+             unsigned top = 0;
+             for (int i = 0; ++top <= cap && (i < n || !i); i++)
+                 a = a * 0.5f + (float)n * 0.25f;
+             out[0] = a, out[1] = (float)n * 0.25f;
+         },
+         true},
     };
     for (const auto &k : cases) {
+        capped_fragment = false;
+        capped_vertex(k.fragment, k.per_instance, k.run);
+        if (k.vertex_only)
+            continue;
+        capped_fragment = true;
         static struct sgx535_fs_nir ir;
         static struct sgx535_fs_program body;
         static Inputs in;
@@ -2516,8 +2566,10 @@ static void random_uniforms(Inputs &in)
 }
 
 /* ---- the vertex stage's words ---------------------------------------------------------------- */
-/* The constants of VS's program returned last, P, whose loops no cap ends, and its memory: the copy
- * as for the fragment stage, with every uniform dword in it. False: the driver refuses. */
+/* The constants of VS's program returned last, P, whose loops only VERTEX_CAP ends, when it is set,
+ * and its memory: the copy as for the fragment stage, with every uniform dword in it. False: the
+ * driver refuses. */
+static float vertex_cap = -1.0f;
 static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_shader *vs,
                         const struct sgx535_vertex_nir_program &p, const Inputs &in)
 {
@@ -2546,6 +2598,8 @@ static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_sh
     for (uint32_t k = 0; k < p.constant_count; k++)
         if (p.constant[k].kind == SGX535_VERTEX_TEXTURE)
             sim->sa[k] = 0x7e000000u | (p.constant[k].value >> 2) << 4;
+        else if (p.constant[k].kind == SGX535_VERTEX_LOOP_CAP && vertex_cap >= 0.0f)
+            sim->sa[k] = bits(vertex_cap);
     if (mask_slot)
         sim->sa[0] = sim->memory_base, sim->sa[mask_slot] = extent - 1u;
     if (local.slot)
@@ -2624,15 +2678,20 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
     const uint32_t memory_words = poulsback_vertex_shader_memory_bytes(vs, 0) / 4u;
     const enum sgx535_vertex_status made = sgx535_nir_vertex_ir(taken, &first);
     const unsigned shorter = 2u * SGX535_VERTEX_STEPS;
-    for (unsigned k = 0; k < shorter + 2u; k++) {
+    for (unsigned k = 0; k < shorter + 6u; k++) {
         enum sgx535_vertex_status status = made;
         if (k < shorter)
             status = sgx535_nir_vertex_ir_shorter(taken, &first, k & 1u,
                                                   (enum sgx535_vertex_step)(k >> 1), p);
         else if (k == shorter)
             *p = first;
+        else if (k == shorter + 1u)
+            status = sgx535_nir_vertex_ir_scratch(taken, SGX535_VERTEX_SCRATCH_F32, p);
+        else if (k == shorter + 2u)
+            status = sgx535_nir_vertex_ir_scratch(taken, SGX535_VERTEX_SCRATCH_ALL, p);
         else
-            status = sgx535_nir_vertex_ir_scratch(taken, p);
+            status =
+                sgx535_nir_vertex_ir_last(taken, (enum sgx535_vertex_scratch)(k - shorter - 3u), p);
         if (status == SGX535_VERTEX_OK && p->memory_words == memory_words &&
             sgx535_vertex_nir_link_forms(p, components, tc.data(), tc.size(), 0, vertex_forms,
                                          code) == SGX535_VERTEX_OK &&
@@ -2643,22 +2702,14 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
     std::printf("the driver's words are none of the shader's programs\n");
     std::exit(1);
 }
-/* --vertex: NIR, the pair's vertex stage as lower_io leaves it, compiled as the driver takes it
- * from st/mesa (attributes numbered without gaps, uniforms as byte offsets into UBO 0) and linked
- * for vec4 attributes and every output NIR stores, ten to a link as a draw has them, the point size
- * in one of its own. Each link's words run on the model for ROUNDS random draws of four vertices,
- * each once with four valid instances and once with one to three invalid ones, whose registers a
- * fetch leaves as they were. The valid instances' outputs must be NIR's. A program that runs per
- * instance has no invalid ones in it; each vertex runs alone. A vertex in which NIR computes a NaN
- * is not compared, and more than half of them is a failure. Not covered: packed attributes, clamped
- * colours, clip planes, a texture read's LOD and any texture but RGBA8 read by the unit alone, and
- * whether a program had to run per instance. */
-static int vertex_words(const char *name, nir_shader *nir, long most, unsigned rounds, bool print)
+/* The driver's shader of NIR, a vertex stage as lower_io leaves it, as the driver takes it from
+ * st/mesa: into TAKEN, with ATTRIBUTES numbered without gaps and uniforms as byte offsets into UBO
+ * 0. NULL: refused for REFUSAL. */
+static struct poulsback_vertex_shader *create_vertex(nir_shader *nir, nir_shader *&taken,
+                                                     std::vector<unsigned> &attributes,
+                                                     const char *&refusal)
 {
-    static struct sgx535_vertex_nir_program p;
-    static struct sgx535_vertex_code code;
-    nir_shader *taken = nir_shader_clone(nullptr, nir);
-    std::vector<unsigned> attributes;
+    taken = nir_shader_clone(nullptr, nir);
     nir_shader_gather_info(taken, nir_shader_get_entrypoint(taken));
     for (unsigned a = 0; a < VERT_ATTRIB_MAX; a++)
         if (taken->info.inputs_read & BITFIELD64_BIT(a))
@@ -2675,8 +2726,92 @@ static int vertex_words(const char *name, nir_shader *nir, long most, unsigned r
     }
     nir_lower_uniforms_to_ubo(taken, true, false);
     gl_nir_opts(taken); /* the adapter needs st/mesa's folded offsets */
+    return poulsback_vertex_shader_create(taken, &refusal);
+}
+/* One of check_capped_values' programs, FRAGMENT, as a vertex program: its coordinate an attribute,
+ * its colour a texture coordinate. */
+static void capped_vertex(const char *fragment, bool per_instance,
+                          void (*run)(int n, unsigned cap, float x, float y, float out[2]))
+{
+    static gl_context context;
+    static struct sgx535_vertex_nir_program p;
+    static struct sgx535_vertex_code code;
+    static Inputs in;
+    static struct sgx535_sim sim;
+    std::string vertex = fragment, why;
+    for (size_t at; (at = vertex.find("gl_TexCoord[0]")) != std::string::npos;)
+        vertex.replace(at, 14, "gl_MultiTexCoord0");
+    vertex.replace(vertex.find("gl_FragColor"), 12, "gl_Position = gl_Vertex; gl_TexCoord[1]");
+    char directory[] = "/tmp/poulsback-vs-cap-XXXXXX";
+    assert(mkdtemp(directory));
+    std::string files[2] = {std::string(directory) + "/pair.vert",
+                            std::string(directory) + "/pair.frag"};
+    const char *const sources[2] = {vertex.c_str(),
+                                    "void main() { gl_FragColor = gl_TexCoord[1]; }\n"};
+    for (unsigned i = 0; i < 2; i++) {
+        FILE *f = std::fopen(files[i].c_str(), "w");
+        const bool written = f && std::fputs(sources[i], f) >= 0;
+        assert(written && !std::fclose(f));
+    }
+    char *const names[2] = {&files[0][0], &files[1][0]};
+    Textures textures;
+    want_vertex = true;
+    const bool linked = fragment_nir(&context, 120, names, textures, why);
+    want_vertex = false;
+    remove_pair(directory);
+    assert(linked && vertex_stage);
+    nir_shader *taken;
+    std::vector<unsigned> attributes;
     const char *refusal = nullptr;
-    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(taken, &refusal);
+    struct poulsback_vertex_shader *vs = create_vertex(vertex_stage, taken, attributes, refusal);
+    const std::vector<struct sgx535_vertex_tc> tc = {
+        {.location = VARYING_SLOT_TEX1, .components = 4, .unclamped = 1}};
+    assert(vs && link_vertex(taken, vs, tc, &p, &code) && code.per_instance == per_instance);
+    for (unsigned cap = 0; cap <= 9; cap++)
+        for (int n = 0; n <= 7; n++)
+            for (int k = -8; k <= 8; k++) {
+                const float x = (float)k * 0.125f, y = 0.6875f - x * 0.5f;
+                const unsigned lanes[4] = {0, 0, 0, 0};
+                float want[2];
+                std::memset(&in, 0, sizeof(in));
+                in.uniform[0] = (uint32_t)n;
+                in.varying[0][VERT_ATTRIB_TEX0][0] = x, in.varying[0][VERT_ATTRIB_TEX0][1] = y;
+                vertex_cap = (float)cap;
+                const bool ran = run_vertex(&sim, vs, p, code, in, attributes, lanes, 0);
+                vertex_cap = -1.0f;
+                if (!ran)
+                    std::fprintf(stderr, "%s: %s\n", vertex.c_str(), sim.error);
+                assert(ran);
+                run(n, cap, x, y, want);
+                for (unsigned c = 0; c < 2; c++)
+                    if (f32(sim.pixel[0].o[4 + c]) != want[c]) {
+                        std::fprintf(stderr, "%s: cap %u, n %d, x %g, component %u: %g, want %g\n",
+                                     vertex.c_str(), cap, n, (double)x, c,
+                                     (double)f32(sim.pixel[0].o[4 + c]), (double)want[c]);
+                        assert(false);
+                    }
+            }
+    poulsback_vertex_shader_destroy(vs);
+    ralloc_free(taken);
+}
+/* --vertex: NIR, the pair's vertex stage as lower_io leaves it, compiled as the driver takes it
+ * from st/mesa (create_vertex) and linked
+ * for vec4 attributes and every output NIR stores, ten to a link as a draw has them, the point size
+ * in one of its own. Each link's words run on the model for ROUNDS random draws of four vertices,
+ * each once with four valid instances and once with one to three invalid ones, whose registers a
+ * fetch leaves as they were. The valid instances' outputs must be NIR's. A program that runs per
+ * instance has no invalid ones in it; each vertex runs alone. A vertex in which NIR computes a NaN
+ * is not compared, and more than half of them is a failure. Not covered: packed attributes, clamped
+ * colours, clip planes, a texture read's LOD and any texture but RGBA8 read by the unit alone, and
+ * whether a program had to run per instance. */
+static int vertex_words(const char *name, nir_shader *nir, long most, unsigned rounds, bool print)
+{
+    static struct sgx535_vertex_nir_program p;
+    static struct sgx535_vertex_code code;
+    nir_shader *taken;
+    std::vector<unsigned> attributes;
+    const char *refusal = nullptr;
+    struct poulsback_vertex_shader *vs = create_vertex(nir, taken, attributes, refusal);
     if (!vs) {
         std::printf("VERTEX %s: REFUSED %s\n", name, refusal ? refusal : "");
         return most >= 0;

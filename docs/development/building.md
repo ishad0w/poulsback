@@ -1007,9 +1007,9 @@ was [kept](../using/install.md#keep-the-previous-poulsback-kernel), when it is c
 ## CPU libraries
 
 The standalone CPU checks need GNU Make, Git, Python 3.11 or later, GCC with
-UndefinedBehaviorSanitizer support, binutils, `pkg-config` and the development headers of libdrm,
-libva, pixman and the X11 protocol. On Debian 12, install these build dependencies in the build
-environment:
+UndefinedBehaviorSanitizer and AddressSanitizer support, binutils, `pkg-config` and the development
+headers of libdrm, libva, pixman and the X11 protocol. On Debian 12, install these build
+dependencies in the build environment:
 
 ```sh
 sudo apt-get install build-essential ca-certificates git python3 pkg-config \

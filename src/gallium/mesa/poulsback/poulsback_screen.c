@@ -27,10 +27,14 @@
 #include <stdio.h>
 #include <xf86drm.h>
 /* What glGetProgramivARB reports and Mesa's parser enforces (arb-instruction-limit.patch), in vec4
- * instructions, which both backends scalarize into about four of their own each: a quarter of a
- * backend's entries, less a sixteenth of them for the program's fixed code and for the instructions
- * that take more. The extensions' minimums are 128 vertex and 72 fragment instructions. */
-#define ARB_VERTEX_INSTRUCTIONS ((SGX535_VERTEX_MAX_INSTRUCTIONS + 1u) / 4u - 64u)
+ * instructions, which both backends scalarize. The vertex stage's 4095 entries hold so many of most
+ * instructions. They do not hold as many compares of two variables, SLT and SGE with 32 entries
+ * each, or reads of `c[a.x + n]`, and dozens of parameters that are each read again much later can
+ * need more than the 64 temporaries: such a program loads, and its draws are skipped with the
+ * reason. The fragment stage's are a quarter of its entries, less a sixteenth of them for the
+ * program's fixed code and for the instructions that take more than four. The extensions' minimums
+ * are 128 vertex and 72 fragment instructions. */
+#define ARB_VERTEX_INSTRUCTIONS 192u
 #define ARB_FRAGMENT_INSTRUCTIONS (SGX535_FS_MAX_INSTRUCTIONS / 4u - 128u)
 _Static_assert(ARB_VERTEX_INSTRUCTIONS >= 128u && ARB_FRAGMENT_INSTRUCTIONS >= 72u,
                "the ARB limits keep their minimums");
@@ -46,7 +50,7 @@ struct poulsback_screen {
 static const char *name(struct pipe_screen *s)
 {
     if (s->caps.vendor_id == 0x8086) {
-        if (s->caps.device_id == 0x8108 || s->caps.device_id == 0x8109)
+        if (poulsback_gma500(s))
             return "Intel(R) GMA 500 (PowerVR SGX535) Poulsback";
         if (s->caps.device_id >= 0x4100 && s->caps.device_id <= 0x4108)
             return "Intel(R) GMA 600 (PowerVR SGX535) Poulsback";

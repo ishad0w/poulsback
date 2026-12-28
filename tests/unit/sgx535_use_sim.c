@@ -260,10 +260,11 @@ static bool text_pack(struct buffer *b, uint32_t w0, uint32_t w1)
         out(b, " ");
         reg_text(b, dst(w0, w1, true));
         out(b, ", ");
-    } else if ((srcf == 0 || srcf == 3 || srcf == 5) && dstf == 6 && mask == 15) {
+    } else if ((srcf == 0 || (srcf >= 3 && srcf <= 5)) && dstf == 6 && mask == 15) {
         out(b, "%sunpckf32%s", epred[BITS(w1, 26, 24)],
             srcf == 0   ? "u8"
             : srcf == 3 ? "u16"
+            : srcf == 4 ? "s16"
                         : "f16");
         flags(b, w1, true, false, true);
         if (w0 >> 18 & 1)
@@ -1186,11 +1187,13 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 writef(sim, pixel, d, (float)v / 255.0f);
                 continue;
             }
-            if (dstf == 6 && (srcf == 3 || srcf == 5)) { /* the 16 bits from byte LANE: U16 [0, 1]
-                                                          * or F16 */
+            if (dstf == 6 && srcf >= 3 && srcf <= 5) { /* the 16 bits from byte LANE: U16, with
+                                                         * SCALE [0, 1], S16 or F16 */
                 v = read(sim, pixel, src1(w0, w1)) >> (8u * lane) & 0xffffu;
                 if (srcf == 3)
-                    writef(sim, pixel, d, (float)v / 65535.0f);
+                    writef(sim, pixel, d, w0 >> 18 & 1 ? (float)v / 65535.0f : (float)v);
+                else if (srcf == 4)
+                    writef(sim, pixel, d, (float)(int16_t)v);
                 else
                     write(sim, pixel, d, f16_word(v));
                 continue;

@@ -689,7 +689,7 @@ sgx535_vertex_nir_texture(const struct sgx535_vertex_nir_program *p,
     x.start = calloc(p->count + 1u, sizeof(*x.start));
     if (!x.map || !x.channel || !x.start)
         goto done;
-    *out = *p;
+    memcpy(out, p, offsetof(struct sgx535_vertex_nir_program, instruction));
     out->count = 0;
     for (uint32_t i = 0; i < p->count && x.ok; i++) {
         struct sgx535_vertex_instruction in = p->instruction[i];

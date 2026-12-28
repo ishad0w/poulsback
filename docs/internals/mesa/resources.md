@@ -830,9 +830,9 @@ An array texture is refused as "a vertex texture other than a 1D, 2D, rectangle,
 (an array)".
 
 A program whose expanded reads do not fit the program's limits is refused as "a vertex texture read
-past the program's limits". The per-level form adds code for each level: an sRGB chain of seven
-levels (a side of 64) under GL_LINEAR_MIPMAP_NEAREST or GL_LINEAR_MIPMAP_LINEAR does not fit even a
-program that only reads it.
+past the program's limits". The per-level form adds code for each level: a program has room for one
+read of an sRGB chain of twelve levels (a side of 2048) under GL_LINEAR_MIPMAP_LINEAR, 2352
+instructions, not for two.
 
 #### Program variants and state
 
