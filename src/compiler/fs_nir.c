@@ -938,8 +938,20 @@ static bool has_indexed_uniform(const nir_shader *s)
     return false;
 }
 
-/* Before nir_lower_int_to_float turns the offsets' integer constants into floats. */
-static bool fold_uniform_offsets(nir_shader *s)
+/* Whether IN reads a uniform at a constant offset other than 0. FLOATS: nir_lower_int_to_float has
+ * made the offsets floats. */
+static bool constant_offset(const nir_intrinsic_instr *in, bool floats, int64_t *offset)
+{
+    if (in->intrinsic != nir_intrinsic_load_uniform || nir_intrinsic_base(in) >= (int)MEMORY_BASE ||
+        !nir_src_is_const(in->src[0]) || !nir_src_as_uint(in->src[0]))
+        return false;
+    *offset = floats ? (int64_t)CLAMP(nir_src_as_float(in->src[0]), INT32_MIN, INT32_MAX)
+                     : nir_src_as_int(in->src[0]);
+    return true;
+}
+
+/* A constant offset joins the uniform's first dword, so that later passes find it there. */
+static bool fold_uniform_offsets(nir_shader *s, bool floats)
 {
     bool progress = false;
     nir_foreach_function_impl(impl, s)
@@ -948,13 +960,13 @@ static bool fold_uniform_offsets(nir_shader *s)
         nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
         {
             nir_intrinsic_instr *in;
+            int64_t offset;
             if (instr->type != nir_instr_type_intrinsic)
                 continue;
             in = nir_instr_as_intrinsic(instr);
-            if (in->intrinsic != nir_intrinsic_load_uniform || !nir_src_is_const(in->src[0]) ||
-                !nir_src_as_uint(in->src[0]))
+            if (!constant_offset(in, floats, &offset))
                 continue;
-            nir_intrinsic_set_base(in, nir_intrinsic_base(in) + (int)nir_src_as_uint(in->src[0]));
+            nir_intrinsic_set_base(in, nir_intrinsic_base(in) + (int)offset);
             b.cursor = nir_before_instr(instr);
             nir_src_rewrite(&in->src[0], nir_imm_int(&b, 0));
             progress = true;
@@ -1140,15 +1152,14 @@ static bool cut_depth(nir_builder *b, nir_intrinsic_instr *in, void *data)
 /* The lanes of a uniform read at a constant offset outside its variable are 0. An unrolled loop has
  * such reads in rounds that no pixel reaches: of s[i + 1] in the last one, for a loop over all of
  * s. Before fold_uniform_offsets, as the variable is no longer known after it. A read at offset 0
- * is the variable's own, so a uniform that a draw's buffer lacks is still refused at the draw. */
+ * is the variable's own, so a uniform that a draw's buffer lacks is still refused at the draw.
+ * DATA: constant_offset()'s FLOATS. */
 static bool outside_uniform(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
     nir_def *lane[NIR_MAX_VEC_COMPONENTS];
-    (void)data;
-    if (in->intrinsic != nir_intrinsic_load_uniform || nir_intrinsic_base(in) >= (int)MEMORY_BASE ||
-        in->def.bit_size != 32 || !nir_src_is_const(in->src[0]))
+    int64_t offset;
+    if (in->def.bit_size != 32 || !constant_offset(in, *(const bool *)data, &offset))
         return false;
-    const int64_t offset = nir_src_as_int(in->src[0]);
     const uint32_t range = nir_intrinsic_range(in); /* 0: not known; UINT32_MAX: its end is not */
     if (!offset || !range || (offset > 0 && offset + in->def.num_components <= range))
         return false;
@@ -1505,9 +1516,9 @@ static nir_shader *lowered(struct source *source, struct adapter *a)
             optimize(s, preserve_loops);
     }
     /* After optimize(), once the offsets of the unrolled loops have folded. */
-    bool outside = false;
+    bool floats = false, outside = false;
     NIR_PASS(outside, s, nir_shader_intrinsics_pass, outside_uniform, nir_metadata_control_flow,
-             NULL);
+             &floats);
     if (outside)
         optimize(s, preserve_loops);
     /* After optimize(), once the constants of the unrolled loops have folded. The offsets are
@@ -1528,7 +1539,7 @@ static nir_shader *lowered(struct source *source, struct adapter *a)
         if (selects)
             optimize(s, preserve_loops);
     }
-    NIR_PASS(_, s, fold_uniform_offsets);
+    NIR_PASS(_, s, fold_uniform_offsets, floats);
     NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_sign_bits, nir_metadata_control_flow,
              NULL);
     NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_idiv, nir_metadata_control_flow, NULL);
@@ -1568,6 +1579,11 @@ static nir_shader *lowered(struct source *source, struct adapter *a)
         NIR_PASS(_, s, nir_opt_copy_prop);
         NIR_PASS(_, s, nir_opt_dce);
     } while (fused);
+    /* Again after the last constant folding: a large nest's offsets can fold only here, as each
+     * optimize() ends after so many rounds. */
+    floats = true;
+    NIR_PASS(_, s, nir_shader_intrinsics_pass, outside_uniform, nir_metadata_control_flow, &floats);
+    NIR_PASS(_, s, fold_uniform_offsets, floats);
     NIR_PASS(_, s, nir_shader_alu_pass, logic_to_select, nir_metadata_control_flow, NULL);
     if (a->array_selects)
         NIR_PASS(_, s, compare_per_select);

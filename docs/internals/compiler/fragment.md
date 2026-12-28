@@ -775,6 +775,12 @@ constant of the draw, so the buffer need not hold it, and the uniform that lies
 there is not read.
 
 This is told by the variable's size, before the offset joins its first dword.
+A large nest of loops can fold an offset only after integers have become floats, as each
+optimization run ends after 64 rounds. So both steps run once before that change and once after the
+last constant folding, where the offset is read as a float
+([fs-uniform-array-late-offset.frag](../../../tests/compiler/fs-uniform-array-late-offset.frag),
+[fs-uniform-array-late-below.frag](../../../tests/compiler/fs-uniform-array-late-below.frag)).
+
 Any other uniform dword that a draw's buffer does not hold, of an array too,
 skips the draw (`a constant a draw cannot supply`), as does one of a read whose
 variable has no known size.
