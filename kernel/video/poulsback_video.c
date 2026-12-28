@@ -52,8 +52,10 @@
  * (video_fault_resets_locked). The faults seen came about one per 1000-3000 jobs; a fault the reset
  * does not cure recurs on the first job fed after it. */
 #define VIDEO_FAULT_REARM_JOBS 16U
-/* After this many consecutive jobs that each needed a resubmit, the next bit-26 failure fails its
- * picture: a storm, not contention. */
+/* After this many jobs that each needed a resubmit, with none between them that completed at once,
+ * the next failure of the same class (bit 26, or a VC-1 picture's own words) fails its picture. It
+ * bounds a row only: a client that sends a good picture after each damaged one gets a resubmit for
+ * every damaged one. */
 #define VIDEO_RETRY_STORM_RUN 3U
 
 /* Resubmits of one picture; the second waits VIDEO_RETRY_DELAY_US first. */
@@ -121,8 +123,9 @@ struct video_hw_fence {
 };
 
 struct video_resubmits {
-	/* count: every resubmit; again: those after a picture's first. */
-	u32 run, count, again, ok, failed, storms;
+	/* run, vc1_run: jobs in a row that bit 26 or a VC-1 picture's own words had resubmitted.
+	 * count: every resubmit; again: those after a picture's first. */
+	u32 run, vc1_run, count, again, ok, failed, storms;
 	/* From a picture's last CMD_FAILED to its end. */
 	u32 us_max;
 	u64 us_sum;
@@ -157,7 +160,7 @@ struct poulsback_video_job {
 	u8 retries;
 	bool retry_queued;
 	/* The fence and time of the last CMD_FAILED, and the replay's feed time. */
-	u32 failed_fence;
+	u32 failed_fence, failed_status;
 	u64 failed_ns, refed_ns;
 };
 
@@ -181,8 +184,9 @@ struct poulsback_video {
 	struct mutex val_lock;
 	u8 *val_raw, *val_shadow;
 	struct poulsback_video_job *active_job;
-	/* A picture a bit-26 CMD_FAILED took off the unit, its fences unsignalled, until it is fed
-	 * again, fails or a HOLD keeps it; the one-credit scheduler runs no other job meanwhile. */
+	/* A picture a CMD_FAILED took off the unit to be resubmitted, its fences unsignalled, until
+	 * it is fed again, fails or a HOLD keeps it; the one-credit scheduler runs no other job
+	 * meanwhile. */
 	struct poulsback_video_job *retry_job;
 	struct work_struct retry_work;
 	/* The fence of the job the post-reset watch polls for, and the polls left (0 after the
@@ -686,7 +690,7 @@ static void video_end_job_locked(struct poulsback_video *v, struct poulsback_vid
 	if (job->retries)
 		video_resubmit_end_locked(v, job, true);
 	else
-		v->resubmit.run = 0;
+		v->resubmit.run = v->resubmit.vc1_run = 0;
 	if (v->fault_rearm)
 		v->fault_rearm--;
 	if (job->done)
@@ -1113,7 +1117,7 @@ static enum drm_gpu_sched_stat video_timedout_job(struct drm_sched_job *sched_jo
 			}
 		}
 	}
-	/* A bit-26 CMD_FAILED whose HW_PANIC never came fails its picture. After the HW_PANIC
+	/* A CMD_FAILED to be resubmitted whose HW_PANIC never came fails its picture. After the HW_PANIC
 	 * (retry_queued) the resubmit owns it, and its timeout is stale like a completed job's. */
 	if (v->retry_job == job && !job->retry_queued) {
 		v->retry_job = NULL;
@@ -1302,22 +1306,30 @@ static void video_log_wdt_locked(struct poulsback_video *v)
 			     readl(r + MSVDX_BE_WDT_CONTROL), fw_stat, scr);
 }
 
-/* The bit-26 resubmit. INTERRUPT_STATUS bit 26 MTX_COMMAND_TIMEOUT alone, from our firmware (whose
- * HW_PANIC then names CTRL_E_DECODE), with S3 clean (checked before this) ends a picture without a
- * decode error of its own: load-gated (compositing on, not off), and the vendor firmware stops on
- * it too; most likely an internal bus timeout under memory contention with SGX
+/* The failures that a resubmit may cure. INTERRUPT_STATUS bit 26 MTX_COMMAND_TIMEOUT alone, from
+ * our firmware (whose HW_PANIC then names CTRL_E_DECODE), with S3 clean (checked before this) ends
+ * a picture without a decode error of its own: load-gated (compositing on, not off), and the vendor
+ * firmware stops on it too; most likely an internal bus timeout under memory contention with SGX
  * (docs/hardware/video-firmware.md, slice engine). The replay must be idempotent: MPEG-2 jobs write
  * no state page and predict only from surfaces or fields they do not write; a job of another codec
  * must start its picture, so that it reads no state from before the job but the page
- * video_state_snapshot puts back. */
+ * video_state_snapshot puts back. Not covered: a VC-1 picture that names its own target, or one
+ * surface twice, as its references reads what the failed attempt wrote. */
 static bool video_retry_eligible_locked(struct poulsback_video *v,
 					const struct poulsback_video_job *job, u32 status)
 {
-	if (status != MSVDX_IRQ_MTX_COMMAND_TIMEOUT || job->retries >= VIDEO_RETRY_MAX ||
+	/* Sound VC-1 pictures fail when the 3D engine works beside the decoder. A damaged one can end
+	 * with the same words, so these words get no second resubmit. */
+	const bool vc1 = job->codec == MSVDX_VALIDATE_CODEC_VC1 && !job->retries && status &&
+			 !(status & ~MSVDX_IRQ_VC1_PASSING);
+
+	if ((status != MSVDX_IRQ_MTX_COMMAND_TIMEOUT && !vc1) || job->retries >= VIDEO_RETRY_MAX ||
 	    (job->codec != MSVDX_VALIDATE_CODEC_MPEG2 && !job->picture_start))
 		return false;
-	/* The storm guard counts jobs: a picture's later resubmits pass it. */
-	if (!job->retries && v->resubmit.run >= VIDEO_RETRY_STORM_RUN) {
+	/* The storm guard counts jobs: a picture's later resubmits pass it. Damaged VC-1 pictures
+	 * must not take the bit-26 resubmit from the pictures after them. */
+	if (!job->retries &&
+	    (vc1 ? v->resubmit.vc1_run : v->resubmit.run) >= VIDEO_RETRY_STORM_RUN) {
 		v->resubmit.storms++;
 		return false;
 	}
@@ -1350,8 +1362,8 @@ static bool video_replay_due_locked(struct poulsback_video *v, struct poulsback_
 	return true;
 }
 
-/* The HW_PANIC behind the picture in retry_job, if any: true when it is the bit-26 decode stop, the
- * picture then due for its resubmit; otherwise the picture fails here. */
+/* The HW_PANIC behind the picture in retry_job, if any: true when it is the decode stop that its
+ * CMD_FAILED told, the picture then due for its resubmit; otherwise the picture fails here. */
 static bool video_retry_confirmed_locked(struct poulsback_video *v, const struct msvdx_reply *r)
 {
 	struct poulsback_video_job *job = v->retry_job;
@@ -1359,14 +1371,16 @@ static bool video_retry_confirmed_locked(struct poulsback_video *v, const struct
 	if (!job)
 		return false;
 	if (msvdx_panic_reason(r->fence_value) == MSVDX_PANIC_REASON_DECODE &&
-	    r->status_flags == MSVDX_IRQ_MTX_COMMAND_TIMEOUT) {
+	    r->status_flags == job->failed_status) {
 		job->retries++;
 		job->retry_queued = true;
 		v->resubmit.count++;
-		if (job->retries == 1)
+		if (job->retries > 1)
+			v->resubmit.again++;
+		else if (job->failed_status == MSVDX_IRQ_MTX_COMMAND_TIMEOUT)
 			v->resubmit.run++;
 		else
-			v->resubmit.again++;
+			v->resubmit.vc1_run++;
 		return true;
 	}
 	v->retry_job = NULL;
@@ -1470,6 +1484,7 @@ static void video_service_locked(struct drm_device *dev, struct poulsback_video 
 						v->retry_job = video_detach_active_locked(v);
 						v->retry_job->failed_ns = ktime_get_ns();
 						v->retry_job->failed_fence = job->fence_val;
+						v->retry_job->failed_status = r.status_flags;
 						break;
 					}
 					video_complete_active_locked(v, -EIO);

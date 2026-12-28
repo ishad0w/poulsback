@@ -1464,6 +1464,149 @@ static void test_retry_bit26_codecs(void)
     }
 }
 
+/* A VC-1 picture that fails with a word of MSVDX_IRQ_VC1_PASSING is resubmitted once. CASE 0 to
+ * 3: the resubmit decodes; 4: it fails the same way and the picture ends; 5: it ends with bit 26
+ * and goes once more. Refused at once: 6 and 7 another bit in the word; 8 a later part of a
+ * picture; 9 and 10 another codec. 11: refused at a HW_PANIC that names a timeout; 12: at one of
+ * another word. */
+static void retry_vc1_case(int which)
+{
+    static const u32 words[] = {0x2,        0x4, 0x6, 0x1000, 0x4, 0x4, 0x20000000,
+                                0x00700020, 0x4, 0x4, 0x4,    0x4, 0x4};
+    const u32 status = words[which];
+    struct poulsback_video *v = bring_up();
+    struct test_job a;
+
+    make_job(&a, 1);
+    a.job->codec = which == 9    ? MSVDX_VALIDATE_CODEC_H264
+                   : which == 10 ? MSVDX_VALIDATE_CODEC_MPEG4
+                                 : MSVDX_VALIDATE_CODEC_VC1;
+    a.job->picture_start = which != 8;
+    run(&a);
+    mtx_took_all(v);
+    reply(v, MSVDX_FAILED_ID, a.job->fence_val, status, true);
+    if (which >= 6 && which <= 10)
+        CHECK(!v->retry_job && a.job->done->signaled);
+    else
+        CHECK(v->retry_job == a.job && !a.job->done->signaled);
+    reply(v, MSVDX_PANIC_ID, which == 11 ? MSVDX_PANIC_REASON_TIMEOUT : MSVDX_PANIC_REASON_DECODE,
+          which == 12 ? 0x2 : status, true);
+    if (which >= 6) {
+        CHECK(v->state == VIDEO_READY && v->needs_reset && !v->retry_job);
+        CHECK(!v->retry_work.pending && v->resubmit.count == 0 && a.job->done->error == -EIO);
+    } else {
+        CHECK(v->retry_work.pending && v->resubmit.count == 1 && v->resubmit.vc1_run == 1);
+        CHECK(flush_work(&v->retry_work) && v->active_job == a.job && v->reset_count == 1);
+        if (which == 4) {
+            mtx_took_all(v);
+            reply(v, MSVDX_FAILED_ID, a.job->fence_val, status, true);
+            CHECK(!v->retry_job && a.job->done->error == -EIO && v->resubmit.failed == 1);
+            reply(v, MSVDX_PANIC_ID, MSVDX_PANIC_REASON_DECODE, status, true);
+            CHECK(v->state == VIDEO_READY && v->resubmit.count == 1 && !v->retry_work.pending);
+        } else {
+            if (which == 5) {
+                mtx_took_all(v);
+                bit26_pair(v, &a, MSVDX_PANIC_REASON_DECODE, bit26, true);
+                CHECK(v->retry_job == a.job && a.job->retries == 2 && v->resubmit.again == 1);
+                CHECK(flush_work(&v->retry_work) && v->active_job == a.job);
+            }
+            complete(v, &a);
+            CHECK(a.job->done->signaled && !a.job->done->error && v->resubmit.ok == 1);
+            CHECK(v->failed_count == 0);
+        }
+    }
+    drop_job(&a);
+    CHECK(unit_unload());
+}
+
+/* The words a VC-1 picture is not resubmitted for, each refused at its CMD_FAILED: none, bit 0
+ * beside a passing bit, and bit 26 beside one. */
+static void test_retry_vc1_words(void)
+{
+    static const u32 words[] = {0, 0x1, 0x5, 0x04000004};
+    unsigned k;
+
+    for (k = 0; k < sizeof(words) / sizeof(words[0]); k++) {
+        struct poulsback_video *v = bring_up();
+        struct test_job a;
+
+        make_job(&a, 1);
+        a.job->codec = MSVDX_VALIDATE_CODEC_VC1;
+        a.job->picture_start = true;
+        run(&a);
+        mtx_took_all(v);
+        reply(v, MSVDX_FAILED_ID, a.job->fence_val, words[k], true);
+        CHECK(!v->retry_job && a.job->done->signaled && a.job->done->error == -EIO);
+        reply(v, MSVDX_PANIC_ID, MSVDX_PANIC_REASON_DECODE, words[k], true);
+        CHECK(v->state == VIDEO_READY && v->resubmit.count == 0 && !v->retry_work.pending);
+        drop_job(&a);
+        CHECK(unit_unload());
+    }
+}
+
+/* Bit 26 first, a passing word at the second try: the VC-1 resubmit is for a picture that had
+ * none, so this one fails. */
+static void test_retry_bit26_then_vc1(void)
+{
+    struct poulsback_video *v = bring_up();
+    struct test_job a;
+
+    make_job(&a, 1);
+    a.job->codec = MSVDX_VALIDATE_CODEC_VC1;
+    a.job->picture_start = true;
+    run(&a);
+    mtx_took_all(v);
+    bit26_pair(v, &a, MSVDX_PANIC_REASON_DECODE, bit26, true);
+    CHECK(flush_work(&v->retry_work) && v->active_job == a.job);
+    CHECK(v->resubmit.run == 1 && v->resubmit.vc1_run == 0);
+    mtx_took_all(v);
+    reply(v, MSVDX_FAILED_ID, a.job->fence_val, 0x4, true);
+    CHECK(!v->retry_job && a.job->done->error == -EIO && v->resubmit.failed == 1);
+    reply(v, MSVDX_PANIC_ID, MSVDX_PANIC_REASON_DECODE, 0x4, true);
+    CHECK(v->state == VIDEO_READY && v->resubmit.count == 1);
+    drop_job(&a);
+    CHECK(unit_unload());
+}
+
+/* The two classes count their storms apart. FIRST_VC1: three VC-1 pictures in a row fail with 0x4,
+ * a fourth is refused, and an MPEG-2 picture that bit 26 ends is still resubmitted. Else three
+ * times bit 26, and the VC-1 picture is the one still resubmitted. A clean job clears both. */
+static void retry_storm_apart_case(bool first_vc1)
+{
+    struct poulsback_video *v = bring_up();
+    struct test_job a;
+    unsigned k;
+
+    for (k = 0; k < 5; k++) {
+        const bool vc1 = k < 4 ? first_vc1 : !first_vc1;
+        const u32 status = vc1 ? 0x4 : bit26;
+
+        make_job(&a, 1);
+        a.job->codec = vc1 ? MSVDX_VALIDATE_CODEC_VC1 : MSVDX_VALIDATE_CODEC_MPEG2;
+        a.job->picture_start = true;
+        run(&a);
+        mtx_took_all(v);
+        reply(v, MSVDX_FAILED_ID, a.job->fence_val, status, true);
+        reply(v, MSVDX_PANIC_ID, MSVDX_PANIC_REASON_DECODE, status, true);
+        if (k == 3) {
+            CHECK(!v->retry_job && a.job->done->error == -EIO && v->resubmit.storms == 1);
+        } else {
+            CHECK(v->retry_job == a.job && flush_work(&v->retry_work) && v->active_job == a.job);
+            complete(v, &a);
+            CHECK(!a.job->done->error);
+        }
+        drop_job(&a);
+    }
+    CHECK(v->resubmit.storms == 1 && v->resubmit.ok == 4);
+    CHECK(v->resubmit.vc1_run == (first_vc1 ? 3U : 1U) && v->resubmit.run == (first_vc1 ? 1U : 3U));
+    make_job(&a, 1);
+    run(&a);
+    complete(v, &a);
+    CHECK(v->resubmit.run == 0 && v->resubmit.vc1_run == 0);
+    drop_job(&a);
+    CHECK(unit_unload());
+}
+
 /* video_replay_every (developer, the replay probe): every Nth completed resubmittable job is
  * replayed once through the resubmit path, its state page put back; a split picture's later part
  * and a replayed job's own completion end normally. */
@@ -2059,17 +2202,23 @@ static void complete_while_sleeping(void)
  * stale; 2 a DMA-site panic behind the CMD_FAILED is HOLD, which keeps the
  * picture (held, -EIO) and leaves the resubmit nothing; 3 an MMU fault before
  * the resubmit runs: the same HOLD. 4 the quiesce of a system sleep runs the
- * pending resubmit before it waits (the picture fed, its completion awaited). */
-static void retry_edge_case(int which)
+ * pending resubmit before it waits (the picture fed, its completion awaited). VC1: the same for a
+ * VC-1 picture that failed with 0x4. */
+static void retry_edge_case(int which, bool vc1)
 {
+    const u32 status = vc1 ? 0x4 : bit26;
     struct poulsback_video *v = bring_up();
     struct test_job a;
     unsigned w;
 
     make_job(&a, 1);
+    if (vc1) {
+        a.job->codec = MSVDX_VALIDATE_CODEC_VC1;
+        a.job->picture_start = true;
+    }
     run(&a);
     if (which == 0) {
-        reply(v, MSVDX_FAILED_ID, a.job->fence_val, bit26, true);
+        reply(v, MSVDX_FAILED_ID, a.job->fence_val, status, true);
         CHECK(v->retry_job == a.job && !a.job->done->signaled);
         time_out(v, a.job);
         CHECK(v->state == VIDEO_READY && !v->retry_job && v->needs_reset);
@@ -2079,9 +2228,9 @@ static void retry_edge_case(int which)
         return;
     }
     if (which == 2) {
-        bit26_pair(v, &a, panic_dma, bit26, true);
+        bit26_pair(v, &a, panic_dma, status, true);
     } else {
-        bit26_pair(v, &a, MSVDX_PANIC_REASON_DECODE, bit26, true);
+        bit26_pair(v, &a, MSVDX_PANIC_REASON_DECODE, status, true);
         CHECK(v->retry_job == a.job && v->retry_work.pending);
     }
     if (which == 1) {
@@ -3201,6 +3350,8 @@ int main(void)
     reboot();
     test_retry_bit26_succeeds(false);
     test_retry_bit26_codecs();
+    for (int i = 0; i <= 12; i++)
+        retry_vc1_case(i);
     test_replay_every();
     for (int i = 0; i < 6; i++) {
         reboot();
@@ -3240,9 +3391,13 @@ int main(void)
     }
     reboot();
     test_retry_storm_guard();
-    for (int i = 0; i < 5; i++) {
+    test_retry_vc1_words();
+    test_retry_bit26_then_vc1();
+    retry_storm_apart_case(true);
+    retry_storm_apart_case(false);
+    for (int i = 0; i < 10; i++) {
         reboot();
-        retry_edge_case(i);
+        retry_edge_case(i % 5, i >= 5);
     }
     reboot();
     test_corrupt_stream_log();

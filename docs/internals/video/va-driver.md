@@ -610,8 +610,8 @@ A paired HW_PANIC can leave that reset pending only while no job is active and n
 reached hardware admission. An ioctl can already be queued. A panic reporting an expired DMA wait
 enters HOLD even in that sequence, except after an MMU fault that already failed the picture.
 
-**Bit-26 resubmit.** One failure class is resubmitted instead: INTERRUPT_STATUS bit 26
-(`MTX_COMMAND_TIMEOUT`) alone. It is load-gated by a compositing desktop and most likely an
+**Resubmits.** Two failure classes are resubmitted instead. The first is INTERRUPT_STATUS bit
+26 (`MTX_COMMAND_TIMEOUT`) alone. It is load-gated by a compositing desktop and most likely an
 internal bus timeout under memory contention with SGX
 ([shared memory bus](../../hardware/memory-bus.md#msvdx-bit-26-mtx-command-timeout)). The resubmit
 applies when all of these hold:
@@ -633,8 +633,19 @@ applies when all of these hold:
 
 - the picture has been resubmitted fewer than twice (`VIDEO_RETRY_MAX`); a second resubmit waits 5
   ms (`VIDEO_RETRY_DELAY_US`);
-- for its first resubmit, fewer than three consecutive jobs needed a resubmit
-  (`VIDEO_RETRY_STORM_RUN`).
+- for its first resubmit, fewer than three jobs in a row needed one (`VIDEO_RETRY_STORM_RUN`); a job
+  that completes at once ends the row.
+
+The second is a VC-1 picture whose status has no other bits than 1, 2 and 12
+(`MSVDX_IRQ_VC1_PASSING`): sound pictures [fail so](#vc-1-a-failed-picture-beside-3d) while the 3D
+engine works. It too must pass S3 and start with its job, and it must not have been resubmitted
+before. Its row of three is counted apart from that of bit 26. A damaged picture can end with the same
+words; it is then decoded twice, with one more reset, before it fails. When the second try of a sound
+or damaged picture ends by bit 26 instead, the first class's rule gives it the third and last try.
+
+The limit of three holds for a row. A client that sends a good picture after each damaged VC-1 picture
+gets a resubmit, and so two resets, for every damaged one. Each picture stays bounded by its tries and
+its job timeout, and other clients keep their turns.
 
 The kernel then takes the picture off the unit before the HW_PANIC behind it is read; an active job
 at that panic would be HOLD. The picture keeps its own references and its fences stay unsignalled;
@@ -1039,27 +1050,32 @@ in software:
 mpv --hwdec=no FILE
 ```
 
-#### VC-1: a rare failed picture
+#### VC-1: a failed picture beside 3D
 
-Status: open. The cause is not known and there is no fix.
+Status: open. The cause is not known, but the pictures are right: the kernel decodes such a picture a
+second time.
 
 *What you see.* Now and then one VC-1 picture fails to decode. The kernel log shows
-`MSVDX CMD_FAILED` and `MSVDX firmware panic reason=9`. That picture is missing or damaged, and
-so are the pictures that predict from it, up to the next I picture. A player that stops on a
-decode error, such as `ffmpeg -hwaccel vaapi`, stops there.
+`MSVDX CMD_FAILED` and `MSVDX firmware panic reason=9`. When the second try decodes, that is all.
+When it fails too, the picture is damaged; most players show what its surface holds. So are the
+pictures that predict from it, up to the next I picture. A player that stops on a decode error,
+such as `ffmpeg -hwaccel vaapi`, stops there.
 
 *When it happens.* On GMA 500, with Main and Advanced profile clips, SD and HD, progressive and
 interlaced.
 
-One machine (Atom Z530, deep CPU idle states on) failed regularly: at its full 1.6 GHz between about
-one picture in 600 and one in 7,000. A second one failed once; a third GMA 500 machine and one GMA
-600 machine have not failed (11,840 pictures each).
+- **In a window, a film of 1280x720 at 24 pictures a second drawn through GL:** on all three GMA 500
+  machines, in every run, between 1 and 34 of 96 first tries. Nearly all are B pictures, and seldom two
+  pictures in a row.
+- **The same film over the whole screen:** no failure.
+- **Decoding alone:** one machine (Atom Z530, deep CPU idle states on) failed at its full 1.6 GHz
+  between about one picture in 600 and one in 7,000. A second one failed once; a third GMA 500
+  machine and one GMA 600 machine have not failed (11,840 pictures each).
 
-The failing picture is a different one each time, and no clip, picture type or size fails more often
-than the others.
+The failing picture is a different one each time.
 
-*Why.* Unknown. The decoder reports an error in a valid stream (interrupt status `0x4`, `0x2`,
-`0x5` or `0x1000`), and the firmware stops with a decode error.
+*Why.* Unknown. The decoder reports an error in a valid stream (interrupt status `0x4`, `0x2` or
+`0x1000`), and the firmware stops with a decode error.
 
 The VC-1 state the VA driver keeps belongs to the context: it sends the VLC tables again for
 every submission, zeroes the auxiliary buffer when it creates the context and writes the whole
@@ -1067,11 +1083,14 @@ bitplane buffer again for every picture.
 Earlier decodes can therefore reach a VC-1 picture only through state the whole device shares,
 such as what the decoder and its firmware keep between jobs.
 
-The best lead is the CPU's deep idle states (C2 and deeper), but it is not proven, and the
-second machine's one failure happened with them off.
+In a window all failures of a run come at the same point of the time between two pictures, so the best
+lead is what the 3D and 2D engines do at that point. For decoding alone it is the CPU's deep idle states (C2 and
+deeper), but the second machine's one failure happened with them off. Neither is proven.
 
 *How we know.*
 
+- Measured with the film in a window, 2,880 pictures on the three GMA 500 machines: 493 first tries
+  failed, and the second try decoded every one of these pictures.
 - Measured on the machine that fails most: no failure in about 6,000 pictures with the CPU limited
   to C1E, 3 in about 6,250 without the limit. Chance alone gives such a clean set about 1 time in 10
   to 1 in 20.
@@ -1085,12 +1104,11 @@ second machine's one failure happened with them off.
 - Inferred: the VC-1 buffers the host writes (bitstream and bitplanes) use the same
   write-combined mapping and the same ring-slot wait as the other codecs.
 
-*What the driver does.* The usual [recovery](#completion-recovery-and-hold): it resets the
-decoder before the next job and returns `VA_STATUS_ERROR_DECODING_ERROR` for the failed
-picture. It does not retry the picture.
+*What the driver does.* It resets the decoder and [resubmits](#completion-recovery-and-hold) the
+picture once; if the second try ends by [bit 26](#completion-recovery-and-hold), once more. When the
+last try fails too, `vaSyncSurface` returns `VA_STATUS_ERROR_DECODING_ERROR`.
 
-*What you can do.* Nothing is needed for normal viewing: a player that skips a failed picture
-goes on, and the damage lasts until the next I picture. For an exact decode, use software:
+*What you can do.* Nothing is needed for normal viewing. For an exact decode, use software:
 
 ```sh
 mpv --hwdec=no FILE

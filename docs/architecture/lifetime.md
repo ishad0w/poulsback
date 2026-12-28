@@ -31,7 +31,7 @@ flowchart TD
     D -->|Successful completion| E[Retire job references]
     D -->|Rejected before hardware use| N[Release unstarted job references]
     D -->|Recoverable CMD_FAILED or MMU fault of the running job| F[Retain picture resources then fail fence]
-    D -->|bit-26 timeout of an MPEG-2 or picture-start job, up to two resubmits| R[Keep picture references, reset, feed it again]
+    D -->|bit-26 timeout of an MPEG-2 or picture-start job, up to two resubmits; a VC-1 picture's decode error, one| R[Keep picture references, reset, feed it again]
     R --> D
     F -->|Successful admitted reset or suspend| I[Release retained picture resources]
     F -->|Recovery outcome unknown| J[Keep decoder owners until reboot]
@@ -58,8 +58,9 @@ See [SGX loss](../internals/kernel/execution.md#the-loss) and [kernel memory
 lifetime](../internals/kernel/memory.md#memory-locking-and-lifetime).
 
 An MPEG-2 job, or a job of another codec that starts its picture, that ends with the bit-26 timeout
-alone is fed again whole after a reset, at most twice; its fence stays unsignalled until the last
-attempt ends.
+alone is fed again whole after a reset, at most twice. So is, once, a VC-1 picture that ends with a
+[decode error of its own](../internals/video/va-driver.md#completion-recovery-and-hold). The fence
+stays unsignalled until the last attempt ends.
 
 After a recoverable MSVDX error, including an MMU fault of the running job on a page its directory
 maps, the decoder takes custody of the picture's buffers, address space and codec-state page before
