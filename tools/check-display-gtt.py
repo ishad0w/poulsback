@@ -336,7 +336,7 @@ def write_sdvo_init_fixture(stage, output):
     """The SDVO encoder's init, output setup and destroys, for test_sdvo_init.c."""
     sdvo = (stage / "psb_intel_sdvo.c").read_text()
     masks = re.findall(
-        r"(?m)^#define (?:SDVO_\w+_MASK|IS_SDVOB\(reg\)|IS_TMDS\(c\)|SDVO_NAME\(svdo\))[ \t]+(?:[^\n]*\\\n)*[^\n]*",
+        r"(?m)^#define (?:SDVO_\w+_MASK|IS_SDVOB\(reg\)|IS_TMDS\(c\)|SDVO_NAME\(svdo\)|MAX_ARG_LEN)[ \t]+(?:[^\n]*\\\n)*[^\n]*",
         sdvo,
     )
     (output / "sdvo-init-types.current.inc").write_text(
@@ -376,6 +376,16 @@ def write_sdvo_init_fixture(stage, output):
                 "psb_intel_sdvo_multifunc_encoder",
                 "psb_intel_sdvo_hdmi_sink_detect",
                 "psb_intel_sdvo_detect_body",
+            )
+        )
+    )
+    (output / "sdvo-ddc.current.inc").write_text(
+        "".join(
+            function(sdvo, name)
+            for name in (
+                "psb_intel_sdvo_write_cmd",
+                "psb_intel_sdvo_set_control_bus_switch",
+                "psb_intel_sdvo_ddc_proxy_xfer",
             )
         )
     )

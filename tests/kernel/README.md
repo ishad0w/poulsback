@@ -84,6 +84,8 @@ These need a staged kernel build or the locked Linux source:
   and another encoder's connector does. Its HDMI detection, polled on Tunnel Creek alone,
   reads no EDID in a poll that finds a monitor connected already; nor, on 6.1, does its VGA detection.
   Tunnel Creek's receiver gets each argument of a command alone, on one hold of the bus (HW-TNC-015).
+  A DDC transfer sends its bus switch and the monitor's messages on one hold too, and touches no port
+  behind a closed gate.
   And [test_probe_takeover.c](test_probe_takeover.c): the module's load stops what it started when a
   later start fails, and its unload waits for the RCU callbacks before the page pools go; the probe
   and load remove the firmware framebuffer and vgacon only after the SGX identity gate passed (once

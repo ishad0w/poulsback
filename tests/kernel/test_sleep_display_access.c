@@ -185,6 +185,16 @@ static int gmbus_xfer_body(struct i2c_adapter *a, struct i2c_msg *m, int n)
     (void)n;
     return body();
 }
+#define I2C_LOCK_SEGMENT 2
+/* The port's lock only behind the gate: past gma_i2c_close the port may be gone. */
+static void i2c_lock_bus(struct i2c_adapter *a, unsigned int flags)
+{
+    assert(a && flags == I2C_LOCK_SEGMENT && atomic_read_acquire(&owner.poulsback_i2c_users) > 0);
+}
+static void i2c_unlock_bus(struct i2c_adapter *a, unsigned int flags)
+{
+    i2c_lock_bus(a, flags);
+}
 static bool psb_intel_sdvo_set_control_bus_switch(struct psb_intel_sdvo *s, int n)
 {
     (void)s;

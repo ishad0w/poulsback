@@ -6,8 +6,10 @@
  * and no DDC adapter, and keeps another encoder's connector. And its VGA detection: 6.1's poll
  * reads no EDID of a monitor that is connected already; from 6.6 on nothing polls VGA. And its HDMI
  * detection, polled on Tunnel Creek alone, and which GMBUS port the device is on. And how a
- * command's messages go out: on Tunnel Creek each argument alone, on one hold of the bus. */
+ * command's messages go out: on Tunnel Creek each argument alone, on one hold of the bus. And the
+ * DDC transfer: the bus switch and the monitor's messages on one hold of the bus, behind the gate. */
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -57,12 +59,21 @@ enum { DRM_MODE_ENCODER_DAC = 1, DRM_MODE_ENCODER_TMDS, DRM_MODE_ENCODER_LVDS };
 struct list_head {
     struct list_head *next, *prev;
 };
+struct i2c_adapter;
+struct i2c_msg {
+    u16 addr, flags, len;
+    u8 *buf;
+};
+struct i2c_algorithm {
+    int (*master_xfer)(struct i2c_adapter *, struct i2c_msg *, int);
+};
 struct i2c_adapter {
     void *owner, *algo_data;
     unsigned int class; /* to Linux 6.6 */
     char name[I2C_NAME_SIZE];
     bool added;
-    const int *algo, *quirks;
+    const struct i2c_algorithm *algo;
+    const int *quirks;
     struct {
         void *parent;
     } dev;
@@ -260,8 +271,9 @@ static void gma_connector_attach_encoder(struct gma_connector *connector,
     connector->encoder = encoder;
 }
 
-static const int psb_intel_sdvo_ddc_proxy, psb_intel_sdvo_helper_funcs,
-    psb_intel_sdvo_connector_funcs, psb_intel_sdvo_connector_helper_funcs;
+static const struct i2c_algorithm psb_intel_sdvo_ddc_proxy;
+static const int psb_intel_sdvo_helper_funcs, psb_intel_sdvo_connector_funcs,
+    psb_intel_sdvo_connector_helper_funcs;
 static void psb_intel_sdvo_save(struct drm_connector *connector)
 {
     (void)connector;
@@ -409,18 +421,15 @@ static struct edid *psb_intel_sdvo_get_edid(struct drm_connector *connector)
     return edid;
 }
 /* The bus: how many messages each transfer had, and the first one's register. */
-struct i2c_msg {
-    u8 *buf;
-};
 #define I2C_LOCK_SEGMENT 2
 static struct {
-    int held, transfers, count[12], first[12], fail_at, answer;
+    int held, holds, transfers, count[12], first[12], fail_at, answer;
 } bus_seen;
 static int __i2c_transfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int count)
 {
     int n = bus_seen.transfers++;
 
-    (void)adapter;
+    assert(adapter == &ports[5].adapter);
     assert(bus_seen.held == 1 && n < 12);
     bus_seen.count[n] = count;
     bus_seen.first[n] = msgs->buf[0];
@@ -428,12 +437,13 @@ static int __i2c_transfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int
 }
 static void i2c_lock_bus(struct i2c_adapter *adapter, unsigned int flags)
 {
-    (void)adapter;
+    assert(adapter == &ports[5].adapter);
     assert(flags == I2C_LOCK_SEGMENT && !bus_seen.held++);
+    bus_seen.holds++;
 }
 static void i2c_unlock_bus(struct i2c_adapter *adapter, unsigned int flags)
 {
-    (void)adapter;
+    assert(adapter == &ports[5].adapter);
     assert(flags == I2C_LOCK_SEGMENT && !--bus_seen.held);
 }
 static int i2c_transfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int count)
@@ -446,6 +456,73 @@ static int i2c_transfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int c
     return ret;
 }
 #include "sdvo-init.current.inc"
+
+/* The DDC transfer with the driver's own command path; the init above keeps its stand-in. */
+#define I2C_M_RD 1
+#define DRM_ERROR(...) assert(!"too many arguments")
+static int gate, gate_users;
+static int gma_i2c_get(struct drm_device *dev)
+{
+    assert(dev == &drm && !bus_seen.held);
+    gate_users += !gate;
+    return gate;
+}
+static void gma_i2c_put(struct drm_device *dev)
+{
+    assert(dev == &drm && !bus_seen.held && gate_users == 1);
+    gate_users--;
+}
+static void psb_intel_sdvo_debug_write(struct psb_intel_sdvo *sdvo, u8 cmd, const void *args,
+                                       int len)
+{
+    (void)sdvo;
+    assert(cmd == SDVO_CMD_SET_CONTROL_BUS_SWITCH && *(const u8 *)args == 4 && len == 1);
+}
+#define psb_intel_sdvo_write_cmd sdvo_write_cmd
+#include "sdvo-ddc.current.inc"
+#undef psb_intel_sdvo_write_cmd
+
+static int monitor_reads;
+static int port_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int count)
+{
+    /* On the hold that the bus switch went out on: a second one would be bus_seen.holds 2. */
+    assert(adapter == &ports[5].adapter && bus_seen.held == 1 && bus_seen.holds == 1);
+    assert(bus_seen.transfers && gate_users == 1 && msgs->addr == 0x50);
+    monitor_reads++;
+    return count;
+}
+static void ddc(void)
+{
+    static const struct i2c_algorithm port = {.master_xfer = port_xfer};
+    struct psb_intel_sdvo sdvo = {.base.base.dev = &drm, .i2c = &ports[5].adapter, .ddc_bus = 4};
+    struct i2c_msg read[2] = {{.addr = 0x50}, {.addr = 0x50, .flags = I2C_M_RD}};
+
+    ports[5].adapter.algo = &port;
+    sdvo.ddc.algo_data = &sdvo;
+    for (int creek = 0; creek < 2; creek++) {
+        tunnel_creek = creek;
+        /* The switch's transfers: the argument apart on Tunnel Creek. FAIL: which one is lost. */
+        for (int fail = -1; fail <= creek; fail++) {
+            memset(&bus_seen, 0, sizeof(bus_seen));
+            bus_seen.fail_at = fail;
+            bus_seen.answer = -5;
+            monitor_reads = 0;
+            assert(psb_intel_sdvo_ddc_proxy_xfer(&sdvo.ddc, read, 2) == (fail < 0 ? 2 : -EIO));
+            assert(monitor_reads == (fail < 0) && bus_seen.holds == 1);
+            assert(!bus_seen.held && !gate_users);
+        }
+        /* A closed gate: the port may be gone, so not even its lock is touched. */
+        memset(&bus_seen, 0, sizeof(bus_seen));
+        gate = -ENODEV;
+        sdvo.i2c = NULL;
+        assert(psb_intel_sdvo_ddc_proxy_xfer(&sdvo.ddc, read, 2) == -ENODEV);
+        assert(!bus_seen.holds && !bus_seen.transfers && !gate_users);
+        gate = 0;
+        sdvo.i2c = &ports[5].adapter;
+    }
+    tunnel_creek = false;
+    ports[5].adapter.algo = NULL;
+}
 
 /* HW-TNC-015: a command with ARGS arguments, whose transfer number FAIL gives ANSWER. */
 static int sends(int args, int fail, int answer)
@@ -462,7 +539,7 @@ static int sends(int args, int fail, int answer)
     memset(&bus_seen, 0, sizeof(bus_seen));
     bus_seen.fail_at = fail;
     bus_seen.answer = answer;
-    ret = psb_intel_sdvo_send(&sdvo, msgs, args);
+    ret = psb_intel_sdvo_send(&sdvo, msgs, args, false);
     assert(!bus_seen.held);
     return ret;
 }
@@ -602,6 +679,7 @@ int main(void)
         ports[i].adapter.quirks = &limits;
     bus();
     sending();
+    ddc();
     /* No known output: a device that answers, and no connector to make. */
     device_outputs = SDVO_OUTPUT_YPRPB0;
     assert(!init(-1));
