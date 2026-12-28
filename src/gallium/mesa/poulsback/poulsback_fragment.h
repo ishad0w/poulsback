@@ -213,6 +213,11 @@ bool poulsback_fragment_writes_stencil(const struct sgx535_isp_state *s);
 /* Whether both faces take one stencil reference, value mask and write mask: the single set
  * a visibility test feeds back. */
 bool poulsback_fragment_one_reference(const struct sgx535_isp_state *s);
+/* The refusal of a draw that needs two such sets and has a program that decides on its pixel. */
+extern const char poulsback_two_references[];
+/* Gives both faces the stencil state of one: the draw then is that of a state without two-sided
+ * stencil. For a draw that has this face alone. */
+void poulsback_fragment_one_face(struct poulsback_fragment_state *s, bool back);
 /* Whether S's alpha test changes colour only: no depth or stencil test, no depth write, no
  * occlusion query. Not measured: points, lines and polygon-mode objects, whose draws keep the
  * visibility feedback. */

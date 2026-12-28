@@ -163,6 +163,7 @@ bool __wrap_poulsback_fragment_guarded(const struct poulsback_fragment *f)
 }
 /* the programs that draws asked, and the draws that write stencil so without the workaround */
 static unsigned asked, plain_stencil;
+static const char *refused_alpha; /* why a draw under an alpha test is refused, or NULL */
 const struct poulsback_frame_fragment *
 __real_poulsback_fragment_draw(struct poulsback_fragment *, const struct poulsback_fragment_state *,
                                const char **);
@@ -182,6 +183,8 @@ __wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
                                                         : roomy_refusal;
     if (unprojected_guarded && unprojected(f) && (s->key.alpha_test || s->key.stencil_pt))
         *why = "a guard round the loops";
+    if (refused_alpha && s->key.alpha_test)
+        *why = refused_alpha;
     const struct poulsback_frame_fragment *drawn =
         *why ? NULL : __real_poulsback_fragment_draw(f, s, why);
     plain_stencil += drawn && s->key.stencil_pt && !drawn->phase2;
@@ -1083,22 +1086,13 @@ static void refusal_named(void)
     }
     end(st);
 }
-/* An alpha test over two faces with stencil references of their own, which no program's visibility
- * test takes: on, with a stencil buffer beside the target, or off. */
-static void faces_refused(bool on)
+/* An alpha test, which the backend is made to refuse: on or off. */
+static const char refused_test[] = "the alpha test";
+static void test_refused(bool on)
 {
-    GLuint stencil;
-    GL(GenRenderbuffers)(1, &stencil);
-    GL(BindRenderbuffer)(GL_RENDERBUFFER, stencil);
-    GL(RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 1024, 1024);
-    GL(FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
-                                on ? stencil : 0);
-    CHECK(GL(CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    refused_alpha = on ? refused_test : NULL;
     (on ? GL(Enable) : GL(Disable))(GL_ALPHA_TEST);
-    (on ? GL(Enable) : GL(Disable))(GL_STENCIL_TEST);
     GL(AlphaFunc)(GL_GREATER, 0.5f);
-    GL(StencilFuncSeparate)(GL_FRONT, GL_ALWAYS, 1, 0xff);
-    GL(StencilFuncSeparate)(GL_BACK, GL_ALWAYS, 2, 0xff);
 }
 /* A state that the variant's own program refuses names that reason, not the one of the program's
  * creation. The variant stays, and draws again without the state. */
@@ -1109,18 +1103,17 @@ static void refused_by_state(void)
     GL(Finish)();
     count_reset();
     draw_value(name, 4);
-    faces_refused(true);
+    test_refused(true);
     for (unsigned k = 0; k < 3; k++)
         draw_value(name, 4);
-    if (!count.skip ||
-        strcmp(count.skip, "a visibility test with two stencil references or masks")) {
+    if (!count.skip || strcmp(count.skip, refused_test)) {
         printf("FAILED: %s: skipped for \"%s\"\n", title, count.skip ? count.skip : "nothing");
         failed++;
     }
-    faces_refused(false);
+    test_refused(false);
     draw_value(name, 4);
     GL(Flush)();
-    expect("two faces", 1, 0, 0, 3);
+    expect("an alpha test refused", 1, 0, 0, 3);
     end(st);
 }
 /* Two reasons in turn, the program's own for a value that nothing draws and a variant's by
@@ -1132,7 +1125,7 @@ static void reasons_in_turn(void)
     struct st_context *st = begin(NULL);
     const GLuint name[PROGRAMS] = {program(slopes), program(slopes)};
     GL(Finish)();
-    faces_refused(true);
+    test_refused(true);
     count_reset();
     log_begin();
     for (unsigned frame = 0; frame < ROUNDS; frame++) {
@@ -1150,6 +1143,7 @@ static void reasons_in_turn(void)
         printf("FAILED: %s: %u lines for %u reasons\n", title, lines, 2u * PROGRAMS);
         failed++;
     }
+    test_refused(false);
     expect("50 frames", 2u * PROGRAMS, 0, ROUNDS * PROGRAMS, 2u * ROUNDS * PROGRAMS);
     end(st);
 }

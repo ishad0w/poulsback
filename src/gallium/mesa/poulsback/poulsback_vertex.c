@@ -2609,7 +2609,7 @@ static int indices_canonical_once(struct poulsback_index_plan *p, const struct p
 int poulsback_vertex_indices_per_primitive(struct poulsback_index_plan *p,
                                            const struct pipe_draw_info *info)
 {
-    if (!p->count || !p->edges)
+    if (!p->count)
         return -EINVAL;
     int e = indices_canonical_once(p, info);
     if (!e)

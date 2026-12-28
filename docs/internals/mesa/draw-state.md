@@ -670,8 +670,9 @@ flags with a POINT face, are refused.
 
 ### Face-mode pairs
 
-A draw whose two faces have the same mode sends one list with one object. One whose faces differ
-goes out in one of two ways (`polygon_pair`), for every triangle, quad and polygon primitive:
+A draw whose two faces have the same mode sends one list with one object, but for some with
+[two stencil references](#pairs-for-two-stencil-references). One whose faces differ goes out in one
+of two ways (`polygon_pair`), for every triangle, quad and polygon primitive:
 
 | Route | When |
 | --- | --- |
@@ -693,6 +694,23 @@ draw's ISPC words.
 The cull applies per fan triangle, while GL culls a polygon by its whole area.
 Hypothesis: a culled LINE polygon with collinear vertices (a zero-area fan
 triangle) keeps the same boundary edges as without culling.
+
+### Pairs for two stencil references
+
+A program that discards, tests alpha or writes depth feeds back one stencil reference, value mask
+and write mask. Where the faces differ in one of these, the backend declines one list for both
+(`poulsback_two_references`), and the call is drawn again as the ordered pair above
+(`faces_apart`): for each triangle the front face with the back culled, then the back face with the
+front culled. Each half has its own face's stencil state for both faces
+(`poulsback_fragment_one_face`), so its words are those of a culled draw under a one-sided stencil
+test.
+
+- A draw whose other face is culled anyway, and one of points or lines, which take the front face's
+  state, needs no pair: it is one list with the state of the face that it has.
+- A pair costs two hardware draws a triangle, and the faces' order stays. An alpha test that always
+  passes is no test, so its draw stays one list, as does that of any program that does not decide
+  on its pixel.
+- The two halves' constants differ in the feedback words alone.
 
 ### Polygon offset in polygon mode
 
@@ -809,8 +827,9 @@ target and uses blend state slot zero for each pass:
 `GL_NONE` on a window without a depth buffer leaves nothing to draw into: draws and clears end
 there, uncounted. Under an occlusion query, which would count their samples, a draw is refused.
 
-A two-phase visibility test requires equal front/back stencil references, value
-masks and write masks, except the stencil variant below that tests the face.
+A two-phase visibility test feeds back one stencil reference, value mask and write mask, except in
+the stencil variant below that tests the face. A draw whose faces differ in them beside a discard,
+an alpha test or a depth output is a [pair for each primitive](#pairs-for-two-stencil-references).
 
 A program with derivatives draws on every target and in every state like another; only a
 [sampling form](../compiler/fragment.md#derivatives-with-sampling) can refuse its draw.
@@ -956,8 +975,8 @@ Behind a per-pixel loop the plain program is refused when it writes stencil and 
 a blend or a logic op, unless it discards, tests alpha or writes depth ([per-pixel
 flow](../compiler/fragment.md#uniform-and-per-pixel-control-flow)).
 
-A body that discards, tests alpha or writes depth, with faces that differ, keeps the refusal of a
-visibility test with two stencil references or masks.
+A body that discards, tests alpha or writes depth, with faces that differ, does not test the face:
+its draw is a [pair for each primitive](#pairs-for-two-stencil-references).
 
 ### Varyings, viewport and scissor
 
@@ -1419,9 +1438,8 @@ candidates](../compiler/fragment.md#fold-candidates)), and the program is kept a
   100 frames, and 36 of their draws are skipped.
 - A draw whose key has no variant is skipped with the reason of the program's own refusal: the
   variant is refused too, the budget is spent, or a dword lies past the constant buffer.
-- A draw whose variant is refused by the draw's state, as a discard is under a stencil test whose
-  faces have two references, is skipped with the variant's reason. The variant stays for draws in
-  another state.
+- A draw whose variant is refused by the draw's state is skipped with the variant's reason. The
+  variant stays for draws in another state.
 - A key whose variant is refused keeps its slot like any other, so it is not compiled again while it
   stays there. New keys that no variant can draw cost what the budget has: 16 compiles, then one
   every 64 frames.

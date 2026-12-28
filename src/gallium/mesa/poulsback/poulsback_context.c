@@ -227,14 +227,16 @@ static bool polygon_face_offset(const struct pipe_rasterizer_state *r, unsigned 
 
 /* Whether a draw of MODE whose faces differ goes out as an ordered pair for each primitive, each
  * face with its own object and the other culled, and not as one list whose ISP words hold both
- * objects (docs/internals/mesa/draw-state.md#face-mode-pairs). */
+ * objects (docs/internals/mesa/draw-state.md#face-mode-pairs). Faces of one polygon mode do where
+ * the program takes one stencil reference and they have two (faces_apart). */
 static bool polygon_pair(const struct poulsback_context *c, enum mesa_prim mode)
 {
     const struct pipe_rasterizer_state *r = &c->bound[RASTER]->u.raster;
     const unsigned front = r->fill_front, back = r->fill_back;
-    if (front == back || r->cull_face != PIPE_FACE_NONE ||
-        u_reduced_prim(mode) != MESA_PRIM_TRIANGLES)
+    if (r->cull_face != PIPE_FACE_NONE || u_reduced_prim(mode) != MESA_PRIM_TRIANGLES)
         return false;
+    if (front == back || c->faces_apart)
+        return c->faces_apart;
     const struct pipe_depth_stencil_alpha_state *z = &c->bound[DEPTH]->u.depth;
     if (polygon_face_offset(r, front) || polygon_face_offset(r, back) || z->stencil[0].enabled ||
         z->stencil[1].enabled || c->viewport.scale[1] >= 0 || !r->front_ccw)
@@ -1056,6 +1058,23 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
         *dirty && poulsback_context_draw_mask_cut(c, c->bound[RASTER]->u.raster.scissor);
     state.key.two_face = state.key.stencil_pt && !poulsback_fragment_one_reference(&state.isp);
     state.key.alpha_translucent = poulsback_fragment_alpha_translucent(&state);
+    if (likely(!c->faces_apart)) {
+        const struct poulsback_frame_fragment *drawn =
+            sink ? poulsback_fragment_draw_depth_sink(fragment, &state, refusal, depth_copy)
+                 : poulsback_fragment_draw(fragment, &state, refusal);
+        if (drawn || *refusal != poulsback_two_references)
+            return drawn;
+    }
+    /* The face that the draw has alone: of a pair, beside a culled one, or a point's or a line's. */
+    const unsigned alone = face                               ? face
+                           : prim != MESA_PRIM_TRIANGLES      ? PIPE_FACE_FRONT
+                           : rs->cull_face == PIPE_FACE_BACK  ? PIPE_FACE_FRONT
+                           : rs->cull_face == PIPE_FACE_FRONT ? PIPE_FACE_BACK
+                                                              : PIPE_FACE_NONE;
+    if (!alone)
+        return NULL;
+    c->faces_apart = face != 0;
+    poulsback_fragment_one_face(&state, alone == PIPE_FACE_BACK);
     return sink ? poulsback_fragment_draw_depth_sink(fragment, &state, refusal, depth_copy)
                 : poulsback_fragment_draw(fragment, &state, refusal);
 }
@@ -1233,6 +1252,10 @@ static void fragment_declined(struct poulsback_context *c, const struct gpu_call
     c->declined = 0;
     if (c->call_drawn)
         return;
+    if (refusal == poulsback_two_references) {
+        c->declined |= c->faces_apart ? 0 : DECLINED_FACES;
+        return;
+    }
     if (call->period) {
         c->declined |= DECLINED_PERIOD;
         poulsback_metrics_box(POULSBACK_METRICS_BOX_DECLINED, (uint32_t)util_bitcount(call->period),
@@ -1363,8 +1386,9 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
             }
             faces[1] = *back;
             pair_constants = back->constants;
+            /* the feedback words of two stencil references differ, and no others */
             if (faces[0].constant_count != faces[1].constant_count ||
-                (faces[0].constant_count &&
+                (faces[0].constant_count && !c->faces_apart &&
                  memcmp(face_constants[0], pair_constants, faces[0].constant_count * 4u))) {
                 e = -EOPNOTSUPP;
                 declined = true;
@@ -1635,9 +1659,10 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
             e = poulsback_fragment_memory(fragment, c->render, sequence, c->constant[1].data,
                                           c->constant[1].bytes);
         /* The memory and scratch addresses came after the faces' constants were copied. */
-        if (!e && pair && faces[0].constant_count) {
-            memcpy(face_constants[0], pair_constants, faces[0].constant_count * 4u);
-            memcpy(face_constants[1], pair_constants, faces[1].constant_count * 4u);
+        for (uint32_t k = 0; !e && pair && k < faces[0].constant_count; k++) {
+            if (face_constants[0][k] == face_constants[1][k])
+                face_constants[0][k] = pair_constants[k];
+            face_constants[1][k] = pair_constants[k];
         }
         if (!e)
             e = poulsback_vertex_indices_emit(c, indices, sequence, &g);
@@ -2279,8 +2304,9 @@ static void twin_refuse(struct poulsback_context *c, bool vertex)
  * caller then draws the call again, with USE's reads of the containers or, where none was read
  * without, with the bound program for its twin or uniform-value variant, with a variant for the
  * program whose new value waits (that program's loops may also be too long), or with more room for
- * constants, the program first and then the variant. Once something is drawn, a slice, a band or a
- * part of a run too, the refusal is the call's. */
+ * constants, the program first and then the variant, or as a pair for each primitive, whose halves
+ * have a stencil reference each. Once something is drawn, a slice, a band or a part of a run too,
+ * the refusal is the call's. */
 static bool call_redrawn(struct poulsback_context *c, enum mesa_prim mode)
 {
     const uint8_t declined = c->declined;
@@ -2289,6 +2315,10 @@ static bool call_redrawn(struct poulsback_context *c, enum mesa_prim mode)
     c->declined = 0;
     if (c->call_drawn)
         return false;
+    if (declined & DECLINED_FACES) {
+        c->refusal = NULL;
+        return c->faces_apart = true;
+    }
     /* beside a value that waits DECLINED_FOLD is set too: its variant may need no more room */
     const bool room = declined == DECLINED_ROOM;
     const bool made = !room || room_make(c, mode);
@@ -2347,7 +2377,7 @@ static bool twin_scale(const struct poulsback_context *c, const struct poulsback
     return true;
 }
 
-/* Whether sub-draws merge into runs of one index list. An edge list or a pair's lists cannot. A
+/* Whether sub-draws, no pair's, merge into runs of one index list. An edge list cannot. A
  * looping or unrolled fragment program does not: an operation charges its job the loops of one
  * whole target, which a run would charge once for all its sub-draws. */
 static bool runs_merge(const struct pipe_rasterizer_state *rs, enum mesa_prim mode,
@@ -2525,7 +2555,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         for (uint32_t t = 0; t < tc_count; ++t)
             prototype.tc[t] = tc[t].components;
     }
-    const bool merge = n > 1 && runs_merge(rs, info->mode, fragment);
+    const bool merge = n > 1 && !pair && runs_merge(rs, info->mode, fragment);
     const struct gpu_call call = {.info = info,
                                   .prototype = &prototype,
                                   .local = &local,
@@ -2905,7 +2935,7 @@ static void draw_end(struct poulsback_context *c, int e)
     if (c->bound[FS])
         c->bound[FS]->u.fs.fold_current = c->bound[FS]->u.fs.twin_current = NULL;
     c->fold_waits = c->folded = c->fold_short = false;
-    c->period_off = false;
+    c->period_off = c->faces_apart = false;
     c->scene_color_format = 0;
     if (c->mipmap_pass)
         c->mipmap_pass->draw_error = e;

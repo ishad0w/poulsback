@@ -824,7 +824,8 @@ enum {
     DECLINED_TWIN = 2,
     DECLINED_FOLD = 4,
     DECLINED_ROOM = 8,
-    DECLINED_FOLD_ROOM = 16
+    DECLINED_FOLD_ROOM = 16,
+    DECLINED_FACES = 32
 };
 struct poulsback_context {
     struct pipe_context base;
@@ -926,8 +927,10 @@ struct poulsback_context {
     uint32_t run_extra;
     /* the backend refused the current call's fragment program, undrawn (0: it did not): its
      * containers within one period read without USE, else the twin or the uniform-value variant, or
-     * the program for a value that waits, or for its constants (DECLINED_*) */
+     * the program for a value that waits, or for its constants, or one list for two faces
+     * (DECLINED_*) */
     uint8_t declined;
+    bool faces_apart; /* the current call is an ordered pair for its stencil (polygon_pair) */
     /* of the draw being prepared (docs/internals/mesa/draw-state.md#cache-and-compile-budget): the
      * program draws a value that it has not seen in an earlier frame, unless it proves unable to;
      * a uniform-value variant was chosen, whether or not the backend then refused it, and it was

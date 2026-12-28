@@ -1466,6 +1466,31 @@ static uint8_t blend_factor(unsigned f)
     return base < 9u ? (f & PIPE_BLENDFACTOR_INVERT_BIT ? inverted : plain)[base] : 0;
 }
 
+static void stencil_feedback(struct poulsback_fragment_state *s)
+{
+    struct sgx535_fs_feedback *k = &s->feedback;
+    const struct sgx535_isp_stencil *main_face = sgx535_isp_main_face(&s->isp),
+                                    *other =
+                                        main_face == &s->isp.back ? &s->isp.front : &s->isp.back;
+    k->stencil_func = main_face->func, k->stencil_ref = main_face->ref;
+    k->stencil_mask = main_face->value_mask, k->stencil_writemask = main_face->write_mask;
+    k->stencil_fail = main_face->fail, k->stencil_zfail = main_face->zfail;
+    k->stencil_zpass = main_face->zpass;
+    k->back_func = other->func, k->back_fail = other->fail;
+    k->back_zfail = other->zfail, k->back_zpass = other->zpass;
+    k->back_ref = other->ref;
+    k->back_mask = other->value_mask;
+    k->back_writemask = other->write_mask;
+}
+void poulsback_fragment_one_face(struct poulsback_fragment_state *s, bool back)
+{
+    if (back)
+        s->isp.front = s->isp.back;
+    else
+        s->isp.back = s->isp.front;
+    stencil_feedback(s);
+}
+
 bool poulsback_fragment_multisample(const struct pipe_rasterizer_state *rs,
                                     const struct pipe_framebuffer_state *fb)
 {
@@ -1487,7 +1512,6 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
     const uint8_t f[4] = {blend_factor(rt->rgb_src_factor), blend_factor(rt->rgb_dst_factor),
                           blend_factor(rt->alpha_src_factor), blend_factor(rt->alpha_dst_factor)};
     struct sgx535_fs_feedback *k = &s->feedback;
-    const struct sgx535_isp_stencil *main_face, *other;
     const bool swap = poulsback_scene_color_swap_rb(fb->cbufs[0].format);
     *s = (struct poulsback_fragment_state){
         .flat = flat,
@@ -1528,23 +1552,12 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                      (uint32_t)float_to_ubyte(color->color[1]) << 8 |
                      (uint32_t)float_to_ubyte(color->color[swap ? 2 : 0]) << 16 |
                      (uint32_t)float_to_ubyte(color->color[3]) << 24;
-    main_face = sgx535_isp_main_face(&s->isp);
-    other = main_face == &s->isp.back ? &s->isp.front : &s->isp.back;
     k->depth_func = z->depth_enabled ? (uint8_t)z->depth_func : PIPE_FUNC_ALWAYS;
     k->depth_write = z->depth_enabled && z->depth_writemask;
     k->stencil_func = k->back_func = k->alpha_func = PIPE_FUNC_ALWAYS;
     k->stencil_mask = k->stencil_writemask = 0xff;
-    if (s->isp.stencil_test) {
-        k->stencil_func = main_face->func, k->stencil_ref = main_face->ref;
-        k->stencil_mask = main_face->value_mask, k->stencil_writemask = main_face->write_mask;
-        k->stencil_fail = main_face->fail, k->stencil_zfail = main_face->zfail;
-        k->stencil_zpass = main_face->zpass;
-        k->back_func = other->func, k->back_fail = other->fail;
-        k->back_zfail = other->zfail, k->back_zpass = other->zpass;
-        k->back_ref = other->ref;
-        k->back_mask = other->value_mask;
-        k->back_writemask = other->write_mask;
-    }
+    if (s->isp.stencil_test)
+        stencil_feedback(s);
     if (z->alpha_enabled) {
         s->key.alpha_test = 1;
         k->alpha_func = (uint8_t)z->alpha_func;
@@ -1578,6 +1591,7 @@ bool poulsback_fragment_alpha_translucent(const struct poulsback_fragment_state 
            !s->feedback.depth_write;
 }
 
+const char poulsback_two_references[] = "a visibility test with two stencil references or masks";
 bool poulsback_fragment_one_reference(const struct sgx535_isp_state *s)
 {
     return s->front.ref == s->back.ref && s->front.value_mask == s->back.value_mask &&
@@ -2060,7 +2074,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
      * that tests the face */
     if (v->phase2 && s->isp.stencil_test && !v->two_face &&
         !poulsback_fragment_one_reference(&s->isp)) {
-        *refusal = "a visibility test with two stencil references or masks";
+        *refusal = poulsback_two_references;
         return NULL;
     }
     /* Only a variant with no colour or visibility effect omits its pixel task. */
