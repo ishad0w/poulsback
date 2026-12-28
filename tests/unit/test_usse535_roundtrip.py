@@ -9,7 +9,7 @@ rows; test_sgx535_use_encode.c checks that the compiler's encoder writes those w
 Here the words go through tools/usse535_decode.py, which must decode every row
 without unexplained bits and print exactly these fields of the row: mnemonic
 (TEST's ALU, SMP's dimension and LOD mode, FDP or FDPC), predicate, the skipinv,
-end, nosched, sync and scale flags, repeat, TEST's condition, SOPWM's write mask,
+end, nosched, sync and scale flags, repeat, TEST's and MOVC's condition, SOPWM's write mask,
 PCK's byte mask, UNPCK's lane, the F16 forms' byte offsets, the operand list in order (TEST's predicate
 destination included), the LIMM and branch immediates, the dependency counter
 and the FDPC clip plane. Not compared: SOP colour/alpha selectors, modifiers and
@@ -42,7 +42,7 @@ PACKS = ("PCKU8F32", "UNPCKF32U8", "PCKU8F16", "UNPCKF16U8")
 MNEMONIC = {"FFRC": "fsubflr"}
 SMP_DIM = ("1d", "2d", "3d")
 SMP_LOD = ("", "bias", "replace", "grad")
-CASE_COUNT = 96
+CASE_COUNT = 100
 REASSEMBLED = 29  # rows in the microkernel assembler's subset; it grows with the assembler
 
 
@@ -164,6 +164,10 @@ class EncodeCasesDecode(unittest.TestCase):
                     self.assertTrue(tokens[1].endswith(f".{f['mask']}"), text)
                 if f["name"] == "TEST":
                     self.assertIn("t" + f["test"].rsplit("_", 1)[1].lower(), mods, text)
+                if f["name"] == "MOVC":
+                    self.assertEqual(
+                        mods[:2], ["f32", f["test"].rsplit("_", 1)[1].lower() + "0"], text
+                    )
                 if f["name"] == "SOPWM":
                     self.assertIn(f"wm{f['mask']:x}", mods, text)
                 if f["name"] in ("PCKU8F32", "PCKU8F16", "UNPCKF16U8"):

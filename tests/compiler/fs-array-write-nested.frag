@@ -3,8 +3,7 @@
 
 // A vec4[11] added to in two nested loops at i * 3 + j, then the sum of its entries (piglit's
 // glsl-fs-vec4-indexing-temp-dst-in-nested-loop-combined): the trees cost 583 loop instructions
-// a round, the loop cap stops it at 9 rounds on a 250 x 250 target, so the array goes to the
-// instance's scratch area.
+// a round, so the array goes to the instance's scratch area, whose round is cheaper.
 uniform float one;
 uniform int count1, count2;
 uniform vec4 red;

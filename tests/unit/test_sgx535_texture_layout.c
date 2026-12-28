@@ -222,8 +222,8 @@ static void emgd_layouts(void)
                                         0) == SGX535_TEXTURE_INVALID);
     CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_DXT1, 4096, 3, 0) ==
           SGX535_TEXTURE_INVALID);
-    /* an NPOT DXT cube of one level: a padded RGBA8 cube (16x16 stored for 12x12), its six faces'
-     * 3x3 blocks after it; a mipmapped one, a 3D one and a POT cube are refused */
+    /* an NPOT DXT cube: a padded RGBA8 cube (16x16 stored for 12x12), its six faces' 3x3 blocks
+     * after it; a 3D one and a POT cube are refused */
     CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_DXT5, 12, 12, 0) ==
           SGX535_TEXTURE_OK);
     CHECK(l.type == SGX535_TEXTYPE_CEM && l.format == SGX535_TEXEL_R8G8B8A8_UNORM &&
@@ -231,8 +231,16 @@ static void emgd_layouts(void)
           l.encoded == SGX535_TEXEL_DXT5 && l.encoded_offset[0] >= 6u * l.face_bytes &&
           l.encoded_face_bytes == 3u * 3u * 16u &&
           l.size >= l.encoded_offset[0] + 6u * l.encoded_face_bytes && l.size % 64u == 0);
+    /* mipmapped: a face's blocks of 12, 6, 3 and 1 texels together, then the next face's */
     CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_DXT1, 12, 12, 1) ==
-          SGX535_TEXTURE_INVALID);
+          SGX535_TEXTURE_OK);
+    CHECK(l.type == SGX535_TEXTYPE_CEM && l.levels == 5u && l.width == 16u &&
+          l.encoded_offset[0] >= 6u * l.face_bytes &&
+          l.encoded_offset[1] == l.encoded_offset[0] + 9u * 8u &&
+          l.encoded_offset[2] == l.encoded_offset[1] + 4u * 8u &&
+          l.encoded_offset[3] == l.encoded_offset[2] + 8u &&
+          l.encoded_face_bytes >= (9u + 4u + 1u + 1u) * 8u &&
+          l.size >= l.encoded_offset[0] + 6u * l.encoded_face_bytes && l.size % 64u == 0);
     CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_CUBE, SGX535_TEXEL_DXT1, 16, 16, 0) ==
           SGX535_TEXTURE_INVALID);
     CHECK(sgx535_texture_layout_encoded(&l, SGX535_TEXTURE_3D, SGX535_TEXEL_DXT1, 12, 12, 0) ==

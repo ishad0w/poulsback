@@ -8,9 +8,9 @@ draws, and sets the rasterizer, depth, stencil and query state the hardware
 reads.
 
 The sections cover, in order: GPU vertex shading and draw merging, user clip
-planes, polygon mode, fragment state and blits, polygon stipple, uniform-value
-variants and occlusion queries. Hardware terms such as PDS, USE, TA and ISP are
-in the [glossary](../../reference/glossary.md#other-terms).
+planes, polygon mode, fragment state and blits, polygon stipple, line stipple,
+uniform-value variants and occlusion queries. Hardware terms such as PDS, USE, TA
+and ISP are in the [glossary](../../reference/glossary.md#other-terms).
 
 ## GPU vertex shading
 
@@ -115,11 +115,11 @@ Rasterizer flags:
 | State | Behaviour |
 | --- | --- |
 | Primitive restart | Not advertised by the screen (`primitive_restart` 0), so no draw carries it. |
-| Line stipple | A line draw with line stipple on has no path: it is skipped as "line stipple", never drawn plain; triangle, quad and polygon draws ignore the flag. |
+| `GL_LINE_STIPPLE` | Lines only, served by the CPU's count along each line and a [program variant](#line-stipple); points and filled polygons ignore the flag. |
 | Smooth lines, points, polygons | Drawn aliased. Their smooth flags do not change the emitted state. |
 | Wide lines and points with multisampling on, over a target of one declared sample | Drawn as without multisampling. GL wants rectangular lines and round points there. |
 | Line width | An aliased line is 1 to 16 pixels wide (the screen advertises that range): `gpu_fragment_bind` rounds the rasterizer's `line_width` to the nearest pixel, clamps it, and ISPA 31:28 holds the width minus one; points and triangles keep the field clear. |
-| `GL_POLYGON_STIPPLE` | The opposite of line stipple: polygons only, served by a [program variant](#polygon-stipple), with the depth test on or off. |
+| `GL_POLYGON_STIPPLE` | Filled polygons only, served by a [program variant](#polygon-stipple), with the depth test on or off. |
 
 ### Vertex formats
 
@@ -180,14 +180,13 @@ Index intervals:
   complete primitive boundaries into at most 65,536 rows (65,535 for triangles).
 - A slice whose rows span more than 16 bits, or whose span copy would pass a
   frame's vertex bytes, gathers only its referenced raw input rows and uses
-  sequential indices. An edge list has no gather.
+  sequential indices; an edge list's stand beside its flags.
 
 Slice lifetime:
 
 - Slices borrow the canonical allocation across a frame flush; the public
   subdraw releases it exactly once after the final slice or failure.
-- After any slice has been accepted, later failure stops instead of replaying CPU
-  shading.
+- A failure after an accepted slice ends the draw: the slices before it stay drawn.
 
 Index storage:
 
@@ -223,7 +222,7 @@ A run takes at most 32 sub-draws and 65,536 indices. Each of its sub-draws:
 
 These calls are not merged and go alone:
 
-- a call drawn per face (a polygon-offset pair);
+- a call drawn per face (a [pair](#face-mode-pairs));
 - a call drawn as an edge list (polygon mode LINE or POINT);
 - a call whose fragment program loops or was unrolled (each GPU draw charges its
   job a whole target's fragment code);
@@ -423,11 +422,12 @@ colour gives every corner the provoking vertex's colour inputs instead:
   inputs the four colour outputs are computed from and those of every other
   output (position, coordinates, fog, point size, clip distances); a branch
   condition counts for both.
-- If the two sets are disjoint, each sub-draw whose colour inputs can differ
-  within a primitive is made canonical and drawn in gathered slices: every
-  corner fetches its own row for the other inputs and the provoking vertex's row
-  (the last of each converted primitive, so GL 2.1 Table 2.12 under both
-  conventions) for the colour inputs.
+- Each sub-draw whose colour inputs of their own (those no other output reads)
+  can differ within a primitive is made canonical and drawn in gathered slices:
+  every corner fetches its own row for the other inputs and the provoking
+  vertex's row (the last of each converted primitive, so GL 2.1 Table 2.12 under
+  both conventions) for the colour inputs. Colour inputs that the colours share
+  with other outputs take the split program below.
 
     The unchanged program then computes the provoking colours at every corner,
     back colours included, through the existing coalesced upload; no hardware
@@ -442,9 +442,9 @@ colour gives every corner the provoking vertex's colour inputs instead:
 - A sub-draw that the clipper leaves whole is drawn as it was prepared too: no
   vertex is generated, and FLATSHADE gives each triangle its provoking vertex's
   colours. The driver finds out from the shape's second draw on, when it is in the
-  flat cache: a streamed shape is gathered, which costs less than bounds that serve
-  one draw. So is one whose rows, from the lowest to the highest, outnumber its
-  corners.
+  flat cache: a streamed shape is gathered, an outline as well as a filled one, cut or
+  not, which costs less than bounds that serve one draw. So is one whose rows, from
+  the lowest to the highest, outnumber its corners.
 
     The CPU knows it for triangles without user clip planes whose position is a
     matrix of constants times one float input (Mesa's fixed function,
@@ -463,10 +463,30 @@ colour gives every corner the provoking vertex's colour inputs instead:
     every draw, and for bounds that are lost with the next write. One that is drawn
     only a few times from the same bytes costs the CPU about a fifth to a quarter
     more. To make the bounds later would only move that to a later draw.
-- Points, polygon mode LINE or POINT, and programs whose colours share an input
-  with another output (a positional light, a local viewer, a branch on the
-  position) keep their own corners: their clipped primitives' colours are
-  interpolated (a known failure).
+- If the sets share inputs (a positional light, a local viewer, a branch on the
+  position), one fetch cannot serve both, and a sub-draw that the clipper may cut
+  draws with the split program (`poulsback_vertex_shader_create_split`). That one
+  has the program's body twice (`poulsback_nir_split_colours`): the first gives
+  the other outputs, the second the colours, which reads the shared inputs from
+  elements of their own behind the program's. So its two sets are disjoint, and
+  the draw goes as above. The compiler joins what both bodies compute alike, such
+  as a product of uniforms.
+
+    The clip test above comes first here, from the shape's first draw on and for a
+    streamed shape too, as it is cheaper than a longer program. A sub-draw of
+    triangles that it finds whole, and one whose shared inputs cannot differ
+    within a primitive, keep the program. Lines are not tested, so all of them are
+    split. A sub-draw to split goes alone, and those between two of them go together.
+
+    The split program is made at the first draw that needs it, from the shader,
+    which the state object keeps only for such programs. Where it is refused (more
+    than 32 inputs, or a body that does not fit twice), the program draws without the
+    test, and what the colours of a cut primitive take from the shared inputs is
+    interpolated.
+- A polygon of more than 21,847 corners whose front and back faces have different
+  polygon modes, neither culled, keeps its own rows: its outline's list names 65,536 rows and cannot be
+  split. The colours of its cut corners are interpolated.
+- Points have one corner and are not cut: they keep their plan.
 - The scan, the canonical list and the gathered rows depend only on the draw's
   shape and the bytes of its buffers, so the context keeps them per shape (the
   flat cache): a display list's or a static buffer object's corners are scanned
@@ -482,11 +502,16 @@ colour gives every corner the provoking vertex's colour inputs instead:
     deleted buffer's storage goes at once; a write makes the buffer's entries
     stale and the next miss gives them up.
 
-    Past 64 shapes the least recently drawn goes first, so a frame that cycles
-    through more flat shapes than that gets no hits.
+    A shape has one entry for each set of inputs that a program's colours read by
+    themselves and share with other outputs, since the rows depend on both; the
+    program and its split one use the same. Past 64 entries the least recently
+    drawn goes first, so a frame that cycles through more flat shapes than that
+    gets no hits.
 
 [test_flat_inputs.c](../../../src/gallium/mesa/poulsback/tests/test_flat_inputs.c)
-checks the scan,
+checks the scan and the split program's outputs,
+[test_flat_colours.c](../../../src/gallium/mesa/poulsback/tests/test_flat_colours.c)
+which draws take it,
 [test_vertex_primitives.c](../../../src/gallium/mesa/poulsback/tests/test_vertex_primitives.c)
 the corner rows and
 [test_flat_cache.c](../../../src/gallium/mesa/poulsback/tests/test_flat_cache.c)
@@ -591,8 +616,8 @@ Refusals:
 
 - A shader that does not write an enabled plane's distance has no program for the
   draw.
-- One of more than 44 vertex dwords has none either (skipped as "program for the
-  elements").
+- On GMA 600, one of more than 44 vertex dwords has none either (skipped as "program for
+  the elements").
 
 A draw without planes has none of these words.
 
@@ -621,7 +646,7 @@ the vertices and vertex program.
 - A quad, or each quad of a strip, split into triangles keeps its outside edges and hides the
   diagonal.
   Both triangles use vertex 3 as the provoking vertex.
-- For a LINE/LINE polygon the boundary flags also hide diagonals across slices.
+- For a polygon the boundary flags also hide diagonals across slices.
 
 [Polygon outlines](../../re/register.md#hw-raster-005--polygon-mode-outlines).
 
@@ -636,18 +661,27 @@ before the list goes into the stream (never the shared sequence or the
 application's buffer). It counts, bounds and
 slices only vertex indices (a slice keeps a quad's pair whole).
 
-Edge flags. For LINE/LINE triangles, quads and polygons a direct per-vertex edge
-input is read from its validated CPU buffer while the index list is formed; its
-original index and draw bias survive conversion, rebasing and slicing. Other
-shader-produced flags are refused.
+Edge flags. GL has them for separate triangles, quads and polygons
+(`poulsback_edge_flags_apply`): every edge of a strip or a fan is a boundary, whatever
+the flags say. With LINE faces, or LINE beside FILL, a direct per-vertex edge input is read from
+its validated CPU buffer while the index list is formed; its original index and
+draw bias survive conversion, rebasing and slicing. Flags that a program computes, and
+flags with a POINT face, are refused.
 
 ### Face-mode pairs
 
-| Pair | Route and conditions |
+A draw whose two faces have the same mode sends one list with one object. One whose faces differ
+goes out in one of two ways (`polygon_pair`), for every triangle, quad and polygon primitive:
+
+| Route | When |
 | --- | --- |
-| LINE/FILL, either face order | Separate front- and back-face object state. |
-| POINT/FILL, FILL/POINT, POINT/LINE, LINE/POINT | The same two-sided object route for triangles and quads, with point size and line width both exactly one, with no culling, stencil, bottom-up FBO or CW front face. |
-| Equal LINE/LINE or POINT/POINT on triangles, strips, fans, quads and quad strips (and LINE/LINE polygons) | Support single-face culling with either front face, with stencil and in a bottom-up FBO. |
+| One list with a two-sided object, each face's own | LINE beside FILL, except on `GL_POLYGON`; POINT beside another mode on separate triangles and quads with point size and line width both one. Each only in a window with a CCW front face, without stencil and without polygon offset on either face. |
+| An ordered pair for each primitive: the front face's object with the back culled, then the back face's with the front culled | Every other draw. |
+
+Each half of a pair is the draw that its face alone would be: with that draw's cull word, stencil,
+offset, width and size. So a pair costs two hardware draws a primitive, and two primitives never
+change places. Not measured: a two-sided object with stencil, with the other cull words, or with
+wider points and lines.
 
 LINE faces with smooth-line state draw aliased, as do ordinary smooth lines.
 
@@ -665,11 +699,12 @@ triangle) keeps the same boundary edges as without culling.
 - Equal LINE/LINE and POINT/POINT modes take their matching line or point polygon
   offset.
 - Independent points and lines do not take polygon offset.
-- Mixed LINE/FILL with the offset on for either mode or both emits an ordered pair
-  per original primitive: each face uses its own object, offset and opposite-face
-  cull.
+- Faces that differ, with the offset on for either mode or both, are an ordered pair, each face
+  with its own offset.
+- An offset that is on for a mode that neither face has changes nothing, and its values are
+  not looked at.
 
-For such a pair, both faces are reserved together, including preservation and
+For a pair, both faces are reserved together, including preservation and
 helper work, before either is appended. A pair that still fails stops the
 context, whose frame is never submitted. A polygon's entire fan and a quad's two
 triangles stay together.
@@ -679,8 +714,10 @@ mixed-object and equal-outline-offset cases cover its components only.
 
 ### Culling with unequal faces
 
-Single-face culling of unequal faces with a surviving LINE/POINT face is refused
-(st gives a culled face the surviving face's mode, so GL never sends it). When
+A filled face beside a culled LINE/POINT one is drawn as any filled one. Culling
+of unequal faces with a surviving LINE/POINT face is refused, and GL never sends
+it: st gives a face that GL culls the surviving face's mode, and a constant false
+edge flag culls only faces that are not FILL. When
 both faces are culled, the triangle draw is a no-op, including Mesa's
 constant-false edge flag lowering.
 
@@ -691,19 +728,15 @@ is drawn.
 
 Refused by name (the draw is skipped):
 
-- face pairs outside LINE/LINE, POINT/POINT, mixed LINE/FILL and the width-one
-  POINT pairs described above;
-- POINT or mixed-mode polygons other than LINE/FILL with an offset;
-- per-vertex edge flags outside LINE/LINE triangles, quads or polygons with a
+- a mode other than FILL, LINE and POINT;
+- per-vertex edge flags on triangles, quads or polygons with a POINT face, or other than a
   direct scalar vertex input in R8_UNORM, R8_USCALED or R32_FLOAT;
 - a POINT face with the program's point size or a sprite coordinate;
 - a LINE face with stippled lines;
 - user clip planes;
-- polygon stipple with LINE/POINT;
-- fill offset or matching line/point offset with mixed modes other than
-  LINE/FILL;
-- mixed modes with stencil, a bottom-up FBO or CW front faces;
-- a slice whose vertices lie more than 16 bits apart.
+- polygon stipple where one face is FILL and the other is not (with two LINE or POINT faces the
+  pattern does not apply);
+- line or point offset with a clamp or a factor or units that are not finite.
 
 ### A draw the frame writer refuses
 
@@ -746,8 +779,8 @@ connects:
 - Z24S8 stencil and two-sided stencil;
 - culling;
 - polygon offset: GL's factor and units, any finite values, each truncated toward
-  zero and clamped to −16…15 (a factor below 1 in size is 0); the units past that, with their
-  fraction, move the depth in the draw's viewport words
+  zero and clamped to −16…15 (a factor below 1 in size is 0); every unit, with its
+  fraction, also moves the depth in the draw's viewport words by one step of the depth buffer
   ([depth storage](../../hardware/3d.md#isp-and-depth-storage)); no offset clamp.
 
 Linked output variants supply blending, colour masks, logic operations, alpha
@@ -761,16 +794,26 @@ other target it refuses.
 Each pass binds one colour target. GL_FRONT_AND_BACK replays the draw once per
 target and uses blend state slot zero for each pass:
 
-- A read-only stencil test applies to both passes.
-- Depth or stencil writes refuse the replay.
+- Both passes meet the depth and stencil from before the draw. A draw that only tests them reads the
+  attachment in both. For one that writes them the first pass has a copy of the attachment
+  (`fanout_depth`, made by a blit: Z24S8 by the CPU, which waits for the frames before it, Z24X8 and
+  Z16 by a GPU draw), and the second writes the attachment itself. Both write the same values, so
+  the copy serves the next such draw too, until something else may have written the attachment: a
+  clear, a map, a blit, another framebuffer, a flush, or a pass that was skipped or dropped. Another
+  context's writes show in the attachment's write count (`poulsback_resource_depth_writes`). So such
+  a draw costs two frames, and the first one after each of these a copy of the depth. When the copy
+  is refused or dropped, the draw is skipped by name in both buffers.
+- A window over 2048 has no copy of its depth: there a draw that writes depth or stencil is refused.
 - Only the first pass contributes to an occlusion query.
+
+`GL_NONE` on a window without a depth buffer leaves nothing to draw into: draws and clears end
+there, uncounted. Under an occlusion query, which would count their samples, a draw is refused.
 
 A two-phase visibility test requires equal front/back stencil references, value
 masks and write masks, except the stencil variant below that tests the face.
 
-Programs with derivatives draw on the targets and states that
-[native derivatives](../compiler/fragment.md#native-derivatives) lists; any other draw of
-one is refused as "derivatives require a supported target" or by its sampling form.
+A program with derivatives draws on every target and in every state like another; only a
+[sampling form](../compiler/fragment.md#derivatives-with-sampling) can refuse its draw.
 
 ### Alpha tests that always pass
 
@@ -790,8 +833,49 @@ Such a draw takes the words of the same draw with the test off: an opaque or
 blended single-phase object (pass type 0 or 1) instead of the punch-through one
 (pass type 4 or 2) with its ZABS issue, `pcoeff`, `atst8` and second phase.
 
-Under any other function, any other alpha source keeps the test. Under every
-function, a program the alpha test's link refuses (per-pixel flow) stays refused.
+Under any other function, any other alpha source keeps the test.
+
+### More room for constants
+
+A program is compiled at its creation for textures that the unit reads by itself and for an
+epilogue of three constant words. A draw can want more beside the program's own: sizes for a wrap or
+a clamp in USE, three words for each level of a texture whose sides are not powers of two, five
+words for a stencil update of two faces under a constant blend colour. When they do not fit, the
+backend refuses the draw's body ("constants") or its link ("constants for the epilogue").
+
+The context then makes the program again from its NIR (`room_make`), with uniforms read from
+the [draw's copy](../compiler/fragment.md#bodies-with-too-many-uniforms) and
+[literals made where they are read](../compiler/fragment.md#bodies-with-too-many-literals). For an
+epilogue that is until the longest one fits. For textures, or if that was too little, it is until 32
+words more are free, and at last with all of them. A new program that draws takes the place of the
+old one, for this draw and every later one. If none draws, the old one stays for the draws that it
+does (`rooms_settle`), and the last new one is kept beside it: a later draw that finds no room asks
+it, without a compile. A value's [variant](#uniform-value-variants) is tried first: it may read less
+and fit as it is. When there is no memory for a new program, the draw is skipped and the next one
+tries again.
+
+A variant with too few words is made again in the same way (`fold_room_make`) only where no form of
+the program draws: one too long, or refused at its creation, may have a variant that is short enough.
+Where the program draws, the variant stands aside for the key (`aside`), and later draws take the
+program at once. A state that the program refuses brings the variant back as it was.
+
+The [stipple variants](#the-stipple-variant), the one with sprite coordinates and the one without
+an if [round its loops](#stencil-writes-under-a-cut-draw-mask) are made again in the same way. Each
+of these programs counts its own tries (`room`), and the sprites' count starts anew with another set
+of replaced coordinates.
+
+- A program whose draws all fit costs nothing: no compile, and only a refused draw asks for room.
+- One that does not is compiled up to three times more, in the frame of its first such draw, and so
+  is each variant that is made again. Each
+  vec4 read from the copy costs a fetch per pixel, and each read of a literal that moved an
+  instruction, also in draws that would fit.
+- The new program keeps every projector, also one that the arrays make 1.
+- When the textures alone want more than the words there are, or a
+  [stencil write](#stencil-writes-under-a-cut-draw-mask) beside them does, the draw is skipped. After
+  those tries neither the program nor the variant is made again.
+
+How to check: `poulsback-uniform-variants` (programs and variants made again, where the program draws
+and where it does not) and `poulsback-stencil-scissor`.
 
 ### Blends that give the source
 
@@ -850,15 +934,30 @@ Other draws under this rule:
 The plain program is kept by a draw that:
 
 - reads the stencil only, writes none of it, has no test or covers the target;
-- has a body that already discards, tests alpha or writes depth, or runs per
-  pixel instance;
-- has no room for the variant (its iteration in the frame's twelve, its words,
-  constants or temporaries).
+- has a body that already discards, tests alpha or writes depth.
 
-The variant is never a reason to refuse a draw for its size, and
-`POULSBACK_TRACE` names a variant that was not used; a link refused for another
-reason stands. A body that discards or tests alpha with faces that differ keeps
-the refusal of a visibility test with two stencil references or masks.
+A draw never keeps it for want of a place for the variant, as the plain program writes the stencil
+outside the mask:
+
+- A program with a per-pixel guard round its loops has no second phase. Its draws that write stencil,
+  also over the whole target, as they may go in bands that cut the mask, and those with an alpha test
+  take another form of the program with the guard
+  [inside the loops](../compiler/fragment.md#a-guard-as-a-loops-first-exit), made at the first of
+  them (`unguarded_prepare`). A draw of point sprites that needs the second phase is refused with
+  such a program, over the whole target only when it goes in bands.
+- A program that uses the frame's twelve iterations draws with a body that keeps one free.
+- One that leaves the variant too few constants is made again
+  [with more room](#more-room-for-constants) for them. When that does not help, the draw is refused:
+  "constants for the stencil workaround of a cut draw mask".
+- Without room for the variant's words or temporaries the draw is refused: "no room for the stencil
+  workaround of a cut draw mask".
+
+Behind a per-pixel loop the plain program is refused when it writes stencil and reads the target for
+a blend or a logic op, unless it discards, tests alpha or writes depth ([per-pixel
+flow](../compiler/fragment.md#uniform-and-per-pixel-control-flow)).
+
+A body that discards, tests alpha or writes depth, with faces that differ, keeps the refusal of a
+visibility test with two stencil references or masks.
 
 ### Varyings, viewport and scissor
 
@@ -881,8 +980,41 @@ The cache describes successfully appended mask objects, including an accepted
 old-mask clear before a failed new set.
 
 Backend draws also accept a positive-Y FBO viewport and nondefault depth range,
-and a viewport extending past the target: the MTE keeps the whole rectangle and
-the mask cuts it, while one missing the target refuses.
+and a viewport extending past the target: the hardware has the whole viewport and
+the mask cuts it, unless it reaches [past the vertex range](#viewports-past-the-vertex-range).
+A viewport that misses the target refuses.
+
+### Viewports past the vertex range
+
+GL bounds a viewport's size, not where it lies, and the SGX535 holds a vertex only at frame pixels
+-1024 to 3071 ([why](frames.md#why-the-origin-stays)): past them it moves the vertex and not its
+varyings. The MTE clips x and y at [1.5 times the viewport's half
+size](../../hardware/3d.md#geometry-and-raster-conventions), so a vertex can lie a
+quarter of the viewport's size outside it. A viewport whose clip band leaves the range
+(`viewport_past`: one of 2048 pixels that begins left of -512 or right of 511) is drawn by the part
+of its band inside the range (`range_draw`):
+
+- The hardware gets a viewport (`sent_viewport`) whose clip band is the whole viewport's band inside
+  the range. All of the target that the whole viewport covers lies in it, and the draw mask is made
+  from the whole viewport. A side of the band inside the range stays where it is, outside the
+  viewport, and one at the range's edge lies 1024 pixels outside every target: the edges which the
+  clip gives an outline do not show.
+- The vertex program places the vertices for it: x becomes a x + b w, and y as well
+  (`sgx535_vertex_nir_narrow`), with the four factors as draw constants (`SGX535_VERTEX_NARROW`). z,
+  w and the varyings stay, so the clipper cuts a primitive at the range's edge, varyings included.
+- The program is made at the shader's first such draw and kept beside it
+  (`poulsback_vertex_shader_narrowed`): at most four instructions and four constants more. A program
+  without room for the constants reads the factors as one input more, a vertex element with stride
+  0; GL binds at most half of the inputs there are. A program without room for the instructions, or
+  that does not link with them, skips the draw by name.
+- The clipper cuts more than the view volume, so a flat shape inside it counts as cut
+  ([flat shading](#constants-flat-shading-and-ownership)).
+
+In a wide window the range is the stage's. A draw whose vertices place or tile the stage has them in
+the range and keeps the whole viewport.
+
+[test_viewport_range.c](../../../src/gallium/mesa/poulsback/tests/test_viewport_range.c) compares
+where the viewport words and the constants together put a point with GL's viewport.
 
 ### Blits
 
@@ -891,7 +1023,7 @@ the mask cuts it, while one missing the target refuses.
 | Blit | Path |
 | --- | --- |
 | Mesa DRI3 buffer preservation: an unscaled whole-pixel copy between matching colour formats (or within one image), inside both images, with no scissor, swizzle, window rectangles or blending | Submits the open frame first when it writes or samples either image (else the frame stays open behind the copy), then issues `SUBMIT_2D`, ordered by the context and `dma_resv`, without a CPU copy. |
-| A copy that involves a texture in EMGD's layouts | Goes through the CPU. |
+| A copy that involves a texture in EMGD's layouts, and a blit from a staging source into a volume or an NPOT mip chain | Goes through the CPU. Mesa's own texture uploads are no blits: they map the texture ([CPU routes](index.md#cpu-routes)). |
 | Any other blit (scaled, flipped, converting, of a level) | Mesa's `util_blitter` on the context's own state objects, with every state it binds saved and restored. Where its draw has no form for the source or the destination, the CPU copies ([CPU routes](index.md#cpu-routes)) or the blit is skipped. |
 
 A copy whose draw writes every texel of its destination level opaquely begins its frame cleared,
@@ -911,22 +1043,21 @@ refused before submission (its form, capacity or an open map) goes to
 
 ## Polygon stipple
 
-`poly_stipple_enable` is served for triangle, quad and polygon draws, with the
+`poly_stipple_enable` is served for filled triangle, quad and polygon draws, with the
 depth test on or off; lines and points ignore it, as GL does. The screen sets
 `caps.polygon_stipple`, so st/mesa passes the state on and makes no stipple
 variant of its own.
 
 ### The stipple variant
 
-Mesa's `nir_lower_pstipple_fs` (the same lowering its draw module's stipple stage
-uses) makes the draw's fragment program a variant. The variant reads a 32×32 A8
-pattern texture at `gl_FragCoord.xy / 32` and discards where the texel is 255.
+The draw's fragment program gets a variant (`poulsback_nir_stipple_fragment`), which
+reads a 32×32 A8 pattern texture at `gl_FragCoord.xy / 32` and discards where the
+texel is 255.
 
-- The variant is made at the first stippled draw of a program, from its NIR
-  (`poulsback_nir_stipple_fragment`).
-- It uses the lowest sampler unit below `POULSBACK_FRAME_FRAGMENT_TEXTURES` that
-  the program does not read (`poulsback_nir_stipple_unit`); the pass's own unit
-  is moved to it.
+- The variant is made at the first stippled draw of a program, from its NIR.
+- It uses the lowest sampler unit below `POULSBACK_FRAME_FRAGMENT_TEXTURES` that the
+  program does not read (`poulsback_nir_stipple_unit`; of an array of samplers every
+  element counts as read). A program that reads all 8 units GL reports leaves the ninth.
 - The unit has no binding of st's, so the draw captures the pattern texture
   directly (`poulsback_context_stipple_capture`: nearest, repeating, one level,
   the twiddled form the backend already reads).
@@ -936,8 +1067,8 @@ Skip names:
 
 | Case | Skipped as |
 | --- | --- |
-| A program that reads every unit | "polygon stipple sampler" |
-| One the backend refuses with the extra read, for example a derivative program | "polygon stipple: " and its reason |
+| A program that reads all `POULSBACK_FRAME_FRAGMENT_TEXTURES` | "polygon stipple sampler" |
+| One the backend refuses with the extra read and discard | "polygon stipple: " and its reason |
 | A texture that cannot be made or written | "polygon stipple texture" |
 
 ### Depth
@@ -950,16 +1081,16 @@ The variant's survivors store their own depth; fragments the pattern kills store
 nothing.
 
 A polygon is skipped under one of the names above or under the backend's link
-reason (for example a derivative program), or drawn through the variant, never
-drawn unstippled. A draw without the flag, or of lines and points, runs the
-unchanged program.
+reason, or drawn through the variant, never drawn unstippled. A draw without the
+flag, of lines and points, or of polygons in mode LINE or POINT runs the unchanged
+program.
 
 ### Cost
 
 Cost per stippled fragment, from the backend's words on small programs:
 
-- 13 USE instructions (the window position, the pattern read and the discard);
-- for a program with no texture read of its own, five more temporaries;
+- 11 USE instructions (the window position, the pattern read and the discard);
+- for a program with no texture read of its own, three more temporaries;
 - with a texture read of its own the temporaries are unchanged.
 
 The discard is the backend's ordinary one (`SGX535_FS_KILL`,
@@ -972,7 +1103,8 @@ the top, bit 31 the leftmost column).
 
 The texture is written at a stippled draw, before the frame opens (a write
 flushes a frame that samples the old pattern), and again only when the pattern
-or the framebuffer height modulo 32 changed.
+or the framebuffer height modulo 32 changed or a [stippled line](#line-stipple) had
+the texture in between.
 
 The backend delivers `gl_FragCoord` with y up (height − row − ½) and x at pixel
 centres, which the variant reads at texel (x, y) mod 32. So texel row T holds the
@@ -982,6 +1114,92 @@ st sends the pattern only when GL's pattern changes, not when the window is
 resized or another framebuffer is bound (`st_update_polygon_stipple`). As in
 every Gallium driver, a resize that changes the height modulo 32 without a new
 pattern keeps the old rotation.
+
+## Line stipple
+
+GL 2.1 (3.4.2) counts the fragments of a line from its start and discards those whose
+bit of the 16-bit pattern is clear, `factor` fragments to a bit. The count starts again
+at `glBegin` and at each separate line, and runs on through a strip and a loop. No
+stage of the GPU knows a line's place in that count, so the CPU gives it to the line and
+the GPU draws.
+
+### The CPU's part
+
+`line_draw` replaces a stippled draw of lines by one list of separate lines
+(`poulsback_vertex_stipple_lines`). For each line it
+
+1. takes the end points to clip space by the position matrix that the vertex program
+   applies, and cuts them to the view volume: GL counts the fragments that clipping leaves;
+2. finds the place in the target, in the sixteenths of a pixel that the hardware holds
+   (a tie goes to the larger X and the larger target row), and the longer side;
+3. counts the pixels that the hardware draws, [below](#the-pixels-of-a-line);
+4. writes the two corners as the application gave them, each with three numbers
+   (a, b, c): a · x + b · y + c is the place in the pattern, in bits, of the fragment at
+   `gl_FragCoord` (x, y).
+
+The numbers are the same at both corners. They stay right under perspective, where the
+hardware cuts the line, and on a wide line, whose fragments of one step along the longer
+side share a bit.
+
+The list is one vertex buffer of the row uploader's. Elements that do not move (a current
+value) stay as they are bound. The vertex program has one more input
+(`poulsback_vertex_shader_lined`), passed to a varying no GL program has. The draw then
+goes on as any other: a [viewport past the vertex
+range](#viewports-past-the-vertex-range), [flat colours](#constants-flat-shading-and-ownership)
+and a wide window need nothing of their own.
+
+### The pixels of a line
+
+A line has the pixels whose diamond, |x − xc| + |y − yc| < 1/2 around the centre, it meets,
+except one that it ends in (GL 2.1, 3.4.1). `line_pixel` gives for an end the first pixel along
+the longer side that the line has not left there: the one whose centre is still ahead or whose
+diamond holds the end, else the next. The line's pixels go from the one at its start to the one
+before that at its end, so a strip counts each pixel once.
+
+An end that lies on a diamond's edge counts as inside only on the two corners towards the larger
+column and the larger target row, as the [hardware](../../hardware/3d.md#ends-of-lines) has it. On a
+slanted edge it is outside: a line that starts there past the centre has its first pixel one
+step later than by GL's rule for ties, which 3.4.1 allows. The rows are the target's, in a window as
+in a framebuffer object. Lines of 45 degrees count along x.
+
+### The line's variant
+
+The program is a variant as for [polygons](#the-stipple-variant), on the same sampler
+unit and with the same texture, whose rows then all hold the line's 16 bits twice, the
+lowest first. It reads the texel at the count's whole part. A program can have both
+variants. The texture is written again when the line's pattern changes; the factor is in
+the numbers.
+
+### Refusals
+
+| Case | Skipped as |
+| --- | --- |
+| A position that is not a matrix times one float or integer array | "line stipple: a computed position" |
+| A vertex program with every input or output in use, every vertex buffer in use, or no memory for the changed program | "line stipple: no room for an input" |
+| A fragment program that reads ten varyings, or that the backend refuses with the extra read | "line stipple: " and its reason |
+| A fragment program [refused at its creation](#programs-refused-at-their-creation), which draws only as a variant for its uniforms' values | the program's own reason |
+| Vertices past a vertex buffer | "line stipple: vertices past their buffer" |
+| Indices past their buffer, or of a kind that no draw takes | "indices the GPU path does not take" |
+| No memory for the list or its indices, or a list past 2 GB | "line stipple: memory" |
+| A fragment program that reads all sixteen sampler units | "line stipple sampler" |
+| No texture for the pattern | "line stipple texture" |
+
+Polygons in mode LINE with line stipple on are [refused](#refusals).
+
+### Where the count differs from GL's
+
+- Mesa turns a strip that stands beside other lines in a display list, and a loop after
+  them, into separate lines: the count starts again at each.
+- Mesa hands on a `glBegin` strip or loop in parts when it is longer than its vertex buffer,
+  or when an attribute is given for the first time in its middle: the count starts again at
+  each part.
+- User clip planes cut a line on the GPU: the count includes the part they cut away.
+
+### Cost
+
+A line costs the CPU two matrix products, six plane tests and the copy of two rows; the
+fragments cost the pattern's read, the discard and the count. A draw without a
+stipple pays one test more.
 
 ## Uniform-value variants
 
@@ -1019,7 +1237,8 @@ is drawn again with the program, or with a variant instead of it
 
 Exceptions:
 
-- Only a draw that would run the program itself folds: stippled, sprite and
+- Only a draw that would run the program itself folds, or its form with
+  [more room for constants](#more-room-for-constants): stippled, sprite and
   unprojected variants run unfolded.
 - A dword past the constant buffer, or a key that folds nothing, runs the
   program, or skips the draw where the program is refused.
@@ -1063,7 +1282,7 @@ a compile, is therefore only an attempt. Its call is drawn again with the varian
   program's link; or
 - the program has a loop that its [budget](../compiler/index.md#loop-budget) would cut, which
   gives a wrong picture. The bound of the rounds that the driver knows is never too low. Where it
-  knows none, the loop counts as cut (`poulsback_fragment_loop_finishes`).
+  knows none, the loop counts as cut.
 
 Without a compile left, the program's draw stands as it is, or is skipped. Known limit: another
 value of the program can take the frame's one compile from a new value that needs it at once, so a
@@ -1134,10 +1353,9 @@ Consequences:
 ### Programs refused at their creation
 
 Some programs have a form only once a value is known and a loop to a uniform bound unrolls: a
-derivative in a loop that each pixel leaves by itself; a search of a uniform array that a pixel
-leaves early; a sampler array read at a loop's counter. At creation no value is known and the
-backend refuses them. The compiler still names their int and bool dwords
-([fold candidates](../compiler/fragment.md#fold-candidates)), and the program is kept as refused
+derivative in a loop that each pixel leaves by itself, or beside one. At creation no value is known
+and the backend refuses them. The compiler still names their int and bool dwords ([fold
+candidates](../compiler/fragment.md#fold-candidates)), and the program is kept as refused
 (`refused`, no `backend`), with these dwords.
 
 - A draw goes by the values that its constant buffer holds then. No verdict of earlier values is
@@ -1154,15 +1372,16 @@ backend refuses them. The compiler still names their int and bool dwords
   100 frames, and 36 of their draws are skipped.
 - A draw whose key has no variant is skipped with the reason of the program's own refusal: the
   variant is refused too, the budget is spent, or a dword lies past the constant buffer.
-- A draw whose variant is refused by the draw's state, as a derivative is under the alpha test, is
-  skipped with the variant's reason. The variant stays for draws in another state.
+- A draw whose variant is refused by the draw's state, as a discard is under a stencil test whose
+  faces have two references, is skipped with the variant's reason. The variant stays for draws in
+  another state.
 - A key whose variant is refused keeps its slot like any other, so it is not compiled again while it
   stays there. New keys that no variant can draw cost what the budget has: 16 compiles, then one
   every 64 frames.
 - Its calls are never held open to be merged ([open calls](#open-calls)), as that choice needs the
   program.
-- Polygon stipple and point sprite coordinates run unfolded. Such a draw is skipped with the reason
-  of the program's refusal, and nothing is compiled for it.
+- Polygon stipple, line stipple and point sprite coordinates run unfolded. Such a draw is skipped
+  with the reason of the program's refusal, and nothing is compiled for it.
 
 A key is a combination of values, for example a gradient's number of stops, its direction and its
 repeat. So these programs keep eight variants
@@ -1187,10 +1406,11 @@ A variant is its own program, with its own:
 - texture-coordinate slots, so a variant that no longer reads a varying (the fog
   coordinate) is a vertex link key of its own.
 
-A variant takes about 140 KB, and 18 KB more for each state that it is linked for (up to 16) and for
-each body that it also compiles without the alpha (up to four): 160–190 KB where it draws in one
-state, at most about 490 KB. The eight of a program refused at its creation take about 1.4 MB in one
-state, at most about 3.9 MB. `fs_fold_compiles` and `cpu_ns_fs_fold` count the compiles
+A variant takes about 150 KB, 18 KB more for each state that it is linked for (up to 16) and 20 KB
+for each further form of a body: without the alpha, with its work on uniforms in the program, or
+both (up to twelve): 170 to 200 KB where it draws in one state, at most about 680 KB. The eight of a
+program refused at its creation take about 1.5 MB in one state, at most about 5.4 MB.
+`fs_fold_compiles` and `cpu_ns_fs_fold` count the compiles
 ([diagnostics](../../development/diagnostics.md)).
 
 ## Occlusion queries

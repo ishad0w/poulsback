@@ -798,8 +798,13 @@ class CommandRunner:
     """Keep each actual child, including timeout cleanup, in its run report."""
 
     # Wall-clock caps above the default for single commands: the fs-backend suite takes
-    # most of the 120 s default to run, in both flavors, so its runs get a longer cap.
-    TAG_TIMEOUTS = {"fs-backend-ubsan-test": 300, "fs-backend-strict-test": 300}
+    # most of the 120 s default to run, in both flavors, so its runs get a longer cap; under
+    # AddressSanitizer it takes more than twice as long.
+    TAG_TIMEOUTS = {
+        "fs-backend-ubsan-test": 300,
+        "fs-backend-strict-test": 300,
+        "fs-backend-asan-test": 900,
+    }
 
     def __init__(self, directory, report, save, *, cwd, timeout=120):
         self.directory = directory
@@ -1179,7 +1184,12 @@ def main():
         help="Explicit host CPU or the i686 baseline; no implicit default",
     )
     parser.add_argument("--component", choices=sorted(COMPONENTS), action="append")
-    parser.add_argument("--flavor", choices=("strict", "ubsan"), action="append")
+    parser.add_argument(
+        "--flavor",
+        choices=("strict", "ubsan", "asan"),
+        action="append",
+        help="asan is ubsan with AddressSanitizer for every suite; default: strict and ubsan",
+    )
     parser.add_argument(
         "--libva-include", type=Path, help="Build poulsback-va against these libva headers"
     )
@@ -1324,11 +1334,11 @@ def build(args, output, compiler):
             )
             for name in selected:
                 sources, test = COMPONENTS[name]
-                # Kernel suites also run under AddressSanitizer: an out-of-bounds read that
-                # returns plausible bytes passes UBSAN (leak checks off: a HOLD keeps its memory).
+                # An out-of-bounds read that returns plausible bytes passes UBSAN (leak checks off:
+                # a HOLD keeps its memory). Only the flavor asan has it for fs-backend, the longest.
                 sanitize = (
                     ["-fsanitize=address"]
-                    if flavor == "ubsan" and test.startswith("kernel/")
+                    if flavor == "asan" or (flavor == "ubsan" and name != "fs-backend")
                     else []
                 )
                 flags = [

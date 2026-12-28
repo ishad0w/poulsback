@@ -52,17 +52,26 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
 {
     if (!s || --s->refs)
         return;
-    if (s->kind == VS)
+    if (s->kind == VS) {
+        ralloc_free(s->u.vs.nir);
         poulsback_vertex_shader_destroy(s->u.vs.gpu);
+        poulsback_vertex_shader_destroy(s->u.vs.split);
+    }
     if (s->kind == FS) {
         ralloc_free(s->u.fs.nir);
         poulsback_fragment_destroy(s->u.fs.backend);
-        poulsback_fragment_destroy(s->u.fs.stipple);
+        poulsback_fragment_destroy(s->u.fs.stipple[0].fragment);
+        poulsback_fragment_destroy(s->u.fs.stipple[1].fragment);
         poulsback_fragment_destroy(s->u.fs.sprite);
         for (unsigned i = 0; i < 4u; i++)
             poulsback_fragment_destroy(s->u.fs.unproj[i].fragment);
-        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS_REFUSED; i++)
+        poulsback_fragment_destroy(s->u.fs.unguarded);
+        for (unsigned i = 0; i < ROOMS; i++)
+            poulsback_fragment_destroy(s->u.fs.room[i].other);
+        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS_REFUSED; i++) {
             poulsback_fragment_destroy(s->u.fs.fold_slot[i].fragment);
+            poulsback_fragment_destroy(s->u.fs.fold_slot[i].room.other);
+        }
         for (unsigned i = 0; i < 2u; i++)
             poulsback_fragment_destroy(s->u.fs.twin[i].fragment);
     }
@@ -236,6 +245,10 @@ static void *create_vs(struct pipe_context *p, const struct pipe_shader_state *v
                     s->u.vs.gpu = NULL;
                 }
             }
+            /* GMA 500 draws vertices of any size GL reaches; for GMA 600 only 44 dwords are known
+             * to be right. */
+            if (s->u.vs.gpu && !poulsback_gma500(p->screen))
+                poulsback_vertex_shader_limit_outputs(s->u.vs.gpu, 44);
             if (!s->u.vs.gpu && caller->report_compile_error && poulsback_link_limit(refusal) &&
                 refuse_link(ctx(p), s, caller, "vertex", refusal)) {
                 ralloc_free(v->ir.nir);
@@ -245,7 +258,10 @@ static void *create_vs(struct pipe_context *p, const struct pipe_shader_state *v
                 snprintf(s->u.vs.refusal, sizeof(s->u.vs.refusal),
                          "a vertex program the GPU path refused: %s", refusal ? refusal : "shader");
         }
-        ralloc_free(v->ir.nir);
+        if (s && s->u.vs.gpu && poulsback_vertex_shader_shared_inputs(s->u.vs.gpu))
+            s->u.vs.nir = v->ir.nir;
+        else
+            ralloc_free(v->ir.nir);
     }
     return s;
 }
@@ -286,8 +302,10 @@ static void *create_fs(struct pipe_context *p, const struct pipe_shader_state *v
                 fprintf(stderr, "poulsback: fragment program refused: %s\n", refusal);
             }
         } else {
+            s->u.fs.guarded = poulsback_fragment_guarded(s->u.fs.backend);
             s->u.fs.proj_mask = poulsback_nir_proj_tex_mask(s->u.fs.nir);
-            s->u.fs.folds = (uint8_t)poulsback_fragment_folds(s->u.fs.backend, s->u.fs.fold);
+            s->u.fs.folds =
+                (uint8_t)poulsback_fragment_folds(s->u.fs.backend, s->u.fs.nir, s->u.fs.fold);
         }
     }
     return s;
@@ -615,6 +633,7 @@ static void framebuffer(struct pipe_context *p, const struct pipe_framebuffer_st
     const struct poulsback_mipmap_pass *pass = c->mipmap_pass;
     const bool mip_target = pass && poulsback_framebuffer_level(fb, pass->resource, pass->level);
     int e = 0;
+    c->fanout_current = false;
     /* Keep the 32x32 mipmap tail frame open across its five util_blitter sub-draws. */
     if (pass && pass->tail_open && mip_target &&
         poulsback_framebuffer_level(&c->fb, pass->resource, pass->level) && !fanout &&
@@ -737,8 +756,10 @@ static void framebuffer(struct pipe_context *p, const struct pipe_framebuffer_st
     }
     /* A target without a form: nothing is bound, its draws and clears are skipped, the context goes
      * on. So it is when a mipmap pass restores it, but not for the pass's own level. */
-    c->target_refused = e == -EOPNOTSUPP && !mip_target && !c->colour_copy.written;
-    if (c->target_refused) {
+    const bool unbound = e == -EOPNOTSUPP && !mip_target && !c->colour_copy.written;
+    /* GL_NONE without a depth buffer has nothing to draw into */
+    c->target_refused = unbound && (fb->nr_cbufs || fb->zsbuf.texture);
+    if (unbound) {
         static const struct pipe_framebuffer_state none;
         util_unreference_framebuffer_state(&c->pending_fb);
         memset(&c->pending_fb, 0, sizeof(c->pending_fb));
@@ -855,6 +876,10 @@ static void set_sampler_views(struct pipe_context *p, mesa_shader_stage stage, u
     int e = poulsback_sampler_views_bind(ctx(p)->samplers, stage, start, count, trailing, views);
     if (e)
         fail(ctx(p), e);
+    /* A unit without a view keeps no texture alive for its words, those of an earlier binding. */
+    for (unsigned i = 0; !e && stage == MESA_SHADER_FRAGMENT && i < count + trailing; i++)
+        if ((!views || i >= count || !views[i]) && start + i < SGX535_FS_MAX_SAMPLERS)
+            pipe_resource_reference(&ctx(p)->texture_unit[start + i].resource, NULL);
     /* a view of a target with a held clear samples the clear (pending clears) */
     for (unsigned i = 0; !e && views && i < count; i++)
         if (views[i] && !pending_used(ctx(p), views[i]->texture))
@@ -912,15 +937,14 @@ bool poulsback_context_damage(const struct poulsback_context *c, struct pipe_sci
             (((uint32_t)out->maxy + 15u) & ~15u) < c->fb.height ||
             (!c->fb.zsbuf.texture && (out->minx >= 16u || out->miny >= 16u)));
 }
-/* The move of window depth for the UNITS of glPolygonOffset that ISPB's field cuts off
- * (sgx535_isp_words). The field keeps all it reaches, 16 units of 256 depth steps: the viewport's
- * move is lost at the corners that the near plane makes, as the hardware cuts their depth to 0.
- * Past the field a unit is one step of the depth buffer. */
-#define OFFSET_STEP 0x1p-24f
-static float offset_rest(enum pipe_format depth, float units)
+/* The move of window depth for the UNITS of glPolygonOffset, one step of the depth buffer each,
+ * beside what ISPB's field adds for those it reaches (sgx535_isp_words): the field's unit shrinks
+ * with the depth to less than a step, which a stored depth does not keep, and this one's does not.
+ * The field stays: the viewport's move is lost at the corners that the near plane makes, as the
+ * hardware cuts their depth to 0. */
+static float offset_move(enum pipe_format depth, float units)
 {
-    const float rest = units - CLAMP(units, -16.0f, 15.0f);
-    return CLAMP(rest * (depth == PIPE_FORMAT_Z16_UNORM ? 0x1p-16f : OFFSET_STEP), -1.0f, 1.0f);
+    return CLAMP(units * (depth == PIPE_FORMAT_Z16_UNORM ? 0x1p-16f : 0x1p-24f), -1.0f, 1.0f);
 }
 /* The MTE's words (Tx, Sx, Ty, Sy, Tz, Sz) of a draw whose polygon offset has UNITS (0: none);
  * NULL: the whole window, top-down, depth 0 to 1. A back buffer whose damage can make a region gets
@@ -928,20 +952,19 @@ static float offset_rest(enum pipe_format depth, float units)
 const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *c, float units,
                                                 uint32_t words[6])
 {
+    const struct pipe_viewport_state *v = c->sent_viewport ? c->sent_viewport : &c->viewport;
     struct pipe_scissor_state damage;
-    const float rest = offset_rest(c->fb.zsbuf.format, units);
-    if (rest == 0 && !poulsback_context_damage(c, &damage) && c->viewport.scale[1] < 0 &&
-        c->viewport.scale[2] == .5f && c->viewport.translate[2] == .5f &&
-        c->viewport.scale[0] == (float)c->fb.width / 2.0f &&
-        c->viewport.translate[0] == (float)c->fb.width / 2.0f &&
-        c->viewport.scale[1] == -(float)c->fb.height / 2.0f &&
-        c->viewport.translate[1] == (float)c->fb.height / 2.0f)
+    const float move = offset_move(c->fb.zsbuf.format, units);
+    if (move == 0 && !poulsback_context_damage(c, &damage) && v->scale[1] < 0 &&
+        v->scale[2] == .5f && v->translate[2] == .5f && v->scale[0] == (float)c->fb.width / 2.0f &&
+        v->translate[0] == (float)c->fb.width / 2.0f &&
+        v->scale[1] == -(float)c->fb.height / 2.0f && v->translate[1] == (float)c->fb.height / 2.0f)
         return NULL;
     for (unsigned i = 0; i < 3; i++) {
-        memcpy(&words[2 * i], &c->viewport.translate[i], 4);
-        memcpy(&words[2 * i + 1], &c->viewport.scale[i], 4);
+        memcpy(&words[2 * i], &v->translate[i], 4);
+        memcpy(&words[2 * i + 1], &v->scale[i], 4);
     }
-    const float depth = c->viewport.translate[2] + rest;
+    const float depth = v->translate[2] + move;
     memcpy(&words[4], &depth, 4);
     return words;
 }
@@ -1277,12 +1300,16 @@ static void *map_texture(struct pipe_context *p, struct pipe_resource *r, unsign
     struct poulsback_context *c = ctx(p);
     if (!pending_used(c, r))
         return NULL;
+    if (usage & PIPE_MAP_WRITE)
+        c->fanout_current = false;
     /* a wide window's depth has no planes of its own: its values are the stage's planes' */
     if (r && poulsback_texture_wide_depth(r)) {
         c->refusal = "a map of a wide window's depth";
         poulsback_context_outcome(c, -EOPNOTSUPP, POULSBACK_METRICS_MAP);
         return NULL;
     }
+    if (r && usage & PIPE_MAP_WRITE)
+        p_atomic_inc(poulsback_resource_depth_writes(r));
     if (c->frame && r && !(usage & PIPE_MAP_READ) && !scene_writes(c, r) &&
         poulsback_context_samples(c, r))
         sampled_write(c, r, level, usage, box);
@@ -1329,12 +1356,18 @@ static bool plain_copy(const struct pipe_blit_info *b)
     return f && f->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
            !(b->mask & ~(0u | PIPE_MASK_RGBA)) && util_format_colormask_full(f, b->mask);
 }
-/* st's upload into a volume: the CPU writes the box, where the GPU's slice route would rewrite the
- * whole mip once per layer. */
-static bool volume_upload(const struct pipe_blit_info *b)
+/* A blit from a staging source, which the CPU writes: into a volume, where the GPU's slice route
+ * would rewrite the whole mip once per layer, and into a mip chain with a side not a power of two,
+ * whose shadow the CPU makes from the levels. Mesa's own uploads map the texture and make no such
+ * blit (texture_transfer_modes). */
+static bool cpu_upload(const struct pipe_blit_info *b)
 {
-    return b->dst.resource->target == PIPE_TEXTURE_3D &&
-           b->src.resource->usage == PIPE_USAGE_STAGING;
+    const struct pipe_resource *d = b->dst.resource, *s = b->src.resource;
+    return d && s && s->usage == PIPE_USAGE_STAGING &&
+           (d->target == PIPE_TEXTURE_3D ||
+            ((d->target == PIPE_TEXTURE_1D || d->target == PIPE_TEXTURE_2D) && d->last_level &&
+             (!util_is_power_of_two_nonzero(d->width0) ||
+              !util_is_power_of_two_nonzero(d->height0))));
 }
 static bool image_copy(const struct pipe_blit_info *b)
 {
@@ -1973,7 +2006,7 @@ static void mipmap_tail_axis_end(nir_builder *b, nir_loop *loop, nir_variable *i
 }
 
 /* Level 16/K as the average of K x K bilinear taps of the 32 x 32 level. K = 16 loops to fit the
- * instruction limit: the tail job holds one capped loop draw, within SGX535_LOOP_JOB, as mipmap
+ * instruction limit: the tail job holds one capped loop draw, within SGX535_LOOP_JOB: mipmap
  * passes skip the loop split. */
 static void *mipmap_tail_fs_create(struct poulsback_context *c, unsigned k)
 {
@@ -2241,12 +2274,13 @@ static bool blitter_reaches(const struct poulsback_context *c, const struct pipe
         .texture = r, .format = b->dst.format, .level = b->dst.level};
     if (!r || (b->mask & PIPE_MASK_S))
         return false;
-    /* a source over 2048 (a wide window read back) has no sampler form: the CPU copies it */
+    /* a source over 2048 (a wide window copied into a texture) has no sampler form: the CPU copies
+     * it */
     if (b->src.resource && (b->src.resource->width0 > 2048 || b->src.resource->height0 > 2048))
         return false;
-    /* An R8 or R8G8 view of texels stored otherwise (st's glGetTexImage view of an L8 or I8
-     * texture, st_pbo_get_src_format) has no sampler form: its draw would be skipped, so the CPU
-     * copies it (cpu_view reads L8 and I8 as R8). */
+    /* An R8 or R8G8 view of texels stored otherwise (of an L8 or I8 texture; Mesa's own reads map
+     * those) has no sampler form: its draw would be skipped, so the CPU copies it (cpu_view reads
+     * L8 and I8 as R8). */
     if (b->src.resource && b->src.format != b->src.resource->format &&
         (b->src.format == PIPE_FORMAT_R8_UNORM || b->src.format == PIPE_FORMAT_R8G8_UNORM))
         return false;
@@ -2276,7 +2310,8 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
     int e;
     if (c->error)
         return;
-    if (info && info->dst.resource)
+    const bool upload = info && cpu_upload(info);
+    if (info && info->dst.resource && !upload)
         poulsback_resource_shadow_disqualify(info->dst.resource);
     if (info && (!pending_used(c, info->src.resource) || !pending_used(c, info->dst.resource)))
         return;
@@ -2294,7 +2329,7 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
     if (info && info->dst.resource && info->src.resource &&
         (!poulsback_resource_texture(info->dst.resource, NULL) ||
          !poulsback_resource_texture(info->src.resource, NULL))) {
-        if (!((plain_copy(info) || volume_upload(info)) && cpu_copy(p, info)))
+        if (!((plain_copy(info) || upload) && cpu_copy(p, info)))
             blit_other(c, info, "a blit of a texture neither util_blitter nor the CPU takes");
         return;
     }

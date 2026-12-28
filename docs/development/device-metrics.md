@@ -37,6 +37,7 @@ parsing.
 | `gfx.mesa.draw-20k-rebase` | Graphics | ms | active | Median draw time for a 20,000-triangle buffer with vertex rebase. |
 | `gfx.x11.gtk3-frame-uncomp` | Graphics | ms | active | Median uncomposited GTK 3 X11 frame time. |
 | `gfx.sgx.usse-inst-rate` | Graphics | Minst/s | active | Measured SGX535 USSE throughput in millions of instructions per second. |
+| `gfx.sgx.vertex-loop-rate` | Graphics | Minst/s | active | Instructions a second of a vertex program's loop over an array in local memory, all instances together, from the time of two round counts; vertex loops are priced by it ([loop budget](../internals/compiler/index.md#the-per-draw-cap)). |
 | `gfx.sgx.loop-occupancy-alu` | Graphics | x | active | Per-round time of a capped ALU-body loop drawn as 16 pixel instances (4 x 4), over its time per instance at full occupancy (64 x 64 and larger); the cap's N_occ rests on it ([loop budget](../internals/compiler/index.md#the-per-draw-cap)). |
 | `gfx.sgx.loop-occupancy-tex` | Graphics | x | active | The same ratio for a texture-body loop whose reads miss the cache. |
 | `gfx.mk.poll-iter` | Graphics | ns | active | Measured resident microkernel poll-loop iteration period. |

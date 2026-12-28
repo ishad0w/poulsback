@@ -150,6 +150,32 @@ class DeadAndStatic(Tree):
         self.assertNotIn("src/va/va.c:va_shared", static)
         self.assertNotIn("src/engine.c:engine_draw", static)
 
+    def test_a_function_gone_from_the_link_order_is_named(self):
+        text = """
+.init           0x0000000000000100        0x1
+ *(.text.elsewhere .text.elsewhere.*)
+.text.first     0x0000000000001000      0x100
+ *(.text.kept .text.kept.*)
+ .text.kept     0x0000000000001000       0x10 a.o
+                0x0000000000001000                kept
+ *(.text.split .text.split.*)
+ *fill*         0x0000000000001010        0x4
+ .text.split.constprop.0
+                0x0000000000001014       0x10 a.o
+ *(.text.inlined .text.inlined.*)
+ *(.text.renamed .text.renamed.*)
+.text           0x0000000000001100      0x100
+ *(.text.unlikely .text.unlikely.*)
+"""
+        self.assertEqual(QUALITY.order_unmatched(text), ["inlined", "renamed"])
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "a.c").write_text(
+                "static void inlined(void) {}\nvoid renamed_now(void) {}\n"
+            )
+            Path(folder, "tests").mkdir()
+            Path(folder, "tests/test_a.c").write_text("static void renamed(void) {}\n")
+            self.assertEqual(QUALITY.order_gone(text, folder), ["renamed"])
+
     def test_shared_archive_is_inside_ddx_and_keeps_real_reach(self):
         self.write(
             "src/shared.c",

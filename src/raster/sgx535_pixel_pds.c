@@ -42,8 +42,7 @@ bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
     uint32_t outputs, last, entry, k = 0, waits = 0, last_use = UINT32_MAX,
                                    last_texture = UINT32_MAX;
     if (!r || !p || r->temps > SGX535_PIXEL_PDS_MAX_TEMPS || (r->phase2 & 1u) ||
-        r->per_instance > 1u || (r->per_instance && r->phase2) ||
-        r->iteration_count > SGX535_PIXEL_PDS_MAX_ITERATIONS ||
+        r->per_instance > 1u || r->iteration_count > SGX535_PIXEL_PDS_MAX_ITERATIONS ||
         r->texture_mask >> r->iteration_count)
         return false;
     entry = (r->link >> 8) & 0x7ffu;

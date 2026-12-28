@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 /* The overlay register image (poulsback_overlay_regs.c): golden words per chip
- * for the frames of docs/internals/kernel/display.md's overlay section (EMGD's PLB
+ * for the frames of docs/internals/kernel/overlay.md (EMGD's PLB
  * arithmetic on Poulsbo, psb_video's on Oak Trail, Poulsbo's rules with its own
- * addresses and counts on Tunnel Creek), the admission limits, the fetch counts,
+ * addresses, counts and colour defaults on Tunnel Creek), the admission limits, the fetch counts,
  * the pipe bit, and every filter table: each phase sums to 1.0 exactly, fits its
  * encoding and stays within its rounding budget of a double-precision
  * Hann-windowed sinc; the centred phase is symmetric. */
@@ -197,7 +197,7 @@ static void golden_oaktrail(void)
 }
 
 /* Tunnel Creek (HW-TNC-016): Poulsbo's rules, with each picture address split at a page, whole
- * fetch counts and no key compare unless a key is set. */
+ * fetch counts, colour defaults of its own and no key compare unless a key is set. */
 static void golden_tunnel_creek(void)
 {
     struct poulsback_overlay_image im, psb;
@@ -219,7 +219,7 @@ static void golden_tunnel_creek(void)
     CHECK(WORD(im, SHEIGHT) == 0x021c0438);
     CHECK(WORD(im, YRGBSCALE) == 0x00010000 && WORD(im, UVSCALE) == 0x80004000);
     CHECK(WORD(im, UVSCALEV) == 0x00010000);
-    CHECK(WORD(im, OCLRC0) == 0x010c00fb && WORD(im, OCLRC1) == 0x91);
+    CHECK(WORD(im, OCLRC0) == 0x012c00ed && WORD(im, OCLRC1) == 0x91);
     CHECK(WORD(im, DCLRKV) == 0 && WORD(im, DCLRKM) == 0);
     CHECK(WORD(im, OCONFIG) == 0x00040000 && WORD(im, OCMD) == 0x2c01);
     /* The tile offsets stay zero. */
@@ -253,7 +253,8 @@ static void golden_tunnel_creek(void)
     CHECK(WORD(im, OSTART_0U) == BASE + 1024 * 368 + 0x1000 && WORD(im, OBUF_0U) == 0x406);
     CHECK(WORD(im, SWIDTHSW) == (6u * 8 << 16 | 11u * 8));
 
-    /* Three line buffers: every word but the addresses, the counts and the mask is Poulsbo's. */
+    /* Three line buffers: every word but the addresses, the counts, the colour and the mask is
+     * Poulsbo's. */
     s = nv12(1024, 600, 1024, 608);
     d = dest(1920, 1080, 1);
     poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, false, 0, false);
@@ -263,7 +264,7 @@ static void golden_tunnel_creek(void)
     CHECK(WORD(im, OCONFIG) == 0x00040001 && WORD(im, SWIDTHSW) == 0x00400080);
     for (i = 0; i < POULSBACK_OVL_IMAGE_BYTES / 4; i++)
         differ += im.word[i] != psb.word[i];
-    CHECK(differ == 6 + 6 + 1 + 1);
+    CHECK(differ == 6 + 6 + 1 + 1 + 1);
 
     /* Off: the pipe bit alone. */
     poulsback_overlay_build_off(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, 1);
@@ -429,7 +430,7 @@ static int64_t step(uint16_t word, uint32_t bits)
     return (int64_t)1 << (21 - e - bits);
 }
 
-/* Colour controls: each chip's midpoints are what build writes; set_colour
+/* Colour controls: each chip's defaults are what build writes; set_colour
  * encodes brightness as a signed byte and clamps every field to its range,
  * touching nothing else. */
 static void colour(void)
@@ -439,6 +440,11 @@ static void colour(void)
 
     poulsback_overlay_default_colour(POULSBACK_OVERLAY_POULSBO, &c);
     CHECK(c.brightness == -5 && c.contrast == 0x43 && c.saturation == 0x91);
+    /* Tunnel Creek's stretch video black and white to the ends of the range. */
+    poulsback_overlay_default_colour(POULSBACK_OVERLAY_TUNNEL_CREEK, &c);
+    CHECK(c.brightness == -19 && c.contrast == 0x4b && c.saturation == 0x91);
+    CHECK((16 * (int)c.contrast + 32) / 0x40 + c.brightness == 0);
+    CHECK((235 * (int)c.contrast + 32) / 0x40 + c.brightness >= 255);
     poulsback_overlay_default_colour(POULSBACK_OVERLAY_OAKTRAIL, &c);
     CHECK(c.brightness == 0 && c.contrast == 0x40 && c.saturation == 0x80);
     memset(&im, 0x5a, sizeof(im));

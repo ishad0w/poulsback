@@ -7083,13 +7083,24 @@
  	for (j = 0; j <= need_aux; j++) {
  		if (psb_intel_sdvo->sdvo_reg == SDVOB)
  			cval = REG_READ_WITH_AUX(SDVOC, j);
-@@ -446,6 +453,30 @@
+@@ -271,7 +278,8 @@
+ 	};
+ 	int ret;
+ 
+-	if ((ret = i2c_transfer(psb_intel_sdvo->i2c, msgs, 2)) == 2)
++	/* The caller holds the bus. */
++	if ((ret = __i2c_transfer(psb_intel_sdvo->i2c, msgs, 2)) == 2)
+ 		return true;
+ 
+ 	DRM_DEBUG_KMS("i2c transfer returned %d\n", ret);
+@@ -446,6 +454,29 @@
  
  #define MAX_ARG_LEN 32
  
 +/* HW-TNC-015: Tunnel Creek's receiver takes an argument only at the STOP after
-+ * it, so each goes alone, with the bus held until the opcode is out. Returns
-+ * the messages sent, as i2c_transfer does. */
++ * it, so each goes alone. The caller holds the bus until it has the answer,
++ * or for the bus switch until the DDC transfer has ended. Returns the messages
++ * sent, as i2c_transfer does. */
 +static int psb_intel_sdvo_send(struct psb_intel_sdvo *psb_intel_sdvo,
 +			       struct i2c_msg *msgs, int args_len)
 +{
@@ -7097,9 +7108,8 @@
 +	int i, ret = 1;
 +
 +	if (!IS_TNC(psb_intel_sdvo->base.base.dev))
-+		return i2c_transfer(bus, msgs, args_len + 3);
++		return __i2c_transfer(bus, msgs, args_len + 3);
 +
-+	i2c_lock_bus(bus, I2C_LOCK_SEGMENT);
 +	for (i = 0; i < args_len && ret == 1; i++)
 +		ret = __i2c_transfer(bus, &msgs[i], 1);
 +	if (ret == 1) {
@@ -7107,7 +7117,6 @@
 +		if (ret == 3)
 +			ret += args_len;
 +	}
-+	i2c_unlock_bus(bus, I2C_LOCK_SEGMENT);
 +	return ret;
 +}
 +
@@ -7132,24 +7141,59 @@
  
  	return true;
  }
-@@ -564,15 +597,7 @@
+@@ -564,14 +597,22 @@
  	return false;
  }
  
 -static int psb_intel_sdvo_get_pixel_multiplier(struct drm_display_mode *mode)
--{
++/* A command and its answer, WAIT ms after it, on one hold of the bus: a DDC
++ * transfer in between would leave its bus switch's answer in the registers. */
++static bool psb_intel_sdvo_exchange(struct psb_intel_sdvo *psb_intel_sdvo, u8 cmd,
++				    const void *args, int args_len,
++				    void *response, int response_len,
++				    unsigned int wait)
+ {
 -	if (mode->clock >= 100000)
 -		return 1;
 -	else if (mode->clock >= 50000)
 -		return 2;
 -	else
 -		return 4;
--}
++	bool ok;
 +
++	i2c_lock_bus(psb_intel_sdvo->i2c, I2C_LOCK_SEGMENT);
++	ok = psb_intel_sdvo_write_cmd(psb_intel_sdvo, cmd, args, args_len);
++	if (ok && wait)
++		msleep(wait);
++	ok = ok && psb_intel_sdvo_read_response(psb_intel_sdvo, response, response_len);
++	i2c_unlock_bus(psb_intel_sdvo->i2c, I2C_LOCK_SEGMENT);
++	return ok;
+ }
  
  static bool psb_intel_sdvo_set_control_bus_switch(struct psb_intel_sdvo *psb_intel_sdvo,
- 					      u8 ddc_bus)
-@@ -973,16 +998,45 @@
+@@ -585,19 +626,13 @@
+ 
+ static bool psb_intel_sdvo_set_value(struct psb_intel_sdvo *psb_intel_sdvo, u8 cmd, const void *data, int len)
+ {
+-	if (!psb_intel_sdvo_write_cmd(psb_intel_sdvo, cmd, data, len))
+-		return false;
+-
+-	return psb_intel_sdvo_read_response(psb_intel_sdvo, NULL, 0);
++	return psb_intel_sdvo_exchange(psb_intel_sdvo, cmd, data, len, NULL, 0, 0);
+ }
+ 
+ static bool
+ psb_intel_sdvo_get_value(struct psb_intel_sdvo *psb_intel_sdvo, u8 cmd, void *value, int len)
+ {
+-	if (!psb_intel_sdvo_write_cmd(psb_intel_sdvo, cmd, NULL, 0))
+-		return false;
+-
+-	return psb_intel_sdvo_read_response(psb_intel_sdvo, value, len);
++	return psb_intel_sdvo_exchange(psb_intel_sdvo, cmd, NULL, 0, value, len, 0);
+ }
+ 
+ static bool psb_intel_sdvo_set_target_input(struct psb_intel_sdvo *psb_intel_sdvo)
+@@ -973,16 +1008,45 @@
  							     adjusted_mode);
  	}
  
@@ -7202,7 +7246,7 @@
  static void psb_intel_sdvo_mode_set(struct drm_encoder *encoder,
  				struct drm_display_mode *mode,
  				struct drm_display_mode *adjusted_mode)
-@@ -999,6 +1053,8 @@
+@@ -999,6 +1063,8 @@
  
  	if (!mode)
  		return;
@@ -7211,7 +7255,7 @@
  
  	/* First, set the input mapping for the first input to our controlled
  	 * output. This is only correct if we're a single-input device, in
-@@ -1051,7 +1107,7 @@
+@@ -1051,7 +1117,7 @@
  
  	(void) psb_intel_sdvo_set_input_timing(psb_intel_sdvo, &input_dtd);
  
@@ -7220,7 +7264,7 @@
  	default:
  	case 1: rate = SDVO_CLOCK_RATE_MULT_1X; break;
  	case 2: rate = SDVO_CLOCK_RATE_MULT_2X; break;
-@@ -1087,6 +1143,10 @@
+@@ -1087,6 +1153,10 @@
  
  	if (input_dtd.part2.sdvo_flags & SDVO_NEED_TO_STALL)
  		sdvox |= SDVO_STALL_SELECT;
@@ -7231,7 +7275,7 @@
  	psb_intel_sdvo_write_sdvox(psb_intel_sdvo, sdvox);
  }
  
-@@ -1233,16 +1293,6 @@
+@@ -1233,16 +1303,6 @@
  	return drm_get_edid(connector, &sdvo->ddc);
  }
  
@@ -7248,7 +7292,7 @@
  static enum drm_connector_status
  psb_intel_sdvo_hdmi_sink_detect(struct drm_connector *connector)
  {
-@@ -1273,14 +1323,9 @@
+@@ -1273,14 +1333,9 @@
  			psb_intel_sdvo->ddc_bus = saved_ddc;
  	}
  
@@ -7266,7 +7310,7 @@
  	if (edid != NULL) {
  		/* DDC bus is shared, match EDID to connector type */
  		if (edid->input & DRM_EDID_INPUT_DIGITAL) {
-@@ -1304,7 +1349,7 @@
+@@ -1304,23 +1359,19 @@
  }
  
  static enum drm_connector_status
@@ -7275,21 +7319,29 @@
  {
  	uint16_t response;
  	struct psb_intel_sdvo *psb_intel_sdvo = intel_attached_sdvo(connector);
-@@ -1315,10 +1360,11 @@
- 				  SDVO_CMD_GET_ATTACHED_DISPLAYS, NULL, 0))
- 		return connector_status_unknown;
+ 	struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
+ 	enum drm_connector_status ret;
  
+-	if (!psb_intel_sdvo_write_cmd(psb_intel_sdvo,
+-				  SDVO_CMD_GET_ATTACHED_DISPLAYS, NULL, 0))
+-		return connector_status_unknown;
+-
 -	/* add 30ms delay when the output type might be TV */
+-	if (psb_intel_sdvo->caps.output_flags &
+-	    (SDVO_OUTPUT_SVID0 | SDVO_OUTPUT_CVBS0))
+-		mdelay(30);
+-
+-	if (!psb_intel_sdvo_read_response(psb_intel_sdvo, &response, 2))
 +	/* add 30ms delay when the output type might be TV (sleeping: detect
 +	 * runs in process context) */
- 	if (psb_intel_sdvo->caps.output_flags &
- 	    (SDVO_OUTPUT_SVID0 | SDVO_OUTPUT_CVBS0))
--		mdelay(30);
-+		msleep(30);
- 
- 	if (!psb_intel_sdvo_read_response(psb_intel_sdvo, &response, 2))
++	if (!psb_intel_sdvo_exchange(psb_intel_sdvo, SDVO_CMD_GET_ATTACHED_DISPLAYS,
++				     NULL, 0, &response, 2,
++				     psb_intel_sdvo->caps.output_flags &
++				     (SDVO_OUTPUT_SVID0 | SDVO_OUTPUT_CVBS0) ? 30 : 0))
  		return connector_status_unknown;
-@@ -1332,6 +1378,12 @@
+ 
+ 	DRM_DEBUG_KMS("SDVO response %d %d [%x]\n",
+@@ -1332,6 +1383,12 @@
  
  	psb_intel_sdvo->attached_output = response;
  
@@ -7302,7 +7354,7 @@
  	psb_intel_sdvo->has_hdmi_monitor = false;
  	psb_intel_sdvo->has_hdmi_audio = false;
  
-@@ -1339,13 +1391,16 @@
+@@ -1339,13 +1396,16 @@
  		ret = connector_status_disconnected;
  	else if (IS_TMDS(psb_intel_sdvo_connector))
  		ret = psb_intel_sdvo_hdmi_sink_detect(connector);
@@ -7321,7 +7373,7 @@
  		if (edid != NULL) {
  			if (edid->input & DRM_EDID_INPUT_DIGITAL)
  				ret = connector_status_disconnected;
-@@ -1379,16 +1434,6 @@
+@@ -1379,16 +1439,6 @@
  
  	/* set the bus switch and get the modes */
  	edid = psb_intel_sdvo_get_edid(connector);
@@ -7338,7 +7390,22 @@
  	if (edid != NULL) {
  		struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
  		bool monitor_is_digital = !!(edid->input & DRM_EDID_INPUT_DIGITAL);
-@@ -1546,7 +1591,19 @@
+@@ -1486,11 +1536,9 @@
+ 		return;
+ 
+ 	BUILD_BUG_ON(sizeof(tv_res) != 3);
+-	if (!psb_intel_sdvo_write_cmd(psb_intel_sdvo,
+-				  SDVO_CMD_GET_SDTV_RESOLUTION_SUPPORT,
+-				  &tv_res, sizeof(tv_res)))
+-		return;
+-	if (!psb_intel_sdvo_read_response(psb_intel_sdvo, &reply, 3))
++	if (!psb_intel_sdvo_exchange(psb_intel_sdvo,
++				     SDVO_CMD_GET_SDTV_RESOLUTION_SUPPORT,
++				     &tv_res, sizeof(tv_res), &reply, 3, 0))
+ 		return;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(sdvo_tv_modes); i++)
+@@ -1546,7 +1594,19 @@
  
  }
  
@@ -7359,7 +7426,7 @@
  {
  	struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
  
-@@ -1560,6 +1617,17 @@
+@@ -1560,6 +1620,17 @@
  	return !list_empty(&connector->probed_modes);
  }
  
@@ -7377,7 +7444,7 @@
  static void psb_intel_sdvo_destroy(struct drm_connector *connector)
  {
  	struct gma_connector *gma_connector = to_gma_connector(connector);
-@@ -1585,7 +1653,7 @@
+@@ -1585,7 +1656,7 @@
  }
  
  static int
@@ -7386,7 +7453,7 @@
  			struct drm_property *property,
  			uint64_t val)
  {
-@@ -1594,11 +1662,13 @@
+@@ -1594,11 +1665,13 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(connector->dev);
  	uint16_t temp_value;
  	uint8_t cmd;
@@ -7404,7 +7471,7 @@
  
  	if (property == dev_priv->force_audio_property) {
  		int i = val;
-@@ -1634,7 +1704,7 @@
+@@ -1634,7 +1707,7 @@
  		if (psb_intel_sdvo_connector->cur_##name == temp_value) return 0; \
  		if (psb_intel_sdvo_connector->max_##name < temp_value) return -EINVAL; \
  		cmd = SDVO_CMD_SET_##NAME; \
@@ -7413,7 +7480,7 @@
  		goto set_value; \
  	}
  
-@@ -1651,51 +1721,43 @@
+@@ -1651,51 +1724,43 @@
  	} else if (IS_TV_OR_LVDS(psb_intel_sdvo_connector)) {
  		temp_value = val;
  		if (psb_intel_sdvo_connector->left == property) {
@@ -7481,7 +7548,7 @@
  			cmd = SDVO_CMD_SET_OVERSCAN_V;
  			goto set_value;
  		}
-@@ -1719,19 +1781,36 @@
+@@ -1719,19 +1784,36 @@
  set_value:
  	if (!psb_intel_sdvo_set_value(psb_intel_sdvo, cmd, &temp_value, 2))
  		return -EIO;
@@ -7524,7 +7591,7 @@
  static void psb_intel_sdvo_save(struct drm_connector *connector)
  {
  	struct drm_device *dev = connector->dev;
-@@ -1741,7 +1820,7 @@
+@@ -1741,7 +1823,7 @@
  	sdvo->saveSDVO = REG_READ(sdvo->sdvo_reg);
  }
  
@@ -7533,7 +7600,7 @@
  {
  	struct drm_device *dev = connector->dev;
  	struct drm_encoder *encoder = &gma_attached_encoder(connector)->base;
-@@ -1750,11 +1829,16 @@
+@@ -1750,11 +1832,16 @@
  
  	REG_WRITE(sdvo->sdvo_reg, sdvo->saveSDVO);
  
@@ -7555,7 +7622,7 @@
  }
  
  static const struct drm_encoder_helper_funcs psb_intel_sdvo_helper_funcs = {
-@@ -1765,18 +1849,61 @@
+@@ -1765,18 +1852,61 @@
  	.commit = gma_encoder_commit,
  };
  
@@ -7618,7 +7685,7 @@
  };
  
  static void psb_intel_sdvo_enc_destroy(struct drm_encoder *encoder)
-@@ -1882,6 +2009,11 @@
+@@ -1882,6 +2012,11 @@
  		speed = mapping->i2c_speed;
  	}
  
@@ -7630,7 +7697,7 @@
  	if (pin < GMBUS_NUM_PORTS) {
  		sdvo->i2c = &dev_priv->gmbus[pin].adapter;
  		gma_intel_gmbus_set_speed(sdvo->i2c, speed);
-@@ -1951,6 +2083,7 @@
+@@ -1951,6 +2086,7 @@
  
  	connector->base.save = psb_intel_sdvo_save;
  	connector->base.restore = psb_intel_sdvo_restore;
@@ -7638,7 +7705,7 @@
  
  	gma_connector_attach_encoder(&connector->base, &encoder->base);
  }
-@@ -1988,7 +2121,9 @@
+@@ -1988,7 +2124,9 @@
  
  	intel_connector = &psb_intel_sdvo_connector->base;
  	connector = &intel_connector->base;
@@ -7649,7 +7716,7 @@
  	encoder->encoder_type = DRM_MODE_ENCODER_TMDS;
  	connector->connector_type = DRM_MODE_CONNECTOR_DVID;
  
-@@ -2059,7 +2194,9 @@
+@@ -2059,7 +2197,9 @@
  
  	intel_connector = &psb_intel_sdvo_connector->base;
  	connector = &intel_connector->base;
@@ -7660,7 +7727,7 @@
  	encoder->encoder_type = DRM_MODE_ENCODER_DAC;
  	connector->connector_type = DRM_MODE_CONNECTOR_VGA;
  
-@@ -2402,16 +2539,23 @@
+@@ -2402,16 +2542,27 @@
  {
  	struct psb_intel_sdvo *sdvo = adapter->algo_data;
  
@@ -7672,10 +7739,14 @@
 -	return sdvo->i2c->algo->master_xfer(sdvo->i2c, msgs, num);
 +	if (ret)
 +		return ret;
++	/* The bus switch applies to the next transfer alone, so no command may come between the
++	 * two. Locked behind the gate: an unload frees the port once it is closed. */
++	i2c_lock_bus(sdvo->i2c, I2C_LOCK_SEGMENT);
 +	if (!psb_intel_sdvo_set_control_bus_switch(sdvo, sdvo->ddc_bus))
 +		ret = -EIO;
 +	else
 +		ret = sdvo->i2c->algo->master_xfer(sdvo->i2c, msgs, num);
++	i2c_unlock_bus(sdvo->i2c, I2C_LOCK_SEGMENT);
 +	gma_i2c_put(dev);
 +	return ret;
  }
@@ -7689,7 +7760,7 @@
  }
  
  static const struct i2c_algorithm psb_intel_sdvo_ddc_proxy = {
-@@ -2428,6 +2572,8 @@
+@@ -2428,6 +2579,8 @@
  	snprintf(sdvo->ddc.name, I2C_NAME_SIZE, "SDVO DDC proxy");
  	sdvo->ddc.dev.parent = dev->dev;
  	sdvo->ddc.algo_data = sdvo;
@@ -7698,7 +7769,7 @@
  	sdvo->ddc.algo = &psb_intel_sdvo_ddc_proxy;
  
  	return i2c_add_adapter(&sdvo->ddc) == 0;
-@@ -2436,6 +2582,7 @@
+@@ -2436,6 +2589,7 @@
  bool psb_intel_sdvo_init(struct drm_device *dev, int sdvo_reg)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
@@ -7706,7 +7777,7 @@
  	struct gma_encoder *gma_encoder;
  	struct psb_intel_sdvo *psb_intel_sdvo;
  	int i;
-@@ -2447,16 +2594,19 @@
+@@ -2447,22 +2601,29 @@
  	psb_intel_sdvo->sdvo_reg = sdvo_reg;
  	psb_intel_sdvo->slave_addr = psb_intel_sdvo_get_slave_addr(dev, sdvo_reg) >> 1;
  	psb_intel_sdvo_select_i2c_bus(dev_priv, psb_intel_sdvo, sdvo_reg);
@@ -7732,7 +7803,18 @@
  
  	/* Read the regs to test if we can talk to the device */
  	for (i = 0; i < 0x40; i++) {
-@@ -2517,9 +2667,12 @@
++		bool answers;
+ 		u8 byte;
+ 
+-		if (!psb_intel_sdvo_read_byte(psb_intel_sdvo, i, &byte)) {
++		i2c_lock_bus(psb_intel_sdvo->i2c, I2C_LOCK_SEGMENT);
++		answers = psb_intel_sdvo_read_byte(psb_intel_sdvo, i, &byte);
++		i2c_unlock_bus(psb_intel_sdvo->i2c, I2C_LOCK_SEGMENT);
++		if (!answers) {
+ 			DRM_DEBUG_KMS("No SDVO device found on SDVO%c\n",
+ 				      IS_SDVOB(sdvo_reg) ? 'B' : 'C');
+ 			goto err;
+@@ -2517,9 +2678,12 @@
  	return true;
  
  err:

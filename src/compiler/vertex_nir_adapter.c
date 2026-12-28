@@ -8,9 +8,11 @@
 #include "nir_arrays.h"
 #include "nir_lowering.h"
 #include "nir_sign_bits.h"
+#include "nir_loop_exits.h"
 #include "nir_loop_trips.h"
 #include "nir_taint.h"
 #include "nir_uniform_selects.h"
+#include "sgx535_fs.h"
 #include "sgx535_spill.h"
 #include "sgx535_vertex_nir.h"
 #include "util/bitset.h"
@@ -46,10 +48,14 @@ static const nir_shader_compiler_options adapter_options = {SGX535_NIR_LOWERING(
                                                                 SHARED_OPTIONS};
 #undef LOWERED
 
-/* A loop being read: where its rounds start, and its exits to place. */
+/* A loop being read: where its rounds start, the last branch that leaves it, plus one (0: none),
+ * and the cap's way out (cap_break), read behind the loop, when CAPPED. Until they land, each
+ * leaving branch's target is the one before it (leave). */
 struct loop {
-    uint32_t top, exit_count;
-    uint16_t exit[32];
+    uint32_t top;
+    uint16_t exits;
+    nir_if *cap;
+    bool capped;
     struct loop *outer;
 };
 struct work {
@@ -57,18 +63,18 @@ struct work {
     struct sgx535_vertex_source (*def)[4]; /* each SSA definition's components */
     bool *defined;
     uint32_t position_written;
-    uint32_t integer[SGX535_VERTEX_CONSTANTS]; /* CB0 dwords read as integers */
-    uint32_t integers;
-    /* With more float dwords than SA holds, how many stay SA registers (UINT32_MAX: all; COUNTING:
-     * all, those past the table counted in OVER instead of refused). The others, a bit each in
-     * SPILL, are read from the draw's copy: FETCHED and QUAD (of vec4 QUAD_GROUP) are this
-     * block's. */
-    uint32_t budget, spill_bits, excess, fetched_count, quad_group;
+    /* With more constants than SA holds, how many of the spill's CANDIDATES stay SA registers
+     * (UINT32_MAX: all; COUNTING: all, those past the table counted in OVER instead of refused).
+     * The others, the CB0 dwords a bit each in SPILL, are read from the draw's copy: FETCHED and
+     * QUAD (of vec4 QUAD_GROUP) are this block's. LAST: attempt.last. */
+    uint32_t budget, candidates, spill_bits, excess, fetched_count, quad_group;
+    bool last;
     struct sgx535_vertex_source quad;
     BITSET_WORD *spill;
     struct sgx535_vertex_constant over[2u * SGX535_VERTEX_CONSTANTS];
     struct {
         uint32_t word;
+        bool integer;
         struct sgx535_vertex_source value;
     } fetched[16];
     /* REG is each decl_reg's first register + 1, ROUNDS the register counting every loop's rounds,
@@ -77,7 +83,7 @@ struct work {
     /* a loop whose break or continue differs between instances (vertex_invariant) */
     bool divergent_loop;
     uint8_t *reg;
-    uint32_t registers, register_limit, depth, rounds, loop_instructions;
+    uint32_t instruction_limit, registers, register_limit, depth, rounds, loop_instructions;
     bool uniform;
     struct loop *loop;
     struct sgx535_vertex_source cache[SGX535_VERTEX_REGISTERS];
@@ -303,7 +309,7 @@ static bool emit(struct work *w, uint8_t opcode, struct sgx535_vertex_source a,
                  struct sgx535_vertex_source *out)
 {
     struct sgx535_vertex_nir_program *p = w->p;
-    if (p->count == SGX535_VERTEX_MAX_INSTRUCTIONS)
+    if (p->count == w->instruction_limit)
         return refuse(w, instruction_limit);
     p->instruction[p->count] = (struct sgx535_vertex_instruction){
         .opcode = opcode, .output = -1, .source = {a, b, c}, .uniform = w->uniform};
@@ -314,7 +320,7 @@ static bool emit(struct work *w, uint8_t opcode, struct sgx535_vertex_source a,
 static bool place(struct work *w, struct sgx535_vertex_instruction x, uint32_t *at)
 {
     struct sgx535_vertex_nir_program *p = w->p;
-    if (p->count == SGX535_VERTEX_MAX_INSTRUCTIONS)
+    if (p->count == w->instruction_limit)
         return refuse(w, instruction_limit);
     x.output = -1;
     x.uniform = w->uniform;
@@ -387,14 +393,16 @@ static bool clamp_scaled(struct work *w, struct sgx535_vertex_source x,
            binary(w, SGX535_VERTEX_MAX, t, low, &t) &&
            binary(w, SGX535_VERTEX_MIN, t, sa(w->p->one), out);
 }
-/* A < B is clamp(D * 2^126, 0, 1) with D = B - A, A != B the same of |D|; the other comparisons are
- * one minus these. EXACT says that unequal operands differ by at least 2^-126. Otherwise the
- * difference of two normal floats below 2^-102 can be a denormal, which the scale leaves below 1 or
- * the USSE flushes, so D is the larger of B - A and S = B * 2^126 - A * 2^126 (of their absolute
- * values). Below 2^-102 S has the sign of B - A and is at least 2^-23 from zero. Where a scaled
- * operand overflows, B - A decides and S is an infinity of its sign or a NaN, which MAX drops. The
- * products add -0 because the link's fuse() folds a product with a +0 addend into its reader: S
- * must not depend on whether the USSE's MAD rounds the product first. */
+/* A < B is clamp(D * 2^126, 0, 1) with D = B - A, A != B the same of |D|; the other comparisons
+ * (COMPLEMENT) are clamp(1 - D * 2^126, 0, 1), one minus these: true for a NaN D, as two equal
+ * infinities have, which the MIN before the MAX makes. EXACT says that unequal operands differ by
+ * at least 2^-126. Otherwise the difference of two normal floats below 2^-102 can be a denormal,
+ * which the scale leaves below 1 or the USSE flushes, so D is the larger of B - A and S = B * 2^126
+ * - A * 2^126 (of their absolute values). Below 2^-102 S has the sign of B - A and is at least
+ * 2^-23 from zero. Where a scaled operand overflows, B - A decides and S is an infinity of its sign
+ * or a NaN, which MAX drops. The products add -0 because the link's fuse() folds a product with a
+ * +0 addend into its reader: S must not depend on whether the USSE's MAD rounds the product first.
+ */
 static bool step(struct work *w, struct sgx535_vertex_source a, struct sgx535_vertex_source b,
                  bool unequal, bool complement, bool exact, struct sgx535_vertex_source *out)
 {
@@ -414,10 +422,12 @@ static bool step(struct work *w, struct sgx535_vertex_source a, struct sgx535_ve
     }
     if (!exact && !binary(w, SGX535_VERTEX_MAX, d, scaled, &d))
         return false;
-    if (!clamp_scaled(w, d, sa(w->p->zero), out))
-        return false;
-    return !complement ||
-           emit(w, SGX535_VERTEX_MAD, *out, negated(sa(w->p->one)), sa(w->p->one), out);
+    if (!complement)
+        return clamp_scaled(w, d, sa(w->p->zero), out);
+    return constant(w, SGX535_VERTEX_LITERAL, 0x7e800000u, &big) &&
+           emit(w, SGX535_VERTEX_MAD, d, negated(big), sa(w->p->one), &t) &&
+           binary(w, SGX535_VERTEX_MIN, t, sa(w->p->one), &t) &&
+           binary(w, SGX535_VERTEX_MAX, t, sa(w->p->zero), out);
 }
 /* step()'s EXACT: an operand is a constant that is zero or has a biased exponent of 25 or more
  * (2^-102) and is not NaN. */
@@ -649,21 +659,21 @@ static bool uniform_word(const nir_intrinsic_instr *x, uint32_t *offset)
     *offset += (uint32_t)nir_intrinsic_base(x);
     return true;
 }
-static bool integer_word(const struct work *w, uint32_t word)
+/* Whether a uniform load reads integers or Booleans (integers_as_floats). */
+static bool integer_load(const nir_intrinsic_instr *x)
 {
-    for (uint32_t i = 0; i < w->integers; i++)
-        if (w->integer[i] == word)
-            return true;
-    return false;
+    return x->intrinsic == nir_intrinsic_load_uniform &&
+           nir_intrinsic_dest_type(x) == nir_type_int32;
 }
 /* sgx535_nir_uniform_dword for the loop limits. */
 static bool limit_dword(const void *data, const nir_intrinsic_instr *in, uint32_t *dword,
                         bool *integer)
 {
+    (void)data;
     if ((in->intrinsic != nir_intrinsic_load_uniform && in->intrinsic != nir_intrinsic_load_ubo) ||
         !uniform_word(in, dword) || *dword >= MEMORY_BASE)
         return false;
-    *integer = integer_word(data, *dword);
+    *integer = integer_load(in);
     return true;
 }
 static bool spilled(const struct work *w, uint32_t word)
@@ -721,10 +731,12 @@ static bool integer_type(nir_alu_type type)
     nir_alu_type base = nir_alu_type_get_base_type(type);
     return base == nir_type_int || base == nir_type_uint;
 }
-/* Runs before nir_lower_int_to_float turns the offsets' integer constants into floats (a byte
- * offset of 16 would read as 0x41800000). */
-static void uniform_words_in_base(nir_function_impl *impl)
+/* Every uniform read at a constant offset as one with the dword in its base, and a memory word's as
+ * the word itself. Runs before nir_lower_int_to_float turns the offsets' integer constants into
+ * floats (a byte offset of 16 would read as 0x41800000). */
+static void uniform_words_in_base(struct work *w, nir_function_impl *impl)
 {
+    const struct sgx535_vertex_nir_program *p = w->p;
     nir_builder b = nir_builder_create(impl);
     nir_foreach_block(block, impl)
     {
@@ -740,20 +752,41 @@ static void uniform_words_in_base(nir_function_impl *impl)
                 !uniform_word(x, &word))
                 continue;
             b.cursor = nir_before_instr(instr);
+            if (word >= MEMORY_BASE && x->def.bit_size == 32 &&
+                word - MEMORY_BASE + x->def.num_components <= p->memory_words) {
+                nir_const_value value[NIR_MAX_VEC_COMPONENTS] = {0};
+                for (unsigned c = 0; c < x->def.num_components; c++)
+                    value[c].u32 = p->memory[word - MEMORY_BASE + c];
+                nir_def_replace(&x->def, nir_build_imm(&b, x->def.num_components, 32, value));
+                continue;
+            }
             nir_def_replace(&x->def, nir_load_uniform(&b, x->def.num_components, x->def.bit_size,
                                                       nir_imm_int(&b, 0), .base = (int)word));
         }
     }
     nir_progress(true, impl, nir_metadata_control_flow);
 }
-/* Records the CB0 dwords the shader reads as integers, then makes the integer ops and constants
- * float ones. A dword read both ways, or an integer op without a float form, is refused. */
+/* X, an indexed read of UBO 0 whose offset is a float by now, as a read of integers in the uniform
+ * space. */
+static void indexed_integers(nir_builder *b, nir_intrinsic_instr *x)
+{
+    b->cursor = nir_before_instr(&x->instr);
+    nir_def_replace(
+        &x->def, nir_load_uniform(
+                     b, x->def.num_components, 32, nir_fmul_imm(b, x->src[1].ssa, 0.25), .base = 0,
+                     .range = (nir_intrinsic_range_base(x) + nir_intrinsic_range(x)) / 4u,
+                     .dest_type = nir_type_int32));
+}
+/* Marks the uniform reads of integers with the destination type int32 (integer_load), then makes
+ * the integer ops and constants float ones. A read both ways, or an integer op without a float
+ * form, is refused; so is an indexed read of integers, which the copy holds as they are, but in the
+ * last program, which converts them itself. */
 static bool integers_as_floats(struct work *w, nir_shader *s)
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(s);
     BITSET_WORD *float_types, *int_types;
     bool ok = true, sign_bits = false;
-    uniform_words_in_base(impl);
+    uniform_words_in_base(w, impl);
     NIR_PASS(sign_bits, s, nir_shader_alu_pass, sgx535_nir_lower_sign_bits,
              nir_metadata_control_flow, NULL);
     if (sign_bits)
@@ -788,25 +821,22 @@ static bool integers_as_floats(struct work *w, nir_shader *s)
         {
             if (!ok || instr->type != nir_instr_type_intrinsic)
                 continue;
-            const nir_intrinsic_instr *x = nir_instr_as_intrinsic(instr);
-            uint32_t word;
-            if ((x->intrinsic != nir_intrinsic_load_ubo &&
-                 x->intrinsic != nir_intrinsic_load_uniform) ||
+            nir_intrinsic_instr *x = nir_instr_as_intrinsic(instr);
+            const bool ubo = x->intrinsic == nir_intrinsic_load_ubo;
+            instr->pass_flags = 0;
+            if ((!ubo && x->intrinsic != nir_intrinsic_load_uniform) ||
                 !BITSET_TEST(int_types, x->def.index))
                 continue;
-            if (!uniform_word(x, &word)) {
+            if (ubo && (!w->last || x->def.bit_size != 32 || !nir_src_is_const(x->src[0]) ||
+                        nir_src_as_uint(x->src[0]) || nir_intrinsic_align_mul(x) < 4 ||
+                        (nir_intrinsic_align_offset(x) & 3u)))
                 ok = refuse(w, "indirect integer uniform");
-                continue;
-            }
-            if (BITSET_TEST(float_types, x->def.index))
+            else if (BITSET_TEST(float_types, x->def.index))
                 ok = refuse(w, "uniform read as integer and float");
-            for (unsigned c = 0; ok && c < x->def.num_components; c++)
-                if (!integer_word(w, word + c)) {
-                    if (w->integers == SGX535_VERTEX_CONSTANTS)
-                        ok = refuse(w, "constant registers");
-                    else
-                        w->integer[w->integers++] = word + c;
-                }
+            else if (ubo)
+                instr->pass_flags = 1;
+            else
+                nir_intrinsic_set_dest_type(x, nir_type_int32);
         }
     }
     free(float_types);
@@ -814,10 +844,27 @@ static bool integers_as_floats(struct work *w, nir_shader *s)
     if (ok) {
         NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_idiv, nir_metadata_control_flow, NULL);
         NIR_PASS(_, s, nir_lower_int_to_float);
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) nir_foreach_instr_safe(instr, block)
+        {
+            if (instr->type == nir_instr_type_intrinsic && instr->pass_flags)
+                indexed_integers(&b, nir_instr_as_intrinsic(instr));
+        }
+        nir_progress(true, impl, nir_metadata_control_flow);
     }
     return ok;
 }
 
+/* Component C of the vec4 QUAD, which a LOAD4 read, as a float: INTEGER converts it as the upload
+ * converts an SA register's (past 2^24 cut off, not rounded to the nearest). */
+static bool fetched_dword(struct work *w, struct sgx535_vertex_source quad, uint32_t c,
+                          bool integer, struct sgx535_vertex_source *out)
+{
+    if (!unary(w, SGX535_VERTEX_LOAD_LANE, quad, out))
+        return false;
+    w->p->instruction[w->p->count - 1u].condition = (uint8_t)c;
+    return !integer || unary(w, SGX535_VERTEX_UNPACK_OP(SGX535_VERTEX_S32, 0u), *out, out);
+}
 static bool indirect_uniform(struct work *w, const nir_intrinsic_instr *x)
 {
     bool ubo = x->intrinsic == nir_intrinsic_load_ubo;
@@ -862,29 +909,33 @@ static bool indirect_uniform(struct work *w, const nir_intrinsic_instr *x)
         !constant(w, SGX535_VERTEX_CB0_MASK, 0, &mask) ||
         !binary(w, SGX535_VERTEX_LOAD4, offset, mask, &value))
         return false;
-    /* A fetch keeps .skipinv in task-uniform code too, the only witnessed form; no branch condition
-     * reads its value (memory_condition). */
+    /* A fetch keeps .skipinv in task-uniform code too, the only witnessed form: a program whose
+     * branch condition reads its value is refused (memory_condition) or, the last one, branches for
+     * each instance (each_instance). */
     w->p->instruction[w->p->count - 1u].uniform = 0;
-    for (uint32_t c = 0; c < x->def.num_components; c++) {
-        if (!unary(w, SGX535_VERTEX_LOAD_LANE, value, &w->def[x->def.index][c]))
+    for (uint32_t c = 0; c < x->def.num_components; c++)
+        if (!fetched_dword(w, value, c, integer_load(x), &w->def[x->def.index][c]))
             return false;
-        w->p->instruction[w->p->count - 1u].condition = (uint8_t)c;
-    }
     w->defined[x->def.index] = true;
     return true;
 }
 
-/* CB0 dword WORD from the draw's copy, by the block's latest LOAD4 if it is of the same vec4. */
-static bool fetch_word(struct work *w, uint32_t word, struct sgx535_vertex_source *out)
+/* CB0 dword WORD, or from MEMORY_BASE a memory word, from the draw's copy, by the block's latest
+ * LOAD4 if it is of the same vec4. */
+static bool fetch_word(struct work *w, uint32_t word, bool integer,
+                       struct sgx535_vertex_source *out)
 {
     struct sgx535_vertex_nir_program *p = w->p;
+    const bool memory = word >= MEMORY_BASE;
+    if (memory && word - MEMORY_BASE >= p->memory_words)
+        return refuse(w, "memory index");
     for (uint32_t k = 0; k < w->fetched_count; k++)
-        if (w->fetched[k].word == word) {
+        if (w->fetched[k].word == word && w->fetched[k].integer == integer) {
             *out = w->fetched[k].value;
             return true;
         }
     if (w->quad_group != word / 4u) {
-        const uint32_t at = p->memory_words + (word & ~3u);
+        const uint32_t at = (word & ~3u) + (memory ? -MEMORY_BASE : p->memory_words);
         struct sgx535_vertex_source index, mask;
         if (at > UINT16_MAX)
             return refuse(w, "constant index");
@@ -898,27 +949,27 @@ static bool fetch_word(struct work *w, uint32_t word, struct sgx535_vertex_sourc
         p->instruction[p->count - 1u].uniform = 0; /* as indirect_uniform's fetch */
         w->quad_group = word / 4u;
     }
-    if (!unary(w, SGX535_VERTEX_LOAD_LANE, w->quad, out))
+    if (!fetched_dword(w, w->quad, word & 3u, integer, out))
         return false;
-    p->instruction[p->count - 1u].condition = (uint8_t)(word & 3u);
-    if (word + 1u > p->cb0_words)
+    if (!memory && word + 1u > p->cb0_words)
         p->cb0_words = word + 1u;
     if (w->fetched_count < ARRAY_SIZE(w->fetched)) {
         w->fetched[w->fetched_count].word = word;
+        w->fetched[w->fetched_count].integer = integer;
         w->fetched[w->fetched_count++].value = *out;
     }
     return true;
 }
-/* The N dwords from OFFSET: SA registers, or the copy's for the spilled ones. */
+/* The N dwords from OFFSET: SA registers, or the copy's for the spilled ones and memory's. */
 static bool direct_words(struct work *w, const nir_intrinsic_instr *x, uint32_t offset, uint32_t n)
 {
+    const bool integer = integer_load(x);
     for (uint32_t c = 0; c < n; c++) {
         struct sgx535_vertex_source *out = &w->def[x->def.index][c];
         const uint32_t word = offset + c;
-        if (spilled(w, word)
-                ? !fetch_word(w, word, out)
-                : !constant(w, integer_word(w, word) ? SGX535_VERTEX_INTEGER : SGX535_VERTEX_WORD,
-                            word, out))
+        if (word >= MEMORY_BASE || spilled(w, word)
+                ? !fetch_word(w, word, integer, out)
+                : !constant(w, integer ? SGX535_VERTEX_INTEGER : SGX535_VERTEX_WORD, word, out))
             return false;
     }
     return true;
@@ -1067,15 +1118,6 @@ static bool intrinsic(struct work *w, const nir_intrinsic_instr *x)
             if (!constant_offset(&x->src[0], &offset))
                 return indirect_uniform(w, x);
             offset += (uint32_t)nir_intrinsic_base(x);
-            if (offset >= MEMORY_BASE) { /* a memory word at a known index: its value */
-                offset -= MEMORY_BASE;
-                for (uint32_t c = 0; c < n; c++)
-                    if (offset + c >= p->memory_words ||
-                        !constant(w, SGX535_VERTEX_LITERAL, p->memory[offset + c],
-                                  &w->def[x->def.index][c]))
-                        return offset + c < p->memory_words || refuse(w, "memory index");
-                break;
-            }
         }
         if (!direct_words(w, x, offset, n))
             return false;
@@ -1176,6 +1218,26 @@ static bool intrinsic(struct work *w, const nir_intrinsic_instr *x)
     return true;
 }
 
+/* A POW of an ARB vertex program: exp2(log2(x) * y), whose product is a NaN for x = y = 0. With a
+ * finite logarithm of 0 the power is 1 there, and still 0 or infinity for an exponent of more than
+ * 1e-28 either way. Mesa writes LIT and the fixed function's lighting so (lit-zero-power.patch). */
+static bool zero_power(nir_builder *b, nir_alu_instr *power, void *data)
+{
+    nir_alu_instr *product = power->op == nir_op_fexp2 ? nir_src_as_alu(power->src[0].src) : NULL;
+    (void)data;
+    if (!product || product->op != nir_op_fmul)
+        return false;
+    for (unsigned k = 0; k < 2; k++) {
+        nir_alu_instr *log = nir_src_as_alu(product->src[k].src);
+        if (!log || log->op != nir_op_flog2 || nir_src_is_const(product->src[1 - k].src))
+            continue;
+        b->cursor = nir_before_instr(&product->instr);
+        b->fp_math_ctrl = nir_fp_preserve_inf; /* or the maximum may be dropped */
+        nir_src_rewrite(&product->src[k].src, nir_fmax_imm(b, &log->def, -0x1p100));
+        return true;
+    }
+    return false;
+}
 static void optimize(nir_shader *s)
 {
     bool progress;
@@ -1283,7 +1345,7 @@ static bool unit_offsets(nir_shader *s, unsigned units)
     bool progress = false;
     nir_foreach_function_impl(impl, s)
     {
-        nir_tex_instr *found[SGX535_VERTEX_MAX_INSTRUCTIONS];
+        nir_tex_instr *found[SGX535_VERTEX_USUAL_INSTRUCTIONS];
         unsigned count = 0;
         bool changed = false;
         nir_foreach_block(block, impl)
@@ -1295,7 +1357,7 @@ static bool unit_offsets(nir_shader *s, unsigned units)
                 nir_tex_instr *tex = nir_instr_as_tex(instr);
                 if ((nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
                      nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0) &&
-                    count < SGX535_VERTEX_MAX_INSTRUCTIONS)
+                    count < ARRAY_SIZE(found))
                     found[count++] = tex;
             }
         }
@@ -1312,22 +1374,26 @@ static unsigned type_size(const struct glsl_type *type, bool bindless)
     return glsl_count_attribute_slots(type, false);
 }
 
+/* The branch AT leaves the innermost loop. */
+static bool leave(struct work *w, uint32_t at)
+{
+    w->p->instruction[at].target = w->loop->exits;
+    w->loop->exits = (uint16_t)(at + 1u);
+    return true;
+}
 static bool jump(struct work *w, const nir_jump_instr *j)
 {
     uint32_t at;
     struct sgx535_vertex_instruction br = {.opcode = SGX535_VERTEX_BR};
+    if (w->loop && w->loop->capped)
+        return true;
     if (!w->loop || (j->type != nir_jump_break && j->type != nir_jump_continue))
         return refuse(w, "jump");
     if (j->type == nir_jump_continue) {
         br.target = (uint16_t)w->loop->top;
         return place(w, br, NULL);
     }
-    if (w->loop->exit_count == sizeof(w->loop->exit) / sizeof(w->loop->exit[0]))
-        return refuse(w, "loop exits");
-    if (!place(w, br, &at))
-        return false;
-    w->loop->exit[w->loop->exit_count++] = (uint16_t)at;
-    return true;
+    return place(w, br, &at) && leave(w, at);
 }
 /* The SA registers of SAMPLER's three state words, appended together once (OUT: the first; sa0 in a
  * counting attempt). */
@@ -1341,6 +1407,23 @@ static bool texture_words(struct work *w, uint32_t sampler, uint32_t *out)
     *out = word.index >= 2u && p->constant[word.index].kind == SGX535_VERTEX_TEXTURE
                ? word.index - 2u
                : 0;
+    return true;
+}
+
+/* The size of level 0, which only the lowering of a rectangle read asks for: words of the draw. */
+static bool texture_size(struct work *w, const nir_tex_instr *t)
+{
+    const int lod = nir_tex_instr_src_index(t, nir_tex_src_lod);
+    if (t->num_srcs != 1u || lod < 0 || !nir_src_is_const(t->src[lod].src) ||
+        nir_src_as_float(t->src[lod].src) != 0.0 || t->is_array || t->def.num_components > 3u ||
+        t->texture_index >= SGX535_VERTEX_SAMPLERS)
+        return refuse(w, "vertex texture query");
+    for (unsigned c = 0; c < t->def.num_components; c++)
+        if (!constant(w, SGX535_VERTEX_STATE,
+                      SGX535_FS_CONSTANT_TEXSIZE << 16 | t->texture_index << 2 | c,
+                      &w->def[t->def.index][c]))
+            return false;
+    w->defined[t->def.index] = true;
     return true;
 }
 
@@ -1365,6 +1448,7 @@ static bool texture(struct work *w, const nir_tex_instr *t)
     case nir_texop_txf:
         return refuse(w, "vertex texture fetch");
     case nir_texop_txs:
+        return texture_size(w, t);
     case nir_texop_query_levels:
     case nir_texop_texture_samples:
         return refuse(w, "vertex texture query");
@@ -1504,6 +1588,8 @@ static bool read_if(struct work *w, nir_if *nif)
 {
     const nir_def *c = nif->condition.ssa;
     uint32_t skip, past = 0;
+    if (w->loop && w->loop->cap == nif)
+        return true;
     bool otherwise = !nir_cf_list_is_empty_block(&nif->else_list);
     w->uniform = !c->divergent;
     struct sgx535_vertex_source left = w->def[c->index][0], right = sa(w->p->zero);
@@ -1527,13 +1613,8 @@ static bool read_if(struct work *w, nir_if *nif)
     w->uniform = !c->divergent;
     if (!test_branch(w, left, right, condition, predicate, &skip))
         return false;
-    if (thread) {
-        struct loop *loop = w->loop;
-        if (loop->exit_count == sizeof(loop->exit) / sizeof(loop->exit[0]))
-            return refuse(w, "loop exits");
-        loop->exit[loop->exit_count++] = (uint16_t)skip;
-        return true;
-    }
+    if (thread)
+        return leave(w, skip);
     w->depth++;
     if (!read_list(w, &nif->then_list) ||
         (otherwise &&
@@ -1548,11 +1629,63 @@ static bool read_if(struct work *w, nir_if *nif)
     w->depth--;
     return true;
 }
+/* The cap's way out of LOOP, a break behind the phis of its top: a phi behind the loop gets the
+ * value of its first exit as the top finds it, or zero when no round hands that value on. The
+ * condition only stands for the cap's test (read_loop). */
+static void cap_break(nir_function_impl *impl, nir_loop *loop)
+{
+    nir_block *top = nir_loop_first_block(loop),
+              *exit = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+    nir_builder b = nir_builder_at(nir_after_phis(top));
+    nir_if *cap = nir_push_if(&b, nir_undef(&b, 1, 1));
+    nir_foreach_phi(phi, exit)
+    {
+        nir_def *v = NULL;
+        nir_foreach_block_in_cf_node(block, &loop->cf_node) nir_foreach_phi_src(src, phi)
+        {
+            if (!v && src->pred == block)
+                v = at_loop_top(src->src.ssa, loop);
+        }
+        if (!v)
+            v = nir_imm_zero(&b, phi->def.num_components, phi->def.bit_size);
+        nir_phi_src *src = nir_phi_instr_add_src(phi, nir_if_first_then_block(cap), v);
+        list_addtail(&src->src.use_link, &v->uses); /* the phi is in the shader already */
+    }
+    nir_jump(&b, nir_jump_break);
+    nir_pop_if(&b, cap);
+    nir_progress(true, impl, nir_metadata_none);
+}
+/* Code behind a loop reads what every round computes alike from ahead of the loop, and all else
+ * from phis of one component each, as the phis of the loop's top are. Then inner loops first, whose
+ * phis are values of the outer ones. */
+static void cap_breaks(nir_shader *s, nir_function_impl *impl)
+{
+    if (exec_list_is_singular(&impl->body))
+        return;
+    NIR_PASS(_, s, nir_opt_licm, NULL);
+    NIR_PASS(_, s, nir_convert_to_lcssa, false, false);
+    NIR_PASS(_, s, nir_lower_phis_to_scalar, NULL, NULL);
+    NIR_PASS(_, s, nir_opt_copy_prop);
+    NIR_PASS(_, s, nir_opt_constant_folding);
+    NIR_PASS(_, s, nir_opt_cse);
+    NIR_PASS(_, s, nir_opt_dce);
+    nir_foreach_block_reverse_safe(block, impl)
+    {
+        nir_cf_node *parent = block->cf_node.parent;
+        if (parent->type != nir_cf_node_loop ||
+            nir_loop_first_block(nir_cf_node_as_loop(parent)) != block)
+            continue;
+        cap_break(impl, nir_cf_node_as_loop(parent));
+    }
+}
 /* Each round adds one to the program's round count, all instances alike, and the top past the
- * draw's cap leaves (SGX535_VERTEX_LOOP_CAP). */
+ * draw's cap leaves (SGX535_VERTEX_LOOP_CAP) by the block of cap_break(), which stands behind the
+ * loop's code. The block is gone from NIR afterwards, whose loops' rounds are then looked for. */
 static bool read_loop(struct work *w, nir_loop *loop)
 {
-    struct loop l = {.outer = w->loop};
+    struct loop l = {.cap =
+                         nir_cf_node_as_if(nir_cf_node_next(&nir_loop_first_block(loop)->cf_node)),
+                     .outer = w->loop};
     const struct sgx535_vertex_source rounds = register_source(w->rounds);
     struct sgx535_vertex_source cap;
     uint32_t exit;
@@ -1581,12 +1714,19 @@ static bool read_loop(struct work *w, nir_loop *loop)
     if (!l.outer)
         w->loop_instructions += w->p->count - l.top;
     w->depth--;
+    if (ok)
+        land(w, exit);
+    l.capped = true;
+    ok = ok && read_block(w, nir_if_first_then_block(l.cap));
     w->loop = l.outer;
     if (!ok)
         return false;
-    land(w, exit);
-    for (uint32_t k = 0; k < l.exit_count; k++)
-        land(w, l.exit[k]);
+    nir_cf_node_remove(&l.cap->cf_node);
+    while (l.exits) {
+        const uint32_t at = l.exits - 1u;
+        l.exits = w->p->instruction[at].target;
+        land(w, at);
+    }
     return true;
 }
 static bool read_list(struct work *w, struct exec_list *list)
@@ -1645,6 +1785,7 @@ static bool read_vertex(struct work *w, nir_function_impl *impl)
         break;
     }
     ok = ok && read_list(w, &impl->body);
+    nir_progress(true, impl, nir_metadata_none);
     if (ok)
         sgx535_nir_loop_trips(impl, limit_dword, w, &out->trips);
     /* the loop cap's cost per round: every cycle passes a loop's count, so between two counts an
@@ -1701,66 +1842,153 @@ static void tree_optimize(nir_shader *s)
     } while (progress);
 }
 
-_Static_assert(SELECT_ELEMENTS <= SGX535_VERTEX_MAX_INSTRUCTIONS / 2u,
+_Static_assert(SELECT_ELEMENTS <= SGX535_VERTEX_USUAL_INSTRUCTIONS / 2u,
                "an indexed uniform's selects take at most half the program's instructions");
 
-struct condition_words {
-    uint32_t top;
-    BITSET_WORD *word;
-};
-static void condition_word(void *data, const nir_intrinsic_instr *x)
+/* The source X reads a 32-bit literal by whose place may be memory: any but 0.0 and 1.0, which SA
+ * always holds. */
+static bool memory_literal(const nir_alu_src *x, uint32_t *bits)
 {
-    struct condition_words *c = data;
-    uint32_t word;
-    if (x->intrinsic != nir_intrinsic_load_uniform || !uniform_word(x, &word) ||
-        word >= MEMORY_BASE)
-        return;
-    for (uint32_t k = 0; k < x->def.num_components && word + k < c->top; k++)
-        BITSET_SET(c->word, word + k);
+    if (!nir_src_is_const(x->src) || nir_src_bit_size(x->src) != 32)
+        return false;
+    *bits = nir_src_as_const_value(x->src)[0].u32;
+    return *bits && *bits != 0x3f800000u;
+}
+/* The literals the last program may read from memory: up to COUNT, each once, in the order of their
+ * first reads. */
+struct literals {
+    uint32_t bits[SGX535_VERTEX_MAX_MEMORY_WORDS], count;
+};
+static uint32_t literal_index(struct literals *l, uint32_t bits)
+{
+    uint32_t k = 0;
+    while (k < l->count && l->bits[k] != bits)
+        k++;
+    return k;
+}
+/* The spilled of the literals L, a bit each in SPILL from FIRST, become memory words, each read by
+ * a load before its instruction. */
+static void literals_to_memory(struct work *w, nir_function_impl *impl, struct literals *l,
+                               const BITSET_WORD *spill, uint32_t first)
+{
+    struct sgx535_vertex_nir_program *p = w->p;
+    nir_builder b = nir_builder_create(impl);
+    uint32_t *at = calloc(l->count + 1u, sizeof(*at));
+    for (uint32_t k = 0; at && k < l->count; k++)
+        if (BITSET_TEST(spill, first + k) && p->memory_words < SGX535_VERTEX_MAX_MEMORY_WORDS) {
+            at[k] = MEMORY_BASE + p->memory_words;
+            p->memory[p->memory_words++] = l->bits[k];
+        }
+    nir_foreach_block(block, impl) nir_foreach_instr_safe(instr, block)
+    {
+        if (!at || instr->type != nir_instr_type_alu)
+            continue;
+        nir_alu_instr *x = nir_instr_as_alu(instr);
+        for (unsigned i = 0; i < nir_op_infos[x->op].num_inputs; i++) {
+            uint32_t bits, k;
+            if (!memory_literal(&x->src[i], &bits) || (k = literal_index(l, bits)) == l->count ||
+                !at[k])
+                continue;
+            b.cursor = nir_before_instr(instr);
+            nir_src_rewrite(&x->src[i].src,
+                            nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0), .base = (int)at[k],
+                                             .dest_type = nir_type_float32));
+        }
+    }
+    free(at);
+    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
 /* The BUDGET ranking first stay SA registers (sgx535_spill_plan), the others are read from the
- * draw's copy. Dwords read as integers stay SA registers. */
-static bool plan_spill(struct work *w, nir_function_impl *impl)
+ * draw's copy. The candidates are the CB0 dwords read as floats and in the last program also those
+ * read as integers and the literals that only ALU instructions read. A condition's rank first: a
+ * loop's rounds are known by them (nir_loop_trips.h). */
+static bool plan_spill(struct work *w, nir_shader *s)
 {
+    nir_function_impl *impl = nir_shader_get_entrypoint(s);
+    struct literals *literal = calloc(1, sizeof(*literal));
+    BITSET_WORD *reach, *condition = NULL;
     uint32_t top = 0, *reads = NULL;
-    struct condition_words condition = {0};
     bool ok = false;
-    for (unsigned pass = 0; pass < 2u; pass++) {
+    if (w->last) {
+        NIR_PASS(_, s, nir_lower_load_const_to_scalar);
+        NIR_PASS(_, s, nir_opt_copy_prop);
+        NIR_PASS(_, s, nir_opt_dce);
+        nir_index_ssa_defs(impl);
+    }
+    reach = sgx535_nir_condition_reach(impl);
+    for (unsigned pass = 0; literal && reach && pass < 2u; pass++) {
         nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
         {
-            const nir_intrinsic_instr *x;
-            uint32_t word;
+            uint32_t word, k;
+            if (w->last && instr->type == nir_instr_type_alu) {
+                const nir_alu_instr *x = nir_instr_as_alu(instr);
+                for (unsigned i = 0; i < nir_op_infos[x->op].num_inputs; i++) {
+                    if (!memory_literal(&x->src[i], &word))
+                        continue;
+                    k = literal_index(literal, word);
+                    if (pass && k < literal->count)
+                        reads[top + k]++;
+                    else if (!pass && k == literal->count && k < ARRAY_SIZE(literal->bits))
+                        literal->bits[literal->count++] = word;
+                }
+                continue;
+            }
             if (instr->type != nir_instr_type_intrinsic)
                 continue;
-            x = nir_instr_as_intrinsic(instr);
+            const nir_intrinsic_instr *x = nir_instr_as_intrinsic(instr);
             if (x->intrinsic != nir_intrinsic_load_uniform || !uniform_word(x, &word) ||
                 word >= MEMORY_BASE)
                 continue;
             for (uint32_t c = 0; c < x->def.num_components; c++) {
-                if (!pass)
+                if (!pass) {
                     top = MAX2(top, word + c + 1u);
-                else if (!integer_word(w, word + c))
-                    reads[word + c]++;
+                    continue;
+                }
+                reads[word + c] += w->last || !integer_load(x);
+                if (BITSET_TEST(reach, x->def.index))
+                    BITSET_SET(condition, word + c);
             }
         }
         if (!pass) {
-            reads = calloc(top + 1u, sizeof(*reads));
-            if (!reads)
+            reads = calloc(top + literal->count + 1u, sizeof(*reads));
+            condition = BITSET_CALLOC(top + literal->count + 1u);
+            w->spill = BITSET_CALLOC(top + literal->count + 1u);
+            if (!reads || !condition || !w->spill)
                 goto done;
         }
     }
-    w->spill = BITSET_CALLOC(top + 1u);
-    condition.top = top;
-    condition.word = BITSET_CALLOC(top + 1u);
-    if (!w->spill || !condition.word)
+    if (!w->spill)
         goto done;
-    sgx535_nir_condition_sources(impl, condition_word, &condition);
-    ok = sgx535_spill_plan(reads, condition.word, top, w->budget, w->spill);
+    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+    {
+        if (instr->type != nir_instr_type_load_const)
+            continue;
+        const nir_load_const_instr *x = nir_instr_as_load_const(instr);
+        const uint32_t k =
+            x->def.bit_size == 32 ? literal_index(literal, x->value[0].u32) : literal->count;
+        if (k == literal->count)
+            continue;
+        if (BITSET_TEST(reach, x->def.index))
+            BITSET_SET(condition, top + k);
+        nir_foreach_use(use, &x->def) if (nir_src_use_instr(use)->type != nir_instr_type_alu)
+            reads[top + k] = 0;
+    }
+    w->candidates = 0;
+    for (uint32_t k = 0; k < top + literal->count; k++)
+        w->candidates += reads[k] != 0;
+    ok = sgx535_spill_plan(reads, condition, top + literal->count, w->budget, w->spill);
     w->spill_bits = top;
+    if (ok && w->last) {
+        literals_to_memory(w, impl, literal, w->spill, top);
+        NIR_PASS(_, s, nir_opt_dce);
+        nir_index_ssa_defs(impl);
+    }
 done:
+    free(literal);
+    free(reach);
     free(reads);
-    free(condition.word);
+    free(condition);
     return ok;
 }
 
@@ -1780,7 +2008,8 @@ static bool memory_load(const struct work *w, const nir_intrinsic_instr *x)
     return false;
 }
 /* Whether an if's condition reads memory: its fetch skips invalid instances, whose values a
- * task-uniform branch may take. */
+ * task-uniform branch may take. The last program then branches for each instance (each_instance),
+ * every other is refused. */
 static const char memory_condition_refusal[] = "memory word in a branch condition";
 static bool memory_seed(const void *w, const nir_intrinsic_instr *x)
 {
@@ -1802,6 +2031,18 @@ static bool texel_seed(const void *unused, const nir_tex_instr *t)
 static bool texel_condition(nir_function_impl *impl)
 {
     return sgx535_nir_condition_reads_from(impl, NULL, texel_seed, NULL);
+}
+/* Every value and branch as if it differed between the instances, whatever NIR's divergence
+ * analysis says: the program then runs in per-instance mode, where none decides for another. */
+static void each_instance(struct work *w, nir_function_impl *impl)
+{
+    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+    {
+        nir_def *def = nir_instr_def(instr);
+        if (def)
+            def->divergent = true;
+    }
+    w->divergent_loop = true;
 }
 
 /* the inputs each definition is computed from, by SSA index */
@@ -1875,14 +2116,16 @@ enum array_reads {
     ARRAYS_TABLES,     /* the constant tables too */
     ARRAYS_SELECTS,    /* every array */
 };
-/* STRIDES: selects take a loop's stride. LOCAL: the arrays a non-constant index reaches in the
- * scratch area. */
+/* STRIDES: selects take a loop's stride. LOCAL: the arrays in the scratch area.
+ * LAST: every other program was refused, so this one may fill a page. */
 struct attempt {
     enum array_reads arrays;
-    bool strides, local;
+    bool strides, last;
+    enum sgx535_vertex_scratch local;
 };
 /* An attempt's SA table: BUDGET in (work.budget); out, EXCESS constants it lacked room for, WORDS
- * CB0 dwords it asked SA for, and whether it asked for the copy's mask, which a fetch needs. */
+ * of the spill's candidates it asked SA for (CB0 dwords, in the last program also literals), and
+ * whether it asked for the copy's mask, which a fetch needs. */
 struct sa_account {
     uint32_t budget, excess, words;
     bool mask;
@@ -1895,13 +2138,16 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     struct work w = {.p = out,
                      .reused = generic_registers,
                      .register_limit = generic_registers ? SGX535_VERTEX_REGISTERS : 16u,
-                     .budget = account->budget};
+                     .instruction_limit = attempt.last ? SGX535_VERTEX_MAX_INSTRUCTIONS
+                                                       : SGX535_VERTEX_USUAL_INSTRUCTIONS,
+                     .budget = account->budget,
+                     .last = attempt.last};
     nir_function_impl *impl;
     nir_shader *s;
     bool ok;
     if (!source || !out || source->info.stage != MESA_SHADER_VERTEX)
         return SGX535_VERTEX_INVALID;
-    memset(out, 0, sizeof(*out));
+    memset(out, 0, offsetof(struct sgx535_vertex_nir_program, instruction));
     /* The MTE maps every position through the viewport, so a window-space one
      * (TGSI_PROPERTY_VS_WINDOW_SPACE_POSITION) goes to the draw module. */
     if (source->info.vs.window_space_position) {
@@ -1918,19 +2164,21 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
              nir_var_shader_out);
     NIR_PASS(_, s, nir_lower_global_vars_to_local);
     NIR_PASS(_, s, nir_lower_vars_to_ssa);
-    /* The copy holds raw bits, so indexed uniforms read as integers become selects. */
     if (attempt.arrays < ARRAYS_TABLES)
         NIR_PASS(_, s, arrays_to_memory, out->memory, &out->memory_words,
-                 SGX535_VERTEX_MAX_MEMORY_WORDS, 1, NULL);
+                 SGX535_VERTEX_MAX_MEMORY_WORDS, 1, NULL, attempt.last);
     bool trees = false;
-    NIR_PASS(trees, s, uniform_selects,
-             attempt.arrays == ARRAYS_SELECTS ? READS_ALL : READS_INTEGER, attempt.strides,
-             &out->unused_strides);
-    /* Only arrays the trees could not hold bring a program here, so no array to move is a
+    /* The copy holds raw bits, so indexed uniforms read as integers become selects, but in the last
+     * program, which converts them. */
+    if (!attempt.last)
+        NIR_PASS(trees, s, uniform_selects,
+                 attempt.arrays == ARRAYS_SELECTS ? READS_ALL : READS_INTEGER, attempt.strides,
+                 &out->unused_strides);
+    /* A program with scratch is only for arrays that can go there, so no array to move is a
      * refusal. */
     if (attempt.local) {
         unsigned words = 0;
-        NIR_PASS(_, s, arrays_to_local, &words);
+        NIR_PASS(_, s, arrays_to_local, &words, attempt.local == SGX535_VERTEX_SCRATCH_ALL);
         if (!words || !sgx535_use_local_stride_in_range(4u * words)) {
             out->refusal = words ? "scratch stride" : "no array for scratch";
             ralloc_free(s);
@@ -1956,6 +2204,8 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     NIR_PASS(_, s, nir_lower_flrp, 32, false);
     NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
     optimize(s);
+    if (s->info.use_legacy_math_rules) /* an ARB program */
+        NIR_PASS(_, s, nir_shader_alu_pass, zero_power, nir_metadata_control_flow, NULL);
     /* A sampler array still indexed at run time after unrolling; before its integers become
      * floats. */
     {
@@ -1981,23 +2231,21 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     }
     optimize(s);
     impl = nir_shader_get_entrypoint(s);
+    cap_breaks(s, impl);
     nir_index_ssa_defs(impl);
     output_inputs(impl, out);
-    if (w.budget != UINT32_MAX && !plan_spill(&w, impl)) {
+    if (w.budget != UINT32_MAX && !plan_spill(&w, s)) {
         free(w.spill);
         out->refusal = "memory";
         ralloc_free(s);
         return SGX535_VERTEX_UNSUPPORTED;
     }
-    if (memory_condition(&w, impl)) {
+    const char *condition = memory_condition(&w, impl) ? memory_condition_refusal
+                            : texel_condition(impl)    ? texel_condition_refusal
+                                                       : NULL;
+    if (condition && !attempt.last) {
         free(w.spill);
-        out->refusal = memory_condition_refusal;
-        ralloc_free(s);
-        return SGX535_VERTEX_UNSUPPORTED;
-    }
-    if (texel_condition(impl)) {
-        free(w.spill);
-        out->refusal = texel_condition_refusal;
+        out->refusal = condition;
         ralloc_free(s);
         return SGX535_VERTEX_UNSUPPORTED;
     }
@@ -2005,6 +2253,8 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     w.branching = !exec_list_is_singular(&impl->body);
     nir_divergence_analysis(s);
     w.divergent_loop = divergent_loop(impl);
+    if (condition)
+        each_instance(&w, impl);
     if (w.branching)
         NIR_PASS(_, s, nir_convert_from_ssa, true, true);
     ok = read_vertex(&w, impl);
@@ -2013,16 +2263,12 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     ralloc_free(s);
     free(w.spill);
     account->excess = w.excess;
-    account->words = 0;
+    account->words = MIN2(w.candidates, w.budget);
     account->mask = false;
-    for (uint32_t k = 0; k < out->constant_count; k++) {
-        account->words += out->constant[k].kind == SGX535_VERTEX_WORD;
+    for (uint32_t k = 0; k < out->constant_count; k++)
         account->mask |= out->constant[k].kind == SGX535_VERTEX_CB0_MASK;
-    }
-    for (uint32_t k = 0; k < w.excess; k++) {
-        account->words += w.over[k].kind == SGX535_VERTEX_WORD;
+    for (uint32_t k = 0; k < w.excess; k++)
         account->mask |= w.over[k].kind == SGX535_VERTEX_CB0_MASK;
-    }
     return ok ? SGX535_VERTEX_OK : SGX535_VERTEX_UNSUPPORTED;
 }
 
@@ -2032,9 +2278,10 @@ static bool constants_refused(enum sgx535_vertex_status status,
     return status == SGX535_VERTEX_UNSUPPORTED && out->refusal &&
            !strcmp(out->refusal, constant_refusal);
 }
-/* When SA lacks room for the constants, further attempts read CB0 float dwords from the draw's
- * copy: one counts the constants past the table, then one keeps the dwords that fit. The count
- * includes the mask a spill adds; a repeat settles any difference. */
+/* When SA lacks room for the constants, further attempts read CB0 float dwords, in the last program
+ * also integer dwords and literals, from the draw's copy: one counts the constants past the table,
+ * then one keeps the candidates that fit. The count includes the mask a spill adds; a repeat
+ * settles any difference. */
 static enum sgx535_vertex_status vertex_spill(const struct nir_shader *source,
                                               struct sgx535_vertex_nir_program *out,
                                               bool generic_registers, struct attempt attempt)
@@ -2050,7 +2297,7 @@ static enum sgx535_vertex_status vertex_spill(const struct nir_shader *source,
             account.excess + (account.budget == COUNTING && !account.mask ? 1u : 0u);
         if (!constants_refused(status, out) || !account.excess || account.words < lacking)
             break;
-        account.budget = account.words - lacking;
+        account.budget = MIN2(account.words - lacking, SGX535_VERTEX_CONSTANTS);
     }
     return status;
 }
@@ -2068,9 +2315,10 @@ static enum sgx535_vertex_status retry_registers(enum sgx535_vertex_status statu
 }
 
 static enum sgx535_vertex_status vertex_attempts(const struct nir_shader *source,
-                                                 struct sgx535_vertex_nir_program *out, bool local)
+                                                 struct sgx535_vertex_nir_program *out,
+                                                 enum sgx535_vertex_scratch local)
 {
-    struct attempt attempt = {ARRAYS_FETCHED, false, local};
+    struct attempt attempt = {ARRAYS_FETCHED, false, false, local};
     enum sgx535_vertex_status status = vertex_spill(source, out, false, attempt);
     /* a branch reads a memory word: the arrays become selects */
     const bool all_selects =
@@ -2085,38 +2333,46 @@ static enum sgx535_vertex_status vertex_attempts(const struct nir_shader *source
     return status;
 }
 
-/* The only thing scratch is for; arrays_to_local looks further. */
-static bool has_f32_array(const struct nir_shader *source)
+static bool scratch_adds(const struct glsl_type *type, enum sgx535_vertex_scratch scratch)
+{
+    return scratch == SGX535_VERTEX_SCRATCH_F32 ? indexable_f32(type)
+                                                : indexable(type) && !indexable_f32(type);
+}
+/* Whether SCRATCH is for more than what the kind before it takes; arrays_to_local looks further. */
+static bool has_array(const struct nir_shader *source, enum sgx535_vertex_scratch scratch)
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(source);
-    nir_foreach_function_temp_variable(var, impl) if (indexable_f32(var->type)) return true;
-    nir_foreach_variable_with_modes(var, (nir_shader *)source,
-                                    nir_var_shader_temp) if (indexable_f32(var->type)) return true;
+    nir_foreach_function_temp_variable(var, impl) if (scratch_adds(var->type, scratch)) return true;
+    nir_foreach_variable_with_modes(
+        var, (nir_shader *)source,
+        nir_var_shader_temp) if (scratch_adds(var->type, scratch)) return true;
     return false;
 }
 enum sgx535_vertex_status sgx535_nir_vertex_ir_scratch(const struct nir_shader *source,
+                                                       enum sgx535_vertex_scratch arrays,
                                                        struct sgx535_vertex_nir_program *out)
 {
-    if (source && out && source->info.stage == MESA_SHADER_VERTEX && !has_f32_array(source)) {
-        memset(out, 0, sizeof(*out));
+    if (source && out && source->info.stage == MESA_SHADER_VERTEX && !has_array(source, arrays)) {
+        memset(out, 0, offsetof(struct sgx535_vertex_nir_program, instruction));
         out->refusal = "no array for scratch";
         return SGX535_VERTEX_UNSUPPORTED;
     }
-    return vertex_attempts(source, out, true);
+    return vertex_attempts(source, out, arrays);
 }
 
 enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *source,
                                                struct sgx535_vertex_nir_program *out)
 {
-    enum sgx535_vertex_status status = vertex_attempts(source, out, false);
+    enum sgx535_vertex_status status = vertex_attempts(source, out, SGX535_VERTEX_SCRATCH_NONE);
     struct sgx535_vertex_nir_program *scratch;
     if (status != SGX535_VERTEX_UNSUPPORTED)
         return status;
-    /* The trees were refused: the arrays a non-constant index reaches in the instance's
+    /* The trees were refused: the F32 arrays a non-constant index reaches in the instance's
      * scratch area. The trees' refusal stays unless this one is kept. */
     scratch = malloc(sizeof(*scratch));
-    if (scratch && sgx535_nir_vertex_ir_scratch(source, scratch) == SGX535_VERTEX_OK) {
-        *out = *scratch;
+    if (scratch && sgx535_nir_vertex_ir_scratch(source, SGX535_VERTEX_SCRATCH_F32, scratch) ==
+                       SGX535_VERTEX_OK) {
+        memcpy(out, scratch, sgx535_vertex_nir_bytes(scratch));
         status = SGX535_VERTEX_OK;
     }
     free(scratch);
@@ -2153,8 +2409,8 @@ sgx535_nir_vertex_ir_shorter(const struct nir_shader *source,
                              const struct sgx535_vertex_nir_program *first, bool scratch,
                              enum sgx535_vertex_step step, struct sgx535_vertex_nir_program *out)
 {
-    struct attempt attempt = {first->all_selects ? ARRAYS_CONDITIONS : ARRAYS_FETCHED, true,
-                              scratch};
+    struct attempt attempt = {first->all_selects ? ARRAYS_CONDITIONS : ARRAYS_FETCHED, true, false,
+                              scratch ? SGX535_VERTEX_SCRATCH_F32 : SGX535_VERTEX_SCRATCH_NONE};
     enum sgx535_vertex_status status;
     if (!first->all_selects && !first->unused_strides)
         return SGX535_VERTEX_UNSUPPORTED;
@@ -2169,4 +2425,12 @@ sgx535_nir_vertex_ir_shorter(const struct nir_shader *source,
         out->tables_unlinked = unlinked;
     }
     return status;
+}
+
+enum sgx535_vertex_status sgx535_nir_vertex_ir_last(const struct nir_shader *source,
+                                                    enum sgx535_vertex_scratch scratch,
+                                                    struct sgx535_vertex_nir_program *out)
+{
+    const struct attempt attempt = {ARRAYS_FETCHED, true, true, scratch};
+    return retry_registers(vertex_spill(source, out, false, attempt), source, out, attempt);
 }

@@ -77,8 +77,8 @@ int __wrap_poulsback_vertex_shader_position_input(const struct poulsback_vertex_
 static uint32_t wrap_colour; /* the inputs the wrapped program's vertex colours read */
 /* the mock depths' write count: the bare pipe_resource mocks have no driver fields */
 static uint32_t wrap_depth_writes;
-uint32_t *__wrap_poulsback_resource_wide_depth_writes(struct pipe_resource *r);
-uint32_t *__wrap_poulsback_resource_wide_depth_writes(struct pipe_resource *r)
+uint32_t *__wrap_poulsback_resource_depth_writes(struct pipe_resource *r);
+uint32_t *__wrap_poulsback_resource_depth_writes(struct pipe_resource *r)
 {
     (void)r;
     return &wrap_depth_writes;
@@ -169,10 +169,11 @@ static void rejected(struct poulsback_context *c, struct pipe_framebuffer_state 
 /* GL_FRONT_AND_BACK on a double-buffered drawable draws once per target, the first
  * alone counting for the occlusion query. A stencil test that cannot change stencil (KEEP for
  * every operation, or a zero write mask, on each enabled face) reads the same values on both
- * targets: it is drawn into both. A stencil or depth write is refused before either target. */
+ * targets; a stencil or depth write has nothing to write here, without a depth buffer: each is
+ * drawn into both (test_front_and_back.c has the writes). */
 static void fanout_draw(struct poulsback_context *c, struct pipe_resource *front,
                         struct pipe_resource *back, const struct pipe_stencil_state face[2],
-                        bool depth_write, bool both)
+                        bool depth_write)
 {
     const struct pipe_depth_stencil_alpha_state dsa = {.depth_enabled = depth_write,
                                                        .depth_writemask = depth_write,
@@ -189,14 +190,10 @@ static void fanout_draw(struct poulsback_context *c, struct pipe_resource *front
     drawing = NULL;
     assert(!c->error && !c->query_paused && c->fanout.nr_cbufs == 2 &&
            c->fb.cbufs[0].texture == front);
-    if (both)
-        assert(skips == 2 && skipped[0].target == front && !skipped[0].paused &&
-               skipped[1].target == back && skipped[1].paused &&
-               !strcmp(skipped[0].why, "a program or state object is missing") &&
-               !strcmp(skipped[1].why, "a program or state object is missing"));
-    else
-        assert(skips == 1 && skipped[0].target == front && !skipped[0].paused &&
-               !strcmp(skipped[0].why, "a depth or stencil write into two colour targets"));
+    assert(skips == 2 && skipped[0].target == front && !skipped[0].paused &&
+           skipped[1].target == back && skipped[1].paused &&
+           !strcmp(skipped[0].why, "a program or state object is missing") &&
+           !strcmp(skipped[1].why, "a program or state object is missing"));
     c->base.bind_depth_stencil_alpha_state(&c->base, NULL);
     c->base.delete_depth_stencil_alpha_state(&c->base, state);
     assert(!c->error);
@@ -217,18 +214,18 @@ static void read_only_stencil(struct poulsback_context *c, struct pipe_resource 
     unmasked.writemask = 0;
     write.zpass_op = PIPE_STENCIL_OP_REPLACE;
     /* read-only: one-sided KEEP, a zero write mask, two-sided KEEP and zero mask */
-    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){keep, off}, false, true);
-    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){unmasked, off}, false, true);
-    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){keep, unmasked}, false, true);
-    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){off, off}, false, true);
-    /* the controls: a writable face (front or back alone), a depth write */
-    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){write, off}, false, false);
-    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){keep, write}, false, false);
+    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){keep, off}, false);
+    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){unmasked, off}, false);
+    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){keep, unmasked}, false);
+    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){off, off}, false);
+    /* a writable face (front or back alone), a depth write */
+    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){write, off}, false);
+    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){keep, write}, false);
     write.writemask = 0x01;
     write.zpass_op = PIPE_STENCIL_OP_KEEP;
     write.zfail_op = PIPE_STENCIL_OP_INVERT;
-    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){write, keep}, false, false);
-    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){keep, off}, true, false);
+    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){write, keep}, false);
+    fanout_draw(c, front, back, (struct pipe_stencil_state[2]){keep, off}, true);
 }
 /* Each target's replay of a GL_FRONT_AND_BACK draw binds that target alone with st's blend state
  * of the two-buffer draw. st makes it independent once glColorMask was called: with one draw buffer
@@ -352,6 +349,20 @@ static void wide_targets(struct pipe_screen *screen)
            !strcmp(skipped[0].why, "a program or state object is missing") &&
            !strcmp(skipped[1].why, "a program or state object is missing") &&
            skipped[0].target == c->wide.stage && skipped[1].target == c->wide.stage);
+    /* a wide window's depth has no copy: a draw that writes it is refused before either target */
+    static struct state depth = {.kind = DEPTH,
+                                 .u.depth = {.depth_enabled = 1, .depth_writemask = 1}};
+    struct pipe_resource zs = {.screen = screen};
+    c->fanout.zsbuf.texture = &zs;
+    c->bound[DEPTH] = &depth;
+    skips = 0;
+    drawing = c;
+    draw(&c->base, &info, 0, NULL, &one, 1);
+    drawing = NULL;
+    assert(!c->error && skips == 1 &&
+           !strcmp(skipped[0].why, "a depth or stencil write into two colour targets"));
+    c->bound[DEPTH] = NULL;
+    c->fanout.zsbuf.texture = NULL;
     destroy(&c->base);
     pipe_resource_reference(&front, NULL);
     pipe_resource_reference(&back, NULL);
@@ -550,7 +561,7 @@ static void wide_dispatch(struct pipe_screen *screen)
     assert(skips == 1 && !strcmp(skipped[0].why, "a program or state object is missing") &&
            c->wide.view.x == 0);
     /* a viewport at 2000..4048 hangs past the window's edge: clipped there its reach holds at the
-     * last origin, 1792; drawn (its vertices past 3840 clamp, as documented), not refused */
+     * last origin, 1792; drawn, not refused */
     c->viewport = c->wide.viewport =
         (struct pipe_viewport_state){.scale = {1024, 540, 1}, .translate = {3024, 540, 0}};
     skips = 0;

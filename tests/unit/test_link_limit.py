@@ -27,7 +27,7 @@ CONSTRUCTS = {
         "flat and smooth reads of one varying", "gradients of a rectangle texture",
         "indexed uniform in a branch condition",
         "indexed uniform in a per-pixel loop",
-        "indexed uniform range", "indexed uniform: integer", "input form", "instruction type",
+        "indexed uniform of two types", "indexed uniform range", "input form", "instruction type",
         "integer %s", "interpolation qualifier",
         "loop with a per-pixel exit (not yet qualified on the device)",
         "no array for scratch", "noperspective",
@@ -38,12 +38,11 @@ CONSTRUCTS = {
         "no reason from the compiler", "value not translated", "vector ALU",
     },
     "vertex": {
-        "a texel in a branch condition", "bit size", "constant index", "constant size",
-        "control flow", "indirect integer uniform", "indirect uniform offset", "input",
-        "instruction type", "integer control operand", "jump", "loop continue construct",
-        "loop exits", "memory index", "memory word in a branch condition", "no array for scratch",
-        "output", "output component", "position not written", "register", "scratch access",
-        "scratch stride", "shader", "source", "uniform buffer", "uniform offset",
+        "bit size", "constant index", "constant size", "control flow", "indirect integer uniform",
+        "indirect uniform offset", "input", "instruction type", "integer control operand", "jump",
+        "loop continue construct", "memory index", "no array for scratch", "output",
+        "output component", "position not written", "register", "scratch access", "scratch stride",
+        "source", "uniform buffer", "uniform offset",
         "uniform read as integer and float", "uniform size", "vector dot product",
         "vector operation", "vertex texture dimension", "vertex texture fetch",
         "vertex texture form", "vertex texture gather", "vertex texture gradients",
@@ -92,14 +91,14 @@ def emitted():
     fs = read("src/compiler/fs_nir.c")
     fragment = reasons(fs, statics(fs), r"\*reason|out->reason")
     pf = read("src/gallium/mesa/poulsback/poulsback_fragment.c")
-    for name in ("slots", "poulsback_fragment_create"):
+    for name in ("slots", "create_with"):
         text = body(pf, name)
         fragment |= reasons(text, {}, r"\*refusal") | set(re.findall(r'return "([^"]*)";', text))
     va = read("src/compiler/vertex_nir_adapter.c")
     vertex = reasons(va, statics(va), r"out->refusal")
     pv = read("src/gallium/mesa/poulsback/poulsback_vertex.c")
-    for name in ("poulsback_vertex_shader_create", "poulsback_vertex_shader_trial"):
-        vertex |= reasons(body(pv, name), {}, r"\*refusal|\breason")
+    for name in ("last_program", "poulsback_vertex_shader_create", "poulsback_vertex_shader_trial"):
+        vertex |= reasons(body(pv, name), statics(pv), r"\*refusal|\breason")
     return {"fragment": fragment, "vertex": vertex}
 
 

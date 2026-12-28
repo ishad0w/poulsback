@@ -413,13 +413,10 @@ static void layouts(void)
           !poulsback_texture_filters(&l));
     t.bind |= PIPE_BIND_RENDER_TARGET;
     CHECK(!poulsback_texture_layout(&t, &l));
-    /* a chain's levels each their own rows; an NPOT cube's chain stays refused (one level is
-     * encoded_cube's) */
+    /* a chain's levels each their own rows (a cube's: encoded_cube) */
     t = sampled(PIPE_FORMAT_DXT1_SRGB, PIPE_TEXTURE_2D, 257, 277, 1, 8);
     CHECK(poulsback_texture_layout(&t, &l) && l.levels == 9 && l.level_pitch[0] == 288u * 4u &&
           l.encoded_offset[1] == l.encoded_offset[0] + 65u * 70u * 8u);
-    t = sampled(PIPE_FORMAT_DXT1_RGB, PIPE_TEXTURE_CUBE, 12, 12, 1, 2);
-    CHECK(!poulsback_texture_layout(&t, &l));
     t = sampled(PIPE_FORMAT_DXT1_RGBA, PIPE_TEXTURE_2D, 32, 32, 1, 0);
     t.bind |= PIPE_BIND_RENDER_TARGET;
     CHECK(!poulsback_texture_layout(&t, &l));
@@ -763,49 +760,58 @@ static void padded_cube(void)
     free(storage);
 }
 
-/* A one-level DXT5 cube with a side not a power of two (12 x 12), advertised with NPOT textures:
- * it has a layout, the padded RGBA8 cube its blocks are decoded into; each face's blocks are its
- * own (written as faces 1 and 2 together, read back face by face), and each face's decoded texels
- * stay in its logical corner. */
-static void encoded_cube(void)
+/* A DXT5 cube with a side not a power of two (12 x 12), of one level and mipmapped, advertised with
+ * NPOT textures: it has a layout, the padded RGBA8 cube its blocks are decoded into; each level of
+ * each face has its own blocks (written as faces 1 and 2 together, read back face by face after all
+ * writes), and their decoded texels lie in the face's logical corner. */
+static void encoded_cube(unsigned last_level)
 {
-    struct pipe_resource t = sampled(PIPE_FORMAT_DXT5_RGBA, PIPE_TEXTURE_CUBE, 12, 12, 1, 0);
+    struct pipe_resource t =
+        sampled(PIPE_FORMAT_DXT5_RGBA, PIPE_TEXTURE_CUBE, 12, 12, 1, last_level);
     struct sgx535_texture_layout l;
     struct poulsback_resource_view view;
-    uint8_t blocks[2][9 * 16], *storage, *copy;
+    uint8_t blocks[4][2 * 9 * 16], texels[12 * 12 * 4], *storage, *copy;
     unsigned stride;
     uintptr_t layer;
     CHECK(poulsback_texture_layout(&t, &l) && l.type == SGX535_TEXTYPE_CEM && l.width == 16u &&
           l.logical_width == 12u && l.encoded == SGX535_TEXEL_DXT5);
     storage = malloc(l.size);
-    CHECK(storage);
+    CHECK(storage && last_level < 4u);
     memset(storage, 0, l.size);
-    for (unsigned f = 0; f < 2u; f++)
-        for (unsigned i = 0; i < sizeof(blocks[f]); i++)
-            blocks[f][i] = random_byte();
-    CHECK(poulsback_texture_write(&l, storage, 0, BOX(0, 0, 1, 12, 12, 2), blocks, 48,
-                                  sizeof(blocks[0])));
-    for (unsigned f = 0; f < 2u; f++) {
-        copy = poulsback_texture_staging(&l, storage, 0, BOX(0, 0, 1u + f, 12, 12, 1), true,
-                                         &stride, &layer, NULL, 0);
-        CHECK(copy && stride == 48 && !memcmp(copy, blocks[f], sizeof(blocks[f])));
-        free(copy);
+    for (unsigned level = 0; level <= last_level; level++) {
+        const unsigned side = 12u >> level, row = (side + 3u) / 4u * 16u, face = row * row / 16u;
+        for (unsigned i = 0; i < 2u * face; i++)
+            blocks[level][i] = random_byte();
+        CHECK(poulsback_texture_write(&l, storage, level, BOX(0, 0, 1, side, side, 2),
+                                      blocks[level], row, face));
     }
-    CHECK(!poulsback_texture_write(&l, storage, 0, BOX(0, 0, 5, 12, 12, 2), blocks, 48,
-                                   sizeof(blocks[0])));
-    /* the decoded texels: face 1's 12 x 12 corner written, its padding not */
-    const struct pipe_box corner = box(0, 0, 1, 12, 12, 1);
     struct sgx535_texture_layout rgba = l;
     rgba.encoded = SGX535_TEXEL_NONE;
-    copy = poulsback_texture_staging(&rgba, storage, 0, &corner, true, &stride, &layer, NULL, 0);
-    unsigned opaque = 0;
-    for (unsigned i = 0; copy && i < 12u * 12u; i++)
-        opaque += copy[4u * i + 3u] != 0 || copy[4u * i] != 0;
-    CHECK(copy && opaque);
-    free(copy);
-    /* a padded cube's face has its view (a DXT format is no render target: place_of refuses it) */
-    CHECK(!poulsback_texture_view(&l, NULL, t.format, l.size, 0, 0, &view) && view.width == 12u &&
-          view.level_width == 16u);
+    for (unsigned level = 0; level <= last_level; level++) {
+        const unsigned side = 12u >> level, row = (side + 3u) / 4u * 16u, face = row * row / 16u;
+        for (unsigned f = 0; f < 2u; f++) {
+            const uint8_t *own = blocks[level] + f * face;
+            copy = poulsback_texture_staging(&l, storage, level, BOX(0, 0, 1u + f, side, side, 1),
+                                             true, &stride, &layer, NULL, 0);
+            CHECK(copy && stride == row && !memcmp(copy, own, face));
+            free(copy);
+            /* whole blocks: ROW bytes of them are a row of texels, too */
+            util_format_unpack_rgba_8unorm_rect(PIPE_FORMAT_DXT5_RGBA, texels, row, own, row,
+                                                row / 4u, row / 4u);
+            copy =
+                poulsback_texture_staging(&rgba, storage, level, BOX(0, 0, 1u + f, side, side, 1),
+                                          true, &stride, &layer, NULL, 0);
+            CHECK(copy && stride == side * 4u);
+            for (unsigned y = 0; y < side; y++)
+                CHECK(!memcmp(copy + y * stride, texels + y * row, stride));
+            free(copy);
+        }
+        /* a padded cube's face has its view (a DXT format is no render target: place_of refuses
+         * it) */
+        CHECK(!poulsback_texture_view(&l, NULL, t.format, l.size, level, 0, &view) &&
+              view.width == side && view.level_width == 16u >> level);
+    }
+    CHECK(!poulsback_texture_write(&l, storage, 0, BOX(0, 0, 5, 12, 12, 2), blocks[0], 48, 144));
     free(storage);
 }
 
@@ -1222,7 +1228,8 @@ int main(int argc, char **argv)
     depth_mipmap();
     own_rows();
     padded_cube();
-    encoded_cube();
+    encoded_cube(0);
+    encoded_cube(3);
     mipmap(texture(PIPE_TEXTURE_2D, 16, 8, 1, 4), 0, 4, 0, 0);
     mipmap(texture(PIPE_TEXTURE_2D, 32, 32, 1, 5), 2, 5, 0, 0);
     mipmap(texture(PIPE_TEXTURE_CUBE, 8, 8, 1, 3), 0, 3, 3, 3);

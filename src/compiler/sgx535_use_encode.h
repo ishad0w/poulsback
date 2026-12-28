@@ -45,6 +45,7 @@ enum sgx535_use_opcode {
     SGX535_USE_FDSY,
     SGX535_USE_FDP,        /* sum over repeat of src1[i] * src2[i] */
     SGX535_USE_MOV,        /* src1 */
+    SGX535_USE_MOVC,       /* F32 src0 meets test (LT, GE, EQ or NE) against 0 ? src1 : src2 */
     SGX535_USE_LIMM,       /* immediate, dst r or o */
     SGX535_USE_TEST,       /* alu(src1, src2) tested into p[pdst] */
     SGX535_USE_PCKU8F32,   /* bytes of mask from src1, src2 (F32 -> U8) */
@@ -103,7 +104,7 @@ struct sgx535_use_instruction {
     uint8_t lane1, lane2;
     struct sgx535_use_operand dst, src[3];
     uint32_t immediate; /* LIMM data; BR/BA target */
-    /* TEST */
+    /* TEST; MOVC's test */
     uint8_t test, alu, pdst, writeback;
     /* SMP: cdim 0-2 (u, uv, uvs), lodm 0-3 (none, bias, replace, gradients) */
     uint8_t cdim, lodm, drc;
@@ -157,9 +158,11 @@ struct sgx535_use_local {
     uint8_t constant;               /* SA word: stride << 16 | the dword's byte offset */
     struct sgx535_use_operand base; /* a temporary or SA word */
 };
-/* Two instructions at WORDS. A load's wdf, and the idf and wdf between a store and a later load,
- * are the caller's. */
-enum sgx535_use_status sgx535_use_local(uint32_t *words, const struct sgx535_use_local *);
+/* Two instructions at WORDS, with .skipinv if SKIPINV, which index and base have to match: an
+ * access without it takes both in the quad's invalid instances too. A load's wdf, and the idf and
+ * wdf between a store and a later load, are the caller's. */
+enum sgx535_use_status sgx535_use_local(uint32_t *words, const struct sgx535_use_local *,
+                                        bool skipinv);
 
 /* One instruction at WORDS, `stad.skipinv.bpcache [saBASE, #0], rDATA`: the dword in temporary DATA
  * to the address in SA word BASE, the same for every instance. Hypothesis: that such stores land
@@ -190,13 +193,11 @@ static inline uint32_t sgx535_use_local_area_bytes(uint32_t stride)
         dwords <<= 1;
     return (2u * SGX535_USE_LOCAL_PIPE_INSTANCES - 1u) * stride + 4u * (dwords + 3u) + 16u;
 }
-/* Three instructions at WORDS: temporary DST = SA word BASE + SCALE (at most 65535) x the USE pipe
- * number. */
+/* Three instructions at WORDS, with .skipinv if SKIPINV: temporary DST = SA word BASE + SCALE (at
+ * most 65535) x the USE pipe number. */
 enum sgx535_use_status sgx535_use_pipe_base(uint32_t *words, uint32_t dst, uint32_t scale_temp,
-                                            uint32_t pipe_temp, uint32_t base, uint32_t scale);
-/* Whether the instruction at W is a TEST into p0. Of what a program's body runs only TEST writes a
- * predicate. */
-bool sgx535_use_tests_p0(const uint32_t w[2]);
+                                            uint32_t pipe_temp, uint32_t base, uint32_t scale,
+                                            bool skipinv);
 /* IN encoded after the *COUNT instructions of WORDS; SGX535_USE_ERR_RANGE when CAPACITY is
  * reached. */
 enum sgx535_use_status sgx535_use_append(uint32_t *words, uint32_t *count, uint32_t capacity,

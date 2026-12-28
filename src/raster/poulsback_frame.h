@@ -280,7 +280,7 @@ struct poulsback_frame_gpu_element {
  * The writer sends the draw's pixel state in a TA state record after the group's, so the uniforms
  * are the draw's data, not its group's. */
 #define POULSBACK_FRAME_FRAGMENT_ITERATIONS SGX535_PIXEL_PDS_MAX_ITERATIONS
-#define POULSBACK_FRAME_FRAGMENT_TEXTURES 8u
+#define POULSBACK_FRAME_FRAGMENT_TEXTURES 16u /* GL reports 8 (poulsback_screen.c) */
 #define POULSBACK_FRAME_TCS 10u
 struct poulsback_frame_fragment {
     uint64_t id; /* nonzero, unique per program for the writer's life, apart from the vertex ids */

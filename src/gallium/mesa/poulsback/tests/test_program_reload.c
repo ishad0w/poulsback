@@ -3,7 +3,7 @@
 
 /* Program objects through a real GL context of the locked Mesa on the product's screen, over the
  * capability table's kernel (test_captable_kernel.c): one ARB vertex program loaded more than once,
- * and a GLSL program that asks for transform feedback.
+ * a GLSL program that asks for transform feedback, and programs with more textures than GL reports.
  *
  * st/mesa keeps a copy of the program for the draws it does itself, glRasterPos among them. A load
  * must replace that copy: freed and kept, it is freed again by the next load, the object's deletion
@@ -18,11 +18,17 @@
  * GL_OUT_OF_MEMORY. Wanted is GL_INVALID_OPERATION from glTransformFeedbackVaryings, as the
  * extension is not offered: the program then links without it and the context goes on.
  *
+ * GL reports eight textures for a fragment program, in GLES 2 too, and a program of sixteen links
+ * and draws; one of seventeen does not link. An ARB fragment program has the eight. Sixteen
+ * textures that were deleted after glDrawPixels are gone, though the program that read them stays
+ * the last one: st/mesa unbinds all of them after a draw of its own.
+ *
  * usage: poulsback-program-reload */
 #include "test_captable.h"
 #include "poulsback_public.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
+#include "pipe/p_state.h"
 #include "util/ralloc.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,9 +170,126 @@ static void capture(void)
     CHECK(!captable_held());
 }
 
-/* A case in a process of its own, LOADS of the ARB program or, with 0, the capture: 1 if it
- * failed. */
-static unsigned failed_case(unsigned loads, enum then then, const char *name)
+/* The link of a program that reads COUNT textures and its jobs, 0 without a link. */
+static bool links(bool es, unsigned count, unsigned *jobs)
+{
+    static const char *const vertex = "attribute vec4 at; void main() { gl_Position = at; }\n";
+    char fragment[512];
+    const char *text[] = {vertex, fragment};
+    snprintf(fragment, sizeof(fragment),
+             "%suniform sampler2D s[%u];\nvoid main() {\nvec4 sum = vec4(0.0);\n"
+             "for (int i = 0; i < %u; i++) sum += texture2D(s[i], gl_FragCoord.xy / 64.0);\n"
+             "gl_FragColor = sum + float(gl_MaxTextureImageUnits - 8); }\n",
+             es ? "precision mediump float;\n" : "", count, count);
+    const GLuint program = GL(CreateProgram)();
+    for (unsigned k = 0; k < 2; k++) {
+        const GLuint shader = GL(CreateShader)(k ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        GL(ShaderSource)(shader, 1, &text[k], NULL);
+        GL(CompileShader)(shader);
+        GL(AttachShader)(program, shader);
+        GL(DeleteShader)(shader);
+    }
+    GL(LinkProgram)(program);
+    GLint linked;
+    GL(GetProgramiv)(program, GL_LINK_STATUS, &linked);
+    *jobs = 0;
+    if (linked) {
+        static const float corners[] = {-1, -1, 3, -1, -1, 3};
+        const unsigned before = captable_kernel.submits;
+        GL(UseProgram)(program);
+        for (unsigned u = 0; u < count; u++) {
+            char name[8];
+            snprintf(name, sizeof(name), "s[%u]", u);
+            GL(Uniform1i)(GL(GetUniformLocation)(program, name), (GLint)u);
+        }
+        const GLuint at = (GLuint)GL(GetAttribLocation)(program, "at");
+        GL(VertexAttribPointer)(at, 2, GL_FLOAT, GL_FALSE, 0, corners);
+        GL(EnableVertexAttribArray)(at);
+        GL(DrawArrays)(GL_TRIANGLES, 0, 3);
+        GL(Finish)();
+        *jobs = captable_kernel.submits - before;
+        GL(DisableVertexAttribArray)(at);
+        GL(UseProgram)(0);
+    }
+    GL(DeleteProgram)(program);
+    CHECK(GL(GetError)() == GL_NO_ERROR);
+    return linked;
+}
+enum { UNITS = 16, IMAGE = 48 };
+static unsigned images_gone;
+static void (*resource_destroy)(struct pipe_screen *, struct pipe_resource *);
+static void watched_destroy(struct pipe_screen *screen, struct pipe_resource *r)
+{
+    images_gone += r->width0 == IMAGE;
+    resource_destroy(screen, r);
+}
+static void released(struct pipe_screen *screen)
+{
+    static const uint32_t pixel[IMAGE * IMAGE];
+    GLuint texture[UNITS];
+    unsigned jobs;
+    resource_destroy = screen->resource_destroy;
+    screen->resource_destroy = watched_destroy;
+    GL(GenTextures)(UNITS, texture);
+    for (unsigned u = 0; u < UNITS; u++) {
+        GL(ActiveTexture)(GL_TEXTURE0 + u);
+        GL(BindTexture)(GL_TEXTURE_2D, texture[u]);
+        GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        GL(TexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA8, IMAGE, IMAGE, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                       pixel);
+    }
+    CHECK(links(false, UNITS, &jobs) && jobs);
+    images_gone = 0;
+    GL(DrawPixels)(1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    GL(Finish)();
+    GL(DeleteTextures)(UNITS, texture);
+    GL(Finish)();
+    printf("%u of %u deleted textures are gone\n", images_gone, UNITS);
+    CHECK(images_gone == UNITS && GL(GetError)() == GL_NO_ERROR);
+    screen->resource_destroy = resource_destroy;
+    GL(ActiveTexture)(GL_TEXTURE0);
+}
+static void samplers(bool es)
+{
+    static const char *const arb[] = {
+        "!!ARBfp1.0\nTEX result.color, fragment.texcoord[0], texture[7], 2D;\nEND\n",
+        "!!ARBfp1.0\nTEX result.color, fragment.texcoord[0], texture[8], 2D;\nEND\n"};
+    static struct pipe_frontend_screen frontend;
+    struct pipe_screen *screen = poulsback_drm_screen_create(captable_device(), NULL);
+    unsigned jobs;
+    GLint limit[2];
+    CHECK(screen);
+    frontend.screen = screen;
+    struct st_context *st =
+        gl_context_current(&frontend, es ? API_OPENGLES2 : API_OPENGL_COMPAT, NULL);
+    gl_target(SIZE);
+    GL(GetIntegerv)(GL_MAX_TEXTURE_IMAGE_UNITS, &limit[0]);
+    GL(GetIntegerv)(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &limit[1]);
+    CHECK(limit[0] == 8 && limit[1] == 16);
+    if (!es) {
+        GL(GetIntegerv)(GL_MAX_TEXTURE_UNITS, &limit[0]);
+        GL(GetIntegerv)(GL_MAX_TEXTURE_COORDS, &limit[1]);
+        CHECK(limit[0] == 8 && limit[1] == 8);
+        for (unsigned k = 0; k < 2; k++) {
+            GL(ProgramStringARB)(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB,
+                                 (GLsizei)strlen(arb[k]), arb[k]);
+            CHECK(GL(GetError)() == (k ? GL_INVALID_OPERATION : GL_NO_ERROR));
+        }
+    }
+    CHECK(links(es, 8, &jobs) && jobs);
+    CHECK(links(es, 16, &jobs) && jobs);
+    CHECK(!links(es, 17, &jobs));
+    if (!es)
+        released(screen);
+    st_destroy_context(st);
+    screen->destroy(screen);
+    CHECK(!captable_held());
+}
+
+/* A case in a process of its own, LOADS of the ARB program or, with 0, OTHER: 1 if it failed. */
+enum other { CAPTURE, SAMPLERS, SAMPLERS_ES };
+static unsigned failed_case(unsigned loads, enum then then, enum other other, const char *name)
 {
     int status;
     const pid_t child = fork();
@@ -174,8 +297,10 @@ static unsigned failed_case(unsigned loads, enum then then, const char *name)
     if (!child) {
         if (loads)
             run(loads, then);
-        else
+        else if (other == CAPTURE)
             capture();
+        else
+            samplers(other == SAMPLERS_ES);
         exit(0);
     }
     CHECK(waitpid(child, &status, 0) == child);
@@ -192,7 +317,9 @@ int main(void)
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
     for (unsigned loads = 1; loads <= 3; loads++)
         for (enum then then = END; then <= RASTER; then++)
-            failed += failed_case(loads, then, names[then]);
-    failed += failed_case(0, END, "a program with transform feedback");
+            failed += failed_case(loads, then, CAPTURE, names[then]);
+    failed += failed_case(0, END, CAPTURE, "a program with transform feedback");
+    failed += failed_case(0, END, SAMPLERS, "programs with 8, 16 and 17 textures");
+    failed += failed_case(0, END, SAMPLERS_ES, "the same in GLES 2");
     return failed != 0;
 }

@@ -232,8 +232,9 @@ int poulsback_resource_apron_acquire(struct pipe_resource *,
                                      struct poulsback_ws_image **);
 /* For a one-level 2D BGRA8 or BGRX8 import, at most 2048 x 2048, whose pitch is not the stride
  * layout's: a copy at that layout's pitch, which ordinary texture words read. The CPU rebuilds it
- * whole at the first call for another FRAME (the sampling context's open frame) or after a write
- * through a transfer, once the jobs on the BO, any process's, are done (implicit sync). */
+ * whole at the first call for another FRAME (the sampling context's open frame), and refreshes the
+ * boxes written through transfers at the next call for the same one, once the jobs on the BO, any
+ * process's, are done (implicit sync). */
 int poulsback_resource_copy_acquire(struct pipe_resource *, uint64_t frame,
                                     struct sgx535_texture_layout *out_layout, uint64_t *out_gen,
                                     struct poulsback_ws_image **);
@@ -244,9 +245,11 @@ void poulsback_resource_shadow_disqualify(struct pipe_resource *);
 void poulsback_resource_shadow_dirty(struct pipe_resource *, unsigned first_level,
                                      unsigned last_level);
 uint64_t poulsback_resource_serial(const struct pipe_resource *);
-/* Counts the draws and clears of a wide window depth through any context's planes, so that a
- * context sees another's writes (docs/internals/mesa/frames.md#depth). Access is atomic. */
-uint32_t *poulsback_resource_wide_depth_writes(struct pipe_resource *);
+/* Counts a depth's writes, so that a context sees another's: the draws and clears of a wide
+ * window's through any context's planes (docs/internals/mesa/frames.md#depth), else the submitted
+ * frames that may have written it and the maps for writing, at their begin and their end. Access is
+ * atomic. */
+uint32_t *poulsback_resource_depth_writes(struct pipe_resource *);
 /* The bounds of the damage region set on a window's back buffer (EGL_KHR_partial_update), from the
  * top left, half-open. FALSE: none, so the whole target may change. */
 bool poulsback_resource_damage(const struct pipe_resource *, struct pipe_scissor_state *out);

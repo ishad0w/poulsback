@@ -274,8 +274,8 @@ bool poulsback_texture_layout(const struct pipe_resource *t, struct sgx535_textu
         (target == SGX535_TEXTURE_2D && !t->last_level &&
          (t->format == PIPE_FORMAT_B8G8R8A8_UNORM || t->format == PIPE_FORMAT_B8G8R8X8_UNORM)))
         return false;
-    /* DXT with a side not a power of two: decoded stride levels, or a cube of one level decoded
-     * into a padded cube */
+    /* DXT with a side not a power of two: decoded stride levels, or a cube decoded into a
+     * padded one */
     if (target != SGX535_TEXTURE_3D && util_format_is_compressed(t->format) &&
         !(t->bind & PIPE_BIND_RENDER_TARGET) &&
         sgx535_texture_layout_encoded(out, target, format, t->width0, t->height0, t->last_level) ==
@@ -722,10 +722,10 @@ int poulsback_texture_pot_level(const struct sgx535_texture_layout *src_layout,
     if (!src_layout || !src_storage || !dst_layout || !out_pixels || !out_stride ||
         src_layout->target != SGX535_TEXTURE_2D || dst_layout->target != SGX535_TEXTURE_2D ||
         src_layout->format != dst_layout->format || src_layout->depth != 1u ||
-        dst_layout->depth != 1u || src_layout->encoded != SGX535_TEXEL_NONE ||
-        dst_layout->encoded != SGX535_TEXEL_NONE || src_level >= src_layout->levels ||
-        dst_level >= dst_layout->levels || src_layout->element_bytes < 1u ||
-        src_layout->element_bytes > 4u || dst_layout->element_bytes != src_layout->element_bytes)
+        dst_layout->depth != 1u || dst_layout->encoded != SGX535_TEXEL_NONE ||
+        src_level >= src_layout->levels || dst_level >= dst_layout->levels ||
+        src_layout->element_bytes < 1u || src_layout->element_bytes > 4u ||
+        dst_layout->element_bytes != src_layout->element_bytes)
         return -EINVAL;
     *out_pixels = NULL;
     *out_stride = 0;
@@ -742,9 +742,12 @@ int poulsback_texture_pot_level(const struct sgx535_texture_layout *src_layout,
     const uint32_t dh = minify(dst_layout->height, dst_level);
 
     const struct pipe_box src_box = {.width = (int)sw, .height = (int)sh, .depth = 1};
+    /* a DXT chain's levels are its decoded texels, the blocks lie behind them */
+    struct sgx535_texture_layout texels = *src_layout;
+    texels.encoded = SGX535_TEXEL_NONE;
     unsigned src_stride = 0;
     uintptr_t src_layer = 0;
-    uint8_t *src = poulsback_texture_staging(src_layout, src_storage, src_level, &src_box, true,
+    uint8_t *src = poulsback_texture_staging(&texels, src_storage, src_level, &src_box, true,
                                              &src_stride, &src_layer, NULL, 0);
     if (!src)
         return -ENOMEM;

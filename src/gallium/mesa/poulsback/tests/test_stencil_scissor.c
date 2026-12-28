@@ -12,11 +12,12 @@
  * no test, keep the key and the program of a draw without the variant. Two faces that differ in
  * reference or masks also set the key's two_face: the program tests the face and each face has its
  * own feedback words. A program with no room for the variant's ZABS issue (twelve iterations)
- * keeps its plain link, and only a link that does not fit does (one that is refused for another
- * reason stands). A draw under an occlusion query that writes no colour, and a point or line
- * draw, take the variant as a triangle does. The fragment backend is real; the winsys's
- * open-frame call and the backend's link are wrapped, and the draw call records the key it was
- * given. No GPU, GL or device.
+ * gives one up for it, one with an if round its per-pixel loops draws by its form without that if,
+ * and a link that does not fit is refused by name: no such draw keeps the plain link for want of
+ * room. A draw under an occlusion query that writes no colour, and a point or line draw, take the
+ * variant as a triangle does. The fragment backend is real; the winsys's open-frame call and the
+ * backend's link are wrapped, and the draw call records the key it was given. No GPU, GL or
+ * device.
  *
  * usage: poulsback-stencil-scissor */
 #include "poulsback_context.c"
@@ -75,6 +76,7 @@ enum sgx535_fs_status __wrap_sgx535_fs_link(const struct sgx535_fs_program *body
     link_calls++;
     if (forced_status && key->stencil_pt) {
         memset(out, 0, sizeof(*out));
+        out->stencil_pt = 1;
         return forced_status;
     }
     return __real_sgx535_fs_link(body, key, out);
@@ -233,7 +235,8 @@ static struct bound bind_prim(struct poulsback_context *c,
     draw_calls = 0;
     draw_pt = draw_two_face = 0xff;
     f = gpu_fragment_bind(c, &info, textures ? textures : none, false, false,
-                          poulsback_context_query_counter_peek(c), 0, &stencil, &dirty, &refusal);
+                          poulsback_context_query_counter_peek(c), 0, 0, &stencil, &dirty,
+                          &refusal);
     CHECK(f && !refusal && draw_calls == 1);
     r.pt = draw_pt, r.two_face = draw_two_face, r.keep_tag = draw_keep_tag;
     r.constant_count = f->constant_count;
@@ -493,7 +496,7 @@ static void discard_body(void)
     z->stencil[1] = face(PIPE_FUNC_ALWAYS, PIPE_STENCIL_OP_REPLACE, 0xff);
     c->stencil_ref.ref_value[1] = 0x33;
     c->state_serial++;
-    CHECK(!gpu_fragment_bind(c, &info, none, false, false, 0, 0, &stencil, &dirty, &refusal) &&
+    CHECK(!gpu_fragment_bind(c, &info, none, false, false, 0, 0, 0, &stencil, &dirty, &refusal) &&
           refusal && strstr(refusal, "two stencil references"));
     free(c);
     poulsback_fragment_destroy(f);
@@ -536,7 +539,8 @@ static void colour_write(void)
 }
 
 /* The variant's ZABS issue is a thirteenth for a program that reads ten varyings and two
- * textures: the draw links without it, and a program with one issue less takes it. */
+ * textures: the draw's body gives up an issue for it, and a program with one issue less takes it as
+ * it is. */
 static void iteration_limit(void)
 {
     struct sgx535_texture_layout layout;
@@ -572,19 +576,17 @@ static void iteration_limit(void)
             takes_variant(&r, &p, 4);
             CHECK(r.iterations == 12);
         } else {
-            /* twelve issues: the draw keeps its plain program, as it had without the bit */
-            CHECK(r.pt == 1 && r.iterations == 12 && !r.phase2);
-            same_as_plain(&r, &p);
-            CHECK(PASS_TYPE(r.ispa) == 0);
-            /* and two faces of different references keep it without a refusal */
+            takes_variant(&r, &p, 4);
+            CHECK(r.iterations == 12);
+            /* and two faces of different references */
             states[DEPTH].u.depth.stencil[1] =
                 face(PIPE_FUNC_ALWAYS, PIPE_STENCIL_OP_REPLACE, 0xff);
             c->stencil_ref.ref_value[1] = 0x33;
             c->state_serial++;
             r = bind_draw(c, texture);
             p = plain(c, f, texture);
-            CHECK(r.pt == 1 && r.two_face == 1 && r.iterations == 12 && !r.phase2);
-            same_as_plain(&r, &p);
+            takes_variant(&r, &p, 4);
+            CHECK(r.two_face == 1 && r.iterations == 12);
         }
         free(c);
         poulsback_fragment_destroy(f);
@@ -668,9 +670,8 @@ static void primitives(void)
     poulsback_fragment_destroy(f);
 }
 
-/* The variant falls back to the plain link only when the link does not fit: a status of LIMIT is
- * relinked without the bit (two links, a draw as before), any other refusal stands (one link, the
- * draw refused with the backend's reason). */
+/* A refused link is not tried again without the bit: the draw is refused, for want of room by a
+ * name of its own. */
 static void link_status(void)
 {
     static const enum sgx535_fs_status statuses[] = {SGX535_FS_ERR_LIMIT, SGX535_FS_ERR_ARGUMENT,
@@ -688,16 +689,111 @@ static void link_status(void)
         half_scissor(c);
         forced_status = statuses[i];
         link_calls = 0;
-        g = gpu_fragment_bind(c, &info, none, false, false, 0, 0, &stencil, &dirty, &refusal);
+        g = gpu_fragment_bind(c, &info, none, false, false, 0, 0, 0, &stencil, &dirty, &refusal);
         forced_status = 0;
-        if (i == 0) {
-            CHECK(g && !refusal && link_calls == 2 && !g->phase2);
-        } else {
-            CHECK(!g && refusal && link_calls == 1);
-        }
+        CHECK(!g && refusal && link_calls >= 1);
+        CHECK(!strcmp(refusal, i ? "the epilogue"
+                                 : "no room for the stencil workaround of a cut draw mask"));
         free(c);
         poulsback_fragment_destroy(f);
     }
+}
+
+/* VAR0.x < 0.5 round a loop of as many rounds as the first uniform says. */
+static nir_shader *guarded_loop(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "guarded-loop");
+    nir_def *zero = nir_imm_int(&b, 0), *in = varying(&b, 0);
+    nir_def *rounds =
+        nir_load_uniform(&b, 1, 32, zero, .base = 0, .range = 1, .dest_type = nir_type_int32);
+    nir_variable *sum = nir_local_variable_create(b.impl, glsl_vec4_type(), "sum");
+    nir_variable *at = nir_local_variable_create(b.impl, glsl_int_type(), "at");
+    nir_store_var(&b, sum, nir_imm_vec4(&b, 0, 0, 0, 1), 15);
+    nir_store_var(&b, at, zero, 1);
+    nir_push_if(&b, nir_flt(&b, nir_channel(&b, in, 0), nir_imm_float(&b, .5f)));
+    nir_push_loop(&b);
+    nir_push_if(&b, nir_ige(&b, nir_load_var(&b, at), rounds));
+    nir_jump(&b, nir_jump_break);
+    nir_pop_if(&b, NULL);
+    nir_store_var(&b, sum, nir_fadd(&b, nir_fmul(&b, nir_load_var(&b, sum), in), in), 15);
+    nir_store_var(&b, at, nir_iadd_imm(&b, nir_load_var(&b, at), 1), 1);
+    nir_pop_loop(&b, NULL);
+    nir_pop_if(&b, NULL);
+    nir_store_output(&b, nir_load_var(&b, sum), zero, .write_mask = 15,
+                     .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "guarded loop test program");
+    return b.shader;
+}
+
+/* A program that keeps an if round its loops links no second phase: a draw that needs one, by the
+ * stencil or by an alpha test, takes the program's other form, made once, and every other draw the
+ * first one. A stencil write takes it under a whole mask too, as its bands cut the mask. */
+static void loop_guard(void)
+{
+    static const uint32_t rounds[4] = {3};
+    const char *refusal = NULL;
+    nir_shader *nir = guarded_loop();
+    struct poulsback_fragment *f = poulsback_fragment_create(nir, &refusal);
+    CHECK(f && !refusal && poulsback_fragment_guarded(f));
+    struct poulsback_context *c = context(f);
+    struct state *fs = &states[FS];
+    const enum mesa_prim mode = MESA_PRIM_TRIANGLES;
+    fs->u.fs.nir = nir, fs->u.fs.guarded = true;
+    c->constant[1].data = (void *)rounds, c->constant[1].bytes = sizeof(rounds);
+    /* no stencil write, without a cut and with one */
+    for (unsigned cut = 0; cut < 2; cut++) {
+        stencil_state(c, true, PIPE_STENCIL_OP_KEEP, 0xff);
+        cut ? half_scissor(c) : whole(c);
+        unguarded_prepare(c, mode);
+        CHECK(!fs->u.fs.unguarded_tried && draw_fragment(c, mode) == f);
+        const struct bound r = bind_draw(c, NULL);
+        CHECK(r.pt == 0 && !r.phase2);
+    }
+    /* the stencil write, over the whole target */
+    whole(c);
+    stencil_state(c, true, PIPE_STENCIL_OP_REPLACE, 0xff);
+    unguarded_prepare(c, mode);
+    struct poulsback_fragment *other = fs->u.fs.unguarded;
+    CHECK(fs->u.fs.unguarded_tried && other && other != f && !poulsback_fragment_guarded(other));
+    CHECK(poulsback_fragment_loops_at_all(other) && draw_fragment(c, mode) == other);
+    struct bound r = bind_draw(c, NULL);
+    CHECK(r.pt == 0 && !r.phase2);
+    /* its bands, and the write under a cut */
+    c->banded = true, c->band = (struct sgx535_rect){0, 0, (int32_t)c->fb.width, 16};
+    CHECK(draw_fragment(c, mode) == other);
+    r = bind_draw(c, NULL);
+    CHECK(r.pt == 1 && r.phase2 && PASS_TYPE(r.ispa) == 4);
+    c->banded = false;
+    half_scissor(c);
+    CHECK(draw_fragment(c, mode) == other);
+    r = bind_draw(c, NULL);
+    CHECK(r.pt == 1 && r.phase2 && PASS_TYPE(r.ispa) == 4);
+    /* a program refused at its creation has no form to replace */
+    fs->u.fs.backend = NULL;
+    CHECK(!draw_fragment(c, mode));
+    fs->u.fs.backend = f;
+    /* back to the first form, and an alpha test alone */
+    whole(c);
+    stencil_state(c, false, PIPE_STENCIL_OP_KEEP, 0xff);
+    CHECK(draw_fragment(c, mode) == f && !bind_draw(c, NULL).phase2);
+    states[DEPTH].u.depth.alpha_enabled = 1;
+    states[DEPTH].u.depth.alpha_func = PIPE_FUNC_GREATER;
+    states[DEPTH].u.depth.alpha_ref_value = .5f;
+    states[DEPTH].u.depth.depth_enabled = states[DEPTH].u.depth.depth_writemask = 1;
+    c->state_serial++;
+    unguarded_prepare(c, mode);
+    CHECK(fs->u.fs.unguarded == other && draw_fragment(c, mode) == other);
+    r = bind_draw(c, NULL);
+    CHECK(r.pt == 0 && r.phase2);
+    fs->u.fs.unguarded = NULL, fs->u.fs.unguarded_tried = false, fs->u.fs.nir = NULL;
+    fs->u.fs.guarded = false;
+    free(c);
+    poulsback_fragment_destroy(other);
+    poulsback_fragment_destroy(f);
+    ralloc_free(nir);
 }
 
 int main(void)
@@ -709,6 +805,7 @@ int main(void)
     query_tag();
     primitives();
     link_status();
+    loop_guard();
     printf("poulsback-stencil-scissor: %u checks\n", checks);
     return 0;
 }

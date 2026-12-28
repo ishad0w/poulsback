@@ -154,6 +154,11 @@ void poulsback_metrics_loop_unwitnessed(void)
 {
     __atomic_add_fetch(&loop_unwitnessed, 1u, __ATOMIC_RELAXED);
 }
+static uint32_t work_given_up;
+void poulsback_metrics_work_given_up(void)
+{
+    __atomic_add_fetch(&work_given_up, 1u, __ATOMIC_RELAXED);
+}
 /* holds taken, deleted bytes */
 static uint32_t texture_room[2];
 void poulsback_metrics_texture_room(bool deleted)
@@ -396,6 +401,7 @@ static void append_refusals(char *line, size_t *used)
     APPEND("\"mixed_frames\":%u,", __atomic_load_n(&mixed_frames, __ATOMIC_RELAXED));
     APPEND("\"loop_truncated\":%u,", __atomic_load_n(&loop_truncated, __ATOMIC_RELAXED));
     APPEND("\"loop_unwitnessed\":%u,", __atomic_load_n(&loop_unwitnessed, __ATOMIC_RELAXED));
+    APPEND("\"work_given_up\":%u,", __atomic_load_n(&work_given_up, __ATOMIC_RELAXED));
 }
 static void append_pairs(char *line, size_t *used, const char *first, const char *second,
                          const char *const *names, const uint64_t *a, const uint64_t *b, unsigned n)

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 /* What gpu_fragment_bind sends for a polygon offset: factor and units in ISPB's two fields of 5
- * bits, and the units that the field cuts off as a move of the depth in the draw's six viewport
- * words. Units that fit send the words of a draw without viewport move; larger ones keep their
- * order to a million and past it. Both signs, fractions, tiny and huge units; the window, a depth
+ * bits, and a step of the depth buffer for each unit as a move of the depth in the draw's six
+ * viewport words; no units send the words of a draw without an offset. Units keep their order to a
+ * million and past it. Both signs, fractions, tiny and huge units; the window, a depth
  * range, one turned round, a bottom-up target and a 16-bit depth buffer; points and lines, outlines
  * and a pair of faces; and the draws after one with an offset. No GPU, GL or device.
  *
@@ -83,7 +83,7 @@ static void send(enum mesa_prim mode, unsigned face)
     memset(none, 0, sizeof(none));
     c->state_serial++;
     const struct poulsback_frame_fragment *f =
-        gpu_fragment_bind(c, &info, none, false, false, 0, face, &stencil, &dirty, &refusal);
+        gpu_fragment_bind(c, &info, none, false, false, 0, face, 0, &stencil, &dirty, &refusal);
     CHECK(f && !refusal);
     /* blits and later draws read the context's viewport */
     CHECK(!memcmp(&before, &c->viewport, sizeof(before)));
@@ -117,22 +117,23 @@ static void triangles(void)
     static const struct {
         float factor, units, move;
         int field, units_field;
-    } rows[] = {/* what the field holds: cast toward zero, and no move */
-                {1, 1, 0, 1, 1},
-                {-1, -2, 0, -1, -2},
-                {1.5f, 14.9f, 0, 1, 14},
-                {-0.5f, -15.5f, 0, 0, -15},
-                {0, -.9f, 0, 0, 0},
-                {0, FLT_MIN, 0, 0, 0},
-                {2, 15, 0, 2, 15},
-                {-3, -16, 0, -3, -16},
-                /* and the rest, a step a unit */
-                {0, 16, STEPS(1), 0, 15},
-                {0, -17, STEPS(-1), 0, -16},
-                {1.5f, 50, STEPS(35), 1, 15},
-                {0, -18.5f, STEPS(-2.5f), 0, -16},
-                {0, -600, STEPS(-584), 0, -16},
-                {-99, -1200, STEPS(-1184), -16, -16},
+    } rows[] = {/* what the field holds, cast toward zero, and a step a unit */
+                {1, 1, STEPS(1), 1, 1},
+                {1, 0, 0, 1, 0},
+                {-1, -2, STEPS(-2), -1, -2},
+                {1.5f, 14.9f, STEPS(14.9f), 1, 14},
+                {-0.5f, -15.5f, STEPS(-15.5f), 0, -15},
+                {0, -.9f, STEPS(-.9f), 0, 0},
+                {0, FLT_MIN, STEPS(FLT_MIN), 0, 0},
+                {2, 15, STEPS(15), 2, 15},
+                {-3, -16, STEPS(-16), -3, -16},
+                /* past the field */
+                {0, 16, STEPS(16), 0, 15},
+                {0, -17, STEPS(-17), 0, -16},
+                {1.5f, 50, STEPS(50), 1, 15},
+                {0, -18.5f, STEPS(-18.5f), 0, -16},
+                {0, -600, STEPS(-600), 0, -16},
+                {-99, -1200, STEPS(-1200), -16, -16},
                 /* by the whole range at most */
                 {0, 1e30f, 1, 0, 15},
                 {15, -1e30f, -1, 15, -16},
@@ -157,12 +158,12 @@ static void triangles(void)
     range(0, 1);
 }
 
-/* The whole offset at a depth from 0.5, where one unit of the field is 2^-16. */
+/* The whole offset at a depth from 0.5, where one unit of the field is 2^-18. */
 static double whole(float units)
 {
     offset(true, 0, units);
     send(MESA_PRIM_TRIANGLES, 0);
-    return d.units / 65536.0 + (d.own ? (double)d.t - (double)c->viewport.translate[2] : 0);
+    return d.units / 262144.0 + (d.own ? (double)d.t - (double)c->viewport.translate[2] : 0);
 }
 /* By the words sent, more units never move a surface less, over the field's ends too, and whole
  * units past them always move it more. */
@@ -175,7 +176,7 @@ static void order(void)
         c->fb.zsbuf.format = depth.format = formats[k];
         offset(true, 0, 17);
         send(MESA_PRIM_TRIANGLES, 0);
-        CHECK(moved(z16 ? 2 / 65536.0f : STEPS(2), 0, 15));
+        CHECK(moved(z16 ? 17 / 65536.0f : STEPS(17), 0, 15));
         for (int sign = -1; sign <= 1; sign += 2) {
             double last = 0;
             for (unsigned quarter = 1; quarter <= 200; quarter++) {
@@ -185,7 +186,7 @@ static void order(void)
             }
             for (unsigned u = 51; u <= 1000000; u += 1 + u / 64) {
                 const double now = sign * whole((float)sign * (float)u);
-                CHECK(now > last || (z16 && now == 1 + (sign < 0 ? 16 : 15) / 65536.0));
+                CHECK(now > last || (z16 && now == 1 + (sign < 0 ? 16 : 15) / 262144.0));
                 last = now;
             }
         }
@@ -198,28 +199,28 @@ static void next_draws(void)
 {
     offset(true, 1, -600);
     send(MESA_PRIM_TRIANGLES, 0);
-    CHECK(moved(STEPS(-584), 1, -16));
+    CHECK(moved(STEPS(-600), 1, -16));
     r->offset_units = -601;
     send(MESA_PRIM_TRIANGLES, 0);
-    CHECK(moved(STEPS(-585), 1, -16));
+    CHECK(moved(STEPS(-601), 1, -16));
     /* a step of a 16-bit depth buffer is 2^-16 */
     c->fb.zsbuf.format = depth.format = PIPE_FORMAT_Z16_UNORM;
     send(MESA_PRIM_TRIANGLES, 0);
-    CHECK(moved(-585 / 65536.0f, 1, -16));
+    CHECK(moved(-601 / 65536.0f, 1, -16));
     r->offset_units = 16;
     send(MESA_PRIM_TRIANGLES, 0);
-    CHECK(moved(1 / 65536.0f, 1, 15));
+    CHECK(moved(16 / 65536.0f, 1, 15));
     c->fb.zsbuf.format = depth.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
     send(MESA_PRIM_TRIANGLES, 0);
-    CHECK(moved(STEPS(1), 1, 15));
+    CHECK(moved(STEPS(16), 1, 15));
     range(1, 0);
     send(MESA_PRIM_TRIANGLES, 0);
-    CHECK(moved(STEPS(1), 1, 15) && d.s == -.5f);
+    CHECK(moved(STEPS(16), 1, 15) && d.s == -.5f);
     range(0, 1);
-    /* units that fit, none, and no offset: the window's own viewport again */
+    /* units that fit; none, and no offset: the window's own viewport again */
     r->offset_units = 15;
     send(MESA_PRIM_TRIANGLES, 0);
-    CHECK(window(1, 15));
+    CHECK(moved(STEPS(15), 1, 15));
     r->offset_units = 0;
     send(MESA_PRIM_TRIANGLES, 0);
     CHECK(window(1, 0));
@@ -255,7 +256,7 @@ static void kinds(void)
             r->offset_tri = 0, r->offset_line = mode == PIPE_POLYGON_MODE_LINE;
             r->offset_point = mode == PIPE_POLYGON_MODE_POINT;
             send(MESA_PRIM_TRIANGLES, 0);
-            CHECK(moved(STEPS(-584), 1, -16));
+            CHECK(moved(STEPS(-600), 1, -16));
         }
     r->front_ccw = 1, r->offset_point = 0;
     /* a pair is two draws: the filled face has the offset, or the outlined one, or each */
@@ -264,17 +265,17 @@ static void kinds(void)
             r->fill_front = front ? PIPE_POLYGON_MODE_FILL : PIPE_POLYGON_MODE_LINE;
             r->fill_back = front ? PIPE_POLYGON_MODE_LINE : PIPE_POLYGON_MODE_FILL;
             r->offset_tri = filled, r->offset_line = !filled;
-            CHECK(polygon_offset_pair(r));
+            CHECK(polygon_pair(c, MESA_PRIM_TRIANGLES));
             send(MESA_PRIM_TRIANGLES, PIPE_FACE_FRONT);
-            CHECK(front == filled ? moved(STEPS(-584), 1, -16) : window(0, 0));
+            CHECK(front == filled ? moved(STEPS(-600), 1, -16) : window(0, 0));
             send(MESA_PRIM_TRIANGLES, PIPE_FACE_BACK);
-            CHECK(front == filled ? window(0, 0) : moved(STEPS(-584), 1, -16));
+            CHECK(front == filled ? window(0, 0) : moved(STEPS(-600), 1, -16));
             r->offset_tri = r->offset_line = 1;
-            CHECK(polygon_offset_pair(r));
+            CHECK(polygon_pair(c, MESA_PRIM_TRIANGLES));
             send(MESA_PRIM_TRIANGLES, PIPE_FACE_FRONT);
-            CHECK(moved(STEPS(-584), 1, -16));
+            CHECK(moved(STEPS(-600), 1, -16));
             send(MESA_PRIM_TRIANGLES, PIPE_FACE_BACK);
-            CHECK(moved(STEPS(-584), 1, -16));
+            CHECK(moved(STEPS(-600), 1, -16));
         }
     r->fill_front = r->fill_back = PIPE_POLYGON_MODE_FILL, r->offset_line = 0;
 }

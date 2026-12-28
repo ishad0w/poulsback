@@ -202,12 +202,15 @@ void poulsback_overlay_build_off(struct poulsback_overlay_image *image,
 void poulsback_overlay_default_colour(enum poulsback_overlay_chip chip,
 				      struct poulsback_overlay_colour *colour)
 {
-	if (chip != POULSBACK_OVERLAY_OAKTRAIL)
-		/* EMGD's YUV midpoints: brightness -5, contrast 0x43, saturation 0x91 */
-		*colour = (struct poulsback_overlay_colour){-5, 0x43, 0x91};
-	else
+	if (chip == POULSBACK_OVERLAY_OAKTRAIL)
 		/* psb_video's unity: brightness 0, contrast 0x40, saturation 0x80 */
 		*colour = (struct poulsback_overlay_colour){0, 0x40, 0x80};
+	else if (chip == POULSBACK_OVERLAY_TUNNEL_CREEK)
+		/* Luma 16..235 to 0..255, which the converter does not do (HW-TNC-016) */
+		*colour = (struct poulsback_overlay_colour){-19, 0x4b, 0x91};
+	else
+		/* EMGD's YUV midpoints: brightness -5, contrast 0x43, saturation 0x91 */
+		*colour = (struct poulsback_overlay_colour){-5, 0x43, 0x91};
 }
 
 void poulsback_overlay_set_colour(struct poulsback_overlay_image *image,

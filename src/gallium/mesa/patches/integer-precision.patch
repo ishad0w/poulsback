@@ -1,0 +1,37 @@
+Description: Upstream candidate (driver-agnostic): a driver that computes integers in floats says so, and st reports their true range.
+Forwarded: no
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -830,6 +830,7 @@
+    bool indirect_const_addr;
+    bool subroutines; /* BGNSUB, ENDSUB, CAL, RET */
+    bool integers;
++   bool integers_as_floats;
+    bool int64_atomics;
+    bool fp16;
+    bool fp16_derivatives;
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -316,7 +316,9 @@
+       pc->MaxLocalParams = MIN2(pc->MaxParameters, MAX_PROGRAM_LOCAL_PARAMS);
+       pc->MaxEnvParams = MIN2(pc->MaxParameters, MAX_PROGRAM_ENV_PARAMS);
+ 
+-      if (screen->shader_caps[sh].integers) {
++      /* else 24 24 0, what a 32-bit float holds exactly (init_program_limits) */
++      if (screen->shader_caps[sh].integers &&
++          !screen->shader_caps[sh].integers_as_floats) {
+          pc->LowInt.RangeMin = 31;
+          pc->LowInt.RangeMax = 30;
+          pc->LowInt.Precision = 0;
+--- a/docs/gallium/screen.rst
++++ b/docs/gallium/screen.rst
+@@ -733,6 +733,9 @@
+   BGNSUB, ENDSUB, CAL, and RET, including RET in the main block.
+ * ``pipe_shader_caps.integers``: Whether integer opcodes are supported.
+   If unsupported, only float opcodes are supported.
++* ``pipe_shader_caps.integers_as_floats``: Whether the driver takes integer
++  opcodes but computes them in 32-bit floats, exact up to 2^24. The frontend
++  then reports that range as the integers' precision.
+ * ``pipe_shader_caps.int64_atomics``: Whether int64 atomic opcodes are supported. The device needs to support add, sub, swap, cmpswap, and, or, xor, min, and max.
+ * ``pipe_shader_caps.fp16``: Whether half precision floating-point opcodes are supported.
+    If unsupported, half precision ops need to be lowered to full precision.

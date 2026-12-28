@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-// One compare for five selects: p0 keeps its test across the read, and a select writes over the
-// arm that ends there.
-// instructions-at-most 20
+// One compare for five selects, two of them behind a read: each is one movc on the compare's
+// difference.
+// instructions-at-most 15
 uniform sampler2D t;
 uniform vec4 a, b;
 varying vec4 v;

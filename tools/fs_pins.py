@@ -10,12 +10,18 @@ and its line says OK. So a shader fails on a difference from NIR, on GLSL that t
 compile, link or lower, on a run that compares too little and on the count its comment may state:
 `instructions-at-most N`, `instructions-at-least N`, `waits-at-most N`,
 `alpha-dead-saves-at-least N`, `compare-marks MARKED PLAIN` or, of a vertex shader,
-`vertex-instructions-at-most N` (tests/unit/test_fs_nir.cpp owns their meaning). A refusal is a hit
-too, but for a shader that states `refused-as REASON`, which has to be refused so. A statement that
-is misspelt, incomplete, repeated or of the other stage would check nothing: it is a hit (misstated).
+`vertex-instructions-at-most N` (tests/unit/test_fs_nir.cpp owns their meaning). With
+`reserved-constants N` a fragment shader is compiled as for a draw that wants N more constant words.
+A refusal is a hit too, but for a shader that states `refused-as REASON`, which has to be refused
+so. A statement that is misspelt, incomplete, repeated or of the other stage would check nothing: it
+is a hit (misstated).
+
+INTEGERS pairs of random integer arithmetic (integer_pair) run through both stages too. The
+hardware has floats only, so each sum, truncation and compare of integers has to stay exact.
 """
 
 import concurrent.futures
+import random
 import re
 import subprocess
 
@@ -26,17 +32,21 @@ REFUSED = re.compile(r"^(?:SHADER|VERTEX) .*?: REFUSED (?:adapter: |backend at \
 OK = re.compile(r"^(?:SHADER|VERTEX) .*?: OK\b", re.M)
 # What looks like a statement, and the forms the fixture and run() read, by the shader's suffix.
 LOOKS_STATED = re.compile(
-    r"[\w-]*(?:at[-_]?(?:most|least)|compare[-_]?marks?|refused?[-_]?as)\b[\w-]*", re.I
+    r"[\w-]*(?:at[-_]?(?:most|least)|compare[-_]?marks?|refused?[-_]?as|"
+    r"reserved?[-_]?constants?)\b[\w-]*",
+    re.I,
 )
 NUMBER = r"\d+(?!\w|[.,]\d)"
 STATEMENT = {
     ".frag": re.compile(
-        r"(?:(?:instructions-at-(?:most|least)|waits-at-most|alpha-dead-saves-at-least) "
+        r"(?:(?:instructions-at-(?:most|least)|waits-at-most|alpha-dead-saves-at-least|"
+        r"reserved-constants) "
         rf"|compare-marks \d+ ){NUMBER}|refused-as \S"
     ),
     ".vert": re.compile(rf"vertex-instructions-at-most {NUMBER}|refused-as \S"),
 }
 ROUNDS = 64
+INTEGERS = 48
 VARYING = re.compile(r"^\s*varying\s+(\w+)\s+(\w+)\s*(\[\s*\d+\s*\])?\s*;", re.M)
 
 
@@ -81,20 +91,74 @@ def vertex_for(fs):
     return "\n".join([*lines, "void main() {", *("  " + b for b in body), "}"]) + "\n"
 
 
-def run(binary, root, scratch, jobs, env=None):
-    """{shader: why} for each shader whose fixture run fails; SCRATCH takes the generated vertex
-    shaders."""
+def integer_pair(seed):
+    """The vertex and the fragment shader of SEED: the same random integer expressions of truncated
+    floats, read as an index, compared and converted back. The floats pass powers of two, where a
+    float keeps one bit less."""
+    pick = random.Random(seed)
+
+    def number():
+        x, y = pick.choice("xyzw"), pick.choice("xyzw")
+        scale, offset = pick.choice([1.7, 3.0, 5.3, 9.0]), pick.choice([0.1, 1.1, 2.3, 4.7])
+        value = f"(p.{x} * {pick.choice([f'p.{y}', 'f'])} * {scale} + {offset})"
+        whole = f"{pick.choice(['floor', 'ceil'])}({value})"
+        return pick.choice([value, value, whole, f"({whole} + {pick.randrange(1, 4)}.0)"])
+
+    def integer(depth):
+        kind = pick.randrange(9) if depth else pick.randrange(3)
+        if kind < 2:
+            return f"int({number()})"
+        if kind == 2:
+            return pick.choice(["n", str(pick.randrange(1, 9))])
+        a = integer(depth - 1)
+        if kind == 3:
+            return f"({a} * {pick.randrange(2, 6)})"
+        if kind == 4:
+            return f"({a} / {pick.choice(['2', '3', '6', '(n + 1)'])})"
+        if kind == 5:
+            return f"({a} > {integer(depth - 1)} ? {a} : {pick.randrange(9)})"
+        return f"({a} {pick.choice('+-')} {integer(depth - 1)})"
+
+    values = [
+        f"float(table[within({integer(2)})])",
+        f"float({integer(3)}) * 0.25",
+        f"({integer(1)} {pick.choice(['==', '!=', '<', '>='])} {integer(1)} ? 1.0 : 0.5)",
+        f"values[within({integer(1)} + {pick.randrange(1, 4)})]",
+    ]
+    common = [
+        "uniform int n, table[8];",
+        "uniform float f, values[8];",
+        "int within(int k) { return k < 0 ? 0 : k > 7 ? 7 : k; }",
+    ]
+    result = f"vec4({', '.join(values)})"
+    vertex = ["#version 120", "attribute vec4 p;", "varying vec4 result, v;", *common]
+    vertex.append(f"void main() {{ gl_Position = p; v = p; result = {result}; }}")
+    fragment = ["#version 120", "varying vec4 result, v;", *common]
+    fragment.append(f"void main() {{ vec4 p = v; gl_FragColor = {result} + result * 0.5; }}")
+    return "\n".join(vertex) + "\n", "\n".join(fragment) + "\n"
+
+
+def run(binary, root, scratch, jobs, env=None, integers=INTEGERS):
+    """{shader: why} for each shader whose fixture run fails, INTEGERS random pairs among them;
+    SCRATCH takes the generated shaders."""
     scratch.mkdir(parents=True, exist_ok=True)
+    shaders = {relative: root / relative for relative in pins(root)}
+    for seed in range(integers):
+        for suffix, text in zip((".vert", ".frag"), integer_pair(seed)):
+            path = scratch / f"integers-{seed}{suffix}"
+            path.write_text(text)
+            shaders[path.name] = path
 
     def one(relative):
-        pin = root / relative
+        pin = shaders[relative]
         misstated = statements(pin)[1]
         if misstated:
             return relative, f"misstated: {', '.join(misstated)}"
         frag, vert, stage = pin.with_suffix(".frag"), pin, ["--vertex"]
         if pin == frag:
             vert, stage = scratch / f"{pin.stem}.vert", []
-            vert.write_text(vertex_for(frag.read_text()))
+            if pin.parent != scratch:
+                vert.write_text(vertex_for(frag.read_text()))
         done = subprocess.run(
             [str(binary), *stage, "--rounds", str(ROUNDS), str(vert), str(frag)],
             env=env, capture_output=True, text=True, timeout=120,
@@ -111,4 +175,4 @@ def run(binary, root, scratch, jobs, env=None):
         return relative, f"exit {done.returncode}: {why.replace(str(pin), relative)[:300]}"
 
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        return {relative: why for relative, why in pool.map(one, pins(root)) if why}
+        return {relative: why for relative, why in pool.map(one, shaders) if why}

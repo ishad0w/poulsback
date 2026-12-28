@@ -248,8 +248,7 @@ static unsigned caps_layouts(struct pipe_screen *screen)
             t.array_size = t.target == PIPE_TEXTURE_CUBE ? 6 : 1;
             for (t.last_level = 0; t.last_level <= (t.target == PIPE_TEXTURE_RECT ? 0 : 5);
                  t.last_level += 5)
-                /* every 32 x 32 one has a layout, a mipmapped DXT cube's included (the
-                 * refused DXT cube chain is a side not a power of two: test_texture.c) */
+                /* every 32 x 32 one has a layout, a mipmapped DXT cube's included */
                 if (!(!t.last_level &&
                       (t.target == PIPE_TEXTURE_2D || t.target == PIPE_TEXTURE_RECT) &&
                       (f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM))) {
@@ -853,17 +852,17 @@ int main(void)
                                         PIPE_BIND_RENDER_TARGET));
     /* occlusion queries: the ISP's visibility counters */
     assert(screen->caps.occlusion_query);
-    /* a draw samples up to a frame fragment's eight textures */
+    /* a draw samples up to a frame fragment's sixteen textures, of which GL reports eight */
     assert(screen->shader_caps[MESA_SHADER_FRAGMENT].max_texture_samplers == 8 &&
-           screen->shader_caps[MESA_SHADER_FRAGMENT].max_sampler_views == 8);
+           screen->shader_caps[MESA_SHADER_FRAGMENT].max_sampler_views == 16);
     /* the vertex stage's limits are the backend's, and its shaders come as NIR */
     {
         const struct pipe_shader_caps *vs = &screen->shader_caps[MESA_SHADER_VERTEX];
-        /* The instruction limit counts ARB vec4 instructions, each up to four of the
-         * scalarizing backend's entries, with room for its fixed code; at least the 128 that
-         * ARB_vertex_program asks */
+        /* The instruction limit counts ARB vec4 instructions: at least the 128 that
+         * ARB_vertex_program asks, and so many of 16 entries each fit, with room for the
+         * program's fixed code */
         assert(vs->max_instructions >= 128u &&
-               vs->max_instructions * 4u + 128u <= SGX535_VERTEX_MAX_INSTRUCTIONS + 1u &&
+               vs->max_instructions * 16u + 128u <= SGX535_VERTEX_MAX_INSTRUCTIONS + 1u &&
                vs->max_alu_instructions == vs->max_instructions &&
                vs->max_temps == SGX535_VERTEX_TEMPS &&
                vs->supported_irs == 1u << PIPE_SHADER_IR_NIR);

@@ -139,8 +139,10 @@ the display debugfs file shows `DSPCNTR` bit 31 clear on its pipe.
 | `COLOR_ENCODING` | BT.601 by default, or BT.709 | BT.709 sets OCONFIG bit 5 for a YUV source (HW-OVL-005) |
 | `COLOR_RANGE` | limited range by default, or full range | full range is refused on a shown YUV image (HW-OVL-005) |
 
-The colour controls' defaults are the chip's midpoints: Poulsbo and Tunnel Creek -5/0x43/0x91 as EMGD, Oak Trail
-0/0x40/0x80 as psb_video. There is no hue control, since neither programs one.
+The colour controls' defaults, brightness/contrast/saturation, depend on the chip: Poulsbo -5/0x43/0x91 as
+EMGD, Oak Trail 0/0x40/0x80 as psb_video, Tunnel Creek -19/0x4b/0x91, which stretch video levels to the full
+range ([HW-TNC-016](../../hardware/platforms.md#hw-tnc-016)). There brightness and contrast belong together: a
+program that sets one of them should set both. There is no hue control: hue stays 0 on every chip.
 
 Both colour enums come from the core's helper, with its names and plane state fields.
 
@@ -174,7 +176,8 @@ Observed on the hardware:
 - Poulsbo's colours and colour controls, XRGB8888 included, on a captured VGA output;
 - on the Q550/C also Xv's overlay and VA video on the HDMI pipe B, and Oak Trail's colour matrices on
   its captured output (HW-OVL-005). Not measured: Oak Trail's colour controls;
-- on Tunnel Creek's HDMI pipe B, NV12 stills in BT.601 and BT.709, VA video and Xv
+- on Tunnel Creek's HDMI pipe B, NV12 stills in BT.601 and BT.709 with the colour controls and
+  the colour key, VA video and Xv
   ([HW-TNC-016](../../hardware/platforms.md#hw-tnc-016)).
 
 ### Events and commit waits
@@ -273,7 +276,7 @@ double-precision model.
 | --- | --- | --- | --- |
 | Poulsbo | EMGD's PLB rules | three, up to 1024/1280 source pixels | phases, colour defaults |
 | Oak Trail | psb_video's | two | its scale rounding, zero phases |
-| Tunnel Creek | Poulsbo's | as Poulsbo | split picture addresses, whole fetch counts, vertical filter tables with two line buffers too (HW-TNC-016) |
+| Tunnel Creek | Poulsbo's | as Poulsbo | split picture addresses, whole fetch counts, vertical filter tables with two line buffers too, its own colour defaults (HW-TNC-016) |
 
 The polyphase coefficients are a Hann-windowed sinc, 17 phases, rounded to the register's 16-bit
 float so that each phase sums to exactly 1.0. The method, with its order of rounding corrections,

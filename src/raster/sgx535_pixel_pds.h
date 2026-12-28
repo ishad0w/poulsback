@@ -43,7 +43,7 @@ struct sgx535_pixel_pds_request {
      * texture (20) */
     uint32_t texture_mask;
     uint32_t texture[SGX535_PIXEL_PDS_MAX_ITERATIONS][3];
-    uint32_t per_instance; /* 0/1; isolated varying-flow task, without phase2 */
+    uint32_t per_instance; /* 0/1: each pixel branches by itself (per-pixel flow) */
 };
 
 struct sgx535_pixel_pds {
@@ -62,8 +62,8 @@ static inline uint32_t sgx535_pixel_pds_outputs(uint32_t iteration_count, uint32
     return 1u + iteration_count + (uint32_t)__builtin_popcount(texture_mask);
 }
 
-/* false: a temporary count above 96, phase 2 odd or past the entry's 2048 16-byte units or beside
- * per_instance, more than 12 iterations, a texture bit past them, or more than 24 outputs. */
+/* false: a temporary count above 96, phase 2 odd or past the entry's 2048 16-byte units,
+ * more than 12 iterations, a texture bit past them, or more than 24 outputs. */
 bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *request,
                             struct sgx535_pixel_pds *program);
 

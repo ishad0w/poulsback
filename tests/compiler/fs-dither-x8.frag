@@ -6,9 +6,9 @@
 // picture read from an FBO, alpha set to one, then an ordered dither from a 64x64 threshold
 // texture at the window position before the rounding to 8 bits. On a window without alpha
 // (an X8 target) no epilogue reads the alpha, so the alpha-dead body skips its dither (a sum,
-// the floor's two instructions and the scale) and keeps R, G and B bit for bit.
-// instructions-at-most 32
-// alpha-dead-saves-at-least 4
+// the floor and the scale) and keeps R, G and B bit for bit.
+// instructions-at-most 26
+// alpha-dead-saves-at-least 3
 varying vec2 texcoord0;
 uniform sampler2D picture;
 uniform sampler2D threshold;

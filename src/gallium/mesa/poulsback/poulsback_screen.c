@@ -27,10 +27,14 @@
 #include <stdio.h>
 #include <xf86drm.h>
 /* What glGetProgramivARB reports and Mesa's parser enforces (arb-instruction-limit.patch), in vec4
- * instructions, which both backends scalarize into about four of their own each: a quarter of a
- * backend's entries, less a sixteenth of them for the program's fixed code and for the instructions
- * that take more. The extensions' minimums are 128 vertex and 72 fragment instructions. */
-#define ARB_VERTEX_INSTRUCTIONS ((SGX535_VERTEX_MAX_INSTRUCTIONS + 1u) / 4u - 64u)
+ * instructions, which both backends scalarize. The vertex stage's 4095 entries hold so many of most
+ * instructions. They do not hold as many compares of two variables, SLT and SGE with 32 entries
+ * each, or reads of `c[a.x + n]`, and dozens of parameters that are each read again much later can
+ * need more than the 64 temporaries: such a program loads, and its draws are skipped with the
+ * reason. The fragment stage's are a quarter of its entries, less a sixteenth of them for the
+ * program's fixed code and for the instructions that take more than four. The extensions' minimums
+ * are 128 vertex and 72 fragment instructions. */
+#define ARB_VERTEX_INSTRUCTIONS 192u
 #define ARB_FRAGMENT_INSTRUCTIONS (SGX535_FS_MAX_INSTRUCTIONS / 4u - 128u)
 _Static_assert(ARB_VERTEX_INSTRUCTIONS >= 128u && ARB_FRAGMENT_INSTRUCTIONS >= 72u,
                "the ARB limits keep their minimums");
@@ -46,7 +50,7 @@ struct poulsback_screen {
 static const char *name(struct pipe_screen *s)
 {
     if (s->caps.vendor_id == 0x8086) {
-        if (s->caps.device_id == 0x8108 || s->caps.device_id == 0x8109)
+        if (poulsback_gma500(s))
             return "Intel(R) GMA 500 (PowerVR SGX535) Poulsback";
         if (s->caps.device_id >= 0x4100 && s->caps.device_id <= 0x4108)
             return "Intel(R) GMA 600 (PowerVR SGX535) Poulsback";
@@ -131,10 +135,8 @@ static bool is_format_supported(struct pipe_screen *s, enum pipe_format format,
         const bool packed =
             format == PIPE_FORMAT_B5G6R5_UNORM || format == PIPE_FORMAT_B5G5R5A1_UNORM ||
             format == PIPE_FORMAT_B5G5R5X1_UNORM || format == PIPE_FORMAT_B4G4R4A4_UNORM;
-        /* Mesa asserts a cube format for S3TC, though the creation of a mipmapped NPOT DXT cube is
-         * refused (poulsback_texture.c). A rectangle takes the float and sRGB forms only, sampled: st
-         * has no fallback format for them, and the others pick BGRA8 or BGRX8, which a frame can
-         * render. */
+        /* A rectangle takes the float and sRGB forms only, sampled: st has no fallback format for
+         * them, and the others pick BGRA8 or BGRX8, which a frame can render. */
         const bool rect =
             target == PIPE_TEXTURE_RECT &&
             (format == PIPE_FORMAT_R16G16B16A16_FLOAT || format == PIPE_FORMAT_R32G32B32A32_FLOAT ||
@@ -246,6 +248,11 @@ static void init_caps(struct pipe_screen *screen)
      * texture uploads, cutting frames that the context splits only at its own capacity limits. Not
      * measured with such a run. */
     c->max_texture_upload_memory_budget = 0;
+    /* Mesa converts texels in a map of the texture. PIPE_TEXTURE_TRANSFER_BLIT would make each
+     * upload that converts (BGRA8 into BGRX8, a light map) a staging texture and a blit, a draw
+     * that first loads the whole target. A large read of a write-combined image is staged
+     * (staged_read); a compressed texture is read by a blit either way. */
+    c->texture_transfer_modes = 0;
     /* The loss reaches robust contexts as an unknown reset (poulsback_lost.h). The second cap
      * promises that a robust context's draws read inside their buffers or are skipped, and that
      * indexed reads are masked to their copies
@@ -311,6 +318,8 @@ static void init_caps(struct pipe_screen *screen)
     /* temporaries: memory words or if-else trees; uniforms: the draw's copy of the buffer */
     vs->indirect_temp_addr = true;
     vs->indirect_const_addr = true;
+    /* integers are whole floats in both stages (integer-precision.patch) */
+    vs->integers_as_floats = true;
     /* st calls the setter for every advertised slot, and the context binds no shader buffers,
      * images or atomics. The number of samplers is the units that still link when each is read in
      * USE (poulsback_vertex.h). */
@@ -318,8 +327,8 @@ static void init_caps(struct pipe_screen *screen)
     vs->max_hw_atomic_counters = vs->max_hw_atomic_counter_buffers = 0;
     vs->max_texture_samplers = vs->max_sampler_views = POULSBACK_VERTEX_TEXTURE_UNITS;
     vs->max_const_buffers = 1;
-    _Static_assert(POULSBACK_FRAGMENT_UNIFORM_BYTES == 4u * SGX535_FS_UNIFORM_DWORDS,
-                   "the screen reports the dwords the fragment adapter reads");
+    _Static_assert(2u * POULSBACK_FRAGMENT_UNIFORM_BYTES == 4u * SGX535_FS_UNIFORM_DWORDS,
+                   "the fragment adapter reads what the screen reports and state behind it");
     /* ARB_fragment_program needs at least 24 texture instructions, 4 indirections and 10
      * attributes. A texture read costs only instructions and constants, so the program's size
      * bounds it. The indirections stay at 8, since more would turn on the GLSL linker's varying
@@ -338,11 +347,16 @@ static void init_caps(struct pipe_screen *screen)
                                     /* an indexed load from the draw's copy of the buffer, or
                                      * selects */
                                     .indirect_const_addr = true,
-                                    .max_texture_samplers = POULSBACK_FRAME_FRAGMENT_TEXTURES,
+                                    /* what GL reports; a program links with as many as a draw
+                                     * takes (linked-samplers.patch). Programs that size themselves
+                                     * by the report would read more textures than the pixel PDS
+                                     * issues, at several times the cost of a pixel. */
+                                    .max_texture_samplers = 8,
                                     .max_sampler_views = POULSBACK_FRAME_FRAGMENT_TEXTURES,
                                     /* Mesa pairs packed uniforms with native integers; the compiler
                                      * refuses the integer operations it lacks */
                                     .integers = true,
+                                    .integers_as_floats = true,
                                     .supported_irs = 1 << PIPE_SHADER_IR_NIR};
 }
 /* The hints change nothing here; other flags are refused. */

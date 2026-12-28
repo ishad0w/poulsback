@@ -352,13 +352,14 @@ const struct sgx535_scene_register sgx535_scene_raster[SCENE_RASTER_REGISTERS] =
     {0x41c, 0x1e3ce508},
     {0x420, 0x1e3ce508},
     /* The units exponent (7:0): one polygon-offset unit is 2^(that + an exponent of the depth), on
-     * flat planes the fragment's. -15 makes GL's r 2^-16 at depths from 0.5: the r of the coarsest
-     * depth format the driver exposes (Z16, whose planes are Z24's), 2^8 float32 steps. The -23
-     * that EMGD writes (one float32 step) leaves sloped polygons with identical vertices and units
-     * +-1 equal, which GL's r forbids. The factor adjustment (15:8) is 0, as EMGD leaves it: an
-     * ISPB factor field F offsets depth by F x (|dz/dx| + |dz/dy|), and sgx535_isp_words.c writes
-     * GL's factor cast toward zero. */
-    {0x424, 0xf1},
+     * flat planes the fragment's. -17 makes GL's r 2^-18 at depths from 0.5, 64 steps of Z24 (Z16's
+     * planes are Z24's too), and still 16 at depths from 1/8: two surfaces of the same corners were
+     * measured to need up to 10. A larger unit moves decals through what lies close before them.
+     * The -23 that EMGD writes (one float32 step) leaves sloped polygons with identical vertices
+     * and units +-1 equal, which GL's r forbids. The factor adjustment (15:8) is 0, as EMGD leaves
+     * it: an ISPB factor field F offsets depth by F x (|dz/dx| + |dz/dy|), and sgx535_isp_words.c
+     * writes GL's factor cast toward zero. */
+    {0x424, 0xef},
     {0x42c, 0},
     [SCENE_RASTER_ZLSCTL] = {0x480, 0}, /* sgx535_scene_zlsctl */
     /* the depth bases */

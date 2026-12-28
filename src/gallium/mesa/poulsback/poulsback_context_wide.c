@@ -55,8 +55,8 @@ bool poulsback_wide_inside(const struct poulsback_wide_view *v, const struct sgx
             r->y1 <= (int32_t)(v->y + v->stage_height));
 }
 
-/* One axis: the origins FIRST to LAST whose stage holds LO..HI and whose vertex range (-1024 to
- * 2048 from the origin) holds REACH_LO..REACH_HI; false: none. */
+/* One axis: the origins FIRST to LAST whose stage holds LO..HI and that have REACH_LO..REACH_HI at
+ * -1024 to 2048, which the vertex range holds; false: none. */
 static bool reach_span(int32_t lo, int32_t hi, int32_t reach_lo, int32_t reach_hi, uint32_t stage,
                        uint32_t size, int32_t *first, int32_t *last)
 {
@@ -124,7 +124,7 @@ static struct sgx535_rect bounds_rect(const float low[2], const float high[2])
                                 (int32_t)ceilf(CLAMP(high[1], -limit, limit))};
 }
 /* What the vertex range must hold for viewport VP: clipped to -1024 and the drawable's far edge,
- * where the last stage ends and a vertex past it may clamp. */
+ * where the last stage ends. */
 static struct sgx535_rect viewport_reach(const struct poulsback_wide_view *v,
                                          const struct pipe_viewport_state *vp)
 {
@@ -443,7 +443,7 @@ int poulsback_context_wide_bind(struct poulsback_context *c,
         w->has_clear_z = w->has_clear_s = false;
         w->z_lost = w->s_lost = (struct sgx535_rect){0};
         w->depth_seen = 0;
-        poulsback_wide_depth_sync(w, p_atomic_read(poulsback_resource_wide_depth_writes(z)));
+        poulsback_wide_depth_sync(w, p_atomic_read(poulsback_resource_depth_writes(z)));
     }
     if (z) {
         const int e = plane_select(c, NULL);
@@ -472,6 +472,12 @@ void poulsback_context_wide_states(struct poulsback_context *c)
         c->viewport = w->viewport;
         c->scissor = w->scissor;
         w->moved = false;
+    }
+    c->viewport_past = false;
+    for (unsigned a = 0; a < 2u; a++) {
+        const float t = c->viewport.translate[a],
+                    band = POULSBACK_CLIP_BAND * fabsf(c->viewport.scale[a]);
+        c->viewport_past |= t - band < POULSBACK_VERTEX_LOW || t + band > POULSBACK_VERTEX_HIGH;
     }
     c->state_serial++;
 }
@@ -509,7 +515,7 @@ int poulsback_context_wide_plane_use(struct poulsback_context *c, const struct s
         return 0;
     use_s &= has_stencil(w->depth);
     write_s &= has_stencil(w->depth);
-    uint32_t *writes = poulsback_resource_wide_depth_writes(w->depth);
+    uint32_t *writes = poulsback_resource_depth_writes(w->depth);
     poulsback_wide_depth_sync(w, p_atomic_read(writes));
     const char *refusal = poulsback_wide_plane_shadowed(w, mask, use_z, use_s);
     if (refusal) {
@@ -569,7 +575,6 @@ bool poulsback_wide_vertex_rect(const struct poulsback_wide_view *v, const struc
     const struct sgx535_rect reach = bounds_rect(low, high);
     if (!poulsback_wide_settled(v, out, &reach))
         poulsback_wide_place(&moved, out, &reach);
-    /* a vertex on the stage's far edge, 2048, clamps to 2047.9375: no pixel centre moves */
     return low[0] >= (float)moved.x - 1024.0f && high[0] <= (float)moved.x + 2048.0f &&
            low[1] >= (float)moved.y - 1024.0f && high[1] <= (float)moved.y + 2048.0f;
 }
@@ -791,7 +796,7 @@ int poulsback_context_wide_clear_commit(struct poulsback_context *c, int status)
     /* Another context's planes see the depth written; a buffer this clear leaves out keeps another
      * context's loss. */
     if ((plan.depth || plan.stencil_whole) && w->depth) {
-        uint32_t *writes = poulsback_resource_wide_depth_writes(w->depth);
+        uint32_t *writes = poulsback_resource_depth_writes(w->depth);
         poulsback_wide_depth_sync(w, p_atomic_read(writes));
         poulsback_wide_plane_cleared(w, &plan);
         poulsback_wide_depth_written(w, writes);

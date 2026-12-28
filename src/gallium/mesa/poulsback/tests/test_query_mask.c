@@ -167,7 +167,8 @@ static struct bound bind_draw(struct poulsback_context *c)
     const uint8_t counter = poulsback_context_query_counter_peek(c);
     draw_calls = sink_calls = 0;
     draw_tag = sink_tag = 0xff;
-    f = gpu_fragment_bind(c, &info, textures, false, false, counter, 0, &stencil, &dirty, &refusal);
+    f = gpu_fragment_bind(c, &info, textures, false, false, counter, 0, 0, &stencil, &dirty,
+                          &refusal);
     CHECK(f && !refusal);
     r.draws = draw_calls, r.sinks = sink_calls;
     r.tag = r.draws ? draw_tag : sink_tag;

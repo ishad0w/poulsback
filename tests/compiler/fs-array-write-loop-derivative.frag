@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 // fs-array-write-loop.frag with dFdx and dFdy in its colour: the derivatives make it a quad
-// program, which has no scratch accesses (fs_emit.c local_area), so the scratch form does not
-// compile (fs_nir.c scratch_choice, compiled_cost) and the array keeps its if-else trees.
+// program, which takes the scratch form as well, its base and accesses in the invalid pixels too.
 // instructions-at-least 1
 uniform float one;
 uniform int count;

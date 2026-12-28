@@ -23,6 +23,17 @@ struct poulsback_fragment;
 /* NULL with *REFUSAL set. */
 struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *nir,
                                                      const char **refusal);
+/* The same with RESERVED constant words left free (sgx535_fs_from_nir_reserved). */
+struct poulsback_fragment *poulsback_fragment_create_reserved(const struct nir_shader *nir,
+                                                              uint32_t reserved,
+                                                              const char **refusal);
+/* Whether its per-pixel loops stand in an if, which leaves no room for a second phase: a draw with
+ * an alpha test or a stencil write takes the program of
+ * poulsback_fragment_create_unguarded. */
+bool poulsback_fragment_guarded(const struct poulsback_fragment *f);
+struct poulsback_fragment *poulsback_fragment_create_unguarded(const struct nir_shader *nir,
+                                                               uint32_t reserved,
+                                                               const char **refusal);
 /* The load draw's program: unit 0 at TC0 is the colour. NULL without memory. */
 struct poulsback_fragment *poulsback_fragment_create_load(void);
 /* Reads one logical slice of a physical volume into its 2D staging image. */
@@ -40,20 +51,19 @@ bool poulsback_fragment_reads_color(const struct poulsback_fragment *f);
 bool poulsback_fragment_reads_point_coord(const struct poulsback_fragment *f);
 /* Of the last poulsback_fragment_draw's program; 0 without a loop. */
 uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f);
-/* Whether loops that stop at CAP rounds are cut short under constant buffer CB; false when their
- * bound is unknown. *NAME is the program's. */
-bool poulsback_fragment_loop_truncated(const struct poulsback_fragment *f, uint32_t cap,
-                                       const void *cb, uint32_t bytes, const char **name);
-/* Whether every loop ends by itself within CAP rounds; false when a bound is unknown. */
-bool poulsback_fragment_loop_finishes(const struct poulsback_fragment *f, uint32_t cap,
-                                      const void *cb, uint32_t bytes);
+/* Of the last poulsback_fragment_draw; NULL without a loop. */
+const struct sgx535_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f);
+/* Whether the program has a loop, whatever variant draws it. */
+bool poulsback_fragment_loops_at_all(const struct poulsback_fragment *f);
+const char *poulsback_fragment_name(const struct poulsback_fragment *f);
 /* Whether its loops were unrolled to their static bound: the whole code runs per pixel, without a
  * cap. */
 bool poulsback_fragment_unrolled(const struct poulsback_fragment *f);
 /* In the order the vertex program outputs them; their count. */
 uint32_t poulsback_fragment_tcs(const struct poulsback_fragment *f,
                                 struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS]);
-uint32_t poulsback_fragment_folds(const struct poulsback_fragment *f,
+/* The dwords that key the variants of F, made of NIR. */
+uint32_t poulsback_fragment_folds(const struct poulsback_fragment *f, const struct nir_shader *nir,
                                   struct sgx535_fs_fold out[SGX535_FS_FOLDS]);
 uint32_t poulsback_fragment_samplers(const struct poulsback_fragment *f);
 /* Whether the last draw's body packs COL0 under a chained colour word
@@ -123,11 +133,14 @@ struct poulsback_fragment_texture {
     /* a vertex unit whose levels USE decodes and filters (sgx535_vertex_sampler.levels), each
      * through its own nearest words; the mip filter: 1 NEAREST, 2 LINEAR, 0 none */
     uint8_t vertex_levels, vertex_mip, vertex_min_linear, vertex_mag_linear;
+    /* whatever a read's LOD, its texel is level 0's through one filter (sgx535_fs_key.level0) */
+    bool level0;
     /* From here on a form with levels of its own alone has contents
      * (poulsback_fragment_texture_bytes): each level's words, a stride one's by plane, and size */
     uint32_t level_words[SGX535_FS_MAX_STRIDE_LEVELS][4][3];
     uint32_t level_size[SGX535_FS_MAX_STRIDE_LEVELS][2];
-    /* a padded cube's levels: F32 logical size, F32 2 / stored size */
+    /* a padded cube's levels, and a vertex POT_BASE read's: F32 logical size, F32 2 / stored size
+     */
     uint32_t cube_scale[SGX535_FS_MAX_CUBE_LEVELS][2];
 };
 /* The bytes of T that have contents: what a copy takes and a compare may look at. */
@@ -140,8 +153,7 @@ static inline size_t poulsback_fragment_texture_bytes(const struct poulsback_fra
 }
 struct poulsback_fragment_state {
     bool flat;
-    bool clamped;           /* the vertex colour lies in [0, 1] (clamp_vertex_color) */
-    bool derivative_target; /* the target and tests take a program with derivatives */
+    bool clamped; /* the vertex colour lies in [0, 1] (clamp_vertex_color) */
     /* the vertex outputs that are the same on every vertex, by location below 64: a draw of filled
      * triangles may iterate them flat */
     uint64_t invariant;
@@ -152,7 +164,11 @@ struct poulsback_fragment_state {
     /* HEIGHT: the window's rows above the target's row 0 plus its own (gl_FragCoord.y = height -
      * y); FRAG_X: the window's column of the target's column 0 (a wide window's stage origin) */
     uint32_t bytes, height, frag_x;
-    uint64_t pixels; /* the loop cap's instances (the last-draw match compares its SA word) */
+    /* the loops' instances (the last-draw match compares their cap's SA word): the whole draw's,
+     * and those of its narrowest band */
+    uint64_t pixels, band_pixels;
+    uint64_t vertex_loops; /* the whole draw's charge for the vertex program's loops */
+    bool second_face;      /* of a pair: its loops keep the first one's cap */
     struct sgx535_isp_state isp;
     struct sgx535_fs_epilogue_key key;
     bool swap_rb; /* the target's tile holds R and B exchanged (poulsback_scene_color_swap_rb) */
@@ -164,9 +180,6 @@ struct poulsback_fragment_state {
     const uint32_t *viewport;
     uint64_t frame; /* the open frame's number (0: none yet): its memory copy */
 };
-/* Whether T's words are the dependent gamma read's one witnessed form: one BGRA8
- * stride plane, nearest and clamped, with the descriptor's actual dimensions. */
-bool poulsback_fragment_gamma_canonical(const struct poulsback_fragment_texture *t);
 /* The SA word of a constant of KIND and VALUE from the textures T of UNITS into *WORD. False for a
  * kind that is no texture's or a word the capture did not fill. */
 bool poulsback_fragment_texture_constant(const struct poulsback_fragment_texture *t, uint32_t units,

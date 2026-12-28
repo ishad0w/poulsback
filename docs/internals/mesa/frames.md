@@ -294,10 +294,10 @@ publication stop the context.
 At destroy a context that met capacity writes
 `poulsback: capacity: R reclaims, S splits, K skipped, D frames dropped, L loop-budget jobs`.
 L counts jobs started early because the open frame's charge would pass
-`SGX535_LOOP_JOB` ([loop budget](../compiler/index.md#splitting-a-frame-into-jobs)). A
-frame with a depth attachment splits through the engine's F32Z scratch, which keeps its
-depth exact, and without that scratch through the attachment's own store, which rounds
-it once per split.
+`SGX535_LOOP_JOB`, or what a job with loops may hold
+([loop budget](../compiler/index.md#splitting-a-frame-into-jobs)). A frame with a depth
+attachment splits through the engine's F32Z scratch, which keeps its depth exact, and without that
+scratch through the attachment's own store, which rounds it once per split.
 
 ### No allocation after an append
 
@@ -574,7 +574,7 @@ uncleared FBO or window, which st's `glInvalidate*` does not reach. Every condit
   [mixed framebuffer](resources.md#mixed-framebuffers); a depth or stencil attachment only when
   the draw neither tests nor writes it (no depth test, depth write or stencil test): the
   attachment keeps its own load;
-- no depth copy, no polygon-offset pair, and not a draw rendered in bands;
+- no depth copy, no [face pair](draw-state.md#face-mode-pairs), and not a draw rendered in bands;
 - no blend, logic op, alpha test, alpha to coverage or discard; the colour mask writes every
   channel the format stores (an X8 channel need not be written);
 - filled, unculled triangles without stipple or clip planes, the viewport and the scissor (when
@@ -798,9 +798,9 @@ corner, never with a moved origin.
 
 #### Why the origin stays
 
-The SGX535 holds a vertex position only at frame pixels -1024 to 2047 (its X and Y are 16-bit
-fixed point with 4 fraction bits, offset 1024, maximum 3071) and clamps one outside that range
-without moving its varyings.
+The SGX535 holds a vertex position only at frame pixels -1024 to 3071.9375 (its X and Y are fixed
+point with 12 bits and 4 fraction bits, offset 1024) and clamps one outside that range without
+moving its varyings ([measured](../../hardware/3d.md#geometry-and-raster-conventions)).
 
 A vertex a GPU program places is unknown when the region is chosen.
 
@@ -862,7 +862,7 @@ within the bounds.
 
 While the bounds round up to a region smaller than the target, its draws carry MTE
 viewport words even under the window's default viewport, so that each names its cover (as a draw
-whose polygon offset units pass ISPB's field always does).
+with polygon offset units always does).
 A draw without a cover (the load draw, a CPU draw) still keeps the use whole. The
 region is the tiles the box rounds out to, under the conditions above.
 
@@ -1181,15 +1181,16 @@ Other images, a texture's included, keep the 2048 limit.
   whose mask (the viewport cut by an enabled scissor) leaves the stage submits the open frame and
   moves the stage over the mask: its corner aligned down to 32 pixels where the mask still fits
   (whole tiles), clamped into the drawable.
-- The origin also keeps the viewport inside the SGX535's vertex range, -1024 to 2048 from it
+- The origin also keeps the viewport at -1024 to 2048 from it, inside the SGX535's vertex range
   (`poulsback_wide_place`): under a small scissor at column 1900 of a 3840-wide window, the stage
   stands at 1024, not 1792, so a vertex at column 0 stays in range.
 
     A GL viewport (at most 2048 wide, clipped to -1024 and the drawable's far edge) always has such
     an origin; a stage that holds the mask but not the viewport's reach moves too.
 
-    A viewport that hangs past the drawable's far edge clamps vertices there: a narrow window's
-    frame clamps only past 2047, but the last stage ends at the drawable's edge.
+    A viewport whose clip band leaves the range all the same, far past a drawable's edge or at a
+    stage deep inside it, has its part inside the range
+    ([viewports past the vertex range](draw-state.md#viewports-past-the-vertex-range)).
 
 - Mesa's own draws take the whole drawable's viewport: `glBitmap`, `glDrawPixels`, `glCopyPixels`'
   textured quad, a masked clear's quad (`clear_with_quad`), `glDrawTex` and util_blitter's scaled
@@ -1332,7 +1333,7 @@ depth, its planes and its last whole clears; they are bound again with the depth
 another depth releases them.
 
 The planes are the context's own, so the depth counts the draws and clears every context makes
-through its planes (`poulsback_resource_wide_depth_writes`).
+through its planes (`poulsback_resource_depth_writes`).
 
 A context holds none of the depth when its last seen count differs at:
 

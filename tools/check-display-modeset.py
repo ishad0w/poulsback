@@ -129,6 +129,7 @@ ITEMS = {
         r"static struct psb_intel_sdvo \*to_psb_intel_sdvo\(",
         r"static struct psb_intel_sdvo \*intel_attached_sdvo\(",
         r"static void psb_intel_sdvo_write_sdvox\(",
+        r"static bool psb_intel_sdvo_exchange\(",
         r"static bool psb_intel_sdvo_set_value\(",
         r"static bool\npsb_intel_sdvo_get_value\(",
         r"static bool psb_intel_sdvo_set_target_input\(",

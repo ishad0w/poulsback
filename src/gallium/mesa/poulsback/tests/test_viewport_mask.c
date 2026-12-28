@@ -775,8 +775,7 @@ static void wide_vertices(void)
     /* the whole window's quad (a masked clear, a scaled blit): more than one stage */
     low[0] = 0.0f, high[0] = 2944.0f;
     CHECK(!poulsback_wide_vertex_rect(&v, &whole, low, high, &r));
-    /* a glyph past the window's right edge: its vertex beyond the stage's 2047 would be clamped
-     * with its varyings left where they were */
+    /* a glyph past the window's right edge: one vertex farther than 2048 from every origin */
     low[0] = 2930.0f, high[0] = 2962.0f;
     CHECK(!poulsback_wide_vertex_rect(&v, &whole, low, high, &r));
     /* off the window: nothing drawn, nothing moved */
@@ -930,7 +929,7 @@ static void wide_tile_pixels(void)
     active = NULL;
 }
 /* The stage's origin keeps the pixels a draw's vertices may reach (its viewport) inside the
- * SGX535's vertex range, -1024 to 2048 from it, wherever an origin over the mask can. */
+ * SGX535's vertex range, at -1024 to 2048 from it, wherever an origin over the mask can. */
 static void wide_reach(void)
 {
     struct poulsback_wide_view v;
@@ -1575,8 +1574,8 @@ static void region_box(void)
     viewport(&c, 160, 100, 64, 64, false);
     gpu_draw(&c, false);
     CHECK(region_at(&c, 160, 80, 224, 160));
-    /* The ISP clamps a vertex outside frame pixels -1024..2047 without its varyings: VAIO P's
-     * shm-damage box 1380,208 134 x 151 on a 1600 x 768 compositor output, whose surface quad
+    /* The ISP clamps a vertex outside frame pixels -1024..3071 without its varyings: the
+     * damage box 1380,208 134 x 151 on a 1600 x 768 compositor output, whose surface quad
      * spans the target, renders from the origin (the writer's frame), so its left vertices stay
      * at 0, not -1376, while only the tiles from 1376,208 render */
     scene(&c, 1600, 768);

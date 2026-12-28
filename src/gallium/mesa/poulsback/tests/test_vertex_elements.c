@@ -233,6 +233,9 @@ void poulsback_metrics_compiled(enum poulsback_metrics_compile what)
 void poulsback_metrics_loop_unwitnessed(void)
 {
 }
+void poulsback_metrics_work_given_up(void)
+{
+}
 void poulsback_ws_render_sequence(struct poulsback_ws_render *r, uint64_t *address,
                                   uint32_t *handle)
 {

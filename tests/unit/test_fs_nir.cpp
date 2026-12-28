@@ -9,7 +9,8 @@
  *    control flow by lane masks on an out-of-SSA clone) and the USSE model
  *    (tests/unit/sgx535_use_sim.c) run the original NIR and our words on
  *    the same random inputs, and COLOR0, depth and discard must agree (not
- *    in a lane where NIR computed a NaN: GLSL's undefined results). COLOR0 is
+ *    in a lane where NIR computed a NaN: GLSL's undefined results). The interpreter's sums
+ *    and products round as the USSE's (sgx535_sim_multiply_add). COLOR0 is
  *    the body's four F32 operands, or for a colour of bytes the B8G8R8A8 dword
  *    the linked variant writes to o0 (sgx535_fs_color_form).
  * usage: poulsback-fs-nir [--words] [--rounds N] [--seed S] VERT FRAG
@@ -23,13 +24,17 @@
  * instructions and its wdf (without nop.end and the epilogue); a stated bound implies
  * --require-admitted. A comment `alpha-dead-saves-at-least N` also compiles the body under key
  * alpha_dead (a target that stores no alpha): it has at least N instructions fewer, an F32 colour
- * like the body's, and its R, G and B equal the body's bit for bit in every round.
+ * like the body's, and its R, G and B equal the body's bit for bit in every round. A comment
+ * `reserved-constants N` adapts it as for a draw that wants N more constant words
+ * (sgx535_fs_from_nir_reserved), which the body must then leave.
  * Exit 0: agreed (the line says OK), refused (named site), or GLSL that does not compile, link or
  * lower here;
  * 1: a difference, no value compared, more than half of the lanes with a NaN in NIR, a word the
  * model cannot decode, other compare counts than stated, a body outside its stated bounds, a body
  * or linked variant with two branches or two pcoeff in one instruction pair, or a refusal or such
  * GLSL under --require-admitted.
+ * The body that leaves its work on uniforms to the draw (key compute) runs in every round too and
+ * gives the first one's colour, depth and discard bit for bit.
  * --vertex does the same for the pair's vertex stage (vertex_words below): its linked words against
  * NIR, every output NIR stores, with all instances valid and with some of them invalid. It
  * prints one VERTEX line; a comment `vertex-instructions-at-most N` in VERT bounds the linked
@@ -150,27 +155,53 @@ static unsigned dwords(const glsl_type *type, bool)
     return glsl_count_dword_slots(type, false);
 }
 
+/* The samplers of a uniform that share a name, whatever arrays stand round it: s[].t of an array of
+ * structs is one, of as many units as the arrays have elements. */
+struct SamplerName {
+    const nir_variable *var;
+    std::string path; /* the struct members below VAR */
+    unsigned base;
+    bool shadow;
+};
+/* The units of the fragment stage whose sampler compares. */
+static bool shadow_unit[SGX535_FS_MAX_SAMPLERS];
+
+static void name_samplers(const nir_variable *var, const glsl_type *type, const std::string &path,
+                          unsigned count, std::vector<SamplerName> &names, Textures &textures)
+{
+    if (glsl_type_is_array(type)) {
+        name_samplers(var, glsl_get_array_element(type), path, count * glsl_get_length(type), names,
+                      textures);
+        return;
+    }
+    if (glsl_type_is_struct(type))
+        for (unsigned k = 0; k < glsl_get_length(type); k++)
+            name_samplers(var, glsl_get_struct_field(type, k), path + "." + std::to_string(k),
+                          count, names, textures);
+    if (!glsl_type_is_sampler(type))
+        return;
+    names.push_back({var, path, (unsigned)textures.size(), glsl_sampler_type_is_shadow(type)});
+    enum glsl_sampler_dim dim = glsl_get_sampler_dim(type);
+    unsigned axes = dim == GLSL_SAMPLER_DIM_1D                                   ? 1u
+                    : dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE ? 3u
+                                                                                 : 2u;
+    for (unsigned element = 0; element < count; element++) {
+        textures.emplace_back(axes);
+        /* no two units of one size, so that a program that asks for another's is caught */
+        textures.back().size[0] += (float)(textures.size() - 1);
+    }
+}
+
 /* Sampler uniforms in declaration order are units 0, 1, ...; arrays take one per element. */
 static bool lower_samplers(nir_shader *nir, Textures &textures)
 {
-    std::vector<nir_variable *> vars;
-    std::vector<unsigned> base;
-    unsigned units = 0;
+    std::vector<SamplerName> names;
     nir_foreach_variable_with_modes(var, nir, nir_var_uniform)
-    {
-        if (!glsl_type_is_sampler(glsl_without_array(var->type)))
-            continue;
-        vars.push_back(var);
-        base.push_back(units);
-        unsigned count = glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
-        enum glsl_sampler_dim dim = glsl_get_sampler_dim(glsl_without_array(var->type));
-        unsigned axes = dim == GLSL_SAMPLER_DIM_1D                                   ? 1u
-                        : dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE ? 3u
-                                                                                     : 2u;
-        for (unsigned element = 0; element < count; element++)
-            textures.emplace_back(axes);
-        units += count;
-    }
+        name_samplers(var, var->type, "", 1, names, textures);
+    for (const SamplerName &name : names)
+        for (unsigned unit = name.base;
+             nir->info.stage == MESA_SHADER_FRAGMENT && unit < SGX535_FS_MAX_SAMPLERS; unit++)
+            shadow_unit[unit] = name.shadow;
     nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl)
         nir_foreach_instr(instr, block)
     {
@@ -181,17 +212,38 @@ static bool lower_samplers(nir_shader *nir, Textures &textures)
         int s = nir_tex_instr_src_index(t, nir_tex_src_sampler_deref);
         if (k < 0)
             continue;
+        nir_builder b = nir_builder_at(nir_before_instr(instr));
+        unsigned element = 0, stride = 1;
+        nir_def *index = nullptr; /* what is no constant: held under the length, as Mesa has it */
+        std::string path;
         nir_deref_instr *d = nir_src_as_deref(t->src[k].src);
-        unsigned element = 0;
-        if (d->deref_type == nir_deref_type_array) {
-            if (!nir_src_is_const(d->arr.index))
-                return false;
-            element = (unsigned)nir_src_as_uint(d->arr.index);
+        for (; d->deref_type != nir_deref_type_var; d = nir_deref_instr_parent(d)) {
+            if (d->deref_type == nir_deref_type_struct) {
+                path = "." + std::to_string(d->strct.index) + path;
+                continue;
+            }
+            const unsigned length = glsl_get_length(nir_deref_instr_parent(d)->type);
+            if (nir_src_is_const(d->arr.index))
+                element += stride * (unsigned)nir_src_as_uint(d->arr.index);
+            else {
+                nir_def *at = nir_umin(&b, d->arr.index.ssa, nir_imm_int(&b, (int)length - 1));
+                at = stride == 1 ? at : nir_imul_imm(&b, at, stride);
+                index = index ? nir_iadd(&b, index, at) : at;
+            }
+            stride *= length;
         }
-        nir_variable *var = nir_deref_instr_get_variable(d);
-        for (size_t v = 0; v < vars.size(); v++)
-            if (vars[v] == var)
-                t->texture_index = t->sampler_index = base[v] + element;
+        for (const SamplerName &name : names)
+            if (name.var == d->var && name.path == path)
+                t->texture_index = t->sampler_index = name.base + element;
+        if (index) {
+            nir_src_rewrite(&t->src[k].src, index);
+            t->src[k].src_type = nir_tex_src_texture_offset;
+            if (s >= 0) {
+                nir_src_rewrite(&t->src[s].src, index);
+                t->src[s].src_type = nir_tex_src_sampler_offset;
+            }
+            continue;
+        }
         if (s >= 0)
             nir_tex_instr_remove_src(t, s);
         nir_tex_instr_remove_src(t, nir_tex_instr_src_index(t, nir_tex_src_texture_deref));
@@ -308,6 +360,31 @@ struct Interp {
     {
         return f32(at(src->ssa, lane, c).u32);
     }
+    /* Component C of the sums and products OP as the USSE rounds them; any other operation keeps the
+     * evaluator's DST. */
+    static void round_as_usse(nir_op op, const nir_const_value (*src)[NIR_MAX_VEC_COMPONENTS],
+                              unsigned c, uint32_t *dst)
+    {
+        const auto x = [&](unsigned k, unsigned at) { return f32(src[k][at].u32); };
+        const auto product = [&](unsigned at) {
+            return sgx535_sim_multiply_add(x(0, at), x(1, at), -0.0f);
+        };
+        const auto sum = [](float a, float b) { return sgx535_sim_multiply_add(a, 1.0f, b); };
+        if (op == nir_op_fadd)
+            *dst = bits(sum(x(0, c), x(1, c)));
+        else if (op == nir_op_fsub)
+            *dst = bits(sum(x(0, c), -x(1, c)));
+        else if (op == nir_op_fmul)
+            *dst = bits(product(c));
+        else if (op == nir_op_ffma)
+            *dst = bits(sgx535_sim_multiply_add(x(0, c), x(1, c), x(2, c)));
+        else if (op == nir_op_fdot2)
+            *dst = bits(sum(product(1), product(0)));
+        else if (op == nir_op_fdot3)
+            *dst = bits(sum(sum(product(2), product(1)), product(0)));
+        else if (op == nir_op_fdot4)
+            *dst = bits(sum(sum(product(3), product(2)), sum(product(1), product(0))));
+    }
     void alu(nir_alu_instr *alu, unsigned mask)
     {
         const nir_op_info *info = &nir_op_infos[alu->op];
@@ -320,6 +397,8 @@ struct Interp {
         if (!bit_size)
             bit_size = 32;
         for (unsigned lane = 0; lane < 4; lane++) {
+            if (!(mask >> lane & 1u))
+                continue;
             nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS],
                 *ptr[NIR_ALU_MAX_INPUTS];
             nir_const_value dst[NIR_MAX_VEC_COMPONENTS];
@@ -333,22 +412,26 @@ struct Interp {
             nir_eval_const_opcode(alu->op, dst, NULL, alu->def.num_components, bit_size, ptr,
                                   s->info.float_controls_execution_mode);
             for (unsigned c = 0; c < alu->def.num_components; c++) {
+                if (bit_size == 32)
+                    round_as_usse(alu->op, src, c, &dst[c].u32);
                 at(&alu->def, lane, c) = dst[c];
                 if (nir_alu_type_get_base_type(info->output_type) == nir_type_float &&
                     bit_size == 32 && std::isnan(f32(dst[c].u32)))
                     undefined[lane] = true;
             }
         }
-        (void)mask;
     }
     void tex(nir_tex_instr *t)
     {
         int coord = nir_tex_instr_src_index(t, nir_tex_src_coord);
         int proj = nir_tex_instr_src_index(t, nir_tex_src_projector);
+        int index = nir_tex_instr_src_index(t, nir_tex_src_texture_offset);
         for (unsigned lane = 0; lane < 4; lane++) {
+            const unsigned unit =
+                t->texture_index + (index >= 0 ? at(t->src[index].src.ssa, lane, 0).u32 : 0u);
             if (t->op == nir_texop_txs) {
                 for (unsigned c = 0; c < t->def.num_components; c++)
-                    at(&t->def, lane, c).i32 = (int32_t)in.textures->at(t->texture_index).size[c];
+                    at(&t->def, lane, c).i32 = (int32_t)in.textures->at(unit).size[c];
                 continue;
             }
             float c[3] = {0, 0, 0};
@@ -364,16 +447,17 @@ struct Interp {
                 c[k] *= rcp;
             if (t->sampler_dim == GLSL_SAMPLER_DIM_RECT)
                 for (unsigned k = 0; k < n && k < 2; k++)
-                    c[k] /= in.textures->at(t->texture_index).size[k];
-            uint32_t w = texel(in.textures, t->sampler_index, 0, c,
+                    c[k] /= in.textures->at(unit).size[k];
+            uint32_t w = texel(in.textures, unit, 0, c,
                                t->sampler_dim == GLSL_SAMPLER_DIM_1D ? 1u
                                : n > 2                               ? 3u
                                                                      : 2u);
             static const unsigned byte[4] = {2, 1, 0, 3};
             if (t->is_shadow) {
-                /* GL's default: LEQUAL against R, LUMINANCE (r r r 1) */
+                /* GL's default: LEQUAL of the reference, clamped to [0, 1], against R; LUMINANCE
+                 * (r r r 1) */
                 int ref = nir_tex_instr_src_index(t, nir_tex_src_comparator);
-                float r = scalar(&t->src[ref].src, lane, 0) * rcp,
+                float r = std::fmin(std::fmax(scalar(&t->src[ref].src, lane, 0) * rcp, 0.0f), 1.0f),
                       d = (float)(w >> 16 & 0xffu) / 255.0f;
                 for (unsigned k = 0; k < t->def.num_components && k < 4; k++)
                     at(&t->def, lane, k).u32 = bits(k == 3 ? 1.0f : r <= d ? 1.0f : 0.0f);
@@ -657,6 +741,7 @@ static uint32_t memory_extent(const struct sgx535_fs_nir *ir, const Inputs &in)
     std::memset(memory_copy, 0, sizeof(memory_copy));
     std::memcpy(memory_copy + 1, ir->memory, ir->memory_words * 4u);
     std::memcpy(memory_copy + 1 + ir->memory_words, in.uniform, buffer * 4u);
+    sgx535_fs_nir_integers(ir, in.uniform, memory_copy + 1 + ir->memory_words);
     return words;
 }
 
@@ -670,7 +755,42 @@ static uint64_t cap_pixels = 4u;
 static const uint32_t witness_va = 0x38000000u;
 static uint32_t witness_word;
 
-static void load(struct sgx535_sim *sim, const struct sgx535_fs_nir *ir,
+static uint32_t constant_word(const struct sgx535_fs_constant *c, const Inputs &in, uint32_t extent)
+{
+    switch (c->kind) {
+    case SGX535_FS_CONSTANT_MEMORY_MASK:
+        return extent - 1u;
+    case SGX535_FS_CONSTANT_UNIFORM:
+        return in.uniform[c->value];
+    case SGX535_FS_CONSTANT_UNIFORM_INT:
+        return bits((float)(int32_t)in.uniform[c->value]);
+    case SGX535_FS_CONSTANT_UNIFORM_BOOL:
+        return bits(in.uniform[c->value] ? 1.0f : 0.0f);
+    case SGX535_FS_CONSTANT_LITERAL:
+        return c->value;
+    case SGX535_FS_CONSTANT_TEXTURE:
+        return 0x7e000000u | (c->value & ~(SGX535_FS_TEXTURE_EXPLICIT | 3u));
+    case SGX535_FS_CONSTANT_TEXSIZE:
+        return bits(in.textures->at(c->value >> 2).size[c->value & 3u]);
+    case SGX535_FS_CONSTANT_FRAG_Y:
+        return bits(in.height);
+    case SGX535_FS_CONSTANT_FRAG_YSIGN:
+        return bits(in.ysign);
+    case SGX535_FS_CONSTANT_FRAG_X: /* the window itself: column 0 at 0 */
+        return 0;
+    case SGX535_FS_CONSTANT_FACING:
+        return in.sense;
+    case SGX535_FS_CONSTANT_LOOP_CAP:
+        return bits((float)sgx535_loop_cap(cap_pixels, c->value & 0xffffu));
+    case SGX535_FS_CONSTANT_LOCAL:
+        return local_va;
+    case SGX535_FS_CONSTANT_WITNESS:
+        return witness_va;
+    }
+    return 0;
+}
+/* False where the program's work on uniforms is not the draw's to do (sgx535_fs_compute). */
+static bool load(struct sgx535_sim *sim, const struct sgx535_fs_nir *ir,
                  const struct sgx535_fs_program *p, const Inputs &in)
 {
     std::memset(sim, 0, sizeof(*sim));
@@ -680,55 +800,14 @@ static void load(struct sgx535_sim *sim, const struct sgx535_fs_nir *ir,
     sim->memory = memory_copy;
     sim->memory_base = sim->sa[0] = 0x10000u;
     sim->memory_words = extent + 4u;
-    for (uint32_t k = 1; k < p->constant_count; k++) {
-        const struct sgx535_fs_constant *c = &p->constant[k];
-        uint32_t w = 0;
-        switch (c->kind) {
-        case SGX535_FS_CONSTANT_MEMORY_MASK:
-            w = extent - 1u;
-            break;
-        case SGX535_FS_CONSTANT_UNIFORM:
-            w = in.uniform[c->value];
-            break;
-        case SGX535_FS_CONSTANT_UNIFORM_INT:
-            w = bits((float)(int32_t)in.uniform[c->value]);
-            break;
-        case SGX535_FS_CONSTANT_UNIFORM_BOOL:
-            w = bits(in.uniform[c->value] ? 1.0f : 0.0f);
-            break;
-        case SGX535_FS_CONSTANT_LITERAL:
-            w = c->value;
-            break;
-        case SGX535_FS_CONSTANT_TEXTURE:
-            w = 0x7e000000u | (c->value & ~(SGX535_FS_TEXTURE_EXPLICIT | 3u));
-            break;
-        case SGX535_FS_CONSTANT_TEXSIZE:
-            w = bits(in.textures->at(c->value >> 2).size[c->value & 3u]);
-            break;
-        case SGX535_FS_CONSTANT_FRAG_Y:
-            w = bits(in.height);
-            break;
-        case SGX535_FS_CONSTANT_FRAG_YSIGN:
-            w = bits(in.ysign);
-            break;
-        case SGX535_FS_CONSTANT_FRAG_X: /* the window itself: column 0 at 0 */
-            w = 0;
-            break;
-        case SGX535_FS_CONSTANT_FACING:
-            w = in.sense;
-            break;
-        case SGX535_FS_CONSTANT_LOOP_CAP:
-            w = sgx535_loop_cap_word(cap_pixels, c->value);
-            break;
-        case SGX535_FS_CONSTANT_LOCAL:
-            w = local_va;
-            break;
-        case SGX535_FS_CONSTANT_WITNESS:
-            w = witness_va;
-            break;
-        }
-        sim->sa[k] = w;
-    }
+    uint32_t work[SGX535_FS_MAX_INPUTS + SGX535_FS_MAX_STEPS];
+    for (unsigned k = 0; k < p->work.inputs; k++)
+        work[k] = constant_word(&p->work.input[k], in, extent);
+    const bool computed = sgx535_fs_compute(&p->work, work);
+    for (uint32_t k = 1; k < p->constant_count; k++)
+        sim->sa[k] = p->constant[k].kind == SGX535_FS_CONSTANT_COMPUTED
+                         ? work[SGX535_FS_MAX_INPUTS + p->constant[k].value]
+                         : constant_word(&p->constant[k], in, extent);
     sim->local = local_mem, sim->local_base = local_va;
     sim->local_words = (uint32_t)(sizeof(local_mem) / sizeof(local_mem[0]));
     sim->store = &witness_word, sim->store_base = witness_va, sim->store_words = 1;
@@ -765,6 +844,7 @@ static void load(struct sgx535_sim *sim, const struct sgx535_fs_nir *ir,
             }
         }
     }
+    return computed;
 }
 
 /* C as a UNORM8 target stores it: PCKU8F32's byte (docs/internals/compiler/fragment.md#fragment-backend, colour in
@@ -891,16 +971,18 @@ static bool compare_marks_as_stated(const struct sgx535_fs_nir &ir, char **files
     return false;
 }
 
-/* The fragment stage of the pair FILES (vertex, fragment) as the fixture takes it: compiled and
- * linked by the standalone frontend, then lowered as st/mesa lowers I/O. NULL with the SHADER
- * line's reason when it cannot. */
+/* The fragment stage of the pair FILES (vertex, fragment) as the fixture takes it: compiled by the
+ * standalone frontend, linked for the screen's fragment options, then lowered as st/mesa lowers
+ * I/O. NULL with the SHADER line's reason when it cannot. */
 /* check_split_limits: link with the varying space of ten slots plus the colours */
 static bool lift_varying_limit;
 /* check_packable_varyings: link as st/mesa does for poulsback_screen.c's caps */
 static bool screen_varying_limits;
 /* check_spill_plan: the vertex stage of the pair as well, lowered alike, in VERTEX_STAGE */
 static bool want_vertex;
-/* --vertex: compile the vertex stage for the screen's options, not the frontend's */
+/* The reference of a program: no pass before the interpreter takes a floor apart. */
+static bool keep_floors;
+/* --vertex: link the vertex stage for the screen's options, too, not the frontend's */
 static bool screen_vertex_options;
 static nir_shader *vertex_stage;
 static Textures vertex_textures;
@@ -932,10 +1014,11 @@ static nir_shader *fragment_nir(gl_context *context, unsigned glsl_version, char
     context->Const.Program[MESA_SHADER_VERTEX].MaxCombinedUniformComponents = vertex_uniforms;
     /* GL_MAX_VERTEX_ATTRIBS, not the frontend's 8 */
     context->Const.Program[MESA_SHADER_VERTEX].MaxAttribs = 16;
-    /* and its fragment samplers (poulsback_screen.c: max_texture_samplers is
-     * POULSBACK_FRAME_FRAGMENT_TEXTURES, 8), not the frontend's two; the combined count of this
+    /* and its fragment samplers (poulsback_screen.c: 8 reported, and the linker takes
+     * POULSBACK_FRAME_FRAGMENT_TEXTURES, 16), not the frontend's two; the combined count of this
      * fragment-only fixture is the same 8 (the screen's adds the vertex stage's) */
     context->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 8;
+    context->Const.Program[MESA_SHADER_FRAGMENT].MaxLinkedSamplers = 16;
     context->Const.MaxCombinedTextureImageUnits = 8;
     if (screen_vertex_options)
         context->Const.Program[MESA_SHADER_VERTEX].MaxTextureImageUnits =
@@ -952,15 +1035,21 @@ static nir_shader *fragment_nir(gl_context *context, unsigned glsl_version, char
         context->Const.MaxVarying = 16,
         context->Const.Program[MESA_SHADER_VERTEX].MaxOutputComponents = 64,
         context->Const.Program[MESA_SHADER_FRAGMENT].MaxInputComponents = 64;
-    if (screen_vertex_options) {
-        pipe_screen *screen = static_cast<pipe_screen *>(std::calloc(1, sizeof(pipe_screen)));
-        assert(screen);
-        poulsback_nir_screen_init(screen);
-        for (unsigned k = 0; k < program->NumShaders; k++)
-            if (program->Shaders[k]->Stage == MESA_SHADER_VERTEX)
-                program->Shaders[k]->nir->options = screen->nir_options[MESA_SHADER_VERTEX];
-        std::free(screen);
+    pipe_screen *screen = static_cast<pipe_screen *>(std::calloc(1, sizeof(pipe_screen)));
+    assert(screen);
+    poulsback_nir_screen_init(screen);
+    for (unsigned k = 0; k < program->NumShaders; k++) {
+        const auto stage = program->Shaders[k]->Stage;
+        if (stage == MESA_SHADER_FRAGMENT || screen_vertex_options)
+            program->Shaders[k]->nir->options = screen->nir_options[stage];
+        if (stage == MESA_SHADER_FRAGMENT && keep_floors) {
+            static nir_shader_compiler_options whole;
+            whole = *screen->nir_options[stage];
+            whole.lower_ffloor = whole.lower_fceil = whole.lower_ftrunc = false;
+            program->Shaders[k]->nir->options = &whole;
+        }
     }
+    std::free(screen);
     program->data->LinkStatus = LINKING_SUCCESS;
     link_shaders_init(context, program);
     gl_nir_link_glsl(context, program);
@@ -1259,11 +1348,12 @@ static void check_guarded_loop_blend()
 
 /* The loops' known bounds (sgx535_loop_trips, docs/internals/compiler/index.md#known-bounds)
  * against the model: each program counts its bodies in COLOR0's red; for uniform values around
- * the cap of a draw of 4, 1024 x 600, 1280 x 800 and 4096 x 4096 pixels, the model's count falls
- * short of GLSL's exactly when sgx535_loop_truncated says so (for (i < u) acc += 1 with u = 64
- * at 1024 x 600 among them). A loop whose counter is no add of a constant has no known bound:
- * its program stores the truncation witness exactly when the cap cut it short, and a known one's
- * stores none. */
+ * the cap of an unknown loop in a draw of 4, 1024 x 600, 1280 x 800 and 4096 x 4096 pixels, the
+ * model's count falls short of GLSL's exactly when the known tops pass the cap (for (i < u)
+ * acc += 1 with u = 64 at 1024 x 600 among them), or, where they are one of two bounds, only then.
+ * A loop whose counter is no add of a constant, or whose limit is computed, has no known bound: its
+ * program stores the truncation witness exactly when the cap cut it short, and a known one's stores
+ * none. */
 static float loop_bodies(const struct sgx535_fs_nir &ir, const struct sgx535_fs_program &body,
                          Textures &textures, const uint32_t uniform[2], uint64_t pixels)
 {
@@ -1290,7 +1380,11 @@ static float loop_bodies(const struct sgx535_fs_nir &ir, const struct sgx535_fs_
 }
 /* A loop the cap ends leaves with whole rounds: its values are those of the rounds the cap let run,
  * at a cap of 0 those from before it, whatever the temporaries held. Each program is compared with
- * the same loops on the host, whose tops count as the cap does. */
+ * the same loops on the host, whose tops count as the cap does; as a vertex program
+ * (capped_vertex), then as a fragment program. */
+static bool capped_fragment;
+static void capped_vertex(const char *fragment, bool per_instance,
+                          void (*run)(int n, unsigned cap, float x, float y, float out[2]));
 static void check_capped_values()
 {
     static const char *const vertex =
@@ -1300,6 +1394,7 @@ static void check_capped_values()
         const char *fragment;
         bool per_instance;
         Run run;
+        bool vertex_only;
     } cases[] = {
         /* two values handed on, each to the other */
         {"uniform int n; void main() { float a = gl_TexCoord[0].x, b = gl_TexCoord[0].y; "
@@ -1314,15 +1409,15 @@ static void check_capped_values()
              }
              out[0] = a, out[1] = b;
          }},
-        /* the condition at the round's end: the value behind the loop is the round's own */
-        {"uniform int n; void main() { float a = gl_TexCoord[0].x; int i = 0; "
+        /* the condition at the round's end: the values behind the loop are the round's own */
+        {"uniform int n; void main() { vec2 a = gl_TexCoord[0].xy; int i = 0; "
          "do { a = a * 0.5 + 0.25; i++; } while (i < n); "
-         "gl_FragColor = vec4(a, gl_TexCoord[0].y, 0.0, 1.0); }\n",
+         "gl_FragColor = vec4(a, 0.0, 1.0); }\n",
          false,
          [](int n, unsigned cap, float a, float b, float out[2]) {
              unsigned top = 0;
              for (int i = 0; ++top <= cap && (i < n || !i); i++)
-                 a = a * 0.5f + 0.25f;
+                 a = a * 0.5f + 0.25f, b = b * 0.5f + 0.25f;
              out[0] = a, out[1] = b;
          }},
         /* a second exit, per pixel, with values of its own */
@@ -1345,7 +1440,7 @@ static void check_capped_values()
              out[0] = a, out[1] = h;
          }},
         /* two exits each: the outer round in which the cap ends the inner loop goes on, and when its
-         * own exit ends it, the values are those of that round's top */
+         * own exit ends it, a fragment program's values are those of that round's top */
         {"uniform int n; void main() { float a = gl_TexCoord[0].x, c = 0.0; "
          "for (int i = 0; i < n; i++) { float b = gl_TexCoord[0].y; "
          "for (int j = 0; j < n; j++) { b = b * 0.5 + 0.25; if (b > a) break; } "
@@ -1364,7 +1459,7 @@ static void check_capped_values()
                  }
                  a += b * 0.25f, c += 1.0f;
                  if (a > 1.0f) {
-                     if (top > cap)
+                     if (top > cap && capped_fragment)
                          a = a0, c = c0;
                      break;
                  }
@@ -1386,8 +1481,53 @@ static void check_capped_values()
                  }
              out[0] = a, out[1] = b;
          }},
+        /* a value each round computes anew, and one that every round computes alike */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, h = 0.0, u = 0.0; "
+         "for (int i = 0; i < n; i++) { h = a * 3.0; u = float(n) * 0.5; a = a * 0.5 + 0.25; } "
+         "gl_FragColor = vec4(h, u + a, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float, float out[2]) {
+             unsigned top = 0;
+             float h = 0.0f, u = 0.0f;
+             for (int i = 0; ++top <= cap && i < n; i++)
+                 h = a * 3.0f, u = (float)n * 0.5f, a = a * 0.5f + 0.25f;
+             out[0] = h, out[1] = u + a;
+         }},
+        /* a vector chosen in a round, whose components are read behind the loop */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x; "
+         "vec4 h = vec4(0.5, 0.75, 0.0, 1.0); int i = 0; "
+         "do { a = a * 0.5 + 0.25; if (a > gl_TexCoord[0].y) h = vec4(1.0, 0.25, 0.0, 1.0); i++; } "
+         "while (i < n); gl_FragColor = vec4(h.y, h.x + a, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float b, float out[2]) {
+             unsigned top = 0;
+             float x = 0.5f, y = 0.75f;
+             for (int i = 0; ++top <= cap && (i < n || !i); i++) {
+                 a = a * 0.5f + 0.25f;
+                 if (a > b)
+                     x = 1.0f, y = 0.25f;
+             }
+             out[0] = y, out[1] = x + a;
+         }},
+        /* what every round computes alike is read behind the loop too */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x; int i = 0; "
+         "do { a = a * 0.5 + float(n) * 0.25; i++; } while (i < n); "
+         "gl_FragColor = vec4(a, float(n) * 0.25, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float, float out[2]) {
+             unsigned top = 0;
+             for (int i = 0; ++top <= cap && (i < n || !i); i++)
+                 a = a * 0.5f + (float)n * 0.25f;
+             out[0] = a, out[1] = (float)n * 0.25f;
+         },
+         true},
     };
     for (const auto &k : cases) {
+        capped_fragment = false;
+        capped_vertex(k.fragment, k.per_instance, k.run);
+        if (k.vertex_only)
+            continue;
+        capped_fragment = true;
         static struct sgx535_fs_nir ir;
         static struct sgx535_fs_program body;
         static Inputs in;
@@ -1439,6 +1579,30 @@ static void check_capped_values()
                 }
     }
 }
+/* An AND of a varying's compare and a uniform's becomes a select by the first, in either order: the
+ * draw supplies the other one's number, and the program keeps the difference and two moves. */
+static void check_logic_of_uniforms()
+{
+    static const char *const vertex = "varying vec4 v; void main() { v = gl_MultiTexCoord0; "
+                                      "gl_Position = gl_Vertex; }\n",
+                             *const fragments[] = {
+                                 "uniform vec4 a; varying vec4 v; void main() { gl_FragColor = "
+                                 "vec4(a.x > 0.5 && v.x > a.y ? v.z : a.z, 0.0, 0.0, 1.0); }\n",
+                                 "uniform vec4 a; varying vec4 v; void main() { gl_FragColor = "
+                                 "vec4(v.x > a.y && a.x > 0.5 ? v.z : a.z, 0.0, 0.0, 1.0); }\n"};
+    for (const char *fragment : fragments) {
+        static struct sgx535_fs_nir ir;
+        static struct sgx535_fs_program body;
+        char directory[] = "/tmp/poulsback-fs-logic-XXXXXX";
+        assert(mkdtemp(directory));
+        compile_pair(directory, 120, vertex, fragment, ir, body);
+        remove_pair(directory);
+        struct sgx535_fs_key key = ir.key;
+        key.compute = 1;
+        assert(sgx535_fs_compile(ir.ir, ir.count, &key, &body) == SGX535_FS_OK);
+        assert(body.work.steps == 1 && body.instruction_count == 3);
+    }
+}
 static void check_loop_trips()
 {
     static const char *const vertex = "void main() { gl_Position = gl_Vertex; }\n";
@@ -1450,7 +1614,53 @@ static void check_loop_trips()
         bool known, integer;
         unsigned loops;
         Want want, tops, idle;
+        bool looser = false; /* the known bound may be above the loop's own */
     } cases[] = {
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; int i = 0; "
+         "for (;;) { i++; if (i >= u) break; acc += 1.0; } "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double) { return a > 1 ? a - 1 : 0.0; },
+         [](double a, double) { return a > 1 ? a : 1.0; }, [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < min(u, 25); i++) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double) { return std::fmin(a, 25.0); },
+         [](double a, double) { return std::fmin(a, 25.0) + 1; },
+         [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0, end = 0.0; "
+         "for (int i = 0;; i++) { if (i >= u) { end = acc * 0.5; break; } acc += 1.0; } "
+         "gl_FragColor = vec4(acc, end, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double) { return a; }, [](double a, double) { return a + 1; },
+         [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < u && i < v; i++) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double b) { return std::fmin(a, b); },
+         [](double a, double b) { return std::fmin(a, b) + 1; }, [](double, double) { return 1.0; },
+         true},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < u + v; i++) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double b) { return a + b; },
+         [](double a, double b) { return a + b + 1; }, [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < max(u, 25); i++) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double) { return std::fmax(a, 25.0); },
+         [](double a, double) { return std::fmax(a, 25.0) + 1; },
+         [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 40; i > min(u, v); i--) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double b) { return 40 - std::fmin(a, b); },
+         [](double a, double b) { return 41 - std::fmin(a, b); },
+         [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0, x = 1.0; "
+         "for (int i = 0;; i++) { if (i >= u && x > 3.0) break; x *= 2.0; acc += 1.0; } "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, true, 1, [](double a, double) { return std::fmax(a, 2.0); },
+         [](double a, double) { return std::fmax(a, 2.0) + 1; },
+         [](double, double) { return 1.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) acc += 1.0; gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, true, 1, [](double a, double) { return a > 0 ? a : 0.0; },
@@ -1465,8 +1675,9 @@ static void check_loop_trips()
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < 300; i++) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
-         true, true, 1, [](double, double) { return 300.0; }, [](double, double) { return 301.0; },
-         [](double, double) { return 1.0; }},
+         /* its first round is certain: NIR puts the test behind the body */
+         true, true, 1, [](double, double) { return 300.0; }, [](double, double) { return 300.0; },
+         [](double, double) { return 0.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) { acc += 1000.0; for (int j = 0; j < v; j++) acc += 1.0; } "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
@@ -1497,6 +1708,63 @@ static void check_loop_trips()
              return n;
          },
          [](double, double) { return 1.0; }},
+        /* the limit is a vector's second component */
+        {"uniform vec2 u; void main() { float acc = 0.0; "
+         "for (float i = 0.0; i < u.y; i += 1.0) acc += 1.0; "
+         "gl_FragColor = vec4(acc, u.x, 0.0, 1.0); }\n",
+         true, false, 1, [](double, double b) { return b; }, [](double, double b) { return b + 1; },
+         [](double, double) { return 1.0; }},
+        /* a blur's count from its width, and other sums that the shader makes */
+        {"uniform float u; uniform float v; void main() { float acc = 0.0; "
+         "int n = int(ceil(1.5 * u)) * 2; for (int i = 1; i < n; i += 2) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, false, 1, [](double a, double) { return std::ceil(1.5 * a); },
+         [](double a, double) { return std::ceil(1.5 * a) + 1; },
+         [](double, double) { return 1.0; }},
+        {"uniform float u; uniform float v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < int(u * 0.375 + v); i++) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, false, 1, [](double a, double b) { return std::floor(a * 0.375 + b); },
+         [](double a, double b) { return std::floor(a * 0.375 + b) + 1; },
+         [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "int n = v > 10 ? 2 * u : u - v; for (int i = n; i > 0; i -= 1) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, true, 1, [](double a, double b) { return std::fmax(b > 10 ? 2 * a : a - b, 0.0); },
+         [](double a, double b) { return std::fmax(b > 10 ? 2 * a : a - b, 0.0) + 1; },
+         [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "int n = v > 10 ? 2 * u : u - v; for (int i = 0; i < n; i++) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double b) { return std::fmax(b > 10 ? 2 * a : a - b, 0.0); },
+         [](double a, double b) { return std::fmax(b > 10 ? 2 * a : a - b, 0.0) + 1; },
+         [](double, double) { return 1.0; }},
+        /* how the USSE rounds an exponential is not known */
+        {"uniform float u; uniform float v; void main() { float acc = 0.0; "
+         "for (float i = 0.0; i < exp2(u * 0.0625); i += 1.0) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, false, 1, [](double a, double) { return std::ceil(std::exp2(a * 0.0625)); },
+         [](double a, double) { return std::ceil(std::exp2(a * 0.0625)) + 1; },
+         [](double, double) { return 1.0; }},
+        /* a constant past 2^23 is none that a known bound counts with */
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = -9000000; i < u; i += 9000000) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, true, 1, [](double a, double) { return a > 0 ? 2.0 : 1.0; },
+         [](double a, double) { return a > 0 ? 3.0 : 2.0; }, [](double, double) { return 1.0; }},
+        /* 16^12 rounds in a branch that is not taken, beside a loop that runs: only the witness
+         * tells whether one was cut */
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < v; i++) acc += 1.0; if (u > 1000) "
+         "for (int a = 0; a < 16; a++) for (int b = 0; b < 16; b++) "
+         "for (int c = 0; c < 16; c++) for (int d = 0; d < 16; d++) "
+         "for (int e = 0; e < 16; e++) for (int f = 0; f < 16; f++) "
+         "for (int g = 0; g < 16; g++) for (int h = 0; h < 16; h++) "
+         "for (int j = 0; j < 16; j++) for (int k = 0; k < 16; k++) "
+         "for (int l = 0; l < 16; l++) for (int m = 0; m < 16; m++) "
+         "acc = exp2(acc); gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, true, 11, [](double, double b) { return b; },
+         [](double, double b) { return b + 1; }, [](double, double) { return 1.0; }},
     };
     static const uint64_t draws[] = {4u, 1024u * 600u, 1280u * 800u, 4096u * 4096u};
     static const int values[] = {0, 1, 2, 5, 13, 20, 21, 22, 23, 28, 29, 30, 31, 63, 64, 65, 120};
@@ -1511,7 +1779,7 @@ static void check_loop_trips()
         uint32_t loop = 0;
         for (uint32_t c = 1; c < body.constant_count; c++)
             if (body.constant[c].kind == SGX535_FS_CONSTANT_LOOP_CAP)
-                loop = body.constant[c].value;
+                loop = body.constant[c].value & 0xffffu;
         assert(loop && body.color_form == SGX535_FS_COLOR_FLOAT && !body.per_instance);
         if (ir.trips.known != k.known || ir.trips.count != k.loops) {
             std::fprintf(stderr, "%s: trips known %d count %u\n", k.fragment, ir.trips.known,
@@ -1521,8 +1789,6 @@ static void check_loop_trips()
         for (uint64_t pixels : draws)
             for (int a : values)
                 for (int b : {0, 3, 30}) {
-                    if (b && k.loops == 1)
-                        continue;
                     uint32_t uniform[2];
                     const float fa = (float)a, fb = (float)b;
                     if (k.integer)
@@ -1532,22 +1798,23 @@ static void check_loop_trips()
                     const uint32_t cap = sgx535_loop_cap(pixels, loop);
                     const double want = k.want(a, b);
                     const float got = loop_bodies(ir, body, textures, uniform, pixels);
-                    const bool reported = sgx535_loop_truncated(&ir.trips, cap, uniform, 2);
+                    const double bound = (double)sgx535_loop_tops(&ir.trips, uniform, 2);
+                    const bool reported = ir.trips.known && bound > cap;
                     /* The known bound reports before the draw, the witness after it: whenever the
                      * cap ends a loop. Behind the last body that costs nothing here, where each
                      * loop's first statement ends it; a cap of 0 (N' K past the budget) runs no
                      * body. */
                     const double tops = k.tops(a, b);
                     const bool cut = tops > cap;
-                    if (cut != (k.known ? reported : witness_word != 0) ||
-                        (k.known && witness_word) ||
+                    if ((k.known ? bound < tops || (!k.looser && bound != tops) || witness_word
+                                 : cut != (witness_word != 0)) ||
                         (got == want) != (!want || tops <= cap + k.idle(a, b)) ||
                         (!cap && got != 0.0f)) {
                         std::fprintf(stderr,
                                      "%s: u %d v %d, %llu pixels, K %u, cap %u: ran %g of %g, "
-                                     "reported %d, witness %08x\n",
+                                     "bound %g, witness %08x\n",
                                      k.fragment, a, b, (unsigned long long)pixels, loop, cap,
-                                     (double)got, want, reported, witness_word);
+                                     (double)got, want, bound, witness_word);
                         for (uint32_t w = 0; w < body.instruction_count; w++) {
                             char text[160];
                             if (!sgx535_sim_text(body.words[2 * w], body.words[2 * w + 1], text,
@@ -1557,7 +1824,8 @@ static void check_loop_trips()
                         }
                         assert(false);
                     }
-                    if (&k == &cases[0] && pixels == 1024u * 600u && a == 64 && !b)
+                    if (std::strstr(k.fragment, "i < u; i++) acc += 1.0; gl_") &&
+                        pixels == 1024u * 600u && a == 64 && !b)
                         std::printf("LOOP_TRUNCATE for (i < u) acc += 1, u 64 at 1024 x 600: K %u, "
                                     "cap %u, %g bodies, reported %d\n",
                                     loop, cap, (double)got, reported);
@@ -1565,25 +1833,216 @@ static void check_loop_trips()
     }
 }
 
-/* The vertex adapter's loops alike: a uniform-bounded loop is known (n + 1 tops for n rounds), a
- * doubling one is not. */
+/* Each loop's bound in the IR, by which its price counts, also of one in another; and whether the
+ * adapter takes a pixel to leave its loops early: on a value the rounds compute from one another,
+ * not on the counter and what is fetched or calculated by it. */
+static void check_loop_exits()
+{
+    static const char *const vertex = "varying vec4 v; varying vec4 w;\n"
+                                      "void main() { gl_Position = gl_Vertex; v = gl_Vertex; "
+                                      "w = gl_Vertex.wzyx; }\n";
+    static const struct {
+        const char *body;
+        uint16_t bounds[2]; /* 0: none */
+        unsigned loops;
+        bool early;
+    } cases[] = {
+        {"for (int i = 0; i < 18; i++) { if (a > 4.0) break; for (int j = 0; j < 20; j++) { "
+         "if (a > w.x) break; a = a * a + v.y; } a += v.z; }",
+         {18, 20},
+         2,
+         true},
+        {"for (int i = 0; i < 19; i++) { if (float(i) > v.x * 9.0) break; "
+         "for (int j = 0; j < 21; j++) { if (float(j) > w.x * 9.0) break; a = a * a + v.y; } }",
+         {19, 21},
+         2,
+         false},
+        /* The inner loop is left by its counter, the outer one on what that computed. Mesa moves the
+         * outer one's compare behind its body, so 19 rounds go back to the top 18 times. */
+        {"for (int i = 0; i < 19; i++) { float b = v.y; for (int j = 0; j < 21; j++) { "
+         "if (float(j) > w.x * 9.0) break; b = b * b + v.y; } if (b > 4.0) break; a += b; }",
+         {18, 21},
+         2,
+         true},
+        {"for (int i = 0; i < n; i++) { if (v.x < table[i]) break; a = a * a + v.y; }",
+         {0},
+         1,
+         false},
+        {"for (int i = 0; i < n; i++) { if (a > 4.0) break; a = a * a + v.y; }", {0}, 1, true},
+        /* a second counter, whose step is the pixel's own */
+        {"float x = v.x; for (int i = 0; i < n; i++) { if (x * 2.0 > w.x) break; x += v.y; "
+         "a = a * a + x; }",
+         {0},
+         1,
+         false},
+        /* its step is computed */
+        {"float x = v.x; for (int i = 0; i < n; i++) { if (x * 2.0 > w.x) break; x += a; "
+         "a = a * a + x; }",
+         {0},
+         1,
+         true},
+        /* counters whose step every round loads or calculates alike, or takes twice */
+        {"float x = v.x; for (int i = 0; i < n; i++) { if (x > w.x) break; x += st; a = a * a "
+         "+ v.y; }",
+         {0},
+         1,
+         false},
+        {"float x = v.x; for (int i = 0; i < n; i++) { if (x > w.x) break; x += st * v.w; a = "
+         "a * a + v.y; }",
+         {0},
+         1,
+         false},
+        {"float x = v.x; for (int i = 0; i < n; i++) { x += st; if (x > w.x) break; a = a * a "
+         "+ v.y; x += v.y; }",
+         {0},
+         1,
+         false},
+        {"vec2 p = v.xy; for (int i = 0; i < n; i++) { if (p.x > w.x) break; p += table[3]; a "
+         "= a * a + p.y; }",
+         {0},
+         1,
+         false},
+        /* multiplied by one */
+        {"float f = v.x; for (int i = 0; i < n; i++) { if (f > w.x) break; f *= 2.0; a = a * a "
+         "+ v.y * f; }",
+         {0},
+         1,
+         false},
+        {"float f = 1.0; for (int i = 0; i < n; i++) { if (f < 0.02) break; f *= v.y; a = a * "
+         "a + f; }",
+         {0},
+         1,
+         false},
+        /* a step made of the value itself, and a sum of a table's elements, are computed */
+        {"float f = v.x; for (int i = 0; i < n; i++) { if (f > w.x) break; f += f * f * st; a = a "
+         "* a + f; }",
+         {0},
+         1,
+         true},
+        {"float f = w.x; for (int i = 0; i < n; i++) { f -= table[i]; if (f < 0.0) break; a = "
+         "a * a + f; }",
+         {0},
+         1,
+         true},
+        /* chosen by the counter, and by what the rounds compute */
+        {"for (int i = 0; i < n; i++) { float t = v.x; if (i > 3) { t = w.x; a += exp2(a); } "
+         "if (t < table[i]) break; a = a * a + v.y; }",
+         {0},
+         1,
+         false},
+        {"for (int i = 0; i < n; i++) { float t = v.x; if (a > 3.0) { t = w.x; a += exp2(a); } "
+         "if (t < table[i]) break; a = a * a + v.y; }",
+         {0},
+         1,
+         true},
+        {"for (int i = 0; i < n; i++) { if (texture2DLod(s, v.xy * float(i), 0.0).x > w.x) break; "
+         "a = a * a + v.y; }",
+         {0},
+         1,
+         true},
+    };
+    static struct sgx535_fs_nir ir;
+    static struct sgx535_fs_program body;
+    char directory[] = "/tmp/poulsback-fs-exits-XXXXXX";
+    assert(mkdtemp(directory));
+    for (const auto &k : cases) {
+        const std::string fragment =
+            std::string("#extension GL_ARB_shader_texture_lod : enable\n"
+                        "uniform int n; uniform float st, table[40]; uniform sampler2D s;\n"
+                        "varying vec4 v; varying vec4 w;\nvoid main() { float a = v.z; ") +
+            k.body + " gl_FragColor = vec4(a); }\n";
+        compile_pair(directory, 120, vertex, fragment.c_str(), ir, body);
+        unsigned loops = 0;
+        bool same = ir.leaves_early == k.early;
+        std::string found;
+        for (uint32_t i = 0; i < ir.count; i++)
+            if (ir.ir[i].op == SGX535_FS_LOOP) {
+                same &= loops < k.loops && ir.ir[i].index == k.bounds[loops];
+                loops++;
+                found += " " + std::to_string(ir.ir[i].index);
+            }
+        if (!same || loops != k.loops) {
+            std::fprintf(stderr, "%s: bounds%s, leaves early %d\n", k.body, found.c_str(),
+                         ir.leaves_early);
+            assert(false);
+        }
+    }
+    remove_pair(directory);
+}
+
+/* The vertex adapter's loops alike: a loop with a uniform bound is known (n + 1 tops for n rounds),
+ * one with a constant or the lesser of both, too; a doubling one is not, nor nested constant
+ * rounds that no draw could run. */
 static void check_vertex_loop_trips()
 {
     static gl_context context;
     static struct sgx535_vertex_nir_program vp;
     static const char *const fragment =
         "varying float a; void main() { gl_FragColor = vec4(a); }\n";
-    static const char *const vertices[2] = {
-        "uniform int n; varying float a; void main() { float acc = 0.0; "
-        "for (int i = 0; i < n; i++) acc += gl_Vertex.x; a = acc; gl_Position = gl_Vertex; }\n",
-        "uniform float n; varying float a; void main() { float x = 1.0; "
-        "while (x < n) x *= 2.0; a = x * gl_Vertex.y; gl_Position = gl_Vertex; }\n"};
-    for (unsigned k = 0; k < 2; k++) {
+#define LIMITED(loop)                                                                              \
+    "uniform int n; varying float a; void main() { float acc = 0.0, m = float(n); "                \
+    "for (" loop ") acc += 1.0; a = acc; gl_Position = gl_Vertex; }\n"
+    static const struct {
+        const char *vertex;
+        uint64_t tops; /* for n = 10; 0: not known */
+        unsigned loops = 1;
+    } cases[] = {
+        {"uniform int n; varying float a; void main() { float acc = 0.0; "
+         "for (int i = 0; i < n; i++) acc += gl_Vertex.x; a = acc; gl_Position = gl_Vertex; }\n",
+         11},
+        /* its first round is certain: the test stands behind the step's store */
+        {"uniform int n; varying float a; void main() { float acc = 0.0; "
+         "for (int i = 0; i < 300; i++) acc += gl_Vertex.x; a = acc; gl_Position = gl_Vertex; }\n",
+         300},
+        {"uniform int n; varying float a; void main() { float acc = 0.0; "
+         "for (int i = 0; i < min(n, 7); i++) acc += gl_Vertex.x; a = acc; "
+         "gl_Position = gl_Vertex; }\n",
+         8},
+        {"uniform int n; varying float a; void main() { float acc = 0.0; "
+         "for (int i = 0; i < int(ceil(float(n) * 0.75)) * 2; i += 2) acc += gl_Vertex.x; a = acc; "
+         "gl_Position = gl_Vertex; }\n",
+         9},
+        {"uniform float n; varying float a; void main() { float x = 1.0; "
+         "while (x < n) x *= 2.0; a = x * gl_Vertex.y; gl_Position = gl_Vertex; }\n",
+         0},
+        {LIMITED("float i = 0.0; i < float(int(m * 0.25)); i += 1.0"), 3},
+        {LIMITED("float i = 0.0; i > float(int(m * -0.25)); i -= 1.0"), 3},
+        /* the USSE may take a denormal limit for the zero that the last round has */
+        {LIMITED("float i = 300.0; i >= 1e-40; i -= 1.0"), 301},
+        {LIMITED("float i = -300.0; i <= -1e-40; i += 1.0"), 301},
+        /* limits with a value that no uniform bounds, whose end that counts is open or not */
+        {LIMITED("float i = 0.0; i < min(m, gl_Vertex.x); i += 1.0"), 11},
+        {LIMITED("float i = 0.0; i < max(m, gl_Vertex.x); i += 1.0"), 0},
+        {LIMITED("float i = 40.0; i > max(m, gl_Vertex.x); i -= 1.0"), 31},
+        {LIMITED("float i = 40.0; i > min(m, gl_Vertex.x); i -= 1.0"), 0},
+        {LIMITED("float i = 0.0; i < m - max(gl_Vertex.x, 3.5); i += 1.0"), 8},
+        {LIMITED("float i = 0.0; i < m - min(gl_Vertex.x, 3.5); i += 1.0"), 0},
+        {LIMITED("float i = 0.0; i < min(m, gl_Vertex.x) * gl_Vertex.y; i += 1.0"), 0},
+        {LIMITED("float i = 0.0; i < min(m, gl_Vertex.x) * 0.3; i += 1.0"), 0},
+        {LIMITED("float i = 0.0; i < (gl_Vertex.x > 2.0 ? 20.0 : m); i += 1.0"), 21},
+        {LIMITED("float i = 0.0; i < (gl_Vertex.x > 2.0 ? gl_Vertex.y : m); i += 1.0"), 0},
+        {LIMITED("float i = 0.0; i < m + gl_Vertex.x; i += 1.0"), 0},
+        /* its counter passes 2^23: endless, and reported as cut */
+        {"varying float a; void main() { float acc = 0.0; "
+         "for (int i = 0; i < 10000000; i++) acc += gl_Vertex.x; a = acc; "
+         "gl_Position = gl_Vertex; }\n",
+         SGX535_LOOP_ENDLESS},
+        {"varying float a; void main() { float acc = 0.1; if (gl_Vertex.x > 2.0) "
+         "for (int a = 0; a < 16; a++) for (int b = 0; b < 16; b++) "
+         "for (int c = 0; c < 16; c++) for (int d = 0; d < 16; d++) "
+         "for (int e = 0; e < 16; e++) for (int f = 0; f < 16; f++) "
+         "for (int g = 0; g < 16; g++) for (int h = 0; h < 16; h++) "
+         "for (int j = 0; j < 16; j++) for (int k = 0; k < 16; k++) "
+         "for (int l = 0; l < 16; l++) for (int m = 0; m < 16; m++) "
+         "acc = exp2(acc); a = acc; gl_Position = gl_Vertex; }\n",
+         0, 12}};
+#undef LIMITED
+    for (const auto &k : cases) {
         char directory[] = "/tmp/poulsback-vs-trips-XXXXXX";
         assert(mkdtemp(directory));
         std::string files[2] = {std::string(directory) + "/pair.vert",
                                 std::string(directory) + "/pair.frag"};
-        const char *const sources[2] = {vertices[k], fragment};
+        const char *const sources[2] = {k.vertex, fragment};
         for (unsigned i = 0; i < 2; i++) {
             FILE *f = std::fopen(files[i].c_str(), "w");
             bool written = f && std::fputs(sources[i], f) >= 0;
@@ -1602,9 +2061,9 @@ static void check_vertex_loop_trips()
         std::memset(&vp, 0, sizeof(vp));
         const bool compiled = sgx535_nir_vertex_ir(vertex_stage, &vp) == SGX535_VERTEX_OK;
         const uint32_t ten = 10;
-        if (!compiled || vp.trips.count != 1 || vp.trips.known != !k ||
-            (!k && sgx535_loop_tops(&vp.trips, &ten, 1) != 11u)) {
-            std::fprintf(stderr, "vertex trips: %s: compiled %d, count %u, known %d\n", vertices[k],
+        if (!compiled || vp.trips.count != k.loops || vp.trips.known != !!k.tops ||
+            (k.tops && sgx535_loop_tops(&vp.trips, &ten, 1) != k.tops)) {
+            std::fprintf(stderr, "vertex trips: %s: compiled %d, count %u, known %d\n", k.vertex,
                          compiled, vp.trips.count, vp.trips.known);
             assert(false);
         }
@@ -2091,18 +2550,26 @@ static void integer_uniforms(const nir_shader *nir)
         typed_uniforms(u.type, u.word);
 }
 /* Integer uniforms get small values (loop counts), Boolean ones Mesa's 0 or ~0 (native
- * integers). */
+ * integers). The sequence goes on as if there were 4096 dwords: the few programs that have more
+ * change no other's inputs. */
 static void random_uniforms(Inputs &in)
 {
-    for (unsigned u = 0; u < SGX535_FS_UNIFORM_DWORDS; u++)
+    unsigned after = rng;
+    for (unsigned u = 0; u < SGX535_FS_UNIFORM_DWORDS; u++) {
         in.uniform[u] = int_uniform[u] == 2   ? ((rnd() & 1u) ? ~0u : 0u)
                         : int_uniform[u] == 1 ? (uint32_t)(rnd() % 6)
                                               : bits(rndf(-2.0f, 2.0f));
+        if (u == 4095u)
+            after = rng;
+    }
+    rng = after;
 }
 
 /* ---- the vertex stage's words ---------------------------------------------------------------- */
-/* The constants of VS's program returned last, P, for a draw of four vertices, and its memory: the
- * copy as for the fragment stage, with every uniform dword in it. False: the driver refuses. */
+/* The constants of VS's program returned last, P, whose loops only VERTEX_CAP ends, when it is set,
+ * and its memory: the copy as for the fragment stage, with every uniform dword in it. False: the
+ * driver refuses. */
+static float vertex_cap = -1.0f;
 static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_shader *vs,
                         const struct sgx535_vertex_nir_program &p, const Inputs &in)
 {
@@ -2124,13 +2591,19 @@ static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_sh
     std::memcpy(sim->instance, local_instance, sizeof(local_instance));
     sim->sample = texel, sim->sample_data = in.textures;
     sim->max_steps = 1000000u;
-    if (!poulsback_vertex_shader_constants(vs, in.uniform, sizeof(in.uniform), 4, sim->sa,
+    if (!poulsback_vertex_shader_constants(vs, in.uniform, sizeof(in.uniform), 20000, sim->sa,
                                            &mask_slot) ||
         !poulsback_vertex_shader_local_area(vs, &local))
         return false;
     for (uint32_t k = 0; k < p.constant_count; k++)
         if (p.constant[k].kind == SGX535_VERTEX_TEXTURE)
             sim->sa[k] = 0x7e000000u | (p.constant[k].value >> 2) << 4;
+        else if (p.constant[k].kind == SGX535_VERTEX_STATE &&
+                 p.constant[k].value >> 16 == SGX535_FS_CONSTANT_TEXSIZE)
+            sim->sa[k] = bits(
+                in.textures->at(p.constant[k].value >> 2 & 0x3fffu).size[p.constant[k].value & 3u]);
+        else if (p.constant[k].kind == SGX535_VERTEX_LOOP_CAP && vertex_cap >= 0.0f)
+            sim->sa[k] = bits(vertex_cap);
     if (mask_slot)
         sim->sa[0] = sim->memory_base, sim->sa[mask_slot] = extent - 1u;
     if (local.slot)
@@ -2209,15 +2682,20 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
     const uint32_t memory_words = poulsback_vertex_shader_memory_bytes(vs, 0) / 4u;
     const enum sgx535_vertex_status made = sgx535_nir_vertex_ir(taken, &first);
     const unsigned shorter = 2u * SGX535_VERTEX_STEPS;
-    for (unsigned k = 0; k < shorter + 2u; k++) {
+    for (unsigned k = 0; k < shorter + 6u; k++) {
         enum sgx535_vertex_status status = made;
         if (k < shorter)
             status = sgx535_nir_vertex_ir_shorter(taken, &first, k & 1u,
                                                   (enum sgx535_vertex_step)(k >> 1), p);
         else if (k == shorter)
             *p = first;
+        else if (k == shorter + 1u)
+            status = sgx535_nir_vertex_ir_scratch(taken, SGX535_VERTEX_SCRATCH_F32, p);
+        else if (k == shorter + 2u)
+            status = sgx535_nir_vertex_ir_scratch(taken, SGX535_VERTEX_SCRATCH_ALL, p);
         else
-            status = sgx535_nir_vertex_ir_scratch(taken, p);
+            status =
+                sgx535_nir_vertex_ir_last(taken, (enum sgx535_vertex_scratch)(k - shorter - 3u), p);
         if (status == SGX535_VERTEX_OK && p->memory_words == memory_words &&
             sgx535_vertex_nir_link_forms(p, components, tc.data(), tc.size(), 0, vertex_forms,
                                          code) == SGX535_VERTEX_OK &&
@@ -2228,22 +2706,14 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
     std::printf("the driver's words are none of the shader's programs\n");
     std::exit(1);
 }
-/* --vertex: NIR, the pair's vertex stage as lower_io leaves it, compiled as the driver takes it
- * from st/mesa (attributes numbered without gaps, uniforms as byte offsets into UBO 0) and linked
- * for vec4 attributes and every output NIR stores, ten to a link as a draw has them, the point size
- * in one of its own. Each link's words run on the model for ROUNDS random draws of four vertices,
- * each once with four valid instances and once with one to three invalid ones, whose registers a
- * fetch leaves as they were. The valid instances' outputs must be NIR's. A program that runs per
- * instance has no invalid ones in it; each vertex runs alone. A vertex in which NIR computes a NaN
- * is not compared, and more than half of them is a failure. Not covered: packed attributes, clamped
- * colours, clip planes, a texture read's LOD and any texture but RGBA8 read by the unit alone, and
- * whether a program had to run per instance. */
-static int vertex_words(const char *name, nir_shader *nir, long most, unsigned rounds, bool print)
+/* The driver's shader of NIR, a vertex stage as lower_io leaves it, as the driver takes it from
+ * st/mesa: into TAKEN, with ATTRIBUTES numbered without gaps and uniforms as byte offsets into UBO
+ * 0. NULL: refused for REFUSAL. */
+static struct poulsback_vertex_shader *create_vertex(nir_shader *nir, nir_shader *&taken,
+                                                     std::vector<unsigned> &attributes,
+                                                     const char *&refusal)
 {
-    static struct sgx535_vertex_nir_program p;
-    static struct sgx535_vertex_code code;
-    nir_shader *taken = nir_shader_clone(nullptr, nir);
-    std::vector<unsigned> attributes;
+    taken = nir_shader_clone(nullptr, nir);
     nir_shader_gather_info(taken, nir_shader_get_entrypoint(taken));
     for (unsigned a = 0; a < VERT_ATTRIB_MAX; a++)
         if (taken->info.inputs_read & BITFIELD64_BIT(a))
@@ -2260,8 +2730,92 @@ static int vertex_words(const char *name, nir_shader *nir, long most, unsigned r
     }
     nir_lower_uniforms_to_ubo(taken, true, false);
     gl_nir_opts(taken); /* the adapter needs st/mesa's folded offsets */
+    return poulsback_vertex_shader_create(taken, &refusal);
+}
+/* One of check_capped_values' programs, FRAGMENT, as a vertex program: its coordinate an attribute,
+ * its colour a texture coordinate. */
+static void capped_vertex(const char *fragment, bool per_instance,
+                          void (*run)(int n, unsigned cap, float x, float y, float out[2]))
+{
+    static gl_context context;
+    static struct sgx535_vertex_nir_program p;
+    static struct sgx535_vertex_code code;
+    static Inputs in;
+    static struct sgx535_sim sim;
+    std::string vertex = fragment, why;
+    for (size_t at; (at = vertex.find("gl_TexCoord[0]")) != std::string::npos;)
+        vertex.replace(at, 14, "gl_MultiTexCoord0");
+    vertex.replace(vertex.find("gl_FragColor"), 12, "gl_Position = gl_Vertex; gl_TexCoord[1]");
+    char directory[] = "/tmp/poulsback-vs-cap-XXXXXX";
+    assert(mkdtemp(directory));
+    std::string files[2] = {std::string(directory) + "/pair.vert",
+                            std::string(directory) + "/pair.frag"};
+    const char *const sources[2] = {vertex.c_str(),
+                                    "void main() { gl_FragColor = gl_TexCoord[1]; }\n"};
+    for (unsigned i = 0; i < 2; i++) {
+        FILE *f = std::fopen(files[i].c_str(), "w");
+        const bool written = f && std::fputs(sources[i], f) >= 0;
+        assert(written && !std::fclose(f));
+    }
+    char *const names[2] = {&files[0][0], &files[1][0]};
+    Textures textures;
+    want_vertex = true;
+    const bool linked = fragment_nir(&context, 120, names, textures, why);
+    want_vertex = false;
+    remove_pair(directory);
+    assert(linked && vertex_stage);
+    nir_shader *taken;
+    std::vector<unsigned> attributes;
     const char *refusal = nullptr;
-    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(taken, &refusal);
+    struct poulsback_vertex_shader *vs = create_vertex(vertex_stage, taken, attributes, refusal);
+    const std::vector<struct sgx535_vertex_tc> tc = {
+        {.location = VARYING_SLOT_TEX1, .components = 4, .unclamped = 1}};
+    assert(vs && link_vertex(taken, vs, tc, &p, &code) && code.per_instance == per_instance);
+    for (unsigned cap = 0; cap <= 9; cap++)
+        for (int n = 0; n <= 7; n++)
+            for (int k = -8; k <= 8; k++) {
+                const float x = (float)k * 0.125f, y = 0.6875f - x * 0.5f;
+                const unsigned lanes[4] = {0, 0, 0, 0};
+                float want[2];
+                std::memset(&in, 0, sizeof(in));
+                in.uniform[0] = (uint32_t)n;
+                in.varying[0][VERT_ATTRIB_TEX0][0] = x, in.varying[0][VERT_ATTRIB_TEX0][1] = y;
+                vertex_cap = (float)cap;
+                const bool ran = run_vertex(&sim, vs, p, code, in, attributes, lanes, 0);
+                vertex_cap = -1.0f;
+                if (!ran)
+                    std::fprintf(stderr, "%s: %s\n", vertex.c_str(), sim.error);
+                assert(ran);
+                run(n, cap, x, y, want);
+                for (unsigned c = 0; c < 2; c++)
+                    if (f32(sim.pixel[0].o[4 + c]) != want[c]) {
+                        std::fprintf(stderr, "%s: cap %u, n %d, x %g, component %u: %g, want %g\n",
+                                     vertex.c_str(), cap, n, (double)x, c,
+                                     (double)f32(sim.pixel[0].o[4 + c]), (double)want[c]);
+                        assert(false);
+                    }
+            }
+    poulsback_vertex_shader_destroy(vs);
+    ralloc_free(taken);
+}
+/* --vertex: NIR, the pair's vertex stage as lower_io leaves it, compiled as the driver takes it
+ * from st/mesa (create_vertex) and linked
+ * for vec4 attributes and every output NIR stores, ten to a link as a draw has them, the point size
+ * in one of its own. Each link's words run on the model for ROUNDS random draws of four vertices,
+ * each once with four valid instances and once with one to three invalid ones, whose registers a
+ * fetch leaves as they were. The valid instances' outputs must be NIR's. A program that runs per
+ * instance has no invalid ones in it; each vertex runs alone. A vertex in which NIR computes a NaN
+ * is not compared, and more than half of them is a failure. Not covered: packed attributes, clamped
+ * colours, clip planes, a texture read's LOD and any texture but RGBA8 read by the unit alone, and
+ * whether a program had to run per instance. */
+static int vertex_words(const char *name, nir_shader *nir, long most, unsigned rounds, bool print)
+{
+    static struct sgx535_vertex_nir_program p;
+    static struct sgx535_vertex_code code;
+    nir_shader *taken;
+    std::vector<unsigned> attributes;
+    const char *refusal = nullptr;
+    struct poulsback_vertex_shader *vs = create_vertex(nir, taken, attributes, refusal);
     if (!vs) {
         std::printf("VERTEX %s: REFUSED %s\n", name, refusal ? refusal : "");
         return most >= 0;
@@ -2413,12 +2967,13 @@ int main(int argc, char **argv)
     }
     if (argc - arg != 2)
         return 2;
+    const long reserved = stated(argv + arg, "reserved-constants ");
     /* a stated bound pins the compiled program: a refusal must fail it, not skip its check */
     require_admitted |= require_per_instance || stated(argv + arg, "instructions-at-most ") >= 0 ||
                         stated(argv + arg, "instructions-at-least ") >= 0 ||
                         stated(argv + arg, "waits-at-most ") >= 0 ||
                         stated(argv + arg, "compare-marks ") >= 0 ||
-                        stated(argv + arg, "alpha-dead-saves-at-least ") >= 0;
+                        stated(argv + arg, "alpha-dead-saves-at-least ") >= 0 || reserved >= 0;
     const char *name = argv[arg + 1];
     check_three_component_slots_are_uvst();
     check_point_coord_is_tc0();
@@ -2428,7 +2983,9 @@ int main(int argc, char **argv)
     check_split_limits();
     check_spill_plan();
     check_packable_varyings();
+    check_logic_of_uniforms();
     check_loop_trips();
+    check_loop_exits();
     check_capped_values();
     check_vertex_loop_trips();
     Textures textures;
@@ -2457,7 +3014,8 @@ int main(int argc, char **argv)
         nir_print_shader(nir, stderr);
     static struct sgx535_fs_nir ir;
     static struct sgx535_fs_program body;
-    enum sgx535_fs_status status = sgx535_fs_from_nir(nir, &ir);
+    enum sgx535_fs_status status =
+        sgx535_fs_from_nir_reserved(nir, reserved > 0 ? (uint32_t)reserved : 0u, &ir);
     if (status != SGX535_FS_OK) {
         std::printf("SHADER %s: REFUSED adapter: %s\n", name, ir.reason);
         return require_admitted ? 1 : 0;
@@ -2465,10 +3023,10 @@ int main(int argc, char **argv)
     if (!compare_marks_as_stated(ir, argv + arg, name))
         return 1;
     /* a shadow sampler's variant: GL's defaults, LEQUAL and LUMINANCE */
-    nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl) nir_foreach_instr(
-        instr, block) if (instr->type == nir_instr_type_tex && nir_instr_as_tex(instr)->is_shadow)
-    {
-        struct sgx535_fs_sampler *s = &ir.key.sampler[nir_instr_as_tex(instr)->sampler_index];
+    for (unsigned unit = 0; unit < SGX535_FS_MAX_SAMPLERS; unit++) {
+        struct sgx535_fs_sampler *s = &ir.key.sampler[unit];
+        if (!shadow_unit[unit] || !(ir.sampler_mask >> unit & 1u))
+            continue;
         s->compare = 3 + 1;
         s->swizzle[0] = s->swizzle[1] = s->swizzle[2] = SGX535_FS_SWIZZLE_R;
         s->swizzle[3] = SGX535_FS_SWIZZLE_ONE;
@@ -2484,6 +3042,10 @@ int main(int argc, char **argv)
     }
     if (require_per_instance && !body.per_instance) {
         std::printf("SHADER %s: required varying-loop admission absent\n", name);
+        return 1;
+    }
+    if (reserved > 0 && body.constant_count + reserved > (long)SGX535_FS_BODY_CONSTANTS) {
+        std::printf("SHADER %s: %u constants leave no %ld\n", name, body.constant_count, reserved);
         return 1;
     }
     if (!counts_as_stated(body, argv + arg, name) || !linked_pairs_legal(body, name))
@@ -2507,6 +3069,17 @@ int main(int argc, char **argv)
         dead_code.push_back(0);
         dead_code.push_back(0xf8040140u);
     }
+    /* the form that leaves its work on uniforms to the draw */
+    static struct sgx535_fs_program computed;
+    std::vector<uint32_t> computed_code;
+    struct sgx535_fs_key computed_key = ir.key;
+    computed_key.compute = 1;
+    if (sgx535_fs_compile(ir.ir, ir.count, &computed_key, &computed) != SGX535_FS_OK ||
+        computed.color_form != body.color_form || !linked_pairs_legal(computed, name)) {
+        std::printf("SHADER %s: DIFF compiled for work on uniforms: %s\n", name,
+                    computed.reason ? computed.reason : "another colour");
+        return 1;
+    }
     std::printf("FLOW_ADMISSION per_instance=%u scalar_lanes=%u\n", body.per_instance,
                 body.per_instance ? 4u : 0u);
     /* the scratch accesses of the program and the instructions its loops hold (the loop cap's K,
@@ -2517,7 +3090,7 @@ int main(int argc, char **argv)
             accesses += ir.ir[k].op == SGX535_FS_LOCAL_LOAD || ir.ir[k].op == SGX535_FS_LOCAL_STORE;
         for (uint32_t k = 1; k < body.constant_count; k++)
             if (body.constant[k].kind == SGX535_FS_CONSTANT_LOOP_CAP)
-                loop = body.constant[k].value;
+                loop = body.constant[k].value & 0xffffu;
         std::printf("LOCAL_MEMORY accesses=%u loop_instructions=%u\n", accesses, loop);
     }
     /* The body and nop.end: the epilogue is the variant's. */
@@ -2547,25 +3120,42 @@ int main(int argc, char **argv)
                                ? 2u
                                : body.color_form == SGX535_FS_COLOR_CHAINED_WORD ||
                                      body.color_form == SGX535_FS_COLOR_PACKED_WORD;
-    if (bytes) {
+    /* PROGRAM's words for the model, colour included */
+    const auto runnable = [&](const struct sgx535_fs_program &program,
+                              std::vector<uint32_t> &text) {
         static struct sgx535_fs_variant variant;
         struct sgx535_fs_epilogue_key plain = {};
+        if (!bytes) {
+            text.assign(program.words, program.words + 2 * program.instruction_count);
+            text.push_back(0);
+            text.push_back(0xf8040140u);
+            return true;
+        }
         plain.target = SGX535_FS_TARGET_B8G8R8A8;
         plain.colormask = 15;
-        if (sgx535_fs_link(&body, &plain, &variant) != SGX535_FS_OK || variant.phase2 ||
-            variant.constant_count != body.constant_count ||
-            variant.iteration_count != body.iteration_count) {
+        if (sgx535_fs_link(&program, &plain, &variant) != SGX535_FS_OK || variant.phase2 ||
+            variant.constant_count != program.constant_count ||
+            variant.iteration_count != program.iteration_count) {
             std::printf("SHADER %s: DIFF link of a colour of bytes: %s\n", name,
                         variant.reason ? variant.reason : "not the plain variant");
-            return 1;
+            return false;
         }
-        code.assign(variant.words, variant.words + 2 * variant.instruction_count);
-    }
+        text.assign(variant.words, variant.words + 2 * variant.instruction_count);
+        return true;
+    };
+    if (!runnable(body, code) || !runnable(computed, computed_code))
+        return 1;
 
-    nir_shader *ref = interpretable(nir);
-    integer_uniforms(nir);
+    static gl_context reference_context;
+    Textures same;
+    keep_floors = true;
+    nir_shader *reference =
+        fragment_nir(&reference_context, gles2 ? 100 : 120, argv + arg, same, why);
+    assert(reference && same.size() == textures.size());
+    nir_shader *ref = interpretable(reference);
+    integer_uniforms(reference);
     float worst = 0.0f;
-    unsigned lanes = 0, compared = 0, undefined = 0, endless = 0;
+    unsigned lanes = 0, compared = 0, undefined = 0, endless = 0, worked = 0, left = 0;
     for (unsigned r = 0; r < rounds; r++) {
         static Inputs in;
         std::memset(&in, 0, sizeof(in));
@@ -2621,10 +3211,13 @@ int main(int argc, char **argv)
             std::printf("SHADER %s: interpreter failed\n", name);
             return 1;
         }
-        static struct sgx535_sim sim;
-        load(&sim, &ir, &body, in);
-        bool modeled = true;
-        if (body.per_instance) {
+        /* False where the model cannot run TEXT; WORK: whether the draw did the work on uniforms */
+        const auto model = [&](const struct sgx535_fs_program &program,
+                               const std::vector<uint32_t> &text, struct sgx535_sim &sim,
+                               bool &work) {
+            work = load(&sim, &ir, &program, in);
+            if (!program.per_instance)
+                return sgx535_sim_run(&sim, text.data(), (uint32_t)text.size() / 2u);
             /* This admitted family has no quad effects. Replicate one lane's
              * inputs, run the existing uniform-flow machine, then join the
              * scalar results. Do not invent a general divergent ISA model. */
@@ -2636,19 +3229,51 @@ int main(int argc, char **argv)
                     std::memcpy(single.window[other], in.window[lane], sizeof(in.window[lane]));
                     single.back[other] = in.back[lane];
                 }
-                load(&scalar, &ir, &body, single);
-                if (!sgx535_sim_run(&scalar, code.data(), (uint32_t)code.size() / 2u)) {
+                load(&scalar, &ir, &program, single);
+                if (!sgx535_sim_run(&scalar, text.data(), (uint32_t)text.size() / 2u)) {
                     std::memcpy(sim.error, scalar.error, sizeof(sim.error));
-                    modeled = false;
-                    break;
+                    return false;
                 }
                 sim.pixel[lane] = scalar.pixel[0];
             }
-        } else
-            modeled = sgx535_sim_run(&sim, code.data(), (uint32_t)code.size() / 2u);
-        if (!modeled) {
+            return true;
+        };
+        const auto killed_by = [](const struct sgx535_fs_program &program,
+                                  const struct sgx535_sim_pixel &pixel) {
+            /* the kill flag's temporary, or p1 holding the pass (EMGD's form) */
+            return (program.kill != 0xffu && f32(pixel.r[program.kill]) != 0.0f) ||
+                   (program.kill_pred && !pixel.p[1]);
+        };
+        static struct sgx535_sim sim, drawn;
+        bool work;
+        if (!model(body, code, sim, work)) {
             std::printf("SHADER %s: DIFF model: %s\n", name, sim.error);
             return 1;
+        }
+        if (computed.work.steps) {
+            if (!model(computed, computed_code, drawn, work)) {
+                std::printf("SHADER %s: DIFF model with work on uniforms: %s\n", name, drawn.error);
+                return 1;
+            }
+            worked += work;
+            left += !work;
+        }
+        for (unsigned lane = 0; computed.work.steps && work && lane < 4; lane++) {
+            const bool gone = killed_by(body, sim.pixel[lane]);
+            bool same = gone == killed_by(computed, drawn.pixel[lane]);
+            if (!gone && bytes)
+                same &= sim.pixel[lane].o[0] == drawn.pixel[lane].o[0];
+            for (unsigned c = 0; !gone && !bytes && c < 4; c++)
+                same &= bits(operand(&sim, lane, body.color[c])) ==
+                        bits(operand(&drawn, lane, computed.color[c]));
+            if (!gone && interp.out.wrote_depth)
+                same &= bits(operand(&sim, lane, body.depth)) ==
+                        bits(operand(&drawn, lane, computed.depth));
+            if (!same) {
+                std::printf("SHADER %s: DIFF round %u lane %u: work on uniforms gives other bits\n",
+                            name, r, lane);
+                return 1;
+            }
         }
         if (saves >= 0) {
             static struct sgx535_sim other;
@@ -2674,9 +3299,7 @@ int main(int argc, char **argv)
                 undefined++;
                 continue;
             }
-            /* the kill flag's temporary, or p1 holding the pass (EMGD's form) */
-            bool killed = (body.kill != 0xffu && f32(sim.pixel[lane].r[body.kill]) != 0.0f) ||
-                          (body.kill_pred && !sim.pixel[lane].p[1]);
+            const bool killed = killed_by(body, sim.pixel[lane]);
             if (killed != interp.out.killed[lane]) {
                 std::printf("SHADER %s: DIFF round %u lane %u: discard %d, NIR %d\n", name, r, lane,
                             killed, interp.out.killed[lane]);
@@ -2720,6 +3343,10 @@ int main(int argc, char **argv)
                 "worst relative error %.2e",
                 name, few ? "DIFF too few lanes compared," : "OK", ir.count, body.instruction_count,
                 body.temps, body.primary, body.constant_count, compared, (double)worst);
+    if (computed.work.steps)
+        std::printf(", %u steps on uniforms leave %u instructions, alike in %u rounds and the "
+                    "program's in %u",
+                    computed.work.steps, computed.instruction_count, worked, left);
     if (undefined)
         std::printf(", %u of %u lanes undefined (a NaN in NIR)", undefined, lanes);
     if (endless)

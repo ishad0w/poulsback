@@ -24,7 +24,7 @@ SERIES ?= $(notdir $(patsubst %/sources.lock.json,%,$(wildcard kernel/linux/*/so
 # read the checkout by path (`git -C`), which GIT_DIR would override.
 unexport $(filter GIT_%,$(.VARIABLES))
 
-.PHONY: all build-va vc1-vlc check test fetch-check-inputs check-format-tools check-all test-all check-format check-shell check-actions check-ubsan check-project check-project-tests check-tool-tests check-userspace check-gallium check-quality check-kernel check-mk check-msvdx-fw check-reach check-series fetch-series check-display-modeset check-display-gtt check-gem-policy reconcile coverage lint format format-check help
+.PHONY: all build-va vc1-vlc check test fetch-check-inputs check-format-tools check-all test-all check-format check-shell check-actions check-ubsan check-fs-backend-asan check-project check-project-tests check-tool-tests check-userspace check-gallium check-quality check-kernel check-mk check-msvdx-fw check-reach check-series fetch-series check-display-modeset check-display-gtt check-gem-policy reconcile coverage lint format format-check help
 
 all: check
 
@@ -153,6 +153,10 @@ reconcile: check-format-tools
 check-ubsan:
 	timeout --kill-after=10s $$((600 * $(CPU_TIME_SCALE)))s $(PYTHON) -I -B tools/build-userspace.py --build-target host --output $(BUILD_DIR)/ubsan --flavor ubsan
 
+# The fragment compiler's suite under AddressSanitizer: minutes, so not part of `make check`.
+check-fs-backend-asan:
+	$(PYTHON) -I -B tools/build-userspace.py --build-target host --output $(BUILD_DIR)/asan --flavor asan --component fs-backend
+
 check-project:
 	$(PYTHON) -I -B tools/check-project.py check
 
@@ -175,6 +179,7 @@ help:
 	@echo 'make test: Python, locked Linux display fixtures, strict/UBSAN host CPU suites, microkernel and MSVDX firmware image checks and the Gallium fixtures'
 	@echo 'make fetch-check-inputs: download locked archives and tooling wheels to INPUTS (default build/inputs)'
 	@echo 'make check-kernel: the quality gates with the full kernel built; make check, the pre-commit hook and check-reach build only the module'
+	@echo 'make check-fs-backend-asan: the fragment compiler suite under AddressSanitizer, which make check leaves out'
 	@echo 'make check-reach: product-link reachability and LTO gates; make coverage: those plus per-function coverage'
 	@echo 'make fetch-series / check-series [SERIES="6.6 6.12"]: the kernel series (all by default) downloaded; the module and the display checks on each'
 	@echo 'make check-display-modeset LINUX_SOURCE=<locked Linux source> OUTPUT=<new dir>: the display register log against its golden file'

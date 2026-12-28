@@ -169,6 +169,15 @@ Optional: run only the C suites' UBSAN flavor:
 make check-ubsan
 ```
 
+This flavor also runs the C suites under AddressSanitizer, without its leak checks: a read past
+the end of an allocation that returns plausible bytes fails no check of a suite's own. `fs-backend`,
+the longest suite, takes more than twice its time under it and has UBSAN alone there. After a change
+to the fragment compiler, run it with both:
+
+```sh
+make check-fs-backend-asan
+```
+
 The Makefile passes no `GIT_*` variable to its commands, and the
 [pre-commit hook](#pre-commit-hook) unsets them before `make check`: git exports its repository
 to the commands it runs (a hook, `rebase --exec`, `bisect run`), and a test's own temporary
@@ -364,6 +373,7 @@ The same command also runs:
 - Poulsbo's LVDS init with and without a panel mode, Oak Trail's over its DDC buses
   and Tunnel Creek's over the GPIO bus alone;
 - the SDVO encoder's init with each of its steps failing in turn, its VGA detection and its HDMI detection in and out of a poll;
+- the SDVO port's bus: a command and its answer on one hold, and a DDC transfer with its bus switch on one hold;
 - the takeover of the firmware framebuffer, only after the SGX identity gate.
 
 All of these display cases are CPU contract checks, not qualification of those physical panels.
@@ -532,7 +542,7 @@ required change, and its component guide defines the applicable interface or int
 | `size` | never fails: `check` reports a product file over 1,500 lines or a function over 200 |
 | `size-literals` | any unqualified hardware constant ([details](#size-literals-gate)) |
 | `vendor-strings` | a C string literal in `kernel/`, `src/`, `include/` or the added lines of any series' `gma500.patch` that names the vendor driver, one hit per literal; comments, tests and docs are outside it, and the list holds no `vendor-strings` entry |
-| `fs-pins` | a shader in `tests/compiler/` whose run of the `poulsback-fs-nir` fixture fails: a difference from NIR, GLSL the fixture cannot take, a refusal it does not state, a misspelt statement, or a count outside the one a fragment shader states (`instructions-at-most N`, `instructions-at-least N`, `waits-at-most N`, `alpha-dead-saves-at-least N` or `compare-marks MARKED PLAIN`, [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp)) or a vertex shader does (`vertex-instructions-at-most N`) ([details](#fs-pins-gate)) |
+| `fs-pins` | a shader in `tests/compiler/` whose run of the `poulsback-fs-nir` fixture fails: a difference from NIR, GLSL the fixture cannot take, a refusal it does not state, a misspelt statement, or a count outside the one a fragment shader states (`instructions-at-most N`, `instructions-at-least N`, `waits-at-most N`, `alpha-dead-saves-at-least N` or `compare-marks MARKED PLAIN`, [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp)) or a vertex shader does (`vertex-instructions-at-most N`); `reserved-constants N` compiles a fragment shader as for a draw that wants N more constant words; a pair of random integer arithmetic that differs from NIR or is refused ([details](#fs-pins-gate)) |
 | `stale` | a `poulsback_`/`sgx535_`/`POULSBACK_`/`SGX535_` name in a comment, document or JSON file, or a `name()` in a C comment, that no code, string or file defines; a backticked driver path that does not exist (the RE book `docs/re/` is exempt from the path rule) |
 | `dead` | a product function the real link drops: libgallium (the SDK's link line with this archive: members it never extracts count) and the DDX with `--gc-sections`, or a module function unreachable through relocations from the loader's sections (`.gnu.linkonce.this_module`, `__param`, tracepoints; metadata such as `__mcount_loc` lists code without calling it). A function the VA driver [uses](#what-the-va-driver-uses) counts as used: that driver is not linked here |
 | `test-reach` | such a function a test names, or one a test-named such function reaches through the relocation graph (its hit names that caller, whose ENDS it takes) |
@@ -624,7 +634,8 @@ debt is permitted, whatever a commit changes in the gate tools.
 
 `fs-pins` fails when a shader of `tests/compiler/` differs from NIR, does not compile, link or lower
 as GLSL, is refused, or has a count outside the bound its comment states. A shader that states
-`refused-as REASON` has to be refused so. A statement that is misspelt, incomplete, repeated or of
+`refused-as REASON` has to be refused so, and a fragment shader that states `reserved-constants N`
+has to leave N constant words for the draw. A statement that is misspelt, incomplete, repeated or of
 the other stage fails as well. So does a run that compares too little: no value at all, or more than
 half of the pixels or vertices with a NaN in NIR.
 
@@ -633,6 +644,17 @@ The gate builds the fixture (`poulsback-fs-nir`, declared in
 [fs_pins.py](../../tools/fs_pins.py) runs each fragment shader with a generated vertex shader,
 and each vertex shader with the fragment shader of the same name. The list holds no `fs-pins`
 entry.
+
+The fixture links the stage it runs for the NIR options of the driver's screen, so the passes that
+the state tracker runs before the driver take part. The fragment program that NIR's values come from
+is linked once more with its floors kept whole. An option that takes one apart, for a pass to regroup,
+would otherwise change both sides alike.
+
+The gate also runs 48 pairs of random integer arithmetic through both stages (`integer_pair` in
+`fs_pins.py`, the same ones each time): sums, products, divisions and choices of truncated floats,
+read as an index, compared and converted back. The fragment shader adds half of the vertex shader's
+result, which keeps that alive through the link. A failure names the pair, `integers-SEED.frag` or
+`.vert`, which the gate leaves in its output folder.
 
 A vertex shader's run (`--vertex`) links the program a draw of `vec4` attributes takes, once for every
 ten outputs NIR stores and once with the point size, and compares those outputs with NIR's. It draws
@@ -650,7 +672,7 @@ refusal.
 
 Its limits:
 
-- a vertex shader that reads a texture is not run;
+- of a vertex shader's textures only RGBA8 ones that the unit reads alone are run;
 - packed attributes, clamped colours and clip planes are not covered, nor whether a program that runs
   per instance had to;
 - a vertex in which NIR computes a NaN is not compared; more than half of them is a failure;
@@ -662,7 +684,9 @@ Its limits:
 The builds run in the i386 build environment (on GitHub, the [check image](#checks-on-github)): the
 module with Kbuild ([module gate](#module-gate)), the Mesa archive with Mesa's flags and the DDX,
 all with `-ffunction-sections -fdata-sections -fno-inline` (without inlining, the section graph is
-the source call graph) and the gate's warnings.
+the source call graph) and the gate's warnings. The build fails, too, when a function that
+`packaging/tools/mesa-order.ld` lists has no section and no source file names it
+([building](building.md)).
 
 `reach` adds `-O2 -flto -fno-inline -fno-ipa-icf` links of the archive (exporting only what
 libgallium's other inputs reference) and of the DDX.
@@ -1050,37 +1074,43 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_client_arrays.c](../../src/gallium/mesa/poulsback/tests/test_client_arrays.c) | Indexed draws from client vertex arrays through a real GL context over the modelled kernel: Mesa scans no indices for a draw the driver takes, hands on a wrong application range as valid, and still scans for feedback; without a program, generic attribute 0 comes from the client's memory or its buffer |
 | [test_bitmaps.c](../../src/gallium/mesa/poulsback/tests/test_bitmaps.c) | `glBitmap` through a real GL context over the modelled kernel: held bitmaps are drawn with the texture, fog colour and uniform of their time whatever changes before the next draw, share a draw when nothing they read changes and come before a larger one, and a texture or map without memory is `GL_OUT_OF_MEMORY` |
 | [test_texture_units.c](../../src/gallium/mesa/poulsback/tests/test_texture_units.c) | Fixed-function draws after a change of state, through real GL contexts over the modelled kernel: a context that lives through a list of changes hands the driver the shaders, samplers and views, or returns the feedback, that a new context with the same state does. The list is random (textures of every base format and target, complete or not, sampler objects, texture environments, coordinate generation and matrices, lighting, fog, points, draw buffers, render mode, vertex arrays, shaders, the texture and lighting attribute stacks, a share group) and ends with a sweep over single changes. Not reached: `glPopAttrib` of other groups; ARB vertex programs, geometry, tessellation and ATI fragment shaders; `GL_EYE_RADIAL_NV`; constant and quadratic attenuation; shininess set between `glBegin` and `glEnd` or in a display list; the parameter of `glColorMaterial`; the environment modes and sources of `GL_NV_texture_env_combine4` and `GL_ATI_texture_env_combine3`; red and RG textures; generation of Q; switching other arrays than the colours; units and lights above the second; `GL_SELECT`; OpenGL ES 1. A result that is wrong in both contexts alike passes |
-| [test_program_reload.c](../../src/gallium/mesa/poulsback/tests/test_program_reload.c) | One ARB vertex program object loaded once, twice and three times through a real GL context over the modelled kernel, then deleted, left to the context's end or asked for a raster position, which must be the last program's; a GLSL program that asks for transform feedback, which the driver does not have: its shader is freed, nothing of it is drawn and the next read answers `GL_OUT_OF_MEMORY`; each case in a process of its own ([arb-program-reload.patch](building.md#mesa)) |
+| [test_program_reload.c](../../src/gallium/mesa/poulsback/tests/test_program_reload.c) | One ARB vertex program object loaded once, twice and three times through a real GL context over the modelled kernel, then deleted, left to the context's end or asked for a raster position, which must be the last program's; a GLSL program that asks for transform feedback, which the driver does not have: its shader is freed, nothing of it is drawn and the next read answers `GL_OUT_OF_MEMORY`; GL and GLES 2 report eight textures for a fragment program and link and draw one with sixteen, not with seventeen; each case in a process of its own ([arb-program-reload.patch, linked-samplers.patch](building.md#mesa)) |
+| [test_es2.c](../../src/gallium/mesa/poulsback/tests/test_es2.c) | What an OpenGL ES 2 program is promised, through a real GL context over the modelled kernel: a default precision for `sampler2DShadow` where `GL_EXT_shadow_samplers` is enabled, and the true range of integers from `glGetShaderPrecisionFormat` |
+| [test_lit.c](../../src/gallium/mesa/poulsback/tests/test_lit.c) | LIT's power, through a real GL context over the modelled kernel: the NIR that Mesa hands to the driver for ARB programs of both stages and for two-sided lighting, folded with the draw's values, gives 1 for 0 to the power of 0 whatever Mesa folds or joins the power with, and a constant exponent costs no instruction ([lit-zero-power.patch](building.md#mesa)) |
 | [test_slab.c](../../src/gallium/mesa/poulsback/tests/test_slab.c) | Fake-BO placement, zeroing, reuse, retention, busy storage, renames, failure handling and a seeded byte model ending with every BO freed |
 | [test_surface_sampler.c](../../src/gallium/mesa/poulsback/tests/test_surface_sampler.c) | Surface and sampler-view descriptors and references through Mesa's own structures; no pixels or GPU operations |
 | [test_vertex_elements.c](../../src/gallium/mesa/poulsback/tests/test_vertex_elements.c) | The raw-input planner with fake buffer and uploader ownership: the storage it marks busy, unmap before acquire, byte extents and rollback |
 | [test_vertex_upload.c](../../src/gallium/mesa/poulsback/tests/test_vertex_upload.c) | The uploader joined with the canonical resource, the slab, reservation accounting and frame discard on fake BOs, a direct index list's bytes, whose later write takes other storage, buffers invalidated idle, busy, mapped and without memory, a buffer copy beside another thread's transfer, and one count per metered upload; five cases by argument |
 | [test_row_uploads.c](../../src/gallium/mesa/poulsback/tests/test_row_uploads.c) | A draw's rows leave the buffer of Mesa's stream uploader where it is, through a real GL context over the modelled kernel: open calls drawn by a constant attribute, by other state, a clear or the frame's end, a call drawn at once, and rows larger than the rows' own uploader keeps, granted a buffer or refused one |
-| [test_face_pair.c](../../src/gallium/mesa/poulsback/tests/test_face_pair.c) | A triangle draw with different polygon modes and an offset on one face, on a real context over the capability table's kernel: each half of the pair has the cull word of a draw of its face alone, and a loop's new bound that only one face's budget would hold has its variant at once |
-| [test_gl_context.h](../../src/gallium/mesa/poulsback/tests/test_gl_context.h) | A current GL context of the locked Mesa and a texture framebuffer, for the fixtures that drive the driver through GL; included by `test_bitmaps.c`, `test_disk_cache.c`, `test_program_reload.c`, `test_row_uploads.c` and `test_uniform_variants.c` |
-| [test_uniform_variants.c](../../src/gallium/mesa/poulsback/tests/test_uniform_variants.c) | When a program gets a variant for a new uniform value or texture grouping ([compile budget](../internals/mesa/draw-state.md#cache-and-compile-budget)), through a real GL context over the modelled kernel: as a frame's first draw, after a clear and after another draw; a loop that the budget would cut and a program that the backend refuses, whose new value has its variant at once; two values in one frame; the first values of several programs in one frame, one that draws once, one that takes the frame's compile from a loop that the budget then cuts, and one whose variant is refused; the variants made and the draws left to the program over 1000 frames of new, alternating and held values; a steady value behind ones that never come back, up to more of them than notes; [programs refused at their creation](../internals/mesa/draw-state.md#programs-refused-at-their-creation), whose values draw or are skipped each by its own variant, in both orders and with nothing else changed between the draws, an int and a bool together, the compiles of one that no value saves and of ten programs in one frame, one value more than variants, the reasons that skipped draws and the link name, each with one line for each program however they take turns, and polygon stipple and point sprites; what counts as one frame; and a second context |
+| [test_face_pair.c](../../src/gallium/mesa/poulsback/tests/test_face_pair.c) | Triangle draws with different polygon modes on a real context over the capability table's kernel: with an offset, stencil, either front face, bottom-up, points and lines of any size, on each primitive, each half of the pair has the cull and ISP words of a draw of its face alone, and a loop's new bound that only one face's budget would hold has its variant at once; where no band or slice makes a pair smaller, the fragment loops of both faces and the vertex loops of a whole polygon end at the most that one operation may take |
+| [test_gl_context.h](../../src/gallium/mesa/poulsback/tests/test_gl_context.h) | A current GL context of the locked Mesa and a texture framebuffer, for the fixtures that drive the driver through GL; included by `test_bitmaps.c`, `test_disk_cache.c`, `test_es2.c`, `test_flat_colours.c`, `test_front_and_back.c`, `test_line_stipple.c`, `test_lit.c`, `test_program_reload.c`, `test_row_uploads.c`, `test_uniform_variants.c` and `test_viewport_range.c` |
+| [test_front_and_back.c](../../src/gallium/mesa/poulsback/tests/test_front_and_back.c) | `glDrawBuffer(GL_FRONT_AND_BACK)` and `GL_NONE` on a window, through a real GL context over the modelled kernel: which colour and depth each of the two draws has, what the copy of the depth holds, when it is made again, and what is skipped |
+| [test_viewport_range.c](../../src/gallium/mesa/poulsback/tests/test_viewport_range.c) | Viewports that reach past the pixels at which the hardware holds a vertex, through a real GL context over the modelled kernel: the viewport words and the vertex constants of the draw put every point where GL does and the clip band ends at the range |
+| [test_line_stipple.c](../../src/gallium/mesa/poulsback/tests/test_line_stipple.c) | `GL_LINE_STIPPLE` through a real GL context over the modelled kernel: the place in the pattern that the drawn list gives every fragment of every line against GL's count over the diamonds that the line leaves, in strips, loops, separate lines, several `glBegin` pairs and the sub-draws of one call, for five factors, thin and wide, with ends at every quarter of a pixel in all directions and between two sixteenths, cut at every side of the view volume and at a perspective's near plane, in a framebuffer, a window, a wide window and a viewport past the vertex range, with flat colours and either provoking vertex; indices of 8, 16 and 32 bits, base vertices, a false index range and an odd number of vertices; the application's bytes in the list; one changed program for all draws; the texture between a line's and a polygon's pattern and between two lines'; what is skipped, by name, without a buffer left behind |
+| [test_uniform_variants.c](../../src/gallium/mesa/poulsback/tests/test_uniform_variants.c) | When a program gets a variant for a new uniform value or texture grouping ([compile budget](../internals/mesa/draw-state.md#cache-and-compile-budget)), through a real GL context over the modelled kernel: as a frame's first draw, after a clear and after another draw; a loop that the budget would cut and a program that the backend refuses, whose new value has its variant at once; two values in one frame; the first values of several programs in one frame, one that draws once, one that takes the frame's compile from a loop that the budget then cuts, and one whose variant is refused; the variants made and the draws left to the program over 1000 frames of new, alternating and held values; a steady value behind ones that never come back, up to more of them than notes; [programs refused at their creation](../internals/mesa/draw-state.md#programs-refused-at-their-creation), whose values draw or are skipped each by its own variant, in both orders and with nothing else changed between the draws, an int and a bool together, the compiles of one that no value saves and of ten programs in one frame, one value more than variants, the reasons that skipped draws and the link name, each with one line for each program however they take turns, and polygon stipple and point sprites; a polygon stipple beside eight to sixteen textures, refused by its name at sixteen; programs and variants made again with more room for constants, where the program draws and where it does not; what counts as one frame; and a second context |
 | [test_viewport_mask.c](../../src/gallium/mesa/poulsback/tests/test_viewport_mask.c) | The context's mask, clear and stencil orchestration on a raster model of the emitted mask rectangles, whole operations against the writer's TA window, the region a frame asks, and the wide window stage's origins, loads, stores and clear fills |
 | [test_vertex_primitives.c](../../src/gallium/mesa/poulsback/tests/test_vertex_primitives.c) | The primitives `poulsback_vertex.c` emits, read back as the GPU fetches them and compared with the GL reference for every primitive type, count and index form ([cases](#larger-fixtures)) |
-| [test_raster_state.c](../../src/gallium/mesa/poulsback/tests/test_raster_state.c) | The rasterizer states a draw may have: one without a path is refused under its own name; polygon mode LINE and POINT per triangle draw; points and lines, one pixel or wide, into a depth-only framebuffer as triangles go, an adjacency primitive refused as on a colour target |
+| [test_raster_state.c](../../src/gallium/mesa/poulsback/tests/test_raster_state.c) | The rasterizer states a draw may have: one without a path is refused under its own name; polygon mode LINE and POINT per triangle draw, and which draws of unequal faces go as a pair; points and lines, one pixel or wide, into a depth-only framebuffer as triangles go, an adjacency primitive refused as on a colour target |
 | [test_hud.c](../../src/gallium/mesa/poulsback/tests/test_hud.c) | Mesa's `GALLIUM_HUD` overlay is made on a real context over the capability table's kernel, in a build with assertions ([hud-no-uniforms.patch](building.md#mesa)) |
 | [test_one_sample.c](../../src/gallium/mesa/poulsback/tests/test_one_sample.c) | The sample state over a target with one sample, on real contexts over the capability table's kernel: a mask that has the sample draws as a full one, a target of one declared sample as one that declares none, multisampling on or off; any other mask, two samples wanted, multisampling on over a target that declares none, alpha to coverage or to one skips the draw, the clear before it is done, and none stops the context |
 | [test_writer_refusal.c](../../src/gallium/mesa/poulsback/tests/test_writer_refusal.c) | The frame writer's refusals on real contexts over the capability table's kernel. A single draw whose reservation is gone is skipped: the frame keeps its clear, load and other draws and lists none of its buffers, a covering first draw's frame is dropped, or, where a new uniform value waits, its variant draws in a frame that loads the target, an occlusion query counts 0, joined calls are drawn apart, and stderr has one line per context. A draw in bands ends at the refused band and keeps those before it, the next draw has all its bands, and a draw refused after it split the frame leaves the next job its loads and the depth chain. After a refused mipmap pass the CPU makes the levels, and a target drawn through a copy keeps its bytes. The same refusal of a load, a clear's object, a face pair, a preparation or a frame, and any other error of the draw, stops the context. More buffers than a frame lists go into several frames with every draw |
 | [test_context_draws.c](../../src/gallium/mesa/poulsback/tests/test_context_draws.c) | What a draw hands down to its frame, on real contexts over the capability table's kernel: faces of two polygon modes, one with an offset, enter the frame triangle by triangle as the two draws that each face alone is; a vertex and a fragment program past their temporaries each read the scratch area of their own stage, in both faces of such a pair too; the run metrics count the draws under a chained colour word, a pair as two; a wide window's depth that another context wrote is lost to this one until a whole clear, another window's is not; a wide window's whole clear reaches the depth and stencil of each stage origin drawn at later, once and before the draw; a rectangle wider than the stage is drawn in tiles only where its corners say all of it: under its program's own w, with no clamped or flat colour that differs |
 | [test_draw_runs.c](../../src/gallium/mesa/poulsback/tests/test_draw_runs.c) | Sub-draws and open calls through the context's real `gpu_draw` and `gpu_operation` ([cases](#larger-fixtures)) |
 | [test_depth_copy.c](../../src/gallium/mesa/poulsback/tests/test_depth_copy.c) | Which depth blits take the packed copy, and the vertex-elements state's admission |
-| [test_polygon_stipple.c](../../src/gallium/mesa/poulsback/tests/test_polygon_stipple.c) | `GL_POLYGON_STIPPLE`: the pattern's sampler unit, program variant and texture, and when the texture is written; the unit projector mask kept between binds follows every state it is made from |
+| [test_polygon_stipple.c](../../src/gallium/mesa/poulsback/tests/test_polygon_stipple.c) | `GL_POLYGON_STIPPLE`: the pattern's sampler unit, program variant and texture, and when the texture is written; the unit projector mask kept between binds follows every state it is made from; the texel that `GL_LINE_STIPPLE`'s variant reads |
 | [test_query_mask.c](../../src/gallium/mesa/poulsback/tests/test_query_mask.c) | A draw under an occlusion query that writes no colour, colour-masked or into a depth-only target, keeps its tag and is counted |
 | [test_fanout.c](../../src/gallium/mesa/poulsback/tests/test_fanout.c) | Framebuffer admission, context destruction and the kind a skipped operation is counted as |
 | [test_point_sprite.c](../../src/gallium/mesa/poulsback/tests/test_point_sprite.c) | A point sprite's coordinate by `sprite_coord_mode`, a line's width word, and `GL_COORD_REPLACE`'s program variant and the units a draw replaces |
 | [test_two_sided_flat.c](../../src/gallium/mesa/poulsback/tests/test_two_sided_flat.c) | Flat shading of every colour a fragment program reads: primary, secondary and back |
-| [test_flat_inputs.c](../../src/gallium/mesa/poulsback/tests/test_flat_inputs.c) | The inputs a flat draw takes from each primitive's provoking vertex, over programs with the dataflow of Mesa's fixed-function ones (unlit, directional and positional lights, a local viewer) and GLSL shapes that share a colour input with another output |
+| [test_flat_inputs.c](../../src/gallium/mesa/poulsback/tests/test_flat_inputs.c) | The inputs a flat draw takes from each primitive's provoking vertex, over programs with the dataflow of Mesa's fixed-function ones (unlit, directional and positional lights, a local viewer) and GLSL shapes that share a colour input with another output; for these the split program, whose colours are the provoking vertex's and whose other outputs its own, bit for bit |
+| [test_flat_colours.c](../../src/gallium/mesa/poulsback/tests/test_flat_colours.c) | The rows of flat draws whose colours are computed from the position, through a real GL context over the modelled kernel: a triangle that the clipper cuts, one it leaves whole, both in one call, lines, outlines and points, under fixed function and a GLSL program |
 | [test_flat_cache.c](../../src/gallium/mesa/poulsback/tests/test_flat_cache.c) | A flat draw's verdict, canonical list and gathered rows kept over buffers that keep their write counts ([cases](#larger-fixtures)) |
-| [test_stencil_scissor.c](../../src/gallium/mesa/poulsback/tests/test_stencil_scissor.c) | A stencil update under a draw mask smaller than the target takes the stencil punch-through variant |
-| [test_polygon_offset.c](../../src/gallium/mesa/poulsback/tests/test_polygon_offset.c) | A polygon offset's factor and units in ISPB, and the units past its field as a move of the depth in the draw's viewport words: their order up to a million, signs, depth ranges, targets, a 16-bit depth buffer, points, lines, outlines and face pairs, huge and tiny units, and the draws after one with an offset |
+| [test_stencil_scissor.c](../../src/gallium/mesa/poulsback/tests/test_stencil_scissor.c) | A stencil update under a draw mask smaller than the target takes the stencil punch-through variant, also of a program that uses every iteration or keeps an if round its loops, whose stencil writes take one form over the whole target and in its bands, or is refused by name |
+| [test_polygon_offset.c](../../src/gallium/mesa/poulsback/tests/test_polygon_offset.c) | A polygon offset's factor and units in ISPB, and a step of the depth buffer for each unit as a move of the depth in the draw's viewport words: their order up to a million, signs, depth ranges, targets, a 16-bit depth buffer, points, lines, outlines and face pairs, huge and tiny units, and the draws after one with an offset |
 | [test_frame_textures.c](../../src/gallium/mesa/poulsback/tests/test_frame_textures.c) | The open frame's room for a new texture: its 96 holds and the deleted textures it still samples, each miss counted by its cause, an operation of every advertised unit fitting its capture, and two contexts that share images each finding what their own frame holds |
 | [test_frame_gpu.c](../../src/gallium/mesa/poulsback/tests/test_frame_gpu.c) | GPU-shaded and CPU draws through the frame writer on fake BOs: TA entries, state records, PDS, programs, indices, BO lists, mip passes and their raster-only jobs, split chains, region frames, also past the shapes that a frame state holds, the unchanged-planes, discarded and depthless store skips (ISP depth and stencil writes, loads, chains) with the kernel's `NOSTORE_SPLIT`, and without it every store bit kept, transactional refusals, and the quick room check of one draw against the plan |
-| [test_blitter_fs.c](../../src/gallium/mesa/poulsback/tests/test_blitter_fs.c) | Mesa-built shaders (util_blitter's, fixed-function and application shapes) through `poulsback_nir_from_tgsi` and both backends, and the fragment program cache's keys |
-| [test_fragment_bodies.c](../../src/gallium/mesa/poulsback/tests/test_fragment_bodies.c) | The fragment body and variant a draw takes, with and without the colour's alpha, over programs and epilogues in shuffled order against the rule worked out from scratch; one search of each a draw, no compile once the slots hold a client's states, refused and evicted bodies, an adapter without memory |
+| [test_blitter_fs.c](../../src/gallium/mesa/poulsback/tests/test_blitter_fs.c) | Mesa-built shaders (util_blitter's, fixed-function and application shapes) through `poulsback_nir_from_tgsi` and both backends, the fragment program cache's keys, and which of a vertex shader's programs a draw layout takes |
+| [test_fragment_bodies.c](../../src/gallium/mesa/poulsback/tests/test_fragment_bodies.c) | The fragment body and variant a draw takes, with and without the colour's alpha, over programs and epilogues in shuffled order against the rule worked out from scratch; one search of each a draw, no compile once the slots hold a client's states, refused and evicted bodies, an adapter without memory; [work on uniforms](../internals/compiler/fragment.md#work-on-uniforms) done once until a uniform changes, and left to the program for a denormal |
 | [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp) | Backend word evaluation, fragment or with `--vertex` vertex, against Mesa's NIR evaluation for a supplied shader corpus; built with the set, run on a corpus; `make check` runs it on the shaders of `tests/compiler` ([`fs-pins`](#quality-gates)) |
 
 A NIR/model comparison has host scope, separate from device execution or API conformance.
@@ -1091,6 +1121,10 @@ A NIR/model comparison has host scope, separate from device execution or API con
 
 - private mip storage, renames under an open frame, the texture binding cache, shadows and aprons,
   and slices;
+- the texels a shadow's refresh tiles after scattered boxes, one more than it keeps apart, rows or
+  squares side by side, and rows that close the gaps between others, beside scattered texels;
+- a shadow after a whole mark and a box, an apron copy after boxes on rows apart, and the copy of an
+  import with wider rows after two boxes within a frame;
 - capacity refusals kept or dropped by name;
 - a texture whose copy found no memory, read without it for the frame and asked for again in the
   next;
@@ -1113,8 +1147,8 @@ A NIR/model comparison has host scope, separate from device execution or API con
 
 - client arrays whose span no frame copies drawn whole by gathered slices;
 - flat draws whose colour element each corner fetches from its primitive's provoking vertex, both
-  conventions, and those that keep their plan (one colour per primitive, a current or instanced
-  colour, points, polygon mode LINE);
+  conventions, outlines too, and those that keep their plan (one colour per primitive, a current or
+  instanced colour, points);
 - direct index lists, the bytes they mark as read, their range checks and a robust context's index
   copies, made before the range is read;
 - a robust context's draws past its vertex or index buffer refused before any list, every fetched
@@ -1137,6 +1171,12 @@ A NIR/model comparison has host scope, separate from device execution or API con
 - a call whose fragment program the backend refuses before anything is drawn: drawn again without the
   unit's own reads or the variant, or with the variant of a uniform value that waits for its second
   frame;
+- bands of a program with an if round its loops, with and without a stencil write: every band draws
+  the form whose coordinates the vertex program is linked for, and together they cover the target
+  once;
+- the loop budget of a draw: its caps, bands, slices, jobs and waits; bands beside vertex loops, which
+  leave each band the rest of a job, and the smallest draw with endless loops in both programs; a
+  mip-filtered padded volume priced by its highest band;
 - the linear coordinate bias route (its vertex words, and the NPOT units whose reads drop the USE
   map and stay the PDS's).
 
@@ -1151,7 +1191,8 @@ A NIR/model comparison has host scope, separate from device execution or API con
 It also checks that a split plan's partial slices stream their rows, that the oldest of 64 shapes
 is given up, and that no reference is held on the app's buffers; that up to 64 rows of one colour
 need no list and no entry; and that a shape inside the view volume is drawn as it was prepared,
-one past any of its planes gathered.
+one past any of its planes gathered; and that a shape whose colours share its position needs the
+split program in the same cases, from its first draw on, with its positions read once.
 
 #### Fixture rules
 
@@ -1205,8 +1246,8 @@ One meson test per section, in the suite `captable` (all of them take under a se
 | --- | --- |
 | `F1-<target>`, `F2` | Every sampler-view claim (1D, 2D, cube, 3D; rect) at a power-of-two and an NPOT size, one level and a chain, every min and mag filter and wrap, read by an implicit-LOD fragment read |
 | `F3-<target>` | The same claims with LOD bias at the published limit, a shader bias, LOD clamps, base and max level, swizzles, a border colour, a projected read and mixed wraps |
-| `F4-<target>` | Depth sampler views: every compare function, filters and sizes, and the depth modes |
-| `V1-<target>` | F1's claims read by the vertex stage at an explicit LOD |
+| `F4-<target>` | Depth sampler views: every compare function, filters and sizes, the wraps with a border (compared and not), and the depth modes |
+| `V1-<target>` | F1's claims read by the vertex stage at an explicit LOD, and the mip filters under LOD clamps that leave one level |
 | `R1-<target>`, `R2-<target>` | Every render-target claim at each size, level and face or slice: clears, a draw, and (R2) blend equations and factors, constant colour, colour masks, dither, alpha test and depth attachments |
 | `Z1-<target>` | Depth-stencil claims: depth functions and writes, stencil functions and operations, two-sided stencil, polygon offset and clears |
 | `D1-<target>` | Display-target, scanout, shared and linear claims: created, exported as a dma-buf, imported and mapped |
@@ -1230,7 +1271,7 @@ A case that is not accepted fails unless a row names it:
 - `tests/limits/<ID>`: a legal creation refusal (GL_OUT_OF_MEMORY to the application), never a
   skipped draw.
 
-Each file's name, its ID, is a short kebab-case description of the defect (such as `line-stipple`);
+Each file's name, its ID, is a short kebab-case description of the defect (such as `stride-level-read`);
 the file starts with `# <ID>: <the defect>` lines and lists `case <glob>` lines.
 
 A row is added only with its defect written down, never to quiet a new failure; the fix of a row
@@ -1281,7 +1322,9 @@ the program ([FMAD fusion and reads](../internals/compiler/index.md)).
 The `fs-backend` suite runs a padded cube's read (`padded_cube_in_use`) on the simulator, whose
 texture unit is the stored cube, against a double-precision cube of the logical size: every face,
 tie, logical edge, gradient rate and chain level, with the words of the 2D and power-of-two cube
-reads held to their earlier hashes.
+reads held to their earlier hashes. The LOD that USE makes for a power-of-two cube's chain is
+checked so too, with nearest and linear filters, one, two and four words a texel, and in quads that
+lie on one, two or three faces.
 
 It also runs the coordinate chain of a read the texture unit filters after a wrap in USE
 (`unit_filter_chain`): REPEAT into an apron copy and the MIRRORED_REPEAT fold, sizes 1 to 2046,

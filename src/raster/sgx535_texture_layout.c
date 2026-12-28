@@ -211,8 +211,7 @@ enum sgx535_texture_status sgx535_texture_layout_encoded(struct sgx535_texture_l
     const bool cube = target == SGX535_TEXTURE_CUBE;
     struct sgx535_texture_layout l;
     uint32_t offset, level, face;
-    if (!t || t->block == 1 || (pot(width) && pot(height)) || (cube && last_level) ||
-        target == SGX535_TEXTURE_3D ||
+    if (!t || t->block == 1 || (pot(width) && pot(height)) || target == SGX535_TEXTURE_3D ||
         sgx535_texture_layout_init(&l, target, SGX535_TEXEL_R8G8B8A8_UNORM, width, height, 1,
                                    last_level, !cube) != SGX535_TEXTURE_OK)
         return SGX535_TEXTURE_INVALID;

@@ -112,6 +112,10 @@ and device.
 | <a id="hw-shader-015--stencil-updates-under-a-cut-draw-mask"></a>HW-SHADER-015 | Stencil under a cut draw mask | B | [Native 3D](../hardware/3d.md#stencil-and-the-draw-mask) |
 | <a id="hw-shader-h001"></a>HW-SHADER-H001 | Stencil-writing draws under a cut take punch-through | T | [Native 3D](../hardware/3d.md#stencil-and-the-draw-mask) |
 | <a id="hw-shader-016--local-memory-words"></a>HW-SHADER-016 | Local-memory load, store and fence words | B | [Compiler](../internals/compiler/vertex.md#local-memory-encoding) |
+| <a id="hw-shader-017--fmad-rounding"></a>HW-SHADER-017 | Rounding of FMAD's product and sum | T | [Compiler](../internals/compiler/fragment.md#the-usses-arithmetic) |
+| <a id="hw-shader-018--movc-tests"></a>HW-SHADER-018 | MOVC's and TEST's four tests of special values | T | [Compiler](../internals/compiler/fragment.md#comparisons) |
+| <a id="hw-shader-019--min-and-max"></a>HW-SHADER-019 | MIN and MAX of zeros of either sign, denormals and a NaN | T | [Compiler](../internals/compiler/fragment.md#the-usses-arithmetic) |
+| <a id="hw-shader-020--per-instance-pixels-with-a-second-phase"></a>HW-SHADER-020 | Per-instance pixels with a second phase | T | [Vertex fetch and output](findings/vertex-fetch-and-output.md#per-instance-mode-with-a-second-phase) |
 | <a id="hw-shader-h002"></a>HW-SHADER-H002 | Local loads in flight and the pipe register | H | [Compiler](../internals/compiler/vertex.md#vertex-ir-local-memory) |
 | <a id="hw-shader-h003"></a>HW-SHADER-H003 | An absolute `stad.skipinv.bpcache` in uniform flow from every pixel instance on both pipes to one dword stores without a fault or hang, and the CPU reads the value through a snooped write-back page after the job's fence | H | [Compiler](../internals/compiler/index.md#truncation-reports) |
 | <a id="hw-shader-h004"></a>HW-SHADER-H004 | A texture read takes its coordinates, LOD and gradients at issue | H | [Compiler](../internals/compiler/fragment.md#fmad-fusion-and-reads) |
@@ -132,6 +136,7 @@ and device.
 | <a id="hw-tex-006--a-padded-volumes-level-words"></a>HW-TEX-006 | Padded volume level words | S | [Shaders](../hardware/shaders.md#cube-and-volume-layout) |
 | <a id="hw-tex-h001"></a>HW-TEX-H001 | Padded level and temporary sampler-state behavior | T | [Shaders](../hardware/shaders.md#cube-and-volume-layout) |
 | <a id="hw-tex-007--linear-sub-texel-step"></a>HW-TEX-007 | LINEAR sub-texel step | T | [Shaders](../hardware/shaders.md#linear-sampling-precision) |
+| <a id="hw-tex-008--srgb-under-a-linear-filter"></a>HW-TEX-008 | sRGB under a LINEAR filter | T | [Shaders](../hardware/shaders.md#srgb-under-a-linear-filter) |
 | <a id="hw-tex-h002"></a>HW-TEX-H002 | Fixed-point truncation and coordinate delivery | T | [Shaders](../hardware/shaders.md#linear-sampling-precision) |
 | <a id="hw-tex-h003"></a>HW-TEX-H003 | Precision of the coordinates and gradients that the pixel PDS issues | T | [Resources](../internals/mesa/resources.md#npot-chain-within-one-period) |
 | <a id="hw-depth-h001"></a>HW-DEPTH-H001 | Lossless delivery of native window depth before D24 conversion | T | [Depth evidence](findings/depth-contract.md#selecting-a-pre-d24-observation) |
@@ -236,7 +241,7 @@ and device.
 | <a id="hw-tnc-013"></a>HW-TNC-013 | A display is noticed by asking the receiver | T | [Platforms](../hardware/platforms.md#hw-tnc-013) |
 | <a id="hw-tnc-014"></a>HW-TNC-014 | Setting up the SDVO link's analog part | B, T | [Platforms](../hardware/platforms.md#hw-tnc-014) |
 | <a id="hw-tnc-015"></a>HW-TNC-015 | The SDVO receiver takes an argument at its STOP, and has to be woken | T | [Platforms](../hardware/platforms.md#hw-tnc-015) |
-| <a id="hw-tnc-016"></a>HW-TNC-016 | The overlay's register image: picture addresses split at a page, whole fetch counts | B, T | [Platforms](../hardware/platforms.md#hw-tnc-016) |
+| <a id="hw-tnc-016"></a>HW-TNC-016 | The overlay's register image: picture addresses split at a page, whole fetch counts, colour defaults that stretch the luma | B, T | [Platforms](../hardware/platforms.md#hw-tnc-016) |
 
 ## MSVDX boundary
 

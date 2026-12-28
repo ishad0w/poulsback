@@ -4,8 +4,8 @@
 /* A CPU model of USSE words for host tests: its own decoder follows
  * docs/re/findings/usse-instruction-contracts.md independently of src/compiler's
  * encoder, prints each instruction as text and runs programs on one 2×2
- * quad. A model, not the hardware: transcendentals are the host's, F32 as C
- * float, no pipeline timing. */
+ * quad. A model, not the hardware: transcendentals are the host's, FMAD's rounding
+ * is the USSE's, any other F32 is a C float, no pipeline timing. */
 #ifndef POULSBACK_SGX535_USE_SIM_H
 #define POULSBACK_SGX535_USE_SIM_H
 #include <stdbool.h>
@@ -103,4 +103,8 @@ bool sgx535_sim_run(struct sgx535_sim *, const uint32_t *words, uint32_t instruc
 /* An SA word as F32. */
 float sgx535_sim_f32(uint32_t bits);
 uint32_t sgx535_sim_bits(float value);
+/* FMAD: the product rounded before the sum, each by the USSE's rule (sgx535_f32.h) where the
+ * operands are zeros or normal numbers; an infinity's or a NaN's result is the host's. A denormal
+ * is a zero. */
+float sgx535_sim_multiply_add(float a, float b, float c);
 #endif

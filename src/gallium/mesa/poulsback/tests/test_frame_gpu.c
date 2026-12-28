@@ -114,8 +114,8 @@ static struct sgx535_vertex_code many_temps(unsigned temps)
             .opcode = SGX535_VERTEX_MOV,
             .output = (int8_t)c,
             .source = {{SGX535_VERTEX_VALUE, 0, 0, (uint16_t)last}}};
-    CHECK(sgx535_vertex_encode_within(ir, count, 4, SGX535_VERTEX_TEMPS, NULL, &encoded) ==
-              SGX535_VERTEX_OK &&
+    CHECK(sgx535_vertex_encode_within(ir, count, 4, SGX535_VERTEX_TEMPS, SGX535_VERTEX_USUAL_CODE,
+                                      NULL, &encoded) == SGX535_VERTEX_OK &&
           encoded.temps == temps);
     return encoded;
 }
@@ -253,6 +253,7 @@ static void check_pixel_groups(const struct sgx535_mte_state *state,
                       f->words, f->instruction_count * 8u));
     CHECK(word_at(pixel + 4) >> 27 == f->temps);
     CHECK((word_at(pixel + 4) >> 26 & 1u) == f->per_instance);
+    CHECK((word_at(pixel + 4) >> 24 & 1u) == (f->phase2 != 0));
     if (f->texture_mask == 1u && f->iteration_count == 1u) {
         CHECK((f->iteration[0] >> 12 & 15u) == 15u);
         CHECK(word_at(pixel + 8) == (f->iteration[0] | 1u << 11));
@@ -2778,7 +2779,7 @@ static void prepared_mixed_frame(void)
                                                 fs_words,
                                                 2,
                                                 2,
-                                                0,
+                                                2,
                                                 4,
                                                 1,
                                                 {0x09d0a00fu},
@@ -2997,6 +2998,23 @@ static void vertex_texture_bos(void)
         &(struct poulsback_frame_buffer){depth.handle, 0, depth.gpu_va, depth.size}, &job));
     CHECK(!listed(&job, tex_a.handle) && !listed(&job, tex_b.handle) && listed(&job, vbo.handle) &&
           !job.ta_samples);
+
+    /* a fragment program with a texture on every unit: each is in the job's list */
+    {
+        struct poulsback_frame_fragment many = fs;
+        struct poulsback_frame_gpu_draw draw = gpu;
+        many.texture_bo_count = POULSBACK_FRAME_FRAGMENT_TEXTURES;
+        for (uint32_t i = 0; i < POULSBACK_FRAME_FRAGMENT_TEXTURES; i++)
+            many.texture_bo[i] = 0x9000u + i;
+        draw.fragment = &many;
+        begin_slot(w, &pds, &stream);
+        CHECK(!prepared_draw_gpu(w, &smooth, &draw));
+        CHECK(!poulsback_frame_end(
+            w, &(struct poulsback_frame_buffer){target.handle, 256, target.gpu_va, target.size},
+            &(struct poulsback_frame_buffer){depth.handle, 0, depth.gpu_va, depth.size}, &job));
+        for (uint32_t i = 0; i < POULSBACK_FRAME_FRAGMENT_TEXTURES; i++)
+            CHECK(listed(&job, 0x9000u + i));
+    }
 
     /* a texturing draw refused after its texture BOs are listed (no index BO): the frame as it
      * was, its TA without samples */

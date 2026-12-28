@@ -306,7 +306,6 @@ Writers:
 - A legacy image change whose writer still runs takes the blocking commit instead of the async
   update. That test is made at the check, not at the copy: a legacy client that queues a render
   into the new image in between gets it copied mid-render, shown until its next image.
-
 - The copy at a mode set or ACTIVE 1 waits for no writer when the cursor plane is not in that commit.
   An image that its client is redrawing just then may be copied half drawn, and it stays so until the
   next image, mode set or ACTIVE 1.
@@ -581,7 +580,11 @@ before: on Poulsbo the driver makes the DDC bus's clock itself, so by calculatio
 busy for some 50 ms. A monitor put in another's place between two polls, or during a sleep, is
 therefore noticed at the next probe that user space asks for; such a probe always reads the EDID.
 
-An SDVO output's detection and modes read EDID only on the SDVO's own DDC bus. Poulsbo has no CRT
+An SDVO output's detection and modes read EDID only on the SDVO's own DDC bus. That bus runs
+through the SDVO device: a command, the bus switch, points the next transfer at the monitor, and that one
+alone. The driver holds the GMBUS port from the bus switch to the end of the transfer, so another command,
+such as a mode set's during a read through `/dev/i2c-N`, cannot come between them. In the same way it holds
+the port from each command until its answer is read; the hold ends between two commands. Poulsbo has no CRT
 port, so the analog connector's DDC that stock gma500 falls back to is GMBUS pin 0: five 50 ms
 timeouts per read on a sinkless output forced on, and never an EDID.
 

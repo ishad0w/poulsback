@@ -106,8 +106,11 @@ static bool put(struct linker *l, struct sgx535_use_instruction in)
 
 static int constant(struct linker *l, uint32_t what)
 {
-    return sgx535_fs_constant(l->out->constant, &l->out->constant_count,
-                              SGX535_FS_CONSTANT_EPILOGUE, what);
+    const int sa = sgx535_fs_constant(l->out->constant, &l->out->constant_count,
+                                      SGX535_FS_CONSTANT_EPILOGUE, what);
+    if (sa < 0)
+        l->out->reason = "constants for the epilogue";
+    return sa;
 }
 
 static int scratch(struct linker *l)
@@ -916,16 +919,15 @@ enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *body,
     if (k.blend && opaque_blend(&k))
         k.blend = 0;
     visible = k.alpha_test || body->kill != NO_REG || body->kill_pred || body->writes_depth;
-    /* The stencil workaround never refuses a draw: a body with a visibility path keeps its program,
-     * and one with per-pixel flow cannot feed back. */
-    if (k.stencil_pt && (visible || body->per_instance))
+    /* A body with a visibility path is the stencil workaround already. */
+    if (visible)
         k.stencil_pt = 0;
     k.two_face &= k.stencil_pt;
     out->stencil_pt = k.stencil_pt;
     out->two_face = k.two_face;
     visible = visible || k.stencil_pt;
-    if (body->per_instance && visible) {
-        out->reason = "varying loop feedback or predicate reuse";
+    if (body->outer_guard && visible) {
+        out->reason = "a second phase behind a guard round per-pixel loops";
         return SGX535_FS_ERR_UNSUPPORTED;
     }
     translucent_test = k.alpha_translucent && k.alpha_test && body->kill == NO_REG &&

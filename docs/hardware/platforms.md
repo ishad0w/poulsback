@@ -327,8 +327,8 @@ without a restart, and again after the cable was pulled and put back.
 
 <a id="hw-tnc-015"></a>**HW-TNC-015, what the SDVO receiver needs.** The receiver takes a command's
 argument only at the STOP after it. The driver therefore sends each argument as a transfer of its own
-and then the opcode with the status read, all on one hold of the bus; with everything in one transfer
-the receiver answered "success" and ignored the argument. Firmware that finds no display leaves the
+and then the opcode with the status read, all on one hold of the bus, which lasts until the answer
+is read; with everything in one transfer the receiver answered "success" and ignored the argument. Firmware that finds no display leaves the
 receiver asleep: it reports the power state `0x88`, and `0x11` when it is awake (the display's half,
 then the encoder's). Asleep it answers commands but takes no signal from the link. Each mode set asks
 for the state and, if it is not `0x11`, switches the display's half on (`0x7d`), then the encoder's
@@ -337,7 +337,7 @@ still went out in one transfer, it was unusable until the machine restarted. Mea
 (receiver `04:ae`): put to sleep, it was awake after the next mode set, and 1920x1080 was shown.
 
 <a id="hw-tnc-016"></a>**HW-TNC-016, the overlay.** The overlay takes Poulsbo's register image (line
-buffers, scales, phases, filter tables and colour defaults) with these differences:
+buffers, scales, phases and filter tables) with these differences:
 
 - Each picture's address is split at a page: the page goes to the words from `0x70`, the bytes from there
   to `OBUF_*`, which holds the whole address on the other chips.
@@ -345,23 +345,28 @@ buffers, scales, phases, filter tables and colour defaults) with these differenc
 - Without a colour key the key's mask word is 0.
 - With two line buffers it gets vertical filter tables too, of two taps.
 - The register page lies at a 64 KiB-aligned GTT offset, as on Oak Trail.
+- The colour words have defaults of their own: brightness -19, contrast `0x4b`, saturation `0x91`. The
+  converter does not stretch luma from 16..235 to 0..255: in captures with five settings of these words a
+  grey came out as contrast / `0x40` times the stored luma plus brightness. The defaults do the stretch,
+  by calculation 16 to 0 and 234 to 255; luma outside that range is cut.
 
 It shows the YUV formats only. The display FIFO keeps the words of HW-TNC-007. No power cycle can reset the
 engine, so one that stops taking loads stays as it is, and is refused, until the machine restarts.
 
 Over a primary picture in XRGB1555 the engine stops: the overlay's picture loads, but no later load does.
 Why is not known. The primary plane therefore does not offer that format on `4108`. Over RGB565 and
-XRGB8888 the overlay goes on and off; over C8 it does by the driver's counters, the picture was not looked
-at.
+XRGB8888 the overlay goes on and off, and over C8 too.
 
 Measured on one board on pipe B at 1920x1080 with NV12, in captures of the HDMI output: 1:1, enlarged
 and reduced pictures have the right place, size and colours, 50 times off and on again included. 75 %
-colour bars in BT.601 and in BT.709 lie within 12 steps of 255 of the same bars on the primary plane.
-White is 10 steps darker in both matrices; the cause is not known. A 1920x1080 clip in BT.601 played at
-30 frames per second for 30 seconds without a picture left out, a missed load or a FIFO underrun. Beside
-a 3D program, which kept 48 of its 50 frames per second, it left out no picture either. Through Xv, a
-480p clip enlarged to 1908x1080 played without a picture left out, too. Not tried: pipe A and the colour
-controls.
+colour bars lie within 6 steps of 255 of the same bars on the primary plane in BT.601 and within 2 in
+BT.709, in the capture's values; the white bar is 2 steps brighter. With Poulsbo's colour defaults the
+white bar was 10 steps darker and other bars were up to 12 off. The capture cuts black and the brightest
+greys, so the ends of the range are not measured. With a colour key the overlay shows only where an
+XRGB8888 primary has the key. A 1920x1080 clip in BT.601 played at 30 frames per second for 30 seconds
+without a picture left out, a missed load or a FIFO underrun. Beside a 3D program, which kept 48 of its
+50 frames per second, it left out no picture either. Through Xv, a 480p clip enlarged to 1908x1080 played
+without a picture left out, too. Not tried: pipe A, and the key over C8 or RGB565.
 
 Not yet known: whether a driver-owned GTT root sticks and how a panel takes the LVDS words. A panel
 without EDID, VBT or GCT mode needs an EDID file named on the kernel command line, and the LPC bridge's

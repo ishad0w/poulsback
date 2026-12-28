@@ -201,6 +201,9 @@ int poulsback_ws_render_witness(struct poulsback_ws_render *render, const char *
 void poulsback_metrics_loop_unwitnessed(void)
 {
 }
+void poulsback_metrics_work_given_up(void)
+{
+}
 void poulsback_ws_render_sequence(struct poulsback_ws_render *r, uint64_t *address,
                                   uint32_t *handle)
 {
@@ -544,6 +547,26 @@ static void placed(struct poulsback_context *c, enum mesa_prim mode, bool inside
     }
     checks++;
 }
+/* Whether the shape needs the split program when its colours read the inputs SHARED, known at every
+ * draw of it, kept or not; its positions are read once. */
+static bool needs_split(struct poulsback_context *c, enum mesa_prim mode, uint32_t shared)
+{
+    const struct pipe_draw_info info = {
+        .mode = mode, .index_size = 4, .instance_count = 1, .index.resource = &ibo->base};
+    const struct pipe_draw_start_count_bias d = {32, 32, 0};
+    struct poulsback_flat_entry *entry;
+    if (!poulsback_vertex_inputs_moving(c, shared))
+        return false;
+    counted = false;
+    const bool cold = poulsback_vertex_draw_cut(c, &info, &d, shared, &entry);
+    CHECK(!entry);
+    counted = true;
+    ibo->writes++;
+    CHECK(poulsback_vertex_draw_cut(c, &info, &d, shared, &entry) == cold && entry);
+    const unsigned scans0 = scans;
+    CHECK(poulsback_vertex_draw_cut(c, &info, &d, shared, &entry) == cold && scans == scans0);
+    return cold;
+}
 static void clipped(struct poulsback_context *c)
 {
     static const float inside[16] = {1.0f / 256, 0, 0, 0, 0, 1.0f / 256, 0, 0,
@@ -557,11 +580,16 @@ static void clipped(struct poulsback_context *c)
     const unsigned scans0 = scans, uploads0 = uploads;
     draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, false, &got);
     CHECK(same(&got, &want) && scans - scans0 == 1u && uploads == uploads0);
+    CHECK(!needs_split(c, MESA_PRIM_QUAD_STRIP, 1u) && needs_split(c, MESA_PRIM_LINE_STRIP, 1u));
+    elements.u.ve.element[0].src_stride = 0; /* a current value */
+    CHECK(!needs_split(c, MESA_PRIM_LINE_STRIP, 1u));
+    elements.u.ve.element[0].src_stride = 24;
     /* the same rows under another matrix, past each plane in turn and exactly on one */
     static const float past[6] = {-1.2f, 0.99f, -1.5f, 0.99f, -1.6f, 0.6f};
     for (unsigned plane = 0; plane < 6; plane++) {
         matrix[plane / 2u * 4u + 3u] = past[plane];
         placed(c, MESA_PRIM_QUAD_STRIP, false, "past a plane");
+        CHECK(needs_split(c, MESA_PRIM_QUAD_STRIP, 1u));
         memcpy(matrix, inside, sizeof(matrix));
         placed(c, MESA_PRIM_QUAD_STRIP, true, "back inside");
     }

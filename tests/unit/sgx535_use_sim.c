@@ -4,6 +4,7 @@
 /* USSE model for host tests (sgx535_use_sim.h). Field positions follow
  * docs/re/findings/usse-instruction-contracts.md. */
 #include "sgx535_use_sim.h"
+#include "sgx535_f32.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -182,15 +183,27 @@ static bool text_float(struct buffer *b, uint32_t w0, uint32_t w1)
 
 static bool text_mov(struct buffer *b, uint32_t w0, uint32_t w1)
 {
-    if (BITS(w1, 10, 8) || (!(w1 >> 21 & 1) && BITS(w1, 15, 12) != 1))
+    static const char *const condition[] = {"eq0", "ne0", "lt0", "ge0"};
+    const unsigned type = BITS(w1, 10, 8);
+    if ((type && type != 4) || (!(w1 >> 21 & 1) && BITS(w1, 15, 12) != 1))
         return false;
     out(b, "%smov", epred[BITS(w1, 26, 24)]);
+    if (type)
+        out(b, "c.f32.%s", condition[(w1 >> 22 & 1) << 1 | (w1 >> 7 & 1)]);
     flags(b, w1, true, false, true);
     repeat(b, w1);
     out(b, " ");
     reg_text(b, dst(w0, w1, true));
     out(b, ", ");
+    if (type) {
+        reg_text(b, src0(w0, w1, 99));
+        out(b, ", ");
+    }
     reg_text(b, src1(w0, w1));
+    if (type) {
+        out(b, ", ");
+        reg_text(b, src2(w0, w1));
+    }
     return true;
 }
 
@@ -247,10 +260,11 @@ static bool text_pack(struct buffer *b, uint32_t w0, uint32_t w1)
         out(b, " ");
         reg_text(b, dst(w0, w1, true));
         out(b, ", ");
-    } else if ((srcf == 0 || srcf == 3 || srcf == 5) && dstf == 6 && mask == 15) {
+    } else if ((srcf == 0 || (srcf >= 3 && srcf <= 5)) && dstf == 6 && mask == 15) {
         out(b, "%sunpckf32%s", epred[BITS(w1, 26, 24)],
             srcf == 0   ? "u8"
             : srcf == 3 ? "u16"
+            : srcf == 4 ? "s16"
                         : "f16");
         flags(b, w1, true, false, true);
         if (w0 >> 18 & 1)
@@ -808,9 +822,10 @@ static struct operand step(struct operand o, unsigned k)
     return o;
 }
 
-/* TEST's sign (STST) and zero (ZTST) tests. A float ALU's NaN result is neither negative,
- * positive nor zero, as an IEEE comparison with zero (only "non-zero" holds): the Dell
- * and the LOOX read GT and GE false for every NaN of
+/* TEST's sign (STST) and zero (ZTST) tests. An infinity counts by its sign and is no zero
+ * (measured on GMA 500 and GMA 600). A float ALU's NaN result is neither negative,
+ * positive nor zero, as an IEEE comparison with zero (only "non-zero" holds): both chips
+ * read GT and GE false for every NaN of
  * fadd/fsub/fmul/fmin/fmax, NE true; its zero is either zero (unverified: a float test compares as
  * f == 0.0f). A bitwise ALU's word is tested by its bits (a NaN pattern with the
  * sign clear tests positive there), and its zero is the whole word (unverified: a
@@ -885,8 +900,18 @@ static uint32_t arithmetic_bits(float r)
 {
     return r != r ? 0x7fffffffu : sgx535_sim_bits(flush(r));
 }
+float sgx535_sim_multiply_add(float a, float b, float c)
+{
+    a = flush(a), b = flush(b), c = flush(c);
+    const uint32_t x = sgx535_sim_bits(a), y = sgx535_sim_bits(b), z = sgx535_sim_bits(c);
+    if (!sgx535_f32_plain(x) || !sgx535_f32_plain(y) || !sgx535_f32_plain(z))
+        return (float)(a * b) + c;
+    const float product = flush(sgx535_sim_f32(sgx535_f32_product(x, y)));
+    return isinf(product) ? product
+                          : flush(sgx535_sim_f32(sgx535_f32_sum(sgx535_sim_bits(product), z)));
+}
 /* MIN and MAX select an operand: a NaN one yields the other, two NaNs the second (src2)
- * unchanged (225/252: fmin/fmax edge rows); denormals read as signed zeros. */
+ * unchanged; denormals read as signed zeros. Measured on GMA 500 and GMA 600, in both orders. */
 static float select_min_max(float a, float b, bool max)
 {
     if (b != b)
@@ -1039,10 +1064,11 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 float x = readf(sim, pixel, step(b, k)),
                       y = unary ? 0.0f : readf(sim, pixel, step(c, k)), r;
                 if (op == 0 && op2 == 0)
-                    /* Round the product to binary32 before adding. */
-                    r = (float)(readf(sim, pixel, step(a, k)) * x) + y;
+                    r = sgx535_sim_multiply_add(readf(sim, pixel, step(a, k)), x, y);
                 else if (op == 0 && op2 == 3)
-                    r = x - floorf(y);
+                    /* x - floor(y) rounded as FMAD rounds a sum: it gives all 564 fractions read on
+                     * GMA 500 and GMA 600, not as the only rule; the nearest F32 does not */
+                    r = sgx535_sim_multiply_add(x, 1.0f, -floorf(y));
                 else if (op == 1)
                     r = op2 == 0   ? 1.0f / x
                         : op2 == 1 ? 1.0f / sqrtf(x)
@@ -1084,9 +1110,16 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 write(sim, pixel, step(d, count - 1u), staged[pixel][0]);
         return;
     }
-    case 5: /* mov */
-        for (pixel = 0; pixel < 4; pixel++)
-            staged[pixel][0] = read(sim, pixel, src1(w0, w1));
+    case 5: /* mov, movc: the condition of readf(), whose denormals are zeros; a NaN meets ne0 alone */
+        for (pixel = 0; pixel < 4; pixel++) {
+            bool first = true;
+            if (BITS(w1, 10, 8)) {
+                const float x = readf(sim, pixel, src0(w0, w1, 99));
+                first = w1 >> 22 & 1 ? (w1 >> 7 & 1 ? x >= 0.0f : x < 0.0f)
+                                     : (w1 >> 7 & 1 ? x != 0.0f : x == 0.0f);
+            }
+            staged[pixel][0] = read(sim, pixel, first ? src1(w0, w1) : src2(w0, w1));
+        }
         for (pixel = 0; pixel < 4; pixel++)
             if (predicate(sim, pixel, BITS(w1, 26, 24), false))
                 write(sim, pixel, dst(w0, w1, true), staged[pixel][0]);
@@ -1154,11 +1187,13 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 writef(sim, pixel, d, (float)v / 255.0f);
                 continue;
             }
-            if (dstf == 6 && (srcf == 3 || srcf == 5)) { /* the 16 bits from byte LANE: U16 [0, 1]
-                                                          * or F16 */
+            if (dstf == 6 && srcf >= 3 && srcf <= 5) { /* the 16 bits from byte LANE: U16, with
+                                                         * SCALE [0, 1], S16 or F16 */
                 v = read(sim, pixel, src1(w0, w1)) >> (8u * lane) & 0xffffu;
                 if (srcf == 3)
-                    writef(sim, pixel, d, (float)v / 65535.0f);
+                    writef(sim, pixel, d, w0 >> 18 & 1 ? (float)v / 65535.0f : (float)v);
+                else if (srcf == 4)
+                    writef(sim, pixel, d, (float)(int16_t)v);
                 else
                     write(sim, pixel, d, f16_word(v));
                 continue;

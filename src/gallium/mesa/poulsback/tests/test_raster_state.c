@@ -3,14 +3,14 @@
 
 /* The rasterizer state a draw may have: every state without a path is refused
  * under its own name, so a draw never goes out as if the state were absent. The
- * bound-state check is per state; a stippled line is refused per draw, and only
- * for the lines it applies to (st sets the flags from the GL state whatever is
- * drawn); smooth lines, points and polygons are drawn aliased. Polygon mode LINE and POINT is
- * per triangle draw: EMGD's face pairs of triangles, strips and fans go ahead with the LINETRI or
- * POINTTRI object of each face, the rest is refused by name. Points and lines, one pixel or wide,
- * draw into a depth-only framebuffer as triangles do; an adjacency primitive meets a colour
- * target's refusal. The context's own checks run on a bare depth-only context; no GPU, GL or
- * device.
+ * bound-state check is per state. The stipple flags refuse no state and no line, as st sets them
+ * from the GL state whatever is drawn; only a polygon with a LINE face is refused under line
+ * stipple. Smooth lines, points and polygons are drawn aliased. Polygon mode LINE and POINT is
+ * per triangle draw: any two faces of any primitive go ahead with the LINETRI or POINTTRI object of
+ * each, in one two-sided list or as a pair (polygon_pair), but for the states refused by name.
+ * Points and lines, one pixel or wide, draw into a depth-only framebuffer as triangles do; an
+ * adjacency primitive meets a colour target's refusal. The context's own checks run on a bare
+ * depth-only context; no GPU, GL or device.
  *
  * usage: poulsback-raster-state */
 #include "poulsback_context.c"
@@ -53,12 +53,12 @@ static const struct {
     {MESA_PRIM_LINE_STRIP, F_LINE, NULL},
     {MESA_PRIM_LINES_ADJACENCY, F_LINE, NULL},
     {MESA_PRIM_LINE_STRIP_ADJACENCY, F_LINE, NULL},
-    {MESA_PRIM_LINES, F_STIPPLE, "line stipple"},
-    {MESA_PRIM_LINE_LOOP, F_STIPPLE, "line stipple"},
-    {MESA_PRIM_LINE_STRIP, F_STIPPLE, "line stipple"},
-    {MESA_PRIM_LINES_ADJACENCY, F_STIPPLE, "line stipple"},
-    {MESA_PRIM_LINE_STRIP_ADJACENCY, F_STIPPLE, "line stipple"},
-    {MESA_PRIM_LINES, F_STIPPLE | F_LINE, "line stipple"},
+    {MESA_PRIM_LINES, F_STIPPLE, NULL},
+    {MESA_PRIM_LINE_LOOP, F_STIPPLE, NULL},
+    {MESA_PRIM_LINE_STRIP, F_STIPPLE, NULL},
+    {MESA_PRIM_LINES_ADJACENCY, F_STIPPLE, NULL},
+    {MESA_PRIM_LINE_STRIP_ADJACENCY, F_STIPPLE, NULL},
+    {MESA_PRIM_LINES, F_STIPPLE | F_LINE, NULL},
     {MESA_PRIM_LINES, F_POINT, NULL},
     {MESA_PRIM_LINE_STRIP, F_POINT, NULL},
     {MESA_PRIM_POINTS, F_POINT, NULL},
@@ -88,9 +88,9 @@ enum {
 #define FILL PIPE_POLYGON_MODE_FILL
 #define LINE PIPE_POLYGON_MODE_LINE
 #define POINT PIPE_POLYGON_MODE_POINT
-static const char pair_refusal[] =
-    "a polygon mode pair outside the supported LINE/FILL or width-one POINT modes",
-                  polygon_refusal[] = "polygon mode LINE or POINT of polygons",
+static const char pair_refusal[] = "a polygon mode other than FILL, LINE and POINT",
+                  stipple_refusal[] = "mixed polygon modes with polygon stipple",
+                  cull_refusal[] = "mixed polygon modes with face culling",
                   point_refusal[] =
                       "polygon mode POINT with a program point size or a sprite coordinate",
                   line_refusal[] = "polygon mode LINE with stippled lines",
@@ -104,12 +104,12 @@ static const struct {
     {LINE, LINE, MESA_PRIM_TRIANGLES, P_OFFSET, NULL},
     {POINT, POINT, MESA_PRIM_TRIANGLES, P_OFFSET, NULL},
     {LINE, FILL, MESA_PRIM_TRIANGLES, P_OFFSET, NULL},
-    {LINE, LINE, MESA_PRIM_TRIANGLES, P_POLY_STIPPLE,
-     "polygon mode LINE or POINT with polygon stipple"},
-    {POINT, POINT, MESA_PRIM_TRIANGLES, P_POLY_STIPPLE,
-     "polygon mode LINE or POINT with polygon stipple"},
-    {LINE, FILL, MESA_PRIM_TRIANGLES, P_POLY_STIPPLE,
-     "polygon mode LINE or POINT with polygon stipple"},
+    /* the pattern is a filled face's */
+    {LINE, LINE, MESA_PRIM_TRIANGLES, P_POLY_STIPPLE, NULL},
+    {POINT, POINT, MESA_PRIM_TRIANGLES, P_POLY_STIPPLE, NULL},
+    {LINE, POINT, MESA_PRIM_TRIANGLES, P_POLY_STIPPLE, NULL},
+    {LINE, FILL, MESA_PRIM_TRIANGLES, P_POLY_STIPPLE, stipple_refusal},
+    {FILL, POINT, MESA_PRIM_QUADS, P_POLY_STIPPLE, stipple_refusal},
     {LINE, LINE, MESA_PRIM_TRIANGLES, P_CULL, NULL},
     {POINT, POINT, MESA_PRIM_TRIANGLES, P_CULL, NULL},
     {LINE, LINE, MESA_PRIM_TRIANGLES, 0, NULL},
@@ -129,10 +129,18 @@ static const struct {
     {FILL, LINE, MESA_PRIM_QUADS, P_SMOOTH | P_STIPPLE, line_refusal},
     {FILL, LINE, MESA_PRIM_TRIANGLES, P_STIPPLE, line_refusal},
     {FILL, LINE, MESA_PRIM_TRIANGLES, P_CLIP, clip_refusal},
-    {POINT, FILL, MESA_PRIM_TRIANGLES, 0, pair_refusal},
-    {FILL, POINT, MESA_PRIM_TRIANGLES, 0, pair_refusal},
-    {LINE, POINT, MESA_PRIM_TRIANGLES, 0, pair_refusal},
-    {POINT, LINE, MESA_PRIM_TRIANGLES, 0, pair_refusal},
+    {POINT, FILL, MESA_PRIM_TRIANGLES, 0, NULL},
+    {POINT, FILL, MESA_PRIM_TRIANGLE_FAN, P_OFFSET, NULL},
+    {POINT, FILL, MESA_PRIM_POLYGON, 0, NULL},
+    {FILL, POINT, MESA_PRIM_TRIANGLES, 0, NULL},
+    {FILL, POINT, MESA_PRIM_TRIANGLE_FAN, P_OFFSET, NULL},
+    {FILL, POINT, MESA_PRIM_POLYGON, 0, NULL},
+    {LINE, POINT, MESA_PRIM_TRIANGLES, 0, NULL},
+    {LINE, POINT, MESA_PRIM_TRIANGLE_FAN, P_OFFSET, NULL},
+    {LINE, POINT, MESA_PRIM_POLYGON, 0, NULL},
+    {POINT, LINE, MESA_PRIM_TRIANGLES, 0, NULL},
+    {POINT, LINE, MESA_PRIM_TRIANGLE_FAN, P_OFFSET, NULL},
+    {POINT, LINE, MESA_PRIM_POLYGON, 0, NULL},
     {LINE, LINE, MESA_PRIM_QUADS, 0, NULL},
     {POINT, POINT, MESA_PRIM_QUADS, 0, NULL},
     {LINE, FILL, MESA_PRIM_QUADS, 0, NULL},
@@ -143,12 +151,12 @@ static const struct {
     {LINE, LINE, MESA_PRIM_TRIANGLE_STRIP, P_CULL, NULL},
     {POINT, POINT, MESA_PRIM_TRIANGLE_FAN, P_CULL, NULL},
     {LINE, LINE, MESA_PRIM_QUAD_STRIP, P_CULL, NULL},
-    {POINT, POINT, MESA_PRIM_POLYGON, P_CULL, polygon_refusal},
+    {POINT, POINT, MESA_PRIM_POLYGON, P_CULL, NULL},
     {LINE, LINE, MESA_PRIM_QUAD_STRIP, 0, NULL},
     {POINT, POINT, MESA_PRIM_QUAD_STRIP, 0, NULL},
     {LINE, FILL, MESA_PRIM_QUAD_STRIP, 0, NULL},
-    {POINT, POINT, MESA_PRIM_POLYGON, 0, polygon_refusal},
-    {LINE, FILL, MESA_PRIM_POLYGON, 0, polygon_refusal},
+    {POINT, POINT, MESA_PRIM_POLYGON, 0, NULL},
+    {LINE, FILL, MESA_PRIM_POLYGON, 0, NULL},
     {POINT, POINT, MESA_PRIM_TRIANGLES, P_SIZE, point_refusal},
     {POINT, POINT, MESA_PRIM_TRIANGLES, P_SPRITE, point_refusal},
     {POINT, POINT, MESA_PRIM_TRIANGLES, P_SMOOTH | P_STIPPLE, NULL},
@@ -262,17 +270,8 @@ int main(void)
         r->fill_back = FILL;
         c->refusal = NULL;
         CHECK(draw_supported(c, MESA_PRIM_LINES) && !c->refusal);
-        if (kind) {
-            CHECK(!draw_supported(c, MESA_PRIM_TRIANGLES));
-            CHECK(c->refusal && !strcmp(c->refusal, "polygon offset of outlines or points"));
-            r->fill_front = FILL;
-            r->fill_back = face_mode;
-            c->refusal = NULL;
-            CHECK(!draw_supported(c, MESA_PRIM_TRIANGLES));
-            continue;
-        }
         CHECK(draw_supported(c, MESA_PRIM_TRIANGLES) && !c->refusal);
-        CHECK(polygon_offset_pair(r));
+        CHECK(polygon_pair(c, MESA_PRIM_TRIANGLES));
         struct sgx535_isp_state front = {0}, back = {0};
         polygon_pair_isp(r, PIPE_FACE_FRONT, &front);
         polygon_pair_isp(r, PIPE_FACE_BACK, &back);
@@ -289,15 +288,16 @@ int main(void)
         /* the offset on for both faces: the same pair, each with it, of polygons too */
         r->offset_tri = 1;
         for (unsigned filled = 0; filled < 2; filled++) {
-            r->fill_front = filled ? FILL : LINE, r->fill_back = filled ? LINE : FILL;
+            r->fill_front = filled ? FILL : face_mode, r->fill_back = filled ? face_mode : FILL;
             c->refusal = NULL;
-            CHECK(polygon_offset_pair(r) && draw_supported(c, MESA_PRIM_TRIANGLES) &&
+            CHECK(polygon_pair(c, MESA_PRIM_POLYGON) && draw_supported(c, MESA_PRIM_TRIANGLES) &&
                   draw_supported(c, MESA_PRIM_POLYGON) && !c->refusal);
             polygon_pair_isp(r, PIPE_FACE_FRONT, &front);
             polygon_pair_isp(r, PIPE_FACE_BACK, &back);
             CHECK(front.offset && back.offset && !front.back_own && !back.back_own);
-            CHECK(front.object == (filled ? SGX535_ISP_TRIANGLES : SGX535_ISP_LINETRI) &&
-                  back.object == (filled ? SGX535_ISP_LINETRI : SGX535_ISP_TRIANGLES));
+            const uint8_t outline = kind ? SGX535_ISP_POINTTRI : SGX535_ISP_LINETRI;
+            CHECK(front.object == (filled ? SGX535_ISP_TRIANGLES : outline) &&
+                  back.object == (filled ? outline : SGX535_ISP_TRIANGLES));
         }
         r->offset_clamp = 1;
         c->refusal = NULL;
@@ -306,7 +306,7 @@ int main(void)
         r->offset_tri = 0;
         r->cull_face = PIPE_FACE_BACK;
         c->refusal = NULL;
-        CHECK(!polygon_offset_pair(r));
+        CHECK(!polygon_pair(c, MESA_PRIM_TRIANGLES));
         CHECK(draw_supported(c, MESA_PRIM_TRIANGLES) && !c->refusal);
     }
     /* Replayed strip/fan vertices count in the draw cap and in every pair's job. */
@@ -325,15 +325,6 @@ int main(void)
     CHECK(list_vertices(MESA_PRIM_LINE_LOOP, 3) == 6 && list_vertices(MESA_PRIM_POINTS, 7) == 7);
     CHECK(list_vertices(MESA_PRIM_TRIANGLES, 7) == 6 &&
           !list_vertices(MESA_PRIM_TRIANGLE_STRIP, 2));
-    const uint64_t total = polygon_pair_vertices(MESA_PRIM_TRIANGLE_STRIP, 5);
-    const uint32_t k = 7;
-    /* A pair's slice runs twice, each invocation its loops at the call's cap... */
-    const uint64_t each = vertex_operation_cost(total, 3, k, k, true);
-    CHECK(each == 3u * 2u * ((uint64_t)sgx535_loop_cap(total, k) + 1u) * k);
-    CHECK(vertex_operation_cost(total, 3, k, k, false) * 2u == each);
-    /* ...and the code outside its loops once per invocation. */
-    CHECK(vertex_operation_cost(total, 3, 20, k, true) == each + 3u * 2u * 13u);
-    CHECK(vertex_operation_cost(total, 3, 20, 0, true) == 3u * 2u * 20u);
     /* The emitted state uses the enable for its primitive and polygon mode. */
     for (unsigned kind = 0; kind < 2; kind++) {
         *r = plain;
@@ -357,6 +348,14 @@ int main(void)
         r->offset_units = NAN;
         c->refusal = NULL;
         CHECK(!draw_supported(c, MESA_PRIM_TRIANGLES));
+        /* the offset of filled faces, where no face is filled */
+        r->offset_tri = 1, r->offset_line = r->offset_point = 0;
+        c->refusal = NULL;
+        CHECK(bound_state_supported(c) && draw_supported(c, MESA_PRIM_TRIANGLES) && !c->refusal);
+        r->fill_back = FILL;
+        CHECK(!bound_state_supported(c));
+        r->fill_back = r->fill_front;
+        r->offset_tri = 0, r->offset_line = !kind, r->offset_point = kind;
         r->offset_units = -1.0f;
         polygon_offset_isp(r, MESA_PRIM_LINES, &isp);
         CHECK(!isp.offset);
@@ -368,7 +367,8 @@ int main(void)
         polygon_offset_isp(r, MESA_PRIM_TRIANGLES, &isp);
         CHECK(!isp.offset);
     }
-    /* user clip planes are no refusal: st puts them in the vertex program (caps.clip_planes is 0) */
+    /* user clip planes are no refusal: st puts them in the vertex program, as caps.clip_planes
+     * is 0 */
     *r = plain;
     r->clip_plane_enable = 0xff;
     c->refusal = NULL;
@@ -411,12 +411,8 @@ int main(void)
         r->cull_face = modes[i].flags & P_CULL ? PIPE_FACE_BACK : PIPE_FACE_NONE;
         c->refusal = NULL;
         CHECK(bound_state_supported(c) && !c->refusal);
-        /* a stippled line of a LINES draw keeps its own refusal */
-        const char *want = modes[i].mode == MESA_PRIM_LINES && r->line_stipple_enable
-                               ? "line stipple"
-                               : modes[i].refusal;
-        CHECK(draw_supported(c, modes[i].mode) == !want);
-        CHECK(want ? c->refusal && !strcmp(c->refusal, want) : !c->refusal);
+        CHECK(draw_supported(c, modes[i].mode) == !modes[i].refusal);
+        CHECK(modes[i].refusal ? c->refusal && !strcmp(c->refusal, modes[i].refusal) : !c->refusal);
     }
     /* Mesa folds a constant false edge flag into both-face culling; the GPU path
      * already treats this as a successful no-op for triangles and polygons. */
@@ -444,16 +440,11 @@ int main(void)
     }
     c->refusal = NULL;
     CHECK(draw_supported(c, MESA_PRIM_POINTS) && !c->refusal);
-    r->line_stipple_enable = true;
-    c->refusal = NULL;
-    CHECK(!draw_supported(c, MESA_PRIM_LINES) && !strcmp(c->refusal, "line stipple"));
-    r->line_stipple_enable = false;
 
     /* Equal modes with a single cull take the EDGETRIS path of every triangle form with the
      * filled draw's words: a CW front face sends the cull word of the CCW front's other face
      * (MTE CULLMODE 1 or 2, the CCW window's pair), a bottom-up FBO the same words (st's
-     * inverted front_ccw alone selects them), stencil its ISPC next to the unchanged cull word. Mixed
-     * modes and POINT polygons remain guarded. */
+     * inverted front_ccw alone selects them), stencil its ISPC next to the unchanged cull word. */
     c->fb.zsbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
     static const enum mesa_prim cull_modes[] = {MESA_PRIM_TRIANGLES,      MESA_PRIM_QUADS,
                                                 MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_FAN,
@@ -469,12 +460,8 @@ int main(void)
                     r->line_width = 1;
                     r->point_size = 4;
                     const enum mesa_prim mode = cull_modes[m];
-                    const char *want = point && mode == MESA_PRIM_POLYGON ? polygon_refusal : NULL;
                     c->refusal = NULL;
-                    CHECK(draw_supported(c, mode) == !want &&
-                          (want ? !strcmp(c->refusal, want) : !c->refusal));
-                    if (want)
-                        continue;
+                    CHECK(draw_supported(c, mode) && !c->refusal);
                     struct sgx535_isp_state isp = {.front_ccw = !cw, .colormask = 15};
                     struct sgx535_isp_words words;
                     polygon_mode_isp(r, &isp);
@@ -535,14 +522,7 @@ int main(void)
                     r->fill_back = point ? LINE : POINT;
                     r->point_size = 1;
                     c->refusal = NULL;
-                    /* mixed faces: the cull's refusal for the width-one POINT mixes of
-                     * triangles and quads, the pair refusal elsewhere */
-                    CHECK(!draw_supported(c, mode) &&
-                          !strcmp(c->refusal,
-                                  mode == MESA_PRIM_TRIANGLES || mode == MESA_PRIM_QUADS
-                                      ? "mixed polygon modes with face culling"
-                                      : "a polygon mode pair outside the supported LINE/FILL or "
-                                        "width-one POINT modes"));
+                    CHECK(!draw_supported(c, mode) && !strcmp(c->refusal, cull_refusal));
                     r->fill_back = r->fill_front;
                     r->clip_plane_enable = 1;
                     c->refusal = NULL;
@@ -550,29 +530,49 @@ int main(void)
                 }
     c->fb.zsbuf.format = PIPE_FORMAT_NONE;
 
-    /* Only the captured CCW window without stencil has mixed-face words. */
+    /* Faces that differ share one two-sided list in a CCW window without stencil or offset, a POINT
+     * face only of size and line width 1 on triangles and quads, and go as a pair for each
+     * primitive in any other state. */
     c->fb.zsbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
-    for (unsigned reverse = 0; reverse < 2; ++reverse) {
+    static const unsigned faces[][2] = {{LINE, FILL},  {FILL, LINE},  {POINT, FILL},
+                                        {FILL, POINT}, {POINT, LINE}, {LINE, POINT}};
+    static const enum mesa_prim prims_of_faces[] = {
+        MESA_PRIM_TRIANGLES,    MESA_PRIM_QUADS,      MESA_PRIM_TRIANGLE_STRIP,
+        MESA_PRIM_TRIANGLE_FAN, MESA_PRIM_QUAD_STRIP, MESA_PRIM_POLYGON};
+    for (unsigned i = 0; i < ARRAY_SIZE(faces) * ARRAY_SIZE(prims_of_faces); i++) {
+        const unsigned *face = faces[i / ARRAY_SIZE(prims_of_faces)];
+        const enum mesa_prim mode = prims_of_faces[i % ARRAY_SIZE(prims_of_faces)];
+        const bool point = face[0] == POINT || face[1] == POINT;
+        struct pipe_stencil_state *stencil = states[DEPTH].u.depth.stencil;
         *r = plain;
-        r->fill_front = reverse ? FILL : LINE;
-        r->fill_back = reverse ? LINE : FILL;
-        for (unsigned face = 0; face < 2; face++) {
-            states[DEPTH].u.depth.stencil[face].enabled = true;
-            c->refusal = NULL;
-            CHECK(!draw_supported(c, MESA_PRIM_TRIANGLES) &&
-                  !strcmp(c->refusal, "mixed polygon modes with stencil"));
-            states[DEPTH].u.depth.stencil[face].enabled = false;
+        r->fill_front = face[0], r->fill_back = face[1];
+        r->point_size = r->line_width = 1.0f;
+        c->refusal = NULL;
+        CHECK(draw_supported(c, mode) &&
+              polygon_pair(c, mode) == (point
+                                            ? mode != MESA_PRIM_TRIANGLES && mode != MESA_PRIM_QUADS
+                                            : mode == MESA_PRIM_POLYGON));
+        for (unsigned side = 0; side < 2; side++) {
+            stencil[side].enabled = true;
+            CHECK(draw_supported(c, mode) && polygon_pair(c, mode));
+            stencil[side].enabled = false;
         }
-        for (unsigned fbo = 0; fbo < 2; fbo++) {
-            r->front_ccw = fbo;
-            c->viewport.scale[1] = fbo ? 32 : -32;
-            c->refusal = NULL;
-            CHECK(!draw_supported(c, MESA_PRIM_TRIANGLES) &&
-                  !strcmp(c->refusal, "mixed polygon modes outside a CCW window"));
-        }
+        r->front_ccw = false;
+        CHECK(draw_supported(c, mode) && polygon_pair(c, mode));
+        r->front_ccw = true;
+        c->viewport.scale[1] = 32;
+        CHECK(draw_supported(c, mode) && polygon_pair(c, mode));
         c->viewport.scale[1] = -32;
+        for (unsigned wide = 0; wide < 2; wide++) {
+            r->point_size = wide ? 1.0f : 2.0f, r->line_width = wide ? 2.0f : 1.0f;
+            CHECK(draw_supported(c, mode) &&
+                  polygon_pair(c, mode) == (point || mode == MESA_PRIM_POLYGON));
+        }
+        CHECK(!c->refusal && !polygon_pair(c, MESA_PRIM_LINES) &&
+              !polygon_pair(c, MESA_PRIM_POINTS));
+        r->fill_back = r->fill_front;
+        CHECK(!polygon_pair(c, mode));
     }
-    c->viewport.scale[1] = -32;
     c->fb.zsbuf.format = PIPE_FORMAT_NONE;
     /* a program that reads gl_PointCoord in POINT mode */
     {
@@ -590,8 +590,7 @@ int main(void)
         states[FS].u.fs.nir = NULL;
         ralloc_free(b.shader);
     }
-    /* All four width-one POINT mixes share one two-sided EDGETRIS object.
-     * Test both primitive forms, the four predicted words, and every guard. */
+    /* The words of the four width-one POINT mixes in one two-sided list, and what is refused. */
     {
         static const struct {
             unsigned front, back;
@@ -618,13 +617,6 @@ int main(void)
                 CHECK(words.ispa == mixes[i].ispa && words.bf_ispa == mixes[i].bf_ispa &&
                       words.ispb == 0xf0u && words.bf_ispb == 0xf0u &&
                       words.bf_ispc == 0x0e000000u);
-                r->point_size = 2.0f;
-                c->refusal = NULL;
-                CHECK(!draw_supported(c, prim));
-                r->point_size = 1.0f, r->line_width = 2.0f;
-                c->refusal = NULL;
-                CHECK(!draw_supported(c, prim));
-                r->line_width = 1.0f;
                 r->point_size_per_vertex = true;
                 c->refusal = NULL;
                 CHECK(!draw_supported(c, prim) && !strcmp(c->refusal, point_refusal));
@@ -637,32 +629,9 @@ int main(void)
                 c->refusal = NULL;
                 CHECK(!draw_supported(c, prim) && !strcmp(c->refusal, point_refusal));
                 states[FS].u.fs.nir = NULL;
-                r->front_ccw = false;
-                c->refusal = NULL;
-                CHECK(!draw_supported(c, prim));
-                r->front_ccw = true;
-                c->viewport.scale[1] = 32;
-                c->refusal = NULL;
-                CHECK(!draw_supported(c, prim));
-                c->viewport.scale[1] = -32;
-                states[DEPTH].u.depth.stencil[0].enabled = true;
-                c->refusal = NULL;
-                CHECK(!draw_supported(c, prim));
-                states[DEPTH].u.depth.stencil[0].enabled = false;
-                states[DEPTH].u.depth.stencil[1].enabled = true;
-                c->refusal = NULL;
-                CHECK(!draw_supported(c, prim));
-                states[DEPTH].u.depth.stencil[1].enabled = false;
-                r->offset_tri = true;
-                c->refusal = NULL;
-                if (polygon_offset_pair(r))
-                    CHECK(draw_supported(c, prim) && !c->refusal);
-                else
-                    CHECK(!draw_supported(c, prim));
-                r->offset_tri = false;
                 r->poly_stipple_enable = true;
                 c->refusal = NULL;
-                CHECK(!draw_supported(c, prim));
+                CHECK(draw_supported(c, prim) == (mixes[i].front != FILL && mixes[i].back != FILL));
                 r->poly_stipple_enable = false;
                 r->clip_plane_enable = 1;
                 c->refusal = NULL;
@@ -672,8 +641,6 @@ int main(void)
                 c->refusal = NULL;
                 CHECK(!draw_supported(c, prim));
                 r->cull_face = PIPE_FACE_NONE;
-                c->refusal = NULL;
-                CHECK(!draw_supported(c, MESA_PRIM_TRIANGLE_STRIP));
                 if (mixes[i].front == LINE || mixes[i].back == LINE) {
                     r->line_smooth = true;
                     c->refusal = NULL;
@@ -713,8 +680,8 @@ int main(void)
         states[VS].u.vs.gpu = flags;
         r->fill_back = FILL;
         c->refusal = NULL;
-        CHECK(!draw_supported(c, MESA_PRIM_TRIANGLES) &&
-              !strcmp(c->refusal, "per-vertex edge flags"));
+        CHECK(draw_supported(c, MESA_PRIM_TRIANGLES) && draw_supported(c, MESA_PRIM_POLYGON) &&
+              !c->refusal);
         r->fill_front = POINT;
         r->fill_back = FILL;
         r->point_size = r->line_width = 1.0f;
@@ -727,13 +694,15 @@ int main(void)
               !strcmp(c->refusal, "per-vertex edge flags"));
         c->refusal = NULL;
         CHECK(!draw_supported(c, MESA_PRIM_QUADS) && !strcmp(c->refusal, "per-vertex edge flags"));
-        r->fill_front = r->fill_back = LINE;
-        c->refusal = NULL;
-        CHECK(!draw_supported(c, MESA_PRIM_TRIANGLE_STRIP) &&
-              !strcmp(c->refusal, "per-vertex edge flags"));
-        c->refusal = NULL;
-        CHECK(!draw_supported(c, MESA_PRIM_QUAD_STRIP) &&
-              !strcmp(c->refusal, "per-vertex edge flags"));
+        /* a strip's and a fan's edges are all boundaries, whatever the flags say */
+        for (unsigned mode = POINT; mode >= LINE; mode--) {
+            r->fill_front = r->fill_back = mode;
+            states[VS].u.vs.gpu = mode == POINT ? flags : computed;
+            c->refusal = NULL;
+            CHECK(draw_supported(c, MESA_PRIM_TRIANGLE_STRIP) &&
+                  draw_supported(c, MESA_PRIM_TRIANGLE_FAN) &&
+                  draw_supported(c, MESA_PRIM_QUAD_STRIP) && !c->refusal);
+        }
         states[VS].u.vs.gpu = plain_vs;
         c->refusal = NULL;
         CHECK(draw_supported(c, MESA_PRIM_TRIANGLE_STRIP) && !c->refusal);

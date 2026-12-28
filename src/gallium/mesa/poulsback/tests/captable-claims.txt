@@ -1,4 +1,4 @@
-ledger rows cap 317 shader-cap 32 formats 479
+ledger rows cap 317 shader-cap 33 formats 479
 ledger cap graphics true
 ledger cap npot_textures true
 ledger cap anisotropic_filter false
@@ -231,7 +231,7 @@ ledger cap min_map_buffer_alignment 64
 ledger cap texture_buffer_offset_alignment 256
 ledger cap linear_image_pitch_alignment 0
 ledger cap linear_image_base_address_alignment 0
-ledger cap texture_transfer_modes 1
+ledger cap texture_transfer_modes 0
 ledger cap texture_border_color_quirk 0
 ledger cap max_texel_buffer_elements 65536
 ledger cap max_viewports 1
@@ -332,6 +332,7 @@ ledger shader-cap vertex indirect_temp_addr true
 ledger shader-cap vertex indirect_const_addr true
 ledger shader-cap vertex subroutines true
 ledger shader-cap vertex integers true
+ledger shader-cap vertex integers_as_floats true
 ledger shader-cap vertex int64_atomics false
 ledger shader-cap vertex fp16 false
 ledger shader-cap vertex fp16_derivatives false
@@ -353,7 +354,7 @@ ledger shader-cap fragment max_const_buffer0_size 16384
 ledger shader-cap fragment max_const_buffers 1
 ledger shader-cap fragment max_temps 64
 ledger shader-cap fragment max_texture_samplers 8
-ledger shader-cap fragment max_sampler_views 8
+ledger shader-cap fragment max_sampler_views 16
 ledger shader-cap fragment max_shader_buffers 0
 ledger shader-cap fragment max_shader_images 0
 ledger shader-cap fragment max_hw_atomic_counters 0
@@ -364,6 +365,7 @@ ledger shader-cap fragment indirect_temp_addr true
 ledger shader-cap fragment indirect_const_addr true
 ledger shader-cap fragment subroutines false
 ledger shader-cap fragment integers true
+ledger shader-cap fragment integers_as_floats true
 ledger shader-cap fragment int64_atomics false
 ledger shader-cap fragment fp16 false
 ledger shader-cap fragment fp16_derivatives false

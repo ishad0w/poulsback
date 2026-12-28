@@ -105,7 +105,7 @@ static unsigned object_of(struct poulsback_context *c, enum mesa_prim mode, bool
                                                              .point_quad_rasterization = quad,
                                                              .sprite_coord_mode = origin};
     c->state_serial++;
-    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, &stencil, &dirty, &refusal);
+    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, 0, &stencil, &dirty, &refusal);
     CHECK(f && !refusal);
     return f->isp[0] >> 15 & 15u;
 }
@@ -157,7 +157,7 @@ static uint32_t ispa_of(struct poulsback_context *c, enum mesa_prim mode, float 
     states[RASTER].u.raster = (struct pipe_rasterizer_state){
         .depth_clip_near = 1, .depth_clip_far = 1, .line_width = line_width};
     c->state_serial++;
-    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, &stencil, &dirty, &refusal);
+    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, 0, &stencil, &dirty, &refusal);
     CHECK(f && !refusal);
     return f->isp[0];
 }
@@ -459,7 +459,7 @@ static unsigned prepared_object(struct poulsback_context *c, enum pipe_sprite_co
     memset(textures, 0, sizeof(textures));
     raster(c, true, states[RASTER].u.raster.sprite_coord_enable, origin);
     CHECK(sprite_prepare(c, info.mode));
-    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, &stencil, &dirty, &refusal);
+    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, 0, &stencil, &dirty, &refusal);
     CHECK(f && !refusal);
     return f->isp[0] >> 15 & 15u;
 }

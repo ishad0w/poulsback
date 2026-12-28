@@ -1286,6 +1286,33 @@ def cref_references(link_map):
     return references
 
 
+def order_unmatched(link_map):
+    """The functions of packaging/tools/mesa-order.ld that the link's map shows no section for."""
+    unmatched, inside = [], False
+    for line in link_map.splitlines():
+        pattern = re.match(r" \*\(\.text\.(\S+) ", line) if inside else None
+        if pattern:
+            unmatched.append(pattern[1])
+        elif inside and unmatched and line.startswith(" .text."):
+            unmatched[-1] = None  # of the pattern just named
+        elif line and not line[0].isspace():
+            inside = line.startswith(".text.first")
+    return [name for name in unmatched if name]
+
+
+def order_gone(link_map, sources):
+    """Those of them that no file under SOURCES names any more, tests aside, not even in a comment.
+    The rest are inlined, or their name is also another word. A name that a macro or the C++ compiler
+    makes is in no file, so it counts as gone as soon as it is inlined; its line does nothing then."""
+    return [
+        name
+        for name in order_unmatched(link_map)
+        if subprocess.run(
+            ["grep", "-rqwF", "--exclude-dir=tests", "-e", name, str(sources)], check=False
+        ).returncode
+    ]
+
+
 def outside_references(link_map, owned):
     """True external callers; a shared project archive stays inside either link."""
     return {
@@ -1494,11 +1521,14 @@ def mesa_tree(root, inputs, cache, env, extra=(), link=()):
             "-m32",
             *targets.I686_CPU_FLAGS,
             *targets.MESA_LOOP_FLAGS,
+            "-ffunction-sections",
             "-D_FILE_OFFSET_BITS=64",
             *extra,
         ]
     )
-    link_flags = " ".join(["-Wl,-Bsymbolic-functions", *link])  # as build-mesa.sh links libgallium
+    order = Path(root).resolve() / "packaging/tools/mesa-order.ld"
+    # as build-mesa.sh links libgallium
+    link_flags = " ".join(["-Wl,-Bsymbolic-functions", f"-Wl,-T,{order}", *link])
     key = hashlib.sha256(
         json.dumps(
             [inputs["mesa"].name, inputs["wayland"].name, MESA_OPTIONS, mesa_flags, link_flags,
@@ -1829,6 +1859,11 @@ def build_product(
         (out / "mesa/link.stderr").write_text(link.stderr)
         if link.returncode:
             raise RuntimeError("mesa: libgallium link failed\n" + link.stderr[-4000:])
+        gone = order_gone(
+            (out / "mesa/link.map").read_text(errors="replace"), workdir.parent / "mesa-source/src"
+        )
+        if gone:
+            raise RuntimeError("mesa-order.ld names functions that are gone: " + ", ".join(gone))
         (out / "mesa/libgallium.so").unlink()
         if lto:
             # The roots: what libgallium's other inputs reference in the archive.

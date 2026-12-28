@@ -13,8 +13,8 @@
 #include <stdint.h>
 
 /* GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS. Eight reads of RGBA8, LINEAR, CLAMP_TO_BORDER, made in USE,
- * fit a program's 1023 instructions and 128 SA constants; twelve do not. Heavier forms can still be
- * refused at the link. */
+ * fit a program's 128 SA constants; twelve do not. Heavier forms can still be refused at the
+ * link. */
 #define POULSBACK_VERTEX_TEXTURE_UNITS 8u
 _Static_assert(POULSBACK_VERTEX_TEXTURE_UNITS <= SGX535_VERTEX_SAMPLERS,
                "the published vertex units are units of the program");
@@ -34,15 +34,33 @@ struct poulsback_fragment_texture;
 struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_shader *,
                                                                const char **refusal);
 void poulsback_vertex_shader_destroy(struct poulsback_vertex_shader *);
+/* No layout of more than OUTPUTS dwords a vertex links from here on (SGX535_VERTEX_OUTPUTS without
+ * this). */
+void poulsback_vertex_shader_limit_outputs(struct poulsback_vertex_shader *, uint32_t outputs);
 /* Why no draw of VS can link, or NULL. A program that samples is not tried: its words depend on the
  * draw's sampler forms. */
 const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs);
 /* Inputs read: the highest one plus one. */
 uint32_t poulsback_vertex_shader_inputs(const struct poulsback_vertex_shader *);
-/* The inputs a flat draw takes from the provoking vertex at every corner (GL 2.1 2.14.8); 0 when a
- * colour input also feeds another output
+/* The inputs a flat draw takes from the provoking vertex at every corner (GL 2.1 2.14.8): the
+ * colour inputs that feed no other output
  * (docs/internals/mesa/draw-state.md#constants-flat-shading-and-ownership). */
 uint32_t poulsback_vertex_shader_flat_inputs(const struct poulsback_vertex_shader *);
+/* The colour inputs that feed another output too. */
+uint32_t poulsback_vertex_shader_shared_inputs(const struct poulsback_vertex_shader *);
+/* VS, made of NIR, with the shared inputs a second time after its own, in their order: the colours
+ * read these, so its flat inputs are every colour input. NULL: refused, or no memory. */
+struct poulsback_vertex_shader *
+poulsback_vertex_shader_create_split(const struct nir_shader *nir,
+                                     const struct poulsback_vertex_shader *vs);
+/* VS for a viewport narrower than the draw's, at WORDS (sgx535_vertex_nir_narrow); VS keeps it. One
+ * without room for four constants more reads WORDS as an input after VS's. NULL: no room for
+ * either, or no memory. */
+struct poulsback_vertex_shader *poulsback_vertex_shader_narrowed(struct poulsback_vertex_shader *vs,
+                                                                 const float words[4]);
+/* VS with one more input, a vec3 after its own, passed to POULSBACK_LINE_PATTERN; VS keeps it. NULL:
+ * no room, or no memory. */
+struct poulsback_vertex_shader *poulsback_vertex_shader_lined(struct poulsback_vertex_shader *vs);
 /* Bit k (k in 0..7) is set when VARYING_SLOT_TEX0 + k's .w output under
  * COMPONENTS is provably +1.0f. */
 uint8_t poulsback_vertex_shader_tex_w_one_mask(const struct poulsback_vertex_shader *,
@@ -52,9 +70,14 @@ uint8_t poulsback_vertex_shader_tex_w_one_mask(const struct poulsback_vertex_sha
 uint32_t poulsback_vertex_shader_loop_instructions(const struct poulsback_vertex_shader *);
 void poulsback_program_name(char *name, size_t size, const char *stage,
                             const struct nir_shader *nir);
-/* As poulsback_fragment_loop_truncated, for the program returned last. */
-bool poulsback_vertex_shader_loop_truncated(const struct poulsback_vertex_shader *, uint32_t cap,
-                                            const void *cb0, uint32_t bytes, const char **name);
+/* The loops of a draw of VERTICES with the program returned last, which has some, beside a fragment
+ * program with loops, where a known bound gets the rounds of an unknown one, or not. LEAST is the
+ * most vertices of a primitive that no slice cuts; 0: a triangle's few. */
+struct sgx535_loop_draw poulsback_vertex_shader_loops(const struct poulsback_vertex_shader *,
+                                                      const void *cb0, uint32_t bytes,
+                                                      uint64_t vertices, uint64_t least,
+                                                      bool pixel_loops);
+const char *poulsback_vertex_shader_name(const struct poulsback_vertex_shader *);
 /* F32 words added to coordinate T's s, t, p and q, 0: none
  * (docs/internals/mesa/resources.md#linear-coordinate-bias); p and q for a pair packed there. */
 struct poulsback_vertex_bias {
@@ -117,16 +140,17 @@ bool poulsback_vertex_shader_local_area(const struct poulsback_vertex_shader *,
  * then. */
 int poulsback_local_area_take(struct poulsback_ws_render *, enum poulsback_local_stage,
                               const struct poulsback_local_area *local, uint32_t *out);
-/* The constant block for a draw of VERTICES into OUT: its length, or 0 when CB0 lacks a dword the
- * program reads. MASK_SLOT: the memory index mask's SA slot, 0 without memory. */
+/* The constant block for a draw whose loops end at LOOP_CAP rounds into OUT: its length, or 0 when
+ * CB0 lacks a dword the program reads. MASK_SLOT: the memory index mask's SA slot, 0 without
+ * memory. */
 uint32_t poulsback_vertex_shader_constants(const struct poulsback_vertex_shader *, const void *cb0,
-                                           uint32_t bytes, uint64_t vertices, uint32_t *out,
+                                           uint32_t bytes, uint32_t loop_cap, uint32_t *out,
                                            uint32_t *mask_slot);
 /* LEAD, then CB0, zero padded in the frame's stream and live through its fence; fills OUT[0] and
- * OUT[MASK_SLOT]. */
+ * OUT[MASK_SLOT], and *COPY (may be NULL) with the place of CB0's copy, to write only. */
 int poulsback_vertex_stream_memory(struct poulsback_ws_render *, const void *lead,
                                    uint32_t lead_bytes, const void *cb0, uint32_t bytes,
-                                   uint32_t mask_slot, uint32_t *out);
+                                   uint32_t mask_slot, uint32_t *out, void **copy);
 int poulsback_vertex_shader_program_memory(struct poulsback_ws_render *,
                                            const struct poulsback_vertex_shader *, const void *cb0,
                                            uint32_t bytes, uint32_t mask_slot, uint32_t *out);

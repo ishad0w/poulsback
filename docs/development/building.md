@@ -1007,9 +1007,9 @@ was [kept](../using/install.md#keep-the-previous-poulsback-kernel), when it is c
 ## CPU libraries
 
 The standalone CPU checks need GNU Make, Git, Python 3.11 or later, GCC with
-UndefinedBehaviorSanitizer support, binutils, `pkg-config` and the development headers of libdrm,
-libva, pixman and the X11 protocol. On Debian 12, install these build dependencies in the build
-environment:
+UndefinedBehaviorSanitizer and AddressSanitizer support, binutils, `pkg-config` and the development
+headers of libdrm, libva, pixman and the X11 protocol. On Debian 12, install these build
+dependencies in the build environment:
 
 ```sh
 sudo apt-get install build-essential ca-certificates git python3 pkg-config \
@@ -1224,8 +1224,8 @@ module or experiment profiles. The only compile-time selector is `POULSBACK_SELF
 
 | Series | State |
 | --- | --- |
-| 6.1 | The packaged series (`kernel_series` in the [package lock](../../packaging/release.lock.json)) and the default of every tool. Every device result in these documents is from it |
-| 6.6, 6.12, 6.18, 7.3 | Built and checked on a host, not packaged. The full test set has run with each of them on Poulsbo and Oak Trail boards (the Tunnel Creek board has run 6.1 only) and found no fault of the driver that 6.1 does not have. A frame costs more processor time than on 6.1: 1 to 14 % more for X11 windows, least on 6.6 and most on 7.3. A device result of 6.1 says nothing about them |
+| 6.1 | The packaged series (`kernel_series` in the [package lock](../../packaging/release.lock.json)) and the default of every tool. A device result in these documents is from it unless it names another |
+| 6.6, 6.12, 6.18, 7.3 | Built and checked, not packaged. The full test set has run with each of them on Poulsbo and Oak Trail boards (the Tunnel Creek board has run 6.1 only) and found no fault of the driver that 6.1 does not have. A frame costs more processor time than on 6.1: 1 to 14 % more for X11 windows, least on 6.6 and most on 7.3. A device result of 6.1 says nothing about them |
 
 The sources under `kernel/` are the same for every series and use the newest series' interfaces.
 Two headers give those to the older series: `kernel/compat/poulsback_compat.h` and, for the GPU
@@ -1380,6 +1380,10 @@ the pinned Mesa contains that commit.
 | `generic0-client-array.patch` | a draw without a program takes generic attribute 0 from the client's memory | no |
 | `hud-no-uniforms.patch` | `GALLIUM_HUD` starts in a build with assertions | no |
 | `arb-program-reload.patch` | an ARB vertex program object can be loaded more than once; a backport | not-needed |
+| `linked-samplers.patch` | a program links with more textures than `GL_MAX_TEXTURE_IMAGE_UNITS` reports, up to the driver's sixteen | not-needed |
+| `es-shadow-precision.patch` | an ES shader with `GL_EXT_shadow_samplers` may set the default precision of `sampler2DShadow` and need not | no |
+| `integer-precision.patch` | reports the range of integers that a driver computes in floats | no |
+| `lit-zero-power.patch` | LIT and the specular term of the fixed function's lighting give 1 for 0 to the power of 0 | not-needed |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1582,6 +1586,38 @@ a vertex program object freed Mesa's copy of the old program and kept the pointe
 object's deletion or the context's end freed it again, and `glRasterPos` read it. The patch clears
 the pointer. Fixture `poulsback-program-reload`.
 
+`linked-samplers.patch` (`gl_nir_link_uniforms.c`, `cso_context.c`, `consts_exts.h`,
+`st_extensions.c`). GL has one number for the textures that a fragment shader is told it can read
+and for those it may link with. The driver reports eight, since programs that size themselves by the
+number get long with more ([textures of a
+program](../internals/compiler/fragment.md#texture-reads-and-derivatives)). The patch lets a program
+link with up to the driver's `max_sampler_views`, sixteen: some games use more than eight without
+asking. After a draw of its own, `glDrawPixels` for one, st/mesa unbinds that many too, so that a
+deleted texture of the units 8 to 15 is freed. `GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS` is sixteen, so
+`glActiveTexture` and a sampler's uniform take the units 0 to 15. An ARB fragment program keeps to
+eight. Fixture `poulsback-program-reload`.
+
+`es-shadow-precision.patch` (the GLSL compiler's `glsl_parser.yy` and `builtin_types.cpp`).
+GL_EXT_shadow_samplers adds `precision lowp sampler2DShadow;` to the default precisions of GLSL ES
+1.00. Upstream has no such default and refuses the statement itself, so a shader that relies on
+the one or writes the other did not compile. Fixture `poulsback-es2`.
+
+`integer-precision.patch` (`src/mesa/state_tracker/st_extensions.c`, `p_defines.h`). A driver with
+integer opcodes has 32-bit integers for upstream, and `glGetShaderPrecisionFormat` answers 31 30 0.
+This driver takes the opcodes and computes them in floats, exact up to 2^24, so it sets a capability
+with which the answer is 24 24 0. Fixture `poulsback-es2`.
+
+`lit-zero-power.patch` (`src/mesa/program/prog_to_nir.c`, `src/mesa/main/ffvertex_prog.c`,
+`nir_builder.h` and `nir_opt_algebraic.py`). LIT's third component is 1 for 0 to the power of 0.
+This driver has no power instruction, and exp2(log2(0) * 0) is a NaN: without the patch, in the
+model of the shader unit, a highlight with it is black from an ARB fragment program, from an ARB
+vertex program whose base is a literal 0, and from two-sided lighting, for whose power the driver
+itself does not look. The patch writes LIT's power with a logarithm of at least -2^100, before Mesa
+folds or joins it with other arithmetic, and takes the bound away again where it finds the exponent
+a constant other than 0; -1, of which Mesa first makes a negation, keeps it. Powers of GLSL and of
+the ARB instruction `POW` stay as they are. Fixture
+`poulsback-lit`.
+
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line
 (`poulsback: no GPU screen on this device; no software fallback`). libgbm then falls back to its own
@@ -1609,6 +1645,22 @@ source lines, for the Atom's 32 KiB code cache. `-O2` alone is not enough: with 
 no loop whose length it does not know, such as the scans of a draw's indices and the conversion of
 pixels. A loop that tests the size of its elements in every pass can only be vectorised once
 `-funswitch-loops` has taken the test out.
+
+The functions that a program's processor time goes to lie side by side at the start of `libgallium`.
+Scattered over its more than 9 MiB of code they need more pages than the Atom's code TLB holds, and
+more sets of its second-level cache. The setups compile with `-ffunction-sections`, and the linker
+script `packaging/tools/mesa-order.ld` names them, some 900 functions of 700 KiB. They were found by
+sampling the processor under games, and those with the most samples a byte come first, as not
+all of them fit the TLB either. The script changes no code: a function that a compiler inlines or names
+otherwise stays in the rest. `readelf -SW` shows them as the section `.text.first`.
+
+The build stops when `libgallium` has less than 512 KiB in that section. The linker flags hold for
+every library of the build: each has a few of the functions, at least the compiler's
+`__x86.get_pc_thunk.bx`, and pays up to a page of padding for them. The script needs GNU ld (gold and
+mold refuse it). A Mesa that is built
+without it, as by a distribution, works the same, only slower. `make check` fails when a listed
+function has no section and no source file names it any more; then its line goes too, or gets the new
+name.
 
 Both setups build Mesa with `-Dlegacy-wayland=bind-wayland-display`: the compositor's EGL display
 then offers `EGL_WL_bind_wayland_display`, so Weston creates the `wl_drm` global through which a

@@ -323,6 +323,7 @@ static void clear(struct pipe_context *p, unsigned buffers, uint32_t colors, uin
 {
     struct poulsback_context *c = ctx(p);
     c->refusal = NULL;
+    c->fanout_current = false;
     if (c->error)
         return;
     int ready = poulsback_context_framebuffer_ready(c);
@@ -424,7 +425,7 @@ static int cancel_depth_mip(struct poulsback_context *c)
 }
 /* Narrows PLACE to the whole 16-pixel tiles around USE's box when the frame may render only those
  * (docs/internals/mesa/frames.md#when-a-part-becomes-a-region); else it stays the whole frame. The
- * frame's origin stays the target's: the ISP holds a vertex only at frame pixels -1024 to 2047 and
+ * frame's origin stays the target's: the ISP holds a vertex only at frame pixels -1024 to 3071 and
  * clamps one outside without its varyings, and the CPU does not know the GPU-placed vertices. The
  * first condition that fails is counted. */
 static void frame_region(const struct poulsback_context *c, const struct poulsback_frame_use *use,
@@ -691,6 +692,9 @@ static int flush(struct poulsback_context *c, bool split)
      * keeps the entry as it was, so an invalid one costs the next part no load. The chain's first
      * published part records the entry to return to if the chain is given up. */
     if (!zs_skip && !slice_frame && c->scene_depth_target && (use.zs || split)) {
+        p_atomic_inc(poulsback_resource_depth_writes(c->scene_depth_target));
+        if (c->scene_depth_target != c->fanout_depth)
+            c->fanout_writes++;
         if (split && !c->chain_depth) {
             pipe_resource_reference(&c->chain_depth, c->scene_depth_target);
             c->chain_zs_entry = c->frame_zs_entry_valid;

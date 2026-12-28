@@ -13,8 +13,8 @@
  * read that the backend takes only without the condition around it; a select. A program's first
  * value has its variant at first sight. A later one has it then for the first two programs, which
  * need it, and in its second frame for the select. Then what the budget allows over many frames,
- * programs that are refused at their creation and draw by variants alone, and what counts as one
- * frame.
+ * programs that are refused at their creation and draw by variants alone, what counts as one frame,
+ * and programs that leave a draw's textures or its epilogue too few constant words.
  *
  * usage: poulsback-uniform-variants */
 #include "test_captable.h"
@@ -42,6 +42,7 @@ static struct {
     unsigned folds, twins, generic, skipped, cut;
     unsigned refused; /* programs, for good */
     unsigned made;    /* programs and variants tried */
+    unsigned roomy;   /* programs tried with more room for constants */
     const char *skip; /* why the last skipped draw was */
 } count;
 void __real_poulsback_metrics_compiled(enum poulsback_metrics_compile);
@@ -81,15 +82,109 @@ void __wrap_poulsback_metrics_loop_truncated(const char *name)
 /* the next program or variant is refused as it is made */
 static const char *refuse;
 struct poulsback_fragment *__real_poulsback_fragment_create(const nir_shader *, const char **);
+static struct poulsback_context *context;
+/* the first program made since this was NULL */
+static const struct poulsback_fragment *first_made;
 struct poulsback_fragment *__wrap_poulsback_fragment_create(const nir_shader *, const char **);
 struct poulsback_fragment *__wrap_poulsback_fragment_create(const nir_shader *nir, const char **why)
 {
     count.made++;
-    if (!refuse)
-        return __real_poulsback_fragment_create(nir, why);
+    if (!refuse) {
+        struct poulsback_fragment *f = __real_poulsback_fragment_create(nir, why);
+        first_made = first_made ? first_made : f;
+        return f;
+    }
     *why = refuse;
     refuse = NULL;
     return NULL;
+}
+/* so many of the next programs with more room fail for want of memory */
+static unsigned roomy_failures;
+/* the words that the last of them left free */
+static uint32_t roomy_reserved;
+/* the programs with more room, while they live, and which of them are variants for a uniform's value */
+static const struct poulsback_fragment *roomy_alive[8];
+static bool roomy_variant[8];
+void __real_poulsback_fragment_destroy(struct poulsback_fragment *);
+void __wrap_poulsback_fragment_destroy(struct poulsback_fragment *);
+void __wrap_poulsback_fragment_destroy(struct poulsback_fragment *f)
+{
+    for (unsigned k = 0; k < ARRAY_SIZE(roomy_alive); k++)
+        if (roomy_alive[k] == f)
+            roomy_alive[k] = NULL;
+    __real_poulsback_fragment_destroy(f);
+}
+struct poulsback_fragment *__real_poulsback_fragment_create_reserved(const nir_shader *, uint32_t,
+                                                                     const char **);
+struct poulsback_fragment *__wrap_poulsback_fragment_create_reserved(const nir_shader *, uint32_t,
+                                                                     const char **);
+struct poulsback_fragment *__wrap_poulsback_fragment_create_reserved(const nir_shader *nir,
+                                                                     uint32_t reserved,
+                                                                     const char **why)
+{
+    if (roomy_failures) {
+        roomy_failures--;
+        *why = "memory";
+        return NULL;
+    }
+    struct poulsback_fragment *f = __real_poulsback_fragment_create_reserved(nir, reserved, why);
+    CHECK(count.roomy < ARRAY_SIZE(roomy_alive));
+    roomy_variant[count.roomy] = nir != context->bound[FS]->u.fs.nir;
+    roomy_alive[count.roomy++] = f;
+    roomy_reserved = reserved;
+    return f;
+}
+/* Why a program is refused at its draws: FIRST_MADE at those that write stencil under a scissor, one
+ * with more room at each, a variant with more room at each. */
+static const char *first_refusal, *roomy_refusal, *variant_refusal;
+static bool first_always; /* and FIRST_MADE at the others too */
+/* The bound program with more room counts as one that keeps an if round its loops: it links no draw
+ * that writes stencil under a scissor. */
+static bool roomy_guarded;
+/* so do the bound program's variants without a texture projector */
+static bool unprojected_guarded;
+static bool unprojected(const struct poulsback_fragment *f)
+{
+    const struct state *fs = context ? context->bound[FS] : NULL;
+    for (unsigned k = 0; fs && f && k < ARRAY_SIZE(fs->u.fs.unproj); k++)
+        if (f == fs->u.fs.unproj[k].fragment)
+            return true;
+    return false;
+}
+bool __real_poulsback_fragment_guarded(const struct poulsback_fragment *);
+bool __wrap_poulsback_fragment_guarded(const struct poulsback_fragment *);
+bool __wrap_poulsback_fragment_guarded(const struct poulsback_fragment *f)
+{
+    for (unsigned k = 0; roomy_guarded && k < ARRAY_SIZE(roomy_alive); k++)
+        if (f && f == roomy_alive[k])
+            return true;
+    return (unprojected_guarded && unprojected(f)) || __real_poulsback_fragment_guarded(f);
+}
+/* the programs that draws asked, and the draws that write stencil so without the workaround */
+static unsigned asked, plain_stencil;
+const struct poulsback_frame_fragment *
+__real_poulsback_fragment_draw(struct poulsback_fragment *, const struct poulsback_fragment_state *,
+                               const char **);
+const struct poulsback_frame_fragment *
+__wrap_poulsback_fragment_draw(struct poulsback_fragment *, const struct poulsback_fragment_state *,
+                               const char **);
+const struct poulsback_frame_fragment *
+__wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
+                               const struct poulsback_fragment_state *s, const char **why)
+{
+    asked++;
+    *why = f == first_made && (first_always || s->key.stencil_pt) ? first_refusal : NULL;
+    for (unsigned k = 0; k < ARRAY_SIZE(roomy_alive); k++)
+        if (f == roomy_alive[k])
+            *why = roomy_variant[k]                     ? variant_refusal
+                   : roomy_guarded && s->key.stencil_pt ? "a guard round the loops"
+                                                        : roomy_refusal;
+    if (unprojected_guarded && unprojected(f) && (s->key.alpha_test || s->key.stencil_pt))
+        *why = "a guard round the loops";
+    const struct poulsback_frame_fragment *drawn =
+        *why ? NULL : __real_poulsback_fragment_draw(f, s, why);
+    plain_stencil += drawn && s->key.stencil_pt && !drawn->phase2;
+    return drawn;
 }
 struct poulsback_fragment *
 __real_poulsback_fragment_create_twins(const struct poulsback_fragment *,
@@ -111,12 +206,14 @@ static const char vertex[] = "#version 120\n"
 static const char plain[] = "#version 120\n"
                             "varying vec4 at;\n"
                             "void main() { gl_FragColor = at; }\n";
+/* The reads make its rounds dear: 20 of them over the target pass SGX535_LOOP_JOBS jobs. */
 static const char loop[] =
     "#version 120\n"
-    "uniform int value; varying vec4 at;\n"
+    "uniform int value; uniform sampler2D still; varying vec4 at;\n"
     "void main() {\n"
     "    vec4 c = at;\n"
-    "    for (int i = 0; i < value; i++) c = fract(c.wxyz * at + vec4(0.3));\n"
+    "    for (int i = 0; i < value; i++)\n"
+    "        c = texture2D(still, texture2D(still, texture2D(still, c.xy).yz).zw);\n"
     "    gl_FragColor = c;\n"
     "}\n";
 static const char read_if[] = "#version 120\n"
@@ -153,6 +250,35 @@ static const char read_unless[] = "#version 120\n"
 static const char chosen[] = "#version 120\n"
                              "uniform int value; varying vec4 at;\n"
                              "void main() { gl_FragColor = value == 3 ? at : at.wzyx * 0.5; }\n";
+/* the same behind more ints than the constant registers hold: the value is read from the draw's copy */
+static const char chosen_copy[] =
+    "#version 120\n"
+    "uniform ivec4 set[32]; uniform int value; varying vec4 at;\n"
+    "void main() {\n"
+    "    vec4 c = at;\n"
+    "    for (int k = 0; k < 32; k++) c = c * 0.5 + vec4(set[k]) * at.wzyx;\n"
+    "    gl_FragColor = value == 3 ? at : c;\n"
+    "}\n";
+/* A loop to half of the value, behind 128 ints and 128 literals: these leave no register to a
+ * loop's bound either, so the value under the cut comes from the draw's copy. */
+static const char *bound_copy(void)
+{
+    static char text[8192];
+    int n = snprintf(text, sizeof(text),
+                     "#version 120\n"
+                     "uniform ivec4 set[32]; uniform int value; varying vec4 at;\n"
+                     "void main() {\n"
+                     "    vec4 c = at;\n");
+    for (unsigned k = 0; k < 32; k++)
+        n += snprintf(text + n, sizeof(text) - (size_t)n,
+                      "    c = c * vec4(0.%u1, 0.%u1, 0.%u1, 0.%u1) + vec4(set[%u]) * at.wzyx;\n",
+                      100u + 4u * k, 101u + 4u * k, 102u + 4u * k, 103u + 4u * k, k);
+    snprintf(text + n, sizeof(text) - (size_t)n,
+             "    for (int i = 0; i < value / 2; i++) c = fract(c.wxyz * at + vec4(0.3));\n"
+             "    gl_FragColor = c;\n"
+             "}\n");
+    return text;
+}
 /* three reads at one coordinate */
 static const char reads[] =
     "#version 120\n"
@@ -176,7 +302,8 @@ static const char reads_unless[] =
 
 /* Refused as they are created, as their values are not known then: a derivative in a loop that each
  * pixel leaves by itself, which must unroll; a search of an array by pixel, behind a per-pixel
- * condition; and one that no value saves. The first two stay loops for MANY_ROUNDS. */
+ * condition, with a derivative beside it (SLOPED); and one that no value saves. The first two stay
+ * loops for MANY_ROUNDS. Without the derivative the search draws as a loop, too. */
 enum { MANY_ROUNDS = 100000 };
 #define SLOPES(rounds)                                                                             \
     "void main() {\n"                                                                              \
@@ -190,39 +317,69 @@ enum { MANY_ROUNDS = 100000 };
     "}\n"
 static const char slopes[] = "#version 120\n"
                              "uniform int value; varying vec4 at;\n" SLOPES("value");
+/* The same with the rounds a floor, a ceil or a cut that the value alone decides, and at last with a
+ * float for the counter. */
+#define ROUNDED(rounds)                                                                            \
+    {"a derivative in a loop to " rounds, "#version 120\n"                                         \
+                                          "uniform int value; varying vec4 at;\n" SLOPES(rounds)}
+static const struct {
+    const char *title, *text;
+} rounded_slopes[] = {ROUNDED("value / 2"),
+                      ROUNDED("int(float(value) * 0.5)"),
+                      ROUNDED("int(floor(float(value) * 0.5))"),
+                      ROUNDED("int(ceil(float(value) * 0.5))"),
+                      ROUNDED("int(floor(float(value) * 0.5 + 0.5))"),
+                      ROUNDED("int(max(float(value), 0.0) * 0.5)"),
+                      {"a derivative in a loop of a float to floor(float(value) * 0.5)",
+                       "#version 120\n"
+                       "uniform int value; varying vec4 at;\n"
+                       "void main() {\n"
+                       "    float c = 0.0;\n"
+                       "    for (float i = 0.0; i < floor(float(value) * 0.5); i += 1.0) {\n"
+                       "        float t = at.x * i - 0.5;\n"
+                       "        if (t > at.y + 8.0) break;\n"
+                       "        c += smoothstep(-fwidth(t), fwidth(t), t);\n"
+                       "    }\n"
+                       "    gl_FragColor = vec4(c);\n"
+                       "}\n"}};
 /* The rounds come of an int and a bool: with one of them alone no value is known. */
 static const char switched_slopes[] =
     "#version 120\n"
     "uniform int value; uniform bool more; varying vec4 at;\n" SLOPES("(more ? value + 4 : value)");
-static const char search[] =
-    "#version 120\n"
-    "uniform int value; uniform float stop[40]; varying vec4 at;\n"
-    "void main() {\n"
-    "    if (at.y < stop[0]) { gl_FragColor = vec4(stop[1]); return; }\n"
-    "    int i;\n"
-    "    for (i = 1; i < value; i++) if (at.x < stop[i]) break;\n"
-    "    gl_FragColor = vec4((at.x - stop[i - 1]) / (stop[i] - stop[i - 1]));\n"
-    "}\n";
+#define SLOPED " + dFdx(at.x)"
+#define SEARCH(more)                                                                               \
+    "#version 120\n"                                                                               \
+    "uniform int value; uniform float stop[40]; varying vec4 at;\n"                                \
+    "void main() {\n"                                                                              \
+    "    if (at.y < stop[0]) { gl_FragColor = vec4(stop[1]); return; }\n"                          \
+    "    int i;\n"                                                                                 \
+    "    for (i = 1; i < value; i++) if (at.x < stop[i]) break;\n"                                 \
+    "    gl_FragColor = vec4((at.x - stop[i - 1]) / (stop[i] - stop[i - 1])" more ");\n"           \
+    "}\n"
+static const char search[] = SEARCH(""), sloped_search[] = SEARCH(SLOPED);
 /* The same with a gradient's transform ahead of the search: more floats in conditions than a
  * program has candidates. */
-static const char placed_search[] =
-    "#version 120\n"
-    "uniform int value; uniform float stop[40]; uniform mat3 place; uniform vec4 low;\n"
-    "varying vec4 at;\n"
-    "void main() {\n"
-    "    vec3 p = place * vec3(at.xy, 1.0);\n"
-    "    if (p.x < low.x || p.y < low.y || p.z < low.z) { gl_FragColor = low; return; }\n"
-    "    int i;\n"
-    "    for (i = 1; i < value; i++) if (p.x < stop[i]) break;\n"
-    "    gl_FragColor = vec4((p.x - stop[i - 1]) / (stop[i] - stop[i - 1]));\n"
-    "}\n";
-static const char cut_slopes[] = "#version 120\n"
-                                 "uniform int value; varying vec4 at;\n"
-                                 "void main() {\n"
-                                 "    if (at.x > 0.5) discard;\n"
-                                 "    vec4 c = dFdx(at);\n"
-                                 "    gl_FragColor = value == 3 ? c : c.wzyx;\n"
-                                 "}\n";
+#define PLACED_SEARCH(more)                                                                        \
+    "#version 120\n"                                                                               \
+    "uniform int value; uniform float stop[40]; uniform mat3 place; uniform vec4 low;\n"           \
+    "varying vec4 at;\n"                                                                           \
+    "void main() {\n"                                                                              \
+    "    vec3 p = place * vec3(at.xy, 1.0);\n"                                                     \
+    "    if (p.x < low.x || p.y < low.y || p.z < low.z) { gl_FragColor = low; return; }\n"         \
+    "    int i;\n"                                                                                 \
+    "    for (i = 1; i < value; i++) if (p.x < stop[i]) break;\n"                                  \
+    "    gl_FragColor = vec4((p.x - stop[i - 1]) / (stop[i] - stop[i - 1])" more ");\n"            \
+    "}\n"
+static const char placed_search[] = PLACED_SEARCH(""),
+                  sloped_placed_search[] = PLACED_SEARCH(SLOPED);
+/* A gradient in a loop that each pixel leaves by itself, whatever the value. */
+static const char pixel_slopes[] = "#version 120\n"
+                                   "uniform int value; varying vec4 at;\n"
+                                   "void main() {\n"
+                                   "    vec4 c = at;\n"
+                                   "    while (c.x < c.y) c += abs(dFdx(c)) + 0.125;\n"
+                                   "    gl_FragColor = value == 3 ? c : c.wzyx;\n"
+                                   "}\n";
 
 static GLuint shader(GLenum stage, const char *text)
 {
@@ -245,9 +402,14 @@ static GLuint linked(const char *vertices, const char *fragment)
     CHECK(ok);
     return name;
 }
+/* begin's image is the sampler STILL's. */
+enum { STILL_UNIT = 3 };
 static GLuint program(const char *fragment)
 {
-    return linked(vertex, fragment);
+    const GLuint name = linked(vertex, fragment);
+    GL(UseProgram)(name);
+    GL(Uniform1i)(GL(GetUniformLocation)(name, "still"), STILL_UNIT);
+    return name;
 }
 /* A WIDTH x HEIGHT image, new, bound to UNIT: with its levels and repeated, or linear and clamped. */
 static void image(GLenum unit, GLsizei width, GLsizei height, bool levels)
@@ -268,7 +430,6 @@ static void image(GLenum unit, GLsizei width, GLsizei height, bool levels)
 }
 
 static struct pipe_frontend_screen frontend;
-static struct poulsback_context *context;
 static GLuint other_program;
 /* A context whose vertex arrays are one triangle over the whole target. */
 static struct st_context *begin(struct st_context *share)
@@ -278,6 +439,7 @@ static struct st_context *begin(struct st_context *share)
     struct st_context *st = gl_context_current(&frontend, API_OPENGL_COMPAT, share);
     context = (struct poulsback_context *)st->pipe;
     gl_target(1024);
+    image(GL_TEXTURE0 + STILL_UNIT, 64, 64, false);
     GL(VertexPointer)(2, GL_FLOAT, 0, position);
     GL(EnableClientState)(GL_VERTEX_ARRAY);
     GL(TexCoordPointer)(4, GL_FLOAT, 0, at);
@@ -534,8 +696,10 @@ static void variant_without_memory(void)
     end(st);
 }
 /* In each frame DECOYS values that never come again, each followed by the same steady one: the
- * program's first value gets a variant, and then only the steady one, in the second frame. With
- * more values than notes (OVER) it may take a few frames more. */
+ * program's first value gets a variant, and then only the steady one, in the second frame. That
+ * asks for a note that is free when the second frame begins, as a new value comes first there. With
+ * all notes taken (OVER) that value replaces one by its hash, now and then the steady one's, which
+ * then takes a few frames more. */
 static void decoys(const char *what, unsigned decoys, bool over)
 {
     enum { DECOY_FRAMES = 64, STEADY = 7 };
@@ -594,10 +758,10 @@ static void among_decoys(void)
 }
 /* Programs with a steady value each, not their first, beside one whose values pass its four
  * variants and the notes: every steady value gets its variant, though a key may lose its note in a
- * frame. */
+ * frame. Which one does hangs on the hash, so there are many frames. */
 static void among_many(void)
 {
-    enum { PROGRAMS = 8, MANY = 2u * POULSBACK_FOLD_NOTES, MANY_FRAMES = 64 };
+    enum { PROGRAMS = 8, MANY = 2u * POULSBACK_FOLD_NOTES, MANY_FRAMES = 256 };
     struct st_context *st = begin(NULL);
     const GLuint busy = program(chosen);
     GLuint name[PROGRAMS];
@@ -667,6 +831,28 @@ static void value_before_twin(void)
         GL(Flush)();
     }
     expect("the first draw", 4, 0, 0, 0);
+    end(st);
+}
+/* A program that takes a search of an array as a loop draws whatever the number of rounds, and its
+ * variants go by that number, not by the floats in its conditions: one for a number small enough to
+ * unroll, none that comes again. */
+static void searches(const char *text)
+{
+    struct st_context *st = begin(NULL);
+    const GLuint name = program(text);
+    GL(Finish)();
+    count_reset();
+    draw_value(name, 4);
+    GL(Flush)();
+    expect("few rounds", 1, 0, 0, 0);
+    count_reset();
+    for (unsigned k = 0; k < 4; k++) {
+        GL(Uniform1f)(GL(GetUniformLocation)(name, "stop"), (GLfloat)(k & 1u));
+        GL(Uniform4f)(GL(GetUniformLocation)(name, "low"), (GLfloat)(k & 2u), 0.0f, 0.0f, 0.0f);
+        draw_value(name, 4);
+    }
+    GL(Flush)();
+    expect("other floats", 0, 0, 0, 0);
     end(st);
 }
 /* A program refused at its creation draws by its values' variants alone. All values of its first
@@ -796,16 +982,19 @@ static void shared_frame(void)
 /* A program that no value saves: a value compiles once, however often it draws, and new ones as
  * the budget has it. Of many in one frame the first compiles and four more, as each of these counts
  * as four. Without a value to fold nothing compiles. */
-static const char no_value[] =
-    "#version 120\n"
-    "varying vec4 at;\n"
-    "void main() { if (at.x > 0.5) discard; gl_FragColor = dFdx(at); }\n";
+static const char no_value[] = "#version 120\n"
+                               "varying vec4 at;\n"
+                               "void main() {\n"
+                               "    vec4 c = at;\n"
+                               "    while (c.x < c.y) c += abs(dFdx(c)) + 0.125;\n"
+                               "    gl_FragColor = c;\n"
+                               "}\n";
 static void refused_for_good(void)
 {
-    over_frames("one value", cut_slopes, 1, 1, 1, false, 1, 1, FRAMES, FRAMES);
-    over_frames("a new value each", cut_slopes, 1, 0, 1, false, 16, 31, FRAMES, FRAMES);
+    over_frames("one value", pixel_slopes, 1, 1, 1, false, 1, 1, FRAMES, FRAMES);
+    over_frames("a new value each", pixel_slopes, 1, 0, 1, false, 16, 31, FRAMES, FRAMES);
     struct st_context *st = begin(NULL);
-    const GLuint name = program(cut_slopes), none = program(no_value);
+    const GLuint name = program(pixel_slopes), none = program(no_value);
     GL(Finish)();
     count_reset();
     for (GLint value = 0; value < 100; value++)
@@ -867,6 +1056,23 @@ static void refusal_named(void)
     }
     end(st);
 }
+/* An alpha test over two faces with stencil references of their own, which no program's visibility
+ * test takes: on, with a stencil buffer beside the target, or off. */
+static void faces_refused(bool on)
+{
+    GLuint stencil;
+    GL(GenRenderbuffers)(1, &stencil);
+    GL(BindRenderbuffer)(GL_RENDERBUFFER, stencil);
+    GL(RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 1024, 1024);
+    GL(FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                                on ? stencil : 0);
+    CHECK(GL(CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    (on ? GL(Enable) : GL(Disable))(GL_ALPHA_TEST);
+    (on ? GL(Enable) : GL(Disable))(GL_STENCIL_TEST);
+    GL(AlphaFunc)(GL_GREATER, 0.5f);
+    GL(StencilFuncSeparate)(GL_FRONT, GL_ALWAYS, 1, 0xff);
+    GL(StencilFuncSeparate)(GL_BACK, GL_ALWAYS, 2, 0xff);
+}
 /* A state that the variant's own program refuses names that reason, not the one of the program's
  * creation. The variant stays, and draws again without the state. */
 static void refused_by_state(void)
@@ -876,22 +1082,22 @@ static void refused_by_state(void)
     GL(Finish)();
     count_reset();
     draw_value(name, 4);
-    GL(Enable)(GL_ALPHA_TEST);
-    GL(AlphaFunc)(GL_GREATER, 0.5f);
+    faces_refused(true);
     for (unsigned k = 0; k < 3; k++)
         draw_value(name, 4);
-    if (!count.skip || strcmp(count.skip, "derivatives require a supported target")) {
+    if (!count.skip ||
+        strcmp(count.skip, "a visibility test with two stencil references or masks")) {
         printf("FAILED: %s: skipped for \"%s\"\n", title, count.skip ? count.skip : "nothing");
         failed++;
     }
-    GL(Disable)(GL_ALPHA_TEST);
+    faces_refused(false);
     draw_value(name, 4);
     GL(Flush)();
-    expect("an alpha test", 1, 0, 0, 3);
+    expect("two faces", 1, 0, 0, 3);
     end(st);
 }
-/* Two reasons in turn, the program's own for a value that nothing draws and a variant's under an
- * alpha test: each has one line for each program, however many frames repeat them. */
+/* Two reasons in turn, the program's own for a value that nothing draws and a variant's by
+ * its state: each has one line for each program, however many frames repeat them. */
 static void reasons_in_turn(void)
 {
     enum { PROGRAMS = 2, ROUNDS = 50 };
@@ -899,8 +1105,7 @@ static void reasons_in_turn(void)
     struct st_context *st = begin(NULL);
     const GLuint name[PROGRAMS] = {program(slopes), program(slopes)};
     GL(Finish)();
-    GL(Enable)(GL_ALPHA_TEST);
-    GL(AlphaFunc)(GL_GREATER, 0.5f);
+    faces_refused(true);
     count_reset();
     log_begin();
     for (unsigned frame = 0; frame < ROUNDS; frame++) {
@@ -928,6 +1133,34 @@ static void none_made(const char *what)
         failed++;
     }
 }
+/* A program refused at its creation, whose value's variant keeps an if by pixel round a loop: under
+ * an alpha test the program's form without that guard draws. */
+static void guarded_variant(void)
+{
+    static const char text[] = "#version 120\n"
+                               "uniform int value; varying vec4 at;\n"
+                               "void main() {\n"
+                               "    vec4 c = at;\n"
+                               "    if (at.x < at.y)\n"
+                               "        for (int i = 0; i < value; i++) c = c * 0.75 + at;\n"
+                               "    gl_FragColor = c;\n"
+                               "}\n";
+    struct st_context *st = begin(NULL);
+    refuse = "the test";
+    const GLuint name = program(text);
+    GL(Finish)();
+    CHECK(!refuse);
+    count_reset();
+    draw_value(name, 200);
+    expect("a plain draw", 1, 0, 0, 0);
+    GL(AlphaFunc)(GL_GREATER, 0.5f);
+    GL(Enable)(GL_ALPHA_TEST);
+    draw_value(name, 200);
+    GL(Disable)(GL_ALPHA_TEST);
+    GL(Flush)();
+    expect("an alpha test", 1, 0, 0, 0);
+    end(st);
+}
 /* Under a polygon stipple, or as point sprites whatever the units, a refused program compiles
  * nothing: neither form knows the values. */
 static void refused_unfolded(void)
@@ -945,7 +1178,7 @@ static void refused_unfolded(void)
                                "    if (at.y < stop[0]) { gl_FragColor = vec4(stop[1]); return; }\n"
                                "    int i;\n"
                                "    for (i = 1; i < value; i++) if (p.x < stop[i]) break;\n"
-                               "    gl_FragColor = vec4(p.y - stop[i - 1]);\n"
+                               "    gl_FragColor = vec4(p.y - stop[i - 1]" SLOPED ");\n"
                                "}\n";
     GLubyte pattern[128];
     memset(pattern, 0x55, sizeof(pattern));
@@ -981,6 +1214,54 @@ static void refused_unfolded(void)
     GL(Flush)();
     expect("a plain draw after them", 0, 0, 0, 0);
     end(st);
+}
+/* A program of eight to fifteen textures draws under a polygon stipple, whose pattern takes the
+ * next unit. One of sixteen leaves none: refused by name, drawn without the stipple. */
+static void stipple_beside(GLint textures)
+{
+    char source[1024], what[64];
+    GLint units[16];
+    GLubyte pattern[128];
+    int at = snprintf(source, sizeof(source),
+                      "#version 120\nuniform sampler2D t[%d]; varying vec4 at;\n"
+                      "void main() {\n    gl_FragColor = texture2D(t[0], at.xy)",
+                      textures);
+    for (GLint u = 1; u < textures; u++)
+        at += snprintf(source + at, sizeof(source) - (size_t)at, " + texture2D(t[%d], at.xy)", u);
+    snprintf(source + at, sizeof(source) - (size_t)at, ";\n}\n");
+    memset(pattern, 0x55, sizeof(pattern));
+    struct st_context *st = begin(NULL);
+    const GLuint name = program(source);
+    for (GLint u = 0; u < textures; u++) {
+        units[u] = u;
+        image(GL_TEXTURE0 + (GLenum)u, 64, 64, false);
+    }
+    GL(Uniform1iv)(GL(GetUniformLocation)(name, "t"), textures, units);
+    GL(PolygonStipple)(pattern);
+    const unsigned refusals = textures == 16;
+    for (unsigned stippled = 2; stippled--;) {
+        (stippled ? GL(Enable) : GL(Disable))(GL_POLYGON_STIPPLE);
+        count_reset();
+        count.skip = "";
+        draw();
+        snprintf(what, sizeof(what), "%d textures, %s", textures,
+                 stippled ? "a polygon stipple" : "none");
+        expect(what, 0, 0, 0, stippled * refusals);
+        CHECK(!strcmp(count.skip, stippled && refusals ? "polygon stipple sampler" : ""));
+    }
+    end(st);
+}
+static void stipple_beside_textures(void)
+{
+    struct st_context *st = begin(NULL);
+    GLint limit;
+    GL(GetIntegerv)(GL_MAX_TEXTURE_IMAGE_UNITS, &limit);
+    CHECK(limit == 8);
+    end(st);
+    stipple_beside(8);
+    stipple_beside(9);
+    stipple_beside(15);
+    stipple_beside(16);
 }
 /* What moves the context's count of frames: each frame it opens, once. */
 static void counted(void)
@@ -1045,6 +1326,450 @@ static void second_context(void)
     st_destroy_context(st);
 }
 
+/* LITERALS numbers of its own, each read once, and a discard with DISCARDS. */
+static GLuint literal_program(unsigned literals, bool discards)
+{
+    char text[8192];
+    int n = snprintf(text, sizeof(text),
+                     "#version 120\nvarying vec4 at;\nvoid main() {\n%s"
+                     "    vec4 c = at;\n",
+                     discards ? "    if (at.x > at.y) discard;\n" : "");
+    for (unsigned k = 0; k < literals; k += 4u) {
+        n += snprintf(text + n, sizeof(text) - (size_t)n, "    c = c.yzwx + at * vec4(");
+        for (unsigned i = k; i < k + 4u; i++)
+            n += snprintf(text + n, sizeof(text) - (size_t)n, "%s0.%03u1", i > k ? ", " : "",
+                          100u + (i < literals ? i : 0u));
+        n += snprintf(text + n, sizeof(text) - (size_t)n, ");\n");
+    }
+    snprintf(text + n, sizeof(text) - (size_t)n, "    gl_FragColor = c;\n}\n");
+    return program(text);
+}
+/* VECTORS vec4 uniforms and READS reads of images. */
+static GLuint wide_program(unsigned vectors, unsigned reads_made, bool choice)
+{
+    char text[1024];
+    snprintf(text, sizeof(text),
+             "#version 120\n"
+             "uniform vec4 u[%u]; uniform sampler2D s[%u]; uniform int value; varying vec4 at;\n"
+             "void main() {\n"
+             "    vec4 c = %s;\n"
+             "    for (int i = 0; i < %u; i++) c += u[i] * at.wzyx;\n"
+             "    for (int i = 0; i < %u; i++) c += texture2D(s[i], at.xy * float(i + 1));\n"
+             "    gl_FragColor = c;\n"
+             "}\n",
+             vectors, reads_made, choice ? "value == 3 ? at : at.wzyx * 0.5" : "at", vectors,
+             reads_made);
+    const GLuint name = program(text);
+    for (unsigned k = 0; k < reads_made; k++) {
+        char sampler[8];
+        snprintf(sampler, sizeof(sampler), "s[%u]", k);
+        GL(Uniform1i)(GL(GetUniformLocation)(name, sampler), (GLint)k);
+    }
+    return name;
+}
+/* The target gets a stencil buffer, both faces write it with values of their own, a part of the target
+ * is drawn and the blend reads its constant colour: the epilogue with the most constant words. */
+static void two_sided_stencil(void)
+{
+    GLuint buffer;
+    GL(GenRenderbuffers)(1, &buffer);
+    GL(BindRenderbuffer)(GL_RENDERBUFFER, buffer);
+    GL(RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 1024, 1024);
+    GL(FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                                buffer);
+    CHECK(GL(CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    GL(Enable)(GL_STENCIL_TEST);
+    GL(StencilOp)(GL_KEEP, GL_KEEP, GL_REPLACE);
+    GL(StencilFuncSeparate)(GL_FRONT, GL_ALWAYS, 1, 255);
+    GL(StencilFuncSeparate)(GL_BACK, GL_ALWAYS, 2, 255);
+    GL(Enable)(GL_SCISSOR_TEST);
+    GL(Scissor)(100, 100, 500, 500);
+    GL(Enable)(GL_BLEND);
+    GL(BlendColor)(0.25f, 0.5f, 0.75f, 1.0f);
+    GL(BlendFunc)(GL_CONSTANT_COLOR, GL_ONE);
+}
+/* A program that fills the constant words leaves none to an image the unit does not read itself, or
+ * to the draw's epilogue. It is made again, with uniforms read from the draw's copy and literals made
+ * where they are read: as many as the longest epilogue or an ordinary image needs, or all. Not where
+ * it fits. Beside five images of two sizes, whose levels take all that a program can do without, the
+ * stencil words of two sides, with a constant blend colour, find no room: the draw is refused. */
+static void more_room(void)
+{
+    static const struct {
+        const char *what;
+        unsigned vectors, reads;
+        GLsizei size; /* of the images; a POT one with no level the unit reads itself */
+        bool levels, choice;
+        unsigned literals;
+        bool stencil; /* of two sides under a scissor, and a blend colour; else a discard */
+        unsigned roomy, alive, skipped;
+        bool stipple;
+        unsigned wide; /* so many of the images are twice as wide: a level more each */
+    } row[] = {
+        {"an image the unit reads", 30, 1, 64, false, false, 0, false, 0, 0, 0},
+        {"one it does not", 31, 1, 60, false, false, 0, false, 1, 1, 0},
+        {"beside a uniform's value", 31, 1, 60, false, true, 0, false, 1, 1, 0},
+        {"five with levels", 20, 5, 100, true, false, 0, false, 2, 1, 0},
+        {"five alone", 1, 5, 100, true, false, 0, false, 0, 0, 0},
+        {"five and the stencil", 1, 5, 100, true, false, 0, true, 3, 1, 0},
+        {"five of two sizes and the stencil", 1, 5, 100, true, false, 0, true, 2, 1, 3, false, 1},
+        {"six alone, no room", 1, 6, 100, true, false, 0, false, 2, 1, 3},
+        {"125 literals and a discard", 0, 0, 0, false, false, 125, false, 0, 0, 0},
+        {"126 literals and a discard", 0, 0, 0, false, false, 126, false, 1, 1, 0},
+        {"127 literals and a discard", 0, 0, 0, false, false, 127, false, 1, 1, 0},
+        {"122 literals and the stencil", 0, 0, 0, false, false, 122, true, 0, 0, 0},
+        {"123 literals and the stencil", 0, 0, 0, false, false, 123, true, 1, 1, 0},
+        {"118 literals, a discard and a stipple", 0, 0, 0, false, false, 118, false, 0, 0, 0, true},
+        {"120 literals, a discard and a stipple", 0, 0, 0, false, false, 120, false, 1, 1, 0, true},
+    };
+    for (unsigned k = 0; k < ARRAY_SIZE(row); k++) {
+        struct st_context *st = begin(NULL);
+        for (unsigned u = 0; u < row[k].reads; u++)
+            image(GL_TEXTURE0 + u, row[k].size << (u < row[k].wide), row[k].size, row[k].levels);
+        GL(Finish)();
+        count_reset();
+        const GLuint name = row[k].literals
+                                ? literal_program(row[k].literals, !row[k].stencil)
+                                : wide_program(row[k].vectors, row[k].reads, row[k].choice);
+        if (row[k].stencil)
+            two_sided_stencil();
+        if (row[k].stipple)
+            GL(Enable)(GL_POLYGON_STIPPLE);
+        for (unsigned frame = 0; frame < 3; frame++) {
+            draw_value(name, 3);
+            GL(Flush)();
+        }
+        GL(Finish)();
+        const unsigned alive = !!roomy_alive[0] + !!roomy_alive[1] + !!roomy_alive[2];
+        const bool ok =
+            count.roomy == row[k].roomy && count.skipped == row[k].skipped && alive == row[k].alive;
+        printf("%s: %s, %s: %u of %u programs with more room, %u of %u kept, %u of %u draws "
+               "skipped (%s)\n",
+               ok ? "ok" : "FAILED", title, row[k].what, count.roomy, row[k].roomy, alive,
+               row[k].alive, count.skipped, row[k].skipped, count.skip ? count.skip : "-");
+        GL(UseProgram)(0);
+        GL(DeleteProgram)(name);
+        failed += !ok;
+        end(st);
+        CHECK(!roomy_alive[0] && !roomy_alive[1] && !roomy_alive[2]);
+    }
+}
+/* Six images with levels leave no program enough words, but each value reads two of them at most.
+ * A value's variant comes before a program with more room, and still draws where such programs were
+ * tried in vain: for the second value of the first frame, whose variant has to wait. */
+static void variant_before_room(void)
+{
+    static const char text[] = "#version 120\n"
+                               "uniform sampler2D s[6]; uniform int value; varying vec4 at;\n"
+                               "void main() {\n"
+                               "    vec4 c = at;\n"
+                               "    for (int i = 0; i < 6; i++) {\n"
+                               "        vec4 t = texture2D(s[i], at.xy * float(i + 1));\n"
+                               "        if (value == i / 2) c += t;\n"
+                               "    }\n"
+                               "    gl_FragColor = c;\n"
+                               "}\n";
+    for (unsigned together = 0; together < 2; together++) {
+        struct st_context *st = begin(NULL);
+        const GLuint name = program(text);
+        for (unsigned u = 0; u < 6; u++) {
+            char sampler[8];
+            snprintf(sampler, sizeof(sampler), "s[%u]", u);
+            image(GL_TEXTURE0 + u, 100, 100, true);
+            GL(Uniform1i)(GL(GetUniformLocation)(name, sampler), (GLint)u);
+        }
+        GL(Finish)();
+        count_reset();
+        for (unsigned frame = 0; frame < 4; frame++) {
+            if (together)
+                draw_value(name, 0);
+            draw_value(name, together ? 1 : (GLint)(frame % 3u));
+            GL(Flush)();
+        }
+        const unsigned roomy = together ? 2 : 0;
+        if (count.roomy != roomy) {
+            printf("FAILED: %s: %u of %u programs with more room\n", title, count.roomy, roomy);
+            failed++;
+        }
+        /* the draw that is skipped was left to the program */
+        expect(together ? "two in a frame" : "a frame each", together ? 2 : 3, 0, together,
+               together);
+        end(st);
+    }
+}
+/* A projector that the arrays make 1 is left out of the program, but not of one with more room: the
+ * draws after its first take it at once. */
+static void projector_beside_room(void)
+{
+    struct st_context *st = begin(NULL);
+    static const GLfloat position[3][3] = {{0, 0, 1}, {2, 0, 1}, {0, 2, 1}};
+    image(GL_TEXTURE0, 60, 60, false);
+    GL(TexCoordPointer)(3, GL_FLOAT, 0, position);
+    const GLuint name =
+        linked("#version 120\n"
+               "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n",
+               "#version 120\n"
+               "uniform vec4 u[31]; uniform sampler2D image;\n"
+               "void main() {\n"
+               "    vec4 c = texture2DProj(image, gl_TexCoord[0]);\n"
+               "    for (int i = 0; i < 31; i++) c = c.wxyz + u[i] * gl_TexCoord[0];\n"
+               "    gl_FragColor = c;\n"
+               "}\n");
+    GL(UseProgram)(name);
+    GL(Finish)();
+    count_reset();
+    for (unsigned frame = 0; frame < 4; frame++) {
+        draw();
+        GL(Flush)();
+    }
+    if (count.roomy != 1) {
+        printf("FAILED: %s: %u of 1 programs with more room\n", title, count.roomy);
+        failed++;
+    }
+    expect("four frames", 0, 0, 0, 0);
+    end(st);
+}
+/* A program that keeps an if round its loops only in its variant without a projector: an alpha test
+ * and a stencil write under a scissor take the form without the if, and other draws the variant. */
+static void guard_without_projector(void)
+{
+    static const GLfloat position[3][3] = {{0, 0, 1}, {2, 0, 1}, {0, 2, 1}};
+    for (unsigned stencil = 0; stencil < 2; stencil++) {
+        struct st_context *st = begin(NULL);
+        image(GL_TEXTURE0, 64, 64, false);
+        GL(TexCoordPointer)(3, GL_FLOAT, 0, position);
+        const GLuint name =
+            linked("#version 120\n"
+                   "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n",
+                   "#version 120\n"
+                   "uniform sampler2D image;\n"
+                   "void main() { gl_FragColor = texture2DProj(image, gl_TexCoord[0]); }\n");
+        GL(UseProgram)(name);
+        GL(Finish)();
+        count_reset();
+        if (stencil)
+            two_sided_stencil();
+        GL(AlphaFunc)(GL_GREATER, 0.5f);
+        unprojected_guarded = true;
+        plain_stencil = 0;
+        for (unsigned frame = 0; frame < 6; frame++) {
+            (frame & 1u ? GL(Enable) : GL(Disable))(stencil ? GL_STENCIL_TEST : GL_ALPHA_TEST);
+            draw();
+            GL(Flush)();
+        }
+        const struct state *fs = context->bound[FS];
+        const bool made = fs->u.fs.unproj[0].fragment, other = fs->u.fs.unguarded;
+        GL(Finish)();
+        const bool ok = made && other && !count.skipped && !plain_stencil;
+        printf("%s: %s, %s: %u of 0 draws skipped (%s), %u plain, the variant %s, the form without "
+               "the if %s\n",
+               ok ? "ok" : "FAILED", title, stencil ? "a stencil write" : "an alpha test",
+               count.skipped, count.skip ? count.skip : "-", plain_stencil,
+               made ? "made" : "missing", other ? "made" : "missing");
+        failed += !ok;
+        unprojected_guarded = false;
+        end(st);
+    }
+}
+/* A program with 31 vec4 uniforms and an image that the unit does not read itself, in its four
+ * forms, two draws each: point sprites, triangles, stippled ones, and sprites with another
+ * coordinate replaced. Each form has its own program with more room, made once and with as few words
+ * left free as if it were alone. */
+static void forms_and_room(void)
+{
+    struct st_context *st = begin(NULL);
+    const GLuint name =
+        linked("#version 120\n"
+               "void main() {\n"
+               "    gl_Position = gl_Vertex; gl_TexCoord[0] = gl_TexCoord[1] = vec4(1.0);\n"
+               "}\n",
+               "#version 120\n"
+               "uniform vec4 u[31]; uniform sampler2D image;\n"
+               "void main() {\n"
+               "    vec4 c = texture2D(image, gl_TexCoord[0].xy) + gl_TexCoord[1];\n"
+               "    for (int i = 0; i < 31; i++) c = c.wxyz + u[i] * gl_TexCoord[0].yxyx;\n"
+               "    gl_FragColor = c;\n"
+               "}\n");
+    GL(UseProgram)(name);
+    image(GL_TEXTURE0, 60, 60, false);
+    GL(Enable)(GL_POINT_SPRITE);
+    GL(TexEnvi)(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+    GL(PointSize)(8.0f);
+    GL(Finish)();
+    count_reset();
+    uint32_t reserved = 0;
+    for (unsigned k = 0; k < 8; k++) {
+        if (k == 4)
+            GL(Enable)(GL_POLYGON_STIPPLE);
+        if (k == 6) {
+            GL(ActiveTexture)(GL_TEXTURE1);
+            GL(TexEnvi)(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+            GL(ActiveTexture)(GL_TEXTURE0);
+        }
+        GL(DrawArrays)(k < 2 || k > 5 ? GL_POINTS : GL_TRIANGLES, 0, 3);
+        GL(Flush)();
+        if (!k)
+            reserved = roomy_reserved;
+        if (count.roomy != k / 2u + 1u || roomy_reserved != reserved) {
+            printf("FAILED: %s, draw %u: %u of %u programs with more room, %u of %u words free\n",
+                   title, k, count.roomy, k / 2u + 1u, roomy_reserved, reserved);
+            failed++;
+        }
+    }
+    expect("eight frames", 0, 0, 0, 0);
+    end(st);
+}
+/* A stencil update under a scissor whose words neither the program nor its variant for a uniform's
+ * value has: the variant is made again with more room, once, where no form of the program draws. It
+ * stands aside where one does. What nothing draws is refused by name, and no draw goes without the
+ * workaround. */
+static void variant_and_room(void)
+{
+    static const struct {
+        const char *what, *first, *roomy, *variant;
+        bool
+            later; /* the program and those with more room are refused in the second four frames alone */
+        unsigned made, skipped;
+    } row[] = {
+        {"a program too long", "code size", NULL, NULL, false, 1, 0},
+        {"a program of no words", "constants", "constants", NULL, false, 3, 0},
+        {"a program that draws at times", "code size", "code size", NULL, true, 2, 0},
+        {"nothing that draws", "code size", NULL, "constants", false, 3, 9},
+    };
+    for (unsigned k = 0; k < ARRAY_SIZE(row); k++) {
+        struct st_context *st = begin(NULL);
+        first_made = NULL;
+        const GLuint name = wide_program(31, 1, true);
+        image(GL_TEXTURE0, 64, 64, false);
+        GL(Finish)();
+        count_reset();
+        two_sided_stencil();
+        plain_stencil = 0;
+        unsigned most = 0;
+        for (unsigned frame = 0; frame < 12; frame++) {
+            const bool now = !row[k].later || frame / 4u == 1u;
+            first_refusal = now ? row[k].first : NULL;
+            roomy_refusal = now ? row[k].roomy : NULL;
+            variant_refusal = row[k].variant;
+            if (frame % 4u == 2u) {
+                GL(Disable)(GL_STENCIL_TEST);
+                GL(Enable)(GL_ALPHA_TEST);
+                GL(AlphaFunc)(GL_GREATER, 0.5f);
+            }
+            asked = 0;
+            draw_value(name, 3);
+            GL(Flush)();
+            if (frame % 4u == 1u)
+                most = MAX2(most, asked);
+            GL(Enable)(GL_STENCIL_TEST);
+            GL(Disable)(GL_ALPHA_TEST);
+        }
+        GL(Finish)();
+        /* the second frame of a state asks the program that drew the first, or the variant, its last
+         * form with more room and, after each, the program */
+        const bool ok = count.roomy == row[k].made && count.skipped == row[k].skipped &&
+                        !plain_stencil && most == (row[k].skipped ? 4 : 1);
+        printf(
+            "%s: %s, %s: %u of %u programs with more room, %u of %u draws skipped (%s), %u plain, "
+            "%u programs asked\n",
+            ok ? "ok" : "FAILED", title, row[k].what, count.roomy, row[k].made, count.skipped,
+            row[k].skipped, count.skip ? count.skip : "-", plain_stencil, most);
+        failed += !ok;
+        first_refusal = roomy_refusal = variant_refusal = NULL;
+        end(st);
+    }
+}
+/* A draw that no program has room for takes nothing from the draws that need none: what drew before
+ * it is back in its place, a program and a variant for a uniform's value alike, and is not made
+ * again. The programs with more room are refused at every draw of the first six frames; the last of
+ * them is still there for a draw that it does. */
+static void room_in_vain(void)
+{
+    for (unsigned variant = 0; variant < 2; variant++) {
+        struct st_context *st = begin(NULL);
+        first_made = NULL;
+        const GLuint name = wide_program(31, 1, variant);
+        image(GL_TEXTURE0, 64, 64, false);
+        GL(Finish)();
+        count_reset();
+        two_sided_stencil();
+        first_refusal = variant ? "code size" : NULL;
+        first_always = variant;
+        plain_stencil = 0;
+        for (unsigned frame = 0; frame < 9; frame++) {
+            roomy_refusal = variant_refusal = frame < 6u ? "constants" : NULL;
+            (frame % 3u == 1u ? GL(Enable) : GL(Disable))(GL_STENCIL_TEST);
+            draw_value(name, 3);
+            GL(Flush)();
+        }
+        GL(Finish)();
+        const bool ok = count.roomy == 3 && count.skipped == 2 && !plain_stencil;
+        printf("%s: %s, %s: %u of 3 programs with more room, %u of 2 draws skipped (%s)\n",
+               ok ? "ok" : "FAILED", title, variant ? "a variant" : "a program", count.roomy,
+               count.skipped, count.skip ? count.skip : "-");
+        failed += !ok;
+        first_refusal = roomy_refusal = variant_refusal = NULL;
+        first_always = false;
+        end(st);
+    }
+}
+/* A program that keeps an if round its loops only in its form with more room: a stencil write under
+ * a scissor takes the form without the if, with more room of its own, in the call that finds this
+ * out. The program without room comes back for the other draws, and no trial outlives its call. */
+static void guard_with_room(void)
+{
+    struct st_context *st = begin(NULL);
+    first_made = NULL;
+    const GLuint name = wide_program(31, 1, false);
+    image(GL_TEXTURE0, 64, 64, false);
+    GL(Finish)();
+    count_reset();
+    two_sided_stencil();
+    roomy_guarded = true;
+    plain_stencil = 0;
+    bool open = false;
+    const struct state *fs = NULL;
+    for (unsigned frame = 0; frame < 10; frame++) {
+        (frame & 1u ? GL(Enable) : GL(Disable))(GL_STENCIL_TEST);
+        draw_value(name, 3);
+        GL(Flush)();
+        fs = context->bound[FS];
+        for (unsigned i = 0; i < ROOMS; i++)
+            open |= fs->u.fs.room[i].on;
+    }
+    const bool back = fs->u.fs.backend == first_made;
+    GL(Finish)();
+    const bool ok = count.roomy == 3 && !count.skipped && !plain_stencil && !open && back;
+    printf("%s: %s: %u of 3 programs with more room, %u of 0 draws skipped (%s), %u plain, trials "
+           "%s, the first program %s\n",
+           ok ? "ok" : "FAILED", title, count.roomy, count.skipped, count.skip ? count.skip : "-",
+           plain_stencil, open ? "open" : "ended", back ? "back" : "gone");
+    failed += !ok;
+    roomy_guarded = false;
+    end(st);
+}
+/* Memory that is short for a moment takes no program from a draw but its own. */
+static void room_without_memory(void)
+{
+    struct st_context *st = begin(NULL);
+    const GLuint name = wide_program(31, 1, false);
+    image(GL_TEXTURE0, 60, 60, false);
+    GL(Finish)();
+    count_reset();
+    roomy_failures = 4;
+    for (unsigned frame = 0; frame < 6; frame++) {
+        draw_value(name, 3);
+        GL(Flush)();
+    }
+    CHECK(!roomy_failures);
+    if (count.roomy != 1) {
+        printf("FAILED: %s: %u of 1 programs with more room\n", title, count.roomy);
+        failed++;
+    }
+    expect("the fifth frame has it", 0, 0, 0, 4);
+    end(st);
+}
+
 int main(void)
 {
     static const GLint bounds[4] = {20, 25, 20, 26}, switches[4] = {0, 1, 0, 1};
@@ -1081,6 +1806,9 @@ int main(void)
                 1, 999, 0);
     over_frames("a new value for three programs", chosen, 3, 0, 1, false, 3, 3, 2997, 0);
     over_frames("two values in turn", chosen, 1, 2, 1, false, 2, 2, 1, 0);
+    over_frames("two values in turn from the draw's copy", chosen_copy, 1, 2, 1, false, 2, 2, 1, 0);
+    over_frames("two bounds in turn from the draw's copy, each half of a value", bound_copy(), 1, 2,
+                1, false, 2, 2, 1, 0);
     /* four of the six have a variant; the draws left are those of the others, and of the ones whose
      * place a refilled compile took */
     over_frames("six values in turn", chosen, 1, 6, 1, false, 10, 31, 327, 0);
@@ -1088,23 +1816,31 @@ int main(void)
     /* at first sight, within the budget */
     over_frames("a new value each, the program refused", read_unless, 1, 0, 1, false, 16, 31, 969,
                 969);
-    /* each draw of the program fills a job and begins another frame, so the budget refills in half
-     * the time */
-    over_frames("a new value each, a loop that may be cut", unknown, 1, 0, 1, false, 16, 46, 954,
+    /* each draw of the program is one job, so the budget refills no sooner */
+    over_frames("a new value each, a loop that may be cut", unknown, 1, 0, 1, false, 16, 31, 969,
                 0);
     title = "values that never come again before a steady one";
     decoys("one a frame", 1, false);
     decoys("eight a frame", 8, false);
-    decoys("as many as the notes hold, the steady one in", POULSBACK_FOLD_NOTES - 1u, false);
+    decoys("as many as leave a note free", POULSBACK_FOLD_NOTES - 2u, false);
+    decoys("as many as the notes hold, the steady one in", POULSBACK_FOLD_NOTES - 1u, true);
     decoys("twice as many as notes", 2u * POULSBACK_FOLD_NOTES, true);
     among_decoys();
     among_many();
     title = "a derivative in a loop, refused at its creation";
     refused_program(slopes);
-    title = "a search by pixel, refused at its creation";
-    refused_program(search);
-    title = "a search behind many float conditions, refused at its creation";
-    refused_program(placed_search);
+    for (unsigned k = 0; k < ARRAY_SIZE(rounded_slopes); k++) {
+        title = rounded_slopes[k].title;
+        refused_program(rounded_slopes[k].text);
+    }
+    title = "a search by pixel beside a derivative, refused at its creation";
+    refused_program(sloped_search);
+    title = "a search behind many float conditions beside a derivative, refused at its creation";
+    refused_program(sloped_placed_search);
+    title = "a search by pixel";
+    searches(search);
+    title = "a search behind many float conditions";
+    searches(placed_search);
     title = "a program that no value saves";
     refused_for_good();
     title = "an int and a bool, refused at its creation";
@@ -1119,12 +1855,34 @@ int main(void)
     refused_by_state();
     title = "two reasons of a refused program in turn";
     reasons_in_turn();
+    title = "a refused program whose variant keeps a guard";
+    guarded_variant();
     title = "a refused program in a form that is not folded";
     refused_unfolded();
+    title = "a polygon stipple beside a program's textures";
+    stipple_beside_textures();
     title = "what counts as a frame";
     counted();
     title = "a second context of the share group";
     second_context();
+    title = "constant words";
+    more_room();
+    title = "values of a program that no room is enough for";
+    variant_before_room();
+    title = "a projector of 1 beside more room";
+    projector_beside_room();
+    title = "sprites and a stipple beside more room";
+    forms_and_room();
+    title = "a variant beside more room";
+    variant_and_room();
+    title = "more room in vain";
+    room_in_vain();
+    title = "a guard without the projector alone";
+    guard_without_projector();
+    title = "a guard with more room alone";
+    guard_with_room();
+    title = "no memory for a program with more room";
+    room_without_memory();
     screen->destroy(screen);
     title = "the end";
     CHECK(!captable_held());

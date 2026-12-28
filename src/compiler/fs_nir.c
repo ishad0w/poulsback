@@ -7,6 +7,7 @@
 #include "nir_arrays.h"
 #include "nir_lowering.h"
 #include "nir_sign_bits.h"
+#include "nir_loop_exits.h"
 #include "nir_loop_trips.h"
 #include "nir_taint.h"
 #include "sgx535_spill.h"
@@ -242,45 +243,46 @@ static bool compare_per_select(nir_shader *s)
     return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
+/* AND and OR of a compare that nothing else reads become a select by it, which spares the compare
+ * its own 1.0 and 0.0 (docs/internals/compiler/fragment.md#conditions). Of two, not the one of
+ * uniforms alone, whose 1.0 or 0.0 the draw supplies. */
+static bool logic_to_select(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+    int compare = -1;
+    (void)data;
+    if (alu->def.bit_size != 1 || (alu->op != nir_op_iand && alu->op != nir_op_ior))
+        return false;
+    for (unsigned k = 0; k < 2; k++) {
+        const nir_alu_instr *x = nir_def_as_alu_or_null(alu->src[k].src.ssa);
+        if (x && nir_alu_instr_is_comparison(x) && list_is_singular(&x->def.uses) &&
+            (compare < 0 || !nir_src_is_always_uniform(alu->src[k].src)))
+            compare = (int)k;
+    }
+    if (compare < 0)
+        return false;
+    b->cursor = nir_before_instr(&alu->instr);
+    nir_def *const c = nir_ssa_for_alu_src(b, alu, (unsigned)compare), *const other =
+                                                                           nir_ssa_for_alu_src(
+                                                                               b, alu, !compare);
+    nir_def_replace(&alu->def, alu->op == nir_op_iand ? nir_bcsel(b, c, other, nir_imm_false(b))
+                                                      : nir_bcsel(b, c, nir_imm_true(b), other));
+    return true;
+}
+
 #define NO_VALUE 0xffffu
 
 /* The FMAD is NIR's fmad, the product rounded before the add, but it is declared as ffma so that
  * only an add that may contract fuses into it. NIR's folding of an ffma rounds once, up to one ulp
  * from the hardware. */
 #define LOWERED(field) .field = true,
-static const nir_shader_compiler_options options = {
-    SGX535_NIR_FRAGMENT_LOWERING(LOWERED).float_mul_add32 =
-        (nir_float_muladd_support)(nir_float_muladd_support_has_ffma |
-                                   nir_float_muladd_support_fuse),
-    .max_unroll_iterations = 16,
-    .max_unroll_iterations_aggressive = 128,
-    .io_options = nir_io_has_intrinsics,
-};
-
-static bool block_inside_loop(nir_block *block, nir_loop *loop)
-{
-    for (nir_cf_node *node = &block->cf_node; node; node = node->parent)
-        if (node == &loop->cf_node)
-            return true;
-    return false;
-}
-static bool inside_loop(nir_def *value, nir_loop *loop)
-{
-    return block_inside_loop(nir_def_instr(value)->block, loop);
-}
-
-/* The value V of LOOP as its top finds it: V itself from before the loop or handed on by the
- * rounds, or the phi that hands V on, which holds V of the round before and, in the first, the
- * value the loop was entered with. NULL when nothing hands V on. */
-static nir_def *at_loop_top(nir_def *v, nir_loop *loop)
-{
-    if (!inside_loop(v, loop))
-        return v;
-    nir_foreach_phi(phi, nir_loop_first_block(loop)) if (&phi->def == v) return v;
-    nir_foreach_phi(phi, nir_loop_first_block(loop))
-        nir_foreach_phi_src(src, phi) if (src->src.ssa == v) return &phi->def;
-    return NULL;
-}
+#define OPTIONS(rounds_without_flow)                                                               \
+    {SGX535_NIR_FRAGMENT_LOWERING(LOWERED).float_mul_add32 =                                       \
+         (nir_float_muladd_support)(nir_float_muladd_support_has_ffma |                            \
+                                    nir_float_muladd_support_fuse),                                \
+     .max_unroll_iterations = 16, .max_unroll_iterations_aggressive = rounds_without_flow,         \
+     .io_options = nir_io_has_intrinsics}
+/* A loop that leaves no control flow unrolls up to 128 rounds, with KEEP_LOOPS only a small one. */
+static const nir_shader_compiler_options options = OPTIONS(128), keep_loops_options = OPTIONS(0);
 
 static nir_block *use_block(nir_src *use)
 {
@@ -540,13 +542,33 @@ enum {
      * enough to unroll and so the indexes in its conditions constant. It also copies the values a
      * loop ends with, so only a program the other forms refuse takes it
      * (docs/internals/compiler/fragment.md#indexed-uniform-reads). */
-    CODE_MOTION = 128
+    CODE_MOTION = 128,
+    /* An indexed uniform in a per-pixel loop, or in its exit, as a fetch, not selects. */
+    PIXEL_FETCH = 256,
+    /* An if round loops becomes a first exit of each (guards_into_loops). */
+    GUARDS_INTO_LOOPS = 512,
+    /* ARRAY_LOCAL also for integers, Booleans and the arrays in structs. */
+    ARRAY_LOCAL_ALL = 1024,
+    /* Long loops stay (keep_loops_options), for a program that does not fit with them unrolled. */
+    KEEP_LOOPS = 2048,
+    /* Every indexed integer uniform as selects: for a read that a fetch cannot serve. */
+    INTEGER_SELECTS = 4096,
+    /* Integer and bool dwords leave the registers with the floats (spill). */
+    INTEGER_SPILL = 8192,
+    /* Those of a few elements as selects at a pixel's index too: tried before INTEGER_SELECTS, so
+     * that the larger ones beside them stay fetches. */
+    FEW_SELECTS = 16384
 };
 
+struct bounded_loop {
+    const nir_loop *loop;
+    uint16_t rounds;
+};
 struct adapter {
     bool array_selects; /* arrays with a varying index as selects, not if-else trees */
-    bool uniform_selects;
-    bool array_local; /* indexed F32 arrays in scratch (arrays_to_local), not trees */
+    bool uniform_selects, integer_selects, few_selects, integer_spill;
+    bool array_local; /* indexed arrays in scratch (arrays_to_local), not trees */
+    bool array_local_all;
     uint32_t local_stride, local_mask; /* the scratch bytes an instance, the index mask */
     /* The block's last LOCAL_INDEX and its address (NULL: dword 0, for constant addresses), reused
      * by the accesses after it. */
@@ -558,6 +580,10 @@ struct adapter {
     bool fetch_invalid;
     bool survey; /* per-pixel flow is taken as uniform flow is */
     bool code_motion;
+    bool pixel_fetch;
+    struct bounded_loop bounded[32]; /* the loops with a static trip bound (note_bounds) */
+    unsigned bounds;
+    bool guards_into_loops;
     struct sgx535_fs_nir *out;
     struct ref *def; /* [index * 4 + component] */
     unsigned defs;
@@ -571,12 +597,14 @@ struct adapter {
     bool varying_flow;
     bool outer_retry;    /* look for an outer guard (find_outer_guard) */
     bool bounded_loops;  /* unroll per-pixel loops with a static bound (mark_bounded_loops) */
+    bool keep_loops;     /* KEEP_LOOPS */
     nir_if *outer_guard; /* a per-pixel guard around uniform loops, or NULL */
-    /* With uniform dwords past SA: how many float dwords stay SA registers (UINT32_MAX: all), and
-     * those read from the draw's copy instead (spill). quad is the FETCH of vec4 quad_group, shared
-     * by the block's reads of that vec4 that follow one another. */
+    /* With uniform dwords past SA: how many of the dwords that may move stay SA registers
+     * (UINT32_MAX: all), and those read from the draw's copy instead (spill). quad is the FETCH of
+     * vec4 quad_group, shared by the block's reads of that vec4 that follow one another. */
     uint32_t budget, quad_group;
     BITSET_DECLARE(spill, SGX535_FS_UNIFORM_DWORDS);
+    BITSET_DECLARE(floats, SGX535_FS_UNIFORM_DWORDS); /* the copy's dwords read as floats */
     uint16_t quad;
 };
 
@@ -708,12 +736,152 @@ static void flatten_per_pixel_reads(nir_shader *s, bool preserve_loops)
     } while (progress);
 }
 
+/* ---- guards round loops ---------------------------------------------------- */
+
+static bool holds_loop(nir_cf_node *node)
+{
+    nir_foreach_block_in_cf_node(b, node) if (enclosing_loop(&b->cf_node) !=
+                                              enclosing_loop(node)) return true;
+    return false;
+}
+
+/* Whether a pixel that NIF's condition keeps out may run both its sides, the loops but for their
+ * first exit: no effect but a discard, and no jump outside the loops. */
+static bool guard_moves(nir_if *nif)
+{
+    nir_foreach_block_in_cf_node(b, &nif->cf_node) nir_foreach_instr(instr, b)
+    {
+        if (instr->type == nir_instr_type_jump &&
+            enclosing_loop(&b->cf_node) == enclosing_loop(&nif->cf_node))
+            return false;
+        if (instr->type != nir_instr_type_intrinsic)
+            continue;
+        const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+        if (!(nir_intrinsic_infos[op].flags & NIR_INTRINSIC_CAN_ELIMINATE) &&
+            op != nir_intrinsic_terminate && op != nir_intrinsic_terminate_if &&
+            op != nir_intrinsic_demote && op != nir_intrinsic_demote_if)
+            return false;
+    }
+    return true;
+}
+
+/* Makes TAKEN the first exit's inverse in the loops of LIST, a side of an if, and a condition of
+ * the discards there. */
+static void guard_side(nir_builder *b, struct exec_list *list, nir_def *taken)
+{
+    foreach_list_typed(nir_cf_node, node, node, list)
+    {
+        if (node->type == nir_cf_node_loop) {
+            nir_loop *loop = nir_cf_node_as_loop(node);
+            nir_block *after = nir_cf_node_as_block(nir_cf_node_next(node));
+            b->cursor = nir_after_phis(nir_loop_first_block(loop));
+            nir_if *leave = nir_push_if(b, nir_inot(b, taken));
+            nir_jump(b, nir_jump_break);
+            nir_pop_if(b, leave);
+            loop->divergent_break |= taken->divergent;
+            /* the value of a pixel that was never in the loop: no select behind it takes it */
+            b->cursor = nir_before_impl(b->impl);
+            nir_foreach_phi(phi, after)
+            {
+                nir_def *none = nir_undef(b, phi->def.num_components, phi->def.bit_size);
+                nir_phi_src *src = nir_phi_instr_add_src(phi, nir_if_first_then_block(leave), none);
+                list_addtail(&src->src.use_link, &none->uses);
+            }
+            continue;
+        }
+        nir_foreach_block_in_cf_node(block, node) nir_foreach_instr_safe(instr, block)
+        {
+            if (instr->type != nir_instr_type_intrinsic)
+                continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            const bool plain =
+                in->intrinsic == nir_intrinsic_terminate || in->intrinsic == nir_intrinsic_demote;
+            if (!plain && in->intrinsic != nir_intrinsic_terminate_if &&
+                in->intrinsic != nir_intrinsic_demote_if)
+                continue;
+            b->cursor = nir_before_instr(instr);
+            if (plain) {
+                nir_terminate_if(b, taken);
+                nir_instr_remove(instr);
+            } else {
+                nir_src_rewrite(&in->src[0], nir_iand(b, taken, in->src[0].ssa));
+            }
+        }
+    }
+}
+
+/* Takes the ifs round loops out of LIST: both sides run, one behind the other, a select stands for
+ * each merged value, and a pixel that would not have come to a loop leaves it before its first
+ * round. ALL: LIST is outside every loop or a side of such an if. Else it is the body of a loop
+ * that all pixels leave together, and only the ifs by pixel go: a loop of one of its own keeps
+ * them. */
+static bool guards_out_of(nir_builder *b, struct exec_list *list, bool all)
+{
+    bool progress = false, again;
+    do {
+        again = false;
+        foreach_list_typed(nir_cf_node, node, node, list)
+        {
+            if (node->type == nir_cf_node_loop && !nir_loop_is_divergent(nir_cf_node_as_loop(node)))
+                progress |= guards_out_of(b, &nir_cf_node_as_loop(node)->body, false);
+            if (node->type != nir_cf_node_if || !holds_loop(node))
+                continue;
+            nir_if *nif = nir_cf_node_as_if(node);
+            if (!guard_moves(nif) || !(all || nir_src_is_divergent(&nif->condition)))
+                continue;
+            nir_block *join = nir_cf_node_as_block(nir_cf_node_next(node));
+            nir_def *taken = nif->condition.ssa;
+            nir_cf_list side;
+            guards_out_of(b, &nif->then_list, true);
+            guards_out_of(b, &nif->else_list, true);
+            guard_side(b, &nif->then_list, taken);
+            b->cursor = nir_before_cf_node(node);
+            guard_side(b, &nif->else_list, nir_inot(b, taken));
+            nir_foreach_phi_safe(phi, join)
+            {
+                nir_def *yes =
+                    nir_phi_get_src_from_block(phi, nir_if_last_then_block(nif))->src.ssa;
+                nir_def *no = nir_phi_get_src_from_block(phi, nir_if_last_else_block(nif))->src.ssa;
+                b->cursor = nir_after_phis(join);
+                nir_def_replace(&phi->def, nir_bcsel(b, taken, yes, no));
+            }
+            nir_cf_extract(&side, nir_before_cf_list(&nif->then_list),
+                           nir_after_cf_list(&nif->then_list));
+            nir_cf_reinsert(&side, nir_before_cf_node(node));
+            nir_cf_extract(&side, nir_before_cf_list(&nif->else_list),
+                           nir_after_cf_list(&nif->else_list));
+            nir_cf_reinsert(&side, nir_before_cf_node(node));
+            nir_cf_node_remove(node);
+            again = progress = true;
+            break;
+        }
+    } while (again);
+    return progress;
+}
+
+/* Moves the condition of every if round a loop into the loop, as its first exit. Per-pixel flow
+ * then takes the program: its ifs stand in loops only
+ * (docs/internals/compiler/fragment.md#a-guard-as-a-loops-first-exit). */
+static bool guards_into_loops(nir_shader *s)
+{
+    nir_function_impl *impl = nir_shader_get_entrypoint(s);
+    nir_builder b = nir_builder_create(impl);
+    nir_divergence_analysis(s);
+    const bool progress = guards_out_of(&b, &impl->body, true);
+    if (progress) {
+        nir_progress(true, impl, nir_metadata_none);
+        /* what a loop's body computed is no value behind it for the pixels that left at once */
+        nir_repair_ssa_impl(impl);
+    }
+    return progress;
+}
+
 /* ---- read-only arrays ------------------------------------------------------ */
 
-/* Whether S may fetch from the draw's copy. Per-pixel flow takes no fetch (fs_flow.c): the loops
- * that some pixels leave before others, a value read from an array counted as one of the pixel's,
- * and every loop under a branch only some pixels take or in a program retried for its outer
- * guard. */
+/* Whether S's read-only arrays may move to the draw's copy: not in per-pixel flow, though that
+ * takes the fetches of a uniform array (uniform_fetch). That is the loops that some pixels leave
+ * before others, a value read from an array counted as one of the pixel's, and every loop under a
+ * branch only some pixels take or in a program retried for its outer guard. */
 static bool memory_program(nir_shader *s, bool outer_guard)
 {
     nir_divergence_analysis(s); /* unrolling left copies without it */
@@ -912,7 +1080,7 @@ static bool move_arrays(nir_shader *s, struct adapter *a, bool preserve_loops)
                 a->fold_tables = false;
         /* One of two scalars is a compare and a select, fewer instructions than its fetch. */
         NIR_PASS(_, s, arrays_to_memory, a->out->memory, &a->out->memory_words,
-                 SGX535_FS_MAX_MEMORY_WORDS, 3, indexed);
+                 SGX535_FS_MAX_MEMORY_WORDS, 3, indexed, false);
     }
     ralloc_free(folded);
     free(indexed);
@@ -1014,6 +1182,167 @@ static bool least_level(nir_builder *b, nir_tex_instr *t, void *data)
     return true;
 }
 
+/* A read, or a size query, of an array of samplers at an index that is no constant: one of each
+ * element, and selects by the index. An index past the array is undefined in GLSL. RANGES: what
+ * nir_unsigned_upper_bound knows; the state tracker holds the index under the array's length. */
+static bool sampler_selects(nir_builder *b, nir_tex_instr *t, void *ranges)
+{
+    nir_def *index = NULL, *value = NULL;
+    for (unsigned s = 0; s < t->num_srcs; s++)
+        if (t->src[s].src_type == nir_tex_src_texture_offset)
+            index = t->src[s].src.ssa;
+    if (!index)
+        return false;
+    const uint32_t last = nir_unsigned_upper_bound(b->shader, ranges, nir_get_scalar(index, 0));
+    if (last >= SGX535_FS_MAX_SAMPLERS || t->texture_index + last >= SGX535_FS_MAX_SAMPLERS ||
+        t->sampler_index + last >= SGX535_FS_MAX_SAMPLERS)
+        return false;
+    b->cursor = nir_before_instr(&t->instr);
+    for (unsigned k = last + 1u; k-- > 0;) {
+        nir_tex_instr *one = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));
+        nir_builder_instr_insert(b, &one->instr);
+        for (unsigned s = one->num_srcs; s-- > 0;)
+            if (one->src[s].src_type == nir_tex_src_texture_offset ||
+                one->src[s].src_type == nir_tex_src_sampler_offset)
+                nir_tex_instr_remove_src(one, s);
+        one->texture_index += k;
+        one->sampler_index += k;
+        value = value ? nir_bcsel(b, nir_ieq_imm(b, index, k), &one->def, value) : &one->def;
+    }
+    nir_def_replace(&t->def, value);
+    return true;
+}
+
+/* Notes the static trip bounds of IMPL's loops. */
+static void note_bounds(struct adapter *a, nir_function_impl *impl)
+{
+    nir_foreach_block(block, impl)
+    {
+        const nir_loop *loop = enclosing_loop(&block->cf_node);
+        if (loop && block == nir_loop_first_block((nir_loop *)loop) && loop->info &&
+            loop->info->limiting_terminator && a->bounds < ARRAY_SIZE(a->bounded))
+            a->bounded[a->bounds++] =
+                (struct bounded_loop){loop, (uint16_t)MIN2(loop->info->max_trip_count, UINT16_MAX)};
+    }
+}
+
+/* The values of a loop that a walk (computed) has seen, and those that every round has alike. */
+struct round_values {
+    nir_loop *loop;
+    BITSET_WORD *seen, *steady;
+};
+static bool steady(nir_def *v, const struct round_values *w)
+{
+    return !inside_loop(v, w->loop) || BITSET_TEST(w->steady, v->index);
+}
+static bool source_steady(nir_src *src, void *data)
+{
+    return steady(src->ssa, data);
+}
+
+/* A literal, a uniform or an input that W's loop loads, and what it calculates from these and from
+ * values from before it. */
+static void note_steady(const struct round_values *w)
+{
+    nir_foreach_block_in_cf_node(block, &w->loop->cf_node) nir_foreach_instr(in, block)
+    {
+        nir_def *v = nir_instr_def(in);
+        if (v &&
+            (in->type == nir_instr_type_load_const || in->type == nir_instr_type_alu ||
+             (in->type == nir_instr_type_intrinsic &&
+              nir_intrinsic_can_reorder(nir_instr_as_intrinsic(in)))) &&
+            nir_foreach_src(in, source_steady, (void *)w))
+            BITSET_SET(w->steady, v->index);
+    }
+}
+
+/* Whether V is TOP, a phi at the top of W's loop, with steady values added to it and multiplied by
+ * it, or steady itself. */
+static bool counts_on(nir_def *v, const nir_def *top, const struct round_values *w)
+{
+    while (v != top && !steady(v, w)) {
+        nir_alu_instr *alu =
+            nir_def_instr(v)->type == nir_instr_type_alu ? nir_def_as_alu(v) : NULL;
+        if (!alu || (alu->op != nir_op_iadd && alu->op != nir_op_fadd && alu->op != nir_op_isub &&
+                     alu->op != nir_op_fsub && alu->op != nir_op_imul && alu->op != nir_op_fmul))
+            return false;
+        const bool second = steady(alu->src[0].src.ssa, w);
+        if (!second && !steady(alu->src[1].src.ssa, w))
+            return false;
+        v = alu->src[second].src.ssa;
+    }
+    return true;
+}
+
+static bool computed(nir_def *v, const struct round_values *w);
+static bool source_holds(nir_src *src, void *data)
+{
+    return !computed(src->ssa, data);
+}
+/* Whether the rounds of W's loop compute V from one another. Not so a value from before the loop, a
+ * counter (counts_on), or what is fetched or calculated by these alone. A texel counts as computed,
+ * as a march along a ray reads one, and so does what flow in the loop chooses. */
+static bool computed(nir_def *v, const struct round_values *w)
+{
+    nir_instr *in = nir_def_instr(v);
+    if (!inside_loop(v, w->loop) || BITSET_TEST(w->seen, v->index))
+        return false;
+    BITSET_SET(w->seen, v->index);
+    if (in->type == nir_instr_type_phi) {
+        if (in->block != nir_loop_first_block(w->loop))
+            return true;
+        nir_foreach_phi_src(src, nir_instr_as_phi(in))
+        {
+            if (!counts_on(src->src.ssa, v, w))
+                return true;
+        }
+        return false;
+    }
+    if (in->type == nir_instr_type_tex || (in->type == nir_instr_type_intrinsic &&
+                                           !nir_intrinsic_can_reorder(nir_instr_as_intrinsic(in))))
+        return true;
+    return !nir_foreach_src(in, source_holds, (void *)w);
+}
+
+/* Whether a pixel may leave a per-pixel loop of IMPL on a value that the rounds compute. Such an
+ * exit (a fractal, an iteration that converges, a march) usually comes long before the bound; one
+ * on the counter alone comes after a known share of the rounds. */
+static bool exits_on_computed(nir_function_impl *impl)
+{
+    const unsigned words = BITSET_WORDS(impl->ssa_alloc);
+    BITSET_WORD *seen = calloc(words, 2 * sizeof(*seen));
+    bool found = false;
+    nir_foreach_block(block, impl)
+    {
+        nir_loop *loop = enclosing_loop(&block->cf_node);
+        nir_instr *last = nir_block_last_instr(block);
+        if (!seen || found || !loop || !nir_loop_is_divergent(loop) || !last ||
+            last->type != nir_instr_type_jump || nir_instr_as_jump(last)->type != nir_jump_break)
+            continue;
+        memset(seen, 0, 2 * words * sizeof(*seen));
+        const struct round_values w = {loop, seen, seen + words};
+        note_steady(&w);
+        for (nir_cf_node *n = block->cf_node.parent; n != &loop->cf_node; n = n->parent)
+            found |= computed(nir_cf_node_as_if(n)->condition.ssa, &w);
+    }
+    free(seen);
+    return found;
+}
+
+/* trunc(x) as the floor of |x| with the sign of x. */
+static bool truncations(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+    nir_def *x, *whole;
+    (void)data;
+    if (alu->op != nir_op_ftrunc)
+        return false;
+    b->cursor = nir_before_instr(&alu->instr);
+    x = nir_ssa_for_alu_src(b, alu, 0);
+    whole = nir_ffloor(b, nir_fabs(b, x));
+    nir_def_replace(&alu->def, nir_bcsel(b, nir_flt_imm(b, x, 0.0), nir_fneg(b, whole), whole));
+    return true;
+}
+
 static nir_shader *lowered(const nir_shader *source, struct adapter *a)
 {
     nir_shader *s = nir_shader_clone(NULL, source);
@@ -1021,7 +1350,7 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
         .lower_txp = ~0u, .lower_rect = true, .lower_1d = true, .lower_txd = true};
     if (!s)
         return NULL;
-    s->options = &options;
+    s->options = a->keep_loops ? &keep_loops_options : &options;
     NIR_PASS(_, s, nir_lower_vars_to_ssa);
     nir_divergence_analysis(s);
     bool preserve_loops =
@@ -1040,7 +1369,7 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
     /* Only a program the trees do not hold comes here, so no array to move is a refusal. */
     if (a->array_local) {
         unsigned words = 0;
-        NIR_PASS(_, s, arrays_to_local, &words);
+        NIR_PASS(_, s, arrays_to_local, &words, a->array_local_all);
         if (!words || !sgx535_use_local_stride_in_range(4u * words)) {
             refuse(a, words ? "scratch stride" : "no array for scratch");
             return s;
@@ -1065,6 +1394,13 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
     }
     NIR_PASS(_, s, nir_shader_tex_pass, least_level, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_lower_tex, &tex);
+    struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+    if (!ranges) {
+        ralloc_free(s);
+        return NULL;
+    }
+    NIR_PASS(_, s, nir_shader_tex_pass, sampler_selects, nir_metadata_control_flow, ranges);
+    _mesa_hash_table_destroy(ranges, NULL);
     NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_sincos, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
     NIR_PASS(_, s, nir_lower_load_const_to_scalar);
@@ -1072,6 +1408,15 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
     optimize(s, preserve_loops);
     if (a->code_motion) {
         NIR_PASS(_, s, nir_opt_gcm, true);
+        optimize(s, preserve_loops);
+    }
+    if (a->guards_into_loops) {
+        bool moved = false;
+        NIR_PASS(moved, s, guards_into_loops);
+        if (!moved) { /* no form of its own: retry() keeps the one before, with its reason */
+            a->failed = true;
+            return s;
+        }
         optimize(s, preserve_loops);
     }
     if (a->out->memory_words) {
@@ -1087,12 +1432,21 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
              NULL);
     if (outside)
         optimize(s, preserve_loops);
-    /* Integer reads always become selects, as the copy holds raw bits. After optimize(), once the
-     * constants of the unrolled loops have folded. The offsets are dwords. */
+    /* After optimize(), once the constants of the unrolled loops have folded. The offsets are
+     * dwords. */
     if (has_indexed_uniform(s)) {
-        bool selects = false;
-        NIR_PASS(selects, s, uniform_selects, a->uniform_selects ? READS_ALL : READS_PAIRS, false,
-                 NULL);
+        bool same = false, selects = false;
+        /* An unrolled loop leaves phis whose sources are one constant. An index made of them is
+         * the same in every pixel, or a constant. */
+        NIR_PASS(same, s, nir_opt_remove_phis);
+        if (same)
+            optimize(s, preserve_loops);
+        NIR_PASS(selects, s, uniform_selects,
+                 a->uniform_selects   ? READS_ALL
+                 : a->integer_selects ? READS_PAIRS
+                 : a->few_selects     ? READS_FEW
+                                      : READS_FEW_UNIFORM,
+                 false, NULL);
         if (selects)
             optimize(s, preserve_loops);
     }
@@ -1109,8 +1463,21 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
     /* after an optimize(), which shows the ranges, and before the one that lowers the cut */
     NIR_PASS(_, s, nir_shader_intrinsics_pass, cut_depth, nir_metadata_control_flow, NULL);
     NIR_PASS(_, s, nir_shader_alu_pass, mark_finite_compares, nir_metadata_all, NULL);
+    /* A loop's analysis needs its integers, and the later passes keep the loops. */
+    nir_foreach_function_impl(impl, s)
+    {
+        nir_metadata_require(impl, nir_metadata_loop_analysis, s->options->force_indirect_unrolling,
+                             (int)s->options->force_indirect_unrolling_sampler);
+        note_bounds(a, impl);
+        nir_metadata_require(impl, nir_metadata_divergence);
+        a->out->leaves_early = exits_on_computed(impl);
+    }
     NIR_PASS(_, s, nir_lower_int_to_float);
     optimize(s, preserve_loops);
+    bool cut = false;
+    NIR_PASS(cut, s, nir_shader_alu_pass, truncations, nir_metadata_control_flow, NULL);
+    if (cut)
+        optimize(s, preserve_loops);
     flatten_per_pixel_reads(s, preserve_loops);
     /* Fuses a product that is only added into an FMAD, precise adds excepted. The USSE's FMAD
      * rounds the product before the add, so only the sign of a zero sum can change
@@ -1123,6 +1490,7 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
         NIR_PASS(_, s, nir_opt_copy_prop);
         NIR_PASS(_, s, nir_opt_dce);
     } while (fused);
+    NIR_PASS(_, s, nir_shader_alu_pass, logic_to_select, nir_metadata_control_flow, NULL);
     if (a->array_selects)
         NIR_PASS(_, s, compare_per_select);
     /* Booleans become floats once, after the control-flow and algebraic passes, which add 1-bit
@@ -1259,6 +1627,33 @@ static struct ref alu_src(struct adapter *a, nir_alu_instr *alu, unsigned i)
     return get(a, alu->src[i].src.ssa, alu->src[i].swizzle[0]);
 }
 
+/* Whether a texture, a compare or a vector, of an output for one, reads D: none of them takes a
+ * modifier for free. */
+static bool read_plain(const nir_def *d)
+{
+    nir_foreach_use(src, d)
+    {
+        const nir_instr *user = nir_src_use_instr(src);
+        if (user->type == nir_instr_type_tex)
+            return true;
+        if (user->type != nir_instr_type_alu)
+            continue;
+        switch (nir_instr_as_alu(user)->op) {
+        case nir_op_slt:
+        case nir_op_sge:
+        case nir_op_seq:
+        case nir_op_sne:
+        case nir_op_vec2:
+        case nir_op_vec3:
+        case nir_op_vec4:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
 static bool alu(struct adapter *a, nir_alu_instr *alu)
 {
     static const nir_op from[] = {
@@ -1293,6 +1688,24 @@ static bool alu(struct adapter *a, nir_alu_instr *alu)
         r = alu_src(a, alu, 0);
         set(a, d, 0, r.v, SGX535_USE_ABS);
         return !a->failed;
+    /* Of one instruction, which leaves no sum for a pass to regroup: ceil(x) is -0 - floor(-x),
+     * floor(x) its negative at -x, which one move makes for all reads where read_plain finds one
+     * (docs/internals/compiler/fragment.md#integer-arithmetic). */
+    case nir_op_ffloor:
+    case nir_op_fceil: {
+        const uint8_t negate = alu->op == nir_op_fceil ? SGX535_USE_NEG : 0;
+        r = alu_src(a, alu, 0);
+        r.v = emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_FRACT,
+                                                     .src = {r.v},
+                                                     .mod = {(uint8_t)(r.mod ^ negate)},
+                                                     .imm = 1});
+        if (!negate && read_plain(d))
+            return bind(a, d, 0,
+                        (struct sgx535_fs_instruction){
+                            .op = SGX535_FS_MOV, .src = {r.v}, .mod = {SGX535_USE_NEG}});
+        set(a, d, 0, r.v, negate ^ SGX535_USE_NEG);
+        return !a->failed;
+    }
     default:
         break;
     }
@@ -1522,6 +1935,44 @@ void sgx535_fs_nir_fold(nir_shader *s, const struct sgx535_fs_fold *fold, const 
     }
 }
 
+/* The COUNT dwords from FIRST are read from the draw's copy as KIND (uniform_kind). It holds one
+ * value of a dword, so another kind of read of it there is refused. */
+static bool copied(struct adapter *a, unsigned first, unsigned count, uint8_t kind)
+{
+    BITSET_WORD *const of[] = {a->floats, a->out->cb_int, a->out->cb_bool};
+    if (a->out->memory_words + first + count > SGX535_FS_UNIFORM_DWORDS)
+        return refuse(a, "uniform words");
+    for (unsigned w = first; w < first + count; w++) {
+        for (unsigned k = 0; k < ARRAY_SIZE(of); k++)
+            if (k != kind && BITSET_TEST(of[k], w))
+                return refuse(a, "indexed uniform of two types");
+        BITSET_SET(of[kind], w);
+    }
+    a->out->cb_integers |= kind != 0;
+    a->out->cb_words = MAX2(a->out->cb_words, first + count);
+    return true;
+}
+void sgx535_fs_nir_integers(const struct sgx535_fs_nir *p, const void *cb0, void *copy)
+{
+    unsigned w;
+    if (!p->cb_integers)
+        return;
+    BITSET_FOREACH_SET(w, p->cb_int, p->cb_words)
+    {
+        int32_t i;
+        memcpy(&i, (const uint8_t *)cb0 + 4u * w, 4);
+        const float f = (float)i;
+        memcpy((uint8_t *)copy + 4u * w, &f, 4);
+    }
+    BITSET_FOREACH_SET(w, p->cb_bool, p->cb_words)
+    {
+        uint32_t u;
+        memcpy(&u, (const uint8_t *)cb0 + 4u * w, 4);
+        const float f = u ? 1.0f : 0.0f;
+        memcpy((uint8_t *)copy + 4u * w, &f, 4);
+    }
+}
+
 /* An indexed read of the constant buffer as a FETCH of the draw's copy, behind the program's array
  * words. sgx535_fs_from_nir retries the "indexed uniform" refusals by that name. */
 static bool uniform_fetch(struct adapter *a, nir_intrinsic_instr *in)
@@ -1529,15 +1980,14 @@ static bool uniform_fetch(struct adapter *a, nir_intrinsic_instr *in)
     const uint64_t base = (uint64_t)nir_intrinsic_base(in), range = nir_intrinsic_range(in);
     if (in->def.bit_size != 32)
         return refuse(a, "not 32-bit");
-    if (uniform_kind(in))
-        return refuse(a, "indexed uniform: integer");
-    if (a->varying_flow)
+    if (a->varying_flow && (!a->pixel_fetch || a->outer_guard))
         return refuse(a, "indexed uniform in a per-pixel loop");
     if (range < in->def.num_components)
         return refuse(a, "indexed uniform range");
     if (base + range > SGX535_FS_UNIFORM_DWORDS)
-        return refuse(a, "uniform dword beyond 4095");
-    a->out->cb_words = MAX2(a->out->cb_words, (uint32_t)(base + range));
+        return refuse(a, "uniform words");
+    if (!copied(a, (unsigned)base, (unsigned)range, uniform_kind(in)))
+        return false;
     return indexed_fetch(a, &in->def, get(a, in->src[0].ssa, 0),
                          a->out->memory_words + (unsigned)base,
                          (unsigned)range - MIN2((unsigned)range, in->def.num_components), false);
@@ -1567,14 +2017,16 @@ static void condition_word(void *data, const nir_intrinsic_instr *in)
                 BITSET_SET(words, first + c);
 }
 
-/* A budget that only counts the other SA words: every float uniform dword is read from the copy. */
+/* A budget that only counts the other SA words: every uniform dword that may move is read from the
+ * copy. */
 #define COUNTING (UINT32_MAX - 1u)
 
-/* Marks in SPILL the float uniform dwords that do not stay SA registers (sgx535_spill_plan). */
+/* Marks in SPILL the uniform dwords that do not stay SA registers (sgx535_spill_plan). Those read
+ * as two types stay, as the copy holds one value of a dword. */
 static bool plan_spill(struct adapter *a, nir_function_impl *impl)
 {
     uint32_t *reads = calloc(SGX535_FS_UNIFORM_DWORDS, sizeof(*reads));
-    BITSET_DECLARE(integer, SGX535_FS_UNIFORM_DWORDS) = {0};
+    BITSET_DECLARE(as[3], SGX535_FS_UNIFORM_DWORDS) = {{0}};
     BITSET_DECLARE(condition, SGX535_FS_UNIFORM_DWORDS) = {0};
     bool ok;
     if (!reads)
@@ -1588,6 +2040,13 @@ static bool plan_spill(struct adapter *a, nir_function_impl *impl)
         if (instr->type != nir_instr_type_intrinsic)
             continue;
         in = nir_instr_as_intrinsic(instr);
+        if (indexed_uniform(in)) {
+            for (unsigned c = 0; c < nir_intrinsic_range(in) &&
+                                 nir_intrinsic_base(in) + c < SGX535_FS_UNIFORM_DWORDS;
+                 c++)
+                BITSET_SET(as[uniform_kind(in)], nir_intrinsic_base(in) + c);
+            continue;
+        }
         if (!buffer_load(in, &first, &used))
             continue;
         for (unsigned c = 0; c < in->def.num_components && first + c < SGX535_FS_UNIFORM_DWORDS;
@@ -1595,12 +2054,12 @@ static bool plan_spill(struct adapter *a, nir_function_impl *impl)
             if (!(used >> c & 1u))
                 continue;
             reads[first + c]++;
-            if (uniform_kind(in))
-                BITSET_SET(integer, first + c);
+            BITSET_SET(as[uniform_kind(in)], first + c);
         }
     }
     for (unsigned w = 0; w < SGX535_FS_UNIFORM_DWORDS; w++)
-        if (BITSET_TEST(integer, w))
+        if (BITSET_TEST(as[0], w) + BITSET_TEST(as[1], w) + BITSET_TEST(as[2], w) > 1 ||
+            (!a->integer_spill && !BITSET_TEST(as[0], w)))
             reads[w] = 0;
     ok = sgx535_spill_plan(reads, condition, SGX535_FS_UNIFORM_DWORDS,
                            a->budget == COUNTING ? 0 : a->budget, a->spill);
@@ -1636,9 +2095,11 @@ static bool spill_in_condition(const struct adapter *a, nir_function_impl *impl)
     return sgx535_nir_condition_reads(impl, spill_seed, a);
 }
 
-/* Dword WORD of the draw's copy, behind the memory words, as component C of D. */
-static bool fetch_word(struct adapter *a, const nir_def *d, unsigned c, unsigned word)
+/* Dword WORD, read as KIND, of the draw's copy, behind the memory words, as component C of D. */
+static bool fetch_word(struct adapter *a, const nir_def *d, unsigned c, unsigned word, uint8_t kind)
 {
+    if (!copied(a, word, 1, kind))
+        return false;
     if (a->quad_group != word / 4u) {
         a->quad = emit(a, (struct sgx535_fs_instruction){
                               .op = SGX535_FS_FETCH,
@@ -1648,10 +2109,12 @@ static bool fetch_word(struct adapter *a, const nir_def *d, unsigned c, unsigned
         a->quad_group = word / 4u;
     }
     a->fetches = true;
-    a->out->cb_words = MAX2(a->out->cb_words, word + 1u);
     return bind(a, d, c,
-                (struct sgx535_fs_instruction){
-                    .op = SGX535_FS_FETCHC, .comp = (uint8_t)(word & 3u), .src = {a->quad}});
+                (struct sgx535_fs_instruction){.op = SGX535_FS_FETCHC,
+                                               .comp = (uint8_t)(word & 3u),
+                                               .src = {a->quad},
+                                               .index = (uint16_t)word,
+                                               .imm = kind});
 }
 
 static uint16_t phi_var(struct adapter *a, const nir_def *d, unsigned c)
@@ -1770,11 +2233,11 @@ static bool intrinsic(struct adapter *a, nir_intrinsic_instr *in)
             a->budget == UINT32_MAX ? UINT16_MAX : nir_def_components_read(d);
         for (unsigned c = 0; c < d->num_components; c++) {
             if (first + c >= SGX535_FS_UNIFORM_DWORDS)
-                return refuse(a, "uniform dword beyond 4095");
+                return refuse(a, "uniform words");
             if (!(used >> c & 1u))
                 continue;
             if (BITSET_TEST(a->spill, first + c))
-                fetch_word(a, d, c, first + c);
+                fetch_word(a, d, c, first + c, is_int);
             else
                 bind(a, d, c,
                      (struct sgx535_fs_instruction){
@@ -1895,7 +2358,7 @@ static void capped_exit(struct adapter *a, nir_loop *loop)
         nir_def *v = NULL;
         nir_foreach_block_in_cf_node(b, &loop->cf_node) nir_foreach_phi_src(src, phi)
         {
-            if (!v && src->pred == b)
+            if (!v && src->pred == b && !nir_src_is_undef(src->src))
                 v = at_loop_top(src->src.ssa, loop);
         }
         for (unsigned c = 0; c < phi->def.num_components && n < SGX535_FS_MAX_VARS; c++) {
@@ -2052,8 +2515,12 @@ static bool cf_list(struct adapter *a, struct exec_list *list)
                 return refuse(a, "loop with a per-pixel exit (not yet qualified on the device)");
             if (nir_loop_has_continue_construct(loop))
                 return refuse(a, "continue construct");
-            emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_LOOP,
-                                                   .imm = varying_loop(a, loop)});
+            uint16_t rounds = 0;
+            for (unsigned k = 0; k < a->bounds; k++)
+                if (a->bounded[k].loop == loop)
+                    rounds = a->bounded[k].rounds;
+            emit(a, (struct sgx535_fs_instruction){
+                        .op = SGX535_FS_LOOP, .index = rounds, .imm = varying_loop(a, loop)});
             if (!cf_list(a, &loop->body))
                 return false;
             emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_ENDLOOP});
@@ -2171,12 +2638,19 @@ static enum sgx535_fs_status adapt(const nir_shader *source, struct sgx535_fs_ni
     struct adapter a = {.out = out,
                         .array_selects = selects & ARRAY_SELECTS,
                         .uniform_selects = selects & UNIFORM_SELECTS,
+                        .integer_selects = selects & INTEGER_SELECTS,
+                        .few_selects = selects & FEW_SELECTS,
+                        .integer_spill = selects & INTEGER_SPILL,
                         .array_local = selects & ARRAY_LOCAL,
+                        .array_local_all = selects & ARRAY_LOCAL_ALL,
                         .outer_retry = selects & OUTER_GUARD,
                         .bounded_loops = selects & BOUNDED_LOOPS,
+                        .keep_loops = selects & KEEP_LOOPS,
                         .fetch_invalid = selects & (FETCH_INVALID | SURVEY),
                         .survey = selects & SURVEY,
                         .code_motion = selects & CODE_MOTION,
+                        .pixel_fetch = selects & PIXEL_FETCH,
+                        .guards_into_loops = selects & GUARDS_INTO_LOOPS,
                         .budget = budget};
     nir_shader *s;
     nir_function_impl *impl;
@@ -2206,6 +2680,8 @@ static enum sgx535_fs_status adapt(const nir_shader *source, struct sgx535_fs_ni
     }
     if (!a.outer_guard)
         close_loops(impl, &impl->body);
+    /* Per-pixel flow runs every instruction in the invalid pixels, whatever its fetches decide. */
+    a.fetch_invalid |= a.pixel_fetch && a.varying_flow && !a.outer_guard;
     if (budget != UINT32_MAX) {
         if (!plan_spill(&a, impl)) {
             refuse(&a, "memory");
@@ -2244,21 +2720,32 @@ static enum sgx535_fs_status adapt(const nir_shader *source, struct sgx535_fs_ni
     return SGX535_FS_OK;
 }
 
+/* What a trial of a program tells. */
+struct outcome {
+    const char *reason; /* a refusal's */
+    uint32_t constants; /* the SA words its body took */
+    uint32_t price;     /* the program's */
+    uint64_t round;     /* the price of a round of its loops */
+};
 /* Compiles IR with the program's own key, its temporaries in registers only or SPILLED where they do
- * not fit: the status, a refusal's reason, and the SA words the body took. */
-static enum sgx535_fs_status trial(const struct sgx535_fs_nir *ir, bool spilled,
-                                   const char **reason, uint32_t *constants)
+ * not fit. PRICED: as a draw compiles it that does the work on uniforms itself, for the prices. */
+static enum sgx535_fs_status trial(const struct sgx535_fs_nir *ir, bool spilled, bool priced,
+                                   struct outcome *o)
 {
     struct sgx535_fs_program *program = malloc(sizeof(*program));
+    struct sgx535_fs_key key = ir->key;
     enum sgx535_fs_status status;
-    if (!program) {
-        *reason = "memory";
+    key.compute = priced;
+    *o = (struct outcome){.reason = "memory"};
+    if (!program)
         return SGX535_FS_ERR_LIMIT;
-    }
-    status = (spilled ? sgx535_fs_compile : sgx535_fs_compile_registers)(ir->ir, ir->count,
-                                                                         &ir->key, program);
-    *reason = program->reason;
-    *constants = program->constant_count;
+    status = (spilled ? sgx535_fs_compile : sgx535_fs_compile_registers)(ir->ir, ir->count, &key,
+                                                                         program);
+    *o = (struct outcome){program->reason, program->constant_count, program->price, 0};
+    for (uint32_t k = 1; status == SGX535_FS_OK && k < program->constant_count; k++)
+        if (program->constant[k].kind == SGX535_FS_CONSTANT_LOOP_CAP)
+            o->round = sgx535_loop_pixel_price(program->constant[k].value & 0xffffu,
+                                               program->constant[k].value >> 16);
     free(program);
     return status;
 }
@@ -2273,35 +2760,69 @@ static bool per_pixel_flow(const struct sgx535_fs_nir *ir)
 
 static bool compiles(const struct sgx535_fs_nir *ir, bool spilled)
 {
-    const char *reason;
-    uint32_t constants;
-    return trial(ir, spilled, &reason, &constants) == SGX535_FS_OK;
+    struct outcome o;
+    return trial(ir, spilled, false, &o) == SGX535_FS_OK;
 }
 
-/* Whether sgx535_fs_varying_flow refuses IR; false without memory. */
-static bool flow_refused(const struct sgx535_fs_nir *ir)
+/* The SA words that IR takes where a draw wants RESERVED more of them free, UINT32_MAX when it does
+ * not compile. */
+static uint32_t words_beside(struct sgx535_fs_nir *ir, uint32_t reserved)
 {
-    struct sgx535_fs_program *program = malloc(sizeof(*program));
-    bool refused;
-    if (!program)
-        return false;
-    refused = sgx535_fs_varying_flow(ir->ir, ir->count, program) != SGX535_FS_OK;
-    free(program);
-    return refused;
+    struct outcome o;
+    ir->key.reserved = (uint8_t)MIN2(reserved, SGX535_FS_BODY_CONSTANTS);
+    const bool ok = trial(ir, true, false, &o) == SGX535_FS_OK;
+    ir->key.reserved = 0;
+    return ok ? o.constants : UINT32_MAX;
+}
+
+/* Whether IR compiles and leaves RESERVED words free. */
+static bool leaves_room(struct sgx535_fs_nir *ir, uint32_t reserved)
+{
+    const uint32_t words = words_beside(ir, reserved),
+                   room = SGX535_FS_BODY_CONSTANTS - MIN2(reserved, SGX535_FS_BODY_CONSTANTS);
+    return words <= (reserved ? room : UINT32_MAX - 1u);
+}
+
+/* SOURCE adapted under SELECTS into a program of its own, which the caller frees. NULL without
+ * memory for it, and STATUS is no success then. */
+static struct sgx535_fs_nir *form(const nir_shader *source, unsigned selects,
+                                  enum sgx535_fs_status *status)
+{
+    struct sgx535_fs_nir *ir = malloc(sizeof(*ir));
+    *status = ir ? adapt(source, ir, selects, UINT32_MAX) : SGX535_FS_ERR_LIMIT;
+    return ir;
+}
+
+/* Whether a form of price STRAIGHT without per-pixel loops beats LOOPS, the form with them, whose
+ * price is ROUNDS. A price tells the time (measured on GMA 500 and GMA 600) of a pixel that stays
+ * to every bound. Of a loop that is left by its counter the pixels run a share between none and all
+ * of the rounds; two thirds of the price stand for it. One that is left on what its rounds compute
+ * is usually left early, so there the form without loops has to cost no more than a quarter
+ * (docs/internals/compiler/fragment.md#unrolling-a-per-pixel-loop). */
+static bool straight_pays(uint32_t straight, const struct sgx535_fs_nir *loops, uint32_t rounds)
+{
+    return loops->leaves_early ? 4u * (uint64_t)straight <= rounds
+                               : 3u * (uint64_t)straight < 2u * (uint64_t)rounds;
 }
 
 /* The program with its per-pixel loops unrolled to their static bound, taken only when no per-pixel
- * flow is left and it compiles. No loop cap stops it, so its draws charge the whole program per
- * pixel (docs/internals/compiler/fragment.md#unrolling-a-refused-per-pixel-loop). */
+ * flow is left and it compiles. Beside a program whose loops compile it is taken when it needs no
+ * spill and pays (straight_pays). No loop cap stops it, so its draws charge the whole program for
+ * each pixel (docs/internals/compiler/fragment.md#unrolling-a-per-pixel-loop). */
 static enum sgx535_fs_status bounded_choice(const nir_shader *source, unsigned *selects,
                                             struct sgx535_fs_nir *out, enum sgx535_fs_status status)
 {
-    struct sgx535_fs_nir *flat = malloc(sizeof(*flat));
+    /* The unrolled form of a read takes every sampler's form, per-pixel flow the unit's own alone;
+     * and it may spill, which per-pixel flow cannot. */
+    struct outcome straight, rounds;
+    const bool loops = status == SGX535_FS_OK && !out->sampler_mask &&
+                       trial(out, false, true, &rounds) == SGX535_FS_OK;
     const unsigned bounded = (*selects & ~(unsigned)OUTER_GUARD) | BOUNDED_LOOPS;
-    if (!flat)
-        return status;
-    if (adapt(source, flat, bounded, UINT32_MAX) == SGX535_FS_OK && !per_pixel_flow(flat) &&
-        compiles(flat, true)) {
+    enum sgx535_fs_status got;
+    struct sgx535_fs_nir *flat = form(source, bounded, &got);
+    if (got == SGX535_FS_OK && !per_pixel_flow(flat) &&
+        trial(flat, !loops, true, &straight) == SGX535_FS_OK &&
+        (!loops || straight_pays(straight.price, out, rounds.price))) {
         *out = *flat;
         *selects = bounded;
         status = SGX535_FS_OK;
@@ -2311,8 +2832,8 @@ static enum sgx535_fs_status bounded_choice(const nir_shader *source, unsigned *
 }
 
 /* Whether the if-else trees ran out of phis, instructions or temporaries. A body that compiles only
- * by spilling to the local area (a LOCAL word without a local access in the IR) counts too: a
- * draw's key that makes it a quad program would refuse it. */
+ * by spilling to the local area (a LOCAL word without a local access in the IR) counts too: each
+ * value there costs a store and a load, which the forms without the trees may not need. */
 static bool arrays_exhausted(struct sgx535_fs_nir *out, enum sgx535_fs_status status)
 {
     struct sgx535_fs_program *program;
@@ -2333,9 +2854,10 @@ static bool arrays_exhausted(struct sgx535_fs_nir *out, enum sgx535_fs_status st
     return exhausted;
 }
 
-/* Whether the uniform dwords alone take half of SA. With fewer, the literals and texture words are
- * what overflows, and reading uniforms from the draw's copy would not help. */
-static bool uniforms_fill(const struct sgx535_fs_nir *ir)
+/* Whether the uniform dwords alone take half of SA, less what a draw wants RESERVED. With fewer, the
+ * literals and texture words are what overflows, and reading uniforms from the draw's copy would not
+ * help. */
+static bool uniforms_fill(const struct sgx535_fs_nir *ir, uint32_t reserved)
 {
     BITSET_DECLARE(seen, SGX535_FS_UNIFORM_DWORDS) = {0};
     unsigned n = 0;
@@ -2344,7 +2866,7 @@ static bool uniforms_fill(const struct sgx535_fs_nir *ir)
             BITSET_SET(seen, ir->ir[i].index);
             n++;
         }
-    return n >= SGX535_FS_MAX_CONSTANTS / 2u;
+    return n + reserved >= SGX535_FS_MAX_CONSTANTS / 2u;
 }
 
 /* The refusals FETCH_INVALID answers. */
@@ -2355,41 +2877,67 @@ static bool fetch_invalid_reason(const char *reason)
                       !strcmp(reason, "constant buffer word in a branch condition"));
 }
 
-/* A program whose constants do not fit SA beside the epilogue's words, adapted again with float
- * uniform dwords read from the draw's copy: first all of them, to count the other SA words, then all
- * but those that fit beside these and the epilogue's
+/* Whether IR reads an int or a bool uniform from an SA word. */
+static bool register_integers(const struct sgx535_fs_nir *ir)
+{
+    for (uint32_t i = 0; i < ir->count; i++)
+        if (ir->ir[i].op == SGX535_FS_UNIFORM && ir->ir[i].comp)
+            return true;
+    return false;
+}
+
+/* A program whose constants do not fit SA beside the epilogue's words, adapted again with
+ * uniform dwords read from the draw's copy: first all of them, to count the other SA words, then
+ * all but those that fit beside these and the epilogue's
  * (docs/internals/compiler/fragment.md#bodies-with-too-many-uniforms). When the backend refuses the
  * count itself, no dword is kept, since a draw's own key may still compile that. A program that fits
  * without the epilogue's words stays as it is when the other form does not compile, but for a refusal
- * that first_form answers with FETCH_INVALID. SPILLED: the trials' temporaries (trial). */
+ * that first_form answers with FETCH_INVALID. Integer and bool dwords move only when the floats alone
+ * do not do; where they make the program too long, the form without stays, which the backend refuses
+ * but may take with a draw's values (sgx535_fs_nir_fold). SPILLED: the trials' temporaries and
+ * literals (trial). RESERVED words more stay free for a draw's texture forms. */
 static enum sgx535_fs_status spill(const nir_shader *source, unsigned selects, bool spilled,
-                                   struct sgx535_fs_nir *out)
+                                   uint32_t reserved, struct sgx535_fs_nir *out)
 {
-    enum { ROOM = SGX535_FS_MAX_CONSTANTS - (SGX535_FS_FEEDBACK1 + 1) };
-    const char *reason;
-    uint32_t others;
-    enum sgx535_fs_status status = trial(out, spilled, &reason, &others);
+    const uint32_t room = SGX535_FS_BODY_CONSTANTS - MIN2(reserved, SGX535_FS_BODY_CONSTANTS);
+    struct outcome o;
+    enum sgx535_fs_status status = trial(out, spilled, false, &o);
     const bool fits = status == SGX535_FS_OK;
-    if (fits ? others <= ROOM
-             : status != SGX535_FS_ERR_LIMIT || !reason || strcmp(reason, "constants"))
+    if (fits ? o.constants <= room
+             : status != SGX535_FS_ERR_LIMIT || !o.reason || strcmp(o.reason, "constants"))
         return SGX535_FS_OK;
-    status = adapt(source, out, selects, COUNTING);
-    if (status == SGX535_FS_OK) {
-        if (trial(out, spilled, &reason, &others) != SGX535_FS_OK)
-            others = ROOM;
-        status = adapt(source, out, selects, others < ROOM ? ROOM - others : 0);
+    struct sgx535_fs_nir *floats = NULL; /* the form with the floats alone moved */
+    for (unsigned form = selects;; form |= INTEGER_SPILL) {
+        status = adapt(source, out, form, COUNTING);
+        if (status == SGX535_FS_OK) {
+            if (trial(out, spilled, false, &o) != SGX535_FS_OK)
+                o.constants = room;
+            status = adapt(source, out, form, o.constants < room ? room - o.constants : 0);
+        }
+        if (status == SGX535_FS_ERR_UNSUPPORTED && !(selects & (FETCH_INVALID | ARRAY_LOCAL)) &&
+            fetch_invalid_reason(out->reason))
+            break;
+        if (status == SGX535_FS_OK && compiles(out, spilled))
+            break;
+        if (!spilled || form & INTEGER_SPILL || !register_integers(out)) {
+            if (fits)
+                status = adapt(source, out, selects, UINT32_MAX);
+            else if (status != SGX535_FS_OK && floats)
+                *out = *floats, status = SGX535_FS_OK;
+            break;
+        }
+        if (status == SGX535_FS_OK && (floats = malloc(sizeof(*floats))))
+            *floats = *out;
     }
-    if (status == SGX535_FS_ERR_UNSUPPORTED && !(selects & (FETCH_INVALID | ARRAY_LOCAL)) &&
-        fetch_invalid_reason(out->reason))
-        return status;
-    if (fits && (status != SGX535_FS_OK || !compiles(out, spilled)))
-        status = adapt(source, out, selects, UINT32_MAX);
+    free(floats);
     return status;
 }
 
-/* Only then can the scratch form's cost in the loop cap beat the trees'. */
-static bool array_written_in_loop(const nir_shader *source)
+/* Only then can a round of the scratch form be cheaper than one of the trees'. *ALL: whether there
+ * is such an array that ARRAY_LOCAL alone leaves. */
+static bool array_written_in_loop(const nir_shader *source, bool *all)
 {
+    bool written = false;
     nir_foreach_function_impl(impl, source) nir_foreach_block(block, impl)
     {
         if (!enclosing_loop(&block->cf_node))
@@ -2402,59 +2950,31 @@ static bool array_written_in_loop(const nir_shader *source)
                 continue;
             var = nir_deref_instr_get_variable(
                 nir_src_as_deref(nir_instr_as_intrinsic(instr)->src[0]));
-            if (var && var->data.mode == nir_var_function_temp && glsl_type_is_array(var->type))
-                return true;
+            if (!var || var->data.mode != nir_var_function_temp || !indexable(var->type))
+                continue;
+            written = true;
+            *all |= !indexable_f32(var->type);
         }
     }
-    return false;
+    return written;
 }
 
-/* Whether IR compiles with the program's own key; *LOOP is the loop cap's instruction count. */
-static bool compiled_cost(const struct sgx535_fs_nir *ir, uint32_t *loop)
-{
-    struct sgx535_fs_program *program = malloc(sizeof(*program));
-    bool ok;
-    if (!program)
-        return false;
-    ok = sgx535_fs_compile(ir->ir, ir->count, &ir->key, program) == SGX535_FS_OK;
-    *loop = 0;
-    for (uint32_t k = 1; ok && k < program->constant_count; k++)
-        if (program->constant[k].kind == SGX535_FS_CONSTANT_LOOP_CAP)
-            *loop = program->constant[k].value;
-    free(program);
-    return ok;
-}
-
-/* Whether some draw may run IR as a quad program. An implicit-LOD or biased read keeps .skipinv
- * only where the sampler's form leaves it direct, which the adapter does not know. One at an
- * explicit LOD loses it only on a chain whose level USE chooses, and that draw is refused. A quad
- * program takes no local access (docs/internals/compiler/fragment.md#local-memory). */
-static bool quad_texture(const struct sgx535_fs_nir *ir)
-{
-    for (const struct sgx535_fs_instruction *in = ir->ir; in < ir->ir + ir->count; in++)
-        if (in->op == SGX535_FS_DDX || in->op == SGX535_FS_DDY ||
-            (in->op == SGX535_FS_TEX && in->comp != SGX535_FS_TEX_LOD))
-            return true;
-    return false;
-}
-
-/* The same source with its F32 arrays in scratch replaces the trees' form when only it compiles or
- * its loops hold fewer instructions, which the loop cap divides the budget by
+/* The same source with the arrays that LOCAL says in scratch replaces OUT when only it compiles or
+ * a round of its loops costs less
  * (docs/internals/compiler/fragment.md#arrays-in-scratch-memory). */
 static enum sgx535_fs_status scratch_choice(const nir_shader *source, unsigned selects,
+                                            unsigned local, uint32_t reserved,
                                             struct sgx535_fs_nir *out, enum sgx535_fs_status status)
 {
-    struct sgx535_fs_nir *scratch = malloc(sizeof(*scratch));
-    uint32_t trees_loop = 0, scratch_loop = 0;
+    struct outcome trees, memory;
     enum sgx535_fs_status other;
-    if (!scratch)
-        return status;
-    selects = (selects & ~(unsigned)ARRAY_SELECTS) | ARRAY_LOCAL;
-    other = adapt(source, scratch, selects, UINT32_MAX);
-    if (other == SGX535_FS_OK && uniforms_fill(scratch))
-        other = spill(source, selects, true, scratch);
-    if (other == SGX535_FS_OK && !quad_texture(scratch) && compiled_cost(scratch, &scratch_loop) &&
-        (status != SGX535_FS_OK || !compiled_cost(out, &trees_loop) || scratch_loop < trees_loop)) {
+    selects = (selects & ~(unsigned)ARRAY_SELECTS) | local;
+    struct sgx535_fs_nir *scratch = form(source, selects, &other);
+    if (other == SGX535_FS_OK && uniforms_fill(scratch, reserved))
+        other = spill(source, selects, true, reserved, scratch);
+    if (other == SGX535_FS_OK && trial(scratch, true, true, &memory) == SGX535_FS_OK &&
+        (status != SGX535_FS_OK || trial(out, true, true, &trees) != SGX535_FS_OK ||
+         memory.round < trees.round)) {
         *out = *scratch;
         status = SGX535_FS_OK;
     }
@@ -2468,17 +2988,12 @@ enum retry_accept { RETRY_COMPILES, RETRY_ARRAYS_FIT, RETRY_GUARD_TRIES };
 static bool retry(const nir_shader *source, unsigned selects, enum retry_accept accept,
                   struct sgx535_fs_nir *out, enum sgx535_fs_status *status)
 {
-    struct sgx535_fs_nir *again = malloc(sizeof(*again));
-    const char *reason;
-    uint32_t constants;
-    if (!again)
-        return false;
-    const enum sgx535_fs_status got = adapt(source, again, selects, UINT32_MAX);
+    enum sgx535_fs_status got;
+    struct sgx535_fs_nir *again = form(source, selects, &got);
     const bool take =
         got == SGX535_FS_OK &&
         (accept == RETRY_COMPILES ||
-         (accept == RETRY_ARRAYS_FIT ? !arrays_exhausted(again, got)
-                                     : trial(again, true, &reason, &constants) == SGX535_FS_OK));
+         (accept == RETRY_ARRAYS_FIT ? !arrays_exhausted(again, got) : compiles(again, true)));
     if (take) {
         *out = *again;
         *status = got;
@@ -2487,94 +3002,192 @@ static bool retry(const nir_shader *source, unsigned selects, enum retry_accept 
     return take;
 }
 
-/* The program in the first form that adapts, *CHOSEN its lowerings; UNIFORM_SELECTS only where ARRAYS
- * allows it. SPILLED as in spill(). */
-static enum sgx535_fs_status first_form(const nir_shader *source, bool arrays, bool spilled,
-                                        unsigned *chosen, struct sgx535_fs_nir *out)
+/* The program under OTHER in place of SELECTS, with the uniform dwords moved that do not fit beside
+ * its other words: OUT, SELECTS and STATUS change only when it compiles and takes fewer SA words
+ * where RESERVED are wanted, or OUT does not compile. */
+static void roomier(const nir_shader *source, unsigned other, unsigned *selects, uint32_t reserved,
+                    struct sgx535_fs_nir *out, enum sgx535_fs_status *status)
+{
+    enum sgx535_fs_status got;
+    struct sgx535_fs_nir *again = form(source, other, &got);
+    if (got == SGX535_FS_OK)
+        got = spill(source, other, true, reserved, again);
+    if (got == SGX535_FS_OK &&
+        words_beside(again, reserved) <
+            (*status == SGX535_FS_OK ? words_beside(out, reserved) : UINT32_MAX)) {
+        *out = *again;
+        *status = got;
+        *selects = other;
+    }
+    free(again);
+}
+
+static bool has_loop(const nir_shader *source)
+{
+    nir_foreach_function_impl(impl, source) nir_foreach_block(block, impl)
+    {
+        if (enclosing_loop(&block->cf_node))
+            return true;
+    }
+    return false;
+}
+
+/* The program in the first form that adapts, *CHOSEN its lowerings; the selects of indexed uniforms
+ * that a fetch cannot serve only where ARRAYS allows them, PIXEL_FETCH only where it does not,
+ * OUTER_GUARD only with GUARD. SPILLED and RESERVED as in spill(). */
+static enum sgx535_fs_status first_form(const nir_shader *source, bool arrays, bool guard,
+                                        bool spilled, uint32_t reserved, unsigned *chosen,
+                                        struct sgx535_fs_nir *out)
 {
     enum sgx535_fs_status status;
-    unsigned selects = 0;
+    const unsigned first = arrays ? 0 : PIXEL_FETCH;
+    unsigned selects = first;
     status = adapt(source, out, selects, UINT32_MAX);
-    /* An indexed uniform the fetch cannot serve becomes selects over its array. */
+    /* An indexed uniform the fetch cannot serve becomes selects over its array, the integer ones
+     * first, and of these the short: the others keep their fetches beside them. */
+    if (arrays && status == SGX535_FS_ERR_UNSUPPORTED &&
+        !strncmp(out->reason, "indexed uniform", 15) &&
+        retry(source, FEW_SELECTS, RETRY_COMPILES, out, &status))
+        selects = FEW_SELECTS;
+    if (arrays && status == SGX535_FS_ERR_UNSUPPORTED &&
+        !strncmp(out->reason, "indexed uniform", 15) &&
+        retry(source, INTEGER_SELECTS, RETRY_COMPILES, out, &status))
+        selects = INTEGER_SELECTS;
     if (arrays && status == SGX535_FS_ERR_UNSUPPORTED &&
         !strncmp(out->reason, "indexed uniform", 15) &&
         retry(source, UNIFORM_SELECTS, RETRY_COMPILES, out, &status))
         selects = UNIFORM_SELECTS;
     /* Selects that do not fit either: the fetch runs in the invalid pixels too. */
     if (status == SGX535_FS_ERR_UNSUPPORTED && fetch_invalid_reason(out->reason) &&
-        retry(source, FETCH_INVALID, RETRY_COMPILES, out, &status))
-        selects = FETCH_INVALID;
+        retry(source, first | FETCH_INVALID, RETRY_COMPILES, out, &status))
+        selects = first | FETCH_INVALID;
     if (status == SGX535_FS_ERR_UNSUPPORTED &&
         !strcmp(out->reason, "indexed uniform in a branch condition") &&
-        retry(source, CODE_MOTION, RETRY_COMPILES, out, &status))
-        selects = CODE_MOTION;
+        retry(source, first | CODE_MOTION, RETRY_COMPILES, out, &status))
+        selects = first | CODE_MOTION;
     if (has_indirect_array(source) && arrays_exhausted(out, status) &&
         retry(source, selects | ARRAY_SELECTS, RETRY_ARRAYS_FIT, out, &status))
         selects |= ARRAY_SELECTS;
     /* A program the ordinary lowering takes, with flattened reads, keeps that form. */
-    if (status == SGX535_FS_ERR_UNSUPPORTED &&
+    if (guard && status == SGX535_FS_ERR_UNSUPPORTED &&
         !strcmp(out->reason, "per-pixel branch (not yet qualified on the device)") &&
         retry(source, selects | OUTER_GUARD, RETRY_GUARD_TRIES, out, &status))
         selects |= OUTER_GUARD;
-    /* The unrolled form of a read takes every sampler's form, per-pixel flow the unit's own
-     * alone. */
-    if (status == SGX535_FS_OK ? per_pixel_flow(out) && (out->sampler_mask || flow_refused(out))
-                               : strstr(out->reason, "per-pixel") != NULL)
+    if (status == SGX535_FS_OK ? per_pixel_flow(out)
+                               : strstr(out->reason, "per-pixel") ||
+                                     !strcmp(out->reason, "indexed uniform in a branch condition"))
         status = bounded_choice(source, &selects, out, status);
-    if (status == SGX535_FS_OK && uniforms_fill(out)) {
+    if ((status != SGX535_FS_OK || (per_pixel_flow(out) && !compiles(out, false))) &&
+        retry(source, selects | GUARDS_INTO_LOOPS, RETRY_GUARD_TRIES, out, &status))
+        selects |= GUARDS_INTO_LOOPS;
+    if (status == SGX535_FS_OK && uniforms_fill(out, reserved)) {
         /* without the selects there is no other form to try before the search */
-        spilled |= arrays && !(selects & UNIFORM_SELECTS);
-        status = spill(source, selects, spilled, out);
+        spilled |= arrays && !(selects & (UNIFORM_SELECTS | INTEGER_SELECTS));
+        status = spill(source, selects, spilled, reserved, out);
         /* a branch condition's dwords past the registers: fetched in the invalid pixels too */
         if (status == SGX535_FS_ERR_UNSUPPORTED && fetch_invalid_reason(out->reason)) {
             selects |= FETCH_INVALID;
             status = adapt(source, out, selects, UINT32_MAX);
             if (status == SGX535_FS_OK)
-                status = spill(source, selects, spilled, out);
+                status = spill(source, selects, spilled, reserved, out);
         }
     }
     *chosen = selects;
     return status;
 }
 
+/* Whether FETCHED, with fetches in its per-pixel loops, costs a pixel less than OUT, a form without
+ * them. */
+static bool fetches_pay(const struct sgx535_fs_nir *out, bool spilled,
+                        const struct sgx535_fs_nir *fetched)
+{
+    struct outcome selects, fetches;
+    return per_pixel_flow(fetched) && trial(out, spilled, true, &selects) == SGX535_FS_OK &&
+           trial(fetched, false, true, &fetches) == SGX535_FS_OK &&
+           (per_pixel_flow(out) ? fetches.price < selects.price
+                                : !straight_pays(selects.price, fetched, fetches.price));
+}
+
 /* Selects over an array of uniforms hold all of it: a program they leave without registers or code
- * space takes the fetches in the invalid pixels, or its per-pixel loop unrolled, when it compiles
- * so. Both are tried without a search for spills first, as that search is a compile for each value
- * it moves. */
-static enum sgx535_fs_status fetch_choice(const nir_shader *source, unsigned *selects,
-                                          struct sgx535_fs_nir *out, enum sgx535_fs_status status)
+ * space takes the fetches, in the invalid pixels too or in its per-pixel loops, or its per-pixel
+ * loop unrolled, when it compiles so. One with per-pixel loops that compiles takes them where they
+ * cost less. Both are tried without a search for spills first, as that search is a compile for each
+ * value it moves. */
+static enum sgx535_fs_status fetch_choice(const nir_shader *source, bool guard, unsigned *selects,
+                                          uint32_t reserved, struct sgx535_fs_nir *out,
+                                          enum sgx535_fs_status status)
 {
     struct sgx535_fs_nir *fetched = malloc(sizeof(*fetched));
     for (unsigned spilled = 0; fetched && spilled < 2; spilled++) {
         unsigned chosen;
         if (spilled)
-            status = first_form(source, true, true, selects, out);
-        if (status == SGX535_FS_OK && compiles(out, spilled))
+            status = first_form(source, true, guard, true, reserved, selects, out);
+        const bool held = status == SGX535_FS_OK && compiles(out, spilled);
+        if (held && !per_pixel_flow(out) && !(*selects & BOUNDED_LOOPS))
             break;
-        if (first_form(source, false, spilled, &chosen, fetched) == SGX535_FS_OK &&
-            compiles(fetched, spilled)) {
+        if (first_form(source, false, guard, spilled, reserved, &chosen, fetched) == SGX535_FS_OK &&
+            (held ? fetches_pay(out, spilled, fetched) : compiles(fetched, spilled))) {
             *out = *fetched;
             *selects = chosen;
             status = SGX535_FS_OK;
             break;
         }
+        if (held)
+            break;
     }
     free(fetched);
     return status;
 }
 
-enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, struct sgx535_fs_nir *out)
+static enum sgx535_fs_status from_nir(const nir_shader *source, bool guard, uint32_t reserved,
+                                      struct sgx535_fs_nir *out)
 {
     enum sgx535_fs_status status;
     unsigned selects;
     if (!source || !out || source->info.stage != MESA_SHADER_FRAGMENT)
         return SGX535_FS_ERR_ARGUMENT;
-    status = first_form(source, true, false, &selects, out);
-    if (selects & UNIFORM_SELECTS)
-        status = fetch_choice(source, &selects, out, status);
-    if (has_indirect_array(source) && array_written_in_loop(source))
-        status = scratch_choice(source, selects, out, status);
+    status = first_form(source, true, guard, false, reserved, &selects, out);
+    if (selects & (UNIFORM_SELECTS | INTEGER_SELECTS | FEW_SELECTS) ||
+        (status != SGX535_FS_OK &&
+         (!strncmp(out->reason, "indexed uniform", 15) ||
+          (strstr(out->reason, "per-pixel") && has_indexed_uniform(source)))))
+        status = fetch_choice(source, guard, &selects, reserved, out, status);
+    /* The other way round: integers read from the draw's copy at an index keep every dword that
+     * lies among them and is read as another type, a structure's floats, in the registers. A
+     * program that does not compile so, or leaves too few words, takes the selects. */
+    if (status == SGX535_FS_OK && !(selects & (UNIFORM_SELECTS | INTEGER_SELECTS)) &&
+        out->cb_integers && !leaves_room(out, reserved))
+        roomier(source, selects | INTEGER_SELECTS, &selects, reserved, out, &status);
+    /* what an unrolled loop may have overrun, and no other form of its reads cured */
+    if (has_loop(source) && (status == SGX535_FS_OK ? !leaves_room(out, reserved)
+                                                    : !strcmp(out->reason, "instructions") ||
+                                                          !strcmp(out->reason, "phis")))
+        roomier(source, selects | KEEP_LOOPS, &selects, reserved, out, &status);
+    bool all = false;
+    if (has_indirect_array(source) && array_written_in_loop(source, &all)) {
+        status = scratch_choice(source, selects, ARRAY_LOCAL, reserved, out, status);
+        if (all)
+            status = scratch_choice(source, selects, ARRAY_LOCAL | ARRAY_LOCAL_ALL, reserved, out,
+                                    status);
+    }
+    out->folds_counts =
+        selects & (PIXEL_FETCH | GUARDS_INTO_LOOPS) && per_pixel_flow(out) && !out->leaves_early;
+    out->key.reserved = (uint8_t)MIN2(reserved, SGX535_FS_BODY_CONSTANTS);
     return status;
+}
+enum sgx535_fs_status sgx535_fs_from_nir_reserved(const nir_shader *source, uint32_t reserved,
+                                                  struct sgx535_fs_nir *out)
+{
+    return from_nir(source, true, reserved, out);
+}
+enum sgx535_fs_status sgx535_fs_from_nir(const nir_shader *source, struct sgx535_fs_nir *out)
+{
+    return from_nir(source, true, 0, out);
+}
+enum sgx535_fs_status sgx535_fs_from_nir_unguarded(const nir_shader *source, uint32_t reserved,
+                                                   struct sgx535_fs_nir *out)
+{
+    return from_nir(source, false, reserved, out);
 }
 
 uint32_t sgx535_fs_nir_fold_candidates(const nir_shader *source,
