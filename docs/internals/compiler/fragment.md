@@ -1851,12 +1851,21 @@ explicit-LOD sample. Biased reads, control-flow reads, unsupported forms
 and compiler resource fallback retain the original path. This bounded
 form does not claim fractional clamp support for other forms.
 
-Outside it the view starts at MIN_LOD's whole part:
+Outside it the view starts at a whole level (`words_min_lod`):
 
-- A fractional MIN_LOD under `NEAREST_MIPMAP_*` still floors where GL's
-  nearest rule takes the level above past a level's half.
-- A fractional MAX_LOD under linear mip filtering on other formats (U8,
-  U88, DXT, F16) still floors.
+- Under `NEAREST_MIPMAP_*` that is the level that GL reads at MIN_LOD, the
+  nearest one, a half rounded down (0.5: level 0; 0.75 and 1.5: level 1).
+  MIN_LOD's whole part counts where the level above it would leave a read with a
+  LOD of its own without a bias in the words (3.75: level 3 without a sampler
+  bias), and on a cube, whose words name level 0 and whose fraction USE has
+  ([`padded_min`](#the-level-of-a-power-of-two-cube)).
+- Under linear mip filtering, where GL blends two levels, it is MIN_LOD's whole
+  part.
+- Where MIN_LOD lies between 0.5 and 1 and nothing holds it, a LINEAR
+  magnification filter beside NEAREST stays in the words: level 0's nearest texel
+  is GL's at no LOD, and its blend is nearer to the one of levels 0 and 1.
+- A fractional MAX_LOD under linear mip filtering still floors: on the other
+  formats (U8, U88, DXT, F16), on a cube and on a volume.
 - Under `NEAREST_MIPMAP_*` the view ends at the level GL's nearest rule
   reaches for MAX_LOD (1.5: level 1; 1.6: level 2).
 
@@ -1926,7 +1935,8 @@ the border depth: the border colour's component that the swizzle reads channel 0
 from, one SA word. The value then holds the border's share, so its texc adds
 none.
 
-A nearest shadow read with a border remains a key error.
+A nearest shadow read with a border flags the coordinate outside as a colour read does, and there
+compares the border depth in place of the texel's: 14 instructions more on both axes, 10 on one.
 
 The integrated resource path is narrower than this library: see
 [surface and sampler ownership](../mesa/resources.md#surface-and-sampler-ownership).
@@ -1937,6 +1947,14 @@ emitter accepts those operands and returns decoded depth channels;
 nearest image filtering selects one tap's weight, while linear filtering
 weights all four.
 
+#### One level under two filters
+
+A 2D read of one level whose min and mag filters differ (`depth_levels` 1), of any format and
+wrap, is the bilinear read with GL's choice before it: the lambda of
+[a chain](#lod-and-level-selection), biased and clamped, sets a flag where the filter it takes is
+nearest, and the flag moves the place to that texel and its weights to 0. That is at most 40
+instructions more than the bilinear read. An implicit read inside control flow is refused.
+
 #### LOD and level selection
 
 Implicit derivatives or explicit LOD produce a view-relative lambda.
@@ -1946,25 +1964,43 @@ Implicit derivatives or explicit LOD produce a view-relative lambda.
 2. Sampler MIN/MAX_LOD and view-extent clamps follow.
 
 The texture unit reads max(LOD + bias, 0) levels above the first level that
-its words name, and MIN_LOD's whole part m moves that first level. An implicit
+its words name, and MIN_LOD, as a whole level m, moves that first level. An implicit
 LOD is then less by m, since the first level is smaller. An explicit one is
 not: such a read has state words of its own (`SGX535_FS_TEXTURE_EXPLICIT`),
 whose bias the draw lowers by m, so that the level is
 max(LOD + bias, m). A unit read in both ways takes both triples. The words have
 no bias below -3.875: a draw that needs one is refused, unless m leaves one
-level, which every LOD reads. From a MIN_LOD of 1 on every read is a minified
-one, so the words name the minification filter for both.
+level, which every LOD reads.
+
+GL magnifies up to a LOD of 0, or of 0.5 where a LINEAR magnification filter
+stands beside `NEAREST_MIPMAP_*`. A MIN_LOD above that leaves only the
+minification filter and a MAX_LOD up to it only the magnification filter, which
+the draw then takes for both (`clamped_filter`): the words have no fraction of a
+MIN_LOD, and a read under equal filters is the cheaper one. Such a read is refused
+where its words cannot hold what the clamps leave
+([which reads](../mesa/resources.md#lod-clamps-that-leave-one-of-two-filters)). Two
+reads keep the form of the two filters:
+
+- a mipmapped chain in rows whose MIN_LOD leaves the nearest one, but under
+  GL_CLAMP or CLAMP_TO_BORDER, and but for an sRGB one that reads one level of
+  its own rows: it stays with
+  the [resampled copy](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter)
+  (where both are described), which the texture unit reads at its own LOD or at the program's;
+- a volume with a side that is not a power of two, under a mip filter and a
+  MAX_LOD: USE clamps its LOD, and no other form takes a shader's bias.
+
+Clamps that leave one level of a chain in rows make a read of one level: the
+words and the `TEXSIZE` constants that USE filters with name that level.
 
 GLSL 1.20 fragment programs name a LOD only through `GL_ARB_shader_texture_lod` (the screen's
 `fragment_shader_texture_lod` cap). It is not offered, as a program with another way would lose
-draws: refused are a cube's and a shadow map's reads at a LOD beside derivatives, gradients of a
-rectangle texture, and the LOD of a cube whose side is no power of two.
-`MESA_EXTENSION_OVERRIDE=+GL_ARB_shader_texture_lod` turns it on for a test. Its reads with gradients
-of their own (`texture2DGradARB` and the like) become reads at the LOD that `nir_lower_tex` makes of
-the gradients and the texture's size, raised to −30 where it is less: gradients of zero would make
-it minus infinity. That costs one instruction for each read, and none where the gradients are the
-constant zero. A rectangle texture's are refused because the state tracker has divided its
-coordinates by the size, but not the gradients.
+draws: refused are gradients of a rectangle texture and the LOD of a cube whose side is no power of
+two. `MESA_EXTENSION_OVERRIDE=+GL_ARB_shader_texture_lod` turns it on for a test. Its reads with
+gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
+`nir_lower_tex` makes of the gradients and the texture's size, raised to −30 where it is less:
+gradients of zero would make it minus infinity. That costs one instruction for each read, and none
+where the gradients are the constant zero. A rectangle texture's are refused because the state
+tracker has divided its coordinates by the size, but not the gradients.
 
 An explicit LOD still takes object/unit bias. GL 2.1 magnification uses
 only the base level, with its 0.5 crossover for mag LINEAR and either
@@ -1976,10 +2012,12 @@ A shadow compare (GL table 3.27) on a chain passes per tap inside each level's
 read as the bilinear shadow read above (a nearest filter weights one tap), and a
 linear mip filter blends the two levels' results.
 
-A bordered depth chain is a shadow read's; an uncompared one is refused. The
-draw gives GL_CLAMP as a border only with LINEAR min and mag filters: with both
-NEAREST it is the edge's and no border, and with different ones the draw is
-refused.
+A bordered depth chain weights each level's taps by their inside flags; compared,
+each level's read holds the border's share, and uncompared, the levels blend the
+two weights beside the channels. GL_CLAMP is a border's under a linear filter
+only. With both filters NEAREST the draw gives it as the edge's. Where they
+differ, the nearest read's coordinate ends half a texel below the level's size,
+so 1 is the last texel.
 
 The chain uses at most eight nearest texture reads, independent of its level
 count; admission retains the shared instruction, TEMP and SA limits without
@@ -2054,31 +2092,49 @@ view.
 | `REMAP` | one level whose filters agree (the unit's LOD does not matter) |
 | `FILTER` | a one-level cube whose min and mag filters differ (a mipmapped cube under them is refused by name), with the LOD of the quotient rule (plus the read's bias, or the read's own LOD) replacing the unit's |
 | `CHAIN` | min and mag NEAREST under NEAREST_MIPMAP_NEAREST over 2 to 11 levels, the level chosen in USE from thresholds of rho squared and read with that level as the LOD |
-| `POT_CHAIN` | a power-of-two cube's chain from level 0 read the same way |
-| `POT_BASE` | a power-of-two cube's nearest chain viewed from a level above 0 |
 
-`CHAIN`, `POT_CHAIN` and a `FILTER` read without a LOD need the quad's gradients, so they
-are refused inside control flow, and a chain takes no explicit LOD, nor a bias
-but a power-of-two one's. Texture compare, 2D reads and bordered wraps are
-refused.
+`CHAIN` and a `FILTER` read without a LOD need the quad's gradients, so they are refused inside
+control flow, and a chain takes no explicit LOD and no bias. Texture compare, 2D reads and bordered
+wraps are refused.
 
-`POT_CHAIN` is there because the unit's own LOD steps a level up in a quad
-that crosses faces. A shader bias takes the `POT_BASE` lambda from level
-0 with `LOD`. Its words are the unit read's, so a read USE cannot
-make, or one that does not fit, is the unit's own.
+#### The level of a power-of-two cube
 
-`POT_BASE` applies to a view that starts above level 0, and to one from level 0 under
-NEAREST_MIPMAP_NEAREST with a MIN_LOD of at least 1 and a MAX_LOD above 0.5. Without a mipmap
-filter, or under a lower MAX_LOD, a view from level 0 reads that level, the unit's read.
+The unit's own LOD is a level off, either way, in a 2×2 quad whose pixels lie on more than one face.
+So USE computes GL's lambda, and the unit reads the chain at it (`replace`), with its own filters
+and the program's direction. Two forms, in `padded_cube` too:
+
+| Form | Use |
+| --- | --- |
+| `POT_CHAIN` | a chain from level 0 |
+| `POT_BASE` | a chain viewed from a level above 0, or under a MIN_LOD of at least 1 |
+
+`cube_lambda` takes the gradients of the three components, dQ. On the pixel's own face, whose major
+component is M, a coordinate Q / M changes by (dQ − Q dM / M) / M, and M's own by zero, so the
+squares of all three may be added without asking which two are the face's. Lambda is half the log2
+of the larger of the x and the y sum, plus log2(N / 2) for the side N, the draw's `TEXSIZE` constant
+of dimension 3. A read costs 39 instructions more than the unit's own, and 11 temporaries; it is the
+same program for a chain of any length.
+
+A `POT_CHAIN`'s words are the unit read's, the sampler's bias included, in eighths, which the unit
+adds to a replaced LOD, and only the whole part of MIN_LOD. A fraction that changes the level read
+(`padded_min`) is one FMAX more in USE. With a bias in the shader, USE adds the sum of both biases
+within the limit, takes the sampler's off, within the limit too, and clamps. The draw's `LOD` bias
+is the sampler's own, since a shader's may take back what is past the limit; its clamps are less by
+the bias that the words hold. The level is up to 1/16 off under a sampler bias between eighths. A
+read whose level USE cannot make (inside control flow, or by a LOD of its own), and every such read
+of a program that does not fit, is the unit's.
+
+`POT_BASE` applies, where the minification and magnification filters agree, to a view that starts
+above level 0, and to one from level 0 under a mipmap filter with a MIN_LOD of at least 1, unless
+MAX_LOD leaves level 0 alone. Without a mipmap filter, or under such a MAX_LOD, a view from level 0
+reads that level, the unit's read.
 
 - The unit finds face f at f times the bytes of the chain its words name
   ([HW-TEX-001](../../re/register.md#hw-tex-001--a-mipmapped-cubes-face-step)),
   and the faces are the whole chain apart.
-- So the words name the chain from level 0 (no bias, no minimum LOD) and
-  USE picks the level from `padded_first`: lambda at the first level's
-  size, plus the shader and sampler bias within the bias limit, clamped
-  to MIN/MAX_LOD (`LOD`), then GL's nearest rule up to the view's
-  last level.
+- So the words name the chain from level 0 (no bias, no minimum LOD), and USE makes lambda at the
+  size of the first level (`padded_first`), adds the shader and sampler bias within the bias limit,
+  clamps to MIN/MAX_LOD (`LOD`) and adds the first level again.
 - Without a mipmap filter, or on a one-level view, its levels end at the
   first, which it reads without gradients (so also inside control flow).
 - It takes implicit and biased reads; no unit read stands in.
@@ -2159,9 +2215,9 @@ What the program may hold beside a derivative (`derivative_ir`):
 - uniforms, also those and the read-only arrays that are read from [memory](#constant-memory), and
   constants;
 - scalar ALU, on vector components, swizzles, modifiers and other derivatives alike;
-- [2D texture reads](#derivatives-with-sampling) and size queries;
+- [texture reads](#derivatives-with-sampling) of every kind and size queries;
 - loops and branches that every pixel runs alike;
-- a colour with any of its channels written.
+- a colour with any of its channels written, a discard and a written depth.
 
 Where the source calls a derivative does not matter: the check is on the
 backend IR. Per-pixel conditionals around it, its operands or its results are accepted once they
@@ -2169,21 +2225,17 @@ flatten into selects, and per-pixel loops once they unroll. A derivative from a 
 branch or an unrolled loop is then computed in every pixel of the quad, like any other. The program
 is refused as "derivatives" with:
 
-- per-pixel flow that the IR keeps, a discard or a written depth;
+- per-pixel flow that the IR keeps;
 - a flat input;
-- a read other than those below;
 - a fine or coarse form. An operand that is not F32 is refused before that, as "derivative size".
 
-The draw takes any primitive on a single-sample BGRA8, BGRX8, 565 or A8 colour
-surface, with the alpha test disabled and a
-stencil that cannot change: no test, no write mask, or KEEP for every operation. Blending, a logic
-op, a partial colour mask, the
-depth test and such a stencil test are free, and a window, an imported
-buffer and an FBO with or without a depth attachment are one path: a gradient
-comes from the quad's values, and the epilogue, the tests and the
-target only decide what becomes of the pixel. Every path uses the framebuffer's
-actual dimensions and the ordinary validated viewport; derivative instructions
-do not encode image sizes. The derivative of a colour under flat shading is 0.
+The draw takes any primitive, any target and any tests: the alpha test, a stencil that tests or
+writes, the depth test, blending, a logic op and a colour mask. A window, an imported buffer and an
+FBO of any format or with a depth attachment alone are one path. A gradient comes from the quad's
+values, and the epilogue, the tests and the target only decide what becomes of the pixel; a pixel
+that the program discards runs to the program's end, so its neighbours find its values. Every path
+uses the framebuffer's actual dimensions and the ordinary validated viewport; derivative
+instructions do not encode image sizes. The derivative of a colour under flat shading is 0.
 
 Mesa lowers Y derivatives by multiplying the operand by the X component
 of its framebuffer-orientation uniform: −1 for a top-down window, +1 for
@@ -2194,24 +2246,20 @@ shape.
 
 ### Derivatives with sampling
 
-A program with derivatives reads 2D textures with an implicit or an explicit LOD, at any
-coordinate. The coordinate and the LOD may be another texel or hold a derivative, and a derivative
-may be a texel's. A read with gradients of its own is one at the level made of them, so those may be
-the coordinate's `dFdx` and `dFdy`. The draw
-takes textures whose texel is one dword of
-four bytes or, for L8, A8 and I8, one byte, and wraps that the unit makes or `GL_REPEAT` made in
-USE. For a size that is no power of two USE may also make the coordinate's scale or choose the level.
+A program with derivatives reads textures of every dimension, with an implicit or an explicit LOD, a
+bias or a shadow reference, at any coordinate. The coordinate and the LOD may be another texel or
+hold a derivative, and a derivative may be a texel's. A read with gradients of its own is one at the
+level made of them, so those may be the coordinate's `dFdx` and `dFdy`. The texel may have any
+format, and what USE makes of it (the unpacking, a wrap, a border, a filter, a comparison, the
+choice of the level) runs in the quad's invalid pixels too where a gradient takes it. A program whose
+reads need more registers than it has [spills](#temporaries-by-spill) for that draw, its stores and
+loads in the invalid pixels as well.
 
 The primaries of a smooth F32 varying that is dead before the first sample
 stage computed coordinates without increasing the primary budget; values kept
 for outputs or read later prevent that reuse, and the coordinates then take
 temporaries. So do reads inside loops and branches, wrapped coordinates and one-byte texels. Other
 live primary ranges are preserved.
-
-Reads with a bias or a shadow compare, cube and volume reads refuse the program.
-Filters that USE makes of several reads (bilinear, or the blend of two levels), mirrored wraps,
-borders and `GL_CLAMP` made in USE and wider texels (sRGB, float, L8A8, depth) refuse the draw as
-"mixed derivative sampling form".
 
 ### Draw state
 

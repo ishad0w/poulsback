@@ -372,13 +372,14 @@ static const char search[] = SEARCH(""), sloped_search[] = SEARCH(SLOPED);
     "}\n"
 static const char placed_search[] = PLACED_SEARCH(""),
                   sloped_placed_search[] = PLACED_SEARCH(SLOPED);
-static const char cut_slopes[] = "#version 120\n"
-                                 "uniform int value; varying vec4 at;\n"
-                                 "void main() {\n"
-                                 "    if (at.x > 0.5) discard;\n"
-                                 "    vec4 c = dFdx(at);\n"
-                                 "    gl_FragColor = value == 3 ? c : c.wzyx;\n"
-                                 "}\n";
+/* A gradient in a loop that each pixel leaves by itself, whatever the value. */
+static const char pixel_slopes[] = "#version 120\n"
+                                   "uniform int value; varying vec4 at;\n"
+                                   "void main() {\n"
+                                   "    vec4 c = at;\n"
+                                   "    while (c.x < c.y) c += abs(dFdx(c)) + 0.125;\n"
+                                   "    gl_FragColor = value == 3 ? c : c.wzyx;\n"
+                                   "}\n";
 
 static GLuint shader(GLenum stage, const char *text)
 {
@@ -981,16 +982,19 @@ static void shared_frame(void)
 /* A program that no value saves: a value compiles once, however often it draws, and new ones as
  * the budget has it. Of many in one frame the first compiles and four more, as each of these counts
  * as four. Without a value to fold nothing compiles. */
-static const char no_value[] =
-    "#version 120\n"
-    "varying vec4 at;\n"
-    "void main() { if (at.x > 0.5) discard; gl_FragColor = dFdx(at); }\n";
+static const char no_value[] = "#version 120\n"
+                               "varying vec4 at;\n"
+                               "void main() {\n"
+                               "    vec4 c = at;\n"
+                               "    while (c.x < c.y) c += abs(dFdx(c)) + 0.125;\n"
+                               "    gl_FragColor = c;\n"
+                               "}\n";
 static void refused_for_good(void)
 {
-    over_frames("one value", cut_slopes, 1, 1, 1, false, 1, 1, FRAMES, FRAMES);
-    over_frames("a new value each", cut_slopes, 1, 0, 1, false, 16, 31, FRAMES, FRAMES);
+    over_frames("one value", pixel_slopes, 1, 1, 1, false, 1, 1, FRAMES, FRAMES);
+    over_frames("a new value each", pixel_slopes, 1, 0, 1, false, 16, 31, FRAMES, FRAMES);
     struct st_context *st = begin(NULL);
-    const GLuint name = program(cut_slopes), none = program(no_value);
+    const GLuint name = program(pixel_slopes), none = program(no_value);
     GL(Finish)();
     count_reset();
     for (GLint value = 0; value < 100; value++)
@@ -1052,6 +1056,23 @@ static void refusal_named(void)
     }
     end(st);
 }
+/* An alpha test over two faces with stencil references of their own, which no program's visibility
+ * test takes: on, with a stencil buffer beside the target, or off. */
+static void faces_refused(bool on)
+{
+    GLuint stencil;
+    GL(GenRenderbuffers)(1, &stencil);
+    GL(BindRenderbuffer)(GL_RENDERBUFFER, stencil);
+    GL(RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 1024, 1024);
+    GL(FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                                on ? stencil : 0);
+    CHECK(GL(CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    (on ? GL(Enable) : GL(Disable))(GL_ALPHA_TEST);
+    (on ? GL(Enable) : GL(Disable))(GL_STENCIL_TEST);
+    GL(AlphaFunc)(GL_GREATER, 0.5f);
+    GL(StencilFuncSeparate)(GL_FRONT, GL_ALWAYS, 1, 0xff);
+    GL(StencilFuncSeparate)(GL_BACK, GL_ALWAYS, 2, 0xff);
+}
 /* A state that the variant's own program refuses names that reason, not the one of the program's
  * creation. The variant stays, and draws again without the state. */
 static void refused_by_state(void)
@@ -1061,22 +1082,22 @@ static void refused_by_state(void)
     GL(Finish)();
     count_reset();
     draw_value(name, 4);
-    GL(Enable)(GL_ALPHA_TEST);
-    GL(AlphaFunc)(GL_GREATER, 0.5f);
+    faces_refused(true);
     for (unsigned k = 0; k < 3; k++)
         draw_value(name, 4);
-    if (!count.skip || strcmp(count.skip, "derivatives require a supported target")) {
+    if (!count.skip ||
+        strcmp(count.skip, "a visibility test with two stencil references or masks")) {
         printf("FAILED: %s: skipped for \"%s\"\n", title, count.skip ? count.skip : "nothing");
         failed++;
     }
-    GL(Disable)(GL_ALPHA_TEST);
+    faces_refused(false);
     draw_value(name, 4);
     GL(Flush)();
-    expect("an alpha test", 1, 0, 0, 3);
+    expect("two faces", 1, 0, 0, 3);
     end(st);
 }
-/* Two reasons in turn, the program's own for a value that nothing draws and a variant's under an
- * alpha test: each has one line for each program, however many frames repeat them. */
+/* Two reasons in turn, the program's own for a value that nothing draws and a variant's by
+ * its state: each has one line for each program, however many frames repeat them. */
 static void reasons_in_turn(void)
 {
     enum { PROGRAMS = 2, ROUNDS = 50 };
@@ -1084,8 +1105,7 @@ static void reasons_in_turn(void)
     struct st_context *st = begin(NULL);
     const GLuint name[PROGRAMS] = {program(slopes), program(slopes)};
     GL(Finish)();
-    GL(Enable)(GL_ALPHA_TEST);
-    GL(AlphaFunc)(GL_GREATER, 0.5f);
+    faces_refused(true);
     count_reset();
     log_begin();
     for (unsigned frame = 0; frame < ROUNDS; frame++) {

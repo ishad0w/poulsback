@@ -1560,7 +1560,6 @@ static void invariant_routing(void)
             struct poulsback_fragment_texture t;
             struct poulsback_fragment_state s;
             cache_state(CHANGES, cb, &t, &s);
-            s.derivative_target = form == 1;
             s.invariant = draw == 2 ? 0 : UINT64_C(3) << VARYING_SLOT_VAR0;
             if (draw == 1)
                 s.isp.object = SGX535_ISP_LINES;
@@ -2925,10 +2924,6 @@ static void gamma_draws(void)
     const uint64_t id = bound->id;
     CHECK(poulsback_fragment_draw(varying, &s, &refusal));
 
-    sampler.min_filter = sampler.mag_filter = SGX535_FILTER_LINEAR;
-    CHECK(sgx535_texture_words(&layout, &sampler, &view, 0x100000u, t.words) == SGX535_TEXTURE_OK);
-    CHECK(!poulsback_fragment_draw(scaled, &s, &refusal) && refusal);
-    sampler.min_filter = sampler.mag_filter = SGX535_FILTER_NEAREST;
     static const unsigned dimensions[][2] = {
         {1, 1},   {8, 4},    {17, 31},
         {63, 65}, {127, 95}, {SGX535_TEXTURE_MAX_SIZE, SGX535_TEXTURE_MAX_SIZE}};
@@ -2965,7 +2960,8 @@ static void gamma_draws(void)
             samplers++;
         }
     CHECK(samplers == 1);
-    CHECK(!poulsback_fragment_draw(scaled, &s, &refusal) && refusal);
+    bound = poulsback_fragment_draw(scaled, &s, &refusal); /* the same body reads twiddled texels */
+    CHECK(bound && !refusal && bound->id == id);
     memcpy(t.words, stride_words, sizeof(t.words));
     bound = poulsback_fragment_draw(scaled, &s, &refusal);
     CHECK(bound && !refusal && bound->id == id);
@@ -3047,56 +3043,39 @@ static bool bound_same(const struct bound_copy *copy, const struct poulsback_fra
            !memcmp(a->isp, bound->isp, sizeof(a->isp));
 }
 
-/* Which colour targets take a derivative draw: the scene packs BGRA8, BGRX8, A8 and 565 from the
- * same four bytes, so they bind the same program, or those without an alpha (no epilogue reads it)
- * a shorter alpha-dead body; the other targets stay refused. */
+static const enum pipe_format derivative_formats[] = {
+    PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8X8_UNORM, PIPE_FORMAT_B5G6R5_UNORM,
+    PIPE_FORMAT_A8_UNORM,       PIPE_FORMAT_B4G4R4A4_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM,
+    PIPE_FORMAT_B5G5R5X1_UNORM, PIPE_FORMAT_R8_UNORM,       PIPE_FORMAT_R8G8_UNORM};
+/* Every colour target takes a derivative draw: those whose tile is BGRA8, packed from the same four
+ * bytes. They bind the same program, those without an alpha (no epilogue reads it) a shorter
+ * alpha-dead body, and R8G8 one that exchanges red and blue. */
 static void derivative_targets(struct poulsback_fragment *f)
 {
-    struct poulsback_fragment_state rgb5, rgb5a1;
-    derivative_state(PIPE_FORMAT_B5G5R5X1_UNORM, 32, 32, false, &rgb5);
-    derivative_state(PIPE_FORMAT_B5G5R5A1_UNORM, 32, 32, false, &rgb5a1);
-    CHECK(rgb5.key.target == SGX535_FS_TARGET_RGB8 &&
-          rgb5a1.key.target == SGX535_FS_TARGET_B8G8R8A8);
-
-    static const struct {
-        enum pipe_format format;
-        bool taken;
-    } targets[] = {{PIPE_FORMAT_B8G8R8A8_UNORM, true},  {PIPE_FORMAT_B8G8R8X8_UNORM, true},
-                   {PIPE_FORMAT_A8_UNORM, true},        {PIPE_FORMAT_B5G6R5_UNORM, true},
-                   {PIPE_FORMAT_B8G8R8A8_SRGB, false},  {PIPE_FORMAT_B8G8R8X8_SRGB, false},
-                   {PIPE_FORMAT_R8G8B8A8_UNORM, false}, {PIPE_FORMAT_B4G4R4A4_UNORM, false},
-                   {PIPE_FORMAT_B5G5R5A1_UNORM, false}, {PIPE_FORMAT_B5G5R5X1_UNORM, false},
-                   {PIPE_FORMAT_R8_UNORM, false},       {PIPE_FORMAT_R8G8_UNORM, false}};
     static struct bound_copy first;
     for (unsigned window = 0; window < 2; ++window)
-        for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
+        for (unsigned t = 0; t < ARRAY_SIZE(derivative_formats); ++t) {
             const float cb[9] = {7, 6, 5, 4, 3, window ? -1.0f : 1.0f, 2, 9, 8};
             const char *refusal = NULL;
             struct poulsback_fragment_state state;
-            derivative_state(targets[t].format, 17, 31, window, &state);
-            CHECK(state.derivative_target == targets[t].taken);
+            derivative_state(derivative_formats[t], 17, 31, window, &state);
             state.cb0 = cb;
             state.bytes = sizeof(cb);
             state.viewport = derivative_viewport;
             const struct poulsback_frame_fragment *bound =
                 poulsback_fragment_draw(f, &state, &refusal);
-            if (!targets[t].taken) {
-                CHECK(!bound && refusal);
-                continue;
-            }
             CHECK(bound && !refusal);
             if (!t)
                 bound_keep(&first, bound);
-            else
+            else if (!state.swap_rb)
                 CHECK(bound_same(&first, bound) ||
                       (state.key.target == SGX535_FS_TARGET_RGB8 &&
                        bound->instruction_count < first.frame.instruction_count));
         }
 }
 
-/* Which tests and colour operations take a derivative draw: a compositor's premultiplied blend and
- * a UI toolkit's depth test do, a logic op and a partial colour mask too, on a window and on an FBO
- * alike; what discards by the colour or updates the stencil stays refused. */
+/* Every test and colour operation takes a derivative draw, on a window and on an FBO alike. The
+ * program's alpha is 1, so the alpha test is one that it fails. */
 static void derivative_tests(struct poulsback_fragment *f)
 {
     static const struct pipe_rt_blend_state replace = {.colormask = PIPE_MASK_RGBA},
@@ -3112,18 +3091,13 @@ static void derivative_tests(struct poulsback_fragment *f)
     static const struct {
         struct pipe_depth_stencil_alpha_state depth;
         struct pipe_blend_state blend;
-        bool taken;
     } draws[] = {
-        {.blend = {.rt = {over}}, .taken = true},
-        {.depth = {.depth_enabled = 1, .depth_func = PIPE_FUNC_LESS},
-         .blend = {.rt = {over}},
-         .taken = true},
+        {.blend = {.rt = {over}}},
+        {.depth = {.depth_enabled = 1, .depth_func = PIPE_FUNC_LESS}, .blend = {.rt = {over}}},
         {.depth = {.depth_enabled = 1, .depth_writemask = 1, .depth_func = PIPE_FUNC_LESS},
-         .blend = {.rt = {replace}},
-         .taken = true},
+         .blend = {.rt = {replace}}},
         {.depth = {.stencil = {{.enabled = 1, .func = PIPE_FUNC_EQUAL, .valuemask = 0xff}}},
-         .blend = {.rt = {over}},
-         .taken = true},
+         .blend = {.rt = {over}}},
         /* a write mask without an operation, an operation without a write mask */
         {.depth = {.stencil = {{.enabled = 1,
                                 .func = PIPE_FUNC_EQUAL,
@@ -3133,8 +3107,7 @@ static void derivative_tests(struct poulsback_fragment *f)
                                 .func = PIPE_FUNC_NOTEQUAL,
                                 .zpass_op = PIPE_STENCIL_OP_INCR,
                                 .valuemask = 0xff}}},
-         .blend = {.rt = {over}},
-         .taken = true},
+         .blend = {.rt = {over}}},
         {.depth = {.stencil = {{.enabled = 1,
                                 .func = PIPE_FUNC_EQUAL,
                                 .zpass_op = PIPE_STENCIL_OP_INCR,
@@ -3148,11 +3121,10 @@ static void derivative_tests(struct poulsback_fragment *f)
                                 .valuemask = 0xff,
                                 .writemask = 1}}},
          .blend = {.rt = {over}}},
-        {.depth = {.alpha_enabled = 1, .alpha_func = PIPE_FUNC_GREATER, .alpha_ref_value = .5f},
+        {.depth = {.alpha_enabled = 1, .alpha_func = PIPE_FUNC_LESS, .alpha_ref_value = .5f},
          .blend = {.rt = {replace}}},
-        {.blend = {.logicop_enable = 1, .logicop_func = PIPE_LOGICOP_XOR, .rt = {replace}},
-         .taken = true},
-        {.blend = {.rt = {{.colormask = PIPE_MASK_RGB}}}, .taken = true},
+        {.blend = {.logicop_enable = 1, .logicop_func = PIPE_LOGICOP_XOR, .rt = {replace}}},
+        {.blend = {.rt = {{.colormask = PIPE_MASK_RGB}}}},
     };
     for (unsigned window = 0; window < 2; ++window)
         for (unsigned d = 0; d < ARRAY_SIZE(draws); ++d) {
@@ -3161,13 +3133,12 @@ static void derivative_tests(struct poulsback_fragment *f)
             struct poulsback_fragment_state state;
             derivative_tested_state(PIPE_FORMAT_B8G8R8A8_UNORM, 17, 31, window, &draws[d].depth,
                                     &draws[d].blend, &state);
-            CHECK(state.derivative_target == draws[d].taken);
             state.cb0 = cb;
             state.bytes = sizeof(cb);
             state.viewport = derivative_viewport;
             const struct poulsback_frame_fragment *bound =
                 poulsback_fragment_draw(f, &state, &refusal);
-            CHECK(draws[d].taken ? bound && !refusal : !bound && refusal);
+            CHECK(bound && !refusal && (bound->phase2 != 0) == draws[d].depth.alpha_enabled);
         }
 }
 
@@ -3182,7 +3153,6 @@ static void derivative_bind(struct poulsback_fragment *f, unsigned axes)
             struct poulsback_fragment_state state;
             derivative_state(PIPE_FORMAT_B8G8R8A8_UNORM, dimensions[i][0], dimensions[i][1], window,
                              &state);
-            CHECK(state.derivative_target);
             float cb[9] = {7, 6, 5, 4, 3, window ? -1.0f : 1.0f, 2, 9, 8};
             const char *refusal = NULL;
             state.cb0 = cb;
@@ -3212,8 +3182,6 @@ static void derivative_bind(struct poulsback_fragment *f, unsigned axes)
                 CHECK(!poulsback_fragment_draw(f, &state, &refusal) && refusal);
                 state.bytes = sizeof(cb);
             }
-            state.derivative_target = false;
-            CHECK(!poulsback_fragment_draw(f, &state, &refusal) && refusal);
         }
 }
 
@@ -3416,7 +3384,6 @@ static void derivative_flow(void)
             derivative_state(PIPE_FORMAT_B8G8R8A8_UNORM, 17, 31, false, &state);
             state.cb0 = cb, state.bytes = sizeof(cb), state.viewport = derivative_viewport;
             /* a colour-only FBO draws it, with the window's Y words: its height 31 and -1 */
-            CHECK(state.derivative_target);
             bound = poulsback_fragment_draw(f, &state, &refusal);
             CHECK(bound && !refusal);
             height = sign = 0;
@@ -3490,8 +3457,7 @@ static void derivative_texture(void)
         CHECK(poulsback_texture_layout(&resource, &layout));
         CHECK(sgx535_texture_words(&layout, &sampler, &(const struct sgx535_texture_view){0},
                                    0x100000u, texture.words) == SGX535_TEXTURE_OK);
-        struct poulsback_fragment_state state = {.derivative_target = true,
-                                                 .cb0 = cb,
+        struct poulsback_fragment_state state = {.cb0 = cb,
                                                  .bytes = sizeof(cb),
                                                  .key = {.colormask = 15},
                                                  .isp = {.object = SGX535_ISP_TRIANGLES},
@@ -3521,8 +3487,16 @@ static void derivative_texture(void)
             }
         CHECK(samples == 1);
         texture.form.apron = SGX535_FS_APRON_NONE;
-        texture.form.linear = true;
-        CHECK(!poulsback_fragment_draw(f, &state, &why) && why);
+        texture.form.linear = true; /* USE's filter: four taps, in the invalid pixels too */
+        bound = poulsback_fragment_draw(f, &state, &why);
+        CHECK(bound && !why && !bound->per_instance);
+        samples = 0;
+        for (uint32_t i = 0; i < bound->instruction_count; i++)
+            if (bound->words[2u * i + 1u] >> 27 == 28) {
+                CHECK(!(bound->words[2u * i + 1u] & 0x00800000u));
+                samples++;
+            }
+        CHECK(samples == 4);
         poulsback_fragment_destroy(f);
         ralloc_free(b.shader);
     }
@@ -3534,17 +3508,8 @@ enum derivative_refusal {
     REFUSED_DDX_COARSE,
     REFUSED_DDY_FINE,
     REFUSED_DDY_COARSE,
-    REFUSED_DISCARD,
     REFUSED_PARTIAL_OUTPUT, /* a colour written under a per-pixel condition */
-    REFUSED_DEPTH,
     REFUSED_FLAT,
-    REFUSED_BIAS,
-    REFUSED_CUBE,
-    REFUSED_CUBE_LEVEL, /* at an explicit level */
-    REFUSED_VOLUME,
-    REFUSED_VOLUME_LEVEL,
-    REFUSED_SHADOW,
-    REFUSED_SHADOW_LEVEL,
     REFUSED_IN_PIXEL_LOOP, /* the loop has an exit by pixel and no bound */
     REFUSED_BEHIND_PIXEL_LOOP,
     DERIVATIVE_REFUSALS
@@ -3609,39 +3574,16 @@ static void derivative_refusals(void)
                      : form == REFUSED_DDY_COARSE    ? nir_ddy_coarse(&b, x)
                      : form == REFUSED_IN_PIXEL_LOOP ? x
                                                      : nir_ddx(&b, x);
-        if (form == REFUSED_DISCARD) {
-            nir_terminate_if(&b, nir_flt(&b, x, nir_imm_float(&b, 0)));
-        } else if (form == REFUSED_PARTIAL_OUTPUT) {
+        if (form == REFUSED_PARTIAL_OUTPUT) {
             nir_push_if(&b, nir_flt(&b, x, nir_imm_float(&b, 0)));
             nir_store_output(&b, d, zero, .write_mask = 1, .src_type = nir_type_float32,
                              .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
             nir_pop_if(&b, NULL);
-        } else if (form == REFUSED_DEPTH) {
-            nir_store_output(&b, x, zero, .write_mask = 1, .src_type = nir_type_float32,
-                             .io_semantics = {.location = FRAG_RESULT_DEPTH, .num_slots = 1});
         } else if (form == REFUSED_FLAT) {
             d = nir_fadd(
                 &b, d,
                 nir_load_input(&b, 1, 32, zero, .dest_type = nir_type_float32,
                                .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1}));
-        } else if (form >= REFUSED_BIAS && form <= REFUSED_SHADOW_LEVEL) {
-            const bool level = form == REFUSED_CUBE_LEVEL || form == REFUSED_VOLUME_LEVEL ||
-                               form == REFUSED_SHADOW_LEVEL;
-            nir_def *texel = derivative_read(
-                &b, 0, v,
-                form == REFUSED_CUBE || form == REFUSED_CUBE_LEVEL       ? GLSL_SAMPLER_DIM_CUBE
-                : form == REFUSED_VOLUME || form == REFUSED_VOLUME_LEVEL ? GLSL_SAMPLER_DIM_3D
-                                                                         : GLSL_SAMPLER_DIM_2D,
-                level                    ? nir_tex_src_lod
-                : form == REFUSED_BIAS   ? nir_tex_src_bias
-                : form == REFUSED_SHADOW ? nir_tex_src_comparator
-                                         : nir_tex_src_coord);
-            if (form == REFUSED_SHADOW_LEVEL) {
-                nir_tex_instr *tex = nir_def_as_tex(texel);
-                nir_tex_instr_add_src(tex, nir_tex_src_comparator, x);
-                tex->is_shadow = true;
-            }
-            d = nir_fadd(&b, d, nir_channel(&b, texel, 0));
         }
         nir_store_output(&b, nir_vec4(&b, d, d, d, d), zero, .write_mask = 15,
                          .src_type = nir_type_float32,
@@ -3809,6 +3751,13 @@ enum derivative_shape {
     SHAPE_TEXEL_AT_GRADIENT,
     SHAPE_TEXEL_AT_LEVEL,
     SHAPE_OF_TEXEL_AT_LEVEL,
+    SHAPE_BIAS,
+    SHAPE_CUBE,
+    SHAPE_CUBE_LEVEL, /* at an explicit level */
+    SHAPE_VOLUME,
+    SHAPE_VOLUME_LEVEL,
+    SHAPE_SHADOW,
+    SHAPE_SHADOW_LEVEL,
     SHAPE_OWN_GRADIENTS, /* a read with gradients of its own, those of its coordinate */
     SHAPE_LOOP,
     SHAPE_LOOP_ARRAY, /* and a uniform array by the loop's counter */
@@ -3816,6 +3765,9 @@ enum derivative_shape {
     SHAPE_RGB_ONLY,
     SHAPE_TABLE,   /* of a uniform array that is fetched from memory, at an integer uniform */
     SHAPE_SPILLED, /* of more uniforms than the registers hold: fetches at constant indexes */
+    SHAPE_DISCARD, /* ahead of the gradients, which are the discarded pixels' too */
+    SHAPE_DISCARD_BY_GRADIENT,
+    SHAPE_DEPTH, /* a gradient written as the depth */
     DERIVATIVE_SHAPES
 };
 static nir_def *shape_input(nir_builder *b, unsigned location, unsigned components)
@@ -3872,6 +3824,26 @@ static struct poulsback_fragment *shape_fragment(enum derivative_shape shape)
         c = derivative_read(&b, 0, w, GLSL_SAMPLER_DIM_2D, nir_tex_src_lod);
         c = shape == SHAPE_TEXEL_AT_LEVEL ? nir_fadd(&b, c, shape_gradients(&b, w))
                                           : shape_gradients(&b, c);
+    } else if (shape >= SHAPE_BIAS && shape <= SHAPE_SHADOW_LEVEL) {
+        const bool level =
+            shape == SHAPE_CUBE_LEVEL || shape == SHAPE_VOLUME_LEVEL || shape == SHAPE_SHADOW_LEVEL;
+        c = derivative_read(&b, 0, w,
+                            shape == SHAPE_CUBE || shape == SHAPE_CUBE_LEVEL ? GLSL_SAMPLER_DIM_CUBE
+                            : shape == SHAPE_VOLUME || shape == SHAPE_VOLUME_LEVEL
+                                ? GLSL_SAMPLER_DIM_3D
+                                : GLSL_SAMPLER_DIM_2D,
+                            level                   ? nir_tex_src_lod
+                            : shape == SHAPE_BIAS   ? nir_tex_src_bias
+                            : shape == SHAPE_SHADOW ? nir_tex_src_comparator
+                                                    : nir_tex_src_coord);
+        if (shape == SHAPE_SHADOW_LEVEL) {
+            nir_tex_instr *tex = nir_def_as_tex(c);
+            b.cursor = nir_before_instr(&tex->instr);
+            nir_tex_instr_add_src(tex, nir_tex_src_comparator, nir_channel(&b, w, 0));
+            tex->is_shadow = true;
+            b.cursor = nir_after_instr(&tex->instr);
+        }
+        c = nir_fadd(&b, shape_gradients(&b, c), shape_gradients(&b, w));
     } else if (shape == SHAPE_OWN_GRADIENTS) {
         c = derivative_read_2d(&b, 0, nir_ffract(&b, w));
         nir_tex_instr *tex = nir_def_as_tex(c);
@@ -3930,7 +3902,15 @@ static struct poulsback_fragment *shape_fragment(enum derivative_shape shape)
                                           .dest_type = nir_type_float32));
         c = shape_gradients(&b, w);
     } else {
+        if (shape == SHAPE_DISCARD)
+            nir_terminate_if(&b, nir_flt(&b, nir_channel(&b, v, 0), nir_channel(&b, v, 1)));
         c = shape_gradients(&b, w);
+        if (shape == SHAPE_DISCARD_BY_GRADIENT)
+            nir_terminate_if(&b, nir_flt(&b, nir_channel(&b, c, 2), nir_imm_float(&b, .5f)));
+        if (shape == SHAPE_DEPTH)
+            nir_store_output(&b, nir_channel(&b, c, 2), zero, .write_mask = 1,
+                             .src_type = nir_type_float32,
+                             .io_semantics = {.location = FRAG_RESULT_DEPTH, .num_slots = 1});
     }
     nir_store_output(&b, shape == SHAPE_RGB_ONLY ? nir_trim_vector(&b, c, 3) : c, zero,
                      .write_mask = shape == SHAPE_RGB_ONLY ? 7 : 15, .src_type = nir_type_float32,
@@ -3946,14 +3926,12 @@ static struct poulsback_fragment *shape_fragment(enum derivative_shape shape)
     return f;
 }
 
-/* Every shape into every target, under every colour operation, over triangles, lines and points and
- * with every sampled form that a derivative program takes: what feeds a gradient or a read's level
- * runs in the quad's invalid pixels, too. */
+/* Every shape into every target, under every test and colour operation, over triangles, lines and
+ * points and with every sampled form that a derivative program takes: what feeds a gradient or a
+ * read's level runs in the quad's invalid pixels, too. */
 static void derivative_shapes(void)
 {
-    static const enum pipe_format targets[] = {PIPE_FORMAT_B8G8R8A8_UNORM,
-                                               PIPE_FORMAT_B8G8R8X8_UNORM, PIPE_FORMAT_B5G6R5_UNORM,
-                                               PIPE_FORMAT_A8_UNORM};
+    enum { FORMATS = ARRAY_SIZE(derivative_formats) };
     static const uint8_t objects[] = {SGX535_ISP_TRIANGLES, SGX535_ISP_LINES, SGX535_ISP_SPRITES};
     static const struct pipe_blend_state colours[] = {
         {.rt = {{.colormask = PIPE_MASK_RGBA}}},
@@ -3969,39 +3947,65 @@ static void derivative_shapes(void)
                  .alpha_src_factor = PIPE_BLENDFACTOR_ONE,
                  .alpha_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
                  .colormask = PIPE_MASK_RGBA}}}};
-    /* the unit's own forms and a repeat in USE; from FORM_MADE on the level or the scale of a size
-     * that is no power of two is made in USE too, which not every place in a program takes */
-    enum { FORM_MADE = 4 };
-    static const struct sgx535_fs_sampler taken[] = {
-        {.result = SGX535_FS_RESULT_U8X4},
-        {.result = SGX535_FS_RESULT_U8},
-        {.wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}},
-        {.result = SGX535_FS_RESULT_U8, .wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}},
-        [FORM_MADE] = {.apron = SGX535_FS_APRON_BIAS},
-        {.apron = SGX535_FS_APRON_COPY, .wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}},
-        {.apron = SGX535_FS_APRON_CONTAINER},
-        {.apron = SGX535_FS_APRON_CONTAINER, .container_unit_lod = 3},
-        {.apron = SGX535_FS_APRON_CONTAINER,
-         .container_unit_lod = 3,
-         .wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}},
-        {.stride_levels = 3},
-        {.fractional_lod_clamp = 1},
+    static const struct pipe_depth_stencil_alpha_state tests[] = {
+        {.depth_enabled = 0},
+        {.alpha_enabled = 1, .alpha_func = PIPE_FUNC_LESS, .alpha_ref_value = .5f},
+        {.depth_enabled = 1,
+         .depth_writemask = 1,
+         .depth_func = PIPE_FUNC_LESS,
+         .stencil = {{.enabled = 1,
+                      .func = PIPE_FUNC_EQUAL,
+                      .zpass_op = PIPE_STENCIL_OP_INCR,
+                      .valuemask = 0xff,
+                      .writemask = 0xff}}}};
+    enum {
+        LEVEL = 1u << SHAPE_TEXEL_AT_LEVEL | 1u << SHAPE_OF_TEXEL_AT_LEVEL,
+        CUBE = 1u << SHAPE_CUBE | 1u << SHAPE_CUBE_LEVEL,
+        VOLUME = 1u << SHAPE_VOLUME | 1u << SHAPE_VOLUME_LEVEL,
+        SHADOW = 1u << SHAPE_SHADOW | 1u << SHAPE_SHADOW_LEVEL,
+        /* the forms that only a 2D colour read takes whose level the unit or USE chooses */
+        IMPLICIT = LEVEL | CUBE | VOLUME | SHADOW | 1u << SHAPE_OWN_GRADIENTS,
     };
-    unsigned drawn[ARRAY_SIZE(taken)] = {0};
-    static const struct sgx535_fs_sampler refused[] = {
-        {.result = SGX535_FS_RESULT_U88},
-        {.result = SGX535_FS_RESULT_U16},
-        {.result = SGX535_FS_RESULT_F32},
-        {.result = SGX535_FS_RESULT_F16X4},
-        {.result = SGX535_FS_RESULT_F32X4},
-        {.result = SGX535_FS_RESULT_D24S8},
-        {.result = SGX535_FS_RESULT_U16X4},
-        {.compare = 4},
-        {.linear = 1},
-        {.wrap = {SGX535_FS_WRAP_MIRRORED}},
-        {.wrap = {SGX535_FS_WRAP_HW, SGX535_FS_WRAP_BORDER}},
-        {.linear = 1, .wrap = {SGX535_FS_WRAP_CLAMP}},
-        {.linear = 1, .stride_levels = 3, .stride_mip_linear = 1},
+    /* What a program may read: the texel of every format, its wraps, and what else USE makes of a
+     * read. WITHOUT has the shapes whose reads have no such form; all others must draw. */
+    static const struct {
+        struct sgx535_fs_sampler form;
+        uint32_t without;
+    } taken[] = {
+        {{.result = SGX535_FS_RESULT_U8X4}},
+        {{.result = SGX535_FS_RESULT_U8}},
+        {{.wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}}},
+        {{.result = SGX535_FS_RESULT_U8, .wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}}},
+        {{.result = SGX535_FS_RESULT_U88}},
+        {{.result = SGX535_FS_RESULT_U16}},
+        {{.result = SGX535_FS_RESULT_F32}},
+        {{.result = SGX535_FS_RESULT_F16X4}},
+        {{.result = SGX535_FS_RESULT_F32X4}},
+        {{.result = SGX535_FS_RESULT_D24S8}},
+        {{.result = SGX535_FS_RESULT_U16X4, .storage = SGX535_FS_RESULT_U8X4}},
+        {{.wrap = {SGX535_FS_WRAP_MIRRORED}}},
+        {{.wrap = {SGX535_FS_WRAP_HW, SGX535_FS_WRAP_BORDER}}},
+        {{.apron = SGX535_FS_APRON_BIAS}},
+        {{.apron = SGX535_FS_APRON_COPY, .wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}}},
+        {{.apron = SGX535_FS_APRON_CONTAINER}, IMPLICIT},
+        {{.apron = SGX535_FS_APRON_CONTAINER, .container_unit_lod = 3}, IMPLICIT},
+        {{.apron = SGX535_FS_APRON_CONTAINER,
+          .container_unit_lod = 3,
+          .wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}},
+         IMPLICIT},
+        {{.stride_levels = 3}, IMPLICIT},
+        {{.fractional_lod_clamp = 1}},
+        {{.linear = 1}},
+        {{.linear = 1, .result = SGX535_FS_RESULT_F32X4}, CUBE | VOLUME},
+        {{.linear = 1, .wrap = {SGX535_FS_WRAP_CLAMP}}},
+        {{.linear = 1, .stride_levels = 3, .stride_mip_linear = 1}, CUBE | VOLUME | SHADOW},
+        {{.result = SGX535_FS_RESULT_U16X4,
+          .storage = SGX535_FS_RESULT_U8X4,
+          .decode = SGX535_FS_DECODE_ALWAYS,
+          .decode_linear = 1}},
+        {{.padded_cube = SGX535_FS_PADDED_REMAP, .padded_levels = 1}, ~(uint32_t)CUBE},
+        {{.padded_cube = SGX535_FS_PADDED_POT_CHAIN}, ~(uint32_t)CUBE},
+        {{.linear = 1, .padded_volume = SGX535_FS_VOLUME_ALIKE}, ~(1u << SHAPE_VOLUME)},
     };
     static float cb[SHAPE_UNIFORMS] = {0, -1};
     const int32_t rounds = 3;
@@ -4009,45 +4013,46 @@ static void derivative_shapes(void)
     for (enum derivative_shape shape = 0; shape < DERIVATIVE_SHAPES; shape++) {
         struct poulsback_fragment *f = shape_fragment(shape);
         const uint32_t units = poulsback_fragment_samplers(f);
+        const bool other = shape >= SHAPE_BIAS && shape <= SHAPE_SHADOW_LEVEL,
+                   shadow = shape == SHAPE_SHADOW || shape == SHAPE_SHADOW_LEVEL;
         const char *refusal = NULL;
-        struct poulsback_fragment_texture t[2] = {{.width = 32, .height = 32, .handle = 77},
-                                                  {.width = 32, .height = 32, .handle = 78}};
+        const struct poulsback_fragment_texture texture = {.width = 32,
+                                                           .height = 32,
+                                                           .depth = 32,
+                                                           .stored_size = {32, 32, 32},
+                                                           .plane_bytes = 4096,
+                                                           .handle = 77};
+        struct poulsback_fragment_texture t[2] = {texture, texture};
+        t[1].handle = 78;
         struct poulsback_fragment_state s;
         for (unsigned form = 0; form < (units ? ARRAY_SIZE(taken) : 1u); form++)
             for (unsigned k = 0;
-                 k < 4u * ARRAY_SIZE(targets) * ARRAY_SIZE(colours) * ARRAY_SIZE(objects); k++) {
-                const unsigned at = k / 4u;
-                derivative_tested_state(targets[at % ARRAY_SIZE(targets)], 32, 32, false,
-                                        &(const struct pipe_depth_stencil_alpha_state){0},
-                                        &colours[at / ARRAY_SIZE(targets) % ARRAY_SIZE(colours)],
-                                        &s);
-                CHECK(s.derivative_target);
-                s.isp.object = objects[at / (ARRAY_SIZE(targets) * ARRAY_SIZE(colours))];
+                 k < 4u * FORMATS * ARRAY_SIZE(tests) * ARRAY_SIZE(colours) * ARRAY_SIZE(objects);
+                 k += form < 4u && !other ? 1u : 13u) {
+                const unsigned at = k / (4u * FORMATS), test = at % ARRAY_SIZE(tests);
+                derivative_tested_state(derivative_formats[k / 4u % FORMATS], 32, 32, false,
+                                        &tests[test],
+                                        &colours[at / ARRAY_SIZE(tests) % ARRAY_SIZE(colours)], &s);
+                s.isp.object = objects[at / (ARRAY_SIZE(tests) * ARRAY_SIZE(colours))];
                 s.flat = k & 1u, s.clamped = k >> 1 & 1u;
                 s.cb0 = cb, s.bytes = sizeof(cb), s.viewport = derivative_viewport;
                 for (unsigned u = 0; u < 2; u++) {
-                    t[u].form = taken[form];
+                    t[u].form = taken[form].form;
+                    if (shadow)
+                        t[u].form.result = SGX535_FS_RESULT_D24S8, t[u].form.compare = 4;
                     s.texture[u] = units >> u & 1u ? &t[u] : NULL;
                 }
                 const struct poulsback_frame_fragment *bound =
                     poulsback_fragment_draw(f, &s, &refusal);
+                if (!bound && taken[form].without >> shape & 1u)
+                    continue;
                 if (!bound)
                     fprintf(stderr, "shape %u form %u state %u: %s\n", shape, form, k, refusal);
-                if (!bound && form >= FORM_MADE)
-                    continue;
                 CHECK(bound && !refusal && !bound->per_instance);
                 quad_feeders(bound);
-                drawn[form]++;
             }
-        for (unsigned k = 0; units && k < ARRAY_SIZE(refused); k++) {
-            t[0].form = refused[k];
-            CHECK(!poulsback_fragment_draw(f, &s, &refusal) &&
-                  !strcmp(refusal, "mixed derivative sampling form"));
-        }
         poulsback_fragment_destroy(f);
     }
-    for (unsigned form = 0; form < ARRAY_SIZE(taken); form++)
-        CHECK(drawn[form]);
 }
 
 /* Two units read one varying: one of them moves to a coordinate of its own, unless the program
@@ -4876,10 +4881,8 @@ static void bounded_loop_fragment(int bound, enum behind_loop behind)
         return;
     }
     CHECK(f && !refusal && poulsback_fragment_unrolled(f) == unrolled);
-    struct poulsback_fragment_state state = {.derivative_target = true,
-                                             .height = 64,
-                                             .key = {.colormask = 15},
-                                             .isp = {.colormask = 15}};
+    struct poulsback_fragment_state state = {
+        .height = 64, .key = {.colormask = 15}, .isp = {.colormask = 15}};
     const bool feeds = behind == KILL_BEHIND || behind == DEPTH_BEHIND;
     const struct poulsback_frame_fragment *drawn = poulsback_fragment_draw(f, &state, &refusal);
     CHECK(drawn && !refusal && drawn->per_instance == !unrolled && (drawn->phase2 != 0) == feeds);
@@ -7363,7 +7366,6 @@ static void quad_is_drawn(const nir_shader *shader, const uint32_t *cb, uint32_t
                                            .handle = 77};
     struct poulsback_fragment_state state = {
         .height = 32,
-        .derivative_target = true,
         .texture = {&t},
         .key = {.target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15},
         .isp = {.object = SGX535_ISP_TRIANGLES, .front_ccw = 1, .colormask = 15},
@@ -9312,7 +9314,7 @@ static nir_shader *texture_shader(enum texture_form form)
     case TEX_SIZE:
         tex =
             texture_read(&b, nir_texop_txs, GLSL_SAMPLER_DIM_2D, 0, 0, nir_type_int32, 2, 1,
-                         (nir_tex_src[]){nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0))});
+                         (nir_tex_src[]){nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 1))});
         result = nir_vec4(&b, nir_i2f32(&b, nir_channel(&b, &tex->def, 0)),
                           nir_i2f32(&b, nir_channel(&b, &tex->def, 1)), z, w);
         break;

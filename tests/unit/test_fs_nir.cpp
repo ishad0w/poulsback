@@ -2598,6 +2598,10 @@ static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_sh
     for (uint32_t k = 0; k < p.constant_count; k++)
         if (p.constant[k].kind == SGX535_VERTEX_TEXTURE)
             sim->sa[k] = 0x7e000000u | (p.constant[k].value >> 2) << 4;
+        else if (p.constant[k].kind == SGX535_VERTEX_STATE &&
+                 p.constant[k].value >> 16 == SGX535_FS_CONSTANT_TEXSIZE)
+            sim->sa[k] = bits(
+                in.textures->at(p.constant[k].value >> 2 & 0x3fffu).size[p.constant[k].value & 3u]);
         else if (p.constant[k].kind == SGX535_VERTEX_LOOP_CAP && vertex_cap >= 0.0f)
             sim->sa[k] = bits(vertex_cap);
     if (mask_slot)

@@ -2874,8 +2874,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
     const bool texture_eligible =
         !apron && r->texture && r->texture->target == SGX535_TEXTURE_2D &&
         r->texture->levels >= 1u && r->texture->depth == 1u &&
-        r->texture->encoded == SGX535_TEXEL_NONE && r->texture->type == SGX535_TEXTYPE_STRIDE &&
-        r->texture->levels <= 30u &&
+        r->texture->type == SGX535_TEXTYPE_STRIDE && r->texture->levels <= 30u &&
         (r->texture->format == SGX535_TEXEL_R8G8B8A8_UNORM ||
          poulsback_texture_filters(r->texture)) &&
         (((r->texture->width & (r->texture->width - 1u)) == 0u &&
@@ -2898,7 +2897,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
         }
     }
     if (refused || !r->image || r->native_depth || r->slice_owner || r->stage_owner ||
-        util_format_is_depth_or_stencil(r->format) || util_format_is_srgb(r->format) ||
+        util_format_is_depth_or_stencil(r->format) ||
         (!copy &&
          (r->base.bind & (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_DISPLAY_TARGET))) ||
         (!copy && (apron ? !apron_eligible : !linear_2d && !texture_eligible)) ||

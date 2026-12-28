@@ -169,7 +169,9 @@ static nir_def *read_unit(nir_builder *b, nir_def *uv, unsigned unit)
     nir_builder_instr_insert(b, &tex->instr);
     return &tex->def;
 }
-static nir_shader *program(uint32_t units, bool derivative)
+/* What a program does beside its reads. */
+enum work { NOTHING, GRADIENT, FINE_GRADIENT, LOOP };
+static nir_shader *program(uint32_t units, enum work work)
 {
     static const nir_shader_compiler_options options = {0};
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "stipple");
@@ -182,8 +184,21 @@ static nir_shader *program(uint32_t units, bool derivative)
     for (unsigned unit = 0; unit < 32; unit++)
         if (units >> unit & 1u)
             colour = nir_fadd(&b, colour, read_unit(&b, uv, unit));
-    if (derivative)
+    if (work == GRADIENT)
         colour = nir_ddx(&b, colour);
+    if (work == FINE_GRADIENT)
+        colour = nir_ddx_fine(&b, colour);
+    if (work == LOOP) { /* each pixel leaves it by itself */
+        nir_variable *sum = nir_local_variable_create(b.impl, glsl_vec4_type(), "sum");
+        nir_store_var(&b, sum, colour, 15);
+        nir_loop *loop = nir_push_loop(&b);
+        nir_def *so_far = nir_load_var(&b, sum);
+        nir_break_if(&b, nir_flt(&b, nir_imm_float(&b, 1.0f), nir_channel(&b, so_far, 0)));
+        nir_store_var(&b, sum, nir_fadd(&b, so_far, nir_imm_vec4(&b, .25f, .5f, .125f, .0625f)),
+                      15);
+        nir_pop_loop(&b, loop);
+        colour = nir_load_var(&b, sum);
+    }
     nir_store_output(&b, colour, zero, .write_mask = 15, .src_type = nir_type_float32,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
@@ -246,6 +261,7 @@ static void bind_units(uint32_t units, struct poulsback_fragment_texture *textur
             .form = {.result = SGX535_FS_RESULT_U8,
                      .swizzle = {SGX535_FS_SWIZZLE_ZERO, SGX535_FS_SWIZZLE_ZERO,
                                  SGX535_FS_SWIZZLE_ZERO, SGX535_FS_SWIZZLE_R}},
+            .level0 = true,
             .handle = 100 + unit,
             .width = 32,
             .height = 32};
@@ -338,17 +354,22 @@ static void unit_choice(void)
                 {0x7f, 8, 7},  {0xff, 8, 8},    {0xf, 4, 4},      {0xff00, 8, 0},  {0x1fe, 8, 0},
                 {0x1ff, 8, 8}, {0x10000, 8, 0}, {0x7fff, 16, 15}, {0xffff, 16, 16}};
     for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
-        nir_shader *nir = program(rows[i].read, false);
+        nir_shader *nir = program(rows[i].read, NOTHING);
         CHECK(poulsback_nir_stipple_unit(nir, rows[i].limit) == rows[i].unit);
         ralloc_free(nir);
     }
     /* a read on a unit past what a bitmask holds hides none */
-    nir_shader *nir = program(0x1, false);
+    nir_shader *nir = program(0x1, NOTHING);
     nir_foreach_instr(instr, nir_start_block(nir_shader_get_entrypoint(
                                  nir))) if (instr->type == nir_instr_type_tex)
         nir_instr_as_tex(instr)
             ->sampler_index = 40;
     CHECK(poulsback_nir_stipple_unit(nir, 8) == 0);
+    ralloc_free(nir);
+    /* every element of an array of samplers is read, though its read names the first alone */
+    nir = program(0x1, NOTHING);
+    nir->info.textures_used[0] = 0xf;
+    CHECK(poulsback_nir_stipple_unit(nir, 8) == 4);
     ralloc_free(nir);
 }
 
@@ -361,7 +382,7 @@ static void variants(void)
         unsigned unit;
     } rows[] = {{0, 0}, {0x1, 1}, {0x1, 5}, {0x5, 1}, {0x7f, 7}};
     for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
-        nir_shader *nir = program(rows[i].read, false);
+        nir_shader *nir = program(rows[i].read, NOTHING);
         const unsigned reads = reads_of(nir, ~0u);
         unsigned base_reads, base_kills, variant_reads, variant_kills;
         uint32_t base_units, variant_units;
@@ -400,10 +421,11 @@ static void variants(void)
 /* What the pattern's read costs each fragment, from the backend's own words. */
 static void costs(void)
 {
-    static const uint32_t read[] = {0, 0x1, 0x7, 0x7fff};
+    static const uint32_t read[] = {0, 0x1, 0x7, 0x7fff, 0};
     for (unsigned i = 0; i < ARRAY_SIZE(read); i++) {
         const char *why = NULL;
-        nir_shader *nir = program(read[i], false);
+        const bool loop = i == ARRAY_SIZE(read) - 1u;
+        nir_shader *nir = program(read[i], loop ? LOOP : NOTHING);
         const unsigned unit = poulsback_nir_stipple_unit(nir, POULSBACK_FRAME_FRAGMENT_TEXTURES);
         nir_shader *lowered = poulsback_nir_stipple_fragment(nir, unit);
         struct poulsback_fragment *base = poulsback_fragment_create(nir, &why);
@@ -415,9 +437,9 @@ static void costs(void)
         CHECK(poulsback_fragment_samplers(base) == read[i] &&
               poulsback_fragment_samplers(stippled) == (read[i] | 1u << unit));
         printf(
-            "stipple cost, %u texture reads: %u -> %u USE instructions (+%u), %u -> %u temporaries\n",
-            (unsigned)__builtin_popcount(read[i]), base_words, stipple_words,
-            stipple_words - base_words, base_temps, stipple_temps);
+            "stipple cost, %u texture reads%s: %u -> %u USE instructions (+%u), %u -> %u temporaries\n",
+            (unsigned)__builtin_popcount(read[i]), loop ? " and a loop" : "", base_words,
+            stipple_words, stipple_words - base_words, base_temps, stipple_temps);
         /* the window position, one dependent read and a discard: a few instructions */
         CHECK(stipple_words > base_words && stipple_words <= base_words + 16 &&
               stipple_temps <= base_temps + 6);
@@ -437,7 +459,7 @@ static void every_unit(void)
     struct poulsback_fragment_state state;
     const struct poulsback_frame_fragment *bound;
     const char *why = NULL;
-    nir_shader *nir = program(0xffff, false);
+    nir_shader *nir = program(0xffff, NOTHING);
     struct poulsback_fragment *f = poulsback_fragment_create(nir, &why);
     unsigned temps;
     CHECK(f && !why);
@@ -476,7 +498,7 @@ static void draws(void)
     }
     struct poulsback_context *c = context();
     struct pipe_rasterizer_state *raster = &states[RASTER].u.raster;
-    bind_fragment(program(0, false));
+    bind_fragment(program(0, NOTHING));
     set_pattern(c, diagonal);
 
     /* no stipple on a draw it does not apply to: nothing is made or written */
@@ -533,18 +555,18 @@ static void draws(void)
     CHECK(stipple_prepare(c, MESA_PRIM_LINES) && stipple_prepare(c, MESA_PRIM_POINTS) && maps == 5);
 
     /* another program: its own variant on its own free unit, the texture is shared */
-    bind_fragment(program(0x1, false));
+    bind_fragment(program(0x1, NOTHING));
     CHECK(stipple_prepare(c, MESA_PRIM_QUADS) && maps == 6 && creates == 1);
     CHECK(states[FS].u.fs.stipple && states[FS].u.fs.stipple_unit == 1 &&
           poulsback_fragment_samplers(states[FS].u.fs.stipple) == 0x3);
     check_texture(c, bars);
-    bind_fragment(program(0x2, false));
+    bind_fragment(program(0x2, NOTHING));
     CHECK(stipple_prepare(c, MESA_PRIM_QUADS) && maps == 6);
     CHECK(states[FS].u.fs.stipple && states[FS].u.fs.stipple_unit == 0 &&
           poulsback_fragment_samplers(states[FS].u.fs.stipple) == 0x3);
 
     /* no unit left: refused by name, once decided; lines and points still draw */
-    bind_fragment(program(0xffff, false));
+    bind_fragment(program(0xffff, NOTHING));
     c->refusal = NULL;
     CHECK(!stipple_prepare(c, MESA_PRIM_TRIANGLES) &&
           !strcmp(c->refusal, "polygon stipple sampler") && !states[FS].u.fs.stipple &&
@@ -558,18 +580,22 @@ static void draws(void)
     CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && !c->refusal);
     raster->poly_stipple_enable = 1;
     /* fifteen reads leave one */
-    bind_fragment(program(0x7fff, false));
+    bind_fragment(program(0x7fff, NOTHING));
     CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && states[FS].u.fs.stipple_unit == 15);
 
-    /* a program the backend takes only without the pattern's read, by name */
-    bind_fragment(program(0, true));
+    /* a program with a gradient */
+    bind_fragment(program(0, GRADIENT));
+    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && states[FS].u.fs.stipple);
+
+    /* a program that the backend refuses, by name */
+    bind_fragment(program(0, FINE_GRADIENT));
     c->refusal = NULL;
     CHECK(!stipple_prepare(c, MESA_PRIM_TRIANGLES) &&
           !strcmp(c->refusal, "polygon stipple: derivatives") && !states[FS].u.fs.stipple);
     CHECK(stipple_prepare(c, MESA_PRIM_LINES));
 
     /* a texture that cannot be made or written: refused by name, tried again at the next draw */
-    bind_fragment(program(0, false));
+    bind_fragment(program(0, NOTHING));
     pipe_resource_reference(&c->stipple.texture, NULL);
     CHECK(destroys == 1);
     c->stipple.current = false;
@@ -638,7 +664,7 @@ static void mid_frame(void)
     }
     struct poulsback_context *c = context();
     const unsigned base = flushes, made = destroys;
-    bind_fragment(program(0, false));
+    bind_fragment(program(0, NOTHING));
 
     /* the first stippled draw: no frame is open, so nothing is submitted for the write */
     set_pattern(c, first);
@@ -708,7 +734,7 @@ static void mid_frame_renamed(void)
     }
     struct poulsback_context *c = context();
     const unsigned base = flushes, renamed = renames, made = destroys;
-    bind_fragment(program(0, false));
+    bind_fragment(program(0, NOTHING));
     rename_refused = false;
 
     set_pattern(c, first);
@@ -753,7 +779,7 @@ static void planes_write(void)
     struct pipe_transfer *transfer = NULL;
     struct poulsback_context *c = context();
     const unsigned base = flushes, renamed = renames, made = destroys;
-    bind_fragment(program(0, false));
+    bind_fragment(program(0, NOTHING));
     set_pattern(c, pattern);
     CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && c->stipple.texture == &fake_texture);
     rename_refused = false;
@@ -826,7 +852,7 @@ static void with_depth(void)
     struct pipe_rasterizer_state *raster = &states[RASTER].u.raster;
     const unsigned made = creates, written = maps, base = flushes, released = destroys;
     memset(depth, 0, sizeof(*depth));
-    bind_fragment(program(0, false));
+    bind_fragment(program(0, NOTHING));
     set_pattern(c, first);
 
     /* depth test on, any function and write mask: lines and points ignore the stipple flag (not
@@ -873,7 +899,7 @@ static void with_depth(void)
     depth->depth_enabled = 1;
     depth->depth_func = PIPE_FUNC_LESS;
     depth->depth_writemask = 1;
-    bind_fragment(program(0xffff, false));
+    bind_fragment(program(0xffff, NOTHING));
     for (unsigned i = 0; i < ARRAY_SIZE(polygons); i++) {
         c->refusal = NULL;
         CHECK(!stipple_prepare(c, polygons[i]) && c->refusal &&
@@ -883,7 +909,7 @@ static void with_depth(void)
     c->refusal = NULL;
     CHECK(stipple_prepare(c, MESA_PRIM_LINES) && stipple_prepare(c, MESA_PRIM_POINTS) &&
           !c->refusal);
-    bind_fragment(program(0, false));
+    bind_fragment(program(0, NOTHING));
 
     /* depth test off: drawn through the variant too, the depth write mask and stencil on or not;
      * the program is new, its variant is made once, the pattern is as written */
@@ -966,7 +992,7 @@ static void orientation(void)
     pattern[31] = 0x00008000u;
     struct poulsback_context *c = context();
     const unsigned base = maps, released = destroys;
-    bind_fragment(program(0, false));
+    bind_fragment(program(0, NOTHING));
     set_pattern(c, pattern);
     for (unsigned i = 0; i < ARRAY_SIZE(heights); i++) {
         const unsigned before = maps;

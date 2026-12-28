@@ -127,17 +127,17 @@ struct sgx535_texture_box {
  * address the logical level, twiddle against the stored one and never write the texels around it.
  *
  * Refused: sizes above the limits, a compressed or multi-plane NPOT cube or volume
- * (sgx535_texture_layout_encoded takes a DXT cube of one level), stride DXT. */
+ * (sgx535_texture_layout_encoded takes a DXT cube), stride DXT. */
 enum sgx535_texture_status
 sgx535_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_texture_target target,
                            enum sgx535_texel_format format, uint32_t width, uint32_t height,
                            uint32_t depth, uint32_t last_level, bool stride);
 
-/* An encoded layout: a DXT FORMAT texture with a side not a power of two, 2D or a cube of one
- * level. No witnessed form samples its blocks (EMGD's DXT is twiddled by block on power-of-two
- * sides), so its levels are RGBA8 ones, stride levels for 2D and a padded cube's face for a cube,
- * which the CPU fills from the blocks (logical size, kept after them face by face). Refused: other
- * formats and targets, power-of-two sizes, a mipmapped cube. */
+/* An encoded layout: a DXT FORMAT texture with a side not a power of two, 2D or a cube.
+ * No known form samples its blocks (DXT is twiddled by block on power-of-two sides), so its levels
+ * are RGBA8 ones, stride levels for 2D and a padded cube's for a cube, which the CPU fills from the
+ * blocks (logical size, kept after them face by face). Refused: other formats and targets,
+ * power-of-two sizes. */
 enum sgx535_texture_status sgx535_texture_layout_encoded(struct sgx535_texture_layout *layout,
                                                          enum sgx535_texture_target target,
                                                          enum sgx535_texel_format format,

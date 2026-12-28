@@ -1234,8 +1234,8 @@ One meson test per section, in the suite `captable` (all of them take under a se
 | --- | --- |
 | `F1-<target>`, `F2` | Every sampler-view claim (1D, 2D, cube, 3D; rect) at a power-of-two and an NPOT size, one level and a chain, every min and mag filter and wrap, read by an implicit-LOD fragment read |
 | `F3-<target>` | The same claims with LOD bias at the published limit, a shader bias, LOD clamps, base and max level, swizzles, a border colour, a projected read and mixed wraps |
-| `F4-<target>` | Depth sampler views: every compare function, filters and sizes, and the depth modes |
-| `V1-<target>` | F1's claims read by the vertex stage at an explicit LOD |
+| `F4-<target>` | Depth sampler views: every compare function, filters and sizes, the wraps with a border (compared and not), and the depth modes |
+| `V1-<target>` | F1's claims read by the vertex stage at an explicit LOD, and the mip filters under LOD clamps that leave one level |
 | `R1-<target>`, `R2-<target>` | Every render-target claim at each size, level and face or slice: clears, a draw, and (R2) blend equations and factors, constant colour, colour masks, dither, alpha test and depth attachments |
 | `Z1-<target>` | Depth-stencil claims: depth functions and writes, stencil functions and operations, two-sided stencil, polygon offset and clears |
 | `D1-<target>` | Display-target, scanout, shared and linear claims: created, exported as a dma-buf, imported and mapped |
@@ -1310,7 +1310,9 @@ the program ([FMAD fusion and reads](../internals/compiler/index.md)).
 The `fs-backend` suite runs a padded cube's read (`padded_cube_in_use`) on the simulator, whose
 texture unit is the stored cube, against a double-precision cube of the logical size: every face,
 tie, logical edge, gradient rate and chain level, with the words of the 2D and power-of-two cube
-reads held to their earlier hashes.
+reads held to their earlier hashes. The LOD that USE makes for a power-of-two cube's chain is
+checked so too, with nearest and linear filters, one, two and four words a texel, and in quads that
+lie on one, two or three faces.
 
 It also runs the coordinate chain of a read the texture unit filters after a wrap in USE
 (`unit_filter_chain`): REPEAT into an apron copy and the MIRRORED_REPEAT fold, sizes 1 to 2046,

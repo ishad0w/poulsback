@@ -136,6 +136,7 @@ and device.
 | <a id="hw-tex-006--a-padded-volumes-level-words"></a>HW-TEX-006 | Padded volume level words | S | [Shaders](../hardware/shaders.md#cube-and-volume-layout) |
 | <a id="hw-tex-h001"></a>HW-TEX-H001 | Padded level and temporary sampler-state behavior | T | [Shaders](../hardware/shaders.md#cube-and-volume-layout) |
 | <a id="hw-tex-007--linear-sub-texel-step"></a>HW-TEX-007 | LINEAR sub-texel step | T | [Shaders](../hardware/shaders.md#linear-sampling-precision) |
+| <a id="hw-tex-008--srgb-under-a-linear-filter"></a>HW-TEX-008 | sRGB under a LINEAR filter | T | [Shaders](../hardware/shaders.md#srgb-under-a-linear-filter) |
 | <a id="hw-tex-h002"></a>HW-TEX-H002 | Fixed-point truncation and coordinate delivery | T | [Shaders](../hardware/shaders.md#linear-sampling-precision) |
 | <a id="hw-tex-h003"></a>HW-TEX-H003 | Precision of the coordinates and gradients that the pixel PDS issues | T | [Resources](../internals/mesa/resources.md#npot-chain-within-one-period) |
 | <a id="hw-depth-h001"></a>HW-DEPTH-H001 | Lossless delivery of native window depth before D24 conversion | T | [Depth evidence](findings/depth-contract.md#selecting-a-pre-d24-observation) |

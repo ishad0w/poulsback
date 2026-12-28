@@ -413,7 +413,7 @@ struct texture_use {
     enum read_form form;
     float w_value;                /* the coordinate's w: TXL's LOD, TXB's bias, TXP's divisor */
     float lod_bias;               /* the sampler's */
-    float min_lod, max_lod;       /* max_lod < 0: the chain's last level */
+    float min_lod, max_lod;       /* max_lod < 0: GL's default, 1000 */
     int first_level, last_level;  /* the view's; first_level < 0: the whole chain */
     const unsigned char *swizzle; /* the view's, NULL: identity */
     bool border;                  /* a non-zero border colour */
@@ -477,7 +477,7 @@ static void texture_case(const struct texture_use *u)
     s.unnormalized_coords = targets[t].target == PIPE_TEXTURE_RECT && screen->caps.texrect;
     s.lod_bias = u->lod_bias;
     s.min_lod = u->min_lod;
-    s.max_lod = u->max_lod < 0 ? (float)last : u->max_lod;
+    s.max_lod = u->max_lod < 0 ? 1000.0f : u->max_lod;
     s.seamless_cube_map = screen->caps.seamless_cube_map;
     if (u->border)
         s.border_color.f[0] = 0.25f, s.border_color.f[1] = 0.5f, s.border_color.f[2] = 0.75f,
@@ -560,7 +560,8 @@ static bool colour_claim(unsigned t, unsigned f)
            !util_format_is_depth_or_stencil((enum pipe_format)f) && gl_texture(t, f);
 }
 
-/* F1, F2 and V1: every colour claim at both sizes, levels, filters and wraps. */
+/* F1, F2 and V1: every colour claim at both sizes, levels, filters and wraps; V1 under LOD clamps
+ * too. */
 static void sampled(unsigned t, bool vertex)
 {
     const bool rect = targets[t].target == PIPE_TEXTURE_RECT;
@@ -583,6 +584,19 @@ static void sampled(unsigned t, bool vertex)
                                 }
                                 texture_case(&u);
                             }
+        /* the mip filters under LOD clamps that leave one level: inside the chain, past it */
+        for (unsigned z = 0; vertex && !rect && z < 2; z++)
+            for (unsigned min = 2; min < ARRAY_SIZE(min_filters); min++)
+                for (unsigned mag = 0; mag < 2; mag++)
+                    for (unsigned l = 0; l < 2; l++) {
+                        struct texture_use u =
+                            base_use(t, f, sample_sizes[t][z], true, min, mag, 2);
+                        u.form = READ_TXL, u.w_value = 1.5f;
+                        u.min_lod = l ? 50.0f : 2.0f, u.max_lod = l ? 1000.0f : 2.0f;
+                        snprintf(u.extra, sizeof(u.extra), ",lod=1.5,min-lod=%g,max-lod=%g",
+                                 u.min_lod, u.max_lod);
+                        texture_case(&u);
+                    }
     }
 }
 
@@ -638,8 +652,9 @@ static void sampled_addons(unsigned t)
     }
 }
 
-/* F4: every depth claim read by a shadow compare, each function, filters and sizes; then the
- * depth texture modes, which st makes view swizzles, on the plain LEQUAL read. */
+/* F4: every depth claim read by a shadow compare, each function, filters and sizes; the wraps
+ * with a border, compared and not; then the depth texture modes, which st makes view swizzles, on
+ * the plain LEQUAL read. */
 static void shadowed(unsigned t)
 {
     static const struct {
@@ -668,6 +683,16 @@ static void shadowed(unsigned t)
                         snprintf(u.extra, sizeof(u.extra), ",compare=%s", funcs[func]);
                         texture_case(&u);
                     }
+            /* the wraps that take the border, compared and not */
+            for (unsigned m = 0; m < (rect ? 2u : ARRAY_SIZE(mins)); m++)
+                for (unsigned k = 0; k < 8; k++) {
+                    struct texture_use u = base_use(t, f, sample_sizes[t][z], mins[m] > 1, mins[m],
+                                                    k & 1u, k & 2u ? 4 : 3);
+                    if (k & 4u)
+                        u.form = READ_SHADOW, u.compare = PIPE_FUNC_LEQUAL;
+                    snprintf(u.extra, sizeof(u.extra), ",compare=%s", k & 4u ? "LEQUAL" : "NONE");
+                    texture_case(&u);
+                }
             for (unsigned m = 0; m < ARRAY_SIZE(modes); m++) {
                 struct texture_use u = base_use(t, f, sample_sizes[t][z], false, 0, 0, 2);
                 u.form = READ_SHADOW, u.compare = PIPE_FUNC_LEQUAL, u.swizzle = modes[m].swizzle;

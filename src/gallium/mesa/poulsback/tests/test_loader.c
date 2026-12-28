@@ -248,8 +248,7 @@ static unsigned caps_layouts(struct pipe_screen *screen)
             t.array_size = t.target == PIPE_TEXTURE_CUBE ? 6 : 1;
             for (t.last_level = 0; t.last_level <= (t.target == PIPE_TEXTURE_RECT ? 0 : 5);
                  t.last_level += 5)
-                /* every 32 x 32 one has a layout, a mipmapped DXT cube's included (the
-                 * refused DXT cube chain is a side not a power of two: test_texture.c) */
+                /* every 32 x 32 one has a layout, a mipmapped DXT cube's included */
                 if (!(!t.last_level &&
                       (t.target == PIPE_TEXTURE_2D || t.target == PIPE_TEXTURE_RECT) &&
                       (f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM))) {

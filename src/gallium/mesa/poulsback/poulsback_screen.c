@@ -135,10 +135,8 @@ static bool is_format_supported(struct pipe_screen *s, enum pipe_format format,
         const bool packed =
             format == PIPE_FORMAT_B5G6R5_UNORM || format == PIPE_FORMAT_B5G5R5A1_UNORM ||
             format == PIPE_FORMAT_B5G5R5X1_UNORM || format == PIPE_FORMAT_B4G4R4A4_UNORM;
-        /* Mesa asserts a cube format for S3TC, though the creation of a mipmapped NPOT DXT cube is
-         * refused (poulsback_texture.c). A rectangle takes the float and sRGB forms only, sampled: st
-         * has no fallback format for them, and the others pick BGRA8 or BGRX8, which a frame can
-         * render. */
+        /* A rectangle takes the float and sRGB forms only, sampled: st has no fallback format for
+         * them, and the others pick BGRA8 or BGRX8, which a frame can render. */
         const bool rect =
             target == PIPE_TEXTURE_RECT &&
             (format == PIPE_FORMAT_R16G16B16A16_FLOAT || format == PIPE_FORMAT_R32G32B32A32_FLOAT ||

@@ -12,6 +12,7 @@
 #include "nir_loop_trips.h"
 #include "nir_taint.h"
 #include "nir_uniform_selects.h"
+#include "sgx535_fs.h"
 #include "sgx535_spill.h"
 #include "sgx535_vertex_nir.h"
 #include "util/bitset.h"
@@ -1409,6 +1410,23 @@ static bool texture_words(struct work *w, uint32_t sampler, uint32_t *out)
     return true;
 }
 
+/* The size of level 0, which only the lowering of a rectangle read asks for: words of the draw. */
+static bool texture_size(struct work *w, const nir_tex_instr *t)
+{
+    const int lod = nir_tex_instr_src_index(t, nir_tex_src_lod);
+    if (t->num_srcs != 1u || lod < 0 || !nir_src_is_const(t->src[lod].src) ||
+        nir_src_as_float(t->src[lod].src) != 0.0 || t->is_array || t->def.num_components > 3u ||
+        t->texture_index >= SGX535_VERTEX_SAMPLERS)
+        return refuse(w, "vertex texture query");
+    for (unsigned c = 0; c < t->def.num_components; c++)
+        if (!constant(w, SGX535_VERTEX_STATE,
+                      SGX535_FS_CONSTANT_TEXSIZE << 16 | t->texture_index << 2 | c,
+                      &w->def[t->def.index][c]))
+            return false;
+    w->defined[t->def.index] = true;
+    return true;
+}
+
 /* A txl of a 2D, cube or 3D sampler, which nir_lower_tex made of the other reads: one SAMPLE,
  * SAMPLE_CUBE (a direction or a volume's coordinate) or SAMPLE_COMPARE (a 2D shadow read, whose
  * reference is third and which only an expanded read makes), and a CHANNEL for each component read.
@@ -1430,6 +1448,7 @@ static bool texture(struct work *w, const nir_tex_instr *t)
     case nir_texop_txf:
         return refuse(w, "vertex texture fetch");
     case nir_texop_txs:
+        return texture_size(w, t);
     case nir_texop_query_levels:
     case nir_texop_texture_samples:
         return refuse(w, "vertex texture query");

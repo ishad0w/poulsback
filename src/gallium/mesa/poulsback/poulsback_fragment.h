@@ -139,7 +139,8 @@ struct poulsback_fragment_texture {
      * (poulsback_fragment_texture_bytes): each level's words, a stride one's by plane, and size */
     uint32_t level_words[SGX535_FS_MAX_STRIDE_LEVELS][4][3];
     uint32_t level_size[SGX535_FS_MAX_STRIDE_LEVELS][2];
-    /* a padded cube's levels: F32 logical size, F32 2 / stored size */
+    /* a padded cube's levels, and a vertex POT_BASE read's: F32 logical size, F32 2 / stored size
+     */
     uint32_t cube_scale[SGX535_FS_MAX_CUBE_LEVELS][2];
 };
 /* The bytes of T that have contents: what a copy takes and a compare may look at. */
@@ -152,8 +153,7 @@ static inline size_t poulsback_fragment_texture_bytes(const struct poulsback_fra
 }
 struct poulsback_fragment_state {
     bool flat;
-    bool clamped;           /* the vertex colour lies in [0, 1] (clamp_vertex_color) */
-    bool derivative_target; /* the target and tests take a program with derivatives */
+    bool clamped; /* the vertex colour lies in [0, 1] (clamp_vertex_color) */
     /* the vertex outputs that are the same on every vertex, by location below 64: a draw of filled
      * triangles may iterate them flat */
     uint64_t invariant;
@@ -180,9 +180,6 @@ struct poulsback_fragment_state {
     const uint32_t *viewport;
     uint64_t frame; /* the open frame's number (0: none yet): its memory copy */
 };
-/* Whether T's words are the dependent gamma read's one witnessed form: one BGRA8
- * stride plane, nearest and clamped, with the descriptor's actual dimensions. */
-bool poulsback_fragment_gamma_canonical(const struct poulsback_fragment_texture *t);
 /* The SA word of a constant of KIND and VALUE from the textures T of UNITS into *WORD. False for a
  * kind that is no texture's or a word the capture did not fill. */
 bool poulsback_fragment_texture_constant(const struct poulsback_fragment_texture *t, uint32_t units,

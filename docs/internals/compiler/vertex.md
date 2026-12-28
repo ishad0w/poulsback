@@ -711,9 +711,8 @@ take CDIM 2 as the fragment stage's volume reads do.
 Each has a `CHANNEL` placeholder for each component of the result the program reads.
 
 A read without a LOD is read at LOD 0, and a projective or 1D read is made a 2D one
-(`nir_lower_tex`). Mesa makes a rectangle read a 2D one too, but divides its coordinate by the
-texture's size, and that size query is refused below. Only a constant coordinate of zero needs no
-size: such a read is left as a plain 2D one and draws.
+(`nir_lower_tex`). So is a rectangle read, whose coordinate is divided by the texture's size:
+`SGX535_VERTEX_STATE` constants (the fragment stage's `TEXSIZE`), which the draw fills.
 
 A sampler array's element (GLSL 1.20 indexes one by a constant or a loop index; st passes the
 array's first unit and the index as a texture and sampler offset) is one unit's read:
@@ -734,7 +733,7 @@ the textures it captures for the units `poulsback_vertex_shader_samplers` names
 
 Refused by name:
 
-- gradients, fetches, size and level queries, gathers, and the shadow compare of a cube
+- gradients, fetches, other size and level queries, gathers, and the shadow compare of a cube
   or a volume;
 - other dimensions (1D and external reads are 2D ones above, an RGB
   EGLImage being a 2D texture);
@@ -802,8 +801,8 @@ stages read the same values from the same words:
     weights; a chain's GL_CLAMP takes the border in its bilinear level reads,
     which follow `min_linear` and `mag_linear`.
 
-    The depth capture refuses a nearest single-level compare with a border in
-    both stages.
+    A one-level read whose min and mag filters differ is a chain of one level
+    (`levels` 1), of any format.
 
 - GL's level (`levels`, `mip`, `min_linear`, `mag_linear`): each level of a
   stride, depth or volume chain read through its own words and sizes
@@ -813,8 +812,7 @@ stages read the same values from the same words:
     Under `NEAREST_MIPMAP_*` (`mip` 1) the level with lambda above k - 1/2 is
     selected; under `LINEAR_MIPMAP_*` (`mip` 2) each level is weighted by `max(0,
     1 - |clamp(lambda, 0, q) - k|)`. The mag filter's read is selected where
-    lambda is at most the cutoff (0.5 under a LINEAR mag and a mip filter, else
-    0).
+    lambda is at most the cutoff (0.5 with `lod_cutoff`, else 0).
 
 - A padded volume (`volume`): each coordinate of level k mapped into the stored
   texels after its wrap, `clamp(c n_k / p_k, 1 / 2p_k, (n_k - 1/2) / p_k)`,
@@ -843,7 +841,7 @@ of the unit's `SGX535_VERTEX_TEXTURE` constants, which no read uses any more. A 
 ### LOD cutoff for NEAREST_MIPMAP with LINEAR magnification
 
 A sampler whose min filter is `NEAREST_MIPMAP_*` and mag filter `LINEAR` has
-`lod_cutoff` set in its form.
+`lod_cutoff` set in its form, for a texture of one level too.
 
 The problem: GL (ES 2.0 3.7.7) reads an LOD up to 0.5 as magnification for that
 pair, but the texture unit's magnification ends at LOD 0, so in (0, 0.5] it

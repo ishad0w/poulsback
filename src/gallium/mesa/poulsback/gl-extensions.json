@@ -196,8 +196,7 @@
   "rule": "piglit tests of advertised names that failed. Under unnamed only the counts were kept, not the tests' names; the names there are all mesa-always-on.",
   "named": {
    "ARB_framebuffer_object": {
-    "fbo-attachments-blit-scaled-linear": "a linear scaled blit from a rectangle texture against the same blit from a 2D renderbuffer: 8 of 25 scales (0.7, 1.3, 1.7, 1.8, 2.2, 2.3, 2.4, 2.5) differ, each at one pixel by at most 4/255 (Dell). Cause unknown. Ruled out: FRCP, which is exact (measured on the Dell, docs/internals/compiler/index.md); the coordinate bias, since a constant shift of 2/4096 texel would fail 18 to 22 scales; a hardware limit",
-    "fbo-cubemap": "fails on the Dell with or without the extension"
+    "fbo-attachments-blit-scaled-linear": "a linear scaled blit from a rectangle texture against the same blit from a 2D renderbuffer: 8 of 25 scales (0.7, 1.3, 1.7, 1.8, 2.2, 2.3, 2.4, 2.5) differ, each at one pixel by at most 4/255 (GMA 500). Cause unknown. Ruled out: FRCP, which rounded 14 of 15 values correctly and one an ulp low (docs/internals/compiler/vertex.md); the coordinate bias, since a constant shift of 2/4096 texel would fail 18 to 22 scales; a hardware limit"
    },
    "ARB_texture_rg": {
     "fbo-blending-formats": "the GL_R16 and GL_RG16 subtests only: st stores both in B8G8R8A8 (no 16-bit render target), and DST_ALPHA read the stored fragment alpha there (0.851 for 0.800) when it was measured. fbo-force-alpha.patch now forces it to one for red and red-green colour; the test has not been run since"

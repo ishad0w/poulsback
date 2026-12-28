@@ -513,7 +513,7 @@ static void levels_read(struct expander *x, uint32_t sampler, const struct sgx53
     }
     if (f->mag_linear != f->min_linear) {
         const struct level l = chain_level(x, sampler, f, 0);
-        const float cutoff = f->mag_linear && f->mip ? 0.5f : 0.0f;
+        const float cutoff = f->lod_cutoff ? 0.5f : 0.0f; /* of one level too */
         filtered(x, sampler, f, &l, f->mag_linear, c, zero, ref, level);
         for (unsigned g = 0; g < 4u; g++)
             v[g] =

@@ -767,9 +767,8 @@ target and uses blend state slot zero for each pass:
 A two-phase visibility test requires equal front/back stencil references, value
 masks and write masks, except the stencil variant below that tests the face.
 
-Programs with derivatives draw on the targets and states that
-[native derivatives](../compiler/fragment.md#native-derivatives) lists; any other draw of
-one is refused as "derivatives require a supported target" or by its sampling form.
+A program with derivatives draws on every target and in every state like another; only a
+[sampling form](../compiler/fragment.md#derivatives-with-sampling) can refuse its draw.
 
 ### Alpha tests that always pass
 
@@ -992,7 +991,7 @@ Skip names:
 | Case | Skipped as |
 | --- | --- |
 | A program that reads every unit | "polygon stipple sampler" |
-| One the backend refuses with the extra read, for example a derivative program | "polygon stipple: " and its reason |
+| One the backend refuses with the extra read and discard | "polygon stipple: " and its reason |
 | A texture that cannot be made or written | "polygon stipple texture" |
 
 ### Depth
@@ -1209,8 +1208,9 @@ candidates](../compiler/fragment.md#fold-candidates)), and the program is kept a
   100 frames, and 36 of their draws are skipped.
 - A draw whose key has no variant is skipped with the reason of the program's own refusal: the
   variant is refused too, the budget is spent, or a dword lies past the constant buffer.
-- A draw whose variant is refused by the draw's state, as a derivative is under the alpha test, is
-  skipped with the variant's reason. The variant stays for draws in another state.
+- A draw whose variant is refused by the draw's state, as a discard is under a stencil test whose
+  faces have two references, is skipped with the variant's reason. The variant stays for draws in
+  another state.
 - A key whose variant is refused keeps its slot like any other, so it is not compiled again while it
   stays there. New keys that no variant can draw cost what the budget has: 16 compiles, then one
   every 64 frames.

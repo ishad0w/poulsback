@@ -359,6 +359,12 @@ with its own wait.
 [Fragment observations](../re/findings/fragment-state-and-textures.md#textures) and
 [HW-LINK-003](../re/register.md#hw-link-003--task-entries)
 
+### sRGB under a linear filter
+
+With GAMMA set, the unit blends the encoded texels and decodes the result, within a level, between
+two levels, on a cube's face and in a volume, on a GMA 500 and on a GMA 600
+([HW-TEX-008](../re/register.md#hw-tex-008--srgb-under-a-linear-filter)).
+
 ## Cube and volume layout
 
 This section gives the storage layout of mipmapped cubes, the model

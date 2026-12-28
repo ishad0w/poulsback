@@ -5765,9 +5765,14 @@ static float grid_value(int x, int y, int z, unsigned ch)
         return 0.125f * grid_float(x, y, z, 0);
     if (grid.decode && grid.texel == SGX535_VERTEX_TEXEL_U8X4 && ch < 3u)
         return gl_srgb(sample_unorm8(grid_byte(x, y, z, ch)));
-    return grid.texel == SGX535_VERTEX_TEXEL_U8X4        ? sample_unorm8(grid_byte(x, y, z, ch))
-           : grid.texel == SGX535_VERTEX_TEXEL_F32 && ch ? (ch == 3u ? 1.0f : 0.0f)
-                                                         : grid_float(x, y, z, ch);
+    const unsigned channels =
+        grid.texel == SGX535_VERTEX_TEXEL_U8 || grid.texel == SGX535_VERTEX_TEXEL_F32 ? 1u
+        : grid.texel == SGX535_VERTEX_TEXEL_U88                                       ? 2u
+                                                                                      : 4u;
+    if (ch >= channels)
+        return ch == 3u ? 1.0f : 0.0f;
+    return grid.texel <= SGX535_VERTEX_TEXEL_U88 ? sample_unorm8(grid_byte(x, y, z, ch))
+                                                 : grid_float(x, y, z, ch);
 }
 static uint32_t grid_half(float f) /* exact values only: normal, 11 significant bits */
 {
@@ -5838,6 +5843,12 @@ static uint32_t grid_sample(void *data, unsigned sampler, unsigned plane, const 
         CHECK(!plane);
         return (uint32_t)grid_byte(x, y, z, 2) | (uint32_t)grid_byte(x, y, z, 1) << 8 |
                (uint32_t)grid_byte(x, y, z, 0) << 16 | (uint32_t)grid_byte(x, y, z, 3) << 24;
+    case SGX535_VERTEX_TEXEL_U8:
+    case SGX535_VERTEX_TEXEL_U88: /* the unit repeats the texel over the dword */
+        CHECK(!plane);
+        bits = grid_byte(x, y, z, 0);
+        bits |= (uint32_t)grid_byte(x, y, z, grid.texel == SGX535_VERTEX_TEXEL_U88) << 8;
+        return bits | bits << 16;
     case SGX535_VERTEX_TEXEL_F16X4:
         CHECK(plane < 2u);
         return grid_half(grid_float(x, y, z, 2u * plane)) |
@@ -5939,7 +5950,7 @@ static float gl_lambda(float lod)
     const float bias = fminf(fmaxf(grid.lod[0], -grid.lod[3]), grid.lod[3]);
     return fminf(fmaxf(lod + bias, grid.lod[1]), grid.lod[2]);
 }
-/* A padded cube's GL read: the logical face texel of level LEVEL, nearest. */
+/* A cube's GL read: the logical face texel of level LEVEL, nearest. */
 static float gl_cube(const struct sgx535_vertex_sampler *f, const float d[3], unsigned c,
                      unsigned level)
 {
@@ -5954,10 +5965,11 @@ static float gl_cube(const struct sgx535_vertex_sampler *f, const float d[3], un
 static float gl_read(const struct sgx535_vertex_sampler *f, const float coord[4], unsigned c)
 {
     const float lambda = gl_lambda(coord[3]);
-    if (f->cube) {
+    if (grid.cube) { /* without a map the unit takes the level, up to the last */
         const unsigned first = f->cube == SGX535_FS_PADDED_POT_BASE ? f->cube_first : 0u;
         unsigned level = first;
-        if (f->cube == SGX535_FS_PADDED_CHAIN || (f->cube == SGX535_FS_PADDED_POT_BASE && f->mip))
+        if (!f->cube || f->cube == SGX535_FS_PADDED_CHAIN ||
+            (f->cube == SGX535_FS_PADDED_POT_BASE && f->mip))
             while (level + 1u < f->cube_levels && lambda > (float)(level - first) + 0.5f)
                 level++;
         return gl_cube(f, coord, c, level);
@@ -5967,7 +5979,7 @@ static float gl_read(const struct sgx535_vertex_sampler *f, const float coord[4]
                               : gl_level(f, coord, c, grid_nearest(lambda), false);
     if (!f->levels)
         return gl_level(f, coord, c, 0, f->linear);
-    const float cutoff = f->mag_linear && !f->min_linear && f->mip ? 0.5f : 0.0f;
+    const float cutoff = f->lod_cutoff ? 0.5f : 0.0f;
     if (lambda <= cutoff)
         return gl_level(f, coord, c, 0, f->mag_linear);
     if (!f->mip)
@@ -6296,11 +6308,12 @@ static void level_sweep(const struct sgx535_vertex_sampler *form)
 }
 static void test_expanded_levels(void)
 {
-    static const uint8_t filters[][3] = {/* mip, min LINEAR, mag LINEAR */
-                                         {1, 0, 0}, {1, 0, 1}, {1, 1, 1}, {2, 0, 0},
-                                         {2, 1, 1}, {2, 1, 0}, {0, 1, 0}, {0, 0, 1}};
-    static const uint8_t texels[] = {SGX535_VERTEX_TEXEL_U8X4, SGX535_VERTEX_TEXEL_F16X4,
-                                     SGX535_VERTEX_TEXEL_F32, SGX535_VERTEX_TEXEL_F32X4};
+    /* mip, min LINEAR, mag LINEAR, the cutoff at 0.5; the last is one level under a mip filter */
+    static const uint8_t filters[][4] = {{1, 0, 0}, {1, 0, 1, 1}, {1, 1, 1}, {2, 0, 0},   {2, 1, 1},
+                                         {2, 1, 0}, {0, 1, 0},    {0, 0, 1}, {0, 0, 1, 1}};
+    static const uint8_t texels[] = {SGX535_VERTEX_TEXEL_U8X4, SGX535_VERTEX_TEXEL_U8,
+                                     SGX535_VERTEX_TEXEL_U88,  SGX535_VERTEX_TEXEL_F16X4,
+                                     SGX535_VERTEX_TEXEL_F32,  SGX535_VERTEX_TEXEL_F32X4};
     for (unsigned t = 0; t < sizeof(texels); t++)
         for (unsigned n = 0; n < sizeof(filters) / sizeof(*filters); n++) {
             grid = (__typeof__(grid)){.w = 7,
@@ -6315,7 +6328,8 @@ static void test_expanded_levels(void)
                 .levels = filters[n][0] ? 3 : 1,
                 .mip = filters[n][0],
                 .min_linear = filters[n][1],
-                .mag_linear = filters[n][2]});
+                .mag_linear = filters[n][2],
+                .lod_cutoff = filters[n][3]});
         }
     /* a depth chain's compare per tap, then the levels' weights */
     grid = (__typeof__(grid)){.w = 7,
@@ -6377,7 +6391,8 @@ static void test_expanded_levels(void)
                 .levels = filters[n][0] ? 3 : 1,
                 .mip = filters[n][0],
                 .min_linear = filters[n][1],
-                .mag_linear = filters[n][2]});
+                .mag_linear = filters[n][2],
+                .lod_cutoff = filters[n][3]});
         }
     /* a padded volume's one level under LINEAR filters with GL_CLAMP on every axis */
     grid = (__typeof__(grid)){.w = 5,
@@ -6415,6 +6430,7 @@ static void test_expanded_levels(void)
             .mip = filters[n][0],
             .min_linear = filters[n][1],
             .mag_linear = filters[n][2],
+            .lod_cutoff = filters[n][3],
             .volume = 1});
     }
     /* a decoded sRGB chain or level under every filter: each level's words without gamma (one
@@ -6434,7 +6450,8 @@ static void test_expanded_levels(void)
             .levels = filters[n][0] ? 3 : 1,
             .mip = filters[n][0],
             .min_linear = filters[n][1],
-            .mag_linear = filters[n][2]});
+            .mag_linear = filters[n][2],
+            .lod_cutoff = filters[n][3]});
     }
     /* a decoded sRGB chain: bilinear level 0 up to lambda 0.5, else the unit's nearest level */
     grid = (__typeof__(grid)){.w = 8,
@@ -6445,7 +6462,8 @@ static void test_expanded_levels(void)
                               .lod = {0.0f, -1.0f, 8.0f, 16.0f}};
     level_sweep(&(struct sgx535_vertex_sampler){
         .texel = SGX535_VERTEX_TEXEL_U8X4, .expand = 1, .decode = 1, .lod = 1, .select = 1});
-    /* padded cubes: logical 5 in stored 8 (REMAP, CHAIN), and a POT chain read from level 1 */
+    /* cubes: logical 5 in stored 8 (REMAP, CHAIN), a POT chain read from level 1, and one whose
+     * level the unit picks at the read's LOD */
     static const float directions[][4][4] = {
         {{0.9f, 0.2f, -0.3f, 0.2f},
          {-0.8f, 0.5f, 0.1f, 0.8f},
@@ -6462,11 +6480,18 @@ static void test_expanded_levels(void)
     } cubes[] = {{5, 8, 1, SGX535_FS_PADDED_REMAP, 0, 0},
                  {5, 8, 3, SGX535_FS_PADDED_CHAIN, 0, 1},
                  {8, 8, 4, SGX535_FS_PADDED_POT_BASE, 1, 1},
-                 {8, 8, 4, SGX535_FS_PADDED_POT_BASE, 2, 0}};
+                 {8, 8, 4, SGX535_FS_PADDED_POT_BASE, 2, 0},
+                 {8, 0, 4, 0, 0, 0}};
+    /* MIN_LOD and MAX_LOD: none, one level left (inside, the last, past it), and MIN_LOD above
+     * MAX_LOD, which wins */
+    static const float clamps[][2] = {
+        {-1.0f, 8.0f}, {1.0f, 1.0f}, {2.0f, 1000.0f}, {50.0f, 1000.0f}, {3.0f, 1.0f}};
     /* each also as an sRGB view: its storage's TEXTURE_DECODE words, decoded in USE */
-    for (unsigned decode = 0; decode < 2u; decode++)
+    for (unsigned run = 0; run < 2u * sizeof(clamps) / sizeof(*clamps); run++)
         for (unsigned n = 0; n < sizeof(cubes) / sizeof(*cubes); n++)
             for (unsigned k = 0; k < sizeof(directions) / sizeof(*directions); k++) {
+                const unsigned decode = run & 1u;
+                const float *clamp = clamps[run >> 1];
                 float coord[4][4];
                 grid = (__typeof__(grid)){.w = cubes[n].n,
                                           .p = {cubes[n].p},
@@ -6474,13 +6499,14 @@ static void test_expanded_levels(void)
                                           .texel = SGX535_VERTEX_TEXEL_U8X4,
                                           .decode = (uint8_t)decode,
                                           .levels = cubes[n].levels,
-                                          .lod = {0.0f, -1.0f, 8.0f, 16.0f}};
+                                          .lod = {0.0f, clamp[0], clamp[1], 16.0f}};
                 memcpy(coord, directions[k], sizeof(coord));
                 grid_run(&(struct sgx535_vertex_sampler){.texel = SGX535_VERTEX_TEXEL_U8X4,
                                                          .expand = 1,
                                                          .decode = (uint8_t)decode,
                                                          .target = SGX535_VERTEX_TARGET_CUBE,
                                                          .mip = cubes[n].mip,
+                                                         .lod = run > 1u,
                                                          .cube = cubes[n].cube,
                                                          .cube_levels = (uint8_t)cubes[n].levels,
                                                          .cube_first = cubes[n].first},

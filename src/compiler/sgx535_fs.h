@@ -214,7 +214,7 @@ enum sgx535_fs_wrap {
     SGX535_FS_WRAP_CLAMP,
 };
 enum sgx535_fs_decode {
-    SGX535_FS_DECODE_NONE,      /* the texture unit's GAMMA only */
+    SGX535_FS_DECODE_NONE,      /* the texture unit's GAMMA, behind its filter */
     SGX535_FS_DECODE_DEPENDENT, /* GAMMA for a direct read, USE for any other */
     SGX535_FS_DECODE_ALWAYS,    /* USE for every read of the unit */
 };
@@ -227,13 +227,15 @@ enum sgx535_fs_padded {
     SGX535_FS_PADDED_REMAP,  /* one level, min and mag alike, so the unit's LOD does not matter */
     SGX535_FS_PADDED_FILTER, /* one level, min and mag differ: USE computes the LOD that picks */
     SGX535_FS_PADDED_CHAIN,  /* min and mag NEAREST, NEAREST_MIPMAP_NEAREST: USE picks the level */
-    /* A power-of-two cube's CHAIN. The unit's own LOD steps a level up in a quad whose helper
-     * pixels cross a face, so USE picks the level; a read USE cannot make, or that does not fit, is
-     * the unit's. */
+    /* A power-of-two cube's chain of any length, whose directions need no map. The unit's own LOD
+     * is a level off, either way, in a quad whose pixels lie on more than one face, so USE
+     * computes GL's lambda and the unit reads at it; a read USE cannot make, or that does not fit,
+     * is the unit's. */
     SGX535_FS_PADDED_POT_CHAIN,
-    /* A power-of-two cube's nearest chain viewed from a level above 0. The unit finds face f at f
+    /* The same from a level above 0, or under a MIN_LOD of 1 or more. The unit finds face f at f
      * times the bytes of the chain its words name (HW-TEX-001), so the words name the chain from
-     * level 0 and USE picks the level from padded_first on. No unit read stands in. */
+     * level 0, and USE applies GL's bias and clamps from padded_first on. The
+     * unit's read cannot stand in. */
     SGX535_FS_PADDED_POT_BASE,
 };
 /* A volume whose level l of max(N >> l, 1) texels an axis lies in the corner of a stored level of
@@ -264,8 +266,8 @@ struct sgx535_fs_sampler {
     /* 1: the bilinear filter made in USE from four nearest reads, each wrapped; a volume's from two
      * slices of four */
     uint8_t linear;
-    /* An sRGB view (U16X4) read in a form that has no gamma read: the storage (result STORAGE)
-     * through words without GAMMA, decoded in USE; per tap under DECODE_LINEAR. */
+    /* An sRGB view (U16X4) whose form cannot take the unit's gamma read: the storage (result
+     * STORAGE) through words without GAMMA, decoded in USE; per tap under DECODE_LINEAR. */
     uint8_t decode; /* enum sgx535_fs_decode */
     uint8_t storage, decode_linear;
     /* 1: USE chooses between minification and magnification on a decoded chain (min
@@ -279,12 +281,14 @@ struct sgx535_fs_sampler {
     uint8_t stride_mip_linear;
     uint8_t stride_spatial_linear; /* the bilinear filter in USE within each level */
     uint8_t fractional_lod_clamp;  /* a full-view descriptor, the LOD clamped in USE */
-    /* A packed depth chain. Filters are 0 nearest, 1 linear; mip is 0 none, 1 nearest, 2 linear. */
+    /* A packed depth chain, or one level read under two filters. Filters are 0 nearest, 1 linear;
+     * mip is 0 none, 1 nearest, 2 linear. */
     uint8_t depth_levels, depth_min_linear, depth_mag_linear, depth_mip;
-    /* enum sgx535_fs_padded, and the levels whose sizes the read takes from
-     * SGX535_FS_CONSTANT_CUBE_SCALE */
+    /* enum sgx535_fs_padded, and the chain's levels (0 for a POT_CHAIN), whose sizes a padded
+     * cube's read takes from SGX535_FS_CONSTANT_CUBE_SCALE */
     uint8_t padded_cube, padded_levels;
     uint8_t padded_first;  /* a POT_BASE read's first level, below padded_levels */
+    uint8_t padded_min;    /* a POT_CHAIN read under a MIN_LOD below 1 that changes its level */
     uint8_t padded_volume; /* enum sgx535_fs_padded_volume */
     /* VOLUME_MIP's levels and filter bits */
     uint8_t volume_levels, volume_filter;
@@ -420,8 +424,10 @@ enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_NONE,
     SGX535_FS_CONSTANT_UNIFORM,     /* value: constant buffer dword */
     SGX535_FS_CONSTANT_UNIFORM_INT, /* value: constant buffer dword holding an int, as F32 */
-    SGX535_FS_CONSTANT_TEXSIZE,     /* value: sampler << 2 | dimension, the size as F32 */
-    SGX535_FS_CONSTANT_LITERAL,     /* value: the bits */
+    /* value: sampler << 2 | dimension, the size as F32; dimension 3: log2(width / 2), what a cube's
+     * lambda adds for its size */
+    SGX535_FS_CONSTANT_TEXSIZE,
+    SGX535_FS_CONSTANT_LITERAL, /* value: the bits */
     /* value: sampler << 4 | plane << 2 | word (DOUTT0-2), | SGX535_FS_TEXTURE_EXPLICIT */
     SGX535_FS_CONSTANT_TEXTURE,
     SGX535_FS_CONSTANT_FRAG_Y,     /* the target's height: y = height - y */
@@ -435,7 +441,8 @@ enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_BORDER,
     /* The constant memory's power-of-two extent - 1, an index mask. */
     SGX535_FS_CONSTANT_MEMORY_MASK,
-    /* value as TEXTURE's, for a read decoded in USE: word 0 without GAMMA, nearest */
+    /* value as TEXTURE's, for a read decoded in USE: word 0 without GAMMA, nearest but for
+     * a DEPENDENT form without DECODE_LINEAR, whose filter is the unit's */
     SGX535_FS_CONSTANT_TEXTURE_DECODE,
     /* value: sampler << 4 | word, for a lod_select read's magnifying taps: level 0 alone */
     SGX535_FS_CONSTANT_TEXTURE_LEVEL0,

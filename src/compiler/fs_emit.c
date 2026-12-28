@@ -771,7 +771,7 @@ static uint16_t sgx535_fs_decoded_units(const struct sgx535_fs_instruction *ir, 
             ir[i].op == SGX535_FS_TEX ? &key->sampler[ir[i].index] : NULL;
         if (s && s->result == SGX535_FS_RESULT_U16X4 &&
             (s->decode == SGX535_FS_DECODE_ALWAYS ||
-             (s->decode && !sgx535_fs_direct(ir, key, 0, &ir[i]))))
+             (s->decode == SGX535_FS_DECODE_DEPENDENT && !sgx535_fs_direct(ir, key, 0, &ir[i]))))
             units = (uint16_t)(units | 1u << ir[i].index);
     }
     *out = *key;
@@ -788,7 +788,7 @@ static bool srgb_decode(struct emitter *e, struct sgx535_use_operand dst,
                         struct sgx535_use_operand src)
 {
     /* IEC 61966-2-1: c < 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055)^2.4 */
-    static const uint32_t bits[5] = {0x3f7298d3u /* 1 / 1.055 */, 0x3d55a7efu /* 0.055 / 1.055 */,
+    static const uint32_t bits[5] = {0x3f72a76eu /* 1 / 1.055 */, 0x3d558919u /* 0.055 / 1.055 */,
                                      0x4019999au /* 2.4 */, 0x3d9e8391u /* 1 / 12.92 */,
                                      0x3d25aee6u /* 0.04045 */};
     struct sgx535_use_operand k[5];
@@ -1217,15 +1217,36 @@ static bool shadow_pass(struct emitter *e, unsigned func, int reference,
            copy(e, 0, dst, ZERO) && copy(e, 1, dst, ONE);
 }
 
-static bool shadow(struct emitter *e, uint32_t i, struct sgx535_use_operand v)
+/* The border depth of IN's sampler: the border colour's component that the swizzle reads channel 0
+ * from. Its SA; -1 where none is left. */
+static int border_depth(struct emitter *e, const struct sgx535_fs_instruction *in)
+{
+    const uint8_t *swizzle = e->key->sampler[in->index].swizzle;
+    unsigned k = 0;
+    while (k < 3 && swizzle[k] != SGX535_FS_SWIZZLE_R &&
+           (k || swizzle[k] != SGX535_FS_SWIZZLE_SAME))
+        k++;
+    return constant(e, SGX535_FS_CONSTANT_BORDER, (uint32_t)in->index << 2 | k);
+}
+
+/* The pass of the texel in V, in V. Where the outside flag O is 1.0 the border depth is compared (O
+ * is NULL without a border). */
+static bool shadow(struct emitter *e, uint32_t i, struct sgx535_use_operand v,
+                   const struct sgx535_use_operand *o)
 {
     const struct sgx535_fs_sampler *s = &e->key->sampler[e->ir[i].index];
     const unsigned func = s->compare - 1u;
     int reference = -1;
+    bool ok = true;
     e->compared[i] = true;
-    const bool ok = (func == 0 || func == 7 || s->result == SGX535_FS_RESULT_F32 ||
-                     channel(e, v, v, s->result, false, 0)) &&
-                    shadow_reference(e, i, &reference) && shadow_pass(e, func, reference, v, v);
+    if (func != 0 && func != 7) {
+        const int border = o ? border_depth(e, &e->ir[i]) : 0;
+        ok = border >= 0 &&
+             (s->result == SGX535_FS_RESULT_F32 || channel(e, v, v, s->result, false, 0)) &&
+             (!o || (compare(e, SGX535_USE_TEST_GT, *o, ZERO) &&
+                     copy(e, 1, v, reg(SGX535_USE_SA, (uint32_t)border))));
+    }
+    ok = ok && shadow_reference(e, i, &reference) && shadow_pass(e, func, reference, v, v);
     if (reference >= 0)
         release(e, (uint32_t)reference);
     return ok;
@@ -1434,8 +1455,9 @@ static bool apron_coordinate(struct emitter *e, uint32_t sampler, unsigned axis,
  * (docs/internals/compiler/fragment.md#filtering-in-use). The value is four temporaries; a bordered
  * read adds the taps' outside weight and their inside one, for the border colour's share at its TEXC.
  * A shadow read compares each tap and blends the passes, and takes the border depth's share itself,
- * so its TEXC adds none. A volume of one plane is that read on two slices, blended. MAP and SIZES are
- * a padded volume level's; without MAP the VOLUME_SCALE constants serve. */
+ * so its TEXC adds none. Where NEAREST is 1.0 a depth level's read is its nearest texel's, the
+ * first tap at a weight of 1. A volume of one plane is that read on two slices, blended. MAP and
+ * SIZES are a padded volume level's; without MAP the VOLUME_SCALE constants serve. */
 static enum sgx535_fs_status linear_texture(struct emitter *e, uint32_t i, const uint8_t *tap_sa,
                                             int minified, int rho, uint8_t bank,
                                             const struct sgx535_use_operand *sizes, int *result,
@@ -1480,6 +1502,13 @@ static enum sgx535_fs_status linear_texture(struct emitter *e, uint32_t i, const
                                                     op3(e, SGX535_USE_FMIN, x, none, x, ONE))) &&
             op3(e, SGX535_USE_FMAD, x, x, size, minus_half) &&
             (!nearest || op3(e, SGX535_USE_FMAD, x, *nearest, half, x)) &&
+            /* a nearest GL_CLAMP takes the last texel at 1, where a linear one's x ends */
+            (!nearest || s->depth_min_linear == s->depth_mag_linear ||
+             s->wrap[k] != SGX535_FS_WRAP_CLAMP ||
+             ((sizes || copy(e, 0, TEMP(reciprocal + k), size)) &&
+              op3(e, SGX535_USE_FMAD, TEMP(reciprocal + k), sizes ? size : TEMP(reciprocal + k),
+                  ONE, minus_half) &&
+              op3(e, SGX535_USE_FMIN, x, none, x, TEMP(reciprocal + k)))) &&
             op3(e, SGX535_USE_FFRC, f, none, x, x) && op3(e, SGX535_USE_FMAD, x, f, minus_one, x) &&
             (!nearest || (compare(e, SGX535_USE_TEST_GT, *nearest, ZERO) && copy(e, 1, f, ZERO))) &&
             op3(e, SGX535_USE_FRCP, TEMP(reciprocal + k), none, size, none);
@@ -1558,11 +1587,7 @@ static enum sgx535_fs_status linear_texture(struct emitter *e, uint32_t i, const
                                TEMP((uint32_t)value + 5u), minus_one, ONE));
     /* plus the outside weight times the border depth's pass */
     if (ok && compared && border) {
-        unsigned k = 0;
-        while (k < 3 && s->swizzle[k] != SGX535_FS_SWIZZLE_R &&
-               (k || s->swizzle[k] != SGX535_FS_SWIZZLE_SAME))
-            k++;
-        const int depth = constant(e, SGX535_FS_CONSTANT_BORDER, (uint32_t)in->index << 2 | k);
+        const int depth = border_depth(e, in);
         ok = depth >= 0 &&
              shadow_pass(e, func, reference, reg(SGX535_USE_SA, (uint32_t)depth),
                          TEMP((uint32_t)value + 5u)) &&
@@ -1597,6 +1622,14 @@ static enum sgx535_fs_status linear_texture(struct emitter *e, uint32_t i, const
     return SGX535_FS_OK;
 }
 
+/* The square of RATE, the Kth coordinate's along AXIS (0 x, 1 y), into the sum at RHO + AXIS. */
+static bool add_rate(struct emitter *e, uint32_t rho, unsigned axis, unsigned k,
+                     struct sgx535_use_operand rate)
+{
+    const struct sgx535_use_operand sum = TEMP(rho + axis);
+    return op3(e, SGX535_USE_FMAD, sum, rate, rate, k ? sum : ZERO);
+}
+
 /* RHO = rho squared at level 0's size from the AXES coordinates at C: the larger of (dudx w)^2 +
  * (dvdx h)^2 (+ (dwdx d)^2) and the same in y. rho + 1 and SCRATCH are spent. */
 static bool lod_rho(struct emitter *e, const struct sgx535_fs_instruction *in,
@@ -1604,16 +1637,14 @@ static bool lod_rho(struct emitter *e, const struct sgx535_fs_instruction *in,
 {
     const struct sgx535_use_operand g = TEMP(scratch);
     bool ok = true;
-    for (unsigned axis = 0; ok && axis < 2; axis++) {
-        const struct sgx535_use_operand sum = TEMP(rho + axis);
+    for (unsigned axis = 0; ok && axis < 2; axis++)
         for (unsigned k = 0; ok && k < axes; k++) {
             const int size = constant(e, SGX535_FS_CONSTANT_TEXSIZE, (uint32_t)in->index << 2 | k);
             const struct sgx535_use_operand a = reg(c.bank, (uint32_t)c.number + k);
             ok = size >= 0 && op3(e, axis ? SGX535_USE_FDSY : SGX535_USE_FDSX, g, none, a, a) &&
                  op3(e, SGX535_USE_FMAD, g, g, reg(SGX535_USE_SA, (uint32_t)size), ZERO) &&
-                 op3(e, SGX535_USE_FMAD, sum, g, g, k ? sum : ZERO);
+                 add_rate(e, rho, axis, k, g);
         }
-    }
     return ok && op3(e, SGX535_USE_FMAX, TEMP(rho), none, TEMP(rho), TEMP(rho + 1u));
 }
 
@@ -1712,6 +1743,20 @@ static bool filter_flag(struct emitter *e, struct sgx535_use_operand near,
            (min_linear == mag_linear || copy(e, 1, near, mag_linear ? ZERO : ONE));
 }
 
+/* One level's bilinear read in USE that takes the nearest texel alone where NEAR, a temporary this
+ * read releases, is 1. */
+static enum sgx535_fs_status filtered_texture(struct emitter *e, uint32_t i,
+                                              const struct sgx535_fs_instruction *in, bool ok,
+                                              struct sgx535_use_operand near)
+{
+    if (!ok)
+        return exhausted(e, i);
+    const enum sgx535_fs_status status =
+        linear_texture(e, i, state_words(e, in), -1, -1, SGX535_USE_SA, NULL, NULL, &near, NULL);
+    release(e, near.number);
+    return status;
+}
+
 /* A padded volume whose min and mag filters differ. rho squared <= 1 magnifies; NaN tests false and
  * stays minified. */
 static enum sgx535_fs_status mixed_volume_texture(struct emitter *e, uint32_t i,
@@ -1727,12 +1772,7 @@ static enum sgx535_fs_status mixed_volume_texture(struct emitter *e, uint32_t i,
     const bool ok = volume_rho(e, in, (uint32_t)c, (uint32_t)rho, (uint32_t)scratch) &&
                     filter_flag(e, nearest, TEMP((uint32_t)rho), ONE, min_linear, !min_linear);
     release_span(e, c, 3), release_span(e, rho, 2), release(e, (uint32_t)scratch);
-    if (!ok)
-        return exhausted(e, i);
-    const enum sgx535_fs_status status =
-        linear_texture(e, i, state_words(e, in), -1, -1, SGX535_USE_SA, NULL, NULL, &nearest, NULL);
-    release(e, (uint32_t)near);
-    return status;
+    return filtered_texture(e, i, in, ok, nearest);
 }
 
 /* LAMBDA, holding rho squared, becomes log2(rho). TINY keeps the logarithm off zero. */
@@ -1750,19 +1790,22 @@ static bool lod_implicit(struct emitter *e, const struct sgx535_fs_instruction *
     return lod_read_rho(e, in, r) && lod_lambda(e, TEMP(r->rho), tiny, half);
 }
 
-/* Defines I's value and reads its 2D unit with LODM (1 bias, 2 replace, 3 gradients) once the
- * operands are set up (OK). The caller releases its temporaries either way. */
+/* Defines I's value, every word the unit returns (two of a gamma read), and reads its 2D unit with
+ * LODM (1 bias, 2 replace, 3 gradients) once the operands are set up (OK). The caller releases its
+ * temporaries either way. */
 static enum sgx535_fs_status smp_2d(struct emitter *e, uint32_t i, bool ok, uint8_t lodm,
                                     struct sgx535_use_operand coordinates,
                                     struct sgx535_use_operand state, struct sgx535_use_operand lod)
 {
-    struct sgx535_use_operand dst;
-    if (!ok || !define(e, i, &dst))
+    const unsigned words = sample_words(&e->key->sampler[e->ir[i].index]);
+    const int value = ok ? temps(e, words) : -1;
+    if (value < 0)
         return exhausted(e, i);
+    own_value(e, i, (uint32_t)value, words);
     ok = wait(e) && emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_SMP,
                                                             .cdim = 1,
                                                             .lodm = lodm,
-                                                            .dst = dst,
+                                                            .dst = TEMP(value),
                                                             .src = {coordinates, state, lod}});
     issued(e, i);
     return ok ? SGX535_FS_OK : exhausted(e, i);
@@ -1795,6 +1838,17 @@ static bool container_scale(struct emitter *e, const struct sgx535_fs_instructio
     }
     return op3(e, SGX535_USE_FMAD, x, from, reg(SGX535_USE_SA, (uint32_t)scale),
                biased ? reg(SGX535_USE_SA, (uint32_t)bias) : ZERO);
+}
+
+/* A read's GL_TEXTURE_LOD_BIAS, MIN_LOD, MAX_LOD and the greatest bias, as lod_bias_limits() takes
+ * them. */
+static bool lod_constants(struct emitter *e, const struct sgx535_fs_instruction *in, int lod_sa[4])
+{
+    bool held = true;
+    for (unsigned k = 0; k < 4; k++)
+        held &=
+            (lod_sa[k] = constant(e, SGX535_FS_CONSTANT_LOD, (uint32_t)in->index << 2 | k)) >= 0;
+    return held;
 }
 
 /* GL combines the shader and sampler bias before the LOD clamp. */
@@ -1908,9 +1962,8 @@ static enum sgx535_fs_status container_texture(struct emitter *e, uint32_t i,
         return container_unit_texture(e, i, in, s);
     if (s->container_unit_lod == 3u && in->comp == SGX535_FS_TEX_IMPLICIT)
         return container_grad_texture(e, i, in, s);
-    for (unsigned k = 0; k < 4; k++)
-        if ((lod_sa[k] = constant(e, SGX535_FS_CONSTANT_LOD, (uint32_t)in->index << 2 | k)) < 0)
-            return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
+    if (!lod_constants(e, in, lod_sa))
+        return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
     if (!lod_read_temps(e, in, &r) || r.iterated)
         return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
     const struct sgx535_use_operand lambda = TEMP(r.rho), bias = TEMP(r.scratch);
@@ -1982,7 +2035,7 @@ static bool blend_values(struct emitter *e, uint32_t a, uint32_t b,
  * every read of a chain (chain_levels_texture()). */
 static bool chain_levels(const struct sgx535_fs_sampler *s)
 {
-    return s->depth_levels || s->stride_mip_linear;
+    return s->depth_levels > 1 || s->stride_mip_linear;
 }
 
 /* Selects a level's words, and with SIZES its dimensions, into temporaries. SCALE (two temporaries,
@@ -2015,9 +2068,50 @@ static bool lod_level_state(struct emitter *e, const int *words, int sizes[][2],
     return ok;
 }
 
+/* NEAR = 1 where GL reads S at LAMBDA nearest; p0 is left true where it magnifies. */
+static bool lod_filter(struct emitter *e, const struct sgx535_fs_sampler *s,
+                       struct sgx535_use_operand near, struct sgx535_use_operand lambda)
+{
+    struct sgx535_use_operand half;
+    return literal(e, UINT32_C(0x3f000000), &half) &&
+           filter_flag(e, near, lambda,
+                       s->depth_mag_linear && !s->depth_min_linear && s->depth_mip ? half : ZERO,
+                       s->depth_min_linear, s->depth_mag_linear);
+}
+
+/* A 2D read of one level whose min and mag filters differ (depth_levels 1), of any result class:
+ * the bilinear read in USE, which at a LOD that takes the nearest filter reads that texel alone. */
+static enum sgx535_fs_status mixed_filter_texture(struct emitter *e, uint32_t i,
+                                                  const struct sgx535_fs_instruction *in,
+                                                  const struct sgx535_fs_sampler *s)
+{
+    const bool replaced = in->comp == SGX535_FS_TEX_LOD;
+    struct sgx535_use_operand half, tiny;
+    struct lod_read r;
+    int lod_sa[4];
+    if (in->dim != 2 || (in->imm && !s->compare) || !s->linear || (e->nest[i] && !replaced))
+        return fail(e, i, "a read under two filters other than 2D and outside flow",
+                    SGX535_FS_ERR_UNSUPPORTED);
+    if (!lod_read_temps(e, in, &r))
+        return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
+    if (!lod_constants(e, in, lod_sa))
+        return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
+    const struct sgx535_use_operand lambda = TEMP((uint32_t)r.rho),
+                                    near = TEMP((uint32_t)r.rho + 1u);
+    const bool ok = literal(e, UINT32_C(0x3f000000), &half) &&
+                    literal(e, UINT32_C(0x30800000), &tiny) &&
+                    (replaced ? copy(e, 0, lambda, operand(e, in->src[2], in->mod[2]))
+                              : lod_implicit(e, in, &r, tiny, half)) &&
+                    lod_bias_limits(e, in, lambda, TEMP((uint32_t)r.scratch), lod_sa) &&
+                    lod_filter(e, s, near, lambda);
+    if (!r.iterated)
+        release_span(e, r.base, 2);
+    release(e, (uint32_t)r.scratch), release(e, (uint32_t)r.rho);
+    return filtered_texture(e, i, in, ok, near);
+}
+
 /* A chain read that chooses one or two levels by LOD in USE. A depth chain's compare passes per tap
- * inside each level's read, and the levels blend the passes; only a shadow read of one has a
- * border. */
+ * inside each level's read, and the levels blend the passes. */
 static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
                                                   const struct sgx535_fs_instruction *in,
                                                   const struct sgx535_fs_sampler *s)
@@ -2028,10 +2122,10 @@ static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
     const unsigned levels = color ? s->stride_levels : s->depth_levels,
                    wide = bordered(s) ? 6u : 4u, second = color && !spatial ? 4u : wide;
     if (in->dim != 2 || (in->imm && !s->compare) || (s->compare && color) || !s->linear ||
-        e->nest[i] || levels < (color ? 2u : 1u) || levels > SGX535_FS_MAX_STRIDE_LEVELS ||
+        e->nest[i] || levels < 2u || levels > SGX535_FS_MAX_STRIDE_LEVELS ||
         (color ? s->result != SGX535_FS_RESULT_U8X4
-               : s->result != SGX535_FS_RESULT_D24S8 || (bordered(s) && !compared) ||
-                     s->depth_mip > 2 || s->depth_min_linear > 1 || s->depth_mag_linear > 1))
+               : s->result != SGX535_FS_RESULT_D24S8 || s->depth_mip > 2 ||
+                     s->depth_min_linear > 1 || s->depth_mag_linear > 1))
         return fail(e, i, "a stride chain read form", SGX535_FS_ERR_UNSUPPORTED);
     struct lod_read r;
     const bool held = lod_read_temps(e, in, &r);
@@ -2054,11 +2148,8 @@ static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
                     return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
             }
     }
-    for (unsigned k = 0; k < 4; k++) {
-        lod_sa[k] = constant(e, SGX535_FS_CONSTANT_LOD, (uint32_t)in->index << 2 | k);
-        if (lod_sa[k] < 0)
-            return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
-    }
+    if (!lod_constants(e, in, lod_sa))
+        return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
     const struct sgx535_use_operand lambda = TEMP(r.rho), fraction = TEMP((uint32_t)r.rho + 1u),
                                     bias = TEMP(r.scratch);
     struct sgx535_use_operand half, tiny, last;
@@ -2072,18 +2163,13 @@ static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
     }
     ok = ok && lod_bias_limits(e, in, lambda, bias, lod_sa);
     if (!color) {
-        const struct sgx535_use_operand near = TEMP(spatial ? 0 : filter);
-        ok = ok &&
-             filter_flag(e, near, lambda,
-                         s->depth_mag_linear && !s->depth_min_linear && s->depth_mip ? half : ZERO,
-                         s->depth_min_linear, s->depth_mag_linear) &&
-             copy(e, 1, lambda, ZERO);
+        ok = ok && lod_filter(e, s, TEMP((uint32_t)filter), lambda) && copy(e, 1, lambda, ZERO);
     }
     ok = ok && op3(e, SGX535_USE_FMAX, lambda, none, lambda, ZERO) &&
          op3(e, SGX535_USE_FMIN, lambda, none, lambda, last);
     if (!color && !s->depth_mip)
         ok = ok && copy(e, 0, lambda, ZERO);
-    const unsigned reads = color || (s->depth_mip == 2 && levels > 1) ? 2u : 1u;
+    const unsigned reads = color || s->depth_mip == 2 ? 2u : 1u;
     if (reads == 2)
         ok = ok && op3(e, SGX535_USE_FFRC, fraction, none, lambda, lambda);
     if (direct_border)
@@ -2120,9 +2206,7 @@ static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
         }
     }
     ok = ok && (reads == 1 || blend_values(e, (uint32_t)values[0], (uint32_t)values[1], fraction,
-                                           compared            ? 1u
-                                           : spatial && border ? 6u
-                                                               : 4u));
+                                           compared ? 1u : second));
     if (direct_border)
         ok = ok && copy(e, 0, TEMP((uint32_t)values[0] + 4u), TEMP((uint32_t)flag)) &&
              copy(e, 0, TEMP((uint32_t)values[0] + 5u), TEMP((uint32_t)flag + 1u));
@@ -2192,9 +2276,7 @@ static enum sgx535_fs_status mip_volume_texture(struct emitter *e, uint32_t i,
     for (unsigned k = 0; k < levels; k++)
         held &= (words[k] = word_triple(e, SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
                                         (uint32_t)in->index << 8 | k << 4)) >= 0;
-    for (unsigned k = 0; k < 4; k++)
-        held &=
-            (lod_sa[k] = constant(e, SGX535_FS_CONSTANT_LOD, (uint32_t)in->index << 2 | k)) >= 0;
+    held &= lod_constants(e, in, lod_sa);
     /* per axis N and 1 / P */
     for (unsigned k = 0; k < 3; k++) {
         size[k] = constant(e, SGX535_FS_CONSTANT_TEXSIZE, (uint32_t)in->index << 2 | k);
@@ -2283,9 +2365,11 @@ static enum sgx535_fs_status stride_levels_texture(struct emitter *e, uint32_t i
         (sample_words(s) != 1 && s->result != SGX535_FS_RESULT_F16X4 &&
          s->result != SGX535_FS_RESULT_F32X4) ||
         bordered(s) || e->nest[i] || s->stride_levels > SGX535_FS_MAX_STRIDE_LEVELS)
-        return fail(e, i,
-                    "a read choosing its stride level other than 2D, implicit and outside flow",
-                    SGX535_FS_ERR_UNSUPPORTED);
+        return fail(
+            e, i,
+            "a read choosing its stride level other than 2D, nearest, borderless, implicit and "
+            "outside flow",
+            SGX535_FS_ERR_UNSUPPORTED);
     struct lod_read r;
     const bool held = lod_read_temps(e, in, &r);
     const unsigned planes = sgx535_fs_planes(s);
@@ -2332,14 +2416,6 @@ static enum sgx535_fs_status stride_levels_texture(struct emitter *e, uint32_t i
     if (planes > 1)
         own_value(e, i, (uint32_t)value, planes);
     return SGX535_FS_OK;
-}
-
-/* A gamma read USE can issue; the draw checks the descriptor's storage and sampling. */
-static bool dependent_gamma(const struct sgx535_fs_instruction *in,
-                            const struct sgx535_fs_sampler *s)
-{
-    return in->dim == 2 && in->comp == SGX535_FS_TEX_IMPLICIT && !in->imm && !s->compare &&
-           !s->linear && !s->wrap[0] && !s->wrap[1];
 }
 
 /* ---- a padded cube's read ---- */
@@ -2466,95 +2542,31 @@ static bool padded_coordinates(struct emitter *e, const struct padded *p, uint32
     return ok;
 }
 
-static bool padded_cube_chain(const struct sgx535_fs_sampler *s)
-{
-    return s->padded_cube == SGX535_FS_PADDED_CHAIN ||
-           s->padded_cube == SGX535_FS_PADDED_POT_CHAIN ||
-           s->padded_cube == SGX535_FS_PADDED_POT_BASE;
-}
-/* A POT_BASE read of its first level alone (no mipmap filter, or a one-level view) needs no
- * lambda. */
-static bool padded_base_fixed(const struct sgx535_fs_sampler *s)
-{
-    return s->padded_cube == SGX535_FS_PADDED_POT_BASE && s->padded_first + 1u == s->padded_levels;
-}
-/* Whether S's chain read IN takes its level from lambda with the bias and range of its LOD
- * words: a POT_BASE read, or a POT_CHAIN read with a shader bias. */
-static bool padded_lambda_read(const struct sgx535_fs_instruction *in,
-                               const struct sgx535_fs_sampler *s)
-{
-    return s->padded_cube == SGX535_FS_PADDED_POT_BASE ||
-           (s->padded_cube == SGX535_FS_PADDED_POT_CHAIN && in->comp == SGX535_FS_TEX_BIAS);
-}
 /* Whether USE can make the padded read IN of S. A LOD made there needs gradients, so no control
  * flow. */
 static bool padded_cube_admits(const struct emitter *e, uint32_t i,
                                const struct sgx535_fs_instruction *in,
                                const struct sgx535_fs_sampler *s)
 {
-    const bool chain = padded_cube_chain(s),
+    const bool chain = s->padded_cube == SGX535_FS_PADDED_CHAIN,
                gradients = (chain || s->padded_cube == SGX535_FS_PADDED_FILTER) &&
-                           in->comp != SGX535_FS_TEX_LOD && !padded_base_fixed(s);
-    const bool base = s->padded_cube == SGX535_FS_PADDED_POT_BASE;
+                           in->comp != SGX535_FS_TEX_LOD;
     return in->dim == 3 && !in->imm && !s->compare && !s->linear && !s->lod_select &&
-           sample_words(s) == 1 && !bordered(s) && s->padded_cube <= SGX535_FS_PADDED_POT_BASE &&
-           !(chain && ((in->comp != SGX535_FS_TEX_IMPLICIT &&
-                        !(in->comp == SGX535_FS_TEX_BIAS && padded_lambda_read(in, s))) ||
-                       s->padded_levels < 2 || s->padded_levels > SGX535_FS_MAX_CUBE_LEVELS)) &&
-           !(base && s->padded_first >= s->padded_levels) && !(gradients && e->nest[i]);
-}
-/* Where VALUE > THRESHOLD, P moves to the next level. */
-static bool padded_step(struct emitter *e, const struct padded *p, struct sgx535_use_operand value,
-                        uint32_t threshold, int n_sa, int two_p_sa)
-{
-    struct sgx535_use_operand edge;
-    return literal(e, threshold, &edge) && compare(e, SGX535_USE_TEST_GT, value, edge) &&
-           copy(e, 1, p->n, reg(SGX535_USE_SA, (uint32_t)n_sa)) &&
-           copy(e, 1, p->two_p, reg(SGX535_USE_SA, (uint32_t)two_p_sa)) &&
-           emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_FMAD,
-                                                   .pred = 1,
-                                                   .dst = p->level,
-                                                   .src = {p->level, ONE, ONE}});
-}
-
-/* A POT_BASE chain's level into P from RHO2, which is spent: lambda at the FIRST level's size,
- * biased and clamped (LOD_SA: bias, MIN_LOD, MAX_LOD, limit), then GL's nearest rule from FIRST, at
- * most LEVELS - 1. */
-static bool padded_base_level(struct emitter *e, const struct sgx535_fs_instruction *in,
-                              const struct padded *p, struct sgx535_use_operand rho2,
-                              struct sgx535_use_operand bias, const int lod_sa[4], const int *n_sa,
-                              const int *two_p_sa, unsigned first, unsigned levels)
-{
-    struct sgx535_use_operand tiny, offset;
-    bool ok = literal(e, UINT32_C(0x30800000), &tiny) &&
-              literal(e, depth_float_bits(-(float)first), &offset) &&
-              op3(e, SGX535_USE_FMAX, rho2, none, rho2, tiny) &&
-              op3(e, SGX535_USE_FLOG, rho2, none, rho2, none) &&
-              op3(e, SGX535_USE_FMAD, rho2, rho2, p->half, offset) &&
-              lod_bias_limits(e, in, rho2, bias, lod_sa) &&
-              literal(e, depth_float_bits((float)first), &offset) &&
-              copy(e, 0, p->n, reg(SGX535_USE_SA, (uint32_t)n_sa[first])) &&
-              copy(e, 0, p->two_p, reg(SGX535_USE_SA, (uint32_t)two_p_sa[first])) &&
-              copy(e, 0, p->level, offset);
-    for (unsigned k = first + 1u; ok && k < levels; k++)
-        ok = padded_step(e, p, rho2, depth_float_bits((float)(k - first) - 0.5f), n_sa[k],
-                         two_p_sa[k]);
-    return ok;
+           sample_words(s) == 1 && !bordered(s) &&
+           !(chain && (in->comp != SGX535_FS_TEX_IMPLICIT || s->padded_levels < 2 ||
+                       s->padded_levels > SGX535_FS_MAX_CUBE_LEVELS)) &&
+           !(gradients && e->nest[i]);
 }
 
 static enum sgx535_fs_status padded_cube_texture(struct emitter *e, uint32_t i,
                                                  const struct sgx535_fs_instruction *in,
                                                  const struct sgx535_fs_sampler *s)
 {
-    const bool chain = padded_cube_chain(s), filter = s->padded_cube == SGX535_FS_PADDED_FILTER,
-               fixed = padded_base_fixed(s),
-               gradients = (chain || filter) && in->comp != SGX535_FS_TEX_LOD && !fixed,
-               base = padded_lambda_read(in, s) && !fixed;
-    const unsigned levels = chain ? s->padded_levels : 1u,
-                   first = s->padded_cube == SGX535_FS_PADDED_POT_BASE ? s->padded_first : 0u,
-                   from = fixed ? first : 0u; /* the level read before any lambda */
-    int lod_sa[4] = {0};
-    struct sgx535_use_operand dst, lod = none, tiny, start = ZERO;
+    const bool chain = s->padded_cube == SGX535_FS_PADDED_CHAIN,
+               filter = s->padded_cube == SGX535_FS_PADDED_FILTER,
+               gradients = (chain || filter) && in->comp != SGX535_FS_TEX_LOD;
+    const unsigned levels = chain ? s->padded_levels : 1u;
+    struct sgx535_use_operand dst, lod = none, tiny;
     bool has_lod = false;
     struct padded p;
     int n_sa[SGX535_FS_MAX_CUBE_LEVELS], two_p_sa[SGX535_FS_MAX_CUBE_LEVELS], user = -1;
@@ -2565,16 +2577,13 @@ static enum sgx535_fs_status padded_cube_texture(struct emitter *e, uint32_t i,
                     "a padded cube read other than a plain colour read, its chain's other than "
                     "implicit, or its gradients in control flow",
                     SGX535_FS_ERR_UNSUPPORTED);
-    for (unsigned k = from; k < levels; k++) {
+    for (unsigned k = 0; k < levels; k++) {
         n_sa[k] = constant(e, SGX535_FS_CONSTANT_CUBE_SCALE, (uint32_t)in->index << 5 | k << 1);
         two_p_sa[k] =
             constant(e, SGX535_FS_CONSTANT_CUBE_SCALE, (uint32_t)in->index << 5 | k << 1 | 1u);
         if (n_sa[k] < 0 || two_p_sa[k] < 0)
             return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
     }
-    for (unsigned k = 0; base && k < 4; k++)
-        if ((lod_sa[k] = constant(e, SGX535_FS_CONSTANT_LOD, (uint32_t)in->index << 2 | k)) < 0)
-            return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
     /* the direction, its face and the level's terms; the level's sizes; a LOD's gradients */
     block = temps(e, 13);
     level = block < 0 ? -1 : temps(e, chain ? 3 : 1);
@@ -2592,23 +2601,26 @@ static enum sgx535_fs_status padded_cube_texture(struct emitter *e, uint32_t i,
     p.n = TEMP((uint32_t)level);
     p.two_p = chain ? TEMP((uint32_t)level + 1u) : reg(SGX535_USE_SA, (uint32_t)two_p_sa[0]);
     p.level = chain ? TEMP((uint32_t)level + 2u) : none;
-    ok = literal(e, UINT32_C(0x3f000000), &p.half) &&
-         (!from || literal(e, depth_float_bits((float)from), &start)) &&
-         padded_face(e, in, &p, grad) &&
-         copy(e, 0, p.n, reg(SGX535_USE_SA, (uint32_t)n_sa[from])) &&
-         (!chain || (copy(e, 0, p.two_p, reg(SGX535_USE_SA, (uint32_t)two_p_sa[from])) &&
-                     copy(e, 0, p.level, start))) &&
+    ok = literal(e, UINT32_C(0x3f000000), &p.half) && padded_face(e, in, &p, grad) &&
+         copy(e, 0, p.n, reg(SGX535_USE_SA, (uint32_t)n_sa[0])) &&
+         (!chain || (copy(e, 0, p.two_p, reg(SGX535_USE_SA, (uint32_t)two_p_sa[0])) &&
+                     copy(e, 0, p.level, ZERO))) &&
          padded_level(e, &p);
     if (ok && gradients) {
         const struct sgx535_use_operand rho2 = TEMP((uint32_t)rho);
         ok = padded_rho2(e, &p, grad, rho2, TEMP((uint32_t)rho + 1u));
-        if (ok && base)
-            ok = padded_base_level(e, in, &p, rho2, TEMP((uint32_t)rho + 1u), lod_sa, n_sa,
-                                   two_p_sa, first, levels);
         /* level k where rho squared > 2 * 4^(k - 1), GL's nearest rule (lambda > k - 1/2) */
-        for (unsigned k = 1; ok && chain && !base && k < levels; k++)
-            ok = padded_step(e, &p, rho2, UINT32_C(0x40000000) + ((k - 1u) << 24), n_sa[k],
-                             two_p_sa[k]);
+        for (unsigned k = 1; ok && k < levels; k++) {
+            struct sgx535_use_operand edge;
+            ok = literal(e, UINT32_C(0x40000000) + ((k - 1u) << 24), &edge) &&
+                 compare(e, SGX535_USE_TEST_GT, rho2, edge) &&
+                 copy(e, 1, p.n, reg(SGX535_USE_SA, (uint32_t)n_sa[k])) &&
+                 copy(e, 1, p.two_p, reg(SGX535_USE_SA, (uint32_t)two_p_sa[k])) &&
+                 emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_FMAD,
+                                                         .pred = 1,
+                                                         .dst = p.level,
+                                                         .src = {p.level, ONE, ONE}});
+        }
         /* a chain's lod is its level number; else lambda = log2(rho squared) / 2 plus the bias */
         ok = ok &&
              (chain ? padded_level(e, &p)
@@ -2620,10 +2632,7 @@ static enum sgx535_fs_status padded_cube_texture(struct emitter *e, uint32_t i,
                                                              : ZERO));
         lod = chain ? p.level : rho2, has_lod = true;
         release_span(e, grad, 8);
-    } else if (ok && fixed) {
-        lod = p.level, has_lod = true;
-    } else if (ok && (filter || s->padded_cube == SGX535_FS_PADDED_REMAP) &&
-               in->comp == SGX535_FS_TEX_LOD) {
+    } else if (ok && in->comp == SGX535_FS_TEX_LOD) {
         lod = operand(e, in->src[3], in->mod[3]), has_lod = true;
         ok = plain(e, &lod, &user);
     }
@@ -2642,6 +2651,127 @@ static enum sgx535_fs_status padded_cube_texture(struct emitter *e, uint32_t i,
     release_span(e, block, 13), release_span(e, level, chain ? 3 : 1);
     release_span(e, rho, 2), release_span(e, coordinates, 6), release_span(e, user, 1);
     return ok ? SGX535_FS_OK : exhausted(e, i);
+}
+
+/* ---- the level of a power-of-two cube's chain ---- */
+/* A POT_BASE read of its first level alone (no mipmap filter, or a one-level view) needs no
+ * lambda. */
+static bool cube_level_fixed(const struct sgx535_fs_sampler *s)
+{
+    return s->padded_cube == SGX535_FS_PADDED_POT_BASE && s->padded_first + 1u == s->padded_levels;
+}
+/* Whether USE can make the level of the read IN of S. It takes gradients, so no control flow. */
+static bool cube_level_admits(const struct emitter *e, uint32_t i,
+                              const struct sgx535_fs_instruction *in,
+                              const struct sgx535_fs_sampler *s)
+{
+    return in->dim == 3 && !in->imm && in->comp != SGX535_FS_TEX_LOD &&
+           (s->padded_cube == SGX535_FS_PADDED_POT_CHAIN ||
+            (s->padded_levels <= SGX535_FS_MAX_CUBE_LEVELS &&
+             s->padded_first < s->padded_levels)) &&
+           (cube_level_fixed(s) || !e->nest[i]);
+}
+
+/* LAMBDA, the first of eleven temporaries, = log2 of GL's rho of the direction at C (three
+ * registers), at level 0's size N. On the pixel's own face, whose major component is M, a
+ * coordinate's rate is (dQ - Q dM / M) / M, zero for M itself: the squares of all three add up, and
+ * rho is N / 2 times the longer of the x and y rates. M is the direction's largest component, Z
+ * ahead of Y ahead of X. */
+static bool cube_lambda(struct emitter *e, const struct sgx535_fs_instruction *in,
+                        struct sgx535_use_operand c, uint32_t lambda)
+{
+    const struct sgx535_use_operand major = TEMP(lambda + 2u);
+    const uint32_t k = lambda + 3u, g = lambda + 5u;
+    const int scale = constant(e, SGX535_FS_CONSTANT_TEXSIZE, (uint32_t)in->index << 2 | 3u);
+    struct sgx535_use_operand q[3], half, tiny;
+    bool ok = true;
+    if (scale < 0 || !literal(e, UINT32_C(0x3f000000), &half) ||
+        !literal(e, UINT32_C(0x30800000), &tiny))
+        return false;
+    for (unsigned a = 0; ok && a < 3; a++) {
+        q[a] = reg(c.bank, (uint32_t)c.number + a);
+        ok = op3(e, SGX535_USE_FDSX, TEMP(g + a), none, q[a], q[a]) &&
+             op3(e, SGX535_USE_FDSY, TEMP(g + 3u + a), none, q[a], q[a]);
+    }
+    /* the largest component and its two rates */
+    ok = ok && copy(e, 0, major, q[0]) && copy(e, 0, TEMP(k), TEMP(g)) &&
+         copy(e, 0, TEMP(k + 1u), TEMP(g + 3u));
+    for (unsigned a = 1; ok && a < 3; a++) {
+        const struct sgx535_use_operand magnitude = {q[a].bank, q[a].number, SGX535_USE_ABS},
+                                        less = {SGX535_USE_R, major.number,
+                                                SGX535_USE_ABS | SGX535_USE_NEG};
+        ok = op3(e, SGX535_USE_FMAD, TEMP(lambda), magnitude, ONE, less) &&
+             compare(e, SGX535_USE_TEST_GE, TEMP(lambda), ZERO) && copy(e, 1, major, q[a]) &&
+             copy(e, 1, TEMP(k), TEMP(g + a)) && copy(e, 1, TEMP(k + 1u), TEMP(g + 3u + a));
+    }
+    ok = ok && op3(e, SGX535_USE_FRCP, major, none, major, none);
+    for (unsigned axis = 0; ok && axis < 2; axis++) {
+        const struct sgx535_use_operand along = {SGX535_USE_R, (uint8_t)(k + axis), SGX535_USE_NEG};
+        ok = op3(e, SGX535_USE_FMAD, TEMP(k + axis), TEMP(k + axis), major, ZERO);
+        for (unsigned a = 0; ok && a < 3; a++) {
+            const struct sgx535_use_operand rate = TEMP(g + 3u * axis + a);
+            ok = op3(e, SGX535_USE_FMAD, rate, q[a], along, rate) &&
+                 add_rate(e, lambda, axis, a, rate);
+        }
+    }
+    /* log2(rho) = log2(rates squared / M^2) / 2 + log2(N / 2); TINY keeps the logarithm off zero */
+    return ok && op3(e, SGX535_USE_FMAX, TEMP(lambda), none, TEMP(lambda), TEMP(lambda + 1u)) &&
+           op3(e, SGX535_USE_FMAD, TEMP(lambda), TEMP(lambda), major, ZERO) &&
+           op3(e, SGX535_USE_FMAD, TEMP(lambda), TEMP(lambda), major, tiny) &&
+           op3(e, SGX535_USE_FLOG, TEMP(lambda), none, TEMP(lambda), none) &&
+           op3(e, SGX535_USE_FMAD, TEMP(lambda), TEMP(lambda), half,
+               reg(SGX535_USE_SA, (uint32_t)scale));
+}
+
+/* *LOD = the LOD of the read IN of the chain S at the direction C: a constant, or the temporary
+ * *SCRATCH, which the caller releases. The unit reads the level of it that the filters name. */
+static bool cube_level(struct emitter *e, const struct sgx535_fs_instruction *in,
+                       const struct sgx535_fs_sampler *s, struct sgx535_use_operand c,
+                       struct sgx535_use_operand *lod, int *scratch)
+{
+    const bool base = s->padded_cube == SGX535_FS_PADDED_POT_BASE;
+    struct sgx535_use_operand first, less;
+    int lod_sa[4];
+    if (!literal(e, depth_float_bits((float)s->padded_first), &first) ||
+        !literal(e, depth_float_bits(-(float)s->padded_first), &less))
+        return false;
+    *lod = first;
+    if (cube_level_fixed(s))
+        return true;
+    const int at = temps(e, 11);
+    if (at < 0 || !cube_lambda(e, in, c, (uint32_t)at))
+        return false;
+    release_span(e, at + 2, 9);
+    *scratch = at, *lod = TEMP((uint32_t)at);
+    bool ok = true;
+    if (base || in->comp == SGX535_FS_TEX_BIAS) {
+        /* GL's bias and clamps, relative to the first level. A POT_CHAIN's words add the sampler's
+         * bias themselves, within the bias limit: it comes off here, as it does from the draw's
+         * clamps. */
+        const struct sgx535_use_operand added = TEMP((uint32_t)at + 1u);
+        for (unsigned k = 0; ok && k < 4; k++)
+            ok = (lod_sa[k] = constant(e, SGX535_FS_CONSTANT_LOD, (uint32_t)in->index << 2 | k)) >=
+                 0;
+        if (!ok)
+            return false;
+        const struct sgx535_use_operand bias = reg(SGX535_USE_SA, (uint32_t)lod_sa[0]),
+                                        limit = reg(SGX535_USE_SA, (uint32_t)lod_sa[3]);
+        ok = (base ? !s->padded_first || op3(e, SGX535_USE_FMAD, *lod, *lod, ONE, less)
+                   : op3(e, SGX535_USE_FMIN, added, none, bias, limit) &&
+                         op3(e, SGX535_USE_FMAX, added, none, added,
+                             modified(limit, SGX535_USE_NEG)) &&
+                         op3(e, SGX535_USE_FMAD, *lod, *lod, ONE,
+                             modified(added, SGX535_USE_NEG))) &&
+             lod_bias_limits(e, in, *lod, added, lod_sa) &&
+             (!s->padded_first || (op3(e, SGX535_USE_FMAD, *lod, *lod, ONE, first) &&
+                                   op3(e, SGX535_USE_FMAX, *lod, none, *lod, first)));
+    } else if (s->padded_min) {
+        lod_sa[1] = constant(e, SGX535_FS_CONSTANT_LOD, (uint32_t)in->index << 2 | 1u);
+        ok = lod_sa[1] >= 0 &&
+             op3(e, SGX535_USE_FMAX, *lod, none, *lod, reg(SGX535_USE_SA, (uint32_t)lod_sa[1]));
+    }
+    release(e, (uint32_t)at + 1u);
+    return ok;
 }
 
 /* Whether an smp takes IN's two coordinates as the shader computes them. */
@@ -2686,7 +2816,6 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
          (s->wrap[2] && (in->dim != 3 || (s->wrap[2] != SGX535_FS_WRAP_BORDER &&
                                           !(s->padded_volume && use_wrap(s->wrap[2])) &&
                                           !(s->linear && s->wrap[2] == SGX535_FS_WRAP_CLAMP)))) ||
-         (compares(in, s) && bordered(s) && !s->linear) ||
          (s->apron &&
           (in->dim != 2 || s->linear || s->apron > SGX535_FS_APRON_CONTAINER ||
            (s->apron != SGX535_FS_APRON_CONTAINER &&
@@ -2697,11 +2826,11 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
     for (unsigned c = 0; c < 4; c++)
         if (POULSBACK_SELFCHECK && s->swizzle[c] > SGX535_FS_SWIZZLE_ONE)
             return fail(e, i, "texture swizzle", SGX535_FS_ERR_ARGUMENT);
-    if (s->result == SGX535_FS_RESULT_U16X4 && !sgx535_fs_direct(e->ir, e->key, e->decoded, in) &&
-        !dependent_gamma(in, s))
-        return fail(e, i, "a dependent gamma read", SGX535_FS_ERR_UNSUPPORTED);
-    if (s->linear && ((compares(in, s) && in->dim != 2) || s->result == SGX535_FS_RESULT_U16X4))
-        return fail(e, i, "bilinear read of a gamma result or with a compare other than 2D",
+    if (s->result == SGX535_FS_RESULT_U16X4 ? s->linear || s->compare
+                                            : s->linear && compares(in, s) && in->dim != 2)
+        return fail(e, i,
+                    "USE's filter or a compare of a gamma result, or a bilinear compare "
+                    "other than 2D",
                     SGX535_FS_ERR_UNSUPPORTED);
     if (s->lod_select &&
         (!s->linear || !((uint32_t)e->decoded >> in->index & 1u) || in->dim != 2 ||
@@ -2739,14 +2868,22 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
                 return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
             state_words(e, in)[p] = (uint8_t)sa;
         }
-    /* a power-of-two cube's read USE cannot make is the unit's own */
-    if (s->padded_cube &&
-        (s->padded_cube != SGX535_FS_PADDED_POT_CHAIN || padded_cube_admits(e, i, in, s)))
+    const bool cube_chain = s->padded_cube >= SGX535_FS_PADDED_POT_CHAIN,
+               own_level = cube_chain && cube_level_admits(e, i, in, s);
+    if (s->padded_cube && !cube_chain)
         return padded_cube_texture(e, i, in, s);
+    /* a POT_CHAIN read whose level USE cannot make is the unit's own */
+    if (s->padded_cube == SGX535_FS_PADDED_POT_BASE && !own_level)
+        return fail(e, i,
+                    "a cube read from a level above its first by a LOD of its own, or its "
+                    "gradients in control flow",
+                    SGX535_FS_ERR_UNSUPPORTED);
     if (s->apron == SGX535_FS_APRON_CONTAINER)
         return container_texture(e, i, in, s);
     if (s->lod_select)
         return lod_select_texture(e, i, in, s);
+    if (s->depth_levels)
+        return mixed_filter_texture(e, i, in, s);
     if (s->padded_volume && (in->dim != 3 || in->comp != SGX535_FS_TEX_IMPLICIT))
         return fail(e, i, "a padded volume other than an implicit read", SGX535_FS_ERR_UNSUPPORTED);
     if (s->padded_volume > SGX535_FS_VOLUME_ALIKE) {
@@ -2785,7 +2922,10 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
             (c < 2 && s->apron && !apron_coordinate(e, in->index, c, x)))
             return exhausted(e, i);
     }
-    if (in->comp != SGX535_FS_TEX_IMPLICIT) {
+    if (own_level) {
+        if (!cube_level(e, in, s, coordinates, &lod, &scratch))
+            return exhausted(e, i);
+    } else if (in->comp != SGX535_FS_TEX_IMPLICIT) {
         lod = in->comp == SGX535_FS_TEX_LEVEL0 ? ZERO
                                                : operand(e, in->src[in->dim], in->mod[in->dim]);
         if (!plain(e, &lod, &scratch))
@@ -2820,9 +2960,9 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
             !emit(e, (struct sgx535_use_instruction){
                          .opcode = SGX535_USE_SMP,
                          .cdim = (uint8_t)(in->dim - 1u),
-                         .lodm = in->comp == SGX535_FS_TEX_IMPLICIT ? 0
-                                 : in->comp == SGX535_FS_TEX_BIAS   ? 1
-                                                                    : 2,
+                         .lodm = own_level || in->comp >= SGX535_FS_TEX_LOD ? 2
+                                 : in->comp == SGX535_FS_TEX_BIAS           ? 1
+                                                                            : 0,
                          .dst = TEMP(dst.number + p),
                          .src = {coordinates, reg(SGX535_USE_SA, state_words(e, in)[p]), lod}}))
             return exhausted(e, i);
@@ -2832,8 +2972,11 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
         release(e, (uint32_t)base + c);
     if (scratch >= 0)
         release(e, (uint32_t)scratch);
-    if (compares(in, s) && (!wait(e) || !shadow(e, i, dst)))
-        return exhausted(e, i);
+    if (compares(in, s)) {
+        const struct sgx535_use_operand outside = TEMP(dst.number + result_words);
+        if (!wait(e) || !shadow(e, i, dst, bordered(s) ? &outside : NULL))
+            return exhausted(e, i);
+    }
     return SGX535_FS_OK;
 }
 
