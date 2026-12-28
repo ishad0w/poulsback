@@ -2897,12 +2897,30 @@ static unsigned int sdvo_commands;
 /* The receiver's power: the display's half and the encoder's; stuck, it ignores what it is told. */
 static u8 sdvo_power = 0x11;
 static bool sdvo_power_stuck;
+#define I2C_LOCK_SEGMENT 2
+static bool sdvo_bus_held; /* from a command to the end of its answer */
+static void i2c_lock_bus(struct i2c_adapter *adapter, unsigned int flags)
+{
+    (void)adapter;
+    if (flags != I2C_LOCK_SEGMENT || sdvo_bus_held)
+        fail("the SDVO bus is locked twice");
+    sdvo_bus_held = true;
+}
+static void i2c_unlock_bus(struct i2c_adapter *adapter, unsigned int flags)
+{
+    (void)adapter;
+    if (flags != I2C_LOCK_SEGMENT || !sdvo_bus_held)
+        fail("the SDVO bus is not locked");
+    sdvo_bus_held = false;
+}
 static bool sdvo_refuse; /* the device does not take the next commands (I2C failure) */
 static bool psb_intel_sdvo_write_cmd(struct psb_intel_sdvo *psb_intel_sdvo, u8 cmd,
                                      const void *args, int args_len)
 {
     const u8 *bytes = args;
     int i;
+    if (!sdvo_bus_held)
+        fail("an SDVO command without the bus");
     flush_palette();
     printf("sdvo cmd 0x%02x", cmd);
     for (i = 0; i < args_len; i++)
@@ -2925,6 +2943,8 @@ static bool psb_intel_sdvo_write_cmd(struct psb_intel_sdvo *psb_intel_sdvo, u8 c
 static bool psb_intel_sdvo_read_response(struct psb_intel_sdvo *psb_intel_sdvo, void *response,
                                          int response_len)
 {
+    if (!sdvo_bus_held)
+        fail("an SDVO answer without the bus");
     if (response)
         memset(response, 0, (size_t)response_len);
     if (response && sdvo_last_cmd == SDVO_CMD_GET_TRAINED_INPUTS)

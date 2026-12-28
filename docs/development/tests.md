@@ -373,6 +373,7 @@ The same command also runs:
 - Poulsbo's LVDS init with and without a panel mode, Oak Trail's over its DDC buses
   and Tunnel Creek's over the GPIO bus alone;
 - the SDVO encoder's init with each of its steps failing in turn, its VGA detection and its HDMI detection in and out of a poll;
+- the SDVO port's bus: a command and its answer on one hold, and a DDC transfer with its bus switch on one hold;
 - the takeover of the firmware framebuffer, only after the SGX identity gate.
 
 All of these display cases are CPU contract checks, not qualification of those physical panels.

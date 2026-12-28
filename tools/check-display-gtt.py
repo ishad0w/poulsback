@@ -333,7 +333,8 @@ def write_psb_blank_fixture(stage, output):
 
 
 def write_sdvo_init_fixture(stage, output):
-    """The SDVO encoder's init, output setup and destroys, for test_sdvo_init.c."""
+    """The SDVO encoder's init, output setup and destroys, its commands and its DDC transfer, for
+    test_sdvo_init.c."""
     sdvo = (stage / "psb_intel_sdvo.c").read_text()
     masks = re.findall(
         r"(?m)^#define (?:SDVO_\w+_MASK|IS_SDVOB\(reg\)|IS_TMDS\(c\)|SDVO_NAME\(svdo\)|MAX_ARG_LEN)[ \t]+(?:[^\n]*\\\n)*[^\n]*",
@@ -363,7 +364,7 @@ def write_sdvo_init_fixture(stage, output):
         + "".join(
             function(sdvo, name)
             for name in (
-                "psb_intel_sdvo_send",
+                "psb_intel_sdvo_exchange",
                 "psb_intel_sdvo_select_i2c_bus",
                 "psb_intel_sdvo_connector_init",
                 "psb_intel_sdvo_dvi_init",
@@ -380,10 +381,16 @@ def write_sdvo_init_fixture(stage, output):
         )
     )
     (output / "sdvo-ddc.current.inc").write_text(
-        "".join(
+        item(sdvo, r"static const char \*cmd_status_names\[\]", "psb_intel_sdvo.c")
+        + "".join(
             function(sdvo, name)
             for name in (
+                "psb_intel_sdvo_read_byte",
+                "psb_intel_sdvo_send",
                 "psb_intel_sdvo_write_cmd",
+                "psb_intel_sdvo_read_response",
+                "psb_intel_sdvo_exchange",
+                "psb_intel_sdvo_get_tv_modes",
                 "psb_intel_sdvo_set_control_bus_switch",
                 "psb_intel_sdvo_ddc_proxy_xfer",
             )

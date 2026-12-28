@@ -327,8 +327,8 @@ without a restart, and again after the cable was pulled and put back.
 
 <a id="hw-tnc-015"></a>**HW-TNC-015, what the SDVO receiver needs.** The receiver takes a command's
 argument only at the STOP after it. The driver therefore sends each argument as a transfer of its own
-and then the opcode with the status read, all on one hold of the bus; with everything in one transfer
-the receiver answered "success" and ignored the argument. Firmware that finds no display leaves the
+and then the opcode with the status read, all on one hold of the bus, which lasts until the answer
+is read; with everything in one transfer the receiver answered "success" and ignored the argument. Firmware that finds no display leaves the
 receiver asleep: it reports the power state `0x88`, and `0x11` when it is awake (the display's half,
 then the encoder's). Asleep it answers commands but takes no signal from the link. Each mode set asks
 for the state and, if it is not `0x11`, switches the display's half on (`0x7d`), then the encoder's

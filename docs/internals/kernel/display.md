@@ -583,7 +583,8 @@ therefore noticed at the next probe that user space asks for; such a probe alway
 An SDVO output's detection and modes read EDID only on the SDVO's own DDC bus. That bus runs
 through the SDVO device: a command, the bus switch, points the next transfer at the monitor, and that one
 alone. The driver holds the GMBUS port from the bus switch to the end of the transfer, so another command,
-such as a mode set's during a read through `/dev/i2c-N`, cannot come between them. Poulsbo has no CRT
+such as a mode set's during a read through `/dev/i2c-N`, cannot come between them. In the same way it holds
+the port from each command until its answer is read; the hold ends between two commands. Poulsbo has no CRT
 port, so the analog connector's DDC that stock gma500 falls back to is GMBUS pin 0: five 50 ms
 timeouts per read on a sinkless output forced on, and never an EDID.
 
