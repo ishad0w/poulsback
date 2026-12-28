@@ -253,7 +253,7 @@ device has the overlay plane. It offers:
 - image output to windows (`XvInputMask | XvImageMask | XvWindowMask`);
 - one encoding, `XV_IMAGE`, 2048 × 2048 (the texture limit);
 - the depth-24 TrueColor visual;
-- two ports, no attributes and no colour key;
+- two ports, no colour key and one attribute, `XV_ITURBT_709` ([below](#colour-matrix));
 - four images: YV12, I420, YUY2 and UYVY.
 
 The video is drawn into the window's pixmap (the composite method), so it follows the window
@@ -311,9 +311,8 @@ on the CPU:
 
 #### Sampling
 
-The program decodes limited range (BT.601, or BT.709 for a read-back
-[PBS1](#pbs1-va-surfaces-on-the-plane) frame marked so) with nearest sampling at the pixel centre. A
-box `[x1, x2)` in destination pixels reads the source rectangle linearly,
+The program decodes limited range ([BT.601 or BT.709](#colour-matrix)) with nearest sampling at the
+pixel centre. A box `[x1, x2)` in destination pixels reads the source rectangle linearly,
 `s = src_x + (x - drw_x) * src_w / drw_w` at its edges (likewise y), so:
 
 - pixel `x` reads `src_x + (x - drw_x + 0.5) * src_w / drw_w`;
@@ -326,6 +325,18 @@ boxes are shifted by its pixmap's screen origin.
 
 Xorg's log counts the PutImage jobs the GPU accepted, the quads drawn and the requests refused at
 exit; Render's counters do not include them.
+
+#### Colour matrix
+
+An Xv image does not say which matrix its YUV was made with. A player that knows sets the port's
+`XV_ITURBT_709`: 1 for BT.709 (most HD films), 0 for BT.601, the default. Both adaptors have it:
+
+- It counts from the next image on; an image shown again (ReputImage) keeps its own.
+- The overlay's port hands it on when the textured port draws in its place.
+- It stays as set until a client changes it or the screen closes, also over a stop and a VT switch.
+  A player that does not set it gets what the last one left.
+- A plane whose kernel driver has no BT.709 shows the image as BT.601, and the log counts it.
+- A [PBS1](#pbs1-va-surfaces-on-the-plane) frame brings its own flag and does not follow it.
 
 ### Overlay adaptor
 
@@ -344,6 +355,7 @@ It has one port, the same encoding and visual, and six images:
 | `XV_COLORKEY` | Default `0xFE01FE` |
 | `XV_AUTOPAINT_COLORKEY` | Default on |
 | `XV_PIPE` | `-1` picks the CRTC, `0..n-1` pins one |
+| `XV_ITURBT_709` | The [colour matrix](#colour-matrix) of Xv images, default 0 |
 | `XV_BRIGHTNESS`, `XV_CONTRAST`, `XV_SATURATION` | The plane's properties of those names, in their raw ranges and kernel defaults |
 
 There is no `XV_HUE`.
@@ -391,9 +403,9 @@ restores them).
 A stop for good turns `XV_AUTOPAINT_COLORKEY` back on, so a player that turned it off and left does
 not leave the next one's images without a key.
 
-`XV_COLORKEY`, `XV_PIPE` and the colour controls stay as set: any client may stop the port during
-another's playback (VA does before each frame it draws itself), and `XV_PIPE` is the only way onto
-the plane in clone mode.
+`XV_COLORKEY`, `XV_PIPE`, `XV_ITURBT_709` and the colour controls stay as set: any client may stop
+the port during another's playback (VA does before each frame it draws itself), and `XV_PIPE` is the
+only way onto the plane in clone mode.
 
 #### VT switches and property commits
 
@@ -469,7 +481,7 @@ NV12 reaches it as it is.
 
 #### Tests and device coverage
 
-The host tests are `overlay-layout` and `xorg-xv-overlay`. Xorg's log counts at exit:
+The host tests are `overlay-layout`, `xorg-xv-overlay` and `xorg-xv-video`. Xorg's log counts at exit:
 
 - the frames shown (PBS1 surfaces and frames in redirected windows among them);
 - the frames not shown, per reason;
@@ -500,7 +512,7 @@ Flag bit 0 marks a BT.709 source:
 
 - The plane converts it as BT.709 through its `COLOR_ENCODING` property where the kernel offers it,
   and as BT.601 otherwise.
-- Every other frame, Xv images included, is BT.601.
+- A frame without it is BT.601. Xv images follow [`XV_ITURBT_709`](#colour-matrix).
 - The property is written only when it changes, and back to BT.601 where the key goes off.
 - The Xorg log counts the BT.709 frames shown as BT.601.
 

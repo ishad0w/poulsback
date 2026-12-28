@@ -59,7 +59,8 @@ struct poulsback_xv_overlay {
      * a YUV frame shown in full range. */
     uint32_t range_prop;
     uint64_t limited, range;
-    Bool has_bt709, last_bt709;
+    /* image_bt709: XV_ITURBT_709, what Xv images were made for; last_bt709: the frame kept. */
+    Bool has_bt709, image_bt709, last_bt709;
     Bool autopaint;
     int pin;
     /* stopped: the server stopped the port because the video area is covered; ReputImage shows the
@@ -91,7 +92,7 @@ _Static_assert(POULSBACK_PBS1_SHOWN == Success && POULSBACK_PBS1_BAD_RECT == Bad
                    POULSBACK_PBS1_NOT_NOW == BadAlloc,
                "PBS1's answers are X's error codes");
 
-static Atom xv_colorkey, xv_autopaint, xv_pipe;
+static Atom xv_colorkey, xv_autopaint, xv_pipe, xv_iturbt_709;
 
 /* The value the plane had when the screen opened is the kernel's default, since every screen puts
  * it back at its close. */
@@ -459,6 +460,14 @@ static uint32_t surface_fb(struct poulsback_xv_overlay *ov, struct poulsback_pix
     return fb;
 }
 
+/* After a frame was shown: its matrix, for ReputImage, and whether the plane had none for it. */
+static void count_encoding(struct poulsback_xv_overlay *ov, Bool bt709)
+{
+    ov->bt709_on_bt601 +=
+        bt709 && !(ov->encoding_prop && ov->has_bt709 && ov->encoding == ov->bt709);
+    ov->last_bt709 = bt709;
+}
+
 /* The plane goes off first, so that the frame does not show twice. */
 static int textured(struct poulsback_xv_overlay *ov, const struct poulsback_video_put *put,
                     int image, unsigned char *buf, short width, short height, Bool bt709,
@@ -504,9 +513,7 @@ static int put_surface(struct poulsback_xv_overlay *ov, const struct poulsback_v
         } else {
             ov->shown++;
             ov->pbs1++;
-            ov->bt709_on_bt601 +=
-                bt709 && !(ov->encoding_prop && ov->has_bt709 && ov->encoding == ov->bt709);
-            ov->last_bt709 = bt709;
+            count_encoding(ov, bt709);
             ov->keyed += redirected(draw);
             ov->last = LAST_SURFACE;
             ov->surface = priv;
@@ -568,17 +575,18 @@ static int PutImage(ScrnInfoPtr scrn, INT16 src_x, INT16 src_y, INT16 drw_x, INT
     } else {
         struct ring_buffer *b = &ov->ring[ov->next];
         poulsback_overlay_copy(&client, &ov->frame, buf, b->map);
-        why = show(ov, &place, crtc_id, clip, draw, b->fb, FALSE, FALSE);
+        why = show(ov, &place, crtc_id, clip, draw, b->fb, FALSE, ov->image_bt709);
         if (!why)
             ov->next = (ov->next + 1) % RING;
     }
     if (!why) {
         ov->shown++;
+        count_encoding(ov, ov->image_bt709);
         ov->last = LAST_RING;
         return Success;
     }
     ov->fallback[why]++;
-    return textured(ov, &put, image, buf, width, height, FALSE, clip, draw);
+    return textured(ov, &put, image, buf, width, height, ov->image_bt709, clip, draw);
 }
 
 static int fourcc_of(enum poulsback_overlay_image image)
@@ -632,7 +640,7 @@ static int ReputImage(ScrnInfoPtr scrn, short src_x, short src_y, short drw_x, s
     if (ov->last != LAST_NONE && takes(draw, surface != NULL) &&
         !place_of(ov, &put, width, height, clip, &place, &crtc_id) &&
         !show(ov, &place, crtc_id, clip, draw, surface ? surface->overlay_fb : last->fb,
-              surface != NULL, surface && ov->last_bt709))
+              surface != NULL, ov->last_bt709))
         return Success;
     if (surface)
         poulsback_overlay_pbs1_frame(&layout, width, height, &frame);
@@ -650,8 +658,8 @@ static int ReputImage(ScrnInfoPtr scrn, short src_x, short src_y, short drw_x, s
     if (!pixels)
         return Success;
     ov->read_back++;
-    ret = textured(ov, &put, fourcc_of(image), pixels, (short)width, (short)height,
-                   surface && ov->last_bt709, clip, draw);
+    ret = textured(ov, &put, fourcc_of(image), pixels, (short)width, (short)height, ov->last_bt709,
+                   clip, draw);
     free(pixels);
     return ret;
 }
@@ -716,6 +724,8 @@ static int SetPortAttribute(ScrnInfoPtr scrn, Atom attribute, INT32 value, void 
         if (value < -1 || value >= XF86_CRTC_CONFIG_PTR(scrn)->num_crtc)
             return BadValue;
         ov->pin = value;
+    } else if (attribute == xv_iturbt_709) {
+        ov->image_bt709 = value != 0; /* from the next frame on */
     } else {
         return set_control(ov, attribute, value);
     }
@@ -731,6 +741,8 @@ static int GetPortAttribute(ScrnInfoPtr scrn, Atom attribute, INT32 *value, void
         *value = ov->autopaint;
     else if (attribute == xv_pipe)
         *value = ov->pin;
+    else if (attribute == xv_iturbt_709)
+        *value = ov->image_bt709;
     else {
         for (unsigned i = 0; i < CONTROLS; i++)
             if (controls[i].id && attribute == controls[i].atom) {
@@ -879,7 +891,8 @@ static const XF86ImageRec pbs1_image = {.id = POULSBACK_PBS1_FOURCC,
                                         .scanline_order = XvTopToBottom};
 static XF86ImageRec images[] = {XVIMAGE_YV12, XVIMAGE_I420, XVIMAGE_YUY2,
                                 XVIMAGE_UYVY, XVIMAGE_NV12, {.id = 0}};
-static XF86AttributeRec attributes[3 + CONTROLS] = {
+/* The plane's controls and XV_ITURBT_709 follow at init. */
+static XF86AttributeRec attributes[4 + CONTROLS] = {
     {XvSettable | XvGettable, 0, 0xffffff, "XV_COLORKEY"},
     {XvSettable | XvGettable, 0, 1, "XV_AUTOPAINT_COLORKEY"},
     {XvSettable | XvGettable, -1, 1, "XV_PIPE"},
@@ -917,6 +930,8 @@ struct poulsback_xv_overlay *poulsback_xv_overlay_init(ScreenPtr screen, struct 
         c->atom = MakeAtom(c->xv, (unsigned)strlen(c->xv), TRUE);
         attributes[n++] = (XF86AttributeRec){XvSettable | XvGettable, c->min, c->max, c->xv};
     }
+    xv_iturbt_709 = MakeAtom("XV_ITURBT_709", strlen("XV_ITURBT_709"), TRUE);
+    attributes[n++] = (XF86AttributeRec){XvSettable | XvGettable, 0, 1, "XV_ITURBT_709"};
     port.ptr = ov;
     memset(adaptor, 0, sizeof(*adaptor));
     adaptor->type = XvInputMask | XvImageMask | XvWindowMask;
