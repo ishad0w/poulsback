@@ -910,7 +910,7 @@ Refused by name ("a vertex texture read that needs USE: ..."):
 
 - the depth compare of a cube (no GLSL 1.20 shader or ARB program makes one);
 - an sRGB view the unit would filter encoded that the per-level form does not take (a cube, a
-  volume, a compressed texture, more than 12 levels, anisotropy);
+  volume, a compressed texture, more than 12 levels);
 - the fragment-only level choices (a fractional LOD clamp's words, a power-of-two cube chain rebased
   by MIN_LOD);
 - a texture copy with an apron.

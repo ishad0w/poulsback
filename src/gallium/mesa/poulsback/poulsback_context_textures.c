@@ -325,8 +325,7 @@ static bool srgb_form(const struct sgx535_texture_layout *layout,
 }
 
 /* Min NEAREST_MIPMAP_NEAREST, mag LINEAR on a POT 2D chain: USE reads both ways and compares rho
- * squared, which assumes level 0 at LOD 0. So a bias, a rebased first level and anisotropy are
- * refused. */
+ * squared, which assumes level 0 at LOD 0. So a bias and a rebased first level are refused. */
 static bool srgb_lod_select(const struct sgx535_texture_layout *layout,
                             const struct sgx535_texture_sampler *sampler,
                             const struct sgx535_texture_view *view,
@@ -337,9 +336,8 @@ static bool srgb_lod_select(const struct sgx535_texture_layout *layout,
            sampler->mip_filter == SGX535_MIP_NEAREST && view->first_level == 0 &&
            view->last_level > 0 && layout->target == SGX535_TEXTURE_2D &&
            layout->type != SGX535_TEXTYPE_STRIDE && !(layout->width & (layout->width - 1u)) &&
-           !(layout->height & (layout->height - 1u)) && sampler->max_anisotropy <= 1u &&
-           sampler->lod_bias == 0.0f && sampler->min_lod <= 0.0f && !t->form.linear &&
-           !t->form.wrap[0] && !t->form.wrap[1];
+           !(layout->height & (layout->height - 1u)) && sampler->lod_bias == 0.0f &&
+           sampler->min_lod <= 0.0f && !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1];
 }
 
 /* T's levels, each through its own words, as USE picks the level. Blended chains and volumes start
@@ -386,8 +384,8 @@ static bool stride_chain(const struct sgx535_texture_layout *layout,
            view->last_level < layout->levels && view->last_level < SGX535_FS_MAX_STRIDE_LEVELS &&
            sampler->min_filter == SGX535_FILTER_NEAREST &&
            sampler->mag_filter == SGX535_FILTER_NEAREST &&
-           sampler->mip_filter == SGX535_MIP_NEAREST && sampler->max_anisotropy <= 1u &&
-           sampler->lod_bias == 0.0f && sampler->min_lod <= 0.0f;
+           sampler->mip_filter == SGX535_MIP_NEAREST && sampler->lod_bias == 0.0f &&
+           sampler->min_lod <= 0.0f;
 }
 
 /* R's storage from OFFSET in LAYOUT under SAMPLER and VIEW into T. CAP holds the image on
@@ -696,8 +694,7 @@ static bool reads_stride_levels(const struct poulsback_sampler_binding *b,
            b->resource->format == PIPE_FORMAT_B8G8R8A8_UNORM && !sampler->srgb &&
            b->last_level > b->first_level && b->last_level < layout->levels &&
            b->sampler.max_lod > 0.0f && mip_chain_active(&b->sampler, b) &&
-           b->last_level - b->first_level < SGX535_FS_MAX_STRIDE_LEVELS &&
-           sampler->max_anisotropy <= 1;
+           b->last_level - b->first_level < SGX535_FS_MAX_STRIDE_LEVELS;
 }
 
 /* The last level a mip-filtered read reaches, from the view's first. GL 4.6 8.14.3 clamps lambda to
@@ -804,8 +801,8 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
         layout->target == SGX535_TEXTURE_CUBE && !padded &&
         s->min_img_filter == s->mag_img_filter &&
         (stage == MESA_SHADER_FRAGMENT || (nearest && sampler->mip_filter != SGX535_MIP_LINEAR)) &&
-        sampler->max_anisotropy <= 1u && b->last_level < SGX535_FS_MAX_CUBE_LEVELS &&
-        isfinite(s->min_lod) && isfinite(s->max_lod) && isfinite(s->lod_bias) &&
+        b->last_level < SGX535_FS_MAX_CUBE_LEVELS && isfinite(s->min_lod) && isfinite(s->max_lod) &&
+        isfinite(s->lod_bias) &&
         (b->first_level ||
          (stage == MESA_SHADER_FRAGMENT && sampler->mip_filter != SGX535_MIP_NONE &&
           s->min_lod >= 1.0f && view.last_level));
@@ -1042,7 +1039,6 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
                                 (!nearest || !stride_chain(layout, sampler, &view));
     bool vertex_float = false;
     if (stage == MESA_SHADER_VERTEX && layout->target == SGX535_TEXTURE_2D && !t->vertex_levels &&
-        sampler->max_anisotropy <= 1u &&
         (srgb_encoded || float_filtered || chain_filtered ||
          (vertex_wrap && (t->form.wrap[0] || t->form.wrap[1])))) {
         const bool chain = s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
