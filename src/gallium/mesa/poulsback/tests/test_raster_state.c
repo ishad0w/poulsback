@@ -325,15 +325,6 @@ int main(void)
     CHECK(list_vertices(MESA_PRIM_LINE_LOOP, 3) == 6 && list_vertices(MESA_PRIM_POINTS, 7) == 7);
     CHECK(list_vertices(MESA_PRIM_TRIANGLES, 7) == 6 &&
           !list_vertices(MESA_PRIM_TRIANGLE_STRIP, 2));
-    const uint64_t total = polygon_pair_vertices(MESA_PRIM_TRIANGLE_STRIP, 5);
-    const uint32_t k = 7;
-    /* A pair's slice runs twice, each invocation its loops at the call's cap... */
-    const uint64_t each = vertex_operation_cost(total, 3, k, k, true);
-    CHECK(each == 3u * 2u * ((uint64_t)sgx535_loop_cap(total, k) + 1u) * k);
-    CHECK(vertex_operation_cost(total, 3, k, k, false) * 2u == each);
-    /* ...and the code outside its loops once per invocation. */
-    CHECK(vertex_operation_cost(total, 3, 20, k, true) == each + 3u * 2u * 13u);
-    CHECK(vertex_operation_cost(total, 3, 20, 0, true) == 3u * 2u * 20u);
     /* The emitted state uses the enable for its primitive and polygon mode. */
     for (unsigned kind = 0; kind < 2; kind++) {
         *r = plain;

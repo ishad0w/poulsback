@@ -425,8 +425,8 @@ enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_TEXTURE_LEVEL0,
     /* value: sampler << 8 | level << 4 | plane << 2 | word, a chain level's own words */
     SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
-    /* value: the instructions inside the body's loops, for the draw's loop cap as F32
-     * (sgx535_loop_cap_word) */
+    /* value: the texture reads inside the body's loops << 16 | the instructions there, for the
+     * draw's loop cap as F32 (sgx535_loop_draw) */
     SGX535_FS_CONSTANT_LOOP_CAP,
     /* value: sampler << 5 | level << 1 | field: field 0 the level's logical size N, field 1 2 / its
      * stored size P (F32) */

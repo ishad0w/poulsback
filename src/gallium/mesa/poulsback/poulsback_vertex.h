@@ -52,9 +52,14 @@ uint8_t poulsback_vertex_shader_tex_w_one_mask(const struct poulsback_vertex_sha
 uint32_t poulsback_vertex_shader_loop_instructions(const struct poulsback_vertex_shader *);
 void poulsback_program_name(char *name, size_t size, const char *stage,
                             const struct nir_shader *nir);
-/* As poulsback_fragment_loop_truncated, for the program returned last. */
-bool poulsback_vertex_shader_loop_truncated(const struct poulsback_vertex_shader *, uint32_t cap,
-                                            const void *cb0, uint32_t bytes, const char **name);
+/* The loops of a draw of VERTICES with the program returned last, which has some, beside a fragment
+ * program with loops, where a known bound gets the rounds of an unknown one, or not. LEAST is the
+ * most vertices of a primitive that no slice cuts; 0: a triangle's few. */
+struct sgx535_loop_draw poulsback_vertex_shader_loops(const struct poulsback_vertex_shader *,
+                                                      const void *cb0, uint32_t bytes,
+                                                      uint64_t vertices, uint64_t least,
+                                                      bool pixel_loops);
+const char *poulsback_vertex_shader_name(const struct poulsback_vertex_shader *);
 /* F32 words added to coordinate T's s, t, p and q, 0: none
  * (docs/internals/mesa/resources.md#linear-coordinate-bias); p and q for a pair packed there. */
 struct poulsback_vertex_bias {
@@ -117,10 +122,11 @@ bool poulsback_vertex_shader_local_area(const struct poulsback_vertex_shader *,
  * then. */
 int poulsback_local_area_take(struct poulsback_ws_render *, enum poulsback_local_stage,
                               const struct poulsback_local_area *local, uint32_t *out);
-/* The constant block for a draw of VERTICES into OUT: its length, or 0 when CB0 lacks a dword the
- * program reads. MASK_SLOT: the memory index mask's SA slot, 0 without memory. */
+/* The constant block for a draw whose loops end at LOOP_CAP rounds into OUT: its length, or 0 when
+ * CB0 lacks a dword the program reads. MASK_SLOT: the memory index mask's SA slot, 0 without
+ * memory. */
 uint32_t poulsback_vertex_shader_constants(const struct poulsback_vertex_shader *, const void *cb0,
-                                           uint32_t bytes, uint64_t vertices, uint32_t *out,
+                                           uint32_t bytes, uint32_t loop_cap, uint32_t *out,
                                            uint32_t *mask_slot);
 /* LEAD, then CB0, zero padded in the frame's stream and live through its fence; fills OUT[0] and
  * OUT[MASK_SLOT]. */

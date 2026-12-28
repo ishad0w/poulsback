@@ -108,7 +108,8 @@ struct poulsback_fragment {
     uint64_t uses;
     uint32_t memory_mask; /* the last draw's SA slot, 0: none */
     struct poulsback_local_area local;
-    uint32_t loop;
+    uint32_t loop, loop_slot; /* the cap constant's value (0: no loop) and SA slot */
+    struct sgx535_loop_draw loops;
     uint32_t witness; /* an SA slot, 0: none */
     /* the frame of the last memory copy, and its address and mask words */
     uint64_t memory_frame;
@@ -486,20 +487,22 @@ bool poulsback_fragment_reads_point_coord(const struct poulsback_fragment *f)
 
 uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f)
 {
-    return f->loop;
+    return f->loop & 0xffffu;
 }
 
-bool poulsback_fragment_loop_truncated(const struct poulsback_fragment *f, uint32_t cap,
-                                       const void *cb, uint32_t bytes, const char **name)
+const struct sgx535_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f)
 {
-    *name = f->name;
-    return sgx535_loop_truncated(&f->ir.trips, cap, cb, bytes / 4u);
+    return f->loop ? &f->loops : NULL;
 }
 
-bool poulsback_fragment_loop_finishes(const struct poulsback_fragment *f, uint32_t cap,
-                                      const void *cb, uint32_t bytes)
+bool poulsback_fragment_loops_at_all(const struct poulsback_fragment *f)
 {
-    return f->ir.trips.known && !sgx535_loop_truncated(&f->ir.trips, cap, cb, bytes / 4u);
+    return f->ir.trips.count != 0;
+}
+
+const char *poulsback_fragment_name(const struct poulsback_fragment *f)
+{
+    return f->name;
 }
 
 bool poulsback_fragment_unrolled(const struct poulsback_fragment *f)
@@ -1252,11 +1255,9 @@ static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_
                              : (k->value & 3u) == 2 ? MAX2(t->depth, 1u)
                                                     : 1u));
         return true;
-    case SGX535_FS_CONSTANT_LOOP_CAP:
-        *word = sgx535_loop_cap_word(s->pixels, k->value);
-        return true;
-    case SGX535_FS_CONSTANT_LOCAL:   /* poulsback_fragment_local */
-    case SGX535_FS_CONSTANT_WITNESS: /* poulsback_fragment_witness */
+    case SGX535_FS_CONSTANT_LOOP_CAP: /* draw_constants */
+    case SGX535_FS_CONSTANT_LOCAL:    /* poulsback_fragment_local */
+    case SGX535_FS_CONSTANT_WITNESS:  /* poulsback_fragment_witness */
         *word = 0;
         return true;
     default:
@@ -1349,6 +1350,7 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                              !poulsback_fragment_multisample(rs, fb) && !z->alpha_enabled,
         .height = fb->height,
         .pixels = (uint64_t)fb->width * fb->height,
+        .band_pixels = 2u * (uint64_t)fb->width,
         .isp = {.depth_test = z->depth_enabled,
                 .depth_func = (uint8_t)z->depth_func,
                 .depth_write = z->depth_writemask,
@@ -1647,12 +1649,24 @@ static const struct poulsback_fragment_state *tested_state(const struct reductio
 
 /* False when S cannot supply a word. The draw cache compares these words whole
  * (fragment_last_matches). */
-static bool draw_constants(const struct poulsback_fragment *f, const struct sgx535_fs_variant *v,
+static bool draw_constants(struct poulsback_fragment *f, const struct sgx535_fs_variant *v,
                            uint32_t count, const struct poulsback_fragment_state *s, uint32_t *sa)
 {
     for (uint32_t c = 0; c < count; c++)
         if (!constant(&v->constant[c], s, &sa[c]))
             return false;
+    if (f->loop) {
+        if (!s->second_face) {
+            const uint32_t instructions = f->loop & 0xffffu, all = v->instruction_count,
+                           straight = all > instructions ? all - instructions : 0;
+            f->loops = sgx535_loop_draw(
+                &f->ir.trips, s->cb0, s->bytes / 4u, s->pixels, s->band_pixels,
+                SGX535_LOOP_PRICE_OCC, sgx535_loop_pixel_price(instructions, f->loop >> 16),
+                sgx535_loop_pixel_cap(s->pixels, s->band_pixels, straight, instructions),
+                sgx535_loop_room(s->vertex_loops), s->vertex_loops);
+        }
+        sa[f->loop_slot] = bits((float)f->loops.cap);
+    }
     /* the last draw's address, until poulsback_fragment_local gives this one's */
     if (f->local.slot)
         sa[f->local.slot] = f->sa[f->local.slot];
@@ -1887,7 +1901,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     }
     for (uint32_t c = 0; c < out->constant_count; c++) {
         if (v->constant[c].kind == SGX535_FS_CONSTANT_LOOP_CAP)
-            f->loop = v->constant[c].value;
+            f->loop = v->constant[c].value, f->loop_slot = c;
         if (v->constant[c].kind == SGX535_FS_CONSTANT_WITNESS)
             f->witness = c;
     }

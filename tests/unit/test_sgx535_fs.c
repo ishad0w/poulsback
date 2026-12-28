@@ -868,7 +868,7 @@ static void load(struct sgx535_sim *sim, const struct sgx535_fs_key *key, const 
             w = in->facing_sense;
             break;
         case SGX535_FS_CONSTANT_LOOP_CAP: /* the model's quad: four pixels */
-            w = sgx535_loop_cap_word(4u, k->value);
+            w = sgx535_sim_bits((float)sgx535_loop_cap(4u, k->value & 0xffffu));
             break;
         case SGX535_FS_CONSTANT_LOCAL:
             w = LOCAL_VA;
@@ -6401,6 +6401,171 @@ static void local_loop_cost(unsigned *seed)
     free(b);
 }
 
+/* The reads inside a program's loops, which their price counts, stand above its loop instructions;
+ * one outside does not count. */
+static void loop_reads(void)
+{
+    struct builder *b = calloc(1, sizeof(*b));
+    struct sgx535_fs_key key = key4();
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    for (unsigned reads = 0; reads < 3; reads++) {
+        b->n = 0;
+        const uint16_t x = add(b, I(.op = SGX535_FS_INPUT)), one = constf(b, 1.0f),
+                       before = add(b, I(.op = SGX535_FS_TEX, .dim = 2,
+                                         .comp = SGX535_FS_TEX_IMPLICIT, .src = {x, x}));
+        add(b, I(.op = SGX535_FS_STORE, .src = {constf(b, 0.0f)}));
+        add(b, I(.op = SGX535_FS_LOOP));
+        uint16_t sum = add(b, I(.op = SGX535_FS_LOAD));
+        add(b, I(.op = SGX535_FS_IF,
+                 .src = {op2(b, SGX535_FS_SGE, sum, add(b, I(.op = SGX535_FS_UNIFORM)))}));
+        add(b, I(.op = SGX535_FS_BREAK));
+        add(b, I(.op = SGX535_FS_ENDIF));
+        for (unsigned r = 0; r < reads; r++) {
+            const uint16_t t = add(b, I(.op = SGX535_FS_TEX, .index = (uint16_t)(r + 1u), .dim = 2,
+                                        .comp = SGX535_FS_TEX_LOD, .src = {sum, x, one}));
+            sum = op2(b, SGX535_FS_ADD, sum, add(b, I(.op = SGX535_FS_TEXC, .src = {t})));
+        }
+        add(b, I(.op = SGX535_FS_STORE, .src = {op2(b, SGX535_FS_ADD, sum, one)}));
+        add(b, I(.op = SGX535_FS_ENDLOOP));
+        sum = add(b, I(.op = SGX535_FS_LOAD));
+        outputs(b, sum, sum, add(b, I(.op = SGX535_FS_TEXC, .src = {before})), one);
+        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK);
+        unsigned caps = 0;
+        for (uint32_t c = 1; c < body.constant_count; c++)
+            if (body.constant[c].kind == SGX535_FS_CONSTANT_LOOP_CAP) {
+                caps++;
+                CHECK(body.constant[c].value >> 16 == reads &&
+                      (body.constant[c].value & 0xffffu) > 3u + reads &&
+                      (body.constant[c].value & 0xffffu) < body.instruction_count);
+            }
+        CHECK(caps == 1);
+    }
+    free(b);
+}
+
+/* What a draw's loops may run and what they are charged (sgx535_loop_draw). */
+static void loop_draws(void)
+{
+    struct sgx535_loop_trips t = {.count = 1, .known = true, .loop[0] = {.top = 1, .step = 1.0f}};
+    const uint64_t screen = 1024u * 768u, band = 2u * 1024u, price = sgx535_loop_pixel_price(20, 1);
+    const uint32_t cap = sgx535_loop_cap(screen, 20u);
+    const uint64_t jobs = sgx535_loop_room(0);
+    struct sgx535_loop_draw l;
+    CHECK(price == 200u && sgx535_loop_vertex_price(84u) == 546u && cap == 22u);
+    /* a job is 1.0 s of code at SGX535_LOOP_RATE, or 0.5 s of loops */
+    CHECK(SGX535_LOOP_JOB == SGX535_LOOP_RATE);
+    for (uint32_t rounds = 0; rounds < 80u; rounds++) {
+        t.loop[0].limit = (float)rounds;
+        l = sgx535_loop_draw(&t, NULL, 0, screen, band, 32u, price, cap, jobs, false);
+        /* 60 tops of the whole target are twenty jobs */
+        const bool whole = rounds + 1u <= 60u;
+        CHECK(l.price == price && l.cut == !whole);
+        /* past them it runs the rounds that they hold */
+        CHECK(l.cap == (!whole ? 59u : rounds < cap ? cap : rounds + 1u));
+        CHECK(l.passes == (whole ? rounds + 1u : 60u));
+        CHECK(sgx535_loop_charge(&l, screen) == l.passes * price * screen &&
+              sgx535_loop_charge(&l, screen) <= (uint64_t)SGX535_LOOP_JOBS * SGX535_LOOP_JOB);
+    }
+    /* beside vertex loops of V jobs those of the fragment program get 5 / V, twenty at most */
+    CHECK(jobs == 20u * (uint64_t)SGX535_LOOP_JOB &&
+          sgx535_loop_room(SGX535_LOOP_JOB / 4u) == jobs &&
+          sgx535_loop_room(SGX535_LOOP_JOB) == jobs / 4u &&
+          sgx535_loop_room(5u * (uint64_t)SGX535_LOOP_JOB) == SGX535_LOOP_JOB &&
+          !sgx535_loop_room(UINT64_MAX));
+    /* fewer jobs hold less, but never less than an unknown bound gets */
+    l = sgx535_loop_draw(&t, NULL, 0, screen, band, 32u, price, cap, jobs / 2u, false);
+    CHECK(l.cap == 29u && l.cut);
+    l = sgx535_loop_draw(&t, NULL, 0, screen, band, 32u, price, cap, 0, false);
+    CHECK(l.cap == cap && l.cut);
+    /* few pixels are charged as 32 */
+    CHECK(sgx535_loop_charge(&l, 1u) == sgx535_loop_charge(&l, 32u) &&
+          sgx535_loop_charge(&l, 33u) > sgx535_loop_charge(&l, 32u));
+    /* an unknown bound keeps its cap, and is charged for it */
+    t.known = false;
+    l = sgx535_loop_draw(&t, NULL, 0, screen, band, 32u, price, cap, jobs, false);
+    CHECK(l.cap == cap && l.passes == cap + 1u && !l.cut);
+    /* a round so long that the narrowest band holds only four of them: known loops within
+     * them run whole, and longer or unknown ones end there, below their cap */
+    const uint64_t dear = 5u * sgx535_loop_pixel_price(10000u, 16u) / 2u;
+    CHECK(sgx535_loop_cap(4096u, 10000u) == 8u && 4u * dear * 4096u <= SGX535_LOOP_LEAST &&
+          5u * dear * 4096u > SGX535_LOOP_LEAST);
+    for (uint32_t rounds = 1; rounds < 10u; rounds++) {
+        t.known = rounds < 9u, t.loop[0].limit = (float)rounds;
+        l = sgx535_loop_draw(&t, NULL, 0, 4096u, 4096u, 32u, dear, 8u, jobs, false);
+        CHECK(l.cap == 3u && l.cut == (t.known && rounds > 2u) &&
+              sgx535_loop_charge(&l, 4096u) <= SGX535_LOOP_LEAST);
+    }
+    /* few instances of a long body get the rounds that end the smallest draws */
+    l = sgx535_loop_draw(&t, NULL, 0, 16u, 4u, 32u, sgx535_loop_pixel_price(203u, 0),
+                         sgx535_loop_cap(16u, 203u), jobs, false);
+    CHECK(l.cap == SGX535_LOOP_ROUNDS_MAX);
+    l = sgx535_loop_draw(&t, NULL, 0, 16u, 0, 16u, sgx535_loop_vertex_price(170u),
+                         sgx535_loop_cap(16u, 170u), jobs, false);
+    CHECK(l.cap == SGX535_LOOP_ROUNDS_MAX);
+    /* and half of them each where both programs have loops, whose smallest parts share a job */
+    for (unsigned both = 0; both < 2u; both++) {
+        l = sgx535_loop_draw(&t, NULL, 0, 16u, 0, 16u, sgx535_loop_vertex_price(1000u),
+                             SGX535_LOOP_ROUNDS_MAX, jobs, both);
+        const uint64_t most = SGX535_LOOP_LEAST / (1u + both);
+        CHECK(sgx535_loop_charge(&l, 1u) <= most &&
+              sgx535_loop_charge(&l, 1u) > most - 16u * l.price);
+    }
+    /* the count is that of the F32 counter; one that leaves the exact integers is endless */
+    static const float limits[] = {1000.0f, 8388000.0f, 8388608.0f, 8389000.0f, 30000000.0f};
+    for (uint32_t k = 0; k < sizeof(limits) / sizeof(limits[0]); k++)
+        for (int sign = 1; sign >= -1; sign -= 2) {
+            uint64_t tops = 1;
+            for (float i = 0.0f; i < limits[k]; i += 333.0f)
+                tops++;
+            t = (struct sgx535_loop_trips){
+                .count = 1,
+                .known = true,
+                .loop[0] = {.top = 1,
+                            .compare = sign > 0 ? SGX535_LOOP_GE : SGX535_LOOP_LE,
+                            .step = (float)sign * 333.0f,
+                            .limit = (float)sign * limits[k]}};
+            const uint64_t counted = sgx535_loop_tops(&t, NULL, 0);
+            CHECK(counted == (limits[k] > 8388500.0f ? SGX535_LOOP_ENDLESS : tops));
+        }
+    /* a limit beside 0 or a round's value, whose distance to the start F64 rounds */
+    static const struct {
+        uint8_t compare;
+        float init, step, limit;
+        uint64_t tops;
+    } near[] = {{SGX535_LOOP_GE, -5.0f, 5.0f, 1e-20f, 3},
+                {SGX535_LOOP_LE, 8.0f, -1.0f, -1e-20f, 10},
+                {SGX535_LOOP_GT, -5.0f, 5.0f, -1e-20f, 2},
+                {SGX535_LOOP_LT, 8.0f, -1.0f, 1e-20f, 9},
+                {SGX535_LOOP_GT, 0.0f, 1.0f, 4.0f, 6},
+                {SGX535_LOOP_GE, 0.0f, 1.0f, 4.0f, 5},
+                {SGX535_LOOP_GE, 0.0f, 0.0f, 4.0f, SGX535_LOOP_ENDLESS},
+                {SGX535_LOOP_GE, -9000000.0f, 1000.0f, 0.0f, SGX535_LOOP_ENDLESS}};
+    for (uint32_t k = 0; k < sizeof(near) / sizeof(near[0]); k++) {
+        t = (struct sgx535_loop_trips){.count = 1,
+                                       .known = true,
+                                       .loop[0] = {.top = 1,
+                                                   .compare = near[k].compare,
+                                                   .init = near[k].init,
+                                                   .step = near[k].step,
+                                                   .limit = near[k].limit}};
+        CHECK(sgx535_loop_tops(&t, NULL, 0) == near[k].tops);
+    }
+    /* An unknown bound beside straight code: a draw past a band's code has the budget in each band,
+     * so its cap is a band's, of whole pairs of rows; a round past it leaves a pair of rows. */
+    CHECK(sgx535_loop_pixel_cap(1366u * 768u, 2732u, 300u, 50u) == 28u &&
+          sgx535_loop_pixel_cap(1366u * 768u, 2732u, 300u, 150u) == 12u &&
+          sgx535_loop_pixel_cap(1366u * 768u, 2732u, 0, 583u) == 4u &&
+          sgx535_loop_pixel_cap(1366u * 768u, 2732u, 0, 100000u) ==
+              sgx535_loop_cap(2732u, 100000u) &&
+          sgx535_loop_pixel_cap(4096u, 128u, 300u, 50u) == sgx535_loop_cap(4096u, 50u) &&
+          sgx535_loop_pixel_cap(0, 0, 300u, 50u) == sgx535_loop_cap(0, 50u));
+    /* one that not even a job holds runs none */
+    l = sgx535_loop_draw(&t, NULL, 0, 4096u, 4096u, 32u, SGX535_LOOP_LEAST, 8u, jobs, false);
+    CHECK(l.cap == 0u);
+}
+
 /* A sample in flight shares the loads' data return (DRC0): the load waits for it first, and the
  * fence of a store before it too (idf waits on the same return). */
 static void local_after_sample(unsigned *seed)
@@ -7612,10 +7777,6 @@ static void loop_budget(void)
           sgx535_loop_cap(SGX535_LOOP_N_OCC + 1u, 1415u) == 14897u);
     CHECK(sgx535_loop_cap(UINT64_C(1) << 32, 1000u) ==
           0u); /* one round passes the budget: no body */
-    CHECK(sgx535_loop_cap_word(1024u * 768u, 20u) == 0x41b00000u); /* 22.0 */
-    /* a capped draw fits the per-job flush's 1.0 s; two fit the 2 s job timeout */
-    CHECK(sgx535_loop_cost(1024u * 768u, 20u) <= SGX535_LOOP_JOB &&
-          2u * (SGX535_LOOP_BUDGET + 1024u * 768u * 20u) < 2u * SGX535_LOOP_RATE);
     CHECK(b != NULL);
     if (!b)
         return;
@@ -16098,6 +16259,8 @@ int main(int argc, char **argv)
     RUN(local_flow(&seed));
     RUN(local_store_at_cap(&seed));
     RUN(local_loop_cost(&seed));
+    RUN(loop_reads());
+    RUN(loop_draws());
     RUN(local_after_sample(&seed));
     RUN(local_unread());
     RUN(local_refusals());

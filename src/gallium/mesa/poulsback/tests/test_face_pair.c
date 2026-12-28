@@ -64,12 +64,15 @@ static void *program(struct pipe_context *p, bool vertex, const char *text)
     CHECK(made);
     return made;
 }
+static unsigned corners = 3; /* of what is drawn: more are one polygon's */
 /* A triangle under CULL with the faces' polygon modes, fill offset on where they differ, and the
  * outline's with OUTLINE. */
 static void draw_offset(struct pipe_context *p, unsigned cull, unsigned front, unsigned back,
                         bool outline)
 {
-    static const float v[3][4] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {0, 1, 0, 1}};
+    static const float v[8][4] = {{-1, -1, 0, 1},    {1, -1, 0, 1},     {0, 1, 0, 1},
+                                  {-.1f, 1, 0, 1},   {-.2f, .9f, 0, 1}, {-.3f, .7f, 0, 1},
+                                  {-.4f, .5f, 0, 1}, {-.5f, .2f, 0, 1}};
     const struct poulsback_context *c = (const struct poulsback_context *)p;
     const struct pipe_rasterizer_state r = {.front_ccw = 1,
                                             .cull_face = cull,
@@ -91,8 +94,10 @@ static void draw_offset(struct pipe_context *p, unsigned cull, unsigned front, u
                           &(struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = v});
     p->draw_vbo(
         p,
-        &(struct pipe_draw_info){.mode = MESA_PRIM_TRIANGLES, .instance_count = 1, .max_index = 2},
-        0, NULL, &(struct pipe_draw_start_count_bias){.count = 3}, 1);
+        &(struct pipe_draw_info){.mode = corners > 3 ? MESA_PRIM_POLYGON : MESA_PRIM_TRIANGLES,
+                                 .instance_count = 1,
+                                 .max_index = corners - 1u},
+        0, NULL, &(struct pipe_draw_start_count_bias){.count = corners}, 1);
     p->flush(p, NULL, 0);
     CHECK(!c->error && !c->skipped);
 }
@@ -130,13 +135,45 @@ static void loop_of_a_pair(struct pipe_context *p)
     CHECK(bound_drawn(p, FILL, 2) && singles == 1); /* the program's first value */
     CHECK(!bound_drawn(p, FILL, 3) && singles == 1);
     const uint32_t k = poulsback_fragment_loop_instructions(fs->u.fs.backend);
-    const uint32_t one = sgx535_loop_cap(64u * 64u, k), both = sgx535_loop_cap(2u * 64u * 64u, k);
-    CHECK(k && both > 8u && one < SGX535_LOOP_ROUNDS_MAX);
+    /* the tops that SGX535_LOOP_JOBS jobs hold of one side and of both */
+    const uint64_t jobs = (uint64_t)SGX535_LOOP_JOBS * SGX535_LOOP_JOB / (64u * 64u);
+    const uint32_t one = (uint32_t)(jobs / sgx535_loop_pixel_price(k, 0)),
+                   both = (uint32_t)(jobs / (2u * sgx535_loop_pixel_price(k, 0)));
+    CHECK(k && both > 8u && one < 1u << 24);
     const int between = (int)((one + both) / 2u);
-    CHECK(!bound_drawn(p, FILL, between) && singles == 1 && !pairs);
-    CHECK(!bound_drawn(p, LINE, (int)both / 2) && pairs == 1);
-    CHECK(bound_drawn(p, LINE, between + 1) && pairs == 1);
-    CHECK(bound_drawn(p, FILL, (int)one + 1) && singles == 1);
+    /* in bands: several of either */
+    CHECK(!bound_drawn(p, FILL, between) && singles && !pairs);
+    CHECK(!bound_drawn(p, LINE, (int)both / 2) && pairs);
+    CHECK(bound_drawn(p, LINE, between + 1) && pairs);
+    CHECK(bound_drawn(p, FILL, (int)one + 1) && singles);
+}
+/* A pair draws a polygon whole, however many vertices it has: a loop of an unknown bound in its
+ * vertex program gets the rounds that they may take, and the draw is not refused. */
+static void vertex_loop_of_a_polygon(struct pipe_context *p)
+{
+    const float constants[4] = {1000.0f};
+    p->bind_vs_state(
+        p, program(p, true,
+                   "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL CONST[0][0]\nDCL TEMP[0..2]\n"
+                   "IMM[0] FLT32 { 0.5, 0.25, 0.125, 1.0 }\nIMM[1] FLT32 { 0.0, 1.0, 0.0, 0.0 }\n"
+                   "MOV TEMP[0], IN[0]\nMOV TEMP[1].x, IMM[1].yyyy\nBGNLOOP\n"
+                   "FSGE TEMP[2].x, TEMP[1].xxxx, CONST[0][0].xxxx\nUIF TEMP[2].xxxx\nBRK\nENDIF\n"
+                   "MAD TEMP[0], TEMP[0], TEMP[0].yzwx, IMM[0].wzyx\n"
+                   "MAD TEMP[0], TEMP[0], TEMP[0].zwxy, IMM[0].yzwx\n"
+                   "MAD TEMP[0], TEMP[0], TEMP[0].wxyz, IMM[0].zwxy\n"
+                   "MAD TEMP[0], TEMP[0], TEMP[0].yzwx, IMM[0].xyzw\n"
+                   "MAD TEMP[0], TEMP[0], TEMP[0].zwxy, IMM[0].wzyx\n"
+                   "ADD TEMP[1].x, TEMP[1].xxxx, TEMP[1].xxxx\nENDLOOP\n"
+                   "MOV OUT[0], TEMP[0]\nEND\n"));
+    p->set_constant_buffer(
+        p, MESA_SHADER_VERTEX, 0,
+        &(struct pipe_constant_buffer){.buffer_size = sizeof(constants), .user_buffer = constants});
+    corners = 8;
+    draw(p, PIPE_FACE_NONE, PIPE_POLYGON_MODE_LINE, PIPE_POLYGON_MODE_FILL);
+    CHECK(pairs && !singles); /* in bands, by the last test's fragment program */
+    const struct state *vs = ((const struct poulsback_context *)p)->bound[VS];
+    CHECK(poulsback_vertex_shader_loop_instructions(vs->u.vs.gpu) >= 20u);
+    corners = 3;
 }
 
 int main(void)
@@ -195,6 +232,7 @@ int main(void)
     draw_offset(p, PIPE_FACE_NONE, FILL, LINE, true);
     CHECK(pairs == 1 && !singles && pair[0] == front && pair[1] == back);
     loop_of_a_pair(p);
+    vertex_loop_of_a_polygon(p);
     puts("face pair: each half culls the other face, as a draw of its face alone does");
     return 0;
 }

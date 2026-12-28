@@ -46,6 +46,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* the rounds the vertex programs run here may take: no draw caps them */
+#define VERTEX_ROUNDS 20000u
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
         if (!(x)) {                                                                                \
@@ -8000,10 +8002,11 @@ static void vertex_constant_spill(void)
             struct poulsback_local_area local = {1, 2, 3};
             CHECK(vs && !refusal);
             memset(cb0, 0, sizeof(cb0));
-            CHECK(poulsback_vertex_shader_constants(vs, cb0, 159u * 4u, 1, sa, &mask_slot) ==
-                      p.constant_count &&
+            CHECK(poulsback_vertex_shader_constants(vs, cb0, 159u * 4u, VERTEX_ROUNDS, sa,
+                                                    &mask_slot) == p.constant_count &&
                   mask_slot);
-            CHECK(!poulsback_vertex_shader_constants(vs, cb0, 158u * 4u, 1, sa, &mask_slot));
+            CHECK(!poulsback_vertex_shader_constants(vs, cb0, 158u * 4u, VERTEX_ROUNDS, sa,
+                                                     &mask_slot));
             /* no area for a program without local accesses: the draw is as it was */
             CHECK(poulsback_vertex_shader_local_area(vs, &local) && !local.slot && !local.stride &&
                   !local.bytes);
@@ -9716,7 +9719,7 @@ static void vertex_texture_draw(void)
     CHECK(poulsback_vertex_shader_program_biased(vs, components, &tc, 1, 0, forms, NULL) == first);
     /* the constant block: the program's literals as before, the sampler words from the textures */
     p = program_ir(vs);
-    words = poulsback_vertex_shader_constants(vs, "", 0, 1, out, &mask_slot);
+    words = poulsback_vertex_shader_constants(vs, "", 0, VERTEX_ROUNDS, out, &mask_slot);
     CHECK(words == p->constant_count);
     for (uint32_t k = 0; k < words; ++k)
         if (p->constant[k].kind == SGX535_VERTEX_TEXTURE) {
@@ -9794,7 +9797,8 @@ static void vertex_texture_float_bones(void)
         CHECK(smp_dims(program->words, program->instruction_count, dims, 32) == 16u);
     }
     const struct sgx535_vertex_nir_program *p = program_ir(vs);
-    const uint32_t words = poulsback_vertex_shader_constants(vs, "", 0, 1, out, &mask_slot);
+    const uint32_t words =
+        poulsback_vertex_shader_constants(vs, "", 0, VERTEX_ROUNDS, out, &mask_slot);
     CHECK(words == p->constant_count && poulsback_vertex_shader_textures(vs, t, out));
     for (uint32_t k = 0; k < words; ++k) {
         const uint32_t kind = p->constant[k].value >> 16, value = p->constant[k].value & 0xffffu;
@@ -9884,7 +9888,8 @@ static void vertex_texel_bias(void)
         CHECK(poulsback_vertex_shader_program_biased(vs, components, tc, 2, 0, NULL, &bias) ==
               biased);
         uint32_t mask_slot = 0;
-        const uint32_t count = poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot);
+        const uint32_t count =
+            poulsback_vertex_shader_constants(vs, NULL, 0, VERTEX_ROUNDS, out, &mask_slot);
         CHECK(count == constants + 2u && out[constants] == bias.word[0][0] &&
               out[constants + 1u] == bias.word[0][1]);
         const float s = (0.0f + 0.5f) / w, t = (193.0f + 0.5f) / 194.0f;
@@ -9914,12 +9919,13 @@ static void vertex_texel_bias(void)
         memcpy(&bias.word[0][0], &turn, 4);
         CHECK(poulsback_vertex_shader_program_biased(vs, components, tc, 2, 0, NULL, &bias) ==
               biased);
-        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) ==
+        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, VERTEX_ROUNDS, out, &mask_slot) ==
                   constants + 2u &&
               out[constants] == bias.word[0][0] && out[constants + 1u] == bias.word[0][1]);
         CHECK(poulsback_vertex_shader_program_biased(vs, components, tc, 2, 0, NULL,
                                                      k & 1u ? &zero : NULL) == plain);
-        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) == constants);
+        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, VERTEX_ROUNDS, out, &mask_slot) ==
+              constants);
     }
     /* each layout's link is one attempt in the run metrics; a layout that has its variant, the
      * other skin size too, links nothing; and no fragment body compiled here */
@@ -9937,7 +9943,8 @@ static void vertex_texel_bias(void)
     CHECK(packed && packed != biased && program_ir(vs)->constant_count == constants + 4u);
     if (packed) {
         uint32_t mask_slot = 0;
-        const uint32_t count = poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot);
+        const uint32_t count =
+            poulsback_vertex_shader_constants(vs, NULL, 0, VERTEX_ROUNDS, out, &mask_slot);
         CHECK(count == constants + 4u && out[constants + 2u] == bias.word[0][2] &&
               out[constants + 3u] == bias.word[0][3]);
         struct vertex_run r = {.attribute = {1, 2, 3, 1, 1, 2, 3, 1}, .sa = out};
@@ -9960,7 +9967,8 @@ static void vertex_texel_bias(void)
         CHECK(poulsback_vertex_shader_program_biased(vs, components, split, 2, 0, NULL, &words) &&
               program_ir(vs)->constant_count == constants + 4u);
         uint32_t mask_slot = 0;
-        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) == constants + 4u);
+        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, VERTEX_ROUNDS, out, &mask_slot) ==
+              constants + 4u);
         struct vertex_run r = {.attribute = {1, 2, 3, 1, 1, 2, 3, 1}, .sa = out};
         r.attribute[4 * input] = 0.75f, r.attribute[4 * input + 1] = 0.5f;
         r.attribute[4 * input + 2] = 0.25f;
@@ -9985,7 +9993,8 @@ static void vertex_texel_bias(void)
         memcpy(words.word[1], own + 2, 8);
         CHECK(poulsback_vertex_shader_program_biased(vs, components, both, 2, 0, NULL, &words));
         uint32_t mask_slot = 0;
-        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) == constants + 4u);
+        CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, VERTEX_ROUNDS, out, &mask_slot) ==
+              constants + 4u);
         struct vertex_run r = {.attribute = {1, 2, 3, 1, 1, 2, 3, 1}, .sa = out};
         r.attribute[4 * input + 2] = 0.25f;
         float position[4];
@@ -10017,7 +10026,7 @@ static void vertex_texel_bias(void)
                 poulsback_vertex_shader_program_biased(vs, components, tc, 2, 0, NULL, &words);
             CHECK(mapped && (!k || mapped == all));
             all = mapped;
-            CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) ==
+            CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, VERTEX_ROUNDS, out, &mask_slot) ==
                   constants + 4u);
             struct vertex_run r = {.attribute = {1, 2, 3, 1, 1, 2, 3, 1}, .sa = out};
             r.attribute[4 * input] = 0.75f, r.attribute[4 * input + 1] = 0.5f;
@@ -10048,7 +10057,7 @@ static void vertex_texel_bias(void)
         if (twinned) {
             uint32_t mask_slot = 0;
             const uint32_t count =
-                poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot);
+                poulsback_vertex_shader_constants(vs, NULL, 0, VERTEX_ROUNDS, out, &mask_slot);
             CHECK(count == constants + 6u);
             struct vertex_run r = {.attribute = {1, 2, 3, 1, 1, 2, 3, 1}, .sa = out};
             r.attribute[4 * input] = 0.75f, r.attribute[4 * input + 1] = 0.5f;
@@ -10072,7 +10081,7 @@ static void vertex_texel_bias(void)
             memcpy(&words.scale[1][0], &other, 4);
             CHECK(poulsback_vertex_shader_program_biased(vs, components, twin, 2, 0, NULL,
                                                          &words) == twinned);
-            poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot);
+            poulsback_vertex_shader_constants(vs, NULL, 0, VERTEX_ROUNDS, out, &mask_slot);
             bool found = false;
             for (uint32_t k = constants; k < constants + 6u; k++)
                 found |= out[k] == words.scale[1][0];
@@ -10084,8 +10093,8 @@ static void vertex_texel_bias(void)
                 memcpy(alone.scale[1], factors, 8);
                 CHECK(poulsback_vertex_shader_program_biased(vs, components, twin, 2, 0, NULL,
                                                              &alone));
-                CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, 3, out, &mask_slot) ==
-                      constants + 2u);
+                CHECK(poulsback_vertex_shader_constants(vs, NULL, 0, VERTEX_ROUNDS, out,
+                                                        &mask_slot) == constants + 2u);
                 CHECK(out[constants] == alone.scale[1][0] &&
                       out[constants + 1u] == alone.scale[1][1]);
             }
@@ -10201,7 +10210,7 @@ static void vertex_texture_cube_draw(void)
     CHECK(poulsback_vertex_shader_program_biased(vs, components, &tc, 1, 0, forms, NULL) == first);
     /* the constant block takes the cube unit's three words from its texture, as the 2D unit's */
     p = program_ir(vs);
-    words = poulsback_vertex_shader_constants(vs, "", 0, 1, out, &mask_slot);
+    words = poulsback_vertex_shader_constants(vs, "", 0, VERTEX_ROUNDS, out, &mask_slot);
     CHECK(words == p->constant_count);
     poulsback_vertex_shader_textures(vs, t, out);
     for (uint32_t k = 0; k < words; ++k)
@@ -10873,8 +10882,8 @@ static void vertex_array_link(void)
           both->temps <= SGX535_VERTEX_TEMPS);
     CHECK(poulsback_vertex_shader_local_area(vs, &local) && local.slot && local.stride == 128 &&
           local.bytes == 127u * 128u + 4u * (32u + 3u) + 16u);
-    CHECK(poulsback_vertex_shader_constants(vs, cb0, sizeof(cb0), 1, constants, &mask_slot) ==
-              program_ir(vs)->constant_count &&
+    CHECK(poulsback_vertex_shader_constants(vs, cb0, sizeof(cb0), VERTEX_ROUNDS, constants,
+                                            &mask_slot) == program_ir(vs)->constant_count &&
           program_ir(vs)->constant[local.slot].kind == SGX535_VERTEX_LOCAL &&
           !constants[local.slot]);
     CHECK(both == poulsback_vertex_shader_program_biased(vs, components, tc, 1, 0, NULL, NULL));
@@ -10911,7 +10920,7 @@ static void vertex_array_link(void)
             CHECK(vertex_ops(program_ir(vs), SGX535_VERTEX_LOCAL_AREA) == textured);
             CHECK(poulsback_vertex_shader_local_area(vs, &local) && !local.slot == !textured &&
                   local.stride == (textured ? 112u : 0u));
-            CHECK(poulsback_vertex_shader_constants(vs, cb0, sizeof(cb0), 1, constants,
+            CHECK(poulsback_vertex_shader_constants(vs, cb0, sizeof(cb0), VERTEX_ROUNDS, constants,
                                                     &mask_slot) == program_ir(vs)->constant_count);
             CHECK(!textured || program_ir(vs)->constant[local.slot].kind == SGX535_VERTEX_LOCAL);
             CHECK(program_ir(vs)->constant_count ==
@@ -11083,8 +11092,8 @@ static void vertex_shorter_link(void)
                 CHECK(got && vs->use_shorter == (fits || draw == 1u) && !vs->use_scratch);
                 CHECK((draw & 1u) || same_words(got, fits ? &shorter : &first));
                 CHECK(program_ir(vs) == (vs->use_shorter ? vs->shorter : &vs->ir));
-                CHECK(poulsback_vertex_shader_constants(vs, cb0, sizeof(cb0), 1, constants,
-                                                        &mask_slot) ==
+                CHECK(poulsback_vertex_shader_constants(vs, cb0, sizeof(cb0), VERTEX_ROUNDS,
+                                                        constants, &mask_slot) ==
                           program_ir(vs)->constant_count &&
                       !mask_slot == !vs->use_shorter);
             }

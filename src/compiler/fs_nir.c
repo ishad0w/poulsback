@@ -2387,7 +2387,7 @@ static enum sgx535_fs_status spill(const nir_shader *source, unsigned selects, b
     return status;
 }
 
-/* Only then can the scratch form's cost in the loop cap beat the trees'. */
+/* Only then can a round of the scratch form be cheaper than one of the trees'. */
 static bool array_written_in_loop(const nir_shader *source)
 {
     nir_foreach_function_impl(impl, source) nir_foreach_block(block, impl)
@@ -2409,8 +2409,8 @@ static bool array_written_in_loop(const nir_shader *source)
     return false;
 }
 
-/* Whether IR compiles with the program's own key; *LOOP is the loop cap's instruction count. */
-static bool compiled_cost(const struct sgx535_fs_nir *ir, uint32_t *loop)
+/* Whether IR compiles with the program's own key; *LOOP is the price of a round. */
+static bool compiled_cost(const struct sgx535_fs_nir *ir, uint64_t *loop)
 {
     struct sgx535_fs_program *program = malloc(sizeof(*program));
     bool ok;
@@ -2420,7 +2420,8 @@ static bool compiled_cost(const struct sgx535_fs_nir *ir, uint32_t *loop)
     *loop = 0;
     for (uint32_t k = 1; ok && k < program->constant_count; k++)
         if (program->constant[k].kind == SGX535_FS_CONSTANT_LOOP_CAP)
-            *loop = program->constant[k].value;
+            *loop = sgx535_loop_pixel_price(program->constant[k].value & 0xffffu,
+                                            program->constant[k].value >> 16);
     free(program);
     return ok;
 }
@@ -2439,13 +2440,13 @@ static bool quad_texture(const struct sgx535_fs_nir *ir)
 }
 
 /* The same source with its F32 arrays in scratch replaces the trees' form when only it compiles or
- * its loops hold fewer instructions, which the loop cap divides the budget by
+ * a round of its loops costs less
  * (docs/internals/compiler/fragment.md#arrays-in-scratch-memory). */
 static enum sgx535_fs_status scratch_choice(const nir_shader *source, unsigned selects,
                                             struct sgx535_fs_nir *out, enum sgx535_fs_status status)
 {
     struct sgx535_fs_nir *scratch = malloc(sizeof(*scratch));
-    uint32_t trees_loop = 0, scratch_loop = 0;
+    uint64_t trees_loop = 0, scratch_loop = 0;
     enum sgx535_fs_status other;
     if (!scratch)
         return status;

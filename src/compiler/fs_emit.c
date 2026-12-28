@@ -78,7 +78,7 @@ struct emitter {
     uint32_t rounds_end;
     /* open loops, the outermost one's first instruction, and the instructions
      * inside loops (the loop cap's cost per round) */
-    uint32_t loops, loop_top, loop_instructions, loop_local;
+    uint32_t loops, loop_top, loop_instructions, loop_local, loop_reads;
     bool cap_test; /* a LOOP whose test of the cap waits for the LOADs behind it */
     /* local memory (SGX535_FS_LOCAL_*): the stride of its accesses (0: none), the temporary that
      * holds the instance's area base, whether the program stores, the stores possibly not
@@ -143,6 +143,8 @@ static bool emit(struct emitter *e, struct sgx535_use_instruction in)
     uint32_t w[2];
     /* .skipinv where nothing needs the quad's invalid pixels; never on gradients, samples or
      * branches. */
+    if (e->loops && in.opcode == SGX535_USE_SMP)
+        e->loop_reads++;
     if (e->skipinv && in.opcode != SGX535_USE_SMP && in.opcode != SGX535_USE_FDSX &&
         in.opcode != SGX535_USE_FDSY && in.opcode <= SGX535_USE_UNPCKF16U8)
         in.skipinv = 1;
@@ -5381,7 +5383,7 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
      * instance runs each instruction inside loops at most once */
     for (uint32_t k = 1; status == SGX535_FS_OK && k < out->constant_count; k++)
         if (out->constant[k].kind == SGX535_FS_CONSTANT_LOOP_CAP)
-            out->constant[k].value = e->loop_instructions;
+            out->constant[k].value = e->loop_instructions | e->loop_reads << 16;
     free(e);
     return status;
 }

@@ -5,6 +5,7 @@
 #define NIR_LOOP_TRIPS_H
 
 #include "nir.h"
+#include <math.h>
 #include "sgx535_loop_budget.h"
 
 /* Both adapters export the loops left after unrolling from the NIR they emit
@@ -14,13 +15,13 @@
 typedef bool (*sgx535_nir_uniform_dword)(const void *data, const nir_intrinsic_instr *in,
                                          uint32_t *dword, bool *integer);
 
-/* Below 2^24 in magnitude, so that the counter's adds are exact in F32. */
+/* Within SGX535_LOOP_EXACT, so that the counter's adds are exact in F32. */
 static inline bool sgx535_nir_trip_integer(nir_scalar s, float *out)
 {
     if (!nir_scalar_is_const(s) || s.def->bit_size != 32)
         return false;
     const double v = nir_scalar_as_float(s);
-    if (!(v > -16777216.0 && v < 16777216.0) || (double)(int32_t)v != v)
+    if (!(fabs(v) <= SGX535_LOOP_EXACT) || (double)(int32_t)v != v)
         return false;
     *out = (float)v;
     return true;
@@ -46,18 +47,20 @@ static inline bool sgx535_nir_trip_continues(struct exec_list *list)
     return false;
 }
 
-/* The counter as a register, for an adapter out of SSA. Its second store must be in a block
- * directly in LOOP's body, which every round that goes on runs, as no continue skips it. */
+/* The counter as a register, for an adapter out of SSA. LOAD and its second store must be in blocks
+ * directly in LOOP's body, which every round that goes on runs, as no continue skips them; a LOAD
+ * behind the store reads the counter one step ahead, which INIT then includes. */
 static inline bool sgx535_nir_trip_register(nir_loop *loop, nir_intrinsic_instr *load, float *init,
                                             float *step)
 {
     nir_block *first = nir_loop_first_block(loop);
-    if (load->intrinsic != nir_intrinsic_load_reg || load->instr.block != first ||
+    if (load->intrinsic != nir_intrinsic_load_reg ||
+        load->instr.block->cf_node.parent != &loop->cf_node ||
         sgx535_nir_trip_continues(&loop->body))
         return false;
     nir_intrinsic_instr *decl = nir_reg_get_decl(load->src[0].ssa);
     unsigned stores = 0;
-    bool started = false, advanced = false;
+    bool started = false, advanced = false, ahead = false;
     if (nir_intrinsic_num_components(decl) != 1 || nir_intrinsic_num_array_elems(decl))
         return false;
     nir_foreach_reg_store(src, decl)
@@ -70,18 +73,23 @@ static inline bool sgx535_nir_trip_register(nir_loop *loop, nir_intrinsic_instr 
             return false;
         if (block->cf_node.parent == loop->cf_node.parent && block->index < first->index) {
             started = sgx535_nir_trip_integer(v, init);
-        } else if (block->cf_node.parent == &loop->cf_node && block != first &&
-                   nir_scalar_is_alu(v) && nir_scalar_alu_op(v) == nir_op_fadd) {
+        } else if (block->cf_node.parent == &loop->cf_node && nir_scalar_is_alu(v) &&
+                   nir_scalar_alu_op(v) == nir_op_fadd) {
             for (unsigned k = 0; k < 2 && !advanced; k++) {
                 nir_scalar a = nir_scalar_chase_alu_src(v, k);
                 advanced = nir_scalar_is_intrinsic(a) &&
                            nir_scalar_intrinsic_op(a) == nir_intrinsic_load_reg &&
                            nir_def_as_intrinsic(a.def)->src[0].ssa == &decl->def &&
+                           nir_def_block(a.def)->index >= first->index &&
                            sgx535_nir_trip_integer(nir_scalar_chase_alu_src(v, 1 - k), step);
             }
+            ahead = store->instr.index < load->instr.index;
         }
     }
-    return stores == 2 && started && advanced;
+    if (stores != 2 || !started || !advanced)
+        return false;
+    *init += ahead ? *step : 0.0f;
+    return true;
 }
 
 /* S as the loop's counter, or the counter plus a constant, which INIT then includes. */
@@ -128,69 +136,98 @@ static inline bool sgx535_nir_trip_counter(nir_loop *loop, nir_scalar s, float *
     return true;
 }
 
-static inline bool sgx535_nir_trip_terminator(nir_loop *loop, nir_if *nif,
-                                              sgx535_nir_uniform_dword dword, const void *data,
-                                              struct sgx535_loop_trip *t)
+/* S as a limit: a constant, a uniform dword, or the lesser of the two (FMIN), of whose sides an
+ * unknown one only makes the bound looser. */
+static inline bool sgx535_nir_trip_limit(nir_scalar s, sgx535_nir_uniform_dword dword,
+                                         const void *data, bool least, struct sgx535_loop_trip *t)
 {
-    nir_block *then = nir_if_first_then_block(nif), *other = nir_if_first_else_block(nif);
-    if (then != nir_if_last_then_block(nif) || other != nir_if_last_else_block(nif))
+    bool integer = false;
+    s = nir_scalar_chase_movs(s);
+    if (nir_scalar_is_const(s) && s.def->bit_size == 32) {
+        t->limit = fminf(t->limit, (float)nir_scalar_as_float(s));
+        return true;
+    }
+    if (nir_scalar_is_intrinsic(s) && t->limit_kind == SGX535_LOOP_LIMIT_CONSTANT &&
+        dword(data, nir_def_as_intrinsic(s.def), &t->dword, &integer)) {
+        t->dword += s.comp;
+        t->limit_kind = integer ? SGX535_LOOP_LIMIT_INT : SGX535_LOOP_LIMIT_FLOAT;
+        return true;
+    }
+    if (!least || !nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmin)
         return false;
-    const bool breaks_then = exec_list_length(&then->instr_list) == 1 &&
-                             nir_block_ends_in_break(then) &&
-                             exec_list_is_empty(&other->instr_list),
-               breaks_else = exec_list_length(&other->instr_list) == 1 &&
-                             nir_block_ends_in_break(other) &&
-                             exec_list_is_empty(&then->instr_list);
-    nir_scalar c = nir_scalar_chase_movs(nir_get_scalar(nif->condition.ssa, 0));
-    bool ends_true = breaks_then;
-    if (!breaks_then && !breaks_else)
-        return false;
-    while (nir_scalar_is_alu(c) && nir_scalar_alu_op(c) == nir_op_inot)
-        c = nir_scalar_chase_alu_src(c, 0), ends_true = !ends_true;
+    const bool a = sgx535_nir_trip_limit(nir_scalar_chase_alu_src(s, 0), dword, data, true, t);
+    return sgx535_nir_trip_limit(nir_scalar_chase_alu_src(s, 1), dword, data, true, t) || a;
+}
+
+/* The comparison C, true (ENDS) or false when it ends LOOP, as the bound *T. A comparison may be
+ * one of several any of which ends the loop: the first with a known limit is taken. */
+static inline bool sgx535_nir_trip_condition(nir_loop *loop, nir_scalar c, bool ends,
+                                             sgx535_nir_uniform_dword dword, const void *data,
+                                             struct sgx535_loop_trip *t)
+{
+    c = nir_scalar_chase_movs(c);
     if (!nir_scalar_is_alu(c))
         return false;
     /* less: the condition is COUNTER < LIMIT, else COUNTER >= LIMIT, before the swap of the sides
      * and the else form. */
-    bool less;
-    switch (nir_scalar_alu_op(c)) {
+    bool less = false;
+    const nir_op op = nir_scalar_alu_op(c);
+    switch (op) {
     case nir_op_flt:
     case nir_op_slt:
         less = true;
         break;
     case nir_op_fge:
     case nir_op_sge:
-        less = false;
         break;
+    case nir_op_inot:
+        return sgx535_nir_trip_condition(loop, nir_scalar_chase_alu_src(c, 0), !ends, dword, data,
+                                         t);
+    case nir_op_seq: /* a condition as 0.0 or 1.0, compared with 0.0 */
+        for (unsigned k = 0; k < 2; k++) {
+            nir_scalar zero = nir_scalar_chase_alu_src(c, k);
+            if (nir_scalar_is_const(zero) && nir_scalar_as_float(zero) == 0.0)
+                return sgx535_nir_trip_condition(loop, nir_scalar_chase_alu_src(c, 1 - k), !ends,
+                                                 dword, data, t);
+        }
+        return false;
+    case nir_op_ior:
+    case nir_op_fmax: /* of conditions as 0.0 or 1.0 */
+    case nir_op_iand:
+    case nir_op_fmul:
+        return ends == (op == nir_op_ior || op == nir_op_fmax) &&
+               (sgx535_nir_trip_condition(loop, nir_scalar_chase_alu_src(c, 0), ends, dword, data,
+                                          t) ||
+                sgx535_nir_trip_condition(loop, nir_scalar_chase_alu_src(c, 1), ends, dword, data,
+                                          t));
     default:
         return false;
     }
     for (unsigned side = 0; side < 2; side++) {
-        nir_scalar counter = nir_scalar_chase_alu_src(c, side),
-                   limit = nir_scalar_chase_alu_src(c, 1 - side);
-        bool integer = false;
-        float init, step;
-        if (!sgx535_nir_trip_counter(loop, counter, &init, &step))
-            continue;
-        if (nir_scalar_is_const(limit) && limit.def->bit_size == 32) {
-            t->limit_kind = SGX535_LOOP_LIMIT_CONSTANT;
-            t->limit = (float)nir_scalar_as_float(limit);
-        } else if (nir_scalar_is_intrinsic(limit) &&
-                   dword(data, nir_def_as_intrinsic(limit.def), &t->dword, &integer)) {
-            t->dword += limit.comp;
-            t->limit_kind = integer ? SGX535_LOOP_LIMIT_INT : SGX535_LOOP_LIMIT_FLOAT;
-        } else {
-            continue;
-        }
-        /* indexed by whether a true condition ends the loop, whether the sides are swapped, and
-         * !less */
-        static const uint8_t ends[2][2][2] = {
+        /* indexed by ENDS, whether the sides are swapped, and !less */
+        static const uint8_t compare[2][2][2] = {
             {{SGX535_LOOP_GE, SGX535_LOOP_LT}, {SGX535_LOOP_LE, SGX535_LOOP_GT}},
             {{SGX535_LOOP_LT, SGX535_LOOP_GE}, {SGX535_LOOP_GT, SGX535_LOOP_LE}}};
-        t->compare = ends[ends_true][side][less ? 0 : 1];
-        t->init = init, t->step = step;
-        return true;
+        *t = (struct sgx535_loop_trip){.compare = compare[ends][side][less ? 0 : 1],
+                                       .limit = INFINITY};
+        if (sgx535_nir_trip_counter(loop, nir_scalar_chase_alu_src(c, side), &t->init, &t->step) &&
+            sgx535_nir_trip_limit(nir_scalar_chase_alu_src(c, 1 - side), dword, data,
+                                  t->compare == SGX535_LOOP_GE || t->compare == SGX535_LOOP_GT, t))
+            return true;
     }
     return false;
+}
+
+/* The bound that NIF sets LOOP: one of its sides, a single block, ends in a break. */
+static inline bool sgx535_nir_trip_terminator(nir_loop *loop, nir_if *nif,
+                                              sgx535_nir_uniform_dword dword, const void *data,
+                                              struct sgx535_loop_trip *t)
+{
+    nir_block *then = nir_if_first_then_block(nif), *other = nir_if_first_else_block(nif);
+    const bool ends = then == nir_if_last_then_block(nif) && nir_block_ends_in_break(then);
+    return (ends || (other == nir_if_last_else_block(nif) && nir_block_ends_in_break(other))) &&
+           sgx535_nir_trip_condition(loop, nir_get_scalar(nif->condition.ssa, 0), ends, dword, data,
+                                     t);
 }
 
 /* Appends the loops of LIST in program order; returns how many are directly in LIST. */
@@ -238,7 +275,16 @@ static inline void sgx535_nir_loop_trips(nir_function_impl *impl, sgx535_nir_uni
                                          const void *data, struct sgx535_loop_trips *out)
 {
     *out = (struct sgx535_loop_trips){.known = true};
-    nir_metadata_require(impl, nir_metadata_block_index);
+    nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_instr_index);
     sgx535_nir_trips_list(&impl->body, dword, data, out);
+    /* A nest of constant loops whose rounds no draw could run stands in a branch that none
+     * takes, or ends another way: no bound. The other loops, endless ones too, count one round
+     * here. */
+    struct sgx535_loop_trips nest = *out;
+    for (unsigned k = 0; k < nest.count; k++)
+        if (sgx535_loop_rounds(&nest.loop[k], NULL, 0) >= SGX535_LOOP_ENDLESS)
+            nest.loop[k] = (struct sgx535_loop_trip){
+                .inner = nest.loop[k].inner, .top = nest.loop[k].top, .step = 1.0f, .limit = 1.0f};
+    out->known &= sgx535_loop_tops(&nest, NULL, 0) < SGX535_LOOP_ENDLESS;
 }
 #endif

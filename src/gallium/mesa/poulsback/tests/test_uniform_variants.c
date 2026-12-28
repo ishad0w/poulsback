@@ -111,12 +111,14 @@ static const char vertex[] = "#version 120\n"
 static const char plain[] = "#version 120\n"
                             "varying vec4 at;\n"
                             "void main() { gl_FragColor = at; }\n";
+/* The reads make its rounds dear: 20 of them over the target pass SGX535_LOOP_JOBS jobs. */
 static const char loop[] =
     "#version 120\n"
-    "uniform int value; varying vec4 at;\n"
+    "uniform int value; uniform sampler2D still; varying vec4 at;\n"
     "void main() {\n"
     "    vec4 c = at;\n"
-    "    for (int i = 0; i < value; i++) c = fract(c.wxyz * at + vec4(0.3));\n"
+    "    for (int i = 0; i < value; i++)\n"
+    "        c = texture2D(still, texture2D(still, texture2D(still, c.xy).yz).zw);\n"
     "    gl_FragColor = c;\n"
     "}\n";
 static const char read_if[] = "#version 120\n"
@@ -245,9 +247,14 @@ static GLuint linked(const char *vertices, const char *fragment)
     CHECK(ok);
     return name;
 }
+/* begin's image is the sampler STILL's. */
+enum { STILL_UNIT = 3 };
 static GLuint program(const char *fragment)
 {
-    return linked(vertex, fragment);
+    const GLuint name = linked(vertex, fragment);
+    GL(UseProgram)(name);
+    GL(Uniform1i)(GL(GetUniformLocation)(name, "still"), STILL_UNIT);
+    return name;
 }
 /* A WIDTH x HEIGHT image, new, bound to UNIT: with its levels and repeated, or linear and clamped. */
 static void image(GLenum unit, GLsizei width, GLsizei height, bool levels)
@@ -278,6 +285,7 @@ static struct st_context *begin(struct st_context *share)
     struct st_context *st = gl_context_current(&frontend, API_OPENGL_COMPAT, share);
     context = (struct poulsback_context *)st->pipe;
     gl_target(1024);
+    image(GL_TEXTURE0 + STILL_UNIT, 64, 64, false);
     GL(VertexPointer)(2, GL_FLOAT, 0, position);
     GL(EnableClientState)(GL_VERTEX_ARRAY);
     GL(TexCoordPointer)(4, GL_FLOAT, 0, at);
@@ -1088,9 +1096,8 @@ int main(void)
     /* at first sight, within the budget */
     over_frames("a new value each, the program refused", read_unless, 1, 0, 1, false, 16, 31, 969,
                 969);
-    /* each draw of the program fills a job and begins another frame, so the budget refills in half
-     * the time */
-    over_frames("a new value each, a loop that may be cut", unknown, 1, 0, 1, false, 16, 46, 954,
+    /* each draw of the program is one job, so the budget refills no sooner */
+    over_frames("a new value each, a loop that may be cut", unknown, 1, 0, 1, false, 16, 31, 969,
                 0);
     title = "values that never come again before a steady one";
     decoys("one a frame", 1, false);

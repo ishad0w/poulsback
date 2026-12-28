@@ -837,8 +837,9 @@ struct poulsback_context {
     struct sgx535_rect band;
     bool banded;
     bool band_partial;  /* some bands are drawn, a later one is not */
-    bool vertex_sliced; /* gpu_operation's -E2BIG was vertex code past SGX535_LOOP_VERTEX */
+    bool vertex_sliced; /* gpu_operation's -E2BIG was vertex code past what one operation takes */
     unsigned band_rows;
+    uint64_t band_pixels; /* of the whole draw, while BANDED */
     /* the open frame's sub-draws beyond one per GPU draw, from merged runs */
     uint32_t run_extra;
     /* the backend refused the current call's fragment program, undrawn: its containers within one

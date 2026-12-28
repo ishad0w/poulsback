@@ -2063,6 +2063,34 @@ static void test_shader_facts(void)
     CHECK(poulsback_vertex_shader_loop_instructions(vs) == 11);
     vs->biased = NULL;
     vs->use_scratch = false;
+    /* The cap of an unknown bound is that of a fragment program's loops. A known bound runs whole
+     * while SGX535_LOOP_JOBS jobs hold it, its last top the one that ends it; past them it
+     * gets the rounds that they hold. */
+    const uint32_t vertices = 40000, cap = 0x43df8000u; /* 447.0 */
+    uint32_t word[SGX535_VERTEX_CONSTANTS], slot;
+    vs->ir.constant[0].value = vs->ir_facts.loop_cap = 20;
+    CHECK(poulsback_vertex_shader_constants(
+              vs, NULL, 0, poulsback_vertex_shader_loops(vs, NULL, 0, vertices, 0, false).cap, word,
+              &slot) == 1 &&
+          word[0] == cap);
+    const uint32_t whole = (uint32_t)((uint64_t)SGX535_LOOP_JOBS * SGX535_LOOP_JOB /
+                                      (sgx535_loop_vertex_price(20) * vertices));
+    CHECK(whole > 447u);
+    for (unsigned over = 0; over < 2; over++) {
+        vs->ir.trips =
+            (struct sgx535_loop_trips){.count = 1,
+                                       .known = true,
+                                       .loop[0] = {.top = 1,
+                                                   .compare = SGX535_LOOP_GE,
+                                                   .limit_kind = SGX535_LOOP_LIMIT_CONSTANT,
+                                                   .step = 1.0f,
+                                                   .limit = (float)(whole - 1u + over)}};
+        const struct sgx535_loop_draw l =
+            poulsback_vertex_shader_loops(vs, NULL, 0, vertices, 0, false);
+        CHECK(l.cut == (bool)over && l.cap == whole - over && l.passes == whole);
+        /* fewer than 16 vertices are charged as 16 */
+        CHECK(sgx535_loop_charge(&l, 1u) == 16u * l.passes * l.price);
+    }
     poulsback_vertex_shader_destroy(vs);
 }
 

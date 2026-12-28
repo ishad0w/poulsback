@@ -245,6 +245,8 @@ int poulsback_ws_storage_fence(struct poulsback_ws *, struct poulsback_ws_image 
 /* Waits without a deadline and drops FENCE. A failed fence is noted as a loss. */
 int poulsback_ws_fence_wait(struct pipe_screen *, struct pipe_fence_handle *fence);
 void poulsback_ws_render_discard(struct poulsback_ws_render *);
+/* Waits for the context's submitted frames. */
+int poulsback_ws_render_idle(struct poulsback_ws_render *);
 /* What the context's frame uses. _clear drops the open frame's draws, for a clear of the whole
  * target and, with ZS, of depth or stencil. Without an engine everything counts as used. */
 void poulsback_ws_render_frame_start(struct poulsback_ws_render *);

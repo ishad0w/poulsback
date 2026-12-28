@@ -1980,6 +1980,10 @@ int poulsback_ws_render_check_owner(struct poulsback_ws_render *r, struct poulsb
     pthread_mutex_unlock(&ws->lock);
     return ret;
 }
+int poulsback_ws_render_idle(struct poulsback_ws_render *r)
+{
+    return r && r->engine ? poulsback_engine_frames_idle(r->engine) : 0;
+}
 int poulsback_ws_render_destroy(struct poulsback_ws_render *r)
 {
     struct poulsback_ws_render **link;

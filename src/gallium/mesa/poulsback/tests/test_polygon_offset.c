@@ -83,7 +83,7 @@ static void send(enum mesa_prim mode, unsigned face)
     memset(none, 0, sizeof(none));
     c->state_serial++;
     const struct poulsback_frame_fragment *f =
-        gpu_fragment_bind(c, &info, none, false, false, 0, face, &stencil, &dirty, &refusal);
+        gpu_fragment_bind(c, &info, none, false, false, 0, face, 0, &stencil, &dirty, &refusal);
     CHECK(f && !refusal);
     /* blits and later draws read the context's viewport */
     CHECK(!memcmp(&before, &c->viewport, sizeof(before)));

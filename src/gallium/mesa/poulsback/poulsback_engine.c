@@ -1569,6 +1569,11 @@ int poulsback_engine_idle(struct poulsback_engine *e)
     engine_enter(e);
     return engine_left(e, idle_owned(e));
 }
+int poulsback_engine_frames_idle(struct poulsback_engine *e)
+{
+    engine_enter(e);
+    return engine_left(e, slots_idle(e, true));
+}
 static int submit_locked(struct poulsback_engine *e, const struct poulsback_engine_buffer *target,
                          const struct poulsback_engine_buffer *depth, bool split,
                          struct pipe_fence_handle **completion,

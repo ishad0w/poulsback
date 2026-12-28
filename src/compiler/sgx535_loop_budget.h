@@ -7,15 +7,26 @@
 #include <stdint.h>
 #include <string.h>
 
-/* One draw's loop budget, and a job's (docs/internals/compiler/index.md#loop-budget): a program's
- * loops share one count of rounds per instance, and the cap keeps a draw's loops within
- * SGX535_LOOP_BUDGET instance-instructions, plus one round. Known gap: a draw that shades a pixel
- * once per layer (blending, discard, no depth write) passes the budget by its layers, which the
- * driver does not know. */
+/* A draw's loops and the jobs they take (docs/internals/compiler/index.md#loop-budget): a program's
+ * loops share one count of rounds per instance, which a cap from the draw ends. Known gap: a draw
+ * that shades a pixel once per layer (blending, discard, no depth write) passes its price by its
+ * layers, which the driver does not know. */
 #define SGX535_LOOP_RATE 477800000u /* instance-instructions/s, measured on a GMA 500 */
-/* 0.75 s per draw, so that two full-cap draws in one job stay under the 2 s job timeout. */
+/* 0.75 s at SGX535_LOOP_RATE: what the cap of a loop whose rounds are not known lets a draw run. */
 #define SGX535_LOOP_BUDGET 358350000u
-#define SGX535_LOOP_JOB 477800000u /* 1.0 s: an operation past it starts another job */
+/* A job's charges: 1.0 s of code outside loops or of fragment loops of unknown rounds, or 0.5 s of
+ * other loops, whose price counts twice. An operation past it starts another job. */
+#define SGX535_LOOP_JOB 477800000u
+/* The charges of a job with loops of known rounds, an eighth of a second. A frame's next one is
+ * submitted when it has ended: another program's picture waits for one of them beside a long
+ * draw. */
+#define SGX535_LOOP_PART (SGX535_LOOP_JOB / 4u)
+#define SGX535_LOOP_JOBS 20u /* the most such jobs one draw's loops take whole: 10 s */
+/* The most charges of the loops of an operation that no split makes cheaper, half of it for each
+ * program when both have loops: 1.25 s, which leaves the rest of a job's 2 s to the code beside the
+ * loops. Also those of a band with loops of unknown rounds: they are charged for their cap, which
+ * few reach, so smaller bands would only cost time. */
+#define SGX535_LOOP_LEAST (SGX535_LOOP_JOB / 2u * 5u)
 /* An operation whose fragment code outside loops passes SGX535_LOOP_BAND draws in bands of rows;
  * from SGX535_LOOP_SUMMED on, that code counts toward the job. */
 #define SGX535_LOOP_BAND (SGX535_LOOP_BUDGET / 4u) /* past it: bands */
@@ -24,10 +35,11 @@
 #define SGX535_LOOP_VERTEX (SGX535_LOOP_BUDGET / 8u)
 #define SGX535_LOOP_ROUNDS_MAX 65536u
 
-/* The fewest instances a cap counts. A draw of few instances leaves the USE mostly idle and runs
- * each round slower than SGX535_LOOP_RATE: measured on GMA 500, up to 3.7 times slower for 4
- * instances and 2.0 times for 16. Not measured for 8. */
+/* The fewest instances that a cap and the price of vertices, and that the price of pixels count. A
+ * draw of few instances leaves the USE mostly idle. Measured on GMA 500: 4 x 4 pixels take as long
+ * as 32 at the rate of a full USE, 16 vertices no longer than their share of 4096. */
 #define SGX535_LOOP_N_OCC 16u
+#define SGX535_LOOP_PRICE_OCC 32u
 
 static inline uint32_t sgx535_loop_cap(uint64_t instances, uint32_t instructions)
 {
@@ -38,21 +50,30 @@ static inline uint32_t sgx535_loop_cap(uint64_t instances, uint32_t instructions
     return cap > SGX535_LOOP_ROUNDS_MAX ? SGX535_LOOP_ROUNDS_MAX : (uint32_t)cap;
 }
 
-/* As the F32 SA word the program's TEST reads. */
-static inline uint32_t sgx535_loop_cap_word(uint64_t instances, uint32_t instructions)
+/* The cap of a fragment loop whose rounds are not known, over PIXELS. A band of as many rows as
+ * hold SGX535_LOOP_BAND of code, a round and the STRAIGHT code outside the loops, has the budget to
+ * itself; ROWS2 is the pixels of two rows. */
+static inline uint32_t sgx535_loop_pixel_cap(uint64_t pixels, uint64_t rows2, uint32_t straight,
+                                             uint32_t instructions)
 {
-    const float cap = (float)sgx535_loop_cap(instances, instructions);
-    uint32_t word;
-    memcpy(&word, &cap, sizeof(word));
-    return word;
+    const uint64_t code = (uint64_t)straight + instructions;
+    uint64_t band = rows2 && code ? SGX535_LOOP_BAND / code / rows2 * rows2 : pixels;
+    band = band ? band : rows2;
+    return sgx535_loop_cap(pixels < band ? pixels : band, instructions);
 }
 
-/* The most a capped draw's loops run, in instance-instructions: the cap's rounds, and once more the
- * code after an inner loop that the top past the cap leaves behind. */
-static inline uint64_t sgx535_loop_cost(uint64_t instances, uint32_t instructions)
+/* What a round costs an instance in a job's charges, twice its time at SGX535_LOOP_RATE. Measured
+ * on a GMA 500: loops of pixels run 390 million instructions a second, a read that misses the cache
+ * takes as long as 60 of them, and the slowest loop of a vertex program, over an array in local
+ * memory, runs 148 million. 5/2 is 2 * 477.8 / 390, 13/2 is 2 * 477.8 / 148, both rounded up. */
+#define SGX535_LOOP_READ 60u
+static inline uint64_t sgx535_loop_pixel_price(uint32_t instructions, uint32_t reads)
 {
-    return ((uint64_t)sgx535_loop_cap(instances, instructions) + 1u) * instances *
-           (instructions ? instructions : 1u);
+    return (((uint64_t)instructions + (uint64_t)SGX535_LOOP_READ * reads) * 5u + 1u) / 2u;
+}
+static inline uint64_t sgx535_loop_vertex_price(uint32_t instructions)
+{
+    return ((uint64_t)instructions * 13u + 1u) / 2u;
 }
 /* The most loops whose rounds the CPU can know (docs/internals/compiler/index.md#known-bounds). */
 #define SGX535_LOOP_TRIPS 16u
@@ -81,51 +102,53 @@ struct sgx535_loop_trips {
     struct sgx535_loop_trip loop[SGX535_LOOP_TRIPS];
 };
 
-/* Past any cap: a loop that never ends, or whose counter leaves F32's exact integers. */
+/* Past any cap: a loop that never ends, or whose counter may leave F32's exact integers. */
 #define SGX535_LOOP_ENDLESS (UINT64_C(1) << 40)
+/* The most that a counter, its step and a constant that its compare adds may be: the sum of two is
+ * exact, too. */
+#define SGX535_LOOP_EXACT 8388608.0
 
+static inline bool sgx535_loop_ends(uint8_t compare, double counter, double limit)
+{
+    return compare == SGX535_LOOP_GE   ? counter >= limit
+           : compare == SGX535_LOOP_GT ? counter > limit
+           : compare == SGX535_LOOP_LT ? counter < limit
+                                       : counter <= limit;
+}
 /* The bodies loop T enters with the uniform dwords CB (WORDS of them). */
 static inline uint64_t sgx535_loop_rounds(const struct sgx535_loop_trip *t, const uint32_t *cb,
                                           uint32_t words)
 {
     const double x0 = t->init, s = t->step;
-    double limit = t->limit, q;
+    double limit = t->limit, q; /* beside a uniform the most that one counts, else INFINITY */
     if (t->limit_kind != SGX535_LOOP_LIMIT_CONSTANT) {
         if (t->dword >= words)
             return SGX535_LOOP_ENDLESS;
-        if (t->limit_kind == SGX535_LOOP_LIMIT_INT) {
-            limit = (float)(int32_t)cb[t->dword];
-        } else {
-            float f;
+        float f;
+        if (t->limit_kind == SGX535_LOOP_LIMIT_INT)
+            f = (float)(int32_t)cb[t->dword];
+        else
             memcpy(&f, &cb[t->dword], sizeof(f));
-            limit = f;
-        }
+        limit = f > limit ? limit : f;
     }
     if (limit != limit) /* NaN: no compare ends it */
         return SGX535_LOOP_ENDLESS;
-    switch (t->compare) {
-    case SGX535_LOOP_GE:
-    case SGX535_LOOP_GT:
-        if (t->compare == SGX535_LOOP_GE ? x0 >= limit : x0 > limit)
-            return 0;
-        if (s <= 0)
-            return SGX535_LOOP_ENDLESS;
-        q = (limit - x0) / s;
-        break;
-    default:
-        if (t->compare == SGX535_LOOP_LE ? x0 <= limit : x0 < limit)
-            return 0;
-        if (s >= 0)
-            return SGX535_LOOP_ENDLESS;
-        q = (x0 - limit) / -s;
-        break;
-    }
+    if (sgx535_loop_ends(t->compare, x0, limit))
+        return 0;
+    if (t->compare == SGX535_LOOP_GE || t->compare == SGX535_LOOP_GT ? s <= 0 : s >= 0)
+        return SGX535_LOOP_ENDLESS;
+    q = (limit - x0) / s;
     if (!(q < (double)(1u << 24)))
         return SGX535_LOOP_ENDLESS;
-    const uint64_t whole = (uint64_t)q;
-    /* GE and LE end at the first round at or past q, GT and LT at the first one past it */
-    return t->compare == SGX535_LOOP_GE || t->compare == SGX535_LOOP_LE ? whole + (whole < q)
-                                                                        : whole + 1u;
+    /* Q is rounded: the first round near it whose counter ends the loop */
+    uint64_t n = q < 1.0 ? 0 : (uint64_t)q - 1u;
+    while (!sgx535_loop_ends(t->compare, x0 + s * (double)n, limit))
+        n++;
+    const double end = x0 + s * (double)n;
+    return x0 < -SGX535_LOOP_EXACT || x0 > SGX535_LOOP_EXACT || end < -SGX535_LOOP_EXACT ||
+                   end > SGX535_LOOP_EXACT
+               ? SGX535_LOOP_ENDLESS
+               : n;
 }
 
 static inline uint64_t sgx535_loop_tops_from(const struct sgx535_loop_trips *t, uint32_t *at,
@@ -154,10 +177,55 @@ static inline uint64_t sgx535_loop_tops(const struct sgx535_loop_trips *t, const
     return tops < SGX535_LOOP_ENDLESS ? tops : SGX535_LOOP_ENDLESS;
 }
 
-/* A loop is cut short when any top, the one that ends it included, passes the cap. */
-static inline bool sgx535_loop_truncated(const struct sgx535_loop_trips *t, uint32_t cap,
-                                         const uint32_t *cb, uint32_t words)
+/* The loops of one draw. */
+struct sgx535_loop_draw {
+    uint32_t cap;    /* the rounds its program's count ends at */
+    uint32_t passes; /* the most tops an instance passes */
+    uint64_t price;  /* of a pass for an instance */
+    uint32_t few;    /* the instances that fewer cost as much as */
+    bool known;      /* the tops are those of a known bound that ends */
+    bool cut;        /* the cap ends loops of a known bound */
+};
+/* The charges that known loops of a fragment program may take beside vertex loops charged VERTEX,
+ * 0: none. Each band runs the vertex loops again and each slice of the indices the fragment loops,
+ * so the parts of V and F jobs together charge about 4 V F jobs, here near SGX535_LOOP_JOBS. */
+static inline uint64_t sgx535_loop_room(uint64_t vertex)
 {
-    return t->known && t->count && sgx535_loop_tops(t, cb, words) > cap;
+    const uint64_t most = (uint64_t)SGX535_LOOP_JOBS * SGX535_LOOP_JOB;
+    const uint64_t beside = vertex ? most / 4u * SGX535_LOOP_JOB / vertex : most;
+    return beside < most ? beside : most;
+}
+/* What an operation of INSTANCES is charged for the loops L. */
+static inline uint64_t sgx535_loop_charge(const struct sgx535_loop_draw *l, uint64_t instances)
+{
+    return l->passes * l->price * (instances > l->few ? instances : l->few);
+}
+/* The loops T, with the uniform dwords CB (WORDS of them), of a draw of INSTANCES at PRICE, of
+ * which FEW are the fewest that count. Loops of a known bound run whole, or as many rounds of it
+ * as ROOM charges hold; the others get UNKNOWN rounds, which a known bound has at least. An
+ * operation of LEAST instances, which no split makes smaller, stays within SGX535_LOOP_LEAST, or
+ * half of it when BOTH programs have loops. */
+static inline struct sgx535_loop_draw sgx535_loop_draw(const struct sgx535_loop_trips *t,
+                                                       const uint32_t *cb, uint32_t words,
+                                                       uint64_t instances, uint64_t least,
+                                                       uint32_t few, uint64_t price,
+                                                       uint32_t unknown, uint64_t room, bool both)
+{
+    struct sgx535_loop_draw l = {.passes = 1u, .price = price ? price : 1u, .few = few};
+    const uint64_t tops = t->known ? sgx535_loop_tops(t, cb, words) : SGX535_LOOP_ENDLESS;
+    const uint64_t whole = room / sgx535_loop_charge(&l, instances);
+    uint64_t most = SGX535_LOOP_LEAST / (both ? 2u : 1u) / sgx535_loop_charge(&l, least);
+    uint64_t cap = unknown;
+    if (tops <= whole && tops > cap)
+        cap = tops;
+    else if (tops > whole && tops < SGX535_LOOP_ENDLESS && whole > cap)
+        cap = whole - 1u;
+    /* the round past the cap runs, too */
+    most = most ? most - 1u : 0;
+    l.cap = (uint32_t)(cap < most ? cap : most);
+    l.known = tops < SGX535_LOOP_ENDLESS;
+    l.cut = t->known && tops > l.cap;
+    l.passes = tops <= l.cap ? (uint32_t)tops : l.cap + 1u;
+    return l;
 }
 #endif

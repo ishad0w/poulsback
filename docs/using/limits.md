@@ -140,8 +140,9 @@ longer than its width needs (padded to 32 pixels)
 ([plain 2D images](../internals/mesa/resources.md#plain-2d-images)).
 
 KDE Plasma's pie charts (KQuickCharts) run a loop over their segments. With a viewport of 1024 x 600
-pixels, pies of up to 28 segments draw whole, and a smaller viewport allows more. A pie with more
-passes its [loop cap](#loop-caps): the segments left over are missing. A pie costs about 105
+pixels, pies of up to 39 segments draw whole, and a smaller viewport allows more (computed from the
+program's length). A pie with more passes its [loop cap](#loop-caps): the segments left over are
+missing. A pie costs about 105
 instructions a pixel for each segment up to 16, about 153 beyond.
 
 A browser that clips a moving layer to boxes with round corners runs about 200 instructions a pixel
@@ -151,9 +152,9 @@ measured), one over 300 x 200 pixels about 0.03 s; each further box adds as much
 draws where no variant does: eight boxes or more, six or seven with a texture that the shader
 filters or whose coordinate it maps (and from then on that number with any texture), more than four
 different numbers at once, or the first frame of any number but the program's first. It runs about
-294 instructions a pixel for each box, and a draw over a large area can pass its
-[loop cap](#loop-caps): with eight boxes from about 150,000 pixels on. The boxes left over then do
-not clip.
+294 instructions a pixel for each box, so a draw with eight boxes over the whole screen can take
+some seconds. It is drawn in parts, and every box clips on up to about 1.2 million pixels (computed),
+more than 1366 x 768; on a larger area the last of the boxes do not.
 
 A draw from a buffer that another thread of the program has mapped waits for the unmap, up to 2 s.
 If the buffer is still mapped then, or the drawing thread itself has it mapped, the program can lose
@@ -192,11 +193,23 @@ about 150 ms.
 
 ## Loop caps
 
-A shader's loops run at most a round cap per draw, so that no draw can pass the GPU's job
-timeout ([loop budget](../internals/compiler/index.md#loop-budget)). A loop that needs more rounds
-than the cap is cut short, and its pixels or vertices are wrong. When the driver can tell, it says
-so: the `loop_truncated` count in the [run metrics](../development/diagnostics.md#run-metrics) and
-one stderr line naming the program.
+The driver draws a long loop in parts that fit the GPU's job timeout
+([loop budget](../internals/compiler/index.md#loop-budget)). A shader's loops still run at most a
+round cap per draw. A loop that needs more rounds is cut short, and its pixels or vertices are
+wrong:
+
+- where the driver knows the rounds, from a constant or a uniform, a draw may take about 10 s of the
+  GPU's time by the driver's estimate, which counts every texture read as a slow one. Where the
+  vertex and the fragment program both have loops it is less: about 2.4 s for the vertex program's,
+  and for the fragment program's the less the longer those are;
+- where it does not, 0.75 s, by an estimate without the reads, for each band of rows that a draw
+  with a long shader goes in. A loop of known rounds gets at least as many, so a large draw with a
+  long shader can take longer than 10 s;
+- a few vertices, or two rows of pixels, cannot go in smaller parts: they get about 1.25 s by the
+  estimate, and half of it each where the vertex and the fragment program both have loops.
+
+When the driver can tell that it cut a loop, it says so: the `loop_truncated` count in the
+[run metrics](../development/diagnostics.md#run-metrics) and one stderr line naming the program.
 
 - Loops whose bound is a constant or a uniform are reported when a draw passes the cap, in
   fragment and vertex programs alike.

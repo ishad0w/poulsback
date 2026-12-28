@@ -737,11 +737,21 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     return &v->program;
 }
 
-bool poulsback_vertex_shader_loop_truncated(const struct poulsback_vertex_shader *vs, uint32_t cap,
-                                            const void *cb0, uint32_t bytes, const char **name)
+struct sgx535_loop_draw poulsback_vertex_shader_loops(const struct poulsback_vertex_shader *vs,
+                                                      const void *cb0, uint32_t bytes,
+                                                      uint64_t vertices, uint64_t least,
+                                                      bool pixel_loops)
 {
-    *name = vs->name;
-    return sgx535_loop_truncated(&program_ir(vs)->trips, cap, cb0, bytes / 4u);
+    const uint32_t instructions = poulsback_vertex_shader_loop_instructions(vs);
+    return sgx535_loop_draw(&program_ir(vs)->trips, cb0, bytes / 4u, vertices, least,
+                            SGX535_LOOP_N_OCC, sgx535_loop_vertex_price(instructions),
+                            sgx535_loop_cap(vertices, instructions),
+                            pixel_loops ? 0 : sgx535_loop_room(0), pixel_loops);
+}
+
+const char *poulsback_vertex_shader_name(const struct poulsback_vertex_shader *vs)
+{
+    return vs->name;
 }
 
 uint32_t poulsback_vertex_shader_loop_instructions(const struct poulsback_vertex_shader *vs)
@@ -789,11 +799,10 @@ int poulsback_local_area_take(struct poulsback_ws_render *render, enum poulsback
 }
 
 uint32_t poulsback_vertex_shader_constants(const struct poulsback_vertex_shader *vs,
-                                           const void *cb0, uint32_t bytes, uint64_t vertices,
+                                           const void *cb0, uint32_t bytes, uint32_t loop_cap,
                                            uint32_t *out, uint32_t *mask_slot)
 {
     const struct sgx535_vertex_nir_program *p = program_ir(vs);
-    uint32_t loop = UINT32_MAX;
     *mask_slot = 0;
     /* the dwords it reads from the copy must lie in the bound buffer, as the SA ones */
     if (p->cb0_words > bytes / 4u)
@@ -815,9 +824,8 @@ uint32_t poulsback_vertex_shader_constants(const struct poulsback_vertex_shader 
             *mask_slot = k;
             out[k] = 0;
         } else if (c->kind == SGX535_VERTEX_LOOP_CAP) {
-            if (loop == UINT32_MAX)
-                loop = poulsback_vertex_shader_loop_instructions(vs);
-            out[k] = sgx535_loop_cap_word(vertices, loop);
+            const float cap = (float)loop_cap;
+            memcpy(&out[k], &cap, 4);
         } else if (c->kind == SGX535_VERTEX_TC_BIAS) {
             out[k] = vs->bias.word[c->value >> 2][c->value & 3u];
         } else if (c->kind == SGX535_VERTEX_TC_SCALE) {

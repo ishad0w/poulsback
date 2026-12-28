@@ -1508,26 +1508,29 @@ static void test_copy_fills(void)
  * destroy's idle meets the older failed slot first. The replacement reports nothing. */
 static void test_destroy_counts_no_loss(void)
 {
-    struct poulsback_engine e;
-    struct poulsback_lost_view replacement, before = {0};
     const int status = job_status, final = job_final;
-    ring_engine(&e);
-    in_flight(&e.slots[0].used, &e.slots[0].completion);
-    in_flight(&e.slots[1].used, &e.slots[1].completion);
-    job_status = 0, job_final = -EIO;
-    CHECK(slot_wait(e.fd, &e.slots[1], true) == -EIO);
-    poulsback_lost_view_init(&replacement);
-    CHECK(poulsback_engine_idle(&e) == -EIO);
-    CHECK(poulsback_lost_status(&replacement) == PIPE_NO_RESET);
-    CHECK(poulsback_lost_status(&before) == PIPE_UNKNOWN_CONTEXT_RESET);
-    /* the frame writer's own wait (a context still running) counts */
-    CHECK(writer_idle(&e) == -EIO &&
-          poulsback_lost_status(&replacement) == PIPE_UNKNOWN_CONTEXT_RESET);
-    for (unsigned k = 0; k < 2; k++) {
-        poulsback_fence_reference(&e.slots[k].completion, NULL);
-        e.slots[k].used = OWNER_IDLE;
+    for (unsigned way = 0; way < 2; way++) {
+        struct poulsback_engine e;
+        struct poulsback_lost_view replacement, before = {0};
+        ring_engine(&e);
+        in_flight(&e.slots[0].used, &e.slots[0].completion);
+        in_flight(&e.slots[1].used, &e.slots[1].completion);
+        job_status = 0, job_final = -EIO;
+        CHECK(slot_wait(e.fd, &e.slots[1], true) == -EIO);
+        poulsback_lost_view_init(&replacement);
+        CHECK(poulsback_engine_idle(&e) == -EIO);
+        CHECK(poulsback_lost_status(&replacement) == PIPE_NO_RESET);
+        CHECK(poulsback_lost_status(&before) == PIPE_UNKNOWN_CONTEXT_RESET);
+        /* the frame writer's own wait and that between the parts of a long draw (a context still
+         * running) count */
+        CHECK((way ? poulsback_engine_frames_idle(&e) : writer_idle(&e)) == -EIO &&
+              poulsback_lost_status(&replacement) == PIPE_UNKNOWN_CONTEXT_RESET);
+        for (unsigned k = 0; k < 2; k++) {
+            poulsback_fence_reference(&e.slots[k].completion, NULL);
+            e.slots[k].used = OWNER_IDLE;
+        }
+        ring_engine_free(&e);
     }
-    ring_engine_free(&e);
     job_status = status, job_final = final;
 }
 

@@ -782,8 +782,8 @@ static const uint8_t sprite_object[2] = {[PIPE_SPRITE_COORD_UPPER_LEFT] = SGX535
 static const struct poulsback_frame_fragment *
 gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info,
                   const struct poulsback_fragment_texture *textures, bool color_flat,
-                  bool depth_copy, uint8_t counter, unsigned face, bool *stencil, bool *dirty,
-                  const char **refusal)
+                  bool depth_copy, uint8_t counter, unsigned face, uint64_t vertex_loops,
+                  bool *stencil, bool *dirty, const char **refusal)
 {
     struct poulsback_fragment *fragment = draw_fragment(c, info->mode);
     const struct poulsback_fragment_state *packed = poulsback_context_fragment_state(c, color_flat);
@@ -816,9 +816,17 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
     if (face)
         polygon_pair_isp(rs, face, &state.isp);
     state.cb0 = c->constant[1].data, state.bytes = c->constant[1].bytes;
-    /* The loop cap's instances: the draw mask's pixels, twice them for a pair's face, so that both
-     * faces' loops together stay within the budget. */
-    state.pixels = poulsback_context_draw_pixels(c) * (face ? 2u : 1u);
+    if (poulsback_fragment_loops_at_all(fragment)) {
+        /* The loops' instances: the draw mask's pixels, twice them for a pair's face, so that both
+         * faces' loops together stay within the budget. All bands of a draw have its cap. */
+        struct sgx535_rect box;
+        poulsback_context_draw_mask(c, &box);
+        state.pixels =
+            (c->banded ? c->band_pixels : poulsback_context_draw_pixels(c)) * (face ? 2u : 1u);
+        state.band_pixels = (uint64_t)(box.x1 - box.x0) * (face ? 4u : 2u);
+        state.vertex_loops = vertex_loops;
+        state.second_face = face == PIPE_FACE_BACK;
+    }
     state.frame = poulsback_ws_render_open_frame(c->render);
     for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; ++u)
         state.texture[u] = samplers >> u & 1u ? &textures[u] : NULL;
@@ -904,53 +912,25 @@ static uint64_t list_vertices(enum mesa_prim mode, unsigned count)
         return count;
     }
 }
-/* The charge of SLICE of the call's TOTAL invocations, twice for a pair: the loops at the call's
- * cap and the code outside them. It cannot overflow: a program is at most
- * SGX535_VERTEX_MAX_CODE. */
-static uint64_t vertex_operation_cost(uint64_t total, uint32_t slice, uint32_t program,
-                                      uint32_t loop_k, bool pair)
-{
-    const uint32_t straight = program > loop_k ? program - loop_k : 0;
-    const uint64_t rounds = loop_k ? (uint64_t)sgx535_loop_cap(total, loop_k) + 1u : 0;
-    const uint64_t invocations = (uint64_t)slice * (pair ? 2u : 1u);
-    return invocations * (rounds * loop_k + straight);
-}
-/* Reports a draw whose loops' known bounds pass their caps
- * (docs/internals/compiler/index.md#truncation-reports). */
-static void loop_report(const struct poulsback_context *c,
-                        const struct poulsback_fragment *fragment, uint32_t loop_k, uint64_t pixels,
-                        const struct poulsback_vertex_shader *vs, uint32_t vertex_k,
-                        uint64_t vertices)
-{
-    const char *name;
-    if (loop_k &&
-        poulsback_fragment_loop_truncated(fragment, sgx535_loop_cap(pixels, loop_k),
-                                          c->constant[1].data, c->constant[1].bytes, &name))
-        poulsback_metrics_loop_truncated(name);
-    if (vertex_k &&
-        poulsback_vertex_shader_loop_truncated(vs, sgx535_loop_cap(vertices, vertex_k),
-                                               c->constant[0].data, c->constant[0].bytes, &name))
-        poulsback_metrics_loop_truncated(name);
-}
-
 static uint32_t straight_code(uint32_t instructions, uint32_t loop_k)
 {
     return instructions > loop_k ? instructions - loop_k : 0;
 }
-/* What a loops' CHARGE has past the budget: the round past the cap (sgx535_loop_cost). */
-static uint64_t over_budget(uint64_t charge)
-{
-    return charge > SGX535_LOOP_BUDGET ? charge - SGX535_LOOP_BUDGET : 0;
-}
-/* The rows of a band that stay within SGX535_LOOP_BAND: even, so that no 2 x 2 quad straddles two
- * bands. */
-static unsigned band_rows(const struct poulsback_context *c, uint64_t per_pixel)
+/* The rows of a band whose code outside loops stays within SGX535_LOOP_BAND, and which with its
+ * loops costs at most ROOM: even, so that no 2 x 2 quad straddles two bands, and whole tiles where
+ * that many fit. STRAIGHT and LOOPS are a pixel's. */
+static unsigned band_rows(const struct poulsback_context *c, uint64_t straight, uint64_t loops,
+                          uint64_t room)
 {
     struct sgx535_rect box;
     poulsback_context_draw_mask(c, &box);
-    const uint64_t row = per_pixel * (uint64_t)(box.x1 - box.x0);
-    const uint64_t rows = row ? SGX535_LOOP_BAND / row / 2u * 2u : 2u;
-    return rows < 2u ? 2u : rows > 4096u ? 4096u : (unsigned)rows;
+    const uint64_t width = (uint64_t)(box.x1 - box.x0);
+    uint64_t rows = 4096u;
+    if (straight * width > 0)
+        rows = MIN2(rows, SGX535_LOOP_BAND / (straight * width));
+    if (loops * width > 0)
+        rows = MIN2(rows, room / ((straight + loops) * width));
+    return rows >= 16u ? (unsigned)rows & ~15u : rows >= 4u ? (unsigned)rows & ~1u : 2u;
 }
 
 /* What the operations of one call share. */
@@ -959,7 +939,8 @@ struct gpu_call {
     const struct poulsback_frame_gpu_draw *prototype;
     const struct poulsback_local_area *local;
     const struct sgx535_vertex_sampler *forms; /* SGX535_VERTEX_SAMPLERS entries */
-    uint64_t vertices;                         /* the loop cap's instances */
+    const struct sgx535_loop_draw *loops;      /* the vertex program's, or NULL */
+    uint64_t vertex_loops;                     /* their charge over all of DRAWS */
     uint32_t mask_slot;
     uint32_t box;    /* the units read inside their texel-centre box (box_units) */
     uint32_t period; /* the container units read within one period (box_units) */
@@ -1126,9 +1107,9 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         if (e)
             break;
         const uint8_t counter = poulsback_context_query_counter_peek(c);
-        g.fragment =
-            gpu_fragment_bind(c, info, textures, g.color && color_flat, depth_copy, counter,
-                              pair ? PIPE_FACE_FRONT : 0, &stencil, &dirty, &refusal);
+        g.fragment = gpu_fragment_bind(c, info, textures, g.color && color_flat, depth_copy,
+                                       counter, pair ? PIPE_FACE_FRONT : 0, call->vertex_loops,
+                                       &stencil, &dirty, &refusal);
         if (!g.fragment) {
             declined = true;
             fragment_declined(c, call, fragment);
@@ -1143,7 +1124,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
             }
             const struct poulsback_frame_fragment *back =
                 gpu_fragment_bind(c, info, textures, g.color && color_flat, depth_copy, counter,
-                                  PIPE_FACE_BACK, &stencil, &dirty, &refusal);
+                                  PIPE_FACE_BACK, call->vertex_loops, &stencil, &dirty, &refusal);
             if (!back) {
                 declined = true;
                 fragment_declined(c, call, fragment);
@@ -1168,55 +1149,73 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         }
         /* The operation's charge toward its job
          * (docs/internals/compiler/index.md#splitting-a-frame-into-jobs): vertex code, and per
-         * pixel of the draw mask the loops at their cap and the code outside them, for each face of
-         * a pair. */
-        const uint32_t loop_k = poulsback_fragment_loop_instructions(fragment);
+         * pixel of the draw mask the loops at their price and the code outside them, for each face
+         * of a pair. */
+        const struct sgx535_loop_draw *loops = poulsback_fragment_loops(fragment);
+        const uint32_t loop_k = poulsback_fragment_loop_instructions(fragment),
+                       sides = pair ? 2u : 1u;
         const uint64_t pixels = poulsback_context_draw_pixels(c);
         const uint64_t straight =
             pixels * (straight_code(g.fragment->instruction_count, loop_k) +
                       (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u));
-        if (c->fold_waits && loop_k && !c->call_drawn &&
-            !poulsback_fragment_loop_finishes(fragment,
-                                              sgx535_loop_cap(pixels * (pair ? 2u : 1u), loop_k),
-                                              c->constant[1].data, c->constant[1].bytes)) {
+        if (c->fold_waits && loops && !c->call_drawn && loops->passes > loops->cap) {
             refusal = "a loop that the budget may cut";
             declined = true;
             e = -EOPNOTSUPP;
             break;
         }
-        const uint64_t capped = loop_k ? sgx535_loop_cost(pixels * (pair ? 2u : 1u), loop_k) : 0;
-        const uint32_t vertex_k = poulsback_vertex_shader_loop_instructions(vs);
+        const uint64_t fragment_loop =
+            loops && pixels ? sgx535_loop_charge(loops, pixels * sides) : 0;
+        /* The parts of a draw with loops in both programs are whole jobs: each one runs loops of
+         * the others again. */
+        const bool both = call->loops && loops;
+        const bool known = (!call->loops || call->loops->known) && (!loops || loops->known);
+        const uint64_t part = !known ? SGX535_LOOP_LEAST
+                              : both ? SGX535_LOOP_JOB
+                                     : SGX535_LOOP_PART;
+        /* single_draw takes smaller slices, down to one primitive; what costs no less in slices, or
+         * is a pair, whose primitives go alone already, may take all that the cap lets it. */
         const uint32_t vertex_program = call->prototype->program->instruction_count;
-        const uint64_t vertex_cost =
-            vertex_operation_cost(call->vertices, indices->count, vertex_program, vertex_k, pair);
-        /* The cap bounds the loops, not the code outside them nor the round past the cap:
-         * single_draw takes smaller slices, down to one primitive. */
-        const uint64_t vertex_loops =
-            vertex_operation_cost(call->vertices, indices->count, vertex_k, vertex_k, pair);
-        if (over_budget(vertex_loops) + (vertex_cost - vertex_loops) > SGX535_LOOP_VERTEX) {
+        const uint64_t invocations = (uint64_t)indices->count * sides;
+        const uint64_t vertex_straight =
+            invocations *
+            straight_code(vertex_program, poulsback_vertex_shader_loop_instructions(vs));
+        const uint64_t vertex_loop = call->loops ? sgx535_loop_charge(call->loops, invocations) : 0;
+        const bool cuts = call->loops && !pair && invocations > call->loops->few;
+        const uint64_t slice = !known ? SGX535_LOOP_JOB : both ? part / 2u : part;
+        if (vertex_straight > SGX535_LOOP_VERTEX || (cuts && vertex_loop > slice)) {
             c->vertex_sliced = true;
             e = -E2BIG;
             break;
         }
+        const uint64_t vertex_cost = vertex_straight + vertex_loop;
+        /* no band makes it less: some of the part is always left to the pixels */
+        const uint64_t vertex_share = MIN2(vertex_cost, part / 2u + SGX535_LOOP_VERTEX);
         /* Too much code per pixel for one draw: gpu_banded draws it in bands of the mask. */
-        if (over_budget(capped) + straight > SGX535_LOOP_BAND && !c->banded && !c->mipmap_pass &&
-            !c->cover_copy) {
-            /* the run's parts go alone (run_draw), each in bands of its own */
-            if (indices->part_count > 1u) {
-                e = -E2BIG;
-                break;
-            }
-            c->band_rows = band_rows(c, straight / pixels + (uint64_t)loop_k * (pair ? 2u : 1u));
-            e = -ERANGE;
+        const bool bands = (straight > SGX535_LOOP_BAND ||
+                            (fragment_loop && vertex_share + straight + fragment_loop > part)) &&
+                           !c->banded && !c->mipmap_pass && !c->cover_copy;
+        const uint32_t parts = indices->part_count > 1u ? indices->part_count : 1u;
+        /* the run's parts go alone (run_draw), each in bands of its own */
+        if (bands && parts > 1u) {
+            e = -E2BIG;
             break;
+        }
+        uint64_t at_once = pixels; /* of the draw, or of its highest band */
+        unsigned rows = 0;
+        if (bands) {
+            struct sgx535_rect box;
+            poulsback_context_draw_mask(c, &box);
+            rows = band_rows(c, straight / pixels, loops ? loops->passes * loops->price * sides : 0,
+                             part - vertex_share);
+            at_once = MIN2(pixels, (uint64_t)rows * (uint64_t)(box.x1 - box.x0));
         }
         /* A mip-filtered padded volume read is charged once per sub-draw of a run and refused when
          * it and the loops pass one draw's budget; a run answers with a capacity error, so that its
          * parts go alone. */
         const uint64_t volume_part = poulsback_volume_mip_cost(
-            textures, poulsback_fragment_samplers(fragment) & ~pattern, pixels,
+            textures, poulsback_fragment_samplers(fragment) & ~pattern, at_once,
             g.fragment->instruction_count, pair ? faces[1].instruction_count : 0);
-        const uint32_t parts = indices->part_count > 1u ? indices->part_count : 1u;
         const uint64_t volume_cost =
             volume_part > UINT64_MAX / parts ? UINT64_MAX : volume_part * parts;
         /* Below SGX535_LOOP_SUMMED the code outside the loops is not summed: the job's sum would
@@ -1230,28 +1229,49 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
             e = -E2BIG;
             break;
         }
-        const uint64_t fragment_loop = capped;
         if (volume_cost > UINT64_MAX - vertex_cost - fragment_loop - summed) {
             e = -E2BIG;
             break;
         }
-        if (parts > 1u && poulsback_volume_mip_refused(vertex_cost + fragment_loop, volume_cost)) {
+        /* The loops' charges are twice their time. What passes a part for want of a smaller one
+         * counts as half a job of vertices and a job of pixels: 2 s hold the rest of it. */
+        const uint64_t pixel_loop =
+            loops && at_once ? sgx535_loop_charge(loops, at_once * sides) : 0;
+        const uint64_t beside =
+            vertex_straight +
+            (MIN2(vertex_loop, SGX535_LOOP_JOB / 2u) + MIN2(pixel_loop, SGX535_LOOP_JOB)) / 2u;
+        if (parts > 1u && poulsback_volume_mip_refused(beside, volume_cost)) {
             e = -E2BIG;
             break;
         }
-        if (poulsback_volume_mip_refused(vertex_cost + fragment_loop, volume_cost)) {
+        if (poulsback_volume_mip_refused(beside, volume_cost)) { /* before any band is drawn */
             refusal = "a mip-filtered padded volume draw estimated past one draw's budget";
             declined = true;
             e = -EOPNOTSUPP;
             break;
         }
-        const uint64_t loop_cost = vertex_cost + fragment_loop + volume_cost + summed;
+        if (bands) {
+            c->band_rows = rows;
+            e = -ERANGE;
+            break;
+        }
+        /* Loops of known rounds make short jobs. Those of pixels in the others count their time in
+         * the job's sum, half their price: they are charged for their cap, which few reach. */
+        const uint64_t looped = vertex_loop + fragment_loop;
+        const uint64_t loop_cost =
+            vertex_cost + (known ? fragment_loop : fragment_loop / 2u) + volume_cost + summed;
         if (!attempt && !c->mipmap_pass &&
-            poulsback_loop_job_over(c->loop_job, loop_cost, SGX535_LOOP_JOB)) {
+            poulsback_loop_job_over(c->loop_job, loop_cost,
+                                    known && looped ? part : SGX535_LOOP_JOB)) {
             /* Without the exact scratch the split goes through the attachment's own store, which
              * rounds its depth (docs/internals/compiler/index.md#splits-and-depth-precision). */
             e = !c->fb.zsbuf.texture || depth_split_ready(c) ? poulsback_context_split_frame(c)
                                                              : poulsback_context_flush_frame(c);
+            /* The next job of a long draw's parts when this one has ended: another program's jobs
+             * wait for one of them and not for all that the frame slots hold. Small draws, which
+             * only together pass a part, go on: the wait would idle the CPU beside the GPU. */
+            if (!e && known && looped > part / 4u)
+                e = poulsback_ws_render_idle(c->render);
             if (e)
                 break;
             c->capacity[CAPACITY_LOOP]++;
@@ -1435,8 +1455,11 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         if (e)
             fatal = true;
         else {
-            loop_report(c, fragment, loop_k, pixels * (pair ? 2u : 1u), vs, vertex_k,
-                        call->vertices);
+            /* once a call, whatever its bands and slices */
+            if (loops && loops->cut && !c->call_drawn)
+                poulsback_metrics_loop_truncated(poulsback_fragment_name(fragment));
+            if (call->loops && call->loops->cut && !c->call_drawn)
+                poulsback_metrics_loop_truncated(poulsback_vertex_shader_name(vs));
             c->stencil_dirty |= dirty;
             c->loop_job += loop_cost;
             c->run_extra += extra;
@@ -1494,6 +1517,7 @@ static int gpu_banded(struct poulsback_context *c, const struct gpu_call *call,
     struct sgx535_rect box;
     poulsback_context_draw_mask(c, &box);
     int32_t y = box.y0;
+    c->band_pixels = poulsback_context_draw_pixels(c);
     c->banded = true;
     while (y < box.y1) {
         const int32_t next = MIN2((y / rows + 1) * rows, box.y1);
@@ -2079,8 +2103,7 @@ static bool twin_scale(const struct poulsback_context *c, const struct poulsback
 static bool runs_merge(const struct pipe_rasterizer_state *rs, enum mesa_prim mode,
                        const struct poulsback_fragment *fragment)
 {
-    return !poulsback_fragment_loop_instructions(fragment) &&
-           !poulsback_fragment_unrolled(fragment) &&
+    return !poulsback_fragment_loops_at_all(fragment) && !poulsback_fragment_unrolled(fragment) &&
            (u_reduced_prim(mode) != MESA_PRIM_TRIANGLES || poulsback_polygon_fill_only(rs));
 }
 
@@ -2213,7 +2236,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
                                   : "program for the elements");
     uint32_t constants[SGX535_VERTEX_CONSTANTS], mask_slot;
     struct poulsback_local_area local;
-    uint64_t vertices = 0; /* the loop cap's vertex invocations */
+    uint64_t vertices = 0, whole = 0; /* the loop cap's vertex invocations; of one polygon's pair */
     for (unsigned i = 0; i < n; ++i) {
         const enum mesa_prim mode = open ? (enum mesa_prim)open->mode[i] : info->mode;
         const uint64_t add = pair ? polygon_pair_vertices(mode, draws[i].count)
@@ -2221,12 +2244,19 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         if (vertices > UINT64_MAX - add)
             return gpu_refused(c, "vertex loop count");
         vertices += add;
+        if (pair && mode == MESA_PRIM_POLYGON)
+            whole = MAX2(whole, add);
     }
     const uint32_t vertex_k = poulsback_vertex_shader_loop_instructions(vs->u.vs.gpu);
-    if (vertex_k && vertices > UINT64_MAX / vertex_k)
+    struct sgx535_loop_draw loops = {0};
+    if (vertex_k && vertices > UINT64_MAX / sgx535_loop_vertex_price(vertex_k))
         return gpu_refused(c, "vertex loop count");
+    if (vertex_k)
+        loops = poulsback_vertex_shader_loops(vs->u.vs.gpu, c->constant[0].data,
+                                              c->constant[0].bytes, vertices, whole,
+                                              poulsback_fragment_loops_at_all(fragment));
     uint32_t count = poulsback_vertex_shader_constants(
-        vs->u.vs.gpu, c->constant[0].data, c->constant[0].bytes, vertices, constants, &mask_slot);
+        vs->u.vs.gpu, c->constant[0].data, c->constant[0].bytes, loops.cap, constants, &mask_slot);
     if (!count)
         return gpu_refused(c, "constants");
     if (!poulsback_vertex_shader_local_area(vs->u.vs.gpu, &local))
@@ -2249,7 +2279,9 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
                                   .prototype = &prototype,
                                   .local = &local,
                                   .forms = forms,
-                                  .vertices = vertices,
+                                  .loops = vertex_k ? &loops : NULL,
+                                  .vertex_loops =
+                                      vertex_k ? sgx535_loop_charge(&loops, vertices) : 0,
                                   .mask_slot = mask_slot,
                                   .box = box,
                                   .period = period,

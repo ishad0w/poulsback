@@ -186,8 +186,7 @@ Slice lifetime:
 
 - Slices borrow the canonical allocation across a frame flush; the public
   subdraw releases it exactly once after the final slice or failure.
-- After any slice has been accepted, later failure stops instead of replaying CPU
-  shading.
+- A failure after an accepted slice ends the draw: the slices before it stay drawn.
 
 Index storage:
 
@@ -1063,7 +1062,7 @@ a compile, is therefore only an attempt. Its call is drawn again with the varian
   program's link; or
 - the program has a loop that its [budget](../compiler/index.md#loop-budget) would cut, which
   gives a wrong picture. The bound of the rounds that the driver knows is never too low. Where it
-  knows none, the loop counts as cut (`poulsback_fragment_loop_finishes`).
+  knows none, the loop counts as cut.
 
 Without a compile left, the program's draw stands as it is, or is skipped. Known limit: another
 value of the program can take the frame's one compile from a new value that needs it at once, so a

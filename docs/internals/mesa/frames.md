@@ -294,10 +294,10 @@ publication stop the context.
 At destroy a context that met capacity writes
 `poulsback: capacity: R reclaims, S splits, K skipped, D frames dropped, L loop-budget jobs`.
 L counts jobs started early because the open frame's charge would pass
-`SGX535_LOOP_JOB` ([loop budget](../compiler/index.md#splitting-a-frame-into-jobs)). A
-frame with a depth attachment splits through the engine's F32Z scratch, which keeps its
-depth exact, and without that scratch through the attachment's own store, which rounds
-it once per split.
+`SGX535_LOOP_JOB`, or what a job with loops may hold
+([loop budget](../compiler/index.md#splitting-a-frame-into-jobs)). A frame with a depth
+attachment splits through the engine's F32Z scratch, which keeps its depth exact, and without that
+scratch through the attachment's own store, which rounds it once per split.
 
 ### No allocation after an append
 

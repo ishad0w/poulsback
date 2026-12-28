@@ -229,11 +229,10 @@ program with such an array. Layout:
   1020 at most.
 
 The scratch program replaces the first program when that program is
-refused, or when it compiles and its loops hold fewer instructions. That
-count is the cost the draw's cap divides the budget by
+refused, or when it compiles and a round of its loops costs less
 ([loop budget](index.md#loop-budget)). Example: two nested loops over a
-vec4[11] cost 583 with the trees and 92 in scratch, so its cap on a
-250 x 250 target is 62 rounds, not 9.
+vec4[11] hold 583 instructions with the trees and 92 in scratch, so a job
+holds more than six times as many of their rounds.
 
 These keep the first program, its words and its reason:
 

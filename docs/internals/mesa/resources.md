@@ -573,8 +573,9 @@ USE wraps and maps logical coordinates into the stored volume for implicit reads
 | Different minification and magnification filters (no GL_CLAMP, LOD bias or LOD clamp) | the bilinear read in USE, which picks per pixel from rho squared of the logical volume (GL's c is 0): its nearest form where the chosen filter is NEAREST; the native words are the equal-linear read's |
 | A mip filter (no GL_CLAMP or border) | GL's lambda (bias and LOD clamp included), filter and level(s) computed in USE; each level read through its own words ([HW-TEX-006](../../re/register.md#hw-tex-006--a-padded-volumes-level-words)), a LINEAR mip filter two levels blended |
 
-A draw of the mip-filtered form is charged to the job's sum, and one estimated past a
-draw's budget is refused by name ([loop budget](../compiler/index.md#loop-budget)).
+A draw of the mip-filtered form is charged to the job's sum. A large one goes in bands; one whose
+band is still estimated past a draw's budget is refused by name
+([its charge](../compiler/index.md#mip-filtered-padded-volume-reads)).
 
 sRGB NPOT volume reads are refused, and so are explicit-LOD ones in a fragment program (a
 [vertex program's](#vertex-texture-reads) are made); compressed and multiplane

@@ -718,7 +718,7 @@ static void load(struct sgx535_sim *sim, const struct sgx535_fs_nir *ir,
             w = in.sense;
             break;
         case SGX535_FS_CONSTANT_LOOP_CAP:
-            w = sgx535_loop_cap_word(cap_pixels, c->value);
+            w = bits((float)sgx535_loop_cap(cap_pixels, c->value & 0xffffu));
             break;
         case SGX535_FS_CONSTANT_LOCAL:
             w = local_va;
@@ -1259,11 +1259,12 @@ static void check_guarded_loop_blend()
 
 /* The loops' known bounds (sgx535_loop_trips, docs/internals/compiler/index.md#known-bounds)
  * against the model: each program counts its bodies in COLOR0's red; for uniform values around
- * the cap of a draw of 4, 1024 x 600, 1280 x 800 and 4096 x 4096 pixels, the model's count falls
- * short of GLSL's exactly when sgx535_loop_truncated says so (for (i < u) acc += 1 with u = 64
- * at 1024 x 600 among them). A loop whose counter is no add of a constant has no known bound:
- * its program stores the truncation witness exactly when the cap cut it short, and a known one's
- * stores none. */
+ * the cap of an unknown loop in a draw of 4, 1024 x 600, 1280 x 800 and 4096 x 4096 pixels, the
+ * model's count falls short of GLSL's exactly when the known tops pass the cap (for (i < u)
+ * acc += 1 with u = 64 at 1024 x 600 among them), or, where they are one of two bounds, only then.
+ * A loop whose counter is no add of a constant, or whose limit is computed, has no known bound: its
+ * program stores the truncation witness exactly when the cap cut it short, and a known one's stores
+ * none. */
 static float loop_bodies(const struct sgx535_fs_nir &ir, const struct sgx535_fs_program &body,
                          Textures &textures, const uint32_t uniform[2], uint64_t pixels)
 {
@@ -1450,7 +1451,53 @@ static void check_loop_trips()
         bool known, integer;
         unsigned loops;
         Want want, tops, idle;
+        bool looser = false; /* the known bound may be above the loop's own */
     } cases[] = {
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; int i = 0; "
+         "for (;;) { i++; if (i >= u) break; acc += 1.0; } "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double) { return a > 1 ? a - 1 : 0.0; },
+         [](double a, double) { return a > 1 ? a : 1.0; }, [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < min(u, 25); i++) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double) { return std::fmin(a, 25.0); },
+         [](double a, double) { return std::fmin(a, 25.0) + 1; },
+         [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0, end = 0.0; "
+         "for (int i = 0;; i++) { if (i >= u) { end = acc * 0.5; break; } acc += 1.0; } "
+         "gl_FragColor = vec4(acc, end, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double) { return a; }, [](double a, double) { return a + 1; },
+         [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < u && i < v; i++) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         true, true, 1, [](double a, double b) { return std::fmin(a, b); },
+         [](double a, double b) { return std::fmin(a, b) + 1; }, [](double, double) { return 1.0; },
+         true},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < u + v; i++) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, true, 1, [](double a, double b) { return a + b; },
+         [](double a, double b) { return a + b + 1; }, [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < max(u, 25); i++) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, true, 1, [](double a, double) { return std::fmax(a, 25.0); },
+         [](double a, double) { return std::fmax(a, 25.0) + 1; },
+         [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 40; i > min(u, v); i--) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, true, 1, [](double a, double b) { return 40 - std::fmin(a, b); },
+         [](double a, double b) { return 41 - std::fmin(a, b); },
+         [](double, double) { return 1.0; }},
+        {"uniform int u; uniform int v; void main() { float acc = 0.0, x = 1.0; "
+         "for (int i = 0;; i++) { if (i >= u && x > 3.0) break; x *= 2.0; acc += 1.0; } "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, true, 1, [](double a, double) { return std::fmax(a, 2.0); },
+         [](double a, double) { return std::fmax(a, 2.0) + 1; },
+         [](double, double) { return 1.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) acc += 1.0; gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
          true, true, 1, [](double a, double) { return a > 0 ? a : 0.0; },
@@ -1465,8 +1512,9 @@ static void check_loop_trips()
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < 300; i++) acc += 1.0; "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
-         true, true, 1, [](double, double) { return 300.0; }, [](double, double) { return 301.0; },
-         [](double, double) { return 1.0; }},
+         /* its first round is certain: NIR puts the test behind the body */
+         true, true, 1, [](double, double) { return 300.0; }, [](double, double) { return 300.0; },
+         [](double, double) { return 0.0; }},
         {"uniform int u; uniform int v; void main() { float acc = 0.0; "
          "for (int i = 0; i < u; i++) { acc += 1000.0; for (int j = 0; j < v; j++) acc += 1.0; } "
          "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
@@ -1497,6 +1545,25 @@ static void check_loop_trips()
              return n;
          },
          [](double, double) { return 1.0; }},
+        /* a constant past 2^23 is none that a known bound counts with */
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = -9000000; i < u; i += 9000000) acc += 1.0; "
+         "gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, true, 1, [](double a, double) { return a > 0 ? 2.0 : 1.0; },
+         [](double a, double) { return a > 0 ? 3.0 : 2.0; }, [](double, double) { return 1.0; }},
+        /* 16^12 rounds in a branch that is not taken, beside a loop that runs: only the witness
+         * tells whether one was cut */
+        {"uniform int u; uniform int v; void main() { float acc = 0.0; "
+         "for (int i = 0; i < v; i++) acc += 1.0; if (u > 1000) "
+         "for (int a = 0; a < 16; a++) for (int b = 0; b < 16; b++) "
+         "for (int c = 0; c < 16; c++) for (int d = 0; d < 16; d++) "
+         "for (int e = 0; e < 16; e++) for (int f = 0; f < 16; f++) "
+         "for (int g = 0; g < 16; g++) for (int h = 0; h < 16; h++) "
+         "for (int j = 0; j < 16; j++) for (int k = 0; k < 16; k++) "
+         "for (int l = 0; l < 16; l++) for (int m = 0; m < 16; m++) "
+         "acc = exp2(acc); gl_FragColor = vec4(acc, 0.0, 0.0, 1.0); }\n",
+         false, true, 11, [](double, double b) { return b; },
+         [](double, double b) { return b + 1; }, [](double, double) { return 1.0; }},
     };
     static const uint64_t draws[] = {4u, 1024u * 600u, 1280u * 800u, 4096u * 4096u};
     static const int values[] = {0, 1, 2, 5, 13, 20, 21, 22, 23, 28, 29, 30, 31, 63, 64, 65, 120};
@@ -1511,7 +1578,7 @@ static void check_loop_trips()
         uint32_t loop = 0;
         for (uint32_t c = 1; c < body.constant_count; c++)
             if (body.constant[c].kind == SGX535_FS_CONSTANT_LOOP_CAP)
-                loop = body.constant[c].value;
+                loop = body.constant[c].value & 0xffffu;
         assert(loop && body.color_form == SGX535_FS_COLOR_FLOAT && !body.per_instance);
         if (ir.trips.known != k.known || ir.trips.count != k.loops) {
             std::fprintf(stderr, "%s: trips known %d count %u\n", k.fragment, ir.trips.known,
@@ -1521,8 +1588,6 @@ static void check_loop_trips()
         for (uint64_t pixels : draws)
             for (int a : values)
                 for (int b : {0, 3, 30}) {
-                    if (b && k.loops == 1)
-                        continue;
                     uint32_t uniform[2];
                     const float fa = (float)a, fb = (float)b;
                     if (k.integer)
@@ -1532,22 +1597,23 @@ static void check_loop_trips()
                     const uint32_t cap = sgx535_loop_cap(pixels, loop);
                     const double want = k.want(a, b);
                     const float got = loop_bodies(ir, body, textures, uniform, pixels);
-                    const bool reported = sgx535_loop_truncated(&ir.trips, cap, uniform, 2);
+                    const double bound = (double)sgx535_loop_tops(&ir.trips, uniform, 2);
+                    const bool reported = ir.trips.known && bound > cap;
                     /* The known bound reports before the draw, the witness after it: whenever the
                      * cap ends a loop. Behind the last body that costs nothing here, where each
                      * loop's first statement ends it; a cap of 0 (N' K past the budget) runs no
                      * body. */
                     const double tops = k.tops(a, b);
                     const bool cut = tops > cap;
-                    if (cut != (k.known ? reported : witness_word != 0) ||
-                        (k.known && witness_word) ||
+                    if ((k.known ? bound < tops || (!k.looser && bound != tops) || witness_word
+                                 : cut != (witness_word != 0)) ||
                         (got == want) != (!want || tops <= cap + k.idle(a, b)) ||
                         (!cap && got != 0.0f)) {
                         std::fprintf(stderr,
                                      "%s: u %d v %d, %llu pixels, K %u, cap %u: ran %g of %g, "
-                                     "reported %d, witness %08x\n",
+                                     "bound %g, witness %08x\n",
                                      k.fragment, a, b, (unsigned long long)pixels, loop, cap,
-                                     (double)got, want, reported, witness_word);
+                                     (double)got, want, bound, witness_word);
                         for (uint32_t w = 0; w < body.instruction_count; w++) {
                             char text[160];
                             if (!sgx535_sim_text(body.words[2 * w], body.words[2 * w + 1], text,
@@ -1557,7 +1623,8 @@ static void check_loop_trips()
                         }
                         assert(false);
                     }
-                    if (&k == &cases[0] && pixels == 1024u * 600u && a == 64 && !b)
+                    if (std::strstr(k.fragment, "i < u; i++) acc += 1.0; gl_") &&
+                        pixels == 1024u * 600u && a == 64 && !b)
                         std::printf("LOOP_TRUNCATE for (i < u) acc += 1, u 64 at 1024 x 600: K %u, "
                                     "cap %u, %g bodies, reported %d\n",
                                     loop, cap, (double)got, reported);
@@ -1565,25 +1632,54 @@ static void check_loop_trips()
     }
 }
 
-/* The vertex adapter's loops alike: a uniform-bounded loop is known (n + 1 tops for n rounds), a
- * doubling one is not. */
+/* The vertex adapter's loops alike: a loop with a uniform bound is known (n + 1 tops for n rounds),
+ * one with a constant or the lesser of both, too; a doubling one is not, nor nested constant
+ * rounds that no draw could run. */
 static void check_vertex_loop_trips()
 {
     static gl_context context;
     static struct sgx535_vertex_nir_program vp;
     static const char *const fragment =
         "varying float a; void main() { gl_FragColor = vec4(a); }\n";
-    static const char *const vertices[2] = {
-        "uniform int n; varying float a; void main() { float acc = 0.0; "
-        "for (int i = 0; i < n; i++) acc += gl_Vertex.x; a = acc; gl_Position = gl_Vertex; }\n",
-        "uniform float n; varying float a; void main() { float x = 1.0; "
-        "while (x < n) x *= 2.0; a = x * gl_Vertex.y; gl_Position = gl_Vertex; }\n"};
-    for (unsigned k = 0; k < 2; k++) {
+    static const struct {
+        const char *vertex;
+        uint64_t tops; /* for n = 10; 0: not known */
+        unsigned loops = 1;
+    } cases[] = {
+        {"uniform int n; varying float a; void main() { float acc = 0.0; "
+         "for (int i = 0; i < n; i++) acc += gl_Vertex.x; a = acc; gl_Position = gl_Vertex; }\n",
+         11},
+        /* its first round is certain: the test stands behind the step's store */
+        {"uniform int n; varying float a; void main() { float acc = 0.0; "
+         "for (int i = 0; i < 300; i++) acc += gl_Vertex.x; a = acc; gl_Position = gl_Vertex; }\n",
+         300},
+        {"uniform int n; varying float a; void main() { float acc = 0.0; "
+         "for (int i = 0; i < min(n, 7); i++) acc += gl_Vertex.x; a = acc; "
+         "gl_Position = gl_Vertex; }\n",
+         8},
+        {"uniform float n; varying float a; void main() { float x = 1.0; "
+         "while (x < n) x *= 2.0; a = x * gl_Vertex.y; gl_Position = gl_Vertex; }\n",
+         0},
+        /* its counter passes 2^23: endless, and reported as cut */
+        {"varying float a; void main() { float acc = 0.0; "
+         "for (int i = 0; i < 10000000; i++) acc += gl_Vertex.x; a = acc; "
+         "gl_Position = gl_Vertex; }\n",
+         SGX535_LOOP_ENDLESS},
+        {"varying float a; void main() { float acc = 0.1; if (gl_Vertex.x > 2.0) "
+         "for (int a = 0; a < 16; a++) for (int b = 0; b < 16; b++) "
+         "for (int c = 0; c < 16; c++) for (int d = 0; d < 16; d++) "
+         "for (int e = 0; e < 16; e++) for (int f = 0; f < 16; f++) "
+         "for (int g = 0; g < 16; g++) for (int h = 0; h < 16; h++) "
+         "for (int j = 0; j < 16; j++) for (int k = 0; k < 16; k++) "
+         "for (int l = 0; l < 16; l++) for (int m = 0; m < 16; m++) "
+         "acc = exp2(acc); a = acc; gl_Position = gl_Vertex; }\n",
+         0, 12}};
+    for (const auto &k : cases) {
         char directory[] = "/tmp/poulsback-vs-trips-XXXXXX";
         assert(mkdtemp(directory));
         std::string files[2] = {std::string(directory) + "/pair.vert",
                                 std::string(directory) + "/pair.frag"};
-        const char *const sources[2] = {vertices[k], fragment};
+        const char *const sources[2] = {k.vertex, fragment};
         for (unsigned i = 0; i < 2; i++) {
             FILE *f = std::fopen(files[i].c_str(), "w");
             bool written = f && std::fputs(sources[i], f) >= 0;
@@ -1602,9 +1698,9 @@ static void check_vertex_loop_trips()
         std::memset(&vp, 0, sizeof(vp));
         const bool compiled = sgx535_nir_vertex_ir(vertex_stage, &vp) == SGX535_VERTEX_OK;
         const uint32_t ten = 10;
-        if (!compiled || vp.trips.count != 1 || vp.trips.known != !k ||
-            (!k && sgx535_loop_tops(&vp.trips, &ten, 1) != 11u)) {
-            std::fprintf(stderr, "vertex trips: %s: compiled %d, count %u, known %d\n", vertices[k],
+        if (!compiled || vp.trips.count != k.loops || vp.trips.known != !!k.tops ||
+            (k.tops && sgx535_loop_tops(&vp.trips, &ten, 1) != k.tops)) {
+            std::fprintf(stderr, "vertex trips: %s: compiled %d, count %u, known %d\n", k.vertex,
                          compiled, vp.trips.count, vp.trips.known);
             assert(false);
         }
@@ -2101,8 +2197,8 @@ static void random_uniforms(Inputs &in)
 }
 
 /* ---- the vertex stage's words ---------------------------------------------------------------- */
-/* The constants of VS's program returned last, P, for a draw of four vertices, and its memory: the
- * copy as for the fragment stage, with every uniform dword in it. False: the driver refuses. */
+/* The constants of VS's program returned last, P, whose loops no cap ends, and its memory: the copy
+ * as for the fragment stage, with every uniform dword in it. False: the driver refuses. */
 static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_shader *vs,
                         const struct sgx535_vertex_nir_program &p, const Inputs &in)
 {
@@ -2124,7 +2220,7 @@ static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_sh
     std::memcpy(sim->instance, local_instance, sizeof(local_instance));
     sim->sample = texel, sim->sample_data = in.textures;
     sim->max_steps = 1000000u;
-    if (!poulsback_vertex_shader_constants(vs, in.uniform, sizeof(in.uniform), 4, sim->sa,
+    if (!poulsback_vertex_shader_constants(vs, in.uniform, sizeof(in.uniform), 20000, sim->sa,
                                            &mask_slot) ||
         !poulsback_vertex_shader_local_area(vs, &local))
         return false;
@@ -2517,7 +2613,7 @@ int main(int argc, char **argv)
             accesses += ir.ir[k].op == SGX535_FS_LOCAL_LOAD || ir.ir[k].op == SGX535_FS_LOCAL_STORE;
         for (uint32_t k = 1; k < body.constant_count; k++)
             if (body.constant[k].kind == SGX535_FS_CONSTANT_LOOP_CAP)
-                loop = body.constant[k].value;
+                loop = body.constant[k].value & 0xffffu;
         std::printf("LOCAL_MEMORY accesses=%u loop_instructions=%u\n", accesses, loop);
     }
     /* The body and nop.end: the epilogue is the variant's. */

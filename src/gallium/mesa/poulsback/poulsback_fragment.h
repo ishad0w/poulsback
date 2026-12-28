@@ -40,13 +40,11 @@ bool poulsback_fragment_reads_color(const struct poulsback_fragment *f);
 bool poulsback_fragment_reads_point_coord(const struct poulsback_fragment *f);
 /* Of the last poulsback_fragment_draw's program; 0 without a loop. */
 uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f);
-/* Whether loops that stop at CAP rounds are cut short under constant buffer CB; false when their
- * bound is unknown. *NAME is the program's. */
-bool poulsback_fragment_loop_truncated(const struct poulsback_fragment *f, uint32_t cap,
-                                       const void *cb, uint32_t bytes, const char **name);
-/* Whether every loop ends by itself within CAP rounds; false when a bound is unknown. */
-bool poulsback_fragment_loop_finishes(const struct poulsback_fragment *f, uint32_t cap,
-                                      const void *cb, uint32_t bytes);
+/* Of the last poulsback_fragment_draw; NULL without a loop. */
+const struct sgx535_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f);
+/* Whether the program has a loop, whatever variant draws it. */
+bool poulsback_fragment_loops_at_all(const struct poulsback_fragment *f);
+const char *poulsback_fragment_name(const struct poulsback_fragment *f);
 /* Whether its loops were unrolled to their static bound: the whole code runs per pixel, without a
  * cap. */
 bool poulsback_fragment_unrolled(const struct poulsback_fragment *f);
@@ -152,7 +150,11 @@ struct poulsback_fragment_state {
     /* HEIGHT: the window's rows above the target's row 0 plus its own (gl_FragCoord.y = height -
      * y); FRAG_X: the window's column of the target's column 0 (a wide window's stage origin) */
     uint32_t bytes, height, frag_x;
-    uint64_t pixels; /* the loop cap's instances (the last-draw match compares its SA word) */
+    /* the loops' instances (the last-draw match compares their cap's SA word): the whole draw's,
+     * and those of its narrowest band */
+    uint64_t pixels, band_pixels;
+    uint64_t vertex_loops; /* the whole draw's charge for the vertex program's loops */
+    bool second_face;      /* of a pair: its loops keep the first one's cap */
     struct sgx535_isp_state isp;
     struct sgx535_fs_epilogue_key key;
     bool swap_rb; /* the target's tile holds R and B exchanged (poulsback_scene_color_swap_rb) */

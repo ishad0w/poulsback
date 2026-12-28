@@ -59,6 +59,8 @@ int poulsback_engine_destroy(struct poulsback_engine *, int *status);
 /* Waits without a deadline until every job has completed successfully. For the context's destroy: a
  * job's -EIO is returned but counts no loss (poulsback_lost.h). */
 int poulsback_engine_idle(struct poulsback_engine *);
+/* The same for the submitted frames, by a context that runs on: a job's -EIO counts as a loss. */
+int poulsback_engine_frames_idle(struct poulsback_engine *);
 /* Drops the open frame, which must not have been submitted. */
 void poulsback_engine_abort(struct poulsback_engine *);
 /* Adds a draw to the open frame. The first operation of a frame opens it in the next frame slot,

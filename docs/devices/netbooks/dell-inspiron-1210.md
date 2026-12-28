@@ -76,6 +76,7 @@ netbook built around the Intel Atom Z520 and a 1280×800 LVDS panel.
 | `gfx.mesa.draw-20k-rebase` | `Inspiron-1210-Z520` | `1.1` | ms | Debian 12 (Xorg) | `baseline` | `0.20261217.39941` | 20,000 triangles, rebased indices |
 | `gfx.x11.gtk3-frame-uncomp` | `Inspiron-1210-Z520` | `9.0` | ms | Debian 12 (Xorg) | `baseline` | `—` | 1024×675 GTK 3 browser frame, no compositor |
 | `gfx.sgx.usse-inst-rate` | `Inspiron-1210-Z520` | `478.1` | Minst/s | Debian 12 | `baseline` | `—` | Measured USSE throughput |
+| `gfx.sgx.vertex-loop-rate` | `Inspiron-1210-Z520` | `148.7` | Minst/s | Debian 12 | `baseline` | `—` | 84 instructions, 4096 vertices |
 | `gfx.sgx.loop-occupancy-alu` | `Inspiron-1210-Z520` | `2.01` | x | Debian 12 | `baseline` | `—` | 16 instances against full occupancy |
 | `gfx.sgx.loop-occupancy-tex` | `Inspiron-1210-Z520` | `1.84` | x | Debian 12 | `baseline` | `—` | 16 instances against full occupancy |
 | `gfx.mk.poll-iter` | `Inspiron-1210-Z520` | `576.5` | ns | Debian 12 | `baseline` | `—` | Idle USSE register poll iteration |

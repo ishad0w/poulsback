@@ -1973,7 +1973,7 @@ static void mipmap_tail_axis_end(nir_builder *b, nir_loop *loop, nir_variable *i
 }
 
 /* Level 16/K as the average of K x K bilinear taps of the 32 x 32 level. K = 16 loops to fit the
- * instruction limit: the tail job holds one capped loop draw, within SGX535_LOOP_JOB, as mipmap
+ * instruction limit: the tail job holds one capped loop draw, within SGX535_LOOP_JOB: mipmap
  * passes skip the loop split. */
 static void *mipmap_tail_fs_create(struct poulsback_context *c, unsigned k)
 {

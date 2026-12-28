@@ -29,7 +29,7 @@ enum sgx535_vertex_constant_kind {
      * one. */
     SGX535_VERTEX_CB0_MASK,
     /* value: the IR instructions inside the program's loops, a floor for the linked count
-     * (sgx535_vertex_code). The draw's loop cap as F32: sgx535_loop_cap(vertices, the larger). */
+     * (sgx535_vertex_code). The draw's loop cap as F32 (sgx535_loop_draw). */
     SGX535_VERTEX_LOOP_CAP,
     /* The address of the draw's scratch area for LOCAL_AREA; value: the stride in bytes. One at
      * most. sgx535_use_local_area_bytes gives the area's size. */
