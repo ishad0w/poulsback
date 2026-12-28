@@ -160,6 +160,13 @@ reads, would test it.
 This section lists the NIR lowerings and the retry paths that adapt a
 program again when its first form is refused.
 
+The tries of one program share the beginning of the lowering, up to its first
+optimization: it runs once, and each try goes on from a copy of its own
+(`begun_once`). A try whose choice changes that beginning, loops kept or
+bounded, an outer guard, arrays in scratch memory or as selects, runs it anew.
+Nothing of it is kept after the compile
+([fs-tries-table.frag](../../../tests/compiler/fs-tries-table.frag)).
+
 #### Shared lowerings
 
 The lowerings both stages share (`nir_lowering.h`: division, pow, sqrt,

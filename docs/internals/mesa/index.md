@@ -458,8 +458,12 @@ any user value.
 Some names stay visible regardless:
 
 - Names that Mesa enables for every driver cannot be hidden this way; they stay visible without
-  evidence (class `mesa-always-on`: the driver does not patch Mesa to hide extensions).
-- Names sharing an enable with an advertised one stay too.
+  evidence (class `mesa-always-on`: the driver does not patch Mesa to hide such a name).
+- Names sharing an enable with an advertised one stay too. GL_OES_vertex_half_float would be one; a
+  [Mesa patch](../../development/building.md#mesa) gives it an enable of its own. It works and is
+  hidden all the same (`es_hidden` in the file below), because GTK 4 draws with OpenGL ES 2 where it
+  is listed, and its programs start sooner with their own drawing. A user's
+  `+GL_OES_vertex_half_float` lists it. The `poulsback-half-floats` fixture checks both.
 - GL_EXT_EGL_image_storage (with GL_EXT_EGL_image_storage_compression, which shares its enable) is
   visible as the immutable form of the GL_OES_EGL_image import. For `GL_TEXTURE_2D`,
   `glEGLImageTargetTexStorageEXT` and `glEGLImageTargetTexture2DOES` make the same state-tracker
@@ -679,7 +683,7 @@ describes the route table that applies them.
 | GL flat colours (`poulsback_vertex_indices_flat`) | Every flat draw whose fragment program reads a colour is scanned, and gathered where a colour input differs within a primitive and the clipper may cut one. Whether it may is a test of the shape's bounds against the view volume in every draw; the bounds and the rows are kept per shape ([flat shading](draw-state.md#constants-flat-shading-and-ownership)) | H: SGX535 has no per-varying flat mode for a vertex the clip generates | O |
 | GL line stipple (`poulsback_vertex_stipple_lines`) | Every line draw with `GL_LINE_STIPPLE` on: the CPU transforms the end points, cuts them to the view volume, counts the fragments and writes a list of separate lines with each one's place in the pattern; the GPU transforms, draws and discards ([line stipple](draw-state.md#line-stipple)) | H: no GPU stage counts along a line, and a strip's pattern runs on from line to line, which takes the length of every line before | O |
 | GL covering first draw (`first_draw_covers`) | The first draw of a frame part that no clear began, under every condition of the [covering first draw](frames.md#covering-first-draw): the CPU reads its 4 or 6 position vertices (`poulsback_vertex_input_xy`) to see whether their rectangle contains the target | H: whether a draw covers its target is a property of its vertex data, which no GPU stage reports before the 3D phase; a covering draw replaces the part's colour load (a load draw or the sampled background) | `colour_loads_covered` (POULSBACK_METRICS) |
-| GL half-float and double vertex arrays (u_vbuf) | `R16*_FLOAT` and `R64*_FLOAT` elements, which `is_format_supported` refuses for vertex buffers | O: a USSE unpack of F16 elements owed | O |
+| GL double vertex arrays (u_vbuf) | `R64*_FLOAT` elements, which `is_format_supported` refuses for vertex buffers | O: the vertex program has no form for a 64-bit float | O |
 | GL fragment arithmetic on uniforms (`work_done`) | Sums, products, compares and selects of uniforms, literals and texture sizes alone, when one of them has changed; not where a value is a denormal, an infinity or a NaN ([work on uniforms](../compiler/fragment.md#work-on-uniforms)) | O: once a draw instead of once a pixel, with the USSE's bits; from how many pixels it gains is not measured on a board | draws that gave it up: `work_given_up` (POULSBACK_METRICS) |
 | GL vertex shading | A vertex program or draw the USSE backend refuses (an operation or a texture read without a form, more than 16 outputs, instructions, registers, constant size; [what fails the link](../compiler/vertex.md#refusals-at-creation)) | O: refused at create or at the draw, so the draw is skipped, named and counted in `skipped_draws`; a CPU vertex route is owed only beyond a cited hardware limit | `skipped_draws` |
 | GL selection, feedback, accumulation | Mesa core | S: shared by every Gallium driver | Coverage ledger |

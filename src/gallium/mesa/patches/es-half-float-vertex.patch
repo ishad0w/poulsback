@@ -1,0 +1,45 @@
+Description: Upstream candidate (driver-agnostic): OES_vertex_half_float has an enable of its own, so an extension override can hide it from OpenGL ES 2 without hiding ARB_half_float_vertex and NV_half_float.
+Forwarded: no
+--- a/src/mesa/main/consts_exts.h
++++ b/src/mesa/main/consts_exts.h
+@@ -228,6 +228,7 @@
+    GLboolean OES_texture_buffer;
+    GLboolean OES_texture_cube_map_array;
+    GLboolean OES_texture_view;
++   GLboolean OES_vertex_half_float;
+    GLboolean OES_viewport_array;
+    GLboolean OVR_multiview;
+    GLboolean OVR_multiview2;
+--- a/src/mesa/main/extensions.c
++++ b/src/mesa/main/extensions.c
+@@ -304,6 +304,7 @@
+    extensions->OES_EGL_image = GL_TRUE;
+    extensions->OES_EGL_image_external = GL_TRUE;
+    extensions->OES_draw_texture = GL_TRUE;
++   extensions->OES_vertex_half_float = GL_TRUE;
+ }
+ 
+ 
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -513,7 +513,7 @@
+ EXT(OES_texture_storage_multisample_2d_array, ARB_texture_multisample                ,  x ,  x ,  x ,  31, 2014)
+ EXT(OES_texture_view                        , OES_texture_view                       ,  x ,  x ,  x ,  31, 2014)
+ EXT(OES_vertex_array_object                 , dummy_true                             ,  x ,  x , ES1, ES2, 2010)
+-EXT(OES_vertex_half_float                   , ARB_half_float_vertex                  ,  x ,  x ,  x , ES2, 2005)
++EXT(OES_vertex_half_float                   , OES_vertex_half_float                  ,  x ,  x ,  x , ES2, 2005)
+ EXT(OES_viewport_array                      , OES_viewport_array                     ,  x ,  x ,  x ,  31, 2010)
+ EXT(OVR_multiview                           , OVR_multiview                          , GLL, GLC,  x ,  30, 2018)
+ EXT(OVR_multiview2                          , OVR_multiview2                         , GLL, GLC,  x ,  30, 2018)
+--- a/src/mesa/main/varray.c
++++ b/src/mesa/main/varray.c
+@@ -156,7 +156,8 @@
+       return UNSIGNED_INT_BIT;
+    case GL_HALF_FLOAT:
+    case GL_HALF_FLOAT_OES:
+-      if (ctx->Extensions.ARB_half_float_vertex)
++      if (ctx->Extensions.ARB_half_float_vertex ||
++          _mesa_has_OES_vertex_half_float(ctx))
+          return HALF_BIT;
+       else
+          return 0x0;

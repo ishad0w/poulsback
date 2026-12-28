@@ -10,11 +10,13 @@ and its line says OK. So a shader fails on a difference from NIR, on GLSL that t
 compile, link or lower, on a run that compares too little and on the count its comment may state:
 `instructions-at-most N`, `instructions-at-least N`, `waits-at-most N`,
 `alpha-dead-saves-at-least N`, `compare-marks MARKED PLAIN` or, of a vertex shader,
-`vertex-instructions-at-most N` (tests/unit/test_fs_nir.cpp owns their meaning). With
-`reserved-constants N` a fragment shader is compiled as for a draw that wants N more constant words.
-A refusal is a hit too, but for a shader that states `refused-as REASON`, which has to be refused
-so. A statement that is misspelt, incomplete, repeated or of the other stage would check nothing: it
-is a hit (misstated).
+`vertex-instructions-at-most N` and `vertex-fetches-at-least N` (tests/unit/test_fs_nir.cpp owns
+their meaning). With `reserved-constants N` a fragment shader is compiled as for a draw that wants N
+more constant words. A refusal is a hit too, but for a shader that states `refused-as REASON`, which
+has to be refused so. A statement that is misspelt, incomplete, repeated or of the other stage would
+check nothing: it is a hit (misstated).
+
+The fixture's own checks need no shader and run once beside the list (--checks).
 
 INTEGERS pairs of random integer arithmetic (integer_pair) run through both stages too. The
 hardware has floats only, so each sum, truncation and compare of integers has to stay exact.
@@ -43,9 +45,12 @@ STATEMENT = {
         r"reserved-constants) "
         rf"|compare-marks \d+ ){NUMBER}|refused-as \S"
     ),
-    ".vert": re.compile(rf"vertex-instructions-at-most {NUMBER}|refused-as \S"),
+    ".vert": re.compile(
+        rf"vertex-(?:instructions-at-most|fetches-at-least) {NUMBER}|refused-as \S"
+    ),
 }
 ROUNDS = 64
+CHECKS = "self-checks"
 INTEGERS = 48
 VARYING = re.compile(r"^\s*varying\s+(\w+)\s+(\w+)\s*(\[\s*\d+\s*\])?\s*;", re.M)
 
@@ -139,8 +144,8 @@ def integer_pair(seed):
 
 
 def run(binary, root, scratch, jobs, env=None, integers=INTEGERS):
-    """{shader: why} for each shader whose fixture run fails, INTEGERS random pairs among them;
-    SCRATCH takes the generated shaders."""
+    """{shader: why} for each shader whose fixture run fails, INTEGERS random pairs among them,
+    and CHECKS if the fixture's own checks fail; SCRATCH takes the generated shaders."""
     scratch.mkdir(parents=True, exist_ok=True)
     shaders = {relative: root / relative for relative in pins(root)}
     for seed in range(integers):
@@ -148,6 +153,15 @@ def run(binary, root, scratch, jobs, env=None, integers=INTEGERS):
             path = scratch / f"integers-{seed}{suffix}"
             path.write_text(text)
             shaders[path.name] = path
+
+    def checks():
+        done = subprocess.run(
+            [str(binary), "--checks"], env=env, capture_output=True, text=True, timeout=120
+        )
+        if done.returncode == 0 and "CHECKS: OK" in done.stdout.splitlines():
+            return None
+        lines = (done.stdout + done.stderr).strip().splitlines() or ["no output"]
+        return f"exit {done.returncode}: {lines[-1][:300]}"
 
     def one(relative):
         pin = shaders[relative]
@@ -175,4 +189,8 @@ def run(binary, root, scratch, jobs, env=None, integers=INTEGERS):
         return relative, f"exit {done.returncode}: {why.replace(str(pin), relative)[:300]}"
 
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        return {relative: why for relative, why in pool.map(one, shaders) if why}
+        own = pool.submit(checks)
+        found = {relative: why for relative, why in pool.map(one, shaders) if why}
+        if own.result():
+            found[CHECKS] = own.result()
+        return found

@@ -2254,7 +2254,8 @@ static const struct poulsback_vertex_shader *program_origin(const struct state *
     return vs->u.vs.origin ? vs->u.vs.origin : vs->u.vs.gpu;
 }
 /* Drops the draw's twin variant. VERTEX: its coordinates do not link with the bound vertex program,
- * refused for that program alone; otherwise the fragment backend refused the grouping. */
+ * refused for that program alone, and one that a draw made for itself says nothing of the program
+ * it stands for; otherwise the fragment backend refused the grouping. */
 static void twin_refuse(struct poulsback_context *c, bool vertex)
 {
     struct state *fs = c->bound[FS];
@@ -2262,7 +2263,8 @@ static void twin_refuse(struct poulsback_context *c, bool vertex)
         if (!fs->u.fs.twin[k].fragment || fs->u.fs.twin[k].fragment != fs->u.fs.twin_current)
             continue;
         if (vertex) {
-            fs->u.fs.twin[k].refused_vs = program_origin(c->bound[VS]);
+            if (!c->bound[VS]->u.vs.origin)
+                fs->u.fs.twin[k].refused_vs = c->bound[VS]->u.vs.gpu;
             continue;
         }
         poulsback_fragment_destroy(fs->u.fs.twin[k].fragment);
@@ -2599,23 +2601,61 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         return gpu_draw(c, info, open, draws, n, depth_copy);
     return sub_draw_passed(c, &call, drawn) ? 1 : drawn;
 }
+/* How far the pixels of a point or line reach past the viewport that holds its centre: half its size
+ * and one for the edge's rounding. 0: the viewport cuts its pixels, as it cuts a filled primitive's,
+ * which have none outside, those of OpenGL ES (GLES2's point_line_tri_clip) and an outline's, whose
+ * hidden edges a clip at the viewport would move. */
+static float shape_reach(const struct pipe_rasterizer_state *rs, enum mesa_prim mode)
+{
+    const enum mesa_prim prim = u_reduced_prim(mode);
+    const float size = prim == MESA_PRIM_LINES     ? (float)width_pixels(rs->line_width)
+                       : prim != MESA_PRIM_POINTS  ? 0.0f
+                       : rs->point_size_per_vertex ? POULSBACK_POINT_SIZE_MAX
+                                                   : rs->point_size;
+    return size > 1.0f && !rs->point_line_tri_clip ? size / 2.0f + 1.0f : 0.0f;
+}
+/* Whether the draw mask of the bound state grows with a viewport larger by REACH on every side, which
+ * is then the context's. */
+static bool shape_mask(struct poulsback_context *c, float reach)
+{
+    const struct pipe_viewport_state whole = c->viewport;
+    struct sgx535_rect cut, grown;
+    if (reach == 0.0f || c->wide.active)
+        return false;
+    poulsback_context_draw_mask(c, &cut);
+    for (unsigned a = 0; a < 2u; a++)
+        c->viewport.scale[a] += copysignf(reach, whole.scale[a]);
+    poulsback_context_draw_mask(c, &grown);
+    if (memcmp(&cut, &grown, sizeof(cut)))
+        return true;
+    c->viewport = whole;
+    return false;
+}
 /* gpu_draw. Under a viewport past the vertex range the hardware has a narrower one, whose clip band
  * is the whole viewport's inside the range, and the program that places the vertices for it
  * (docs/internals/mesa/draw-state.md#viewports-past-the-vertex-range). The vertices of a wide
- * window's narrowed or tiled draw are in the range already. */
+ * window's narrowed or tiled draw are in the range already. Wide points and lines have one whose
+ * band is the viewport itself, and a draw mask that holds what they have outside it
+ * (docs/internals/mesa/draw-state.md#wide-points-and-lines-at-the-viewports-edge). */
 static int range_draw(struct poulsback_context *c, const struct pipe_draw_info *info,
                       const struct poulsback_open_draw *open,
                       const struct pipe_draw_start_count_bias *draws, unsigned n, bool depth_copy)
 {
     struct state *vs = c->bound[VS];
-    if (!c->viewport_past || !vs->u.vs.gpu ||
+    if (!c->viewport_apart || !vs->u.vs.gpu ||
         (c->wide.active && (c->wide.narrowed || c->wide.replay)))
         return gpu_draw(c, info, open, draws, n, depth_copy);
-    struct pipe_viewport_state part = c->viewport;
+    const struct pipe_viewport_state whole = c->viewport;
+    const bool shapes = shape_mask(c, shape_reach(&c->bound[RASTER]->u.raster, info->mode));
+    if (!shapes && !c->viewport_past)
+        return gpu_draw(c, info, open, draws, n, depth_copy);
+    struct pipe_viewport_state part = whole;
     float words[4];
     for (unsigned a = 0; a < 2u; a++) {
-        const float t = c->viewport.translate[a], s = c->viewport.scale[a];
-        const float band = POULSBACK_CLIP_BAND * fabsf(s);
+        const float t = whole.translate[a], s = whole.scale[a];
+        /* A step of the vertex grid outside the edge: a line cut on a pixel's edge would lose its
+         * last pixel (docs/hardware/3d.md#ends-of-lines), and a centre on the edge is inside. */
+        const float band = shapes ? fabsf(s) + 1.0f / 16.0f : POULSBACK_CLIP_BAND * fabsf(s);
         const float low = MAX2(t - band, POULSBACK_VERTEX_LOW),
                     high = MIN2(t + band, POULSBACK_VERTEX_HIGH);
         part.translate[a] = (low + high) / 2.0f;
@@ -2630,26 +2670,37 @@ static int range_draw(struct poulsback_context *c, const struct pipe_draw_info *
     const unsigned at = poulsback_vertex_shader_inputs(vs->u.vs.gpu), vb_count = c->vb_count;
     const bool attribute =
         program.u.vs.gpu && poulsback_vertex_shader_inputs(program.u.vs.gpu) > at;
-    if (!program.u.vs.gpu || (attribute && vb_count == PB_VERTEX_BUFFERS))
-        return gpu_refused(c, "a viewport past the vertex range");
-    struct state elements;
-    if (attribute) {
-        elements = *ve;
-        elements.u.ve.element[at] = (struct pipe_vertex_element){
-            .vertex_buffer_index = vb_count, .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT};
-        elements.u.ve.components[at] = 4;
-        elements.u.ve.bytes[at] = sizeof(words);
-        elements.u.ve.count = at + 1u;
-        c->bound[ELEMENTS] = &elements;
-        c->vb[c->vb_count++] =
-            (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = words};
+    int drawn = -EOPNOTSUPP;
+    c->call_drawn = false;
+    if (!program.u.vs.gpu || (attribute && vb_count == PB_VERTEX_BUFFERS)) {
+        if (c->viewport_past)
+            drawn = gpu_refused(c, "a viewport past the vertex range");
+    } else {
+        struct state elements;
+        if (attribute) {
+            elements = *ve;
+            elements.u.ve.element[at] = (struct pipe_vertex_element){
+                .vertex_buffer_index = vb_count, .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT};
+            elements.u.ve.components[at] = 4;
+            elements.u.ve.bytes[at] = sizeof(words);
+            elements.u.ve.count = at + 1u;
+            c->bound[ELEMENTS] = &elements;
+            c->vb[c->vb_count++] =
+                (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = words};
+        }
+        c->bound[VS] = &program, c->sent_viewport = &part;
+        drawn = gpu_draw(c, info, open, draws, n, depth_copy);
+        c->bound[VS] = vs, c->sent_viewport = NULL;
+        if (attribute) {
+            c->bound[ELEMENTS] = ve;
+            c->vb[--c->vb_count] = (struct pipe_vertex_buffer){0};
+        }
     }
-    c->bound[VS] = &program, c->sent_viewport = &part;
-    const int drawn = gpu_draw(c, info, open, draws, n, depth_copy);
-    c->bound[VS] = vs, c->sent_viewport = NULL;
-    if (attribute) {
-        c->bound[ELEMENTS] = ve;
-        c->vb[--c->vb_count] = (struct pipe_vertex_buffer){0};
+    c->viewport = whole;
+    /* no such program: the viewport cuts the points and lines */
+    if (drawn == -EOPNOTSUPP && shapes && !c->viewport_past && !c->call_drawn && !c->error) {
+        c->refusal = NULL;
+        return gpu_draw(c, info, open, draws, n, depth_copy);
     }
     return drawn;
 }

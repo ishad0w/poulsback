@@ -124,12 +124,12 @@ Rasterizer flags:
 ### Vertex formats
 
 The program reads F32 and unpacks 8-, 16- and 32-bit UNORM, SNORM, SSCALED and
-USCALED elements, along with signed 16.16 FIXED elements. UNORM8 also supports
-BGRA.
+USCALED elements, half floats and signed 16.16 FIXED elements. UNORM8 also
+supports BGRA.
 
-Vertex buffers advertise only these formats. So st's u_vbuf converts half-float
-and double arrays to F32 (a [CPU route](index.md#cpu-routes)), and the packed
-10-bit and 10F/11F/11F vertex extensions are not exposed.
+Vertex buffers advertise only these formats. So st's u_vbuf converts double
+arrays to F32 (a [CPU route](index.md#cpu-routes)), and the packed 10-bit and
+10F/11F/11F vertex extensions are not exposed.
 
 Element limits:
 
@@ -968,7 +968,8 @@ Draw masks:
 
 - Scissor changes emit draw-mask objects before the affected draw.
 - Normal draws use the viewport intersected with the framebuffer and optional
-  scissor, including scissor-disabled subviewports.
+  scissor, including scissor-disabled subviewports. Wide points and lines reach
+  [past the viewport](#wide-points-and-lines-at-the-viewports-edge).
 - Bounds use the pipe target orientation; odd integer GL viewport dimensions
   retain their pixel edges.
 - Stencil initialization restores the whole-target mask.
@@ -983,6 +984,47 @@ Backend draws also accept a positive-Y FBO viewport and nondefault depth range,
 and a viewport extending past the target: the hardware has the whole viewport and
 the mask cuts it, unless it reaches [past the vertex range](#viewports-past-the-vertex-range).
 A viewport that misses the target refuses.
+
+### Wide points and lines at the viewport's edge
+
+OpenGL clips a point by its centre and a line by its centre line. The pixels that a wide one then has
+outside the viewport are drawn, and only the scissor and the target cut them. The hardware clips
+[a quarter of the viewport's size outside it](../../hardware/3d.md#geometry-and-raster-conventions), so
+the draw mask cannot simply leave the viewport out: it would show the points and the parts of lines
+that OpenGL removes. `range_draw` changes both for points and lines of more than one pixel:
+
+- The hardware gets a smaller viewport (`sent_viewport`) whose clip band is GL's viewport and 1/16
+  pixel, and the program that places the vertices for it, as
+  [past the vertex range](#viewports-past-the-vertex-range). With the sixteenth a line keeps its last
+  pixel, which an [end on the pixel's edge](../../hardware/3d.md#ends-of-lines) would lose, and a
+  centre on the viewport's edge stays. A line can have one column or row of pixels more than GL's
+  there.
+- The mask is the scissor's part of the viewport grown on every side by half the size and one pixel
+  (`shape_reach`; by half of 16 where the program writes the size). All that remains after the clip
+  lies in it. The stencil workaround, bands, loop budgets and the frame's use follow this mask.
+
+GL's viewport and its mask stay where they cost less or are right:
+
+- where the grown mask is the same: the viewport covers the target, or the scissor lies inside it;
+- in OpenGL ES 2.0 (`point_line_tri_clip`), which clips points and lines in depth alone and lets the
+  viewport cut their pixels;
+- for outlines of polygon mode LINE and POINT, whose pixels the viewport's edge still cuts: a clip at
+  the viewport would move their hidden edges ([limits](../../using/limits.md));
+- in a wide window, whose stage is placed by the viewport;
+- for a program without room for the four factors, or that does not link with them (its draw is then
+  prepared again, and its box and bias metrics count twice).
+
+A change between such a shape and a triangle under one viewport changes the mask: two mask objects.
+A triangle needs GL's own mask, as the hardware clips it a quarter of the size outside the viewport;
+an application that sorts its draws by kind pays the change once.
+Points and lines take at most four vertex instructions and four constants more. A triangle under a
+viewport that covers the target tests nothing for this (`viewport_apart`).
+
+Measured on GMA 500 and GMA 600: the hardware
+[removes a point by its centre](../../hardware/3d.md#geometry-and-raster-conventions) at the clip band,
+and lines of 9 pixels along a side of the viewport, over a side and over a corner have the pixels
+described here. `poulsback-viewport-range` compares the sent viewport, the factors and the mask with
+GL's.
 
 ### Viewports past the vertex range
 

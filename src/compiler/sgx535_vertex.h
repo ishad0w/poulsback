@@ -28,7 +28,7 @@
 #define SGX535_VERTEX_USUAL_INSTRUCTIONS 1023u
 #define SGX535_VERTEX_USUAL_CODE 2048u
 #define SGX535_VERTEX_TEMPS 64u
-/* What a link takes before its last two steps. A task has room for four instances of so many, for
+/* What a link takes before its last three steps. A task has room for four instances of so many, for
  * three of SGX535_VERTEX_TEMPS (docs/hardware/shaders.md#vertex-task-instances). */
 #define SGX535_VERTEX_USUAL_TEMPS 48u
 #define SGX535_VERTEX_ATTRIBUTES 128u /* PA registers */
@@ -38,7 +38,7 @@
 #define SGX535_VERTEX_OUTPUTS 51u
 /* bytes; the pipe prologue's limit */
 #define SGX535_VERTEX_LOCAL_MAX_STRIDE SGX535_USE_LOCAL_MAX_STRIDE
-/* mutable values share the TEMP domain and leave the last two steps' temporaries to the others */
+/* mutable values share the TEMP domain and leave the last three steps' temporaries to the others */
 #define SGX535_VERTEX_REGISTERS SGX535_VERTEX_USUAL_TEMPS
 
 enum sgx535_vertex_status {

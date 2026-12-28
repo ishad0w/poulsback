@@ -494,7 +494,8 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
     link_with : [libpoulsback, libmesa, libglapi, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
-    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_ws_render_stream,--wrap=poulsback_vertex_shader_narrowed'],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_ws_render_stream,--wrap=poulsback_vertex_shader_narrowed',
+                 '-Wl,--wrap=sgx535_vertex_nir_bias,--wrap=poulsback_vertex_shader_program_biased'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-viewport-range', poulsback_viewport_range_test, suite : 'poulsback')
@@ -599,6 +600,18 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-draw-price', poulsback_draw_price_test, suite : 'poulsback')
+
+  # Half-float vertex arrays through GL contexts on the published screen, under the driver's own
+  # extension override.
+  poulsback_half_floats_test = executable(
+    'poulsback-half-floats', ['test_half_floats.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-half-floats', poulsback_half_floats_test, suite : 'poulsback')
 
   # glBitmap through a GL context on the published screen (patches/bitmap-hold.patch and
   # patches/bitmap-no-memory.patch).

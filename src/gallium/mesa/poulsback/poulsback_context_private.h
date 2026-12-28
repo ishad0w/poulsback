@@ -266,7 +266,7 @@ int poulsback_context_objects_draw_prepare(struct poulsback_context *, bool sten
  * target. */
 bool poulsback_context_draw_mask_cut(const struct poulsback_context *, bool scissor);
 /* The bound state's draw mask (viewport and scissor inside the target, a band's rows when banded),
- * and its pixels. */
+ * and its pixels. For wide points and lines range_draw has grown the viewport. */
 void poulsback_context_draw_mask(const struct poulsback_context *, struct sgx535_rect *);
 uint64_t poulsback_context_draw_pixels(const struct poulsback_context *);
 int poulsback_context_full_clear_objects(struct poulsback_context *, const union pipe_color_union *,
@@ -873,6 +873,8 @@ struct poulsback_context {
     uint32_t fanout_writes;
     struct pipe_viewport_state viewport;
     bool viewport_past; /* its clip band leaves the vertex range (POULSBACK_VERTEX_LOW, _HIGH) */
+    /* range_draw may have to send another: VIEWPORT_PAST, or it leaves a part of the target out */
+    bool viewport_apart;
     const struct pipe_viewport_state *sent_viewport; /* range_draw's for the hardware, or NULL */
     struct pipe_scissor_state scissor;
     struct pipe_blend_color blend_color;

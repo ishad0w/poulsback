@@ -684,6 +684,18 @@ static void mark_ifs(nir_shader *s, bool per_pixel)
     }
 }
 
+/* Runs PASS and, once every pass of the round has found nothing in turn, returns: the shader is then
+ * what each of them has already seen. mark_ifs() is a change the count does not see: only
+ * nir_opt_peephole_select, right behind it, reads its mark. */
+#define ROUND_PASS(pass, ...)                                                                      \
+    do {                                                                                           \
+        bool changed = false;                                                                      \
+        NIR_PASS(changed, s, pass, ##__VA_ARGS__);                                                 \
+        idle = changed ? 0u : idle + 1u;                                                           \
+        if (idle == count)                                                                         \
+            return;                                                                                \
+    } while (0)
+
 static void optimize(nir_shader *s, bool preserve_loops)
 {
     static bool (*const passes[])(nir_shader *) = {
@@ -695,21 +707,19 @@ static void optimize(nir_shader *s, bool preserve_loops)
      * value. */
     const nir_opt_peephole_select_options flatten = {
         .limit = 16, .indirect_load_ok = true, .expensive_alu_ok = true, .discard_ok = true};
-    bool progress;
-    unsigned rounds = 0;
-    do {
-        progress = false;
-        for (unsigned k = 0; k < sizeof(passes) / sizeof(passes[0]); k++) {
-            if (preserve_loops && passes[k] == nir_opt_loop_unroll)
-                continue;
-            NIR_PASS(progress, s, passes[k]);
-        }
-        NIR_PASS(progress, s, nir_opt_if, 0);
+    /* loop_unroll comes last, so that it can be left out */
+    const unsigned listed = sizeof(passes) / sizeof(passes[0]) - (preserve_loops ? 1u : 0u),
+                   count = listed + 4u;
+    unsigned idle = 0;
+    for (unsigned rounds = 0; rounds < 64; rounds++) {
+        for (unsigned k = 0; k < listed; k++)
+            ROUND_PASS(passes[k]);
+        ROUND_PASS(nir_opt_if, 0);
         mark_ifs(s, true);
-        NIR_PASS(progress, s, nir_opt_peephole_select, &flatten);
-        NIR_PASS(progress, s, nir_lower_alu_to_scalar, NULL, NULL);
-        NIR_PASS(progress, s, nir_lower_phis_to_scalar, NULL, NULL);
-    } while (progress && ++rounds < 64);
+        ROUND_PASS(nir_opt_peephole_select, &flatten);
+        ROUND_PASS(nir_lower_alu_to_scalar, NULL, NULL);
+        ROUND_PASS(nir_lower_phis_to_scalar, NULL, NULL);
+    }
 }
 
 /* A per-pixel if that optimize() leaves holds a read or a jump. Its reads then run in every pixel,
@@ -1343,7 +1353,19 @@ static bool truncations(nir_builder *b, nir_alu_instr *alu, void *data)
     return true;
 }
 
-static nir_shader *lowered(const nir_shader *source, struct adapter *a)
+/* A shader and, while its forms are tried, what most of them begin with: FIRST, begun() of an adapter
+ * without a choice for it, and what that left in the adapter. */
+struct source {
+    const nir_shader *nir;
+    bool once;  /* no try follows */
+    bool again; /* one has */
+    nir_shader *first;
+    uint32_t *memory, memory_words; /* the memory is FIRST's */
+    bool fold_tables;
+};
+
+/* A copy of SOURCE lowered up to its first optimize(), or NULL without memory. */
+static nir_shader *begun(const nir_shader *source, struct adapter *a, bool *outer_guard)
 {
     nir_shader *s = nir_shader_clone(NULL, source);
     nir_lower_tex_options tex = {
@@ -1353,8 +1375,9 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
     s->options = a->keep_loops ? &keep_loops_options : &options;
     NIR_PASS(_, s, nir_lower_vars_to_ssa);
     nir_divergence_analysis(s);
-    bool preserve_loops =
+    const bool preserve_loops =
         a->outer_retry && find_outer_guard(&nir_shader_get_entrypoint(s)->body) != NULL;
+    *outer_guard = preserve_loops;
     /* Unrolling goes first: constant memory stays out of per-pixel loops, and an unrolled loop's
      * accesses need no trees. */
     NIR_PASS(_, s, nir_lower_continue_constructs);
@@ -1406,6 +1429,61 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
     NIR_PASS(_, s, nir_lower_load_const_to_scalar);
     unroll_one_body_loops(s);
     optimize(s, preserve_loops);
+    return s;
+}
+
+static bool has_loop(const nir_shader *source)
+{
+    nir_foreach_function_impl(impl, source) nir_foreach_block(block, impl)
+    {
+        if (enclosing_loop(&block->cf_node))
+            return true;
+    }
+    return false;
+}
+
+/* begun() of SOURCE, once for all the tries that no choice of the adapter A sets apart there: each
+ * takes a clone of its own. */
+static nir_shader *begun_once(struct source *source, struct adapter *a, bool *preserve_loops)
+{
+    struct sgx535_fs_nir *out = a->out;
+    const bool alike = !a->keep_loops && !a->outer_retry && !a->bounded_loops && !a->array_local &&
+                       !a->array_selects;
+    if (alike && source->first) {
+        *preserve_loops = false;
+        a->fold_tables = source->fold_tables;
+        out->memory_words = source->memory_words;
+        memcpy(out->memory, source->memory, source->memory_words * sizeof(*out->memory));
+        return nir_shader_clone(NULL, source->first);
+    }
+    nir_shader *s = begun(source->nir, a, preserve_loops);
+    /* what has neither a loop nor an indexed uniform left is seldom tried again: its second try
+     * would keep it */
+    if (alike && s && !a->failed && !source->once &&
+        (source->again || has_loop(s) || has_indexed_uniform(s))) {
+        nir_shader *first = nir_shader_clone(NULL, s);
+        uint32_t *memory =
+            first ? ralloc_memdup(first, out->memory, out->memory_words * sizeof(*out->memory))
+                  : NULL;
+        if (memory) {
+            source->first = first;
+            source->memory = memory;
+            source->memory_words = out->memory_words;
+            source->fold_tables = a->fold_tables;
+        } else {
+            ralloc_free(first);
+        }
+    }
+    source->again |= alike;
+    return s;
+}
+
+static nir_shader *lowered(struct source *source, struct adapter *a)
+{
+    bool preserve_loops;
+    nir_shader *s = begun_once(source, a, &preserve_loops);
+    if (!s || a->failed)
+        return s;
     if (a->code_motion) {
         NIR_PASS(_, s, nir_opt_gcm, true);
         optimize(s, preserve_loops);
@@ -2632,7 +2710,7 @@ static void split_pairs(struct sgx535_fs_nir *out, const bool *centroid)
     }
 }
 
-static enum sgx535_fs_status adapt(const nir_shader *source, struct sgx535_fs_nir *out,
+static enum sgx535_fs_status adapt(struct source *source, struct sgx535_fs_nir *out,
                                    unsigned selects, uint32_t budget)
 {
     struct adapter a = {.out = out,
@@ -2785,7 +2863,7 @@ static bool leaves_room(struct sgx535_fs_nir *ir, uint32_t reserved)
 
 /* SOURCE adapted under SELECTS into a program of its own, which the caller frees. NULL without
  * memory for it, and STATUS is no success then. */
-static struct sgx535_fs_nir *form(const nir_shader *source, unsigned selects,
+static struct sgx535_fs_nir *form(struct source *source, unsigned selects,
                                   enum sgx535_fs_status *status)
 {
     struct sgx535_fs_nir *ir = malloc(sizeof(*ir));
@@ -2809,7 +2887,7 @@ static bool straight_pays(uint32_t straight, const struct sgx535_fs_nir *loops, 
  * flow is left and it compiles. Beside a program whose loops compile it is taken when it needs no
  * spill and pays (straight_pays). No loop cap stops it, so its draws charge the whole program for
  * each pixel (docs/internals/compiler/fragment.md#unrolling-a-per-pixel-loop). */
-static enum sgx535_fs_status bounded_choice(const nir_shader *source, unsigned *selects,
+static enum sgx535_fs_status bounded_choice(struct source *source, unsigned *selects,
                                             struct sgx535_fs_nir *out, enum sgx535_fs_status status)
 {
     /* The unrolled form of a read takes every sampler's form, per-pixel flow the unit's own alone;
@@ -2896,7 +2974,7 @@ static bool register_integers(const struct sgx535_fs_nir *ir)
  * do not do; where they make the program too long, the form without stays, which the backend refuses
  * but may take with a draw's values (sgx535_fs_nir_fold). SPILLED: the trials' temporaries and
  * literals (trial). RESERVED words more stay free for a draw's texture forms. */
-static enum sgx535_fs_status spill(const nir_shader *source, unsigned selects, bool spilled,
+static enum sgx535_fs_status spill(struct source *source, unsigned selects, bool spilled,
                                    uint32_t reserved, struct sgx535_fs_nir *out)
 {
     const uint32_t room = SGX535_FS_BODY_CONSTANTS - MIN2(reserved, SGX535_FS_BODY_CONSTANTS);
@@ -2962,9 +3040,9 @@ static bool array_written_in_loop(const nir_shader *source, bool *all)
 /* The same source with the arrays that LOCAL says in scratch replaces OUT when only it compiles or
  * a round of its loops costs less
  * (docs/internals/compiler/fragment.md#arrays-in-scratch-memory). */
-static enum sgx535_fs_status scratch_choice(const nir_shader *source, unsigned selects,
-                                            unsigned local, uint32_t reserved,
-                                            struct sgx535_fs_nir *out, enum sgx535_fs_status status)
+static enum sgx535_fs_status scratch_choice(struct source *source, unsigned selects, unsigned local,
+                                            uint32_t reserved, struct sgx535_fs_nir *out,
+                                            enum sgx535_fs_status status)
 {
     struct outcome trees, memory;
     enum sgx535_fs_status other;
@@ -2985,7 +3063,7 @@ static enum sgx535_fs_status scratch_choice(const nir_shader *source, unsigned s
 enum retry_accept { RETRY_COMPILES, RETRY_ARRAYS_FIT, RETRY_GUARD_TRIES };
 /* Adapts again under SELECTS; OUT and STATUS change only when ACCEPT holds: it adapts, its arrays
  * also fit, or the backend also compiles the guard. */
-static bool retry(const nir_shader *source, unsigned selects, enum retry_accept accept,
+static bool retry(struct source *source, unsigned selects, enum retry_accept accept,
                   struct sgx535_fs_nir *out, enum sgx535_fs_status *status)
 {
     enum sgx535_fs_status got;
@@ -3005,7 +3083,7 @@ static bool retry(const nir_shader *source, unsigned selects, enum retry_accept 
 /* The program under OTHER in place of SELECTS, with the uniform dwords moved that do not fit beside
  * its other words: OUT, SELECTS and STATUS change only when it compiles and takes fewer SA words
  * where RESERVED are wanted, or OUT does not compile. */
-static void roomier(const nir_shader *source, unsigned other, unsigned *selects, uint32_t reserved,
+static void roomier(struct source *source, unsigned other, unsigned *selects, uint32_t reserved,
                     struct sgx535_fs_nir *out, enum sgx535_fs_status *status)
 {
     enum sgx535_fs_status got;
@@ -3022,20 +3100,10 @@ static void roomier(const nir_shader *source, unsigned other, unsigned *selects,
     free(again);
 }
 
-static bool has_loop(const nir_shader *source)
-{
-    nir_foreach_function_impl(impl, source) nir_foreach_block(block, impl)
-    {
-        if (enclosing_loop(&block->cf_node))
-            return true;
-    }
-    return false;
-}
-
 /* The program in the first form that adapts, *CHOSEN its lowerings; the selects of indexed uniforms
  * that a fetch cannot serve only where ARRAYS allows them, PIXEL_FETCH only where it does not,
  * OUTER_GUARD only with GUARD. SPILLED and RESERVED as in spill(). */
-static enum sgx535_fs_status first_form(const nir_shader *source, bool arrays, bool guard,
+static enum sgx535_fs_status first_form(struct source *source, bool arrays, bool guard,
                                         bool spilled, uint32_t reserved, unsigned *chosen,
                                         struct sgx535_fs_nir *out)
 {
@@ -3065,7 +3133,7 @@ static enum sgx535_fs_status first_form(const nir_shader *source, bool arrays, b
         !strcmp(out->reason, "indexed uniform in a branch condition") &&
         retry(source, first | CODE_MOTION, RETRY_COMPILES, out, &status))
         selects = first | CODE_MOTION;
-    if (has_indirect_array(source) && arrays_exhausted(out, status) &&
+    if (has_indirect_array(source->nir) && arrays_exhausted(out, status) &&
         retry(source, selects | ARRAY_SELECTS, RETRY_ARRAYS_FIT, out, &status))
         selects |= ARRAY_SELECTS;
     /* A program the ordinary lowering takes, with flattened reads, keeps that form. */
@@ -3113,7 +3181,7 @@ static bool fetches_pay(const struct sgx535_fs_nir *out, bool spilled,
  * loop unrolled, when it compiles so. One with per-pixel loops that compiles takes them where they
  * cost less. Both are tried without a search for spills first, as that search is a compile for each
  * value it moves. */
-static enum sgx535_fs_status fetch_choice(const nir_shader *source, bool guard, unsigned *selects,
+static enum sgx535_fs_status fetch_choice(struct source *source, bool guard, unsigned *selects,
                                           uint32_t reserved, struct sgx535_fs_nir *out,
                                           enum sgx535_fs_status status)
 {
@@ -3139,18 +3207,19 @@ static enum sgx535_fs_status fetch_choice(const nir_shader *source, bool guard, 
     return status;
 }
 
-static enum sgx535_fs_status from_nir(const nir_shader *source, bool guard, uint32_t reserved,
+static enum sgx535_fs_status from_nir(const nir_shader *nir, bool guard, uint32_t reserved,
                                       struct sgx535_fs_nir *out)
 {
     enum sgx535_fs_status status;
     unsigned selects;
-    if (!source || !out || source->info.stage != MESA_SHADER_FRAGMENT)
+    if (!nir || !out || nir->info.stage != MESA_SHADER_FRAGMENT)
         return SGX535_FS_ERR_ARGUMENT;
+    struct source from = {.nir = nir}, *source = &from;
     status = first_form(source, true, guard, false, reserved, &selects, out);
     if (selects & (UNIFORM_SELECTS | INTEGER_SELECTS | FEW_SELECTS) ||
         (status != SGX535_FS_OK &&
          (!strncmp(out->reason, "indexed uniform", 15) ||
-          (strstr(out->reason, "per-pixel") && has_indexed_uniform(source)))))
+          (strstr(out->reason, "per-pixel") && has_indexed_uniform(nir)))))
         status = fetch_choice(source, guard, &selects, reserved, out, status);
     /* The other way round: integers read from the draw's copy at an index keep every dword that
      * lies among them and is read as another type, a structure's floats, in the registers. A
@@ -3159,12 +3228,12 @@ static enum sgx535_fs_status from_nir(const nir_shader *source, bool guard, uint
         out->cb_integers && !leaves_room(out, reserved))
         roomier(source, selects | INTEGER_SELECTS, &selects, reserved, out, &status);
     /* what an unrolled loop may have overrun, and no other form of its reads cured */
-    if (has_loop(source) && (status == SGX535_FS_OK ? !leaves_room(out, reserved)
-                                                    : !strcmp(out->reason, "instructions") ||
-                                                          !strcmp(out->reason, "phis")))
+    if (has_loop(nir) && (status == SGX535_FS_OK ? !leaves_room(out, reserved)
+                                                 : !strcmp(out->reason, "instructions") ||
+                                                       !strcmp(out->reason, "phis")))
         roomier(source, selects | KEEP_LOOPS, &selects, reserved, out, &status);
     bool all = false;
-    if (has_indirect_array(source) && array_written_in_loop(source, &all)) {
+    if (has_indirect_array(nir) && array_written_in_loop(nir, &all)) {
         status = scratch_choice(source, selects, ARRAY_LOCAL, reserved, out, status);
         if (all)
             status = scratch_choice(source, selects, ARRAY_LOCAL | ARRAY_LOCAL_ALL, reserved, out,
@@ -3173,6 +3242,7 @@ static enum sgx535_fs_status from_nir(const nir_shader *source, bool guard, uint
     out->folds_counts =
         selects & (PIXEL_FETCH | GUARDS_INTO_LOOPS) && per_pixel_flow(out) && !out->leaves_early;
     out->key.reserved = (uint8_t)MIN2(reserved, SGX535_FS_BODY_CONSTANTS);
+    ralloc_free(from.first);
     return status;
 }
 enum sgx535_fs_status sgx535_fs_from_nir_reserved(const nir_shader *source, uint32_t reserved,
@@ -3197,7 +3267,8 @@ uint32_t sgx535_fs_nir_fold_candidates(const nir_shader *source,
     if (!ir)
         return 0;
     /* a refusal leaves the IR up to its place */
-    (void)adapt(source, ir, SURVEY, UINT32_MAX);
+    struct source once = {.nir = source, .once = true};
+    (void)adapt(&once, ir, SURVEY, UINT32_MAX);
     /* No floats, which stand as inputs here: their conditions would take the places of a loop's
      * bound behind them, and every zero among them a variant of its own. */
     for (uint32_t k = 0; k < ir->count; ++k)

@@ -321,8 +321,8 @@ more, and it reads the same inputs and units. An array of a few elements often g
 takes more instructions than its selects. It costs more compiles, for these shaders alone: one, or
 two when the constant tables are tried as trees; up to four when the first program is refused or
 uses scratch, as the shorter one is then tried in scratch too. A refused one whose tables do not
-link fetched is compiled again for each later step, up to sixteen in all. Each is repeated when it
-runs out of registers or constants.
+link fetched is compiled again for the second to the fourth step, up to sixteen in all. Each is
+repeated when it runs out of registers or constants.
 
 An index outside its array is undefined in GLSL. It may read another element than the first program
 would: selects give the last element, a fetch the nearest.
@@ -426,7 +426,8 @@ Packed integer layouts cover normalized/scaled 8-, 16- and 32-bit components plu
 signed 16.16 FIXED. Dword integer conversion unpacks the two exact halfwords,
 scales the high half by 65536 and adds the low half before optional
 normalization. Its factors use local immediate temporaries; linking adds no SA
-labels. Pure integer attributes remain unsupported.
+labels. A half float takes one unpack (`UNPACK_F16`) for each component that the
+program reads, without arithmetic. Pure integer attributes remain unsupported.
 
 The link drops an instruction whose result nothing in the link reads, and the writes of a register
 that nothing in it reads: a loop hands every value on that code behind it reads
@@ -513,10 +514,10 @@ them. That draw is refused by name when it is drawn (the GLSL link succeeds).
 
 | Resource | Limit |
 | --- | --- |
-| Temporaries | 64 without spills (last-use allocation); more than 48 only by the [last two steps](#linking-and-scheduling) of a link |
-| Encoded USE instructions per link | 4096, the emit included: a 32 KiB code page, which the USE program counter's 12 bits keep a program inside. More than 2048 only by the [last step](#linking-and-scheduling) of a link |
+| Temporaries | 64 without spills (last-use allocation); more than 48 only by the [last three steps](#linking-and-scheduling) of a link |
+| Encoded USE instructions per link | 4096, the emit included: a 32 KiB code page, which the USE program counter's 12 bits keep a program inside. More than 2048 only by the [last two steps](#linking-and-scheduling) of a link |
 | A relative branch | -2048..2047 instructions: a longer one refuses its program |
-| IR instructions | 4095, counted before a link fuses or drops any; more than 1023 only in the [last program](#the-last-program) and the last step of a link |
+| IR instructions | 4095, counted before a link fuses or drops any; more than 1023 only in the [last program](#the-last-program) and the last two steps of a link |
 | Inputs | 32 logical vec4 inputs (128 PA words) |
 | SA | 128 SA words |
 | PDS DMA | eight DMA descriptors, each transferring 1–16 words |
@@ -544,7 +545,7 @@ read from the register itself, where it is not written before the reader. One th
 temporaries can be encoded again with each output's values computed just before the output, but not
 a program with branches, registers, scratch accesses or loads of four dwords.
 
-A link has four steps (`enum sgx535_vertex_step`). `poulsback_vertex.c` takes a later one only for
+A link has five steps (`enum sgx535_vertex_step`). `poulsback_vertex.c` takes a later one only for
 a layout that no program of the shader links by the ones before, so that arrays in scratch come
 before if-else trees that need it ([order of attempts](#scratch-arrays)):
 
@@ -557,6 +558,11 @@ before if-else trees that need it ([order of attempts](#scratch-arrays)):
    that computes the whole position before the whole normal (`vs-skin-position-first.vert`) and
    fixed-function lighting of both sides by many lights.
 4. The same past 1023 IR or 2048 USE instructions, up to the page (`vs-long.vert`).
+5. The same with a packed element's components unpacked anew ahead of each reader (`unpack_again`).
+   The other steps unpack each component once, first, and hold it to its last reader: sixteen
+   four-component elements that the position and then a colour read need 64 temporaries for that
+   alone. Unpacked anew, a component costs one instruction for each reader (three for SNORM) and no
+   temporary between them.
 
 A vertex task has [192 temporaries](../../hardware/shaders.md#vertex-task-instances) for its
 instances: four of 48 each, three of more than that. The words of a layout that links by an earlier
@@ -566,9 +572,14 @@ A draw can still change its program by them. Where the context first asks for a 
 or scaled coordinates and takes the plain one only when that does not link, the asked layout may
 link by a later step alone. The draw then runs it with up to 64 temporaries, though the plain layout
 links within 48. Both draw the same; the biased one saves the fragment program's work on the
-coordinates.
+coordinates. The fifth step is tried for the plain layout alone: neither for a biased or scaled one
+nor for one with [coordinates of their own](../mesa/resources.md#coordinates-of-their-own), in whose
+place the fragment program itself draws. Without a packed element it would repeat the fourth, so it
+is left out there.
 
-Failed attempts leave the caller's output untouched.
+Failed attempts leave the caller's output untouched. The shader remembers the last eight layouts
+that did not link, so draws that take turns with up to eight of them link nothing again
+(`vertex_refused_beside` in `test_blitter_fs.c`).
 
 ## PDS and task words
 
@@ -829,15 +840,33 @@ stages read the same values from the same words:
 
 The taps of a bilinear read are folded as they are read, so at most four tap
 results are live. A read whose expansion is past the program's limits (4095
-instructions, 128 SA words, the temporaries) is refused by name for its draw. One
-read of a 2048-sided trilinear chain fits, of RGBA8, sRGB, RGBA16F or depth, wrapped in
-USE or not; the trilinear sRGB one is 2352 instructions.
+instructions, 128 SA words, the temporaries) is refused by name for its draw; for the
+SA words only when moving uniforms out of them, below, does not help. One read of a
+2048-sided trilinear chain fits, of RGBA8, sRGB, RGBA16F or depth, wrapped in USE or
+not; the trilinear sRGB one is 2352 instructions.
 
 The new reads name `SGX535_VERTEX_STATE` constants (the fragment stage's
 constant kind and value), which the draw fills as the fragment stage fills that
 constant from the same capture. The first state words that the reads of a unit name take the place
 of the unit's `SGX535_VERTEX_TEXTURE` constants, which no read uses any more. A sampler without
 `expand` keeps the read above.
+
+The adapter does not know a texture's format, so it may have filled SA with uniforms, and an RGBA32F
+texture needs nine words more than its first three: a skinned vertex with lights and shadows that
+reads its bones from one. Such a program is expanded with uniforms read from the draw's copy, as
+those past SA are (`sgx535_vertex_nir_texture_spill`):
+
+- It takes one vec4 of CB0 after another until the constants fit, first the one that frees the most
+  words, then the one with the fewest reads, a read inside a loop counted four times.
+- Each block of code loads a vec4 once, six instructions and a move for each dword that it reads.
+- A uniform stays in SA if the position or an output copies it, or if an instruction that is the
+  same for the whole task reads it: a branch may depend on that value, and a load leaves the invalid
+  instances out.
+
+Only the plain layout of a draw comes to this, after all of its programs were refused by every step
+of the [link](#linking-and-scheduling), so no draw that links otherwise changes its program. A
+program whose constants fit does not come to it, and one whose expansion runs out of instructions on
+the way is refused there, since a further fetch only adds to the expansion.
 
 ### LOD cutoff for NEAREST_MIPMAP with LINEAR magnification
 

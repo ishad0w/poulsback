@@ -248,19 +248,14 @@ void poulsback_ws_render_sequence(struct poulsback_ws_render *r, uint64_t *addre
 
 static void one(unsigned count, unsigned vertices, bool constant, bool old_direct)
 {
-    static const enum pipe_format formats[] = {PIPE_FORMAT_R8_UNORM,
-                                               PIPE_FORMAT_R8_SNORM,
-                                               PIPE_FORMAT_R8G8B8_USCALED,
-                                               PIPE_FORMAT_R16_SNORM,
-                                               PIPE_FORMAT_R16G16B16_SSCALED,
-                                               PIPE_FORMAT_R16G16B16A16_UNORM,
-                                               PIPE_FORMAT_R32_FIXED,
-                                               PIPE_FORMAT_R32G32B32_SSCALED,
-                                               PIPE_FORMAT_R32G32B32A32_USCALED,
-                                               PIPE_FORMAT_R32_SNORM,
-                                               PIPE_FORMAT_R32G32_UNORM,
-                                               PIPE_FORMAT_B8G8R8A8_UNORM,
-                                               PIPE_FORMAT_R32G32B32A32_FLOAT};
+    static const enum pipe_format formats[] = {
+        PIPE_FORMAT_R8_UNORM,           PIPE_FORMAT_R8_SNORM,
+        PIPE_FORMAT_R8G8B8_USCALED,     PIPE_FORMAT_R16_SNORM,
+        PIPE_FORMAT_R16G16B16_FLOAT,    PIPE_FORMAT_R16G16B16_SSCALED,
+        PIPE_FORMAT_R16G16B16A16_UNORM, PIPE_FORMAT_R32_FIXED,
+        PIPE_FORMAT_R32G32B32_SSCALED,  PIPE_FORMAT_R32G32B32A32_USCALED,
+        PIPE_FORMAT_R32_SNORM,          PIPE_FORMAT_R32G32_UNORM,
+        PIPE_FORMAT_B8G8R8A8_UNORM,     PIPE_FORMAT_R32G32B32A32_FLOAT};
     struct poulsback_context c = {0};
     struct state ve = {.kind = ELEMENTS, .u.ve.count = count};
     struct buffer source[32] = {0};

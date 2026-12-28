@@ -16,9 +16,13 @@ spec = importlib.util.spec_from_file_location("poulsback_fs_pins_test", ROOT / "
 fs_pins = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fs_pins)
 
+# The stand-ins' answer to --checks.
+OWN_CHECKS = '[ "$1" = --checks ] && { echo "CHECKS: OK"; exit 0; }\n'
 # A stand-in fixture: exit 1 with a SHADER line for a shader that says "over", else 0, also for one it
 # refuses.
-FIXTURE = """#!/bin/sh
+FIXTURE = (
+    f"#!/bin/sh\n{OWN_CHECKS}"
+    + """\
 for last; do :; done
 if grep -q over "$last"; then echo "SHADER $last: 20 instructions, stated at most 16"; exit 1; fi
 if grep -q "invalid$" "$last"; then echo "SHADER $last: GLSL compile failed: 0:1"; exit 0; fi
@@ -26,6 +30,7 @@ if grep -q "unnamed$" "$last"; then echo "SHADER $last: REFUSED adapter: "; exit
 if grep -q "refuse$" "$last"; then echo "SHADER $last: REFUSED adapter: control flow"; exit 0; fi
 echo "SHADER $last: OK"
 """
+)
 
 
 class FsPinsTests(unittest.TestCase):
@@ -70,6 +75,7 @@ class FsPinsTests(unittest.TestCase):
             "vs-skin.vert": ["vertex-instructions-at-most"],
             "vs-skin-limit.vert": ["vertex-instructions-at-most"],
             "vs-lights-registers.vert": ["vertex-instructions-at-most"],
+            "vs-texture-fetched.vert": ["vertex-fetches-at-least"],
         }.items():
             with self.subTest(name=name):
                 self.assertEqual(fs_pins.statements(ROOT / "tests/compiler" / name)[0], stated)
@@ -84,14 +90,14 @@ class FsPinsTests(unittest.TestCase):
             "// reserved-constants 32\n",
             "b.frag": "// a number of at most 2, refused as phis\n",
             "c.frag": "// refused-as more than 10 varyings\n",
-            "d.vert": "// vertex-instructions-at-most 9\n",
+            "d.vert": "// vertex-instructions-at-most 9\n// vertex-fetches-at-least 1\n",
         }
         bad = [
             "instruction-at-most 1", "instructions-at-most: 1", "instructions-at-most",
             "instructions-at-most  1", "instructions-at-most\n// 1", "instructions-at-most 1,000",
             "instructions-at-most 1x", "Instructions-at-most 1", "instructions_at_most 1",
             "wait-at-most 1", "compare-marks 3", "compare-mark 3 5", "refused-as: phis",
-            "refuse-as phis", "vertex-instructions-at-most 1",
+            "refuse-as phis", "vertex-instructions-at-most 1", "vertex-fetches-at-least 1",
             "waits-at-most 1 waits-at-most 0", "reserved-constant 32", "reserve-constants 32",
             "reserved_constants 32", "reserved-constants: 32", "reserved-constants",
         ]  # fmt: skip
@@ -154,7 +160,8 @@ class FsPinsTests(unittest.TestCase):
         })  # fmt: skip
         binary = root / "fixture"
         binary.write_text(
-            '#!/bin/sh\n[ "$1" = --vertex ] || { echo "SHADER v: OK"; exit 0; }\necho "VERTEX $4: $*"\nexit 1\n'
+            f'#!/bin/sh\n{OWN_CHECKS}'
+            '[ "$1" = --vertex ] || { echo "SHADER v: OK"; exit 0; }\necho "VERTEX $4: $*"\nexit 1\n'
         )
         binary.chmod(0o755)
         pair = (
@@ -170,7 +177,8 @@ class FsPinsTests(unittest.TestCase):
         root = self.tree({})
         binary = root / "fixture"
         binary.write_text(
-            '#!/bin/sh\n[ "$1" = --vertex ] && { echo "VERTEX $4: OK"; exit 0; }\n'
+            f'#!/bin/sh\n{OWN_CHECKS}'
+            '[ "$1" = --vertex ] && { echo "VERTEX $4: OK"; exit 0; }\n'
             'echo "SHADER $4: DIFF round 1"\nexit 1\n'
         )
         binary.chmod(0o755)
@@ -180,6 +188,25 @@ class FsPinsTests(unittest.TestCase):
                      (".vert", ".frag"))  # fmt: skip
         self.assertEqual(pair, fs_pins.integer_pair(2))
         self.assertNotEqual(pair, fs_pins.integer_pair(1))
+
+    def test_the_fixtures_own_checks_run_once_for_the_whole_list(self):
+        root = self.tree({f"{name}.frag": "void main() {}\n" for name in "abc"})
+        binary, starts = root / "fixture", root / "starts"
+        body = (
+            f'echo "$1" >> {starts}\n[ "$1" = --checks ] || {{ echo "SHADER $4: OK"; exit 0; }}\n'
+        )
+        for last, hits in (
+            ('echo "CHECKS: OK"', {}),
+            ('echo "check_loop_exits: 2 loops" >&2\nexit 1',
+             {fs_pins.CHECKS: "exit 1: check_loop_exits: 2 loops"}),
+            ("exit 0", {fs_pins.CHECKS: "exit 0: no output"}),
+        ):  # fmt: skip
+            with self.subTest(last=last):
+                starts.write_text("")
+                binary.write_text(f"#!/bin/sh\n{body}{last}\n")
+                binary.chmod(0o755)
+                self.assertEqual(fs_pins.run(binary, root, root / "scratch", 2, integers=0), hits)
+                self.assertEqual(starts.read_text().split().count("--checks"), 1)
 
 
 if __name__ == "__main__":

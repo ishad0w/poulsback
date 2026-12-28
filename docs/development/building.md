@@ -1385,6 +1385,7 @@ the pinned Mesa contains that commit.
 | `es-shadow-precision.patch` | an ES shader with `GL_EXT_shadow_samplers` may set the default precision of `sampler2DShadow` and need not | no |
 | `integer-precision.patch` | reports the range of integers that a driver computes in floats | no |
 | `lit-zero-power.patch` | LIT and the specular term of the fixed function's lighting give 1 for 0 to the power of 0 | not-needed |
+| `es-half-float-vertex.patch` | `GL_OES_vertex_half_float` can be hidden without `GL_ARB_half_float_vertex` | no |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1524,7 +1525,7 @@ draw with client vertex arrays Mesa scans the indices for the vertices they name
 read as `min_index` and `max_index`. Poulsback scans them itself, because Mesa passes a wrong range of
 `glDrawRangeElements` on in the same members, so it sets the capability and Mesa's scan is left out.
 Feedback and selection, which Mesa draws on the CPU, still scan. So does Mesa's `u_vbuf` for client
-arrays of a vertex format that the driver lacks (half-float, double): it converts the vertices of one
+arrays of a vertex format that the driver lacks (double): it converts the vertices of one
 sub-draw at a time and scans each for its range.
 
 `ff-program-draw-buffers.patch` (`src/mesa/main/state.c`). The generated fragment program depends on
@@ -1618,6 +1619,14 @@ folds or joins it with other arithmetic, and takes the bound away again where it
 a constant other than 0; -1, of which Mesa first makes a negation, keeps it. Powers of GLSL and of
 the ARB instruction `POW` stay as they are. Fixture
 `poulsback-lit`.
+
+`es-half-float-vertex.patch` (`src/mesa/main/`: `consts_exts.h`, `extensions.c`,
+`extensions_table.h`, `varray.c`). Upstream has one enable for `GL_ARB_half_float_vertex`,
+`GL_NV_half_float` and `GL_OES_vertex_half_float`, so an extension override hides all three or none.
+The patch gives the ES name its own, on for every driver as before, and an ES 2 context takes the
+type by it. The versions of OpenGL and OpenGL ES still follow the shared one. Why this driver hides
+the name: [GL extension policy](../internals/mesa/index.md#gl-extension-policy). Fixture
+`poulsback-half-floats`.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

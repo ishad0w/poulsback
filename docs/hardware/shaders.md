@@ -223,6 +223,7 @@ first byte of the component in bits 17:16.
 | 1 | S8 |
 | 3 | U16 |
 | 4 | S16 |
+| 5 | F16 |
 
 Normalization by format:
 

@@ -928,6 +928,10 @@ instructions, not for two. Each texture also takes constants for its levels: fou
 side of 60 do not fit. Of one such texture eight reads fit under REPEAT and CLAMP_TO_EDGE and six
 under every wrap, fewer of RGBA32F and sRGB texels.
 
+Before a draw is refused for its constants, the vertex program reads uniforms from the draw's copy to
+make room for them ([expanded reads](../compiler/vertex.md#expanded-reads)). A lit, skinned mesh with
+four bones a vertex in an RGBA32F texture draws that way beside 110 dwords of uniforms.
+
 #### Program variants and state
 
 These key the shader's program variant (`struct sgx535_vertex_sampler`):
@@ -1421,7 +1425,8 @@ Limits:
 - a scaled variant needs a straight-line vertex program. When the variant's coordinates do not
   link with the bound vertex program (or a scale dword is past the bound constants), the program
   draws, decided before the draw counts anything; the variant stays refused for that vertex
-  program only;
+  program only. A vertex program that a draw makes for itself (a narrower viewport's, line
+  stipple's) goes without the variant and does not refuse it for the program it is made from;
 - when the fragment backend refuses the variant before anything of the call is drawn, the
   program draws the call and the grouping stays refused (that call's box and bias metrics
   count twice, once); after a drawn part the refusal is that operation's alone, so nothing

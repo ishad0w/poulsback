@@ -3,7 +3,8 @@
 # ruff: noqa: E402
 
 """gl-extensions.json: its hidden names are the driver's, and each name has a class. Which names a
-context lists is checked by the Gallium fixture poulsback-extensions."""
+context lists is checked by the Gallium fixtures poulsback-extensions and, for the names of
+OpenGL ES alone (es_hidden), poulsback-half-floats."""
 
 from collections import Counter
 import json
@@ -51,7 +52,10 @@ class GlExtensions(unittest.TestCase):
         self.assertTrue(all(token.startswith("-GL_") for token in tokens), tokens)
         names = [token[len("-GL_") :] for token in tokens]
         self.assertEqual(names, sorted(set(names)))
-        self.assertEqual(names, [n for n, c in POLICY["extensions"].items() if c == "hidden"])
+        desktop = [n for n, c in POLICY["extensions"].items() if c == "hidden"]
+        self.assertEqual(names, sorted([*desktop, *POLICY["es_hidden"]]))
+        self.assertFalse(set(POLICY["es_hidden"]) & set(POLICY["extensions"]))
+        self.assertTrue(all(POLICY["es_hidden"].values()))
 
     def test_every_name_has_a_known_class_and_every_note_a_name(self):
         names = POLICY["extensions"]
@@ -65,11 +69,11 @@ class GlExtensions(unittest.TestCase):
                 "reference": 65,
                 "mesa-always-on": 48,
                 "alias": 8,
-                "evidence": 12,
+                "evidence": 14,
                 "window-system": 1,
                 "robust-context": 3,
                 "egl-image": 2,
-                "hidden": 20,
+                "hidden": 18,
             },
         )
         self.assertLessEqual(set(POLICY["notes"]), set(names))

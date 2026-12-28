@@ -473,12 +473,15 @@ void poulsback_context_wide_states(struct poulsback_context *c)
         c->scissor = w->scissor;
         w->moved = false;
     }
+    bool inside = false; /* an edge of the viewport is */
     c->viewport_past = false;
     for (unsigned a = 0; a < 2u; a++) {
-        const float t = c->viewport.translate[a],
-                    band = POULSBACK_CLIP_BAND * fabsf(c->viewport.scale[a]);
+        const float t = c->viewport.translate[a], s = fabsf(c->viewport.scale[a]),
+                    band = POULSBACK_CLIP_BAND * s;
         c->viewport_past |= t - band < POULSBACK_VERTEX_LOW || t + band > POULSBACK_VERTEX_HIGH;
+        inside |= t - s > 0.0f || t + s < (float)(a ? c->fb.height : c->fb.width);
     }
+    c->viewport_apart = c->viewport_past || (inside && !w->active);
     c->state_serial++;
 }
 

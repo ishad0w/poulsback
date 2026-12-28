@@ -289,6 +289,16 @@ static void put_bits(float *f, uint32_t bits)
 {
     memcpy(f, &bits, sizeof(bits));
 }
+
+/* The F32 of a half: a NaN keeps its sign and payload. */
+static uint32_t half_reference(uint32_t h)
+{
+    const uint32_t sign = (h & 0x8000u) << 16, exponent = h >> 10 & 31u, mantissa = h & 1023u;
+    const float subnormal = (float)mantissa * 0x1p-24f;
+    if (!exponent)
+        return sign | bits_of(&subnormal);
+    return sign | (exponent == 31u ? 255u : exponent + 112u) << 23 | mantissa << 13;
+}
 static float *bank(struct machine *m, unsigned b)
 {
     return b == 0 ? m->r : b == 1 ? m->o : b == 2 ? m->pa : m->sa;
@@ -533,6 +543,9 @@ static void run(const struct sgx535_vertex_code *c, struct machine *m)
                 CHECK(!format || !scale);
                 d[dst] = format ? (float)(int8_t)(bits & 255u)
                                 : (float)(bits & 255u) / (scale ? 255.0f : 1.0f);
+            } else if (format == 5u) {
+                CHECK(!(lane & 1u) && !scale);
+                put_bits(d + dst, half_reference(bits & 0xffffu));
             } else {
                 CHECK((format == 3u || format == 4u) && !(lane & 1u) && (format != 4u || !scale));
                 d[dst] = format == 4u ? (float)(int16_t)(bits & 0xffffu)
@@ -590,13 +603,19 @@ static void run(const struct sgx535_vertex_code *c, struct machine *m)
             CHECK(!"opcode");
     }
 }
+static const float *source_word(const struct sgx535_vertex_source *s, const float *value,
+                                const struct machine *m)
+{
+    return (s->kind == SGX535_VERTEX_VALUE       ? value
+            : s->kind == SGX535_VERTEX_ATTRIBUTE ? m->pa
+            : s->kind == SGX535_VERTEX_REGISTER  ? m->reg
+                                                 : m->sa) +
+           s->index;
+}
 static float source(const struct sgx535_vertex_source *s, const float *value,
                     const struct machine *m)
 {
-    float v = s->kind == SGX535_VERTEX_VALUE       ? value[s->index]
-              : s->kind == SGX535_VERTEX_ATTRIBUTE ? m->pa[s->index]
-              : s->kind == SGX535_VERTEX_REGISTER  ? m->reg[s->index]
-                                                   : m->sa[s->index];
+    float v = *source_word(s, value, m);
     if (s->absolute)
         v = absolute(v);
     return s->negate ? -v : v;
@@ -622,6 +641,8 @@ static float cutoff_lod(float lod)
     d = twice - 1.0f;
     return signbit(d) || d == 0.0f ? -1.0f : lod;
 }
+/* The IR's results. A plain MOV and the stores copy bits: a float's way through the x87 registers
+ * sets the quiet bit of a signalling NaN, which an unpacked half may be. */
 static void evaluate(const struct sgx535_vertex_instruction *in, uint32_t count, struct machine *m)
 {
     static float value[SGX535_VERTEX_MAX_INSTRUCTIONS];
@@ -648,6 +669,8 @@ static void evaluate(const struct sgx535_vertex_instruction *in, uint32_t count,
             continue;
         case SGX535_VERTEX_MOV:
             v = a;
+            if (!in[i].source[0].absolute && !in[i].source[0].negate)
+                put_bits(&v, bits_of(source_word(&in[i].source[0], value, m)));
             break;
         case SGX535_VERTEX_MAD: {
             volatile float product = a * b;
@@ -673,6 +696,12 @@ static void evaluate(const struct sgx535_vertex_instruction *in, uint32_t count,
         case SGX535_VERTEX_SAMPLE_CUBE:
             put_bits(&v, m->texel_cube((bits_of(m->sa + in[i].target) >> 4) & 0x3fu, a, b, c,
                                        in[i].condition ? cutoff_lod(fourth) : fourth));
+            break;
+        case SGX535_VERTEX_UNPACK_F16:
+            CHECK(in[i].source[0].kind == SGX535_VERTEX_ATTRIBUTE);
+            put_bits(&v, half_reference(bits_of(m->pa + in[i].source[0].index) >>
+                                            (16u * in[i].condition) &
+                                        0xffffu));
             break;
         case SGX535_VERTEX_CLIP:
             m->planes |= 1u << in[i].target;
@@ -702,12 +731,10 @@ static void evaluate(const struct sgx535_vertex_instruction *in, uint32_t count,
                 v = unary(in[i].opcode - SGX535_VERTEX_RCP, a);
             break;
         }
-        if (in[i].output >= 0)
-            m->o[in[i].output] = v;
-        else if (in[i].reg)
-            m->reg[in[i].reg - 1u] = v;
-        else
-            value[i] = v;
+        put_bits(in[i].output >= 0 ? &m->o[in[i].output]
+                 : in[i].reg       ? &m->reg[in[i].reg - 1u]
+                                   : &value[i],
+                 bits_of(&v));
     }
 }
 
@@ -1684,7 +1711,7 @@ static void test_link_pressure(void)
         CHECK(!memcmp(m.o, model.o, sizeof(m.o)));
     }
 
-    /* More live terms than the usual temporaries: the last step alone has room, and only
+    /* More live terms than the usual temporaries: the last three steps alone have room, only
      * reordered. */
     p.count = primary_count;
     sum = first;
@@ -2275,10 +2302,10 @@ static void test_link(void)
         run(&c, &m);
         CHECK(m.o[0] == -1.0f && m.o[1] == (float)(127.0f * k8) && m.o[2] == 0.0f &&
               m.o[3] == 1.0f);
-        /* Refused: flags without PACKED, BGRA with 16 bits or a sign, no constants. */
+        /* Refused: flags without PACKED, BGRA bytes with a sign, no constants. */
         layout[0] = 4 | SGX535_VERTEX_SIGNED;
         CHECK(link(&p, layout, false, &c) == SGX535_VERTEX_INVALID);
-        layout[0] = 4 | SGX535_VERTEX_FIXED | SGX535_VERTEX_SIGNED;
+        layout[0] = 4 | SGX535_VERTEX_PACKED | SGX535_VERTEX_BGRA | SGX535_VERTEX_SIGNED;
         CHECK(link(&p, layout, false, &c) == SGX535_VERTEX_INVALID);
         layout[0] = 2 | SGX535_VERTEX_PACKED | SGX535_VERTEX_SIGNED;
         p.snorm8 = 0;
@@ -3774,6 +3801,265 @@ static void test_link_scaled(void)
     CHECK(link(&p, layout, false, &c) == SGX535_VERTEX_INVALID);
 }
 
+/* Halves through the link's words, at the first, the second and the last input: one unpack for each
+ * component that the program reads, no temporary, no SA word of its own. A program of all four
+ * components gets every half, one of some of them every 257th dword pair. */
+static void test_link_half(void)
+{
+    static const uint32_t inputs[] = {0, 1, SGX535_VERTEX_INPUTS - 1u}, masks[] = {15, 5, 10, 8};
+    static struct sgx535_vertex_code c;
+    uint8_t layout[SGX535_VERTEX_INPUTS];
+    memset(layout, 4, sizeof(layout));
+    for (unsigned k = 0; k < 3u * 4u * 4u; k++) {
+        const uint32_t input = inputs[k / 16u], mask = masks[k / 4u % 4u], lanes = k % 4u + 1u;
+        static struct sgx535_vertex_nir_program p;
+        struct sgx535_vertex_instruction reference[4];
+        p = (struct sgx535_vertex_nir_program){.has_position = true,
+                                               .input_count = input + 1u,
+                                               .constant_count = 3,
+                                               .zero = 1,
+                                               .one = 2};
+        p.input_components[input] = (uint8_t)mask;
+        layout[input] = (uint8_t)(SGX535_VERTEX_HALF | lanes);
+        for (unsigned i = 0; i < 4u; i++) {
+            const bool reads = mask >> i & 1u;
+            p.position[i] = (struct sgx535_vertex_source){SGX535_VERTEX_CONSTANT, 0, 0,
+                                                          (uint16_t)(i == 3u ? 2u : 1u)};
+            reference[i] = (struct sgx535_vertex_instruction){
+                .opcode = SGX535_VERTEX_MOV, .output = (int8_t)i, .source = {p.position[i]}};
+            if (reads)
+                p.position[i] = (struct sgx535_vertex_source){SGX535_VERTEX_ATTRIBUTE, 0, 0,
+                                                              (uint16_t)(4u * input + i)};
+            if (reads && i < lanes) {
+                reference[i].opcode = SGX535_VERTEX_UNPACK_F16;
+                reference[i].condition = i % 2u;
+                reference[i].source[0] = (struct sgx535_vertex_source){
+                    SGX535_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)(4u * input + i / 2u)};
+            }
+        }
+        CHECK(link(&p, layout, false, &c) == SGX535_VERTEX_OK);
+        CHECK(c.instruction_count == 5u && c.temps == 0);
+        for (uint32_t h = 0; h < 65536u; h += mask == 15u ? 4u : 4u * 257u) {
+            struct machine m = {.sa = {0.0f, 0.0f, 1.0f}};
+            put_bits(m.pa + 4u * input, h | (h + 1u) << 16);
+            put_bits(m.pa + 4u * input + 1u, (h + 2u) | (h + 3u) << 16);
+            struct machine model = m;
+            evaluate(reference, 4, &model);
+            run(&c, &m);
+            CHECK(!memcmp(m.o, model.o, 4u * sizeof(m.o[0])));
+            for (unsigned i = 0; i < lanes; i++)
+                CHECK(!(mask >> i & 1u) || bits_of(m.o + i) == half_reference(h + i));
+        }
+        layout[input] = 5u | SGX535_VERTEX_HALF;
+        CHECK(link(&p, layout, false, &c) == SGX535_VERTEX_INVALID);
+        layout[input] = 4;
+    }
+}
+
+/* COUNT elements of LAYOUT, four components each, summed for the position and again for the colour,
+ * with a BRANCH ahead whose target reads an element. All components are live between the two sums:
+ * one temporary each, more than there are from sixteen elements on. The result has the bits of the
+ * same program with F32 elements of the same values. Returns the first of the link's steps. */
+static unsigned unpack_pressure(unsigned count, unsigned layout, bool branch)
+{
+    static struct sgx535_vertex_nir_program p;
+    static struct sgx535_vertex_code c, plain, kept;
+    uint8_t packed[SGX535_VERTEX_INPUTS], floats[SGX535_VERTEX_INPUTS];
+    const struct sgx535_vertex_source zero = {SGX535_VERTEX_CONSTANT, 0, 0, 1},
+                                      one = {SGX535_VERTEX_CONSTANT, 0, 0, 2};
+    const float k16 = 1.0f / 32767.0f;
+    memset(packed, (int)(layout | 4u), sizeof(packed));
+    memset(floats, 4, sizeof(floats));
+    p = (struct sgx535_vertex_nir_program){.has_position = true,
+                                           .input_count = count,
+                                           .constant_count = 6,
+                                           .zero = 1,
+                                           .one = 2,
+                                           .snorm8 = 4,
+                                           .snorm16 = 5,
+                                           .output_count = 1};
+    for (unsigned i = 0; i < count; i++)
+        p.input_components[i] = 15;
+    if (branch) { /* register 0: component 4, or 1 where component 5 is not negative */
+        p.instruction[p.count++] = (struct sgx535_vertex_instruction){
+            .opcode = SGX535_VERTEX_MOV, .output = -1, .reg = 1, .source = {one}};
+        p.instruction[p.count++] = (struct sgx535_vertex_instruction){
+            .opcode = SGX535_VERTEX_TEST,
+            .output = -1,
+            .condition = SGX535_VERTEX_GE,
+            .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, 5}, zero}};
+        p.instruction[p.count++] =
+            (struct sgx535_vertex_instruction){.opcode = SGX535_VERTEX_BR,
+                                               .output = -1,
+                                               .condition = SGX535_VERTEX_IF_P0,
+                                               .target = 4};
+        p.instruction[p.count++] =
+            (struct sgx535_vertex_instruction){.opcode = SGX535_VERTEX_MOV,
+                                               .output = -1,
+                                               .reg = 1,
+                                               .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, 4}}};
+    }
+    for (unsigned o = 0; o < 8u; o++) {
+        struct sgx535_vertex_source sum =
+            branch ? (struct sgx535_vertex_source){SGX535_VERTEX_REGISTER, 0, 0, 0} : zero;
+        for (unsigned i = 0; i < count; i++) {
+            const struct sgx535_vertex_source v = {SGX535_VERTEX_ATTRIBUTE, 0, 0,
+                                                   (uint16_t)(4u * i + o % 4u)};
+            p.instruction[p.count] = (struct sgx535_vertex_instruction){
+                .opcode = SGX535_VERTEX_MAD, .output = -1, .source = {v, o < 4u ? one : v, sum}};
+            sum = (struct sgx535_vertex_source){SGX535_VERTEX_VALUE, 0, 0, (uint16_t)p.count++};
+        }
+        if (o < 4u)
+            p.position[o] = sum;
+        else
+            p.output[0].source[o - 4u] = sum;
+    }
+    p.output[0].location = color_tc.location;
+    p.output[0].written = 15;
+    CHECK(link(&p, floats, true, &plain) == SGX535_VERTEX_OK);
+    CHECK(link(&p, packed, true, &c) == SGX535_VERTEX_OK && c.temps <= SGX535_VERTEX_TEMPS);
+    for (unsigned n = 0; n < 32u; n++) {
+        struct machine m = {.sa = {0.0f, 0.0f, 1.0f, 0.5f, 1.0f / 127.0f, k16}}, model = m;
+        for (unsigned i = 0; i < 4u * count; i += 2u) {
+            uint32_t half[2];
+            for (unsigned k = 0; k < 2u; k++) {
+                const uint32_t h = half[k] = ((i + k + n) * 2741u & 0x83ffu) | (8u + (i + k) % 9u)
+                                                                                   << 10;
+                if (layout == SGX535_VERTEX_HALF)
+                    put_bits(model.pa + i + k, half_reference(h));
+                else
+                    model.pa[i + k] = maximum((float)(int16_t)h * k16, -1.0f);
+            }
+            put_bits(m.pa + 4u * (i / 4u) + i % 4u / 2u, half[0] | half[1] << 16);
+        }
+        run(&plain, &model);
+        run(&c, &m);
+        CHECK(!memcmp(m.o, model.o, 8u * sizeof(m.o[0])));
+    }
+    unsigned step = 0;
+    while (step < SGX535_VERTEX_STEPS &&
+           sgx535_vertex_nir_link_step(&p, packed, &color_tc, 1, 0, NULL,
+                                       (enum sgx535_vertex_step)step, &kept) == SGX535_VERTEX_RANGE)
+        step++;
+    return step;
+}
+static void test_link_unpack_again(void)
+{
+    static const unsigned layouts[] = {
+        SGX535_VERTEX_HALF, SGX535_VERTEX_PACKED | SGX535_VERTEX_SHORT | SGX535_VERTEX_SIGNED};
+    for (unsigned k = 0; k < 2u; k++) {
+        CHECK(unpack_pressure(15, layouts[k], false) == SGX535_VERTEX_STEP_ALL_TEMPS);
+        CHECK(unpack_pressure(16, layouts[k], false) == SGX535_VERTEX_STEP_UNPACK);
+        CHECK(unpack_pressure(16, layouts[k], true) == SGX535_VERTEX_STEP_UNPACK);
+    }
+}
+
+/* STEP_UNPACK's words against those of STEP_LONG, which unpacks each component once: every
+ * output of random programs over random layouts, bit for bit. Sources repeat a value read before in
+ * the instruction, all with modifiers of their own; outputs read elements directly; the programs
+ * leave components and whole values unread. In the last ten, most past the usual code, each
+ * instruction reads the value before it. */
+static void test_link_unpack_random(void)
+{
+    static const uint8_t layouts[] = {
+        0,
+        SGX535_VERTEX_HALF,
+        SGX535_VERTEX_FIXED,
+        SGX535_VERTEX_WORD32,
+        SGX535_VERTEX_PACKED,
+        SGX535_VERTEX_PACKED | SGX535_VERTEX_BGRA,
+        SGX535_VERTEX_PACKED | SGX535_VERTEX_SIGNED,
+        SGX535_VERTEX_PACKED | SGX535_VERTEX_SHORT,
+        SGX535_VERTEX_PACKED | SGX535_VERTEX_SHORT | SGX535_VERTEX_SIGNED,
+        SGX535_VERTEX_PACKED | SGX535_VERTEX_SHORT | SGX535_VERTEX_SIGNED | SGX535_VERTEX_RAW};
+    static struct sgx535_vertex_nir_program p;
+    static struct sgx535_vertex_code once, anew;
+    static int values[SGX535_VERTEX_MAX_INSTRUCTIONS];
+    const uint32_t saved = rng_state;
+    unsigned compared = 0, past = 0;
+    rng_state = 0x2545f491u;
+    for (unsigned trial = 0; trial < 1000; trial++) {
+        const bool large = trial >= 990;
+        const uint32_t body = large ? 2300u : 1u + rnd(40);
+        uint8_t packed[SGX535_VERTEX_INPUTS];
+        uint32_t defined = 0;
+        memset(packed, 4, sizeof(packed));
+        p = (struct sgx535_vertex_nir_program){.has_position = true,
+                                               .input_count = 1u + rnd(6),
+                                               .constant_count = 6,
+                                               .zero = 1,
+                                               .one = 2,
+                                               .snorm8 = 4,
+                                               .snorm16 = 5};
+        for (unsigned i = 0; i < p.input_count; i++) {
+            packed[i] = (uint8_t)(layouts[rnd(sizeof(layouts))] | (1u + rnd(4)));
+            p.input_components[i] = 15;
+        }
+        for (uint32_t i = 0; i < body + 8u; i++) {
+            struct sgx535_vertex_instruction *x = &p.instruction[p.count];
+            struct sgx535_vertex_source *s = x->source;
+            unsigned read = 1;
+            if (i >= body)
+                s = i < body + 4u ? &p.position[i - body] : &p.output[0].source[i - body - 4u];
+            else {
+                x->opcode =
+                    (uint8_t)(large ? SGX535_VERTEX_MAD + rnd(3) : rnd(SGX535_VERTEX_FRC + 1u));
+                x->output = -1;
+                read = x->opcode == SGX535_VERTEX_MAD                                     ? 3u
+                       : x->opcode == SGX535_VERTEX_MOV                                   ? 1u
+                       : x->opcode <= SGX535_VERTEX_MAX || x->opcode == SGX535_VERTEX_FRC ? 2u
+                                                                                          : 1u;
+            }
+            for (unsigned k = 0; k < read; k++) {
+                s[k] = random_source(defined < 8u ? defined : 8u,
+                                     values + (defined < 8u ? 0u : defined - 8u),
+                                     i >= body || x->opcode != SGX535_VERTEX_MOV);
+                if (s[k].kind == SGX535_VERTEX_CONSTANT)
+                    s[k].index = (uint16_t)(large ? 3u + rnd(3) : rnd(6)); /* no factor of 0 */
+                else if (s[k].kind == SGX535_VERTEX_ATTRIBUTE)
+                    s[k].index = (uint16_t)rnd(4u * p.input_count);
+                if (k && rnd(3) == 0) {
+                    const struct sgx535_vertex_source *before = &s[rnd(k)];
+                    s[k].kind = before->kind;
+                    s[k].index = before->index;
+                }
+            }
+            if (large && defined && i < body) {
+                s[0].kind = SGX535_VERTEX_VALUE;
+                s[0].index = (uint16_t)values[defined - 1u];
+            }
+            if (i < body)
+                values[defined++] = (int)p.count++;
+        }
+        p.output_count = 1;
+        p.output[0].location = color_tc.location;
+        p.output[0].written = 15;
+        CHECK(sgx535_vertex_nir_link_step(&p, packed, &color_tc, 1, 0, NULL,
+                                          SGX535_VERTEX_STEP_LONG, &once) == SGX535_VERTEX_OK);
+        CHECK(sgx535_vertex_nir_link_step(&p, packed, &color_tc, 1, 0, NULL,
+                                          SGX535_VERTEX_STEP_UNPACK, &anew) == SGX535_VERTEX_OK);
+        past += once.instruction_count > SGX535_VERTEX_USUAL_CODE;
+        for (unsigned n = 0; n < 4u; n++) {
+            struct machine m = {.sa = {0.0f, 0.0f, 1.0f, 0.5f, 1.0f / 127.0f, 1.0f / 32767.0f}};
+            for (unsigned r = 0; r < 4u * p.input_count; r++)
+                if (packed[r / 4u] & SGX535_VERTEX_PACKED)
+                    put_bits(m.pa + r, rnd(1u << 16) << 16 | rnd(1u << 16));
+                else
+                    m.pa[r] = (float)((int)rnd(2001) - 1000) / 256.0f;
+            struct machine model = m;
+            run(&once, &model);
+            run(&anew, &m);
+            for (unsigned o = 0; o < 8u; o++) {
+                CHECK(!memcmp(&m.o[o], &model.o[o], sizeof(m.o[0])) ||
+                      (m.o[o] != m.o[o] && model.o[o] != model.o[o]));
+                compared += m.o[o] == m.o[o];
+            }
+        }
+    }
+    CHECK(compared > 16000u && past >= 5u); /* half are numbers, and half of the last are long */
+    rng_state = saved;
+}
+
 static void test_link_fixed(void)
 {
     static struct sgx535_vertex_nir_program p = {
@@ -3840,8 +4126,6 @@ static void test_link_fixed(void)
     run(&c, &m);
     CHECK(m.o[0] == -2.5f && m.o[1] == -4.0f && m.o[2] == 0.0f && m.o[3] == 1.0f);
 
-    layout[1] = 2u | SGX535_VERTEX_FIXED | SGX535_VERTEX_SIGNED;
-    CHECK(link(&p, layout, false, &c) == SGX535_VERTEX_INVALID);
     const struct sgx535_vertex_instruction invalid = {
         .opcode = SGX535_VERTEX_UNPACK_OP(SGX535_VERTEX_S16_16, 1u),
         .output = 0,
@@ -4339,7 +4623,7 @@ static struct machine sample_machine(void)
     return m;
 }
 #define SPA(n) {SGX535_VERTEX_ATTRIBUTE, 0, 0, n}
-#define SSA(n) {SGX535_VERTEX_CONSTANT, 0, 0, n}
+#define SSA(n) {SGX535_VERTEX_CONSTANT, 0, 0, (uint16_t)(n)}
 #define SV(n) {SGX535_VERTEX_VALUE, 0, 0, n}
 #define BYTE_OF(texel, lane)                                                                       \
     SGX535_VERTEX_UNPACK_OP(SGX535_VERTEX_U8_UNORM, lane), .output = (texel)
@@ -6692,11 +6976,288 @@ static void test_expanded_plain(void)
     CHECK(sgx535_vertex_nir_texture(&p, forms, &x) == SGX535_VERTEX_UNSUPPORTED);
 }
 
+/* A program with every SA register taken has none for an RGBA32F read's further planes: whole vec4s
+ * of CB0 are then read from the draw's copy, those read least outside loops, in each block of code
+ * anew. Dwords that a task-uniform instruction reads or an output or the position copies stay. */
+static void test_expanded_spill(void)
+{
+    enum { FIRST = 11, LIMIT = FIRST, COPIED = 15, LOOPED = 19, PLACED = 23, REST = 27, END = 127 };
+    enum { MEMORY = 8, CB0 = 1 };
+    static struct sgx535_vertex_nir_program p, x;
+    static const uint32_t nop_end[2] = {SGX535_VERTEX_NOP_END_LOW, SGX535_VERTEX_NOP_END_HIGH};
+    static const struct sgx535_vertex_tc tc[3] = {
+        {32, 4, 0, 0, 0}, {33, 4, 0, 0, 0}, {34, 4, 0, 0, 0}};
+    struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS] = {{0}};
+    struct sgx535_sim sim = {.sample = grid_sample};
+    struct sgx535_vertex_code c;
+    uint32_t words[2u * SGX535_VERTEX_MAX_CODE], cb0[CB0 + 256 + 3], fetched = 0;
+    float number[4 + END - FIRST];
+    uint8_t full[SGX535_VERTEX_INPUTS];
+    memset(full, 4, sizeof(full));
+    grid = (__typeof__(grid)){.w = 4, .h = 2, .texel = SGX535_VERTEX_TEXEL_F32X4};
+    forms[SAMPLER_A] =
+        (struct sgx535_vertex_sampler){.texel = SGX535_VERTEX_TEXEL_F32X4, .expand = 1};
+    grid_program(&p, SGX535_VERTEX_SAMPLE);
+    p.memory_words = MEMORY;
+    p.constant_count = SGX535_VERTEX_CONSTANTS;
+    for (uint32_t k = FIRST; k < END; k++)
+        p.constant[k] = (struct sgx535_vertex_constant){SGX535_VERTEX_WORD, 4u + k - FIRST};
+    p.constant[END] = (struct sgx535_vertex_constant){SGX535_VERTEX_LITERAL, 0x3c010204u};
+    p.snorm8 = p.snorm16 = END;
+#define PUT(...)                                                                                   \
+    (p.instruction[p.count] = (struct sgx535_vertex_instruction){__VA_ARGS__}, (uint16_t)p.count++)
+#define REG(n) {SGX535_VERTEX_REGISTER, 0, 0, n}
+    /* two rounds of a loop that adds up four words; a branch over a block that reads the others;
+     * then all of those again. What the branches compare is computed from the uniforms. */
+    PUT(.opcode = SGX535_VERTEX_MOV, .output = -1, .source = {SSA(1)}, .reg = 1, .uniform = 1);
+    PUT(.opcode = SGX535_VERTEX_MOV, .output = -1, .source = {SSA(1)}, .reg = 2);
+    const uint16_t top = (uint16_t)p.count;
+    for (uint16_t k = LOOPED; k < PLACED; k++)
+        PUT(.opcode = SGX535_VERTEX_MAD, .output = -1, .source = {SSA(k), SPA(5), REG(1)},
+            .reg = 2);
+    PUT(.opcode = SGX535_VERTEX_MAD, .output = -1, .source = {REG(0), SSA(2), SSA(2)}, .reg = 1,
+        .uniform = 1);
+    const uint16_t rounds = PUT(.opcode = SGX535_VERTEX_MAD, .output = -1,
+                                .source = {SSA(LIMIT), SSA(2), SSA(1)}, .uniform = 1);
+    PUT(.opcode = SGX535_VERTEX_TEST, .output = -1, .source = {REG(0), SV(rounds)},
+        .condition = SGX535_VERTEX_LT, .uniform = 1);
+    PUT(.opcode = SGX535_VERTEX_BR, .output = -1, .condition = SGX535_VERTEX_IF_P0, .target = top,
+        .uniform = 1);
+    const uint16_t less = PUT(.opcode = SGX535_VERTEX_MAD, .output = -1,
+                              .source = {SSA(LIMIT + 1), SSA(2), SSA(1)}, .uniform = 1);
+    PUT(.opcode = SGX535_VERTEX_TEST, .output = -1, .source = {SV(less), SSA(2)},
+        .condition = SGX535_VERTEX_LT, .uniform = 1);
+    const uint16_t over = PUT(.opcode = SGX535_VERTEX_BR, .output = -1,
+                              .condition = SGX535_VERTEX_IF_P0, .uniform = 1);
+    for (uint16_t k = REST; k < END; k++)
+        PUT(.opcode = SGX535_VERTEX_MAD, .output = -1, .source = {SSA(k), SPA(5), REG(1)},
+            .reg = 2);
+    p.instruction[over].target = (uint16_t)p.count;
+    uint16_t sum = PUT(.opcode = SGX535_VERTEX_MOV, .output = -1, .source = {SSA(1)}), sums = sum;
+    for (uint16_t k = REST; k < END; k++) {
+        sum = PUT(.opcode = SGX535_VERTEX_MAD, .output = -1,
+                  .source = {SPA(5), {SGX535_VERTEX_CONSTANT, k & 1u, k >> 1 & 1u, k}, SV(sum)});
+        sums =
+            PUT(.opcode = SGX535_VERTEX_MAD, .output = -1, .source = {SV(sum), SSA(2), SV(sums)});
+    }
+    const uint16_t looped = PUT(.opcode = SGX535_VERTEX_MOV, .output = -1, .source = {REG(1)});
+    const uint16_t alike = PUT(.opcode = SGX535_VERTEX_MAD, .output = -1,
+                               .source = {SSA(LIMIT + 3), SSA(2), SSA(1)}, .uniform = 1);
+#undef PUT
+#undef REG
+    output(&p, 1, 33, 15, false);
+    output(&p, 2, 34, 15, false);
+    p.output[1].source[0] = (struct sgx535_vertex_source)SV(sum);
+    p.output[1].source[1] = (struct sgx535_vertex_source)SV(sums);
+    p.output[1].source[2] = (struct sgx535_vertex_source)SV(looped);
+    p.output[1].source[3] = (struct sgx535_vertex_source)SV(alike);
+    for (uint16_t k = 0; k < 4; k++)
+        p.output[2].source[k] = (struct sgx535_vertex_source)SSA(COPIED + k),
+        p.position[k] = (struct sgx535_vertex_source)SSA(PLACED + k);
+    p.input_count = 2;
+    /* the texture's words behind the uniforms, where fetched ones before them move them */
+    for (uint16_t k = 0, from = p.instruction[0].target; k < 3; k++) {
+        const uint16_t a = (uint16_t)(from + k), b = (uint16_t)(END - 3 + k);
+        const struct sgx535_vertex_constant word = p.constant[b];
+        p.constant[b] = p.constant[a], p.constant[a] = word;
+        for (uint32_t i = 0; i < p.count; i++)
+            for (unsigned n = 0; n < 3; n++)
+                if (p.instruction[i].source[n].kind == SGX535_VERTEX_CONSTANT &&
+                    p.instruction[i].source[n].index == b)
+                    p.instruction[i].source[n].index = a;
+    }
+    p.instruction[0].target = END - 3;
+
+    CHECK(sgx535_vertex_nir_texture(&p, forms, &x) == SGX535_VERTEX_UNSUPPORTED);
+    CHECK(sgx535_vertex_nir_texture_spill(&p, forms, &x) == SGX535_VERTEX_OK);
+    /* nine words and the mask: three vec4s, which each of the two blocks loads once */
+    for (uint32_t k = 0; k < x.count; k++) {
+        const uint8_t opcode = x.instruction[k].opcode;
+        fetched += opcode == SGX535_VERTEX_LOAD4;
+        /* no load for an instance that is not there */
+        CHECK((opcode != SGX535_VERTEX_LOAD4 && opcode != SGX535_VERTEX_LOAD_LANE) ||
+              !x.instruction[k].uniform);
+    }
+    CHECK(fetched == 6u && x.constant_count == SGX535_VERTEX_CONSTANTS + 10u - 12u);
+    CHECK(x.cb0_words == 4u + END - FIRST); /* the last vec4 is the first one taken */
+    CHECK(!memcmp(&x.constant[x.snorm8], &p.constant[END], sizeof(*x.constant)) &&
+          x.snorm16 == x.snorm8);
+    for (uint32_t k = FIRST; k < REST; k++) {
+        uint32_t at = 0;
+        while (at < x.constant_count && (x.constant[at].kind != SGX535_VERTEX_WORD ||
+                                         x.constant[at].value != p.constant[k].value))
+            at++;
+        CHECK(at < x.constant_count);
+    }
+    CHECK(sgx535_vertex_nir_link_forms(&x, full, tc, 3, 0, forms, &c) == SGX535_VERTEX_OK);
+    memcpy(words, c.words, 8u * c.instruction_count);
+    memcpy(words + 2u * (c.instruction_count - 1u), nop_end, sizeof(nop_end));
+
+    /* the copy: a dword ahead, the memory words, then CB0, whose dword W is NUMBER[W]: 2 W + 1,
+     * negative for every third W */
+    for (uint32_t k = 0; k < sizeof(cb0) / sizeof(*cb0); k++)
+        cb0[k] = 0x7fc0beefu;
+    for (uint32_t w = 4; w < 4u + END - FIRST; w++)
+        number[w] = (w % 3u ? 1.0f : -1.0f) * (float)(2u * w + 1u);
+    number[4] = 2.0f; /* the loop's rounds */
+    number[5] = 0.0f; /* less than 1: the block is skipped */
+    memcpy(&cb0[CB0 + MEMORY + 4], &number[4], sizeof(number) - 4u * sizeof(*number));
+    grid_constants(&x, sim.sa);
+    sim.sa[0] = 0x12345000u;
+    sim.memory = cb0, sim.memory_base = 0x12345000u;
+    sim.memory_words = sizeof(cb0) / sizeof(*cb0);
+    for (uint32_t k = 0; k < x.constant_count; k++)
+        if (x.constant[k].kind == SGX535_VERTEX_WORD)
+            sim.sa[k] = cb0[CB0 + MEMORY + x.constant[k].value];
+        else if (x.constant[k].kind == SGX535_VERTEX_CB0_MASK)
+            sim.sa[k] = 255u;
+    for (unsigned px = 0; px < 4; px++)
+        for (unsigned k = 0; k < 8; k++)
+            sim.pixel[px].pa[k] = bits_of(&(float){k < 4 ? grid_coords[0][px][k] : (float)px});
+    sim.sample_data = &sim;
+    sim.invalid[2] = true; /* an instance that no fetch reaches still takes the task's branches */
+    grid.reads = 0;
+    CHECK(sgx535_sim_run(&sim, words, c.instruction_count) && grid.reads == 12u);
+    for (unsigned px = 0; px < 4; px++) {
+        float want[16] = {0}, got[16];
+        if (sim.invalid[px])
+            continue;
+        for (unsigned k = 0; k < 4; k++) {
+            want[k] = number[4 + PLACED - FIRST + k];
+            want[4 + k] = gl_read(&forms[SAMPLER_A], grid_coords[0][px], k);
+            want[12 + k] = number[4 + COPIED - FIRST + k];
+        }
+        for (uint32_t k = REST; k < END; k++) {
+            const float read = number[4u + k - FIRST],
+                        word = k >> 1 & 1u ? __builtin_fabsf(read) : read;
+            want[8] += (k & 1u ? -word : word) * (float)px;
+            want[9] += want[8];
+        }
+        for (uint32_t k = LOOPED; k < PLACED; k++)
+            want[10] += 2.0f * number[4u + k - FIRST] * (float)px;
+        want[11] = number[7];
+        memcpy(got, sim.pixel[px].o, sizeof(got));
+        for (unsigned k = 0; k < 16; k++)
+            CHECK(got[k] == want[k]);
+    }
+    /* one plane fits: nothing to make room for */
+    forms[SAMPLER_A].texel = SGX535_VERTEX_TEXEL_F32;
+    CHECK(sgx535_vertex_nir_texture(&p, forms, &x) == SGX535_VERTEX_OK);
+    CHECK(sgx535_vertex_nir_texture_spill(&p, forms, &x) == SGX535_VERTEX_UNSUPPORTED);
+    forms[SAMPLER_A].texel = SGX535_VERTEX_TEXEL_F32X4;
+    /* past the instructions once the constants fit: no try with more fetched follows */
+    const uint32_t count = p.count;
+    while (p.count < SGX535_VERTEX_MAX_INSTRUCTIONS)
+        p.instruction[p.count++] = (struct sgx535_vertex_instruction){
+            .opcode = SGX535_VERTEX_MOV, .output = -1, .source = {SPA(0)}};
+    CHECK(sgx535_vertex_nir_texture_spill(&p, forms, &x) == SGX535_VERTEX_UNSUPPORTED);
+    CHECK(x.constant_count == SGX535_VERTEX_CONSTANTS + 10u - 12u);
+    p.count = count;
+    /* a program that has no uniform to give stays refused */
+    for (uint32_t k = 0; k < END; k++)
+        if (p.constant[k].kind == SGX535_VERTEX_WORD)
+            p.constant[k].kind = SGX535_VERTEX_INTEGER;
+    CHECK(sgx535_vertex_nir_texture_spill(&p, forms, &x) == SGX535_VERTEX_UNSUPPORTED);
+}
+
+/* The first thing without an SA register is not always a plane's word: it can be a literal of the read
+ * or the mask of the fetches that made room. Programs that leave none to twenty registers, with a
+ * read that mirrors a coordinate, which takes literals, and with one that does not: each that is
+ * refused for its constants fits with uniforms fetched. */
+static void test_expanded_last_register(void)
+{
+    static struct sgx535_vertex_nir_program p, x;
+    static struct sgx535_vertex_code c;
+    static const struct sgx535_vertex_tc tc[2] = {{32, 4, 0, 0, 0}, {33, 4, 0, 0, 0}};
+    uint8_t full[SGX535_VERTEX_INPUTS];
+    memset(full, 4, sizeof(full));
+    for (unsigned n = 0; n < 42u; n++) {
+        struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS] = {{0}};
+        const uint32_t count = SGX535_VERTEX_CONSTANTS - n / 2u;
+        forms[SAMPLER_A] =
+            (struct sgx535_vertex_sampler){.texel = SGX535_VERTEX_TEXEL_F32X4, .expand = 1};
+        if (n & 1u)
+            forms[SAMPLER_A].wrap[0] = SGX535_VERTEX_WRAP_MIRRORED;
+        grid_program(&p, SGX535_VERTEX_SAMPLE);
+        const uint32_t first = p.constant_count;
+        uint16_t sum = (uint16_t)p.count++;
+        p.instruction[sum] = (struct sgx535_vertex_instruction){
+            .opcode = SGX535_VERTEX_MOV, .output = -1, .source = {SSA(1)}};
+        for (uint32_t k = first; k < count; k++) {
+            p.constant[k] = (struct sgx535_vertex_constant){SGX535_VERTEX_WORD, k - first};
+            p.instruction[p.count] = (struct sgx535_vertex_instruction){
+                .opcode = SGX535_VERTEX_MAD, .output = -1, .source = {SSA(k), SPA(5), SV(sum)}};
+            sum = (uint16_t)p.count++;
+        }
+        p.constant_count = count;
+        output(&p, 1, 33, 15, false);
+        for (unsigned k = 0; k < 4; k++)
+            p.output[1].source[k] = (struct sgx535_vertex_source)SV(sum);
+        p.input_count = 2;
+        const bool fits = sgx535_vertex_nir_texture(&p, forms, &x) == SGX535_VERTEX_OK;
+        CHECK(fits == (n / 2u >= (n & 1u ? 12u : 9u)));
+        CHECK(sgx535_vertex_nir_texture_spill(&p, forms, &x) ==
+              (fits ? SGX535_VERTEX_UNSUPPORTED : SGX535_VERTEX_OK));
+        CHECK(fits || (x.cb0_words && sgx535_vertex_nir_link_forms(&x, full, tc, 2, 0, forms, &c) ==
+                                          SGX535_VERTEX_OK));
+    }
+}
+
+/* A read that is the same for all of a task's instances, coordinates and all, and after it uniforms
+ * that are fetched to make room for its words. The read's own instructions stay the task's; the
+ * fetches leave the invalid instances out, which have no address. */
+static void test_expanded_uniform_read(void)
+{
+    static struct sgx535_vertex_nir_program p, x;
+    static struct sgx535_vertex_code c;
+    static const struct sgx535_vertex_tc tc[2] = {{32, 4, 0, 0, 0}, {33, 4, 0, 0, 0}};
+    struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS] = {{0}};
+    uint8_t full[SGX535_VERTEX_INPUTS];
+    uint32_t fetches = 0, reads = 0;
+    memset(full, 4, sizeof(full));
+    forms[SAMPLER_A] =
+        (struct sgx535_vertex_sampler){.texel = SGX535_VERTEX_TEXEL_F32X4, .expand = 1};
+    grid_program(&p, SGX535_VERTEX_SAMPLE);
+    for (unsigned k = 0; k < 3u; k++)
+        p.instruction[0].source[k] = (struct sgx535_vertex_source)SSA(k & 1u);
+    for (uint32_t i = 0; i < p.count; i++)
+        p.instruction[i].uniform = 1;
+    uint16_t sum = (uint16_t)p.count++;
+    p.instruction[sum] = (struct sgx535_vertex_instruction){
+        .opcode = SGX535_VERTEX_MOV, .output = -1, .source = {SSA(1)}, .uniform = 1};
+    for (uint32_t k = p.constant_count, first = k; k < SGX535_VERTEX_CONSTANTS; k++) {
+        p.constant[k] = (struct sgx535_vertex_constant){SGX535_VERTEX_WORD, k - first};
+        p.instruction[p.count] = (struct sgx535_vertex_instruction){
+            .opcode = SGX535_VERTEX_MAD, .output = -1, .source = {SSA(k), SPA(5), SV(sum)}};
+        sum = (uint16_t)p.count++;
+    }
+    p.constant_count = SGX535_VERTEX_CONSTANTS;
+    output(&p, 1, 33, 15, false);
+    for (unsigned k = 0; k < 4; k++)
+        p.output[1].source[k] = (struct sgx535_vertex_source)SV(sum);
+    p.input_count = 2;
+    CHECK(sgx535_vertex_nir_texture_spill(&p, forms, &x) == SGX535_VERTEX_OK);
+    for (uint32_t k = 0; k < x.count; k++) {
+        const struct sgx535_vertex_instruction *in = &x.instruction[k];
+        const bool fetch =
+            in->opcode == SGX535_VERTEX_LOAD4 || in->opcode == SGX535_VERTEX_LOAD_LANE;
+        fetches += fetch;
+        reads += in->opcode == SGX535_VERTEX_SAMPLE;
+        CHECK(!fetch || !in->uniform);
+        CHECK(in->opcode != SGX535_VERTEX_SAMPLE || in->uniform);
+    }
+    CHECK(fetches && reads == 4u);
+    CHECK(sgx535_vertex_nir_link_forms(&x, full, tc, 2, 0, forms, &c) == SGX535_VERTEX_OK);
+}
+
 int main(void)
 {
     test_vertex_pds();
     test_secondary();
     test_link_scaled();
+    test_link_half();
+    test_link_unpack_again();
+    test_link_unpack_random();
     test_link_fixed();
     test_link_word32();
     test_words();
@@ -6764,6 +7325,9 @@ int main(void)
     test_link_texel_two();
     test_link_texel_refusals();
     test_expanded_plain();
+    test_expanded_spill();
+    test_expanded_last_register();
+    test_expanded_uniform_read();
     test_expanded_2d();
     test_expanded_3d();
     test_expanded_lod();
