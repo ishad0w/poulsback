@@ -205,8 +205,11 @@ static void color_ones(struct poulsback_fragment *f)
 {
     const struct reduction *whole = &f->reduction[0];
     const uint32_t own = color_products(&f->products, whole->color_uniform, whole->color_channels);
-    if (whole->color_bytes)
-        f->color_ones = own;
+    f->color_ones = own;
+    if (!whole->color_bytes)
+        f->color_ones = f->products.idle_ones &
+                        color_products(&f->products, whole->color_uniform,
+                                       whole->color_channels | (f->products.lit ? 0u : 15u));
     const uint32_t terms = f->products.terms;
     if (!terms && (whole->color_bytes || whole->color_uniform < 0))
         return;

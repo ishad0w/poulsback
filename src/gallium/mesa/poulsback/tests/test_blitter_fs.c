@@ -1488,6 +1488,35 @@ static void filled_matrix(void)
     compile_counts_end();
 }
 
+/* A colour that leaves 1.0 as the factor in a sum: x * 1.0 + y takes the instruction that x * u + y
+ * does, so its 1.0 asks for no program, and the fade compiles nothing after its first draw. */
+static void summed_ones(void)
+{
+    /* too large for the F16x2 matrix; the third column is the colour */
+    static const float matrix[12] = {40.0f, -2.0f, 3.0f, 5.0f, 30.0f, -2.0f,
+                                     0.0f,  0.0f,  0.0f, 0.5f, 0.25f, -0.125f};
+    struct poulsback_fragment *f = matrix_program(false);
+    unsigned worst = 0;
+    uint32_t length = 0;
+    uint64_t first[2], last[2];
+    for (unsigned k = 0; k < 32; k++) {
+        const float x = 1.0f - (float)k / 40.0f;
+        float m[12];
+        memcpy(m, matrix, sizeof(m));
+        m[6] = x, m[7] = k & 1u ? 1.0f : x, m[8] = k & 2u ? 1.0f : x;
+        const uint32_t n =
+            filled_matrix_draw(f, m, (const float[4]){1.0f, 1.0f, 1.0f, 1.0f}, &worst);
+        CHECK(!k || n == length);
+        length = n;
+        compile_counts(k ? last : first);
+    }
+    printf("a summed colour that leaves 1.0: %u compiles after the first draw, %u steps off\n",
+           (unsigned)(last[0] - first[0]), worst);
+    CHECK(worst <= 1 && last[0] == first[0]);
+    poulsback_fragment_destroy(f);
+    compile_counts_end();
+}
+
 /* A light that bytes cannot take, as one channel is above 1.0 or adds an ambient: in the F32
  * program each 1.0 alone saves its product. */
 static void lit_ones(void)
@@ -13764,6 +13793,7 @@ int main(void)
     lit_ones();
     wall_folds();
     filled_matrix();
+    summed_ones();
     rg8_swap();
     packed_col0_draws();
     byte_attribute_draws();

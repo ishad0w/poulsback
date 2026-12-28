@@ -5655,6 +5655,8 @@ static void find_products(const struct sgx535_fs_instruction *ir, uint32_t count
 {
     uint16_t factors[SGX535_FS_PRODUCT_UNIFORMS + 1u] = {0};
     bool summed[SGX535_FS_PRODUCT_UNIFORMS + 1u] = {false};
+    bool saves[SGX535_FS_PRODUCT_UNIFORMS + 1u] = {false};
+    bool fused[SGX535_FS_MAX_INSTRUCTIONS] = {false};    /* a sum's product, one FMAD with it */
     uint8_t kept = 0, place[SGX535_FS_MAX_INSTRUCTIONS]; /* of the factor's dword, in OUT */
     memset(out, 0, sizeof(*out));
     for (uint32_t i = 0; i < count; i++) {
@@ -5695,14 +5697,35 @@ static void find_products(const struct sgx535_fs_instruction *ir, uint32_t count
             summed[place[i]] |= in->op == SGX535_FS_MAD;
         }
         for (unsigned s = in->op == SGX535_FS_ADD ? 0 : 2; s < sgx535_fs_sources(in); s++)
-            if (in->src[s] < i && product[in->src[s]] && ir[in->src[s]].op == SGX535_FS_MUL)
+            if (in->src[s] < i && product[in->src[s]] && ir[in->src[s]].op == SGX535_FS_MUL) {
+                const uint16_t other = in->src[s ^ 1u];
                 summed[place[in->src[s]]] = true;
+                fused[in->src[s]] =
+                    in->op == SGX535_FS_ADD && other < i && ir[other].op != SGX535_FS_MUL;
+            }
         if (float_uniform(ir, i, addend))
             list_product(out, ir[addend].index);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const struct sgx535_fs_instruction *in = &ir[i];
+        const bool multiplies = in->op == SGX535_FS_MUL || in->op == SGX535_FS_MAD;
+        for (unsigned s = 0; multiplies && s < 2; s++)
+            out->lit |= in->src[s] < i && product[in->src[s]] && ir[in->src[s]].op != SGX535_FS_MUL;
+        if (!product[i] || !multiplies)
+            continue;
+        if (in->op == SGX535_FS_MUL) {
+            saves[place[i]] |= !fused[i];
+            continue;
+        }
+        /* two products that both go leave a sum, which bytes may take */
+        const struct sgx535_fs_instruction *sum = &ir[in->src[2]];
+        saves[place[i]] |= sum->op == SGX535_FS_MUL &&
+                           (product[in->src[2]] || product[sum->src[0]] || product[sum->src[1]]);
     }
     for (unsigned k = 0; k < out->count; k++)
         if (factors[k] < 2u || summed[k]) {
             out->terms |= (uint32_t)!factors[k] << kept;
+            out->idle_ones |= (uint32_t)!saves[k] << kept;
             out->dword[kept++] = out->dword[k];
         }
     out->count = kept;

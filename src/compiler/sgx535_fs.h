@@ -627,7 +627,8 @@ int32_t sgx535_fs_color_uniform(const struct sgx535_fs_instruction *, uint32_t c
  * component or the alpha: those whose bytes a byte form may take (key unorm). */
 uint16_t sgx535_fs_color_varyings(const struct sgx535_fs_instruction *, uint32_t count);
 /* The float uniform dwords whose +0.0 or 1.0 removes a product or a sum: dword[k] is bit k of keys
- * zero_uniforms and one_uniforms, and of TERMS where the dword is only added. That is exact where
+ * zero_uniforms and one_uniforms, of TERMS where the dword is only added, and of IDLE_ONES where its
+ * 1.0 leaves every instruction: x * 1.0 + y takes one as x * u + y does. That is exact where
  * each BOUNDED dword is at most 2^SGX535_FS_BOUND_LOG2, each of UNITS reads a
  * sgx535_fs_sampler_finite and the coordinates are finite
  * (docs/internals/compiler/fragment.md#products-with-uniforms-of-0-and-1). */
@@ -635,9 +636,10 @@ uint16_t sgx535_fs_color_varyings(const struct sgx535_fs_instruction *, uint32_t
 #define SGX535_FS_BOUND_LOG2 16
 struct sgx535_fs_products {
     uint16_t dword[SGX535_FS_PRODUCT_UNIFORMS], bounded[SGX535_FS_PRODUCT_UNIFORMS];
-    uint32_t terms;
+    uint32_t terms, idle_ones;
     uint16_t units;
     uint8_t count, bounded_count;
+    bool lit; /* a sum of them is a factor itself, as light: bytes may take it once each 1.0 goes */
 };
 void sgx535_fs_products(const struct sgx535_fs_instruction *, uint32_t count,
                         struct sgx535_fs_products *);

@@ -1798,7 +1798,7 @@ of its work](#work-on-uniforms). Each pair needs a body for every other part of 
 changes, as a texture's form: where more than four bodies take turns, they replace each other and
 compile again.
 
-1.0 counts for less in three places, which saves a pair:
+1.0 counts for less in four places, which saves a pair:
 
 - a uniform colour in [0, 1] that may enter in bytes takes one instruction whatever it holds, and
   fades pass 1.0. Only the channels that the colour reads are meant: a light colour whose fourth
@@ -1816,6 +1816,11 @@ compile again.
   products that are folded, as in texel x tint + glow x its colour while that one is 1.0 or 0: a
   tint of (1, 1, 0.75) stays whole there. Else, and where a channel of the colour is 0 and folded,
   the program computes in F32, where each 1.0 alone saves its product;
+- a uniform colour in [0, 1] whose 1.0 leaves every instruction, though bytes cannot take it: it is
+  only added, or the factor of a product that is one FMAD with its sum (`idle_ones` of
+  `sgx535_fs_products`). A column of video's matrix that leaves 1.0 then compiles nothing. The
+  uniforms beside it in its four dwords count too, but not where a sum of products is a factor
+  itself (`lit`): bytes may take that sum once each 1.0 is folded;
 - a matrix that the whole program computes in F16x2 needs its coefficients of 1.0.
 
 Each form looks for its uniform colour itself, as the fold of a light colour leaves the alpha as the
@@ -1826,7 +1831,7 @@ channels that the whole program reads too, since the compile may keep that one.
 
 How to check: `zero_uniform_products`, `wall_of_ones`, `random_products`, `colour_matrix_of_0_and_1`
 and `kernel_taps_of_0` in `test_sgx535_fs.c`, `colour_matrix_turns`, `uniform_colour_turns`,
-`wall_colours`, `lit_ones`, `wall_folds` and `filled_matrix` in `test_blitter_fs.c`.
+`wall_colours`, `lit_ones`, `wall_folds`, `filled_matrix` and `summed_ones` in `test_blitter_fs.c`.
 
 ### F16x2 colour matrix
 
