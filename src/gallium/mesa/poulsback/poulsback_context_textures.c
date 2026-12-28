@@ -1294,12 +1294,40 @@ static bool one_or_two_channels(enum pipe_format format)
            format == PIPE_FORMAT_L8_UNORM || format == PIPE_FORMAT_A8_UNORM ||
            format == PIPE_FORMAT_I8_UNORM || format == PIPE_FORMAT_L8A8_UNORM;
 }
+
+static bool npot(const struct pipe_resource *r)
+{
+    return r && ((r->width0 & (r->width0 - 1u)) || (r->height0 & (r->height0 - 1u)));
+}
+
+/* B's sampler, which has two filters, with one for both where its LOD clamps leave one: GL
+ * magnifies up to a LOD of 0, or of 0.5 under a LINEAR magnification beside NEAREST_MIPMAP_* (GL
+ * 4.6 8.14.1). The words have no fraction of a minimum LOD. A padded volume under a mip filter
+ * keeps both under a MAX_LOD: USE clamps its LOD, and only that form takes a shader's bias. */
+static void clamped_filter(struct poulsback_sampler_binding *b)
+{
+    struct pipe_sampler_state *s = &b->sampler;
+    const bool volume = b->target == PIPE_TEXTURE_3D &&
+                        s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE && b->resource &&
+                        (npot(b->resource) || b->resource->depth0 & (b->resource->depth0 - 1u));
+    const float most =
+        s->mag_img_filter == PIPE_TEX_FILTER_LINEAR && s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE
+            ? 0.5f
+            : 0.0f;
+    if (s->min_lod > most)
+        s->mag_img_filter = s->min_img_filter;
+    else if (s->max_lod <= most && !volume)
+        s->min_img_filter = s->mag_img_filter, s->min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
+}
+
 /* Whether the unit filters B LINEAR under WRAP on the coordinate as given, at level 0's own texels:
  * a 2D BGRA8 or BGRX8 view in the stride layout, not sRGB. LEVELS admits RECT, RGBA8, RGBX8 and
- * those of one or two 8-bit channels too. Its size into *WIDTH and *HEIGHT. */
+ * those of one or two 8-bit channels too. Of two filters the one that the LOD clamps leave counts
+ * (clamped_filter), as in the draw's capture. Its size into *WIDTH and *HEIGHT. */
 static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex_wrap wrap,
                         bool levels, uint32_t *width, uint32_t *height)
 {
+    struct poulsback_sampler_binding clamped;
     const struct pipe_sampler_state *s = &b->sampler;
     struct pipe_resource *r = b->resource;
     struct sgx535_texture_layout layout;
@@ -1313,9 +1341,14 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
          (!levels || (format != PIPE_FORMAT_R8G8B8A8_UNORM &&
                       format != PIPE_FORMAT_R8G8B8X8_UNORM && !one_or_two_channels(format)))) ||
         b->first_level || b->first_layer || b->last_layer ||
-        s->compare_mode != PIPE_TEX_COMPARE_NONE || s->unnormalized_coords ||
-        s->max_anisotropy > 1 || s->min_img_filter != PIPE_TEX_FILTER_LINEAR ||
-        s->mag_img_filter != PIPE_TEX_FILTER_LINEAR)
+        s->compare_mode != PIPE_TEX_COMPARE_NONE || s->unnormalized_coords || s->max_anisotropy > 1)
+        return false;
+    if (s->min_img_filter != s->mag_img_filter) {
+        clamped = *b;
+        clamped_filter(&clamped);
+        s = &clamped.sampler;
+    }
+    if (s->min_img_filter != PIPE_TEX_FILTER_LINEAR || s->mag_img_filter != PIPE_TEX_FILTER_LINEAR)
         return false;
     if (!poulsback_resource_texture(r, &layout)
             ? !levels || layout.type != SGX535_TEXTYPE_STRIDE ||
@@ -1324,11 +1357,6 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
         return false;
     *width = r->width0, *height = r->height0;
     return true;
-}
-
-static bool npot(const struct pipe_resource *r)
-{
-    return r && ((r->width0 & (r->width0 - 1u)) || (r->height0 & (r->height0 - 1u)));
 }
 
 bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
@@ -1441,26 +1469,6 @@ static int colour_texture(const struct poulsback_context *c, struct poulsback_te
         bilinear_form(&sampler, t, false);
     return laid_out ? laid_out_texture(cap, stage, b, mixed_filters, &layout, &sampler, t, refusal)
                     : image_texture(c, cap, r, &sampler, t, refusal);
-}
-
-/* B's sampler, which has two filters, with one for both where its LOD clamps leave one: GL
- * magnifies up to a LOD of 0, or of 0.5 under a LINEAR magnification beside NEAREST_MIPMAP_* (GL
- * 4.6 8.14.1). The words have no fraction of a minimum LOD. A padded volume under a mip filter
- * keeps both under a MAX_LOD: USE clamps its LOD, and only that form takes a shader's bias. */
-static void clamped_filter(struct poulsback_sampler_binding *b)
-{
-    struct pipe_sampler_state *s = &b->sampler;
-    const bool volume = b->target == PIPE_TEXTURE_3D &&
-                        s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE && b->resource &&
-                        (npot(b->resource) || b->resource->depth0 & (b->resource->depth0 - 1u));
-    const float most =
-        s->mag_img_filter == PIPE_TEX_FILTER_LINEAR && s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE
-            ? 0.5f
-            : 0.0f;
-    if (s->min_lod > most)
-        s->mag_img_filter = s->min_img_filter;
-    else if (s->max_lod <= most && !volume)
-        s->min_img_filter = s->mag_img_filter, s->min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
 }
 
 static int texture(struct poulsback_context *c, mesa_shader_stage stage,

@@ -1228,8 +1228,8 @@ at w - 1.
 #### Which units qualify
 
 A unit qualifies when its texture would take the apron copy above: a one-level NPOT BGRA8/BGRX8
-2D image, not sRGB, its rows the stride layout's, REPEAT on S and T, LINEAR filters
-(`poulsback_context_box_texture`).
+2D image, not sRGB, its rows the stride layout's, REPEAT on S and T, LINEAR filters or two filters of
+which the LOD clamps leave LINEAR (`poulsback_context_box_texture`).
 
 Such a unit is read instead as that image's stride CLAMP_TO_EDGE words, the PDS's own read with
 no USE, when the draw stays inside the box (`gpu_draw`'s `box_units`, per call of filled
@@ -1285,8 +1285,8 @@ side); power-of-two axes sample exactly.
 The driver corrects an NPOT axis on a texture the unit filters itself at level 0
 (`poulsback_context_bias_texture`). The texture qualifies when it is:
 
-- a 2D view of level 0, not sRGB, under LINEAR filters and CLAMP_TO_EDGE on S and T,
-  the plain sampler forms otherwise;
+- a 2D view of level 0, not sRGB, under LINEAR filters (or two of which the LOD clamps leave
+  LINEAR) and CLAMP_TO_EDGE on S and T, the plain sampler forms otherwise;
 - of one of these:
     - a one-level BGRA8 or BGRX8 stride image;
     - a laid-out texture in the stride layout read without a mip filter: BGRA8, BGRX8,

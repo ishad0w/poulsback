@@ -4527,6 +4527,17 @@ static void apron_shadow(int fd)
         b.resource = ro, b.last_level = 0;
         CHECK(poulsback_context_stride_bias_texture(&b, &bw, &bh) && bw == 32u && bh == 32u &&
               !poulsback_context_bias_texture(&b, &bw, &bh));
+        /* a MAX_LOD of 0 leaves the magnification filter of two, a MIN_LOD above 0 the other */
+        for (unsigned k = 0; k < 6; k++) {
+            const bool mag = k & 1u;
+            b.sampler.min_img_filter = mag ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+            b.sampler.mag_img_filter = mag ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+            b.sampler.min_lod = k / 2u == 2u ? 1 : -1000;
+            b.sampler.max_lod = k / 2u == 1u ? 0 : 1000;
+            CHECK(poulsback_context_stride_bias_texture(&b, &bw, &bh) == (k == 3u || k == 4u));
+        }
+        b.sampler.min_img_filter = b.sampler.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
+        b.sampler.min_lod = repeat.min_lod, b.sampler.max_lod = repeat.max_lod;
         /* either axis off a power of two takes the NPOT rules, both on one neither */
         for (unsigned k = 0; k < 2; k++) {
             one.height0 = k ? 30u : 32u;
