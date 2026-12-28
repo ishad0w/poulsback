@@ -4889,8 +4889,8 @@ static void varying_level_reads(unsigned *seed)
         {NULL,
          {.apron = SGX535_FS_APRON_COPY, .wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}}},
         {form, {.apron = SGX535_FS_APRON_CONTAINER}},
-        {"a read choosing its stride level other than 2D, nearest, borderless and implicit, or "
-         "in per-pixel flow",
+        {"a read choosing its stride level other than 2D, nearest and borderless, or in "
+         "per-pixel flow",
          {.stride_levels = 3}},
         {"a stride chain read form", {.stride_levels = 3, .stride_mip_linear = 1}},
         {form, {.result = SGX535_FS_RESULT_U16X4, .decode = SGX535_FS_DECODE_DEPENDENT}},
@@ -4939,6 +4939,12 @@ static void varying_level_reads(unsigned *seed)
                       !(w1 >> 20 & 1u));
             }
             CHECK(reads == 1);
+            /* a read inside a loop leaves a fraction of the clamps to the unit, one behind it has it;
+             * no unit in level0 has such a clamp */
+            bool clamped = false;
+            for (uint32_t i = 1; i < body.constant_count; i++)
+                clamped |= body.constant[i].kind == SGX535_FS_CONSTANT_TEXTURE_LOD;
+            CHECK(implicit || clamped == (behind && forms[f].form.fractional_lod_clamp));
         }
         key.sampler[0] = forms[0].form;
         key.level0 = 2; /* another unit's */
@@ -7932,7 +7938,8 @@ static void chain_quad(const struct sgx535_fs_program *p, const uint32_t *code, 
             CHECK(fabsf(body_channel(p, &sim.pixel[q], c) - want) < 1.0f / 512.0f);
         }
 }
-/* A container read (SGX535_FS_APRON_CONTAINER). USE gives the unit each coordinate
+/* A container read (SGX535_FS_APRON_CONTAINER), and the same at a LOD of its own (OWN), which takes
+ * GL's lambda's place. USE gives the unit each coordinate
  * wrapped where it wraps it (REPEAT, MIRRORED) and scaled by N/P plus the map's bias, and GL's
  * lambda at N from the unwrapped coordinates, the bias and the LOD clamps applied, as an explicit
  * LOD; under container_unit_lod on two axes the unit wraps, the scaled coordinates and GL's
@@ -7980,15 +7987,18 @@ static void container_in_use(void)
         return;
     const uint16_t x = add(b, I(.op = SGX535_FS_INPUT)),
                    y = add(b, I(.op = SGX535_FS_INPUT, .comp = 1)),
-                   tex = add(b, I(.op = SGX535_FS_TEX, .dim = 2, .src = {x, y}));
+                   level = add(b, I(.op = SGX535_FS_UNIFORM)),
+                   tex = add(b, I(.op = SGX535_FS_TEX, .dim = 2, .src = {x, y, level}));
     texel_outputs(b, tex);
     unsigned cases = 0;
     for (unsigned m = 0; m < 9; m++)
-        for (unsigned form = 0; form < 16; form++) {
+        for (unsigned form = 0; form < 32; form++) {
             /* 2, 3: whole view (3: no bias); NEGATED: the read negates the varying's coordinates;
              * GAMMA: the unit decodes sRGB, two words a read */
-            const unsigned bounded = form % 4u, negated = form / 4u % 2u, gamma = form / 8u;
+            const unsigned bounded = form % 4u, negated = form / 4u % 2u, gamma = form / 8u % 2u,
+                           own = form / 16u;
             struct sgx535_fs_key key = {0};
+            b->ir[tex].comp = own ? SGX535_FS_TEX_LOD : SGX535_FS_TEX_IMPLICIT;
             b->ir[tex].mod[0] = b->ir[tex].mod[1] = negated ? SGX535_USE_NEG : 0;
             key.varying[0] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
             key.sampler[0].result = gamma ? SGX535_FS_RESULT_U16X4 : SGX535_FS_RESULT_U8X4;
@@ -8001,7 +8011,7 @@ static void container_in_use(void)
             memcpy(code, prog.words, 8u * prog.instruction_count);
             /* no bias: two FMADs before the read (SMP, WDF), or per REPEAT axis its scaled
              * coordinate, two gradients, FFRC and FMAD; the texel alone is the colour's dword */
-            CHECK(gamma || negated || bounded != 3 || (m != 0 && m != 4) ||
+            CHECK(own || gamma || negated || bounded != 3 || (m != 0 && m != 4) ||
                   prog.instruction_count == (m ? 10u : 2u) + 2u);
             code[2u * prog.instruction_count] = 0;
             code[2u * prog.instruction_count + 1u] = 0xf8040140u;
@@ -8024,6 +8034,7 @@ static void container_in_use(void)
                             ? 0x7e000000u | (k->value >> 2) << 2 | gamma << 16
                         : k->kind == SGX535_FS_CONSTANT_TEXSIZE ? sgx535_sim_bits(n[k->value & 1u])
                         : k->kind == SGX535_FS_CONSTANT_LOD ? sgx535_sim_bits(lod_k[k->value & 3u])
+                        : k->kind == SGX535_FS_CONSTANT_UNIFORM ? sgx535_sim_bits(lods[l])
                         : k->kind == SGX535_FS_CONSTANT_APRON
                             ? sgx535_sim_bits(
                                   k->value & 1u
@@ -8056,7 +8067,8 @@ static void container_in_use(void)
                     else if (container_seen.lodm == 1) /* the bias; the unit's rho at P */
                         CHECK(fabsf(container_seen.lod[q] - lod_k[0]) < 1e-6f);
                 }
-                CHECK(container_seen.lodm == (bounded == 3             ? m == 0 ? 0u : 3u
+                CHECK(container_seen.lodm == (own                      ? 2u
+                                              : bounded == 3           ? m == 0 ? 0u : 3u
                                               : bounded == 2 && m == 0 ? 1u
                                                                        : 2u));
                 for (unsigned q = 0; container_seen.lodm == 3 && q < 4; q++) {
@@ -8075,14 +8087,15 @@ static void container_in_use(void)
                 cases++;
             }
         }
-    CHECK(cases == 9u * 16u * (unsigned)(sizeof(lods) / sizeof(lods[0])));
+    CHECK(cases == 9u * 32u * (unsigned)(sizeof(lods) / sizeof(lods[0])));
     b->ir[tex].mod[0] = b->ir[tex].mod[1] = 0;
-    /* what the container read refuses: compare, a 3D read, explicit LOD */
+    /* what the container read refuses: a compare */
     struct sgx535_fs_key key = {0};
     key.varying[0] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
     key.sampler[0].result = SGX535_FS_RESULT_U8X4;
     key.sampler[0].apron = SGX535_FS_APRON_CONTAINER;
     key.sampler[0].wrap[0] = SGX535_FS_WRAP_REPEAT;
+    key.sampler[0].compare = 1;
     b->n = 0;
     const uint16_t x2 = add(b, I(.op = SGX535_FS_INPUT)),
                    y2 = add(b, I(.op = SGX535_FS_INPUT, .comp = 1)),
@@ -8608,6 +8621,11 @@ static void level_reads_in_uniform_flow(void)
             }
             flow_cap = 64;
         }
+        /* at a LOD of its own the read takes no gradient there */
+        struct flow_form named = *f;
+        named.comp = SGX535_FS_TEX_LOD;
+        flow_program(b, &named, FLOW_ARMS, 0);
+        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &p) == SGX535_FS_OK && !p.level_in_flow);
         /* the same read in a per-pixel loop, and in a uniform if inside one */
         for (unsigned shape = FLOW_LOOP; shape < FLOW_SHAPES; shape++) {
             flow_program(b, f, shape, 1);
@@ -9009,7 +9027,8 @@ static void dead_read_beside_chain(void)
 }
 
 /* A stride chain's level chosen in the USE: nine levels' reads, gradients first, a wait after
- * each, the level GL's rule names on every side of a threshold. */
+ * each, the level GL's rule names on every side of a threshold; at a LOD of the read's own the same
+ * level without gradients, inside an IF too. */
 static void stride_levels_in_use(void)
 {
     struct builder *b = calloc(1, sizeof(*b));
@@ -9085,9 +9104,38 @@ static void stride_levels_in_use(void)
                (unsigned)program.constant_count);
         for (unsigned t = 0; t < sizeof(cases) / sizeof(cases[0]); t++)
             chain_quad(&program, code, cases[t].rho, cases[t].level, srgb, wrapped);
+        for (unsigned t = 0; t < 2u * sizeof(cases) / sizeof(cases[0]); t++) {
+            const float rho = cases[t / 2u].rho;
+            uint16_t c[4];
+            b->n = 0;
+            x = add(b, I(.op = SGX535_FS_INPUT));
+            y = add(b, I(.op = SGX535_FS_INPUT, .comp = 1));
+            const uint16_t lod = constf(b, log2f(rho));
+            for (unsigned k = 0; t % 2u && k < 4; k++)
+                add(b, I(.op = SGX535_FS_STORE, .index = (uint16_t)k, .src = {lod}));
+            if (t % 2u)
+                add(b, I(.op = SGX535_FS_IF, .src = {op2(b, SGX535_FS_SGE, x, constf(b, 0.0f))}));
+            tex = add(
+                b, I(.op = SGX535_FS_TEX, .dim = 2, .comp = SGX535_FS_TEX_LOD, .src = {x, y, lod}));
+            for (unsigned k = 0; k < 4; k++)
+                c[k] = add(b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)k, .src = {tex}));
+            for (unsigned k = 0; t % 2u && k < 4; k++)
+                add(b, I(.op = SGX535_FS_STORE, .index = (uint16_t)k, .src = {c[k]}));
+            if (t % 2u)
+                add(b, I(.op = SGX535_FS_ENDIF));
+            for (unsigned k = 0; t % 2u && k < 4; k++)
+                c[k] = add(b, I(.op = SGX535_FS_LOAD, .index = (uint16_t)k));
+            outputs(b, c[0], c[1], c[2], c[3]);
+            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &program) == SGX535_FS_OK &&
+                  !program.uses_derivatives);
+            memcpy(code, program.words, 8u * program.instruction_count);
+            code[2u * program.instruction_count] = 0;
+            code[2u * program.instruction_count + 1u] = 0xf8040140u;
+            chain_quad(&program, code, 0.5f, cases[t / 2u].level, srgb, wrapped);
+        }
     }
-    /* inside flow, a bias or an explicit LOD keeps a refusal by name */
-    key.sampler[0].wrap[0] = key.sampler[0].wrap[1] = 0;
+    /* a border keeps a refusal by name */
+    key.sampler[0].wrap[0] = key.sampler[0].wrap[1] = SGX535_FS_WRAP_BORDER;
     key.sampler[0].result = SGX535_FS_RESULT_U8X4;
     key.sampler[0].storage = key.sampler[0].decode = 0;
     b->n = 0;
@@ -9107,12 +9155,20 @@ static void stride_levels_in_use(void)
  * level 0's texels, a column pattern along U. */
 static const unsigned lod_min_texel[4] = {40, 200, 90, 77},
                       lod_mag_texel[2][4] = {{16, 128, 255, 64}, {200, 4, 96, 128}};
+struct lod_unit {
+    const struct sgx535_sim *sim;
+    float width, own; /* the read's own LOD, or NAN */
+};
 static uint32_t lod_texel(void *data, unsigned sampler, unsigned plane, const float c[3],
                           unsigned dim)
 {
-    const float *width = data;
+    const struct lod_unit *unit = data;
+    const float *width = &unit->width;
     const unsigned *t = lod_min_texel;
     (void)plane, (void)dim;
+    if (!sampler)
+        CHECK(isnan(unit->own) ? unit->sim->smp_lodm == 0
+                               : unit->sim->smp_lodm == 2 && unit->sim->smp_lod == unit->own);
     if (sampler == 1)
         t = lod_mag_texel[(unsigned)floorf(c[0] * *width) & 1u];
     return (uint32_t)t[3] << 24 | (uint32_t)t[0] << 16 | (uint32_t)t[1] << 8 | t[2];
@@ -9131,14 +9187,15 @@ static void lod_constants(struct sgx535_sim *sim, const struct sgx535_fs_program
     }
 }
 /* One quad from U0, V0 with the steps in x and y, in texels of a W x H level 0;
- * MAG: the magnifying read must win on every pixel, else the implicit one. */
+ * MAG: the magnifying read must win on every pixel, else the unit's own, implicit or at LOD OWN. */
 static void lod_quad(const struct sgx535_fs_program *lod, const uint32_t *code, float w, float h,
-                     const float step[4], bool mag)
+                     const float step[4], bool mag, float own)
 {
     static struct sgx535_sim sim;
+    struct lod_unit unit = {&sim, w, own};
     const float u0 = 3.5f / w, v0 = 2.5f / h;
     memset(&sim, 0, sizeof(sim));
-    sim.sample = lod_texel, sim.sample_data = &w;
+    sim.sample = lod_texel, sim.sample_data = &unit;
     lod_constants(&sim, lod, w, h);
     for (unsigned p = 0; p < 4; p++) {
         const float px = (float)(p & 1u), py = (float)(p >> 1);
@@ -9239,8 +9296,25 @@ static void lod_select_in_use(void)
         }
         CHECK(reads == 5 && gradients == 4);
         for (unsigned t = 0; t < sizeof(cases) / sizeof(cases[0]); t++) {
-            lod_quad(&lod, code, 256.0f, 256.0f, cases[t].step, cases[t].mag);
-            lod_quad(&lod, code, 64.0f, 16.0f, cases[t].step, cases[t].mag);
+            lod_quad(&lod, code, 256.0f, 256.0f, cases[t].step, cases[t].mag, NAN);
+            lod_quad(&lod, code, 64.0f, 16.0f, cases[t].step, cases[t].mag, NAN);
+        }
+        /* at a LOD of its own, whatever the gradients: GL's crossover at 1/2 */
+        static const float own[] = {-1.0f, 0.0f, 0.5f, 0.5001f, 3.0f};
+        for (unsigned t = 0; t < sizeof(own) / sizeof(own[0]); t++) {
+            b->n = 0;
+            x = add(b, I(.op = SGX535_FS_INPUT));
+            y = add(b, I(.op = SGX535_FS_INPUT, .comp = 1));
+            tex = add(b, I(.op = SGX535_FS_TEX, .dim = 2, .comp = SGX535_FS_TEX_LOD,
+                           .src = {computed ? op2(b, SGX535_FS_MUL, x, constf(b, 1.0f)) : x, y,
+                                   constf(b, own[t])}));
+            texel_outputs(b, tex);
+            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &lod) == SGX535_FS_OK &&
+                  !lod.uses_derivatives);
+            memcpy(code, lod.words, 8u * lod.instruction_count);
+            code[2u * lod.instruction_count] = 0;
+            code[2u * lod.instruction_count + 1u] = 0xf8040140u;
+            lod_quad(&lod, code, 64.0f, 16.0f, cases[t].step, own[t] <= 0.5f, own[t]);
         }
     }
     /* Every other form still refuses by name. */
@@ -10338,8 +10412,11 @@ static void cube_quad(const struct sgx535_fs_program *p, const uint32_t *code,
                             ? 0.0
                             : cube_lambda(cc->n, q32, rate[0], rate[1]) +
                                   (comp == SGX535_FS_TEX_BIAS ? (double)extra : 0.0);
-        if (cc->form == SGX535_FS_PADDED_POT_BASE ||
-            (cc->form == SGX535_FS_PADDED_POT_CHAIN && comp == SGX535_FS_TEX_BIAS)) {
+        if (cc->form == SGX535_FS_PADDED_POT_BASE && comp == SGX535_FS_TEX_LOD)
+            lambda =
+                fmin(fmax(lambda + cube_sampler_bias(cc), (double)cc->lod[1]), (double)cc->lod[2]);
+        else if (cc->form == SGX535_FS_PADDED_POT_BASE ||
+                 (cc->form == SGX535_FS_PADDED_POT_CHAIN && comp == SGX535_FS_TEX_BIAS)) {
             /* GL 2.1 3.8.8 from the first level: its size's lambda, the summed bias within the
              * limit, MIN/MAX_LOD */
             const double bias = (comp == SGX535_FS_TEX_BIAS ? (double)extra : 0.0) + cc->lod[0];
@@ -10479,12 +10556,23 @@ static void padded_cube_refusals(struct builder *b, struct sgx535_fs_program *pr
         unsigned comp;
         bool refused;
     } forms[] = {
-        /* a chain reads its level from the gradients alone, over 2 to 10 levels */
+        /* a chain reads its level from the gradients or a LOD, over 2 to 11 levels, not a bias */
         {{.n = 15, .p = 16, .levels = 4, .form = SGX535_FS_PADDED_CHAIN},
          SGX535_FS_TEX_IMPLICIT,
          0},
         {{.n = 15, .p = 16, .levels = 4, .form = SGX535_FS_PADDED_CHAIN}, SGX535_FS_TEX_BIAS, 1},
-        {{.n = 15, .p = 16, .levels = 4, .form = SGX535_FS_PADDED_CHAIN}, SGX535_FS_TEX_LOD, 1},
+        {{.n = 15, .p = 16, .levels = 4, .form = SGX535_FS_PADDED_CHAIN}, SGX535_FS_TEX_LOD, 0},
+        {{.n = 15, .p = 16, .levels = 4, .guarded = true, .form = SGX535_FS_PADDED_CHAIN},
+         SGX535_FS_TEX_LOD,
+         0},
+        {{.n = 16,
+          .p = 16,
+          .levels = 4,
+          .guarded = true,
+          .form = SGX535_FS_PADDED_POT_BASE,
+          .first = 1},
+         SGX535_FS_TEX_LOD,
+         0},
         {{.n = 15, .p = 16, .levels = 1, .form = SGX535_FS_PADDED_CHAIN},
          SGX535_FS_TEX_IMPLICIT,
          1},
@@ -10579,7 +10667,8 @@ static void padded_cube_refusals(struct builder *b, struct sgx535_fs_program *pr
  * MIN_LOD's whole part) read through words from level 0 at USE's LOD: GL's lambda at the first
  * level's size, the shader and sampler bias within the limit (either side), MIN/MAX_LOD, up to the
  * last level; levels that end at the first (no mipmap filter, a one-level view) read it without
- * gradients. A POT_CHAIN read (from level 0, the last rows) leaves the sampler's bias to its words,
+ * gradients. A LOD of the read's own counts from the first level and takes the sampler's bias and
+ * clamps. A POT_CHAIN read (from level 0, the last rows) leaves the sampler's bias to its words,
  * takes a MIN_LOD below 1, and with a shader bias the same level as POT_BASE. rho either side of
  * every threshold of level 0's chain, on one face and across edges. */
 static void padded_cube_base(void)
@@ -10612,8 +10701,9 @@ static void padded_cube_base(void)
             levels++;
         for (unsigned first = 0; first < levels; first += first + 1u < levels ? 1u : levels)
             for (unsigned one = 0; one < (first && first + 1u < levels ? 2u : 1u); one++)
-                for (unsigned comp = 0; comp < 2; comp++)
+                for (unsigned comp = 0; comp < 3; comp++)
                     for (unsigned l = 0; l < sizeof(lods) / sizeof(lods[0]); l++) {
+                        const bool own = comp == SGX535_FS_TEX_LOD;
                         const bool chain = l >= chain_rows;
                         if (chain && first)
                             continue;
@@ -10628,22 +10718,24 @@ static void padded_cube_base(void)
                         cc.min_linear = cc.mag_linear = l % 3u == 1u, cc.mip_linear = l % 4u == 3u;
                         cube_program(b, comp, &cc, &program, code, SGX535_FS_OK);
                         cube_words(&program, 1u << (l + s) % 3u,
-                                   !chain && first + 1u == cc.levels ? 0u : 6u, true, true);
+                                   own || (!chain && first + 1u == cc.levels) ? 0u : 6u, true,
+                                   !own);
                         built++;
                         for (unsigned face = 0; face < 6; face++)
                             for (unsigned k = 0; k <= levels + 1; k++)
                                 for (unsigned side = 0; side < 2; side++)
-                                    for (unsigned a = 0; a < (comp ? 5u : 1u); a++)
+                                    for (unsigned a = 0; a < (comp == 1u ? 5u : 1u); a++)
                                         cube_gradient(&program, code, &cc, comp, face,
                                                       exp2((double)k - 0.5) * (side ? 1.07 : 0.93),
-                                                      face & 1u, true, comp ? shader[a] : 0.0f);
+                                                      face & 1u, true,
+                                                      own    ? (float)k - (side ? 0.4f : 0.6f)
+                                                      : comp ? shader[a]
+                                                             : 0.0f);
                     }
     }
-    /* a LOD of the shader's own, and a first level past the chain, are refused */
+    /* a first level past the chain is refused */
     cc = (struct cube_case){
-        .n = 32, .p = 32, .levels = 6, .form = SGX535_FS_PADDED_POT_BASE, .first = 2};
-    cube_program(b, SGX535_FS_TEX_LOD, &cc, &program, code, SGX535_FS_ERR_UNSUPPORTED);
-    cc.first = 6;
+        .n = 32, .p = 32, .levels = 6, .form = SGX535_FS_PADDED_POT_BASE, .first = 6};
     cube_program(b, SGX535_FS_TEX_IMPLICIT, &cc, &program, code, SGX535_FS_ERR_UNSUPPORTED);
     printf("padded cube from a first level: %u programs, %u reads compared\n", built,
            cube_compared);
@@ -10744,6 +10836,16 @@ static void padded_cube_in_use(void)
                                       exp2((double)l - 0.5) * (side ? 1.07 : 0.93), axes != 1,
                                       axes != 0, 0);
             }
+        /* a padded chain at a LOD of its own: GL's nearest level, a tie the finer one */
+        if (pot)
+            continue;
+        cc.min_linear = cc.mag_linear = cc.mip_linear = false;
+        cube_program(b, SGX535_FS_TEX_LOD, &cc, &program, code, SGX535_FS_OK);
+        cube_words(&program, 1, 0, true, false);
+        for (unsigned l = 0; l <= levels; l++)
+            for (unsigned side = 0; side < 3; side++)
+                cube_directions(&program, code, &cc, SGX535_FS_TEX_LOD, q, cube_grid(q, cc.n),
+                                (float)l + 0.25f * (float)side);
     }
     padded_cube_refusals(b, &program, code);
     printf("padded cube: %u reads compared, %u at a rounding's edge left out\n", cube_compared,
@@ -11656,7 +11758,8 @@ static void color_lod_pressure(void)
     free(b);
 }
 
-/* A nested read keeps the direct form's sampler program. */
+/* A nested read by gradients or with a bias keeps the direct form's sampler program, and so does a
+ * nested one at a LOD of its own beside it. */
 static void color_lod_unaffected(void)
 {
     struct builder *b = calloc(1, sizeof(*b));
@@ -11664,7 +11767,8 @@ static void color_lod_unaffected(void)
     CHECK(b != NULL);
     if (!b)
         return;
-    for (unsigned biased = 0; biased < 2; biased++) {
+    for (unsigned k = 0; k < 4; k++) {
+        const bool biased = k & 1u, beside = k & 2u;
         struct sgx535_fs_key key = {0};
         key.varying[0].components = 2;
         b->n = 0;
@@ -11675,8 +11779,15 @@ static void color_lod_unaffected(void)
         uint16_t t = add(b, I(.op = SGX535_FS_TEX, .dim = 2,
                               .comp = biased ? SGX535_FS_TEX_BIAS : SGX535_FS_TEX_IMPLICIT,
                               .src = {u, v, q}));
-        add(b, I(.op = SGX535_FS_ENDIF));
         uint16_t c = add(b, I(.op = SGX535_FS_TEXC, .src = {t}));
+        if (beside) {
+            t = add(b,
+                    I(.op = SGX535_FS_TEX, .dim = 2, .comp = SGX535_FS_TEX_LOD, .src = {u, v, q}));
+            c = op2(b, SGX535_FS_ADD, c, add(b, I(.op = SGX535_FS_TEXC, .src = {t})));
+        }
+        add(b, I(.op = SGX535_FS_STORE, .src = {c}));
+        add(b, I(.op = SGX535_FS_ENDIF));
+        c = add(b, I(.op = SGX535_FS_LOAD));
         outputs(b, c, c, c, c);
         const enum sgx535_fs_status before = sgx535_fs_compile(b->ir, b->n, &key, &a);
         key.sampler[0].fractional_lod_clamp = 1;
@@ -11693,29 +11804,106 @@ static void color_lod_unaffected(void)
     free(b);
 }
 
+/* A clamp of the reads at a LOD of their own alone (3, and 4 with the sampler's bias): every other
+ * read of the unit is emitted as without one, straight and in an if, and such a read beside them has
+ * the whole view's words. */
+static void own_lod_clamp(void)
+{
+    struct builder *b = calloc(1, sizeof(*b));
+    static struct sgx535_fs_program plain, clamped;
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    for (unsigned k = 0; k < 24; k++) {
+        const bool nested = k & 1u, beside = k & 2u, own_nested = k & 4u;
+        const unsigned mode = k >> 3; /* an iterated coordinate, one made in USE, a bias */
+        struct sgx535_fs_key key = {0};
+        key.varying[0].components = 2;
+        b->n = 0;
+        uint16_t u = add(b, I(.op = SGX535_FS_INPUT)),
+                 v = add(b, I(.op = SGX535_FS_INPUT, .comp = 1)),
+                 q = add(b, I(.op = SGX535_FS_UNIFORM));
+        const uint16_t s = mode == 1 ? op2(b, SGX535_FS_ADD, u, q) : u;
+        add(b, I(.op = SGX535_FS_STORE, .src = {constf(b, 0)}));
+        add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {constf(b, 0)}));
+        for (unsigned r = 0; r < (beside ? 2u : 1u); r++) {
+            const bool in_if = r ? own_nested : nested;
+            if (in_if)
+                add(b, I(.op = SGX535_FS_IF, .src = {q}));
+            const uint16_t t = add(b, I(.op = SGX535_FS_TEX, .dim = 2,
+                                        .comp = r           ? SGX535_FS_TEX_LOD
+                                                : mode == 2 ? SGX535_FS_TEX_BIAS
+                                                            : SGX535_FS_TEX_IMPLICIT,
+                                        .src = {s, v, q}));
+            add(b, I(.op = SGX535_FS_STORE, .index = (uint16_t)r,
+                     .src = {add(b, I(.op = SGX535_FS_TEXC, .src = {t}))}));
+            if (in_if)
+                add(b, I(.op = SGX535_FS_ENDIF));
+        }
+        const uint16_t x = add(b, I(.op = SGX535_FS_LOAD)),
+                       y = add(b, I(.op = SGX535_FS_LOAD, .index = 1));
+        outputs(b, x, y, x, y);
+        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &plain) == SGX535_FS_OK);
+        for (unsigned form = 3; form <= 4; form++) {
+            key.sampler[0].fractional_lod_clamp = (uint8_t)form;
+            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &clamped) == SGX535_FS_OK);
+            unsigned issues[2] = {0}, whole = 0, first = 0, own = 0;
+            for (unsigned i = 0; i < plain.iteration_count; i++)
+                issues[0] += plain.iteration[i].texture;
+            for (unsigned i = 0; i < clamped.iteration_count; i++)
+                issues[1] += clamped.iteration[i].texture;
+            CHECK(issues[0] == issues[1]);
+            for (unsigned i = 1; i < clamped.constant_count; i++) {
+                const struct sgx535_fs_constant *c = &clamped.constant[i];
+                whole += c->kind == SGX535_FS_CONSTANT_TEXTURE_LOD;
+                first += c->kind == SGX535_FS_CONSTANT_TEXTURE &&
+                         !(c->value & SGX535_FS_TEXTURE_EXPLICIT);
+                own += c->kind == SGX535_FS_CONSTANT_TEXTURE &&
+                       (c->value & SGX535_FS_TEXTURE_EXPLICIT);
+            }
+            CHECK(!own && whole == (beside ? 3u : 0u) && first == (issues[0] ? 0u : 3u));
+            if (!beside)
+                CHECK(clamped.instruction_count == plain.instruction_count &&
+                      clamped.constant_count == plain.constant_count &&
+                      !memcmp(clamped.words, plain.words, plain.instruction_count * 8u) &&
+                      !memcmp(clamped.constant, plain.constant,
+                              plain.constant_count * sizeof(plain.constant[0])));
+            else /* the clamp of the one read: at most 3 instructions, 8 with the bias */
+                CHECK(clamped.instruction_count <= plain.instruction_count + (form == 4 ? 8u : 3u));
+        }
+    }
+    free(b);
+}
+
 static void color_fractional_lod(void)
 {
     static const struct {
         uint8_t mode;
         float step, lod, min, max, want; /* LOD: the read's own, or its bias */
         float bias;                      /* the sampler's */
+        uint8_t flow;                    /* the read is in an if (1) or in a loop (2) */
     } cases[] = {
-        {SGX535_FS_TEX_IMPLICIT, 1.0f / 32, 0, .5f, 1000, .5f, 0},
-        {SGX535_FS_TEX_IMPLICIT, 1, 0, -1000, .5f, .5f, 0},
-        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .25f, 1.75f, 1, 0},
-        {SGX535_FS_TEX_IMPLICIT, 0, 0, .5f, 2, .5f, 0},
-        {SGX535_FS_TEX_LOD, 0, 1.75f, 1.25f, 1.5f, 1.5f, 0},
-        {SGX535_FS_TEX_LOD, 0, -3, .5f, 4, .5f, 0},
-        {SGX535_FS_TEX_LOD, 0, 2.25f, -1000, 1000, 2.25f, 0},
-        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .5f, 1000, .5f, 0},
+        {SGX535_FS_TEX_IMPLICIT, 1.0f / 32, 0, .5f, 1000, .5f, 0, 0},
+        {SGX535_FS_TEX_IMPLICIT, 1, 0, -1000, .5f, .5f, 0, 0},
+        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .25f, 1.75f, 1, 0, 0},
+        {SGX535_FS_TEX_IMPLICIT, 0, 0, .5f, 2, .5f, 0, 0},
+        {SGX535_FS_TEX_LOD, 0, 1.75f, 1.25f, 1.5f, 1.5f, 0, 0},
+        {SGX535_FS_TEX_LOD, 0, -3, .5f, 4, .5f, 0, 0},
+        {SGX535_FS_TEX_LOD, 0, 2.25f, -1000, 1000, 2.25f, 0, 0},
+        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .5f, 1000, .5f, 0, 0},
         /* GL adds both biases, limits their sum, then clamps */
-        {SGX535_FS_TEX_BIAS, 1.0f / 32, 1.25f, .5f, 1000, 1.25f, 0},
-        {SGX535_FS_TEX_BIAS, 1.0f / 32, 1.25f, -1000, .75f, .75f, 0},
-        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .5f, 1000, 1.75f, .75f},
-        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .5f, 1000, .5f, -.75f},
-        {SGX535_FS_TEX_BIAS, 1.0f / 4, -7, .5f, 1000, 1, 5},
-        {SGX535_FS_TEX_BIAS, 1.0f / 32, 5, .5f, 1000, 3.875f, 1},
-        {SGX535_FS_TEX_LOD, 0, 1.5f, .5f, 1000, 2, .5f},
+        {SGX535_FS_TEX_BIAS, 1.0f / 32, 1.25f, .5f, 1000, 1.25f, 0, 0},
+        {SGX535_FS_TEX_BIAS, 1.0f / 32, 1.25f, -1000, .75f, .75f, 0, 0},
+        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .5f, 1000, 1.75f, .75f, 0},
+        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .5f, 1000, .5f, -.75f, 0},
+        {SGX535_FS_TEX_BIAS, 1.0f / 4, -7, .5f, 1000, 1, 5, 0},
+        {SGX535_FS_TEX_BIAS, 1.0f / 32, 5, .5f, 1000, 3.875f, 1, 0},
+        {SGX535_FS_TEX_LOD, 0, 1.5f, .5f, 1000, 2, .5f, 0},
+        {SGX535_FS_TEX_LOD, 0, 1.75f, 1.25f, 1.5f, 1.5f, 0, 1},
+        {SGX535_FS_TEX_LOD, 0, .25f, .5f, 4, .5f, 0, 1},
+        {SGX535_FS_TEX_LOD, 0, 1.75f, 1.25f, 1.5f, 1.5f, 0, 2},
+        {SGX535_FS_TEX_LOD, 0, .25f, .5f, 4, .5f, 0, 2},
+        {SGX535_FS_TEX_LOD, 0, 1.5f, .5f, 1000, 2, .5f, 1},
     };
     struct builder *b = calloc(1, sizeof(*b));
     static struct sgx535_fs_program p;
@@ -11724,17 +11912,38 @@ static void color_fractional_lod(void)
     CHECK(b != NULL);
     if (!b)
         return;
-    for (unsigned n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
+    const unsigned count = sizeof(cases) / sizeof(cases[0]);
+    for (unsigned form = 0; form < 2u * count; form++) {
+        const unsigned n = form % count, own = form / count; /* the clamp of such reads alone */
+        if (own && cases[n].mode != SGX535_FS_TEX_LOD)
+            continue;
         struct sgx535_fs_key key = {0};
         key.varying[0].components = 2;
-        key.sampler[0].fractional_lod_clamp = cases[n].bias != 0 ? 2 : 1;
+        key.sampler[0].fractional_lod_clamp = (uint8_t)((cases[n].bias != 0 ? 2u : 1u) + 2u * own);
         b->n = 0;
         const uint16_t u = add(b, I(.op = SGX535_FS_INPUT)),
                        v = add(b, I(.op = SGX535_FS_INPUT, .comp = 1)),
-                       l = add(b, I(.op = SGX535_FS_UNIFORM)),
-                       tex = add(b, I(.op = SGX535_FS_TEX, .dim = 2, .comp = cases[n].mode,
-                                      .src = {u, v, l})),
-                       c = add(b, I(.op = SGX535_FS_TEXC, .src = {tex}));
+                       l = add(b, I(.op = SGX535_FS_UNIFORM));
+        const unsigned flow = cases[n].flow;
+        for (unsigned k = 0; flow && k < 2; k++)
+            add(b, I(.op = SGX535_FS_STORE, .index = (uint16_t)k, .src = {constf(b, 0)}));
+        if (flow == 1)
+            add(b, I(.op = SGX535_FS_IF, .src = {l}));
+        if (flow == 2) { /* one round */
+            add(b, I(.op = SGX535_FS_LOOP));
+            add(b, I(.op = SGX535_FS_IF, .src = {add(b, I(.op = SGX535_FS_LOAD, .index = 1))}));
+            add(b, I(.op = SGX535_FS_BREAK));
+            add(b, I(.op = SGX535_FS_ENDIF));
+            add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {constf(b, 1)}));
+        }
+        const uint16_t tex =
+            add(b, I(.op = SGX535_FS_TEX, .dim = 2, .comp = cases[n].mode, .src = {u, v, l}));
+        uint16_t c = add(b, I(.op = SGX535_FS_TEXC, .src = {tex}));
+        if (flow) {
+            add(b, I(.op = SGX535_FS_STORE, .src = {c}));
+            add(b, I(.op = flow == 1 ? SGX535_FS_ENDIF : SGX535_FS_ENDLOOP));
+            c = add(b, I(.op = SGX535_FS_LOAD));
+        }
         outputs(b, c, c, c, c);
         CHECK(sgx535_fs_compile(b->ir, b->n, &key, &p) == SGX535_FS_OK);
         CHECK(p.iteration_count == 1 && !p.iteration[0].texture);
@@ -11758,6 +11967,8 @@ static void color_fractional_lod(void)
                                                             cases[n].max, 3.875f}[z->value & 3u]);
             else if (z->kind == SGX535_FS_CONSTANT_TEXTURE_LOD)
                 sim.sa[k] = 0x7e000000u;
+            else if (z->kind == SGX535_FS_CONSTANT_LOOP_CAP)
+                sim.sa[k] = sgx535_sim_bits(1e6f);
             else
                 CHECK(false);
         }
@@ -12253,7 +12464,7 @@ static void padded_volume_nearest(unsigned *seed)
     invalid.sampler[3].linear = 0;
     invalid.sampler[3].padded_volume = 1;
     const uint16_t tex = volume_read(b);
-    b->ir[tex].comp = SGX535_FS_TEX_LOD;
+    b->ir[tex].comp = SGX535_FS_TEX_BIAS;
     b->ir[tex].src[3] = b->ir[tex].src[0];
     CHECK(sgx535_fs_compile(b->ir, b->n, &invalid, &body) == SGX535_FS_ERR_UNSUPPORTED);
     texture_key = NULL;
@@ -12544,7 +12755,7 @@ static void padded_volume_linear(unsigned *seed)
     struct sgx535_fs_key invalid = volume_key(SGX535_FS_RESULT_U8X4, 0, 0, 0);
     invalid.sampler[3].padded_volume = 1;
     uint16_t tex = volume_read(b);
-    b->ir[tex].comp = SGX535_FS_TEX_LOD;
+    b->ir[tex].comp = SGX535_FS_TEX_BIAS;
     b->ir[tex].src[3] = b->ir[tex].src[0];
     CHECK(sgx535_fs_compile(b->ir, b->n, &invalid, &body) == SGX535_FS_ERR_UNSUPPORTED);
     unsigned room[2];
@@ -12790,6 +13001,9 @@ static void vmip_texel(unsigned k, long x, long y, long z, unsigned rgba[4])
         rgba[c] = h >> (8u * c) & 0xffu;
 }
 
+/* The quad's pixels but the first are invalid, and every register holds a stale value. */
+static bool vmip_stale;
+
 /* A smp3d of the chain: the level its words mark, the stored texel floor(c P_k) of that level,
  * which must lie inside the logical N_k (the padding is never read); B8G8R8A8's dword. */
 static uint32_t vmip_read(void *data, unsigned sampler, unsigned plane, const float c[3],
@@ -12802,8 +13016,12 @@ static uint32_t vmip_read(void *data, unsigned sampler, unsigned plane, const fl
     CHECK(dim == 3 && sampler >= 16u && k < vmip.levels);
     if (sampler < 16u || k >= vmip.levels)
         return 0;
+    /* an invalid pixel that `.skipinv` leaves out reads at whatever its registers hold */
+    if (vmip_stale && (isnan(c[0]) || isnan(c[1]) || isnan(c[2])))
+        return 0;
     for (unsigned a = 0; a < 3; a++) {
-        at[a] = (long)floorf(c[a] * (float)vmip_size(vmip.p, a, k));
+        CHECK(!isnan(c[a]));
+        at[a] = isnan(c[a]) ? 0 : (long)floorf(c[a] * (float)vmip_size(vmip.p, a, k));
         CHECK(at[a] >= 0 && at[a] < (long)vmip_size(vmip.n, a, k));
     }
     vmip_texel(k, at[0], at[1], at[2], b);
@@ -12853,7 +13071,7 @@ static void gl_vmip_level(const uint8_t *wrap, unsigned k, bool linear, const do
 /* One quad of the compiled mip read on the model: COORD the S, T, R of varying 2 per pixel,
  * COLOUR the four channels the body leaves; the chain's constants as the draw binds them (the
  * level words' markers, logical sizes, 1 / P and the LOD words LOD). The read takes none of
- * the sampler's own words or VOLUME_SCALE's map. */
+ * the sampler's own words or VOLUME_SCALE's map, but where it is of one level. */
 static bool vmip_quad(const struct sgx535_fs_key *key, float coord[4][3], float colour[4][4],
                       const float lod[4])
 {
@@ -12875,18 +13093,30 @@ static bool vmip_quad(const struct sgx535_fs_key *key, float coord[4][3], float 
             CHECK(k->value >> 8 == 3u && level < vmip.levels && word < 3u);
             sim.sa[c] = word ? 0x5a000000u | level << 4 | word : 0x7e000000u | (16u + level) << 4;
             break;
-        case SGX535_FS_CONSTANT_VOLUME_SCALE:
-            CHECK((k->value & 3u) == 3u);
-            sim.sa[c] = sgx535_sim_bits(1.0f / (float)vmip.p[k->value >> 2 & 3u]);
+        case SGX535_FS_CONSTANT_VOLUME_SCALE: {
+            const float p = (float)vmip.p[k->value >> 2 & 3u],
+                        n = (float)vmip.n[k->value >> 2 & 3u];
+            CHECK(word == 3u || vmip.levels == 1u);
+            sim.sa[c] = sgx535_sim_bits((word == 0   ? n
+                                         : word == 1 ? 0.5f
+                                         : word == 2 ? n - 0.5f
+                                                     : 1.0f) /
+                                        p);
             break;
+        }
         case SGX535_FS_CONSTANT_LOD:
             sim.sa[c] = sgx535_sim_bits(lod[k->value & 3u]);
             break;
         case SGX535_FS_CONSTANT_TEXTURE:
         case SGX535_FS_CONSTANT_TEXTURE_DECODE:
-            CHECK(false);
+            CHECK(vmip.levels == 1u);
+            sim.sa[c] = word ? 0x5a000000u | word : 0x7e000000u | 16u << 4;
             break;
         }
+    }
+    for (unsigned p = 0; vmip_stale && p < 4; p++) {
+        sim.invalid[p] = p != 0;
+        memset(sim.pixel[p].r, 0xff, sizeof(sim.pixel[p].r));
     }
     sim.sample = vmip_read;
     memcpy(code, body.words, 8u * body.instruction_count);
@@ -12896,7 +13126,7 @@ static bool vmip_quad(const struct sgx535_fs_key *key, float coord[4][3], float 
         return false;
     for (unsigned p = 0; p < 4; p++)
         for (unsigned c = 0; c < 4; c++)
-            colour[p][c] = sgx535_sim_f32(sim.pixel[p].r[body.color[c].number]);
+            colour[p][c] = body_channel(&body, &sim.pixel[p], c);
     return true;
 }
 
@@ -13070,22 +13300,115 @@ static void padded_volume_mip(unsigned *seed)
                    worst[1][0] == 802 && worst[1][1] == 50 && worst[1][2] == 45 && max_i == 803));
     CHECK(dump || (UINT64_C(65536) * max_i * 11 / 4 <= SGX535_LOOP_BUDGET &&
                    UINT64_C(614400) * max_i * 11 / 4 > SGX535_LOOP_BUDGET));
-    /* refused: a border, a LOD read, inside flow, no or too many levels */
-    for (unsigned kase = 0; kase < 4; kase++) {
+    /* refused: a border, no or too many levels */
+    for (unsigned kase = 0; kase < 3; kase++) {
         struct sgx535_fs_key key = volume_key(SGX535_FS_RESULT_U8X4, 0, 0, 0);
         key.sampler[3].padded_volume = SGX535_FS_VOLUME_MIP;
-        key.sampler[3].volume_levels = kase == 2 ? 0 : kase == 3 ? 9 : 3;
+        key.sampler[3].volume_levels = kase == 1 ? 0 : kase == 2 ? 9 : 3;
         key.sampler[3].wrap[0] = kase == 0 ? SGX535_FS_WRAP_BORDER : 0;
-        const uint16_t tex = volume_read(b);
-        if (kase == 1) {
-            b->ir[tex].comp = SGX535_FS_TEX_LOD;
-            b->ir[tex].src[3] = b->ir[tex].src[0];
-        }
+        volume_read(b);
         CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED);
     }
     padded_linear = false;
     const unsigned n0[3] = {9, 7, 3};
     memcpy(padded_n, n0, sizeof(n0));
+    texture_key = NULL;
+    free(b);
+}
+
+/* A padded volume's read at a LOD of its own is the implicit read whose gradients give that lambda:
+ * under every filter of a mip-filtered chain, of two filters on one level and of one filter. FLOW:
+ * the read is in an IF. The program asks for no gradients, and with stale registers in the quad's
+ * other pixels, which run the read as well where its texture words are chosen, the valid pixel's
+ * colour stays. */
+static void padded_volume_own_lod(unsigned *seed)
+{
+    static const unsigned sizes[7] = {15, 9, 5, 16, 16, 8, 4};
+    static const float lods[] = {-2.0f, -0.1f, 0.1f, 0.45f, 0.55f, 1.3f, 1.6f, 2.4f, 2.6f, 5.0f};
+    static const float none[4] = {0.0f, -1000.0f, 1000.0f, 3.875f},
+                       limited[4] = {0.5f, -1000.0f, 2.5f, 3.875f};
+    struct builder *b = calloc(1, sizeof(*b));
+    unsigned compared = 0, distinct = 0;
+    CHECK(b != NULL);
+    if (!b || dump) {
+        free(b);
+        return;
+    }
+    padded_linear = true;
+    memcpy(vmip.n, sizes, sizeof(vmip.n)), memcpy(vmip.p, sizes + 3, sizeof(vmip.p));
+    memcpy(padded_n, vmip.n, sizeof(padded_n)), memcpy(padded_p, vmip.p, sizeof(padded_p));
+    for (unsigned form = 0; form < 12; form++) { /* 8 filters of a chain, MIN, MAG, ALIKE twice */
+        struct sgx535_fs_key key = volume_key(SGX535_FS_RESULT_U8X4, form % 3u, form / 2u % 3u, 0);
+        const bool mip = form < 8, limit = mip && form & 1u;
+        float first[4] = {0};
+        vmip.levels = mip ? sizes[6] : 1;
+        key.sampler[3].padded_volume = mip         ? SGX535_FS_VOLUME_MIP
+                                       : form == 8 ? SGX535_FS_VOLUME_MIN_LINEAR
+                                       : form == 9 ? SGX535_FS_VOLUME_MAG_LINEAR
+                                                   : SGX535_FS_VOLUME_ALIKE;
+        key.sampler[3].linear = form != 11;
+        key.sampler[3].volume_levels = mip ? (uint8_t)vmip.levels : 0;
+        key.sampler[3].volume_filter = mip ? (uint8_t)form : 0;
+        for (unsigned l = 0; l < sizeof(lods) / sizeof(lods[0]); l++) {
+            float coord[4][3], implicit[4][4], own[4][4];
+            for (unsigned k = 0; k < 3; k++) {
+                const float base = (float)(rnd(seed) % 1000) / 1000.0f;
+                for (unsigned p = 0; p < 4; p++)
+                    coord[p][k] = base + (!k && p & 1u ? exp2f(lods[l]) / (float)vmip.n[0] : 0.0f);
+            }
+            volume_read(b);
+            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK);
+            CHECK(vmip_quad(&key, coord, implicit, limit ? limited : none));
+            for (unsigned flow = 0; flow < 2; flow++) {
+                uint16_t c[4], lod;
+                b->n = 0;
+                for (unsigned k = 0; k < 3; k++)
+                    c[k] = add(b, I(.op = SGX535_FS_INPUT, .index = 2, .comp = (uint8_t)k));
+                lod = constf(b, lods[l]);
+                for (unsigned k = 0; flow && k < 4; k++)
+                    add(b, I(.op = SGX535_FS_STORE, .index = (uint16_t)k, .src = {lod}));
+                if (flow)
+                    add(b, I(.op = SGX535_FS_IF, .src = {op2(b, SGX535_FS_SGE, constf(b, 9.0f),
+                                                             add(b, I(.op = SGX535_FS_UNIFORM)))}));
+                const uint16_t tex =
+                    add(b, I(.op = SGX535_FS_TEX, .index = 3, .dim = 3, .comp = SGX535_FS_TEX_LOD,
+                             .src = {c[0], c[1], c[2], lod}));
+                for (unsigned k = 0; k < 4; k++)
+                    c[k] = add(b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)k, .src = {tex}));
+                for (unsigned k = 0; flow && k < 4; k++)
+                    add(b, I(.op = SGX535_FS_STORE, .index = (uint16_t)k, .src = {c[k]}));
+                if (flow)
+                    add(b, I(.op = SGX535_FS_ENDIF));
+                for (unsigned k = 0; flow && k < 4; k++)
+                    c[k] = add(b, I(.op = SGX535_FS_LOAD, .index = (uint16_t)k));
+                outputs(b, c[0], c[1], c[2], c[3]);
+                CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK);
+                CHECK(body.uses_derivatives == mip && !smp_count(&body, "fds"));
+                /* an IF that skips the invalid pixels has no predicate there for the model */
+                for (unsigned stale = 0; stale < (flow && !mip ? 1u : 2u); stale++) {
+                    vmip_stale = stale;
+                    CHECK(vmip_quad(&key, coord, own, limit ? limited : none));
+                    vmip_stale = false;
+                    for (unsigned k = 0; k < 4; k++) {
+                        if (fabsf(own[0][k] - implicit[0][k]) >= 0x1p-10f)
+                            fprintf(stderr, "volume form %u lod %g flow %u stale %u: %g for %g\n",
+                                    form, (double)lods[l], flow, stale, (double)own[0][k],
+                                    (double)implicit[0][k]);
+                        CHECK(fabsf(own[0][k] - implicit[0][k]) < 0x1p-10f);
+                    }
+                    compared++;
+                }
+            }
+            distinct += l && memcmp(first, own[0], sizeof(first)) != 0;
+            memcpy(first, own[0], sizeof(first));
+        }
+    }
+    printf("padded volume at a LOD of its own: %u quads compared, %u unlike the one before\n",
+           compared, distinct);
+    CHECK(distinct > 60);
+    padded_linear = false;
+    const unsigned n0[3] = {9, 7, 3}, p0[3] = {16, 8, 4};
+    memcpy(padded_n, n0, sizeof(n0)), memcpy(padded_p, p0, sizeof(p0));
     texture_key = NULL;
     free(b);
 }
@@ -18969,6 +19292,7 @@ int main(int argc, char **argv)
     RUN(color_fractional_lod());
     RUN(color_lod_pressure());
     RUN(color_lod_unaffected());
+    RUN(own_lod_clamp());
     RUN(depth_levels_in_use());
     RUN(mixed_filters_in_use(&seed));
     RUN(depth_chain_shadow());
@@ -19037,6 +19361,7 @@ int main(int argc, char **argv)
     RUN(padded_volume_linear(&seed));
     RUN(padded_volume_mixed(&seed));
     RUN(padded_volume_mip(&seed));
+    RUN(padded_volume_own_lod(&seed));
     RUN(unit_filter_chain());
     RUN(unit_clamp_bias());
     RUN(volume_linear_in_use(&seed));

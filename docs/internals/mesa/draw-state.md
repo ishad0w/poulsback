@@ -1373,8 +1373,8 @@ a compile, is therefore only an attempt. Its call is drawn again with the varian
   knows none, the loop counts as cut; or
 - a read takes its gradients
   [inside an if or a loop](../compiler/fragment.md#levels-and-filters-made-in-use), for a level or a
-  filter that USE makes (`poulsback_fragment_level_in_flow`). A container's read, and one under two
-  filters with an LOD of its own, do not count. The program's picture is right, but such a read
+  filter that USE makes (`poulsback_fragment_level_in_flow`). A container's read, and one at an LOD of
+  its own, do not count. The program's picture is right, but such a read
   takes up to hundreds of instructions, and a variant may do without it or without the flow.
 
 Without a compile left, the program's draw stands as it is, or is skipped. Known limit: another

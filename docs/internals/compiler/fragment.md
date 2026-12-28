@@ -887,13 +887,14 @@ body with too many uniforms is counted as above, with the literals that remain i
 
 A program keeps `.skipinv` on its words unless it needs the quad's invalid
 pixels: then no word carries it (derivatives, an implicit-LOD or biased read
-that is not direct, any read of a chain whose level is chosen in USE, per-pixel flow).
+that is not direct, any read that chooses its texture words in USE, per-pixel flow).
 
 The texture unit reads in the invalid pixels as well: an SMP never carries `.skipinv`. Its
 coordinates and LOD may be stale there, since nothing takes the result. Its three state words may
-not, because they hold the texture's address. In SA they are the same for every pixel. A chain's
-read (`chain_levels`) copies the chosen level's words to temporaries, so at an explicit LOD
-too the program computes them in every pixel. How to check: `sample_state_valid` in
+not, because they hold the texture's address. In SA they are the same for every pixel. The
+read of a chain in rows, a depth chain or a padded volume's chain (`words_in_temporaries`) copies
+the chosen level's words to temporaries, so at an explicit LOD too the program computes them in
+every pixel. How to check: `sample_state_valid` in
 `test_sgx535_fs.c`, which every program of that test passes through.
 
 In a program without control flow, the words after the last derivative or such read feed
@@ -1949,8 +1950,9 @@ sampler bias, and 2 more again where its coordinate is made in USE.
 
 The first words stay for the reads that have no such form:
 
-- all of a sampler that the program also reads inside control flow, the reads outside it too, since
-  a gradient made there does not serve the clamp;
+- all of a sampler that the program also reads inside control flow without a LOD of the read's own,
+  the reads outside it too, since a gradient made there does not serve the clamp;
+- in a program with per-pixel flow all of a sampler that it reads inside control flow at any LOD;
 - all of a program that has no registers or constants left for it;
 - a NEAREST minification with a LINEAR magnification filter;
 - a wrap, a filter or a decode that USE makes;
@@ -2099,12 +2101,17 @@ reads keep the form of the two filters:
 - a volume with a side that is not a power of two, under a mip filter and a
   MAX_LOD: USE clamps its LOD, and no other form takes a shader's bias.
 
+Where USE chooses a level or a filter from gradients, a read at a LOD of its own takes that LOD
+instead: in every form of a 2D chain, of a volume and of a cube. It needs no gradients. Where the
+choice compares rho squared, 2 · 4^(k − 1) for level k, the explicit read compares its LOD with
+k − 1/2 (`level_edge`). A shader's bias has fewer forms.
+
 Clamps that leave one level of a chain in rows make a read of one level: the
 words and the `TEXSIZE` constants that USE filters with name that level.
 
 GLSL 1.20 fragment programs name a LOD only through `GL_ARB_shader_texture_lod` (the screen's
-`fragment_shader_texture_lod` cap). It is not offered, as a program with another way would lose
-draws: refused is the LOD of a cube whose side is no power of two. `MESA_EXTENSION_OVERRIDE=+GL_ARB_shader_texture_lod` turns it on for a test. Its reads with
+`fragment_shader_texture_lod` cap). It is not offered yet;
+`MESA_EXTENSION_OVERRIDE=+GL_ARB_shader_texture_lod` turns it on for a test. Its reads with
 gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
 `nir_lower_tex` makes of the gradients and the texture's size, raised to −30 where it is less:
 gradients of zero would make it minus infinity. That costs one instruction for each read, and none
@@ -2148,20 +2155,21 @@ R included:
 - each tap flags and clamps S and T;
 - every tap is the nearest volume read of three coordinates and no LOD.
 
-A single-plane NPOT volume's implicit nearest or linear read wraps each
+A single-plane NPOT volume's nearest or linear read, implicit or at a LOD, wraps each
 logical axis in USE, scales each nearest tap to the stored extent, and
 bounds it to logical texel centres. Linear weights and border flags use
 logical coordinates before that mapping.
 
 Under mixed filters (`SGX535_FS_VOLUME_MIN_LINEAR`, `_MAG_LINEAR`) the
 read first takes rho squared from the coarse gradients of all three
-coordinates at the logical size; at most 1 magnifies. A NEAREST choice
+coordinates at the logical size; at most 1 magnifies, as a LOD of the read's own does up to 0. A
+NEAREST choice
 runs the linear read with its fractions zeroed (tap 0 at floor(u N)).
 
 Under a mip filter (`SGX535_FS_VOLUME_MIP`, `volume_levels`,
 `volume_filter`):
 
-- lambda is 0.5 log2 of that rho squared plus the sampler's bias and a
+- lambda is 0.5 log2 of that rho squared, or the read's own LOD, plus the sampler's bias and a
   biased read's own (`texture3D(s, p, bias)`), clamped to the
   LOD range (`LOD`; the view keeps the whole chain, since a
   fractional MAX_LOD reads the level above it);
@@ -2201,9 +2209,9 @@ view.
 | --- | --- |
 | `REMAP` | one level whose filters agree (the unit's LOD does not matter) |
 | `FILTER` | a one-level cube whose min and mag filters differ (a mipmapped cube under them is refused by name), with the LOD of the quotient rule (plus the read's bias, or the read's own LOD) replacing the unit's |
-| `CHAIN` | min and mag NEAREST under NEAREST_MIPMAP_NEAREST over 2 to 11 levels, the level chosen in USE from thresholds of rho squared and read with that level as the LOD |
+| `CHAIN` | min and mag NEAREST under NEAREST_MIPMAP_NEAREST over 2 to 11 levels, the level chosen in USE from thresholds of rho squared, or of the read's own LOD, and read with that level as the LOD |
 
-A chain takes no explicit LOD and no bias. Texture compare, 2D reads and bordered wraps are refused.
+A chain takes no bias. Texture compare, 2D reads and bordered wraps are refused.
 
 #### The level of a power-of-two cube
 
@@ -2228,8 +2236,9 @@ adds to a replaced LOD, and only the whole part of MIN_LOD. A fraction that chan
 (`padded_min`) is one FMAX more in USE. With a bias in the shader, USE adds the sum of both biases
 within the limit, takes the sampler's off, within the limit too, and clamps. The draw's `LOD` bias
 is the sampler's own, since a shader's may take back what is past the limit; its clamps are less by
-the bias that the words hold. The level is up to 1/16 off under a sampler bias between eighths. A
-read whose level USE does not make (inside control flow, or by a LOD of its own), and every such read
+the bias that the words hold. A read at a LOD of its own is the unit's, but for `padded_min`, where
+USE raises the LOD to MIN_LOD. The level is up to 1/16 off under a sampler bias between eighths. A
+read whose level USE does not make (from gradients inside control flow), and every such read
 of a program that does not fit, is the unit's.
 
 `POT_BASE` applies, where the minification and magnification filters agree, to a view that starts
@@ -2245,7 +2254,9 @@ reads that level, the unit's read.
   clamps to MIN/MAX_LOD (`LOD`) and adds the first level again.
 - Without a mipmap filter, or on a one-level view, its levels end at the
   first, which it reads without gradients.
-- It takes implicit and biased reads; no unit read stands in.
+- A LOD of the read's own counts from the first level already: USE adds the sampler's bias, clamps
+  and adds the first level, without gradients.
+- No unit read stands in.
 
 #### Evidence
 

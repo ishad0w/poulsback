@@ -230,8 +230,8 @@ enum sgx535_fs_padded {
     SGX535_FS_PADDED_CHAIN,  /* min and mag NEAREST, NEAREST_MIPMAP_NEAREST: USE picks the level */
     /* A power-of-two cube's chain of any length, whose directions need no map. The unit's own LOD
      * is a level off, either way, in a quad whose pixels lie on more than one face, so USE
-     * computes GL's lambda and the unit reads at it; a read USE cannot make, or that does not fit,
-     * is the unit's. */
+     * computes GL's lambda and the unit reads at it; a read USE cannot make, one at a LOD of its own
+     * (but under padded_min), or one that does not fit, is the unit's. */
     SGX535_FS_PADDED_POT_CHAIN,
     /* The same from a level above 0, or under a MIN_LOD of 1 or more. The unit finds face f at f
      * times the bytes of the chain its words name (HW-TEX-001), so the words name the chain from
@@ -284,7 +284,9 @@ struct sgx535_fs_sampler {
     /* One more than the level that the LOD clamps hold a read of that chain at, but for a part of
      * the next: a read inside control flow takes it alone. 0: no such level. */
     uint8_t stride_held;
-    /* A full-view descriptor, the LOD clamped in USE; 2: and the sampler's bias added there. */
+    /* A full-view descriptor, the LOD clamped in USE, by an even value with the sampler's bias added
+     * there: 1 and 2 for every read, 3 and 4 for those at a LOD of their own alone, beside whose
+     * words the others keep the unit's. */
     uint8_t fractional_lod_clamp;
     /* A packed depth chain, or one level read under two filters. Filters are 0 nearest, 1 linear;
      * mip is 0 none, 1 nearest, 2 linear. */
@@ -420,19 +422,16 @@ static inline unsigned sgx535_fs_planes(const struct sgx535_fs_sampler *s)
     return s->result == SGX535_FS_RESULT_F32X4 ? 4u : s->result == SGX535_FS_RESULT_F16X4 ? 2u : 1u;
 }
 
-/* The most reads of the unit that one TEX becomes, under any key: of DIM coordinates, with COMP, a
+/* The most reads of the unit that one TEX becomes, under any key: of DIM coordinates, a
  * COMPARED one, in a program with per-pixel flow (PER_PIXEL) or without. The backend refuses to make
  * more (POULSBACK_SELFCHECK). */
-static inline unsigned sgx535_fs_most_reads(unsigned dim, unsigned comp, bool compared,
-                                            bool per_pixel)
+static inline unsigned sgx535_fs_most_reads(unsigned dim, bool compared, bool per_pixel)
 {
     if (per_pixel) /* the unit filters */
         return 1;
     /* a nearest read of each level of a chain, or else four texels of two levels and two slices, or
      * of four planes */
-    return dim == 2 && !compared && (comp == SGX535_FS_TEX_IMPLICIT || comp == SGX535_FS_TEX_BIAS)
-               ? SGX535_FS_MAX_STRIDE_LEVELS * 4u
-               : 16u;
+    return dim == 2 && !compared ? SGX535_FS_MAX_STRIDE_LEVELS * 4u : 16u;
 }
 
 /* In a TEXTURE or TEXTURE_DECODE constant's value: the words are an explicit LOD's read's, whose
@@ -586,8 +585,8 @@ struct sgx535_fs_program {
     uint8_t outer_guard; /* per-pixel flow with an if round its loops */
     uint8_t kill_pred;   /* p1 holds the passing condition (EMGD's discard form) */
     /* A read in uniform flow takes the coordinate's gradients there, for a level or a filter that
-     * USE makes: a variant without that flow is far shorter. Not told of a container's read, nor of
-     * one under two filters with an LOD of its own. */
+     * USE makes: a variant without that flow is far shorter. Not told of a container's read; one
+     * at a LOD of its own takes none. */
     uint8_t level_in_flow;
     /* Key witness asked for a truncation witness the program lacks: it runs per-pixel flow, where
      * the store is not measured, or did not fit with one. */

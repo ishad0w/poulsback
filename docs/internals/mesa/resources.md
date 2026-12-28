@@ -1079,8 +1079,9 @@ USE:
 Each level reads every plane (two for RGBA16F, four for RGBA32F). A nine-level read
 costs 9, 18 or 36 reads per pixel for one, two or four planes. The constants budget
 refuses chains whose per-plane words do not fit. This nearest-level form refuses
-a sampler LOD bias or a minimum LOD above 0, an explicit LOD, a rebased first level and borders;
-a shader's bias is taken.
+a sampler LOD bias or a minimum LOD above 0, a rebased first level and borders; a shader's bias and
+its own LOD are taken. In a program with per-pixel flow it refuses a read at an LOD of its own, and
+any read inside control flow.
 
 For BGRA8 stride chains without the
 [power-of-two copy](#bgra8-stride-mip-chains-with-a-linear-mip-filter), the fragment path also

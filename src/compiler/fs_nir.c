@@ -2572,11 +2572,7 @@ static const nir_loop *sure_loop(const struct adapter *a, nir_function_impl *imp
                 continue;
             const bool flat = t->sampler_dim == GLSL_SAMPLER_DIM_2D ||
                               t->sampler_dim == GLSL_SAMPLER_DIM_EXTERNAL;
-            reads += sgx535_fs_most_reads(flat ? 2 : 3,
-                                          t->op == nir_texop_txl   ? SGX535_FS_TEX_LOD
-                                          : t->op == nir_texop_txb ? SGX535_FS_TEX_BIAS
-                                                                   : SGX535_FS_TEX_IMPLICIT,
-                                          t->is_shadow, a->varying_flow);
+            reads += sgx535_fs_most_reads(flat ? 2 : 3, t->is_shadow, a->varying_flow);
         }
     }
     return reads <= SGX535_LOOP_SURE_READS ? first : NULL;

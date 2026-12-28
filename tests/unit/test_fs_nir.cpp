@@ -2078,7 +2078,7 @@ static void check_sure_reads()
         unsigned most; /* reads of the unit */
         bool per_pixel;
     } forms[] = {{"texture2D(s, x.xy)", 48, false},         {"texture2D(s, x.xy, 0.5)", 48, false},
-                 {"texture2DLod(s, x.xy, 1.0)", 16, false}, {"texture3D(v, x.xyz)", 16, false},
+                 {"texture2DLod(s, x.xy, 1.0)", 48, false}, {"texture3D(v, x.xyz)", 16, false},
                  {"textureCube(c, x.xyz)", 16, false},      {"shadow2D(d, x.xyz)", 16, false},
                  {"texture2DLod(s, x.xy, 1.0)", 1, true}};
     const auto kept = [](const std::string &rounds, bool per_pixel) {
