@@ -9421,6 +9421,19 @@ static void loop_budget(void)
     CHECK(sgx535_loop_cap(4u, 1415u) == 15828u && sgx535_loop_cap(1u, 1415u) == 15828u &&
           sgx535_loop_cap(SGX535_LOOP_N_OCC, 1415u) == 15828u &&
           sgx535_loop_cap(SGX535_LOOP_N_OCC + 1u, 1415u) == 14897u);
+    /* SGX535_LOOP_SURE_READS: the least cap of a round with as many reads, in the largest program,
+     * each of whose instructions waits for local memory (the 4), in a polygon pair's bands of two
+     * rows of 2048 pixels, which count twice, beside vertex loops */
+    for (uint64_t pixels = 2u * 2u * 2048u; pixels <= 2u * 2048u * 2048u; pixels *= 2u)
+        for (uint32_t k = 4u * SGX535_FS_MAX_WORDS / 2u; k; k /= 2u) {
+            static const struct sgx535_loop_trips unknown;
+            const struct sgx535_loop_draw l = sgx535_loop_draw(
+                &unknown, NULL, 0, pixels, 2u * 2u * 2048u, SGX535_LOOP_PRICE_OCC,
+                sgx535_loop_pixel_price(k, SGX535_LOOP_SURE_READS),
+                sgx535_loop_pixel_cap(pixels, 2u * 2u * 2048u, SGX535_FS_MAX_WORDS / 2u, k),
+                sgx535_loop_room(SGX535_LOOP_LEAST), true);
+            CHECK(l.cap >= 1u);
+        }
     CHECK(sgx535_loop_cap(UINT64_C(1) << 32, 1000u) ==
           0u); /* one round passes the budget: no body */
     CHECK(b != NULL);

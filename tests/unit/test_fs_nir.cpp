@@ -1409,6 +1409,12 @@ static float loop_bodies(const struct sgx535_fs_nir &ir, const struct sgx535_fs_
  * at a cap of 0 those from before it, whatever the temporaries held. Each program is compared with
  * the same loops on the host, whose tops count as the cap does; as a vertex program
  * (capped_vertex), then as a fragment program. */
+static bool keeps(const struct sgx535_fs_nir &ir)
+{
+    return std::any_of(ir.ir, ir.ir + ir.count, [](const struct sgx535_fs_instruction &in) {
+        return (in.op == SGX535_FS_LOAD || in.op == SGX535_FS_STORE) && in.comp;
+    });
+}
 static bool capped_fragment;
 static void capped_vertex(const char *fragment, bool per_instance,
                           void (*run)(int n, unsigned cap, float x, float y, float out[2]));
@@ -1417,11 +1423,29 @@ static void check_capped_values()
     static const char *const vertex =
         "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n";
     using Run = void (*)(int n, unsigned cap, float x, float y, float out[2]);
+    /* a program for FRAGMENT alone keeps values. One for SURE makes them in its first loop, which
+     * every draw gives a round: it keeps none there, but behind another loop it does. INNER: the same,
+     * but it also keeps a value of a loop in the first one. HANDED: the same, but the rounds hand the
+     * values on, so that it never keeps one */
+    enum Stage { BOTH, VERTEX, FRAGMENT, HANDED, SURE, INNER };
+#define TWELVE_STEPS                                                                               \
+    "a = max(b - 0.25, -a); b = max(a - 0.5, -b); a = max(b - 0.25, -a); b = max(a - 0.5, -b); "   \
+    "a = max(b - 0.25, -a); b = max(a - 0.5, -b); a = max(b - 0.25, -a); b = max(a - 0.5, -b); "   \
+    "a = max(b - 0.25, -a); b = max(a - 0.5, -b); a = max(b - 0.25, -a); b = max(a - 0.5, -b); "
+#define EACH_COLUMN(x, m)                                                                          \
+    x " = max(" x " - " m ".x, -" x "); " x " = max(" x " - " m ".y, -" x "); " x " = max(" x      \
+      " - " m ".z, -" x "); " x " = max(" x " - " m ".w, -" x "); "
+#define EACH_OF(x, m)                                                                              \
+    EACH_COLUMN(x, m "[0]") EACH_COLUMN(x, m "[1]") EACH_COLUMN(x, m "[2]") EACH_COLUMN(x, m "[3]")
+#define EACH_UNIFORM(x)                                                                            \
+    EACH_OF(x, "t")                                                                                \
+    EACH_OF(x, "u")                                                                                \
+    EACH_OF(x, "v") EACH_OF(x, "w") EACH_OF(x, "c") EACH_OF(x, "d") EACH_OF(x, "e") EACH_OF(x, "f")
     static const struct {
         const char *fragment;
         bool per_instance;
         Run run;
-        bool vertex_only;
+        Stage stage;
     } cases[] = {
         /* two values handed on, each to the other */
         {"uniform int n; void main() { float a = gl_TexCoord[0].x, b = gl_TexCoord[0].y; "
@@ -1547,12 +1571,313 @@ static void check_capped_values()
                  a = a * 0.5f + (float)n * 0.25f;
              out[0] = a, out[1] = (float)n * 0.25f;
          },
-         true},
+         VERTEX},
+        /* Loops whose rounds no draw knows, and values that a round makes and does not hand on:
+         * those of the last round that made them, or 0 where the cap let none do so. A loop that
+         * pixels leave by themselves: */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, h; "
+         "for (;;) { h = a * 3.0; a = a * 0.5 + 0.25; if (h > float(n) * 0.25) break; } "
+         "gl_FragColor = vec4(h, a, 0.0, 1.0); }\n",
+         true,
+         [](int n, unsigned cap, float a, float, float out[2]) {
+             unsigned top = 0;
+             float h = 0.0f;
+             while (++top <= cap) {
+                 h = a * 3.0f, a = a * 0.5f + 0.25f;
+                 if (h > (float)n * 0.25f)
+                     break;
+             }
+             out[0] = h, out[1] = a;
+         },
+         SURE},
+        /* a loop that they leave together, behind another one that may use the cap up; its value a
+         * sum, one of two by an if, or a sign's change of one */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, h, g, k = 1.0; "
+         "for (int i = 0; i < n; i++) a = a * 0.5 + 0.25; "
+         "for (;;) { h = a * 3.0; if (n > 3) g = -h; else { g = h + 1.0; a += 0.5; } a = a * 0.5; "
+         "k *= 2.0; if (k > float(n)) break; } gl_FragColor = vec4(-h + a, g, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float, float out[2]) {
+             unsigned top = 0;
+             float h = 0.0f, g = 0.0f, k = 1.0f;
+             for (int i = 0; ++top <= cap && i < n; i++)
+                 a = a * 0.5f + 0.25f;
+             while (++top <= cap) {
+                 h = a * 3.0f, g = n > 3 ? -h : h + 1.0f;
+                 a = (n > 3 ? a : a + 0.5f) * 0.5f;
+                 k *= 2.0f;
+                 if (k > (float)n)
+                     break;
+             }
+             out[0] = -h + a, out[1] = g;
+         },
+         FRAGMENT},
+        /* one loop in another: the inner one's value read in the outer one and behind both */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, h, s = 0.0, k = 1.0; "
+         "for (;;) { float j = 1.0; for (;;) { h = a * 3.0; a = a * 0.5 + 0.25; j *= 2.0; "
+         "if (j > float(n)) break; } s += h; k *= 2.0; if (k > float(n)) break; } "
+         "gl_FragColor = vec4(h, s, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float, float out[2]) {
+             unsigned top = 0;
+             float h = 0.0f, s = 0.0f, k = 1.0f;
+             while (++top <= cap) {
+                 const float s0 = s;
+                 float j = 1.0f;
+                 while (++top <= cap) {
+                     h = a * 3.0f, a = a * 0.5f + 0.25f, j *= 2.0f;
+                     if (j > (float)n)
+                         break;
+                 }
+                 s += h, k *= 2.0f;
+                 if (k > (float)n) {
+                     if (top > cap)
+                         s = s0;
+                     break;
+                 }
+             }
+             out[0] = h, out[1] = s;
+         },
+         FRAGMENT},
+        /* what the inner loop hands on, which is a value the outer one's rounds make */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, s, k = 1.0; "
+         "for (;;) { float j = 1.0; s = a; for (;;) { s = s * 0.5 + 0.25; j *= 2.0; "
+         "if (j > float(n)) break; } a = max(s * 3.0, -1.0); k *= 2.0; if (k > float(n)) break; } "
+         "gl_FragColor = vec4(s, a, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float, float out[2]) {
+             unsigned top = 0;
+             float s = 0.0f, k = 1.0f;
+             while (++top <= cap) {
+                 const float a0 = a;
+                 float j = 1.0f;
+                 s = a;
+                 while (++top <= cap) {
+                     s = s * 0.5f + 0.25f, j *= 2.0f;
+                     if (j > (float)n)
+                         break;
+                 }
+                 a = std::fmax(s * 3.0f, -1.0f), k *= 2.0f;
+                 if (k > (float)n) {
+                     if (top > cap)
+                         a = a0;
+                     break;
+                 }
+             }
+             out[0] = s, out[1] = a;
+         },
+         SURE},
+        /* behind a per-pixel guard */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, h = 0.5; "
+         "if (gl_TexCoord[0].y > 0.5) { float k = 1.0; for (;;) { "
+         "h = max(a * 3.0, -1.0); a = h * 0.25 + 0.25; k *= 2.0; if (k > float(n)) break; } h += 1.0; } "
+         "gl_FragColor = vec4(h, a, 0.0, 1.0); }\n",
+         true,
+         [](int n, unsigned cap, float a, float y, float out[2]) {
+             unsigned top = 0;
+             float h = 0.5f, k = 1.0f;
+             if (y > 0.5f) {
+                 h = 0.0f;
+                 while (++top <= cap) {
+                     h = std::fmax(a * 3.0f, -1.0f), a = h * 0.25f + 0.25f, k *= 2.0f;
+                     if (k > (float)n)
+                         break;
+                 }
+                 h += 1.0f;
+             }
+             out[0] = h, out[1] = a;
+         },
+         SURE},
+        /* the same, whose value is read behind the guard alone, where 0.5 stands for the others; and
+         * one that a loop in another makes, beside a value that has one from before the loops */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, h = 0.5; "
+         "if (gl_TexCoord[0].y > 0.5) { float k = 1.0; for (;;) { "
+         "h = max(a * 3.0, -1.0); a = h * 0.25 + 0.25; k *= 2.0; if (k > float(n)) break; } } "
+         "gl_FragColor = vec4(h, a, 0.0, 1.0); }\n",
+         true,
+         [](int n, unsigned cap, float a, float y, float out[2]) {
+             unsigned top = 0;
+             float h = y > 0.5f ? 0.0f : 0.5f;
+             for (float k = 1.0f; y > 0.5f && ++top <= cap;) {
+                 h = std::fmax(a * 3.0f, -1.0f), a = h * 0.25f + 0.25f, k *= 2.0f;
+                 if (k > (float)n)
+                     break;
+             }
+             out[0] = h, out[1] = a;
+         },
+         SURE},
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, h = 0.5, g = 0.25; "
+         "if (gl_TexCoord[0].y > 0.5) { float k = 1.0; g = a - 0.5; for (;;) { float j = 1.0; "
+         "for (;;) { h = max(a * 3.0, -1.0); a = h * 0.25 + 0.25; if (a > 0.0) g = -a; j *= 2.0; "
+         "if (j > float(n)) break; } k *= 2.0; if (k > float(n)) break; } } "
+         "gl_FragColor = vec4(h, g, 0.0, 1.0); }\n",
+         true,
+         [](int n, unsigned cap, float a, float y, float out[2]) {
+             unsigned top = 0;
+             const bool in = y > 0.5f;
+             float h = in ? 0.0f : 0.5f, g = in ? a - 0.5f : 0.25f;
+             for (float k = 1.0f; in && ++top <= cap;) {
+                 for (float j = 1.0f; ++top <= cap;) {
+                     h = std::fmax(a * 3.0f, -1.0f), a = h * 0.25f + 0.25f, j *= 2.0f;
+                     g = a > 0.0f ? -a : g;
+                     if (j > (float)n)
+                         break;
+                 }
+                 k *= 2.0f;
+                 if (k > (float)n)
+                     break;
+             }
+             out[0] = h, out[1] = g;
+         },
+         FRAGMENT},
+        /* one of the inner loop that only the outer one's rounds read, behind the inner */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, h, t = 0.5; "
+         "if (gl_TexCoord[0].y > 0.5) { float k = 1.0; for (;;) { float j = 1.0; "
+         "for (;;) { h = max(a * 3.0, -1.0); a = h * 0.25 + 0.25; j *= 2.0; if (j > float(n)) break; "
+         "h = a + 1.0; if (j * k > 7.0) break; } "
+         "t = h > 0.25 ? h : -a; k *= 2.0; if (k > float(n)) break; } } "
+         "gl_FragColor = vec4(t, a, 0.0, 1.0); }\n",
+         true,
+         [](int n, unsigned cap, float a, float y, float out[2]) {
+             unsigned top = 0;
+             const bool in = y > 0.5f;
+             float h = 0.0f, t = in ? 0.0f : 0.5f;
+             for (float k = 1.0f; in && ++top <= cap;) {
+                 for (float j = 1.0f; ++top <= cap;) {
+                     h = std::fmax(a * 3.0f, -1.0f), a = h * 0.25f + 0.25f, j *= 2.0f;
+                     if (j > (float)n)
+                         break;
+                     h = a + 1.0f;
+                     if (j * k > 7.0f)
+                         break;
+                 }
+                 t = h > 0.25f ? h : -a, k *= 2.0f;
+                 if (k > (float)n)
+                     break;
+             }
+             out[0] = t, out[1] = a;
+         },
+         INNER},
+        /* one that a round reads from its register behind other code: the cap ends the loop there */
+        {"uniform int n; void main() { float a, h = gl_TexCoord[0].y, g = 0.25, t = h; "
+         "if (gl_TexCoord[0].y > 0.6) { float k = 1.0; for (;;) { float j = 1.0; for (;;) { "
+         "g = j > 3.0 ? -g : g; a = -t; t = max(g - 0.25, -g); j *= 2.0; if (j > float(n)) break; } "
+         "h = max(a - 0.25, -h); k *= 2.0; if (k > float(n)) break; } } "
+         "gl_FragColor = vec4(h, t, 0.0, 1.0); }\n",
+         true,
+         [](int n, unsigned cap, float, float y, float out[2]) {
+             unsigned top = 0;
+             float a = 0.0f, h = y, g = 0.25f, t = y, last = y > 0.6f ? 0.0f : y;
+             for (float k = 1.0f; y > 0.6f && ++top <= cap;) {
+                 for (float j = 1.0f; ++top <= cap;) {
+                     g = j > 3.0f ? -g : g, a = -t, j *= 2.0f;
+                     last = t = std::fmax(g - 0.25f, -g);
+                     if (j > (float)n)
+                         break;
+                 }
+                 h = std::fmax(a - 0.25f, -h), k *= 2.0f;
+                 if (k > (float)n)
+                     break;
+             }
+             out[0] = h, out[1] = last;
+         },
+         FRAGMENT},
+        /* a register that no code behind its loop reads needs no 0: this program keeps nothing */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, b = gl_TexCoord[0].y; "
+         "if (gl_TexCoord[0].y > 0.5) { float k = 1.0; for (;;) { float j = k; for (;;) { "
+         "a = a * 0.5 + 0.25; j *= 2.0; if (j > float(n)) break; } k *= 2.0; "
+         "if (k > float(n)) break; } } gl_FragColor = vec4(a, b, 0.0, 1.0); }\n",
+         true,
+         [](int n, unsigned cap, float a, float b, float out[2]) {
+             unsigned top = 0;
+             for (float k = 1.0f; b > 0.5f && ++top <= cap;) {
+                 for (float j = k; ++top <= cap;) {
+                     a = a * 0.5f + 0.25f, j *= 2.0f;
+                     if (j > (float)n)
+                         break;
+                 }
+                 k *= 2.0f;
+                 if (k > (float)n)
+                     break;
+             }
+             out[0] = a, out[1] = b;
+         }},
+        /* a vector whose parts the rounds hand on */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, k = 1.0; vec4 r; "
+         "r.yzw = gl_TexCoord[0].yzw; r.x = a; for (;;) { r = r * 0.5 + 0.25; k *= 2.0; if (k > float(n)) break; } "
+         "gl_FragColor = r; }\n",
+         false,
+         [](int n, unsigned cap, float a, float b, float out[2]) {
+             unsigned top = 0;
+             for (float k = 1.0f; ++top <= cap;) {
+                 a = a * 0.5f + 0.25f, b = b * 0.5f + 0.25f, k *= 2.0f;
+                 if (k > (float)n)
+                     break;
+             }
+             out[0] = a, out[1] = b;
+         },
+         HANDED},
+        /* a condition that only a branch behind the loop reads */
+        {"uniform int n; void main() { float a = gl_TexCoord[0].x, b = gl_TexCoord[0].y, k = 1.0; "
+         "bool late; for (;;) { a = a * 0.5 + 0.25; k *= 2.0; late = k > 3.0; "
+         "if (k > float(n)) break; } if (late) { " TWELVE_STEPS "} "
+         "gl_FragColor = vec4(a, b, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float b, float out[2]) {
+             unsigned top = 0;
+             bool late = false;
+             for (float k = 1.0f; ++top <= cap;) {
+                 a = a * 0.5f + 0.25f, k *= 2.0f, late = k > 3.0f;
+                 if (k > (float)n)
+                     break;
+             }
+             for (unsigned i = 0; late && i < 12; i++)
+                 a = std::fmax(b - 0.25f, -a), b = std::fmax(a - 0.5f, -b);
+             out[0] = a, out[1] = b;
+         },
+         SURE},
+        /* uniforms past the registers, which the program reads from memory in the loop, the last one also
+         * behind it */
+        {"uniform int n; uniform mat4 t, u, v, w, c, d, e, f; void main() { float a = gl_TexCoord[0].x, "
+         "s = gl_TexCoord[0].y, k = 1.0; for (;;) { " EACH_UNIFORM(
+             "a") "k *= 2.0; "
+                  "if (k > float(n)) break; } gl_FragColor = vec4(a, s + f[3].w, 0.0, 1.0); }\n",
+         false,
+         [](int n, unsigned cap, float a, float s, float out[2]) {
+             unsigned top = 0;
+             for (float k = 1.0f; ++top <= cap;) {
+                 for (unsigned i = 0; i < 128; i++)
+                     a = std::fmax(a - 0.25f, -a);
+                 k *= 2.0f;
+                 if (k > (float)n)
+                     break;
+             }
+             out[0] = a, out[1] = cap ? s + 0.25f : s;
+         },
+         SURE},
     };
-    for (const auto &k : cases) {
+#undef TWELVE_STEPS
+#undef EACH_UNIFORM
+#undef EACH_OF
+#undef EACH_COLUMN
+    /* a loop of tops of its own ahead of the first one, whose number is above 0.5 on each way out */
+    const auto behind = [](std::string f) {
+        f.insert(f.find("for (;;)"),
+                 "float past = 1.0; for (;;) { past *= 2.0; if (past > float(n)) break; } "
+                 "a = past > 0.5 ? a : 9.0; ");
+        return f;
+    };
+    for (unsigned way = 0; way < 2u * std::size(cases); way++) {
+        const auto &k = cases[way / 2u];
+        const bool second = way & 1u;
+        if (second && k.stage < HANDED)
+            continue;
+        const std::string fragment = second ? behind(k.fragment) : k.fragment;
+        const bool kept = k.stage == FRAGMENT || k.stage == INNER || (second && k.stage == SURE);
         capped_fragment = false;
-        capped_vertex(k.fragment, k.per_instance, k.run);
-        if (k.vertex_only)
+        if (k.stage == BOTH || k.stage == VERTEX || (k.stage == HANDED && !second))
+            capped_vertex(k.fragment, k.per_instance, k.run);
+        if (k.stage == VERTEX)
             continue;
         capped_fragment = true;
         static struct sgx535_fs_nir ir;
@@ -1562,7 +1887,7 @@ static void check_capped_values()
         Textures textures;
         char directory[] = "/tmp/poulsback-fs-cap-XXXXXX";
         assert(mkdtemp(directory));
-        compile_pair(directory, 120, vertex, k.fragment, ir, body);
+        compile_pair(directory, 120, vertex, fragment.c_str(), ir, body);
         remove_pair(directory);
         uint32_t slot = 0;
         for (uint32_t c = 1; c < body.constant_count; c++)
@@ -1570,18 +1895,24 @@ static void check_capped_values()
                 slot = c;
         assert(slot && body.color_form == SGX535_FS_COLOR_FLOAT &&
                (bool)body.per_instance == k.per_instance);
+        if (keeps(ir) != kept) {
+            std::fprintf(stderr, "%s: keeps %d\n", fragment.c_str(), keeps(ir));
+            assert(false);
+        }
         std::vector<uint32_t> code(body.words, body.words + 2 * body.instruction_count);
         code.push_back(0);
         code.push_back(0xf8040140u);
-        for (unsigned cap = 0; cap <= 9; cap++)
+        for (unsigned cap = k.stage >= HANDED && !second; cap <= 9; cap++)
             for (int n = 0; n <= 7; n++)
                 for (int pixel = -8; pixel <= 8; pixel++) {
+                    const unsigned tops = !second ? 0 : n < 2 ? 1 : n < 4 ? 2 : 3; /* PAST's loop */
                     /* one pixel in all lanes: per-pixel flow runs alone */
                     const float x = (float)pixel * 0.125f, y = 0.6875f - x * 0.5f,
                                 limit = (float)cap;
                     float want[2];
                     std::memset(&in, 0, sizeof(in));
                     in.textures = &textures;
+                    std::fill(std::begin(in.uniform), std::end(in.uniform), bits(0.25f));
                     in.uniform[0] = (uint32_t)n;
                     in.height = 64.0f, in.ysign = 1.0f;
                     for (auto &varying : in.varying)
@@ -1591,20 +1922,190 @@ static void check_capped_values()
                     for (auto &lane : sim.pixel)
                         std::fill(std::begin(lane.r), std::end(lane.r), bits(77.0f));
                     if (!sgx535_sim_run(&sim, code.data(), (uint32_t)code.size() / 2u)) {
-                        std::fprintf(stderr, "%s: %s\n", k.fragment, sim.error);
+                        std::fprintf(stderr, "%s: %s\n", fragment.c_str(), sim.error);
                         assert(false);
                     }
-                    k.run(n, cap, x, y, want);
+                    k.run(n, cap > tops ? cap - tops : 0, x, y, want);
                     for (unsigned c = 0; c < 2; c++)
                         if (operand(&sim, 0, body.color[c]) != want[c]) {
                             std::fprintf(stderr,
                                          "%s: cap %u, n %d, x %g, component %u: %g, want %g\n",
-                                         k.fragment, cap, n, (double)x, c,
+                                         fragment.c_str(), cap, n, (double)x, c,
                                          (double)operand(&sim, 0, body.color[c]), (double)want[c]);
                             assert(false);
                         }
                 }
     }
+}
+/* Values kept for a loop that no round enters never cost a program its draw, nor memory that it does
+ * not need without them: vectors that each round makes and the code behind the loop reads, and one
+ * number of a branch. Every program computes the same as on the host, and as many are kept as the
+ * program has room for. A first loop ahead of it (W) lets the second one keep any. */
+static void check_kept_room()
+{
+    static const char *const vertex =
+        "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n";
+    static struct sgx535_fs_nir ir, bare;
+    static struct sgx535_fs_program body, without;
+    static struct sgx535_sim sim;
+    static Inputs in;
+    Textures textures;
+    unsigned kept = 0, dropped = 0, refused = 0;
+    const auto local = [](const struct sgx535_fs_program &p) {
+        return std::any_of(p.constant + 1, p.constant + p.constant_count,
+                           [](const auto &c) { return c.kind == SGX535_FS_CONSTANT_LOCAL; });
+    };
+    for (unsigned count = 1; count <= 17; count++) {
+        std::string f = "uniform int n; void main() { vec4 x = gl_TexCoord[0]; float g, k = 1.0; "
+                        "vec4 q = vec4(0.0)";
+        char directory[] = "/tmp/poulsback-fs-kept-XXXXXX";
+        for (unsigned i = 0; i < count; i++)
+            f += ", h" + std::to_string(i);
+        f += "; float w = 1.0; for (;;) { w *= 2.0; if (w > float(n)) break; } "
+             "x = w > 0.5 ? x : x.yzwx; for (;;) { x = x.yzwx * 0.5 + 0.25; ";
+        for (unsigned i = 0; i < count; i++)
+            f += "h" + std::to_string(i) + (i & 1u ? " = -max(x, " : " = max(x.wzyx, ") +
+                 std::to_string(i) + ".0 * 0.0625); ";
+        f += "g = x.x; if (k > 3.0) { ";
+        for (unsigned i = 0; i < 16; i++)
+            f += "g = max(x.y - 0.25, -g); g = max(x.z - 0.5, -g); ";
+        f += "} k *= 2.0; if (k > float(n)) break; } ";
+        for (unsigned i = 0; i < count; i++)
+            f += "q = max(q.yzwx - 0.125, h" + std::to_string(i) + "); ";
+        f += "gl_FragColor = q + g; }\n";
+        assert(mkdtemp(directory));
+        compile_pair(directory, 120, vertex, f.c_str(), ir, body);
+        remove_pair(directory);
+        /* the same program with nothing left out, which needs memory or is refused */
+        bare = ir;
+        for (uint32_t i = 0; i < bare.count; i++)
+            if (bare.ir[i].op == SGX535_FS_LOAD || bare.ir[i].op == SGX535_FS_STORE)
+                bare.ir[i].comp = 0;
+        const bool whole =
+                       sgx535_fs_compile(bare.ir, bare.count, &bare.key, &without) == SGX535_FS_OK,
+                   same = whole && without.instruction_count == body.instruction_count &&
+                          !std::memcmp(without.words, body.words, 8u * body.instruction_count);
+        if (local(body) && count < 13) {
+            std::fprintf(stderr, "%u kept vectors: memory\n", count);
+            assert(false);
+        }
+        assert(same || !whole || local(without));
+        kept += keeps(ir) && same, dropped += keeps(ir) && !same, refused += !keeps(ir);
+        std::vector<uint32_t> code(body.words, body.words + 2 * body.instruction_count);
+        code.push_back(0);
+        code.push_back(0xf8040140u);
+        for (int n = 0; n <= 5; n++) {
+            float x[4] = {0.5f, -0.25f, 0.75f, 1.0f}, q[4] = {}, g;
+            std::memset(&in, 0, sizeof(in));
+            in.textures = &textures;
+            in.uniform[0] = (uint32_t)n;
+            in.height = 64.0f, in.ysign = 1.0f;
+            for (auto &varying : in.varying)
+                std::copy(x, x + 4, varying[VARYING_SLOT_TEX0]);
+            load(&sim, &ir, &body, in);
+            for (auto &lane : sim.pixel)
+                std::fill(std::begin(lane.r), std::end(lane.r), bits(77.0f));
+            if (!sgx535_sim_run(&sim, code.data(), (uint32_t)code.size() / 2u)) {
+                std::fprintf(stderr, "%s: %s\n", f.c_str(), sim.error);
+                assert(false);
+            }
+            for (float k = 2.0f;; k *= 2.0f) {
+                const float y = x[0];
+                for (unsigned c = 0; c < 4; c++)
+                    x[c] = (c < 3 ? x[c + 1] : y) * 0.5f + 0.25f;
+                g = x[0];
+                for (unsigned i = 0; k > 6.0f && i < 16; i++)
+                    g = std::fmax(x[1] - 0.25f, -g), g = std::fmax(x[2] - 0.5f, -g);
+                if (k > (float)n)
+                    break;
+            }
+            for (unsigned i = 0; i < count; i++) {
+                const float y = q[0], least = (float)i * 0.0625f;
+                for (unsigned c = 0; c < 4; c++)
+                    q[c] = std::fmax((c < 3 ? q[c + 1] : y) - 0.125f,
+                                     i & 1u ? -std::fmax(x[c], least) : std::fmax(x[3 - c], least));
+            }
+            for (unsigned c = 0; c < 4; c++)
+                if (operand(&sim, 0, body.color[c]) != q[c] + g) {
+                    std::fprintf(stderr, "%s: n %d, component %u: %g, want %g\n", f.c_str(), n, c,
+                                 (double)operand(&sim, 0, body.color[c]), (double)(q[c] + g));
+                    assert(false);
+                }
+        }
+    }
+    std::printf("KEPT_ROOM %u with the values, %u without, %u past the IR\n", kept, dropped,
+                refused);
+    assert(kept && dropped && refused);
+}
+/* The 0 of a register (keep_registers) does not cost a program its draw either: with every length up
+ * to the one where it no longer fits the IR. */
+static void check_kept_register_room()
+{
+    static const char *const vertex =
+        "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n";
+    static struct sgx535_fs_nir ir;
+    static struct sgx535_fs_program body;
+    unsigned steps = 0;
+    do {
+        std::string f = "uniform int n; void main() { float a = gl_TexCoord[0].x, "
+                        "b = gl_TexCoord[0].y, h = 0.5; ";
+        for (unsigned i = 0; i < steps; i++)
+            f += i & 1u ? "b = a + b; " : "a = a * b; ";
+        f += "if (gl_TexCoord[0].y > 0.5) { float k = 1.0, w = 1.0; for (;;) { w *= 2.0; "
+             "if (w > float(n)) break; } a = w > 0.5 ? a : b; for (;;) { h = max(a * 3.0, -1.0); "
+             "a = h * 0.25 + 0.25; k *= 2.0; if (k > float(n)) break; } } "
+             "gl_FragColor = vec4(h, a, b, 1.0); }\n";
+        char directory[] = "/tmp/poulsback-fs-kept-XXXXXX";
+        assert(mkdtemp(directory));
+        compile_pair(directory, 120, vertex, f.c_str(), ir, body);
+        remove_pair(directory);
+        assert(keeps(ir) || steps);
+        steps += steps ? 1u : SGX535_FS_MAX_INSTRUCTIONS - ir.count - 8u;
+    } while (keeps(ir));
+    std::printf("KEPT_REGISTER_ROOM %u steps, IR %u\n", steps - 1u, ir.count);
+}
+/* The first loop keeps a value for a cap of 0 only where its reads could make a round too dear for a
+ * draw to give it one (SGX535_LOOP_SURE_READS): each as many as its form may become, one where the
+ * pixels leave by themselves. */
+static void check_sure_reads()
+{
+    static const char *const vertex =
+        "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n";
+    static struct sgx535_fs_nir ir;
+    static struct sgx535_fs_program body;
+    static const struct {
+        const char *read;
+        unsigned most; /* reads of the unit */
+        bool per_pixel;
+    } forms[] = {{"texture2D(s, x.xy)", 48, false},         {"texture2D(s, x.xy, 0.5)", 48, false},
+                 {"texture2DLod(s, x.xy, 1.0)", 16, false}, {"texture3D(v, x.xyz)", 16, false},
+                 {"textureCube(c, x.xyz)", 16, false},      {"shadow2D(d, x.xyz)", 16, false},
+                 {"texture2DLod(s, x.xy, 1.0)", 1, true}};
+    const auto kept = [](const std::string &rounds, bool per_pixel) {
+        const std::string f =
+            "#extension GL_ARB_shader_texture_lod : enable\n"
+            "uniform int n; uniform sampler2D s; uniform sampler3D v; uniform samplerCube c; "
+            "uniform sampler2DShadow d; void main() { vec4 x = gl_TexCoord[0]; float h, k = 1.0; "
+            "for (;;) { " +
+            rounds + "k *= 2.0; if (" + (per_pixel ? "h" : "k") +
+            " > float(n)) break; } gl_FragColor = vec4(h, x.xyz); }\n";
+        char directory[] = "/tmp/poulsback-fs-sure-XXXXXX";
+        assert(mkdtemp(directory));
+        compile_pair(directory, 120, vertex, f.c_str(), ir, body);
+        remove_pair(directory);
+        assert((bool)body.per_instance == per_pixel);
+        return keeps(ir);
+    };
+    for (const auto &form : forms)
+        for (unsigned more = 0; more < 2; more++) {
+            std::string rounds;
+            for (unsigned i = 0; i < SGX535_LOOP_SURE_READS / form.most + more; i++)
+                rounds += std::string("x = x.yzwx * 0.5 + ") + form.read + "; ";
+            if (kept(rounds + "h = x.x * 3.0; ", form.per_pixel) != (bool)more) {
+                std::fprintf(stderr, "%s, %u: keeps %d\n", form.read, more, !more);
+                assert(false);
+            }
+        }
 }
 /* An AND of a varying's compare and a uniform's becomes a select by the first, in either order: the
  * draw supplies the other one's number, and the program keeps the difference and two moves. */
@@ -3210,6 +3711,9 @@ static void self_checks()
     check_loop_trips();
     check_loop_exits();
     check_capped_values();
+    check_kept_room();
+    check_kept_register_room();
+    check_sure_reads();
     check_own_nan();
     check_vertex_loop_trips();
 }

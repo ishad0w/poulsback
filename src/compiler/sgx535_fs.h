@@ -71,7 +71,8 @@ enum sgx535_fs_op {
     SGX535_FS_KILL = 24, /* the pixel is discarded where src0 != 0 */
     SGX535_FS_OUTPUT,    /* index: enum sgx535_fs_output; src0 */
     SGX535_FS_STORE,     /* VAR index = src0; imm 1: only when the draw's cap has ended a loop */
-    SGX535_FS_LOAD,      /* the current value of VAR index */
+    SGX535_FS_LOAD,      /* the current value of VAR index. comp 1, also of a STORE: only for a loop
+                          * that the cap ends before any round, and dropped where there is no room */
     SGX535_FS_IF,        /* src0 != 0; imm 1: the per-pixel guard around the loops */
     SGX535_FS_ELSE,
     SGX535_FS_ENDIF,
@@ -417,6 +418,21 @@ static inline bool sgx535_fs_pair_read(const struct sgx535_fs_instruction *ir,
 static inline unsigned sgx535_fs_planes(const struct sgx535_fs_sampler *s)
 {
     return s->result == SGX535_FS_RESULT_F32X4 ? 4u : s->result == SGX535_FS_RESULT_F16X4 ? 2u : 1u;
+}
+
+/* The most reads of the unit that one TEX becomes, under any key: of DIM coordinates, with COMP, a
+ * COMPARED one, in a program with per-pixel flow (PER_PIXEL) or without. The backend refuses to make
+ * more (POULSBACK_SELFCHECK). */
+static inline unsigned sgx535_fs_most_reads(unsigned dim, unsigned comp, bool compared,
+                                            bool per_pixel)
+{
+    if (per_pixel) /* the unit filters */
+        return 1;
+    /* a nearest read of each level of a chain, or else four texels of two levels and two slices, or
+     * of four planes */
+    return dim == 2 && !compared && (comp == SGX535_FS_TEX_IMPLICIT || comp == SGX535_FS_TEX_BIAS)
+               ? SGX535_FS_MAX_STRIDE_LEVELS * 4u
+               : 16u;
 }
 
 /* In a TEXTURE or TEXTURE_DECODE constant's value: the words are an explicit LOD's read's, whose

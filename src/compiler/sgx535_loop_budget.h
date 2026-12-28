@@ -63,6 +63,12 @@ static inline uint32_t sgx535_loop_pixel_cap(uint64_t pixels, uint64_t rows2, ui
     return sgx535_loop_cap(pixels < band ? pixels : band, instructions);
 }
 
+/* A round of a fragment program's loops with at most this many reads runs in every draw: its cap is
+ * at least 1. The dearest such round is that of a program of local accesses alone, in both faces of
+ * a polygon pair 2048 pixels wide beside vertex loops. loop_budget() in test_sgx535_fs.c works its
+ * cap out: a change of a price or a limit here may need another number. */
+#define SGX535_LOOP_SURE_READS 100u
+
 /* What a round costs an instance in a job's charges, twice its time at SGX535_LOOP_RATE. Measured
  * on a GMA 500: loops of pixels run 390 million instructions a second, a read that misses the cache
  * takes as long as 60 of them, and the slowest loop of a vertex program, over an array in local

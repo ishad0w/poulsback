@@ -264,8 +264,11 @@ When the driver can tell that it cut a loop, it says so: the `loop_truncated` co
 
 - A vertex program loop whose bound the driver cannot know runs at most the loop cap without a
   report.
-- A loop the cap ends leaves with the values of whole rounds, but for a gap in fragment programs
-  named in [counting rounds](../internals/compiler/index.md#counting-rounds).
+- A loop the cap ends leaves each value as a whole round made it, not always the same round. Where
+  no round ran, it is 0 or what it was before the loop. In fragment programs whose bounds are all
+  known, and in those that have no registers left for it, a value that each round computes anew is
+  undefined where no round ran
+  ([counting rounds](../internals/compiler/index.md#counting-rounds)).
 
 ## Integers in shaders
 

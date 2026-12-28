@@ -3904,8 +3904,16 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
                               (uint32_t)in->index << 2 | in->comp);
     case SGX535_FS_SYSTEM:
         return system_value(e, i);
-    case SGX535_FS_TEX:
-        return texture(e, i);
+    case SGX535_FS_TEX: {
+        const uint32_t before = e->loop_reads;
+        const enum sgx535_fs_status status = texture(e, i);
+        if (POULSBACK_SELFCHECK && status == SGX535_FS_OK &&
+            e->loop_reads - before >
+                sgx535_fs_most_reads(in->dim, in->comp, in->imm, e->out->per_instance))
+            return fail(e, i, "more reads than a texture instruction may take",
+                        SGX535_FS_ERR_ARGUMENT);
+        return status;
+    }
     case SGX535_FS_FETCH:
         return fetch(e, i);
     case SGX535_FS_LOCAL_INDEX:
@@ -6198,17 +6206,64 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
     return status;
 }
 
+/* Leaves the marked STOREs and LOADs (comp 1) out of IR, in place: what read such a LOAD reads the
+ * value that a round stored or, of a VAR that holds one already, the round's own LOAD. False when
+ * there are none. */
+static bool drop_kept(struct sgx535_fs_instruction *ir, uint32_t count)
+{
+    uint16_t held[SGX535_FS_MAX_VARS] = {0}, value[SGX535_FS_MAX_INSTRUCTIONS];
+    uint8_t held_mod[SGX535_FS_MAX_VARS] = {0}, mod[SGX535_FS_MAX_INSTRUCTIONS];
+    bool any = false;
+    for (uint32_t i = 0; i < count && !any; i++)
+        any = (ir[i].op == SGX535_FS_STORE || ir[i].op == SGX535_FS_LOAD) && ir[i].comp;
+    if (!any || count > SGX535_FS_MAX_INSTRUCTIONS)
+        return false;
+    for (uint32_t i = 0; i < count; i++) {
+        struct sgx535_fs_instruction *in = &ir[i];
+        for (unsigned k = 0; k < sgx535_fs_sources(in); k++) {
+            const uint16_t v = in->src[k];
+            if (!(in->mod[k] & SGX535_USE_ABS))
+                in->mod[k] ^= mod[v];
+            in->src[k] = value[v];
+        }
+        value[i] = (uint16_t)i, mod[i] = 0;
+        if (in->op != SGX535_FS_STORE && in->op != SGX535_FS_LOAD)
+            continue;
+        if (in->op == SGX535_FS_LOAD && in->comp)
+            value[i] = held[in->index], mod[i] = held_mod[in->index];
+        else if (in->op == SGX535_FS_LOAD)
+            held[in->index] = (uint16_t)i, held_mod[in->index] = 0;
+        else if (in->comp)
+            held[in->index] = in->src[0], held_mod[in->index] = in->mod[0];
+        if (in->comp)
+            *in = (struct sgx535_fs_instruction){.op = SGX535_FS_CONST};
+    }
+    return true;
+}
+
 /* Pairs of coordinates can leave temporaries unused between them, and conditional moves keep their
  * conditions and copies in some: a program that then finds too few goes without the pairs, and then
  * without the moves too, which takes the fewest. A read needs its temporaries side by side, and
- * which ones are free there is another thing in each form, so the moves go with the pairs first. */
+ * which ones are free there is another thing in each form, so the moves go with the pairs first.
+ * Each form goes without the marked STOREs and LOADs before the next one is tried. */
 static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir, uint32_t count,
                                           const struct sgx535_fs_key *key,
                                           struct sgx535_fs_program *out)
 {
     enum sgx535_fs_status status = SGX535_FS_ERR_LIMIT;
-    for (unsigned form = 0; form < 4u && status == SGX535_FS_ERR_LIMIT; form++)
+    struct sgx535_fs_instruction *without = NULL;
+    for (unsigned form = 0; form < 4u && status == SGX535_FS_ERR_LIMIT; form++) {
         status = compile_form(ir, count, key, !(form & 1u), form > 1u, true, out);
+        if (status == SGX535_FS_ERR_LIMIT && !form &&
+            (without = malloc((count + 1u) * sizeof(*without)))) {
+            memcpy(without, ir, count * sizeof(*ir));
+            if (!drop_kept(without, count))
+                free(without), without = NULL;
+        }
+        if (status == SGX535_FS_ERR_LIMIT && without)
+            status = compile_form(without, count, key, !(form & 1u), form > 1u, true, out);
+    }
+    free(without);
     return status;
 }
 
@@ -6574,6 +6629,8 @@ static enum sgx535_fs_status spill_rounds(struct spill *s, const struct sgx535_f
                        refused ? !strcmp(out->reason, "constants")
                                : status == SGX535_FS_OK && literals && out->constant_count > room;
         const uint32_t at = out->failed_at;
+        if (refused) /* it was without them */
+            (void)drop_kept(s->ir[from], n);
         /* The registers of a read must also lie side by side, which may take several rounds at the
          * same one: from the third on they move more than one value. */
         repeats = temporaries && at == again ? repeats + 1u : 0;

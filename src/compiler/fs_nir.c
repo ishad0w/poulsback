@@ -322,15 +322,44 @@ static void close_loop(nir_function_impl *impl, nir_loop *loop)
         }
     }
 }
-static void close_loops(nir_function_impl *impl, struct exec_list *list)
+/* Puts the vectors that LOOP's rounds only make for code behind it together there instead, so that
+ * close_loop finds each part that the rounds hand on. */
+static void vectors_behind(nir_function_impl *impl, nir_loop *loop)
+{
+    nir_block *exit = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+    nir_foreach_block_in_cf_node(b, &loop->cf_node) nir_foreach_instr(in, b)
+    {
+        nir_instr *behind = NULL;
+        if (in->type != nir_instr_type_alu || !nir_op_is_vec(nir_instr_as_alu(in)->op))
+            continue;
+        nir_foreach_use_including_if_safe(use, &nir_instr_as_alu(in)->def)
+        {
+            if (block_inside_loop(use_block(use), loop))
+                continue;
+            if (!behind) {
+                behind = nir_instr_clone(impl->function->shader, in);
+                nir_instr_insert(nir_after_phis(exit), behind);
+                nir_instr_as_alu(behind)->def.divergent =
+                    nir_instr_as_alu(in)->def.divergent || nir_loop_is_divergent(loop);
+            }
+            nir_src_rewrite(use, &nir_instr_as_alu(behind)->def);
+        }
+    }
+}
+/* CUT: the draw may cut a loop without a known bound, and the vectors count too, but not those of
+ * SURE (sure_loop). */
+static void close_loops(nir_function_impl *impl, struct exec_list *list, bool cut,
+                        const nir_loop *sure)
 {
     foreach_list_typed(nir_cf_node, node, node, list)
     {
         if (node->type == nir_cf_node_if) {
-            close_loops(impl, &nir_cf_node_as_if(node)->then_list);
-            close_loops(impl, &nir_cf_node_as_if(node)->else_list);
+            close_loops(impl, &nir_cf_node_as_if(node)->then_list, cut, sure);
+            close_loops(impl, &nir_cf_node_as_if(node)->else_list, cut, sure);
         } else if (node->type == nir_cf_node_loop) {
-            close_loops(impl, &nir_cf_node_as_loop(node)->body);
+            close_loops(impl, &nir_cf_node_as_loop(node)->body, cut, sure);
+            if (cut && nir_cf_node_as_loop(node) != sure)
+                vectors_behind(impl, nir_cf_node_as_loop(node));
             close_loop(impl, nir_cf_node_as_loop(node));
         }
     }
@@ -558,6 +587,8 @@ enum {
     /* Those of a few elements as selects at a pixel's index too: tried before INTEGER_SELECTS, so
      * that the larger ones beside them stay fetches. */
     FEW_SELECTS = 16384,
+    /* No keep_values: what they add is past what the IR holds. */
+    NO_KEEPS = 32768,
     /* A table that is in memory for a standing loop's counter alone stays a variable
      * (move_arrays). */
     COUNTED_TREES = 131072,
@@ -593,6 +624,11 @@ struct adapter {
     struct sgx535_fs_nir *out;
     struct ref *def; /* [index * 4 + component] */
     unsigned defs;
+    /* The components (as in def) that code behind a loop reads though no round hands them on, each
+     * with a VAR (keep_values); NULL when the draw knows every loop's rounds. */
+    BITSET_WORD *kept;
+    const nir_loop *sure;                 /* sure_loop(), or NULL */
+    bool keeps;                           /* there is one */
     uint16_t phi_var[SGX535_FS_MAX_VARS]; /* the VAR of each phi_def, a def index * 4 + component */
     unsigned phi_def[SGX535_FS_MAX_VARS], phis;
     uint16_t location_slot[VARYING_SLOT_MAX];
@@ -2518,6 +2554,166 @@ static void capped_exit(struct adapter *a, nir_loop *loop)
         emit(a, store[k]);
 }
 
+/* Whether the backend runs INSTR, of a loop's first block, before it tests the cap (hands_on): a phi,
+ * or a register's load that nothing else of the round precedes. */
+static bool ahead_of_cap(nir_instr *instr)
+{
+    for (; instr; instr = nir_instr_prev(instr))
+        if (instr->type != nir_instr_type_phi && instr->type != nir_instr_type_load_const &&
+            (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_load_reg))
+            return false;
+    return true;
+}
+/* Whether S has no value before code of LOOP has run: neither a constant nor a uniform the draw
+ * keeps beside the program, nor what the loop's top reads before it tests the cap. */
+static bool made_by_round(const struct adapter *a, nir_scalar s, nir_loop *loop)
+{
+    unsigned first;
+    for (s = nir_scalar_chase_movs(s);
+         nir_scalar_is_alu(s) &&
+         (nir_scalar_alu_op(s) == nir_op_fneg || nir_scalar_alu_op(s) == nir_op_fabs);)
+        s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+    nir_instr *instr = nir_def_instr(s.def);
+    if (instr->type == nir_instr_type_intrinsic) {
+        nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+        if (in->intrinsic == nir_intrinsic_load_uniform &&
+            nir_intrinsic_base(in) < (int)MEMORY_BASE && uniform_first(in, &first) &&
+            first + s.comp < SGX535_FS_UNIFORM_DWORDS && !BITSET_TEST(a->spill, first + s.comp))
+            return false;
+    }
+    return inside_loop(s.def, loop) && instr->type != nir_instr_type_load_const &&
+           instr->type != nir_instr_type_undef &&
+           !(instr->block == nir_loop_first_block(loop) && ahead_of_cap(instr));
+}
+/* The program's first outermost loop, if every draw lets a round of it run: no loop before or around
+ * it uses the cap up, and the reads in the loops, each as many as it may become, leave a cap of 1 at
+ * least. */
+static const nir_loop *sure_loop(const struct adapter *a, nir_function_impl *impl)
+{
+    const nir_loop *first = NULL;
+    uint32_t reads = 0;
+    nir_foreach_block(b, impl)
+    {
+        nir_loop *loop = enclosing_loop(&b->cf_node);
+        for (nir_loop *l = first ? NULL : loop; l; l = enclosing_loop(&l->cf_node))
+            first = l;
+        nir_foreach_instr(instr, b)
+        {
+            const nir_tex_instr *t =
+                loop && instr->type == nir_instr_type_tex ? nir_instr_as_tex(instr) : NULL;
+            if (!t || t->op == nir_texop_txs)
+                continue;
+            const bool flat = t->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+                              t->sampler_dim == GLSL_SAMPLER_DIM_EXTERNAL;
+            reads += sgx535_fs_most_reads(flat ? 2 : 3,
+                                          t->op == nir_texop_txl   ? SGX535_FS_TEX_LOD
+                                          : t->op == nir_texop_txb ? SGX535_FS_TEX_BIAS
+                                                                   : SGX535_FS_TEX_IMPLICIT,
+                                          t->is_shadow, a->varying_flow);
+        }
+    }
+    return reads <= SGX535_LOOP_SURE_READS ? first : NULL;
+}
+/* Whether each whole round of the sure loop runs B, so that the cap leaves what B makes with a
+ * value. An inner loop's code is no such B: the cap may end that loop in the first round. */
+static bool surely_run(const struct adapter *a, nir_block *b)
+{
+    const nir_loop *loop = enclosing_loop(&b->cf_node);
+    if (!loop || loop != a->sure)
+        return false;
+    nir_foreach_block_in_cf_node(back, (nir_cf_node *)&loop->cf_node)
+    {
+        if ((back->successors[0] == nir_loop_first_block((nir_loop *)loop) ||
+             back->successors[1] == nir_loop_first_block((nir_loop *)loop)) &&
+            !nir_block_dominates(b, back))
+            return false;
+    }
+    return true;
+}
+static bool read_behind(nir_def *d, nir_loop *loop)
+{
+    nir_foreach_use_including_if(use, d) if (!block_inside_loop(use_block(use), loop)) return true;
+    return false;
+}
+/* A value that a round of LOOP makes anew and code behind the loop reads: the cap may end the loop
+ * before any round, but the sure loop. So a VAR holds it, 0 from in front of the outermost such loop
+ * (ENTRY) and then what each round stores (keep_stores), and the code behind the loop reads that. The
+ * mark on these (comp 1) lets the backend leave them out of a program that has no room for them. */
+static void keep_values(struct adapter *a, nir_loop *loop, bool entry)
+{
+    nir_foreach_block_in_cf_node(b, &loop->cf_node) nir_foreach_instr(instr, b)
+    {
+        nir_def *d = nir_instr_def(instr);
+        if (!d || !read_behind(d, loop) || surely_run(a, b))
+            continue;
+        for (unsigned c = 0; c < d->num_components; c++) {
+            if (!made_by_round(a, nir_get_scalar(d, c), loop))
+                continue;
+            if (!entry)
+                bind(a, d, c,
+                     (struct sgx535_fs_instruction){
+                         .op = SGX535_FS_LOAD, .comp = 1, .index = phi_var(a, d, c)});
+            else if (!BITSET_TEST(a->kept, d->index * 4u + c))
+                emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_STORE,
+                                                       .comp = 1,
+                                                       .index = phi_var(a, d, c),
+                                                       .src = {constant(a, 0.0f)}});
+            BITSET_SET(a->kept, d->index * 4u + c);
+            a->keeps = true;
+        }
+    }
+}
+/* At the end of B: a phi's VAR holds it already. */
+static void keep_stores(struct adapter *a, nir_block *b)
+{
+    nir_foreach_instr(instr, b)
+    {
+        const nir_def *d = nir_instr_def(instr);
+        for (unsigned c = 0; d && instr->type != nir_instr_type_phi && c < d->num_components; c++) {
+            if (!BITSET_TEST(a->kept, d->index * 4u + c))
+                continue;
+            const struct ref r = get(a, d, c);
+            emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_STORE,
+                                                   .comp = 1,
+                                                   .index = phi_var(a, d, c),
+                                                   .src = {r.v},
+                                                   .mod = {r.mod}});
+        }
+    }
+}
+/* The same where the values are in registers (outer_guard): 0, ahead of the outermost LOOP, in each
+ * register that its rounds write and code behind the writing loop reads. One written earlier keeps
+ * what it has, and one that each whole round of the sure loop writes, and no inner loop, needs none. */
+static void keep_registers(struct adapter *a, nir_function_impl *impl, nir_loop *loop)
+{
+    nir_metadata_require(impl, nir_metadata_block_index);
+    const unsigned first = nir_loop_first_block(loop)->index,
+                   last = nir_loop_last_block(loop)->index;
+    nir_foreach_reg_decl(reg, impl)
+    {
+        unsigned end = UINT_MAX; /* the first end of a loop that writes it */
+        bool before = false, read = false, sure = false;
+        nir_foreach_reg_store(store, reg)
+        {
+            nir_block *b = nir_src_use_instr(store)->block;
+            before |= b->index < first;
+            if (b->index >= first && b->index <= last)
+                end = MIN2(end, nir_loop_last_block(enclosing_loop(&b->cf_node))->index);
+            sure |= surely_run(a, b);
+        }
+        before |= sure && end == last;
+        nir_foreach_reg_load(load, reg) read |= nir_src_use_instr(load)->block->index > end;
+        for (unsigned c = 0; read && !before && c < nir_intrinsic_num_components(reg); c++) {
+            emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_STORE,
+                                                   .comp = 1,
+                                                   .index = phi_var(a, &reg->def, c),
+                                                   .src = {constant(a, 0.0f)}});
+            a->keeps = true;
+        }
+    }
+}
+
 /* Reads whose lanes wait for the first instruction that uses one of them, so that the backend
  * issues several reads before it waits for any. */
 struct held_reads {
@@ -2598,6 +2794,8 @@ static bool block(struct adapter *a, nir_block *b)
             return false;
     }
     lanes_of_held(a, &held);
+    if (a->kept)
+        keep_stores(a, b);
     phi_stores(a, b);
     if (jump) {
         if (jump->type == nir_jump_break)
@@ -2655,11 +2853,17 @@ static bool cf_list(struct adapter *a, struct exec_list *list)
             for (unsigned k = 0; k < a->bounds; k++)
                 if (a->bounded[k].loop == loop)
                     rounds = a->bounded[k].rounds;
+            if (a->kept)
+                keep_values(a, loop, true);
+            if (a->kept && a->outer_guard && !enclosing_loop(node))
+                keep_registers(a, nir_cf_node_get_function(node), loop);
             emit(a, (struct sgx535_fs_instruction){
                         .op = SGX535_FS_LOOP, .index = rounds, .imm = varying_loop(a, loop)});
             if (!cf_list(a, &loop->body))
                 return false;
             emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_ENDLOOP});
+            if (a->kept)
+                keep_values(a, loop, false);
             capped_exit(a, loop);
             break;
         }
@@ -2815,8 +3019,11 @@ static enum sgx535_fs_status adapt(struct source *source, struct sgx535_fs_nir *
             a.varying_flow = true;
         }
     }
+    sgx535_nir_loop_trips(impl, limit_dword, NULL, &out->trips);
+    out->key.witness = !out->trips.known;
+    a.sure = sure_loop(&a, impl);
     if (!a.outer_guard)
-        close_loops(impl, &impl->body);
+        close_loops(impl, &impl->body, !out->trips.known, a.sure);
     /* Per-pixel flow runs every instruction in the invalid pixels, whatever its fetches decide. */
     a.fetch_invalid |= a.pixel_fetch && a.varying_flow && !a.outer_guard;
     if (budget != UINT32_MAX) {
@@ -2837,20 +3044,28 @@ static enum sgx535_fs_status adapt(struct source *source, struct sgx535_fs_nir *
         refuse(&a, "constant array in a branch condition");
     a.defs = impl->ssa_alloc;
     a.def = calloc((size_t)a.defs * 4u + 4u, sizeof(*a.def));
-    if (!a.def) {
+    const bool keep = !out->trips.known && !(selects & NO_KEEPS);
+    if (keep)
+        nir_metadata_require(impl, nir_metadata_dominance);
+    if (keep)
+        a.kept = BITSET_CALLOC(a.defs * 4u);
+    if (!a.def || (keep && !a.kept)) {
+        free(a.def);
+        free(a.kept);
         refuse(&a, "memory");
         ralloc_free(s);
         return SGX535_FS_ERR_LIMIT;
     }
-    if (!a.failed && varyings(&a, impl) && cf_list(&a, &impl->body) && !a.failed) {
+    if (!a.failed && varyings(&a, impl) && cf_list(&a, &impl->body) && !a.failed)
         split_pairs(out, a.centroid);
-        sgx535_nir_loop_trips(impl, limit_dword, NULL, &out->trips);
-        out->key.witness = !out->trips.known;
-    }
     free(a.def);
+    free(a.kept);
     ralloc_free(s);
     if (!a.fetches)
         out->memory_words = 0;
+    if (a.failed && a.keeps &&
+        (!strcmp(out->reason, "phis") || !strcmp(out->reason, "instructions")))
+        return adapt(source, out, selects | NO_KEEPS, budget);
     if (a.failed)
         return !strcmp(out->reason, "instructions") ? SGX535_FS_ERR_LIMIT
                                                     : SGX535_FS_ERR_UNSUPPORTED;
