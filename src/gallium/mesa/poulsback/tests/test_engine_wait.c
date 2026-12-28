@@ -544,7 +544,8 @@ static void test_split_chain(void)
  * 256 MiB window, else DRAW_MASK_CUT alone, keeping its continuation: the kernel refuses such a job
  * when it can split (ENOSPC), never admits it unsplittable. A raster-only job has
  * neither. The largest frame's scratch (2048 x 2048, 20 MiB) is asked for; a refused size is not
- * asked again in that frame, and a new frame asks again; none while a kept job waits. */
+ * asked again in that frame, and a new frame asks again; none is asked for a new job while a kept
+ * one waits, whose resubmission asks itself (test_mask_pending). */
 #define CONT (3u | 1u << 24) /* a continuation background on BO 3 */
 static void test_mask_scratch(void)
 {
@@ -646,6 +647,86 @@ static void test_mask_scratch(void)
     CHECK(job.mask_cut && job.mask_bo == 4 && job.bos[3].handle == 13 &&
           job.mask_stencil == 2048u * 2048u * 4u && job.continuation == CONT);
     r.mask = (struct poulsback_frame_bo){0};
+    job_status = status;
+}
+
+/* A cut job that SUBMIT refused goes again with the scratch, whose caller has reclaimed: one made
+ * by then is named, one still too small is asked for, whatever the frame's earlier refusal, and
+ * without it the job goes as it was. A scratch that the job names is neither asked for nor
+ * replaced. */
+static void test_mask_pending(void)
+{
+    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
+    struct poulsback_frame_job job = {
+        .width = 1280, .height = 800, .bo_count = 3, .raster_count = 1, .continuation = CONT};
+    struct poulsback_engine_buffer target = {0};
+    struct pipe_fence_handle *out = NULL;
+    enum poulsback_publication publication = POULSBACK_PUBLICATION_NOT;
+    const uint64_t bytes = mask_bytes(1280, 800);
+    job.raster[0] = (struct poulsback_submit_reg){0x480, (1280u / 16u - 1u) << 8, 0, 0};
+    r.slots[0].syncobj = 7;
+    r.pending_depth_va = 0x50000000u;
+    mask_job(&r, &job, r.pending_depth_va, true);
+    submit_errno = ENOSPC;
+    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -ENOSPC &&
+          r.pending_valid && last_flags & POULSBACK_SUBMIT_DRAW_MASK_CUT && !last_mask_bo);
+    /* no room yet: asked for once with each resubmission, and the job goes without it */
+    r.mask_failed = bytes;
+    for (unsigned i = 0; i < 2; i++) {
+        const unsigned asked = bo_creates, sent = submits;
+        CHECK(poulsback_engine_submit(&r, &target, NULL, &out, &publication) == -ENOSPC &&
+              bo_creates == asked + 1u && created_bytes == bytes && submits == sent + 1u &&
+              last_bo_count == 3 && !last_mask_bo && r.pending_valid);
+    }
+    /* it is there: named, in the kept job too, so that a further refusal asks for none */
+    r.mask = (struct poulsback_frame_bo){.handle = 12, .gpu_va = 0x50400000u, .size = bytes};
+    const unsigned asked = bo_creates;
+    CHECK(poulsback_engine_submit(&r, &target, NULL, &out, &publication) == -ENOSPC &&
+          last_bo_count == 4 && last_mask_bo == 4 && last_bos[3].handle == 12 &&
+          last_mask_stencil == 1280u * 800u * 4u && r.pending.mask_bo == 4);
+    r.mask.size = 4096;
+    submit_errno = 0;
+    CHECK(!poulsback_engine_submit(&r, &target, NULL, &out, &publication) && out &&
+          last_bo_count == 4 && last_mask_bo == 4 && !r.pending_valid && bo_creates == asked);
+    poulsback_fence_reference(&out, NULL);
+    /* a job that cuts nothing asks for nothing */
+    r.mask = (struct poulsback_frame_bo){0};
+    mask_job(&r, &job, r.pending_depth_va, false);
+    submit_errno = ENOSPC;
+    publication = POULSBACK_PUBLICATION_NOT;
+    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -ENOSPC);
+    submit_errno = 0;
+    CHECK(!poulsback_engine_submit(&r, &target, NULL, &out, &publication) && out &&
+          bo_creates == asked && last_bo_count == 3 && !last_mask_bo);
+    poulsback_fence_reference(&out, NULL);
+}
+
+/* The resubmission of a cut job without its scratch waits for every slot's job before it asks for
+ * one. After a failed one it returns that job's error, and nothing is asked for or sent. */
+static void test_mask_pending_lost(void)
+{
+    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
+    struct poulsback_frame_job job = {
+        .width = 1280, .height = 800, .bo_count = 3, .raster_count = 1, .continuation = CONT};
+    struct poulsback_engine_buffer target = {0};
+    struct pipe_fence_handle *out = NULL;
+    enum poulsback_publication publication = POULSBACK_PUBLICATION_NOT;
+    const int status = job_status;
+    job.raster[0] = (struct poulsback_submit_reg){0x480, (1280u / 16u - 1u) << 8, 0, 0};
+    r.slots[0].syncobj = 7;
+    r.pending_depth_va = 0x50000000u;
+    mask_job(&r, &job, r.pending_depth_va, true);
+    submit_errno = ENOSPC;
+    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -ENOSPC &&
+          r.pending_valid);
+    submit_errno = 0;
+    r.slots[1].syncobj = 8;
+    in_flight(&r.slots[1].used, &r.slots[1].completion);
+    job_status = -EIO;
+    const unsigned asked = bo_creates, sent = submits;
+    CHECK(poulsback_engine_submit(&r, &target, NULL, &out, &publication) == -EIO && !out &&
+          publication == POULSBACK_PUBLICATION_NOT && bo_creates == asked && submits == sent);
+    poulsback_fence_reference(&r.slots[1].completion, NULL);
     job_status = status;
 }
 
@@ -1653,6 +1734,8 @@ int main(void)
     test_frame_slots();
     test_split_chain();
     test_mask_scratch();
+    test_mask_pending();
+    test_mask_pending_lost();
     test_mask_retry();
     test_zfree_scratch();
     test_zfree();

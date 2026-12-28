@@ -10020,7 +10020,7 @@ static void engine_callbacks(int fd, bool unknown)
     const uint64_t starts[] = {0x60000000u, 0x20000000u, 0x40000000u,
                                0x50000000u, 0x70000000u, 0x34000000u};
     memcpy(frame_va, starts, sizeof(frame_va));
-    CHECK(!poulsback_ws_render_create(ws, &render));
+    CHECK(!poulsback_ws_render_create(ws, NULL, NULL, &render));
     copy_error = ENOSPC;
     const unsigned before = copy_calls;
     CHECK(poulsback_ws_render_copy(render, image, image, &copy, &fence, &publication) == -ENOSPC);
@@ -10510,7 +10510,7 @@ static void bounded_copy_views(int fd)
     const uint64_t starts[] = {0x60000000u, 0x20000000u, 0x40000000u,
                                0x50000000u, 0x70000000u, 0x34000000u};
     memcpy(frame_va, starts, sizeof(frame_va));
-    CHECK(!poulsback_ws_render_create(ws, &render));
+    CHECK(!poulsback_ws_render_create(ws, NULL, NULL, &render));
     const unsigned before = copy_calls;
     bad = to;
     bad.span = 3;
@@ -13379,10 +13379,10 @@ static void kept_frame_destroy(int fd, unsigned published)
     if (!published) {
         p->flush(p, NULL, 0);
         CHECK(!c->error && c->frame && c->slice && poulsback_ws_render_frame_kept(c->render) &&
-              submit_refusals == 7 && frame_submits == previous);
+              submit_refusals == 6 && frame_submits == previous);
         pipe_resource_reference(&volume, NULL);
         p->destroy(p);
-        CHECK(submit_refusals == 6 && frame_submits == previous);
+        CHECK(submit_refusals == 5 && frame_submits == previous);
     }
     submit_refusals = 0;
     glsl_type_singleton_decref();
@@ -13506,7 +13506,8 @@ static void slice_frame_unended(int fd)
     CHECK(poulsback_context_split_frame(c) == -ENOSPC);
     CHECK(!c->error && c->frame && c->slice && poulsback_ws_render_draws(c->render) == 1 &&
           !c->capacity[CAPACITY_DROP] && frame_submits == previous && !pipeline_stage_jobs);
-    /* no earlier job: nothing to retire, so the second refusal drops the frame at once */
+    /* no earlier job: the second refusal waits for nothing, but the screen's idle storage goes
+     * and the storage is asked for once more before the frame is dropped */
     const unsigned unfenced_finishes = pipeline_finishes,
                    unfenced_reclaims = c->capacity[CAPACITY_RECLAIM];
     CHECK(!c->last_fence);
@@ -13514,8 +13515,8 @@ static void slice_frame_unended(int fd)
     p->flush(p, NULL, 0);
     CHECK(!c->error && !c->frame && c->slice && c->capacity[CAPACITY_DROP] == 1 &&
           !c->frame_texture_count && !poulsback_ws_render_frame_kept(c->render) &&
-          pipeline_alloc_refusals == 1 && pipeline_finishes == unfenced_finishes &&
-          c->capacity[CAPACITY_RECLAIM] == unfenced_reclaims);
+          pipeline_alloc_refusals == 2 && pipeline_finishes == unfenced_finishes &&
+          c->capacity[CAPACITY_RECLAIM] == unfenced_reclaims + 1u);
     p->flush(p, NULL, 0);
     pipeline_alloc_fail = -1;
     CHECK(!c->error && !c->slice && frame_submits == previous && !pipeline_stage_jobs &&
@@ -13738,7 +13739,7 @@ static void slice_frame_unended(int fd)
     int lost_status;
     CHECK(waitpid(lost, &lost_status, 0) == lost && WIFEXITED(lost_status) &&
           !WEXITSTATUS(lost_status));
-    puts("that retry: one wait, then dropped; no retry after a failed wait or without a job");
+    puts("that retry: one wait, then dropped; no retry after a failed wait");
     /* A framebuffer change whose own flush meets the frame's first refusal before its submit
      * waits for the slice. The next operation's flush meets the second and drops the frame; the
      * operation goes on: the slice ends without the frame, the change binds and the clear is not
@@ -14516,11 +14517,12 @@ static void slice_pipeline_case(int fd, unsigned size, unsigned level, unsigned 
     }
     if (split && pipeline_split_refusal) {
         /* A split's part cannot wait for a later flush, which would not begin its continuation:
-         * refused, it is dropped by name and the slice goes on with the next part. */
+         * refused also after the reclaim, it is dropped by name and the slice goes on with the
+         * next part. */
         pipeline_split_refusal = false;
         submit_refuse_after = frame_submits;
         submit_refuse_errno = ENOSPC;
-        submit_refusals = 1;
+        submit_refusals = 2;
         CHECK(poulsback_context_split_frame(&c) == -ENOSPC && !submit_refusals && c.slice &&
               !c.frame && !c.error && c.capacity[CAPACITY_DROP] == 1 && !frame_submits &&
               !poulsback_ws_render_frame_kept(c.render));
@@ -14605,16 +14607,18 @@ static void slice_pipeline_case(int fd, unsigned size, unsigned level, unsigned 
     }
     if (given_up) {
         /* A capacity refusal the engine does not resubmit, at the writer's end or (UNENDED) of
-         * an allocation before the frame reaches its submit: the render has no frame left, so
-         * nothing names the texture and the hold is given back at once. The frame is dropped by
-         * name, as any frame is that no room was found for, and the slice, which no part was
-         * published for, ends with the next flush without a job; the context goes on. */
+         * an allocation before the frame reaches its submit, asked for again after one reclaim:
+         * the render has no frame left, so nothing names the texture and the hold is given back
+         * at once. The frame is dropped by name, as any frame is that no room was found for, and
+         * the slice, which no part was published for, ends with the next flush without a job; the
+         * context goes on. */
         const unsigned ends = unended ? 0u : 1u;
         CHECK(e == (unended ? -ENOSPC : -E2BIG) && c.slice && !c.error && !pipeline_end_error &&
               !frame_submits);
         CHECK(!poulsback_ws_render_frame_kept(c.render) && !c.frame_texture_count &&
               p_atomic_read(&held_texture->reference.count) == 1);
-        CHECK(!c.frame && c.capacity[CAPACITY_DROP] == 1 && pipeline_ends == ends);
+        CHECK(!c.frame && c.capacity[CAPACITY_DROP] == 1 && pipeline_ends == ends &&
+              c.capacity[CAPACITY_RECLAIM] == !ends);
         CHECK(!poulsback_context_flush_frame(&c) && !c.slice && !frame_submits && !copy_calls &&
               pipeline_ends == ends && !poulsback_resource_slice_access(r, &foreign));
         c.base.clear(&c.base, PIPE_CLEAR_COLOR0, PIPE_MASK_RGBA, 0xff, NULL, &color, 1.0, 0);
@@ -14648,9 +14652,8 @@ static void slice_pipeline_case(int fd, unsigned size, unsigned level, unsigned 
         struct poulsback_frame_use kept;
         poulsback_ws_render_frame_use(c.render, &kept);
         if (fault == 1) {
-            /* a later part's job went twice: the earlier part's fence lets the flush reclaim */
-            CHECK(c.frame && use_noted == (split ? 2u : 1u) && refused.whole &&
-                  use_same(&kept, &refused));
+            /* the job went twice, the second time after the flush's reclaim */
+            CHECK(c.frame && use_noted == 2 && refused.whole && use_same(&kept, &refused));
             use_render = c.render;
             use_noted = 0;
         }
@@ -16213,7 +16216,7 @@ static void video_kms_jobs(int fd)
     const uint64_t starts[] = {0x60000000u, 0x20000000u, 0x40000000u,
                                0x50000000u, 0x70000000u, 0x34000000u};
     memcpy(frame_va, starts, sizeof(frame_va));
-    CHECK(!poulsback_ws_render_create(ws, &render));
+    CHECK(!poulsback_ws_render_create(ws, NULL, NULL, &render));
     CHECK(!poulsback_ws_render_copy_views(render, dst, &to, src, &from, &fence, &publication) &&
           fence && publication == POULSBACK_PUBLICATION_CONFIRMED);
     const pid_t held = fork();

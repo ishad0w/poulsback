@@ -15,6 +15,7 @@
 
 #define POULSBACK_SLAB_BYTES (1u << 20)
 #define POULSBACK_SLAB_ALIGN 256u
+/* the empty slabs kept for later storage, until poulsback_slab_trim */
 #define POULSBACK_SLAB_KEEP 6u
 
 struct poulsback_slab_bo {
@@ -54,6 +55,8 @@ void poulsback_slab_unpin(struct poulsback_slab_entry *);
 /* Every job up to SEQUENCE has completed or will never run. SEQUENCE may fall: an open frame does
  * not count until it becomes a job, which makes the storage it reads busy again. */
 void poulsback_slab_complete(struct poulsback_slab *, uint64_t sequence);
+/* Frees every empty slab. */
+void poulsback_slab_trim(struct poulsback_slab *);
 /* RECLAIM_BYTES is the kept storage that poulsback_slab_complete(COMPLETED) would release; REPORTED
  * is the last report. ROLLS counts allocations of a whole slab or more, as a stream uploader's next
  * buffer. The pot and apron fields are the resource domain's. */

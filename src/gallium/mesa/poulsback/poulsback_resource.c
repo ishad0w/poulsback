@@ -542,13 +542,6 @@ static void drop_image_spares(struct poulsback_resource_domain *d)
     for (struct poulsback_resource *r = d->resources; r && d->image_spare_bytes; r = r->next)
         (void)drop_image_spare(d, r);
 }
-void poulsback_resource_spares_drop(struct pipe_screen *screen)
-{
-    struct poulsback_resource_domain *d = domain(screen);
-    pthread_mutex_lock(&d->lock);
-    drop_image_spares(d);
-    pthread_mutex_unlock(&d->lock);
-}
 static int release_storage(struct poulsback_resource_domain *d, struct poulsback_resource *r)
 {
     int ret = drop_image_spare(d, r);
@@ -648,6 +641,14 @@ static void reclaim(struct poulsback_resource_domain *d)
 {
     drop_image_spares(d);
     buffers_completed(d);
+    poulsback_slab_trim(d->slab);
+}
+void poulsback_resource_reclaim(struct pipe_screen *screen)
+{
+    struct poulsback_resource_domain *d = domain(screen);
+    pthread_mutex_lock(&d->lock);
+    reclaim(d);
+    pthread_mutex_unlock(&d->lock);
 }
 /* An imported video plane. Mesa lowers an 8-bit YUV dma-buf (EGL's NV12, I420, NV16, YUYV, ...)
  * into R8, R8G8 and, for packed YUYV, B8G8R8A8 planes, one resource each, linked by NEXT, the
@@ -2059,8 +2060,25 @@ static void buffer_written(struct poulsback_resource *r)
     r->writes++;
     memset(r->ranges, 0, sizeof(r->ranges));
 }
+/* Replaces R's storage if a job may still read it, keeping every byte outside [offset, offset +
+ * bytes). A refusal for room is answered as in a creation: a reclaim, then one retry with the
+ * kernel's wait. Refused again, the old storage stays. */
+static int buffer_rename(struct poulsback_resource_domain *d, struct poulsback_resource *r,
+                         uint64_t offset, uint64_t bytes, bool zero)
+{
+    if (!poulsback_slab_busy(d->slab, r->storage))
+        return 0;
+    poulsback_ws_creation_nowait(d->ws, true);
+    int ret = poulsback_slab_rename(d->slab, &r->storage, offset, bytes, zero);
+    poulsback_ws_creation_nowait(d->ws, false);
+    if (ret == -ENOSPC) {
+        reclaim(d);
+        ret = poulsback_slab_rename(d->slab, &r->storage, offset, bytes, zero);
+    }
+    return ret;
+}
 /* Before a CPU write of [offset, offset + bytes): storage that a job may still read is replaced,
- * keeping every other byte, so the write neither waits nor flushes. */
+ * so the write neither waits nor flushes. */
 static int buffer_write(struct poulsback_resource_domain *d, struct poulsback_resource *r,
                         uint64_t offset, uint64_t bytes)
 {
@@ -2070,7 +2088,7 @@ static int buffer_write(struct poulsback_resource_domain *d, struct poulsback_re
         bytes && !util_ranges_intersect(&r->valid, (unsigned)offset, (unsigned)(offset + bytes));
     buffer_written(r);
     buffers_completed(d);
-    ret = fresh ? 0 : poulsback_slab_rename(d->slab, &r->storage, offset, bytes, false);
+    ret = fresh ? 0 : buffer_rename(d, r, offset, bytes, false);
     r->cpu = r->storage->cpu;
     r->kept_busy &= fresh || ret;
     if (bytes)
@@ -2087,8 +2105,7 @@ void poulsback_resource_buffer_invalidate(struct pipe_context *ctx, struct pipe_
     /* bytes never written are undefined already */
     if (r && r->storage && r->valid.start < r->valid.end) {
         buffers_completed(d);
-        if (!r->mapped && !poulsback_slab_rename(d->slab, &r->storage, 0, r->cpu_bytes,
-                                                 d->writers || d->writer != ctx)) {
+        if (!r->mapped && !buffer_rename(d, r, 0, r->cpu_bytes, d->writers || d->writer != ctx)) {
             r->cpu = r->storage->cpu;
             buffer_written(r);
             util_range_set_empty(&r->valid);
@@ -2500,12 +2517,16 @@ done:
     pthread_mutex_unlock(&d->lock);
     return ret;
 }
+static void render_reclaim(void *screen)
+{
+    poulsback_resource_reclaim(screen);
+}
 int poulsback_resource_render_create(struct pipe_screen *screen, struct poulsback_ws_render **out)
 {
     struct poulsback_resource_domain *d = domain(screen);
     if (!d)
         return -EINVAL;
-    return poulsback_ws_render_create(d->ws, out);
+    return poulsback_ws_render_create(d->ws, render_reclaim, screen, out);
 }
 
 static uint32_t next_pot(uint32_t v)

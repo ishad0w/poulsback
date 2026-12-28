@@ -256,6 +256,15 @@ void poulsback_slab_complete(struct poulsback_slab *s, uint64_t sequence)
         release(s, e);
     }
 }
+void poulsback_slab_trim(struct poulsback_slab *s)
+{
+    for (struct chunk *c = s->slabs, *next; c; c = next) {
+        next = c->next;
+        if (!c->entries)
+            free_chunk(s, c);
+    }
+    s->empty = 0;
+}
 void poulsback_slab_note_upload(struct poulsback_slab *s, uint64_t bytes)
 {
     s->counts.upload_bytes += bytes;

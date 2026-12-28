@@ -342,7 +342,9 @@ enum poulsback_capacity {
     CAPACITY_LOOP, /* a job started early by the loop budget */
     CAPACITY_KINDS
 };
-/* Submits the open frame and waits for the context's last job. Zero when a retry may find room. */
+/* Submits the open frame, waits for the context's last job and has the screen give back what it
+ * keeps idle (poulsback_resource_reclaim). Zero when a retry may find room; after a failed job
+ * nothing is given back. */
 int poulsback_context_reclaim(struct poulsback_context *);
 /* A frame dropped with refusal E: counted, named once per context. */
 void poulsback_context_frame_dropped(struct poulsback_context *, int e);

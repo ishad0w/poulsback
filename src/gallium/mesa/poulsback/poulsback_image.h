@@ -167,8 +167,11 @@ void poulsback_ws_image_cpu_end(struct poulsback_ws_image *image);
 void poulsback_ws_buffer_ops(struct poulsback_ws *, struct poulsback_slab_ops *out);
 
 /* A render is one engine context. A job whose outcome is unknown or failed holds it: every later
- * submit returns its error, and its resources stay. */
-int poulsback_ws_render_create(struct poulsback_ws *, struct poulsback_ws_render **);
+ * submit returns its error, and its resources stay.
+ *
+ * RECLAIM and DATA as for poulsback_engine_create_reclaiming, called without the winsys' lock. */
+int poulsback_ws_render_create(struct poulsback_ws *, void (*reclaim)(void *data), void *data,
+                               struct poulsback_ws_render **);
 /* Waits for every submitted frame. */
 int poulsback_ws_render_destroy(struct poulsback_ws_render *);
 int poulsback_ws_render_error(struct poulsback_ws_render *);

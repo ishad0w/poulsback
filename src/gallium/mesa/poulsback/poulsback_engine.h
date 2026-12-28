@@ -53,6 +53,10 @@ int poulsback_bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t byte
 int poulsback_bo_close(int fd, uint32_t handle);
 /* fd is borrowed and outlives the engine. */
 int poulsback_engine_create(int fd, struct poulsback_engine **out);
+/* RECLAIM, unless NULL, is called with DATA once if the kernel has no room for the engine's BOs,
+ * before they are asked for once more. */
+int poulsback_engine_create_reclaiming(int fd, void (*reclaim)(void *data), void *data,
+                                       struct poulsback_engine **out);
 /* Frees the engine only when it returns 0 with *status 1. Any other status (0 pending, negative
  * failed) or an error keeps the engine and all its buffers. */
 int poulsback_engine_destroy(struct poulsback_engine *, int *status);
@@ -148,8 +152,8 @@ int poulsback_engine_split_ready(struct poulsback_engine *, uint32_t width, uint
                                  uint32_t depth_stride, bool stencil);
 /* Makes the draw-mask scratch for a frame of WIDTH x HEIGHT
  * (docs/internals/mesa/frames.md#draw-mask-across-partial-renders). It waits for the engine's jobs
- * when it grows. NONE: it stays too small, and the kernel then refuses a cut job that could split;
- * a later frame asks again. */
+ * when it grows. NONE: it stays too small, and the kernel then refuses a cut job that could split,
+ * whose resubmission asks once more, as a later frame does. */
 #define POULSBACK_ENGINE_MASK_NONE 1
 /* The SUBMIT BO place that a cut job needs for the scratch beyond POULSBACK_FRAME_EXTRA_BOS. */
 #define POULSBACK_ENGINE_MASK_BOS 1u

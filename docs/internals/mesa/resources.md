@@ -106,10 +106,22 @@ Uniform, vertex and index storage uses the buffer domain below
 allocations applies independently of image layout limits. Their sum has no
 userspace bound: the kernel's BO budget admits or refuses each creation.
 
+When the kernel has no room (`ENOSPC`), a resource's creation and the new storage of
+[a busy buffer](#writes-to-busy-storage) ask twice:
+
 1. The first attempt asks without a wait.
-2. The one retry comes after the screen has given back the
-   [storage kept for texture renames](#cpu-maps-of-textures-in-the-open-frame) and reaped its
-   completed buffer storage, with the kernel's reclaim wait.
+2. The one retry comes after the screen has given back the storage it keeps idle, with the kernel's
+   reclaim wait. That is the
+   [storage kept for texture renames](#cpu-maps-of-textures-in-the-open-frame), the buffer storage
+   whose jobs have ended, and the [empty slabs](#buffer-storage).
+
+The storage of a context's own running jobs is not waited for here. A context's
+[reclaim](frames.md#capacity-reclaim-and-split) waits for them first and then gives back the same
+(`poulsback_resource_reclaim`), and so does
+[a new context's engine](frames.md#shader-code-shared-between-contexts), without that wait.
+
+The budget is the whole machine's, and the reclaim covers one screen: what other screens and
+processes keep idle stays with them.
 
 Large buffers get dedicated page-rounded BOs. A creation the kernel still refuses
 returns no resource. Frontend paths that check the result report
@@ -217,7 +229,8 @@ resource domain's DRM file.
   gets its own BO.
 - New/reused storage is zeroed. Storage that replaces busy storage is not, except as
   [Invalidated buffers](#invalidated-buffers) says.
-- At most six empty slabs are retained (`POULSBACK_SLAB_KEEP`).
+- At most six empty slabs are retained (`POULSBACK_SLAB_KEEP`). They count in the BO budget, so
+  [the reclaim](#buffer-allocation-and-out-of-memory) gives them all back.
 - A suballocation returns only when its buffer is destroyed and its last GPU reader
   has finished.
 
@@ -238,7 +251,9 @@ A write must not overwrite bytes that a GPU job can still read.
 
 - **Rename.** Writes to busy storage by subdata, discard maps, clear or copy
   destination rename it and preserve bytes outside the write. The old span lives
-  through its reader's completion.
+  through its reader's completion. Without room for the new one, also after
+  [the retry](#buffer-allocation-and-out-of-memory), a map returns `NULL` and the buffer
+  keeps its storage.
 - **In place.** `UNSYNCHRONIZED` range writes stay in place, and so do writes of bytes
   that nothing has written before. The exception is a buffer whose
   [invalidation](#invalidated-buffers) kept busy storage.
@@ -334,8 +349,8 @@ same conditions and budget: the job keeps the old storage and the CPU does not w
 The storage before the last rename stays with the texture. The next rename takes it once no frame
 holds it and no job uses it, so a texture that is rewritten every frame alternates between two BOs.
 All textures of a screen keep at most 8 MiB so, the renames of two frames: a rename that would pass
-it first gives back what the others keep. All of it is also given back before a creation that found
-no room is tried again, and a texture's own when it is exported (`poulsback_resource_spares_drop`).
+it first gives back what the others keep. [The reclaim](#buffer-allocation-and-out-of-memory) gives
+back all of it, and a texture's export its own.
 
 Any other case, or a refused allocation, submits the frame first.
 

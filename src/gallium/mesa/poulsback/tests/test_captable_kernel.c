@@ -9,14 +9,19 @@
  * its class's VA range as the kernel lays them out (a CODE BO aligned to its size, never crossing a
  * 512 KiB code bank window; E2BIG past a class's largest BO, ENOSPC when a class is full), and a
  * BO's VA, pages and handle are reused once its handle, views and dma-bufs are gone, as the
- * kernel's are; a job, a sync-file and a syncobj are done when made. Memory budgets are not
- * modelled: the table judges what userspace accepts, the kernel's budget has its own suites. */
+ * kernel's are; a job, a sync-file and a syncobj are done when made. On request a budget bounds the
+ * bytes of the BOs and of the contexts' scenes (captable_budget, captable_scene), and jobs run
+ * until something waits for them (captable_jobs_run) or fail (captable_jobs_lost). SUBMIT refuses,
+ * as the kernel, a job that lists a closed BO, and one that cuts the draw mask and could split (it
+ * has a continuation and depth planes with their bases) but names no mask scratch. */
 #include "test_captable.h"
 #include "test_code_write_model.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_exec_uapi.h"
+#include "sgx535_zls.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/falloc.h>
 #include <linux/dma-buf.h>
 #include <linux/sync_file.h>
@@ -44,6 +49,19 @@ static struct bo {
     bool live;
 } bos[BOS];
 static uint32_t syncobjs;
+/* The jobs submitted, and how many of them have ended: they end in order. A syncobj and a sync-file
+ * stand for a job by its number, 0 for none. */
+#define SYNCOBJS 65536
+static unsigned jobs, jobs_ended, syncobj_job[SYNCOBJS], fd_job[FDS];
+static unsigned jobs_lost = UINT_MAX; /* the first job that fails */
+static bool jobs_run;
+/* By handle: a context that had its first job, and the bytes of its scene. */
+#define CONTEXTS 65536
+static struct {
+    uint32_t scene;
+    bool drawn;
+} contexts[CONTEXTS];
+static uint32_t contexts_made, scene_bytes;
 static int memory = -1;
 /* What a descriptor exports (a dma-buf): a copy of the exported handle's BO as it was, whose
  * base holds the storage (the handle itself can be closed and reused), and the handle. */
@@ -74,7 +92,7 @@ static const struct {
     [POULSBACK_BO_CLASS_PARAMETER] = {0x34000000u, 0x40000000u - 4096u, 1u << 20},
 };
 static struct ranges va_free[6], memory_free;
-static uint64_t memory_size;
+static uint64_t memory_size, bytes_held, budget;
 
 static void ranges_put(struct ranges *s, uint64_t start, uint64_t size)
 {
@@ -195,10 +213,44 @@ static void storage_put(uint32_t b)
 {
     if (--bos[b].refs)
         return;
+    bytes_held -= bos[b].bytes;
     ranges_put(&va_free[bos[b].bo_class], bos[b].gpu_va, bos[b].bytes);
     ranges_put(&memory_free, bos[b].offset, bos[b].bytes);
     fallocate(memory, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)bos[b].offset,
               (off_t)bos[b].bytes);
+}
+
+uint64_t captable_bytes(void)
+{
+    return bytes_held;
+}
+void captable_budget(uint64_t bytes)
+{
+    budget = bytes;
+}
+void captable_scene(uint64_t bytes)
+{
+    scene_bytes = (uint32_t)bytes;
+}
+void captable_jobs_run(bool run)
+{
+    jobs_run = run;
+    if (!run)
+        jobs_ended = jobs;
+}
+void captable_jobs_lost(void)
+{
+    jobs_lost = jobs_ended + 1u;
+}
+/* A refusal for want of room, counted in *COUNT. A driver that asks without an end fails here. */
+static int no_room(unsigned *count)
+{
+    if (++*count > 1000u) {
+        fprintf(stderr, "captable: the driver asks for room again and again\n");
+        abort();
+    }
+    errno = ENOSPC;
+    return -1;
 }
 
 static uint64_t refuse_bytes;
@@ -235,6 +287,11 @@ static int bo_create(struct poulsback_bo_create *bo)
             return -1;
         }
         const uint64_t bytes = (bo->size + 4095u) & ~UINT64_C(4095);
+        if (budget && bytes_held + bytes > budget) {
+            captable_kernel.refused_waits += !(bo->flags & POULSBACK_BO_NO_WAIT);
+            captable_kernel.refused_bytes = bytes;
+            return no_room(&captable_kernel.refused_bos);
+        }
         uint64_t alignment = 4096;
         while (bo->bo_class == POULSBACK_BO_CLASS_CODE && alignment < bytes)
             alignment <<= 1;
@@ -256,6 +313,7 @@ static int bo_create(struct poulsback_bo_create *bo)
                              .bo_class = bo->bo_class,
                              .base = h,
                              .refs = 1};
+        bytes_held += bytes;
     }
     bos[h].flags = bo->flags & ~(POULSBACK_BO_NO_WAIT | POULSBACK_BO_VIEW_2D);
     bos[h].live = true;
@@ -266,7 +324,60 @@ static int bo_create(struct poulsback_bo_create *bo)
     return 0;
 }
 
-static int kernel(unsigned long request, void *arg)
+/* Whether job number JOB has ended; a BLOCKING wait sees its end, and that of those before it. */
+static bool job_wait(unsigned job, bool blocking)
+{
+    if (blocking && jobs_ended < job)
+        jobs_ended = job;
+    return jobs_ended >= job;
+}
+/* Whether a partial render of JOB can keep its depth: both bases of each plane that ISP_ZLSCTL's
+ * formats name are bound (submit_split in kernel/engine/poulsback_submit.c). */
+static bool job_planes(const struct poulsback_submit *job)
+{
+    const struct poulsback_submit_reg *r = (const void *)(uintptr_t)job->raster_regs;
+    uint32_t zlsctl = 0, stencil_store = 0, bound = 0;
+    for (uint32_t i = 0; i < job->raster_reg_count; i++) {
+        if (r[i].offset == 0x480)
+            zlsctl = r[i].value;
+        if (r[i].offset == 0x490 && r[i].bo)
+            stencil_store = r[i].value;
+        if (r[i].offset >= 0x484 && r[i].offset <= 0x490 && r[i].bo)
+            bound |= 1u << (r[i].offset - 0x484) / 4u;
+    }
+    const uint32_t load = zlsctl >> 16 & 3u, store = zlsctl >> 18 & 3u;
+    const bool stencil =
+        store == SGX535_ZLS_I24ZI8S || (store == SGX535_ZLS_F32Z && stencil_store >> 31);
+    const uint32_t need = stencil ? 0xfu : 0x3u;
+    return load != 3u && store != 3u && (bound & need) == need;
+}
+static int submit(const struct poulsback_submit *job)
+{
+    const struct poulsback_submit_bo *list = (const void *)(uintptr_t)job->bos;
+    for (uint32_t i = 0; i < job->bo_count; i++)
+        if (!list[i].handle || list[i].handle >= BOS || !bos[list[i].handle].live) {
+            errno = ENOENT;
+            return -1;
+        }
+    if ((job->flags & POULSBACK_SUBMIT_DRAW_MASK_CUT) && job->continuation && job_planes(job) &&
+        !job->mask_bo)
+        return no_room(&captable_kernel.refused_submits);
+    if (job->context < CONTEXTS && !contexts[job->context].drawn) {
+        if (budget && scene_bytes && bytes_held + scene_bytes > budget)
+            return no_room(&captable_kernel.refused_submits);
+        contexts[job->context].drawn = true;
+        bytes_held += contexts[job->context].scene = scene_bytes;
+    }
+    captable_kernel.submits++;
+    jobs++;
+    if (!jobs_run)
+        jobs_ended = jobs;
+    if (job->out_syncobj < SYNCOBJS)
+        syncobj_job[job->out_syncobj] = jobs;
+    return 0;
+}
+
+static int kernel(int fd, unsigned long request, void *arg)
 {
     switch (request) {
     case DRM_IOCTL_PB_BO_CREATE:
@@ -319,11 +430,18 @@ static int kernel(unsigned long request, void *arg)
         ((struct drm_syncobj_create *)arg)->handle = ++syncobjs;
         return 0;
     case DRM_IOCTL_SYNCOBJ_DESTROY:
-    case DRM_IOCTL_SYNCOBJ_WAIT:
         return 0;
+    case DRM_IOCTL_SYNCOBJ_WAIT: {
+        const struct drm_syncobj_wait *w = arg;
+        const uint32_t syncobj = *(const uint32_t *)(uintptr_t)w->handles;
+        const unsigned job = syncobj < SYNCOBJS ? syncobj_job[syncobj] : 0;
+        return job_wait(job, w->timeout_nsec != 0) ? 0 : (errno = ETIME, -1);
+    }
     case DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: {
         struct drm_syncobj_handle *h = arg;
         h->fd = fcntl(memory, F_DUPFD_CLOEXEC, 0);
+        if (h->fd >= 0 && h->fd < FDS)
+            fd_job[h->fd] = h->handle < SYNCOBJS ? syncobj_job[h->handle] : 0;
         return h->fd < 0 ? -1 : 0;
     }
     case DMA_BUF_IOCTL_EXPORT_SYNC_FILE: {
@@ -332,19 +450,24 @@ static int kernel(unsigned long request, void *arg)
         return fence->fd < 0 ? -1 : 0;
     }
     case DRM_IOCTL_PB_CONTEXT_CREATE:
-        ((struct poulsback_context_create *)arg)->handle = 200;
+        ((struct poulsback_context_create *)arg)->handle = ++contexts_made;
         return 0;
-    case DRM_IOCTL_PB_CONTEXT_DESTROY:
+    case DRM_IOCTL_PB_CONTEXT_DESTROY: {
+        const uint32_t context = ((const struct poulsback_context_destroy *)arg)->handle;
+        if (context < CONTEXTS)
+            bytes_held -= contexts[context].scene, contexts[context].scene = 0;
         return 0;
+    }
     case DRM_IOCTL_PB_SUBMIT:
-        captable_kernel.submits++;
-        return 0;
+        return submit(arg);
     case DRM_IOCTL_PB_SUBMIT_2D:
         captable_kernel.submits_2d++;
         return 0;
     case SYNC_IOC_FILE_INFO: {
         struct sync_file_info *info = arg;
-        info->status = 1;
+        info->status = fd < 0 || fd >= FDS || job_wait(fd_job[fd], false);
+        if (info->status && fd >= 0 && fd < FDS && fd_job[fd] >= jobs_lost)
+            info->status = -EIO;
         info->num_fences = 1;
         return 0;
     }
@@ -359,8 +482,7 @@ static int kernel(unsigned long request, void *arg)
 
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
-    (void)fd;
-    return kernel(request, arg);
+    return kernel(fd, request, arg);
 }
 int ioctl(int fd, unsigned long request, ...)
 {
@@ -368,8 +490,7 @@ int ioctl(int fd, unsigned long request, ...)
     va_start(ap, request);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    (void)fd;
-    return kernel(request, arg);
+    return kernel(fd, request, arg);
 }
 
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *out)
@@ -422,16 +543,22 @@ int close(int fd)
         storage_put(fd_bo[fd].bo.base);
         fd_bo[fd].used = false;
     }
+    if (fd >= 0 && fd < FDS)
+        fd_job[fd] = 0;
     return (int)syscall(SYS_close, fd);
 }
 
-/* A job is done when submitted: every fence descriptor is readable. */
+/* A fence descriptor is readable once its job has ended. */
 int poll(struct pollfd *fds, nfds_t count, int timeout)
 {
-    (void)timeout;
-    for (nfds_t i = 0; i < count; i++)
-        fds[i].revents = (short)(fds[i].events & POLLIN);
-    return (int)count;
+    int ready = 0;
+    for (nfds_t i = 0; i < count; i++) {
+        const int fd = fds[i].fd;
+        const bool ended = fd < 0 || fd >= FDS || job_wait(fd_job[fd], timeout != 0);
+        fds[i].revents = ended ? (short)(fds[i].events & POLLIN) : 0;
+        ready += ended;
+    }
+    return ready;
 }
 
 /* A mapping of the device at a BO's offset, or of a dma-buf from its start, is of the BO's

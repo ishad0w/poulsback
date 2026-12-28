@@ -10,6 +10,10 @@
 /* What the kernel was asked for since the table last cleared it. */
 struct captable_kernel {
     unsigned bos, submits, submits_2d;
+    unsigned refused_bos;   /* by the budget */
+    unsigned refused_waits; /* those of them asked without POULSBACK_BO_NO_WAIT */
+    uint64_t refused_bytes; /* the last one's size */
+    unsigned refused_submits;
 };
 extern struct captable_kernel captable_kernel;
 
@@ -19,6 +23,16 @@ int captable_device(void);
 unsigned captable_held(void);
 /* The next TIMES creations of a BO of BYTES or more are refused for want of memory. */
 void captable_refuse(uint64_t bytes, unsigned times);
+/* The bytes of those BOs, and how many they may be from now on (0: any number): a creation past it
+ * is refused with ENOSPC. */
+uint64_t captable_bytes(void);
+void captable_budget(uint64_t bytes);
+/* The first job of a context from now on makes its scene, of BYTES, which the budget bounds too. */
+void captable_scene(uint64_t bytes);
+/* The jobs submitted from now on run until something waits for them, or for a later one. */
+void captable_jobs_run(bool run);
+/* The jobs that run and the later ones end with -EIO. */
+void captable_jobs_lost(void);
 /* The PCI device id the screens made next read. */
 void captable_device_id(uint16_t id);
 

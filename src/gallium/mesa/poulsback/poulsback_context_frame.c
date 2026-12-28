@@ -532,9 +532,9 @@ static int flush(struct poulsback_context *c, bool split)
         e = poulsback_context_slice_resolve(c);
         return e ? e : poulsback_context_textures_release(c);
     }
-    /* A slice frame refused here a second time would be given up: first the context's earlier jobs
-     * are waited for, whose storage the kernel's own wait does not free, and the storage acquired
-     * once more. A failed fence makes no retry. */
+    /* A frame without room here would be given up, unless it is a slice's that stays open once:
+     * first retire_jobs gives back what the kernel's own wait does not free, and the storage is
+     * acquired once more. A failed fence makes no retry. */
     for (bool reclaimed = false;; reclaimed = true) {
         /* a render needs a draw; a kept job has one */
         e = !poulsback_ws_render_frame_kept(c->render) ? poulsback_context_inert_object(c) : 0;
@@ -546,8 +546,9 @@ static int flush(struct poulsback_context *c, bool split)
             e = poulsback_resource_depth_acquire(c->scene_depth_target, c->render, &depth);
         if (reclaimed)
             poulsback_ws_render_retried(c->render);
-        if (!e || reclaimed || !slice_frame || !c->frame_refused ||
-            !poulsback_context_capacity(e) || !c->last_fence || retire_jobs(c))
+        if (!e || reclaimed || !poulsback_context_capacity(e) ||
+            (slice_frame && !c->frame_refused && poulsback_ws_render_frame_kept(c->render)) ||
+            retire_jobs(c))
             break;
         c->capacity[CAPACITY_RECLAIM]++;
         poulsback_ws_render_retry(c->render);
@@ -578,20 +579,24 @@ static int flush(struct poulsback_context *c, bool split)
         if (mipmap)
             mipmap->submit_attempted = true;
         ended = true;
-        e = poulsback_ws_render_submit_engine(c->render, image, &place, depth, split, &fence, &id,
-                                              &publication, &rejected);
         /* The one retry of a capacity refusal, which queued nothing
-         * (docs/internals/kernel/execution.md): this layer waits for the context's earlier jobs,
-         * whose storage the kernel's wait does not free, and submits the same job again. A failed
-         * fence makes no retry; whether a job kept across it may still run is SUBMIT's answer. */
-        if (e && publication == POULSBACK_PUBLICATION_NOT && poulsback_context_capacity(e) &&
-            !resubmission && poulsback_ws_render_frame_kept(c->render) && c->last_fence &&
-            !retire_jobs(c)) {
-            c->capacity[CAPACITY_RECLAIM]++;
-            poulsback_ws_render_retry(c->render);
+         * (docs/internals/kernel/execution.md): retire_jobs gives back what the kernel's wait does
+         * not free, and the same job is submitted again, with a mask scratch if it lacked one. A
+         * job that the flush before this one kept is such a retry from the start. A failed fence
+         * makes none; whether a job kept across it may still run is SUBMIT's answer. */
+        for (bool retry = resubmission && !retire_jobs(c);; retry = true) {
+            if (retry) {
+                c->capacity[CAPACITY_RECLAIM]++;
+                poulsback_ws_render_retry(c->render);
+            }
             e = poulsback_ws_render_submit_engine(c->render, image, &place, depth, split, &fence,
                                                   &id, &publication, &rejected);
-            poulsback_ws_render_retried(c->render);
+            if (retry)
+                poulsback_ws_render_retried(c->render);
+            if (!e || retry || publication != POULSBACK_PUBLICATION_NOT ||
+                !poulsback_context_capacity(e) || !poulsback_ws_render_frame_kept(c->render) ||
+                retire_jobs(c))
+                break;
         }
     }
     if (publication != POULSBACK_PUBLICATION_NOT && c->scene_target == c->colour_copy.image) {
@@ -991,11 +996,11 @@ int poulsback_context_batch_continue(struct poulsback_context *c, unsigned attem
 }
 
 /* Jobs end in order, so the last one's fence frees the storage of every earlier one and of
- * attachments and textures deleted since. No deadline of its own; a failed fence frees nothing. */
+ * attachments and textures deleted since. No deadline of its own; a failed fence frees nothing.
+ * Then the screen gives back what it keeps idle, those jobs' buffer storage included. */
 static int retire_jobs(struct poulsback_context *c)
 {
     int e = 0;
-    poulsback_resource_spares_drop(c->base.screen);
     if (c->last_fence) {
         const bool finished =
             c->base.screen->fence_finish(c->base.screen, NULL, c->last_fence, OS_TIMEOUT_INFINITE);
@@ -1005,6 +1010,7 @@ static int retire_jobs(struct poulsback_context *c)
         e = poulsback_ws_render_reap(c->render);
         poulsback_ws_render_witnesses_done(c->render);
     }
+    poulsback_resource_reclaim(c->base.screen);
     return e == -EBUSY ? 0 : e;
 }
 

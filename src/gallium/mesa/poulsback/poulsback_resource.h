@@ -202,9 +202,10 @@ bool poulsback_resource_sampled_pending(struct pipe_resource *);
  * it. *CHARGED is the new storage's size. -EOPNOTSUPP when it may not be renamed. */
 int poulsback_resource_texture_rename(struct pipe_resource *, uint64_t budget, bool discard,
                                       uint64_t *charged);
-/* Gives back the storage that renamed textures keep for their next rename: the owner of a retry
- * after a capacity refusal calls it first. */
-void poulsback_resource_spares_drop(struct pipe_screen *);
+/* Gives back the storage that the screen keeps idle: what renamed textures keep for their next
+ * rename, what buffers freed before their jobs ended, and empty slabs. Called before the one retry
+ * of what the kernel refused for room. It waits for no job: a context waits for its own first. */
+void poulsback_resource_reclaim(struct pipe_screen *);
 /* For a write into a texture of which the open frame's HELD images include the shadow (at most
  * BUDGET bytes, in *CHARGED) but not the image: the shadow is given up, its holders keep it, and
  * the write goes into the image in place. -EOPNOTSUPP: rename the texture instead; any other error
