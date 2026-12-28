@@ -162,20 +162,24 @@ static void draw_sixteen(const void *data)
 {
     for (unsigned count = 15; count <= 16; count++)
         for (unsigned normalized = 0; normalized < 2; normalized++) {
-            char text[2048], *at = text, *const end = text + sizeof(text);
-            const char *source = text;
+            char *text = NULL;
+            size_t bytes = 0;
+            FILE *out = open_memstream(&text, &bytes);
+            CHECK(out);
             for (unsigned i = 0; i < count; i++)
-                at += snprintf(at, (size_t)(end - at), "attribute vec4 a%u; ", i);
-            at += snprintf(at, (size_t)(end - at), "void main() { gl_Position = a0");
+                fprintf(out, "attribute vec4 a%u; ", i);
+            fprintf(out, "void main() { gl_Position = a0");
             for (unsigned i = 1; i < count; i++)
-                at += snprintf(at, (size_t)(end - at), " + a%u", i);
-            at += snprintf(at, (size_t)(end - at), "; gl_FrontColor = a0 * a0");
+                fprintf(out, " + a%u", i);
+            fprintf(out, "; gl_FrontColor = a0 * a0");
             for (unsigned i = 1; i < count; i++)
-                at += snprintf(at, (size_t)(end - at), " + a%u * a%u", i, i);
-            at += snprintf(at, (size_t)(end - at), "; }");
-            CHECK(at < end);
+                fprintf(out, " + a%u * a%u", i, i);
+            fprintf(out, "; }");
+            CHECK(!fclose(out) && text);
+            const char *source = text;
             const GLuint shader = GL(CreateShader)(GL_VERTEX_SHADER), program = GL(CreateProgram)();
             GL(ShaderSource)(shader, 1, &source, NULL);
+            free(text);
             GL(CompileShader)(shader);
             GL(AttachShader)(program, shader);
             GL(LinkProgram)(program);
