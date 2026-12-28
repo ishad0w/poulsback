@@ -1023,7 +1023,7 @@ where the viewport words and the constants together put a point with GL's viewpo
 | Blit | Path |
 | --- | --- |
 | Mesa DRI3 buffer preservation: an unscaled whole-pixel copy between matching colour formats (or within one image), inside both images, with no scissor, swizzle, window rectangles or blending | Submits the open frame first when it writes or samples either image (else the frame stays open behind the copy), then issues `SUBMIT_2D`, ordered by the context and `dma_resv`, without a CPU copy. |
-| A copy that involves a texture in EMGD's layouts, and a blit from a staging source into a volume or an NPOT mip chain | Goes through the CPU. Mesa's own texture uploads are no blits: they map the texture ([CPU routes](index.md#cpu-routes)). |
+| A copy that involves a texture in EMGD's layouts | Goes through the CPU. |
 | Any other blit (scaled, flipped, converting, of a level) | Mesa's `util_blitter` on the context's own state objects, with every state it binds saved and restored. Where its draw has no form for the source or the destination, the CPU copies ([CPU routes](index.md#cpu-routes)) or the blit is skipped. |
 
 A copy whose draw writes every texel of its destination level opaquely begins its frame cleared,

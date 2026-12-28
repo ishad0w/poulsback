@@ -5630,8 +5630,6 @@ static void slice_owner_fixture(int fd)
     puts("slice owner: reservation, foreign EBUSY, refusal, end and HOLD retention");
 }
 
-/* Mesa's upload staging hint keeps the canonical allocation and exclusive
- * BEGIN/END owner. It never changes a kernel BO flag or permits a second map. */
 /* Mesa's software mip generation holds a source and a destination level. */
 static void concurrent_levels(int fd)
 {
@@ -5669,6 +5667,8 @@ static void concurrent_levels(int fd)
     screen.resource_destroy(&screen, r);
     CHECK(!live_bytes && !poulsback_resource_domain_destroy(domain));
 }
+/* Mesa's staging and unsynchronized-map hints keep the canonical allocation and exclusive
+ * BEGIN/END owner. They never change a kernel BO flag or permit a second map. */
 static void staging_hint_resources(int fd)
 {
     static const enum pipe_format formats[] = {
@@ -7341,7 +7341,7 @@ static void target_channels(int fd)
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         struct pipe_screen screen = {0};
         struct poulsback_resource_domain *domain;
-        /* texsubimage-unpack's 32x16 texture; a BGRA8 one needs two levels to be laid out */
+        /* a BGRA8 texture needs two levels to be laid out */
         const struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
                                         .format = cases[i].format,
                                         .width0 = 32,
@@ -8124,40 +8124,6 @@ static void cpu_blits(int fd)
         screen.resource_destroy(&screen, rect);
     }
 
-    /* A blit of an L8 and an I8 texture through an R8 view into a BGRA8 target util_blitter could
-     * draw into. The view has no sampler form, so the CPU copies it: (L, 0, 0, 1). */
-    for (unsigned k = 0; k < 2; k++) {
-        enum { SIDE = 32 };
-        struct pipe_resource *lum =
-            cpu_make(&screen, k ? PIPE_FORMAT_I8_UNORM : PIPE_FORMAT_L8_UNORM, SIDE, SIDE, 0,
-                     PIPE_BIND_SAMPLER_VIEW);
-        struct pipe_resource *rgba = cpu_make(&screen, PIPE_FORMAT_B8G8R8A8_UNORM, SIDE, SIDE, 0,
-                                              PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET);
-        const struct pipe_box all = {.width = SIDE, .height = SIDE, .depth = 1};
-        struct pipe_transfer *transfer = NULL;
-        uint8_t *texels = p->texture_map(p, lum, 0, PIPE_MAP_WRITE, &all, &transfer);
-        CHECK(texels);
-        for (unsigned y = 0; y < SIDE; y++)
-            for (unsigned x = 0; x < SIDE; x++)
-                texels[y * transfer->stride + x] = (uint8_t)(x * 5u + y * 3u + 1u);
-        p->texture_unmap(p, transfer);
-        struct pipe_blit_info info = cpu_blit_info(rgba, rgba->format, 0, &all, lum, &all);
-        info.src.format = PIPE_FORMAT_R8_UNORM;
-        c.blit_refusal = NULL;
-        p->blit(p, &info);
-        CHECK(!c.blit_refusal && !c.error);
-        uint8_t *got = cpu_read(p, rgba, 0, &all);
-        for (unsigned y = 0; y < SIDE; y++)
-            for (unsigned x = 0; x < SIDE; x++) {
-                const uint8_t *g = got + 4u * (y * SIDE + x);
-                CHECK(g[0] == 0 && g[1] == 0 && g[2] == (uint8_t)(x * 5u + y * 3u + 1u) &&
-                      g[3] == 0xff);
-            }
-        free(got);
-        screen.resource_destroy(&screen, rgba);
-        screen.resource_destroy(&screen, lum);
-    }
-
     /* The Z24S8 planes of a window's depth into a depth texture, flipped; a
      * stencil-only blit of the pair is skipped (no stencil writer, and the CPU
      * copy keeps depth only with both planes). */
@@ -8249,70 +8215,6 @@ static void cpu_blits(int fd)
         screen.resource_destroy(&screen, stage);
         screen.resource_destroy(&screen, chain);
     }
-    /* A blit from a staging source into the largest volume: a float volume of half its side, each
-     * layer of which util_blitter's draw could reach, goes through the CPU's converting copy, with
-     * no GPU job, slice or blitter; a texel outside the box is kept. */
-    {
-        enum { SIDE = 128, HALF = SIDE / 2 };
-        const struct pipe_resource volume = {.target = PIPE_TEXTURE_3D,
-                                             .format = PIPE_FORMAT_B8G8R8A8_UNORM,
-                                             .width0 = SIDE,
-                                             .height0 = SIDE,
-                                             .depth0 = SIDE,
-                                             .array_size = 1,
-                                             .bind =
-                                                 PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET};
-        const struct pipe_resource staging = {.target = PIPE_TEXTURE_3D,
-                                              .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
-                                              .width0 = HALF,
-                                              .height0 = HALF,
-                                              .depth0 = HALF,
-                                              .array_size = 1,
-                                              .usage = PIPE_USAGE_STAGING,
-                                              .bind = PIPE_BIND_SAMPLER_VIEW,
-                                              .flags = PIPE_RESOURCE_FLAG_MAP_UNSYNCHRONIZED};
-        struct pipe_resource *dst = screen.resource_create(&screen, &volume),
-                             *src = screen.resource_create(&screen, &staging);
-        const struct pipe_box box = {.width = HALF, .height = HALF, .depth = HALF};
-        const struct pipe_box outside = {
-            .x = HALF, .y = 3, .z = 5, .width = 1, .height = 1, .depth = 1};
-        const uint32_t kept_texel = 0x5a6b7c8du;
-        float *texels = malloc(sizeof(float) * 4u * HALF * HALF * HALF);
-        CHECK(dst && src && texels && !poulsback_resource_texture(dst, NULL));
-        for (unsigned z = 0; z < HALF; z++)
-            CHECK(!poulsback_context_level_target(&c, dst, 0, z));
-        for (unsigned i = 0; i < HALF * HALF * HALF; i++)
-            for (unsigned k = 0; k < 4; k++)
-                texels[4u * i + k] = (float)((i * 7u + k * 61u) & 0xffu) / 255.0f;
-        cpu_write(p, src, 0, &box, texels);
-        cpu_write(p, dst, 0, &outside, &kept_texel);
-        const unsigned submits = frame_submits, copies2d = copy_calls;
-        struct pipe_blit_info info = cpu_blit_info(dst, dst->format, 0, &box, src, &box);
-        c.blit_refusal = NULL;
-        p->blit(p, &info);
-        CHECK(!c.blit_refusal && !c.error && !c.slice && !c.blitter && frame_submits == submits &&
-              copy_calls == copies2d);
-        struct pipe_transfer *t = NULL;
-        const uint8_t *map = p->texture_map(p, dst, 0, PIPE_MAP_READ, &box, &t);
-        CHECK(map && t);
-        for (unsigned z = 0; z < HALF; z++)
-            for (unsigned y = 0; y < HALF; y++)
-                for (unsigned x = 0; x < HALF; x++) {
-                    const unsigned i = (z * HALF + y) * HALF + x;
-                    const uint8_t *got = map + z * t->layer_stride + y * t->stride + 4u * x;
-                    /* B, G, R, A from the source's R, G, B, A */
-                    CHECK(got[2] == ((i * 7u) & 0xffu) && got[1] == ((i * 7u + 61u) & 0xffu) &&
-                          got[0] == ((i * 7u + 122u) & 0xffu) &&
-                          got[3] == ((i * 7u + 183u) & 0xffu));
-                }
-        p->texture_unmap(p, t);
-        uint32_t *kept = (uint32_t *)cpu_read(p, dst, 0, &outside);
-        CHECK(*kept == kept_texel);
-        free(kept);
-        free(texels);
-        screen.resource_destroy(&screen, src);
-        screen.resource_destroy(&screen, dst);
-    }
     z16_map(&screen, p);
     CHECK(!poulsback_ws_render_destroy(c.render) && !indices_live && !context_live &&
           !engine_live && !multi_live);
@@ -8321,8 +8223,7 @@ static void cpu_blits(int fd)
     multi_memory = -1;
     printf("CPU blits: %u converting copies into levels the draw cannot reach (%u destinations "
            "leave their last levels to util_blitter), a rectangle, Z24S8 planes, a texture copy, 7 "
-           "refusals; a float 64^3 upload into a 128^3 volume with no GPU job; a Z16 texture's map "
-           "over its D24S8 planes\n",
+           "refusals; a Z16 texture's map over its D24S8 planes\n",
            copies, kept);
 }
 
@@ -8789,45 +8690,18 @@ static void dxt_chain_shadow(int fd)
     CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !close(multi_memory));
     multi_memory = -1;
 }
-/* Writes DATA, texels of FORMAT, into BOX of a LEVEL of R by a blit from a staging texture. */
-static void staged_upload(struct poulsback_context *c, struct pipe_resource *r, unsigned level,
-                          const struct pipe_box *box, enum pipe_format format, const void *data)
-{
-    const struct pipe_box from = {.width = box->width, .height = box->height, .depth = 1};
-    const struct pipe_resource staging = {.target = r->target,
-                                          .format = format,
-                                          .width0 = (uint32_t)box->width,
-                                          .height0 = (uint16_t)box->height,
-                                          .depth0 = 1,
-                                          .array_size = 1,
-                                          .usage = PIPE_USAGE_STAGING,
-                                          .bind = PIPE_BIND_SAMPLER_VIEW};
-    struct pipe_screen *screen = c->base.screen;
-    struct pipe_resource *src = screen->resource_create(screen, &staging);
-    CHECK(src);
-    cpu_write(&c->base, src, 0, &from, data);
-    const struct pipe_blit_info info = cpu_blit_info(r, r->format, level, box, src, &from);
-    c->blit_refusal = NULL;
-    c->base.blit(&c->base, &info);
-    CHECK(!c->blit_refusal && !c->error && !c->blitter);
-    screen->resource_destroy(screen, src);
-}
-/* A converting blit from a staging texture: into an NPOT chain the CPU writes it, and the chain's
- * shadow holds the bytes of a chain with the same texels written plainly, again after a part is
- * loaded anew. A chain the program renders to or blits to has none, whatever is loaded later. */
-static void chain_upload_shadow(int fd, bool oned)
+/* An NPOT chain the program renders to or blits to has no shadow, whatever is loaded later. */
+static void rendered_chain_no_shadow(int fd, bool oned)
 {
     enum { W = 100, LAST = 6 };
-    static const struct {
-        enum pipe_format texture, data;
-        uint32_t stored; /* the word's bits that hold colour */
-    } forms[] = {{PIPE_FORMAT_B5G5R5X1_UNORM, PIPE_FORMAT_B5G6R5_UNORM, 0x7fff7fffu},
-                 {PIPE_FORMAT_B8G8R8X8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, 0x00ffffffu}};
+    static const enum pipe_format formats[] = {PIPE_FORMAT_B5G5R5X1_UNORM,
+                                               PIPE_FORMAT_B8G8R8X8_UNORM};
+    static const uint32_t zeros[W * 60];
     struct pipe_screen screen = {0};
     struct poulsback_resource_domain *domain;
     struct poulsback_context c = {.base = {.screen = &screen}};
     struct pipe_context *p = &c.base;
-    multi_memory = memfd_create("poulsback-upload-shadow", MFD_CLOEXEC);
+    multi_memory = memfd_create("poulsback-rendered-chain", MFD_CLOEXEC);
     CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 64 << 20));
     multi_bo = true;
     multi_next = multi_live = 0;
@@ -8836,84 +8710,36 @@ static void chain_upload_shadow(int fd, bool oned)
     poulsback_resource_context_init(&c.base);
     poulsback_context_state_init(&c);
     const int H = oned ? 1 : 60;
-    for (unsigned i = 0; i < 2 * ARRAY_SIZE(forms); i++) {
-        const enum pipe_format format = forms[i / 2].texture;
-        const unsigned bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
-                       bytes = util_format_get_blocksize(format);
+    const struct pipe_box all = {.width = W, .height = H, .depth = 1};
+    for (unsigned i = 0; i < 2 * ARRAY_SIZE(formats); i++) {
+        const enum pipe_format format = formats[i / 2];
+        const unsigned bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
         const enum pipe_texture_target target = oned ? PIPE_TEXTURE_1D : PIPE_TEXTURE_2D;
-        struct pipe_resource *twins[2] = {
-            cpu_make_target(&screen, target, format, W, H, LAST, bind),
-            cpu_make_target(&screen, target, format, W, H, LAST, bind)};
+        struct pipe_resource *r = cpu_make_target(&screen, target, format, W, H, LAST, bind),
+                             *other = cpu_make_target(&screen, target, format, W, H, LAST, bind);
         struct poulsback_ws_image *image = NULL;
         struct sgx535_texture_layout l;
-        uint32_t *before = NULL;
-        /* step LAST + 1 loads a part of level 1 */
-        for (unsigned step = 0; step <= LAST + 1; step++) {
-            const bool part = step > LAST;
-            const unsigned level = part ? 1 : step;
-            const struct pipe_box box = {.x = part ? 7 : 0,
-                                         .y = part && !oned ? 5 : 0,
-                                         .width = part ? 9 : MAX2(W >> level, 1),
-                                         .height = part && !oned ? 6 : MAX2(H >> level, 1),
-                                         .depth = 1};
-            const unsigned count = (unsigned)box.width * (unsigned)box.height;
-            uint8_t *texels = malloc((size_t)count * bytes), *data = malloc((size_t)count * bytes);
-            uint32_t *copies[2];
-            uint32_t size = 0;
-            CHECK(texels && data);
-            for (unsigned t = 0; t < count; t++) {
-                const uint32_t v = (t * 2654435761u + step * 40503u) >> 7;
-                /* a green of five bits in six */
-                const uint16_t x1 = (uint16_t)(v & 0x7fffu),
-                               r5 = (uint16_t)((x1 & 0x7c00u) << 1 | (x1 & 0x3e0u) << 1 |
-                                               (x1 & 0x200u) >> 4 | (x1 & 0x1fu));
-                memcpy(texels + (size_t)t * bytes, bytes == 2 ? (const void *)&x1 : &v, bytes);
-                memcpy(data + (size_t)t * bytes, bytes == 2 ? (const void *)&r5 : &v, bytes);
-            }
-            staged_upload(&c, twins[0], level, &box, forms[i / 2].data, data);
-            cpu_write(p, twins[1], level, &box, texels);
-            free(texels);
-            free(data);
-            if (step < LAST)
-                continue;
-            for (unsigned k = 0; k < 2; k++) {
-                CHECK(!(i & 1 ? poulsback_resource_container_acquire(twins[k], &l, NULL, &image)
-                              : poulsback_resource_pot_acquire(twins[k], &l, NULL, &image)));
-                CHECK(l.width == 128 && l.height == (oned ? 1u : 64u) && (!k || l.size == size));
-                size = l.size;
-                copies[k] = (uint32_t *)image_bytes(image, size);
-                for (unsigned t = 0; t < size / 4u; t++)
-                    copies[k][t] &= forms[i / 2].stored;
-                CHECK(!poulsback_ws_image_unref(image));
-            }
-            CHECK(!memcmp(copies[0], copies[1], size));
-            CHECK(!part || memcmp(before, copies[0], size));
-            free(before);
-            free(copies[1]);
-            before = copies[0];
-        }
-        free(before);
-        const struct pipe_box all = {.width = W, .height = H, .depth = 1};
-        static const uint32_t zeros[W * 60];
+        cpu_write(p, r, 0, &all, zeros);
+        cpu_write(p, other, 0, &all, zeros);
+        CHECK(!poulsback_resource_pot_acquire(r, &l, NULL, &image) &&
+              !poulsback_ws_image_unref(image));
         if (i & 1) {
             const struct pipe_framebuffer_state fb = {.width = W,
                                                       .height = H,
                                                       .nr_cbufs = 1,
-                                                      .cbufs = {{.texture = twins[0],
-                                                                 .format = format}}},
+                                                      .cbufs = {{.texture = r, .format = format}}},
                                                 none = {0};
             p->set_framebuffer_state(p, &fb);
             p->set_framebuffer_state(p, &none);
         } else {
-            const struct pipe_blit_info copy =
-                cpu_blit_info(twins[0], format, 0, &all, twins[1], &all);
+            const struct pipe_blit_info copy = cpu_blit_info(r, format, 0, &all, other, &all);
             p->blit(p, &copy);
         }
-        staged_upload(&c, twins[0], 0, &all, forms[i / 2].data, zeros);
-        CHECK(poulsback_resource_pot_acquire(twins[0], &l, NULL, &image) == -EOPNOTSUPP &&
-              poulsback_resource_container_acquire(twins[0], &l, NULL, &image) == -EOPNOTSUPP);
-        screen.resource_destroy(&screen, twins[0]);
-        screen.resource_destroy(&screen, twins[1]);
+        cpu_write(p, r, 0, &all, zeros);
+        CHECK(poulsback_resource_pot_acquire(r, &l, NULL, &image) == -EOPNOTSUPP &&
+              poulsback_resource_container_acquire(r, &l, NULL, &image) == -EOPNOTSUPP);
+        screen.resource_destroy(&screen, r);
+        screen.resource_destroy(&screen, other);
     }
     multi_bo = false;
     CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !close(multi_memory));
@@ -17183,8 +17009,8 @@ int main(void)
     cpu_blits(fd);
     sampled_write_rename(fd);
     dxt_chain_shadow(fd);
-    chain_upload_shadow(fd, false);
-    chain_upload_shadow(fd, true);
+    rendered_chain_no_shadow(fd, false);
+    rendered_chain_no_shadow(fd, true);
     sampled_shadow_fresh(fd);
     refused_copy_again(fd);
     sampled_shadow_retire(fd);

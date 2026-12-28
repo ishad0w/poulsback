@@ -692,8 +692,7 @@ Ordering and failure handling:
   completed slice batch.
 
 An upload into a volume does not come here: Mesa writes its texels in a map of the texture
-(`texture_transfer_modes = 0`), and a `pipe->blit` from a `PIPE_USAGE_STAGING` source, which Mesa's
-uploads do not make, takes `cpu_copy` ([CPU routes](index.md#cpu-routes)).
+([CPU routes](index.md#cpu-routes)).
 
 Other volume render formats, mipmapped volume borders, array layers and anisotropy
 above one are refused.

@@ -467,6 +467,16 @@ if with_tests
   )
   test('poulsback-row-uploads', poulsback_row_uploads_test, suite : 'poulsback')
 
+  # A GL context as above: uploads that Mesa converts, into mip chains and a volume.
+  poulsback_texture_uploads_test = executable(
+    'poulsback-texture-uploads', ['test_texture_uploads.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-texture-uploads', poulsback_texture_uploads_test, suite : 'poulsback')
+
   # A GL context as above: the rows of flat draws whose colours are computed from the position.
   poulsback_flat_colours_test = executable(
     'poulsback-flat-colours', ['test_flat_colours.c', 'test_captable_kernel.c'],

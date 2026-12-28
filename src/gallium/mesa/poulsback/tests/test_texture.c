@@ -161,7 +161,7 @@ static void creation_hints(void)
     }
 }
 
-/* Independent byte oracle for the original RGBA32F staging class, including
+/* Independent byte oracle for RGBA32F with the staging and map hints, including
  * POT twiddle, arbitrary stride rows and untouched per-plane row padding. */
 static void staging_float_hint(void)
 {
