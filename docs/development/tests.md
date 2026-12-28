@@ -85,7 +85,11 @@ Run these checks from the repository root.
 The project checker validates source-tree links and anchors, README reachability, MAP and tool
 coverage, device pages, stale names and the `GPL-2.0-only` list of `NOTICES.md` against the SPDX
 lines. It also refuses commit hashes under `docs/`, a developer's home path, private keys and
-credentials in any text file, and symlinks other than `CLAUDE.md`:
+credentials in any text file, and symlinks other than `CLAUDE.md`.
+
+A patch changes only what another project wrote; a file of ours is changed itself. The checker
+refuses a patch that names a file of this repository, a path in the driver's directory of the Mesa
+tree, or a module source that the kernel build puts beside gma500:
 
 ```sh
 python3 -I -B tools/check-project.py check
