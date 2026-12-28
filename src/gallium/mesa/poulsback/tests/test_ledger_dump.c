@@ -168,9 +168,9 @@ struct field {
     X(max_sampler_views) X(max_shader_buffers) X(max_shader_images) \
     X(max_hw_atomic_counters) X(max_hw_atomic_counter_buffers) X(supported_irs) \
     X(cont_supported) X(indirect_temp_addr) X(indirect_const_addr) X(subroutines) \
-    X(integers) X(int64_atomics) X(fp16) X(fp16_derivatives) X(fp16_const_buffers) \
-    X(fp16_no_denorms) X(int16) X(glsl_16bit_consts) X(glsl_16bit_load_dst) \
-    X(tgsi_sqrt_supported) X(tgsi_any_inout_decl_range)
+    X(integers) X(integers_as_floats) X(int64_atomics) X(fp16) X(fp16_derivatives) \
+    X(fp16_const_buffers) X(fp16_no_denorms) X(int16) X(glsl_16bit_consts) \
+    X(glsl_16bit_load_dst) X(tgsi_sqrt_supported) X(tgsi_any_inout_decl_range)
 /* clang-format on */
 
 static const struct field caps_fields[] = {

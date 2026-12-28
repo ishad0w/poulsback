@@ -3371,8 +3371,9 @@ static enum sgx535_fs_status alu(struct emitter *e, uint32_t i)
                          .opcode = opcode, .dst = dst, .src = {none, a, none}});
         break;
     case SGX535_FS_FRACT:
-        ok = emit(e, (struct sgx535_use_instruction){
-                         .opcode = SGX535_USE_FFRC, .dst = dst, .src = {none, a, a}});
+        b = in->imm ? ZERO : a;
+        b.mod ^= in->imm ? SGX535_USE_NEG : 0;
+        ok = op3(e, SGX535_USE_FFRC, dst, none, b, a);
         break;
     case SGX535_FS_DDX:
     case SGX535_FS_DDY:

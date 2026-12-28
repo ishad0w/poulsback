@@ -1,0 +1,27 @@
+Description: Upstream candidate (driver-agnostic): an ES shader that enables EXT_shadow_samplers has a default precision for sampler2DShadow and may set it.
+Forwarded: no
+--- a/src/compiler/glsl/glsl_parser.yy
++++ b/src/compiler/glsl/glsl_parser.yy
+@@ -315,6 +315,9 @@
+          state->symbols->add_default_precision_qualifier("samplerExternalOES", ast_precision_low);
+          state->symbols->add_default_precision_qualifier("__samplerExternal2DY2YEXT", ast_precision_low);
+          state->symbols->add_default_precision_qualifier("samplerCube", ast_precision_low);
++         /* EXT_shadow_samplers: "precision lowp sampler2DShadow;". GLSL ES 3.00 has none. */
++         if (state->EXT_shadow_samplers_enable && !state->is_version(0, 300))
++            state->symbols->add_default_precision_qualifier("sampler2DShadow", ast_precision_low);
+          state->symbols->add_default_precision_qualifier("atomic_uint", ast_precision_high);
+       }
+       _mesa_glsl_initialize_types(state);
+--- a/src/compiler/glsl/builtin_types.cpp
++++ b/src/compiler/glsl/builtin_types.cpp
+@@ -311,6 +311,10 @@
+       add_type(symbols, &glsl_type_builtin_sampler2DRectShadow);
+    }
+ 
++   /* A precision statement looks its type up here. */
++   if (state->EXT_shadow_samplers_enable)
++      add_type(symbols, &glsl_type_builtin_sampler2DShadow);
++
+    if (state->EXT_gpu_shader4_enable) {
+       add_type(symbols, &glsl_type_builtin_uint);
+       add_type(symbols, &glsl_type_builtin_uvec2);

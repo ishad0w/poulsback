@@ -1176,6 +1176,26 @@ static bool intrinsic(struct work *w, const nir_intrinsic_instr *x)
     return true;
 }
 
+/* A POW of an ARB vertex program: exp2(log2(x) * y), whose product is a NaN for x = y = 0. With a
+ * finite logarithm of 0 the power is 1 there, and still 0 or infinity for an exponent of more than
+ * 1e-28 either way. Mesa writes LIT and the fixed function's lighting so (lit-zero-power.patch). */
+static bool zero_power(nir_builder *b, nir_alu_instr *power, void *data)
+{
+    nir_alu_instr *product = power->op == nir_op_fexp2 ? nir_src_as_alu(power->src[0].src) : NULL;
+    (void)data;
+    if (!product || product->op != nir_op_fmul)
+        return false;
+    for (unsigned k = 0; k < 2; k++) {
+        nir_alu_instr *log = nir_src_as_alu(product->src[k].src);
+        if (!log || log->op != nir_op_flog2 || nir_src_is_const(product->src[1 - k].src))
+            continue;
+        b->cursor = nir_before_instr(&product->instr);
+        b->fp_math_ctrl = nir_fp_preserve_inf; /* or the maximum may be dropped */
+        nir_src_rewrite(&product->src[k].src, nir_fmax_imm(b, &log->def, -0x1p100));
+        return true;
+    }
+    return false;
+}
 static void optimize(nir_shader *s)
 {
     bool progress;
@@ -1956,6 +1976,8 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     NIR_PASS(_, s, nir_lower_flrp, 32, false);
     NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
     optimize(s);
+    if (s->info.use_legacy_math_rules) /* an ARB program */
+        NIR_PASS(_, s, nir_shader_alu_pass, zero_power, nir_metadata_control_flow, NULL);
     /* A sampler array still indexed at run time after unrolling; before its integers become
      * floats. */
     {

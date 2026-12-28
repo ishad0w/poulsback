@@ -1353,6 +1353,20 @@ static bool exits_on_computed(nir_function_impl *impl)
     return found;
 }
 
+/* trunc(x) as the floor of |x| with the sign of x. */
+static bool truncations(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+    nir_def *x, *whole;
+    (void)data;
+    if (alu->op != nir_op_ftrunc)
+        return false;
+    b->cursor = nir_before_instr(&alu->instr);
+    x = nir_ssa_for_alu_src(b, alu, 0);
+    whole = nir_ffloor(b, nir_fabs(b, x));
+    nir_def_replace(&alu->def, nir_bcsel(b, nir_flt_imm(b, x, 0.0), nir_fneg(b, whole), whole));
+    return true;
+}
+
 static nir_shader *lowered(const nir_shader *source, struct adapter *a)
 {
     nir_shader *s = nir_shader_clone(NULL, source);
@@ -1484,6 +1498,10 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
     }
     NIR_PASS(_, s, nir_lower_int_to_float);
     optimize(s, preserve_loops);
+    bool cut = false;
+    NIR_PASS(cut, s, nir_shader_alu_pass, truncations, nir_metadata_control_flow, NULL);
+    if (cut)
+        optimize(s, preserve_loops);
     flatten_per_pixel_reads(s, preserve_loops);
     /* Fuses a product that is only added into an FMAD, precise adds excepted. The USSE's FMAD
      * rounds the product before the add, so only the sign of a zero sum can change
@@ -1633,6 +1651,33 @@ static struct ref alu_src(struct adapter *a, nir_alu_instr *alu, unsigned i)
     return get(a, alu->src[i].src.ssa, alu->src[i].swizzle[0]);
 }
 
+/* Whether a texture, a compare or a vector, of an output for one, reads D: none of them takes a
+ * modifier for free. */
+static bool read_plain(const nir_def *d)
+{
+    nir_foreach_use(src, d)
+    {
+        const nir_instr *user = nir_src_use_instr(src);
+        if (user->type == nir_instr_type_tex)
+            return true;
+        if (user->type != nir_instr_type_alu)
+            continue;
+        switch (nir_instr_as_alu(user)->op) {
+        case nir_op_slt:
+        case nir_op_sge:
+        case nir_op_seq:
+        case nir_op_sne:
+        case nir_op_vec2:
+        case nir_op_vec3:
+        case nir_op_vec4:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
 static bool alu(struct adapter *a, nir_alu_instr *alu)
 {
     static const nir_op from[] = {
@@ -1667,6 +1712,24 @@ static bool alu(struct adapter *a, nir_alu_instr *alu)
         r = alu_src(a, alu, 0);
         set(a, d, 0, r.v, SGX535_USE_ABS);
         return !a->failed;
+    /* Of one instruction, which leaves no sum for a pass to regroup: ceil(x) is -0 - floor(-x),
+     * floor(x) its negative at -x, which one move makes for all reads where read_plain finds one
+     * (docs/internals/compiler/fragment.md#integer-arithmetic). */
+    case nir_op_ffloor:
+    case nir_op_fceil: {
+        const uint8_t negate = alu->op == nir_op_fceil ? SGX535_USE_NEG : 0;
+        r = alu_src(a, alu, 0);
+        r.v = emit(a, (struct sgx535_fs_instruction){.op = SGX535_FS_FRACT,
+                                                     .src = {r.v},
+                                                     .mod = {(uint8_t)(r.mod ^ negate)},
+                                                     .imm = 1});
+        if (!negate && read_plain(d))
+            return bind(a, d, 0,
+                        (struct sgx535_fs_instruction){
+                            .op = SGX535_FS_MOV, .src = {r.v}, .mod = {SGX535_USE_NEG}});
+        set(a, d, 0, r.v, negate ^ SGX535_USE_NEG);
+        return !a->failed;
+    }
     default:
         break;
     }

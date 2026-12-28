@@ -8465,6 +8465,7 @@ static void vertex_run(const struct sgx535_vertex_nir_program *p, const struct v
                     x->opcode == SGX535_VERTEX_LOCAL_STORE
                 ? 3u
             : x->opcode == SGX535_VERTEX_MOV || x->opcode == SGX535_VERTEX_RCP ||
+                    x->opcode == SGX535_VERTEX_LOG || x->opcode == SGX535_VERTEX_EXP ||
                     x->opcode == SGX535_VERTEX_LOCAL_AREA
                 ? 1u
             : x->opcode == SGX535_VERTEX_BR ? 0u
@@ -8491,6 +8492,12 @@ static void vertex_run(const struct sgx535_vertex_nir_program *p, const struct v
             break;
         case SGX535_VERTEX_RCP:
             result = reciprocal_off(v[0], r->ulps);
+            break;
+        case SGX535_VERTEX_LOG:
+            result = log2f(v[0]);
+            break;
+        case SGX535_VERTEX_EXP:
+            result = exp2f(v[0]);
             break;
         case SGX535_VERTEX_FRC:
             result = v[0] - floorf(v[1]);
@@ -9023,6 +9030,49 @@ static unsigned vertex_ops(const struct sgx535_vertex_nir_program *p, unsigned o
 static bool close_to(float a, float b)
 {
     return fabsf(a - b) <= 1e-5f * (1.0f + fabsf(b));
+}
+/* pow(x, y) of an ARB vertex program: 1 for pow(0, 0), also as y * log2(x) and of a base that is 0
+ * or 1 alone. GLSL leaves that undefined and pays nothing, whatever bounds its exponent has. */
+static void vertex_zero_power(void)
+{
+    static struct sgx535_vertex_nir_program p;
+    static const float x[] = {0.0f, 0.5f, 1.0f, 3.0f}, y[] = {0.0f, 0.01f, 1.0f, 2.5f, 64.0f};
+    enum { GLSL, GLSL_CLAMPED, ARB, ARB_SWAPPED, ARB_STEP, KINDS };
+    /* with one for the clamp and one for the step */
+    static const unsigned maxima[KINDS] = {0, 1, 1, 1, 2};
+    glsl_type_singleton_init_or_ref();
+    for (unsigned kind = 0; kind < KINDS; ++kind) {
+        nir_builder b =
+            nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &vertex_options, "power");
+        nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in"),
+                     *pos =
+                         nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+        nir_def *a, *power, *base, *exponent;
+        in->data.location = VERT_ATTRIB_GENERIC0;
+        pos->data.location = VARYING_SLOT_POS;
+        b.shader->info.use_legacy_math_rules = kind >= ARB;
+        a = nir_load_var(&b, in);
+        base = nir_channel(&b, a, 0), exponent = nir_channel(&b, a, 1);
+        if (kind == GLSL_CLAMPED)
+            exponent = nir_fmax_imm(&b, nir_fmin_imm(&b, exponent, 128.0), -128.0);
+        if (kind == ARB_STEP)
+            base = nir_b2f32(&b, nir_fge_imm(&b, base, 0.25));
+        power = kind == ARB_SWAPPED ? nir_fexp2(&b, nir_fmul(&b, exponent, nir_flog2(&b, base)))
+                                    : nir_fpow(&b, base, exponent);
+        nir_store_var(&b, pos, nir_replicate(&b, power, 4), 0xf);
+        CHECK(sgx535_nir_vertex_ir(b.shader, &p) == SGX535_VERTEX_OK);
+        ralloc_free(b.shader);
+        CHECK(vertex_ops(&p, SGX535_VERTEX_MAX) == maxima[kind]);
+        for (unsigned k = 0; kind >= ARB && k < ARRAY_SIZE(x); ++k)
+            for (unsigned n = 0; n < ARRAY_SIZE(y); ++n) {
+                const struct vertex_run r = {.attribute = {x[k], y[n]}};
+                float position[4];
+                const float of = kind == ARB_STEP ? x[k] >= 0.25f : x[k];
+                vertex_run(&p, &r, position, NULL);
+                CHECK(close_to(position[0], of || y[n] ? exp2f(log2f(of) * y[n]) : 1.0f));
+            }
+    }
+    glsl_type_singleton_decref();
 }
 /* The vertex texture reads (docs/internals/compiler/vertex.md#vertex-programs). A read of a unit is one SAMPLE
  * on the three SGX535_VERTEX_TEXTURE constants of the unit, which are consecutive and the first
@@ -12634,6 +12684,7 @@ int main(void)
     local_area_add();
     vertex_uniform_index();
     vertex_integer_division();
+    vertex_zero_power();
     local_constant_clamp();
     vertex_array_scratch();
     vertex_matrix_scratch();

@@ -436,6 +436,26 @@ if with_tests
   )
   test('poulsback-program-reload', poulsback_program_reload_test, suite : 'poulsback')
 
+  # A GL context as above, of OpenGL ES 2: what a program is promised.
+  poulsback_es2_test = executable(
+    'poulsback-es2', ['test_es2.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-es2', poulsback_es2_test, suite : 'poulsback')
+
+  # A GL context as above: LIT's power of ARB programs and the fixed function.
+  poulsback_lit_test = executable(
+    'poulsback-lit', ['test_lit.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-lit', poulsback_lit_test, suite : 'poulsback')
+
   # A GL context as above: a draw's rows leave Mesa's stream uploader alone.
   poulsback_row_uploads_test = executable(
     'poulsback-row-uploads', ['test_row_uploads.c', 'test_captable_kernel.c'],

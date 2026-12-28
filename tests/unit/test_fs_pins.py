@@ -130,7 +130,7 @@ class FsPinsTests(unittest.TestCase):
         binary = root / "fixture"
         binary.write_text(FIXTURE)
         binary.chmod(0o755)
-        hits = fs_pins.run(binary, root, root / "scratch", 2)
+        hits = fs_pins.run(binary, root, root / "scratch", 2, integers=0)
         self.assertEqual(
             hits,
             {"tests/compiler/over.frag": "exit 1: SHADER tests/compiler/over.frag: 20 instructions, "
@@ -161,10 +161,25 @@ class FsPinsTests(unittest.TestCase):
             f"--vertex --rounds {fs_pins.ROUNDS} tests/compiler/v.vert {root}/tests/compiler/v.frag"
         )
         self.assertEqual(
-            fs_pins.run(binary, root, root / "scratch", 1),
+            fs_pins.run(binary, root, root / "scratch", 1, integers=0),
             {"tests/compiler/v.vert": f"exit 1: VERTEX tests/compiler/v.vert: {pair}"},
         )
         self.assertEqual([p.name for p in (root / "scratch").iterdir()], ["v.vert"])
+
+    def test_random_integers_run_through_both_stages(self):
+        root = self.tree({})
+        binary = root / "fixture"
+        binary.write_text(
+            '#!/bin/sh\n[ "$1" = --vertex ] && { echo "VERTEX $4: OK"; exit 0; }\n'
+            'echo "SHADER $4: DIFF round 1"\nexit 1\n'
+        )
+        binary.chmod(0o755)
+        hits = fs_pins.run(binary, root, root / "scratch", 2, integers=3)
+        self.assertEqual(set(hits), {f"integers-{seed}.frag" for seed in range(3)})
+        pair = tuple((root / f"scratch/integers-2{suffix}").read_text() for suffix in
+                     (".vert", ".frag"))  # fmt: skip
+        self.assertEqual(pair, fs_pins.integer_pair(2))
+        self.assertNotEqual(pair, fs_pins.integer_pair(1))
 
 
 if __name__ == "__main__":

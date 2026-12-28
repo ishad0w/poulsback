@@ -585,7 +585,7 @@ static bool interpret(const struct sgx535_fs_instruction *ir, uint32_t n, const 
                 v[i][p] = exp2f(a);
                 break;
             case SGX535_FS_FRACT:
-                v[i][p] = a - floorf(a);
+                v[i][p] = (x->imm ? -0.0f : a) - floorf(a);
                 break;
             /* coarse: one gradient per quad, from the top-left pixel */
             case SGX535_FS_DDX:
@@ -1707,7 +1707,7 @@ static void random_programs(unsigned count, unsigned *seed)
                 r = op1(b, SGX535_FS_EXP2, op2(b, SGX535_FS_MIN, a, constf(b, 4.0f)));
                 break;
             case 8:
-                r = add(b, I(.op = SGX535_FS_FRACT, .src = {a}, .mod = {m0}));
+                r = add(b, I(.op = SGX535_FS_FRACT, .src = {a}, .mod = {m0}, .imm = s & 1u));
                 break;
             case 9:
                 r = op2(b, (uint8_t)(SGX535_FS_SLT + rnd(seed) % 4), a, c);
@@ -8731,9 +8731,10 @@ static void sopwm_asat_alpha_one(void)
         CHECK(sim.pixel[p].r[0] >> 24 == 0xc7u);
 }
 
-/* F32 edges as both qualified devices compute them (Dell and LOOX):
+/* F32 edges as the GMA 500 and the GMA 600 compute them:
  * NaN results are 0x7fffffff, denormal operands and results are zeros of their sign,
- * MIN/MAX yield the non-NaN operand (two NaNs: src2), -0 orders below +0. */
+ * MIN/MAX yield the non-NaN operand (two NaNs: src2), -0 orders below +0. FFRC's fraction of a
+ * number just below 0 is neither the nearest F32 nor the exact one cut off. */
 static void f32_edges(void)
 {
     static const struct {
@@ -8749,11 +8750,19 @@ static void f32_edges(void)
         {SGX535_USE_FMAX, 0x7fbfffffu, 0xffc00000u, 0xffc00000u}, /* two NaNs: src2 */
         {SGX535_USE_FMIN, 0x00000000u, 0x80000000u, 0x80000000u},
         {SGX535_USE_FMAX, 0x80000000u, 0x00000000u, 0x00000000u},
+        {SGX535_USE_FFRC, 0xbeffffffu, 0xbeffffffu, 0x3f000001u}, /* fract(x): the nearest is one */
+        {SGX535_USE_FFRC, 0xbd7ffffeu, 0xbd7ffffeu, 0x3f700001u}, /* place lower */
+        {SGX535_USE_FFRC, 0xbad9999au, 0xbad9999au, 0x3f7f9334u},
+        {SGX535_USE_FFRC, 0xb57fffffu, 0xb57fffffu, 0x3f7ffff1u},
+        {SGX535_USE_FFRC, 0xb3000002u, 0xb3000002u, 0x3f800000u}, /* 1 itself */
+        {SGX535_USE_FFRC, 0x40200000u, 0x40200000u, 0x3f000000u}, /* 2.5 */
+        {SGX535_USE_FFRC, 0x80000000u, 0xb3000002u, 0x3f800000u}, /* -0 - floor(x) */
     };
     for (unsigned i = 0; i < sizeof(row) / sizeof(row[0]); i++) {
         uint32_t code[4], count = 0;
         struct sgx535_sim sim;
-        const bool two = row[i].opcode == SGX535_USE_FMIN || row[i].opcode == SGX535_USE_FMAX;
+        const bool two = row[i].opcode == SGX535_USE_FMIN || row[i].opcode == SGX535_USE_FMAX ||
+                         row[i].opcode == SGX535_USE_FFRC;
         const struct sgx535_use_instruction in = {
             .opcode = row[i].opcode,
             .end = 1,
@@ -15245,8 +15254,8 @@ static uint16_t integer(struct builder *b, bool copy, uint16_t dword, uint8_t ki
 }
 /* sgx535_fs_fold_candidates on QuakeSpasm's world program as the adapter gives it: a select on a
  * bool before the discard, whose guard (a bool times alpha < 0.666) still comes first; a branch on
- * a bool; exp2(-d d z z log2 e) fog on a float; an int; then four more guards, the last past the
- * eight. A uniform read only as an output, a texture coordinate or a varying-only condition is no
+ * a bool; exp2(-d d z z log2 e) fog on a float; the floor of an int; then four more guards, the
+ * last past the eight. A uniform read only as an output, a texture coordinate or a varying-only condition is no
  * candidate, and a dword read twice counts once. COPY: the ints and bools lie in the draw's copy. */
 static void fold_candidates(bool copy)
 {
@@ -15277,7 +15286,9 @@ static void fold_candidates(bool copy)
     e = op1(&b, SGX535_FS_EXP2, op2(&b, SGX535_FS_MUL, e, constf(&b, -1.442695f)));
     /* the same bool again, and a fifth dword (an int) past the four */
     add(&b, I(.op = SGX535_FS_SEL, .src = {over, e, red}));
-    add(&b, I(.op = SGX535_FS_SEL, .src = {integer(&b, copy, 6, 1), e, red}));
+    add(&b, I(.op = SGX535_FS_SEL,
+              .src = {add(&b, I(.op = SGX535_FS_FRACT, .src = {integer(&b, copy, 6, 1)}, .imm = 1)),
+                      e, red}));
     for (uint16_t k = 10; k < 14; k++)
         add(&b, I(.op = SGX535_FS_SEL, .src = {integer(&b, copy, k, 2), e, red}));
     outputs(&b, lit, e, red, add(&b, I(.op = SGX535_FS_UNIFORM, .index = 3)));
@@ -15325,7 +15336,7 @@ static void fold_candidates(bool copy)
 
 /* The candidates an indexed read's fetch adds: the integer its index is computed from, where the
  * program takes a quad's derivatives or the fetch is LOOPED, a table's beside a loop (FETCH index 1),
- * whether or not that still stands; also where the index is rounded (LEAF FRACT) or doubled twelve
+ * whether or not that still stands; also where the index is a floor (LEAF FRACT) or doubled twelve
  * times (ADD). None for an index that a varying or a float is part of. GUARDS selects on bools come
  * before it. */
 static uint32_t fetch_folds(uint32_t beside, bool looped, uint32_t leaf, unsigned guards,
@@ -15339,7 +15350,9 @@ static uint32_t fetch_folds(uint32_t beside, bool looped, uint32_t leaf, unsigne
     else if (leaf == SGX535_FS_UNIFORM)
         at = op2(&b, SGX535_FS_ADD, at, add(&b, I(.op = SGX535_FS_UNIFORM, .index = 21)));
     else if (leaf == SGX535_FS_FRACT)
-        at = op2(&b, SGX535_FS_ADD, at, op1(&b, SGX535_FS_FRACT, at));
+        at = add(&b, I(.op = SGX535_FS_MOV,
+                       .src = {add(&b, I(.op = SGX535_FS_FRACT, .src = {at}, .imm = 1))},
+                       .mod = {SGX535_USE_NEG}));
     for (unsigned k = 0; leaf == SGX535_FS_ADD && k < 12u; k++)
         at = op2(&b, SGX535_FS_ADD, at, at);
     at = op2(&b, SGX535_FS_MAX, op2(&b, SGX535_FS_MIN, at, constf(&b, 7.0f)), constf(&b, 0.0f));

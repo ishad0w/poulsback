@@ -226,6 +226,11 @@ When the driver can tell that it cut a loop, it says so: the `loop_truncated` co
   round. Not repaired yet; a fragment program's loop leaves with the values of whole rounds, but for
   the gap named in [counting rounds](../internals/compiler/index.md#counting-rounds).
 
+## Integers in shaders
+
+A shader computes integers as floats, so they are exact up to 16,777,216 (2^24) and rounded past it.
+GLSL 1.20 and GLSL ES 1.00 ask for 16 bits. `glGetShaderPrecisionFormat` answers 24 24 0.
+
 ## Polygon offset
 
 `glPolygonOffset` moves a surface in depth, so that decals and shadows show on the wall they lie on.

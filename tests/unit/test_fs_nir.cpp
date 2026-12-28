@@ -971,16 +971,18 @@ static bool compare_marks_as_stated(const struct sgx535_fs_nir &ir, char **files
     return false;
 }
 
-/* The fragment stage of the pair FILES (vertex, fragment) as the fixture takes it: compiled and
- * linked by the standalone frontend, then lowered as st/mesa lowers I/O. NULL with the SHADER
- * line's reason when it cannot. */
+/* The fragment stage of the pair FILES (vertex, fragment) as the fixture takes it: compiled by the
+ * standalone frontend, linked for the screen's fragment options, then lowered as st/mesa lowers
+ * I/O. NULL with the SHADER line's reason when it cannot. */
 /* check_split_limits: link with the varying space of ten slots plus the colours */
 static bool lift_varying_limit;
 /* check_packable_varyings: link as st/mesa does for poulsback_screen.c's caps */
 static bool screen_varying_limits;
 /* check_spill_plan: the vertex stage of the pair as well, lowered alike, in VERTEX_STAGE */
 static bool want_vertex;
-/* --vertex: compile the vertex stage for the screen's options, not the frontend's */
+/* The reference of a program: no pass before the interpreter takes a floor apart. */
+static bool keep_floors;
+/* --vertex: link the vertex stage for the screen's options, too, not the frontend's */
 static bool screen_vertex_options;
 static nir_shader *vertex_stage;
 static Textures vertex_textures;
@@ -1033,15 +1035,21 @@ static nir_shader *fragment_nir(gl_context *context, unsigned glsl_version, char
         context->Const.MaxVarying = 16,
         context->Const.Program[MESA_SHADER_VERTEX].MaxOutputComponents = 64,
         context->Const.Program[MESA_SHADER_FRAGMENT].MaxInputComponents = 64;
-    if (screen_vertex_options) {
-        pipe_screen *screen = static_cast<pipe_screen *>(std::calloc(1, sizeof(pipe_screen)));
-        assert(screen);
-        poulsback_nir_screen_init(screen);
-        for (unsigned k = 0; k < program->NumShaders; k++)
-            if (program->Shaders[k]->Stage == MESA_SHADER_VERTEX)
-                program->Shaders[k]->nir->options = screen->nir_options[MESA_SHADER_VERTEX];
-        std::free(screen);
+    pipe_screen *screen = static_cast<pipe_screen *>(std::calloc(1, sizeof(pipe_screen)));
+    assert(screen);
+    poulsback_nir_screen_init(screen);
+    for (unsigned k = 0; k < program->NumShaders; k++) {
+        const auto stage = program->Shaders[k]->Stage;
+        if (stage == MESA_SHADER_FRAGMENT || screen_vertex_options)
+            program->Shaders[k]->nir->options = screen->nir_options[stage];
+        if (stage == MESA_SHADER_FRAGMENT && keep_floors) {
+            static nir_shader_compiler_options whole;
+            whole = *screen->nir_options[stage];
+            whole.lower_ffloor = whole.lower_fceil = whole.lower_ftrunc = false;
+            program->Shaders[k]->nir->options = &whole;
+        }
     }
+    std::free(screen);
     program->data->LinkStatus = LINKING_SUCCESS;
     link_shaders_init(context, program);
     gl_nir_link_glsl(context, program);
@@ -2999,8 +3007,14 @@ int main(int argc, char **argv)
     if (!runnable(body, code) || !runnable(computed, computed_code))
         return 1;
 
-    nir_shader *ref = interpretable(nir);
-    integer_uniforms(nir);
+    static gl_context reference_context;
+    Textures same;
+    keep_floors = true;
+    nir_shader *reference =
+        fragment_nir(&reference_context, gles2 ? 100 : 120, argv + arg, same, why);
+    assert(reference && same.size() == textures.size());
+    nir_shader *ref = interpretable(reference);
+    integer_uniforms(reference);
     float worst = 0.0f;
     unsigned lanes = 0, compared = 0, undefined = 0, endless = 0, worked = 0, left = 0;
     for (unsigned r = 0; r < rounds; r++) {

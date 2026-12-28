@@ -162,10 +162,10 @@ program again when its first form is refused.
 
 The lowerings both stages share (`nir_lowering.h`: division, pow, sqrt,
 saturation, interpolation, the sign of an integer and related operations; sin/cos as one
-degree-5 polynomial in U^2 on [-pi, pi], within 1e-6 there), plus floor,
-ceil, sign and trunc, which this backend has no forms for. The state
-tracker's fragment options take the same set, so its passes run on those
-forms too.
+degree-5 polynomial in U^2 on [-pi, pi], within 1e-6 there), plus sign,
+which this backend has no form for. The state tracker's fragment options
+take the same set, so its passes run on those forms too. A trunc is
+lowered by the adapter, once NIR has dropped those of whole numbers.
 
 #### Control flow
 
@@ -482,6 +482,24 @@ How to check: [fs-sampler-array.frag](../../../tests/compiler/fs-sampler-array.f
 Integer and Boolean arithmetic is lowered to float for the GLSL 1.20
 range; this is not general integer arithmetic.
 
+A `floor` is one FRC, whose first source is -0 in place of x: -0 - floor(x), read negated. A `ceil`
+is the same instruction at -x, and a `trunc`, or the cut of an integer, takes the floor of |x|. The
+result is a whole number, which an F32 holds exactly.
+
+Mesa would take a floor apart into x - fract(x), two instructions, and its algebra then regroups the
+parts with a sum around them: floor(x) + 1 becomes (x + 1) - fract(x). Where x + 1 passes a power of
+two, x loses its last bit there, and the result may be no whole number. An index formed so reads the
+wrong element of an array or the wrong sampler, and an `==` is false. So the state tracker's options
+leave a floor, a ceil and a trunc whole, which no pass can regroup.
+
+A texture, a compare and a vector take no negation for free. Where one of them reads a floor, one
+MOV after the FRC serves all its reads (`read_plain`, `fs_nir.c`).
+
+How to check: [fs-integer-whole.frag](../../../tests/compiler/fs-integer-whole.frag),
+[fs-floor-below-zero.frag](../../../tests/compiler/fs-floor-below-zero.frag),
+[fs-floor-compared.frag](../../../tests/compiler/fs-floor-compared.frag) and the random integers of
+the [fs-pins gate](../../development/tests.md#fs-pins-gate).
+
 ### Emission
 
 This section describes dead values, register allocation, the loop count, comparison
@@ -780,10 +798,11 @@ floats moved stays: it is short of constants, and a draw's values may still make
 
 When the constants of a body do not fit SA, its literals make room (`literal_round`): as many of
 them as words are missing, counted with the three of an epilogue and those that its key reserves. A
-body that fits by itself keeps its literals until a draw finds no room for its epilogue. A literal that goes is made in a
-temporary, by one `limm` ahead of each instruction that reads it, and the body is compiled again.
-Each read costs an instruction, so those with the fewest reads go first, and those read in a loop
-last. A blur of 64 reads with a literal weight and offset each takes 768 instructions this way.
+body that fits by itself keeps its literals until a draw finds no room for its epilogue. A literal
+that goes is made in a temporary, by one `limm` ahead of each instruction that reads it, and the
+body is compiled again. Each read costs an instruction, so those with the fewest reads go first, and
+those read in a loop last. A blur of 64 reads with a literal weight and offset each takes 768
+instructions this way.
 
 Only the program's own literals go, not the numbers that a texture read in USE needs. When there
 are fewer of them than missing words the refusal stands ("constants"). A body that also has too
@@ -1542,10 +1561,10 @@ constant-buffer dwords on the program's IR:
    known, leaves one of them;
 3. then the index of a FETCH, for some of them.
 
-The walk goes through MOV, ADD, MUL, MAD, MIN, MAX, the compares and SEL
-to UNIFORM reads (a texture read, a varying or a fetch ends the walk). An int or a bool that
-[left the registers](#bodies-with-too-many-uniforms) is one lane of a fetch and counts as before: the
-adapter marks the lane (`FETCHC`) with the dword and its kind.
+The walk goes through MOV, ADD, MUL, MAD, MIN, MAX, FRACT (a floor or a ceil too), the compares and
+SEL to UNIFORM reads (a texture read, a varying or a fetch ends the walk). An int or a bool that
+[left the registers](#bodies-with-too-many-uniforms) is one lane of a fetch and counts as before:
+the adapter marks the lane (`FETCHC`) with the dword and its kind.
 
 A fetch whose index is known becomes a literal or an SA word. Its index counts when it is computed
 from constants, ints and bools alone, and
@@ -1655,6 +1674,9 @@ forms and refuses none.
   place (as a product below 2 has it) is added, and the rest is cut off.
 - **FMAD.** The product by this rule, then the sum by its rule. A MUL adds +0, an ADD multiplies by
   1.
+- **FRC.** 564 fractions x - floor(x) were read, 442 of them for an x in (-1, 0), where x + 1 can
+  have more bits than an F32. All fit the rule of the sum, and other rules fit them as well. The
+  nearest F32 and the exact fraction cut off do not. For x just below 0 the fraction is 1.0.
 - A denormal counts as zero, as an operand and as a result.
 
 Many results differ from the nearest F32 in the last place, so the draw's are not the host's float

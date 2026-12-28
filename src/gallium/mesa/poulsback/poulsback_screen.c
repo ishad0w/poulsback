@@ -311,6 +311,8 @@ static void init_caps(struct pipe_screen *screen)
     /* temporaries: memory words or if-else trees; uniforms: the draw's copy of the buffer */
     vs->indirect_temp_addr = true;
     vs->indirect_const_addr = true;
+    /* integers are whole floats in both stages (integer-precision.patch) */
+    vs->integers_as_floats = true;
     /* st calls the setter for every advertised slot, and the context binds no shader buffers,
      * images or atomics. The number of samplers is the units that still link when each is read in
      * USE (poulsback_vertex.h). */
@@ -347,6 +349,7 @@ static void init_caps(struct pipe_screen *screen)
                                     /* Mesa pairs packed uniforms with native integers; the compiler
                                      * refuses the integer operations it lacks */
                                     .integers = true,
+                                    .integers_as_floats = true,
                                     .supported_irs = 1 << PIPE_SHADER_IR_NIR};
 }
 /* The hints change nothing here; other flags are refused. */

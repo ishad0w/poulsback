@@ -76,6 +76,13 @@ Other rules:
 - 1-bit Boolean equality, inequality and xor use the steps.
 - NIR's sign-bit idioms (atan's copysign) become float ops as in the fragment
   adapter, so a zero's sign is not kept.
+- `pow(x, y)` is exp2(log2(x) * y), a NaN for x = y = 0, which GLSL leaves undefined. LIT asks
+  for 1 there. In the LIT of an ARB program of either stage and in the specular term of the fixed
+  function's lighting, Mesa therefore writes the logarithm as at least -2^100
+  ([lit-zero-power.patch](../../development/building.md#mesa)); this stage does the same for a
+  `POW` of an ARB program, unless its base is a literal 0. It costs one MAX where the exponent is
+  not a constant. An exponent other than 0 but within 1e-32 of it also gives about 1 from 0; at
+  1e-28 the result is about 1e-38.
 - A move takes no modifiers, so a register write of a negated or absolute value
   (a phi after a branch) is the MAX of the value with itself.
 

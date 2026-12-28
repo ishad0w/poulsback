@@ -1381,6 +1381,9 @@ the pinned Mesa contains that commit.
 | `hud-no-uniforms.patch` | `GALLIUM_HUD` starts in a build with assertions | no |
 | `arb-program-reload.patch` | an ARB vertex program object can be loaded more than once; a backport | not-needed |
 | `linked-samplers.patch` | a program links with more textures than `GL_MAX_TEXTURE_IMAGE_UNITS` reports, up to the driver's sixteen | not-needed |
+| `es-shadow-precision.patch` | an ES shader with `GL_EXT_shadow_samplers` may set the default precision of `sampler2DShadow` and need not | no |
+| `integer-precision.patch` | reports the range of integers that a driver computes in floats | no |
+| `lit-zero-power.patch` | LIT and the specular term of the fixed function's lighting give 1 for 0 to the power of 0 | not-needed |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1593,6 +1596,27 @@ asking. After a draw of its own, `glDrawPixels` for one, st/mesa unbinds that ma
 deleted texture of the units 8 to 15 is freed. `GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS` is sixteen, so
 `glActiveTexture` and a sampler's uniform take the units 0 to 15. An ARB fragment program keeps to
 eight. Fixture `poulsback-program-reload`.
+
+`es-shadow-precision.patch` (the GLSL compiler's `glsl_parser.yy` and `builtin_types.cpp`).
+GL_EXT_shadow_samplers adds `precision lowp sampler2DShadow;` to the default precisions of GLSL ES
+1.00. Upstream has no such default and refuses the statement itself, so a shader that relies on
+the one or writes the other did not compile. Fixture `poulsback-es2`.
+
+`integer-precision.patch` (`src/mesa/state_tracker/st_extensions.c`, `p_defines.h`). A driver with
+integer opcodes has 32-bit integers for upstream, and `glGetShaderPrecisionFormat` answers 31 30 0.
+This driver takes the opcodes and computes them in floats, exact up to 2^24, so it sets a capability
+with which the answer is 24 24 0. Fixture `poulsback-es2`.
+
+`lit-zero-power.patch` (`src/mesa/program/prog_to_nir.c`, `src/mesa/main/ffvertex_prog.c`,
+`nir_builder.h` and `nir_opt_algebraic.py`). LIT's third component is 1 for 0 to the power of 0.
+This driver has no power instruction, and exp2(log2(0) * 0) is a NaN: without the patch, in the
+model of the shader unit, a highlight with it is black from an ARB fragment program, from an ARB
+vertex program whose base is a literal 0, and from two-sided lighting, for whose power the driver
+itself does not look. The patch writes LIT's power with a logarithm of at least -2^100, before Mesa
+folds or joins it with other arithmetic, and takes the bound away again where it finds the exponent
+a constant other than 0; -1, of which Mesa first makes a negation, keeps it. Powers of GLSL and of
+the ARB instruction `POW` stay as they are. Fixture
+`poulsback-lit`.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

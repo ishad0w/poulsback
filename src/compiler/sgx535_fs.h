@@ -57,7 +57,7 @@ enum sgx535_fs_op {
     SGX535_FS_RSQ,
     SGX535_FS_LOG2,
     SGX535_FS_EXP2,
-    SGX535_FS_FRACT, /* x - floor(x) */
+    SGX535_FS_FRACT, /* x - floor(x), imm 1: -0 - floor(x) */
     SGX535_FS_DDX,
     SGX535_FS_DDY = 16,
     SGX535_FS_SLT, /* 1.0 when src0 < src1, else 0.0 */

@@ -20,14 +20,14 @@
     X(lower_isign)                                                                                 \
     X(lower_bitops)
 
-/* The vertex adapter has its own forms of the added four, from FRC and clamps. The state tracker's fragment options
- * (poulsback_nir.c) take this set too, so that its passes run on the forms the backend reads. */
+/* The vertex adapter has its own form of the added one, from clamps. The state tracker's fragment
+ * options (poulsback_nir.c) take this set too, so that its passes run on the forms the backend
+ * reads. A floor or ceil stays one, of one instruction: NIR's x - fract(x) takes two, and may
+ * be no whole number once a pass regroups it with a sum behind it. So does a trunc, which the
+ * passes then drop from what is whole already (truncations, fs_nir.c). */
 #define SGX535_NIR_FRAGMENT_LOWERING(X)                                                            \
     SGX535_NIR_LOWERING(X)                                                                         \
-    X(lower_fsign)                                                                                 \
-    X(lower_ffloor)                                                                                \
-    X(lower_fceil)                                                                                 \
-    X(lower_ftrunc)
+    X(lower_fsign)
 
 /* sin X, or cos X as sin(X + pi/2): U = 2 pi fract(X / 2 pi + 1/2, or 3/4) - pi, then U P(U^2) with
  * P of degree 5 fitted to sin on [-pi, pi]; within 1e-6 there and 2e-6 for |X| up to 20. */

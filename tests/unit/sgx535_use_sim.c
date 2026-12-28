@@ -823,8 +823,8 @@ static struct operand step(struct operand o, unsigned k)
 
 /* TEST's sign (STST) and zero (ZTST) tests. An infinity counts by its sign and is no zero
  * (measured on GMA 500 and GMA 600). A float ALU's NaN result is neither negative,
- * positive nor zero, as an IEEE comparison with zero (only "non-zero" holds): the Dell
- * and the LOOX read GT and GE false for every NaN of
+ * positive nor zero, as an IEEE comparison with zero (only "non-zero" holds): both chips
+ * read GT and GE false for every NaN of
  * fadd/fsub/fmul/fmin/fmax, NE true; its zero is either zero (unverified: a float test compares as
  * f == 0.0f). A bitwise ALU's word is tested by its bits (a NaN pattern with the
  * sign clear tests positive there), and its zero is the whole word (unverified: a
@@ -1065,7 +1065,9 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 if (op == 0 && op2 == 0)
                     r = sgx535_sim_multiply_add(readf(sim, pixel, step(a, k)), x, y);
                 else if (op == 0 && op2 == 3)
-                    r = x - floorf(y);
+                    /* x - floor(y) rounded as FMAD rounds a sum: it gives all 564 fractions read on
+                     * GMA 500 and GMA 600, not as the only rule; the nearest F32 does not */
+                    r = sgx535_sim_multiply_add(x, 1.0f, -floorf(y));
                 else if (op == 1)
                     r = op2 == 0   ? 1.0f / x
                         : op2 == 1 ? 1.0f / sqrtf(x)
