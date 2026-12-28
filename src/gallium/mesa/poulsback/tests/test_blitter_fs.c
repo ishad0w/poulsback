@@ -13071,7 +13071,10 @@ static void vertex_draw_point_size(void)
     static const struct {
         bool per_vertex;
         float size;
-    } state[] = {{true, 1.0f}, {true, 8.0f}, {false, 1.0f}, {false, 3.0f}, {false, 0.5f}};
+        bool smooth;
+    } state[] = {{true, 1.0f, false},  {true, 8.0f, false},  {false, 1.0f, false},
+                 {false, 3.0f, false}, {false, 0.5f, false}, {true, 1.0f, true},
+                 {false, 1.0f, true},  {false, 3.0f, true}};
     struct poulsback_vertex_shader *none;
     uint32_t honoured, dropped;
     struct state *s;
@@ -13088,15 +13091,20 @@ static void vertex_draw_point_size(void)
     poulsback_vertex_shader_destroy(none);
     CHECK(dropped < honoured);
     for (unsigned k = 0; k < ARRAY_SIZE(state); ++k) {
-        const struct pipe_rasterizer_state rs = {.point_size_per_vertex = state[k].per_vertex,
-                                                 .point_size = state[k].size};
+        /* the size as create_rasterizer keeps it */
+        const struct pipe_rasterizer_state rs = {
+            .point_size_per_vertex = state[k].per_vertex,
+            .point_smooth = state[k].smooth,
+            .point_size =
+                (state[k].per_vertex ? POULSBACK_POINT_SIZE_MAX : state[k].size) + state[k].smooth};
         const bool ignored = !state[k].per_vertex && state[k].size == 1.0f;
         s = point_size_create(&c, point_size_shader(POINT_PROGRAM));
         CHECK(draw_of(&d, s->u.vs.gpu, MESA_PRIM_POINTS, &rs, 1, &refusal) == 1 && !refusal);
         CHECK(s->u.vs.gpu->variant[0].layout.tc[0].location ==
-                  (ignored ? SGX535_VERTEX_POINT_SIZE | SGX535_VERTEX_UNWRITTEN
-                           : SGX535_VERTEX_POINT_SIZE) &&
-              s->u.vs.gpu->variant[0].program.instruction_count == (ignored ? dropped : honoured));
+                  (SGX535_VERTEX_POINT_SIZE | (ignored ? SGX535_VERTEX_UNWRITTEN : 0) |
+                   (state[k].smooth ? SGX535_VERTEX_LARGER : 0)) &&
+              (state[k].smooth || s->u.vs.gpu->variant[0].program.instruction_count ==
+                                      (ignored ? dropped : honoured)));
         c.base.delete_vs_state(&c.base, s);
     }
     glsl_type_singleton_decref();

@@ -10,7 +10,8 @@
  * variant of the program (poulsback_nir_sprite_fragment): its NIR, the units a draw replaces
  * (sprite_mask), the variant the draw runs and when it is made again (sprite_prepare, draw_fragment,
  * a refusal), and that the variant's slots, the fragment's iterations and the vertex program's
- * outputs are one layout when a replaced unit sits between two ordinary ones. The fragment and
+ * outputs are one layout when a replaced unit sits between two ordinary ones. A smooth point's
+ * variant: what it makes of the alpha at every pixel of points of many sizes. The fragment and
  * vertex backends are real; the winsys's open-frame call is wrapped. No GPU, GL or device.
  *
  * usage: poulsback-point-sprite */
@@ -398,6 +399,7 @@ static void bind_program(nir_shader *nir, struct poulsback_fragment *f)
     poulsback_fragment_destroy(states[FS].u.fs.sprite);
     states[FS].u.fs.sprite = NULL;
     states[FS].u.fs.sprite_mask = 0;
+    states[FS].u.fs.sprite_units = nir ? poulsback_nir_sprite_units(nir) : 0;
     states[FS].u.fs.nir = nir;
     states[FS].u.fs.backend = f;
 }
@@ -678,8 +680,126 @@ static void layout(void)
     poulsback_vertex_shader_destroy(vs);
 }
 
+/* ---- a smooth point: the alpha of a pixel ---- */
+struct pixel {
+    double place[2], step; /* the sprite coordinate at its centre, and from pixel to pixel */
+};
+static bool place_pixel(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+    const struct pixel *p = data;
+    nir_def *value;
+    b->cursor = nir_before_instr(&in->instr);
+    if (in->intrinsic == nir_intrinsic_load_interpolated_input) {
+        CHECK(nir_intrinsic_io_semantics(in).location == VARYING_SLOT_PNTC);
+        value = nir_imm_vec2(b, (float)p->place[0], (float)p->place[1]);
+    } else if (in->intrinsic == nir_intrinsic_ddx) {
+        value = nir_imm_float(b, (float)p->step);
+    } else {
+        return false;
+    }
+    nir_def_replace(&in->def, value);
+    return true;
+}
+/* The hardware takes a square root as the reciprocal of a reciprocal one. STEPS: how many rounding
+ * steps that comes out beside the host's. */
+static bool hardware_root(nir_builder *b, nir_alu_instr *alu, void *steps)
+{
+    if (alu->op != nir_op_fsqrt)
+        return false;
+    b->cursor = nir_before_instr(&alu->instr);
+    nir_def *root = nir_frcp(b, nir_frsq(b, nir_ssa_for_alu_src(b, alu, 0)));
+    nir_def_replace(&alu->def, nir_fmul_imm(b, root, 1.0 + *(const int *)steps * 0x1p-23));
+    return true;
+}
+/* The colour that a smooth point's variant of a program with the colour (1/4, 1/2, 3/4, 1/2) writes
+ * at pixel P, with roots that come out STEPS beside the host's; false: discarded. */
+static bool colour_at(const nir_shader *variant, struct pixel p, int steps, double colour[4])
+{
+    nir_shader *s = nir_shader_clone(NULL, variant);
+    bool kept = true, stored = false;
+    NIR_PASS(_, s, nir_shader_intrinsics_pass, place_pixel, nir_metadata_none, &p);
+    CHECK(nir_shader_alu_pass(s, hardware_root, nir_metadata_none, &steps));
+    for (bool more = true; more;) {
+        more = false;
+        NIR_PASS(more, s, nir_opt_copy_prop);
+        NIR_PASS(more, s, nir_opt_constant_folding);
+    }
+    nir_foreach_block(block, nir_shader_get_entrypoint(s)) nir_foreach_instr(instr, block)
+    {
+        if (instr->type != nir_instr_type_intrinsic)
+            continue;
+        const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+        CHECK(in->intrinsic != nir_intrinsic_terminate_if &&
+              in->intrinsic != nir_intrinsic_demote_if); /* folded */
+        if (in->intrinsic == nir_intrinsic_terminate || in->intrinsic == nir_intrinsic_demote) {
+            kept = false;
+        } else if (in->intrinsic == nir_intrinsic_store_output) {
+            for (unsigned c = 0; c < 4; c++) {
+                const nir_scalar v = nir_scalar_resolved(in->src[0].ssa, c);
+                CHECK(nir_scalar_is_const(v));
+                colour[c] = nir_scalar_as_float(v);
+            }
+            stored = true;
+        }
+    }
+    CHECK(stored);
+    ralloc_free(s);
+    return kept;
+}
+/* Every pixel of the square of each point, its sides included, against the disc of the asked size:
+ * full inside, none half a pixel past its edge, also with a root that is a step too small, and
+ * falling by the distance between, GL's coverage of a straight edge. */
+static void smooth_alpha(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    static const double sizes[] = {1, 1.5, 2, 3, 5, 7.25, 9, 16}, centres[] = {0, 0.25, 0.5};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "smooth-point");
+    nir_store_output(&b, nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 0.5f), nir_imm_int(&b, 0),
+                     .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_shader *v = poulsback_nir_sprite_fragment(b.shader, POULSBACK_SMOOTH_POINT);
+    unsigned edge = 0, full = 0, none = 0, met = 0;
+    CHECK(v && v->info.fs.uses_discard && !b.shader->info.fs.uses_discard);
+    for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++)
+        for (unsigned at = 0; at < ARRAY_SIZE(centres); at++)
+            for (int y = -9; y <= 9; y++)
+                for (int x = -9; x <= 9; x++) {
+                    const double side = sizes[i] + 1,
+                                 off[2] = {x + 0.5 - centres[at], y + 0.5 - centres[at]},
+                                 far = sqrt(off[0] * off[0] + off[1] * off[1]),
+                                 want = CLAMP(sizes[i] / 2 + 0.5 - far, 0, 1);
+                    double colour[4];
+                    if (fabs(off[0]) > side / 2 || fabs(off[1]) > side / 2) {
+                        CHECK(want == 0); /* the square holds the whole disc */
+                        continue;
+                    }
+                    met += far == side / 2;
+                    const struct pixel p = {{off[0] / side + 0.5, off[1] / side + 0.5}, 1 / side};
+                    for (int steps = -2; steps <= 2; steps++) {
+                        const bool kept = colour_at(v, p, steps, colour);
+                        CHECK(kept ? want > 1.0 / 513 : want < 1.0 / 511);
+                        if (!kept) {
+                            none++;
+                            continue;
+                        }
+                        CHECK(colour[0] == 0.25 && colour[1] == 0.5 && colour[2] == 0.75 &&
+                              fabs(colour[3] - 0.5 * want) < 1e-5);
+                        edge += want < 1, full += want == 1;
+                    }
+                }
+    CHECK(edge > 500 && full > 500 && none > 500 && met > 10);
+    struct poulsback_fragment *f = backend_of(v);
+    CHECK(poulsback_fragment_reads_point_coord(f) &&
+          slots_are(f, 1, (struct sgx535_vertex_tc[]){{VARYING_SLOT_PNTC, 2}}));
+    poulsback_fragment_destroy(f);
+    ralloc_free(v);
+    ralloc_free(b.shader);
+}
+
 int main(void)
 {
+    smooth_alpha();
     objects();
     line_widths();
     variant_nir();

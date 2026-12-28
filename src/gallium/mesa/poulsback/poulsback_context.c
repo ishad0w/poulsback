@@ -242,7 +242,8 @@ static bool polygon_pair(const struct poulsback_context *c, enum mesa_prim mode)
         z->stencil[1].enabled || c->viewport.scale[1] >= 0 || !r->front_ccw)
         return true;
     return front == PIPE_POLYGON_MODE_POINT || back == PIPE_POLYGON_MODE_POINT
-               ? r->point_size != 1.0f || r->line_width != 1.0f || /* HW-RASTER-005 */
+               ? r->point_size - r->point_smooth != 1.0f ||
+                     r->line_width != 1.0f || /* HW-RASTER-005 */
                      (mode != MESA_PRIM_TRIANGLES && mode != MESA_PRIM_QUADS)
                : mode == MESA_PRIM_POLYGON;
 }
@@ -277,9 +278,9 @@ static bool polygon_mode_supported(struct poulsback_context *c, enum mesa_prim m
     if (vs && poulsback_vertex_shader_edge_flags(vs) && poulsback_edge_flags_apply(mode) &&
         (point || poulsback_vertex_shader_edge_input(vs) < 0))
         return refused(c, "per-vertex edge flags");
-    if (point &&
-        (r->point_size_per_vertex || (r->point_quad_rasterization && r->sprite_coord_enable) ||
-         (fs && (fs->info.inputs_read & VARYING_BIT_PNTC))))
+    if (point && (r->point_size_per_vertex ||
+                  (r->point_quad_rasterization && !r->point_smooth && r->sprite_coord_enable) ||
+                  (fs && (fs->info.inputs_read & VARYING_BIT_PNTC))))
         return refused(c, "polygon mode POINT with a program point size or a sprite coordinate");
     if (line && r->line_stipple_enable)
         return refused(c, "polygon mode LINE with stippled lines");
@@ -298,9 +299,10 @@ static uint8_t width_pixels(float width)
  * size: no point-size output). */
 static uint8_t polygon_object(const struct pipe_rasterizer_state *r, unsigned fill, uint8_t *width)
 {
-    *width = (uint8_t)(fill == PIPE_POLYGON_MODE_LINE    ? width_pixels(r->line_width) - 1u
-                       : fill == PIPE_POLYGON_MODE_POINT ? width_pixels(r->point_size) - 1u
-                                                         : 0u);
+    *width = (uint8_t)(fill == PIPE_POLYGON_MODE_LINE ? width_pixels(r->line_width) - 1u
+                       : fill == PIPE_POLYGON_MODE_POINT
+                           ? width_pixels(r->point_size - r->point_smooth) - 1u
+                           : 0u);
     return fill == PIPE_POLYGON_MODE_LINE    ? SGX535_ISP_LINETRI
            : fill == PIPE_POLYGON_MODE_POINT ? SGX535_ISP_POINTTRI
                                              : SGX535_ISP_TRIANGLES;
@@ -340,8 +342,7 @@ static void polygon_offset_isp(const struct pipe_rasterizer_state *r, enum mesa_
         isp->offset_units = r->offset_units;
     }
 }
-/* Smooth lines, smooth points and smooth polygons are drawn aliased, as EMGD draws them: its state
- * compile never reads the smooth flags and it advertises one pixel for the smooth ranges. */
+/* Smooth lines and polygons, and a polygon's smooth outlines and points, are drawn aliased. */
 static bool primitive_state_supported(struct poulsback_context *c, enum mesa_prim mode)
 {
     /* st can fold constant-false edge flags into culling of both faces, whose draws are no-ops. */
@@ -390,15 +391,14 @@ static void note_guard(struct state *fs, const struct poulsback_fragment *f)
 {
     fs->u.fs.guarded |= f && poulsback_fragment_guarded(f);
 }
-/* The texture units that take the sprite coordinate (GL_COORD_REPLACE, points only). Bit k of
- * sprite_coord_enable is unit k; bit 8 is gl_PointCoord's own. */
+/* The texture units that take the sprite coordinate (GL_COORD_REPLACE, points only), or
+ * POULSBACK_SMOOTH_POINT. Bit k of sprite_coord_enable is unit k; bit 8 is gl_PointCoord's own. */
 static ALWAYS_INLINE unsigned sprite_mask(const struct poulsback_context *c, enum mesa_prim mode)
 {
     const struct pipe_rasterizer_state *r = c->bound[RASTER] ? &c->bound[RASTER]->u.raster : NULL;
     if (mode != MESA_PRIM_POINTS || !r || !r->point_quad_rasterization)
         return 0;
-    return r->sprite_coord_enable &
-           (unsigned)(c->bound[FS]->u.fs.nir->info.inputs_read >> VARYING_SLOT_TEX0) & 0xffu;
+    return r->sprite_coord_enable & c->bound[FS]->u.fs.sprite_units;
 }
 static bool bound_components(const struct poulsback_context *c,
                              uint8_t components[SGX535_VERTEX_INPUTS])
@@ -684,7 +684,7 @@ static bool sprite_prepare(struct poulsback_context *c, enum mesa_prim mode)
         return true;
     if (mask != fs->u.fs.sprite_mask) {
         poulsback_fragment_destroy(fs->u.fs.sprite);
-        fs->u.fs.sprite_mask = (uint8_t)mask;
+        fs->u.fs.sprite_mask = (uint16_t)mask;
         poulsback_fragment_destroy(fs->u.fs.room[ROOM_SPRITE].other);
         fs->u.fs.room[ROOM_SPRITE] = (struct poulsback_room){0};
         fs->u.fs.sprite = variant_create(poulsback_nir_sprite_fragment(fs->u.fs.nir, mask),
@@ -778,10 +778,12 @@ static bool room_make(struct poulsback_context *c, enum mesa_prim mode)
     struct poulsback_fragment **program = room_program(c, mode);
     const bool unguarded = program == &fs->u.fs.unguarded;
     struct poulsback_room *r = room_of(fs, *program);
-    nir_shader *own = stipple ? poulsback_nir_stipple_fragment(fs->u.fs.nir, fs->u.fs.stipple_unit,
-                                                               line_mode(mode))
-                      : mask  ? poulsback_nir_sprite_fragment(fs->u.fs.nir, mask)
-                              : NULL;
+    nir_shader *own = NULL;
+    if (r->tries < ARRAY_SIZE(room_reserved)) /* else no compile reads it */
+        own = stipple ? poulsback_nir_stipple_fragment(fs->u.fs.nir, fs->u.fs.stipple_unit,
+                                                       line_mode(mode))
+              : mask  ? poulsback_nir_sprite_fragment(fs->u.fs.nir, mask)
+                      : NULL;
     struct poulsback_fragment *f = NULL;
     const char *why = "";
     while (!f && (own || !(stipple || mask)) && r->tries < ARRAY_SIZE(room_reserved)) {
@@ -1952,7 +1954,7 @@ static uint32_t coordinate_units(struct poulsback_context *c, enum mesa_prim mod
                                  const struct poulsback_fragment *fragment)
 {
     const uint32_t pattern = stippled(c, mode) ? 1u << c->bound[FS]->u.fs.stipple_unit : 0;
-    return poulsback_fragment_samplers(fragment) & ~pattern & ~sprite_mask(c, mode);
+    return poulsback_fragment_samplers(fragment) & ~pattern & ~(sprite_mask(c, mode) & 0xffu);
 }
 
 /* Vertices and, for each, indices that a draw's container read is worth. */
@@ -2387,6 +2389,19 @@ static bool runs_merge(const struct pipe_rasterizer_state *rs, enum mesa_prim mo
            (u_reduced_prim(mode) != MESA_PRIM_TRIANGLES || poulsback_polygon_fill_only(rs));
 }
 
+/* Where a draw of points links its size from. Without point_size_per_vertex the state's size is the
+ * draw's: st stores it into the program unless it is 1, and then the program's own store must not be
+ * used. create_rasterizer has made a smooth point's size one larger and a size from the program the
+ * greatest. */
+static uint16_t point_size_location(const struct pipe_rasterizer_state *rs)
+{
+    if (rs->point_size == 1.0f)
+        return SGX535_VERTEX_POINT_SIZE | SGX535_VERTEX_UNWRITTEN;
+    if (likely(!rs->point_smooth))
+        return SGX535_VERTEX_POINT_SIZE;
+    return (uint16_t)(SGX535_VERTEX_POINT_SIZE | SGX535_VERTEX_LARGER |
+                      (rs->point_size == 2.0f ? SGX535_VERTEX_UNWRITTEN : 0));
+}
 /* The call's draws on the GPU. OPEN (NULL for a call drawn at once): the open draw that DRAWS are,
  * with each sub-draw's mode, of INFO's primitive class, and index bounds. 1 drew them all, or
  * culled them whole; negative: the part drawn stays and the rest is not drawn. An open draw's
@@ -2432,12 +2447,6 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
     uint32_t tc_count = poulsback_fragment_tcs(fragment, tc);
     for (uint32_t t = 0; t < tc_count; ++t)
         tc[t].unclamped = !rs->clamp_vertex_color;
-    /* Without point_size_per_vertex the state's size is the draw's: st stores it into the program
-     * unless it is 1, and then the program's own store must not be used. */
-    const bool state_size_one = !rs->point_size_per_vertex && rs->point_size == 1.0f;
-    tc[tc_count] = (struct sgx535_vertex_tc){
-        (uint16_t)(SGX535_VERTEX_POINT_SIZE | (state_size_one ? SGX535_VERTEX_UNWRITTEN : 0)), 1,
-        0};
     /* st lowers user clip planes to CLIP_DIST outputs (caps.clip_planes is 0). */
     const uint8_t clip_planes = rs->clip_plane_enable;
     struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS] = {{0}};
@@ -2448,7 +2457,9 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         if (result)
             return result == -EOPNOTSUPP ? gpu_refused(c, why) : result;
     }
-    const uint32_t tcs = tc_count + (info->mode == MESA_PRIM_POINTS);
+    uint32_t tcs = tc_count;
+    if (unlikely(info->mode == MESA_PRIM_POINTS))
+        tc[tcs++] = (struct sgx535_vertex_tc){point_size_location(rs), 1, 0};
     /* Every program the draw may take scales its own coordinates; a twin variant that does not link
      * gives way to the program before anything is counted. */
     struct poulsback_vertex_bias bias, box_bias, scale;
@@ -2578,7 +2589,6 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
     /* an application's glDrawRangeElements range, which Mesa passes on as valid, may be wrong */
     part.index_bounds_valid = open && open->user;
     unsigned first = 0; /* its index_bias is the run's */
-    c->call_drawn = false;
     for (unsigned i = 0; i < n; ++i) {
         struct poulsback_index_plan indices = {0};
         if (!draws[i].count)
@@ -2639,10 +2649,9 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
 static float shape_reach(const struct pipe_rasterizer_state *rs, enum mesa_prim mode)
 {
     const enum mesa_prim prim = u_reduced_prim(mode);
-    const float size = prim == MESA_PRIM_LINES     ? (float)width_pixels(rs->line_width)
-                       : prim != MESA_PRIM_POINTS  ? 0.0f
-                       : rs->point_size_per_vertex ? POULSBACK_POINT_SIZE_MAX
-                                                   : rs->point_size;
+    const float size = prim == MESA_PRIM_LINES    ? (float)width_pixels(rs->line_width)
+                       : prim != MESA_PRIM_POINTS ? 0.0f
+                                                  : rs->point_size;
     return size > 1.0f && !rs->point_line_tri_clip ? size / 2.0f + 1.0f : 0.0f;
 }
 /* Whether the draw mask of the bound state grows with a viewport larger by REACH on every side, which
@@ -2702,7 +2711,6 @@ static int range_draw(struct poulsback_context *c, const struct pipe_draw_info *
     const bool attribute =
         program.u.vs.gpu && poulsback_vertex_shader_inputs(program.u.vs.gpu) > at;
     int drawn = -EOPNOTSUPP;
-    c->call_drawn = false;
     if (!program.u.vs.gpu || (attribute && vb_count == PB_VERTEX_BUFFERS)) {
         if (c->viewport_past)
             drawn = gpu_refused(c, "a viewport past the vertex range");
@@ -2880,16 +2888,42 @@ static int unbacked_draw(struct poulsback_context *c)
                                                                 : "no vertex program for the GPU"
                                           : "no fragment program for the GPU");
 }
+static int state_draw(struct poulsback_context *, const struct pipe_draw_info *,
+                      struct poulsback_open_draw *, const struct pipe_draw_start_count_bias *,
+                      unsigned, bool);
+/* Points whose program has no form with a smooth edge: squares of the asked size. */
+static ATTRIBUTE_NOINLINE int hard_points_draw(struct poulsback_context *c,
+                                               const struct pipe_draw_info *info,
+                                               const struct pipe_draw_start_count_bias *draws,
+                                               unsigned n, bool depth_copy)
+{
+    struct state *smooth = c->bound[RASTER], hard = *smooth;
+    hard.u.raster.point_smooth = hard.u.raster.point_quad_rasterization = 0;
+    hard.u.raster.sprite_coord_enable = 0;
+    hard.u.raster.point_size -= 1.0f;
+    c->refusal = NULL;
+    c->bound[RASTER] = &hard;
+    c->state_serial++; /* struct poulsback_packed names objects by address */
+    const int e = state_draw(c, info, NULL, draws, n, depth_copy);
+    c->bound[RASTER] = smooth;
+    c->state_serial++;
+    return e;
+}
 /* draw() has admitted the call's arguments. */
 static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *info,
                       struct poulsback_open_draw *open,
                       const struct pipe_draw_start_count_bias *draws, unsigned n, bool depth_copy)
 {
+    c->call_drawn = false;
     /* Neither form is folded, so a program that needs its uniforms' values has none of them. */
     if (c->bound[FS]->u.fs.refused && (stippled(c, info->mode) || sprite_mask(c, info->mode)))
-        return gpu_refused(c, c->bound[FS]->u.fs.refusal);
+        return sprite_mask(c, info->mode) == POULSBACK_SMOOTH_POINT
+                   ? hard_points_draw(c, info, draws, n, depth_copy)
+                   : gpu_refused(c, c->bound[FS]->u.fs.refusal);
     if (!stipple_prepare(c, info->mode) || !sprite_prepare(c, info->mode))
-        return -EOPNOTSUPP;
+        return sprite_mask(c, info->mode) == POULSBACK_SMOOTH_POINT
+                   ? hard_points_draw(c, info, draws, n, depth_copy)
+                   : -EOPNOTSUPP;
     unproj_prepare(c, info->mode);
     int e = c->mipmap_pass || poulsback_context_cover_target(c) ? poulsback_context_frame_start(c)
                                                                 : poulsback_context_ensure_frame(c);
@@ -2928,7 +2962,13 @@ static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *
     e = poulsback_context_texture_capture_release(&c->period.capture);
     if (e)
         return refuse(c, e);
-    return drawn < 0 ? drawn : 0;
+    if (likely(drawn >= 0))
+        return 0;
+    /* the backend found no room for the edge only at the draw */
+    if (drawn == -EOPNOTSUPP && !c->call_drawn && !c->error &&
+        sprite_mask(c, info->mode) == POULSBACK_SMOOTH_POINT)
+        return hard_points_draw(c, info, draws, n, depth_copy);
+    return drawn;
 }
 static void draw_end(struct poulsback_context *c, int e)
 {

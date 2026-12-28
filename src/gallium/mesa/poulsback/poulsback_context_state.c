@@ -137,6 +137,22 @@ static void remove_state(struct pipe_context *p, void *data, enum state_kind k)
     }                                                                                              \
     BIND_DELETE(name, kind)
 RAW_STATE(raster, RASTER, struct pipe_rasterizer_state, raster)
+/* A smooth point is a sprite with a unit of its own and a size one pixel larger, a square that holds
+ * every pixel the disc touches (docs/internals/mesa/draw-state.md#smooth-points). */
+static void *create_rasterizer(struct pipe_context *p, const struct pipe_rasterizer_state *v)
+{
+    struct state *s = create_raster(p, v);
+    if (s) {
+        struct pipe_rasterizer_state *r = &s->u.raster;
+        if (r->point_smooth)
+            r->sprite_coord_enable = POULSBACK_SMOOTH_POINT;
+        r->point_quad_rasterization |= r->point_smooth;
+        if (r->point_size_per_vertex) /* the greatest */
+            r->point_size = POULSBACK_POINT_SIZE_MAX;
+        r->point_size += r->point_smooth;
+    }
+    return s;
+}
 RAW_STATE(blend, BLEND, struct pipe_blend_state, blend)
 RAW_STATE(depth, DEPTH, struct pipe_depth_stencil_alpha_state, depth)
 static void *create_elements(struct pipe_context *p, unsigned count,
@@ -283,6 +299,7 @@ static void *create_fs(struct pipe_context *p, const struct pipe_shader_state *v
     s->u.fs.nir = v->ir.nir;
     /* The state owns the NIR from here; finalizing it twice is harmless. */
     poulsback_nir_finalize_fragment(s->u.fs.nir);
+    s->u.fs.sprite_units = poulsback_nir_sprite_units(s->u.fs.nir);
     {
         const char *refusal;
         s->u.fs.backend = poulsback_fragment_create(s->u.fs.nir, &refusal);
@@ -2468,7 +2485,7 @@ void poulsback_context_state_init(struct poulsback_context *c)
     c->base.get_device_reset_status = reset_status;
     c->base.set_device_reset_callback = reset_callback;
     c->base.set_debug_callback = u_default_set_debug_callback;
-    c->base.create_rasterizer_state = create_raster;
+    c->base.create_rasterizer_state = create_rasterizer;
     c->base.bind_rasterizer_state = bind_raster;
     c->base.delete_rasterizer_state = delete_raster;
     c->base.create_blend_state = create_blend;

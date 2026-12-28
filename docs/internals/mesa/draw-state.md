@@ -49,7 +49,33 @@ Which size a draw uses:
 - Otherwise the state size is. Where that is 1, st adds no store, so a draw links
   the default 1.0 and not the size the program stores, which GL does not draw.
 
-Smooth points have the range 1 to 1 and are drawn aliased.
+### Smooth points
+
+Under `GL_POINT_SMOOTH` without `GL_POINT_SPRITE` and multisampling (st's `point_smooth`) a point is
+a disc, and the alpha of each pixel is multiplied by the part of it that the disc covers. The
+hardware has no coverage, so the disc is a sprite with a program for its edge:
+
+- `create_rasterizer` makes the state a sprite's, with a unit of its own
+  (`POULSBACK_SMOOTH_POINT`) in place of the replaced ones, and its size one pixel larger. So the
+  draw goes the way of [point sprites](#point-sprite-coordinates) and no other draw has a test for
+  it.
+- The square is one pixel larger than the point and holds each pixel that the disc touches. The
+  vertex link adds the pixel to the program's size or to the default (`SGX535_VERTEX_LARGER`). The
+  greatest square has 17 pixels; the hardware was measured to draw up to 40.
+- The variant (`poulsback_nir_sprite_fragment`) takes the distance d of the pixel from the centre,
+  in pixels: the square's side is one over the sprite coordinate's derivative, so a size from the
+  program needs no word of its own. The coverage of a point of size s is s / 2 + 1/2 - d, held to 0
+  to 1. A pixel with less than 1/512 is discarded, so that it keeps its colour and depth without
+  blending too; at 0 a square root one rounding step low would keep the pixels that the disc only
+  meets. This happens before the alpha test, as in GL. The alpha is not clamped before the product:
+  at the edge an alpha above 1 gives a harder edge.
+- A program that has no such variant (a derivative cannot stand beside each loop, a tenth varying
+  leaves no slot, it has no temporaries left at the draw's link, or it
+  [draws only by its uniforms' values](#programs-refused-at-their-creation))
+  draws squares of the asked size without the edge (`hard_points_draw`).
+
+Without blending the edge is not soft: every pixel that the disc touches has the point's colour.
+The points of polygon mode `GL_POINT` stay aliased.
 
 ### Point sprite coordinates
 
@@ -116,7 +142,8 @@ Rasterizer flags:
 | --- | --- |
 | Primitive restart | Not advertised by the screen (`primitive_restart` 0), so no draw carries it. |
 | `GL_LINE_STIPPLE` | Lines only, served by the CPU's count along each line and a [program variant](#line-stipple); points and filled polygons ignore the flag. |
-| Smooth lines, points, polygons | Drawn aliased. Their smooth flags do not change the emitted state. |
+| Smooth lines, polygons | Drawn aliased, a line in the asked width. Their smooth flags do not change the emitted state. |
+| Smooth points | [Sprites with a soft edge](#smooth-points). |
 | Wide lines and points with multisampling on, over a target of one declared sample | Drawn as without multisampling. GL wants rectangular lines and round points there. |
 | Line width | An aliased line is 1 to 16 pixels wide (the screen advertises that range): `gpu_fragment_bind` rounds the rasterizer's `line_width` to the nearest pixel, clamps it, and ISPA 31:28 holds the width minus one; points and triangles keep the field clear. |
 | `GL_POLYGON_STIPPLE` | Filled polygons only, served by a [program variant](#polygon-stipple), with the depth test on or off. |

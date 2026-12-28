@@ -94,6 +94,15 @@ unsigned poulsback_nir_stipple_unit(const nir_shader *nir, unsigned units)
     return units;
 }
 
+/* Input SLOT, one that a variant adds, at the pixel's centre. */
+static nir_def *own_input(nir_builder *b, unsigned components, unsigned slot)
+{
+    b->shader->info.inputs_read |= BITFIELD64_BIT(slot);
+    return nir_load_interpolated_input(
+        b, components, 32, nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_SMOOTH),
+        nir_imm_int(b, 0), .io_semantics.location = slot, .io_semantics.num_slots = 1);
+}
+
 nir_shader *poulsback_nir_stipple_fragment(const nir_shader *nir, unsigned unit, bool lines)
 {
     nir_shader *s = nir_shader_clone(NULL, nir);
@@ -102,14 +111,10 @@ nir_shader *poulsback_nir_stipple_fragment(const nir_shader *nir, unsigned unit,
     nir_builder at = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s))), *b = &at;
     nir_def *texel = nir_trim_vector(b, nir_load_frag_coord(b), 2);
     if (lines) {
-        nir_def *line = nir_load_interpolated_input(
-            b, 3, 32, nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_SMOOTH),
-            nir_imm_int(b, 0), .io_semantics.location = POULSBACK_LINE_PATTERN,
-            .io_semantics.num_slots = 1);
+        nir_def *line = own_input(b, 3, POULSBACK_LINE_PATTERN);
         nir_def *along =
             nir_fadd(b, nir_fdot2(b, texel, nir_trim_vector(b, line, 2)), nir_channel(b, line, 2));
         texel = nir_vec2(b, nir_fadd_imm(b, nir_ffloor(b, along), 0.5), nir_imm_float(b, 0.5f));
-        s->info.inputs_read |= BITFIELD64_BIT(POULSBACK_LINE_PATTERN);
     }
     nir_def *clear =
         nir_tex(b, nir_fmul_imm(b, texel, 1.0 / 32.0), .dim = GLSL_SAMPLER_DIM_2D,
@@ -122,11 +127,51 @@ nir_shader *poulsback_nir_stipple_fragment(const nir_shader *nir, unsigned unit,
     return s;
 }
 
+uint16_t poulsback_nir_sprite_units(const nir_shader *nir)
+{
+    return (uint16_t)(POULSBACK_SMOOTH_POINT |
+                      (nir->info.inputs_read >> VARYING_SLOT_TEX0 & 0xffu));
+}
+static bool cover_alpha(nir_builder *b, nir_intrinsic_instr *in, void *coverage)
+{
+    if (in->intrinsic != nir_intrinsic_store_output)
+        return false;
+    const unsigned at = nir_intrinsic_io_semantics(in).location,
+                   alpha = 3u - nir_intrinsic_component(in);
+    nir_def *value = in->src[0].ssa;
+    if ((at != FRAG_RESULT_COLOR && at < FRAG_RESULT_DATA0) || alpha >= value->num_components)
+        return false;
+    b->cursor = nir_before_instr(&in->instr);
+    nir_def *covered = nir_fmul(b, nir_channel(b, value, alpha),
+                                nir_f2fN(b, (nir_def *)coverage, value->bit_size));
+    nir_src_rewrite(&in->src[0], nir_vector_insert_imm(b, value, covered, alpha));
+    return true;
+}
+/* The coordinate runs from 0 to 1 over the square's N pixels, so its derivative is 1 / N. */
+static void smooth_point(nir_shader *s)
+{
+    nir_builder at = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s))), *b = &at;
+    nir_def *place = own_input(b, 2, VARYING_SLOT_PNTC);
+    nir_def *off = nir_fadd_imm(b, place, -0.5);
+    nir_def *inside = nir_fsub_imm(b, 0.5, nir_fsqrt(b, nir_fdot2(b, off, off)));
+    nir_def *pixels = nir_fdiv(b, inside, nir_ddx(b, nir_channel(b, place, 0)));
+    /* Not at 0: a square root a rounding step low would keep a pixel that the disc only meets. */
+    nir_discard_if(b, nir_flt_imm(b, pixels, 1.0 / 512.0));
+    s->info.fs.uses_discard = true;
+    NIR_PASS(_, s, nir_shader_intrinsics_pass, cover_alpha, nir_metadata_control_flow,
+             nir_fsat(b, pixels));
+    poulsback_nir_finalize_fragment(s);
+}
+
 nir_shader *poulsback_nir_sprite_fragment(const nir_shader *nir, unsigned mask)
 {
     nir_shader *s = nir_shader_clone(NULL, nir);
     if (!s)
         return NULL;
+    if (mask == POULSBACK_SMOOTH_POINT) {
+        smooth_point(s);
+        return s;
+    }
     /* The pass keeps each load as wide as the read was, but a sprite's coordinate has two
      * components: a wider slot would be iterated past them. */
     NIR_PASS(_, s, nir_lower_texcoord_replace_late, mask, false);

@@ -2873,6 +2873,29 @@ static void test_link_point_size(void)
         run(&bare, &m);
         CHECK(m.o[4] == 1.0f);
     }
+    /* LARGER: one more, a store's, the default and a size the program passes unchanged */
+    {
+        struct sgx535_vertex_tc larger = {SGX535_VERTEX_POINT_SIZE | SGX535_VERTEX_LARGER, 1, 0, 0,
+                                          0};
+        CHECK(sgx535_vertex_nir_link(&p, full, &larger, 1, &c) == SGX535_VERTEX_OK);
+        for (unsigned k = 0; k < sizeof(in) / sizeof(in[0]); k++) {
+            m.pa[4] = in[k];
+            run(&c, &m);
+            CHECK(m.o[4] == held[k] + 1.0f);
+        }
+        CHECK(sgx535_vertex_nir_link(&plain, full, &larger, 1, &c) == SGX535_VERTEX_OK);
+        run(&c, &m);
+        CHECK(m.o[4] == 2.0f);
+        m.pa[4] = 7.0f;
+        p.output[0].source[0] = (struct sgx535_vertex_source){SGX535_VERTEX_ATTRIBUTE, 0, 0, 4};
+        CHECK(sgx535_vertex_nir_link(&p, full, &larger, 1, &c) == SGX535_VERTEX_OK);
+        run(&c, &m);
+        CHECK(m.o[4] == 8.0f);
+        larger.location |= SGX535_VERTEX_UNWRITTEN;
+        CHECK(sgx535_vertex_nir_link(&p, full, &larger, 1, &c) == SGX535_VERTEX_OK);
+        run(&c, &m);
+        CHECK(m.o[4] == 2.0f);
+    }
 }
 
 static void test_indexed_load(void)

@@ -297,12 +297,12 @@ ledger cap point_size_fixed 2
 ledger cap min_line_width 1.0f
 ledger cap min_line_width_aa 1.0f
 ledger cap max_line_width 16.0f
-ledger cap max_line_width_aa 1.0f
+ledger cap max_line_width_aa 16.0f
 ledger cap line_width_granularity 0.1f
 ledger cap min_point_size 1.0f
 ledger cap min_point_size_aa 1.0f
 ledger cap max_point_size 16.0f
-ledger cap max_point_size_aa 1.0f
+ledger cap max_point_size_aa 16.0f
 ledger cap point_size_granularity 0.1f
 ledger cap max_texture_anisotropy 0.0f
 ledger cap max_texture_lod_bias 3.875f

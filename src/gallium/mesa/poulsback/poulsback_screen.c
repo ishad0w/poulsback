@@ -291,14 +291,13 @@ static void init_caps(struct pipe_screen *screen)
     c->max_texture_lod_bias = 31.0f / 8.0f;
     c->rasterizer_subpixel_bits = 4;
     /* Aliased lines from 1 to 16 pixels as EMGD advertises (ISPA 31:28 holds the width - 1); smooth
-     * lines are drawn aliased, so their range stays one pixel. */
-    c->min_line_width = c->min_line_width_aa = c->max_line_width_aa = 1.0f;
-    c->max_line_width = (float)POULSBACK_LINE_WIDTH_MAX;
+     * lines are drawn as these. */
+    c->min_line_width = c->min_line_width_aa = 1.0f;
+    c->max_line_width = c->max_line_width_aa = (float)POULSBACK_LINE_WIDTH_MAX;
     /* Aliased points from 1 to 16 as EMGD advertises; the hardware draws any size, so create_vs
-     * clamps every gl_PointSize to the range. Smooth points are drawn aliased, one pixel. */
+     * clamps every gl_PointSize to the range. A smooth point's square is one pixel larger. */
     c->min_point_size = c->min_point_size_aa = POULSBACK_POINT_SIZE_MIN;
-    c->max_point_size = POULSBACK_POINT_SIZE_MAX;
-    c->max_point_size_aa = 1.0f;
+    c->max_point_size = c->max_point_size_aa = POULSBACK_POINT_SIZE_MAX;
     /* st lowers glPointSize into a clamped uniform store in a user program */
     c->point_size_fixed = PIPE_POINT_SIZE_LOWER_USER_ONLY;
     c->point_size_granularity = c->line_width_granularity = 0.1f;

@@ -1163,8 +1163,8 @@ static const struct sgx535_vertex_nir_output *output_at(const struct sgx535_vert
 
 static uint16_t tc_location(const struct sgx535_vertex_tc *tc)
 {
-    return (uint16_t)(tc->location &
-                      ~(SGX535_VERTEX_UNWRITTEN | SGX535_VERTEX_FROM_Z | SGX535_VERTEX_TWIN));
+    return (uint16_t)(tc->location & ~(SGX535_VERTEX_UNWRITTEN | SGX535_VERTEX_FROM_Z |
+                                       SGX535_VERTEX_TWIN | SGX535_VERTEX_LARGER));
 }
 
 struct link_work {
@@ -1552,6 +1552,7 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
     bool clamp[SGX535_VERTEX_OUTPUTS] = {false}, branches = false;
     uint8_t clip[SGX535_VERTEX_OUTPUTS] = {0}; /* 1 + the packed plane of a clip dword */
     uint32_t outputs = 4, n = 0, k = 0, total;
+    int32_t larger = -1; /* the dword of a LARGER point size */
     if (!p || !components || !out || (tc_count && !tc) || tc_count > SGX535_VERTEX_LINK_TCS ||
         p->count > SGX535_VERTEX_MAX_INSTRUCTIONS || p->zero >= SGX535_VERTEX_CONSTANTS ||
         p->one >= SGX535_VERTEX_CONSTANTS || p->output_count > SGX535_VERTEX_NIR_OUTPUTS)
@@ -1642,6 +1643,8 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
                                          ? p->one
                                          : p->zero)};
             clamp[outputs] = d && d->clamp && !tc[t].unclamped;
+            if (tc[t].location & SGX535_VERTEX_LARGER)
+                larger = (int32_t)outputs;
         }
     }
     /* The clip dwords follow, one per enabled plane in GL order: its distance, packed. */
@@ -1742,6 +1745,13 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
                                                          .output = (int8_t)o,
                                                          .source = {s},
                                                          .target = (uint16_t)(clip[o] - 1u)};
+        else if ((int32_t)o == larger)
+            in[n++] = (struct sgx535_vertex_instruction){
+                .opcode = SGX535_VERTEX_MAD,
+                .output = (int8_t)o,
+                .source = {s,
+                           {SGX535_VERTEX_CONSTANT, 0, 0, (uint16_t)p->one},
+                           {SGX535_VERTEX_CONSTANT, 0, 0, (uint16_t)p->one}}};
         else if (clamp[o] && !is_constant(&s, p->zero) && !is_constant(&s, p->one) &&
                  !(s.kind == SGX535_VERTEX_VALUE && plain(&s) &&
                    unorm8_unpack(in[s.index].opcode))) {

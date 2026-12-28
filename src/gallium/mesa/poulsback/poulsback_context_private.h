@@ -125,10 +125,10 @@ struct state {
             } stipple[2];
             uint8_t stipple_unit;
             struct poulsback_room room[ROOMS]; /* of BACKEND, UNGUARDED, STIPPLE and SPRITE */
-            /* the program with GL_COORD_REPLACE's reads for the units of SPRITE_MASK (0: none made
-             * yet); NULL with SPRITE_REFUSAL */
+            /* the program with GL_COORD_REPLACE's reads for the units of SPRITE_MASK, or with a
+             * smooth point's edge (0: none made yet); NULL with SPRITE_REFUSAL */
             struct poulsback_fragment *sprite;
-            uint8_t sprite_mask;
+            uint16_t sprite_mask;
             char sprite_refusal[64];
             /* Variants without the texture projector of units whose bound TEXk.w is known to be
              * 1.0. */
@@ -138,6 +138,7 @@ struct state {
                 bool tried;
             } unproj[4];
             uint8_t proj_mask;
+            uint16_t sprite_units; /* poulsback_nir_sprite_units */
             uint8_t unproj_next;
             /* the program without an if round its per-pixel loops, for the draws that test alpha or
              * write stencil, made at the first of them (TRIED); NULL: refused */

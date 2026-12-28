@@ -76,10 +76,16 @@ These Mesa variables change it: `MESA_SHADER_CACHE_DISABLE=true` turns it off,
 A program taken from the cache has an empty info log: compiler and linker warnings appear only when
 it is first built.
 
-Smooth lines, points and polygons (`GL_LINE_SMOOTH`, `GL_POINT_SMOOTH`, `GL_POLYGON_SMOOTH`) are
-drawn aliased: the hardware has no coverage for them, and the driver draws their pixels without
-the smoothed edge. Smooth points and lines are also one pixel wide (`GL_SMOOTH_POINT_SIZE_RANGE`
-and `GL_SMOOTH_LINE_WIDTH_RANGE` are 1.0 to 1.0); aliased ones reach 16 pixels.
+Smooth lines and polygons (`GL_LINE_SMOOTH`, `GL_POLYGON_SMOOTH`) are drawn aliased: the hardware has
+no coverage for them, and the driver draws their pixels without the smoothed edge. A smooth line has
+the width asked for, 1 to 16 whole pixels like an aliased one.
+
+Smooth points (`GL_POINT_SMOOTH`) of 1 to 16 pixels are round, with a soft edge under blending. They
+are squares without it where a program has a derivative beside a loop that each pixel leaves by
+itself, reads ten varyings, needs almost every temporary or is drawn only by a variant for its
+uniforms' values, and always as the corners of a polygon in mode `GL_POINT`. Each `glBegin(GL_POINTS)`
+is a draw of its own under `GL_POINT_SMOOTH`: many short ones take more processor time than aliased
+points, which are joined.
 
 Under a viewport smaller than the window or framebuffer, wide points and lines are drawn past the
 viewport's edge as OpenGL has it. The viewport's edge cuts their width in these cases only: the wide
