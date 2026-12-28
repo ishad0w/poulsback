@@ -588,7 +588,8 @@ than the driver can read with it:
   texture with such a side, unless that clamps to its edges;
 - more than one level, the last one whole or a fraction, of such a 1D or 2D texture under `GL_CLAMP`
   or `GL_CLAMP_TO_BORDER`, and under the repeating wraps once it was rendered to or shared with
-  another process, or when memory for its copy runs out;
+  another process, or when memory for its copy runs out (clamped to its edges it is then refused only
+  where more than one whole level is left);
 - under `GL_CLAMP_TO_BORDER`, of a mipmapped 2D texture with power-of-two sides, a fraction of any
   level with one of those two filters, and with the other mipmap filters a minimum LOD such as 3.75,
   where the texture unit cannot start at the nearest level;
@@ -629,7 +630,7 @@ How each kind is read:
 | 3D, a side not a power of two | Reads with different filters or a mipmap filter, or with a LOD or bias argument | Equal filters |
 | Mipmapped 1D or 2D, a side not a power of two | Reads with different filters or a mipmap filter | Equal filters |
 | One level, stored by rows | Inside an `if` or a loop, reads with different filters under a wrap mode other than `GL_CLAMP_TO_EDGE` | Every filter and wrap mode outside control flow; inside it equal filters, and every filter with `GL_CLAMP_TO_EDGE` |
-| Any other 1D, 2D or 3D texture | Reads of several levels under `GL_CLAMP_TO_BORDER`; of one level under it, in 3D also with different filters and in RGBA16F with any linear filter, in 1D and 2D with different filters inside an `if` or a loop | Every filter with the other wrap modes; under `GL_CLAMP_TO_BORDER` one level: every filter in 1D and 2D outside control flow, equal filters in 3D (RGBA16F: `GL_NEAREST`) |
+| Any other 1D, 2D or 3D texture | Reads of several levels under `GL_CLAMP_TO_BORDER`, or of one level above the first that the LOD range leaves, with a linear filter; of one level under it, in 3D also with different filters and in RGBA16F with any linear filter, in 1D and 2D with different filters inside an `if` or a loop | Every filter with the other wrap modes; under `GL_CLAMP_TO_BORDER` one level (a texture without mipmaps, or `GL_TEXTURE_BASE_LEVEL` equal to `GL_TEXTURE_MAX_LEVEL`): every filter in 1D and 2D outside control flow, equal filters in 3D (RGBA16F: `GL_NEAREST`) |
 
 ## Look up an operation
 

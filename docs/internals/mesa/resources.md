@@ -566,6 +566,10 @@ two filters and more than its words hold"), as no other form reads it:
 - a 2D texture or a volume of RGBA32F, where they start below that level. A cube of it is read: USE
   has its LOD.
 
+Under CLAMP_TO_EDGE on both axes a chain in rows without a copy is read where the clamps leave one
+level, or one and a part of the next, which is dropped. Several whole levels are refused there, as "a
+texture's image or words".
+
 USE blends the levels of a 2D BGRA8 chain in rows, not sRGB, under a LINEAR mip filter, so that
 one is read with every clamp, but not inside control flow (`chain_levels_texture`).
 
@@ -1008,8 +1012,8 @@ Where the unit filters, it interpolates the encoded values and decodes the resul
 ([HW-TEX-008](../../re/register.md#hw-tex-008--srgb-under-a-linear-filter)), at a direct and at a
 computed coordinate alike: GL 2.1 allows the conversion after filtering. An edge between two
 colours then reads darker than with a decode-first filter, by at most 73 of 255, between black and
-white. A padded cube's read has the same order. USE gets its filtered value in 8 bits, which leaves
-the decoded one up to about one step of 255 off.
+white. A padded cube's read has the same order. USE gets its filtered value in 8 bits, a step
+of which is up to 2.3 of 255 once decoded, near white.
 
 The reads below, the exact USE choice included, serve resources created past the claim.
 

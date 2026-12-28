@@ -2874,22 +2874,24 @@ static void stride_mip_linear_capture(int fd)
     multi_memory = -1;
 }
 
-/* Unit 0's fragment capture of R viewed as FORMAT (levels 0 to LAST) under SS into SAMPLE, its
- * shadow flag into SHADOW; the binding, view and state released again. */
-/* R under SS into SAMPLE; the refusal's text, NULL where it is read. */
+static unsigned sampled_first; /* the first level of try_sampled's view */
+/* Unit 0's fragment capture of R viewed as FORMAT (levels sampled_first to LAST) under SS into
+ * SAMPLE, its shadow flag into SHADOW; the binding, view and state released again. The refusal's
+ * text, NULL where it is read. */
 static const char *try_sampled(struct poulsback_context *c, struct pipe_resource *r,
                                const struct pipe_sampler_state *ss, enum pipe_format format,
                                unsigned last, struct poulsback_fragment_texture *sample,
                                bool *shadow)
 {
-    const struct pipe_sampler_view d = {
-        .target = r->target,
-        .format = format,
-        .u.tex = {.first_level = 0, .last_level = last, .last_layer = r->array_size - 1u},
-        .swizzle_r = PIPE_SWIZZLE_X,
-        .swizzle_g = PIPE_SWIZZLE_Y,
-        .swizzle_b = PIPE_SWIZZLE_Z,
-        .swizzle_a = PIPE_SWIZZLE_W};
+    const struct pipe_sampler_view d = {.target = r->target,
+                                        .format = format,
+                                        .u.tex = {.first_level = sampled_first,
+                                                  .last_level = last,
+                                                  .last_layer = r->array_size - 1u},
+                                        .swizzle_r = PIPE_SWIZZLE_X,
+                                        .swizzle_g = PIPE_SWIZZLE_Y,
+                                        .swizzle_b = PIPE_SWIZZLE_Z,
+                                        .swizzle_a = PIPE_SWIZZLE_W};
     struct pipe_sampler_view *view = NULL;
     struct poulsback_texture_capture capture = {0};
     const char *why = NULL;
@@ -3049,8 +3051,12 @@ static void clamped_lod_reads(int fd)
     d.format = PIPE_FORMAT_B8G8R8A8_SRGB;
     struct pipe_resource *gamma = screen.resource_create(&screen, &d);
     CHECK(gamma && d.width0 == 59);
-    for (unsigned k = 0; k < 12u * ARRAY_SIZE(single); k++) {
-        const unsigned i = k / 12u, wrap = wraps[k / 4u % 3u], level = single[i].level;
+    for (unsigned k = 0; k < 24u * ARRAY_SIZE(single); k++) {
+        /* from level 0, then from level 1, whose clamps count from there */
+        const unsigned i = k / 24u, wrap = wraps[k / 4u % 3u];
+        sampled_first = k / 12u % 2u;
+        const unsigned level = single[i].level ? MIN2(single[i].level + sampled_first, 5u) : 0;
+        const bool past = single[i].min >= (float)(5u - sampled_first);
         const bool min = k & 1u, mag = !min || k & 2u;
         const struct pipe_sampler_state s = {
             .wrap_s = wrap,
@@ -3065,7 +3071,7 @@ static void clamped_lod_reads(int fd)
         CHECK(shadow == !level);
         CHECK(!level || (t.width == 59u >> level && t.height == MAX2(33u >> level, 1u)));
         capture_sampled(&c, chain, &s, chain->format, 5, &t, &shadow);
-        CHECK(shadow);
+        CHECK(shadow == !past);
     }
     /* Under a LINEAR mip filter it is read from a whole MIN_LOD's level where the MAX_LOD comes
      * before the next one, under a LINEAR filter and clamped to its edges; else from the copy. */
@@ -3074,8 +3080,11 @@ static void clamped_lod_reads(int fd)
         unsigned level;
     } parts_of[] = {{1, 1.5f, 1}, {3, 3.5f, 3},     {4, 4.9f, 4},   {1, 2, 0},      {3, 4.5f, 0},
                     {1, 1000, 0}, {1.25f, 1.5f, 0}, {.5f, 1.5f, 0}, {2.9f, 3.5f, 0}};
-    for (unsigned k = 0; k < 16u * ARRAY_SIZE(parts_of); k++) {
-        const unsigned i = k / 16u, on = k >> 2 & 3u;
+    for (unsigned k = 0; k < 32u * ARRAY_SIZE(parts_of); k++) {
+        const unsigned i = k / 32u, on = k >> 2 & 3u;
+        sampled_first = k >> 4 & 1u;
+        /* (a MIN_LOD at the last level leaves that one to every read) */
+        const bool past = parts_of[i].min >= (float)(5u - sampled_first);
         const bool min = k & 1u, mag = k & 2u;
         const struct pipe_sampler_state s = {
             .wrap_s = on & 1u ? PIPE_TEX_WRAP_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE,
@@ -3086,13 +3095,16 @@ static void clamped_lod_reads(int fd)
             .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
             .min_lod = parts_of[i].min,
             .max_lod = parts_of[i].max};
-        const unsigned level = !on && (min || mag) ? parts_of[i].level : 0;
+        const unsigned level = parts_of[i].level && (past || (!on && (min || mag)))
+                                   ? parts_of[i].level + sampled_first
+                                   : 0;
         capture_sampled(&c, gamma, &s, d.format, 5, &t, &shadow);
         CHECK(shadow == !level);
-        CHECK(!level || (t.width == 59u >> level && t.height == 33u >> level));
+        CHECK(!level || (t.width == 59u >> level && t.height == MAX2(33u >> level, 1u)));
         capture_sampled(&c, chain, &s, chain->format, 5, &t, &shadow);
-        CHECK(shadow);
+        CHECK(shadow == !past);
     }
+    sampled_first = 0;
     /* The words hold MIN_LOD as a whole level: the nearest one, a half down, under NEAREST_MIPMAP_*,
      * which is GL's there, and the whole part under a LINEAR mip filter. A step up stays out where an
      * explicit LOD's bias has no words. */
@@ -3217,11 +3229,14 @@ static void clamped_lod_reads(int fd)
                 {2, false, EDGE, 1, 0, true, 1.5f, 0, 1.5f, false, 1, false},
                 {1, false, REPEAT, 1, 0, true, 1.5f, 0, 1.5f, false, 0, false},
                 {2, true, REPEAT, 1, 0, true, 1.5f, 0, 2.5f, false, 0, true},
+                {2, true, REPEAT, 1, 0, true, .25f, 0, .5f, true, 0, false},
+                {1, true, REPEAT, 1, 0, true, .25f, 0, .5f, false, 0, false},
                 /* a border under a LINEAR mip filter */
                 {0, true, BORDER, 0, 1, true, 1.5f, 0, 1000, true, 0, false},
                 {0, true, BORDER, 0, 1, true, 1, 0, 2.5f, true, 0, false},
                 {0, true, BORDER, 0, 1, true, 2, 0, 1000, false, 0, false},
                 {0, true, BORDER, 0, 1, true, 1, 0, 6.5f, false, 0, false},
+                {0, true, BORDER, 0, 1, true, 6.5f, 0, 1000, false, 0, false},
                 {0, true, BORDER, 0, 0, true, 1.5f, 0, 1000, false, 0, false},
                 {0, true, REPEAT, 0, 1, true, 1.5f, 0, 1000, false, 0, false},
                 {1, true, BORDER, 0, 1, true, 1.5f, 0, 1000, false, 0, false},
@@ -3238,16 +3253,16 @@ static void clamped_lod_reads(int fd)
         CHECK(bare[k]);
         poulsback_resource_shadow_disqualify(bare[k]);
     }
-    for (unsigned k = 0; k < 2u * ARRAY_SIZE(left); k++) {
+    for (unsigned k = 0; k < 3u * ARRAY_SIZE(left); k++) {
         /* on both axes, then on one beside CLAMP_TO_EDGE */
-        const unsigned i = k / 2u, wrap = left[i].wrap, level = left[i].level;
+        const unsigned i = k / 3u, wrap = left[i].wrap, level = left[i].level;
         struct pipe_resource *r = !left[i].texture        ? square
                                   : !left[i].copy         ? bare[left[i].texture - 1u]
                                   : left[i].texture == 1u ? chain
                                                           : rows;
         const struct pipe_sampler_state s = {
-            .wrap_s = k & 1u ? EDGE : wrap,
-            .wrap_t = wrap,
+            .wrap_s = k % 3u == 1u ? EDGE : wrap,
+            .wrap_t = k % 3u == 2u ? EDGE : wrap,
             .wrap_r = EDGE,
             .min_img_filter = left[i].min ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
             .mag_img_filter = left[i].mag ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
@@ -3261,6 +3276,91 @@ static void clamped_lod_reads(int fd)
         CHECK(!why || strstr(why, "more than its words hold"));
         CHECK(why || shadow == left[i].shadow);
         CHECK(!level || (t.width == 59u >> level && t.height == 33u >> level));
+    }
+    /* The clamps count from the view's first level: a MAX_LOD past its last one drops nothing, and
+     * a chain in rows reads one level of it. */
+    sampled_first = 1;
+    for (unsigned k = 0; k < 4; k++) {
+        const bool level = k & 1u;
+        const struct pipe_sampler_state s = {
+            .wrap_s = level ? PIPE_TEX_WRAP_CLAMP : PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+            .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+            .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+            .min_mip_filter = level ? PIPE_TEX_MIPFILTER_NEAREST : PIPE_TEX_MIPFILTER_LINEAR,
+            .min_lod = 1,
+            .max_lod = level ? 1
+                       : k   ? 4.5f
+                             : 5.5f};
+        struct pipe_resource *r = level ? rows : square;
+        const char *why = try_sampled(&c, r, &s, r->format, r->last_level, &t, &shadow);
+        CHECK(!why == (k != 2) && !shadow && (!level || (t.width == 14 && t.height == 8)));
+    }
+    sampled_first = 0;
+    /* A chain in rows that no memory is left to copy reads its own rows, as one without a copy: one
+     * level, and never a level and a part of the next but clamped to its edges, where it drops the
+     * part. */
+    d = *rows;
+    struct pipe_resource *full = screen.resource_create(&screen, &d);
+    CHECK(full);
+    for (unsigned k = 0; k < 16; k++) {
+        const bool linear = k & 1u, blend = k & 2u, part = k & 4u, edge = k & 8u;
+        const struct pipe_sampler_state s = {
+            .wrap_s = edge ? EDGE : REPEAT,
+            .wrap_t = edge ? EDGE : REPEAT,
+            .wrap_r = EDGE,
+            .min_img_filter = linear ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
+            .mag_img_filter = linear ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR,
+            .min_mip_filter = blend ? PIPE_TEX_MIPFILTER_LINEAR : PIPE_TEX_MIPFILTER_NEAREST,
+            .min_lod = part ? 1.5f : 1,
+            .max_lod = part ? 1.5f : 1};
+        multi_create_refusals = 1000;
+        const char *why = try_sampled(&c, full, &s, d.format, 5, &t, &shadow);
+        multi_create_refusals = 0;
+        CHECK(!why == (edge || !blend || !part));
+        CHECK(!why || strstr(why, "more than its words hold"));
+        CHECK(why || (!shadow && t.width == 29 && t.height == 16));
+    }
+    /* A refused GL_CLAMP leaves a chain in rows its container, and one read from its own level too;
+     * equal nearest filters under GL_CLAMP keep drawing, also from the copy that a LINEAR filter
+     * has resampled for good. */
+    d = *rows;
+    struct pipe_resource *held = screen.resource_create(&screen, &d);
+    CHECK(held);
+    static const struct {
+        unsigned wrap, min, mag, mip;
+        float least, most;
+        bool draws, copy, container;
+    } turns[] = {{PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_FILTER_NEAREST, PIPE_TEX_FILTER_NEAREST,
+                  PIPE_TEX_MIPFILTER_LINEAR, 0, 1000, true, true, true},
+                 {PIPE_TEX_WRAP_CLAMP, PIPE_TEX_FILTER_NEAREST, PIPE_TEX_FILTER_LINEAR,
+                  PIPE_TEX_MIPFILTER_NEAREST, 1, 1000, false, false, false},
+                 {PIPE_TEX_WRAP_CLAMP, PIPE_TEX_FILTER_NEAREST, PIPE_TEX_FILTER_LINEAR,
+                  PIPE_TEX_MIPFILTER_LINEAR, 1.5f, 1.5f, false, false, false},
+                 {PIPE_TEX_WRAP_CLAMP, PIPE_TEX_FILTER_NEAREST, PIPE_TEX_FILTER_LINEAR,
+                  PIPE_TEX_MIPFILTER_NEAREST, 5, 1000, true, false, false},
+                 {PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_FILTER_NEAREST, PIPE_TEX_FILTER_NEAREST,
+                  PIPE_TEX_MIPFILTER_LINEAR, 0, 1000, true, true, true},
+                 {PIPE_TEX_WRAP_CLAMP, PIPE_TEX_FILTER_NEAREST, PIPE_TEX_FILTER_NEAREST,
+                  PIPE_TEX_MIPFILTER_LINEAR, 0, 1000, true, true, true},
+                 {PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_FILTER_LINEAR, PIPE_TEX_FILTER_LINEAR,
+                  PIPE_TEX_MIPFILTER_LINEAR, 0, 1000, true, true, false},
+                 {PIPE_TEX_WRAP_CLAMP, PIPE_TEX_FILTER_NEAREST, PIPE_TEX_FILTER_NEAREST,
+                  PIPE_TEX_MIPFILTER_LINEAR, 0, 1000, true, true, false}};
+    for (unsigned k = 0; k < ARRAY_SIZE(turns); k++) {
+        const struct pipe_sampler_state s = {.wrap_s = turns[k].wrap,
+                                             .wrap_t = turns[k].wrap,
+                                             .wrap_r = turns[k].wrap,
+                                             .min_img_filter = turns[k].min,
+                                             .mag_img_filter = turns[k].mag,
+                                             .min_mip_filter = turns[k].mip,
+                                             .min_lod = turns[k].least,
+                                             .max_lod = turns[k].most};
+        const char *why = try_sampled(&c, held, &s, held->format, 5, &t, &shadow);
+        CHECK(!why == turns[k].draws && (!why || strstr(why, "more than its words hold")));
+        CHECK(why || (shadow == turns[k].copy &&
+                      (t.form.apron == SGX535_FS_APRON_CONTAINER) == turns[k].container));
     }
     /* RGBA32F of which MIN_LOD leaves the nearest filter: refused where the words start a level
      * early, but on a cube, whose LOD is USE's. The unit does not filter it: no words name LINEAR. */
@@ -3321,6 +3421,8 @@ static void clamped_lod_reads(int fd)
     CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
     for (unsigned k = 0; k < 3; k++)
         screen.resource_destroy(&screen, floats[k]);
+    screen.resource_destroy(&screen, held);
+    screen.resource_destroy(&screen, full);
     screen.resource_destroy(&screen, bare[1]);
     screen.resource_destroy(&screen, bare[0]);
     screen.resource_destroy(&screen, rows);
