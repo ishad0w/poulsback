@@ -1215,6 +1215,54 @@ static void refused_unfolded(void)
     expect("a plain draw after them", 0, 0, 0, 0);
     end(st);
 }
+/* A program of eight to fifteen textures draws under a polygon stipple, whose pattern takes the
+ * next unit. One of sixteen leaves none: refused by name, drawn without the stipple. */
+static void stipple_beside(GLint textures)
+{
+    char source[1024], what[64];
+    GLint units[16];
+    GLubyte pattern[128];
+    int at = snprintf(source, sizeof(source),
+                      "#version 120\nuniform sampler2D t[%d]; varying vec4 at;\n"
+                      "void main() {\n    gl_FragColor = texture2D(t[0], at.xy)",
+                      textures);
+    for (GLint u = 1; u < textures; u++)
+        at += snprintf(source + at, sizeof(source) - (size_t)at, " + texture2D(t[%d], at.xy)", u);
+    snprintf(source + at, sizeof(source) - (size_t)at, ";\n}\n");
+    memset(pattern, 0x55, sizeof(pattern));
+    struct st_context *st = begin(NULL);
+    const GLuint name = program(source);
+    for (GLint u = 0; u < textures; u++) {
+        units[u] = u;
+        image(GL_TEXTURE0 + (GLenum)u, 64, 64, false);
+    }
+    GL(Uniform1iv)(GL(GetUniformLocation)(name, "t"), textures, units);
+    GL(PolygonStipple)(pattern);
+    const unsigned refusals = textures == 16;
+    for (unsigned stippled = 2; stippled--;) {
+        (stippled ? GL(Enable) : GL(Disable))(GL_POLYGON_STIPPLE);
+        count_reset();
+        count.skip = "";
+        draw();
+        snprintf(what, sizeof(what), "%d textures, %s", textures,
+                 stippled ? "a polygon stipple" : "none");
+        expect(what, 0, 0, 0, stippled * refusals);
+        CHECK(!strcmp(count.skip, stippled && refusals ? "polygon stipple sampler" : ""));
+    }
+    end(st);
+}
+static void stipple_beside_textures(void)
+{
+    struct st_context *st = begin(NULL);
+    GLint limit;
+    GL(GetIntegerv)(GL_MAX_TEXTURE_IMAGE_UNITS, &limit);
+    CHECK(limit == 8);
+    end(st);
+    stipple_beside(8);
+    stipple_beside(9);
+    stipple_beside(15);
+    stipple_beside(16);
+}
 /* What moves the context's count of frames: each frame it opens, once. */
 static void counted(void)
 {
@@ -1811,6 +1859,8 @@ int main(void)
     guarded_variant();
     title = "a refused program in a form that is not folded";
     refused_unfolded();
+    title = "a polygon stipple beside a program's textures";
+    stipple_beside_textures();
     title = "what counts as a frame";
     counted();
     title = "a second context of the share group";

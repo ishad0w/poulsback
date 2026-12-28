@@ -306,7 +306,6 @@ Writers:
 - A legacy image change whose writer still runs takes the blocking commit instead of the async
   update. That test is made at the check, not at the copy: a legacy client that queues a render
   into the new image in between gets it copied mid-render, shown until its next image.
-
 - The copy at a mode set or ACTIVE 1 waits for no writer when the cursor plane is not in that commit.
   An image that its client is redrawing just then may be copied half drawn, and it stays so until the
   next image, mode set or ACTIVE 1.

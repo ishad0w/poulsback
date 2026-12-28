@@ -52,12 +52,16 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
 {
     if (!s || --s->refs)
         return;
-    if (s->kind == VS)
+    if (s->kind == VS) {
+        ralloc_free(s->u.vs.nir);
         poulsback_vertex_shader_destroy(s->u.vs.gpu);
+        poulsback_vertex_shader_destroy(s->u.vs.split);
+    }
     if (s->kind == FS) {
         ralloc_free(s->u.fs.nir);
         poulsback_fragment_destroy(s->u.fs.backend);
-        poulsback_fragment_destroy(s->u.fs.stipple);
+        poulsback_fragment_destroy(s->u.fs.stipple[0].fragment);
+        poulsback_fragment_destroy(s->u.fs.stipple[1].fragment);
         poulsback_fragment_destroy(s->u.fs.sprite);
         for (unsigned i = 0; i < 4u; i++)
             poulsback_fragment_destroy(s->u.fs.unproj[i].fragment);
@@ -254,7 +258,10 @@ static void *create_vs(struct pipe_context *p, const struct pipe_shader_state *v
                 snprintf(s->u.vs.refusal, sizeof(s->u.vs.refusal),
                          "a vertex program the GPU path refused: %s", refusal ? refusal : "shader");
         }
-        ralloc_free(v->ir.nir);
+        if (s && s->u.vs.gpu && poulsback_vertex_shader_shared_inputs(s->u.vs.gpu))
+            s->u.vs.nir = v->ir.nir;
+        else
+            ralloc_free(v->ir.nir);
     }
     return s;
 }
@@ -626,6 +633,7 @@ static void framebuffer(struct pipe_context *p, const struct pipe_framebuffer_st
     const struct poulsback_mipmap_pass *pass = c->mipmap_pass;
     const bool mip_target = pass && poulsback_framebuffer_level(fb, pass->resource, pass->level);
     int e = 0;
+    c->fanout_current = false;
     /* Keep the 32x32 mipmap tail frame open across its five util_blitter sub-draws. */
     if (pass && pass->tail_open && mip_target &&
         poulsback_framebuffer_level(&c->fb, pass->resource, pass->level) && !fanout &&
@@ -748,8 +756,10 @@ static void framebuffer(struct pipe_context *p, const struct pipe_framebuffer_st
     }
     /* A target without a form: nothing is bound, its draws and clears are skipped, the context goes
      * on. So it is when a mipmap pass restores it, but not for the pass's own level. */
-    c->target_refused = e == -EOPNOTSUPP && !mip_target && !c->colour_copy.written;
-    if (c->target_refused) {
+    const bool unbound = e == -EOPNOTSUPP && !mip_target && !c->colour_copy.written;
+    /* GL_NONE without a depth buffer has nothing to draw into */
+    c->target_refused = unbound && (fb->nr_cbufs || fb->zsbuf.texture);
+    if (unbound) {
         static const struct pipe_framebuffer_state none;
         util_unreference_framebuffer_state(&c->pending_fb);
         memset(&c->pending_fb, 0, sizeof(c->pending_fb));
@@ -943,20 +953,19 @@ static float offset_rest(enum pipe_format depth, float units)
 const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *c, float units,
                                                 uint32_t words[6])
 {
+    const struct pipe_viewport_state *v = c->sent_viewport ? c->sent_viewport : &c->viewport;
     struct pipe_scissor_state damage;
     const float rest = offset_rest(c->fb.zsbuf.format, units);
-    if (rest == 0 && !poulsback_context_damage(c, &damage) && c->viewport.scale[1] < 0 &&
-        c->viewport.scale[2] == .5f && c->viewport.translate[2] == .5f &&
-        c->viewport.scale[0] == (float)c->fb.width / 2.0f &&
-        c->viewport.translate[0] == (float)c->fb.width / 2.0f &&
-        c->viewport.scale[1] == -(float)c->fb.height / 2.0f &&
-        c->viewport.translate[1] == (float)c->fb.height / 2.0f)
+    if (rest == 0 && !poulsback_context_damage(c, &damage) && v->scale[1] < 0 &&
+        v->scale[2] == .5f && v->translate[2] == .5f && v->scale[0] == (float)c->fb.width / 2.0f &&
+        v->translate[0] == (float)c->fb.width / 2.0f &&
+        v->scale[1] == -(float)c->fb.height / 2.0f && v->translate[1] == (float)c->fb.height / 2.0f)
         return NULL;
     for (unsigned i = 0; i < 3; i++) {
-        memcpy(&words[2 * i], &c->viewport.translate[i], 4);
-        memcpy(&words[2 * i + 1], &c->viewport.scale[i], 4);
+        memcpy(&words[2 * i], &v->translate[i], 4);
+        memcpy(&words[2 * i + 1], &v->scale[i], 4);
     }
-    const float depth = c->viewport.translate[2] + rest;
+    const float depth = v->translate[2] + rest;
     memcpy(&words[4], &depth, 4);
     return words;
 }
@@ -1292,12 +1301,16 @@ static void *map_texture(struct pipe_context *p, struct pipe_resource *r, unsign
     struct poulsback_context *c = ctx(p);
     if (!pending_used(c, r))
         return NULL;
+    if (usage & PIPE_MAP_WRITE)
+        c->fanout_current = false;
     /* a wide window's depth has no planes of its own: its values are the stage's planes' */
     if (r && poulsback_texture_wide_depth(r)) {
         c->refusal = "a map of a wide window's depth";
         poulsback_context_outcome(c, -EOPNOTSUPP, POULSBACK_METRICS_MAP);
         return NULL;
     }
+    if (r && usage & PIPE_MAP_WRITE)
+        p_atomic_inc(poulsback_resource_depth_writes(r));
     if (c->frame && r && !(usage & PIPE_MAP_READ) && !scene_writes(c, r) &&
         poulsback_context_samples(c, r))
         sampled_write(c, r, level, usage, box);

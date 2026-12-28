@@ -27,14 +27,17 @@ limits.
 Poulsback has not gone through the Khronos conformance process. The version numbers name the API
 level that Mesa exposes, not a certified implementation.
 
+A viewport may lie anywhere, also where the hardware holds no vertex (outside the pixels -1024 to
+3071 of the target). A draw whose vertex program has no room for the four instructions that such a
+viewport adds is skipped (`a viewport past the vertex range`).
+
 A render target (a texture or renderbuffer) can be up to 2048 pixels on each axis. A window that
 spans monitors draws up to 4064 pixels wide and 4095 high, with at most 16 MiB in its colour buffer
 (4064 × 1032, or 2560 × 1638; a larger one gets no back buffer).
 
 The viewport of such a window's scene stays within 2048 columns and rows, as GL's maximum viewport:
-a fullscreen application wider than 2048 draws its scene into 2048 columns and clears the rest. A
-viewport that hangs past such a window's right or bottom edge has its vertices there clamped to the
-edge. Full width is not supported yet. The output's scanout extent has separate limits.
+a fullscreen application wider than 2048 draws its scene into 2048 columns and clears the rest.
+Full width is not supported yet. The output's scanout extent has separate limits.
 
 A compositing manager that draws with OpenGL on X11 is such an application: its window spans the
 whole desktop. With outputs side by side past 2048 columns it squeezes every output's picture into
@@ -50,6 +53,7 @@ wrong pixels; the rest of the frame draws:
 | The same over pixels whose depth left with a replaced stage plane (more than four origins drawn since a whole clear), or over any pixel of a window depth another context drew or cleared since this context last did, or that this context drew before it bound another wide window's depth (until a whole depth or stencil clear) | `depth drawn at a wide stage origin no longer held` |
 | A scissored depth or stencil clear wider than one stage (a masked colour clear is drawn as Mesa's clear quad; the colour refusal guards a masked clear call Mesa does not make) | `a masked colour clear across the wide stage`, `a part depth or stencil clear across the wide stage` |
 | A draw over the whole window's viewport that is not one filled rectangle with linear attributes under a pass-through program whose other outputs are linear in its inputs, or whose vertex colour varies outside 0 to 1 or, flat-shaded, varies at all (the `GALLIUM_HUD` overlay; Mesa's own quads, blits and clears draw) | `a draw past the wide stage` |
+| A draw under `glDrawBuffer(GL_FRONT_AND_BACK)` that writes depth or stencil | `a depth or stencil write into two colour targets` |
 | `glReadPixels`, `glBlitFramebuffer` or `glCopyPixels` of the window's depth or stencil | `a map of a wide window's depth` |
 | Any draw or clear into an imported buffer over 2048 whose rows the 2D core cannot move (past 16256 bytes) | `a drawable over 2048 pixels` |
 
@@ -93,19 +97,40 @@ the log, so that an application which ends on a failed link (glamor) keeps runni
 `GL_DEBUG_OUTPUT` on, the application gets the reason as a
 [debug message](../development/diagnostics.md) too.
 
-Some state of OpenGL 2.1 has no GPU path either. Its draws are skipped and named in the same way,
-never drawn differently. The table has the common cases; the guide lists every refusal of
-[polygon modes](../internals/mesa/draw-state.md#refusals) and describes those of
+Some state of OpenGL 2.1 has no GPU path either. The draws in this table are skipped and named in
+the same way, not drawn differently; the lines that are drawn with another stipple than OpenGL's
+come after it. The table has the common cases; the guide lists every refusal of
+[polygon modes](../internals/mesa/draw-state.md#refusals) and
+[stippled lines](../internals/mesa/draw-state.md#line-stipple), and describes those of
 [vertex texture reads](../internals/mesa/resources.md#vertex-texture-reads):
 
 | State | Draws that are skipped |
 | --- | --- |
-| `GL_LINE_STIPPLE` | Every line, and polygons in polygon mode `GL_LINE`. |
-| Polygon mode `GL_LINE` or `GL_POINT` | With polygon stipple or user clip planes. `GL_LINE` also with edge flags given per vertex on strips and fans. `GL_POINT` also with edge flags given per vertex, with a point size written by the program, with point sprite coordinates, and on `GL_POLYGON` primitives. |
-| Different polygon modes for front and back faces, neither culled | With a stencil test, with `glFrontFace(GL_CW)`, into a framebuffer object, or with edge flags given per vertex. `GL_FILL` beside `GL_LINE` also on `GL_POLYGON` primitives unless polygon offset is on for either. `GL_POINT` beside another mode also with polygon offset on for either mode or for `GL_FILL`, with a point size or line width other than 1, and on strips, fans and `GL_POLYGON` primitives. |
-| A stencil write under a viewport or scissor smaller than the target | With a fragment program so long, or with so many constants or temporaries, that the driver's stencil workaround finds no room beside it. Point sprites also with a fragment program whose loops run only for some of the pixels. |
+| `GL_LINE_STIPPLE` | Polygons in polygon mode `GL_LINE`. Lines whose vertex shader computes the position other than as a matrix times an attribute, and lines whose fragment shader reads all ten varyings or is drawn only with the values of its uniforms compiled in. |
+| Polygon mode `GL_LINE` or `GL_POINT` | With user clip planes. `GL_POINT` also with edge flags given per vertex on separate triangles, quads and polygons, with a point size written by the program and with point sprite coordinates. |
+| Different polygon modes for front and back faces, neither culled | As above for each face's mode, and with polygon stipple where one of them is `GL_FILL`. |
+| A stencil write under a viewport or scissor smaller than the target | With a fragment program so long, or with so many constants or temporaries, that the driver's stencil workaround finds no room beside it. |
+| Point sprites under a stencil write into a part of the target, or under an alpha test, with a texture coordinate that the sprite replaces | With a fragment program that has an `if` around its loops, taken for some of the pixels only. |
+| A stencil write together with a blend or logic op that reads the target | Over the whole target, with a fragment program whose loops run a different number of times for each pixel and which neither discards nor writes depth, and without an alpha test. |
+| Different stencil references or masks for front and back faces | With a fragment program that discards or writes depth, or under an alpha test. |
 | User clip planes, or a point size written by the program, on GMA 600 | When a vertex then takes more than 44 words: 4 for its position, 4 for each varying of three or four components, 1 for each plane and 1 for the point size. Ten such varyings alone take 44. |
-| Textures in a vertex shader | sRGB cube maps and 3D textures under a linear filter; 1D and 2D textures with many mipmap levels that are sRGB or have a side that is not a power of two, under `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR`, when a program reads more of them than it has room for (one sRGB texture with a side of 2048, two sRGB ones with a side of 64, or three others with a side of 60); and most reads that [a fragment shader is refused](#texture-forms-not-supported-yet). |
+| Textures in a vertex shader | sRGB cube maps and 3D textures under a linear filter; 1D and 2D textures with many mipmap levels that are sRGB or have a side that is not a power of two, under `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR`, when a program reads more of them than it has room for (it has room for one sRGB texture with a side of 2048, for two with a side of 64, or for three others with a side of 60); and most reads that [a fragment shader is refused](#texture-forms-not-supported-yet). |
+
+With flat shading, a primitive that is cut at the edge of the view has interpolated colours instead
+of flat ones when the colours depend on an input that the position uses too, as under a positional
+light, and the vertex program does not fit twice. So does a `GL_POLYGON` of more than 21,847 corners
+whose front and back faces have different polygon modes, neither of them culled
+([details](../internals/mesa/draw-state.md#constants-flat-shading-and-ownership)).
+
+Some stippled lines are drawn, but the pattern is not where OpenGL has it
+([details](../internals/mesa/draw-state.md#where-the-count-differs-from-gls)):
+
+- In a display list, a line strip beside other lines, or a line loop that comes after them: the
+  pattern starts again at every vertex.
+- A strip or loop between `glBegin` and `glEnd` with very many vertices, or in whose middle an
+  attribute (a texture coordinate, for example) is given for the first time: the pattern starts
+  again where Mesa divides it.
+- With user clip planes: the pattern also counts the part of a line that they cut away.
 
 A program that takes derivatives (`dFdx`, `dFdy`, `fwidth`) draws into every target and in every
 state and may read every kind of texture. Where its registers do not suffice, it keeps values in
@@ -114,7 +139,8 @@ memory; a draw for which that is not enough is skipped. Not every loop may stand
 
 A program with a derivative inside a loop that each pixel leaves by itself, or beside one, draws only
 by a variant for the values of its whole-number and boolean uniforms: one in which the loop has a
-known number of rounds.
+known number of rounds. With polygon stipple, line stipple or point sprite coordinates it is not
+drawn.
 
 Such a variant is made when its combination of values is first drawn, within a
 [budget](../internals/mesa/draw-state.md#programs-refused-at-their-creation), and a draw that comes
@@ -128,7 +154,8 @@ one that draws it once only never does:
   after 16 compiles the program has one more every 64 frames, and until then draws only the eight
   that it keeps.
 
-Textures with mipmap levels whose sides are not powers of two take three constant words a level. A
+Textures with mipmap levels whose sides are not powers of two take three constant words a level
+where the shader has to pick the level itself. A
 fragment program that reads more of them than fit is skipped and named (`constants`): five of 100 x
 100 pixels fit, or three of 1000 x 1000.
 

@@ -2088,6 +2088,52 @@ bool sgx535_vertex_nir_bias(struct sgx535_vertex_nir_program *p,
     return true;
 }
 
+bool sgx535_vertex_nir_narrow(struct sgx535_vertex_nir_program *p, bool attribute)
+{
+    if (!p->has_position || p->count + 4u > SGX535_VERTEX_MAX_INSTRUCTIONS ||
+        (attribute ? p->input_count >= SGX535_VERTEX_INPUTS
+                   : p->constant_count + 4u > SGX535_VERTEX_CONSTANTS))
+        return false;
+    struct sgx535_vertex_source factor = {.kind = attribute ? SGX535_VERTEX_ATTRIBUTE
+                                                            : SGX535_VERTEX_CONSTANT};
+    const uint32_t first = attribute ? 4u * p->input_count : p->constant_count;
+    for (uint32_t k = 0; k < 4u && !attribute; k++)
+        p->constant[p->constant_count++] = (struct sgx535_vertex_constant){SGX535_VERTEX_NARROW, k};
+    if (attribute) {
+        p->other_inputs |= 1u << p->input_count;
+        p->input_components[p->input_count++] = 15u;
+    }
+    for (unsigned c = 0; c < 2u; c++) {
+        struct sgx535_vertex_source sum = {.kind = SGX535_VERTEX_CONSTANT,
+                                           .index = (uint16_t)p->zero};
+        for (unsigned k = 2; k-- > 0;) { /* w's product, then x's or y's */
+            factor.index = (uint16_t)(first + 2u * c + k);
+            p->instruction[p->count] = (struct sgx535_vertex_instruction){
+                .opcode = SGX535_VERTEX_MAD,
+                .output = -1,
+                .source = {p->position[k ? 3u : c], factor, sum}};
+            sum = (struct sgx535_vertex_source){.kind = SGX535_VERTEX_VALUE,
+                                                .index = (uint16_t)p->count++};
+        }
+        p->position[c] = sum;
+    }
+    return true;
+}
+
+bool sgx535_vertex_nir_pass(struct sgx535_vertex_nir_program *p, uint16_t location)
+{
+    if (p->input_count >= SGX535_VERTEX_INPUTS || p->output_count >= SGX535_VERTEX_NIR_OUTPUTS)
+        return false;
+    struct sgx535_vertex_nir_output *o = &p->output[p->output_count++];
+    *o = (struct sgx535_vertex_nir_output){.location = location, .written = 7u};
+    for (unsigned c = 0; c < 3u; c++)
+        o->source[c] = (struct sgx535_vertex_source){.kind = SGX535_VERTEX_ATTRIBUTE,
+                                                     .index = (uint16_t)(4u * p->input_count + c)};
+    p->other_inputs |= 1u << p->input_count;
+    p->input_components[p->input_count++] = 7u;
+    return true;
+}
+
 uint8_t sgx535_vertex_nir_tex_w_one_mask(const struct sgx535_vertex_nir_program *p,
                                          const uint8_t components[SGX535_VERTEX_INPUTS],
                                          uint16_t tex0_location)

@@ -46,6 +46,8 @@ enum sgx535_vertex_constant_kind {
      * constant kind << 16 | its value (enum sgx535_fs_constant_kind), which the draw fills as that
      * stage does. */
     SGX535_VERTEX_STATE,
+    /* The draw's narrower viewport (sgx535_vertex_nir_narrow), F32: x's scale, x's w, y's two. */
+    SGX535_VERTEX_NARROW,
 };
 struct sgx535_vertex_constant {
     uint32_t kind, value;
@@ -316,6 +318,13 @@ uint32_t sgx535_vertex_nir_clamped_inputs(const struct sgx535_vertex_nir_program
 bool sgx535_vertex_nir_bias(struct sgx535_vertex_nir_program *p,
                             const struct sgx535_vertex_nir_program *original, uint16_t location,
                             uint32_t slot, uint32_t components, bool scale);
+/* Places POSITION for another viewport: x becomes x times one draw constant plus w times another,
+ * and y as well. The four are SGX535_VERTEX_NARROW, or with ATTRIBUTE the components of one input
+ * more, the same at every vertex. False (P unchanged) without room. */
+bool sgx535_vertex_nir_narrow(struct sgx535_vertex_nir_program *p, bool attribute);
+/* Adds an output at LOCATION, which P does not write, that passes the first three components of one
+ * more input, the last. False when P has no room. */
+bool sgx535_vertex_nir_pass(struct sgx535_vertex_nir_program *p, uint16_t location);
 /* Bit k (0..7): the w of output TEX0 + k is known to be 1.0, unwritten or copied from the literal
  * or from an attribute without a fourth component. */
 uint8_t sgx535_vertex_nir_tex_w_one_mask(const struct sgx535_vertex_nir_program *,

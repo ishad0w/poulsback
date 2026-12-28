@@ -319,7 +319,7 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
-    link_args : ['-Wl,--wrap=poulsback_context_flush_frame,--wrap=poulsback_ws_render_destroy,--wrap=poulsback_resource_texture,--wrap=poulsback_resource_layout,--wrap=poulsback_metrics_skipped,--wrap=poulsback_vertex_shader_position_input,--wrap=poulsback_vertex_shader_position_passed,--wrap=poulsback_resource_wide_depth_writes'],
+    link_args : ['-Wl,--wrap=poulsback_context_flush_frame,--wrap=poulsback_ws_render_destroy,--wrap=poulsback_resource_texture,--wrap=poulsback_resource_layout,--wrap=poulsback_metrics_skipped,--wrap=poulsback_vertex_shader_position_input,--wrap=poulsback_vertex_shader_position_passed,--wrap=poulsback_resource_depth_writes'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-fanout', poulsback_fanout_test, suite : 'poulsback')
@@ -466,6 +466,51 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-row-uploads', poulsback_row_uploads_test, suite : 'poulsback')
+
+  # A GL context as above: the rows of flat draws whose colours are computed from the position.
+  poulsback_flat_colours_test = executable(
+    'poulsback-flat-colours', ['test_flat_colours.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=u_upload_alloc_ref,--wrap=poulsback_vertex_shader_samplers,--wrap=poulsback_vertex_draw_cut,--wrap=poulsback_vertex_shader_create_split,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-flat-colours', poulsback_flat_colours_test, suite : 'poulsback')
+
+  # A GL context as above: the viewport and the vertex constants of draws past the vertex range.
+  poulsback_viewport_range_test = executable(
+    'poulsback-viewport-range', ['test_viewport_range.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_ws_render_stream,--wrap=poulsback_vertex_shader_narrowed'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-viewport-range', poulsback_viewport_range_test, suite : 'poulsback')
+
+  # A GL context as above: the lists that stippled lines become.
+  poulsback_line_stipple_test = executable(
+    'poulsback-line-stipple', ['test_line_stipple.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_m, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_vertex_stipple_lines',
+                 '-Wl,--wrap=u_upload_alloc_ref,--wrap=malloc,--wrap=free'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-line-stipple', poulsback_line_stipple_test, suite : 'poulsback')
+
+  # A GL context as above on a window: its draws into the front and the back buffer.
+  poulsback_front_and_back_test = executable(
+    'poulsback-front-and-back', ['test_front_and_back.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-front-and-back', poulsback_front_and_back_test, suite : 'poulsback')
 
   # The cull words of a draw whose faces go out as a pair, on the capability table's kernel.
   poulsback_face_pair_test = executable(

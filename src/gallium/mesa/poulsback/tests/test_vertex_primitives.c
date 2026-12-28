@@ -296,9 +296,8 @@ struct draw_case {
     bool flatshade_first;
     enum vlayout layout;
     uint64_t stream_cap;
-    bool edges;   /* polygon mode LINE: an EDGETRIS list, [i0 i1 i2 0x0700] per triangle */
-    bool refused; /* EDGETRIS: a slice spans more than 16 bits; the slices before it are drawn */
-    bool drawn;   /* every primitive is drawn: a capacity miss fails the case */
+    bool edges; /* polygon mode LINE: an EDGETRIS list, [i0 i1 i2 0x0700] per triangle */
+    bool drawn; /* every primitive is drawn: a capacity miss fails the case */
     /* a flat draw whose colours read element 1 (USER_TWO_BUFFERS: a value of its own per vertex)
      * alone: every corner fetches element 1 of its primitive's provoking vertex */
     bool flat;
@@ -618,9 +617,9 @@ static void run(struct draw_case *d)
                                c, info.index_size ? draw.index_bias : 0, slice.low, slice.high,
                                slice.first_vertex, slice.gather, slice.span, slice.provoking, per,
                                slice.flat, &inputs);
-            if (gathered || result != -E2BIG || !indices.canonical || slice.gather ||
-                poulsback_vertex_indices_gather(&slice))
+            if (gathered || result != -E2BIG || !indices.canonical || slice.gather)
                 break;
+            poulsback_vertex_indices_gather(&slice);
         }
         if (result)
             inputs.upload = NULL;
@@ -742,17 +741,7 @@ static void run(struct draw_case *d)
     poulsback_vertex_indices_release(&indices);
     if (result == 1)
         result = 0;
-    /* a gathered slice is the shared sequence, which has no room for the flags: refused (named
-     * by gpu_draw), and every primitive drawn before it is right */
-    bool refused = false;
-    if (d->refused) {
-        if (result != -EOPNOTSUPP || bad || !drawn || drawn >= ref_count) {
-            case_fail("a gathered EDGETRIS slice is not refused after the slices before it");
-            bad = reported = true;
-        } else
-            refused = true, result = 0;
-    }
-    if (!bad && !result && drawn != ref_count && !refused) {
+    if (!bad && !result && drawn != ref_count) {
         fprintf(stderr, "  drew %u of %u primitives\n", drawn, ref_count);
         bad = true;
     }
@@ -864,7 +853,7 @@ static void test_edge_sources(void)
     struct state states[2] = {0};
     struct poulsback_vertex_shader vs = {0};
     uint8_t bytes[32] = {0};
-    struct pipe_draw_info info = {.index_size = 2};
+    struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .index_size = 2};
     struct pipe_draw_start_count_bias draw = {.index_bias = -2};
     struct poulsback_index_plan p = {.edges = true, .low = 5, .high = 7};
     c.bound[VS] = &states[0];
@@ -898,6 +887,15 @@ static void test_edge_sources(void)
     vs.ir.output[0].source[0].negate = 1;
     CHECK(poulsback_vertex_shader_edge_input(&vs) == -1);
     CHECK(edge_source(&c, &info, &draw, &p) == -EOPNOTSUPP);
+    /* every edge of a strip or a fan is a boundary: its flags are not read */
+    static const enum mesa_prim whole[] = {MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_FAN,
+                                           MESA_PRIM_QUAD_STRIP};
+    p.edge_data = NULL;
+    for (unsigned i = 0; i < ARRAY_SIZE(whole); i++) {
+        info.mode = whole[i];
+        CHECK(!edge_source(&c, &info, &draw, &p) && !p.edge_data);
+    }
+    info.mode = MESA_PRIM_TRIANGLES;
     vs.ir.output[0].source[0].negate = 0;
     states[1].u.ve.element[0].instance_divisor = 1;
     CHECK(edge_source(&c, &info, &draw, &p) == -EOPNOTSUPP);
@@ -1517,7 +1515,7 @@ static uint32_t join_run(struct poulsback_context *c, const struct pipe_draw_inf
 /* A flat draw whose colour element is equal within every primitive keeps the plan prepare made
  * (no canonical list, no gather): a strip, fan, quad or polygon with one colour per primitive,
  * indexed or not, and a current colour (stride 0) or an instanced one without a scan. One corner
- * that differs takes the replication; points and polygon mode LINE never do. */
+ * that differs takes the replication; points never do. */
 static void test_flat_skip(void)
 {
     enum { ROWS = 12 };
@@ -1591,7 +1589,7 @@ static void test_flat_skip(void)
                 poulsback_vertex_indices_release(&p);
                 poulsback_vertex_indices_release(&prepared);
             }
-    /* points and polygon mode LINE keep their plans */
+    /* points keep their plan, polygon mode LINE takes the provoking corners as FILL does */
     for (unsigned v = 0; v < ROWS; v++)
         colour[v] = (float)v;
     for (unsigned k = 0; k < 2; k++) {
@@ -1602,7 +1600,7 @@ static void test_flat_skip(void)
         struct poulsback_index_plan p;
         CHECK(!poulsback_vertex_indices_prepare(c, &info, &draw, &p));
         CHECK(!poulsback_vertex_indices_flat(c, &info, &draw, &p, 2u));
-        CHECK(!p.canonical && !p.provoking);
+        CHECK(!p.canonical == !k && p.provoking == (k ? 2u : 0));
         poulsback_vertex_indices_release(&p);
     }
     free(c);
@@ -2220,10 +2218,10 @@ int main(void)
                                   .edges = m >= 2};
             run(&d);
         }
-    /* Polygon mode LINE: triangles, strips, fans, quads and quad strips as EDGETRIS lists from every index
-     * source whose rows span at most 16 bits (a wider span's gather is refused by name), split
-     * or not; the vertices and the provoking one are the fill draw's, every flag 0x0700, a
-     * quad's pair 0x0500 and 0x0300 (its diagonal hidden). */
+    /* Polygon mode LINE: triangles, strips, fans, quads and quad strips as EDGETRIS lists from every
+     * index source, flat or not, split or not, of rows more than 16 bits apart too (those smooth
+     * only); the vertices and the provoking one are the fill draw's, every flag 0x0700, a quad's
+     * pair 0x0500 and 0x0300 (its diagonal hidden). */
     static const enum mesa_prim edge_modes[] = {MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP,
                                                 MESA_PRIM_TRIANGLE_FAN, MESA_PRIM_QUADS,
                                                 MESA_PRIM_QUAD_STRIP};
@@ -2232,36 +2230,38 @@ int main(void)
             for (unsigned si = 0; si < ARRAY_SIZE(starts); si++)
                 for (unsigned s = 0; s < ARRAY_SIZE(sources); s++)
                     for (unsigned splits = 0; splits < 3; splits += 2) {
-                        if (sources[s].wide)
-                            continue;
                         struct draw_case d = {.mode = edge_modes[m],
                                               .start = starts[si],
                                               .count = count + si,
                                               .index_size = sources[s].size,
                                               .user_indices = sources[s].user,
                                               .misaligned = sources[s].misaligned,
+                                              .wide = sources[s].wide,
                                               .bias = starts[si] == 7 ? 5 : 0,
                                               .splits = splits,
                                               .flatshade_first = s & 1u,
                                               .layout = layout++ % LAYOUTS,
                                               .edges = true};
+                        if (d.wide && d.layout == USER_TWO_BUFFERS)
+                            d.layout = BO_FLOAT4_COLOR;
                         run(&d);
+                        d.layout = USER_TWO_BUFFERS;
+                        d.flat = true;
+                        if (!d.wide)
+                            run(&d);
                     }
         for (unsigned ci = 0; ci < ARRAY_SIZE(big_counts); ci++)
             for (unsigned s = 0; s < ARRAY_SIZE(big_sources); s++) {
                 const struct source *x = &sources[big_sources[s]];
-                if (x->wide)
-                    continue;
                 /* an array fan's hub and its last vertices lie 65536 apart */
                 struct draw_case d = {.mode = edge_modes[m],
                                       .start = starts[ci + 1u],
                                       .count = big_counts[ci],
                                       .index_size = x->size,
                                       .user_indices = x->user,
+                                      .wide = x->wide,
                                       .layout = (s & 1u) ? USER_FLOAT3 : BO_FLOAT2,
-                                      .edges = true,
-                                      .refused = edge_modes[m] == MESA_PRIM_TRIANGLE_FAN &&
-                                                 big_counts[ci] > 65536u && !x->size};
+                                      .edges = true};
                 run(&d);
             }
     }

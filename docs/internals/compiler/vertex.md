@@ -454,8 +454,9 @@ coordinates in every program (a zero's sign may differ where one program reads a
 which passes with `GL_EQUAL` depth rely on.
 
 The IR also records which inputs the vertex colours are computed from and which
-inputs every other output reads, through data and branch conditions; a flat draw
-uses the two sets
+inputs every other output reads, through data and branch conditions. A flat draw
+uses the two sets; where they overlap, it may take a program made of the shader's
+body twice, once for the colours
 ([flat shading](../mesa/draw-state.md#constants-flat-shading-and-ownership)).
 
 ### Output layout

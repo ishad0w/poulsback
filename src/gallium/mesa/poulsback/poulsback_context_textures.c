@@ -1443,10 +1443,10 @@ static int colour_texture(const struct poulsback_context *c, struct poulsback_te
                     : image_texture(c, cap, r, &sampler, t, refusal);
 }
 
-/* B's sampler with one filter for both where its LOD clamps leave one: GL magnifies up to a LOD of
- * 0, or of 0.5 under a LINEAR magnification beside NEAREST_MIPMAP_* (GL 4.6 8.14.1). The words have
- * no fraction of a minimum LOD. A padded volume under a mip filter keeps both under a MAX_LOD: USE
- * clamps its LOD, and only that form takes a shader's bias. */
+/* B's sampler, which has two filters, with one for both where its LOD clamps leave one: GL
+ * magnifies up to a LOD of 0, or of 0.5 under a LINEAR magnification beside NEAREST_MIPMAP_* (GL
+ * 4.6 8.14.1). The words have no fraction of a minimum LOD. A padded volume under a mip filter
+ * keeps both under a MAX_LOD: USE clamps its LOD, and only that form takes a shader's bias. */
 static void clamped_filter(struct poulsback_sampler_binding *b)
 {
     struct pipe_sampler_state *s = &b->sampler;
@@ -1457,8 +1457,6 @@ static void clamped_filter(struct poulsback_sampler_binding *b)
         s->mag_img_filter == PIPE_TEX_FILTER_LINEAR && s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE
             ? 0.5f
             : 0.0f;
-    if (s->min_img_filter == s->mag_img_filter)
-        return;
     if (s->min_lod > most)
         s->mag_img_filter = s->min_img_filter;
     else if (s->max_lod <= most && !volume)
@@ -1470,21 +1468,22 @@ static int texture(struct poulsback_context *c, mesa_shader_stage stage,
                    struct poulsback_fragment_texture *t, const char **refusal,
                    struct poulsback_texture_capture *cap)
 {
-    struct poulsback_sampler_binding clamped = *binding;
-    const struct poulsback_sampler_binding *b = &clamped;
-    if (stage == MESA_SHADER_FRAGMENT)
+    const bool mixed_filters = binding->sampler.min_img_filter != binding->sampler.mag_img_filter;
+    struct poulsback_sampler_binding clamped;
+    const struct poulsback_sampler_binding *b = binding;
+    if (stage == MESA_SHADER_FRAGMENT && mixed_filters) {
+        clamped = *binding;
         clamped_filter(&clamped);
+        b = &clamped;
+    }
     const bool depth =
         b->resource && b->format == b->resource->format &&
         (b->format == PIPE_FORMAT_Z16_UNORM || b->format == PIPE_FORMAT_Z24X8_UNORM ||
          b->format == PIPE_FORMAT_Z24_UNORM_S8_UINT);
     uint8_t channels[4];
     uint32_t width, height;
-    int e = depth
-                ? depth_texture(c, b, t, refusal, cap)
-                : colour_texture(c, cap, stage, b,
-                                 binding->sampler.min_img_filter != binding->sampler.mag_img_filter,
-                                 box, t, refusal);
+    int e = depth ? depth_texture(c, b, t, refusal, cap)
+                  : colour_texture(c, cap, stage, b, mixed_filters, box, t, refusal);
     /* a coordinate the program computes reaches the unit lower than an iterated one: the
      * program adds the NPOT axes' bias (docs/internals/mesa/resources.md#linear-coordinate-bias) */
     if (!e && !depth && !t->form.apron && !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1] &&

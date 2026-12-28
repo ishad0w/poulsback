@@ -264,13 +264,13 @@ static void kinds(void)
             r->fill_front = front ? PIPE_POLYGON_MODE_FILL : PIPE_POLYGON_MODE_LINE;
             r->fill_back = front ? PIPE_POLYGON_MODE_LINE : PIPE_POLYGON_MODE_FILL;
             r->offset_tri = filled, r->offset_line = !filled;
-            CHECK(polygon_offset_pair(r));
+            CHECK(polygon_pair(c, MESA_PRIM_TRIANGLES));
             send(MESA_PRIM_TRIANGLES, PIPE_FACE_FRONT);
             CHECK(front == filled ? moved(STEPS(-584), 1, -16) : window(0, 0));
             send(MESA_PRIM_TRIANGLES, PIPE_FACE_BACK);
             CHECK(front == filled ? window(0, 0) : moved(STEPS(-584), 1, -16));
             r->offset_tri = r->offset_line = 1;
-            CHECK(polygon_offset_pair(r));
+            CHECK(polygon_pair(c, MESA_PRIM_TRIANGLES));
             send(MESA_PRIM_TRIANGLES, PIPE_FACE_FRONT);
             CHECK(moved(STEPS(-584), 1, -16));
             send(MESA_PRIM_TRIANGLES, PIPE_FACE_BACK);

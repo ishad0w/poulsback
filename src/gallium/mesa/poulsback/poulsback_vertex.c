@@ -5,6 +5,7 @@
 #include "poulsback_context_private.h"
 #include "poulsback_image.h"
 #include "poulsback_metrics.h"
+#include "poulsback_nir.h"
 #include "poulsback_refuse.h"
 #include "util/format/u_format.h"
 #include "util/u_prim.h"
@@ -61,6 +62,8 @@ struct poulsback_vertex_shader {
     /* the program last returned is from scratch or shorter: the draw's IR is that one */
     bool use_scratch, use_shorter;
     bool edge_flags;
+    uint32_t flat_inputs; /* poulsback_vertex_shader_flat_inputs' */
+    uint32_t shared_inputs;
     uint8_t outputs;    /* the most dwords of a vertex (poulsback_vertex_shader_limit_outputs) */
     uint64_t invariant; /* poulsback_vertex_shader_invariant's */
     int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
@@ -74,6 +77,12 @@ struct poulsback_vertex_shader {
     const struct facts *biased_facts;
     /* the words of the biased program last returned; no other program has constants that read them */
     struct poulsback_vertex_bias bias;
+    /* poulsback_vertex_shader_narrowed's, once asked for, and its words */
+    struct poulsback_vertex_shader *narrowed;
+    /* poulsback_vertex_shader_lined's, once asked for */
+    struct poulsback_vertex_shader *lined;
+    bool narrow_tried, line_tried;
+    float narrow[4];
     /* last: the shader is allocated to its last instruction */
     struct sgx535_vertex_nir_program ir;
 };
@@ -337,7 +346,97 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
         vs->passed[i] = (int8_t)sgx535_vertex_nir_vec4_input(&vs->ir, o->location);
     }
     poulsback_program_name(vs->name, sizeof(vs->name), "vertex", nir);
+    vs->shared_inputs =
+        vs->ir.colour_inputs & vs->ir.other_inputs & u_bit_consecutive(0, vs->ir.input_count);
+    vs->flat_inputs = vs->ir.colour_inputs & ~vs->ir.other_inputs;
     return trimmed_shader(vs);
+}
+struct poulsback_vertex_shader *
+poulsback_vertex_shader_create_split(const struct nir_shader *nir,
+                                     const struct poulsback_vertex_shader *vs)
+{
+    const uint32_t shared = poulsback_vertex_shader_shared_inputs(vs), first = vs->ir.input_count;
+    const uint32_t copies = (uint32_t)util_bitcount(shared);
+    if (first + copies > SGX535_VERTEX_INPUTS)
+        return NULL;
+    nir_shader *s = poulsback_nir_split_colours(nir, shared, first);
+    const char *refusal;
+    struct poulsback_vertex_shader *split = s ? poulsback_vertex_shader_create(s, &refusal) : NULL;
+    ralloc_free(s);
+    if (split) {
+        /* set, not found: a branch in either body counts for every output of the IR */
+        split->flat_inputs = (vs->ir.colour_inputs & ~shared) | u_bit_consecutive(first, copies);
+        split->shared_inputs = 0;
+        split->outputs = vs->outputs;
+        split->position_input = -1; /* no bounds: what it draws is known to need it */
+    }
+    return split;
+}
+
+/* P for a narrower viewport, or passing one more input to PASS; false without room. */
+static bool change_ir(struct sgx535_vertex_nir_program *p, uint16_t pass, bool attribute)
+{
+    return pass ? sgx535_vertex_nir_pass(p, pass) : sgx535_vertex_nir_narrow(p, attribute);
+}
+/* A changed copy of the program P; NULL without P or room. */
+static struct sgx535_vertex_nir_program *changed_ir(const struct sgx535_vertex_nir_program *p,
+                                                    uint16_t pass, bool attribute)
+{
+    struct sgx535_vertex_nir_program *changed = p ? malloc(sizeof(*p)) : NULL;
+    if (changed) {
+        memcpy(changed, p, sgx535_vertex_nir_bytes(p));
+        if (change_ir(changed, pass, attribute))
+            return trimmed(changed);
+    }
+    free(changed);
+    return NULL;
+}
+static struct poulsback_vertex_shader *changed_shader(const struct poulsback_vertex_shader *vs,
+                                                      uint16_t pass)
+{
+    const bool attribute = vs->ir.constant_count + 4u > SGX535_VERTEX_CONSTANTS;
+    struct poulsback_vertex_shader *n = calloc(1, sizeof(*n));
+    if (!n)
+        return NULL;
+    memcpy(&n->ir, &vs->ir, sgx535_vertex_nir_bytes(&vs->ir));
+    n->ir_facts = vs->ir_facts;
+    n->scratch = changed_ir(vs->scratch, pass, attribute);
+    n->scratch_facts = vs->scratch_facts;
+    n->shorter = changed_ir(vs->shorter, pass, attribute);
+    n->shorter_facts = vs->shorter_facts;
+    memcpy(n->passed, vs->passed, sizeof(n->passed));
+    memcpy(n->name, vs->name, sizeof(n->name));
+    n->edge_flags = vs->edge_flags;
+    n->outputs = vs->outputs;
+    n->flat_inputs = vs->flat_inputs;
+    n->invariant = vs->invariant;
+    n->position_input = -1; /* no bounds: a narrowed one's matrix is not VS's */
+    if (!change_ir(&n->ir, pass, attribute)) {
+        poulsback_vertex_shader_destroy(n);
+        return NULL;
+    }
+    return trimmed_shader(n);
+}
+struct poulsback_vertex_shader *poulsback_vertex_shader_narrowed(struct poulsback_vertex_shader *vs,
+                                                                 const float words[4])
+{
+    if (!vs->narrow_tried) {
+        vs->narrow_tried = true;
+        vs->narrowed = changed_shader(vs, 0);
+    }
+    if (vs->narrowed)
+        memcpy(vs->narrowed->narrow, words, sizeof(vs->narrowed->narrow));
+    return vs->narrowed;
+}
+struct poulsback_vertex_shader *poulsback_vertex_shader_lined(struct poulsback_vertex_shader *vs)
+{
+    if (!vs->line_tried) {
+        vs->line_tried = true;
+        vs->lined = changed_shader(vs, POULSBACK_LINE_PATTERN);
+        if (vs->lined) /* PASSED has one for each output */
+            vs->lined->passed[vs->lined->ir.output_count - 1u] = -1;
+    }
+    return vs->lined;
 }
 
 void poulsback_vertex_shader_limit_outputs(struct poulsback_vertex_shader *vs, uint32_t outputs)
@@ -370,6 +469,8 @@ int poulsback_vertex_shader_edge_input(const struct poulsback_vertex_shader *vs)
 void poulsback_vertex_shader_destroy(struct poulsback_vertex_shader *vs)
 {
     if (vs) {
+        poulsback_vertex_shader_destroy(vs->narrowed);
+        poulsback_vertex_shader_destroy(vs->lined);
         free(vs->scratch);
         free(vs->shorter);
         for (unsigned i = 0; i < VARIANTS; i++) {
@@ -501,7 +602,11 @@ uint32_t poulsback_vertex_shader_inputs(const struct poulsback_vertex_shader *vs
 }
 uint32_t poulsback_vertex_shader_flat_inputs(const struct poulsback_vertex_shader *vs)
 {
-    return vs->ir.colour_inputs & vs->ir.other_inputs ? 0 : vs->ir.colour_inputs;
+    return vs->flat_inputs;
+}
+uint32_t poulsback_vertex_shader_shared_inputs(const struct poulsback_vertex_shader *vs)
+{
+    return vs->shared_inputs;
 }
 uint8_t poulsback_vertex_shader_tex_w_one_mask(const struct poulsback_vertex_shader *vs,
                                                const uint8_t components[SGX535_VERTEX_INPUTS])
@@ -938,6 +1043,8 @@ uint32_t poulsback_vertex_shader_constants(const struct poulsback_vertex_shader 
             out[k] = vs->bias.word[c->value >> 2][c->value & 3u];
         } else if (c->kind == SGX535_VERTEX_TC_SCALE) {
             out[k] = vs->bias.scale[c->value >> 2][c->value & 1u];
+        } else if (c->kind == SGX535_VERTEX_NARROW) {
+            memcpy(&out[k], &vs->narrow[c->value], 4);
         } else
             out[k] = c->kind == SGX535_VERTEX_LITERAL ? c->value : 0;
     }
@@ -1710,7 +1817,7 @@ static void edge_list(const struct poulsback_index_plan *p, bool bottom_up, void
                 memcpy(&v[k], (const uint8_t *)out + ((size_t)t * 3u + k) * 4u, sizeof(v[k]));
         }
         for (uint32_t k = 0; k < 3; ++k)
-            list[(size_t)t * 4u + k] = (uint16_t)v[k];
+            list[(size_t)t * 4u + k] = (uint16_t)(p->gather ? 3u * t + k : v[k]);
         uint16_t flags = 0x0700u; /* HW-RASTER-005 */
         if (p->edge_data) {
             flags = 0;
@@ -2204,7 +2311,7 @@ static int edge_source(struct poulsback_context *c, const struct pipe_draw_info 
                        struct poulsback_index_plan *p)
 {
     const struct poulsback_vertex_shader *vs = c->bound[VS] ? c->bound[VS]->u.vs.gpu : NULL;
-    if (!p->edges || !vs || !vs->edge_flags)
+    if (!p->edges || !vs || !vs->edge_flags || !poulsback_edge_flags_apply(info->mode))
         return 0;
     const int input = poulsback_vertex_shader_edge_input(vs);
     if (input < 0 || !c->bound[ELEMENTS] || (unsigned)input >= c->bound[ELEMENTS]->u.ve.count)
@@ -2385,10 +2492,12 @@ int poulsback_vertex_indices_slice(const struct poulsback_index_plan *p, uint32_
                                            .edge_stride = p->edge_stride,
                                            .edge_first = p->edge_first,
                                            .edge_float = p->edge_float};
-    slice->provoking = p->provoking;
-    slice->flat = !offset && count == p->count ? p->flat : NULL;
-    if (p->provoking || high - low > 0xffffu)
-        return poulsback_vertex_indices_gather(slice);
+    /* the list of a polygon whose faces have different modes is never split and names 65536 rows:
+     * a larger polygon keeps its own, and its cut corners mix their colours */
+    if (!p->edges || count <= 65536u) {
+        slice->provoking = p->provoking;
+        slice->flat = !offset && count == p->count ? p->flat : NULL;
+    }
     enum mesa_prim prim;
     const enum indices_mode mode =
         u_index_translator(1u << p->list, p->list, 4, count, PV_LAST, PV_LAST, 0, &prim,
@@ -2396,20 +2505,21 @@ int poulsback_vertex_indices_slice(const struct poulsback_index_plan *p, uint32_
     if (mode != U_TRANSLATE_MEMCPY || prim != p->list || slice->output_count != count)
         return -EOPNOTSUPP;
     slice->stream_bytes = (uint32_t)stream_bytes(p->edges, count, slice->size);
+    if (slice->provoking || high - low > 0xffffu)
+        poulsback_vertex_indices_gather(slice);
     return 0;
 }
 
-int poulsback_vertex_indices_gather(struct poulsback_index_plan *slice)
+void poulsback_vertex_indices_gather(struct poulsback_index_plan *slice)
 {
-    if (slice->edges) /* a gather is the shared sequence: no room for the flags */
-        return -EOPNOTSUPP;
     slice->gather = slice->indices;
     slice->span = slice->high; /* low is 0: the slice was rebased by its lowest row */
     slice->high = slice->count - 1u;
+    if (slice->edges) /* its list counts the rows beside the flags (edge_list) */
+        return;
     slice->size = 2;
     slice->sequence = true;
     slice->stream_bytes = 0;
-    return 0;
 }
 
 /* Canonical rows are source rows: the base that the rebasing removed comes back. */
@@ -2584,15 +2694,16 @@ static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bound
 }
 
 /* Whether the clipper cuts no triangle of P: then FLATSHADE alone gives each its provoking vertex's
- * colours. F, P's entry, keeps the rows' bounds. Not known for a shape with more rows from its lowest
- * to its highest than corners: a gather copies the corners' rows alone. */
+ * colours. F, P's entry, keeps the rows' bounds. Not known under a viewport that the draw narrows,
+ * nor for a shape with more rows from its lowest to its highest than corners: a gather copies the
+ * corners' rows alone. */
 static bool unclipped(const struct poulsback_context *c, const struct poulsback_index_plan *p,
                       int64_t bias, struct poulsback_flat_entry *f)
 {
     const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
     float m[4][5];
     if (p->list != MESA_PRIM_TRIANGLES || c->bound[RASTER]->u.raster.clip_plane_enable || !vs ||
-        p->high - p->low >= p->count)
+        p->high - p->low >= p->count || c->viewport_past)
         return false;
     const int input = poulsback_vertex_shader_position_matrix(vs->u.vs.gpu, c->constant[0].data,
                                                               c->constant[0].bytes, m);
@@ -2606,6 +2717,18 @@ static bool unclipped(const struct poulsback_context *c, const struct poulsback_
         f->bounded = input + 1;
     }
     return bounds_inside(m, &f->bounds);
+}
+
+/* The elements of INPUTS that can differ within a primitive: a current value (stride 0) or an
+ * instance's is the same at every corner. */
+static uint32_t moving_inputs(const struct state *ve, uint32_t inputs)
+{
+    uint32_t moving = 0;
+    for (uint32_t i = 0; i < ve->u.ve.count; i++)
+        if (inputs >> i & 1u && ve->u.ve.element[i].src_stride &&
+            !ve->u.ve.element[i].instance_divisor)
+            moving |= 1u << i;
+    return moving;
 }
 
 /* FNV-1a a word at a time; BYTES is a multiple of 4. */
@@ -2622,7 +2745,7 @@ static uint64_t flat_hash(const void *data, size_t bytes, uint64_t hash)
 /* The draw's key. False: a buffer without a write count now (user memory, mapped), or robust
  * access. */
 static bool flat_key(const struct poulsback_context *c, const struct pipe_draw_info *info,
-                     const struct pipe_draw_start_count_bias *d, uint32_t inputs,
+                     const struct pipe_draw_start_count_bias *d, uint32_t inputs, uint32_t shared,
                      struct poulsback_flat_key *k)
 {
     const struct state *ve = c->bound[ELEMENTS];
@@ -2636,7 +2759,8 @@ static bool flat_key(const struct poulsback_context *c, const struct pipe_draw_i
     memset(k->buffer, 0, buffers * sizeof(k->buffer[0]));
     memset(k->element, 0, ve->u.ve.count * sizeof(k->element[0]));
     k->mode = info->mode, k->index_size = info->index_size, k->start = d->start;
-    k->count = d->count, k->inputs = inputs, k->elements = ve->u.ve.count, k->buffers = buffers;
+    k->count = d->count, k->elements = ve->u.ve.count, k->buffers = buffers;
+    k->inputs = inputs, k->shared = shared;
     k->bias = info->index_size ? d->index_bias : 0;
     k->first = c->bound[RASTER]->u.raster.flatshade_first;
     if (info->index_size &&
@@ -2745,32 +2869,234 @@ static void flat_keep_canonical(struct poulsback_flat_cache *cache, struct pouls
     p->canonical_kept = true;
 }
 
+/* D's entry in the flat cache, an earlier draw's or a new one; NULL without a key. */
+static struct poulsback_flat_entry *flat_entry(struct poulsback_context *c,
+                                               const struct pipe_draw_info *info,
+                                               const struct pipe_draw_start_count_bias *d,
+                                               uint32_t inputs, uint32_t shared)
+{
+    struct poulsback_flat_key key;
+    if (!flat_key(c, info, d, inputs, shared, &key) ||
+        (!c->flat && !(c->flat = calloc(1, sizeof(*c->flat)))))
+        return NULL;
+    struct poulsback_flat_entry *f = flat_find(c->flat, &key);
+    return f ? f : flat_insert(c->flat, &key);
+}
+
+/* The ends of the line between the clip coordinates CLIP, cut to the view volume (GL 2.1 2.12), in
+ * the target's pixels and rows and in the sixteenths of them that the hardware holds, a tie rounded
+ * up as it does. False: none of it is inside. */
+static bool line_window(const float clip[2][4], const struct pipe_viewport_state *v,
+                        double at[2][2])
+{
+    double low = 0.0, high = 1.0;
+    for (unsigned plane = 0; plane < 6u; plane++) {
+        const double sign = plane & 1u ? -1.0 : 1.0;
+        const double a = clip[0][3] + sign * clip[0][plane >> 1],
+                     b = clip[1][3] + sign * clip[1][plane >> 1];
+        if (a < 0.0 && b < 0.0)
+            return false;
+        if (a < 0.0)
+            low = MAX2(low, a / (a - b));
+        else if (b < 0.0)
+            high = MIN2(high, a / (a - b));
+    }
+    for (unsigned end = 0; end < 2u; end++) {
+        const double t = end ? high : low;
+        const double w = clip[0][3] + t * ((double)clip[1][3] - clip[0][3]);
+        for (unsigned a = 0; a < 2u; a++) {
+            const double p = clip[0][a] + t * ((double)clip[1][a] - clip[0][a]);
+            at[end][a] = floor((p / w * v->scale[a] + v->translate[a]) * 16.0 + 0.5) / 16.0;
+        }
+    }
+    return low < high && isfinite(at[0][0] + at[0][1] + at[1][0] + at[1][1]);
+}
+/* The centre, along AXIS, of the pixel that a line through AT towards STEP has not left there: AT is
+ * not past the centre, in the diamond around it (GL 2.1 3.4.1) or, of the diamond's edge, on the
+ * corner that ends the pixel in a line towards larger places. */
+static double line_pixel(const double at[2], unsigned axis, double step)
+{
+    const double centre = ceil(at[axis]) - 0.5, past = step * (at[axis] - centre);
+    const double off = fabs(at[1u - axis] - (ceil(at[1u - axis]) - 0.5));
+    const bool corner = step > 0.0 && past == 0.5 && off == 0.0;
+    return past <= 0.0 || past + off < 0.5 || corner ? centre : centre + step;
+}
+/* The pattern (POULSBACK_LINE_PATTERN) of the line AT in a target of HEIGHT rows, which gl_FragCoord
+ * counts from the last: a x + b y + c is (S + 1/2) / FACTOR at the centre of its fragment S (GL 2.1
+ * 3.4.2), counted from BASE. Its fragments are those from the pixel at its start on and before the
+ * one at its end. The count after it, which the pattern's 16 bits repeat. */
+static uint32_t line_pattern(const double at[2][2], uint32_t height, uint32_t factor, uint32_t base,
+                             float line[3])
+{
+    const unsigned axis = fabs(at[1][0] - at[0][0]) >= fabs(at[1][1] - at[0][1]) ? 0u : 1u;
+    const double step = at[1][axis] < at[0][axis] ? -1.0 : 1.0;
+    const double first = line_pixel(at[0], axis, step), end = line_pixel(at[1], axis, step);
+    const double c = base + 0.5 - step * first;
+    line[axis] = (float)((axis ? -step : step) / factor);
+    line[1u - axis] = 0.0f;
+    line[2] = (float)((axis ? c + step * height : c) / factor);
+    return (uint32_t)(base + step * (end - first)) % (16u * factor);
+}
+/* The clip coordinates that M gives the row DATA of FORMAT. */
+static void row_clip(const float m[4][5], enum pipe_format format, const uint8_t *data,
+                     float clip[4])
+{
+    float v[4];
+    util_format_unpack_rgba(format, v, data, 1);
+    for (unsigned k = 0; k < 4u; k++)
+        clip[k] = m[k][0] * v[0] + m[k][1] * v[1] + m[k][2] * v[2] + m[k][3] * v[3] + m[k][4];
+}
+/* A corner's row of ELEMENTS: the bound elements that move, copied to the vertex buffer after the
+ * bound ones, and one more vec3 at AT. The row's bytes. */
+static uint32_t line_elements(const struct poulsback_context *c, uint32_t moving, unsigned at,
+                              struct state *elements)
+{
+    uint32_t bytes = 0;
+    *elements = *c->bound[ELEMENTS];
+    elements->u.ve.element[at] =
+        (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R32G32B32_FLOAT};
+    elements->u.ve.components[at] = 3;
+    elements->u.ve.bytes[at] = 12;
+    elements->u.ve.count = at + 1u;
+    moving |= 1u << at;
+    for (uint32_t left = moving; left;) {
+        const int i = u_bit_scan(&left);
+        elements->u.ve.element[i].vertex_buffer_index = c->vb_count;
+        elements->u.ve.element[i].src_offset = bytes;
+        bytes += align(elements->u.ve.bytes[i], 4);
+    }
+    u_foreach_bit(i, moving) elements->u.ve.element[i].src_stride = bytes;
+    return bytes;
+}
+const char *poulsback_vertex_stipple_lines(struct poulsback_context *c,
+                                           const struct pipe_draw_info *info, const uint8_t *modes,
+                                           const struct pipe_draw_start_count_bias *draws,
+                                           unsigned n, const struct poulsback_vertex_shader *origin,
+                                           uint32_t height, uint64_t corners,
+                                           struct state *elements, uint32_t *count)
+{
+    const struct state *ve = c->bound[ELEMENTS];
+    const struct pipe_rasterizer_state *rs = &c->bound[RASTER]->u.raster;
+    const unsigned at = c->bound[VS]->u.vs.gpu->ir.input_count;
+    float m[4][5], clip[2][4];
+    const int input = poulsback_vertex_shader_position_matrix(origin, c->constant[0].data,
+                                                              c->constant[0].bytes, m);
+    if (input < 0)
+        return "line stipple: a computed position";
+    if (!ve || ve->u.ve.count < at)
+        return "element count";
+    const struct pipe_vertex_element *position = &ve->u.ve.element[input];
+    const uint32_t moving = moving_inputs(ve, u_bit_consecutive(0, at));
+    for (unsigned i = 0; i < at; i++)
+        if (!ve->u.ve.components[i] || ve->u.ve.element[i].vertex_buffer_index >= c->vb_count)
+            return "element format";
+    const uint32_t row = line_elements(c, moving, at, elements);
+    struct pipe_vertex_buffer *vb = &c->vb[c->vb_count];
+    uint8_t *to = NULL;
+    *vb = (struct pipe_vertex_buffer){0};
+    if (corners * row <= UINT32_MAX / 2u)
+        u_upload_alloc_ref(c->row_uploader, 0, (uint32_t)corners * row, 16, &vb->buffer_offset,
+                           &vb->buffer.resource, (void **)&to);
+    const char *refusal = to ? NULL : "line stipple: memory";
+    struct pipe_draw_info part = *info;
+    part.index_bounds_valid = false;
+    *count = 0;
+    for (unsigned d = 0; d < n && !refusal; d++) {
+        struct poulsback_index_plan p;
+        const int64_t bias = info->index_size ? draws[d].index_bias : 0;
+        uint32_t low, high, base = 0;
+        part.mode = modes ? modes[d] : info->mode;
+        int e = poulsback_vertex_indices_prepare(c, &part, &draws[d], &p);
+        if (e == 1) /* no complete line */
+            continue;
+        if (!e || e == -E2BIG)
+            e = indices_canonical_once(&p, &part);
+        const uint8_t *place = NULL;
+        struct flat_rows source[SGX535_VERTEX_INPUTS];
+        unsigned sources = 0;
+        if (!e) {
+            poulsback_index_bounds(p.canonical, 4, p.count, &low, &high);
+            place = element_rows(c, position, low + bias, high + bias, ve->u.ve.bytes[input]);
+            for (uint32_t left = moving; place && left; sources++) {
+                source[sources] = flat_rows(c, &left, low + bias, high + bias);
+                if (!source[sources].row)
+                    place = NULL;
+            }
+        }
+        if (e)
+            refusal = e == -ENOMEM ? "line stipple: memory" : "indices the GPU path does not take";
+        else if (!place)
+            refusal = "line stipple: vertices past their buffer";
+        for (uint32_t t = 0; place && t < p.count; t += 2u) {
+            /* the list has the provoking vertex last: a line's start is its second where
+             * FLATSHADE_FIRST makes that one the first */
+            const uint32_t from = p.canonical[t + rs->flatshade_first] - low,
+                           end = p.canonical[t + !rs->flatshade_first] - low;
+            const uint32_t corner[2] = {from, end};
+            double window[2][2];
+            float line[3];
+            for (unsigned k = 0; k < 2u; k++)
+                row_clip(m, position->src_format, place + (size_t)corner[k] * position->src_stride,
+                         clip[k]);
+            if (part.mode == MESA_PRIM_LINES)
+                base = 0;
+            if (!line_window(clip, &c->wide.viewport, window))
+                continue;
+            base = line_pattern(window, height, rs->line_stipple_factor + 1u, base, line);
+            for (unsigned k = 0; k < 2u; k++, to += row, ++*count) {
+                for (unsigned i = 0, o = 0; i < sources; o += align(source[i++].bytes, 4))
+                    memcpy(to + o, source[i].row + (size_t)corner[k] * source[i].stride,
+                           source[i].bytes);
+                memcpy(to + row - 12u, line, 12);
+            }
+        }
+        poulsback_vertex_indices_release(&p);
+    }
+    if (to)
+        u_upload_unmap(c->row_uploader);
+    if (refusal)
+        pipe_resource_reference(&vb->buffer.resource, NULL);
+    return refusal;
+}
+
+bool poulsback_vertex_inputs_moving(const struct poulsback_context *c, uint32_t inputs)
+{
+    return moving_inputs(c->bound[ELEMENTS], inputs);
+}
+bool poulsback_vertex_draw_cut(struct poulsback_context *c, const struct pipe_draw_info *info,
+                               const struct pipe_draw_start_count_bias *d, uint32_t shared,
+                               struct poulsback_flat_entry **entry)
+{
+    struct poulsback_index_plan p;
+    struct poulsback_flat_entry once = {.bounded = 0};
+    *entry = NULL;
+    const int e = poulsback_vertex_indices_prepare(c, info, d, &p);
+    bool cut = !e || e == -E2BIG;
+    if (cut) {
+        *entry = flat_entry(c, info, d, poulsback_vertex_shader_flat_inputs(c->bound[VS]->u.vs.gpu),
+                            shared);
+        cut = !unclipped(c, &p, info->index_size ? d->index_bias : 0, *entry ? *entry : &once);
+    }
+    poulsback_vertex_indices_release(&p);
+    return cut;
+}
+
 int poulsback_vertex_indices_flat(struct poulsback_context *c, const struct pipe_draw_info *info,
                                   const struct pipe_draw_start_count_bias *d,
                                   struct poulsback_index_plan *p, uint32_t inputs)
 {
-    const struct state *ve = c->bound[ELEMENTS];
-    uint32_t moving = 0;
-    if (p->edges || p->list == MESA_PRIM_POINTS || !p->count)
+    if (p->list == MESA_PRIM_POINTS || !p->count)
         return 0;
-    /* a current value (stride 0) or an instance's is the same at every corner */
-    for (uint32_t i = 0; i < ve->u.ve.count; i++)
-        if (inputs >> i & 1u && ve->u.ve.element[i].src_stride &&
-            !ve->u.ve.element[i].instance_divisor)
-            moving |= 1u << i;
+    const uint32_t moving = moving_inputs(c->bound[ELEMENTS], inputs);
     const int64_t bias = info->index_size ? d->index_bias : 0;
     if (!moving || rows_equal(c, p, moving, bias))
         return 0;
     const bool was_canonical = p->canonical, direct = p->direct;
     const uint32_t size = p->size;
     /* the shape's earlier verdict and, once kept, its list */
-    struct poulsback_flat_key key;
-    struct poulsback_flat_entry *f = NULL;
-    const bool keyed = !was_canonical && flat_key(c, info, d, inputs, &key);
-    if (keyed && !c->flat)
-        c->flat = calloc(1, sizeof(*c->flat));
-    if (keyed && c->flat && !(f = flat_find(c->flat, &key)))
-        f = flat_insert(c->flat, &key);
+    struct poulsback_flat_entry *f = was_canonical  ? NULL
+                                     : c->cut_entry ? c->cut_entry
+                                                    : flat_entry(c, info, d, inputs, 0);
     /* the shape was drawn before from the same bytes: only then are its bounds worth making */
     const bool scanned = f && f->scanned;
     if (scanned && (!f->provoking || unclipped(c, p, bias, f)))

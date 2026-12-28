@@ -11,7 +11,8 @@
  * storage is renamed or the frame submitted); the resource layer's current image and
  * rename are wrapped by a storage model; the variants are compiled by the real fragment
  * backend. Also the unit projector mask that is kept between binds, against every state it is made
- * from (unproj_kept). No GPU, GL or device.
+ * from (unproj_kept), and the texel that GL_LINE_STIPPLE's variant reads (line_variant). No GPU, GL
+ * or device.
  *
  * usage: poulsback-polygon-stipple */
 #include "poulsback_context.c"
@@ -311,7 +312,7 @@ static struct poulsback_context *context(void)
 static struct poulsback_fragment *const backend = (struct poulsback_fragment *)&states[BLEND];
 static void bind_fragment(nir_shader *nir)
 {
-    poulsback_fragment_destroy(states[FS].u.fs.stipple);
+    poulsback_fragment_destroy(states[FS].u.fs.stipple[0].fragment);
     ralloc_free(states[FS].u.fs.nir);
     memset(&states[FS], 0, sizeof(states[FS]));
     states[FS].kind = FS;
@@ -387,7 +388,7 @@ static void variants(void)
         unsigned base_reads, base_kills, variant_reads, variant_kills;
         uint32_t base_units, variant_units;
         backend_of(nir, &base_reads, &base_kills, &base_units);
-        nir_shader *variant = poulsback_nir_stipple_fragment(nir, rows[i].unit);
+        nir_shader *variant = poulsback_nir_stipple_fragment(nir, rows[i].unit, false);
         CHECK(variant && reads_of(nir, ~0u) == reads &&
               !intrinsics_of(nir, nir_intrinsic_terminate_if) &&
               !intrinsics_of(nir, nir_intrinsic_demote_if));
@@ -418,6 +419,63 @@ static void variants(void)
     }
 }
 
+/* Makes the window position and the line's numbers constants (DATA: seven floats). */
+static bool fragment_values(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+    const float *from = data;
+    if (in->intrinsic == nir_intrinsic_load_interpolated_input &&
+        nir_intrinsic_io_semantics(in).location == POULSBACK_LINE_PATTERN)
+        from += 4 + nir_intrinsic_component(in);
+    else if (in->intrinsic != nir_intrinsic_load_frag_coord)
+        return false;
+    nir_def *value[4];
+    b->cursor = nir_after_instr(&in->instr);
+    for (unsigned k = 0; k < in->def.num_components; k++)
+        value[k] = nir_imm_float(b, from[k]);
+    nir_def_rewrite_uses(&in->def, nir_vec(b, value, in->def.num_components));
+    return true;
+}
+/* A line's variant reads the pattern in row 0, at the middle of the texel that the line's three
+ * numbers count at the fragment, and the backend takes it beside the program's own inputs. */
+static void line_variant(void)
+{
+    static const float v[][7] = {{10.5f, 20.5f, 0, 1, 1, 0, -10},
+                                 {10.5f, 20.5f, 0, 1, 0, 1, -10},
+                                 {200.5f, 3.5f, 0, 1, -0.5f, 0, 101.5f},
+                                 {2047.5f, 7.5f, 0, 1, 0.00390625f, 0, 15},
+                                 {11.5f, 30.5f, 0, 1, 0, -1.0f / 3, 31.0f / 3}};
+    static const unsigned texel[] = {0, 10, 1, 22, 0};
+    nir_shader *nir = program(0x5, NOTHING);
+    nir_shader *variant = poulsback_nir_stipple_fragment(nir, 1, true);
+    unsigned reads, kills;
+    uint32_t units;
+    backend_of(variant, &reads, &kills, &units);
+    CHECK(units == 0x7 && kills == 1);
+    for (unsigned i = 0; i < ARRAY_SIZE(v); i++) {
+        nir_shader *s = nir_shader_clone(NULL, variant);
+        float values[7];
+        bool found = false;
+        memcpy(values, v[i], sizeof(values));
+        NIR_PASS(_, s, nir_shader_intrinsics_pass, fragment_values, nir_metadata_control_flow,
+                 values);
+        NIR_PASS(_, s, nir_opt_copy_prop);
+        NIR_PASS(_, s, nir_opt_constant_folding);
+        nir_foreach_instr(instr, nir_start_block(nir_shader_get_entrypoint(s)))
+        {
+            if (instr->type != nir_instr_type_tex || nir_instr_as_tex(instr)->sampler_index != 1)
+                continue;
+            const nir_src at = nir_instr_as_tex(instr)->src[0].src;
+            CHECK(nir_src_is_const(at) && nir_src_comp_as_float(at, 1) == 0.5 / 32 &&
+                  nir_src_comp_as_float(at, 0) == (texel[i] + 0.5) / 32);
+            found = true;
+        }
+        CHECK(found);
+        ralloc_free(s);
+    }
+    ralloc_free(variant);
+    ralloc_free(nir);
+}
+
 /* What the pattern's read costs each fragment, from the backend's own words. */
 static void costs(void)
 {
@@ -427,7 +485,7 @@ static void costs(void)
         const bool loop = i == ARRAY_SIZE(read) - 1u;
         nir_shader *nir = program(read[i], loop ? LOOP : NOTHING);
         const unsigned unit = poulsback_nir_stipple_unit(nir, POULSBACK_FRAME_FRAGMENT_TEXTURES);
-        nir_shader *lowered = poulsback_nir_stipple_fragment(nir, unit);
+        nir_shader *lowered = poulsback_nir_stipple_fragment(nir, unit, false);
         struct poulsback_fragment *base = poulsback_fragment_create(nir, &why);
         struct poulsback_fragment *stippled = poulsback_fragment_create(lowered, &why);
         unsigned base_temps, stipple_temps;
@@ -504,26 +562,36 @@ static void draws(void)
     /* no stipple on a draw it does not apply to: nothing is made or written */
     for (unsigned i = 0; i < ARRAY_SIZE(others); i++) {
         CHECK(stipple_prepare(c, others[i]) && draw_fragment(c, others[i]) == backend);
-        CHECK(!states[FS].u.fs.stipple_tried && !creates && !maps && !c->stipple.texture);
+        CHECK(!states[FS].u.fs.stipple[0].tried && !creates && !maps && !c->stipple.texture);
     }
     raster->poly_stipple_enable = 0;
     for (unsigned i = 0; i < ARRAY_SIZE(polygons); i++) {
         CHECK(stipple_prepare(c, polygons[i]) && draw_fragment(c, polygons[i]) == backend);
-        CHECK(!states[FS].u.fs.stipple_tried && !creates && !maps && !c->stipple.texture);
+        CHECK(!states[FS].u.fs.stipple[0].tried && !creates && !maps && !c->stipple.texture);
     }
     raster->poly_stipple_enable = 1;
+    /* nor where the faces are drawn as lines or points; a culled face does not count */
+    for (unsigned fill = PIPE_POLYGON_MODE_LINE; fill <= PIPE_POLYGON_MODE_POINT; fill++) {
+        raster->fill_front = raster->fill_back = fill;
+        CHECK(stipple_prepare(c, MESA_PRIM_QUADS) && draw_fragment(c, MESA_PRIM_QUADS) == backend);
+        CHECK(!states[FS].u.fs.stipple[0].tried && !creates && !maps && !c->stipple.texture);
+        raster->fill_front = PIPE_POLYGON_MODE_FILL, raster->cull_face = PIPE_FACE_BACK;
+        CHECK(stippled(c, MESA_PRIM_QUADS));
+        raster->cull_face = PIPE_FACE_NONE;
+    }
+    raster->fill_back = PIPE_POLYGON_MODE_FILL;
 
     /* the first stippled draw makes the variant on the free unit and writes the texture */
     CHECK(!maps && !c->stipple.current);
     CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES));
-    CHECK(states[FS].u.fs.stipple_tried && states[FS].u.fs.stipple &&
+    CHECK(states[FS].u.fs.stipple[0].tried && states[FS].u.fs.stipple[0].fragment &&
           !states[FS].u.fs.stipple_unit &&
-          poulsback_fragment_samplers(states[FS].u.fs.stipple) == 1);
+          poulsback_fragment_samplers(states[FS].u.fs.stipple[0].fragment) == 1);
     CHECK(creates == 1 && maps == 1 && unmaps == 1 && c->stipple.texture == &fake_texture);
     check_texture(c, diagonal);
     for (unsigned i = 0; i < ARRAY_SIZE(polygons); i++)
         CHECK(stipple_prepare(c, polygons[i]) &&
-              draw_fragment(c, polygons[i]) == states[FS].u.fs.stipple);
+              draw_fragment(c, polygons[i]) == states[FS].u.fs.stipple[0].fragment);
     for (unsigned i = 0; i < ARRAY_SIZE(others); i++)
         CHECK(stipple_prepare(c, others[i]) && draw_fragment(c, others[i]) == backend);
     CHECK(creates == 1 && maps == 1);
@@ -557,20 +625,20 @@ static void draws(void)
     /* another program: its own variant on its own free unit, the texture is shared */
     bind_fragment(program(0x1, NOTHING));
     CHECK(stipple_prepare(c, MESA_PRIM_QUADS) && maps == 6 && creates == 1);
-    CHECK(states[FS].u.fs.stipple && states[FS].u.fs.stipple_unit == 1 &&
-          poulsback_fragment_samplers(states[FS].u.fs.stipple) == 0x3);
+    CHECK(states[FS].u.fs.stipple[0].fragment && states[FS].u.fs.stipple_unit == 1 &&
+          poulsback_fragment_samplers(states[FS].u.fs.stipple[0].fragment) == 0x3);
     check_texture(c, bars);
     bind_fragment(program(0x2, NOTHING));
     CHECK(stipple_prepare(c, MESA_PRIM_QUADS) && maps == 6);
-    CHECK(states[FS].u.fs.stipple && states[FS].u.fs.stipple_unit == 0 &&
-          poulsback_fragment_samplers(states[FS].u.fs.stipple) == 0x3);
+    CHECK(states[FS].u.fs.stipple[0].fragment && states[FS].u.fs.stipple_unit == 0 &&
+          poulsback_fragment_samplers(states[FS].u.fs.stipple[0].fragment) == 0x3);
 
     /* no unit left: refused by name, once decided; lines and points still draw */
     bind_fragment(program(0xffff, NOTHING));
     c->refusal = NULL;
     CHECK(!stipple_prepare(c, MESA_PRIM_TRIANGLES) &&
-          !strcmp(c->refusal, "polygon stipple sampler") && !states[FS].u.fs.stipple &&
-          states[FS].u.fs.stipple_tried && maps == 6);
+          !strcmp(c->refusal, "polygon stipple sampler") && !states[FS].u.fs.stipple[0].fragment &&
+          states[FS].u.fs.stipple[0].tried && maps == 6);
     c->refusal = NULL;
     CHECK(!stipple_prepare(c, MESA_PRIM_POLYGON) && !strcmp(c->refusal, "polygon stipple sampler"));
     c->refusal = NULL;
@@ -579,19 +647,29 @@ static void draws(void)
     raster->poly_stipple_enable = 0;
     CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && !c->refusal);
     raster->poly_stipple_enable = 1;
+    raster->line_stipple_enable = 1;
+    CHECK(!stipple_prepare(c, MESA_PRIM_LINES) && !strcmp(c->refusal, "line stipple sampler") &&
+          !states[FS].u.fs.stipple[1].fragment && maps == 6);
+    raster->line_stipple_enable = 0;
     /* fifteen reads leave one */
     bind_fragment(program(0x7fff, NOTHING));
-    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && states[FS].u.fs.stipple_unit == 15);
+    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && states[FS].u.fs.stipple_unit == 15 &&
+          poulsback_fragment_samplers(states[FS].u.fs.stipple[0].fragment) == 0xffff && maps == 6);
+    /* a program that reads every unit GL reports: the pattern takes the one past them */
+    bind_fragment(program(0xff, NOTHING));
+    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && states[FS].u.fs.stipple_unit == 8 &&
+          poulsback_fragment_samplers(states[FS].u.fs.stipple[0].fragment) == 0x1ff && maps == 6);
 
     /* a program with a gradient */
     bind_fragment(program(0, GRADIENT));
-    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && states[FS].u.fs.stipple);
+    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && states[FS].u.fs.stipple[0].fragment);
 
     /* a program that the backend refuses, by name */
     bind_fragment(program(0, FINE_GRADIENT));
     c->refusal = NULL;
     CHECK(!stipple_prepare(c, MESA_PRIM_TRIANGLES) &&
-          !strcmp(c->refusal, "polygon stipple: derivatives") && !states[FS].u.fs.stipple);
+          !strcmp(c->refusal, "polygon stipple: derivatives") &&
+          !states[FS].u.fs.stipple[0].fragment);
     CHECK(stipple_prepare(c, MESA_PRIM_LINES));
 
     /* a texture that cannot be made or written: refused by name, tried again at the next draw */
@@ -616,19 +694,36 @@ static void draws(void)
     CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && !c->refusal && creates == made + 1 &&
           maps == written + 1 && c->stipple.current);
     check_texture(c, bars);
+    /* the same for a line's pattern, under its own name */
+    raster->line_stipple_enable = 1, raster->line_stipple_pattern = 0x00ff;
+    map_fails = true;
+    c->refusal = NULL;
+    CHECK(!stipple_prepare(c, MESA_PRIM_LINES) && !strcmp(c->refusal, "line stipple texture") &&
+          maps == written + 1);
+    map_fails = false;
+    pipe_resource_reference(&c->stipple.texture, NULL);
+    CHECK(destroys == 2);
+    c->stipple.current = false;
+    create_fails = true;
+    c->refusal = NULL;
+    CHECK(!stipple_prepare(c, MESA_PRIM_LINES) && !strcmp(c->refusal, "line stipple texture") &&
+          !c->stipple.texture);
+    create_fails = false;
+    raster->line_stipple_enable = 0;
+    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && maps == written + 2);
     /* a wide window's stage takes the window's row phase (gl_FragCoord is the window's), not the
      * stage's height */
     c->wide.active = true;
     c->wide.view.height = (c->fb.height & ~31u) + 64u + ((c->fb.height + 5u) & 31u);
-    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && maps == written + 2);
+    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && maps == written + 3);
     check_texels(texels, c->wide.view.height & 31u, bars);
     c->wide.active = false;
-    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && maps == written + 3);
+    CHECK(stipple_prepare(c, MESA_PRIM_TRIANGLES) && maps == written + 4);
     check_texture(c, bars);
 
     /* the pattern's texture is the context's: released with it */
     pipe_resource_reference(&c->stipple.texture, NULL);
-    CHECK(destroys == 2);
+    CHECK(destroys == 3);
     bind_fragment(NULL);
     free(c);
 }
@@ -814,9 +909,9 @@ static void through_variant(struct poulsback_context *c, enum mesa_prim mode,
 {
     c->refusal = NULL;
     CHECK(stipple_prepare(c, mode) && !c->refusal);
-    CHECK(states[FS].u.fs.stipple_tried && states[FS].u.fs.stipple &&
-          (!variant || states[FS].u.fs.stipple == variant) &&
-          draw_fragment(c, mode) == states[FS].u.fs.stipple);
+    CHECK(states[FS].u.fs.stipple[0].tried && states[FS].u.fs.stipple[0].fragment &&
+          (!variant || states[FS].u.fs.stipple[0].fragment == variant) &&
+          draw_fragment(c, mode) == states[FS].u.fs.stipple[0].fragment);
     CHECK(creates == made + 1 && maps == written + 1 && c->stipple.current);
     if (!variant) /* the texels are written once: read once, at the program's first draw */
         check_texture(c, pattern);
@@ -831,7 +926,7 @@ static void through_variant(struct poulsback_context *c, enum mesa_prim mode,
  * stipple off draws unchanged, under any depth state.
  *
  * The test catches that refusal: putting it back into stipple_prepare, before
- * the stipple_tried test,
+ * the test of stipple[lines].tried,
  *     if (c->bound[DEPTH] && c->bound[DEPTH]->u.depth.depth_enabled)
  *         return refused(c, "polygon stipple with depth");
  * fails this test at through_variant's first CHECK (the first stippled draw with depth on). */
@@ -871,7 +966,7 @@ static void with_depth(void)
                 CHECK(stipple_prepare(c, polygons[i]) && !c->refusal &&
                       draw_fragment(c, polygons[i]) == backend);
             raster->poly_stipple_enable = 1;
-            CHECK(!states[FS].u.fs.stipple_tried && creates == made && maps == written &&
+            CHECK(!states[FS].u.fs.stipple[0].tried && creates == made && maps == written &&
                   !c->stipple.texture && flushes == base);
         }
 
@@ -886,7 +981,7 @@ static void with_depth(void)
                     depth->depth_func = func;
                     depth->depth_writemask = write;
                     through_variant(c, polygons[i], variant, first, made, written);
-                    variant = states[FS].u.fs.stipple;
+                    variant = states[FS].u.fs.stipple[0].fragment;
                     CHECK(flushes == base);
                 }
         CHECK(creates == made + 1 && maps == written + 1 && c->stipple.texture == &fake_texture);
@@ -903,8 +998,9 @@ static void with_depth(void)
     for (unsigned i = 0; i < ARRAY_SIZE(polygons); i++) {
         c->refusal = NULL;
         CHECK(!stipple_prepare(c, polygons[i]) && c->refusal &&
-              !strcmp(c->refusal, "polygon stipple sampler") && !states[FS].u.fs.stipple &&
-              states[FS].u.fs.stipple_tried && maps == written + 1);
+              !strcmp(c->refusal, "polygon stipple sampler") &&
+              !states[FS].u.fs.stipple[0].fragment && states[FS].u.fs.stipple[0].tried &&
+              maps == written + 1);
     }
     c->refusal = NULL;
     CHECK(stipple_prepare(c, MESA_PRIM_LINES) && stipple_prepare(c, MESA_PRIM_POINTS) &&
@@ -921,7 +1017,7 @@ static void with_depth(void)
             depth->depth_writemask = variants == 1;
             depth->stencil[0].enabled = depth->stencil[1].enabled = variants == 2;
             through_variant(c, MESA_PRIM_TRIANGLES, variant, first, made, written);
-            variant = states[FS].u.fs.stipple;
+            variant = states[FS].u.fs.stipple[0].fragment;
             CHECK(draw_fragment(c, MESA_PRIM_QUADS) == variant);
         }
         /* depth and stencil together */
@@ -1163,6 +1259,7 @@ int main(void)
 {
     unit_choice();
     variants();
+    line_variant();
     costs();
     every_unit();
     draws();

@@ -42,10 +42,25 @@ void poulsback_vertex_shader_limit_outputs(struct poulsback_vertex_shader *, uin
 const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs);
 /* Inputs read: the highest one plus one. */
 uint32_t poulsback_vertex_shader_inputs(const struct poulsback_vertex_shader *);
-/* The inputs a flat draw takes from the provoking vertex at every corner (GL 2.1 2.14.8); 0 when a
- * colour input also feeds another output
+/* The inputs a flat draw takes from the provoking vertex at every corner (GL 2.1 2.14.8): the
+ * colour inputs that feed no other output
  * (docs/internals/mesa/draw-state.md#constants-flat-shading-and-ownership). */
 uint32_t poulsback_vertex_shader_flat_inputs(const struct poulsback_vertex_shader *);
+/* The colour inputs that feed another output too. */
+uint32_t poulsback_vertex_shader_shared_inputs(const struct poulsback_vertex_shader *);
+/* VS, made of NIR, with the shared inputs a second time after its own, in their order: the colours
+ * read these, so its flat inputs are every colour input. NULL: refused, or no memory. */
+struct poulsback_vertex_shader *
+poulsback_vertex_shader_create_split(const struct nir_shader *nir,
+                                     const struct poulsback_vertex_shader *vs);
+/* VS for a viewport narrower than the draw's, at WORDS (sgx535_vertex_nir_narrow); VS keeps it. One
+ * without room for four constants more reads WORDS as an input after VS's. NULL: no room for
+ * either, or no memory. */
+struct poulsback_vertex_shader *poulsback_vertex_shader_narrowed(struct poulsback_vertex_shader *vs,
+                                                                 const float words[4]);
+/* VS with one more input, a vec3 after its own, passed to POULSBACK_LINE_PATTERN; VS keeps it. NULL:
+ * no room, or no memory. */
+struct poulsback_vertex_shader *poulsback_vertex_shader_lined(struct poulsback_vertex_shader *vs);
 /* Bit k (k in 0..7) is set when VARYING_SLOT_TEX0 + k's .w output under
  * COMPONENTS is provably +1.0f. */
 uint8_t poulsback_vertex_shader_tex_w_one_mask(const struct poulsback_vertex_shader *,

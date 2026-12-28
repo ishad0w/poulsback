@@ -61,7 +61,7 @@ struct poulsback_resource {
     /* An invalidation could not replace busy storage: until a write does, or finds it idle,
      * unsynchronized writes are synchronized. */
     bool kept_busy;
-    uint32_t wide_depth_writes;
+    uint32_t depth_writes;
     struct poulsback_index_range ranges[POULSBACK_INDEX_RANGES];
     unsigned range_next;
     bool destroy_pending;
@@ -151,9 +151,9 @@ uint64_t poulsback_resource_serial(const struct pipe_resource *r)
 {
     return r ? ((const struct poulsback_resource *)r)->serial : 0;
 }
-uint32_t *poulsback_resource_wide_depth_writes(struct pipe_resource *r)
+uint32_t *poulsback_resource_depth_writes(struct pipe_resource *r)
 {
-    return &((struct poulsback_resource *)r)->wide_depth_writes;
+    return &((struct poulsback_resource *)r)->depth_writes;
 }
 struct poulsback_transfer {
     struct pipe_transfer base;
@@ -1533,6 +1533,7 @@ static int unmap_texture_internal(struct pipe_context *ctx, struct pipe_transfer
             free(t->staging);
         }
         if (t->base.usage & PIPE_MAP_WRITE) {
+            p_atomic_inc(&t->owner->depth_writes);
             mark_shadow_box_locked(t->owner, t->base.level, &t->base.box);
             if (t->owner->native_depth)
                 t->owner->zs_valid_mask = POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL;

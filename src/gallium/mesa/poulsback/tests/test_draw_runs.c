@@ -4368,7 +4368,16 @@ static void twin_draws(struct poulsback_context *c)
     struct poulsback_vertex_shader *const vs_was = states[VS].u.vs.gpu;
     states[VS].u.vs.gpu = (struct poulsback_vertex_shader *)&states[FS];
     CHECK(twin_call(c) == 2u);
+    /* a program made for one draw does not link with it: remembered of the one it stands for */
+    states[VS].u.vs.origin = vs_was;
+    states[FS].u.fs.twin[1].refused_vs = NULL;
+    box.link_fails = true;
+    twin_call(c);
+    CHECK(states[FS].u.fs.twin[1].refused_vs == vs_was);
+    box.link_fails = false;
+    states[VS].u.vs.origin = NULL;
     states[VS].u.vs.gpu = vs_was;
+    CHECK(twin_call(c) == 0u);
 
     /* beside the scaled reads one inside its box, and the link with all their words fails: the box
      * words alone are linked, with the scale of both coordinates */

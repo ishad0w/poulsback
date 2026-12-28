@@ -68,8 +68,10 @@ this family.
 Without a guard its epilogue is any other body's: the words follow the loops, in the pixel's own
 instance. Blends and logic ops, and the second phase of an alpha test, a discard, a written depth or
 the [stencil workaround](#stencil-workaround-stencil_pt), are drawn (measured on GMA 500 and GMA
-600). A stencil write beside a blend or a logic op that reads the target is drawn in two phases
-only: a draw that would take one, as it covers the target, is refused. Not measured: that form.
+600). A stencil write beside a blend or a logic op that reads the target needs two phases. A
+discard, an alpha test or a written depth gives them, and so does the stencil workaround where the
+draw does not cover the target. Without any of these it is refused, as the form with one phase is
+not measured.
 
 Compares and selects are admitted inside its loops and after them. They need no predicate unless the
 temporaries run short ([conditions](#conditions)); p0 never holds a test across a loop's end, and p1
@@ -449,7 +451,7 @@ with per-pixel loops the fetches also replace selects that compile, where their 
 
 The other way round, a fetched integer range keeps the floats inside it, the other members of a
 struct, in registers, as the copy holds the range as integers. A program that does not compile
-so takes the integers' selects when it compiles with them (`selects_choice`), and the floats can
+so takes the integers' selects when it compiles with them (`roomier`), and the floats can
 leave the registers.
 
 A program that does not fit its registers can still compile by a search for values to spill, a few

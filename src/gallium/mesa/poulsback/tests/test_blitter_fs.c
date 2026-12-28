@@ -8460,9 +8460,10 @@ struct vertex_run {
      * the indices the pack could not take */
     bool wild, nan;
     unsigned *invalid;
-    const uint32_t *sa; /* the draw's constant block, for its SGX535_VERTEX_TC_BIAS words */
-    bool flush;         /* a denormal MAD result becomes a zero of its sign */
-    bool fused;         /* a MAD rounds once (fmaf), not the product before the sum */
+    const uint32_t
+        *sa;    /* the draw's constant block, for its SGX535_VERTEX_TC_BIAS and NARROW words */
+    bool flush; /* a denormal MAD result becomes a zero of its sign */
+    bool fused; /* a MAD rounds once (fmaf), not the product before the sum */
 };
 static float run_source(const struct sgx535_vertex_nir_program *p, const struct vertex_run *r,
                         const float *value, const float *reg, uint32_t k,
@@ -8490,7 +8491,8 @@ static float run_source(const struct sgx535_vertex_nir_program *p, const struct 
             v = r->uniform[c->value];
         } else if (c->kind == SGX535_VERTEX_LOOP_CAP) {
             v = 1e9f;
-        } else if ((c->kind == SGX535_VERTEX_TC_BIAS || c->kind == SGX535_VERTEX_TC_SCALE) &&
+        } else if ((c->kind == SGX535_VERTEX_TC_BIAS || c->kind == SGX535_VERTEX_TC_SCALE ||
+                    c->kind == SGX535_VERTEX_NARROW) &&
                    r->sa) {
             memcpy(&v, &r->sa[s->index], sizeof(v));
         } else
@@ -12841,6 +12843,109 @@ static void slice_bands(void)
            replaced);
 }
 
+/* The program for a narrower viewport (poulsback_vertex_shader_narrowed): the position's x and y
+ * are a x + b w of the shader's own and every other output is its own, with a position that a
+ * branch writes, beside a scratch array's loops and in a shorter program; it links, and both answer
+ * for their own draws. */
+static void vertex_narrowed(void)
+{
+    static const float words[2][4] = {{1.5f, -0.25f, 0.75f, 2.0f}, {8.0f, 7.0f, 1.0f, 0.0f}};
+    static float area[256]; /* the scratch area of one instance */
+    uint8_t components[SGX535_VERTEX_INPUTS];
+    memset(components, 4, sizeof(components));
+    glsl_type_singleton_init_or_ref();
+    for (unsigned form = 0; form < 2u; form++) {
+        nir_builder b =
+            nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &vertex_options, "narrowed");
+        if (form) {
+            ralloc_free(b.shader);
+            b.shader = array_shader(true, 6);
+        } else {
+            nir_variable *in =
+                nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in");
+            nir_variable *pos =
+                nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+            nir_variable *tex =
+                nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "tex");
+            in->data.location = VERT_ATTRIB_GENERIC0;
+            pos->data.location = VARYING_SLOT_POS;
+            tex->data.location = VARYING_SLOT_TEX0;
+            nir_def *v = nir_load_var(&b, in);
+            nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, v, 0), 0.0f));
+            nir_store_var(&b, pos, nir_fmul_imm(&b, v, 3.0f), 0xf);
+            nir_push_else(&b, NULL);
+            nir_store_var(&b, pos, v, 0xf);
+            nir_pop_if(&b, NULL);
+            nir_store_var(&b, tex, nir_load_var(&b, pos), 0xf);
+        }
+        const char *refusal = NULL;
+        struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+        ralloc_free(b.shader);
+        CHECK(vs && !refusal);
+        const struct sgx535_vertex_tc tc = {VARYING_SLOT_TEX0, 4, 0};
+        const uint32_t instructions =
+            poulsback_vertex_shader_program_biased(vs, components, &tc, 1, 0, NULL, NULL)
+                ->instruction_count;
+        for (unsigned k = 0; k < 4u; k++) {
+            struct vertex_run run = {.memory = area,
+                                     .memory_dwords = ARRAY_SIZE(area),
+                                     .uniform = {0.0f, 1.0f, 0.5f, 0.25f, 1.0f, 1.0f, 0.0f},
+                                     .attribute = {k & 1u ? -0.5f : 0.5f, 0.75f, 0.125f, 2.0f}};
+            uint32_t sa[SGX535_VERTEX_CONSTANTS], mask;
+            float own[4], position[4], varying[2][SGX535_VERTEX_NIR_OUTPUTS][4];
+            const float *w = words[k / 2u];
+            struct poulsback_vertex_shader *n = poulsback_vertex_shader_narrowed(vs, w);
+            CHECK(n && n != vs && poulsback_vertex_shader_narrowed(vs, w) == n);
+            const struct poulsback_frame_gpu_program *p =
+                poulsback_vertex_shader_program_biased(n, components, &tc, 1, 0, NULL, NULL);
+            CHECK(p && p->instruction_count <= instructions + 4u);
+            const struct sgx535_vertex_nir_program *ir = program_ir(n);
+            CHECK(poulsback_vertex_shader_constants(n, run.uniform, sizeof(run.uniform), 1, sa,
+                                                    &mask) == ir->constant_count);
+            vertex_run(program_ir(vs), &run, own, varying[0]);
+            run.sa = sa;
+            vertex_run(ir, &run, position, varying[1]);
+            CHECK(position[0] == w[0] * own[0] + w[1] * own[3] &&
+                  position[1] == w[2] * own[1] + w[3] * own[3] && position[2] == own[2] &&
+                  position[3] == own[3]);
+            CHECK(!memcmp(varying[0], varying[1], ir->output_count * sizeof(varying[0][0])));
+            /* the factors as an input */
+            static struct sgx535_vertex_nir_program read;
+            memcpy(&read, program_ir(vs), sgx535_vertex_nir_bytes(program_ir(vs)));
+            const uint32_t input = read.input_count;
+            CHECK(input < 4u && sgx535_vertex_nir_narrow(&read, true) &&
+                  read.input_count == input + 1u && read.input_components[input] == 15u &&
+                  read.constant_count == program_ir(vs)->constant_count);
+            memcpy(&run.attribute[4u * input], w, sizeof(words[0]));
+            vertex_run(&read, &run, own, varying[1]);
+            CHECK(!memcmp(own, position, sizeof(own)));
+        }
+        poulsback_vertex_shader_destroy(vs);
+    }
+    /* a shader with a shorter program: the draw takes that one, for the narrower viewport too */
+    const char *refusal = NULL;
+    nir_shader *shader = condition_shader(4, 16, 0, CONDITION_PLAIN);
+    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(shader, &refusal);
+    ralloc_free(shader);
+    CHECK(vs && vs->shorter);
+    /* and with the shader's limit of a vertex's size */
+    poulsback_vertex_shader_limit_outputs(vs, 44);
+    struct poulsback_vertex_shader *n = poulsback_vertex_shader_narrowed(vs, words[0]);
+    CHECK(n->outputs == 44u);
+    CHECK(n && poulsback_vertex_shader_program_biased(n, components, NULL, 0, 0, NULL, NULL) &&
+          n->use_shorter);
+    unsigned found = 0;
+    for (uint32_t k = 0; k < program_ir(n)->constant_count; k++)
+        found += program_ir(n)->constant[k].kind == SGX535_VERTEX_NARROW;
+    CHECK(found == 4 && program_ir(n)->count == vs->shorter->count + 4u);
+    /* a program at its instruction limit has room for neither form */
+    static struct sgx535_vertex_nir_program full;
+    memcpy(&full, &vs->ir, sgx535_vertex_nir_bytes(&vs->ir));
+    full.count = SGX535_VERTEX_MAX_INSTRUCTIONS - 3u;
+    CHECK(!sgx535_vertex_nir_narrow(&full, false) && !sgx535_vertex_nir_narrow(&full, true));
+    poulsback_vertex_shader_destroy(vs);
+    glsl_type_singleton_decref();
+}
 int main(void)
 {
     slice_fragment_builders();
@@ -13002,6 +13107,7 @@ int main(void)
     local_constant_clamp();
     vertex_array_scratch();
     vertex_matrix_scratch();
+    vertex_narrowed();
     vertex_array_link();
     vertex_array_kinds();
     vertex_shorter_link();
