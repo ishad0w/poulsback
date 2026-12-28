@@ -1079,7 +1079,8 @@ The reference Xorg development package supplies Xorg 21.1.7 headers. The reposit
 and [graphics](../../src/gallium/graphics.lock.json) archives and the
 [Meson, formatter and ShellCheck tools](../../tools/check-tools.lock.json).
 
-Install `clang` to run the alternate-compiler test cases.
+Install `clang` to run the alternate-compiler test cases, and `valgrind` to count the
+[price of a plain draw](tests.md#price-of-a-plain-draw).
 
 Fetch the locked inputs once, as above:
 

@@ -1066,7 +1066,7 @@ int main(int argc, char **argv)
     if (stream) {
         /* The uploader only creates and maps UNSYNCHRONIZED, so nothing else
          * reports completion: a buffer whose job is done must not outlive the
-         * next creation, or a stream ends at the BO budget (256 MiB is 8 of these). */
+         * next creation, or a stream ends at the BO budget (320 MiB is 10 of these). */
         for (unsigned i = 0; i < 16; i++) {
             raw_upload(&ctx, owned_r, false, false);
             CHECK(large_live == 1 && large_frees == i);

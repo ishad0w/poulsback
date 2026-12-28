@@ -28,7 +28,7 @@ test('poulsback-loader-refusal', poulsback_loader_test, suite : 'poulsback')
 # The rest build with Mesa's build-tests option (make test, make check, CI).
 if with_tests
   poulsback_private_mip_test = executable(
-    'poulsback-private-mip', 'test_private_mip.c',
+    'poulsback-private-mip', ['test_private_mip.c', 'sgx535_use_sim.c'],
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     link_with : [libpoulsback, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
@@ -467,6 +467,16 @@ if with_tests
   )
   test('poulsback-row-uploads', poulsback_row_uploads_test, suite : 'poulsback')
 
+  # A GL context as above: uploads that Mesa converts, into mip chains and a volume.
+  poulsback_texture_uploads_test = executable(
+    'poulsback-texture-uploads', ['test_texture_uploads.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-texture-uploads', poulsback_texture_uploads_test, suite : 'poulsback')
+
   # A GL context as above: the rows of flat draws whose colours are computed from the position.
   poulsback_flat_colours_test = executable(
     'poulsback-flat-colours', ['test_flat_colours.c', 'test_captable_kernel.c'],
@@ -578,6 +588,17 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-client-arrays', poulsback_client_arrays_test, suite : 'poulsback')
+
+  # Plain draws through a GL context as above; tools/draw_price.py counts their instructions.
+  poulsback_draw_price_test = executable(
+    'poulsback-draw-price', ['test_draw_price.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-draw-price', poulsback_draw_price_test, suite : 'poulsback')
 
   # glBitmap through a GL context on the published screen (patches/bitmap-hold.patch and
   # patches/bitmap-no-memory.patch).

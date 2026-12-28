@@ -48,16 +48,23 @@ uint32_t sgx535_texture_rebase(const struct sgx535_texture_layout *layout,
                                const struct sgx535_texture_sampler *sampler,
                                const struct sgx535_texture_view *view);
 
-/* *WORD0 for a read at an explicit LOD of words moved by REBASE levels. The unit takes
- * max(LOD + bias, 0) from the words' first level. An implicit LOD is less by REBASE, as that level
- * is smaller, but an explicit one is not, so the bias is. False when the field has no such bias. */
-static inline bool sgx535_texture_word0_explicit(uint32_t *word0, uint32_t rebase)
+/* *WORD0 for a read at an explicit LOD of words moved by REBASE levels, or whose bias is lower by
+ * ROWS eighths (sgx535_texture_rows_bias). The unit takes max(LOD + bias, 0) from the words' first
+ * level. An implicit LOD is less by REBASE, as that level is smaller, but an explicit one is not,
+ * so the bias is; nor does an explicit LOD count sides. False when the field has no such bias. */
+static inline bool sgx535_texture_word0_explicit(uint32_t *word0, uint32_t rebase, uint32_t rows)
 {
-    if ((*word0 >> 21 & 63u) < 8u * rebase)
+    const uint32_t bias = (*word0 >> 21 & 63u) + rows;
+    if (bias < 8u * rebase || bias - 8u * rebase > 63u)
         return false;
-    *word0 -= rebase << 24; /* eighths from bit 21 */
+    *word0 = (*word0 & ~(UINT32_C(63) << 21)) | (bias - 8u * rebase) << 21;
     return true;
 }
+
+/* Lowers the LOD bias of WORDS, which name one level in rows under two filters, so that the unit
+ * changes from one to the other near GL's LOD of 0, and returns by how many eighths; 0 for any
+ * other words (docs/internals/mesa/resources.md#two-filters-over-rows). */
+uint32_t sgx535_texture_rows_bias(uint32_t words[3]);
 
 /* DOUTT0-2 for a texture whose storage starts at ADDRESS (its GPU byte address, 4-byte aligned).
  * The 1x1 last level of a U8 chain whose largest side is its own (2D: not square) has the words of

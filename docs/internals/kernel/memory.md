@@ -154,13 +154,24 @@ measured ([isolation between clients](../../using/limits.md#pds-programs-are-not
 
 ### Backing budget
 
-The live backing budget is the smaller of 256 MiB and a third of the RAM the kernel
+The live backing budget is the smaller of 320 MiB and a third of the RAM the kernel
 manages (`totalram_pages()`):
 
 | Machine | Budget |
 | --- | --- |
-| 1 GiB (MemTotal about 988 MiB) | 256 MiB, which holds from 768 MiB up |
+| 1 GiB (MemTotal about 988 MiB) | 320 MiB, which holds from 960 MiB up |
 | 512 MiB | about 165 MiB |
+
+**Why 320 MiB.** One picture of 1920x1080 takes 8 MiB, twice one of 1366x768 and more than three
+times one of 1024x600, and each window and the compositor hold several. With 256 MiB, five windows
+stacked over a 1920x1080 screen filled the budget: frames were dropped and a program ended. With
+320 MiB the same desktop ran without a refusal of the budget (measured on a device). The third of
+the RAM leaves the rest to programs, as these pages stay pinned.
+
+**One file's 2D range.** Window images live in the 2D range, which spans 256 MiB in each file. A file
+maps the buffers it imports there too, so a compositor or an X server can fill its range before the
+budget. Its next creation, 2D view or import then gets `-ENOSPC`. No charge was refused, so
+`bo.refusals` does not count it, and the kernel log has no line for it.
 
 It is not an all-device memory bound. These stay outside it:
 

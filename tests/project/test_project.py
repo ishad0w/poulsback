@@ -7,6 +7,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -298,6 +299,49 @@ class PublicBoundaryTests(unittest.TestCase):
                 '// SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note'
             )
         )
+
+    def test_no_patch_changes_a_file_of_ours(self):
+        def change(name, lines='-old\n+new\n', stamp=''):
+            return f'--- a/{name}{stamp}\n+++ b/{name}{stamp}\n@@ -1 +1 @@\n{lines}'
+
+        mesa, gma500 = 'src/gallium/mesa/patches/a.patch', 'kernel/linux/6.1/gma500.patch'
+        screen = 'src/gallium/mesa/poulsback/poulsback_screen.c'
+        overlay = 'src/gallium/drivers/poulsback/'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # The builders themselves say where they put our files.
+            for source in [*ROOT.glob('tools/*.py'), ROOT / 'packaging/tools/mesa.py']:
+                copy = root / source.relative_to(ROOT)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, copy)
+            for name in ('Makefile', screen, 'kernel/engine/poulsback_a.c', mesa, gma500):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text('')
+
+            def judge(patch, text):
+                (root / mesa).write_text(change('src/mesa/main/state.c'))
+                (root / gma500).write_text(change('Makefile') + change('gem.c'))
+                CHECKER.validate_patches(root)
+                (root / patch).write_text('Description: a change.\n\n' + text)
+                CHECKER.validate_patches(root)
+
+            # a removed and an added line that look like one header each
+            judge(mesa, change('src/mesa/main/a.c', f'--- a/{screen}\n+++ b/{screen}\n'))
+            for patch, text, name in (
+                (mesa, change(screen), screen),
+                (mesa, change(overlay + 'new.c'), overlay + 'new.c'),
+                (mesa, change('src/mesa/main/a.c') + change(overlay + 'uapi/a.h'), overlay),
+                (mesa, change(screen).replace(f'+++ b/{screen}', '+++ /dev/null'), screen),
+                (mesa, f'diff --git a/src/a.c b/{screen}\nrename from src/a.c\n', screen),
+                (gma500, change('gem.c') + change('poulsback_a.c'), 'poulsback_a.c'),
+                (gma500, change('msvdx_proto.h', stamp='\t2026-01-01 00:00:00'), 'msvdx_proto.h'),
+                (gma500, change('kernel/engine/poulsback_a.c'), 'kernel/engine/poulsback_a.c'),
+            ):
+                with self.subTest(patch=patch, name=name):
+                    with self.assertRaisesRegex(ValueError, f'{patch} changes {name}'):
+                        judge(patch, text)
+            with self.assertRaisesRegex(ValueError, 'names no file: ' + mesa):
+                judge(mesa, '')
 
     def test_docs_name_no_commit_hash(self):
         text = 'main `897ca1e8`\nregister `0x1d9c`, `0xdead0001`, 1600000 kHz\nAOSP `psb_video` `dfc4b4b`\n'

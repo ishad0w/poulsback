@@ -38,9 +38,9 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
-/* The backing of BOs and scenes together: 256 MiB, at most a third of the RAM (bo_budget), since
+/* The backing of BOs and scenes together: 320 MiB, at most a third of the RAM (bo_budget), since
  * the pages stay pinned. */
-#define BO_TOTAL_BYTES (256ULL << 20)
+#define BO_TOTAL_BYTES (320ULL << 20)
 /* Room for a front buffer and its replacement within the same budget. */
 #define BO_DISPLAY_BYTES (2ULL * POULSBACK_VM_SCANOUT_MAX_BYTES)
 

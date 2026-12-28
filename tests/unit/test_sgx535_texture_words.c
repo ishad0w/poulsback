@@ -456,7 +456,7 @@ static void explicit_words(void)
                             CHECK(words_of(&chain, &s, &view, w) == SGX535_TEXTURE_OK);
                             const uint32_t rebase = sgx535_texture_rebase(&layout, &s, &view);
                             CHECK(rebase == (left ? min : 0u));
-                            const bool taken = sgx535_texture_word0_explicit(&w[0], rebase);
+                            const bool taken = sgx535_texture_word0_explicit(&w[0], rebase, 0);
                             CHECK(taken == (!left || bias - 8 * (int)min >= -31));
                             CHECK((w[0] >> 10 & 3u) == 0u && (w[0] >> 12 & 3u) == (min ? 0u : 1u));
                             refused += !taken;
@@ -474,6 +474,65 @@ static void explicit_words(void)
                         }
     CHECK(read && refused);
     printf("explicit words: %u reads, %u words refused\n", read, refused);
+}
+
+/* The filter of the unit for a read at LOD of a texture in rows, whose sides it takes for the next
+ * powers of two (measured on GMA 500 and 600): the minification's above 0. */
+static uint32_t rows_filter(const uint32_t w[3], float lod)
+{
+    float most = 0.0f;
+    for (unsigned axis = 0; axis < 2; axis++) {
+        const float side = (float)((w[1] >> (axis ? 0 : 12) & 0xfffu) + 1u);
+        most = fmaxf(most, ceilf(log2f(side)) - log2f(side));
+    }
+    lod += most + ((float)(w[0] >> 21 & 63u) - 31.0f) / 8.0f;
+    return lod > 0.0f ? w[0] >> 10 & 3u : w[0] >> 12 & 3u;
+}
+
+/* One level in rows under two filters: at LOD 0, where a window is drawn at its own size, the
+ * read is NEAREST, and the filters change within an eighth of it. An explicit LOD gets the whole
+ * bias back. Equal filters and the twiddled layout keep their words. */
+static void rows_bias(void)
+{
+    static const uint16_t sides[] = {1,    2,    3,    20,   34,   60,   64,   65,   129,
+                                     256,  480,  600,  768,  800,  899,  900,  1023, 1024,
+                                     1025, 1080, 1280, 1366, 1600, 1920, 2047, 2048};
+    const unsigned count = sizeof(sides) / sizeof(sides[0]);
+    const struct sgx535_texture_view one = {0, 0, 0};
+    unsigned moved = 0, ended = 0;
+    for (unsigned i = 0; i < count * count; i++)
+        for (unsigned filters = 0; filters < 4; filters++)
+            for (int bias = -31; bias <= 31; bias += 31) {
+                struct texture t = T2D(B8G8R8A8_UNORM, sides[i / count], sides[i % count], 0);
+                struct sgx535_texture_sampler s = S(EDGE, N, N, MIP(NONE));
+                uint32_t w[3], given[3];
+                t.stride = 1;
+                s.min_filter = filters & 1u ? L : N, s.mag_filter = filters & 2u ? L : N;
+                s.lod_bias = (float)bias / 8.0f;
+                CHECK(words_of(&t, &s, &one, w) == SGX535_TEXTURE_OK);
+                memcpy(given, w, sizeof(w));
+                const uint32_t taken = sgx535_texture_rows_bias(w);
+                CHECK(taken <= 8u && (given[0] >> 21 & 63u) - (w[0] >> 21 & 63u) == taken);
+                CHECK(!((given[0] ^ w[0]) & ~(UINT32_C(63) << 21)) && given[1] == w[1] &&
+                      given[2] == w[2]);
+                if (s.min_filter == s.mag_filter)
+                    CHECK(!taken);
+                else if (!bias) {
+                    const bool pot = !(t.width & (t.width - 1u)) && !(t.height & (t.height - 1u));
+                    CHECK(rows_filter(w, 0.0f) == (pot ? s.mag_filter : N));
+                    CHECK(rows_filter(w, 0.126f) == s.min_filter &&
+                          rows_filter(w, -0.126f) == s.mag_filter);
+                    moved += taken != 0;
+                }
+                ended += bias == -31 && s.min_filter != s.mag_filter && !taken;
+                CHECK(sgx535_texture_word0_explicit(&w[0], 0, taken) && w[0] == given[0]);
+            }
+    CHECK(moved && ended);
+    const struct texture twiddled = T2D(B8G8R8A8_UNORM, 64, 64, 0);
+    const struct sgx535_texture_sampler s = S(EDGE, L, N, MIP(NONE));
+    uint32_t w[3];
+    CHECK(words_of(&twiddled, &s, &one, w) == SGX535_TEXTURE_OK && !sgx535_texture_rows_bias(w));
+    printf("two filters over rows: %u biases moved, %u at the field's end\n", moved, ended);
 }
 
 /* A 256x256 sRGB DXT1 chain under min NEAREST_MIPMAP_NEAREST, mag LINEAR
@@ -956,6 +1015,7 @@ int main(void)
     lod_bounds();
     fractional_lod_caps();
     explicit_words();
+    rows_bias();
     level0_words();
     stride_level_words();
     check_vectors(u8_cases, sizeof(u8_cases) / sizeof(u8_cases[0]));

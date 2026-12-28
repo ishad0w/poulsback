@@ -3,6 +3,8 @@
 
 #include "sgx535_texture_words.h"
 
+#include <math.h>
+
 /* DOUTT0 address modes (U 8:6, V 5:3, S 2:0). */
 enum { MODE_REPEAT = 0, MODE_FLIP = 1, MODE_CLAMP = 2 };
 
@@ -73,6 +75,32 @@ uint32_t sgx535_texture_rebase(const struct sgx535_texture_layout *layout,
 {
     const uint32_t rebase = whole_min_lod(sampler);
     return view->first_level + rebase < last_level(layout, view) ? rebase : 0u;
+}
+
+/* The levels by which SIDE is short of the next power of two. */
+static float short_of_pot(uint32_t side)
+{
+    uint32_t pot = 1u;
+    while (pot < side)
+        pot <<= 1;
+    return log2f((float)pot / (float)side);
+}
+
+uint32_t sgx535_texture_rows_bias(uint32_t words[3])
+{
+    const uint32_t min = words[0] >> 10 & 3u, mag = words[0] >> 12 & 3u,
+                   held = words[0] >> 21 & 63u;
+    if (words[1] >> 29 != (uint32_t)SGX535_TEXTYPE_STRIDE || min == mag)
+        return 0;
+    const float wide = short_of_pot((words[1] >> 12 & 0xfffu) + 1u),
+                high = short_of_pot((words[1] & 0xfffu) + 1u),
+                eighths = 8.0f * (wide > high ? wide : high);
+    /* to the side on which a read at LOD 0 is NEAREST */
+    uint32_t bias = (uint32_t)(min == SGX535_FILTER_NEAREST ? floorf(eighths) : ceilf(eighths));
+    if (bias > held)
+        bias = held;
+    words[0] -= bias << 21;
+    return bias;
 }
 
 enum sgx535_texture_status sgx535_texture_words(const struct sgx535_texture_layout *layout,

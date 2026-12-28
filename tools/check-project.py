@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""Check the documentation, device pages and public text without touching hardware."""
+"""Check the documentation, device pages, patches and public text without touching hardware."""
 
 import argparse
 from fnmatch import fnmatchcase
@@ -779,6 +779,42 @@ def validate_notices(root, declared):
     )
 
 
+# What names a file in a patch: the two header lines before its first hunk, or git's own line, which
+# a rename, a new mode and binary data have alone.
+PATCH_FILES = re.compile(
+    r'^--- ([^\t\n]+).*\n\+\+\+ ([^\t\n]+).*\n@@ |^diff --git (\S+) (\S+)$', re.M
+)
+
+
+def patched_files(text):
+    """The files a patch changes, by the names that the builds' `patch -p1` looks for."""
+    names = {name for match in PATCH_FILES.finditer(text) for name in match.groups() if name}
+    return {name.partition('/')[2] for name in names - {'/dev/null'}}
+
+
+def validate_patches(root):
+    """No patch changes a file of ours: that file is changed itself. In a patched tree ours are the
+    driver's directory in Mesa and the module's sources, which the kernel build puts beside gma500."""
+    quality = quality_module(root)
+    overlay = quality.load_tool(root, '../packaging/tools/mesa.py').OVERLAY
+    module = quality.load_tool(root, 'kernel_paths.py').shared_sources(root)
+    files = {relative: path for path, relative in project_files(root)}
+    # Another project has a Makefile and a README.md too, so a name without a directory is its own.
+    own = {name for name in files if '/' in name} | {PurePosixPath(name).name for name in module}
+    errors = []
+    for relative, path in files.items():
+        if path.suffix not in ('.patch', '.diff'):
+            continue
+        patched = patched_files(path.read_text(encoding='utf-8', errors='replace'))
+        require(patched, 'patch that names no file: ' + relative)
+        errors += [
+            f'{relative} changes {name}'
+            for name in sorted(patched)
+            if name in own or PurePosixPath(name).is_relative_to(overlay)
+        ]
+    require(not errors, 'patch of a file of ours, change the file itself: ' + ', '.join(errors))
+
+
 def check(root):
     declared, hashes = [], []
     for path, relative in project_files(root):
@@ -800,6 +836,7 @@ def check(root):
         not hashes, 'commit hash under docs/ (name a release or describe it): ' + ', '.join(hashes)
     )
     validate_notices(root, declared)
+    validate_patches(root)
     documentation_routes(root)
     tool_documentation(root)
     validate_devices(root)

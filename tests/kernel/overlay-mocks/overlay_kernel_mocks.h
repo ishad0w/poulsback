@@ -511,6 +511,8 @@ static inline void debugfs_create_file(const char *name, int mode, struct dentry
 }
 
 #define fourcc_code(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
+#define DRM_FORMAT_C8 fourcc_code('C', '8', ' ', ' ')
+#define DRM_FORMAT_RGB565 fourcc_code('R', 'G', '1', '6')
 #define DRM_FORMAT_XRGB8888 fourcc_code('X', 'R', '2', '4')
 #define DRM_FORMAT_NV12 fourcc_code('N', 'V', '1', '2')
 #define DRM_FORMAT_YUV420 fourcc_code('Y', 'U', '1', '2')
@@ -525,7 +527,7 @@ struct drm_gem_object {
 };
 struct drm_format_info {
     u32 format;
-    u8 num_planes;
+    u8 num_planes, depth;
 };
 /* gem: a typed framebuffer over a gma500 object, bound at gem_offset; refs
  * counts the references taken beyond the suite's own. */
@@ -561,6 +563,7 @@ struct drm_crtc {
     unsigned index;
     struct drm_modeset_lock mutex;
     struct drm_crtc_state *state;
+    struct drm_plane *primary;
 };
 /* A client's event names its file or carries an out-fence; the commit
  * helper's own (drm_atomic_helper_setup_commit gives one to every CRTC in a
@@ -660,6 +663,7 @@ struct drm_file {
 struct drm_plane {
     struct drm_device *dev;
     struct drm_mode_object base;
+    struct drm_modeset_lock mutex;
     struct drm_plane_state *state;
     const struct drm_plane_funcs *funcs;
     const struct drm_plane_helper_funcs *helper_private;

@@ -1834,26 +1834,34 @@ half, src2 high): which source feeds a single-half unpack is not measured.
 
 ### Fractional colour LOD
 
-This bounded form supports a fractional MIN_LOD or MAX_LOD for one class
-of colour chains.
+The unit's words hold whole levels of MIN_LOD and MAX_LOD. A 2D twiddled chain of one plane, of any
+format that the unit decodes and with it the [power-of-two
+copy](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter) of a chain in rows, has
+a fraction in USE (`fractional_lod_clamp`) where it matters:
 
-It applies to a one-plane BGRA8, R5G6B5, A1R5G5B5 or A4R4G4B4 2D
-twiddled chain (a U8X4 result) with:
+- a MIN_LOD or a MAX_LOD with a fraction under a linear mip filter;
+- a MIN_LOD under a nearest one, where the words start below the level that GL reads (3.75, or 2.75
+  with a sampler bias of -1).
 
-- linear mip filtering;
-- zero sampler bias;
-- finite LOD bounds;
-- no NEAREST-min/LINEAR-mag pair;
-- a fractional effective MIN_LOD or MAX_LOD.
+The chain then has second words, of the whole view, without a bias. A read outside control flow
+computes lambda from the texture's own size, adds the shader's bias and the sampler's within the
+limit of their sum, clamps, and samples at that explicit LOD. That is 18 instructions more than the
+unit's own implicit read of a coordinate made in USE and 20 more than one of an iterated coordinate,
+5 more with a sampler bias or one of the read. A read at an explicit LOD takes 3 more, 8 with a
+sampler bias, and 2 more again where its coordinate is made in USE.
 
-Such a chain supplies both its original descriptor and an unclamped
-full-view descriptor. Straight-line implicit and explicit reads compute
-and clamp the view-relative LOD in USE, then use the existing
-explicit-LOD sample. Biased reads, control-flow reads, unsupported forms
-and compiler resource fallback retain the original path. This bounded
-form does not claim fractional clamp support for other forms.
+The first words stay for the reads that have no such form:
 
-Outside it the view starts at a whole level (`words_min_lod`):
+- all of a sampler that the program also reads inside control flow, the reads outside it too, since
+  a gradient made there does not serve the clamp;
+- all of a program that has no registers or constants left for it;
+- a NEAREST minification with a LINEAR magnification filter;
+- a wrap, a filter or a decode that USE makes;
+- a chain in rows without a copy, a nearest read's
+  [container](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter), whose lambda
+  is USE's already, RGBA16F, a cube and a volume.
+
+They start at a whole level (`words_min_lod`):
 
 - Under `NEAREST_MIPMAP_*` that is the level that GL reads at MIN_LOD, the
   nearest one, a half rounded down (0.5: level 0; 0.75 and 1.5: level 1).
@@ -1863,11 +1871,12 @@ Outside it the view starts at a whole level (`words_min_lod`):
   ([`padded_min`](#the-level-of-a-power-of-two-cube)).
 - Under linear mip filtering, where GL blends two levels, it is MIN_LOD's whole
   part.
-- Where MIN_LOD lies between 0.5 and 1 and nothing holds it, a LINEAR
-  magnification filter beside NEAREST stays in the words: level 0's nearest texel
-  is GL's at no LOD, and its blend is nearer to the one of levels 0 and 1.
-- A fractional MAX_LOD under linear mip filtering still floors: on the other
-  formats (U8, U88, DXT, F16), on a cube and on a volume.
+- Where MIN_LOD lies between 0.5 and 1 and nothing in the words holds it, a LINEAR
+  magnification filter beside NEAREST stays in them, though GL magnifies
+  nothing there. Beside GL's blend of levels 0 and 1, level 0 filtered is nearer
+  than its nearest texel on noise, about as near on hard edges, and further off
+  on a smooth ramp.
+- A fractional MAX_LOD under linear mip filtering is its whole part.
 - Under `NEAREST_MIPMAP_*` the view ends at the level GL's nearest rule
   reaches for MAX_LOD (1.5: level 1; 1.6: level 2).
 
@@ -1970,7 +1979,9 @@ its words name, and MIN_LOD, as a whole level m, moves that first level. An impl
 LOD is then less by m, since the first level is smaller. An explicit one is
 not: such a read has state words of its own (`SGX535_FS_TEXTURE_EXPLICIT`),
 whose bias the draw lowers by m, so that the level is
-max(LOD + bias, m). A unit read in both ways takes both triples. The words have
+max(LOD + bias, m). For one level in rows under two filters the draw gives back
+what it took off the bias for implicit LODs
+([two filters over rows](../mesa/resources.md#two-filters-over-rows)). A unit read in both ways takes both triples. The words have
 no bias below -3.875: a draw that needs one is refused, unless m leaves one
 level, which every LOD reads.
 

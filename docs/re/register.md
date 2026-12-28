@@ -177,7 +177,7 @@ and device.
 | <a id="hw-ovl-001"></a>HW-OVL-001 | Overlay image load and acknowledgement | B | [Display](../hardware/display.md#overlay-latching) |
 | <a id="hw-ovl-002"></a>HW-OVL-002 | Project overlay image and pixel layout | B | [Display](../hardware/display.md#overlay-image) |
 | <a id="hw-ovl-003"></a>HW-OVL-003 | Overlay admission bounds | B | [Display](../hardware/display.md#overlay-image) |
-| <a id="hw-ovl-004"></a>HW-OVL-004 | Overlay keying and disabled fetch | B | [Display](../hardware/display.md#overlay-colour-and-keying) |
+| <a id="hw-ovl-004"></a>HW-OVL-004 | Overlay keying and disabled fetch | B, T | [Display](../hardware/display.md#overlay-colour-and-keying) |
 | <a id="hw-ovl-005"></a>HW-OVL-005 | Overlay matrix and range | T | [Display](../hardware/display.md#overlay-colour-and-keying) |
 | <a id="hw-ovl-006"></a>HW-OVL-006 | RGB overlay on Poulsbo and the Q550/C | T | [Display](../hardware/display.md#overlay-colour-and-keying) |
 | <a id="hw-ovl-007"></a>HW-OVL-007 | Poulsbo FIFO split and display priority | B | [Display](../hardware/display.md#poulsbo-display-fifo) |

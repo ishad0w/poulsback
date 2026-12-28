@@ -85,7 +85,11 @@ Run these checks from the repository root.
 The project checker validates source-tree links and anchors, README reachability, MAP and tool
 coverage, device pages, stale names and the `GPL-2.0-only` list of `NOTICES.md` against the SPDX
 lines. It also refuses commit hashes under `docs/`, a developer's home path, private keys and
-credentials in any text file, and symlinks other than `CLAUDE.md`:
+credentials in any text file, and symlinks other than `CLAUDE.md`.
+
+A patch changes only what another project wrote; a file of ours is changed itself. The checker
+refuses a patch that names a file of this repository, a path in the driver's directory of the Mesa
+tree, or a module source that the kernel build puts beside gma500:
 
 ```sh
 python3 -I -B tools/check-project.py check
@@ -1038,7 +1042,8 @@ The Gallium driver's host fixtures live in the overlay's
 2. configures it with the product's options and Mesa's `build-tests` option;
 3. builds every fixture;
 4. runs the meson test suites `poulsback` and `captable` (the
-   [capability table](#capability-table)).
+   [capability table](#capability-table));
+5. counts the [price of a plain draw](#price-of-a-plain-draw).
 
 The configured tree is kept in `BUILD_DIR/gallium/`, keyed by the locked inputs, the Mesa patch
 series and the build options, so a later run rebuilds only what changed; `make check`'s quality gates link from the same
@@ -1072,6 +1077,7 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_captable.c](../../src/gallium/mesa/poulsback/tests/test_captable.c) | The [capability table](#capability-table): every advertised claim's legal uses, generated from the published screen; with [test_captable_kernel.c](../../src/gallium/mesa/poulsback/tests/test_captable_kernel.c), the UAPI it grants |
 | [test_disk_cache.c](../../src/gallium/mesa/poulsback/tests/test_disk_cache.c) | The [program cache](../internals/mesa/index.md#program-cache) through real GL contexts over the modelled kernel, one process per run: the key's inputs, no cache without a build id, programs alike without the cache, cold and warm, damaged files and their replacement, a directory that cannot be written, a setuid process, sources another stage, API or context of the share group refuses, program binaries, and an application's own cache in its place, several processes and threads at once |
 | [test_client_arrays.c](../../src/gallium/mesa/poulsback/tests/test_client_arrays.c) | Indexed draws from client vertex arrays through a real GL context over the modelled kernel: Mesa scans no indices for a draw the driver takes, hands on a wrong application range as valid, and still scans for feedback; without a program, generic attribute 0 comes from the client's memory or its buffer |
+| [test_draw_price.c](../../src/gallium/mesa/poulsback/tests/test_draw_price.c) | Plain draws through a real GL context over the modelled kernel, each kind the hardware draws it should be and none skipped; under callgrind, what a draw costs ([price of a plain draw](#price-of-a-plain-draw)) |
 | [test_bitmaps.c](../../src/gallium/mesa/poulsback/tests/test_bitmaps.c) | `glBitmap` through a real GL context over the modelled kernel: held bitmaps are drawn with the texture, fog colour and uniform of their time whatever changes before the next draw, share a draw when nothing they read changes and come before a larger one, and a texture or map without memory is `GL_OUT_OF_MEMORY` |
 | [test_texture_units.c](../../src/gallium/mesa/poulsback/tests/test_texture_units.c) | Fixed-function draws after a change of state, through real GL contexts over the modelled kernel: a context that lives through a list of changes hands the driver the shaders, samplers and views, or returns the feedback, that a new context with the same state does. The list is random (textures of every base format and target, complete or not, sampler objects, texture environments, coordinate generation and matrices, lighting, fog, points, draw buffers, render mode, vertex arrays, shaders, the texture and lighting attribute stacks, a share group) and ends with a sweep over single changes. Not reached: `glPopAttrib` of other groups; ARB vertex programs, geometry, tessellation and ATI fragment shaders; `GL_EYE_RADIAL_NV`; constant and quadratic attenuation; shininess set between `glBegin` and `glEnd` or in a display list; the parameter of `glColorMaterial`; the environment modes and sources of `GL_NV_texture_env_combine4` and `GL_ATI_texture_env_combine3`; red and RG textures; generation of Q; switching other arrays than the colours; units and lights above the second; `GL_SELECT`; OpenGL ES 1. A result that is wrong in both contexts alike passes |
 | [test_program_reload.c](../../src/gallium/mesa/poulsback/tests/test_program_reload.c) | One ARB vertex program object loaded once, twice and three times through a real GL context over the modelled kernel, then deleted, left to the context's end or asked for a raster position, which must be the last program's; a GLSL program that asks for transform feedback, which the driver does not have: its shader is freed, nothing of it is drawn and the next read answers `GL_OUT_OF_MEMORY`; GL and GLES 2 report eight textures for a fragment program and link and draw one with sixteen, not with seventeen; each case in a process of its own ([arb-program-reload.patch, linked-samplers.patch](building.md#mesa)) |
@@ -1082,8 +1088,9 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_vertex_elements.c](../../src/gallium/mesa/poulsback/tests/test_vertex_elements.c) | The raw-input planner with fake buffer and uploader ownership: the storage it marks busy, unmap before acquire, byte extents and rollback |
 | [test_vertex_upload.c](../../src/gallium/mesa/poulsback/tests/test_vertex_upload.c) | The uploader joined with the canonical resource, the slab, reservation accounting and frame discard on fake BOs, a direct index list's bytes, whose later write takes other storage, buffers invalidated idle, busy, mapped and without memory, a buffer copy beside another thread's transfer, and one count per metered upload; five cases by argument |
 | [test_row_uploads.c](../../src/gallium/mesa/poulsback/tests/test_row_uploads.c) | A draw's rows leave the buffer of Mesa's stream uploader where it is, through a real GL context over the modelled kernel: open calls drawn by a constant attribute, by other state, a clear or the frame's end, a call drawn at once, and rows larger than the rows' own uploader keeps, granted a buffer or refused one |
+| [test_texture_uploads.c](../../src/gallium/mesa/poulsback/tests/test_texture_uploads.c) | Uploads that Mesa converts, through a real GL context over the modelled kernel, from memory and from a pixel buffer: a 1D or 2D mip chain with a side not a power of two keeps its POT shadow or container, with the bytes of a chain written in its own layout, also after a part of a level is loaded again, and its draw is not skipped; floats into a volume's box, the texels around it kept; L8 and I8 read as BGRA; no blit, slice or job for any of them |
 | [test_face_pair.c](../../src/gallium/mesa/poulsback/tests/test_face_pair.c) | Triangle draws with different polygon modes on a real context over the capability table's kernel: with an offset, stencil, either front face, bottom-up, points and lines of any size, on each primitive, each half of the pair has the cull and ISP words of a draw of its face alone, and a loop's new bound that only one face's budget would hold has its variant at once; where no band or slice makes a pair smaller, the fragment loops of both faces and the vertex loops of a whole polygon end at the most that one operation may take |
-| [test_gl_context.h](../../src/gallium/mesa/poulsback/tests/test_gl_context.h) | A current GL context of the locked Mesa and a texture framebuffer, for the fixtures that drive the driver through GL; included by `test_bitmaps.c`, `test_disk_cache.c`, `test_es2.c`, `test_flat_colours.c`, `test_front_and_back.c`, `test_line_stipple.c`, `test_lit.c`, `test_program_reload.c`, `test_row_uploads.c`, `test_uniform_variants.c` and `test_viewport_range.c` |
+| [test_gl_context.h](../../src/gallium/mesa/poulsback/tests/test_gl_context.h) | A current GL context of the locked Mesa and a texture framebuffer, for the fixtures that drive the driver through GL; included by `test_bitmaps.c`, `test_disk_cache.c`, `test_draw_price.c`, `test_es2.c`, `test_flat_colours.c`, `test_front_and_back.c`, `test_line_stipple.c`, `test_lit.c`, `test_program_reload.c`, `test_row_uploads.c`, `test_texture_uploads.c`, `test_uniform_variants.c` and `test_viewport_range.c` |
 | [test_front_and_back.c](../../src/gallium/mesa/poulsback/tests/test_front_and_back.c) | `glDrawBuffer(GL_FRONT_AND_BACK)` and `GL_NONE` on a window, through a real GL context over the modelled kernel: which colour and depth each of the two draws has, what the copy of the depth holds, when it is made again, and what is skipped |
 | [test_viewport_range.c](../../src/gallium/mesa/poulsback/tests/test_viewport_range.c) | Viewports that reach past the pixels at which the hardware holds a vertex, through a real GL context over the modelled kernel: the viewport words and the vertex constants of the draw put every point where GL does and the clip band ends at the range |
 | [test_line_stipple.c](../../src/gallium/mesa/poulsback/tests/test_line_stipple.c) | `GL_LINE_STIPPLE` through a real GL context over the modelled kernel: the place in the pattern that the drawn list gives every fragment of every line against GL's count over the diamonds that the line leaves, in strips, loops, separate lines, several `glBegin` pairs and the sub-draws of one call, for five factors, thin and wide, with ends at every quarter of a pixel in all directions and between two sixteenths, cut at every side of the view volume and at a perspective's near plane, in a framebuffer, a window, a wide window and a viewport past the vertex range, with flat colours and either provoking vertex; indices of 8, 16 and 32 bits, base vertices, a false index range and an odd number of vertices; the application's bytes in the list; one changed program for all draws; the texture between a line's and a polygon's pattern and between two lines'; what is skipped, by name, without a buffer left behind |
@@ -1129,6 +1136,8 @@ A NIR/model comparison has host scope, separate from device execution or API con
 - a texture whose copy found no memory, read without it for the frame and asked for again in the
   next;
 - kept texture words that answer only for their own key;
+- the level of a chain in rows that the LOD clamps hold a read inside control flow at: the backend's
+  program for the captured form, run on the USE model with the constants of the capture;
 - an import with wider rows refused as a render target before a frame opens, and one over 2048 drawn
   through its stage;
 - a container held for every operation of a call;
@@ -1224,6 +1233,43 @@ Two rules hold for it:
 The [Mesa package build](building.md#mesa) runs two of them with `build-tests` off
 (`poulsback-glvnd-patch` and `poulsback-loader-refusal`, declared outside its `with_tests` block);
 Alpine's, without libglvnd, runs only the second.
+
+#### Price of a plain draw
+
+A test for a rare feature that runs in every draw slows every program down, and no picture shows it.
+So `make check-gallium` ends with a count: [draw_price.py](../../tools/draw_price.py) runs
+`poulsback-draw-price` under valgrind's callgrind and compares the instructions of a draw with the
+numbers in [draw-price.txt](../../src/gallium/mesa/poulsback/tests/draw-price.txt).
+
+| Kind | A draw of it |
+| --- | --- |
+| `plain` | a triangle by an element buffer, nothing changed since the last |
+| `joined` | a strip from a vertex buffer, nothing changed: the driver collects the calls |
+| `texture` | a triangle from a buffer under another texture |
+| `uniform` | a triangle from a buffer by a GLSL program with another matrix and colour |
+| `begin` | a `glBegin` strip under another texture, as Quake draws |
+| `arrays` | client arrays under another texture, blend, depth and unit state, as id Tech 3 draws |
+
+Mesa's instructions count, and the driver's, and the fixture's few around them. The C library's do
+not: its copies take more or fewer by where the memory lies. So a test that leaves its work to
+`memcmp` shows only by the call. The same source gives the same number in every run and every build
+folder.
+
+A number that is off by more than 50 in either direction fails:
+
+- **It rose.** Look for a test that every draw now runs, and let it ask one flag that the feature's
+  own state sets. If every draw needs the cost, write the new number into `draw-price.txt` in the same
+  commit and say in its message what the draws get for it.
+- **It fell.** Write the new number down in the same commit. Otherwise the next rise would hide below
+  the old one.
+
+The report names the line to write. `callgrind_annotate BUILD_DIR/gallium/KEY/draw-price/KIND` lists
+the functions of a count; compare it with one of the commit before.
+
+The numbers hold for the build that `make check-gallium` makes (assertions on) and for the GCC version
+in the file, that of the [check image](#checks-on-github). They are no measure of a release's speed.
+With another GCC, or without valgrind and its headers, the step says `not counted` and passes; in the
+check image, which sets `DRAW_PRICE=required`, it fails.
 
 ### Capability table
 

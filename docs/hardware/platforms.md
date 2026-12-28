@@ -257,7 +257,11 @@ Trail's split and watermarks ([HW-GMA600-015](../re/register.md#hw-gma600-015)) 
 
 <a id="hw-tnc-008"></a>**HW-TNC-008, the SDVO control bus.** The driver sets up device 3's GMBUS (pin
 pair 5, 100 kHz) without GPIO adapters, bit-bang fallback or client probing; the ports share
-the one controller, so one transfer runs at a time, and a message has at most 256 bytes. The SDVO
+the one controller, so one transfer runs at a time, and a message has at most 256 bytes. The eight
+ports are Linux's I2C buses 32 to 39, the DDC proxy of the SDVO output is bus 40 and the LVDS panel's DDC
+(HW-TNC-002) bus 41. The driver of the I2C controller in the EG20T companion chip (`i2c_eg20t`) takes bus
+0 or fails, and this driver loads before it, from the initramfs; so it leaves the low numbers free. On
+the other GPUs its buses take the first free numbers. The SDVO
 output (HW-TNC-009) takes the receiver's address from the VBT's entry for this port. Without one it
 takes `0x70`, or `0x72` when the VBT gives `0x70` to the other port. When no receiver answers there, the
 driver logs that the output did not start.
@@ -366,7 +370,8 @@ greys, so the ends of the range are not measured. With a colour key the overlay 
 XRGB8888 primary has the key. A 1920x1080 clip in BT.601 played at 30 frames per second for 30 seconds
 without a picture left out, a missed load or a FIFO underrun. Beside a 3D program, which kept 48 of its
 50 frames per second, it left out no picture either. Through Xv, a 480p clip enlarged to 1908x1080 played
-without a picture left out, too. Not tried: pipe A, and the key over C8 or RGB565.
+without a picture left out, too. The key over C8 and RGB565 is
+measured too ([keying](display.md#overlay-colour-and-keying)). Not tried: pipe A.
 
 Not yet known: whether a driver-owned GTT root sticks and how a panel takes the LVDS words. A panel
 without EDID, VBT or GCT mode needs an EDID file named on the kernel command line, and the LPC bridge's

@@ -140,12 +140,14 @@ enum poulsback_overlay_refusal poulsback_overlay_check(const struct poulsback_ov
 						       u32 mode_width, u32 mode_height,
 						       u32 clock_khz);
 /* The image of a checked frame; the coefficient tables stay as they are. Both buffer pointer sets
- * are equal and buffer1 selects the active one. With key_on the overlay shows only where the
- * primary's pixels equal key_rgb, else it covers its window. */
+ * are equal and buffer1 selects the active one. The overlay covers its window until
+ * poulsback_overlay_set_key. */
 void poulsback_overlay_build(struct poulsback_overlay_image *, enum poulsback_overlay_chip,
 			     const struct poulsback_overlay_source *,
-			     const struct poulsback_overlay_dest *, bool key_on, u32 key_rgb,
-			     bool buffer1);
+			     const struct poulsback_overlay_dest *, bool buffer1);
+/* On a built image: the overlay shows only where the primary, of this colour depth (8, 15, 16, else
+ * 24), has the pixel value. */
+void poulsback_overlay_set_key(struct poulsback_overlay_image *, u32 pixel, u32 depth);
 /* After poulsback_overlay_build, whose scales it reads. False if a coefficient does not fit its
  * encoding. */
 bool poulsback_overlay_build_coefficients(struct poulsback_overlay_image *,

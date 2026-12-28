@@ -1356,19 +1356,6 @@ static bool plain_copy(const struct pipe_blit_info *b)
     return f && f->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
            !(b->mask & ~(0u | PIPE_MASK_RGBA)) && util_format_colormask_full(f, b->mask);
 }
-/* A blit from a staging source, which the CPU writes: into a volume, where the GPU's slice route
- * would rewrite the whole mip once per layer, and into a mip chain with a side not a power of two,
- * whose shadow the CPU makes from the levels. Mesa's own uploads map the texture and make no such
- * blit (texture_transfer_modes). */
-static bool cpu_upload(const struct pipe_blit_info *b)
-{
-    const struct pipe_resource *d = b->dst.resource, *s = b->src.resource;
-    return d && s && s->usage == PIPE_USAGE_STAGING &&
-           (d->target == PIPE_TEXTURE_3D ||
-            ((d->target == PIPE_TEXTURE_1D || d->target == PIPE_TEXTURE_2D) && d->last_level &&
-             (!util_is_power_of_two_nonzero(d->width0) ||
-              !util_is_power_of_two_nonzero(d->height0))));
-}
 static bool image_copy(const struct pipe_blit_info *b)
 {
     return plain_copy(b) && !b->dst.level && !b->src.level &&
@@ -2278,12 +2265,6 @@ static bool blitter_reaches(const struct poulsback_context *c, const struct pipe
      * it */
     if (b->src.resource && (b->src.resource->width0 > 2048 || b->src.resource->height0 > 2048))
         return false;
-    /* An R8 or R8G8 view of texels stored otherwise (of an L8 or I8 texture; Mesa's own reads map
-     * those) has no sampler form: its draw would be skipped, so the CPU copies it (cpu_view reads
-     * L8 and I8 as R8). */
-    if (b->src.resource && b->src.format != b->src.resource->format &&
-        (b->src.format == PIPE_FORMAT_R8_UNORM || b->src.format == PIPE_FORMAT_R8G8_UNORM))
-        return false;
     if (!(b->mask & PIPE_MASK_RGBA))
         return true;
     if (!(r->bind & PIPE_BIND_RENDER_TARGET) || !poulsback_surface_form(&surface))
@@ -2310,8 +2291,7 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
     int e;
     if (c->error)
         return;
-    const bool upload = info && cpu_upload(info);
-    if (info && info->dst.resource && !upload)
+    if (info && info->dst.resource)
         poulsback_resource_shadow_disqualify(info->dst.resource);
     if (info && (!pending_used(c, info->src.resource) || !pending_used(c, info->dst.resource)))
         return;
@@ -2329,7 +2309,7 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
     if (info && info->dst.resource && info->src.resource &&
         (!poulsback_resource_texture(info->dst.resource, NULL) ||
          !poulsback_resource_texture(info->src.resource, NULL))) {
-        if (!((plain_copy(info) || upload) && cpu_copy(p, info)))
+        if (!(plain_copy(info) && cpu_copy(p, info)))
             blit_other(c, info, "a blit of a texture neither util_blitter nor the CPU takes");
         return;
     }

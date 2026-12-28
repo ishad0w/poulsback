@@ -276,11 +276,12 @@ class KernelPatch(unittest.TestCase):
                 self.assertIn("bus->adapter.class = bus->hw_only ? 0 : I2C_CLASS_DDC;", gmbus)
             # A longer message would run into the command's other bits.
             self.assertIn("\t.max_read_len = 256,\n\t.max_write_len = 256,\n", gmbus)
-            self.assertLess(
-                gmbus.index(
-                    "\t\tif (bus->hw_only)\n\t\t\tbus->adapter.quirks = &tnc_gmbus_quirks;"
-                ),
-                gmbus.index("i2c_add_adapter(&bus->adapter)"),
+            self.assertIn(
+                "\t\tif (bus->hw_only) {\n\t\t\tbus->adapter.quirks = &tnc_gmbus_quirks;\n"
+                "\t\t\tbus->adapter.nr = TNC_I2C_GMBUS + i;\n"
+                "\t\t\tret = i2c_add_numbered_adapter(&bus->adapter);\n\t\t} else {\n"
+                "\t\t\tret = i2c_add_adapter(&bus->adapter);\n",
+                gmbus,
             )
             fallback = gmbus.index("\tif (bus->hw_only) {")
             self.assertIn("return -ETIMEDOUT;", gmbus[fallback : gmbus.index("\n\t}\n", fallback)])
@@ -290,6 +291,22 @@ class KernelPatch(unittest.TestCase):
         for sdvo in self.tunnel_creek("psb_intel_sdvo.c"):
             # The proxy calls the port's transfer itself, past the I2C core's check.
             self.assertIn("\tsdvo->ddc.quirks = sdvo->i2c->quirks;\n", sdvo)
+
+    def test_tunnel_creek_leaves_bus_0_to_its_companion(self):
+        # HW-TNC-008: each bus of the driver has a number of its own there, the first free one elsewhere.
+        for header in self.tunnel_creek("psb_drv.h"):
+            numbers = dict(re.findall(r"(?m)^#define (TNC_I2C_\w+) (\d+)", header))
+            self.assertEqual(
+                numbers,
+                {"TNC_I2C_GMBUS": "32", "TNC_I2C_SDVO_DDC": "40", "TNC_I2C_LVDS_DDC": "41"},
+            )
+        for lvds in self.tunnel_creek("oaktrail_lvds_i2c.c"):
+            self.assertIn(
+                "\tif (IS_TNC(dev)) {\n\t\tchan->base.nr = TNC_I2C_LVDS_DDC;\n"
+                "\t\tret = i2c_bit_add_numbered_bus(&chan->base);\n\t} else {\n"
+                "\t\tret = i2c_bit_add_bus(&chan->base);\n",
+                lvds,
+            )
 
     def test_after_the_preamble_only_whole_file_sections_follow(self):
         # GNU patch ends a file's section at any line that is not in a hunk and skips that

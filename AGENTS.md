@@ -56,6 +56,12 @@ Read this file, then [MEMORY.md](MEMORY.md) for the working context and
   measurements behind each performance result. The reference and the bands are the
   maintainer's measurements: without them, measure before and after the change on one
   board and report both.
+- **A plain draw pays for nothing rare.** In a draw a rare feature asks one flag, which its own state
+  sets, never its whole test. `make check-gallium` counts the instructions of a few plain draws
+  against [draw-price.txt](src/gallium/mesa/poulsback/tests/draw-price.txt)
+  ([how](docs/development/tests.md#price-of-a-plain-draw)): a number there rises only for a cost that
+  every draw needs, in the commit that brings it and with the reason in its message, and follows
+  every fall.
 - **Whole-operation preparation.** Keep failure atomicity, every resource budget
   and HOLD ownership. Render prepares once per batch, never once per glyph.
 - **Hardware care.** Outside the driver's own

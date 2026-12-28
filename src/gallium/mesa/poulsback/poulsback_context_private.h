@@ -191,18 +191,20 @@ struct poulsback_texture_capture {
     uint64_t shadow_gen[POULSBACK_OPERATION_TEXTURES];
     bool no_memory; /* a form was chosen because memory for the resource's copy was refused */
 };
-/* Whether B is an NPOT one-level 2D BGRA8 or BGRX8 stride image under REPEAT and LINEAR, which a
- * draw that stays inside the texel-centre box reads without its apron copy or USE
- * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box); its size into *WIDTH and
- * *HEIGHT. */
+/* Whether B is an NPOT one-level 2D BGRA8 or BGRX8 stride image under REPEAT and LINEAR, or two
+ * filters of which the LOD clamps leave LINEAR, which a draw that stays inside the texel-centre box
+ * reads without its apron copy or USE (docs/internals/mesa/resources.md#npot-repeat-inside-the-box);
+ * its size into *WIDTH and *HEIGHT. */
 bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                    uint32_t *height);
 /* That image, or a texture in the stride layout of an 8-bit format of
  * docs/internals/mesa/resources.md#npot-textures-corrected, under CLAMP_TO_EDGE with an NPOT axis:
- * the unit filters it LINEAR on the coordinate as given. */
+ * the unit filters it LINEAR, the one that the LOD clamps leave of two in a fragment read, on the
+ * coordinate as given. */
 bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                     uint32_t *height);
-/* The one-level BGRA8 or BGRX8 image under CLAMP_TO_EDGE at any size, POT ones too. */
+/* The one-level BGRA8 or BGRX8 image under CLAMP_TO_EDGE and the same filters at any size, POT ones
+ * too. */
 bool poulsback_context_stride_bias_texture(const struct poulsback_sampler_binding *b,
                                            uint32_t *width, uint32_t *height);
 /* The kept form of B's texture when it is a container whose axes each clamp, wrap in the unit or

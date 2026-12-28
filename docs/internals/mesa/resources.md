@@ -441,6 +441,33 @@ and the screen's `texrect` cap is off, so st normalizes their coordinates.
 | CLAMP_TO_EDGE | any, different minification and magnification filters included |
 | GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | any; different ones [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters), but inside control flow. Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
 
+<a id="two-filters-over-rows"></a>
+**Two filters over rows.** GL reads an LOD of 0 or less with the magnification filter, and one up to
+0.5 where that is LINEAR beside `NEAREST_MIPMAP_*`. The texture unit changes at 0 on a twiddled
+texture. On one in rows it counts the LOD as if each side were the next power of two, so it changes
+to the minification filter too early, by the larger of the two sides' distances to it: 0.92 of a
+level at 1920 x 1080, 0.68 at 1280 x 800 (measured on GMA 500 and 600 with 60 x 34, 60 x 20 and 20 x
+60). A window drawn at its own size under min LINEAR and mag NEAREST, as sway asks for it, was
+filtered so, with up to 4/64 of its neighbours in each pixel.
+
+A fragment read's words therefore take that distance off their LOD bias
+(`sgx535_texture_rows_bias`). The bias counts in eighths of a level, so the change is not at 0 but
+within an eighth of it, and for a `NEAREST_MIPMAP_*` filter not at GL's 0.5. It is rounded to the
+side on which a read at LOD 0 is NEAREST:
+
+| Filters | Rounded | What differs from GL |
+| --- | --- | --- |
+| min LINEAR, mag NEAREST | up | a read shrunk by less than an eighth of a level (9 per cent) may be NEAREST |
+| min NEAREST, mag LINEAR | down | a read enlarged by less than that, or not at all, may be NEAREST |
+
+Without the bias almost a whole level was read with the wrong filter. LINEAR at LOD 0 would be worse
+than NEAREST, which is exact there: the unit's coordinates are not exact ([linear coordinate
+bias](#linear-coordinate-bias)). A texture that is scaled on one axis alone may change earlier or
+later, as the bias is one for both. The words hold no bias below -3.875: under a sampler's bias
+below about -2.9 only a part of the distance comes off, and at -3.875 none. A read at an explicit
+LOD counts no sides and gets the bias back. Vertex reads keep their words: what their LOD does with
+the bias is not measured.
+
 Under equal linear filters in a fragment read of a 2D (not sRGB) image:
 
 - the texture unit filters a MIRRORED_REPEAT axis after the USE fold (GL's taps
@@ -497,7 +524,8 @@ the unit does not filter.
 
 In a fragment read, an RGBA32F texture has no form, and is refused by name ("a filtered RGBA32F
 texture"), where its read may take more than one level under any other filters than nearest ones
-with NEAREST_MIPMAP_NEAREST, and as a cube or a volume under any linear filter.
+with NEAREST_MIPMAP_NEAREST, and as a cube or a volume under any linear filter. Of two filters the
+one that the [LOD clamps leave](#lod-clamps-that-leave-one-of-two-filters) counts.
 
 One level has nothing to blend with, so there its mip filter counts only where the LOD chooses
 between two filters. That holds for the border colour as well, which is USE's in every format.
@@ -534,10 +562,19 @@ two filters and more than its words hold"), as no other form reads it:
   CLAMP_TO_BORDER always;
 - twiddled 2D levels under CLAMP_TO_BORDER, where a LINEAR mip filter has a MIN_LOD or a MAX_LOD with
   a fraction, or where the words start below the level that GL reads at a MIN_LOD under
-  `NEAREST_MIPMAP_*` (`words_min_lod`: 3.75, or 2.75 with a bias of -1).
+  `NEAREST_MIPMAP_*` (`words_min_lod`: 3.75, or 2.75 with a bias of -1);
+- a 2D texture or a volume of RGBA32F, where they start below that level. A cube of it is read: USE
+  has its LOD.
+
+Under CLAMP_TO_EDGE on both axes a chain in rows without a copy is read where the clamps leave one
+level, or one and a part of the next, which is dropped. Several whole levels are refused there, as "a
+texture's image or words".
 
 USE blends the levels of a 2D BGRA8 chain in rows, not sRGB, under a LINEAR mip filter, so that
-one is read with every clamp, but not inside control flow (`chain_levels_texture`).
+one is read with every clamp. Inside control flow, where USE has no LOD, only one read of it has a
+form: under two filters and CLAMP_TO_EDGE on both axes, with a whole MIN_LOD and a MAX_LOD before the
+next level (3 and 3.5). It takes the MIN_LOD's level, without the part of the next
+(`held_level_texture`); every other one is refused as "a stride chain read form".
 
 #### Volumes and borders
 
@@ -665,8 +702,7 @@ Ordering and failure handling:
   completed slice batch.
 
 An upload into a volume does not come here: Mesa writes its texels in a map of the texture
-(`texture_transfer_modes = 0`), and a `pipe->blit` from a `PIPE_USAGE_STAGING` source, which Mesa's
-uploads do not make, takes `cpu_copy` ([CPU routes](index.md#cpu-routes)).
+([CPU routes](index.md#cpu-routes)).
 
 Other volume render formats, mipmapped volume borders, array layers and anisotropy
 above one are refused.
@@ -877,7 +913,7 @@ Refused by name ("a vertex texture read that needs USE: ..."):
 
 - the depth compare of a cube (no GLSL 1.20 shader or ARB program makes one);
 - an sRGB view the unit would filter encoded that the per-level form does not take (a cube, a
-  volume, a compressed texture, more than 12 levels, anisotropy);
+  volume, a compressed texture, more than 12 levels);
 - the fragment-only level choices (a fractional LOD clamp's words, a power-of-two cube chain rebased
   by MIN_LOD);
 - a texture copy with an apron.
@@ -979,8 +1015,8 @@ Where the unit filters, it interpolates the encoded values and decodes the resul
 ([HW-TEX-008](../../re/register.md#hw-tex-008--srgb-under-a-linear-filter)), at a direct and at a
 computed coordinate alike: GL 2.1 allows the conversion after filtering. An edge between two
 colours then reads darker than with a decode-first filter, by at most 73 of 255, between black and
-white. A padded cube's read has the same order. USE gets its filtered value in 8 bits, which leaves
-the decoded one up to about one step of 255 off.
+white. A padded cube's read has the same order. USE gets its filtered value in 8 bits, a step
+of which is up to 2.3 of 255 once decoded, near white.
 
 The reads below, the exact USE choice included, serve resources created past the claim.
 
@@ -1202,8 +1238,8 @@ at w - 1.
 #### Which units qualify
 
 A unit qualifies when its texture would take the apron copy above: a one-level NPOT BGRA8/BGRX8
-2D image, not sRGB, its rows the stride layout's, REPEAT on S and T, LINEAR filters
-(`poulsback_context_box_texture`).
+2D image, not sRGB, its rows the stride layout's, REPEAT on S and T, LINEAR filters or two filters of
+which the LOD clamps leave LINEAR (`poulsback_context_box_texture`).
 
 Such a unit is read instead as that image's stride CLAMP_TO_EDGE words, the PDS's own read with
 no USE, when the draw stays inside the box (`gpu_draw`'s `box_units`, per call of filled
@@ -1259,8 +1295,8 @@ side); power-of-two axes sample exactly.
 The driver corrects an NPOT axis on a texture the unit filters itself at level 0
 (`poulsback_context_bias_texture`). The texture qualifies when it is:
 
-- a 2D view of level 0, not sRGB, under LINEAR filters and CLAMP_TO_EDGE on S and T,
-  the plain sampler forms otherwise;
+- a 2D view of level 0, not sRGB, under LINEAR filters (or two of which the LOD clamps leave
+  LINEAR) and CLAMP_TO_EDGE on S and T, the plain sampler forms otherwise;
 - of one of these:
     - a one-level BGRA8 or BGRX8 stride image;
     - a laid-out texture in the stride layout read without a mip filter: BGRA8, BGRX8,
@@ -1270,6 +1306,8 @@ The driver corrects an NPOT axis on a texture the unit filters itself at level 0
       or a lone GR88 layer); L8, A8, I8 or L8A8, which have the layout and texel words of
       R8 and R8G8;
 - with at least one axis that is not a power of two.
+
+A vertex read whose words keep two different filters takes no bias, whatever its LOD bias.
 
 R8, R8G8, L8, A8, I8 and L8A8 read 1/64 texel low without the bias like the 8-bit BGRA channels.
 The POT vertex route below stays BGRA8 and BGRX8 only.

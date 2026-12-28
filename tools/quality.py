@@ -1476,6 +1476,8 @@ MESA_OPTIONS = [
     "-Dglx=dri", "-Degl=enabled", "-Dgbm=enabled", "-Dopengl=true", "-Dgles1=enabled",
     "-Dgles2=enabled", "-Dglvnd=enabled", "-Dglvnd-vendor-name=poulsback", "-Dllvm=disabled",
     "-Dgallium-va=disabled", "-Dbuild-tests=true", "-Dtools=glsl", "-Dwrap_mode=nofallback",
+    # Where valgrind's headers are installed (tools/draw_price.py), Mesa's allocators would call it.
+    "-Dvalgrind=disabled",
 ]  # fmt: skip
 
 
@@ -2549,16 +2551,29 @@ def gallium_fixtures(root, directory, build_dir, jobs, extra=(), link=()):
 
 
 def gallium(args):
-    """make check-gallium: the fixtures as gallium_fixtures runs them."""
+    """make check-gallium: the fixtures as gallium_fixtures runs them, then the price of a plain draw
+    (tools/draw_price.py)."""
     root = args.root.resolve()
     begin = time.monotonic()
-    _, built, tests = gallium_fixtures(
+    build, built, tests = gallium_fixtures(
         root, input_directory(root, args.inputs), (root / args.build_dir).resolve(), args.jobs
     )
     print(tests.stdout[-12000:], end="")
     print(tests.stderr[-4000:], end="", file=sys.stderr)
     print(f"gallium fixtures: {built} built, {time.monotonic() - begin:.0f} s")
-    return tests.returncode
+    if tests.returncode:
+        return tests.returncode
+    begin = time.monotonic()
+    draw_price = load_tool(root, "draw_price.py")
+    lines, held = draw_price.check(
+        root,
+        build / "src/gallium/drivers/poulsback/tests" / draw_price.TARGET,
+        build.parent / "draw-price",
+        run(["gcc", "-dumpfullversion"]).strip(),
+    )
+    print(*(f"draw price: {line}" for line in lines), sep="\n")
+    print(f"draw price: {time.monotonic() - begin:.0f} s")
+    return 0 if held else 1
 
 
 def main(argv=None):

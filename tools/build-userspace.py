@@ -668,6 +668,7 @@ def component_link_options(name):
             ["-lm"]
             if name
             in (
+                "frame-pbe",
                 "fs-backend",
                 "overlay-plane",
                 "overlay-regs",

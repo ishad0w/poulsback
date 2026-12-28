@@ -100,6 +100,10 @@ glxinfo -B
 The GPU supports OpenGL 2.1 and OpenGL ES 2.0. A game that needs OpenGL 3 or later does not run
 on it; see [limits](limits.md).
 
+OpenArena on Debian starts with its OpenGL 2 renderer, which runs a long shader program for most
+walls. If the game is slow, start it with `openarena +set cl_renderer opengl1`: the OpenGL 1
+renderer needs no shader programs. The game keeps that choice for later starts.
+
 ## The GPU was reset
 
 If an application stops drawing, or the desktop turns slow, in the middle of a session, look for a

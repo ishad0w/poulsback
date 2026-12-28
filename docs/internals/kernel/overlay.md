@@ -131,13 +131,27 @@ the display debugfs file shows `DSPCNTR` bit 31 clear on its pipe.
 
 | Property | Values | Notes |
 | --- | --- | --- |
-| `COLORKEY` | bit 24 enables the destination key, bits 23..0 the primary pixel value it matches | off, the overlay covers its whole window |
+| `COLORKEY` | bit 24 enables the destination key, bits 23..0 the primary pixel value it matches, in the format of the primary below ([colour key](#colour-key)) | off, the overlay covers its whole window |
 | `BRIGHTNESS` | signed, -128..127 | raw register field |
 | `CONTRAST` | 0..0x1FF | raw register field; 0x40 is 1.0 |
 | `SATURATION` | 0..0x3FF | raw register field; 0x80 is 1.0 |
 | `zpos` | immutable 1 | the primary planes have 0 and the cursors 2: the core wants a zpos on every plane or none |
 | `COLOR_ENCODING` | BT.601 by default, or BT.709 | BT.709 sets OCONFIG bit 5 for a YUV source (HW-OVL-005) |
 | `COLOR_RANGE` | limited range by default, or full range | full range is refused on a shown YUV image (HW-OVL-005) |
+
+#### Colour key
+
+A client gives the key as the primary's own pixel: `RRGGBB` over XRGB8888 and ARGB8888, the 16-bit
+pixel over RGB565 and XRGB1555, the index over C8. The plane compares 24 bits
+([what it compares](../../hardware/display.md#overlay-colour-and-keying)), so the driver widens a
+shorter pixel, and over a 16-bit primary the mask leaves out the low bits that the pixel does not
+have. The property reads back as it was set. Over C8 the index is right with a grey palette; with a
+coloured one the plane may compare the palette's colour, which is not measured.
+
+The check takes the format from the primary of the overlay's CRTC, in the same commit or as shown.
+A mode set checks the overlay again. A primary that gets another format without one, such as a typed
+XRGB8888 image in place of the 16 bpp console, leaves the key as it is until the overlay's next
+commit.
 
 The colour controls' defaults, brightness/contrast/saturation, depend on the chip: Poulsbo -5/0x43/0x91 as
 EMGD, Oak Trail 0/0x40/0x80 as psb_video, Tunnel Creek -19/0x4b/0x91, which stretch video levels to the full
