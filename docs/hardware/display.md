@@ -185,10 +185,10 @@ were unchanged. Range stays limited.
 
 The colour controls and the selected defaults, with hue zero:
 
-| Register | Fields | Poulsbo and Tunnel Creek default | Oak Trail default |
-| --- | --- | --- | --- |
-| OCLRC0 | Signed brightness 7:0; contrast 26:18 (unity `0x40`, max `0x1ff`) | `0x010c00fb` | `0x01000000` |
-| OCLRC1 | Saturation 9:0 (unity `0x80`, max `0x3ff`) | `0x91` | `0x80` |
+| Register | Fields | Poulsbo default | Tunnel Creek default | Oak Trail default |
+| --- | --- | --- | --- | --- |
+| OCLRC0 | Signed brightness 7:0; contrast 26:18 (unity `0x40`, max `0x1ff`) | `0x010c00fb` | `0x012c00ed` | `0x01000000` |
+| OCLRC1 | Saturation 9:0 (unity `0x80`, max `0x3ff`) | `0x91` | `0x91` | `0x80` |
 
 For XRGB8888, on Poulsbo and Oak Trail, the [project
 encoder](../../kernel/display/poulsback_overlay_regs.c) uses OCMD format `0x400`, bypasses colour

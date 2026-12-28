@@ -668,7 +668,7 @@ static void test_init(void)
     dev->plane_init_fail = false;
 }
 
-/* Tunnel Creek (HW-TNC-016): YUV formats only, Poulsbo's colours, the register page in the GTT and
+/* Tunnel Creek (HW-TNC-016): YUV formats only, its own colour defaults, the register page in the GTT and
  * freed with the session, no island cycle at the master's drop, and a stuck overlay is refused for
  * good. */
 static void test_tunnel_creek(void)
@@ -682,7 +682,9 @@ static void test_tunnel_creek(void)
     CHECK(ovl && ovl->chip == POULSBACK_OVERLAY_TUNNEL_CREEK && plane->format_count == 5);
     for (unsigned i = 0; i < plane->format_count; i++)
         CHECK(plane->formats[i] != DRM_FORMAT_XRGB8888);
-    CHECK(property("BRIGHTNESS", &v) && (s64)v == -5);
+    CHECK(property("BRIGHTNESS", &v) && (s64)v == -19);
+    CHECK(property("CONTRAST", &v) && v == 0x4b);
+    CHECK(property("SATURATION", &v) && v == 0x91);
     CHECK(commit(next_state(&fbs[0], 1, 100, 50, 640, 360)) == 0);
     mock_vblank();
     CHECK(mock_loads == 2 && !(ovl->ovadd & 0xffff) && mock_gtt_slots == 1);

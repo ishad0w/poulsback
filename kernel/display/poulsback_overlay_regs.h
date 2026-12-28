@@ -4,7 +4,7 @@
 /* The display overlay's register image (docs/internals/kernel/overlay.md, HW-OVL-001..005): the
  * 0x700 bytes one update loads at the bound pipe's vblank. Poulsbo takes EMGD's PLB overlay values,
  * Oak Trail psb_video's, Tunnel Creek Poulsbo's with its own picture addresses, fetch counts,
- * key mask and vertical tables (HW-TNC-016). No device access. */
+ * key mask, vertical tables and colour defaults (HW-TNC-016). No device access. */
 #ifndef POULSBACK_OVERLAY_REGS_H
 #define POULSBACK_OVERLAY_REGS_H
 
@@ -120,7 +120,7 @@ enum poulsback_overlay_refusal {
 };
 
 /* The colour controls (HW-OVL-005): brightness is a signed offset, contrast 0x40 and saturation
- * 0x80 are 1.0. Hue (OCLRC1 bits 26..16) stays 0, as both references leave it. */
+ * 0x80 are 1.0. Hue (OCLRC1 bits 26..16) stays 0. */
 #define POULSBACK_OVL_BRIGHTNESS_MIN (-128)
 #define POULSBACK_OVL_BRIGHTNESS_MAX 127
 #define POULSBACK_OVL_CONTRAST_MAX 0x1ffu

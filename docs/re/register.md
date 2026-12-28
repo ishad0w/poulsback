@@ -241,7 +241,7 @@ and device.
 | <a id="hw-tnc-013"></a>HW-TNC-013 | A display is noticed by asking the receiver | T | [Platforms](../hardware/platforms.md#hw-tnc-013) |
 | <a id="hw-tnc-014"></a>HW-TNC-014 | Setting up the SDVO link's analog part | B, T | [Platforms](../hardware/platforms.md#hw-tnc-014) |
 | <a id="hw-tnc-015"></a>HW-TNC-015 | The SDVO receiver takes an argument at its STOP, and has to be woken | T | [Platforms](../hardware/platforms.md#hw-tnc-015) |
-| <a id="hw-tnc-016"></a>HW-TNC-016 | The overlay's register image: picture addresses split at a page, whole fetch counts | B, T | [Platforms](../hardware/platforms.md#hw-tnc-016) |
+| <a id="hw-tnc-016"></a>HW-TNC-016 | The overlay's register image: picture addresses split at a page, whole fetch counts, colour defaults that stretch the luma | B, T | [Platforms](../hardware/platforms.md#hw-tnc-016) |
 
 ## MSVDX boundary
 
