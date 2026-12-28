@@ -6341,8 +6341,8 @@ static uint32_t read_temporaries(const struct sgx535_fs_instruction *in,
         ir[n] = (struct sgx535_fs_instruction){
             .op = SGX535_FS_INPUT, .index = (uint16_t)(n / 4u), .comp = (uint8_t)(n % 4u)};
     ir[n++] = *in;
-    for (uint16_t k = 0; k < sources; k++)
-        ir[sources].src[k] = k;
+    for (uint32_t k = 0; k < sources; k++)
+        ir[sources].src[k] = (uint16_t)k;
     for (uint8_t c = 0; c < 4; c++)
         ir[n++] = (struct sgx535_fs_instruction){
             .op = SGX535_FS_TEXC, .comp = c, .src = {(uint16_t)sources}};
