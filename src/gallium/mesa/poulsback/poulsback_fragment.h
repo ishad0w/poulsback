@@ -23,6 +23,17 @@ struct poulsback_fragment;
 /* NULL with *REFUSAL set. */
 struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *nir,
                                                      const char **refusal);
+/* The same with RESERVED constant words left free (sgx535_fs_from_nir_reserved). */
+struct poulsback_fragment *poulsback_fragment_create_reserved(const struct nir_shader *nir,
+                                                              uint32_t reserved,
+                                                              const char **refusal);
+/* Whether its per-pixel loops stand in an if, which leaves no room for a second phase: a draw with
+ * an alpha test or a stencil write takes the program of
+ * poulsback_fragment_create_unguarded. */
+bool poulsback_fragment_guarded(const struct poulsback_fragment *f);
+struct poulsback_fragment *poulsback_fragment_create_unguarded(const struct nir_shader *nir,
+                                                               uint32_t reserved,
+                                                               const char **refusal);
 /* The load draw's program: unit 0 at TC0 is the colour. NULL without memory. */
 struct poulsback_fragment *poulsback_fragment_create_load(void);
 /* Reads one logical slice of a physical volume into its 2D staging image. */
@@ -51,7 +62,8 @@ bool poulsback_fragment_unrolled(const struct poulsback_fragment *f);
 /* In the order the vertex program outputs them; their count. */
 uint32_t poulsback_fragment_tcs(const struct poulsback_fragment *f,
                                 struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS]);
-uint32_t poulsback_fragment_folds(const struct poulsback_fragment *f,
+/* The dwords that key the variants of F, made of NIR. */
+uint32_t poulsback_fragment_folds(const struct poulsback_fragment *f, const struct nir_shader *nir,
                                   struct sgx535_fs_fold out[SGX535_FS_FOLDS]);
 uint32_t poulsback_fragment_samplers(const struct poulsback_fragment *f);
 /* Whether the last draw's body packs COL0 under a chained colour word
@@ -121,6 +133,8 @@ struct poulsback_fragment_texture {
     /* a vertex unit whose levels USE decodes and filters (sgx535_vertex_sampler.levels), each
      * through its own nearest words; the mip filter: 1 NEAREST, 2 LINEAR, 0 none */
     uint8_t vertex_levels, vertex_mip, vertex_min_linear, vertex_mag_linear;
+    /* whatever a read's LOD, its texel is level 0's through one filter (sgx535_fs_key.level0) */
+    bool level0;
     /* From here on a form with levels of its own alone has contents
      * (poulsback_fragment_texture_bytes): each level's words, a stride one's by plane, and size */
     uint32_t level_words[SGX535_FS_MAX_STRIDE_LEVELS][4][3];

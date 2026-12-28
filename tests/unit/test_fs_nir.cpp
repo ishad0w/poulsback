@@ -24,7 +24,9 @@
  * instructions and its wdf (without nop.end and the epilogue); a stated bound implies
  * --require-admitted. A comment `alpha-dead-saves-at-least N` also compiles the body under key
  * alpha_dead (a target that stores no alpha): it has at least N instructions fewer, an F32 colour
- * like the body's, and its R, G and B equal the body's bit for bit in every round.
+ * like the body's, and its R, G and B equal the body's bit for bit in every round. A comment
+ * `reserved-constants N` adapts it as for a draw that wants N more constant words
+ * (sgx535_fs_from_nir_reserved), which the body must then leave.
  * Exit 0: agreed (the line says OK), refused (named site), or GLSL that does not compile, link or
  * lower here;
  * 1: a difference, no value compared, more than half of the lanes with a NaN in NIR, a word the
@@ -153,27 +155,53 @@ static unsigned dwords(const glsl_type *type, bool)
     return glsl_count_dword_slots(type, false);
 }
 
+/* The samplers of a uniform that share a name, whatever arrays stand round it: s[].t of an array of
+ * structs is one, of as many units as the arrays have elements. */
+struct SamplerName {
+    const nir_variable *var;
+    std::string path; /* the struct members below VAR */
+    unsigned base;
+    bool shadow;
+};
+/* The units of the fragment stage whose sampler compares. */
+static bool shadow_unit[SGX535_FS_MAX_SAMPLERS];
+
+static void name_samplers(const nir_variable *var, const glsl_type *type, const std::string &path,
+                          unsigned count, std::vector<SamplerName> &names, Textures &textures)
+{
+    if (glsl_type_is_array(type)) {
+        name_samplers(var, glsl_get_array_element(type), path, count * glsl_get_length(type), names,
+                      textures);
+        return;
+    }
+    if (glsl_type_is_struct(type))
+        for (unsigned k = 0; k < glsl_get_length(type); k++)
+            name_samplers(var, glsl_get_struct_field(type, k), path + "." + std::to_string(k),
+                          count, names, textures);
+    if (!glsl_type_is_sampler(type))
+        return;
+    names.push_back({var, path, (unsigned)textures.size(), glsl_sampler_type_is_shadow(type)});
+    enum glsl_sampler_dim dim = glsl_get_sampler_dim(type);
+    unsigned axes = dim == GLSL_SAMPLER_DIM_1D                                   ? 1u
+                    : dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE ? 3u
+                                                                                 : 2u;
+    for (unsigned element = 0; element < count; element++) {
+        textures.emplace_back(axes);
+        /* no two units of one size, so that a program that asks for another's is caught */
+        textures.back().size[0] += (float)(textures.size() - 1);
+    }
+}
+
 /* Sampler uniforms in declaration order are units 0, 1, ...; arrays take one per element. */
 static bool lower_samplers(nir_shader *nir, Textures &textures)
 {
-    std::vector<nir_variable *> vars;
-    std::vector<unsigned> base;
-    unsigned units = 0;
+    std::vector<SamplerName> names;
     nir_foreach_variable_with_modes(var, nir, nir_var_uniform)
-    {
-        if (!glsl_type_is_sampler(glsl_without_array(var->type)))
-            continue;
-        vars.push_back(var);
-        base.push_back(units);
-        unsigned count = glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
-        enum glsl_sampler_dim dim = glsl_get_sampler_dim(glsl_without_array(var->type));
-        unsigned axes = dim == GLSL_SAMPLER_DIM_1D                                   ? 1u
-                        : dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE ? 3u
-                                                                                     : 2u;
-        for (unsigned element = 0; element < count; element++)
-            textures.emplace_back(axes);
-        units += count;
-    }
+        name_samplers(var, var->type, "", 1, names, textures);
+    for (const SamplerName &name : names)
+        for (unsigned unit = name.base;
+             nir->info.stage == MESA_SHADER_FRAGMENT && unit < SGX535_FS_MAX_SAMPLERS; unit++)
+            shadow_unit[unit] = name.shadow;
     nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl)
         nir_foreach_instr(instr, block)
     {
@@ -184,17 +212,38 @@ static bool lower_samplers(nir_shader *nir, Textures &textures)
         int s = nir_tex_instr_src_index(t, nir_tex_src_sampler_deref);
         if (k < 0)
             continue;
+        nir_builder b = nir_builder_at(nir_before_instr(instr));
+        unsigned element = 0, stride = 1;
+        nir_def *index = nullptr; /* what is no constant: held under the length, as Mesa has it */
+        std::string path;
         nir_deref_instr *d = nir_src_as_deref(t->src[k].src);
-        unsigned element = 0;
-        if (d->deref_type == nir_deref_type_array) {
-            if (!nir_src_is_const(d->arr.index))
-                return false;
-            element = (unsigned)nir_src_as_uint(d->arr.index);
+        for (; d->deref_type != nir_deref_type_var; d = nir_deref_instr_parent(d)) {
+            if (d->deref_type == nir_deref_type_struct) {
+                path = "." + std::to_string(d->strct.index) + path;
+                continue;
+            }
+            const unsigned length = glsl_get_length(nir_deref_instr_parent(d)->type);
+            if (nir_src_is_const(d->arr.index))
+                element += stride * (unsigned)nir_src_as_uint(d->arr.index);
+            else {
+                nir_def *at = nir_umin(&b, d->arr.index.ssa, nir_imm_int(&b, (int)length - 1));
+                at = stride == 1 ? at : nir_imul_imm(&b, at, stride);
+                index = index ? nir_iadd(&b, index, at) : at;
+            }
+            stride *= length;
         }
-        nir_variable *var = nir_deref_instr_get_variable(d);
-        for (size_t v = 0; v < vars.size(); v++)
-            if (vars[v] == var)
-                t->texture_index = t->sampler_index = base[v] + element;
+        for (const SamplerName &name : names)
+            if (name.var == d->var && name.path == path)
+                t->texture_index = t->sampler_index = name.base + element;
+        if (index) {
+            nir_src_rewrite(&t->src[k].src, index);
+            t->src[k].src_type = nir_tex_src_texture_offset;
+            if (s >= 0) {
+                nir_src_rewrite(&t->src[s].src, index);
+                t->src[s].src_type = nir_tex_src_sampler_offset;
+            }
+            continue;
+        }
         if (s >= 0)
             nir_tex_instr_remove_src(t, s);
         nir_tex_instr_remove_src(t, nir_tex_instr_src_index(t, nir_tex_src_texture_deref));
@@ -348,6 +397,8 @@ struct Interp {
         if (!bit_size)
             bit_size = 32;
         for (unsigned lane = 0; lane < 4; lane++) {
+            if (!(mask >> lane & 1u))
+                continue;
             nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS],
                 *ptr[NIR_ALU_MAX_INPUTS];
             nir_const_value dst[NIR_MAX_VEC_COMPONENTS];
@@ -369,16 +420,18 @@ struct Interp {
                     undefined[lane] = true;
             }
         }
-        (void)mask;
     }
     void tex(nir_tex_instr *t)
     {
         int coord = nir_tex_instr_src_index(t, nir_tex_src_coord);
         int proj = nir_tex_instr_src_index(t, nir_tex_src_projector);
+        int index = nir_tex_instr_src_index(t, nir_tex_src_texture_offset);
         for (unsigned lane = 0; lane < 4; lane++) {
+            const unsigned unit =
+                t->texture_index + (index >= 0 ? at(t->src[index].src.ssa, lane, 0).u32 : 0u);
             if (t->op == nir_texop_txs) {
                 for (unsigned c = 0; c < t->def.num_components; c++)
-                    at(&t->def, lane, c).i32 = (int32_t)in.textures->at(t->texture_index).size[c];
+                    at(&t->def, lane, c).i32 = (int32_t)in.textures->at(unit).size[c];
                 continue;
             }
             float c[3] = {0, 0, 0};
@@ -394,16 +447,17 @@ struct Interp {
                 c[k] *= rcp;
             if (t->sampler_dim == GLSL_SAMPLER_DIM_RECT)
                 for (unsigned k = 0; k < n && k < 2; k++)
-                    c[k] /= in.textures->at(t->texture_index).size[k];
-            uint32_t w = texel(in.textures, t->sampler_index, 0, c,
+                    c[k] /= in.textures->at(unit).size[k];
+            uint32_t w = texel(in.textures, unit, 0, c,
                                t->sampler_dim == GLSL_SAMPLER_DIM_1D ? 1u
                                : n > 2                               ? 3u
                                                                      : 2u);
             static const unsigned byte[4] = {2, 1, 0, 3};
             if (t->is_shadow) {
-                /* GL's default: LEQUAL against R, LUMINANCE (r r r 1) */
+                /* GL's default: LEQUAL of the reference, clamped to [0, 1], against R; LUMINANCE
+                 * (r r r 1) */
                 int ref = nir_tex_instr_src_index(t, nir_tex_src_comparator);
-                float r = scalar(&t->src[ref].src, lane, 0) * rcp,
+                float r = std::fmin(std::fmax(scalar(&t->src[ref].src, lane, 0) * rcp, 0.0f), 1.0f),
                       d = (float)(w >> 16 & 0xffu) / 255.0f;
                 for (unsigned k = 0; k < t->def.num_components && k < 4; k++)
                     at(&t->def, lane, k).u32 = bits(k == 3 ? 1.0f : r <= d ? 1.0f : 0.0f);
@@ -687,6 +741,7 @@ static uint32_t memory_extent(const struct sgx535_fs_nir *ir, const Inputs &in)
     std::memset(memory_copy, 0, sizeof(memory_copy));
     std::memcpy(memory_copy + 1, ir->memory, ir->memory_words * 4u);
     std::memcpy(memory_copy + 1 + ir->memory_words, in.uniform, buffer * 4u);
+    sgx535_fs_nir_integers(ir, in.uniform, memory_copy + 1 + ir->memory_words);
     return words;
 }
 
@@ -957,10 +1012,11 @@ static nir_shader *fragment_nir(gl_context *context, unsigned glsl_version, char
     context->Const.Program[MESA_SHADER_VERTEX].MaxCombinedUniformComponents = vertex_uniforms;
     /* GL_MAX_VERTEX_ATTRIBS, not the frontend's 8 */
     context->Const.Program[MESA_SHADER_VERTEX].MaxAttribs = 16;
-    /* and its fragment samplers (poulsback_screen.c: max_texture_samplers is
-     * POULSBACK_FRAME_FRAGMENT_TEXTURES, 8), not the frontend's two; the combined count of this
+    /* and its fragment samplers (poulsback_screen.c: 8 reported, and the linker takes
+     * POULSBACK_FRAME_FRAGMENT_TEXTURES, 16), not the frontend's two; the combined count of this
      * fragment-only fixture is the same 8 (the screen's adds the vertex stage's) */
     context->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 8;
+    context->Const.Program[MESA_SHADER_FRAGMENT].MaxLinkedSamplers = 16;
     context->Const.MaxCombinedTextureImageUnits = 8;
     if (screen_vertex_options)
         context->Const.Program[MESA_SHADER_VERTEX].MaxTextureImageUnits =
@@ -1719,6 +1775,143 @@ static void check_loop_trips()
     }
 }
 
+/* Each loop's bound in the IR, by which its price counts, also of one in another; and whether the
+ * adapter takes a pixel to leave its loops early: on a value the rounds compute from one another,
+ * not on the counter and what is fetched or calculated by it. */
+static void check_loop_exits()
+{
+    static const char *const vertex = "varying vec4 v; varying vec4 w;\n"
+                                      "void main() { gl_Position = gl_Vertex; v = gl_Vertex; "
+                                      "w = gl_Vertex.wzyx; }\n";
+    static const struct {
+        const char *body;
+        uint16_t bounds[2]; /* 0: none */
+        unsigned loops;
+        bool early;
+    } cases[] = {
+        {"for (int i = 0; i < 18; i++) { if (a > 4.0) break; for (int j = 0; j < 20; j++) { "
+         "if (a > w.x) break; a = a * a + v.y; } a += v.z; }",
+         {18, 20},
+         2,
+         true},
+        {"for (int i = 0; i < 19; i++) { if (float(i) > v.x * 9.0) break; "
+         "for (int j = 0; j < 21; j++) { if (float(j) > w.x * 9.0) break; a = a * a + v.y; } }",
+         {19, 21},
+         2,
+         false},
+        /* The inner loop is left by its counter, the outer one on what that computed. Mesa moves the
+         * outer one's compare behind its body, so 19 rounds go back to the top 18 times. */
+        {"for (int i = 0; i < 19; i++) { float b = v.y; for (int j = 0; j < 21; j++) { "
+         "if (float(j) > w.x * 9.0) break; b = b * b + v.y; } if (b > 4.0) break; a += b; }",
+         {18, 21},
+         2,
+         true},
+        {"for (int i = 0; i < n; i++) { if (v.x < table[i]) break; a = a * a + v.y; }",
+         {0},
+         1,
+         false},
+        {"for (int i = 0; i < n; i++) { if (a > 4.0) break; a = a * a + v.y; }", {0}, 1, true},
+        /* a second counter, whose step is the pixel's own */
+        {"float x = v.x; for (int i = 0; i < n; i++) { if (x * 2.0 > w.x) break; x += v.y; "
+         "a = a * a + x; }",
+         {0},
+         1,
+         false},
+        /* its step is computed */
+        {"float x = v.x; for (int i = 0; i < n; i++) { if (x * 2.0 > w.x) break; x += a; "
+         "a = a * a + x; }",
+         {0},
+         1,
+         true},
+        /* counters whose step every round loads or calculates alike, or takes twice */
+        {"float x = v.x; for (int i = 0; i < n; i++) { if (x > w.x) break; x += st; a = a * a "
+         "+ v.y; }",
+         {0},
+         1,
+         false},
+        {"float x = v.x; for (int i = 0; i < n; i++) { if (x > w.x) break; x += st * v.w; a = "
+         "a * a + v.y; }",
+         {0},
+         1,
+         false},
+        {"float x = v.x; for (int i = 0; i < n; i++) { x += st; if (x > w.x) break; a = a * a "
+         "+ v.y; x += v.y; }",
+         {0},
+         1,
+         false},
+        {"vec2 p = v.xy; for (int i = 0; i < n; i++) { if (p.x > w.x) break; p += table[3]; a "
+         "= a * a + p.y; }",
+         {0},
+         1,
+         false},
+        /* multiplied by one */
+        {"float f = v.x; for (int i = 0; i < n; i++) { if (f > w.x) break; f *= 2.0; a = a * a "
+         "+ v.y * f; }",
+         {0},
+         1,
+         false},
+        {"float f = 1.0; for (int i = 0; i < n; i++) { if (f < 0.02) break; f *= v.y; a = a * "
+         "a + f; }",
+         {0},
+         1,
+         false},
+        /* a step made of the value itself, and a sum of a table's elements, are computed */
+        {"float f = v.x; for (int i = 0; i < n; i++) { if (f > w.x) break; f += f * f * st; a = a "
+         "* a + f; }",
+         {0},
+         1,
+         true},
+        {"float f = w.x; for (int i = 0; i < n; i++) { f -= table[i]; if (f < 0.0) break; a = "
+         "a * a + f; }",
+         {0},
+         1,
+         true},
+        /* chosen by the counter, and by what the rounds compute */
+        {"for (int i = 0; i < n; i++) { float t = v.x; if (i > 3) { t = w.x; a += exp2(a); } "
+         "if (t < table[i]) break; a = a * a + v.y; }",
+         {0},
+         1,
+         false},
+        {"for (int i = 0; i < n; i++) { float t = v.x; if (a > 3.0) { t = w.x; a += exp2(a); } "
+         "if (t < table[i]) break; a = a * a + v.y; }",
+         {0},
+         1,
+         true},
+        {"for (int i = 0; i < n; i++) { if (texture2DLod(s, v.xy * float(i), 0.0).x > w.x) break; "
+         "a = a * a + v.y; }",
+         {0},
+         1,
+         true},
+    };
+    static struct sgx535_fs_nir ir;
+    static struct sgx535_fs_program body;
+    char directory[] = "/tmp/poulsback-fs-exits-XXXXXX";
+    assert(mkdtemp(directory));
+    for (const auto &k : cases) {
+        const std::string fragment =
+            std::string("#extension GL_ARB_shader_texture_lod : enable\n"
+                        "uniform int n; uniform float st, table[40]; uniform sampler2D s;\n"
+                        "varying vec4 v; varying vec4 w;\nvoid main() { float a = v.z; ") +
+            k.body + " gl_FragColor = vec4(a); }\n";
+        compile_pair(directory, 120, vertex, fragment.c_str(), ir, body);
+        unsigned loops = 0;
+        bool same = ir.leaves_early == k.early;
+        std::string found;
+        for (uint32_t i = 0; i < ir.count; i++)
+            if (ir.ir[i].op == SGX535_FS_LOOP) {
+                same &= loops < k.loops && ir.ir[i].index == k.bounds[loops];
+                loops++;
+                found += " " + std::to_string(ir.ir[i].index);
+            }
+        if (!same || loops != k.loops) {
+            std::fprintf(stderr, "%s: bounds%s, leaves early %d\n", k.body, found.c_str(),
+                         ir.leaves_early);
+            assert(false);
+        }
+    }
+    remove_pair(directory);
+}
+
 /* The vertex adapter's loops alike: a loop with a uniform bound is known (n + 1 tops for n rounds),
  * one with a constant or the lesser of both, too; a doubling one is not, nor nested constant
  * rounds that no draw could run. */
@@ -2299,13 +2492,19 @@ static void integer_uniforms(const nir_shader *nir)
         typed_uniforms(u.type, u.word);
 }
 /* Integer uniforms get small values (loop counts), Boolean ones Mesa's 0 or ~0 (native
- * integers). */
+ * integers). The sequence goes on as if there were 4096 dwords: the few programs that have more
+ * change no other's inputs. */
 static void random_uniforms(Inputs &in)
 {
-    for (unsigned u = 0; u < SGX535_FS_UNIFORM_DWORDS; u++)
+    unsigned after = rng;
+    for (unsigned u = 0; u < SGX535_FS_UNIFORM_DWORDS; u++) {
         in.uniform[u] = int_uniform[u] == 2   ? ((rnd() & 1u) ? ~0u : 0u)
                         : int_uniform[u] == 1 ? (uint32_t)(rnd() % 6)
                                               : bits(rndf(-2.0f, 2.0f));
+        if (u == 4095u)
+            after = rng;
+    }
+    rng = after;
 }
 
 /* ---- the vertex stage's words ---------------------------------------------------------------- */
@@ -2621,12 +2820,13 @@ int main(int argc, char **argv)
     }
     if (argc - arg != 2)
         return 2;
+    const long reserved = stated(argv + arg, "reserved-constants ");
     /* a stated bound pins the compiled program: a refusal must fail it, not skip its check */
     require_admitted |= require_per_instance || stated(argv + arg, "instructions-at-most ") >= 0 ||
                         stated(argv + arg, "instructions-at-least ") >= 0 ||
                         stated(argv + arg, "waits-at-most ") >= 0 ||
                         stated(argv + arg, "compare-marks ") >= 0 ||
-                        stated(argv + arg, "alpha-dead-saves-at-least ") >= 0;
+                        stated(argv + arg, "alpha-dead-saves-at-least ") >= 0 || reserved >= 0;
     const char *name = argv[arg + 1];
     check_three_component_slots_are_uvst();
     check_point_coord_is_tc0();
@@ -2638,6 +2838,7 @@ int main(int argc, char **argv)
     check_packable_varyings();
     check_logic_of_uniforms();
     check_loop_trips();
+    check_loop_exits();
     check_capped_values();
     check_vertex_loop_trips();
     Textures textures;
@@ -2666,7 +2867,8 @@ int main(int argc, char **argv)
         nir_print_shader(nir, stderr);
     static struct sgx535_fs_nir ir;
     static struct sgx535_fs_program body;
-    enum sgx535_fs_status status = sgx535_fs_from_nir(nir, &ir);
+    enum sgx535_fs_status status =
+        sgx535_fs_from_nir_reserved(nir, reserved > 0 ? (uint32_t)reserved : 0u, &ir);
     if (status != SGX535_FS_OK) {
         std::printf("SHADER %s: REFUSED adapter: %s\n", name, ir.reason);
         return require_admitted ? 1 : 0;
@@ -2674,10 +2876,10 @@ int main(int argc, char **argv)
     if (!compare_marks_as_stated(ir, argv + arg, name))
         return 1;
     /* a shadow sampler's variant: GL's defaults, LEQUAL and LUMINANCE */
-    nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl) nir_foreach_instr(
-        instr, block) if (instr->type == nir_instr_type_tex && nir_instr_as_tex(instr)->is_shadow)
-    {
-        struct sgx535_fs_sampler *s = &ir.key.sampler[nir_instr_as_tex(instr)->sampler_index];
+    for (unsigned unit = 0; unit < SGX535_FS_MAX_SAMPLERS; unit++) {
+        struct sgx535_fs_sampler *s = &ir.key.sampler[unit];
+        if (!shadow_unit[unit] || !(ir.sampler_mask >> unit & 1u))
+            continue;
         s->compare = 3 + 1;
         s->swizzle[0] = s->swizzle[1] = s->swizzle[2] = SGX535_FS_SWIZZLE_R;
         s->swizzle[3] = SGX535_FS_SWIZZLE_ONE;
@@ -2693,6 +2895,10 @@ int main(int argc, char **argv)
     }
     if (require_per_instance && !body.per_instance) {
         std::printf("SHADER %s: required varying-loop admission absent\n", name);
+        return 1;
+    }
+    if (reserved > 0 && body.constant_count + reserved > (long)SGX535_FS_BODY_CONSTANTS) {
+        std::printf("SHADER %s: %u constants leave no %ld\n", name, body.constant_count, reserved);
         return 1;
     }
     if (!counts_as_stated(body, argv + arg, name) || !linked_pairs_legal(body, name))

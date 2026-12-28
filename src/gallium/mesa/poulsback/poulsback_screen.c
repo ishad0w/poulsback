@@ -318,8 +318,8 @@ static void init_caps(struct pipe_screen *screen)
     vs->max_hw_atomic_counters = vs->max_hw_atomic_counter_buffers = 0;
     vs->max_texture_samplers = vs->max_sampler_views = POULSBACK_VERTEX_TEXTURE_UNITS;
     vs->max_const_buffers = 1;
-    _Static_assert(POULSBACK_FRAGMENT_UNIFORM_BYTES == 4u * SGX535_FS_UNIFORM_DWORDS,
-                   "the screen reports the dwords the fragment adapter reads");
+    _Static_assert(2u * POULSBACK_FRAGMENT_UNIFORM_BYTES == 4u * SGX535_FS_UNIFORM_DWORDS,
+                   "the fragment adapter reads what the screen reports and state behind it");
     /* ARB_fragment_program needs at least 24 texture instructions, 4 indirections and 10
      * attributes. A texture read costs only instructions and constants, so the program's size
      * bounds it. The indirections stay at 8, since more would turn on the GLSL linker's varying
@@ -338,7 +338,11 @@ static void init_caps(struct pipe_screen *screen)
                                     /* an indexed load from the draw's copy of the buffer, or
                                      * selects */
                                     .indirect_const_addr = true,
-                                    .max_texture_samplers = POULSBACK_FRAME_FRAGMENT_TEXTURES,
+                                    /* what GL reports; a program links with as many as a draw
+                                     * takes (linked-samplers.patch). Programs that size themselves
+                                     * by the report would read more textures than the pixel PDS
+                                     * issues, at several times the cost of a pixel. */
+                                    .max_texture_samplers = 8,
                                     .max_sampler_views = POULSBACK_FRAME_FRAGMENT_TEXTURES,
                                     /* Mesa pairs packed uniforms with native integers; the compiler
                                      * refuses the integer operations it lacks */

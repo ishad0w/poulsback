@@ -4101,6 +4101,81 @@ static void npot_mono_bias(int fd)
     multi_memory = -1;
 }
 
+/* A texture's level0: one filter in both directions, and no mip filter or a view of one level. The
+ * sampler's bias and LOD range have no part in it. */
+static void level0_samplers(int fd)
+{
+    enum { LEVELS = 3 };
+    struct pipe_screen screen = {0};
+    struct poulsback_resource_domain *domain = NULL;
+    multi_memory = memfd_create("poulsback-level0", MFD_CLOEXEC);
+    CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 64 << 20));
+    multi_bo = true;
+    multi_next = multi_live = 0;
+    multi_end = 0;
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    struct poulsback_context vc = {.base = {.screen = &screen}};
+    poulsback_resource_context_init(&vc.base);
+    poulsback_context_state_init(&vc);
+    CHECK(!poulsback_sampler_bank_create(&vc.base, &vc.samplers));
+    const struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
+                                    .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                    .width0 = 32,
+                                    .height0 = 32,
+                                    .depth0 = 1,
+                                    .array_size = 1,
+                                    .last_level = LEVELS - 1,
+                                    .bind = PIPE_BIND_SAMPLER_VIEW};
+    struct pipe_resource *r = screen.resource_create(&screen, &t);
+    CHECK(r);
+    for (unsigned k = 0; k < 2u * 2u * 3u * 3u * 2u; k++) {
+        const unsigned min = k & 1u, mag = k >> 1 & 1u, mip = (k >> 2) % 3u,
+                       levels = (k >> 2) / 3u % 3u, shifted = k >= 36u;
+        const struct pipe_sampler_state state = {.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                                 .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                                 .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                                 .min_img_filter = min,
+                                                 .mag_img_filter = mag,
+                                                 .min_mip_filter = mip,
+                                                 .lod_bias = shifted ? 2.0f : 0.0f,
+                                                 .max_lod = 1000.0f};
+        const struct pipe_sampler_view desc = {
+            .target = PIPE_TEXTURE_2D,
+            .format = t.format,
+            .swizzle_r = PIPE_SWIZZLE_X,
+            .swizzle_g = PIPE_SWIZZLE_Y,
+            .swizzle_b = PIPE_SWIZZLE_Z,
+            .swizzle_a = PIPE_SWIZZLE_W,
+            .u.tex = {.first_level = levels ? 1 : 0, .last_level = levels == 2 ? 1 : 2}};
+        struct pipe_sampler_view *view = NULL;
+        struct poulsback_texture_capture cap = {0};
+        struct poulsback_fragment_texture tex[SGX535_FS_MAX_SAMPLERS] = {{{0}}};
+        const char *why = NULL;
+        void *bound = NULL;
+        CHECK(!poulsback_sampler_state_create(vc.samplers, &state, &bound));
+        CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, &bound));
+        CHECK(!poulsback_sampler_view_create(vc.samplers, r, &desc, &view));
+        CHECK(!poulsback_sampler_views_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &view));
+        if (!poulsback_context_textures_capture(&vc, MESA_SHADER_FRAGMENT, 1u, 0, tex, &why, &cap))
+            CHECK(tex[0].level0 == (min == mag && (mip == PIPE_TEX_MIPFILTER_NONE || levels == 2)));
+        else
+            CHECK(false);
+        CHECK(!poulsback_context_texture_capture_release(&cap));
+        CHECK(!poulsback_sampler_views_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
+        CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
+        CHECK(!poulsback_sampler_state_delete(vc.samplers, bound));
+        pipe_sampler_view_reference(&view, NULL);
+    }
+    pipe_resource_reference(&r, NULL);
+    poulsback_context_texture_units_release(&vc);
+    CHECK(!poulsback_sampler_bank_close(vc.samplers) &&
+          !poulsback_sampler_bank_destroy(vc.samplers));
+    CHECK(!multi_live && !poulsback_resource_domain_destroy(domain));
+    multi_bo = false;
+    CHECK(!close(multi_memory));
+    multi_memory = -1;
+}
+
 /* Imported video planes are stride textures of their own pitch, so a LINEAR CLAMP_TO_EDGE read of
  * an NPOT plane takes the NPOT axes' bias (docs/internals/mesa/resources.md#linear-coordinate-bias): NV12's 1920x1080
  * Y and 960x540 UV planes, and a lone GR88 or R8 layer (a VA export's, as mpv imports it); a NEAREST
@@ -15956,6 +16031,7 @@ int main(void)
     npot_container_unit();
     private_npot_x8(fd);
     apron_shadow(fd);
+    level0_samplers(fd);
     npot_mono_bias(fd);
     plane_import_bias(fd);
     rgb5_alias(fd);

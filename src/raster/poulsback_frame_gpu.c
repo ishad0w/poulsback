@@ -669,7 +669,7 @@ static int pixel_state(struct poulsback_frame_writer *w, const struct poulsback_
     uint64_t pds_va, sec_va;
     int ret;
     if (!f->id || f->id >= STATE_EMIT_ID || f->per_instance > 1u ||
-        (f->per_instance && (!f->instruction_count || f->phase2)) ||
+        (f->per_instance && !f->instruction_count) ||
         (f->instruction_count ? !f->words : f->iteration_count || f->constant_count) ||
         f->iteration_count > POULSBACK_FRAME_FRAGMENT_ITERATIONS ||
         sgx535_pixel_pds_outputs(f->iteration_count, f->texture_mask) >

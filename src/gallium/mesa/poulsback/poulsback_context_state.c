@@ -61,8 +61,13 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
         poulsback_fragment_destroy(s->u.fs.sprite);
         for (unsigned i = 0; i < 4u; i++)
             poulsback_fragment_destroy(s->u.fs.unproj[i].fragment);
-        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS_REFUSED; i++)
+        poulsback_fragment_destroy(s->u.fs.unguarded);
+        for (unsigned i = 0; i < ROOMS; i++)
+            poulsback_fragment_destroy(s->u.fs.room[i].other);
+        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS_REFUSED; i++) {
             poulsback_fragment_destroy(s->u.fs.fold_slot[i].fragment);
+            poulsback_fragment_destroy(s->u.fs.fold_slot[i].room.other);
+        }
         for (unsigned i = 0; i < 2u; i++)
             poulsback_fragment_destroy(s->u.fs.twin[i].fragment);
     }
@@ -286,8 +291,10 @@ static void *create_fs(struct pipe_context *p, const struct pipe_shader_state *v
                 fprintf(stderr, "poulsback: fragment program refused: %s\n", refusal);
             }
         } else {
+            s->u.fs.guarded = poulsback_fragment_guarded(s->u.fs.backend);
             s->u.fs.proj_mask = poulsback_nir_proj_tex_mask(s->u.fs.nir);
-            s->u.fs.folds = (uint8_t)poulsback_fragment_folds(s->u.fs.backend, s->u.fs.fold);
+            s->u.fs.folds =
+                (uint8_t)poulsback_fragment_folds(s->u.fs.backend, s->u.fs.nir, s->u.fs.fold);
         }
     }
     return s;
@@ -855,6 +862,10 @@ static void set_sampler_views(struct pipe_context *p, mesa_shader_stage stage, u
     int e = poulsback_sampler_views_bind(ctx(p)->samplers, stage, start, count, trailing, views);
     if (e)
         fail(ctx(p), e);
+    /* A unit without a view keeps no texture alive for its words, those of an earlier binding. */
+    for (unsigned i = 0; !e && stage == MESA_SHADER_FRAGMENT && i < count + trailing; i++)
+        if ((!views || i >= count || !views[i]) && start + i < SGX535_FS_MAX_SAMPLERS)
+            pipe_resource_reference(&ctx(p)->texture_unit[start + i].resource, NULL);
     /* a view of a target with a held clear samples the clear (pending clears) */
     for (unsigned i = 0; !e && views && i < count; i++)
         if (views[i] && !pending_used(ctx(p), views[i]->texture))

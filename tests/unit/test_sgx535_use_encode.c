@@ -127,30 +127,43 @@ static enum sgx535_use_status index_pa(uint32_t *w)
 {
     return sgx535_use_index(w, 4, SGX535_USE_PA, 2, 1, true);
 }
-static enum sgx535_use_status local(uint32_t *w, bool store, unsigned base_bank, unsigned base)
+static enum sgx535_use_status local(uint32_t *w, bool store, unsigned base_bank, unsigned base,
+                                    bool skipinv)
 {
     const struct sgx535_use_local x = {store, 3, 5, 4, 6, {(uint8_t)base_bank, (uint8_t)base, 0}};
-    return sgx535_use_local(w, &x);
+    return sgx535_use_local(w, &x, skipinv);
 }
 static enum sgx535_use_status load_temp(uint32_t *w)
 {
-    return local(w, false, SGX535_USE_R, 7);
+    return local(w, false, SGX535_USE_R, 7, true);
 }
 static enum sgx535_use_status load_sa(uint32_t *w)
 {
-    return local(w, false, SGX535_USE_SA, 9);
+    return local(w, false, SGX535_USE_SA, 9, true);
 }
 static enum sgx535_use_status store_temp(uint32_t *w)
 {
-    return local(w, true, SGX535_USE_R, 7);
+    return local(w, true, SGX535_USE_R, 7, true);
 }
 static enum sgx535_use_status store_sa(uint32_t *w)
 {
-    return local(w, true, SGX535_USE_SA, 9);
+    return local(w, true, SGX535_USE_SA, 9, true);
+}
+static enum sgx535_use_status load_invalid(uint32_t *w)
+{
+    return local(w, false, SGX535_USE_R, 7, false);
+}
+static enum sgx535_use_status store_invalid(uint32_t *w)
+{
+    return local(w, true, SGX535_USE_R, 7, false);
 }
 static enum sgx535_use_status pipe_base(uint32_t *w)
 {
-    return sgx535_use_pipe_base(w, 10, 11, 12, 13, 64u * 176u);
+    return sgx535_use_pipe_base(w, 10, 11, 12, 13, 64u * 176u, true);
+}
+static enum sgx535_use_status pipe_base_invalid(uint32_t *w)
+{
+    return sgx535_use_pipe_base(w, 10, 11, 12, 13, 64u * 176u, false);
 }
 /* the truncation witness's absolute store: one dword at an SA word's address */
 static enum sgx535_use_status store_word_sa5(uint32_t *w)
@@ -213,6 +226,14 @@ static const struct sequence sequences[] = {
      2,
      {{0xb0a10206, 0xa8820080, IMAE_INDEX},
       {0x00024283, 0xf0a40404, "stld.skipinv [sa9,+r5], r3"}}},
+    {load_invalid,
+     2,
+     {{0xb0a10206, 0xa8020080, "imae.u r5, r4.low, #4.low, sa6, u32"},
+      {0x2061c280, 0xe8290400, "ldld.bpcache r3, [r7,+r5], drc0"}}},
+    {store_invalid,
+     2,
+     {{0xb0a10206, 0xa8020080, "imae.u r5, r4.low, #4.low, sa6, u32"},
+      {0x0001c283, 0xf0200400, "stld [r7,+r5], r3"}}},
     /* stad (ST, absolute AMODE, offset #0) of a temporary at an SA word's address, as the
      * microkernel's stad.bpcache with an SA base and skipinv */
     {store_word_sa5, 1, {{0x80014003, 0xf0ae0004, "stad.skipinv.bpcache [sa5, #0], r3"}}},
@@ -223,6 +244,11 @@ static const struct sequence sequences[] = {
      {{0x01602c00, 0xfca00000, "mov.skipinv r11, #0x00002C00"},
       {0x61802881, 0x50a30000, "and.skipinv r12, g17, #0x00000001"},
       {0x3142c60d, 0xa8800080, "imae.skipinv.u r10, r11.low, r12.low, sa13, u32"}}},
+    {pipe_base_invalid,
+     3,
+     {{0x01602c00, 0xfc200000, "mov r11, #0x00002C00"},
+      {0x61802881, 0x50230000, "and r12, g17, #0x00000001"},
+      {0x3142c60d, 0xa8000080, "imae.u r10, r11.low, r12.low, sa13, u32"}}},
 };
 
 /* Instructions the local forms must refuse: the words stay untouched. */
@@ -248,9 +274,9 @@ static void test_local_refusals(void)
     memset(w, 0x5a, sizeof(w));
     memcpy(before, w, sizeof(w));
     for (unsigned k = 0; k < n - 1u; k++)
-        EXPECT(sgx535_use_local(w, &bad[k]) == SGX535_USE_ERR_RANGE &&
+        EXPECT(sgx535_use_local(w, &bad[k], true) == SGX535_USE_ERR_RANGE &&
                !memcmp(w, before, sizeof(w)));
-    EXPECT(sgx535_use_local(w, &bad[n - 1u]) == SGX535_USE_OK); /* the last base register */
+    EXPECT(sgx535_use_local(w, &bad[n - 1u], true) == SGX535_USE_OK); /* the last base register */
     memcpy(w, before, sizeof(w));
     EXPECT(sgx535_use_index(w, 124, SGX535_USE_PA, 2, 1, true) == SGX535_USE_ERR_RANGE);
     EXPECT(sgx535_use_index(w, 4, 4, 2, 1, true) == SGX535_USE_ERR_RANGE);
@@ -258,13 +284,13 @@ static void test_local_refusals(void)
     EXPECT(sgx535_use_index(w, 4, SGX535_USE_PA, 128, 1, true) == SGX535_USE_ERR_RANGE);
     EXPECT(sgx535_use_index(w, 4, SGX535_USE_PA, 2, 128, true) == SGX535_USE_ERR_RANGE);
     EXPECT(!memcmp(w, before, sizeof(w)));
-    EXPECT(sgx535_use_pipe_base(w, 10, 11, 12, 13, 65536) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_pipe_base(w, 124, 11, 12, 13, 1) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_pipe_base(w, 10, 124, 12, 13, 1) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_pipe_base(w, 10, 11, 124, 13, 1) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_pipe_base(w, 10, 11, 12, 128, 1) == SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_pipe_base(w, 10, 11, 12, 13, 65536, true) == SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_pipe_base(w, 124, 11, 12, 13, 1, true) == SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_pipe_base(w, 10, 124, 12, 13, 1, true) == SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_pipe_base(w, 10, 11, 124, 13, 1, true) == SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_pipe_base(w, 10, 11, 12, 128, 1, true) == SGX535_USE_ERR_RANGE);
     EXPECT(!memcmp(w, before, sizeof(w)));
-    EXPECT(sgx535_use_pipe_base(w, 10, 11, 12, 127, 65535) == SGX535_USE_OK);
+    EXPECT(sgx535_use_pipe_base(w, 10, 11, 12, 127, 65535, true) == SGX535_USE_OK);
     /* the store's base is a 7-bit SA number, its data a temporary below the internals */
     memcpy(w, before, sizeof(w));
     EXPECT(sgx535_use_store_word(w, 128, 3) == SGX535_USE_ERR_RANGE &&
@@ -303,7 +329,7 @@ static void append_local(struct program *p, bool store, unsigned reg, unsigned i
     const struct sgx535_use_local x = {
         (uint8_t)store, (uint8_t)reg, 5, (uint8_t)index, 3, {(uint8_t)base_bank, 1, 0}};
     uint32_t w[4];
-    EXPECT(sgx535_use_local(w, &x) == SGX535_USE_OK);
+    EXPECT(sgx535_use_local(w, &x, true) == SGX535_USE_OK);
     append(p, w, 2);
 }
 
@@ -316,7 +342,7 @@ static void local_program(struct program *p, unsigned base_bank)
     uint32_t w[6];
     p->count = 0;
     if (base_bank == SGX535_USE_R) {
-        EXPECT(sgx535_use_pipe_base(w, 1, 2, 3, 1, 64u * STRIDE) == SGX535_USE_OK);
+        EXPECT(sgx535_use_pipe_base(w, 1, 2, 3, 1, 64u * STRIDE, true) == SGX535_USE_OK);
         append(p, w, 3);
     }
     append_index(p, 4, 0);
@@ -371,11 +397,11 @@ static void test_imae_sim(void)
     memset(&sim, 0, sizeof(sim));
     /* the pipe prologue's imae r9 = r10.low x r11.low + sa12, then the index form's
      * imae r5 = r4.low x #4.low + sa6 */
-    EXPECT(sgx535_use_pipe_base(w, 9, 10, 11, 12, 0) == SGX535_USE_OK);
+    EXPECT(sgx535_use_pipe_base(w, 9, 10, 11, 12, 0, true) == SGX535_USE_OK);
     append(&p, w + 4, 1);
     {
         const struct sgx535_use_local x = {0, 3, 5, 4, 6, {SGX535_USE_R, 7, 0}};
-        EXPECT(sgx535_use_local(w, &x) == SGX535_USE_OK);
+        EXPECT(sgx535_use_local(w, &x, true) == SGX535_USE_OK);
         append(&p, w, 1);
     }
     append_op(&p, SGX535_USE_NOP, 1);

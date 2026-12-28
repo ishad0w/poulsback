@@ -19,8 +19,10 @@
 #define SGX535_FS_MAX_VARYINGS 10u /* TC0-9 */
 #define SGX535_FS_MAX_SAMPLERS 16u
 #define SGX535_FS_MAX_VARS 64u
-#define SGX535_FS_MAX_CONSTANTS 128u    /* SA words, sa0 included */
-#define SGX535_FS_UNIFORM_DWORDS 4096u  /* the constant buffer dwords a program reads */
+#define SGX535_FS_MAX_CONSTANTS 128u /* SA words, sa0 included */
+/* The constant buffer dwords a program reads: its own uniforms, of which GL allows half as many,
+ * and behind them the state that st/mesa adds. A draw's copy has as many words, arrays included. */
+#define SGX535_FS_UNIFORM_DWORDS 8192u
 #define SGX535_FS_MAX_STRIDE_LEVELS 12u /* of a 2048-sided chain */
 #define SGX535_FS_MAX_CUBE_LEVELS 11u   /* of a padded cube's chain (2047-sided) */
 #define SGX535_FS_MAX_VOLUME_LEVELS 8u  /* of a padded volume's chain (128 texels on an axis) */
@@ -40,7 +42,7 @@ static inline bool sgx535_fs_branch_displacement(uint32_t from, uint32_t to, uin
 }
 
 enum sgx535_fs_op {
-    SGX535_FS_CONST = 0, /* imm: F32 bits */
+    SGX535_FS_CONST = 0, /* imm: F32 bits; index 1 (compile_spilling): made in a temporary */
     SGX535_FS_INPUT,     /* index: varying, comp: component */
     SGX535_FS_UNIFORM,   /* index: constant buffer dword; comp 1: an int, 2: a bool the upload
                           * converts */
@@ -73,7 +75,8 @@ enum sgx535_fs_op {
     SGX535_FS_IF,        /* src0 != 0; imm 1: the per-pixel guard around the loops */
     SGX535_FS_ELSE,
     SGX535_FS_ENDIF,
-    SGX535_FS_LOOP, /* imm 1: a per-pixel loop, else uniform per task */
+    SGX535_FS_LOOP, /* imm 1: a per-pixel loop, else uniform per task. index: a bound of its rounds
+                     * for the program's price alone, 0: not known */
     SGX535_FS_BREAK = 32,
     SGX535_FS_CONTINUE,
     SGX535_FS_ENDLOOP,
@@ -84,13 +87,14 @@ enum sgx535_fs_op {
                         * comp 1: no source, index the dword index (a uniform vec4 read from the
                         * constant buffer behind the memory words). imm 1: a branch condition may
                         * read it, so the program runs in the quad's invalid pixels (no .skipinv) */
-    SGX535_FS_FETCHC,  /* comp of FETCH src0 */
+    SGX535_FS_FETCHC,  /* comp of FETCH src0. imm 1, 2: an int or a bool uniform, of dword index in
+                        * the constant buffer (sgx535_fs_fold_candidates) */
     /* Local memory: each instance has STRIDE bytes in the draw's area (SGX535_FS_CONSTANT_LOCAL),
      * STRIDE a multiple of four, at most SGX535_USE_LOCAL_MAX_STRIDE. LOCAL_INDEX: the dword index
      * of F32 src0 under the mask in imm, for the accesses only. LOCAL_LOAD and LOCAL_STORE: one
      * dword at index src0 plus the byte offset in imm (STRIDE << 16 | offset, STRIDE the same in
      * all); a store writes src1, index 1: the backend's own, of a spilled value. Refused with
-     * derivatives and per-pixel flow, since the accesses need .skipinv. */
+     * per-pixel flow. */
     SGX535_FS_LOCAL_INDEX,
     SGX535_FS_LOCAL_LOAD,
     SGX535_FS_LOCAL_STORE,
@@ -113,6 +117,8 @@ enum sgx535_fs_tex {
     SGX535_FS_TEX_IMPLICIT, /* LOD from the quad's derivatives */
     SGX535_FS_TEX_BIAS,     /* src[dim]: bias */
     SGX535_FS_TEX_LOD,      /* src[dim]: LOD */
+    /* the backend's: an implicit read in per-pixel flow, of a unit in key level0 */
+    SGX535_FS_TEX_LEVEL0,
 };
 
 struct sgx535_fs_instruction {
@@ -143,7 +149,8 @@ static inline unsigned sgx535_fs_sources(const struct sgx535_fs_instruction *in)
     case SGX535_FS_SNE:
         return 2;
     case SGX535_FS_TEX:
-        return (unsigned)in->dim + (in->comp != SGX535_FS_TEX_IMPLICIT ? 1u : 0u) +
+        return (unsigned)in->dim +
+               (in->comp == SGX535_FS_TEX_BIAS || in->comp == SGX535_FS_TEX_LOD ? 1u : 0u) +
                (in->imm ? 1u : 0u);
     case SGX535_FS_MOV:
     case SGX535_FS_RCP:
@@ -360,6 +367,12 @@ struct sgx535_fs_key {
     /* 1: what depends on uniforms and constants alone is left to the draw (struct
      * sgx535_fs_work), where the program loses no other form by it. */
     uint8_t compute;
+    /* Bit u: whatever a read's LOD, GL takes unit u's texel from level 0 and through one filter, so
+     * per-pixel flow, where no quad gives a LOD, reads its 2D implicit reads at level 0. */
+    uint16_t level0;
+    /* the constant words, up to SGX535_FS_BODY_CONSTANTS, that the body leaves free beside those of
+     * the epilogue, as far as literals made where they are read can (compile_spilling) */
+    uint8_t reserved;
 };
 /* Whether the pixel PDS takes ISSUES iterations, READS of them its own texture reads. */
 static inline bool sgx535_fs_issues_fit(uint32_t issues, uint32_t reads)
@@ -530,6 +543,10 @@ enum sgx535_fs_color_form {
 struct sgx535_fs_program {
     uint32_t words[SGX535_FS_MAX_WORDS];
     uint32_t instruction_count, temps, primary;
+    /* What a pixel runs that takes both sides of each if and every round of each loop up to its
+     * bound (LOOP's index), an instruction that waits for memory (a local access's, a fetch's from
+     * the draw's copy) counted as four. Compares two forms of a program. */
+    uint32_t price;
     uint32_t iteration_count, constant_count;
     struct sgx535_fs_iteration iteration[SGX535_FS_MAX_ITERATIONS];
     struct sgx535_fs_constant constant[SGX535_FS_MAX_CONSTANTS];
@@ -539,7 +556,8 @@ struct sgx535_fs_program {
     uint8_t color_lane[4]; /* SGX535_FS_COLOR_F16 */
     uint8_t writes_depth, kill, uses_derivatives;
     uint8_t per_instance;
-    uint8_t kill_pred; /* p1 holds the passing condition (EMGD's discard form) */
+    uint8_t outer_guard; /* per-pixel flow with an if round its loops */
+    uint8_t kill_pred;   /* p1 holds the passing condition (EMGD's discard form) */
     /* Key witness asked for a truncation witness the program lacks: it runs per-pixel flow, where
      * the store is not measured, or did not fit with one. */
     uint8_t unwitnessed;
@@ -576,9 +594,9 @@ struct sgx535_fs_program {
 };
 
 /* Refuses marked per-pixel flow outside its contract (docs/internals/compiler/fragment.md#ir) and
- * sets out->per_instance inside it. The IR's flow must be balanced. */
+ * sets out->per_instance inside it; LEVEL0 is the key's. The IR's flow must be balanced. */
 enum sgx535_fs_status sgx535_fs_varying_flow(const struct sgx535_fs_instruction *ir, uint32_t count,
-                                             struct sgx535_fs_program *out);
+                                             uint32_t level0, struct sgx535_fs_program *out);
 
 /* The first constant-buffer dword of the vec4 uniform whose channel k feeds COLOR0's channel k in a
  * byte form, or, where no vec4 fits, the one dword every such channel reads, or -1. *CHANNELS: bit
@@ -658,11 +676,9 @@ static inline uint16_t sgx535_fs_f32_to_f16(uint32_t u)
  * USE. */
 bool sgx535_fs_sampler_one(const struct sgx535_fs_sampler *s, unsigned comp);
 /* The texel channels and float uniforms that make COLOR0's alpha 1.0 wherever each of them is.
- * False: the alpha is not provably 1.0, or the alpha test's link refuses the program (REFUSED),
- * whose draw must then be refused, never drawn without the test. */
+ * False: the alpha is not provably 1.0. */
 #define SGX535_FS_ALPHA_LEAVES 4u
 struct sgx535_fs_alpha_one {
-    bool refused;
     uint8_t texels; /* the channels: unit and GL component each */
     uint8_t unit[SGX535_FS_ALPHA_LEAVES], comp[SGX535_FS_ALPHA_LEAVES];
     uint8_t uniforms; /* the uniforms: their constant-buffer dwords */
@@ -684,6 +700,9 @@ struct sgx535_fs_fold {
 /* Set by host tests: no spilling to the local area (fs_emit.c compile_spilling). Only a
  * POULSBACK_SELFCHECK build reads it. */
 extern bool sgx535_fs_no_spill;
+/* The compiles after the first that spilling has cost since a test cleared it. Only a
+ * POULSBACK_SELFCHECK build counts them. */
+extern unsigned sgx535_fs_spill_rounds;
 /* At most SGX535_FS_FOLDS dwords that discards, then selects, branches and EXP2s, then the indexes
  * of some fetches (docs/internals/compiler/fragment.md#fold-candidates) are computed from; returns
  * their count. This only chooses them: a fold is exact for any dword. */
@@ -776,7 +795,7 @@ struct sgx535_fs_epilogue_key {
     uint8_t keep_tag;
     /* The draw writes stencil under a mask smaller than the target (HW-SHADER-015): the link makes
      * a punch-through object with an always-pass atst8. A body with a visibility effect of its own
-     * or per-pixel flow ignores the bit
+     * ignores the bit; one with an outer_guard is refused
      * (docs/internals/compiler/fragment.md#stencil-workaround-stencil_pt). */
     uint8_t stencil_pt;
     /* With stencil_pt: the faces' stencil references or masks differ, and atst8 feeds back one set,
@@ -804,6 +823,10 @@ enum sgx535_fs_epilogue_word {
     SGX535_FS_FEEDBACK3,
     SGX535_FS_EPILOGUE_WORDS
 };
+/* The SA words beside which a body has room for the epilogue of a one-sided test or blend. A stencil
+ * update with two sides takes four words, and a constant blend colour one more: a draw refused for
+ * them has the body made again with more room (sgx535_fs_key reserved). */
+#define SGX535_FS_BODY_CONSTANTS (SGX535_FS_MAX_CONSTANTS - (SGX535_FS_FEEDBACK1 + 1u))
 /* What costs a program more constants or instructions (the loops' witness, the fractional LOD clamp,
  * a cube chain's read in USE) is dropped above this count: with the words an epilogue adds, the
  * secondary attributes stay within 64. The link itself takes SGX535_FS_MAX_CONSTANTS; a higher

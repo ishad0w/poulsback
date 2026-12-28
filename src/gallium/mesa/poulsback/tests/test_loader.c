@@ -853,9 +853,9 @@ int main(void)
                                         PIPE_BIND_RENDER_TARGET));
     /* occlusion queries: the ISP's visibility counters */
     assert(screen->caps.occlusion_query);
-    /* a draw samples up to a frame fragment's eight textures */
+    /* a draw samples up to a frame fragment's sixteen textures, of which GL reports eight */
     assert(screen->shader_caps[MESA_SHADER_FRAGMENT].max_texture_samplers == 8 &&
-           screen->shader_caps[MESA_SHADER_FRAGMENT].max_sampler_views == 8);
+           screen->shader_caps[MESA_SHADER_FRAGMENT].max_sampler_views == 16);
     /* the vertex stage's limits are the backend's, and its shaders come as NIR */
     {
         const struct pipe_shader_caps *vs = &screen->shader_caps[MESA_SHADER_VERTEX];

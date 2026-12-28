@@ -27,7 +27,7 @@ CONSTRUCTS = {
         "flat and smooth reads of one varying", "gradients of a rectangle texture",
         "indexed uniform in a branch condition",
         "indexed uniform in a per-pixel loop",
-        "indexed uniform range", "indexed uniform: integer", "input form", "instruction type",
+        "indexed uniform of two types", "indexed uniform range", "input form", "instruction type",
         "integer %s", "interpolation qualifier",
         "loop with a per-pixel exit (not yet qualified on the device)",
         "no array for scratch", "noperspective",
@@ -92,7 +92,7 @@ def emitted():
     fs = read("src/compiler/fs_nir.c")
     fragment = reasons(fs, statics(fs), r"\*reason|out->reason")
     pf = read("src/gallium/mesa/poulsback/poulsback_fragment.c")
-    for name in ("slots", "poulsback_fragment_create"):
+    for name in ("slots", "create_with"):
         text = body(pf, name)
         fragment |= reasons(text, {}, r"\*refusal") | set(re.findall(r'return "([^"]*)";', text))
     va = read("src/compiler/vertex_nir_adapter.c")

@@ -12,7 +12,7 @@
  * dwords (docs/internals/compiler/fragment.md#indexed-temporaries). */
 #define MEMORY_BASE 0x10000u
 
-/* An integer or Boolean needs the upload's conversion, which memory words do not get. */
+/* An integer or Boolean needs a conversion, which not every load of a memory word makes. */
 static inline bool only_f32(const struct glsl_type *type)
 {
     type = glsl_without_array(type);
@@ -28,6 +28,21 @@ static inline bool only_f32(const struct glsl_type *type)
 static inline bool indexable_f32(const struct glsl_type *type)
 {
     return (glsl_type_is_array(type) || glsl_type_is_matrix(type)) && only_f32(type);
+}
+/* An array or a matrix of dwords or Booleans, or a struct with one. */
+static inline bool indexable(const struct glsl_type *type)
+{
+    if (glsl_type_is_struct(type)) {
+        for (unsigned f = 0; f < glsl_get_length(type); f++)
+            if (indexable(glsl_get_struct_field(type, f)))
+                return true;
+        return false;
+    }
+    if (!glsl_type_is_array(type) && !glsl_type_is_matrix(type))
+        return false;
+    type = glsl_without_array(type);
+    return glsl_type_is_struct(type) || glsl_type_is_vector_or_scalar(type) ||
+           glsl_type_is_matrix(type);
 }
 
 /* INSTR as a load or store of VAR, or NULL. */
@@ -85,15 +100,17 @@ static inline bool constant_array(nir_function_impl *impl, const nir_variable *v
         const nir_const_value *value = nir_src_as_const_value(in->src[1]);
         for (unsigned c = 0; c < in->src[1].ssa->num_components; c++)
             if ((nir_intrinsic_write_mask(in) >> c & 1u) && at + c < words)
-                memory[at + c] = value[c].u32;
+                memory[at + c] = in->src[1].ssa->bit_size == 1 ? value[c].b : value[c].u32;
     }
     return indirect;
 }
 
 /* Moves such arrays of at least FEWEST words to MEMORY, *COUNT words so far of CAPACITY; one that
- * does not fit stays, and with WANTED one whose driver_location is not in that set. */
+ * does not fit stays, and with WANTED one whose driver_location is not in that set. INTEGERS: also
+ * those of integers and of Booleans, 0 or 1, whose loads have the destination type int32. */
 static inline bool arrays_to_memory(nir_shader *s, uint32_t *memory, uint32_t *count,
-                                    unsigned capacity, unsigned fewest, const BITSET_WORD *wanted)
+                                    unsigned capacity, unsigned fewest, const BITSET_WORD *wanted,
+                                    bool integers)
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(s);
     bool progress = false;
@@ -101,7 +118,10 @@ static inline bool arrays_to_memory(nir_shader *s, uint32_t *memory, uint32_t *c
     {
         unsigned words, align;
         const unsigned first = *count;
-        if (!glsl_type_is_array(var->type) || !only_f32(var->type))
+        const enum glsl_base_type base = glsl_get_base_type(glsl_without_array(var->type));
+        const bool boolean = base == GLSL_TYPE_BOOL,
+                   integer = boolean || base == GLSL_TYPE_INT || base == GLSL_TYPE_UINT;
+        if (!glsl_type_is_array(var->type) || !(integer ? integers : only_f32(var->type)))
             continue;
         dword_size_align(var->type, &words, &align);
         if (wanted && !BITSET_TEST(wanted, var->data.driver_location))
@@ -120,11 +140,12 @@ static inline bool arrays_to_memory(nir_shader *s, uint32_t *memory, uint32_t *c
                 nir_instr_remove(instr);
             } else {
                 b.cursor = nir_before_instr(instr);
-                nir_def_replace(
-                    &in->def, nir_load_uniform(&b, in->def.num_components, 32,
-                                               nir_build_deref_offset(&b, deref, dword_size_align),
-                                               .base = (int)(MEMORY_BASE + first), .range = words,
-                                               .dest_type = nir_type_float32));
+                nir_def *word =
+                    nir_load_uniform(&b, in->def.num_components, 32,
+                                     nir_build_deref_offset(&b, deref, dword_size_align),
+                                     .base = (int)(MEMORY_BASE + first), .range = words,
+                                     .dest_type = integer ? nir_type_int32 : nir_type_float32);
+                nir_def_replace(&in->def, boolean ? nir_ine_imm(&b, word, 0) : word);
             }
             nir_deref_instr_remove_if_unused(deref);
         }
@@ -206,18 +227,26 @@ static inline void local_clamp(nir_builder *b, nir_function_impl *impl, const ni
     }
 }
 /* Moves the F32 arrays and matrices a non-constant index reaches to scratch, one after another from
- * dword *WORDS. Offsets are in dwords, not NIR's bytes. Each index is clamped to its array: the
- * stage's address mask alone keeps an access in the area but not in the instance's own slice. Not
- * measured: whether a NaN index passes the clamp; the mask then still keeps it in the area. */
-static inline bool arrays_to_local(nir_shader *s, unsigned *words)
+ * dword *WORDS; ALL: also those of integers and of Booleans, and those in a struct, whose fields
+ * are arrays of their own then. An integer or a Boolean is stored as the F32 value that
+ * nir_lower_int_to_float makes of it, 1 for true: a constant one is converted here, as nothing
+ * tells that pass its type. Offsets are in dwords, not NIR's bytes. Each index is clamped to its
+ * array: the stage's address mask alone keeps an access in the area but not in the instance's own
+ * slice. A NaN index does not pass the clamp: MIN and MAX return the operand that is no NaN
+ * (HW-SHADER-019), so it reads element 0. */
+static inline bool arrays_to_local(nir_shader *s, unsigned *words, bool all)
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(s);
     nir_builder b = nir_builder_create(impl);
-    bool progress = false;
+    bool progress = all && nir_split_struct_vars(s, nir_var_function_temp);
     nir_foreach_function_temp_variable(var, impl)
     {
         unsigned size, align;
-        if (!indexable_f32(var->type) || !local_array(impl, var))
+        const struct glsl_type *element = glsl_without_array(var->type);
+        const enum glsl_base_type base = all ? glsl_get_base_type(element) : GLSL_TYPE_FLOAT;
+        if (!(all ? indexable(var->type) && !glsl_type_is_struct(element)
+                  : indexable_f32(var->type)) ||
+            !local_array(impl, var))
             continue;
         dword_size_align(var->type, &size, &align);
         local_clamp(&b, impl, var);
@@ -232,10 +261,15 @@ static inline bool arrays_to_local(nir_shader *s, unsigned *words)
             b.cursor = nir_before_instr(instr);
             offset = nir_iadd_imm(&b, nir_build_deref_offset(&b, deref, dword_size_align), *words);
             if (in->intrinsic == nir_intrinsic_load_deref) {
-                nir_def_replace(&in->def, nir_load_scratch(&b, in->def.num_components, 32, offset,
-                                                           .align_mul = 4));
+                nir_def *value =
+                    nir_load_scratch(&b, in->def.num_components, 32, offset, .align_mul = 4);
+                nir_def_replace(&in->def,
+                                base == GLSL_TYPE_BOOL ? nir_fneu_imm(&b, value, 0.0) : value);
             } else {
-                nir_store_scratch(&b, in->src[1].ssa, offset, .align_mul = 4,
+                nir_def *value = in->src[1].ssa;
+                if (base != GLSL_TYPE_FLOAT)
+                    value = base == GLSL_TYPE_BOOL ? nir_b2f32(&b, value) : nir_i2f32(&b, value);
+                nir_store_scratch(&b, value, offset, .align_mul = 4,
                                   .write_mask = nir_intrinsic_write_mask(in));
                 nir_instr_remove(instr);
             }

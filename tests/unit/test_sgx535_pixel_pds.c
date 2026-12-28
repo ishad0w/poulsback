@@ -168,7 +168,8 @@ int main(void)
         CHECK(!sgx535_pixel_pds_build(&r, &p));
         r.per_instance = 1;
         r.phase2 = 4;
-        CHECK(!sgx535_pixel_pds_build(&r, &p));
+        CHECK(sgx535_pixel_pds_build(&r, &p) &&
+              p.words[1] == (0x35000000u | ((0x710u >> 8) + 2u) << 1 | 1u));
     }
     {
         struct sgx535_pixel_pds_request r = {0x10, 2, 0,     SGX535_PIXEL_PDS_MAX_ITERATIONS,

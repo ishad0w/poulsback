@@ -911,7 +911,7 @@ static void dither_alpha_dead(void)
         count[rgb8] = got.frame.instruction_count;
     }
     poulsback_fragment_destroy(f);
-    CHECK(count[1] + 4u <= count[0] && (pixel[0] & 0xffffffu) == (pixel[1] & 0xffffffu) &&
+    CHECK(count[1] + 3u <= count[0] && (pixel[0] & 0xffffffu) == (pixel[1] & 0xffffffu) &&
           pixel[1] >> 24 == 0xffu);
     printf("dither alpha-dead: %u instructions on BGRA8, %u on RGB8, RGB %06x\n", count[0],
            count[1], pixel[0] & 0xffffffu);
@@ -4345,8 +4345,8 @@ static void alpha_test_elision(void)
         {ALPHA_TEXEL, true, ALPHA_STENCIL_PT, PIPE_FUNC_GREATER, 0.666f, 0x3f800000u, ALPHA_DROPPED,
          4},
         {ALPHA_KILL, true, ALPHA_PLAIN, PIPE_FUNC_GREATER, 0.666f, 0x3f800000u, ALPHA_DROPPED, 4},
-        {ALPHA_DEPTH, true, ALPHA_PLAIN, PIPE_FUNC_GREATER, 0.666f, 0x3f800000u, ALPHA_KEPT, 5},
-        {ALPHA_DEPTH, false, ALPHA_PLAIN, PIPE_FUNC_GREATER, 0.666f, 0x3f800000u, ALPHA_KEPT, 5},
+        {ALPHA_DEPTH, true, ALPHA_PLAIN, PIPE_FUNC_GREATER, 0.666f, 0x3f800000u, ALPHA_DROPPED, 5},
+        {ALPHA_DEPTH, false, ALPHA_PLAIN, PIPE_FUNC_GREATER, 0.666f, 0x3f800000u, ALPHA_DROPPED, 5},
         /* ALWAYS passes every alpha: dropped whatever its source; NEVER and a GEQUAL 0 that
          * passes every byte as well keep the test without a 1.0 alpha */
         {ALPHA_TEXEL, false, ALPHA_PLAIN, PIPE_FUNC_ALWAYS, 0.5f, 0x3f800000u, ALPHA_DROPPED, 0},
@@ -4360,7 +4360,7 @@ static void alpha_test_elision(void)
         {ALPHA_TEXEL, false, ALPHA_STENCIL_PT, PIPE_FUNC_ALWAYS, 0.0f, 0x3f800000u, ALPHA_DROPPED,
          4},
         {ALPHA_KILL, false, ALPHA_PLAIN, PIPE_FUNC_ALWAYS, 0.0f, 0x3f800000u, ALPHA_DROPPED, 4},
-        {ALPHA_DEPTH, false, ALPHA_PLAIN, PIPE_FUNC_ALWAYS, 0.0f, 0x3f800000u, ALPHA_KEPT, 5},
+        {ALPHA_DEPTH, false, ALPHA_PLAIN, PIPE_FUNC_ALWAYS, 0.0f, 0x3f800000u, ALPHA_DROPPED, 5},
         {ALPHA_TEXEL, false, ALPHA_PLAIN, PIPE_FUNC_NEVER, 0.0f, 0x3f800000u, ALPHA_KEPT, 4},
         {ALPHA_VARYING, true, ALPHA_PLAIN, PIPE_FUNC_GEQUAL, 0.0f, 0x3f800000u, ALPHA_KEPT, 4},
     };
@@ -4410,7 +4410,7 @@ static void alpha_test_elision(void)
         CHECK(same || frame[1].frame.phase2);
         dropped += same;
     }
-    CHECK(dropped == 24u);
+    CHECK(dropped == 27u);
 }
 
 /* FACTOR of a blend, by GL's table, for the pixel S over D under the blend colour K (alpha last) in
@@ -4716,8 +4716,8 @@ static void isolated_loop_fragment(void)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "isolated varying loop fixture");
-    /* the same loop with an alpha of 1.0: GREATER 0.666 passes everywhere, yet the per-instance
-     * program's alpha-tested draw stays refused (sgx535_fs_alpha_one), never drawn untested */
+    /* the same loop with an alpha of 1.0, which passes GREATER 0.666 everywhere
+     * (sgx535_fs_alpha_one) */
     nir_shader *one = nir_shader_clone(NULL, b.shader);
     nir_builder ob = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(one)));
     nir_foreach_block(block, nir_shader_get_entrypoint(one)) nir_foreach_instr(instr, block)
@@ -4739,7 +4739,7 @@ static void isolated_loop_fragment(void)
     const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &state, &refusal);
     CHECK(bound && !refusal && bound->per_instance == 1 && !bound->phase2);
     /* ONE, ZERO and COPY read nothing of the target and make an opaque object; the others a
-     * translucent one, which no stencil write goes with */
+     * translucent one */
     static const struct {
         bool translucent;
         struct sgx535_fs_epilogue_key key;
@@ -4779,21 +4779,29 @@ static void isolated_loop_fragment(void)
             state.isp.colormask = state.key.colormask;
             state.isp.stencil_test = stencil > 0;
             state.isp.front = state.isp.back = face;
-            const bool taken = !epilogues[e].translucent || stencil < 2;
+            /* pass types: 0 and 1, and with a test that hands a verdict back 4 and 2 */
+            const unsigned blends = epilogues[e].translucent, tested = blends ? 2 : 4;
             bound = poulsback_fragment_draw(f, &state, &refusal);
-            CHECK(taken == (bound != NULL) && !taken == (refusal != NULL));
-            if (bound)
-                CHECK(bound->per_instance == 1 && !bound->phase2 &&
-                      (bound->isp[0] >> 25 & 7u) == epilogues[e].translucent);
+            /* a stencil write with a translucent object of one phase is refused */
+            if (blends && stencil == 2)
+                CHECK(!bound && refusal);
+            else
+                CHECK(bound && !refusal && bound->per_instance == 1 &&
+                      (bound->phase2 != 0) == (stencil == 3) &&
+                      (bound->isp[0] >> 25 & 7u) == (stencil == 3 ? tested : blends));
             state.key.alpha_test = 1;
-            CHECK(!poulsback_fragment_draw(f, &state, &refusal) && refusal);
+            bound = poulsback_fragment_draw(f, &state, &refusal);
+            CHECK(bound && !refusal && bound->per_instance == 1 && bound->phase2 &&
+                  (bound->isp[0] >> 25 & 7u) == tested);
         }
     state = plain;
     state.key.alpha_test = 1;
-    CHECK(!poulsback_fragment_draw(f, &state, &refusal) && refusal);
-    /* ALWAYS drops the test of an accepted program only: this one stays refused */
+    bound = poulsback_fragment_draw(f, &state, &refusal);
+    CHECK(bound && !refusal && bound->per_instance == 1 && bound->phase2);
+    /* ALWAYS drops the test */
     state.feedback.alpha_func = PIPE_FUNC_ALWAYS;
-    CHECK(!poulsback_fragment_draw(f, &state, &refusal) && refusal);
+    bound = poulsback_fragment_draw(f, &state, &refusal);
+    CHECK(bound && !refusal && bound->per_instance == 1 && !bound->phase2);
     state.feedback.alpha_func = PIPE_FUNC_NEVER;
     poulsback_fragment_destroy(f);
     ralloc_free(b.shader);
@@ -4803,18 +4811,23 @@ static void isolated_loop_fragment(void)
     CHECK(poulsback_fragment_draw(f, &state, &refusal) && !refusal);
     state.key.alpha_test = 1, state.feedback.alpha_func = PIPE_FUNC_GREATER;
     state.feedback.alpha_ref = 170;
-    CHECK(!poulsback_fragment_draw(f, &state, &refusal) && refusal);
+    bound = poulsback_fragment_draw(f, &state, &refusal);
+    CHECK(bound && !refusal && bound->per_instance == 1 && !bound->phase2);
+    state.feedback.alpha_ref = 255;
+    bound = poulsback_fragment_draw(f, &state, &refusal);
+    CHECK(bound && !refusal && bound->per_instance == 1 && bound->phase2);
     poulsback_fragment_destroy(f);
     ralloc_free(one);
 }
 
-/* A per-pixel loop (its exit per pixel) with BOUND rounds at most (0: no static bound), and with
- * KILL a discard after it, which per-pixel flow refuses. Only that refused program is unrolled:
- * within the bounded retry's limit it draws plain, blended and alpha-tested with no per-instance
- * body and charges its code per pixel (poulsback_fragment_unrolled); past the limit (2000 rounds),
- * without a bound or without the discard it keeps per-pixel flow, and the discard's draw stays
- * refused with its reason. */
-static void bounded_loop_fragment(int bound, bool kill)
+/* A per-pixel loop (its exit per pixel) with BOUND rounds at most (0: no static bound), and what
+ * stands BEHIND it. Within the bounded retry's limit it is unrolled, which costs less than its
+ * rounds: it draws with no per-instance body and charges its code per pixel
+ * (poulsback_fragment_unrolled). Past the limit (2000 rounds) or without a bound it stays a loop:
+ * per-pixel flow takes a discard and a written depth and refuses a gradient. Each that draws does
+ * so plain, blended and alpha-tested. */
+enum behind_loop { NOTHING_BEHIND, KILL_BEHIND, DEPTH_BEHIND, GRADIENT_BEHIND };
+static void bounded_loop_fragment(int bound, enum behind_loop behind)
 {
     static const nir_shader_compiler_options options = {0};
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "bounded-loop");
@@ -4842,33 +4855,43 @@ static void bounded_loop_fragment(int bound, bool kill)
     nir_store_var(&b, count, nir_iadd_imm(&b, current, 1), 1);
     nir_pop_loop(&b, loop);
     nir_def *result = nir_load_var(&b, value);
-    if (kill)
+    if (behind == KILL_BEHIND)
         nir_terminate_if(&b, nir_flt_imm(&b, nir_channel(&b, result, 0), .3f));
+    if (behind == DEPTH_BEHIND)
+        nir_store_output(&b, nir_channel(&b, result, 0), zero, .write_mask = 1,
+                         .src_type = nir_type_float32,
+                         .io_semantics = {.location = FRAG_RESULT_DEPTH, .num_slots = 1});
+    if (behind == GRADIENT_BEHIND)
+        result = nir_fadd(&b, result, nir_ddx(&b, result));
     nir_store_output(&b, result, zero, .write_mask = 15, .src_type = nir_type_float32,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "bounded varying loop fixture");
-    const bool unrolled = kill && bound && bound <= 20;
+    const bool unrolled = bound && bound <= 20;
     const char *refusal = NULL;
     struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
-    CHECK(f && !refusal && poulsback_fragment_unrolled(f) == unrolled);
-    struct poulsback_fragment_state state = {
-        .height = 64, .key = {.colormask = 15}, .isp = {.colormask = 15}};
-    const struct poulsback_frame_fragment *drawn = poulsback_fragment_draw(f, &state, &refusal);
-    if (!unrolled) {
-        CHECK(kill ? !drawn && refusal : drawn && !refusal && drawn->per_instance == 1);
-    } else {
-        CHECK(drawn && !refusal && !drawn->per_instance);
-        state.key.blend = 1;
-        state.key.rgb_src = state.key.alpha_src = SGX535_FS_SRC_ALPHA;
-        state.key.rgb_dst = state.key.alpha_dst = SGX535_FS_ONE_MINUS_SRC_ALPHA;
-        drawn = poulsback_fragment_draw(f, &state, &refusal);
-        CHECK(drawn && !refusal && !drawn->per_instance);
-        state.key.blend = 0, state.key.alpha_test = 1;
-        state.feedback.alpha_func = PIPE_FUNC_GREATER, state.feedback.alpha_ref = 64;
-        drawn = poulsback_fragment_draw(f, &state, &refusal);
-        CHECK(drawn && !refusal && !drawn->per_instance);
+    if (behind == GRADIENT_BEHIND && !unrolled) {
+        CHECK(!f && refusal);
+        ralloc_free(b.shader);
+        return;
     }
+    CHECK(f && !refusal && poulsback_fragment_unrolled(f) == unrolled);
+    struct poulsback_fragment_state state = {.derivative_target = true,
+                                             .height = 64,
+                                             .key = {.colormask = 15},
+                                             .isp = {.colormask = 15}};
+    const bool feeds = behind == KILL_BEHIND || behind == DEPTH_BEHIND;
+    const struct poulsback_frame_fragment *drawn = poulsback_fragment_draw(f, &state, &refusal);
+    CHECK(drawn && !refusal && drawn->per_instance == !unrolled && (drawn->phase2 != 0) == feeds);
+    state.key.blend = 1;
+    state.key.rgb_src = state.key.alpha_src = SGX535_FS_SRC_ALPHA;
+    state.key.rgb_dst = state.key.alpha_dst = SGX535_FS_ONE_MINUS_SRC_ALPHA;
+    drawn = poulsback_fragment_draw(f, &state, &refusal);
+    CHECK(drawn && !refusal && drawn->per_instance == !unrolled && (drawn->phase2 != 0) == feeds);
+    state.key.blend = 0, state.key.alpha_test = 1;
+    state.feedback.alpha_func = PIPE_FUNC_GREATER, state.feedback.alpha_ref = 64;
+    drawn = poulsback_fragment_draw(f, &state, &refusal);
+    CHECK(drawn && !refusal && drawn->per_instance == !unrolled && drawn->phase2);
     poulsback_fragment_destroy(f);
     ralloc_free(b.shader);
 }
@@ -4911,9 +4934,10 @@ static struct poulsback_fragment *loop_read_fragment(int bound, bool behind, nir
     ralloc_free(b.shader);
     return f;
 }
-/* Per-pixel flow takes a read at an explicit LOD in the unit's own form and refuses the other
+/* Per-pixel flow takes a read at an explicit LOD that the unit filters, and refuses the other
  * forms; a loop that unrolls has no flow left and takes each of them. A read at the quad's LOD has
- * it from pixels that may have left the loop: only the unrolled program draws it. */
+ * it from pixels that may have left the loop: per-pixel flow draws it where the draw's texture says
+ * that every LOD reads level 0, and a change of that alone is another program. */
 static void loop_reads(void)
 {
     static const struct {
@@ -4923,8 +4947,9 @@ static void loop_reads(void)
         {true, {.result = SGX535_FS_RESULT_U8X4}},
         {true, {.result = SGX535_FS_RESULT_U8}},
         {false, {.result = SGX535_FS_RESULT_U88}},
-        {false, {.wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}}},
-        {false, {.wrap = {0, SGX535_FS_WRAP_MIRRORED}}},
+        {true, {.wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}}},
+        {true, {.wrap = {0, SGX535_FS_WRAP_MIRRORED}}},
+        {true, {.apron = SGX535_FS_APRON_BIAS}},
     };
     static const nir_tex_src_type extras[] = {nir_tex_src_lod, nir_tex_src_coord};
     for (unsigned bound = 0; bound <= 20; bound += 20)
@@ -4939,15 +4964,21 @@ static void loop_reads(void)
                                                                    .key = {.colormask = 15},
                                                                    .isp = {.colormask = 15},
                                                                    .texture = {[0] = &texture}};
-                    const char *why = NULL;
-                    const struct poulsback_frame_fragment *bound_draw =
-                        poulsback_fragment_draw(f, &state, &why);
-                    const bool taken = bound || (forms[k].flow && extras[x] == nir_tex_src_lod);
-                    CHECK(taken == (bound_draw != NULL) && !taken == (why != NULL));
-                    if (bound_draw)
-                        CHECK(bound_draw->per_instance == !bound);
-                    else if (extras[x] == nir_tex_src_lod)
-                        CHECK(strstr(why, "varying loop read form"));
+                    /* without the flag, with it and without it again */
+                    for (unsigned pass = 0; pass < 3; pass++) {
+                        const char *why = NULL;
+                        texture.level0 = pass == 1;
+                        const struct poulsback_frame_fragment *bound_draw =
+                            poulsback_fragment_draw(f, &state, &why);
+                        const bool level = extras[x] == nir_tex_src_lod || texture.level0,
+                                   taken = bound || (forms[k].flow && level);
+                        CHECK(taken == (bound_draw != NULL) && !taken == (why != NULL));
+                        if (bound_draw)
+                            CHECK(bound_draw->per_instance == !bound);
+                        else
+                            CHECK(strstr(why, level ? "varying loop read form"
+                                                    : "varying loop effect or flow"));
+                    }
                 }
                 poulsback_fragment_destroy(f);
             }
@@ -5115,8 +5146,8 @@ static void one_round_values(const struct one_round *form, bool guard,
  * step changes the counter, and is unrolled to it (fs_nir.c bound_one_body). It is not taken for
  * that where the step may leave the counter as it was: a step of 0 or one that rounding loses, a
  * start, step or sum that is a denormal or no finite number, which the USE may treat otherwise, and
- * a start or step that is no constant. Such a loop stays, per pixel, and is refused under the
- * guard. */
+ * a start or step that is no constant. Such a loop stays, per pixel, and takes the guard as its
+ * first exit. */
 static void one_round_loops(void)
 {
     static const struct {
@@ -5141,10 +5172,6 @@ static void one_round_loops(void)
             const enum sgx535_fs_status status = sgx535_fs_from_nir(shader, &ir);
             unsigned loops = 0;
             ralloc_free(shader);
-            if (guard && !cases[k].one) {
-                CHECK(status == SGX535_FS_ERR_UNSUPPORTED && strstr(ir.reason, "per-pixel branch"));
-                continue;
-            }
             CHECK(status == SGX535_FS_OK);
             for (uint32_t i = 0; i < ir.count; i++)
                 loops += ir.ir[i].op == SGX535_FS_LOOP;
@@ -5363,8 +5390,8 @@ static void guest_collision_fragments(void)
     CHECK(loc == VARYING_SLOT_TEX0 + 1 && dword == 2 && slots == SGX535_FS_MAX_VARYINGS);
 }
 
-/* A texture read in a per-pixel if flattens to a read for every pixel; a loop
- * under that if keeps the named refusal. */
+/* A texture read in a per-pixel if flattens to a read for every pixel; a loop under that if takes
+ * it as its first exit. */
 static void per_pixel_read_fragment(void)
 {
     static const nir_shader_compiler_options options = {0};
@@ -5406,10 +5433,13 @@ static void per_pixel_read_fragment(void)
         nir_validate_shader(b.shader, "per-pixel read fixture");
         static struct sgx535_fs_nir ir;
         enum sgx535_fs_status status = sgx535_fs_from_nir(b.shader, &ir);
-        CHECK(looped ? status == SGX535_FS_ERR_UNSUPPORTED && strstr(ir.reason, "per-pixel branch")
-                     : status == SGX535_FS_OK);
-        for (unsigned i = 0; !looped && i < ir.count; ++i)
-            CHECK(ir.ir[i].op != SGX535_FS_IF);
+        CHECK(status == SGX535_FS_OK);
+        unsigned loops = 0;
+        for (unsigned i = 0; i < ir.count; ++i) {
+            loops += ir.ir[i].op == SGX535_FS_LOOP;
+            CHECK(ir.ir[i].op != SGX535_FS_IF || loops);
+        }
+        CHECK(loops == looped);
         ralloc_free(b.shader);
     }
 }
@@ -5712,57 +5742,24 @@ static void array_select_fragment(void)
         scratch_use_none(&ir);
         ralloc_free(shader);
     }
-    /* the trees stay where scratch is refused: a derivative makes a quad program, which has no
-     * local accesses, and the program is the trees' */
-    {
-        nir_shader *shader = array_fragment(FORM_QUAD, 8);
-        static struct sgx535_fs_nir ir;
-        CHECK(sgx535_fs_from_nir(shader, &ir) == SGX535_FS_OK);
-        scratch_use_none(&ir);
-        CHECK(ir.count > 100u);
-        ralloc_free(shader);
-    }
-    /* On the device a 32-entry array in scratch read wrong values in valid pixels of a quad
-     * program (docs/internals/compiler/fragment.md#local-memory). So a quad program (a
-     * derivative, or a read at the quad's LOD) whose trees do not compile is refused with the
-     * trees' reason, not taken in scratch: no local access in its IR. */
-    static const unsigned quad_forms[] = {FORM_QUAD, FORM_TEXTURE};
-    for (unsigned c = 0; c < ARRAY_SIZE(quad_forms); ++c) {
-        nir_shader *shader = array_fragment(quad_forms[c], 32);
-        static struct sgx535_fs_nir ir;
-        const enum sgx535_fs_status status = sgx535_fs_from_nir(shader, &ir);
-        CHECK(status != SGX535_FS_OK && ir.reason &&
-              strcmp(ir.reason, "local memory in a quad program"));
-        scratch_use_none(&ir);
-        ralloc_free(shader);
-    }
-    /* the trees stay where a texture is read at the quad's LOD, whatever the sampler: the adapter
-     * has no sampler form (a plain read of a varying is direct, and keeps .skipinv), the draw has
-     * one, and a linear or wrapped read is not direct: a quad program, where scratch (cheaper
-     * here, FORM_DYNAMIC's 4 entries) would be refused as "local memory in a quad program", and
-     * the trees draw. The IR is compiled as the draw does with those forms. An explicit LOD is never
-     * the quad's: scratch stays. */
-    {
+    /* A quad program takes scratch as any other, where the trees do not fit (32 entries) and where
+     * a round costs less in scratch (4): one with a derivative, and one with a read at the quad's
+     * LOD or at an explicit one, whatever sampler a draw binds. */
+    static const unsigned quad_forms[] = {FORM_QUAD, FORM_TEXTURE, FORM_TEXTURE_LOD};
+    for (unsigned c = 0; c < 2u * ARRAY_SIZE(quad_forms); ++c) {
+        const unsigned entries = c & 1u ? 32u : 4u;
+        nir_shader *shader = array_fragment(quad_forms[c / 2u], entries);
         static struct sgx535_fs_nir ir;
         static struct sgx535_fs_program program;
-        struct sgx535_fs_key key;
-        nir_shader *shader = array_fragment(FORM_TEXTURE, 4);
         CHECK(sgx535_fs_from_nir(shader, &ir) == SGX535_FS_OK);
-        scratch_use_none(&ir);
-        CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &program) == SGX535_FS_OK);
-        key = ir.key;
-        key.sampler[0].linear = 1;
-        CHECK(sgx535_fs_compile(ir.ir, ir.count, &key, &program) == SGX535_FS_OK);
-        key = ir.key;
-        key.sampler[0].wrap[0] = key.sampler[0].wrap[1] = SGX535_FS_WRAP_REPEAT;
-        CHECK(sgx535_fs_compile(ir.ir, ir.count, &key, &program) == SGX535_FS_OK);
-        ralloc_free(shader);
-        shader = array_fragment(FORM_TEXTURE_LOD, 4);
-        CHECK(sgx535_fs_from_nir(shader, &ir) == SGX535_FS_OK);
-        scratch_use(&ir, 16u, 8u + 8u, 3u, 4u);
-        key = ir.key;
-        key.sampler[0].linear = 1;
-        CHECK(sgx535_fs_compile(ir.ir, ir.count, &key, &program) == SGX535_FS_OK);
+        scratch_use(&ir, 4u * entries, 8u + 8u, 3u, 4u);
+        for (unsigned sampler = 0; sampler < 3; ++sampler) {
+            struct sgx535_fs_key key = ir.key;
+            key.sampler[0].linear = sampler == 1u;
+            if (sampler == 2u)
+                key.sampler[0].wrap[0] = key.sampler[0].wrap[1] = SGX535_FS_WRAP_REPEAT;
+            CHECK(sgx535_fs_compile(ir.ir, ir.count, &key, &program) == SGX535_FS_OK);
+        }
         ralloc_free(shader);
     }
     glsl_type_singleton_decref();
@@ -6583,11 +6580,12 @@ static nir_shader *fs_far_shader(unsigned at, unsigned table)
     nir_validate_shader(b.shader, "fragment far fixture");
     return b.shader;
 }
-/* The adapter takes the uniform dwords below SGX535_FS_UNIFORM_DWORDS: a read of dword 1023 or of
- * the last, 4095, is a FETCH lane at its place in the draw's copy (the mask word grows with the
- * copy), a draw whose buffer ends a dword short of it is refused, and the next dword is named.
- * With the most array words the FETCH index reaches 8188 and the mask word 8191, the copy
- * 32,784 bytes. */
+/* The adapter takes the uniform dwords below SGX535_FS_UNIFORM_DWORDS: a read of dword 1023, of
+ * 4099, behind the most that GL gives a program, or of the last, 8191, is a FETCH lane at its place
+ * in the draw's copy (the mask word grows with the copy), a draw whose buffer ends a dword short of
+ * it is refused, and the next dword is named.
+ * Array words take their part of the copy: with the most of them dword 4095 is the last. The FETCH
+ * index reaches 8188 and the mask word 8191, the copy 32,784 bytes. */
 static void fragment_constant_range(void)
 {
     static struct sgx535_fs_nir ir;
@@ -6596,17 +6594,19 @@ static void fragment_constant_range(void)
     const struct {
         unsigned at, table;
     } cases[] = {{1023u, 0},
+                 {4099u, 0},
                  {SGX535_FS_UNIFORM_DWORDS - 1u, 0},
                  {SGX535_FS_UNIFORM_DWORDS, 0},
-                 {SGX535_FS_UNIFORM_DWORDS - 1u, SGX535_FS_MAX_MEMORY_WORDS}};
+                 {4095u, SGX535_FS_MAX_MEMORY_WORDS},
+                 {4096u, SGX535_FS_MAX_MEMORY_WORDS}};
     glsl_type_singleton_init_or_ref();
     for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
         const unsigned at = cases[i].at;
         nir_shader *shader = fs_far_shader(at, cases[i].table);
         const char *why = NULL;
-        if (at == SGX535_FS_UNIFORM_DWORDS) {
+        if (at + cases[i].table >= SGX535_FS_UNIFORM_DWORDS) {
             CHECK(sgx535_fs_from_nir(shader, &ir) == SGX535_FS_ERR_UNSUPPORTED);
-            CHECK(!strcmp(ir.reason, "uniform dword beyond 4095"));
+            CHECK(!strcmp(ir.reason, "uniform words"));
             ralloc_free(shader);
             continue;
         }
@@ -6645,14 +6645,91 @@ static void fragment_constant_range(void)
                 ir.ir[lane->src[0]].comp != 1)
                 continue;
             const unsigned word = ir.ir[lane->src[0]].index - ir.memory_words + lane->comp;
-            CHECK(word <= at &&
-                  stream_store[1u + ir.ir[lane->src[0]].index + lane->comp] == cb[word]);
+            /* the array's index is an integer */
+            const uint32_t want = word == 150u && cases[i].table
+                                      ? sgx535_sim_bits((float)(int32_t)cb[word])
+                                      : cb[word];
+            CHECK(word <= at && stream_store[1u + ir.ir[lane->src[0]].index + lane->comp] == want);
             found += word == at;
         }
         CHECK(found == 1u);
         poulsback_fragment_destroy(f);
         ralloc_free(shader);
     }
+    glsl_type_singleton_decref();
+}
+/* Integers and Booleans in the draw's copy: a table of each read at a pixel's index and 160 integers
+ * read by themselves, more than the constant words hold. The copy has their values as floats, those
+ * that a constant word of the kind has, and a dword nothing reads there as it is in the buffer. */
+static void fragment_copy_integers(void)
+{
+    enum {
+        TABLE = 3, /* the shortest that is fetched */
+        INTS = 4,
+        BOOLS = INTS + TABLE,
+        SINGLES = BOOLS + TABLE,
+        WORDS = SINGLES + 160
+    };
+    static const nir_shader_compiler_options options = {0};
+    static struct sgx535_fs_nir ir;
+    static uint32_t cb[WORDS];
+    glsl_type_singleton_init_or_ref();
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "fs-integers");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *i =
+        nir_f2i32(&b, nir_load_interpolated_input(
+                          &b, 1, 32, bary, zero, .dest_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1}));
+    nir_def *sum = nir_i2f32(&b, nir_load_uniform(&b, 1, 32, i, .base = INTS, .range = TABLE,
+                                                  .dest_type = nir_type_int32));
+    nir_def *truth =
+        nir_load_uniform(&b, 1, 32, i, .base = BOOLS, .range = TABLE, .dest_type = nir_type_bool32);
+    sum = nir_fadd(&b, sum, nir_b2f32(&b, nir_ine_imm(&b, truth, 0)));
+    for (unsigned w = SINGLES; w < WORDS; ++w)
+        sum = nir_fadd(&b, sum,
+                       nir_i2f32(&b, nir_load_uniform(&b, 1, 32, zero, .base = w, .range = 1,
+                                                      .dest_type = nir_type_int32)));
+    nir_store_output(&b, nir_vec4(&b, sum, sum, sum, sum), zero, .write_mask = 15,
+                     .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "fragment integers fixture");
+    static const uint32_t integers[] = {0xffffffffu, 0x80000000u, 0x7fffffffu, 16777217u, 0, 7u};
+    static const uint32_t truths[] = {0xffffffffu, 0, 1u, 0x80000000u};
+    for (unsigned w = 0; w < WORDS; ++w)
+        cb[w] = w >= BOOLS && w < SINGLES ? truths[w % ARRAY_SIZE(truths)]
+                                          : integers[w % ARRAY_SIZE(integers)];
+    const char *why = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &why);
+    struct poulsback_fragment_state state = {
+        .height = 32,
+        .key = {.target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15},
+        .isp = {.front_ccw = 1, .colormask = 15},
+        .cb0 = cb,
+        .bytes = sizeof(cb)};
+    CHECK(f && !why);
+    CHECK(sgx535_fs_from_nir(b.shader, &ir) == SGX535_FS_OK);
+    CHECK(ir.cb_words == WORDS && !ir.memory_words);
+    const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &state, &why);
+    CHECK(bound && !why);
+    CHECK(!poulsback_fragment_memory(f, (struct poulsback_ws_render *)&state, 7u, cb, sizeof(cb)));
+    unsigned single = 0;
+    for (unsigned w = 0; w < WORDS; ++w) {
+        const bool table = w >= INTS && w < SINGLES, truth_word = w >= BOOLS && w < SINGLES;
+        bool lane = table;
+        for (uint32_t k = 0; k < ir.count; ++k)
+            lane |= ir.ir[k].op == SGX535_FS_FETCHC && ir.ir[ir.ir[k].src[0]].comp == 1 &&
+                    ir.ir[ir.ir[k].src[0]].index + ir.ir[k].comp == w;
+        float want = truth_word ? (cb[w] ? 1.0f : 0.0f) : (float)(int32_t)cb[w];
+        if (!lane)
+            memcpy(&want, &cb[w], 4);
+        CHECK(!memcmp(&stream_store[1u + w], &want, 4));
+        single += lane && !table;
+    }
+    CHECK(single > 20u);
+    poulsback_fragment_destroy(f);
+    ralloc_free(b.shader);
     glsl_type_singleton_decref();
 }
 
@@ -6816,11 +6893,11 @@ static bool fs_has_kind(const struct sgx535_fs_program *p, uint32_t kind, uint32
     return false;
 }
 /* Without a fetch an indexed uniform is selects among direct reads of its array, the form
- * st/mesa's if-else trees had, every element an SA register: for an integer (the copy holds raw
- * bits; the elements its offset's stride reaches, ivec2 pairs: the y of each, or for the two
- * indexes of a matrix that give no stride the integer dwords of its variable), and for a float
- * a fetch cannot serve (a branch condition, a per-pixel loop), after the fetch's refusal. The
- * literals the compares need are SA words too. */
+ * st/mesa's if-else trees had, every element an SA register: for an integer of up to eight elements
+ * at a uniform's index (those its offset's stride reaches, ivec2 pairs: the y of each, or for the
+ * two indexes of a matrix that give no stride the integer dwords of its variable), and for a float
+ * in a branch condition, after the fetch's refusal. The literals the compares need are SA words
+ * too. A float read in a per-pixel loop is a fetch, as that costs less than twelve selects. */
 static void fragment_uniform_selects(void)
 {
     static struct sgx535_fs_nir ir;
@@ -6833,13 +6910,15 @@ static void fragment_uniform_selects(void)
                  {FI_PAIRS, 0x155u, 0, 1},
                  {FI_MATRIX, 0xffu, 0, 1},
                  {FI_BRANCH, 1u, 8u * 4u, 4},
-                 {FI_VLOOP, 0, 8u, 1}};
+                 {FI_VLOOP, 0, 0, 1}};
     glsl_type_singleton_init_or_ref();
     for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
-        nir_shader *shader = fs_index_shader(cases[c].form, 8);
+        const unsigned count = cases[c].form == FI_VLOOP ? 12 : 8;
+        nir_shader *shader = fs_index_shader(cases[c].form, count);
         CHECK(sgx535_fs_from_nir(shader, &ir) == SGX535_FS_OK);
         CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
-        CHECK(!ir.cb_words && !ir.memory_words && !fs_fetch_count(&ir));
+        CHECK(!ir.memory_words && !fs_fetch_count(&ir));
+        CHECK(ir.cb_words == (cases[c].form == FI_VLOOP ? 4u + count : 0u));
         for (uint32_t w = 0; w < 9u; ++w)
             CHECK(fs_has_kind(&p, SGX535_FS_CONSTANT_UNIFORM_INT, w) ==
                   !!(cases[c].integers >> w & 1u));
@@ -6882,6 +6961,7 @@ static float fs_eval(const struct sgx535_fs_nir *ir, const uint32_t *cb, uint32_
     memset(copy, 0, sizeof(copy));
     memcpy(copy, ir->memory, ir->memory_words * 4u);
     memcpy(copy + ir->memory_words, cb, ir->cb_words * 4u);
+    sgx535_fs_nir_integers(ir, cb, copy + ir->memory_words);
     for (uint32_t k = 0; k < ir->count; ++k) {
         const struct sgx535_fs_instruction *in = &ir->ir[k];
         float a[4] = {0};
@@ -7250,7 +7330,7 @@ static void fragment_uniform_fetch_loop(void)
 /* Refusals that stay refusals, with the reason the program is refused for: a retry as selects
  * or as a fetch in the invalid pixels that the adapter itself refuses leaves the first reason (a
  * second colour output is the adapter's to refuse, beside a branch condition's fetch), a fetch past
- * the buffer's 4,096 dwords has no retry, and a variable shorter than the load is no fetch (and no
+ * the buffer's 8,192 dwords has no retry, and a variable shorter than the load is no fetch (and no
  * selects). */
 static void fragment_uniform_refusals(void)
 {
@@ -7259,7 +7339,7 @@ static void fragment_uniform_refusals(void)
         unsigned form, count;
         const char *reason;
     } cases[] = {{FI_TWICE, 8, "indexed uniform in a branch condition"},
-                 {FI_VEC4, 1024, "uniform dword beyond 4095"},
+                 {FI_VEC4, 2048, "uniform words"},
                  {FI_RANGE, 1, "indexed uniform range"}};
     glsl_type_singleton_init_or_ref();
     for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
@@ -10629,7 +10709,7 @@ static void local_constant_clamp(void)
                   nir_fadd(&b, nir_load_array_var(&b, f, nir_imm_int(&b, -1)),
                            nir_load_array_var_imm(&b, f, 3)),
                   1);
-    CHECK(arrays_to_local(b.shader, &words) && words == MIXED_FLOATS);
+    CHECK(arrays_to_local(b.shader, &words, false) && words == MIXED_FLOATS);
     nir_opt_constant_folding(b.shader);
     nir_foreach_block(block, b.impl) nir_foreach_instr(instr, block)
     {
@@ -11575,9 +11655,7 @@ static void link_refusal(void)
      * only by the spill (docs/internals/compiler/fragment.md#temporaries-by-spill), and such a
      * program links. With a texture read of implicit LOD a draw's sampler form that is not the
      * PDS's direct read (an NPOT LINEAR apron, a wrap in USE) makes it a quad program, which
-     * takes no spill and refuses its temporaries; a draw whose every read is direct runs it. The
-     * limit is the draw's, not the program's: the program links, and only those draws are
-     * skipped. */
+     * takes the spill too. */
     for (unsigned texture = 0; texture < 2; texture++) {
         const unsigned length = LONG_WIDE | (texture ? LONG_TEXTURE : 0) | 80u;
         nir_shader *shader = long_shader(MESA_SHADER_FRAGMENT, length);
@@ -11592,6 +11670,13 @@ static void link_refusal(void)
             for (uint32_t k = 1; k < program->constant_count; k++)
                 local |= program->constant[k].kind == SGX535_FS_CONSTANT_LOCAL;
             CHECK(local);
+            for (unsigned sampler = 0; texture && sampler < 2; sampler++) {
+                struct sgx535_fs_key key = ir->key;
+                key.sampler[0].linear = !sampler;
+                if (sampler)
+                    key.sampler[0].wrap[0] = key.sampler[0].wrap[1] = SGX535_FS_WRAP_REPEAT;
+                CHECK(sgx535_fs_compile(ir->ir, ir->count, &key, program) == SGX535_FS_OK);
+            }
             if (POULSBACK_SELFCHECK) { /* a release build does not read the switch */
                 sgx535_fs_no_spill = true;
                 CHECK(sgx535_fs_compile(ir->ir, ir->count, &ir->key, program) ==
@@ -11628,9 +11713,10 @@ static void link_refusal(void)
  * N, by a loop whose exit compares X with the entry the loop's index selects; the colour is then
  * read from a second uniform table, of vec4s, at the index before the one found (transparent
  * black before the first stop). Dwords: N at 0, the stops at 4, the colours at 4 + STOPS. The
- * exit's condition reads an indexed uniform in a per-pixel loop inside a per-pixel branch, which
- * no form the adapter has takes (selects, a fetch in the invalid pixels). */
-static nir_shader *stop_search_shader(unsigned stops)
+ * exit's condition reads an indexed uniform in a per-pixel loop inside a per-pixel branch: the
+ * loop draws with the branch as its first exit. SLOPE adds X's gradient to the colour, which no
+ * per-pixel loop has beside it. */
+static nir_shader *stop_search_shader(unsigned stops, bool slope)
 {
     static const nir_shader_compiler_options options = {0};
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "stop-search");
@@ -11668,8 +11754,10 @@ static nir_shader *stop_search_shader(unsigned stops)
                       15);
     }
     nir_pop_if(&b, NULL);
-    nir_store_output(&b, nir_load_var(&b, color), zero, .write_mask = 15,
-                     .src_type = nir_type_float32,
+    nir_def *result = nir_load_var(&b, color);
+    if (slope)
+        result = nir_fadd(&b, result, nir_ddx(&b, x));
+    nir_store_output(&b, result, zero, .write_mask = 15, .src_type = nir_type_float32,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "stop search");
@@ -11678,7 +11766,8 @@ static nir_shader *stop_search_shader(unsigned stops)
 /* A construct the GPU path does not take leaves a linked program: the link's compile
  * (report_compile_error) makes the refused CSO, with no message, its reason named for its skipped
  * draws, as the compile without the flag does. glamor (xserver's glamor_link_glsl_prog) ends the
- * X server on any failed link: its gradient programs (18 stops) have this shape. */
+ * X server on any failed link: its gradient programs (18 stops) have this shape without the slope,
+ * and those draw. */
 static void link_construct(void)
 {
     static struct poulsback_context d;
@@ -11690,16 +11779,17 @@ static void link_construct(void)
     poulsback_context_state_init(&d);
     poulsback_nir_screen_init(&screen);
     d.base.screen = &screen;
-    for (unsigned flag = 0; flag < 2; flag++) {
+    for (unsigned form = 0; form < 4; form++) {
+        const bool flag = form & 1u, slope = form & 2u;
         struct pipe_shader_state ps = {.type = PIPE_SHADER_IR_NIR,
-                                       .ir.nir = stop_search_shader(18),
+                                       .ir.nir = stop_search_shader(18, slope),
                                        .report_compile_error = flag};
         struct state *s = d.base.create_fs_state(&d.base, &ps);
-        if (!s || ps.error_message || !s->u.fs.refused)
-            fprintf(stderr, "link construct %u: CSO %p, refusal %s, message %s\n", flag, (void *)s,
+        if (!s || ps.error_message || s->u.fs.refused != slope)
+            fprintf(stderr, "link construct %u: CSO %p, refusal %s, message %s\n", form, (void *)s,
                     s ? s->u.fs.refusal : "(none)", ps.error_message ? ps.error_message : "(none)");
-        CHECK(s && !ps.error_message && !d.error && s->u.fs.refused &&
-              !strcmp(s->u.fs.refusal, reason));
+        CHECK(s && !ps.error_message && !d.error && s->u.fs.refused == slope &&
+              (!slope || !strcmp(s->u.fs.refusal, reason)));
         if (s)
             d.base.delete_fs_state(&d.base, s);
         free(ps.error_message);
@@ -12500,10 +12590,9 @@ int main(void)
     isolated_loop_fragment();
     eleven_varyings_fragment();
     guest_collision_fragments();
-    bounded_loop_fragment(20, true);   /* unrolled */
-    bounded_loop_fragment(20, false);  /* per-pixel flow accepts it: kept */
-    bounded_loop_fragment(2000, true); /* past the unroll limit: kept, refused */
-    bounded_loop_fragment(0, true);    /* no static bound: kept, refused */
+    static const int bounds[] = {20, 2000, 0}; /* 2000: past the unroll limit */
+    for (unsigned k = 0; k < 3u * 4u; k++)
+        bounded_loop_fragment(bounds[k % 3u], (enum behind_loop)(k / 3u));
     loop_reads();
     gradient_reads();
     one_round_loops();
@@ -12518,6 +12607,7 @@ int main(void)
     fragment_constant_copy();
     fragment_memory_alpha();
     fragment_constant_range();
+    fragment_copy_integers();
     fragment_uniform_outside();
     fragment_uniform_selects();
     fragment_uniform_selects_reverse();

@@ -426,7 +426,6 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
         tested_state(&f->reduction[reduction(f, s)], s, &copy);
     const struct sgx535_fs_epilogue_key *key = &t->key;
     const char *why = NULL;
-    bool fit;
     poulsback_fragment_draw(f, s, &why);
     CHECK(f->body[0].id && !f->body[1].id);
     whole = f->body[0];
@@ -453,8 +452,7 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
         CHECK((whole.program.color_form != SGX535_FS_COLOR_FLOAT) ==
               (combines && program == BYTES));
     }
-    CHECK(!link_variant(&whole, &opaque, &with, &fit) &&
-          !link_variant(&dead, &opaque, &without, &fit));
+    CHECK(!link_variant(&whole, &opaque, &with) && !link_variant(&dead, &opaque, &without));
     const bool reads_alpha =
         key->alpha_test || (key->blend && key->rgb_src == SGX535_FS_SRC_ALPHA) || key->logic ||
         key->stencil_pt || (key->target != SGX535_FS_TARGET_RGB8 && key->colormask & 8u);
@@ -464,7 +462,7 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
                (whole.program.alpha_values && shorter && !sgx535_fs_epilogue_no_color(key)));
     w->bytes = w->dead && whole.program.alpha_dead_bytes;
     w->packed = w->dead && dead.packed && !whole.packed;
-    w->drawn = !link_variant(w->dead ? &dead : &whole, key, &w->linked, &fit);
+    w->drawn = !link_variant(w->dead ? &dead : &whole, key, &w->linked);
     poulsback_fragment_destroy(f);
 }
 static bool linked_same(const struct sgx535_fs_variant *a, const struct sgx535_fs_variant *b)

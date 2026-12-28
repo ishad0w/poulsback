@@ -25,3 +25,4 @@ bitmap-no-memory.patch
 generic0-client-array.patch
 hud-no-uniforms.patch
 arb-program-reload.patch
+linked-samplers.patch

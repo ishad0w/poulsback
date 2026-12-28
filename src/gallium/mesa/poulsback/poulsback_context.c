@@ -384,17 +384,23 @@ static bool stippled(const struct poulsback_context *c, enum mesa_prim mode)
 /* Consumes NIR. NULL: REFUSAL holds "WHAT: reason", which later draws name without compiling
  * again. */
 static struct poulsback_fragment *variant_create(nir_shader *nir, const char *what,
-                                                 char refusal[64])
+                                                 uint32_t reserved, char refusal[64])
 {
     const char *why = "memory";
     struct poulsback_fragment *f = NULL;
     if (nir) {
-        f = poulsback_fragment_create(nir, &why);
+        f = reserved ? poulsback_fragment_create_reserved(nir, reserved, &why)
+                     : poulsback_fragment_create(nir, &why);
         ralloc_free(nir);
     }
     if (!f)
         snprintf(refusal, 64, "%s: %s", what, why);
     return f;
+}
+/* F is a form of FS, or NULL. */
+static void note_guard(struct state *fs, const struct poulsback_fragment *f)
+{
+    fs->u.fs.guarded |= f && poulsback_fragment_guarded(f);
 }
 /* The texture units that take the sprite coordinate (GL_COORD_REPLACE, points only). Bit k of
  * sprite_coord_enable is unit k; bit 8 is gl_PointCoord's own. */
@@ -430,7 +436,7 @@ static uint8_t unproj_find(const struct poulsback_context *c)
            fs->u.fs.proj_mask;
 }
 /* unproj_find's answer, kept until one of the three states it reads is bound. */
-static uint8_t unproj_mask(struct poulsback_context *c)
+static ALWAYS_INLINE uint8_t unproj_mask(struct poulsback_context *c)
 {
     if (!c->unproj_known || POULSBACK_SELFCHECK) {
         const uint8_t mask = unproj_find(c);
@@ -461,19 +467,30 @@ static void unproj_prepare(struct poulsback_context *c, enum mesa_prim mode)
     fs->u.fs.unproj[slot].tried = true;
     fs->u.fs.unproj[slot].fragment =
         variant_create(poulsback_nir_drop_unit_projector_fragment(fs->u.fs.nir, mask),
-                       "unit projector", unused_refusal);
+                       "unit projector", 0, unused_refusal);
+    note_guard(fs, fs->u.fs.unproj[slot].fragment);
     fs->u.fs.unproj_next = (uint8_t)((slot + 1u) & 3u);
 }
 
-/* The program a draw of MODE runs. fold_current and twin_current are set only while a draw is
- * prepared. */
-static struct poulsback_fragment *draw_fragment(struct poulsback_context *c, enum mesa_prim mode)
+/* Whether the draw needs a second phase that F, one of the program's forms, does not link: its
+ * per-pixel loops stand in an if, and the draw tests alpha or may take the stencil workaround
+ * (docs/internals/mesa/draw-state.md#stencil-writes-under-a-cut-draw-mask). A stencil write counts
+ * under a whole mask too: the draw may go in bands, which cut it, after its vertex program is
+ * linked to the form. */
+static bool guard_in_the_way(struct poulsback_context *c, const struct poulsback_fragment *f)
+{
+    if (!f || !poulsback_fragment_guarded(f))
+        return false;
+    const struct pipe_rasterizer_state *rs = &c->bound[RASTER]->u.raster;
+    const struct poulsback_fragment_state *s = poulsback_context_fragment_state(c, rs->flatshade);
+    return s && (s->key.alpha_test || poulsback_fragment_writes_stencil(&s->isp));
+}
+
+/* The form for the draw's vertex program, uniforms and coordinates. fold_current and twin_current
+ * are set only while a draw is prepared. */
+static ALWAYS_INLINE struct poulsback_fragment *value_fragment(struct poulsback_context *c)
 {
     const struct state *fs = c->bound[FS];
-    if (stippled(c, mode))
-        return fs->u.fs.stipple;
-    if (sprite_mask(c, mode))
-        return fs->u.fs.sprite;
     const uint8_t mask = unproj_mask(c);
     if (mask)
         for (unsigned i = 0; i < 4u; i++)
@@ -483,6 +500,30 @@ static struct poulsback_fragment *draw_fragment(struct poulsback_context *c, enu
     return fs->u.fs.fold_current   ? fs->u.fs.fold_current
            : fs->u.fs.twin_current ? fs->u.fs.twin_current
                                    : fs->u.fs.backend;
+}
+static void unguarded_prepare(struct poulsback_context *c, enum mesa_prim mode)
+{
+    struct state *fs = c->bound[FS];
+    const char *why;
+    if (!fs->u.fs.guarded || fs->u.fs.unguarded_tried || stippled(c, mode) ||
+        sprite_mask(c, mode) || !guard_in_the_way(c, value_fragment(c)))
+        return;
+    fs->u.fs.unguarded_tried = true;
+    fs->u.fs.unguarded = poulsback_fragment_create_unguarded(fs->u.fs.nir, 0, &why);
+    if (!fs->u.fs.unguarded)
+        POULSBACK_TRACE("fs: no form without the guard round its loops: %s\n", why);
+}
+
+/* The program a draw of MODE runs. */
+static struct poulsback_fragment *draw_fragment(struct poulsback_context *c, enum mesa_prim mode)
+{
+    const struct state *fs = c->bound[FS];
+    if (stippled(c, mode))
+        return fs->u.fs.stipple;
+    if (sprite_mask(c, mode))
+        return fs->u.fs.sprite;
+    struct poulsback_fragment *f = value_fragment(c);
+    return fs->u.fs.unguarded && guard_in_the_way(c, f) ? fs->u.fs.unguarded : f;
 }
 /* Compile budget of a program's uniform-value and twin variants
  * (docs/internals/mesa/draw-state.md#uniform-value-variants): FOLD_TOKENS compiles, at most one a
@@ -562,6 +603,20 @@ static bool fold_seen(struct poulsback_context *c, const struct state *fs,
     *room = (struct poulsback_fold_note){.hash = hash, .first = frame, .last = frame};
     return false;
 }
+/* The constant words that each further program leaves free (room_make, fold_room_make). */
+static const uint8_t room_reserved[] = {SGX535_FS_EPILOGUE_WORDS -
+                                            (SGX535_FS_MAX_CONSTANTS - SGX535_FS_BODY_CONSTANTS),
+                                        32, SGX535_FS_BODY_CONSTANTS};
+/* The program with the uniforms' values KEY, with RESERVED constant words left free. */
+static struct poulsback_fragment *fold_create(const struct state *fs,
+                                              const uint32_t key[SGX535_FS_FOLDS],
+                                              uint32_t reserved, char refusal[64])
+{
+    nir_shader *nir = nir_shader_clone(NULL, fs->u.fs.nir);
+    if (nir)
+        sgx535_fs_nir_fold(nir, fs->u.fs.fold, key, fs->u.fs.folds);
+    return variant_create(nir, "uniform fold", reserved, refusal);
+}
 /* NULL: the program itself draws; with fold_waits, as KEY is new and the budget is left alone. KEY
  * compiles at its first sight when it is the program's first, or NOW: the program cannot draw. */
 static struct poulsback_fragment *fold_variant(struct poulsback_context *c, struct state *fs,
@@ -574,7 +629,8 @@ static struct poulsback_fragment *fold_variant(struct poulsback_context *c, stru
             !memcmp(fs->u.fs.fold_slot[at].key, key, sizeof(fs->u.fs.fold_slot[at].key))) {
             fs->u.fs.fold_slot[at].used = ++fs->u.fs.fold_uses;
             fs->u.fs.fold_last = (uint8_t)at;
-            return fs->u.fs.fold_slot[at].fragment;
+            c->fold_short = fs->u.fs.fold_slot[at].aside;
+            return c->fold_short ? NULL : fs->u.fs.fold_slot[at].fragment;
         }
         if (fs->u.fs.fold_slot[at].used < fs->u.fs.fold_slot[victim].used)
             victim = at;
@@ -586,11 +642,8 @@ static struct poulsback_fragment *fold_variant(struct poulsback_context *c, stru
     if (!fold_admit(c, fs))
         return NULL;
     const uint64_t start = poulsback_metrics_clock();
-    nir_shader *nir = nir_shader_clone(NULL, fs->u.fs.nir);
-    if (nir)
-        sgx535_fs_nir_fold(nir, fs->u.fs.fold, key, fs->u.fs.folds);
     char refusal[64];
-    struct poulsback_fragment *f = variant_create(nir, "uniform fold", refusal);
+    struct poulsback_fragment *f = fold_create(fs, key, 0, refusal);
     poulsback_metrics_compiled(POULSBACK_METRICS_FS_FOLD);
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_FS_FOLD, start);
     /* traced only: the draw runs the program, and is skipped where that is refused too */
@@ -607,6 +660,10 @@ static struct poulsback_fragment *fold_variant(struct poulsback_context *c, stru
     poulsback_fragment_destroy(fs->u.fs.fold_slot[victim].fragment);
     memcpy(fs->u.fs.fold_slot[victim].key, key, sizeof(fs->u.fs.fold_slot[victim].key));
     fs->u.fs.fold_slot[victim].fragment = f;
+    note_guard(fs, f);
+    poulsback_fragment_destroy(fs->u.fs.fold_slot[victim].room.other);
+    fs->u.fs.fold_slot[victim].room = (struct poulsback_room){0};
+    fs->u.fs.fold_slot[victim].aside = false;
     fs->u.fs.fold_slot[victim].used = ++fs->u.fs.fold_uses;
     fs->u.fs.fold_last = (uint8_t)victim;
     return f;
@@ -615,7 +672,7 @@ static void fold_choose(struct poulsback_context *c, bool now)
 {
     struct state *fs = c->bound[FS];
     uint32_t key[SGX535_FS_FOLDS];
-    c->fold_waits = false;
+    c->fold_waits = c->fold_short = false;
     if (!fold_key(fs, c->constant[1].data, c->constant[1].bytes, key))
         return;
     fs->u.fs.fold_current = fold_variant(c, fs, key, now);
@@ -626,7 +683,8 @@ static void fold_choose(struct poulsback_context *c, bool now)
 static void fold_prepare(struct poulsback_context *c, enum mesa_prim mode)
 {
     const struct state *fs = c->bound[FS];
-    if (fs->u.fs.folds && draw_fragment(c, mode) == fs->u.fs.backend)
+    if (fs->u.fs.folds && !stippled(c, mode) && !sprite_mask(c, mode) &&
+        value_fragment(c) == fs->u.fs.backend)
         fold_choose(c, fs->u.fs.refused);
 }
 /* A variant the backend refuses stays refused for its unit mask. */
@@ -639,10 +697,158 @@ static bool sprite_prepare(struct poulsback_context *c, enum mesa_prim mode)
     if (mask != fs->u.fs.sprite_mask) {
         poulsback_fragment_destroy(fs->u.fs.sprite);
         fs->u.fs.sprite_mask = (uint8_t)mask;
+        poulsback_fragment_destroy(fs->u.fs.room[ROOM_SPRITE].other);
+        fs->u.fs.room[ROOM_SPRITE] = (struct poulsback_room){0};
         fs->u.fs.sprite = variant_create(poulsback_nir_sprite_fragment(fs->u.fs.nir, mask),
-                                         "point sprite coordinates", fs->u.fs.sprite_refusal);
+                                         "point sprite coordinates", 0, fs->u.fs.sprite_refusal);
     }
     return fs->u.fs.sprite || refused(c, fs->u.fs.sprite_refusal);
+}
+/* The room of the program that FRAGMENT stands for: a stipple's, the sprites', the one without a
+ * guard round its loops or the bound one. */
+static struct poulsback_room *room_of(struct state *fs, const struct poulsback_fragment *fragment)
+{
+    return &fs->u.fs.room[!fragment                        ? ROOM_BOUND
+                          : fragment == fs->u.fs.stipple   ? ROOM_POLYGONS
+                          : fragment == fs->u.fs.sprite    ? ROOM_SPRITE
+                          : fragment == fs->u.fs.unguarded ? ROOM_UNGUARDED
+                                                           : ROOM_BOUND];
+}
+/* Whether room_make has a program left to try for FRAGMENT. */
+static bool room_left(const struct poulsback_context *c, const struct poulsback_fragment *fragment)
+{
+    struct state *fs = c->bound[FS];
+    const struct poulsback_room *r = room_of(fs, fragment);
+    return !c->call_drawn && !fs->u.fs.refused &&
+           (r->tries < ARRAY_SIZE(room_reserved) || (r->other && !r->on));
+}
+/* F in PROGRAM's place for the open call, or without F the last one made, once in a call. */
+static bool room_put(struct poulsback_room *r, struct poulsback_fragment **program,
+                     struct poulsback_fragment *f)
+{
+    if (!f && (r->on || !r->other))
+        return false;
+    if (f && r->on) {
+        poulsback_fragment_destroy(*program);
+    } else {
+        if (f)
+            poulsback_fragment_destroy(r->other);
+        else
+            f = r->other;
+        r->other = *program;
+    }
+    r->on = true;
+    *program = f;
+    return true;
+}
+/* The call has ended: the program with more room stays where it DREW. Else the one before it comes
+ * back, for the draws that it does. */
+static bool room_settle(struct poulsback_room *r, struct poulsback_fragment **program, bool drew)
+{
+    if (!r->on)
+        return false;
+    struct poulsback_fragment *const last = *program;
+    if (drew) {
+        poulsback_fragment_destroy(r->other);
+        r->other = NULL;
+    } else {
+        *program = r->other;
+        r->other = last;
+    }
+    r->on = false;
+    return !drew;
+}
+/* The program that a draw of MODE has made with more room. */
+static struct poulsback_fragment **room_program(struct poulsback_context *c, enum mesa_prim mode)
+{
+    struct state *fs = c->bound[FS];
+    if (stippled(c, mode))
+        return &fs->u.fs.stipple;
+    if (sprite_mask(c, mode))
+        return &fs->u.fs.sprite;
+    return fs->u.fs.unguarded && draw_fragment(c, mode) == fs->u.fs.unguarded ? &fs->u.fs.unguarded
+                                                                              : &fs->u.fs.backend;
+}
+/* The program of a draw of MODE again when its epilogue or textures want more constants than it
+ * leaves: so many words more stay free (sgx535_fs_from_nir_reserved), first what the longest
+ * epilogue takes, at last all that the program can do without. After these the last one is tried
+ * again without a compile. It takes the other one's place (room_settle), and the bound program then
+ * keeps its projectors. False after the last, or for want of memory: a later draw then tries the
+ * same again. */
+static bool room_make(struct poulsback_context *c, enum mesa_prim mode)
+{
+    struct state *fs = c->bound[FS];
+    const unsigned mask = sprite_mask(c, mode);
+    const bool stipple = stippled(c, mode);
+    struct poulsback_fragment **program = room_program(c, mode);
+    const bool unguarded = program == &fs->u.fs.unguarded;
+    struct poulsback_room *r = room_of(fs, *program);
+    nir_shader *own = stipple ? poulsback_nir_stipple_fragment(fs->u.fs.nir, fs->u.fs.stipple_unit)
+                      : mask  ? poulsback_nir_sprite_fragment(fs->u.fs.nir, mask)
+                              : NULL;
+    struct poulsback_fragment *f = NULL;
+    const char *why = "";
+    while (!f && (own || !(stipple || mask)) && r->tries < ARRAY_SIZE(room_reserved)) {
+        f = unguarded
+                ? poulsback_fragment_create_unguarded(fs->u.fs.nir, room_reserved[r->tries], &why)
+                : poulsback_fragment_create_reserved(own ? own : fs->u.fs.nir,
+                                                     room_reserved[r->tries], &why);
+        if (!f && !strcmp(why, "memory"))
+            break;
+        ++r->tries;
+    }
+    ralloc_free(own);
+    const bool first = !r->on;
+    if ((!f && r->tries < ARRAY_SIZE(room_reserved)) || !room_put(r, program, f))
+        return false;
+    note_guard(fs, *program);
+    if (first && program == &fs->u.fs.backend) {
+        r->proj_mask = fs->u.fs.proj_mask;
+        fs->u.fs.proj_mask = 0;
+        c->unproj_known = false;
+    }
+    return true;
+}
+/* The same for the current call's variant (fold_last), where the program does not draw either. One
+ * that stood aside comes back as it is first. */
+static bool fold_room_make(struct poulsback_context *c)
+{
+    struct state *fs = c->bound[FS];
+    const unsigned at = fs->u.fs.fold_last;
+    struct poulsback_room *r = &fs->u.fs.fold_slot[at].room;
+    struct poulsback_fragment *f = NULL;
+    char refusal[64];
+    if (fs->u.fs.fold_slot[at].aside) {
+        fs->u.fs.fold_slot[at].aside = false;
+    } else {
+        while (!f && r->tries < ARRAY_SIZE(room_reserved)) {
+            f = fold_create(fs, fs->u.fs.fold_slot[at].key, room_reserved[r->tries], refusal);
+            if (!f && !strcmp(refusal, "uniform fold: memory"))
+                return false;
+            ++r->tries;
+        }
+        if (!room_put(r, &fs->u.fs.fold_slot[at].fragment, f))
+            return false;
+        note_guard(fs, fs->u.fs.fold_slot[at].fragment);
+    }
+    fs->u.fs.fold_current = fs->u.fs.fold_slot[at].fragment;
+    return true;
+}
+/* At the end of a call of MODE: which programs stay (room_settle). */
+static void rooms_settle(struct poulsback_context *c, enum mesa_prim mode)
+{
+    struct state *fs = c->bound[FS];
+    struct poulsback_fragment **const program[ROOMS] = {&fs->u.fs.backend, &fs->u.fs.unguarded,
+                                                        &fs->u.fs.stipple, &fs->u.fs.sprite},
+                                      **const variant =
+                                          &fs->u.fs.fold_slot[fs->u.fs.fold_last].fragment;
+    const struct poulsback_fragment *drew = c->call_drawn ? draw_fragment(c, mode) : NULL;
+    for (unsigned i = 0; i < ROOMS; i++)
+        if (room_settle(&fs->u.fs.room[i], program[i], drew == *program[i]) && i == ROOM_BOUND) {
+            fs->u.fs.proj_mask = fs->u.fs.room[i].proj_mask;
+            c->unproj_known = false;
+        }
+    room_settle(&fs->u.fs.fold_slot[fs->u.fs.fold_last].room, variant, drew == *variant);
 }
 /* Gallium's pattern counts rows from the window's top, gl_FragCoord from its bottom: the texture's
  * row T is the pattern's row (height - 1 - T) mod 32. Before the frame opens, as the write flushes
@@ -666,7 +872,7 @@ static bool stipple_prepare(struct poulsback_context *c, enum mesa_prim mode)
                      "polygon stipple sampler");
         else
             fs->u.fs.stipple = variant_create(poulsback_nir_stipple_fragment(fs->u.fs.nir, unit),
-                                              "polygon stipple", fs->u.fs.stipple_refusal);
+                                              "polygon stipple", 0, fs->u.fs.stipple_refusal);
     }
     if (!fs->u.fs.stipple)
         return refused(c, fs->u.fs.stipple_refusal);
@@ -1009,19 +1215,34 @@ static bool first_draw_covers(struct poulsback_context *c, const struct gpu_call
     return poulsback_vertex_rect_corners(mode, xy, low, high, corner);
 }
 
-/* The backend refused FRAGMENT for an operation of CALL: what call_redrawn may draw it without.
- * Nothing once a part is drawn: the refusal is this operation's, not the later parts' (run_draw).
- * Nor without the uniform-value variant of a refused program, which nothing else draws. */
+/* The backend refused FRAGMENT for an operation of CALL: what call_redrawn may draw it without, or
+ * with. Nothing once a part is drawn: the refusal is this operation's, not the later parts'
+ * (run_draw). Nor without the uniform-value variant of a refused program, which nothing else draws. */
 static void fragment_declined(struct poulsback_context *c, const struct gpu_call *call,
-                              const struct poulsback_fragment *fragment)
+                              const struct poulsback_fragment *fragment, const char *refusal)
 {
-    c->period_declined = call->period && !c->call_drawn;
-    if (c->period_declined)
+    struct state *fs = c->bound[FS];
+    c->declined = 0;
+    if (c->call_drawn)
+        return;
+    if (call->period) {
+        c->declined |= DECLINED_PERIOD;
         poulsback_metrics_box(POULSBACK_METRICS_BOX_DECLINED, (uint32_t)util_bitcount(call->period),
                               0);
-    c->twin_declined = fragment == c->bound[FS]->u.fs.twin_current && !c->call_drawn;
-    c->fold_declined = fragment == c->bound[FS]->u.fs.fold_current && !c->call_drawn &&
-                       !c->bound[FS]->u.fs.refused;
+    }
+    if (fragment == fs->u.fs.twin_current) {
+        c->declined |= DECLINED_TWIN;
+    } else if (fragment == fs->u.fs.fold_current) {
+        c->fold_short = !strncmp(refusal, "constants", 9);
+        c->declined |= !fs->u.fs.refused ? DECLINED_FOLD : c->fold_short ? DECLINED_FOLD_ROOM : 0;
+    } else if (room_left(c, fragment) && !strncmp(refusal, "constants", 9)) {
+        c->declined |= DECLINED_ROOM;
+        /* the first program's room is an epilogue's: too little for the body's own words */
+        if (!refusal[9])
+            room_of(fs, fragment)->tries = MAX2(room_of(fs, fragment)->tries, 1u);
+    } else if (c->fold_short) {
+        c->declined |= DECLINED_FOLD_ROOM;
+    }
 }
 
 /* Whether a sub-draw of RUN is an unindexed list, which the shared sequence takes alone. */
@@ -1113,7 +1334,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
                                        &stencil, &dirty, &refusal);
         if (!g.fragment) {
             declined = true;
-            fragment_declined(c, call, fragment);
+            fragment_declined(c, call, fragment, refusal);
             e = -EOPNOTSUPP;
             break;
         }
@@ -1128,7 +1349,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
                                   PIPE_FACE_BACK, call->vertex_loops, &stencil, &dirty, &refusal);
             if (!back) {
                 declined = true;
-                fragment_declined(c, call, fragment);
+                fragment_declined(c, call, fragment, refusal);
                 e = -EOPNOTSUPP;
                 break;
             }
@@ -1496,7 +1717,8 @@ done:
     if (fatal && e)
         return refuse(c, e);
     if (declined && !c->error) {
-        c->fold_declined |= c->fold_waits && !c->call_drawn;
+        if (c->fold_waits && !c->call_drawn)
+            c->declined |= DECLINED_FOLD;
         return gpu_refused(c, refusal);
     }
     c->call_drawn |= !e;
@@ -1658,8 +1880,7 @@ static int run_draw(struct poulsback_context *c, const struct gpu_call *call,
             break;
     }
     /* a run partly drawn in bands keeps them: its parts are not drawn again */
-    if (result >= 0 || c->error || c->period_declined || c->twin_declined || c->fold_declined ||
-        c->band_partial ||
+    if (result >= 0 || c->error || c->declined || c->band_partial ||
         !(poulsback_context_capacity(result) || (call->open && result == -EOPNOTSUPP)))
         return result;
     c->refusal = NULL;
@@ -1674,7 +1895,7 @@ static int run_draw(struct poulsback_context *c, const struct gpu_call *call,
         result = parts > 1u ? run_draw(c, call, draw, &between, own && !k)
                             : single_draw(c, call, draw, &run->parts[k], 0, own && !k);
         /* nothing is drawn yet: the call is drawn again (call_redrawn), no part of it skipped */
-        if ((c->period_declined || c->twin_declined || c->fold_declined) && !c->call_drawn)
+        if (c->declined && !c->call_drawn)
             return result;
         if (!sub_draw_passed(c, call, result))
             return result;
@@ -2043,20 +2264,35 @@ static void twin_refuse(struct poulsback_context *c, bool vertex)
 }
 /* Whether the backend refused the call's fragment program before an operation of the call drew: the
  * caller then draws the call again, with USE's reads of the containers or, where none was read
- * without, with the bound program for its twin or uniform-value variant, or with a variant for the
- * program whose new value waits (that program's loops may also be too long). Once something is
- * drawn, a slice, a band or a part of a run too, the refusal is the call's. */
-static bool call_redrawn(struct poulsback_context *c)
+ * without, with the bound program for its twin or uniform-value variant, with a variant for the
+ * program whose new value waits (that program's loops may also be too long), or with more room for
+ * constants, the program first and then the variant. Once something is drawn, a slice, a band or a
+ * part of a run too, the refusal is the call's. */
+static bool call_redrawn(struct poulsback_context *c, enum mesa_prim mode)
 {
-    const bool period = c->period_declined, twin = c->twin_declined, fold = c->fold_declined;
-    c->period_declined = c->twin_declined = c->fold_declined = false;
-    if (!(period || twin || fold) || c->call_drawn)
+    const uint8_t declined = c->declined;
+    if (!declined)
+        return false;
+    c->declined = 0;
+    if (c->call_drawn)
+        return false;
+    /* beside a value that waits DECLINED_FOLD is set too: its variant may need no more room */
+    const bool room = declined == DECLINED_ROOM;
+    const bool made = !room || room_make(c, mode);
+    if (!made && (room_left(c, draw_fragment(c, mode)) || !c->fold_short))
+        return false;
+    /* no form of the program draws: at last the variant with more room */
+    const bool fold_room = !made || declined == DECLINED_FOLD_ROOM;
+    if (fold_room && !fold_room_make(c))
         return false;
     c->refusal = NULL;
-    if (period)
+    if (declined & DECLINED_PERIOD)
         c->period_off = true;
-    else if (twin)
+    else if (declined & DECLINED_TWIN)
         twin_refuse(c, false);
+    else if (room || fold_room)
+        POULSBACK_TRACE("fs: the %s again with more room for constants\n",
+                        fold_room ? "variant" : "program");
     else if (c->fold_waits)
         fold_choose(c, true);
     else {
@@ -2126,6 +2362,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES)
         return 1;
     unproj_prepare(c, info->mode);
+    unguarded_prepare(c, info->mode);
     struct poulsback_fragment *fragment = draw_fragment(c, info->mode);
     if (!fragment) /* refused at its creation, and no variant for the uniforms' values */
         return gpu_refused(c, fs->u.fs.refusal);
@@ -2328,7 +2565,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         }
         const int drawn = run_draw(c, &call, &draws[first], &run, true);
         run = (struct poulsback_index_plan){.parts = parts};
-        if (call_redrawn(c)) {
+        if (call_redrawn(c, info->mode)) {
             poulsback_vertex_indices_release(&indices);
             return gpu_draw(c, info, open, draws, n, depth_copy);
         }
@@ -2341,13 +2578,13 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             continue;
         }
         result = single_draw(c, &call, &draws[i], &indices, result, true);
-        if (call_redrawn(c))
+        if (call_redrawn(c, info->mode))
             return gpu_draw(c, info, open, draws, n, depth_copy);
         if (!sub_draw_passed(c, &call, result))
             return result;
     }
     const int drawn = run_draw(c, &call, &draws[first], &run, true);
-    if (call_redrawn(c))
+    if (call_redrawn(c, info->mode))
         return gpu_draw(c, info, open, draws, n, depth_copy);
     return sub_draw_passed(c, &call, drawn) ? 1 : drawn;
 }
@@ -2387,14 +2624,20 @@ static int state_draw(struct poulsback_context *c, const struct pipe_draw_info *
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_VERTEX_GPU, prepared);
     if (c->fold_waits)
         poulsback_metrics_fold_generic();
+    rooms_settle(c, info->mode);
     /* The backend refused the variant (fold_last, the call's) and the program drew: the slot keeps
      * its key and leaves the next draws to the program at once. Where the program is refused too,
-     * at its creation or by this state, a later state may draw the variant again. */
-    if (c->folded && !fs->u.fs.fold_current && c->call_drawn) {
+     * at its creation or by this state, a later state may draw the variant again. One that has only
+     * too few constants stands aside: it draws where the program does not (fold_room_make). */
+    if (c->folded && !fs->u.fs.fold_current && c->call_drawn && c->fold_short) {
+        fs->u.fs.fold_slot[fs->u.fs.fold_last].aside = true;
+    } else if (c->folded && !fs->u.fs.fold_current && c->call_drawn) {
         struct poulsback_fragment **refused_variant =
             &fs->u.fs.fold_slot[fs->u.fs.fold_last].fragment;
+        struct poulsback_room *r = &fs->u.fs.fold_slot[fs->u.fs.fold_last].room;
         poulsback_fragment_destroy(*refused_variant);
-        *refused_variant = NULL;
+        poulsback_fragment_destroy(r->other);
+        *refused_variant = r->other = NULL;
         POULSBACK_TRACE("fs: a uniform-value variant refused at its draw, the program draws\n");
     }
     e = poulsback_context_texture_capture_release(&c->period.capture);
@@ -2406,7 +2649,7 @@ static void draw_end(struct poulsback_context *c, int e)
 {
     if (c->bound[FS])
         c->bound[FS]->u.fs.fold_current = c->bound[FS]->u.fs.twin_current = NULL;
-    c->fold_waits = c->folded = false;
+    c->fold_waits = c->folded = c->fold_short = false;
     c->period_off = false;
     c->scene_color_format = 0;
     if (c->mipmap_pass)

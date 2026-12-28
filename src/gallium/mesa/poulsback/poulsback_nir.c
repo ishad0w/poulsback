@@ -77,7 +77,7 @@ struct nir_shader *poulsback_nir_from_tgsi(const void *tokens, struct pipe_scree
 
 unsigned poulsback_nir_stipple_unit(const nir_shader *nir, unsigned units)
 {
-    uint32_t read = 0;
+    uint32_t read = nir->info.textures_used[0]; /* every element of an array of samplers */
     nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl)
         nir_foreach_instr(instr, block)
     {
@@ -213,13 +213,13 @@ bool poulsback_link_limit(const char *refusal)
     /* Reasons as fs_nir.c, vertex_nir_adapter.c and poulsback_vertex.c spell them; every other
      * reason is a construct. */
     static const char *const limits[] = {
-        "instructions",              /* either stage's instruction count */
-        "phis",                      /* the fragment stage's registers for values across flow */
-        "registers",                 /* the vertex stage's temporaries */
-        "constant registers",        /* the vertex stage's SA words */
-        "uniform dword beyond 4095", /* the fragment stage's constant buffer */
-        "more than 10 varyings",     /* the fragment stage's inputs */
-        "more than 16 outputs",      /* the vertex stage's */
+        "instructions",          /* either stage's instruction count */
+        "phis",                  /* the fragment stage's registers for values across flow */
+        "registers",             /* the vertex stage's temporaries */
+        "constant registers",    /* the vertex stage's SA words */
+        "uniform words",         /* the fragment stage's constant buffer */
+        "more than 10 varyings", /* the fragment stage's inputs */
+        "more than 16 outputs",  /* the vertex stage's */
         "memory",
         "its instructions or temporaries do not fit one link", /* the vertex link trial */
     };

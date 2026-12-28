@@ -59,6 +59,16 @@ enum state_kind { RASTER, BLEND, DEPTH, ELEMENTS, VS, FS, STATE_KINDS };
 #define POULSBACK_FOLD_SLOTS 4u         /* of a program that can draw itself */
 #define POULSBACK_FOLD_SLOTS_REFUSED 8u /* of one that only its variants draw */
 #define POULSBACK_FOLD_NOTES 128u
+/* the programs of a state that are made again for constants (room_make) */
+enum { ROOM_BOUND, ROOM_UNGUARDED, ROOM_POLYGONS, ROOM_SPRITE, ROOMS };
+/* A program made again with more constant words left (room_make): the TRIES made, and of the first
+ * program and the last one the one that is not in place, NULL once a later one has drawn. ON: a
+ * later one is in place for the open call, with the first one's PROJ_MASK kept here. */
+struct poulsback_room {
+    struct poulsback_fragment *other;
+    uint8_t tries, proj_mask;
+    bool on;
+};
 struct state {
     struct list_head link; /* in the context's states */
     struct poulsback_context *owner;
@@ -96,6 +106,7 @@ struct state {
             struct poulsback_fragment *stipple;
             bool stipple_tried;
             uint8_t stipple_unit;
+            struct poulsback_room room[ROOMS]; /* of BACKEND, UNGUARDED, STIPPLE and SPRITE */
             char stipple_refusal[64];
             /* the program with GL_COORD_REPLACE's reads for the units of SPRITE_MASK (0: none made
              * yet); NULL with SPRITE_REFUSAL */
@@ -111,6 +122,12 @@ struct state {
             } unproj[4];
             uint8_t proj_mask;
             uint8_t unproj_next;
+            /* the program without an if round its per-pixel loops, for the draws that test alpha or
+             * write stencil, made at the first of them (TRIED); NULL: refused */
+            struct poulsback_fragment *unguarded;
+            bool unguarded_tried;
+            /* a form of the program has such an if (poulsback_fragment_guarded) */
+            bool guarded;
             /* Uniform-value variants (docs/internals/mesa/draw-state.md#uniform-value-variants):
              * the FOLDS dwords the guards test, the cached variants (USED 0: empty; FRAGMENT NULL:
              * not made, or refused at a draw that the program drew: the program draws, where it is
@@ -122,6 +139,10 @@ struct state {
                 uint32_t key[SGX535_FS_FOLDS];
                 struct poulsback_fragment *fragment;
                 uint64_t used;
+                struct poulsback_room room;
+                /* it had too few constant words for a draw that the program drew, and the program
+                 * draws first */
+                bool aside;
             } fold_slot[POULSBACK_FOLD_SLOTS_REFUSED];
             uint64_t fold_uses, fold_refill, fold_frame;
             struct poulsback_fragment *fold_current;
@@ -142,7 +163,8 @@ struct state {
 };
 #define POULSBACK_CONTEXT_FRAME_TEXTURES 96u
 #define POULSBACK_CONTEXT_FRAME_HOLDS 256u /* a power of two */
-#define POULSBACK_OPERATION_TEXTURES (2u * SGX535_FS_MAX_SAMPLERS + 1u)
+/* every unit of both stages, and the target's loads */
+#define POULSBACK_OPERATION_TEXTURES (2u * SGX535_FS_MAX_SAMPLERS + 2u)
 struct poulsback_texture_capture {
     uint32_t count;
     struct pipe_resource *resource[POULSBACK_OPERATION_TEXTURES];
@@ -755,6 +777,13 @@ void poulsback_wide_plane_cleared(struct poulsback_wide *, const struct poulsbac
 /* The slot at origin (X, Y), else an empty one, else the next to replace. */
 unsigned poulsback_wide_plane_slot(const struct poulsback_wide *, uint32_t x, uint32_t y);
 
+enum {
+    DECLINED_PERIOD = 1,
+    DECLINED_TWIN = 2,
+    DECLINED_FOLD = 4,
+    DECLINED_ROOM = 8,
+    DECLINED_FOLD_ROOM = 16
+};
 struct poulsback_context {
     struct pipe_context base;
     /* POULSBACK_TRACE figures; the clock (ns) is read only while tracing, as on HPET a read is a
@@ -842,14 +871,15 @@ struct poulsback_context {
     uint64_t band_pixels; /* of the whole draw, while BANDED */
     /* the open frame's sub-draws beyond one per GPU draw, from merged runs */
     uint32_t run_extra;
-    /* the backend refused the current call's fragment program, undrawn: its containers within one
-     * period read without USE, else the twin or the uniform-value variant, or the program for a
-     * value that waits */
-    bool period_declined, twin_declined, fold_declined;
+    /* the backend refused the current call's fragment program, undrawn (0: it did not): its
+     * containers within one period read without USE, else the twin or the uniform-value variant, or
+     * the program for a value that waits, or for its constants (DECLINED_*) */
+    uint8_t declined;
     /* of the draw being prepared (docs/internals/mesa/draw-state.md#cache-and-compile-budget): the
      * program draws a value that it has not seen in an earlier frame, unless it proves unable to;
-     * a uniform-value variant was chosen, whether or not the backend then refused it */
-    bool fold_waits, folded;
+     * a uniform-value variant was chosen, whether or not the backend then refused it, and it was
+     * refused for its constants */
+    bool fold_waits, folded, fold_short;
     /* the values without a variant, of all programs, by their hash, with the first and the last
      * frame that drew them; LAST 0: none */
     struct poulsback_fold_note {

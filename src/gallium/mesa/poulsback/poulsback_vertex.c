@@ -871,7 +871,7 @@ uint32_t poulsback_vertex_texture_bos(uint32_t samplers, const struct poulsback_
 
 int poulsback_vertex_stream_memory(struct poulsback_ws_render *render, const void *lead,
                                    uint32_t lead_bytes, const void *cb0, uint32_t bytes,
-                                   uint32_t mask_slot, uint32_t *out)
+                                   uint32_t mask_slot, uint32_t *out, void **copy)
 {
     uint32_t words = 1, handle;
     uint64_t va;
@@ -895,6 +895,8 @@ int poulsback_vertex_stream_memory(struct poulsback_ws_render *render, const voi
     memset(payload + lead_bytes + bytes, 0, size - 4u - lead_bytes - bytes);
     out[0] = (uint32_t)va;
     out[mask_slot] = words - 1u;
+    if (copy)
+        *copy = payload + lead_bytes;
     return 0;
 }
 
@@ -911,7 +913,7 @@ int poulsback_vertex_shader_program_memory(struct poulsback_ws_render *render,
 {
     const struct sgx535_vertex_nir_program *ir = program_ir(vs);
     return poulsback_vertex_stream_memory(render, ir->memory, 4u * ir->memory_words, cb0, bytes,
-                                          mask_slot, out);
+                                          mask_slot, out, NULL);
 }
 
 /* Mesa also describes PIPE_FORMAT_NONE as an unsigned byte. Admit only the

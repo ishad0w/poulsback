@@ -1380,6 +1380,7 @@ the pinned Mesa contains that commit.
 | `generic0-client-array.patch` | a draw without a program takes generic attribute 0 from the client's memory | no |
 | `hud-no-uniforms.patch` | `GALLIUM_HUD` starts in a build with assertions | no |
 | `arb-program-reload.patch` | an ARB vertex program object can be loaded more than once; a backport | not-needed |
+| `linked-samplers.patch` | a program links with more textures than `GL_MAX_TEXTURE_IMAGE_UNITS` reports, up to the driver's sixteen | not-needed |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1581,6 +1582,17 @@ so the patch asserts it only of shaders that do. A build without assertions is t
 a vertex program object freed Mesa's copy of the old program and kept the pointer: the next load, the
 object's deletion or the context's end freed it again, and `glRasterPos` read it. The patch clears
 the pointer. Fixture `poulsback-program-reload`.
+
+`linked-samplers.patch` (`gl_nir_link_uniforms.c`, `cso_context.c`, `consts_exts.h`,
+`st_extensions.c`). GL has one number for the textures that a fragment shader is told it can read
+and for those it may link with. The driver reports eight, since programs that size themselves by the
+number get long with more ([textures of a
+program](../internals/compiler/fragment.md#texture-reads-and-derivatives)). The patch lets a program
+link with up to the driver's `max_sampler_views`, sixteen: some games use more than eight without
+asking. After a draw of its own, `glDrawPixels` for one, st/mesa unbinds that many too, so that a
+deleted texture of the units 8 to 15 is freed. `GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS` is sixteen, so
+`glActiveTexture` and a sampler's uniform take the units 0 to 15. An ARB fragment program keeps to
+eight. Fixture `poulsback-program-reload`.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

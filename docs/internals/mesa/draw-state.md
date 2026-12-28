@@ -789,8 +789,49 @@ Such a draw takes the words of the same draw with the test off: an opaque or
 blended single-phase object (pass type 0 or 1) instead of the punch-through one
 (pass type 4 or 2) with its ZABS issue, `pcoeff`, `atst8` and second phase.
 
-Under any other function, any other alpha source keeps the test. Under every
-function, a program the alpha test's link refuses (per-pixel flow) stays refused.
+Under any other function, any other alpha source keeps the test.
+
+### More room for constants
+
+A program is compiled at its creation for textures that the unit reads by itself and for an
+epilogue of three constant words. A draw can want more beside the program's own: sizes for a wrap or
+a clamp in USE, three words for each level of a texture whose sides are not powers of two, five
+words for a stencil update of two faces under a constant blend colour. When they do not fit, the
+backend refuses the draw's body ("constants") or its link ("constants for the epilogue").
+
+The context then makes the program again from its NIR (`room_make`), with uniforms read from
+the [draw's copy](../compiler/fragment.md#bodies-with-too-many-uniforms) and
+[literals made where they are read](../compiler/fragment.md#bodies-with-too-many-literals). For an
+epilogue that is until the longest one fits. For textures, or if that was too little, it is until 32
+words more are free, and at last with all of them. A new program that draws takes the place of the
+old one, for this draw and every later one. If none draws, the old one stays for the draws that it
+does (`rooms_settle`), and the last new one is kept beside it: a later draw that finds no room asks
+it, without a compile. A value's [variant](#uniform-value-variants) is tried first: it may read less
+and fit as it is. When there is no memory for a new program, the draw is skipped and the next one
+tries again.
+
+A variant with too few words is made again in the same way (`fold_room_make`) only where no form of
+the program draws: one too long, or refused at its creation, may have a variant that is short enough.
+Where the program draws, the variant stands aside for the key (`aside`), and later draws take the
+program at once. A state that the program refuses brings the variant back as it was.
+
+The [stipple variants](#the-stipple-variant), the one with sprite coordinates and the one without
+an if [round its loops](#stencil-writes-under-a-cut-draw-mask) are made again in the same way. Each
+of these programs counts its own tries (`room`), and the sprites' count starts anew with another set
+of replaced coordinates.
+
+- A program whose draws all fit costs nothing: no compile, and only a refused draw asks for room.
+- One that does not is compiled up to three times more, in the frame of its first such draw, and so
+  is each variant that is made again. Each
+  vec4 read from the copy costs a fetch per pixel, and each read of a literal that moved an
+  instruction, also in draws that would fit.
+- The new program keeps every projector, also one that the arrays make 1.
+- When the textures alone want more than the words there are, or a
+  [stencil write](#stencil-writes-under-a-cut-draw-mask) beside them does, the draw is skipped. After
+  those tries neither the program nor the variant is made again.
+
+How to check: `poulsback-uniform-variants` (programs and variants made again, where the program draws
+and where it does not) and `poulsback-stencil-scissor`.
 
 ### Blends that give the source
 
@@ -849,15 +890,30 @@ Other draws under this rule:
 The plain program is kept by a draw that:
 
 - reads the stencil only, writes none of it, has no test or covers the target;
-- has a body that already discards, tests alpha or writes depth, or runs per
-  pixel instance;
-- has no room for the variant (its iteration in the frame's twelve, its words,
-  constants or temporaries).
+- has a body that already discards, tests alpha or writes depth.
 
-The variant is never a reason to refuse a draw for its size, and
-`POULSBACK_TRACE` names a variant that was not used; a link refused for another
-reason stands. A body that discards or tests alpha with faces that differ keeps
-the refusal of a visibility test with two stencil references or masks.
+A draw never keeps it for want of a place for the variant, as the plain program writes the stencil
+outside the mask:
+
+- A program with a per-pixel guard round its loops has no second phase. Its draws that write stencil,
+  also over the whole target, as they may go in bands that cut the mask, and those with an alpha test
+  take another form of the program with the guard
+  [inside the loops](../compiler/fragment.md#a-guard-as-a-loops-first-exit), made at the first of
+  them (`unguarded_prepare`). A draw of point sprites that needs the second phase is refused with
+  such a program, over the whole target only when it goes in bands.
+- A program that uses the frame's twelve iterations draws with a body that keeps one free.
+- One that leaves the variant too few constants is made again
+  [with more room](#more-room-for-constants) for them. When that does not help, the draw is refused:
+  "constants for the stencil workaround of a cut draw mask".
+- Without room for the variant's words or temporaries the draw is refused: "no room for the stencil
+  workaround of a cut draw mask".
+
+Behind a per-pixel loop the plain program is refused when it writes stencil and reads the target for
+a blend or a logic op, unless it discards, tests alpha or writes depth ([per-pixel
+flow](../compiler/fragment.md#uniform-and-per-pixel-control-flow)).
+
+A body that discards, tests alpha or writes depth, with faces that differ, keeps the refusal of a
+visibility test with two stencil references or masks.
 
 ### Varyings, viewport and scissor
 
@@ -1018,7 +1074,8 @@ is drawn again with the program, or with a variant instead of it
 
 Exceptions:
 
-- Only a draw that would run the program itself folds: stippled, sprite and
+- Only a draw that would run the program itself folds, or its form with
+  [more room for constants](#more-room-for-constants): stippled, sprite and
   unprojected variants run unfolded.
 - A dword past the constant buffer, or a key that folds nothing, runs the
   program, or skips the draw where the program is refused.
@@ -1133,10 +1190,9 @@ Consequences:
 ### Programs refused at their creation
 
 Some programs have a form only once a value is known and a loop to a uniform bound unrolls: a
-derivative in a loop that each pixel leaves by itself; a search of a uniform array that a pixel
-leaves early; a sampler array read at a loop's counter. At creation no value is known and the
-backend refuses them. The compiler still names their int and bool dwords
-([fold candidates](../compiler/fragment.md#fold-candidates)), and the program is kept as refused
+derivative in a loop that each pixel leaves by itself, or beside one. At creation no value is known
+and the backend refuses them. The compiler still names their int and bool dwords ([fold
+candidates](../compiler/fragment.md#fold-candidates)), and the program is kept as refused
 (`refused`, no `backend`), with these dwords.
 
 - A draw goes by the values that its constant buffer holds then. No verdict of earlier values is

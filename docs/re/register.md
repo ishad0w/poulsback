@@ -115,6 +115,7 @@ and device.
 | <a id="hw-shader-017--fmad-rounding"></a>HW-SHADER-017 | Rounding of FMAD's product and sum | T | [Compiler](../internals/compiler/fragment.md#the-usses-arithmetic) |
 | <a id="hw-shader-018--movc-tests"></a>HW-SHADER-018 | MOVC's and TEST's four tests of special values | T | [Compiler](../internals/compiler/fragment.md#comparisons) |
 | <a id="hw-shader-019--min-and-max"></a>HW-SHADER-019 | MIN and MAX of zeros of either sign, denormals and a NaN | T | [Compiler](../internals/compiler/fragment.md#the-usses-arithmetic) |
+| <a id="hw-shader-020--per-instance-pixels-with-a-second-phase"></a>HW-SHADER-020 | Per-instance pixels with a second phase | T | [Vertex fetch and output](findings/vertex-fetch-and-output.md#per-instance-mode-with-a-second-phase) |
 | <a id="hw-shader-h002"></a>HW-SHADER-H002 | Local loads in flight and the pipe register | H | [Compiler](../internals/compiler/vertex.md#vertex-ir-local-memory) |
 | <a id="hw-shader-h003"></a>HW-SHADER-H003 | An absolute `stad.skipinv.bpcache` in uniform flow from every pixel instance on both pipes to one dword stores without a fault or hang, and the CPU reads the value through a snooped write-back page after the job's fence | H | [Compiler](../internals/compiler/index.md#truncation-reports) |
 | <a id="hw-shader-h004"></a>HW-SHADER-H004 | A texture read takes its coordinates, LOD and gradients at issue | H | [Compiler](../internals/compiler/fragment.md#fmad-fusion-and-reads) |

@@ -115,15 +115,25 @@ static inline unsigned integer_dwords(const struct glsl_type *type, unsigned wor
     return size;
 }
 
-/* The indexed reads that become selects, beside the integer ones, which always do: none, those of
- * one of two dwords in the uniform space, those a branch condition is computed from, or all. */
-enum indexed_reads { READS_INTEGER, READS_PAIRS, READS_CONDITION, READS_ALL };
+/* The indexed reads that become selects: the integer ones and beside them none, those of one of two
+ * dwords in the uniform space, those a branch condition is computed from, or all. READS_FEW and
+ * READS_FEW_UNIFORM: those of two dwords, and only the integer ones of up to FEW_ELEMENTS, the
+ * latter only at an index that uniforms alone give. */
+enum indexed_reads {
+    READS_INTEGER,
+    READS_PAIRS,
+    READS_FEW,
+    READS_FEW_UNIFORM,
+    READS_CONDITION,
+    READS_ALL
+};
+#define FEW_ELEMENTS 8u
 /* integer (by def index): loads whose words the upload converts; chosen: those READS_CONDITION
  * takes. strided: a loop's stride leaves some read fewer elements, which strides makes the selects;
  * without it they are those the index's own arithmetic leaves. */
 struct selects {
     BITSET_WORD *integer, *chosen;
-    bool all, pairs, strides, strided;
+    bool all, pairs, few, uniform, strides, strided;
     unsigned variables;
     struct {
         uint32_t base, words;
@@ -244,7 +254,8 @@ static inline bool uniform_selects_load(nir_builder *b, nir_intrinsic_instr *x, 
                              .integer = BITSET_TEST(context->integer, x->def.index),
                              .converted = ubo};
     const bool pair = context->pairs && !ubo && r.components == 1 && nir_intrinsic_range(x) == 2;
-    if (!context->all && !pair && !r.integer && !BITSET_TEST(context->chosen, x->def.index))
+    const bool integer = r.integer && (!context->uniform || nir_src_is_always_uniform(x->src[ubo]));
+    if (!context->all && !pair && !integer && !BITSET_TEST(context->chosen, x->def.index))
         return false;
     const int64_t size = r.unit * (int64_t)r.components;
     r.high = r.low + (int64_t)nir_intrinsic_range(x) - size;
@@ -282,7 +293,7 @@ static inline bool uniform_selects_load(nir_builder *b, nir_intrinsic_instr *x, 
                 count = fewer, at = elements[1];
         }
     }
-    if (!count || count > SELECT_ELEMENTS)
+    if (!count || count > (context->few ? FEW_ELEMENTS : SELECT_ELEMENTS))
         return false;
     b->cursor = nir_before_instr(&x->instr);
     for (unsigned k = count; k-- > 0;) {
@@ -312,8 +323,12 @@ static inline bool uniform_selects(nir_shader *s, enum indexed_reads reads, bool
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(s);
     BITSET_WORD *real = NULL;
-    struct selects context = {
-        .all = reads == READS_ALL, .pairs = reads == READS_PAIRS, .strides = strides};
+    struct selects context = {.all = reads == READS_ALL,
+                              .pairs = reads == READS_PAIRS || reads == READS_FEW ||
+                                       reads == READS_FEW_UNIFORM,
+                              .few = reads == READS_FEW || reads == READS_FEW_UNIFORM,
+                              .uniform = reads == READS_FEW_UNIFORM,
+                              .strides = strides};
     bool progress = false;
     nir_index_ssa_defs(impl);
     real = BITSET_CALLOC(impl->ssa_alloc);

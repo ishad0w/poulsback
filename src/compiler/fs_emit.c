@@ -28,8 +28,13 @@
 struct label {
     uint32_t pc, head;
 };
+/* The rounds that a program's price counts for a loop without a bound: a guess, alike in the forms
+ * that it compares. */
+#define LOOP_ROUNDS 16u
 struct scope {
     uint8_t op;
+    uint32_t rounds;               /* LOOP: that the price counts */
+    uint64_t entered;              /* LOOP: the price of what stands before it */
     struct label other, exit, top; /* IF: ELSE target, end; LOOP: exit, top */
 };
 
@@ -71,6 +76,7 @@ struct emitter {
     uint16_t copied_at[SGX535_FS_MAX_INSTRUCTIONS];
     bool predicates; /* every SEL and KILL by predicated moves, which take the fewest temporaries */
     bool temps_short;     /* the instruction asked for more temporaries than are free */
+    bool constants_short; /* or for more SA words */
     uint32_t pending_drc; /* the first TEX whose result is not waited for, + 1 */
     uint32_t in_flight;   /* the reads issued on drc0 since the last wdf */
     uint32_t held;        /* the condition whose test p0 holds, + 1; 0: none */
@@ -88,6 +94,9 @@ struct emitter {
     /* open loops, the outermost one's first instruction, and the instructions
      * inside loops (the loop cap's cost per round) */
     uint32_t loops, loop_top, loop_instructions, loop_local, loop_reads;
+    /* the instructions that wait for memory, and the price of the rounds behind each first one */
+    uint32_t waits;
+    uint64_t repeated;
     bool cap_test; /* a LOOP whose test of the cap waits for the LOADs behind it */
     /* local memory (SGX535_FS_LOCAL_*): the stride of its accesses (0: none), the temporary that
      * holds the instance's area base, whether the program stores, the stores possibly not
@@ -132,11 +141,15 @@ static struct sgx535_use_operand reg(uint8_t bank, uint32_t number)
 }
 static const struct sgx535_use_operand none = {SGX535_USE_R, 0, 0};
 
-/* An instruction ran out of temporaries, which compile_spilling() helps with, or else of code, which
- * also stands for the constants of a sequence. */
+/* An instruction ran out of temporaries or of SA words, which compile_spilling() and a caller help
+ * with, or else of code. */
 static enum sgx535_fs_status exhausted(struct emitter *e, uint32_t at)
 {
-    return fail(e, at, e->temps_short ? "temporaries" : "code size", SGX535_FS_ERR_LIMIT);
+    return fail(e, at,
+                e->temps_short       ? "temporaries"
+                : e->constants_short ? "constants"
+                                     : "code size",
+                SGX535_FS_ERR_LIMIT);
 }
 #define ZERO reg(SGX535_USE_C, SGX535_USE_C_ZERO)
 #define ONE reg(SGX535_USE_C, SGX535_USE_C_ONE)
@@ -191,7 +204,9 @@ static void release_span(struct emitter *e, int first, unsigned n)
 
 static int constant(struct emitter *e, uint32_t kind, uint32_t value)
 {
-    return sgx535_fs_constant(e->out->constant, &e->out->constant_count, kind, value);
+    const int sa = sgx535_fs_constant(e->out->constant, &e->out->constant_count, kind, value);
+    e->constants_short |= sa < 0;
+    return sa;
 }
 
 /* A literal: the hardware constants seen in EMGD's words (c48 0.0, c52 1.0,
@@ -527,6 +542,7 @@ static enum sgx535_fs_status analyse(struct emitter *e)
 
 /* ---- work on uniforms alone (docs/internals/compiler/fragment.md#work-on-uniforms) ----------- */
 
+/* The kind of the SA word that holds the uniform IN. */
 static uint32_t uniform_kind(const struct sgx535_fs_instruction *in)
 {
     return in->comp == 2   ? SGX535_FS_CONSTANT_UNIFORM_BOOL
@@ -2696,9 +2712,11 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
         e->value[i] = reg(SGX535_USE_PA, e->texture_pa[i]);
         return SGX535_FS_OK;
     }
-    /* Per-pixel flow takes the unit's own read alone, its texel one dword of bytes. */
-    if (e->out->per_instance && (s->result > SGX535_FS_RESULT_U8 || s->linear || s->wrap[0] ||
-                                 s->wrap[1] || s->decode || s->fractional_lod_clamp || s->apron))
+    /* Per-pixel flow takes one read that the unit filters, at a coordinate that USE may wrap and
+     * map, its texel one dword of bytes. */
+    if (e->out->per_instance &&
+        (s->result > SGX535_FS_RESULT_U8 || s->linear || bordered(s) || s->decode ||
+         s->fractional_lod_clamp || s->apron == SGX535_FS_APRON_CONTAINER))
         return fail(e, i, "varying loop read form", SGX535_FS_ERR_UNSUPPORTED);
     if (chain_levels(s))
         return chain_levels_texture(e, i, in, s);
@@ -2768,7 +2786,8 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
             return exhausted(e, i);
     }
     if (in->comp != SGX535_FS_TEX_IMPLICIT) {
-        lod = operand(e, in->src[in->dim], in->mod[in->dim]);
+        lod = in->comp == SGX535_FS_TEX_LEVEL0 ? ZERO
+                                               : operand(e, in->src[in->dim], in->mod[in->dim]);
         if (!plain(e, &lod, &scratch))
             return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
     }
@@ -2801,9 +2820,9 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
             !emit(e, (struct sgx535_use_instruction){
                          .opcode = SGX535_USE_SMP,
                          .cdim = (uint8_t)(in->dim - 1u),
-                         .lodm = in->comp == SGX535_FS_TEX_BIAS  ? 1
-                                 : in->comp == SGX535_FS_TEX_LOD ? 2
-                                                                 : 0,
+                         .lodm = in->comp == SGX535_FS_TEX_IMPLICIT ? 0
+                                 : in->comp == SGX535_FS_TEX_BIAS   ? 1
+                                                                    : 2,
                          .dst = TEMP(dst.number + p),
                          .src = {coordinates, reg(SGX535_USE_SA, state_words(e, in)[p]), lod}}))
             return exhausted(e, i);
@@ -3444,6 +3463,7 @@ static enum sgx535_fs_status fetch(struct emitter *e, uint32_t i)
                           e->skipinv) != SGX535_USE_OK ||
         !emit_words(e, w, 5))
         return exhausted(e, i);
+    e->waits += 2; /* its load and its wdf */
     release(e, (uint32_t)addr);
     e->value[i] = TEMP((uint32_t)first);
     e->span[i] = 4;
@@ -3453,12 +3473,20 @@ static enum sgx535_fs_status fetch(struct emitter *e, uint32_t i)
 
 /* DRC0 is the texture reads' too, so a sample in flight is waited for before a local access. */
 
-/* The loop cap counts an instruction that waits for memory (ldld, stld, idf, wdf) this many times
- * (docs/internals/compiler/index.md#loop-budget). Not measured: their latency against the ALU rate
- * the budget is in. */
+/* The loop cap counts a local access's instruction that waits for memory (ldld, stld, idf, wdf)
+ * this many times (docs/internals/compiler/index.md#loop-budget), and the price also a fetch's load
+ * and its wdf. Not measured: their latency against the ALU rate the budget is in. */
 #define LOCAL_WEIGHT 4u
+/* What a pixel runs up to here that stays each loop's rounds, 32 bits at most (out->price). */
+static uint64_t price(const struct emitter *e)
+{
+    const uint64_t all =
+        e->out->instruction_count + (LOCAL_WEIGHT - 1u) * (uint64_t)e->waits + e->repeated;
+    return all < UINT32_MAX ? all : UINT32_MAX;
+}
 static void count_local(struct emitter *e, uint32_t instructions)
 {
+    e->waits += instructions;
     if (e->loops)
         e->loop_local += instructions;
 }
@@ -3508,10 +3536,6 @@ static enum sgx535_fs_status local_area(struct emitter *e)
     }
     if (first == NONE_AT)
         return SGX535_FS_OK;
-    /* The accesses are .skipinv: without it valid pixels of a quad program read wrong scratch
-     * values (measured, docs/internals/compiler/fragment.md#local-memory). */
-    if (!e->skipinv)
-        return fail(e, first, "local memory in a quad program", SGX535_FS_ERR_UNSUPPORTED);
     sa = constant(e, SGX535_FS_CONSTANT_LOCAL, e->local_stride);
     base = temp(e), scale = temp(e), pipe = temp(e);
     if (sa < 0)
@@ -3519,7 +3543,8 @@ static enum sgx535_fs_status local_area(struct emitter *e)
     if (base < 0 || scale < 0 || pipe < 0)
         return fail(e, first, "temporaries", SGX535_FS_ERR_LIMIT);
     if (sgx535_use_pipe_base(w, (uint32_t)base, (uint32_t)scale, (uint32_t)pipe, (uint32_t)sa,
-                             SGX535_USE_LOCAL_PIPE_INSTANCES * e->local_stride) != SGX535_USE_OK ||
+                             SGX535_USE_LOCAL_PIPE_INSTANCES * e->local_stride,
+                             e->skipinv) != SGX535_USE_OK ||
         !emit_words(e, w, 3))
         return fail(e, first, "code size", SGX535_FS_ERR_LIMIT);
     release(e, (uint32_t)scale), release(e, (uint32_t)pipe);
@@ -3527,11 +3552,21 @@ static enum sgx535_fs_status local_area(struct emitter *e)
     return SGX535_FS_OK;
 }
 
+/* Whether local index I is dword 0, a constant address or a spilled value's: its accesses take
+ * their offset from an immediate, and the index has no code. */
+static bool zero_index(const struct emitter *e, uint32_t i)
+{
+    const struct sgx535_fs_instruction *from = &e->ir[e->ir[i].src[0]];
+    return from->op == SGX535_FS_CONST && !from->imm;
+}
+
 static enum sgx535_fs_status local_index(struct emitter *e, uint32_t i)
 {
     const struct sgx535_fs_instruction *in = &e->ir[i];
     struct sgx535_use_operand from = operand(e, in->src[0], in->mod[0]), dst;
     uint32_t w[4];
+    if (zero_index(e, i))
+        return SGX535_FS_OK;
     const int mask = constant(e, SGX535_FS_CONSTANT_LITERAL, in->imm);
     if (mask < 0)
         return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
@@ -3560,11 +3595,10 @@ static enum sgx535_fs_status local_index(struct emitter *e, uint32_t i)
 static enum sgx535_fs_status local_dword(struct emitter *e, uint32_t i)
 {
     const struct sgx535_fs_instruction *in = &e->ir[i];
-    const bool store = in->op == SGX535_FS_LOCAL_STORE;
+    const bool store = in->op == SGX535_FS_LOCAL_STORE, zero = zero_index(e, in->src[0]);
     struct sgx535_use_operand data = none, dst = none;
     int sa, offset, scratch = -1;
-    uint32_t w[4];
-    sa = constant(e, SGX535_FS_CONSTANT_LITERAL, in->imm);
+    sa = zero ? 0 : constant(e, SGX535_FS_CONSTANT_LITERAL, in->imm);
     if (sa < 0)
         return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
     offset = temp(e);
@@ -3586,14 +3620,18 @@ static enum sgx535_fs_status local_dword(struct emitter *e, uint32_t i)
     if (!store && (!wait(e) || (e->pending_store && !fence(e))))
         return exhausted(e, i);
     e->pending_store |= store;
-    {
-        const struct sgx535_use_local x = {store,           store ? data.number : dst.number,
-                                           (uint8_t)offset, e->value[in->src[0]].number,
-                                           (uint8_t)sa,     {SGX535_USE_R, e->local_base, 0}};
-        if (sgx535_use_local(w, &x) != SGX535_USE_OK || !emit_words(e, w, 2))
-            return exhausted(e, i);
-        count_local(e, 1);
-    }
+    const struct sgx535_use_local x = {store,           store ? data.number : dst.number,
+                                       (uint8_t)offset, zero ? 0 : e->value[in->src[0]].number,
+                                       (uint8_t)sa,     {SGX535_USE_R, e->local_base, 0}};
+    uint32_t w[4]; /* the offset register, then the access */
+    if (sgx535_use_local(w, &x, e->skipinv) != SGX535_USE_OK ||
+        (zero ? !emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_LIMM,
+                                                         .dst = TEMP((uint32_t)offset),
+                                                         .immediate = in->imm})
+              : !emit_words(e, w, 1)) ||
+        !emit_words(e, w + 2, 1))
+        return exhausted(e, i);
+    count_local(e, 1);
     release(e, (uint32_t)offset);
     if (scratch >= 0)
         release(e, (uint32_t)scratch);
@@ -3644,6 +3682,13 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
     case SGX535_FS_CONST:
         if (e->last[i] == i)
             return SGX535_FS_OK;
+        if (in->index)
+            return !define(e, i, &dst) ? fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT)
+                   : emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_LIMM,
+                                                             .dst = dst,
+                                                             .immediate = in->imm})
+                       ? SGX535_FS_OK
+                       : exhausted(e, i);
         return literal(e, in->imm, &e->value[i]) ? SGX535_FS_OK
                                                  : fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
     case SGX535_FS_INPUT:
@@ -3802,7 +3847,9 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
         const int slot = constant(e, SGX535_FS_CONSTANT_LOOP_CAP, 0); /* before the body's */
         if (slot < 0)
             return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
-        e->scope[e->depth++] = (struct scope){.op = SGX535_FS_LOOP};
+        e->scope[e->depth++] = (struct scope){.op = SGX535_FS_LOOP,
+                                              .rounds = in->index ? in->index : LOOP_ROUNDS,
+                                              .entered = price(e)};
         s = &e->scope[e->depth - 1u];
         ok = wait(e);
         ok = label_here(e, &s->top) && ok;
@@ -3830,6 +3877,7 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
                 e->out->instruction_count - e->loop_top + (LOCAL_WEIGHT - 1u) * e->loop_local;
             e->loop_local = 0;
         }
+        e->repeated += (s->rounds - 1u) * (price(e) - s->entered);
         ok = label_here(e, &s->exit) && ok;
         e->depth--;
         break;
@@ -3847,7 +3895,7 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
 }
 
 /* Whether I still belongs to the values a loop's rounds hand on: their LOADs, the STORE of one (a
- * register program's copy) or its way to local memory (spill_value), and what costs no code. A
+ * register program's copy) or its way to local memory (spill_values), and what costs no code. A
  * local store of the program's own belongs to the round. */
 static bool hands_on(const struct sgx535_fs_instruction *ir, uint32_t i)
 {
@@ -4634,7 +4682,7 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, 
             break;
         }
     /* The reads and the discards. What does not fit here does not in the F32 program, which has the
-     * same and more. */
+     * same and more, but that one can spill (compile_form() starts it anew). */
     bool need[SGX535_FS_MAX_INSTRUCTIONS] = {false};
     for (uint32_t i = 0; i < e->count; i++)
         need[i] = e->ir[i].op == SGX535_FS_KILL;
@@ -5637,12 +5685,6 @@ bool sgx535_fs_alpha_one(const struct sgx535_fs_instruction *ir, uint32_t count,
     *out = (struct sgx535_fs_alpha_one){0};
     for (uint32_t i = 0; ir && i < count; i++) {
         const uint8_t op = ir[i].op;
-        /* the link refuses these under the alpha test */
-        if (((op == SGX535_FS_IF || op == SGX535_FS_LOOP) && ir[i].imm) ||
-            (op == SGX535_FS_OUTPUT && ir[i].index == SGX535_FS_DEPTH)) {
-            out->refused = true;
-            return false;
-        }
         nest += op == SGX535_FS_IF || op == SGX535_FS_LOOP;
         nest -= nest && (op == SGX535_FS_ENDIF || op == SGX535_FS_ENDLOOP);
         if (op == SGX535_FS_OUTPUT && ir[i].index == SGX535_FS_COLOR_A) {
@@ -5653,8 +5695,8 @@ bool sgx535_fs_alpha_one(const struct sgx535_fs_instruction *ir, uint32_t count,
     return outputs == 1 && outside && alpha_one(ir, count, alpha, &visits, out);
 }
 
-/* Whether the walks for fold candidates go through OP to its sources: arithmetic, compares and
- * selects. */
+/* Whether the walks for fold candidates go through OP to its sources: arithmetic, roundings (FRACT),
+ * compares and selects. */
 static bool fold_walks(uint8_t op)
 {
     switch (op) {
@@ -5664,6 +5706,7 @@ static bool fold_walks(uint8_t op)
     case SGX535_FS_MAD:
     case SGX535_FS_MIN:
     case SGX535_FS_MAX:
+    case SGX535_FS_FRACT:
     case SGX535_FS_SLT:
     case SGX535_FS_SGE:
     case SGX535_FS_SEQ:
@@ -5674,23 +5717,31 @@ static bool fold_walks(uint8_t op)
         return false;
     }
 }
+/* The uniform dword that IN reads: from an SA word or, of an int or a bool, from the draw's copy. */
+static bool fold_leaf(const struct sgx535_fs_instruction *in, struct sgx535_fs_fold *leaf)
+{
+    const bool copy = in->op == SGX535_FS_FETCHC && in->imm;
+    *leaf = (struct sgx535_fs_fold){in->index, copy ? (uint8_t)in->imm : in->comp};
+    return copy || in->op == SGX535_FS_UNIFORM;
+}
 /* Marks in FIXED the values that constants and integer or bool uniforms, with FLOATS any uniforms,
- * alone decide, also through a rounding (FRACT). A source comes before its reader. */
+ * alone decide. A source comes before its reader. */
 static void fixed_values(const struct sgx535_fs_instruction *ir, uint32_t count, bool floats,
                          bool *fixed)
 {
     for (uint32_t i = 0; i < count; i++) {
-        fixed[i] = ir[i].op == SGX535_FS_CONST ||
-                   (ir[i].op == SGX535_FS_UNIFORM && (floats || ir[i].comp));
-        if (!fold_walks(ir[i].op) && ir[i].op != SGX535_FS_FRACT)
+        struct sgx535_fs_fold leaf;
+        fixed[i] =
+            ir[i].op == SGX535_FS_CONST || (fold_leaf(&ir[i], &leaf) && (floats || leaf.kind));
+        if (!fold_walks(ir[i].op))
             continue;
         fixed[i] = true;
         for (unsigned j = 0; j < sgx535_fs_sources(&ir[i]); j++)
             fixed[i] &= ir[i].src[j] < i && fixed[ir[i].src[j]];
     }
 }
-/* Appends to OUT the UNIFORM leaves ROOT is computed from through arithmetic, compares and selects.
- * SEEN marks the values every root of the program walked. */
+/* Appends to OUT the uniform dwords ROOT is computed from through what fold_walks takes. SEEN marks
+ * the values every root of the program walked. */
 static void fold_leaves(const struct sgx535_fs_instruction *ir, uint32_t count, uint16_t root,
                         bool *seen, struct sgx535_fs_fold *out, uint32_t *n)
 {
@@ -5703,12 +5754,13 @@ static void fold_leaves(const struct sgx535_fs_instruction *ir, uint32_t count, 
             continue;
         seen[v] = true;
         const struct sgx535_fs_instruction *in = &ir[v];
+        struct sgx535_fs_fold leaf;
         bool known = false;
-        if (in->op == SGX535_FS_UNIFORM) {
+        if (fold_leaf(in, &leaf)) {
             for (uint32_t k = 0; k < *n; k++)
-                known |= out[k].dword == in->index;
+                known |= out[k].dword == leaf.dword;
             if (!known)
-                out[(*n)++] = (struct sgx535_fs_fold){in->index, in->comp};
+                out[(*n)++] = leaf;
         } else if (fold_walks(in->op)) {
             /* a walk past the stack misses leaves, which only keeps their reads */
             for (unsigned j = sgx535_fs_sources(in);
@@ -5732,13 +5784,15 @@ uint32_t sgx535_fs_fold_candidates(const struct sgx535_fs_instruction *ir, uint3
     for (unsigned pass = 0; pass < 2; pass++)
         for (uint32_t i = 0; i < count; i++) {
             const uint8_t op = ir[i].op;
-            /* the arm that an AND or OR left (logic_to_select): a condition as well, and one that the
-             * values decide alone */
-            for (unsigned k = 1; pass && op == SGX535_FS_SEL && k < 3u; k++)
-                if (ir[i].src[k] < i && fixed[ir[i].src[k]] &&
-                    (is_compare(&ir[ir[i].src[k]]) ||
-                     (ir[ir[i].src[k]].op == SGX535_FS_UNIFORM && ir[ir[i].src[k]].comp == 2)))
-                    fold_leaves(ir, count, ir[i].src[k], seen, out, &n);
+            /* the arm that an AND or OR left beside its constant (logic_to_select): a condition as
+             * well, and one that the values decide alone. An entry of a table is none. */
+            for (unsigned k = 1; pass && op == SGX535_FS_SEL && k < 3u; k++) {
+                const uint16_t arm = ir[i].src[k], other = ir[i].src[3u - k];
+                struct sgx535_fs_fold leaf;
+                if (arm < i && fixed[arm] && other < i && ir[other].op == SGX535_FS_CONST &&
+                    (is_compare(&ir[arm]) || (fold_leaf(&ir[arm], &leaf) && leaf.kind == 2)))
+                    fold_leaves(ir, count, arm, seen, out, &n);
+            }
             if (pass == 0 ? op == SGX535_FS_KILL
                           : op == SGX535_FS_SEL || op == SGX535_FS_IF || op == SGX535_FS_EXP2)
                 fold_leaves(ir, count, ir[i].src[0], seen, out, &n);
@@ -5753,10 +5807,22 @@ uint32_t sgx535_fs_fold_candidates(const struct sgx535_fs_instruction *ir, uint3
     return n;
 }
 
+/* Flow of its own in each pixel: the implicit reads that it takes are those of key level0. */
+static void read_level0(struct emitter *e)
+{
+    for (uint32_t i = 0; i < e->count; i++)
+        if (e->ir[i].op == SGX535_FS_TEX && e->ir[i].comp == SGX535_FS_TEX_IMPLICIT)
+            writable_ir(e)[i].comp = SGX535_FS_TEX_LEVEL0;
+}
+
+/* PAIRED: with pair_coordinates(). PREDICATES: every SEL and KILL by predicated moves. BYTES: the
+ * colour's byte forms are tried before the F32 body. */
 static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir, uint32_t count,
                                           const struct sgx535_fs_key *key, bool paired,
-                                          bool predicates, struct sgx535_fs_program *out)
+                                          bool predicates, bool bytes,
+                                          struct sgx535_fs_program *out)
 {
+    const struct sgx535_fs_instruction *const written = ir;
     struct emitter *e;
     enum sgx535_fs_status status;
     /* an empty body is a program: a shader that writes no colour (undefined in GL; zero here) */
@@ -5785,8 +5851,10 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
     status = analyse(e);
     ir = e->ir;
     if (status == SGX535_FS_OK)
-        status = sgx535_fs_varying_flow(ir, count, out);
+        status = sgx535_fs_varying_flow(ir, count, key->level0, out);
     if (status == SGX535_FS_OK) {
+        if (out->per_instance)
+            read_level0(e);
         assign_reads(e);
         ir = e->ir;
         if (paired)
@@ -5806,7 +5874,7 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
             e->gradients = true;
             e->skipinv = false;
         } else if (ir[i].op == SGX535_FS_TEX &&
-                   (ir[i].comp != SGX535_FS_TEX_LOD ||
+                   (ir[i].comp < SGX535_FS_TEX_LOD ||
                     chain_levels(&e->key->sampler[ir[i].index])) &&
                    !sgx535_fs_direct(e->ir, e->key, e->decoded, &ir[i]))
             e->skipinv = false;
@@ -5825,8 +5893,9 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
     out->unwitnessed = e->key->witness && !e->witness;
     if (status == SGX535_FS_OK)
         status = iterations(e);
-    if (status == SGX535_FS_OK) {
+    if (status == SGX535_FS_OK)
         plan_conditions(e);
+    if (status == SGX535_FS_OK && bytes) {
         struct fog_shape fog;
         const bool fogged = e->key->unorm_fog && fog_shape(ir, count, &fog) &&
                             fog.base + 1 == (int32_t)e->key->unorm_fog;
@@ -5842,6 +5911,11 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
             free(e);
             return SGX535_FS_OK;
         }
+        /* A form that ran out holds registers and has code: the F32 body starts anew. */
+        if (out->reason || out->instruction_count) {
+            free(e);
+            return compile_form(written, count, key, paired, predicates, false, out);
+        }
     }
     if (status == SGX535_FS_OK)
         status = kill_flag(e);
@@ -5850,7 +5924,7 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
     if (status == SGX535_FS_OK)
         status = local_area(e);
     for (uint32_t i = 0; status == SGX535_FS_OK && i < count; i++) {
-        e->temps_short = false;
+        e->temps_short = e->constants_short = false;
         status =
             loop_registers(e, i) ? statement(e, i) : fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
         if (status == SGX535_FS_OK && !copy_condition(e, i, (uint16_t)i))
@@ -5869,6 +5943,7 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
     if (status == SGX535_FS_OK && (!wait(e) || (e->witness && e->rounds_end && !witness(e)) ||
                                    (e->pending_store && !fence(e))))
         status = fail(e, count, "code size", SGX535_FS_ERR_LIMIT);
+    out->price = (uint32_t)price(e);
     /* the loop cap's cost per round: every cycle passes a loop's count, so between two counts an
      * instance runs each instruction inside loops at most once */
     for (uint32_t k = 1; status == SGX535_FS_OK && k < out->constant_count; k++)
@@ -5888,7 +5963,7 @@ static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir
 {
     enum sgx535_fs_status status = SGX535_FS_ERR_LIMIT;
     for (unsigned form = 0; form < 4u && status == SGX535_FS_ERR_LIMIT; form++)
-        status = compile_form(ir, count, key, !(form & 1u), form > 1u, out);
+        status = compile_form(ir, count, key, !(form & 1u), form > 1u, true, out);
     return status;
 }
 
@@ -6001,102 +6076,319 @@ static bool spill_access(struct sgx535_fs_instruction *out, uint32_t *n, uint8_t
     return true;
 }
 
-/* IN's copy into OUT (room for SGX535_FS_MAX_INSTRUCTIONS) with value V in local dword OFFSET: a
- * store after its definition, a load before each reader, every access at STRIDE. Returns the count,
- * or 0 when it does not fit. */
-static uint32_t spill_value(const struct sgx535_fs_instruction *in, uint32_t count, uint32_t v,
-                            uint32_t stride, uint32_t offset, struct sgx535_fs_instruction *out,
-                            uint16_t *map)
+/* The slot of a literal that each reader makes for itself. */
+#define SLOT_LITERAL UINT16_MAX
+
+/* IN's copy into OUT (room for SGX535_FS_MAX_INSTRUCTIONS) with each value V that has a SLOT at
+ * byte SLOT[V] - 1 of the local area: a store after its definition, a load before each reader,
+ * every access at STRIDE. A SLOT_LITERAL is made in a temporary before each reader. Returns the
+ * count, or 0 when it does not fit. */
+static uint32_t spill_values(const struct sgx535_fs_instruction *in, uint32_t count,
+                             const uint16_t *slot, uint32_t stride,
+                             struct sgx535_fs_instruction *out, uint16_t *map)
 {
-    const uint32_t imm = stride << 16 | offset;
     uint32_t n = 0;
     for (uint32_t i = 0; i < count; i++) {
         struct sgx535_fs_instruction x = in[i];
-        bool reads = false;
-        for (unsigned k = 0; k < sgx535_fs_sources(&x); k++)
-            reads |= x.src[k] == v;
-        if (reads && !spill_access(out, &n, SGX535_FS_LOCAL_LOAD, 0, imm))
-            return 0;
-        for (unsigned k = 0; k < sgx535_fs_sources(&x); k++)
-            x.src[k] = x.src[k] == v ? (uint16_t)(n - 1u) : map[x.src[k]];
+        for (unsigned k = 0; k < sgx535_fs_sources(&x); k++) {
+            const uint16_t v = in[i].src[k];
+            unsigned same = 0;
+            while (in[i].src[same] != v)
+                same++;
+            if (same == k && slot[v] == SLOT_LITERAL) {
+                if (n == SGX535_FS_MAX_INSTRUCTIONS)
+                    return 0;
+                out[n] = in[v];
+                out[n++].index = 1;
+            } else if (same == k && slot[v] &&
+                       !spill_access(out, &n, SGX535_FS_LOCAL_LOAD, 0,
+                                     stride << 16 | (slot[v] - 1u)))
+                return 0;
+            x.src[k] = same < k ? x.src[same] : slot[v] ? (uint16_t)(n - 1u) : map[v];
+        }
         if (x.op == SGX535_FS_LOCAL_LOAD || x.op == SGX535_FS_LOCAL_STORE)
             x.imm = stride << 16 | (x.imm & 0xffffu);
         if (n == SGX535_FS_MAX_INSTRUCTIONS)
             return 0;
         map[i] = (uint16_t)n;
         out[n++] = x;
-        if (i == v && !spill_access(out, &n, SGX535_FS_LOCAL_STORE, map[i], imm))
+        if (slot[i] && slot[i] != SLOT_LITERAL &&
+            !spill_access(out, &n, SGX535_FS_LOCAL_STORE, map[i], stride << 16 | (slot[i] - 1u)))
             return 0;
     }
     return n;
 }
 
+/* What a round of compile_spilling() works on. READS: the instructions that read a value. LIVE: at
+ * each instruction, the values defined before it and read at it or after, those with a slot left
+ * out. */
+struct spill {
+    struct sgx535_fs_instruction ir[2][SGX535_FS_MAX_INSTRUCTIONS];
+    uint16_t slot[SGX535_FS_MAX_INSTRUCTIONS], map[SGX535_FS_MAX_INSTRUCTIONS],
+        use[SGX535_FS_MAX_INSTRUCTIONS], live[SGX535_FS_MAX_INSTRUCTIONS];
+    uint32_t reads[SGX535_FS_MAX_INSTRUCTIONS];
+    bool by_reads;
+    struct sgx535_fs_program alone; /* read_temporaries' */
+};
+
+/* A round starts with no slot and nothing counted. */
+static void spill_start(struct spill *s)
+{
+    memset(s->slot, 0, sizeof(s->slot));
+    memset(s->use, 0, sizeof(s->use));
+    memset(s->reads, 0, sizeof(s->reads));
+    memset(s->live, 0, sizeof(s->live));
+}
+
+/* Of the values of IR defined before AT and read after it, one gets the slot at STRIDE and leaves
+ * LIVE: the one with the most instructions up to its next read, BY_READS divided by the square of
+ * its readers, which take a load each. False when there is none, or none read later than AT where
+ * LATER. */
+static bool spill_one(struct spill *s, const struct sgx535_fs_instruction *ir, uint32_t n,
+                      uint32_t at, uint32_t stride, bool later)
+{
+    uint32_t best = UINT32_MAX, last = at;
+    memset(s->use, 0, at * sizeof(*s->use));
+    for (uint32_t i = n; i-- > at;)
+        for (unsigned k = 0; k < sgx535_fs_sources(&ir[i]); k++)
+            if (ir[i].src[k] < at)
+                s->use[ir[i].src[k]] = (uint16_t)i;
+    for (uint32_t v = 0; v < at; v++) {
+        const uint64_t mine = s->by_reads ? s->reads[v] : 1u,
+                       other = s->by_reads && best != UINT32_MAX ? s->reads[best] : 1u;
+        if (s->use[v] && !s->slot[v] && spillable(&ir[v]) &&
+            (best == UINT32_MAX ||
+             (s->use[v] - at) * other * other > (s->use[best] - at) * mine * mine))
+            best = v;
+    }
+    if (best == UINT32_MAX || (later && s->use[best] == at))
+        return false;
+    s->slot[best] = (uint16_t)(stride + 1u);
+    for (uint32_t i = at; i < n; i++)
+        for (unsigned k = 0; k < sgx535_fs_sources(&ir[i]); k++)
+            last = ir[i].src[k] == best ? i : last;
+    for (uint32_t i = at; i <= last; i++)
+        s->live[i]--;
+    return true;
+}
+
+/* Whether A and B take as many temporaries of their own, or nearly: a texture read that is filtered
+ * or wrapped in USE takes many. */
+static bool same_room(const struct sgx535_fs_instruction *a, const struct sgx535_fs_instruction *b,
+                      const struct sgx535_fs_key *key)
+{
+    if (a->op != SGX535_FS_TEX || b->op != SGX535_FS_TEX)
+        return a->op != SGX535_FS_TEX && b->op != SGX535_FS_TEX;
+    return a->comp == b->comp && a->dim == b->dim &&
+           !memcmp(&key->sampler[a->index], &key->sampler[b->index], sizeof(key->sampler[0]));
+}
+
+/* The temporaries that IN, a texture read, takes in a program of its own, where nothing else holds
+ * any; 0 when that program does not compile. */
+static uint32_t read_temporaries(const struct sgx535_fs_instruction *in,
+                                 const struct sgx535_fs_key *key, struct sgx535_fs_program *p)
+{
+    const uint32_t sources = sgx535_fs_sources(in);
+    struct sgx535_fs_instruction ir[4 + 1 + 2 * 4];
+    struct sgx535_fs_key alone = *key;
+    uint32_t n = 0;
+    alone.varying[0] = alone.varying[1] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 4, 0};
+    for (; n < sources; n++)
+        ir[n] = (struct sgx535_fs_instruction){
+            .op = SGX535_FS_INPUT, .index = (uint16_t)(n / 4u), .comp = (uint8_t)(n % 4u)};
+    ir[n++] = *in;
+    for (uint16_t k = 0; k < sources; k++)
+        ir[sources].src[k] = k;
+    for (uint8_t c = 0; c < 4; c++)
+        ir[n++] = (struct sgx535_fs_instruction){
+            .op = SGX535_FS_TEXC, .comp = c, .src = {(uint16_t)sources}};
+    for (uint8_t c = 0; c < 4; c++, n++)
+        ir[n] = (struct sgx535_fs_instruction){
+            .op = SGX535_FS_OUTPUT, .index = c, .src = {(uint16_t)(n - 4u)}};
+    return sgx535_fs_compile_registers(ir, n, &alone, p) == SGX535_FS_OK ? p->temps : 0;
+}
+
+/* The values that a compile which ran out of temporaries at AT needs in the local area, from STRIDE
+ * up: LEAST at AT, and as many as leave it OWN temporaries, then one at each later instruction like
+ * that one where more are live than the compile has held at once so far. Returns the area's new
+ * size, STRIDE when nothing can move. */
+static uint32_t spill_round(struct spill *s, const struct sgx535_fs_instruction *ir, uint32_t n,
+                            const struct sgx535_fs_key *key, uint32_t at, uint32_t least,
+                            uint32_t own, uint32_t stride)
+{
+    const uint32_t first = stride;
+    uint32_t held = 0;
+    spill_start(s);
+    for (uint32_t i = 0; i < n; i++)
+        for (unsigned k = 0; k < sgx535_fs_sources(&ir[i]); k++) {
+            s->reads[ir[i].src[k]] += s->use[ir[i].src[k]] != i;
+            s->use[ir[i].src[k]] = (uint16_t)i;
+        }
+    for (uint32_t v = 0; v < n; v++)
+        for (uint32_t i = v + 1u; spillable(&ir[v]) && i <= s->use[v]; i++)
+            s->live[i]++;
+    for (uint32_t i = 0; i < at; i++)
+        held = s->live[i] > held ? s->live[i] : held;
+    for (uint32_t i = at; i < n; i++)
+        while ((stride == first ||
+                (i == at && (stride < first + 4u * least || s->live[i] + own > SGX535_FS_TEMPS)) ||
+                (s->live[i] > held && same_room(&ir[i], &ir[at], key))) &&
+               stride < SGX535_USE_LOCAL_MAX_STRIDE &&
+               spill_one(s, ir, n, i, stride, stride != first))
+            stride += 4u;
+    return stride;
+}
+
+/* Whether PROGRAM's SA words hold IN's, a literal or a uniform. */
+static bool constant_placed(const struct sgx535_fs_program *p,
+                            const struct sgx535_fs_instruction *in)
+{
+    const uint32_t kind = in->op == SGX535_FS_CONST ? SGX535_FS_CONSTANT_LITERAL : uniform_kind(in);
+    for (uint32_t k = 1; k < p->constant_count; k++)
+        if (p->constant[k].kind == kind &&
+            p->constant[k].value == (in->op == SGX535_FS_CONST ? in->imm : in->index))
+            return true;
+    return false;
+}
+
+/* Gives a SLOT_LITERAL to as many literals as the compile P has too few SA words for beside an
+ * epilogue's (ROOM words): each reader makes its own by one instruction. Those with
+ * the fewest readers go first; one in a loop counts for LOOP_READS. False if there are too few. */
+static bool literal_round(struct spill *s, const struct sgx535_fs_instruction *ir, uint32_t n,
+                          const struct sgx535_fs_program *p, uint32_t room)
+{
+    enum { LOOP_READS = 64 };
+    uint32_t unplaced = 0, movable = 0, depth = 0;
+    /* USE: the first instruction of the same word, plus 1; READS: that one's readers */
+    spill_start(s);
+    for (uint32_t i = 0; i < n; i++) {
+        depth += ir[i].op == SGX535_FS_LOOP;
+        depth -= ir[i].op == SGX535_FS_ENDLOOP;
+        if ((ir[i].op == SGX535_FS_CONST && !ir[i].index) || ir[i].op == SGX535_FS_UNIFORM) {
+            uint32_t first = 0;
+            while (ir[first].op != ir[i].op || ir[first].index != ir[i].index ||
+                   ir[first].comp != ir[i].comp || ir[first].imm != ir[i].imm)
+                first++;
+            s->use[i] = (uint16_t)(first + 1u);
+        }
+        for (unsigned k = 0; k < sgx535_fs_sources(&ir[i]); k++) {
+            unsigned same = 0; /* a reader makes a word once */
+            while (ir[i].src[same] != ir[i].src[k])
+                same++;
+            if (same == k && s->use[ir[i].src[k]])
+                s->reads[s->use[ir[i].src[k]] - 1u] += depth ? LOOP_READS : 1u;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const bool hardware = ir[i].op == SGX535_FS_CONST && hardware_constant(ir[i].imm);
+        unplaced += s->reads[i] && !hardware && !constant_placed(p, &ir[i]);
+        if (hardware || ir[i].op != SGX535_FS_CONST)
+            s->reads[i] = 0;
+        movable += s->reads[i] != 0;
+    }
+    if (!movable || movable < unplaced)
+        return false;
+    uint32_t left = p->constant_count + unplaced;
+    do { /* one at least: a refusal may want several words in a row */
+        uint32_t best = n;
+        for (uint32_t i = 0; i < n; i++)
+            if (s->reads[i] && (best == n || s->reads[i] < s->reads[best]))
+                best = i;
+        s->reads[best] = 0;
+        for (uint32_t i = best; i < n; i++)
+            if (s->use[i] == best + 1u)
+                s->slot[i] = SLOT_LITERAL;
+    } while (--left > room && --movable);
+    return true;
+}
+
 bool sgx535_fs_no_spill;
-/* A program refused for its temporaries is compiled again with values moved to its local area until
- * it fits; a refusal for another reason leaves the first one
+unsigned sgx535_fs_spill_rounds;
+/* Compiles IR, whose first compile OUT returned STATUS, again with values moved to its local area
+ * until it has temporaries enough, and with literals made where they are read until it has SA words
+ * enough. Returns the last status; sets *MOVED when a value moved. */
+static enum sgx535_fs_status spill_rounds(struct spill *s, const struct sgx535_fs_instruction *ir,
+                                          uint32_t n, const struct sgx535_fs_key *key,
+                                          enum sgx535_fs_status status,
+                                          struct sgx535_fs_program *out, bool *moved)
+{
+    const uint32_t room = SGX535_FS_BODY_CONSTANTS - key->reserved;
+    uint32_t stride = 0, again = UINT32_MAX, repeats = 0, own = 0;
+    bool literals = key->reserved;
+    memcpy(s->ir[0], ir, n * sizeof(*ir));
+    for (uint32_t i = 0; i < n; i++)
+        if (ir[i].op == SGX535_FS_LOCAL_LOAD || ir[i].op == SGX535_FS_LOCAL_STORE)
+            stride = ir[i].imm >> 16;
+    for (unsigned from = 0;; from ^= 1u) {
+        /* Per-pixel flow takes no local access (sgx535_fs_varying_flow), which leaves the first
+         * refusal. */
+        const bool refused = status == SGX535_FS_ERR_LIMIT && out->reason,
+                   temporaries =
+                       refused && !strcmp(out->reason, "temporaries") && out->failed_at < n,
+                   constants =
+                       refused ? !strcmp(out->reason, "constants")
+                               : status == SGX535_FS_OK && literals && out->constant_count > room;
+        const uint32_t at = out->failed_at;
+        /* The registers of a read must also lie side by side, which may take several rounds at the
+         * same one: from the third on they move more than one value. */
+        repeats = temporaries && at == again ? repeats + 1u : 0;
+        if (temporaries && at != again) {
+            const struct sgx535_fs_instruction *in = &s->ir[from][at];
+            own = in->op == SGX535_FS_TEX ? read_temporaries(in, key, &s->alone) : 0;
+        }
+        const uint32_t size = temporaries
+                                  ? spill_round(s, s->ir[from], n, key, at,
+                                                repeats > 2u ? repeats - 1u : 1u, own, stride)
+                                  : stride;
+        if (temporaries ? size == stride
+                        : !constants || !literal_round(s, s->ir[from], n, out, room))
+            return status;
+        literals |= constants;
+        *moved |= temporaries;
+        n = spill_values(s->ir[from], n, s->slot, size, s->ir[!from], s->map);
+        stride = size;
+        again = temporaries ? s->map[at] : UINT32_MAX;
+        if (!n)
+            return SGX535_FS_ERR_LIMIT;
+        if (POULSBACK_SELFCHECK)
+            sgx535_fs_spill_rounds++;
+        status = sgx535_fs_compile_registers(s->ir[!from], n, key, out);
+    }
+}
+
+/* A program refused for its temporaries or its constants is compiled by spill_rounds(). Which
+ * values move best differs, so where any does, the shorter program of both choices is taken. The
+ * other one is not tried after a refusal, since it moves among the same values: the first refusal
+ * stays
  * (docs/internals/compiler/fragment.md#temporaries-by-spill). */
 static enum sgx535_fs_status compile_spilling(const struct sgx535_fs_instruction *ir,
                                               uint32_t count, const struct sgx535_fs_key *key,
                                               struct sgx535_fs_program *out)
 {
-    enum sgx535_fs_status status = sgx535_fs_compile_registers(ir, count, key, out);
-    struct sgx535_fs_instruction *work, *next;
-    uint16_t *map;
-    uint32_t n = count, stride = 0;
-    /* A quad program takes no local access and keeps its refusal; another program without .skipinv
-     * refuses the spilled form in local_area(), which also leaves the first refusal. */
-    if (status != SGX535_FS_ERR_LIMIT || !out || !out->reason ||
-        (POULSBACK_SELFCHECK && sgx535_fs_no_spill) || strcmp(out->reason, "temporaries") ||
-        out->uses_derivatives || count > SGX535_FS_MAX_INSTRUCTIONS)
+    const enum sgx535_fs_status first = sgx535_fs_compile_registers(ir, count, key, out);
+    enum sgx535_fs_status status = first;
+    if ((status == SGX535_FS_OK ? !key->reserved
+                                : status != SGX535_FS_ERR_LIMIT || !out || !out->reason) ||
+        (POULSBACK_SELFCHECK && sgx535_fs_no_spill) || count > SGX535_FS_MAX_INSTRUCTIONS)
         return status;
-    work = malloc(2u * SGX535_FS_MAX_INSTRUCTIONS * sizeof(*work));
-    map = malloc(SGX535_FS_MAX_INSTRUCTIONS * sizeof(*map));
-    if (!work || !map) {
-        free(work), free(map);
-        return status;
-    }
     struct sgx535_fs_key whole = *key; /* every step is a compile: not two */
     whole.compute = 0;
     key = &whole;
-    next = work + SGX535_FS_MAX_INSTRUCTIONS;
-    memcpy(work, ir, count * sizeof(*ir));
-    for (uint32_t i = 0; i < count; i++)
-        if (ir[i].op == SGX535_FS_LOCAL_LOAD || ir[i].op == SGX535_FS_LOCAL_STORE)
-            stride = ir[i].imm >> 16;
-    for (;;) {
-        enum sgx535_fs_status again;
-        const uint32_t at = out->failed_at;
-        uint32_t best = UINT32_MAX, best_use = 0;
-        if (stride + 4u > SGX535_USE_LOCAL_MAX_STRIDE || at >= n)
-            break;
-        /* Belady: of the values defined before AT and read after it, the one read last next */
-        for (uint32_t v = 0; v < at; v++) {
-            uint32_t use = UINT32_MAX;
-            if (!spillable(&work[v]))
-                continue;
-            for (uint32_t i = at; i < n && use == UINT32_MAX; i++)
-                for (unsigned k = 0; k < sgx535_fs_sources(&work[i]); k++)
-                    use = work[i].src[k] == v ? i : use;
-            if (use != UINT32_MAX && use > best_use)
-                best = v, best_use = use;
-        }
-        if (best == UINT32_MAX)
-            break;
-        const uint32_t m = spill_value(work, n, best, stride + 4u, stride, next, map);
-        if (!m)
-            break;
-        stride += 4u;
-        memcpy(work, next, m * sizeof(*work));
-        n = m;
-        again = sgx535_fs_compile_registers(work, n, key, out);
-        if (again == SGX535_FS_OK) {
-            status = again;
-            break;
-        }
-        if (again != SGX535_FS_ERR_LIMIT || !out->reason || strcmp(out->reason, "temporaries"))
-            break;
+    struct spill *s = malloc(sizeof(*s));
+    struct sgx535_fs_program *other = malloc(sizeof(*other));
+    bool moved = false;
+    if (s && other) {
+        *other = *out;
+        s->by_reads = true;
+        status = spill_rounds(s, ir, count, key, first, out, &moved);
+        s->by_reads = false;
+        if (moved && status == SGX535_FS_OK &&
+            spill_rounds(s, ir, count, key, first, other, &moved) == SGX535_FS_OK &&
+            other->instruction_count < out->instruction_count)
+            *out = *other;
     }
-    free(work), free(map);
+    free(s);
+    free(other);
     return status == SGX535_FS_OK ? status : sgx535_fs_compile_registers(ir, count, key, out);
 }
 
@@ -6126,6 +6418,7 @@ enum sgx535_fs_status sgx535_fs_compile(const struct sgx535_fs_instruction *ir, 
     struct sgx535_fs_program *p = malloc(sizeof(*p));
     struct sgx535_fs_variant *v = malloc(2u * sizeof(*v));
     if (p && v && sgx535_fs_compile_registers(ir, count, &unfolded, p) == SGX535_FS_OK &&
+        (!key->reserved || p->constant_count <= out->constant_count) &&
         sgx535_fs_link(p, &write, &v[1]) == SGX535_FS_OK &&
         (sgx535_fs_link(out, &write, &v[0]) != SGX535_FS_OK ||
          v[0].instruction_count > v[1].instruction_count || v[0].primary > v[1].primary))

@@ -129,10 +129,10 @@ uint32_t poulsback_vertex_shader_constants(const struct poulsback_vertex_shader 
                                            uint32_t bytes, uint32_t loop_cap, uint32_t *out,
                                            uint32_t *mask_slot);
 /* LEAD, then CB0, zero padded in the frame's stream and live through its fence; fills OUT[0] and
- * OUT[MASK_SLOT]. */
+ * OUT[MASK_SLOT], and *COPY (may be NULL) with the place of CB0's copy, to write only. */
 int poulsback_vertex_stream_memory(struct poulsback_ws_render *, const void *lead,
                                    uint32_t lead_bytes, const void *cb0, uint32_t bytes,
-                                   uint32_t mask_slot, uint32_t *out);
+                                   uint32_t mask_slot, uint32_t *out, void **copy);
 int poulsback_vertex_shader_program_memory(struct poulsback_ws_render *,
                                            const struct poulsback_vertex_shader *, const void *cb0,
                                            uint32_t bytes, uint32_t mask_slot, uint32_t *out);

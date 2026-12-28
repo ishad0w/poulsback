@@ -119,6 +119,16 @@ static unsigned padded_n[3] = {9, 7, 3}, padded_p[3] = {16, 8, 4};
 /* An apron read's texture size (SGX535_FS_CONSTANT_APRON): its copy is two texels larger
  * (apron 1), or none (apron 2). */
 static unsigned apron_n[2] = {3, 5};
+/* The map of AXIS for sampler S: its scale, or its bias. */
+static float apron_part(const struct sgx535_fs_sampler *s, unsigned axis, bool bias)
+{
+    const unsigned size = apron_n[axis];
+    const float n = (float)size, p = s->apron == SGX535_FS_APRON_COPY ? n + 2.0f : n,
+                shift = s->wrap[axis]        ? 1.0f / 128.0f
+                        : size & (size - 1u) ? (float)sgx535_fs_npot_bias_steps(size) / 1024.0f
+                                             : 0.0f;
+    return bias ? ((p - n) * 0.5f + shift) / p : n / p;
+}
 static struct {
     bool active, piglit;
     unsigned size, depth;
@@ -613,6 +623,8 @@ static bool interpret(const struct sgx535_fs_instruction *ir, uint32_t n, const 
                         outside[i][p] |= index < 0.0f || index >= volume_extent(k);
                     } else if (k < 2 && s->wrap[k] && !s->linear)
                         coord[k] = wrapped(coord[k], s->wrap[k]);
+                    if (s->apron == SGX535_FS_APRON_COPY || s->apron == SGX535_FS_APRON_BIAS)
+                        coord[k] = coord[k] * apron_part(s, k, false) + apron_part(s, k, true);
                     if (x->dim == 3 && !s->linear && s->wrap[k] == SGX535_FS_WRAP_BORDER)
                         coord[k] = fminf(fmaxf(coord[k], 0.0f), 1.0f);
                 }
@@ -819,16 +831,10 @@ static uint32_t constant_word(const struct sgx535_fs_constant *k, const struct s
         w = sgx535_sim_bits(part == 0 ? n / p : part == 1 ? 0.5f / p : (n - 0.5f) / p);
         break;
     }
-    case SGX535_FS_CONSTANT_APRON: {
-        const unsigned axis = k->value >> 1 & 1u, size = apron_n[axis];
-        const struct sgx535_fs_sampler *a = &key->sampler[k->value >> 2 & 15u];
-        const float n = (float)size, p = a->apron == 1 ? n + 2.0f : n,
-                    bias = a->wrap[axis]        ? 1.0f / 128.0f
-                           : size & (size - 1u) ? (float)sgx535_fs_npot_bias_steps(size) / 1024.0f
-                                                : 0.0f;
-        w = sgx535_sim_bits(k->value & 1u ? ((p - n) * 0.5f + bias) / p : n / p);
+    case SGX535_FS_CONSTANT_APRON:
+        w = sgx535_sim_bits(
+            apron_part(&key->sampler[k->value >> 2 & 15u], k->value >> 1 & 1u, k->value & 1u));
         break;
-    }
     case SGX535_FS_CONSTANT_TEXSIZE:
         w = sgx535_sim_bits(video_sampling
                                 ? video_extent(video_sampling, k->value >> 2, k->value & 3u)
@@ -1183,13 +1189,17 @@ static bool run(const char *name, const struct sgx535_fs_instruction *ir, uint32
         }
         if (!computed_alike(name, ir, n, key, &in))
             return false;
-        /* the valid pixels of a partly covered quad get the same */
+        /* the valid pixels of a partly covered quad get the same, whatever the others' registers
+         * held before */
         if (!body.uses_derivatives)
             continue;
         static struct sgx535_sim part;
         load(&part, key, &in);
-        for (unsigned p = 0; p < 4; p++)
+        for (unsigned p = 0; p < 4; p++) {
             part.invalid[p] = (r % 15u + 1u) >> p & 1u;
+            for (unsigned k = 0; part.invalid[p] && k < 128; k++)
+                part.pixel[p].r[k] = 0x7fc0a5a4u; /* a NaN, and no address of an area */
+        }
         if (!run_variant(&part)) {
             fprintf(stderr, "%s: model of a part of the quad: %s\n", name, part.error);
             return false;
@@ -3049,8 +3059,8 @@ static void fs_stencil_pt_quiet(void)
     free(b);
 }
 
-/* A body that already takes the visibility path, or runs per pixel instance, keeps its link
- * with the bit set: the same words and pass type, no new refusal, stencil_pt 0 for the caller. */
+/* A body that already takes the visibility path keeps its link with the bit set: the same words
+ * and pass type, no new refusal, stencil_pt 0 for the caller. */
 static void stencil_pt_inert(const struct sgx535_fs_epilogue_key *k)
 {
     static struct sgx535_fs_variant off, on;
@@ -4112,8 +4122,10 @@ static void constant_liveness(unsigned *seed)
         sum = op2(b, SGX535_FS_ADD, sum, value);
     }
     outputs(b, sum, sum, sum, sum);
+    sgx535_fs_no_spill = true;
     CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_LIMIT && body.reason &&
           !strcmp(body.reason, "constants"));
+    sgx535_fs_no_spill = false;
     free(b);
 }
 
@@ -4227,8 +4239,8 @@ static void varying_loop_sequence(unsigned *seed)
 }
 
 /* A varying loop nested in another, with a continue and a second break in
- * ifs (EMGD's nested and mixed forms), computes per lane; a uniform loop or a
- * quad effect inside stays refused. */
+ * ifs (EMGD's nested and mixed forms), computes per lane, and so does either of
+ * the two as a uniform loop; a quad effect inside stays refused. */
 static void varying_nested_flow(unsigned *seed)
 {
     struct builder *b = calloc(1, sizeof(*b));
@@ -4241,7 +4253,7 @@ static void varying_nested_flow(unsigned *seed)
              step = constf(b, 0.125f);
     add(b, I(.op = SGX535_FS_STORE, .index = 0, .src = {zero}));
     add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {step}));
-    add(b, I(.op = SGX535_FS_LOOP, .imm = 1));
+    uint16_t outer = add(b, I(.op = SGX535_FS_LOOP, .imm = 1));
     uint16_t i = add(b, I(.op = SGX535_FS_LOAD, .index = 0));
     add(b, I(.op = SGX535_FS_IF, .src = {op2(b, SGX535_FS_SGE, i, bound)}));
     add(b, I(.op = SGX535_FS_BREAK));
@@ -4267,14 +4279,14 @@ static void varying_nested_flow(unsigned *seed)
     add(b, I(.op = SGX535_FS_ENDLOOP));
     uint16_t result = add(b, I(.op = SGX535_FS_LOAD, .index = 1));
     outputs(b, result, step, zero, one);
-    CHECK(run("varying-nested-flow", b->ir, b->n, &key, 32, seed));
-    CHECK(body.per_instance);
-    for (uint32_t k = 0; k < body.instruction_count; k++)
-        if ((body.words[2 * k + 1] >> 27) == 31)
-            CHECK(!(body.words[2 * k + 1] & (UINT32_C(1) << 23))); /* no SYNCEND */
-    b->ir[inner].imm = 0;
-    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED);
-    b->ir[inner].imm = 1;
+    for (unsigned uniform = 0; uniform < 3; uniform++) {
+        b->ir[outer].imm = uniform != 1, b->ir[inner].imm = uniform != 2;
+        CHECK(run("varying-nested-flow", b->ir, b->n, &key, 32, seed));
+        CHECK(body.per_instance);
+        for (uint32_t k = 0; k < body.instruction_count; k++)
+            if ((body.words[2 * k + 1] >> 27) == 31)
+                CHECK(!(body.words[2 * k + 1] & (UINT32_C(1) << 23))); /* no SYNCEND */
+    }
     b->ir[update].op = SGX535_FS_DDX;
     CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED);
     free(b);
@@ -4392,9 +4404,38 @@ static void varying_outer_guard(unsigned *seed)
     add(b, I(.op = SGX535_FS_ENDLOOP));
     add(b, I(.op = SGX535_FS_ENDIF));
     uint16_t result = add(b, I(.op = SGX535_FS_LOAD, .index = 1));
+    const uint32_t loops = b->n;
     outputs(b, result, zero, one, one);
     CHECK(run("varying-outer-guard", b->ir, b->n, &key, 32, seed));
-    CHECK(body.per_instance);
+    CHECK(body.per_instance && body.outer_guard);
+    /* no second phase: the stencil workaround and an alpha test are refused; a blend stays */
+    struct sgx535_fs_epilogue_key link = {.colormask = 15};
+    CHECK(sgx535_fs_link(&body, &link, &variant) == SGX535_FS_OK && !variant.phase2);
+    link.stencil_pt = 1;
+    CHECK(sgx535_fs_link(&body, &link, &variant) == SGX535_FS_ERR_UNSUPPORTED && variant.reason &&
+          !strcmp(variant.reason, "a second phase behind a guard round per-pixel loops"));
+    link.stencil_pt = 0;
+    link.blend = 1, link.rgb_src = link.rgb_dst = link.alpha_src = link.alpha_dst = SGX535_FS_ONE;
+    CHECK(sgx535_fs_link(&body, &link, &variant) == SGX535_FS_OK && !variant.phase2 &&
+          variant.pass_type);
+    link.alpha_test = 1;
+    CHECK(sgx535_fs_link(&body, &link, &variant) == SGX535_FS_ERR_UNSUPPORTED && variant.reason);
+    /* nor behind a discard or a written depth */
+    const uint32_t plain = b->n;
+    add(b, I(.op = SGX535_FS_KILL, .src = {op2(b, SGX535_FS_SLT, result, one)}));
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED);
+    b->n = plain;
+    add(b, I(.op = SGX535_FS_OUTPUT, .index = SGX535_FS_DEPTH, .src = {result}));
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED);
+    b->n = plain;
+    /* nor beside a fetch */
+    b->n = loops;
+    const uint16_t word = add(b, I(.op = SGX535_FS_FETCH, .imm = 1, .src = {result}));
+    outputs(b, add(b, I(.op = SGX535_FS_FETCHC, .src = {word})), zero, one, one);
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED &&
+          !strcmp(body.reason, "varying loop guard beside a memory fetch"));
+    b->n = loops;
+    outputs(b, result, zero, one, one);
     b->ir[guard].imm = 0;
     CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED);
     b->ir[guard].imm = 1;
@@ -4403,59 +4444,82 @@ static void varying_outer_guard(unsigned *seed)
     free(b);
 }
 
-/* Blends and logic ops follow a loop with a per-pixel exit: the linked program writes what a
- * straight-line one writes that takes the loop's result from a varying, for any count of rounds
- * (the model takes per-pixel flow only where its four lanes agree: they hold one pixel). An alpha
- * test, a discard and a written depth refuse. */
+/* What a pixel of varying_epilogues does beside its colour: a discard in the loop's rounds, and one
+ * decided ahead of the loop, whose verdict stands in p1 through it. */
+enum { LOOP_KILLS = 1, FIRST_KILLS = 2, WRITES_DEPTH = 4, EFFECTS = 8 };
+
+/* The colour is the sum of a loop with a per-pixel exit, or the same value from a varying. */
+static void epilogue_loop(struct builder *b, bool straight, unsigned effects)
+{
+    b->n = 0;
+    uint16_t red, green = add(b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 1)),
+                  blue = add(b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 2)),
+                  alpha = add(b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 3)), verdict = 0;
+    if (effects & FIRST_KILLS)
+        verdict = op2(b, SGX535_FS_SGE, green, constf(b, 0.75f));
+    if (straight) {
+        red = add(b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 0));
+        if (effects & LOOP_KILLS)
+            add(b, I(.op = SGX535_FS_KILL, .src = {op2(b, SGX535_FS_SGE, red, constf(b, 0.5f))}));
+    } else {
+        uint16_t bound = add(b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 0));
+        uint16_t zero = constf(b, 0), one = constf(b, 1), step = constf(b, 0.125f);
+        add(b, I(.op = SGX535_FS_STORE, .index = 0, .src = {zero}));
+        add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {zero}));
+        add(b, I(.op = SGX535_FS_LOOP, .imm = 1));
+        uint16_t count = add(b, I(.op = SGX535_FS_LOAD, .index = 0));
+        add(b, I(.op = SGX535_FS_IF, .src = {op2(b, SGX535_FS_SGE, count, bound)}));
+        add(b, I(.op = SGX535_FS_BREAK));
+        add(b, I(.op = SGX535_FS_ENDIF));
+        uint16_t sum = add(b, I(.op = SGX535_FS_LOAD, .index = 1));
+        /* the fourth round's */
+        if (effects & LOOP_KILLS)
+            add(b, I(.op = SGX535_FS_KILL, .src = {op2(b, SGX535_FS_SEQ, sum, constf(b, 0.375f))}));
+        add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {op2(b, SGX535_FS_ADD, sum, step)}));
+        add(b, I(.op = SGX535_FS_STORE, .index = 0, .src = {op2(b, SGX535_FS_ADD, count, one)}));
+        add(b, I(.op = SGX535_FS_ENDLOOP));
+        red = add(b, I(.op = SGX535_FS_LOAD, .index = 1));
+    }
+    outputs(b, red, green, blue, alpha);
+    if (effects & WRITES_DEPTH)
+        add(b, I(.op = SGX535_FS_OUTPUT, .index = SGX535_FS_DEPTH, .src = {red}));
+    if (effects & FIRST_KILLS)
+        add(b, I(.op = SGX535_FS_KILL, .src = {verdict}));
+}
+
+/* Every epilogue follows a loop with a per-pixel exit: blends and logic ops, the tests that hand a
+ * verdict back, a discard and a written depth. The linked program writes, discards and hands back
+ * what a straight-line one does that takes the loop's result from a varying, for any count of
+ * rounds (the model takes per-pixel flow only where its four lanes agree: they hold one pixel). */
 static void varying_epilogues(unsigned *seed)
 {
+    enum { NO_TEST, ALPHA, STENCIL, ALPHA_TRANSLUCENT, TESTS };
     struct builder *b = calloc(1, sizeof(*b));
-    static struct sgx535_fs_program form[2];
+    static struct sgx535_fs_program form[EFFECTS][2];
     const struct sgx535_fs_key key = key4();
     CHECK(b != NULL);
     if (!b)
         return;
-    for (unsigned straight = 0; straight < 2; straight++) {
-        b->n = 0;
-        uint16_t red, green = add(b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 1)),
-                      blue = add(b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 2)),
-                      alpha = add(b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 3));
-        if (straight)
-            red = add(b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 0));
-        else {
-            uint16_t bound = add(b, I(.op = SGX535_FS_INPUT, .index = 0, .comp = 0));
-            uint16_t zero = constf(b, 0), one = constf(b, 1), step = constf(b, 0.125f);
-            add(b, I(.op = SGX535_FS_STORE, .index = 0, .src = {zero}));
-            add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {zero}));
-            add(b, I(.op = SGX535_FS_LOOP, .imm = 1));
-            uint16_t count = add(b, I(.op = SGX535_FS_LOAD, .index = 0));
-            add(b, I(.op = SGX535_FS_IF, .src = {op2(b, SGX535_FS_SGE, count, bound)}));
-            add(b, I(.op = SGX535_FS_BREAK));
-            add(b, I(.op = SGX535_FS_ENDIF));
-            uint16_t sum = add(b, I(.op = SGX535_FS_LOAD, .index = 1));
-            add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {op2(b, SGX535_FS_ADD, sum, step)}));
-            add(b,
-                I(.op = SGX535_FS_STORE, .index = 0, .src = {op2(b, SGX535_FS_ADD, count, one)}));
-            add(b, I(.op = SGX535_FS_ENDLOOP));
-            red = add(b, I(.op = SGX535_FS_LOAD, .index = 1));
+    for (unsigned e = 0; e < EFFECTS; e++)
+        for (unsigned straight = 0; straight < 2; straight++) {
+            epilogue_loop(b, straight, e);
+            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &form[e][straight]) == SGX535_FS_OK);
+            CHECK(form[e][straight].per_instance == !straight);
+            CHECK(form[e][straight].kill_pred == ((e & (LOOP_KILLS | FIRST_KILLS)) == FIRST_KILLS ||
+                                                  (straight && (e & 3u) == LOOP_KILLS)));
         }
-        outputs(b, red, green, blue, alpha);
-        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &form[straight]) == SGX535_FS_OK);
-        CHECK(form[straight].per_instance == !straight);
-        /* a written depth and a discard: the straight-line program alone */
-        add(b, I(.op = SGX535_FS_OUTPUT, .index = SGX535_FS_DEPTH, .src = {red}));
-        for (unsigned kill = 0; kill < 2; kill++) {
-            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) ==
-                  (straight ? SGX535_FS_OK : SGX535_FS_ERR_UNSUPPORTED));
-            b->ir[b->n - 1u] = I(.op = SGX535_FS_KILL, .src = {red});
-        }
-    }
     free(b);
     /* every factor of the source beside every one of the target, then every logic op */
     const unsigned to = SGX535_FS_SRC_ALPHA_SATURATE; /* a factor of the source alone */
-    for (unsigned mode = 0; mode < (to + 1u) * to + 16u; mode++) {
+    const unsigned modes = (to + 1u) * to + 16u;
+    for (unsigned at = 0; at < modes * TESTS * EFFECTS; at++) {
+        const unsigned mode = at % modes, test = at / modes % TESTS, e = at / modes / TESTS;
         struct sgx535_fs_epilogue_key ep = {.target = SGX535_FS_TARGET_B8G8R8A8,
-                                            .colormask = mode % 4u ? 15 : 7};
+                                            .colormask = mode % 4u ? 15 : 7,
+                                            .alpha_test =
+                                                test == ALPHA || test == ALPHA_TRANSLUCENT,
+                                            .alpha_translucent = test == ALPHA_TRANSLUCENT,
+                                            .stencil_pt = test == STENCIL};
         if (mode < (to + 1u) * to) {
             ep.blend = 1;
             ep.rgb_src = ep.alpha_src = (uint8_t)(mode / to);
@@ -4463,10 +4527,21 @@ static void varying_epilogues(unsigned *seed)
         } else
             ep.logic = 1, ep.logic_op = (uint8_t)(mode - (to + 1u) * to);
         const uint32_t constant = (uint32_t)rnd(seed) ^ (uint32_t)rnd(seed) << 16;
+        const struct sgx535_fs_feedback feedback = {.depth_func = 7,
+                                                    .depth_write = 1,
+                                                    .stencil_func = 7,
+                                                    .alpha_func = ep.alpha_test ? 4 : 7,
+                                                    .alpha_ref = 128};
+        uint32_t words[2];
+        sgx535_fs_feedback_words(&feedback, words);
         for (unsigned rounds = 0; rounds < 6; rounds++) {
             struct inputs in = {.height = 64.0f};
             const uint32_t target = (uint32_t)rnd(seed) ^ (uint32_t)rnd(seed) << 16;
-            uint32_t got[2] = {0};
+            struct {
+                uint32_t colour, depth;
+                bool discarded;
+            } got[2] = {{0}};
+            uint8_t pass[2] = {0};
             for (unsigned c = 1; c < 4; c++)
                 in.varying[0][0][c] = (float)(rnd(seed) & 255) / 255.0f;
             in.varying[0][0][0] = (float)rounds;
@@ -4475,27 +4550,40 @@ static void varying_epilogues(unsigned *seed)
                 memcpy(in.varying[p], in.varying[0], sizeof(in.varying[p]));
             for (unsigned straight = 0; straight < 2; straight++) {
                 static struct sgx535_sim sim;
-                body = form[straight];
+                body = form[e][straight];
                 CHECK(sgx535_fs_link(&body, &ep, &variant) == SGX535_FS_OK &&
-                      variant.per_instance == (!straight && !variant.no_color) && !variant.phase2);
-                got[straight] = target;
+                      variant.per_instance == (!straight && !variant.no_color) &&
+                      variant.stencil_pt == (test == STENCIL && !e));
+                pass[straight] = variant.pass_type;
+                if (test != ALPHA_TRANSLUCENT)
+                    CHECK((variant.phase2 != 0) == (!variant.no_color && (e || test != NO_TEST)));
+                got[straight].colour = target;
                 if (variant.no_color)
                     continue;
                 load(&sim, &key, &in);
-                for (uint32_t c = body.constant_count; c < variant.constant_count; c++)
-                    if (variant.constant[c].kind == SGX535_FS_CONSTANT_EPILOGUE &&
-                        variant.constant[c].value == SGX535_FS_BLEND_COLOR)
-                        sim.sa[c] = constant;
+                for (uint32_t c = body.constant_count; c < variant.constant_count; c++) {
+                    const struct sgx535_fs_constant *k = &variant.constant[c];
+                    if (k->kind == SGX535_FS_CONSTANT_EPILOGUE)
+                        sim.sa[c] =
+                            k->value == SGX535_FS_BLEND_COLOR ? constant : words[k->value - 1u];
+                }
                 for (unsigned p = 0; p < 4; p++)
                     sim.pixel[p].o[0] = target;
                 CHECK(run_variant(&sim));
-                got[straight] = sim.pixel[0].o[0];
+                got[straight].discarded = sim.pixel[0].discarded;
+                if (sim.pixel[0].discarded)
+                    continue;
+                got[straight].colour = sim.pixel[0].o[0];
+                if (e & WRITES_DEPTH)
+                    got[straight].depth = sgx535_sim_bits(sim.pixel[0].depth);
             }
-            CHECK(got[0] == got[1]);
+            CHECK(got[0].colour == got[1].colour && got[0].depth == got[1].depth &&
+                  got[0].discarded == got[1].discarded && pass[0] == pass[1]);
+            const bool kills =
+                (e & LOOP_KILLS && rounds > 3) || (e & FIRST_KILLS && in.varying[0][0][1] >= 0.75f);
+            if (!variant.no_color && (!ep.alpha_test || kills))
+                CHECK(got[0].discarded == kills);
         }
-        body = form[0];
-        for (ep.alpha_test = 1; ep.alpha_translucent < 2; ep.alpha_translucent++)
-            CHECK(sgx535_fs_link(&body, &ep, &variant) == SGX535_FS_ERR_UNSUPPORTED);
     }
 }
 
@@ -4547,38 +4635,61 @@ static void read_loop(struct builder *b, struct sgx535_fs_instruction tex, bool 
     outputs(b, c[0], c[1], c[2], c[3]);
 }
 
+/* gl_FragCoord and gl_FrontFacing in the rounds of a per-pixel loop, each of which adds to the last,
+ * and behind it. */
+static void varying_system_values(unsigned *seed)
+{
+    struct builder *b = calloc(1, sizeof(*b));
+    struct sgx535_fs_key key = key4();
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    for (uint16_t value = SGX535_FS_FRAG_X; value <= SGX535_FS_FRONT_FACING; value++)
+        for (unsigned behind = 0; behind < 2; behind++) {
+            read_loop(b, I(.op = SGX535_FS_SYSTEM, .index = value), behind);
+            CHECK(run("varying-system-value", b->ir, b->n, &key, 32, seed));
+            CHECK(body.per_instance && variant.per_instance && !body.uses_derivatives);
+        }
+    free(b);
+}
+
 /* Per-pixel flow takes a 2D read at an explicit LOD, inside a loop and behind it, as one SMP that
- * runs in every lane that comes to it, and the read's sampler only in the unit's own forms of one
- * dword of bytes. It takes no other read, no gradient and no size query. */
+ * runs in every lane that comes to it, where the unit alone filters its texel, one dword of bytes.
+ * The implicit read of a unit in key level0 is one at level 0. Flow takes no other read, no
+ * gradient and no size query. */
 static void varying_level_reads(unsigned *seed)
 {
+    static const char form[] = "varying loop read form";
     static const struct {
-        bool taken;
+        const char *refusal; /* NULL: taken */
         struct sgx535_fs_sampler form;
     } forms[] = {
-        {true, {.result = SGX535_FS_RESULT_U8X4}},
-        {true, {.result = SGX535_FS_RESULT_U8}},
-        {true, {.swizzle = {SGX535_FS_SWIZZLE_A, SGX535_FS_SWIZZLE_ONE}}},
-        {false, {.result = SGX535_FS_RESULT_U88}},
-        {false, {.result = SGX535_FS_RESULT_U16}},
-        {false, {.result = SGX535_FS_RESULT_F32}},
-        {false, {.result = SGX535_FS_RESULT_F16X4}},
-        {false, {.result = SGX535_FS_RESULT_F32X4}},
-        {false, {.result = SGX535_FS_RESULT_D24S8}},
-        {false, {.result = SGX535_FS_RESULT_U16X4}},
-        {false, {.wrap = {SGX535_FS_WRAP_REPEAT}}},
-        {false, {.wrap = {0, SGX535_FS_WRAP_REPEAT}}},
-        {false, {.wrap = {SGX535_FS_WRAP_MIRRORED}}},
-        {false, {.wrap = {SGX535_FS_WRAP_BORDER, SGX535_FS_WRAP_BORDER}}},
-        {false, {.linear = 1}},
-        {false, {.linear = 1, .wrap = {SGX535_FS_WRAP_CLAMP, SGX535_FS_WRAP_CLAMP}}},
-        {false, {.fractional_lod_clamp = 1}},
-        {false, {.apron = SGX535_FS_APRON_BIAS}},
-        {false, {.apron = SGX535_FS_APRON_CONTAINER}},
-        {false, {.stride_levels = 3}},
-        {false, {.stride_levels = 3, .stride_mip_linear = 1}},
-        {false, {.result = SGX535_FS_RESULT_U16X4, .decode = SGX535_FS_DECODE_DEPENDENT}},
-        {false, {.result = SGX535_FS_RESULT_U16X4, .decode = SGX535_FS_DECODE_ALWAYS}},
+        {NULL, {.result = SGX535_FS_RESULT_U8X4}},
+        {NULL, {.result = SGX535_FS_RESULT_U8}},
+        {NULL, {.swizzle = {SGX535_FS_SWIZZLE_A, SGX535_FS_SWIZZLE_ONE}}},
+        {form, {.result = SGX535_FS_RESULT_U88}},
+        {form, {.result = SGX535_FS_RESULT_U16}},
+        {form, {.result = SGX535_FS_RESULT_F32}},
+        {form, {.result = SGX535_FS_RESULT_F16X4}},
+        {form, {.result = SGX535_FS_RESULT_F32X4}},
+        {form, {.result = SGX535_FS_RESULT_D24S8}},
+        {"a dependent gamma read", {.result = SGX535_FS_RESULT_U16X4}},
+        {NULL, {.wrap = {SGX535_FS_WRAP_REPEAT}}},
+        {NULL, {.wrap = {0, SGX535_FS_WRAP_REPEAT}}},
+        {NULL, {.wrap = {SGX535_FS_WRAP_MIRRORED}}},
+        {form, {.wrap = {SGX535_FS_WRAP_BORDER, SGX535_FS_WRAP_BORDER}}},
+        {form, {.linear = 1}},
+        {form, {.linear = 1, .wrap = {SGX535_FS_WRAP_CLAMP, SGX535_FS_WRAP_CLAMP}}},
+        {form, {.fractional_lod_clamp = 1}},
+        {NULL, {.apron = SGX535_FS_APRON_BIAS}},
+        {NULL,
+         {.apron = SGX535_FS_APRON_COPY, .wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}}},
+        {form, {.apron = SGX535_FS_APRON_CONTAINER}},
+        {"a read choosing its stride level other than 2D, implicit and outside flow",
+         {.stride_levels = 3}},
+        {"a stride chain read form", {.stride_levels = 3, .stride_mip_linear = 1}},
+        {form, {.result = SGX535_FS_RESULT_U16X4, .decode = SGX535_FS_DECODE_DEPENDENT}},
+        {form, {.result = SGX535_FS_RESULT_U16X4, .decode = SGX535_FS_DECODE_ALWAYS}},
     };
     static const struct sgx535_fs_instruction refused[] = {
         {.op = SGX535_FS_TEX, .dim = 2, .comp = SGX535_FS_TEX_IMPLICIT},
@@ -4590,37 +4701,43 @@ static void varying_level_reads(unsigned *seed)
         {.op = SGX535_FS_DDX},
         {.op = SGX535_FS_DDY},
     };
-    const struct sgx535_fs_instruction level = {
-        .op = SGX535_FS_TEX, .dim = 2, .comp = SGX535_FS_TEX_LOD};
     struct builder *b = calloc(1, sizeof(*b));
     CHECK(b != NULL);
     if (!b)
         return;
-    for (unsigned behind = 0; behind < 2; behind++) {
+    for (unsigned k = 0; k < 4; k++) {
+        const bool behind = k & 1u, implicit = k >> 1;
         struct sgx535_fs_key key = key4();
-        read_loop(b, level, behind);
+        key.level0 = implicit;
+        read_loop(b,
+                  I(.op = SGX535_FS_TEX, .dim = 2,
+                    .comp = implicit ? SGX535_FS_TEX_IMPLICIT : SGX535_FS_TEX_LOD),
+                  behind);
         for (unsigned f = 0; f < sizeof(forms) / sizeof(*forms); f++) {
             key.sampler[0] = forms[f].form;
             texture_key = &key;
             /* a read inside a loop leaves the clamp to the unit */
-            if (!forms[f].taken && (behind || !forms[f].form.fractional_lod_clamp)) {
-                CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED);
+            if (forms[f].refusal && (behind || !forms[f].form.fractional_lod_clamp)) {
+                CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED &&
+                      !strcmp(body.reason, forms[f].refusal));
                 continue;
             }
             CHECK(run("varying-level-read", b->ir, b->n, &key, 32, seed));
-            CHECK(body.per_instance && variant.per_instance);
+            CHECK(body.per_instance && variant.per_instance && !body.uses_derivatives);
             unsigned reads = 0;
             for (uint32_t i = 0; i < body.instruction_count; i++) {
                 const uint32_t w1 = body.words[2 * i + 1];
                 if (w1 >> 27 != 28) /* SMP */
                     continue;
                 reads++;
-                /* no predicate, no .skipinv, no SYNCSTART */
-                CHECK(!(w1 >> 24 & 7u) && !(w1 >> 23 & 1u) && !(w1 >> 20 & 1u));
+                /* an explicit LOD; no predicate, no .skipinv, no SYNCSTART */
+                CHECK((w1 >> 8 & 3u) == 2 && !(w1 >> 24 & 7u) && !(w1 >> 23 & 1u) &&
+                      !(w1 >> 20 & 1u));
             }
             CHECK(reads == 1);
         }
         key.sampler[0] = forms[0].form;
+        key.level0 = 2; /* another unit's */
         for (unsigned r = 0; r < sizeof(refused) / sizeof(*refused); r++) {
             read_loop(b, refused[r], behind);
             CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED &&
@@ -4668,14 +4785,18 @@ static void isolated_loop_program(unsigned *seed)
     CHECK(backward == 1);
     struct sgx535_fs_epilogue_key ep = {
         .target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15, .alpha_test = 1};
-    CHECK(sgx535_fs_link(&body, &ep, &variant) == SGX535_FS_ERR_UNSUPPORTED);
-    {
-        /* the erratum's bit: a per-pixel flow body keeps its link, quiet or not */
-        struct sgx535_fs_epilogue_key pt = {
-            .target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15, .stencil_pt = 1};
-        stencil_pt_inert(&pt);
-        pt.colormask = 0;
-        stencil_pt_inert(&pt);
+    CHECK(sgx535_fs_link(&body, &ep, &variant) == SGX535_FS_OK && variant.per_instance &&
+          variant.phase2 && variant.pass_type == 4);
+    for (unsigned form = 0; form < 4; form++) {
+        /* the erratum's bit takes a per-pixel flow body as it takes any, quiet or not, and with a
+         * face test */
+        const struct sgx535_fs_epilogue_key pt = {.target = SGX535_FS_TARGET_B8G8R8A8,
+                                                  .colormask = form & 1u ? 0 : 15,
+                                                  .stencil_pt = 1,
+                                                  .two_face = (uint8_t)(form >> 1)};
+        CHECK(sgx535_fs_link(&body, &pt, &variant) == SGX535_FS_OK && variant.per_instance &&
+              variant.phase2 && variant.stencil_pt && variant.two_face == pt.two_face &&
+              variant.pass_type == (form & 1u ? 2 : 4));
     }
     {
         /* keep_tag on a mask 0 key of a per-pixel flow body: the tagged program is the mask 7
@@ -4706,7 +4827,7 @@ static void isolated_loop_program(unsigned *seed)
     b->ir[update].op = SGX535_FS_ADD;
     b->ir[guard].op = SGX535_FS_LOOP;
     b->ir[merge].op = SGX535_FS_ENDLOOP;
-    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED);
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK && body.per_instance);
     b->ir[guard].op = SGX535_FS_IF;
     b->ir[merge].op = SGX535_FS_ENDIF;
     const struct sgx535_fs_instruction saved = b->ir[result];
@@ -4721,6 +4842,7 @@ static void isolated_loop_program(unsigned *seed)
     varying_nested_flow(seed);
     varying_outer_guard(seed);
     varying_epilogues(seed);
+    varying_system_values(seed);
     varying_level_reads(seed);
     varying_post_loop_compare(seed);
 }
@@ -5835,6 +5957,12 @@ static void work_plan(unsigned *seed)
     /* the product by itself, the sign of its zero with it */
     CHECK(body.work.input[body.work.step[1].src[2]].value == 0x80000000u);
     CHECK(!takes_uniform(&body, 2) && takes_uniform(&body, 1) && takes_uniform(&body, 3));
+    /* words that a draw's texture forms want: the same program where it leaves them free */
+    const uint32_t words = body.constant_count, fewer = body.instruction_count;
+    key.reserved = (uint8_t)(SGX535_FS_BODY_CONSTANTS - words);
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK && body.work.steps == 3 &&
+          body.instruction_count == fewer);
+    key.reserved = 0;
 
     /* a read at a varying and a step's result, in consecutive registers */
     b->n = 0, key.compute = 0;
@@ -6441,6 +6569,52 @@ static void selects_short_of_temporaries(unsigned *seed)
     free(b);
 }
 
+/* A colour of one byte instruction, whose uniform takes a word of its own, beside a discard that
+ * leaves no word for it and few temporaries. The F32 body that starts anew then has the predicated
+ * moves of the form it stands for: with conditional ones it has too few temporaries. */
+static void predicated_moves_of_a_restart(void)
+{
+    enum { LIVE = SGX535_FS_TEMPS - 3, LAST = 126 };
+    struct builder *b = calloc(1, sizeof(*b));
+    struct sgx535_fs_key key = key4();
+    CHECK(b != NULL);
+    key.sampler[0].result = SGX535_FS_RESULT_U8X4;
+    key.unorm_uniform = 1, key.unorm_channels = 0xf;
+    sgx535_fs_no_spill = true;
+    for (unsigned words = LAST - 4u; b && words <= LAST + 1u; words++) {
+        uint16_t kept[LIVE], pick[3], colour[4];
+        b->n = 0;
+        const uint16_t x = add(b, I(.op = SGX535_FS_INPUT)),
+                       y = add(b, I(.op = SGX535_FS_INPUT, .comp = 1)),
+                       flag = add(b, I(.op = SGX535_FS_UNIFORM, .index = 200, .comp = 2)),
+                       tex = add(b, I(.op = SGX535_FS_TEX, .dim = 2, .src = {x, y}));
+        for (unsigned k = 0; k < LIVE; k++)
+            kept[k] =
+                op2(b, SGX535_FS_ADD, x, add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)k)));
+        for (unsigned k = 0; k < 3; k++)
+            pick[k] = add(b, I(.op = SGX535_FS_SEL, .src = {flag, kept[k], kept[3u + k]}));
+        uint16_t sum = add(b, I(.op = SGX535_FS_SEL, .src = {flag, pick[0], pick[1]}));
+        sum = op2(b, SGX535_FS_ADD, sum, pick[2]);
+        for (unsigned k = 0; k < words; k++)
+            sum =
+                op2(b, SGX535_FS_ADD, sum,
+                    k < LIVE ? kept[k] : add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)k)));
+        add(b, I(.op = SGX535_FS_KILL, .src = {op2(b, SGX535_FS_SLT, sum, y)}));
+        for (unsigned k = 0; k < 4; k++)
+            colour[k] = op2(b, SGX535_FS_MUL,
+                            add(b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)k, .src = {tex})),
+                            add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)k)));
+        outputs(b, colour[0], colour[1], colour[2], colour[3]);
+        const bool ok = sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK;
+        CHECK(ok == (words <= LAST) && (ok || !strcmp(body.reason, "constants")));
+        if (ok)
+            CHECK(!printed(&body, "movc", NULL, NULL) &&
+                  body.color_form == (words < LAST ? SGX535_FS_COLOR_WORD : SGX535_FS_COLOR_FLOAT));
+    }
+    sgx535_fs_no_spill = false;
+    free(b);
+}
+
 /* A program with as many values as there is room for, a read's among them, that only the form with
  * coordinates in pairs and without conditional moves has the temporaries for. */
 static void last_form_of_temporaries(unsigned *seed)
@@ -6606,7 +6780,7 @@ static void coordinates_in_place(unsigned *seed)
             sum = op2(b, SGX535_FS_ADD, sum, held[k]);
         const uint16_t tex = add(b, I(.op = SGX535_FS_TEX, .index = 3, .dim = 2, .src = {u, v}));
         outputs(b, sum, add(b, I(.op = SGX535_FS_TEXC, .src = {tex})), y, x);
-        const enum sgx535_fs_status status = sgx535_fs_compile(b->ir, b->n, &key, &body);
+        const enum sgx535_fs_status status = sgx535_fs_compile_registers(b->ir, b->n, &key, &body);
         CHECK(status == (live < SGX535_FS_TEMPS - 5u ? SGX535_FS_OK : SGX535_FS_ERR_LIMIT));
     }
     free(b);
@@ -6961,8 +7135,8 @@ static void local_loop_cost(unsigned *seed)
     free(b);
 }
 
-/* The reads inside a program's loops, which their price counts, stand above its loop instructions;
- * one outside does not count. */
+/* The reads inside a program's loops, uniform or per-pixel, which their price counts, stand above
+ * its loop instructions; one outside does not count. */
 static void loop_reads(void)
 {
     struct builder *b = calloc(1, sizeof(*b));
@@ -6970,16 +7144,18 @@ static void loop_reads(void)
     CHECK(b != NULL);
     if (!b)
         return;
-    for (unsigned reads = 0; reads < 3; reads++) {
+    for (unsigned form = 0; form < 6; form++) {
+        const unsigned reads = form % 3u, varying = form / 3u;
         b->n = 0;
+        key.level0 = (uint16_t)varying; /* of the read before the loop */
         const uint16_t x = add(b, I(.op = SGX535_FS_INPUT)), one = constf(b, 1.0f),
                        before = add(b, I(.op = SGX535_FS_TEX, .dim = 2,
                                          .comp = SGX535_FS_TEX_IMPLICIT, .src = {x, x}));
         add(b, I(.op = SGX535_FS_STORE, .src = {constf(b, 0.0f)}));
-        add(b, I(.op = SGX535_FS_LOOP));
+        add(b, I(.op = SGX535_FS_LOOP, .imm = varying));
         uint16_t sum = add(b, I(.op = SGX535_FS_LOAD));
-        add(b, I(.op = SGX535_FS_IF,
-                 .src = {op2(b, SGX535_FS_SGE, sum, add(b, I(.op = SGX535_FS_UNIFORM)))}));
+        const uint16_t end = varying ? x : add(b, I(.op = SGX535_FS_UNIFORM));
+        add(b, I(.op = SGX535_FS_IF, .src = {op2(b, SGX535_FS_SGE, sum, end)}));
         add(b, I(.op = SGX535_FS_BREAK));
         add(b, I(.op = SGX535_FS_ENDIF));
         for (unsigned r = 0; r < reads; r++) {
@@ -6992,6 +7168,7 @@ static void loop_reads(void)
         sum = add(b, I(.op = SGX535_FS_LOAD));
         outputs(b, sum, sum, add(b, I(.op = SGX535_FS_TEXC, .src = {before})), one);
         CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK);
+        CHECK(body.per_instance == varying);
         unsigned caps = 0;
         for (uint32_t c = 1; c < body.constant_count; c++)
             if (body.constant[c].kind == SGX535_FS_CONSTANT_LOOP_CAP) {
@@ -7001,6 +7178,62 @@ static void loop_reads(void)
                       (body.constant[c].value & 0xffffu) < body.instruction_count);
             }
         CHECK(caps == 1);
+    }
+    free(b);
+}
+
+/* The price of a loop of OUTER rounds, 0: not known, round one of INNER, with FETCHES in the inner
+ * one and FETCHES behind both. */
+static uint32_t loop_price(struct builder *b, uint16_t outer, uint16_t inner, unsigned fetches)
+{
+    const struct sgx535_fs_key key = key4();
+    b->n = 0;
+    const uint16_t x = add(b, I(.op = SGX535_FS_INPUT)), one = constf(b, 1.0f);
+    add(b, I(.op = SGX535_FS_STORE, .src = {constf(b, 0.0f)}));
+    for (unsigned depth = 0; depth < 2; depth++) {
+        add(b, I(.op = SGX535_FS_LOOP, .index = depth ? inner : outer));
+        add(b, I(.op = SGX535_FS_IF,
+                 .src = {op2(b, SGX535_FS_SGE, add(b, I(.op = SGX535_FS_LOAD)), x)}));
+        add(b, I(.op = SGX535_FS_BREAK));
+        add(b, I(.op = SGX535_FS_ENDIF));
+    }
+    uint16_t sum = x;
+    for (unsigned place = 0; place < 2; place++) {
+        for (unsigned f = 0; f < fetches; f++) {
+            const uint16_t t = add(b, I(.op = SGX535_FS_FETCH, .imm = 1, .src = {place ? sum : x}));
+            sum = op2(b, SGX535_FS_ADD, sum, add(b, I(.op = SGX535_FS_FETCHC, .src = {t})));
+        }
+        if (place)
+            break;
+        add(b, I(.op = SGX535_FS_STORE,
+                 .src = {op2(b, SGX535_FS_ADD, add(b, I(.op = SGX535_FS_LOAD)), sum)}));
+        add(b, I(.op = SGX535_FS_ENDLOOP));
+        add(b, I(.op = SGX535_FS_ENDLOOP));
+        sum = add(b, I(.op = SGX535_FS_LOAD));
+    }
+    outputs(b, sum, sum, sum, one);
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK);
+    return body.price;
+}
+
+/* A program's price: each loop's rounds up to its own bound, those of a nested one for each round
+ * round it, 16 where no bound is known, and four for an instruction that waits for memory. */
+static void loop_prices(void)
+{
+    struct builder *b = calloc(1, sizeof(*b));
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    for (unsigned fetches = 0; fetches < 2; fetches++) {
+        const uint32_t once = loop_price(b, 1, 1, fetches);
+        CHECK(once == body.instruction_count + 2u * fetches * 6u);
+        const uint32_t inner = loop_price(b, 1, 2, fetches) - once,
+                       outer = loop_price(b, 2, 1, fetches) - once;
+        CHECK(inner > 6u + 6u * fetches && outer > inner && once > outer);
+        CHECK(loop_price(b, 5, 24, fetches) == once + 4u * outer + 5u * 23u * inner);
+        CHECK(loop_price(b, 0, 3, fetches) == loop_price(b, 16, 3, fetches));
+        CHECK(loop_price(b, 3, 0, fetches) == loop_price(b, 3, 16, fetches));
+        CHECK(loop_price(b, UINT16_MAX, UINT16_MAX, fetches) == UINT32_MAX);
     }
     free(b);
 }
@@ -7212,9 +7445,57 @@ static void local_unread(void)
     free(b);
 }
 
-/* What the backend refuses: a stride past the pipe prologue's limit, the quad programs (the
- * accesses keep .skipinv; without it the device reads wrong scratch values in valid pixels of a
- * quad program, fragment.md#local-memory), and the IR that is not one of the three ops' shapes. */
+/* Quad programs: each pixel, an invalid one too, keeps three values in its own area and loads one
+ * by an index of its own, for a gradient, for the coordinates of an implicit read, or for the level
+ * of a read whose texture words USE chooses. Until the last of these no access skips the invalid
+ * pixels, nor does what makes its address. */
+static void local_quads(unsigned *seed)
+{
+    enum { GRADIENT, IMPLICIT, LEVEL };
+    struct builder *b = calloc(1, sizeof(*b));
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    for (unsigned form = GRADIENT; form <= LEVEL; form++) {
+        struct sgx535_fs_key key = key4();
+        uint16_t v[3], x, y, idx, got;
+        uint32_t last = 0, first = 0;
+        b->n = 0;
+        x = add(b, I(.op = SGX535_FS_INPUT)), y = add(b, I(.op = SGX535_FS_INPUT, .comp = 1));
+        for (unsigned k = 0; k < 3; k++) {
+            v[k] = op2(b, SGX535_FS_ADD, x, constf(b, (float)k * 0.25f));
+            idx = add(b, I(.op = SGX535_FS_LOCAL_INDEX, .src = {constf(b, (float)k)}, .imm = 3u));
+            add(b, I(.op = SGX535_FS_LOCAL_STORE, .src = {idx, v[k]}, .imm = LOCAL_STRIDE << 16));
+        }
+        idx = add(b, I(.op = SGX535_FS_LOCAL_INDEX,
+                       .src = {op2(b, SGX535_FS_SLT, y, constf(b, 0.0f))}, .imm = 3u));
+        got = add(b, I(.op = SGX535_FS_LOCAL_LOAD, .src = {idx}, .imm = LOCAL_STRIDE << 16 | 4u));
+        if (form == GRADIENT)
+            x = op2(b, SGX535_FS_ADD, op1(b, SGX535_FS_DDX, got), op1(b, SGX535_FS_DDY, got));
+        else {
+            if (form == LEVEL)
+                key.sampler[2] = (struct sgx535_fs_sampler){
+                    .linear = 1, .stride_mip_linear = 1, .stride_levels = 3};
+            x = add(b, I(.op = SGX535_FS_TEX, .index = 2, .dim = 2,
+                         .comp = form == LEVEL ? SGX535_FS_TEX_LOD : SGX535_FS_TEX_IMPLICIT,
+                         .src = {got, y, got}));
+            x = add(b, I(.op = SGX535_FS_TEXC, .src = {x}));
+        }
+        outputs(b, x, x, got, x);
+        CHECK(form == LEVEL ? sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK
+                            : run("local memory in a quad program", b->ir, b->n, &key, 32, seed));
+        CHECK(body.uses_derivatives && printed(&body, "stld [", NULL, NULL) == 3u &&
+              printed(&body, "ldld.bpcache", &first, NULL) == 1u);
+        /* the load, its address and base stand before the last read or gradient */
+        CHECK(!printed(&body, form == GRADIENT ? "fdsy" : "smp", NULL, &last) || first < last);
+        for (uint32_t k = 0; k < last; k++)
+            CHECK(!(body.words[2u * k + 1u] >> 23 & 1u));
+    }
+    free(b);
+}
+
+/* What the backend refuses: a stride past the pipe prologue's limit, per-pixel flow, and the IR
+ * that is not one of the three ops' shapes. */
 static void local_refusals(void)
 {
     struct builder *b = calloc(1, sizeof(*b));
@@ -7262,45 +7543,6 @@ static void local_refusals(void)
     outputs(b, x, x, x, x);
     CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_LIMIT && body.reason &&
           !strcmp(body.reason, "code size"));
-    /* a derivative makes a quad program */
-    b->n = 0;
-    x = add(b, I(.op = SGX535_FS_INPUT));
-    idx = add(b, I(.op = SGX535_FS_LOCAL_INDEX, .src = {x}, .imm = 7u));
-    x = op1(b, SGX535_FS_DDX, x);
-    add(b, I(.op = SGX535_FS_LOCAL_STORE, .src = {idx, x}, .imm = LOCAL_STRIDE << 16));
-    outputs(b, x, x, x, x);
-    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED && body.reason &&
-          !strcmp(body.reason, "local memory in a quad program"));
-    /* so does a read with an implicit LOD */
-    b->n = 0;
-    x = add(b, I(.op = SGX535_FS_INPUT));
-    idx = add(b, I(.op = SGX535_FS_LOCAL_INDEX, .src = {x}, .imm = 7u));
-    add(b, I(.op = SGX535_FS_LOCAL_STORE, .src = {idx, x}, .imm = LOCAL_STRIDE << 16));
-    x = op2(b, SGX535_FS_MUL, x, x);
-    x = add(b, I(.op = SGX535_FS_TEXC,
-                 .src = {add(b, I(.op = SGX535_FS_TEX, .index = 2, .dim = 2, .src = {x, x}))}));
-    outputs(b, x, x, x, x);
-    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED && body.reason &&
-          !strcmp(body.reason, "local memory in a quad program"));
-    /* and a read at an explicit level whose texture words USE chooses, not one of a plain
-     * texture */
-    for (unsigned chain = 0; chain < 2; chain++) {
-        key.sampler[2] = (struct sgx535_fs_sampler){.linear = (uint8_t)chain,
-                                                    .stride_mip_linear = (uint8_t)chain,
-                                                    .stride_levels = chain ? 3 : 0};
-        b->n = 0;
-        x = add(b, I(.op = SGX535_FS_INPUT));
-        idx = add(b, I(.op = SGX535_FS_LOCAL_INDEX, .src = {x}, .imm = 7u));
-        add(b, I(.op = SGX535_FS_LOCAL_STORE, .src = {idx, x}, .imm = LOCAL_STRIDE << 16));
-        x = add(b, I(.op = SGX535_FS_TEX, .comp = SGX535_FS_TEX_LOD, .index = 2, .dim = 2,
-                     .src = {x, x, x}));
-        x = add(b, I(.op = SGX535_FS_TEXC, .src = {x}));
-        outputs(b, x, x, x, x);
-        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) ==
-              (chain ? SGX535_FS_ERR_UNSUPPORTED : SGX535_FS_OK));
-        CHECK(!chain || (body.reason && !strcmp(body.reason, "local memory in a quad program")));
-    }
-    key.sampler[2] = (struct sgx535_fs_sampler){0};
     /* per-pixel flow (a marked loop) allows no ops past TEXSIZE, so none of the three */
     b->n = 0;
     x = add(b, I(.op = SGX535_FS_INPUT));
@@ -14991,12 +15233,22 @@ static void color_word_scene_load(void)
         }
 }
 
+/* The int (KIND 1) or bool (2) uniform of DWORD, from an SA word or from the draw's COPY. */
+static uint16_t integer(struct builder *b, bool copy, uint16_t dword, uint8_t kind)
+{
+    if (!copy)
+        return add(b, I(.op = SGX535_FS_UNIFORM, .index = dword, .comp = kind));
+    const uint16_t quad =
+        add(b, I(.op = SGX535_FS_FETCH, .comp = 1, .index = (uint16_t)(dword & ~3u)));
+    return add(b, I(.op = SGX535_FS_FETCHC, .comp = dword & 3u, .imm = kind, .index = dword,
+                    .src = {quad}));
+}
 /* sgx535_fs_fold_candidates on QuakeSpasm's world program as the adapter gives it: a select on a
  * bool before the discard, whose guard (a bool times alpha < 0.666) still comes first; a branch on
  * a bool; exp2(-d d z z log2 e) fog on a float; an int; then four more guards, the last past the
  * eight. A uniform read only as an output, a texture coordinate or a varying-only condition is no
- * candidate, and a dword read twice counts once. */
-static void fold_candidates(void)
+ * candidate, and a dword read twice counts once. COPY: the ints and bools lie in the draw's copy. */
+static void fold_candidates(bool copy)
 {
     struct builder b = {.n = 0};
     struct sgx535_fs_fold f[SGX535_FS_FOLDS];
@@ -15008,30 +15260,26 @@ static void fold_candidates(void)
         add(&b, I(.op = SGX535_FS_TEX, .dim = 2, .src = {op2(&b, SGX535_FS_ADD, s, bias), t}));
     const uint16_t alpha = add(&b, I(.op = SGX535_FS_TEXC, .comp = 3, .src = {tex}));
     const uint16_t red = add(&b, I(.op = SGX535_FS_TEXC, .comp = 0, .src = {tex}));
-    const uint16_t over = add(&b, I(.op = SGX535_FS_UNIFORM, .index = 1, .comp = 2));
+    const uint16_t over = integer(&b, copy, 1, 2);
     const uint16_t lit =
         add(&b, I(.op = SGX535_FS_SEL, .src = {over, op2(&b, SGX535_FS_ADD, red, red), red}));
-    const uint16_t test = add(&b, I(.op = SGX535_FS_UNIFORM, .index = 2, .comp = 2));
+    const uint16_t test = integer(&b, copy, 2, 2);
     add(&b,
         I(.op = SGX535_FS_KILL, .src = {op2(&b, SGX535_FS_MUL, test,
                                             op2(&b, SGX535_FS_SLT, alpha, constf(&b, 0.666f)))}));
     /* a per-pixel condition alone */
     add(&b, I(.op = SGX535_FS_SEL, .src = {op2(&b, SGX535_FS_SLT, z, s), red, alpha}));
-    add(&b,
-        I(.op = SGX535_FS_IF,
-          .src = {op2(&b, SGX535_FS_SNE, add(&b, I(.op = SGX535_FS_UNIFORM, .index = 0, .comp = 2)),
-                      constf(&b, 0.0f))}));
+    add(&b, I(.op = SGX535_FS_IF,
+              .src = {op2(&b, SGX535_FS_SNE, integer(&b, copy, 0, 2), constf(&b, 0.0f))}));
     add(&b, I(.op = SGX535_FS_ENDIF));
     const uint16_t d = add(&b, I(.op = SGX535_FS_UNIFORM, .index = 4));
     uint16_t e = op2(&b, SGX535_FS_MUL, op2(&b, SGX535_FS_MUL, d, d), op2(&b, SGX535_FS_MUL, z, z));
     e = op1(&b, SGX535_FS_EXP2, op2(&b, SGX535_FS_MUL, e, constf(&b, -1.442695f)));
     /* the same bool again, and a fifth dword (an int) past the four */
     add(&b, I(.op = SGX535_FS_SEL, .src = {over, e, red}));
-    add(&b, I(.op = SGX535_FS_SEL,
-              .src = {add(&b, I(.op = SGX535_FS_UNIFORM, .index = 6, .comp = 1)), e, red}));
+    add(&b, I(.op = SGX535_FS_SEL, .src = {integer(&b, copy, 6, 1), e, red}));
     for (uint16_t k = 10; k < 14; k++)
-        add(&b, I(.op = SGX535_FS_SEL,
-                  .src = {add(&b, I(.op = SGX535_FS_UNIFORM, .index = k, .comp = 2)), e, red}));
+        add(&b, I(.op = SGX535_FS_SEL, .src = {integer(&b, copy, k, 2), e, red}));
     outputs(&b, lit, e, red, add(&b, I(.op = SGX535_FS_UNIFORM, .index = 3)));
     CHECK(sgx535_fs_fold_candidates(b.ir, b.n, f) == 8u);
     CHECK(f[0].dword == 2 && f[0].kind == 2 && f[1].dword == 1 && f[1].kind == 2);
@@ -15051,8 +15299,7 @@ static void fold_candidates(void)
      * come before the limits, which fill the rest */
     b.n = 0;
     const uint16_t depth = add(&b, I(.op = SGX535_FS_INPUT)), none = constf(&b, 0.0f),
-                   count = add(&b, I(.op = SGX535_FS_UNIFORM, .index = 40, .comp = 1)),
-                   flag = add(&b, I(.op = SGX535_FS_UNIFORM, .index = 41, .comp = 2));
+                   count = integer(&b, copy, 40, 1), flag = integer(&b, copy, 41, 2);
     for (uint16_t k = 0; k < 8; k++) {
         const uint16_t below = op2(&b, SGX535_FS_SLT, depth,
                                    add(&b, I(.op = SGX535_FS_UNIFORM, .index = k))),
@@ -15062,6 +15309,18 @@ static void fold_candidates(void)
     CHECK(sgx535_fs_fold_candidates(b.ir, b.n, f) == 8u);
     CHECK(f[0].dword == 41 && f[0].kind == 2 && f[1].dword == 0 && f[2].dword == 40 &&
           f[2].kind == 1 && f[3].dword == 1 && f[7].dword == 5);
+    /* a table of nine flags read at an integer, as selects: the index alone, as one value of it
+     * leaves one flag */
+    b.n = 0;
+    const uint16_t at = integer(&b, copy, 50, 1);
+    uint16_t entry = integer(&b, copy, 59, 2);
+    for (uint16_t k = 0; k < 8; k++) {
+        const uint16_t here = op2(&b, SGX535_FS_SEQ, at, constf(&b, (float)k)),
+                       own = integer(&b, copy, (uint16_t)(51 + k), 2);
+        entry = add(&b, I(.op = SGX535_FS_SEL, .src = {here, own, entry}));
+    }
+    outputs(&b, entry, entry, entry, entry);
+    CHECK(sgx535_fs_fold_candidates(b.ir, b.n, f) == 1u && f[0].dword == 50 && f[0].kind == 1);
 }
 
 /* The candidates an indexed read's fetch adds: the integer its index is computed from, where the
@@ -15137,8 +15396,7 @@ static void fold_fetches(void)
 }
 
 /* COLOR0's alpha provably 1.0 (sgx535_fs_alpha_one, the alpha test the draw drops): which programs
- * it takes and the texel channels and uniforms it names; what it refuses, and which of those the
- * alpha test's link refuses. */
+ * it takes and the texel channels and uniforms it names, and what it refuses. */
 enum alpha_case {
     ALPHA_CONST,
     ALPHA_TEXEL,
@@ -15146,6 +15404,8 @@ enum alpha_case {
     ALPHA_SATURATED,
     ALPHA_SELECT,
     ALPHA_ABS,
+    ALPHA_DEPTH,
+    ALPHA_VARYING_LOOP, /* the last it takes */
     ALPHA_NEG_OUTPUT,
     ALPHA_NEG_MOV,
     ALPHA_IN_IF,
@@ -15155,8 +15415,6 @@ enum alpha_case {
     ALPHA_ADD,
     ALPHA_VARYING,
     ALPHA_INT_UNIFORM,
-    ALPHA_DEPTH,
-    ALPHA_VARYING_LOOP,
     ALPHA_NONE,
     ALPHA_FIVE_TEXELS,
     ALPHA_CASES
@@ -15244,11 +15502,9 @@ static void alpha_one_leaves(void)
         const bool texel = c == ALPHA_TEXEL || c == ALPHA_MODULATE || c == ALPHA_SELECT ||
                            c == ALPHA_ABS,
                    uniform = c == ALPHA_MODULATE || c == ALPHA_SATURATED;
-        if (proved != (c <= ALPHA_ABS))
+        if (proved != (c <= ALPHA_VARYING_LOOP))
             fprintf(stderr, "alpha one: case %u %s\n", c, proved ? "proved" : "not proved");
-        CHECK(proved == (c <= ALPHA_ABS));
-        /* the programs an ALWAYS test keeps refused: the others drop it whatever the alpha */
-        CHECK(one.refused == (c == ALPHA_DEPTH || c == ALPHA_VARYING_LOOP));
+        CHECK(proved == (c <= ALPHA_VARYING_LOOP));
         if (!proved)
             continue;
         CHECK(one.texels == (texel ? 1u : 0u) && one.uniforms == (uniform ? 1u : 0u));
@@ -15256,7 +15512,7 @@ static void alpha_one_leaves(void)
         CHECK(!uniform || one.dword[0] == 7u);
     }
     struct sgx535_fs_alpha_one none;
-    CHECK(!sgx535_fs_alpha_one(NULL, 0, &none) && !none.texels && !none.uniforms && !none.refused);
+    CHECK(!sgx535_fs_alpha_one(NULL, 0, &none) && !none.texels && !none.uniforms);
 }
 
 /* SRC's N instructions into DST, each ADD of a MUL and a source one MAD (Mesa's late fusion of
@@ -16965,20 +17221,23 @@ static void color_matrix_f16(void)
 
 /* Temporaries by spill: a straight program with 80 values live at once (a chain of sums
  * of an input, then their sum in reverse order) needs more than the 64 temporaries. Its values
- * move to the instance's local area until it fits, and it computes what the interpreter does
- * (base: refused for its temporaries). A quad program (a derivative, or an implicit-LOD read)
- * takes no local access (fragment.md#local-memory), so it keeps its refusal for its
- * temporaries and no program is built. */
+ * move to the instance's local area until it fits, and it computes what the interpreter does. So
+ * does a quad program: the derivatives (1) and the coordinates of an implicit read (2) are of
+ * spilled values, which every pixel of the quad has to load from its own area
+ * (fragment.md#local-memory). A colour that is such a read's own bytes (3) is tried in bytes first.
+ * Where that try runs out of temporaries the F32 body does too, and says where values have to move:
+ * the program that comes of it is the same under a key that swaps R and B. An access is two
+ * instructions and no SA word. */
 static void temps_spill(unsigned *seed)
 {
     struct builder *b = calloc(1, sizeof(*b));
     struct sgx535_fs_key key = key4();
-    uint16_t v[80], x, sum;
+    uint16_t v[200], x, sum;
     uint32_t first, last;
     CHECK(b != NULL);
     if (!b)
         return;
-    for (unsigned quad = 0; quad < 3; quad++) {
+    for (unsigned quad = 0; quad < 4; quad++) {
         b->n = 0;
         x = v[0] = add(b, I(.op = SGX535_FS_INPUT, .index = 1));
         for (unsigned k = 1; k < 80; k++)
@@ -16986,21 +17245,48 @@ static void temps_spill(unsigned *seed)
         sum = v[79];
         for (unsigned k = 79; k-- > 0;)
             sum = op2(b, SGX535_FS_ADD, sum, v[k]);
+        sum = op2(b, SGX535_FS_MUL, sum, constf(b, 1.0f / 4096.0f));
         if (quad == 1)
-            sum = op2(b, SGX535_FS_ADD, sum, op1(b, SGX535_FS_DDX, x));
+            sum = op2(
+                b, SGX535_FS_ADD, sum,
+                op2(b, SGX535_FS_ADD, op1(b, SGX535_FS_DDX, v[1]), op1(b, SGX535_FS_DDY, v[2])));
         if (quad == 2)
-            sum =
-                op2(b, SGX535_FS_ADD, sum,
-                    add(b, I(.op = SGX535_FS_TEXC, .src = {add(b, I(.op = SGX535_FS_TEX, .index = 2,
-                                                                    .dim = 2, .src = {x, x}))})));
-        outputs(b, sum, sum, sum, sum);
-        if (quad) {
-            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_LIMIT &&
-                  body.reason && !strcmp(body.reason, "temporaries"));
-            continue;
+            sum = op2(
+                b, SGX535_FS_ADD, sum,
+                add(b, I(.op = SGX535_FS_TEXC, .src = {add(b, I(.op = SGX535_FS_TEX, .index = 2,
+                                                                .dim = 2, .src = {v[1], v[2]}))})));
+        if (quad == 3) {
+            const uint16_t tex =
+                add(b, I(.op = SGX535_FS_TEX, .index = 2, .dim = 2, .src = {sum, v[2]}));
+            uint16_t lane[4];
+            for (unsigned c = 0; c < 4; c++)
+                lane[c] = add(b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)c, .src = {tex}));
+            outputs(b, lane[0], lane[1], lane[2], lane[3]);
+        } else
+            outputs(b, sum, sum, sum, sum);
+        if (quad == 3) {
+            /* the read's R in B and its B in R, which the key swaps: the program without either */
+            static struct sgx535_fs_program by_key;
+            struct sgx535_fs_key swapped = key;
+            struct sgx535_fs_instruction *const red = &b->ir[b->n - 4], *const blue = red + 2;
+            swapped.swap_rb = true;
+            CHECK(red->index == SGX535_FS_COLOR_R && blue->index == SGX535_FS_COLOR_B);
+            red->index = SGX535_FS_COLOR_B, blue->index = SGX535_FS_COLOR_R;
+            CHECK(sgx535_fs_compile(b->ir, b->n, &swapped, &by_key) == SGX535_FS_OK);
+            red->index = SGX535_FS_COLOR_R, blue->index = SGX535_FS_COLOR_B;
+            CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK);
+            CHECK(by_key.instruction_count == body.instruction_count &&
+                  !memcmp(by_key.words, body.words, body.instruction_count * 8u) &&
+                  !memcmp(by_key.color, body.color, sizeof(body.color)));
         }
-        CHECK(run("temps spill", b->ir, b->n, &key, 8, seed));
-        CHECK(printed(&body, "stld", &first, &last) > 0 && printed(&body, "ldld", &first, &last));
+        CHECK(run("temps spill", b->ir, b->n, &key, 32, seed));
+        const uint32_t stores = printed(&body, "stld", &first, &last),
+                       loads = printed(&body, "ldld", &first, &last);
+        CHECK(stores >= 16u && stores <= 24u && loads >= stores &&
+              body.uses_derivatives == (quad != 0));
+        CHECK(body.constant_count <= 1u + 1u + 1u + 3u); /* sa0, 1/4096, the area, a texture */
+        /* the sums, two instructions an access, a fence and a wait at most for each */
+        CHECK(body.instruction_count <= 160u + 5u * (stores + loads) + 24u);
     }
     /* A MAD of three uniforms wants a scratch register beside its result: with one register free it
      * is short of temporaries, not of code. */
@@ -17018,6 +17304,247 @@ static void temps_spill(unsigned *seed)
             sum = op2(b, SGX535_FS_ADD, sum, v[k]);
         outputs(b, sum, sum, sum, sum);
         CHECK(run("temps spill at a scratch register", b->ir, b->n, &key, 4, seed));
+    }
+    /* 200 values live at once take a few compiles, not one for each value that moves. */
+    b->n = 0;
+    x = v[0] = add(b, I(.op = SGX535_FS_INPUT, .index = 1));
+    for (unsigned k = 1; k < 200; k++)
+        v[k] = op2(b, SGX535_FS_ADD, v[k - 1], x);
+    sum = v[199];
+    for (unsigned k = 199; k-- > 0;)
+        sum = op2(b, SGX535_FS_ADD, sum, v[k]);
+    sum = op2(b, SGX535_FS_ADD, op2(b, SGX535_FS_MUL, sum, constf(b, 1.0f / 32768.0f)),
+              op1(b, SGX535_FS_DDX, v[1]));
+    outputs(b, sum, sum, sum, sum);
+    sgx535_fs_spill_rounds = 0;
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK);
+    CHECK(printed(&body, "stld", &first, &last) >= 136u && sgx535_fs_spill_rounds <= 4u);
+    /* Of 80 values, 40 are read once and 40 five times, those read once a little sooner. A load a
+     * reader: the ones read once move. A value that one instruction reads twice is loaded once. */
+    b->n = 0;
+    x = v[0] = op2(b, SGX535_FS_MUL, add(b, I(.op = SGX535_FS_INPUT, .index = 1)),
+                   constf(b, 1.0f / 1024.0f));
+    for (unsigned k = 1; k < 80; k++)
+        v[k] = op2(b, SGX535_FS_ADD, v[k - 1], x);
+    sum = x;
+    for (unsigned k = 0; k < 20; k++)
+        sum = op2(b, SGX535_FS_ADD, sum,
+                  add(b, I(.op = SGX535_FS_MAD, .src = {v[k], v[39 - k], v[k]})));
+    const uint16_t once = sum;
+    for (unsigned r = 0; r < 5; r++)
+        for (unsigned k = 40; k < 80; k++)
+            sum = op2(b, SGX535_FS_ADD, sum, v[k]);
+    outputs(b, sum, once, sum, sum);
+    CHECK(run("temps spill of values read once", b->ir, b->n, &key, 32, seed));
+    CHECK(printed(&body, "ldld", &first, &last) <= 53u);
+    free(b);
+}
+
+/* What spilling moves: only what each place is short of, and the values that cost less. */
+static void spill_choice(unsigned *seed)
+{
+    struct builder *b = calloc(1, sizeof(*b));
+    struct sgx535_fs_key key = key4();
+    uint16_t v[60], w[40], x, sum;
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    /* A read filtered in USE wants many temporaries beside 48 values. The 58 values after it have
+     * room, and stay. */
+    key.sampler[0] = (struct sgx535_fs_sampler){.result = SGX535_FS_RESULT_F32X4, .linear = 1};
+    x = v[0] = op2(b, SGX535_FS_MUL, add(b, I(.op = SGX535_FS_INPUT, .index = 1)),
+                   constf(b, 1.0f / 4096.0f));
+    for (unsigned k = 1; k < 48; k++)
+        v[k] = op2(b, SGX535_FS_ADD, v[k - 1], x);
+    sum = add(b, I(.op = SGX535_FS_TEX, .dim = 2, .src = {v[1], v[2]}));
+    sum = add(b, I(.op = SGX535_FS_TEXC, .src = {sum}));
+    for (unsigned k = 0; k < 48; k++)
+        sum = op2(b, SGX535_FS_ADD, sum, v[k]);
+    v[0] = sum;
+    for (unsigned k = 1; k < 58; k++)
+        v[k] = op2(b, SGX535_FS_ADD, v[k - 1], x);
+    for (unsigned k = 0; k < 58; k++)
+        sum = op2(b, SGX535_FS_ADD, sum, v[k]);
+    outputs(b, sum, sum, sum, sum);
+    CHECK(run("temps spill at a filtered read", b->ir, b->n, &key, 16, seed));
+    CHECK(printed(&body, "stld", NULL, NULL) <= 15u && printed(&body, "ldld", NULL, NULL) <= 29u);
+    /* what the read takes is known after one compile of it alone, not after one for each value */
+    sgx535_fs_spill_rounds = 0;
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK &&
+          sgx535_fs_spill_rounds <= 4u);
+    /* Values that lie scattered leave the read no registers side by side: 26 rounds if each moved
+     * one. */
+    key.sampler[0].wrap[1] = SGX535_FS_WRAP_BORDER;
+    b->n = 0;
+    uint16_t far[68];
+    x = far[0] = op2(b, SGX535_FS_MUL, add(b, I(.op = SGX535_FS_INPUT, .index = 1)),
+                     constf(b, 1.0f / 4096.0f));
+    for (unsigned k = 1; k < 68; k++)
+        far[k] = op2(b, SGX535_FS_ADD, far[k - 1], far[k * 6u % k]);
+    sum = x;
+    for (unsigned k = 0; k < 68; k += 3)
+        sum = op2(b, SGX535_FS_ADD, sum, far[k]);
+    x = add(b, I(.op = SGX535_FS_TEX, .dim = 2, .src = {far[1], far[2]}));
+    sum = op2(b, SGX535_FS_ADD, sum, add(b, I(.op = SGX535_FS_TEXC, .src = {x})));
+    for (unsigned k = 0; k < 68; k++)
+        sum = op2(b, SGX535_FS_ADD, sum, far[k * 6u % 68u]);
+    outputs(b, sum, sum, sum, sum);
+    sgx535_fs_spill_rounds = 0;
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK &&
+          sgx535_fs_spill_rounds <= 14u);
+    /* 40 values read twice at the end, and beside them three times 40 values read once: one store
+     * and two loads of the first free a register each time. */
+    key = key4();
+    b->n = 0;
+    x = v[0] = op2(b, SGX535_FS_MUL, add(b, I(.op = SGX535_FS_INPUT, .index = 1)),
+                   constf(b, 1.0f / 4096.0f));
+    for (unsigned k = 1; k < 40; k++)
+        v[k] = op2(b, SGX535_FS_ADD, v[k - 1], x);
+    sum = x;
+    for (unsigned time = 0; time < 3; time++) {
+        for (unsigned k = 0; k < 40; k++)
+            w[k] = op2(b, SGX535_FS_ADD, k ? w[k - 1] : sum, x);
+        for (unsigned k = 0; k < 100; k++)
+            sum = op2(b, SGX535_FS_ADD, sum, x);
+        for (unsigned k = 0; k < 40; k++)
+            sum = op2(b, SGX535_FS_ADD, sum, w[k]);
+    }
+    for (unsigned k = 0; k < 80; k++)
+        sum = op2(b, SGX535_FS_ADD, sum, v[k % 40]);
+    outputs(b, sum, sum, sum, sum);
+    CHECK(run("temps spill of values read twice", b->ir, b->n, &key, 16, seed));
+    CHECK(printed(&body, "stld", NULL, NULL) <= 19u && printed(&body, "ldld", NULL, NULL) <= 56u);
+    free(b);
+}
+
+/* More literals than SA holds beside sa0 and an epilogue's words: those with the fewest readers are
+ * made where they are read, one instruction a reader, and no more of them than have no room. Not
+ * those of a loop, which would make them each round. 140 literals, the first ten read three times
+ * and the others once, or twice before the loop: one of these is there twice, and one instruction
+ * reads another twice. */
+static void literals_in_temporaries(unsigned *seed)
+{
+    static const uint32_t wanted[] = {17, 18, 40};
+    struct builder *b = calloc(1, sizeof(*b));
+    struct sgx535_fs_key key = key4();
+    uint16_t x, sum;
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    for (unsigned flow = 0; flow < 3; flow++) { /* straight, in a branch, before a loop */
+        b->n = 0;
+        sum = x = add(b, I(.op = SGX535_FS_INPUT, .index = 1));
+        add(b, I(.op = SGX535_FS_STORE, .src = {x}));
+        add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {constf(b, 0.0f)}));
+        if (flow == 1)
+            add(b, I(.op = SGX535_FS_IF,
+                     .src = {add(b, I(.op = SGX535_FS_UNIFORM, .index = 3, .comp = 2))}));
+        for (unsigned k = 0; k < 140; k++) {
+            const uint16_t value = constf(b, 2.0f + (float)k / 256.0f);
+            sum = add(
+                b, I(.op = SGX535_FS_MAD, .src = {sum, k == 12 ? value : constf(b, 1.0f), value}));
+            for (unsigned again = 0; again < (k < 10 ? 2u : flow == 2); again++)
+                sum = op2(b, SGX535_FS_MIN, sum,
+                          k != 11 ? value : constf(b, 2.0f + (float)k / 256.0f));
+        }
+        sum = op2(b, SGX535_FS_MUL, sum, constf(b, 1.0f / 4096.0f));
+        add(b, I(.op = SGX535_FS_STORE, .src = {sum}));
+        if (flow == 1)
+            add(b, I(.op = SGX535_FS_ENDIF));
+        if (flow == 2) {
+            add(b, I(.op = SGX535_FS_LOOP));
+            const uint16_t i =
+                op2(b, SGX535_FS_ADD, add(b, I(.op = SGX535_FS_LOAD, .index = 1)), constf(b, 1.0f));
+            sum = add(b, I(.op = SGX535_FS_LOAD));
+            for (unsigned k = 0; k < 3; k++)
+                sum = op2(b, SGX535_FS_MUL, sum, constf(b, 0.5f + (float)k / 64.0f));
+            add(b, I(.op = SGX535_FS_STORE, .src = {sum}));
+            add(b, I(.op = SGX535_FS_STORE, .index = 1, .src = {i}));
+            add(b, I(.op = SGX535_FS_IF, .src = {op2(b, SGX535_FS_SGE, i, constf(b, 2.0f))}));
+            add(b, I(.op = SGX535_FS_BREAK));
+            add(b, I(.op = SGX535_FS_ENDIF));
+            add(b, I(.op = SGX535_FS_ENDLOOP));
+        }
+        sum = add(b, I(.op = SGX535_FS_LOAD));
+        outputs(b, sum, x, sum, sum);
+        CHECK(run("literals in temporaries", b->ir, b->n, &key, 16, seed));
+        /* a further compile only for the word of the loop's cap, which the IR does not show */
+        sgx535_fs_spill_rounds = 0;
+        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK &&
+              sgx535_fs_spill_rounds == (flow == 2 ? 2u : 1u));
+        /* the literals are 0x40000000 and up, a loop's from 0x3f000000 */
+        CHECK(printed(&body, ", #0x40", NULL, NULL) == wanted[flow] &&
+              !printed(&body, ", #0x3F", NULL, NULL));
+        /* literal 12's first reader takes it twice, from one instruction */
+        CHECK(printed(&body, ", #0x40030000", NULL, NULL) == (flow == 2 ? 2u : 1u));
+        CHECK(body.constant_count == SGX535_FS_BODY_CONSTANTS);
+    }
+    /* as many uniforms leave no room for them: the first refusal, after one compile */
+    b->n = 0;
+    sum = constf(b, 2.5f);
+    for (unsigned k = 0; k < SGX535_FS_MAX_CONSTANTS + 8u; k++)
+        sum = op2(b, SGX535_FS_ADD, sum, add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)k)));
+    outputs(b, sum, sum, sum, sum);
+    sgx535_fs_spill_rounds = 0;
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_LIMIT && body.reason &&
+          !strcmp(body.reason, "constants") && !sgx535_fs_spill_rounds);
+    /* the first refusal, too, where values moved before the last one */
+    uint16_t v[80];
+    b->n = 0;
+    sum = v[0] = add(b, I(.op = SGX535_FS_INPUT, .index = 1));
+    for (unsigned k = 1; k < 80; k++)
+        v[k] = op2(b, SGX535_FS_ADD, v[k - 1], v[0]);
+    for (unsigned k = 80; k-- > 0;)
+        sum = op2(b, SGX535_FS_ADD, sum, v[k]);
+    for (unsigned k = 0; k < SGX535_FS_MAX_CONSTANTS; k++)
+        sum = op2(b, SGX535_FS_ADD, sum, add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)k)));
+    outputs(b, sum, sum, sum, sum);
+    CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_LIMIT && body.reason &&
+          !strcmp(body.reason, "temporaries") && sgx535_fs_spill_rounds);
+    free(b);
+}
+
+/* A body whose 127 words fit has none left for an epilogue's. RESERVED moves as many of its literals
+ * as leave that room, for the longest epilogue or for more, with a key that may fold products too.
+ * A body that leaves it anyway stays as it is. */
+static void reserved_constants(unsigned *seed)
+{
+    static const struct {
+        uint8_t reserved;
+        uint32_t literals, count;
+    } row[] = {{0, 126, 127}, {2, 126, 123}, {32, 126, 93}, {SGX535_FS_BODY_CONSTANTS, 126, 1},
+               {2, 122, 123}, {0, 122, 123}};
+    struct builder *b = calloc(1, sizeof(*b));
+    struct sgx535_fs_epilogue_key faces;
+    struct sgx535_fs_key key = key4();
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    stencil_pt_link(1, false, &faces);
+    faces.two_face = 1;
+    faces.rgb_src = faces.alpha_src = SGX535_FS_CONSTANT_COLOR;
+    for (unsigned k = 0; k < 2u * sizeof(row) / sizeof(row[0]); k++) {
+        const uint32_t literals = row[k / 2u].literals, count = row[k / 2u].count;
+        b->n = 0;
+        const uint16_t x = add(b, I(.op = SGX535_FS_INPUT, .index = 1));
+        uint16_t sum = x;
+        for (unsigned i = 0; i < literals; i++)
+            sum = add(b, I(.op = SGX535_FS_MAD,
+                           .src = {sum, x, constf(b, (257.0f + (float)i) / 1024.0f)}));
+        outputs(b, sum, x, sum, sum);
+        key.reserved = row[k / 2u].reserved;
+        key.one_uniforms = k & 1u;
+        CHECK(run("reserved constants", b->ir, b->n, &key, 4, seed));
+        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_OK);
+        CHECK(body.constant_count == count);
+        CHECK(printed(&body, ", #0x3E", NULL, NULL) + printed(&body, ", #0x3F", NULL, NULL) ==
+              literals + 1u - count);
+        if (count <= 123u)
+            CHECK(sgx535_fs_link(&body, &faces, &variant) == SGX535_FS_OK &&
+                  variant.constant_count == count + SGX535_FS_EPILOGUE_WORDS && variant.two_face);
+        else
+            CHECK(sgx535_fs_link(&body, &faces, &variant) == SGX535_FS_ERR_LIMIT &&
+                  variant.reason && !strcmp(variant.reason, "constants for the epilogue"));
     }
     free(b);
 }
@@ -17145,6 +17672,7 @@ int main(int argc, char **argv)
     RUN(condition_lifetime(&seed));
     RUN(select_in_place(&seed));
     RUN(selects_short_of_temporaries(&seed));
+    RUN(predicated_moves_of_a_restart());
     RUN(last_form_of_temporaries(&seed));
     RUN(coordinates_in_place(&seed));
     RUN(constant_liveness(&seed));
@@ -17155,14 +17683,19 @@ int main(int argc, char **argv)
     RUN(local_load_groups(&seed));
     RUN(local_flow(&seed));
     RUN(local_store_at_cap(&seed));
+    RUN(local_quads(&seed));
     RUN(local_loop_cost(&seed));
     RUN(loop_reads());
     RUN(loop_limits(&seed));
+    RUN(loop_prices());
     RUN(loop_draws());
     RUN(local_after_sample(&seed));
     RUN(local_unread());
     RUN(local_refusals());
     RUN(temps_spill(&seed));
+    RUN(spill_choice(&seed));
+    RUN(literals_in_temporaries(&seed));
+    RUN(reserved_constants(&seed));
     RUN(spill_beside_zero_uniform(&seed));
     RUN(srgb_in_use());
     RUN(lod_select_in_use());
@@ -17226,7 +17759,8 @@ int main(int argc, char **argv)
     RUN(color_word_scene_load());
     RUN(color_word_uniform());
     RUN(color_word_scalar_uniform());
-    RUN(fold_candidates());
+    RUN(fold_candidates(false));
+    RUN(fold_candidates(true));
     RUN(fold_fetches());
     RUN(color_word_ff_programs());
     RUN(packed_colour_issues());

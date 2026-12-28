@@ -417,8 +417,7 @@ The vertex outputs are written in this order:
 ### More than ten varyings
 
 A fragment program may need more than ten slots (fixed function with eight texture units, both
-colours and fog: GL's MAX_TEXTURE_COORDS follows the fragment sampler count, which GLES 2 keeps
-at 8).
+colours and fog: GL's MAX_TEXTURE_COORDS is 8).
 
 It then iterates a one-component fog or generic varying as a guest in the r or q dword that a
 4-dword texture or generic coordinate of the same interpolation does not read (a projective
@@ -529,9 +528,11 @@ The forms:
 - `sgx535_use_index` is the first half of the constant-memory read (`pcku16f32`
   and `and`, the dword index masked by an SA word).
 - `sgx535_use_local` is the second: `imae` of that index by #4 plus an SA word
-  (stride << 16 | byte offset), then one `ldld` or `stld` per dword (AMODE local,
-  `.skipinv`; a load also `bpcache`, DRC0 and never predicated; the offset always
-  a register).
+  (stride << 16 | byte offset), then one `ldld` or `stld` per dword (AMODE local;
+  a load also `bpcache`, DRC0 and never predicated; the offset always a register).
+  All words of an access and of its base carry `.skipinv`, or none, for a fragment
+  program that runs its quad's
+  [invalid pixels](fragment.md#invalid-instances).
 - `sgx535_use_pipe_base` adds 64 strides per USE pipe to the base once (`limm`,
   `and` of g17 with #1, `imae`), because the instance number covers 64 instances
   per pipe.

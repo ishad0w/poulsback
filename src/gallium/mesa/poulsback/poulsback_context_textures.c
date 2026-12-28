@@ -1344,6 +1344,9 @@ static int texture(struct poulsback_context *c, mesa_shader_stage stage,
         t->form.apron = SGX535_FS_APRON_BIAS;
         poulsback_metrics_bias(POULSBACK_METRICS_BIAS_MAP, 1);
     }
+    t->level0 =
+        b->sampler.min_img_filter == b->sampler.mag_img_filter &&
+        (b->sampler.min_mip_filter == PIPE_TEX_MIPFILTER_NONE || b->first_level == b->last_level);
     format_channels(b->format, channels);
     /* the border colour (st's, in the format's RGBA) under the view's swizzle */
     for (unsigned k = 0; !e && k < 4; k++) {

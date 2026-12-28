@@ -103,6 +103,7 @@ never drawn differently. The table has the common cases; the guide lists every r
 | `GL_LINE_STIPPLE` | Every line, and polygons in polygon mode `GL_LINE`. |
 | Polygon mode `GL_LINE` or `GL_POINT` | With polygon stipple or user clip planes. `GL_LINE` also with edge flags given per vertex on strips and fans. `GL_POINT` also with edge flags given per vertex, with a point size written by the program, with point sprite coordinates, and on `GL_POLYGON` primitives. |
 | Different polygon modes for front and back faces, neither culled | With a stencil test, with `glFrontFace(GL_CW)`, into a framebuffer object, or with edge flags given per vertex. `GL_FILL` beside `GL_LINE` also on `GL_POLYGON` primitives unless polygon offset is on for either. `GL_POINT` beside another mode also with polygon offset on for either mode or for `GL_FILL`, with a point size or line width other than 1, and on strips, fans and `GL_POLYGON` primitives. |
+| A stencil write under a viewport or scissor smaller than the target | With a fragment program so long, or with so many constants or temporaries, that the driver's stencil workaround finds no room beside it. Point sprites also with a fragment program whose loops run only for some of the pixels. |
 | Textures in a vertex shader | Every read of a rectangle texture, except at a constant coordinate of zero; sRGB cube maps and 3D textures under a linear filter; sRGB 1D and 2D textures with seven or more mipmap levels (a side of 64 or more; fewer in a longer program) under `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR`; mipmapped 1D and 2D textures with a side that is not a power of two, under most mipmap filters other than `GL_NEAREST_MIPMAP_NEAREST`; and most reads that [a fragment shader is refused](#texture-forms-not-supported-yet). |
 
 A program that takes derivatives (`dFdx`, `dFdy`, `fwidth`) is skipped and named with an alpha test
@@ -110,10 +111,9 @@ or a stencil that writes, and on a target other than 32-bit BGRA or BGRX, 16-bit
 [compiler's guide](../internals/compiler/fragment.md#native-derivatives) lists what the program
 itself may hold.
 
-Under glamor (Xorg's modesetting driver and Xwayland), gradients with more than 15 colour stops are
-not drawn: the program links, but its draws are skipped and named (indexed uniform in a branch
-condition). Those with 7 to 15 draw by a variant for their number of stops, their direction and
-their repeat.
+A program with a derivative inside a loop that each pixel leaves by itself, or beside one, draws only
+by a variant for the values of its whole-number and boolean uniforms: one in which the loop has a
+known number of rounds.
 
 Such a variant is made when its combination of values is first drawn, within a
 [budget](../internals/mesa/draw-state.md#programs-refused-at-their-creation), and a draw that comes
@@ -127,8 +127,9 @@ one that draws it once only never does:
   after 16 compiles the program has one more every 64 frames, and until then draws only the eight
   that it keeps.
 
-A fragment program that indexes an array of samplers with a uniform is skipped and named as well
-(`texture source`). A constant index draws, and so does the counter of a loop to a uniform bound.
+Textures with mipmap levels whose sides are not powers of two take three constant words a level. A
+fragment program that reads more of them than fit is skipped and named (`constants`): five of 100 x
+100 pixels fit, or three of 1000 x 1000.
 
 An application that links a GLSL program after `glTransformFeedbackVaryings`, although the driver
 does not offer transform feedback, loses its GL context for good: the link succeeds, but nothing is
@@ -162,23 +163,22 @@ its GL context for good: its later drawing fails until it is started again. A bu
 (`glCopyBufferSubData`) waits in the same way; if the buffer stays mapped, the copy is skipped with a
 line on stderr and the context goes on.
 
-A fragment program with more than 64 live scalar temporaries (16 vec4 values) runs only through
-a spill to memory. A texture read the shader core finishes itself cannot take that spill (for
-example `GL_LINEAR` or `GL_REPEAT` on a non-power-of-two texture, or a float texture). Such a
-program links (or, as an ARB program, loads), and then:
+A fragment program with more than 64 live scalar temporaries (16 vec4 values) runs with some of
+them kept in memory. A value read once costs seven instructions, the waits for the memory among
+them, and each further read three. At about 200 values, or 150 that are read several
+times, the program gets too long and its draws are skipped as below. With branches or loops on
+per-pixel values that the compiler does not turn into selects it cannot do that: past the register
+budget it still links or loads, but its draws are skipped, each named in the log.
 
-- its draws with such a texture are skipped for their temporaries;
-- its draws whose textures the unit reads directly run.
+OpenGL reports eight textures for a fragment program. A GLSL program with up to sixteen links and
+draws all the same, but a program with more than about ten can take several times as long a pixel
+as one with eight. An ARB fragment program has eight.
 
 A vertex program has no spill. With more than 64 live scalar temporaries (fewer in one with loops) it
 does not link. If it reads a texture, or if only the values of its varyings pass the limit, it links,
 but its draws are skipped, each named in the log. So are draws with fixed-function lighting of both
 sides by more lights than fit: how many do depends on the kinds of the lights, on the specular
 exponent and on `GL_COLOR_MATERIAL`.
-
-A fragment program with derivatives (`dFdx`, `dFdy`, `fwidth`), or with branches or loops on
-per-pixel values that the compiler does not turn into selects, never takes the spill: past the
-register budget it still links or loads, but its draws are skipped, each named in the log.
 
 A frame with more than about 2 s of GPU work on one render target, for example several dozen
 full-screen blended draws with long shaders, passes the job timeout.
@@ -478,6 +478,14 @@ means that one of the two is linear and the other nearest. The last column is fo
 that read without a LOD or bias argument, and for GL's default base level, LOD range and LOD bias.
 The largest LOD bias (`GL_MAX_TEXTURE_LOD_BIAS`) is 3.875 levels up or down; a larger one counts as
 that.
+A fragment program with a loop that each pixel leaves by itself, and that stays a loop because the
+compiler knows no bound for its rounds or the program with the rounds written out does not fit,
+reads less than the table says, in the whole program: only 1D, 2D and rectangle textures in
+`GL_RGBA8`, `GL_RGB8`, a packed 16-bit colour format, a DXT format or a single 8-bit channel, not
+sRGB, that the texture unit filters by itself; without a LOD argument only where one level is read,
+with equal filters; and never with a bias argument. Its draws with any other texture or read are
+skipped (`varying loop read form`, `varying loop effect or flow`).
+
 How each kind is read:
 [wrap modes and filtering](../internals/mesa/resources.md#wrap-modes-and-filtering).
 

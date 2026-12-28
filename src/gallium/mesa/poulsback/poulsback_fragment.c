@@ -47,6 +47,7 @@ struct body {
     bool swap_rb;
     bool frag_origin; /* the target stands at a window column other than 0 */
     bool zabs;        /* it leaves an issue for the link's ZABS */
+    uint16_t level0;  /* the key's */
     struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS];
     /* COL0 iterates from the vertex's BASE colour as one U8 dword (key packed V0, body_packed) */
     bool packed;
@@ -97,13 +98,17 @@ struct poulsback_fragment {
     /* the units whose every read takes one coordinate, and of those the ones a draw may move */
     uint32_t coordinate_units, twin_candidates;
     struct poulsback_fragment_coordinate coordinate[SGX535_FS_MAX_SAMPLERS];
-    bool flat; /* a generic varying is flat */
+    bool flat;    /* a generic varying is flat */
+    bool guarded; /* poulsback_fragment_guarded */
     /* the TC slots whose varying may iterate flat when the vertex program writes it alike on every
      * vertex */
     uint16_t routable;
     uint64_t routable_locations; /* their locations */
     uint64_t unorm_locations;    /* of these, those of sgx535_fs_color_varyings */
     bool derivatives;
+    /* the units with an implicit 2D read in a program with per-pixel flow, which takes it where the
+     * draw's texture has level0 */
+    uint16_t level0_units;
     struct body body[BODIES];
     struct variant *variant[VARIANTS];
     uint32_t body_at, variant_at; /* the last search's slots, where the next begins */
@@ -137,6 +142,7 @@ struct poulsback_fragment {
     uint8_t last_reduction;
     bool last_color_matrix_f16;
     bool last_whole_work; /* the body did the work on uniforms itself, for these values of them */
+    uint16_t last_level0;
     struct {
         struct sgx535_fs_sampler form;
         uint32_t words[3], handle;
@@ -165,6 +171,29 @@ static void reduction_facts(const struct sgx535_fs_instruction *ir, uint32_t cou
     r->alpha_one = sgx535_fs_alpha_one(ir, count, &r->alpha);
 }
 
+static uint16_t level0_units(const struct sgx535_fs_instruction *ir, uint32_t count)
+{
+    uint16_t units = 0;
+    bool per_pixel = false;
+    for (uint32_t i = 0; i < count; i++) {
+        per_pixel |= ir[i].op == SGX535_FS_LOOP && ir[i].imm;
+        if (ir[i].op == SGX535_FS_TEX && ir[i].comp == SGX535_FS_TEX_IMPLICIT && ir[i].dim == 2)
+            units |= (uint16_t)(1u << ir[i].index);
+    }
+    return per_pixel ? units : 0;
+}
+
+/* The key's level0 in a draw with the textures T. */
+static uint16_t level0(const struct poulsback_fragment *f,
+                       const struct poulsback_fragment_texture *const *t)
+{
+    uint16_t units = f->level0_units;
+    for (uint32_t m = units; m; m &= m - 1u)
+        if (!t[__builtin_ctz(m)]->level0)
+            units &= (uint16_t)~(m & -m);
+    return units;
+}
+
 /* F's TC slots; NULL, or the refusal. No vertex program writes gl_PointCoord: the vertex stage
  * gives its slot zeros and a sprite's ISP object fills it (HW-PNT-001). */
 static const char *slots(struct poulsback_fragment *f)
@@ -177,6 +206,9 @@ static const char *slots(struct poulsback_fragment *f)
     sgx535_fs_products(f->ir.ir, f->ir.count, &f->products);
     reduction_facts(f->ir.ir, f->ir.count, &f->reduction[0]);
     f->reductions = 1;
+    f->level0_units = level0_units(f->ir.ir, f->ir.count);
+    for (uint32_t i = 0; i < f->ir.count; i++)
+        f->guarded |= f->ir.ir[i].op == SGX535_FS_IF && f->ir.ir[i].imm;
     for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++) {
         const unsigned location = f->ir.varying_location[v];
         if (!f->ir.key.varying[v].components)
@@ -281,6 +313,9 @@ static bool derivative_ir(const struct sgx535_fs_nir *fs)
         case SGX535_FS_BREAK:
         case SGX535_FS_CONTINUE:
         case SGX535_FS_ENDLOOP:
+        case SGX535_FS_LOCAL_INDEX:
+        case SGX535_FS_LOCAL_LOAD:
+        case SGX535_FS_LOCAL_STORE:
             break;
         default:
             return false;
@@ -290,14 +325,16 @@ static bool derivative_ir(const struct sgx535_fs_nir *fs)
 }
 
 static void unit_coordinates(struct poulsback_fragment *f);
-struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *nir,
-                                                     const char **refusal)
+static struct poulsback_fragment *create_with(
+    const struct nir_shader *nir,
+    enum sgx535_fs_status (*adapt)(const struct nir_shader *, uint32_t, struct sgx535_fs_nir *),
+    uint32_t reserved, const char **refusal)
 {
     /* the adapter's reason outlives the program it came with */
     static _Thread_local char reason[sizeof(((struct sgx535_fs_nir *)0)->reason)];
     struct poulsback_fragment *f = calloc(1, sizeof(*f));
     *refusal = "memory";
-    if (f && sgx535_fs_from_nir(nir, &f->ir) == SGX535_FS_OK) {
+    if (f && adapt(nir, reserved, &f->ir) == SGX535_FS_OK) {
         *refusal = slots(f);
         for (uint32_t i = 0; !*refusal && i < f->ir.count; i++)
             if (f->ir.ir[i].op == SGX535_FS_DDX || f->ir.ir[i].op == SGX535_FS_DDY) {
@@ -317,6 +354,27 @@ struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *ni
     poulsback_program_name(f->name, sizeof(f->name), "fragment", nir);
     unit_coordinates(f);
     return f;
+}
+struct poulsback_fragment *poulsback_fragment_create_reserved(const struct nir_shader *nir,
+                                                              uint32_t reserved,
+                                                              const char **refusal)
+{
+    return create_with(nir, sgx535_fs_from_nir_reserved, reserved, refusal);
+}
+struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *nir,
+                                                     const char **refusal)
+{
+    return create_with(nir, sgx535_fs_from_nir_reserved, 0, refusal);
+}
+struct poulsback_fragment *poulsback_fragment_create_unguarded(const struct nir_shader *nir,
+                                                               uint32_t reserved,
+                                                               const char **refusal)
+{
+    return create_with(nir, sgx535_fs_from_nir_unguarded, reserved, refusal);
+}
+bool poulsback_fragment_guarded(const struct poulsback_fragment *f)
+{
+    return f->guarded;
 }
 
 struct poulsback_fragment *poulsback_fragment_create_load(void)
@@ -815,10 +873,11 @@ bool poulsback_fragment_unit_slots(const struct poulsback_fragment *f, unsigned 
     return true;
 }
 
-uint32_t poulsback_fragment_folds(const struct poulsback_fragment *f,
+uint32_t poulsback_fragment_folds(const struct poulsback_fragment *f, const struct nir_shader *nir,
                                   struct sgx535_fs_fold out[SGX535_FS_FOLDS])
 {
-    return sgx535_fs_fold_candidates(f->ir.ir, f->ir.count, out);
+    const uint32_t counts = f->ir.folds_counts ? sgx535_fs_nir_fold_candidates(nir, out) : 0;
+    return counts ? counts : sgx535_fs_fold_candidates(f->ir.ir, f->ir.count, out);
 }
 uint32_t poulsback_fragment_samplers(const struct poulsback_fragment *f)
 {
@@ -922,6 +981,7 @@ static void body_build(struct poulsback_fragment *f, struct body *b)
     key.alpha_dead = b->alpha_dead;
     key.compute = !b->whole_work;
     key.frag_origin = b->frag_origin;
+    key.level0 = b->level0;
     memcpy(key.sampler, b->sampler, sizeof(key.sampler));
     if (body_compile(f, &key, &b->program) != SGX535_FS_OK)
         b->refusal = b->program.reason ? b->program.reason : "no reason from the compiler";
@@ -947,13 +1007,14 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool flat_last
                          const struct poulsback_fragment_texture *const *texture)
 {
     struct body *b = &f->body[0];
+    const uint16_t at_level0 = level0(f, texture);
     for (uint32_t i = 0; i < BODIES; i++) {
         struct body *x = &f->body[(f->body_at + i) % BODIES];
         if (x->id && x->flat == flat && x->flat_last == flat_last && x->unorm == unorm &&
             x->routed == routed && x->unorm_uniform == unorm_uniform && x->unorm_fog == unorm_fog &&
             x->reduction == reduction && x->color_matrix_f16 == color_matrix_f16 &&
             x->swap_rb == swap_rb && x->frag_origin == frag_origin && x->zabs == f->ir.key.zabs &&
-            body_forms(x, f->ir.sampler_mask, texture)) {
+            x->level0 == at_level0 && body_forms(x, f->ir.sampler_mask, texture)) {
             x->used = ++f->uses;
             f->body_at = (uint32_t)(x - f->body);
             return x;
@@ -967,6 +1028,7 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool flat_last
     b->unorm_uniform = unorm_uniform, b->unorm_fog = unorm_fog, b->reduction = reduction;
     b->color_matrix_f16 = color_matrix_f16, b->swap_rb = swap_rb;
     b->frag_origin = frag_origin, b->zabs = f->ir.key.zabs;
+    b->level0 = at_level0;
     memset(b->sampler, 0, sizeof(b->sampler));
     for (uint32_t m = f->ir.sampler_mask; m; m &= m - 1u)
         b->sampler[__builtin_ctz(m)] = texture[__builtin_ctz(m)]->form;
@@ -1012,12 +1074,16 @@ static const struct body *body_dead(struct poulsback_fragment *f, struct body *b
     return d;
 }
 
-/* NULL, or why a draw cannot use the link. *FIT: refused for its size. */
+/* NULL, or why a draw cannot use the link. One for want of constants is named so, as another
+ * program may leave more of them (room_make). */
 static const char *link_variant(const struct body *b, const struct sgx535_fs_epilogue_key *key,
-                                struct sgx535_fs_variant *out, bool *fit)
+                                struct sgx535_fs_variant *out)
 {
     const enum sgx535_fs_status status = sgx535_fs_link(&b->program, key, out);
-    *fit = status == SGX535_FS_ERR_LIMIT;
+    if (status == SGX535_FS_ERR_LIMIT && out->stencil_pt)
+        return out->reason && !strncmp(out->reason, "constants", 9)
+                   ? "constants for the stencil workaround of a cut draw mask"
+                   : "no room for the stencil workaround of a cut draw mask";
     return status == SGX535_FS_OK ? NULL : out->reason ? out->reason : "the epilogue";
 }
 
@@ -1027,7 +1093,6 @@ static struct variant *variant(struct poulsback_fragment *f, const struct body *
 {
     struct variant *v;
     uint32_t slot = 0;
-    bool fit;
     for (uint32_t k = 0; k < VARIANTS; k++) {
         const uint32_t i = (f->variant_at + k) % VARIANTS;
         v = f->variant[i];
@@ -1044,17 +1109,7 @@ static struct variant *variant(struct poulsback_fragment *f, const struct body *
     v = f->variant[slot];
     f->variant_at = slot;
     *v = (struct variant){b->id, *key, next_id(), ++f->uses, NULL, {{0}}};
-    v->refusal = link_variant(b, key, &v->linked, &fit);
-    /* The stencil-update erratum's variant never refuses a draw for its size: a program without
-     * room for the ZABS issue links without the bit. */
-    if (v->refusal && fit && key->stencil_pt) {
-        struct sgx535_fs_epilogue_key plain = *key;
-        plain.stencil_pt = 0;
-        v->refusal = link_variant(b, &plain, &v->linked, &fit);
-    }
-    if (key->stencil_pt && !v->refusal && !v->linked.stencil_pt)
-        POULSBACK_TRACE("fs: the stencil-update erratum's variant is not used for variant %llu\n",
-                        (unsigned long long)v->id);
+    v->refusal = link_variant(b, key, &v->linked);
     if (!v->refusal && poulsback_trace_on()) {
         const uint32_t *w = v->linked.words, n = 2u * v->linked.instruction_count;
         fprintf(stderr,
@@ -1648,11 +1703,10 @@ static bool alpha_is_one(const struct reduction *r, const struct poulsback_fragm
  * 8-bit reference the visibility test feeds back and the alpha is 1.0 everywhere. */
 static bool alpha_test_passes(const struct reduction *r, const struct poulsback_fragment_state *s)
 {
-    if (!s->key.alpha_test || r->alpha.refused)
-        return false;
-    return s->feedback.alpha_func == PIPE_FUNC_ALWAYS ||
-           ((s->feedback.alpha_func >> (s->feedback.alpha_ref == 255u ? 1 : 2) & 1u) &&
-            alpha_is_one(r, s));
+    return s->key.alpha_test &&
+           (s->feedback.alpha_func == PIPE_FUNC_ALWAYS ||
+            ((s->feedback.alpha_func >> (s->feedback.alpha_ref == 255u ? 1 : 2) & 1u) &&
+             alpha_is_one(r, s)));
 }
 /* Whether K's blend gives the source where its alpha is 1.0: each half adds the source times
  * ONE or SRC_ALPHA and the target times ZERO or ONE_MINUS_SRC_ALPHA. */
@@ -1802,6 +1856,8 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
             memcmp(t->words, f->last_texture[u].words, sizeof(t->words)))
             tex_words_changed = true;
     }
+    if (f->level0_units && level0(f, s->texture) != f->last_level0)
+        return false;
     if (memcmp(f->sa, sa, f->frame.constant_count * 4u)) {
         if (f->last_whole_work)
             return false;
@@ -1952,8 +2008,9 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     if (!x || x->refusal)
         return NULL;
     v = &x->linked;
-    if (v->per_instance && v->pass_type && poulsback_fragment_writes_stencil(&s->isp)) {
-        *refusal = "a stencil write beside a blend behind a per-pixel loop";
+    if (v->per_instance && v->pass_type && !v->phase2 &&
+        poulsback_fragment_writes_stencil(&s->isp)) {
+        *refusal = "a stencil write beside a one-phase blend behind a per-pixel loop";
         return NULL;
     }
     /* a visibility test feeds back one stencil reference and mask pair, two only for a variant
@@ -2057,6 +2114,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     f->last_reduction = reduced;
     f->last_color_matrix_f16 = f16;
     f->last_whole_work = whole_work;
+    f->last_level0 = own->level0;
     f->last_valid = settled;
     return &f->frame;
 }
@@ -2118,9 +2176,11 @@ int poulsback_fragment_memory(struct poulsback_fragment *f, struct poulsback_ws_
     /* another address: another block of SECONDARY words */
     f->frame.generation++;
     uint32_t copy[2]; /* its address and mask */
+    void *buffer;
     int e = poulsback_vertex_stream_memory(render, f->ir.memory, f->ir.memory_words * 4u, cb0,
-                                           f->ir.cb_words * 4u, 1, copy);
+                                           f->ir.cb_words * 4u, 1, copy, &buffer);
     if (!e) {
+        sgx535_fs_nir_integers(&f->ir, cb0, buffer);
         f->memory_frame = frame;
         f->sa[f->memory_mask] = f->memory_words = copy[1];
         f->sa[0] = f->memory_address = copy[0];

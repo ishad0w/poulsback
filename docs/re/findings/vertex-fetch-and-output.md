@@ -58,6 +58,23 @@ bits 31:27 and DOUTU2 bits 3:0. Invalid-instance program-counter behavior remain
 [project compiler and task encoder](../../../src/compiler/vertex.c) and
 [host fixture](../../../tests/unit/test_sgx535_vertex.c).
 
+## Per-instance mode with a second phase
+
+A pixel task may set DOUTU1 bit 26 (per-instance) and bit 24 (a second phase, whose entry stands in
+the word's low bits) together (T, on GMA 500 and GMA 600). Loops that the pixels of a quad leave at
+different rounds then stand in the first phase, before the visibility verdict, and each pixel's
+verdict, its temporaries and its predicate `p1` are its own:
+
+- the alpha test, a discard decided in the loop or ahead of it, and a written depth keep and drop the
+  right pixels, also at the edges of a triangle;
+- the second phase writes the colour of the pixel's own rounds, blended where the state asks for it;
+- a stencil write under a cut draw mask takes the punch-through form like any other body.
+
+Not observed: a branch round the loops that some pixels of a quad skip, beside a second phase; and a
+stencil write with a blend in one phase
+([HW-SHADER-020](../register.md#hw-shader-020--per-instance-pixels-with-a-second-phase)).
+The project's builder is [sgx535_pixel_pds.c](../../../src/raster/sgx535_pixel_pds.c).
+
 ## Static resource allocation
 
 The matched SGX535 profile declares 384 USE temporary registers and 1229 attribute registers and

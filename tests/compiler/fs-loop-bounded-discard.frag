@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-// A per-pixel loop with a static bound (20) unrolls into selects; per-pixel flow would refuse
-// the discard and the depth output after it.
+// A per-pixel loop with a static bound (20) before a discard and a depth output, which per-pixel
+// flow takes too: it unrolls into selects, which are shorter than its rounds.
 varying vec4 v;
 void main()
 {

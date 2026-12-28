@@ -353,7 +353,7 @@ ledger shader-cap fragment max_const_buffer0_size 16384
 ledger shader-cap fragment max_const_buffers 1
 ledger shader-cap fragment max_temps 64
 ledger shader-cap fragment max_texture_samplers 8
-ledger shader-cap fragment max_sampler_views 8
+ledger shader-cap fragment max_sampler_views 16
 ledger shader-cap fragment max_shader_buffers 0
 ledger shader-cap fragment max_shader_images 0
 ledger shader-cap fragment max_hw_atomic_counters 0

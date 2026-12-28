@@ -1921,7 +1921,7 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     /* The copy holds raw bits, so indexed uniforms read as integers become selects. */
     if (attempt.arrays < ARRAYS_TABLES)
         NIR_PASS(_, s, arrays_to_memory, out->memory, &out->memory_words,
-                 SGX535_VERTEX_MAX_MEMORY_WORDS, 1, NULL);
+                 SGX535_VERTEX_MAX_MEMORY_WORDS, 1, NULL, false);
     bool trees = false;
     NIR_PASS(trees, s, uniform_selects,
              attempt.arrays == ARRAYS_SELECTS ? READS_ALL : READS_INTEGER, attempt.strides,
@@ -1930,7 +1930,7 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
      * refusal. */
     if (attempt.local) {
         unsigned words = 0;
-        NIR_PASS(_, s, arrays_to_local, &words);
+        NIR_PASS(_, s, arrays_to_local, &words, false);
         if (!words || !sgx535_use_local_stride_in_range(4u * words)) {
             out->refusal = words ? "scratch stride" : "no array for scratch";
             ralloc_free(s);

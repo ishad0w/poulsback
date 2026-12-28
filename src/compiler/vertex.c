@@ -396,10 +396,11 @@ static bool local_prologue(struct encoder *e, unsigned base, unsigned stride)
 {
     uint32_t w[6];
     int scale = temp_get(e), pipe_temp = temp_get(e);
-    bool ok = scale >= 0 && pipe_temp >= 0 &&
-              sgx535_use_pipe_base(w, e->local_base, (unsigned)scale, (unsigned)pipe_temp, base,
-                                   SGX535_USE_LOCAL_PIPE_INSTANCES * stride) == SGX535_USE_OK &&
-              put_pair(e, w, 3);
+    bool ok =
+        scale >= 0 && pipe_temp >= 0 &&
+        sgx535_use_pipe_base(w, e->local_base, (unsigned)scale, (unsigned)pipe_temp, base,
+                             SGX535_USE_LOCAL_PIPE_INSTANCES * stride, true) == SGX535_USE_OK &&
+        put_pair(e, w, 3);
     if (scale >= 0)
         e->busy[scale] = false;
     if (pipe_temp >= 0)
@@ -437,7 +438,7 @@ static bool local_dword(struct encoder *e, unsigned op, unsigned dst, int offset
         if (!store && e->pending && !fence(e))
             return false;
         e->pending |= store;
-        return sgx535_use_local(w, &x) == SGX535_USE_OK && put_pair(e, w, 2);
+        return sgx535_use_local(w, &x, true) == SGX535_USE_OK && put_pair(e, w, 2);
     }
 }
 /* fsub into p0 with the condition on its result; the sources take no modifiers. */

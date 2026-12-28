@@ -24,6 +24,24 @@
         }                                                                                          \
     } while (0)
 
+/* the context, the loops of its last pair's program, and the cap of its last vertex loops */
+static const struct poulsback_context *context;
+static struct sgx535_loop_draw pair_loops;
+static uint32_t vertex_cap;
+uint32_t __real_poulsback_vertex_shader_constants(const struct poulsback_vertex_shader *,
+                                                  const void *, uint32_t, uint32_t, uint32_t *,
+                                                  uint32_t *);
+uint32_t __wrap_poulsback_vertex_shader_constants(const struct poulsback_vertex_shader *,
+                                                  const void *, uint32_t, uint32_t, uint32_t *,
+                                                  uint32_t *);
+uint32_t __wrap_poulsback_vertex_shader_constants(const struct poulsback_vertex_shader *vs,
+                                                  const void *cb0, uint32_t bytes, uint32_t cap,
+                                                  uint32_t *out, uint32_t *mask_slot)
+{
+    vertex_cap = cap;
+    return __real_poulsback_vertex_shader_constants(vs, cb0, bytes, cap, out, mask_slot);
+}
+
 /* the last draws' cull words */
 static unsigned singles, pairs;
 static uint32_t single, pair[2];
@@ -49,6 +67,10 @@ int __wrap_poulsback_ws_render_draw_gpu_pair(struct poulsback_ws_render *r,
                                              const poulsback_frame_shape *const shape[2],
                                              const struct poulsback_frame_gpu_draw draw[2])
 {
+    const struct state *fs = context->bound[FS];
+    const struct sgx535_loop_draw *loops =
+        poulsback_fragment_loops(fs->u.fs.fold_current ? fs->u.fs.fold_current : fs->u.fs.backend);
+    pair_loops = loops ? *loops : (struct sgx535_loop_draw){0};
     pairs++;
     for (unsigned i = 0; i < 2; i++)
         pair[i] = shape[i]->scene.foreground.cull;
@@ -74,6 +96,7 @@ static void draw_offset(struct pipe_context *p, unsigned cull, unsigned front, u
                                   {-.1f, 1, 0, 1},   {-.2f, .9f, 0, 1}, {-.3f, .7f, 0, 1},
                                   {-.4f, .5f, 0, 1}, {-.5f, .2f, 0, 1}};
     const struct poulsback_context *c = (const struct poulsback_context *)p;
+    context = c;
     const struct pipe_rasterizer_state r = {.front_ccw = 1,
                                             .cull_face = cull,
                                             .fill_front = front,
@@ -146,9 +169,20 @@ static void loop_of_a_pair(struct pipe_context *p)
     CHECK(!bound_drawn(p, LINE, (int)both / 2) && pairs);
     CHECK(bound_drawn(p, LINE, between + 1) && pairs);
     CHECK(bound_drawn(p, FILL, (int)one + 1) && singles);
+    /* two rows, which no band makes less: both faces' loops together end at SGX535_LOOP_LEAST */
+    struct pipe_viewport_state viewport = context->viewport;
+    viewport.scale[1] = -1, viewport.translate[1] = 1;
+    p->set_viewport_states(p, 0, 1, &viewport);
+    bound_drawn(p, LINE, 8000000);
+    CHECK(pairs == 1 && !singles && pair_loops.cut);
+    const uint64_t charge = sgx535_loop_charge(&pair_loops, 2u * 2u * 64u);
+    CHECK(charge <= SGX535_LOOP_LEAST && charge > SGX535_LOOP_LEAST / 10u * 9u);
+    viewport.scale[1] = -32, viewport.translate[1] = 32;
+    p->set_viewport_states(p, 0, 1, &viewport);
 }
 /* A pair draws a polygon whole, however many vertices it has: a loop of an unknown bound in its
- * vertex program gets the rounds that they may take, and the draw is not refused. */
+ * vertex program gets the rounds that they may take, and the draw is not refused. They are half of
+ * SGX535_LOOP_LEAST beside the fragment program's loops, which no slice makes less. */
 static void vertex_loop_of_a_polygon(struct pipe_context *p)
 {
     const float constants[4] = {1000.0f};
@@ -172,7 +206,11 @@ static void vertex_loop_of_a_polygon(struct pipe_context *p)
     draw(p, PIPE_FACE_NONE, PIPE_POLYGON_MODE_LINE, PIPE_POLYGON_MODE_FILL);
     CHECK(pairs && !singles); /* in bands, by the last test's fragment program */
     const struct state *vs = ((const struct poulsback_context *)p)->bound[VS];
-    CHECK(poulsback_vertex_shader_loop_instructions(vs->u.vs.gpu) >= 20u);
+    const uint32_t k = poulsback_vertex_shader_loop_instructions(vs->u.vs.gpu);
+    CHECK(k >= 20u && pair_loops.passes);
+    /* its 6 triangles, twice each */
+    const uint64_t charge = (vertex_cap + 1ull) * sgx535_loop_vertex_price(k) * 36u;
+    CHECK(charge <= SGX535_LOOP_LEAST / 2u && charge > SGX535_LOOP_LEAST / 20u * 9u);
     corners = 3;
 }
 

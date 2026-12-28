@@ -453,18 +453,19 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     link_with : [libpoulsback, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
-    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_ws_render_draw_gpu_pair'],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_ws_render_draw_gpu_pair,--wrap=poulsback_vertex_shader_constants'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-face-pair', poulsback_face_pair_test, suite : 'poulsback')
 
-  # A GL context as above: when a new uniform value or texture grouping gets its variant.
+  # A GL context as above: when a new uniform value, a texture grouping or a
+  # draw short of constants gets its variant.
   poulsback_uniform_variants_test = executable(
     'poulsback-uniform-variants', ['test_uniform_variants.c', 'test_captable_kernel.c'],
     include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
     link_with : [libpoulsback, libmesa, libglapi, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
-    link_args : ['-Wl,--wrap=poulsback_metrics_compiled,--wrap=poulsback_metrics_fold_generic,--wrap=poulsback_metrics_skipped,--wrap=poulsback_metrics_loop_truncated,--wrap=poulsback_fragment_create,--wrap=poulsback_fragment_create_twins'],
+    link_args : ['-Wl,--wrap=poulsback_metrics_compiled,--wrap=poulsback_metrics_fold_generic,--wrap=poulsback_metrics_skipped,--wrap=poulsback_metrics_loop_truncated,--wrap=poulsback_fragment_create,--wrap=poulsback_fragment_create_twins,--wrap=poulsback_fragment_create_reserved,--wrap=poulsback_fragment_destroy,--wrap=poulsback_fragment_draw,--wrap=poulsback_fragment_guarded'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-uniform-variants', poulsback_uniform_variants_test, suite : 'poulsback')
