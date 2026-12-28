@@ -600,8 +600,9 @@ fraction is dropped instead.
 With `GL_LINEAR` magnification beside `GL_NEAREST_MIPMAP_NEAREST` or `GL_NEAREST_MIPMAP_LINEAR`,
 OpenGL magnifies up to a LOD of 0.5. Where the texture unit chooses between the two filters, it can
 minify from a LOD of 0 on: a fragment shader's read at 1 to 1.4 texels a pixel then takes the nearest
-texel, where OpenGL filters. For a texture stored by rows the unit rounds each side up to a power of
-two before it chooses, whatever the two filters are: it can then minify from a LOD just above -1 on.
+texel, where OpenGL filters. For a texture stored by rows the change lies within an eighth of a level
+of a LOD of 0, whatever the two filters are, and earlier only under a LOD bias below about -2.9
+([two filters over rows](../internals/mesa/resources.md#two-filters-over-rows)).
 
 A fragment program with a loop that each pixel leaves by itself, and that stays a loop because the
 compiler knows no bound for its rounds or the program with the rounds written out does not fit,

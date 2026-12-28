@@ -1484,6 +1484,10 @@ static int texture(struct poulsback_context *c, mesa_shader_stage stage,
     uint32_t width, height;
     int e = depth ? depth_texture(c, b, t, refusal, cap)
                   : colour_texture(c, cap, stage, b, mixed_filters, box, t, refusal);
+    /* what a vertex read's explicit LOD does with a word's bias is not measured */
+    t->rows_bias = !e && !depth && stage == MESA_SHADER_FRAGMENT
+                       ? (uint8_t)sgx535_texture_rows_bias(t->words)
+                       : 0u;
     /* a coordinate the program computes reaches the unit lower than an iterated one: the
      * program adds the NPOT axes' bias (docs/internals/mesa/resources.md#linear-coordinate-bias) */
     if (!e && !depth && !t->form.apron && !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1] &&

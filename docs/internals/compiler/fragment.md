@@ -1970,7 +1970,9 @@ its words name, and MIN_LOD, as a whole level m, moves that first level. An impl
 LOD is then less by m, since the first level is smaller. An explicit one is
 not: such a read has state words of its own (`SGX535_FS_TEXTURE_EXPLICIT`),
 whose bias the draw lowers by m, so that the level is
-max(LOD + bias, m). A unit read in both ways takes both triples. The words have
+max(LOD + bias, m). For one level in rows under two filters the draw gives back
+what it took off the bias for implicit LODs
+([two filters over rows](../mesa/resources.md#two-filters-over-rows)). A unit read in both ways takes both triples. The words have
 no bias below -3.875: a draw that needs one is refused, unless m leaves one
 level, which every LOD reads.
 

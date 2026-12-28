@@ -416,7 +416,7 @@ static inline unsigned sgx535_fs_planes(const struct sgx535_fs_sampler *s)
 }
 
 /* In a TEXTURE or TEXTURE_DECODE constant's value: the words are an explicit LOD's read's, whose
- * bias a MIN_LOD may lower (sgx535_texture_word0_explicit) */
+ * bias a MIN_LOD may lower and two filters over rows raise (sgx535_texture_word0_explicit) */
 #define SGX535_FS_TEXTURE_EXPLICIT 0x100u
 
 /* An SA word the draw supplies; entry n is sa n, and sa0 is the constant memory's base. */

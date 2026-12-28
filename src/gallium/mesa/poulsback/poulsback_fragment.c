@@ -1227,7 +1227,8 @@ static bool other_constant(const struct sgx535_fs_constant *k,
             if (t->form.decode != SGX535_FS_DECODE_DEPENDENT || t->form.decode_linear)
                 *word &= ~(UINT32_C(0xf) << 10);
         }
-        return !explicit_word0(k) || sgx535_texture_word0_explicit(word, t->lod_rebase);
+        return !explicit_word0(k) ||
+               sgx535_texture_word0_explicit(word, t->lod_rebase, t->rows_bias);
     case SGX535_FS_CONSTANT_TEXTURE_LEVEL0:
         t = s->texture[k->value >> 4 & 15u];
         if (!t || (k->value & 3u) > 2u)
@@ -1280,7 +1281,8 @@ static bool other_constant(const struct sgx535_fs_constant *k,
         /* a plane's words: the first's, its address PLANE steps on */
         *word = t->words[k->value & 3u] +
                 ((k->value & 3u) == 2u ? (k->value >> 2 & 3u) * t->plane_bytes : 0u);
-        return !explicit_word0(k) || sgx535_texture_word0_explicit(word, t->lod_rebase);
+        return !explicit_word0(k) ||
+               sgx535_texture_word0_explicit(word, t->lod_rebase, t->rows_bias);
     case SGX535_FS_CONSTANT_VOLUME_SCALE: {
         t = s->texture[k->value >> 4 & 15u];
         const unsigned axis = k->value >> 2 & 3u, part = k->value & 3u;

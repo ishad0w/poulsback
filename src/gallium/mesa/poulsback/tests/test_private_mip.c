@@ -3339,12 +3339,15 @@ static void srgb_decode_words(int fd)
               t.form.decode_linear == (k == 7u));
         const uint32_t filters = k & 4u ? 0 : t.words[0] & 15u << 10;
         CHECK(k & 4u || filters == (min << 10 | mag << 12));
+        CHECK(t.rows_bias == (k == 5u ? 1u : 0u)); /* 60 rows are 0.09 of a level short of 64 */
         for (uint32_t value = 0; value <= SGX535_FS_TEXTURE_EXPLICIT;
              value += SGX535_FS_TEXTURE_EXPLICIT) {
             uint32_t word;
             CHECK(poulsback_fragment_texture_constant(&t, 1, SGX535_FS_CONSTANT_TEXTURE_DECODE,
                                                       value, &word));
-            CHECK(word == ((t.words[0] & ~(1u << 27 | 15u << 10)) | filters));
+            /* an explicit LOD gets back what two filters over rows took off the bias */
+            CHECK(word == ((t.words[0] & ~(1u << 27 | 15u << 10)) | filters) +
+                              (value ? (uint32_t)t.rows_bias << 21 : 0u));
         }
     }
     poulsback_context_texture_units_release(&c);
@@ -4473,6 +4476,54 @@ static void apron_shadow(int fd)
         one.width0 = one.height0 = 32u, one.last_level = 0;
         struct pipe_resource *ro = screen.resource_create(&screen, &one);
         CHECK(ro && poulsback_resource_texture(ro, &laid));
+        {
+            /* sway's read of a window, min LINEAR and mag NEAREST: a fragment read's words take the
+             * sides' distance to the next powers of two (30 x 17: 0.91 of a level) off their LOD
+             * bias, so that the size as it is stays NEAREST; a vertex read's do not */
+            struct pipe_resource window = one;
+            window.width0 = 30u, window.height0 = 17u;
+            struct pipe_resource *rw = screen.resource_create(&screen, &window);
+            struct poulsback_context c = {
+                .base = {.screen = &screen, .sampler_view_destroy = destroy_sampler_view}};
+            const struct pipe_sampler_view whole = {.target = PIPE_TEXTURE_2D,
+                                                    .format = window.format,
+                                                    .swizzle_r = PIPE_SWIZZLE_X,
+                                                    .swizzle_g = PIPE_SWIZZLE_Y,
+                                                    .swizzle_b = PIPE_SWIZZLE_Z,
+                                                    .swizzle_a = PIPE_SWIZZLE_W};
+            struct pipe_sampler_state two = b.sampler;
+            two.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+            two.max_lod = 15.0f;
+            CHECK(rw && !poulsback_sampler_bank_create(&c.base, &c.samplers));
+            for (unsigned k = 0; k < 6; k++) {
+                const mesa_shader_stage stage = k & 1u ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+                const unsigned taken = k == 0 ? 8u : k == 2 ? 7u : 0u;
+                struct poulsback_texture_capture capture = {0};
+                struct poulsback_fragment_texture sample = {0};
+                struct pipe_sampler_view *view = NULL;
+                const char *why = NULL;
+                void *bound = NULL;
+                two.min_img_filter = k / 2u == 1 ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+                two.mag_img_filter = k / 2u == 0 ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+                CHECK(!poulsback_sampler_view_create(c.samplers, rw, &whole, &view));
+                CHECK(!poulsback_sampler_views_bind(c.samplers, stage, 0, 1, 0, &view));
+                CHECK(!poulsback_sampler_state_create(c.samplers, &two, &bound));
+                CHECK(!poulsback_sampler_states_bind(c.samplers, stage, 0, 1, &bound));
+                CHECK(
+                    !poulsback_context_textures_capture(&c, stage, 1, 0, &sample, &why, &capture));
+                CHECK(sample.words[1] >> 29 == SGX535_TEXTYPE_STRIDE && sample.rows_bias == taken &&
+                      (sample.words[0] >> 21 & 63u) == 31u - taken);
+                CHECK(!poulsback_context_texture_capture_release(&capture));
+                CHECK(!poulsback_sampler_states_bind(c.samplers, stage, 0, 1, NULL));
+                CHECK(!poulsback_sampler_state_delete(c.samplers, bound));
+                CHECK(!poulsback_sampler_views_bind(c.samplers, stage, 0, 0, 1, NULL));
+                pipe_sampler_view_reference(&view, NULL);
+            }
+            poulsback_context_texture_units_release(&c);
+            CHECK(!poulsback_sampler_bank_close(c.samplers) &&
+                  !poulsback_sampler_bank_destroy(c.samplers));
+            screen.resource_destroy(&screen, rw);
+        }
         b.resource = ro, b.last_level = 0;
         CHECK(poulsback_context_stride_bias_texture(&b, &bw, &bh) && bw == 32u && bh == 32u &&
               !poulsback_context_bias_texture(&b, &bw, &bh));
@@ -6554,7 +6605,11 @@ static void float_row_check(struct poulsback_context *c, struct pipe_resource *r
             CHECK(!ve && vertex[UNIT].form.linear == sample[0].form.linear &&
                   !memcmp(vertex[UNIT].form.wrap, sample[0].form.wrap, 3) &&
                   (vertex[UNIT].lod_use ||
-                   !memcmp(vertex[UNIT].words, sample[0].words, sizeof(sample[0].words))));
+                   /* two filters over rows take their distance off a fragment read's bias alone */
+                   (vertex[UNIT].words[0] ==
+                        sample[0].words[0] + ((uint32_t)sample[0].rows_bias << 21) &&
+                    !memcmp(vertex[UNIT].words + 1, sample[0].words + 1,
+                            sizeof(sample[0].words) - sizeof(sample[0].words[0])))));
             CHECK(forms[UNIT].expand && forms[UNIT].texel == results[k->format] &&
                   forms[UNIT].linear == sample[0].form.linear);
         }

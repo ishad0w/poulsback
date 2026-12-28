@@ -441,6 +441,33 @@ and the screen's `texrect` cap is off, so st normalizes their coordinates.
 | CLAMP_TO_EDGE | any, different minification and magnification filters included |
 | GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | any; different ones [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters), but inside control flow. Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
 
+<a id="two-filters-over-rows"></a>
+**Two filters over rows.** GL reads an LOD of 0 or less with the magnification filter, and one up to
+0.5 where that is LINEAR beside `NEAREST_MIPMAP_*`. The texture unit changes at 0 on a twiddled
+texture. On one in rows it counts the LOD as if each side were the next power of two, so it changes
+to the minification filter too early, by the larger of the two sides' distances to it: 0.92 of a
+level at 1920 x 1080, 0.68 at 1280 x 800 (measured on GMA 500 and 600 with 60 x 34, 60 x 20 and 20 x
+60). A window drawn at its own size under min LINEAR and mag NEAREST, as sway asks for it, was
+filtered so, with up to 4/64 of its neighbours in each pixel.
+
+A fragment read's words therefore take that distance off their LOD bias
+(`sgx535_texture_rows_bias`). The bias counts in eighths of a level, so the change is not at 0 but
+within an eighth of it, and for a `NEAREST_MIPMAP_*` filter not at GL's 0.5. It is rounded to the
+side on which a read at LOD 0 is NEAREST:
+
+| Filters | Rounded | What differs from GL |
+| --- | --- | --- |
+| min LINEAR, mag NEAREST | up | a read shrunk by less than an eighth of a level (9 per cent) may be NEAREST |
+| min NEAREST, mag LINEAR | down | a read enlarged by less than that, or not at all, may be NEAREST |
+
+Without the bias almost a whole level was read with the wrong filter. LINEAR at LOD 0 would be worse
+than NEAREST, which is exact there: the unit's coordinates are not exact ([linear coordinate
+bias](#linear-coordinate-bias)). A texture that is scaled on one axis alone may change earlier or
+later, as the bias is one for both. The words hold no bias below -3.875: under a sampler's bias
+below about -2.9 only a part of the distance comes off, and at -3.875 none. A read at an explicit
+LOD counts no sides and gets the bias back. Vertex reads keep their words: what their LOD does with
+the bias is not measured.
+
 Under equal linear filters in a fragment read of a 2D (not sRGB) image:
 
 - the texture unit filters a MIRRORED_REPEAT axis after the USE fold (GL's taps
