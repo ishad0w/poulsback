@@ -2725,7 +2725,7 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
         return false;
     const uint32_t memory_words = poulsback_vertex_shader_memory_bytes(vs, 0) / 4u;
     const enum sgx535_vertex_status made = sgx535_nir_vertex_ir(taken, &first);
-    const unsigned shorter = 2u * SGX535_VERTEX_STEPS;
+    const unsigned shorter = 2u * SGX535_VERTEX_STEP_UNPACK;
     for (unsigned k = 0; k < shorter + 6u; k++) {
         enum sgx535_vertex_status status = made;
         if (k < shorter)

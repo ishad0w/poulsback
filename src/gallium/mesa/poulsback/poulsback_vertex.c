@@ -249,9 +249,10 @@ static struct sgx535_vertex_nir_program *shorter_program(const struct nir_shader
     enum sgx535_vertex_status status[2];
     if (!ir->all_selects && !ir->unused_strides)
         return NULL;
-    /* without scratch, then with it; for a refused IR both again with each later step of the link,
-     * which needs another compile only for tables that did not link fetched */
-    for (unsigned n = 0; !kept && n < (refused          ? 2u * SGX535_VERTEX_STEPS
+    /* without scratch, then with it; for a refused IR both again with each later step of the link
+     * up to STEP_LONG, which STEP_UNPACK repeats here. That needs another compile only for tables
+     * that did not link fetched. */
+    for (unsigned n = 0; !kept && n < (refused          ? 2u * SGX535_VERTEX_STEP_UNPACK
                                        : in_scratch(ir) ? 2u
                                                         : 1u);
          n++) {
@@ -821,9 +822,9 @@ const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs)
         return NULL;
     /* A narrower element reads constants the link folds, so it can link where vec4 does not: every
      * width is tried, and each later step of the link after them. Only RANGE under all of them is a
-     * verdict. */
+     * verdict. No width is packed, for which STEP_UNPACK would repeat the step before it. */
     reason = no_link;
-    for (unsigned n = 0; reason && n < 4u * SGX535_VERTEX_STEPS; n++) {
+    for (unsigned n = 0; reason && n < 4u * SGX535_VERTEX_STEP_UNPACK; n++) {
         const enum sgx535_vertex_step step = (enum sgx535_vertex_step)(n / 4u);
         memset(components, 4 - (int)(n & 3u), sizeof(components));
         if (layout_link(&vs->ir, components, NULL, 0, 0, NULL, step, code) != SGX535_VERTEX_RANGE ||
@@ -944,10 +945,15 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     if (!code)
         return NULL;
     enum sgx535_vertex_status status[ARRAY_SIZE(programs)];
-    bool linked = false;
-    /* All of it again with uniforms read from the draw's copy, for the plain layout alone: a draw
-     * asks for the others first, and what draws without that keeps its program. */
-    const unsigned turn = SGX535_VERTEX_STEPS * ARRAY_SIZE(programs),
+    bool linked = false, packed = false;
+    for (unsigned i = 0; i < SGX535_VERTEX_INPUTS; i++)
+        packed |= components[i] & SGX535_VERTEX_PACKED;
+    /* STEP_UNPACK not where the draw's plain layout may link by an earlier one, nor without a packed
+     * element, for which it repeats STEP_LONG. All of it again with uniforms read from the draw's
+     * copy, for the plain layout alone: a draw asks for the others first, and what draws without
+     * that keeps its program. */
+    const unsigned turn = (other || !packed ? SGX535_VERTEX_STEP_UNPACK : SGX535_VERTEX_STEPS) *
+                          ARRAY_SIZE(programs),
                    ends = !other && poulsback_vertex_forms_expand(forms) ? 2u * turn : turn;
     for (unsigned n = 0; !linked && outputs <= vs->outputs && n < ends; n++) {
         const bool spill = n >= turn;
@@ -1222,6 +1228,11 @@ uint8_t poulsback_vertex_element(unsigned format)
     case PIPE_FORMAT_R32G32B32_FIXED:
     case PIPE_FORMAT_R32G32B32A32_FIXED:
         return (uint8_t)(n | SGX535_VERTEX_FIXED);
+    case PIPE_FORMAT_R16_FLOAT:
+    case PIPE_FORMAT_R16G16_FLOAT:
+    case PIPE_FORMAT_R16G16B16_FLOAT:
+    case PIPE_FORMAT_R16G16B16A16_FLOAT:
+        return (uint8_t)(n | SGX535_VERTEX_HALF);
     case PIPE_FORMAT_R32_USCALED:
     case PIPE_FORMAT_R32G32_USCALED:
     case PIPE_FORMAT_R32G32B32_USCALED:

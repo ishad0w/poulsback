@@ -200,6 +200,10 @@ static bool fixed_layout(unsigned layout)
 {
     return (layout & ~7u) == SGX535_VERTEX_FIXED;
 }
+static bool half_layout(unsigned layout)
+{
+    return (layout & ~7u) == SGX535_VERTEX_HALF;
+}
 static bool word_layout(unsigned layout)
 {
     return (layout & SGX535_VERTEX_WORD32) == SGX535_VERTEX_WORD32;
@@ -211,6 +215,13 @@ static struct sgx535_vertex_instruction unpack_element(unsigned layout, unsigned
     unsigned kind = unpack_kind(wide, layout & SGX535_VERTEX_SIGNED, layout & SGX535_VERTEX_RAW);
     unsigned lane = wide ? 2u * (c % 2u) : (layout & SGX535_VERTEX_BGRA) && c < 3u ? 2u - c : c;
     unsigned word = wide ? c / 2u : 0u;
+    if (half_layout(layout))
+        return (struct sgx535_vertex_instruction){
+            .opcode = SGX535_VERTEX_UNPACK_F16,
+            .output = -1,
+            .condition = (uint8_t)(c % 2u),
+            .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)(4u * input + word)}},
+        };
     if (fixed_layout(layout)) {
         kind = SGX535_VERTEX_S16_16;
         lane = 0;
@@ -1393,6 +1404,56 @@ static bool schedule_outputs(struct link_work *w, uint32_t count)
     return scheduled == count;
 }
 
+/* The N instructions of in, the first UNPACKS of them those of packed elements, with these anew ahead
+ * of each reader: no temporary holds a component between two of them. A component is one unpack or,
+ * for SNORM, three instructions that read each other. A branch to a reader goes to its unpacks.
+ * Returns the new count, more than SGX535_VERTEX_MAX_INSTRUCTIONS where they do not fit. */
+static uint32_t unpack_again(struct link_work *w, uint32_t n, uint32_t unpacks)
+{
+    uint32_t *at = w->map, *start = w->uses, count = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        struct sgx535_vertex_instruction x = w->in[i];
+        start[i] = count;
+        if (i < unpacks && x.output < 0)
+            continue;
+        for (unsigned j = 0; j < sources(x.opcode); j++) {
+            const struct sgx535_vertex_source *read = w->in[i].source;
+            const uint32_t value = read[j].index;
+            unsigned same = 0;
+            if (read[j].kind != SGX535_VERTEX_VALUE)
+                continue;
+            while (same < j &&
+                   (read[same].kind != SGX535_VERTEX_VALUE || read[same].index != value))
+                same++;
+            if (value >= unpacks || same < j) {
+                x.source[j].index = value >= unpacks ? (uint16_t)at[value] : x.source[same].index;
+                continue;
+            }
+            uint32_t from = value;
+            while (w->in[from].source[0].kind == SGX535_VERTEX_VALUE)
+                from--;
+            for (; from <= value; from++, count++) {
+                if (count >= SGX535_VERTEX_MAX_INSTRUCTIONS)
+                    return SGX535_VERTEX_MAX_INSTRUCTIONS + 1u;
+                w->work[count] = w->in[from];
+                if (w->in[from].source[0].kind == SGX535_VERTEX_VALUE)
+                    w->work[count].source[0].index = (uint16_t)(count - 1u);
+            }
+            x.source[j].index = (uint16_t)(count - 1u);
+        }
+        if (count >= SGX535_VERTEX_MAX_INSTRUCTIONS)
+            return SGX535_VERTEX_MAX_INSTRUCTIONS + 1u;
+        at[i] = count;
+        w->work[count++] = x;
+    }
+    for (uint32_t i = 0; i < count; i++)
+        if (w->work[i].opcode == SGX535_VERTEX_BR)
+            w->work[i].target =
+                (uint16_t)(w->work[i].target < n ? start[w->work[i].target] : count);
+    memcpy(w->in, w->work, count * sizeof(*w->in));
+    return count;
+}
+
 static enum sgx535_vertex_status encode_linked(struct link_work *w, uint32_t count,
                                                uint32_t outputs, bool forward, uint32_t temps,
                                                uint32_t scheduled_temps, uint32_t code_limit,
@@ -1478,8 +1539,9 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
              const uint8_t components[SGX535_VERTEX_INPUTS], const struct sgx535_vertex_tc *tc,
              uint32_t tc_count, uint8_t clip_planes, const struct sgx535_vertex_sampler *samplers,
              struct sgx535_vertex_code *out, bool forward, uint32_t temps, uint32_t scheduled_temps,
-             bool long_code)
+             enum sgx535_vertex_step step)
 {
+    const bool long_code = step >= SGX535_VERTEX_STEP_LONG;
     const uint32_t limit =
         long_code ? SGX535_VERTEX_MAX_INSTRUCTIONS : SGX535_VERTEX_USUAL_INSTRUCTIONS;
     struct sgx535_vertex_instruction *in = w->in, *work = w->work;
@@ -1515,9 +1577,9 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
         uint32_t f = components[i];
         bool sign = f & SGX535_VERTEX_SIGNED, raw = f & SGX535_VERTEX_RAW;
         if (!(f & 7u) || (f & 7u) > 4u || (!(f & SGX535_VERTEX_PACKED) && f > 4u) ||
-            ((f & SGX535_VERTEX_BGRA) && !fixed_layout(f) && !word_layout(f) &&
+            ((f & SGX535_VERTEX_BGRA) && !fixed_layout(f) && !half_layout(f) && !word_layout(f) &&
              (f & (SGX535_VERTEX_SHORT | SGX535_VERTEX_SIGNED | SGX535_VERTEX_RAW))) ||
-            (sign && !raw &&
+            (sign && !raw && !half_layout(f) &&
              (!p->snorm8 || p->snorm8 >= SGX535_VERTEX_CONSTANTS || !p->snorm16 ||
               p->snorm16 >= SGX535_VERTEX_CONSTANTS)))
             return SGX535_VERTEX_INVALID;
@@ -1531,7 +1593,7 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
                 bool wide = components[i] & SGX535_VERTEX_SHORT;
                 bool sign = components[i] & SGX535_VERTEX_SIGNED,
                      raw = components[i] & SGX535_VERTEX_RAW;
-                bool normalize_signed = sign && !raw;
+                bool normalize_signed = sign && !raw && !half_layout(components[i]);
                 if (k + (normalize_signed ? 3u : 1u) > limit)
                     return SGX535_VERTEX_RANGE;
                 work[k++] = unpack_element(components[i], i, c);
@@ -1657,6 +1719,7 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
         }
         n++;
     }
+    const uint32_t unpacks = k < total ? map[k] : n;
     for (uint32_t i = 0; i < n; i++)
         if (in[i].opcode == SGX535_VERTEX_BR)
             in[i].target = (uint16_t)(in[i].target < total ? map[in[i].target] : n);
@@ -1702,6 +1765,9 @@ link_program(struct link_work *w, const struct sgx535_vertex_nir_program *p,
             in[n++] = (struct sgx535_vertex_instruction){
                 .opcode = SGX535_VERTEX_MAX, .output = (int8_t)o, .source = {s, s}};
     }
+    if (step == SGX535_VERTEX_STEP_UNPACK &&
+        (n = unpack_again(w, n, unpacks)) > SGX535_VERTEX_MAX_INSTRUCTIONS)
+        return SGX535_VERTEX_RANGE;
     return encode_linked(w, n, outputs, forward, temps, scheduled_temps,
                          long_code ? SGX535_VERTEX_MAX_CODE : SGX535_VERTEX_USUAL_CODE, out);
 }
@@ -1714,10 +1780,10 @@ link_attempts(struct link_work *w, const struct sgx535_vertex_nir_program *p,
 {
     enum sgx535_vertex_status status =
         link_program(w, p, components, tc, tc_count, clip_planes, samplers, out, false,
-                     SGX535_VERTEX_USUAL_TEMPS, scheduled_temps, false);
+                     SGX535_VERTEX_USUAL_TEMPS, scheduled_temps, SGX535_VERTEX_STEP_ORDINARY);
     if (status == SGX535_VERTEX_RANGE)
         status = link_program(w, p, components, tc, tc_count, clip_planes, samplers, out, true,
-                              OBSERVED_TEMPS, scheduled_temps, false);
+                              OBSERVED_TEMPS, scheduled_temps, SGX535_VERTEX_STEP_ORDINARY);
     return status;
 }
 
@@ -1740,7 +1806,7 @@ static void link_shorter(struct link_work *w, const struct sgx535_vertex_nir_pro
     memset(w->unscheduled, 0, sizeof(w->unscheduled));
     if (code &&
         link_program(w, p, components, tc, tc_count, clip_planes, samplers, code, true, out->temps,
-                     out->temps, false) == SGX535_VERTEX_OK &&
+                     out->temps, SGX535_VERTEX_STEP_ORDINARY) == SGX535_VERTEX_OK &&
         code->instruction_count < out->instruction_count)
         memcpy(out, code, sgx535_vertex_code_bytes(code));
     free(code);
@@ -1763,7 +1829,7 @@ enum sgx535_vertex_status sgx535_vertex_nir_link_step(
         const uint32_t temps =
             step == SGX535_VERTEX_STEP_OWN_ORDER ? SGX535_VERTEX_USUAL_TEMPS : SGX535_VERTEX_TEMPS;
         status = link_program(w, p, components, tc, tc_count, clip_planes, samplers, out, true,
-                              temps, temps, step == SGX535_VERTEX_STEP_LONG);
+                              temps, temps, step);
         free(w);
         return status;
     }

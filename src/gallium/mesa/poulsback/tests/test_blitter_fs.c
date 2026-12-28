@@ -11270,7 +11270,7 @@ static void vertex_array_link(void)
     poulsback_vertex_shader_destroy(vs);
 
     /* the trees' program links for a layout of no texture coordinate; for one with, whose eight
-     * values held across the loop pass 48 temporaries in either form of a link, only by the last
+     * values held across the loop pass 48 temporaries in either form of a link, only by the third
      * step, and without held values only in its own order. The scratch program comes before both:
      * one layout takes the trees' words and the other the scratch ones, in either order of the
      * draws, each in a variant of its own, and the draw's IR follows the program (the constants of
@@ -11897,9 +11897,104 @@ static void vertex_later_steps(void)
     glsl_type_singleton_decref();
 }
 
+/* Sixteen vec4 attributes that the position and then TEX0 read. With UNIFORMS TEX0 adds so many
+ * dwords of them, and the position a texel of unit 1. */
+static struct poulsback_vertex_shader *unpack_shader(unsigned uniforms)
+{
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &vertex_options, "unpack");
+    nir_def *zero = nir_imm_int(&b, 0), *sum[2] = {NULL, NULL}, *first = NULL;
+    const char *refusal = NULL;
+    for (unsigned i = 0; i < 16u; i++) {
+        nir_def *a =
+            nir_load_input(&b, 4, 32, zero, .base = i, .dest_type = nir_type_float32,
+                           .io_semantics.location = i ? VERT_ATTRIB_GENERIC(i) : VERT_ATTRIB_POS);
+        first = i ? first : a;
+        sum[0] = i ? nir_fadd(&b, sum[0], a) : a;
+        sum[1] = i ? nir_fadd(&b, sum[1], nir_fmul(&b, a, a)) : nir_fmul(&b, a, a);
+    }
+    if (uniforms) {
+        nir_def *x = nir_channel(&b, sum[1], 0);
+        for (unsigned w = 0; w < uniforms; w++)
+            x = nir_fadd(&b, x,
+                         nir_load_uniform(&b, 1, 32, zero, .base = (int)w, .range = 1,
+                                          .dest_type = nir_type_float32));
+        sum[1] = nir_vector_insert_imm(&b, sum[1], x, 0);
+        sum[0] =
+            nir_fadd(&b, sum[0],
+                     &texture_lod(&b, 1, nir_channels(&b, first, 3), nir_imm_float(&b, 0.0f))->def);
+    }
+    for (unsigned k = 0; k < 2u; k++)
+        nir_store_output(&b, sum[k], zero, .write_mask = 0xf, .src_type = nir_type_float32,
+                         .io_semantics.location = k ? VARYING_SLOT_TEX0 : VARYING_SLOT_POS);
+    b.shader->info.io_lowered = true;
+    nir_shader_gather_info(b.shader, b.impl);
+    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+    ralloc_free(b.shader);
+    CHECK(vs && !refusal);
+    return vs;
+}
+/* Packed attributes read so take only the link's step that unpacks for each reader, for the plain
+ * layout. A layout with a bias, a scale or a coordinate of its own does not get that step, as its
+ * draw has the plain one. */
+static void vertex_unpack_step(void)
+{
+    static const struct sgx535_vertex_tc plain[2] = {{VARYING_SLOT_TEX0, 4, 0},
+                                                     {VARYING_SLOT_TEX0, 2, 0}},
+                                         twin[2] = {{VARYING_SLOT_TEX0, 4, 0},
+                                                    {VARYING_SLOT_TEX0 | SGX535_VERTEX_TWIN, 2, 0}};
+    struct poulsback_vertex_shader *vs = unpack_shader(0);
+    for (unsigned packed = 0; vs && packed < 2u; packed++) {
+        const struct poulsback_vertex_bias bias = {.word = {{0x3a000000u, 0x3a000000u}}},
+                                           scale = {.scale = {{0x3f000000u, 0x3f000000u}},
+                                                    .scaled = 1u};
+        uint8_t components[SGX535_VERTEX_INPUTS];
+        memset(components, packed ? 4 | SGX535_VERTEX_HALF : 4, sizeof(components));
+        CHECK(first_step(&vs->ir, components, plain, 2, NULL) ==
+              (packed ? SGX535_VERTEX_STEP_UNPACK : SGX535_VERTEX_STEP_ORDINARY));
+        CHECK(poulsback_vertex_shader_program_biased(vs, components, plain, 2, 0, NULL, NULL));
+        CHECK(!poulsback_vertex_shader_program_biased(vs, components, twin, 2, 0, NULL, NULL) ==
+              packed);
+        CHECK(!poulsback_vertex_shader_program_biased(vs, components, plain, 2, 0, NULL, &bias) ==
+              packed);
+        CHECK(!poulsback_vertex_shader_program_biased(vs, components, plain, 2, 0, NULL, &scale) ==
+              packed);
+        CHECK(poulsback_vertex_shader_program_biased(vs, components, plain, 2, 0, NULL, NULL));
+    }
+    poulsback_vertex_shader_destroy(vs);
+}
+
+/* The same beside an RGBA32F texture and as many uniforms as fit without it: the plain layout links
+ * with uniforms read from the draw's copy, packed attributes also then by the step that unpacks for
+ * each reader. A layout with coordinates of its own gets neither, as its draw has the plain one. */
+static void vertex_unpack_fetched(void)
+{
+    static const struct sgx535_vertex_tc plain[2] = {{VARYING_SLOT_TEX0, 4, 0},
+                                                     {VARYING_SLOT_TEX0, 2, 0}},
+                                         twin[2] = {{VARYING_SLOT_TEX0, 4, 0},
+                                                    {VARYING_SLOT_TEX0 | SGX535_VERTEX_TWIN, 2, 0}};
+    static struct poulsback_fragment_texture t[SGX535_VERTEX_SAMPLERS];
+    struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS];
+    struct poulsback_vertex_shader *vs = unpack_shader(118);
+    t[1].plane_bytes = 0x4000u;
+    t[1].form.result = SGX535_FS_RESULT_F32X4;
+    poulsback_vertex_forms(2u, t, forms);
+    CHECK(vs && !vs->ir.cb0_words);
+    for (unsigned packed = 0; vs && packed < 2u; packed++) {
+        uint8_t components[SGX535_VERTEX_INPUTS];
+        memset(components, packed ? 4 | SGX535_VERTEX_HALF : 4, sizeof(components));
+        CHECK(!poulsback_vertex_shader_program_biased(vs, components, twin, 2, 0, forms, NULL));
+        const struct poulsback_frame_gpu_program *got =
+            poulsback_vertex_shader_program_biased(vs, components, plain, 2, 0, forms, NULL);
+        CHECK(got && got->temps <= SGX535_VERTEX_TEMPS && program_ir(vs)->cb0_words);
+        CHECK(first_step(program_ir(vs), components, plain, 2, forms) ==
+              (packed ? SGX535_VERTEX_STEP_UNPACK : SGX535_VERTEX_STEP_ORDINARY));
+    }
+    poulsback_vertex_shader_destroy(vs);
+}
+
 /* The two ways a mat4 reaches scratch in a draw (vertex_array_link's cases on a vec4[4]): the
  * trees' program links for a layout of no texture coordinate and for one with, whose 24 held values
- * pass 48 temporaries, only by the last step, and the shader keeps a scratch program the textured
+ * pass 48 temporaries, only by the third step, and the shader keeps a scratch program the textured
  * layout takes; 3 more padding words and the trees pass the IR cap, so scratch is the shader's
  * program from the start. The words are the vec4[4]'s in both. Without held values the trees link
  * in their own order for the textured layout, which still takes scratch. */
@@ -13291,6 +13386,8 @@ int main(void)
     vertex_refused_beside(4);
     vertex_refused_beside(6);
     vertex_refused_beside(8);
+    vertex_unpack_step();
+    vertex_unpack_fetched();
     vertex_matrix_link();
     vertex_clip_link();
     vertex_output_limit();

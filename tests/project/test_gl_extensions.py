@@ -65,11 +65,11 @@ class GlExtensions(unittest.TestCase):
                 "reference": 65,
                 "mesa-always-on": 48,
                 "alias": 8,
-                "evidence": 12,
+                "evidence": 14,
                 "window-system": 1,
                 "robust-context": 3,
                 "egl-image": 2,
-                "hidden": 20,
+                "hidden": 18,
             },
         )
         self.assertLessEqual(set(POLICY["notes"]), set(names))

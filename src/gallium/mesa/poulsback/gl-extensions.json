@@ -34,7 +34,7 @@
   "ARB_get_program_binary": "mesa-always-on",
   "ARB_get_texture_sub_image": "mesa-always-on",
   "ARB_half_float_pixel": "reference",
-  "ARB_half_float_vertex": "hidden",
+  "ARB_half_float_vertex": "evidence",
   "ARB_internalformat_query": "hidden",
   "ARB_internalformat_query2": "hidden",
   "ARB_invalidate_subdata": "mesa-always-on",
@@ -156,7 +156,7 @@
   "NV_blend_square": "reference",
   "NV_copy_image": "hidden",
   "NV_fog_distance": "hidden",
-  "NV_half_float": "hidden",
+  "NV_half_float": "evidence",
   "NV_light_max_exponent": "mesa-always-on",
   "NV_packed_depth_stencil": "mesa-always-on",
   "NV_texgen_reflection": "reference",
@@ -176,7 +176,6 @@
   "ARB_explicit_attrib_location": "piglit: 2 crashed, 93 passed",
   "ARB_explicit_uniform_location": "piglit: 5 crashed, 2 passed",
   "ARB_framebuffer_object": "the mixed_framebuffer_sizes cap: colour and depth attachments of different sizes",
-  "ARB_half_float_vertex": "piglit: 2 failed",
   "ARB_internalformat_query": "piglit: 1 crashed",
   "ARB_internalformat_query2": "piglit: 3 crashed, 7 passed",
   "ARB_provoking_vertex": "piglit: 4 crashed, 2 passed",
@@ -190,6 +189,7 @@
   "EXT_vertex_array_bgra": "Mesa enables it for the B8G8R8A8_UNORM vertex buffer format; poulsback_vertex_element takes the format as one packed dword that the vertex program unpacks blue first",
   "KHR_robust_buffer_access_behavior": "shares ARB_robust_buffer_access_behavior's enable; on ES too",
   "KHR_robustness": "enabled with robust buffer access; its ES name EXT_robustness shares the enable, and an EGL robust ES context must have it (EGL 1.5)",
+  "NV_half_float": "shares ARB_half_float_vertex's enable; ES 2's OES_vertex_half_float too",
   "OES_EGL_image": "EGL dma-buf import of the window-system path (EGL on X11)"
  },
  "known_failures": {

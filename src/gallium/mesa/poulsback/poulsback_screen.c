@@ -119,7 +119,7 @@ static bool is_format_supported(struct pipe_screen *s, enum pipe_format format,
      * B8G8R8A8_SRGB instead (patches/s3tc-srgb-fallback.patch). */
     if (target != PIPE_BUFFER && util_format_is_s3tc(format) && util_format_is_srgb(format))
         return false;
-    /* Vertex buffers: st's u_vbuf converts half floats and doubles to F32. The packed 10-bit and
+    /* Vertex buffers: st's u_vbuf converts doubles to F32. The packed 10-bit and
      * 10F/11F/11F vertex formats have no path, so their extensions stay hidden. */
     if (target == PIPE_BUFFER)
         return !(bind & ~buffer) &&

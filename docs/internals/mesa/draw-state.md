@@ -124,12 +124,12 @@ Rasterizer flags:
 ### Vertex formats
 
 The program reads F32 and unpacks 8-, 16- and 32-bit UNORM, SNORM, SSCALED and
-USCALED elements, along with signed 16.16 FIXED elements. UNORM8 also supports
-BGRA.
+USCALED elements, half floats and signed 16.16 FIXED elements. UNORM8 also
+supports BGRA.
 
-Vertex buffers advertise only these formats. So st's u_vbuf converts half-float
-and double arrays to F32 (a [CPU route](index.md#cpu-routes)), and the packed
-10-bit and 10F/11F/11F vertex extensions are not exposed.
+Vertex buffers advertise only these formats. So st's u_vbuf converts double
+arrays to F32 (a [CPU route](index.md#cpu-routes)), and the packed 10-bit and
+10F/11F/11F vertex extensions are not exposed.
 
 Element limits:
 

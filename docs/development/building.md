@@ -1524,7 +1524,7 @@ draw with client vertex arrays Mesa scans the indices for the vertices they name
 read as `min_index` and `max_index`. Poulsback scans them itself, because Mesa passes a wrong range of
 `glDrawRangeElements` on in the same members, so it sets the capability and Mesa's scan is left out.
 Feedback and selection, which Mesa draws on the CPU, still scan. So does Mesa's `u_vbuf` for client
-arrays of a vertex format that the driver lacks (half-float, double): it converts the vertices of one
+arrays of a vertex format that the driver lacks (double): it converts the vertices of one
 sub-draw at a time and scans each for its range.
 
 `ff-program-draw-buffers.patch` (`src/mesa/main/state.c`). The generated fragment program depends on

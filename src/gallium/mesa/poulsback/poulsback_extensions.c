@@ -15,14 +15,14 @@
 static const char poulsback_hidden_gl_extensions[] =
     "-GL_ARB_draw_elements_base_vertex "
     "-GL_ARB_explicit_attrib_location -GL_ARB_explicit_uniform_location "
-    "-GL_ARB_half_float_vertex -GL_ARB_internalformat_query "
-    "-GL_ARB_internalformat_query2 -GL_ARB_provoking_vertex "
+    "-GL_ARB_internalformat_query -GL_ARB_internalformat_query2 "
+    "-GL_ARB_provoking_vertex "
     "-GL_ATI_fragment_shader "
     "-GL_ATI_texture_compression_3dc -GL_ATI_texture_env_combine3 "
     "-GL_EXT_gpu_program_parameters -GL_EXT_provoking_vertex "
     "-GL_EXT_shader_integer_mix -GL_EXT_texture_sRGB_decode "
     "-GL_MESA_pack_invert -GL_MESA_window_pos "
-    "-GL_NV_copy_image -GL_NV_fog_distance -GL_NV_half_float "
+    "-GL_NV_copy_image -GL_NV_fog_distance "
     "-GL_NV_texture_env_combine4";
 
 /* Mesa's client lists GLX_ARB_create_context_robustness only when the X server's GLX provider does
