@@ -557,7 +557,12 @@ enum {
     INTEGER_SPILL = 8192,
     /* Those of a few elements as selects at a pixel's index too: tried before INTEGER_SELECTS, so
      * that the larger ones beside them stay fetches. */
-    FEW_SELECTS = 16384
+    FEW_SELECTS = 16384,
+    /* A table that is in memory for a standing loop's counter alone stays a variable
+     * (move_arrays). */
+    COUNTED_TREES = 131072,
+    /* No lowering: first_form's word that its first form has such a table. */
+    COUNTED_TABLES = 262144
 };
 
 struct bounded_loop {
@@ -569,6 +574,7 @@ struct adapter {
     bool uniform_selects, integer_selects, few_selects, integer_spill;
     bool array_local; /* indexed arrays in scratch (arrays_to_local), not trees */
     bool array_local_all;
+    bool counted_trees;                /* COUNTED_TREES */
     uint32_t local_stride, local_mask; /* the scratch bytes an instance, the index mask */
     /* The block's last LOCAL_INDEX and its address (NULL: dword 0, for constant addresses), reused
      * by the accesses after it. */
@@ -1073,9 +1079,11 @@ static void indirect_arrays(const nir_shader *s, BITSET_WORD *indexed, BITSET_WO
 
 /* Moves to A's memory the constant arrays of S that keep an index that is no constant. optimize()
  * tells on a copy, as only it unrolls whole nests and folds their indices; an array it leaves no
- * such index stays a variable, whose elements are literals where S unrolls too (a nest over a large
- * table may not). The copy is not the program: an array's element counts as per-pixel there, which
- * flattens ifs that S keeps. False without memory. */
+ * such index stays a variable, whose elements are literals. But not where a loop that still stands
+ * in S counts the index: the trees of those reads would make the nest too large to unroll, while
+ * the reads of memory become literals once it has (memory_literal). from_nir compares that with
+ * the variable (COUNTED_TREES). The copy is not the program: an array's element counts as per-pixel
+ * there, which flattens ifs that S keeps. False without memory. */
 static bool move_arrays(nir_shader *s, struct adapter *a, bool preserve_loops)
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(s);
@@ -1088,21 +1096,24 @@ static bool move_arrays(nir_shader *s, struct adapter *a, bool preserve_loops)
     BITSET_WORD *indexed = calloc(4u * words, sizeof(*indexed));
     nir_shader *folded = indexed ? nir_shader_clone(NULL, s) : NULL;
     if (folded) {
+        BITSET_WORD *counted = indexed + 3u * words;
         unroll_one_body_loops(folded);
         optimize(folded, preserve_loops);
         indirect_arrays(folded, indexed, indexed + words);
-        indirect_arrays(s, indexed + 2u * words, indexed + 3u * words);
+        indirect_arrays(s, indexed + 2u * words, counted);
         /* Beside a loop a table read at a uniform index would be selects, whose index is a fold
          * candidate, so the fetch's is one too. Not where loops read one of the tables as well and
-         * all unroll on the copy: the index folded, that table would be a variable, which S reads
-         * there in trees. */
+         * all unroll on the copy: each value's variant would save little more than that fetch. */
         nir_foreach_block(block, impl) a->fold_tables |= enclosing_loop(&block->cf_node) != NULL;
         for (unsigned w = 0; w < words; w++)
-            if (indexed[w] & indexed[3u * words + w] & ~indexed[words + w])
+            if (indexed[w] & counted[w] & ~indexed[words + w])
                 a->fold_tables = false;
         /* One of two scalars is a compare and a select, fewer instructions than its fetch. */
         NIR_PASS(_, s, arrays_to_memory, a->out->memory, &a->out->memory_words,
                  SGX535_FS_MAX_MEMORY_WORDS, 3, indexed, false);
+        if (!a->counted_trees)
+            NIR_PASS(a->out->counted_tables, s, arrays_to_memory, a->out->memory,
+                     &a->out->memory_words, SGX535_FS_MAX_MEMORY_WORDS, 3, counted, false);
     }
     ralloc_free(folded);
     free(indexed);
@@ -1383,7 +1394,7 @@ struct source {
     bool again; /* one has */
     nir_shader *first;
     uint32_t *memory, memory_words; /* the memory is FIRST's */
-    bool fold_tables;
+    bool fold_tables, counted_tables;
 };
 
 /* A copy of SOURCE lowered up to its first optimize(), or NULL without memory. */
@@ -1470,10 +1481,11 @@ static nir_shader *begun_once(struct source *source, struct adapter *a, bool *pr
 {
     struct sgx535_fs_nir *out = a->out;
     const bool alike = !a->keep_loops && !a->outer_retry && !a->bounded_loops && !a->array_local &&
-                       !a->array_selects;
+                       !a->array_selects && !a->counted_trees;
     if (alike && source->first) {
         *preserve_loops = false;
         a->fold_tables = source->fold_tables;
+        out->counted_tables = source->counted_tables;
         out->memory_words = source->memory_words;
         memcpy(out->memory, source->memory, source->memory_words * sizeof(*out->memory));
         return nir_shader_clone(NULL, source->first);
@@ -1491,6 +1503,7 @@ static nir_shader *begun_once(struct source *source, struct adapter *a, bool *pr
             source->first = first;
             source->memory = memory;
             source->memory_words = out->memory_words;
+            source->counted_tables = out->counted_tables;
             source->fold_tables = a->fold_tables;
         } else {
             ralloc_free(first);
@@ -2748,6 +2761,7 @@ static enum sgx535_fs_status adapt(struct source *source, struct sgx535_fs_nir *
                         .integer_spill = selects & INTEGER_SPILL,
                         .array_local = selects & ARRAY_LOCAL,
                         .array_local_all = selects & ARRAY_LOCAL_ALL,
+                        .counted_trees = selects & COUNTED_TREES,
                         .outer_retry = selects & OUTER_GUARD,
                         .bounded_loops = selects & BOUNDED_LOOPS,
                         .keep_loops = selects & KEEP_LOOPS,
@@ -3129,29 +3143,31 @@ static void roomier(struct source *source, unsigned other, unsigned *selects, ui
 
 /* The program in the first form that adapts, *CHOSEN its lowerings; the selects of indexed uniforms
  * that a fetch cannot serve only where ARRAYS allows them, PIXEL_FETCH only where it does not,
- * OUTER_GUARD only with GUARD. SPILLED and RESERVED as in spill(). */
+ * OUTER_GUARD only with GUARD, COUNTED_TREES only where *CHOSEN has it before. SPILLED and RESERVED
+ * as in spill(). */
 static enum sgx535_fs_status first_form(struct source *source, bool arrays, bool guard,
                                         bool spilled, uint32_t reserved, unsigned *chosen,
                                         struct sgx535_fs_nir *out)
 {
     enum sgx535_fs_status status;
-    const unsigned first = arrays ? 0 : PIXEL_FETCH;
+    const unsigned first = (*chosen & COUNTED_TREES) | (arrays ? 0 : PIXEL_FETCH);
     unsigned selects = first;
     status = adapt(source, out, selects, UINT32_MAX);
+    const unsigned counted = out->counted_tables ? COUNTED_TABLES : 0;
     /* An indexed uniform the fetch cannot serve becomes selects over its array, the integer ones
      * first, and of these the short: the others keep their fetches beside them. */
     if (arrays && status == SGX535_FS_ERR_UNSUPPORTED &&
         !strncmp(out->reason, "indexed uniform", 15) &&
-        retry(source, FEW_SELECTS, RETRY_COMPILES, out, &status))
-        selects = FEW_SELECTS;
+        retry(source, first | FEW_SELECTS, RETRY_COMPILES, out, &status))
+        selects = first | FEW_SELECTS;
     if (arrays && status == SGX535_FS_ERR_UNSUPPORTED &&
         !strncmp(out->reason, "indexed uniform", 15) &&
-        retry(source, INTEGER_SELECTS, RETRY_COMPILES, out, &status))
-        selects = INTEGER_SELECTS;
+        retry(source, first | INTEGER_SELECTS, RETRY_COMPILES, out, &status))
+        selects = first | INTEGER_SELECTS;
     if (arrays && status == SGX535_FS_ERR_UNSUPPORTED &&
         !strncmp(out->reason, "indexed uniform", 15) &&
-        retry(source, UNIFORM_SELECTS, RETRY_COMPILES, out, &status))
-        selects = UNIFORM_SELECTS;
+        retry(source, first | UNIFORM_SELECTS, RETRY_COMPILES, out, &status))
+        selects = first | UNIFORM_SELECTS;
     /* Selects that do not fit either: the fetch runs in the invalid pixels too. */
     if (status == SGX535_FS_ERR_UNSUPPORTED && fetch_invalid_reason(out->reason) &&
         retry(source, first | FETCH_INVALID, RETRY_COMPILES, out, &status))
@@ -3187,7 +3203,7 @@ static enum sgx535_fs_status first_form(struct source *source, bool arrays, bool
                 status = spill(source, selects, spilled, reserved, out);
         }
     }
-    *chosen = selects;
+    *chosen = selects | counted;
     return status;
 }
 
@@ -3214,7 +3230,7 @@ static enum sgx535_fs_status fetch_choice(struct source *source, bool guard, uns
 {
     struct sgx535_fs_nir *fetched = malloc(sizeof(*fetched));
     for (unsigned spilled = 0; fetched && spilled < 2; spilled++) {
-        unsigned chosen;
+        unsigned chosen = *selects;
         if (spilled)
             status = first_form(source, true, guard, true, reserved, selects, out);
         const bool held = status == SGX535_FS_OK && compiles(out, spilled);
@@ -3234,15 +3250,17 @@ static enum sgx535_fs_status fetch_choice(struct source *source, bool guard, uns
     return status;
 }
 
-static enum sgx535_fs_status from_nir(const nir_shader *nir, bool guard, uint32_t reserved,
-                                      struct sgx535_fs_nir *out)
+/* The program in the form that its reads and loops ask for, under SELECTS: COUNTED_TREES or 0.
+ * COUNTED: whether its first or its last form has a table that COUNTED_TREES makes a variable. */
+static enum sgx535_fs_status best_form(const nir_shader *nir, bool guard, unsigned selects,
+                                       uint32_t reserved, bool *counted, struct sgx535_fs_nir *out)
 {
     enum sgx535_fs_status status;
-    unsigned selects;
     if (!nir || !out || nir->info.stage != MESA_SHADER_FRAGMENT)
         return SGX535_FS_ERR_ARGUMENT;
     struct source from = {.nir = nir}, *source = &from;
     status = first_form(source, true, guard, false, reserved, &selects, out);
+    *counted = selects & COUNTED_TABLES;
     if (selects & (UNIFORM_SELECTS | INTEGER_SELECTS | FEW_SELECTS) ||
         (status != SGX535_FS_OK &&
          (!strncmp(out->reason, "indexed uniform", 15) ||
@@ -3269,7 +3287,42 @@ static enum sgx535_fs_status from_nir(const nir_shader *nir, bool guard, uint32_
     out->folds_counts =
         selects & (PIXEL_FETCH | GUARDS_INTO_LOOPS) && per_pixel_flow(out) && !out->leaves_early;
     out->key.reserved = (uint8_t)MIN2(reserved, SGX535_FS_BODY_CONSTANTS);
+    *counted |= out->counted_tables;
     ralloc_free(from.first);
+    return status;
+}
+
+/* Whether every pixel runs the rounds that IR's price counts: each loop left has a static bound, and
+ * none is left, or passed by, by single pixels. */
+static bool rounds_known(const struct sgx535_fs_nir *ir)
+{
+    for (uint32_t i = 0; i < ir->count; i++)
+        if (ir->ir[i].op == SGX535_FS_LOOP && !ir->ir[i].index)
+            return false;
+    return !per_pixel_flow(ir);
+}
+
+/* A program with a table in memory for a standing loop's counter alone is made with that table a
+ * variable as well, which stays where it compiles and the other form is not known to run less
+ * (docs/internals/compiler/fragment.md#indexed-temporaries). */
+static enum sgx535_fs_status from_nir(const nir_shader *source, bool guard, uint32_t reserved,
+                                      struct sgx535_fs_nir *out)
+{
+    struct outcome trees, memory;
+    bool counted = false, none;
+    enum sgx535_fs_status status = best_form(source, guard, 0, reserved, &counted, out);
+    if (!counted)
+        return status;
+    struct sgx535_fs_nir *other = malloc(sizeof(*other));
+    if (other && best_form(source, guard, COUNTED_TREES, reserved, &none, other) == SGX535_FS_OK &&
+        trial(other, true, true, &trees) == SGX535_FS_OK &&
+        (status != SGX535_FS_OK || !rounds_known(out) || !rounds_known(other) ||
+         trial(out, true, true, &memory) != SGX535_FS_OK || trees.price < memory.price ||
+         (trees.price == memory.price && other->count <= out->count))) {
+        *out = *other;
+        status = SGX535_FS_OK;
+    }
+    free(other);
     return status;
 }
 enum sgx535_fs_status sgx535_fs_from_nir_reserved(const nir_shader *source, uint32_t reserved,

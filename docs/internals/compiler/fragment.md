@@ -346,9 +346,36 @@ pass: such an array keeps its trees. A loop whose exit reads such an array
 counts as per-pixel here. A copy of the program that is optimized, its loop
 nests unrolled whole, tells which arrays keep such an index
 (`move_arrays`). Every element read at an index that folds is a literal, also
-of an array in constant memory; a nest over a large table (25 floats) may
-stay a loop and keep the trees. Other indexed
-temporaries become if-else trees of direct accesses, which the screen's
+of an array in constant memory.
+
+An array that a loop's counter indexes goes to memory as well where the loop still
+stands at that point, as the outer loops of a nest do: only the innermost ones have
+unrolled. So does one read behind the loops at an index that they computed. A read of memory is one
+instruction for the unroller, a tree as many as the array has elements. So a nest over a table of 25
+vec4 unrolls and has the instructions of the sum written out by hand, and one that is too long to
+unroll fetches in each round.
+
+Only for a program with an array that moves for this reason alone, in the first form tried or in the
+one that `best_form` ends with, is the form with that array a variable made as well
+(`COUNTED_TREES`). `from_nir` takes that second form where it compiles, unless the one with the array
+in memory compiles too and has the lower [price](#unrolling-a-per-pixel-loop), or at the same price
+the shorter IR. Prices compare the forms only where every pixel runs the rounds they count. So the
+variable stays where a loop without a static bound is left in either form, or per-pixel flow is: how
+early pixels leave is not known, and a loop of trees that most leave at once runs less than all its
+rounds unrolled.
+
+How to check:
+
+- only the array in memory compiles: [fs-array-const-nest.frag](../../../tests/compiler/fs-array-const-nest.frag),
+  [fs-array-const-nest-long.frag](../../../tests/compiler/fs-array-const-nest-long.frag);
+- both do, and memory is taken: [fs-array-const-nest-memory.frag](../../../tests/compiler/fs-array-const-nest-memory.frag);
+- both do, and the variable is taken: [fs-array-const-nest-skip.frag](../../../tests/compiler/fs-array-const-nest-skip.frag) by its price,
+  [fs-array-const-nest-early.frag](../../../tests/compiler/fs-array-const-nest-early.frag) and
+  [fs-array-const-nest-leave.frag](../../../tests/compiler/fs-array-const-nest-leave.frag) for their per-pixel exits,
+  [fs-array-const-nest-selects.frag](../../../tests/compiler/fs-array-const-nest-selects.frag) and
+  [fs-array-const-nest-fetch.frag](../../../tests/compiler/fs-array-const-nest-fetch.frag) beside an indexed uniform.
+
+Other indexed temporaries become if-else trees of direct accesses, which the screen's
 `indirect_temp_addr` leaves to this front end.
 
 A program those trees exhaust (phis, instructions, or temporaries with its own key,
@@ -1614,9 +1641,9 @@ from constants, ints and bools alone, and
 - the fetch is from a constant table and the program had a loop when the table moved to memory, also
   if the loop unrolled after that (the adapter marks these fetches). No table's index counts so
   where one of the tables is also read at the counters of loops that unroll, and at no other index
-  that uniforms alone do not give: with the uniform index folded that table would stay a variable,
-  which those loops read in trees, many times the instructions of the fetches. (An index more than
-  eight operations from its uniforms is taken for one they do not give.)
+  that uniforms alone do not give: each value's variant would save little more than that fetch, for
+  a compile. (An index more than eight operations from its uniforms is taken for one they do not
+  give.)
 
 Most of these reads would be selects if they were not fetched, and a select's index is a candidate
 as well. The index of an array too large for selects is a candidate too, beside a derivative.
