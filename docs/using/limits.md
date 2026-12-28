@@ -605,7 +605,9 @@ than the driver can read with it:
 - of a mipmapped RGBA32F texture, but a cube map, such a minimum LOD where it leaves `GL_NEAREST`.
 
 Outside an `if` or a loop, a 2D `GL_RGBA8` texture with a side that is not a power of two is read in
-all of these with `GL_NEAREST_MIPMAP_LINEAR` or `GL_LINEAR_MIPMAP_LINEAR`. With equal filters the
+all of these with `GL_NEAREST_MIPMAP_LINEAR` or `GL_LINEAR_MIPMAP_LINEAR`. Inside one, and without a
+copy, it is read so only where it clamps to its edges and has a whole minimum LOD and a maximum LOD
+before the next level (3 and 3.5): from the level of the minimum LOD alone. With equal filters the
 fraction is dropped instead.
 
 With `GL_LINEAR` magnification beside `GL_NEAREST_MIPMAP_NEAREST` or `GL_NEAREST_MIPMAP_LINEAR`,

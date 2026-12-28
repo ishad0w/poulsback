@@ -28,7 +28,7 @@ test('poulsback-loader-refusal', poulsback_loader_test, suite : 'poulsback')
 # The rest build with Mesa's build-tests option (make test, make check, CI).
 if with_tests
   poulsback_private_mip_test = executable(
-    'poulsback-private-mip', 'test_private_mip.c',
+    'poulsback-private-mip', ['test_private_mip.c', 'sgx535_use_sim.c'],
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     link_with : [libpoulsback, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],

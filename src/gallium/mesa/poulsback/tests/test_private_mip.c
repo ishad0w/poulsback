@@ -17,6 +17,7 @@
 #include "test_code_write_model.h"
 #include "poulsback_context.h"
 #include "sgx535_texture_words.h"
+#include "sgx535_use_sim.h"
 #include "frontend/winsys_handle.h"
 #include "pipe/p_screen.h"
 #include "util/u_blitter.h"
@@ -2946,6 +2947,83 @@ static void capture_sampled(struct poulsback_context *c, struct pipe_resource *r
     CHECK(!try_sampled(c, r, ss, format, last, sample, shadow));
 }
 
+/* A texel of the 59x33 chain names its place and level. DATA: the view's first level, from which
+ * the words' LEVEL counts. */
+static uint32_t rows_texel(void *data, unsigned level, unsigned plane, const float c[3],
+                           unsigned dim)
+{
+    const unsigned at = *(const unsigned *)data + level;
+    const float w = (float)(59u >> at), h = (float)(33u >> at);
+    CHECK(!plane && dim == 2);
+    return at * 40u << 16 | (uint32_t)fminf(h - 1.0f, fmaxf(0.0f, floorf(c[1] * h))) * 6u << 8 |
+           (uint32_t)fminf(w - 1.0f, fmaxf(0.0f, floorf(c[0] * w))) * 4u;
+}
+
+/* The read of the captured T inside an if, run with the constants that a draw takes from T: one
+ * level, FIRST + LEVEL, LINEAR or its nearest texel. */
+static void held_read(const struct poulsback_fragment_texture *t, unsigned first, unsigned level,
+                      bool linear)
+{
+    static const float at[4][2] = {{.31f, .43f}, {.77f, .12f}, {.02f, .98f}, {.55f, .71f}};
+    static struct sgx535_fs_program p;
+    static struct sgx535_sim sim;
+    static uint32_t code[SGX535_FS_MAX_WORDS + 2u];
+    struct sgx535_fs_key key = {.varying = {{SGX535_FS_SMOOTH, 2, 0}}, .sampler = {t->form}};
+    struct sgx535_fs_instruction ir[14] = {
+        {.op = SGX535_FS_INPUT},
+        {.op = SGX535_FS_INPUT, .comp = 1},
+        {.op = SGX535_FS_UNIFORM},
+        {.op = SGX535_FS_IF, .src = {2}},
+        {.op = SGX535_FS_TEX, .dim = 2, .src = {0, 1}},
+        {.op = SGX535_FS_ENDIF},
+    };
+    for (uint8_t c = 0; c < 4; c++) {
+        ir[6 + c] = (struct sgx535_fs_instruction){.op = SGX535_FS_TEXC, .comp = c, .src = {4}};
+        ir[10 + c] = (struct sgx535_fs_instruction){
+            .op = SGX535_FS_OUTPUT, .index = c, .src = {(uint16_t)(6 + c)}};
+    }
+    CHECK(sgx535_fs_compile(ir, ARRAY_SIZE(ir), &key, &p) == SGX535_FS_OK);
+    CHECK(p.color_form == SGX535_FS_COLOR_FLOAT && p.iteration_count == 1);
+    memset(&sim, 0, sizeof(sim));
+    sim.sample = rows_texel, sim.sample_data = &first;
+    for (uint32_t c = 1; c < p.constant_count; c++) {
+        const struct sgx535_fs_constant *k = &p.constant[c];
+        if (k->kind == SGX535_FS_CONSTANT_LITERAL)
+            sim.sa[c] = k->value;
+        else if (k->kind == SGX535_FS_CONSTANT_UNIFORM)
+            sim.sa[c] = sgx535_sim_bits(1);
+        else
+            CHECK(poulsback_fragment_texture_constant(t, 1, k->kind, k->value, &sim.sa[c]));
+        /* the model knows a level by its number, not by its address */
+        if (k->kind == SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL)
+            sim.sa[c] = UINT32_C(0x7e000000) | (k->value >> 4 & 15u) << 4;
+    }
+    for (unsigned n = 0; n < 4; n++)
+        for (unsigned c = 0; c < 2; c++)
+            sim.pixel[n].pa[p.iteration[0].pa + c] = sgx535_sim_bits(at[n][c]);
+    /* (the end is the link's) */
+    memcpy(code, p.words, p.instruction_count * 8u);
+    code[p.instruction_count * 2u] = 0;
+    code[p.instruction_count * 2u + 1u] = UINT32_C(0xf8040140);
+    CHECK(sgx535_sim_run(&sim, code, p.instruction_count + 1u));
+    for (unsigned n = 0; n < 4; n++) {
+        const float w = (float)(59u >> (first + level)), h = (float)(33u >> (first + level)),
+                    x = at[n][0] * w - .5f, y = at[n][1] * h - .5f;
+        float want[3] = {0};
+        for (unsigned tap = 0; tap < 4; tap++) {
+            const float fx = x - floorf(x), fy = y - floorf(y),
+                        weight = (tap & 1u ? fx : 1 - fx) * (tap >> 1 ? fy : 1 - fy),
+                        c[3] = {(floorf(x) + (float)(tap & 1u) + .5f) / w,
+                                (floorf(y) + (float)(tap >> 1) + .5f) / h};
+            const uint32_t texel = rows_texel(&first, level, 0, linear ? c : at[n], 2);
+            for (unsigned ch = 0; ch < 3; ch++)
+                want[ch] += weight * (float)(texel >> (16 - 8 * ch) & 255u) / 255.0f;
+        }
+        for (unsigned ch = 0; ch < 3; ch++)
+            CHECK(fabsf(sgx535_sim_f32(sim.pixel[n].r[p.color[ch].number]) - want[ch]) < 1e-4f);
+    }
+}
+
 /* LOD clamps that leave one level of a chain in rows: USE's filter weighs with the size of the level
  * that the words name. Clamps that leave one of two filters: the words name it for both. */
 static void clamped_lod_reads(int fd)
@@ -3331,6 +3409,45 @@ static void clamped_lod_reads(int fd)
         CHECK(why || shadow == left[i].shadow);
         CHECK(!level || (t.width == 59u >> level && t.height == 33u >> level));
     }
+    /* A BGRA8 chain in rows without a copy names the level that clamps hold a read of two filters
+     * at, but for a part of the next, for the reads inside control flow. */
+    static const struct {
+        float min, max;
+        uint8_t held;
+        bool alike; /* the filters */
+        unsigned wrap;
+    } holds[] = {{3, 3.5f, 4, false, EDGE},     {1, 1.9f, 2, false, EDGE},
+                 {3, 3.5f, 0, true, EDGE},      {3, 4, 0, false, EDGE},
+                 {3.25f, 3.5f, 0, false, EDGE}, {3, 3.5f, 0, false, REPEAT},
+                 {3, 3.5f, 0, false, BORDER}};
+    for (unsigned k = 0; k < 4u * ARRAY_SIZE(holds); k++) {
+        const unsigned i = k / 4u;
+        const bool min = k & 1u, mag = min == holds[i].alike;
+        sampled_first = k >> 1 & 1u;
+        const struct pipe_sampler_state s = {
+            .wrap_s = holds[i].wrap,
+            .wrap_t = EDGE,
+            .wrap_r = EDGE,
+            .min_img_filter = min ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
+            .mag_img_filter = mag ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
+            .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
+            .lod_bias = -3,
+            .min_lod = holds[i].min,
+            .max_lod = holds[i].max};
+        capture_sampled(&c, bare[0], &s, bare[0]->format, 5, &t, &shadow);
+        CHECK(!shadow && t.form.stride_mip_linear && t.form.stride_spatial_linear == min);
+        CHECK(t.form.stride_held == holds[i].held && t.form.stride_held < t.form.stride_levels);
+        /* words and size of a level count from the view's first */
+        if (holds[i].held) {
+            const unsigned level = holds[i].held - 1u, w = 59u >> (level + sampled_first),
+                           h = 33u >> (level + sampled_first);
+            const float size[2] = {(float)w, (float)h};
+            CHECK((t.level_words[level][0][1] >> 12 & 0xfffu) == w - 1u);
+            CHECK(!memcmp(t.level_size[level], size, sizeof(size)));
+            held_read(&t, sampled_first, level, min);
+        }
+    }
+    sampled_first = 0;
     /* The clamps count from the view's first level: a MAX_LOD past its last one drops nothing, and
      * a chain in rows reads one level of it. */
     sampled_first = 1;

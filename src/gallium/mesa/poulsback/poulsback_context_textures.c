@@ -357,7 +357,7 @@ static bool stride_levels(uint64_t va, const struct sgx535_texture_layout *layou
     if (relative)
         level.lod_bias = 0.0f, level.min_lod = 0.0f;
     for (uint32_t k = first; k <= view->last_level; k++) {
-        if (t->form.stride_spatial_linear || t->vertex_levels) {
+        if (t->form.stride_spatial_linear || t->form.stride_held || t->vertex_levels) {
             const float sizes[] = {(float)MAX2(layout->logical_width >> k, 1u),
                                    (float)MAX2(layout->logical_height >> k, 1u)};
             memcpy(t->level_size[k - first], sizes, sizeof(sizes));
@@ -1024,6 +1024,12 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
             bilinear_form(sampler, t, true);
         view.last_level = b->last_level;
         lod_state(t, s, b->resource->screen);
+        /* Clamps that leave one of two filters, and one level but for a part of the next: a read
+         * inside control flow takes that level, where the others blend the part in. */
+        if (mixed_filters && wraps[0] == PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
+            wraps[1] == PIPE_TEX_WRAP_CLAMP_TO_EDGE && s->min_lod == floorf(s->min_lod) &&
+            s->max_lod < s->min_lod + 1.0f)
+            t->form.stride_held = (uint8_t)(s->min_lod + 1.0f);
     }
     /* A vertex view the unit would filter wrongly (sRGB while encoded, RGBA32F past one bilinear
      * level), or whose stride levels, or wrap in USE under these filters, no other form reads: USE

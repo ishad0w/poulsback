@@ -8332,6 +8332,82 @@ static void trilinear_level_reference(unsigned level, float u, float v, unsigned
     }
 }
 
+/* Inside control flow a colour chain is read at the level that the clamps hold it at, by its own
+ * words and size, whatever LOD the read has; the reads outside it blend as ever. */
+static void held_stride_level_in_flow(void)
+{
+    static const uint8_t modes[] = {SGX535_FS_TEX_IMPLICIT, SGX535_FS_TEX_BIAS, SGX535_FS_TEX_LOD};
+    static const float at[][2] = {{.31f, .43f}, {.77f, .12f}, {.02f, .98f}, {.5f, .5f}};
+    static struct sgx535_fs_program p;
+    static struct sgx535_sim sim;
+    static uint32_t code[SGX535_FS_MAX_WORDS + 2u];
+    struct builder *b = calloc(1, sizeof(*b));
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    for (unsigned k = 0; k < 2u * sizeof(modes) * 3u; k++) {
+        const unsigned level = 1u + k / 6u;
+        const bool linear = k & 1u;
+        struct sgx535_fs_key key = {.varying = {{SGX535_FS_SMOOTH, 2, 0}}};
+        key.sampler[0] = (struct sgx535_fs_sampler){.result = SGX535_FS_RESULT_U8X4,
+                                                    .linear = 1,
+                                                    .stride_levels = 5,
+                                                    .stride_mip_linear = 1,
+                                                    .stride_spatial_linear = linear,
+                                                    .stride_held = (uint8_t)(level + 1u)};
+        b->n = 0;
+        const uint16_t u = add(b, I(.op = SGX535_FS_INPUT)),
+                       v = add(b, I(.op = SGX535_FS_INPUT, .comp = 1)),
+                       q = add(b, I(.op = SGX535_FS_UNIFORM));
+        add(b, I(.op = SGX535_FS_IF, .src = {q}));
+        const uint16_t t =
+            add(b, I(.op = SGX535_FS_TEX, .dim = 2, .comp = modes[k / 2u % 3u], .src = {u, v, q}));
+        add(b, I(.op = SGX535_FS_ENDIF));
+        texel_outputs(b, t);
+        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &p) == SGX535_FS_OK);
+        memcpy(code, p.words, p.instruction_count * 8u);
+        code[p.instruction_count * 2u] = 0;
+        code[p.instruction_count * 2u + 1u] = 0xf8040140u;
+        memset(&sim, 0, sizeof(sim));
+        sim.sample = trilinear_chain_sample;
+        for (uint32_t c = 1; c < p.constant_count; c++) {
+            const struct sgx535_fs_constant *n = &p.constant[c];
+            const uint32_t of = n->value >> (n->kind == SGX535_FS_CONSTANT_LEVEL_SIZE ? 1 : 4);
+            CHECK(n->kind == SGX535_FS_CONSTANT_LITERAL || n->kind == SGX535_FS_CONSTANT_UNIFORM ||
+                  ((n->kind == SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL ||
+                    n->kind == SGX535_FS_CONSTANT_LEVEL_SIZE) &&
+                   (of & 15u) == level));
+            sim.sa[c] = n->kind == SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL
+                            ? 0x7e000000u | (of & 15u) << 4
+                        : n->kind == SGX535_FS_CONSTANT_LEVEL_SIZE
+                            ? sgx535_sim_bits((float)((n->value & 1u ? 17u : 33u) >> level))
+                        : n->kind == SGX535_FS_CONSTANT_UNIFORM ? sgx535_sim_bits(1)
+                                                                : n->value;
+        }
+        for (unsigned n = 0; n < 4; n++)
+            for (unsigned c = 0; c < 2; c++)
+                sim.pixel[n].pa[p.iteration[0].pa + c] = sgx535_sim_bits(at[n][c]);
+        CHECK(sgx535_sim_run(&sim, code, p.instruction_count + 1u));
+        for (unsigned n = 0; n < 4; n++) {
+            float want[4];
+            const float at3[3] = {at[n][0], at[n][1], 0};
+            const uint32_t texel = trilinear_chain_sample(NULL, level, 0, at3, 2);
+            trilinear_level_reference(level, at[n][0], at[n][1], SGX535_FS_WRAP_HW, want);
+            for (unsigned c = 0; c < 4; c++) {
+                static const uint8_t shift[4] = {16, 8, 0, 24};
+                const float near = (float)(texel >> shift[c] & 255u) / 255.0f;
+                CHECK(fabsf(body_channel(&p, &sim.pixel[n], c) - (linear ? want[c] : near)) <
+                      1e-4f);
+            }
+        }
+        /* no clamp holds one level: refused as before */
+        key.sampler[0].stride_held = 0;
+        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &p) == SGX535_FS_ERR_UNSUPPORTED &&
+              !strcmp(p.reason, "a stride chain read form"));
+    }
+    free(b);
+}
+
 static void stride_trilinear_in_use(void)
 {
     static const float lods[] = {-1, 0, .25f, 1.5f, 4.5f, 5, 7};
@@ -18293,6 +18369,7 @@ int main(int argc, char **argv)
     RUN(stride_linear_mip_in_use());
     RUN(container_in_use());
     RUN(gamma_beside_values());
+    RUN(held_stride_level_in_flow());
     RUN(stride_trilinear_in_use());
     RUN(dead_read_beside_chain());
     RUN(depth_contract_cases());

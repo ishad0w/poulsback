@@ -571,7 +571,10 @@ level, or one and a part of the next, which is dropped. Several whole levels are
 texture's image or words".
 
 USE blends the levels of a 2D BGRA8 chain in rows, not sRGB, under a LINEAR mip filter, so that
-one is read with every clamp, but not inside control flow (`chain_levels_texture`).
+one is read with every clamp. Inside control flow, where USE has no LOD, only one read of it has a
+form: under two filters and CLAMP_TO_EDGE on both axes, with a whole MIN_LOD and a MAX_LOD before the
+next level (3 and 3.5). It takes the MIN_LOD's level, without the part of the next
+(`held_level_texture`); every other one is refused as "a stride chain read form".
 
 #### Volumes and borders
 

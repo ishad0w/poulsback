@@ -1134,6 +1134,8 @@ A NIR/model comparison has host scope, separate from device execution or API con
 - a texture whose copy found no memory, read without it for the frame and asked for again in the
   next;
 - kept texture words that answer only for their own key;
+- the level of a chain in rows that the LOD clamps hold a read inside control flow at: the backend's
+  program for the captured form, run on the USE model with the constants of the capture;
 - an import with wider rows refused as a render target before a frame opens, and one over 2048 drawn
   through its stage;
 - a container held for every operation of a call;

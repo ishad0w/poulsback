@@ -2115,6 +2115,34 @@ static enum sgx535_fs_status mixed_filter_texture(struct emitter *e, uint32_t i,
     return filtered_texture(e, i, in, ok, near);
 }
 
+/* The level of a colour chain that the LOD clamps hold a read inside control flow at, through its
+ * own words. */
+static enum sgx535_fs_status held_level_texture(struct emitter *e, uint32_t i,
+                                                const struct sgx535_fs_instruction *in,
+                                                const struct sgx535_fs_sampler *s)
+{
+    const uint32_t level = s->stride_held - 1u;
+    const int words = word_triple(e, SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
+                                  (uint32_t)in->index << 8 | level << 4);
+    struct sgx535_use_operand sizes[2];
+    for (unsigned axis = 0; axis < 2; axis++) {
+        const int size = constant(e, SGX535_FS_CONSTANT_LEVEL_SIZE,
+                                  (uint32_t)in->index << 8 | level << 1 | axis);
+        if (words < 0 || size < 0)
+            return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
+        sizes[axis] = reg(SGX535_USE_SA, (uint32_t)size);
+    }
+    const uint8_t state = (uint8_t)words;
+    const int flag = s->stride_spatial_linear ? -1 : temp(e);
+    const struct sgx535_use_operand nearest = TEMP((uint32_t)flag);
+    if (!s->stride_spatial_linear && (flag < 0 || !copy(e, 0, nearest, ONE)))
+        return exhausted(e, i);
+    const enum sgx535_fs_status status = linear_texture(e, i, &state, -1, -1, SGX535_USE_SA, sizes,
+                                                        NULL, flag < 0 ? NULL : &nearest, NULL);
+    release_span(e, flag, 1);
+    return status;
+}
+
 /* A chain read that chooses one or two levels by LOD in USE. A depth chain's compare passes per tap
  * inside each level's read, and the levels blend the passes. */
 static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
@@ -2126,6 +2154,8 @@ static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
                compared = compares(in, s);
     const unsigned levels = color ? s->stride_levels : s->depth_levels,
                    wide = bordered(s) ? 6u : 4u, second = color && !spatial ? 4u : wide;
+    if (e->nest[i] && color && s->stride_held && in->dim == 2 && !in->imm && !s->compare)
+        return held_level_texture(e, i, in, s);
     if (in->dim != 2 || (in->imm && !s->compare) || (s->compare && color) || !s->linear ||
         e->nest[i] || levels < 2u || levels > SGX535_FS_MAX_STRIDE_LEVELS ||
         (color ? s->result != SGX535_FS_RESULT_U8X4
