@@ -29,3 +29,4 @@ linked-samplers.patch
 es-shadow-precision.patch
 integer-precision.patch
 lit-zero-power.patch
+es-half-float-vertex.patch

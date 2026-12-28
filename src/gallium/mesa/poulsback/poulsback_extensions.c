@@ -11,7 +11,8 @@
 
 /* gl-extensions.json says why; tests/test_extensions.c compares it with what a context lists. An
  * override cannot hide a name that Mesa enables for every driver; a name that shares its enable
- * with an advertised one is kept. */
+ * with an advertised one is kept. GL_OES_vertex_half_float, a name of OpenGL ES 2, has its own
+ * enable by es-half-float-vertex.patch, so GL_ARB_half_float_vertex and GL_NV_half_float stay. */
 static const char poulsback_hidden_gl_extensions[] =
     "-GL_ARB_draw_elements_base_vertex "
     "-GL_ARB_explicit_attrib_location -GL_ARB_explicit_uniform_location "
@@ -23,7 +24,8 @@ static const char poulsback_hidden_gl_extensions[] =
     "-GL_EXT_shader_integer_mix -GL_EXT_texture_sRGB_decode "
     "-GL_MESA_pack_invert -GL_MESA_window_pos "
     "-GL_NV_copy_image -GL_NV_fog_distance "
-    "-GL_NV_texture_env_combine4";
+    "-GL_NV_texture_env_combine4 "
+    "-GL_OES_vertex_half_float";
 
 /* Mesa's client lists GLX_ARB_create_context_robustness only when the X server's GLX provider does
  * too. It is added here, since the screen creates robust contexts (device_reset_status_query)

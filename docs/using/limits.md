@@ -24,6 +24,12 @@ through the fixed-function state tracker. OpenGL 3.0 and Vulkan are outside this
 See the [graphics admission guide](../internals/mesa/index.md#screen-admission) for compiler and draw
 limits.
 
+OpenGL ES 2.0 does not list `GL_OES_vertex_half_float`, though the driver draws from half-float
+vertices, as desktop OpenGL's `GL_ARB_half_float_vertex` says. GTK 4 draws its windows with OpenGL
+ES where the name is listed and on the processor where it is not, and its programs start sooner with
+their own drawing. The driconf option `mesa_extension_override` with the value
+`+GL_OES_vertex_half_float` lists it.
+
 Poulsback has not gone through the Khronos conformance process. The version numbers name the API
 level that Mesa exposes, not a certified implementation.
 

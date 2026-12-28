@@ -458,8 +458,12 @@ any user value.
 Some names stay visible regardless:
 
 - Names that Mesa enables for every driver cannot be hidden this way; they stay visible without
-  evidence (class `mesa-always-on`: the driver does not patch Mesa to hide extensions).
-- Names sharing an enable with an advertised one stay too.
+  evidence (class `mesa-always-on`: the driver does not patch Mesa to hide such a name).
+- Names sharing an enable with an advertised one stay too. GL_OES_vertex_half_float would be one; a
+  [Mesa patch](../../development/building.md#mesa) gives it an enable of its own. It works and is
+  hidden all the same (`es_hidden` in the file below), because GTK 4 draws with OpenGL ES 2 where it
+  is listed, and its programs start sooner with their own drawing. A user's
+  `+GL_OES_vertex_half_float` lists it. The `poulsback-half-floats` fixture checks both.
 - GL_EXT_EGL_image_storage (with GL_EXT_EGL_image_storage_compression, which shares its enable) is
   visible as the immutable form of the GL_OES_EGL_image import. For `GL_TEXTURE_2D`,
   `glEGLImageTargetTexStorageEXT` and `glEGLImageTargetTexture2DOES` make the same state-tracker

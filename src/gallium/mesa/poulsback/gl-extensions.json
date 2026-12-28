@@ -5,7 +5,7 @@
   "evidence": "extra name whose conformance tests pass, but for its known failures",
   "alias": "shares its enable with a reference or GL 2.1 name",
   "window-system": "needed by the EGL window-system path",
-  "mesa-always-on": "Mesa enables it for every driver; visible without evidence, since the driver does not patch Mesa to hide extensions",
+  "mesa-always-on": "Mesa enables it for every driver; visible without evidence, since the driver does not patch Mesa to hide such a name",
   "hidden": "no passing evidence; hidden",
   "robust-context": "enabled by the robust buffer access cap that EGL robust contexts need; visible on the driver's source proof of its bounds",
   "egl-image": "the immutable (TexStorage) form of the OES_EGL_image import through the same state-tracker call; visible on the source proof and the host import fixture"
@@ -189,8 +189,11 @@
   "EXT_vertex_array_bgra": "Mesa enables it for the B8G8R8A8_UNORM vertex buffer format; poulsback_vertex_element takes the format as one packed dword that the vertex program unpacks blue first",
   "KHR_robust_buffer_access_behavior": "shares ARB_robust_buffer_access_behavior's enable; on ES too",
   "KHR_robustness": "enabled with robust buffer access; its ES name EXT_robustness shares the enable, and an EGL robust ES context must have it (EGL 1.5)",
-  "NV_half_float": "shares ARB_half_float_vertex's enable; ES 2's OES_vertex_half_float too",
+  "NV_half_float": "shares ARB_half_float_vertex's enable; ES 2's OES_vertex_half_float has its own (es-half-float-vertex.patch) and is hidden, see es_hidden",
   "OES_EGL_image": "EGL dma-buf import of the window-system path (EGL on X11)"
+ },
+ "es_hidden": {
+  "OES_vertex_half_float": "it works; hidden because GTK 4 draws with OpenGL ES 2 where it is listed and on the processor where it is not, and its programs start sooner with their own drawing. A user's +GL_OES_vertex_half_float in mesa_extension_override lists it"
  },
  "known_failures": {
   "rule": "piglit tests of advertised names that failed. Under unnamed only the counts were kept, not the tests' names; the names there are all mesa-always-on.",
@@ -225,7 +228,7 @@
   "IMG_texture_compression_pvrtc": "not in Mesa"
  },
  "egl": {
-  "rule": "Mesa's EGL front end sets these names for every driver and offers no EGL extension override: EGL_EXT_config_select_group, EGL_KHR_cl_event2, EGL_KHR_context_flush_control and EGL_MESA_gl_interop on every display (egl_dri2.c), EGL_ANGLE_sync_control_rate and EGL_NOK_texture_from_pixmap on an X11 display (platform_x11.c; the latter outside swrast), EGL_EXT_explicit_device and EGL_EXT_platform_xcb as client extensions (eglglobals.c), so none can be hidden without patching Mesa. EGL_ANDROID_blob_cache (egl_dri2.c) comes with the screen's get_disk_shader_cache: hiding it would take the program cache away. Kept visible without evidence for the same reason as the GL mesa-always-on class: the driver's Mesa patches do not hide extensions. No driver code names them, and no conformance case reaches them. Host: poulsback-disk-cache runs Mesa's program cache through such functions.",
+  "rule": "Mesa's EGL front end sets these names for every driver and offers no EGL extension override: EGL_EXT_config_select_group, EGL_KHR_cl_event2, EGL_KHR_context_flush_control and EGL_MESA_gl_interop on every display (egl_dri2.c), EGL_ANGLE_sync_control_rate and EGL_NOK_texture_from_pixmap on an X11 display (platform_x11.c; the latter outside swrast), EGL_EXT_explicit_device and EGL_EXT_platform_xcb as client extensions (eglglobals.c), so none can be hidden without patching Mesa. EGL_ANDROID_blob_cache (egl_dri2.c) comes with the screen's get_disk_shader_cache: hiding it would take the program cache away. Kept visible without evidence for the same reason as the GL mesa-always-on class: the driver's Mesa patches do not hide such a name. No driver code names them, and no conformance case reaches them. Host: poulsback-disk-cache runs Mesa's program cache through such functions.",
   "class": "mesa-always-on",
   "names": [
    "EGL_ANDROID_blob_cache",

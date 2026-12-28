@@ -3,12 +3,14 @@
 
 /* Vertex arrays of GL_HALF_FLOAT through GL contexts of the locked Mesa on the product's screen,
  * over the capability table's kernel (test_captable_kernel.c), under the driver's own extension
- * override: OpenGL and OpenGL ES 2 contexts list the names, the driver takes every draw with the
- * layout that unpacks halves (tests/unit/test_sgx535_vertex.c runs its words), and what its
- * elements name for each corner has the value of the application's half floats. That is every
- * one of the 65536 (a NaN stays one), and one to four components at even and odd offsets and
- * strides, from a buffer and from the client's memory, without indices, with near ones and with
- * ones far apart. A function of GL_NV_half_float sets a current value.
+ * override. An OpenGL ES 2 context does not list GL_OES_vertex_half_float and refuses its type;
+ * with the user's own "+" for the name it lists and takes it. An OpenGL context lists its names,
+ * and there the driver takes every draw with the layout that unpacks halves
+ * (tests/unit/test_sgx535_vertex.c runs its words), and what its elements name for each corner has
+ * the value of the application's half floats. That is every one of the 65536 (a NaN stays one),
+ * and one to four components at even and odd offsets and strides, from a buffer and from the
+ * client's memory, without indices, with near ones and with ones far apart. A function of
+ * GL_NV_half_float sets a current value.
  *
  * usage: poulsback-half-floats */
 #include "test_captable.h"
@@ -23,6 +25,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -205,27 +209,71 @@ static bool lists(const char *name)
     return strstr((const char *)GL(GetString)(GL_EXTENSIONS), name) != NULL;
 }
 
+/* The driver's override into CACHE, with USER's value (or NULL) as a loader that has read the
+ * driconf files gives it. */
+static char *configured(driOptionCache *info, driOptionCache *cache, const char *user)
+{
+    const struct pipe_screen_config config = {.options = cache, .options_info = info};
+    *cache = (driOptionCache){0};
+    if (user) {
+        driParseConfigFiles(cache, info, &(driConfigFileParseParams){.driverName = "poulsback"});
+        for (unsigned i = 0; i < 1u << cache->tableSize; i++)
+            if (cache->info[i].name && !strcmp(cache->info[i].name, "mesa_extension_override")) {
+                free(cache->values[i]._string);
+                cache->values[i]._string = strdup(user);
+            }
+    }
+    CHECK(!poulsback_extensions_configure(&config));
+    return driQueryOptionstr(cache, "mesa_extension_override");
+}
+/* An OpenGL ES 2 context lists the name if LISTED, and takes its type only then. */
+static void es2(struct pipe_frontend_screen *frontend, char *override, bool listed)
+{
+    struct st_context *st = context(frontend, API_OPENGLES2, override);
+    CHECK(!strncmp((const char *)GL(GetString)(GL_VERSION), "OpenGL ES 2.0 ", 14));
+    CHECK(lists("GL_OES_vertex_half_float ") == listed);
+    CHECK(!lists("GL_ARB_half_float_vertex ") && !lists("GL_NV_half_float "));
+    GL(VertexAttribPointer)(1, 2, GL_HALF_FLOAT_OES, GL_FALSE, 0, NULL);
+    CHECK(GL(GetError)() == (listed ? GL_NO_ERROR : GL_INVALID_ENUM));
+    CHECK(GL(GetError)() == GL_NO_ERROR);
+    st_destroy_context(st);
+}
+
 int main(void)
 {
     static const driOptionDescription descriptions[] = {
         DRI_CONF_SECTION_MISCELLANEOUS DRI_CONF_MESA_EXTENSION_OVERRIDE() DRI_CONF_SECTION_END};
-    driOptionCache info, cache = {0};
-    const struct pipe_screen_config config = {.options = &cache, .options_info = &info};
+    static const char *const asked[] = {"+GL_OES_vertex_half_float",
+                                        "+GL_OES_vertex_half_float -GL_ARB_half_float_vertex"};
+    driOptionCache info, cache;
     driParseOptionInfo(&info, descriptions, ARRAY_SIZE(descriptions));
-    CHECK(!poulsback_extensions_configure(&config));
-    char *override = driQueryOptionstr(&cache, "mesa_extension_override");
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+    /* Mesa takes the override once a process: each of the user's in a child */
+    for (unsigned k = 0; k < ARRAY_SIZE(asked); k++) {
+        fflush(NULL);
+        const pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            struct pipe_frontend_screen frontend = {
+                .screen = poulsback_drm_screen_create(captable_device(), NULL)};
+            CHECK(frontend.screen);
+            es2(&frontend, configured(&info, &cache, asked[k]), true);
+            struct st_context *st = context(&frontend, API_OPENGL_COMPAT, NULL);
+            CHECK(lists("GL_ARB_half_float_vertex ") == !k && lists("GL_NV_half_float ") == !k);
+            st_destroy_context(st);
+            _exit(0);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+    char *override = configured(&info, &cache, NULL);
     struct pipe_frontend_screen frontend = {
         .screen = poulsback_drm_screen_create(captable_device(), NULL)};
     CHECK(frontend.screen);
 
-    struct st_context *st = context(&frontend, API_OPENGLES2, override);
-    CHECK(lists("GL_OES_vertex_half_float "));
-    GL(VertexAttribPointer)(1, 2, GL_HALF_FLOAT_OES, GL_FALSE, 0, NULL);
-    CHECK(GL(GetError)() == GL_NO_ERROR);
-    st_destroy_context(st);
+    es2(&frontend, override, false);
 
-    st = context(&frontend, API_OPENGL_COMPAT, override);
+    struct st_context *st = context(&frontend, API_OPENGL_COMPAT, override);
     CHECK(lists("GL_ARB_half_float_vertex ") && lists("GL_NV_half_float "));
     real_draw = st->pipe->draw_vbo;
     st->pipe->draw_vbo = spy_draw;
