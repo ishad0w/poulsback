@@ -255,6 +255,19 @@ static void explicit_level_constants(void)
         if (bound->texture_mask)
             CHECK(bound->texture[__builtin_ctz(bound->texture_mask)][0] == t.words[0]);
     }
+    /* a resampled copy's words hold seven eighths less than the sampler's bias, for the gradients
+     * alone: the read at a LOD takes them back, before the levels come off */
+    t.words[0] = 24u << 21 | 0x90u, t.lod_copy = 7;
+    for (unsigned rebase = 0; rebase < 4; rebase++) {
+        t.lod_rebase = (uint8_t)rebase;
+        const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &state, &why);
+        bool lowered = false;
+        CHECK(bound);
+        for (unsigned j = 0; j < bound->constant_count; j++)
+            lowered |= bound->constants[j] == ((31u - 8u * rebase) << 21 | 0x90u);
+        CHECK(lowered);
+    }
+    t.lod_copy = 0;
     /* a word that no draw of these states supplies, whatever the levels */
     t.lod_rebase = 0;
     t.form.result = SGX535_FS_RESULT_F16X4;
@@ -5550,6 +5563,169 @@ static void gradient_reads(void)
     }
 }
 
+static nir_tex_instr *texture_read(nir_builder *b, nir_texop op, enum glsl_sampler_dim dim,
+                                   unsigned unit, unsigned coord_components, nir_alu_type dest,
+                                   unsigned components, unsigned count, const nir_tex_src *srcs)
+{
+    nir_tex_instr *tex = nir_tex_instr_create(b->shader, count);
+    tex->op = op;
+    tex->sampler_dim = dim;
+    tex->coord_components = coord_components;
+    tex->dest_type = dest;
+    tex->texture_index = tex->sampler_index = unit;
+    for (unsigned k = 0; k < count; ++k)
+        tex->src[k] = srcs[k];
+    nir_def_init(&tex->instr, &tex->def, components, 32);
+    nir_builder_instr_insert(b, &tex->instr);
+    return tex;
+}
+/* The LOD of each pixel's read. */
+static uint32_t level_sample(void *data, unsigned sampler, unsigned plane, const float c[3],
+                             unsigned dim)
+{
+    struct sgx535_sim *sim = data;
+    (void)c;
+    CHECK(!sampler && !plane && dim >= 2 && sim->smp_lodm == 2);
+    sim->smp_grad[sim->smp_pixel] = sim->smp_lod;
+    return 0xff336699u;
+}
+/* GL's LOD (GL 4.6 8.14.1) of the gradients G at C, of a texture of SIZE texels: a cube's on the
+ * face of the direction's largest component, here the third. */
+static float gradient_lod(bool cube, const float size[3], const float c[3], float g[2][3])
+{
+    float rho = 0;
+    for (unsigned k = 0; k < 2; k++) {
+        float sum = 0;
+        for (unsigned a = 0; a < (cube ? 2u : 3u); a++) {
+            const float rate =
+                cube ? (g[k][a] * c[2] - c[a] * g[k][2]) / (c[2] * c[2]) / 2 : g[k][a];
+            sum += rate * rate * size[a] * size[a];
+        }
+        rho = fmaxf(rho, sqrtf(sum));
+    }
+    return log2f(rho);
+}
+/* The level that a program reads with gradients of its own, on the model: each kind of texture, plain
+ * and, but for a cube, divided by q, with the first and with the second gradient the longer one. A
+ * shadow read is run for its level alone, without the compare. A cube viewed from level 2 reads from
+ * its words' level 0 (POT_BASE): its level is GL's and 2 more. */
+static void gradient_levels(void)
+{
+    static const struct {
+        enum glsl_sampler_dim dim;
+        unsigned axes;
+        bool rectangle, shadow;
+        unsigned first;
+    } kinds[] = {
+        {GLSL_SAMPLER_DIM_1D, 1, false, false, 0},  {GLSL_SAMPLER_DIM_1D, 1, false, true, 0},
+        {GLSL_SAMPLER_DIM_2D, 2, false, false, 0},  {GLSL_SAMPLER_DIM_2D, 2, false, true, 0},
+        {GLSL_SAMPLER_DIM_2D, 2, true, false, 0},   {GLSL_SAMPLER_DIM_2D, 2, true, true, 0},
+        {GLSL_SAMPLER_DIM_3D, 3, false, false, 0},  {GLSL_SAMPLER_DIM_CUBE, 3, false, false, 0},
+        {GLSL_SAMPLER_DIM_CUBE, 3, false, false, 2}};
+    static const nir_shader_compiler_options options = {0};
+    static struct sgx535_fs_nir ir;
+    static struct sgx535_fs_program p;
+    static uint32_t code[2u * (SGX535_FS_MAX_WORDS / 2u + 1u)];
+    for (unsigned k = 0; k < 2u * ARRAY_SIZE(kinds); k++) {
+        const unsigned kind = k / 2u, axes = kinds[kind].axes, first = kinds[kind].first;
+        const bool cube = kinds[kind].dim == GLSL_SAMPLER_DIM_CUBE, project = k & 1u,
+                   rectangle = kinds[kind].rectangle;
+        if (project && cube) /* GLSL has no such read */
+            continue;
+        nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "levels");
+        nir_def *v = shape_input(&b, VARYING_SLOT_VAR0, 4), *q = nir_channel(&b, v, 3),
+                *x = shape_input(&b, VARYING_SLOT_VAR1, 3),
+                *y = shape_input(&b, VARYING_SLOT_VAR2, 3), *coord = nir_trim_vector(&b, v, axes);
+        if (rectangle) { /* as the state tracker has it */
+            nir_tex_instr *size = texture_read(
+                &b, nir_texop_txs, GLSL_SAMPLER_DIM_2D, 0, 0, nir_type_int32, 2, 1,
+                (nir_tex_src[]){nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0))});
+            coord = nir_fdiv(&b, coord, nir_i2f32(&b, &size->def));
+        }
+        nir_tex_src srcs[5] = {nir_tex_src_for_ssa(nir_tex_src_coord, coord),
+                               nir_tex_src_for_ssa(nir_tex_src_ddx, nir_trim_vector(&b, x, axes)),
+                               nir_tex_src_for_ssa(nir_tex_src_ddy, nir_trim_vector(&b, y, axes))};
+        unsigned count = 3;
+        if (project)
+            srcs[count++] = nir_tex_src_for_ssa(nir_tex_src_projector, q);
+        if (kinds[kind].shadow)
+            srcs[count++] = nir_tex_src_for_ssa(nir_tex_src_comparator, q);
+        nir_tex_instr *tex = texture_read(&b, nir_texop_txd, kinds[kind].dim, 0, axes,
+                                          nir_type_float32, 4, count, srcs);
+        tex->is_shadow = kinds[kind].shadow;
+        nir_store_output(&b, &tex->def, nir_imm_int(&b, 0), .write_mask = 15,
+                         .src_type = nir_type_float32,
+                         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+        b.shader->info.io_lowered = true;
+        nir_validate_shader(b.shader, "levels of gradients");
+        CHECK(sgx535_fs_from_nir(b.shader, &ir) == SGX535_FS_OK);
+        ralloc_free(b.shader);
+        /* a compare, whose taps are USE's, reads plain here: its level is the question */
+        for (uint32_t i = 0; i < ir.count; i++)
+            if (ir.ir[i].op == SGX535_FS_TEX) {
+                CHECK(ir.ir[i].comp == SGX535_FS_TEX_LOD && ir.ir[i].imm == kinds[kind].shadow);
+                ir.ir[i].imm = 0;
+            }
+        struct poulsback_fragment_texture t = {.words = {0x7e000000u, 0x7e000001u, 0x7e000002u},
+                                               .width = (cube ? 64u : 128u) >> first,
+                                               .height = axes == 1 ? 1u : 64u >> first,
+                                               .depth = axes == 3 && !cube ? 32u : 1u};
+        if (first) {
+            const float lod[4] = {0, 0, 1000, 3.875f};
+            t.width = t.height = 64u; /* the words' level 0 */
+            t.form.padded_cube = SGX535_FS_PADDED_POT_BASE;
+            t.form.padded_first = (uint8_t)first, t.form.padded_levels = 7;
+            memcpy(t.lod, lod, sizeof(lod));
+        }
+        ir.key.sampler[0] = t.form;
+        CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
+        memcpy(code, p.words, 8u * p.instruction_count);
+        code[2u * p.instruction_count] = 0;
+        code[2u * p.instruction_count + 1u] = 0xf8040140u;
+        for (unsigned longer = 0; longer < 2; longer++) {
+            static const float c[4] = {0.25f, -0.375f, 0.875f, 0.5f};
+            static const float g[2][3] = {{0.0625f, 0.03125f, 0.09375f}, {0.25f, -0.375f, 0.5f}};
+            const float texels[3] = {128, 64, 32},
+                        faces[3] = {(float)(64u >> first), (float)(64u >> first), 0},
+                        ones[3] = {1, 1, 1};
+            struct sgx535_sim sim = {.sample = level_sample};
+            float rates[2][3] = {{0}};
+            sim.sample_data = &sim;
+            for (unsigned a = 0; a < axes; a++)
+                rates[0][a] = g[!longer][a] * (rectangle ? 64.0f : 1.0f),
+                rates[1][a] = g[longer][a] * (rectangle ? 64.0f : 1.0f);
+            for (uint32_t n = 1; n < p.constant_count; n++)
+                if (p.constant[n].kind == SGX535_FS_CONSTANT_LITERAL)
+                    sim.sa[n] = p.constant[n].value;
+                else
+                    CHECK(poulsback_fragment_texture_constant(&t, 1, p.constant[n].kind,
+                                                              p.constant[n].value, &sim.sa[n]));
+            for (uint32_t n = 0; n < p.iteration_count; n++) {
+                const struct sgx535_fs_iteration *it = &p.iteration[n];
+                CHECK(it->varying < 3);
+                for (unsigned pixel = 0; pixel < 4; pixel++)
+                    for (unsigned a = 0; a < it->dwords; a++)
+                        sim.pixel[pixel].pa[it->pa + a] = sgx535_sim_bits(
+                            it->varying ? (a < 3 ? rates[it->varying - 1u][a] : 0) : c[a]);
+            }
+            const bool ran = sgx535_sim_run(&sim, code, p.instruction_count + 1u);
+            const float want = gradient_lod(cube,
+                                            rectangle ? ones
+                                            : cube    ? faces
+                                                      : texels,
+                                            c, rates) +
+                               (float)first;
+            if (!ran || fabsf(sim.smp_grad[0] - want) >= 1e-4f)
+                fprintf(stderr, "gradients of kind %u, divided %u, longer %u: %g for %g %s\n", kind,
+                        project, longer, (double)sim.smp_grad[0], (double)want,
+                        ran ? "" : sim.error);
+            CHECK(ran);
+            for (unsigned pixel = 0; pixel < 4; pixel++)
+                CHECK(fabsf(sim.smp_grad[pixel] - want) < 1e-4f);
+        }
+    }
+}
+
 /* tests/compiler/fs-loop-one-round.frag: the varying v.x gives a level, floor(2 v.x), and a loop runs
  * while its counter, from START in steps of STEP, equals the level; GUARD puts it under an if on
  * v.y. A form with START_VARIES or STEP_VARIES takes v.z for the constant. */
@@ -9682,7 +9858,7 @@ enum texture_form {
                         * a read of units 1 to 3 only */
     TEX_GRADIENTS,     /* txd of unit 0 at x, y: the gradients (0, w) and (w, 0) */
     TEX_CUBE_GRADIENTS, /* of the cube sampler at x, y, z: (w, 0, 0) and (0, 0, 4 w) */
-    TEX_RECT_GRADIENTS, /* of a 2D sampler whose coordinates are divided by its size: (z, w), 0 */
+    TEX_RECT_GRADIENTS, /* of a 2D sampler whose coordinates are divided by its size: (z, w), (8 w, w) */
     TEX_FORMS,
     TEX_FETCH = TEX_FORMS, /* the refused forms */
     TEX_SIZE,
@@ -9708,22 +9884,6 @@ static const char *const texture_refusals[TEX_ALL - TEX_FORMS] = {
     "vertex texture shadow of a cube or a volume",
     "vertex texture dimension",
 };
-static nir_tex_instr *texture_read(nir_builder *b, nir_texop op, enum glsl_sampler_dim dim,
-                                   unsigned unit, unsigned coord_components, nir_alu_type dest,
-                                   unsigned components, unsigned count, const nir_tex_src *srcs)
-{
-    nir_tex_instr *tex = nir_tex_instr_create(b->shader, count);
-    tex->op = op;
-    tex->sampler_dim = dim;
-    tex->coord_components = coord_components;
-    tex->dest_type = dest;
-    tex->texture_index = tex->sampler_index = unit;
-    for (unsigned k = 0; k < count; ++k)
-        tex->src[k] = srcs[k];
-    nir_def_init(&tex->instr, &tex->def, components, 32);
-    nir_builder_instr_insert(b, &tex->instr);
-    return tex;
-}
 /* A txl of UNIT on (COORD, LOD), a float vec4. */
 static nir_tex_instr *texture_lod(nir_builder *b, unsigned unit, nir_def *coord, nir_def *lod)
 {
@@ -9836,7 +9996,7 @@ static nir_shader *texture_shader(enum texture_form form)
                 (nir_tex_src[]){nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0))});
             at = nir_fdiv(&b, uv, nir_i2f32(&b, &tex->def));
             dx = nir_vec2(&b, z, w);
-            dy = nir_vec2(&b, zero, zero);
+            dy = nir_vec2(&b, nir_fmul_imm(&b, w, 8.0), w);
         }
         tex = texture_read(&b, nir_texop_txd, cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D, 0,
                            cube ? 3 : 2, f32, 4, 3,
@@ -10185,12 +10345,18 @@ static void vertex_texture(void)
             static const float size[3] = {64, 32, 1};
             const float want = form == TEX_GRADIENTS        ? 4.0f
                                : form == TEX_CUBE_GRADIENTS ? log2f(32.0f * hypotf(0.25f, 0.5f))
-                                                            : log2f(hypotf(1.0f, 0.25f));
+                                                            : log2f(hypotf(2.0f, 0.25f));
             float lod[2] = {99, 99}, position[4];
             struct vertex_run r = {
                 .attribute = {0.25f, 0.5f, 1.0f, 0.25f}, .size = size, .lod = &lod[0]};
             texture_reads(&p, 1, one_b, all);
             vertex_run(&p, &r, position, NULL);
+            if (form == TEX_RECT_GRADIENTS) { /* the first gradient the longer one */
+                float other = 99;
+                r.attribute[2] = 4.0f, r.lod = &other;
+                vertex_run(&p, &r, position, NULL);
+                CHECK(fabsf(other - log2f(hypotf(4.0f, 0.25f))) < 1e-5f);
+            }
             /* gradients of zero */
             r.attribute[2] = form == TEX_RECT_GRADIENTS ? 0.0f : 1.0f;
             r.attribute[3] = 0.0f, r.lod = &lod[1];
@@ -13893,6 +14059,7 @@ int main(void)
         bounded_loop_fragment(bounds[k % 3u], (enum behind_loop)(k / 3u));
     loop_reads();
     gradient_reads();
+    gradient_levels();
     one_round_loops();
     per_pixel_read_fragment();
     array_select_fragment();

@@ -1,8 +1,9 @@
 {
- "rule": "Advertise the reference list (EMGD 1.8 on the reference devices) minus the names under absent, plus names whose conformance tests pass; hide the rest where Mesa allows it (mesa_extension_override, poulsback_extensions.c).",
+ "rule": "Advertise the reference list (EMGD 1.8 on the reference devices) minus the names under absent, plus names whose conformance tests pass or, so far, whose host fixtures do (host-tested); hide the rest where Mesa allows it (mesa_extension_override, poulsback_extensions.c).",
  "classes": {
   "reference": "in the reference list",
   "evidence": "extra name whose conformance tests pass, but for its known failures",
+  "host-tested": "extra name visible on the driver's host fixtures; its conformance tests have not run on a device",
   "alias": "shares its enable with a reference or GL 2.1 name",
   "window-system": "needed by the EGL window-system path",
   "mesa-always-on": "Mesa enables it for every driver; visible without evidence, since the driver does not patch Mesa to hide such a name",
@@ -56,6 +57,7 @@
   "ARB_sampler_objects": "mesa-always-on",
   "ARB_separate_shader_objects": "mesa-always-on",
   "ARB_shader_objects": "reference",
+  "ARB_shader_texture_lod": "host-tested",
   "ARB_shading_language_100": "reference",
   "ARB_shading_language_include": "mesa-always-on",
   "ARB_shadow": "reference",
@@ -180,6 +182,7 @@
   "ARB_internalformat_query2": "piglit: 3 crashed, 7 passed",
   "ARB_provoking_vertex": "piglit: 4 crashed, 2 passed",
   "ARB_robust_buffer_access_behavior": "the robust_buffer_access_behavior cap, the promise EGL robust contexts need (egl_dri2.c)",
+  "ARB_shader_texture_lod": "the fragment_shader_texture_lod cap; poulsback-blitter-shaders runs in a fragment program a read with gradients of each kind of texture, all but the cube's also divided, the shadow ones for their level without the compare, and in a vertex program a 2D, a cube and a rectangle one; tests/compiler has GLSL forms",
   "ARB_texture_rg": "R8 and RG8 are render targets",
   "ARB_texture_swizzle": "the texture_swizzle cap: GL's texture swizzle is the view swizzle, applied per component in USE with the border colour",
   "ARB_vertex_array_bgra": "shares EXT_vertex_array_bgra's enable (extensions_table.h)",

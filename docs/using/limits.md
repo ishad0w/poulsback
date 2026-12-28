@@ -589,12 +589,14 @@ their sum is past 3.875. A cube map under `GL_NEAREST` and `GL_NEAREST_MIPMAP_NE
 level outside an `if` or a loop.
 
 The texture unit takes a minimum and a maximum LOD in whole levels only. On 1D and 2D colour textures
-the driver honours a fraction outside an `if` or a loop, with a LOD bias too, as far as the program
-fits: such a read costs about 20 instructions more than one without a fraction. A texture with a side
-that is not a power of two has it where it is read from its copy (above). In other reads the fraction
-can be dropped, and the level be up to one away from GL's:
+the driver honours a fraction outside an `if` or a loop, and inside one in a read whose shader names
+the level, or gradients of its own. It does so with a LOD bias too, as far as the program fits: a
+read costs about 20 instructions more than one without a fraction. A texture with a side that is not
+a power of two has it where it is read from its copy (above). In other reads the fraction can be
+dropped, and the level be up to one away from GL's:
 
-- of a texture that the program reads inside an `if` or a loop, in its reads outside it too;
+- of a texture that the program reads inside an `if` or a loop without naming the level or gradients,
+  or at all where it has a loop that each pixel leaves by itself, in its reads outside it too;
 - of half-float textures, cube maps and 3D textures;
 - under `GL_CLAMP_TO_BORDER`, but of a `GL_RGBA8` texture with a side that is not a power of two;
 - of `GL_NEAREST_MIPMAP_LINEAR` beside `GL_LINEAR` magnification, the maximum LOD's, and the minimum
@@ -611,6 +613,12 @@ on average and at most 158, a single pixel by up to 230; under `GL_CLAMP_TO_BORD
 and at most 57. A minimum LOD under `GL_NEAREST_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_NEAREST` starts
 at the level that OpenGL reads there. Only where the fraction is dropped do some reads from level 3
 on, or from a lower one with a negative LOD bias, start one level before it.
+
+A read whose fragment shader names the level, or gradients of its own, is refused under a minimum LOD
+from about 4 on, or a lower one with a negative LOD bias, that leaves more than one level: of
+half-float and 3D textures, under `GL_CLAMP_TO_BORDER`, in a program without room for the few
+instructions and constants that it takes elsewhere, and inside an `if` or a loop of a shader with a
+loop that each pixel leaves by itself.
 
 A read with different filters is refused where the LOD range leaves one of them and more of the levels
 than the driver can read with it:
@@ -670,9 +678,9 @@ How each kind is read:
 | sRGB 3D texture, a side not a power of two | Reads with any linear filter or a mipmap filter | `GL_NEAREST` for both filters |
 | Any other sRGB texture, read by a vertex program | Of a cube map or a 3D texture, reads with any linear filter; of a mipmapped 1D or 2D texture, more reads with `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR` than the program has room for; also what the rows below refuse | `GL_NEAREST` for both filters; of a 1D or 2D texture with one level also `GL_LINEAR` for both |
 | Depth | Reads with anisotropic filtering | Every filter and wrap mode, as far as the program fits (a read of a mipmapped texture takes up to 550 instructions) |
-| Cube map, power-of-two side | Reads from a base level above 0, or with a minimum LOD of 1 or more: with an explicit LOD; from a base level above 0 also under different filters, unless the minimum LOD is above 0.5; a vertex program's reads from a base level above 0 also under any linear filter | Every filter from base level 0 without such a minimum LOD; else equal filters, in a vertex program `GL_NEAREST` or `GL_NEAREST_MIPMAP_NEAREST` |
-| Cube map, other side | Reads with different filters, from a base level above 0, or with a mipmap filter other than `GL_NEAREST_MIPMAP_NEAREST` beside `GL_NEAREST`; a fragment program's with that one, too, with a LOD or bias argument | Equal filters; also `GL_NEAREST_MIPMAP_NEAREST` beside `GL_NEAREST` |
-| 3D, a side not a power of two | Reads with different filters or a mipmap filter, or with a LOD or bias argument | Equal filters |
+| Cube map, power-of-two side | Reads from a base level above 0 under different filters, unless the minimum LOD is above 0.5; a vertex program's reads from a base level above 0 also under any linear filter | Every filter from base level 0; else equal filters, in a vertex program `GL_NEAREST` or `GL_NEAREST_MIPMAP_NEAREST` |
+| Cube map, other side | Reads with different filters, from a base level above 0, or with a mipmap filter other than `GL_NEAREST_MIPMAP_NEAREST` beside `GL_NEAREST`; a fragment program's with that one, too, with a bias argument | Equal filters; also `GL_NEAREST_MIPMAP_NEAREST` beside `GL_NEAREST` |
+| 3D, a side not a power of two | Reads with different filters or a mipmap filter, or with a bias argument | Equal filters |
 | Mipmapped 1D or 2D, a side not a power of two | Reads with different filters or a mipmap filter | Equal filters |
 | One level, stored by rows | Nothing, but in the programs with per-pixel loops and `if`s above | Every filter and wrap mode |
 | Any other 1D, 2D or 3D texture | Reads of several levels under `GL_CLAMP_TO_BORDER`, or of one level above the first that the LOD range leaves, with a linear filter; of one level under it, in 3D also with different filters and in RGBA16F with any linear filter | Every filter with the other wrap modes; under `GL_CLAMP_TO_BORDER` one level (a texture without mipmaps, or `GL_TEXTURE_BASE_LEVEL` equal to `GL_TEXTURE_MAX_LEVEL`): every filter in 1D and 2D, equal filters in 3D (RGBA16F: `GL_NEAREST`) |

@@ -124,6 +124,9 @@ struct poulsback_fragment_texture {
     uint32_t lod_words[3];
     /* the whole levels by which MIN_LOD moved the words (sgx535_texture_rebase) */
     uint8_t lod_rebase;
+    /* the eighths by which the words' bias is less than the sampler's, as a resampled copy's levels
+     * are larger than the texture's: right for gradients, not for a read at a LOD */
+    uint8_t lod_copy;
     uint8_t rows_bias;    /* the eighths that sgx535_texture_rows_bias took off their LOD bias */
     uint32_t plane_bytes; /* a float texture's step from plane to plane, else 0 */
     uint32_t border[4];   /* the border colour per GL component, F32 */

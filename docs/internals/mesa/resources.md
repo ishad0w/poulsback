@@ -638,9 +638,9 @@ NEAREST_MIPMAP_NEAREST is read at a LOD that USE computes ([its
 level](../compiler/fragment.md#the-level-of-a-power-of-two-cube)). With the texture unit's own LOD,
 rows on a face edge read a neighbouring level's colour, and so they do in the reads that keep it:
 those inside control flow, and those under a linear image or mipmap filter, the usual ones of a sky
-or a reflection, where USE's LOD would cost 39 instructions a pixel. In these, and in a read with a
-LOD of its own, which otherwise takes that LOD, the fraction of a minimum LOD between 0 and 1 has no
-effect either.
+or a reflection, where USE's LOD would cost 39 instructions a pixel. In these the fraction of a
+minimum LOD between 0 and 1 has no effect either. A read with a LOD of its own takes that LOD, raised
+to the minimum where the chain is read under nearest filters and NEAREST_MIPMAP_NEAREST.
 
 A view from a level above 0, and a minimum LOD of 1 or more, have a form of their own (`POT_BASE`)
 under any filters whose minification and magnification agree. A vertex program's read has it under
@@ -659,7 +659,7 @@ stays false: the unit's texels at a cube's corners are not known.
 #### NPOT volumes
 
 A single-plane, uncompressed NPOT volume is padded independently per axis.
-USE wraps and maps logical coordinates into the stored volume for implicit reads.
+USE wraps and maps logical coordinates into the stored volume for reads without a shader bias.
 
 | Sampler state | Read |
 | --- | --- |
@@ -671,10 +671,9 @@ A draw of the mip-filtered form is charged to the job's sum. A large one goes in
 band is still estimated past a draw's budget is refused by name
 ([its charge](../compiler/index.md#mip-filtered-padded-volume-reads)).
 
-sRGB NPOT volume reads take equal nearest filters without a mip filter only. Explicit-LOD ones of
-any format are refused in a fragment program (a
-[vertex program's](#vertex-texture-reads) are made); compressed and multiplane
-NPOT volumes are not allocated.
+sRGB NPOT volume reads take equal nearest filters without a mip filter only. An explicit LOD takes
+the place of GL's lambda in each of these reads (a [vertex program's](#vertex-texture-reads) have
+forms of their own); compressed and multiplane NPOT volumes are not allocated.
 
 A single-level whole-volume 3D sampler view accepts either layer spelling, `0..0` or
 `0..depth(level)-1`, with identical native words. Sliced views and a nonzero layer
@@ -748,7 +747,8 @@ copy of the texture, which the texture unit reads with its own mip levels:
   corner of a power-of-two level;
 - under a linear image filter, the resampled POT shadow; also where the
   [LOD clamps leave the nearest](../compiler/fragment.md#lod-and-level-selection) of two filters,
-  under other wraps than GL_CLAMP.
+  under other wraps than GL_CLAMP. The unit's LOD is higher on its larger levels, by up to 1: the
+  words' bias takes that back in eighths, but for a read at a LOD of the program's own.
 
 An sRGB chain whose LOD clamps leave one level under NEAREST_MIPMAP_NEAREST or
 LINEAR_MIPMAP_NEAREST (a MIN_LOD and a MAX_LOD of 1.5) makes no copy: that level is read from its

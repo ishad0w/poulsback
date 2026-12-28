@@ -1943,10 +1943,19 @@ a fraction in USE (`fractional_lod_clamp`) where it matters:
 
 The chain then has second words, of the whole view, without a bias. A read outside control flow
 computes lambda from the texture's own size, adds the shader's bias and the sampler's within the
-limit of their sum, clamps, and samples at that explicit LOD. That is 18 instructions more than the
-unit's own implicit read of a coordinate made in USE and 20 more than one of an iterated coordinate,
-5 more with a sampler bias or one of the read. A read at an explicit LOD takes 3 more, 8 with a
-sampler bias, and 2 more again where its coordinate is made in USE.
+limit of their sum, clamps, and samples at that explicit LOD. One at a LOD of its own does so from
+that LOD, inside uniform control flow too. That is 18 instructions more than the unit's own implicit
+read of a coordinate made in USE and 20 more than one of an iterated coordinate, 5 more with a
+sampler bias or one of the read. A read at an explicit LOD takes 3 more, 8 with a sampler bias, and
+2 more again where its coordinate is made in USE.
+
+Where the first words only lack the bias that a read at a LOD of its own needs (a MIN_LOD that starts
+them at level 4 or above without a sampler bias, at a lower one with a negative one, with more than
+one level left), the second words serve such reads alone, inside uniform control flow too. Every
+other read of the sampler stays the unit's, with the words, the level and the length that it has in
+a program without them (`fractional_lod_clamp` 3, and 4 with a sampler bias). Under
+`NEAREST_MIPMAP_*` a clamp at a half (3.5) is given to USE 1/64 lower: the unit
+[rounds a half up](../../hardware/shaders.md#a-lod-of-a-half), where GL takes the lower level.
 
 The first words stay for the reads that have no such form:
 
@@ -1967,7 +1976,10 @@ They start at a whole level (`words_min_lod`):
   MIN_LOD's whole part counts where the level above it would leave a read with a
   LOD of its own without a bias in the words (3.75: level 3 without a sampler
   bias), and on a cube, whose words name level 0 and whose fraction USE has
-  ([`padded_min`](#the-level-of-a-power-of-two-cube)).
+  ([`padded_min`](#the-level-of-a-power-of-two-cube)). A resampled copy's words
+  hold two such biases, the sampler's and the one with the copy's part: they
+  start lower only where neither has room (33 x 33 texels start at level 4 for
+  3.75, and at 3 for 2.75).
 - Under linear mip filtering, where GL blends two levels, it is MIN_LOD's whole
   part.
 - Where MIN_LOD lies between 0.5 and 1 and nothing in the words holds it, a LINEAR
@@ -2110,20 +2122,29 @@ Clamps that leave one level of a chain in rows make a read of one level: the
 words and the `TEXSIZE` constants that USE filters with name that level.
 
 GLSL 1.20 fragment programs name a LOD only through `GL_ARB_shader_texture_lod` (the screen's
-`fragment_shader_texture_lod` cap). It is not offered yet;
-`MESA_EXTENSION_OVERRIDE=+GL_ARB_shader_texture_lod` turns it on for a test. Its reads with
-gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
+`fragment_shader_texture_lod` cap; Mesa has no form of it for OpenGL ES). A program can ask for the
+extension and has another way without it, so an explicit read should draw wherever its implicit one
+does. It is refused by name where the words lack its bias, as above, and the sampler has no second
+words: under CLAMP_TO_BORDER, for RGBA16F and for a volume, in a program without room for them, and
+inside control flow of a program with per-pixel flow.
+
+Its reads with gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
 `nir_lower_tex` makes of the gradients and the texture's size, raised to −30 where it is less:
 gradients of zero would make it minus infinity. That costs one instruction for each read, and none
-where the gradients are the constant zero. The state tracker divides a rectangle texture's
-coordinates by its size, but not its gradients: their LOD is made without the size
-(`sgx535_nir_gradient_level`).
+where the gradients are the constant zero. The size is that of the view's first level (`TEXSIZE`),
+also where the words name a cube's chain from level 0 (`POT_BASE`). The state tracker divides a
+rectangle texture's coordinates by its size, but not its gradients: their LOD is made without the
+size (`sgx535_nir_gradient_level`).
 
-An explicit LOD still takes object/unit bias. GL 2.1 magnification uses
-only the base level, with its 0.5 crossover for mag LINEAR and either
-`NEAREST_MIPMAP_*` min filter. Nearest mip selection keeps the lower
-level at an exact half-level tie; linear mip selection blends two reads
-by the fractional lambda.
+An explicit LOD still takes object/unit bias, but not the part of the words' bias that makes up for
+the larger levels of a
+[resampled copy](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter): only
+gradients see those (`lod_copy`). GL 2.1 magnification uses only the base level, with its 0.5
+crossover for mag LINEAR and either `NEAREST_MIPMAP_*` min filter. Nearest mip selection in USE keeps
+the lower level at an exact half-level tie; where the unit chooses the level, a LOD of exactly
+k + 1/2 that a program names reads
+[one level higher](../../hardware/shaders.md#a-lod-of-a-half) than OpenGL says. Linear mip selection
+blends two reads by the fractional lambda.
 
 A shadow compare (GL table 3.27) on a chain passes per tap inside each level's
 read as the bilinear shadow read above (a nearest filter weights one tap), and a

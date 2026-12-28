@@ -70,6 +70,7 @@ class GlExtensions(unittest.TestCase):
                 "mesa-always-on": 48,
                 "alias": 8,
                 "evidence": 14,
+                "host-tested": 1,
                 "window-system": 1,
                 "robust-context": 3,
                 "egl-image": 2,

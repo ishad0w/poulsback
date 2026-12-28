@@ -485,6 +485,11 @@ row minus one; the ten bits reach 2048 pixels. The driver writes the MONO forms 
 rows. RGB565, RGBA4 and RGB5_A1 target images confirmed those three
 conversions on Poulsbo.
 
+## A LOD of a half
+
+Under a nearest mipmap filter the texture unit of a GMA 500 rounds a LOD of exactly k + 1/2, given
+with the read, up to level k + 1, where OpenGL takes level k.
+
 ## Linear sampling precision
 
 This section records the measured sub-texel error of LINEAR filtering

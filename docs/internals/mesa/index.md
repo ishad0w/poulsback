@@ -466,6 +466,8 @@ Some names stay visible regardless:
   hidden all the same (`es_hidden` in the file below), because GTK 4 draws with OpenGL ES 2 where it
   is listed, and its programs start sooner with their own drawing. A user's
   `+GL_OES_vertex_half_float` lists it. The `poulsback-half-floats` fixture checks both.
+- GL_ARB_shader_texture_lod is visible on the host fixtures that draw its functions (class
+  `host-tested`): its conformance tests have not run on a device.
 - GL_EXT_EGL_image_storage (with GL_EXT_EGL_image_storage_compression, which shares its enable) is
   visible as the immutable form of the GL_OES_EGL_image import. For `GL_TEXTURE_2D`,
   `glEGLImageTargetTexStorageEXT` and `glEGLImageTargetTexture2DOES` make the same state-tracker

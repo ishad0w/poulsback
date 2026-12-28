@@ -215,6 +215,7 @@ static void init_caps(struct pipe_screen *screen)
     c->packed_uniforms = true;
     /* ES2 gets them as OES_standard_derivatives (docs/internals/compiler/fragment.md) */
     c->fragment_shader_derivatives = true;
+    c->fragment_shader_texture_lod = true; /* GL_ARB_shader_texture_lod, desktop GL only */
     /* Read-only arrays stay in the shader: the fragment backend reads them from memory, not from
      * the bounded uniform space (docs/internals/compiler/index.md). */
     c->prefer_imm_arrays_as_constbuf = false;

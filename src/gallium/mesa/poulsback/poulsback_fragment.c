@@ -1195,6 +1195,13 @@ static bool explicit_word0(const struct sgx535_fs_constant *k)
             k->kind == SGX535_FS_CONSTANT_TEXTURE_DECODE) &&
            (k->value & SGX535_FS_TEXTURE_EXPLICIT) && !(k->value & 3u);
 }
+/* T's *WORD0 for a read at a LOD of its own, which no gradient on a copy's texels or on a texture in
+ * rows made larger and no MIN_LOD's level smaller. False: the field has no such bias. */
+static bool own_lod_word0(uint32_t *word0, const struct poulsback_fragment_texture *t)
+{
+    return sgx535_texture_word0_explicit(word0, t->lod_rebase,
+                                         (uint32_t)t->lod_copy + t->rows_bias);
+}
 
 /* constant() for every kind but a uniform's own word. */
 static bool other_constant(const struct sgx535_fs_constant *k,
@@ -1296,8 +1303,7 @@ static bool other_constant(const struct sgx535_fs_constant *k,
             if (t->form.decode != SGX535_FS_DECODE_DEPENDENT || t->form.decode_linear)
                 *word &= ~(UINT32_C(0xf) << 10);
         }
-        return !explicit_word0(k) ||
-               sgx535_texture_word0_explicit(word, t->lod_rebase, t->rows_bias);
+        return !explicit_word0(k) || own_lod_word0(word, t);
     case SGX535_FS_CONSTANT_TEXTURE_LEVEL0:
         t = s->texture[k->value >> 4 & 15u];
         if (!t || (k->value & 3u) > 2u)
@@ -1350,8 +1356,7 @@ static bool other_constant(const struct sgx535_fs_constant *k,
         /* a plane's words: the first's, its address PLANE steps on */
         *word = t->words[k->value & 3u] +
                 ((k->value & 3u) == 2u ? (k->value >> 2 & 3u) * t->plane_bytes : 0u);
-        return !explicit_word0(k) ||
-               sgx535_texture_word0_explicit(word, t->lod_rebase, t->rows_bias);
+        return !explicit_word0(k) || own_lod_word0(word, t);
     case SGX535_FS_CONSTANT_VOLUME_SCALE: {
         t = s->texture[k->value >> 4 & 15u];
         const unsigned axis = k->value >> 2 & 3u, part = k->value & 3u;
@@ -1390,8 +1395,12 @@ static bool other_constant(const struct sgx535_fs_constant *k,
         t = s->texture[k->value >> 2 & 15u];
         if (!t)
             return false;
-        *word = bits((k->value & 3u) == 0   ? (float)t->width
-                     : (k->value & 3u) == 1 ? (float)t->height
+        /* A LOD made of the program's own gradients counts from the view's first level, also where
+         * the words name the chain from level 0; cube_lambda() has that one's size (3). */
+        const unsigned from =
+            t->form.padded_cube == SGX535_FS_PADDED_POT_BASE ? t->form.padded_first : 0u;
+        *word = bits((k->value & 3u) == 0   ? (float)(t->width >> from)
+                     : (k->value & 3u) == 1 ? (float)(t->height >> from)
                      : (k->value & 3u) == 2 ? (float)MAX2(t->depth, 1u)
                                             : log2f((float)t->width) - 1.0f);
         return true;

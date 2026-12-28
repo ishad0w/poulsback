@@ -141,7 +141,7 @@ ledger cap prefer_compute_for_multimedia false
 ledger cap fragment_shader_interlock false
 ledger cap fbfetch_coherent false
 ledger cap atomic_float_minmax false
-ledger cap fragment_shader_texture_lod false
+ledger cap fragment_shader_texture_lod true
 ledger cap fragment_shader_derivatives true
 ledger cap fragment_shader_depth true
 ledger cap texture_shadow_lod false

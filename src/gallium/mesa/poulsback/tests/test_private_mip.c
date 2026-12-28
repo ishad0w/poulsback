@@ -1780,6 +1780,16 @@ static void view_forms(int fd)
                           (sample.words[1] & 0xffffu) == 5u &&
                           (sample.words[1] >> 16 & 15u) == 5u &&
                           !memcmp(sample.lod, lod, sizeof(lod)));
+                    /* the size that gradients of the program's own are measured in is the first
+                     * level's, from which their LOD counts; USE's own lambda has level 0's */
+                    const float first_size = (float)(32u >> firsts[k]), half = 4.0f;
+                    for (unsigned axis = 0; axis < 4; axis++) {
+                        uint32_t word;
+                        CHECK(axis == 2 ||
+                              (poulsback_fragment_texture_constant(
+                                   &sample, 1, SGX535_FS_CONSTANT_TEXSIZE, axis, &word) &&
+                               !memcmp(&word, axis == 3 ? &half : &first_size, 4)));
+                    }
                     for (unsigned l = 0; l < levels; l++) {
                         const float size = (float)(32u >> l), two_over = 2.0f / (float)(32u >> l);
                         CHECK(!memcmp(&sample.cube_scale[l][0], &size, 4) &&
@@ -2883,6 +2893,8 @@ static void stride_mip_linear_capture(int fd)
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                   &capture));
         CHECK(capture.count == 1 && capture.shadow[0] && (sample.words[0] >> 21 & 63u) == 28u);
+        /* a LOD of the read's own is no longer on the copy than on the texture */
+        CHECK(sample.lod_copy == 3u);
         CHECK(!poulsback_context_texture_capture_release(&capture));
         CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
         pipe_sampler_view_reference(&view, NULL);
@@ -2933,6 +2945,14 @@ static const char *try_sampled(struct poulsback_context *c, struct pipe_resource
     CHECK(e ? e == -EOPNOTSUPP && why && !capture.count : capture.count == 1);
     *shadow = !e && capture.shadow[0];
     CHECK(!poulsback_context_texture_capture_release(&capture));
+    if (!e) { /* the next draw has the same from the unit's kept words */
+        struct poulsback_fragment_texture again = {0};
+        capture = (struct poulsback_texture_capture){0};
+        CHECK(!poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT, 1, 0, &again, &why,
+                                                  &capture));
+        CHECK(!memcmp(&again, sample, sizeof(again)) && capture.shadow[0] == *shadow);
+        CHECK(!poulsback_context_texture_capture_release(&capture));
+    }
     CHECK(!poulsback_sampler_views_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
     pipe_sampler_view_reference(&view, NULL);
     CHECK(!poulsback_sampler_states_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
@@ -3274,6 +3294,92 @@ static void clamped_lod_reads(int fd)
         CHECK((t.words[0] >> 10 & 3u) == min &&
               (t.words[0] >> 12 & 3u) == (one_filter ? min : mag));
     }
+    /* A read at a LOD of its own takes the sampler's bias alone from a chain in rows, not what the
+     * resampled copy's larger levels take off it. The words start at the level that GL reads at
+     * MIN_LOD, for the reads by gradients: where that leaves such a read no bias, it alone has the
+     * whole view's words. A container's words have no bias: USE adds it. */
+    enum {
+        BGRA = PIPE_FORMAT_B8G8R8A8_UNORM,
+        SRGB = PIPE_FORMAT_B8G8R8A8_SRGB,
+        RGB565 = PIPE_FORMAT_B5G6R5_UNORM
+    };
+    static const struct {
+        uint16_t width, height;
+        bool nearest, blend;
+        enum pipe_format format;
+        float bias, min;
+        /* the words' first level, their bias for such a read, or the clamp's form without one */
+        unsigned level, eighths, clamp;
+    } own[] = {{33, 33, false, false, BGRA, 0, 3.6f, 4, 0, 3},
+               {33, 33, false, false, BGRA, 0, 3.75f, 4, 0, 3},
+               {33, 33, false, false, BGRA, 0, 3.8f, 4, 0, 3},
+               {40, 40, false, false, BGRA, -.5f, 3.6f, 4, 0, 4},
+               {40, 40, false, false, BGRA, -.5f, 3.8f, 4, 0, 4},
+               {40, 20, false, false, BGRA, -.5f, 3.7f, 4, 0, 4},
+               {20, 20, false, false, RGB565, -3.5f, .7f, 1, 0, 4},
+               {33, 33, false, false, BGRA, -1.5f, 3.5f, 3, 0, 4},
+               {33, 33, false, false, SRGB, 0, 3.6f, 4, 0, 3},
+               {33, 33, false, false, BGRA, 0, 4, 4, 0, 3},
+               {33, 33, false, true, BGRA, 0, 4, 4, 0, 3},
+               {33, 33, false, false, BGRA, 0, 2.6f, 3, 7, 0},
+               {33, 33, false, false, BGRA, 0, 3.4f, 3, 7, 0},
+               {40, 40, false, false, BGRA, -.5f, 2.6f, 3, 3, 0},
+               {48, 48, false, true, BGRA, 1, 0, 0, 39, 0},
+               {48, 48, false, true, BGRA, 3.875f, 0, 0, 62, 0},
+               {48, 48, false, true, BGRA, -3.875f, 0, 0, 0, 0},
+               {48, 48, false, true, BGRA, -1, 1.5f, 1, 15, 2},
+               {48, 48, false, true, SRGB, .5f, 0, 0, 35, 0},
+               {48, 48, true, true, BGRA, 1, 0, 0, 31, 0}};
+    d.width0 = d.height0 = 64;
+    for (unsigned k = 0; k < ARRAY_SIZE(own); k++) {
+        const unsigned filter = own[k].nearest ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+        const struct pipe_sampler_state s = {
+            .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .min_img_filter = filter,
+            .mag_img_filter = filter,
+            .min_mip_filter = own[k].blend ? PIPE_TEX_MIPFILTER_LINEAR : PIPE_TEX_MIPFILTER_NEAREST,
+            .lod_bias = own[k].bias,
+            .min_lod = own[k].min,
+            /* past the first level, a half where MIN_LOD is one */
+            .max_lod = own[k].clamp > 2u ? own[k].min + 1.0f : 1000.0f};
+        struct pipe_resource n = *chain;
+        const unsigned last = util_logbase2(own[k].width), wide = util_logbase2_ceil(own[k].width),
+                       high = util_logbase2_ceil(own[k].height);
+        n.width0 = own[k].width, n.height0 = own[k].height, n.last_level = (uint8_t)last;
+        n.format = own[k].format;
+        struct pipe_resource *r = screen.resource_create(&screen, &n);
+        uint32_t word = 0;
+        CHECK(r);
+        capture_sampled(&c, r, &s, n.format, last, &t, &shadow);
+        CHECK(shadow && (t.form.apron == SGX535_FS_APRON_CONTAINER) == own[k].nearest);
+        if (t.lod_rebase != own[k].level || t.form.fractional_lod_clamp != own[k].clamp)
+            fprintf(stderr, "own LOD %u: level %u for %u, clamp %u for %u\n", k, t.lod_rebase,
+                    own[k].level, t.form.fractional_lod_clamp, own[k].clamp);
+        CHECK((t.words[1] >> 16 & 15u) == wide - own[k].level &&
+              (t.words[1] & 15u) == high - own[k].level && t.lod_rebase == own[k].level);
+        CHECK(t.form.fractional_lod_clamp == own[k].clamp);
+        CHECK(poulsback_fragment_texture_constant(&t, 1, SGX535_FS_CONSTANT_TEXTURE,
+                                                  SGX535_FS_TEXTURE_EXPLICIT,
+                                                  &word) == (own[k].clamp < 3u));
+        if (own[k].clamp > 2u) { /* level 0 and no bias: MIN_LOD and the sampler's bias are USE's */
+            CHECK((t.lod_words[1] >> 16 & 15u) == wide && (t.lod_words[0] >> 21 & 63u) == 31u);
+            /* a half is GL's lower level, so the unit gets a LOD below it */
+            const float hair = own[k].min == 3.5f ? 1.0f / 64.0f : 0.0f,
+                        lod[3] = {own[k].bias, own[k].min - hair, own[k].min + 1.0f - hair};
+            CHECK(!memcmp(t.lod, lod, sizeof(lod)));
+            word = own[k].eighths << 21;
+        }
+        if ((word >> 21 & 63u) != own[k].eighths)
+            fprintf(stderr, "own LOD %u: level %u, bias field %u for %u\n", k, t.lod_rebase,
+                    word >> 21 & 63u, own[k].eighths);
+        CHECK((word >> 21 & 63u) == own[k].eighths);
+        /* the unit decodes the copy: no read of it asks for a decode's words */
+        CHECK(t.form.decode == SGX535_FS_DECODE_NONE);
+        poulsback_context_texture_units_release(&c);
+        screen.resource_destroy(&screen, r);
+    }
     /* A cube's words name level 0: both filters are the program's, and USE has the fraction under
      * NEAREST_MIPMAP_*. */
     d.target = PIPE_TEXTURE_CUBE, d.array_size = 6;
@@ -3444,6 +3550,10 @@ static void clamped_lod_reads(int fd)
             const float size[2] = {(float)w, (float)h};
             CHECK((t.level_words[level][0][1] >> 12 & 0xfffu) == w - 1u);
             CHECK(!memcmp(t.level_size[level], size, sizeof(size)));
+            struct sgx535_texture_layout layout;
+            CHECK(!poulsback_resource_texture(bare[0], &layout));
+            CHECK(t.level_words[level][0][2] - t.level_words[0][0][2] ==
+                  layout.level_offset[level + sampled_first] - layout.level_offset[sampled_first]);
             held_read(&t, sampled_first, level, min);
         }
     }
