@@ -649,10 +649,10 @@ static void test_create_race(void)
     CHECK_CLEAN();
 }
 
-/* Below 768 MiB of RAM the budget is a third of it (a 512 MiB unit's MemTotal of
+/* Below 960 MiB of RAM the budget is a third of it (a 512 MiB unit's MemTotal of
  * about 495 MiB: 165 MiB), with the same refusals at its edge; a budget that
  * shrank below the charges (hot-remove) has no room and does not wrap. The
- * qualified units' RAM (the Dell's, the LOOX's) keeps 256 MiB. */
+ * qualified units' RAM (the Dell's, the LOOX's) keeps 320 MiB. */
 static void test_budget_small_ram(void)
 {
     const unsigned long qualified = mock_totalram;
@@ -664,6 +664,10 @@ static void test_budget_small_ram(void)
     CHECK(bo_budget() == BO_TOTAL_BYTES);
     mock_totalram = 1011084UL * 1024 / PAGE_SIZE; /* the LOOX */
     CHECK(bo_budget() == BO_TOTAL_BYTES);
+    mock_totalram = (960UL << 20) / PAGE_SIZE;
+    CHECK(bo_budget() == BO_TOTAL_BYTES);
+    mock_totalram = (957UL << 20) / PAGE_SIZE;
+    CHECK(bo_budget() == 319ULL << 20);
     mock_totalram = (495UL << 20) / PAGE_SIZE;
     CHECK(bo_budget() == budget);
     CHECK(poulsback_bo_charge(budget - BO_DISPLAY_BYTES - room) == 0);
