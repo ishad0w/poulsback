@@ -7267,7 +7267,7 @@ static void modifier_lists(int fd)
 }
 
 /* The load draw reads a target through its format's channels: a partial draw
- * into a single-level A8 texture (st's TexSubImage staging blit) keeps the
+ * into a single-level A8 texture (a blit into a part of it) keeps the
  * alpha of the pixels it does not cover; B8G8R8X8 loads alpha one. */
 static void target_channels(int fd)
 {
@@ -7618,7 +7618,7 @@ static void context_callbacks(struct poulsback_context *c)
     pipe_sampler_view_reference(&view, NULL);
     CHECK(r->reference.count == 1);
     screen->resource_destroy(screen, r);
-    /* st's float TexImage3D upload samples a complete temporary volume.
+    /* A blit from a float volume samples all of it.
      * util_blitter describes its full depth in last_layer, unlike st's 0. */
     const struct pipe_resource volume = {.target = PIPE_TEXTURE_3D,
                                          .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
@@ -8069,9 +8069,8 @@ static void cpu_blits(int fd)
         screen.resource_destroy(&screen, rect);
     }
 
-    /* glGetTexImage of an L8 and an I8 texture: st reads them through an R8 view
-     * (st_pbo_get_src_format) into a BGRA8 target util_blitter could draw into. The view has no
-     * sampler form, so the CPU copies it: (L, 0, 0, 1). */
+    /* A blit of an L8 and an I8 texture through an R8 view into a BGRA8 target util_blitter could
+     * draw into. The view has no sampler form, so the CPU copies it: (L, 0, 0, 1). */
     for (unsigned k = 0; k < 2; k++) {
         enum { SIDE = 32 };
         struct pipe_resource *lum =
@@ -8195,10 +8194,9 @@ static void cpu_blits(int fd)
         screen.resource_destroy(&screen, stage);
         screen.resource_destroy(&screen, chain);
     }
-    /* st's TexSubImage3D into the largest volume (piglit max-texture-size): a float staging
-     * volume of half its side, each layer of which util_blitter's draw could reach, goes
-     * through the CPU's converting copy, with no GPU job, slice or blitter; a texel outside
-     * the box is kept. */
+    /* A blit from a staging source into the largest volume: a float volume of half its side, each
+     * layer of which util_blitter's draw could reach, goes through the CPU's converting copy, with
+     * no GPU job, slice or blitter; a texel outside the box is kept. */
     {
         enum { SIDE = 128, HALF = SIDE / 2 };
         const struct pipe_resource volume = {.target = PIPE_TEXTURE_3D,
@@ -8736,7 +8734,7 @@ static void dxt_chain_shadow(int fd)
     CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !close(multi_memory));
     multi_memory = -1;
 }
-/* st's upload of DATA, texels of FORMAT, into BOX of a LEVEL of R: a blit from a staging texture. */
+/* Writes DATA, texels of FORMAT, into BOX of a LEVEL of R by a blit from a staging texture. */
 static void staged_upload(struct poulsback_context *c, struct pipe_resource *r, unsigned level,
                           const struct pipe_box *box, enum pipe_format format, const void *data)
 {
@@ -8759,9 +8757,9 @@ static void staged_upload(struct poulsback_context *c, struct pipe_resource *r, 
     CHECK(!c->blit_refusal && !c->error && !c->blitter);
     screen->resource_destroy(screen, src);
 }
-/* An upload that converts: into an NPOT chain the CPU writes it, and the chain's shadow holds the
- * bytes of a chain with the same texels written plainly, again after a part is loaded anew. A chain
- * the program renders to or blits to has no shadow, whatever is loaded later. */
+/* A converting blit from a staging texture: into an NPOT chain the CPU writes it, and the chain's
+ * shadow holds the bytes of a chain with the same texels written plainly, again after a part is
+ * loaded anew. A chain the program renders to or blits to has none, whatever is loaded later. */
 static void chain_upload_shadow(int fd, bool oned)
 {
     enum { W = 100, LAST = 6 };
@@ -16568,10 +16566,10 @@ static void private_storage_forms(int fd)
         pipe_resource_reference(&r, NULL);
     }
     CHECK(!poulsback_resource_domain_destroy(domain));
-    /* st's read-back of alpha: a STAGING target of that form is not made and st copies on the CPU,
-     * so nothing is said. That goes by the creation's own error: the line for a staging texture
-     * without memory comes after it, and it stays away after a refused KMS handle, the domain's
-     * first error. The same form asked for otherwise is named. */
+    /* st's read of a compressed texture as GL_ALPHA asks for a STAGING target of that form, which
+     * is not made, and decodes on the CPU, so nothing is said. That goes by the creation's own
+     * error: the line for a staging texture without memory comes after it and stays away after a
+     * refused KMS handle, the domain's first error. The same form asked for otherwise is named. */
     for (unsigned kms = 0; kms < 2; kms++) {
         const struct {
             enum pipe_format format;

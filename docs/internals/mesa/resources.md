@@ -664,8 +664,9 @@ Ordering and failure handling:
 - Resolve destruction waits for the final job, so this path currently serializes each
   completed slice batch.
 
-st's TexSubImage uploads into a volume take the CPU's copy instead
-([CPU routes](index.md#cpu-routes)).
+An upload into a volume does not come here: Mesa writes its texels in a map of the texture
+(`texture_transfer_modes = 0`), and a `pipe->blit` from a `PIPE_USAGE_STAGING` source, which Mesa's
+uploads do not make, takes `cpu_copy` ([CPU routes](index.md#cpu-routes)).
 
 Other volume render formats, mipmapped volume borders, array layers and anisotropy
 above one are refused.

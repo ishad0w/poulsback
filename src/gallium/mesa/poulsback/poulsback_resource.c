@@ -952,9 +952,9 @@ static bool normal_depth_class(const struct pipe_resource *t)
            ((t->width0 <= 2048 && t->height0 <= 2048) || poulsback_texture_wide_depth(t));
 }
 /* Traces a made resource and names a refused one's template on stderr with FAILURE, its error.
- * A STAGING texture of a form that is not made is traced only: st asks for it for a transfer
- * by blit, and copies on the CPU without it. MODIFIERS: the count of a create_with_modifiers
- * call. */
+ * A STAGING texture of a form that is not made is traced only: st asks for it to read a compressed
+ * texture by a blit, and decodes on the CPU without it. MODIFIERS: the count of a
+ * create_with_modifiers call. */
 static struct pipe_resource *created(struct pipe_screen *screen, const struct pipe_resource *t,
                                      struct pipe_resource *r, int failure, int modifiers,
                                      uint64_t first)

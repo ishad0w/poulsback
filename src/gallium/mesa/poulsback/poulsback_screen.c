@@ -248,6 +248,11 @@ static void init_caps(struct pipe_screen *screen)
      * texture uploads, cutting frames that the context splits only at its own capacity limits. Not
      * measured with such a run. */
     c->max_texture_upload_memory_budget = 0;
+    /* Mesa converts texels in a map of the texture. PIPE_TEXTURE_TRANSFER_BLIT would make each
+     * upload that converts (BGRA8 into BGRX8, a light map) a staging texture and a blit, a draw
+     * that first loads the whole target. A large read of a write-combined image is staged
+     * (staged_read); a compressed texture is read by a blit either way. */
+    c->texture_transfer_modes = 0;
     /* The loss reaches robust contexts as an unknown reset (poulsback_lost.h). The second cap
      * promises that a robust context's draws read inside their buffers or are skipped, and that
      * indexed reads are masked to their copies

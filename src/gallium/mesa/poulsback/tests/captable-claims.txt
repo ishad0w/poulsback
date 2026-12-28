@@ -231,7 +231,7 @@ ledger cap min_map_buffer_alignment 64
 ledger cap texture_buffer_offset_alignment 256
 ledger cap linear_image_pitch_alignment 0
 ledger cap linear_image_base_address_alignment 0
-ledger cap texture_transfer_modes 1
+ledger cap texture_transfer_modes 0
 ledger cap texture_border_color_quirk 0
 ledger cap max_texel_buffer_elements 65536
 ledger cap max_viewports 1

@@ -1356,9 +1356,10 @@ static bool plain_copy(const struct pipe_blit_info *b)
     return f && f->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
            !(b->mask & ~(0u | PIPE_MASK_RGBA)) && util_format_colormask_full(f, b->mask);
 }
-/* st's converting upload that the CPU writes: into a volume, where the GPU's slice route would
- * rewrite the whole mip once per layer, and into a mip chain with a side not a power of two, whose
- * shadow the CPU makes from the levels. */
+/* A blit from a staging source, which the CPU writes: into a volume, where the GPU's slice route
+ * would rewrite the whole mip once per layer, and into a mip chain with a side not a power of two,
+ * whose shadow the CPU makes from the levels. Mesa's own uploads map the texture and make no such
+ * blit (texture_transfer_modes). */
 static bool cpu_upload(const struct pipe_blit_info *b)
 {
     const struct pipe_resource *d = b->dst.resource, *s = b->src.resource;
@@ -2273,12 +2274,13 @@ static bool blitter_reaches(const struct poulsback_context *c, const struct pipe
         .texture = r, .format = b->dst.format, .level = b->dst.level};
     if (!r || (b->mask & PIPE_MASK_S))
         return false;
-    /* a source over 2048 (a wide window read back) has no sampler form: the CPU copies it */
+    /* a source over 2048 (a wide window copied into a texture) has no sampler form: the CPU copies
+     * it */
     if (b->src.resource && (b->src.resource->width0 > 2048 || b->src.resource->height0 > 2048))
         return false;
-    /* An R8 or R8G8 view of texels stored otherwise (st's glGetTexImage view of an L8 or I8
-     * texture, st_pbo_get_src_format) has no sampler form: its draw would be skipped, so the CPU
-     * copies it (cpu_view reads L8 and I8 as R8). */
+    /* An R8 or R8G8 view of texels stored otherwise (of an L8 or I8 texture; Mesa's own reads map
+     * those) has no sampler form: its draw would be skipped, so the CPU copies it (cpu_view reads
+     * L8 and I8 as R8). */
     if (b->src.resource && b->src.format != b->src.resource->format &&
         (b->src.format == PIPE_FORMAT_R8_UNORM || b->src.format == PIPE_FORMAT_R8G8_UNORM))
         return false;
