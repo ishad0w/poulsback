@@ -280,7 +280,8 @@ struct sgx535_fs_sampler {
     /* A nearest-filtered BGRA stride chain blended between adjacent levels. */
     uint8_t stride_mip_linear;
     uint8_t stride_spatial_linear; /* the bilinear filter in USE within each level */
-    uint8_t fractional_lod_clamp;  /* a full-view descriptor, the LOD clamped in USE */
+    /* A full-view descriptor, the LOD clamped in USE; 2: and the sampler's bias added there. */
+    uint8_t fractional_lod_clamp;
     /* A packed depth chain, or one level read under two filters. Filters are 0 nearest, 1 linear;
      * mip is 0 none, 1 nearest, 2 linear. */
     uint8_t depth_levels, depth_min_linear, depth_mag_linear, depth_mip;

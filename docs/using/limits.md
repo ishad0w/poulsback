@@ -565,20 +565,29 @@ part alone: a read with a bias argument can be at another level than GL's when o
 their sum is past 3.875. A cube map under `GL_NEAREST` and `GL_NEAREST_MIPMAP_NEAREST` gets GL's
 level outside an `if` or a loop.
 
-The texture unit takes a minimum and a maximum LOD in whole levels only. The driver honours a
-fraction on 1D and 2D RGBA, RGB and 16-bit colour textures with power-of-two sides, under a mipmap
-filter that blends two levels, without a LOD bias and outside an `if` or a loop, as far as the
-program fits; `GL_NEAREST_MIPMAP_LINEAR` beside `GL_LINEAR` magnification is left out. In other
-reads the fraction can be dropped, and the level be up to one away from GL's: where the unit chooses
-the level, and where the LOD range leaves one whole level and a fraction of the next, of which the
-driver reads the whole one (a cube map with a side that is not a power of two, a mipmapped `GL_R8` or
-`GL_LUMINANCE8` texture with such a side, a mipmapped sRGB texture of any side). An sRGB texture under
-`GL_NEAREST_MIPMAP_LINEAR` and `GL_NEAREST` magnification is then off by a share of what its levels
-differ: on a picture of hard edges usually 50 to 90 steps of 255 on average and at most 158, a single
-pixel by up to 230; under `GL_CLAMP_TO_BORDER` usually 8 steps and at most 57. A minimum LOD under
-`GL_NEAREST_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_NEAREST` starts at the level that OpenGL reads there,
-but for some reads from level 3 on, or from a lower one with a negative LOD bias, which start one
-level before it.
+The texture unit takes a minimum and a maximum LOD in whole levels only. On 1D and 2D colour textures
+the driver honours a fraction outside an `if` or a loop, with a LOD bias too, as far as the program
+fits: such a read costs about 20 instructions more than one without a fraction. A texture with a side
+that is not a power of two has it where it is read from its copy (above). In other reads the fraction
+can be dropped, and the level be up to one away from GL's:
+
+- of a texture that the program reads inside an `if` or a loop, in its reads outside it too;
+- of half-float textures, cube maps and 3D textures;
+- under `GL_CLAMP_TO_BORDER`, but of a `GL_RGBA8` texture with a side that is not a power of two;
+- of `GL_NEAREST_MIPMAP_LINEAR` beside `GL_LINEAR` magnification, the maximum LOD's, and the minimum
+  LOD's up to 0.5;
+- a maximum LOD below 1 of a texture with a side that is not a power of two (`GL_RGBA8` with equal
+  filters has it), and of an sRGB texture under linear filters: level 0 alone is read;
+- where the LOD range leaves one whole level and a fraction of the next, of which the driver reads the
+  whole one (an sRGB texture clamped to its edges, as above; a cube map with a side that is not a
+  power of two).
+
+Where it is dropped, an sRGB texture under `GL_NEAREST_MIPMAP_LINEAR` and `GL_NEAREST` magnification
+is off by a share of what its levels differ: on a picture of hard edges usually 50 to 90 steps of 255
+on average and at most 158, a single pixel by up to 230; under `GL_CLAMP_TO_BORDER` usually 8 steps
+and at most 57. A minimum LOD under `GL_NEAREST_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_NEAREST` starts
+at the level that OpenGL reads there. Only where the fraction is dropped do some reads from level 3
+on, or from a lower one with a negative LOD bias, start one level before it.
 
 A read with different filters is refused where the LOD range leaves one of them and more of the levels
 than the driver can read with it:

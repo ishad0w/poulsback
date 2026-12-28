@@ -2119,22 +2119,36 @@ static void lod_bias_clamp(int fd)
 
 /* Fractional clamp keeps the ordinary descriptor and additionally supplies
  * the complete view without MIN rebasing or MAX truncation. */
-static void color_lod_views(int fd)
+static void color_lod_views_of(int fd, enum pipe_format format)
 {
     static const struct {
         float min, max, bias;
         unsigned first;
-        bool enabled;
+        uint8_t form;
+        bool nearest; /* the mip filter */
     } cases[] = {
-        {.5f, 1000, 0, 0, true},     {1.5f, 1000, 0, 0, true},     {-1000, .5f, 0, 0, true},
-        {.5f, 1000, 0, 1, true},     {0, 1000, 0, 0, false},       {1, 1000, 0, 0, false},
-        {.5f, 1000, .25f, 0, false}, {-1000, 1, 0, 0, false},      {.5f, 1000, 0, 0, false},
-        {NAN, .5f, 0, 0, false},     {.5f, INFINITY, 0, 0, false},
+        {.5f, 1000, 0, 0, 1},
+        {1.5f, 1000, 0, 0, 1},
+        {-1000, .5f, 0, 0, 1},
+        {.5f, 1000, 0, 1, 1},
+        {0, 1000, 0, 0, 0},
+        {1, 1000, 0, 0, 0},
+        {.5f, 1000, .25f, 0, 2},
+        {-1000, 1, 0, 0, 0},
+        {.5f, 1000, 0, 0, 0},
+        {NAN, .5f, 0, 0, 0},
+        {.5f, INFINITY, 0, 0, 0},
+        /* GL's nearest level above MIN_LOD's whole part: the words start there, but where an
+         * explicit LOD's bias has none */
+        {.75f, 1000, 0, 0, 0, true},
+        {.75f, 1000, -3, 0, 2, true},
+        {.5f, 1000, 0, 0, 0, true},
+        {-1000, .75f, 0, 0, 0, true},
     };
     struct pipe_screen screen = {.caps = {.max_texture_lod_bias = 3.875f}};
     struct poulsback_resource_domain *domain;
     struct pipe_resource d = {.target = PIPE_TEXTURE_2D,
-                              .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                              .format = format,
                               .width0 = 32,
                               .height0 = 32,
                               .depth0 = 1,
@@ -2159,13 +2173,14 @@ static void color_lod_views(int fd)
             .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
             .min_img_filter = k == 8 ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR,
             .mag_img_filter = k == 8 ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
-            .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
+            .min_mip_filter =
+                cases[k].nearest ? PIPE_TEX_MIPFILTER_NEAREST : PIPE_TEX_MIPFILTER_LINEAR,
             .min_lod = cases[k].min,
             .max_lod = cases[k].max,
             .lod_bias = cases[k].bias};
         const struct pipe_sampler_view dview = {
             .target = PIPE_TEXTURE_2D,
-            .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+            .format = format,
             .u.tex = {.first_level = cases[k].first, .last_level = 2},
             .swizzle_r = PIPE_SWIZZLE_X,
             .swizzle_g = PIPE_SWIZZLE_Y,
@@ -2182,12 +2197,13 @@ static void color_lod_views(int fd)
         CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &view));
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                   &capture));
-        CHECK(capture.count == 1 && sample.form.fractional_lod_clamp == cases[k].enabled);
+        CHECK(capture.count == 1 && sample.form.fractional_lod_clamp == cases[k].form);
         /* the whole levels that MIN_LOD moved the words by, which an explicit LOD needs */
-        CHECK(sample.lod_rebase == (cases[k].min >= 1.0f ? 1u : 0u));
-        if (cases[k].enabled) {
+        CHECK(sample.lod_rebase ==
+              (cases[k].min >= 1.0f || (cases[k].min == .75f && !cases[k].form) ? 1u : 0u));
+        if (cases[k].form) {
             CHECK(sample.lod_words[2] == GPU_VA + layout.level_offset[cases[k].first]);
-            CHECK((sample.lod_words[0] >> 9 & 1u) == 1u);
+            CHECK((sample.lod_words[0] >> 9 & 1u) == !cases[k].nearest);
             CHECK((sample.lod_words[0] >> 21 & 63u) == 31u);
             CHECK(!memcmp(&sample.lod[1], &cases[k].min, sizeof(float)) &&
                   !memcmp(&sample.lod[2], &cases[k].max, sizeof(float)));
@@ -2207,6 +2223,16 @@ static void color_lod_views(int fd)
     CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
     screen.resource_destroy(&screen, r);
     CHECK(!live_bytes && !poulsback_resource_domain_destroy(domain));
+}
+static void color_lod_views(int fd)
+{
+    /* every one-plane format, whatever its texel */
+    static const enum pipe_format formats[] = {
+        PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B5G6R5_UNORM, PIPE_FORMAT_L8_UNORM,
+        PIPE_FORMAT_L8A8_UNORM,     PIPE_FORMAT_DXT1_RGB,     PIPE_FORMAT_B8G8R8A8_SRGB,
+    };
+    for (unsigned k = 0; k < ARRAY_SIZE(formats); k++)
+        color_lod_views_of(fd, formats[k]);
 }
 
 /* Kept words answer only for the same key: with one part of a texture's entry changed, and false
@@ -3038,6 +3064,34 @@ static void clamped_lod_reads(int fd)
               !((t.words[0] ^ both.words[0]) & ~(15u << 10)) && t.words[1] == both.words[1] &&
               t.words[2] == both.words[2]);
     }
+    /* With a fraction in a clamp the second words name the whole copy, without the bias that takes
+     * its larger texels back: USE's LOD is the texture's own. */
+    static const struct {
+        float min, max, bias;
+    } cut[] = {{.25f, 1000, 0}, {-1000, 2.5f, 0}, {.25f, 1.5f, -1}};
+    for (unsigned k = 0; k < 2u * ARRAY_SIZE(cut); k++) {
+        const struct pipe_sampler_state s = {.wrap_s = PIPE_TEX_WRAP_REPEAT,
+                                             .wrap_t = PIPE_TEX_WRAP_REPEAT,
+                                             .wrap_r = PIPE_TEX_WRAP_REPEAT,
+                                             .min_img_filter = PIPE_TEX_FILTER_LINEAR,
+                                             .mag_img_filter = k & 1u ? PIPE_TEX_FILTER_LINEAR
+                                                                      : PIPE_TEX_FILTER_NEAREST,
+                                             .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
+                                             .min_lod = cut[k / 2u].min,
+                                             .max_lod = cut[k / 2u].max,
+                                             .lod_bias = cut[k / 2u].bias};
+        const float size[2] = {59, 33};
+        capture_sampled(&c, chain, &s, d.format, 5, &t, &shadow);
+        CHECK(shadow && t.form.fractional_lod_clamp == (cut[k / 2u].bias != 0.0f ? 2u : 1u));
+        CHECK(t.lod_words[2] == t.words[2]);
+        CHECK((t.lod_words[0] >> 21 & 63u) == 31u && (t.words[0] >> 21 & 63u) < 31u);
+        for (unsigned axis = 0; axis < 2; axis++) {
+            uint32_t word;
+            CHECK(poulsback_fragment_texture_constant(&t, 1, SGX535_FS_CONSTANT_TEXSIZE, axis,
+                                                      &word) &&
+                  !memcmp(&word, &size[axis], sizeof(word)));
+        }
+    }
     /* An sRGB chain in rows whose clamps leave one level under NEAREST_MIPMAP_* is read from that
      * level's own texels under any filters and wraps; with two levels left, or in a UNORM format,
      * from the copy. */
@@ -3137,7 +3191,7 @@ static void clamped_lod_reads(int fd)
               (t.words[1] >> 16 & 15u) == 6u - level);
         CHECK(t.lod_rebase == (level < 6u ? level : 0u));
         /* one filter where MIN_LOD leaves one, but the program's own where nothing holds MIN_LOD */
-        const bool lost = whole[i].min > .5f && !level && mag && !t.form.fractional_lod_clamp,
+        const bool lost = whole[i].min > .5f && !level && mag,
                    one_filter = whole[i].min > (mag && !min ? .5f : 0.0f) && !lost;
         CHECK((t.words[0] >> 10 & 3u) == min &&
               (t.words[0] >> 12 & 3u) == (one_filter ? min : mag));

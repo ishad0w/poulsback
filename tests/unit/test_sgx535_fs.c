@@ -933,6 +933,7 @@ static uint32_t constant_word(const struct sgx535_fs_constant *k, const struct s
         }
         break;
     case SGX535_FS_CONSTANT_TEXTURE:
+    case SGX535_FS_CONSTANT_TEXTURE_LOD:
         w = 0x7e000000u | (k->value & ~(SGX535_FS_TEXTURE_EXPLICIT | 3u)) |
             (key->sampler[k->value >> 4 & 15u].result == SGX535_FS_RESULT_U16X4 ? 1u << 16 : 0u);
         break;
@@ -4872,7 +4873,8 @@ static void varying_level_reads(unsigned *seed)
         {form, {.linear = 1, .wrap = {SGX535_FS_WRAP_CLAMP, SGX535_FS_WRAP_CLAMP}}},
         /* one level under two filters is never level0: its LOD chooses the filter */
         {form, {.linear = 1, .depth_levels = 1, .depth_min_linear = 1}},
-        {form, {.fractional_lod_clamp = 1}},
+        {NULL, {.fractional_lod_clamp = 1}},
+        {NULL, {.fractional_lod_clamp = 2}},
         {NULL, {.apron = SGX535_FS_APRON_BIAS}},
         {NULL,
          {.apron = SGX535_FS_APRON_COPY, .wrap = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_REPEAT}}},
@@ -4909,8 +4911,7 @@ static void varying_level_reads(unsigned *seed)
         for (unsigned f = 0; f < sizeof(forms) / sizeof(*forms); f++) {
             key.sampler[0] = forms[f].form;
             texture_key = &key;
-            /* a read inside a loop leaves the clamp to the unit */
-            if (forms[f].refusal && (behind || !forms[f].form.fractional_lod_clamp)) {
+            if (forms[f].refusal) {
                 CHECK(sgx535_fs_compile(b->ir, b->n, &key, &body) == SGX535_FS_ERR_UNSUPPORTED &&
                       !strcmp(body.reason, forms[f].refusal));
                 continue;
@@ -11129,7 +11130,7 @@ static void color_lod_pressure(void)
     free(b);
 }
 
-/* Biased and nested reads keep the direct form's sampler program. */
+/* A nested read keeps the direct form's sampler program. */
 static void color_lod_unaffected(void)
 {
     struct builder *b = calloc(1, sizeof(*b));
@@ -11137,20 +11138,18 @@ static void color_lod_unaffected(void)
     CHECK(b != NULL);
     if (!b)
         return;
-    for (unsigned nested = 0; nested < 2; nested++) {
+    for (unsigned biased = 0; biased < 2; biased++) {
         struct sgx535_fs_key key = {0};
         key.varying[0].components = 2;
         b->n = 0;
         uint16_t u = add(b, I(.op = SGX535_FS_INPUT)),
                  v = add(b, I(.op = SGX535_FS_INPUT, .comp = 1)),
                  q = add(b, I(.op = SGX535_FS_UNIFORM));
-        if (nested)
-            add(b, I(.op = SGX535_FS_IF, .src = {q}));
+        add(b, I(.op = SGX535_FS_IF, .src = {q}));
         uint16_t t = add(b, I(.op = SGX535_FS_TEX, .dim = 2,
-                              .comp = nested ? SGX535_FS_TEX_IMPLICIT : SGX535_FS_TEX_BIAS,
+                              .comp = biased ? SGX535_FS_TEX_BIAS : SGX535_FS_TEX_IMPLICIT,
                               .src = {u, v, q}));
-        if (nested)
-            add(b, I(.op = SGX535_FS_ENDIF));
+        add(b, I(.op = SGX535_FS_ENDIF));
         uint16_t c = add(b, I(.op = SGX535_FS_TEXC, .src = {t}));
         outputs(b, c, c, c, c);
         const enum sgx535_fs_status before = sgx535_fs_compile(b->ir, b->n, &key, &a);
@@ -11172,16 +11171,25 @@ static void color_fractional_lod(void)
 {
     static const struct {
         uint8_t mode;
-        float step, explicit_lod, min, max, want;
+        float step, lod, min, max, want; /* LOD: the read's own, or its bias */
+        float bias;                      /* the sampler's */
     } cases[] = {
-        {SGX535_FS_TEX_IMPLICIT, 1.0f / 32, 0, .5f, 1000, .5f},
-        {SGX535_FS_TEX_IMPLICIT, 1, 0, -1000, .5f, .5f},
-        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .25f, 1.75f, 1},
-        {SGX535_FS_TEX_IMPLICIT, 0, 0, .5f, 2, .5f},
-        {SGX535_FS_TEX_LOD, 0, 1.75f, 1.25f, 1.5f, 1.5f},
-        {SGX535_FS_TEX_LOD, 0, -3, .5f, 4, .5f},
-        {SGX535_FS_TEX_LOD, 0, 2.25f, -1000, 1000, 2.25f},
-        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .5f, 1000, .5f},
+        {SGX535_FS_TEX_IMPLICIT, 1.0f / 32, 0, .5f, 1000, .5f, 0},
+        {SGX535_FS_TEX_IMPLICIT, 1, 0, -1000, .5f, .5f, 0},
+        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .25f, 1.75f, 1, 0},
+        {SGX535_FS_TEX_IMPLICIT, 0, 0, .5f, 2, .5f, 0},
+        {SGX535_FS_TEX_LOD, 0, 1.75f, 1.25f, 1.5f, 1.5f, 0},
+        {SGX535_FS_TEX_LOD, 0, -3, .5f, 4, .5f, 0},
+        {SGX535_FS_TEX_LOD, 0, 2.25f, -1000, 1000, 2.25f, 0},
+        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .5f, 1000, .5f, 0},
+        /* GL adds both biases, limits their sum, then clamps */
+        {SGX535_FS_TEX_BIAS, 1.0f / 32, 1.25f, .5f, 1000, 1.25f, 0},
+        {SGX535_FS_TEX_BIAS, 1.0f / 32, 1.25f, -1000, .75f, .75f, 0},
+        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .5f, 1000, 1.75f, .75f},
+        {SGX535_FS_TEX_IMPLICIT, 1.0f / 16, 0, .5f, 1000, .5f, -.75f},
+        {SGX535_FS_TEX_BIAS, 1.0f / 4, -7, .5f, 1000, 1, 5},
+        {SGX535_FS_TEX_BIAS, 1.0f / 32, 5, .5f, 1000, 3.875f, 1},
+        {SGX535_FS_TEX_LOD, 0, 1.5f, .5f, 1000, 2, .5f},
     };
     struct builder *b = calloc(1, sizeof(*b));
     static struct sgx535_fs_program p;
@@ -11193,7 +11201,7 @@ static void color_fractional_lod(void)
     for (unsigned n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
         struct sgx535_fs_key key = {0};
         key.varying[0].components = 2;
-        key.sampler[0].fractional_lod_clamp = 1;
+        key.sampler[0].fractional_lod_clamp = cases[n].bias != 0 ? 2 : 1;
         b->n = 0;
         const uint16_t u = add(b, I(.op = SGX535_FS_INPUT)),
                        v = add(b, I(.op = SGX535_FS_INPUT, .comp = 1)),
@@ -11218,9 +11226,10 @@ static void color_fractional_lod(void)
             else if (z->kind == SGX535_FS_CONSTANT_TEXSIZE)
                 sim.sa[k] = sgx535_sim_bits(n == 7 ? 16.0f : 32.0f);
             else if (z->kind == SGX535_FS_CONSTANT_UNIFORM)
-                sim.sa[k] = sgx535_sim_bits(cases[n].explicit_lod);
+                sim.sa[k] = sgx535_sim_bits(cases[n].lod);
             else if (z->kind == SGX535_FS_CONSTANT_LOD)
-                sim.sa[k] = sgx535_sim_bits((z->value & 3u) == 2u ? cases[n].max : cases[n].min);
+                sim.sa[k] = sgx535_sim_bits((const float[]){cases[n].bias, cases[n].min,
+                                                            cases[n].max, 3.875f}[z->value & 3u]);
             else if (z->kind == SGX535_FS_CONSTANT_TEXTURE_LOD)
                 sim.sa[k] = 0x7e000000u;
             else

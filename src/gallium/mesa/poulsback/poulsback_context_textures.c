@@ -1070,6 +1070,9 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
         s->min_lod > 0.0f && s->min_lod < last && floorf(s->min_lod) != s->min_lod;
     const bool max_fractional =
         s->max_lod >= 0.0f && s->max_lod < last && floorf(s->max_lod) != s->max_lod;
+    /* the words start below the level that GL's nearest rule reads at MIN_LOD */
+    const bool early =
+        sampler->mip_filter == SGX535_MIP_NEAREST && sampler->min_lod < ceilf(s->min_lod - 0.5f);
     /* The words hold whole levels, those of a chain in rows one. Where the clamps leave one of two
      * filters, a padded cube, a border, RGBA32F, whose LOD USE has on a cube alone, and rows not
      * clamped to their edges have no other form. */
@@ -1082,8 +1085,7 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
         (wide || (flat ? border || rows : t->form.padded_cube == SGX535_FS_PADDED_REMAP)) &&
         !t->form.stride_mip_linear &&
         ((s->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR && (min_fractional || max_fractional)) ||
-         ((wide || flat) && sampler->mip_filter == SGX535_MIP_NEAREST &&
-          sampler->min_lod < ceilf(s->min_lod - 0.5f)) ||
+         ((wide || flat) && early) ||
          (rows && (float)(view.last_level - view.first_level) > MAX2(sampler->min_lod, 0.0f)))) {
         *refusal = "a padded cube, a border, RGBA32F or a mipmapped texture in rows whose LOD "
                    "clamps leave one of two filters and more than its words hold";
@@ -1095,44 +1097,42 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
         t->form.linear = 1;
     if (!e && container)
         t->form.apron = SGX535_FS_APRON_CONTAINER;
-    /* The full view's second words, for an explicit-LOD read of a one-plane format under a
-     * fractional MIN_LOD or MAX_LOD; other reads keep the ordinary words. */
+    /* The full view's second words, for a read of a one-plane format whose clamps USE applies: a
+     * fraction of one under a LINEAR mip filter, or a MIN_LOD that the words start below. The
+     * sampler's bias is USE's then, too. Other reads keep the ordinary words. */
     /* (a container's own lambda applies fractional clamps already) */
     if (!e && !container && layout->target == SGX535_TEXTURE_2D && !stride && layout->planes == 1 &&
-        (layout->hw_format == SGX535_TEXFORMAT_B8G8R8A8 ||
-         layout->hw_format == SGX535_TEXFORMAT_R5G6B5 ||
-         layout->hw_format == SGX535_TEXFORMAT_A1R5G5B5 ||
-         layout->hw_format == SGX535_TEXFORMAT_A4R4G4B4) &&
-        !sampler->srgb && !sampler->lod_bias && sampler->mip_filter == SGX535_MIP_LINEAR &&
-        isfinite(s->min_lod) && isfinite(s->max_lod) &&
+        (early ||
+         (sampler->mip_filter == SGX535_MIP_LINEAR && (min_fractional || max_fractional))) &&
+        isfinite(s->min_lod) && isfinite(s->max_lod) && isfinite(s->lod_bias) && !t->form.decode &&
         !(sampler->min_filter == SGX535_FILTER_NEAREST &&
           sampler->mag_filter == SGX535_FILTER_LINEAR) &&
-        !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1] &&
-        t->form.result == SGX535_FS_RESULT_U8X4 && (min_fractional || max_fractional)) {
+        !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1]) {
         struct poulsback_fragment_texture full = {0};
         struct sgx535_texture_sampler unclamped = *sampler;
         const struct sgx535_texture_view full_view = {b->first_level, b->last_level, 0};
-        unclamped.min_lod = 0.0f;
+        unclamped.min_lod = unclamped.lod_bias = 0.0f;
         const int other =
             texture_words_image(cap, b->resource, 0, layout, &unclamped, &full_view, pot_image,
                                 pot_image != NULL, pot_gen, &full, refusal);
         if (!other) {
             memcpy(t->lod_words, full.words, sizeof(t->lod_words));
             lod_state(t, s, b->resource->screen);
-            t->form.fractional_lod_clamp = 1;
+            t->form.fractional_lod_clamp = s->lod_bias != 0.0f ? 2 : 1;
         } else if (other != -EOPNOTSUPP) {
             e = other;
         }
     }
     /* Words that drop a MIN_LOD between 0.5 and 1 have the unit magnify level 0, which GL does at
-     * no LOD: the program's LINEAR filter is nearer to GL's blend of levels 0 and 1. The unit does
-     * not filter RGBA32F. */
+     * no LOD, so the program's own LINEAR filter stays for it: nearer to GL's blend of levels 0 and
+     * 1 than NEAREST on noise, about as near on hard edges, further off on a smooth ramp. The unit
+     * does not filter RGBA32F. */
     if (!e && stage == MESA_SHADER_FRAGMENT && mixed_filters && nearest && !one_level &&
         layout->planes != 4 && s->min_lod > 0.5f && s->min_lod < 1.0f && sampler->min_lod < 1.0f &&
         !padded_volume &&
         (!t->form.padded_cube || t->form.padded_cube == SGX535_FS_PADDED_POT_CHAIN) &&
-        !t->form.stride_mip_linear && !t->form.fractional_lod_clamp && !t->form.linear &&
-        !t->form.wrap[0] && !t->form.wrap[1] && !t->form.wrap[2])
+        !t->form.stride_mip_linear && !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1] &&
+        !t->form.wrap[2])
         t->words[0] |= 1u << 12;
     if (pot_image)
         poulsback_ws_image_unref(pot_image);
