@@ -92,6 +92,28 @@ A change of the sampler that changes this gives another body. A draw with any ot
 refused as "varying loop effect or flow". The adapter knows no sampler, so it unrolls a bounded loop
 with an implicit read as before.
 
+#### Levels and filters made in USE
+
+Where USE picks the level or the filter of a read (a chain in rows, two filters on one level, a
+padded volume or cube, a cube from a level above its first), it takes the coordinate's gradients.
+Uniform flow admits these reads in an if and in a loop. Every pixel of the quad runs the same way
+there, the invalid ones too: a program with such a read has no `.skipinv`, so its counters and
+conditions hold in them, a discarded pixel runs to the end, and the loop cap counts the rounds of
+the whole quad alike.
+
+Such a read leaves nothing behind for another arm or round. It makes its state words in temporaries
+of its own right before it, a branch waits for the samples in flight, and p0 ends at a branch. How
+to check: `level_reads_in_uniform_flow` in `test_sgx535_fs.c`.
+
+In a program with per-pixel flow the pixels of a quad may be in different places, also in an if on a
+uniform inside a per-pixel loop. Its reads stay as named above.
+
+Two reads keep the unit's own level in uniform flow: a power-of-two cube's from level 0, whose level
+in USE costs 39 instructions more, and one under a
+[fraction of a LOD clamp](#lod-and-level-selection). The BGRA8 chain that the clamps hold at one
+level keeps its shorter form
+([stride chains](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter)).
+
 #### Branch padding and comparisons
 
 The backend pads branches that would share one instruction pair (hypothesis: such
@@ -1993,7 +2015,7 @@ A 2D read of one level whose min and mag filters differ (`depth_levels` 1), of a
 wrap, is the bilinear read with GL's choice before it: the lambda of
 [a chain](#lod-and-level-selection), biased and clamped, sets a flag where the filter it takes is
 nearest, and the flag moves the place to that texel and its weights to 0. That is at most 40
-instructions more than the bilinear read. An implicit read inside control flow is refused.
+instructions more than the bilinear read.
 
 #### LOD and level selection
 
@@ -2135,9 +2157,7 @@ view.
 | `FILTER` | a one-level cube whose min and mag filters differ (a mipmapped cube under them is refused by name), with the LOD of the quotient rule (plus the read's bias, or the read's own LOD) replacing the unit's |
 | `CHAIN` | min and mag NEAREST under NEAREST_MIPMAP_NEAREST over 2 to 11 levels, the level chosen in USE from thresholds of rho squared and read with that level as the LOD |
 
-`CHAIN` and a `FILTER` read without a LOD need the quad's gradients, so they are refused inside
-control flow, and a chain takes no explicit LOD and no bias. Texture compare, 2D reads and bordered
-wraps are refused.
+A chain takes no explicit LOD and no bias. Texture compare, 2D reads and bordered wraps are refused.
 
 #### The level of a power-of-two cube
 
@@ -2163,7 +2183,7 @@ adds to a replaced LOD, and only the whole part of MIN_LOD. A fraction that chan
 within the limit, takes the sampler's off, within the limit too, and clamps. The draw's `LOD` bias
 is the sampler's own, since a shader's may take back what is past the limit; its clamps are less by
 the bias that the words hold. The level is up to 1/16 off under a sampler bias between eighths. A
-read whose level USE cannot make (inside control flow, or by a LOD of its own), and every such read
+read whose level USE does not make (inside control flow, or by a LOD of its own), and every such read
 of a program that does not fit, is the unit's.
 
 `POT_BASE` applies, where the minification and magnification filters agree, to a view that starts
@@ -2178,7 +2198,7 @@ reads that level, the unit's read.
   size of the first level (`padded_first`), adds the shader and sampler bias within the bias limit,
   clamps to MIN/MAX_LOD (`LOD`) and adds the first level again.
 - Without a mipmap filter, or on a one-level view, its levels end at the
-  first, which it reads without gradients (so also inside control flow).
+  first, which it reads without gradients.
 - It takes implicit and biased reads; no unit read stands in.
 
 #### Evidence

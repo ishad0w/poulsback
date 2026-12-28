@@ -1,7 +1,7 @@
 # stride-level-read: NPOT 1D and 2D mip chains held in stride layout read under
 # NEAREST_MIPMAP_NEAREST or LINEAR_MIPMAP_NEAREST are refused where USE would choose the level and
 # also filter it or replace a border ("a read choosing its stride level other than 2D, nearest,
-# borderless, implicit and outside flow"). 112 cases (F1-1d/2d).
+# borderless and implicit, or in per-pixel flow"). 112 cases (F1-1d/2d).
 case F1-1d/1d/*/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP_TO_BORDER
 case F1-1d/1d/*/size=63,levels=chain,min=NMN,mag=N,wrap=CLAMP_TO_BORDER
 case F1-1d/1d/a8_unorm/size=63,levels=chain,min=LMN,mag=L,wrap=CLAMP

@@ -139,6 +139,7 @@ struct poulsback_fragment {
     struct poulsback_frame_fragment frame;
     bool chained;
     bool fogged;
+    bool level_in_flow; /* poulsback_fragment_level_in_flow */
     bool last_valid;
     uint8_t last_alpha_test, last_blend; /* the last draw's key by tested_state() */
     const struct sgx535_fs_variant *last_variant;
@@ -624,6 +625,11 @@ uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f
 const struct sgx535_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f)
 {
     return f->loop ? &f->loops : NULL;
+}
+
+bool poulsback_fragment_level_in_flow(const struct poulsback_fragment *f)
+{
+    return f->level_in_flow;
 }
 
 bool poulsback_fragment_loops_at_all(const struct poulsback_fragment *f)
@@ -2128,6 +2134,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     }
     f->chained = b->packed && b->program.color_form == SGX535_FS_COLOR_CHAINED_WORD;
     f->fogged = b->program.fog;
+    f->level_in_flow = b->program.level_in_flow;
     f->last_state = *in;
     f->last_alpha_test = s->key.alpha_test, f->last_blend = s->key.blend;
     if (s->viewport)

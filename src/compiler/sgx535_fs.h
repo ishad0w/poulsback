@@ -569,6 +569,10 @@ struct sgx535_fs_program {
     uint8_t per_instance;
     uint8_t outer_guard; /* per-pixel flow with an if round its loops */
     uint8_t kill_pred;   /* p1 holds the passing condition (EMGD's discard form) */
+    /* A read in uniform flow takes the coordinate's gradients there, for a level or a filter that
+     * USE makes: a variant without that flow is far shorter. Not told of a container's read, nor of
+     * one under two filters with an LOD of its own. */
+    uint8_t level_in_flow;
     /* Key witness asked for a truncation witness the program lacks: it runs per-pixel flow, where
      * the store is not measured, or did not fit with one. */
     uint8_t unwitnessed;

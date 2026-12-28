@@ -289,6 +289,19 @@ static bool wait(struct emitter *e)
     e->pending_drc = 0, e->in_flight = 0;
     return emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_WDF});
 }
+/* Whether the pixels come to I, a read whose level or filter USE makes, each by a way of its own, so
+ * that a gradient taken there has no quad: in the flow of a program with per-pixel flow, uniform ifs
+ * and loops of its included. In any other program every pixel of the draw runs an if or a loop
+ * alike, the invalid ones too, as nothing carries .skipinv where a gradient is taken. The read
+ * leaves nothing behind for another arm or round: its words and temporaries are its own, a branch
+ * waits for its samples and ends p0. */
+static bool pixels_part(const struct emitter *e, uint32_t i)
+{
+    if (!e->nest[i])
+        return false;
+    e->out->level_in_flow = 1;
+    return e->out->per_instance;
+}
 /* One wdf waits for every read issued on drc0 since the last. */
 static void issued(struct emitter *e, uint32_t i)
 {
@@ -843,8 +856,8 @@ static void assign_reads(struct emitter *e)
         bool read[SGX535_FS_MAX_VARYINGS];
         uint32_t direct[SGX535_FS_MAX_VARYINGS] = {0}, reads = 0, best = 0, at = 0;
         e->decoded = sgx535_fs_decoded_units(e->ir, e->count, key, &e->decoded_key);
-        /* Gradients inside control flow do not serve the clamp: a sampler with a nested read keeps
-         * the unit's own LOD everywhere. */
+        /* A sampler with a read inside control flow keeps the unit's own LOD everywhere, without
+         * the clamps' fractions. */
         for (uint32_t i = 0; i < e->count; i++)
             if (e->ir[i].op == SGX535_FS_TEX && e->nest[i])
                 e->decoded_key.sampler[e->ir[i].index].fractional_lod_clamp = 0;
@@ -2094,8 +2107,8 @@ static enum sgx535_fs_status mixed_filter_texture(struct emitter *e, uint32_t i,
     struct sgx535_use_operand half, tiny;
     struct lod_read r;
     int lod_sa[4];
-    if (in->dim != 2 || (in->imm && !s->compare) || !s->linear || (e->nest[i] && !replaced))
-        return fail(e, i, "a read under two filters other than 2D and outside flow",
+    if (in->dim != 2 || (in->imm && !s->compare) || !s->linear || (!replaced && pixels_part(e, i)))
+        return fail(e, i, "a read under two filters other than 2D, or in per-pixel flow",
                     SGX535_FS_ERR_UNSUPPORTED);
     if (!lod_read_temps(e, in, &r))
         return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
@@ -2157,7 +2170,7 @@ static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
     if (e->nest[i] && color && s->stride_held && in->dim == 2 && !in->imm && !s->compare)
         return held_level_texture(e, i, in, s);
     if (in->dim != 2 || (in->imm && !s->compare) || (s->compare && color) || !s->linear ||
-        e->nest[i] || levels < 2u || levels > SGX535_FS_MAX_STRIDE_LEVELS ||
+        pixels_part(e, i) || levels < 2u || levels > SGX535_FS_MAX_STRIDE_LEVELS ||
         (color ? s->result != SGX535_FS_RESULT_U8X4
                : s->result != SGX535_FS_RESULT_D24S8 || s->depth_mip > 2 ||
                      s->depth_min_linear > 1 || s->depth_mag_linear > 1))
@@ -2301,11 +2314,12 @@ static enum sgx535_fs_status mip_volume_texture(struct emitter *e, uint32_t i,
                mag_linear = s->volume_filter & SGX535_FS_VOLUME_FILTER_MAG_LINEAR,
                mip_linear = s->volume_filter & SGX535_FS_VOLUME_FILTER_MIP_LINEAR;
     if (in->dim != 3 || (in->comp != SGX535_FS_TEX_IMPLICIT && in->comp != SGX535_FS_TEX_BIAS) ||
-        !s->linear || bordered(s) || sgx535_fs_planes(s) != 1 || e->nest[i] || !levels ||
+        !s->linear || bordered(s) || sgx535_fs_planes(s) != 1 || pixels_part(e, i) || !levels ||
         levels > SGX535_FS_MAX_VOLUME_LEVELS)
-        return fail(e, i,
-                    "a padded volume's mip read other than implicit, unbordered and outside flow",
-                    SGX535_FS_ERR_UNSUPPORTED);
+        return fail(
+            e, i,
+            "a padded volume's mip read other than implicit and unbordered, or in per-pixel flow",
+            SGX535_FS_ERR_UNSUPPORTED);
     int words[SGX535_FS_MAX_VOLUME_LEVELS], lod_sa[4], size[3], inverse[3];
     bool held = true;
     for (unsigned k = 0; k < levels; k++)
@@ -2399,11 +2413,11 @@ static enum sgx535_fs_status stride_levels_texture(struct emitter *e, uint32_t i
         in->imm || s->compare || s->linear ||
         (sample_words(s) != 1 && s->result != SGX535_FS_RESULT_F16X4 &&
          s->result != SGX535_FS_RESULT_F32X4) ||
-        bordered(s) || e->nest[i] || s->stride_levels > SGX535_FS_MAX_STRIDE_LEVELS)
+        bordered(s) || pixels_part(e, i) || s->stride_levels > SGX535_FS_MAX_STRIDE_LEVELS)
         return fail(
             e, i,
-            "a read choosing its stride level other than 2D, nearest, borderless, implicit and "
-            "outside flow",
+            "a read choosing its stride level other than 2D, nearest, borderless and implicit, or "
+            "in per-pixel flow",
             SGX535_FS_ERR_UNSUPPORTED);
     struct lod_read r;
     const bool held = lod_read_temps(e, in, &r);
@@ -2577,7 +2591,7 @@ static bool padded_coordinates(struct emitter *e, const struct padded *p, uint32
     return ok;
 }
 
-/* Whether USE can make the padded read IN of S. A LOD made there needs gradients, so no control
+/* Whether USE can make the padded read IN of S. A LOD made there needs gradients, so no per-pixel
  * flow. */
 static bool padded_cube_admits(const struct emitter *e, uint32_t i,
                                const struct sgx535_fs_instruction *in,
@@ -2590,7 +2604,7 @@ static bool padded_cube_admits(const struct emitter *e, uint32_t i,
            sample_words(s) == 1 && !bordered(s) &&
            !(chain && (in->comp != SGX535_FS_TEX_IMPLICIT || s->padded_levels < 2 ||
                        s->padded_levels > SGX535_FS_MAX_CUBE_LEVELS)) &&
-           !(gradients && e->nest[i]);
+           !(gradients && pixels_part(e, i));
 }
 
 static enum sgx535_fs_status padded_cube_texture(struct emitter *e, uint32_t i,
@@ -2610,7 +2624,7 @@ static enum sgx535_fs_status padded_cube_texture(struct emitter *e, uint32_t i,
     if (!padded_cube_admits(e, i, in, s))
         return fail(e, i,
                     "a padded cube read other than a plain colour read, its chain's other than "
-                    "implicit, or its gradients in control flow",
+                    "implicit, or its gradients in per-pixel flow",
                     SGX535_FS_ERR_UNSUPPORTED);
     for (unsigned k = 0; k < levels; k++) {
         n_sa[k] = constant(e, SGX535_FS_CONSTANT_CUBE_SCALE, (uint32_t)in->index << 5 | k << 1);
@@ -2695,7 +2709,8 @@ static bool cube_level_fixed(const struct sgx535_fs_sampler *s)
 {
     return s->padded_cube == SGX535_FS_PADDED_POT_BASE && s->padded_first + 1u == s->padded_levels;
 }
-/* Whether USE can make the level of the read IN of S. It takes gradients, so no control flow. */
+/* Whether USE can make the level of the read IN of S. It takes gradients, so no per-pixel flow. In
+ * uniform flow a POT_CHAIN's level stays the unit's, whose read costs 39 instructions less. */
 static bool cube_level_admits(const struct emitter *e, uint32_t i,
                               const struct sgx535_fs_instruction *in,
                               const struct sgx535_fs_sampler *s)
@@ -2704,7 +2719,8 @@ static bool cube_level_admits(const struct emitter *e, uint32_t i,
            (s->padded_cube == SGX535_FS_PADDED_POT_CHAIN ||
             (s->padded_levels <= SGX535_FS_MAX_CUBE_LEVELS &&
              s->padded_first < s->padded_levels)) &&
-           (cube_level_fixed(s) || !e->nest[i]);
+           (cube_level_fixed(s) || !e->nest[i] ||
+            (s->padded_cube == SGX535_FS_PADDED_POT_BASE && !pixels_part(e, i)));
 }
 
 /* LAMBDA, the first of eleven temporaries, = log2 of GL's rho of the direction at C (three
@@ -2867,10 +2883,11 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
                     "USE's filter or a compare of a gamma result, or a bilinear compare "
                     "other than 2D",
                     SGX535_FS_ERR_UNSUPPORTED);
-    if (s->lod_select &&
-        (!s->linear || !((uint32_t)e->decoded >> in->index & 1u) || in->dim != 2 ||
-         in->comp != SGX535_FS_TEX_IMPLICIT || in->imm || s->wrap[0] || s->wrap[1] || e->nest[i]))
-        return fail(e, i, "a read choosing its filter other than 2D, implicit and outside flow",
+    if (s->lod_select && (!s->linear || !((uint32_t)e->decoded >> in->index & 1u) || in->dim != 2 ||
+                          in->comp != SGX535_FS_TEX_IMPLICIT || in->imm || s->wrap[0] ||
+                          s->wrap[1] || pixels_part(e, i)))
+        return fail(e, i,
+                    "a read choosing its filter other than 2D and implicit, or in per-pixel flow",
                     SGX535_FS_ERR_UNSUPPORTED);
     if (sgx535_fs_direct(e->ir, e->key, e->decoded, in)) {
         e->value[i] = reg(SGX535_USE_PA, e->texture_pa[i]);
@@ -2909,7 +2926,7 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
     if (s->padded_cube == SGX535_FS_PADDED_POT_BASE && !own_level)
         return fail(e, i,
                     "a cube read from a level above its first by a LOD of its own, or its "
-                    "gradients in control flow",
+                    "gradients in per-pixel flow",
                     SGX535_FS_ERR_UNSUPPORTED);
     if (s->apron == SGX535_FS_APRON_CONTAINER)
         return container_texture(e, i, in, s);
@@ -2920,8 +2937,8 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
     if (s->padded_volume && (in->dim != 3 || in->comp != SGX535_FS_TEX_IMPLICIT))
         return fail(e, i, "a padded volume other than an implicit read", SGX535_FS_ERR_UNSUPPORTED);
     if (s->padded_volume > SGX535_FS_VOLUME_ALIKE) {
-        if (!s->linear || s->padded_volume > SGX535_FS_VOLUME_MAG_LINEAR || e->nest[i])
-            return fail(e, i, "a padded volume choosing its filter inside control flow",
+        if (!s->linear || s->padded_volume > SGX535_FS_VOLUME_MAG_LINEAR || pixels_part(e, i))
+            return fail(e, i, "a padded volume choosing its filter in per-pixel flow",
                         SGX535_FS_ERR_UNSUPPORTED);
         return mixed_volume_texture(e, i, in, s);
     }

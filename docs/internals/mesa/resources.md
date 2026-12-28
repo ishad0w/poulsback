@@ -439,7 +439,7 @@ and the screen's `texrect` cap is off, so st normalizes their coordinates.
 | Wrap | Filters accepted |
 | --- | --- |
 | CLAMP_TO_EDGE | any, different minification and magnification filters included |
-| GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | any; different ones [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters), but inside control flow. Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
+| GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | any; different ones [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters). Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
 
 <a id="two-filters-over-rows"></a>
 **Two filters over rows.** GL reads an LOD of 0 or less with the magnification filter, and one up to
@@ -571,10 +571,9 @@ level, or one and a part of the next, which is dropped. Several whole levels are
 texture's image or words".
 
 USE blends the levels of a 2D BGRA8 chain in rows, not sRGB, under a LINEAR mip filter, so that
-one is read with every clamp. Inside control flow, where USE has no LOD, only one read of it has a
-form: under two filters and CLAMP_TO_EDGE on both axes, with a whole MIN_LOD and a MAX_LOD before the
-next level (3 and 3.5). It takes the MIN_LOD's level, without the part of the next
-(`held_level_texture`); every other one is refused as "a stride chain read form".
+one is read with every clamp. Inside control flow one read has a shorter form: under two filters and
+CLAMP_TO_EDGE on both axes, with a whole MIN_LOD and a MAX_LOD before the next level (3 and 3.5). It
+takes the MIN_LOD's level, without the part of the next (`held_level_texture`).
 
 #### Volumes and borders
 
@@ -722,8 +721,7 @@ shadow comparison. Hardware never filters the packed depth bytes.
   comparison against the border depth.
 - A nearest shadow comparison with CLAMP_TO_BORDER compares the border depth outside.
 - Different minification and magnification filters are chosen
-  [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters). Such a read inside
-  control flow is refused.
+  [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters).
 - A 1D texture is read as a 2D one a texel high, at its centre.
 
 #### BGRA8 stride mip chains with a linear mip filter
@@ -1031,8 +1029,8 @@ choice in USE:
 2. the implicit read and a four-tap read of level 0 both run on every pixel;
 3. a predicated copy selects.
 
-Bias, a rebased first level, MIP_LINEAR, cube, 3D and reads inside flow keep their
-refusal; any other filtered read of it across levels refuses.
+Bias, a rebased first level, MIP_LINEAR, cube and 3D reads keep their refusal; any
+other filtered read of it across levels refuses.
 
 #### NPOT DXT
 
@@ -1066,8 +1064,8 @@ USE:
 Each level reads every plane (two for RGBA16F, four for RGBA32F). A nine-level read
 costs 9, 18 or 36 reads per pixel for one, two or four planes. The constants budget
 refuses chains whose per-plane words do not fit. This nearest-level form refuses
-a sampler LOD bias or a minimum LOD above 0, an explicit LOD, a rebased first level, borders and
-reads inside flow; a shader's bias is taken.
+a sampler LOD bias or a minimum LOD above 0, an explicit LOD, a rebased first level and borders;
+a shader's bias is taken.
 
 For BGRA8 stride chains without the
 [power-of-two copy](#bgra8-stride-mip-chains-with-a-linear-mip-filter), the fragment path also

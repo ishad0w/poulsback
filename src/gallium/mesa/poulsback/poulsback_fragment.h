@@ -53,6 +53,10 @@ bool poulsback_fragment_reads_point_coord(const struct poulsback_fragment *f);
 uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f);
 /* Of the last poulsback_fragment_draw; NULL without a loop. */
 const struct sgx535_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f);
+/* Whether the last poulsback_fragment_draw's program takes a read's gradients inside an if or a
+ * loop, for a level or a filter that USE makes. sgx535_fs_program.level_in_flow names the reads that
+ * this leaves out. */
+bool poulsback_fragment_level_in_flow(const struct poulsback_fragment *f);
 /* Whether the program has a loop, whatever variant draws it. */
 bool poulsback_fragment_loops_at_all(const struct poulsback_fragment *f);
 const char *poulsback_fragment_name(const struct poulsback_fragment *f);

@@ -1388,8 +1388,9 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         const uint64_t straight =
             pixels * (straight_code(g.fragment->instruction_count, loop_k) +
                       (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u));
-        if (c->fold_waits && loops && !c->call_drawn && loops->passes > loops->cap) {
-            refusal = "a loop that the budget may cut";
+        if (c->fold_waits && !c->call_drawn &&
+            ((loops && loops->passes > loops->cap) || poulsback_fragment_level_in_flow(fragment))) {
+            refusal = "a loop that the budget may cut, or a level made in USE inside flow";
             declined = true;
             e = -EOPNOTSUPP;
             break;

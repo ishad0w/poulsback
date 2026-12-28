@@ -3715,11 +3715,12 @@ static void derivative_expressions(void)
  * the window's); 1: a value merged from a branch, differentiated after the merge; 2: the derivative
  * in the branch; 3: a uniform branch the IR keeps (more instructions than the flatten limit); 4: a
  * derivative of what a loop sums and another in its body, two rounds that unroll; 5, refused: a
- * derivative of 16 bits. */
+ * derivative of 16 bits; 6: one behind a discard in a loop to a uniform's bound; 7 and 8, refused:
+ * one in such a loop that a pixel may also leave by itself, there in a uniform's branch (8). */
 static void derivative_flow(void)
 {
     static const nir_shader_compiler_options options = {0};
-    for (unsigned form = 0; form < 6; ++form) {
+    for (unsigned form = 0; form < 9; ++form) {
         nir_builder b =
             nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "derivative-flow");
         nir_def *zero = nir_imm_int(&b, 0), *color;
@@ -3764,6 +3765,34 @@ static void derivative_flow(void)
         } else if (form == 5) {
             nir_def *d = nir_f2f32(&b, nir_ddx(&b, nir_f2f16(&b, nir_channel(&b, v, 0))));
             color = nir_vec4(&b, d, d, d, nir_imm_float(&b, 1));
+        } else if (form >= 6) {
+            nir_variable *i = nir_local_variable_create(b.impl, glsl_float_type(), "i");
+            nir_variable *sum = nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+            nir_def *bound = nir_load_uniform(&b, 1, 32, zero, .base = 2, .range = 1,
+                                              .dest_type = nir_type_float32),
+                    *way = nir_load_uniform(&b, 1, 32, zero, .base = 3, .range = 1,
+                                            .dest_type = nir_type_float32);
+            nir_store_var(&b, i, nir_imm_float(&b, 0), 1);
+            nir_store_var(&b, sum, nir_channel(&b, v, 0), 1);
+            if (form == 6)
+                nir_terminate_if(&b, nir_flt(&b, nir_channel(&b, v, 1), nir_imm_float(&b, .5f)));
+            nir_loop *loop = nir_push_loop(&b);
+            nir_def *x = nir_load_var(&b, sum);
+            nir_def *leave = nir_fge(&b, nir_load_var(&b, i), bound);
+            if (form > 6)
+                leave = nir_ior(&b, leave, nir_flt(&b, nir_imm_float(&b, 9), x));
+            nir_if *stop = nir_push_if(&b, leave);
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, stop);
+            nir_if *some =
+                form == 8 ? nir_push_if(&b, nir_flt(&b, way, nir_imm_float(&b, 0))) : NULL;
+            nir_store_var(&b, sum, nir_fmul(&b, x, nir_fadd(&b, x, nir_ddx(&b, x))), 1);
+            if (some)
+                nir_pop_if(&b, some);
+            nir_store_var(&b, i, nir_fadd_imm(&b, nir_load_var(&b, i), 1), 1);
+            nir_pop_loop(&b, loop);
+            nir_def *d = nir_load_var(&b, sum);
+            color = nir_vec4(&b, d, d, d, nir_imm_float(&b, 1));
         } else {
             nir_def *condition =
                 form == 3 ? nir_flt(&b,
@@ -3792,13 +3821,21 @@ static void derivative_flow(void)
         nir_validate_shader(b.shader, "derivative flow");
         const char *refusal = NULL;
         struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
-        if (form == 5) {
-            CHECK(!f && refusal);
+        if (form == 5 || form > 6) {
+            CHECK(!f && refusal && (form == 5 || !strcmp(refusal, "derivatives")));
             ralloc_free(b.shader);
             continue;
         }
         CHECK(f && !refusal);
-        if (form) {
+        if (form == 6) { /* its discard gives it a second phase, whatever the draw tests */
+            struct poulsback_fragment_state state;
+            const float cb[4] = {0, 0, 2, 0};
+            derivative_state(PIPE_FORMAT_B8G8R8A8_UNORM, 17, 31, true, &state);
+            state.cb0 = cb, state.bytes = sizeof(cb), state.viewport = derivative_viewport;
+            const struct poulsback_frame_fragment *bound =
+                poulsback_fragment_draw(f, &state, &refusal);
+            CHECK(bound && !refusal && !bound->per_instance);
+        } else if (form) {
             derivative_bind(f, 1);
         } else {
             struct poulsback_fragment_state state;
