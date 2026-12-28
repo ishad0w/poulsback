@@ -199,7 +199,8 @@ bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, ui
                                    uint32_t *height);
 /* That image, or a texture in the stride layout of an 8-bit format of
  * docs/internals/mesa/resources.md#npot-textures-corrected, under CLAMP_TO_EDGE with an NPOT axis:
- * the unit filters it LINEAR, the one that the LOD clamps leave of two, on the coordinate as given. */
+ * the unit filters it LINEAR, the one that the LOD clamps leave of two in a fragment read, on the
+ * coordinate as given. */
 bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                     uint32_t *height);
 /* The one-level BGRA8 or BGRX8 image under CLAMP_TO_EDGE and the same filters at any size, POT ones

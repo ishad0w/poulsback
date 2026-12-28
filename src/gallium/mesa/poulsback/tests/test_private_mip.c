@@ -4836,6 +4836,52 @@ static void apron_shadow(int fd)
                 CHECK(!poulsback_sampler_views_bind(c.samplers, stage, 0, 0, 1, NULL));
                 pipe_sampler_view_reference(&view, NULL);
             }
+            /* The unit filters what the words say, for a vertex read two filters whose LOD clamps
+             * do not leave one; the program's bias for LINEAR goes with both of them LINEAR (of a
+             * laid-out texture only without a mip filter). */
+            struct pipe_resource red_window = window;
+            red_window.format = PIPE_FORMAT_R8_UNORM;
+            struct pipe_resource *rr = screen.resource_create(&screen, &red_window);
+            CHECK(rr && !poulsback_resource_texture(rr, &laid));
+            for (unsigned k = 0; k < 2u * 2u * 4u * 3u * 5u * 3u; k++) {
+                static const float range[][2] = {
+                    {0, 15}, {0, 0}, {0.25f, 15}, {0.5f, 0.5f}, {1, 15}};
+                static const float bias[] = {0, 0.5f, -1};
+                static const uint8_t mip[] = {PIPE_TEX_MIPFILTER_NONE, PIPE_TEX_MIPFILTER_NEAREST,
+                                              PIPE_TEX_MIPFILTER_LINEAR};
+                const mesa_shader_stage stage = k & 1u ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+                const bool red = k >> 1 & 1u, min = k >> 2 & 1u, mag = k >> 3 & 1u;
+                const unsigned rest = k >> 4;
+                struct pipe_sampler_view desc = whole, *view = NULL;
+                struct poulsback_texture_capture capture = {0};
+                struct poulsback_fragment_texture sample = {0};
+                const char *why = NULL;
+                void *bound = NULL;
+                desc.format = red ? red_window.format : window.format;
+                two.min_img_filter = min ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+                two.mag_img_filter = mag ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+                two.min_mip_filter = mip[rest % 3u];
+                two.min_lod = range[rest / 3u % 5u][0], two.max_lod = range[rest / 3u % 5u][1];
+                two.lod_bias = bias[rest / 15u];
+                CHECK(!poulsback_sampler_view_create(c.samplers, red ? rr : rw, &desc, &view));
+                CHECK(!poulsback_sampler_views_bind(c.samplers, stage, 0, 1, 0, &view));
+                CHECK(!poulsback_sampler_state_create(c.samplers, &two, &bound));
+                CHECK(!poulsback_sampler_states_bind(c.samplers, stage, 0, 1, &bound));
+                CHECK(
+                    !poulsback_context_textures_capture(&c, stage, 1, 0, &sample, &why, &capture));
+                const bool linear =
+                    (sample.words[0] >> 10 & 3u) == 1u && (sample.words[0] >> 12 & 3u) == 1u;
+                if (!linear || !red || two.min_mip_filter == PIPE_TEX_MIPFILTER_NONE)
+                    CHECK(sample.form.apron ==
+                          (linear ? SGX535_FS_APRON_BIAS : SGX535_FS_APRON_NONE));
+                CHECK(!poulsback_context_texture_capture_release(&capture));
+                CHECK(!poulsback_sampler_states_bind(c.samplers, stage, 0, 1, NULL));
+                CHECK(!poulsback_sampler_state_delete(c.samplers, bound));
+                CHECK(!poulsback_sampler_views_bind(c.samplers, stage, 0, 0, 1, NULL));
+                pipe_sampler_view_reference(&view, NULL);
+            }
+            poulsback_context_texture_units_release(&c);
+            pipe_resource_reference(&rr, NULL);
             poulsback_context_texture_units_release(&c);
             CHECK(!poulsback_sampler_bank_close(c.samplers) &&
                   !poulsback_sampler_bank_destroy(c.samplers));

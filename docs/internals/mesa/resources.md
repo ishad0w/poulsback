@@ -1307,6 +1307,8 @@ The driver corrects an NPOT axis on a texture the unit filters itself at level 0
       R8 and R8G8;
 - with at least one axis that is not a power of two.
 
+A vertex read whose words keep two different filters takes no bias, whatever its LOD bias.
+
 R8, R8G8, L8, A8, I8 and L8A8 read 1/64 texel low without the bias like the 8-bit BGRA channels.
 The POT vertex route below stays BGRA8 and BGRX8 only.
 

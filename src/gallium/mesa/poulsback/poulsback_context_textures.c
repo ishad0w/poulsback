@@ -1329,7 +1329,8 @@ static void clamped_filter(struct poulsback_sampler_binding *b)
 /* Whether the unit filters B LINEAR under WRAP on the coordinate as given, at level 0's own texels:
  * a 2D BGRA8 or BGRX8 view in the stride layout, not sRGB. LEVELS admits RECT, RGBA8, RGBX8 and
  * those of one or two 8-bit channels too. Of two filters the one that the LOD clamps leave counts
- * (clamped_filter), as in the draw's capture. Its size into *WIDTH and *HEIGHT. */
+ * (clamped_filter), as in the capture of a fragment read; a vertex read's capture asks only where
+ * both are the same. Its size into *WIDTH and *HEIGHT. */
 static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex_wrap wrap,
                         bool levels, uint32_t *width, uint32_t *height)
 {
@@ -1503,8 +1504,11 @@ static int texture(struct poulsback_context *c, mesa_shader_stage stage,
                        ? (uint8_t)sgx535_texture_rows_bias(t->words)
                        : 0u;
     /* a coordinate the program computes reaches the unit lower than an iterated one: the
-     * program adds the NPOT axes' bias (docs/internals/mesa/resources.md#linear-coordinate-bias) */
+     * program adds the NPOT axes' bias (docs/internals/mesa/resources.md#linear-coordinate-bias).
+     * Two filters here are both in the words: none is left to clamp, and a vertex read's LOD
+     * clamps may be those of its view alone (lod_use). */
     if (!e && !depth && !t->form.apron && !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1] &&
+        b->sampler.min_img_filter == b->sampler.mag_img_filter &&
         poulsback_context_bias_texture(b, &width, &height)) {
         t->form.apron = SGX535_FS_APRON_BIAS;
         poulsback_metrics_bias(POULSBACK_METRICS_BIAS_MAP, 1);
