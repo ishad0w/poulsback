@@ -1075,20 +1075,22 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
     const bool max_fractional =
         s->max_lod >= 0.0f && s->max_lod < last && floorf(s->max_lod) != s->max_lod;
     /* The words hold whole levels, those of a chain in rows one. Where the clamps leave one of two
-     * filters, a padded cube, a border and rows not clamped to their edges have no other form. */
+     * filters, a padded cube, a border, RGBA32F, whose LOD USE has on a cube alone, and rows not
+     * clamped to their edges have no other form. */
     const bool flat = layout->target == SGX535_TEXTURE_2D,
+               wide = layout->planes == 4 && layout->target != SGX535_TEXTURE_CUBE,
                rows = stride && (wraps[0] != PIPE_TEX_WRAP_CLAMP_TO_EDGE || wraps[1] != wraps[0]),
                border = wraps[0] == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
                         wraps[1] == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
     if (stage == MESA_SHADER_FRAGMENT && mixed_filters && s->min_img_filter == s->mag_img_filter &&
-        (flat ? border || rows : t->form.padded_cube == SGX535_FS_PADDED_REMAP) &&
+        (wide || (flat ? border || rows : t->form.padded_cube == SGX535_FS_PADDED_REMAP)) &&
         !t->form.stride_mip_linear &&
         ((s->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR && (min_fractional || max_fractional)) ||
-         (flat && sampler->mip_filter == SGX535_MIP_NEAREST &&
+         ((wide || flat) && sampler->mip_filter == SGX535_MIP_NEAREST &&
           sampler->min_lod < ceilf(s->min_lod - 0.5f)) ||
          (rows && (float)(view.last_level - view.first_level) > MAX2(sampler->min_lod, 0.0f)))) {
-        *refusal = "a padded cube, a border or a mipmapped texture in rows whose LOD clamps leave "
-                   "one of two filters and more than its words hold";
+        *refusal = "a padded cube, a border, RGBA32F or a mipmapped texture in rows whose LOD "
+                   "clamps leave one of two filters and more than its words hold";
         return -EOPNOTSUPP;
     }
     int e = texture_words_image(cap, b->resource, 0, layout, sampler, &view, pot_image,
@@ -1127,9 +1129,11 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
         }
     }
     /* Words that drop a MIN_LOD between 0.5 and 1 have the unit magnify level 0, which GL does at
-     * no LOD: the program's LINEAR filter is nearer to GL's blend of levels 0 and 1. */
+     * no LOD: the program's LINEAR filter is nearer to GL's blend of levels 0 and 1. The unit does
+     * not filter RGBA32F. */
     if (!e && stage == MESA_SHADER_FRAGMENT && mixed_filters && nearest && !one_level &&
-        s->min_lod > 0.5f && s->min_lod < 1.0f && sampler->min_lod < 1.0f && !padded_volume &&
+        layout->planes != 4 && s->min_lod > 0.5f && s->min_lod < 1.0f && sampler->min_lod < 1.0f &&
+        !padded_volume &&
         (!t->form.padded_cube || t->form.padded_cube == SGX535_FS_PADDED_POT_CHAIN) &&
         !t->form.stride_mip_linear && !t->form.fractional_lod_clamp && !t->form.linear &&
         !t->form.wrap[0] && !t->form.wrap[1] && !t->form.wrap[2])

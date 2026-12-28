@@ -591,7 +591,8 @@ than the driver can read with it:
   another process, or when memory for its copy runs out;
 - under `GL_CLAMP_TO_BORDER`, of a mipmapped 2D texture with power-of-two sides, a fraction of any
   level with one of those two filters, and with the other mipmap filters a minimum LOD such as 3.75,
-  where the texture unit cannot start at the nearest level.
+  where the texture unit cannot start at the nearest level;
+- of a mipmapped RGBA32F texture, but a cube map, such a minimum LOD where it leaves `GL_NEAREST`.
 
 Outside an `if` or a loop, a 2D `GL_RGBA8` texture with a side that is not a power of two is read in
 all of these with `GL_NEAREST_MIPMAP_LINEAR` or `GL_LINEAR_MIPMAP_LINEAR`. With equal filters the
@@ -619,7 +620,7 @@ How each kind is read:
 | --- | --- | --- |
 | RGBA16F or RGBA32F cube map or 3D texture with a side that is not a power of two | Creating it: `GL_OUT_OF_MEMORY` | None; use power-of-two sides |
 | RGBA16F or RGBA32F as a colour attachment | The framebuffer: `GL_FRAMEBUFFER_UNSUPPORTED`, since the pixel back end has no float output mode | `GL_RGBA8` as the colour attachment |
-| RGBA32F | Reads of several levels other than by `GL_NEAREST` with `GL_NEAREST_MIPMAP_NEAREST`; cube maps and 3D textures also with any linear filter; inside an `if` or a loop, also reads of one level with different filters. OpenGL ES and WebGL do not advertise `OES_texture_float_linear`: there a linear filter makes the texture incomplete, as the specification requires | `GL_NEAREST` for both filters; of a 1D, 2D or rectangle texture every filter where one level is read outside control flow: a texture without mipmaps, or `GL_TEXTURE_BASE_LEVEL` equal to `GL_TEXTURE_MAX_LEVEL` (desktop OpenGL) |
+| RGBA32F | Reads of several levels other than by `GL_NEAREST` with `GL_NEAREST_MIPMAP_NEAREST`; cube maps and 3D textures also with any linear filter that the LOD range leaves in use; inside an `if` or a loop, also reads of one level with different filters. OpenGL ES and WebGL do not advertise `OES_texture_float_linear`: there a linear filter makes the texture incomplete, as the specification requires | `GL_NEAREST` for both filters; of a 1D, 2D or rectangle texture every filter where one level is read outside control flow: a texture without mipmaps, or `GL_TEXTURE_BASE_LEVEL` equal to `GL_TEXTURE_MAX_LEVEL` (desktop OpenGL) |
 | sRGB 3D texture, a side not a power of two | Reads with any linear filter or a mipmap filter | `GL_NEAREST` for both filters |
 | Any other sRGB texture, read by a vertex program | Of a cube map or a 3D texture, reads with any linear filter; of a mipmapped 1D or 2D texture, more reads with `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR` than the program has room for; also what the rows below refuse | `GL_NEAREST` for both filters; of a 1D or 2D texture with one level also `GL_LINEAR` for both |
 | Depth | Reads with anisotropic filtering; inside an `if` or a loop, reads of a mipmapped texture or with different filters | Every filter and wrap mode outside control flow, as far as the program fits (a read of a mipmapped texture takes up to 550 instructions) |

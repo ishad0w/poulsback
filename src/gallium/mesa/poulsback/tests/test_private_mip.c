@@ -3262,6 +3262,48 @@ static void clamped_lod_reads(int fd)
         CHECK(why || shadow == left[i].shadow);
         CHECK(!level || (t.width == 59u >> level && t.height == 33u >> level));
     }
+    /* RGBA32F of which MIN_LOD leaves the nearest filter: refused where the words start a level
+     * early, but on a cube, whose LOD is USE's. The unit does not filter it: no words name LINEAR. */
+    static const struct {
+        float min, bias, max;
+        bool refused;
+    } wide[] = {{.75f, -3, 1000, true},  {.6f, -3, 1000, true},  {3.75f, 0, 1000, true},
+                {2.75f, -1, 1000, true}, {.75f, 0, 1000, false}, {2.75f, 0, 1000, false},
+                {1, -3, 1000, false},    {2.25f, 0, 1000, false}};
+    struct pipe_resource *floats[3];
+    for (unsigned k = 0; k < 3; k++) {
+        d = (struct pipe_resource){.target = k == 0   ? PIPE_TEXTURE_2D
+                                             : k == 1 ? PIPE_TEXTURE_3D
+                                                      : PIPE_TEXTURE_CUBE,
+                                   .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                                   .width0 = 32,
+                                   .height0 = 32,
+                                   .depth0 = k == 1 ? 32 : 1,
+                                   .array_size = k == 2 ? 6 : 1,
+                                   .last_level = 5,
+                                   .bind = PIPE_BIND_SAMPLER_VIEW};
+        floats[k] = screen.resource_create(&screen, &d);
+        CHECK(floats[k]);
+    }
+    for (unsigned k = 0; k < 12u * ARRAY_SIZE(wide); k++) {
+        const unsigned i = k / 12u, way = k % 3u, wrap = k / 3u % 2u ? REPEAT : EDGE;
+        const bool alike = k / 6u % 2u;
+        const struct pipe_sampler_state s = {.wrap_s = wrap,
+                                             .wrap_t = wrap,
+                                             .wrap_r = wrap,
+                                             .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+                                             .mag_img_filter = alike ? PIPE_TEX_FILTER_NEAREST
+                                                                     : PIPE_TEX_FILTER_LINEAR,
+                                             .min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST,
+                                             .lod_bias = wide[i].bias,
+                                             .min_lod = wide[i].min,
+                                             .max_lod = wide[i].max};
+        const char *why = try_sampled(&c, floats[way], &s, d.format, 5, &t, &shadow);
+        CHECK(!why == (alike || way == 2 || !wide[i].refused));
+        CHECK(!why || strstr(why, "RGBA32F or a mipmapped texture"));
+        CHECK(why || !(t.words[0] >> 10 & 15u));
+        CHECK(way != 2 || t.form.padded_cube);
+    }
     /* A view of a padded cube's first level has no other to start at. */
     for (unsigned k = 0; k < 2; k++) {
         const struct pipe_sampler_state s = {
@@ -3277,6 +3319,8 @@ static void clamped_lod_reads(int fd)
     }
     poulsback_context_texture_units_release(&c);
     CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
+    for (unsigned k = 0; k < 3; k++)
+        screen.resource_destroy(&screen, floats[k]);
     screen.resource_destroy(&screen, bare[1]);
     screen.resource_destroy(&screen, bare[0]);
     screen.resource_destroy(&screen, rows);

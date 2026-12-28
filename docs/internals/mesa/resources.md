@@ -524,7 +524,8 @@ the unit does not filter.
 
 In a fragment read, an RGBA32F texture has no form, and is refused by name ("a filtered RGBA32F
 texture"), where its read may take more than one level under any other filters than nearest ones
-with NEAREST_MIPMAP_NEAREST, and as a cube or a volume under any linear filter.
+with NEAREST_MIPMAP_NEAREST, and as a cube or a volume under any linear filter. Of two filters the
+one that the [LOD clamps leave](#lod-clamps-that-leave-one-of-two-filters) counts.
 
 One level has nothing to blend with, so there its mip filter counts only where the LOD chooses
 between two filters. That holds for the border colour as well, which is USE's in every format.
@@ -561,7 +562,9 @@ two filters and more than its words hold"), as no other form reads it:
   CLAMP_TO_BORDER always;
 - twiddled 2D levels under CLAMP_TO_BORDER, where a LINEAR mip filter has a MIN_LOD or a MAX_LOD with
   a fraction, or where the words start below the level that GL reads at a MIN_LOD under
-  `NEAREST_MIPMAP_*` (`words_min_lod`: 3.75, or 2.75 with a bias of -1).
+  `NEAREST_MIPMAP_*` (`words_min_lod`: 3.75, or 2.75 with a bias of -1);
+- a 2D texture or a volume of RGBA32F, where they start below that level. A cube of it is read: USE
+  has its LOD.
 
 USE blends the levels of a 2D BGRA8 chain in rows, not sRGB, under a LINEAR mip filter, so that
 one is read with every clamp, but not inside control flow (`chain_levels_texture`).
