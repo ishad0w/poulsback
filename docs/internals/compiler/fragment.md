@@ -1780,12 +1780,20 @@ compile again.
 
 - a uniform colour in [0, 1] that may enter in bytes takes one instruction whatever it holds, and
   fades pass 1.0. Only the channels that the colour reads are meant: a light colour whose fourth
-  dword is another uniform, the alpha, is no part of it;
+  dword is another uniform, the alpha, is no part of it. The driver must see that bytes can take
+  the whole colour: each channel is sums and products of that uniform, texels and varyings alone, or
+  a constant as the alpha of an opaque colour (`bytes` of `sgx535_fs_color_uniform`), which a target
+  without alpha does not read. Bytes take more than that, as (1.0 - texel) x colour, whose 1.0s are
+  folded all the same, at the price of their pairs. Video's fill colour behind its matrix is none,
+  so its 1.0 is folded. A fade there asks for one pair more where all channels leave 1.0 together,
+  else for one for each mix of 1.0 and less, up to the three;
 - the same where the program has such a colour only once the uniforms that it adds are 0, as a
   wall's texel x (ambient + light map x diffuse). While they are 0 and the colour lies in [0, 1],
   its 1.0s count together or not at all, so a light that fades channel by channel asks for one pair
-  more and not for each mix. Else, and where a channel of the colour is 0 and folded, the program
-  computes in F32, where each 1.0 alone saves its product;
+  more and not for each mix. The same holds for a colour that bytes can take only beside other
+  products that are folded, as in texel x tint + glow x its colour while that one is 1.0 or 0: a
+  tint of (1, 1, 0.75) stays whole there. Else, and where a channel of the colour is 0 and folded,
+  the program computes in F32, where each 1.0 alone saves its product;
 - a matrix that the whole program computes in F16x2 needs its coefficients of 1.0.
 
 Each form looks for its uniform colour itself, as the fold of a light colour leaves the alpha as the
@@ -1796,7 +1804,7 @@ channels that the whole program reads too, since the compile may keep that one.
 
 How to check: `zero_uniform_products`, `wall_of_ones`, `random_products`, `colour_matrix_of_0_and_1`
 and `kernel_taps_of_0` in `test_sgx535_fs.c`, `colour_matrix_turns`, `uniform_colour_turns`,
-`wall_colours`, `lit_ones` and `wall_folds` in `test_blitter_fs.c`.
+`wall_colours`, `lit_ones`, `wall_folds` and `filled_matrix` in `test_blitter_fs.c`.
 
 ### F16x2 colour matrix
 

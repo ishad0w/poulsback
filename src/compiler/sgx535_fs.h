@@ -612,9 +612,10 @@ enum sgx535_fs_status sgx535_fs_varying_flow(const struct sgx535_fs_instruction 
 /* The first constant-buffer dword of the vec4 uniform whose channel k feeds COLOR0's channel k in a
  * byte form, or, where no vec4 fits, the one dword every such channel reads, or -1. *CHANNELS: bit
  * k for each channel that may read it, plus SGX535_FS_UNIFORM_SCALAR for the one dword. *BYTES
- * (or NULL): each channel is sums and products of it, texels and varyings alone, so bytes may take
- * the colour whole, or a constant, which they do where the alpha is not read. The draw sets key
- * unorm_uniform to it + 1 when those values lie in [0, 1]. */
+ * (or NULL): each channel is seen to be sums and products of it, texels and varyings alone, or a
+ * constant, which bytes take whole, the constant where the alpha is not read. They take more, as
+ * (1.0 - texel) x it, for which it is false. The draw sets key unorm_uniform to it + 1 when those
+ * values lie in [0, 1]. */
 #define SGX535_FS_UNIFORM_SCALAR 16u
 int32_t sgx535_fs_color_uniform(const struct sgx535_fs_instruction *, uint32_t count,
                                 uint8_t *channels, bool *bytes);

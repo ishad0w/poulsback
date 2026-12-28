@@ -5437,7 +5437,7 @@ static void color_leaves(const struct sgx535_fs_instruction *ir, uint32_t count,
         leaf[(*n)++] = ir[y].src[0], leaf[(*n)++] = ir[y].src[1];
 }
 /* Channel k reads dword FIRST + k, or FIRST alone (SCALAR). *BYTES: every other leaf is a texel, a
- * varying or a constant that is a channel by itself. */
+ * varying or a constant that is a channel by itself. False does not say that bytes cannot. */
 static int32_t color_uniform(const struct sgx535_fs_instruction *ir, uint32_t count, bool scalar,
                              uint8_t *channels, bool *bytes)
 {

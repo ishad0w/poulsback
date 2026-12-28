@@ -783,7 +783,7 @@ static void zero_uniform_draws(void)
 
 /* A colour matrix of one texel's R, G, B by uniforms (sgx535_fs_key color_matrix_f16): mpv's
  * form, the coefficients column-major at dwords 0-8, the offsets at 9-11. */
-static struct poulsback_fragment *matrix_program(void)
+static struct poulsback_fragment *matrix_program(bool fill)
 {
     static const nir_shader_compiler_options options = {0};
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "matrix");
@@ -811,8 +811,12 @@ static struct poulsback_fragment *matrix_program(void)
         for (unsigned k = 0; k < 3; k++)
             rgb[c] = nir_ffma(&b, nir_channel(&b, &tex->def, k), m[k], rgb[c]);
     }
-    nir_store_output(&b, nir_vec4(&b, rgb[0], rgb[1], rgb[2], nir_imm_float(&b, 1.0f)), zero,
-                     .write_mask = 15, .src_type = nir_type_float32,
+    nir_def *colour = nir_vec4(&b, rgb[0], rgb[1], rgb[2], nir_imm_float(&b, 1.0f));
+    if (fill)
+        colour = nir_fmul(&b, colour,
+                          nir_load_uniform(&b, 4, 32, zero, .base = 12, .range = 4,
+                                           .dest_type = nir_type_float32));
+    nir_store_output(&b, colour, zero, .write_mask = 15, .src_type = nir_type_float32,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "colour matrix");
@@ -831,7 +835,7 @@ static void color_matrix_draws(void)
                                     -0.21324861f, 2.11240179f,  1.79274107f, -0.53290933f,
                                     0.0f,         -0.97294508f, 0.30148267f, -1.13340222f};
     static struct cache_frame got, want;
-    struct poulsback_fragment *cached = matrix_program();
+    struct poulsback_fragment *cached = matrix_program(false);
     uint32_t counts[4] = {0};
     for (unsigned d = 0; cached && d < 4; d++) {
         float cb[8], m[12];
@@ -845,7 +849,7 @@ static void color_matrix_draws(void)
         cache_state(CHANGES, cb, &t, &s);
         s.cb0 = m, s.bytes = sizeof(m);
         cache_take(poulsback_fragment_draw(cached, &s, &why), &got);
-        struct poulsback_fragment *fresh = matrix_program();
+        struct poulsback_fragment *fresh = matrix_program(false);
         cache_state(CHANGES, cb, &t, &s);
         s.cb0 = m, s.bytes = sizeof(m);
         cache_take(fresh ? poulsback_fragment_draw(fresh, &s, &why) : NULL, &want);
@@ -1362,6 +1366,17 @@ static void wall_colours(void)
         CHECK(worst <= 2);
         poulsback_fragment_destroy(f);
 
+        /* A colour in range and then one with two channels past 1.0, on one program. The whole
+         * program's uniform colour is the alpha alone, which stays in range. */
+        f = wall_program(glow);
+        for (unsigned c = 0; c < 3; c++)
+            value[1][c] = 0.5f;
+        wall_draw(f, glow, value, 0.5f, false, &worst);
+        value[1][0] = value[1][1] = 4.0f;
+        wall_draw(f, glow, value, 0.5f, false, &worst);
+        CHECK(worst <= 2);
+        poulsback_fragment_destroy(f);
+
         /* the fade: down channel by channel and up again, twice */
         f = wall_program(glow);
         for (unsigned round = 0; round < 2; round++) {
@@ -1399,6 +1414,77 @@ static void wall_colours(void)
         printf("wall%s, 1296 mixes of values: %u steps off\n", glow ? " with glow" : "", worst);
         poulsback_fragment_destroy(f);
     }
+    compile_counts_end();
+}
+
+/* Draws F, a matrix_program(), with the colour matrix M and the fill colour FILL. Its instructions;
+ * *WORST: the largest distance of a byte from the exact value, in steps. */
+static uint32_t filled_matrix_draw(struct poulsback_fragment *f, const float m[12],
+                                   const float fill[4], unsigned *worst)
+{
+    static uint32_t seed = 1;
+    float cb[16], unused[8];
+    struct poulsback_fragment_texture t;
+    struct poulsback_fragment_state s;
+    const char *why = NULL;
+    cache_state(CHANGES, unused, &t, &s);
+    memcpy(cb, m, 12 * sizeof(float));
+    memcpy(cb + 12, fill, 4 * sizeof(float));
+    s.cb0 = cb, s.bytes = sizeof(cb);
+    const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &s, &why);
+    CHECK(bound && !why && !bound->phase2 && bound->iteration_count == 1 &&
+          bound->texture_mask == 1);
+    for (unsigned round = 0; bound && round < 32; round++) {
+        struct sgx535_sim sim = {0};
+        seed = seed * 1103515245u + 12345u;
+        const uint32_t texel = seed ^ seed >> 13;
+        memcpy(sim.sa, bound->constants, bound->constant_count * sizeof(uint32_t));
+        sim.pixel[0].pa[0] = texel;
+        CHECK(sgx535_sim_run(&sim, bound->words, bound->instruction_count));
+        for (unsigned c = 0; c < 4; c++) { /* R is byte 2 */
+            double v = c == 3 ? 1.0 : (double)m[9 + c];
+            for (unsigned k = 0; c < 3 && k < 3; k++)
+                v += (texel >> (16u - 8u * k) & 0xffu) / 255.0 * (double)m[3u * k + c];
+            v = fmin(fmax(v * (double)fill[c], 0.0), 1.0);
+            const unsigned at = c == 3 ? 24u : 16u - 8u * c;
+            const long d = (long)(sim.pixel[0].o[0] >> at & 0xffu) - lrint(v * 255.0);
+            *worst = MAX2(*worst, (unsigned)labs(d));
+        }
+    }
+    return bound ? bound->instruction_count : 0;
+}
+/* Video through its matrix and a fill colour, which bytes cannot take as the matrix in front of it
+ * is none: a fill of 1.0 leaves the matrix alone, and a fade of all channels together costs one
+ * form more, once. */
+static void filled_matrix(void)
+{
+    enum { FADE = 64 };
+    static const float matrix[12] = {1.164f, 1.164f,  1.164f, 0.0f,    -0.392f, 2.017f,
+                                     1.596f, -0.813f, 0.0f,   -0.874f, 0.532f,  -1.086f};
+    static const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    struct poulsback_fragment *f = matrix_program(false);
+    unsigned worst = 0;
+    uint64_t start[2], first[2], last[2];
+    const uint32_t alone = filled_matrix_draw(f, matrix, white, &worst);
+    poulsback_fragment_destroy(f);
+    f = matrix_program(true);
+    CHECK(filled_matrix_draw(f, matrix, white, &worst) == alone);
+    poulsback_fragment_destroy(f);
+    f = matrix_program(true);
+    for (unsigned round = 0; round < 2; round++) {
+        compile_counts(round ? first : start);
+        for (unsigned k = 0; k < FADE; k++) {
+            const float x = 1.0f - (float)(k < FADE / 2 ? k : FADE - k) / (float)FADE;
+            const uint32_t n = filled_matrix_draw(f, matrix, (const float[4]){x, x, x, x}, &worst);
+            CHECK(k ? n > alone : n == alone);
+        }
+    }
+    compile_counts(last);
+    printf("matrix x fill: %u instructions as without the fill, a fade: %u compiles in its first "
+           "turn, %u in the second, %u steps off\n",
+           alone, (unsigned)(first[0] - start[0]), (unsigned)(last[0] - first[0]), worst);
+    CHECK(worst <= 1 && last[0] == first[0] && first[0] - start[0] <= 3u);
+    poulsback_fragment_destroy(f);
     compile_counts_end();
 }
 
@@ -1478,6 +1564,15 @@ static void wall_folds(void)
                     &worst) == 1 &&
           worst <= 1);
     poulsback_fragment_destroy(f);
+    /* the glow's colour is the one that the form looks at: past 1.0 it leaves bytes, on the same
+     * program too */
+    f = wall_program(TINT);
+    float value[3][3] = {{0}, {1, 1, 1}, {0.5f, 0.5f, 0.5f}};
+    worst = 0;
+    const uint32_t bytes = wall_draw(f, TINT, value, 1.0f, true, &worst);
+    value[2][0] = 1.5f;
+    CHECK(wall_draw(f, TINT, value, 1.0f, true, &worst) > bytes && worst <= 2);
+    poulsback_fragment_destroy(f);
     /* A colour out of range is F32, where each 1.0 saves a product. One of 0 in every channel
      * leaves no uniform colour, and the whole program is the shortest. */
     uint32_t n[3];
@@ -1506,6 +1601,10 @@ static void wall_folds(void)
     wall_no_longer(LIT, (const float[3][3]){{0}, {1, 1, 1}, {0}},
                    (const float[3][3]){{0}, {0.9f, 0.9f, 0.9f}, {0}}, 0.0f, false, true,
                    "a light, alpha 0");
+    /* beside a glow that keeps its colour the 1.0s of a tint make room for that one in bytes */
+    wall_no_longer(TINT, (const float[3][3]){{0}, {1, 1, 1}, {0.5f, 0.5f, 0.5f}},
+                   (const float[3][3]){{0}, {0.9f, 0.9f, 0.9f}, {0.5f, 0.5f, 0.5f}}, 0.0f, true,
+                   true, "a tint of 1.0, alpha 0, dim glow");
 }
 
 static void fragment_cache_one_change(void)
@@ -13627,6 +13726,7 @@ int main(void)
     wall_colours();
     lit_ones();
     wall_folds();
+    filled_matrix();
     rg8_swap();
     packed_col0_draws();
     byte_attribute_draws();

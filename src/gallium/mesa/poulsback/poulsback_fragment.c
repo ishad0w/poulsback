@@ -91,9 +91,10 @@ struct poulsback_fragment {
     struct reduction reduction[REDUCTIONS];
     uint8_t reductions; /* those in use: the first ones the draws asked for */
     /* The products of the whole program's uniform colour, and of the one it has once its added
-     * uniforms are 0 (JOINT, as color_uniform and color_channels). While the colour is there and in
-     * range, a 1.0 in color_ones needs no fold and those of joint_ones fold together only. */
-    uint32_t color_ones, joint_ones;
+     * uniforms are 0 and those of joint_rest folded (JOINT, as color_uniform and color_channels).
+     * While the colour is there and in range, a 1.0 in color_ones needs no fold and those of
+     * joint_ones fold together only, where none of joint_zero is 0. */
+    uint32_t color_ones, joint_ones, joint_zero, joint_rest;
     int32_t joint_uniform;
     uint8_t joint_channels;
     uint32_t colors; /* the TC slots of the secondary and back colours */
@@ -202,16 +203,31 @@ static uint32_t color_products(const struct sgx535_fs_products *p, int32_t first
 static void color_ones(struct poulsback_fragment *f)
 {
     const struct reduction *whole = &f->reduction[0];
-    f->color_ones = color_products(&f->products, whole->color_uniform, whole->color_channels);
-    struct sgx535_fs_instruction *ir = f->products.terms ? malloc(f->ir.count * sizeof(*ir)) : NULL;
+    const uint32_t own = color_products(&f->products, whole->color_uniform, whole->color_channels);
+    if (whole->color_bytes)
+        f->color_ones = own;
+    const uint32_t terms = f->products.terms;
+    if (!terms && (whole->color_bytes || whole->color_uniform < 0))
+        return;
+    struct sgx535_fs_instruction *ir = malloc(f->ir.count * sizeof(*ir));
     if (!ir) /* without the memory each 1.0 counts by itself */
         return;
-    bool bytes;
-    sgx535_fs_fold_products(f->ir.ir, f->ir.count, f->products.terms, 0, ir);
-    f->joint_uniform = sgx535_fs_color_uniform(ir, f->ir.count, &f->joint_channels, &bytes);
-    if (bytes)
-        f->joint_ones =
+    /* the added uniforms at 0, then every product but the colour's folded too */
+    uint32_t rest = 0;
+    for (unsigned round = 0; round < 2 && !f->joint_ones; round++) {
+        bool bytes;
+        sgx535_fs_fold_products(f->ir.ir, f->ir.count, terms, rest, ir);
+        f->joint_uniform = sgx535_fs_color_uniform(ir, f->ir.count, &f->joint_channels, &bytes);
+        const uint32_t ones =
             color_products(&f->products, f->joint_uniform, f->joint_channels) & ~f->color_ones;
+        if (bytes) {
+            const uint32_t rgb =
+                color_products(&f->products, f->joint_uniform, f->joint_channels & (uint8_t)~8u);
+            f->joint_ones = ones, f->joint_rest = rest;
+            f->joint_zero = ones & (rgb | ~own);
+        }
+        rest = (uint32_t)((UINT64_C(1) << f->products.count) - 1u) & ~(terms | (ones ? ones : own));
+    }
     free(ir);
 }
 
@@ -1666,9 +1682,10 @@ static uint8_t reduction(struct poulsback_fragment *f, const struct poulsback_fr
     /* a uniform colour that may enter in bytes costs nothing at 1.0, which fades pass */
     if (one & f->color_ones && color_range(&f->reduction[0], s))
         one &= ~f->color_ones;
-    /* a channel of 0 is folded, which leaves F32, where each 1.0 saves its product */
-    if (one & f->joint_ones && ~one & f->joint_ones && !(zero & f->joint_ones) &&
-        !(~zero & f->products.terms) &&
+    /* A channel of 0 is folded, which leaves F32, where each 1.0 saves its product. The whole
+     * program's colour keeps its bytes in the others where that is the alpha. */
+    if (one & f->joint_ones && ~one & f->joint_ones && !(zero & f->joint_zero) &&
+        !(~zero & f->products.terms) && !(~(zero | one) & f->joint_rest) &&
         unorm_range(f->joint_uniform, f->joint_channels, color_dwords(f->joint_channels), s))
         one &= ~f->joint_ones;
     for (uint32_t m = f->products.units; zero | one && m; m &= m - 1u) {
