@@ -1250,6 +1250,8 @@ numbers in [draw-price.txt](../../src/gallium/mesa/poulsback/tests/draw-price.tx
 | --- | --- |
 | `plain` | a triangle by an element buffer, nothing changed since the last |
 | `joined` | a strip from a vertex buffer, nothing changed: the driver collects the calls |
+| `pointruns` | four aliased points from a vertex buffer, nothing changed: the driver collects the calls |
+| `smoothruns` | the same under `GL_POINT_SMOOTH`: each call is drawn at once, as sprites |
 | `texture` | a triangle from a buffer under another texture |
 | `uniform` | a triangle from a buffer by a GLSL program with another matrix and colour |
 | `begin` | a `glBegin` strip under another texture, as Quake draws |

@@ -5,5 +5,7 @@ arrays 32938
 begin 26044
 joined 2241
 plain 15385
+pointruns 2202
+smoothruns 15904
 texture 20990
 uniform 18056

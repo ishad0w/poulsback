@@ -4,8 +4,8 @@
 /* The plain draws whose instructions tools/draw_price.py counts under callgrind and compares with
  * draw-price.txt: what a game's draw costs the CPU in Mesa and this driver, through a real GL
  * context of the locked Mesa on the product's screen, over the capability table's kernel
- * (test_captable_kernel.c). None of them has a rare feature, so a test for one that runs in every
- * draw shows here, but for what it leaves to the C library, such as a long memcmp.
+ * (test_captable_kernel.c). None of them but the smooth points has a rare feature, so a test for one
+ * that runs in every draw shows here, but for what it leaves to the C library, such as a long memcmp.
  *
  * price_KIND makes the draws that are counted and nothing else: the caches and the variants have
  * settled before it, in two frames of the same draws, and the frame it draws into is open. Without
@@ -109,6 +109,13 @@ __attribute__((noipa)) static void price_joined(unsigned n)
 {
     for (unsigned i = 0; i < n; i++)
         DrawArrays(GL_TRIANGLE_STRIP, 4 * (i & 3), 4);
+}
+/* Points of a buffer; nothing changes between two. The driver collects the calls of aliased points and
+ * draws those of smooth ones at once, as sprites. */
+__attribute__((noipa)) static void price_points(unsigned n)
+{
+    for (unsigned i = 0; i < n; i++)
+        DrawArrays(GL_POINTS, 4 * (i & 3), 4);
 }
 /* A triangle from a buffer, under another texture each. */
 __attribute__((noipa)) static void price_texture(unsigned n)
@@ -287,6 +294,10 @@ int main(void)
     price("plain", price_plain, 256);
     GL(BindBuffer)(GL_ELEMENT_ARRAY_BUFFER, 0);
     price("joined", price_joined, 8);
+    price("pointruns", price_points, 8);
+    Enable(GL_POINT_SMOOTH);
+    price("smoothruns", price_points, 256);
+    Disable(GL_POINT_SMOOTH);
     price("texture", price_texture, 256);
     GL(UseProgram)(program);
     price("uniform", price_uniform, 256);
