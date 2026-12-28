@@ -18,6 +18,9 @@
 #include <string.h>
 
 #define VARIANTS 4u
+/* eight layouts, and room for the two with biases that a draw can ask for before its plain one takes
+ * their place */
+#define REFUSED 10u
 struct layout {
     bool used;
     uint8_t components[SGX535_VERTEX_INPUTS];
@@ -57,8 +60,6 @@ struct poulsback_vertex_shader {
     struct variant variant[VARIANTS];
     unsigned next;
     unsigned last;
-    struct layout failed; /* the last layout that did not link: not linked again */
-    struct layout failed_biased;
     /* the program last returned is from scratch or shorter: the draw's IR is that one */
     bool use_scratch, use_shorter;
     bool edge_flags;
@@ -83,6 +84,10 @@ struct poulsback_vertex_shader {
     struct poulsback_vertex_shader *lined;
     bool narrow_tried, line_tried;
     float narrow[4];
+    /* the last REFUSED layouts that did not link, or NULL before the first: not linked again. A draw
+     * asks for its biased ones first, and a mesh's draws may take turns with several. */
+    struct layout *refused;
+    unsigned next_refused;
     /* last: the shader is allocated to its last instruction */
     struct sgx535_vertex_nir_program ir;
 };
@@ -477,6 +482,7 @@ void poulsback_vertex_shader_destroy(struct poulsback_vertex_shader *vs)
             free(vs->variant[i].biased);
             free(vs->variant[i].code);
         }
+        free(vs->refused);
     }
     free(vs);
 }
@@ -583,14 +589,15 @@ bool poulsback_vertex_forms_expand(const struct sgx535_vertex_sampler forms[SGX5
     return false;
 }
 
-/* A copy of P with the reads that FORMS expand made in USE; NULL: no memory, or past the program's
- * limits. */
+/* A copy of P with the reads that FORMS expand made in USE, with SPILL also uniforms read from the
+ * draw's copy to make room for their constants; NULL: no memory, or past the program's limits. */
 static struct sgx535_vertex_nir_program *
 expanded_ir(const struct sgx535_vertex_nir_program *p,
-            const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS])
+            const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS], bool spill)
 {
     struct sgx535_vertex_nir_program *x = malloc(sizeof(*x));
-    if (x && sgx535_vertex_nir_texture(p, forms, x) == SGX535_VERTEX_OK)
+    if (x && (spill ? sgx535_vertex_nir_texture_spill(p, forms, x)
+                    : sgx535_vertex_nir_texture(p, forms, x)) == SGX535_VERTEX_OK)
         return x;
     free(x);
     return NULL;
@@ -743,11 +750,11 @@ layout_link(const struct sgx535_vertex_nir_program *p,
     return sgx535_vertex_nir_link_step(p, components, tc, tc_count, clip_planes, forms, step, out);
 }
 /* Links P for L into OUT, with L's biases and the USE reads of FORMS in a copy of it, *DERIVED
- * (NULL without either). STEP as in sgx535_vertex_nir_link_step. RANGE comes from the
- * link alone: a copy that cannot be made is UNSUPPORTED. */
+ * (NULL without either). STEP as in sgx535_vertex_nir_link_step, SPILL as in expanded_ir. RANGE
+ * comes from the link alone: a copy that cannot be made is UNSUPPORTED. */
 static enum sgx535_vertex_status
 link_program(const struct sgx535_vertex_nir_program *p, const struct layout *l,
-             const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
+             const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS], bool spill,
              enum sgx535_vertex_step step, struct sgx535_vertex_nir_program **derived,
              struct sgx535_vertex_code *out)
 {
@@ -759,7 +766,7 @@ link_program(const struct sgx535_vertex_nir_program *p, const struct layout *l,
     }
     *derived = biased;
     if (poulsback_vertex_forms_expand(forms)) {
-        *derived = expanded_ir(biased ? biased : p, forms);
+        *derived = expanded_ir(biased ? biased : p, forms, spill);
         free(biased);
         if (!*derived)
             return SGX535_VERTEX_UNSUPPORTED;
@@ -783,16 +790,16 @@ static uint32_t duration(const struct sgx535_vertex_code *code)
  * less time and a round of its loops no more. IR counts do not tell: an access to scratch memory is
  * several instructions, which wait. */
 static bool faster(const struct sgx535_vertex_nir_program *p, const struct layout *l,
-                   const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
+                   const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS], bool spill,
                    struct sgx535_vertex_nir_program **derived, struct sgx535_vertex_code *code)
 {
     struct sgx535_vertex_nir_program *other = NULL;
     struct sgx535_vertex_code *made = malloc(sizeof(*made));
     if (!made)
         return false;
-    const bool taken =
-        link_program(p, l, forms, SGX535_VERTEX_STEP_ORDINARY, &other, made) == SGX535_VERTEX_OK &&
-        duration(made) < duration(code) && made->loop_weight <= code->loop_weight;
+    const bool taken = link_program(p, l, forms, spill, SGX535_VERTEX_STEP_ORDINARY, &other,
+                                    made) == SGX535_VERTEX_OK &&
+                       duration(made) < duration(code) && made->loop_weight <= code->loop_weight;
     if (taken) {
         memcpy(code, made, sgx535_vertex_code_bytes(made));
         free(*derived);
@@ -829,6 +836,55 @@ const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs)
     free(code);
     return reason;
 }
+/* The components of the SCALED coordinates: one is two MADs whatever its words, so all of them are
+ * one layout. */
+static uint64_t scaled_mask(const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint32_t scaled)
+{
+    uint64_t mask = 0;
+    for (uint32_t t = 0; t < tc_count; t++)
+        if (scaled >> t & 1u && !(tc[t].location & (SGX535_VERTEX_TWIN | SGX535_VERTEX_FROM_Z)))
+            mask |= UINT64_C(3) << 4u * t;
+    return mask;
+}
+/* Whether L is known not to link: by its own entry, or by that of the same layout without L's biases,
+ * which only add to a program. PLAIN: the BIASED of that one. */
+static bool refused_layout(const struct poulsback_vertex_shader *vs, const struct layout *l,
+                           uint64_t plain)
+{
+    for (unsigned i = 0; vs->refused && i < REFUSED; i++) {
+        const uint64_t biased = vs->refused[i].biased;
+        if ((biased == l->biased || biased == plain) &&
+            same_layout(&vs->refused[i], l->components, l->tc, l->tc_count, l->clip_planes,
+                        l->sampler, biased, l->scaled))
+            return true;
+    }
+    return false;
+}
+/* Notes that L does not link. One without biases (PLAIN as above) takes the place of all those of the
+ * same layout with some, which the draw asked for before it: a layout keeps one entry. */
+static void refuse_layout(struct poulsback_vertex_shader *vs, const struct layout *l,
+                          uint64_t plain)
+{
+    struct layout *entry = NULL;
+    if (!vs->refused)
+        vs->refused = calloc(REFUSED, sizeof(*vs->refused));
+    if (!vs->refused)
+        return;
+    for (unsigned i = 0; i < REFUSED; i++) {
+        struct layout *old = &vs->refused[i];
+        if ((l->biased == plain || l->biased == old->biased) &&
+            same_layout(old, l->components, l->tc, l->tc_count, l->clip_planes, l->sampler,
+                        old->biased, l->scaled))
+            old->used = false;
+        if (!entry && !old->used)
+            entry = &vs->refused[i];
+    }
+    if (!entry) {
+        entry = &vs->refused[vs->next_refused];
+        vs->next_refused = (vs->next_refused + 1u) % REFUSED;
+    }
+    *entry = *l;
+}
 const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased(
     struct poulsback_vertex_shader *vs, const uint8_t components[SGX535_VERTEX_INPUTS],
     const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
@@ -854,10 +910,7 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
         bias = output_bias(bias, tc, tc_count, &aligned);
         mask = bias_mask(bias);
         scaled = bias->scaled;
-        /* a scaled coordinate is two MADs whatever its words: one layout for all of them */
-        for (uint32_t t = 0; t < tc_count; t++)
-            if (scaled >> t & 1u && !(tc[t].location & (SGX535_VERTEX_TWIN | SGX535_VERTEX_FROM_Z)))
-                mask |= UINT64_C(3) << 4u * t;
+        mask |= scaled_mask(tc, tc_count, scaled);
     }
     for (unsigned n = 0, i = vs->last; n < VARIANTS; n++, i = (i + 1u) % VARIANTS)
         if (same_layout(&vs->variant[i].layout, components, tc, tc_count, clip_planes, key, mask,
@@ -871,18 +924,20 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
             vs->last = i;
             return &vs->variant[i].program;
         }
-    if (same_layout(mask || scaled ? &vs->failed_biased : &vs->failed, components, tc, tc_count,
-                    clip_planes, key, mask, scaled))
-        return NULL;
     memcpy(layout.components, components, SGX535_VERTEX_INPUTS);
     memcpy(layout.sampler, key, sizeof(layout.sampler));
     layout.biased = mask;
     layout.scaled = scaled;
     uint32_t outputs = 4u + (uint32_t)util_bitcount(clip_planes);
+    bool other = mask || scaled; /* the draw has a plainer layout to take */
     for (uint32_t t = 0; t < tc_count; t++) {
         layout.tc[t] = tc[t];
         outputs += tc[t].components;
+        other |= (tc[t].location & SGX535_VERTEX_TWIN) != 0;
     }
+    const uint64_t plain = scaled_mask(tc, tc_count, scaled);
+    if (refused_layout(vs, &layout, plain))
+        return NULL;
     /* A failed link leaves the slot's variant as it was. */
     v = &vs->variant[vs->next];
     struct sgx535_vertex_code *code = malloc(sizeof(*code));
@@ -890,23 +945,28 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
         return NULL;
     enum sgx535_vertex_status status[ARRAY_SIZE(programs)];
     bool linked = false;
-    for (unsigned n = 0;
-         !linked && outputs <= vs->outputs && n < SGX535_VERTEX_STEPS * ARRAY_SIZE(programs); n++) {
-        const enum sgx535_vertex_step step = (enum sgx535_vertex_step)(n / ARRAY_SIZE(programs));
+    /* All of it again with uniforms read from the draw's copy, for the plain layout alone: a draw
+     * asks for the others first, and what draws without that keeps its program. */
+    const unsigned turn = SGX535_VERTEX_STEPS * ARRAY_SIZE(programs),
+                   ends = !other && poulsback_vertex_forms_expand(forms) ? 2u * turn : turn;
+    for (unsigned n = 0; !linked && outputs <= vs->outputs && n < ends; n++) {
+        const bool spill = n >= turn;
+        const enum sgx535_vertex_step step =
+            (enum sgx535_vertex_step)(n % turn / ARRAY_SIZE(programs));
         from = n % ARRAY_SIZE(programs);
         if (!programs[from] || (step && status[from] != SGX535_VERTEX_RANGE))
             continue;
-        status[from] = link_program(programs[from], &layout, forms, step, &biased, code);
+        status[from] = link_program(programs[from], &layout, forms, spill, step, &biased, code);
         linked = status[from] == SGX535_VERTEX_OK;
         /* two programs of which one has arrays in scratch: the faster one draws */
         for (unsigned k = from + 1u; linked && !step && k < ARRAY_SIZE(programs); k++)
             if (programs[k] && (in_scratch(programs[from]) || in_scratch(programs[k])) &&
-                faster(programs[k], &layout, forms, &biased, code))
+                faster(programs[k], &layout, forms, spill, &biased, code))
                 from = k;
     }
     if (!linked) {
         free(code);
-        *(mask || scaled ? &vs->failed_biased : &vs->failed) = layout;
+        refuse_layout(vs, &layout, plain);
         return NULL;
     }
     free(v->code);

@@ -70,6 +70,7 @@ class FsPinsTests(unittest.TestCase):
             "vs-skin.vert": ["vertex-instructions-at-most"],
             "vs-skin-limit.vert": ["vertex-instructions-at-most"],
             "vs-lights-registers.vert": ["vertex-instructions-at-most"],
+            "vs-texture-fetched.vert": ["vertex-fetches-at-least"],
         }.items():
             with self.subTest(name=name):
                 self.assertEqual(fs_pins.statements(ROOT / "tests/compiler" / name)[0], stated)
@@ -84,14 +85,14 @@ class FsPinsTests(unittest.TestCase):
             "// reserved-constants 32\n",
             "b.frag": "// a number of at most 2, refused as phis\n",
             "c.frag": "// refused-as more than 10 varyings\n",
-            "d.vert": "// vertex-instructions-at-most 9\n",
+            "d.vert": "// vertex-instructions-at-most 9\n// vertex-fetches-at-least 1\n",
         }
         bad = [
             "instruction-at-most 1", "instructions-at-most: 1", "instructions-at-most",
             "instructions-at-most  1", "instructions-at-most\n// 1", "instructions-at-most 1,000",
             "instructions-at-most 1x", "Instructions-at-most 1", "instructions_at_most 1",
             "wait-at-most 1", "compare-marks 3", "compare-mark 3 5", "refused-as: phis",
-            "refuse-as phis", "vertex-instructions-at-most 1",
+            "refuse-as phis", "vertex-instructions-at-most 1", "vertex-fetches-at-least 1",
             "waits-at-most 1 waits-at-most 0", "reserved-constant 32", "reserve-constants 32",
             "reserved_constants 32", "reserved-constants: 32", "reserved-constants",
         ]  # fmt: skip

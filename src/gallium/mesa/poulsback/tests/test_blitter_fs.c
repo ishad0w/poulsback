@@ -492,6 +492,14 @@ enum {
  * process, POULSBACK_METRICS, removed at exit), writes a sample and reads it back;
  * compile_counts_end turns them off again for the cases that run unmeasured. */
 static char counts_directory[] = "/tmp/poulsback-blitter-metrics-XXXXXX", counts_file[96];
+/* The layouts that VS remembers as refused. */
+static unsigned refused_layouts(const struct poulsback_vertex_shader *vs)
+{
+    unsigned count = 0;
+    for (unsigned i = 0; vs->refused && i < REFUSED; i++)
+        count += vs->refused[i].used;
+    return count;
+}
 static void compile_counts_remove(void)
 {
     unlink(counts_file);
@@ -10048,6 +10056,93 @@ static void vertex_texture_float_bones(void)
     glsl_type_singleton_decref();
 }
 
+/* Such a texture beside UNIFORMS dwords of uniforms, as a lit skinned vertex has. With more than 111
+ * the four planes' words do not fit SA beside them: the plain layout then reads some uniforms from
+ * the draw's copy. Only that one does, for a draw asks for the others first, and a form of one
+ * plane needs none of it. */
+static void vertex_texture_full_table(void)
+{
+    static struct poulsback_fragment_texture t[SGX535_VERTEX_SAMPLERS];
+    static uint32_t out[SGX535_VERTEX_CONSTANTS];
+    static float cb0[128];
+    struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS];
+    uint8_t components[SGX535_VERTEX_INPUTS];
+    const struct sgx535_vertex_tc tc = {VARYING_SLOT_VAR0, 4, 0};
+    const struct poulsback_vertex_bias bias = {.word = {{1u}}};
+    memset(components, 4, sizeof(components));
+    for (unsigned w = 0; w < ARRAY_SIZE(cb0); w++)
+        cb0[w] = 0.5f + (float)w;
+    glsl_type_singleton_init_or_ref();
+    for (unsigned uniforms = 110; uniforms <= 120u; uniforms += 5u) {
+        const bool full = uniforms > 111u;
+        const char *refusal = NULL;
+        uint32_t mask_slot;
+        nir_builder b =
+            nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &vertex_options, "full-table");
+        nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in"),
+                     *pos =
+                         nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos"),
+                     *var =
+                         nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "var");
+        in->data.location = VERT_ATTRIB_GENERIC0;
+        pos->data.location = VARYING_SLOT_POS;
+        var->data.location = VARYING_SLOT_VAR0;
+        nir_def *v = nir_load_var(&b, in), *sum = nir_channel(&b, v, 0);
+        for (unsigned w = 0; w < uniforms; ++w)
+            sum = nir_fadd(&b, sum,
+                           nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0), .base = (int)w,
+                                            .range = 1, .dest_type = nir_type_float32));
+        nir_store_var(&b, pos,
+                      &texture_lod(&b, 1, nir_channels(&b, v, 3), nir_imm_float(&b, 0.0f))->def,
+                      0xf);
+        nir_store_var(&b, var, nir_vec4(&b, sum, sum, sum, sum), 0xf);
+        struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+        ralloc_free(b.shader);
+        CHECK(vs && !refusal && !vs->ir.cb0_words);
+        t[1].plane_bytes = 0x4000u;
+        t[1].form.result = SGX535_FS_RESULT_F32;
+        poulsback_vertex_forms(2u, t, forms);
+        CHECK(poulsback_vertex_shader_program_biased(vs, components, &tc, 1, 0, forms, NULL) &&
+              !program_ir(vs)->cb0_words);
+        t[1].form.result = SGX535_FS_RESULT_F32X4;
+        poulsback_vertex_forms(2u, t, forms);
+        CHECK(!poulsback_vertex_shader_program_biased(vs, components, &tc, 1, 0, forms, &bias) ==
+              full);
+        const struct poulsback_frame_gpu_program *program =
+            poulsback_vertex_shader_program_biased(vs, components, &tc, 1, 0, forms, NULL);
+        CHECK(program);
+        if (!program) {
+            poulsback_vertex_shader_destroy(vs);
+            continue;
+        }
+        /* draws that take turns with several refused layouts link none of them again */
+        for (unsigned n = 0; full && n < 9u; n++) {
+            const struct poulsback_vertex_bias turn = {.word = {{1u, n % 3u & 1u, n % 3u >> 1}}};
+            CHECK(
+                !poulsback_vertex_shader_program_biased(vs, components, &tc, 1, 0, forms, &turn) &&
+                poulsback_vertex_shader_program_biased(vs, components, &tc, 1, 0, forms, NULL) ==
+                    program &&
+                refused_layouts(vs) == (n < 3u ? n + 1u : 3u));
+        }
+        unsigned dims[8];
+        CHECK(smp_dims(program->words, program->instruction_count, dims, 8) == 4u);
+        const struct sgx535_vertex_nir_program *p = program_ir(vs);
+        CHECK(!!p->cb0_words == full);
+        const uint32_t words =
+            poulsback_vertex_shader_constants(vs, cb0, sizeof(cb0), VERTEX_ROUNDS, out, &mask_slot);
+        CHECK(words == p->constant_count && !!mask_slot == full &&
+              poulsback_vertex_shader_textures(vs, t, out));
+        for (uint32_t k = 0; k < words; k++)
+            CHECK(p->constant[k].kind != SGX535_VERTEX_WORD ||
+                  !memcmp(&out[k], &cb0[p->constant[k].value], sizeof(out[k])));
+        /* a constant buffer that ends before a fetched dword is refused as for an SA one */
+        CHECK(!full || !poulsback_vertex_shader_constants(vs, cb0, 4u * p->cb0_words - 4u,
+                                                          VERTEX_ROUNDS, out, &mask_slot));
+        poulsback_vertex_shader_destroy(vs);
+    }
+    glsl_type_singleton_decref();
+}
+
 /* The box route's vertex side (docs/internals/mesa/resources.md#npot-repeat-inside-the-box): a copy of an
  * input's s and t is that input's (poulsback_vertex_shader_tc_input), a scaled copy is not; the
  * biased layout adds 1/(128 w) and 1/(128 h) to the copy alone, as two words the draw's constant
@@ -11216,7 +11311,7 @@ static void vertex_array_link(void)
                             : loop_cost(&vs->ir, &trees_bare)));
         }
         CHECK(loop_cost(&vs->ir, &trees_bare) != loop_cost(vs->scratch, &scratch_textured));
-        CHECK(program[0] != program[1] && vs->scratch && !vs->failed.used);
+        CHECK(program[0] != program[1] && vs->scratch && !refused_layouts(vs));
         poulsback_vertex_shader_destroy(vs);
     }
 
@@ -11585,6 +11680,16 @@ static void vertex_replacement_link(void)
             CHECK((sgx535_vertex_nir_link_forms(&vs->ir, components, tc, 1, 0, vertex_no_forms,
                                                 &code) == SGX535_VERTEX_OK) == fits);
         }
+        /* what no step links is not linked again */
+        uint64_t links[2][2] = {{0}};
+        for (unsigned ask = 0; !fits && ask < 2u; ask++) {
+            CHECK(!poulsback_vertex_shader_program_biased(vs, components, tc, 1, 0, vertex_no_forms,
+                                                          NULL) &&
+                  refused_layouts(vs) == 1u);
+            compile_counts(links[ask]);
+        }
+        compile_counts_end();
+        CHECK(links[1][1] == links[0][1]);
         poulsback_vertex_shader_destroy(vs);
         shader->info.next_stage = MESA_SHADER_FRAGMENT;
         vs = poulsback_vertex_shader_create(shader, &refusal);
@@ -11659,6 +11764,76 @@ static nir_shader *rolling_shader(unsigned live, bool table)
         0xf);
     nir_validate_shader(b.shader, "rolling");
     return b.shader;
+}
+/* A program without a branch, as a bias needs, that holds 76 values: it sums them up and starts from
+ * the sum to read them again. */
+static nir_shader *holding_shader(void)
+{
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &vertex_options, "holding");
+    nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in"),
+                 *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos"),
+                 *tex = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "tex");
+    in->data.location = VERT_ATTRIB_GENERIC0;
+    pos->data.location = VARYING_SLOT_POS;
+    tex->data.location = VARYING_SLOT_TEX0;
+    nir_def *v = nir_load_var(&b, in), *sum = nir_channel(&b, v, 0), *held[76];
+    for (unsigned k = 0; k < ARRAY_SIZE(held); k++)
+        held[k] = nir_fadd(&b, nir_fmul_imm(&b, nir_channel(&b, v, k % 4u), 1.25 + k),
+                           nir_channel(&b, v, k / 4u % 4u));
+    for (unsigned pass = 0; pass < 2u; pass++)
+        for (unsigned k = 0; k < ARRAY_SIZE(held); k++)
+            sum = nir_fadd(&b, nir_fmul(&b, sum, nir_channel(&b, v, k % 3u)),
+                           held[pass ? (7u * k + 3u) % ARRAY_SIZE(held) : k]);
+    nir_store_var(&b, pos, v, 0xf);
+    nir_store_var(&b, tex, nir_vec4(&b, sum, nir_channel(&b, v, 1), sum, sum), 0xf);
+    return b.shader;
+}
+/* A shader with MANY layouts that no step links and four that link, whose draws take turns: after the
+ * first round nothing is linked again. The draws ask as gpu_draw does, which can have two biases to
+ * try before the plain layout; the shader keeps one entry for the three. */
+static void vertex_refused_beside(unsigned many)
+{
+    static const struct poulsback_vertex_bias bias[2] = {{.word = {{1u, 1u}}}, {.word = {{1u}}}};
+    const struct poulsback_frame_gpu_program *own[4] = {NULL};
+    uint64_t links[3][2];
+    const char *refusal = NULL;
+    CHECK(many <= 8u);
+    glsl_type_singleton_init_or_ref();
+    nir_shader *shader = holding_shader();
+    compile_counts(links[0]);
+    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(shader, &refusal);
+    CHECK(vs && !refusal);
+    for (unsigned round = 0; round < 10u; round++) {
+        if (round == 1u)
+            compile_counts(links[1]);
+        for (unsigned n = 0; n < 4u + many; n++) {
+            /* the four between the others */
+            const unsigned l = n < 8u ? (n & 1u ? 4u + n / 2u : n / 2u) : n, coordinates = l >= 4u;
+            uint8_t components[SGX535_VERTEX_INPUTS];
+            memset(components, coordinates ? (l < 8u ? 4 : 3) : 1 + (int)l, sizeof(components));
+            const struct sgx535_vertex_tc tc = {VARYING_SLOT_TEX0, (uint8_t)(4u - l % 4u), 0},
+                                          *t = coordinates ? &tc : NULL;
+            for (unsigned k = 0; coordinates && k < 2u; k++)
+                CHECK(!poulsback_vertex_shader_program_biased(vs, components, t, 1, 0, NULL,
+                                                              &bias[k]));
+            const struct poulsback_frame_gpu_program *got = poulsback_vertex_shader_program_biased(
+                vs, components, t, coordinates, 0, NULL, NULL);
+            CHECK(!got == coordinates);
+            if (!coordinates && !round)
+                own[l] = got;
+            CHECK(coordinates || got == own[l]);
+        }
+    }
+    compile_counts(links[2]);
+    compile_counts_end();
+    if (links[2][1] != links[1][1])
+        fprintf(stderr, "vertex_refused_beside(%u): %u links in nine rounds\n", many,
+                (unsigned)(links[2][1] - links[1][1]));
+    CHECK(links[1][1] > links[0][1] && links[2][1] == links[1][1]);
+    CHECK(refused_layouts(vs) == many);
+    poulsback_vertex_shader_destroy(vs);
+    ralloc_free(shader);
+    glsl_type_singleton_decref();
 }
 /* Shaders whose only program a later step of the link alone takes: the driver keeps them (the trial
  * refuses none) and draws them. With the table the first program is refused, and the shorter one is
@@ -13113,6 +13288,9 @@ int main(void)
     vertex_shorter_link();
     vertex_replacement_link();
     vertex_later_steps();
+    vertex_refused_beside(4);
+    vertex_refused_beside(6);
+    vertex_refused_beside(8);
     vertex_matrix_link();
     vertex_clip_link();
     vertex_output_limit();
@@ -13122,6 +13300,7 @@ int main(void)
     vertex_texture_constants();
     vertex_texture_draw();
     vertex_texture_float_bones();
+    vertex_texture_full_table();
     vertex_texel_bias();
     drawtex_texcoord();
     vertex_texture_cube_draw();

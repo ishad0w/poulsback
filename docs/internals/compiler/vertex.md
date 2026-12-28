@@ -568,7 +568,9 @@ link by a later step alone. The draw then runs it with up to 64 temporaries, tho
 links within 48. Both draw the same; the biased one saves the fragment program's work on the
 coordinates.
 
-Failed attempts leave the caller's output untouched.
+Failed attempts leave the caller's output untouched. The shader remembers the last eight layouts
+that did not link, so draws that take turns with up to eight of them link nothing again
+(`vertex_refused_beside` in `test_blitter_fs.c`).
 
 ## PDS and task words
 
@@ -829,15 +831,33 @@ stages read the same values from the same words:
 
 The taps of a bilinear read are folded as they are read, so at most four tap
 results are live. A read whose expansion is past the program's limits (4095
-instructions, 128 SA words, the temporaries) is refused by name for its draw. One
-read of a 2048-sided trilinear chain fits, of RGBA8, sRGB, RGBA16F or depth, wrapped in
-USE or not; the trilinear sRGB one is 2352 instructions.
+instructions, 128 SA words, the temporaries) is refused by name for its draw; for the
+SA words only when moving uniforms out of them, below, does not help. One read of a
+2048-sided trilinear chain fits, of RGBA8, sRGB, RGBA16F or depth, wrapped in USE or
+not; the trilinear sRGB one is 2352 instructions.
 
 The new reads name `SGX535_VERTEX_STATE` constants (the fragment stage's
 constant kind and value), which the draw fills as the fragment stage fills that
 constant from the same capture. The first state words that the reads of a unit name take the place
 of the unit's `SGX535_VERTEX_TEXTURE` constants, which no read uses any more. A sampler without
 `expand` keeps the read above.
+
+The adapter does not know a texture's format, so it may have filled SA with uniforms, and an RGBA32F
+texture needs nine words more than its first three: a skinned vertex with lights and shadows that
+reads its bones from one. Such a program is expanded with uniforms read from the draw's copy, as
+those past SA are (`sgx535_vertex_nir_texture_spill`):
+
+- It takes one vec4 of CB0 after another until the constants fit, first the one that frees the most
+  words, then the one with the fewest reads, a read inside a loop counted four times.
+- Each block of code loads a vec4 once, six instructions and a move for each dword that it reads.
+- A uniform stays in SA if the position or an output copies it, or if an instruction that is the
+  same for the whole task reads it: a branch may depend on that value, and a load leaves the invalid
+  instances out.
+
+Only the plain layout of a draw comes to this, after all of its programs were refused by every step
+of the [link](#linking-and-scheduling), so no draw that links otherwise changes its program. A
+program whose constants fit does not come to it, and one whose expansion runs out of instructions on
+the way is refused there, since a further fetch only adds to the expansion.
 
 ### LOD cutoff for NEAREST_MIPMAP with LINEAR magnification
 

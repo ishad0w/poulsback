@@ -272,6 +272,13 @@ enum sgx535_vertex_status
 sgx535_vertex_nir_texture(const struct sgx535_vertex_nir_program *p,
                           const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
                           struct sgx535_vertex_nir_program *out);
+/* The same for a program that has no room for the constants of its reads: as many CB0 dwords as
+ * that takes, a vec4 at a time, are read from the draw's copy. UNSUPPORTED for one that has the
+ * room or meets another limit, which this does not help. */
+enum sgx535_vertex_status
+sgx535_vertex_nir_texture_spill(const struct sgx535_vertex_nir_program *p,
+                                const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
+                                struct sgx535_vertex_nir_program *out);
 /* Without sampler forms. */
 static inline enum sgx535_vertex_status
 sgx535_vertex_nir_link_clip(const struct sgx535_vertex_nir_program *p,

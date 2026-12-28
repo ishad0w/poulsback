@@ -928,6 +928,10 @@ instructions, not for two. Each texture also takes constants for its levels: fou
 side of 60 do not fit. Of one such texture eight reads fit under REPEAT and CLAMP_TO_EDGE and six
 under every wrap, fewer of RGBA32F and sRGB texels.
 
+Before a draw is refused for its constants, the vertex program reads uniforms from the draw's copy to
+make room for them ([expanded reads](../compiler/vertex.md#expanded-reads)). A lit, skinned mesh with
+four bones a vertex in an RGBA32F texture draws that way beside 110 dwords of uniforms.
+
 #### Program variants and state
 
 These key the shader's program variant (`struct sgx535_vertex_sampler`):

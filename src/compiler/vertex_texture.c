@@ -21,7 +21,11 @@ struct expander {
     uint16_t *start;                           /* each one's first new one, then the end */
     uint8_t uniform;                           /* the read being expanded */
     uint16_t unit;                             /* its TEXTURE constants, the first */
+    const bool *fetch;                         /* IN's constants read from the draw's copy */
+    uint16_t sa[SGX535_VERTEX_CONSTANTS];      /* IN's other constants in OUT */
+    uint16_t lane[SGX535_VERTEX_CONSTANTS];    /* the fetched ones' values in this block, or NONE */
     bool ok;
+    bool full; /* not OK for want of SA registers */
 };
 
 static struct sgx535_vertex_source value(uint32_t i)
@@ -68,6 +72,11 @@ static struct sgx535_vertex_source op3(struct expander *x, uint8_t opcode,
     return op(x, opcode, 0, a, b, c, none);
 }
 
+static void no_register(struct expander *x)
+{
+    x->full |= x->ok;
+    x->ok = false;
+}
 static struct sgx535_vertex_source constant(struct expander *x, uint32_t kind, uint32_t v)
 {
     struct sgx535_vertex_nir_program *p = x->out;
@@ -78,7 +87,7 @@ static struct sgx535_vertex_source constant(struct expander *x, uint32_t kind, u
     if (k == p->constant_count && k < SGX535_VERTEX_CONSTANTS)
         p->constant[p->constant_count++] = want;
     else if (k == p->constant_count)
-        x->ok = false, k = 0;
+        no_register(x), k = 0;
     return (struct sgx535_vertex_source){SGX535_VERTEX_CONSTANT, 0, 0, (uint16_t)k};
 }
 static struct sgx535_vertex_source literal(struct expander *x, float f)
@@ -114,7 +123,7 @@ static uint16_t words(struct expander *x, uint32_t fs_kind, uint32_t first)
     if (p->constant[at].kind != SGX535_VERTEX_TEXTURE) {
         at = p->constant_count;
         if (at + 3u > SGX535_VERTEX_CONSTANTS) {
-            x->ok = false;
+            no_register(x);
             return 1;
         }
         p->constant_count += 3u;
@@ -594,6 +603,42 @@ static void cube_read(struct expander *x, uint32_t sampler, const struct sgx535_
     channels(x, sampler, f, raw, false, zero, none, ch);
 }
 
+/* IN's fetched constant K: its CB0 dword from the draw's copy. A block loads each vec4 once, with
+ * every dword of it that is fetched. */
+static struct sgx535_vertex_source fetched(struct expander *x, uint32_t k)
+{
+    const struct sgx535_vertex_constant *c = x->in->constant;
+    const uint32_t group = c[k].value / 4u;
+    if (x->lane[k] == NONE) {
+        x->uniform = 0; /* a fetch skips the invalid instances */
+        const struct sgx535_vertex_source index = op1(x, SGX535_VERTEX_INDEX, none);
+        x->out->instruction[index.index].target = (uint16_t)(4u * group + x->in->memory_words);
+        const struct sgx535_vertex_source quad =
+            op3(x, SGX535_VERTEX_LOAD4, index, constant(x, SGX535_VERTEX_CB0_MASK, 0), none);
+        for (uint32_t j = 0; j < x->in->constant_count; j++)
+            if (x->fetch[j] && c[j].value / 4u == group) {
+                x->lane[j] = op(x, SGX535_VERTEX_LOAD_LANE, (uint8_t)(c[j].value & 3u), quad, none,
+                                none, none)
+                                 .index;
+                x->out->cb0_words =
+                    c[j].value >= x->out->cb0_words ? c[j].value + 1u : x->out->cb0_words;
+            }
+    }
+    return value(x->lane[k]);
+}
+/* S of IN in OUT. A value that is not in OUT has the index NONE. */
+static struct sgx535_vertex_source moved(struct expander *x, struct sgx535_vertex_source s)
+{
+    struct sgx535_vertex_source m = s;
+    if (s.kind == SGX535_VERTEX_VALUE)
+        m = x->map[s.index];
+    else if (s.kind == SGX535_VERTEX_CONSTANT)
+        m = x->fetch[s.index] ? fetched(x, s.index)
+                              : (struct sgx535_vertex_source){s.kind, 0, 0, x->sa[s.index]};
+    m.negate = s.negate, m.absolute = s.absolute;
+    return m;
+}
+
 /* The read of instruction I, whose sources are already mapped, into x->channel[I]. SAMPLE_COMPARE's
  * reference is its third source; the LOD follows the coordinates and the reference. */
 static void expand_read(struct expander *x, uint32_t i, const struct sgx535_vertex_instruction *in,
@@ -675,42 +720,55 @@ static int expanded_sampler(const struct expander *x, const struct sgx535_vertex
     return sampler < SGX535_VERTEX_SAMPLERS && x->forms[sampler].expand ? (int)sampler : -1;
 }
 
-enum sgx535_vertex_status
-sgx535_vertex_nir_texture(const struct sgx535_vertex_nir_program *p,
-                          const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
-                          struct sgx535_vertex_nir_program *out)
+/* P with its expanded reads and with the constants FETCH read from the draw's copy, into OUT.
+ * *FULL: refused for want of SA registers. */
+static enum sgx535_vertex_status expand(const struct sgx535_vertex_nir_program *p,
+                                        const struct sgx535_vertex_sampler *samplers,
+                                        const bool *fetch, bool *full,
+                                        struct sgx535_vertex_nir_program *out)
 {
-    struct expander x = {.in = p, .out = out, .forms = samplers, .ok = true};
+    struct expander x = {.in = p, .out = out, .forms = samplers, .ok = true, .fetch = fetch};
     enum sgx535_vertex_status status = SGX535_VERTEX_UNSUPPORTED;
-    if (!p || !samplers || !out || out == p || p->count > SGX535_VERTEX_MAX_INSTRUCTIONS)
-        return SGX535_VERTEX_INVALID;
+    bool *block = calloc(p->count + 1u, sizeof(*block)); /* one starts here */
     x.map = calloc(p->count + 1u, sizeof(*x.map));
     x.channel = calloc(p->count + 1u, sizeof(*x.channel));
     x.start = calloc(p->count + 1u, sizeof(*x.start));
-    if (!x.map || !x.channel || !x.start)
+    if (!block || !x.map || !x.channel || !x.start)
         goto done;
     memcpy(out, p, offsetof(struct sgx535_vertex_nir_program, instruction));
-    out->count = 0;
+    out->count = out->constant_count = 0;
+    for (uint32_t k = 0; k < p->constant_count; k++)
+        if (!fetch[k]) {
+            x.sa[k] = (uint16_t)out->constant_count;
+            out->constant[out->constant_count++] = p->constant[k];
+        }
+    out->zero = x.sa[p->zero], out->one = x.sa[p->one];
+    out->snorm8 = x.sa[p->snorm8], out->snorm16 = x.sa[p->snorm16];
+    block[0] = true;
+    for (uint32_t i = 0; i < p->count; i++)
+        if (p->instruction[i].opcode == SGX535_VERTEX_BR)
+            block[i + 1u] = block[p->instruction[i].target] = true;
     for (uint32_t i = 0; i < p->count && x.ok; i++) {
         struct sgx535_vertex_instruction in = p->instruction[i];
         x.start[i] = (uint16_t)out->count;
+        for (uint32_t k = 0; block[i] && k < p->constant_count; k++)
+            x.lane[k] = NONE;
+        const int sampler = expanded_sampler(&x, &in);
         for (unsigned k = 0; k < sgx535_vertex_source_count(in.opcode); k++) {
             const struct sgx535_vertex_source s = in.source[k];
-            if (s.kind != SGX535_VERTEX_VALUE)
-                continue;
-            if (in.opcode == SGX535_VERTEX_CHANNEL && s.index < i && x.map[s.index].index == NONE &&
-                expanded_sampler(&x, &p->instruction[s.index]) >= 0)
+            if (in.opcode == SGX535_VERTEX_CHANNEL && s.kind == SGX535_VERTEX_VALUE &&
+                s.index < i && expanded_sampler(&x, &p->instruction[s.index]) >= 0)
                 continue; /* the channel of an expanded read, below */
-            if (s.index >= i || x.map[s.index].index == NONE) {
+            if (s.kind == SGX535_VERTEX_VALUE && (s.index >= i || x.map[s.index].index == NONE)) {
                 x.ok = false;
                 break;
             }
-            in.source[k] = x.map[s.index];
-            in.source[k].negate = s.negate, in.source[k].absolute = s.absolute;
+            in.source[k] = moved(&x, s);
         }
         if (!x.ok)
             break;
-        const int sampler = expanded_sampler(&x, &in);
+        if (sample_op(in.opcode) && in.target < p->constant_count)
+            in.target = x.sa[in.target];
         if (sampler >= 0) {
             x.uniform = in.uniform;
             x.unit = in.target;
@@ -748,29 +806,92 @@ sgx535_vertex_nir_texture(const struct sgx535_vertex_nir_program *p,
     for (uint32_t i = 0; i < out->count; i++)
         if (out->instruction[i].opcode == SGX535_VERTEX_BR)
             out->instruction[i].target = x.start[out->instruction[i].target];
-    for (unsigned c = 0; c < 4u; c++)
-        if (out->position[c].kind == SGX535_VERTEX_VALUE) {
-            const struct sgx535_vertex_source s = out->position[c];
-            if (s.index >= p->count || x.map[s.index].index == NONE)
-                goto done;
-            out->position[c] = x.map[s.index];
-            out->position[c].negate = s.negate, out->position[c].absolute = s.absolute;
-        }
-    for (uint32_t o = 0; o < out->output_count; o++)
+    for (uint32_t o = 0; o <= out->output_count; o++)
         for (unsigned c = 0; c < 4u; c++) {
-            struct sgx535_vertex_source *d = &out->output[o].source[c];
-            if (!(((unsigned)out->output[o].written >> c & 1u)) || d->kind != SGX535_VERTEX_VALUE)
+            struct sgx535_vertex_source *d = o ? &out->output[o - 1u].source[c] : &out->position[c];
+            if (o && !((unsigned)out->output[o - 1u].written >> c & 1u))
                 continue;
-            const struct sgx535_vertex_source s = *d;
-            if (s.index >= p->count || x.map[s.index].index == NONE)
+            if (d->kind == SGX535_VERTEX_VALUE &&
+                (d->index >= p->count || x.map[d->index].index == NONE))
                 goto done;
-            *d = x.map[s.index];
-            d->negate = s.negate, d->absolute = s.absolute;
+            *d = moved(&x, *d);
         }
     status = SGX535_VERTEX_OK;
 done:
+    *full = x.full;
+    free(block);
     free(x.map);
     free(x.channel);
     free(x.start);
+    return status;
+}
+
+/* Adds a vec4 of CB0 to FETCH: the one that frees the most SA registers, then the one read least,
+ * a read in a loop as often as the shortest loop left runs. No dword that an output copies, which
+ * no instruction reads, nor one that what all of a task's instances compute alike reads: a branch
+ * may depend on that, and a fetch skips the invalid instances. False without another. */
+static bool fetch_more(const struct sgx535_vertex_nir_program *p,
+                       bool fetch[SGX535_VERTEX_CONSTANTS])
+{
+    uint32_t reads[SGX535_VERTEX_CONSTANTS] = {0}, most = 0, least = 0, best = 0;
+    bool kept[SGX535_VERTEX_CONSTANTS] = {false};
+    /* backwards: LOOP is the start of the outermost loop open there */
+    for (uint32_t i = p->count, loop = UINT32_MAX; i-- > 0;) {
+        const struct sgx535_vertex_instruction *in = &p->instruction[i];
+        if (in->opcode == SGX535_VERTEX_BR && in->target <= i && in->target < loop)
+            loop = in->target;
+        for (unsigned k = 0; k < sgx535_vertex_source_count(in->opcode); k++)
+            if (in->source[k].kind == SGX535_VERTEX_CONSTANT) {
+                reads[in->source[k].index] += loop <= i ? 4u : 1u;
+                kept[in->source[k].index] |= in->uniform;
+            }
+    }
+    for (unsigned c = 0; c < 4u; c++) {
+        if (p->position[c].kind == SGX535_VERTEX_CONSTANT)
+            kept[p->position[c].index] = true;
+        for (uint32_t o = 0; o < p->output_count; o++)
+            if ((unsigned)p->output[o].written >> c & 1u &&
+                p->output[o].source[c].kind == SGX535_VERTEX_CONSTANT)
+                kept[p->output[o].source[c].index] = true;
+    }
+    for (uint32_t k = 0; k < p->constant_count; k++)
+        kept[k] |= fetch[k] || p->constant[k].kind != SGX535_VERTEX_WORD ||
+                   (p->constant[k].value & ~3u) + p->memory_words > UINT16_MAX;
+    for (uint32_t k = 0; k < p->constant_count; k++) {
+        uint32_t frees = 0, read = 0;
+        for (uint32_t j = 0; !kept[k] && j < p->constant_count; j++)
+            if (!kept[j] && p->constant[j].value / 4u == p->constant[k].value / 4u)
+                frees++, read += reads[j];
+        if (frees > most || (frees && frees == most && read < least))
+            most = frees, least = read, best = p->constant[k].value / 4u;
+    }
+    for (uint32_t k = 0; k < p->constant_count; k++)
+        fetch[k] |= !kept[k] && p->constant[k].value / 4u == best;
+    return most != 0;
+}
+
+enum sgx535_vertex_status
+sgx535_vertex_nir_texture(const struct sgx535_vertex_nir_program *p,
+                          const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
+                          struct sgx535_vertex_nir_program *out)
+{
+    static const bool none_fetched[SGX535_VERTEX_CONSTANTS];
+    if (!p || !samplers || !out || out == p || p->count > SGX535_VERTEX_MAX_INSTRUCTIONS)
+        return SGX535_VERTEX_INVALID;
+    bool full;
+    return expand(p, samplers, none_fetched, &full, out);
+}
+
+enum sgx535_vertex_status
+sgx535_vertex_nir_texture_spill(const struct sgx535_vertex_nir_program *p,
+                                const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
+                                struct sgx535_vertex_nir_program *out)
+{
+    bool fetch[SGX535_VERTEX_CONSTANTS] = {false}, full;
+    if (expand(p, samplers, fetch, &full, out) == SGX535_VERTEX_OK)
+        return SGX535_VERTEX_UNSUPPORTED;
+    enum sgx535_vertex_status status = SGX535_VERTEX_UNSUPPORTED;
+    while (full && fetch_more(p, fetch))
+        status = expand(p, samplers, fetch, &full, out);
     return status;
 }

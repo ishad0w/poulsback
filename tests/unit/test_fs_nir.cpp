@@ -116,17 +116,33 @@ struct Texture {
 };
 using Textures = std::vector<Texture>;
 
+/* A coordinate to 1/16384: a byte of a texel would else step where the last bit of a coordinate that
+ * is meant to be a texel's centre does. The largest size here has 256 of these steps a texel. */
+static float texel_step(float c)
+{
+    return std::ldexp(std::nearbyint(std::ldexp(c, 14)), -14);
+}
 static uint32_t texel(void *data, unsigned sampler, unsigned, const float c[3], unsigned dim)
 {
     const Texture &resource = static_cast<const Textures *>(data)->at(sampler);
     /* A singleton axis cannot vary with a coordinate inserted by lowering. */
-    float u = resource.size[0] > 1 ? c[0] : 0.0f, v = dim > 1 && resource.size[1] > 1 ? c[1] : 0.0f,
-          w = dim > 2 && resource.size[2] > 1 ? c[2] : 0.0f;
+    float u = resource.size[0] > 1 ? texel_step(c[0]) : 0.0f,
+          v = dim > 1 && resource.size[1] > 1 ? texel_step(c[1]) : 0.0f,
+          w = dim > 2 && resource.size[2] > 1 ? texel_step(c[2]) : 0.0f;
     float r = u * 3.7f + (float)sampler * 0.13f, g = v * 2.3f, b = (u + v + w) * 1.9f;
     unsigned R = (unsigned)lrintf(255.0f * (r - floorf(r))),
              G = (unsigned)lrintf(255.0f * (g - floorf(g)));
     unsigned B = (unsigned)lrintf(255.0f * (b - floorf(b))), A = 64u + sampler * 7u;
     return B | G << 8 | R << 16 | A << 24;
+}
+
+/* The same texture in RGBA32F: PLANE's channel, as NIR has it of the bytes. */
+static uint32_t wide_texel(void *data, unsigned sampler, unsigned plane, const float c[3],
+                           unsigned dim)
+{
+    static const unsigned byte[4] = {2, 1, 0, 3};
+    const uint32_t w = texel(data, sampler, 0, c, dim);
+    return bits((float)(w >> (8 * byte[plane & 3u]) & 0xffu) / 255.0f);
 }
 
 static void check_texture_resources()
@@ -140,6 +156,16 @@ static void check_texture_resources()
     uint32_t two = texel(&textures, 1, 0, b, 2);
     assert((two >> 8 & 255u) != 0);
     assert(two != texel(&textures, 1, 0, a, 2));
+    /* one bit off is the same texel, one texel off another, on both axes */
+    for (unsigned k = 0; k < 64u * 32u; k++) {
+        const float at[3] = {((float)(k % 64u) + 0.5f) / 64.0f, ((float)(k / 64u) + 0.5f) / 32.0f};
+        const uint32_t here = texel(&textures, 1, 0, at, 2);
+        const float bit[3] = {std::nextafter(at[0], 2.0f), std::nextafter(at[1], -1.0f)},
+                    right[3] = {at[0] + 1.0f / 64.0f, at[1]},
+                    down[3] = {at[0], at[1] + 1.0f / 32.0f};
+        assert(here == texel(&textures, 1, 0, bit, 2));
+        assert(here != texel(&textures, 1, 0, right, 2) && here != texel(&textures, 1, 0, down, 2));
+    }
     /* The binding, not the shader's name or the physical instruction, owns size. */
     textures[1].size[1] = 1;
     assert(texel(&textures, 1, 0, a, 2) == texel(&textures, 1, 0, b, 2));
@@ -2570,6 +2596,19 @@ static void random_uniforms(Inputs &in)
  * and its memory: the copy as for the fragment stage, with every uniform dword in it. False: the
  * driver refuses. */
 static float vertex_cap = -1.0f;
+/* The form of every vertex texture: RGBA8, read by the unit alone, or (WIDE) RGBA32F, whose four
+ * planes the program reads with words of their own. */
+static struct sgx535_vertex_sampler vertex_forms[SGX535_VERTEX_SAMPLERS];
+static bool vertex_wide;
+static void set_vertex_wide(bool wide)
+{
+    vertex_wide = wide;
+    for (struct sgx535_vertex_sampler &form : vertex_forms) {
+        form = {};
+        form.texel = wide ? SGX535_VERTEX_TEXEL_F32X4 : SGX535_VERTEX_TEXEL_U8X4;
+        form.expand = wide;
+    }
+}
 static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_shader *vs,
                         const struct sgx535_vertex_nir_program &p, const Inputs &in)
 {
@@ -2589,7 +2628,7 @@ static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_sh
     sim->local = local_mem, sim->local_base = local_va;
     sim->local_words = (uint32_t)(sizeof(local_mem) / sizeof(local_mem[0]));
     std::memcpy(sim->instance, local_instance, sizeof(local_instance));
-    sim->sample = texel, sim->sample_data = in.textures;
+    sim->sample = vertex_wide ? wide_texel : texel, sim->sample_data = in.textures;
     sim->max_steps = 1000000u;
     if (!poulsback_vertex_shader_constants(vs, in.uniform, sizeof(in.uniform), 20000, sim->sa,
                                            &mask_slot) ||
@@ -2598,6 +2637,11 @@ static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_sh
     for (uint32_t k = 0; k < p.constant_count; k++)
         if (p.constant[k].kind == SGX535_VERTEX_TEXTURE)
             sim->sa[k] = 0x7e000000u | (p.constant[k].value >> 2) << 4;
+        else if (p.constant[k].kind == SGX535_VERTEX_STATE &&
+                 p.constant[k].value >> 16 == SGX535_FS_CONSTANT_TEXTURE)
+            /* a plane's: the unit and the plane */
+            sim->sa[k] =
+                0x7e000000u | (p.constant[k].value & 0xffffu & ~(SGX535_FS_TEXTURE_EXPLICIT | 3u));
         else if (p.constant[k].kind == SGX535_VERTEX_STATE &&
                  p.constant[k].value >> 16 == SGX535_FS_CONSTANT_TEXSIZE)
             sim->sa[k] = bits(
@@ -2664,15 +2708,15 @@ static std::vector<unsigned> stored_outputs(nir_shader *nir)
     }
     return stored;
 }
-/* Every vertex texture is RGBA8, read by the unit alone. */
-static const struct sgx535_vertex_sampler vertex_forms[SGX535_VERTEX_SAMPLERS] = {};
 /* The program that VS links for a draw of vec4 attributes and TC, as its own compile of TAKEN gives
- * it: into P, and its link into CODE. False: the draw has none. */
+ * it: into P, and its link into CODE. False: the draw has none. With RGBA32F textures P has the reads
+ * of their planes, and the program is taken only when it links with uniforms fetched alone: false
+ * for another too. */
 static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader *vs,
                         const std::vector<struct sgx535_vertex_tc> &tc,
                         struct sgx535_vertex_nir_program *p, struct sgx535_vertex_code *code)
 {
-    static struct sgx535_vertex_nir_program first;
+    static struct sgx535_vertex_nir_program first, read;
     uint8_t components[SGX535_VERTEX_INPUTS];
     std::memset(components, 4, sizeof(components));
     const struct poulsback_frame_gpu_program *own = poulsback_vertex_shader_program_biased(
@@ -2696,15 +2740,42 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
         else
             status =
                 sgx535_nir_vertex_ir_last(taken, (enum sgx535_vertex_scratch)(k - shorter - 3u), p);
-        if (status == SGX535_VERTEX_OK && p->memory_words == memory_words &&
-            sgx535_vertex_nir_link_forms(p, components, tc.data(), tc.size(), 0, vertex_forms,
-                                         code) == SGX535_VERTEX_OK &&
-            own->instruction_count == code->instruction_count && own->temps == code->temps &&
-            !std::memcmp(own->words, code->words, 8u * own->instruction_count))
+        if (status != SGX535_VERTEX_OK || p->memory_words != memory_words)
+            continue;
+        const auto same = [&](const struct sgx535_vertex_nir_program *q) {
+            return sgx535_vertex_nir_link_forms(q, components, tc.data(), tc.size(), 0,
+                                                vertex_forms, code) == SGX535_VERTEX_OK &&
+                   own->instruction_count == code->instruction_count && own->temps == code->temps &&
+                   !std::memcmp(own->words, code->words, 8u * own->instruction_count);
+        };
+        if (!vertex_wide && same(p))
             return true;
+        if (vertex_wide && sgx535_vertex_nir_texture(p, vertex_forms, &read) == SGX535_VERTEX_OK &&
+            same(&read))
+            return false;
+        if (vertex_wide &&
+            sgx535_vertex_nir_texture_spill(p, vertex_forms, &read) == SGX535_VERTEX_OK &&
+            same(&read)) {
+            *p = read;
+            return true;
+        }
     }
     std::printf("the driver's words are none of the shader's programs\n");
     std::exit(1);
+}
+/* Whether NIR reads textures, all of them 2D and none compared. */
+static bool reads_plain_textures(nir_shader *nir)
+{
+    unsigned reads = 0, others = 0;
+    nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl)
+        nir_foreach_instr(instr, block)
+    {
+        if (instr->type != nir_instr_type_tex)
+            continue;
+        const nir_tex_instr *t = nir_instr_as_tex(instr);
+        reads++, others += t->sampler_dim != GLSL_SAMPLER_DIM_2D || t->is_shadow;
+    }
+    return reads && !others;
 }
 /* The driver's shader of NIR, a vertex stage as lower_io leaves it, as the driver takes it from
  * st/mesa: into TAKEN, with ATTRIBUTES numbered without gaps and uniforms as byte offsets into UBO
@@ -2805,9 +2876,13 @@ static void capped_vertex(const char *fragment, bool per_instance,
  * each once with four valid instances and once with one to three invalid ones, whose registers a
  * fetch leaves as they were. The valid instances' outputs must be NIR's. A program that runs per
  * instance has no invalid ones in it; each vertex runs alone. A vertex in which NIR computes a NaN
- * is not compared, and more than half of them is a failure. Not covered: packed attributes, clamped
- * colours, clip planes, a texture read's LOD and any texture but RGBA8 read by the unit alone, and
- * whether a program had to run per instance. */
+ * is not compared, and more than half of them is a failure. The textures are RGBA8, read by the unit
+ * alone. A shader of 2D ones whose program with RGBA32F ones links only with uniforms fetched to
+ * make room for their planes' words is compared with those too; one that states
+ * "vertex-fetches-at-least N" must have such a program with N loads or more. Not covered: packed
+ * attributes, clamped colours, clip planes, a texture read's LOD, any other texture, and whether a
+ * program had to run per instance. */
+static long vertex_fetches = -1;
 static int vertex_words(const char *name, nir_shader *nir, long most, unsigned rounds, bool print)
 {
     static struct sgx535_vertex_nir_program p;
@@ -2834,10 +2909,17 @@ static int vertex_words(const char *name, nir_shader *nir, long most, unsigned r
     nir_shader *ref = interpretable(nir);
     integer_uniforms(nir);
     float worst = 0.0f;
-    unsigned compared = 0, undefined = 0, vertices = 0;
+    unsigned compared = 0, undefined = 0, vertices = 0, wide_loads = 0;
     std::string summary;
-    for (const std::vector<struct sgx535_vertex_tc> &tc : draws) {
+    const size_t links = draws.size() * (!print && reads_plain_textures(nir) ? 2u : 1u);
+    for (size_t link = 0; link < links; link++) {
+        const std::vector<struct sgx535_vertex_tc> &tc = draws[link % draws.size()];
+        const bool wide = link >= draws.size();
+        const char *const textures = wide ? " with RGBA32F textures" : "";
+        set_vertex_wide(wide);
         if (!link_vertex(taken, vs, tc, &p, &code)) {
+            if (wide)
+                continue;
             std::printf("VERTEX %s: REFUSED link\n", name);
             return most >= 0;
         }
@@ -2850,16 +2932,18 @@ static int vertex_words(const char *name, nir_shader *nir, long most, unsigned r
             }
             continue;
         }
-        if (most >= 0 && (long)code.instruction_count > most) {
+        if (!wide && most >= 0 && (long)code.instruction_count > most) {
             std::printf("VERTEX %s: %u instructions, stated at most %ld\n", name,
                         code.instruction_count, most);
             return 1;
         }
+        unsigned fetches = 0;
+        for (uint32_t k = 0; k < p.count; k++)
+            fetches += p.instruction[k].opcode == SGX535_VERTEX_LOAD4;
+        if (wide)
+            wide_loads = std::max(wide_loads, fetches);
         if (summary.empty()) {
-            unsigned fetches = 0;
             char text[128];
-            for (uint32_t k = 0; k < p.count; k++)
-                fetches += p.instruction[k].opcode == SGX535_VERTEX_LOAD4;
             std::snprintf(text, sizeof(text),
                           "ir %u, fetches %u, instructions %u, temps %u, sa %u%s", p.count, fetches,
                           code.instruction_count, code.temps, p.constant_count,
@@ -2892,8 +2976,8 @@ static int vertex_words(const char *name, nir_shader *nir, long most, unsigned r
                     lanes[l] = code.per_instance ? pass : l;
                 static struct sgx535_sim sim;
                 if (!run_vertex(&sim, vs, p, code, in, attributes, lanes, invalid)) {
-                    std::printf("VERTEX %s: DIFF model, invalid instances %x: %s\n", name, invalid,
-                                sim.error);
+                    std::printf("VERTEX %s: DIFF model%s, invalid instances %x: %s\n", name,
+                                textures, invalid, sim.error);
                     return 1;
                 }
                 for (unsigned l = 0; l < (code.per_instance ? 1u : 4u); l++) {
@@ -2911,9 +2995,10 @@ static int vertex_words(const char *name, nir_shader *nir, long most, unsigned r
                                 continue;
                             compared++;
                             if (!close_enough(got, want, &worst)) {
-                                std::printf("VERTEX %s: DIFF round %u vertex %u, invalid instances "
-                                            "%x, output %u.%u: %g, NIR %g\n",
-                                            name, r, lanes[l], invalid, location, c, got, want);
+                                std::printf("VERTEX %s: DIFF%s round %u vertex %u, invalid "
+                                            "instances %x, output %u.%u: %g, NIR %g\n",
+                                            name, textures, r, lanes[l], invalid, location, c, got,
+                                            want);
                                 return 1;
                             }
                         }
@@ -2923,15 +3008,23 @@ static int vertex_words(const char *name, nir_shader *nir, long most, unsigned r
             }
         }
     }
+    set_vertex_wide(false);
     poulsback_vertex_shader_destroy(vs);
     if (print)
         return 0;
+    if (vertex_fetches >= 0 && (long)wide_loads < vertex_fetches) {
+        std::printf("VERTEX %s: %u fetches with RGBA32F textures, stated at least %ld\n", name,
+                    wide_loads, vertex_fetches);
+        return 1;
+    }
     const bool few = !compared || 2u * undefined > vertices;
     std::printf("VERTEX %s: %s %s, %u values, worst relative error %.2e", name,
                 few ? "DIFF too few vertices compared," : "OK", summary.c_str(), compared,
                 (double)worst);
     if (undefined)
         std::printf(", %u of %u vertices undefined (a NaN in NIR)", undefined, vertices);
+    if (wide_loads)
+        std::printf(", RGBA32F textures too with %u fetches", wide_loads);
     std::printf("\n");
     return few;
 }
@@ -3004,6 +3097,7 @@ int main(int argc, char **argv)
     }
     if (vertex) {
         assert(vertex_stage);
+        vertex_fetches = stated(argv + arg, "vertex-fetches-at-least ");
         return vertex_words(argv[arg], vertex_stage,
                             stated(argv + arg, "vertex-instructions-at-most "), rounds, words);
     }

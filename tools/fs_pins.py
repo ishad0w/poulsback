@@ -10,11 +10,11 @@ and its line says OK. So a shader fails on a difference from NIR, on GLSL that t
 compile, link or lower, on a run that compares too little and on the count its comment may state:
 `instructions-at-most N`, `instructions-at-least N`, `waits-at-most N`,
 `alpha-dead-saves-at-least N`, `compare-marks MARKED PLAIN` or, of a vertex shader,
-`vertex-instructions-at-most N` (tests/unit/test_fs_nir.cpp owns their meaning). With
-`reserved-constants N` a fragment shader is compiled as for a draw that wants N more constant words.
-A refusal is a hit too, but for a shader that states `refused-as REASON`, which has to be refused
-so. A statement that is misspelt, incomplete, repeated or of the other stage would check nothing: it
-is a hit (misstated).
+`vertex-instructions-at-most N` and `vertex-fetches-at-least N` (tests/unit/test_fs_nir.cpp owns
+their meaning). With `reserved-constants N` a fragment shader is compiled as for a draw that wants N
+more constant words. A refusal is a hit too, but for a shader that states `refused-as REASON`, which
+has to be refused so. A statement that is misspelt, incomplete, repeated or of the other stage would
+check nothing: it is a hit (misstated).
 
 INTEGERS pairs of random integer arithmetic (integer_pair) run through both stages too. The
 hardware has floats only, so each sum, truncation and compare of integers has to stay exact.
@@ -43,7 +43,9 @@ STATEMENT = {
         r"reserved-constants) "
         rf"|compare-marks \d+ ){NUMBER}|refused-as \S"
     ),
-    ".vert": re.compile(rf"vertex-instructions-at-most {NUMBER}|refused-as \S"),
+    ".vert": re.compile(
+        rf"vertex-(?:instructions-at-most|fetches-at-least) {NUMBER}|refused-as \S"
+    ),
 }
 ROUNDS = 64
 INTEGERS = 48
