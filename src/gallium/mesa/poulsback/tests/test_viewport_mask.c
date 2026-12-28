@@ -317,9 +317,14 @@ static int clear_object(struct poulsback_context *c, unsigned buffers, uint32_t 
 static void pixels(const struct poulsback_context *c, const bool image[512][512], unsigned x0,
                    unsigned y0, unsigned x1, unsigned y1)
 {
+    const bool local = image == mask && c->mask_cut && c->mask_local;
+    const unsigned dx = (x1 - x0 + 3) / 4 + 16, dy = (y1 - y0 + 3) / 4 + 16;
     for (unsigned y = 0; y < c->fb.height; y++)
-        for (unsigned x = 0; x < c->fb.width; x++)
-            CHECK(image[y][x] == (x >= x0 && x < x1 && y >= y0 && y < y1));
+        for (unsigned x = 0; x < c->fb.width; x++) {
+            bool outside = x + dx < x0 || x >= x1 + dx || y + dy < y0 || y >= y1 + dy;
+            bool inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+            CHECK(image[y][x] == (inside || (local && outside)));
+        }
 }
 static void viewport(struct poulsback_context *c, unsigned x, unsigned y, unsigned width,
                      unsigned height, bool bottom_up)
@@ -2047,6 +2052,49 @@ static void stale_plans(void)
     CHECK(!capture.count);
 }
 
+/* A small integral viewport needs a mask only where its primitives can reach. */
+static void local_masks(void)
+{
+    struct poulsback_context c;
+    for (unsigned way = 0; way < 2; ++way) {
+        scene(&c, 512, 384);
+        viewport(&c, 71, 45, 79, 73, way);
+        int y0 = way ? 45 : 266;
+        uint64_t old = mask_pixels;
+        CHECK(!draw_mask(&c, false) && calls == 2 && c.mask_cut);
+        CHECK(mask_pixels - old == 151u * 143u + 79u * 73u);
+        for (int y = 0; y < 384; y++)
+            for (int x = 0; x < 512; x++) {
+                bool inside = x >= 71 && x < 150 && y >= y0 && y < y0 + 73;
+                bool padded = x >= 35 && x < 186 && y >= y0 - 35 && y < y0 + 108;
+                CHECK(mask[y][x] == (inside || !padded));
+            }
+        CHECK(!draw_mask(&c, false) && calls == 2);
+        /* The same cut from a larger viewport now needs the full mask. */
+        viewport(&c, 0, 0, 512, 384, way);
+        c.scissor = (struct pipe_scissor_state){71, (unsigned)y0, 150, (unsigned)y0 + 73};
+        prepare_no_fit = true;
+        CHECK(draw_mask(&c, true) == POULSBACK_PREPARE_NO_FIT && calls == 2);
+        prepare_no_fit = false;
+        CHECK(!draw_mask(&c, true) && calls == 4);
+        pixels(&c, mask, 71, y0, 150, y0 + 73);
+        CHECK(!full_mask(&c));
+        pixels(&c, mask, 0, 0, 512, 384);
+        /* A box against a target edge restores only what it could have changed. */
+        viewport(&c, 0, 0, 64, 64, way);
+        CHECK(!draw_mask(&c, false));
+        old = mask_pixels;
+        CHECK(!full_mask(&c) && mask_pixels - old == 96u * 96u);
+        pixels(&c, mask, 0, 0, 512, 384);
+        CHECK(!draw_mask(&c, false));
+        viewport(&c, 300, 90, 128, 96, way);
+        CHECK(!draw_mask(&c, false));
+        pixels(&c, mask, 300, way ? 90 : 198, 428, way ? 186 : 294);
+        CHECK(!full_mask(&c));
+        pixels(&c, mask, 0, 0, 512, 384);
+    }
+}
+
 int main(void)
 {
     struct poulsback_context c;
@@ -2144,12 +2192,12 @@ int main(void)
 
     /* Meta/reset objects ignore the viewport; the next draw restores it. */
     {
-        /* the stencil's reset: one mask object over the whole target, its clear no mask object */
+        /* the stencil's reset restores the padded box, clipped at the left and bottom */
         const unsigned changes = mask_changes, objects = mask_objects;
         const uint64_t covered = mask_pixels;
         CHECK(!stencil_object(&c) && !c.mask_cut);
         CHECK(mask_changes == changes + 1 && mask_objects == objects + 1 &&
-              mask_pixels == covered + 256u * 256u);
+              mask_pixels == covered + 176u * 136u);
     }
     pixels(&c, mask, 0, 0, 256, 256);
     pixels(&c, regular, 0, 0, 256, 256);
@@ -2164,12 +2212,12 @@ int main(void)
     CHECK(!draw_mask(&c, false));
     pixels(&c, mask, 10, 156, 130, 236);
     {
-        /* leaving a cut sets the whole target again: one object over every pixel */
+        /* leaving this cut sets only the affected pixels again */
         const unsigned changes = mask_changes, objects = mask_objects;
         const uint64_t covered = mask_pixels;
         CHECK(!full_mask(&c) && !c.mask_cut);
         CHECK(mask_changes == changes + 1 && mask_objects == objects + 1 &&
-              mask_pixels == covered + (uint64_t)c.fb.width * c.fb.height);
+              mask_pixels == covered + 176u * 136u);
     }
 
     /* An explicit clear fully covered by the effective mask can keep it,
@@ -2268,6 +2316,7 @@ int main(void)
     use_writer(false);
     mask_none();
     whole_clear_no_room();
+    local_masks();
     puts(
         "PASS viewport/scissor coverage, atomic preflight, fatal commit failures, clear/stencil resets and orientation");
     printf("poulsback-viewport-mask: %u checks\n", checks);

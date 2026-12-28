@@ -253,7 +253,7 @@ struct poulsback_rect_object {
 struct poulsback_object_plan {
     struct poulsback_rect_object object[4];
     uint32_t count;
-    bool mask_cut, stencil_ready, stencil_dirty;
+    bool mask_cut, mask_local, stencil_ready, stencil_dirty;
     uint8_t stencil_value;
     uint8_t mask_changes; /* object_plan_mask's changes, counted when emitted */
     struct sgx535_rect mask;
@@ -1003,8 +1003,9 @@ struct poulsback_context {
      * frame has set it. */
     uint8_t stencil_value;
     bool stencil_dirty, stencil_ready;
-    /* The ISP's draw mask in the open render: the whole target, or (CUT) MASK alone. */
-    bool mask_cut;
+    /* With CUT, only MASK passes within reach of this viewport. LOCAL leaves the
+     * rest of the target outside the padded viewport enabled. */
+    bool mask_cut, mask_local;
     struct sgx535_rect mask;
     /* The open frame's job cut the mask at some point: its partial renders keep it only through the
      * engine's mask scratch (docs/internals/mesa/frames.md#draw-mask-across-partial-renders). */

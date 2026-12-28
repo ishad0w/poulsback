@@ -1018,6 +1018,14 @@ Draw masks:
   [past the viewport](#wide-points-and-lines-at-the-viewports-edge).
 - Bounds use the pipe target orientation; odd integer GL viewport dimensions
   retain their pixel edges.
+- When entering a small integral viewport from the whole target, the unset and
+  restore objects need only span its [MTE clip band](../../hardware/3d.md#geometry-and-raster-conventions)
+  plus a full point or line width on each side. The cut itself stays pixel exact.
+  Use this when the padded box covers at most half the target. A narrower
+  scissor, a substituted viewport and the wide and banded paths keep the
+  target-wide rule. Moving away from a local cut clears the whole target
+  before setting a different cut, even for equal edges if the new viewport
+  reaches outside the box.
 - Stencil initialization restores the whole-target mask.
 - An explicit clear rectangle retains the current mask when entirely contained in
   it; otherwise it restores the whole-target mask.

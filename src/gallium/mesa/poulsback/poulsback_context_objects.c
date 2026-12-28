@@ -70,6 +70,7 @@ static void object_plan_begin(struct poulsback_context *c, struct poulsback_obje
     p->count = 0;
     p->mask_changes = 0;
     p->mask_cut = c->mask_cut;
+    p->mask_local = c->mask_cut && c->mask_local;
     p->mask = c->mask;
     p->stencil_ready = c->stencil_ready;
     p->stencil_dirty = c->stencil_dirty;
@@ -87,16 +88,55 @@ static int object_plan_rect(struct poulsback_context *c, struct poulsback_object
     memcpy(o->colour, colour ? colour : poulsback_template_uniforms, sizeof(o->colour));
     return poulsback_context_frame_shape(c, true, false, o->colour, 4, true, &o->shape);
 }
+/* The MTE clips at 1.5 times each viewport scale (docs/hardware/3d.md,
+ * Geometry and raster conventions). Pad each edge by a quarter of the
+ * dimension and a full point or line width, including subpixel rounding. */
+static struct sgx535_rect mask_box(const struct poulsback_context *c, const struct sgx535_rect *r)
+{
+    const int32_t extra =
+        MAX2((int32_t)POULSBACK_LINE_WIDTH_MAX, (int32_t)POULSBACK_POINT_SIZE_MAX);
+    const int32_t x = (r->x1 - r->x0 + 3) / 4 + extra, y = (r->y1 - r->y0 + 3) / 4 + extra;
+    return (struct sgx535_rect){MAX2(0, r->x0 - x), MAX2(0, r->y0 - y),
+                                MIN2((int32_t)c->fb.width, r->x1 + x),
+                                MIN2((int32_t)c->fb.height, r->y1 + y)};
+}
+
+/* Only a whole integral viewport, never a narrower scissor. A move from a
+ * local cut has to clear the whole target: reserve the shortcut for boxes
+ * that save at least half a target on entry and on return. */
+static bool local_viewport(const struct poulsback_context *c, const struct sgx535_rect *r)
+{
+    if (c->wide.active || c->banded || c->sent_viewport || c->viewport_past || r->x1 <= r->x0 ||
+        r->y1 <= r->y0)
+        return false;
+    const struct pipe_viewport_state *v = &c->viewport;
+    if (v->scale[0] != (float)(r->x1 - r->x0) * .5f ||
+        fabsf(v->scale[1]) != (float)(r->y1 - r->y0) * .5f ||
+        v->translate[0] != (float)(r->x1 + r->x0) * .5f ||
+        v->translate[1] != (float)(r->y1 + r->y0) * .5f)
+        return false;
+    const struct sgx535_rect b = mask_box(c, r);
+    return 2u * (uint32_t)(b.x1 - b.x0) * (uint32_t)(b.y1 - b.y0) <= c->fb.width * c->fb.height;
+}
 static int object_plan_mask(struct poulsback_context *c, struct poulsback_object_plan *p,
                             const struct sgx535_rect *to)
 {
     struct sgx535_mask_object o[2];
-    if (p->mask_cut ? to && !memcmp(&p->mask, to, sizeof(*to)) : !to)
+    const bool local = p->mask_cut && p->mask_local;
+    if (p->mask_cut ? to && !memcmp(&p->mask, to, sizeof(*to)) && (!local || local_viewport(c, to))
+                    : !to)
         return 0;
-    int n =
-        sgx535_draw_mask_objects(p->mask_cut ? &p->mask : NULL, to, c->fb.width, c->fb.height, o);
+    /* A local mask leaves the pixels outside its box set. On a move
+     * (including the same scissor with a wider viewport), clear them too. */
+    const struct sgx535_rect *from = p->mask_cut && !local ? &p->mask : NULL;
+    int n = sgx535_draw_mask_objects(from, to, c->fb.width, c->fb.height, o);
     if (n < 0)
         return -EOPNOTSUPP;
+    p->mask_local = !p->mask_cut && to && local_viewport(c, to);
+    if (p->mask_local)
+        o[0].rect = mask_box(c, to);
+    else if (local && !to)
+        o[0].rect = mask_box(c, &p->mask);
     for (int i = 0; i < n; ++i) {
         const struct sgx535_isp_words isp = {o[i].ispa, o[i].ispb, o[i].ispc};
         int e = object_plan_rect(c, p, &o[i].rect, 0.0f, NULL, &isp, 7);
@@ -242,6 +282,7 @@ int poulsback_context_objects_emit(struct poulsback_context *c,
         poulsback_metrics_mask(p->mask_changes, objects, pixels);
     }
     c->mask_cut = p->mask_cut, c->mask = p->mask;
+    c->mask_local = p->mask_cut && p->mask_local;
     c->job_mask_cut |= p->mask_cut;
     c->stencil_ready = p->stencil_ready, c->stencil_dirty = p->stencil_dirty;
     c->stencil_value = p->stencil_value;
