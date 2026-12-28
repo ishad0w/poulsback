@@ -14862,7 +14862,8 @@ static void color_word_fog(unsigned blend)
             CHECK(sgx535_fs_fog_uniform(b.ir, n) == (int32_t)FOG_COLOUR &&
                   sgx535_fs_fog_uniform(w.ir, nw) == -1);
             uint8_t channels;
-            CHECK(!uniform || sgx535_fs_color_uniform(b.ir, n, &channels) == (int32_t)UNIFORM_BASE);
+            CHECK(!uniform ||
+                  sgx535_fs_color_uniform(b.ir, n, &channels, NULL) == (int32_t)UNIFORM_BASE);
             /* an F32 COL0 alone: F32 without fog, its two packs with it */
             CHECK(texenv_link(w.ir, nw, &plain_key, NULL, &plain) == SGX535_FS_OK &&
                   body.color_form ==
@@ -16150,16 +16151,17 @@ static void color_word_uniform(void)
     uint32_t n = texenv_program(&b, ENV_MODULATE, false, false, false, true);
     struct sgx535_fs_key k = texenv_key(COLOUR_UNIFORM);
     uint8_t channels;
-    CHECK(sgx535_fs_color_uniform(b.ir, n, &channels) == (int32_t)UNIFORM_BASE && channels == 15u);
+    CHECK(sgx535_fs_color_uniform(b.ir, n, &channels, NULL) == (int32_t)UNIFORM_BASE &&
+          channels == 15u);
     k.unorm_uniform = UNIFORM_BASE + 2u;
     CHECK(texenv_link(b.ir, n, &k, NULL, &v) == SGX535_FS_OK &&
           body.color_form == SGX535_FS_COLOR_FLOAT);
     b.n = 0;
     n = texenv_program(&b, ENV_MODULATE, false, false, false, false);
-    CHECK(sgx535_fs_color_uniform(b.ir, n, &channels) == -1 && !channels);
+    CHECK(sgx535_fs_color_uniform(b.ir, n, &channels, NULL) == -1 && !channels);
     b.n = 0;
     n = texenv_program(&b, ENV_REPLACE, false, false, false, true);
-    CHECK(sgx535_fs_color_uniform(b.ir, n, &channels) == -1 && !channels);
+    CHECK(sgx535_fs_color_uniform(b.ir, n, &channels, NULL) == -1 && !channels);
     /* a constant colour alone */
     for (unsigned vouched = 0; vouched < 2; vouched++) {
         uint16_t c[4];
@@ -16167,7 +16169,7 @@ static void color_word_uniform(void)
         for (unsigned i = 0; i < 4; i++)
             c[i] = add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(UNIFORM_BASE + i)));
         outputs(&b, c[0], c[1], c[2], c[3]);
-        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels) == (int32_t)UNIFORM_BASE &&
+        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels, NULL) == (int32_t)UNIFORM_BASE &&
               channels == 15u);
         k = texenv_key(COLOUR_UNIFORM);
         k.unorm_uniform = (uint16_t)(vouched ? UNIFORM_BASE + 1u : 0u);
@@ -16190,7 +16192,7 @@ static void color_word_uniform(void)
     {
         b.n = 0;
         n = texenv_program(&b, ENV_WIDE, false, true, false, true);
-        CHECK(sgx535_fs_color_uniform(b.ir, n, &channels) == (int32_t)UNIFORM_BASE &&
+        CHECK(sgx535_fs_color_uniform(b.ir, n, &channels, NULL) == (int32_t)UNIFORM_BASE &&
               channels == 8u);
         k = texenv_key(COLOUR_UNIFORM);
         k.unorm_channels = 8u;
@@ -16219,7 +16221,7 @@ static void color_word_uniform(void)
                            one);
         }
         outputs(&b, c[0], c[1], c[2], c[3]);
-        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels) == (int32_t)UNIFORM_BASE &&
+        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels, NULL) == (int32_t)UNIFORM_BASE &&
               channels == 15u);
         k = texenv_key(COLOUR_UNIFORM);
         CHECK(texenv_link(b.ir, b.n, &k, NULL, &v) == SGX535_FS_OK &&
@@ -16241,7 +16243,7 @@ static void color_word_uniform(void)
                 &b, SGX535_FS_MUL, add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)i, .src = {x})),
                 add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(UNIFORM_BASE + (i ^ 1u)))));
         outputs(&b, c[0], c[1], c[2], c[3]);
-        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels) == -1);
+        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels, NULL) == -1);
         k = texenv_key(COLOUR_UNIFORM);
         CHECK(texenv_link(b.ir, b.n, &k, NULL, &v) == SGX535_FS_OK &&
               body.color_form == SGX535_FS_COLOR_FLOAT);
@@ -16253,13 +16255,13 @@ static void color_word_uniform(void)
         static struct sgx535_fs_variant sum;
         b.n = 0;
         n = texenv_program(&b, ENV_WIDE_ADD, false, true, false, true);
-        CHECK(sgx535_fs_color_uniform(b.ir, n, &channels) == (int32_t)UNIFORM_BASE &&
+        CHECK(sgx535_fs_color_uniform(b.ir, n, &channels, NULL) == (int32_t)UNIFORM_BASE &&
               channels == 15u);
         k = texenv_key(COLOUR_UNIFORM);
         CHECK(texenv_link(b.ir, n, &k, NULL, &sum) == SGX535_FS_OK &&
               body.color_form == SGX535_FS_COLOR_CHAINED_WORD);
         CHECK(fuse_adds(&fused, &b, n) == 3u);
-        CHECK(sgx535_fs_color_uniform(fused.ir, n, &channels) == (int32_t)UNIFORM_BASE &&
+        CHECK(sgx535_fs_color_uniform(fused.ir, n, &channels, NULL) == (int32_t)UNIFORM_BASE &&
               channels == 15u);
         CHECK(texenv_link(fused.ir, n, &k, NULL, &v) == SGX535_FS_OK &&
               body.color_form == SGX535_FS_COLOR_CHAINED_WORD &&
@@ -16292,7 +16294,7 @@ static void color_word_scalar_uniform(void)
                        add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)k, .src = {x})), alpha);
         outputs(&b, c[0], c[1], c[2], c[3]);
         uint8_t channels;
-        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels) == (int32_t)at &&
+        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels, NULL) == (int32_t)at &&
               channels == (15u | SGX535_FS_UNIFORM_SCALAR));
     }
     for (unsigned rgbx = 0; rgbx < 2; rgbx++) {
@@ -16312,7 +16314,7 @@ static void color_word_scalar_uniform(void)
                           add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)k, .src = {x})), alpha);
         outputs(&b, c[0], c[1], c[2], c[3]);
         uint8_t channels;
-        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels) == (int32_t)UNIFORM_BASE &&
+        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels, NULL) == (int32_t)UNIFORM_BASE &&
               channels == (15u | SGX535_FS_UNIFORM_SCALAR));
         struct sgx535_fs_key k = texenv_key(COLOUR_UNIFORM);
         CHECK(texenv_link(b.ir, b.n, &k, NULL, &f32) == SGX535_FS_OK &&
@@ -16410,7 +16412,7 @@ static void color_word_alpha_dead(void)
                        nr = texenv_program(&r, env, false, true, true, false);
         struct sgx535_fs_key key = texenv_key(COLOUR_PACKED);
         uint8_t channels;
-        CHECK(sgx535_fs_color_uniform(b.ir, n, &channels) == (int32_t)UNIFORM_BASE &&
+        CHECK(sgx535_fs_color_uniform(b.ir, n, &channels, NULL) == (int32_t)UNIFORM_BASE &&
               channels == 8u);
         key.unorm_uniform = UNIFORM_BASE + 1u, key.unorm_channels = channels;
         CHECK(texenv_link(b.ir, n, &key, &rgb8, &f32) == SGX535_FS_OK &&
@@ -17214,7 +17216,7 @@ static void zero_uniform_products(void)
                           .src = {add(&s, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)i, .src = {t})),
                                   add(&s, I(.op = SGX535_FS_UNIFORM, .index = i))}));
         outputs(&s, mul[0], mul[1], mul[2], mul[3]);
-        const int32_t first = sgx535_fs_color_uniform(s.ir, s.n, &channels);
+        const int32_t first = sgx535_fs_color_uniform(s.ir, s.n, &channels, NULL);
         sgx535_fs_products(s.ir, s.n, &p);
         CHECK(first == 0 && p.count == 4u);
         for (unsigned unorm = 0; unorm < 2; unorm++) {
@@ -17240,6 +17242,145 @@ static void zero_uniform_products(void)
         printf("zero uniforms: NV12 %u -> %u instructions, %u pixel quads bit-exact; signed zeros "
                "and refusals\n",
                before, after, exact);
+}
+
+/* texel x (ambient + light map x diffuse), its alpha the texel's x a scalar behind DIFFUSE, as a
+ * linker packs one. With ambient 0 the uniform colour is DIFFUSE and the scalar, all of it bytes;
+ * with diffuse 1 as well the scalar alone. What is left of the light, light map x 1.0 + ambient, is
+ * the ADD's sum word for word, and no other FMAD is. */
+static void wall_of_ones(void)
+{
+    enum { AMBIENT = 1, DIFFUSE = 4, OTHER = 9 };
+    static struct sgx535_fs_variant sum, v;
+    static struct sgx535_fs_instruction ir[SGX535_FS_MAX_INSTRUCTIONS];
+    struct builder b = {.n = 0};
+    struct sgx535_fs_products p;
+    struct sgx535_fs_key k = texenv_key(COLOUR_UNIFORM);
+    uint16_t texel[2], c[4];
+    uint32_t zero = 0, one = 0, added = 0;
+    uint8_t channels;
+    bool bytes;
+    for (uint16_t u = 0; u < 2; u++)
+        texel[u] = add(
+            &b,
+            I(.op = SGX535_FS_TEX, .dim = 2, .index = u,
+              .src = {add(&b, I(.op = SGX535_FS_INPUT, .index = (uint16_t)(u + 1), .comp = 0)),
+                      add(&b, I(.op = SGX535_FS_INPUT, .index = (uint16_t)(u + 1), .comp = 1))}));
+    for (uint16_t i = 0; i < 4; i++) {
+        const uint16_t t = add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)i, .src = {texel[0]}));
+        const uint16_t d = add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(DIFFUSE + i)));
+        uint16_t light = d;
+        if (i < 3)
+            light = add(
+                &b,
+                I(.op = SGX535_FS_MAD,
+                  .src = {add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)i, .src = {texel[1]})),
+                          d,
+                          add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(AMBIENT + i)))}));
+        c[i] = op2(&b, SGX535_FS_MUL, t, light);
+    }
+    outputs(&b, c[0], c[1], c[2], c[3]);
+    sgx535_fs_products(b.ir, b.n, &p);
+    CHECK(p.count == 7u);
+    for (unsigned i = 0; i < p.count; i++) {
+        const bool ambient = p.dword[i] < AMBIENT + 3u;
+        added |= (uint32_t)ambient << i;
+        one |= (uint32_t)(!ambient && p.dword[i] != DIFFUSE + 3u) << i;
+    }
+    zero = added;
+    CHECK(p.terms == added && __builtin_popcount(added) == 3);
+    sgx535_fs_fold_products(b.ir, b.n, zero, 0, ir);
+    CHECK(sgx535_fs_color_uniform(ir, b.n, &channels, &bytes) == DIFFUSE && channels == 15u &&
+          bytes);
+    sgx535_fs_fold_products(b.ir, b.n, zero, one, ir);
+    CHECK(sgx535_fs_color_uniform(ir, b.n, &channels, &bytes) == DIFFUSE && channels == 8u &&
+          bytes);
+    k.unorm_uniform = DIFFUSE + 1u, k.unorm_channels = 15u;
+    CHECK(texenv_link(b.ir, b.n, &k, NULL, &v) == SGX535_FS_OK &&
+          body.color_form == SGX535_FS_COLOR_FLOAT);
+    k.zero_uniforms = zero, k.one_uniforms = one;
+    CHECK(texenv_link(b.ir, b.n, &k, NULL, &v) == SGX535_FS_OK &&
+          body.color_form != SGX535_FS_COLOR_FLOAT && v.instruction_count <= 2u);
+
+    /* a colour that bytes take in part: 1 - uniform is no byte source */
+    b.n = 0;
+    const uint16_t x =
+        add(&b, I(.op = SGX535_FS_TEX, .dim = 2,
+                  .src = {add(&b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 0)),
+                          add(&b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 1))}));
+    for (uint16_t i = 0; i < 4; i++) {
+        const uint16_t u = add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(DIFFUSE + i)));
+        const uint16_t rest =
+            add(&b, I(.op = SGX535_FS_MAD, .src = {u, constf(&b, -1.0f), constf(&b, 1.0f)}));
+        c[i] = add(&b, I(.op = SGX535_FS_MAD,
+                         .src = {add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)i, .src = {x})),
+                                 rest, u}));
+    }
+    outputs(&b, c[0], c[1], c[2], c[3]);
+    CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels, &bytes) == DIFFUSE && channels == 15u &&
+          !bytes);
+    /* a constant alpha leaves the colour to bytes where the target has none, a constant that is
+     * added to a product does not */
+    for (unsigned summed = 0; summed < 2; summed++) {
+        b.n = 0;
+        const uint16_t t =
+            add(&b, I(.op = SGX535_FS_TEX, .dim = 2,
+                      .src = {add(&b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 0)),
+                              add(&b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 1))}));
+        const uint16_t half = constf(&b, 0.5f);
+        for (uint16_t i = 0; i < 3; i++) {
+            c[i] = op2(&b, SGX535_FS_MUL,
+                       add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)i, .src = {t})),
+                       add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(DIFFUSE + i))));
+            if (summed)
+                c[i] = op2(&b, SGX535_FS_ADD, c[i], half);
+        }
+        outputs(&b, c[0], c[1], c[2], half);
+        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels, &bytes) == DIFFUSE && channels == 7u &&
+              bytes == !summed);
+        k = texenv_key(COLOUR_UNIFORM);
+        k.unorm_uniform = DIFFUSE + 1u, k.unorm_channels = channels, k.alpha_dead = 1;
+        CHECK(texenv_link(b.ir, b.n, &k, NULL, &v) == SGX535_FS_OK &&
+              (body.color_form != SGX535_FS_COLOR_FLOAT) == bytes);
+    }
+
+    /* texel + uniform, as an ADD and as an FMAD by a constant on either side */
+    static const struct {
+        float factor;
+        uint8_t texel, uniform; /* their modifiers */
+        bool sum;
+    } form[] = {{1.0f, 0, 0, true},
+                {0.5f, 0, 0, false},
+                {-1.0f, 0, 0, false},
+                {1.0f, SGX535_USE_NEG, 0, false},
+                {1.0f, 0, SGX535_USE_NEG, false}};
+    for (unsigned f = 0; f <= 2 * sizeof(form) / sizeof(form[0]); f++) {
+        b.n = 0;
+        const uint16_t t =
+            add(&b, I(.op = SGX535_FS_TEX, .dim = 2,
+                      .src = {add(&b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 0)),
+                              add(&b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 1))}));
+        const uint16_t factor = constf(&b, f ? form[(f - 1u) / 2u].factor : 0.25f);
+        for (uint16_t i = 0; i < 4; i++) {
+            const uint16_t y = add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)i, .src = {t}));
+            const uint16_t u = add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(OTHER + i)));
+            struct sgx535_fs_instruction mad = {
+                .op = SGX535_FS_MAD, .src = {f & 1u ? y : factor, f & 1u ? factor : y, u}};
+            if (f)
+                mad.mod[f & 1u ? 0 : 1] = form[(f - 1u) / 2u].texel,
+                                     mad.mod[2] = form[(f - 1u) / 2u].uniform;
+            c[i] = f ? add(&b, mad) : op2(&b, SGX535_FS_ADD, y, u);
+        }
+        outputs(&b, c[0], c[1], c[2], c[3]);
+        k = texenv_key(COLOUR_UNIFORM);
+        k.unorm_uniform = OTHER + 1u;
+        struct sgx535_fs_variant *out = f ? &v : &sum;
+        CHECK(texenv_link(b.ir, b.n, &k, NULL, out) == SGX535_FS_OK);
+        CHECK((body.color_form != SGX535_FS_COLOR_FLOAT) == (!f || form[(f - 1u) / 2u].sum));
+        if (f && form[(f - 1u) / 2u].sum)
+            CHECK(v.instruction_count == sum.instruction_count &&
+                  !memcmp(v.words, sum.words, 8u * sum.instruction_count));
+    }
 }
 
 /* Random sums and products of texel channels, constants and uniforms that hold 0, 1 and values that
@@ -17382,7 +17523,7 @@ static void colour_matrix_of_0_and_1(unsigned *seed)
             struct sgx535_fs_instruction *ir = calloc(b.n, sizeof(*ir));
             uint8_t channels;
             sgx535_fs_fold_products(b.ir, b.n, k.zero_uniforms, k.one_uniforms, ir);
-            k.unorm_uniform = (uint16_t)(sgx535_fs_color_uniform(ir, b.n, &channels) + 1);
+            k.unorm_uniform = (uint16_t)(sgx535_fs_color_uniform(ir, b.n, &channels, NULL) + 1);
             k.unorm_channels = k.unorm_uniform ? channels : 0u;
             free(ir);
         }
@@ -18450,6 +18591,7 @@ int main(int argc, char **argv)
     RUN(volume_linear_oracle(&seed));
     RUN(texwrap_volume_rows(&seed));
     RUN(zero_uniform_products());
+    RUN(wall_of_ones());
     RUN(random_products(&seed));
     RUN(colour_matrix_of_0_and_1(&seed));
     RUN(kernel_taps_of_0(&seed));

@@ -132,6 +132,8 @@ How the byte-colour searches read an FMAD:
   the source.
 - The uniform colour's search (`sgx535_fs_color_uniform`) reads its
   factors and source as a sum's.
+- An FMAD with a factor of 1.0, as a [folded uniform](#products-with-uniforms-of-0-and-1)
+  leaves it, is to both the sum of its other factor and the source.
 - A source modifier on the FMAD keeps the F32 body.
 
 #### Texture reads in flight
@@ -1751,19 +1753,19 @@ Under the keys `sgx535_fs_fold_products`, once and on the program as written (on
 product with 0, a factor of 1 in a product alone and a term of 0. A finite value times +0.0 is a
 zero, so the folded values differ at most in a zero's sign or a NaN's payload, which those uses pass
 on as such and COLOR0's byte pack removes (+-0.0 and every NaN pack to 0). A 1.0 before a sum stays
-in its MAD, which costs what the ADD would.
+in its MAD, which costs what the ADD would; the byte forms of a colour read it as the ADD.
 
 `sgx535_fs_compile` keeps the folded program only when it links no longer and no wider than the
 unfolded one for a plain colour write.
 
 #### Reductions
 
-Two of the draw's checks look at the program's shape: the [F16x2 matrix](#f16x2-colour-matrix) and an
-alpha that is 1.0, which needs no blend. Behind a matrix that a fold removes they find more, so
-`poulsback_fragment.c` keeps them for each form of the program (`struct reduction`): the whole one,
-and one for each pair of keys a draw asked for. A texel through an identity and an opacity is one
-instruction then, and two planes of video through their own matrix and an identity take the F16x2
-form.
+Three of the draw's checks look at the program's shape: the [F16x2 matrix](#f16x2-colour-matrix), an
+alpha that is 1.0, which needs no blend, and the uniform colour. Behind a matrix that a fold removes
+they find more, so `poulsback_fragment.c` keeps them for each form of the program
+(`struct reduction`): the whole one, and one for each pair of keys a draw asked for. A texel through
+an identity and an opacity is one instruction then, and two planes of video through their own matrix
+and an identity take the F16x2 form.
 
 A program has at most three such pairs in its life, the first three its draws ask for, and the whole
 program as the fourth form (`REDUCTIONS`), as many as it keeps bodies. A draw with another pair
@@ -1774,15 +1776,27 @@ of its work](#work-on-uniforms). Each pair needs a body for every other part of 
 changes, as a texture's form: where more than four bodies take turns, they replace each other and
 compile again.
 
-1.0 counts for less in two places, which saves a pair:
+1.0 counts for less in three places, which saves a pair:
 
 - a uniform colour in [0, 1] that may enter in bytes takes one instruction whatever it holds, and
-  fades pass 1.0;
+  fades pass 1.0. Only the channels that the colour reads are meant: a light colour whose fourth
+  dword is another uniform, the alpha, is no part of it;
+- the same where the program has such a colour only once the uniforms that it adds are 0, as a
+  wall's texel x (ambient + light map x diffuse). While they are 0 and the colour lies in [0, 1],
+  its 1.0s count together or not at all, so a light that fades channel by channel asks for one pair
+  more and not for each mix. Else, and where a channel of the colour is 0 and folded, the program
+  computes in F32, where each 1.0 alone saves its product;
 - a matrix that the whole program computes in F16x2 needs its coefficients of 1.0.
 
-How to check: `zero_uniform_products`, `random_products`, `colour_matrix_of_0_and_1` and
-`kernel_taps_of_0` in `test_sgx535_fs.c`, `colour_matrix_turns` and `uniform_colour_turns` in
-`test_blitter_fs.c`.
+Each form looks for its uniform colour itself, as the fold of a light colour leaves the alpha as the
+only one. It takes another uniform than the whole program's only where bytes can take the form's
+whole colour. The fold of a channel can hide the shape of a fog, and the search then finds the fog's
+own colour, with which neither the form nor the whole program has bytes. The draw checks the
+channels that the whole program reads too, since the compile may keep that one.
+
+How to check: `zero_uniform_products`, `wall_of_ones`, `random_products`, `colour_matrix_of_0_and_1`
+and `kernel_taps_of_0` in `test_sgx535_fs.c`, `colour_matrix_turns`, `uniform_colour_turns`,
+`wall_colours`, `lit_ones` and `wall_folds` in `test_blitter_fs.c`.
 
 ### F16x2 colour matrix
 

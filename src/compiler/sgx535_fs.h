@@ -611,22 +611,26 @@ enum sgx535_fs_status sgx535_fs_varying_flow(const struct sgx535_fs_instruction 
 
 /* The first constant-buffer dword of the vec4 uniform whose channel k feeds COLOR0's channel k in a
  * byte form, or, where no vec4 fits, the one dword every such channel reads, or -1. *CHANNELS: bit
- * k for each channel that may read it, plus SGX535_FS_UNIFORM_SCALAR for the one dword. The draw
- * sets key unorm_uniform to it + 1 when those values lie in [0, 1]. */
+ * k for each channel that may read it, plus SGX535_FS_UNIFORM_SCALAR for the one dword. *BYTES
+ * (or NULL): each channel is sums and products of it, texels and varyings alone, so bytes may take
+ * the colour whole, or a constant, which they do where the alpha is not read. The draw sets key
+ * unorm_uniform to it + 1 when those values lie in [0, 1]. */
 #define SGX535_FS_UNIFORM_SCALAR 16u
 int32_t sgx535_fs_color_uniform(const struct sgx535_fs_instruction *, uint32_t count,
-                                uint8_t *channels);
+                                uint8_t *channels, bool *bytes);
 /* The varyings that COLOR0 reads through sums, products and clamps alone, each channel its own
  * component or the alpha: those whose bytes a byte form may take (key unorm). */
 uint16_t sgx535_fs_color_varyings(const struct sgx535_fs_instruction *, uint32_t count);
 /* The float uniform dwords whose +0.0 or 1.0 removes a product or a sum: dword[k] is bit k of keys
- * zero_uniforms and one_uniforms. That is exact where each BOUNDED dword is at most
- * 2^SGX535_FS_BOUND_LOG2, each of UNITS reads a sgx535_fs_sampler_finite and the coordinates are
- * finite (docs/internals/compiler/fragment.md#products-with-uniforms-of-0-and-1). */
+ * zero_uniforms and one_uniforms, and of TERMS where the dword is only added. That is exact where
+ * each BOUNDED dword is at most 2^SGX535_FS_BOUND_LOG2, each of UNITS reads a
+ * sgx535_fs_sampler_finite and the coordinates are finite
+ * (docs/internals/compiler/fragment.md#products-with-uniforms-of-0-and-1). */
 #define SGX535_FS_PRODUCT_UNIFORMS 32u
 #define SGX535_FS_BOUND_LOG2 16
 struct sgx535_fs_products {
     uint16_t dword[SGX535_FS_PRODUCT_UNIFORMS], bounded[SGX535_FS_PRODUCT_UNIFORMS];
+    uint32_t terms;
     uint16_t units;
     uint8_t count, bounded_count;
 };

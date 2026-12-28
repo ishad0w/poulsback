@@ -1156,6 +1156,358 @@ static void colour_matrix_turns(void)
            (unsigned)(first[0] - start[0]), OTHERS, (unsigned)(last[0] - first[0]));
 }
 
+/* GL_FOG after the colour, as Mesa 26.2.4's st_nir_lower_fog gives it (fog_result): FOGC an F32
+ * varying, f = sat(FOGC p.x + p.y) (LINEAR), sat(exp2(-(FOGC p.z))) (EXP) or
+ * sat(exp2(-(FOGC p.w)^2)) (EXP2), RGB = ffma(C, f, F (1 - f)), the alpha C's. Mode 3 is
+ * LINEAR as a GLSL program writes it, RGB = mix(F, C, f). */
+static nir_def *fog_colour(nir_builder *b, nir_def *bary, nir_def *color, unsigned mode)
+{
+    nir_def *zero = nir_imm_int(b, 0);
+    nir_def *fogc = nir_load_interpolated_input(
+        b, 1, 32, bary, zero, .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_FOGC, .num_slots = 1});
+    nir_def *params =
+        nir_load_uniform(b, 4, 32, zero, .base = 8, .range = 4, .dest_type = nir_type_float32);
+    nir_def *fog =
+        nir_load_uniform(b, 4, 32, zero, .base = 12, .range = 4, .dest_type = nir_type_float32);
+    nir_def *f;
+    if (mode % 3u == 0)
+        f = nir_ffma_weak(b, fogc, nir_channel(b, params, 0), nir_channel(b, params, 1));
+    else {
+        f = nir_fmul(b, fogc, nir_channel(b, params, mode == 1 ? 2 : 3));
+        if (mode == 2)
+            f = nir_fmul(b, f, f);
+        f = nir_fexp2(b, nir_fneg(b, f));
+    }
+    f = nir_fsat(b, f);
+    nir_def *rgb = mode == 3
+                       ? nir_flrp(b, fog, color, nir_replicate(b, f, 4))
+                       : nir_ffma_weak(b, color, f, nir_fmul(b, fog, nir_fsub_imm(b, 1.0, f)));
+    return nir_vector_insert_imm(b, rgb, nir_channel(b, color, 3), 3);
+}
+
+/* A lit wall: texel (ambient + light map x diffuse), with GLOW a third texel x its own colour on
+ * top, and an alpha of the texel's x a scalar. LIT is without the light map: texel x diffuse +
+ * ambient, and TINT with the glow in place of the ambient, texel x diffuse + glow x its colour;
+ * FILL is (texel x diffuse + ambient) x the glow's colour. BIAS is texel x diffuse and adds the
+ * dword after the ambient to the alpha, 1.0.
+ * Three vec3 uniforms at dwords 4, 8 and 12; the scalar is the fourth dword of the last one, where
+ * a linker packs it. FOG and LIGHT_FOG are texel x a light, and x the light map too, under a
+ * GLSL program's linear fog, with the texel's alpha. */
+enum wall { WALL, GLOW, LIT, TINT, FILL, BIAS, FOG, LIGHT_FOG };
+static const uint8_t wall_units[] = {3, 7, 1, 5, 1, 1, 1, 3};
+static struct poulsback_fragment *wall_program(enum wall wall)
+{
+    static const nir_shader_compiler_options options = {0};
+    const bool glow = wall == GLOW;
+    const uint8_t units = wall_units[wall];
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "wall");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *texel[3] = {NULL}, *colour[3];
+    for (unsigned unit = 0; unit < 3; unit++) {
+        if (!(units >> unit & 1u))
+            continue;
+        nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+        tex->op = nir_texop_tex;
+        tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+        tex->coord_components = 2;
+        tex->dest_type = nir_type_float32;
+        tex->texture_index = tex->sampler_index = unit;
+        tex->src[0] = nir_tex_src_for_ssa(
+            nir_tex_src_coord,
+            nir_load_interpolated_input(
+                &b, 2, 32, bary, zero, .dest_type = nir_type_float32,
+                .io_semantics = {.location = VARYING_SLOT_TEX0 + unit, .num_slots = 1}));
+        nir_def_init(&tex->instr, &tex->def, 4, 32);
+        nir_builder_instr_insert(&b, &tex->instr);
+        texel[unit] = &tex->def;
+    }
+    for (unsigned c = 0; c < 3; c++)
+        colour[c] = nir_load_uniform(&b, 3, 32, zero, .base = (int)(4u + 4u * c), .range = 3,
+                                     .dest_type = nir_type_float32);
+    nir_def *scalar = nir_load_uniform(&b, 1, 32, zero, .base = glow || wall == FILL ? 15 : 11,
+                                       .range = 1, .dest_type = nir_type_float32);
+    nir_def *surface = nir_trim_vector(&b, texel[0], 3), *rgb;
+    if (wall == LIT)
+        rgb = nir_fadd(&b, nir_fmul(&b, surface, colour[1]), colour[0]);
+    else if (wall == TINT)
+        rgb = nir_ffma_weak(&b, surface, colour[1],
+                            nir_fmul(&b, nir_trim_vector(&b, texel[2], 3), colour[2]));
+    else if (wall == BIAS)
+        rgb = nir_fmul(&b, surface, colour[1]);
+    else if (wall == FILL)
+        rgb = nir_fmul(&b, nir_fadd(&b, nir_fmul(&b, surface, colour[1]), colour[0]), colour[2]);
+    else if (wall >= FOG)
+        rgb = nir_fmul(
+            &b, wall == FOG ? surface : nir_fmul(&b, surface, nir_trim_vector(&b, texel[1], 3)),
+            colour[0]);
+    else
+        rgb = nir_fmul(
+            &b, surface,
+            nir_fadd(&b, nir_fmul(&b, nir_trim_vector(&b, texel[1], 3), colour[1]), colour[0]));
+    if (glow)
+        rgb = nir_fadd(&b, rgb, nir_fmul(&b, nir_trim_vector(&b, texel[2], 3), colour[2]));
+    nir_def *alpha = nir_channel(&b, texel[0], 3);
+    if (wall < FOG)
+        alpha = nir_fmul(&b, alpha, scalar);
+    if (wall == BIAS)
+        alpha = nir_fadd(&b, alpha,
+                         nir_load_uniform(&b, 1, 32, zero, .base = 7, .range = 1,
+                                          .dest_type = nir_type_float32));
+    nir_def *out = nir_vector_insert_imm(&b, nir_pad_vector(&b, rgb, 4), alpha, 3);
+    nir_store_output(&b, wall < FOG ? out : fog_colour(&b, bary, out, 3), zero, .write_mask = 15,
+                     .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "wall");
+    const char *why = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &why);
+    ralloc_free(b.shader);
+    CHECK(f && !why);
+    return f;
+}
+/* Draws F's wall with the values AMBIENT, DIFFUSE and GLOW and with ALPHA over random texels, into
+ * a WINDOW without alpha. In the walls under fog the values are the light, the fog's parameters and
+ * its colour. Its instructions; *WORST: the largest distance of a byte from the exact value, in
+ * steps. */
+static uint32_t wall_draw(struct poulsback_fragment *f, enum wall wall, const float value[3][3],
+                          float alpha, bool window, unsigned *worst)
+{
+    static uint32_t seed = 1;
+    const bool glow = wall == GLOW;
+    float cb[16] = {0}, unused[8];
+    struct poulsback_fragment_texture t[3];
+    struct poulsback_fragment_state s;
+    const char *why = NULL;
+    cache_state(CHANGES, unused, &t[0], &s);
+    s.key.target = window ? SGX535_FS_TARGET_RGB8 : s.key.target;
+    s.cb0 = cb, s.bytes = sizeof(cb);
+    for (unsigned k = 0; k < 3; k++) { /* told apart by their first word */
+        t[k] = t[0], t[k].words[0] = 0x11221122u + k;
+        s.texture[k] = &t[k];
+    }
+    for (unsigned k = 0; k < 9; k++)
+        cb[4u + k / 3u * 4u + k % 3u] = value[k / 3u][k % 3u];
+    cb[glow || wall == FILL ? 15 : 11] = alpha;
+    if (wall == BIAS)
+        cb[7] = 1.0f;
+    const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &s, &why);
+    CHECK(bound && !why && !bound->phase2);
+    for (unsigned round = 0; bound && round < 64; round++) {
+        struct sgx535_sim sim = {0};
+        uint32_t texel[3];
+        const float fogc = (float)(round % 16u) / 16.0f;
+        for (unsigned k = 0; k < 12; k++) {
+            seed = seed * 1103515245u + 12345u;
+            const uint32_t x = seed >> 16;
+            const uint8_t byte = (uint8_t)(x & 7u ? x >> 4 : x & 8u ? 255u : 0u);
+            memcpy((uint8_t *)texel + k, &byte, 1);
+        }
+        memcpy(sim.sa, bound->constants, bound->constant_count * sizeof(uint32_t));
+        for (uint32_t k = 0, pa = 0; k < bound->iteration_count; k++) {
+            const bool read = bound->texture_mask >> k & 1u;
+            CHECK(read || wall >= FOG);
+            sim.pixel[0].pa[pa] =
+                read ? texel[(bound->texture[k][0] - 0x11221122u) % 3u] : sgx535_sim_bits(fogc);
+            pa += read ? 1u : (bound->iteration[k] >> 22 & 3u) + 1u; /* the fog's dwords */
+        }
+        CHECK(sgx535_sim_run(&sim, bound->words, bound->instruction_count));
+        for (unsigned c = 0; c < (window ? 3u : 4u); c++) { /* R is byte 2 */
+            const unsigned at = c == 3 ? 24u : 16u - 8u * c;
+            double v = (texel[0] >> at & 0xffu) / 255.0;
+            if (c == 3)
+                v = v * (wall < FOG ? (double)alpha : 1.0) + (wall == BIAS ? 1.0 : 0.0);
+            else if (wall >= FOG) {
+                const double x = (double)fogc * (double)value[1][0] + (double)value[1][1],
+                             f = fmin(fmax(x, 0.0), 1.0);
+                v *= (wall == FOG ? 1.0 : (texel[1] >> at & 0xffu) / 255.0) * (double)value[0][c];
+                v = v * f + (double)value[2][c] * (1.0 - f);
+            } else if (wall == BIAS)
+                v *= (double)value[1][c];
+            else if (wall == FILL)
+                v = (v * (double)value[1][c] + (double)value[0][c]) * (double)value[2][c];
+            else if (wall == TINT)
+                v = v * (double)value[1][c] +
+                    (texel[2] >> at & 0xffu) / 255.0 * (double)value[2][c];
+            else if (wall == LIT)
+                v = v * (double)value[1][c] + (double)value[0][c];
+            else
+                v = v * ((double)value[0][c] +
+                         (texel[1] >> at & 0xffu) / 255.0 * (double)value[1][c]) +
+                    (glow ? (texel[2] >> at & 0xffu) / 255.0 * (double)value[2][c] : 0.0);
+            v = v > 0.0 ? fmin(v, 1.0) : 0.0; /* a NaN packs to 0 */
+            const long d = (long)(sim.pixel[0].o[0] >> at & 0xffu) - lrint(v * 255.0);
+            *worst = MAX2(*worst, (unsigned)labs(d));
+        }
+    }
+    return bound ? bound->instruction_count : 0;
+}
+/* A light colour of 1.0 in front of a scalar that is a colour's alpha: the wall takes bytes, also
+ * where the colour fades, and a fade that passes 1.0 channel by channel costs no program for each
+ * mix of 1.0 and less. */
+static void wall_colours(void)
+{
+    enum { FADE = 64 };
+    static const float level[] = {1.0f, 0.75f, 0.0f, 1.5f, -0.5f, NAN};
+    for (enum wall glow = WALL; glow <= GLOW; glow++) {
+        float value[3][3] = {{0, 0, 0}, {1, 1, 1}, {1, 1, 1}};
+        struct poulsback_fragment *f = wall_program(glow);
+        unsigned worst = 0, exact = 0;
+        uint64_t start[2], first[2], last[2];
+        CHECK(wall_draw(f, glow, value, 1.0f, true, &exact) == 1u + glow && exact <= glow);
+        value[1][0] = 0.9f, value[1][1] = 0.8f, value[1][2] = 0.7f;
+        const uint32_t dim = wall_draw(f, glow, value, 1.0f, true, &worst);
+        CHECK(glow ? dim <= 17u : dim == 2u);
+        CHECK(worst <= 2);
+        poulsback_fragment_destroy(f);
+
+        /* the fade: down channel by channel and up again, twice */
+        f = wall_program(glow);
+        for (unsigned round = 0; round < 2; round++) {
+            compile_counts(round ? first : start);
+            for (unsigned k = 0; k < FADE; k++) {
+                for (unsigned c = 0; c < 3; c++) {
+                    const int down = (int)(k < FADE / 2 ? k : FADE - k) - 8 * (int)c;
+                    value[1][c] = 1.0f - (float)MAX2(down, 0) / 40.0f;
+                }
+                const uint32_t n = wall_draw(f, glow, value, 1.0f, true, &worst);
+                CHECK(glow || n <= 2u);
+            }
+        }
+        compile_counts(last);
+        printf("wall%s, a fade: %u compiles in its first turn, %u in the second, %u steps off\n",
+               glow ? " with glow" : "", (unsigned)(first[0] - start[0]),
+               (unsigned)(last[0] - first[0]), worst);
+        /* two forms, each with the alpha and without */
+        CHECK(worst <= 2 && last[0] == first[0] && (glow || first[0] - start[0] <= 4u));
+        poulsback_fragment_destroy(f);
+
+        /* every mix of values, on one program in turns: no form left over from other values */
+        f = wall_program(glow);
+        worst = 0;
+        for (unsigned k = 0; k < 6 * 6 * 6 * 2 * 3; k++) {
+            const unsigned ambient = k / 216u % 2u, a = k / 432u;
+            for (unsigned c = 0; c < 3; c++) {
+                value[0][c] = ambient ? 0.25f : 0.0f;
+                value[1][c] = level[(k / (c == 0 ? 1u : c == 1 ? 6u : 36u)) % 6u];
+                value[2][c] = level[(k * 7u + c * 5u) % 11u % 6u];
+            }
+            wall_draw(f, glow, value, a == 0 ? 1.0f : a == 1 ? 0.5f : 0.0f, k & 1u, &worst);
+        }
+        CHECK(worst <= 2);
+        printf("wall%s, 1296 mixes of values: %u steps off\n", glow ? " with glow" : "", worst);
+        poulsback_fragment_destroy(f);
+    }
+    compile_counts_end();
+}
+
+/* A light that bytes cannot take, as one channel is above 1.0 or adds an ambient: in the F32
+ * program each 1.0 alone saves its product. */
+static void lit_ones(void)
+{
+    static const float ambient[2][3] = {{0, 0, 0}, {0, 0.25f, 0}}, blue[2] = {1.5f, 0.8f};
+    for (unsigned k = 0; k < 2; k++) {
+        struct poulsback_fragment *f = wall_program(LIT);
+        float value[3][3] = {{ambient[k][0], ambient[k][1], ambient[k][2]}, {0.9f, 0.9f, blue[k]}};
+        unsigned worst = 0;
+        const uint32_t dim = wall_draw(f, LIT, value, 1.0f, true, &worst);
+        value[1][0] = 1.0f;
+        CHECK(wall_draw(f, LIT, value, 1.0f, true, &worst) < dim && worst <= 1);
+        poulsback_fragment_destroy(f);
+    }
+}
+
+/* A new program WALL takes no more instructions for VALUE than for PLAIN, the same state with less
+ * than 1.0 in place of each 1.0, into a WINDOW without alpha or a target with it. Where each 1.0
+ * SAVES its product, fewer. Those of PLAIN. */
+static uint32_t wall_no_longer(enum wall wall, const float value[3][3], const float plain[3][3],
+                               float alpha, bool window, bool saves, const char *what)
+{
+    uint32_t n[2];
+    unsigned worst = 0;
+    for (unsigned k = 0; k < 2; k++) {
+        struct poulsback_fragment *f = wall_program(wall);
+        n[k] = wall_draw(f, wall, k ? plain : value, alpha, window, &worst);
+        poulsback_fragment_destroy(f);
+    }
+    printf("wall, %s: %u instructions, without the 1.0 %u, %u steps off\n", what, n[0], n[1],
+           worst);
+    CHECK(n[0] + saves <= n[1] && worst <= 2);
+    return n[1];
+}
+/* A folded 1.0 or 0 leaves a colour its byte form. */
+static void wall_folds(void)
+{
+    /* a fog channel or a light channel of 0 or 1.0 is folded, and the fog's shape is gone: the form
+     * then finds a uniform colour in the fog's dwords */
+    static const float fogs[][3] = {{0.5f, 0.31f, 1.0f}, {0, 0, 0}, {1, 1, 1}, {0, 1, 1}},
+                       lights[][3] = {{1, 1, 1}, {0.5f, 1.0f, 0.5f}, {0.5f, 0.0f, 0.5f}};
+    for (enum wall wall = FOG; wall <= LIGHT_FOG; wall++)
+        for (unsigned k = 0; k < ARRAY_SIZE(fogs) * ARRAY_SIZE(lights); k++) {
+            float value[3][3] = {{0}, {-1.25f, 1.125f, 0}}, plain[3][3];
+            memcpy(value[0], lights[k / ARRAY_SIZE(fogs)], sizeof(value[0]));
+            memcpy(value[2], fogs[k % ARRAY_SIZE(fogs)], sizeof(value[2]));
+            memcpy(plain, value, sizeof(plain));
+            for (unsigned c = 0; c < 3; c++)
+                plain[0][c] = 0.5f, plain[2][c] = 0.31f;
+            /* the light in one instruction or two, and the fog in four */
+            CHECK(wall_no_longer(wall, value, plain, 1.0f, true, false,
+                                 wall == FOG ? "fog" : "light map and fog") ==
+                  5u + (wall == LIGHT_FOG));
+        }
+    /* two uniform colours, where the 1.0 of one leaves bytes to the other */
+    wall_no_longer(TINT, (const float[3][3]){{0}, {1, 1, 0.75f}, {1, 1, 1}},
+                   (const float[3][3]){{0}, {0.9f, 0.9f, 0.75f}, {1, 1, 1}}, 1.0f, true, false,
+                   "a tint beside glow");
+    wall_no_longer(TINT, (const float[3][3]){{0}, {1, 1, 0.75f}, {0, 0, 0}},
+                   (const float[3][3]){{0}, {0.9f, 0.9f, 0.75f}, {0, 0, 0}}, 1.0f, true, false,
+                   "a tint, no glow");
+    /* an alpha of 0 that the window does not read changes nothing in that */
+    wall_no_longer(TINT, (const float[3][3]){{0}, {1, 1, 0.75f}, {1, 1, 1}},
+                   (const float[3][3]){{0}, {0.9f, 0.9f, 0.75f}, {1, 1, 1}}, 0.0f, true, false,
+                   "a tint, alpha 0");
+    wall_no_longer(FILL, (const float[3][3]){{0}, {1, 1, 1}, {1, 1, 0.75f}},
+                   (const float[3][3]){{0}, {1, 1, 1}, {0.9f, 0.9f, 0.75f}}, 1.0f, true, false,
+                   "a tint behind a light");
+    /* The whole program has no uniform colour, as two add up to the alpha. The form has one, though
+     * its alpha is no byte sum: the window does not read that. */
+    struct poulsback_fragment *f = wall_program(BIAS);
+    unsigned worst = 0;
+    CHECK(wall_draw(f, BIAS, (const float[3][3]){{0}, {0.5f, 0.5f, 0.5f}, {0}}, 0.5f, true,
+                    &worst) == 1 &&
+          worst <= 1);
+    poulsback_fragment_destroy(f);
+    /* A colour out of range is F32, where each 1.0 saves a product. One of 0 in every channel
+     * leaves no uniform colour, and the whole program is the shortest. */
+    uint32_t n[3];
+    for (unsigned k = 0; k < 3; k++) {
+        float cb[8];
+        struct poulsback_fragment_texture t;
+        struct poulsback_fragment_state s;
+        const char *why = NULL;
+        f = cache_program(CACHE_UNIFORM);
+        cache_state(CHANGE_RANGE, cb, &t, &s);
+        cb[4] = k ? 0.9f : 1.0f;
+        if (k == 2)
+            memset(cb + 4, 0, 4 * sizeof(float));
+        const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &s, &why);
+        CHECK(bound && !why);
+        n[k] = bound->instruction_count;
+        poulsback_fragment_destroy(f);
+    }
+    CHECK(n[0] < n[1] && n[2] == 1);
+    /* a channel of 0 is folded and leaves F32, where each 1.0 saves a product */
+    for (enum wall wall = WALL; wall <= LIT; wall += LIT)
+        wall_no_longer(wall, (const float[3][3]){{0}, {1, 0, 1}, {0}},
+                       (const float[3][3]){{0}, {0.9f, 0, 0.9f}, {0}}, 1.0f, true, true,
+                       "a light with a 0");
+    /* so does an alpha of 0 that the target has */
+    wall_no_longer(LIT, (const float[3][3]){{0}, {1, 1, 1}, {0}},
+                   (const float[3][3]){{0}, {0.9f, 0.9f, 0.9f}, {0}}, 0.0f, false, true,
+                   "a light, alpha 0");
+}
+
 static void fragment_cache_one_change(void)
 {
     unsigned checked = 0;
@@ -1964,33 +2316,8 @@ static void packed_col0_rounding(void)
            packed, worst);
 }
 
-/* GL_FOG after the colour, as Mesa 26.2.4's st_nir_lower_fog gives it (fog_result): FOGC an F32
- * varying, f = sat(FOGC p.x + p.y) (LINEAR), sat(exp2(-(FOGC p.z))) (EXP) or
- * sat(exp2(-(FOGC p.w)^2)) (EXP2), RGB = ffma(C, f, F (1 - f)), the alpha C's. C is
- * AssaultCube's world colour: unit 0 COMBINE MODULATE(TEXTURE, PRIMARY) RGB_SCALE 2. */
-static nir_def *fog_colour(nir_builder *b, nir_def *bary, nir_def *color, unsigned mode)
-{
-    nir_def *zero = nir_imm_int(b, 0);
-    nir_def *fogc = nir_load_interpolated_input(
-        b, 1, 32, bary, zero, .dest_type = nir_type_float32,
-        .io_semantics = {.location = VARYING_SLOT_FOGC, .num_slots = 1});
-    nir_def *params =
-        nir_load_uniform(b, 4, 32, zero, .base = 8, .range = 4, .dest_type = nir_type_float32);
-    nir_def *fog =
-        nir_load_uniform(b, 4, 32, zero, .base = 12, .range = 4, .dest_type = nir_type_float32);
-    nir_def *f;
-    if (mode == 0)
-        f = nir_ffma_weak(b, fogc, nir_channel(b, params, 0), nir_channel(b, params, 1));
-    else {
-        f = nir_fmul(b, fogc, nir_channel(b, params, mode == 1 ? 2 : 3));
-        if (mode == 2)
-            f = nir_fmul(b, f, f);
-        f = nir_fexp2(b, nir_fneg(b, f));
-    }
-    f = nir_fsat(b, f);
-    nir_def *rgb = nir_ffma_weak(b, color, f, nir_fmul(b, fog, nir_fsub_imm(b, 1.0, f)));
-    return nir_vector_insert_imm(b, rgb, nir_channel(b, color, 3), 3);
-}
+/* C of fog_colour() is AssaultCube's world colour: unit 0 COMBINE MODULATE(TEXTURE, PRIMARY)
+ * RGB_SCALE 2. */
 static void fog_draws(void)
 {
     static const nir_shader_compiler_options options = {0};
@@ -13297,6 +13624,9 @@ int main(void)
     uniform_colour_turns();
     dead_read_before_chain();
     colour_matrix_turns();
+    wall_colours();
+    lit_ones();
+    wall_folds();
     rg8_swap();
     packed_col0_draws();
     byte_attribute_draws();

@@ -77,20 +77,27 @@ struct reduction {
      * (sgx535_fs_alpha_one) */
     bool alpha_one;
     struct sgx535_fs_alpha_one alpha;
+    int32_t color_uniform;  /* the uniform colour's first dword (sgx535_fs_color_uniform), or -1 */
+    uint8_t color_channels; /* the channels COLOR0 may read */
+    bool color_bytes;       /* bytes may take the whole colour, not only a part of it */
 };
 struct poulsback_fragment {
     struct sgx535_fs_nir ir;
     char name[64];
-    int color;              /* the TC slot the colour iterates in, or -1 */
-    int32_t color_uniform;  /* the uniform colour's first dword (sgx535_fs_color_uniform), or -1 */
-    uint8_t color_channels; /* the channels COLOR0 may read */
+    int color; /* the TC slot the colour iterates in, or -1 */
     /* 1 + the fog colour's first dword, 0: no fog */
     uint16_t fog_uniform;
     struct sgx535_fs_products products;
     struct reduction reduction[REDUCTIONS];
     uint8_t reductions; /* those in use: the first ones the draws asked for */
-    uint32_t colors;    /* the TC slots of the secondary and back colours */
-    uint32_t tcs;       /* the TC slots in use */
+    /* The products of the whole program's uniform colour, and of the one it has once its added
+     * uniforms are 0 (JOINT, as color_uniform and color_channels). While the colour is there and in
+     * range, a 1.0 in color_ones needs no fold and those of joint_ones fold together only. */
+    uint32_t color_ones, joint_ones;
+    int32_t joint_uniform;
+    uint8_t joint_channels;
+    uint32_t colors; /* the TC slots of the secondary and back colours */
+    uint32_t tcs;    /* the TC slots in use */
     /* a twin variant's TC slots that copy another slot's output, and those the vertex program
      * scales */
     uint32_t twins, scaled;
@@ -169,6 +176,43 @@ static void reduction_facts(const struct sgx535_fs_instruction *ir, uint32_t cou
 {
     r->has_color_matrix = sgx535_fs_color_matrix(ir, count, &r->color_matrix);
     r->alpha_one = sgx535_fs_alpha_one(ir, count, &r->alpha);
+    r->color_uniform = sgx535_fs_color_uniform(ir, count, &r->color_channels, &r->color_bytes);
+}
+
+/* the colour uniform is uploaded as four dwords, or one */
+static uint32_t color_dwords(uint8_t channels)
+{
+    return channels & SGX535_FS_UNIFORM_SCALAR ? 1u : 4u;
+}
+
+/* The products of P that a uniform colour at dword FIRST (-1: none) with these CHANNELS reads. */
+static uint32_t color_products(const struct sgx535_fs_products *p, int32_t first, uint8_t channels)
+{
+    uint32_t mask = 0;
+    for (unsigned k = 0; first >= 0 && k < p->count; k++) {
+        const uint32_t at = p->dword[k] - (uint32_t)first; /* below FIRST: past every channel */
+        mask |= (uint32_t)(at < color_dwords(channels) &&
+                           (color_dwords(channels) == 1u || channels >> at & 1u))
+                << k;
+    }
+    return mask;
+}
+
+/* F's products whose 1.0 counts for less (docs/internals/compiler/fragment.md#reductions). */
+static void color_ones(struct poulsback_fragment *f)
+{
+    const struct reduction *whole = &f->reduction[0];
+    f->color_ones = color_products(&f->products, whole->color_uniform, whole->color_channels);
+    struct sgx535_fs_instruction *ir = f->products.terms ? malloc(f->ir.count * sizeof(*ir)) : NULL;
+    if (!ir) /* without the memory each 1.0 counts by itself */
+        return;
+    bool bytes;
+    sgx535_fs_fold_products(f->ir.ir, f->ir.count, f->products.terms, 0, ir);
+    f->joint_uniform = sgx535_fs_color_uniform(ir, f->ir.count, &f->joint_channels, &bytes);
+    if (bytes)
+        f->joint_ones =
+            color_products(&f->products, f->joint_uniform, f->joint_channels) & ~f->color_ones;
+    free(ir);
 }
 
 static uint16_t level0_units(const struct sgx535_fs_instruction *ir, uint32_t count)
@@ -201,11 +245,11 @@ static const char *slots(struct poulsback_fragment *f)
     f->color = -1;
     f->colors = 0;
     f->routable = 0;
-    f->color_uniform = sgx535_fs_color_uniform(f->ir.ir, f->ir.count, &f->color_channels);
     f->fog_uniform = (uint16_t)(sgx535_fs_fog_uniform(f->ir.ir, f->ir.count) + 1);
     sgx535_fs_products(f->ir.ir, f->ir.count, &f->products);
     reduction_facts(f->ir.ir, f->ir.count, &f->reduction[0]);
     f->reductions = 1;
+    color_ones(f);
     f->level0_units = level0_units(f->ir.ir, f->ir.count);
     for (uint32_t i = 0; i < f->ir.count; i++)
         f->guarded |= f->ir.ir[i].op == SGX535_FS_IF && f->ir.ir[i].imm;
@@ -968,7 +1012,7 @@ static void body_build(struct poulsback_fragment *f, struct body *b)
         if (b->routed >> v & 1u)
             key.varying[v].interp = SGX535_FS_FLAT;
     key.unorm_uniform = b->unorm_uniform;
-    key.unorm_channels = b->unorm_uniform ? f->color_channels : 0u;
+    key.unorm_channels = b->unorm_uniform ? r->color_channels : 0u;
     key.unorm_fog = b->unorm_fog;
     key.zero_uniforms = r->zero, key.one_uniforms = r->one;
     key.color_matrix_f16 = b->color_matrix_f16;
@@ -1588,15 +1632,9 @@ static uint16_t unorm_range(int32_t first, uint8_t channels, uint32_t dwords,
     }
     return (uint16_t)(first + 1);
 }
-/* the colour uniform is uploaded as four dwords, or one */
-static uint32_t color_dwords(const struct poulsback_fragment *f)
+static uint16_t color_range(const struct reduction *r, const struct poulsback_fragment_state *s)
 {
-    return f->color_channels & SGX535_FS_UNIFORM_SCALAR ? 1u : 4u;
-}
-static uint16_t color_range(const struct poulsback_fragment *f,
-                            const struct poulsback_fragment_state *s)
-{
-    return unorm_range(f->color_uniform, f->color_channels, color_dwords(f), s);
+    return unorm_range(r->color_uniform, r->color_channels, color_dwords(r->color_channels), s);
 }
 /* the fog colour's three; the alpha is never the fog's */
 static uint16_t fog_range(const struct poulsback_fragment *f,
@@ -1626,10 +1664,13 @@ static uint8_t reduction(struct poulsback_fragment *f, const struct poulsback_fr
     if (one && color_matrix_f16(&f->reduction[0], s))
         one = 0;
     /* a uniform colour that may enter in bytes costs nothing at 1.0, which fades pass */
-    const uint32_t colour = one ? color_range(f, s) : 0;
-    for (uint32_t m = colour ? one : 0; m; m &= m - 1u)
-        if (f->products.dword[__builtin_ctz(m)] + 1u - colour < color_dwords(f))
-            one &= ~(m & -m);
+    if (one & f->color_ones && color_range(&f->reduction[0], s))
+        one &= ~f->color_ones;
+    /* a channel of 0 is folded, which leaves F32, where each 1.0 saves its product */
+    if (one & f->joint_ones && ~one & f->joint_ones && !(zero & f->joint_ones) &&
+        !(~zero & f->products.terms) &&
+        unorm_range(f->joint_uniform, f->joint_channels, color_dwords(f->joint_channels), s))
+        one &= ~f->joint_ones;
     for (uint32_t m = f->products.units; zero | one && m; m &= m - 1u) {
         const struct poulsback_fragment_texture *t = s->texture[__builtin_ctz(m)];
         if (!t || !sgx535_fs_sampler_finite(&t->form))
@@ -1655,6 +1696,18 @@ static uint8_t reduction(struct poulsback_fragment *f, const struct poulsback_fr
     sgx535_fs_fold_products(f->ir.ir, f->ir.count, zero, one, ir);
     reduction_facts(ir, f->ir.count, &f->reduction[best]);
     free(ir);
+    /* The compile may keep the whole program, whose colour reads the folded channels too. Another
+     * uniform is the form's colour only where bytes take all of it: behind a folded channel of a
+     * fog the search finds the fog's. */
+    struct reduction *r = &f->reduction[best];
+    const struct reduction *whole = &f->reduction[0];
+    if (whole->color_uniform >= 0 &&
+        (r->color_uniform < 0 || r->color_uniform == whole->color_uniform || !r->color_bytes)) {
+        r->color_uniform = whole->color_uniform;
+        r->color_channels = color_dwords(r->color_channels) == color_dwords(whole->color_channels)
+                                ? r->color_channels | whole->color_channels
+                                : whole->color_channels;
+    }
     return best;
 }
 
@@ -1818,7 +1871,7 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
         memcmp(&s->isp, &l->isp, sizeof(s->isp)) || memcmp(&s->key, &l->key, sizeof(s->key)) ||
         memcmp(&s->feedback, &l->feedback, sizeof(s->feedback)))
         return false;
-    if (reduced != f->last_reduction || color_range(f, s) != f->last_unorm_uniform ||
+    if (reduced != f->last_reduction || color_range(r, s) != f->last_unorm_uniform ||
         fog_range(f, s) != f->last_unorm_fog ||
         color_matrix_f16(r, s) != f->last_color_matrix_f16 ||
         (f->work && f->frame.constant_count && !work_done(f, drawn)) ||
@@ -1903,7 +1956,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
             *refusal = "a sampler unit without a texture";
             return NULL;
         }
-    const uint16_t unorm_uniform = color_range(f, s), unorm_fog = fog_range(f, s);
+    const uint16_t unorm_uniform = color_range(r, s), unorm_fog = fog_range(f, s);
     const bool f16 = color_matrix_f16(r, s);
     /* Filled triangles only: a line's last vertex is 1 and a sprite has one. Not measured: vertex 2
      * of those. A derivative program reuses only smooth varyings' PAs. */

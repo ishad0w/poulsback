@@ -4229,6 +4229,22 @@ static bool texel_one(const struct emitter *e, uint16_t x)
     return in->op == SGX535_FS_TEXC &&
            sgx535_fs_sampler_one(&e->key->sampler[e->ir[in->src[0]].index], in->comp);
 }
+/* IN as a sum of TERM's two values: an ADD, or an FMAD without modifiers one of whose factors is
+ * 1.0, as a uniform that holds it leaves behind (sgx535_fs_fold_products). */
+static bool sum_terms(const struct sgx535_fs_instruction *ir, uint32_t count,
+                      const struct sgx535_fs_instruction *in, uint16_t term[2])
+{
+    term[0] = in->src[0], term[1] = in->src[1];
+    if (in->op != SGX535_FS_MAD || in->mod[0] || in->mod[1] || in->mod[2])
+        return in->op == SGX535_FS_ADD;
+    term[1] = in->src[2];
+    for (unsigned s = 0; s < 2; s++)
+        if (in->src[s] < count && f32_constant(ir, in->src[s], F32_ONE)) {
+            term[0] = in->src[1 - s];
+            return true;
+        }
+    return false;
+}
 /* X (times Y when TWO: an FMAD's factors) as a product of byte sources; a factor of 1 is
  * dropped. */
 static bool product_term(const struct emitter *e, uint16_t x, uint16_t y, bool two, unsigned k,
@@ -4369,9 +4385,11 @@ static bool byte_term(const struct emitter *e, uint16_t x, bool fused, unsigned 
 {
     const uint16_t y = unsaturated(e->ir, x);
     const struct sgx535_fs_instruction *in = &e->ir[y];
+    uint16_t sum[2];
     if (fused)
         return product_term(e, in->src[0], in->src[1], true, k, out);
-    if (in->op == SGX535_FS_MAD) {
+    const bool two = sum_terms(e->ir, e->count, in, sum);
+    if (in->op == SGX535_FS_MAD && !two) {
         struct byte_source added;
         if (in->mod[0] || in->mod[1] || in->mod[2] || !byte_source(e, in->src[2], k, &added) ||
             !product_term(e, in->src[0], in->src[1], true, k, out) || out->n >= 3 ||
@@ -4381,20 +4399,19 @@ static bool byte_term(const struct emitter *e, uint16_t x, bool fused, unsigned 
         out->f[out->n++] = added;
         return true;
     }
-    if (in->op != SGX535_FS_ADD)
+    if (!two)
         return product_term(e, y, 0, false, k, out);
     *out = (struct byte_term){.op = TERM_ADD, .n = 2, .scale = 1};
     if (in->mod[0] || in->mod[1])
         return false;
-    if (byte_source(e, in->src[0], k, &out->f[0]) && byte_source(e, in->src[1], k, &out->f[1]))
+    if (byte_source(e, sum[0], k, &out->f[0]) && byte_source(e, sum[1], k, &out->f[1]))
         return true;
     /* a product plus a source: its byte saturation is GL's clamp of the product, which adds nothing
      * below the sum's (both are at least 0) */
     for (unsigned j = 0; j < 2; j++) {
         struct byte_source added;
-        if (byte_source(e, in->src[1 - j], k, &added) &&
-            product_term(e, in->src[j], 0, false, k, out) && out->n < 3 &&
-            (out->n > 1 || out->scale > 1)) {
+        if (byte_source(e, sum[1 - j], k, &added) && product_term(e, sum[j], 0, false, k, out) &&
+            out->n < 3 && (out->n > 1 || out->scale > 1)) {
             out->op = TERM_ADDX;
             out->f[out->n++] = added;
             return true;
@@ -5419,33 +5436,35 @@ static void color_leaves(const struct sgx535_fs_instruction *ir, uint32_t count,
     else
         leaf[(*n)++] = ir[y].src[0], leaf[(*n)++] = ir[y].src[1];
 }
-/* Channel k reads dword FIRST + k, or FIRST alone (SCALAR). */
+/* Channel k reads dword FIRST + k, or FIRST alone (SCALAR). *BYTES: every other leaf is a texel, a
+ * varying or a constant that is a channel by itself. */
 static int32_t color_uniform(const struct sgx535_fs_instruction *ir, uint32_t count, bool scalar,
-                             uint8_t *channels)
+                             uint8_t *channels, bool *bytes)
 {
     int32_t first = -1;
     struct fog_shape fog;
     const bool fogged = fog_shape(ir, count, &fog); /* the colour before the fog */
-    *channels = 0;
+    *channels = 0, *bytes = true;
     for (uint32_t i = 0; ir && i < count; i++) {
         const struct sgx535_fs_instruction *in = &ir[i];
         if (in->op != SGX535_FS_OUTPUT || in->index > SGX535_FS_COLOR_A || in->src[0] >= count)
             continue;
         const uint16_t value = fogged ? fog.colour[in->index] : in->src[0];
         const struct sgx535_fs_instruction *t = &ir[unsaturated(ir, value)];
-        uint16_t leaf[6];
+        const bool fused = fogged && in->index < 3 && fog.fused[in->index];
+        uint16_t leaf[6], sum[2];
         unsigned n = 0;
         /* a sum's two terms, else the value */
-        if (t->op == SGX535_FS_ADD) {
-            color_leaves(ir, count, t->src[0], leaf, &n);
-            color_leaves(ir, count, t->src[1], leaf, &n);
+        if (!fused && sum_terms(ir, count, t, sum)) {
+            color_leaves(ir, count, sum[0], leaf, &n);
+            color_leaves(ir, count, sum[1], leaf, &n);
         } else if (t->op == SGX535_FS_MAD) { /* a fused sum: its product's factors, then src2 */
             unsigned scale = 1;
             if (t->src[0] >= count || t->src[1] >= count ||
                 !product_leaves(ir, count, t->src[0], 0, leaf, &n, &scale) ||
                 !product_leaves(ir, count, t->src[1], 0, leaf, &n, &scale))
                 n = 0, leaf[n++] = t->src[0], leaf[n++] = t->src[1];
-            if (!fogged || in->index > 2 || !fog.fused[in->index]) /* else the fog's */
+            if (!fused) /* else the fog's */
                 leaf[n++] = t->src[2];
         } else /* as product_term(): two clamps off the value, two off the product */
             color_leaves(ir, count, unsaturated(ir, value), leaf, &n);
@@ -5457,6 +5476,10 @@ static int32_t color_uniform(const struct sgx535_fs_instruction *ir, uint32_t co
             }
             if (at >= 0)
                 first = at, *channels |= (uint8_t)(1u << in->index);
+            const uint16_t x = leaf[j] < count ? unsaturated(ir, leaf[j]) : leaf[j];
+            *bytes &= at >= 0 ||
+                      (x < count && (ir[x].op == SGX535_FS_TEXC || ir[x].op == SGX535_FS_INPUT ||
+                                     (n == 1 && ir[x].op == SGX535_FS_CONST)));
         }
     }
     if (first < 0)
@@ -5482,11 +5505,14 @@ uint16_t sgx535_fs_color_varyings(const struct sgx535_fs_instruction *ir, uint32
     return bytes & (uint16_t)~other;
 }
 int32_t sgx535_fs_color_uniform(const struct sgx535_fs_instruction *ir, uint32_t count,
-                                uint8_t *channels)
+                                uint8_t *channels, bool *bytes)
 {
-    int32_t first = color_uniform(ir, count, false, channels);
-    if (first < 0 && (first = color_uniform(ir, count, true, channels)) >= 0)
+    bool alone;
+    int32_t first = color_uniform(ir, count, false, channels, &alone);
+    if (first < 0 && (first = color_uniform(ir, count, true, channels, &alone)) >= 0)
         *channels |= SGX535_FS_UNIFORM_SCALAR;
+    if (bytes)
+        *bytes = alone;
     return first;
 }
 
@@ -5658,8 +5684,10 @@ static void find_products(const struct sgx535_fs_instruction *ir, uint32_t count
             list_product(out, ir[addend].index);
     }
     for (unsigned k = 0; k < out->count; k++)
-        if (factors[k] < 2u || summed[k])
+        if (factors[k] < 2u || summed[k]) {
+            out->terms |= (uint32_t)!factors[k] << kept;
             out->dword[kept++] = out->dword[k];
+        }
     out->count = kept;
 }
 void sgx535_fs_products(const struct sgx535_fs_instruction *ir, uint32_t count,
