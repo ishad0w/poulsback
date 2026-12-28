@@ -351,12 +351,20 @@ slots plus one). Fresh storage is a spare that no reference other than the spare
 and no submitted job holds, so once the versions in flight exist a rebuild makes no
 BO.
 
-When only a box of a one-level stride image's texels changed since the last build (an apron copy:
-rows that do not wrap), the rebuild refreshes only the box's part: in place when no job samples
+When only boxes of a one-level stride image's texels changed since the last build (an apron copy:
+rows that do not wrap), the rebuild refreshes only their part: in place when no job samples
 the shadow, else in a copy of it.
 
 That copy is one memcpy between the two maps, both open at once (one CPU access per image). A POT
 stride image's rows go from its own map into the shadow, with no staging.
+
+Up to eight written boxes stay apart (`SHADOW_BOXES`), so small pieces scattered over a large
+texture, as a game renews its light maps, cost their own texels. Two boxes are joined where the box
+around both has no more texels than the two together: an upload by rows, or by squares side by side,
+ends as one box. A ninth is joined where that adds the fewest texels. Boxes that cross
+may stay apart, and what they share is then tiled twice. Where the parts have as many texels as the
+texture, it is rebuilt whole, as after a write of every texel. An apron copy refreshes one band of
+rows around all boxes.
 
 A shadow or copy that no memory is found for is not given up for good. Where USE has a form for it
 (below), the draw reads the texture without the copy, and so do the frame's other draws, whose words

@@ -94,7 +94,7 @@ enum poulsback_metrics_rename {
     POULSBACK_METRICS_RENAMES
 };
 void poulsback_metrics_rename(enum poulsback_metrics_rename, uint64_t bytes);
-/* A shadow that a submitted job samples, copied whole before a box of it is rewritten. */
+/* A shadow that a submitted job samples, copied whole before parts of it are rewritten. */
 void poulsback_metrics_shadow_copy(uint64_t bytes);
 /* A colour level without target words, loaded into or stored from its stride image. */
 void poulsback_metrics_target_copy(uint64_t bytes);

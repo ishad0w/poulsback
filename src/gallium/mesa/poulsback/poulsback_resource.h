@@ -232,8 +232,9 @@ int poulsback_resource_apron_acquire(struct pipe_resource *,
                                      struct poulsback_ws_image **);
 /* For a one-level 2D BGRA8 or BGRX8 import, at most 2048 x 2048, whose pitch is not the stride
  * layout's: a copy at that layout's pitch, which ordinary texture words read. The CPU rebuilds it
- * whole at the first call for another FRAME (the sampling context's open frame) or after a write
- * through a transfer, once the jobs on the BO, any process's, are done (implicit sync). */
+ * whole at the first call for another FRAME (the sampling context's open frame), and refreshes the
+ * boxes written through transfers at the next call for the same one, once the jobs on the BO, any
+ * process's, are done (implicit sync). */
 int poulsback_resource_copy_acquire(struct pipe_resource *, uint64_t frame,
                                     struct sgx535_texture_layout *out_layout, uint64_t *out_gen,
                                     struct poulsback_ws_image **);

@@ -7337,11 +7337,12 @@ static uint8_t window_a(unsigned x, unsigned y)
     return (uint8_t)(0x40u + ((x ^ y) & 0x3fu));
 }
 
-static struct pipe_resource *cpu_make(struct pipe_screen *screen, enum pipe_format format,
-                                      unsigned width, unsigned height, unsigned last_level,
-                                      unsigned bind)
+static struct pipe_resource *cpu_make_target(struct pipe_screen *screen,
+                                             enum pipe_texture_target target,
+                                             enum pipe_format format, unsigned width,
+                                             unsigned height, unsigned last_level, unsigned bind)
 {
-    const struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
+    const struct pipe_resource t = {.target = target,
                                     .format = format,
                                     .width0 = width,
                                     .height0 = height,
@@ -7353,6 +7354,13 @@ static struct pipe_resource *cpu_make(struct pipe_screen *screen, enum pipe_form
     struct pipe_resource *r = screen->resource_create(screen, &t);
     CHECK(r);
     return r;
+}
+
+static struct pipe_resource *cpu_make(struct pipe_screen *screen, enum pipe_format format,
+                                      unsigned width, unsigned height, unsigned last_level,
+                                      unsigned bind)
+{
+    return cpu_make_target(screen, PIPE_TEXTURE_2D, format, width, height, last_level, bind);
 }
 
 static void cpu_write(struct pipe_context *p, struct pipe_resource *r, unsigned level,
@@ -8728,6 +8736,136 @@ static void dxt_chain_shadow(int fd)
     CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !close(multi_memory));
     multi_memory = -1;
 }
+/* st's upload of DATA, texels of FORMAT, into BOX of a LEVEL of R: a blit from a staging texture. */
+static void staged_upload(struct poulsback_context *c, struct pipe_resource *r, unsigned level,
+                          const struct pipe_box *box, enum pipe_format format, const void *data)
+{
+    const struct pipe_box from = {.width = box->width, .height = box->height, .depth = 1};
+    const struct pipe_resource staging = {.target = r->target,
+                                          .format = format,
+                                          .width0 = (uint32_t)box->width,
+                                          .height0 = (uint16_t)box->height,
+                                          .depth0 = 1,
+                                          .array_size = 1,
+                                          .usage = PIPE_USAGE_STAGING,
+                                          .bind = PIPE_BIND_SAMPLER_VIEW};
+    struct pipe_screen *screen = c->base.screen;
+    struct pipe_resource *src = screen->resource_create(screen, &staging);
+    CHECK(src);
+    cpu_write(&c->base, src, 0, &from, data);
+    const struct pipe_blit_info info = cpu_blit_info(r, r->format, level, box, src, &from);
+    c->blit_refusal = NULL;
+    c->base.blit(&c->base, &info);
+    CHECK(!c->blit_refusal && !c->error && !c->blitter);
+    screen->resource_destroy(screen, src);
+}
+/* An upload that converts: into an NPOT chain the CPU writes it, and the chain's shadow holds the
+ * bytes of a chain with the same texels written plainly, again after a part is loaded anew. A chain
+ * the program renders to or blits to has no shadow, whatever is loaded later. */
+static void chain_upload_shadow(int fd, bool oned)
+{
+    enum { W = 100, LAST = 6 };
+    static const struct {
+        enum pipe_format texture, data;
+        uint32_t stored; /* the word's bits that hold colour */
+    } forms[] = {{PIPE_FORMAT_B5G5R5X1_UNORM, PIPE_FORMAT_B5G6R5_UNORM, 0x7fff7fffu},
+                 {PIPE_FORMAT_B8G8R8X8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, 0x00ffffffu}};
+    struct pipe_screen screen = {0};
+    struct poulsback_resource_domain *domain;
+    struct poulsback_context c = {.base = {.screen = &screen}};
+    struct pipe_context *p = &c.base;
+    multi_memory = memfd_create("poulsback-upload-shadow", MFD_CLOEXEC);
+    CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 64 << 20));
+    multi_bo = true;
+    multi_next = multi_live = 0;
+    multi_end = 0;
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    poulsback_resource_context_init(&c.base);
+    poulsback_context_state_init(&c);
+    const int H = oned ? 1 : 60;
+    for (unsigned i = 0; i < 2 * ARRAY_SIZE(forms); i++) {
+        const enum pipe_format format = forms[i / 2].texture;
+        const unsigned bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+                       bytes = util_format_get_blocksize(format);
+        const enum pipe_texture_target target = oned ? PIPE_TEXTURE_1D : PIPE_TEXTURE_2D;
+        struct pipe_resource *twins[2] = {
+            cpu_make_target(&screen, target, format, W, H, LAST, bind),
+            cpu_make_target(&screen, target, format, W, H, LAST, bind)};
+        struct poulsback_ws_image *image = NULL;
+        struct sgx535_texture_layout l;
+        uint32_t *before = NULL;
+        /* step LAST + 1 loads a part of level 1 */
+        for (unsigned step = 0; step <= LAST + 1; step++) {
+            const bool part = step > LAST;
+            const unsigned level = part ? 1 : step;
+            const struct pipe_box box = {.x = part ? 7 : 0,
+                                         .y = part && !oned ? 5 : 0,
+                                         .width = part ? 9 : MAX2(W >> level, 1),
+                                         .height = part && !oned ? 6 : MAX2(H >> level, 1),
+                                         .depth = 1};
+            const unsigned count = (unsigned)box.width * (unsigned)box.height;
+            uint8_t *texels = malloc((size_t)count * bytes), *data = malloc((size_t)count * bytes);
+            uint32_t *copies[2];
+            uint32_t size = 0;
+            CHECK(texels && data);
+            for (unsigned t = 0; t < count; t++) {
+                const uint32_t v = (t * 2654435761u + step * 40503u) >> 7;
+                /* a green of five bits in six */
+                const uint16_t x1 = (uint16_t)(v & 0x7fffu),
+                               r5 = (uint16_t)((x1 & 0x7c00u) << 1 | (x1 & 0x3e0u) << 1 |
+                                               (x1 & 0x200u) >> 4 | (x1 & 0x1fu));
+                memcpy(texels + (size_t)t * bytes, bytes == 2 ? (const void *)&x1 : &v, bytes);
+                memcpy(data + (size_t)t * bytes, bytes == 2 ? (const void *)&r5 : &v, bytes);
+            }
+            staged_upload(&c, twins[0], level, &box, forms[i / 2].data, data);
+            cpu_write(p, twins[1], level, &box, texels);
+            free(texels);
+            free(data);
+            if (step < LAST)
+                continue;
+            for (unsigned k = 0; k < 2; k++) {
+                CHECK(!(i & 1 ? poulsback_resource_container_acquire(twins[k], &l, NULL, &image)
+                              : poulsback_resource_pot_acquire(twins[k], &l, NULL, &image)));
+                CHECK(l.width == 128 && l.height == (oned ? 1u : 64u) && (!k || l.size == size));
+                size = l.size;
+                copies[k] = (uint32_t *)image_bytes(image, size);
+                for (unsigned t = 0; t < size / 4u; t++)
+                    copies[k][t] &= forms[i / 2].stored;
+                CHECK(!poulsback_ws_image_unref(image));
+            }
+            CHECK(!memcmp(copies[0], copies[1], size));
+            CHECK(!part || memcmp(before, copies[0], size));
+            free(before);
+            free(copies[1]);
+            before = copies[0];
+        }
+        free(before);
+        const struct pipe_box all = {.width = W, .height = H, .depth = 1};
+        static const uint32_t zeros[W * 60];
+        if (i & 1) {
+            const struct pipe_framebuffer_state fb = {.width = W,
+                                                      .height = H,
+                                                      .nr_cbufs = 1,
+                                                      .cbufs = {{.texture = twins[0],
+                                                                 .format = format}}},
+                                                none = {0};
+            p->set_framebuffer_state(p, &fb);
+            p->set_framebuffer_state(p, &none);
+        } else {
+            const struct pipe_blit_info copy =
+                cpu_blit_info(twins[0], format, 0, &all, twins[1], &all);
+            p->blit(p, &copy);
+        }
+        staged_upload(&c, twins[0], 0, &all, forms[i / 2].data, zeros);
+        CHECK(poulsback_resource_pot_acquire(twins[0], &l, NULL, &image) == -EOPNOTSUPP &&
+              poulsback_resource_container_acquire(twins[0], &l, NULL, &image) == -EOPNOTSUPP);
+        screen.resource_destroy(&screen, twins[0]);
+        screen.resource_destroy(&screen, twins[1]);
+    }
+    multi_bo = false;
+    CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !close(multi_memory));
+    multi_memory = -1;
+}
 /* A POT shadow a submitted job samples holds the BO's reservation, not gpu_refs. A CPU write
  * of its texture and the next draw take fresh shadow storage with no SYNC_START that writes
  * a reserved BO (the kernel's wait), the job's shadow keeps the bytes its draws read, and the
@@ -9331,6 +9469,173 @@ static void shadow_box_refresh(int fd)
            "build, %u beside a job's shadow (%u copied forward); %u refreshes leave texels "
            "outside the box\n",
            (unsigned)ARRAY_SIZE(shapes), laid_out, copies, forwarded, boxed);
+}
+
+/* The texels of R's POT shadow that a refresh writes after its COUNT boxes were written: every texel
+ * of the storage is inverted behind the shadow's back, so each one that is tiled again differs. */
+static unsigned texels_tiled(struct pipe_context *p, struct pipe_resource *r,
+                             const struct pipe_box *boxes, unsigned count)
+{
+    const uint32_t w = r->width0, h = r->height0;
+    const struct pipe_box all = {.width = (int)w, .height = (int)h, .depth = 1};
+    uint8_t *before, *after;
+    uint64_t size = 0;
+    unsigned tiled = 0;
+    uint32_t *texels = (uint32_t *)cpu_read(p, r, 0, &all);
+    cpu_write(p, r, 0, &all, texels);
+    (void)shadow_now(r, false, &before, &size);
+    for (uint32_t i = 0; i < w * h; i++)
+        raw_texel(r, i % w, i / w, texels[i] = ~texels[i]);
+    for (unsigned i = 0; i < count; i++) {
+        uint8_t *part = cpu_read(p, r, 0, &boxes[i]);
+        cpu_write(p, r, 0, &boxes[i], part);
+        free(part);
+    }
+    (void)shadow_now(r, false, &after, &size);
+    for (uint32_t i = 0; i < w * h; i++)
+        tiled += memcmp(before + i * 4u, after + i * 4u, 4u) != 0;
+    free(before);
+    free(after);
+    free(texels);
+    return tiled;
+}
+/* Boxes written between two draws are tiled each by itself: scattered ones cost their own texels, one
+ * more than are kept joins where it adds the fewest, and rows that close the gaps between others end as
+ * one box, which leaves room for scattered texels. A box after a mark of the whole level loses nothing
+ * of it, and an apron copy takes the rows of every box. Whatever is written, the shadow equals a whole
+ * build. */
+static void shadow_boxes_apart(int fd)
+{
+    enum { SIDE = 128, KEPT = 8, MANY = 12, TURNS = 20 };
+    struct pipe_screen screen = {0};
+    struct poulsback_resource_domain *domain;
+    struct poulsback_context c = {.base = {.screen = &screen,
+                                           .flush = rename_flush,
+                                           .sampler_view_destroy = destroy_sampler_view}};
+    struct pipe_context *p = &c.base;
+    static uint32_t texels[SIDE * SIDE], patch[SIDE * SIDE];
+    struct pipe_box boxes[SIDE];
+    multi_memory = memfd_create("poulsback-shadow-boxes", MFD_CLOEXEC);
+    CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 64 << 20));
+    multi_bo = true;
+    multi_next = multi_live = 0;
+    multi_end = 0;
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    poulsback_context_state_init(&c);
+    CHECK(!poulsback_sampler_bank_create(&c.base, &c.samplers));
+    for (unsigned i = 0; i < SIDE * SIDE; i++)
+        texels[i] = box_rand();
+    struct pipe_resource *r = built_shadow(p, SIDE, SIDE, texels, false);
+    CHECK(r);
+    const struct pipe_box corner = {.width = 1, .height = 1, .depth = 1};
+    uint8_t *got = NULL, *whole;
+    uint64_t got_size = 0, whole_size = 0;
+
+    /* the whole level marked after a build, then one texel written: both are in the refresh */
+    texels[SIDE * SIDE - 1] = ~texels[SIDE * SIDE - 1];
+    raw_texel(r, SIDE - 1, SIDE - 1, texels[SIDE * SIDE - 1]);
+    poulsback_resource_shadow_dirty(r, 0, 0);
+    texels[0] = ~texels[0];
+    cpu_write(p, r, 0, &corner, texels);
+    (void)shadow_now(r, false, &got, &got_size);
+    whole = shadow_whole(p, SIDE, SIDE, false, texels, &whole_size);
+    CHECK(got_size == whole_size && !memcmp(got, whole, got_size));
+    free(got);
+    free(whole);
+
+    /* an apron copy after two boxes on rows apart, neither at an edge */
+    {
+        enum { W = 33, H = 17 };
+        struct pipe_resource *apron = built_shadow(p, W, H, texels, true);
+        CHECK(apron);
+        memcpy(patch, texels, W * H * 4u);
+        for (unsigned y = 3; y <= 11; y += 8) {
+            const struct pipe_box one = {.x = 5, .y = (int)y, .width = 1, .height = 1, .depth = 1};
+            patch[y * W + 5u] = ~patch[y * W + 5u];
+            cpu_write(p, apron, 0, &one, &patch[y * W + 5u]);
+        }
+        (void)shadow_now(apron, true, &got, &got_size);
+        whole = shadow_whole(p, W, H, true, patch, &whole_size);
+        CHECK(got_size == whole_size && !memcmp(got, whole, got_size));
+        free(got);
+        free(whole);
+        screen.resource_destroy(&screen, apron);
+    }
+
+    /* a diagonal of 8x2; the ninth is one column away from the fourth */
+    for (unsigned i = 0; i < KEPT; i++)
+        boxes[i] = (struct pipe_box){
+            .x = (int)i * 15, .y = (int)i * 16, .width = 8, .height = 2, .depth = 1};
+    boxes[KEPT] =
+        (struct pipe_box){.x = 3 * 15 + 9, .y = 3 * 16, .width = 3, .height = 2, .depth = 1};
+    CHECK(texels_tiled(p, r, boxes, KEPT) == KEPT * 16u);
+    CHECK(texels_tiled(p, r, boxes, KEPT + 1u) == KEPT * 16u + 3u * 2u + 2u);
+    /* half of the texture by rows, and by squares; with one box far away beside them */
+    for (unsigned i = 0; i < SIDE / 2; i++)
+        boxes[i] = (struct pipe_box){.y = (int)i, .width = SIDE, .height = 1, .depth = 1};
+    CHECK(texels_tiled(p, r, boxes, SIDE / 2) == SIDE * SIDE / 2);
+    boxes[SIDE / 2] =
+        (struct pipe_box){.x = SIDE - 1, .y = SIDE - 1, .width = 1, .height = 1, .depth = 1};
+    CHECK(texels_tiled(p, r, boxes, SIDE / 2 + 1u) == SIDE * SIDE / 2 + 1u);
+    for (unsigned i = 0; i < 32; i++)
+        boxes[i] = (struct pipe_box){.x = (int)(i % 8u) * 16,
+                                     .y = (int)(i / 8u) * 16,
+                                     .width = 16,
+                                     .height = 16,
+                                     .depth = 1};
+    CHECK(texels_tiled(p, r, boxes, 32) == SIDE * SIDE / 2);
+
+    /* eight rows with gaps, the rows between them, and seven texels far from each other */
+    for (unsigned i = 0; i < 15; i++)
+        boxes[i] = (struct pipe_box){
+            .y = (int)(i < 8 ? 2 * i : 2 * i - 15), .width = SIDE, .height = 1, .depth = 1};
+    for (unsigned i = 0; i < 7; i++)
+        boxes[15 + i] = (struct pipe_box){
+            .x = (int)i * 18, .y = 40 + (int)i * 12, .width = 1, .height = 1, .depth = 1};
+    CHECK(texels_tiled(p, r, boxes, 22) == 15u * SIDE + 7u);
+
+    const struct pipe_box all = {.width = SIDE, .height = SIDE, .depth = 1};
+    cpu_write(p, r, 0, &all, texels);
+    for (unsigned turn = 0; turn < TURNS; turn++) {
+        const unsigned count = 1u + box_rand() % MANY, most = turn & 1u ? SIDE : 24u;
+        uint8_t *bytes = NULL, *want, *held_bytes = NULL;
+        uint64_t size = 0, want_size = 0;
+        struct poulsback_ws_image *held = NULL;
+        if (turn % 3u == 2u) {
+            held = shadow_now(r, false, &held_bytes, &size);
+            job_hold(held, true);
+        }
+        for (unsigned i = 0; i < count; i++) {
+            const uint32_t x = box_rand() % SIDE, y = box_rand() % SIDE;
+            const uint32_t w = 1u + box_rand() % MIN2(most, SIDE - x),
+                           h = 1u + box_rand() % MIN2(most, SIDE - y);
+            const struct pipe_box box = {
+                .x = (int)x, .y = (int)y, .width = (int)w, .height = (int)h, .depth = 1};
+            for (uint32_t t = 0; t < w * h; t++)
+                texels[(y + t / w) * SIDE + x + t % w] = patch[t] = box_rand();
+            cpu_write(p, r, 0, &box, patch);
+        }
+        (void)shadow_now(r, false, &bytes, &size);
+        want = shadow_whole(p, SIDE, SIDE, false, texels, &want_size);
+        CHECK(want_size == size && !memcmp(bytes, want, size));
+        if (held) {
+            uint8_t *kept = image_bytes(held, size);
+            CHECK(!memcmp(kept, held_bytes, size));
+            job_hold(held, false);
+            free(kept);
+            free(held_bytes);
+        }
+        free(bytes);
+        free(want);
+    }
+    screen.resource_destroy(&screen, r);
+    CHECK(!poulsback_sampler_bank_close(c.samplers) && !poulsback_sampler_bank_destroy(c.samplers));
+    multi_bo = false;
+    CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !close(multi_memory));
+    multi_memory = -1;
+    puts("shadow boxes: eight scattered boxes tile their own texels, a ninth joins its neighbour, "
+         "rows that close gaps are one; a whole mark and an apron's rows keep every texel; random "
+         "boxes equal a whole build");
 }
 
 /* Shadows that jobs no longer sample are reused: with FLIGHT frames in flight (1 to the engine's
@@ -15076,10 +15381,16 @@ static void padded_rows(uint32_t w, uint32_t h, uint32_t pitch, uint32_t tag)
     free(row);
 }
 
-/* Every texel of the copy WORDS name, read from the memfd, is the producer's (TAG) in the bits of
- * MASK (an X8 copy stores its X byte as 255). */
+static bool in_box(const struct pipe_box *b, uint32_t x, uint32_t y)
+{
+    return (int)x >= b->x && (int)x < b->x + b->width && (int)y >= b->y &&
+           (int)y < b->y + b->height;
+}
+
+/* Every texel of the copy WORDS name, read from the memfd, is the producer's (TAG, or WRITTEN inside
+ * the two BOXES, NULL for none) in the bits of MASK (an X8 copy stores its X byte as 255). */
 static void copy_matches(const uint32_t words[3], uint32_t w, uint32_t h, uint32_t tag,
-                         uint32_t mask)
+                         const struct pipe_box *boxes, uint32_t written, uint32_t mask)
 {
     const unsigned i = (words[2] - GPU_VA) / 0x400000u - 1u;
     CHECK(words[2] > GPU_VA && i < multi_next);
@@ -15087,10 +15398,12 @@ static void copy_matches(const uint32_t words[3], uint32_t w, uint32_t h, uint32
     CHECK(storage && pread(multi_memory, storage, multi_size[i], (off_t)multi_offset[i]) ==
                          (ssize_t)multi_size[i]);
     for (uint32_t y = 0; y < h; y++)
-        for (uint32_t x = 0; x < w; x++)
+        for (uint32_t x = 0; x < w; x++) {
+            const bool inside = boxes && (in_box(&boxes[0], x, y) || in_box(&boxes[1], x, y));
             CHECK((stride_fetch(words, storage, GPU_VA + UINT64_C(0x400000) * (1 + i),
                                 multi_size[i], x, y) &
-                   mask) == ((tag | y << 16 | x) & mask));
+                   mask) == (((inside ? written : tag) | y << 16 | x) & mask));
+        }
     free(storage);
 }
 
@@ -15100,8 +15413,9 @@ static void copy_matches(const uint32_t words[3], uint32_t w, uint32_t h, uint32
  * (poulsback_resource_copy_acquire): ordinary words, never an explicit pitch (DOUTT0 bit 31), the
  * same DOUTT0 as an image of our own under the same sampler (so the unit's clamp and filters
  * apply at the edges), and every texel the words address is the producer's, none padding. The
- * copy is rebuilt for another frame, not within one. A tightly packed import samples itself;
- * a scanout-only padded import is still accepted; an image too wide to sample is not sampled. */
+ * copy is rebuilt for another frame; within one it takes only the boxes written through maps. A
+ * tightly packed import samples itself; a scanout-only padded import is still accepted; an image
+ * too wide to sample is not sampled. */
 static void padded_rgb_imports(int fd)
 {
     static const struct {
@@ -15129,6 +15443,8 @@ static void padded_rgb_imports(int fd)
     multi_next = multi_live = 0;
     multi_end = 8u << 20; /* the import's pages first: its dma-buf maps the memfd at 0 */
     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    struct pipe_context context = {.screen = &screen};
+    poulsback_resource_context_init(&context);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const uint32_t w = cases[i].width, h = cases[i].height, pitch = cases[i].pitch;
         const struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
@@ -15184,7 +15500,7 @@ static void padded_rgb_imports(int fd)
                         }
                 } else {
                     CHECK(shadow && words.handle != PLANE_HANDLE);
-                    copy_matches(words.words, w, h, UINT32_C(0x80000000), mask);
+                    copy_matches(words.words, w, h, UINT32_C(0x80000000), NULL, 0, mask);
                 }
             }
         if (!cases[i].natural) {
@@ -15205,11 +15521,29 @@ static void padded_rgb_imports(int fd)
                                                 (uint32_t)SGX535_TEXFORMAT_B8G8R8A8 << 24 |
                                                 (w - 1u) << 12 | (h - 1u),
                                             (uint32_t)va};
-            copy_matches(copy_words, w, h, UINT32_C(0x80000000), mask);
+            copy_matches(copy_words, w, h, UINT32_C(0x80000000), NULL, 0, mask);
             CHECK(!poulsback_ws_image_unref(image));
             image = NULL;
             CHECK(!poulsback_resource_copy_acquire(r, 1, &layout, &gen, &image) && image);
-            copy_matches(copy_words, w, h, UINT32_C(0x40000000), mask);
+            copy_matches(copy_words, w, h, UINT32_C(0x40000000), NULL, 0, mask);
+            CHECK(!poulsback_ws_image_unref(image));
+            image = NULL;
+            /* two boxes apart written through maps within the frame: both are in the copy, and the
+             * rest, which the producer rewrote, stays the frame's */
+            const struct pipe_box boxes[2] = {
+                {.x = 1, .y = 0, .width = 3, .height = 2, .depth = 1},
+                {.x = (int)w - 2, .y = (int)h - 1, .width = 2, .height = 1, .depth = 1}};
+            padded_rows(w, h, pitch, UINT32_C(0x20000000));
+            for (unsigned k = 0; k < 2; k++) {
+                uint32_t texels[6];
+                for (unsigned n = 0; n < (unsigned)(boxes[k].width * boxes[k].height); n++)
+                    texels[n] = UINT32_C(0x20000000) |
+                                (uint32_t)(boxes[k].y + (int)n / boxes[k].width) << 16 |
+                                (uint32_t)(boxes[k].x + (int)n % boxes[k].width);
+                cpu_write(&context, r, 0, &boxes[k], texels);
+            }
+            CHECK(!poulsback_resource_copy_acquire(r, 1, &layout, &gen, &image) && image);
+            copy_matches(copy_words, w, h, UINT32_C(0x40000000), boxes, UINT32_C(0x20000000), mask);
             CHECK(!poulsback_ws_image_unref(image));
         } else {
             struct sgx535_texture_layout layout;
@@ -16796,10 +17130,13 @@ int main(void)
     cpu_blits(fd);
     sampled_write_rename(fd);
     dxt_chain_shadow(fd);
+    chain_upload_shadow(fd, false);
+    chain_upload_shadow(fd, true);
     sampled_shadow_fresh(fd);
     refused_copy_again(fd);
     sampled_shadow_retire(fd);
     shadow_box_refresh(fd);
+    shadow_boxes_apart(fd);
     shadow_spares(fd);
     bounded_copy_views(fd);
     depth_mip_pipeline(fd, PIPE_FORMAT_Z16_UNORM, false, false, false, 0);

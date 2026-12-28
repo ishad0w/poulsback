@@ -1118,6 +1118,10 @@ A NIR/model comparison has host scope, separate from device execution or API con
 
 - private mip storage, renames under an open frame, the texture binding cache, shadows and aprons,
   and slices;
+- the texels a shadow's refresh tiles after scattered boxes, one more than it keeps apart, rows or
+  squares side by side, and rows that close the gaps between others, beside scattered texels;
+- a shadow after a whole mark and a box, an apron copy after boxes on rows apart, and the copy of an
+  import with wider rows after two boxes within a frame;
 - capacity refusals kept or dropped by name;
 - a texture whose copy found no memory, read without it for the frame and asked for again in the
   next;

@@ -1357,12 +1357,17 @@ static bool plain_copy(const struct pipe_blit_info *b)
     return f && f->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
            !(b->mask & ~(0u | PIPE_MASK_RGBA)) && util_format_colormask_full(f, b->mask);
 }
-/* st's upload into a volume: the CPU writes the box, where the GPU's slice route would rewrite the
- * whole mip once per layer. */
-static bool volume_upload(const struct pipe_blit_info *b)
+/* st's converting upload that the CPU writes: into a volume, where the GPU's slice route would
+ * rewrite the whole mip once per layer, and into a mip chain with a side not a power of two, whose
+ * shadow the CPU makes from the levels. */
+static bool cpu_upload(const struct pipe_blit_info *b)
 {
-    return b->dst.resource->target == PIPE_TEXTURE_3D &&
-           b->src.resource->usage == PIPE_USAGE_STAGING;
+    const struct pipe_resource *d = b->dst.resource, *s = b->src.resource;
+    return d && s && s->usage == PIPE_USAGE_STAGING &&
+           (d->target == PIPE_TEXTURE_3D ||
+            ((d->target == PIPE_TEXTURE_1D || d->target == PIPE_TEXTURE_2D) && d->last_level &&
+             (!util_is_power_of_two_nonzero(d->width0) ||
+              !util_is_power_of_two_nonzero(d->height0))));
 }
 static bool image_copy(const struct pipe_blit_info *b)
 {
@@ -2304,7 +2309,8 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
     int e;
     if (c->error)
         return;
-    if (info && info->dst.resource)
+    const bool upload = info && cpu_upload(info);
+    if (info && info->dst.resource && !upload)
         poulsback_resource_shadow_disqualify(info->dst.resource);
     if (info && (!pending_used(c, info->src.resource) || !pending_used(c, info->dst.resource)))
         return;
@@ -2322,7 +2328,7 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
     if (info && info->dst.resource && info->src.resource &&
         (!poulsback_resource_texture(info->dst.resource, NULL) ||
          !poulsback_resource_texture(info->src.resource, NULL))) {
-        if (!((plain_copy(info) || volume_upload(info)) && cpu_copy(p, info)))
+        if (!((plain_copy(info) || upload) && cpu_copy(p, info)))
             blit_other(c, info, "a blit of a texture neither util_blitter nor the CPU takes");
         return;
     }

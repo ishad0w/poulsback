@@ -32,6 +32,8 @@
 /* A frame's jobs sample one version of a shadow, and at most the engine's slots are in flight. With
  * the version a whole rebuild gives up before it takes a spare, one of these is free. */
 #define SHADOW_SPARES (POULSBACK_ENGINE_FRAME_SLOTS + 1u)
+/* The boxes of level 0 that a shadow's refresh keeps apart (mark_shadow_box_locked). */
+#define SHADOW_BOXES 8u
 
 struct poulsback_resource {
     struct pipe_resource base;
@@ -76,8 +78,6 @@ struct poulsback_resource {
     bool has_shadow;
     bool shadow_disqualified;
     uint32_t shadow_dirty_mask;
-    /* level 0's texels written since the last build, while its dirty bit is set */
-    struct sgx535_texture_box shadow_dirty_box;
     uint64_t shadow_gen;
     struct sgx535_texture_layout shadow_texture;
     struct poulsback_ws_image *shadow_image;
@@ -108,6 +108,9 @@ struct poulsback_resource {
     bool stage_held;
     struct pipe_scissor_state damage;
     bool damaged;
+    /* level 0's texels written since the shadow's last build, while its dirty bit is set */
+    uint8_t shadow_dirty_count;
+    struct sgx535_texture_box shadow_dirty[SHADOW_BOXES];
 };
 static atomic_uint_fast64_t next_resource_serial = 1;
 static struct poulsback_resource *resource_alloc(void)
@@ -453,18 +456,38 @@ static int drop_shadow_storage(struct poulsback_resource *r)
     return ret;
 }
 /* The domain's lock is held. */
+static void dirty_whole(struct poulsback_resource *r)
+{
+    r->shadow_dirty[0] = (struct sgx535_texture_box){0, 0, 0, r->base.width0, r->base.height0, 1};
+    r->shadow_dirty_count = 1;
+}
 static void mark_shadow_dirty_locked(struct poulsback_resource *r, unsigned first_level,
                                      unsigned last_level)
 {
     if (!r || !r->has_shadow)
         return;
     if (first_level == 0u)
-        r->shadow_dirty_box =
-            (struct sgx535_texture_box){0, 0, 0, r->base.width0, r->base.height0, 1};
+        dirty_whole(r);
     for (unsigned lv = first_level; lv <= last_level && lv < 31u; lv++)
         r->shadow_dirty_mask |= (1u << lv);
 }
-/* As above for one box: level 0 keeps the union of its written boxes. The domain's lock is held. */
+static uint64_t box_texels(const struct sgx535_texture_box *b)
+{
+    return (uint64_t)b->width * b->height;
+}
+static struct sgx535_texture_box boxes_joined(const struct sgx535_texture_box *a,
+                                              const struct sgx535_texture_box *b)
+{
+    const uint32_t x = MIN2(a->x, b->x), y = MIN2(a->y, b->y);
+    return (struct sgx535_texture_box){.x = x,
+                                       .y = y,
+                                       .width = MAX2(a->x + a->width, b->x + b->width) - x,
+                                       .height = MAX2(a->y + a->height, b->y + b->height) - y,
+                                       .depth = 1};
+}
+/* As above for one box. Level 0 keeps up to SHADOW_BOXES of them: two are joined where the box
+ * around both has no more texels than the two together, so writes side by side stay one, and past
+ * that number where it adds the fewest. The domain's lock is held. */
 static void mark_shadow_box_locked(struct poulsback_resource *r, unsigned level,
                                    const struct pipe_box *box)
 {
@@ -474,18 +497,26 @@ static void mark_shadow_box_locked(struct poulsback_resource *r, unsigned level,
         mark_shadow_dirty_locked(r, level, level);
         return;
     }
-    struct sgx535_texture_box *b = &r->shadow_dirty_box;
-    const uint32_t x = (uint32_t)box->x, y = (uint32_t)box->y;
-    if (!(r->shadow_dirty_mask & 1u)) {
-        *b = (struct sgx535_texture_box){x, y, 0, (uint32_t)box->width, (uint32_t)box->height, 1};
-    } else {
-        const uint32_t x1 = MAX2(b->x + b->width, x + (uint32_t)box->width),
-                       y1 = MAX2(b->y + b->height, y + (uint32_t)box->height);
-        b->x = MIN2(b->x, x);
-        b->y = MIN2(b->y, y);
-        b->width = x1 - b->x;
-        b->height = y1 - b->y;
+    struct sgx535_texture_box b = {(uint32_t)box->x,     (uint32_t)box->y,      0,
+                                   (uint32_t)box->width, (uint32_t)box->height, 1};
+    if (!(r->shadow_dirty_mask & 1u))
+        r->shadow_dirty_count = 0;
+    for (;;) {
+        int64_t least = INT64_MAX;
+        unsigned at = 0;
+        for (unsigned i = 0; i < r->shadow_dirty_count; i++) {
+            const struct sgx535_texture_box *o = &r->shadow_dirty[i], both = boxes_joined(o, &b);
+            const int64_t added =
+                (int64_t)box_texels(&both) - (int64_t)(box_texels(o) + box_texels(&b));
+            if (added < least)
+                least = added, at = i;
+        }
+        if (least > 0 && r->shadow_dirty_count < SHADOW_BOXES)
+            break;
+        b = boxes_joined(&r->shadow_dirty[at], &b);
+        r->shadow_dirty[at] = r->shadow_dirty[--r->shadow_dirty_count];
     }
+    r->shadow_dirty[r->shadow_dirty_count++] = b;
     r->shadow_dirty_mask |= 1u;
 }
 
@@ -2747,30 +2778,37 @@ static int apron_stage(const struct poulsback_resource *r, const void *src_map, 
     return 0;
 }
 
-/* The part of the shadow that level 0's written box maps to. FALSE: rebuild it whole. An apron's
+/* The parts of the shadow that level 0's written boxes map to, their number; 0: rebuild it whole,
+ * also where the parts have as many texels. An apron has one part, the rows around all boxes. Its
  * rows 0 and h + 1 repeat rows h - 1 and 0, so a box on an edge row is not enough. */
-static bool shadow_box(const struct poulsback_resource *r, bool apron,
-                       struct sgx535_texture_box *out)
+static unsigned shadow_parts(const struct poulsback_resource *r, bool apron,
+                             struct sgx535_texture_box out[SHADOW_BOXES])
 {
-    const struct sgx535_texture_box *b = &r->shadow_dirty_box;
     const uint32_t w = r->base.width0, h = r->base.height0;
+    unsigned count = r->shadow_dirty_count;
+    uint64_t texels = 0;
     if (!r->has_shadow || !r->shadow_image || r->shadow_dirty_mask != 1u || r->texture ||
         r->shadow_texture.levels != 1u)
-        return false;
+        return 0;
     if (apron) {
-        if (!b->y || b->y + b->height >= h)
-            return false;
-        *out = (struct sgx535_texture_box){0, b->y + 1u, 0, w + 2u, b->height, 1};
+        struct sgx535_texture_box b = r->shadow_dirty[0];
+        for (unsigned i = 1; i < count; i++)
+            b = boxes_joined(&b, &r->shadow_dirty[i]);
+        if (!b.y || b.y + b.height >= h)
+            return 0;
+        out[0] = (struct sgx535_texture_box){0, b.y + 1u, 0, w + 2u, b.height, 1};
+        count = 1;
     } else {
         if (r->shadow_texture.width != w || r->shadow_texture.height != h)
-            return false;
-        *out = *b;
+            return 0;
+        memcpy(out, r->shadow_dirty, count * sizeof(*out));
     }
-    return (uint64_t)out->width * out->height <
-           (uint64_t)r->shadow_texture.width * r->shadow_texture.height;
+    for (unsigned i = 0; i < count; i++)
+        texels += box_texels(&out[i]);
+    return texels < (uint64_t)r->shadow_texture.width * r->shadow_texture.height ? count : 0;
 }
-/* Copies the shadow, which a submitted job samples, into fresh storage for a box refresh; the job
- * keeps the old one. Both are open at once, one CPU access per image, and a CPU read of the old
+/* Copies the shadow, which a submitted job samples, into fresh storage for a refresh of parts; the
+ * job keeps the old one. Both are open at once, one CPU access per image, and a CPU read of the old
  * waits only for writers. */
 static int shadow_copy_forward(struct poulsback_resource_domain *d, struct poulsback_resource *r,
                                bool apron)
@@ -2910,7 +2948,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
      * any process's (implicit sync). */
     if (copy && r->has_shadow && r->copy_frame != frame) {
         r->shadow_dirty_mask = 1u;
-        r->shadow_dirty_box = (struct sgx535_texture_box){0, 0, 0, w, h, 1};
+        dirty_whole(r);
     }
     if (copy && (!r->has_shadow || r->shadow_dirty_mask)) {
         struct pipe_fence_handle *fence = NULL;
@@ -2980,10 +3018,10 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
             bool busy = poulsback_ws_image_gpu_busy(r->shadow_image);
             if (!busy && (ret = poulsback_ws_image_jobs(r->shadow_image, &busy)))
                 goto fail;
-            /* The jobs that sample it keep it. The rebuild takes fresh storage: a copy when only a
-             * box of level 0 changed. */
-            struct sgx535_texture_box part;
-            if (busy && (!shadow_box(r, apron, &part) || shadow_copy_forward(d, r, apron)) &&
+            /* The jobs that sample it keep it. The rebuild takes fresh storage: a copy when only
+             * boxes of level 0 changed. */
+            struct sgx535_texture_box parts[SHADOW_BOXES];
+            if (busy && (!shadow_parts(r, apron, parts) || shadow_copy_forward(d, r, apron)) &&
                 (ret = drop_shadow_storage(r)))
                 goto fail;
         }
@@ -3027,8 +3065,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 return -EOPNOTSUPP;
             }
             r->shadow_dirty_mask = (1u << r->shadow_texture.levels) - 1u;
-            r->shadow_dirty_box =
-                (struct sgx535_texture_box){0, 0, 0, r->base.width0, r->base.height0, 1};
+            dirty_whole(r);
             r->has_shadow = true;
             r->shadow_apron = apron;
             r->shadow_container = container;
@@ -3047,8 +3084,8 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
             pthread_mutex_unlock(&d->lock);
             return -EOPNOTSUPP;
         }
-        struct sgx535_texture_box keep = {0};
-        const bool boxed = dirty && shadow_box(r, apron, &keep);
+        struct sgx535_texture_box part[SHADOW_BOXES];
+        const unsigned parts = dirty ? shadow_parts(r, apron, part) : 0;
         if (dirty) {
             void *src_map = NULL, *shadow_map = NULL;
             void *staged[30] = {0};
@@ -3069,23 +3106,19 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 goto fail;
             }
             if (apron) {
-                ret = boxed ? apron_stage(r, src_map, src_bytes, keep.y, keep.height, &staged[0],
-                                          &staged_stride[0])
+                ret = parts ? apron_stage(r, src_map, src_bytes, part[0].y, part[0].height,
+                                          &staged[0], &staged_stride[0])
                             : apron_stage(r, src_map, src_bytes, 0u, src_h + 2u, &staged[0],
                                           &staged_stride[0]);
             } else if (copy || (src_levels == 1u && pot_w == src_w && pot_h == src_h)) {
                 if (dirty & 1u) {
                     if (!r->texture) {
-                        /* the box's rows, or all of them */
-                        const struct sgx535_texture_box part =
-                            boxed ? keep : (struct sgx535_texture_box){0, 0, 0, src_w, src_h, 1};
                         const uint64_t needed =
                             (uint64_t)(src_h - 1u) * r->info.stride + src_w * 4u;
                         if (src_bytes < needed)
                             ret = -EPROTO;
                         else
-                            direct = (const uint8_t *)src_map + (size_t)part.y * r->info.stride +
-                                     part.x * 4u;
+                            direct = src_map;
                     } else {
                         const struct pipe_box src_box = {
                             .width = (int)src_w, .height = (int)src_h, .depth = 1};
@@ -3152,28 +3185,30 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 ret = -E2BIG;
             } else {
                 for (unsigned lv = 0; lv < r->shadow_texture.levels; lv++) {
-                    const void *from = !lv && direct ? direct : staged[lv];
+                    const uint8_t *from = !lv && direct ? direct : staged[lv];
+                    const uint32_t stride = !lv && direct ? r->info.stride : staged_stride[lv];
                     if (!from)
                         continue;
-                    const struct pipe_box dst_box =
-                        boxed && !lv
-                            ? (struct pipe_box){.x = (int)keep.x,
-                                                .y = (int)keep.y,
-                                                .width = (int)keep.width,
-                                                .height = (int)keep.height,
-                                                .depth = 1}
-                            : (struct pipe_box){.width = (int)(r->shadow_texture.width >> lv
-                                                                   ? r->shadow_texture.width >> lv
-                                                                   : 1u),
-                                                .height = (int)(r->shadow_texture.height >> lv
-                                                                    ? r->shadow_texture.height >> lv
-                                                                    : 1u),
-                                                .depth = 1};
-                    if (!poulsback_texture_write(&r->shadow_texture, shadow_map, lv, &dst_box, from,
-                                                 !lv && direct ? r->info.stride : staged_stride[lv],
-                                                 0)) {
-                        ret = -EINVAL;
-                        break;
+                    for (unsigned i = 0; !ret && i < (!lv && parts ? parts : 1u); i++) {
+                        const struct sgx535_texture_box whole = {
+                            0,
+                            0,
+                            0,
+                            u_minify(r->shadow_texture.width, lv),
+                            u_minify(r->shadow_texture.height, lv),
+                            1};
+                        const struct sgx535_texture_box *b = !lv && parts ? &part[i] : &whole;
+                        const struct pipe_box to = {.x = (int)b->x,
+                                                    .y = (int)b->y,
+                                                    .width = (int)b->width,
+                                                    .height = (int)b->height,
+                                                    .depth = 1};
+                        /* the image's own map starts at its first texel, a stage at its part's */
+                        const size_t at =
+                            !lv && direct ? (size_t)b->y * stride + (size_t)b->x * 4u : 0;
+                        if (!poulsback_texture_write(&r->shadow_texture, shadow_map, lv, &to,
+                                                     from + at, stride, 0))
+                            ret = -EINVAL;
                     }
                 }
             }
