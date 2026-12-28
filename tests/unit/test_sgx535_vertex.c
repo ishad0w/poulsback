@@ -603,13 +603,19 @@ static void run(const struct sgx535_vertex_code *c, struct machine *m)
             CHECK(!"opcode");
     }
 }
+static const float *source_word(const struct sgx535_vertex_source *s, const float *value,
+                                const struct machine *m)
+{
+    return (s->kind == SGX535_VERTEX_VALUE       ? value
+            : s->kind == SGX535_VERTEX_ATTRIBUTE ? m->pa
+            : s->kind == SGX535_VERTEX_REGISTER  ? m->reg
+                                                 : m->sa) +
+           s->index;
+}
 static float source(const struct sgx535_vertex_source *s, const float *value,
                     const struct machine *m)
 {
-    float v = s->kind == SGX535_VERTEX_VALUE       ? value[s->index]
-              : s->kind == SGX535_VERTEX_ATTRIBUTE ? m->pa[s->index]
-              : s->kind == SGX535_VERTEX_REGISTER  ? m->reg[s->index]
-                                                   : m->sa[s->index];
+    float v = *source_word(s, value, m);
     if (s->absolute)
         v = absolute(v);
     return s->negate ? -v : v;
@@ -635,6 +641,8 @@ static float cutoff_lod(float lod)
     d = twice - 1.0f;
     return signbit(d) || d == 0.0f ? -1.0f : lod;
 }
+/* The IR's results. A plain MOV and the stores copy bits: a float's way through the x87 registers
+ * sets the quiet bit of a signalling NaN, which an unpacked half may be. */
 static void evaluate(const struct sgx535_vertex_instruction *in, uint32_t count, struct machine *m)
 {
     static float value[SGX535_VERTEX_MAX_INSTRUCTIONS];
@@ -661,6 +669,8 @@ static void evaluate(const struct sgx535_vertex_instruction *in, uint32_t count,
             continue;
         case SGX535_VERTEX_MOV:
             v = a;
+            if (!in[i].source[0].absolute && !in[i].source[0].negate)
+                put_bits(&v, bits_of(source_word(&in[i].source[0], value, m)));
             break;
         case SGX535_VERTEX_MAD: {
             volatile float product = a * b;
@@ -721,12 +731,10 @@ static void evaluate(const struct sgx535_vertex_instruction *in, uint32_t count,
                 v = unary(in[i].opcode - SGX535_VERTEX_RCP, a);
             break;
         }
-        if (in[i].output >= 0)
-            m->o[in[i].output] = v;
-        else if (in[i].reg)
-            m->reg[in[i].reg - 1u] = v;
-        else
-            value[i] = v;
+        put_bits(in[i].output >= 0 ? &m->o[in[i].output]
+                 : in[i].reg       ? &m->reg[in[i].reg - 1u]
+                                   : &value[i],
+                 bits_of(&v));
     }
 }
 
